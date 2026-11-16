@@ -258,7 +258,7 @@ void RenderSystem::Draw(RenderPass renderPass, bool receivingPostProcessOnly)
                 VertexDeformation::TryResolveMesh(i, deformation) ? deformation.CurrentView : mesh.VertexBufferView;
             pCommandList->IASetVertexBuffers(0, 1, &vertexView);
             GpuObjectCulling::Begin(pCommandList, cullView, i);
-            pCommandList->DrawInstanced(mesh.VertexCount, 1, 0, 0);
+            pCommandList->DrawInstanced(vertexView.SizeInBytes / vertexView.StrideInBytes, 1, 0, 0);
             GpuObjectCulling::End(pCommandList);
         }
         return;
@@ -319,6 +319,7 @@ void RenderSystem::Draw(RenderPass renderPass, bool receivingPostProcessOnly)
             {
                 views[0] = deformation.CurrentView;
                 views[1] = deformation.PreviousView;
+                vertexCount = views[0].SizeInBytes / views[0].StrideInBytes;
             }
             commandList->IASetVertexBuffers(0, 2, views);
             commandList->IASetIndexBuffer(nullptr);
@@ -769,7 +770,8 @@ void RenderSystem::Draw(RenderPass renderPass, bool receivingPostProcessOnly)
         const auto vertexView =
             VertexDeformation::TryResolveMesh(i, deformation) ? deformation.CurrentView : mesh.VertexBufferView;
         m_ModelDrawCalls.push_back(
-            DrawCall{i, pso, srvIndex, normalSrvIndex, vertexView, mesh.VertexCount, true, material, cameraDepth});
+            DrawCall{i, pso, srvIndex, normalSrvIndex, vertexView,
+                     vertexView.SizeInBytes / vertexView.StrideInBytes, true, material, cameraDepth});
     }
 
     auto sortDrawCalls = [drawTransparent](vector<DrawCall>& drawCalls) {

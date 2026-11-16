@@ -204,6 +204,24 @@ ID3D12PipelineState* PsoManager::GetOrCreateGraphicsPso(const ShaderDescription&
     return created;
 }
 
+bool PsoManager::PrepareOpaqueMeshPipeline()
+{
+    ShaderDescription mesh{};
+    mesh.vsPath = "shader/hlsl/build/modelshaderVS.cso";
+    mesh.psPath = "shader/hlsl/build/modelshaderPS.cso";
+    mesh.isModel = true;
+    if (m_RenderMode != RenderMode::DEFERRED)
+    {
+        return GetOrCreateGraphicsPsoSlow(mesh, false, false) != nullptr;
+    }
+
+    // Assigning the first material asset can switch the scene from visibility to MRT.
+    const bool mrtReady = GetOrCreateGraphicsPsoSlow(mesh, true, false) != nullptr;
+    const bool visibilityReady = !VisibilityBuffer::IsAvailable() ||
+                                 GetOrCreateGraphicsPsoSlow(mesh, true, true) != nullptr;
+    return mrtReady && visibilityReady;
+}
+
 ID3D12PipelineState* PsoManager::GetOrCreateGraphicsPsoSlow(const ShaderDescription& resource,
                                                             bool requestDeferredScene, bool visibilityPass)
 {

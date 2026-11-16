@@ -18,6 +18,7 @@ namespace MeshShaderRenderer
     Settings& GetSettings();
     const std::vector<std::array<uint32_t, 4>>& DebugRecords();
     void QuerySupport(ID3D12Device* device);
+    bool PreparePipelines();
     bool Supported();
     bool IsActive();
     bool NativeReady();

@@ -65,6 +65,29 @@ float3 DeformNormal(float3 position, float3 normal, MotionData motion)
     return dot(transformed, transformed) > 1e-16f ? normalize(transformed) : normal;
 }
 
+float3 PlaneSubdivisionWeights(uint faceIndex, uint corner, uint grid)
+{
+    uint row = 0;
+    uint rowTriangles = 2 * grid - 1;
+    while (faceIndex >= rowTriangles)
+    {
+        faceIndex -= rowTriangles;
+        rowTriangles -= 2;
+        ++row;
+    }
+    uint2 coordinate = uint2(row, faceIndex / 2);
+    if ((faceIndex & 1u) != 0)
+    {
+        coordinate += uint2(corner != 2, corner != 0);
+    }
+    else
+    {
+        coordinate += uint2(corner == 1, corner == 2);
+    }
+    const float2 weights = float2(coordinate) / grid;
+    return float3(1 - weights.x - weights.y, weights);
+}
+
 [numthreads(64, 1, 1)] void main(uint3 group : SV_GroupID, uint thread : SV_GroupIndex) {
     uint vertex = (group.x + group.y * 65535u) * 64u + thread;
     if (vertex >= Geometry.x)
@@ -72,16 +95,35 @@ float3 DeformNormal(float3 position, float3 normal, MotionData motion)
         return;
     }
     uint address = vertex * Geometry.y;
-    float3 position = asfloat(BaseVertices.Load3(address));
-    float3 normal = asfloat(BaseVertices.Load3(address + 12));
-    uint2 texcoord = BaseVertices.Load2(address + 24);
+    uint source = address;
+    float3 weights = float3(1, 0, 0);
+    if (Geometry.w > 1)
+    {
+        const uint trianglesPerFace = Geometry.w * Geometry.w;
+        const uint faceIndex = vertex / 3;
+        source = (faceIndex / trianglesPerFace) * 3 * Geometry.y;
+        weights = PlaneSubdivisionWeights(faceIndex % trianglesPerFace, vertex % 3, Geometry.w);
+    }
+    float3 position = asfloat(BaseVertices.Load3(source));
+    float3 normal = asfloat(BaseVertices.Load3(source + 12));
+    float2 uv = asfloat(BaseVertices.Load2(source + 24));
+    if (Geometry.w > 1)
+    {
+        const uint b = source + Geometry.y;
+        const uint c = b + Geometry.y;
+        position = position * weights.x + asfloat(BaseVertices.Load3(b)) * weights.y +
+                   asfloat(BaseVertices.Load3(c)) * weights.z;
+        normal = normal * weights.x + asfloat(BaseVertices.Load3(b + 12)) * weights.y +
+                 asfloat(BaseVertices.Load3(c + 12)) * weights.z;
+        uv = uv * weights.x + asfloat(BaseVertices.Load2(b + 24)) * weights.y +
+             asfloat(BaseVertices.Load2(c + 24)) * weights.z;
+    }
     float3 currentPosition = DeformPosition(position, Current);
     float3 previousPosition = DeformPosition(position, Previous);
     float3 currentNormal = DeformNormal(position, normal, Current);
     float3 previousNormal = DeformNormal(position, normal, Previous);
     if (Geometry.z != 0)
     {
-        const float2 uv = asfloat(texcoord);
         const float height = HeightMap.SampleLevel(HeightSampler, uv + Displacement.yz, 0);
         const float previousHeight = HeightMap.SampleLevel(HeightSampler,
             uv + float2(Displacement.w, DisplacementPrevious.x), 0);
@@ -92,9 +134,9 @@ float3 DeformNormal(float3 position, float3 normal, MotionData motion)
     CurrentVertices.Store3(address + 12, asuint(currentNormal));
     PreviousVertices.Store3(address, asuint(previousPosition));
     PreviousVertices.Store3(address + 12, asuint(previousNormal));
-    uint4 color = BaseVertices.Load4(address + 32);
-    CurrentVertices.Store2(address + 24, texcoord);
-    PreviousVertices.Store2(address + 24, texcoord);
+    const uint4 color = BaseVertices.Load4(source + 32);
+    CurrentVertices.Store2(address + 24, asuint(uv));
+    PreviousVertices.Store2(address + 24, asuint(uv));
     CurrentVertices.Store4(address + 32, color);
     PreviousVertices.Store4(address + 32, color);
 }

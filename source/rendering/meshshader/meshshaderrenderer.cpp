@@ -20,6 +20,7 @@
 #include "virtualgeometry/virtualgeometrybinning.h"
 #include "lightingresources.h"
 #include "materialmanager.h"
+#include "vertexdeformation.h"
 #include "world.h"
 #include "dxccompiler.h"
 #include <bit>
@@ -533,21 +534,17 @@ namespace MeshShaderRenderer
         const auto& state = Data();
         return GetGeometryRenderingMode() != GeometryRenderingMode::Legacy && state.Supported &&
                !RendererSettings::GetComputeGBufferEnabled() && (state.Options.Enabled || MeshDebugRequested()) &&
+               !VertexDeformation::HasDisplacedPlane() &&
                !state.Failed && state.NativeOpaquePSO && state.NativeVelocityPSO;
     }
 
-    void Prepare(RenderGraph& graph, RenderGraph::ResourceHandle instances, RenderGraph::ResourceHandle objects,
-                 RenderGraph::ResourceHandle count, RenderGraph::ResourceHandle commands,
-                 ID3D12Resource* objectResource, ID3D12Resource* countResource, ID3D12Resource* commandsResource,
-                 uint32_t capacity, uint32_t meshes)
+    bool PreparePipelines()
     {
         auto& s = Data();
-        s.Active = false;
         if (GetGeometryRenderingMode() == GeometryRenderingMode::Legacy ||
             (!s.Options.Enabled && !MeshDebugRequested()) || !s.Supported || s.Failed)
         {
-            VirtualGeometryTraversal::InvalidateHistory();
-            return;
+            return false;
         }
         try
         {
@@ -558,6 +555,23 @@ namespace MeshShaderRenderer
             s.Failed = true;
             s.Reason = error.what();
             WriteGraphicsLog("Phase 5 traditional fallback: %s\n", error.what());
+            return false;
+        }
+        return true;
+    }
+
+    void Prepare(RenderGraph& graph, RenderGraph::ResourceHandle instances, RenderGraph::ResourceHandle objects,
+                 RenderGraph::ResourceHandle count, RenderGraph::ResourceHandle commands,
+                 ID3D12Resource* objectResource, ID3D12Resource* countResource, ID3D12Resource* commandsResource,
+                 uint32_t capacity, uint32_t meshes)
+    {
+        auto& s = Data();
+        s.Active = false;
+        // Displaced planes are drawn on the regular vertex path. Use indexed draws for the rest
+        // of the scene in these frames to keep the meshlet pipeline out of the mixed pass.
+        if (VertexDeformation::HasDisplacedPlane() || !PreparePipelines())
+        {
+            VirtualGeometryTraversal::InvalidateHistory();
             return;
         }
         s.FrameIndex = GraphicsDevice::GetFrameIndex();

@@ -19,6 +19,7 @@ class PsoManager : protected RendererState
                                            ComPtr<ID3D12PipelineState>& outPso);
 
     static ID3D12PipelineState* GetOrCreateGraphicsPso(const ShaderDescription& resource);
+    static bool PrepareOpaqueMeshPipeline();
     static ID3D12PipelineState* GetOrCreateGraphicsPsoSlow(const ShaderDescription& resource, bool requestDeferredScene,
                                                            bool visibilityPass);
     static ID3D12PipelineState* GetOrCreateToonOutlinePso(bool enableAlphaBlend = false);

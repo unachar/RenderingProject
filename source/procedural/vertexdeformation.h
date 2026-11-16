@@ -14,6 +14,8 @@ struct VertexDeformationView
 class VertexDeformation
 {
   public:
+    static bool PreparePipeline();
+    static bool HasDisplacedPlane();
     static bool IsRequested(EntityID entity);
     // 安全なフレームアロケーターのリセット後、ジオメトリの各パスより前に一度だけ呼ぶ。
     static void PrepareFrame(ID3D12GraphicsCommandList* commandList, UINT frameIndex);

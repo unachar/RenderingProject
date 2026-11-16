@@ -15,6 +15,9 @@
 #include "renderbenchmark.h"
 #include "thumbnailvalidation.h"
 #include "materialmanager.h"
+#include "meshshader/meshshaderrenderer.h"
+#include "psomanager.h"
+#include "vertexdeformation.h"
 #include "materialpreview.h"
 #include "materialgraphshader.h"
 #include "assetthumbnailmanager.h"
@@ -267,6 +270,13 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow)
     if ((!automatedRun || startupSmokeFrames > 0) && atoi(validationMode) == 0)
     {
         MaterialManager::PrepareStartupAssets();
+        const bool deformationReady = VertexDeformation::PreparePipeline();
+        const bool opaqueMeshReady = PsoManager::PrepareOpaqueMeshPipeline();
+        MeshShaderRenderer::PreparePipelines();
+        if (!deformationReady || !opaqueMeshReady)
+        {
+            WriteGraphicsLog("WARNING: startup mesh displacement pipeline preparation failed\n");
+        }
         if (!MaterialPreview::PrepareStartupAssets())
         {
             WriteGraphicsLog("ERROR: startup asset preparation failed\n");

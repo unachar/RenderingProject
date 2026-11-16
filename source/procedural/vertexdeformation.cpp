@@ -9,6 +9,7 @@
 #include "frameconstants.h"
 #include "world.h"
 #include "renderprofiler.h"
+#include "gpuscene/gpuscenechanges.h"
 #include <map>
 #include <set>
 #include <tuple>
@@ -66,6 +67,7 @@ namespace
     UINT g_FrameIndex = 0;
     UINT g_Dispatches = 0;
     UINT64 g_Revision = 0;
+    bool g_HasDisplacedPlane = false;
 
     bool Initialize()
     {
@@ -186,14 +188,9 @@ namespace
 
     void DispatchGeometry(ID3D12GraphicsCommandList* commandList, const GeometryKey& key, ID3D12Resource* base,
                           const D3D12_VERTEX_BUFFER_VIEW& view, const ProceduralMotionComponent& motion,
-                          const MaterialRuntime* displacementRuntime)
+                          const MaterialRuntime* displacementRuntime, bool subdividePlane = false)
     {
         if (!base || view.StrideInBytes != sizeof(Vertex) || view.SizeInBytes == 0)
-        {
-            return;
-        }
-        FrameGeometry& geometry = g_Frames[g_FrameIndex][key];
-        if (!Allocate(geometry, base, view))
         {
             return;
         }
@@ -207,6 +204,25 @@ namespace
         auto heightMap = texture >= 0 ? TextureManager::GetTextureResource(texture) : nullptr;
         const auto errorMap = TextureManager::GetTextureResource(TextureManager::GetErrorTextureIndex());
         const bool useDisplacement = heightMap && heightMap.Get() != errorMap.Get();
+        if (!motion.Enabled && !useDisplacement)
+        {
+            return;
+        }
+        // Plane の各三角形を GPU で 8×8 に分割し、面の内側でも高さをサンプルする。
+        constexpr UINT planeGrid = 8;
+        const bool basePlane = subdividePlane && view.SizeInBytes / view.StrideInBytes == 6;
+        const UINT grid = useDisplacement && basePlane ? planeGrid : 1;
+        if (view.SizeInBytes > UINT_MAX / (grid * grid))
+        {
+            return;
+        }
+        auto outputView = view;
+        outputView.SizeInBytes *= grid * grid;
+        FrameGeometry& geometry = g_Frames[g_FrameIndex][key];
+        if (!Allocate(geometry, base, outputView))
+        {
+            return;
+        }
         const bool staticDisplacement = useDisplacement && !motion.Enabled &&
             displacement->DisplacementScroll[0] == 0 && displacement->DisplacementScroll[1] == 0;
         if (staticDisplacement && geometry.StaticTexture == texture && geometry.HeightMap.Get() == heightMap.Get() &&
@@ -221,7 +237,8 @@ namespace
         constants.Current = motion.Enabled ? PackMotion(motion) : MotionConstants{};
         const bool reset = !history.Valid || history.BaseAddress != view.BufferLocation || motion.Time < history.Time;
         constants.Previous = reset ? constants.Current : history.Motion;
-        constants.Geometry = {view.SizeInBytes / view.StrideInBytes, view.StrideInBytes, useDisplacement ? 1u : 0u, 0};
+        constants.Geometry = {outputView.SizeInBytes / view.StrideInBytes, view.StrideInBytes,
+                              useDisplacement ? 1u : 0u, grid};
         if (useDisplacement)
         {
             const double now = motion.Time;
@@ -314,6 +331,16 @@ namespace
     }
 }
 
+bool VertexDeformation::PreparePipeline()
+{
+    return Initialize();
+}
+
+bool VertexDeformation::HasDisplacedPlane()
+{
+    return g_HasDisplacedPlane;
+}
+
 bool VertexDeformation::IsRequested(EntityID entity)
 {
     if (!Registry::IsAlive(entity) || ComponentManager::HasComponent<AnimationModelComponent>(entity))
@@ -359,6 +386,7 @@ void VertexDeformation::PrepareFrame(ID3D12GraphicsCommandList* commandList, UIN
     RenderProfiler::ScopedEvent profile("Procedural Vertices", commandList);
     set<GeometryKey> live;
     set<EntityID> candidates;
+    bool hasDisplacedPlane = false;
     for (EntityID entity : World::GetView<ProceduralMotionComponent>())
     {
         candidates.insert(entity);
@@ -425,7 +453,22 @@ void VertexDeformation::PrepareFrame(ID3D12GraphicsCommandList* commandList, UIN
             const auto& mesh = ComponentManager::GetComponentUnchecked<MeshComponent>(entity);
             const GeometryKey key(entity, kPrimitiveMesh, -1);
             live.insert(key);
-            DispatchGeometry(commandList, key, mesh.VertexBuffer.Get(), mesh.VertexBufferView, motion, DisplacementMaterial(entity, 0));
+            const auto* displacement = DisplacementMaterial(entity, 0);
+            const bool isPlane = mesh.PrimitiveType == static_cast<int>(ObjectType::PLANE);
+            hasDisplacedPlane |= isPlane && displacement != nullptr;
+            DispatchGeometry(commandList, key, mesh.VertexBuffer.Get(), mesh.VertexBufferView, motion,
+                             displacement, isPlane);
+        }
+    }
+    if (hasDisplacedPlane != g_HasDisplacedPlane)
+    {
+        g_HasDisplacedPlane = hasDisplacedPlane;
+        for (EntityID entity : World::GetView<StaticModelComponent, MaterialComponent>())
+        {
+            if (IsRequested(entity))
+            {
+                GpuSceneChanges::Notify(entity, GpuSceneDirtyFlags::Material);
+            }
         }
     }
     // フェンスが完了したのは現在のフレームスロットだけ。他のスロットは安全になるまで旧バッファを保持する。
@@ -551,6 +594,7 @@ void VertexDeformation::Shutdown()
     g_Root.Reset();
     g_Dispatches = 0;
     g_Revision = 0;
+    g_HasDisplacedPlane = false;
 }
 
 UINT VertexDeformation::GetDispatchCount()
