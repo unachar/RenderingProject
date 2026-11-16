@@ -21,7 +21,6 @@
 void FramePipeline::Execute()
 {
     ID3D12GraphicsCommandList* commandList = GraphicsDevice::GetCommandList();
-    TransmittanceShadows::PrepareFrame();
     ScenePasses::PrepareStaticShadowCache();
     VertexDeformation::PrepareFrame(commandList, GraphicsDevice::GetFrameIndex());
     MeshShaderPipeline::BeginFrame();
@@ -76,7 +75,7 @@ void FramePipeline::Execute()
                     {
                         return;
                     }
-                    if (Raytracing::UsesRaytracedShadows())
+                    if (!Raytracing::NeedsRasterShadowMaps())
                     {
                         return;
                     }
@@ -236,10 +235,11 @@ void FramePipeline::Execute()
 
             graph.AddPass(
                 "Deferred / Forward+ / PostProcess",
-                [shadowDepth, geometry, sceneDepth, velocity, sceneColor, editorScene,
+                [shadowDepth, geometry, sceneDepth, velocity, sceneColor, editorScene, transmission,
                  gpuScene](RenderGraph::PassBuilder& builder) {
                     builder.Read(gpuScene)
                         .Read(shadowDepth, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)
+                        .Read(transmission)
                         .Read(geometry)
                         .Read(sceneDepth)
                         .Read(velocity)

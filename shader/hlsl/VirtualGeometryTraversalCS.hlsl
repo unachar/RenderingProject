@@ -500,7 +500,11 @@ void ResidentCut(VirtualGeometryGPUAsset asset, GPUInstanceData instance, uint4 
         VirtualGeometryGPUGroup node = Groups[asset.GroupOffset + index];
         float4 sphere = WorldSphere(node.Bounds, instance);
         float distance = max(length(sphere.xyz - Camera.xyz) - sphere.w, 1e-6);
-        float projectedError = node.MaxError * MaximumScale(instance) * ProjectionPixels;
+        // ディスプレイスメントは平らな面でも起伏を作る。単純化の誤差だけで粗い階層を選ぶと、
+        // テッセレーションの元になる三角形が大きすぎて高さマップの細部が出ないので、振幅を誤差に加える。
+        const float displacementError = instance.MaterialIndex < MaterialCount
+            ? abs(LoadSceneDisplacement(Materials, instance.MaterialIndex).y) : 0;
+        float projectedError = (node.MaxError + displacementError) * MaximumScale(instance) * ProjectionPixels;
         float errorPixels = OrthographicProjection != 0 ? projectedError : projectedError / distance;
         float threshold = TargetPixels;
         uint historyBase = 0;

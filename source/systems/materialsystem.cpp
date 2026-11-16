@@ -1,6 +1,7 @@
 #include "pch.h"
 #include "materialmanager.h"
 #include "materialsystem.h"
+#include "raytracing.h"
 #include "componentmanager.h"
 #include "modelmanager.h"
 #include "texturemanager.h"
@@ -57,9 +58,11 @@ MaterialShadowMode MaterialSystem::ResolveShadowMode(const MaterialComponent& ma
     return IsTransparentMaterial(material) ? MaterialShadowMode::Transmittance : MaterialShadowMode::Opaque;
 }
 
-bool MaterialSystem::CastsShadowInPass(const MaterialComponent& material, bool transmission)
+bool MaterialSystem::CastsShadowInPass(const MaterialComponent& material, bool transmission, bool rayGeometry)
 {
-    return CastsShadow(material) && (ResolveShadowMode(material) == MaterialShadowMode::Transmittance) == transmission;
+    const auto mode = ResolveShadowMode(material);
+    return CastsShadow(material) && (mode == MaterialShadowMode::Transmittance) == transmission &&
+           (!rayGeometry || !Raytracing::UsesRaytracedShadows() || mode != MaterialShadowMode::Opaque);
 }
 
 bool MaterialSystem::IsReceivingPostProcess(EntityID entity)

@@ -964,11 +964,24 @@ static void DrawLiveToonStyleControls(const filesystem::path& assetRoot)
     ImGui::SliderFloat("加算ライト強度", &s.AdditiveGain, 0.0f, 3.0f);
     ImGui::SliderFloat("加算ライトのハイライト", &s.LocalSpecular, 0.0f, 2.0f);
     ImGui::SliderFloat("主光源の裏側への補助光", &s.BacklightDiffuse, 0.0f, 1.0f);
-    ImGui::SeparatorText("リム");
-    ImGui::SliderFloat("ソフトリム", &s.RimSoft, 0.0f, 2.0f);
-    ImGui::SliderFloat("ハードリム", &s.RimHard, 0.0f, 2.0f);
-    ImGui::SliderFloat("リム幅", &s.RimWidth, 0.02f, 1.0f);
+    ImGui::SeparatorText("リム（学マス風）");
+    ImGui::SliderFloat("輪郭リム（画面空間）", &s.ScreenRim, 0.0f, 4.0f);
+    ImGui::SetItemTooltip("深度の段差から輪郭を見つけ、ライトのある側に一定幅のリムを乗せます。\n"
+                          "ステージの色ライトがそのまま輪郭に乗ります（Deferred のみ。Forward は法線リムで代用）。");
+    ImGui::SliderFloat("輪郭リムの幅 (m)", &s.ScreenRimWidth, 0.001f, 0.05f, "%.3f");
+    ImGui::SliderFloat("輪郭とみなす深度差 (m)", &s.ScreenRimDepth, 0.01f, 1.0f, "%.2f");
+    ImGui::SliderFloat("リムの彩度", &s.RimSaturation, 0.0f, 2.0f);
+    ImGui::SliderFloat("ソフトリム（法線）", &s.RimSoft, 0.0f, 2.0f);
+    ImGui::SliderFloat("ハードリム（法線）", &s.RimHard, 0.0f, 2.0f);
+    ImGui::SliderFloat("リム幅（法線）", &s.RimWidth, 0.02f, 1.0f);
     ImGui::SliderFloat("リムのライト色", &s.RimLightTint, 0.0f, 1.0f);
+    ImGui::SeparatorText("目");
+    ImGui::SliderFloat("目のライト応答", &s.EyeLightResponse, 0.0f, 2.0f);
+    ImGui::SetItemTooltip("目はライトの色と明るさだけを拾い、影（落ち影・陰影・AO）は付けません。");
+    ImGui::SliderFloat("暗所のハイライト発光", &s.EyeGlow, 0.0f, 4.0f);
+    ImGui::SliderFloat("発光し始める明るさ", &s.EyeGlowThreshold, 0.01f, 5.0f, "%.2f");
+    ImGui::SetItemTooltip("目に当たるライトの輝度がこれ以下になると、ハイライトが発光し始めます（暗いほど強く）。");
+    ImGui::SliderFloat("瞳の発光", &s.EyeIrisGlow, 0.0f, 1.0f);
     ImGui::SeparatorText("スペキュラ");
     ImGui::SliderFloat("ランプスペキュラ", &s.RampSpecular, 0.0f, 2.0f);
     ImGui::SliderFloat("天使の輪（髪）", &s.HairAngelRing, 0.0f, 2.0f);
@@ -3671,6 +3684,7 @@ void ImGuiManager::DrawComponentInspector(EntityID entity)
         ImGui::Checkbox("ポストプロセス使用", &sprite.UsePostProcess);
     }
 }
+
 
 
 

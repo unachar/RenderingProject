@@ -28,6 +28,7 @@ SamplerState g_SamplerState : register(s0);
 cbuffer GeometryVisualization : register(b6)
 {
     uint GeometryDebugView;
+    float GeometryAnimationTime; // Nanite のメッシュシェーダーと同じ時刻（ディスプレイスメントのスクロール）
 }
 #endif
 
@@ -42,8 +43,69 @@ GBufferOutput DebugGeometryGBuffer(PSInput3D input, float3 color)
 }
 #endif
 
+#if defined(SHADER_GPU_DRIVEN) && !defined(SHADER_VISIBILITY_RESOLVE)
+// ディスプレイスメントの法線（GBuffer）。メッシュシェーダーは位置だけを動かし、法線は元の面の向きのまま渡す。
+// ここで高さマップの勾配から、ピクセルごとに凹凸の法線を作る（Mikkelsen の surface gradient。接線不要）。
+//  ・dP/dx・dP/dy の法線方向成分は外積で消えるので、変位後の WorldPos の微分をそのまま使える
+//  ・テッセレーションが粗い遠景でも、テクスチャの解像度ぶんの陰影が出る
+float3 ApplySceneDisplacementNormal(uint materialID, uint instanceID, float3 normal, float3 dpdx, float3 dpdy,
+                                    float2 uv, float2 duvdx, float2 duvdy)
+{
+    const float4 displacement = LoadSceneDisplacement(gSceneMaterials, materialID);
+    if (displacement.x < 0 || displacement.x >= 512 || displacement.y == 0)
+    {
+        return normal;
+    }
+#ifdef NATIVE_GEOMETRY_DEBUG
+    const float time = GeometryAnimationTime;
+#else
+    const float time = 0;
+#endif
+    uv += frac(displacement.zw * time);
+    Texture2D heightMap = LoadMaterialTexture((uint)displacement.x);
+    uint width, height, mips;
+    heightMap.GetDimensions(0, width, height, mips);
+    const float2 size = float2(max(width, 1u), max(height, 1u));
+    const float2 footprintX = duvdx * size;
+    const float2 footprintY = duvdy * size;
+    const float lod = clamp(0.5f * log2(max(max(dot(footprintX, footprintX), dot(footprintY, footprintY)), 1e-8f)),
+                            0.0f, (float)max(mips, 1u) - 1.0f);
+    const float2 texel = exp2(lod) / size;
+    const float hu0 = heightMap.SampleLevel(g_SamplerState, uv - float2(texel.x, 0), lod).r;
+    const float hu1 = heightMap.SampleLevel(g_SamplerState, uv + float2(texel.x, 0), lod).r;
+    const float hv0 = heightMap.SampleLevel(g_SamplerState, uv - float2(0, texel.y), lod).r;
+    const float hv1 = heightMap.SampleLevel(g_SamplerState, uv + float2(0, texel.y), lod).r;
+    // 高さはオブジェクト空間の長さ。ワールドの拡大率（体積の 3 乗根）で近似して合わせる
+    const float3x3 world = (float3x3)gSceneInstances[instanceID].World;
+    const float worldScale = pow(max(abs(determinant(world)), 1e-12f), 1.0f / 3.0f);
+    const float scale = displacement.y * worldScale;
+    const float dhdu = (hu1 - hu0) / (2.0f * texel.x) * scale;
+    const float dhdv = (hv1 - hv0) / (2.0f * texel.y) * scale;
+    const float dhdx = dhdu * duvdx.x + dhdv * duvdx.y;
+    const float dhdy = dhdu * duvdy.x + dhdv * duvdy.y;
+    const float3 n = SafeNormalizeCommon(normal, float3(0.0f, 1.0f, 0.0f));
+    const float3 r1 = cross(dpdy, n);
+    const float3 r2 = cross(n, dpdx);
+    const float det = dot(dpdx, r1);
+    if (!(abs(det) > 1e-20f))
+    {
+        return normal;
+    }
+    const float3 gradient = (dhdx * r1 + dhdy * r2) / det;
+    const float3 result = n - gradient;
+    return dot(result, result) > 1e-12f ? normalize(result) : n;
+}
+#endif
+
 GBufferOutput ShadeGBuffer(PSInput3D In, bool frontFace)
 {
+#if defined(SHADER_GPU_DRIVEN) && !defined(SHADER_VISIBILITY_RESOLVE)
+    // 微分は分岐・discard より前に取る（ディスプレイスメントの法線用）
+    const float3 displacementDpdx = ddx(In.WorldPos);
+    const float3 displacementDpdy = ddy(In.WorldPos);
+    const float2 displacementDuvdx = ddx(In.TexCoord);
+    const float2 displacementDuvdy = ddy(In.TexCoord);
+#endif
 #if GEOMETRIC_SPECULAR_AA
     // Evaluate derivatives before any alpha/backface discard or material-dependent branch.
     // Geometry normals deliberately exclude normal-map and height-map frequencies.
@@ -162,6 +224,10 @@ GBufferOutput ShadeGBuffer(PSInput3D In, bool frontFace)
 #endif
 
     float3 normal = In.Normal.xyz * ((FlipNormal != 0) ? -1.0f : 1.0f);
+#if defined(SHADER_GPU_DRIVEN) && !defined(SHADER_VISIBILITY_RESOLVE)
+    normal = ApplySceneDisplacementNormal(materialID, In.InstanceID, normal, displacementDpdx, displacementDpdy,
+                                          In.TexCoord, displacementDuvdx, displacementDuvdy);
+#endif
 
 #ifdef SHADER_GPU_DRIVEN
     bool hasNormalMap = normalTextureIndex != 0xffffffffu && normalTextureIndex >= TextureBase &&
@@ -290,8 +356,4 @@ GBufferDepthOutput main(PSInput3D In, bool frontFace : SV_IsFrontFace)
     return output;
 }
 #endif
-
-
-
-
 

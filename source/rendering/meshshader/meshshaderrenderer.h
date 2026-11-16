@@ -22,6 +22,8 @@ namespace MeshShaderRenderer
     bool Supported();
     bool IsActive();
     bool NativeReady();
+    // ディスプレイスメント付きプリミティブの有無を見ない判定（Nanite で描けるかの事前判定に使う）
+    bool NativePipelineReady();
     void Prepare(RenderGraph& graph, RenderGraph::ResourceHandle instances, RenderGraph::ResourceHandle objects,
                  RenderGraph::ResourceHandle count, RenderGraph::ResourceHandle commands,
                  ID3D12Resource* objectResource, ID3D12Resource* countResource, ID3D12Resource* commandsResource,
@@ -44,3 +46,4 @@ namespace MeshShaderRenderer
     NativeRoutingSample CaptureNativeRouting();
     void Shutdown();
 } // 名前空間 MeshShaderRenderer
+

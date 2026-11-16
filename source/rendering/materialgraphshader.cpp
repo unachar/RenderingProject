@@ -245,6 +245,7 @@ namespace MaterialGraphGpu
             uint64_t Node = 0;
             uint64_t Hash = 0;
             Texels Program;
+            Pipeline Custom;
             GpuConstants Constants;
             bool Animated = false;
             bool Upload = true;
@@ -273,6 +274,7 @@ namespace MaterialGraphGpu
             std::unordered_map<uint64_t, DynamicEntry> Dynamic;
             std::array<bool, kDynamicRows> DynamicRowUsed{};
             std::vector<RetiredTexture> Retired;
+            std::vector<std::pair<uint64_t, MaterialGraphGpu::Pipeline>> InFlightCustom;
             uint64_t Frame = 1;
         };
 
@@ -433,11 +435,77 @@ namespace MaterialGraphGpu
         return g_State.Error.c_str();
     }
 
+    Pipeline CompileCustom(const MaterialGraphProgram& program, std::string& error)
+    {
+        error = program.Error;
+        if (!program.Success || !program.UsesCustomHlsl || !PrepareStartupAssets())
+        {
+            if (error.empty())
+            {
+                error = "CustomHLSL requires the material graph GPU pipeline.";
+            }
+            return {};
+        }
+
+        std::lock_guard lock(graphCompilerMutex);
+        auto* device = GraphicsDevice::GetDevice();
+        std::error_code fileError;
+        const auto directory = std::filesystem::absolute(CachePaths::Directory("MaterialGraphs/Shaders"), fileError);
+        if (!fileError)
+        {
+            std::filesystem::create_directories(directory, fileError);
+        }
+        if (fileError)
+        {
+            error = fileError.message();
+            return {};
+        }
+        const auto kernel = std::filesystem::absolute("shader/hlsl/MaterialGraphGpuCS.hlsl", fileError);
+        if (fileError)
+        {
+            error = fileError.message();
+            return {};
+        }
+        const auto source = directory / ("custom_" + std::to_string(program.ShaderHash) + ".hlsli");
+        const auto entry = source.parent_path() / (source.stem().string() + ".hlsl");
+        std::string driver = "#define MG_CUSTOM_SOURCE \"" + source.generic_string() + "\"\n";
+        if (program.MaterialOutput)
+        {
+            driver += "#define MG_CUSTOM_MATERIAL\n";
+        }
+        if (program.PixelDiscard)
+        {
+            driver += "#define MG_CUSTOM_PIXEL_DISCARD\n";
+        }
+        driver += "#include \"" + kernel.generic_string() + "\"\n";
+        if (!WriteAssetFile(source, program.Hlsl, error) || !WriteAssetFile(entry, driver, error))
+        {
+            return {};
+        }
+        ComPtr<ID3DBlob> shader, diagnostics;
+        if (FAILED(DxcCompileFromFileCompat(entry.c_str(), nullptr, D3D_COMPILE_STANDARD_FILE_INCLUDE,
+                                          "main", "cs_6_6", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &shader, &diagnostics)))
+        {
+            error = diagnostics ? std::string(static_cast<const char*>(diagnostics->GetBufferPointer()),
+                                              diagnostics->GetBufferSize()) : "CustomHLSL DXC compilation failed.";
+            return {};
+        }
+        D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
+        desc.pRootSignature = g_State.Root.Get();
+        desc.CS = CD3DX12_SHADER_BYTECODE(shader.Get());
+        Pipeline pipeline;
+        if (FAILED(PersistentPsoCache::Compute(device, desc, pipeline)))
+        {
+            error = "Unable to create a Shader Model 6.6 CustomHLSL pipeline.";
+        }
+        return pipeline;
+    }
+
     bool RequestPreview(const PreviewRequest& request, PreviewImage& image)
     {
         std::lock_guard lock(g_Mutex);
         auto& s = g_State;
-        if (s.Failed || !request.Program || request.Program->empty() ||
+        if (s.Failed || !request.Program || (!request.Custom && request.Program->empty()) ||
             request.Program->size() > static_cast<size_t>(kProgramWidth))
         {
             return false;
@@ -484,7 +552,8 @@ namespace MaterialGraphGpu
         {
             preview.Hash = hash;
             preview.Program = *request.Program;
-            preview.Upload = true;
+            preview.Custom = request.Custom;
+            preview.Upload = !preview.Custom;
             preview.Dirty = true;
         }
         auto& constants = preview.Constants;
@@ -612,7 +681,7 @@ namespace MaterialGraphGpu
     std::shared_ptr<Job> Submit(BakeDesc desc)
     {
         std::lock_guard lock(g_Mutex);
-        if (g_State.Failed || desc.Program.empty() || desc.Program.size() > static_cast<size_t>(kProgramWidth))
+        if (g_State.Failed || (!desc.Custom && desc.Program.empty()) || desc.Program.size() > static_cast<size_t>(kProgramWidth))
         {
             return nullptr;
         }
@@ -702,6 +771,7 @@ namespace MaterialGraphGpu
             ++it;
         }
         std::erase_if(s.Retired, [&](const RetiredTexture& retired) { return completed >= retired.Fence; });
+        std::erase_if(s.InFlightCustom, [&](const auto& item) { return completed >= item.first; });
         const bool dynamicWork = std::any_of(s.Dynamic.begin(), s.Dynamic.end(), [&](const auto& item) {
             const auto& entry = item.second;
             return entry.LastFrame == frame && (!entry.Ready || entry.Upload || entry.PendingHash != entry.InputHash);
@@ -793,7 +863,10 @@ namespace MaterialGraphGpu
         {
             uploads |= s.Previews[i].Upload;
         }
-        uploads |= !jobs.empty();
+        for (const auto& job : jobs)
+        {
+            uploads |= !job->Desc.Custom;
+        }
         for (const auto* entry : dynamics)
         {
             uploads |= entry->Upload;
@@ -817,7 +890,10 @@ namespace MaterialGraphGpu
             }
             for (const auto& job : jobs)
             {
-                WriteRow(mapped, job->Row, job->Desc.Program);
+                if (!job->Desc.Custom)
+                {
+                    WriteRow(mapped, job->Row, job->Desc.Program);
+                }
             }
             for (const auto* entry : dynamics)
             {
@@ -840,7 +916,10 @@ namespace MaterialGraphGpu
             }
             for (const auto& job : jobs)
             {
-                CopyRow(commands, s.Upload[ring].Get(), job->Row, job->Desc.Program.size());
+                if (!job->Desc.Custom)
+                {
+                    CopyRow(commands, s.Upload[ring].Get(), job->Row, job->Desc.Program.size());
+                }
             }
             for (auto* entry : dynamics)
             {
@@ -875,6 +954,11 @@ namespace MaterialGraphGpu
             for (const int i : draws)
             {
                 auto& preview = s.Previews[i];
+                if (preview.Custom)
+                {
+                    s.InFlightCustom.emplace_back(GraphicsDevice::GetPendingSubmissionFence(), preview.Custom);
+                }
+                commands->SetPipelineState(preview.Custom ? preview.Custom.Get() : s.Pipeline.Get());
                 commands->SetComputeRoot32BitConstants(0, sizeof(GpuConstants) / 4, &preview.Constants, 0);
                 const UINT groups = (preview.Constants.Resolution + 7u) / 8u;
                 commands->Dispatch(groups, groups, 1);
@@ -886,6 +970,8 @@ namespace MaterialGraphGpu
                                                            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
             commands->ResourceBarrier(1, &barrier);
         }
+
+        commands->SetPipelineState(s.Pipeline.Get());
 
         // ---- 発光の動的ベイク（GI / 反射 / Lumen が読む発光テクスチャを焼き直す）
         for (auto* entry : dynamics)
@@ -937,6 +1023,7 @@ namespace MaterialGraphGpu
         for (const auto& job : jobs)
         {
             const auto& desc = job->Desc;
+            commands->SetPipelineState(desc.Custom ? desc.Custom.Get() : s.Pipeline.Get());
             const UINT resolution = static_cast<UINT>(desc.Resolution);
             const bool nodeMode = desc.JobMode == Mode::BakeNode;
             const UINT slices = nodeMode ? 1u : 6u;

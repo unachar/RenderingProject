@@ -1,4 +1,4 @@
-﻿#include "pch.h"
+#include "pch.h"
 #include "niagarawindow.h"
 #include "envflags.h"
 #include "thumbnailvalidation.h"
@@ -183,6 +183,11 @@ bool ImGuiManager::Init(HWND hwnd, ID3D12Device* device, ID3D12CommandQueue* com
 
 void ImGuiManager::Uninit()
 {
+    // 終了直前の変更（2 秒ごとの自動保存より後）も失わないように保存する
+    if (m_ProjectSettingsLoaded && !RenderingValidation::IsEnabled())
+    {
+        EditorPreferences::SaveIfChanged();
+    }
     NiagaraWindow::Shutdown();
     MaterialGraphEditor::Shutdown();
     EditorWorkspaceManager::Get().Shutdown();
@@ -837,3 +842,4 @@ void ImGuiManager::DrawAdjustmentPanel()
         ImGui::End();
     }
 }
+

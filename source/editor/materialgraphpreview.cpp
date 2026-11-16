@@ -1,4 +1,4 @@
-﻿#include "pch.h"
+#include "pch.h"
 #include "materialgraphpreview.h"
 #include "materialgraph.h"
 #include "materialgraphmath.h"
@@ -140,6 +140,7 @@ namespace MaterialGraphPreview
         struct GpuNode
         {
             MaterialGraphGpu::Texels Program;
+            MaterialGraphGpu::Pipeline Custom;
             uint64_t Hash = 0;
             MaterialGraphGpu::Mode PreviewMode = MaterialGraphGpu::Mode::NodePlane;
             uint32_t Flags = 0;
@@ -152,6 +153,7 @@ namespace MaterialGraphPreview
         struct GraphCache
         {
             std::unordered_map<uint64_t, GpuNode> Gpu; // GPU で評価できたノード（無いものは CPU）
+            std::unordered_map<uint64_t, std::string> CustomErrors;
             std::unordered_map<uint64_t, uint64_t> GpuFailed; // GPU にできなかったノード → そのときのキー
             std::vector<uint64_t> Keys; // ノードごとのキー（自分 + 上流の内容。Topo と同じ添字）
             uint64_t Signature = ~0ull;
@@ -588,7 +590,7 @@ namespace MaterialGraphPreview
                 {
                     const auto& node = graph.Nodes[i];
                     if (!HasPreview(node) || node.Kind == Kind::Output || (topology.Spatial[i] != 0) != sphere ||
-                        cache.Collapsed.contains(node.Id) || (timeOnly && !topology.TimeDependent[i]) ||
+                        node.PreviewCollapsed || (timeOnly && !topology.TimeDependent[i]) ||
                         cache.Gpu.contains(node.Id))
                     {
                         continue;
@@ -669,7 +671,7 @@ namespace MaterialGraphPreview
             // 2) Material Output：球に簡易 PBR
             for (const auto& node : graph.Nodes)
             {
-                if (node.Kind != Kind::Output || cache.Collapsed.contains(node.Id) ||
+                if (node.Kind != Kind::Output || node.PreviewCollapsed ||
                     (timeOnly && !topology.TimeDependent[topology.Index.at(node.Id)]) || cache.Gpu.contains(node.Id))
                 {
                     continue;
@@ -720,6 +722,43 @@ namespace MaterialGraphPreview
         // プレビューを GPU で評価できるノードの命令列を作る（対応外のノードに依存するものは CPU のまま）
         // ノードごとのキー：自分の内容 + 入力側（上流）のキー + グラフ設定 + テクスチャの世代。
         // 値を 1 つ変えても、キーが変わるのはそのノードと下流だけになる（他のノードは命令列 / 画像を使い回す）
+        uint64_t HashCustom(uint64_t hash, const MaterialGraphNode& node)
+        {
+            if (node.Kind != Kind::CustomHLSL)
+            {
+                return hash;
+            }
+            auto add = [&](const std::string& text) {
+                hash = Mix(hash, text.size());
+                for (const unsigned char c : text)
+                {
+                    hash = Mix(hash, c);
+                }
+            };
+            add(node.Custom.Code);
+            hash = Mix(hash, static_cast<uint64_t>(node.Custom.OutputType));
+            hash = Mix(hash, node.Custom.PixelDiscard);
+            for (const auto& input : node.Custom.Inputs)
+            {
+                add(input);
+            }
+            for (const auto& output : node.Custom.Outputs)
+            {
+                add(output.Name);
+                hash = Mix(hash, static_cast<uint64_t>(output.Type));
+            }
+            for (const auto& define : node.Custom.Defines)
+            {
+                add(define.Name);
+                add(define.Value);
+            }
+            for (const auto& path : node.Custom.Includes)
+            {
+                add(path);
+            }
+            return hash;
+        }
+
         void BuildNodeKeys(const MaterialGraph& graph, GraphCache& cache)
         {
             const auto& topology = cache.Topo;
@@ -752,6 +791,7 @@ namespace MaterialGraphPreview
                 {
                     hash = Mix(hash, FloatBits(v));
                 }
+                hash = HashCustom(hash, node);
                 hash = Mix(hash, node.SplitPins.size());
                 for (size_t p = 0; p < node.PinValues.size(); ++p)
                 {
@@ -817,7 +857,7 @@ namespace MaterialGraphPreview
             for (size_t i = 0; i < graph.Nodes.size(); ++i)
             {
                 const auto& node = graph.Nodes[i];
-                if (!HasPreview(node) || node.Kind == Kind::DisplacementMapping || cache.Collapsed.contains(node.Id))
+                if (!HasPreview(node) || node.Kind == Kind::DisplacementMapping || node.PreviewCollapsed)
                 {
                     continue;
                 }
@@ -839,9 +879,29 @@ namespace MaterialGraphPreview
                 const bool output = node.Kind == Kind::Output;
                 options.TargetNode = output ? 0 : node.Id;
                 options.IncludeDefaults = output;
-                const auto program =
-                    MaterialGraphVm::Compile(graph, &MaterialManager::ResolveGraphTexture, options);
-                if (!program.Success)
+                GpuNode gpu;
+                gpu.Key = key;
+                int dimensions = 4;
+                if (graph.UsesCustomHlsl(options.TargetNode))
+                {
+                    auto custom = MaterialGraphCompiler::GenerateGpu(graph, &MaterialManager::ResolveGraphTexture,
+                                                                     options.TargetNode);
+                    auto& error = cache.CustomErrors[node.Id];
+                    gpu.Custom = MaterialGraphGpu::CompileCustom(custom, error);
+                    gpu.Hash = custom.ShaderHash;
+                    gpu.Animated = custom.Animated;
+                    dimensions = custom.TargetDimensions;
+                }
+                else
+                {
+                    cache.CustomErrors.erase(node.Id);
+                    const auto program = MaterialGraphVm::Compile(graph, &MaterialManager::ResolveGraphTexture, options);
+                    gpu.Program = program.Texels;
+                    gpu.Hash = program.Hash;
+                    gpu.Animated = program.UsesTime;
+                    dimensions = program.TargetDims;
+                }
+                if (gpu.Program.empty() && !gpu.Custom)
                 {
                     if (key != 0)
                     {
@@ -849,11 +909,7 @@ namespace MaterialGraphPreview
                     }
                     continue;
                 }
-                GpuNode gpu;
-                gpu.Key = key;
-                gpu.Program = program.Texels;
-                gpu.Hash = program.Hash;
-                gpu.Animated = program.UsesTime;
+                cache.CustomErrors.erase(node.Id);
                 if (output)
                 {
                     gpu.PreviewMode = MaterialGraphGpu::Mode::OutputSphere;
@@ -872,7 +928,7 @@ namespace MaterialGraphPreview
                                                                  : MaterialGraphGpu::Mode::NodePlane;
                     gpu.Resolution = kNodeResolution;
                     gpu.Flags = (IsColorNode(graph, node) ? 1u : 0u) | (IsNormalNode(node) ? 2u : 0u) |
-                                (static_cast<uint32_t>(program.TargetDims) << 4u);
+                                (static_cast<uint32_t>(dimensions) << 4u);
                 }
                 cache.Gpu[node.Id] = std::move(gpu);
             }
@@ -884,7 +940,13 @@ namespace MaterialGraphPreview
             uint64_t hash = Mix(graph.Revision, graph.ParameterRevision);
             hash = Mix(hash, ContentSignature(graph));
             hash = Mix(hash, MaterialGraphTextures::Generation()); // テクスチャの読み込み完了で再評価
-            hash = Mix(hash, cache.Collapsed.size());
+            // 閉じたプレビューの数（開く / 閉じるで再評価。閉じたノードは評価しない）
+            uint64_t collapsed = 0;
+            for (const auto& node : graph.Nodes)
+            {
+                collapsed += node.PreviewCollapsed ? node.Id : 0;
+            }
+            hash = Mix(hash, collapsed);
             return hash;
         }
 
@@ -987,6 +1049,7 @@ namespace MaterialGraphPreview
             case Kind::LiveToonShading:
             case Kind::Group:
             case Kind::Reroute:
+            case Kind::TextureObject:
             case Kind::Time:              // 時刻（数値）
             case Kind::Constant:          // 定数（値はノード上に表示している）
             case Kind::Constant2Vector:
@@ -1015,20 +1078,21 @@ namespace MaterialGraphPreview
         }
     }
 
+    // 開閉の状態はノード（MaterialGraphNode::PreviewCollapsed）に持ち、グラフと一緒に保存する。
+    // 以前はプレビューのキャッシュ（グラフのアドレスごと）に持っていたため、開き直すと全部開いていた。
     bool IsNodePreviewCollapsed(const MaterialGraph& graph, uint64_t node)
     {
-        const auto found = g_Caches.find(&graph);
-        return found != g_Caches.end() && found->second.Collapsed.contains(node);
+        const auto* found = graph.FindNode(node);
+        return found && found->PreviewCollapsed;
     }
 
-    void ToggleNodePreview(const MaterialGraph& graph, uint64_t node)
+    void ToggleNodePreview(MaterialGraph& graph, uint64_t node)
     {
-        auto& cache = g_Caches[&graph];
-        if (!cache.Collapsed.erase(node))
+        if (auto* found = graph.FindNode(node))
         {
-            cache.Collapsed.insert(node);
+            found->PreviewCollapsed = !found->PreviewCollapsed;
         }
-        cache.Signature = ~0ull; // 再評価
+        g_Caches[&graph].Signature = ~0ull; // 再評価
     }
 
     void DrawNodePreview(const MaterialGraph& graph, const MaterialGraphNode& node, float width, float height)
@@ -1064,6 +1128,7 @@ namespace MaterialGraphPreview
             request.Owner = &graph;
             request.Node = node.Id;
             request.Program = &gpu->second.Program;
+            request.Custom = gpu->second.Custom;
             request.ProgramHash = gpu->second.Hash;
             request.PreviewMode = gpu->second.PreviewMode;
             request.Flags = gpu->second.Flags;
@@ -1096,6 +1161,16 @@ namespace MaterialGraphPreview
             cache.Gpu.erase(gpu);
             cache.Signature = ~0ull;
         }
+        if (const auto failure = cache.CustomErrors.find(node.Id); failure != cache.CustomErrors.end())
+        {
+            draw->AddText(ImVec2(min.x + 4.0f, min.y + 4.0f), IM_COL32(255, 150, 120, 255), "HLSL error");
+            if (ImGui::IsItemHovered())
+            {
+                ImGui::SetTooltip("%s", failure->second.c_str());
+            }
+            return;
+        }
+
         const auto found = cache.Images.find(node.Id);
         if (found == cache.Images.end() || found->second.Pixels.empty())
         {
@@ -1148,6 +1223,7 @@ namespace MaterialGraphPreview
             {
                 hash = Mix(hash, FloatBits(v));
             }
+            hash = HashCustom(hash, node);
             hash = Mix(hash, node.SplitPins.size());
             for (const auto pin : node.SplitPins)
             {
@@ -1254,6 +1330,7 @@ namespace MaterialGraphPreview
                 case Kind::DistanceFade:
                 case Kind::Fresnel:
                 case Kind::Time:
+                case Kind::CustomHLSL:
                 case Kind::TextureSample:
                 case Kind::ConvertToTexture: // 変換済み = テクスチャ、未変換 = UV を既定で使う
                 case Kind::Noise:
@@ -1595,7 +1672,7 @@ namespace MaterialGraphPreview
             {
                 result.Alpha = AlphaSource::Opacity;
             }
-            const bool perPixelAlpha = result.Alpha != AlphaSource::BaseColor;
+            const bool perPixelAlpha = result.Alpha != AlphaSource::BaseColor || graph.UsesCustomHlsl(0, true);
             ColorMatch colorMatch;
             if (!perPixelAlpha && uniformPin(Pin::BaseColor))
             {
@@ -1854,16 +1931,13 @@ namespace MaterialGraphPreview
                 {
                     match.Texture = displacement->Texture;
                 }
-                if (redOutput || (link && link->SourcePin == displacement->OutputPin &&
-                                  MatchTextureChannel(graph, reader, displacement, match) && match.Channel == 0))
-                {
-                    result.Data.DisplacementMap = match.Texture;
+                // Material Output の Displacement Scale / Scroll（テクスチャ直結でも、焼いた式でも同じ）
+                const auto applyOutputScale = [&](float factor) {
                     result.Data.DisplacementScale =
                         MaterialGraph::Definition(Kind::Output).Inputs[PinIndex(Pin::DisplacementScale)].Default[0];
                     scalarPin(Pin::DisplacementScale, -100.0f, 100.0f, result.Data.DisplacementScale);
-                    const float factor = std::isfinite(match.Factor) ? match.Factor : 0.0f;
-                    result.Data.DisplacementScale =
-                        std::clamp(result.Data.DisplacementScale * factor, -100.0f, 100.0f);
+                    factor = std::isfinite(factor) ? factor : 0.0f;
+                    result.Data.DisplacementScale = std::clamp(result.Data.DisplacementScale * factor, -100.0f, 100.0f);
                     if (uniformPin(Pin::DisplacementScroll))
                     {
                         const auto scroll = reader.PinValue(*output, Pin::DisplacementScroll);
@@ -1874,11 +1948,37 @@ namespace MaterialGraphPreview
                     {
                         result.Notes.push_back("Displacement Scroll には一定の UV 速度を指定してください。");
                     }
+                };
+                if (redOutput || (link && link->SourcePin == displacement->OutputPin &&
+                                  MatchTextureChannel(graph, reader, displacement, match) && match.Channel == 0))
+                {
+                    result.Data.DisplacementMap = match.Texture;
+                    applyOutputScale(match.Factor);
+                }
+                else if (IsUniform(graph, *displacement))
+                {
+                    result.Notes.push_back("Displacement Mapping: 一定値では起伏ができません。Noise などの式か高さマップを接続してください。");
+                }
+                else
+                {
+                    // Noise / Fractal Noise / Voronoi / 演算など、ピクセルごとに変わる式を直接接続した場合：
+                    // 式を UV 0〜1 の 16 ビット高さマップに焼き、それをディスプレイスメントに使う（R、0〜1）
+                    result.DisplacementBake = true;
+                    if (baked && baked->Displacement != 0)
+                    {
+                        result.Data.DisplacementMap = baked->Displacement;
+                        applyOutputScale(1.0f);
+                    }
+                    else
+                    {
+                        result.BakeMissing = true;
+                        result.Notes.push_back("Displacement Mapping: 接続した式を高さマップに焼いています...");
+                    }
                 }
             }
-            if (!result.Data.DisplacementMap)
+            if (!result.Data.DisplacementMap && !result.DisplacementBake)
             {
-                result.Notes.push_back("Displacement Mapping に高さマップの Texture Sample（標準 UV、R チャンネル）を接続してください。");
+                result.Notes.push_back("Displacement Mapping に Noise などの式、または高さマップの Texture Sample（R チャンネル）を接続してください。");
             }
         }
         // ---- 12〜17: 屈折 / 透過 / 吸収 / シェーディング強度
@@ -1954,6 +2054,11 @@ namespace MaterialGraphPreview
             result.Data.Surface = static_cast<MaterialSurface>(std::clamp(settings.Surface, 0, 2));
             result.Data.DepthWrite = result.Data.Surface != MaterialSurface::Transparent;
         }
+        if (graph.UsesCustomHlsl(0, true) && result.Data.Surface == MaterialSurface::Opaque)
+        {
+            result.Data.Surface = MaterialSurface::Masked;
+            result.Data.DepthWrite = true;
+        }
         if (settings.Cull >= 0)
         {
             result.Data.Cull = static_cast<MaterialCull>(std::clamp(settings.Cull, 0, 2));
@@ -1979,9 +2084,5 @@ namespace MaterialGraphPreview
         g_Caches.erase(&graph);
     }
 } // namespace MaterialGraphPreview
-
-
-
-
 
 

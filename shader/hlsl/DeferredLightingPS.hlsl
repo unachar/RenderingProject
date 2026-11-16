@@ -82,6 +82,66 @@ float MLReferenceVisibility(MegaLightData light, float3 worldPos, float3 normal,
 #include "SurfaceLighting.hlsli"
 #include "WeatherSurface.hlsli"
 
+// 学マス風の輪郭リム用に、深度の段差（輪郭）を探す。周囲 8 方向を「ワールドでの幅」ぶん離して調べ、
+// 背景（空 / 深度が大きく離れた画素）がある方向を輪郭の外向きとする。ライトごとの判定は
+// LiveToonScreenRimFactor が行う（ここはライトに依存しない部分だけ）。
+float4 FindLiveToonScreenRim(float2 uv, int2 pixel, float depth, float3 position)
+{
+    uint width, height;
+    DepthTexture.GetDimensions(width, height);
+    const float2 texel = 1.0f / float2(max(width, 1u), max(height, 1u));
+    const float3 rightPosition = ReconstructPostProcessWorldPositionCommon(uv + float2(texel.x, 0.0f), depth);
+    const float3 upPosition = ReconstructPostProcessWorldPositionCommon(uv - float2(0.0f, texel.y), depth);
+    const float pixelWorld = length(rightPosition - position);
+    if (!(pixelWorld > 1e-7f))
+    {
+        return 0.0f;
+    }
+    const float3 right = (rightPosition - position) / pixelWorld;
+    const float3 up = SafeNormalizeCommon(upPosition - position, float3(0.0f, 1.0f, 0.0f));
+    const float radius = clamp(max(LiveToonStyle8.y, 0.0f) / pixelWorld, 1.0f, 32.0f);
+    const float centerDistance = length(position - PPCameraPos.xyz);
+    const float threshold = max(LiveToonStyle8.z, 0.01f);
+    float2 outward = 0.0f;
+    float count = 0.0f;
+    [unroll] for (int i = 0; i < 8; ++i)
+    {
+        const float angle = (float)i * (3.14159265f / 4.0f);
+        const float2 direction = float2(cos(angle), sin(angle));
+        const int2 samplePixel = pixel + int2(round(direction * radius));
+        if (any(samplePixel < 0) || samplePixel.x >= (int)width || samplePixel.y >= (int)height)
+        {
+            continue;
+        }
+        bool isFar = MaterialTexture.Load(int3(samplePixel, 0)).a < -0.5f; // 背景（空）
+        if (!isFar)
+        {
+            const float sampleDepth = DepthTexture.Load(int3(samplePixel, 0));
+            const float3 samplePosition =
+                ReconstructPostProcessWorldPositionCommon((float2(samplePixel) + 0.5f) * texel, sampleDepth);
+            isFar = length(samplePosition - PPCameraPos.xyz) - centerDistance > threshold;
+        }
+        if (isFar)
+        {
+            outward += direction;
+            count += 1.0f;
+        }
+    }
+    if (count <= 0.0f)
+    {
+        return 0.0f;
+    }
+    // 画面の y は下向き。外向きをワールドへ（全周が背景の細い部分は向きなし = 0）
+    const float outwardLength = length(outward);
+    float3 world = 0.0f;
+    if (outwardLength > 0.25f)
+    {
+        const float2 o = outward / outwardLength;
+        world = SafeNormalizeCommon(right * o.x - up * o.y, float3(0.0f, 0.0f, 0.0f));
+    }
+    return float4(world, saturate(count / 2.0f));
+}
+
 float4 ShadeDeferred(PSInputPostProcess input, float depth)
 {
 
@@ -185,6 +245,12 @@ float4 ShadeDeferred(PSInputPostProcess input, float depth)
             : clamp((int)round(VirtualShadowGlobal.z), 0, 3);
     g_LiveToonClass = toon ? shaderClass : 0.0f;
     g_LiveToonShadow = float2(shadowThreshold, shadowStrength);
+    g_LiveToonEyeLight = 0.0f;
+    g_LiveToonScreenRim = 0.0f;
+    [branch] if (toon && !IsLiveToonEyeClass(shaderClass) && LiveToonStyle8.x > 0.0f && LiveToonStyle0.x > 0.0f)
+    {
+        g_LiveToonScreenRim = FindLiveToonScreenRim(input.TexCoord, int2(input.Position.xy), depth, position);
+    }
     ResolveSurfaceLightAggregateShadowed(position, positionDx, positionDy, surfaceNormal, input.Position.xy,
                                          materialShadowFilterRadius, pbr, viewDir, baseColor.rgb, material.rgb,
                                          shadowSoftness, pbrDirectLight, lightDir, lightColor, lightAttenuation,
@@ -231,6 +297,7 @@ float4 ShadeDeferred(PSInputPostProcess input, float depth)
         float3 pageColor = frac(pageHash + float3(0.0f, 0.333f, 0.667f));
         return float4(pageColor, 1.0f);
     }
+    float3 eyeGlow = 0.0f;
     if (toon)
     {
         float2 environmentUv = float2(frac(atan2(surfaceNormal.z, surfaceNormal.x) / (2.0f * PI) + 0.5f),
@@ -238,6 +305,7 @@ float4 ShadeDeferred(PSInputPostProcess input, float depth)
         float3 irradiance = EnvironmentTexture.SampleLevel(TextureSampler, environmentUv, 8.0f).rgb;
         const float3 toonAlbedo = baseColor.rgb;
         baseColor.rgb = pbrDirectLight + EvaluateLiveToonAmbientStyled(toonAlbedo, irradiance, shaderClass);
+        eyeGlow = EvaluateLiveToonEyeGlow(toonAlbedo, irradiance, shaderClass);
         [branch] if (!IsLiveToonEyeClass(shaderClass) && LiveToonStyle3.z > 0.0f && LiveToonStyle0.x > 0.0f)
         {
             float3 reflected = reflect(-viewDir, surfaceNormal);
@@ -302,7 +370,12 @@ float4 ShadeDeferred(PSInputPostProcess input, float depth)
     float4 authoredEmissionAO = MaterialEmissionAO.Load(gbufferPixel);
     if (toon)
     {
-        baseColor.rgb *= authoredEmissionAO.a;
+        // 目には AO（影）を付けない。暗所のハイライトの発光は AO の後に足す
+        if (!IsLiveToonEyeClass(shaderClass))
+        {
+            baseColor.rgb *= authoredEmissionAO.a;
+        }
+        baseColor.rgb += eyeGlow;
     }
     if (pbr)
     {
@@ -558,6 +631,7 @@ float4 MegaLightsShadePS(PSInputPostProcess input) : SV_Target
     MegaLightRaw[linearIndex] = result;
     return 0.0f;
 }
+
 
 
 

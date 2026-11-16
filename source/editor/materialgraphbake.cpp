@@ -334,6 +334,11 @@ namespace MaterialGraphBake
                 result.Warnings.push_back("GPU で評価できなかったため CPU で評価しました");
             }
         }
+        if (!result.Gpu && request.Graph.UsesCustomHlsl())
+        {
+            result.Error = request.GpuError.empty() ? "GPU evaluation failed for CustomHLSL." : request.GpuError;
+            return result;
+        }
         if (!result.Gpu)
         {
             // 参照テクスチャをフル解像度で読む（ベイク解像度の 2 倍まで。プレビュー用の 256px キャッシュは使わない）
@@ -642,6 +647,11 @@ namespace MaterialGraphBake
                 gpuDone = true;
             }
         }
+        if (!gpuDone && request.Graph.UsesCustomHlsl(request.Node))
+        {
+            result.Error = request.GpuError.empty() ? "GPU evaluation failed for CustomHLSL." : request.GpuError;
+            return result;
+        }
         TextureCache textures;
         std::vector<std::string> warnings;
         if (!gpuDone)
@@ -706,8 +716,9 @@ namespace MaterialGraphBake
         std::error_code filesystemError;
         std::filesystem::create_directories(request.File.parent_path(), filesystemError);
         const auto temporary = std::filesystem::path(request.File).replace_extension(".baking.png");
-        const auto encoding = request.Sampler == MaterialSamplerType::Color ? ProceduralIO::Encoding::Color
-                                                                            : ProceduralIO::Encoding::Linear;
+        const auto encoding = request.HeightEncoding ? ProceduralIO::Encoding::Height
+                              : request.Sampler == MaterialSamplerType::Color ? ProceduralIO::Encoding::Color
+                                                                              : ProceduralIO::Encoding::Linear;
         if (!ProceduralIO::SaveImageFile(temporary, image, encoding, result.Error))
         {
             std::filesystem::remove(temporary, filesystemError);
@@ -748,6 +759,9 @@ namespace MaterialGraphLive
             Alpha AlphaMode = Alpha::BaseColor;
             std::unordered_map<AssetHandle, std::filesystem::path> TexturePaths;
             uint64_t Signature = 0;
+            MaterialGraphGpu::Pipeline Custom;
+            bool RequiresCustom = false;
+            uint32_t BakeFlags = 0;
         };
 
         struct Entry
@@ -815,6 +829,28 @@ namespace MaterialGraphLive
                 baked |= files[slot].empty() ? 0u : (1u << slot);
             }
             source->Mask = MaterialGraphBake::TimeDependentSlots(graph, alpha) & baked;
+            source->RequiresCustom = graph.UsesCustomHlsl();
+            if (source->RequiresCustom && source->Mask && graph.Settings.LiveUpdate)
+            {
+                const auto program = MaterialGraphCompiler::GenerateGpu(graph, &MaterialManager::ResolveGraphTexture);
+                std::string error;
+                source->Custom = MaterialGraphGpu::CompileCustom(program, error);
+                source->BakeFlags = static_cast<uint32_t>(alpha);
+                for (const auto& node : graph.Nodes)
+                {
+                    if (node.Kind != MaterialNodeKind::Output)
+                    {
+                        continue;
+                    }
+                    const auto* normal = MaterialGraphEval::ResolveSource(graph, node, static_cast<size_t>(MaterialOutputPin::Normal));
+                    if (normal && normal->Kind == MaterialNodeKind::TextureSample && normal->SplitPins.empty() &&
+                        static_cast<int>(normal->Value[0]) == static_cast<int>(MaterialSamplerType::Color))
+                    {
+                        source->BakeFlags |= 4u;
+                    }
+                    break;
+                }
+            }
             source->TexturePaths = MaterialGraphBake::GraphTexturePaths(graph);
             const bool sameTextures = entry.Data && entry.Data->TexturePaths == source->TexturePaths;
             entry.Data = std::move(source);
@@ -831,7 +867,7 @@ namespace MaterialGraphLive
                         std::shared_ptr<std::unordered_map<AssetHandle,
                                                            std::shared_ptr<const MaterialGraphTextures::CpuTexture>>>
                             textures,
-                        float time)
+                        float time, const std::shared_ptr<MaterialGraphGpu::Job>& gpu)
         {
             const auto start = std::chrono::steady_clock::now();
 #ifdef _WIN32
@@ -850,7 +886,7 @@ namespace MaterialGraphLive
 #endif
             const auto& settings = source->Graph.Settings;
             const int resolution = std::clamp(settings.LiveResolution, 32, 1024);
-            MaterialGraphBake::LoadTextures(source->TexturePaths, std::clamp(resolution * 2, 256, 2048), *textures, nullptr);
+
             MaterialGraphBake::Request request;
             request.Graph = source->Graph;
             request.Mask = source->Mask;
@@ -861,10 +897,32 @@ namespace MaterialGraphLive
             request.Threads = (std::max)(1, static_cast<int>(std::thread::hardware_concurrency()) / 4);
             MaterialGraphBake::Images images;
             std::string error;
-            const auto sampler = MaterialGraphBake::MakeSampler(*textures);
-            if (!MaterialGraphBake::Evaluate(request, sampler, images, error))
+            if (gpu)
             {
-                return -1.0;
+                if (!MaterialGraphGpu::Wait(gpu, 5.0, images.Pixels))
+                {
+                    return -1.0;
+                }
+                if (source->Mask & (1u << static_cast<size_t>(MaterialTextureSlot::Emissive)))
+                {
+                    for (auto& pixel : images.Pixels[static_cast<size_t>(MaterialTextureSlot::Emissive)])
+                    {
+                        for (size_t c = 0; c < 3; ++c)
+                        {
+                            pixel[c] /= source->EmissivePeak;
+                        }
+                    }
+                }
+            }
+            else
+            {
+                MaterialGraphBake::LoadTextures(source->TexturePaths, std::clamp(resolution * 2, 256, 2048),
+                                                *textures, nullptr);
+                const auto sampler = MaterialGraphBake::MakeSampler(*textures);
+                if (!MaterialGraphBake::Evaluate(request, sampler, images, error))
+                {
+                    return -1.0;
+                }
             }
             for (size_t slot = 0; slot < kSlotCount; ++slot)
             {
@@ -1038,9 +1096,28 @@ namespace MaterialGraphLive
             }
             const float rate = std::clamp(entry.Data->Graph.Settings.LiveRate, 1.0f, 120.0f);
             entry.NextTime = time + 1.0 / rate;
-            entry.Job = std::async(std::launch::async, [data = entry.Data, textures = entry.Textures, time] {
+            std::shared_ptr<MaterialGraphGpu::Job> gpu;
+            if (entry.Data->RequiresCustom)
+            {
+                if (!entry.Data->Custom)
+                {
+                    continue;
+                }
+                MaterialGraphGpu::BakeDesc desc;
+                desc.Custom = entry.Data->Custom;
+                desc.Resolution = std::clamp(entry.Data->Graph.Settings.LiveResolution, 32, 1024);
+                desc.Time = static_cast<float>(time);
+                desc.Flags = entry.Data->BakeFlags;
+                desc.SlotMask = entry.Data->Mask;
+                gpu = MaterialGraphGpu::Submit(std::move(desc));
+                if (!gpu)
+                {
+                    continue;
+                }
+            }
+            entry.Job = std::async(std::launch::async, [data = entry.Data, textures = entry.Textures, time, gpu] {
                 BackgroundTasks::Scope task("ライブプレビューの評価");
-                return Evaluate(data, textures, static_cast<float>(time));
+                return Evaluate(data, textures, static_cast<float>(time), gpu);
             });
         }
     }
@@ -1073,5 +1150,4 @@ namespace MaterialGraphLive
         return found != g_Entries.end() ? found->second.LastSeconds : 0.0;
     }
 } // namespace MaterialGraphLive
-
 

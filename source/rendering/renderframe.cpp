@@ -22,6 +22,7 @@
 #include "rayreflections.h"
 #include "rendertargets.h"
 #include "noisecachebindings.h"
+#include "transmittanceshadows.h"
 
 void RenderFrame::BeginDraw()
 {
@@ -71,6 +72,7 @@ void RenderFrame::BeginDraw()
     ImGuiManager::Update();
 
     // UI でシーンを読み替えるとライトの EntityID も変わるため、更新後のシーンからキャッシュを作る。
+    TransmittanceShadows::PrepareFrame();
     LightingResources::BeginFrame();
     // このフレームの空 LUT は直ちに非同期コンピュートキューへ記録・送信し、前フレームの
     // グラフィックス処理と重ねる。グラフィックスキューは GPU 上で完了を待つ。

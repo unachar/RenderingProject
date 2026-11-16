@@ -71,6 +71,7 @@ class Raytracing
     // 以前は RT を OFF にしていると GI モードを選んでも何も起きなかった。
     static bool RadianceRequested();
     static bool UsesRaytracedShadows();
+    static bool NeedsRasterShadowMaps();
     static bool UsesRaytracedAmbientOcclusion();
     static bool IsActive();
     static const char* GetStatus();

@@ -10,7 +10,9 @@
 #include "world.h"
 #include "renderprofiler.h"
 #include "gpuscene/gpuscenechanges.h"
+#include "gpudriven/gpudrivenrenderer.h"
 #include <map>
+#include <unordered_map>
 #include <set>
 #include <tuple>
 #include <cmath>
@@ -68,6 +70,45 @@ namespace
     UINT g_Dispatches = 0;
     UINT64 g_Revision = 0;
     bool g_HasDisplacedPlane = false;
+    // Nanite（動的テッセレーション）で描けるかの前回の判定。変わったら GPU シーンの登録をやり直す。
+    map<EntityID, bool> g_NativeDisplacement;
+
+    // 細分化の頂点数の上限（Current / Previous × フレーム数ぶん確保するため控えめにする）
+    constexpr UINT kFallbackVertexBudget = 196608; // 通常の頂点パスで描く場合
+    constexpr UINT kNativeVertexBudget = 65536;    // Nanite で描く場合（影 / レイトレーシング用）
+    constexpr UINT kMaxSubdivision = 64;
+
+    // 三角形の UV 辺の平均長（細分化数をテクセル密度に合わせるため）。メッシュごとに一度だけ計算する。
+    float AverageUvEdge(const StaticMeshData* mesh)
+    {
+        if (!mesh || mesh->CpuVertices.size() < 3)
+        {
+            return 0;
+        }
+        static unordered_map<const StaticMeshData*, pair<size_t, float>> cache;
+        auto& entry = cache[mesh];
+        if (entry.first == mesh->CpuVertices.size() && entry.second > 0)
+        {
+            return entry.second;
+        }
+        double total = 0;
+        size_t count = 0;
+        const auto& vertices = mesh->CpuVertices;
+        for (size_t i = 0; i + 2 < vertices.size(); i += 3)
+        {
+            for (size_t edge = 0; edge < 3; ++edge)
+            {
+                const auto& a = vertices[i + edge].TexCoord;
+                const auto& b = vertices[i + (edge + 1) % 3].TexCoord;
+                const double du = double(b.x) - a.x;
+                const double dv = double(b.y) - a.y;
+                total += sqrt(du * du + dv * dv);
+                ++count;
+            }
+        }
+        entry = {vertices.size(), count ? static_cast<float>(total / count) : 0.0f};
+        return entry.second;
+    }
 
     bool Initialize()
     {
@@ -186,18 +227,21 @@ namespace
         return runtime;
     }
 
-    void DispatchGeometry(ID3D12GraphicsCommandList* commandList, const GeometryKey& key, ID3D12Resource* base,
+    // triangleList：非インデックスの三角形リスト（プリミティブ）。三角形ごとに細分化し、法線も高さから作り直す。
+    // 戻り値：細分化した（grid > 1）か
+    bool DispatchGeometry(ID3D12GraphicsCommandList* commandList, const GeometryKey& key, ID3D12Resource* base,
                           const D3D12_VERTEX_BUFFER_VIEW& view, const ProceduralMotionComponent& motion,
-                          const MaterialRuntime* displacementRuntime, bool subdividePlane = false)
+                          const MaterialRuntime* displacementRuntime, bool triangleList = false,
+                          float averageUvEdge = 0, UINT vertexBudget = kFallbackVertexBudget)
     {
         if (!base || view.StrideInBytes != sizeof(Vertex) || view.SizeInBytes == 0)
         {
-            return;
+            return false;
         }
         auto* heap = FrameConstants::GetCbvHeap();
         if (!heap)
         {
-            return;
+            return false;
         }
         const auto* displacement = displacementRuntime ? &displacementRuntime->Editing : nullptr;
         const int texture = displacementRuntime ? displacementRuntime->DisplacementTextureDescriptor : -1;
@@ -206,22 +250,32 @@ namespace
         const bool useDisplacement = heightMap && heightMap.Get() != errorMap.Get();
         if (!motion.Enabled && !useDisplacement)
         {
-            return;
+            return false;
         }
-        // Plane の各三角形を GPU で 8×8 に分割し、面の内側でも高さをサンプルする。
-        constexpr UINT planeGrid = 8;
-        const bool basePlane = subdividePlane && view.SizeInBytes / view.StrideInBytes == 6;
-        const UINT grid = useDisplacement && basePlane ? planeGrid : 1;
+        // 三角形リストは各三角形を GPU で grid×grid に分割し、面の内側でも高さをサンプルする。
+        // 以前は 6 頂点の Plane だけ 8×8 で、分割数を上げた Plane は元の頂点のままだった（ローポリの原因）。
+        //  grid = min(テクセル密度に必要な分割, 頂点数の上限から決まる分割)
+        const UINT baseVertices = view.SizeInBytes / view.StrideInBytes;
+        const bool canSubdivide = useDisplacement && triangleList && baseVertices % 3 == 0;
+        UINT grid = 1;
+        if (canSubdivide)
+        {
+            const auto description = heightMap->GetDesc();
+            const float texels = averageUvEdge * static_cast<float>((std::max)(description.Width, UINT64(description.Height)));
+            const UINT texelGrid = texels > 1.0f ? static_cast<UINT>(std::ceil(texels)) : 1u;
+            const UINT budgetGrid = static_cast<UINT>(std::floor(std::sqrt(double(vertexBudget) / (std::max)(baseVertices, 1u))));
+            grid = std::clamp((std::min)(texelGrid, budgetGrid), 1u, kMaxSubdivision);
+        }
         if (view.SizeInBytes > UINT_MAX / (grid * grid))
         {
-            return;
+            return false;
         }
         auto outputView = view;
         outputView.SizeInBytes *= grid * grid;
         FrameGeometry& geometry = g_Frames[g_FrameIndex][key];
         if (!Allocate(geometry, base, outputView))
         {
-            return;
+            return false;
         }
         const bool staticDisplacement = useDisplacement && !motion.Enabled &&
             displacement->DisplacementScroll[0] == 0 && displacement->DisplacementScroll[1] == 0;
@@ -229,7 +283,7 @@ namespace
             geometry.StaticScale == displacement->DisplacementScale)
         {
             geometry.Revision = g_Revision;
-            return;
+            return grid > 1;
         }
 
         History& history = g_History[key];
@@ -238,7 +292,7 @@ namespace
         const bool reset = !history.Valid || history.BaseAddress != view.BufferLocation || motion.Time < history.Time;
         constants.Previous = reset ? constants.Current : history.Motion;
         constants.Geometry = {outputView.SizeInBytes / view.StrideInBytes, view.StrideInBytes,
-                              useDisplacement ? 1u : 0u, grid};
+                              (useDisplacement ? 1u : 0u) | (useDisplacement && triangleList ? 2u : 0u), grid};
         if (useDisplacement)
         {
             const double now = motion.Time;
@@ -253,7 +307,7 @@ namespace
         const CD3DX12_RANGE noRead(0, 0);
         if (FAILED(geometry.ConstantBuffer->Map(0, &noRead, &mapped)))
         {
-            return;
+            return false;
         }
         memcpy(mapped, &constants, sizeof(constants));
         geometry.ConstantBuffer->Unmap(0, nullptr);
@@ -306,6 +360,7 @@ namespace
         geometry.StaticTexture = staticDisplacement ? texture : -1;
         geometry.StaticScale = staticDisplacement ? displacement->DisplacementScale : 0;
         ++g_Dispatches;
+        return grid > 1;
     }
 
     bool Resolve(const GeometryKey& key, VertexDeformationView& output)
@@ -454,16 +509,44 @@ void VertexDeformation::PrepareFrame(ID3D12GraphicsCommandList* commandList, UIN
             const GeometryKey key(entity, kPrimitiveMesh, -1);
             live.insert(key);
             const auto* displacement = DisplacementMaterial(entity, 0);
-            const bool isPlane = mesh.PrimitiveType == static_cast<int>(ObjectType::PLANE);
-            hasDisplacedPlane |= isPlane && displacement != nullptr;
-            DispatchGeometry(commandList, key, mesh.VertexBuffer.Get(), mesh.VertexBufferView, motion,
-                             displacement, isPlane);
+            // Nanite で描けるものはメッシュシェーダーが画面に合わせて細分化する。ここでの細分化は影 / レイトレーシング用
+            const bool native = displacement && GPUDrivenRenderer::CanDrawNativeDisplacement(entity);
+            const bool subdivided =
+                DispatchGeometry(commandList, key, mesh.VertexBuffer.Get(), mesh.VertexBufferView, motion, displacement,
+                                 true, AverageUvEdge(mesh.NaniteMesh.get()),
+                                 native ? kNativeVertexBudget : kFallbackVertexBudget);
+            hasDisplacedPlane |= displacement != nullptr && subdivided && !native;
         }
+    }
+    // Nanite で描けるかが変わったエンティティは GPU シーンの対応可否（SupportsEntity）を判定し直す
+    for (EntityID entity : candidates)
+    {
+        const bool requested = IsRequested(entity);
+        const bool native = requested && GPUDrivenRenderer::CanDrawNativeDisplacement(entity);
+        const auto found = g_NativeDisplacement.find(entity);
+        if (!requested)
+        {
+            if (found != g_NativeDisplacement.end())
+            {
+                g_NativeDisplacement.erase(found);
+                GpuSceneChanges::Notify(entity, GpuSceneDirtyFlags::Material);
+            }
+            continue;
+        }
+        if (found == g_NativeDisplacement.end() || found->second != native)
+        {
+            g_NativeDisplacement[entity] = native;
+            GpuSceneChanges::Notify(entity, GpuSceneDirtyFlags::Material);
+        }
+    }
+    for (auto it = g_NativeDisplacement.begin(); it != g_NativeDisplacement.end();)
+    {
+        it = candidates.count(it->first) ? next(it) : g_NativeDisplacement.erase(it);
     }
     if (hasDisplacedPlane != g_HasDisplacedPlane)
     {
         g_HasDisplacedPlane = hasDisplacedPlane;
-        for (EntityID entity : World::GetView<StaticModelComponent, MaterialComponent>())
+        for (EntityID entity : World::GetView<MaterialComponent>())
         {
             if (IsRequested(entity))
             {
@@ -595,9 +678,11 @@ void VertexDeformation::Shutdown()
     g_Dispatches = 0;
     g_Revision = 0;
     g_HasDisplacedPlane = false;
+    g_NativeDisplacement.clear();
 }
 
 UINT VertexDeformation::GetDispatchCount()
 {
     return g_Dispatches;
 }
+

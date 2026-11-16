@@ -145,7 +145,7 @@ namespace
         XMFLOAT4 SkySunDirection{};
         XMFLOAT4 SkyParameters{};
         XMFLOAT4 LightIesProfiles[RendererState::g_kMAX_SHADER_LIGHTS]{}; // z: shadow source radius (m)
-        XMFLOAT4 LiveToonStyle[8]{}; // livetoonstyle.h（HLSL: LiveToonStyle0..7）
+        XMFLOAT4 LiveToonStyle[::LiveToonStyle::kVectorCount]{}; // livetoonstyle.h（HLSL: LiveToonStyle0..9）
         XMFLOAT4 ReflectionProbeCenters[8]{};
         XMFLOAT4 ReflectionProbeSettings[8]{};
         // x = テクスチャ Mip LOD バイアス、y = 2^x（texturemipbias.h。HLSL: TextureSamplingParams）
@@ -304,7 +304,7 @@ namespace
             }
             sort(orderedLights.begin(), orderedLights.end());
         }
-        const bool rayTracedShadows = Raytracing::UsesRaytracedShadows(); // ループの外で 1 回だけ
+        const bool needsRasterShadowMaps = Raytracing::NeedsRasterShadowMaps();
         for (const auto& ordered : orderedLights)
         {
             const EntityID entity = ordered.second;
@@ -325,23 +325,17 @@ namespace
             }
             const UINT shadowLightBudget =
                 min(static_cast<UINT>(RendererSettings::GetShadowLightBudget()), RendererState::g_kMAX_SHADOW_LIGHTS);
-            // 負荷削減：ローカルライトのシャドウマップを作らない場合
-            //   ・DXR 影モード：SampleSurfaceShadowMap はレイトレースした影を返すので、シャドウマップは読まれない
-            //   ・視錐台外 / 遠い / 小さい / 見えている面に届かない（MegaLights の GPU 判定）ライト
+            // ラスタの影が必要な場合も、寄与しないローカルライトのマップは省略する。
             bool skipShadowMap = false;
-            if (light.CastShadow && light.Type != LightType::Directional)
+            if (needsRasterShadowMaps && light.CastShadow && light.Type != LightType::Directional)
             {
-                const auto& culling = RenderCulling::GetSettings();
-                skipShadowMap = (culling.SkipRayTracedShadowMaps && rayTracedShadows) ||
-                                RenderCulling::LightWeight(transform.Position, LightInfluenceRadius(light), false) <= 0.0f ||
-                                (rayTracedShadows && culling.LightOcclusionCulling &&
-                                 MegaLights::IsLightOccluded(entity));
+                skipShadowMap = RenderCulling::LightWeight(transform.Position, LightInfluenceRadius(light), false) <= 0.0f;
                 if (skipShadowMap)
                 {
                     ++RenderCulling::MutableStats().ShadowMapsSkipped;
                 }
             }
-            if (light.CastShadow && !skipShadowMap && g_ShadowLightCount < shadowLightBudget)
+            if (needsRasterShadowMaps && light.CastShadow && !skipShadowMap && g_ShadowLightCount < shadowLightBudget)
             {
                 RuntimeLightState shadowLight{};
                 shadowLight.Component = light;
@@ -691,6 +685,7 @@ namespace
                         cacheEntry.ContentKey = pageContentKey;
                         cacheEntry.StaticContentKey = staticContentKey;
                         cacheEntry.StaticValid = g_StaticShadowCacheAvailable;
+                        // DXR 補助ページには不透明物が入らないため、ラスタ専用モードへ持ち越さない。
                         cacheEntry.Valid = !Raytracing::UsesRaytracedShadows();
                     }
                 }
@@ -2219,6 +2214,7 @@ bool LightingResources::GetShadowPassInfo(UINT shadowIndex, UINT& layer, D3D12_V
     clearLayer = pass.ClearLayer;
     return true;
 }
+
 
 
 

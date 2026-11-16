@@ -1,4 +1,4 @@
-﻿#pragma once
+#pragma once
 #include "materialasset.h"
 #include <array>
 #include <cstdint>
@@ -13,7 +13,9 @@ enum class MaterialGraphType
     Vector3 = 3,
     Vector4 = 4,
     Numeric = 0,
-    Shading = 5
+    Shading = 5,
+    TextureObject = 6,
+    MaterialAttributes = 7
 };
 enum class MaterialNodeKind
 {
@@ -171,7 +173,9 @@ enum class MaterialNodeKind
     LiveToonHairHighlight,
     ParallaxOcclusionMapping,
     DisplacementMapping,
-    ParticleAttribute
+    ParticleAttribute,
+    CustomHLSL,
+    TextureObject
 };
 
 // Convert To Solid の方式（node.Value[0]）
@@ -202,7 +206,7 @@ inline bool IsConvertTextureNode(MaterialNodeKind kind);
 
 inline bool UsesNodeTexture(MaterialNodeKind kind)
 {
-    return kind == MaterialNodeKind::TextureSample || kind == MaterialNodeKind::ConvertToTexture ||
+    return kind == MaterialNodeKind::TextureObject || kind == MaterialNodeKind::TextureSample || kind == MaterialNodeKind::ConvertToTexture ||
            kind == MaterialNodeKind::ConvertToSolid || kind == MaterialNodeKind::TriplanarTexture ||
            kind == MaterialNodeKind::ParallaxOcclusionMapping || kind == MaterialNodeKind::DisplacementMapping ||
            IsConvertTextureNode(kind);
@@ -343,6 +347,29 @@ struct MaterialNodeDefinition
     std::vector<MaterialGraphInput> Inputs;
 };
 
+struct MaterialCustomOutput
+{
+    std::string Name;
+    MaterialGraphType Type = MaterialGraphType::Scalar;
+};
+
+struct MaterialCustomDefine
+{
+    std::string Name;
+    std::string Value;
+};
+
+struct MaterialCustomHlsl
+{
+    std::string Code = "return 0;";
+    MaterialGraphType OutputType = MaterialGraphType::Scalar;
+    std::vector<std::string> Inputs;
+    std::vector<MaterialCustomOutput> Outputs;
+    std::vector<MaterialCustomDefine> Defines;
+    std::vector<std::string> Includes;
+    bool PixelDiscard = false;
+};
+
 struct MaterialGraphNode
 {
     uint64_t Id = 0;
@@ -352,13 +379,17 @@ struct MaterialGraphNode
     AssetHandle Texture = 0;
     std::vector<uint64_t> InputPins;
     uint64_t OutputPin = 0;
+    MaterialCustomHlsl Custom;
     std::array<float, 2> Position{};
     std::array<float, 2> GroupSize{400.0f, 250.0f};
     float Width = 0.0f;  // ノード本体の幅（0 = 既定）。右端 / 右下のグリップで変更する
     float Height = 0.0f; // ノード本体の高さ（0 = 内容に合わせる）。下端 / 右下のグリップで変更する
     std::string Comment; // ノードの上に表示するコメント（UE のノードコメント）
+    // ノードのプレビューを閉じているか（グラフと一緒に保存。開き直しても閉じたまま。手動で開くまで閉じる）
+    bool PreviewCollapsed = false;
     // 出力ピンの分割（UE の Split Struct Pin）。空 = 分割なし。要素 = X / Y / Z / W の出力ピン
-    // 分割中は OutputPin（まとめた出力）は表示されず、接続もできない
+    // 分割中は OutputPin（まとめた出力）は表示されず、接続もできない。
+    // CustomHLSL は追加出力にこのピン ID 配列を使い、メイン出力も表示する。
     std::vector<uint64_t> SplitPins;
     // 未接続の入力ピンの値（UE と同じく、ピンの横のボックスで編集する）。添字 = 入力ピン。NaN = 定義の既定値
     std::vector<float> PinValues;
@@ -449,6 +480,10 @@ class MaterialGraph
     void SetMode(MaterialGraphMode mode);
     uint64_t AddNode(MaterialNodeKind kind, float x, float y);
     bool RemoveNode(uint64_t node);
+    bool UsesCustomHlsl(uint64_t target = 0, bool pixelDiscardOnly = false) const;
+    void AddCustomPin(MaterialGraphNode& node, bool output);
+    void RemoveCustomPin(MaterialGraphNode& node, bool output, size_t index);
+    static MaterialGraphType InputType(const MaterialGraphNode& node, size_t index);
     bool CanConnect(uint64_t source, uint64_t target, std::string& error) const;
     // エディターでの新規接続用：CanConnect に加えて、マテリアルモードで使えないピンを拒否する
     bool CanConnectActive(uint64_t source, uint64_t target, std::string& error) const;
@@ -478,3 +513,4 @@ class MaterialGraph
     MaterialGraphType OutputType(uint64_t node, std::vector<uint64_t>& visiting) const;
     MaterialGraphType SourcePinType(uint64_t pin, std::vector<uint64_t>& visiting) const;
 };
+

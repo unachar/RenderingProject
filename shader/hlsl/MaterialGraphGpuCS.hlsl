@@ -224,6 +224,65 @@ float4 ShadeOutput(MaterialGraphVmOutput graph, PreviewPoint pt, uint2 p)
     return float4(LinearToSrgb(color), 1);
 }
 
+#ifdef MG_CUSTOM_SOURCE
+static bool MG_CustomDiscarded = false;
+void MG_CustomClip(float x) { MG_CustomDiscarded = MG_CustomDiscarded || x < 0; }
+void MG_CustomClip(float2 x) { MG_CustomDiscarded = MG_CustomDiscarded || any(x < 0); }
+void MG_CustomClip(float3 x) { MG_CustomDiscarded = MG_CustomDiscarded || any(x < 0); }
+void MG_CustomClip(float4 x) { MG_CustomDiscarded = MG_CustomDiscarded || any(x < 0); }
+#ifdef MG_CUSTOM_PIXEL_DISCARD
+#define clip(x) MG_CustomClip(x)
+#define discard MG_CustomClip(-1.0)
+#endif
+#include MG_CUSTOM_SOURCE
+#ifdef MG_CUSTOM_PIXEL_DISCARD
+#undef clip
+#undef discard
+#endif
+#endif
+
+MaterialGraphVmOutput EvaluateEditorGraph(PreviewPoint samplePoint)
+{
+#ifndef MG_CUSTOM_SOURCE
+    return EvaluateMaterialGraphVm(1u, samplePoint.Input, g_GraphSampler);
+#else
+    MaterialGraphContext context = (MaterialGraphContext)0;
+    context.UV = samplePoint.Input.UV;
+    context.WorldPosition = samplePoint.Input.WorldPos;
+    context.WorldNormal = samplePoint.Input.Normal;
+    context.CameraVector = SafeNormalizeCommon(samplePoint.Input.CameraPos - samplePoint.Input.WorldPos, float3(0, 0, -1));
+    context.Tangent = samplePoint.Tangent;
+    context.Bitangent = samplePoint.Bitangent;
+    context.Time = g_Time;
+    context.FaceSign = samplePoint.Input.FaceSign;
+    MaterialGraphVmOutput result = (MaterialGraphVmOutput)0;
+    result.Active = true;
+#ifdef MG_CUSTOM_MATERIAL
+    GeneratedMaterial value = EvaluateMaterialGraph(context, g_GraphSampler);
+    result.BaseColor = value.BaseColor;
+    result.Metallic = value.Metallic;
+    result.Roughness = value.Roughness;
+    result.Normal = value.Normal;
+    result.Emissive = value.Emissive;
+    result.Opacity = value.Opacity;
+    result.OpacityMask = value.OpacityMask;
+    result.AO = value.AO;
+    result.Height = value.Height;
+    result.NormalIntensity = value.NormalIntensity;
+    result.Transmission = value.Transmission;
+    if (MG_CustomDiscarded)
+    {
+        result.BaseColor.a = 0;
+        result.Opacity = 0;
+        result.OpacityMask = 0;
+    }
+#else
+    result.BaseColor = EvaluateMaterialNode(context, g_GraphSampler);
+#endif
+    return result;
+#endif
+}
+
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID)
 {
@@ -246,8 +305,14 @@ void main(uint3 id : SV_DispatchThreadID)
         float4 color = float4(0, 0, 0, 0);
         if (pt.Valid)
         {
-            MaterialGraphVmOutput graph = EvaluateMaterialGraphVm(1u, pt.Input, g_GraphSampler);
+            MaterialGraphVmOutput graph = EvaluateEditorGraph(pt);
             color = g_Mode == 2u ? ShadeOutput(graph, pt, p) : EncodeNode(graph.BaseColor);
+#ifdef MG_CUSTOM_SOURCE
+            if (MG_CustomDiscarded)
+            {
+                color = 0;
+            }
+#endif
         }
         PreviewOutput[uint2(g_CellX, g_CellY) + p] = color;
         return;
@@ -260,13 +325,13 @@ void main(uint3 id : SV_DispatchThreadID)
         // 発光の動的ベイク：模様（UV / 位置）は通常のベイクと同じ点で評価し、
         // カメラ位置・距離・深度・時刻だけを実際の値にする。正規化せず HDR のまま書く（RGBA16F）
         pt.Input.CameraPos = g_ViewCamera;
-        MaterialGraphVmOutput dynamicGraph = EvaluateMaterialGraphVm(1u, pt.Input, g_GraphSampler);
+        MaterialGraphVmOutput dynamicGraph = EvaluateEditorGraph(pt);
         float3 e = dynamicGraph.Emissive;
         e = float3(isfinite(e.x) ? max(e.x, 0) : 0, isfinite(e.y) ? max(e.y, 0) : 0, isfinite(e.z) ? max(e.z, 0) : 0);
         BakeOutput[uint3(p, 0)] = float4(min(e, 65504.0f), 1);
         return;
     }
-    MaterialGraphVmOutput graph = EvaluateMaterialGraphVm(1u, pt.Input, g_GraphSampler);
+    MaterialGraphVmOutput graph = EvaluateEditorGraph(pt);
     if (g_Mode == 4u)
     {
         float4 value = graph.BaseColor; // Expand 済みではない：成分数で揃える

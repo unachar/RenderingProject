@@ -59,21 +59,22 @@ static bool ShouldCastShadow(EntityID entity, bool transmission = false)
     {
         return false;
     }
+    const bool rayGeometry = !ComponentManager::HasComponent<SpriteComponent>(entity);
     if (!Registry::HasComponent(entity, ComponentType::MATERIAL))
     {
-        return true;
+        return MaterialSystem::CastsShadowInPass(DefaultMaterial(), transmission, rayGeometry);
     }
 
     const auto& material = MaterialManager::Resolve(ComponentManager::GetComponentUnchecked<MaterialComponent>(entity));
     const auto& source = ComponentManager::GetComponentUnchecked<MaterialComponent>(entity);
     for (size_t slot = 0; slot < source.MaterialSlots.size(); ++slot)
     {
-        if (MaterialSystem::CastsShadowInPass(MaterialManager::Resolve(source, slot), transmission))
+        if (MaterialSystem::CastsShadowInPass(MaterialManager::Resolve(source, slot), transmission, rayGeometry))
         {
             return true;
         }
     }
-    return MaterialSystem::CastsShadowInPass(material, transmission);
+    return MaterialSystem::CastsShadowInPass(material, transmission, rayGeometry);
 }
 
 static bool ShouldDrawToonOutline(EntityID entity)

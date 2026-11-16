@@ -1,4 +1,4 @@
-﻿#include "pch.h"
+#include "pch.h"
 #include "niagarawindow.h"
 #include "../effects/niagara.h"
 #include "editorpreferences.h"
@@ -8,6 +8,7 @@
 #include <functional>
 #include "editorworkspace.h"
 #include "materialmanager.h"
+#include "materialgrapheditor.h"
 #include "assetthumbnailmanager.h"
 #include "assetbrowserlisting.h"
 #include "thumbnailvalidation.h"
@@ -1849,12 +1850,31 @@ void ImGuiManager::CreateAssetFile(const filesystem::path& path)
     }
     if (AssetRegistry::Classify(path) == AssetType::Material)
     {
+        // 新規マテリアルは常に白のプレーン（既定の MaterialAssetData + 既定グラフ）から始める。
+        // 以前は、削除したマテリアルと同じ名前で作ると残っていた付属ファイルを拾っていた：
+        //  ・.meta（GUID）→ 同じハンドル → 前のグラフの復元データ / 編集中グラフ / ランタイムが復活
+        //  ・.graph.json / _GraphBake → 前のノード配置やベイク画像がそのまま読み込まれる
+        // .material が存在しない時点の付属ファイルは孤立しているので、作成前に消して新しい GUID を振る。
+        {
+            error_code companionError;
+            for (const wchar_t* suffix : {L".meta", L".graph.json", L".graph.json.meta", L".graph.recovery.json"})
+            {
+                filesystem::remove(filesystem::path(path.wstring() + suffix), companionError);
+            }
+            const filesystem::path bakeDirectory =
+                path.parent_path() / filesystem::path(path.stem().wstring() + L"_GraphBake");
+            filesystem::remove_all(bakeDirectory, companionError);
+        }
         string error;
         if (MaterialSerializer::Save(path, MaterialAssetData{}, error))
         {
             const auto handle = MaterialManager::Registry().Register(path, AssetType::Material, error);
             if (handle != 0)
             {
+                // 念のため、同じハンドルに残っているキャッシュも初期状態にする
+                MaterialGraphEditor::ForgetMaterial(handle);
+                MaterialManager::Revert(handle); // ディスク上の既定値（白）を読み直す
+                MaterialManager::Discard(handle);
                 AddLog("Material created: %s", path.generic_string().c_str());
                 OpenMaterialAsset(handle);
             }
@@ -2997,3 +3017,4 @@ void ImGuiManager::ShowNiagaraAsset(const filesystem::path& path)
     m_ShowNiagaraWindow = true;
     NiagaraWindow::Open(path);
 }
+

@@ -1,0 +1,1413 @@
+{
+  "editor" : "{\"nodes\":{\"node:1\":{\"location\":{\"x\":2360,\"y\":100}},\"node:100\":{\"location\":{\"x\":680,\"y\":832}},\"node:105\":{\"location\":{\"x\":904,\"y\":851}},\"node:115\":{\"location\":{\"x\":1118,\"y\":128}},\"node:122\":{\"location\":{\"x\":1306,\"y\":122}},\"node:127\":{\"location\":{\"x\":1640,\"y\":100}},\"node:139\":{\"location\":{\"x\":1304,\"y\":348}},\"node:153\":{\"location\":{\"x\":1874,\"y\":155}},\"node:159\":{\"location\":{\"x\":-120,\"y\":1205}},\"node:161\":{\"location\":{\"x\":152,\"y\":1050}},\"node:165\":{\"location\":{\"x\":152,\"y\":1178}},\"node:169\":{\"location\":{\"x\":152,\"y\":1290}},\"node:176\":{\"location\":{\"x\":376,\"y\":1107}},\"node:184\":{\"location\":{\"x\":840,\"y\":1064}},\"node:189\":{\"location\":{\"x\":584,\"y\":1091}},\"node:196\":{\"location\":{\"x\":1144,\"y\":1028}},\"node:219\":{\"location\":{\"x\":1928,\"y\":1068}},\"node:226\":{\"location\":{\"x\":1272,\"y\":1112}},\"node:231\":{\"location\":{\"x\":1480,\"y\":1136}},\"node:236\":{\"location\":{\"x\":1688,\"y\":1155}},\"node:259\":{\"location\":{\"x\":1576,\"y\":712}},\"node:266\":{\"location\":{\"x\":1779,\"y\":719}},\"node:271\":{\"location\":{\"x\":1864,\"y\":408}},\"node:276\":{\"location\":{\"x\":1928,\"y\":764}},\"node:283\":{\"location\":{\"x\":2141,\"y\":394}},\"node:290\":{\"location\":{\"x\":2185,\"y\":942}},\"node:37\":{\"location\":{\"x\":309,\"y\":192}},\"node:42\":{\"location\":{\"x\":-296,\"y\":531}},\"node:44\":{\"location\":{\"x\":-24,\"y\":376}},\"node:49\":{\"location\":{\"x\":-24,\"y\":504}},\"node:54\":{\"location\":{\"x\":-24,\"y\":616}},\"node:59\":{\"location\":{\"x\":264,\"y\":435}},\"node:67\":{\"location\":{\"x\":552,\"y\":388}},\"node:73\":{\"location\":{\"x\":776,\"y\":291}},\"node:89\":{\"location\":{\"x\":1160,\"y\":764}},\"node:95\":{\"location\":{\"x\":456,\"y\":812}}},\"selection\":[\"node:122\"],\"view\":{\"scroll\":{\"x\":-187.000030517578125,\"y\":-46.000030517578125},\"visible_rect\":{\"max\":{\"x\":1886.6668701171875,\"y\":1058.666748046875},\"min\":{\"x\":-249.333358764648438,\"y\":-61.3333396911621094}},\"zoom\":0.749999940395355225}}",
+  "links" : 
+  [
+    {
+      "id" : 48,
+      "source" : 43,
+      "target" : 45
+    },
+    {
+      "id" : 53,
+      "source" : 43,
+      "target" : 50
+    },
+    {
+      "id" : 58,
+      "source" : 43,
+      "target" : 55
+    },
+    {
+      "id" : 64,
+      "source" : 47,
+      "target" : 60
+    },
+    {
+      "id" : 65,
+      "source" : 52,
+      "target" : 61
+    },
+    {
+      "id" : 66,
+      "source" : 57,
+      "target" : 62
+    },
+    {
+      "id" : 71,
+      "source" : 41,
+      "target" : 68
+    },
+    {
+      "id" : 72,
+      "source" : 63,
+      "target" : 69
+    },
+    {
+      "id" : 88,
+      "source" : 70,
+      "target" : 74
+    },
+    {
+      "id" : 110,
+      "source" : 99,
+      "target" : 91
+    },
+    {
+      "id" : 111,
+      "source" : 104,
+      "target" : 92
+    },
+    {
+      "id" : 112,
+      "source" : 109,
+      "target" : 93
+    },
+    {
+      "id" : 113,
+      "source" : 87,
+      "target" : 90
+    },
+    {
+      "id" : 121,
+      "source" : 87,
+      "target" : 116
+    },
+    {
+      "id" : 126,
+      "source" : 120,
+      "target" : 123
+    },
+    {
+      "id" : 131,
+      "source" : 125,
+      "target" : 128
+    },
+    {
+      "id" : 144,
+      "source" : 143,
+      "target" : 129
+    },
+    {
+      "id" : 157,
+      "source" : 130,
+      "target" : 154
+    },
+    {
+      "id" : 173,
+      "source" : 160,
+      "target" : 162
+    },
+    {
+      "id" : 174,
+      "source" : 160,
+      "target" : 166
+    },
+    {
+      "id" : 175,
+      "source" : 160,
+      "target" : 170
+    },
+    {
+      "id" : 181,
+      "source" : 168,
+      "target" : 178
+    },
+    {
+      "id" : 182,
+      "source" : 164,
+      "target" : 177
+    },
+    {
+      "id" : 183,
+      "source" : 172,
+      "target" : 179
+    },
+    {
+      "id" : 194,
+      "source" : 193,
+      "target" : 185
+    },
+    {
+      "id" : 195,
+      "source" : 180,
+      "target" : 186
+    },
+    {
+      "id" : 211,
+      "source" : 187,
+      "target" : 197
+    },
+    {
+      "id" : 225,
+      "source" : 210,
+      "target" : 220
+    },
+    {
+      "id" : 241,
+      "source" : 240,
+      "target" : 223
+    },
+    {
+      "id" : 242,
+      "source" : 235,
+      "target" : 222
+    },
+    {
+      "id" : 243,
+      "source" : 230,
+      "target" : 221
+    },
+    {
+      "id" : 265,
+      "source" : 210,
+      "target" : 260
+    },
+    {
+      "id" : 270,
+      "source" : 264,
+      "target" : 267
+    },
+    {
+      "id" : 275,
+      "source" : 269,
+      "target" : 272
+    },
+    {
+      "id" : 281,
+      "source" : 280,
+      "target" : 273
+    },
+    {
+      "id" : 287,
+      "source" : 156,
+      "target" : 284
+    },
+    {
+      "id" : 288,
+      "source" : 274,
+      "target" : 285
+    },
+    {
+      "id" : 289,
+      "source" : 286,
+      "target" : 6
+    },
+    {
+      "id" : 294,
+      "source" : 224,
+      "target" : 292
+    },
+    {
+      "id" : 295,
+      "source" : 94,
+      "target" : 291
+    },
+    {
+      "id" : 296,
+      "source" : 293,
+      "target" : 2
+    }
+  ],
+  "nodeNames" : 2,
+  "nodes" : 
+  [
+    {
+      "id" : 1,
+      "inputs" : 
+      [
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19,
+        20,
+        21,
+        22,
+        23,
+        24
+      ],
+      "kind" : "Material Output",
+      "name" : "Material Output",
+      "output" : 0,
+      "pinValues" : 
+      {
+        "2" : 0.18000000715255737
+      },
+      "position" : 
+      [
+        2360.0,
+        100.0
+      ],
+      "size" : 
+      [
+        400.0,
+        250.0
+      ],
+      "texture" : "guid:0000000000000000",
+      "value" : 
+      [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id" : 37,
+      "inputs" : 
+      [
+        38,
+        39,
+        40
+      ],
+      "kind" : "Solid Coordinate",
+      "name" : "Solid Coordinate",
+      "output" : 41,
+      "position" : 
+      [
+        309.0,
+        192.0
+      ],
+      "preview_collapsed" : true,
+      "size" : 
+      [
+        400.0,
+        250.0
+      ],
+      "texture" : "guid:0000000000000000",
+      "value" : 
+      [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id" : 42,
+      "inputs" : [],
+      "kind" : "Time",
+      "name" : "Time",
+      "output" : 43,
+      "position" : 
+      [
+        -296.0,
+        531.0
+      ],
+      "size" : 
+      [
+        400.0,
+        250.0
+      ],
+      "texture" : "guid:0000000000000000",
+      "value" : 
+      [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id" : 44,
+      "inputs" : 
+      [
+        45,
+        46
+      ],
+      "kind" : "Multiply",
+      "name" : "Multiply",
+      "output" : 47,
+      "pinValues" : 
+      {
+        "1" : 0.039999999105930328
+      },
+      "position" : 
+      [
+        -24.0,
+        376.0
+      ],
+      "preview_collapsed" : true,
+      "size" : 
+      [
+        400.0,
+        250.0
+      ],
+      "texture" : "guid:0000000000000000",
+      "value" : 
+      [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id" : 49,
+      "inputs" : 
+      [
+        50,
+        51
+      ],
+      "kind" : "Multiply",
+      "name" : "Multiply",
+      "output" : 52,
+      "pinValues" : 
+      {
+        "1" : 0.014999999664723873
+      },
+      "position" : 
+      [
+        -24.0,
+        504.0
+      ],
+      "preview_collapsed" : true,
+      "size" : 
+      [
+        400.0,
+        250.0
+      ],
+      "texture" : "guid:0000000000000000",
+      "value" : 
+      [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id" : 54,
+      "inputs" : 
+      [
+        55,
+        56
+      ],
+      "kind" : "Multiply",
+      "name" : "Multiply",
+      "output" : 57,
+      "pinValues" : 
+      {
+        "1" : 0.019999999552965164
+      },
+      "position" : 
+      [
+        -24.0,
+        616.0
+      ],
+      "preview_collapsed" : true,
+      "size" : 
+      [
+        400.0,
+        250.0
+      ],
+      "texture" : "guid:0000000000000000",
+      "value" : 
+      [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id" : 59,
+      "inputs" : 
+      [
+        60,
+        61,
+        62
+      ],
+      "kind" : "Constant3Vector",
+      "name" : "Constant3Vector",
+      "output" : 63,
+      "position" : 
+      [
+        264.0,
+        435.0
+      ],
+      "size" : 
+      [
+        400.0,
+        250.0
+      ],
+      "texture" : "guid:0000000000000000",
+      "value" : 
+      [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id" : 67,
+      "inputs" : 
+      [
+        68,
+        69
+      ],
+      "kind" : "Add",
+      "name" : "Add",
+      "output" : 70,
+      "position" : 
+      [
+        552.0,
+        388.0
+      ],
+      "preview_collapsed" : true,
+      "size" : 
+      [
+        400.0,
+        250.0
+      ],
+      "texture" : "guid:0000000000000000",
+      "value" : 
+      [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id" : 73,
+      "inputs" : 
+      [
+        74,
+        75,
+        76,
+        77,
+        78,
+        79,
+        80,
+        81,
+        82,
+        83,
+        84,
+        85,
+        86
+      ],
+      "kind" : "Solid Pattern",
+      "name" : "Solid Pattern",
+      "output" : 87,
+      "pinValues" : 
+      {
+        "1" : 4.0,
+        "10" : 0.30000001192092896,
+        "11" : 1.6000000238418579,
+        "2" : 6.0,
+        "9" : 0.55000001192092896
+      },
+      "position" : 
+      [
+        776.0,
+        291.0
+      ],
+      "size" : 
+      [
+        400.0,
+        250.0
+      ],
+      "texture" : "guid:0000000000000000",
+      "value" : 
+      [
+        5.0,
+        5.0,
+        0.0,
+        1337.0
+      ]
+    },
+    {
+      "id" : 89,
+      "inputs" : 
+      [
+        90,
+        91,
+        92,
+        93
+      ],
+      "kind" : "Three Color Ramp",
+      "name" : "Three Color Ramp",
+      "output" : 94,
+      "position" : 
+      [
+        1160.0,
+        764.0
+      ],
+      "preview_collapsed" : true,
+      "size" : 
+      [
+        400.0,
+        250.0
+      ],
+      "texture" : "guid:0000000000000000",
+      "value" : 
+      [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id" : 95,
+      "inputs" : 
+      [
+        96,
+        97,
+        98
+      ],
+      "kind" : "Constant3Vector",
+      "name" : "Constant3Vector",
+      "output" : 99,
+      "position" : 
+      [
+        456.0,
+        812.0
+      ],
+      "size" : 
+      [
+        400.0,
+        250.0
+      ],
+      "texture" : "guid:0000000000000000",
+      "value" : 
+      [
+        0.023529412224888802,
+        0.047058824449777603,
+        0.14117647707462311,
+        0.0
+      ]
+    },
+    {
+      "id" : 100,
+      "inputs" : 
+      [
+        101,
+        102,
+        103
+      ],
+      "kind" : "Constant3Vector",
+      "name" : "Constant3Vector",
+      "output" : 104,
+      "position" : 
+      [
+        680.0,
+        832.0
+      ],
+      "size" : 
+      [
+        400.0,
+        250.0
+      ],
+      "texture" : "guid:0000000000000000",
+      "value" : 
+      [
+        0.090196080505847931,
+        0.41960784792900085,
+        0.58039218187332153,
+        0.0
+      ]
+    },
+    {
+      "id" : 105,
+      "inputs" : 
+      [
+        106,
+        107,
+        108
+      ],
+      "kind" : "Constant3Vector",
+      "name" : "Constant3Vector",
+      "output" : 109,
+      "position" : 
+      [
+        904.0,
+        851.0
+      ],
+      "size" : 
+      [
+        400.0,
+        250.0
+      ],
+      "texture" : "guid:0000000000000000",
+      "value" : 
+      [
+        0.43921568989753723,
+        0.93725490570068359,
+        1.0,
+        0.0
+      ]
+    },
+    {
+      "id" : 115,
+      "inputs" : 
+      [
+        116,
+        117,
+        118,
+        119
+      ],
+      "kind" : "Render Soft Band",
+      "name" : "Render Soft Band",
+      "output" : 120,
+      "pinValues" : 
+      {
+        "1" : 0.72000002861022949,
+        "2" : 0.079999998211860657,
+        "3" : 0.059999998658895493
+      },
+      "position" : 
+      [
+        1118.0,
+        128.0
+      ],
+      "preview_collapsed" : true,
+      "size" : 
+      [
+        400.0,
+        250.0
+      ],
+      "texture" : "guid:0000000000000000",
+      "value" : 
+      [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id" : 122,
+      "inputs" : 
+      [
+        123,
+        124
+      ],
+      "kind" : "Power",
+      "name" : "Power",
+      "output" : 125,
+      "position" : 
+      [
+        1306.0,
+        122.0
+      ],
+      "preview_collapsed" : true,
+      "size" : 
+      [
+        400.0,
+        250.0
+      ],
+      "texture" : "guid:0000000000000000",
+      "value" : 
+      [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id" : 127,
+      "inputs" : 
+      [
+        128,
+        129
+      ],
+      "kind" : "Multiply",
+      "name" : "Multiply",
+      "output" : 130,
+      "position" : 
+      [
+        1640.0,
+        100.0
+      ],
+      "preview_collapsed" : true,
+      "size" : 
+      [
+        400.0,
+        250.0
+      ],
+      "texture" : "guid:0000000000000000",
+      "value" : 
+      [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id" : 139,
+      "inputs" : 
+      [
+        140,
+        141,
+        142
+      ],
+      "kind" : "Constant3Vector",
+      "name" : "Constant3Vector",
+      "output" : 143,
+      "position" : 
+      [
+        1304.0,
+        348.0
+      ],
+      "size" : 
+      [
+        400.0,
+        250.0
+      ],
+      "texture" : "guid:0000000000000000",
+      "value" : 
+      [
+        0.19215686619281769,
+        0.87450981140136719,
+        1.0,
+        0.0
+      ]
+    },
+    {
+      "id" : 153,
+      "inputs" : 
+      [
+        154,
+        155
+      ],
+      "kind" : "Multiply",
+      "name" : "Multiply",
+      "output" : 156,
+      "pinValues" : 
+      {
+        "1" : 3.0
+      },
+      "position" : 
+      [
+        1874.0,
+        155.0
+      ],
+      "preview_collapsed" : true,
+      "size" : 
+      [
+        400.0,
+        250.0
+      ],
+      "texture" : "guid:0000000000000000",
+      "value" : 
+      [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id" : 159,
+      "inputs" : [],
+      "kind" : "Time",
+      "name" : "Time",
+      "output" : 160,
+      "position" : 
+      [
+        -120.0,
+        1205.0
+      ],
+      "size" : 
+      [
+        400.0,
+        250.0
+      ],
+      "texture" : "guid:0000000000000000",
+      "value" : 
+      [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id" : 161,
+      "inputs" : 
+      [
+        162,
+        163
+      ],
+      "kind" : "Multiply",
+      "name" : "Multiply",
+      "output" : 164,
+      "pinValues" : 
+      {
+        "1" : -0.039999999105930328
+      },
+      "position" : 
+      [
+        152.0,
+        1050.0
+      ],
+      "preview_collapsed" : true,
+      "size" : 
+      [
+        400.0,
+        250.0
+      ],
+      "texture" : "guid:0000000000000000",
+      "value" : 
+      [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id" : 165,
+      "inputs" : 
+      [
+        166,
+        167
+      ],
+      "kind" : "Multiply",
+      "name" : "Multiply",
+      "output" : 168,
+      "pinValues" : 
+      {
+        "1" : -0.014999999664723873
+      },
+      "position" : 
+      [
+        152.0,
+        1178.0
+      ],
+      "preview_collapsed" : true,
+      "size" : 
+      [
+        400.0,
+        250.0
+      ],
+      "texture" : "guid:0000000000000000",
+      "value" : 
+      [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id" : 169,
+      "inputs" : 
+      [
+        170,
+        171
+      ],
+      "kind" : "Multiply",
+      "name" : "Multiply",
+      "output" : 172,
+      "pinValues" : 
+      {
+        "1" : -0.019999999552965164
+      },
+      "position" : 
+      [
+        152.0,
+        1290.0
+      ],
+      "preview_collapsed" : true,
+      "size" : 
+      [
+        400.0,
+        250.0
+      ],
+      "texture" : "guid:0000000000000000",
+      "value" : 
+      [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id" : 176,
+      "inputs" : 
+      [
+        177,
+        178,
+        179
+      ],
+      "kind" : "Constant3Vector",
+      "name" : "Constant3Vector",
+      "output" : 180,
+      "position" : 
+      [
+        376.0,
+        1107.0
+      ],
+      "size" : 
+      [
+        400.0,
+        250.0
+      ],
+      "texture" : "guid:0000000000000000",
+      "value" : 
+      [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id" : 184,
+      "inputs" : 
+      [
+        185,
+        186
+      ],
+      "kind" : "Add",
+      "name" : "Add",
+      "output" : 187,
+      "position" : 
+      [
+        840.0,
+        1064.0
+      ],
+      "preview_collapsed" : true,
+      "size" : 
+      [
+        400.0,
+        250.0
+      ],
+      "texture" : "guid:0000000000000000",
+      "value" : 
+      [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id" : 189,
+      "inputs" : 
+      [
+        190,
+        191,
+        192
+      ],
+      "kind" : "Solid Coordinate",
+      "name" : "Solid Coordinate",
+      "output" : 193,
+      "position" : 
+      [
+        584.0,
+        1091.0
+      ],
+      "preview_collapsed" : true,
+      "size" : 
+      [
+        400.0,
+        250.0
+      ],
+      "texture" : "guid:0000000000000000",
+      "value" : 
+      [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id" : 196,
+      "inputs" : 
+      [
+        197,
+        198,
+        199,
+        200,
+        201,
+        202,
+        203,
+        204,
+        205,
+        206,
+        207,
+        208,
+        209
+      ],
+      "kind" : "Solid Pattern",
+      "name" : "Solid Pattern",
+      "output" : 210,
+      "pinValues" : 
+      {
+        "1" : 4.0,
+        "10" : 0.30000001192092896,
+        "11" : 1.6000000238418579,
+        "2" : 6.0,
+        "9" : 0.55000001192092896
+      },
+      "position" : 
+      [
+        1144.0,
+        1028.0
+      ],
+      "size" : 
+      [
+        400.0,
+        250.0
+      ],
+      "texture" : "guid:0000000000000000",
+      "value" : 
+      [
+        5.0,
+        5.0,
+        0.0,
+        1337.0
+      ]
+    },
+    {
+      "id" : 219,
+      "inputs" : 
+      [
+        220,
+        221,
+        222,
+        223
+      ],
+      "kind" : "Three Color Ramp",
+      "name" : "Three Color Ramp",
+      "output" : 224,
+      "position" : 
+      [
+        1928.0,
+        1068.0
+      ],
+      "preview_collapsed" : true,
+      "size" : 
+      [
+        400.0,
+        250.0
+      ],
+      "texture" : "guid:0000000000000000",
+      "value" : 
+      [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id" : 226,
+      "inputs" : 
+      [
+        227,
+        228,
+        229
+      ],
+      "kind" : "Constant3Vector",
+      "name" : "Constant3Vector",
+      "output" : 230,
+      "position" : 
+      [
+        1272.0,
+        1112.0
+      ],
+      "size" : 
+      [
+        400.0,
+        250.0
+      ],
+      "texture" : "guid:0000000000000000",
+      "value" : 
+      [
+        0.023529412224888802,
+        0.047058824449777603,
+        0.14117647707462311,
+        0.0
+      ]
+    },
+    {
+      "id" : 231,
+      "inputs" : 
+      [
+        232,
+        233,
+        234
+      ],
+      "kind" : "Constant3Vector",
+      "name" : "Constant3Vector",
+      "output" : 235,
+      "position" : 
+      [
+        1480.0,
+        1136.0
+      ],
+      "size" : 
+      [
+        400.0,
+        250.0
+      ],
+      "texture" : "guid:0000000000000000",
+      "value" : 
+      [
+        0.62371134757995605,
+        0.14789032936096191,
+        0.14789032936096191,
+        0.0
+      ]
+    },
+    {
+      "id" : 236,
+      "inputs" : 
+      [
+        237,
+        238,
+        239
+      ],
+      "kind" : "Constant3Vector",
+      "name" : "Constant3Vector",
+      "output" : 240,
+      "position" : 
+      [
+        1688.0,
+        1155.0
+      ],
+      "size" : 
+      [
+        400.0,
+        250.0
+      ],
+      "texture" : "guid:0000000000000000",
+      "value" : 
+      [
+        1.0,
+        0.33505153656005859,
+        0.84918683767318726,
+        0.0
+      ]
+    },
+    {
+      "id" : 259,
+      "inputs" : 
+      [
+        260,
+        261,
+        262,
+        263
+      ],
+      "kind" : "Render Soft Band",
+      "name" : "Render Soft Band",
+      "output" : 264,
+      "pinValues" : 
+      {
+        "1" : 0.72000002861022949,
+        "2" : 0.079999998211860657,
+        "3" : 0.059999998658895493
+      },
+      "position" : 
+      [
+        1576.0,
+        712.0
+      ],
+      "preview_collapsed" : true,
+      "size" : 
+      [
+        400.0,
+        250.0
+      ],
+      "texture" : "guid:0000000000000000",
+      "value" : 
+      [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id" : 266,
+      "inputs" : 
+      [
+        267,
+        268
+      ],
+      "kind" : "Power",
+      "name" : "Power",
+      "output" : 269,
+      "position" : 
+      [
+        1779.0,
+        719.0
+      ],
+      "preview_collapsed" : true,
+      "size" : 
+      [
+        400.0,
+        250.0
+      ],
+      "texture" : "guid:0000000000000000",
+      "value" : 
+      [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id" : 271,
+      "inputs" : 
+      [
+        272,
+        273
+      ],
+      "kind" : "Multiply",
+      "name" : "Multiply",
+      "output" : 274,
+      "position" : 
+      [
+        1864.0,
+        408.0
+      ],
+      "preview_collapsed" : true,
+      "size" : 
+      [
+        400.0,
+        250.0
+      ],
+      "texture" : "guid:0000000000000000",
+      "value" : 
+      [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id" : 276,
+      "inputs" : 
+      [
+        277,
+        278,
+        279
+      ],
+      "kind" : "Constant3Vector",
+      "name" : "Constant3Vector",
+      "output" : 280,
+      "position" : 
+      [
+        1928.0,
+        764.0
+      ],
+      "size" : 
+      [
+        400.0,
+        250.0
+      ],
+      "texture" : "guid:0000000000000000",
+      "value" : 
+      [
+        0.88659763336181641,
+        0.0,
+        1.0,
+        0.0
+      ]
+    },
+    {
+      "id" : 283,
+      "inputs" : 
+      [
+        284,
+        285
+      ],
+      "kind" : "Add",
+      "name" : "Add",
+      "output" : 286,
+      "position" : 
+      [
+        2141.0,
+        394.0
+      ],
+      "preview_collapsed" : true,
+      "size" : 
+      [
+        400.0,
+        250.0
+      ],
+      "texture" : "guid:0000000000000000",
+      "value" : 
+      [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id" : 290,
+      "inputs" : 
+      [
+        291,
+        292
+      ],
+      "kind" : "Multiply",
+      "name" : "Multiply",
+      "output" : 293,
+      "position" : 
+      [
+        2185.0,
+        942.0
+      ],
+      "preview_collapsed" : true,
+      "size" : 
+      [
+        400.0,
+        250.0
+      ],
+      "texture" : "guid:0000000000000000",
+      "value" : 
+      [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    }
+  ],
+  "settings" : 
+  {
+    "alphaCutoff" : -1.0,
+    "autoBake" : true,
+    "bakeResolution" : 512,
+    "bakeTime" : 0.0,
+    "cull" : 0,
+    "liveRate" : 30.0,
+    "liveResolution" : 256,
+    "liveUpdate" : true,
+    "materialMode" : 0,
+    "runtimeEvaluation" : true,
+    "shadingModel" : 0,
+    "shadowMode" : 4,
+    "solidSpace" : 0,
+    "surface" : 0
+  },
+  "version" : 1
+}

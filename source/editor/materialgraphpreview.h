@@ -27,7 +27,7 @@ namespace MaterialGraphPreview
     void DrawNodePreview(const MaterialGraph& graph, const MaterialGraphNode& node, float width, float height = 0.0f);
     bool HasPreview(const MaterialGraphNode& node);
     bool IsNodePreviewCollapsed(const MaterialGraph& graph, uint64_t node);
-    void ToggleNodePreview(const MaterialGraph& graph, uint64_t node);
+    void ToggleNodePreview(MaterialGraph& graph, uint64_t node);
 
     // グラフ内容（ノード値・接続・テクスチャ・グラフ設定）のハッシュ。Undo/Redo を含むあらゆる変更で値が変わる
     uint64_t ContentSignature(const MaterialGraph& graph);
@@ -47,6 +47,9 @@ namespace MaterialGraphPreview
         uint32_t Mask = 0;      // 焼いたスロット（bit = MaterialTextureSlot）
         std::array<AssetHandle, static_cast<size_t>(MaterialTextureSlot::Count)> Textures{};
         float EmissivePeak = 1.0f; // Emissive は最大値で正規化して保存している
+        // Displacement Mapping に直接繋いだ式（Noise など）を焼いた 16 ビット高さマップ
+        AssetHandle Displacement = 0;
+        uint64_t DisplacementSignature = 0;
     };
 
     // グラフの Material Output をマテリアルアセット（エンジンが描画に使うパラメーター）へ焼き込む。
@@ -65,6 +68,7 @@ namespace MaterialGraphPreview
         uint32_t TextureBakeMask = 0; // テクスチャへ焼く必要があるスロット
         AlphaSource Alpha = AlphaSource::BaseColor;
         bool BakeMissing = false; // 焼く必要があるのに、まだ結果が無いスロットがある
+        bool DisplacementBake = false; // Displacement Mapping の式を高さマップへ焼く必要がある
     };
     BakeResult BakeToMaterial(const MaterialGraph& graph, const MaterialAssetData& current, uint32_t managedSlots,
                               const BakedTextures* baked = nullptr);
@@ -72,4 +76,5 @@ namespace MaterialGraphPreview
     // グラフドキュメントを破棄するときに呼ぶ（キャッシュと GPU 画像の解放）
     void Forget(const MaterialGraph& graph);
 } // namespace MaterialGraphPreview
+
 

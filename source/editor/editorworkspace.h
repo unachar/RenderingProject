@@ -129,6 +129,8 @@ class EditorWorkspaceManager
         std::string MaximizedArea;
         std::vector<std::string> VisibleWindows;
         std::unordered_map<std::string, std::string> AreaTypes;
+        // 各ドックノードで最後に表示していたタブ（ウィンドウ名）。切り替えで戻ってきたときに復元する
+        std::vector<std::string> SelectedTabs;
         // #15 ユーザーが保存したレイアウト（「保存したレイアウトに戻す」で復元。空 = 未保存）
         std::string SavedLayout;
         std::vector<std::string> SavedVisibleWindows;
@@ -156,6 +158,11 @@ class EditorWorkspaceManager
     void Queue(Action action, const std::string& id);
     ImGuiID DockspaceId() const;
     uint64_t VisibilitySignature() const;
+    // ドックノードごとの選択中タブ（ウィンドウ名）
+    std::vector<std::string> CaptureSelectedTabs() const;
+    // 選択タブの復元は、ドックスペースを提出する直前に行う。
+    void BeginTabRestore(const std::vector<std::string>& names);
+    void UpdateTabRestore();
 
     EditorWindowRegistry m_Registry;
     std::vector<Workspace> m_Workspaces;
@@ -172,11 +179,19 @@ class EditorWorkspaceManager
     std::string m_LastSaved;
     std::string m_SaveError;
     bool m_RestoreDockTabs = false;
-    int m_DockTabRestoreFrames = 0;
-    std::unordered_map<ImGuiID, ImGuiID> m_PendingDockTabs;
+    struct TabRestore
+    {
+        bool Active = false;
+        std::vector<std::string> Names;                 // まだウィンドウが無い（後から出てくる）名前
+        std::unordered_map<ImGuiID, ImGuiID> Desired;   // ドックノード → 選ぶタブ
+        std::unordered_map<ImGuiID, int> TabCounts;     // 前フレームのタブ数（増えたら ImGui が右端を選ぶ）
+        int StableFrames = 0;
+        double StartTime = 0.0;
+    } m_TabRestore;
     ImVec2 m_AreaWorkPosition{};
     ImVec2 m_AreaWorkSize{};
     char m_Rename[128]{};
 };
+
 
 

@@ -243,20 +243,9 @@ bool SampleVirtualShadowLevel(int level, float3 worldPos, float3 worldPosDx, flo
     return true;
 }
 
-float3 SampleSurfaceShadowMap(int lightIndex, float3 worldPos, float3 worldPosDx, float3 worldPosDy, float3 normal,
-                              float3 lightDir, int filterRadius)
+float3 SampleRasterSurfaceShadow(int lightIndex, float3 worldPos, float3 worldPosDx, float3 worldPosDy,
+                                 float3 normal, float3 lightDir, int filterRadius)
 {
-#ifdef SHADER_RAYTRACING
-    if (SceneRayFlags.x > 0.5f && SceneRayFlags.z > 0.5f)
-    {
-        if (LightPositionTypes[lightIndex].w < 0.5f && SceneShadowLights[lightIndex].x != 0u &&
-            IsLiveToonClass(g_LiveToonClass))
-        {
-            return TraceSceneDirectionalShadow(worldPos, normal, lightDir);
-        }
-        return SceneShadowForLightCommon(lightIndex, worldPos, normal, lightDir);
-    }
-#endif
     float shadowLayer = LightShadowData[lightIndex].x;
     [branch] if (shadowLayer < -0.5f)
     {
@@ -1047,16 +1036,38 @@ void AccumulateSurfaceLight(int cbIndex, float4 lightDirection, float4 lightPosi
         const int i = cbIndex;
         const bool directionalShadow =
             LightPositionTypes[i].w < 0.5f && SceneLightCastsShadowCommon(i, LightShadowData[i].x >= -0.5f);
+#ifdef MEGALIGHTS_FORWARD
+        // 画面空間の DXR 可視性は GBuffer にある不透明面の値。
+        // Forward+ では受光面のワールド座標から影レイを飛ばす。
+        const bool useRayShadow = false;
+#else
         const bool useRayShadow = !decalLight && directionalShadow && RaytracingFlags.x > 0.5f &&
                                   RaytracingFlags.z > 0.5f && RaytracingSunDirection.w > 0.5f &&
                                   dot(singleDir, RaytracingSunDirection.xyz) > 0.999f;
+#endif
         // 主太陽光にはデノイズ済みの可視性テクスチャがある。
         // 直後に結果を上書きするインラインレイは発行しない。
-        shadowVisibility = decalLight || useRayShadow ? 1.0f
-                                                      : SampleSurfaceShadowMap(i, worldPos + g_PomShadowOffset,
-                                                                               worldPosDx + g_PomShadowOffsetDx,
-                                                                               worldPosDy + g_PomShadowOffsetDy,
-                                                                               normal, singleDir, shadowFilterRadius);
+#ifdef SHADER_RAYTRACING
+        const bool useInlineShadow = SceneRayFlags.x > 0.5f && SceneRayFlags.z > 0.5f;
+        if (!decalLight && useInlineShadow && !useRayShadow)
+        {
+            if (directionalShadow && IsLiveToonClass(g_LiveToonClass))
+            {
+                shadowVisibility = TraceSceneDirectionalShadow(worldPos + g_PomShadowOffset, normal, singleDir);
+            }
+            else
+            {
+                shadowVisibility = SceneShadowForLightCommon(i, worldPos + g_PomShadowOffset, normal, singleDir);
+            }
+        }
+#endif
+        // DXR の補助マップにはアルファテストと透過率を持つキャスターが入る。
+        if (!decalLight)
+        {
+            shadowVisibility *= SampleRasterSurfaceShadow(i, worldPos + g_PomShadowOffset,
+                                                         worldPosDx + g_PomShadowOffsetDx, worldPosDy + g_PomShadowOffsetDy,
+                                                         normal, singleDir, shadowFilterRadius);
+        }
 
         // スクリーン空間のコンタクトシャドウ（最大 24 回の深度マーチ）は、結果が捨てられる場合は計算しない。
         // 以前は DXR 影（SceneRayFlags.x）やデノイズ済み RT 可視性（useRayShadow）で上書きされる場合も
@@ -1075,7 +1086,7 @@ void AccumulateSurfaceLight(int cbIndex, float4 lightDirection, float4 lightPosi
             uint rayWidth;
             uint rayHeight;
             RaytracedVisibility.GetDimensions(rayWidth, rayHeight);
-            shadowVisibility =
+            shadowVisibility *=
                 RaytracedVisibility.SampleLevel(TextureSampler, pixelPosition / float2(rayWidth, rayHeight), 0).r;
         }
         bool useLegacyDistanceShadow = !useRayShadow && !decalLight && directionalShadow;
@@ -1356,8 +1367,15 @@ void ResolveSurfaceLightAggregateShadowed(float3 worldPos, float3 worldPosDx, fl
             break;
         }
         uint lightIndex = useLightGrid ? LightTileIndices[tileBase + (uint)iteration] : (uint)iteration;
-        if (lightIndex == 0xffffffffu || lightIndex >= (uint)count || LightFlags[lightIndex].x < 0.5f ||
-            LightFlags[lightIndex].w >= 1.5f)
+        if (lightIndex == 0xffffffffu || lightIndex >= (uint)count || LightFlags[lightIndex].w >= 1.5f)
+        {
+            continue;
+        }
+#ifdef MEGALIGHTS_FORWARD
+        if (LightFlags[lightIndex].y < 0.5f)
+#else
+        if (LightFlags[lightIndex].x < 0.5f)
+#endif
         {
             continue;
         }

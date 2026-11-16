@@ -30,10 +30,21 @@ struct LiveToonStyleSettings
     XMFLOAT3 ShadowTint = {0.78f, 0.72f, 0.90f}; // 影の乗算色（わずかに青紫へ寄せると映える）
     float SkinWarmth = 0.65f;                    // 肌の影を暖色へ寄せる量（血色）
 
-    float RimSoft = 0.35f;      // ふわっとしたリム
-    float RimHard = 0.55f;      // 輪郭を締める強いリム（逆光・ステージライト）
-    float RimWidth = 0.38f;     // リム幅
-    float RimLightTint = 0.75f; // リムがライト色を拾う量
+    // リム（学マス風：ライト側の輪郭に一定幅で乗る、ライト色そのままの強いリム）
+    float RimSoft = 0.18f;      // ふわっとしたリム（法線ベース。白っぽく濁るので控えめ）
+    float RimHard = 0.85f;      // 輪郭を締める強いリム（法線ベース。画面空間リムが使えない経路の代わり）
+    float RimWidth = 0.30f;     // リム幅（法線ベース）
+    float RimLightTint = 1.0f;  // リムがライト色を拾う量
+    float ScreenRim = 1.4f;        // 画面空間（深度）リムの強さ。0 で無効
+    float ScreenRimWidth = 0.010f; // 画面空間リムの幅（ワールド m。距離に応じて画面上の太さが変わる）
+    float ScreenRimDepth = 0.20f;  // 背景とみなす深度差（m）
+    float RimSaturation = 1.35f;   // リム色の彩度（1 = ライト色のまま、> 1 でステージ光らしく鮮やかに）
+
+    // 目（瞳 / 白目 / ハイライト）。影・AO を付けず、暗いところではハイライトだけ発光させる
+    float EyeLightResponse = 1.0f;  // ライトの色・明るさをどれだけ拾うか（影は付かない）
+    float EyeGlow = 1.2f;           // 暗いときのハイライトの発光の強さ
+    float EyeGlowThreshold = 0.6f;  // この明るさ（ライトの輝度）以下で発光し始める
+    float EyeIrisGlow = 0.0f;       // 瞳も少し発光させる量（0 = ハイライトだけ）
 
     float RampSpecular = 0.30f;      // 段付きスペキュラ（ランプ）
     float HairAngelRing = 0.40f;     // 髪の天使の輪
@@ -97,6 +108,9 @@ namespace LiveToonTextures
 
 namespace LiveToonStyle
 {
+    // LightParams に入る float4 の数（HLSL: LiveToonStyle0..9）
+    constexpr uint32_t kVectorCount = 10;
+
     inline LiveToonStyleSettings& Get()
     {
         static LiveToonStyleSettings settings{};
@@ -149,7 +163,7 @@ namespace LiveToonStyle
     }
 
     // LightParams.LiveToonStyle0..7 と同じ並び。
-    inline void Write(XMFLOAT4 (&out)[8])
+    inline void Write(XMFLOAT4 (&out)[kVectorCount])
     {
         const LiveToonStyleSettings& s = Get();
         out[0] = {s.Blend, s.ShadowTintStrength, s.AdditiveSoftness, s.AdditiveGain};
@@ -171,7 +185,10 @@ namespace LiveToonStyle
         out[7] = {CharacterRampHeapOffset(4), CharacterRampHeapOffset(5),
                   static_cast<float>(s.SpecularRampRowCount < 1 ? 1 : (s.SpecularRampRowCount > 16 ? 16 : s.SpecularRampRowCount)),
                   0.0f};
+        out[8] = {s.ScreenRim, s.ScreenRimWidth, s.ScreenRimDepth, s.RimSaturation};
+        out[9] = {s.EyeLightResponse, s.EyeGlow, s.EyeGlowThreshold, s.EyeIrisGlow};
     }
 } // namespace LiveToonStyle
+
 
 

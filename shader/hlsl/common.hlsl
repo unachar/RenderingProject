@@ -291,6 +291,8 @@ cbuffer LightParams : register(b1)
     float4 LiveToonStyle5; // Local specular, backlight diffuse, environment roughness
     float4 LiveToonStyle6; // キャラ別陰影ランプ スロット 1..4 のテクスチャ番号（< 0 で無効）
     float4 LiveToonStyle7; // x, y: スロット 5, 6, z: 質感ランプの行数, w: 未使用
+    float4 LiveToonStyle8; // x: 画面空間リムの強さ, y: 幅（m）, z: 背景とみなす深度差（m）, w: リムの彩度
+    float4 LiveToonStyle9; // x: 目のライト応答, y: 暗所でのハイライト発光, z: 発光し始める明るさ, w: 瞳の発光
     float4 ReflectionProbeCenters[8];
     float4 ReflectionProbeSettings[8];
     // x = テクスチャ Mip LOD バイアス（DLSS / TSR 時に log2(内部/表示)）、y = 2^x（source/rendering/texturemipbias.h）
@@ -1471,5 +1473,6 @@ float4 SampleMaterialGradCommon(Texture2D source, SamplerState samplerState, flo
     float scale = exp2(MaterialMipBiasCommon());
     return source.SampleGrad(samplerState, uv, uvDx * scale, uvDy * scale);
 }
+
 
 

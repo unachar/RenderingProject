@@ -34,6 +34,8 @@ class GPUDrivenRenderer
     static void UpdateGeometry(const StaticMeshData& mesh);
     static bool GeometryReady(uint32_t meshID);
     static bool SupportsEntity(uint32_t entity);
+    // ディスプレイスメントを Nanite の動的テッセレーションで描けるか（静的モデル / プリミティブ）
+    static bool CanDrawNativeDisplacement(uint32_t entity);
     static bool HandlesEntity(uint32_t entity);
     static void Prepare(RenderGraph& graph, RenderGraph::ResourceHandle instances,
                         RenderGraph::ResourceHandle visibility, uint32_t slots, uint32_t capacity, uint32_t meshes);
@@ -61,3 +63,4 @@ class GPUDrivenRenderer
     static void RecordOpaqueSubmission(double milliseconds);
     static void TrackEntityTextures(uint32_t entity, const vector<uint32_t>& descriptors);
 };
+

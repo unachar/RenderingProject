@@ -6,6 +6,7 @@
 #include <map>
 #include "materialmanager.h"
 #include "raytracingscene.h"
+#include "raytracing.h"
 #include "materialsystem.h"
 #include "world.h"
 #include "modelmanager.h"
@@ -143,7 +144,9 @@ namespace
             geometry.BaseColor.w *= material.Alpha;
             geometry.Roughness = material.Roughness;
             geometry.Metallic = material.Metallic;
-            geometry.CastShadow = MaterialSystem::CastsShadow(material);
+            geometry.CastShadow = MaterialSystem::CastsShadow(material) &&
+                (!Raytracing::UsesRaytracedShadows() ||
+                 MaterialSystem::ResolveShadowMode(material) == MaterialShadowMode::Opaque);
             if (material.UseTexture)
             {
                 geometry.TextureIndex = material.TextureID;

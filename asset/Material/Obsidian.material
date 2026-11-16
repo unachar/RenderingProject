@@ -1,0 +1,64 @@
+{
+  "parameters" : 
+  {
+    "absorptionCoefficient" : 
+    [
+      0.0,
+      0.0,
+      0.0
+    ],
+    "aoStrength" : 1.0,
+    "baseColor" : 
+    [
+      1.0,
+      1.0,
+      1.0,
+      1.0
+    ],
+    "displacementScale" : 0.0,
+    "displacementScrollU" : 0.0,
+    "displacementScrollV" : 0.0,
+    "emissiveColor" : 
+    [
+      1.0,
+      1.0,
+      1.0
+    ],
+    "emissiveIntensity" : 1.0,
+    "ior" : 1.5,
+    "metallic" : 1.0,
+    "normalScale" : 1.0,
+    "parallaxDepth" : 0.20000000298023224,
+    "parallaxSteps" : 188.0,
+    "roughness" : 1.0,
+    "shadingModel" : 0,
+    "shadingStrength" : 1.0,
+    "thickness" : 0.10000000149011612,
+    "toonShadowSoftness" : 0.045000001788139343,
+    "toonShadowStrength" : 1.0,
+    "toonShadowThreshold" : 0.43999999761581421,
+    "transmission" : 0.0,
+    "transmissionRoughness" : 0.019999999552965164
+  },
+  "renderState" : 
+  {
+    "alphaCutoff" : 0.5,
+    "cullMode" : "Back",
+    "depthWrite" : true,
+    "shadowCutoff" : 0.5,
+    "shadowMode" : "Auto"
+  },
+  "shader" : "PBR",
+  "surfaceType" : "Opaque",
+  "textures" : 
+  {
+    "ao" : "guid:0000000000000000",
+    "baseColor" : "guid:77c5c6a4c3f21961",
+    "emissive" : "guid:bf2bf21a59d1d7ed",
+    "height" : "guid:09ee2f9acf2198ca",
+    "metallicRoughness" : "guid:78ff42ed63fdf55e",
+    "normal" : "guid:0000000000000000"
+  },
+  "toonShading" : 0,
+  "version" : 1
+}

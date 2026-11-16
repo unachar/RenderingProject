@@ -529,13 +529,17 @@ namespace MeshShaderRenderer
         return Data().Active;
     }
 
-    bool NativeReady()
+    bool NativePipelineReady()
     {
         const auto& state = Data();
         return GetGeometryRenderingMode() != GeometryRenderingMode::Legacy && state.Supported &&
                !RendererSettings::GetComputeGBufferEnabled() && (state.Options.Enabled || MeshDebugRequested()) &&
-               !VertexDeformation::HasDisplacedPlane() &&
                !state.Failed && state.NativeOpaquePSO && state.NativeVelocityPSO;
+    }
+
+    bool NativeReady()
+    {
+        return NativePipelineReady() && !VertexDeformation::HasDisplacedPlane();
     }
 
     bool PreparePipelines()
@@ -567,9 +571,10 @@ namespace MeshShaderRenderer
     {
         auto& s = Data();
         s.Active = false;
-        // Displaced planes are drawn on the regular vertex path. Use indexed draws for the rest
-        // of the scene in these frames to keep the meshlet pipeline out of the mixed pass.
-        if (VertexDeformation::HasDisplacedPlane() || !PreparePipelines())
+        // Nanite で描けないディスプレイスメント付きプリミティブ（VG 未構築など）は通常の頂点パスで描く。
+        // その間は混在パスを避けるため、残りも従来の描画にする。パイプラインは先に作っておき、
+        // 次のフレームで Nanite のテッセレーションへ移れるようにする（作らないと永久に戻れない）。
+        if (!PreparePipelines() || VertexDeformation::HasDisplacedPlane())
         {
             VirtualGeometryTraversal::InvalidateHistory();
             return;
@@ -919,11 +924,9 @@ namespace MeshShaderRenderer
                 }
                 const float time = MaterialManager::GraphTime();
                 const float previousTime = (std::max)(0.0f, time - World::GetDeltaTime());
-#ifdef NDEBUG
+                // ディスプレイスメントの動的テッセレーションは Debug / Release とも常に有効
+                // （以前は Debug で 0 になり、平面がローポリのまま表示されていた）
                 constexpr uint32_t alwaysSubdivideDisplacement = 1;
-#else
-                constexpr uint32_t alwaysSubdivideDisplacement = 0;
-#endif
                 const uint32_t geometryConstants[] = {debugView, std::bit_cast<uint32_t>(time),
                                                      std::bit_cast<uint32_t>(previousTime),
                                                      alwaysSubdivideDisplacement};
@@ -1319,3 +1322,4 @@ namespace MeshShaderRenderer
         Data() = {};
     }
 } // 名前空間 MeshShaderRenderer
+

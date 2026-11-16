@@ -1,4 +1,4 @@
-﻿#include "pch.h"
+#include "pch.h"
 #include "materialgraph.h"
 #include <json/json.h>
 #include <algorithm>
@@ -451,7 +451,9 @@ namespace
           {"Depth", Type::Scalar, {0.05f}}, {"Steps", Type::Scalar, {24}}}},
         {Kind::DisplacementMapping, "Displacement Mapping", Type::Vector3,
          {{"Scale", Type::Scalar, {0.1f}}, {"Scroll U", Type::Scalar}, {"Scroll V", Type::Scalar}}},
-        {Kind::ParticleAttribute, "Particle Attribute", Type::Vector4, {}}};
+        {Kind::ParticleAttribute, "Particle Attribute", Type::Vector4, {}},
+        {Kind::CustomHLSL, "CustomHLSL", Type::Scalar, {}},
+        {Kind::TextureObject, "Texture Object", Type::TextureObject, {}}};
 
     int Dimensions(Type type)
     {
@@ -460,6 +462,11 @@ namespace
 
     bool Compatible(Type source, Type target)
     {
+        if (source == Type::TextureObject || target == Type::TextureObject ||
+            source == Type::MaterialAttributes || target == Type::MaterialAttributes)
+        {
+            return source == target;
+        }
         if (source == Type::Shading || target == Type::Shading)
         {
             return source == target;
@@ -1118,12 +1125,98 @@ bool MaterialGraph::Reaches(uint64_t start, uint64_t target) const
     return false;
 }
 
+bool MaterialGraph::UsesCustomHlsl(uint64_t target, bool pixelDiscardOnly) const
+{
+    if (!target)
+    {
+        const auto output = std::find_if(Nodes.begin(), Nodes.end(), [](const auto& node) { return node.Kind == Kind::Output; });
+        target = output == Nodes.end() ? 0 : output->Id;
+    }
+    std::vector<uint64_t> pending{target};
+    std::unordered_set<uint64_t> visited;
+    while (!pending.empty())
+    {
+        const auto id = pending.back();
+        pending.pop_back();
+        const auto* node = FindNode(id);
+        if (!node || !visited.insert(id).second)
+        {
+            continue;
+        }
+        if (node->Kind == Kind::CustomHLSL && (!pixelDiscardOnly || node->Custom.PixelDiscard))
+        {
+            return true;
+        }
+        const size_t inputCount = node->Kind == Kind::Output
+            ? (std::min)(node->InputPins.size(), static_cast<size_t>(MaterialOutputPin::Shading))
+            : node->InputPins.size();
+        for (size_t i = 0; i < inputCount; ++i)
+        {
+            if ((node->Kind == Kind::ConvertToTexture || node->Kind == Kind::ConvertToSolid) && node->Texture && i == 0)
+            {
+                continue;
+            }
+            if (node->Kind == Kind::StaticSwitch && i != (node->Value[0] > 0.5f ? 0u : 1u))
+            {
+                continue;
+            }
+            if (const auto* link = InputLink(node->InputPins[i]))
+            {
+                if (const auto* source = FindPinNode(link->SourcePin))
+                {
+                    pending.push_back(source->Id);
+                }
+            }
+        }
+    }
+    return false;
+}
+
+void MaterialGraph::AddCustomPin(MaterialGraphNode& node, bool output)
+{
+    auto& pins = output ? node.SplitPins : node.InputPins;
+    if (output)
+    {
+        node.Custom.Outputs.push_back({"Output" + std::to_string(m_NextId), Type::Scalar});
+    }
+    else
+    {
+        node.Custom.Inputs.push_back("Input" + std::to_string(m_NextId));
+    }
+    pins.push_back(m_NextId++);
+}
+
+void MaterialGraph::RemoveCustomPin(MaterialGraphNode& node, bool output, size_t index)
+{
+    auto& pins = output ? node.SplitPins : node.InputPins;
+    const auto pin = pins[index];
+    std::erase_if(Links, [pin](const auto& link) { return link.SourcePin == pin || link.TargetPin == pin; });
+    pins.erase(pins.begin() + index);
+    if (output)
+    {
+        node.Custom.Outputs.erase(node.Custom.Outputs.begin() + index);
+    }
+    else
+    {
+        node.Custom.Inputs.erase(node.Custom.Inputs.begin() + index);
+    }
+}
+
+MaterialGraphType MaterialGraph::InputType(const MaterialGraphNode& node, size_t index)
+{
+    return node.Kind == Kind::CustomHLSL ? Type::Numeric : Definition(node.Kind).Inputs[index].Type;
+}
+
 MaterialGraphType MaterialGraph::OutputType(uint64_t id, std::vector<uint64_t>& visiting) const
 {
     const auto* node = FindNode(id);
     if (!node || std::find(visiting.begin(), visiting.end(), id) != visiting.end())
     {
         return Type::Numeric;
+    }
+    if (node->Kind == Kind::CustomHLSL)
+    {
+        return node->Custom.OutputType;
     }
     const auto& definition = Definition(node->Kind);
     if (definition.OutputType != Type::Numeric)
@@ -1193,6 +1286,10 @@ MaterialGraphType MaterialGraph::SourcePinType(uint64_t pin, std::vector<uint64_
     {
         return Type::Numeric;
     }
+    if (index > 0 && node->Kind == Kind::CustomHLSL)
+    {
+        return node->Custom.Outputs[index - 1].Type;
+    }
     if (index > 0)
     {
         return Type::Scalar; // 分割した成分
@@ -1205,7 +1302,7 @@ int MaterialGraph::OutputComponent(uint64_t pin) const
     bool input = false;
     size_t index = 0;
     const auto* node = FindPinNode(pin, &input, &index);
-    return node && !input && index > 0 ? static_cast<int>(index) - 1 : -1;
+    return node && node->Kind != Kind::CustomHLSL && !input && index > 0 ? static_cast<int>(index) - 1 : -1;
 }
 
 MaterialGraphType MaterialGraph::PinOutputType(uint64_t pin) const
@@ -1217,7 +1314,7 @@ MaterialGraphType MaterialGraph::PinOutputType(uint64_t pin) const
 bool MaterialGraph::CanSplitOutput(uint64_t id) const
 {
     const auto* node = FindNode(id);
-    if (!node || !node->SplitPins.empty() || node->OutputPin == 0 || node->Kind == Kind::Reroute ||
+    if (!node || node->Kind == Kind::CustomHLSL || !node->SplitPins.empty() || node->OutputPin == 0 || node->Kind == Kind::Reroute ||
         node->Kind == Kind::Output || node->Kind == Kind::Group)
     {
         return false;
@@ -1230,7 +1327,7 @@ bool MaterialGraph::SplitOutput(uint64_t id, std::string& error, int forcedCount
 {
     const auto* target = FindNode(id);
     const bool forced = forcedCount >= 2 && forcedCount <= 4 && target && target->SplitPins.empty() &&
-                        target->OutputPin != 0 && target->Kind != Kind::Reroute &&
+                        target->OutputPin != 0 && target->Kind != Kind::CustomHLSL && target->Kind != Kind::Reroute &&
                         Definition(target->Kind).OutputType != Type::Shading;
     if (!forced && !CanSplitOutput(id))
     {
@@ -1259,7 +1356,7 @@ bool MaterialGraph::SplitOutput(uint64_t id, std::string& error, int forcedCount
 bool MaterialGraph::RecombineOutput(uint64_t id)
 {
     auto* node = FindNode(id);
-    if (!node || node->SplitPins.empty() || node->Kind == Kind::BreakVector)
+    if (!node || node->SplitPins.empty() || node->Kind == Kind::BreakVector || node->Kind == Kind::CustomHLSL)
     {
         return false;
     }
@@ -1435,7 +1532,7 @@ bool MaterialGraph::CanConnect(uint64_t source, uint64_t target, std::string& er
         return false;
     }
     // 分割中のノードは成分ピンからだけ繋げる（まとめた出力は隠れている。Break Vector は常に分割）
-    if (!sourceNode->SplitPins.empty() && source == sourceNode->OutputPin)
+    if (sourceNode->Kind != Kind::CustomHLSL && !sourceNode->SplitPins.empty() && source == sourceNode->OutputPin)
     {
         error = "This output is split. Connect from the X / Y / Z / W pins.";
         return false;
@@ -1455,7 +1552,11 @@ bool MaterialGraph::CanConnect(uint64_t source, uint64_t target, std::string& er
         return false;
     }
     std::vector<uint64_t> visiting;
-    if (!Compatible(SourcePinType(source, visiting), Definition(targetNode->Kind).Inputs[inputIndex].Type))
+    const Type sourceType = SourcePinType(source, visiting);
+    const bool customObject = targetNode->Kind == Kind::CustomHLSL &&
+                              (sourceType == Type::TextureObject || sourceType == Type::MaterialAttributes);
+    if (!customObject &&
+        !Compatible(sourceType, InputType(*targetNode, inputIndex)))
     {
         error = "Pin types are incompatible. Scalars may broadcast; vectors must have matching dimensions.";
         return false;
@@ -1544,7 +1645,9 @@ bool MaterialGraph::Validate(std::string& error) const
     for (const auto& node : Nodes)
     {
         const auto& definition = Definition(node.Kind);
-        if (!unique(node.Id) || node.InputPins.size() != definition.Inputs.size() || definition.Kind != node.Kind)
+        const bool custom = node.Kind == Kind::CustomHLSL;
+        const auto inputCount = custom ? node.Custom.Inputs.size() : definition.Inputs.size();
+        if (!unique(node.Id) || node.InputPins.size() != inputCount || definition.Kind != node.Kind)
         {
             error = "Invalid node identity, kind or pin count.";
             return false;
@@ -1571,9 +1674,19 @@ bool MaterialGraph::Validate(std::string& error) const
             error = "Invalid output pin identity.";
             return false;
         }
-        if (node.SplitPins.size() > 4 || ((node.Kind == Kind::Output || node.Kind == Kind::Group ||
+        const auto customOutputType = [](Type type) {
+            return (type >= Type::Scalar && type <= Type::Vector4) || type == Type::MaterialAttributes;
+        };
+        if (custom && (node.SplitPins.size() != node.Custom.Outputs.size() || !customOutputType(node.Custom.OutputType) ||
+                       std::any_of(node.Custom.Outputs.begin(), node.Custom.Outputs.end(),
+                                   [&](const auto& output) { return !customOutputType(output.Type); })))
+        {
+            error = "Invalid CustomHLSL output properties.";
+            return false;
+        }
+        if (!custom && (node.SplitPins.size() > 4 || ((node.Kind == Kind::Output || node.Kind == Kind::Group ||
                                            node.Kind == Kind::Reroute || definition.OutputType == Type::Shading) &&
-                                          !node.SplitPins.empty()))
+                                          !node.SplitPins.empty())))
         {
             error = "Invalid split output pins.";
             return false;
@@ -1712,6 +1825,35 @@ std::string MaterialGraph::Serialize() const
         {
             value["size"].append(component);
         }
+        if (node.Kind == Kind::CustomHLSL)
+        {
+            auto& custom = value["customHlsl"];
+            custom["code"] = node.Custom.Code;
+            custom["type"] = static_cast<int>(node.Custom.OutputType);
+            custom["pixelDiscard"] = node.Custom.PixelDiscard;
+            for (const auto& input : node.Custom.Inputs)
+            {
+                custom["inputs"].append(input);
+            }
+            for (const auto& output : node.Custom.Outputs)
+            {
+                Json::Value item(Json::objectValue);
+                item["name"] = output.Name;
+                item["type"] = static_cast<int>(output.Type);
+                custom["outputs"].append(item);
+            }
+            for (const auto& define : node.Custom.Defines)
+            {
+                Json::Value item(Json::objectValue);
+                item["name"] = define.Name;
+                item["value"] = define.Value;
+                custom["defines"].append(item);
+            }
+            for (const auto& include : node.Custom.Includes)
+            {
+                custom["includes"].append(include);
+            }
+        }
         if (node.Width > 0.0f)
         {
             value["width"] = node.Width;
@@ -1723,6 +1865,10 @@ std::string MaterialGraph::Serialize() const
         if (!node.Comment.empty())
         {
             value["comment"] = node.Comment;
+        }
+        if (node.PreviewCollapsed)
+        {
+            value["preview_collapsed"] = true;
         }
         if (!node.SplitPins.empty())
         {
@@ -1886,6 +2032,10 @@ bool MaterialGraph::Deserialize(const std::string& contents, MaterialGraph& grap
         {
             node.Comment = value["comment"].asString();
         }
+        if (value.isMember("preview_collapsed") && value["preview_collapsed"].isBool())
+        {
+            node.PreviewCollapsed = value["preview_collapsed"].asBool();
+        }
         if (value.isMember("split") && value["split"].isArray())
         {
             for (const auto& pin : value["split"])
@@ -1962,6 +2112,58 @@ bool MaterialGraph::Deserialize(const std::string& contents, MaterialGraph& grap
                 return false;
             }
             node.InputPins.push_back(pin.asUInt64());
+        }
+        if (node.Kind == Kind::CustomHLSL)
+        {
+            const auto& custom = value["customHlsl"];
+            if (!custom.isObject() || !custom["code"].isString() || !custom["type"].isInt())
+            {
+                error = "Malformed CustomHLSL properties.";
+                return false;
+            }
+            auto readStrings = [](const Json::Value& array, std::vector<std::string>& strings) {
+                if (!array.isNull() && !array.isArray())
+                {
+                    return false;
+                }
+                for (const auto& item : array)
+                {
+                    if (!item.isString())
+                    {
+                        return false;
+                    }
+                    strings.push_back(item.asString());
+                }
+                return true;
+            };
+            node.Custom.Code = custom["code"].asString();
+            node.Custom.OutputType = static_cast<Type>(custom["type"].asInt());
+            node.Custom.PixelDiscard = custom["pixelDiscard"].isBool() && custom["pixelDiscard"].asBool();
+            if (!readStrings(custom["inputs"], node.Custom.Inputs) || !readStrings(custom["includes"], node.Custom.Includes) ||
+                (!custom["outputs"].isNull() && !custom["outputs"].isArray()) ||
+                (!custom["defines"].isNull() && !custom["defines"].isArray()))
+            {
+                error = "Malformed CustomHLSL arrays.";
+                return false;
+            }
+            for (const auto& item : custom["outputs"])
+            {
+                if (!item.isObject() || !item["name"].isString() || !item["type"].isInt())
+                {
+                    error = "Malformed CustomHLSL output.";
+                    return false;
+                }
+                node.Custom.Outputs.push_back({item["name"].asString(), static_cast<Type>(item["type"].asInt())});
+            }
+            for (const auto& item : custom["defines"])
+            {
+                if (!item.isObject() || !item["name"].isString() || !item["value"].isString())
+                {
+                    error = "Malformed CustomHLSL define.";
+                    return false;
+                }
+                node.Custom.Defines.push_back({item["name"].asString(), item["value"].asString()});
+            }
         }
         loaded.Nodes.push_back(std::move(node));
     }
@@ -2077,3 +2279,4 @@ bool MaterialGraph::Load(const std::filesystem::path& path, MaterialGraph& graph
     }
     return Deserialize(contents.str(), graph, error);
 }
+

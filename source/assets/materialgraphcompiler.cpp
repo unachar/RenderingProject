@@ -10,6 +10,7 @@
 #include <unordered_set>
 #include <filesystem>
 #include <map>
+#include <regex>
 
 namespace
 {
@@ -34,6 +35,10 @@ namespace
 
     std::string HlslType(Type type)
     {
+        if (type == Type::MaterialAttributes)
+        {
+            return "FMaterialAttributes";
+        }
         if (type == Type::Scalar || type == Type::Numeric)
         {
             return "float";
@@ -129,7 +134,9 @@ namespace
     class Generator
     {
       public:
-        explicit Generator(const MaterialGraph& graph, bool runtime = false) : m_Graph(graph), m_Runtime(runtime) {}
+        explicit Generator(const MaterialGraph& graph, bool runtime = false,
+                           std::function<int(AssetHandle, MaterialSamplerType)> gpuTextures = {})
+            : m_Graph(graph), m_Runtime(runtime), m_GpuTextures(std::move(gpuTextures)) {}
 
         MaterialGraphProgram Run(uint64_t target)
         {
@@ -197,7 +204,13 @@ namespace
             else
             {
                 const auto expression = Visit(*node);
-                if (expression.ValueType == Type::Scalar)
+                m_Program.TargetDimensions = expression.ValueType == Type::MaterialAttributes
+                    ? 4 : static_cast<int>(expression.ValueType);
+                if (expression.ValueType == Type::MaterialAttributes)
+                {
+                    result = "return " + expression.Code + ".BaseColor;\n";
+                }
+                else if (expression.ValueType == Type::Scalar)
                 {
                     result =
                         "return float4(" + expression.Code + "," + expression.Code + "," + expression.Code + ",1);\n";
@@ -230,7 +243,8 @@ namespace
                 " };\n"
                 "struct GeneratedMaterial { float4 BaseColor; float Metallic; float Roughness; float3 Normal; float3 Emissive; float Opacity; float OpacityMask; float AO;\n"
                 "  float Height; float NormalIntensity; float ParallaxDepth; float ParallaxSteps; float IOR; float Transmission; float TransmissionRoughness;\n"
-                "  float Thickness; float3 Absorption; float ShadingStrength; };\n" +
+                "  float Thickness; float3 Absorption; float ShadingStrength; };\n"
+                "typedef GeneratedMaterial FMaterialAttributes;\n" +
                 std::string(MaterialGraphMath::HlslHelpers());
             if (m_UsesProceduralNoise)
             {
@@ -321,17 +335,46 @@ namespace
                     "Texture2D<float4> MG_GraphTexture(MaterialGraphContext context, uint index) { return LoadMaterialTexture(asuint(MG_Parameter(context," +
                     std::to_string(m_Program.Parameters.size()) + "u+index).x)); }\n";
             }
-            else if (!m_Program.Parameters.empty())
+            else if (m_GpuTextures)
+            {
+                if (!m_Program.Textures.empty())
+                {
+                    header += "static const uint MG_TextureSlots[] = {";
+                    for (size_t i = 0; i < m_Program.Textures.size(); ++i)
+                    {
+                        const int slot = m_GpuTextures(m_Program.Textures[i], m_Program.TextureSamplers[i]);
+                        if (slot < 0)
+                        {
+                            m_Program.Error = "Unable to resolve a CustomHLSL graph texture.";
+                            return m_Program;
+                        }
+                        header += std::to_string(slot) + "u,";
+                    }
+                    header += "};\n";
+                }
+            }
+            if (!m_Runtime && !m_Program.Parameters.empty())
             {
                 header += "cbuffer MaterialGraphParameters : register(b0) { float4 GraphParameters[" +
                           std::to_string(m_Program.Parameters.size()) + "]; };\n";
             }
-            if (!m_Runtime && !m_Program.Textures.empty())
+            if (!m_Runtime && !m_GpuTextures && !m_Program.Textures.empty())
             {
                 header += "Texture2D<float4> GraphTextures[" + std::to_string(m_Program.Textures.size()) +
                           "] : register(t0);\nSamplerState GraphSampler : register(s0);\n";
             }
-            const std::string arguments = m_Runtime ? ", SamplerState GraphSampler" : "";
+            if (m_Program.PixelDiscard)
+            {
+                header += "// CustomHLSL uses pixel discard.\n";
+            }
+            if (m_Program.UsesCustomHlsl)
+            {
+                header += "#ifndef Texture2DSample\n#define Texture2DSample(T,S,UV) T.Sample(S,UV)\n#endif\n"
+                          "#ifndef Texture2DSampleLevel\n#define Texture2DSampleLevel(T,S,UV,LOD) T.SampleLevel(S,UV,LOD)\n#endif\n"
+                          "#ifndef Texture2DSampleGrad\n#define Texture2DSampleGrad(T,S,UV,DX,DY) T.SampleGrad(S,UV,DX,DY)\n#endif\n";
+            }
+            header += m_CustomFunctions;
+            const std::string arguments = (m_Runtime || m_GpuTextures) ? ", SamplerState GraphSampler" : "";
             if (m_Program.MaterialOutput)
             {
                 header += "GeneratedMaterial EvaluateMaterialGraph(MaterialGraphContext context" + arguments + ") {\n";
@@ -360,12 +403,21 @@ namespace
                 if (const auto* source = m_Graph.FindPinNode(link->SourcePin, nullptr, &outputIndex))
                 {
                     auto expression = Visit(*source);
+                    if (outputIndex > 0 && source->Kind == Kind::CustomHLSL)
+                    {
+                        return {CustomLocal(*source, outputIndex - 1), source->Custom.Outputs[outputIndex - 1].Type, {}};
+                    }
                     if (outputIndex > 0)
                     {
                         expression = Component(std::move(expression), static_cast<int>(outputIndex) - 1);
                     }
                     return expression;
                 }
+            }
+            if (node.Kind == Kind::CustomHLSL)
+            {
+                m_Program.Error = "CustomHLSL input is unconnected: " + node.Custom.Inputs[index];
+                return Literal({}, Type::Scalar);
             }
             switch (MaterialGraphMath::DefaultInput(node.Kind, index))
             {
@@ -571,6 +623,165 @@ namespace
             return {code, type, {}};
         }
 
+        std::string TextureObject(const MaterialGraphNode& node)
+        {
+            if (!node.Texture)
+            {
+                m_Program.Error = "Texture Object node " + std::to_string(node.Id) + " has no texture.";
+            }
+            const auto sampler = static_cast<MaterialSamplerType>(std::clamp(static_cast<int>(node.Value[0]), 0, 2));
+            size_t index = 0;
+            while (index < m_Program.Textures.size() &&
+                   (m_Program.Textures[index] != node.Texture || m_Program.TextureSamplers[index] != sampler))
+            {
+                ++index;
+            }
+            if (index == m_Program.Textures.size())
+            {
+                m_Program.Textures.push_back(node.Texture);
+                m_Program.TextureSamplers.push_back(sampler);
+            }
+            return TextureReference(index);
+        }
+
+        std::string TextureReference(size_t index) const
+        {
+            const auto number = std::to_string(index);
+            if (m_Runtime)
+            {
+                return "MG_GraphTexture(context," + number + "u)";
+            }
+            if (m_GpuTextures)
+            {
+                return "LoadMaterialTexture(MG_TextureSlots[" + number + "])";
+            }
+            return "GraphTextures[" + number + "]";
+        }
+
+        static std::string CustomLocal(const MaterialGraphNode& node, size_t index)
+        {
+            return "custom_" + std::to_string(node.Id) + "_out_" + std::to_string(index);
+        }
+
+        Expression Custom(const MaterialGraphNode& node)
+        {
+            const auto& custom = node.Custom;
+            const auto id = std::to_string(node.Id);
+            const auto invalid = [&](const std::string& reason) {
+                m_Program.Error = "CustomHLSL node " + id + ": " + reason;
+                return Literal({}, Type::Scalar);
+            };
+            static const std::regex identifier("[A-Za-z_][A-Za-z0-9_]*");
+            static const std::regex comments(R"re(//[^\r\n]*|/\*[\s\S]*?\*/)re");
+            static const std::regex returnToken(R"(\breturn\b)");
+            std::unordered_set<std::string> names{"Parameters"};
+            auto useName = [&](const std::string& name) {
+                return std::regex_match(name, identifier) && names.insert(name).second;
+            };
+            std::string parameters = "MaterialGraphContext Parameters";
+            std::string arguments = "context";
+            for (size_t i = 0; i < custom.Inputs.size(); ++i)
+            {
+                const auto& name = custom.Inputs[i];
+                if (!useName(name))
+                {
+                    return invalid("invalid or duplicate input name: " + name);
+                }
+                const auto* link = m_Graph.InputLink(node.InputPins[i]);
+                const auto* source = link ? m_Graph.FindPinNode(link->SourcePin) : nullptr;
+                if (source && source->Kind == Kind::TextureObject)
+                {
+                    if (!useName(name + "Sampler"))
+                    {
+                        return invalid("duplicate implicit sampler name: " + name + "Sampler");
+                    }
+                    parameters += ", Texture2D<float4> " + name + ", SamplerState " + name + "Sampler";
+                    arguments += ", " + TextureObject(*source) + ", GraphSampler";
+                }
+                else
+                {
+                    const auto value = Input(node, i);
+                    parameters += ", " + HlslType(value.ValueType) + " " + name;
+                    arguments += ", " + value.Code;
+                }
+            }
+            for (size_t i = 0; i < custom.Outputs.size(); ++i)
+            {
+                const auto& output = custom.Outputs[i];
+                if (!useName(output.Name))
+                {
+                    return invalid("invalid or duplicate output name: " + output.Name);
+                }
+                const auto type = HlslType(output.Type);
+                const auto local = CustomLocal(node, i);
+                parameters += ", inout " + type + " " + output.Name;
+                arguments += ", " + local;
+                m_Body += type + " " + local + " = (" + type + ")0;\n";
+            }
+
+            std::string preamble;
+            std::string cleanup;
+            for (const auto& define : custom.Defines)
+            {
+                if (!std::regex_match(define.Name, identifier) || define.Value.find_first_of("\r\n") != std::string::npos ||
+                    (!define.Value.empty() && define.Value.back() == '\\'))
+                {
+                    return invalid("invalid define: " + define.Name);
+                }
+                const auto marker = "MG_CUSTOM_DEFINED_" + id + "_" + define.Name;
+                preamble += "#ifndef " + define.Name + "\n#define " + define.Name + " " + define.Value +
+                            "\n#define " + marker + "\n#endif\n";
+                cleanup += "#ifdef " + marker + "\n#undef " + define.Name + "\n#undef " + marker + "\n#endif\n";
+            }
+            for (const auto& include : custom.Includes)
+            {
+                if (include.empty())
+                {
+                    continue; // The UI adds an empty entry before the user picks a path.
+                }
+                if (include.find_first_of("\"\r\n") != std::string::npos)
+                {
+                    return invalid("invalid include path: " + include);
+                }
+                std::error_code error;
+                const auto resolved = std::filesystem::absolute(std::filesystem::u8path(include), error);
+                if (error)
+                {
+                    return invalid(error.message());
+                }
+                preamble += "#include \"" + resolved.generic_string() + "\"\n";
+            }
+
+            std::string body = custom.Code;
+            auto tokens = std::regex_replace(body, comments, " ");
+            const auto last = tokens.find_last_not_of(" \t\r\n");
+            if (last == std::string::npos)
+            {
+                return invalid("code is empty");
+            }
+            if (!std::regex_search(tokens, returnToken))
+            {
+                if (tokens[last] == ';')
+                {
+                    tokens[last] = ' ';
+                }
+                if (tokens.find_first_of(";{}") == std::string::npos)
+                {
+                    body = "return (" + tokens + ");";
+                }
+            }
+            const auto file = "material_custom_" + id;
+            const auto function = "MG_Custom_" + id;
+            m_Program.Sources.push_back({node.Id, file, 1});
+            m_CustomFunctions += preamble + HlslType(custom.OutputType) + " " + function + "(" + parameters + ") {\n"
+                                 "#line 1 \"" + file + "\"\n" + body + "\n}\n#line 1 \"material_graph\"\n" + cleanup;
+            static const std::regex timeParameter(R"(\bParameters\s*\.\s*Time\b)");
+            m_Program.Animated |= std::regex_search(tokens, timeParameter);
+            m_Program.UsesCustomHlsl = true;
+            m_Program.PixelDiscard |= custom.PixelDiscard;
+            return {function + "(" + arguments + ")", custom.OutputType, {}};
+        }
+
         Expression Visit(const MaterialGraphNode& node)
         {
             if (const auto found = m_Expressions.find(node.Id); found != m_Expressions.end())
@@ -578,26 +789,40 @@ namespace
                 return found->second;
             }
             Expression expression;
-            if (MaterialGraph::Definition(node.Kind).OutputType == Type::Shading)
+            if (node.Kind == Kind::CustomHLSL)
+            {
+                expression = Custom(node);
+            }
+            else if (MaterialGraph::Definition(node.Kind).OutputType == Type::Shading)
             {
                 // Standalone inspection exposes settings; lighting is selected by ApplyShading.
                 expression = Literal(node.Value, Type::Vector4);
                 m_Expressions[node.Id] = expression;
                 return expression;
             }
-            if (node.Kind == Kind::Reroute || node.Kind == Kind::BreakVector)
+            else if (node.Kind == Kind::Reroute || node.Kind == Kind::BreakVector)
             {
                 // 中継ノードは式をそのまま通す
                 expression = Input(node, 0);
                 m_Expressions[node.Id] = expression;
                 return expression;
             }
-            if (MaterialGraphMath::IsConstantNode(node.Kind))
+            else if (MaterialGraphMath::IsConstantNode(node.Kind))
             {
+                if (m_GpuTextures && !m_Graph.HasConnectedComponent(node))
+                {
+                    return Literal(node.Value, MaterialGraph::Definition(node.Kind).OutputType);
+                }
                 const auto index = m_Program.Parameters.size();
                 m_Program.Parameters.push_back(node.Value);
                 m_Program.ParameterNodes.push_back(node.Id);
-                if (m_Runtime)
+                if (m_GpuTextures)
+                {
+                    expression.Code = Literal(node.Value, Type::Vector4).Code;
+                    m_Program.Parameters.pop_back();
+                    m_Program.ParameterNodes.pop_back();
+                }
+                else if (m_Runtime)
                 {
                     expression.Code = "MG_Parameter(context," + std::to_string(index) + "u)";
                 }
@@ -1017,8 +1242,7 @@ namespace
                     m_Program.Textures.push_back(node.Texture);
                     m_Program.TextureSamplers.push_back(sampler);
                 }
-                const std::string texture = m_Runtime ? "MG_GraphTexture(context," + std::to_string(index) + "u)"
-                                                      : "GraphTextures[" + std::to_string(index) + "]";
+                const std::string texture = TextureReference(index);
                 const std::string common = std::to_string(std::clamp(static_cast<int>(node.Value[1]), 0,
                                                                      MaterialGraphMath::kConvertChannelCount - 1)) +
                                            "," + (node.Value[2] > 0.5f ? "1" : "0") + "," + contrast.Code + "," +
@@ -1221,8 +1445,7 @@ namespace
                     m_Program.Textures.push_back(node.Texture);
                     m_Program.TextureSamplers.push_back(sampler);
                 }
-                const std::string texture = m_Runtime ? "MG_GraphTexture(context," + std::to_string(index) + "u)"
-                                                      : "GraphTextures[" + std::to_string(index) + "]";
+                const std::string texture = TextureReference(index);
                 const auto position = Promote(Input(node, 0), Type::Vector3);
                 const auto scale = Promote(Input(node, 1), Type::Scalar);
                 std::string code = "MG_SolidTriplanar(" + texture + ",GraphSampler,(" + position.Code + "*" +
@@ -1257,8 +1480,7 @@ namespace
                     m_Program.Textures.push_back(node.Texture);
                     m_Program.TextureSamplers.push_back(sampler);
                 }
-                const std::string texture = m_Runtime ? "MG_GraphTexture(context," + std::to_string(index) + "u)"
-                                                      : "GraphTextures[" + std::to_string(index) + "]";
+                const std::string texture = TextureReference(index);
                 const bool raw = m_Graph.InputLink(node.InputPins[1]) != nullptr;
                 const auto position = Promote(Input(node, 1), Type::Vector3);
                 const auto scale = Promote(Input(node, 2), Type::Scalar);
@@ -1426,10 +1648,7 @@ namespace
                     m_Program.TextureSamplers.push_back(sampler);
                 }
                 std::string texture = "GraphTextures[" + std::to_string(index) + "]";
-                if (m_Runtime)
-                {
-                    texture = "MG_GraphTexture(context," + std::to_string(index) + "u)";
-                }
+                texture = TextureReference(index);
                 if (parallax)
                 {
                     return {"MG_ParallaxUV(" + texture + ",GraphSampler," + uv.Code + "," +
@@ -1515,6 +1734,8 @@ namespace
         bool m_UsesProceduralNoise = false;
         MaterialGraphProgram m_Program;
         std::string m_Body;
+        std::string m_CustomFunctions;
+        std::function<int(AssetHandle, MaterialSamplerType)> m_GpuTextures;
         std::unordered_map<uint64_t, Expression> m_Expressions;
         std::unordered_map<std::string, std::string> m_CommonExpressions;
     };
@@ -1523,6 +1744,12 @@ namespace
 MaterialGraphProgram MaterialGraphCompiler::Generate(const MaterialGraph& graph, uint64_t targetNode)
 {
     return Generator(graph).Run(targetNode);
+}
+
+MaterialGraphProgram MaterialGraphCompiler::GenerateGpu(
+    const MaterialGraph& graph, const std::function<int(AssetHandle, MaterialSamplerType)>& resolve, uint64_t targetNode)
+{
+    return Generator(graph, false, resolve).Run(targetNode);
 }
 
 MaterialGraphProgram MaterialGraphCompiler::GenerateRuntime(const MaterialGraph& graph, uint64_t targetNode)

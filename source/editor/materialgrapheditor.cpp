@@ -1,4 +1,4 @@
-﻿#include "pch.h"
+#include "pch.h"
 #include "../cachepaths.h"
 #include "../cachefile.h"
 #include "graphvisuals.h"
@@ -123,12 +123,22 @@ namespace
         std::future<MaterialGraphBake::NodeResult> NodeJob;
         uint64_t NodeJobNode = 0;
         std::string NodeStatus;
+        // Displacement Mapping に直接繋いだ式（Noise など）→ 16 ビット高さマップ
+        bool PendingDisplacementBake = false;
+        std::future<MaterialGraphBake::NodeResult> DisplacementJob;
+        uint64_t DisplacementJobSignature = 0;
+        uint64_t FailedDisplacementSignature = 0;
+        std::string DisplacementStatus;
 
         ~GraphDocument()
         {
             if (NodeJob.valid())
             {
                 NodeJob.wait();
+            }
+            if (DisplacementJob.valid())
+            {
+                DisplacementJob.wait();
             }
             if (BakeJob.valid())
             {
@@ -461,7 +471,7 @@ namespace
             for (const auto pin : node.SplitPins)
             {
                 info.PinOwner[pin] = &node;
-                info.PinTypes[pin] = MaterialGraphType::Scalar;
+                info.PinTypes[pin] = graph.PinOutputType(pin);
             }
             for (const auto pin : node.InputPins)
             {
@@ -784,15 +794,21 @@ namespace
             TrackSettingsEdit(document, before, changed);
         }
         ImGui::SameLine();
-        ImGui::BeginDisabled(document.PendingBakeMask == 0 || document.BakeJob.valid());
+        ImGui::BeginDisabled((document.PendingBakeMask == 0 && !document.PendingDisplacementBake) ||
+                             document.BakeJob.valid() || document.DisplacementJob.valid());
         if (ImGui::Button("今すぐベイク"))
         {
             document.BakeRequested = true;
         }
         ImGui::EndDisabled();
-        if (document.PendingBakeMask != 0)
+        if (document.PendingBakeMask != 0 || document.PendingDisplacementBake)
         {
-            ImGui::TextDisabled("対象: %s", SlotList(document.PendingBakeMask).c_str());
+            std::string targets = document.PendingBakeMask != 0 ? SlotList(document.PendingBakeMask) : std::string();
+            if (document.PendingDisplacementBake)
+            {
+                targets += targets.empty() ? "Displacement" : ", Displacement";
+            }
+            ImGui::TextDisabled("対象: %s", targets.c_str());
         }
         else
         {
@@ -801,6 +817,10 @@ namespace
         if (!document.BakeStatus.empty() && document.PendingBakeMask != 0)
         {
             ImGui::TextWrapped("%s", document.BakeStatus.c_str());
+        }
+        if (!document.DisplacementStatus.empty() && document.PendingDisplacementBake)
+        {
+            ImGui::TextWrapped("%s", document.DisplacementStatus.c_str());
         }
         for (const auto& warning : document.BakeWarnings)
         {
@@ -854,8 +874,8 @@ namespace
         }
     }
 
-    std::shared_ptr<MaterialGraphGpu::Job> SubmitNodeBake(const MaterialGraphBake::NodeRequest& request);
-    std::shared_ptr<MaterialGraphGpu::Job> SubmitBake(const MaterialGraphBake::Request& request);
+    std::shared_ptr<MaterialGraphGpu::Job> SubmitNodeBake(MaterialGraphBake::NodeRequest& request);
+    std::shared_ptr<MaterialGraphGpu::Job> SubmitBake(MaterialGraphBake::Request& request);
 
     // ============================================================ ズームしても文字をくっきり描く
     // ノードエディターはキャンバスを頂点の拡大で描くので、文字は等倍で作ったグリフの拡大（ぼやけたラスター）になる。
@@ -1041,9 +1061,15 @@ namespace
             constexpr const char* labels[] = {"Frame A", "Frame B", "Blend"};
             name = labels[component];
         }
+        const bool custom = node.Kind == Kind::CustomHLSL;
+        if (custom)
+        {
+            name = node.Custom.Outputs[component].Name.c_str();
+        }
+        const auto type = custom ? node.Custom.Outputs[component].Type : MaterialGraphType::Scalar;
         const int available = static_cast<int>(document.Graph.ResolveOutputType(node.Id));
-        const bool missing = node.Kind != Kind::BreakVector ? component >= static_cast<size_t>((std::max)(available, 1))
-                                                            : available > 1 && component >= static_cast<size_t>(available);
+        const bool missing = !custom && ( node.Kind != Kind::BreakVector ? component >= static_cast<size_t>((std::max)(available, 1))
+                                                            : available > 1 && component >= static_cast<size_t>(available));
         const float iconWidth = ImGui::GetTextLineHeight() * 0.72f;
         const float labelWidth = ImGui::CalcTextSize(name).x;
         const float right = nodeLeft + width;
@@ -1062,15 +1088,19 @@ namespace
         {
             ImGui::TextDisabled("%s", name);
         }
+        else if (custom)
+        {
+            ImGui::TextUnformatted(name);
+        }
         else
         {
             ImGui::TextColored(ComponentColor(component), "%s", name);
         }
         ImGui::SameLine(0.0f, 4.0f);
-        PinIcon(missing ? IM_COL32(90, 90, 96, 255) : ImGui::ColorConvertFloat4ToU32(ComponentColor(component)), connected);
+        PinIcon(missing ? IM_COL32(90, 90, 96, 255) : (custom ? TypeColor(type) : ImGui::ColorConvertFloat4ToU32(ComponentColor(component))), connected);
         document.PinY[pin] = PinCenterY();
         Nodes::EndPin();
-        CanvasTooltip("%s（Scalar）%s%s", name, missing ? "\n今の出力にはこの成分がありません（0 になります）" : "",
+        CanvasTooltip("%s（%s）%s%s", name, TypeName(type), missing ? "\n今の出力にはこの成分がありません（0 になります）" : "",
                       node.Kind == Kind::BreakVector ? "" : "\n右クリック →「ピンを統合」で元に戻します");
     }
 
@@ -1383,6 +1413,127 @@ namespace
         };
     }
 
+    bool EditCustomText(const char* label, std::string& value, bool multiline = false)
+    {
+        const auto resize = [](ImGuiInputTextCallbackData* data) {
+            auto& text = *static_cast<std::string*>(data->UserData);
+            text.resize(data->BufTextLen);
+            data->Buf = text.data();
+            return 0;
+        };
+        constexpr auto flags = ImGuiInputTextFlags_CallbackResize;
+        return multiline
+            ? ImGui::InputTextMultiline(label, value.data(), value.capacity() + 1, ImVec2(480, 180), flags, resize, &value)
+            : ImGui::InputText(label, value.data(), value.capacity() + 1, flags, resize, &value);
+    }
+
+    void DrawCustomHlslEditor(GraphDocument& document, MaterialGraphNode& node)
+    {
+        auto properties = node.Custom;
+        auto description = node.Name;
+        bool changed = EditCustomText("Description", description);
+        changed |= EditCustomText("Code", properties.Code, true);
+        auto outputType = [](const char* label, MaterialGraphType& type) {
+            constexpr MaterialGraphType outputTypes[] = {MaterialGraphType::Scalar, MaterialGraphType::Vector2,
+                MaterialGraphType::Vector3, MaterialGraphType::Vector4, MaterialGraphType::MaterialAttributes};
+            int index = static_cast<int>(std::find(std::begin(outputTypes), std::end(outputTypes), type) -
+                                         std::begin(outputTypes));
+            const char* types[] = {"Float 1", "Float 2", "Float 3", "Float 4", "Material Attributes"};
+            if (!ImGui::Combo(label, &index, types, IM_ARRAYSIZE(types)))
+            {
+                return false;
+            }
+            type = outputTypes[index];
+            return true;
+        };
+        changed |= outputType("Output Type", properties.OutputType);
+        changed |= ImGui::Checkbox("Contains clip / discard", &properties.PixelDiscard);
+
+        auto drawList = [&](const char* label, auto& items, auto draw) {
+            int action = -2;
+            if (ImGui::TreeNode(label))
+            {
+                for (size_t i = 0; i < items.size(); ++i)
+                {
+                    ImGui::PushID(static_cast<int>(i));
+                    draw(items[i]);
+                    ImGui::SameLine();
+                    if (ImGui::SmallButton("Remove"))
+                    {
+                        action = static_cast<int>(i);
+                    }
+                    ImGui::PopID();
+                }
+                if (ImGui::SmallButton("Add"))
+                {
+                    action = -1;
+                }
+                ImGui::TreePop();
+            }
+            return action;
+        };
+        const int input = drawList("Inputs", properties.Inputs, [&](auto& name) {
+            changed |= EditCustomText("Input Name", name);
+        });
+        const int output = drawList("Additional Outputs", properties.Outputs, [&](auto& pin) {
+            changed |= EditCustomText("Output Name", pin.Name);
+            changed |= outputType("Type", pin.Type);
+        });
+        const int define = drawList("Additional Defines", properties.Defines, [&](auto& item) {
+            changed |= EditCustomText("Define Name", item.Name);
+            changed |= EditCustomText("Define Value", item.Value);
+        });
+        const int include = drawList("Include File Paths", properties.Includes, [&](auto& path) {
+            changed |= EditCustomText("Path", path);
+        });
+
+        if (changed || input >= -1 || output >= -1 || define >= -1 || include >= -1)
+        {
+            document.ValueChanged = true;
+            document.Dirty = true;
+            document.RecoveryDirty = true;
+            ++document.Graph.Revision;
+            node.Name = std::move(description);
+            node.Custom = std::move(properties);
+            auto updatePins = [&](int action, bool isOutput) {
+                if (action == -1)
+                {
+                    document.Graph.AddCustomPin(node, isOutput);
+                }
+                else if (action >= 0)
+                {
+                    document.Graph.RemoveCustomPin(node, isOutput, action);
+                }
+            };
+            updatePins(input, false);
+            updatePins(output, true);
+            if (define == -1)
+            {
+                node.Custom.Defines.push_back({"CUSTOM_VALUE", "1"});
+            }
+            else if (define >= 0)
+            {
+                node.Custom.Defines.erase(node.Custom.Defines.begin() + define);
+            }
+            if (include == -1)
+            {
+                node.Custom.Includes.emplace_back();
+            }
+            else if (include >= 0)
+            {
+                node.Custom.Includes.erase(node.Custom.Includes.begin() + include);
+            }
+            std::erase_if(document.Graph.Links, [&](const MaterialGraphLink& link) {
+                if (!node.OwnsOutput(link.SourcePin))
+                {
+                    return false;
+                }
+                std::string error;
+                return !document.Graph.CanConnect(link.SourcePin, link.TargetPin, error);
+            });
+        }
+    }
+
     void DrawValueEditors(GraphDocument& document, MaterialGraphNode& node, float width)
     {
         const auto before = node.Value;
@@ -1390,6 +1541,19 @@ namespace
         ImGui::SetNextItemWidth(width);
         switch (node.Kind)
         {
+            case Kind::CustomHLSL:
+                if (ImGui::Button("Edit HLSL"))
+                {
+                    FinishEdits(document);
+                    document.PendingEdit = document.Graph;
+                    document.PendingValueNode = node.Id;
+                    document.ValueChanged = false;
+                    const ImVec2 min = Nodes::CanvasToScreen(ImGui::GetItemRectMin());
+                    const ImVec2 max = Nodes::CanvasToScreen(ImGui::GetItemRectMax());
+                    g_CanvasPopup = {true, node.Id, ImVec2(min.x, max.y + 2.0f), 0.0f,
+                                     FLT_MAX, max.y - min.y + 2.0f, DrawCustomHlslEditor};
+                }
+                return;
             case Kind::ToonShading:
             case Kind::LiveToonShading: {
                 if (node.Kind == Kind::LiveToonShading)
@@ -1474,6 +1638,7 @@ namespace
                 }
                 break;
             }
+            case Kind::TextureObject:
             case Kind::TextureSample:
             case Kind::ParallaxOcclusionMapping:
             case Kind::DisplacementMapping:
@@ -2182,6 +2347,9 @@ namespace
             if (ImGui::SmallButton(previewCollapsed ? "▸" : "▾"))
             {
                 MaterialGraphPreview::ToggleNodePreview(document.Graph, node.Id);
+                // 開閉はグラフに保存する（保存し忘れても復元データに残る）
+                document.Dirty = true;
+                document.RecoveryDirty = true;
             }
             ImGui::PopStyleColor();
             ImGui::PopStyleVar();
@@ -2194,7 +2362,7 @@ namespace
             CanvasTooltip("%s", definition.Name);
         }
         float headerBottom = ImGui::GetItemRectMax().y;
-        if (node.OutputPin && node.SplitPins.empty()) // 分割中は右側の X / Y / Z / W に置き換わる
+        if (node.OutputPin && (node.Kind == Kind::CustomHLSL || node.SplitPins.empty())) // 分割中は右側の X / Y / Z / W に置き換わる
         {
             const auto typeFound = frame.OutputTypes.find(node.Id);
             const auto type = typeFound != frame.OutputTypes.end() ? typeFound->second : MaterialGraphType::Numeric;
@@ -2229,7 +2397,7 @@ namespace
             }
             const uint64_t pin = node.InputPins[i];
             const bool connected = frame.ConnectedPins.contains(pin);
-            MaterialGraphType type = definition.Inputs[i].Type;
+            MaterialGraphType type = MaterialGraph::InputType(node, i);
             if (connected)
             {
                 const auto source = frame.InputSource.find(pin);
@@ -2248,7 +2416,8 @@ namespace
             Nodes::PinPivotAlignment(ImVec2(0.0f, 0.5f));
             Nodes::PinPivotSize(ImVec2(0, 0));
             const bool componentInput = MaterialGraph::IsComponentConstant(node.Kind) && node.Kind != Kind::Constant;
-            const char* inputName = componentInput ? ComponentName(i) : definition.Inputs[i].Name;
+            const char* inputName = node.Kind == Kind::CustomHLSL ? node.Custom.Inputs[i].c_str()
+                : componentInput ? ComponentName(i) : definition.Inputs[i].Name;
             const ImU32 inputColor = componentInput ? ImGui::ColorConvertFloat4ToU32(ComponentColor(i)) : TypeColor(type);
             PinIcon(inactiveReason ? IM_COL32(90, 90, 96, 255) : inputColor, connected);
             document.PinY[pin] = PinCenterY();
@@ -2265,11 +2434,11 @@ namespace
             }
             else if (connected)
             {
-                ImGui::TextUnformatted(definition.Inputs[i].Name);
+                ImGui::TextUnformatted(inputName);
             }
             else
             {
-                ImGui::TextDisabled("%s", definition.Inputs[i].Name);
+                ImGui::TextDisabled("%s", inputName);
             }
             Nodes::EndPin();
             if (inactiveReason)
@@ -2278,7 +2447,9 @@ namespace
             }
             else if (node.Kind == Kind::Output && i == static_cast<size_t>(MaterialOutputPin::Displacement))
             {
-                CanvasTooltip("高さマップの Texture Sample を接続します。R の値に Displacement Scale を掛け、頂点を法線方向に動かします。");
+                CanvasTooltip("高さマップの Texture Sample、または Noise / Fractal Noise などの式を直接接続します。\n"
+                              "式は高さマップ（16 ビット、ベイク解像度）に自動で焼かれます。\n"
+                              "値（0〜1）に Displacement Scale を掛け、頂点を法線方向に動かします（Nanite で動的に細分化）。");
             }
             // 未接続の Scalar ピン：横に数値ボックス（UE と同じ。接続すると隠れる）
             if (!connected && MaterialGraph::IsComponentConstant(node.Kind))
@@ -2470,7 +2641,19 @@ namespace
             destination->Comment = source.Comment;
             destination->PinValues = source.PinValues;
             destination->PinVectors = source.PinVectors;
-            if (!source.SplitPins.empty() && destination->SplitPins.empty())
+            if (source.Kind == Kind::CustomHLSL)
+            {
+                for (size_t i = 0; i < source.InputPins.size(); ++i)
+                {
+                    candidate.AddCustomPin(*destination, false);
+                }
+                for (size_t i = 0; i < source.SplitPins.size(); ++i)
+                {
+                    candidate.AddCustomPin(*destination, true);
+                }
+                destination->Custom = source.Custom;
+            }
+            else if (!source.SplitPins.empty() && destination->SplitPins.empty())
             {
                 // 分割をそのまま複製する（接続前で型が決まっていなくても、同じ成分数で分ける）
                 std::string splitError;
@@ -2936,7 +3119,7 @@ namespace
                 {
                     // 分割ノード（Break Vector）は X から順に、それ以外はまとめた出力から繋ぐ
                     std::vector<uint64_t> outputs = added->SplitPins;
-                    if (added->SplitPins.empty() && added->OutputPin)
+                    if ((added->Kind == Kind::CustomHLSL || added->SplitPins.empty()) && added->OutputPin)
                     {
                         outputs.push_back(added->OutputPin);
                     }
@@ -3522,6 +3705,8 @@ namespace
                                     !MaterialGraphPreview::IsNodePreviewCollapsed(document.Graph, contextNode->Id)))
                 {
                     MaterialGraphPreview::ToggleNodePreview(document.Graph, contextNode->Id);
+                    document.Dirty = true;
+                    document.RecoveryDirty = true;
                 }
                 if ((contextNode->Width > 0.0f || contextNode->Height > 0.0f) && ImGui::MenuItem("サイズを既定に戻す"))
                 {
@@ -3546,7 +3731,7 @@ namespace
                 PasteSelection(document);
             }
             const auto* sourceNode = document.Graph.FindNode(document.ContextNode);
-            if (sourceNode && sourceNode->OutputPin && sourceNode->SplitPins.empty() && ImGui::BeginMenu("出力の接続先"))
+            if (sourceNode && sourceNode->OutputPin && (sourceNode->Kind == Kind::CustomHLSL || sourceNode->SplitPins.empty()) && ImGui::BeginMenu("出力の接続先"))
             {
                 const auto sourcePin = sourceNode->OutputPin;
                 for (const auto& target : document.Graph.Nodes)
@@ -3557,7 +3742,8 @@ namespace
                         const auto pin = target.InputPins[i];
                         std::string error;
                         const bool compatible = document.Graph.CanConnectActive(sourcePin, pin, error);
-                        const auto label = target.Name + " / " + definition.Inputs[i].Name;
+                        const auto label = target.Name + " / " +
+                            (target.Kind == Kind::CustomHLSL ? target.Custom.Inputs[i] : definition.Inputs[i].Name);
                         ImGui::PushID(std::to_string(pin).c_str());
                         if (ImGui::MenuItem(label.c_str(), nullptr, false, compatible))
                         {
@@ -3690,6 +3876,9 @@ namespace
             MaterialGraphTextures::Invalidate(handle);
             AssetThumbnailManager::MarkDirty(handle);
         }
+        // ディスプレイスメントは別のジョブで焼く。スロットのベイク結果で消さない
+        baked.Displacement = document.Baked.Displacement;
+        baked.DisplacementSignature = document.Baked.DisplacementSignature;
         document.Baked = baked;
         AssetThumbnailManager::MarkDirty(material);
         char status[160];
@@ -3706,7 +3895,7 @@ namespace
     }
 
     // ---- GPU 評価（ベイク / ノードの作成）。命令列を作れないグラフ（対応外のノード）は nullptr = CPU で評価
-    std::shared_ptr<MaterialGraphGpu::Job> SubmitNodeBake(const MaterialGraphBake::NodeRequest& request)
+    std::shared_ptr<MaterialGraphGpu::Job> SubmitNodeBake(MaterialGraphBake::NodeRequest& request)
     {
         if (!MaterialGraphGpu::IsAvailable())
         {
@@ -3715,21 +3904,32 @@ namespace
         MaterialGraphVm::Options options;
         options.TargetNode = request.Node; // 自分自身のテクスチャは外してあるので、入力（Value）がそのまま出る
         const auto program = MaterialGraphVm::Compile(request.Graph, &MaterialManager::ResolveGraphTexture, options);
-        if (!program.Success)
+        MaterialGraphGpu::BakeDesc desc;
+        int dimensions = program.TargetDims;
+        if (request.Graph.UsesCustomHlsl(request.Node))
+        {
+            const auto custom = MaterialGraphCompiler::GenerateGpu(request.Graph, &MaterialManager::ResolveGraphTexture, request.Node);
+            desc.Custom = MaterialGraphGpu::CompileCustom(custom, request.GpuError);
+            dimensions = custom.TargetDimensions;
+            if (!desc.Custom)
+            {
+                return nullptr;
+            }
+        }
+        else if (!program.Success)
         {
             return nullptr;
         }
-        MaterialGraphGpu::BakeDesc desc;
         desc.Program = program.Texels;
         desc.JobMode = MaterialGraphGpu::Mode::BakeNode;
         desc.Resolution = request.Resolution;
         desc.Time = request.Time;
         desc.Flags = request.Sampler == MaterialSamplerType::Normal ? 1u : 0u;
-        desc.SlotMask = static_cast<uint32_t>(program.TargetDims) << 4u;
+        desc.SlotMask = static_cast<uint32_t>(dimensions) << 4u;
         return MaterialGraphGpu::Submit(std::move(desc));
     }
 
-    std::shared_ptr<MaterialGraphGpu::Job> SubmitBake(const MaterialGraphBake::Request& request)
+    std::shared_ptr<MaterialGraphGpu::Job> SubmitBake(MaterialGraphBake::Request& request)
     {
         if (!MaterialGraphGpu::IsAvailable() || request.Mask == 0)
         {
@@ -3738,7 +3938,17 @@ namespace
         MaterialGraphVm::Options options;
         options.IncludeDefaults = true; // 未接続の出力も CPU のベイクと同じ既定値にする
         const auto program = MaterialGraphVm::Compile(request.Graph, &MaterialManager::ResolveGraphTexture, options);
-        if (!program.Success)
+        MaterialGraphGpu::BakeDesc desc;
+        if (request.Graph.UsesCustomHlsl())
+        {
+            const auto custom = MaterialGraphCompiler::GenerateGpu(request.Graph, &MaterialManager::ResolveGraphTexture);
+            desc.Custom = MaterialGraphGpu::CompileCustom(custom, request.GpuError);
+            if (!desc.Custom)
+            {
+                return nullptr;
+            }
+        }
+        else if (!program.Success)
         {
             return nullptr;
         }
@@ -3755,7 +3965,6 @@ namespace
                                 static_cast<int>(source->Value[0]) == static_cast<int>(MaterialSamplerType::Color);
             break;
         }
-        MaterialGraphGpu::BakeDesc desc;
         desc.Program = program.Texels;
         desc.JobMode = MaterialGraphGpu::Mode::Bake;
         desc.Resolution = request.Resolution;
@@ -3871,6 +4080,143 @@ namespace
         document.NodeStatus = status;
     }
 
+    // ---- Displacement Mapping に直接繋いだ式（Noise など）を高さマップに焼く
+    std::filesystem::path DisplacementBakeFile(const std::filesystem::path& materialPath)
+    {
+        const auto stem = materialPath.stem().string();
+        return materialPath.parent_path() / (stem + "_GraphBake") / (stem + "_Displacement.png");
+    }
+
+    uint64_t DisplacementBakeSignature(const GraphDocument& document, uint64_t contentSignature)
+    {
+        return MixHash(contentSignature, 0xD15B1ACE0000ull + static_cast<uint64_t>(
+                                                           std::clamp(document.Graph.Settings.BakeResolution, 64, 2048)));
+    }
+
+    // 焼き上がった高さマップをテクスチャアセットとして登録する。登録できたら true（マテリアルへ反映し直す）
+    bool PollDisplacementJob(GraphDocument& document)
+    {
+        if (!document.DisplacementJob.valid() ||
+            document.DisplacementJob.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
+        {
+            return false;
+        }
+        const auto result = document.DisplacementJob.get();
+        if (!result.Success)
+        {
+            document.FailedDisplacementSignature = document.DisplacementJobSignature;
+            document.DisplacementStatus = "ディスプレイスメントのベイク失敗: " + result.Error;
+            return false;
+        }
+        std::string error;
+        const AssetHandle handle = MaterialManager::Registry().Register(result.File, AssetType::Texture, error);
+        if (handle == 0)
+        {
+            document.FailedDisplacementSignature = document.DisplacementJobSignature;
+            document.DisplacementStatus = "ディスプレイスメントのベイク失敗: " + error;
+            return false;
+        }
+        // 同じパス・同じ SRV のまま中身だけ差し替える
+        TextureManager::RequestReload(result.File);
+        MaterialGraphTextures::Invalidate(handle);
+        AssetThumbnailManager::MarkDirty(handle);
+        document.Baked.Displacement = handle;
+        document.Baked.DisplacementSignature = document.DisplacementJobSignature;
+        char status[128];
+        snprintf(status, sizeof(status), "ディスプレイスメントのベイク完了（%.2f 秒）", result.Seconds);
+        document.DisplacementStatus = status;
+        return true;
+    }
+
+    void ScheduleDisplacementBake(AssetHandle material, GraphDocument& document, uint64_t contentSignature)
+    {
+        if (!document.PendingDisplacementBake || document.DisplacementJob.valid())
+        {
+            return;
+        }
+        const uint64_t signature = DisplacementBakeSignature(document, contentSignature);
+        const bool upToDate = document.Baked.Displacement != 0 && document.Baked.DisplacementSignature == signature;
+        if (upToDate || (signature == document.FailedDisplacementSignature && !document.BakeRequested))
+        {
+            return;
+        }
+        const auto& settings = document.Graph.Settings;
+        const bool idle = ImGui::GetTime() - document.LastContentChange >= 0.5 && !ImGui::IsAnyItemActive();
+        // まだ一度も焼いていないときは、自動ベイクが無効でも焼く（焼かないと起伏が出ない）
+        const bool first = document.Baked.Displacement == 0;
+        if (!document.BakeRequested && !((settings.AutoBake || first) && idle))
+        {
+            if (!settings.AutoBake)
+            {
+                document.DisplacementStatus = "ディスプレイスメントに未ベイクの変更があります（「今すぐベイク」で反映）";
+            }
+            return;
+        }
+        const auto materialPath = MaterialManager::Registry().Resolve(material);
+        if (materialPath.empty())
+        {
+            document.DisplacementStatus = "ディスプレイスメントのベイク失敗: マテリアルのパスが見つかりません";
+            document.FailedDisplacementSignature = signature;
+            return;
+        }
+        const MaterialGraphNode* output = nullptr;
+        for (const auto& node : document.Graph.Nodes)
+        {
+            if (node.Kind == Kind::Output)
+            {
+                output = &node;
+                break;
+            }
+        }
+        const auto displacementPin = static_cast<size_t>(MaterialOutputPin::Displacement);
+        const auto* link = output && displacementPin < output->InputPins.size()
+                               ? document.Graph.InputLink(output->InputPins[displacementPin])
+                               : nullptr;
+        if (!link)
+        {
+            return;
+        }
+        // グラフのコピーに一時的な Convert To Texture を足し、Displacement の式をその Value へ繋いで焼く
+        // （CPU / GPU の評価・保存は Convert To Texture の「Value から作成」と同じ処理）
+        MaterialGraphBake::NodeRequest request;
+        request.Graph = document.Graph;
+        const uint64_t sourcePin = link->SourcePin;
+        const uint64_t bakeNode = request.Graph.AddNode(Kind::ConvertToTexture, 0.0f, 0.0f);
+        auto* node = request.Graph.FindNode(bakeNode);
+        std::string error;
+        if (!node || node->InputPins.empty() || !request.Graph.Connect(sourcePin, node->InputPins[0], error))
+        {
+            document.DisplacementStatus = "ディスプレイスメントのベイク失敗: " + (error.empty() ? std::string("式を接続できません") : error);
+            document.FailedDisplacementSignature = signature;
+            return;
+        }
+        node->Texture = 0;
+        request.Node = bakeNode;
+        request.Resolution = std::clamp(settings.BakeResolution, 64, 2048);
+        request.Time = settings.BakeTime;
+        request.Sampler = MaterialSamplerType::Linear;
+        request.HeightEncoding = true; // 16 ビット（8 ビットだと起伏が段々になる）
+        request.File = DisplacementBakeFile(materialPath);
+        for (const auto& item : request.Graph.Nodes)
+        {
+            if (UsesNodeTexture(item.Kind) && item.Texture != 0 && !request.TexturePaths.contains(item.Texture))
+            {
+                const auto texturePath = MaterialManager::Registry().Resolve(item.Texture);
+                if (!texturePath.empty())
+                {
+                    request.TexturePaths[item.Texture] = texturePath;
+                }
+            }
+        }
+        document.DisplacementJobSignature = signature;
+        document.DisplacementStatus = "ディスプレイスメントをベイク中...";
+        request.Gpu = SubmitNodeBake(request);
+        document.DisplacementJob = std::async(std::launch::async, [request = std::move(request)] {
+            BackgroundTasks::Scope task("ディスプレイスメントのベイク");
+            return MaterialGraphBake::RunNode(request);
+        });
+    }
+
     // グラフ → マテリアルアセット（エンジンが描画に使う値）へ焼き込む
     void ApplyGraphToMaterial(AssetHandle material, GraphDocument& document, bool force)
     {
@@ -3922,11 +4268,30 @@ namespace
                     }
                 }
             }
+            // 以前のセッションで焼いたディスプレイスメント（焼き直すまで使い続ける）
+            if (!materialPath.empty() && runtime.Editing.DisplacementMap != 0)
+            {
+                const auto file = DisplacementBakeFile(materialPath);
+                std::error_code exists;
+                if (std::filesystem::exists(file, exists))
+                {
+                    std::string error;
+                    const AssetHandle handle = MaterialManager::Registry().Register(file, AssetType::Texture, error);
+                    if (handle != 0 && handle == runtime.Editing.DisplacementMap)
+                    {
+                        document.Baked.Displacement = handle;
+                    }
+                }
+            }
             document.ApplyInitialized = true;
         }
         if (PollBakeJob(material, document))
         {
             force = true; // 焼き上がったテクスチャを割り当てる
+        }
+        if (PollDisplacementJob(document))
+        {
+            force = true; // 焼き上がった高さマップをディスプレイスメントに割り当てる
         }
         // 同じフレームの 2 回目（Draw と DrawPreviewPanel）は、強制でなく何も変わっていなければ何もしない
         const int frame = ImGui::GetFrameCount();
@@ -3957,6 +4322,7 @@ namespace
             document.ManagedSlots = baked.ManagedSlots;
             document.ApplyNotes = std::move(baked.Notes);
             document.PendingBakeMask = baked.TextureBakeMask;
+            document.PendingDisplacementBake = baked.DisplacementBake;
             document.PendingAlpha = baked.Alpha;
             if (baked.HasOutput && !(baked.Data == runtime.Editing))
             {
@@ -3965,7 +4331,14 @@ namespace
             // 描画時評価（GPU）：グラフをプログラムにしてエンジンのシェーダーへ渡す（値の変更でも再コンパイル不要）
             MaterialManager::SetGraphProgram(material, &document.Graph);
         }
+        const bool manualBake = document.BakeRequested;
         ScheduleBake(material, document, signature);
+        document.BakeRequested = document.BakeRequested || (manualBake && document.PendingDisplacementBake);
+        ScheduleDisplacementBake(material, document, signature);
+        if (manualBake && document.PendingDisplacementBake)
+        {
+            document.BakeRequested = false;
+        }
         PollNodeJob(document);
         // ライブ更新：Time を使う式を、ベイク済みテクスチャへ書き込み続ける（内容かベイクが変わったときだけ登録し直す）
         // 登録はグラフ全体のシリアライズを伴うので、操作中は行わず、反映が追いついてから 1 回だけ行う
@@ -3996,8 +4369,10 @@ void MaterialGraphEditor::BeginFrame()
     {
         PollNodeJob(*document); // Convert To Texture の変換結果（エディターを描いていないフレームでも受け取る）
         // エディターを描いていないフレームでもベイク結果を受け取って反映する
-        if (document->BakeJob.valid() &&
-            document->BakeJob.wait_for(std::chrono::seconds(0)) == std::future_status::ready)
+        if ((document->BakeJob.valid() &&
+             document->BakeJob.wait_for(std::chrono::seconds(0)) == std::future_status::ready) ||
+            (document->DisplacementJob.valid() &&
+             document->DisplacementJob.wait_for(std::chrono::seconds(0)) == std::future_status::ready))
         {
             ApplyGraphToMaterial(handle, *document, true);
         }
@@ -4057,7 +4432,11 @@ void MaterialGraphEditor::Draw(AssetHandle material)
     ImGui::BeginDisabled(document.LoadFailed || document.ShaderJob.valid());
     if (ImGui::Button("Compile Graph"))
     {
-        document.Program = MaterialGraphCompiler::Generate(document.Graph);
+        Nodes::NodeId selection[2];
+        const auto* selected = Nodes::GetSelectedNodes(selection, 2) == 1
+            ? document.Graph.FindNode(static_cast<uint64_t>(selection[0].Get())) : nullptr;
+        const uint64_t target = selected && selected->Kind == Kind::CustomHLSL ? selected->Id : 0;
+        document.Program = MaterialGraphCompiler::Generate(document.Graph, target);
         document.Error = document.Program.Error;
         if (document.Program.Success)
         {
@@ -4343,6 +4722,27 @@ void MaterialGraphEditor::SaveRecovery()
     }
 }
 
+void MaterialGraphEditor::ForgetMaterial(AssetHandle material)
+{
+    if (material == 0)
+    {
+        return;
+    }
+    MaterialGraphLive::Unregister(material);
+    const auto found = documents.find(material);
+    if (found != documents.end())
+    {
+        documents.erase(found); // デストラクタが実行中のジョブを待つ
+    }
+    std::error_code ignored;
+    std::filesystem::remove(CachePaths::Directory("MaterialGraphs") / (std::to_string(material) + ".recovery.json"),
+                            ignored);
+    if (focusedMaterial == material)
+    {
+        focusedMaterial = 0;
+    }
+}
+
 void MaterialGraphEditor::Shutdown()
 {
     for (auto& [handle, document] : documents)
@@ -4360,10 +4760,5 @@ void MaterialGraphEditor::Shutdown()
     focusedMaterial = 0;
     nextRecoverySave = 0;
 }
-
-
-
-
-
 
 

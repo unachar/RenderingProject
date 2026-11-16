@@ -133,6 +133,12 @@ namespace GraphVisuals
         ImVec4 color;
         switch (type)
         {
+            case MaterialGraphType::MaterialAttributes:
+                color = ImVec4(0.7f, 0.6f, 0.95f, 1.0f);
+                break;
+            case MaterialGraphType::TextureObject:
+                color = ImVec4(0.4f, 0.7f, 0.9f, 1.0f);
+                break;
             case MaterialGraphType::Shading:
                 color = ImVec4(0.65f, 0.55f, 0.90f, 1.0f);
                 break;
@@ -160,6 +166,10 @@ namespace GraphVisuals
     {
         switch (type)
         {
+            case MaterialGraphType::MaterialAttributes:
+                return "Material Attributes";
+            case MaterialGraphType::TextureObject:
+                return "Texture2D";
             case MaterialGraphType::Shading:
                 return "Shading";
             case MaterialGraphType::Scalar:

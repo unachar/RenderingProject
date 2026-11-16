@@ -356,6 +356,12 @@ void MaterialManager::SetGraphProgram(AssetHandle handle, const MaterialGraph* g
         DisableGraphProgram(runtime);
         return;
     }
+    if (graph->UsesCustomHlsl())
+    {
+        runtime.GraphStatus = "CustomHLSL は GPU でベイクしたテクスチャを使用します";
+        DisableGraphProgram(runtime);
+        return;
+    }
     const auto program = MaterialGraphVm::Compile(*graph, &MaterialManager::ResolveGraphTexture);
     if (!program.Success)
     {

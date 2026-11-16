@@ -1173,18 +1173,20 @@ void ImGuiManager::DrawProjectSettingsWindow()
                            "明るさはライト強度で調整できます。");
     }
 
-    if (ImGui::CollapsingHeader("シャドウ", ImGuiTreeNodeFlags_DefaultOpen))
+    const bool showShadowSettings = ImGui::CollapsingHeader("シャドウ", ImGuiTreeNodeFlags_DefaultOpen);
+    const bool rasterShadows = Raytracing::NeedsRasterShadowMaps();
+    if (showShadowSettings && !rasterShadows)
     {
-        const bool raytracedShadowsSupported = Raytracing::UsesRaytracedShadows();
-        if (raytracedShadowsSupported)
-        {
-            ImGui::TextWrapped(
-                "現在はレイトレーシングで影を描画しています。反射のみのモードでは以下のシャドウマップ設定を使用します。");
-        }
-        ImGui::BeginDisabled(raytracedShadowsSupported);
+        ImGui::TextUnformatted(Raytracing::IsActive() ? "影の描画方式: DXR"
+                                                     : "影の描画方式: DXR（未実行）");
+        ImGui::TextDisabled("切り抜き・透過・3D スプライトの補助シャドウマップは無効です。");
+    }
+    if (showShadowSettings && rasterShadows)
+    {
+        ImGui::TextUnformatted("影の描画方式: シャドウマップ");
         int method = static_cast<int>(RendererSettings::GetShadowMapMethod());
         const char* methods[] = {"ShadowMap", "Virtual ShadowMap"};
-        if (ImGui::Combo("方式", &method, methods, IM_ARRAYSIZE(methods)))
+        if (ImGui::Combo("シャドウマップ方式", &method, methods, IM_ARRAYSIZE(methods)))
         {
             RendererSettings::SetShadowMapMethod(static_cast<ShadowMapMethod>(method));
         }
@@ -1361,7 +1363,6 @@ void ImGuiManager::DrawProjectSettingsWindow()
         {
             RendererSettings::ResetShadowDefaults();
         }
-        ImGui::EndDisabled();
     }
 
     if (ImGui::CollapsingHeader("Local Height Fog", ImGuiTreeNodeFlags_DefaultOpen))
@@ -1463,6 +1464,19 @@ bool ImGuiManager::PersistentSettings(ostream* output, const string& key, const 
         EditorConfig::Value(output, key, value, "ray.QuantizeBlasVertices", temporalRays.QuantizeBlasVertices, 0, 1);
     matched |= EditorConfig::Value(output, key, value, "ray.BlasQuantizationMaxError",
                                    temporalRays.BlasQuantizationMaxError, 0.00001, 0.01);
+    // レイトレーシングの基本設定（以前は保存しておらず、起動のたびに既定値へ戻っていた）
+    matched |= EditorConfig::Value(output, key, value, "ray.Enabled", temporalRays.Enabled, 0, 1);
+    matched |= EditorConfig::Value(output, key, value, "ray.RenderMode", temporalRays.RenderMode, 0, 1);
+    matched |= EditorConfig::Value(output, key, value, "ray.Shadows", temporalRays.Shadows, 0, 1);
+    matched |= EditorConfig::Value(output, key, value, "ray.AmbientOcclusion", temporalRays.AmbientOcclusion, 0, 1);
+    matched |= EditorConfig::Value(output, key, value, "ray.Reflections", temporalRays.Reflections, 0, 1);
+    matched |= EditorConfig::Value(output, key, value, "ray.Denoise", temporalRays.Denoise, 0, 1);
+    matched |= EditorConfig::Value(output, key, value, "ray.RadianceDenoiser", temporalRays.RadianceDenoiser, 0, 1);
+    matched |= EditorConfig::Value(output, key, value, "ray.Samples", temporalRays.Samples, 1, 64);
+    matched |= EditorConfig::Value(output, key, value, "ray.ShadowDistance", temporalRays.ShadowDistance, 1, 100000);
+    matched |= EditorConfig::Value(output, key, value, "ray.AmbientRadius", temporalRays.AmbientRadius, 0.01, 100);
+    matched |= EditorConfig::Value(output, key, value, "ray.NormalBias", temporalRays.NormalBias, 0, 1);
+    matched |= EditorConfig::Value(output, key, value, "ray.SunAngularRadius", temporalRays.SunAngularRadius, 0, 0.5);
     const auto field = [&](const char* name, auto& setting, long double low, long double high) {
         matched |= EditorConfig::Value(output, key, value, name, setting, low, high);
     };
@@ -1518,6 +1532,14 @@ bool ImGuiManager::PersistentSettings(ostream* output, const string& key, const 
     field("livetoon.PackedShadowRamp", liveToon.PackedShadowRamp, 0, 1);
     field("livetoon.SpecularRampByPart", liveToon.SpecularRampByPart, 0, 1);
     field("livetoon.SpecularRampRowCount", liveToon.SpecularRampRowCount, 1, 16);
+    field("livetoon.ScreenRim", liveToon.ScreenRim, 0.0, 4.0);
+    field("livetoon.ScreenRimWidth", liveToon.ScreenRimWidth, 0.001, 0.1);
+    field("livetoon.ScreenRimDepth", liveToon.ScreenRimDepth, 0.01, 2.0);
+    field("livetoon.RimSaturation", liveToon.RimSaturation, 0.0, 2.0);
+    field("livetoon.EyeLightResponse", liveToon.EyeLightResponse, 0.0, 2.0);
+    field("livetoon.EyeGlow", liveToon.EyeGlow, 0.0, 4.0);
+    field("livetoon.EyeGlowThreshold", liveToon.EyeGlowThreshold, 0.01, 10.0);
+    field("livetoon.EyeIrisGlow", liveToon.EyeIrisGlow, 0.0, 1.0);
     // 陰影ランプのパス（文字列。数値用の EditorConfig::Value は使えないので直接扱う）
     if (output)
     {
@@ -2006,6 +2028,40 @@ void ImGuiManager::SaveProjectSettings()
 
 namespace
 {
+    // 環境変数が「設定されている」ときだけ値を返す（未設定なら保存済みの設定をそのまま使う）
+    bool TryReadEnvironmentFlag(const char* name, bool& enabled)
+    {
+        char value[16]{};
+        if (GetEnvironmentVariableA(name, value, static_cast<DWORD>(sizeof(value))) == 0)
+        {
+            return false;
+        }
+        enabled = atoi(value) != 0;
+        return true;
+    }
+
+    // 起動のたびに適用する：明示的に指定された環境変数だけ（ユーザーの設定は上書きしない）
+    void ApplyEnvironmentRenderingOverrides()
+    {
+        bool enabled = false;
+        if (TryReadEnvironmentFlag("DX12_PHASE5_MESH_SHADER", enabled))
+        {
+            RendererSettings::SetMeshShadersEnabled(enabled);
+            MeshShaderRenderer::GetSettings().Enabled = enabled;
+        }
+        if (TryReadEnvironmentFlag("DX12_VIRTUAL_GEOMETRY_ENABLED", enabled))
+        {
+            VirtualGeometryTraversal::GetSettings().Enabled = enabled;
+        }
+        if (TryReadEnvironmentFlag("DX12_RTX_MEGA_GEOMETRY", enabled))
+        {
+            Raytracing::GetSettings().MegaGeometry = enabled && Raytracing::IsMegaGeometrySupported();
+        }
+    }
+
+    // Release の推奨設定。Release 用の設定ファイルがまだ無い「初回起動」のときだけ適用する。
+    // 以前は設定ファイルを読み込んだ後に毎回適用していたため、自動露出などを OFF にしても
+    // 次の起動で ON に戻っていた。
     void ApplyReleaseRenderingSettings()
     {
 #ifdef NDEBUG
@@ -2070,6 +2126,8 @@ void ImGuiManager::LoadProjectSettings()
     }
 
     ifstream stream(kProjectEnvironmentPath);
+    // 自分の設定ファイルがあれば、その値をそのまま使う（推奨設定で上書きしない）
+    const bool firstRun = !stream;
 #ifdef NDEBUG
     if (!stream)
     {
@@ -2080,6 +2138,7 @@ void ImGuiManager::LoadProjectSettings()
     if (!stream)
     {
         ApplyReleaseRenderingSettings();
+        ApplyEnvironmentRenderingOverrides();
         return;
     }
     LocalHeightFog::Clear();
@@ -2376,7 +2435,12 @@ void ImGuiManager::LoadProjectSettings()
             Debug::Log("環境設定の値を読み込めません: %s\n", line.c_str());
         }
     }
-    ApplyReleaseRenderingSettings();
+    stream.close();
+    if (firstRun)
+    {
+        ApplyReleaseRenderingSettings();
+    }
+    ApplyEnvironmentRenderingOverrides();
     CloudRenderer::GetSettings().Validate();
     if (auto* physics = SystemManager::GetSystem<PhysicsSystem>())
     {
@@ -2398,6 +2462,8 @@ void ImGuiManager::LoadProjectSettings()
         m_StartupScenePath.clear();
     }
 }
+
+
 
 
 

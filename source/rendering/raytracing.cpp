@@ -1,6 +1,7 @@
 #include "pch.h"
 #include "gpumemorybudget.h"
 #include "raytracing.h"
+#include "editorvisibility.h"
 #include "raytracingscene.h"
 #include "rendererstate.h"
 #include "graphicslog.h"
@@ -26,6 +27,7 @@
 #include "temporalhistorycontext.h"
 #include "raytelemetry.h"
 #include "renderquality.h"
+#include "transmittanceshadows.h"
 #include <map>
 #include <tuple>
 #include <unordered_set>
@@ -1969,7 +1971,9 @@ void Raytracing::Execute(ID3D12GraphicsCommandList* commandList, ID3D12Resource*
             return;
         }
         LightingConstants lighting{};
-        lighting.Flags = {static_cast<float>(UsesRaytracedShadows()), static_cast<float>(UsesRaytracedShadows()),
+        const bool rayShadows = UsesRaytracedShadows();
+        const float shadowMode = static_cast<float>(rayShadows);
+        lighting.Flags = {static_cast<float>(rayShadows), shadowMode,
                           static_cast<float>(sceneReady),
                           sceneReady && g_Frames[g_FrameIndex].GlassReady
                               ? static_cast<float>(g_Frames[g_FrameIndex].SceneGeometry.size())
@@ -2290,43 +2294,13 @@ bool Raytracing::RadianceRequested()
 
 bool Raytracing::UsesRaytracedShadows()
 {
-    if (!IsAvailable() || !g_Settings.Enabled || g_Settings.RenderMode != Mode::Full || !g_Settings.Shadows)
-    {
-        return false;
-    }
-    // 負荷削減：全マテリアルの走査はフレームに 1 回だけ（以前は呼ばれるたびに走査しており、
-    // 呼び出し元のライトのループと合わせて「影付きライト数 × マテリアル数」になっていた）
-    static uint64_t cachedFence = UINT64_MAX;
-    static bool cachedResult = true;
-    static size_t cachedMaterialCount = 0;
-    const uint64_t fence = GraphicsDevice::GetPendingSubmissionFence();
-    const size_t materialCount = World::GetView<MaterialComponent>().size();
-    if (fence == cachedFence && materialCount == cachedMaterialCount)
-    {
-        return cachedResult;
-    }
-    cachedFence = fence;
-    cachedMaterialCount = materialCount;
-    cachedResult = true;
-    // 現在のインラインレイ判定はジオメトリを不透明として扱う。レイ経路でテクスチャのアルファを
-    // 評価できるまでは、切り抜きの影にマテリアル対応のラスタパスを使う。
-    for (EntityID entity : World::GetView<MaterialComponent>())
-    {
-        const auto& source = ComponentManager::GetComponentUnchecked<MaterialComponent>(entity);
-        const size_t count = max(size_t(1), source.MaterialSlots.size());
-        for (size_t slot = 0; slot < count; ++slot)
-        {
-            const auto& material = MaterialManager::Resolve(source, slot);
-            if ((MaterialSystem::ResolveShadowMode(material) == MaterialShadowMode::AlphaTest ||
-                 MaterialSystem::ResolveShadowMode(material) == MaterialShadowMode::Transmittance) &&
-                MaterialSystem::CastsShadow(material))
-            {
-                cachedResult = false;
-                return false;
-            }
-        }
-    }
-    return true;
+    return IsAvailable() && g_Settings.Enabled && g_Settings.RenderMode == Mode::Full && g_Settings.Shadows;
+}
+
+bool Raytracing::NeedsRasterShadowMaps()
+{
+    // DXR の影レイはアルファマスクと透過率を評価しない。
+    return !UsesRaytracedShadows() || TransmittanceShadows::HasRasterShadowCasters();
 }
 
 bool Raytracing::UsesRaytracedAmbientOcclusion()

@@ -8,6 +8,7 @@
 #include "materialmanager.h"
 #include "materialsystem.h"
 #include "componentmanager.h"
+#include "editorvisibility.h"
 #include "world.h"
 
 namespace
@@ -17,6 +18,7 @@ namespace
     ComPtr<ID3D12PipelineState> g_Pso;
     UINT8* g_Mapped = nullptr;
     bool g_HasCasters = false, g_Active = false;
+    bool g_HasMaskedCasters = false;
     UINT g_Slice = 0, g_PreviousDescriptor = 0, g_ConstantOffset = 0;
 
     struct ShadowTransmissionConstants
@@ -31,9 +33,10 @@ namespace
 void TransmittanceShadows::PrepareFrame()
 {
     g_HasCasters = false;
+    g_HasMaskedCasters = false;
     for (EntityID entity : World::GetView<MaterialComponent>())
     {
-        if (ComponentManager::HasComponent<LightComponent>(entity))
+        if (EditorVisibility::IsHidden(entity) || ComponentManager::HasComponent<LightComponent>(entity))
         {
             continue;
         }
@@ -61,13 +64,19 @@ void TransmittanceShadows::PrepareFrame()
         {
             const auto& material =
                 slot == count ? MaterialManager::Resolve(source) : MaterialManager::Resolve(source, slot);
-            if (MaterialSystem::CastsShadowInPass(material, true))
+            if (!MaterialSystem::CastsShadow(material))
             {
-                g_HasCasters = true;
+                continue;
+            }
+            const auto shadowMode = MaterialSystem::ResolveShadowMode(material);
+            g_HasCasters |= shadowMode == MaterialShadowMode::Transmittance;
+            g_HasMaskedCasters |= shadowMode == MaterialShadowMode::AlphaTest;
+            if (g_HasCasters && g_HasMaskedCasters)
+            {
                 break;
             }
         }
-        if (g_HasCasters)
+        if (g_HasCasters && g_HasMaskedCasters)
         {
             break;
         }
@@ -82,6 +91,11 @@ void TransmittanceShadows::PrepareFrame()
 bool TransmittanceShadows::HasCasters()
 {
     return g_HasCasters;
+}
+
+bool TransmittanceShadows::HasRasterShadowCasters()
+{
+    return g_HasCasters || g_HasMaskedCasters;
 }
 
 bool TransmittanceShadows::IsActive()
@@ -346,4 +360,5 @@ void TransmittanceShadows::Shutdown()
     g_Pso.Reset();
     g_Active = false;
     g_HasCasters = false;
+    g_HasMaskedCasters = false;
 }

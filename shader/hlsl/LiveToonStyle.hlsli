@@ -18,11 +18,53 @@ float LiveToonLuminance(float3 value)
     return max(dot(value, float3(0.2126f, 0.7152f, 0.0722f)), 0.0f);
 }
 
+// ---- 画素ごとの状態（ライトのループの前に設定する。HLSL の static は呼び出しごとに 0 から始まる）
+// 画面空間（深度）リムの輪郭情報。xyz = 背景側（輪郭の外向き）のワールド方向（全周なら 0）、w = 輪郭の強さ。
+// Deferred のライティングパスだけが深度から作る。w = 0 の経路（Forward など）は法線ベースのリムを使う。
+static float4 g_LiveToonScreenRim = float4(0.0f, 0.0f, 0.0f, 0.0f);
+// 目に当たっているライトの輝度の合計（影を含まない）。暗所でハイライトを発光させる判定に使う。
+static float g_LiveToonEyeLight = 0.0f;
+
 float3 LiveToonSaturate(float3 color, float amount)
 {
     float l = LiveToonLuminance(color);
     return max(lerp(float3(l, l, l), color, amount), 0.0f);
 }
+
+// リムの色：ライト色をどれだけ拾うか（RimLightTint）と、ステージ光らしい彩度（RimSaturation）
+float3 LiveToonRimColor(float3 radiance)
+{
+    float luma = LiveToonLuminance(radiance);
+    float3 color = lerp(luma.xxx, radiance, saturate(LiveToonStyle2.w));
+    float saturation = LiveToonStyle8.w > 0.0f ? LiveToonStyle8.w : 1.0f;
+    float3 saturated = LiveToonSaturate(color, saturation);
+    // 彩度を上げても明るさ（輝度）は保つ
+    return saturated * (luma / max(LiveToonLuminance(saturated), 1e-4f));
+}
+
+// 学マス風の輪郭リム：深度の段差から見つけた輪郭のうち、ライトのある側だけに一定幅で乗せる。
+// 正面（カメラ側）からのライトでは出さず、逆光ほど輪郭全体に回り込む。
+float LiveToonScreenRimFactor(float3 lightDir, float3 viewDir)
+{
+    if (g_LiveToonScreenRim.w <= 0.0f || LiveToonStyle8.x <= 0.0f)
+    {
+        return 0.0f;
+    }
+    float facing = dot(lightDir, viewDir); // 1 = カメラ側から当たる、-1 = 真後ろ（逆光）
+    float back = saturate(-facing);
+    float3 perpendicular = lightDir - viewDir * facing;
+    float perpendicularLength = length(perpendicular);
+    float side = 1.0f;
+    if (dot(g_LiveToonScreenRim.xyz, g_LiveToonScreenRim.xyz) > 0.25f && perpendicularLength > 1e-3f)
+    {
+        side = dot(g_LiveToonScreenRim.xyz, perpendicular / perpendicularLength);
+    }
+    side = lerp(side, 1.0f, back * back);
+    float sideMask = smoothstep(-0.05f, 0.45f, side);
+    float frontFade = 1.0f - smoothstep(0.35f, 0.95f, facing);
+    return g_LiveToonScreenRim.w * sideMask * frontFade;
+}
+
 
 // キャラ別陰影ランプ（LiveToonStyle6/7 の表。slot 1..6）のテクスチャ番号。無効なら < 0。
 float LiveToonCharacterRampIndex(uint slot)
@@ -121,8 +163,9 @@ float3 EvaluateLiveToonStageLight(float3 albedo, float3 normal, float3 viewDir, 
     float edge = 1.0f - nDotV;
     float rimWidth = clamp(LiveToonStyle2.z, 0.02f, 1.0f);
     float radianceLuma = LiveToonLuminance(radiance);
-    float3 rimLight = lerp(radianceLuma.xxx, radiance, saturate(LiveToonStyle2.w));
-    float3 rimAlbedo = lerp(albedo, float3(1.0f, 1.0f, 1.0f), 0.45f);
+    // 学マス風：リムはライト色が主役（アルベドは少しだけ残す）。彩度を上げてステージ光らしくする
+    float3 rimLight = LiveToonRimColor(radiance);
+    float3 rimAlbedo = lerp(albedo, float3(1.0f, 1.0f, 1.0f), 0.65f);
 
     // ---- 加算ライト：境界を作らない柔らかい明るさ ----
     if (lightType > 0.5f)
@@ -146,11 +189,15 @@ float3 EvaluateLiveToonStageLight(float3 albedo, float3 normal, float3 viewDir, 
             additive = lerp(additive, rampLight, rampWeight);
         }
 
-        // ステージの色ライトが輪郭に乗る強いリム（逆光側ほど強い）
+        // ステージの色ライトが輪郭に乗る強いリム。画面空間リム（一定幅）を主に、法線リムは補助。
         float hardRim = LiveToonBand(edge, 1.0f - rimWidth * 0.55f, 0.03f);
         hardRim *= LiveToonBand(saturate(nDotL + 0.35f), 0.25f, 0.2f);
-        additive += rimAlbedo * rimLight * visibility * hardRim * max(LiveToonStyle2.y, 0.0f) * (skin ? 0.5f : 1.0f) *
-                    rimMask;
+        const float screenRim = LiveToonScreenRimFactor(lightDir, viewDir);
+        const float normalRimScale = g_LiveToonScreenRim.w > 0.0f ? 0.35f : 1.0f;
+        const float rimVisibility = lerp(1.0f, saturate(LiveToonLuminance(visibility)), 0.5f);
+        additive += rimAlbedo * rimLight * rimVisibility *
+                    (hardRim * max(LiveToonStyle2.y, 0.0f) * normalRimScale + screenRim * max(LiveToonStyle8.x, 0.0f)) *
+                    (skin ? 0.7f : 1.0f) * rimMask;
         float3 halfDir = LiveToonNormalize(lightDir + viewDir, normal);
         float highlight = pow(saturate(dot(normal, halfDir)), lerp(80.0f, 16.0f, saturate(roughness)));
         highlight = LiveToonBand(highlight, 0.55f, 0.06f) * saturate(nDotL);
@@ -245,13 +292,20 @@ float3 EvaluateLiveToonStageLight(float3 albedo, float3 normal, float3 viewDir, 
                         max(LiveToonStyle3.y, 0.0f) * specularGain;
     }
 
-    // ふわっとしたリム（光源側に寄せる）＋ 輪郭を締める強いリム（逆光側）
+    // 学マス風のリム：
+    //  ・輪郭リム（画面空間）… 深度の段差の、ライトのある側に一定幅で乗る。主役
+    //  ・ハードリム（法線）  … 輪郭リムが使えない経路の代わり。使えるときは弱める
+    //  ・ソフトリム（法線）  … 光源側にふわっと。白く濁らないよう控えめ
+    // 落ち影の中でも輪郭の光は半分残す（影で輪郭が消えると立体感が落ちる）
     float softRim = smoothstep(1.0f - rimWidth, 1.0f, edge) * saturate(nDotL * 0.5f + 0.5f);
     float hardRim = LiveToonBand(edge, 1.0f - rimWidth * 0.45f, 0.025f) *
                     LiveToonBand(-dot(viewDir, lightDir), -0.1f, 0.3f);
-    float3 rim = rimAlbedo * rimLight * cast *
-                 (softRim * max(LiveToonStyle2.x, 0.0f) + hardRim * max(LiveToonStyle2.y, 0.0f)) *
-                 (skin ? 0.45f : 1.0f) * rimMask;
+    const float screenRim = LiveToonScreenRimFactor(lightDir, viewDir);
+    const float normalRimScale = g_LiveToonScreenRim.w > 0.0f ? 0.35f : 1.0f;
+    float3 rim = rimAlbedo * rimLight * lerp(1.0f, cast, 0.5f) *
+                 (softRim * max(LiveToonStyle2.x, 0.0f) + hardRim * max(LiveToonStyle2.y, 0.0f) * normalRimScale +
+                  screenRim * max(LiveToonStyle8.x, 0.0f)) *
+                 (skin ? 0.7f : 1.0f) * rimMask;
 
     float3 backlight = albedo * skinRadiance * saturate(-nDotL) * max(LiveToonStyle5.y, 0.0f);
     return diffuse + specularTerm + rim + backlight;
@@ -264,13 +318,17 @@ float3 EvaluateLiveToonLightStyled(float3 albedo, float3 normal, float3 viewDir,
 {
     if (IsLiveToonEyeClass(materialClass))
     {
-        // White and iris keep a readable base in shadow. Authored glints use their own fill only.
+        // 目は影を付けない（落ち影・面の向き・陰影の境界を全部無視）。ライトの色と明るさだけを平らに受ける。
+        // 物理的には正しい影でも、目に影が乗ると表情が死んで見えるため。
+        // 影を含まない明るさを記録しておき、暗いときはハイライトを発光させる（EvaluateLiveToonEyeGlow）。
+        g_LiveToonEyeLight += LiveToonLuminance(radiance);
         bool sclera = materialClass < 15.5f;
         bool glint = materialClass >= 16.5f;
-        float facing = smoothstep(-0.15f, 0.75f, dot(normal, lightDir));
         float luminance = LiveToonLuminance(radiance);
-        float3 softColor = lerp(luminance.xxx, radiance, sclera ? 0.25f : 0.45f);
-        return glint ? 0.0f : albedo * softColor * visibility * facing * (sclera ? 0.25f : 0.32f);
+        float3 softColor = lerp(luminance.xxx, radiance, sclera ? 0.3f : 0.5f);
+        float response = max(LiveToonStyle9.x, 0.0f);
+        float gain = glint ? 0.15f : (sclera ? 0.25f : 0.32f);
+        return albedo * softColor * gain * response;
     }
     float blend = saturate(LiveToonStyle0.x);
     float3 legacy = 0.0f;
@@ -306,6 +364,27 @@ float3 EvaluateLiveToonEnvironmentSpecular(float3 albedo, float3 normal, float3 
     return tint * environment * reflectance * strength * (skin ? 0.35f : 1.0f) * LiveToonSpecularMask();
 }
 
+// 目のハイライトの発光：目に当たる光（影を含まない）が暗いほど強く光らせる。瞳は EyeIrisGlow の分だけ。
+// AO や画面空間の遮蔽の影響を受けないよう、AO を掛けた後に足す。
+float3 EvaluateLiveToonEyeGlow(float3 albedo, float3 environmentIrradiance, float materialClass)
+{
+    if (!IsLiveToonEyeClass(materialClass))
+    {
+        return 0.0f;
+    }
+    bool glint = materialClass >= 16.5f;
+    bool iris = !glint && materialClass >= 15.5f;
+    float weight = glint ? 1.0f : (iris ? saturate(LiveToonStyle9.w) : 0.0f);
+    float strength = max(LiveToonStyle9.y, 0.0f) * weight;
+    if (strength <= 0.0f)
+    {
+        return 0.0f;
+    }
+    float level = g_LiveToonEyeLight + LiveToonLuminance(environmentIrradiance) * 0.25f;
+    float darkness = 1.0f - smoothstep(0.0f, max(LiveToonStyle9.z, 0.01f), level);
+    return albedo * strength * darkness;
+}
+
 // 影側の環境光にも乗算色を入れて、陰の色が環境光で白く濁らないようにする。
 float3 EvaluateLiveToonAmbientStyled(float3 albedo, float3 environmentIrradiance, float materialClass)
 {
@@ -326,5 +405,6 @@ float3 EvaluateLiveToonAmbientStyled(float3 albedo, float3 environmentIrradiance
     return lerp(legacy, tinted, blend);
 }
 #endif
+
 
 

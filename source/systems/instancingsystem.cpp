@@ -16,6 +16,7 @@
 #include "psomanager.h"
 #include "texturemanager.h"
 #include "materialsystem.h"
+#include "raytracing.h"
 #include "modelmanager.h"
 #include "animationmodel.h"
 #include <unordered_map>
@@ -134,6 +135,11 @@ static const MaterialComponent& DefaultMaterial()
 
 static bool ShouldCastShadow(EntityID entity)
 {
+    // インスタンシング対象は不透明。TLAS にない 3D スプライトだけ補助マップに残す。
+    if (Raytracing::UsesRaytracedShadows() && !ComponentManager::HasComponent<SpriteComponent>(entity))
+    {
+        return false;
+    }
     // 環境メッシュは背景放射輝度を供給するため、太陽を遮蔽させない。
     if (ComponentManager::HasComponent<MeshComponent>(entity) &&
         ComponentManager::GetComponentUnchecked<MeshComponent>(entity).IsEnvironment)

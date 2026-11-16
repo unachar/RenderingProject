@@ -4,7 +4,7 @@
 #if defined(SHADER_RAYTRACING) || defined(SHADER_MATERIAL_OPTICS_PREVIEW)
 cbuffer SceneRayGlobals : register(b5)
 {
-    float4 SceneRayFlags;      // RT シャドウモード、影の有効フラグ、TLAS 準備完了、ガラスのメタデータのインスタンス数
+    float4 SceneRayFlags;      // DXR 影、影方式 (0: ラスタ、1: DXR)、TLAS 準備、ガラスの件数
     // 最大範囲、法線バイアス、角半径、負の影サンプル数（正はマテリアルプレビュー専用）。
     float4 SceneRayParameters;
     uint4 SceneShadowLights[160];

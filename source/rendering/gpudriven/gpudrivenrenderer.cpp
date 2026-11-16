@@ -593,23 +593,32 @@ void GPUDrivenRenderer::UpdateGeometry(const StaticMeshData& mesh)
     }
 }
 
-namespace
+// ディスプレイスメントを Nanite のメッシュシェーダー（動的テッセレーション）で描けるか。
+// 静的モデルに加えて、Plane などのプリミティブ（MeshComponent::NaniteMesh）も対象にする。
+bool GPUDrivenRenderer::CanDrawNativeDisplacement(uint32_t entity)
 {
-    bool CanDrawNativeDisplacement(uint32_t entity)
+    if (!MeshShaderRenderer::NativePipelineReady() || !VirtualGeometryTraversal::GetSettings().Enabled)
     {
-        if (!MeshShaderRenderer::NativeReady() || !VirtualGeometryTraversal::GetSettings().Enabled ||
-            !ComponentManager::HasComponent<StaticModelComponent>(entity))
+        return false;
+    }
+    if (ComponentManager::HasComponent<AnimationModelComponent>(entity))
+    {
+        return false;
+    }
+    if (ComponentManager::HasComponent<ProceduralMotionComponent>(entity))
+    {
+        const auto& motion = ComponentManager::GetComponentUnchecked<ProceduralMotionComponent>(entity);
+        if (motion.Enabled && motion.Target == Procedural::MotionTarget::MeshVertices)
         {
             return false;
         }
-        if (ComponentManager::HasComponent<ProceduralMotionComponent>(entity))
-        {
-            const auto& motion = ComponentManager::GetComponentUnchecked<ProceduralMotionComponent>(entity);
-            if (motion.Enabled && motion.Target == Procedural::MotionTarget::MeshVertices)
-            {
-                return false;
-            }
-        }
+    }
+    const auto ready = [](const StaticMeshData& mesh) {
+        return mesh.VirtualGeometrySettings.Enabled && mesh.VirtualGeometryLODs[0] &&
+               mesh.VirtualGeometryLODs[0]->Error.empty();
+    };
+    if (ComponentManager::HasComponent<StaticModelComponent>(entity))
+    {
         const auto id = ComponentManager::GetComponentUnchecked<StaticModelComponent>(entity).ModelId;
         const auto* model = ModelManager::GetStaticModel(id);
         if (!model || !model->GetMeshCount())
@@ -618,14 +627,19 @@ namespace
         }
         for (UINT index = 0; index < model->GetMeshCount(); ++index)
         {
-            const auto& mesh = model->GetMeshData(index);
-            if (!mesh.VirtualGeometrySettings.Enabled || !mesh.VirtualGeometryLODs[0])
+            if (!ready(model->GetMeshData(index)))
             {
                 return false;
             }
         }
         return true;
     }
+    if (ComponentManager::HasComponent<MeshComponent>(entity))
+    {
+        const auto& mesh = ComponentManager::GetComponentUnchecked<MeshComponent>(entity);
+        return !mesh.IsEnvironment && mesh.NaniteMesh && ready(*mesh.NaniteMesh);
+    }
+    return false;
 }
 
 bool GPUDrivenRenderer::SupportsEntity(uint32_t entity)
@@ -1477,3 +1491,4 @@ bool GPUDrivenRenderer::ResolveVisibility(ID3D12GraphicsCommandList* commands, D
     transition(data.Indices, is);
     return true;
 }
+

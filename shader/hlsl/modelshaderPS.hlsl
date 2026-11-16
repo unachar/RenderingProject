@@ -460,6 +460,8 @@ float4 ShadeForward(in PSInput3D In, bool frontFace = true)
         g_MLCellIndex = MLCellIndexFromWorld(In.WorldPos);
         g_LiveToonClass = shaderClass;
         g_LiveToonShadow = float2(shadowThreshold, shadowStrength);
+        g_LiveToonEyeLight = 0.0f;
+        g_LiveToonScreenRim = 0.0f; // Forward は深度が無いので法線ベースのリム
         ResolveSurfaceLightAggregateShadowed(
             In.WorldPos, ddx(In.WorldPos), ddy(In.WorldPos), surfaceNormal, In.Position.xy,
             clamp((int)round(VirtualShadowGlobal.z), 0, 3), false, toonView, baseColor.rgb,
@@ -473,7 +475,12 @@ float4 ShadeForward(in PSInput3D In, bool frontFace = true)
             color += EvaluateLiveToonEnvironmentSpecular(baseColor.rgb, surfaceNormal, toonView, environment,
                                                          shaderClass);
         }
-        color *= assetEmissionAO.a;
+        // 目には AO（影）を付けない。暗所のハイライトの発光は AO の後に足す
+        if (!IsLiveToonEyeClass(shaderClass))
+        {
+            color *= assetEmissionAO.a;
+        }
+        color += EvaluateLiveToonEyeGlow(baseColor.rgb, irradiance, shaderClass);
         // Reuse the same GI/fog/emission composition as Deferred.
         float2 screenUv = In.Position.xy / max(ViewportSize, float2(1.0f, 1.0f));
         color = ApplySurfaceScreenEffects(color, assetEmissionAO.rgb, screenUv,
@@ -716,6 +723,7 @@ ForwardOutput main(in PSInput3D In, bool frontFace : SV_IsFrontFace)
     return output;
 }
 #endif
+
 
 
 

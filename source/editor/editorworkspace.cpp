@@ -550,12 +550,133 @@ void EditorWorkspaceManager::Initialize(bool persistent)
     ApplyActive();
 }
 
+std::vector<std::string> EditorWorkspaceManager::CaptureSelectedTabs() const
+{
+    std::vector<std::string> selected;
+    ImGuiContext* context = ImGui::GetCurrentContext();
+    if (!context)
+    {
+        return selected;
+    }
+    if (m_TabRestore.Active)
+    {
+        selected = m_TabRestore.Names;
+    }
+    for (ImGuiWindow* window : context->Windows)
+    {
+        ImGuiDockNode* node = window ? window->DockNode : nullptr;
+        if (!node || !window->Active || !window->Name)
+        {
+            continue;
+        }
+        const ImGuiTabBar* tabs = node->TabBar;
+        const ImGuiID pending = tabs ? tabs->NextSelectedTabId : 0;
+        const auto desired = m_TabRestore.Desired.find(node->ID);
+        const ImGuiID selectedId = desired != m_TabRestore.Desired.end() ? desired->second
+            : pending ? pending : tabs ? tabs->SelectedTabId : node->SelectedTabId;
+        if (selectedId == window->TabId || (!selectedId && node->VisibleWindow == window))
+        {
+            const char* stableName = std::strstr(window->Name, "###");
+            selected.emplace_back(stableName ? stableName : window->Name);
+        }
+    }
+    std::sort(selected.begin(), selected.end());
+    selected.erase(std::unique(selected.begin(), selected.end()), selected.end());
+    return selected;
+}
+
+void EditorWorkspaceManager::BeginTabRestore(const std::vector<std::string>& names)
+{
+    m_TabRestore = {};
+    m_TabRestore.Active = true;
+    m_TabRestore.Names = names;
+    m_TabRestore.StartTime = ImGui::GetTime();
+}
+
+// ImGui のドッキングは「タブ数が増えたフレームに、最後に追加したタブ（右端）を選ぶ」。
+// ワークスペース切り替え直後はウィンドウが数フレームかけて順に出てくるため、以前は 2 フレームだけ
+// 選択を戻した後、遅れて出てきたウィンドウで右端のタブに切り替わっていた。
+// DockSpace の直前に NextSelectedTabId を入れると、新規タブの自動選択より優先される。
+void EditorWorkspaceManager::UpdateTabRestore()
+{
+    auto& restore = m_TabRestore;
+    if (!restore.Active)
+    {
+        return;
+    }
+    // 名前 → 実際のドックノード / タブ（ウィンドウが出てきたら解決する。名前の指定を優先）
+    for (auto it = restore.Names.begin(); it != restore.Names.end();)
+    {
+        ImGuiWindow* window = ImGui::FindWindowByName(it->c_str());
+        if (window && window->DockNode && window->DockNode->TabBar &&
+            ImGui::TabBarFindTabByID(window->DockNode->TabBar, window->TabId))
+        {
+            restore.Desired[window->DockNode->ID] = window->TabId;
+            it = restore.Names.erase(it);
+        }
+        else
+        {
+            ++it;
+        }
+    }
+    const ImVec2 mouse = ImGui::GetIO().MousePos;
+    const bool clicked = ImGui::IsMouseClicked(ImGuiMouseButton_Left) || ImGui::IsMouseClicked(ImGuiMouseButton_Right) ||
+                         ImGui::IsMouseClicked(ImGuiMouseButton_Middle);
+    bool changed = !restore.Names.empty();
+    for (auto it = restore.Desired.begin(); it != restore.Desired.end();)
+    {
+        ImGuiDockNode* node = ImGui::DockBuilderGetNode(it->first);
+        if (!node || !node->TabBar)
+        {
+            changed = true; // ノードがまだ出来ていない
+            ++it;
+            continue;
+        }
+        ImGuiTabBar* tabBar = node->TabBar;
+        // ユーザーがこのタブバーを押した → その選択を尊重して、以後は触らない
+        if (clicked && tabBar->BarRect.Contains(mouse))
+        {
+            it = restore.Desired.erase(it);
+            continue;
+        }
+        int& count = restore.TabCounts[node->ID];
+        if (count != tabBar->Tabs.Size)
+        {
+            count = tabBar->Tabs.Size;
+            changed = true;
+        }
+        if (ImGui::TabBarFindTabByID(tabBar, it->second))
+        {
+            if (tabBar->SelectedTabId != it->second)
+            {
+                tabBar->SelectedTabId = it->second;
+                node->SelectedTabId = it->second;
+                changed = true;
+            }
+            tabBar->NextSelectedTabId = it->second;
+        }
+        else
+        {
+            changed = true;
+        }
+        ++it;
+    }
+    restore.StableFrames = changed ? 0 : restore.StableFrames + 1;
+    // タブが 30 フレーム落ち着いたら終了。出てこないウィンドウがあっても 5 秒で打ち切る
+    if (restore.StableFrames >= 30 || ImGui::GetTime() - restore.StartTime > 5.0 ||
+        (restore.Desired.empty() && restore.Names.empty()))
+    {
+        restore = {};
+    }
+}
+
 void EditorWorkspaceManager::CaptureActive()
 {
     auto& workspace = m_Workspaces[m_Active];
-    size_t length = 0;
     if (workspace.MaximizedArea.empty())
     {
+        workspace.SelectedTabs = CaptureSelectedTabs();
+        size_t length = 0;
         const char* layout = ImGui::SaveIniSettingsToMemory(&length);
         workspace.Layout.assign(layout, length);
     }
@@ -616,8 +737,8 @@ void EditorWorkspaceManager::ApplyActive()
     }
     m_BuildLayout = workspace.Layout.empty();
     m_RestoreDockTabs = !m_BuildLayout;
-    m_DockTabRestoreFrames = 0;
-    m_PendingDockTabs.clear();
+    // 最後に見ていたタブ（ウィンドウ名）を、ウィンドウが出揃うまで維持する
+    BeginTabRestore(workspace.SelectedTabs);
 }
 
 void EditorWorkspaceManager::Queue(Action action, const std::string& id)
@@ -668,8 +789,8 @@ void EditorWorkspaceManager::BeginFrame()
         switch (m_Action)
         {
             case Action::Switch:
+                apply = target != m_Active;
                 m_Active = target;
-                apply = true;
                 break;
             case Action::Duplicate:
                 if (m_Workspaces.size() < MaxWorkspaces)
@@ -738,6 +859,7 @@ void EditorWorkspaceManager::BeginFrame()
                 m_Workspaces[target].VisibleWindows = preset.VisibleWindows;
                 m_Workspaces[target].AreaTypes.clear();
                 m_Workspaces[target].Layout.clear();
+                m_Workspaces[target].SelectedTabs.clear();
                 m_Workspaces[target].MaximizedArea.clear();
                 apply = target == m_Active;
                 break;
@@ -946,6 +1068,11 @@ uint64_t EditorWorkspaceManager::VisibilitySignature() const
         mix(type);
     }
     mix(std::to_string(m_Active));
+    // タブを切り替えただけでも保存する（次回起動でも最後のタブに戻す）
+    for (const auto& name : CaptureSelectedTabs())
+    {
+        mix(name);
+    }
     return hash;
 }
 
@@ -1011,30 +1138,16 @@ void EditorWorkspaceManager::DrawDockSpace()
             }
             if (node->SelectedTabId)
             {
-                m_PendingDockTabs[node->ID] = node->SelectedTabId;
+                m_TabRestore.Desired.try_emplace(node->ID, node->SelectedTabId);
             }
             visit(visit, node->ChildNodes[0]);
             visit(visit, node->ChildNodes[1]);
         };
         capture(capture, ImGui::DockBuilderGetNode(root));
         m_RestoreDockTabs = false;
-        m_DockTabRestoreFrames = 2;
     }
-    // The first dockspace submission can auto-select newly rebound tabs.
-    // Apply saved selections once all workspace windows have been submitted.
-    for (const auto& [nodeId, tabId] : m_PendingDockTabs)
-    {
-        if (auto* node = ImGui::DockBuilderGetNode(nodeId); node && node->TabBar &&
-            ImGui::TabBarFindTabByID(node->TabBar, tabId))
-        {
-            node->TabBar->NextSelectedTabId = tabId;
-        }
-    }
+    UpdateTabRestore();
     ImGui::DockSpace(root, ImVec2(0, 0));
-    if (m_DockTabRestoreFrames > 0 && --m_DockTabRestoreFrames == 0)
-    {
-        m_PendingDockTabs.clear();
-    }
 }
 
 void EditorWorkspaceManager::RequestReset()
@@ -1099,6 +1212,16 @@ bool EditorWorkspaceManager::Load()
         if (value["maximized"].isString())
         {
             workspace.MaximizedArea = value["maximized"].asString();
+        }
+        if (value["selected_tabs"].isArray())
+        {
+            for (const auto& name : value["selected_tabs"])
+            {
+                if (name.isString() && !name.asString().empty())
+                {
+                    workspace.SelectedTabs.push_back(name.asString());
+                }
+            }
         }
         if (value["saved"].isObject())
         {
@@ -1181,6 +1304,11 @@ void EditorWorkspaceManager::Save()
         value["preset"] = workspace.Preset;
         value["layout"] = workspace.Layout;
         value["maximized"] = workspace.MaximizedArea;
+        value["selected_tabs"] = Json::Value(Json::arrayValue);
+        for (const auto& name : workspace.SelectedTabs)
+        {
+            value["selected_tabs"].append(name);
+        }
         value["visible"] = Json::Value(Json::arrayValue);
         value["types"] = Json::Value(Json::objectValue);
         for (const auto& [area, type] : workspace.AreaTypes)
@@ -1266,8 +1394,8 @@ void EditorWorkspaceManager::Shutdown()
     m_Initialized = false;
     m_Active = 0;
     m_Action = Action::None;
-    m_PendingDockTabs.clear();
     m_RestoreDockTabs = false;
-    m_DockTabRestoreFrames = 0;
+    m_TabRestore = {};
     m_LastSaved.clear();
 }
+

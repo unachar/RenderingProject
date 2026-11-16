@@ -216,6 +216,12 @@ namespace MaterialGraphEval
                 case Kind::BumpOffset:
                     value |= 1 | 4;
                     break;
+                case Kind::CustomHLSL:
+                    if (node.Custom.Code.find("Parameters.Time") != std::string::npos)
+                    {
+                        value |= 2;
+                    }
+                    break;
                 case Kind::Time:
                     value |= 2;
                     break;

@@ -38,6 +38,8 @@ class MaterialGraphShaderCompiler
 namespace MaterialGraphGpu
 {
     using Texels = std::vector<std::array<float, 4>>;
+    using Pipeline = Microsoft::WRL::ComPtr<ID3D12PipelineState>;
+    Pipeline CompileCustom(const MaterialGraphProgram& program, std::string& error);
 
     enum class Mode : uint32_t
     {
@@ -55,6 +57,7 @@ namespace MaterialGraphGpu
         const void* Owner = nullptr; // グラフ
         uint64_t Node = 0;
         const Texels* Program = nullptr;
+        Pipeline Custom;
         uint64_t ProgramHash = 0;
         Mode PreviewMode = Mode::NodePlane;
         uint32_t Flags = 0;      // bit0 色, bit1 法線, bit4-6 成分数
@@ -79,6 +82,7 @@ namespace MaterialGraphGpu
     struct BakeDesc
     {
         Texels Program;
+        Pipeline Custom;
         Mode JobMode = Mode::Bake;
         int Resolution = 512;
         float Time = 0.0f;

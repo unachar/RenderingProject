@@ -7,6 +7,7 @@ class TransmittanceShadows : protected RendererState
   public:
     static void PrepareFrame();
     static bool HasCasters();
+    static bool HasRasterShadowCasters();
     static bool IsActive();
     static bool BeginPass(UINT shadowIndex, UINT peel);
     static void EndPass();

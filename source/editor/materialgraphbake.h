@@ -36,6 +36,7 @@ namespace MaterialGraphBake
         float EmissiveScale = 0.0f;      // > 0：Emissive をこの値で正規化（ライブ更新はベイク時の最大値に合わせる）
         // GPU で評価する場合（MaterialGraphGpu::Submit 済み）。失敗したら CPU で評価し直す
         std::shared_ptr<MaterialGraphGpu::Job> Gpu;
+        std::string GpuError;
     };
 
     struct Result
@@ -78,8 +79,10 @@ namespace MaterialGraphBake
         int Resolution = 512;
         float Time = 0.0f;
         MaterialSamplerType Sampler = MaterialSamplerType::Linear; // Color = sRGB で保存 / Normal = n*0.5+0.5 / Linear = そのまま
+        bool HeightEncoding = false; // true：単一チャンネル 16 ビット（ディスプレイスメントの高さマップ）
         std::filesystem::path File;
         std::unordered_map<AssetHandle, std::filesystem::path> TexturePaths;
+        std::string GpuError;
         std::shared_ptr<MaterialGraphGpu::Job> Gpu; // GPU で評価する場合（失敗したら CPU）
     };
     struct NodeResult
@@ -115,5 +118,4 @@ namespace MaterialGraphLive
     uint32_t ActiveSlots(AssetHandle material);
     double LastSeconds(AssetHandle material);
 } // namespace MaterialGraphLive
-
 

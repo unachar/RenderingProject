@@ -15,6 +15,9 @@ struct MaterialGraphProgram
     bool Success = false;
     bool Animated = false;
     bool MaterialOutput = false;
+    bool UsesCustomHlsl = false;
+    bool PixelDiscard = false;
+    int TargetDimensions = 4;
     std::string Hlsl;
     std::string Error;
     uint64_t ShaderHash = 0;
@@ -32,6 +35,9 @@ class MaterialGraphCompiler
     // targetNode==0 compiles Material Output; preview compilation visits only the chosen node's inputs.
     static MaterialGraphProgram Generate(const MaterialGraph& graph, uint64_t targetNode = 0);
     // Production shaders supply parameter/texture descriptors through the material texture heap.
+    static MaterialGraphProgram GenerateGpu(const MaterialGraph& graph,
+                                            const std::function<int(AssetHandle, MaterialSamplerType)>& resolve,
+                                            uint64_t targetNode = 0);
     static MaterialGraphProgram GenerateRuntime(const MaterialGraph& graph, uint64_t targetNode = 0);
 };
 

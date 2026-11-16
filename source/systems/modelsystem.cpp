@@ -75,7 +75,7 @@ static bool ShouldCastShadow(EntityID entity, bool transmission = false)
     }
     if (!Registry::HasComponent(entity, ComponentType::MATERIAL))
     {
-        return true;
+        return MaterialSystem::CastsShadowInPass(DefaultMaterial(), transmission);
     }
 
     const auto& material = MaterialManager::Resolve(ComponentManager::GetComponentUnchecked<MaterialComponent>(entity));
