@@ -817,7 +817,7 @@ namespace MaterialGraphPreview
             for (size_t i = 0; i < graph.Nodes.size(); ++i)
             {
                 const auto& node = graph.Nodes[i];
-                if (!HasPreview(node) || cache.Collapsed.contains(node.Id))
+                if (!HasPreview(node) || node.Kind == Kind::DisplacementMapping || cache.Collapsed.contains(node.Id))
                 {
                     continue;
                 }
@@ -1297,12 +1297,13 @@ namespace MaterialGraphPreview
         }
 
         // UV 未接続（または UV ノード / TexCoord(1,1) 直結）の Texture Sample
-        const MaterialGraphNode* PlainTexture(const MaterialGraph& graph, const MaterialGraphNode* node)
+        const MaterialGraphNode* PlainTexture(const MaterialGraph& graph, const MaterialGraphNode* node,
+                                              bool allowSplit = false)
         {
             // 分割したテクスチャ（X / Y / Z / W から接続）はテクスチャを直接使えない（ピクセルごとの式として焼く）
             // 変換済みの Convert To Texture もテクスチャとして直接使える（UV は 2 番目の入力）
             if (!node || (node->Kind != Kind::TextureSample && node->Kind != Kind::ConvertToTexture) ||
-                node->Texture == 0 || !node->SplitPins.empty())
+                node->Texture == 0 || (!allowSplit && !node->SplitPins.empty()))
             {
                 return nullptr;
             }
@@ -1819,19 +1820,65 @@ namespace MaterialGraphPreview
         result.Data.DisplacementScroll = {};
         if (const auto* displacement = source(Pin::Displacement))
         {
-            evaluator.Reset(neutral);
-            result.Data.DisplacementMap = displacement->Texture;
-            if (displacement->Texture)
+            if (displacement->Kind == Kind::DisplacementMapping)
             {
-                result.Data.DisplacementScale =
-                    std::clamp(evaluator.Input(*displacement, 0, 0).V[0], -100.0f, 100.0f);
-                result.Data.DisplacementScroll = {
-                    std::clamp(evaluator.Input(*displacement, 1, 0).V[0], -10.0f, 10.0f),
-                    std::clamp(evaluator.Input(*displacement, 2, 0).V[0], -10.0f, 10.0f)};
+                result.Data.DisplacementMap = displacement->Texture;
+                if (displacement->Texture)
+                {
+                    evaluator.Reset(neutral);
+                    result.Data.DisplacementScale =
+                        std::clamp(scalar(evaluator.Input(*displacement, 0, 0)), -100.0f, 100.0f);
+                    result.Data.DisplacementScroll = {
+                        std::clamp(scalar(evaluator.Input(*displacement, 1, 0)), -10.0f, 10.0f),
+                        std::clamp(scalar(evaluator.Input(*displacement, 2, 0)), -10.0f, 10.0f)};
+                }
             }
             else
             {
-                result.Notes.push_back("Displacement Mapping ノードに高さマップを設定してください。");
+                ChannelMatch match;
+                // A split Texture Sample can be used directly through its R output.
+                const auto* link = graph.InputLink(output->InputPins[PinIndex(Pin::Displacement)]);
+                for (int guard = 0; link && guard < 256; ++guard)
+                {
+                    const auto* node = graph.FindPinNode(link->SourcePin);
+                    if (!node || node->Kind != Kind::Reroute)
+                    {
+                        break;
+                    }
+                    link = graph.InputLink(node->InputPins[0]);
+                }
+                const bool redOutput = link && !displacement->SplitPins.empty() &&
+                    link->SourcePin == displacement->SplitPins.front() && PlainTexture(graph, displacement, true) &&
+                    SamplerOf(*displacement) != static_cast<int>(MaterialSamplerType::Normal);
+                if (redOutput)
+                {
+                    match.Texture = displacement->Texture;
+                }
+                if (redOutput || (link && link->SourcePin == displacement->OutputPin &&
+                                  MatchTextureChannel(graph, reader, displacement, match) && match.Channel == 0))
+                {
+                    result.Data.DisplacementMap = match.Texture;
+                    result.Data.DisplacementScale =
+                        MaterialGraph::Definition(Kind::Output).Inputs[PinIndex(Pin::DisplacementScale)].Default[0];
+                    scalarPin(Pin::DisplacementScale, -100.0f, 100.0f, result.Data.DisplacementScale);
+                    const float factor = std::isfinite(match.Factor) ? match.Factor : 0.0f;
+                    result.Data.DisplacementScale =
+                        std::clamp(result.Data.DisplacementScale * factor, -100.0f, 100.0f);
+                    if (uniformPin(Pin::DisplacementScroll))
+                    {
+                        const auto scroll = reader.PinValue(*output, Pin::DisplacementScroll);
+                        result.Data.DisplacementScroll = {std::clamp(scalar(scroll), -10.0f, 10.0f),
+                            std::isfinite(scroll.V[1]) ? std::clamp(scroll.V[1], -10.0f, 10.0f) : 0.0f};
+                    }
+                    else
+                    {
+                        result.Notes.push_back("Displacement Scroll には一定の UV 速度を指定してください。");
+                    }
+                }
+            }
+            if (!result.Data.DisplacementMap)
+            {
+                result.Notes.push_back("Displacement Mapping に高さマップの Texture Sample（標準 UV、R チャンネル）を接続してください。");
             }
         }
         // ---- 12〜17: 屈折 / 透過 / 吸収 / シェーディング強度

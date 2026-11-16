@@ -147,6 +147,21 @@ static bool IsPhysicsSmokeTest()
 
 int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow)
 {
+#ifdef NDEBUG
+    // Release defaults are process-local. An explicit launch option can still select a fallback.
+    constexpr const char* releaseFeatures[] = {
+        "DX12_PHASE5_MESH_SHADER", "DX12_VIRTUAL_GEOMETRY_ENABLED", "DX12_RTX_MEGA_GEOMETRY",
+        "DX12_RENDERGRAPH_ASYNC", "DX12_TRANSIENT_ALIAS", "DX12_MATERIAL_SHADING_RATE",
+        "DX12_USE_ACL_ANIMATION"};
+    for (const char* feature : releaseFeatures)
+    {
+        if (GetEnvironmentVariableA(feature, nullptr, 0) == 0 &&
+            GetLastError() == ERROR_ENVVAR_NOT_FOUND)
+        {
+            SetEnvironmentVariableA(feature, "1");
+        }
+    }
+#endif
     const bool automatedBenchmark = IsAutomatedBenchmark();
     char rayTelemetry[8]{};
     GetEnvironmentVariableA("DX12_RAY_TELEMETRY", rayTelemetry, sizeof(rayTelemetry));

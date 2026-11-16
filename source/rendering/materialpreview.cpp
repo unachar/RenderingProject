@@ -7,6 +7,7 @@
 #include "thumbnailpreviewcontext.h"
 #include "assets/thumbnailgeometry.h"
 #include "materialmanager.h"
+#include "editor/materialgraphtextures.h"
 #include "materialbindings.h"
 #include "livetoonstyle.h"
 #include "frameconstants.h"
@@ -33,6 +34,14 @@ namespace
 
     struct PreviewState : RendererState
     {
+        struct DisplacedFrame
+        {
+            AssetHandle Texture = 0;
+            uint64_t Generation = 0;
+            float Scale = 0;
+            std::array<float, 2> Offset{};
+        };
+
         UINT Size = previewSize;
         UINT SrvIndex = g_kMATERIAL_PREVIEW_SRV_INDEX;
         UINT TextureBase = g_kTHUMBNAIL_DESCRIPTOR_START;
@@ -60,7 +69,10 @@ namespace
         uint8_t* MappedLights = nullptr;
         array<ComPtr<ID3D12Resource>, 3> Vertices;
         array<D3D12_VERTEX_BUFFER_VIEW, 3> Views{};
-        array<UINT, 3> Counts{};
+        array<vector<StaticModelVertex>, 3> BaseGeometry;
+        array<ComPtr<ID3D12Resource>, 3> DisplacedVertices;
+        array<uint8_t*, 3> MappedVertices{};
+        array<array<DisplacedFrame, g_kFRAME_COUNT>, 3> DisplacedFrames{};
         array<ComPtr<ID3D12PipelineState>, 24> Pipelines;
         array<ComPtr<ID3D12PipelineState>, 2> DebugPipelines;
         ID3D12PipelineState* DebugPipeline(bool wireframe);
@@ -78,6 +90,7 @@ namespace
         }
 
         bool Initialize();
+        D3D12_VERTEX_BUFFER_VIEW DisplacementView(const MaterialAssetData& material);
         ID3D12PipelineState* Pipeline(const MaterialComponent& material);
     };
 
@@ -102,14 +115,16 @@ namespace
         vertices.push_back(third);
     }
 
-    vector<StaticModelVertex> MakeGeometry(int shape)
+    vector<StaticModelVertex> MakeGeometry(int shape, bool dense = false)
     {
         vector<StaticModelVertex> vertices;
         if (shape == 0)
         {
-            auto sphereVertex = [](int latitude, int longitude) {
-                const float u = longitude / 32.0f;
-                const float v = latitude / 16.0f;
+            const int latitudes = dense ? 32 : 16;
+            const int longitudes = latitudes * 2;
+            const auto sphereVertex = [latitudes, longitudes](int latitude, int longitude) {
+                const float u = static_cast<float>(longitude) / longitudes;
+                const float v = static_cast<float>(latitude) / latitudes;
                 const float angle = u * XM_2PI;
                 const float polar = v * XM_PI;
                 const float x = sinf(polar) * cosf(angle);
@@ -117,9 +132,9 @@ namespace
                 const float z = sinf(polar) * sinf(angle);
                 return Vertex(x, y, z, x, y, z, u, v);
             };
-            for (int latitude = 0; latitude < 16; ++latitude)
+            for (int latitude = 0; latitude < latitudes; ++latitude)
             {
-                for (int longitude = 0; longitude < 32; ++longitude)
+                for (int longitude = 0; longitude < longitudes; ++longitude)
                 {
                     const auto first = sphereVertex(latitude, longitude);
                     const auto second = sphereVertex(latitude + 1, longitude);
@@ -132,6 +147,7 @@ namespace
         }
         else
         {
+            const int subdivisions = dense ? 24 : 1;
             const int faces = 6;
             for (int face = 0; face < faces; ++face)
             {
@@ -177,8 +193,34 @@ namespace
                     corners[corner] =
                         Vertex(position[0], position[1], position[2], normal[0], normal[1], normal[2], u, v);
                 }
-                Triangle(vertices, corners[0], corners[1], corners[2]);
-                Triangle(vertices, corners[1], corners[3], corners[2]);
+                const auto point = [&](int x, int y) {
+                    const float u = static_cast<float>(x) / subdivisions;
+                    const float v = static_cast<float>(y) / subdivisions;
+                    const auto interpolate = [u, v](float first, float second, float third) {
+                        return first + (second - first) * u + (third - first) * v;
+                    };
+                    const auto& a = corners[0];
+                    const auto& b = corners[1];
+                    const auto& c = corners[2];
+                    return Vertex(interpolate(a.Position.x, b.Position.x, c.Position.x),
+                                  interpolate(a.Position.y, b.Position.y, c.Position.y),
+                                  interpolate(a.Position.z, b.Position.z, c.Position.z),
+                                  a.Normal.x, a.Normal.y, a.Normal.z,
+                                  interpolate(a.TexCoord.x, b.TexCoord.x, c.TexCoord.x),
+                                  interpolate(a.TexCoord.y, b.TexCoord.y, c.TexCoord.y));
+                };
+                for (int y = 0; y < subdivisions; ++y)
+                {
+                    for (int x = 0; x < subdivisions; ++x)
+                    {
+                        const auto a = point(x, y);
+                        const auto b = point(x + 1, y);
+                        const auto c = point(x, y + 1);
+                        const auto d = point(x + 1, y + 1);
+                        Triangle(vertices, a, b, c);
+                        Triangle(vertices, b, d, c);
+                    }
+                }
             }
         }
         return vertices;
@@ -290,10 +332,81 @@ namespace
             }
             memcpy(mapped, vertices.data(), bytes);
             Vertices[shape]->Unmap(0, nullptr);
-            Counts[shape] = static_cast<UINT>(vertices.size());
             Views[shape] = {Vertices[shape]->GetGPUVirtualAddress(), bytes, sizeof(StaticModelVertex)};
         }
         return true;
+    }
+
+    D3D12_VERTEX_BUFFER_VIEW PreviewState::DisplacementView(const MaterialAssetData& material)
+    {
+        const auto texture = material.DisplacementMap;
+        if (!texture || material.DisplacementScale == 0 || !MaterialGraphTextures::IsReady(texture))
+        {
+            return Views[Shape];
+        }
+        auto& base = BaseGeometry[Shape];
+        if (base.empty())
+        {
+            base = MakeGeometry(Shape, true);
+        }
+        const UINT bytes = static_cast<UINT>(base.size() * sizeof(StaticModelVertex));
+        auto& buffer = DisplacedVertices[Shape];
+        auto& mapped = MappedVertices[Shape];
+        if (!buffer)
+        {
+            const CD3DX12_HEAP_PROPERTIES heap(D3D12_HEAP_TYPE_UPLOAD);
+            const auto description = CD3DX12_RESOURCE_DESC::Buffer(static_cast<UINT64>(bytes) * g_kFRAME_COUNT);
+            if (FAILED(GraphicsDevice::GetDevice()->CreateCommittedResource(
+                    &heap, D3D12_HEAP_FLAG_NONE, &description, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                    IID_PPV_ARGS(&buffer))) ||
+                FAILED(buffer->Map(0, nullptr, reinterpret_cast<void**>(&mapped))))
+            {
+                buffer.Reset();
+                return Views[Shape];
+            }
+        }
+
+        const UINT frame = GraphicsDevice::GetFrameIndex();
+        const UINT64 byteOffset = static_cast<UINT64>(frame) * bytes;
+        auto& cached = DisplacedFrames[Shape][frame];
+        const auto generation = MaterialGraphTextures::Generation();
+        const float time = MaterialManager::GraphTime();
+        const std::array<float, 2> offset = {
+            std::remainder(time * material.DisplacementScroll[0], 1.0f),
+            std::remainder(time * material.DisplacementScroll[1], 1.0f)};
+        if (cached.Texture != texture || cached.Generation != generation ||
+            cached.Scale != material.DisplacementScale || cached.Offset != offset)
+        {
+            auto displaced = base;
+            for (auto& vertex : displaced)
+            {
+                float height[4]{};
+                MaterialGraphTextures::Sample(texture, vertex.TexCoord.x + offset[0],
+                                              vertex.TexCoord.y + offset[1], true, height);
+                const auto position = XMVectorMultiplyAdd(
+                    XMLoadFloat3(&vertex.Normal), XMVectorReplicate(height[0] * material.DisplacementScale),
+                    XMLoadFloat3(&vertex.Position));
+                XMStoreFloat3(&vertex.Position, position);
+            }
+            // Keep the sphere's smooth normals and add the change in each triangle's slope.
+            const auto faceNormal = [](const StaticModelVertex* triangle) {
+                const auto origin = XMLoadFloat3(&triangle[0].Position);
+                return XMVector3Normalize(XMVector3Cross(
+                    XMLoadFloat3(&triangle[1].Position) - origin, XMLoadFloat3(&triangle[2].Position) - origin));
+            };
+            for (size_t i = 0; i < displaced.size(); i += 3)
+            {
+                const auto normalDelta = faceNormal(displaced.data() + i) - faceNormal(base.data() + i);
+                for (size_t j = i; j < i + 3; ++j)
+                {
+                    auto& normal = displaced[j].Normal;
+                    XMStoreFloat3(&normal, XMVector3Normalize(XMLoadFloat3(&normal) + normalDelta));
+                }
+            }
+            memcpy(mapped + byteOffset, displaced.data(), bytes);
+            cached = {texture, generation, material.DisplacementScale, offset};
+        }
+        return {buffer->GetGPUVirtualAddress() + byteOffset, bytes, sizeof(StaticModelVertex)};
     }
 
     ID3D12PipelineState* PreviewState::Pipeline(const MaterialComponent& material)
@@ -602,7 +715,7 @@ namespace
     bool RenderPreview(PreviewState& preview, const MaterialComponent& material, UINT firstVertex = 0,
                        UINT vertexCount = 0, UINT partIndex = 0, UINT partCount = 1, const MeshData* mesh = nullptr,
                        const D3D12_VERTEX_BUFFER_VIEW* weights = nullptr, bool wireframe = false, bool showWeights = false,
-                       const XMFLOAT3& wireframeColor = {})
+                       const XMFLOAT3& wireframeColor = {}, const D3D12_VERTEX_BUFFER_VIEW* previewVertices = nullptr)
     {
         auto* pipeline = weights ? preview.DebugPipeline(wireframe) : preview.Pipeline(material);
         if (!pipeline)
@@ -749,9 +862,10 @@ namespace
         }
         else
         {
-            commands->IASetVertexBuffers(0, 1, &preview.Views[preview.Shape]);
+            const auto& view = previewVertices ? *previewVertices : preview.Views[preview.Shape];
+            commands->IASetVertexBuffers(0, 1, &view);
             commands->IASetIndexBuffer(nullptr);
-            commands->DrawInstanced(vertexCount ? vertexCount : preview.Counts[preview.Shape], 1, firstVertex, 0);
+            commands->DrawInstanced(vertexCount ? vertexCount : view.SizeInBytes / view.StrideInBytes, 1, firstVertex, 0);
         }
         barrier = CD3DX12_RESOURCE_BARRIER::Transition(preview.Target.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET,
                                                        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
@@ -778,7 +892,8 @@ void MaterialPreview::Render()
             TextureManager::TouchTexture(texture);
         }
     }
-    RenderPreview(preview, runtime.Binding);
+    const auto vertices = preview.DisplacementView(runtime.Editing);
+    RenderPreview(preview, runtime.Binding, 0, 0, 0, 1, nullptr, nullptr, false, false, {}, &vertices);
 }
 
 void MaterialPreview::Shutdown()
@@ -1135,7 +1250,6 @@ bool ThumbnailPreviewContext::Render(const MaterialComponent& material, const st
         memcpy(mapped, geometry.data(), bytes);
         state.Vertices[0]->Unmap(0, nullptr);
         state.Views[0] = {state.Vertices[0]->GetGPUVirtualAddress(), bytes, sizeof(StaticModelVertex)};
-        state.Counts[0] = static_cast<UINT>(geometry.size());
         m_Impl->GeometryUploaded = true;
     }
     if (parts.empty())

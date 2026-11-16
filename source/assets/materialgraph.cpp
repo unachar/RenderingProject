@@ -74,7 +74,9 @@ namespace
           {"Shading Model Strength", Type::Scalar, {1}},
           {"Shading", Type::Shading},
           {"POM", Type::Vector2},
-          {"Displacement Mapping", Type::Vector3}}},
+           {"Displacement Mapping", Type::Numeric},
+           {"Displacement Scale", Type::Scalar, {0.1f}},
+           {"Displacement Scroll", Type::Vector2}}},
         {Kind::Group, "Comment Group", Type::Numeric, {}},
         {Kind::Constant2Vector, "Constant2Vector", Type::Vector2, {{"R", Type::Scalar}, {"G", Type::Scalar}}},
         {Kind::Constant3Vector,
@@ -628,7 +630,8 @@ MaterialGraph MaterialGraph::FromMaterial(const MaterialAssetData& material)
         y += 200.0f;
     }
     // Height（POM）と深さ / ステップ
-    if (const auto height = texture(MaterialTextureSlot::Height, MaterialSamplerType::Linear, "Height", y))
+    const auto height = texture(MaterialTextureSlot::Height, MaterialSamplerType::Linear, "Height", y);
+    if (height)
     {
         link(mask(height, 0, y), pinOf(MaterialOutputPin::Height));
         y += 200.0f;
@@ -669,11 +672,23 @@ MaterialGraph MaterialGraph::FromMaterial(const MaterialAssetData& material)
     }
     if (material.DisplacementMap)
     {
-        auto* displacement = graph.FindNode(add(Kind::DisplacementMapping, "Displacement Mapping", {}, 40, y));
-        displacement->Texture = material.DisplacementMap;
-        displacement->PinValues = {material.DisplacementScale, material.DisplacementScroll[0], material.DisplacementScroll[1]};
-        link(displacement->OutputPin, pinOf(MaterialOutputPin::Displacement));
-        y += 130;
+        auto id = height;
+        if (!id || material.DisplacementMap != material.Textures[static_cast<size_t>(MaterialTextureSlot::Height)])
+        {
+            id = add(Kind::TextureSample, "Displacement Height", {}, 40, y);
+            auto* displacement = graph.FindNode(id);
+            displacement->Texture = material.DisplacementMap;
+            displacement->Value[0] = static_cast<float>(MaterialSamplerType::Linear);
+            y += 200;
+        }
+        link(id, pinOf(MaterialOutputPin::Displacement));
+        auto& outputNode = *graph.FindNode(output);
+        const float unset = std::numeric_limits<float>::quiet_NaN();
+        outputNode.PinValues.resize(static_cast<size_t>(MaterialOutputPin::DisplacementScale) + 1, unset);
+        outputNode.PinValues[static_cast<size_t>(MaterialOutputPin::DisplacementScale)] = material.DisplacementScale;
+        outputNode.PinVectors.resize(static_cast<size_t>(MaterialOutputPin::Count), {unset, unset, unset, unset});
+        outputNode.PinVectors[static_cast<size_t>(MaterialOutputPin::DisplacementScroll)] =
+            {material.DisplacementScroll[0], material.DisplacementScroll[1], 0, 0};
     }
     if (material.ToonShading != 0)
     {
@@ -1275,6 +1290,10 @@ bool MaterialGraph::IsPinValueEditable(MaterialNodeKind kind, size_t input)
     {
         return false;
     }
+    if (kind == Kind::Output && input == static_cast<size_t>(MaterialOutputPin::Displacement))
+    {
+        return false;
+    }
     // UV / Time / World Position を既定で使うピンには出さない（UE と同じ）
     switch (kind)
     {
@@ -1424,8 +1443,7 @@ bool MaterialGraph::CanConnect(uint64_t source, uint64_t target, std::string& er
     const bool displacementPin = targetNode->Kind == Kind::Output &&
                                  inputIndex == static_cast<size_t>(MaterialOutputPin::Displacement);
     const bool displacementNode = sourceNode->Kind == Kind::DisplacementMapping;
-    if ((displacementPin || displacementNode) &&
-        (!displacementPin || !displacementNode || source != sourceNode->OutputPin))
+    if (displacementNode && (!displacementPin || source != sourceNode->OutputPin))
     {
         error = "Connect the Displacement Mapping node directly to Material Output > Displacement Mapping.";
         return false;

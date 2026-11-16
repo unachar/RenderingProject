@@ -15,6 +15,7 @@
 #include "materialmanager.h"
 #include "imguimanager.h"
 #include "editorwidgets.h"
+#include "envflags.h"
 #include "graphicsdevice.h"
 #include "lightingresources.h"
 #include "localheightfog.h"
@@ -54,6 +55,15 @@
 #include <ImGuizmo.h>
 
 using namespace EditorWidgets;
+
+namespace
+{
+#ifdef NDEBUG
+    constexpr auto kProjectEnvironmentPath = "Save/project_environment.release.cfg";
+#else
+    constexpr auto kProjectEnvironmentPath = "Save/project_environment.cfg";
+#endif
+}
 
 void ImGuiManager::DrawGlobalPostProcessSettings()
 {
@@ -400,7 +410,7 @@ void ImGuiManager::DrawProjectSettingsWindow()
         SaveProjectSettings();
     }
     ImGui::SameLine();
-    ImGui::TextDisabled("Save/project_environment.cfg");
+    ImGui::TextDisabled("%s", kProjectEnvironmentPath);
 
     if (ImGui::CollapsingHeader("表示とフレーム", ImGuiTreeNodeFlags_DefaultOpen))
     {
@@ -1979,17 +1989,76 @@ void ImGuiManager::SaveProjectSettings()
     {
         return;
     }
-    const filesystem::path temporary = "Save/project_environment.cfg.tmp";
+    const filesystem::path destination = kProjectEnvironmentPath;
+    auto temporary = destination;
+    temporary += ".tmp";
     ofstream file(temporary, ios::binary | ios::trunc);
     file << contents;
     file.close();
-    if (!file || !MoveFileExW(temporary.c_str(), L"Save/project_environment.cfg",
+    if (!file || !MoveFileExW(temporary.c_str(), destination.c_str(),
                               MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
     {
-        AddLog("設定の保存に失敗しました: Save/project_environment.cfg");
+        AddLog("設定の保存に失敗しました: %s", kProjectEnvironmentPath);
         return;
     }
     m_LastSavedProjectSettings = contents;
+}
+
+namespace
+{
+    void ApplyReleaseRenderingSettings()
+    {
+#ifdef NDEBUG
+        const bool meshShaders = ReadEnvironmentFlagOnce("DX12_PHASE5_MESH_SHADER");
+        RendererSettings::SetMeshShadersEnabled(meshShaders);
+        MeshShaderRenderer::GetSettings().Enabled = meshShaders;
+        VirtualGeometryTraversal::GetSettings().Enabled = ReadEnvironmentFlagOnce("DX12_VIRTUAL_GEOMETRY_ENABLED");
+        VirtualGeometryBinning::GetSettings().Enabled = true;
+        GPUDrivenRenderer::SetEnabled(true);
+        AsyncCompute::Enabled() = true;
+
+        RendererSettings::SetComputeGBufferEnabled(true);
+        RendererSettings::SetTwoPhaseOcclusionEnabled(true);
+        RendererSettings::SetTextureStreamingEnabled(true);
+        RendererSettings::SetReservedResourcesEnabled(true);
+        RendererSettings::SetIesProfilesEnabled(true);
+        RendererSettings::SetSsaoEnabled(true);
+        RendererSettings::SetShadowMapMethod(ShadowMapMethod::VirtualShadowMap);
+        RendererSettings::SetCacheVirtualShadowPages(true);
+        RendererSettings::SetContactShadowsEnabled(true);
+        RendererSettings::SetDistanceFieldShadowsEnabled(true);
+        RendererSettings::SetRayBinningEnabled(true);
+        RendererSettings::SetGiRadianceCacheEnabled(true);
+        RendererSettings::SetGiUpdateBudgetEnabled(true);
+        RendererSettings::SetGiMode(Raytracing::IsAvailable() ? GlobalIlluminationMode::Realtime
+                                                              : GlobalIlluminationMode::ScreenSpace);
+        RendererSettings::SetUpscaleMode(DlssUpscaler::IsAvailable() ? UpscaleMode::Dlss : UpscaleMode::Tsr);
+
+        auto& rays = Raytracing::GetSettings();
+        rays.Enabled = Raytracing::IsAvailable();
+        rays.RenderMode = Raytracing::Mode::Full;
+        rays.Shadows = true;
+        rays.AmbientOcclusion = true;
+        rays.Reflections = true;
+        rays.Denoise = true;
+        rays.MegaGeometry = Raytracing::IsMegaGeometrySupported() &&
+                            ReadEnvironmentFlagOnce("DX12_RTX_MEGA_GEOMETRY");
+
+        MegaLights::GetSettings().Enabled = true;
+        CloudRenderer::GetSettings().Enabled = true;
+        auto& quality = RenderQuality::Get();
+        quality.EnergyCompensation = true;
+        quality.AreaLights = true;
+        quality.DualBloom = true;
+        quality.OrderIndependentTransparency = true;
+        quality.RaytracedRefraction = rays.Enabled;
+        quality.ReSTIRGI = true;
+
+        auto& effects = AdvancedEffects::GetSettings();
+        effects.FroxelFog = true;
+        effects.AutoExposure = true;
+#endif
+    }
 }
 
 void ImGuiManager::LoadProjectSettings()
@@ -2000,9 +2069,17 @@ void ImGuiManager::LoadProjectSettings()
         AddLog("Scene material load failed: %s", materialError.c_str());
     }
 
-    ifstream stream("Save/project_environment.cfg");
+    ifstream stream(kProjectEnvironmentPath);
+#ifdef NDEBUG
     if (!stream)
     {
+        // The first Release run inherits the existing scene and authored settings.
+        stream.open("Save/project_environment.cfg");
+    }
+#endif
+    if (!stream)
+    {
+        ApplyReleaseRenderingSettings();
         return;
     }
     LocalHeightFog::Clear();
@@ -2299,6 +2376,7 @@ void ImGuiManager::LoadProjectSettings()
             Debug::Log("環境設定の値を読み込めません: %s\n", line.c_str());
         }
     }
+    ApplyReleaseRenderingSettings();
     CloudRenderer::GetSettings().Validate();
     if (auto* physics = SystemManager::GetSystem<PhysicsSystem>())
     {

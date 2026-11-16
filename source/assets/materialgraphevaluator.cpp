@@ -1228,6 +1228,14 @@ namespace MaterialGraphEval
                 result.V[2] = wrapped - current;
                 break;
             }
+            case Kind::DisplacementMapping: {
+                float height[4]{};
+                if (m_Sampler && node.Texture)
+                {
+                    m_Sampler(node.Texture, m_Context.UV[0], m_Context.UV[1], true, height);
+                }
+                return {{height[0]}, 1};
+            }
             case Kind::ParallaxOcclusionMapping: {
                 result = Promote(Input(node, 0, depth), 2);
                 const auto view = Input(node, 1, depth);

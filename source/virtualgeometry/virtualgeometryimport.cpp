@@ -35,7 +35,8 @@ VirtualGeometryBuildConfig VGImportSettings::BuildConfig() const
     // すべてのプリセットで、実行環境の Mesh Shader 出力上限を守る。
     config.PreSubdivisionLevels = PreSubdivisionLevels;
     config.MaxClusterVertices = std::min(config.MaxClusterVertices, 64u);
-    config.MaxClusterTriangles = std::min(config.MaxClusterTriangles, DynamicSubdivision ? 16u : 124u);
+    const uint32_t maxClusterTriangles = DynamicSubdivision ? 16u : 124u;
+    config.MaxClusterTriangles = std::min(config.MaxClusterTriangles, maxClusterTriangles);
     return config;
 }
 

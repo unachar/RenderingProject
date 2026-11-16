@@ -1,5 +1,5 @@
 {
-  "editor" : "{\"nodes\":{\"node:1\":{\"location\":{\"x\":424,\"y\":-233}},\"node:13\":{\"location\":{\"x\":-195,\"y\":-111}},\"node:16\":{\"location\":{\"x\":-195,\"y\":177}},\"node:19\":{\"location\":{\"x\":-163,\"y\":481}},\"node:22\":{\"location\":{\"x\":127,\"y\":133}},\"node:26\":{\"location\":{\"x\":931,\"y\":435}},\"node:32\":{\"location\":{\"x\":-437,\"y\":-356}}},\"selection\":null,\"view\":{\"scroll\":{\"x\":-453.359222412109375,\"y\":-470.5},\"visible_rect\":{\"max\":{\"x\":52,\"y\":286},\"min\":{\"x\":-453,\"y\":-470}},\"zoom\":1}}",
+  "editor" : "{\"nodes\":{\"node:1\":{\"location\":{\"x\":424,\"y\":-233}},\"node:13\":{\"location\":{\"x\":-195,\"y\":-111}},\"node:16\":{\"location\":{\"x\":-195,\"y\":177}},\"node:19\":{\"location\":{\"x\":-163,\"y\":481}},\"node:22\":{\"location\":{\"x\":127,\"y\":133}},\"node:26\":{\"location\":{\"x\":931,\"y\":435}},\"node:32\":{\"location\":{\"x\":-437,\"y\":-356}},\"node:49\":{\"location\":{\"x\":104,\"y\":339}},\"node:56\":{\"location\":{\"x\":301,\"y\":389}},\"node:64\":{\"location\":{\"x\":291,\"y\":380}}},\"selection\":null,\"view\":{\"scroll\":{\"x\":366.999969482421875,\"y\":153.999954223632812},\"visible_rect\":{\"max\":{\"x\":541.60003662109375,\"y\":489.60003662109375},\"min\":{\"x\":293.60003662109375,\"y\":123.20001220703125}},\"zoom\":1.24999988079071045}}",
   "links" : 
   [
     {
@@ -26,8 +26,24 @@
       "id" : 35,
       "source" : 34,
       "target" : 2
+    },
+    {
+      "id" : 61,
+      "source" : 52,
+      "target" : 57
+    },
+    {
+      "id" : 62,
+      "source" : 53,
+      "target" : 58
+    },
+    {
+      "id" : 63,
+      "source" : 54,
+      "target" : 59
     }
   ],
+  "nodeNames" : 2,
   "nodes" : 
   [
     {
@@ -41,7 +57,20 @@
         6,
         7,
         8,
-        9
+        9,
+        36,
+        37,
+        38,
+        39,
+        40,
+        41,
+        42,
+        43,
+        44,
+        45,
+        46,
+        47,
+        48
       ],
       "kind" : "Material Output",
       "name" : "Material Output",
@@ -225,7 +254,119 @@
         0.0,
         0.0
       ]
+    },
+    {
+      "id" : 49,
+      "inputs" : 
+      [
+        50
+      ],
+      "kind" : "Texture Sample",
+      "name" : "Texture Sample",
+      "output" : 51,
+      "position" : 
+      [
+        104.0,
+        339.0
+      ],
+      "size" : 
+      [
+        400.0,
+        250.0
+      ],
+      "split" : 
+      [
+        52,
+        53,
+        54,
+        55
+      ],
+      "texture" : "guid:e6b338964ca8f03b",
+      "value" : 
+      [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id" : 56,
+      "inputs" : 
+      [
+        57,
+        58,
+        59
+      ],
+      "kind" : "Constant3Vector",
+      "name" : "Constant3Vector",
+      "output" : 60,
+      "position" : 
+      [
+        301.0,
+        389.0
+      ],
+      "size" : 
+      [
+        400.0,
+        250.0
+      ],
+      "texture" : "guid:0000000000000000",
+      "value" : 
+      [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id" : 64,
+      "inputs" : 
+      [
+        65,
+        66,
+        67
+      ],
+      "kind" : "Displacement Mapping",
+      "name" : "Displacement Mapping",
+      "output" : 68,
+      "position" : 
+      [
+        291.0,
+        380.0
+      ],
+      "size" : 
+      [
+        400.0,
+        250.0
+      ],
+      "texture" : "guid:e8c74b6794decfc9",
+      "value" : 
+      [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
     }
   ],
+  "settings" : 
+  {
+    "alphaCutoff" : -1.0,
+    "autoBake" : true,
+    "bakeResolution" : 512,
+    "bakeTime" : 0.0,
+    "cull" : -1,
+    "liveRate" : 30.0,
+    "liveResolution" : 256,
+    "liveUpdate" : true,
+    "materialMode" : 0,
+    "runtimeEvaluation" : true,
+    "shadingModel" : -1,
+    "shadowMode" : -1,
+    "solidSpace" : 0,
+    "surface" : -1
+  },
   "version" : 1
 }

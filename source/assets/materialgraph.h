@@ -272,6 +272,8 @@ enum class MaterialOutputPin : size_t
     Shading,
     POM,
     Displacement,
+    DisplacementScale,
+    DisplacementScroll,
     Count
 };
 

@@ -21,6 +21,7 @@
 #include "lightingresources.h"
 #include "materialmanager.h"
 #include "world.h"
+#include "dxccompiler.h"
 #include <bit>
 #include <unordered_set>
 
@@ -129,6 +130,22 @@ namespace MeshShaderRenderer
             return blob;
         }
 
+        ComPtr<ID3DBlob> NativeAmplificationShader(const wchar_t* path)
+        {
+            ComPtr<ID3DBlob> shader, errors;
+            const D3D_SHADER_MACRO defines[] = {{"VIRTUAL_GEOMETRY_AMPLIFICATION", "1"}, {nullptr, nullptr}};
+            const HRESULT result = DxcCompileFromFileCompat(
+                path, defines, D3D_COMPILE_STANDARD_FILE_INCLUDE, "Amplify", "as_6_5",
+                D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &shader, &errors);
+            if (FAILED(result) && errors)
+            {
+                WriteGraphicsLog("Nanite amplification shader: %s\n",
+                                 static_cast<const char*>(errors->GetBufferPointer()));
+            }
+            Check(result);
+            return shader;
+        }
+
         template <D3D12_PIPELINE_STATE_SUBOBJECT_TYPE Type, class T> struct alignas(void*) Subobject
         {
             D3D12_PIPELINE_STATE_SUBOBJECT_TYPE Tag = Type;
@@ -138,6 +155,7 @@ namespace MeshShaderRenderer
         struct MeshStream
         {
             Subobject<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, ID3D12RootSignature*> Root;
+            Subobject<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS, D3D12_SHADER_BYTECODE> AmplificationShader;
             Subobject<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, D3D12_SHADER_BYTECODE> MeshShader;
             Subobject<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, D3D12_SHADER_BYTECODE> PixelShader;
             Subobject<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, D3D12_BLEND_DESC> Blend;
@@ -202,7 +220,7 @@ namespace MeshShaderRenderer
             {
                 opaque[7 + i].InitAsShaderResourceView(33 + i);
             }
-            opaque[13].InitAsConstants(3, 6);
+            opaque[13].InitAsConstants(4, 6);
             CD3DX12_DESCRIPTOR_RANGE pages;
             pages.Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, VirtualGeometryStreaming::MaximumSlots, 0, 2);
             opaque[14].InitAsShaderResourceView(39);
@@ -244,11 +262,22 @@ namespace MeshShaderRenderer
             ComPtr<ID3D12Device2> device2;
             Check(device->QueryInterface(IID_PPV_ARGS(&device2)));
             Check(PersistentPsoCache::Mesh(device2.Get(), stream, state.OpaquePSO));
+            const auto nativeAS = NativeAmplificationShader(L"shader/hlsl/VirtualGeometryMS.hlsl");
+            ComPtr<ID3DBlob> binnedAS;
+            const auto setAmplificationShader = [&](ID3DBlob* shader) {
+                stream.AmplificationShader.Value = shader
+                    ? D3D12_SHADER_BYTECODE{shader->GetBufferPointer(), shader->GetBufferSize()}
+                    : D3D12_SHADER_BYTECODE{};
+            };
+            const auto createNativePipeline = [&](ComPtr<ID3D12PipelineState>& output) {
+                return PersistentPsoCache::Mesh(device2.Get(), stream, output, stream.AmplificationShader.Value);
+            };
+            setAmplificationShader(nativeAS.Get());
             auto nativeMS = Shader("shader/hlsl/build/VirtualGeometryMS.cso");
             auto nativePS = Shader("shader/hlsl/build/VirtualGeometryOpaquePS.cso");
             stream.MeshShader.Value = {nativeMS->GetBufferPointer(), nativeMS->GetBufferSize()};
             stream.PixelShader.Value = {nativePS->GetBufferPointer(), nativePS->GetBufferSize()};
-            Check(PersistentPsoCache::Mesh(device2.Get(), stream, state.NativeOpaquePSO));
+            Check(createNativePipeline(state.NativeOpaquePSO));
             auto createOverdraw = [&](ComPtr<ID3D12PipelineState>& output) {
                 const auto originalDepth = stream.DepthStencil.Value;
                 const auto originalBlend = stream.Blend.Value;
@@ -268,7 +297,7 @@ namespace MeshShaderRenderer
                 emission.SrcBlendAlpha = D3D12_BLEND_ONE;
                 emission.DestBlendAlpha = D3D12_BLEND_ZERO;
                 emission.BlendOpAlpha = D3D12_BLEND_OP_ADD;
-                const auto result = PersistentPsoCache::Mesh(device2.Get(), stream, output);
+                const auto result = createNativePipeline(output);
                 stream.DepthStencil.Value = originalDepth;
                 stream.Blend.Value = originalBlend;
                 Check(result);
@@ -276,15 +305,18 @@ namespace MeshShaderRenderer
             createOverdraw(state.NativeOverdrawPSO);
             try
             {
+                binnedAS = NativeAmplificationShader(L"shader/hlsl/VirtualGeometryBinnedMS.hlsl");
+                setAmplificationShader(binnedAS.Get());
                 auto binnedMS = Shader("shader/hlsl/build/VirtualGeometryBinnedMS.cso");
                 stream.MeshShader.Value = {binnedMS->GetBufferPointer(), binnedMS->GetBufferSize()};
-                Check(PersistentPsoCache::Mesh(device2.Get(), stream, state.NativeBinnedOpaquePSO));
+                Check(createNativePipeline(state.NativeBinnedOpaquePSO));
                 createOverdraw(state.NativeBinnedOverdrawPSO);
             }
             catch (const std::exception& error)
             {
                 WriteGraphicsLog("Native binned raster unavailable; original native path retained: %s\n", error.what());
             }
+            setAmplificationShader(nullptr);
             stream.MeshShader.Value = {ms->GetBufferPointer(), ms->GetBufferSize()};
             stream.PixelShader.Value = {ps->GetBufferPointer(), ps->GetBufferSize()};
             D3D12_INDIRECT_ARGUMENT_DESC meshArg{};
@@ -344,14 +376,20 @@ namespace MeshShaderRenderer
             stream.DepthStencil.Value.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
             stream.DepthStencil.Value.DepthFunc = D3D12_COMPARISON_FUNC_GREATER_EQUAL;
             Check(PersistentPsoCache::Mesh(device2.Get(), stream, state.VelocityPSO));
+            setAmplificationShader(nativeAS.Get());
             auto nativeVelocity = Shader("shader/hlsl/build/VirtualGeometryVelocityMS.cso");
             stream.MeshShader.Value = {nativeVelocity->GetBufferPointer(), nativeVelocity->GetBufferSize()};
-            Check(PersistentPsoCache::Mesh(device2.Get(), stream, state.NativeVelocityPSO));
+            Check(createNativePipeline(state.NativeVelocityPSO));
             try
             {
+                if (!binnedAS)
+                {
+                    throw runtime_error("Native binned amplification shader unavailable");
+                }
+                setAmplificationShader(binnedAS.Get());
                 auto binnedVelocityMS = Shader("shader/hlsl/build/VirtualGeometryBinnedVelocityMS.cso");
                 stream.MeshShader.Value = {binnedVelocityMS->GetBufferPointer(), binnedVelocityMS->GetBufferSize()};
-                Check(PersistentPsoCache::Mesh(device2.Get(), stream, state.NativeBinnedVelocityPSO));
+                Check(createNativePipeline(state.NativeBinnedVelocityPSO));
             }
             catch (const std::exception& error)
             {
@@ -779,6 +817,8 @@ namespace MeshShaderRenderer
                 Camera::GetCameraMatrices(Camera::GetCameraEntity(), view, projection);
                 constants.View = XMMatrixTranspose(view);
                 constants.Projection = XMMatrixTranspose(projection);
+                constants.ViewportSize = {static_cast<float>(GraphicsDevice::GetSceneWidth()),
+                                          static_cast<float>(GraphicsDevice::GetSceneHeight())};
                 const auto cameraEntity = Camera::GetCameraEntity();
                 if (ComponentManager::HasComponent<TransformComponent>(cameraEntity))
                 {
@@ -865,9 +905,15 @@ namespace MeshShaderRenderer
                 }
                 const float time = MaterialManager::GraphTime();
                 const float previousTime = (std::max)(0.0f, time - World::GetDeltaTime());
+#ifdef NDEBUG
+                constexpr uint32_t alwaysSubdivideDisplacement = 1;
+#else
+                constexpr uint32_t alwaysSubdivideDisplacement = 0;
+#endif
                 const uint32_t geometryConstants[] = {debugView, std::bit_cast<uint32_t>(time),
-                                                     std::bit_cast<uint32_t>(previousTime)};
-                commands->SetGraphicsRoot32BitConstants(13, 3, geometryConstants, 0);
+                                                     std::bit_cast<uint32_t>(previousTime),
+                                                     alwaysSubdivideDisplacement};
+                commands->SetGraphicsRoot32BitConstants(13, _countof(geometryConstants), geometryConstants, 0);
                 commands->SetGraphicsRootShaderResourceView(
                     14, VirtualGeometryStreaming::ResidencyBuffer().Resource()->GetGPUVirtualAddress());
                 commands->SetGraphicsRootDescriptorTable(15, VirtualGeometryStreaming::PageDescriptors());

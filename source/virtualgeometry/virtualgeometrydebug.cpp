@@ -178,8 +178,16 @@ namespace VirtualGeometryDebug
             settings.PreSubdivisionLevels = static_cast<uint32_t>(subdivision);
         }
         ImGui::SetItemTooltip("Split coarse triangles before building the Nanite clusters. 0 keeps the imported topology.");
+#ifdef NDEBUG
+        bool dynamicSubdivision = true;
+        ImGui::BeginDisabled();
+        ImGui::Checkbox("Dynamic displacement subdivision", &dynamicSubdivision);
+        ImGui::EndDisabled();
+        ImGui::TextDisabled("Release: enabled for displacement on the Nanite mesh shader path.");
+#else
         ImGui::Checkbox("Dynamic displacement subdivision", &settings.DynamicSubdivision);
         ImGui::SetItemTooltip("Build smaller clusters so the GPU can refine animated displacement on nearby surfaces.");
+#endif
         int quality = static_cast<int>(settings.Quality);
         if (ImGui::Combo("Build quality", &quality, "Low\0Medium\0High\0Production\0Custom\0"))
         {

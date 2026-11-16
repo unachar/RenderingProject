@@ -2276,6 +2276,10 @@ namespace
             {
                 CanvasTooltip("%s%s", inactiveReason, connected ? "\n（接続は残っていますが使われません）" : "");
             }
+            else if (node.Kind == Kind::Output && i == static_cast<size_t>(MaterialOutputPin::Displacement))
+            {
+                CanvasTooltip("高さマップの Texture Sample を接続します。R の値に Displacement Scale を掛け、頂点を法線方向に動かします。");
+            }
             // 未接続の Scalar ピン：横に数値ボックス（UE と同じ。接続すると隠れる）
             if (!connected && MaterialGraph::IsComponentConstant(node.Kind))
             {
@@ -3056,7 +3060,8 @@ namespace
             bool first = true;
             for (const auto& definition : MaterialGraph::Definitions())
             {
-                if (definition.Kind == Kind::Output || definition.Kind == Kind::ConvertToNormalHeight)
+                if (definition.Kind == Kind::Output || definition.Kind == Kind::ConvertToNormalHeight ||
+                    definition.Kind == Kind::DisplacementMapping)
                 {
                     continue;
                 }
@@ -3085,7 +3090,8 @@ namespace
             }
             for (const auto& definition : MaterialGraph::Definitions())
             {
-                if (definition.Kind == Kind::Output || strcmp(Category(definition.Kind).Name, category) != 0)
+                if (definition.Kind == Kind::Output || definition.Kind == Kind::DisplacementMapping ||
+                    strcmp(Category(definition.Kind).Name, category) != 0)
                 {
                     continue;
                 }
