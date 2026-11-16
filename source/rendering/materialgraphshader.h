@@ -124,6 +124,11 @@ namespace MaterialGraphGpu
     bool PrepareStartupAssets();
     const char* LastError();
     void Shutdown();
+    // 終了処理の最初に呼ぶ：まだ記録されていないジョブをすべて失敗扱いにし、以後の Submit / Wait を即座に打ち切る。
+    // （メインループが止まると Execute が呼ばれないため、ワーカーが Wait のタイムアウトまで待ち続けてしまうのを防ぐ）
+    void CancelAll();
+    // CancelAll 済みなら true（ワーカーは CPU フォールバックやファイル書き出しを行わずに抜ける）
+    bool IsCancelled();
 } // namespace MaterialGraphGpu
 
 

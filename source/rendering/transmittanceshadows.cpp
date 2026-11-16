@@ -10,6 +10,7 @@
 #include "componentmanager.h"
 #include "editorvisibility.h"
 #include "world.h"
+#include "raytracing.h"
 
 namespace
 {
@@ -34,8 +35,15 @@ void TransmittanceShadows::PrepareFrame()
 {
     g_HasCasters = false;
     g_HasMaskedCasters = false;
+    // マテリアル対応の DXR 影レイが有効なら、TLAS に入るキャスターは影レイが評価するので補助マップに描かない。
+    // TLAS に入らない 3D スプライトだけを数える（InstancingSystem / RenderSystem の判定と同じ）。
+    const bool materialRayShadows = Raytracing::UsesMaterialRayShadows();
     for (EntityID entity : World::GetView<MaterialComponent>())
     {
+        if (materialRayShadows && !ComponentManager::HasComponent<SpriteComponent>(entity))
+        {
+            continue;
+        }
         if (EditorVisibility::IsHidden(entity) || ComponentManager::HasComponent<LightComponent>(entity))
         {
             continue;

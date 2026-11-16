@@ -31,6 +31,7 @@ extern "C"
 }
 
 static bool g_IsResizing = false;
+static bool g_IsShuttingDown = false; // 終了処理中は WM_SIZE などでスワップチェーンを作り直さない
 
 static bool IsAutomatedBenchmark()
 {
@@ -112,7 +113,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam)
         }
         return 0;
     }
-    if (uMsg == WM_TIMER && g_IsResizing)
+    if (uMsg == WM_TIMER && g_IsResizing && !g_IsShuttingDown)
     {
         RECT rc;
         GetClientRect(hwnd, &rc);
@@ -126,7 +127,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam)
     }
     if (uMsg == WM_SIZE)
     {
-        if (!g_IsResizing && wParam != SIZE_MINIMIZED)
+        if (!g_IsShuttingDown && !g_IsResizing && wParam != SIZE_MINIMIZED)
         {
             UINT width = LOWORD(lParam);
             UINT height = HIWORD(lParam);
@@ -422,8 +423,39 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow)
             PostQuitMessage(0);
         }
     }
+    // 終了が決まったら、後片付け（ワーカーの完了待ち・設定の保存・GPU 資源の解放）より先にウィンドウを消す。
+    // 以前は Uninit が終わるまで応答しないウィンドウが残り、×ボタン後に「待たされている」状態に見えていた。
+    g_IsShuttingDown = true;
+    if (!automatedRun && IsWindow(hwnd))
+    {
+        ShowWindow(hwnd, SW_HIDE);
+    }
     const bool featuresPassed = renderingBenchmark ? RenderBenchmark::Finish() : RenderingValidation::Finish();
+    // 対話的な終了は高速終了にする。
+    // 以前は Engine::Uninit と、WinMain から戻った後の静的オブジェクトの破棄で、バックグラウンドの計算
+    // （VG の BuildQueue の join、雲のノイズ / VG / メッシュレットの std::async の future、シェーダーのコンパイル、
+    //  プロシージャル生成、サムネイルの準備など）が終わるまで待っていた。ウィンドウは消えてもプロセスが残り、
+    // デバッガーのセッション（ビルドの実行）が止まらなかった。
+    // 保存が必要なもの（設定・ワークスペース・グラフの復旧・保存中のシーン）だけを書き、GPU の完了を待ってから
+    // TerminateProcess で終了する。キャッシュの書き込みは一時ファイル → 置換なので、途中で終わっても壊れない。
+    // 自動テスト / 検証、または DX12_FULL_SHUTDOWN=1 のときは従来どおり全部解放する（リーク確認用）。
+    char fullShutdownValue[8]{};
+    const bool fullShutdown =
+        automatedRun ||
+        (GetEnvironmentVariableA("DX12_FULL_SHUTDOWN", fullShutdownValue, sizeof(fullShutdownValue)) > 0 &&
+         atoi(fullShutdownValue) != 0);
+    if (!fullShutdown)
+    {
+        Engine::PrepareForFastExit();
+        const UINT exitCode = featuresPassed ? 0u : 1u;
+        TerminateProcess(GetCurrentProcess(), exitCode);
+        return static_cast<int>(exitCode); // TerminateProcess が失敗したときだけ到達する
+    }
     Engine::Uninit();
+    if (IsWindow(hwnd))
+    {
+        DestroyWindow(hwnd); // プロセス終了（静的オブジェクトの破棄）を待たずにウィンドウを破棄する
+    }
     if (!featuresPassed)
     {
         return 1;

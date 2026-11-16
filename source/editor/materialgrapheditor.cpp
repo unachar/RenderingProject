@@ -4743,7 +4743,7 @@ void MaterialGraphEditor::ForgetMaterial(AssetHandle material)
     }
 }
 
-void MaterialGraphEditor::Shutdown()
+void MaterialGraphEditor::FlushRecoveryForExit()
 {
     for (auto& [handle, document] : documents)
     {
@@ -4753,6 +4753,15 @@ void MaterialGraphEditor::Shutdown()
             WriteDocument(*document, document->RecoveryPath);
         }
     }
+}
+
+void MaterialGraphEditor::Shutdown()
+{
+    FlushRecoveryForExit();
+    // 順序が重要：先に GPU ジョブを取り消してから、ライブ評価 / ベイクのワーカーを待つ。
+    // 以前は MaterialGraphLive::Shutdown が先で、メインループ停止により記録されない GPU ジョブを
+    // ワーカーが Wait のタイムアウト（ライブ 5 秒 / ベイク 30 秒）まで待ち続け、終了が止まっていた。
+    MaterialGraphGpu::CancelAll();
     MaterialGraphLive::Shutdown();
     MaterialGraphGpu::Shutdown(); // GPU 待ちのワーカーを解放してから、ドキュメント（ジョブの future）を破棄する
     documents.clear();

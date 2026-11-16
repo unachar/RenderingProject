@@ -65,12 +65,12 @@ float3 GlassEvaluateWorldLight(float3 P, float3 N, float3 V, float3 color, float
     {
         return 0.0f;
     }
-    float visibility = 1;
+    float3 visibility = 1;
     if (castsShadow && SceneRayFlags.y > 0.5f && SceneRayFlags.z > 0.5f)
     {
         float range =
             positionType.w < 0.5f ? SceneRayParameters.x : min(length(positionType.xyz - P), SceneRayParameters.x);
-        visibility = TraceSceneShadow(P, N, L, range);
+        visibility = TraceSceneShadowColor(P, N, L, range);
     }
     return brdf * max(lightColor.rgb, 0) * max(lightColor.a, 0) * attenuation * visibility;
 }

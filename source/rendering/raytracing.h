@@ -72,6 +72,13 @@ class Raytracing
     static bool RadianceRequested();
     static bool UsesRaytracedShadows();
     static bool NeedsRasterShadowMaps();
+    // Masked（アルファテスト）/ 半透明（透過率）のキャスターも DXR の影レイで評価するか。
+    // 有効なら、これらはシャドウマップ / VSM の補助マップに描かず、影レイが UV・テクスチャ・光学定数から評価する
+    // （ディファード描画のみ。フォワード描画ではこれまでどおり補助マップを使う）。
+    static bool UsesMaterialRayShadows();
+    // ディファードライティング用：マテリアル対応の影レイが読む表（メッシュ情報 / 頂点 / インデックス / テクスチャ）を
+    // ポストプロセスのルートシグネチャ（rootIndex）へバインドする。BeginGlassRead〜EndGlassRead の間で使う。
+    static void BindShadowMaterials(ID3D12GraphicsCommandList* commandList, UINT rootIndex);
     static bool UsesRaytracedAmbientOcclusion();
     static bool IsActive();
     static const char* GetStatus();

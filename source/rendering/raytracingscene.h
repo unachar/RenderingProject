@@ -21,6 +21,11 @@ struct RaytracingGeometry
     // オブジェクト空間のバウンディング球半径。負値は不明（16bit 量子化の誤差判定ができないため 32bit のまま）。
     float ObjectRadius = -1.0f;
     bool CastShadow = true;
+    // DXR 影でのマテリアルの扱い（MaterialShadowMode と同じ値）：0 なし / 1 不透明 / 2 アルファテスト / 3 透過率。
+    // 2 / 3 はマテリアル対応の影レイ（RayShadowMaterial.hlsli）が UV・テクスチャ・光学定数から評価する。
+    UINT ShadowMode = 1;
+    float ShadowCutoff = 0.5f;
+    bool TwoSidedShadow = false; // 透過率の影：裏向きの面も板として数える（両面マテリアル / 薄板）
     D3D12_RESOURCE_STATES VertexState = D3D12_RESOURCE_STATE_GENERIC_READ;
     D3D12_RESOURCE_STATES IndexState = D3D12_RESOURCE_STATE_GENERIC_READ;
     XMFLOAT4X4 World{};

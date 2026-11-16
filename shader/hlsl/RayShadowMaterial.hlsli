@@ -1,0 +1,240 @@
+#ifndef RAY_SHADOW_MATERIAL_INCLUDED
+#define RAY_SHADOW_MATERIAL_INCLUDED
+// ============================================================================
+// マテリアル対応の DXR 影レイ
+//  ・Masked（アルファテスト）と半透明 / ガラス（透過率）の影キャスターを、シャドウマップではなく影レイで評価する
+//  ・キャスターは TLAS のインスタンスマスク 0x08 + FORCE_NON_OPAQUE（Raytracing::BuildScene）。
+//    候補の三角形ごとに UV とベーステクスチャを読み、ラスターの ShadowMapPS / ShadowTransmissionPS と同じ式で評価する
+//  ・メッシュ情報 / 頂点 / インデックス / テクスチャはガラス表（space12〜14、インスタンス番号 = 表の番号）を使う
+// 使い方：RP_RAY_SHADOW_MATERIALS を定義し、表をルートシグネチャにバインドしたシェーダーだけが include する。
+//  ・RSM_SCENE：走査する TLAS（既定は LightingScene）
+//  ・RSM_INSTANCE_COUNT：表のインスタンス数（既定は SceneRayFlags.w）
+// ============================================================================
+// レイトレーシング版のシェーダー（SHADER_RAYTRACING）か、RSM_INSTANCE_COUNT を自分で定義した DXR のコンピュート
+// シェーダー（RaytracingCS）だけで有効。ラスター版のコンパイルでは何も宣言しない。
+#if defined(RP_RAY_SHADOW_MATERIALS) && (defined(SHADER_RAYTRACING) || defined(RSM_INSTANCE_COUNT))
+#include "PhysicalGlass.hlsli"
+
+#ifndef RSM_SCENE
+#define RSM_SCENE LightingScene
+#endif
+#ifndef RSM_INSTANCE_COUNT
+#define RSM_INSTANCE_COUNT ((uint)SceneRayFlags.w)
+#endif
+
+#define RAY_SHADOW_MASK_OPAQUE 0x01u
+#define RAY_SHADOW_MASK_MATERIAL 0x08u
+#define RAY_SHADOW_MODE_ALPHA_TEST 2u
+#define RAY_SHADOW_MODE_TRANSMITTANCE 3u
+#define RAY_SHADOW_EVALUATE_ALPHA_TEST 1u
+#define RAY_SHADOW_EVALUATE_TRANSMITTANCE 2u
+
+#if defined(GEOMETRY_GLASS_INCLUDED)
+// GeometryGlass.hlsli が同じ表を宣言済み（modelshaderPS）
+#define RSM_MESHES GlassMeshes
+#define RSM_VERTICES GlassVertices
+#define RSM_INDICES GlassIndices
+#define RSM_TEXTURES GlassTextures
+#else
+// C++ の GlassMesh（448 バイト）と同じ並び。末尾のプロシージャルテクスチャの引数（208 バイト）は使わない
+struct RayShadowMeshData
+{
+    float4x4 World, NormalToWorld;
+    uint4 Layout; // 頂点ストライド, インデックスのビット幅（0 = なし）, 頂点の開始, インデックスの開始
+    float4 BaseColor, Emission, Optical, Absorption, OpticalExtra;
+    uint4 Flags; // 媒質 ID, テクスチャ有無, 三角形数, アセットのマテリアル
+    uint4 NoiseBase[13];
+};
+StructuredBuffer<RayShadowMeshData> RayShadowMeshes : register(t0, space12);
+ByteAddressBuffer RayShadowVertices[16384] : register(t1, space12);
+ByteAddressBuffer RayShadowIndices[16384] : register(t0, space13);
+Texture2D<float4> RayShadowTextures[16384] : register(t0, space14);
+#define RSM_MESHES RayShadowMeshes
+#define RSM_VERTICES RayShadowVertices
+#define RSM_INDICES RayShadowIndices
+#define RSM_TEXTURES RayShadowTextures
+#endif
+
+uint RayShadowIndex(uint instance, uint index, uint4 layout)
+{
+    if (layout.y == 0)
+    {
+        return index;
+    }
+    uint address = layout.w + index * (layout.y == 16 ? 2 : 4);
+    uint word = RSM_INDICES[NonUniformResourceIndex(instance)].Load(address & ~3u);
+    return layout.y == 16 ? ((word >> ((address & 2u) * 8u)) & 65535u) : word;
+}
+
+// ベーステクスチャ（RGBA）。影はシャドウマップ相当の解像度で足りるので、1024 texel 程度の mip を点サンプルする
+// （サンプラーを使わないので、どのルートシグネチャでも同じコードで動く）
+float4 RayShadowLoadTexture(uint instance, float2 uv)
+{
+    uint width, height, levels;
+    RSM_TEXTURES[NonUniformResourceIndex(instance)].GetDimensions(0, width, height, levels);
+    if (width == 0 || height == 0)
+    {
+        return 1.0f;
+    }
+    const float lod = max(ceil(log2(max((float)max(width, height), 1.0f) / 1024.0f)), 0.0f);
+    const uint mip = min((uint)lod, max(levels, 1u) - 1u);
+    const uint2 size = max(uint2(width, height) >> mip, uint2(1, 1));
+    const float2 wrapped = uv - floor(uv);
+    const uint2 texel = min((uint2)(wrapped * float2(size)), size - 1u);
+    return RSM_TEXTURES[NonUniformResourceIndex(instance)].Load(int3(texel, mip));
+}
+
+// 候補の三角形を評価する。true = 完全に遮る（コミットする）、false = 通す（transmittance に透過率を掛ける）
+// direction：影レイの方向（受光面 → ライト）
+bool RayShadowEvaluateCandidate(uint instance, uint primitive, float2 bary, float3 direction, uint modes,
+                                inout float3 transmittance)
+{
+    if (instance >= RSM_INSTANCE_COUNT)
+    {
+        return false;
+    }
+    const float4 extra = RSM_MESHES[instance].OpticalExtra;
+    const uint packed = (uint)round(max(extra.w, 0.0f));
+    const uint mode = packed & 3u;
+    const bool twoSided = (packed & 4u) != 0u;
+    if (mode == RAY_SHADOW_MODE_ALPHA_TEST)
+    {
+        if ((modes & RAY_SHADOW_EVALUATE_ALPHA_TEST) == 0u)
+        {
+            return false;
+        }
+    }
+    else if (mode == RAY_SHADOW_MODE_TRANSMITTANCE)
+    {
+        if ((modes & RAY_SHADOW_EVALUATE_TRANSMITTANCE) == 0u)
+        {
+            return false;
+        }
+    }
+    else
+    {
+        // 想定外（マスク 0x08 は 2 / 3 だけに付く）：アルファテストを評価するレイでは不透明として扱う
+        return (modes & RAY_SHADOW_EVALUATE_ALPHA_TEST) != 0u;
+    }
+
+    const uint4 layout = RSM_MESHES[instance].Layout;
+    const uint4 flags = RSM_MESHES[instance].Flags;
+    if (primitive >= flags.z || layout.x < 12)
+    {
+        return false;
+    }
+    const float3 weights = float3(1.0f - bary.x - bary.y, bary.x, bary.y);
+    float2 uv = 0.0f;
+    float3 objectNormal = 0.0f;
+    [unroll] for (uint corner = 0; corner < 3; ++corner)
+    {
+        const uint index = RayShadowIndex(instance, primitive * 3 + corner, layout);
+        const uint offset = layout.z + index * layout.x;
+        if (layout.x >= 24)
+        {
+            objectNormal += asfloat(RSM_VERTICES[NonUniformResourceIndex(instance)].Load3(offset + 12)) * weights[corner];
+        }
+        if (layout.x >= 32)
+        {
+            uv += asfloat(RSM_VERTICES[NonUniformResourceIndex(instance)].Load2(offset + 24)) * weights[corner];
+        }
+    }
+
+    // 不透明度 = ベースカラーのアルファ（マテリアルの Alpha 込み）× テクスチャのアルファ（ShadowMapPS と同じ）
+    float4 color = RSM_MESHES[instance].BaseColor;
+    if (flags.y != 0u)
+    {
+        color *= RayShadowLoadTexture(instance, uv);
+    }
+    const float opacity = saturate(color.a);
+    if (mode == RAY_SHADOW_MODE_ALPHA_TEST)
+    {
+        return opacity >= max(extra.z, 1.0f / 255.0f);
+    }
+
+    // ---- 透過率（ShadowTransmissionPS と同じ式：入射面 1 枚で、出口の界面も含めた板として扱う）
+    if (opacity < 1.0f / 255.0f)
+    {
+        return false;
+    }
+    float cosIncident = 1.0f;
+    if (dot(objectNormal, objectNormal) > 1e-12f)
+    {
+        const float3 worldNormal = mul(float4(objectNormal, 0.0f), RSM_MESHES[instance].NormalToWorld).xyz;
+        const float lengthSquared = dot(worldNormal, worldNormal);
+        if (lengthSquared > 1e-12f)
+        {
+            cosIncident = dot(worldNormal * rsqrt(lengthSquared), direction);
+            // 閉じた物体はライト側を向く面だけを数える（裏面まで掛けると二重に減衰する）。両面 / 薄板は両方
+            if (!twoSided && cosIncident < 0.0f)
+            {
+                return false;
+            }
+        }
+    }
+    cosIncident = max(abs(cosIncident), 0.0001f);
+    const float4 optical = RSM_MESHES[instance].Optical;      // IOR, Transmission, Roughness, Metallic
+    const float4 absorption = RSM_MESHES[instance].Absorption; // 吸収係数 RGB, 厚み
+    const float eta = max(optical.x, 1.0f);
+    const float cosTransmitted = sqrt(max(0.0f, 1.0f - (1.0f - cosIncident * cosIncident) / (eta * eta)));
+    const float fresnel = GlassFresnel(cosIncident, 1.0f, eta);
+    const float pathLength = max(absorption.w, 0.0f) / max(cosTransmitted, 0.0001f);
+    const float3 tintDepth = -log(clamp(color.rgb, 1e-4f, 1.0f)) / max(cosTransmitted, 0.0001f);
+    const float3 absorptionDepth = max(absorption.xyz, 0.0f) * pathLength;
+    const float3 beer = exp(-min(tintDepth + absorptionDepth, 80.0f));
+    float3 reflected, slab;
+    GlassSlabWeights(fresnel, beer, reflected, slab);
+    const float3 transmission = saturate(optical.y) * (1.0f - saturate(optical.w)) * slab;
+    transmittance *= saturate(lerp(1.0f, transmission, opacity));
+    return false;
+}
+
+// マテリアル対応の影レイ。戻り値は RGB の透過率（0 = 遮蔽）。hitDistance は遮蔽したヒットの距離（無ければ 65504）
+//  mask：0x01（不透明）| 0x08（マテリアル）など。modes：RAY_SHADOW_EVALUATE_*
+//  closest：true なら最も近い遮蔽を求める（デノイザーのヒット距離用）。false なら最初の遮蔽で打ち切る
+float3 RayShadowTraceMaterial(RayDesc ray, uint mask, uint modes, bool closest, out float hitDistance)
+{
+    hitDistance = 65504.0f;
+    float3 transmittance = 1.0f;
+    RayQuery<RAY_FLAG_NONE> query;
+    query.TraceRayInline(RSM_SCENE, closest ? RAY_FLAG_NONE : RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, mask, ray);
+    while (query.Proceed())
+    {
+        if (query.CandidateType() != CANDIDATE_NON_OPAQUE_TRIANGLE)
+        {
+            continue;
+        }
+        if (RayShadowEvaluateCandidate(query.CandidateInstanceID(), query.CandidatePrimitiveIndex(),
+                                       query.CandidateTriangleBarycentrics(), ray.Direction, modes, transmittance))
+        {
+            query.CommitNonOpaqueTriangleHit();
+        }
+        else if (!closest && max(transmittance.x, max(transmittance.y, transmittance.z)) < 1.0f / 1024.0f)
+        {
+            // 半透明が重なってほぼ真っ黒：これ以上の走査は結果を変えない
+            transmittance = 0.0f;
+            query.Abort();
+        }
+    }
+    if (query.CommittedStatus() != COMMITTED_NOTHING)
+    {
+        hitDistance = query.CommittedRayT();
+        return 0.0f;
+    }
+    return transmittance;
+}
+
+#if defined(SHADER_RAYTRACING)
+// SceneRayShadow.hlsli の宣言の定義（ライティングシェーダー用：LightingScene、マスク 0x01 | 0x08）
+float3 RayShadowTraceColor(RayDesc ray, uint modes)
+{
+    float hitDistance;
+    // 透過率だけを求めるとき（太陽の色付き透過率）は、マテリアルのキャスターだけを走査する
+    const uint mask = modes == RAY_SHADOW_EVALUATE_TRANSMITTANCE ? RAY_SHADOW_MASK_MATERIAL
+                                                                 : (RAY_SHADOW_MASK_OPAQUE | RAY_SHADOW_MASK_MATERIAL);
+    return RayShadowTraceMaterial(ray, mask, modes, false, hitDistance);
+}
+#endif
+
+#endif // RP_RAY_SHADOW_MATERIALS
+#endif

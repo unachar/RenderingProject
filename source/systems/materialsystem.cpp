@@ -61,8 +61,11 @@ MaterialShadowMode MaterialSystem::ResolveShadowMode(const MaterialComponent& ma
 bool MaterialSystem::CastsShadowInPass(const MaterialComponent& material, bool transmission, bool rayGeometry)
 {
     const auto mode = ResolveShadowMode(material);
+    // TLAS に入る形状（rayGeometry）：DXR の影では不透明キャスターは影レイが扱う。
+    // マテリアル対応の影レイが有効なら、アルファテスト / 透過率のキャスターも影レイが扱うのでラスターには描かない。
     return CastsShadow(material) && (mode == MaterialShadowMode::Transmittance) == transmission &&
-           (!rayGeometry || !Raytracing::UsesRaytracedShadows() || mode != MaterialShadowMode::Opaque);
+           (!rayGeometry || !Raytracing::UsesRaytracedShadows() ||
+            (mode != MaterialShadowMode::Opaque && !Raytracing::UsesMaterialRayShadows()));
 }
 
 bool MaterialSystem::IsReceivingPostProcess(EntityID entity)

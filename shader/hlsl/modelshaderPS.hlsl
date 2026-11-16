@@ -2,6 +2,8 @@
 #define SHADER_FORWARD_LIGHTING
 #define SHADER_MATERIAL_OPTICS_PREVIEW
 #define POM_PIXEL_DEPTH_OUTPUT
+// DXR の影レイで Masked / 半透明のキャスターをマテリアルどおりに評価する（表はルート引数 36 のガラス表）
+#define RP_RAY_SHADOW_MATERIALS 1
 #include "common.hlsl"
 
 Texture2D g_Texture : register(t0);
@@ -285,6 +287,7 @@ float3 ComputeRefraction(SurfaceData surface, float3 position, float3 normal, fl
 }
 
 #include "GeometryGlass.hlsli"
+#include "RayShadowMaterial.hlsli"
 #include "MaterialOpticsPreview.hlsli"
 #include "NormalMapDecode.hlsli"
 #include "LiveToonMaterial.hlsli"

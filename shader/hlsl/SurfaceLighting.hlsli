@@ -1051,17 +1051,19 @@ void AccumulateSurfaceLight(int cbIndex, float4 lightDirection, float4 lightPosi
         const bool useInlineShadow = SceneRayFlags.x > 0.5f && SceneRayFlags.z > 0.5f;
         if (!decalLight && useInlineShadow && !useRayShadow)
         {
+            // マテリアル対応の影レイ（RP_RAY_SHADOW_MATERIALS）では、半透明キャスターの色付き透過率まで返る
             if (directionalShadow && IsLiveToonClass(g_LiveToonClass))
             {
-                shadowVisibility = TraceSceneDirectionalShadow(worldPos + g_PomShadowOffset, normal, singleDir);
+                shadowVisibility = TraceSceneDirectionalShadowColor(worldPos + g_PomShadowOffset, normal, singleDir);
             }
             else
             {
-                shadowVisibility = SceneShadowForLightCommon(i, worldPos + g_PomShadowOffset, normal, singleDir);
+                shadowVisibility = SceneShadowForLightColorCommon(i, worldPos + g_PomShadowOffset, normal, singleDir);
             }
         }
 #endif
-        // DXR の補助マップにはアルファテストと透過率を持つキャスターが入る。
+        // DXR の補助マップ：マテリアル対応の影レイが無効なときはアルファテスト / 透過率のキャスター、
+        // 有効なときは TLAS に入らない 3D スプライトだけが入る（無ければ 1 が返る）。
         if (!decalLight)
         {
             shadowVisibility *= SampleRasterSurfaceShadow(i, worldPos + g_PomShadowOffset,
@@ -1088,6 +1090,10 @@ void AccumulateSurfaceLight(int cbIndex, float4 lightDirection, float4 lightPosi
             RaytracedVisibility.GetDimensions(rayWidth, rayHeight);
             shadowVisibility *=
                 RaytracedVisibility.SampleLevel(TextureSampler, pixelPosition / float2(rayWidth, rayHeight), 0).r;
+#if defined(SHADER_RAYTRACING) && !defined(MEGALIGHTS_FORWARD)
+            // デノイズ済みの可視性は不透明 + アルファテストのキャスター。半透明 / ガラスの色付き透過率はここで掛ける
+            shadowVisibility *= TraceSceneSunTransmittance(worldPos + g_PomShadowOffset, normal, singleDir);
+#endif
         }
         bool useLegacyDistanceShadow = !useRayShadow && !decalLight && directionalShadow;
 #ifdef SHADER_RAYTRACING
@@ -1115,8 +1121,8 @@ void AccumulateSurfaceLight(int cbIndex, float4 lightDirection, float4 lightPosi
         // 最適化：点 / スポット光で N・L < -0.6 なら、ラップ照明（最大 0.55）を含めても寄与が 0 なので
         // 影レイを省く（矩形 / カプセル / ボリュームは中心方向と寄与が一致しないので対象外）
         shadowVisibility = lightPositionType.w < 2.5f && dot(normal, singleDir) < -0.6f
-                               ? 0.0f
-                               : TraceSceneLocalShadow(worldPos + g_PomShadowOffset, normal, singleDir,
+                               ? float3(0.0f, 0.0f, 0.0f)
+                               : TraceSceneLocalShadowColor(worldPos + g_PomShadowOffset, normal, singleDir,
                                                        lightPositionType.xyz, iesProfile.z);
     }
 #endif

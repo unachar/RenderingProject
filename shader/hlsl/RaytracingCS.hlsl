@@ -30,6 +30,13 @@ cbuffer RaytracingConstants : register(b0)
 #include "../../source/rendering/stablesampling.h"
 #include "Stbn.hlsli"
 
+// マテリアル対応の影レイ（Masked はアルファテストで遮る。半透明は通し、色付き透過率はライティングで掛ける）。
+// 表はルート引数 12（space12〜14）。Stability.w = 表のインスタンス数（0 = 無効）
+#define RP_RAY_SHADOW_MATERIALS 1
+#define RSM_SCENE Scene
+#define RSM_INSTANCE_COUNT ((uint)Stability.w)
+#include "RayShadowMaterial.hlsli"
+
 float Random(uint value)
 {
     value ^= value >> 16;
@@ -56,8 +63,17 @@ float TraceHitDistance(float3 origin, float3 direction, float distance, bool clo
     ray.Direction = direction;
     ray.TMin = Distances.z * 0.25f;
     ray.TMax = distance;
-    RayQuery<RAY_FLAG_FORCE_OPAQUE> query;
     CountTelemetryRay(telemetryChannel);
+    // 太陽の影（マスク 0x01）：マテリアル対応が有効なら Masked のキャスター（0x08）も走査し、アルファテストで遮る。
+    // 半透明（透過率）のキャスターはここでは通す（デノイズする可視性は 0 / 1 のまま。色はライティングで掛ける）
+    [branch] if ((visibilityMask & 0x01u) != 0u && Stability.w > 0.5f)
+    {
+        float hitDistance;
+        RayShadowTraceMaterial(ray, RAY_SHADOW_MASK_OPAQUE | RAY_SHADOW_MASK_MATERIAL, RAY_SHADOW_EVALUATE_ALPHA_TEST,
+                               closest, hitDistance);
+        return hitDistance;
+    }
+    RayQuery<RAY_FLAG_FORCE_OPAQUE> query;
     query.TraceRayInline(Scene, closest ? RAY_FLAG_NONE : RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH,
                          visibilityMask & 0x03u, ray);
     while (query.Proceed())

@@ -198,6 +198,17 @@ void ImGuiManager::Uninit()
     ImGui::DestroyContext();
 }
 
+void ImGuiManager::PrepareForExit()
+{
+    if (m_ProjectSettingsLoaded && !RenderingValidation::IsEnabled())
+    {
+        EditorPreferences::SaveIfChanged();
+    }
+    MaterialGraphEditor::FlushRecoveryForExit();
+    EditorWorkspaceManager::Get().Shutdown(); // 最後のタブ / ドックの状態を保存する（資源の解放は軽い）
+    PollPendingSceneSave(true);               // バックグラウンドで書いているシーンは最後まで書く
+}
+
 void ImGuiManager::Update()
 {
     if (IsFeatureSmokeTestEnabled())

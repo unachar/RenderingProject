@@ -145,6 +145,10 @@ namespace MaterialGraphBake
             float peak = 0.0f;
             for (int y = nextRow.fetch_add(1); y < resolution; y = nextRow.fetch_add(1))
             {
+                if (MaterialGraphGpu::IsCancelled())
+                {
+                    break; // アプリ終了中：残りの行は評価しない（終了処理を待たせない）
+                }
                 for (int x = 0; x < resolution; ++x)
                 {
                     Context context;
@@ -247,6 +251,11 @@ namespace MaterialGraphBake
         {
             thread.join();
         }
+        if (MaterialGraphGpu::IsCancelled())
+        {
+            error = "アプリの終了により評価を中止しました";
+            return false;
+        }
         // Emissive は最大値で正規化して保存（強度はマテリアルの EmissiveIntensity に入れる）
         // ライブ更新はベイク時の最大値（マテリアルの強度）に合わせ、明るさがフレームごとに揺れないようにする
         if (request.Mask & Bit(MaterialTextureSlot::Emissive))
@@ -328,6 +337,11 @@ namespace MaterialGraphBake
                     }
                 }
                 result.Gpu = true;
+            }
+            else if (MaterialGraphGpu::IsCancelled())
+            {
+                result.Error = "アプリの終了によりベイクを中止しました";
+                return result;
             }
             else
             {
@@ -647,6 +661,11 @@ namespace MaterialGraphBake
                 gpuDone = true;
             }
         }
+        if (!gpuDone && MaterialGraphGpu::IsCancelled())
+        {
+            result.Error = "アプリの終了により変換を中止しました";
+            return result;
+        }
         if (!gpuDone && request.Graph.UsesCustomHlsl(request.Node))
         {
             result.Error = request.GpuError.empty() ? "GPU evaluation failed for CustomHLSL." : request.GpuError;
@@ -668,6 +687,10 @@ namespace MaterialGraphBake
             Evaluator evaluator(request.Graph, topology, sampler);
             for (int y = nextRow.fetch_add(1); y < resolution; y = nextRow.fetch_add(1))
             {
+                if (MaterialGraphGpu::IsCancelled())
+                {
+                    break; // アプリ終了中：残りの行は評価しない（終了処理を待たせない）
+                }
                 for (int x = 0; x < resolution; ++x)
                 {
                     Context context;
@@ -706,6 +729,11 @@ namespace MaterialGraphBake
         for (auto& thread : pool)
         {
             thread.join();
+        }
+        if (MaterialGraphGpu::IsCancelled() && !gpuDone)
+        {
+            result.Error = "アプリの終了により変換を中止しました"; // 途中までの画像は書き出さない
+            return result;
         }
         // Convert To Solid：元画像を継ぎ目なしにする（ストキャスティック / トライプラナーは画像を折り返して読むため、
         // 端の不連続がそのまま縞になる）。半周期ずらした 4 枚を、端で 0 になる重みで混ぜる（分散を保つ混ぜ方）

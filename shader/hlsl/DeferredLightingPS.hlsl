@@ -1,7 +1,10 @@
 Texture2D<float4> MaterialEmissionAO : register(t33);
 #define SHADER_POSTPROCESS
 #define SHADER_3D
+// DXR の影レイで Masked / 半透明のキャスターをマテリアルどおりに評価する（表はポストプロセスのルート引数 39）
+#define RP_RAY_SHADOW_MATERIALS 1
 #include "common.hlsl"
+#include "RayShadowMaterial.hlsli"
 // 大気 LUT の物理的な空（ルート引数 26、t40/t41、クランプサンプラー s4 にバインド）。
 #define SKY_LUT 1
 #define SKY_LUT_SCATTER_REGISTER t40

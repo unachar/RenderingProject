@@ -144,9 +144,28 @@ namespace
             geometry.BaseColor.w *= material.Alpha;
             geometry.Roughness = material.Roughness;
             geometry.Metallic = material.Metallic;
-            geometry.CastShadow = MaterialSystem::CastsShadow(material) &&
-                (!Raytracing::UsesRaytracedShadows() ||
-                 MaterialSystem::ResolveShadowMode(material) == MaterialShadowMode::Opaque);
+            const bool castsShadow = MaterialSystem::CastsShadow(material);
+            const MaterialShadowMode resolvedShadowMode = MaterialSystem::ResolveShadowMode(material);
+            geometry.CastShadow = castsShadow &&
+                (!Raytracing::UsesRaytracedShadows() || resolvedShadowMode == MaterialShadowMode::Opaque);
+            geometry.ShadowMode = castsShadow ? static_cast<UINT>(resolvedShadowMode) : 0u;
+            geometry.ShadowCutoff = material.ShadowCutoff;
+            {
+                // ラスターの透過率シャドウ（ShadowTransmissionPS）と同じ両面判定：カリングなし、または薄板
+                bool twoSided = material.AssetCull == MaterialCull::None;
+                if (ComponentManager::HasComponent<SpriteComponent>(entity))
+                {
+                    twoSided |= ComponentManager::GetComponentUnchecked<SpriteComponent>(entity).Is3D;
+                }
+                if (ComponentManager::HasComponent<MeshComponent>(entity))
+                {
+                    const auto& meshComponent = ComponentManager::GetComponentUnchecked<MeshComponent>(entity);
+                    const auto& extents = meshComponent.LocalBoundsExtents;
+                    twoSided |= meshComponent.HasLocalBounds &&
+                                (std::min)(extents.x, (std::min)(extents.y, extents.z)) < 0.000001f;
+                }
+                geometry.TwoSidedShadow = twoSided;
+            }
             if (material.UseTexture)
             {
                 geometry.TextureIndex = material.TextureID;

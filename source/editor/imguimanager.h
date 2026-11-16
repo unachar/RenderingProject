@@ -1,4 +1,4 @@
-﻿#pragma once
+#pragma once
 #include "pch.h"
 #include "ecs.h"
 #include "materialasset.h"
@@ -444,6 +444,9 @@ class ImGuiManager
                      DXGI_FORMAT rtvFormat, ID3D12DescriptorHeap* cbvHeap, D3D12_CPU_DESCRIPTOR_HANDLE cpuHandle,
                      D3D12_GPU_DESCRIPTOR_HANDLE gpuHandle);
     static void Uninit();
+    // 高速終了用：終了時に失いたくない状態（環境設定・ワークスペース・グラフの復旧・保存中のシーン）だけを書き出す。
+    // ImGui やエディターの資源は解放しない（直後にプロセスを終了するため）
+    static void PrepareForExit();
     static void Update();
     static void Draw(ID3D12GraphicsCommandList* commandList);
     static bool HandleWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);

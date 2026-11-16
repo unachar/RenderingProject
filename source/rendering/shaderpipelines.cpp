@@ -302,7 +302,14 @@ bool ShaderPipelines::CreatePostProcessPipeline()
     // 38：MegaLights M7 のライトのテクスチャ（エンジンのテクスチャ SRV 512 個、t0 space5）
     CD3DX12_DESCRIPTOR_RANGE megaLightTextures;
     megaLightTextures.Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 512, 0, 5);
-    CD3DX12_ROOT_PARAMETER params[39];
+    // 39：マテリアル対応の DXR 影レイが読む表（ガラス表と同じ：t0 space12 メッシュ情報 / t1〜 space12 頂点 /
+    //     space13 インデックス / space14 ベーステクスチャ）。DeferredLightingPS（RP_RAY_SHADOW_MATERIALS）が使う
+    CD3DX12_DESCRIPTOR_RANGE shadowMaterialRanges[4];
+    shadowMaterialRanges[0].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 12);
+    shadowMaterialRanges[1].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, g_kGLASS_MAX_MESHES, 1, 12);
+    shadowMaterialRanges[2].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, g_kGLASS_MAX_MESHES, 0, 13);
+    shadowMaterialRanges[3].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, g_kGLASS_MAX_MESHES, 0, 14);
+    CD3DX12_ROOT_PARAMETER params[40];
     params[0].InitAsDescriptorTable(1, &ranges[0], D3D12_SHADER_VISIBILITY_PIXEL);
     params[1].InitAsConstantBufferView(0, 0, D3D12_SHADER_VISIBILITY_PIXEL);
     params[2].InitAsConstantBufferView(1, 0, D3D12_SHADER_VISIBILITY_PIXEL);
@@ -348,6 +355,8 @@ bool ShaderPipelines::CreatePostProcessPipeline()
     //   M4: 可視ライトハッシュ（デバッグ表示用）
     params[37].InitAsShaderResourceView(50, 0, D3D12_SHADER_VISIBILITY_PIXEL);
     params[38].InitAsDescriptorTable(1, &megaLightTextures, D3D12_SHADER_VISIBILITY_PIXEL);
+    params[39].InitAsDescriptorTable(_countof(shadowMaterialRanges), shadowMaterialRanges,
+                                     D3D12_SHADER_VISIBILITY_PIXEL);
     CD3DX12_STATIC_SAMPLER_DESC samplers[4]{};
     samplers[0] = CD3DX12_STATIC_SAMPLER_DESC(0, D3D12_FILTER_MIN_MAG_MIP_LINEAR);
 

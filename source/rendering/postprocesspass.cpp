@@ -157,6 +157,7 @@ void PostProcessPass::ApplyPostProcess(const PostProcessComponent& config)
                                                       m_GBufferSrvHandles[static_cast<UINT>(GBufferType::EMISSION_AO)]);
         TransmittanceShadows::BindLighting(m_CommandList.Get(), 24, 25);
         Raytracing::BindLighting(m_CommandList.Get(), 17, 18);
+        Raytracing::BindShadowMaterials(m_CommandList.Get(), 39);
         m_CommandList->SetGraphicsRootDescriptorTable(19, Raytracing::GetReflectionSrv());
         CloudRenderer::BindLighting(m_CommandList.Get(), m_FrameIndex);
         m_CommandList->SetGraphicsRootDescriptorTable(26, AtmosphereLut::GetGraphicsSrv());
@@ -354,6 +355,13 @@ void PostProcessPass::ApplyPostProcess(const PostProcessComponent& config)
         m_CommandList->ClearRenderTargetView(GetRenderTargetRtvHandle(RenderTargetType::Scene), m_kSceneClearColor, 0,
                                              nullptr);
 
+        // マテリアル対応の DXR 影レイ（アルファテスト / 透過率）は、ライティング中に頂点・インデックス・テクスチャを読む。
+        // RayReflections などが同じバッファを遷移させるので、読み取り状態はこのライティングの間だけにする。
+        const bool shadowMaterialRead = Raytracing::UsesMaterialRayShadows();
+        if (shadowMaterialRead)
+        {
+            Raytracing::BeginGlassRead(m_CommandList.Get());
+        }
         // MegaLights M3：ML6 の結果をデモジュレートして書き出し（カラーは書かない）→ デノイズ。
         // ディファードライティングはデノイズ済みの照明に材質の反射率を掛け戻して使う
         if (MegaLights::WantsShadePass())
@@ -385,6 +393,10 @@ void PostProcessPass::ApplyPostProcess(const PostProcessComponent& config)
             DrawFullscreenPass(deferredLightingPso, GetRenderTargetRtvHandle(RenderTargetType::Scene),
                                m_GBufferSrvHandles[static_cast<UINT>(GBufferType::BASE_COLOR)], 1.0f, 1.0f, 1.35f,
                                m_GBufferSrvHandles[atmosphereIndex]);
+        }
+        if (shadowMaterialRead)
+        {
+            Raytracing::EndGlassRead(m_CommandList.Get());
         }
 
         CloudRenderer::Render(m_CommandList.Get(), m_FrameIndex, m_SceneWidth, m_SceneHeight,

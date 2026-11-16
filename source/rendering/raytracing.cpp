@@ -28,6 +28,7 @@
 #include "raytelemetry.h"
 #include "renderquality.h"
 #include "transmittanceshadows.h"
+#include "renderconfiguration.h"
 #include <map>
 #include <tuple>
 #include <unordered_set>
@@ -187,6 +188,7 @@ namespace
         ComPtr<ID3D12Resource> GlassMetadata;
         vector<GlassDescriptorRecord> GlassDescriptors;
         bool GlassReady = false;
+        bool HasTransmittanceShadowCasters = false; // このフレームの TLAS に透過率の影キャスターがある
         bool GlassReading = false;
         vector<D3D12_RESOURCE_BARRIER> GlassRestore;
         unordered_set<ID3D12Resource*> GlassSkinnedVertices;
@@ -220,6 +222,8 @@ namespace
         XMFLOAT4 Flags{};
         XMFLOAT4 Parameters{};
         array<XMUINT4, 160> Lights{};
+        // x = マテリアル対応の影レイが有効（表が準備済み）, y = 透過率のキャスターがある, zw = 予約
+        XMFLOAT4 MaterialFlags{};
     };
 
     constexpr UINT kLightingStride = (sizeof(LightingConstants) + 255u) & ~255u;
@@ -972,7 +976,11 @@ XMFLOAT4 g_PreviousShadowDistances{};
         const UINT vertexCount = geometry.VertexView.SizeInBytes / geometry.VertexView.StrideInBytes;
         D3D12_RAYTRACING_GEOMETRY_DESC description{};
         description.Type = D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES;
-        description.Flags = D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE;
+        // OPAQUE のまま（通常のレイは不透明として高速に走査）。アルファテスト / 透過率の影キャスターは
+        // インスタンス側で FORCE_NON_OPAQUE にし、影レイの候補として評価する。同じ三角形の候補が
+        // 2 回報告されると透過率が二重に掛かるので、重複呼び出しを禁止する。
+        description.Flags = D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE |
+                            D3D12_RAYTRACING_GEOMETRY_FLAG_NO_DUPLICATE_ANYHIT_INVOCATION;
         description.Triangles.VertexBuffer.StartAddress = geometry.VertexView.BufferLocation;
         description.Triangles.VertexBuffer.StrideInBytes = geometry.VertexView.StrideInBytes;
         description.Triangles.VertexCount = vertexCount;
@@ -1153,7 +1161,9 @@ XMFLOAT4 g_PreviousShadowDistances{};
             m.Emission = g.EmissionRevision != 0 ? g.BakedEmission : g.Emission;
             m.Optical = {g.IOR, g.Transmission, g.Roughness, g.Metallic};
             m.Absorption = {g.Absorption.x, g.Absorption.y, g.Absorption.z, g.Thickness};
-            m.OpticalExtra = {g.TransmissionRoughness, g.Fresnel, 0, 0};
+            // z = 影のアルファテストのしきい値、w = 影のモード（0〜3）+ 4（両面）。RayShadowMaterial.hlsli が読む
+            m.OpticalExtra = {g.TransmissionRoughness, g.Fresnel, g.ShadowCutoff,
+                              static_cast<float>((g.ShadowMode & 3u) + (g.TwoSidedShadow ? 4u : 0u))};
             m.Flags = {g.MediumID, static_cast<UINT>(g.Texture != nullptr),
                        g.Indices ? g.IndexCount / 3 : g.VertexView.SizeInBytes / g.VertexView.StrideInBytes / 3,
                        static_cast<UINT>(g.UsesAssetMaterial)};
@@ -1420,8 +1430,14 @@ XMFLOAT4 g_PreviousShadowDistances{};
                                  none_of(geometry.begin(), geometry.end(), [](const auto& entry) {
                                      return entry.Transmission > 0.001f;
                                  });
-        const auto geometryKey = [useClusters](const RaytracingGeometry& entry) {
-            const bool clustered = useClusters && entry.ClusterSource &&
+        const bool materialShadows = Raytracing::UsesMaterialRayShadows();
+        // マテリアル対応の影キャスターか（アルファテスト / 透過率）。影レイが三角形番号から UV を読むので、
+        // 三角形の並びが元のインデックスバッファと一致する通常の BLAS を使う（クラスター BLAS にしない）。
+        const auto materialShadowCaster = [materialShadows](const RaytracingGeometry& entry) {
+            return materialShadows && (entry.ShadowMode == 2u || entry.ShadowMode == 3u);
+        };
+        const auto geometryKey = [useClusters, materialShadowCaster](const RaytracingGeometry& entry) {
+            const bool clustered = useClusters && entry.ClusterSource && !materialShadowCaster(entry) &&
                                    (entry.ClusterSource->VirtualGeometryRootFallback || entry.IndexCount >= 3072) &&
                                    entry.ClusterSource->CpuIndices.size() == entry.IndexCount;
             return GeometryKey(entry.VertexView.BufferLocation, entry.IndexView.BufferLocation,
@@ -1429,6 +1445,7 @@ XMFLOAT4 g_PreviousShadowDistances{};
                                static_cast<UINT>(entry.IndexView.Format), clustered);
         };
         frame.GlassReady = false;
+        frame.HasTransmittanceShadowCasters = false;
         frame.SceneGeometry.clear();
         vector<D3D12_RAYTRACING_INSTANCE_DESC> instances;
         instances.reserve((min)(geometry.size(), static_cast<size_t>(kMaximumInstances)));
@@ -1510,6 +1527,10 @@ XMFLOAT4 g_PreviousShadowDistances{};
             instance.InstanceID = static_cast<UINT>(instances.size());
             // ビット0は影の可視性。ビット1は AO と反射用に残す。
             // ガラスは専用の可視性ビットを使い、既存の AO/GI 判定は不透明物体としての意味を維持する。
+            // ビット3はマテリアル対応の影キャスター（アルファテスト / 透過率）。影レイ（RayShadowMaterial.hlsli）だけが
+            // 0x08 を含めて走査し、候補ごとにマテリアルを評価する。他のレイ（反射 / GI / AO / フォグ）は 0x08 を
+            // 見ないか RAY_FLAG_FORCE_OPAQUE で走査するので、これまでと同じ結果になる。
+            const bool shadowMaterial = materialShadowCaster(entry);
             if (entry.Transmission > 0.001f)
             {
                 instance.InstanceMask = 4;
@@ -1523,6 +1544,12 @@ XMFLOAT4 g_PreviousShadowDistances{};
                 instance.InstanceMask = 2;
             }
             instance.Flags = D3D12_RAYTRACING_INSTANCE_FLAG_TRIANGLE_CULL_DISABLE;
+            if (shadowMaterial)
+            {
+                instance.InstanceMask |= 8;
+                instance.Flags |= D3D12_RAYTRACING_INSTANCE_FLAG_FORCE_NON_OPAQUE;
+                frame.HasTransmittanceShadowCasters |= entry.ShadowMode == 3u;
+            }
             instance.AccelerationStructure = bottom.Result->GetGPUVirtualAddress();
             instances.push_back(instance);
             frame.SceneGeometry.push_back(entry);
@@ -1770,7 +1797,13 @@ bool Raytracing::Initialize(ID3D12Device* device, ID3D12DescriptorHeap* heap, UI
         WriteGraphicsLog("STBN: GPU upload failed\n");
         return false;
     }
-    CD3DX12_ROOT_PARAMETER parameters[12];
+    // 12：マテリアル対応の影レイが読む表（GraphicsDevice のガラス表と同じ並び：space12〜14）
+    CD3DX12_DESCRIPTOR_RANGE shadowMaterialRanges[4];
+    shadowMaterialRanges[0].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 12);
+    shadowMaterialRanges[1].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, RendererState::g_kGLASS_MAX_MESHES, 1, 12);
+    shadowMaterialRanges[2].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, RendererState::g_kGLASS_MAX_MESHES, 0, 13);
+    shadowMaterialRanges[3].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, RendererState::g_kGLASS_MAX_MESHES, 0, 14);
+    CD3DX12_ROOT_PARAMETER parameters[13];
     parameters[0].InitAsShaderResourceView(0);
     for (UINT index = 0; index < 3; ++index)
     {
@@ -1783,6 +1816,7 @@ bool Raytracing::Initialize(ID3D12Device* device, ID3D12DescriptorHeap* heap, UI
     }
     parameters[10].InitAsUnorderedAccessView(0, 9);
     parameters[11].InitAsShaderResourceView(0, 16);
+    parameters[12].InitAsDescriptorTable(_countof(shadowMaterialRanges), shadowMaterialRanges);
     const CD3DX12_ROOT_SIGNATURE_DESC rootDescription(_countof(parameters), parameters);
     ComPtr<ID3DBlob> serialized;
     ComPtr<ID3DBlob> errors;
@@ -1990,6 +2024,14 @@ void Raytracing::Execute(ID3D12GraphicsCommandList* commandList, ID3D12Resource*
                                clamp(g_Settings.SunAngularRadius, 0.0f, 0.05f),
                                -static_cast<float>(clamp(g_Settings.Samples, 1, 8))};
         lighting.Lights = g_LightShadowFlags;
+        {
+            const auto& current = g_Frames[g_FrameIndex];
+            const bool materialShadows =
+                rayShadows && sceneReady && current.GlassReady && Raytracing::UsesMaterialRayShadows();
+            lighting.MaterialFlags = {materialShadows ? 1.0f : 0.0f,
+                                      materialShadows && current.HasTransmittanceShadowCasters ? 1.0f : 0.0f, 0.0f,
+                                      0.0f};
+        }
         void* mapped = nullptr;
         D3D12_RANGE noRead{0, 0};
         if (SUCCEEDED(g_LightingConstants->Map(0, &noRead, &mapped)))
@@ -2037,7 +2079,10 @@ void Raytracing::Execute(ID3D12GraphicsCommandList* commandList, ID3D12Resource*
     Constants constants{};
     XMStoreFloat4x4(&constants.InvViewProjection, XMMatrixTranspose(XMMatrixInverse(nullptr, view * projection)));
     constants.SunDirection = g_SunDirection;
-    constants.Stability = {g_Settings.StableSampling ? 1.f : 0.f, 0, 0, 0};
+    // w = マテリアル対応の影レイが読める表のインスタンス数（0 = 無効：従来どおり不透明だけを判定）
+    const bool materialShadows = UsesRaytracedShadows() && UsesMaterialRayShadows() && frame.GlassReady;
+    constants.Stability = {g_Settings.StableSampling ? 1.f : 0.f, 0, 0,
+                           materialShadows ? static_cast<float>(frame.SceneGeometry.size()) : 0.0f};
     constants.ExtentSamples = {frame.Width, frame.Height, static_cast<UINT>(clamp(g_Settings.Samples, 1, 8)),
                                static_cast<UINT>(g_Serial)};
     constants.Distances = {clamp(g_Settings.ShadowDistance, 1.0f, 2000.0f),
@@ -2143,6 +2188,8 @@ void Raytracing::Execute(ID3D12GraphicsCommandList* commandList, ID3D12Resource*
         commandList->SetComputeRootUnorderedAccessView(10, RayTelemetry::Data().Address());
     }
     Stbn::Bind(commandList, 11);
+    // 表は常にバインドする（無効時もシェーダーは読まないが、ルート引数を未設定のままにしない）
+    commandList->SetComputeRootDescriptorTable(12, Gpu(GlassTableIndex(g_FrameIndex)));
     commandList->SetComputeRootShaderResourceView(0, frame.TopLevel->GetGPUVirtualAddress());
     commandList->SetComputeRootDescriptorTable(1, depthSrv);
     commandList->SetComputeRootDescriptorTable(2, normalSrv);
@@ -2157,7 +2204,16 @@ void Raytracing::Execute(ID3D12GraphicsCommandList* commandList, ID3D12Resource*
     }
     {
         RenderProfiler::ScopedEvent traceProfile("DXR Shadow / AO Trace", commandList);
+        // アルファテストの影キャスターの UV / テクスチャを読むので、頂点・インデックスを読み取り可能な状態にする
+        if (materialShadows)
+        {
+            BeginGlassRead(commandList);
+        }
         commandList->Dispatch((frame.Width + 7) / 8, (frame.Height + 7) / 8, 1);
+        if (materialShadows)
+        {
+            EndGlassRead(commandList);
+        }
     }
     Transition(commandList, frame.Result.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
@@ -2306,8 +2362,25 @@ bool Raytracing::UsesRaytracedShadows()
 
 bool Raytracing::NeedsRasterShadowMaps()
 {
-    // DXR の影レイはアルファマスクと透過率を評価しない。
+    // マテリアル対応の影レイが無効なとき、DXR の影レイはアルファマスクと透過率を評価しないので補助マップを使う。
+    // 有効なときも、TLAS に入らないキャスター（3D スプライト）は補助マップに残る（TransmittanceShadows が数える）。
     return !UsesRaytracedShadows() || TransmittanceShadows::HasRasterShadowCasters();
+}
+
+bool Raytracing::UsesMaterialRayShadows()
+{
+    // 影レイがマテリアルを読む表はディファードライティング / フォワード半透明 / DXR の影パスにだけバインドされる。
+    // フォワード描画の不透明パスは表を読めないので、従来どおりシャドウマップの補助マップを使う。
+    return UsesRaytracedShadows() && RenderConfiguration::GetRenderMode() == RenderMode::DEFERRED;
+}
+
+void Raytracing::BindShadowMaterials(ID3D12GraphicsCommandList* commands, UINT rootIndex)
+{
+    if (commands && g_Heap)
+    {
+        commands->SetGraphicsRootDescriptorTable(rootIndex,
+                                                 Gpu(GlassTableIndex(GraphicsDevice::GetFrameIndex() % kFrameCount)));
+    }
 }
 
 bool Raytracing::UsesRaytracedAmbientOcclusion()
@@ -2446,18 +2519,21 @@ void Raytracing::BeginGlassRead(ID3D12GraphicsCommandList* commands)
             resources.emplace(g.Indices.Get(), g.IndexState);
         }
     }
+    // ピクセルシェーダー（ガラス / ディファードライティング）とコンピュート（DXR の影）の両方から読めるようにする
+    constexpr auto shaderRead = static_cast<D3D12_RESOURCE_STATES>(D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE |
+                                                                   D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     for (const auto& [resource, originalState] : resources)
     {
-        if ((originalState & D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE) != 0)
+        if ((originalState & shaderRead) == shaderRead)
         {
             continue;
         }
-        auto readState = static_cast<D3D12_RESOURCE_STATES>(originalState | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        auto readState = static_cast<D3D12_RESOURCE_STATES>(originalState | shaderRead);
         if (originalState == D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
         {
             // UAV 書き込みとシェーダー読み取りは同時にできない。このパスが終わるまで、スキニング済み頂点を
             // ラスタライズとガラスの両方から読み取れる状態に保つ。
-            readState = D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+            readState = static_cast<D3D12_RESOURCE_STATES>(D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER | shaderRead);
             frame.GlassSkinnedVertices.insert(resource);
         }
         before.push_back(CD3DX12_RESOURCE_BARRIER::Transition(resource, originalState, readState));

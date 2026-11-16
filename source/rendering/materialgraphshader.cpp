@@ -3,6 +3,7 @@
 #include "materialgraphshader.h"
 #include "dxccompiler.h"
 #include "persistentpsocache.h"
+#include <atomic>
 #include <mutex>
 
 namespace
@@ -279,6 +280,7 @@ namespace MaterialGraphGpu
         };
 
         std::mutex g_Mutex;
+        std::atomic<bool> g_Cancelled{false}; // 終了処理中（CancelAll 済み）
         State g_State;
 
         uint64_t HashParams(const PreviewRequest& request)
@@ -681,6 +683,10 @@ namespace MaterialGraphGpu
     std::shared_ptr<Job> Submit(BakeDesc desc)
     {
         std::lock_guard lock(g_Mutex);
+        if (g_Cancelled.load(std::memory_order_acquire))
+        {
+            return nullptr;
+        }
         if (g_State.Failed || (!desc.Custom && desc.Program.empty()) || desc.Program.size() > static_cast<size_t>(kProgramWidth))
         {
             return nullptr;
@@ -709,6 +715,16 @@ namespace MaterialGraphGpu
             if (state == 1 && GraphicsDevice::GetCompletedFence() >= job->Fence.load())
             {
                 break;
+            }
+            if (g_Cancelled.load(std::memory_order_acquire))
+            {
+                // 終了処理中：未記録のジョブはもう記録されない（Execute が呼ばれない）ので即座に失敗にする。
+                // 記録済みのジョブは GPU の完了（終了処理の WaitForGpuIdle）を待つだけなので、そのまま待つ。
+                int expected = 0;
+                if (job->State.compare_exchange_strong(expected, 2) || job->State.load() == 2)
+                {
+                    return false;
+                }
             }
             if (std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count() > timeoutSeconds)
             {
@@ -1086,8 +1102,26 @@ namespace MaterialGraphGpu
         }
     }
 
+    void CancelAll()
+    {
+        g_Cancelled.store(true, std::memory_order_release);
+        std::lock_guard lock(g_Mutex);
+        for (auto& job : g_State.Pending)
+        {
+            int expected = 0;
+            job->State.compare_exchange_strong(expected, 2);
+        }
+        g_State.Pending.clear();
+    }
+
+    bool IsCancelled()
+    {
+        return g_Cancelled.load(std::memory_order_acquire);
+    }
+
     void Shutdown()
     {
+        g_Cancelled.store(true, std::memory_order_release);
         std::lock_guard lock(g_Mutex);
         for (auto& job : g_State.Pending)
         {

@@ -7,6 +7,7 @@
 #include "graphicslog.h"
 #include "imguimanager.h"
 #include "input.h"
+#include "materialgraphshader.h"
 #include "modelmanager.h"
 #include "performancegovernor.h"
 #include "projectmanager.h"
@@ -30,6 +31,10 @@ void Engine::Init()
 
 void Engine::Uninit()
 {
+    const auto shutdownBegin = std::chrono::steady_clock::now();
+    // メインループはもう回らない（MaterialGraphGpu::Execute が呼ばれない）ので、未記録の GPU ジョブを最初に取り消す。
+    // これをしないと、ライブ評価 / ベイクのワーカーが Wait のタイムアウトまで待ち続け、終了処理が数秒〜数十秒止まる。
+    MaterialGraphGpu::CancelAll();
     WriteGraphicsLog("Shutdown: wait for graphics queue\n");
     GraphicsDevice::WaitForGpuIdle();
     WriteGraphicsLog("Shutdown: stop simulation and save settings\n");
@@ -47,7 +52,25 @@ void Engine::Uninit()
     Input::Uninit();
     WriteGraphicsLog("Shutdown: release graphics device\n");
     GraphicsDevice::Uninit();
-    WriteGraphicsLog("Shutdown: engine released\n");
+    WriteGraphicsLog("Shutdown: engine released (%.0f ms)\n",
+                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - shutdownBegin).count());
+}
+
+void Engine::PrepareForFastExit()
+{
+    const auto shutdownBegin = std::chrono::steady_clock::now();
+    MaterialGraphGpu::CancelAll();
+    WriteGraphicsLog("Shutdown(fast): wait for graphics queue\n");
+    GraphicsDevice::WaitForGpuIdle();
+    WriteGraphicsLog("Shutdown(fast): save settings\n");
+    if (ProjectManager::IsPlaying())
+    {
+        ProjectManager::Stop();
+    }
+    ImGuiManager::SaveProjectSettings();
+    ImGuiManager::PrepareForExit();
+    WriteGraphicsLog("Shutdown(fast): ready to exit (%.0f ms)\n",
+                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - shutdownBegin).count());
 }
 
 void Engine::Run()

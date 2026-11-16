@@ -314,7 +314,8 @@ bool SceneLightCastsShadowCommon(uint index, bool legacyHasShadow)
     return legacyHasShadow;
 }
 
-float SceneShadowForLightCommon(uint index, float3 worldPos, float3 normal, float3 lightDir)
+// RGB の透過率（マテリアル対応の影レイでは半透明キャスターの色が付く。無効時は 0 / 1 の可視性）
+float3 SceneShadowForLightColorCommon(uint index, float3 worldPos, float3 normal, float3 lightDir)
 {
 #ifdef SHADER_RAYTRACING
     if (SceneRayFlags.x > 0.5f)
@@ -325,13 +326,22 @@ float SceneShadowForLightCommon(uint index, float3 worldPos, float3 normal, floa
         }
         if (LightPositionTypes[index].w < 0.5f)
         {
-            return TraceSceneShadow(worldPos, normal, lightDir, SceneRayParameters.x);
+            return TraceSceneShadowColor(worldPos, normal, lightDir, SceneRayParameters.x);
         }
-        return TraceSceneLocalShadow(worldPos, normal, lightDir, LightPositionTypes[index].xyz,
-                                     LightIesProfiles[index].z);
+        return TraceSceneLocalShadowColor(worldPos, normal, lightDir, LightPositionTypes[index].xyz,
+                                          LightIesProfiles[index].z);
     }
 #endif
     return 1.0f;
+}
+
+float SceneShadowForLightCommon(uint index, float3 worldPos, float3 normal, float3 lightDir)
+{
+#ifdef SHADER_RAYTRACING
+    return SceneShadowScalar(SceneShadowForLightColorCommon(index, worldPos, normal, lightDir));
+#else
+    return 1.0f;
+#endif
 }
 
 bool HasLightTileGridCommon()
