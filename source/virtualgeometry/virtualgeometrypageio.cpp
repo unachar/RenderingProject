@@ -1,5 +1,18 @@
 #include "virtualgeometrypageio.h"
 #include <algorithm>
+#include <cstdio>
+
+namespace
+{
+    void TracePageIo(const char* message, size_t first = 0, size_t second = 0)
+    {
+        if (auto* log = std::fopen("Data/Logs/shutdown-pageio.log", "a"))
+        {
+            std::fprintf(log, "%s: %zu %zu\n", message, first, second);
+            std::fclose(log);
+        }
+    }
+}
 
 namespace VirtualGeometryStreaming
 {
@@ -41,7 +54,7 @@ namespace VirtualGeometryStreaming
         }
         m_Jobs.push_back({std::move(manifest), ticket, localPage});
         m_ReservedBytes += 65536;
-        m_Ready.notify_one();
+        m_Ready.release();
         return true;
     }
 
@@ -86,14 +99,13 @@ namespace VirtualGeometryStreaming
     {
         while (true)
         {
+            m_Ready.acquire();
             Job job;
             {
-                std::unique_lock lock(m_Mutex);
-                m_Ready.wait(lock, [&] {
-                    return m_Stopping || !m_Jobs.empty();
-                });
-                if (m_Jobs.empty())
+                std::lock_guard lock(m_Mutex);
+                if (m_Stopping)
                 {
+                    TracePageIo("Worker leaving");
                     return;
                 }
                 job = std::move(m_Jobs.front());
@@ -144,14 +156,22 @@ namespace VirtualGeometryStreaming
     {
         {
             std::lock_guard lock(m_Mutex);
+            TracePageIo("Shutdown queue and active", m_Jobs.size(), m_Active.size());
             m_Stopping = true;
+            m_ReservedBytes -= m_Jobs.size() * 65536ull;
+            m_Jobs.clear();
         }
-        m_Ready.notify_all();
+        if (!m_Workers.empty())
+        {
+            m_Ready.release(static_cast<std::ptrdiff_t>(m_Workers.size()));
+        }
         for (auto& worker : m_Workers)
         {
             if (worker.joinable())
             {
+                TracePageIo("Joining worker");
                 worker.join();
+                TracePageIo("Worker joined");
             }
         }
         m_Workers.clear();

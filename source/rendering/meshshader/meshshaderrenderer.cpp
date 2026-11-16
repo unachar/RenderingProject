@@ -1316,8 +1316,11 @@ namespace MeshShaderRenderer
 
     void Shutdown()
     {
+        WriteGraphicsLog("Shutdown: release virtual geometry binning\n");
         VirtualGeometryBinning::Shutdown();
+        WriteGraphicsLog("Shutdown: release virtual geometry traversal\n");
         VirtualGeometryTraversal::Shutdown();
+        WriteGraphicsLog("Shutdown: release meshlets\n");
         MeshletManager::Shutdown();
         Data() = {};
     }

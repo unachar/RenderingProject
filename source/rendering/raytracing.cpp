@@ -1870,13 +1870,18 @@ bool Raytracing::Initialize(ID3D12Device* device, ID3D12DescriptorHeap* heap, UI
 
 void Raytracing::Shutdown()
 {
+    WriteGraphicsLog("DXR shutdown: release streamed geometry\n");
     g_StreamedGeometry.clear();
+    WriteGraphicsLog("DXR shutdown: unload NVAPI clusters\n");
     g_ClusterApi.Shutdown();
     g_TelemetryPipeline.Reset();
     g_TelemetryPipelineTried = false;
+    WriteGraphicsLog("DXR shutdown: release reflection and GI resources\n");
     RayReflections::Shutdown();
     Stbn::Shutdown();
+    WriteGraphicsLog("DXR shutdown: release OptiX interop\n");
     OptixDenoiser::Shutdown();
+    WriteGraphicsLog("DXR shutdown: release NRD and frame resources\n");
     g_NrdSun.reset();
     g_NrdWidth = g_NrdHeight = g_NrdDispatchCount = 0;
     g_NrdHistoryValid = false;
@@ -1884,6 +1889,7 @@ void Raytracing::Shutdown()
     g_ComposeShadow.Reset();
     g_ComposeAmbient.Reset();
     g_NrdAmbient.reset();
+    WriteGraphicsLog("DXR shutdown: release acceleration structures\n");
     g_Frames = {};
     g_SharedGuides = {};
     g_Constants.Reset();
@@ -1905,6 +1911,7 @@ void Raytracing::Shutdown()
     g_QuantizeTried = false;
     g_RebuildStagger = 0;
     g_BlasStats = {};
+    WriteGraphicsLog("DXR shutdown: released\n");
 }
 
 void Raytracing::ReleaseInactiveResources()

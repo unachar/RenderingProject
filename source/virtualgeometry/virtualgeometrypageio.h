@@ -2,10 +2,10 @@
 #include "virtualgeometrypagecache.h"
 #include "virtualgeometryresidency.h"
 #include <chrono>
-#include <condition_variable>
 #include <deque>
 #include <functional>
 #include <mutex>
+#include <semaphore>
 #include <thread>
 
 namespace VirtualGeometryStreaming
@@ -44,7 +44,7 @@ namespace VirtualGeometryStreaming
         void Work();
         Reader m_Read;
         mutable std::mutex m_Mutex;
-        std::condition_variable m_Ready;
+        std::counting_semaphore<> m_Ready{0};
         std::deque<Job> m_Jobs;
         std::vector<PageIoCompletion> m_Completed;
         std::vector<LoadTicket> m_Cancelled;

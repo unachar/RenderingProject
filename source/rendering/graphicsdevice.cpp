@@ -665,6 +665,7 @@ bool GraphicsDevice::Init(HWND hwnd)
 void GraphicsDevice::Uninit()
 {
     WaitForGpuIdle();
+    WriteGraphicsLog("Shutdown: release editor renderers\n");
     NoiseCacheBindings::Shutdown();
     RayTelemetry::Data().Shutdown();
     ScenePasses::ReleaseStaticShadowCache();
@@ -675,11 +676,13 @@ void GraphicsDevice::Uninit()
     AnimationPreviewWindow::Shutdown();
     ProceduralStudioWindow::Shutdown(); // エディターの記述子プールを破棄する前に終了する
     AssetThumbnailManager::Shutdown();
+    WriteGraphicsLog("Shutdown: release editor UI\n");
     ImGuiManager::Uninit();
 
     MaterialPreview::Shutdown();
     TransmittanceShadows::Shutdown();
     MaterialManager::Shutdown();
+    WriteGraphicsLog("Shutdown: release textures\n");
     TextureManager::Uninit();
 
     if (m_ConstantBuffer)
@@ -723,14 +726,21 @@ void GraphicsDevice::Uninit()
     TransparencyEffects::Shutdown();
     PbrLuts::Shutdown();
     AsyncCompute::Shutdown();
+    WriteGraphicsLog("Shutdown: release raytracing\n");
     Raytracing::Shutdown();
+    WriteGraphicsLog("Shutdown: release vertex deformation\n");
     VertexDeformation::Shutdown();
+    WriteGraphicsLog("Shutdown: release DLSS\n");
     DlssUpscaler::Shutdown();
+    WriteGraphicsLog("Shutdown: release GPU scene\n");
     OcclusionCulling::Shutdown();
     GpuScene::Shutdown();
+    WriteGraphicsLog("Shutdown: release mesh shader pipeline\n");
     MeshShaderPipeline::Shutdown();
     LightInstanceBuilder::Shutdown();
+    WriteGraphicsLog("Shutdown: release MegaLights\n");
     MegaLights::Shutdown();
+    WriteGraphicsLog("Shutdown: release render targets and swap chain\n");
     RenderTargets::ReleaseGBufferResources();
     m_SceneRenderTarget.Reset();
     m_PostProcessRenderTarget.Reset();
@@ -761,6 +771,7 @@ void GraphicsDevice::Uninit()
     m_SwapChain.Reset();
     m_CommandQueue.Reset();
     m_Factory.Reset();
+    WriteGraphicsLog("Shutdown: release D3D12 device\n");
     m_Device.Reset();
     g_FeatureCapabilities = {};
     g_BindlessShaderSettings = {};

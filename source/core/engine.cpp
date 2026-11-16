@@ -4,6 +4,7 @@
 #include "camera.h"
 #include "componentmanager.h"
 #include "graphicsdevice.h"
+#include "graphicslog.h"
 #include "imguimanager.h"
 #include "input.h"
 #include "modelmanager.h"
@@ -29,19 +30,24 @@ void Engine::Init()
 
 void Engine::Uninit()
 {
+    WriteGraphicsLog("Shutdown: wait for graphics queue\n");
     GraphicsDevice::WaitForGpuIdle();
+    WriteGraphicsLog("Shutdown: stop simulation and save settings\n");
     if (ProjectManager::IsPlaying())
     {
         ProjectManager::Stop();
     }
     ImGuiManager::SaveProjectSettings();
+    WriteGraphicsLog("Shutdown: release systems\n");
     SystemManager::Uninit();
     ModelManager::Uninit();
     ComponentManager::Uninit();
     ProjectManager::Uninit();
 
     Input::Uninit();
+    WriteGraphicsLog("Shutdown: release graphics device\n");
     GraphicsDevice::Uninit();
+    WriteGraphicsLog("Shutdown: engine released\n");
 }
 
 void Engine::Run()

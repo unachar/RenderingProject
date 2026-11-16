@@ -701,12 +701,15 @@ namespace VirtualGeometryStreaming
         auto& state = Data();
         if (state.Io)
         {
+            WriteGraphicsLog("Shutdown: join virtual geometry page readers\n");
             state.Io->Shutdown();
         }
         if (state.Pool)
         {
+            WriteGraphicsLog("Shutdown: drain virtual geometry copy queue\n");
             state.Pool->Shutdown();
         }
+        WriteGraphicsLog("Shutdown: release virtual geometry streaming state\n");
         state = {};
     }
 } // 名前空間 VirtualGeometryStreaming の終わり。

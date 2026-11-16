@@ -3,9 +3,9 @@
   {
     "absorptionCoefficient" : 
     [
-      0.0,
-      0.0,
-      0.0
+      0.34000000357627869,
+      0.056499999016523361,
+      0.0092200003564357758
     ],
     "aoStrength" : 1.0,
     "baseColor" : 
@@ -33,12 +33,12 @@
     "roughness" : 0.14000000059604645,
     "shadingModel" : 0,
     "shadingStrength" : 1.0,
-    "thickness" : 0.20000000298023224,
+    "thickness" : 0.44999998807907104,
     "toonShadowSoftness" : 0.045000001788139343,
     "toonShadowStrength" : 1.0,
     "toonShadowThreshold" : 0.43999999761581421,
     "transmission" : 0.0,
-    "transmissionRoughness" : 0.0099999997764825821
+    "transmissionRoughness" : 0.019999999552965164
   },
   "renderState" : 
   {
