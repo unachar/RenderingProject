@@ -102,6 +102,8 @@ struct PreviewPoint
 MaterialGraphVmInput MakeInput(float3 position, float3 normal, float2 uv, float2 pixel)
 {
     MaterialGraphVmInput input;
+    input.FaceSign = 1;
+    input.DepthSeparation = 1e20f;
     input.WorldPos = position;
     input.Normal = normal;
     input.CameraPos = position + float3(0, 0, -3);

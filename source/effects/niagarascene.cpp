@@ -8,6 +8,10 @@
 #include "imguimanager.h"
 #include "editorvisibility.h"
 #include "camera.h"
+#include "modelmanager.h"
+#include "graphicsdevice.h"
+#include "occlusionculling.h"
+#include "scenepasses.h"
 #include <cfloat>
 #include <imgui.h>
 #include <chrono>
@@ -29,10 +33,124 @@ struct NiagaraSceneInstance
     bool Playing = true;
     bool WasPlaying = false;
     bool ShowBoundsGrid = true;
+    int SpawnSurfaceModelId = -1;
+    std::vector<Niagara::SpawnTriangle> SpawnSurface;
+    std::vector<XMFLOAT3> BoneSpawnPoints;
 };
 
 namespace
 {
+    struct DepthReadback
+    {
+        ComPtr<ID3D12Resource> Buffer;
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT Layout{};
+        Niagara::SceneDepthSnapshot Snapshot;
+        UINT64 Size = 0, Fence = 0;
+        EntityID Camera = g_kINVALID_ENTITY;
+    };
+
+    std::array<DepthReadback, 3> depthReadbacks;
+    std::vector<float> depthPixels;
+    Niagara::SceneDepthSnapshot sceneDepth;
+    UINT64 depthFence = 0;
+    EntityID depthCamera = g_kINVALID_ENTITY;
+
+    const Niagara::SceneDepthSnapshot* UpdateDepthSnapshot(EntityID camera)
+    {
+        if (camera == g_kINVALID_ENTITY)
+        {
+            return nullptr;
+        }
+        const auto completed = GraphicsDevice::GetCompletedFence();
+        const DepthReadback* newest = nullptr;
+        for (const auto& slot : depthReadbacks)
+        {
+            if (slot.Fence > depthFence && slot.Fence <= completed && slot.Camera == camera &&
+                (!newest || slot.Fence > newest->Fence))
+            {
+                newest = &slot;
+            }
+        }
+        if (newest)
+        {
+            const auto stride = newest->Layout.Footprint.RowPitch / sizeof(float);
+            const D3D12_RANGE range{0, static_cast<SIZE_T>(newest->Size)};
+            void* mapped = nullptr;
+            if (SUCCEEDED(newest->Buffer->Map(0, &range, &mapped)))
+            {
+                sceneDepth = newest->Snapshot;
+                depthPixels.resize(size_t(sceneDepth.Width) * sceneDepth.Height);
+                for (uint32_t row = 0; row < sceneDepth.Height; ++row)
+                {
+                    std::copy_n(static_cast<const float*>(mapped) + row * stride, sceneDepth.Width,
+                                depthPixels.data() + size_t(row) * sceneDepth.Width);
+                }
+                const D3D12_RANGE noWrite{};
+                newest->Buffer->Unmap(0, &noWrite);
+                sceneDepth.Pixels = depthPixels.data();
+                sceneDepth.RowStride = sceneDepth.Width;
+                depthFence = newest->Fence;
+                depthCamera = camera;
+            }
+        }
+
+        D3D12_RESOURCE_STATES readState = OcclusionCulling::ReadState();
+        const bool usePyramid = OcclusionCulling::HasCurrent();
+        auto* source = usePyramid ? OcclusionCulling::GetCurrentResource()
+                                  : ScenePasses::SceneDepthForReadback(readState);
+        auto* device = GraphicsDevice::GetDevice();
+        auto* commands = GraphicsDevice::GetCommandList();
+        auto& slot = depthReadbacks[GraphicsDevice::GetFrameIndex() % depthReadbacks.size()];
+        if (source && device && commands && slot.Fence <= completed)
+        {
+            const auto desc = source->GetDesc();
+            if (desc.Format != DXGI_FORMAT_R32_FLOAT && desc.Format != DXGI_FORMAT_R32_TYPELESS &&
+                desc.Format != DXGI_FORMAT_D32_FLOAT)
+            {
+                return depthCamera == camera && depthFence ? &sceneDepth : nullptr;
+            }
+            const UINT mip = usePyramid ? (std::min)(1u, UINT(desc.MipLevels - 1)) : 0;
+            UINT64 bytes = 0;
+            D3D12_PLACED_SUBRESOURCE_FOOTPRINT layout{};
+            device->GetCopyableFootprints(&desc, mip, 1, 0, &layout, nullptr, nullptr, &bytes);
+            if (slot.Size < bytes)
+            {
+                const auto heap = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_READBACK);
+                const auto buffer = CD3DX12_RESOURCE_DESC::Buffer(bytes);
+                ComPtr<ID3D12Resource> replacement;
+                if (SUCCEEDED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buffer,
+                                    D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&replacement))))
+                {
+                    slot.Buffer = std::move(replacement);
+                    slot.Size = bytes;
+                }
+            }
+            if (slot.Buffer && slot.Size >= bytes)
+            {
+                XMMATRIX view, projection;
+                Camera::GetCameraMatrices(camera, view, projection);
+                const auto viewProjection = view * projection;
+                XMStoreFloat4x4(&slot.Snapshot.ViewProjection, viewProjection);
+                XMStoreFloat4x4(&slot.Snapshot.InverseViewProjection, XMMatrixInverse(nullptr, viewProjection));
+                slot.Snapshot.Width = layout.Footprint.Width;
+                slot.Snapshot.Height = layout.Footprint.Height;
+                slot.Layout = layout;
+                slot.Camera = camera;
+                D3D12_RESOURCE_BARRIER transition = CD3DX12_RESOURCE_BARRIER::Transition(source, readState,
+                                                                       D3D12_RESOURCE_STATE_COPY_SOURCE, mip);
+                commands->ResourceBarrier(1, &transition);
+                const CD3DX12_TEXTURE_COPY_LOCATION destination(slot.Buffer.Get(), layout);
+                const CD3DX12_TEXTURE_COPY_LOCATION origin(source, mip);
+                commands->CopyTextureRegion(&destination, 0, 0, 0, &origin, nullptr);
+                std::swap(transition.Transition.StateBefore, transition.Transition.StateAfter);
+                commands->ResourceBarrier(1, &transition);
+                slot.Fence = GraphicsDevice::GetPendingSubmissionFence();
+            }
+        }
+        const auto pending = GraphicsDevice::GetPendingSubmissionFence();
+        return depthCamera == camera && depthFence && pending <= depthFence + 5 ? &sceneDepth : nullptr;
+    }
+
     struct EffectBounds
     {
         XMFLOAT3 Min{FLT_MAX, FLT_MAX, FLT_MAX};
@@ -246,6 +364,77 @@ namespace
         return std::string(text.begin(), text.end());
     }
 
+    bool HasSpawnModule(const Niagara::System& system, Niagara::ModuleKind kind)
+    {
+        return std::any_of(system.Emitters.begin(), system.Emitters.end(), [kind](const Niagara::Emitter& emitter) {
+            return emitter.Enabled && std::any_of(emitter.Modules.begin(), emitter.Modules.end(),
+                [kind](const Niagara::Module& module) { return module.Enabled && module.Kind == kind; });
+        });
+    }
+
+    void RefreshSpawnLocations(EntityID entity, NiagaraSceneInstance& instance)
+    {
+        int staticModel = -1;
+        if (HasSpawnModule(instance.System, Niagara::ModuleKind::StaticMeshLocation) &&
+            ComponentManager::HasComponent<StaticModelComponent>(entity))
+        {
+            staticModel = ComponentManager::GetComponentUnchecked<StaticModelComponent>(entity).ModelId;
+        }
+        if (staticModel != instance.SpawnSurfaceModelId)
+        {
+            instance.SpawnSurface.clear();
+            instance.SpawnSurfaceModelId = -1;
+            if (const auto* model = staticModel >= 0 ? ModelManager::GetStaticModel(staticModel) : nullptr)
+            {
+                instance.SpawnSurfaceModelId = staticModel;
+                float cumulativeArea = 0;
+                for (UINT meshIndex = 0; meshIndex < model->GetMeshCount(); ++meshIndex)
+                {
+                    const auto& mesh = model->GetMeshData(meshIndex);
+                    for (size_t i = 0; i + 2 < mesh.CpuIndices.size(); i += 3)
+                    {
+                        const auto a = mesh.CpuIndices[i], b = mesh.CpuIndices[i + 1], c = mesh.CpuIndices[i + 2];
+                        if (a >= mesh.CpuVertices.size() || b >= mesh.CpuVertices.size() || c >= mesh.CpuVertices.size())
+                        {
+                            continue;
+                        }
+                        const auto& p0 = mesh.CpuVertices[a].Position;
+                        const auto& p1 = mesh.CpuVertices[b].Position;
+                        const auto& p2 = mesh.CpuVertices[c].Position;
+                        const auto edgeA = XMLoadFloat3(&p1) - XMLoadFloat3(&p0);
+                        const auto edgeB = XMLoadFloat3(&p2) - XMLoadFloat3(&p0);
+                        const float area = XMVectorGetX(XMVector3Length(XMVector3Cross(edgeA, edgeB))) * 0.5f;
+                        if (std::isfinite(area) && area > 1e-10f)
+                        {
+                            cumulativeArea += area;
+                            instance.SpawnSurface.push_back({p0, p1, p2, cumulativeArea});
+                        }
+                    }
+                }
+            }
+        }
+        instance.Runtime.SetStaticSpawnSurface(&instance.SpawnSurface);
+
+        instance.BoneSpawnPoints.clear();
+        if (HasSpawnModule(instance.System, Niagara::ModuleKind::SkeletalMeshLocation) &&
+            ComponentManager::HasComponent<AnimationModelComponent>(entity))
+        {
+            const auto& component = ComponentManager::GetComponentUnchecked<AnimationModelComponent>(entity);
+            if (auto* model = component.ModelId >= 0 ? ModelManager::GetAnimModel(component.ModelId) : nullptr)
+            {
+                for (const auto& bone : model->GetBoneNames())
+                {
+                    XMFLOAT4X4 pose{};
+                    if (model->GetBoneGlobalTransform(bone, pose))
+                    {
+                        instance.BoneSpawnPoints.push_back({pose._41, pose._42, pose._43});
+                    }
+                }
+            }
+        }
+        instance.Runtime.SetSkeletalSpawnPoints(&instance.BoneSpawnPoints);
+    }
+
     void Restart(NiagaraComponent& component)
     {
         auto& instance = *component.Instance;
@@ -347,13 +536,34 @@ EntityID NiagaraScene::Create(const std::filesystem::path& path, std::string& er
     return entity.GetID();
 }
 
+bool NiagaraScene::SetUserFloat(EntityID entity, const std::string& name, float value)
+{
+    if (!Registry::IsAlive(entity) || !ComponentManager::HasComponent<NiagaraComponent>(entity))
+    {
+        return false;
+    }
+    auto& component = ComponentManager::GetComponentUnchecked<NiagaraComponent>(entity);
+    return component.Instance && component.Instance->Loaded && component.Instance->Runtime.SetUserFloat(name, value);
+}
+
 void NiagaraScene::Update()
 {
     const bool playing = ProjectManager::IsPlaying();
     const uint64_t session = ProjectManager::GetPlaySession();
     const float delta = World::GetDeltaTime();
+    const EntityID camera = Camera::GetCameraEntity();
+    const bool hasCamera = camera != g_kINVALID_ENTITY && Registry::IsAlive(camera) &&
+                           ComponentManager::HasComponent<TransformComponent>(camera);
+    XMFLOAT3 cameraPosition{};
+    if (hasCamera)
+    {
+        const auto& matrix = ComponentManager::GetComponentUnchecked<TransformComponent>(camera).WorldMatrix;
+        cameraPosition = {matrix._41, matrix._42, matrix._43};
+    }
+    const Niagara::SceneDepthSnapshot* depth = nullptr;
+    bool sampledDepth = false;
     ComponentManager::ForEach<NiagaraComponent, TransformComponent>(
-        [&](EntityID, NiagaraComponent& component, TransformComponent& transform) {
+        [&](EntityID entity, NiagaraComponent& component, TransformComponent& transform) {
             auto& instance = Prepare(component);
             if (instance.PlaySession != session || instance.WasPlaying != playing)
             {
@@ -362,6 +572,7 @@ void NiagaraScene::Update()
                 Restart(component);
             }
             instance.Runtime.SetTransform(transform.WorldMatrix);
+            instance.Runtime.SetCameraPosition(hasCamera ? &cameraPosition : nullptr);
             if (!instance.Loaded || !component.Enabled || ProjectManager::IsPaused())
             {
                 return;
@@ -370,6 +581,20 @@ void NiagaraScene::Update()
             {
                 return;
             }
+            if (HasSpawnModule(instance.System, Niagara::ModuleKind::SceneDepthCollision))
+            {
+                if (!sampledDepth)
+                {
+                    depth = UpdateDepthSnapshot(camera);
+                    sampledDepth = true;
+                }
+                instance.Runtime.SetSceneDepth(depth);
+            }
+            else
+            {
+                instance.Runtime.SetSceneDepth(nullptr);
+            }
+            RefreshSpawnLocations(entity, instance);
             if (instance.Runtime.Seeking())
             {
                 instance.Runtime.UpdateSeek();
@@ -456,6 +681,11 @@ void NiagaraScene::DrawBoundsGrid(ImDrawList* draw, ImVec2 origin, ImVec2 size, 
 
 void NiagaraScene::Shutdown()
 {
+    depthReadbacks = {};
+    depthPixels.clear();
+    sceneDepth = {};
+    depthFence = 0;
+    depthCamera = g_kINVALID_ENTITY;
     ComponentManager::ForEachComponent<NiagaraComponent>([](EntityID, NiagaraComponent& component) {
         component.Instance.reset();
     });

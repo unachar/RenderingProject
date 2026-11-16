@@ -331,6 +331,17 @@ GPUMaterialData MaterialBindings::BuildGpuSceneMaterial(const MaterialComponent&
     static_assert(sizeof(constants) <= sizeof(result.ShadingParameters));
     result.ParameterVectorCount = (sizeof(constants) + 15) / 16;
     memcpy(result.ShadingParameters.data(), &constants, sizeof(constants));
+    if (const auto* runtime = MaterialManager::FindRuntime(material.RuntimeHandle);
+        runtime && runtime->DisplacementTextureDescriptor >= 0 && runtime->Editing.DisplacementScale != 0)
+    {
+        const int descriptor = runtime->DisplacementTextureDescriptor - FrameConstants::g_kTEXTURE_SRV_START_INDEX;
+        if (descriptor >= 0 && descriptor < int(FrameConstants::g_kMAX_SRVS))
+        {
+            const auto& source = runtime->Editing;
+            result.Displacement = {static_cast<float>(descriptor), source.DisplacementScale,
+                                   source.DisplacementScroll[0], source.DisplacementScroll[1]};
+        }
+    }
     return result;
 }
 

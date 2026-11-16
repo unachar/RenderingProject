@@ -31,6 +31,7 @@ float4 GraphPreviewPS(GraphPreviewInput input) : SV_Target
     context.WorldNormal = float3(0,0,1);
     context.CameraVector = float3(0,0,1);
     context.Time = PreviewTime;
+    context.FaceSign = 1;
     if (PreviewShape != 0)
     {
         float radius = dot(context.WorldPosition.xy,context.WorldPosition.xy);

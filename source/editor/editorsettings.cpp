@@ -433,7 +433,7 @@ void ImGuiManager::DrawProjectSettingsWindow()
     if (ImGui::CollapsingHeader("グラフィックス", ImGuiTreeNodeFlags_DefaultOpen))
     {
         DrawUpscaleControls();
-        bool computeGBuffer = RendererSettings::GetComputeGBufferEnabled();
+        bool computeGBuffer = RendererSettings::GetAuthoredComputeGBufferEnabled();
         if (ImGui::Checkbox("Visibility Buffer + Compute GBuffer", &computeGBuffer))
         {
             RendererSettings::SetComputeGBufferEnabled(computeGBuffer);

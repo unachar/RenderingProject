@@ -217,6 +217,37 @@ namespace VirtualGeometryRuntime
                 throw std::runtime_error("VirtualGeometry is disabled for this asset");
             }
             auto config = settings.BuildConfig();
+            std::vector<VirtualGeometryVertex> refinedVertices;
+            std::vector<uint32_t> refinedIndices;
+            std::span<const VirtualGeometryVertex> buildVertices = vertices;
+            std::span<const uint32_t> buildIndices = indices;
+            bool refined = false;
+            if (settings.PreSubdivisionLevels && indices.size() / 3 <= 65536)
+            {
+                refinedVertices.assign(vertices.begin(), vertices.end());
+                refinedIndices.assign(indices.begin(), indices.end());
+                refined = VirtualGeometryBuilder::PreSubdivide(refinedVertices, refinedIndices,
+                                                               settings.PreSubdivisionLevels);
+                if (refined)
+                {
+                    buildVertices = refinedVertices;
+                    buildIndices = refinedIndices;
+                }
+            }
+            const auto makeMeshlets = [&](const VirtualGeometryAsset& hierarchy) {
+                if (!refined)
+                {
+                    return ConvertLeaves(hierarchy, vertices);
+                }
+                auto fallbackConfig = config;
+                fallbackConfig.MaxHierarchyLevels = 1;
+                auto fallback = VirtualGeometryBuilder::Build(vertices, indices, fallbackConfig, materialId);
+                if (!fallback)
+                {
+                    throw std::runtime_error(fallback.Error);
+                }
+                return ConvertLeaves(fallback.Asset, vertices);
+            };
             float lower[3] = {INFINITY, INFINITY, INFINITY};
             float upper[3] = {-INFINITY, -INFINITY, -INFINITY};
             for (const auto& vertex : vertices)
@@ -238,14 +269,14 @@ namespace VirtualGeometryRuntime
                                   loaded.Config.MaxClusterTriangles == config.MaxClusterTriangles &&
                                   loaded.DebugName == name.str() && loaded.SourceMaterialId == materialId &&
                                   loaded.SourceMaterialPartId == materialPartId &&
-                                  loaded.Stats.SourceVertices == vertices.size() &&
-                                  loaded.Stats.SourceTriangles == indices.size() / 3;
+                                  loaded.Stats.SourceVertices == buildVertices.size() &&
+                                  loaded.Stats.SourceTriangles == buildIndices.size() / 3;
                 // キャッシュしたアセットを採用する前に、リーフとソースの対応を検証する。
                 if (asset->CacheHit)
                 {
                     try
                     {
-                        asset->Meshlets = ConvertLeaves(loaded, vertices);
+                        asset->Meshlets = makeMeshlets(loaded);
                     }
                     catch (const std::exception&)
                     {
@@ -255,14 +286,14 @@ namespace VirtualGeometryRuntime
             }
             if (!asset->CacheHit)
             {
-                auto result = VirtualGeometryBuilder::Build(vertices, indices, config, materialId);
+                auto result = VirtualGeometryBuilder::Build(buildVertices, buildIndices, config, materialId);
                 if (!result)
                 {
                     // インポートした境界や継ぎ目の接続構造によっては、安全に簡略化できない。
                     // その場合も Nanite を拒否せず、正確な最詳細クラスターを登録する。
                     asset->HierarchyWarning = result.Error;
                     config.MaxHierarchyLevels = 1;
-                    result = VirtualGeometryBuilder::Build(vertices, indices, config, materialId);
+                    result = VirtualGeometryBuilder::Build(buildVertices, buildIndices, config, materialId);
                 }
                 if (!result)
                 {
@@ -271,7 +302,7 @@ namespace VirtualGeometryRuntime
                 asset->Hierarchy = std::move(result.Asset);
                 asset->Hierarchy.DebugName = name.str();
                 asset->Hierarchy.SourceMaterialPartId = materialPartId;
-                asset->Meshlets = ConvertLeaves(asset->Hierarchy, vertices);
+                asset->Meshlets = makeMeshlets(asset->Hierarchy);
                 // キャッシュの失敗は致命的ではない。検証済みのメモリ内アセットは描画可能なままにする。
                 std::error_code directoryError;
                 std::filesystem::create_directories(cacheDirectory, directoryError);

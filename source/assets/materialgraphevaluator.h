@@ -30,6 +30,7 @@ namespace MaterialGraphEval
         float Tangent[3]{1.0f, 0.0f, 0.0f};
         float Bitangent[3]{0.0f, -1.0f, 0.0f};
         float Time = 0.0f;
+        std::array<float, 4> ParticleAttributes{};
         float PixelSize = 1.0f / 64.0f; // UV 上の 1 画素（DDX / DDY / Normal From Height の差分幅）
     };
 
@@ -66,6 +67,7 @@ namespace MaterialGraphEval
     class Evaluator
     {
       public:
+        bool SampleHeight(AssetHandle texture, float u, float v, float& height) const;
         Evaluator(const MaterialGraph& graph, const Topology& topology, TextureSampler sampler);
         ~Evaluator();
         Evaluator(const Evaluator&) = delete;

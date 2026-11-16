@@ -74,6 +74,9 @@ struct MaterialAssetData
     float EmissiveIntensity = 0.0f;
     float ParallaxDepth = 0.0f; // UV units; zero disables POM.
     float ParallaxSteps = 32.0f;
+    AssetHandle DisplacementMap = 0;
+    float DisplacementScale = 0;
+    std::array<float, 2> DisplacementScroll{};
     std::array<AssetHandle, static_cast<size_t>(MaterialTextureSlot::Count)> Textures{};
     MaterialSurface Surface = MaterialSurface::Opaque;
     MaterialCull Cull = MaterialCull::Back;

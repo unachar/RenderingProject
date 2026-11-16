@@ -10,6 +10,8 @@ bool CanUseVirtualGeometry(const StaticMeshData& source, std::string& reason);
 class VirtualGeometryBuilder
 {
   public:
+    static bool PreSubdivide(std::vector<VirtualGeometryVertex>& vertices, std::vector<uint32_t>& indices,
+                             uint32_t levels);
     static VirtualGeometryBuildResult Build(std::span<const VirtualGeometryVertex> vertices,
                                             std::span<const uint32_t> indices,
                                             const VirtualGeometryBuildConfig& config = {}, uint32_t materialId = 0);

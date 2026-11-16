@@ -19,6 +19,8 @@ struct VGImportSettings
     VGQuality Quality = VGQuality::Production;
     float PositionError = 0;        // 0 では元の境界から誤差を自動設定する。
     float LODError = 0;             // 0 では製品用ビルダーの既定値を使う。
+    uint32_t PreSubdivisionLevels = 0;
+    bool DynamicSubdivision = false;
     uint32_t StreamingPriority = 1; // 0 は低品質、1 は標準、2 は高品質。
     VirtualGeometryBuildConfig Custom = VGSettings::Production();
     VirtualGeometryBuildConfig BuildConfig() const;

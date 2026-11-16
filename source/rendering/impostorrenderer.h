@@ -219,7 +219,7 @@ class ImpostorRenderer : protected RendererState
             s.SlotCursor = 0;
             s.GroupCursor = 0;
         }
-        if (!s.Config.Enabled || s.BakeFailed)
+        if (!s.Config.Enabled || s.BakeFailed || RendererSettings::IsGeometryDebugActive())
         {
             return;
         }
@@ -604,8 +604,9 @@ class ImpostorRenderer : protected RendererState
         // PSO 作成に失敗した経路がある間は置き換えない（メッシュが消えるのを防ぐ）。
         // ImpostorCullCS が無いとメッシュだけ消えるので、実行時資源がそろうまで立てない。
         // インポスターの描画は InstancingSystem::Draw（メイン不透明）から行うので、それが使えることも条件。
-        const bool usable = s.Config.Enabled && !s.BakeFailed && s.PassFailures == 0 && s.RuntimeReady && s.CullPso != nullptr &&
-                            InstancingSystem::IsAvailable();
+        const bool usable = s.Config.Enabled && !s.BakeFailed && s.PassFailures == 0 && s.RuntimeReady &&
+                            s.CullPso != nullptr && InstancingSystem::IsAvailable() &&
+                            !RendererSettings::IsGeometryDebugActive();
 
         for (EntityID entity : World::GetView<LODComponent, StaticModelComponent>())
         {

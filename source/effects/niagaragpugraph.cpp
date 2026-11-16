@@ -110,6 +110,12 @@ namespace Niagara
                     case Attribute::Size:
                         m_Code += "p.SizeInitialSeed.x=max(0,(" + value + ").x);";
                         break;
+                    case Attribute::CustomX:
+                        m_Code += "p.Custom.x=(" + value + ").x;";
+                        break;
+                    case Attribute::CustomY:
+                        m_Code += "p.Custom.y=(" + value + ").x;";
+                        break;
                     case Attribute::Lifetime:
                         m_Code += "p.VelocityLifetime.w=max(1.0/60.0,(" + value + ").x);";
                         break;

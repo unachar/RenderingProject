@@ -98,6 +98,7 @@ namespace VirtualGeometryTraversal
             ComPtr<ID3D12PipelineState> ResetPSO, TraversePSO, ArgumentsPSO;
             ComPtr<ID3D12PipelineState> PartitionPSO, RetestPSO, TemporalArgumentsPSO;
             std::array<uint32_t, 64> Debug{};
+            std::vector<VisibleVirtualCluster> DebugVisible;
         };
 
         State& Data()
@@ -873,8 +874,35 @@ namespace VirtualGeometryTraversal
         }
     }
 
-    void EndFrame()
+    const std::vector<VisibleVirtualCluster>& DebugVisibleClusters()
     {
+        return Data().DebugVisible;
+    }
+
+    void EndFrame(bool captureBounds)
+    {
+        auto& debugVisible = Data().DebugVisible;
+        debugVisible.clear();
+        if (Data().Active && captureBounds)
+        {
+            const auto phase = RasterPhase::Combined;
+            const auto& counters = CounterBuffer(phase);
+            const auto& visible = VisibleBuffer(phase);
+            const auto countOffset = CounterOffset(phase) + sizeof(uint32_t);
+            std::vector<uint8_t> bytes;
+            if (RenderCapture::ReadBuffer(counters.Resource(), counters.State, countOffset + sizeof(uint32_t), bytes))
+            {
+                uint32_t count;
+                memcpy(&count, bytes.data() + countOffset, sizeof(count));
+                count = (std::min)({count, visible.Capacity(), 4096u});
+                if (count && RenderCapture::ReadBuffer(visible.Resource(), visible.State,
+                                                      uint64_t(count) * sizeof(VisibleVirtualCluster), bytes))
+                {
+                    debugVisible.resize(count);
+                    memcpy(debugVisible.data(), bytes.data(), bytes.size());
+                }
+            }
+        }
         if (Data().Active && Data().Options.DebugReadback)
         {
             std::vector<uint8_t> bytes;

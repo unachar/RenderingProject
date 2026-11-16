@@ -102,6 +102,9 @@ bool MaterialSerializer::Validate(const MaterialAssetData& material, std::string
         !range(material.ToonShadowSoftness, 0.001f, 1, "toonShadowSoftness") ||
         !range(material.ToonShadowStrength, 0, 1, "toonShadowStrength") ||
         !range(material.Metallic, 0, 1, "metallic") || !range(material.Roughness, 0, 1, "roughness") ||
+        !range(material.DisplacementScale, -100, 100, "displacementScale") ||
+        !range(material.DisplacementScroll[0], -10, 10, "displacementScrollU") ||
+        !range(material.DisplacementScroll[1], -10, 10, "displacementScrollV") ||
         !range(material.ParallaxDepth, 0, 0.2f, "parallaxDepth") ||
         !range(material.ParallaxSteps, 8, 1024, "parallaxSteps") || !range(material.NormalScale, 0, 8, "normalScale") ||
         !range(material.AOStrength, 0, 1, "aoStrength") ||
@@ -229,6 +232,9 @@ bool MaterialSerializer::Load(const std::filesystem::path& path, MaterialAssetDa
         !ReadColor(parameters, "emissiveColor", result.EmissiveColor, error) ||
         !ReadFloat(parameters, "metallic", result.Metallic, error) ||
         !ReadFloat(parameters, "roughness", result.Roughness, error) ||
+        !ReadFloat(parameters, "displacementScale", result.DisplacementScale, error) ||
+        !ReadFloat(parameters, "displacementScrollU", result.DisplacementScroll[0], error) ||
+        !ReadFloat(parameters, "displacementScrollV", result.DisplacementScroll[1], error) ||
         !ReadFloat(parameters, "parallaxDepth", result.ParallaxDepth, error) ||
         !ReadFloat(parameters, "parallaxSteps", result.ParallaxSteps, error) ||
         !ReadFloat(parameters, "normalScale", result.NormalScale, error) ||
@@ -347,6 +353,22 @@ bool MaterialSerializer::Load(const std::filesystem::path& path, MaterialAssetDa
             return false;
         }
     }
+    const auto& displacement = textures["displacement"];
+    if (!displacement.isNull())
+    {
+        if (!displacement.isString())
+        {
+            error = "Invalid displacement texture reference";
+            return false;
+        }
+        const auto text = displacement.asString();
+        result.DisplacementMap = ParseAssetHandle(text);
+        if (!result.DisplacementMap && !text.empty() && text != FormatAssetHandle(0))
+        {
+            error = "Invalid displacement texture GUID";
+            return false;
+        }
+    }
     if (!Validate(result, error))
     {
         return false;
@@ -407,6 +429,13 @@ bool MaterialSerializer::Save(const std::filesystem::path& path, const MaterialA
     }
     parameters["roughness"] = material.Roughness;
     parameters["parallaxDepth"] = material.ParallaxDepth;
+    parameters["displacementScale"] = material.DisplacementScale;
+    parameters["displacementScrollU"] = material.DisplacementScroll[0];
+    parameters["displacementScrollV"] = material.DisplacementScroll[1];
+    if (material.DisplacementMap)
+    {
+        root["textures"]["displacement"] = FormatAssetHandle(material.DisplacementMap);
+    }
     parameters["parallaxSteps"] = material.ParallaxSteps;
     parameters["normalScale"] = material.NormalScale;
     parameters["aoStrength"] = material.AOStrength;

@@ -79,6 +79,8 @@
 #define MG_OP_DITHER 47
 #define MG_OP_EXPAND4 48
 #define MG_OP_SOLIDSTOCHASTIC 49
+#define MG_OP_ANTIALIASED_MASK 50
+#define MG_OP_PARALLAX_UV 51
 
 struct MaterialGraphVmInput
 {
@@ -91,6 +93,8 @@ struct MaterialGraphVmInput
     float3 BoundsCenter;    // ローカルの範囲
     float3 BoundsExtents;
     float InstanceRandom; // オブジェクトごとの 0〜1
+    float FaceSign;
+    float DepthSeparation; // World units to the opaque scene behind the fragment.
     float2 PixelPos;      // 画面上の画素位置（SV_Position.xy）
 };
 
@@ -474,6 +478,8 @@ MaterialGraphVmOutput EvaluateMaterialGraphVm(uint programSlot, MaterialGraphVmI
 #else
                 else if (which == 21u) result = mul(float4(input.WorldPos, 1), View).z.xxxx;
 #endif
+                else if (which == 23u) result = input.FaceSign.xxxx;
+                else if (which == 24u) result = input.DepthSeparation.xxxx;
                 else
                 {
                     float4 clip = mul(mul(float4(input.WorldPos, 1), View), Projection);
@@ -482,6 +488,13 @@ MaterialGraphVmOutput EvaluateMaterialGraphVm(uint programSlot, MaterialGraphVmI
                 }
                 break;
             }
+            case MG_OP_ANTIALIASED_MASK:
+#ifdef MG_VM_STANDALONE
+                result = step(b.x, a.x).xxxx;
+#else
+                result = saturate(0.5f + (a.x - b.x) / max(fwidth(a.x), 1e-5f)).xxxx;
+#endif
+                break;
             case MG_OP_UNARY:
             {
                 uint kind = (uint)imm.x; // MaterialNodeKind::Abs からの番号
@@ -694,6 +707,26 @@ MaterialGraphVmOutput EvaluateMaterialGraphVm(uint programSlot, MaterialGraphVmI
             case MG_OP_BLACKBODY:
                 result = float4(MGVM_BlackBody(a.x), 0);
                 break;
+            case MG_OP_PARALLAX_UV:
+            {
+                result = a;
+                if (b.z <= 0 || c.x <= 0) break;
+                int steps = (int)clamp(d.x, 8, 64);
+                float2 delta = b.xy * clamp(c.x, 0, 0.2) / max(b.z, 0.1) / steps;
+                float previous = 0;
+                for (int i = 0; i <= steps; ++i)
+                {
+                    float2 uv = a.xy - delta * i;
+                    float difference = (float)i / steps - (1 - saturate(MGVM_Sample((uint)imm.x, uv, materialSampler).r));
+                    if (difference >= 0)
+                    {
+                        result.xy = uv + delta * saturate(difference / max(difference - previous, 1e-5));
+                        break;
+                    }
+                    previous = difference;
+                }
+                break;
+            }
             case MG_OP_TEXSAMPLE:
             {
                 result = MGVM_Sample((uint)imm.x, a.xy, materialSampler);

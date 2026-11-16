@@ -196,6 +196,24 @@ MaterialComponent MaterialManager::BuildPreviewBinding(
     return binding;
 }
 
+std::vector<ID3D12Resource*> MaterialManager::DisplacementTextures()
+{
+    std::vector<ID3D12Resource*> result;
+    for (const auto& [handle, runtime] : runtimes)
+    {
+        if (runtime->Editing.DisplacementScale == 0 || runtime->DisplacementTextureDescriptor < 0)
+        {
+            continue;
+        }
+        const auto texture = TextureManager::GetTextureResource(runtime->DisplacementTextureDescriptor);
+        if (texture && std::find(result.begin(), result.end(), texture.Get()) == result.end())
+        {
+            result.push_back(texture.Get());
+        }
+    }
+    return result;
+}
+
 void MaterialManager::UpdateBinding(MaterialRuntime& runtime, const MaterialAssetData& material)
 {
     array<int, static_cast<size_t>(MaterialTextureSlot::Count)> descriptors;
@@ -240,6 +258,18 @@ void MaterialManager::UpdateBinding(MaterialRuntime& runtime, const MaterialAsse
         {
             runtime.TexturePaths[slot].clear();
         }
+    }
+    const auto displacementPath = registry.Resolve(material.DisplacementMap);
+    if (displacementPath.empty() || registry.TypeOf(material.DisplacementMap) != AssetType::Texture)
+    {
+        runtime.DisplacementTextureDescriptor = -1;
+        runtime.DisplacementTexturePath.clear();
+    }
+    else if (runtime.BoundData.DisplacementMap != material.DisplacementMap ||
+             runtime.DisplacementTexturePath != displacementPath || runtime.DisplacementTextureDescriptor < 0)
+    {
+        runtime.DisplacementTextureDescriptor = TextureManager::LoadTexture(displacementPath, TextureUsage::SingleChannel);
+        runtime.DisplacementTexturePath = displacementPath;
     }
     auto binding = BuildPreviewBinding(material, descriptors);
     binding.RuntimeHandle = runtime.Handle;

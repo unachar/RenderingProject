@@ -76,10 +76,18 @@ namespace Niagara
                 case ModuleKind::VortexForce:
                 case ModuleKind::RenderRadialWave:
                 case ModuleKind::RenderSpeedColor:
+                case ModuleKind::SurfaceSlide:
+                case ModuleKind::SplineFlow:
+                case ModuleKind::ImpactSplitBurst:
                     return 4;
+                case ModuleKind::SceneDepthCollision:
+                    return 3;
                 case ModuleKind::Velocity:
                 case ModuleKind::Gravity:
                 case ModuleKind::Noise:
+                case ModuleKind::BoxLocation:
+                case ModuleKind::PulseScale:
+                case ModuleKind::VFXDistanceBudget:
                     return 3;
                 default:
                     return 1;
@@ -472,7 +480,19 @@ namespace Niagara
                                       "Vortex Force",
                                       "Limit Velocity",
                                       "Render Radial Wave",
-                                      "Render Speed Color"};
+                                      "Render Speed Color",
+                                      "Curl Noise Force",
+                                      "Box Location",
+                                      "Spawn Per Unit",
+                                      "Beat Burst",
+                                      "Pulse Scale",
+                                      "VFX Distance Budget",
+                                      "Surface Slide",
+                                      "Spline Flow",
+                                      "Static Mesh Location",
+                                      "Skeletal Mesh Location",
+                                      "Impact Split Burst",
+                                      "Scene Depth Collision"};
         const auto index = static_cast<size_t>(kind);
         return index < std::size(names) ? names[index] : "Unknown";
     }
@@ -485,6 +505,38 @@ namespace Niagara
         {
             case ModuleKind::SpawnRate:
                 module.Value[0] = 30;
+                break;
+            case ModuleKind::BeatBurst:
+                module.Value[0] = 0;
+                module.Secondary = {24, 0.5f, 0, 0};
+                break;
+            case ModuleKind::SplineFlow:
+                module.Value = {3, 0, 0, 2};
+                module.Secondary = {0, 0, 0, 2};
+                break;
+            case ModuleKind::SceneDepthCollision:
+                module.Value = {0.45f, 0.015f, 0.3f, 0};
+                break;
+            case ModuleKind::ImpactSplitBurst:
+                module.Value = {8, 4, 0.5f, 0.75f};
+                module.Secondary = {0, 0, 0, 0};
+                break;
+            case ModuleKind::SkeletalMeshLocation:
+                module.Value[0] = -1;
+                break;
+            case ModuleKind::SurfaceSlide:
+                module.Value = {0, 1, 0, 0};
+                module.Secondary[0] = 1;
+                break;
+            case ModuleKind::VFXDistanceBudget:
+                module.Value = {10, 40, 0.2f, 0};
+                break;
+            case ModuleKind::PulseScale:
+                module.Value = {0.5f, 1.5f, 2, 0};
+                break;
+            case ModuleKind::SpawnPerUnit:
+                module.Value[0] = 10;
+                module.Secondary[0] = 10;
                 break;
             case ModuleKind::Burst:
                 module.Value = {20, 0, 0, 0};
@@ -514,6 +566,13 @@ namespace Niagara
             case ModuleKind::Noise:
                 module.Value = {1, 1, 1, 0};
                 module.Secondary[0] = 2;
+                break;
+            case ModuleKind::CurlNoiseForce:
+                module.Value[0] = 3;
+                module.Secondary = {2, 1, 0, 0};
+                break;
+            case ModuleKind::BoxLocation:
+                module.Value = {1, 1, 1, 0};
                 break;
             case ModuleKind::GroundCollision:
                 module.Value = {0, 0.5f, 0, 0};
@@ -663,7 +722,7 @@ namespace Niagara
             if (!module.Id || module.Id > MaxIdentity || !ids.insert(module.Id).second ||
                 static_cast<int>(module.Kind) < 0 || module.Kind >= ModuleKind::Count || !Finite(module.Value) ||
                 !Finite(module.Secondary) || module.ParameterName.size() > 256 || module.Curve.size() > 1024 ||
-                static_cast<int>(module.Target) < 0 || static_cast<int>(module.Target) > 4 ||
+                static_cast<int>(module.Target) < 0 || static_cast<int>(module.Target) > static_cast<int>(Attribute::CustomY) ||
                 module.WriteParameter.size() > 256 || static_cast<int>(module.ExecutionStage) < 0 ||
                 static_cast<int>(module.ExecutionStage) > static_cast<int>(Stage::EmitterUpdate))
             {
@@ -691,6 +750,47 @@ namespace Niagara
                 (value[0] > MaxParticleCount || std::trunc(value[0]) != value[0]))
             {
                 return fail("Spawn count must be an integer within capacity.");
+            }
+            if (module.Kind == ModuleKind::ImpactSplitBurst)
+            {
+                for (size_t i = 0; i < 2; ++i)
+                {
+                    const float target = module.Secondary[i];
+                    if (target < 0 || target >= system.Emitters.size() || std::trunc(target) != target ||
+                        value[i] < 0 || value[i] > MaxParticleCount || std::trunc(value[i]) != value[i])
+                    {
+                        return fail("Impact Split Burst needs valid emitter indices and integral spawn counts.");
+                    }
+                }
+                if (value[2] <= 0 || value[3] < 0)
+                {
+                    return fail("Impact Split Burst needs a positive impact threshold and nonnegative speed gain.");
+                }
+            }
+            if (module.Kind == ModuleKind::SplineFlow && value[3] <= 0)
+            {
+                return fail("Spline Flow needs a positive travel time.");
+            }
+            if (module.Kind == ModuleKind::SurfaceSlide &&
+                (std::hypot(value[0], value[1], value[2]) < 1e-5f || module.Secondary[0] < 0))
+            {
+                return fail("Surface Slide needs a nonzero plane normal and nonnegative friction.");
+            }
+            if (module.Kind == ModuleKind::VFXDistanceBudget &&
+                (value[0] < 0 || value[1] <= value[0] || value[2] < 0 || value[2] > 1))
+            {
+                return fail("VFX Distance Budget needs increasing distances and a far multiplier from 0 to 1.");
+            }
+            if (module.Kind == ModuleKind::BeatBurst &&
+                (module.Secondary[0] < 0 || module.Secondary[0] > MaxParticleCount ||
+                 module.Secondary[1] <= 0 || module.Secondary[1] > 1))
+            {
+                return fail("Beat Burst needs a valid count and a trigger threshold in (0, 1].");
+            }
+            if (module.Kind == ModuleKind::SpawnPerUnit &&
+                (value[0] < 0 || value[0] > 10000 || module.Secondary[0] <= 0))
+            {
+                return fail("Spawn Per Unit needs a rate from 0 to 10000 and a positive teleport distance.");
             }
             if (module.Kind == ModuleKind::SpawnRate && value[0] > 1000000)
             {
@@ -885,6 +985,24 @@ namespace Niagara
         return parameter;
     }
 
+    bool Runtime::SetUserFloat(const std::string& name, float value)
+    {
+        if (!std::isfinite(value) || std::abs(value) > 1e7f)
+        {
+            return false;
+        }
+        for (auto& parameter : m_System.Parameters)
+        {
+            if (parameter.Name == name && parameter.Scope == ParameterScope::User &&
+                parameter.Type == ParameterType::Float)
+            {
+                parameter.Value[0] = value;
+                return true;
+            }
+        }
+        return false;
+    }
+
     Vector Runtime::Values(const Module& module, size_t emitter) const
     {
         if (!module.ParameterName.empty())
@@ -920,6 +1038,12 @@ namespace Niagara
                 break;
             case Attribute::Size:
                 particle.Size = (std::max)(0.0f, value[0]);
+                break;
+            case Attribute::CustomX:
+                particle.Custom.x = value[0];
+                break;
+            case Attribute::CustomY:
+                particle.Custom.y = value[0];
                 break;
             case Attribute::Lifetime:
                 particle.Lifetime = (std::max)(StepSeconds, value[0]);
@@ -974,6 +1098,7 @@ namespace Niagara
 
     void Runtime::Reset(const System& system)
     {
+        m_HasPreviousSpawnOrigin = false;
         m_Step = m_TargetStep = m_Dropped = 0;
         m_NextParticle = 1;
         m_Accumulator = 0;
@@ -1056,7 +1181,8 @@ namespace Niagara
         m_TargetStep = m_Step;
     }
 
-    void Runtime::Spawn(size_t emitterIndex, uint32_t count, const DirectX::XMFLOAT3* eventPosition)
+    void Runtime::Spawn(size_t emitterIndex, uint32_t count, const DirectX::XMFLOAT3* eventPosition,
+                        const DirectX::XMFLOAT3* worldOffset, const DirectX::XMFLOAT3* eventVelocity)
     {
         const auto& emitter = m_System.Emitters[emitterIndex];
         const uint32_t available = emitter.MaxParticles - m_LiveCounts[emitterIndex];
@@ -1098,6 +1224,39 @@ namespace Niagara
                                          value[1] + (random() * 2 - 1) * module.Secondary[1],
                                          value[2] + (random() * 2 - 1) * module.Secondary[2]};
                 }
+                else if (module.Kind == ModuleKind::StaticMeshLocation && m_StaticSpawnSurface &&
+                         !m_StaticSpawnSurface->empty())
+                {
+                    const auto& surface = *m_StaticSpawnSurface;
+                    const float target = random() * surface.back().CumulativeArea;
+                    const auto found = std::lower_bound(surface.begin(), surface.end(), target,
+                        [](const SpawnTriangle& triangle, float area) { return triangle.CumulativeArea < area; });
+                    const float radius = std::sqrt(random());
+                    const float along = random();
+                    const auto a = XMLoadFloat3(&found->A);
+                    const auto b = XMLoadFloat3(&found->B);
+                    const auto c = XMLoadFloat3(&found->C);
+                    XMStoreFloat3(&particle.Position, a * (1 - radius) + b * (radius * (1 - along)) + c * (radius * along));
+                    const auto normal = XMVector3Normalize(XMVector3Cross(b - a, c - a));
+                    XMStoreFloat3(&particle.Velocity, XMLoadFloat3(&particle.Velocity) + normal * value[0]);
+                }
+                else if (module.Kind == ModuleKind::SkeletalMeshLocation && m_SkeletalSpawnPoints &&
+                         !m_SkeletalSpawnPoints->empty())
+                {
+                    const auto& points = *m_SkeletalSpawnPoints;
+                    const auto index = value[0] < 0 ? static_cast<size_t>(random() * points.size())
+                                                   : static_cast<size_t>(value[0]);
+                    if (index < points.size())
+                    {
+                        particle.Position = points[index];
+                    }
+                }
+                else if (module.Kind == ModuleKind::BoxLocation)
+                {
+                    particle.Position.x += (random() * 2 - 1) * std::abs(value[0]);
+                    particle.Position.y += (random() * 2 - 1) * std::abs(value[1]);
+                    particle.Position.z += (random() * 2 - 1) * std::abs(value[2]);
+                }
                 else if (module.Kind == ModuleKind::ConeVelocity)
                 {
                     const auto axis = XMVector3Normalize(XMVectorSet(value[0], value[1], value[2], 0));
@@ -1129,13 +1288,98 @@ namespace Niagara
                 DirectX::XMStoreFloat3(&particle.Velocity, DirectX::XMVector3TransformNormal(
                                                                DirectX::XMLoadFloat3(&particle.Velocity), transform));
             }
+            if (worldOffset && !emitter.LocalSpace)
+            {
+                particle.Position.x += worldOffset->x;
+                particle.Position.y += worldOffset->y;
+                particle.Position.z += worldOffset->z;
+            }
             if (eventPosition)
             {
                 particle.Position = *eventPosition;
             }
+            if (eventVelocity)
+            {
+                XMStoreFloat3(&particle.Velocity, XMLoadFloat3(&particle.Velocity) + XMLoadFloat3(eventVelocity));
+            }
             particle.InitialColor = particle.Color;
             particle.InitialSize = particle.Size;
             m_Particles.push_back(particle);
+        }
+    }
+
+    namespace
+    {
+        void CollideSceneDepth(Particle& particle, const SceneDepthSnapshot& depth, FXMMATRIX world, FXMMATRIX inverseWorld,
+                               const std::array<float, 4>& settings)
+        {
+            const auto viewProjection = XMLoadFloat4x4(&depth.ViewProjection);
+            const auto inverseViewProjection = XMLoadFloat4x4(&depth.InverseViewProjection);
+            const auto position = XMVector3TransformCoord(XMLoadFloat3(&particle.Position), world);
+            const auto velocity = XMVector3TransformNormal(XMLoadFloat3(&particle.Velocity), world);
+            const auto clip = XMVector4Transform(XMVectorSetW(position, 1), viewProjection);
+            const float w = XMVectorGetW(clip);
+            if (!(w > 1e-5f))
+            {
+                return;
+            }
+            const float u = XMVectorGetX(clip) / w * 0.5f + 0.5f;
+            const float v = 0.5f - XMVectorGetY(clip) / w * 0.5f;
+            if (!(u > 0 && u < 1 && v > 0 && v < 1))
+            {
+                return;
+            }
+            const auto x = static_cast<uint32_t>(u * depth.Width);
+            const auto y = static_cast<uint32_t>(v * depth.Height);
+            if (x == 0 || y == 0 || x + 1 >= depth.Width || y + 1 >= depth.Height)
+            {
+                return;
+            }
+            const float center = depth.Pixels[y * depth.RowStride + x];
+            const float right = depth.Pixels[y * depth.RowStride + x + 1];
+            const float below = depth.Pixels[(y + 1) * depth.RowStride + x];
+            if (!(center > 0 && right > 0 && below > 0))
+            {
+                return;
+            }
+            const auto worldPoint = [&](float sampleU, float sampleV, float sampleDepth) {
+                return XMVector3TransformCoord(XMVectorSet(2 * sampleU - 1, 1 - 2 * sampleV, sampleDepth, 1),
+                                               inverseViewProjection);
+            };
+            const float dx = 1.0f / depth.Width, dy = 1.0f / depth.Height;
+            const auto surface = worldPoint(u, v, center);
+            const auto edgeX = worldPoint(u + dx, v, right) - surface;
+            const auto edgeY = worldPoint(u, v + dy, below) - surface;
+            const auto cross = XMVector3Cross(edgeX, edgeY);
+            const float length = XMVectorGetX(XMVector3Length(cross));
+            if (!(length > 1e-7f))
+            {
+                return;
+            }
+            auto normal = cross / length;
+            if (XMVectorGetX(XMVector3Dot(normal, worldPoint(u, v, 1) - surface)) < 0)
+            {
+                normal = -normal;
+            }
+            const float normalSpeed = XMVectorGetX(XMVector3Dot(velocity, normal));
+            const float distance = XMVectorGetX(XMVector3Dot(position - surface, normal));
+            const float radius = (std::max)(0.0f, settings[1]);
+            const float tolerance = (std::max)(0.0f, settings[2]);
+            if (!(normalSpeed < 0 && distance <= radius && distance >= -tolerance))
+            {
+                return;
+            }
+            const float restitution = std::clamp(settings[0], 0.0f, 1.0f);
+            if (-normalSpeed > particle.ImpactSpeed)
+            {
+                particle.ImpactSpeed = -normalSpeed;
+                particle.ImpactVelocity = particle.Velocity;
+                XMStoreFloat3(&particle.ImpactNormal, XMVector3Normalize(
+                    XMVector3TransformNormal(normal, XMMatrixTranspose(world))));
+            }
+            XMStoreFloat3(&particle.Position, XMVector3TransformCoord(position + normal * (radius - distance), inverseWorld));
+            XMStoreFloat3(&particle.Velocity, XMVector3TransformNormal(
+                velocity - normal * (normalSpeed * (1 + restitution)), inverseWorld));
         }
     }
 
@@ -1152,6 +1396,15 @@ namespace Niagara
         {
             return;
         }
+        const DirectX::XMFLOAT3 origin{m_Transform._41, m_Transform._42, m_Transform._43};
+        const DirectX::XMFLOAT3 previous = m_HasPreviousSpawnOrigin ? m_PreviousSpawnOrigin : origin;
+        const DirectX::XMFLOAT3 movement{origin.x - previous.x, origin.y - previous.y, origin.z - previous.z};
+        const float distance = std::hypot(movement.x, movement.y, movement.z);
+        const float cameraDistance = std::hypot(origin.x - m_CameraPosition.x, origin.y - m_CameraPosition.y,
+                                                origin.z - m_CameraPosition.z);
+        m_PreviousSpawnOrigin = origin;
+        m_HasPreviousSpawnOrigin = true;
+
         const bool solo = std::any_of(m_System.Emitters.begin(), m_System.Emitters.end(), [](const Emitter& e) {
             return e.Enabled && e.Solo;
         });
@@ -1188,6 +1441,21 @@ namespace Niagara
                     return;
                 }
             }
+            float spawnDensity = 1;
+            if (m_HasCameraPosition && std::isfinite(cameraDistance))
+            {
+                for (const auto& module : emitter.Modules)
+                {
+                    if (module.Enabled && module.Kind == ModuleKind::VFXDistanceBudget)
+                    {
+                        const auto value = Values(module, ei);
+                        const float range = (std::max)(value[1] - value[0], 1e-5f);
+                        const float t = std::clamp((cameraDistance - value[0]) / range, 0.0f, 1.0f);
+                        spawnDensity *= std::lerp(1.0f, std::clamp(value[2], 0.0f, 1.0f), t);
+                    }
+                }
+            }
+
             for (size_t mi = 0; mi < emitter.Modules.size(); ++mi)
             {
                 const auto& module = emitter.Modules[mi];
@@ -1200,16 +1468,55 @@ namespace Niagara
                 if (module.Kind == ModuleKind::SpawnRate && overlap > 0)
                 {
                     auto& remainder = m_SpawnRemainders[ei * MaxModules + mi];
-                    remainder += value[0] * overlap;
+                    remainder += value[0] * overlap * spawnDensity;
                     count = static_cast<uint32_t>(std::floor(remainder + 1e-8));
                     remainder -= count;
+                }
+                else if (module.Kind == ModuleKind::BeatBurst)
+                {
+                    auto& previous = m_SpawnRemainders[ei * MaxModules + mi];
+                    const float signal = std::clamp(value[0], 0.0f, 1.0f);
+                    const float threshold = module.Secondary[1];
+                    if (overlap > 0 && previous < threshold && signal >= threshold)
+                    {
+                        count = static_cast<uint32_t>(std::round(signal * module.Secondary[0] * spawnDensity));
+                    }
+                    previous = signal;
+                }
+                else if (module.Kind == ModuleKind::SpawnPerUnit)
+                {
+                    auto& remainder = m_SpawnRemainders[ei * MaxModules + mi];
+                    if (overlap <= 0 || !std::isfinite(distance) || distance > module.Secondary[0])
+                    {
+                        remainder = 0;
+                        continue;
+                    }
+                    const double alongSegment = double(distance) * std::clamp(value[0], 0.0f, 10000.0f) * spawnDensity;
+                    if (alongSegment <= 0)
+                    {
+                        continue;
+                    }
+
+                    const double units = remainder + alongSegment;
+                    const auto requested = static_cast<uint64_t>(std::floor(units));
+                    const uint32_t available = emitter.MaxParticles - m_LiveCounts[ei];
+                    const auto accepted = static_cast<uint32_t>((std::min)(requested, uint64_t(available)));
+                    for (uint32_t i = 0; i < accepted; ++i)
+                    {
+                        const float offset = static_cast<float>((double(i) + 1 - remainder) / alongSegment - 1);
+                        const DirectX::XMFLOAT3 worldOffset{
+                            movement.x * offset, movement.y * offset, movement.z * offset};
+                        Spawn(ei, 1, nullptr, &worldOffset);
+                    }
+                    m_Dropped += requested - accepted;
+                    remainder = units - static_cast<double>(requested);
                 }
                 else if (module.Kind == ModuleKind::Burst)
                 {
                     const auto burstStep = static_cast<uint64_t>(std::ceil((emitter.Start + value[1]) * 60.0 - 1e-5));
                     if (phaseStep == burstStep && phase <= emitter.End)
                     {
-                        count = static_cast<uint32_t>(value[0]);
+                        count = static_cast<uint32_t>(std::round(value[0] * spawnDensity));
                     }
                 }
                 if (count)
@@ -1218,35 +1525,74 @@ namespace Niagara
                 }
             }
         }
+        for (auto& particle : m_Particles)
+        {
+            particle.ImpactSpeed = 0;
+        }
+        std::vector<GPUEmitterUpdate> gpuUpdates;
         for (size_t ei = 0; ei < m_System.Emitters.size(); ++ei)
         {
             const auto& emitter = m_System.Emitters[ei];
-            if (!active(emitter) || emitter.Simulation != Backend::GPU)
+            if (!active(emitter) || emitter.Simulation != Backend::GPU || m_LiveCounts[ei] == 0)
             {
                 continue;
             }
-            System resolved = m_System;
-            for (auto& parameter : resolved.Parameters)
+            auto& update = gpuUpdates.emplace_back(GPUEmitterUpdate{&emitter, m_System.Parameters});
+            for (auto& parameter : update.Parameters)
             {
                 if (const auto* current = RuntimeParameter(parameter.Name, ei))
                 {
                     parameter.Value = current->Value;
                 }
             }
-            if (!UpdateGPU(resolved, emitter, m_Particles, Time(), StepSeconds, m_Diagnostic))
-            {
-                m_Failed = true;
-                return;
-            }
+        }
+        if (!gpuUpdates.empty() && !UpdateGPU(gpuUpdates, m_Particles, Time(), StepSeconds, m_Diagnostic))
+        {
+            m_Failed = true;
+            return;
         }
 
         struct Event
         {
             size_t Emitter;
             uint32_t Count;
-            DirectX::XMFLOAT3 WorldPosition;
+            DirectX::XMFLOAT3 Position;
+            DirectX::XMFLOAT3 Velocity{};
         };
 
+        struct DepthCollision
+        {
+            XMFLOAT4X4 World, Inverse;
+            std::array<float, 4> Settings{};
+            bool Enabled = false;
+        };
+        std::vector<DepthCollision> depthCollisions;
+        if (m_SceneDepth && m_SceneDepth->Pixels)
+        {
+            depthCollisions.resize(m_System.Emitters.size());
+            for (size_t i = 0; i < m_System.Emitters.size(); ++i)
+            {
+                const auto& emitter = m_System.Emitters[i];
+                const auto module = std::find_if(emitter.Modules.begin(), emitter.Modules.end(), [](const Module& entry) {
+                    return entry.Enabled && entry.Kind == ModuleKind::SceneDepthCollision;
+                });
+                if (module == emitter.Modules.end())
+                {
+                    continue;
+                }
+                const auto world = emitter.LocalSpace ? XMLoadFloat4x4(&m_Transform) : XMMatrixIdentity();
+                XMVECTOR determinant;
+                const auto inverse = XMMatrixInverse(&determinant, world);
+                if (std::abs(XMVectorGetX(determinant)) > 1e-8f)
+                {
+                    auto& collision = depthCollisions[i];
+                    XMStoreFloat4x4(&collision.World, world);
+                    XMStoreFloat4x4(&collision.Inverse, inverse);
+                    collision.Settings = Values(*module, i);
+                    collision.Enabled = true;
+                }
+            }
+        }
         std::vector<Event> events;
         // Spawning from events is deferred so vector reallocation cannot invalidate an updating particle.
         for (auto& particle : m_Particles)
@@ -1362,6 +1708,19 @@ namespace Niagara
                             particle.Velocity.z *= damping;
                             break;
                         }
+                        case ModuleKind::CurlNoiseForce: {
+                            // Curl of a periodic vector potential, normalized by its spatial frequency.
+                            const float frequency = module.Secondary[0];
+                            const float phase = static_cast<float>(Time()) * module.Secondary[1];
+                            const float x = particle.Position.x * frequency + phase;
+                            const float y = particle.Position.y * frequency + phase * 1.31f;
+                            const float z = particle.Position.z * frequency + phase * 0.79f;
+                            const float strength = value[0] * StepSeconds;
+                            particle.Velocity.x += (std::cos(x + y) - std::cos(z + x)) * strength;
+                            particle.Velocity.y += (std::cos(y + z) - std::cos(x + y)) * strength;
+                            particle.Velocity.z += (std::cos(z + x) - std::cos(y + z)) * strength;
+                            break;
+                        }
                         case ModuleKind::Noise: {
                             const float f = module.Secondary[0], time = Time();
                             const float seed = float(particle.Id % 10000) * 0.61803399f;
@@ -1384,6 +1743,24 @@ namespace Niagara
                                               particle.InitialColor.z * color[2], particle.InitialColor.w * color[3]};
                             break;
                         }
+                        case ModuleKind::SplineFlow: {
+                            const float duration = (std::max)(value[3], StepSeconds);
+                            const float t = std::clamp(particle.Age / duration, 0.0f, 1.0f);
+                            const auto start = XMVectorSet(module.Secondary[0], module.Secondary[1], module.Secondary[2], 0);
+                            const auto end = XMVectorSet(value[0], value[1], value[2], 0);
+                            const auto up = XMVectorSet(0, module.Secondary[3], 0, 0);
+                            const auto position = XMVectorLerp(start, end, t) + up * (4 * t * (1 - t));
+                            const auto velocity = t < 1 ? (end - start + up * (4 * (1 - 2 * t))) / duration
+                                                        : XMVectorZero();
+                            XMStoreFloat3(&particle.Position, position - velocity * StepSeconds);
+                            XMStoreFloat3(&particle.Velocity, velocity);
+                            break;
+                        }
+                        case ModuleKind::PulseScale: {
+                            const float pulse = 0.5f - 0.5f * std::cos(XM_2PI * particle.Age * value[2]);
+                            particle.Size = particle.InitialSize * (std::max)(0.0f, std::lerp(value[0], value[1], pulse));
+                            break;
+                        }
                         case ModuleKind::ScaleOverLife:
                             particle.Size =
                                 (std::max)(0.0f, particle.InitialSize *
@@ -1397,7 +1774,13 @@ namespace Niagara
                                 particle.Position.y = value[0];
                                 if (particle.Velocity.y < 0)
                                 {
-                                    particle.Velocity.y = -particle.Velocity.y * value[1];
+                                    if (-particle.Velocity.y > particle.ImpactSpeed)
+                                {
+                                    particle.ImpactSpeed = -particle.Velocity.y;
+                                    particle.ImpactVelocity = particle.Velocity;
+                                    particle.ImpactNormal = {0, 1, 0};
+                                }
+                                particle.Velocity.y = -particle.Velocity.y * value[1];
                                 }
                             }
                             break;
@@ -1416,7 +1799,35 @@ namespace Niagara
                 particle.Position.z += particle.Velocity.z * StepSeconds;
                 for (const auto& module : emitter.Modules)
                 {
-                    if (module.Enabled && module.Kind == ModuleKind::GroundCollision)
+                    if (module.Enabled && module.Kind == ModuleKind::SurfaceSlide)
+                    {
+                        const auto value = Values(module, emitterIndex);
+                        const auto planeNormal = XMVectorSet(value[0], value[1], value[2], 0);
+                        const float length = XMVectorGetX(XMVector3Length(planeNormal));
+                        if (length < 1e-5f)
+                        {
+                            continue;
+                        }
+                        const auto normal = XMVectorScale(planeNormal, 1.0f / length);
+                        const auto position = XMLoadFloat3(&particle.Position);
+                        const auto velocity = XMLoadFloat3(&particle.Velocity);
+                        const float distance = XMVectorGetX(XMVector3Dot(normal, position)) - value[3];
+                        const float normalSpeed = XMVectorGetX(XMVector3Dot(normal, velocity));
+                        if (distance <= 0 && normalSpeed <= 0)
+                        {
+                            if (-normalSpeed > particle.ImpactSpeed)
+                            {
+                                particle.ImpactSpeed = -normalSpeed;
+                                particle.ImpactVelocity = particle.Velocity;
+                                XMStoreFloat3(&particle.ImpactNormal, normal);
+                            }
+                            const float friction = std::exp(-module.Secondary[0] * StepSeconds);
+                            XMStoreFloat3(&particle.Position, XMVectorSubtract(position, XMVectorScale(normal, distance)));
+                            XMStoreFloat3(&particle.Velocity, XMVectorScale(
+                                XMVectorSubtract(velocity, XMVectorScale(normal, normalSpeed)), friction));
+                        }
+                    }
+                    else if (module.Enabled && module.Kind == ModuleKind::GroundCollision)
                     {
                         const auto value = Values(module, emitterIndex);
                         if (particle.Position.y < value[0])
@@ -1424,9 +1835,71 @@ namespace Niagara
                             particle.Position.y = value[0];
                             if (particle.Velocity.y < 0)
                             {
+                                if (-particle.Velocity.y > particle.ImpactSpeed)
+                                {
+                                    particle.ImpactSpeed = -particle.Velocity.y;
+                                    particle.ImpactVelocity = particle.Velocity;
+                                    particle.ImpactNormal = {0, 1, 0};
+                                }
                                 particle.Velocity.y = -particle.Velocity.y * value[1];
                             }
                         }
+                    }
+                }
+            }
+            if (!depthCollisions.empty() && depthCollisions[emitterIndex].Enabled)
+            {
+                const auto& collision = depthCollisions[emitterIndex];
+                CollideSceneDepth(particle, *m_SceneDepth, XMLoadFloat4x4(&collision.World),
+                                  XMLoadFloat4x4(&collision.Inverse), collision.Settings);
+            }
+            if (particle.ImpactSpeed > 0)
+            {
+                const auto normal = XMLoadFloat3(&particle.ImpactNormal);
+                const auto tangent = XMLoadFloat3(&particle.ImpactVelocity) + normal * particle.ImpactSpeed;
+                for (const auto& module : emitter.Modules)
+                {
+                    if (!module.Enabled || module.Kind != ModuleKind::ImpactSplitBurst)
+                    {
+                        continue;
+                    }
+                    const auto value = Values(module, emitterIndex);
+                    if (particle.ImpactSpeed < (std::max)(value[2], 1e-5f))
+                    {
+                        continue;
+                    }
+                    for (size_t group = 0; group < 2; ++group)
+                    {
+                        const auto target = static_cast<size_t>(module.Secondary[group]);
+                        const auto count = static_cast<uint32_t>(std::clamp(value[group], 0.0f, float(MaxParticleCount)));
+                        const auto& destination = m_System.Emitters[target];
+                        if (!count || !active(destination) || phase < destination.Start || phase >= destination.End ||
+                            (!m_System.Loop && m_Step >= cycleSteps) || events.size() >= MaxParticleCount)
+                        {
+                            continue;
+                        }
+                        auto position = XMLoadFloat3(&particle.Position);
+                        auto velocity = (group == 0 ? tangent : tangent + normal * particle.ImpactSpeed) *
+                                        (std::max)(0.0f, value[3]);
+                        if (emitter.LocalSpace != destination.LocalSpace)
+                        {
+                            auto transform = XMLoadFloat4x4(&m_Transform);
+                            if (destination.LocalSpace)
+                            {
+                                const float determinant = XMVectorGetX(XMMatrixDeterminant(transform));
+                                if (!std::isfinite(determinant) || std::abs(determinant) < 1e-8f)
+                                {
+                                    continue;
+                                }
+                                transform = XMMatrixInverse(nullptr, transform);
+                            }
+                            position = XMVector3TransformCoord(position, transform);
+                            velocity = XMVector3TransformNormal(velocity, transform);
+                        }
+                        Event event{target, count, {}, {}};
+                        XMStoreFloat3(&event.Position, position);
+                        XMStoreFloat3(&event.Velocity, velocity);
+                        events.push_back(event);
                     }
                 }
             }
@@ -1487,7 +1960,7 @@ namespace Niagara
         }
         for (const auto& event : events)
         {
-            Spawn(event.Emitter, event.Count, &event.WorldPosition);
+            Spawn(event.Emitter, event.Count, &event.Position, nullptr, &event.Velocity);
         }
         ++m_Step;
     }
@@ -1621,6 +2094,10 @@ namespace Niagara
                 value["end"] = emitter.End;
                 value["maxParticles"] = emitter.MaxParticles;
                 value["renderer"] = static_cast<int>(emitter.Renderer);
+                if (emitter.Material)
+                {
+                    value["material"] = FormatAssetHandle(emitter.Material);
+                }
                 value["backend"] = static_cast<int>(emitter.Simulation);
                 value["modules"] = Json::Value(Json::arrayValue);
                 for (const auto& module : emitter.Modules)
@@ -1799,6 +2276,21 @@ namespace Niagara
                 emitter.End = value["end"].asFloat();
                 emitter.MaxParticles = value["maxParticles"].asUInt();
                 emitter.Renderer = static_cast<RendererKind>(value["renderer"].asInt());
+                if (value.isMember("material"))
+                {
+                    if (!value["material"].isString())
+                    {
+                        diagnostic = "Invalid Niagara emitter material reference.";
+                        return false;
+                    }
+                    const auto text = value["material"].asString();
+                    emitter.Material = ParseAssetHandle(text);
+                    if (!emitter.Material && text != FormatAssetHandle(0))
+                    {
+                        diagnostic = "Invalid Niagara emitter material GUID.";
+                        return false;
+                    }
+                }
                 emitter.Simulation = static_cast<Backend>(value["backend"].asInt());
                 for (const auto& item : value["modules"])
                 {

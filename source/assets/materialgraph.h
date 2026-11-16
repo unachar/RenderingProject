@@ -158,7 +158,20 @@ enum class MaterialNodeKind
     RenderRadialPulse,
     RenderFlowUV,
     ToonShading,
-    LiveToonShading
+    LiveToonShading,
+    FlipbookUV,
+    DissolveEdge,
+    PingPong,
+    AtlasFrameBlend,
+    DeriveNormalZ,
+    DepthFade,
+    TwoSidedSign,
+    AntialiasedTextureMask,
+    LiveToonFaceShadow,
+    LiveToonHairHighlight,
+    ParallaxOcclusionMapping,
+    DisplacementMapping,
+    ParticleAttribute
 };
 
 // Convert To Solid の方式（node.Value[0]）
@@ -191,6 +204,7 @@ inline bool UsesNodeTexture(MaterialNodeKind kind)
 {
     return kind == MaterialNodeKind::TextureSample || kind == MaterialNodeKind::ConvertToTexture ||
            kind == MaterialNodeKind::ConvertToSolid || kind == MaterialNodeKind::TriplanarTexture ||
+           kind == MaterialNodeKind::ParallaxOcclusionMapping || kind == MaterialNodeKind::DisplacementMapping ||
            IsConvertTextureNode(kind);
 }
 
@@ -256,6 +270,8 @@ enum class MaterialOutputPin : size_t
     Absorption,
     ShadingStrength,
     Shading,
+    POM,
+    Displacement,
     Count
 };
 

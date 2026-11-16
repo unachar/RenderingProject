@@ -1027,6 +1027,20 @@ namespace
     {
         const uint64_t pin = node.SplitPins[component];
         const char* name = ComponentName(component);
+        if (node.Kind == Kind::DissolveEdge && component < 2)
+        {
+            name = component == 0 ? "Mask" : "Edge";
+        }
+        else if (node.Kind == Kind::ParticleAttribute && component < 4)
+        {
+            constexpr const char* labels[] = {"Normalized Age", "Speed", "Custom X", "Custom Y"};
+            name = labels[component];
+        }
+        else if (node.Kind == Kind::AtlasFrameBlend && component < 3)
+        {
+            constexpr const char* labels[] = {"Frame A", "Frame B", "Blend"};
+            name = labels[component];
+        }
         const int available = static_cast<int>(document.Graph.ResolveOutputType(node.Id));
         const bool missing = node.Kind != Kind::BreakVector ? component >= static_cast<size_t>((std::max)(available, 1))
                                                             : available > 1 && component >= static_cast<size_t>(available);
@@ -1461,6 +1475,8 @@ namespace
                 break;
             }
             case Kind::TextureSample:
+            case Kind::ParallaxOcclusionMapping:
+            case Kind::DisplacementMapping:
             case Kind::TriplanarTexture: {
                 auto path = MaterialManager::Registry().Resolve(node.Texture).filename().string();
                 if (path.empty())
@@ -1486,6 +1502,17 @@ namespace
                         }
                     }
                     ImGui::EndDragDropTarget();
+                }
+                if (node.Kind == Kind::ParallaxOcclusionMapping)
+                {
+                    ImGui::TextDisabled("高さマップを設定し、Material Output > POM に接続");
+                    CanvasTooltip("POM ピンへ接続すると、マテリアルの UV と視線を使って高さマップを評価します。");
+                    break;
+                }
+                if (node.Kind == Kind::DisplacementMapping)
+                {
+                    ImGui::TextDisabled("Material Output > Displacement Mapping に接続");
+                    break;
                 }
                 // UE の Sampler Type（Color = sRGB / Normal = 法線マップ / Linear = マスク・高さ）
                 static const char* samplers[] = {"Sampler: Color", "Sampler: Normal", "Sampler: Linear"};

@@ -27,6 +27,7 @@ struct VirtualGeometryBuildConfig
     float ColorWeight = 0.25f;
     float TargetRelativeError = 1.0f;
     float BoundaryEpsilon = 1e-5f;
+    uint32_t PreSubdivisionLevels = 0;
 };
 
 enum class GeometryRenderingMode

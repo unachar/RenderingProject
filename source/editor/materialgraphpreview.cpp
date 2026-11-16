@@ -362,6 +362,7 @@ namespace MaterialGraphPreview
         struct OutputInfo
         {
             bool Height = false;
+            const MaterialGraphNode* POM = nullptr;
             bool Normal = false;
             bool OpacityMask = false;
             bool Transmission = false;
@@ -376,6 +377,7 @@ namespace MaterialGraphPreview
             };
             OutputInfo info;
             info.Height = ResolveSource(graph, output, PinIndex(Pin::Height)) != nullptr;
+            info.POM = ResolveSource(graph, output, PinIndex(Pin::POM));
             info.Normal = used(Pin::Normal);
             info.OpacityMask = used(Pin::OpacityMask);
             info.Transmission = used(Pin::Transmission);
@@ -395,8 +397,25 @@ namespace MaterialGraphPreview
             Context c = base;
             const bool heightLinked = info.Height;
             const bool normalLinked = info.Normal;
+            const auto* pom = info.POM;
+            const auto sampleHeight = [&](float u, float v) {
+                if (pom)
+                {
+                    float height = 1.0f;
+                    evaluator.SampleHeight(pom->Texture, u, v, height);
+                    return height;
+                }
+                return evaluator.InputAt(output, PinIndex(Pin::Height), u, v).V[0];
+            };
             float depth = 0.0f;
-            if (heightLinked)
+            int steps = 24;
+            if (pom && pom->Texture)
+            {
+                evaluator.Reset(c);
+                depth = std::clamp(evaluator.Input(*pom, 2, 0).V[0], 0.0f, 0.2f);
+                steps = static_cast<int>(std::clamp(evaluator.Input(*pom, 3, 0).V[0], 8.0f, 64.0f));
+            }
+            else if (!pom && heightLinked)
             {
                 evaluator.Reset(c);
                 depth = std::clamp(evaluator.Input(output, PinIndex(Pin::ParallaxDepth), 0).V[0], 0.0f, 0.2f);
@@ -412,16 +431,13 @@ namespace MaterialGraphPreview
                     const float fade = std::clamp((vn - 0.02f) / 0.13f, 0.0f, 1.0f);
                     const float scale = depth * fade * fade * (3.0f - 2.0f * fade) / (std::max)(vn, 0.1f);
                     const float offset[2] = {vt * scale, vb * scale};
-                    const int steps = 24;
                     float previous = 0.0f;
                     float hitLayer = 1.0f;
                     for (int i = 0; i <= steps; ++i)
                     {
                         const float layer = static_cast<float>(i) / steps;
-                        const float h = Saturate(evaluator
-                                                     .InputAt(output, PinIndex(Pin::Height), base.UV[0] - offset[0] * layer,
-                                                              base.UV[1] - offset[1] * layer)
-                                                     .V[0]);
+                        const float h = Saturate(sampleHeight(base.UV[0] - offset[0] * layer,
+                                                              base.UV[1] - offset[1] * layer));
                         const float difference = (1.0f - h) - layer;
                         if (difference <= 0.0f)
                         {
@@ -442,9 +458,9 @@ namespace MaterialGraphPreview
             if (!normalLinked && depth > 0.0f)
             {
                 const float e = 1.0f / 256.0f;
-                const float h0 = evaluator.InputAt(output, PinIndex(Pin::Height), c.UV[0], c.UV[1]).V[0];
-                const float hu = evaluator.InputAt(output, PinIndex(Pin::Height), c.UV[0] + e, c.UV[1]).V[0];
-                const float hv = evaluator.InputAt(output, PinIndex(Pin::Height), c.UV[0], c.UV[1] + e).V[0];
+                const float h0 = sampleHeight(c.UV[0], c.UV[1]);
+                const float hu = sampleHeight(c.UV[0] + e, c.UV[1]);
+                const float hv = sampleHeight(c.UV[0], c.UV[1] + e);
                 tangentNormal[0] = -(hu - h0) / e * depth;
                 tangentNormal[1] = -(hv - h0) / e * depth;
                 hasTangentNormal = true;
@@ -1200,6 +1216,11 @@ namespace MaterialGraphPreview
             {
                 case Kind::UV:
                 case Kind::TextureCoordinate:
+                case Kind::DepthFade:
+                case Kind::TwoSidedSign:
+                case Kind::AntialiasedTextureMask:
+                case Kind::FlipbookUV:
+                case Kind::ParallaxOcclusionMapping:
                 case Kind::RenderFlowUV:
                 case Kind::RenderRadialPulse:
                 case Kind::Panner:
@@ -1756,26 +1777,61 @@ namespace MaterialGraphPreview
         // ---- 8 / 10 / 11: Height（POM）と深さ / ステップ
         {
             const auto* height = source(Pin::Height);
-            ChannelMatch match;
-            if (!height || IsUniform(graph, *height))
+            const auto* pom = source(Pin::POM);
+            if (pom)
             {
-                setSlot(MaterialTextureSlot::Height, 0);
-            }
-            else if (MatchTextureChannel(graph, reader, height, match) && match.Channel == 0 &&
-                     fabsf(match.Factor - 1.0f) < 1e-4f)
-            {
-                setSlot(MaterialTextureSlot::Height, match.Texture);
+                setSlot(MaterialTextureSlot::Height, pom->Texture);
+                evaluator.Reset(neutral);
+                result.Data.ParallaxDepth = pom->Texture ? std::clamp(evaluator.Input(*pom, 2, 0).V[0], 0.0f, 0.2f) : 0;
+                result.Data.ParallaxSteps = std::clamp(evaluator.Input(*pom, 3, 0).V[0], 8.0f, 64.0f);
+                if (!pom->Texture)
+                {
+                    result.Notes.push_back("POM ノードに高さマップを設定してください。");
+                }
             }
             else
             {
-                useBaked(MaterialTextureSlot::Height);
+                ChannelMatch match;
+                if (!height || IsUniform(graph, *height))
+                {
+                    setSlot(MaterialTextureSlot::Height, 0);
+                }
+                else if (MatchTextureChannel(graph, reader, height, match) && match.Channel == 0 &&
+                         fabsf(match.Factor - 1.0f) < 1e-4f)
+                {
+                    setSlot(MaterialTextureSlot::Height, match.Texture);
+                }
+                else
+                {
+                    useBaked(MaterialTextureSlot::Height);
+                }
+                const bool depthLinked = scalarPin(Pin::ParallaxDepth, 0.0f, 0.2f, result.Data.ParallaxDepth);
+                scalarPin(Pin::ParallaxSteps, 8.0f, 1024.0f, result.Data.ParallaxSteps);
+                if (height && !IsUniform(graph, *height) && !depthLinked && result.Data.ParallaxDepth <= 0.0f)
+                {
+                    result.Data.ParallaxDepth = 0.05f;
+                    result.Notes.push_back("Height: Parallax Depth が 0 だったので 0.05 にしました（Parallax Depth ピンで変更できます）");
+                }
             }
-            const bool depthLinked = scalarPin(Pin::ParallaxDepth, 0.0f, 0.2f, result.Data.ParallaxDepth);
-            scalarPin(Pin::ParallaxSteps, 8.0f, 1024.0f, result.Data.ParallaxSteps);
-            if (height && !IsUniform(graph, *height) && !depthLinked && result.Data.ParallaxDepth <= 0.0f)
+        }
+        result.Data.DisplacementMap = 0;
+        result.Data.DisplacementScale = 0;
+        result.Data.DisplacementScroll = {};
+        if (const auto* displacement = source(Pin::Displacement))
+        {
+            evaluator.Reset(neutral);
+            result.Data.DisplacementMap = displacement->Texture;
+            if (displacement->Texture)
             {
-                result.Data.ParallaxDepth = 0.05f;
-                result.Notes.push_back("Height: Parallax Depth が 0 だったので 0.05 にしました（Parallax Depth ピンで変更できます）");
+                result.Data.DisplacementScale =
+                    std::clamp(evaluator.Input(*displacement, 0, 0).V[0], -100.0f, 100.0f);
+                result.Data.DisplacementScroll = {
+                    std::clamp(evaluator.Input(*displacement, 1, 0).V[0], -10.0f, 10.0f),
+                    std::clamp(evaluator.Input(*displacement, 2, 0).V[0], -10.0f, 10.0f)};
+            }
+            else
+            {
+                result.Notes.push_back("Displacement Mapping ノードに高さマップを設定してください。");
             }
         }
         // ---- 12〜17: 屈折 / 透過 / 吸収 / シェーディング強度

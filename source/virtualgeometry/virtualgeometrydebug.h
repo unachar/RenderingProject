@@ -46,7 +46,7 @@ namespace VirtualGeometryDebug
 {
     struct Preferences
     {
-        bool HierarchyBounds = false, Wireframe = false, SelectedOnly = true;
+        bool HierarchyBounds = false, Wireframe = false, SelectedOnly = false;
         int HierarchyLevel = 0;
         int SourceLOD = 0;
         int Limit = 512;

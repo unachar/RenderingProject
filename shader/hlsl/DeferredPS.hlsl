@@ -23,6 +23,25 @@ SamplerState g_SamplerState : register(s0);
 #include "GeometricSpecularAA.hlsli"
 #endif
 
+#if defined(SHADER_GPU_DRIVEN)
+#if defined(MESHLET_DEBUG) || defined(NATIVE_GEOMETRY_DEBUG)
+cbuffer GeometryVisualization : register(b6)
+{
+    uint GeometryDebugView;
+}
+#endif
+
+GBufferOutput DebugGeometryGBuffer(PSInput3D input, float3 color)
+{
+    GBufferOutput output = (GBufferOutput)0;
+    output.Color = float4(color, 1);
+    output.Normal = MakeGBufferNormal(normalize(input.Normal));
+    output.Depth = saturate(input.Position.z);
+    output.EmissionAO.a = 1;
+    return output;
+}
+#endif
+
 GBufferOutput ShadeGBuffer(PSInput3D In, bool frontFace)
 {
 #if GEOMETRIC_SPECULAR_AA
@@ -50,6 +69,20 @@ GBufferOutput ShadeGBuffer(PSInput3D In, bool frontFace)
         discard;
     }
 #endif
+#if defined(MESHLET_DEBUG) || defined(NATIVE_GEOMETRY_DEBUG)
+    if (GeometryDebugView != 0)
+    {
+        return DebugGeometryGBuffer(In, In.Diffuse.rgb);
+    }
+#endif
+    if (VisibilityDebugMode != 0)
+    {
+        uint4 visibility = gVisibilityDebug[In.InstanceID];
+        const float3 palette[8] = {float3(0.1, 1, 0.2), float3(0.1, 0.5, 1), float3(1, 0.8, 0.1),
+                                   float3(1, 0.3, 0.1), float3(0.7, 0.2, 1), float3(0.2, 1, 1),
+                                   float3(1, 0.2, 0.7), float3(0.8, 0.8, 0.8)};
+        return DebugGeometryGBuffer(In, VisibilityDebugMode == 2 ? palette[min(visibility.z, 7u)] : palette[0]);
+    }
     int UseTexture = (metadata.z & 1u) != 0;
     int FlipNormal = 0;
     int ShaderClass = metadata.w;
@@ -103,6 +136,8 @@ GBufferOutput ShadeGBuffer(PSInput3D In, bool frontFace)
     [branch] if (MaterialGraphProgramSlot(assetMaterial) != 0u)
     {
         MaterialGraphVmInput graphInput;
+        graphInput.FaceSign = frontFace ? 1.0f : -1.0f;
+        graphInput.DepthSeparation = 1e20f;
         graphInput.WorldPos = In.WorldPos;
         graphInput.PixelPos = In.Position.xy;
 #ifdef SHADER_GPU_DRIVEN
@@ -232,16 +267,6 @@ GBufferOutput ShadeGBuffer(PSInput3D In, bool frontFace)
     // POM セルフシャドウ（主光源）。
     WriteAssetParallaxSelfShadow(pom, In.WorldPos, g_SamplerState, output.Shadow, output.Material.a);
     output.Color.a = 1.0f;
-#ifdef SHADER_GPU_DRIVEN
-    if (VisibilityDebugMode != 0)
-    {
-        uint4 visibility = gVisibilityDebug[In.InstanceID];
-        const float3 palette[8] = {float3(0.1, 1, 0.2), float3(0.1, 0.5, 1),  float3(1, 0.8, 0.1),
-                                   float3(1, 0.3, 0.1), float3(0.7, 0.2, 1),  float3(0.2, 1, 1),
-                                   float3(1, 0.2, 0.7), float3(0.8, 0.8, 0.8)};
-        output.Color.rgb = VisibilityDebugMode == 2 ? palette[min(visibility.z, 7u)] : float3(0.1, 1, 0.2);
-    }
-#endif
     return output;
 }
 

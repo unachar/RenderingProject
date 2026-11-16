@@ -1,6 +1,7 @@
 #include "pch.h"
 #include "noisecachebindings.h"
 #include "meshshaderrenderer.h"
+#include "renderersettings.h"
 #include "meshlets/meshletmanager.h"
 #include "graphicsdevice.h"
 #include "graphicslog.h"
@@ -18,7 +19,32 @@
 #include "virtualgeometry/virtualgeometrystreaming.h"
 #include "virtualgeometry/virtualgeometrybinning.h"
 #include "lightingresources.h"
+#include "materialmanager.h"
+#include "world.h"
+#include <bit>
 #include <unordered_set>
+
+namespace
+{
+    bool MeshDebugRequested()
+    {
+        const auto& mesh = MeshShaderRenderer::GetSettings();
+        const auto& native = VirtualGeometryTraversal::GetSettings();
+        return mesh.Colors || mesh.MeshletBounds || mesh.ClusterBounds || mesh.ConeAxes || native.LevelColors ||
+               native.View != VirtualGeometryTraversal::DebugView::None;
+    }
+}
+
+bool RendererSettings::GetComputeGBufferEnabled()
+{
+    return s_ComputeGBufferEnabled && !(MeshShaderRenderer::Supported() && MeshDebugRequested()) &&
+           !SceneHasMaterialAssets();
+}
+
+bool RendererSettings::IsGeometryDebugActive()
+{
+    return MeshDebugRequested() || GPUVisibility::GetSettings().DebugMode != 0;
+}
 
 namespace MeshShaderRenderer
 {
@@ -169,14 +195,14 @@ namespace MeshShaderRenderer
             opaque[1].InitAsDescriptorTable(1, &cbv);
             opaque[2].InitAsShaderResourceView(30);
             opaque[3].InitAsShaderResourceView(31);
-            opaque[4].InitAsDescriptorTable(1, &textures, D3D12_SHADER_VISIBILITY_PIXEL);
+            opaque[4].InitAsDescriptorTable(1, &textures);
             opaque[5].InitAsConstants(3, 5);
             opaque[6].InitAsShaderResourceView(32, 0, D3D12_SHADER_VISIBILITY_PIXEL);
             for (uint32_t i = 0; i < 6; ++i)
             {
                 opaque[7 + i].InitAsShaderResourceView(33 + i);
             }
-            opaque[13].InitAsConstants(1, 6);
+            opaque[13].InitAsConstants(3, 6);
             CD3DX12_DESCRIPTOR_RANGE pages;
             pages.Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, VirtualGeometryStreaming::MaximumSlots, 0, 2);
             opaque[14].InitAsShaderResourceView(39);
@@ -468,7 +494,8 @@ namespace MeshShaderRenderer
     {
         const auto& state = Data();
         return GetGeometryRenderingMode() != GeometryRenderingMode::Legacy && state.Supported &&
-               state.Options.Enabled && !state.Failed && state.NativeOpaquePSO && state.NativeVelocityPSO;
+               !RendererSettings::GetComputeGBufferEnabled() && (state.Options.Enabled || MeshDebugRequested()) &&
+               !state.Failed && state.NativeOpaquePSO && state.NativeVelocityPSO;
     }
 
     void Prepare(RenderGraph& graph, RenderGraph::ResourceHandle instances, RenderGraph::ResourceHandle objects,
@@ -478,8 +505,8 @@ namespace MeshShaderRenderer
     {
         auto& s = Data();
         s.Active = false;
-        if (GetGeometryRenderingMode() == GeometryRenderingMode::Legacy || !s.Options.Enabled || !s.Supported ||
-            s.Failed)
+        if (GetGeometryRenderingMode() == GeometryRenderingMode::Legacy ||
+            (!s.Options.Enabled && !MeshDebugRequested()) || !s.Supported || s.Failed)
         {
             VirtualGeometryTraversal::InvalidateHistory();
             return;
@@ -772,7 +799,7 @@ namespace MeshShaderRenderer
                 const uint32_t limits[] = {FrameConstants::g_kTEXTURE_SRV_START_INDEX,
                                            static_cast<uint32_t>(TextureManager::GetDefaultTextureIndex()) -
                                                FrameConstants::g_kTEXTURE_SRV_START_INDEX,
-                                           static_cast<uint32_t>(GPUVisibility::GetSettings().DebugMode)};
+                                           GPUVisibility::ShadingDebugMode()};
                 commands->SetGraphicsRoot32BitConstants(5, 3, limits, 0);
                 ID3D12Resource* resources[] = {MeshletManager::MeshletBuffer().Resource(),
                                                MeshletManager::VertexBuffer().Resource(),
@@ -784,14 +811,18 @@ namespace MeshShaderRenderer
                 {
                     commands->SetGraphicsRootShaderResourceView(7 + i, resources[i]->GetGPUVirtualAddress());
                 }
-                commands->SetGraphicsRoot32BitConstant(13, data.Options.Colors, 0);
                 commands->SetGraphicsRootConstantBufferView(17,
                                                             LightingResources::GetCurrentLightConstantBufferAddress());
                 if (phase != VirtualGeometryTraversal::RasterPhase::Second)
                 {
+                    commands->SetGraphicsRoot32BitConstant(13, 0, 0);
                     commands->SetPipelineState(velocity ? data.VelocityFallbackPSO.Get() : data.FallbackPSO.Get());
                     commands->ExecuteIndirect(data.FallbackSignature.Get(), data.ObjectCapacity,
                                               Current().Fallback.Resource(), 0, data.Count, 0);
+                    const auto view = VirtualGeometryTraversal::GetSettings().View;
+                    const bool meshletColors =
+                        data.Options.Colors || view == VirtualGeometryTraversal::DebugView::Cluster;
+                    commands->SetGraphicsRoot32BitConstant(13, meshletColors, 0);
                     commands->SetPipelineState(velocity ? data.VelocityPSO.Get() : data.OpaquePSO.Get());
                     commands->ExecuteIndirect(data.MeshSignature.Get(), 1, Current().Arguments.Resource(), 0, nullptr,
                                               0);
@@ -812,11 +843,31 @@ namespace MeshShaderRenderer
                 }
                 const auto& visualization = VirtualGeometryTraversal::GetSettings();
                 uint32_t debugView = static_cast<uint32_t>(visualization.View);
-                if (!debugView && visualization.LevelColors)
+                if (!debugView && data.Options.Colors)
+                {
+                    debugView = static_cast<uint32_t>(VirtualGeometryTraversal::DebugView::Cluster);
+                }
+                if (!debugView && (visualization.LevelColors || GPUVisibility::GetSettings().DebugMode == 2))
                 {
                     debugView = static_cast<uint32_t>(VirtualGeometryTraversal::DebugView::LOD);
                 }
-                commands->SetGraphicsRoot32BitConstant(13, debugView, 0);
+                const auto displacementTextures = MaterialManager::DisplacementTextures();
+                std::vector<D3D12_RESOURCE_BARRIER> displacementBarriers;
+                for (auto* texture : displacementTextures)
+                {
+                    displacementBarriers.push_back(CD3DX12_RESOURCE_BARRIER::Transition(
+                        texture, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE));
+                }
+                if (!displacementBarriers.empty())
+                {
+                    commands->ResourceBarrier(static_cast<UINT>(displacementBarriers.size()), displacementBarriers.data());
+                }
+                const float time = MaterialManager::GraphTime();
+                const float previousTime = (std::max)(0.0f, time - World::GetDeltaTime());
+                const uint32_t geometryConstants[] = {debugView, std::bit_cast<uint32_t>(time),
+                                                     std::bit_cast<uint32_t>(previousTime)};
+                commands->SetGraphicsRoot32BitConstants(13, 3, geometryConstants, 0);
                 commands->SetGraphicsRootShaderResourceView(
                     14, VirtualGeometryStreaming::ResidencyBuffer().Resource()->GetGPUVirtualAddress());
                 commands->SetGraphicsRootDescriptorTable(15, VirtualGeometryStreaming::PageDescriptors());
@@ -849,6 +900,14 @@ namespace MeshShaderRenderer
                     commands->ExecuteIndirect(data.MeshSignature.Get(), 1,
                                               VirtualGeometryTraversal::ArgumentBuffer(phase).Resource(),
                                               VirtualGeometryTraversal::ArgumentOffset(phase), nullptr, 0);
+                }
+                if (!displacementBarriers.empty())
+                {
+                    for (auto& barrier : displacementBarriers)
+                    {
+                        std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+                    }
+                    commands->ResourceBarrier(static_cast<UINT>(displacementBarriers.size()), displacementBarriers.data());
                 }
             });
         if (!graph.Compile() || !graph.Execute(list))
@@ -1025,9 +1084,10 @@ namespace MeshShaderRenderer
 
     void EndFrame()
     {
-        VirtualGeometryTraversal::EndFrame();
-        Data().DebugRecords.clear();
         const auto& options = Data().Options;
+        VirtualGeometryTraversal::EndFrame(Data().Active &&
+                                           (options.MeshletBounds || options.ClusterBounds || options.ConeAxes));
+        Data().DebugRecords.clear();
         if (!Data().Active ||
             (!options.DebugReadback && !options.MeshletBounds && !options.ClusterBounds && !options.ConeAxes))
         {

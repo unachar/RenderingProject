@@ -73,6 +73,8 @@ struct GPUMaterialData
     uint32_t ShaderMode = 0;
     uint32_t Padding[2]{};
     array<DirectX::XMFLOAT4, GpuSceneMaterialParameterVectors> ShadingParameters{};
+    DirectX::XMFLOAT4 Displacement{-1, 0, 0, 0}; // texture descriptor, scale, UV scroll
+
 };
 
 static_assert(sizeof(GPUInstanceData) == 240);
@@ -83,7 +85,7 @@ static_assert(offsetof(GPUInstanceData, MeshIndex) == 128);
 static_assert(offsetof(GPUInstanceData, BoundsCenter) == 144);
 static_assert(offsetof(GPUInstanceData, LocalCenter) == 176);
 static_assert(sizeof(GPUMeshData) == 64);
-static_assert(sizeof(GPUMaterialData) == 3184); // HLSL: GPU_SCENE_MATERIAL_STRIDE
+static_assert(sizeof(GPUMaterialData) == 3200); // HLSL: GPU_SCENE_MATERIAL_STRIDE
 static_assert(offsetof(GPUMaterialData, ShadingParameters) == 64);
 
 struct GpuSceneStatistics

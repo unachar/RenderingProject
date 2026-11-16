@@ -15,6 +15,7 @@ class ScenePasses : protected RenderTargets
     static void EndStaticShadowPass();
     static void EndShadowPass();
     static void EndShadowPassBatch();
+    static ID3D12Resource* SceneDepthForReadback(D3D12_RESOURCE_STATES& state);
     static void BeginEditorSceneOverlayPass();
     static void DrawForwardPlusTransparency();
     static void EndEditorSceneOverlayPass();

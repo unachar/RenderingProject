@@ -33,8 +33,9 @@ VirtualGeometryBuildConfig VGImportSettings::BuildConfig() const
         config.TargetRelativeError = LODError;
     }
     // すべてのプリセットで、実行環境の Mesh Shader 出力上限を守る。
+    config.PreSubdivisionLevels = PreSubdivisionLevels;
     config.MaxClusterVertices = std::min(config.MaxClusterVertices, 64u);
-    config.MaxClusterTriangles = std::min(config.MaxClusterTriangles, 124u);
+    config.MaxClusterTriangles = std::min(config.MaxClusterTriangles, DynamicSubdivision ? 16u : 124u);
     return config;
 }
 
@@ -61,10 +62,10 @@ namespace VirtualGeometryImport
         {
             std::ostringstream output;
             output.imbue(std::locale::classic());
-            output << std::setprecision(9) << "VGSETTINGS 1\n"
+            output << std::setprecision(9) << "VGSETTINGS 3\n"
                    << settings.Enabled << ' ' << settings.BackgroundBuild << ' '
                    << static_cast<uint32_t>(settings.Quality) << ' ' << settings.PositionError << ' '
-                   << settings.LODError << ' ' << settings.StreamingPriority << '\n';
+                   << settings.LODError << ' ' << settings.StreamingPriority << ' ' << settings.PreSubdivisionLevels << ' ' << settings.DynamicSubdivision << '\n';
             const auto& c = settings.Custom;
             output << c.MaxClusterTriangles << ' ' << c.MaxClusterVertices << ' ' << c.TargetClustersPerGroup << ' '
                    << c.MaxHierarchyLevels << ' ' << c.SimplificationRatio << ' ' << c.ConeWeight << ' '
@@ -75,7 +76,7 @@ namespace VirtualGeometryImport
 
         bool Valid(const VGImportSettings& settings, std::string& error)
         {
-            if (settings.Quality > VGQuality::Custom || settings.StreamingPriority > 2 ||
+            if (settings.Quality > VGQuality::Custom || settings.StreamingPriority > 2 || settings.PreSubdivisionLevels > 3 ||
                 !std::isfinite(settings.PositionError) || settings.PositionError < 0 ||
                 !std::isfinite(settings.LODError) || settings.LODError < 0)
             {
@@ -103,9 +104,12 @@ namespace VirtualGeometryImport
         uint32_t version = 0;
         uint32_t quality = 0;
         auto& c = parsed.Custom;
-        if (!(input >> magic >> version) || magic != "VGSETTINGS" || version != 1 ||
+        if (!(input >> magic >> version) || magic != "VGSETTINGS" || (version < 1 || version > 3) ||
             !(input >> parsed.Enabled >> parsed.BackgroundBuild >> quality >> parsed.PositionError >> parsed.LODError >>
-              parsed.StreamingPriority >> c.MaxClusterTriangles >> c.MaxClusterVertices >> c.TargetClustersPerGroup >>
+              parsed.StreamingPriority) ||
+            (version >= 2 && !(input >> parsed.PreSubdivisionLevels)) ||
+            (version >= 3 && !(input >> parsed.DynamicSubdivision)) ||
+            !(input >> c.MaxClusterTriangles >> c.MaxClusterVertices >> c.TargetClustersPerGroup >>
               c.MaxHierarchyLevels >> c.SimplificationRatio >> c.ConeWeight >> c.NormalWeight >> c.TexCoordWeight >>
               c.ColorWeight >> c.TargetRelativeError >> c.BoundaryEpsilon))
         {

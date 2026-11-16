@@ -83,6 +83,7 @@ namespace VirtualGeometryTraversal
     GpuSceneBuffer& ArgumentBuffer();
     GpuSceneBuffer& SuccessBuffer();
     const std::array<uint32_t, 64>& DebugCounters();
-    void EndFrame();
+    const std::vector<VisibleVirtualCluster>& DebugVisibleClusters();
+    void EndFrame(bool captureBounds);
     void Shutdown();
 } // 名前空間 VirtualGeometryTraversal の終わり。

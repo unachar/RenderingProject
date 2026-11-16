@@ -19,6 +19,7 @@ namespace GPUVisibility
     };
 
     Settings& GetSettings();
+    uint32_t ShadingDebugMode();
     DirectX::XMFLOAT4X4 CullingViewProjection();
     vector<uint32_t> LODMeshes(uint32_t group);
     uint32_t RegisterLODGroup(const array<uint32_t, Visibility::MaxLODs>& meshes,

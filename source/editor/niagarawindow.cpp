@@ -8,6 +8,7 @@
 #include "niagararenderer.h"
 #include "../effects/niagarascene.h"
 #include "proceduralio.h"
+#include "materialmanager.h"
 #include "../../External/imgui-node-editor/imgui_node_editor.h"
 #include <imgui.h>
 #include <imgui_internal.h>
@@ -711,12 +712,15 @@ namespace
         {
             return module.ExecutionStage;
         }
-        if (module.Kind == ModuleKind::SpawnRate || module.Kind == ModuleKind::Burst)
+        if (module.Kind == ModuleKind::SpawnRate || module.Kind == ModuleKind::Burst ||
+            module.Kind == ModuleKind::SpawnPerUnit || module.Kind == ModuleKind::BeatBurst ||
+            module.Kind == ModuleKind::VFXDistanceBudget)
         {
             return Stage::EmitterUpdate;
         }
         if (module.Kind == ModuleKind::Initialize || module.Kind == ModuleKind::Velocity ||
-            module.Kind == ModuleKind::ConeVelocity)
+            module.Kind == ModuleKind::ConeVelocity || module.Kind == ModuleKind::BoxLocation ||
+            module.Kind == ModuleKind::StaticMeshLocation || module.Kind == ModuleKind::SkeletalMeshLocation)
         {
             return Stage::ParticleSpawn;
         }
@@ -1025,7 +1029,7 @@ namespace
             case ModuleKind::CustomGraph: {
                 int attribute = static_cast<int>(module.Target);
                 if (module.ExecutionStage <= Stage::ParticleUpdate &&
-                    ImGui::Combo("書き込み属性", &attribute, "Position\0Velocity\0Color\0Size\0Lifetime\0"))
+                    ImGui::Combo("書き込み属性", &attribute, "Position\0Velocity\0Color\0Size\0Lifetime\0Custom X\0Custom Y\0"))
                 {
                     module.Target = static_cast<Attribute>(attribute);
                     changed = true;
@@ -1066,6 +1070,103 @@ namespace
             case ModuleKind::Drag:
                 changed |= ImGui::DragFloat("抵抗係数", &module.Value[0], 0.01f, 0.0f, 100.0f, "%.2f",
                                             ImGuiSliderFlags_AlwaysClamp);
+                break;
+            case ModuleKind::SceneDepthCollision:
+                changed |= ImGui::SliderFloat("反発係数", &module.Value[0], 0.0f, 1.0f);
+                changed |= ImGui::DragFloat("表面からの間隔", &module.Value[1], 0.005f, 0.0f, 10.0f,
+                                            "%.3f", ImGuiSliderFlags_AlwaysClamp);
+                changed |= ImGui::DragFloat("最大貫通補正距離", &module.Value[2], 0.01f, 0.0f, 100.0f,
+                                            "%.3f", ImGuiSliderFlags_AlwaysClamp);
+                break;
+            case ModuleKind::ImpactSplitBurst: {
+                const char* targetLabels[] = {"火花の発生先番号", "破片の発生先番号"};
+                const char* countLabels[] = {"火花の数", "破片の数"};
+                for (int i = 0; i < 2; ++i)
+                {
+                    int target = static_cast<int>(module.Secondary[i]);
+                    int count = static_cast<int>(module.Value[i]);
+                    if (ImGui::DragInt(targetLabels[i], &target, 1, 0, 255, "%d", ImGuiSliderFlags_AlwaysClamp))
+                    {
+                        module.Secondary[i] = static_cast<float>(target);
+                        changed = true;
+                    }
+                    if (ImGui::DragInt(countLabels[i], &count, 1, 0, 10000, "%d", ImGuiSliderFlags_AlwaysClamp))
+                    {
+                        module.Value[i] = static_cast<float>(count);
+                        changed = true;
+                    }
+                }
+                changed |= ImGui::DragFloat("最低衝突速度", &module.Value[2], 0.01f, 0.01f, 1000.0f,
+                                            "%.2f", ImGuiSliderFlags_AlwaysClamp);
+                changed |= ImGui::DragFloat("初速への加算倍率", &module.Value[3], 0.01f, 0, 10.0f,
+                                            "%.2f", ImGuiSliderFlags_AlwaysClamp);
+                break;
+            }
+            case ModuleKind::StaticMeshLocation:
+                changed |= ImGui::DragFloat("法線方向の初速", &module.Value[0], 0.01f);
+                ImGui::TextWrapped("同じエンティティの静的モデルを発生元にします。速度を設定するモジュールの後に置くと、法線方向の速度が加算されます。");
+                break;
+            case ModuleKind::SkeletalMeshLocation: {
+                int bone = static_cast<int>(module.Value[0]);
+                if (ImGui::DragInt("ボーン番号 (-1 = ランダム)", &bone, 1, -1, 65535))
+                {
+                    module.Value[0] = static_cast<float>(bone);
+                    changed = true;
+                }
+                ImGui::TextWrapped("同じエンティティのアニメーションモデルのボーンを発生元にします。");
+                break;
+            }
+            case ModuleKind::SplineFlow:
+                changed |= ImGui::DragFloat3("始点", module.Secondary.data(), 0.01f);
+                changed |= ImGui::DragFloat3("終点", module.Value.data(), 0.01f);
+                changed |= ImGui::DragFloat("弧の高さ", &module.Secondary[3], 0.01f);
+                changed |= ImGui::DragFloat("移動時間 (秒)", &module.Value[3], 0.01f, 0.02f, 1000.0f,
+                                            "%.2f", ImGuiSliderFlags_AlwaysClamp);
+                break;
+            case ModuleKind::SurfaceSlide:
+                changed |= ImGui::DragFloat3("平面の法線", module.Value.data(), 0.01f);
+                changed |= ImGui::DragFloat("原点からの距離", &module.Value[3], 0.01f);
+                changed |= ImGui::DragFloat("摩擦", &module.Secondary[0], 0.01f, 0.0f, 100.0f, "%.2f",
+                                            ImGuiSliderFlags_AlwaysClamp);
+                break;
+            case ModuleKind::VFXDistanceBudget:
+                changed |= ImGui::DragFloat("間引きを始める距離", &module.Value[0], 0.1f, 0.0f, 100000.0f,
+                                            "%.2f", ImGuiSliderFlags_AlwaysClamp);
+                changed |= ImGui::DragFloat("最小密度に達する距離", &module.Value[1], 0.1f, 0.01f, 100000.0f,
+                                            "%.2f", ImGuiSliderFlags_AlwaysClamp);
+                changed |= ImGui::SliderFloat("遠距離の発生倍率", &module.Value[2], 0.0f, 1.0f);
+                break;
+            case ModuleKind::BeatBurst:
+                changed |= ImGui::DragFloat("拍の強度", &module.Value[0], 0.01f, 0.0f, 1.0f, "%.2f",
+                                            ImGuiSliderFlags_AlwaysClamp);
+                changed |= ImGui::DragFloat("最大発生数", &module.Secondary[0], 1.0f, 0.0f, 10000.0f, "%.0f",
+                                            ImGuiSliderFlags_AlwaysClamp);
+                changed |= ImGui::DragFloat("発生しきい値", &module.Secondary[1], 0.01f, 0.01f, 1.0f, "%.2f",
+                                            ImGuiSliderFlags_AlwaysClamp);
+                break;
+            case ModuleKind::PulseScale:
+                changed |= ImGui::DragFloat("最小スケール", &module.Value[0], 0.01f, 0.0f, 100.0f, "%.2f",
+                                            ImGuiSliderFlags_AlwaysClamp);
+                changed |= ImGui::DragFloat("最大スケール", &module.Value[1], 0.01f, 0.0f, 100.0f, "%.2f",
+                                            ImGuiSliderFlags_AlwaysClamp);
+                changed |= ImGui::DragFloat("周波数 (Hz)", &module.Value[2], 0.01f, 0.0f, 100.0f, "%.2f",
+                                            ImGuiSliderFlags_AlwaysClamp);
+                break;
+            case ModuleKind::SpawnPerUnit:
+                changed |= ImGui::DragFloat("距離あたりの発生数", &module.Value[0], 0.1f, 0.0f, 10000.0f, "%.2f",
+                                            ImGuiSliderFlags_AlwaysClamp);
+                changed |= ImGui::DragFloat("テレポート判定距離", &module.Secondary[0], 0.1f, 0.01f, 100000.0f, "%.2f",
+                                            ImGuiSliderFlags_AlwaysClamp);
+                break;
+            case ModuleKind::BoxLocation:
+                changed |= ImGui::DragFloat3("ボックスの半サイズ", module.Value.data(), 0.01f, 0.0f, 10000.0f,
+                                             "%.2f", ImGuiSliderFlags_AlwaysClamp);
+                break;
+            case ModuleKind::CurlNoiseForce:
+                changed |= ImGui::DragFloat("強度", &module.Value[0], 0.01f);
+                changed |= ImGui::DragFloat("空間周波数", &module.Secondary[0], 0.01f, 0.001f, 1000.0f, "%.2f",
+                                            ImGuiSliderFlags_AlwaysClamp);
+                changed |= ImGui::DragFloat("変化速度", &module.Secondary[1], 0.01f);
                 break;
             case ModuleKind::Noise:
                 changed |= ImGui::DragFloat3("揺らぎの加速度", module.Value.data(), 0.01f);
@@ -1148,6 +1249,33 @@ namespace
             {
                 emitter->Renderer = static_cast<RendererKind>(renderer);
                 changed = true;
+            }
+            const auto materialPath = emitter->Material
+                ? MaterialManager::Registry().Resolve(emitter->Material).filename().string()
+                : std::string("マテリアルをドロップ");
+            ImGui::Button(materialPath.c_str());
+            if (ImGui::BeginDragDropTarget())
+            {
+                if (const auto* payload = ImGui::AcceptDragDropPayload(AssetPayloadType);
+                    payload && payload->DataSize == sizeof(AssetDragPayload))
+                {
+                    const auto& asset = *static_cast<const AssetDragPayload*>(payload->Data);
+                    if (asset.Type == AssetType::Material)
+                    {
+                        emitter->Material = asset.Handle;
+                        changed = true;
+                    }
+                }
+                ImGui::EndDragDropTarget();
+            }
+            if (emitter->Material)
+            {
+                ImGui::SameLine();
+                if (ImGui::SmallButton("解除##NiagaraMaterial"))
+                {
+                    emitter->Material = 0;
+                    changed = true;
+                }
             }
             changed |= ImGui::DragFloat("開始 (秒)", &emitter->Start, 0.01f, 0.0f, document.Data.Duration, "%.2f",
                                         ImGuiSliderFlags_AlwaysClamp);

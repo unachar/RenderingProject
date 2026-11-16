@@ -9,7 +9,7 @@ SamplerState Sampler : register(s0);
 #include "MaterialSurface.hlsli"
 #include "NormalMapDecode.hlsli"
 
-PS_OUTPUT_GEOMETRY_DEPTH main(PSInput3D input)
+PS_OUTPUT_GEOMETRY_DEPTH main(PSInput3D input, bool frontFace : SV_IsFrontFace)
 {
     PS_OUTPUT_GEOMETRY_DEPTH output;
 
@@ -44,6 +44,8 @@ PS_OUTPUT_GEOMETRY_DEPTH main(PSInput3D input)
     [branch] if (MaterialGraphProgramSlot(assetMaterial) != 0u)
     {
         MaterialGraphVmInput graphInput;
+        graphInput.FaceSign = frontFace ? 1.0f : -1.0f;
+        graphInput.DepthSeparation = 1e20f;
         graphInput.WorldPos = input.WorldPos;
         graphInput.PixelPos = input.Position.xy;
         MaterialGraphSetObject(graphInput, World, ObjectBoundsCenter.xyz,

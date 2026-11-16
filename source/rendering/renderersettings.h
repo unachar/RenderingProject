@@ -92,10 +92,8 @@ class RendererSettings
 
     // 詰め込んだ可視性データには発光と AO のチャンネルがない。マテリアルアセットがあるシーンは
     // 本番のラスタ GBuffer 生成を使い、ユーザーの設定自体は保持する。
-    static bool GetComputeGBufferEnabled()
-    {
-        return s_ComputeGBufferEnabled && !SceneHasMaterialAssets();
-    }
+    static bool GetComputeGBufferEnabled();
+    static bool IsGeometryDebugActive();
 
     static bool GetAuthoredComputeGBufferEnabled()
     {

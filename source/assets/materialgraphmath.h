@@ -42,7 +42,7 @@ namespace MaterialGraphMath
     // 未接続の入力が「定数」ではなく、ピクセル / 時間の値を使うピン（UE と同じ挙動）
     inline SpecialInput DefaultInput(Kind kind, size_t input)
     {
-        if (kind == Kind::RenderFlowUV && input == 0)
+        if ((kind == Kind::RenderFlowUV || kind == Kind::FlipbookUV || kind == Kind::ParallaxOcclusionMapping) && input == 0)
         {
             return SpecialInput::UV;
         }
@@ -704,7 +704,30 @@ namespace MaterialGraphMath
 
     inline const char* HlslHelpers()
     {
-        return "float MG_RenderSoftBand(float v,float c,float w,float f) { float t=saturate((abs(v-c)-max(w,0))/max(f,1e-5)); return 1-t*t*(3-2*t); }\n"
+        return "float2 MG_ParallaxUV(Texture2D<float4> tex,SamplerState samplerState,float2 uv,float3 view,float depth,float count) { "
+               "if(view.z<=0||depth<=0) return uv; int steps=(int)clamp(count,8,64); "
+               "float2 delta=view.xy*clamp(depth,0,0.2)/max(view.z,0.1)/steps; "
+               "float previous=0; for(int i=0;i<=steps;++i) { float2 sampleUV=uv-delta*i; "
+               "float difference=(float)i/steps-(1-saturate(tex.SampleLevel(samplerState,sampleUV,0).r)); "
+               "if(difference>=0) return sampleUV+delta*saturate(difference/max(difference-previous,1e-5)); "
+               "previous=difference; } return uv-delta*steps; }\n"
+               "float MG_LiveToonFaceShadow(float left,float right,float3 light,float softness) { "
+               "float front=light.z/max(length(light.xz),1e-5); float sdf=light.x<0?left:right; "
+               "float edge=0.5-0.5*front; float w=max(softness,1e-5); return 1-smoothstep(edge-w,edge+w,sdf); }\n"
+               "float MG_LiveToonHairHighlight(float3 strand,float3 view,float3 light,float shift,float width,float softness) { "
+               "float3 halfVector=view+light; float d=abs(dot(strand,halfVector)/max(length(strand)*length(halfVector),1e-5)-shift); "
+               "float w=max(width,0); return 1-smoothstep(w,w+max(softness,1e-5),d); }\n"
+               "float2 MG_FlipbookUV(float2 uv,float columns,float rows,float frame) { "
+               "float2 grid=max(floor(float2(columns,rows)),1); frame=clamp(floor(frame),0,grid.x*grid.y-1); "
+               "return (uv+float2(fmod(frame,grid.x),floor(frame/grid.x)))/grid; }\n"
+               "float2 MG_DissolveEdge(float mask,float progress,float width) { float d=mask-progress; "
+               "float keep=step(0,d); return float2(keep,keep*(1-saturate(d/max(width,1e-5)))); }\n"
+               "float3 MG_AtlasFrameBlend(float frame,float count) { count=max(1,floor(count)); "
+               "float wrapped=frame-count*floor(frame/count); float first=floor(wrapped); "
+               "return float3(first,fmod(first+1,count),frac(wrapped)); }\n"
+               "float3 MG_DeriveNormalZ(float2 xy) { return float3(xy,sqrt(max(0,1-dot(xy,xy)))); }\n"
+               "float MG_PingPong(float cycles) { return 1-abs(2*frac(cycles)-1); }\n"
+               "float MG_RenderSoftBand(float v,float c,float w,float f) { float t=saturate((abs(v-c)-max(w,0))/max(f,1e-5)); return 1-t*t*(3-2*t); }\n"
                "float MG_RenderRadialPulse(float3 p,float phase,float f,float w) { return MG_RenderSoftBand(frac(length(p)*f-phase+0.5),0.5,clamp(w,0,0.5),0.05); }\n"
                "float2 MG_RenderFlowUV(float2 uv,float2 flow,float t,float d) { return uv+flow*t+sin(float2(uv.y*6.283185307+t,uv.x*6.283185307-t))*d; }\n"
                "float3 MG_ReflectVector(float3 i,float3 n) { float q=dot(n,n); return q>1e-8?i-2*dot(i,n)*n/q:i; }\n"

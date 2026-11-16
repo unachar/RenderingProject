@@ -54,6 +54,18 @@ namespace Niagara
         LimitVelocity,
         RenderRadialWave,
         RenderSpeedColor,
+        CurlNoiseForce,
+        BoxLocation,
+        SpawnPerUnit,
+        BeatBurst,
+        PulseScale,
+        VFXDistanceBudget,
+        SurfaceSlide,
+        SplineFlow,
+        StaticMeshLocation,
+        SkeletalMeshLocation,
+        ImpactSplitBurst,
+        SceneDepthCollision,
         Count
     };
     enum class Attribute
@@ -62,7 +74,9 @@ namespace Niagara
         Velocity,
         Color,
         Size,
-        Lifetime
+        Lifetime,
+        CustomX,
+        CustomY
     };
     enum class Stage
     {
@@ -116,6 +130,7 @@ namespace Niagara
         float Start = 0, End = 5;
         uint32_t MaxParticles = 10000;
         RendererKind Renderer = RendererKind::Sprite;
+        AssetHandle Material = 0;
         Backend Simulation = Backend::CPU;
         std::vector<Module> Modules;
     };
@@ -134,6 +149,9 @@ namespace Niagara
     struct Particle
     {
         DirectX::XMFLOAT3 Position{}, Velocity{};
+        DirectX::XMFLOAT3 ImpactNormal{}, ImpactVelocity{};
+        float ImpactSpeed = 0;
+        DirectX::XMFLOAT2 Custom{};
         DirectX::XMFLOAT4 Color{1, 1, 1, 1};
         float Size = 0.1f, Age = 0, Lifetime = 2;
         uint64_t EmitterId = 0, Id = 0;
@@ -141,12 +159,37 @@ namespace Niagara
         DirectX::XMFLOAT4 InitialColor{1, 1, 1, 1};
     };
 
+    struct SpawnTriangle
+    {
+        DirectX::XMFLOAT3 A, B, C;
+        float CumulativeArea = 0;
+    };
+
+    struct SceneDepthSnapshot
+    {
+        DirectX::XMFLOAT4X4 ViewProjection{}, InverseViewProjection{};
+        const float* Pixels = nullptr;
+        uint32_t Width = 0, Height = 0, RowStride = 0;
+    };
+
     class Runtime
     {
       public:
         void Reset(const System& system);
+        void SetSceneDepth(const SceneDepthSnapshot* depth) { m_SceneDepth = depth; }
+        void SetStaticSpawnSurface(const std::vector<SpawnTriangle>* triangles) { m_StaticSpawnSurface = triangles; }
+        void SetSkeletalSpawnPoints(const std::vector<DirectX::XMFLOAT3>* points) { m_SkeletalSpawnPoints = points; }
         void Seek(float time);
         void Advance(float seconds);
+        bool SetUserFloat(const std::string& name, float value);
+        void SetCameraPosition(const DirectX::XMFLOAT3* position)
+        {
+            m_HasCameraPosition = position != nullptr;
+            if (position)
+            {
+                m_CameraPosition = *position;
+            }
+        }
 
         void SetTransform(const DirectX::XMFLOAT4X4& transform)
         {
@@ -187,7 +230,9 @@ namespace Niagara
 
       private:
         void Step();
-        void Spawn(size_t emitter, uint32_t count, const DirectX::XMFLOAT3* position = nullptr);
+        void Spawn(size_t emitter, uint32_t count, const DirectX::XMFLOAT3* position = nullptr,
+                   const DirectX::XMFLOAT3* worldOffset = nullptr,
+                   const DirectX::XMFLOAT3* eventVelocity = nullptr);
         std::array<float, 4> Values(const Module& module, size_t emitter) const;
         void ApplyGraph(const Module& module, Particle& particle, size_t emitter);
         void ExecuteParameterModule(const Module& module, size_t emitter);
@@ -204,6 +249,13 @@ namespace Niagara
         double m_Accumulator = 0;
         std::string m_Diagnostic;
         bool m_Failed = false;
+        const SceneDepthSnapshot* m_SceneDepth = nullptr;
+        const std::vector<SpawnTriangle>* m_StaticSpawnSurface = nullptr;
+        const std::vector<DirectX::XMFLOAT3>* m_SkeletalSpawnPoints = nullptr;
+        DirectX::XMFLOAT3 m_CameraPosition{};
+        bool m_HasCameraPosition = false;
+        DirectX::XMFLOAT3 m_PreviousSpawnOrigin{};
+        bool m_HasPreviousSpawnOrigin = false;
         DirectX::XMFLOAT4X4 m_Transform{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
     };
 

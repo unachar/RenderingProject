@@ -273,6 +273,17 @@ namespace MaterialGraphEval
         }
     }
 
+    bool Evaluator::SampleHeight(AssetHandle texture, float u, float v, float& height) const
+    {
+        float sample[4]{};
+        if (!texture || !m_Sampler || !m_Sampler(texture, u, v, true, sample))
+        {
+            return false;
+        }
+        height = std::clamp(sample[0], 0.0f, 1.0f);
+        return true;
+    }
+
     Evaluator::Evaluator(const MaterialGraph& graph, const Topology& topology, TextureSampler sampler)
         : m_Graph(graph), m_Topology(topology), m_Sampler(std::move(sampler))
     {
@@ -1190,6 +1201,114 @@ namespace MaterialGraphEval
                     result.V[component] = incident.V[component] - scale * normal.V[component];
                 }
                 return result;
+            }
+            case Kind::FlipbookUV: {
+                const auto uv = Input(node, 0, depth);
+                const float columns = (std::max)(1.0f, std::floor(Input(node, 1, depth).V[0]));
+                const float rows = (std::max)(1.0f, std::floor(Input(node, 2, depth).V[0]));
+                const float frame = std::clamp(std::floor(Input(node, 3, depth).V[0]), 0.0f, columns * rows - 1);
+                result.V[0] = (uv.V[0] + std::fmod(frame, columns)) / columns;
+                result.V[1] = (uv.V[1] + std::floor(frame / columns)) / rows;
+                break;
+            }
+            case Kind::DissolveEdge: {
+                const float delta = Input(node, 0, depth).V[0] - Input(node, 1, depth).V[0];
+                const float width = (std::max)(Input(node, 2, depth).V[0], 1e-5f);
+                result.V[0] = delta >= 0 ? 1.0f : 0.0f;
+                result.V[1] = result.V[0] * (1 - std::clamp(delta / width, 0.0f, 1.0f));
+                break;
+            }
+            case Kind::AtlasFrameBlend: {
+                const float count = (std::max)(1.0f, std::floor(Input(node, 1, depth).V[0]));
+                const float frame = Input(node, 0, depth).V[0];
+                const float wrapped = frame - count * std::floor(frame / count);
+                const float current = std::floor(wrapped);
+                result.V[0] = current;
+                result.V[1] = current + 1 < count ? current + 1 : 0;
+                result.V[2] = wrapped - current;
+                break;
+            }
+            case Kind::ParallaxOcclusionMapping: {
+                result = Promote(Input(node, 0, depth), 2);
+                const auto view = Input(node, 1, depth);
+                const float amount = std::clamp(Input(node, 2, depth).V[0], 0.0f, 0.2f);
+                if (!m_Sampler || !node.Texture || view.V[2] <= 0 || amount <= 0)
+                {
+                    break;
+                }
+                const int steps = static_cast<int>(std::clamp(Input(node, 3, depth).V[0], 8.0f, 64.0f));
+                const float scale = amount / ((std::max)(view.V[2], 0.1f) * steps);
+                const float du = view.V[0] * scale, dv = view.V[1] * scale;
+                float previous = 0;
+                for (int i = 0; i <= steps; ++i)
+                {
+                    const float u = result.V[0] - du * i, v = result.V[1] - dv * i;
+                    float height[4]{};
+                    if (!m_Sampler(node.Texture, u, v, true, height))
+                    {
+                        break;
+                    }
+                    const float difference = float(i) / steps - (1 - std::clamp(height[0], 0.0f, 1.0f));
+                    if (difference >= 0)
+                    {
+                        const float blend = std::clamp(difference / (std::max)(difference - previous, 1e-5f), 0.0f, 1.0f);
+                        result.V[0] = u + du * blend;
+                        result.V[1] = v + dv * blend;
+                        break;
+                    }
+                    previous = difference;
+                }
+                break;
+            }
+            case Kind::LiveToonFaceShadow: {
+                const auto light = Input(node, 2, depth);
+                const float front = light.V[2] / (std::max)(std::hypot(light.V[0], light.V[2]), 1e-5f);
+                const float sdf = Input(node, light.V[0] < 0 ? 0 : 1, depth).V[0];
+                const float edge = 0.5f - 0.5f * front;
+                const float width = (std::max)(Input(node, 3, depth).V[0], 1e-5f);
+                const float t = std::clamp((sdf - edge + width) / (2 * width), 0.0f, 1.0f);
+                result.V[0] = 1 - t * t * (3 - 2 * t);
+                break;
+            }
+            case Kind::LiveToonHairHighlight: {
+                const auto strand = Input(node, 0, depth);
+                const auto view = Input(node, 1, depth);
+                const auto light = Input(node, 2, depth);
+                const float x = view.V[0] + light.V[0], y = view.V[1] + light.V[1], z = view.V[2] + light.V[2];
+                const float scale = std::hypot(strand.V[0], strand.V[1], strand.V[2]) * std::hypot(x, y, z);
+                const float cosine = (strand.V[0] * x + strand.V[1] * y + strand.V[2] * z) / (std::max)(scale, 1e-5f);
+                result.V[0] = GraphMath::RenderSoftBand(cosine, Input(node, 3, depth).V[0],
+                                                       Input(node, 4, depth).V[0], Input(node, 5, depth).V[0]);
+                break;
+            }
+            case Kind::ParticleAttribute:
+                std::copy(m_Context.ParticleAttributes.begin(), m_Context.ParticleAttributes.end(), result.V);
+                break;
+            case Kind::DepthFade:
+                result.V[0] = Input(node, 0, depth).V[0];
+                break;
+            case Kind::TwoSidedSign:
+                result.V[0] = 1;
+                break;
+            case Kind::AntialiasedTextureMask: {
+                const float mask = Input(node, 0, depth).V[0];
+                const float threshold = Input(node, 1, depth).V[0];
+                const float width = std::abs(Shifted(node, 0, 0, depth).V[0] - mask) +
+                                    std::abs(Shifted(node, 0, 1, depth).V[0] - mask);
+                result.V[0] = std::clamp(0.5f + (mask - threshold) / (std::max)(width, 1e-5f), 0.0f, 1.0f);
+                break;
+            }
+            case Kind::DeriveNormalZ: {
+                const auto xy = Input(node, 0, depth);
+                result.V[0] = xy.V[0];
+                result.V[1] = xy.V[1];
+                result.V[2] = std::sqrt((std::max)(0.0f, 1 - xy.V[0] * xy.V[0] - xy.V[1] * xy.V[1]));
+                break;
+            }
+            case Kind::PingPong: {
+                const float cycles = Input(node, 0, depth).V[0];
+                result.V[0] = 1 - std::abs(2 * (cycles - std::floor(cycles)) - 1);
+                break;
             }
             case Kind::RenderSoftBand:
                 result.V[0] = GraphMath::RenderSoftBand(Input(node, 0, depth).V[0], Input(node, 1, depth).V[0],

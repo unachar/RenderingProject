@@ -1,6 +1,8 @@
 #include "noise.hlsl"
 
 ByteAddressBuffer BaseVertices : register(t0);
+Texture2D<float> HeightMap : register(t1);
+SamplerState HeightSampler : register(s0);
 RWByteAddressBuffer CurrentVertices : register(u0);
 RWByteAddressBuffer PreviousVertices : register(u1);
 
@@ -15,6 +17,8 @@ cbuffer DeformationConstants : register(b0)
     MotionData Current;
     MotionData Previous;
     uint4 Geometry;
+    float4 Displacement;
+    float4 DisplacementPrevious;
 };
 
 float3 SpatialOffset(float3 position, MotionData motion, bool rest)
@@ -70,11 +74,24 @@ float3 DeformNormal(float3 position, float3 normal, MotionData motion)
     uint address = vertex * Geometry.y;
     float3 position = asfloat(BaseVertices.Load3(address));
     float3 normal = asfloat(BaseVertices.Load3(address + 12));
-    CurrentVertices.Store3(address, asuint(DeformPosition(position, Current)));
-    CurrentVertices.Store3(address + 12, asuint(DeformNormal(position, normal, Current)));
-    PreviousVertices.Store3(address, asuint(DeformPosition(position, Previous)));
-    PreviousVertices.Store3(address + 12, asuint(DeformNormal(position, normal, Previous)));
     uint2 texcoord = BaseVertices.Load2(address + 24);
+    float3 currentPosition = DeformPosition(position, Current);
+    float3 previousPosition = DeformPosition(position, Previous);
+    float3 currentNormal = DeformNormal(position, normal, Current);
+    float3 previousNormal = DeformNormal(position, normal, Previous);
+    if (Geometry.z != 0)
+    {
+        const float2 uv = asfloat(texcoord);
+        const float height = HeightMap.SampleLevel(HeightSampler, uv + Displacement.yz, 0);
+        const float previousHeight = HeightMap.SampleLevel(HeightSampler,
+            uv + float2(Displacement.w, DisplacementPrevious.x), 0);
+        currentPosition += currentNormal * (Displacement.x * height);
+        previousPosition += previousNormal * (Displacement.x * previousHeight);
+    }
+    CurrentVertices.Store3(address, asuint(currentPosition));
+    CurrentVertices.Store3(address + 12, asuint(currentNormal));
+    PreviousVertices.Store3(address, asuint(previousPosition));
+    PreviousVertices.Store3(address + 12, asuint(previousNormal));
     uint4 color = BaseVertices.Load4(address + 32);
     CurrentVertices.Store2(address + 24, texcoord);
     PreviousVertices.Store2(address + 24, texcoord);

@@ -51,8 +51,14 @@ struct GPUMaterialData
 };
 
 // SM 5.1 の StructuredBuffer 要素は 2048 バイトまで。既存のマテリアルには
-// 15 個のパーツ上書きと球面法線補間・ライブトゥーン拡張を含む3184バイトのキャッシュを生のSRVアクセスで扱う。
-#define GPU_SCENE_MATERIAL_STRIDE 3184u // 64 + 195 * 16（GPUMaterialData）
+// 15 個のパーツ上書きと球面法線補間・ライブトゥーン拡張・頂点変位を含む3200バイトのキャッシュを生のSRVアクセスで扱う。
+#define GPU_SCENE_MATERIAL_STRIDE 3200u
+#define GPU_SCENE_DISPLACEMENT_OFFSET 3184u
+
+float4 LoadSceneDisplacement(ByteAddressBuffer materials, uint materialId)
+{
+    return asfloat(materials.Load4(materialId * GPU_SCENE_MATERIAL_STRIDE + GPU_SCENE_DISPLACEMENT_OFFSET));
+}
 
 // インポスター置き換え（Flags ビット5 = アトラス準備済み。CPU は距離判定を行わない）。
 //   LodDistances.w      : 切替距離

@@ -4,6 +4,9 @@
 #include "componentmanager.h"
 #include "graphicsdevice.h"
 #include "modelmanager.h"
+#include "materialmanager.h"
+#include "texturemanager.h"
+#include "frameconstants.h"
 #include "world.h"
 #include "renderprofiler.h"
 #include <map>
@@ -29,6 +32,8 @@ namespace
         MotionConstants Current;
         MotionConstants Previous;
         XMUINT4 Geometry{};
+        XMFLOAT4 Displacement{}; // amplitude, current U, current V, previous U
+        XMFLOAT4 DisplacementPrevious{}; // previous V
     };
 
     static_assert(sizeof(Constants) <= kConstantSize);
@@ -36,11 +41,14 @@ namespace
     struct FrameGeometry
     {
         ComPtr<ID3D12Resource> Base;
+        ComPtr<ID3D12Resource> HeightMap;
         ComPtr<ID3D12Resource> Current;
         ComPtr<ID3D12Resource> Previous;
         ComPtr<ID3D12Resource> ConstantBuffer;
         D3D12_VERTEX_BUFFER_VIEW View{};
         UINT64 Revision = 0;
+        int StaticTexture = -1;
+        float StaticScale = 0;
     };
 
     struct History
@@ -70,12 +78,17 @@ namespace
         {
             return false;
         }
-        CD3DX12_ROOT_PARAMETER parameters[4];
+        CD3DX12_DESCRIPTOR_RANGE textureRange;
+        textureRange.Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 1);
+        CD3DX12_ROOT_PARAMETER parameters[5];
         parameters[0].InitAsShaderResourceView(0);
         parameters[1].InitAsUnorderedAccessView(0);
         parameters[2].InitAsUnorderedAccessView(1);
         parameters[3].InitAsConstantBufferView(0);
-        const CD3DX12_ROOT_SIGNATURE_DESC description(4, parameters);
+        parameters[4].InitAsDescriptorTable(1, &textureRange);
+        const CD3DX12_STATIC_SAMPLER_DESC sampler(0, D3D12_FILTER_MIN_MAG_MIP_LINEAR,
+            D3D12_TEXTURE_ADDRESS_MODE_WRAP, D3D12_TEXTURE_ADDRESS_MODE_WRAP, D3D12_TEXTURE_ADDRESS_MODE_WRAP);
+        const CD3DX12_ROOT_SIGNATURE_DESC description(5, parameters, 1, &sampler);
         ComPtr<ID3DBlob> serialized, errors;
         if (FAILED(D3D12SerializeRootSignature(&description, D3D_ROOT_SIGNATURE_VERSION_1, &serialized, &errors)) ||
             FAILED(device->CreateRootSignature(0, serialized->GetBufferPointer(), serialized->GetBufferSize(),
@@ -155,8 +168,25 @@ namespace
         return result;
     }
 
+    const MaterialRuntime* DisplacementMaterial(EntityID entity, size_t section)
+    {
+        if (!ComponentManager::HasComponent<MaterialComponent>(entity))
+        {
+            return nullptr;
+        }
+        const auto& material = ComponentManager::GetComponentUnchecked<MaterialComponent>(entity);
+        const AssetHandle handle = MaterialManager::Resolve(material, section).RuntimeHandle;
+        const auto* runtime = handle ? MaterialManager::FindRuntime(handle) : nullptr;
+        if (!runtime || !runtime->Editing.DisplacementMap || runtime->Editing.DisplacementScale == 0)
+        {
+            return nullptr;
+        }
+        return runtime;
+    }
+
     void DispatchGeometry(ID3D12GraphicsCommandList* commandList, const GeometryKey& key, ID3D12Resource* base,
-                          const D3D12_VERTEX_BUFFER_VIEW& view, const ProceduralMotionComponent& motion)
+                          const D3D12_VERTEX_BUFFER_VIEW& view, const ProceduralMotionComponent& motion,
+                          const MaterialRuntime* displacementRuntime)
     {
         if (!base || view.StrideInBytes != sizeof(Vertex) || view.SizeInBytes == 0)
         {
@@ -167,12 +197,41 @@ namespace
         {
             return;
         }
+        auto* heap = FrameConstants::GetCbvHeap();
+        if (!heap)
+        {
+            return;
+        }
+        const auto* displacement = displacementRuntime ? &displacementRuntime->Editing : nullptr;
+        const int texture = displacementRuntime ? displacementRuntime->DisplacementTextureDescriptor : -1;
+        auto heightMap = texture >= 0 ? TextureManager::GetTextureResource(texture) : nullptr;
+        const auto errorMap = TextureManager::GetTextureResource(TextureManager::GetErrorTextureIndex());
+        const bool useDisplacement = heightMap && heightMap.Get() != errorMap.Get();
+        const bool staticDisplacement = useDisplacement && !motion.Enabled &&
+            displacement->DisplacementScroll[0] == 0 && displacement->DisplacementScroll[1] == 0;
+        if (staticDisplacement && geometry.StaticTexture == texture && geometry.HeightMap.Get() == heightMap.Get() &&
+            geometry.StaticScale == displacement->DisplacementScale)
+        {
+            geometry.Revision = g_Revision;
+            return;
+        }
+
         History& history = g_History[key];
         Constants constants;
-        constants.Current = PackMotion(motion);
+        constants.Current = motion.Enabled ? PackMotion(motion) : MotionConstants{};
         const bool reset = !history.Valid || history.BaseAddress != view.BufferLocation || motion.Time < history.Time;
         constants.Previous = reset ? constants.Current : history.Motion;
-        constants.Geometry = {view.SizeInBytes / view.StrideInBytes, view.StrideInBytes, 0, 0};
+        constants.Geometry = {view.SizeInBytes / view.StrideInBytes, view.StrideInBytes, useDisplacement ? 1u : 0u, 0};
+        if (useDisplacement)
+        {
+            const double now = motion.Time;
+            const double previous = reset ? now : history.Time;
+            const auto offset = [&](size_t axis, double time) {
+                return static_cast<float>(std::remainder(displacement->DisplacementScroll[axis] * time, 1.0));
+            };
+            constants.Displacement = {displacement->DisplacementScale, offset(0, now), offset(1, now), offset(0, previous)};
+            constants.DisplacementPrevious.x = offset(1, previous);
+        }
         void* mapped = nullptr;
         const CD3DX12_RANGE noRead(0, 0);
         if (FAILED(geometry.ConstantBuffer->Map(0, &noRead, &mapped)))
@@ -186,6 +245,12 @@ namespace
         base->GetHeapProperties(&heapProperties, nullptr);
         const bool uploadBase = heapProperties.Type == D3D12_HEAP_TYPE_UPLOAD;
         vector<D3D12_RESOURCE_BARRIER> barriers;
+        if (useDisplacement)
+        {
+            barriers.push_back(CD3DX12_RESOURCE_BARRIER::Transition(heightMap.Get(),
+                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE));
+        }
         if (!uploadBase)
         {
             barriers.push_back(CD3DX12_RESOURCE_BARRIER::Transition(
@@ -204,6 +269,13 @@ namespace
         commandList->SetComputeRootUnorderedAccessView(1, geometry.Current->GetGPUVirtualAddress());
         commandList->SetComputeRootUnorderedAccessView(2, geometry.Previous->GetGPUVirtualAddress());
         commandList->SetComputeRootConstantBufferView(3, geometry.ConstantBuffer->GetGPUVirtualAddress());
+        ID3D12DescriptorHeap* heaps[]{heap};
+        commandList->SetDescriptorHeaps(1, heaps);
+        const UINT increment = GraphicsDevice::GetDevice()->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        const UINT descriptor = useDisplacement ? static_cast<UINT>(texture)
+                                                : static_cast<UINT>(TextureManager::GetDefaultTextureIndex());
+        commandList->SetComputeRootDescriptorTable(4,
+            CD3DX12_GPU_DESCRIPTOR_HANDLE(heap->GetGPUDescriptorHandleForHeapStart(), descriptor, increment));
         const UINT groups = (constants.Geometry.x + 63u) / 64u;
         commandList->Dispatch((min)(groups, 65535u), (groups + 65534u) / 65535u, 1);
         for (auto& barrier : barriers)
@@ -213,6 +285,9 @@ namespace
         commandList->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
         history = {view.BufferLocation, constants.Current, motion.Time, true};
         geometry.Revision = g_Revision;
+        geometry.HeightMap = std::move(heightMap);
+        geometry.StaticTexture = staticDisplacement ? texture : -1;
+        geometry.StaticScale = staticDisplacement ? displacement->DisplacementScale : 0;
         ++g_Dispatches;
     }
 
@@ -241,13 +316,35 @@ namespace
 
 bool VertexDeformation::IsRequested(EntityID entity)
 {
-    if (!Registry::IsAlive(entity) || !ComponentManager::HasComponent<ProceduralMotionComponent>(entity) ||
-        ComponentManager::HasComponent<AnimationModelComponent>(entity))
+    if (!Registry::IsAlive(entity) || ComponentManager::HasComponent<AnimationModelComponent>(entity))
     {
         return false;
     }
-    const auto& motion = ComponentManager::GetComponentUnchecked<ProceduralMotionComponent>(entity);
-    return motion.Enabled && motion.Target == Procedural::MotionTarget::MeshVertices;
+    if (ComponentManager::HasComponent<ProceduralMotionComponent>(entity))
+    {
+        const auto& motion = ComponentManager::GetComponentUnchecked<ProceduralMotionComponent>(entity);
+        if (motion.Enabled && motion.Target == Procedural::MotionTarget::MeshVertices)
+        {
+            return true;
+        }
+    }
+    if (DisplacementMaterial(entity, 0))
+    {
+        return true;
+    }
+    if (ComponentManager::HasComponent<StaticModelComponent>(entity) &&
+        ComponentManager::HasComponent<MaterialComponent>(entity))
+    {
+        const auto& slots = ComponentManager::GetComponentUnchecked<MaterialComponent>(entity).MaterialSlots;
+        for (size_t i = 1; i < slots.size(); ++i)
+        {
+            if (DisplacementMaterial(entity, i))
+            {
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 void VertexDeformation::PrepareFrame(ID3D12GraphicsCommandList* commandList, UINT frameIndex)
@@ -261,13 +358,36 @@ void VertexDeformation::PrepareFrame(ID3D12GraphicsCommandList* commandList, UIN
     }
     RenderProfiler::ScopedEvent profile("Procedural Vertices", commandList);
     set<GeometryKey> live;
+    set<EntityID> candidates;
     for (EntityID entity : World::GetView<ProceduralMotionComponent>())
+    {
+        candidates.insert(entity);
+    }
+    for (EntityID entity : World::GetView<MaterialComponent>())
+    {
+        const auto& material = ComponentManager::GetComponentUnchecked<MaterialComponent>(entity);
+        if (material.RuntimeHandle || !material.MaterialSlots.empty())
+        {
+            candidates.insert(entity);
+        }
+    }
+    for (EntityID entity : candidates)
     {
         if (!IsRequested(entity))
         {
             continue;
         }
-        const auto& motion = ComponentManager::GetComponentUnchecked<ProceduralMotionComponent>(entity);
+        ProceduralMotionComponent motion{};
+        motion.Enabled = false;
+        motion.Time = MaterialManager::GraphTime();
+        if (ComponentManager::HasComponent<ProceduralMotionComponent>(entity))
+        {
+            const auto& configured = ComponentManager::GetComponentUnchecked<ProceduralMotionComponent>(entity);
+            if (configured.Enabled && configured.Target == Procedural::MotionTarget::MeshVertices)
+            {
+                motion = configured;
+            }
+        }
         if (ComponentManager::HasComponent<StaticModelComponent>(entity))
         {
             const auto& modelComponent = ComponentManager::GetComponentUnchecked<StaticModelComponent>(entity);
@@ -279,9 +399,14 @@ void VertexDeformation::PrepareFrame(ID3D12GraphicsCommandList* commandList, UIN
             for (UINT meshIndex = 0; meshIndex < model->GetMeshCount(); ++meshIndex)
             {
                 const auto& mesh = model->GetMeshData(meshIndex);
+                const auto* displacement = DisplacementMaterial(entity, meshIndex);
+                if (!motion.Enabled && !displacement)
+                {
+                    continue;
+                }
                 GeometryKey key(entity, meshIndex, -1);
                 live.insert(key);
-                DispatchGeometry(commandList, key, mesh.VertexBuffer.Get(), mesh.VertexBufferView, motion);
+                DispatchGeometry(commandList, key, mesh.VertexBuffer.Get(), mesh.VertexBufferView, motion, displacement);
                 for (int outlineMode = 0; outlineMode < kToonOutlineModeCount; ++outlineMode)
                 {
                     if (!mesh.TeoVertexBuffers[outlineMode])
@@ -291,7 +416,7 @@ void VertexDeformation::PrepareFrame(ID3D12GraphicsCommandList* commandList, UIN
                     key = {entity, meshIndex, outlineMode};
                     live.insert(key);
                     DispatchGeometry(commandList, key, mesh.TeoVertexBuffers[outlineMode].Get(),
-                                     mesh.TeoVertexBufferViews[outlineMode], motion);
+                                     mesh.TeoVertexBufferViews[outlineMode], motion, displacement);
                 }
             }
         }
@@ -300,7 +425,7 @@ void VertexDeformation::PrepareFrame(ID3D12GraphicsCommandList* commandList, UIN
             const auto& mesh = ComponentManager::GetComponentUnchecked<MeshComponent>(entity);
             const GeometryKey key(entity, kPrimitiveMesh, -1);
             live.insert(key);
-            DispatchGeometry(commandList, key, mesh.VertexBuffer.Get(), mesh.VertexBufferView, motion);
+            DispatchGeometry(commandList, key, mesh.VertexBuffer.Get(), mesh.VertexBufferView, motion, DisplacementMaterial(entity, 0));
         }
     }
     // フェンスが完了したのは現在のフレームスロットだけ。他のスロットは安全になるまで旧バッファを保持する。
@@ -369,6 +494,30 @@ bool VertexDeformation::TryGetLocalBounds(EntityID entity, XMFLOAT3& center, XMF
     else
     {
         return false;
+    }
+    float displacementPadding = 0;
+    const auto* displacement = DisplacementMaterial(entity, 0);
+    if (displacement)
+    {
+        displacementPadding = std::abs(displacement->Editing.DisplacementScale);
+    }
+    if (ComponentManager::HasComponent<MaterialComponent>(entity))
+    {
+        const auto& material = ComponentManager::GetComponentUnchecked<MaterialComponent>(entity);
+        for (size_t i = 1; i < material.MaterialSlots.size(); ++i)
+        {
+            if (const auto* section = DisplacementMaterial(entity, i))
+            {
+                displacementPadding = (std::max)(displacementPadding, std::abs(section->Editing.DisplacementScale));
+            }
+        }
+    }
+    extents.x += displacementPadding;
+    extents.y += displacementPadding;
+    extents.z += displacementPadding;
+    if (!ComponentManager::HasComponent<ProceduralMotionComponent>(entity))
+    {
+        return true;
     }
     const auto& motion = ComponentManager::GetComponentUnchecked<ProceduralMotionComponent>(entity);
     const auto padding =

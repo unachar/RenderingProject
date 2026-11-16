@@ -1,19 +1,14 @@
-#define main VirtualGeometryMaterialMain
+#define NATIVE_GEOMETRY_DEBUG
+#define main ShadeNativeGeometry
 #include "GPUDrivenOpaquePS.hlsl"
 #undef main
 
-cbuffer NativeVisualization : register(b6)
-{
-    uint NativeLevelColors;
-}
-
 GBufferDepthOutput main(PSInput3D input, bool frontFace : SV_IsFrontFace)
 {
-    GBufferDepthOutput output = VirtualGeometryMaterialMain(input, frontFace);
-    if (NativeLevelColors != 0)
+    GBufferDepthOutput output = ShadeNativeGeometry(input, frontFace);
+    if (GeometryDebugView != 0)
     {
-        // テクスチャやライティングと独立して、選択レベルの色を直接出力する。
-        output.Color = float4(0, 0, 0, 1);
+        // Native cluster captures read the emission target.
         output.EmissionAO = float4(input.Diffuse.rgb, 1);
     }
     return output;

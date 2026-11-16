@@ -593,13 +593,49 @@ void GPUDrivenRenderer::UpdateGeometry(const StaticMeshData& mesh)
     }
 }
 
+namespace
+{
+    bool CanDrawNativeDisplacement(uint32_t entity)
+    {
+        if (!MeshShaderRenderer::NativeReady() || !VirtualGeometryTraversal::GetSettings().Enabled ||
+            !ComponentManager::HasComponent<StaticModelComponent>(entity))
+        {
+            return false;
+        }
+        if (ComponentManager::HasComponent<ProceduralMotionComponent>(entity))
+        {
+            const auto& motion = ComponentManager::GetComponentUnchecked<ProceduralMotionComponent>(entity);
+            if (motion.Enabled && motion.Target == Procedural::MotionTarget::MeshVertices)
+            {
+                return false;
+            }
+        }
+        const auto id = ComponentManager::GetComponentUnchecked<StaticModelComponent>(entity).ModelId;
+        const auto* model = ModelManager::GetStaticModel(id);
+        if (!model || !model->GetMeshCount())
+        {
+            return false;
+        }
+        for (UINT index = 0; index < model->GetMeshCount(); ++index)
+        {
+            const auto& mesh = model->GetMeshData(index);
+            if (!mesh.VirtualGeometrySettings.Enabled || !mesh.VirtualGeometryLODs[0])
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+}
+
 bool GPUDrivenRenderer::SupportsEntity(uint32_t entity)
 {
     const bool staticModel = ComponentManager::HasComponent<StaticModelComponent>(entity);
     const bool primitive = ComponentManager::HasComponent<MeshComponent>(entity) &&
                            ComponentManager::GetComponentUnchecked<MeshComponent>(entity).NaniteMesh != nullptr;
     if ((!staticModel && !primitive) || ComponentManager::HasComponent<AnimationModelComponent>(entity) ||
-        !ComponentManager::HasComponent<MaterialComponent>(entity) || VertexDeformation::IsRequested(entity))
+        !ComponentManager::HasComponent<MaterialComponent>(entity) ||
+        (VertexDeformation::IsRequested(entity) && !CanDrawNativeDisplacement(entity)))
     {
         return false;
     }
@@ -731,7 +767,8 @@ void GPUDrivenRenderer::Prepare(RenderGraph& graph, RenderGraph::ResourceHandle 
     state.Active = false;
     state.Calls = 0;
     state.SubmissionMs = 0;
-    const bool compatible = GetGeometryRenderingMode() != GeometryRenderingMode::Legacy && state.Enabled &&
+    const bool compatible = GetGeometryRenderingMode() != GeometryRenderingMode::Legacy &&
+                            (state.Enabled || RendererSettings::IsGeometryDebugActive()) &&
                             !state.Failed && CompatibleMode();
     if (compatible != state.PreviousCompatible)
     {
@@ -1022,7 +1059,7 @@ void GPUDrivenRenderer::Draw(ID3D12GraphicsCommandList* commands)
             const uint32_t textureLimits[] = {FrameConstants::g_kTEXTURE_SRV_START_INDEX,
                                               static_cast<uint32_t>(TextureManager::GetDefaultTextureIndex()) -
                                                   FrameConstants::g_kTEXTURE_SRV_START_INDEX,
-                                              static_cast<uint32_t>(GPUVisibility::GetSettings().DebugMode)};
+                                              GPUVisibility::ShadingDebugMode()};
             list->SetGraphicsRoot32BitConstants(5, 3, textureLimits, 0);
             list->SetGraphicsRootConstantBufferView(12, LightingResources::GetCurrentLightConstantBufferAddress());
             const D3D12_VERTEX_BUFFER_VIEW vb{data.Vertices.Resource()->GetGPUVirtualAddress(),
@@ -1426,7 +1463,7 @@ bool GPUDrivenRenderer::ResolveVisibility(ID3D12GraphicsCommandList* commands, D
     const UINT limits[] = {FrameConstants::g_kTEXTURE_SRV_START_INDEX,
                            static_cast<UINT>(TextureManager::GetDefaultTextureIndex()) -
                                FrameConstants::g_kTEXTURE_SRV_START_INDEX,
-                           static_cast<UINT>(GPUVisibility::GetSettings().DebugMode), rate ? 1u : 0u};
+                           GPUVisibility::ShadingDebugMode(), rate ? 1u : 0u};
     commands->SetComputeRoot32BitConstants(5, 4, limits, 0);
     commands->SetComputeRootConstantBufferView(12, LightingResources::GetCurrentLightConstantBufferAddress());
     commands->SetComputeRootDescriptorTable(10, visibility);

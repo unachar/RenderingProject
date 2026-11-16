@@ -12,6 +12,7 @@
 #include "modelmanager.h"
 #include "componentmanager.h"
 #include "imguimanager.h"
+#include "editorvisibility.h"
 #include "camera.h"
 #include "gpuscene/gpuscene.h"
 #include "gpudriven/gpudrivenrenderer.h"
@@ -20,6 +21,7 @@
 #include "visibility/gpuvisibility.h"
 #include "vertexdeformation.h"
 #include <functional>
+#include <unordered_set>
 
 VGStatistics GetVGStatistics()
 {
@@ -170,6 +172,14 @@ namespace VirtualGeometryDebug
         ImGui::PushID(path.generic_string().c_str());
         ImGui::Checkbox("Enabled", &settings.Enabled);
         ImGui::Checkbox("Build in background", &settings.BackgroundBuild);
+        int subdivision = static_cast<int>(settings.PreSubdivisionLevels);
+        if (ImGui::SliderInt("Pre-subdivision levels", &subdivision, 0, 3))
+        {
+            settings.PreSubdivisionLevels = static_cast<uint32_t>(subdivision);
+        }
+        ImGui::SetItemTooltip("Split coarse triangles before building the Nanite clusters. 0 keeps the imported topology.");
+        ImGui::Checkbox("Dynamic displacement subdivision", &settings.DynamicSubdivision);
+        ImGui::SetItemTooltip("Build smaller clusters so the GPU can refine animated displacement on nearby surfaces.");
         int quality = static_cast<int>(settings.Quality);
         if (ImGui::Combo("Build quality", &quality, "Low\0Medium\0High\0Production\0Custom\0"))
         {
@@ -596,7 +606,7 @@ namespace VirtualGeometryDebug
         ImGui::Checkbox("Leaf triangle wireframe", &options.Wireframe);
         ImGui::SliderInt("Preview source Discrete LOD", &options.SourceLOD, 0, 4);
         ImGui::SliderInt("Preview hierarchy level", &options.HierarchyLevel, 0, 31);
-        ImGui::TextDisabled("Bounds overlay is CPU preview; Native Level Colors shows actual selected geometry.");
+        ImGui::TextDisabled("Bounds use GPU samples when available and source geometry for previews.");
         ImGui::TextDisabled("Culling overlays sample at most 4096 candidates; readback stalls GPU.");
         ImGui::Checkbox("Meshlet frustum##Nanite", &mesh.Frustum);
         ImGui::Checkbox("Meshlet occlusion##Nanite", &mesh.Occlusion);
@@ -607,6 +617,8 @@ namespace VirtualGeometryDebug
             visibility.ForceLOD = -1;
             visibility.FreezeCamera = false;
             mesh.Colors = false;
+            native.View = VirtualGeometryTraversal::DebugView::None;
+            native.LevelColors = false;
             mesh.MeshletBounds = false;
             mesh.ClusterBounds = false;
             mesh.ConeAxes = false;
@@ -704,8 +716,13 @@ namespace VirtualGeometryDebug
     {
         auto& options = Settings();
         const auto& settings = MeshShaderRenderer::GetSettings();
-        if (!options.HierarchyBounds && !options.Wireframe && !settings.MeshletBounds && !settings.ClusterBounds &&
-            !settings.ConeAxes)
+        const auto nativeView = VirtualGeometryTraversal::GetSettings().View;
+        const bool clusterColors = settings.Colors || nativeView == VirtualGeometryTraversal::DebugView::Cluster;
+        const bool lodColors = GPUVisibility::GetSettings().DebugMode == 2 ||
+                               VirtualGeometryTraversal::GetSettings().LevelColors ||
+                               nativeView == VirtualGeometryTraversal::DebugView::LOD;
+        const bool drawBounds = settings.MeshletBounds || settings.ClusterBounds || settings.ConeAxes;
+        if (!options.HierarchyBounds && !options.Wireframe && !drawBounds && !clusterColors && !lodColors)
         {
             return;
         }
@@ -750,9 +767,24 @@ namespace VirtualGeometryDebug
                 }
             }
         };
+        auto cone = [&](const Meshlets::Bounds& bounds, XMMATRIX world) {
+            if (!settings.ConeAxes || bounds.ConeCutoff >= 1)
+            {
+                return;
+            }
+            ImVec2 start, end;
+            const auto center = XMVectorSet(bounds.Center.X, bounds.Center.Y, bounds.Center.Z, 1);
+            const auto tip = center +
+                             XMVectorSet(bounds.ConeAxis.X, bounds.ConeAxis.Y, bounds.ConeAxis.Z, 0) * bounds.Radius;
+            if (project(center, world, start) && project(tip, world, end))
+            {
+                draw->AddLine(start, end, IM_COL32_WHITE, 2);
+            }
+        };
         draw->PushClipRect(origin, ImVec2(origin.x + size.x, origin.y + size.y), true);
         uint32_t displayed = 0;
-        if (settings.MeshletBounds || settings.ClusterBounds || settings.ConeAxes)
+        std::unordered_set<uint32_t> sampledEntities;
+        if (drawBounds)
         {
             const auto& data = MeshletManager::AssetData();
             const ImU32 colors[] = {IM_COL32(150, 150, 150, 180), IM_COL32(40, 230, 230, 200),
@@ -771,6 +803,7 @@ namespace VirtualGeometryDebug
                     continue;
                 }
                 ++displayed;
+                sampledEntities.insert(instance->Entity);
                 const auto world = XMLoadFloat4x4(&instance->World);
                 const auto& bounds = data.Bounds[record[1]];
                 if (settings.MeshletBounds)
@@ -782,18 +815,119 @@ namespace VirtualGeometryDebug
                 {
                     sphere(data.Clusters[record[3]].Bounds, world, IM_COL32(190, 190, 255, 200));
                 }
-                if (settings.ConeAxes && bounds.ConeCutoff < 1)
+                cone(bounds, world);
+            }
+
+            const auto& clusters = VirtualGeometryResources::Metadata().Clusters;
+            for (const auto& record : VirtualGeometryTraversal::DebugVisibleClusters())
+            {
+                if (displayed >= uint32_t(options.Limit))
                 {
-                    ImVec2 start, end;
-                    auto center = XMVectorSet(bounds.Center.X, bounds.Center.Y, bounds.Center.Z, 1);
-                    auto tip = center +
-                               XMVectorSet(bounds.ConeAxis.X, bounds.ConeAxis.Y, bounds.ConeAxis.Z, 0) * bounds.Radius;
-                    if (project(center, world, start) && project(tip, world, end))
+                    break;
+                }
+                const auto* instance = GpuScene::GetInstance(record.InstanceIndex);
+                if (!instance || !(instance->Flags & 1u) || record.ClusterIndex >= clusters.size() ||
+                    (options.SelectedOnly && instance->Entity != selected))
+                {
+                    continue;
+                }
+                const auto& cluster = clusters[record.ClusterIndex];
+                const Meshlets::Bounds bounds{{cluster.Bounds[0], cluster.Bounds[1], cluster.Bounds[2]},
+                                             cluster.Bounds[3],
+                                             {cluster.Cone[0], cluster.Cone[1], cluster.Cone[2]},
+                                             cluster.Cone[3]};
+                const auto world = XMLoadFloat4x4(&instance->World);
+                if (settings.MeshletBounds || settings.ClusterBounds)
+                {
+                    sphere(bounds, world, LODColors[min(cluster.Level, 7u)]);
+                }
+                cone(bounds, world);
+                sampledEntities.insert(instance->Entity);
+                ++displayed;
+            }
+        }
+
+        uint32_t previewCount = 0;
+        auto drawFallback = [&](uint32_t entity, const TransformComponent& transform) {
+            if ((options.SelectedOnly && entity != selected) || EditorVisibility::IsHidden(entity) ||
+                (ComponentManager::HasComponent<MeshComponent>(entity) &&
+                 ComponentManager::GetComponentUnchecked<MeshComponent>(entity).IsEnvironment))
+            {
+                return;
+            }
+            const bool gpu = GPUDrivenRenderer::HandlesEntity(entity);
+            const bool gpuClusters = gpu && MeshShaderRenderer::IsActive();
+            const bool previewBounds = drawBounds && !sampledEntities.contains(entity);
+            if (!previewBounds && !clusterColors && (!lodColors || gpu))
+            {
+                return;
+            }
+            const auto world = XMLoadFloat4x4(&transform.WorldMatrix);
+            for (const auto* source : Meshes(entity))
+            {
+                if (previewCount + displayed >= uint32_t(options.Limit))
+                {
+                    break;
+                }
+                const auto& meshlets = source->MeshletLODs[0];
+                const bool previewColors = clusterColors && (!gpuClusters || meshlets.Meshlets.empty());
+                if (previewBounds || previewColors)
+                {
+                    if (settings.ClusterBounds || previewColors)
                     {
-                        draw->AddLine(start, end, IM_COL32_WHITE, 2);
+                        for (const auto& cluster : meshlets.Clusters)
+                        {
+                            if (previewCount + displayed >= uint32_t(options.Limit))
+                            {
+                                break;
+                            }
+                            const auto color = previewColors ? LODColors[previewCount % 8] : IM_COL32(190, 190, 255, 200);
+                            sphere(cluster.Bounds, world, color);
+                            ++previewCount;
+                        }
+                    }
+                    if (previewBounds && (settings.MeshletBounds || settings.ConeAxes))
+                    {
+                        for (const auto& bounds : meshlets.Bounds)
+                        {
+                            if (previewCount + displayed >= uint32_t(options.Limit))
+                            {
+                                break;
+                            }
+                            if (settings.MeshletBounds)
+                            {
+                                sphere(bounds, world, IM_COL32(40, 230, 230, 200));
+                            }
+                            cone(bounds, world);
+                            ++previewCount;
+                        }
                     }
                 }
+                if ((lodColors && !gpu) || ((previewBounds || previewColors) && meshlets.Meshlets.empty()))
+                {
+                    ImVec2 point;
+                    if (project(XMVectorSetW(XMLoadFloat3(&source->RayCenter), 1), world, point))
+                    {
+                        draw->AddText(point, IM_COL32_WHITE,
+                                      lodColors && !gpu ? "GPU LOD unavailable" : "Cluster data unavailable");
+                    }
+                    ++previewCount;
+                }
             }
+        };
+        if (drawBounds || clusterColors || lodColors)
+        {
+            ComponentManager::ForEach<StaticModelComponent, TransformComponent>(
+                [&](uint32_t entity, const StaticModelComponent&, const TransformComponent& transform) {
+                    drawFallback(entity, transform);
+                });
+            ComponentManager::ForEach<MeshComponent, TransformComponent>(
+                [&](uint32_t entity, const MeshComponent&, const TransformComponent& transform) {
+                    if (!ComponentManager::HasComponent<StaticModelComponent>(entity))
+                    {
+                        drawFallback(entity, transform);
+                    }
+                });
         }
         if ((options.HierarchyBounds || options.Wireframe) && Registry::IsAlive(selected) &&
             ComponentManager::HasComponent<TransformComponent>(selected))
@@ -860,9 +994,12 @@ namespace VirtualGeometryDebug
             }
             displayed += previews;
         }
-        draw->AddText(
-            ImVec2(origin.x + 8, origin.y + 8), IM_COL32_WHITE,
-            ("Nanite overlay: " + to_string(displayed) + " clusters (limit " + to_string(options.Limit) + ")").c_str());
+        if (drawBounds || previewCount || options.HierarchyBounds || options.Wireframe)
+        {
+            const auto status = "Geometry overlay: " + to_string(displayed) + " samples / " +
+                                to_string(previewCount) + " source previews";
+            draw->AddText(ImVec2(origin.x + 8, origin.y + 8), IM_COL32_WHITE, status.c_str());
+        }
         draw->PopClipRect();
     }
 } // 名前空間 VirtualGeometryDebug の終わり。

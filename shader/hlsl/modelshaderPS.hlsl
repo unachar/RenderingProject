@@ -291,7 +291,7 @@ float3 ComputeRefraction(SurfaceData surface, float3 position, float3 normal, fl
 
 static float g_PomForwardDepth = 0.0f;
 
-float4 ShadeForward(in PSInput3D In)
+float4 ShadeForward(in PSInput3D In, bool frontFace = true)
 {
     float3 glassIncident = -SurfaceViewDirectionCommon(In.WorldPos, CameraPos);
     float3 glassRayDx = ddx(glassIncident);
@@ -343,6 +343,25 @@ float4 ShadeForward(in PSInput3D In)
     [branch] if (MaterialGraphProgramSlot(assetMaterial) != 0u)
     {
         MaterialGraphVmInput graphInput;
+        graphInput.FaceSign = frontFace ? 1.0f : -1.0f;
+        graphInput.DepthSeparation = 1e20f;
+        // Translucent draws use the already resolved opaque depth as a shader resource.
+        if ((assetMaterial.Textures.w & 3u) >= 2u)
+        {
+            uint width, height;
+            DepthTexture.GetDimensions(width, height);
+            int2 pixel = int2(In.Position.xy);
+            if (all(pixel >= 0) && all(pixel < int2(width, height)))
+            {
+                float opaqueDepth = DepthTexture.Load(int3(pixel, 0));
+                if (opaqueDepth > 0)
+                {
+                    float2 depthUv = (float2(pixel) + 0.5f) / float2(width, height);
+                    float3 opaqueWorld = ReconstructForwardWorld(depthUv, opaqueDepth);
+                    graphInput.DepthSeparation = mul(float4(opaqueWorld - In.WorldPos, 0), View).z;
+                }
+            }
+        }
         graphInput.WorldPos = In.WorldPos;
         graphInput.PixelPos = In.Position.xy;
         MaterialGraphSetObject(graphInput, World, ObjectBoundsCenter.xyz,
@@ -681,9 +700,9 @@ struct ForwardOutput
 
 // MODEL_SHADER_NO_ENTRY：ShadeForward だけを再利用するシェーダー（MekakurePS など）用。
 #if !defined(IMPOSTOR_FORWARD) && !defined(MODEL_SHADER_NO_ENTRY)
-ForwardOutput main(in PSInput3D In)
+ForwardOutput main(in PSInput3D In, bool frontFace : SV_IsFrontFace)
 {
-    float4 premultiplied = ShadeForward(In);
+    float4 premultiplied = ShadeForward(In, frontFace);
     ForwardOutput output;
     output.Color = premultiplied;
     float alpha = saturate(premultiplied.a);

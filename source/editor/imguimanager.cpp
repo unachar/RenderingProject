@@ -212,10 +212,10 @@ void ImGuiManager::Update()
     }
     if (!m_ProjectSettingsLoaded)
     {
-        if (!RenderingValidation::IsEnabled())
+        if (SceneTrackingAllowed())
         {
             LoadProjectSettings();
-            if (m_ScenePath.empty() && SceneTrackingAllowed())
+            if (m_ScenePath.empty())
             {
                 CreateNewScene();
             }

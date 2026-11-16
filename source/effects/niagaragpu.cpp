@@ -20,9 +20,12 @@ namespace Niagara
             XMFLOAT4 Color;
             XMFLOAT4 SizeInitialSeed;
             XMFLOAT4 InitialColor;
+            XMFLOAT4 Impact;
+            XMFLOAT4 ImpactVelocity;
+            XMFLOAT4 Custom;
         };
 
-        static_assert(sizeof(GPUReferenceParticle) == 80);
+        static_assert(sizeof(GPUReferenceParticle) == 128);
         static_assert(offsetof(GPUReferenceParticle, VelocityLifetime) == 16);
         static_assert(offsetof(GPUReferenceParticle, Color) == 32);
         static_assert(offsetof(GPUReferenceParticle, SizeInitialSeed) == 48);
@@ -239,13 +242,13 @@ namespace Niagara
         std::string Shader(const System& system, const Emitter& emitter, std::string& diagnostic)
         {
             std::string shader = R"(
-struct Particle { float4 PositionAge; float4 VelocityLifetime; float4 Color; float4 SizeInitialSeed; float4 InitialColor; };
+struct Particle { float4 PositionAge; float4 VelocityLifetime; float4 Color; float4 SizeInitialSeed; float4 InitialColor; float4 Impact; float4 ImpactVelocity; float4 Custom; };
 RWStructuredBuffer<Particle> Particles : register(u0);
 StructuredBuffer<float4> NiagaraParameters : register(t0);
-cbuffer Settings : register(b0) { uint Count; float Time; float Dt; uint Padding; };
+cbuffer Settings : register(b0) { uint Count; float Time; float Dt; uint FirstParticle; };
 [numthreads(64,1,1)] void CS(uint3 id:SV_DispatchThreadID) {
 if(id.x>=Count) return;
-Particle p=Particles[id.x]; p.PositionAge.w+=Dt;
+uint particleIndex=FirstParticle+id.x; Particle p=Particles[particleIndex]; p.PositionAge.w+=Dt;
 float t=saturate(p.PositionAge.w/max(p.VelocityLifetime.w,1.0/60.0));
 )";
             for (size_t moduleIndex = 0; moduleIndex < emitter.Modules.size(); ++moduleIndex)
@@ -299,6 +302,13 @@ float t=saturate(p.PositionAge.w/max(p.VelocityLifetime.w,1.0/60.0));
                     case ModuleKind::Drag:
                         shader += "p.VelocityLifetime.xyz*=exp(-v.x*Dt);";
                         break;
+                    case ModuleKind::CurlNoiseForce:
+                        shader +=
+                            "float phase=Time*s.y;"
+                            "float3 q=p.PositionAge.xyz*s.x+phase*float3(1,1.31,0.79);"
+                            "float3 wave=cos(q.yzx+q.zxy);"
+                            "p.VelocityLifetime.xyz+=(wave.zxy-wave.yzx)*v.x*Dt;";
+                        break;
                     case ModuleKind::Noise:
                         shader +=
                             "float seed=p.SizeInitialSeed.z*0.61803399;float3 q=p.PositionAge.xyz*s.x;"
@@ -307,13 +317,28 @@ float t=saturate(p.PositionAge.w/max(p.VelocityLifetime.w,1.0/60.0));
                     case ModuleKind::ColorOverLife:
                         shader += "p.Color=p.InitialColor*" + Curve(module, "lerp(v,s,t)") + ";";
                         break;
+                    case ModuleKind::SplineFlow:
+                        shader +=
+                            "float duration=max(v.w,Dt); float progress=saturate(p.PositionAge.w/duration);"
+                            "float3 up=float3(0,s.w,0);"
+                            "float3 pos=lerp(s.xyz,v.xyz,progress)+up*(4*progress*(1-progress));"
+                            "float3 motion=progress<1?(v.xyz-s.xyz+up*(4*(1-2*progress)))/duration:0;"
+                            "p.PositionAge.xyz=pos-motion*Dt; p.VelocityLifetime.xyz=motion;";
+                        break;
+                    case ModuleKind::PulseScale:
+                        shader +=
+                            "float pulse=0.5-0.5*cos(6.283185307*p.PositionAge.w*v.z);"
+                            "p.SizeInitialSeed.x=p.SizeInitialSeed.y*max(0,lerp(v.x,v.y,pulse));";
+                        break;
                     case ModuleKind::ScaleOverLife:
                         shader +=
                             "p.SizeInitialSeed.x=max(0,p.SizeInitialSeed.y*(" + Curve(module, "lerp(v,s,t)") + ").x);";
                         break;
                     case ModuleKind::GroundCollision:
                         shader +=
-                            "if(p.PositionAge.y<v.x){p.PositionAge.y=v.x;if(p.VelocityLifetime.y<0)p.VelocityLifetime.y=-p.VelocityLifetime.y*v.y;}";
+                            "if(p.PositionAge.y<v.x){p.PositionAge.y=v.x;if(p.VelocityLifetime.y<0){"
+                            "if(-p.VelocityLifetime.y>p.Impact.w){p.Impact=float4(0,1,0,-p.VelocityLifetime.y);"
+                            "p.ImpactVelocity=p.VelocityLifetime;}p.VelocityLifetime.y=-p.VelocityLifetime.y*v.y;}}";
                         break;
                     default:
                         break;
@@ -324,16 +349,31 @@ float t=saturate(p.PositionAge.w/max(p.VelocityLifetime.w,1.0/60.0));
             for (size_t moduleIndex = 0; moduleIndex < emitter.Modules.size(); ++moduleIndex)
             {
                 const auto& module = emitter.Modules[moduleIndex];
-                if (module.Enabled && module.Kind == ModuleKind::GroundCollision)
+                if (module.Enabled && module.Kind == ModuleKind::SurfaceSlide)
+                {
+                    const auto index = system.Parameters.size() + moduleIndex * 2;
+                    shader += "{float4 plane=NiagaraParameters[" + std::to_string(index) +
+                              "];float friction=NiagaraParameters[" + std::to_string(index + 1) + "].x;"
+                              "float normalLength=length(plane.xyz);"
+                              "float3 normal=plane.xyz/max(normalLength,1e-5);"
+                              "float distance=dot(normal,p.PositionAge.xyz)-plane.w;"
+                              "float normalSpeed=dot(normal,p.VelocityLifetime.xyz);"
+                              "if(normalLength>=1e-5&&distance<=0&&normalSpeed<=0){p.PositionAge.xyz-=normal*distance;"
+                              "if(-normalSpeed>p.Impact.w){p.Impact=float4(normal,-normalSpeed);p.ImpactVelocity=p.VelocityLifetime;}"
+                              "p.VelocityLifetime.xyz=(p.VelocityLifetime.xyz-normal*normalSpeed)*exp(-friction*Dt);}}\n";
+                }
+                else if (module.Enabled && module.Kind == ModuleKind::GroundCollision)
                 {
                     const auto index = system.Parameters.size() + moduleIndex * 2;
                     shader += "{float4 collision=NiagaraParameters[" + std::to_string(index) +
                               "];"
                               "if(p.PositionAge.y<collision.x){p.PositionAge.y=collision.x;"
-                              "if(p.VelocityLifetime.y<0)p.VelocityLifetime.y=-p.VelocityLifetime.y*collision.y;}}\n";
+                              "if(p.VelocityLifetime.y<0){if(-p.VelocityLifetime.y>p.Impact.w){"
+                              "p.Impact=float4(0,1,0,-p.VelocityLifetime.y);p.ImpactVelocity=p.VelocityLifetime;}"
+                              "p.VelocityLifetime.y=-p.VelocityLifetime.y*collision.y;}}}\n";
                 }
             }
-            shader += "Particles[id.x]=p;}";
+            shader += "Particles[particleIndex]=p;}";
             return shader;
         }
 
@@ -399,54 +439,96 @@ float t=saturate(p.PositionAge.w/max(p.VelocityLifetime.w,1.0/60.0));
         return true;
     }
 
-    bool UpdateGPU(const System& system, const Emitter& emitter, std::vector<Particle>& particles, float time,
-                   float seconds, std::string& diagnostic)
+    bool UpdateGPU(const std::vector<GPUEmitterUpdate>& updates, std::vector<Particle>& particles,
+                   float time, float seconds, std::string& diagnostic)
     {
         diagnostic.clear();
-        std::vector<size_t> indices;
-        std::vector<GPUReferenceParticle> packed;
+        if (updates.empty() || particles.empty())
+        {
+            return true;
+        }
+
+        struct Dispatch
+        {
+            std::vector<size_t> Indices;
+            size_t First = 0, UniformOffset = 0;
+            ID3D12PipelineState* Pipeline = nullptr;
+        };
+        std::vector<Dispatch> dispatches(updates.size());
+        std::unordered_map<uint64_t, size_t> byEmitter;
+        for (size_t i = 0; i < updates.size(); ++i)
+        {
+            byEmitter.emplace(updates[i].Source->Id, i);
+        }
         for (size_t i = 0; i < particles.size(); ++i)
         {
-            const auto& particle = particles[i];
-            if (particle.EmitterId != emitter.Id)
+            const auto found = byEmitter.find(particles[i].EmitterId);
+            if (found != byEmitter.end())
+            {
+                dispatches[found->second].Indices.push_back(i);
+            }
+        }
+        if (!Initialize(diagnostic))
+        {
+            return false;
+        }
+        auto& gpu = *state;
+        std::vector<size_t> indices;
+        std::vector<GPUReferenceParticle> packed;
+        using Uniform = std::array<float, 4>;
+        std::vector<Uniform> uniforms;
+        for (size_t i = 0; i < updates.size(); ++i)
+        {
+            auto& dispatch = dispatches[i];
+            if (dispatch.Indices.empty())
             {
                 continue;
             }
-            indices.push_back(i);
-            packed.push_back({{particle.Position.x, particle.Position.y, particle.Position.z, particle.Age},
-                              {particle.Velocity.x, particle.Velocity.y, particle.Velocity.z, particle.Lifetime},
-                              particle.Color,
-                              {particle.Size, particle.InitialSize, float(particle.Id % 10000),
-                               std::bit_cast<float>(static_cast<uint32_t>(particle.Id))},
-                              particle.InitialColor});
+            const auto& emitter = *updates[i].Source;
+            System resolved;
+            resolved.Parameters = updates[i].Parameters;
+            dispatch.First = packed.size();
+            for (const size_t index : dispatch.Indices)
+            {
+                const auto& particle = particles[index];
+                indices.push_back(index);
+                packed.push_back({{particle.Position.x, particle.Position.y, particle.Position.z, particle.Age},
+                                  {particle.Velocity.x, particle.Velocity.y, particle.Velocity.z, particle.Lifetime},
+                                  particle.Color,
+                                  {particle.Size, particle.InitialSize, float(particle.Id % 10000),
+                                   std::bit_cast<float>(static_cast<uint32_t>(particle.Id))},
+                                  particle.InitialColor, {}, {}, {particle.Custom.x, particle.Custom.y, 0, 0}});
+            }
+
+            dispatch.UniformOffset = uniforms.size() * sizeof(Uniform);
+            for (const auto& parameter : resolved.Parameters)
+            {
+                uniforms.push_back(parameter.Value);
+            }
+            for (const auto& module : emitter.Modules)
+            {
+                uniforms.push_back(Values(resolved, module));
+                uniforms.push_back(module.Secondary);
+            }
+            if (uniforms.size() * sizeof(Uniform) == dispatch.UniformOffset)
+            {
+                uniforms.emplace_back();
+            }
+            const auto shader = Shader(resolved, emitter, diagnostic);
+            if (shader.empty() || !Pipeline(gpu, shader, dispatch.Pipeline, diagnostic))
+            {
+                return false;
+            }
         }
         if (packed.empty())
         {
             return true;
         }
-        if (!SupportsGPU(emitter, diagnostic) || !Initialize(diagnostic))
-        {
-            return false;
-        }
-        auto& gpu = *state;
+
         const size_t bytes = packed.size() * sizeof(GPUReferenceParticle);
         const size_t parameterOffset = (bytes + 255) & ~size_t(255);
-        std::vector<std::array<float, 4>> uniforms;
-        uniforms.reserve(system.Parameters.size() + emitter.Modules.size() * 2);
-        for (const auto& parameter : system.Parameters)
-        {
-            uniforms.push_back(parameter.Value);
-        }
-        for (const auto& module : emitter.Modules)
-        {
-            uniforms.push_back(Values(system, module));
-            uniforms.push_back(module.Secondary);
-        }
-        const size_t uniformBytes = uniforms.size() * sizeof(std::array<float, 4>);
-        ID3D12PipelineState* pipeline = nullptr;
-        const auto shader = Shader(system, emitter, diagnostic);
-        if (shader.empty() || !Allocate(gpu, parameterOffset + (std::max)(uniformBytes, size_t(16)), diagnostic) ||
-            !Pipeline(gpu, shader, pipeline, diagnostic))
+        const size_t uniformBytes = uniforms.size() * sizeof(Uniform);
+        if (!Allocate(gpu, parameterOffset + uniformBytes, diagnostic))
         {
             return false;
         }
@@ -463,7 +545,7 @@ float t=saturate(p.PositionAge.w/max(p.VelocityLifetime.w,1.0/60.0));
         }
         gpu.Upload->Unmap(0, nullptr);
         if (!Result(gpu.Allocator->Reset(), "allocator reset", diagnostic) ||
-            !Result(gpu.List->Reset(gpu.Allocator.Get(), pipeline), "list reset", diagnostic))
+            !Result(gpu.List->Reset(gpu.Allocator.Get(), nullptr), "list reset", diagnostic))
         {
             return false;
         }
@@ -473,17 +555,27 @@ float t=saturate(p.PositionAge.w/max(p.VelocityLifetime.w,1.0/60.0));
         gpu.List->ResourceBarrier(1, &barrier);
         gpu.List->SetComputeRootSignature(gpu.Root.Get());
         gpu.List->SetComputeRootUnorderedAccessView(0, gpu.Buffer->GetGPUVirtualAddress());
-        gpu.List->SetComputeRootShaderResourceView(2, gpu.Upload->GetGPUVirtualAddress() + parameterOffset);
 
         struct Constants
         {
             uint32_t Count;
             float Time, Seconds;
-            uint32_t Padding;
-        } constants{static_cast<uint32_t>(packed.size()), time, seconds, 0};
-
-        gpu.List->SetComputeRoot32BitConstants(1, 4, &constants, 0);
-        gpu.List->Dispatch(static_cast<UINT>((packed.size() + 63) / 64), 1, 1);
+            uint32_t FirstParticle;
+        };
+        for (const auto& dispatch : dispatches)
+        {
+            if (dispatch.Indices.empty())
+            {
+                continue;
+            }
+            const auto count = static_cast<uint32_t>(dispatch.Indices.size());
+            const Constants constants{count, time, seconds, static_cast<uint32_t>(dispatch.First)};
+            gpu.List->SetPipelineState(dispatch.Pipeline);
+            gpu.List->SetComputeRootShaderResourceView(
+                2, gpu.Upload->GetGPUVirtualAddress() + parameterOffset + dispatch.UniformOffset);
+            gpu.List->SetComputeRoot32BitConstants(1, 4, &constants, 0);
+            gpu.List->Dispatch((count + 63) / 64, 1, 1);
+        }
         barrier = CD3DX12_RESOURCE_BARRIER::Transition(gpu.Buffer.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                                                        D3D12_RESOURCE_STATE_COPY_SOURCE);
         gpu.List->ResourceBarrier(1, &barrier);
@@ -520,6 +612,10 @@ float t=saturate(p.PositionAge.w/max(p.VelocityLifetime.w,1.0/60.0));
             particle.Lifetime = result.VelocityLifetime.w;
             particle.Color = result.Color;
             particle.Size = result.SizeInitialSeed.x;
+            particle.ImpactNormal = {result.Impact.x, result.Impact.y, result.Impact.z};
+            particle.ImpactSpeed = result.Impact.w;
+            particle.Custom = {result.Custom.x, result.Custom.y};
+            particle.ImpactVelocity = {result.ImpactVelocity.x, result.ImpactVelocity.y, result.ImpactVelocity.z};
             if (!std::isfinite(particle.Position.x) || !std::isfinite(particle.Position.y) ||
                 !std::isfinite(particle.Position.z) || !std::isfinite(particle.Size) ||
                 !std::isfinite(particle.Color.x) || !std::isfinite(particle.Color.y) ||

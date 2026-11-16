@@ -16,6 +16,8 @@ struct MaterialRuntime
     MaterialAssetData BoundData;
     array<filesystem::path, static_cast<size_t>(MaterialTextureSlot::Count)> TexturePaths;
     array<int, static_cast<size_t>(MaterialTextureSlot::Count)> TextureDescriptors{-1, -1, -1, -1, -1, -1};
+    int DisplacementTextureDescriptor = -1;
+    std::filesystem::path DisplacementTexturePath;
     MaterialNoiseSources NoiseSources;
     MaterialComponent Binding;
     uint64_t Revision = 0;
@@ -57,6 +59,7 @@ class MaterialManager
     static void Refresh();
     static MaterialRuntime& GetRuntime(AssetHandle handle);
     static const MaterialRuntime* FindRuntime(AssetHandle handle);
+    static std::vector<ID3D12Resource*> DisplacementTextures();
     static MaterialComponent BuildPreviewBinding(
         const MaterialAssetData& material,
         const array<int, static_cast<size_t>(MaterialTextureSlot::Count)>& descriptors);

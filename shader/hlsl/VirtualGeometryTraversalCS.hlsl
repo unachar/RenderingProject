@@ -73,7 +73,9 @@ float MaximumScale(GPUInstanceData instance)
 
 float4 WorldSphere(float4 bounds, GPUInstanceData instance)
 {
-    return float4(mul(float4(bounds.xyz, 1), instance.World).xyz, bounds.w * MaximumScale(instance));
+    const float displacement = instance.MaterialIndex < MaterialCount
+        ? abs(LoadSceneDisplacement(Materials, instance.MaterialIndex).y) : 0;
+    return float4(mul(float4(bounds.xyz, 1), instance.World).xyz, (bounds.w + displacement) * MaximumScale(instance));
 }
 
 bool FrustumCull(float4 sphere)
@@ -160,7 +162,8 @@ bool OcclusionCull(float4 sphere, GPUInstanceData instance)
 
 bool ConeCull(VirtualGeometryGPUCluster cluster, GPUInstanceData instance)
 {
-    if (EnableCone == 0 || cluster.Cone.w >= 1)
+    if (EnableCone == 0 || cluster.Cone.w >= 1 ||
+        (instance.MaterialIndex < MaterialCount && LoadSceneDisplacement(Materials, instance.MaterialIndex).y != 0))
     {
         return false;
     }

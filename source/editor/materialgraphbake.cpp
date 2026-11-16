@@ -587,7 +587,10 @@ namespace MaterialGraphBake
         mask |= (timed(Pin::Metallic) || timed(Pin::Roughness)) ? Bit(MaterialTextureSlot::MetallicRoughness) : 0;
         mask |= timed(Pin::AO) ? Bit(MaterialTextureSlot::AO) : 0;
         mask |= timed(Pin::Emissive) ? Bit(MaterialTextureSlot::Emissive) : 0;
-        mask |= timed(Pin::Height) ? Bit(MaterialTextureSlot::Height) : 0;
+        if (!MaterialGraphEval::ResolveSource(graph, *output, PinIndex(Pin::POM)) && timed(Pin::Height))
+        {
+            mask |= Bit(MaterialTextureSlot::Height);
+        }
         return mask;
     }
 

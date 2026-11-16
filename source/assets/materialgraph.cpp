@@ -72,7 +72,9 @@ namespace
           {"Thickness", Type::Scalar, {0.1f}},
           {"Absorption", Type::Vector3},
           {"Shading Model Strength", Type::Scalar, {1}},
-          {"Shading", Type::Shading}}},
+          {"Shading", Type::Shading},
+          {"POM", Type::Vector2},
+          {"Displacement Mapping", Type::Vector3}}},
         {Kind::Group, "Comment Group", Type::Numeric, {}},
         {Kind::Constant2Vector, "Constant2Vector", Type::Vector2, {{"R", Type::Scalar}, {"G", Type::Scalar}}},
         {Kind::Constant3Vector,
@@ -420,7 +422,34 @@ namespace
           {"Time", Type::Scalar},
           {"Distortion", Type::Scalar, {0.025f}}}},
         {Kind::ToonShading, "Toon Shading", Type::Shading, {}},
-        {Kind::LiveToonShading, "LiveToon Shading", Type::Shading, {}}};
+        {Kind::LiveToonShading, "LiveToon Shading", Type::Shading, {}},
+        {Kind::FlipbookUV, "Flipbook UV", Type::Vector2,
+         {{"UV", Type::Vector2}, {"Columns", Type::Scalar, {4}}, {"Rows", Type::Scalar, {4}},
+          {"Frame", Type::Scalar}}},
+        {Kind::DissolveEdge, "Dissolve Edge", Type::Vector2,
+         {{"Mask", Type::Scalar}, {"Progress", Type::Scalar, {0.5f}}, {"Edge Width", Type::Scalar, {0.05f}}}},
+        {Kind::PingPong, "Ping Pong", Type::Scalar, {{"Cycles", Type::Scalar}}},
+        {Kind::AtlasFrameBlend, "Atlas Frame Blend", Type::Vector3,
+         {{"Frame", Type::Scalar}, {"Frame Count", Type::Scalar, {16}}}},
+        {Kind::DeriveNormalZ, "Derive Normal Z", Type::Vector3, {{"XY", Type::Vector2}}},
+        {Kind::DepthFade, "Depth Fade", Type::Scalar,
+         {{"Opacity", Type::Scalar, {1}}, {"Fade Distance", Type::Scalar, {1}}}},
+        {Kind::TwoSidedSign, "Two Sided Sign", Type::Scalar, {}},
+        {Kind::AntialiasedTextureMask, "Antialiased Texture Mask", Type::Scalar,
+         {{"Mask", Type::Scalar}, {"Threshold", Type::Scalar, {0.5f}}}},
+        {Kind::LiveToonFaceShadow, "LiveToon Face Shadow", Type::Scalar,
+         {{"SDF Left", Type::Scalar, {0.5f}}, {"SDF Right", Type::Scalar, {0.5f}},
+          {"Light in Face Space", Type::Vector3, {0, 0, 1}}, {"Softness", Type::Scalar, {0.05f}}}},
+        {Kind::LiveToonHairHighlight, "LiveToon Hair Highlight", Type::Scalar,
+         {{"Strand Direction", Type::Vector3, {0, 1, 0}}, {"View Direction", Type::Vector3, {0, 0, 1}},
+          {"Light Direction", Type::Vector3, {0, 0, 1}}, {"Shift", Type::Scalar},
+          {"Width", Type::Scalar, {0.25f}}, {"Softness", Type::Scalar, {0.05f}}}},
+        {Kind::ParallaxOcclusionMapping, "Parallax Occlusion Mapping", Type::Vector2,
+         {{"UV", Type::Vector2}, {"Tangent View", Type::Vector3, {0, 0, 1}},
+          {"Depth", Type::Scalar, {0.05f}}, {"Steps", Type::Scalar, {24}}}},
+        {Kind::DisplacementMapping, "Displacement Mapping", Type::Vector3,
+         {{"Scale", Type::Scalar, {0.1f}}, {"Scroll U", Type::Scalar}, {"Scroll V", Type::Scalar}}},
+        {Kind::ParticleAttribute, "Particle Attribute", Type::Vector4, {}}};
 
     int Dimensions(Type type)
     {
@@ -638,6 +667,14 @@ MaterialGraph MaterialGraph::FromMaterial(const MaterialAssetData& material)
              pinOf(MaterialOutputPin::ShadingStrength));
         y += 100.0f;
     }
+    if (material.DisplacementMap)
+    {
+        auto* displacement = graph.FindNode(add(Kind::DisplacementMapping, "Displacement Mapping", {}, 40, y));
+        displacement->Texture = material.DisplacementMap;
+        displacement->PinValues = {material.DisplacementScale, material.DisplacementScroll[0], material.DisplacementScroll[1]};
+        link(displacement->OutputPin, pinOf(MaterialOutputPin::Displacement));
+        y += 130;
+    }
     if (material.ToonShading != 0)
     {
         Kind kind = Kind::ToonShading;
@@ -754,9 +791,12 @@ uint64_t MaterialGraph::AddNode(MaterialNodeKind kind, float x, float y)
     {
         node.OutputPin = m_NextId++;
     }
-    if (kind == Kind::BreakVector)
+    if (kind == Kind::BreakVector || kind == Kind::DissolveEdge || kind == Kind::AtlasFrameBlend ||
+        kind == Kind::ParticleAttribute)
     {
-        for (int component = 0; component < 4; ++component)
+        const auto type = definition.OutputType == Type::Numeric ? Type::Vector4 : definition.OutputType;
+        const int count = static_cast<int>(type);
+        for (int component = 0; component < count; ++component)
         {
             node.SplitPins.push_back(m_NextId++);
         }
@@ -913,7 +953,7 @@ const char* MaterialGraph::OutputPinInactiveReason(MaterialOutputPin pin, const 
     const auto mode = static_cast<MaterialGraphMode>(std::clamp(settings.Mode, 0, 3));
     const bool glassPin = pin == Pin::IOR || pin == Pin::Transmission || pin == Pin::TransmissionRoughness ||
                           pin == Pin::Thickness || pin == Pin::Absorption;
-    const bool pomPin = pin == Pin::Height || pin == Pin::ParallaxDepth || pin == Pin::ParallaxSteps;
+    const bool pomPin = pin == Pin::Height || pin == Pin::ParallaxDepth || pin == Pin::ParallaxSteps || pin == Pin::POM;
     switch (mode)
     {
         case MaterialGraphMode::Opaque:
@@ -1246,6 +1286,8 @@ bool MaterialGraph::IsPinValueEditable(MaterialNodeKind kind, size_t input)
         case Kind::RenderFlowUV:
             return input != 2;
         case Kind::TextureSample:
+        case Kind::FlipbookUV:
+        case Kind::ParallaxOcclusionMapping:
             return input != 0;
         case Kind::BumpOffset:
         case Kind::RotateAboutAxis:
@@ -1279,7 +1321,8 @@ bool MaterialGraph::HasConnectedComponent(const MaterialGraphNode& node) const
 
 bool MaterialGraph::IsPinVectorEditable(MaterialNodeKind kind, size_t input)
 {
-    if (kind != Kind::Output)
+    if (kind != Kind::Output || input == static_cast<size_t>(MaterialOutputPin::POM) ||
+        input == static_cast<size_t>(MaterialOutputPin::Displacement))
     {
         return false;
     }
@@ -1376,6 +1419,21 @@ bool MaterialGraph::CanConnect(uint64_t source, uint64_t target, std::string& er
     if (!sourceNode->SplitPins.empty() && source == sourceNode->OutputPin)
     {
         error = "This output is split. Connect from the X / Y / Z / W pins.";
+        return false;
+    }
+    const bool displacementPin = targetNode->Kind == Kind::Output &&
+                                 inputIndex == static_cast<size_t>(MaterialOutputPin::Displacement);
+    const bool displacementNode = sourceNode->Kind == Kind::DisplacementMapping;
+    if ((displacementPin || displacementNode) &&
+        (!displacementPin || !displacementNode || source != sourceNode->OutputPin))
+    {
+        error = "Connect the Displacement Mapping node directly to Material Output > Displacement Mapping.";
+        return false;
+    }
+    if (targetNode->Kind == Kind::Output && inputIndex == static_cast<size_t>(MaterialOutputPin::POM) &&
+        (sourceNode->Kind != Kind::ParallaxOcclusionMapping || source != sourceNode->OutputPin))
+    {
+        error = "Connect the Parallax Occlusion Mapping node directly to Material Output > POM.";
         return false;
     }
     std::vector<uint64_t> visiting;

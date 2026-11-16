@@ -358,6 +358,17 @@ void ScenePasses::EndShadowPassBatch()
     m_CommandList->RSSetScissorRects(1, &m_ScissorRect);
 }
 
+ID3D12Resource* ScenePasses::SceneDepthForReadback(D3D12_RESOURCE_STATES& state)
+{
+    if (m_UseLowResDepth && m_LowResDepthBuffer)
+    {
+        state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        return m_LowResDepthBuffer.Get();
+    }
+    state = m_DepthStencilState;
+    return m_DepthStencilBuffer.Get();
+}
+
 void ScenePasses::BeginEditorSceneOverlayPass()
 {
     if (!m_CommandList || !GetRenderTarget(RenderTargetType::EditorScene) || !m_DsvHeap)

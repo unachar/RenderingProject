@@ -267,9 +267,9 @@ void FramePipeline::Execute()
                     {
                         return;
                     }
+                    NiagaraScene::Update();
                     ScenePasses::BeginEditorSceneOverlayPass();
                     SystemManager::DrawSystem(RenderPass::OverlayScene, false);
-                    NiagaraScene::Update();
                     NiagaraScene::Draw();
                     ScenePasses::EndEditorSceneOverlayPass();
                 });

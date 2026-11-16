@@ -14,10 +14,13 @@ StructuredBuffer<VisibleVirtualCluster> Visible : register(t37);
 ByteAddressBuffer Statistics : register(t38);
 StructuredBuffer<uint4> Residency : register(t39);
 ByteAddressBuffer GeometryPages[16384] : register(t0, space2);
+Texture2D<float> DisplacementTextures[512] : register(t0, space1);
+SamplerState DisplacementSampler : register(s0);
 
 cbuffer MeshDebug : register(b6)
 {
     uint LevelColors;
+    float GeometryTime, PreviousGeometryTime;
 }
 #ifdef VIRTUAL_GEOMETRY_BINNED
 cbuffer MaterialBin : register(b7)
@@ -174,92 +177,177 @@ float3 NativeDebugColor(VirtualGeometryGPUAsset asset, VirtualGeometryGPUCluster
     id ^= id >> 15;
     return float3(id & 255u, (id >> 8) & 255u, (id >> 16) & 255u) / 255.0;
 }
+struct NativeVertex
+{
+    float3 Position, Normal;
+    float2 UV;
+    float4 Color;
+};
+
+NativeVertex ReadNativeVertex(VirtualGeometryGPUAsset asset, VirtualGeometryGPUCluster cluster, uint index)
+{
+    NativeVertex result;
+    result.Position = NativePosition(asset, cluster, index);
+    uint address = VertexAddress(asset, cluster, index);
+    if ((asset.Flags & 2u) != 0)
+    {
+        uint slot = Residency[asset.VertexOffset + cluster.PageIndex].x;
+        ByteAddressBuffer page = GeometryPages[NonUniformResourceIndex(slot)];
+        if ((cluster.Flags & 0x10000u) != 0)
+        {
+            result.Normal = VGDecodeNormal(page, cluster.VertexOffset, index);
+            result.UV = VGDecodeTexcoord(page, cluster.VertexOffset, index, 0);
+            result.Color = VGDecodeColor(page, cluster.VertexOffset, index);
+        }
+        else
+        {
+            result.Normal = asfloat(page.Load3(address + 12));
+            result.UV = asfloat(page.Load2(address + 24));
+            result.Color = asfloat(page.Load4(address + 32));
+        }
+    }
+    else
+    {
+        result.Normal = asfloat(Vertices.Load3(address + 12));
+        result.UV = asfloat(Vertices.Load2(address + 24));
+        result.Color = asfloat(Vertices.Load4(address + 32));
+    }
+    return result;
+}
+
+float3 DisplacedPosition(NativeVertex vertex, float4 displacement, float time)
+{
+    if (displacement.x < 0 || displacement.x >= 512 || displacement.y == 0)
+    {
+        return vertex.Position;
+    }
+    const float3 normal = dot(vertex.Normal, vertex.Normal) > 1e-10 ? normalize(vertex.Normal) : float3(0, 1, 0);
+    const float2 uv = vertex.UV + frac(displacement.zw * time);
+    float height = DisplacementTextures[NonUniformResourceIndex((uint)displacement.x)].SampleLevel(DisplacementSampler, uv, 0);
+    return vertex.Position + normal * (height * displacement.y);
+}
+
+MeshVertex MakeNativeVertex(NativeVertex input, float4 displacement, GPUInstanceData instance,
+                            VirtualGeometryGPUAsset asset, VirtualGeometryGPUCluster cluster, VisibleVirtualCluster item)
+{
+    MeshVertex vertex = (MeshVertex)0;
+    const float3 position = DisplacedPosition(input, displacement, GeometryTime);
+    const float4 world = mul(float4(position, 1), instance.World);
+    const float4 view = mul(world, View);
+    vertex.Position = mul(view, Projection);
+#ifdef VIRTUAL_GEOMETRY_VELOCITY
+    vertex.CurrentClip = vertex.Position;
+    const float3 previous = DisplacedPosition(input, displacement, PreviousGeometryTime);
+    vertex.PreviousClip = mul(mul(float4(previous, 1), instance.PreviousWorld), PreviousViewProjection);
+    vertex.MaterialFlags = Materials.Load(item.MaterialIndex * GPU_SCENE_MATERIAL_STRIDE + 40);
+#else
+    vertex.Normal = NativeNormal(input.Normal, instance);
+    vertex.TexCoord = input.UV;
+    vertex.Diffuse = input.Color;
+    if (LevelColors != 0)
+    {
+        vertex.Diffuse.rgb = NativeDebugColor(asset, cluster, item, instance);
+    }
+    vertex.WorldPos = world.xyz;
+    vertex.ViewPos = view.xyz;
+    vertex.CameraPos = CameraPos;
+    vertex.InstanceID = item.InstanceIndex;
+#endif
+    return vertex;
+}
+
+bool NativeBackFace(float3 a, float3 b, float3 c, GPUInstanceData instance)
+{
+    const float3 pa = mul(mul(float4(a, 1), instance.World), View).xyz;
+    const float3 pb = mul(mul(float4(b, 1), instance.World), View).xyz;
+    const float3 pc = mul(mul(float4(c, 1), instance.World), View).xyz;
+    return dot(cross(pb - pa, pc - pa), pa) >= 0;
+}
+
 [outputtopology("triangle")][numthreads(64, 1, 1)] void main(uint3 group : SV_GroupID, uint lane : SV_GroupIndex,
                                                              out vertices MeshVertex outputVertices[64],
                                                              out indices uint3 outputTriangles[124],
-                                                             out primitives PrimitiveOutput primitiveOutput[124]) {
+                                                             out primitives PrimitiveOutput primitiveOutput[124])
+{
 #ifdef VIRTUAL_GEOMETRY_BINNED
     uint count = NativeBinCount;
 #else
     uint count = Statistics.Load(4);
 #endif
-    uint localIndex = group.x + group.y * min(count, 65535u);
+    const uint localIndex = group.x + group.y * min(count, 65535u);
     uint index = localIndex;
 #ifdef VIRTUAL_GEOMETRY_BINNED
     index += NativeBinOffset;
 #endif
     VirtualGeometryGPUCluster cluster = (VirtualGeometryGPUCluster)0;
+    VirtualGeometryGPUAsset asset = (VirtualGeometryGPUAsset)0;
     VisibleVirtualCluster item = (VisibleVirtualCluster)0;
+    GPUInstanceData instance = (GPUInstanceData)0;
+    float4 displacement = float4(-1, 0, 0, 0);
+    bool refine = false;
     if (localIndex < count)
     {
         item = Visible[index];
         cluster = Clusters[item.ClusterIndex];
+        instance = Instances[item.InstanceIndex];
+        asset = Assets[item.Flags];
+        displacement = LoadSceneDisplacement(Materials, item.MaterialIndex);
+        const float3 center = mul(float4(cluster.Bounds.xyz, 1), instance.World).xyz;
+        const float distance = length(center - CameraPos);
+        const float worldRadius = cluster.Bounds.w * max(length(instance.World[0].xyz),
+                                  max(length(instance.World[1].xyz), length(instance.World[2].xyz)));
+        refine = displacement.x >= 0 && displacement.y != 0 && any(displacement.zw != 0) &&
+                 cluster.TriangleCount <= 16 && worldRadius > 0.025 * distance;
     }
-    SetMeshOutputCounts(cluster.VertexCount, cluster.TriangleCount);
+    SetMeshOutputCounts(refine ? cluster.TriangleCount * 4 : cluster.VertexCount,
+                        refine ? cluster.TriangleCount * 3 : cluster.TriangleCount);
     if (localIndex >= count)
     {
         return;
     }
-    GPUInstanceData instance = Instances[item.InstanceIndex];
-    VirtualGeometryGPUAsset asset = Assets[item.Flags];
+    const bool doubleSided = (Materials.Load(item.MaterialIndex * GPU_SCENE_MATERIAL_STRIDE + 40) & 4u) != 0;
+    if (refine)
+    {
+        if (lane < cluster.TriangleCount)
+        {
+            const uint3 indices = TriangleIndices(asset, cluster, lane);
+            const NativeVertex a = ReadNativeVertex(asset, cluster, indices.x);
+            const NativeVertex b = ReadNativeVertex(asset, cluster, indices.y);
+            const NativeVertex c = ReadNativeVertex(asset, cluster, indices.z);
+            NativeVertex middle;
+            middle.Position = (a.Position + b.Position + c.Position) / 3;
+            middle.Normal = (a.Normal + b.Normal + c.Normal) / 3;
+            middle.UV = (a.UV + b.UV + c.UV) / 3;
+            middle.Color = (a.Color + b.Color + c.Color) / 3;
+            const uint first = lane * 4;
+            outputVertices[first] = MakeNativeVertex(a, displacement, instance, asset, cluster, item);
+            outputVertices[first + 1] = MakeNativeVertex(b, displacement, instance, asset, cluster, item);
+            outputVertices[first + 2] = MakeNativeVertex(c, displacement, instance, asset, cluster, item);
+            outputVertices[first + 3] = MakeNativeVertex(middle, displacement, instance, asset, cluster, item);
+            const uint face = lane * 3;
+            outputTriangles[face] = first + uint3(0, 1, 3);
+            outputTriangles[face + 1] = first + uint3(1, 2, 3);
+            outputTriangles[face + 2] = first + uint3(2, 0, 3);
+            primitiveOutput[face].Cull = false;
+            primitiveOutput[face + 1].Cull = false;
+            primitiveOutput[face + 2].Cull = false;
+        }
+        return;
+    }
+
     for (uint vertexIndex = lane; vertexIndex < cluster.VertexCount; vertexIndex += 64)
     {
-        uint address = VertexAddress(asset, cluster, vertexIndex);
-        float3 position = NativePosition(asset, cluster, vertexIndex);
-        MeshVertex vertex = (MeshVertex)0;
-        float4 world = mul(float4(position, 1), instance.World);
-        float4 view = mul(world, View);
-        vertex.Position = mul(view, Projection);
-#ifdef VIRTUAL_GEOMETRY_VELOCITY
-        vertex.CurrentClip = vertex.Position;
-        vertex.PreviousClip = mul(mul(float4(position, 1), instance.PreviousWorld), PreviousViewProjection);
-        vertex.MaterialFlags = Materials.Load(item.MaterialIndex * GPU_SCENE_MATERIAL_STRIDE + 40);
-#else
-        if ((asset.Flags & 2u) != 0)
-        {
-            uint slot = Residency[asset.VertexOffset + cluster.PageIndex].x;
-            ByteAddressBuffer page = GeometryPages[NonUniformResourceIndex(slot)];
-            if ((cluster.Flags & 0x10000u) != 0)
-            {
-                // 現在の PBR シェーダーは接線を使わないため、使用する属性だけを復号する。
-                vertex.Normal = NativeNormal(VGDecodeNormal(page, cluster.VertexOffset, vertexIndex), instance);
-                vertex.TexCoord = VGDecodeTexcoord(page, cluster.VertexOffset, vertexIndex, 0);
-                vertex.Diffuse = VGDecodeColor(page, cluster.VertexOffset, vertexIndex);
-            }
-            else
-            {
-                vertex.Normal = NativeNormal(asfloat(page.Load3(address + 12)), instance);
-                vertex.TexCoord = asfloat(page.Load2(address + 24));
-                vertex.Diffuse = asfloat(page.Load4(address + 32));
-            }
-        }
-        else
-        {
-            vertex.Normal = NativeNormal(asfloat(Vertices.Load3(address + 12)), instance);
-            vertex.TexCoord = asfloat(Vertices.Load2(address + 24));
-            vertex.Diffuse = asfloat(Vertices.Load4(address + 32));
-        }
-        if (LevelColors != 0)
-        {
-            vertex.Diffuse.rgb = NativeDebugColor(asset, cluster, item, instance);
-        }
-        vertex.WorldPos = world.xyz;
-        vertex.ViewPos = view.xyz;
-        vertex.CameraPos = CameraPos;
-        vertex.InstanceID = item.InstanceIndex;
-#endif
-        outputVertices[vertexIndex] = vertex;
+        outputVertices[vertexIndex] = MakeNativeVertex(ReadNativeVertex(asset, cluster, vertexIndex), displacement,
+                                                        instance, asset, cluster, item);
     }
     for (uint primitiveIndex = lane; primitiveIndex < cluster.TriangleCount; primitiveIndex += 64)
     {
-        uint3 indices = TriangleIndices(asset, cluster, primitiveIndex);
+        const uint3 indices = TriangleIndices(asset, cluster, primitiveIndex);
         outputTriangles[primitiveIndex] = indices;
-        float3 points[3];
-        for (uint corner = 0; corner < 3; ++corner)
-        {
-            float3 position = NativePosition(asset, cluster, indices[corner]);
-            points[corner] = mul(mul(float4(position, 1), instance.World), View).xyz;
-        }
-        primitiveOutput[primitiveIndex].Cull = dot(cross(points[1] - points[0], points[2] - points[0]), points[0]) >= 0;
+        const NativeVertex a = ReadNativeVertex(asset, cluster, indices.x);
+        const NativeVertex b = ReadNativeVertex(asset, cluster, indices.y);
+        const NativeVertex c = ReadNativeVertex(asset, cluster, indices.z);
+        primitiveOutput[primitiveIndex].Cull = !doubleSided && NativeBackFace(DisplacedPosition(a, displacement, GeometryTime),
+            DisplacedPosition(b, displacement, GeometryTime), DisplacedPosition(c, displacement, GeometryTime), instance);
     }
 }

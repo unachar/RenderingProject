@@ -540,6 +540,17 @@ namespace GPUVisibility
         return Data().Cut;
     }
 
+    uint32_t ShadingDebugMode()
+    {
+        const auto& native = VirtualGeometryTraversal::GetSettings();
+        if (native.View == VirtualGeometryTraversal::DebugView::LOD ||
+            (native.View == VirtualGeometryTraversal::DebugView::None && native.LevelColors))
+        {
+            return 2;
+        }
+        return static_cast<uint32_t>(Data().Options.DebugMode);
+    }
+
     void DrawDebug()
     {
         auto& state = Data();
