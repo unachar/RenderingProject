@@ -92,7 +92,8 @@ namespace Procedural
             }
         }
         return first.Resolution == second.Resolution && first.Size == second.Size && first.Height == second.Height &&
-               first.BaseHeight == second.BaseHeight && first.Noise.Method == second.Noise.Method &&
+               first.BaseHeight == second.BaseHeight && first.ChunkRadius == second.ChunkRadius &&
+               first.Noise.Method == second.Noise.Method &&
                first.Noise.Seed == second.Noise.Seed && first.Noise.Frequency == second.Noise.Frequency &&
                first.Noise.Octaves == second.Noise.Octaves && first.Noise.Persistence == second.Noise.Persistence &&
                first.Noise.Lacunarity == second.Noise.Lacunarity &&
@@ -106,10 +107,10 @@ namespace Procedural
                    << noise.Octaves << ' ' << noise.Persistence << ' ' << noise.Lacunarity << ' ' << noise.WarpStrength
                    << '\n';
         };
-        stream << "PROCEDURAL_TERRAIN 2\n" << std::setprecision(9);
+        stream << "PROCEDURAL_TERRAIN 3\n" << std::setprecision(9);
         writeNoise(settings.Noise);
         stream << settings.Resolution << ' ' << settings.Size << ' ' << settings.Height << ' ' << settings.BaseHeight
-               << '\n';
+               << ' ' << settings.ChunkRadius << '\n';
         stream << settings.Noise.LayerCount << '\n';
         for (const auto& layer : settings.Noise.Layers)
         {
@@ -139,7 +140,7 @@ namespace Procedural
             noise.Method = static_cast<NoiseMethod>(method);
             return true;
         };
-        if (!(stream >> signature >> version) || signature != "PROCEDURAL_TERRAIN" || (version != 1 && version != 2) ||
+        if (!(stream >> signature >> version) || signature != "PROCEDURAL_TERRAIN" || version < 1 || version > 3 ||
             !readNoise(loaded.Noise, version == 1 ? 5 : 6) ||
             !(stream >> loaded.Resolution >> loaded.Size >> loaded.Height >> loaded.BaseHeight) ||
             loaded.Resolution < 4 || loaded.Resolution > 256 || !std::isfinite(loaded.Size) || loaded.Size < 1.0f ||
@@ -148,7 +149,11 @@ namespace Procedural
         {
             return false;
         }
-        if (version == 2)
+        if (version >= 3 && (!(stream >> loaded.ChunkRadius) || loaded.ChunkRadius < 0 || loaded.ChunkRadius > 3))
+        {
+            return false;
+        }
+        if (version >= 2)
         {
             if (!(stream >> loaded.Noise.LayerCount) || loaded.Noise.LayerCount < 2 || loaded.Noise.LayerCount > 5)
             {

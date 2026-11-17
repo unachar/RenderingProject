@@ -2198,7 +2198,7 @@ bool MaterialGraph::Deserialize(const std::string& contents, MaterialGraph& grap
         readInt("shadingModel", loaded.Settings.ShadingModel, -1, 5);
         readInt("shadowMode", loaded.Settings.ShadowMode, -1, 4);
         readFloat("alphaCutoff", loaded.Settings.AlphaCutoff, -1.0f, 1.0f);
-        readInt("bakeResolution", loaded.Settings.BakeResolution, 64, 2048);
+        readInt("bakeResolution", loaded.Settings.BakeResolution, 64, 4096);
         readFloat("bakeTime", loaded.Settings.BakeTime, 0.0f, 3600.0f);
         if (settings["runtimeEvaluation"].isBool())
         {
@@ -2279,4 +2279,5 @@ bool MaterialGraph::Load(const std::filesystem::path& path, MaterialGraph& graph
     }
     return Deserialize(contents.str(), graph, error);
 }
+
 

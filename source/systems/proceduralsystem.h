@@ -5,4 +5,5 @@ class ProceduralSystem final : public SystemBase
 {
   public:
     void Update() override;
+    void Uninit() override;
 };

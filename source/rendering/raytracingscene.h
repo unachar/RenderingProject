@@ -16,6 +16,7 @@ struct RaytracingGeometry
     UINT IndexCount = 0;
     const StaticMeshData* ClusterSource = nullptr;
     bool Deforming = false;
+    uint64_t SharedGeometryGeneration = 0;
     // スキニング出力（キャラクター等）。BLAS 頂点の 16bit 量子化をサイズ不明でも許可する。
     bool Skinned = false;
     // オブジェクト空間のバウンディング球半径。負値は不明（16bit 量子化の誤差判定ができないため 32bit のまま）。

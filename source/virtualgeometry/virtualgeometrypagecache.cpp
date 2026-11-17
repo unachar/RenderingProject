@@ -445,9 +445,22 @@ namespace VirtualGeometryPageCache
     bool Open(const std::filesystem::path& path, PageManifest& output, std::string& error)
     {
         output = {};
+        std::error_code sizeError;
+        const uint64_t fileBytes = std::filesystem::file_size(path, sizeError);
+        if (sizeError)
+        {
+            const auto pathText = path.generic_u8string();
+            error = "Cannot read VGMesh Page size: " + std::string(pathText.begin(), pathText.end()) +
+                    ": " + sizeError.message();
+            return false;
+        }
+        if (fileBytes < HeaderBytes)
+        {
+            error = "Truncated Page cache";
+            return false;
+        }
         try
         {
-            uint64_t fileBytes = std::filesystem::file_size(path);
             std::ifstream file(path, std::ios::binary);
             std::array<uint8_t, HeaderBytes> headerBytes{};
             ReadExact(file, headerBytes);
@@ -477,7 +490,8 @@ namespace VirtualGeometryPageCache
                 (builderVersion != VirtualGeometryConfig::BuilderVersion ||
                  compressionVersion > VirtualGeometryCompression::CompressionVersion))
             {
-                throw std::runtime_error("VGMesh builder/codec version requires asset rebuild");
+                error = "VGMesh builder/codec version requires asset rebuild";
+                return false;
             }
             if (!pageCount || declaredFileBytes != fileBytes || fileBytes < HeaderBytes || metadataBytes < 16 ||
                 metadataBytes > MaxMetadataBytes || metadataBytes > fileBytes - HeaderBytes ||

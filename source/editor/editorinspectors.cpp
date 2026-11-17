@@ -696,6 +696,121 @@ void ImGuiManager::DrawInspectorWindow()
     DrawMaterialAssetSlots(m_SelectedEntity);
     DrawComponentInspector(m_SelectedEntity);
 
+    const EntityID entity = m_SelectedEntity;
+    const auto* mesh = ComponentManager::HasComponent<MeshComponent>(entity)
+        ? &ComponentManager::GetComponentUnchecked<MeshComponent>(entity) : nullptr;
+    const bool plane = mesh && mesh->PrimitiveType == static_cast<int>(ObjectType::PLANE);
+    const auto chunkType = ComponentTypeTraits<PlaneChunkComponent>::value();
+    if (ComponentManager::HasComponent<PlaneChunkComponent>(entity) &&
+        DrawRemovableComponentHeader(entity, chunkType, "Plane Chunks"))
+    {
+        const auto before = CaptureEntity(entity);
+        auto& chunks = ComponentManager::GetComponentUnchecked<PlaneChunkComponent>(entity);
+        bool changed = ImGui::Checkbox("有効##PlaneChunks", &chunks.Enabled);
+        changed |= ImGui::SliderInt("XZ 表示半径", &chunks.Radius, 1, 3);
+        ImGui::SetItemTooltip("元の Plane の幅と奥行きでカメラ周囲に並べます。各チャンクで UV を繰り返します。");
+        changed |= ImGui::Checkbox("自動 LOD##PlaneChunks", &chunks.AutoLod);
+        ImGui::SetItemTooltip("カメラから遠いチャンクのディスプレイスメントを最大3段階で粗くします。");
+        changed |= ImGui::DragFloat("描画距離##PlaneChunks", &chunks.CullDistance, 10.0f, 0.0f, 1000000.0f, "%.0f");
+        ImGui::SetItemTooltip("ワールド単位。0 でレンダラーの最大描画距離を使用します。");
+        changed |= ImGui::Checkbox("遠景タイル (2×2)##PlaneChunks", &chunks.FarTiles);
+        ImGui::SetItemTooltip("変位付き Plane の外周を、4チャンク分を覆う低密度タイルで描画します。");
+        if (changed)
+        {
+            BeginUndoCapture(entity, before);
+        }
+    }
+
+    struct AddComponentEntry
+    {
+        const char* Name;
+        ComponentType Type;
+        bool Allowed = true;
+    };
+    const bool model = ComponentManager::HasComponent<StaticModelComponent>(entity) ||
+                       ComponentManager::HasComponent<AnimationModelComponent>(entity);
+    const AddComponentEntry options[] = {
+        {"AABB / Bounds", ComponentType::AABB},
+        {"Camera / カメラ", ComponentType::CAMERA},
+        {"Light / ライト", ComponentType::LIGHT},
+        {"LOD Group", ComponentType::LOD, mesh || model},
+        {"Material / マテリアル", ComponentType::MATERIAL},
+        {"Niagara / パーティクル", ComponentType::NIAGARA},
+        {"Physics / 物理", ComponentType::PHYSICS},
+        {"Plane Chunks / 地形チャンク", chunkType, plane},
+        {"Post Process / ポストプロセス", ComponentType::POST_PROCESS,
+         ComponentManager::HasComponent<CameraComponent>(entity)},
+        {"Procedural Motion / プロシージャルモーション", ComponentType::PROCEDURAL_MOTION},
+        {"Sun / 太陽光", ComponentType::SUN},
+        {"Timeline / タイムライン", ComponentType::TIMELINE},
+    };
+    ImGui::Spacing();
+    ImGui::Separator();
+    const float buttonWidth = (std::min)(ImGui::GetContentRegionAvail().x, 220.0f);
+    ImGui::SetCursorPosX(ImGui::GetCursorPosX() + (ImGui::GetContentRegionAvail().x - buttonWidth) * 0.5f);
+    static ImGuiTextFilter componentSearch;
+    if (ImGui::Button("Add Component", ImVec2(buttonWidth, 0)))
+    {
+        componentSearch.Clear();
+        ImGui::OpenPopup("##AddInspectorComponent");
+    }
+    const float popupWidth = (std::min)(ImGui::GetWindowWidth(), 360.0f);
+    ImGui::SetNextWindowSizeConstraints(ImVec2(popupWidth, 0), ImVec2(popupWidth, 360));
+    if (ImGui::BeginPopup("##AddInspectorComponent"))
+    {
+        if (ImGui::IsWindowAppearing())
+        {
+            ImGui::SetKeyboardFocusHere();
+        }
+        componentSearch.Draw("##ComponentSearch", -1);
+        ImGui::Separator();
+        bool hasResult = false;
+        for (const auto& option : options)
+        {
+            if (!componentSearch.PassFilter(option.Name) || ComponentManager::HasComponent(entity, option.Type))
+            {
+                continue;
+            }
+            hasResult = true;
+            ImGui::BeginDisabled(!option.Allowed);
+            if (ImGui::Selectable(option.Name))
+            {
+                PushUndoSnapshot(CaptureEntity(entity));
+                ComponentManager::AddComponent(entity, option.Type);
+                if (option.Type == ComponentType::AABB)
+                {
+                    auto& bounds = ComponentManager::GetComponentUnchecked<AABBComponent>(entity);
+                    GetLocalAabb(entity, bounds.Center, bounds.Extents);
+                }
+                if (option.Type == ComponentType::CAMERA)
+                {
+                    ComponentManager::GetComponentUnchecked<CameraComponent>(entity).IsGameCamera = true;
+                }
+                const bool needsMaterial =
+                    option.Type == chunkType && !ComponentManager::HasComponent<MaterialComponent>(entity);
+                if (needsMaterial)
+                {
+                    ComponentManager::AddComponent(entity, ComponentType::MATERIAL);
+                }
+                if (option.Type == ComponentType::MATERIAL || needsMaterial)
+                {
+                    auto& material = ComponentManager::GetComponentUnchecked<MaterialComponent>(entity);
+                    material.TextureID = TextureManager::GetDefaultTextureIndex();
+                    material.UseTexture = false;
+                }
+                ImGui::CloseCurrentPopup();
+                ImGui::EndDisabled();
+                break;
+            }
+            ImGui::EndDisabled();
+        }
+        if (!hasResult)
+        {
+            ImGui::TextDisabled("追加できるコンポーネントが見つかりません。");
+        }
+        ImGui::EndPopup();
+    }
+
     if (EditorWidgets::g_InspectorFilter.IsActive() || EditorWidgets::g_InspectorCategory != EditorWidgets::InspectorCategory::All)
     {
         ImGui::TextDisabled("絞り込み中：一部のセクションを隠しています");
@@ -2428,14 +2543,26 @@ void ImGuiManager::DrawLightInspector(EntityID entity)
     }
 }
 
+bool ImGuiManager::DrawRemovableComponentHeader(EntityID entity, ComponentType type, const char* label)
+{
+    ImGui::PushID(label);
+    bool expanded = EditorWidgets::InspectorSection(label, ImGuiTreeNodeFlags_DefaultOpen);
+    if (ImGui::GetItemID() == ImGui::GetID(label) && ImGui::BeginPopupContextItem("##InspectorComponentMenu"))
+    {
+        if (ImGui::MenuItem("Remove Component"))
+        {
+            PushUndoSnapshot(CaptureEntity(entity));
+            ComponentManager::RemoveComponent(entity, type);
+            expanded = false;
+        }
+        ImGui::EndPopup();
+    }
+    ImGui::PopID();
+    return expanded;
+}
+
 void ImGuiManager::DrawComponentInspector(EntityID entity)
 {
-    const bool isRenderable3D = ComponentManager::HasComponent<AnimationModelComponent>(entity) ||
-                                ComponentManager::HasComponent<StaticModelComponent>(entity) ||
-                                ComponentManager::HasComponent<MeshComponent>(entity) ||
-                                (ComponentManager::HasComponent<SpriteComponent>(entity) &&
-                                 ComponentManager::GetComponentUnchecked<SpriteComponent>(entity).Is3D);
-
     if (EditorWidgets::InspectorSection("コンポーネント"))
     {
         ImGui::Text("エンティティID: %u", entity);
@@ -2449,33 +2576,6 @@ void ImGuiManager::DrawComponentInspector(EntityID entity)
             statusText3 = "(none)";
         }
         ImGui::Text("名前: %s", statusText3);
-        if (!ComponentManager::HasComponent<AABBComponent>(entity) && ImGui::Button("AABB追加"))
-        {
-            XMFLOAT3 center{};
-            XMFLOAT3 extents{};
-            const bool hasModelAabb = GetLocalAabb(entity, center, extents);
-            ComponentManager::AddComponent(entity, ComponentType::AABB);
-            if (hasModelAabb)
-            {
-                auto& aabb = ComponentManager::GetComponentUnchecked<AABBComponent>(entity);
-                aabb.Center = center;
-                aabb.Extents = extents;
-            }
-        }
-        const bool isLightEntity = ComponentManager::HasComponent<LightComponent>(entity);
-        if (!isLightEntity && !ComponentManager::HasComponent<MaterialComponent>(entity) &&
-            ImGui::Button("マテリアル追加"))
-        {
-            ComponentManager::AddComponent(entity, ComponentType::MATERIAL);
-            auto& mat = ComponentManager::GetComponentUnchecked<MaterialComponent>(entity);
-            mat.TextureID = TextureManager::GetDefaultTextureIndex();
-            mat.UseTexture = false;
-        }
-        if (isRenderable3D && !ComponentManager::HasComponent<LODComponent>(entity) && ImGui::Button("LOD追加"))
-        {
-            PushUndoSnapshot(CaptureEntity(entity));
-            ComponentManager::AddComponent(entity, ComponentType::LOD);
-        }
         const char* statusText4;
         if (ComponentManager::HasComponent<MeshComponent>(entity))
         {
@@ -2786,19 +2886,8 @@ void ImGuiManager::DrawComponentInspector(EntityID entity)
         }
     }
 
-    if (!ComponentManager::HasComponent<TimelineComponent>(entity))
-    {
-        ImGui::SeparatorText("Timeline");
-        ImGui::TextWrapped("TimelineComponentが設定されていません。追加しますか?");
-        if (ImGui::Button("TimelineComponentを追加"))
-        {
-            PushUndoSnapshot(CaptureEntity(entity));
-            ComponentManager::AddComponent(entity, ComponentType::TIMELINE);
-        }
-    }
-
     if (ComponentManager::HasComponent<TimelineComponent>(entity) &&
-        EditorWidgets::InspectorSection("Timeline", ImGuiTreeNodeFlags_DefaultOpen))
+        DrawRemovableComponentHeader(entity, ComponentType::TIMELINE, "Timeline"))
     {
         const EntitySnapshot before = CaptureEntity(entity);
         auto& timeline = ComponentManager::GetComponentUnchecked<TimelineComponent>(entity);
@@ -3294,19 +3383,8 @@ void ImGuiManager::DrawComponentInspector(EntityID entity)
         }
     }
 
-    if (!ComponentManager::HasComponent<PhysicsComponent>(entity))
-    {
-        ImGui::SeparatorText("物理");
-        ImGui::TextWrapped("PhysicsComponentが設定されていません。追加しますか?");
-        if (ImGui::Button("PhysicsComponentを追加"))
-        {
-            PushUndoSnapshot(CaptureEntity(entity));
-            ComponentManager::AddComponent(entity, ComponentType::PHYSICS);
-        }
-    }
-
     if (ComponentManager::HasComponent<PhysicsComponent>(entity) &&
-        EditorWidgets::InspectorSection("物理設定", ImGuiTreeNodeFlags_DefaultOpen))
+        DrawRemovableComponentHeader(entity, ComponentType::PHYSICS, "Physics"))
     {
         const EntitySnapshot before = CaptureEntity(entity);
         auto& physics = ComponentManager::GetComponentUnchecked<PhysicsComponent>(entity);

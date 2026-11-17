@@ -7,6 +7,10 @@ class ProceduralScene
 {
   public:
     static EntityID GenerateTerrain(const Procedural::TerrainSettings& settings, EntityID target = g_kINVALID_ENTITY);
+    static void UpdateTerrainChunks();
+    static void ShutdownTerrainChunks();
+    static const PlaneChunkComponent* GetActivePlaneChunks(EntityID entity);
+    static bool HasResidentPlaneChunks();
     static void UpdateMotion(float deltaTime);
     static void ResetMotion(EntityID entity);
     static bool GetLiveUpdate();

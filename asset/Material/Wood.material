@@ -53,8 +53,8 @@
   "textures" : 
   {
     "ao" : "guid:0000000000000000",
-    "baseColor" : "guid:914975ec22920bd7",
-    "emissive" : "guid:8e5547d8cd877c90",
+    "baseColor" : "guid:e363795162cff7dd",
+    "emissive" : "guid:a36c76d1397f1828",
     "height" : "guid:0000000000000000",
     "metallicRoughness" : "guid:0000000000000000",
     "normal" : "guid:0000000000000000"

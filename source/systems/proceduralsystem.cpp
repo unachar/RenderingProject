@@ -6,4 +6,10 @@
 void ProceduralSystem::Update()
 {
     ProceduralScene::UpdateMotion(World::GetDeltaTime());
+    ProceduralScene::UpdateTerrainChunks();
+}
+
+void ProceduralSystem::Uninit()
+{
+    ProceduralScene::ShutdownTerrainChunks();
 }

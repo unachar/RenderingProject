@@ -4,6 +4,7 @@
 #include "transmittanceshadows.h"
 #include "materialmanager.h"
 #include "vertexdeformation.h"
+#include "proceduralscene.h"
 #include "meshshaderpipeline.h"
 #include "rendersystem.h"
 #include "graphicsdevice.h"
@@ -32,6 +33,8 @@
 #include "renderprofiler.h"
 #include <optional>
 #include <chrono>
+#include <map>
+#include <unordered_set>
 #include "graphicslog.h"
 
 static const MaterialComponent& DefaultMaterial()
@@ -815,6 +818,12 @@ void RenderSystem::Draw(RenderPass renderPass, bool receivingPostProcessOnly)
                              ? GpuObjectCulling::kNoView
                              : GpuObjectCulling::CameraView(pCommandList);
 
+    const auto canDrawPlaneMeshlets = [](const DrawCall& call, const MaterialComponent& material) {
+        return material.RuntimeHandle != 0 && material.AssetCull == MaterialCull::Back && material.AssetDepthWrite &&
+               !ComponentManager::HasComponent<ShaderComponent>(call.EntityID) &&
+               ProceduralScene::GetActivePlaneChunks(call.EntityID);
+    };
+    std::unordered_set<EntityID> batchedPlanes;
     auto submitDrawCalls = [&](const vector<DrawCall>& drawCalls) {
         ID3D12PipelineState* lastPso = nullptr;
         ID3D12PipelineState* outlinePso = PsoManager::GetOrCreateToonOutlinePso(drawTransparent);
@@ -823,6 +832,10 @@ void RenderSystem::Draw(RenderPass renderPass, bool receivingPostProcessOnly)
 
         for (const auto& dc : drawCalls)
         {
+            if (batchedPlanes.contains(dc.EntityID))
+            {
+                continue;
+            }
             if (occlusionPhaseTwo && (!dc.is3D || !ComponentManager::HasComponent<MeshComponent>(dc.EntityID)))
             {
                 continue;
@@ -872,7 +885,8 @@ void RenderSystem::Draw(RenderPass renderPass, bool receivingPostProcessOnly)
                 GpuObjectCulling::Begin(pCommandList, cullView, dc.EntityID);
             }
             bool meshShaderDrawn = false;
-            if (material.RuntimeHandle == 0 && drawDeferredOpaque && dc.is3D &&
+            const bool planeChunkMeshlet = canDrawPlaneMeshlets(dc, material);
+            if ((material.RuntimeHandle == 0 || planeChunkMeshlet) && drawDeferredOpaque && dc.is3D &&
                 ComponentManager::HasComponent<MeshComponent>(dc.EntityID))
             {
                 const auto& mesh = ComponentManager::GetComponentUnchecked<MeshComponent>(dc.EntityID);
@@ -884,11 +898,12 @@ void RenderSystem::Draw(RenderPass renderPass, bool receivingPostProcessOnly)
                 geometry.VertexState = deformation.CurrentResource ? D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER
                                                                    : D3D12_RESOURCE_STATE_GENERIC_READ;
                 geometry.VertexView = dc.vbv;
+                geometry.MeshletBounds = deformation.MeshletBounds;
                 geometry.ElementCount = dc.vertexCount;
                 XMFLOAT3 center = mesh.LocalBoundsCenter, extents = mesh.LocalBoundsExtents;
                 VertexDeformation::TryGetLocalBounds(dc.EntityID, center, extents);
                 meshShaderDrawn = MeshShaderPipeline::Draw(pCommandList, geometry, center, extents);
-                ++s_MeshShaderDraws;
+                s_MeshShaderDraws += meshShaderDrawn ? 1u : 0u;
             }
             if (meshShaderDrawn)
             {
@@ -917,7 +932,68 @@ void RenderSystem::Draw(RenderPass renderPass, bool receivingPostProcessOnly)
 
     if (!m_ModelDrawCalls.empty())
     {
-        ScenePasses::BeginModelPass();
+        bool batchesDrawn = false;
+        if (drawDeferredOpaque && cullView != GpuObjectCulling::kNoView && MeshShaderPipeline::CanBatchPlanes() &&
+            ProceduralScene::HasResidentPlaneChunks())
+        {
+            using BatchKey = std::tuple<AssetHandle, int, int, D3D12_GPU_VIRTUAL_ADDRESS, UINT>;
+            std::map<BatchKey, MeshShaderPipeline::PlaneBatch> groups;
+            for (const auto& call : m_ModelDrawCalls)
+            {
+                if (!call.material || !canDrawPlaneMeshlets(call, *call.material) || ShouldDrawToonOutline(call.EntityID))
+                {
+                    continue;
+                }
+                VertexDeformationView deformation;
+                if (!VertexDeformation::TryResolveMesh(call.EntityID, deformation) || !deformation.MeshletBounds)
+                {
+                    continue;
+                }
+                const bool pooled = deformation.PoolVertices != 0 && deformation.PoolBounds != 0;
+                const BatchKey key{call.material->RuntimeHandle, call.srvIndex, call.normalSrvIndex,
+                                   pooled ? deformation.PoolVertices : deformation.CurrentView.BufferLocation,
+                                   call.vertexCount};
+                auto& batch = groups[key];
+                if (batch.Entities.empty())
+                {
+                    batch.Mesh.Vertices = deformation.CurrentResource;
+                    batch.Mesh.VertexView = deformation.CurrentView;
+                    batch.Mesh.MeshletBounds = deformation.MeshletBounds;
+                    batch.Mesh.Pooled = pooled;
+                    if (pooled)
+                    {
+                        batch.Mesh.VertexView.BufferLocation = deformation.PoolVertices;
+                        batch.Mesh.MeshletBounds = deformation.PoolBounds;
+                    }
+                    batch.Mesh.ElementCount = call.vertexCount;
+                    batch.Material = call.material;
+                    batch.TextureIndex = call.srvIndex;
+                    batch.NormalIndex = call.normalSrvIndex;
+                }
+                batch.Entities.push_back(call.EntityID);
+                batch.MeshletBases.push_back(pooled ? deformation.PoolMeshletBase : 0u);
+            }
+            std::vector<MeshShaderPipeline::PlaneBatch> batches;
+            for (auto& [key, batch] : groups)
+            {
+                if (batch.Entities.size() >= 2)
+                {
+                    batches.push_back(std::move(batch));
+                }
+            }
+            batchesDrawn = MeshShaderPipeline::DrawPlaneBatches(pCommandList, cullView, batches);
+            if (batchesDrawn)
+            {
+                for (const auto& batch : batches)
+                {
+                    batchedPlanes.insert(batch.Entities.begin(), batch.Entities.end());
+                }
+            }
+        }
+        if (!batchesDrawn)
+        {
+            ScenePasses::BeginModelPass();
+        }
         submitDrawCalls(m_ModelDrawCalls);
     }
     // 何件がこの CPU 経路に来ているか（GPU 駆動が受け持てていない物の数）。ログに 1 秒ごと
@@ -925,12 +1001,16 @@ void RenderSystem::Draw(RenderPass renderPass, bool receivingPostProcessOnly)
     if (drawDeferredOpaque && chrono::steady_clock::now() - lastLog > chrono::seconds(1))
     {
         lastLog = chrono::steady_clock::now();
-        WriteGraphicsLog("RenderSystem(CPU path): sprites=%zu models=%zu meshShaderDraws=%u gpuDriven=%d\n",
+        WriteGraphicsLog("RenderSystem(CPU path): sprites=%zu models=%zu meshShaderDraws=%u cachedBoundsMeshlets=%u planeBatches=%u batchedPlaneCandidates=%u gpuDriven=%d\n",
                          m_SpriteDrawCalls.size(), m_ModelDrawCalls.size(), s_MeshShaderDraws,
+                         MeshShaderPipeline::GetStatistics().CachedBoundsMeshlets,
+                         MeshShaderPipeline::GetStatistics().PlaneBatches,
+                         MeshShaderPipeline::GetStatistics().BatchedPlaneChunks,
                          GPUDrivenRenderer::IsActive() ? 1 : 0);
     }
     s_MeshShaderDraws = 0;
 }
+
 
 
 

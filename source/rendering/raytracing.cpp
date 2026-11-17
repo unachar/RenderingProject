@@ -47,7 +47,7 @@ namespace
     constexpr UINT kConstantStride = 256;
     constexpr UINT kMaximumInstances = RendererState::g_kGLASS_MAX_MESHES;
 
-    using GeometryKey = tuple<UINT64, UINT64, UINT, UINT, UINT, UINT, bool>;
+    using GeometryKey = tuple<UINT64, UINT64, UINT, UINT, UINT, UINT, bool, UINT64>;
 
     struct StreamedRayGeometry
     {
@@ -253,6 +253,9 @@ XMFLOAT4 g_PreviousShadowDistances{};
     EntityID g_NrdCamera = g_kINVALID_ENTITY;
     ComPtr<ID3D12Resource> g_Constants;
     array<FrameResources, kFrameCount> g_Frames;
+    map<GeometryKey, BottomLevel> g_SharedBlas;
+    uint64_t g_SharedBlasBuilds = 0;
+    uint64_t g_SharedBlasReuses = 0;
     map<uint32_t, StreamedRayGeometry> g_StreamedGeometry;
     Raytracing::Settings g_Settings;
     UINT g_Increment = 0;
@@ -269,6 +272,11 @@ XMFLOAT4 g_PreviousShadowDistances{};
     Raytracing::BlasStatistics g_BlasStats;
     XMFLOAT4 g_SunDirection{};
     const char* g_Status = "未初期化";
+
+    map<GeometryKey, BottomLevel>& BlasCache(FrameResources& frame, const GeometryKey& key)
+    {
+        return std::get<7>(key) ? g_SharedBlas : frame.Geometry;
+    }
 
     D3D12_CPU_DESCRIPTOR_HANDLE Cpu(UINT index)
     {
@@ -628,8 +636,10 @@ XMFLOAT4 g_PreviousShadowDistances{};
         vector<D3D12_RESOURCE_BARRIER> barriers;
         for (UINT index = 0; index < count; ++index)
         {
-            const auto found = frame.Geometry.find(frame.CompactionPending[index]);
-            if (found == frame.Geometry.end() || found->second.CompactionQuery != index)
+            const auto& key = frame.CompactionPending[index];
+            auto& cache = BlasCache(frame, key);
+            const auto found = cache.find(key);
+            if (found == cache.end() || found->second.CompactionQuery != index)
             {
                 continue;
             }
@@ -958,6 +968,10 @@ XMFLOAT4 g_PreviousShadowDistances{};
                           BottomLevel& level, GeometryReadBatch& geometryReads, FrameResources& frame,
                           const GeometryKey& key, ID3D12Resource* packed, UINT& rebuildBudget)
     {
+        if (geometry.SharedGeometryGeneration && level.LastSeen != g_Serial && level.Result)
+        {
+            ++g_SharedBlasReuses;
+        }
         level.LastSeen = g_Serial;
         if (level.Result && (!geometry.Deforming || level.LastBuilt == g_Serial))
         {
@@ -1080,6 +1094,10 @@ XMFLOAT4 g_PreviousShadowDistances{};
                 level.UpdatesSinceBuild = (g_RebuildStagger++) % interval;
             }
             ++g_BlasStats.RebuildsThisFrame;
+            if (geometry.SharedGeometryGeneration)
+            {
+                ++g_SharedBlasBuilds;
+            }
         }
         return true;
     }
@@ -1442,7 +1460,7 @@ XMFLOAT4 g_PreviousShadowDistances{};
                                    entry.ClusterSource->CpuIndices.size() == entry.IndexCount;
             return GeometryKey(entry.VertexView.BufferLocation, entry.IndexView.BufferLocation,
                                entry.VertexView.SizeInBytes, entry.IndexCount, entry.VertexView.StrideInBytes,
-                               static_cast<UINT>(entry.IndexView.Format), clustered);
+                               static_cast<UINT>(entry.IndexView.Format), clustered, entry.SharedGeometryGeneration);
         };
         frame.GlassReady = false;
         frame.HasTransmittanceShadowCasters = false;
@@ -1467,12 +1485,13 @@ XMFLOAT4 g_PreviousShadowDistances{};
             }
             ++accepted;
             const GeometryKey key = geometryKey(entry);
-            const auto bottom = frame.Geometry.find(key);
-            if (bottom == frame.Geometry.end() || !bottom->second.Result || entry.Deforming)
+            const auto& cache = BlasCache(frame, key);
+            const auto bottom = cache.find(key);
+            if (bottom == cache.end() || !bottom->second.Result || entry.Deforming)
             {
                 geometryReads.Add(entry.Vertices.Get(), entry.VertexState);
                 geometryReads.Add(entry.Indices.Get(), entry.IndexState);
-                if (bottom != frame.Geometry.end())
+                if (bottom != cache.end())
                 {
                     geometryReads.PrepareUpdate(bottom->second.Result.Get());
                 }
@@ -1495,7 +1514,7 @@ XMFLOAT4 g_PreviousShadowDistances{};
                 continue;
             }
             const GeometryKey key = geometryKey(entry);
-            BottomLevel& bottom = frame.Geometry[key];
+            BottomLevel& bottom = BlasCache(frame, key)[key];
             ID3D12Resource* packed = nullptr;
             if (wantsQuantized[index])
             {
@@ -1587,61 +1606,53 @@ XMFLOAT4 g_PreviousShadowDistances{};
                 ++iterator;
             }
         }
-        for (auto iterator = frame.Geometry.begin(); iterator != frame.Geometry.end();)
+        for (auto* cache : {&frame.Geometry, &g_SharedBlas})
         {
-            if (iterator->second.LastSeen != g_Serial)
+            std::erase_if(*cache, [&](const auto& item) {
+                const auto& bottom = item.second;
+                if (bottom.LastSeen == g_Serial)
+                {
+                    return false;
+                }
+                // The current slot's fence also covers earlier submissions using shared geometry.
+                for (const auto* buffer : {std::addressof(bottom.Result), std::addressof(bottom.Scratch),
+                                           std::addressof(bottom.Vertices), std::addressof(bottom.Indices),
+                                           std::addressof(bottom.Clusters)})
+                {
+                    if (*buffer)
+                    {
+                        frame.Retired.push_back(*buffer);
+                    }
+                }
+                return true;
+            });
+        }
+        g_BlasStats.BottomLevels = static_cast<UINT>(frame.Geometry.size() + g_SharedBlas.size());
+        g_BlasStats.ResultBytes = 0;
+        for (const auto* cache : {&frame.Geometry, &g_SharedBlas})
+        {
+            for (const auto& [unused, bottom] : *cache)
             {
-                const auto& bottom = iterator->second;
-                if (bottom.Result)
+                if (!bottom.Result)
                 {
-                    frame.Retired.push_back(bottom.Result);
+                    continue;
                 }
-                if (bottom.Scratch)
-                {
-                    frame.Retired.push_back(bottom.Scratch);
-                }
-                if (bottom.Vertices)
-                {
-                    frame.Retired.push_back(bottom.Vertices);
-                }
-                if (bottom.Indices)
-                {
-                    frame.Retired.push_back(bottom.Indices);
-                }
+                const UINT64 bytes = bottom.Result->GetDesc().Width;
+                g_BlasStats.ResultBytes += bytes;
                 if (bottom.Clusters)
                 {
-                    frame.Retired.push_back(bottom.Clusters);
+                    ++g_BlasStats.ClusteredBottomLevels;
+                    g_BlasStats.ResultBytes += bottom.Clusters->GetDesc().Width;
                 }
-                iterator = frame.Geometry.erase(iterator);
-            }
-            else
-            {
-                ++iterator;
-            }
-        }
-        g_BlasStats.BottomLevels = static_cast<UINT>(frame.Geometry.size());
-        g_BlasStats.ResultBytes = 0;
-        for (const auto& [unused, bottom] : frame.Geometry)
-        {
-            if (!bottom.Result)
-            {
-                continue;
-            }
-            const UINT64 bytes = bottom.Result->GetDesc().Width;
-            g_BlasStats.ResultBytes += bytes;
-            if (bottom.Clusters)
-            {
-                ++g_BlasStats.ClusteredBottomLevels;
-                g_BlasStats.ResultBytes += bottom.Clusters->GetDesc().Width;
-            }
-            if (bottom.Quantized)
-            {
-                ++g_BlasStats.Quantized;
-            }
-            if (bottom.Compacted && bottom.UncompactedBytes > bytes)
-            {
-                ++g_BlasStats.Compacted;
-                g_BlasStats.CompactionSavedBytes += bottom.UncompactedBytes - bytes;
+                if (bottom.Quantized)
+                {
+                    ++g_BlasStats.Quantized;
+                }
+                if (bottom.Compacted && bottom.UncompactedBytes > bytes)
+                {
+                    ++g_BlasStats.Compacted;
+                    g_BlasStats.CompactionSavedBytes += bottom.UncompactedBytes - bytes;
+                }
             }
         }
         g_InstanceCount = static_cast<UINT>(instances.size());
@@ -1924,6 +1935,14 @@ void Raytracing::Shutdown()
     g_ComposeAmbient.Reset();
     g_NrdAmbient.reset();
     WriteGraphicsLog("DXR shutdown: release acceleration structures\n");
+    if (g_SharedBlasBuilds)
+    {
+        WriteGraphicsLog("DXR shared terrain BLAS: builds=%llu reuses=%llu\n",
+                         static_cast<unsigned long long>(g_SharedBlasBuilds),
+                         static_cast<unsigned long long>(g_SharedBlasReuses));
+    }
+    g_SharedBlas.clear();
+    g_SharedBlasBuilds = g_SharedBlasReuses = 0;
     g_Frames = {};
     g_SharedGuides = {};
     g_Constants.Reset();
@@ -1959,7 +1978,7 @@ void Raytracing::ReleaseInactiveResources()
                                                 g_Settings.Reflections || RenderQuality::Get().RaytracedRefraction));
     const bool releaseSun = g_NrdSun && (!needed || !g_Settings.Denoise || !UsesRaytracedShadows());
     const bool releaseAmbient = g_NrdAmbient && (!needed || !g_Settings.Denoise || !UsesRaytracedAmbientOcclusion());
-    bool releaseScene = false;
+    bool releaseScene = !needed && !g_SharedBlas.empty();
     for (const auto& frame : g_Frames)
     {
         releaseScene |= !needed && (frame.TopLevel || frame.Result || !frame.Geometry.empty());
@@ -1981,6 +2000,7 @@ void Raytracing::ReleaseInactiveResources()
     if (releaseScene)
     {
         g_StreamedGeometry.clear();
+        g_SharedBlas.clear();
         g_Frames = {};
         g_SharedGuides = {};
         g_InstanceCount = 0;

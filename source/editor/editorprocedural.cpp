@@ -134,11 +134,21 @@ void ImGuiManager::DrawProceduralWindow()
             {
                 changed |= DrawNoiseParameters(settings.Noise);
             }
-            changed |= ImGui::SliderInt("解像度", &settings.Resolution, 4, 256);
-            changed |= ImGui::SliderFloat("マップの幅", &settings.Size, 1.0f, 500.0f, "%.1f m");
+            changed |= ImGui::SliderInt("チャンク表示半径", &settings.ChunkRadius, 0, 3);
+            ImGui::SetItemTooltip("0 は単一メッシュ。1〜3 はカメラの周囲を XZ 方向に読み込みます。");
+            const bool streamed = settings.ChunkRadius > 0;
+            if (streamed && settings.Resolution > 32)
+            {
+                settings.Resolution = 32;
+                changed = true;
+            }
+            changed |= ImGui::SliderInt("解像度", &settings.Resolution, 4, streamed ? 32 : 256);
+            changed |= ImGui::SliderFloat(streamed ? "チャンクの幅" : "マップの幅", &settings.Size, 1.0f, 500.0f,
+                                          "%.1f m");
             changed |= ImGui::SliderFloat("高さ", &settings.Height, 0.0f, 100.0f, "%.1f m");
             changed |= ImGui::SliderFloat("基準の高さ", &settings.BaseHeight, -100.0f, 100.0f, "%.1f m");
-            ImGui::Text("三角形: %d", settings.Resolution * settings.Resolution * 2);
+            const int resolution = std::clamp(settings.Resolution, 4, streamed ? 32 : 256);
+            ImGui::Text(streamed ? "チャンクあたりの三角形: %d" : "三角形: %d", resolution * resolution * 2);
             if (ImGui::Button("新しい地形を生成"))
             {
                 const EntityID created = ProceduralScene::GenerateTerrain(settings);

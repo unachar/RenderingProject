@@ -18,6 +18,7 @@ namespace Procedural
         float Size = 40.0f;
         float Height = 5.0f;
         float BaseHeight = -2.0f;
+        int ChunkRadius = 0; // 0: 単一メッシュ。1〜3: カメラ周囲のチャンク数
     };
 
     enum class MotionMethod

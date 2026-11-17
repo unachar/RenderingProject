@@ -54,6 +54,12 @@ class FrameConstants : protected RendererState
                                              GetCurrentFrameCbvIndex(slot), m_CbvIncrementSize);
     }
 
+    static D3D12_GPU_VIRTUAL_ADDRESS GetConstantBufferAddress(UINT slot)
+    {
+        return m_ConstantBuffer->GetGPUVirtualAddress() +
+               UINT64(GetCurrentFrameCbvIndex(slot)) * g_kCB_ALIGNED_SIZE;
+    }
+
     static UINT8* GetConstantBufferPtr()
     {
         if (!m_pCbvDataBegin)

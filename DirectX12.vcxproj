@@ -986,6 +986,8 @@ if exist "$(ProjectDir)External\NRD\dll\x64\*.dll" copy /Y "$(ProjectDir)Externa
   <ItemGroup>
     <None Include="packages.config" />
     <None Include="shader\hlsl\MeshVisibility.hlsl" />
+    <None Include="shader\hlsl\MeshletBounds.hlsli" />
+    <None Include="shader\hlsl\PlaneChunkDispatchCS.hlsl" />
     <None Include="shader\hlsl\MeshVisibilityPS.hlsl" />
   </ItemGroup>
   <Import Project="External\slang\Slang.targets" />

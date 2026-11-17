@@ -278,9 +278,9 @@ void ScenePasses::BeginSpritePass()
     BeginPass(m_RootSignature.Get(), D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 }
 
-void ScenePasses::BeginModelPass()
+void ScenePasses::BeginModelPass(ID3D12RootSignature* overrideRoot)
 {
-    BeginPass(m_ModelRootSignature.Get(), D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    BeginPass(overrideRoot ? overrideRoot : m_ModelRootSignature.Get(), D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 }
 
 void ScenePasses::BeginLinePass()

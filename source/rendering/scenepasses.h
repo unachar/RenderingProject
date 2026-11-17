@@ -6,7 +6,7 @@ class ScenePasses : protected RenderTargets
   public:
     static void BeginPass(ID3D12RootSignature* rootSignature, D3D_PRIMITIVE_TOPOLOGY topology);
     static void BeginSpritePass();
-    static void BeginModelPass();
+    static void BeginModelPass(ID3D12RootSignature* overrideRoot = nullptr);
     static void BeginLinePass();
     static bool PrepareStaticShadowCache();
     static void ReleaseStaticShadowCache();

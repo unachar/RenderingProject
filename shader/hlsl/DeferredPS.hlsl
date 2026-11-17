@@ -19,6 +19,10 @@ SamplerState g_SamplerState : register(s0);
 #include "NormalMapDecode.hlsli"
 #include "ToonLighting.hlsli"
 #include "LiveToonMaterial.hlsli"
+#if !defined(SHADER_GPU_DRIVEN) && !defined(SHADER_VISIBILITY_RESOLVE)
+#include "DisplacementHeight.hlsli"
+#include "DisplacementDetail.hlsli"
+#endif
 #if GEOMETRIC_SPECULAR_AA
 #include "GeometricSpecularAA.hlsli"
 #endif
@@ -99,7 +103,7 @@ float3 ApplySceneDisplacementNormal(uint materialID, uint instanceID, float3 nor
 
 GBufferOutput ShadeGBuffer(PSInput3D In, bool frontFace)
 {
-#if defined(SHADER_GPU_DRIVEN) && !defined(SHADER_VISIBILITY_RESOLVE)
+#if !defined(SHADER_VISIBILITY_RESOLVE)
     // 微分は分岐・discard より前に取る（ディスプレイスメントの法線用）
     const float3 displacementDpdx = ddx(In.WorldPos);
     const float3 displacementDpdy = ddy(In.WorldPos);
@@ -227,6 +231,10 @@ GBufferOutput ShadeGBuffer(PSInput3D In, bool frontFace)
 #if defined(SHADER_GPU_DRIVEN) && !defined(SHADER_VISIBILITY_RESOLVE)
     normal = ApplySceneDisplacementNormal(materialID, In.InstanceID, normal, displacementDpdx, displacementDpdy,
                                           In.TexCoord, displacementDuvdx, displacementDuvdy);
+#elif !defined(SHADER_VISIBILITY_RESOLVE)
+    // CPU 経路（変位 CS で細分化した頂点）：頂点で表せない細部をピクセルで足す
+    normal = ApplyDisplacementDetailNormal(normal, displacementDpdx, displacementDpdy, In.TexCoord, displacementDuvdx,
+                                           displacementDuvdy, g_SamplerState);
 #endif
 
 #ifdef SHADER_GPU_DRIVEN
@@ -356,4 +364,5 @@ GBufferDepthOutput main(PSInput3D In, bool frontFace : SV_IsFrontFace)
     return output;
 }
 #endif
+
 

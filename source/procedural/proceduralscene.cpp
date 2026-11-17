@@ -5,12 +5,477 @@
 #include "projectmanager.h"
 #include "world.h"
 #include "vertexdeformation.h"
+#include "camera.h"
+#include "scenehierarchy.h"
+#include "editorvisibility.h"
+#include "graphicslog.h"
+#include "materialgraphevaluator.h"
+#include "materialmanager.h"
+#include <chrono>
 #include <fstream>
 #include <cmath>
+#include <future>
+#include <map>
 
 namespace
 {
     bool g_LiveUpdate = true;
+    uint64_t g_NextTerrainRevision = 0;
+    uint64_t g_NextChunkSerial = 0;
+    constexpr size_t kResidentChunkLimit = 64;
+    constexpr size_t kRetiredChunkLimit = 128;
+    constexpr int kChunkCoordinateLimit = 8192;
+    using ChunkCoordinate = pair<int, int>;
+    constexpr int kFarSpan = PlaneChunkComponent::FarSpan;
+
+    struct TerrainChunk
+    {
+        EntityID Entity;
+        uint64_t Serial;
+    };
+
+    struct TerrainHeightGraph
+    {
+        MaterialGraph Graph;
+        MaterialGraphEval::Topology Topology;
+        size_t Output = 0;
+    };
+
+    struct TerrainStream
+    {
+        uint64_t Revision = 0;
+        uint64_t BuildRevision = 0;
+        bool Plane = false;
+        AssetHandle Material = 0;
+        bool HeightSourceLoaded = false;
+        shared_ptr<const TerrainHeightGraph> HeightGraph;
+        map<ChunkCoordinate, TerrainChunk> Chunks;
+        map<ChunkCoordinate, TerrainChunk> FarChunks;
+        optional<ChunkCoordinate> FarAnchor;
+    };
+
+    struct StreamTarget
+    {
+        ChunkCoordinate Center;
+        int Radius;
+        bool Plane;
+        XMFLOAT2 CameraTile{};
+        bool AutoLod = false;
+        bool FarTiles = false;
+    };
+
+    struct ChunkBuild
+    {
+        EntityID Owner = g_kINVALID_ENTITY;
+        uint64_t Revision = 0;
+        ChunkCoordinate Coordinate{};
+        vector<Vertex> Vertices;
+        shared_ptr<const TerrainHeightGraph> HeightGraph;
+        bool Far = false;
+    };
+
+    struct RetiredBuffer
+    {
+        UINT64 Fence;
+        ComPtr<ID3D12Resource> Buffer;
+    };
+
+    map<EntityID, TerrainStream> g_TerrainStreams;
+    vector<RetiredBuffer> g_RetiredTerrainBuffers;
+    future<ChunkBuild> g_TerrainBuild;
+    EntityID g_LastTerrainServed = g_kINVALID_ENTITY;
+    size_t g_ChunksLoaded = 0;
+    size_t g_ChunksUnloaded = 0;
+    size_t g_PeakResidentChunks = 0;
+    size_t g_FarChunksLoaded = 0;
+
+    float ChunkSize(const Procedural::TerrainSettings& settings)
+    {
+        return std::isfinite(settings.Size) ? clamp(settings.Size, 1.0f, 500.0f) : 40.0f;
+    }
+
+    int ChunkDistance(ChunkCoordinate a, ChunkCoordinate b)
+    {
+        return (max)(abs(a.first - b.first), abs(a.second - b.second));
+    }
+
+    ChunkCoordinate PlaneBlock(ChunkCoordinate tile)
+    {
+        const auto align = [](int coordinate) { return coordinate - (coordinate % kFarSpan + kFarSpan) % kFarSpan; };
+        return {align(tile.first), align(tile.second)};
+    }
+
+    int PlaneBlockDistance(ChunkCoordinate tile, const StreamTarget& target)
+    {
+        return ChunkDistance(PlaneBlock(tile), PlaneBlock(target.Center)) / kFarSpan;
+    }
+
+    bool ChunkCenter(EntityID owner, XMVECTOR camera, float width, float depth, bool centered,
+                     ChunkCoordinate& center, XMFLOAT2* cameraTile = nullptr)
+    {
+        const auto& transform = ComponentManager::GetComponentUnchecked<TransformComponent>(owner);
+        XMVECTOR determinant;
+        const XMMATRIX inverse = XMMatrixInverse(&determinant, TransformMath::World(transform));
+        if (abs(XMVectorGetX(determinant)) < 1e-12f)
+        {
+            return false;
+        }
+        const XMVECTOR local = XMVector3TransformCoord(camera, inverse);
+        const float bias = centered ? 0.5f : 0.0f;
+        const float x = XMVectorGetX(local) / width + bias;
+        const float z = XMVectorGetZ(local) / depth + bias;
+        if (!std::isfinite(x) || !std::isfinite(z) || abs(x) > kChunkCoordinateLimit || abs(z) > kChunkCoordinateLimit)
+        {
+            return false;
+        }
+        center = {static_cast<int>(floor(x)), static_cast<int>(floor(z))};
+        if (cameraTile)
+        {
+            *cameraTile = {x - bias, z - bias};
+        }
+        return true;
+    }
+
+    unsigned PlaneLod(const StreamTarget& target, ChunkCoordinate tile, unsigned current)
+    {
+        if (!target.AutoLod)
+        {
+            return 0;
+        }
+        const float distance = (max)(abs(tile.first - target.CameraTile.x), abs(tile.second - target.CameraTile.y));
+        // Hysteresis keeps the same mesh while the camera moves along a transition.
+        if (distance > (current == 2 ? 2.15f : 2.35f))
+        {
+            return 2;
+        }
+        return distance > (current != 0 ? 1.15f : 1.35f) ? 1 : 0;
+    }
+
+    bool ChunkAlive(const TerrainChunk& chunk)
+    {
+        return Registry::IsAlive(chunk.Entity) && ComponentManager::HasComponent<TerrainChunkComponent>(chunk.Entity) &&
+               ComponentManager::GetComponentUnchecked<TerrainChunkComponent>(chunk.Entity).Serial == chunk.Serial;
+    }
+
+    void RetainTerrainBuffer(const MeshComponent& mesh)
+    {
+        if (mesh.VertexBuffer)
+        {
+            const UINT64 fence = GraphicsDevice::GetPendingSubmissionFence();
+            const auto retired = std::ranges::find_if(g_RetiredTerrainBuffers, [&](const auto& entry) {
+                return entry.Buffer.Get() == mesh.VertexBuffer.Get();
+            });
+            if (retired != g_RetiredTerrainBuffers.end())
+            {
+                retired->Fence = fence;
+            }
+            else
+            {
+                g_RetiredTerrainBuffers.push_back({fence, mesh.VertexBuffer});
+            }
+        }
+    }
+
+    void UnloadChunk(const TerrainChunk& chunk)
+    {
+        if (ChunkAlive(chunk))
+        {
+            RetainTerrainBuffer(ComponentManager::GetComponentUnchecked<MeshComponent>(chunk.Entity));
+            World::DestroyEntity(Entity(chunk.Entity));
+            ++g_ChunksUnloaded;
+        }
+    }
+
+    shared_ptr<const TerrainHeightGraph> LoadTerrainHeightGraph(filesystem::path materialPath)
+    {
+        if (materialPath.empty())
+        {
+            return {};
+        }
+        materialPath += ".graph.json";
+        auto result = make_shared<TerrainHeightGraph>();
+        string error;
+        if (!MaterialGraph::Load(materialPath, result->Graph, error))
+        {
+            return {};
+        }
+        const auto& nodes = result->Graph.Nodes;
+        const auto output = std::ranges::find(nodes, MaterialNodeKind::Output, &MaterialGraphNode::Kind);
+        const auto displacement = static_cast<size_t>(MaterialOutputPin::Displacement);
+        if (output == nodes.end() || !result->Graph.Validate(error))
+        {
+            return {};
+        }
+        MaterialGraphEval::BuildTopology(result->Graph, result->Topology);
+        result->Output = static_cast<size_t>(output - nodes.begin());
+        const auto source = result->Topology.Inputs[result->Topology.InputOffset[result->Output] + displacement].Node;
+        if (source < 0)
+        {
+            return {};
+        }
+        // Only UV-based, texture-free expressions can describe the same terrain in every pass.
+        vector<size_t> pending{static_cast<size_t>(source)};
+        vector<bool> visited(nodes.size());
+        while (!pending.empty())
+        {
+            const size_t index = pending.back();
+            pending.pop_back();
+            if (visited[index])
+            {
+                continue;
+            }
+            visited[index] = true;
+            const auto& node = nodes[index];
+            if (node.Texture || result->Topology.Spatial[index] || result->Topology.TimeDependent[index] ||
+                result->Topology.ViewDependent[index] || node.Kind == MaterialNodeKind::CustomHLSL ||
+                node.Kind == MaterialNodeKind::DisplacementMapping || node.Kind == MaterialNodeKind::TextureSample)
+            {
+                return {};
+            }
+            const auto offset = result->Topology.InputOffset[index];
+            for (size_t pin = 0; pin < node.InputPins.size(); ++pin)
+            {
+                const int32_t input = result->Topology.Inputs[offset + pin].Node;
+                if (input >= 0)
+                {
+                    pending.push_back(static_cast<size_t>(input));
+                }
+            }
+        }
+        return result;
+    }
+
+    vector<Vertex> BuildChunk(const Procedural::TerrainSettings& settings, ChunkCoordinate coordinate,
+                              const TerrainHeightGraph* graph)
+    {
+        // Fixed density keeps adjacent positions and normals identical. The halo supplies boundary derivatives.
+        const int resolution = clamp(settings.Resolution, 4, 32);
+        const int side = resolution + 1;
+        const int haloSide = side + 2;
+        const float size = ChunkSize(settings);
+        const float spacing = size / resolution;
+        const float height = clamp(settings.Height, 0.0f, 100.0f);
+        optional<MaterialGraphEval::Evaluator> evaluator;
+        MaterialGraphEval::Context graphPoint;
+        if (graph)
+        {
+            evaluator.emplace(graph->Graph, graph->Topology, MaterialGraphEval::TextureSampler{});
+            graphPoint.PixelSize = 1.0f / (resolution * 4);
+        }
+        vector<float> heights(haloSide * haloSide);
+        for (int z = -1; z <= resolution + 1; ++z)
+        {
+            for (int x = -1; x <= resolution + 1; ++x)
+            {
+                const float sampleX = static_cast<float>((coordinate.first * resolution + x) * double(size) / resolution);
+                const float sampleZ = static_cast<float>((coordinate.second * resolution + z) * double(size) / resolution);
+                float value;
+                if (evaluator)
+                {
+                    // A UV unit spans four tiles, with the same coordinates on either side of a seam.
+                    graphPoint.UV[0] = (coordinate.first * resolution + x) * graphPoint.PixelSize;
+                    graphPoint.UV[1] = (coordinate.second * resolution + z) * graphPoint.PixelSize;
+                    evaluator->Reset(graphPoint);
+                    value = evaluator->Input(graph->Graph.Nodes[graph->Output],
+                                             static_cast<size_t>(MaterialOutputPin::Displacement)).V[0];
+                }
+                else
+                {
+                    value = Procedural::SampleNoise(sampleX, sampleZ, settings.Noise);
+                }
+                const float minimum = evaluator ? 0.0f : -1.0f;
+                heights[(z + 1) * haloSide + x + 1] =
+                    settings.BaseHeight + (std::isfinite(value) ? clamp(value, minimum, 1.0f) : 0.0f) * height;
+            }
+        }
+        vector<Vertex> lattice(side * side);
+        for (int z = 0; z < side; ++z)
+        {
+            for (int x = 0; x < side; ++x)
+            {
+                const int index = (z + 1) * haloSide + x + 1;
+                const float dx = (heights[index + 1] - heights[index - 1]) / (2 * spacing);
+                const float dz = (heights[index + haloSide] - heights[index - haloSide]) / (2 * spacing);
+                auto& vertex = lattice[z * side + x];
+                vertex.Pos = {size * x / resolution, heights[index], size * z / resolution};
+                XMStoreFloat3(&vertex.Normal, XMVector3Normalize(XMVectorSet(-dx, 1, -dz, 0)));
+                vertex.Tex = {coordinate.first + static_cast<float>(x) / resolution,
+                              coordinate.second + static_cast<float>(z) / resolution};
+                const float rock = clamp((1.0f - vertex.Normal.y) * 3.0f, 0.0f, 1.0f);
+                vertex.Color = {0.16f + rock * 0.32f, 0.36f + rock * 0.10f, 0.11f + rock * 0.31f, 1};
+            }
+        }
+        vector<Vertex> vertices;
+        vertices.reserve(6 * resolution * resolution);
+        for (int z = 0; z < resolution; ++z)
+        {
+            for (int x = 0; x < resolution; ++x)
+            {
+                const int first = z * side + x;
+                vertices.insert(vertices.end(), {lattice[first], lattice[first + side], lattice[first + 1],
+                                                lattice[first + 1], lattice[first + side], lattice[first + side + 1]});
+            }
+        }
+        return vertices;
+    }
+
+    void MountChunk(const ChunkBuild& built, TerrainStream& stream, float size, bool plane = false)
+    {
+        auto& chunks = built.Far ? stream.FarChunks : stream.Chunks;
+        if (chunks.contains(built.Coordinate))
+        {
+            return;
+        }
+        auto entity = World::CreateEntity();
+        if (!entity.IsValid())
+        {
+            return;
+        }
+        entity.Add<TransformComponent>().Add<MeshComponent>().Add<MaterialComponent>().Add<TerrainChunkComponent>();
+        const auto& parent = ComponentManager::GetComponentUnchecked<TransformComponent>(built.Owner);
+        auto& transform = entity.Get<TransformComponent>();
+        const auto& sourceMesh = ComponentManager::GetComponentUnchecked<MeshComponent>(built.Owner);
+        const float width = plane ? 2.0f * sourceMesh.LocalBoundsExtents.x : size;
+        const float depth = plane ? 2.0f * sourceMesh.LocalBoundsExtents.z : size;
+        const float bias = built.Far ? (kFarSpan - 1) * 0.5f : 0.0f;
+        const XMMATRIX offset = XMMatrixTranslation((built.Coordinate.first + bias) * width, 0,
+                                                    (built.Coordinate.second + bias) * depth);
+        if (!TransformMath::SetWorld(transform, offset * TransformMath::World(parent)) ||
+            (!plane && !PrimitiveGeometry::UploadVertices(entity.GetID(), built.Vertices, false)))
+        {
+            World::DestroyEntity(entity);
+            return;
+        }
+        if (plane)
+        {
+            auto& mesh = entity.Get<MeshComponent>();
+            mesh = sourceMesh;
+            mesh.NaniteMesh.reset();
+            entity.Get<TerrainChunkComponent>().MeshSource = built.Owner;
+            if (built.Far)
+            {
+                mesh.LocalBoundsExtents.x *= kFarSpan;
+                mesh.LocalBoundsExtents.z *= kFarSpan;
+                entity.Get<TerrainChunkComponent>().PlaneLod = PlaneChunkComponent::FarLod;
+            }
+            GpuSceneChanges::Notify(entity.GetID(), GpuSceneDirtyFlags::Mesh | GpuSceneDirtyFlags::Bounds);
+        }
+        SceneHierarchy::SetParent(entity.GetID(), built.Owner);
+        entity.Get<MaterialComponent>() = ComponentManager::GetComponentUnchecked<MaterialComponent>(built.Owner);
+        const uint64_t serial = ++g_NextChunkSerial;
+        entity.Get<TerrainChunkComponent>().Serial = serial;
+        if (chunks.empty())
+        {
+            WriteGraphicsLog("Terrain stream %u: first chunk (%d, %d), %zu vertices, source=%s\n",
+                             built.Owner, built.Coordinate.first, built.Coordinate.second,
+                             plane ? static_cast<size_t>(sourceMesh.VertexCount) : built.Vertices.size(),
+                             built.Far ? "far plane" : plane ? "shared plane" :
+                                 built.HeightGraph ? "material graph" : "terrain noise");
+        }
+        chunks.emplace(built.Coordinate, TerrainChunk{entity.GetID(), serial});
+        ++g_ChunksLoaded;
+        g_FarChunksLoaded += built.Far;
+    }
+
+    bool UpdatePlaneRing(EntityID owner, TerrainStream& stream, const StreamTarget& target, size_t resident)
+    {
+        const ChunkCoordinate center = PlaneBlock(target.Center);
+        const int nearRadius = target.Radius / kFarSpan;
+        const int outerRadius = nearRadius + 1;
+        ChunkCoordinate selected{};
+        int priority = INT_MAX;
+        int selectedNet = 0;
+        bool selectFar = false;
+        for (int z = -outerRadius; z <= outerRadius; ++z)
+        {
+            for (int x = -outerRadius; x <= outerRadius; ++x)
+            {
+                const ChunkCoordinate block{center.first + x * kFarSpan, center.second + z * kFarSpan};
+                const bool farBlock = block != ChunkCoordinate{} && PlaneBlockDistance(block, target) > nearRadius;
+                const bool hasFar = stream.FarChunks.contains(block);
+                int missing = 0, loaded = 0;
+                for (int dz = 0; dz < kFarSpan; ++dz)
+                {
+                    for (int dx = 0; dx < kFarSpan; ++dx)
+                    {
+                        const ChunkCoordinate tile{block.first + dx, block.second + dz};
+                        if (tile != ChunkCoordinate{})
+                        {
+                            stream.Chunks.contains(tile) ? ++loaded : ++missing;
+                        }
+                    }
+                }
+                const int net = farBlock ? 1 - loaded : missing - static_cast<int>(hasFar);
+                const int score = x * x + z * z;
+                if ((farBlock ? !hasFar : missing > 0) && score < priority &&
+                    static_cast<int>(resident) + net <= static_cast<int>(kResidentChunkLimit))
+                {
+                    selected = block;
+                    priority = score;
+                    selectFar = farBlock;
+                    selectedNet = net;
+                }
+            }
+        }
+        if (priority == INT_MAX)
+        {
+            return false;
+        }
+
+        // Keep the old representation until its whole replacement is mounted.
+        if (selectFar)
+        {
+            MountChunk({owner, stream.BuildRevision, selected, {}, {}, true}, stream, 0, true);
+            if (!stream.FarChunks.contains(selected))
+            {
+                return false;
+            }
+        }
+        vector<ChunkCoordinate> installed;
+        for (int z = 0; z < kFarSpan; ++z)
+        {
+            for (int x = 0; x < kFarSpan; ++x)
+            {
+                const ChunkCoordinate tile{selected.first + x, selected.second + z};
+                const auto existing = stream.Chunks.find(tile);
+                if (selectFar)
+                {
+                    if (existing != stream.Chunks.end())
+                    {
+                        UnloadChunk(existing->second);
+                        stream.Chunks.erase(existing);
+                    }
+                }
+                else if (tile != ChunkCoordinate{} && existing == stream.Chunks.end())
+                {
+                    MountChunk({owner, stream.BuildRevision, tile}, stream, 0, true);
+                    const auto added = stream.Chunks.find(tile);
+                    if (added == stream.Chunks.end())
+                    {
+                        for (const auto& previous : installed)
+                        {
+                            UnloadChunk(stream.Chunks.at(previous));
+                            stream.Chunks.erase(previous);
+                        }
+                        return false;
+                    }
+                    installed.push_back(tile);
+                    ComponentManager::GetComponentUnchecked<TerrainChunkComponent>(added->second.Entity).PlaneLod =
+                        PlaneLod(target, tile, 0);
+                }
+            }
+        }
+        if (!selectFar)
+        {
+            if (const auto old = stream.FarChunks.find(selected); old != stream.FarChunks.end())
+            {
+                UnloadChunk(old->second);
+                stream.FarChunks.erase(old);
+            }
+        }
+        g_PeakResidentChunks = (max)(g_PeakResidentChunks, static_cast<size_t>(static_cast<int>(resident) + selectedNet));
+        return true;
+    }
 
     vector<Vertex> BuildTerrainVertices(const Procedural::TerrainSettings& settings)
     {
@@ -66,6 +531,27 @@ bool ProceduralScene::GetLiveUpdate()
     return g_LiveUpdate;
 }
 
+const PlaneChunkComponent* ProceduralScene::GetActivePlaneChunks(EntityID entity)
+{
+    if (ComponentManager::HasComponent<TerrainChunkComponent>(entity))
+    {
+        entity = ComponentManager::GetComponentUnchecked<TerrainChunkComponent>(entity).MeshSource;
+    }
+    if (!Registry::IsAlive(entity) || !ComponentManager::HasComponent<PlaneChunkComponent>(entity))
+    {
+        return nullptr;
+    }
+    const auto& chunks = ComponentManager::GetComponentUnchecked<PlaneChunkComponent>(entity);
+    return chunks.Enabled ? &chunks : nullptr;
+}
+
+bool ProceduralScene::HasResidentPlaneChunks()
+{
+    return std::ranges::any_of(g_TerrainStreams, [](const auto& entry) {
+        return entry.second.Plane && (!entry.second.Chunks.empty() || !entry.second.FarChunks.empty());
+    });
+}
+
 void ProceduralScene::SetLiveUpdate(bool enabled)
 {
     g_LiveUpdate = enabled;
@@ -75,10 +561,6 @@ EntityID ProceduralScene::GenerateTerrain(const Procedural::TerrainSettings& set
 {
     const bool replace =
         Registry::IsAlive(target) && ComponentManager::HasComponent<ProceduralTerrainComponent>(target);
-    if (replace && !GraphicsDevice::WaitForGpuIdle())
-    {
-        return g_kINVALID_ENTITY;
-    }
     Entity entity(target);
     if (!replace)
     {
@@ -99,8 +581,18 @@ EntityID ProceduralScene::GenerateTerrain(const Procedural::TerrainSettings& set
         material.ShaderClass = ShaderClass::PBR;
         material.UseTexture = false;
     }
-    const auto vertices = BuildTerrainVertices(settings);
-    if (!PrimitiveGeometry::UploadVertices(entity.GetID(), vertices))
+    auto& mesh = entity.Get<MeshComponent>();
+    const bool streamed = settings.ChunkRadius > 0;
+    if (replace && mesh.VertexBuffer && !GraphicsDevice::WaitForGpuIdle())
+    {
+        return g_kINVALID_ENTITY;
+    }
+    if (streamed)
+    {
+        mesh = {};
+        GpuSceneChanges::Notify(entity.GetID(), GpuSceneDirtyFlags::Mesh | GpuSceneDirtyFlags::Bounds);
+    }
+    else if (!PrimitiveGeometry::UploadVertices(entity.GetID(), BuildTerrainVertices(settings)))
     {
         if (!replace)
         {
@@ -108,9 +600,325 @@ EntityID ProceduralScene::GenerateTerrain(const Procedural::TerrainSettings& set
         }
         return g_kINVALID_ENTITY;
     }
-    entity.Get<ProceduralTerrainComponent>().Settings = settings;
+    auto& terrain = entity.Get<ProceduralTerrainComponent>();
+    terrain.Settings = settings;
+    terrain.StreamRevision = ++g_NextTerrainRevision;
     entity.Get<TransformComponent>().IsDirty = true;
     return entity.GetID();
+}
+
+void ProceduralScene::UpdateTerrainChunks()
+{
+    const UINT64 completed = GraphicsDevice::GetCompletedFence();
+    std::erase_if(g_RetiredTerrainBuffers, [completed](const auto& buffer) { return buffer.Fence <= completed; });
+
+    ChunkBuild ready;
+    if (g_TerrainBuild.valid() && g_TerrainBuild.wait_for(std::chrono::seconds(0)) == std::future_status::ready)
+    {
+        try
+        {
+            ready = g_TerrainBuild.get();
+        }
+        catch (const std::exception& error)
+        {
+            WriteGraphicsLog("Terrain chunk build failed: %s\n", error.what());
+        }
+    }
+
+    const EntityID camera = Camera::GetCameraEntity();
+    const bool hasCamera = SceneHierarchy::HasTransform(camera);
+    const XMVECTOR cameraPosition = hasCamera
+        ? TransformMath::World(ComponentManager::GetComponentUnchecked<TransformComponent>(camera)).r[3]
+        : XMVectorZero();
+    map<EntityID, StreamTarget> centers;
+    for (EntityID owner : World::GetView<PlaneChunkComponent, MeshComponent, TransformComponent, MaterialComponent>())
+    {
+        const auto& chunks = ComponentManager::GetComponentUnchecked<PlaneChunkComponent>(owner);
+        const auto& mesh = ComponentManager::GetComponentUnchecked<MeshComponent>(owner);
+        ChunkCoordinate center;
+        XMFLOAT2 cameraTile;
+        if (hasCamera && chunks.Enabled && !EditorVisibility::IsHidden(owner) && mesh.VertexBuffer &&
+            mesh.PrimitiveType == static_cast<int>(ObjectType::PLANE) && mesh.HasLocalBounds &&
+            ChunkCenter(owner, cameraPosition, mesh.LocalBoundsExtents.x * 2, mesh.LocalBoundsExtents.z * 2,
+                        true, center, &cameraTile))
+        {
+            const bool farTiles = chunks.FarTiles && VertexDeformation::CanTileDisplacedPlane(owner);
+            auto& stream = g_TerrainStreams.try_emplace(owner).first->second;
+            if (farTiles)
+            {
+                auto anchor = PlaneBlock(center);
+                if (stream.FarAnchor)
+                {
+                    const auto stay = [](float camera, int previous) {
+                        // Tile centers are integral. Keep the last block a quarter tile past either edge.
+                        return camera >= previous - 0.75f && camera <= previous + kFarSpan - 0.25f;
+                    };
+                    if (stay(cameraTile.x, stream.FarAnchor->first))
+                    {
+                        anchor.first = stream.FarAnchor->first;
+                    }
+                    if (stay(cameraTile.y, stream.FarAnchor->second))
+                    {
+                        anchor.second = stream.FarAnchor->second;
+                    }
+                }
+                stream.FarAnchor = anchor;
+                center = anchor;
+            }
+            else
+            {
+                stream.FarAnchor.reset();
+            }
+            centers.emplace(owner, StreamTarget{center, clamp(chunks.Radius, 1, 3), true, cameraTile, chunks.AutoLod,
+                                                farTiles});
+        }
+    }
+    for (EntityID owner : World::GetView<ProceduralTerrainComponent, TransformComponent, MaterialComponent>())
+    {
+        const auto& terrain = ComponentManager::GetComponentUnchecked<ProceduralTerrainComponent>(owner);
+        ChunkCoordinate center;
+        const float size = ChunkSize(terrain.Settings);
+        if (hasCamera && terrain.Settings.ChunkRadius > 0 && !EditorVisibility::IsHidden(owner) &&
+            ChunkCenter(owner, cameraPosition, size, size, false, center))
+        {
+            centers.emplace(owner, StreamTarget{center, clamp(terrain.Settings.ChunkRadius, 1, 3), false});
+            g_TerrainStreams.try_emplace(owner);
+        }
+    }
+
+    size_t resident = 0;
+    for (auto stream = g_TerrainStreams.begin(); stream != g_TerrainStreams.end();)
+    {
+        const EntityID owner = stream->first;
+        const auto center = centers.find(owner);
+        auto& state = stream->second;
+        if (center == centers.end())
+        {
+            for (const auto& [coordinate, chunk] : state.Chunks)
+            {
+                UnloadChunk(chunk);
+            }
+            for (const auto& [coordinate, chunk] : state.FarChunks)
+            {
+                UnloadChunk(chunk);
+            }
+            stream = g_TerrainStreams.erase(stream);
+            continue;
+        }
+        const auto& target = center->second;
+        const auto& material = ComponentManager::GetComponentUnchecked<MaterialComponent>(owner);
+        const int radius = target.Radius;
+        const uint64_t revision = target.Plane
+            ? ComponentManager::GetComponentUnchecked<MeshComponent>(owner).GeometryHash
+            : ComponentManager::GetComponentUnchecked<ProceduralTerrainComponent>(owner).StreamRevision;
+        const auto materialHandle = MaterialManager::SlotHandle(material, 0);
+        const bool materialChanged = state.Material != materialHandle;
+        const bool reset = state.BuildRevision == 0 || state.Plane != target.Plane || state.Revision != revision ||
+                           (!target.Plane && materialChanged);
+        if (reset)
+        {
+            state.BuildRevision = ++g_NextTerrainRevision;
+            state.Revision = revision;
+            state.Plane = target.Plane;
+            state.Material = materialHandle;
+            state.HeightSourceLoaded = false;
+            state.HeightGraph.reset();
+        }
+        for (auto chunk = state.Chunks.begin(); chunk != state.Chunks.end();)
+        {
+            const bool alive = ChunkAlive(chunk->second);
+            const bool outside = target.FarTiles
+                ? PlaneBlockDistance(chunk->first, target) > radius / kFarSpan + 1
+                : ChunkDistance(chunk->first, target.Center) > radius + 1;
+            if (!alive || reset || outside)
+            {
+                UnloadChunk(chunk->second);
+                chunk = state.Chunks.erase(chunk);
+            }
+            else
+            {
+                ComponentManager::GetComponentUnchecked<MaterialComponent>(chunk->second.Entity) = material;
+                if (target.Plane)
+                {
+                    auto& instance = ComponentManager::GetComponentUnchecked<TerrainChunkComponent>(chunk->second.Entity);
+                    instance.PlaneLod = PlaneLod(target, chunk->first, instance.PlaneLod);
+                }
+                ++chunk;
+            }
+        }
+        std::erase_if(state.FarChunks, [&](const auto& entry) {
+            if (!target.FarTiles || reset || !ChunkAlive(entry.second) ||
+                PlaneBlockDistance(entry.first, target) > radius / kFarSpan + 1)
+            {
+                UnloadChunk(entry.second);
+                return true;
+            }
+            ComponentManager::GetComponentUnchecked<MaterialComponent>(entry.second.Entity) = material;
+            return false;
+        });
+        resident += state.Chunks.size() + state.FarChunks.size();
+        ++stream;
+    }
+
+    // CPU generation and GPU uploads have separate budgets. No upload may block on a GPU fence.
+    if (centers.empty() || g_RetiredTerrainBuffers.size() >= kRetiredChunkLimit)
+    {
+        return;
+    }
+    bool mounted = false;
+    if (ready.Owner != g_kINVALID_ENTITY)
+    {
+        const auto center = centers.find(ready.Owner);
+        if (center != centers.end() && !center->second.Plane)
+        {
+            const auto& terrain = ComponentManager::GetComponentUnchecked<ProceduralTerrainComponent>(ready.Owner);
+            auto& stream = g_TerrainStreams.at(ready.Owner);
+            const int radius = center->second.Radius;
+            if (ready.Revision == stream.BuildRevision)
+            {
+                stream.HeightSourceLoaded = true;
+                stream.HeightGraph = ready.HeightGraph;
+            }
+            if (ready.Revision == stream.BuildRevision && ChunkDistance(ready.Coordinate, center->second.Center) <= radius)
+            {
+                if (resident >= kResidentChunkLimit)
+                {
+                    // Prefer a needed tile over an already loaded tile in the unload margin.
+                    for (auto tile = stream.Chunks.begin(); tile != stream.Chunks.end(); ++tile)
+                    {
+                        if (ChunkDistance(tile->first, center->second.Center) > radius)
+                        {
+                            UnloadChunk(tile->second);
+                            stream.Chunks.erase(tile);
+                            --resident;
+                            break;
+                        }
+                    }
+                }
+                if (resident < kResidentChunkLimit)
+                {
+                    const size_t before = stream.Chunks.size();
+                    MountChunk(ready, stream, ChunkSize(terrain.Settings));
+                    mounted = stream.Chunks.size() != before;
+                    resident += stream.Chunks.size() - before;
+                    g_PeakResidentChunks = (max)(g_PeakResidentChunks, resident);
+                }
+            }
+        }
+    }
+    auto center = centers.upper_bound(g_LastTerrainServed);
+    for (size_t index = 0; index < centers.size(); ++index)
+    {
+        if (center == centers.end())
+        {
+            center = centers.begin();
+        }
+        const auto [owner, target] = *center++;
+        if ((target.Plane && mounted) || (!target.Plane && g_TerrainBuild.valid()))
+        {
+            continue;
+        }
+        const auto coordinate = target.Center;
+        auto& stream = g_TerrainStreams.at(owner);
+        if (target.FarTiles)
+        {
+            if (UpdatePlaneRing(owner, stream, target, resident))
+            {
+                g_LastTerrainServed = owner;
+                return;
+            }
+            continue;
+        }
+        const auto& chunks = stream.Chunks;
+        const int radius = target.Radius;
+        if (resident >= kResidentChunkLimit &&
+            std::ranges::none_of(chunks, [&](const auto& tile) { return ChunkDistance(tile.first, coordinate) > radius; }))
+        {
+            continue;
+        }
+        ChunkCoordinate nearest{};
+        int bestDistance = INT_MAX;
+        for (int z = -radius; z <= radius; ++z)
+        {
+            for (int x = -radius; x <= radius; ++x)
+            {
+                const ChunkCoordinate tile{coordinate.first + x, coordinate.second + z};
+                const int distance = x * x + z * z;
+                if (distance < bestDistance && !chunks.contains(tile) && (!target.Plane || tile != ChunkCoordinate{}))
+                {
+                    nearest = tile;
+                    bestDistance = distance;
+                }
+            }
+        }
+        if (bestDistance != INT_MAX)
+        {
+            g_LastTerrainServed = owner;
+            if (target.Plane)
+            {
+                if (resident >= kResidentChunkLimit)
+                {
+                    const auto outside = std::ranges::find_if(chunks, [&](const auto& tile) {
+                        return ChunkDistance(tile.first, coordinate) > radius;
+                    });
+                    UnloadChunk(outside->second);
+                    stream.Chunks.erase(outside);
+                    --resident;
+                }
+                const size_t before = chunks.size();
+                MountChunk(ChunkBuild{owner, stream.BuildRevision, nearest}, stream, 0, true);
+                if (const auto tile = chunks.find(nearest); tile != chunks.end())
+                {
+                    ComponentManager::GetComponentUnchecked<TerrainChunkComponent>(tile->second.Entity).PlaneLod =
+                        PlaneLod(target, nearest, 0);
+                }
+                g_PeakResidentChunks = (max)(g_PeakResidentChunks, resident + chunks.size() - before);
+                return;
+            }
+            const auto& terrain = ComponentManager::GetComponentUnchecked<ProceduralTerrainComponent>(owner);
+            const auto materialPath = stream.HeightSourceLoaded ? filesystem::path{}
+                : MaterialManager::Registry().Resolve(stream.Material);
+            g_TerrainBuild = std::async(std::launch::async, [owner, nearest, settings = terrain.Settings,
+                revision = stream.BuildRevision, graph = stream.HeightGraph, materialPath] {
+                const auto heightGraph = graph ? graph : LoadTerrainHeightGraph(materialPath);
+                return ChunkBuild{owner, revision, nearest, BuildChunk(settings, nearest, heightGraph.get()), heightGraph};
+            });
+            return;
+        }
+    }
+}
+
+void ProceduralScene::ShutdownTerrainChunks()
+{
+    // Scene destruction and engine shutdown already wait for GPU idle.
+    g_TerrainBuild = {};
+    if (g_ChunksLoaded > 0)
+    {
+        WriteGraphicsLog("Terrain streaming: loaded=%zu, unloaded=%zu, peak resident=%zu\n", g_ChunksLoaded,
+                         g_ChunksUnloaded, g_PeakResidentChunks);
+    }
+    if (g_FarChunksLoaded > 0)
+    {
+        WriteGraphicsLog("Terrain far tiles: loaded=%zu, span=%d\n", g_FarChunksLoaded, kFarSpan);
+    }
+    for (const auto& [owner, stream] : g_TerrainStreams)
+    {
+        for (const auto& [coordinate, chunk] : stream.Chunks)
+        {
+            UnloadChunk(chunk);
+        }
+        for (const auto& [coordinate, chunk] : stream.FarChunks)
+        {
+            UnloadChunk(chunk);
+        }
+    }
+    g_TerrainStreams.clear();
+    g_RetiredTerrainBuffers.clear();
+    g_LastTerrainServed = g_kINVALID_ENTITY;
+    g_ChunksLoaded = 0;
+    g_ChunksUnloaded = 0;
+    g_PeakResidentChunks = 0;
+    g_FarChunksLoaded = 0;
 }
 
 void ProceduralScene::UpdateMotion(float deltaTime)

@@ -975,7 +975,7 @@ void ImGuiManager::DrawAssetBrowserWindow()
     }
 
     const auto browserHandle = [&](const filesystem::path& path, AssetType type) {
-        auto [found, inserted] = browserHandles.try_emplace(path.generic_string(), 0);
+        auto [found, inserted] = browserHandles.try_emplace(PathToUtf8(path), 0);
         if (inserted)
         {
             string error;
@@ -1263,7 +1263,7 @@ void ImGuiManager::DrawAssetBrowserWindow()
                     string displayName;
                     if (fileName.empty())
                     {
-                        displayName = path.generic_string();
+                        displayName = PathToUtf8(path);
                     }
                     else
                     {
@@ -1461,7 +1461,7 @@ void ImGuiManager::DrawAssetBrowserWindow()
                         }
                         else
                         {
-                            ImGui::TextUnformatted(path.filename().generic_string().c_str());
+                            ImGui::TextUnformatted(PathToUtf8(path.filename()).c_str());
                             ImGui::Separator();
                             if (ImGui::MenuItem("切り取り", "Ctrl+X"))
                             {

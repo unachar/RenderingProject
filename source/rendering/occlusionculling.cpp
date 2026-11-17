@@ -6,6 +6,8 @@
 #include "rendererstate.h"
 #include "rendergraph.h"
 #include "renderprofiler.h"
+#include "meshshaderpipeline.h"
+#include "proceduralscene.h"
 #include "virtualgeometry/virtualgeometrytraversal.h"
 
 static ComPtr<ID3D12Device> g_Device;
@@ -235,7 +237,8 @@ bool OcclusionCulling::IsAvailable()
 
 void OcclusionCulling::BeginPhaseOne()
 {
-    g_Phase = static_cast<UINT>((!GPUDrivenRenderer::IsActive() || VirtualGeometryTraversal::TwoPassActive()) &&
+    const bool planeChunks = MeshShaderPipeline::IsSupported() && ProceduralScene::HasResidentPlaneChunks();
+    g_Phase = static_cast<UINT>((planeChunks || !GPUDrivenRenderer::IsActive() || VirtualGeometryTraversal::TwoPassActive()) &&
                                 RendererSettings::GetTwoPhaseOcclusionEnabled() && IsAvailable());
     g_CurrentValid = false;
 }

@@ -706,7 +706,7 @@ namespace
     }
 } // 名前空間
 
-bool PrimitiveGeometry::UploadVertices(EntityID entity, const vector<Vertex>& vertices)
+bool PrimitiveGeometry::UploadVertices(EntityID entity, const vector<Vertex>& vertices, bool buildMeshlets)
 {
     ID3D12Device* device = GraphicsDevice::GetDevice();
     if (!device || vertices.empty() || !Registry::IsAlive(entity) ||
@@ -720,8 +720,8 @@ bool PrimitiveGeometry::UploadVertices(EntityID entity, const vector<Vertex>& ve
     const auto heap = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_UPLOAD);
     const auto description = CD3DX12_RESOURCE_DESC::Buffer(byteSize);
     // 同じ形がすでにあれば共有して終わり
-    const uint64_t sharedHash = HashGeometry(vertices.data(), byteSize);
-    const bool shareGeometry = RenderCulling::GetSettings().SharePrimitiveGeometry;
+    const uint64_t sharedHash = buildMeshlets ? HashGeometry(vertices.data(), byteSize) : 0;
+    const bool shareGeometry = buildMeshlets && RenderCulling::GetSettings().SharePrimitiveGeometry;
     if (shareGeometry && vertices.size() % 3 == 0)
     {
         if (auto shared = FindSharedPrimitive(sharedHash, vertices); shared && shared != mesh.NaniteMesh)
@@ -761,10 +761,10 @@ bool PrimitiveGeometry::UploadVertices(EntityID entity, const vector<Vertex>& ve
     mesh.VertexBuffer = move(buffer);
     mesh.VertexBufferView = {mesh.VertexBuffer->GetGPUVirtualAddress(), byteSize, sizeof(Vertex)};
     mesh.VertexCount = static_cast<UINT>(vertices.size());
-    mesh.GeometryHash = HashGeometry(vertices.data(), byteSize);
+    mesh.GeometryHash = sharedHash;
     CalculateGeometryBounds(vertices, mesh.LocalBoundsCenter, mesh.LocalBoundsExtents);
     mesh.HasLocalBounds = true;
-    if (vertices.size() % 3 == 0)
+    if (buildMeshlets && vertices.size() % 3 == 0)
     {
         auto source = reuse ? mesh.NaniteMesh : make_shared<StaticMeshData>();
         source->VertexBuffer = mesh.VertexBuffer;

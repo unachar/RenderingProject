@@ -9,13 +9,19 @@
 #include "frameconstants.h"
 #include "world.h"
 #include "renderprofiler.h"
+#include "rendertypes.h"
+#include "meshdispatch.h"
+#include "meshshaderpipeline.h"
 #include "gpuscene/gpuscenechanges.h"
 #include "gpudriven/gpudrivenrenderer.h"
+#include "transformmath.h"
+#include "proceduralcomponents.h"
 #include <map>
 #include <unordered_map>
 #include <set>
 #include <tuple>
 #include <cmath>
+#include <bit>
 
 namespace
 {
@@ -36,10 +42,39 @@ namespace
         MotionConstants Previous;
         XMUINT4 Geometry{};
         XMFLOAT4 Displacement{}; // amplitude, current U, current V, previous U
-        XMFLOAT4 DisplacementPrevious{}; // previous V
+        XMFLOAT4 DisplacementPrevious{}; // previous V, shared plane edge subdivisions
     };
 
     static_assert(sizeof(Constants) <= kConstantSize);
+
+    // ---- チャンク Plane のタイル用プール ----
+    // 同じ Plane・同じ頂点数（= 同じ LOD）のタイルをスロット単位で 1 つのバッファに詰める。
+    // スロットはメッシュレット境界（192 頂点）に揃えるので、「全体のメッシュレット番号 = スロット先頭 + ローカル番号」
+    // で頂点も境界も引ける（シェーダーの MeshIndexMode 4）。
+    struct TilePool
+    {
+        ComPtr<ID3D12Resource> Vertices;
+        ComPtr<ID3D12Resource> Bounds;
+        UINT SlotMeshlets = 0;
+        UINT Capacity = 0;
+        vector<uint8_t> Used;
+    };
+
+    struct PoolSlot
+    {
+        shared_ptr<TilePool> Pool;
+        UINT Index = 0;
+        ~PoolSlot()
+        {
+            if (Pool && Index < Pool->Used.size())
+            {
+                Pool->Used[Index] = 0;
+            }
+        }
+    };
+
+    constexpr UINT kMeshletVertices = MeshDispatch::TrianglesPerMeshlet * 3;
+    constexpr UINT64 kBoundsStride = 2 * sizeof(XMFLOAT4);
 
     struct FrameGeometry
     {
@@ -47,11 +82,23 @@ namespace
         ComPtr<ID3D12Resource> HeightMap;
         ComPtr<ID3D12Resource> Current;
         ComPtr<ID3D12Resource> Previous;
+        ComPtr<ID3D12Resource> MeshletBounds;
+        bool MeshletBoundsValid = false;
         ComPtr<ID3D12Resource> ConstantBuffer;
         D3D12_VERTEX_BUFFER_VIEW View{};
         UINT64 Revision = 0;
+        UINT64 SharedGeneration = 0;
+        UINT64 TextureContentRevision = 0;
+        UINT ResidentMip = 0;
         int StaticTexture = -1;
         float StaticScale = 0;
+        UINT StaticEdgeGrid = 0;
+        XMFLOAT2 StaticOffset{};
+        bool StaticWorld = false;
+        shared_ptr<PoolSlot> Slot;
+        UINT64 VertexOffset = 0;
+        UINT64 BoundsOffset = 0;
+        UINT PoolMeshletBase = 0;
     };
 
     struct History
@@ -63,9 +110,30 @@ namespace
     };
 
     array<map<GeometryKey, FrameGeometry>, kFrameCount> g_Frames;
+    map<pair<EntityID, UINT>, vector<shared_ptr<TilePool>>> g_TilePools;
+
+    // ピクセル単位の細部法線用（最後に作ったジオメトリの高さマップ / UV オフセット / 頂点間隔）
+    struct PixelDetail
+    {
+        XMFLOAT4 Detail0{-1.0f, 0.0f, 0.0f, 0.0f};
+        XMFLOAT4 Detail1{};
+    };
+    map<GeometryKey, PixelDetail> g_PixelDetails;
+
+    constexpr UINT kConstantPageEntries = 256; // 64KB / 256B
+    struct ConstantRing
+    {
+        vector<ComPtr<ID3D12Resource>> Pages;
+        vector<UINT8*> Mapped;
+        UINT Cursor = 0;
+    };
+    array<ConstantRing, kFrameCount> g_ConstantRings;
+    map<GeometryKey, FrameGeometry> g_SharedGeometry;
+    uint64_t g_NextSharedGeneration = 0;
     map<GeometryKey, History> g_History;
     ComPtr<ID3D12RootSignature> g_Root;
     ComPtr<ID3D12PipelineState> g_Pipeline;
+    ComPtr<ID3D12PipelineState> g_MeshletBoundsPipeline;
     UINT g_FrameIndex = 0;
     UINT g_Dispatches = 0;
     UINT64 g_Revision = 0;
@@ -74,9 +142,17 @@ namespace
     map<EntityID, bool> g_NativeDisplacement;
 
     // 細分化の頂点数の上限（Current / Previous × フレーム数ぶん確保するため控えめにする）
-    constexpr UINT kFallbackVertexBudget = 196608; // 通常の頂点パスで描く場合
+    constexpr UINT kFallbackVertexBudget = 196608; // 通常の頂点パスで描く場合（動く変位：3 フレーム × 前後で 6 倍持つ）
+    // 静的な変位（スクロール / 頂点アニメーションなし）。共有キャッシュに 1 つだけ、Previous なしなので多めに使える
+    //  1048576 頂点 × 48B ≒ 48MB。2 三角形の Plane なら 1 辺 256 分割（以前は 128 分割 = 1/4 の頂点数）
+    constexpr UINT kStaticVertexBudget = 1048576;
     constexpr UINT kNativeVertexBudget = 65536;    // Nanite で描く場合（影 / レイトレーシング用）
-    constexpr UINT kMaxSubdivision = 64;
+    // 1 三角形あたりの最大分割数（以前は 64。2048 の高さマップに対して 1 辺 64 分割では足りなかった）
+    constexpr UINT kMaxSubdivision = 256;
+    // チャンク Plane（タイルごとに専用ジオメトリを持つ）の全タイル合計の頂点上限。
+    //  4194304 頂点 × 48B ≒ 192MB。自動 LOD では遠いタイルの頂点が 1/4・1/16 になるので、その重みで割る
+    constexpr UINT kChunkTotalVertexBudget = 4194304;
+    constexpr UINT kChunkMinVertexBudget = 16384;
 
     // 三角形の UV 辺の平均長（細分化数をテクセル密度に合わせるため）。メッシュごとに一度だけ計算する。
     float AverageUvEdge(const StaticMeshData* mesh)
@@ -153,12 +229,114 @@ namespace
         D3D12_COMPUTE_PIPELINE_STATE_DESC pipeline{};
         pipeline.pRootSignature = g_Root.Get();
         pipeline.CS = CD3DX12_SHADER_BYTECODE(shader.Get());
-        return SUCCEEDED(device->CreateComputePipelineState(&pipeline, IID_PPV_ARGS(&g_Pipeline)));
+        if (FAILED(device->CreateComputePipelineState(&pipeline, IID_PPV_ARGS(&g_Pipeline))))
+        {
+            return false;
+        }
+        shader.Reset();
+        errors.Reset();
+        if (SUCCEEDED(D3DCompileFromFile(L"shader/hlsl/VertexDeformationCS.hlsl", nullptr,
+                                       D3D_COMPILE_STANDARD_FILE_INCLUDE, "BuildMeshletBounds", "cs_6_0",
+                                       D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &shader, &errors)))
+        {
+            pipeline.CS = CD3DX12_SHADER_BYTECODE(shader.Get());
+            device->CreateComputePipelineState(&pipeline, IID_PPV_ARGS(&g_MeshletBoundsPipeline));
+        }
+        return true;
     }
 
-    bool Allocate(FrameGeometry& geometry, ID3D12Resource* base, const D3D12_VERTEX_BUFFER_VIEW& view)
+    D3D12_GPU_VIRTUAL_ADDRESS WriteConstants(const void* data, size_t size)
     {
-        if (geometry.Base.Get() == base && geometry.View.SizeInBytes == view.SizeInBytes && geometry.Current)
+        auto& ring = g_ConstantRings[g_FrameIndex];
+        const UINT page = ring.Cursor / kConstantPageEntries;
+        if (page >= ring.Pages.size())
+        {
+            const auto uploadHeap = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_UPLOAD);
+            const auto description = CD3DX12_RESOURCE_DESC::Buffer(UINT64(kConstantPageEntries) * kConstantSize);
+            ComPtr<ID3D12Resource> resource;
+            void* mapped = nullptr;
+            const CD3DX12_RANGE noRead(0, 0);
+            if (FAILED(GraphicsDevice::GetDevice()->CreateCommittedResource(&uploadHeap, D3D12_HEAP_FLAG_NONE,
+                    &description, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&resource))) ||
+                FAILED(resource->Map(0, &noRead, &mapped)))
+            {
+                return 0;
+            }
+            resource->SetName(L"Procedural Constant Ring");
+            ring.Pages.push_back(resource);
+            ring.Mapped.push_back(static_cast<UINT8*>(mapped));
+        }
+        const UINT entry = ring.Cursor % kConstantPageEntries;
+        memcpy(ring.Mapped[page] + UINT64(entry) * kConstantSize, data, size);
+        ++ring.Cursor;
+        return ring.Pages[page]->GetGPUVirtualAddress() + UINT64(entry) * kConstantSize;
+    }
+
+    bool AcquirePoolSlot(FrameGeometry& geometry, EntityID owner, ID3D12Resource* base,
+                         const D3D12_VERTEX_BUFFER_VIEW& view, UINT meshlets, UINT capacity)
+    {
+        auto& pages = g_TilePools[{owner, meshlets}];
+        shared_ptr<TilePool> pool;
+        UINT index = 0;
+        for (const auto& page : pages)
+        {
+            const auto vacant = std::find(page->Used.begin(), page->Used.end(), uint8_t(0));
+            if (vacant != page->Used.end())
+            {
+                pool = page;
+                index = static_cast<UINT>(vacant - page->Used.begin());
+                break;
+            }
+        }
+        if (!pool)
+        {
+            pool = make_shared<TilePool>();
+            pool->SlotMeshlets = meshlets;
+            const UINT64 slotSize = UINT64(meshlets) * kMeshletVertices * sizeof(Vertex);
+            const UINT fit = static_cast<UINT>((std::max)(UINT64(1), (UINT64(64) << 20) / (std::max)(slotSize, UINT64(1))));
+            pool->Capacity = std::clamp((std::min)(fit, capacity), 1u, 64u);
+            pool->Used.assign(pool->Capacity, 0);
+            const UINT64 slotBytes = UINT64(meshlets) * kMeshletVertices * sizeof(Vertex);
+            const auto defaultHeap = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_DEFAULT);
+            const auto vertices = CD3DX12_RESOURCE_DESC::Buffer(slotBytes * pool->Capacity,
+                                                                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+            const auto bounds = CD3DX12_RESOURCE_DESC::Buffer(UINT64(meshlets) * kBoundsStride * pool->Capacity,
+                                                              D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+            auto* device = GraphicsDevice::GetDevice();
+            if (FAILED(device->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &vertices,
+                    D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER, nullptr, IID_PPV_ARGS(&pool->Vertices))) ||
+                FAILED(device->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &bounds,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, nullptr, IID_PPV_ARGS(&pool->Bounds))))
+            {
+                return false;
+            }
+            pool->Vertices->SetName(L"Procedural Plane Tile Pool");
+            pool->Bounds->SetName(L"Procedural Plane Tile Pool Bounds");
+            pages.push_back(pool);
+        }
+        pool->Used[index] = 1;
+        auto slot = make_shared<PoolSlot>();
+        slot->Pool = pool;
+        slot->Index = index;
+        FrameGeometry created;
+        created.Base = base;
+        created.View = view;
+        created.Current = pool->Vertices;
+        created.MeshletBounds = pool->Bounds;
+        created.Slot = std::move(slot);
+        created.PoolMeshletBase = index * meshlets;
+        created.VertexOffset = UINT64(created.PoolMeshletBase) * kMeshletVertices * sizeof(Vertex);
+        created.BoundsOffset = UINT64(created.PoolMeshletBase) * kBoundsStride;
+        geometry = std::move(created);
+        return true;
+    }
+
+    // skipPrevious：前フレームの頂点が不要（静的な変位）。Previous バッファを確保せず Current を兼用する
+    bool Allocate(FrameGeometry& geometry, ID3D12Resource* base, const D3D12_VERTEX_BUFFER_VIEW& view, bool skipPrevious)
+    {
+        const bool shared = skipPrevious;
+        if (geometry.Base.Get() == base && geometry.View.SizeInBytes == view.SizeInBytes && geometry.Current &&
+            (skipPrevious || geometry.Previous))
         {
             return true;
         }
@@ -172,6 +350,10 @@ namespace
         const array<ComPtr<ID3D12Resource>*, 2> outputs = {addressof(created.Current), addressof(created.Previous)};
         for (auto* output : outputs)
         {
+            if (shared && output == std::addressof(created.Previous))
+            {
+                break;
+            }
             if (FAILED(device->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &vertexDescription,
                                                        D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER, nullptr,
                                                        IID_PPV_ARGS(output->ReleaseAndGetAddressOf()))))
@@ -180,14 +362,9 @@ namespace
             }
         }
         created.Current->SetName(L"Procedural Current Vertices");
-        created.Previous->SetName(L"Procedural Previous Vertices");
-        const auto uploadHeap = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_UPLOAD);
-        const auto constantDescription = CD3DX12_RESOURCE_DESC::Buffer(kConstantSize);
-        if (FAILED(device->CreateCommittedResource(&uploadHeap, D3D12_HEAP_FLAG_NONE, &constantDescription,
-                                                   D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
-                                                   IID_PPV_ARGS(&created.ConstantBuffer))))
+        if (created.Previous)
         {
-            return false;
+            created.Previous->SetName(L"Procedural Previous Vertices");
         }
         geometry = move(created);
         return true;
@@ -213,7 +390,8 @@ namespace
 
     const MaterialRuntime* DisplacementMaterial(EntityID entity, size_t section)
     {
-        if (!ComponentManager::HasComponent<MaterialComponent>(entity))
+        if (!ComponentManager::HasComponent<MaterialComponent>(entity) ||
+            ComponentManager::HasComponent<TerrainChunkComponent>(entity))
         {
             return nullptr;
         }
@@ -227,12 +405,53 @@ namespace
         return runtime;
     }
 
+    // チャンク Plane の高さマップ用 UV オフセット（ワールド連続）。
+    //  Plane の UV は u = 0.5 - x / W, v = 0.5 + z / D（CreatePlaneVertices）。
+    //  エンティティのローカル空間で見たワールド原点 o を使うと、ローカル点 x の「全体座標」は x - o。
+    //  遠景タイル（span 倍に拡大）は u' = span/2 - x/W なので、その差も補正する。
+    bool ChunkPlaneUvOffset(EntityID entity, const MeshComponent& ownerMesh, float span, XMFLOAT2& offset)
+    {
+        if (!ComponentManager::HasComponent<TransformComponent>(entity) || !ownerMesh.HasLocalBounds)
+        {
+            return false;
+        }
+        const float width = 2.0f * ownerMesh.LocalBoundsExtents.x;
+        const float depth = 2.0f * ownerMesh.LocalBoundsExtents.z;
+        if (!(width > 1e-6f) || !(depth > 1e-6f))
+        {
+            return false;
+        }
+        XMVECTOR determinant;
+        const XMMATRIX inverse = XMMatrixInverse(
+            &determinant, TransformMath::World(ComponentManager::GetComponentUnchecked<TransformComponent>(entity)));
+        if (!(abs(XMVectorGetX(determinant)) > 1e-12f))
+        {
+            return false;
+        }
+        const XMVECTOR origin = XMVector3TransformCoord(XMVectorZero(), inverse);
+        const double ox = XMVectorGetX(origin);
+        const double oz = XMVectorGetZ(origin);
+        const double base = 0.5 - 0.5 * span;
+        const double u = base + ox / width;
+        const double v = base - oz / depth;
+        if (!std::isfinite(u) || !std::isfinite(v))
+        {
+            return false;
+        }
+        offset = {static_cast<float>(u), static_cast<float>(v)};
+        return true;
+    }
+
     // triangleList：非インデックスの三角形リスト（プリミティブ）。三角形ごとに細分化し、法線も高さから作り直す。
     // 戻り値：細分化した（grid > 1）か
     bool DispatchGeometry(ID3D12GraphicsCommandList* commandList, const GeometryKey& key, ID3D12Resource* base,
                           const D3D12_VERTEX_BUFFER_VIEW& view, const ProceduralMotionComponent& motion,
                           const MaterialRuntime* displacementRuntime, bool triangleList = false,
-                          float averageUvEdge = 0, UINT vertexBudget = kFallbackVertexBudget)
+                          float averageUvEdge = 0, UINT vertexBudget = kFallbackVertexBudget,
+                          UINT planeLod = 0, UINT planeFaceDivisions = 0, bool cacheMeshletBounds = false,
+                          bool shareStatic = false, bool coarseRing = false,
+                          const XMFLOAT2* worldOffset = nullptr,
+                          EntityID poolOwner = g_kINVALID_ENTITY, UINT poolCapacity = 0)
     {
         if (!base || view.StrideInBytes != sizeof(Vertex) || view.SizeInBytes == 0)
         {
@@ -245,7 +464,10 @@ namespace
         }
         const auto* displacement = displacementRuntime ? &displacementRuntime->Editing : nullptr;
         const int texture = displacementRuntime ? displacementRuntime->DisplacementTextureDescriptor : -1;
-        auto heightMap = texture >= 0 ? TextureManager::GetTextureResource(texture) : nullptr;
+        UINT residentMip = 0;
+        UINT64 textureContentRevision = 0;
+        auto heightMap = texture >= 0
+            ? TextureManager::GetTextureResource(texture, &residentMip, &textureContentRevision) : nullptr;
         const auto errorMap = TextureManager::GetTextureResource(TextureManager::GetErrorTextureIndex());
         const bool useDisplacement = heightMap && heightMap.Get() != errorMap.Get();
         if (!motion.Enabled && !useDisplacement)
@@ -258,6 +480,9 @@ namespace
         const UINT baseVertices = view.SizeInBytes / view.StrideInBytes;
         const bool canSubdivide = useDisplacement && triangleList && baseVertices % 3 == 0;
         UINT grid = 1;
+        UINT edgeGrid = 0;
+        const bool farTile = planeLod == PlaneChunkComponent::FarLod;
+        const float span = farTile ? static_cast<float>(PlaneChunkComponent::FarSpan) : 1.0f;
         if (canSubdivide)
         {
             const auto description = heightMap->GetDesc();
@@ -265,6 +490,14 @@ namespace
             const UINT texelGrid = texels > 1.0f ? static_cast<UINT>(std::ceil(texels)) : 1u;
             const UINT budgetGrid = static_cast<UINT>(std::floor(std::sqrt(double(vertexBudget) / (std::max)(baseVertices, 1u))));
             grid = std::clamp((std::min)(texelGrid, budgetGrid), 1u, kMaxSubdivision);
+            if (planeFaceDivisions != 0)
+            {
+                // Every LOD must contain the complete common boundary lattice.
+                grid = std::bit_floor(grid);
+                edgeGrid = planeFaceDivisions * (std::max)(1u, grid >> (coarseRing ? 3 : 2));
+                grid = farTile ? (std::max)(PlaneChunkComponent::FarSpan, grid >> 2)
+                               : (std::max)(1u, grid >> planeLod);
+            }
         }
         if (view.SizeInBytes > UINT_MAX / (grid * grid))
         {
@@ -272,15 +505,85 @@ namespace
         }
         auto outputView = view;
         outputView.SizeInBytes *= grid * grid;
-        FrameGeometry& geometry = g_Frames[g_FrameIndex][key];
-        if (!Allocate(geometry, base, outputView))
+        const bool staticDisplacement = useDisplacement && !motion.Enabled &&
+            displacement->DisplacementScroll[0] == 0 && displacement->DisplacementScroll[1] == 0;
+        // 生成テクスチャ（内容リビジョンあり）でも静的なら共有する。リビジョンはキャッシュ判定に含める
+        const bool shared = shareStatic && staticDisplacement;
+        const bool world = useDisplacement && worldOffset != nullptr;
+        const XMFLOAT2 tileOffset = world ? *worldOffset : XMFLOAT2{};
+        const auto sameOffset = [&](const FrameGeometry& g) {
+            return g.StaticWorld == world && g.StaticOffset.x == tileOffset.x && g.StaticOffset.y == tileOffset.y;
+        };
+        if (useDisplacement && triangleList)
+        {
+            // ピクセルの細部法線のパラメーター。頂点の UV 間隔は CS の uvStep と同じ（三角形の最長辺 ≒ 平均辺 × 1.24）
+            const int heapIndex = texture - static_cast<int>(FrameConstants::g_kTEXTURE_SRV_START_INDEX);
+            const double now = motion.Time;
+            const auto scroll = [&](size_t axis) {
+                return static_cast<float>(std::remainder(displacement->DisplacementScroll[axis] * now, 1.0));
+            };
+            const float subdivision = static_cast<float>((std::max)(grid, 1u));
+            PixelDetail detail;
+            if (heapIndex >= 0 && heapIndex < 512 && averageUvEdge > 0)
+            {
+                detail.Detail0 = {static_cast<float>(heapIndex), displacement->DisplacementScale,
+                                  scroll(0) + tileOffset.x, scroll(1) + tileOffset.y};
+                // w = 読み込み済みの最も細かいミップ（ストリーミング中はそれより細かいミップを読まない）
+                detail.Detail1 = {world ? 1.0f : 0.0f, 0.5f * 1.243f * averageUvEdge * span / subdivision, 1.0f,
+                                  static_cast<float>(residentMip)};
+            }
+            g_PixelDetails[key] = detail;
+        }
+        FrameGeometry& slot = g_Frames[g_FrameIndex][key];
+        if (shared)
+        {
+            const auto cached = g_SharedGeometry.find(key);
+            if (cached != g_SharedGeometry.end())
+            {
+                auto& snapshot = cached->second;
+                if (snapshot.Base.Get() == base && snapshot.View.SizeInBytes == outputView.SizeInBytes &&
+                    snapshot.HeightMap.Get() == heightMap.Get() && snapshot.StaticTexture == texture &&
+                    snapshot.StaticScale == displacement->DisplacementScale && snapshot.StaticEdgeGrid == edgeGrid &&
+                    snapshot.ResidentMip == residentMip && snapshot.TextureContentRevision == textureContentRevision &&
+                    sameOffset(snapshot))
+                {
+                    snapshot.Revision = g_Revision;
+                    slot = snapshot;
+                    return grid > 1;
+                }
+            }
+        }
+        else if (slot.SharedGeneration)
+        {
+            slot = {};
+        }
+        // Each frame slot retains its references until its GPU fence completes.
+        FrameGeometry snapshot;
+        FrameGeometry& geometry = shared ? snapshot : slot;
+        const bool skipPrevious = shared || staticDisplacement;
+        const UINT vertexCount = outputView.SizeInBytes / view.StrideInBytes;
+        const UINT meshletCount = cacheMeshletBounds && g_MeshletBoundsPipeline
+            ? MeshDispatch::MeshletCount(vertexCount) : 0;
+        const bool pooled = shared && world && meshletCount && poolOwner != g_kINVALID_ENTITY && poolCapacity;
+        if (pooled ? !AcquirePoolSlot(geometry, poolOwner, base, outputView, meshletCount, poolCapacity)
+                   : !Allocate(geometry, base, outputView, skipPrevious))
         {
             return false;
         }
-        const bool staticDisplacement = useDisplacement && !motion.Enabled &&
-            displacement->DisplacementScroll[0] == 0 && displacement->DisplacementScroll[1] == 0;
-        if (staticDisplacement && geometry.StaticTexture == texture && geometry.HeightMap.Get() == heightMap.Get() &&
-            geometry.StaticScale == displacement->DisplacementScale)
+        if (meshletCount && !geometry.MeshletBounds)
+        {
+            const auto heap = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_DEFAULT);
+            const auto bounds = CD3DX12_RESOURCE_DESC::Buffer(
+                UINT64(meshletCount) * 2 * sizeof(XMFLOAT4), D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+            GraphicsDevice::GetDevice()->CreateCommittedResource(
+                &heap, D3D12_HEAP_FLAG_NONE, &bounds, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, nullptr,
+                IID_PPV_ARGS(&geometry.MeshletBounds));
+        }
+        const bool buildBounds = meshletCount && geometry.MeshletBounds;
+        if (!shared && staticDisplacement && geometry.StaticTexture == texture && geometry.HeightMap.Get() == heightMap.Get() &&
+            geometry.StaticScale == displacement->DisplacementScale && geometry.StaticEdgeGrid == edgeGrid &&
+            geometry.ResidentMip == residentMip && geometry.TextureContentRevision == textureContentRevision &&
+            sameOffset(geometry) && (!buildBounds || geometry.MeshletBoundsValid))
         {
             geometry.Revision = g_Revision;
             return grid > 1;
@@ -291,8 +594,9 @@ namespace
         constants.Current = motion.Enabled ? PackMotion(motion) : MotionConstants{};
         const bool reset = !history.Valid || history.BaseAddress != view.BufferLocation || motion.Time < history.Time;
         constants.Previous = reset ? constants.Current : history.Motion;
-        constants.Geometry = {outputView.SizeInBytes / view.StrideInBytes, view.StrideInBytes,
-                              (useDisplacement ? 1u : 0u) | (useDisplacement && triangleList ? 2u : 0u), grid};
+        constants.Geometry = {vertexCount, view.StrideInBytes,
+                              (useDisplacement ? 1u : 0u) | (useDisplacement && triangleList ? 2u : 0u) |
+                                  (staticDisplacement ? 4u : 0u) | (skipPrevious ? 8u : 0u) | (world ? 16u : 0u), grid};
         if (useDisplacement)
         {
             const double now = motion.Time;
@@ -300,17 +604,17 @@ namespace
             const auto offset = [&](size_t axis, double time) {
                 return static_cast<float>(std::remainder(displacement->DisplacementScroll[axis] * time, 1.0));
             };
-            constants.Displacement = {displacement->DisplacementScale, offset(0, now), offset(1, now), offset(0, previous)};
-            constants.DisplacementPrevious.x = offset(1, previous);
+            constants.Displacement = {displacement->DisplacementScale, offset(0, now) + tileOffset.x,
+                                      offset(1, now) + tileOffset.y, offset(0, previous) + tileOffset.x};
+            constants.DisplacementPrevious.x = offset(1, previous) + tileOffset.y;
+            constants.DisplacementPrevious.y = static_cast<float>(edgeGrid);
+            constants.DisplacementPrevious.z = span;
         }
-        void* mapped = nullptr;
-        const CD3DX12_RANGE noRead(0, 0);
-        if (FAILED(geometry.ConstantBuffer->Map(0, &noRead, &mapped)))
+        const D3D12_GPU_VIRTUAL_ADDRESS constantAddress = WriteConstants(&constants, sizeof(constants));
+        if (!constantAddress)
         {
             return false;
         }
-        memcpy(mapped, &constants, sizeof(constants));
-        geometry.ConstantBuffer->Unmap(0, nullptr);
 
         D3D12_HEAP_PROPERTIES heapProperties{};
         base->GetHeapProperties(&heapProperties, nullptr);
@@ -330,16 +634,20 @@ namespace
         barriers.push_back(CD3DX12_RESOURCE_BARRIER::Transition(geometry.Current.Get(),
                                                                 D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
                                                                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
-        barriers.push_back(CD3DX12_RESOURCE_BARRIER::Transition(geometry.Previous.Get(),
-                                                                D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
-                                                                D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+        if (geometry.Previous)
+        {
+            barriers.push_back(CD3DX12_RESOURCE_BARRIER::Transition(geometry.Previous.Get(),
+                D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+        }
         commandList->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
         commandList->SetComputeRootSignature(g_Root.Get());
         commandList->SetPipelineState(g_Pipeline.Get());
         commandList->SetComputeRootShaderResourceView(0, view.BufferLocation);
-        commandList->SetComputeRootUnorderedAccessView(1, geometry.Current->GetGPUVirtualAddress());
-        commandList->SetComputeRootUnorderedAccessView(2, geometry.Previous->GetGPUVirtualAddress());
-        commandList->SetComputeRootConstantBufferView(3, geometry.ConstantBuffer->GetGPUVirtualAddress());
+        const auto currentAddress = geometry.Current->GetGPUVirtualAddress() + geometry.VertexOffset;
+        commandList->SetComputeRootUnorderedAccessView(1, currentAddress);
+        commandList->SetComputeRootUnorderedAccessView(2, geometry.Previous
+            ? geometry.Previous->GetGPUVirtualAddress() : currentAddress);
+        commandList->SetComputeRootConstantBufferView(3, constantAddress);
         ID3D12DescriptorHeap* heaps[]{heap};
         commandList->SetDescriptorHeaps(1, heaps);
         const UINT increment = GraphicsDevice::GetDevice()->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
@@ -349,6 +657,22 @@ namespace
             CD3DX12_GPU_DESCRIPTOR_HANDLE(heap->GetGPUDescriptorHandleForHeapStart(), descriptor, increment));
         const UINT groups = (constants.Geometry.x + 63u) / 64u;
         commandList->Dispatch((min)(groups, 65535u), (groups + 65534u) / 65535u, 1);
+        geometry.MeshletBoundsValid = buildBounds;
+        if (buildBounds)
+        {
+            const D3D12_RESOURCE_BARRIER prepareBounds[] = {
+                CD3DX12_RESOURCE_BARRIER::UAV(geometry.Current.Get()),
+                CD3DX12_RESOURCE_BARRIER::Transition(geometry.MeshletBounds.Get(),
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)};
+            commandList->ResourceBarrier(_countof(prepareBounds), prepareBounds);
+            commandList->SetPipelineState(g_MeshletBoundsPipeline.Get());
+            commandList->SetComputeRootUnorderedAccessView(2,
+                geometry.MeshletBounds->GetGPUVirtualAddress() + geometry.BoundsOffset);
+            const UINT page = MeshDispatch::GroupsPerPage;
+            commandList->Dispatch((min)(meshletCount, page), (meshletCount + page - 1) / page, 1);
+            barriers.push_back(CD3DX12_RESOURCE_BARRIER::Transition(geometry.MeshletBounds.Get(),
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+        }
         for (auto& barrier : barriers)
         {
             swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
@@ -359,6 +683,17 @@ namespace
         geometry.HeightMap = std::move(heightMap);
         geometry.StaticTexture = staticDisplacement ? texture : -1;
         geometry.StaticScale = staticDisplacement ? displacement->DisplacementScale : 0;
+        geometry.StaticEdgeGrid = edgeGrid;
+        geometry.StaticOffset = tileOffset;
+        geometry.StaticWorld = world;
+        geometry.ResidentMip = residentMip;
+        geometry.TextureContentRevision = textureContentRevision;
+        if (shared)
+        {
+            geometry.SharedGeneration = ++g_NextSharedGeneration;
+            slot = geometry;
+            g_SharedGeometry.insert_or_assign(key, std::move(snapshot));
+        }
         ++g_Dispatches;
         return grid > 1;
     }
@@ -376,12 +711,25 @@ namespace
         }
         const auto& geometry = found->second;
         output.CurrentResource = geometry.Current.Get();
-        output.PreviousResource = geometry.Previous.Get();
+        output.PreviousResource = geometry.Previous ? geometry.Previous.Get() : geometry.Current.Get();
+        output.MeshletBounds = geometry.MeshletBoundsValid
+            ? geometry.MeshletBounds->GetGPUVirtualAddress() + geometry.BoundsOffset : 0;
         output.CurrentView = geometry.View;
         output.PreviousView = geometry.View;
-        output.CurrentView.BufferLocation = geometry.Current->GetGPUVirtualAddress();
-        output.PreviousView.BufferLocation = geometry.Previous->GetGPUVirtualAddress();
+        output.CurrentView.BufferLocation = geometry.Current->GetGPUVirtualAddress() + geometry.VertexOffset;
+        output.PreviousView.BufferLocation = geometry.Previous
+            ? geometry.Previous->GetGPUVirtualAddress() : output.CurrentView.BufferLocation;
+        output.PoolVertices = 0;
+        output.PoolBounds = 0;
+        output.PoolMeshletBase = 0;
+        if (geometry.Slot && geometry.MeshletBoundsValid)
+        {
+            output.PoolVertices = geometry.Current->GetGPUVirtualAddress();
+            output.PoolBounds = geometry.MeshletBounds->GetGPUVirtualAddress();
+            output.PoolMeshletBase = geometry.PoolMeshletBase;
+        }
         output.GeometryRevision = geometry.Revision;
+        output.SharedGeneration = geometry.SharedGeneration;
         return true;
     }
 }
@@ -389,6 +737,25 @@ namespace
 bool VertexDeformation::PreparePipeline()
 {
     return Initialize();
+}
+
+bool VertexDeformation::CanTileDisplacedPlane(EntityID entity)
+{
+    if (ComponentManager::HasComponent<ProceduralMotionComponent>(entity))
+    {
+        const auto& motion = ComponentManager::GetComponentUnchecked<ProceduralMotionComponent>(entity);
+        if (motion.Enabled && motion.Target == Procedural::MotionTarget::MeshVertices)
+        {
+            return false;
+        }
+    }
+    const auto* material = DisplacementMaterial(entity, 0);
+    if (!g_Pipeline || !material || material->DisplacementTextureDescriptor < 0)
+    {
+        return false;
+    }
+    const auto texture = TextureManager::GetTextureResource(material->DisplacementTextureDescriptor);
+    return texture && texture.Get() != TextureManager::GetTextureResource(TextureManager::GetErrorTextureIndex()).Get();
 }
 
 bool VertexDeformation::HasDisplacedPlane()
@@ -401,6 +768,12 @@ bool VertexDeformation::IsRequested(EntityID entity)
     if (!Registry::IsAlive(entity) || ComponentManager::HasComponent<AnimationModelComponent>(entity))
     {
         return false;
+    }
+    if (ComponentManager::HasComponent<TerrainChunkComponent>(entity))
+    {
+        const auto source = ComponentManager::GetComponentUnchecked<TerrainChunkComponent>(entity).MeshSource;
+        return source != g_kINVALID_ENTITY && Registry::IsAlive(source) &&
+               ComponentManager::HasComponent<PlaneChunkComponent>(source) && IsRequested(source);
     }
     if (ComponentManager::HasComponent<ProceduralMotionComponent>(entity))
     {
@@ -432,6 +805,7 @@ bool VertexDeformation::IsRequested(EntityID entity)
 void VertexDeformation::PrepareFrame(ID3D12GraphicsCommandList* commandList, UINT frameIndex)
 {
     g_FrameIndex = frameIndex % kFrameCount;
+    g_ConstantRings[g_FrameIndex].Cursor = 0; // このスロットのフェンスは完了済み
     g_Dispatches = 0;
     ++g_Revision;
     if (!commandList || !Initialize())
@@ -441,13 +815,28 @@ void VertexDeformation::PrepareFrame(ID3D12GraphicsCommandList* commandList, UIN
     RenderProfiler::ScopedEvent profile("Procedural Vertices", commandList);
     set<GeometryKey> live;
     set<EntityID> candidates;
+    map<EntityID, unsigned> planeLods;
+    map<EntityID, vector<EntityID>> planeTiles;
     bool hasDisplacedPlane = false;
+    for (EntityID tile : World::GetView<TerrainChunkComponent>())
+    {
+        const auto& chunk = ComponentManager::GetComponentUnchecked<TerrainChunkComponent>(tile);
+        if (chunk.MeshSource != g_kINVALID_ENTITY)
+        {
+            planeLods[chunk.MeshSource] |= 1u << chunk.PlaneLod;
+            planeTiles[chunk.MeshSource].push_back(tile);
+        }
+    }
     for (EntityID entity : World::GetView<ProceduralMotionComponent>())
     {
         candidates.insert(entity);
     }
     for (EntityID entity : World::GetView<MaterialComponent>())
     {
+        if (ComponentManager::HasComponent<TerrainChunkComponent>(entity))
+        {
+            continue;
+        }
         const auto& material = ComponentManager::GetComponentUnchecked<MaterialComponent>(entity);
         if (material.RuntimeHandle || !material.MaterialSlots.empty())
         {
@@ -511,11 +900,86 @@ void VertexDeformation::PrepareFrame(ID3D12GraphicsCommandList* commandList, UIN
             const auto* displacement = DisplacementMaterial(entity, 0);
             // Nanite で描けるものはメッシュシェーダーが画面に合わせて細分化する。ここでの細分化は影 / レイトレーシング用
             const bool native = displacement && GPUDrivenRenderer::CanDrawNativeDisplacement(entity);
+            const auto lods = planeLods.find(entity);
+            const bool chunkedPlane = lods != planeLods.end() && !native &&
+                mesh.PrimitiveType == static_cast<int>(ObjectType::PLANE);
+            const bool coarseRing = chunkedPlane && (lods->second & (1u << PlaneChunkComponent::FarLod));
+            const bool cacheBounds = chunkedPlane && MeshShaderPipeline::IsAvailable();
+            const bool stitchPlane = chunkedPlane && !motion.Enabled &&
+                ComponentManager::HasComponent<PlaneChunkComponent>(entity) &&
+                (ComponentManager::GetComponentUnchecked<PlaneChunkComponent>(entity).AutoLod || coarseRing);
+            const UINT faceDivisions = stitchPlane ? std::clamp(mesh.PrimitiveFaceDivisions, 1, 16) : 0;
+            const float averageUvEdge = AverageUvEdge(mesh.NaniteMesh.get());
+            // チャンク Plane はタイル（と Plane 自身）ごとにワールド位置から UV オフセットを求め、
+            // 高さマップをワールド連続でサンプルする。
+            const bool worldContinuous = chunkedPlane && displacement != nullptr && !motion.Enabled;
+            XMFLOAT2 ownerOffset{};
+            const bool ownerWorld = worldContinuous && ChunkPlaneUvOffset(entity, mesh, 1.0f, ownerOffset);
+            const auto tileList = planeTiles.find(entity);
+            const int radius = ComponentManager::HasComponent<PlaneChunkComponent>(entity)
+                ? std::clamp(ComponentManager::GetComponentUnchecked<PlaneChunkComponent>(entity).Radius, 1, 3) : 1;
+            const size_t tileCount = static_cast<size_t>(2 * radius + 1) * (2 * radius + 1);
+            // 静的な変位（動かない）は共有キャッシュに 1 つだけ持つので、頂点を多く使える
+            const bool staticPlane = displacement != nullptr && !motion.Enabled &&
+                displacement->Editing.DisplacementScroll[0] == 0 && displacement->Editing.DisplacementScroll[1] == 0;
+            // 自動 LOD：LOD0 は最大 4×4（ヒステリシス込み）、LOD1 は 5×5 の外周まで（頂点 1/4）、残りは 1/16
+            const bool autoLod = ComponentManager::HasComponent<PlaneChunkComponent>(entity) &&
+                ComponentManager::GetComponentUnchecked<PlaneChunkComponent>(entity).AutoLod;
+            const double weightedTiles = autoLod
+                ? (std::min)(tileCount, size_t(16)) +
+                      (tileCount > 16 ? double((std::min)(tileCount, size_t(25)) - 16) / 4.0 : 0.0) +
+                      (tileCount > 25 ? double(tileCount - 25) / 16.0 : 0.0)
+                : double(tileCount);
+            // 全タイルで同じ上限にする（境界の格子 edgeGrid が一致しないと継ぎ目ができるため）
+            const UINT tileBudget = worldContinuous
+                ? std::clamp(static_cast<UINT>(kChunkTotalVertexBudget / (std::max)(weightedTiles, 1.0)),
+                             kChunkMinVertexBudget, staticPlane ? kStaticVertexBudget : kFallbackVertexBudget)
+                : (staticPlane ? kStaticVertexBudget : kFallbackVertexBudget);
             const bool subdivided =
                 DispatchGeometry(commandList, key, mesh.VertexBuffer.Get(), mesh.VertexBufferView, motion, displacement,
-                                 true, AverageUvEdge(mesh.NaniteMesh.get()),
-                                 native ? kNativeVertexBudget : kFallbackVertexBudget);
+                                 true, averageUvEdge, native ? kNativeVertexBudget : tileBudget, 0,
+                                 faceDivisions, cacheBounds, chunkedPlane, coarseRing,
+                                 ownerWorld ? &ownerOffset : nullptr, entity, static_cast<UINT>(tileCount));
             hasDisplacedPlane |= displacement != nullptr && subdivided && !native;
+            if (worldContinuous)
+            {
+                if (tileList != planeTiles.end())
+                {
+                    for (EntityID tile : tileList->second)
+                    {
+                        const unsigned lod =
+                            ComponentManager::GetComponentUnchecked<TerrainChunkComponent>(tile).PlaneLod;
+                        const float span = lod == PlaneChunkComponent::FarLod
+                            ? static_cast<float>(PlaneChunkComponent::FarSpan) : 1.0f;
+                        XMFLOAT2 tileOffset{};
+                        if (!ChunkPlaneUvOffset(tile, mesh, span, tileOffset))
+                        {
+                            continue;
+                        }
+                        const GeometryKey tileKey(tile, kPrimitiveMesh, -1);
+                        live.insert(tileKey);
+                        DispatchGeometry(commandList, tileKey, mesh.VertexBuffer.Get(), mesh.VertexBufferView, motion,
+                                         displacement, true, averageUvEdge, tileBudget,
+                                         stitchPlane ? lod : (lod == PlaneChunkComponent::FarLod ? lod : 0u),
+                                         faceDivisions, cacheBounds, chunkedPlane, coarseRing, &tileOffset,
+                                         entity, static_cast<UINT>(tileCount));
+                    }
+                }
+            }
+            else if (stitchPlane && (subdivided || coarseRing))
+            {
+                for (unsigned lod = 1; lod <= PlaneChunkComponent::FarLod; ++lod)
+                {
+                    if (lods->second & (1u << lod))
+                    {
+                        const GeometryKey lodKey(entity, kPrimitiveMesh, static_cast<int>(lod));
+                        live.insert(lodKey);
+                        DispatchGeometry(commandList, lodKey, mesh.VertexBuffer.Get(), mesh.VertexBufferView, motion,
+                                         displacement, true, averageUvEdge, tileBudget, lod, faceDivisions,
+                                         cacheBounds, chunkedPlane, coarseRing);
+                    }
+                }
+            }
         }
     }
     // Nanite で描けるかが変わったエンティティは GPU シーンの対応可否（SupportsEntity）を判定し直す
@@ -555,6 +1019,7 @@ void VertexDeformation::PrepareFrame(ID3D12GraphicsCommandList* commandList, UIN
         }
     }
     // フェンスが完了したのは現在のフレームスロットだけ。他のスロットは安全になるまで旧バッファを保持する。
+    std::erase_if(g_SharedGeometry, [](const auto& entry) { return entry.second.Revision != g_Revision; });
     for (auto it = g_Frames[g_FrameIndex].begin(); it != g_Frames[g_FrameIndex].end();)
     {
         if (!live.count(it->first))
@@ -565,6 +1030,14 @@ void VertexDeformation::PrepareFrame(ID3D12GraphicsCommandList* commandList, UIN
         {
             ++it;
         }
+    }
+    std::erase_if(g_PixelDetails, [&](const auto& entry) { return !live.count(entry.first); });
+    for (auto it = g_TilePools.begin(); it != g_TilePools.end();)
+    {
+        std::erase_if(it->second, [](const shared_ptr<TilePool>& page) {
+            return page.use_count() == 1 && std::find(page->Used.begin(), page->Used.end(), uint8_t(1)) == page->Used.end();
+        });
+        it = it->second.empty() ? g_TilePools.erase(it) : next(it);
     }
     for (auto it = g_History.begin(); it != g_History.end();)
     {
@@ -581,6 +1054,25 @@ void VertexDeformation::PrepareFrame(ID3D12GraphicsCommandList* commandList, UIN
 
 bool VertexDeformation::TryResolveMesh(EntityID entity, VertexDeformationView& output)
 {
+    if (ComponentManager::HasComponent<TerrainChunkComponent>(entity))
+    {
+        const auto& chunk = ComponentManager::GetComponentUnchecked<TerrainChunkComponent>(entity);
+        const auto source = chunk.MeshSource;
+        if (source != g_kINVALID_ENTITY && Registry::IsAlive(source) &&
+            ComponentManager::HasComponent<PlaneChunkComponent>(source))
+        {
+            // ワールド連続の変位では、タイルごとに専用のジオメトリがある
+            if (Resolve({entity, kPrimitiveMesh, -1}, output))
+            {
+                return true;
+            }
+            if (chunk.PlaneLod != 0 && Resolve({source, kPrimitiveMesh, static_cast<int>(chunk.PlaneLod)}, output))
+            {
+                return true;
+            }
+            entity = source;
+        }
+    }
     return Resolve({entity, kPrimitiveMesh, -1}, output);
 }
 
@@ -592,6 +1084,16 @@ bool VertexDeformation::TryResolveStaticMesh(EntityID entity, UINT meshIndex, Ve
 
 bool VertexDeformation::TryGetLocalBounds(EntityID entity, XMFLOAT3& center, XMFLOAT3& extents)
 {
+    const EntityID boundsEntity = entity;
+    if (ComponentManager::HasComponent<TerrainChunkComponent>(entity))
+    {
+        const auto source = ComponentManager::GetComponentUnchecked<TerrainChunkComponent>(entity).MeshSource;
+        if (source != g_kINVALID_ENTITY && Registry::IsAlive(source) &&
+            ComponentManager::HasComponent<PlaneChunkComponent>(source))
+        {
+            entity = source;
+        }
+    }
     if (!IsRequested(entity))
     {
         return false;
@@ -609,7 +1111,7 @@ bool VertexDeformation::TryGetLocalBounds(EntityID entity, XMFLOAT3& center, XMF
     }
     else if (ComponentManager::HasComponent<MeshComponent>(entity))
     {
-        const auto& mesh = ComponentManager::GetComponentUnchecked<MeshComponent>(entity);
+        const auto& mesh = ComponentManager::GetComponentUnchecked<MeshComponent>(boundsEntity);
         if (!mesh.HasLocalBounds)
         {
             return false;
@@ -669,11 +1171,59 @@ void VertexDeformation::ResetHistory(EntityID entity)
     }
 }
 
+bool VertexDeformation::GetPixelDetail(EntityID entity, XMFLOAT4& detail0, XMFLOAT4& detail1)
+{
+    detail0 = {-1.0f, 0.0f, 0.0f, 0.0f};
+    detail1 = {};
+    const auto find = [&](EntityID owner, int lod) {
+        const auto found = g_PixelDetails.find(GeometryKey(owner, kPrimitiveMesh, lod));
+        if (found == g_PixelDetails.end() || found->second.Detail0.x < 0)
+        {
+            return false;
+        }
+        detail0 = found->second.Detail0;
+        detail1 = found->second.Detail1;
+        return true;
+    };
+    if (g_PixelDetails.empty())
+    {
+        return false; // 毎フレーム全オブジェクトで呼ばれるので、変位がないときはすぐ戻る
+    }
+    if (ComponentManager::HasComponent<TerrainChunkComponent>(entity))
+    {
+        // タイル専用のジオメトリ（ワールド連続）→ 本体の LOD のジオメトリ → 本体
+        const auto& chunk = ComponentManager::GetComponentUnchecked<TerrainChunkComponent>(entity);
+        if (find(entity, -1))
+        {
+            return true;
+        }
+        if (chunk.MeshSource == g_kINVALID_ENTITY)
+        {
+            return false;
+        }
+        return (chunk.PlaneLod != 0 && find(chunk.MeshSource, static_cast<int>(chunk.PlaneLod))) ||
+               find(chunk.MeshSource, -1);
+    }
+    return find(entity, -1);
+}
+
 void VertexDeformation::Shutdown()
 {
     g_Frames = {};
+    g_SharedGeometry.clear();
+    g_TilePools.clear();
+    g_PixelDetails.clear();
+    for (auto& ring : g_ConstantRings)
+    {
+        for (auto& page : ring.Pages)
+        {
+            page->Unmap(0, nullptr);
+        }
+        ring = {};
+    }
     g_History.clear();
     g_Pipeline.Reset();
+    g_MeshletBoundsPipeline.Reset();
     g_Root.Reset();
     g_Dispatches = 0;
     g_Revision = 0;
@@ -685,4 +1235,5 @@ UINT VertexDeformation::GetDispatchCount()
 {
     return g_Dispatches;
 }
+
 

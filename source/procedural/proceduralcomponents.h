@@ -6,6 +6,26 @@
 struct ProceduralTerrainComponent
 {
     Procedural::TerrainSettings Settings;
+    uint64_t StreamRevision = 0;
+};
+
+// 実行時に生成する地形。シーンやエディターの選択対象に含めない。
+struct TerrainChunkComponent
+{
+    uint64_t Serial = 0;
+    uint32_t MeshSource = UINT32_MAX;
+    unsigned PlaneLod = 0;
+};
+
+struct PlaneChunkComponent
+{
+    static constexpr unsigned FarLod = 3;
+    static constexpr unsigned FarSpan = 2;
+    int Radius = 1;
+    bool Enabled = true;
+    bool AutoLod = true;
+    float CullDistance = 0.0f;
+    bool FarTiles = false;
 };
 
 struct ProceduralMotionComponent

@@ -129,6 +129,9 @@ struct ConstantBuffer3D
     XMFLOAT4 ObjectBoundsCenter = {0.0f, 0.0f, 0.0f, 0.0f};  // xyz = ローカルの範囲の中心, w = インスタンスの番号（乱数の種）
     XMFLOAT4 ObjectBoundsExtents = {0.0f, 0.0f, 0.0f, 0.0f}; // xyz = ローカルの範囲の半分の大きさ, w = 1（有効）
     XMFLOAT4 ToonOutlineColor{};
+    // ディスプレイスメントの細部法線（ピクセル単位）。x < 0 で無効
+    XMFLOAT4 DisplacementDetail0 = {-1.0f, 0.0f, 0.0f, 0.0f};
+    XMFLOAT4 DisplacementDetail1 = {0.0f, 0.0f, 0.0f, 0.0f};
 };
 
 struct VertexResource
@@ -139,4 +142,5 @@ struct VertexResource
     float radius = 0.f;
     Color color = Color::NONE;
 };
+
 

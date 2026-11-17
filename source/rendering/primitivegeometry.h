@@ -17,5 +17,5 @@ class PrimitiveGeometry : protected RendererState
   public:
     static void CreateSpriteVertex(const VertexResource& vertexstruct);
     static void CreateObjectVertex(const VertexResource& vertexstruct, const PrimitiveSettings& settings = {});
-    static bool UploadVertices(EntityID entity, const vector<Vertex>& vertices);
+    static bool UploadVertices(EntityID entity, const vector<Vertex>& vertices, bool buildMeshlets = true);
 };

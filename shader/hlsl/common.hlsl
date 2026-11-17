@@ -104,6 +104,9 @@ cbuffer ConstantBuffer3D : register(b0)
     float4 ObjectBoundsCenter;  // xyz = ローカルの範囲の中心, w = インスタンスの番号（乱数の種）
     float4 ObjectBoundsExtents; // xyz = ローカルの範囲の半分の大きさ, w = 1（有効）
     float4 ToonOutlineColor;
+    // ディスプレイスメントの細部法線（ピクセル単位。VertexDeformation::GetPixelDetail）
+    float4 DisplacementDetail0; // x = 高さマップ（テクスチャ表の番号、< 0 で無効）, y = 高さの倍率（ローカル）, zw = UV オフセット
+    float4 DisplacementDetail1; // x = 1 でワールド連続（六角）, y = 頂点の UV 間隔, z = 細部の強さ, w = 読み込み済みの最も細かいミップ
 };
 
 float3 SurfaceViewDirectionCommon(float3 worldPosition, float3 cameraPosition)
@@ -1483,6 +1486,7 @@ float4 SampleMaterialGradCommon(Texture2D source, SamplerState samplerState, flo
     float scale = exp2(MaterialMipBiasCommon());
     return source.SampleGrad(samplerState, uv, uvDx * scale, uvDy * scale);
 }
+
 
 
 

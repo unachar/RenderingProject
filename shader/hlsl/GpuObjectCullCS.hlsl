@@ -5,7 +5,7 @@ struct ObjectRecord
 {
     row_major float4x4 World;
     float4 LocalCenter;  // w: asfloat(フラグ) bit0 = カメラ用境界あり, bit1 = 影を落とす
-    float4 LocalExtents;
+    float4 LocalExtents; // w: per-object camera draw distance
     float4 ShadowSphere; // ワールド空間の境界球（影パス用）
 };
 
@@ -47,13 +47,26 @@ uint TestCamera(ObjectRecord record)
             }
         }
     }
-    if ((Flags & 2u) != 0u || MaxDistance > 0.0f)
+    const float objectDistance = record.LocalExtents.w;
+    const bool hasObjectDistance = objectDistance > 0.0f && isfinite(objectDistance);
+    const float drawDistance = hasObjectDistance
+        ? (MaxDistance > 0.0f ? min(objectDistance, MaxDistance) : objectDistance)
+        : MaxDistance;
+    if (hasObjectDistance)
+    {
+        const float3 offset = max(abs(center - CameraPositionPixelScale.xyz) - extents, 0.0f);
+        if (length(offset) > drawDistance)
+        {
+            return 0u;
+        }
+    }
+    if ((Flags & 2u) != 0u || (!hasObjectDistance && drawDistance > 0.0f))
     {
         float radius = length(extents);
         float distance = length(center - CameraPositionPixelScale.xyz);
         if (distance > radius)
         {
-            if (MaxDistance > 0.0f && distance - radius > MaxDistance)
+            if (!hasObjectDistance && drawDistance > 0.0f && distance - radius > drawDistance)
             {
                 return 0u;
             }

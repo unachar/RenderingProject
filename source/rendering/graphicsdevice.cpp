@@ -619,7 +619,7 @@ bool GraphicsDevice::Init(HWND hwnd)
     WriteGraphicsLog("Step: OcclusionCulling::Initialize\n");
     OcclusionCulling::Initialize(m_Device.Get(), m_CbvHeap.Get(), m_CbvIncrementSize);
     WriteGraphicsLog("Step: MeshShaderPipeline::Initialize\n");
-    MeshShaderPipeline::Initialize(m_Device.Get(), ShaderPipelines::GetModelRootSignature());
+    MeshShaderPipeline::Initialize(m_Device.Get(), ShaderPipelines::GetModelRootSignature(), rootSignatureDesc);
     MeshShaderRenderer::QuerySupport(m_Device.Get());
     WriteGraphicsLog("Step: LightInstanceBuilder::Initialize\n");
     LightInstanceBuilder::Initialize(m_Device.Get());

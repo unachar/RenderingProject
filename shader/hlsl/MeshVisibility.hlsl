@@ -1,5 +1,6 @@
 #define SHADER_3D
 #include "common.hlsl"
+#include "MeshletBounds.hlsli"
 
 struct StaticVertex
 {
@@ -13,19 +14,20 @@ StructuredBuffer<StaticVertex> MeshVertices : register(t20);
 ByteAddressBuffer MeshIndices : register(t21);
 Texture2D<float> PreviousHiZ : register(t22);
 Texture2D<float> CurrentHiZ : register(t23);
-SamplerState HiZSampler : register(s2);
 
 cbuffer MeshDispatchConstants : register(b4)
 {
     uint MeshIndexCount;
-    uint MeshIndexIs16Bit;
+    uint MeshIndexMode; // 0 = uint32, 1 = uint16, 2 = non-indexed, 3 = non-indexed with bounds at t21,
+                        // 4 = 3 + プール（MeshletBase はタイルの先頭）
     uint OcclusionPhase;
     uint PreviousHiZValid;
     uint CurrentHiZValid;
     uint HiZWidth;
     uint HiZHeight;
     uint HiZMipCount;
-    float4 MeshLocalCenter;
+    float3 MeshLocalCenter;
+    uint MeshFrustumEnabled;
     float3 MeshLocalExtents;
     uint MeshletBase;
 };
@@ -36,17 +38,20 @@ struct MeshPayload
 };
 
 groupshared MeshPayload AmplificationPayload;
-groupshared float3 MeshletMinimum[64];
-groupshared float3 MeshletMaximum[64];
 groupshared uint MeshletVisible;
+
+uint MeshIndexLimit()
+{
+    return MeshIndexMode == 4u ? MeshletBase * MeshletElementCount + MeshIndexCount : MeshIndexCount;
+}
 
 uint LoadMeshIndex(uint index)
 {
-    if (MeshIndexIs16Bit == 2u)
+    if (MeshIndexMode >= 2u)
     {
         return index; // インデックスなしの手続き的な形状
     }
-    if (MeshIndexIs16Bit != 0u)
+    if (MeshIndexMode == 1u)
     {
         uint packed = MeshIndices.Load((index >> 1u) * 4u);
         return (index & 1u) != 0u ? packed >> 16u : packed & 0xffffu;
@@ -57,13 +62,20 @@ uint LoadMeshIndex(uint index)
 bool MeshObjectOccluded(Texture2D<float> hierarchy, float2 uvMinimum, float2 uvMaximum, float nearestDepth)
 {
     float2 extentPixels = max((uvMaximum - uvMinimum) * float2(HiZWidth, HiZHeight), 1.0f);
-    float mip = clamp(floor(log2(max(extentPixels.x, extentPixels.y))), 0.0f, (float)max(HiZMipCount, 1u) - 1.0f);
-    float2 center = (uvMinimum + uvMaximum) * 0.5f;
-    float depth = hierarchy.SampleLevel(HiZSampler, center, mip);
-    depth = min(depth, hierarchy.SampleLevel(HiZSampler, uvMinimum, mip));
-    depth = min(depth, hierarchy.SampleLevel(HiZSampler, uvMaximum, mip));
-    depth = min(depth, hierarchy.SampleLevel(HiZSampler, float2(uvMinimum.x, uvMaximum.y), mip));
-    depth = min(depth, hierarchy.SampleLevel(HiZSampler, float2(uvMaximum.x, uvMinimum.y), mip));
+    const uint mip = min((uint)ceil(log2(max(extentPixels.x, extentPixels.y))), max(HiZMipCount, 1u) - 1u);
+    uint width, height, levels;
+    hierarchy.GetDimensions(mip, width, height, levels);
+    const uint2 size = uint2(width, height);
+    const uint2 first = min((uint2)(uvMinimum * size), size - 1u);
+    const uint2 last = min((uint2)(uvMaximum * size), size - 1u);
+    // Read every overlapping texel or keep the meshlet visible.
+    if (any(last - first > 1u))
+    {
+        return false;
+    }
+    float depth = min(hierarchy.Load(int3(first, mip)), hierarchy.Load(int3(last, mip)));
+    depth = min(depth, hierarchy.Load(int3(first.x, last.y, mip)));
+    depth = min(depth, hierarchy.Load(int3(last.x, first.y, mip)));
     return depth > nearestDepth + 0.0015f;
 }
 
@@ -100,13 +112,18 @@ bool MeshBoundsVisible(float3 center, float3 extents)
         uvMaximum = max(uvMaximum, uv);
         nearestDepth = max(nearestDepth, ndc.z);
     }
-    if (outsideLeft || outsideRight || outsideBottom || outsideTop || outsideNear || outsideFar)
+    const bool outsideFrustum = outsideLeft || outsideRight || outsideBottom || outsideTop || outsideNear || outsideFar;
+    if (outsideFrustum)
     {
-        return false;
+        return MeshFrustumEnabled == 0u && OcclusionPhase != 2u;
     }
-    if (OcclusionPhase == 0u || crossesNearPlane)
+    if (OcclusionPhase == 0u)
     {
         return true;
+    }
+    if (crossesNearPlane)
+    {
+        return OcclusionPhase != 2u;
     }
     uvMinimum = saturate(uvMinimum);
     uvMaximum = saturate(uvMaximum);
@@ -126,38 +143,44 @@ bool MeshBoundsVisible(float3 center, float3 extents)
     return CurrentHiZValid == 0u || !MeshObjectOccluded(CurrentHiZ, uvMinimum, uvMaximum, nearestDepth);
 }
 
-[numthreads(64, 1, 1)] void ASMain(uint3 groupId : SV_GroupID, uint threadIndex : SV_GroupIndex) {
+void CullMeshlet(uint meshlet, float3 low, float3 high)
+{
+    AmplificationPayload.MeshletIndex = meshlet;
+    const float3 center = (low + high) * 0.5f;
+    const float3 extents = max((high - low) * 0.5f, 0.0001f);
+    MeshletVisible = MeshBoundsVisible(center, extents) ? 1u : 0u;
+}
+
+[numthreads(MeshletTriangleCount, 1, 1)] void ASMain(uint3 groupId : SV_GroupID, uint threadIndex : SV_GroupIndex) {
     uint meshlet = MeshletBase + groupId.x;
-    uint firstIndex = meshlet * 192u + threadIndex * 3u;
-    float3 low = 3.402823e+38f;
-    float3 high = -3.402823e+38f;
-    if (firstIndex + 2u < MeshIndexCount)
+    if (MeshIndexMode >= 3u)
     {
-        [unroll] for (uint corner = 0; corner < 3; ++corner)
+        if (threadIndex == 0)
         {
-            float3 position = MeshVertices[LoadMeshIndex(firstIndex + corner)].Position;
-            low = min(low, position);
-            high = max(high, position);
+            // The non-indexed path binds cached bounds in the unused index slot.
+            const uint address = meshlet * MeshletBoundsStride;
+            CullMeshlet(meshlet, asfloat(MeshIndices.Load3(address)), asfloat(MeshIndices.Load3(address + 16u)));
         }
     }
-    MeshletMinimum[threadIndex] = low;
-    MeshletMaximum[threadIndex] = high;
-    GroupMemoryBarrierWithGroupSync();
-    [unroll] for (uint stride = 32; stride > 0; stride >>= 1)
+    else
     {
-        if (threadIndex < stride)
+        const uint firstIndex = meshlet * MeshletElementCount + threadIndex * 3u;
+        float3 low = MeshletBoundsLimit;
+        float3 high = -MeshletBoundsLimit;
+        if (firstIndex + 2u < MeshIndexCount)
         {
-            MeshletMinimum[threadIndex] = min(MeshletMinimum[threadIndex], MeshletMinimum[threadIndex + stride]);
-            MeshletMaximum[threadIndex] = max(MeshletMaximum[threadIndex], MeshletMaximum[threadIndex + stride]);
+            [unroll] for (uint corner = 0; corner < 3; ++corner)
+            {
+                const float3 position = MeshVertices[LoadMeshIndex(firstIndex + corner)].Position;
+                low = min(low, position);
+                high = max(high, position);
+            }
         }
-        GroupMemoryBarrierWithGroupSync();
-    }
-    if (threadIndex == 0)
-    {
-        AmplificationPayload.MeshletIndex = meshlet;
-        float3 center = (MeshletMinimum[0] + MeshletMaximum[0]) * 0.5f;
-        float3 extents = max((MeshletMaximum[0] - MeshletMinimum[0]) * 0.5f, 0.0001f);
-        MeshletVisible = MeshBoundsVisible(center, extents) ? 1u : 0u;
+        ReduceMeshletBounds(threadIndex, low, high);
+        if (threadIndex == 0)
+        {
+            CullMeshlet(meshlet, MeshletMinimum[0], MeshletMaximum[0]);
+        }
     }
     GroupMemoryBarrierWithGroupSync();
     DispatchMesh(MeshletVisible, 1u, 1u, AmplificationPayload);
@@ -176,16 +199,18 @@ PSInput3D BuildMeshVertex(uint index)
     output.WorldPos = worldPosition.xyz;
     output.ViewPos = viewPosition.xyz;
     output.CameraPos = CameraPos;
+    output.SniVector = (worldPosition.xyz - SniParams.xyz) / max(SniParams.w, 0.0001f) * step(0.0f, SniParams.w);
     return output;
 }
 
-[outputtopology("triangle")][numthreads(64, 1, 1)] void MSMain(in payload MeshPayload payload,
+[outputtopology("triangle")][numthreads(MeshletTriangleCount, 1, 1)] void MSMain(in payload MeshPayload payload,
                                                                uint threadIndex : SV_GroupIndex,
-                                                               out vertices PSInput3D outputVertices[192],
-                                                               out indices uint3 outputTriangles[64]) {
-    const uint firstIndex = payload.MeshletIndex * 192u;
-    const uint remainingIndices = firstIndex < MeshIndexCount ? MeshIndexCount - firstIndex : 0u;
-    const uint primitiveCount = min(remainingIndices / 3u, 64u);
+                                                               out vertices PSInput3D outputVertices[MeshletElementCount],
+                                                               out indices uint3 outputTriangles[MeshletTriangleCount]) {
+    const uint firstIndex = payload.MeshletIndex * MeshletElementCount;
+    const uint indexLimit = MeshIndexLimit();
+    const uint remainingIndices = firstIndex < indexLimit ? indexLimit - firstIndex : 0u;
+    const uint primitiveCount = min(remainingIndices / 3u, MeshletTriangleCount);
     SetMeshOutputCounts(primitiveCount * 3u, primitiveCount);
     if (threadIndex >= primitiveCount)
     {
@@ -197,3 +222,4 @@ PSInput3D BuildMeshVertex(uint index)
     outputVertices[outputBase + 2u] = BuildMeshVertex(LoadMeshIndex(firstIndex + outputBase + 2u));
     outputTriangles[threadIndex] = uint3(outputBase, outputBase + 1u, outputBase + 2u);
 }
+

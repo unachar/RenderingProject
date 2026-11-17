@@ -1062,6 +1062,7 @@ namespace SceneFile
         a("size", s.Size);
         a("height", s.Height);
         a("baseHeight", s.BaseHeight);
+        a("chunkRadius", s.ChunkRadius);
         a.Object("noise", [&](Archive& n) {
             VisitBasicNoise(n, s.Noise);
             n("layerCount", s.Noise.LayerCount);
@@ -1078,6 +1079,15 @@ namespace SceneFile
                 }
             }
         });
+    }
+
+    inline void Visit(Archive& a, PlaneChunkComponent& c)
+    {
+        a("radius", c.Radius);
+        a("enabled", c.Enabled);
+        a("autoLod", c.AutoLod);
+        a("cullDistance", c.CullDistance);
+        a("farTiles", c.FarTiles);
     }
 
     inline void Visit(Archive& a, ProceduralMotionComponent& c)

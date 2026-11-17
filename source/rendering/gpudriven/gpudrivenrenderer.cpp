@@ -15,6 +15,7 @@
 #include "renderprofiler.h"
 #include "renderconfiguration.h"
 #include "renderersettings.h"
+#include "rendertypes.h"
 #include "frameconstants.h"
 #include "shaderpipelines.h"
 #include "psomanager.h"
@@ -594,7 +595,7 @@ void GPUDrivenRenderer::UpdateGeometry(const StaticMeshData& mesh)
 }
 
 // ディスプレイスメントを Nanite のメッシュシェーダー（動的テッセレーション）で描けるか。
-// 静的モデルに加えて、Plane などのプリミティブ（MeshComponent::NaniteMesh）も対象にする。
+// 静的モデルと、共有の変形メッシュを必要としないプリミティブを対象にする。
 bool GPUDrivenRenderer::CanDrawNativeDisplacement(uint32_t entity)
 {
     if (!MeshShaderRenderer::NativePipelineReady() || !VirtualGeometryTraversal::GetSettings().Enabled)
@@ -637,6 +638,12 @@ bool GPUDrivenRenderer::CanDrawNativeDisplacement(uint32_t entity)
     if (ComponentManager::HasComponent<MeshComponent>(entity))
     {
         const auto& mesh = ComponentManager::GetComponentUnchecked<MeshComponent>(entity);
+        if (mesh.PrimitiveType == static_cast<int>(ObjectType::PLANE))
+        {
+            // 地形は画面・シャドウマップ・DXR で同じ変形済み頂点を使う。
+            // 別の分割密度で高さをサンプルすると、拡大時に滑らかな斜面でも自己遮蔽が発生する。
+            return false;
+        }
         return !mesh.IsEnvironment && mesh.NaniteMesh && ready(*mesh.NaniteMesh);
     }
     return false;
@@ -1098,6 +1105,11 @@ void GPUDrivenRenderer::Draw(ID3D12GraphicsCommandList* commands)
 void GPUDrivenRenderer::BuildHiZ(ID3D12GraphicsCommandList* commands)
 {
     auto& state = Data();
+    // The scene-depth pass already includes the displaced chunk occluders.
+    if (OcclusionCulling::GetPhase() == 2u && !VirtualGeometryTraversal::TwoPassActive())
+    {
+        return;
+    }
     if (!state.Active || !GPUVisibility::GetSettings().Occlusion || !OcclusionCulling::IsAvailable())
     {
         OcclusionCulling::InvalidateHistory();

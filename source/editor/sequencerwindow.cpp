@@ -1514,7 +1514,7 @@ void SequencerWindow::Draw(bool* open)
     {
         ImGui::Dummy(ImVec2(0.0f, 20.0f));
         ImGui::TextColored(ImVec4(0.75f, 0.77f, 0.82f, 1.0f), "TimelineComponent を持つ Entity（LiveDirector）がありません。");
-        ImGui::TextWrapped("ヒエラルキーで Entity を選択し、インスペクターの「TimelineComponentを追加」から作成してください。");
+        ImGui::TextWrapped("ヒエラルキーで Entity を選択し、インスペクターの「Add Component」から Timeline を追加してください。");
         ImGui::End();
         return;
     }

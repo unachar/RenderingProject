@@ -10,6 +10,7 @@
 #include "frameconstants.h"
 #include "texturemanager.h"
 #include "noisecachebindings.h"
+#include "vertexdeformation.h"
 
 namespace
 {
@@ -313,6 +314,8 @@ void MaterialBindings::FillObjectConstants(ConstantBuffer3D& constants, EntityID
             constants.ObjectBoundsExtents = {bounds.Extents.x, bounds.Extents.y, bounds.Extents.z, 1.0f};
         }
     }
+    // ディスプレイスメントのピクセル単位の細部法線（無効なら x = -1）
+    VertexDeformation::GetPixelDetail(entity, constants.DisplacementDetail0, constants.DisplacementDetail1);
 }
 
 GPUMaterialData MaterialBindings::BuildGpuSceneMaterial(const MaterialComponent& material)
@@ -577,6 +580,7 @@ void MaterialBindings::UpdateDeferredLightingMaterial()
         memcpy(pbrDst, &pbrConstants, sizeof(pbrConstants));
     }
 }
+
 
 
 

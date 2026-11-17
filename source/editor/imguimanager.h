@@ -164,6 +164,8 @@ class ImGuiManager
         SunComponent Sun{};
         bool HasProceduralTerrain = false;
         ProceduralTerrainComponent ProceduralTerrain{};
+        bool HasPlaneChunk = false;
+        PlaneChunkComponent PlaneChunk{};
         bool HasProceduralMotion = false;
         ProceduralMotionComponent ProceduralMotion{};
         bool HasMaterial = false;
@@ -255,6 +257,7 @@ class ImGuiManager
     static void DrawMeshShadingInspector(EntityID entity, bool embeddedInInspector = true);
     static void DrawLightInspector(EntityID entity);
     static void DrawComponentInspector(EntityID entity);
+    static bool DrawRemovableComponentHeader(EntityID entity, ComponentType type, const char* label);
     inline static vector<EntityID> m_SelectedEntities;
     inline static EntityID m_EntitySelectionAnchor = g_kINVALID_ENTITY;
     static void SyncEntitySelection();

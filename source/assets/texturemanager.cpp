@@ -1480,13 +1480,21 @@ int TextureManager::GetDefaultTextureIndex()
     return -1;
 }
 
-ComPtr<ID3D12Resource> TextureManager::GetTextureResource(int srvIndex)
+ComPtr<ID3D12Resource> TextureManager::GetTextureResource(int srvIndex, UINT* residentMip, uint64_t* contentRevision)
 {
     lock_guard<mutex> lock(g_TextureMutex);
     for (const auto& pair : m_Textures)
     {
         if (pair.second.SrvIndex == srvIndex)
         {
+            if (residentMip)
+            {
+                *residentMip = pair.second.Streaming ? pair.second.Streaming->MostDetailedResidentMip : 0;
+            }
+            if (contentRevision)
+            {
+                *contentRevision = pair.second.ContentRevision;
+            }
             return pair.second.Resource;
         }
     }
@@ -1860,6 +1868,7 @@ void TextureManager::UpdateStreaming(ID3D12GraphicsCommandList* commandList)
                 texture.Resource = move(replacement);
                 texture.Streaming.reset();
                 texture.CompressionCacheKey = 0;
+                texture.ContentRevision = 0;
                 if (TextureCompression::GetSettings().Enabled && TextureCompression::IsCompressible(metadata))
                 {
                     // 非圧縮で差し替え、BC 版はバックグラウンドで作って後から置き換える（既存の仕組み）
@@ -2021,6 +2030,7 @@ void TextureManager::UpdateStreaming(ID3D12GraphicsCommandList* commandList)
                     const CD3DX12_TEXTURE_COPY_LOCATION destination(texture.Resource.Get(), 0);
                     const CD3DX12_TEXTURE_COPY_LOCATION source(upload.Get(), footprint);
                     commandList->CopyTextureRegion(&destination, 0, 0, 0, &source, nullptr);
+                    ++texture.ContentRevision;
                     g_StreamingUploads.push_back({upload, uploadBytes, 0}); // フレーム完了後にプールへ戻す
                 }
                 else if (upload)

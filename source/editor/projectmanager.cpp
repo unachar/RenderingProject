@@ -28,7 +28,7 @@ void ProjectManager::CaptureRuntimeState()
     const auto& entities = Registry::GetEntities();
     for (EntityID entity = 0; entity < static_cast<EntityID>(entities.size()); ++entity)
     {
-        if (!entities[entity].IsAlive)
+        if (!entities[entity].IsAlive || ComponentManager::HasComponent<TerrainChunkComponent>(entity))
         {
             continue;
         }

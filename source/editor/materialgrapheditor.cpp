@@ -752,10 +752,11 @@ namespace
         }
         ImGui::SeparatorText("テクスチャベイク（エンジン反映）");
         {
-            static const int resolutions[] = {128, 256, 512, 1024, 2048};
-            static const char* resolutionNames[] = {"128", "256", "512", "1024", "2048"};
+            // 4096 はディスプレイスメント（地形）向け。16 ビットで 32MB + ミップ、ベイクにも時間がかかる
+            static const int resolutions[] = {128, 256, 512, 1024, 2048, 4096};
+            static const char* resolutionNames[] = {"128", "256", "512", "1024", "2048", "4096"};
             int current = 2;
-            for (int i = 0; i < 5; ++i)
+            for (int i = 0; i < 6; ++i)
             {
                 if (resolutions[i] == settings.BakeResolution)
                 {
@@ -767,7 +768,7 @@ namespace
             bool changed = false;
             if (ImGui::BeginCombo("解像度", resolutionNames[current]))
             {
-                for (int i = 0; i < 5; ++i)
+                for (int i = 0; i < 6; ++i)
                 {
                     if (ImGui::Selectable(resolutionNames[i], i == current))
                     {
@@ -777,7 +778,8 @@ namespace
                 }
                 ImGui::EndCombo();
             }
-            ImGui::SetItemTooltip("ピクセルごとの式（UV 演算 / Noise / Blend / Normal From Height など）を焼くテクスチャの解像度");
+            ImGui::SetItemTooltip("ピクセルごとの式（UV 演算 / Noise / Blend / Normal From Height など）を焼くテクスチャの解像度\n"
+                                  "ディスプレイスメント（地形）の細かさはこの解像度で決まります（4096 推奨）");
             TrackSettingsEdit(document, before, changed);
         }
         {
@@ -1800,7 +1802,7 @@ namespace
                         MaterialGraphBake::NodeRequest request;
                         request.Graph = document.Graph;
                         request.Node = node.Id;
-                        request.Resolution = std::clamp(document.Graph.Settings.BakeResolution, 128, 2048);
+                        request.Resolution = std::clamp(document.Graph.Settings.BakeResolution, 128, 4096);
                         request.Time = document.Graph.Settings.BakeTime;
                         request.Sampler = static_cast<int>(node.Value[1]) == static_cast<int>(MaterialSamplerType::Color)
                                               ? MaterialSamplerType::Color
@@ -4015,7 +4017,7 @@ namespace
         request.Graph = document.Graph;
         request.Mask = document.PendingBakeMask;
         request.Alpha = document.PendingAlpha;
-        request.Resolution = std::clamp(settings.BakeResolution, 64, 2048);
+        request.Resolution = std::clamp(settings.BakeResolution, 64, 4096);
         request.Time = settings.BakeTime;
         request.Signature = signature;
         request.Stem = materialPath.stem().string();
@@ -4090,7 +4092,7 @@ namespace
     uint64_t DisplacementBakeSignature(const GraphDocument& document, uint64_t contentSignature)
     {
         return MixHash(contentSignature, 0xD15B1ACE0000ull + static_cast<uint64_t>(
-                                                           std::clamp(document.Graph.Settings.BakeResolution, 64, 2048)));
+                                                           std::clamp(document.Graph.Settings.BakeResolution, 64, 4096)));
     }
 
     // 焼き上がった高さマップをテクスチャアセットとして登録する。登録できたら true（マテリアルへ反映し直す）
@@ -4192,7 +4194,7 @@ namespace
         }
         node->Texture = 0;
         request.Node = bakeNode;
-        request.Resolution = std::clamp(settings.BakeResolution, 64, 2048);
+        request.Resolution = std::clamp(settings.BakeResolution, 64, 4096);
         request.Time = settings.BakeTime;
         request.Sampler = MaterialSamplerType::Linear;
         request.HeightEncoding = true; // 16 ビット（8 ビットだと起伏が段々になる）
@@ -4769,5 +4771,6 @@ void MaterialGraphEditor::Shutdown()
     focusedMaterial = 0;
     nextRecoverySave = 0;
 }
+
 
 

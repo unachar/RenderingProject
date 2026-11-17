@@ -100,6 +100,11 @@ ImGuiManager::EntitySnapshot ImGuiManager::CaptureEntity(EntityID entity)
         snapshot.HasProceduralTerrain = true;
         snapshot.ProceduralTerrain = ComponentManager::GetComponentUnchecked<ProceduralTerrainComponent>(entity);
     }
+    if (ComponentManager::HasComponent<PlaneChunkComponent>(entity))
+    {
+        snapshot.HasPlaneChunk = true;
+        snapshot.PlaneChunk = ComponentManager::GetComponentUnchecked<PlaneChunkComponent>(entity);
+    }
     if (ComponentManager::HasComponent<NiagaraComponent>(entity))
     {
         snapshot.HasNiagara = true;
@@ -261,6 +266,14 @@ void ImGuiManager::ApplySnapshot(const EntitySnapshot& snapshot)
     if (snapshot.HasProceduralTerrain)
     {
         RestoreSnapshotComponent(snapshot.Entity, snapshot.ProceduralTerrain);
+    }
+    if (snapshot.HasPlaneChunk)
+    {
+        RestoreSnapshotComponent(snapshot.Entity, snapshot.PlaneChunk);
+    }
+    else if (ComponentManager::HasComponent<PlaneChunkComponent>(snapshot.Entity))
+    {
+        ComponentManager::RemoveComponent(snapshot.Entity, ComponentTypeTraits<PlaneChunkComponent>::value());
     }
     if (snapshot.HasNiagara)
     {

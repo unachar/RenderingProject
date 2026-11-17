@@ -97,7 +97,7 @@ class AssetBrowserListing
         result.Directory = directory;
         try
         {
-            std::unordered_map<std::string, std::filesystem::file_time_type> metadataTimes;
+            std::unordered_map<std::filesystem::path, std::filesystem::file_time_type> metadataTimes;
             std::filesystem::directory_iterator iterator(directory, result.Error);
             if (result.Error)
             {
@@ -115,8 +115,10 @@ class AssetBrowserListing
                 const auto& entry = *iterator;
                 std::error_code statusError;
                 const bool isDirectory = entry.is_directory(statusError);
-                const auto name = entry.path().filename().generic_string();
-                auto extension = entry.path().extension().generic_string();
+                const auto utf8Name = entry.path().filename().generic_u8string();
+                const std::string name(utf8Name.begin(), utf8Name.end());
+                const auto utf8Extension = entry.path().extension().generic_u8string();
+                std::string extension(utf8Extension.begin(), utf8Extension.end());
                 std::transform(extension.begin(), extension.end(), extension.begin(), [](unsigned char letter) {
                     return static_cast<char>(std::tolower(letter));
                 });
@@ -124,7 +126,7 @@ class AssetBrowserListing
                 {
                     const auto source = entry.path().parent_path() / entry.path().stem();
                     std::error_code timeError;
-                    metadataTimes[source.generic_string()] = entry.last_write_time(timeError);
+                    metadataTimes[source] = entry.last_write_time(timeError);
                 }
                 bool hidden =
                     extension == ".meta" || extension == ".tmp" || extension == ".mtl" || extension == ".vgderived";
@@ -139,13 +141,14 @@ class AssetBrowserListing
                 }
                 if (!hidden && !statusError)
                 {
-                    result.Items.push_back({entry.path(), name, entry.path().generic_string(), isDirectory});
+                    const auto utf8Key = entry.path().generic_u8string();
+                    result.Items.push_back({entry.path(), name, std::string(utf8Key.begin(), utf8Key.end()), isDirectory});
                 }
                 iterator.increment(result.Error);
             }
             for (auto& item : result.Items)
             {
-                const auto metadata = metadataTimes.find(item.Key);
+                const auto metadata = metadataTimes.find(item.path());
                 if (metadata != metadataTimes.end())
                 {
                     item.MetadataTime = metadata->second;

@@ -425,7 +425,8 @@ vector<RaytracingGeometry> GatherRaytracingGeometry()
             entry.Vertices = deformation.CurrentResource;
             entry.VertexView = deformation.CurrentView;
             entry.VertexState = D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER;
-            entry.Deforming = true;
+            entry.SharedGeometryGeneration = deformation.SharedGeneration;
+            entry.Deforming = entry.SharedGeometryGeneration == 0;
         }
         geometry.push_back(move(entry));
     }

@@ -1614,6 +1614,10 @@ bool ImGuiManager::IsEditableEntity(EntityID entity)
     {
         return false;
     }
+    if (ComponentManager::HasComponent<TerrainChunkComponent>(entity))
+    {
+        return false;
+    }
 
     if (ComponentManager::HasComponent<CameraComponent>(entity))
     {
@@ -1802,6 +1806,7 @@ namespace
         }
         VisitLiveComponent<SunComponent>(archive, "sun", entity);
         VisitLiveComponent<ProceduralTerrainComponent>(archive, "terrain", entity);
+        VisitLiveComponent<PlaneChunkComponent>(archive, "planeChunks", entity);
         VisitLiveComponent<ProceduralMotionComponent>(archive, "motion", entity);
         VisitLiveComponent<NiagaraComponent>(archive, "niagara", entity);
         VisitLiveComponent<MaterialComponent>(archive, "material", entity);
@@ -1918,7 +1923,7 @@ vector<EntityID> ImGuiManager::CollectSceneEntities()
     vector<EntityID> entities;
     for (EntityID entity : World::GetView<TransformComponent>()) // EntityID昇順
     {
-        if (entity != editorCamera)
+        if (entity != editorCamera && !ComponentManager::HasComponent<TerrainChunkComponent>(entity))
         {
             entities.push_back(entity);
         }
@@ -2278,6 +2283,7 @@ void ImGuiManager::DestroySceneEntities()
     g_TrackingHash.Active = false; // 途中の変更判定は捨てる（エンティティが入れ替わるため）
     g_RecordCache.clear();         // 別のシーンの書き出し結果は使わない（ハッシュで弾かれるが、メモリを解放する）
     GraphicsDevice::WaitForGpuIdle();
+    ProceduralScene::ShutdownTerrainChunks();
     if (ProjectManager::IsPlaying())
     {
         ProjectManager::Stop();
@@ -2316,6 +2322,7 @@ void ImGuiManager::RestoreLoadedEntity(EntityID entity, Json::Value& record,
     SceneFile::Component(archive, "light", snapshot.HasLight, snapshot.Light);
     SceneFile::Component(archive, "sun", snapshot.HasSun, snapshot.Sun);
     SceneFile::Component(archive, "terrain", snapshot.HasProceduralTerrain, snapshot.ProceduralTerrain);
+    SceneFile::Component(archive, "planeChunks", snapshot.HasPlaneChunk, snapshot.PlaneChunk);
     SceneFile::Component(archive, "motion", snapshot.HasProceduralMotion, snapshot.ProceduralMotion);
     SceneFile::Component(archive, "niagara", snapshot.HasNiagara, snapshot.Niagara);
     SceneFile::Component(archive, "material", snapshot.HasMaterial, snapshot.Material);

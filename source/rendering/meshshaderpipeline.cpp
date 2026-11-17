@@ -5,9 +5,16 @@
 #include "renderersettings.h"
 #include "occlusionculling.h"
 #include "rendertargets.h"
+#include "visibilitybuffer.h"
+#include "cpuculling.h"
 #include "meshdispatch.h"
 #include "graphicslog.h"
 #include "persistentpsocache.h"
+#include "frameconstants.h"
+#include "gpuobjectculling.h"
+#include "materialbindings.h"
+#include "scenepasses.h"
+#include "texturemanager.h"
 
 static ComPtr<ID3D12Device> g_Device;
 static ComPtr<ID3D12RootSignature> g_RootSignature;
@@ -16,6 +23,45 @@ static ComPtr<ID3D12PipelineState> g_GeometryPipelineState;
 static MeshShaderPipeline::Statistics g_Statistics;
 static UINT g_PageLimit = MeshDispatch::GroupsPerPage;
 static bool g_FeatureSupported = false;
+
+namespace
+{
+    constexpr UINT kPlaneCandidateLimit = 256;
+    constexpr UINT kPlaneBatchLimit = kPlaneCandidateLimit / 2;
+    constexpr UINT kPlaneCommandStride =
+        sizeof(D3D12_GPU_VIRTUAL_ADDRESS) + sizeof(UINT) + sizeof(D3D12_DISPATCH_MESH_ARGUMENTS);
+    constexpr UINT kPlaneCountOffset = kPlaneCandidateLimit * kPlaneCommandStride;
+
+    struct PlaneCandidate
+    {
+        D3D12_GPU_VIRTUAL_ADDRESS ObjectConstants;
+        UINT Entity;
+        UINT MeshletBase = 0;
+    };
+
+    struct PlaneBatchRange
+    {
+        UINT First;
+        UINT Count;
+        UINT Meshlets;
+        UINT Padding = 0;
+    };
+
+    struct PlaneBatchBuffers
+    {
+        ComPtr<ID3D12Resource> Upload;
+        ComPtr<ID3D12Resource> Commands;
+    };
+
+    static_assert(sizeof(PlaneCandidate) == 16 && sizeof(PlaneBatchRange) == 16 && kPlaneCommandStride == 24);
+    constexpr UINT kPlaneRangeOffset = kPlaneCandidateLimit * sizeof(PlaneCandidate);
+    // One allocation per swap-chain slot and occlusion phase. Both phases can be in flight together.
+    std::array<std::array<PlaneBatchBuffers, 2>, RendererState::g_kFRAME_COUNT> g_PlaneBuffers;
+    UINT g_PlaneBufferIndex = 0;
+    ComPtr<ID3D12RootSignature> g_PlaneDrawRoot, g_PlaneCullRoot;
+    ComPtr<ID3D12PipelineState> g_PlaneDrawPso, g_PlaneCullPso;
+    ComPtr<ID3D12CommandSignature> g_PlaneCommandSignature;
+}
 
 template <D3D12_PIPELINE_STATE_SUBOBJECT_TYPE Type, typename T> struct alignas(void*) StreamSubobject
 {
@@ -75,7 +121,71 @@ uint32_t FloatBits(float value)
     return bits;
 }
 
-bool MeshShaderPipeline::Initialize(ID3D12Device* device, ID3D12RootSignature* rootSignature)
+static bool InitializePlaneBatches(ID3D12Device2* device, const D3D12_ROOT_SIGNATURE_DESC& modelLayout,
+                                   MeshPipelineStream stream)
+{
+    // ExecuteIndirect can write a root CBV. Changing the unused instancing SRV to a table
+    // recovers the extra DWORD so this variant fits the model root signature budget.
+    std::vector<D3D12_ROOT_PARAMETER> parameters(modelLayout.pParameters,
+                                                modelLayout.pParameters + modelLayout.NumParameters);
+    parameters[0] = CD3DX12_ROOT_PARAMETER{};
+    CD3DX12_ROOT_PARAMETER::InitAsConstantBufferView(parameters[0], 0);
+    const CD3DX12_DESCRIPTOR_RANGE instanceRange(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 2);
+    CD3DX12_ROOT_PARAMETER::InitAsDescriptorTable(parameters[9], 1, &instanceRange);
+    auto drawLayout = modelLayout;
+    drawLayout.pParameters = parameters.data();
+    const auto createRoot = [&](const D3D12_ROOT_SIGNATURE_DESC& layout, ComPtr<ID3D12RootSignature>& root) {
+        ComPtr<ID3DBlob> bytes, errors;
+        return SUCCEEDED(D3D12SerializeRootSignature(&layout, D3D_ROOT_SIGNATURE_VERSION_1, &bytes, &errors)) &&
+               SUCCEEDED(device->CreateRootSignature(0, bytes->GetBufferPointer(), bytes->GetBufferSize(),
+                                                     IID_PPV_ARGS(&root)));
+    };
+    if (!createRoot(drawLayout, g_PlaneDrawRoot))
+    {
+        return false;
+    }
+    stream.RootSignature = g_PlaneDrawRoot.Get();
+    stream.CachedPso = D3D12_CACHED_PIPELINE_STATE{};
+    const D3D12_PIPELINE_STATE_STREAM_DESC drawPipeline{sizeof(stream), &stream};
+    if (FAILED(device->CreatePipelineState(&drawPipeline, IID_PPV_ARGS(&g_PlaneDrawPso))))
+    {
+        return false;
+    }
+
+    D3D12_INDIRECT_ARGUMENT_DESC arguments[3]{};
+    arguments[0].Type = D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT_BUFFER_VIEW;
+    arguments[0].ConstantBufferView.RootParameterIndex = 0;
+    arguments[1].Type = D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT;
+    arguments[1].Constant.RootParameterIndex = 13;
+    arguments[1].Constant.DestOffsetIn32BitValues = 15;
+    arguments[1].Constant.Num32BitValuesToSet = 1;
+    arguments[2].Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH;
+    const D3D12_COMMAND_SIGNATURE_DESC signature{kPlaneCommandStride, _countof(arguments), arguments, 0};
+    if (FAILED(device->CreateCommandSignature(&signature, g_PlaneDrawRoot.Get(), IID_PPV_ARGS(&g_PlaneCommandSignature))))
+    {
+        return false;
+    }
+    CD3DX12_ROOT_PARAMETER cullParameters[5];
+    cullParameters[0].InitAsShaderResourceView(0);
+    cullParameters[1].InitAsShaderResourceView(1);
+    cullParameters[2].InitAsShaderResourceView(2);
+    cullParameters[3].InitAsUnorderedAccessView(0);
+    cullParameters[4].InitAsConstants(2, 0);
+    const CD3DX12_ROOT_SIGNATURE_DESC cullLayout(_countof(cullParameters), cullParameters);
+    ComPtr<ID3DBlob> compute;
+    if (!createRoot(cullLayout, g_PlaneCullRoot) ||
+        !CompileShader(L"shader/hlsl/PlaneChunkDispatchCS.hlsl", "main", "cs_6_0", compute))
+    {
+        return false;
+    }
+    D3D12_COMPUTE_PIPELINE_STATE_DESC cullPipeline{};
+    cullPipeline.pRootSignature = g_PlaneCullRoot.Get();
+    cullPipeline.CS = CD3DX12_SHADER_BYTECODE(compute.Get());
+    return SUCCEEDED(device->CreateComputePipelineState(&cullPipeline, IID_PPV_ARGS(&g_PlaneCullPso)));
+}
+
+bool MeshShaderPipeline::Initialize(ID3D12Device* device, ID3D12RootSignature* rootSignature,
+                                    const D3D12_ROOT_SIGNATURE_DESC& modelLayout)
 {
     Shutdown();
     if (!device || !rootSignature)
@@ -158,11 +268,19 @@ bool MeshShaderPipeline::Initialize(ID3D12Device* device, ID3D12RootSignature* r
         return false;
     }
     WriteGraphicsLog("Mesh shaders: visibility and MRT pipelines ready\n");
+    WriteGraphicsLog("Plane chunk indirect batches: %s\n",
+                     InitializePlaneBatches(device2.Get(), modelLayout, stream) ? "ready" : "direct draw fallback");
     return true;
 }
 
 void MeshShaderPipeline::Shutdown()
 {
+    g_PlaneBuffers = {};
+    g_PlaneCommandSignature.Reset();
+    g_PlaneCullPso.Reset();
+    g_PlaneDrawPso.Reset();
+    g_PlaneCullRoot.Reset();
+    g_PlaneDrawRoot.Reset();
     g_PipelineState.Reset();
     g_GeometryPipelineState.Reset();
     g_RootSignature.Reset();
@@ -183,11 +301,158 @@ bool MeshShaderPipeline::IsAvailable()
 void MeshShaderPipeline::BeginFrame()
 {
     g_Statistics = {};
+    g_PlaneBufferIndex = 0;
 }
 
 const MeshShaderPipeline::Statistics& MeshShaderPipeline::GetStatistics()
 {
     return g_Statistics;
+}
+
+static bool BindMeshGeometry(ID3D12GraphicsCommandList* commandList, const MeshShaderPipeline::Geometry& geometry,
+                             const XMFLOAT3& localCenter, const XMFLOAT3& localExtents)
+{
+    commandList->SetGraphicsRootShaderResourceView(11, geometry.VertexView.BufferLocation);
+    const bool cachedBounds = !geometry.Indices && geometry.MeshletBounds != 0;
+    const auto indexOrBounds = geometry.Indices ? geometry.IndexView.BufferLocation :
+        (cachedBounds ? geometry.MeshletBounds : geometry.VertexView.BufferLocation);
+    commandList->SetGraphicsRootShaderResourceView(12, indexOrBounds);
+    const UINT constants[16] = {geometry.ElementCount,
+                               geometry.Indices ? static_cast<UINT>(geometry.IndexView.Format == DXGI_FORMAT_R16_UINT)
+                                                : (cachedBounds ? (geometry.Pooled ? 4u : 3u) : 2u),
+                               OcclusionCulling::GetPhase(),
+                               static_cast<UINT>(OcclusionCulling::HasPrevious()),
+                               static_cast<UINT>(OcclusionCulling::HasCurrent()),
+                               OcclusionCulling::GetWidth(), OcclusionCulling::GetHeight(), OcclusionCulling::GetMipCount(),
+                               FloatBits(localCenter.x), FloatBits(localCenter.y), FloatBits(localCenter.z),
+                               static_cast<UINT>(RenderCulling::GetSettings().ObjectFrustumCulling),
+                               FloatBits(localExtents.x), FloatBits(localExtents.y), FloatBits(localExtents.z), 0u};
+    commandList->SetGraphicsRoot32BitConstants(13, _countof(constants), constants, 0);
+    commandList->SetGraphicsRootDescriptorTable(14, OcclusionCulling::GetPreviousSrv());
+    commandList->SetGraphicsRootDescriptorTable(15, OcclusionCulling::GetCurrentSrv());
+    return cachedBounds;
+}
+
+bool MeshShaderPipeline::CanBatchPlanes()
+{
+    return IsSupported() && g_PlaneCullPso && g_PlaneDrawPso && g_PlaneCommandSignature &&
+           !(RendererSettings::GetComputeGBufferEnabled() && VisibilityBuffer::IsAvailable());
+}
+
+bool MeshShaderPipeline::DrawPlaneBatches(ID3D12GraphicsCommandList* commandList, int cullView,
+                                         std::span<const PlaneBatch> batches)
+{
+    if (!commandList || !CanBatchPlanes() || batches.empty() || batches.size() > kPlaneBatchLimit ||
+        g_PlaneBufferIndex >= g_PlaneBuffers.front().size())
+    {
+        return false;
+    }
+    std::vector<PlaneCandidate> candidates;
+    std::vector<PlaneBatchRange> ranges;
+    for (const auto& batch : batches)
+    {
+        const UINT meshlets = MeshDispatch::MeshletCount(batch.Mesh.ElementCount);
+        if (!meshlets || meshlets > g_PageLimit || batch.Entities.size() < 2 ||
+            candidates.size() + batch.Entities.size() > kPlaneCandidateLimit)
+        {
+            return false;
+        }
+        ranges.push_back({static_cast<UINT>(candidates.size()), static_cast<UINT>(batch.Entities.size()), meshlets});
+        if (batch.Mesh.Pooled && batch.MeshletBases.size() != batch.Entities.size())
+        {
+            return false;
+        }
+        for (size_t i = 0; i < batch.Entities.size(); ++i)
+        {
+            const UINT entity = batch.Entities[i];
+            candidates.push_back({FrameConstants::GetConstantBufferAddress(entity), entity,
+                                  batch.Mesh.Pooled ? batch.MeshletBases[i] : 0u});
+        }
+    }
+
+    auto& buffers = g_PlaneBuffers[GraphicsDevice::GetFrameIndex()][g_PlaneBufferIndex];
+    if (!buffers.Upload)
+    {
+        const auto uploadHeap = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_UPLOAD);
+        const auto upload = CD3DX12_RESOURCE_DESC::Buffer(kPlaneRangeOffset + kPlaneBatchLimit * sizeof(PlaneBatchRange));
+        if (FAILED(g_Device->CreateCommittedResource(&uploadHeap, D3D12_HEAP_FLAG_NONE, &upload,
+                                                      D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                                      IID_PPV_ARGS(&buffers.Upload))))
+        {
+            return false;
+        }
+    }
+    if (!buffers.Commands)
+    {
+        const auto defaultHeap = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_DEFAULT);
+        const auto commands = CD3DX12_RESOURCE_DESC::Buffer(kPlaneCountOffset + kPlaneBatchLimit * sizeof(UINT),
+                                                            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        if (FAILED(g_Device->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &commands,
+                                                      D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, nullptr,
+                                                      IID_PPV_ARGS(&buffers.Commands))))
+        {
+            return false;
+        }
+    }
+    UINT predicateCount = 0;
+    const auto predicates = GpuObjectCulling::ReadPredicateView(commandList, cullView, predicateCount);
+    if (!predicates)
+    {
+        return false;
+    }
+    void* mapped = nullptr;
+    const D3D12_RANGE noRead{0, 0};
+    if (FAILED(buffers.Upload->Map(0, &noRead, &mapped)))
+    {
+        return false;
+    }
+    memcpy(mapped, candidates.data(), candidates.size() * sizeof(PlaneCandidate));
+    memcpy(static_cast<UINT8*>(mapped) + kPlaneRangeOffset, ranges.data(), ranges.size() * sizeof(PlaneBatchRange));
+    buffers.Upload->Unmap(0, nullptr);
+    ++g_PlaneBufferIndex;
+
+    D3D12_RESOURCE_BARRIER barrier = CD3DX12_RESOURCE_BARRIER::Transition(buffers.Commands.Get(),
+        D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    commandList->ResourceBarrier(1, &barrier);
+    commandList->SetComputeRootSignature(g_PlaneCullRoot.Get());
+    commandList->SetPipelineState(g_PlaneCullPso.Get());
+    const auto uploadAddress = buffers.Upload->GetGPUVirtualAddress();
+    commandList->SetComputeRootShaderResourceView(0, uploadAddress);
+    commandList->SetComputeRootShaderResourceView(1, uploadAddress + kPlaneRangeOffset);
+    commandList->SetComputeRootShaderResourceView(2, predicates);
+    commandList->SetComputeRootUnorderedAccessView(3, buffers.Commands->GetGPUVirtualAddress());
+    const UINT layout[]{kPlaneCountOffset, predicateCount};
+    commandList->SetComputeRoot32BitConstants(4, _countof(layout), layout, 0);
+    commandList->Dispatch(static_cast<UINT>(ranges.size()), 1, 1);
+    std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+    commandList->ResourceBarrier(1, &barrier);
+
+    ScenePasses::BeginModelPass(g_PlaneDrawRoot.Get());
+    commandList->SetPipelineState(g_PlaneDrawPso.Get());
+    const auto heap = FrameConstants::GetCbvHeap()->GetGPUDescriptorHandleForHeapStart();
+    const UINT increment = FrameConstants::GetCbvIncrementSize();
+    for (size_t index = 0; index < batches.size(); ++index)
+    {
+        const auto& batch = batches[index];
+        const auto& range = ranges[index];
+        MaterialBindings::SetMaterial(batch.Entities.front(), *batch.Material);
+        TextureManager::TouchTexture(batch.TextureIndex);
+        TextureManager::TouchTexture(batch.NormalIndex);
+        commandList->SetGraphicsRootDescriptorTable(1, CD3DX12_GPU_DESCRIPTOR_HANDLE(heap, batch.TextureIndex, increment));
+        commandList->SetGraphicsRootDescriptorTable(6, CD3DX12_GPU_DESCRIPTOR_HANDLE(heap, batch.NormalIndex, increment));
+        BindMeshGeometry(commandList, batch.Mesh, {}, {});
+        D3D12_RESOURCE_BARRIER vertices = CD3DX12_RESOURCE_BARRIER::Transition(batch.Mesh.Vertices, batch.Mesh.VertexState,
+                                                              D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        commandList->ResourceBarrier(1, &vertices);
+        commandList->ExecuteIndirect(g_PlaneCommandSignature.Get(), range.Count, buffers.Commands.Get(),
+            UINT64(range.First) * kPlaneCommandStride, buffers.Commands.Get(), kPlaneCountOffset + index * sizeof(UINT));
+        std::swap(vertices.Transition.StateBefore, vertices.Transition.StateAfter);
+        commandList->ResourceBarrier(1, &vertices);
+        ++g_Statistics.PlaneBatches;
+        g_Statistics.BatchedPlaneChunks += range.Count;
+    }
+    ScenePasses::BeginModelPass();
+    return true;
 }
 
 bool MeshShaderPipeline::Draw(ID3D12GraphicsCommandList* commandList, const StaticMeshData& mesh,
@@ -238,31 +503,9 @@ bool MeshShaderPipeline::Draw(ID3D12GraphicsCommandList* commandList, const Geom
     {
         commandList->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
     }
-    commandList->SetPipelineState(RendererSettings::GetComputeGBufferEnabled() ? g_PipelineState.Get()
-                                                                               : g_GeometryPipelineState.Get());
-    commandList->SetGraphicsRootShaderResourceView(11, geometry.VertexView.BufferLocation);
-    commandList->SetGraphicsRootShaderResourceView(12, geometry.Indices ? geometry.IndexView.BufferLocation
-                                                                        : geometry.VertexView.BufferLocation);
-    uint32_t constants[16] = {geometry.ElementCount,
-                              geometry.Indices ? static_cast<UINT>(geometry.IndexView.Format == DXGI_FORMAT_R16_UINT)
-                                               : 2u,
-                              OcclusionCulling::GetPhase(),
-                              static_cast<UINT>(OcclusionCulling::HasPrevious()),
-                              static_cast<UINT>(OcclusionCulling::HasCurrent()),
-                              OcclusionCulling::GetWidth(),
-                              OcclusionCulling::GetHeight(),
-                              OcclusionCulling::GetMipCount(),
-                              FloatBits(localCenter.x),
-                              FloatBits(localCenter.y),
-                              FloatBits(localCenter.z),
-                              FloatBits(1.0f),
-                              FloatBits(localExtents.x),
-                              FloatBits(localExtents.y),
-                              FloatBits(localExtents.z),
-                              0u};
-    commandList->SetGraphicsRoot32BitConstants(13, 16, constants, 0);
-    commandList->SetGraphicsRootDescriptorTable(14, OcclusionCulling::GetPreviousSrv());
-    commandList->SetGraphicsRootDescriptorTable(15, OcclusionCulling::GetCurrentSrv());
+    const bool visibilityPass = RendererSettings::GetComputeGBufferEnabled() && VisibilityBuffer::IsAvailable();
+    commandList->SetPipelineState(visibilityPass ? g_PipelineState.Get() : g_GeometryPipelineState.Get());
+    const bool cachedBounds = BindMeshGeometry(commandList, geometry, localCenter, localExtents);
     const UINT meshletCount = MeshDispatch::MeshletCount(geometry.ElementCount);
     for (UINT first = 0; first < meshletCount;)
     {
@@ -275,6 +518,10 @@ bool MeshShaderPipeline::Draw(ID3D12GraphicsCommandList* commandList, const Geom
     }
     ++g_Statistics.Draws;
     g_Statistics.Meshlets += meshletCount;
+    if (cachedBounds)
+    {
+        g_Statistics.CachedBoundsMeshlets += meshletCount;
+    }
     for (auto& barrier : barriers)
     {
         swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
@@ -285,3 +532,4 @@ bool MeshShaderPipeline::Draw(ID3D12GraphicsCommandList* commandList, const Geom
     }
     return true;
 }
+

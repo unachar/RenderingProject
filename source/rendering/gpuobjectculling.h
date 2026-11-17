@@ -24,6 +24,7 @@
 #include "staticmodel.h"
 #include "animationmodel.h"
 #include "vertexdeformation.h"
+#include "proceduralscene.h"
 #include "world.h"
 #include "shaderpipelines.h"
 #include "shaderdescription.h"
@@ -110,6 +111,19 @@ class GpuObjectCulling final
         s.PredicationActive = false;
     }
 
+    static D3D12_GPU_VIRTUAL_ADDRESS ReadPredicateView(ID3D12GraphicsCommandList* commandList, int view, UINT& count)
+    {
+        auto& s = S();
+        if (view < 0 || !commandList || !s.Predicates || static_cast<uint32_t>(view) >= s.Views.size() ||
+            s.ViewFrame != CurrentFrame())
+        {
+            return 0;
+        }
+        TransitionPredicates(commandList, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        count = s.ObjectCount;
+        return s.Predicates->GetGPUVirtualAddress() + UINT64(s.Views[view].Offset) * sizeof(uint64_t);
+    }
+
     // CPU 側で可視性が必要な処理（アニメーションの更新間引き）用。GPU の結果を読み戻した値で、
     // 数フレーム遅れる。結果が無い・範囲外は可視扱い。
     static bool WasVisibleOnGpu(EntityID entity)
@@ -154,7 +168,7 @@ class GpuObjectCulling final
     {
         XMFLOAT4X4 World{};
         XMFLOAT4 LocalCenter{}; // w: asfloat(フラグ)
-        XMFLOAT4 LocalExtents{};
+        XMFLOAT4 LocalExtents{}; // w: per-object camera draw distance (0 uses the global setting)
         XMFLOAT4 ShadowSphere{};
     };
 
@@ -459,6 +473,10 @@ class GpuObjectCulling final
             flags |= 1u;
             record.LocalCenter = {center.x, center.y, center.z, 0.0f};
             record.LocalExtents = {extents.x, extents.y, extents.z, 0.0f};
+            if (const auto* chunks = ProceduralScene::GetActivePlaneChunks(entity))
+            {
+                record.LocalExtents.w = chunks->CullDistance;
+            }
         }
         XMFLOAT4 sphere{};
         if (LightingResources::GetShadowCasterSphere(entity, sphere))

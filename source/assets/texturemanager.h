@@ -22,6 +22,7 @@ class TextureManager
         shared_ptr<TextureStreamingState> Streaming{};
         int64_t SourceTime = 0;
         uint64_t CompressionCacheKey = 0;
+        uint64_t ContentRevision = 0; // Nonzero when pixels can change without replacing the resource.
     };
 
     static unordered_map<string, TextureData> m_Textures;
@@ -55,7 +56,8 @@ class TextureManager
     static uint64_t WriteIesProfileViews(D3D12_CPU_DESCRIPTOR_HANDLE destination, uint64_t previousRevision);
     static int LoadTextureFromMemory(const char* name, const uint8_t* pData, size_t dataSize);
     static int GetDefaultTextureIndex();
-    static ComPtr<ID3D12Resource> GetTextureResource(int srvIndex);
+    static ComPtr<ID3D12Resource> GetTextureResource(int srvIndex, UINT* residentMip = nullptr,
+                                                    uint64_t* contentRevision = nullptr);
     static UINT GetTextureResidentMip(int srvIndex);
     static int GetErrorTextureIndex();
     static bool GetTextureSize(int srvIndex, UINT& outWidth, UINT& outHeight);
