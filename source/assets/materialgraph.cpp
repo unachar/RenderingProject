@@ -76,7 +76,8 @@ namespace
           {"POM", Type::Vector2},
            {"Displacement Mapping", Type::Numeric},
            {"Displacement Scale", Type::Scalar, {0.1f}},
-           {"Displacement Scroll", Type::Vector2}}},
+           {"Displacement Scroll", Type::Vector2},
+           {"Cave Void", Type::Scalar}}},
         {Kind::Group, "Comment Group", Type::Numeric, {}},
         {Kind::Constant2Vector, "Constant2Vector", Type::Vector2, {{"R", Type::Scalar}, {"G", Type::Scalar}}},
         {Kind::Constant3Vector,
@@ -453,7 +454,45 @@ namespace
          {{"Scale", Type::Scalar, {0.1f}}, {"Scroll U", Type::Scalar}, {"Scroll V", Type::Scalar}}},
         {Kind::ParticleAttribute, "Particle Attribute", Type::Vector4, {}},
         {Kind::CustomHLSL, "CustomHLSL", Type::Scalar, {}},
-        {Kind::TextureObject, "Texture Object", Type::TextureObject, {}}};
+        {Kind::TextureObject, "Texture Object", Type::TextureObject, {}},
+        {Kind::TerrainErosion, "Terrain Erosion", Type::Scalar,
+         {{"UV", Type::Vector2}, {"Height", Type::Scalar, {0.5f}}, {"Channel Scale", Type::Scalar, {8}},
+          {"Depth", Type::Scalar, {0.15f}}}},
+        {Kind::TerrainCliff, "Terrain Cliff", Type::Scalar,
+         {{"Height", Type::Scalar, {0.5f}}, {"Steps", Type::Scalar, {4}},
+          {"Edge Width", Type::Scalar, {0.15f}}, {"Strength", Type::Scalar, {1}}}},
+        {Kind::TerrainTemperature, "Terrain Temperature", Type::Scalar,
+         {{"UV", Type::Vector2}, {"Height", Type::Scalar}, {"Scale", Type::Scalar, {3}},
+          {"Cooling", Type::Scalar, {0.25f}}}},
+        {Kind::TerrainMoisture, "Terrain Moisture", Type::Scalar,
+         {{"UV", Type::Vector2}, {"Scale", Type::Scalar, {4}}, {"Bias", Type::Scalar}}},
+        {Kind::TerrainBiome, "Terrain Biome Weights", Type::Vector4,
+         {{"Temperature", Type::Scalar, {0.6f}}, {"Moisture", Type::Scalar, {0.5f}},
+          {"Height", Type::Scalar, {0.5f}}, {"Transition", Type::Scalar, {0.12f}}}},
+        {Kind::TerrainBiomeColor, "Terrain Biome Color", Type::Vector3,
+         {{"Biome Weights", Type::Vector4, {0, 1, 0, 0}}, {"Desert", Type::Vector3, {0.61f, 0.38f, 0.16f}},
+          {"Grassland", Type::Vector3, {0.16f, 0.32f, 0.075f}}, {"Snow", Type::Vector3, {0.82f, 0.89f, 0.96f}},
+          {"Mountain", Type::Vector3, {0.28f, 0.25f, 0.23f}}}},
+        {Kind::CaveTunnel, "Cave Tunnel", Type::Scalar,
+         {{"Position", Type::Vector3}, {"Start", Type::Vector3, {-5.5f, 0.85f, -1.0f}},
+          {"End", Type::Vector3, {0, 0.85f, 0}}, {"Radius", Type::Scalar, {0.65f}}}},
+        {Kind::CaveChamber, "Cave Chamber", Type::Scalar,
+         {{"Position", Type::Vector3}, {"Center", Type::Vector3, {0, 0.85f, 0}},
+          {"Radii", Type::Vector3, {1.65f, 0.95f, 1.3f}}}},
+        {Kind::CaveRockDetail, "Cave Rock Detail", Type::Scalar,
+         {{"Position", Type::Vector3}, {"Void", Type::Scalar, {1000}}, {"Scale", Type::Scalar, {3}},
+          {"Strength", Type::Scalar, {0.18f}}, {"Seed", Type::Scalar, {1337}}}},
+        {Kind::CaveUnion, "Cave Union", Type::Scalar,
+         {{"A", Type::Scalar, {1000}}, {"B", Type::Scalar, {1000}}, {"Blend Radius", Type::Scalar, {0.35f}}}},
+        {Kind::ProceduralUVWarp, "Procedural UV Warp", Type::Vector2,
+         {{"UV", Type::Vector2}, {"Scale", Type::Scalar, {4}}, {"Strength", Type::Scalar, {0.12f}},
+          {"Seed", Type::Scalar, {1337}}}},
+        {Kind::ProceduralCellEdges, "Procedural Cell Edges", Type::Scalar,
+         {{"UV", Type::Vector2}, {"Scale", Type::Scalar, {8}}, {"Width", Type::Scalar, {0.09f}},
+          {"Jitter", Type::Scalar, {0.85f}}}},
+        {Kind::ProceduralRockStrata, "Procedural Rock Strata", Type::Scalar,
+         {{"Position", Type::Vector3}, {"Layers per Unit", Type::Scalar, {4}}, {"Width", Type::Scalar, {0.26f}},
+          {"Undulation", Type::Scalar, {0.45f}}}}};
 
     int Dimensions(Type type)
     {
@@ -1387,7 +1426,8 @@ bool MaterialGraph::IsPinValueEditable(MaterialNodeKind kind, size_t input)
     {
         return false;
     }
-    if (kind == Kind::Output && input == static_cast<size_t>(MaterialOutputPin::Displacement))
+    if (kind == Kind::Output && (input == static_cast<size_t>(MaterialOutputPin::Displacement) ||
+                                 input == static_cast<size_t>(MaterialOutputPin::CaveVoid)))
     {
         return false;
     }
@@ -1437,6 +1477,10 @@ bool MaterialGraph::HasConnectedComponent(const MaterialGraphNode& node) const
 
 bool MaterialGraph::IsPinVectorEditable(MaterialNodeKind kind, size_t input)
 {
+    if (kind == Kind::CaveTunnel || kind == Kind::CaveChamber)
+    {
+        return input == 1 || input == 2;
+    }
     if (kind != Kind::Output || input == static_cast<size_t>(MaterialOutputPin::POM) ||
         input == static_cast<size_t>(MaterialOutputPin::Displacement))
     {

@@ -613,6 +613,267 @@ namespace MaterialGraphBake
         return mask;
     }
 
+    static bool SaveSolidMesh(const NodeRequest& request, ProcStudio::Mesh& mesh, std::string& error)
+    {
+        if (mesh.Indices.empty())
+        {
+            error = "書き出せる地形がありません。洞窟の範囲と地形の厚みを確認してください。";
+            return false;
+        }
+        mesh.ComputeNormals();
+        if (ProcStudio::WriteObj(request.File, mesh, false, {}, error))
+        {
+            return true;
+        }
+        std::error_code ignored;
+        std::filesystem::remove(request.File, ignored);
+        auto materialFile = request.File;
+        std::filesystem::remove(materialFile.replace_extension(".mtl"), ignored);
+        return false;
+    }
+
+    static bool WriteCaveTerrain(const NodeRequest& request, const ProcStudio::Image& image,
+                                 const MaterialGraphNode& output, Evaluator& evaluator, std::string& error)
+    {
+        using namespace DirectX;
+        using ProcStudio::Float3;
+        const int columns = std::clamp(request.Resolution, 16, 128);
+        const float size = request.TerrainSize;
+        const float thickness = request.TerrainHeight + request.TerrainBaseDepth;
+        const int layers = static_cast<int>(std::clamp(std::ceil(thickness / size * columns), 8.0f, 128.0f));
+        const float horizontalStep = size / columns;
+        const float verticalStep = thickness / layers;
+        // One extra cell around every face lets level-set extraction close at the terrain bounds.
+        const int side = columns + 3;
+        const int rows = layers + 3;
+        const uint32_t slice = side * rows;
+        const auto index = [&](int x, int y, int z) { return static_cast<uint32_t>(x + side * y + slice * z); };
+        const auto position = [&](uint32_t point) {
+            const int x = point % side;
+            const int y = (point / side) % rows;
+            const int z = point / slice;
+            return Float3{(x - 1) * horizontalStep - size * 0.5f,
+                          (y - 1) * verticalStep - request.TerrainBaseDepth,
+                          (z - 1) * horizontalStep - size * 0.5f};
+        };
+        const auto heightAt = [&](int x, int z) {
+            const auto sampleCoordinate = [&](int coordinate) {
+                return std::clamp(static_cast<float>(coordinate - 1) / columns, 0.0f, 1.0f) * (image.Width - 1);
+            };
+            const float u = sampleCoordinate(x);
+            const float v = sampleCoordinate(z);
+            const int lowX = static_cast<int>(u);
+            const int lowZ = static_cast<int>(v);
+            const auto sampleHeight = [&](int px, int pz) {
+                const float h = image.Pixels[pz * image.Width + px].X;
+                return std::isfinite(h) ? Saturate(h) * request.TerrainHeight : 0.0f;
+            };
+            const int highX = std::min(lowX + 1, image.Width - 1);
+            const int highZ = std::min(lowZ + 1, image.Height - 1);
+            return std::lerp(std::lerp(sampleHeight(lowX, lowZ), sampleHeight(highX, lowZ), u - lowX),
+                             std::lerp(sampleHeight(lowX, highZ), sampleHeight(highX, highZ), u - lowX), v - lowZ);
+        };
+
+        std::vector<float> field(slice * side);
+        const float surfaceBias = std::min(horizontalStep, verticalStep) * 1e-4f;
+        Context context;
+        context.Time = request.Time;
+        context.Normal[1] = 1.0f;
+        context.Normal[2] = 0.0f;
+        context.PixelSize = 1.0f / columns;
+        for (int z = 0; z < side; ++z)
+        {
+            if (MaterialGraphGpu::IsCancelled())
+            {
+                error = "アプリの終了により洞窟の生成を中止しました";
+                return false;
+            }
+            for (int x = 0; x < side; ++x)
+            {
+                const float height = heightAt(x, z);
+                for (int y = 0; y < rows; ++y)
+                {
+                    const uint32_t point = index(x, y, z);
+                    const Float3 p = position(point);
+                    context.Position[0] = p.X;
+                    context.Position[1] = p.Y;
+                    context.Position[2] = p.Z;
+                    context.UV[0] = p.X / size + 0.5f;
+                    context.UV[1] = p.Z / size + 0.5f;
+                    evaluator.Reset(context);
+                    const float cave = evaluator.Input(output, PinIndex(Pin::CaveVoid), 0).V[0];
+                    if (!std::isfinite(cave))
+                    {
+                        error = "Cave Void が有限の距離値を返しませんでした";
+                        return false;
+                    }
+                    const float rock = std::max({std::abs(p.X) - size * 0.5f, std::abs(p.Z) - size * 0.5f,
+                                                 p.Y - height, -request.TerrainBaseDepth - p.Y});
+                    field[point] = std::max(rock, -cave) - surfaceBias;
+                    if (field[point] == 0.0f)
+                    {
+                        field[point] = surfaceBias;
+                    }
+                }
+            }
+        }
+
+        ProcStudio::Mesh mesh;
+        // A shared lattice edge produces exactly one vertex, including across neighboring cells.
+        std::unordered_map<uint64_t, uint32_t> edgeVertices;
+        const auto crossing = [&](uint32_t a, uint32_t b) {
+            const uint64_t edge = (static_cast<uint64_t>(std::min(a, b)) << 32) | std::max(a, b);
+            const auto found = edgeVertices.find(edge);
+            if (found != edgeVertices.end())
+            {
+                return found->second;
+            }
+            const auto first = position(a);
+            const auto second = position(b);
+            const float t = field[a] / (field[a] - field[b]);
+            const Float3 p{std::lerp(first.X, second.X, t), std::lerp(first.Y, second.Y, t),
+                           std::lerp(first.Z, second.Z, t)};
+            const uint32_t vertex = mesh.AddVertex(p, {1, 1, 1}, {p.X / size + 0.5f, p.Z / size + 0.5f});
+            edgeVertices.emplace(edge, vertex);
+            return vertex;
+        };
+        const auto vector = [](Float3 p) { return XMVectorSet(p.X, p.Y, p.Z, 0.0f); };
+        const auto triangle = [&](uint32_t a, uint32_t b, uint32_t c, FXMVECTOR outward) {
+            const auto origin = vector(mesh.Positions[a]);
+            const auto normal = XMVector3Cross(vector(mesh.Positions[b]) - origin, vector(mesh.Positions[c]) - origin);
+            if (XMVectorGetX(XMVector3Dot(normal, outward)) < 0)
+            {
+                std::swap(b, c);
+            }
+            mesh.Indices.insert(mesh.Indices.end(), {a, b, c});
+        };
+        constexpr uint32_t tetrahedra[][4] = {
+            {0, 1, 3, 7}, {0, 3, 2, 7}, {0, 2, 6, 7}, {0, 6, 4, 7}, {0, 4, 5, 7}, {0, 5, 1, 7}};
+        for (int z = 0; z + 1 < side; ++z)
+        {
+            if (MaterialGraphGpu::IsCancelled())
+            {
+                error = "アプリの終了により洞窟の生成を中止しました";
+                return false;
+            }
+            for (int y = 0; y + 1 < rows; ++y)
+            {
+                for (int x = 0; x + 1 < side; ++x)
+                {
+                    const uint32_t a = index(x, y, z);
+                    const uint32_t b = a + side;
+                    const uint32_t corners[] = {a, a + 1, b, b + 1, a + slice, a + slice + 1, b + slice, b + slice + 1};
+                    for (const auto& tetrahedron : tetrahedra)
+                    {
+                        uint32_t inside[4], outside[4];
+                        int solidCount = 0, airCount = 0;
+                        for (const uint32_t corner : tetrahedron)
+                        {
+                            const uint32_t point = corners[corner];
+                            if (field[point] < 0)
+                            {
+                                inside[solidCount++] = point;
+                            }
+                            else
+                            {
+                                outside[airCount++] = point;
+                            }
+                        }
+                        if (solidCount == 0 || airCount == 0)
+                        {
+                            continue;
+                        }
+                        const auto outward = vector(position(outside[0])) - vector(position(inside[0]));
+                        if (solidCount == 2)
+                        {
+                            const auto first = crossing(inside[0], outside[0]);
+                            const auto second = crossing(inside[0], outside[1]);
+                            const auto third = crossing(inside[1], outside[1]);
+                            const auto fourth = crossing(inside[1], outside[0]);
+                            triangle(first, second, third, outward);
+                            triangle(first, third, fourth, outward);
+                        }
+                        else
+                        {
+                            const uint32_t lone = solidCount == 1 ? inside[0] : outside[0];
+                            const auto* opposite = solidCount == 1 ? outside : inside;
+                            triangle(crossing(lone, opposite[0]), crossing(lone, opposite[1]),
+                                     crossing(lone, opposite[2]), outward);
+                        }
+                    }
+                }
+            }
+        }
+        return SaveSolidMesh(request, mesh, error);
+    }
+
+    static bool WriteSolidTerrain(const NodeRequest& request, const ProcStudio::Image& image, std::string& error)
+    {
+        ProcStudio::Mesh mesh;
+        const uint32_t side = static_cast<uint32_t>(image.Width);
+        const uint32_t last = side - 1;
+        const ProcStudio::Float3 white{1, 1, 1};
+        for (uint32_t z = 0; z < side; ++z)
+        {
+            for (uint32_t x = 0; x < side; ++x)
+            {
+                const float u = (x + 0.5f) / side;
+                const float v = (z + 0.5f) / side;
+                const float height = image.Pixels[z * side + x].X;
+                const float y = std::isfinite(height) ? Saturate(height) * request.TerrainHeight : 0.0f;
+                const float px = (static_cast<float>(x) / last - 0.5f) * request.TerrainSize;
+                const float pz = (static_cast<float>(z) / last - 0.5f) * request.TerrainSize;
+                mesh.AddVertex({px, y, pz}, white, {u, v});
+            }
+        }
+        for (uint32_t z = 0; z < last; ++z)
+        {
+            for (uint32_t x = 0; x < last; ++x)
+            {
+                const uint32_t a = z * side + x;
+                const uint32_t b = a + side;
+                mesh.Indices.insert(mesh.Indices.end(), {a, b, a + 1, a + 1, b, b + 1});
+            }
+        }
+        // Walk the perimeter in the direction opposite to the top surface's boundary edges.
+        std::vector<uint32_t> rim;
+        rim.reserve(last * 4);
+        for (uint32_t i = 0; i < last; ++i)
+        {
+            rim.push_back(i);
+        }
+        for (uint32_t i = 0; i < last; ++i)
+        {
+            rim.push_back(i * side + last);
+        }
+        for (uint32_t i = 0; i < last; ++i)
+        {
+            rim.push_back(last * side + last - i);
+        }
+        for (uint32_t i = 0; i < last; ++i)
+        {
+            rim.push_back((last - i) * side);
+        }
+        const uint32_t bottom = static_cast<uint32_t>(mesh.Positions.size());
+        for (const uint32_t top : rim)
+        {
+            auto position = mesh.Positions[top];
+            position.Y = -request.TerrainBaseDepth;
+            mesh.AddVertex(position, white, mesh.UVs[top]);
+        }
+        const uint32_t center = mesh.AddVertex({0, -request.TerrainBaseDepth, 0}, white, {0.5f, 0.5f});
+        for (uint32_t i = 0; i < rim.size(); ++i)
+        {
+            const uint32_t next = (i + 1) % static_cast<uint32_t>(rim.size());
+            const uint32_t a = rim[i];
+            const uint32_t b = rim[next];
+            const uint32_t c = bottom + i;
+            const uint32_t d = bottom + next;
+            mesh.Indices.insert(mesh.Indices.end(), {a, b, c, b, d, c, center, c, d});
+        }
+        return SaveSolidMesh(request, mesh, error);
+    }
+
     NodeResult RunNode(const NodeRequest& request)
     {
         const auto start = std::chrono::steady_clock::now();
@@ -641,6 +902,28 @@ namespace MaterialGraphBake
         if (!request.Graph.Validate(result.Error))
         {
             return result;
+        }
+        const MaterialGraphNode* caveOutput = nullptr;
+        if (request.SolidTerrain)
+        {
+            for (const auto& candidate : request.Graph.Nodes)
+            {
+                if (candidate.Kind != Kind::Output)
+                {
+                    continue;
+                }
+                const auto* source = MaterialGraphEval::ResolveSource(request.Graph, candidate, PinIndex(Pin::CaveVoid));
+                if (source && request.Graph.UsesCustomHlsl(source->Id))
+                {
+                    result.Error = "Cave Void は CPU で評価するため、上流に CustomHLSL を使用できません";
+                    return result;
+                }
+                if (source)
+                {
+                    caveOutput = &candidate;
+                }
+                break;
+            }
         }
         const int resolution = std::clamp(request.Resolution, 16, 4096);
         ProcStudio::Image image;
@@ -673,7 +956,7 @@ namespace MaterialGraphBake
         }
         TextureCache textures;
         std::vector<std::string> warnings;
-        if (!gpuDone)
+        if (!gpuDone || caveOutput)
         {
             LoadTextures(request.TexturePaths, std::clamp(resolution * 2, 256, 4096), textures, &warnings);
         }
@@ -743,6 +1026,26 @@ namespace MaterialGraphBake
         }
         std::error_code filesystemError;
         std::filesystem::create_directories(request.File.parent_path(), filesystemError);
+        if (request.SolidTerrain)
+        {
+            if (filesystemError)
+            {
+                result.Error = filesystemError.message();
+                return result;
+            }
+            if (caveOutput)
+            {
+                Evaluator evaluator(request.Graph, topology, sampler);
+                result.Success = WriteCaveTerrain(request, image, *caveOutput, evaluator, result.Error);
+            }
+            else
+            {
+                result.Success = WriteSolidTerrain(request, image, result.Error);
+            }
+            result.File = request.File;
+            result.Seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+            return result;
+        }
         const auto temporary = std::filesystem::path(request.File).replace_extension(".baking.png");
         const auto encoding = request.HeightEncoding ? ProceduralIO::Encoding::Height
                               : request.Sampler == MaterialSamplerType::Color ? ProceduralIO::Encoding::Color

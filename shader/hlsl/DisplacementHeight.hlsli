@@ -69,9 +69,20 @@ float SampleDisplacementHeight(Texture2D heightMap, SamplerState heightSampler, 
     const float h1 = heightMap.SampleLevel(heightSampler, 0.5f + (uv - c1) + DisplacementHexJitter(v1), lod).r;
     const float h2 = heightMap.SampleLevel(heightSampler, 0.5f + (uv - c2) + DisplacementHexJitter(v2), lod).r;
     const float h3 = heightMap.SampleLevel(heightSampler, 0.5f + (uv - c3) + DisplacementHexJitter(v3), lod).r;
-    const float blended = dot(w, float3(h1, h2, h3));
-    const float norm = sqrt(max(dot(w, w), 1e-4f));
-    return saturate(mean + (blended - mean) / norm);
+    // ---- ぼやけの原因と対策 ----
+    // 三角格子の重心座標 w は、格子点の真上以外ではほぼ常に 2〜3 個が 0 より大きい。
+    // 以前はこの w のまま 3 つの断片を平均していたため、地表のほとんどで「位置の違う尾根 / 谷」が重なって
+    // 打ち消し合い、稜線が丸くなっていた（分散の補正は振幅を戻すだけで、形の鋭さは戻らない）。
+    // w を高い指数で強調してから正規化すると、各セルの大部分は 1 つの断片だけになり（= チャンクなしと同じ
+    // 1 回のサンプル）、混ざるのはセル境界の細い帯だけになる。重みは連続なので継ぎ目はできない。
+    static const float kBlendSharpness = 12.0f; // 大きいほど混ざる帯が細い（8〜16）
+    float3 sharp = pow(max(w, 1e-6f), kBlendSharpness);
+    sharp /= max(sharp.x + sharp.y + sharp.z, 1e-20f);
+    const float blended = dot(sharp, float3(h1, h2, h3));
+    // 帯の中だけ、平均で弱まった起伏の振幅を戻す（帯の外では norm = 1 で何もしない）。
+    // 上限で切ると山頂が平らになるので saturate しない（高さはテクスチャの範囲外に少し出てもよい）
+    const float norm = sqrt(max(dot(sharp, sharp), 1e-4f));
+    return mean + (blended - mean) / norm;
 }
 
 // UV 方向の高さの勾配（中央差分）。lod のミップで、そのミップのテクセル間隔で微分する
@@ -86,3 +97,4 @@ float2 DisplacementHeightGradient(Texture2D heightMap, SamplerState heightSample
 }
 
 #endif
+

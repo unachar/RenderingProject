@@ -13,6 +13,15 @@
 namespace MaterialGraphMath
 {
     using Kind = MaterialNodeKind;
+    using uint = unsigned int;
+    using std::abs;
+    using std::clamp;
+    using std::floor;
+    using std::max;
+    using std::min;
+    using std::sqrt;
+
+#include "../../shader/hlsl/MaterialGraphTerrain.hlsli"
 
     inline bool IsUnary(Kind kind)
     {
@@ -62,12 +71,15 @@ namespace MaterialGraphMath
         {
             return SpecialInput::Time;
         }
-        if (kind == Kind::Noise && input == 0)
+        if ((kind == Kind::Noise || kind == Kind::CaveTunnel || kind == Kind::CaveChamber ||
+             kind == Kind::CaveRockDetail || kind == Kind::ProceduralRockStrata) && input == 0)
         {
             return SpecialInput::WorldPosition;
         }
         if ((kind == Kind::LinearGradient || kind == Kind::RadialGradient || kind == Kind::Voronoi ||
-             kind == Kind::ProceduralNoise || kind == Kind::FractalNoise || IsConvertTextureNode(kind)) &&
+             kind == Kind::ProceduralNoise || kind == Kind::FractalNoise || kind == Kind::TerrainErosion ||
+             kind == Kind::TerrainTemperature || kind == Kind::TerrainMoisture || kind == Kind::ProceduralUVWarp ||
+             kind == Kind::ProceduralCellEdges || IsConvertTextureNode(kind)) &&
             input == 0)
         {
             return SpecialInput::UV;

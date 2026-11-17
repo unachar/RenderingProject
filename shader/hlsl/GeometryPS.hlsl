@@ -8,10 +8,17 @@ SamplerState Sampler : register(s0);
 
 #include "MaterialSurface.hlsli"
 #include "NormalMapDecode.hlsli"
+#include "DisplacementHeight.hlsli"
+#include "DisplacementDetail.hlsli"
 
 PS_OUTPUT_GEOMETRY_DEPTH main(PSInput3D input, bool frontFace : SV_IsFrontFace)
 {
     PS_OUTPUT_GEOMETRY_DEPTH output;
+    // ディスプレイスメントの細部法線用の微分（clip / 分岐より前に取る）
+    const float3 displacementDpdx = ddx(input.WorldPos);
+    const float3 displacementDpdy = ddy(input.WorldPos);
+    const float2 displacementDuvdx = ddx(input.TexCoord);
+    const float2 displacementDuvdy = ddy(input.TexCoord);
 
 #ifdef SHADER_GPU_DRIVEN
     AssetMaterialParameters assetMaterial = LoadAssetMaterial(materialID);
@@ -29,6 +36,10 @@ PS_OUTPUT_GEOMETRY_DEPTH main(PSInput3D input, bool frontFace : SV_IsFrontFace)
         baseColor = float4(1, 1, 1, 1);
     }
     float3 normal = input.Normal;
+    // チャンク Plane はメッシュシェーダー（このシェーダー）で描かれる。以前はここに細部法線がなく、
+    // 通常の頂点パス（DeferredPS）で描くチャンクなしの Plane だけピクセル単位の陰影が付いていた（ぼやけの原因）
+    normal = ApplyDisplacementDetailNormal(normal, displacementDpdx, displacementDpdy, input.TexCoord,
+                                           displacementDuvdx, displacementDuvdy, Sampler);
     if (UseTexture)
     {
         baseColor *= SampleMaterialBiasCommon(TextureBaseColor, Sampler, materialUv);
@@ -94,5 +105,6 @@ PS_OUTPUT_GEOMETRY_DEPTH main(PSInput3D input, bool frontFace : SV_IsFrontFace)
 
     return output;
 }
+
 
 

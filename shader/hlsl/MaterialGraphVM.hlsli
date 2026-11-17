@@ -1,5 +1,6 @@
 #ifndef MATERIAL_GRAPH_VM_INCLUDED
 #define MATERIAL_GRAPH_VM_INCLUDED
+#include "MaterialGraphTerrain.hlsli"
 // =====================================================================================================
 // マテリアルグラフの描画時評価（GPU）
 //  ・CPU 側（MaterialGraphVm::Compile / materialgraphcompiler.cpp）がグラフを小さな命令列にし、
@@ -81,6 +82,15 @@
 #define MG_OP_SOLIDSTOCHASTIC 49
 #define MG_OP_ANTIALIASED_MASK 50
 #define MG_OP_PARALLAX_UV 51
+#define MG_OP_TERRAIN_EROSION 52
+#define MG_OP_TERRAIN_CLIFF 53
+#define MG_OP_TERRAIN_TEMPERATURE 54
+#define MG_OP_TERRAIN_MOISTURE 55
+#define MG_OP_TERRAIN_BIOME 56
+#define MG_OP_TERRAIN_BIOME_COLOR 57
+#define MG_OP_PROCEDURAL_UV_WARP 58
+#define MG_OP_PROCEDURAL_CELL_EDGES 59
+#define MG_OP_PROCEDURAL_ROCK_STRATA 60
 
 struct MaterialGraphVmInput
 {
@@ -683,6 +693,36 @@ MaterialGraphVmOutput EvaluateMaterialGraphVm(uint programSlot, MaterialGraphVmI
                 break;
             case MG_OP_VORONOI:
                 result = MGVM_Voronoi(a.xy, b.x, imm.x > 0.5f).xxxx;
+                break;
+            case MG_OP_TERRAIN_EROSION:
+                result = MGTerrainErosion(a.x, a.y, b.x, c.x, d.x).xxxx;
+                break;
+            case MG_OP_TERRAIN_CLIFF:
+                result = MGTerrainCliff(a.x, b.x, c.x, d.x).xxxx;
+                break;
+            case MG_OP_TERRAIN_TEMPERATURE:
+                result = MGTerrainTemperature(a.x, a.y, b.x, c.x, d.x).xxxx;
+                break;
+            case MG_OP_TERRAIN_MOISTURE:
+                result = MGTerrainMoisture(a.x, a.y, b.x, c.x).xxxx;
+                break;
+            case MG_OP_TERRAIN_BIOME:
+                result = MGTerrainBiomeVector(a.x, b.x, c.x, d.x);
+                break;
+            case MG_OP_TERRAIN_BIOME_COLOR:
+            {
+                uint mountain = (uint)clamp(program.Load(int3((int)(pc + 2u), MG_VM_ROW, 0)).x, 0.0f, MG_VM_REGS - 1.0f);
+                result = float4(a.x * b.xyz + a.y * c.xyz + a.z * d.xyz + a.w * R[mountain].xyz, 0);
+                break;
+            }
+            case MG_OP_PROCEDURAL_UV_WARP:
+                result = float4(MGProceduralUVWarpVector(a.xy, b.x, c.x, d.x), 0, 0);
+                break;
+            case MG_OP_PROCEDURAL_CELL_EDGES:
+                result = MGProceduralCellEdgesVector(a.xy, b.x, c.x, d.x).xxxx;
+                break;
+            case MG_OP_PROCEDURAL_ROCK_STRATA:
+                result = MGProceduralRockStrataVector(a.xyz, b.x, c.x, d.x).xxxx;
                 break;
             case MG_OP_BLENDANGLE:
             {

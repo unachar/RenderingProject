@@ -129,6 +129,13 @@ namespace
         uint64_t DisplacementJobSignature = 0;
         uint64_t FailedDisplacementSignature = 0;
         std::string DisplacementStatus;
+        bool SolidTerrainRequested = false;
+        std::future<MaterialGraphBake::NodeResult> SolidTerrainJob;
+        std::string SolidTerrainStatus;
+        int SolidTerrainResolution = 256;
+        float SolidTerrainSize = 10.0f;
+        float SolidTerrainHeight = 2.5f;
+        float SolidTerrainBaseDepth = 0.5f;
 
         ~GraphDocument()
         {
@@ -574,6 +581,19 @@ namespace
     }
 
     // UE のマテリアル Details に相当する設定（グラフに保存。「マテリアルの設定」はアセット側の値を使う）
+    const MaterialGraphLink* TerrainOutputLink(const MaterialGraph& graph, MaterialOutputPin outputPin)
+    {
+        const size_t pin = static_cast<size_t>(outputPin);
+        for (const auto& node : graph.Nodes)
+        {
+            if (node.Kind == Kind::Output && pin < node.InputPins.size())
+            {
+                return graph.InputLink(node.InputPins[pin]);
+            }
+        }
+        return nullptr;
+    }
+
     void DrawGraphSettings(GraphDocument& document, AssetHandle material)
     {
         auto& settings = document.Graph.Settings;
@@ -824,6 +844,40 @@ namespace
         {
             ImGui::TextWrapped("%s", document.DisplacementStatus.c_str());
         }
+        const bool hasCave = TerrainOutputLink(document.Graph, MaterialOutputPin::CaveVoid) != nullptr;
+        if ((hasCave || TerrainOutputLink(document.Graph, MaterialOutputPin::Displacement)) &&
+            ImGui::CollapsingHeader("地形をソリッド化"))
+        {
+            if (hasCave)
+            {
+                ImGui::TextWrapped("Cave Void で岩をくり抜きます。座標は地形の中央が X・Z の原点、Y が上方向です。");
+            }
+            else
+            {
+                ImGui::TextDisabled("Displacement Mapping の高さから側面・底面付きの OBJ を作成します");
+            }
+            int resolution = std::min(document.SolidTerrainResolution, hasCave ? 128 : 512);
+            if (ImGui::SliderInt("メッシュ解像度", &resolution, 16, hasCave ? 128 : 512))
+            {
+                document.SolidTerrainResolution = resolution;
+            }
+            ImGui::DragFloat("幅・奥行き", &document.SolidTerrainSize, 0.1f, 0.01f, 10000.0f, "%.2f",
+                             ImGuiSliderFlags_AlwaysClamp);
+            ImGui::DragFloat("起伏の高さ", &document.SolidTerrainHeight, 0.1f, 0.0f, 10000.0f, "%.2f",
+                             ImGuiSliderFlags_AlwaysClamp);
+            ImGui::DragFloat("底面の深さ", &document.SolidTerrainBaseDepth, 0.01f, 0.01f, 10000.0f, "%.2f",
+                             ImGuiSliderFlags_AlwaysClamp);
+            ImGui::BeginDisabled(document.SolidTerrainJob.valid() || document.SolidTerrainRequested);
+            if (ImGui::Button("ソリッド地形を書き出す"))
+            {
+                document.SolidTerrainRequested = true;
+            }
+            ImGui::EndDisabled();
+        }
+        if (!document.SolidTerrainStatus.empty())
+        {
+            ImGui::TextWrapped("%s", document.SolidTerrainStatus.c_str());
+        }
         for (const auto& warning : document.BakeWarnings)
         {
             ImGui::TextColored(ImVec4(0.98f, 0.72f, 0.20f, 1.0f), "⚠ %s", warning.c_str());
@@ -1048,7 +1102,8 @@ namespace
                             const FrameInfo& frame, float nodeLeft, float width, float rowY, bool sameRow)
     {
         const uint64_t pin = node.SplitPins[component];
-        const char* name = ComponentName(component);
+        static constexpr const char* biomeNames[] = {"Desert", "Grassland", "Snow", "Mountain"};
+        const char* name = node.Kind == Kind::TerrainBiome ? biomeNames[component] : ComponentName(component);
         if (node.Kind == Kind::DissolveEdge && component < 2)
         {
             name = component == 0 ? "Mask" : "Edge";
@@ -1271,8 +1326,7 @@ namespace
         ImGui::PopID();
     }
 
-    // ---- Material Output のベクトルピン（Base Color / Normal / Emissive / Absorption）の直値
-    // ピンの横に色の四角を描き、クリックで画面座標のポップアップ（カラーピッカー / 法線の XYZ）を開く。
+    // ---- ベクトルピンの直値（色 / 法線 / 洞窟の座標）
     // ポップアップを開いてから閉じるまでの編集は Undo 1 回にまとめる
     void DrawPinVectorBox(GraphDocument& document, MaterialGraphNode& node, size_t input)
     {
@@ -1280,6 +1334,7 @@ namespace
         const bool overridden = MaterialGraph::HasPinVector(node, input);
         const auto current = MaterialGraph::UnconnectedInputValue(node, input);
         const bool normal = node.Kind == Kind::Output && input == static_cast<size_t>(MaterialOutputPin::Normal);
+        const bool coordinate = node.Kind == Kind::CaveTunnel || node.Kind == Kind::CaveChamber;
         const bool alpha = definition.Inputs[input].Type == MaterialGraphType::Vector4;
         ImVec4 swatch(current[0], current[1], current[2], alpha ? current[3] : 1.0f);
         if (normal)
@@ -1296,9 +1351,11 @@ namespace
         ImGuiColorEditFlags flags = ImGuiColorEditFlags_NoTooltip | ImGuiColorEditFlags_NoDragDrop;
         flags |= alpha || !overridden ? ImGuiColorEditFlags_AlphaPreviewHalf : ImGuiColorEditFlags_NoAlpha;
         const float height = ImGui::GetFrameHeight();
-        const bool clicked = ImGui::ColorButton("##PinVector", swatch, flags, ImVec2(height * 1.8f, height * 0.8f));
-        CanvasTooltip(normal ? "%s: 未接続のときの法線（接空間）%s\nX %.3f  Y %.3f  Z %.3f\nクリックで編集。ピンの右クリックで既定に戻す"
-                             : "%s: 未接続のときの値%s\nR %.3f  G %.3f  B %.3f\nクリックで編集。ピンの右クリックで既定に戻す",
+        const bool clicked = coordinate ? ImGui::SmallButton("XYZ##PinVector")
+                                        : ImGui::ColorButton("##PinVector", swatch, flags, ImVec2(height * 1.8f, height * 0.8f));
+        CanvasTooltip(normal || coordinate
+                          ? "%s: 未接続のときの値%s\nX %.3f  Y %.3f  Z %.3f\nクリックで編集。ピンの右クリックで既定に戻す"
+                          : "%s: 未接続のときの値%s\nR %.3f  G %.3f  B %.3f\nクリックで編集。ピンの右クリックで既定に戻す",
                       definition.Inputs[input].Name, overridden ? "" : "（未設定 = 既定値）", current[0], current[1],
                       current[2]);
         ImGui::PopID();
@@ -1319,13 +1376,13 @@ namespace
         g_CanvasPopup.MaxHeight = FLT_MAX;
         g_CanvasPopup.AnchorHeight = max.y - min.y + 4.0f;
         const auto original = current;
-        g_CanvasPopup.Body = [input, normal, alpha, original](GraphDocument& target, MaterialGraphNode& edited) {
+        g_CanvasPopup.Body = [input, normal, alpha, coordinate, original](GraphDocument& target, MaterialGraphNode& edited) {
             const auto& pin = MaterialGraph::Definition(edited.Kind).Inputs[input];
             ImGui::TextUnformatted(pin.Name);
             ImGui::Separator();
             auto value = MaterialGraph::UnconnectedInputValue(edited, input);
             bool changed = false;
-            if (normal)
+            if (normal || coordinate)
             {
                 for (size_t component = 0; component < 3; ++component)
                 {
@@ -1334,11 +1391,12 @@ namespace
                     ImGui::SameLine();
                     ImGui::SetNextItemWidth(ImGui::GetFontSize() * 8.0f);
                     PushComponentFieldStyle(component);
-                    changed |= ImGui::DragFloat("##NormalComponent", &value[component], 0.005f, -1.0f, 1.0f, "%.3f");
+                    changed |= ImGui::DragFloat("##VectorComponent", &value[component], normal ? 0.005f : 0.05f,
+                                                normal ? -1.0f : 0.0f, normal ? 1.0f : 0.0f, "%.3f");
                     PopComponentFieldStyle();
                     ImGui::PopID();
                 }
-                if (ImGui::Button("正規化"))
+                if (normal && ImGui::Button("正規化"))
                 {
                     const float length = sqrtf(value[0] * value[0] + value[1] * value[1] + value[2] * value[2]);
                     if (length > 1e-6f)
@@ -1349,11 +1407,14 @@ namespace
                         changed = true;
                     }
                 }
-                ImGui::SameLine();
-                if (ImGui::Button("平ら (0, 0, 1)"))
+                if (normal)
                 {
-                    value = {0.0f, 0.0f, 1.0f, 0.0f};
-                    changed = true;
+                    ImGui::SameLine();
+                    if (ImGui::Button("平ら (0, 0, 1)"))
+                    {
+                        value = {0.0f, 0.0f, 1.0f, 0.0f};
+                        changed = true;
+                    }
                 }
             }
             else
@@ -2460,7 +2521,7 @@ namespace
             }
             else if (!connected && !inactiveReason && MaterialGraph::IsPinVectorEditable(node.Kind, i))
             {
-                DrawPinVectorBox(document, node, i); // Material Output の色 / 法線の直値
+                DrawPinVectorBox(document, node, i);
             }
             else if (!connected && !inactiveReason && MaterialGraph::IsPinValueEditable(node.Kind, i))
             {
@@ -3167,6 +3228,31 @@ namespace
                 return "tex texture sample テクスチャ";
             case Kind::TextureCoordinate:
                 return "uv texcoord texture coordinate テクスチャ座標";
+            case Kind::TerrainErosion:
+                return "displacement 地形 侵食 浸食";
+            case Kind::TerrainCliff:
+                return "displacement terrace 地形 崖 段丘";
+            case Kind::TerrainTemperature:
+                return "climate map 地形 気温 気候";
+            case Kind::TerrainMoisture:
+                return "environment map humidity 地形 環境 湿度";
+            case Kind::TerrainBiome:
+            case Kind::TerrainBiomeColor:
+                return "climate desert grassland snow mountain 地形 バイオーム 砂漠 草原 雪原 山脈";
+            case Kind::CaveTunnel:
+                return "cave passage 地形 洞窟 通路 トンネル";
+            case Kind::CaveChamber:
+                return "cave cavern 地形 洞窟 空洞 広間";
+            case Kind::CaveRockDetail:
+                return "cave stone noise 地形 洞窟 岩肌 凹凸";
+            case Kind::CaveUnion:
+                return "cave merge 地形 洞窟 合成 分岐";
+            case Kind::ProceduralUVWarp:
+                return "domain warp noise UV 歪み ゆがみ ノイズ";
+            case Kind::ProceduralCellEdges:
+                return "voronoi cellular crack mask ひび割れ 亀裂 セル 境界";
+            case Kind::ProceduralRockStrata:
+                return "rock stone layers sediment mask 地層 岩肌 断層 マスク";
             case Kind::Constant:
                 return "const float value 定数";
             case Kind::Constant2Vector:
@@ -4130,15 +4216,38 @@ namespace
         return true;
     }
 
-    void ScheduleDisplacementBake(AssetHandle material, GraphDocument& document, uint64_t contentSignature)
+    void PollSolidTerrainJob(GraphDocument& document)
     {
-        if (!document.PendingDisplacementBake || document.DisplacementJob.valid())
+        if (!document.SolidTerrainJob.valid() ||
+            document.SolidTerrainJob.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
         {
             return;
         }
+        const auto result = document.SolidTerrainJob.get();
+        if (!result.Success)
+        {
+            document.SolidTerrainStatus = "ソリッド地形の書き出し失敗: " + result.Error;
+            return;
+        }
+        std::string error;
+        const auto handle = MaterialManager::Registry().Register(result.File, AssetType::Mesh, error);
+        const auto filename = result.File.filename().u8string();
+        const std::string displayName(filename.begin(), filename.end());
+        document.SolidTerrainStatus = handle ? "書き出し完了: " + displayName
+                                            : "OBJ を書き出しました。アセット登録失敗: " + error;
+    }
+
+    void ScheduleDisplacementBake(AssetHandle material, GraphDocument& document, uint64_t contentSignature,
+                                  bool solidTerrain = false)
+    {
+        if (!solidTerrain && (!document.PendingDisplacementBake || document.DisplacementJob.valid()))
+        {
+            return;
+        }
+        auto& status = solidTerrain ? document.SolidTerrainStatus : document.DisplacementStatus;
         const uint64_t signature = DisplacementBakeSignature(document, contentSignature);
         const bool upToDate = document.Baked.Displacement != 0 && document.Baked.DisplacementSignature == signature;
-        if (upToDate || (signature == document.FailedDisplacementSignature && !document.BakeRequested))
+        if (!solidTerrain && (upToDate || (signature == document.FailedDisplacementSignature && !document.BakeRequested)))
         {
             return;
         }
@@ -4146,7 +4255,7 @@ namespace
         const bool idle = ImGui::GetTime() - document.LastContentChange >= 0.5 && !ImGui::IsAnyItemActive();
         // まだ一度も焼いていないときは、自動ベイクが無効でも焼く（焼かないと起伏が出ない）
         const bool first = document.Baked.Displacement == 0;
-        if (!document.BakeRequested && !((settings.AutoBake || first) && idle))
+        if (!solidTerrain && !document.BakeRequested && !((settings.AutoBake || first) && idle))
         {
             if (!settings.AutoBake)
             {
@@ -4157,40 +4266,55 @@ namespace
         const auto materialPath = MaterialManager::Registry().Resolve(material);
         if (materialPath.empty())
         {
-            document.DisplacementStatus = "ディスプレイスメントのベイク失敗: マテリアルのパスが見つかりません";
-            document.FailedDisplacementSignature = signature;
+            status = "マテリアルのパスが見つかりません";
+            if (!solidTerrain)
+            {
+                document.FailedDisplacementSignature = signature;
+            }
             return;
         }
-        const MaterialGraphNode* output = nullptr;
-        for (const auto& node : document.Graph.Nodes)
+        const auto* link = TerrainOutputLink(document.Graph, MaterialOutputPin::Displacement);
+        const bool hasCave = solidTerrain && TerrainOutputLink(document.Graph, MaterialOutputPin::CaveVoid);
+        if (!link && !hasCave)
         {
-            if (node.Kind == Kind::Output)
-            {
-                output = &node;
-                break;
-            }
-        }
-        const auto displacementPin = static_cast<size_t>(MaterialOutputPin::Displacement);
-        const auto* link = output && displacementPin < output->InputPins.size()
-                               ? document.Graph.InputLink(output->InputPins[displacementPin])
-                               : nullptr;
-        if (!link)
-        {
+            status = "Material Output の Displacement Mapping に高さを接続してください";
             return;
         }
         // グラフのコピーに一時的な Convert To Texture を足し、Displacement の式をその Value へ繋いで焼く
         // （CPU / GPU の評価・保存は Convert To Texture の「Value から作成」と同じ処理）
         MaterialGraphBake::NodeRequest request;
         request.Graph = document.Graph;
-        const uint64_t sourcePin = link->SourcePin;
+        uint64_t sourcePin = link ? link->SourcePin : 0;
+        const auto* source = document.Graph.FindPinNode(sourcePin);
+        if (solidTerrain && source && source->Kind == Kind::DisplacementMapping)
+        {
+            if (!source->Texture)
+            {
+                status = "Displacement Mapping に高さマップを設定してください";
+                return;
+            }
+            const uint64_t sampleId = request.Graph.AddNode(Kind::TextureSample, 0.0f, 0.0f);
+            auto* sample = request.Graph.FindNode(sampleId);
+            sample->Texture = source->Texture;
+            sample->Value[0] = static_cast<float>(MaterialSamplerType::Linear);
+            sourcePin = sample->OutputPin;
+        }
         const uint64_t bakeNode = request.Graph.AddNode(Kind::ConvertToTexture, 0.0f, 0.0f);
         auto* node = request.Graph.FindNode(bakeNode);
         std::string error;
-        if (!node || node->InputPins.empty() || !request.Graph.Connect(sourcePin, node->InputPins[0], error))
+        if (!node || node->InputPins.empty() ||
+            (sourcePin && !request.Graph.Connect(sourcePin, node->InputPins[0], error)))
         {
-            document.DisplacementStatus = "ディスプレイスメントのベイク失敗: " + (error.empty() ? std::string("式を接続できません") : error);
-            document.FailedDisplacementSignature = signature;
+            status = error.empty() ? "高さ式を接続できません" : error;
+            if (!solidTerrain)
+            {
+                document.FailedDisplacementSignature = signature;
+            }
             return;
+        }
+        if (!sourcePin)
+        {
+            node->PinValues = {1.0f}; // Cave-only graphs carve a block with a flat top.
         }
         node->Texture = 0;
         request.Node = bakeNode;
@@ -4199,6 +4323,36 @@ namespace
         request.Sampler = MaterialSamplerType::Linear;
         request.HeightEncoding = true; // 16 ビット（8 ビットだと起伏が段々になる）
         request.File = DisplacementBakeFile(materialPath);
+        if (solidTerrain)
+        {
+            request.SolidTerrain = true;
+            request.Resolution = std::min(document.SolidTerrainResolution, hasCave ? 128 : 512);
+            request.TerrainSize = document.SolidTerrainSize;
+            request.TerrainHeight = document.SolidTerrainHeight;
+            request.TerrainBaseDepth = document.SolidTerrainBaseDepth;
+            const auto directory = materialPath.parent_path();
+            const auto stem = materialPath.stem().wstring() + L"_SolidTerrain";
+            std::error_code pathError;
+            for (unsigned int suffix = 0; ; ++suffix)
+            {
+                const auto name = suffix == 0 ? stem : stem + L"_" + std::to_wstring(suffix);
+                request.File = directory / (name + L".obj");
+                bool exists = std::filesystem::exists(request.File, pathError);
+                if (!exists && !pathError)
+                {
+                    exists = std::filesystem::exists(directory / (name + L".mtl"), pathError);
+                }
+                if (pathError)
+                {
+                    status = pathError.message();
+                    return;
+                }
+                if (!exists)
+                {
+                    break;
+                }
+            }
+        }
         for (const auto& item : request.Graph.Nodes)
         {
             if (UsesNodeTexture(item.Kind) && item.Texture != 0 && !request.TexturePaths.contains(item.Texture))
@@ -4210,11 +4364,15 @@ namespace
                 }
             }
         }
-        document.DisplacementJobSignature = signature;
-        document.DisplacementStatus = "ディスプレイスメントをベイク中...";
+        if (!solidTerrain)
+        {
+            document.DisplacementJobSignature = signature;
+        }
+        status = solidTerrain ? "ソリッド地形を作成中..." : "ディスプレイスメントをベイク中...";
         request.Gpu = SubmitNodeBake(request);
-        document.DisplacementJob = std::async(std::launch::async, [request = std::move(request)] {
-            BackgroundTasks::Scope task("ディスプレイスメントのベイク");
+        auto& job = solidTerrain ? document.SolidTerrainJob : document.DisplacementJob;
+        job = std::async(std::launch::async, [request = std::move(request)] {
+            BackgroundTasks::Scope task(request.SolidTerrain ? "ソリッド地形の書き出し" : "ディスプレイスメントのベイク");
             return MaterialGraphBake::RunNode(request);
         });
     }
@@ -4549,6 +4707,12 @@ void MaterialGraphEditor::Draw(AssetHandle material)
     if (!document.LoadFailed)
     {
         DrawCanvas(document);
+        PollSolidTerrainJob(document);
+        if (document.SolidTerrainRequested)
+        {
+            document.SolidTerrainRequested = false;
+            ScheduleDisplacementBake(material, document, 0, true);
+        }
         // 左パネルの「選択ノードをプレビュー」用に、単一選択のノードを記録する
         if (document.AutoApply)
         {

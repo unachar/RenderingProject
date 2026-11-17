@@ -175,7 +175,20 @@ enum class MaterialNodeKind
     DisplacementMapping,
     ParticleAttribute,
     CustomHLSL,
-    TextureObject
+    TextureObject,
+    TerrainErosion,
+    TerrainCliff,
+    TerrainTemperature,
+    TerrainMoisture,
+    TerrainBiome,
+    TerrainBiomeColor,
+    CaveTunnel,
+    CaveChamber,
+    CaveRockDetail,
+    CaveUnion,
+    ProceduralUVWarp,
+    ProceduralCellEdges,
+    ProceduralRockStrata
 };
 
 // Convert To Solid の方式（node.Value[0]）
@@ -278,6 +291,7 @@ enum class MaterialOutputPin : size_t
     Displacement,
     DisplacementScale,
     DisplacementScroll,
+    CaveVoid,
     Count
 };
 

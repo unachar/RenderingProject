@@ -101,6 +101,19 @@ namespace GraphVisuals
             case MaterialNodeKind::RadialGradient:
             case MaterialNodeKind::Voronoi:
             case MaterialNodeKind::ProceduralNoise:
+            case MaterialNodeKind::TerrainErosion:
+            case MaterialNodeKind::TerrainCliff:
+            case MaterialNodeKind::TerrainTemperature:
+            case MaterialNodeKind::TerrainMoisture:
+            case MaterialNodeKind::TerrainBiome:
+            case MaterialNodeKind::TerrainBiomeColor:
+            case MaterialNodeKind::CaveTunnel:
+            case MaterialNodeKind::CaveChamber:
+            case MaterialNodeKind::CaveRockDetail:
+            case MaterialNodeKind::CaveUnion:
+            case MaterialNodeKind::ProceduralUVWarp:
+            case MaterialNodeKind::ProceduralCellEdges:
+            case MaterialNodeKind::ProceduralRockStrata:
             case MaterialNodeKind::FractalNoise:
             case MaterialNodeKind::NoiseCombine:
             case MaterialNodeKind::NoiseLayers:

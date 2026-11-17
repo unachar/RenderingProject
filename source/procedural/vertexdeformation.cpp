@@ -931,10 +931,15 @@ void VertexDeformation::PrepareFrame(ID3D12GraphicsCommandList* commandList, UIN
                       (tileCount > 25 ? double(tileCount - 25) / 16.0 : 0.0)
                 : double(tileCount);
             // 全タイルで同じ上限にする（境界の格子 edgeGrid が一致しないと継ぎ目ができるため）
-            const UINT tileBudget = worldContinuous
+            //  自動 LOD オフ：全タイルがチャンクなしの Plane と同じ上限（= 同じ細分化）。
+            //    以前は合計の上限をタイル数で割っていたため、面の分割数が 2 以上だと 1 タイルが粗くなっていた。
+            //    VRAM はタイル数 × 1 枚分（半径 1 で約 9 倍）。
+            //  自動 LOD オン：遠いタイルの分を近いタイルに回す（合計の上限を重み付きのタイル数で割る）
+            const UINT planeBudget = staticPlane ? kStaticVertexBudget : kFallbackVertexBudget;
+            const UINT tileBudget = worldContinuous && autoLod
                 ? std::clamp(static_cast<UINT>(kChunkTotalVertexBudget / (std::max)(weightedTiles, 1.0)),
-                             kChunkMinVertexBudget, staticPlane ? kStaticVertexBudget : kFallbackVertexBudget)
-                : (staticPlane ? kStaticVertexBudget : kFallbackVertexBudget);
+                             kChunkMinVertexBudget, planeBudget)
+                : planeBudget;
             const bool subdivided =
                 DispatchGeometry(commandList, key, mesh.VertexBuffer.Get(), mesh.VertexBufferView, motion, displacement,
                                  true, averageUvEdge, native ? kNativeVertexBudget : tileBudget, 0,
@@ -1235,5 +1240,6 @@ UINT VertexDeformation::GetDispatchCount()
 {
     return g_Dispatches;
 }
+
 
 

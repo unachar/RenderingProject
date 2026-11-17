@@ -80,6 +80,10 @@ namespace MaterialGraphBake
         float Time = 0.0f;
         MaterialSamplerType Sampler = MaterialSamplerType::Linear; // Color = sRGB で保存 / Normal = n*0.5+0.5 / Linear = そのまま
         bool HeightEncoding = false; // true：単一チャンネル 16 ビット（ディスプレイスメントの高さマップ）
+        bool SolidTerrain = false;
+        float TerrainSize = 10.0f;
+        float TerrainHeight = 2.5f;
+        float TerrainBaseDepth = 0.5f;
         std::filesystem::path File;
         std::unordered_map<AssetHandle, std::filesystem::path> TexturePaths;
         std::string GpuError;

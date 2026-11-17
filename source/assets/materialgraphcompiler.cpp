@@ -246,6 +246,17 @@ namespace
                 "  float Thickness; float3 Absorption; float ShadingStrength; };\n"
                 "typedef GeneratedMaterial FMaterialAttributes;\n" +
                 std::string(MaterialGraphMath::HlslHelpers());
+            if (m_UsesTerrain)
+            {
+                std::error_code pathError;
+                const auto library = std::filesystem::absolute("shader/hlsl/MaterialGraphTerrain.hlsli", pathError);
+                if (pathError || !std::filesystem::exists(library, pathError))
+                {
+                    m_Program.Error = "MaterialGraphTerrain.hlsli was not found.";
+                    return m_Program;
+                }
+                header += "#include \"" + library.generic_string() + "\"\n";
+            }
             if (m_UsesProceduralNoise)
             {
                 // プロシージャルスタジオと同じ HLSL ノイズ（shader/hlsl/noise.hlsl：バインドなしのライブラリ）。
@@ -1521,6 +1532,68 @@ namespace
                               Type::Vector3,
                               {}};
             }
+            else if (node.Kind == Kind::TerrainBiomeColor)
+            {
+                const auto weights = Promote(Input(node, 0), Type::Vector4).Code;
+                std::string color = "float3(0,0,0)";
+                for (size_t biome = 0; biome < 4; ++biome)
+                {
+                    color += "+(" + weights + ")." + "xyzw"[biome] + "*" +
+                             Promote(Input(node, biome + 1), Type::Vector3).Code;
+                }
+                expression = {"(" + color + ")", Type::Vector3, {}};
+            }
+            else if (node.Kind >= Kind::TerrainErosion && node.Kind <= Kind::TerrainBiome)
+            {
+                m_UsesTerrain = true;
+                const auto scalar = [&](size_t index) { return Promote(Input(node, index), Type::Scalar).Code; };
+                const auto uv = [&] {
+                    const auto position = Promote(Input(node, 0), Type::Vector2).Code;
+                    return "(" + position + ").x,(" + position + ").y,";
+                };
+                switch (node.Kind)
+                {
+                    case Kind::TerrainErosion:
+                        expression = {"MGTerrainErosion(" + uv() + scalar(1) + "," + scalar(2) + "," + scalar(3) + ")", Type::Scalar, {}};
+                        break;
+                    case Kind::TerrainCliff:
+                        expression = {"MGTerrainCliff(" + scalar(0) + "," + scalar(1) + "," + scalar(2) + "," + scalar(3) + ")", Type::Scalar, {}};
+                        break;
+                    case Kind::TerrainTemperature:
+                        expression = {"MGTerrainTemperature(" + uv() + scalar(1) + "," + scalar(2) + "," + scalar(3) + ")", Type::Scalar, {}};
+                        break;
+                    case Kind::TerrainMoisture:
+                        expression = {"MGTerrainMoisture(" + uv() + scalar(1) + "," + scalar(2) + ")", Type::Scalar, {}};
+                        break;
+                    case Kind::TerrainBiome:
+                        expression = {"MGTerrainBiomeVector(" + scalar(0) + "," + scalar(1) + "," + scalar(2) + "," + scalar(3) + ")", Type::Vector4, {}};
+                        break;
+                    default:
+                        break;
+                }
+            }
+            else if (node.Kind >= Kind::ProceduralUVWarp && node.Kind <= Kind::ProceduralRockStrata)
+            {
+                m_UsesTerrain = true;
+                const bool strata = node.Kind == Kind::ProceduralRockStrata;
+                const bool warp = node.Kind == Kind::ProceduralUVWarp;
+                const char* function = "MGProceduralCellEdgesVector";
+                if (strata)
+                {
+                    function = "MGProceduralRockStrataVector";
+                }
+                else if (warp)
+                {
+                    function = "MGProceduralUVWarpVector";
+                }
+                const auto coordinate = Promote(Input(node, 0), strata ? Type::Vector3 : Type::Vector2);
+                const auto scale = Promote(Input(node, 1), Type::Scalar);
+                const auto amount = Promote(Input(node, 2), Type::Scalar);
+                const auto variation = Promote(Input(node, 3), Type::Scalar);
+                expression = {std::string(function) + "(" + coordinate.Code + "," + scale.Code + "," +
+                                  amount.Code + "," + variation.Code + ")",
+                              warp ? Type::Vector2 : Type::Scalar, {}};
+            }
             else if (node.Kind == Kind::NoiseCombine)
             {
                 const auto a = Promote(Input(node, 0), Type::Scalar);
@@ -1732,6 +1805,7 @@ namespace
         const MaterialGraph& m_Graph;
         bool m_Runtime = false;
         bool m_UsesProceduralNoise = false;
+        bool m_UsesTerrain = false;
         MaterialGraphProgram m_Program;
         std::string m_Body;
         std::string m_CustomFunctions;
@@ -1823,6 +1897,15 @@ namespace MaterialGraphVm
             OpSolidStochastic = 49,
             OpAntialiasedMask = 50,
             OpParallaxUV = 51,
+            OpTerrainErosion = 52,
+            OpTerrainCliff = 53,
+            OpTerrainTemperature = 54,
+            OpTerrainMoisture = 55,
+            OpTerrainBiome = 56,
+            OpTerrainBiomeColor = 57,
+            OpProceduralUVWarp = 58,
+            OpProceduralCellEdges = 59,
+            OpProceduralRockStrata = 60,
         };
 
         // OpInput の種類（MaterialGraphVM.hlsli の MG_IN_*）
@@ -2965,6 +3048,28 @@ namespace MaterialGraphVm
                         return Emit(
                             OpThreeRamp, V3,
                             {In(node, 0, S).Reg, In(node, 1, V3).Reg, In(node, 2, V3).Reg, In(node, 3, V3).Reg});
+                    case Kind::TerrainErosion:
+                        return Emit(OpTerrainErosion, S, {In(node, 0, V2).Reg, In(node, 1, S).Reg, In(node, 2, S).Reg, In(node, 3, S).Reg});
+                    case Kind::TerrainCliff:
+                        return Emit(OpTerrainCliff, S, {In(node, 0, S).Reg, In(node, 1, S).Reg, In(node, 2, S).Reg, In(node, 3, S).Reg});
+                    case Kind::TerrainTemperature:
+                        return Emit(OpTerrainTemperature, S, {In(node, 0, V2).Reg, In(node, 1, S).Reg, In(node, 2, S).Reg, In(node, 3, S).Reg});
+                    case Kind::TerrainMoisture:
+                        return Emit(OpTerrainMoisture, S, {In(node, 0, V2).Reg, In(node, 1, S).Reg, In(node, 2, S).Reg});
+                    case Kind::TerrainBiome:
+                        return Emit(OpTerrainBiome, V4, {In(node, 0, S).Reg, In(node, 1, S).Reg, In(node, 2, S).Reg, In(node, 3, S).Reg});
+                    case Kind::TerrainBiomeColor:
+                        return Emit(OpTerrainBiomeColor, V3, {In(node, 0, V4).Reg, In(node, 1, V3).Reg,
+                            In(node, 2, V3).Reg, In(node, 3, V3).Reg, In(node, 4, V3).Reg});
+                    case Kind::ProceduralUVWarp:
+                        return Emit(OpProceduralUVWarp, V2,
+                                    {In(node, 0, V2).Reg, In(node, 1, S).Reg, In(node, 2, S).Reg, In(node, 3, S).Reg});
+                    case Kind::ProceduralCellEdges:
+                        return Emit(OpProceduralCellEdges, S,
+                                    {In(node, 0, V2).Reg, In(node, 1, S).Reg, In(node, 2, S).Reg, In(node, 3, S).Reg});
+                    case Kind::ProceduralRockStrata:
+                        return Emit(OpProceduralRockStrata, S,
+                                    {In(node, 0, V3).Reg, In(node, 1, S).Reg, In(node, 2, S).Reg, In(node, 3, S).Reg});
                     case Kind::NoiseCombine:
                         return Emit(
                             OpNoiseCombine, S, {In(node, 0, S).Reg, In(node, 1, S).Reg, In(node, 2, S).Reg},

@@ -1492,6 +1492,123 @@ namespace MaterialGraphEval
                 Normalize3(n, up);
                 return Make(n, 3);
             }
+            case Kind::TerrainErosion:
+            case Kind::TerrainTemperature:
+            case Kind::TerrainMoisture: {
+                const Value uv = Promote(Input(node, 0, depth), 2);
+                const float first = Input(node, 1, depth).V[0];
+                const float second = Input(node, 2, depth).V[0];
+                if (node.Kind == Kind::TerrainErosion)
+                {
+                    result.V[0] = GraphMath::MGTerrainErosion(uv.V[0], uv.V[1], first, second, Input(node, 3, depth).V[0]);
+                }
+                else if (node.Kind == Kind::TerrainTemperature)
+                {
+                    result.V[0] = GraphMath::MGTerrainTemperature(uv.V[0], uv.V[1], first, second, Input(node, 3, depth).V[0]);
+                }
+                else
+                {
+                    result.V[0] = GraphMath::MGTerrainMoisture(uv.V[0], uv.V[1], first, second);
+                }
+                return result;
+            }
+            case Kind::TerrainCliff:
+                result.V[0] = GraphMath::MGTerrainCliff(Input(node, 0, depth).V[0], Input(node, 1, depth).V[0],
+                    Input(node, 2, depth).V[0], Input(node, 3, depth).V[0]);
+                return result;
+            case Kind::TerrainBiome: {
+                const auto weights = GraphMath::MGTerrainBiome(Input(node, 0, depth).V[0], Input(node, 1, depth).V[0],
+                    Input(node, 2, depth).V[0], Input(node, 3, depth).V[0]);
+                const float components[] = {weights.Desert, weights.Grassland, weights.Snow, weights.Mountain};
+                return Make(components, 4);
+            }
+            case Kind::CaveTunnel: {
+                const auto position = Promote(Input(node, 0, depth), 3);
+                const auto start = Promote(Input(node, 1, depth), 3);
+                const auto end = Promote(Input(node, 2, depth), 3);
+                float offset[3];
+                float axis[3];
+                for (int i = 0; i < 3; ++i)
+                {
+                    offset[i] = position.V[i] - start.V[i];
+                    axis[i] = end.V[i] - start.V[i];
+                }
+                const float along = std::clamp(Dot3(offset, axis) / std::max(Dot3(axis, axis), 1e-8f), 0.0f, 1.0f);
+                for (int i = 0; i < 3; ++i)
+                {
+                    offset[i] -= axis[i] * along;
+                }
+                result.V[0] = std::sqrt(Dot3(offset, offset)) - std::max(Input(node, 3, depth).V[0], 0.001f);
+                return result;
+            }
+            case Kind::CaveChamber: {
+                const auto position = Promote(Input(node, 0, depth), 3);
+                const auto center = Promote(Input(node, 1, depth), 3);
+                const auto radii = Promote(Input(node, 2, depth), 3);
+                float scaled[3];
+                float minimumRadius = std::numeric_limits<float>::max();
+                for (int i = 0; i < 3; ++i)
+                {
+                    const float radius = std::max(radii.V[i], 0.001f);
+                    minimumRadius = std::min(minimumRadius, radius);
+                    scaled[i] = (position.V[i] - center.V[i]) / radius;
+                }
+                result.V[0] = (std::sqrt(Dot3(scaled, scaled)) - 1.0f) * minimumRadius;
+                return result;
+            }
+            case Kind::CaveRockDetail: {
+                const auto position = Promote(Input(node, 0, depth), 3);
+                const float distance = Input(node, 1, depth).V[0];
+                const float strength = std::clamp(Input(node, 3, depth).V[0], 0.0f, 100.0f);
+                ProcStudio::NoiseParams noise;
+                noise.Frequency = std::clamp(Input(node, 2, depth).V[0], 0.001f, 32.0f);
+                noise.Seed = static_cast<uint32_t>(std::clamp(Input(node, 4, depth).V[0], 0.0f, 16777215.0f));
+                noise.Octaves = 3;
+                const auto coordinate = [&](int i) { return std::clamp(position.V[i], -10000.0f, 10000.0f); };
+                const float stone = ProcStudio::FractalNoise(noise, coordinate(0), coordinate(1), coordinate(2), false);
+                result.V[0] = distance + (stone * 2.0f - 1.0f) * strength;
+                return result;
+            }
+            case Kind::CaveUnion: {
+                const float a = Input(node, 0, depth).V[0];
+                const float b = Input(node, 1, depth).V[0];
+                const float radius = std::max(Input(node, 2, depth).V[0], 0.0f);
+                const float blend = std::max(radius - std::abs(a - b), 0.0f) / std::max(radius, 1e-6f);
+                result.V[0] = std::min(a, b) - 0.25f * radius * blend * blend;
+                return result;
+            }
+            case Kind::TerrainBiomeColor: {
+                const Value weights = Promote(Input(node, 0, depth), 4);
+                result.N = 3;
+                for (int biome = 0; biome < 4; ++biome)
+                {
+                    const Value color = Promote(Input(node, biome + 1, depth), 3);
+                    for (int component = 0; component < 3; ++component)
+                    {
+                        result.V[component] += weights.V[biome] * color.V[component];
+                    }
+                }
+                return result;
+            }
+            case Kind::ProceduralUVWarp: {
+                const auto uv = Promote(Input(node, 0, depth), 2);
+                const auto warped = GraphMath::MGProceduralUVWarp(uv.V[0], uv.V[1],
+                    Input(node, 1, depth).V[0], Input(node, 2, depth).V[0], Input(node, 3, depth).V[0]);
+                const float components[] = {warped.U, warped.V};
+                return Make(components, 2);
+            }
+            case Kind::ProceduralCellEdges: {
+                const auto uv = Promote(Input(node, 0, depth), 2);
+                result.V[0] = GraphMath::MGProceduralCellEdges(uv.V[0], uv.V[1],
+                    Input(node, 1, depth).V[0], Input(node, 2, depth).V[0], Input(node, 3, depth).V[0]);
+                return result;
+            }
+            case Kind::ProceduralRockStrata: {
+                const auto position = Promote(Input(node, 0, depth), 3);
+                result.V[0] = GraphMath::MGProceduralRockStrata(position.V[0], position.V[1], position.V[2],
+                    Input(node, 1, depth).V[0], Input(node, 2, depth).V[0], Input(node, 3, depth).V[0]);
+                return result;
+            }
             case Kind::NoiseCombine: {
                 const float a = Input(node, 0, depth).V[0];
                 const float b = Input(node, 1, depth).V[0];
