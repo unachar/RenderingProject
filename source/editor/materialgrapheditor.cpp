@@ -4661,7 +4661,12 @@ namespace
         }
         // 型の解決は上流ノードも辿るため、内容が変わったときだけ行う。
         // Undo / 読み直しでノード配列が置き換わった場合も、ポインターを作り直す。
-        const uint64_t canvasSignature = MaterialGraphPreview::ContentSignature(document.Graph);
+        // 適用処理が直近（前フレームか今フレーム）に計算したシグネチャがあれば、それを使う。
+        // キャンバスの比較は描画（編集）の前に行うので、もともと 1 フレーム遅れの内容を見ている。
+        const int canvasFrame = ImGui::GetFrameCount();
+        const uint64_t canvasSignature = (document.SignatureFrame >= 0 && document.SignatureFrame >= canvasFrame - 1)
+                                             ? document.FrameSignature
+                                             : MaterialGraphPreview::ContentSignature(document.Graph);
         if (document.CanvasSignature != canvasSignature || document.CanvasNodeStorage != document.Graph.Nodes.data())
         {
             document.CanvasFrame = BuildFrameInfo(document.Graph);
@@ -5871,6 +5876,7 @@ namespace
         const uint64_t signature = MaterialGraphPreview::ContentSignature(document.Graph);
         document.SignatureFrame = frame;
         document.FrameSignature = signature;
+        MaterialGraphPreview::ShareContentSignature(document.Graph, signature);
         const double now = ImGui::GetTime();
         if (signature != document.LastContentSignature)
         {

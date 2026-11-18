@@ -31,6 +31,8 @@ namespace MaterialGraphPreview
 
     // グラフ内容（ノード値・接続・テクスチャ・グラフ設定）のハッシュ。Undo/Redo を含むあらゆる変更で値が変わる
     uint64_t ContentSignature(const MaterialGraph& graph);
+    // 同じフレームで計算した ContentSignature を、プレビューが再計算せずに使えるよう渡す
+    void ShareContentSignature(const MaterialGraph& graph, uint64_t signature);
 
     // ベイク結果の BaseColor アルファに何を入れるか
     enum class AlphaSource : int

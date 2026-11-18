@@ -174,6 +174,15 @@ namespace MaterialGraphPreview
 
         std::unordered_map<const MaterialGraph*, GraphCache> g_Caches;
 
+        // エディターが同じフレームで計算した ContentSignature（ShareContentSignature で設定）
+        struct SharedContentSignature
+        {
+            const MaterialGraph* Graph = nullptr;
+            int Frame = -1;
+            uint64_t Value = 0;
+        };
+        SharedContentSignature g_SharedSignature;
+
         float Saturate(float v)
         {
             return std::clamp(v, 0.0f, 1.0f);
@@ -728,11 +737,24 @@ namespace MaterialGraphPreview
             {
                 return hash;
             }
+            // 文字列は8バイトずつ混ぜる（毎フレーム呼ばれるので、1文字ずつの混ぜ込みを避ける）
             auto add = [&](const std::string& text) {
                 hash = Mix(hash, text.size());
-                for (const unsigned char c : text)
+                const char* data = text.data();
+                size_t remaining = text.size();
+                while (remaining >= sizeof(uint64_t))
                 {
-                    hash = Mix(hash, c);
+                    uint64_t word;
+                    memcpy(&word, data, sizeof(word));
+                    hash = Mix(hash, word);
+                    data += sizeof(uint64_t);
+                    remaining -= sizeof(uint64_t);
+                }
+                if (remaining > 0)
+                {
+                    uint64_t word = 0;
+                    memcpy(&word, data, remaining);
+                    hash = Mix(hash, word);
                 }
             };
             add(node.Custom.Code);
@@ -940,7 +962,16 @@ namespace MaterialGraphPreview
         uint64_t ComputeSignature(const MaterialGraph& graph, const GraphCache& cache)
         {
             uint64_t hash = Mix(graph.Revision, graph.ParameterRevision);
-            hash = Mix(hash, ContentSignature(graph));
+            // エディターが同じフレームで計算済みならそれを使う（グラフ全体のハッシュを重ねて計算しない）。
+            // 以降の同フレーム内の編集は、次のフレームのシグネチャ比較で反映される。
+            if (g_SharedSignature.Graph == &graph && g_SharedSignature.Frame == ImGui::GetFrameCount())
+            {
+                hash = Mix(hash, g_SharedSignature.Value);
+            }
+            else
+            {
+                hash = Mix(hash, ContentSignature(graph));
+            }
             hash = Mix(hash, MaterialGraphTextures::Generation()); // テクスチャの読み込み完了で再評価
             // 閉じたプレビューの数（開く / 閉じるで再評価。閉じたノードは評価しない）
             uint64_t collapsed = 0;
@@ -1215,6 +1246,11 @@ namespace MaterialGraphPreview
         {
             draw->AddText(ImVec2(min.x + 4.0f, min.y + 4.0f), IM_COL32(220, 220, 220, 200), "読み込み中...");
         }
+    }
+
+    void ShareContentSignature(const MaterialGraph& graph, uint64_t signature)
+    {
+        g_SharedSignature = {&graph, ImGui::GetFrameCount(), signature};
     }
 
     uint64_t ContentSignature(const MaterialGraph& graph)
