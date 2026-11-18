@@ -144,6 +144,7 @@ struct RetiredTextureHeap
 
 static vector<RetiredTextureHeap> g_RetiredTextureHeaps;
 static uint64_t g_StreamingFrame = 1;
+static std::vector<uint64_t> g_TouchedSrvFrame; // SRV ごとの最後に TouchTexture を処理したフレーム
 static bool g_ReservedResourcesSupported = false;
 
 static constexpr bool g_MaterialMipMapsEnabled = true;
@@ -1064,6 +1065,7 @@ void TextureManager::Uninit()
     g_DeferredUploadReturns.clear();
     g_ReservedResourcesSupported = false;
     g_StreamingFrame = 1;
+    g_TouchedSrvFrame.clear();
     g_SingleFence.Reset();
     g_BatchFence.Reset();
     if (g_SingleFenceEvent)
@@ -1580,12 +1582,24 @@ void TextureManager::TouchTexture(int srvIndex)
         return;
     }
     lock_guard<mutex> lock(g_TextureMutex);
+    // 同じフレームでは、同じ SRV を一度だけ処理する（全テクスチャの線形探索を、描画ごとに繰り返さない）。
+    auto& touchedFrame = g_TouchedSrvFrame;
+    const size_t index = static_cast<size_t>(srvIndex);
+    if (index >= touchedFrame.size())
+    {
+        touchedFrame.resize(index + 1, 0);
+    }
+    if (touchedFrame[index] == g_StreamingFrame)
+    {
+        return;
+    }
     for (auto& pair : m_Textures)
     {
         auto& texture = pair.second;
         if (texture.SrvIndex == srvIndex && texture.Streaming)
         {
             texture.Streaming->LastTouchedFrame = g_StreamingFrame;
+            touchedFrame[index] = g_StreamingFrame;
             return;
         }
     }

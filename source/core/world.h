@@ -105,6 +105,12 @@ class World
         return Registry::GetEntitiesByType(ComponentTypeTraits<T>::value()...);
     }
 
+    // GetView<T...>() の結果が変わると値が変わる番号（結果から作ったものをキャッシュするときの鍵）
+    template <typename... T> static uint64_t GetViewStamp()
+    {
+        return Registry::GetQueryStamp(ComponentTypeTraits<T>::value()...);
+    }
+
     static void Update();
     static void WaitForFrameLimit();
     static float GetDeltaTime();

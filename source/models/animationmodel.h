@@ -3,11 +3,13 @@
 #include "main.h"
 #include "vector.h"
 #include <string>
+#include <string_view>
 #include <vector>
 #include <unordered_map>
 #include <array>
 #include <cstdint>
 
+#include "aclcompression.h"
 #include "cimport.h"
 #include "scene.h"
 #include "postprocess.h"
@@ -351,6 +353,21 @@ class AnimationModelResource
 
     unordered_map<string, const aiScene*> m_Animation{};
     unordered_map<string, VmdAnimation> m_VmdAnimations{};
+    // ACL で圧縮した VMD アニメーション（DX12_USE_ACL_ANIMATION=1 のときだけ。誤差が許容を超えたものは入らない）。
+    // 破棄するとトラックの登録も解除される。m_VmdAnimations のキー列を作り直す前に外すこと
+    unordered_map<string, unique_ptr<ACLCompression::AclDecompressor>> m_VmdAclClips{};
+    void BuildVmdAclClip(const string& animationName);
+    // VMD アニメーションの検索結果の小さなキャッシュ。m_VmdAnimations を変更したら m_VmdAnimationsVersion を進める
+    struct VmdLookupEntry
+    {
+        string Name;
+        const VmdAnimation* Animation = nullptr;
+        uint64_t Version = 0;
+    };
+    mutable array<VmdLookupEntry, 4> m_VmdLookupCache{};
+    mutable size_t m_VmdLookupNext = 0;
+    uint64_t m_VmdAnimationsVersion = 1;
+    const VmdAnimation* FindVmdAnimation(string_view name) const;
     unordered_map<string, uint32_t> m_BoneIndexMap{};
     unordered_map<string, Bone> m_Bone{};
     unordered_map<string, string> m_BoneParentMap{};

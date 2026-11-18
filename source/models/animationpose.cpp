@@ -61,10 +61,9 @@ aiNodeAnim* AnimationModelResource::FindNodeAnimChannelCached(aiAnimation* anima
 
 float AnimationModelResource::GetAnimationDuration(const string& name)
 {
-    const auto vmd = m_VmdAnimations.find(name);
-    if (vmd != m_VmdAnimations.end())
+    if (const VmdAnimation* vmd = FindVmdAnimation(name))
     {
-        return (static_cast<float>(vmd->second.MaxFrame) + 1.0f) / 30.0f;
+        return (static_cast<float>(vmd->MaxFrame) + 1.0f) / 30.0f;
     }
     const auto* animation = GetAnimation(name);
     if (!animation)
@@ -781,31 +780,18 @@ void AnimationModelResource::UpdateBoneMatrices(const char* animName1, float fra
     m_HasCachedLayeredPose = false;
     m_UseLayeredVmdIk = false;
 
-    string animationName1;
-    if (animName1)
-    {
-        animationName1 = animName1;
-    }
-    else
-    {
-        animationName1 = "";
-    }
-    string animationName2;
-    if (animName2)
-    {
-        animationName2 = animName2;
-    }
-    else
-    {
-        animationName2 = "";
-    }
+    const char* const name1 = animName1 ? animName1 : "";
+    const char* const name2 = animName2 ? animName2 : "";
     const float safeBlendRate = clamp(blendRate, 0.0f, 1.0f);
-    if (m_HasCachedPose && m_LastPoseAnimation1 == animationName1 && m_LastPoseAnimation2 == animationName2 &&
+    // 前回と同じポーズなら、名前の文字列を作らずに戻る（毎フレーム呼ばれる）
+    if (m_HasCachedPose && m_LastPoseAnimation1 == name1 && m_LastPoseAnimation2 == name2 &&
         fabsf(m_LastPoseFrame1 - frame1) <= 0.000001f && fabsf(m_LastPoseFrame2 - frame2) <= 0.000001f &&
         fabsf(m_LastPoseBlendRate - safeBlendRate) <= 0.000001f)
     {
         return;
     }
+    const string animationName1 = name1;
+    const string animationName2 = name2;
 
     auto cachePose = [&]() {
         m_LastPoseAnimation1 = animationName1;
@@ -818,16 +804,8 @@ void AnimationModelResource::UpdateBoneMatrices(const char* animName1, float fra
 
     const VmdAnimation* vmdAnimation1 = nullptr;
     const VmdAnimation* vmdAnimation2 = nullptr;
-    auto vmdIt1 = m_VmdAnimations.find(animationName1);
-    if (vmdIt1 != m_VmdAnimations.end())
-    {
-        vmdAnimation1 = &vmdIt1->second;
-    }
-    auto vmdIt2 = m_VmdAnimations.find(animationName2);
-    if (vmdIt2 != m_VmdAnimations.end())
-    {
-        vmdAnimation2 = &vmdIt2->second;
-    }
+    vmdAnimation1 = FindVmdAnimation(animationName1);
+    vmdAnimation2 = FindVmdAnimation(animationName2);
     if (vmdAnimation1 || vmdAnimation2)
     {
         UpdateVmdBoneMatrices(vmdAnimation1, frame1, vmdAnimation2, frame2, safeBlendRate);
@@ -950,7 +928,7 @@ void AnimationModelResource::UpdateBoneMatrices(const vector<AnimationPlaybackLa
     bool hasVmdAnimation = false;
     for (const AnimationPlaybackLayer& layer : animationLayers)
     {
-        if (m_VmdAnimations.find(layer.AnimationName) != m_VmdAnimations.end())
+        if (FindVmdAnimation(layer.AnimationName))
         {
             hasVmdAnimation = true;
             break;

@@ -16,9 +16,19 @@ namespace
 {
     uint64_t HashGeometry(const void* data, size_t size)
     {
+        // 8バイト単位の FNV-1a 系ハッシュ（1バイトずつより約8倍少ない反復）。バッチ分けのキーにだけ使う。
         uint64_t hash = 1469598103934665603ull;
         const auto* bytes = static_cast<const uint8_t*>(data);
-        for (size_t i = 0; i < size; ++i)
+        size_t i = 0;
+        for (; i + sizeof(uint64_t) <= size; i += sizeof(uint64_t))
+        {
+            uint64_t word;
+            memcpy(&word, bytes + i, sizeof(word));
+            hash ^= word;
+            hash *= 1099511628211ull;
+            hash ^= hash >> 29;
+        }
+        for (; i < size; ++i)
         {
             hash ^= bytes[i];
             hash *= 1099511628211ull;
@@ -240,9 +250,64 @@ namespace
         return constants;
     }
 
+    // BindAssetSlot が直前に確保した一時定数（フレームの先頭で破棄する）。
+    ConstantBuffer3D g_LastAssetSlotConstants{};
+    D3D12_GPU_DESCRIPTOR_HANDLE g_LastAssetSlotHandle{};
+    bool g_LastAssetSlotValid = false;
+
+    // 各定数スロットへ最後に書いた内容のハッシュ（CPU 側のみ。0 = 未書き込み）。
+    // 内容が同じなら、書き込み結合メモリ（アップロードヒープ）への約3KBのコピーを省く。
+    std::vector<uint64_t> g_PBRSlotHashes;
+    const void* g_PBRSlotHashBase = nullptr;
+
+    void StorePBRConstants(const void* base, UINT frameSlot, UINT totalSlots, UINT8* dst, const PBRConstants& constants)
+    {
+        if (g_PBRSlotHashBase != base || g_PBRSlotHashes.size() != totalSlots)
+        {
+            // バッファが作り直された：記録を捨てて、全スロットを書き直す。
+            g_PBRSlotHashBase = base;
+            g_PBRSlotHashes.assign(totalSlots, 0);
+        }
+        uint64_t hash = HashGeometry(&constants, sizeof(constants));
+        if (hash == 0)
+        {
+            hash = 1;
+        }
+        if (frameSlot < totalSlots)
+        {
+            if (g_PBRSlotHashes[frameSlot] == hash)
+            {
+                return;
+            }
+            g_PBRSlotHashes[frameSlot] = hash;
+        }
+        memcpy(dst, &constants, sizeof(constants));
+    }
+
     const MaterialComponent& GetDeferredLightingMaterial()
     {
         static MaterialComponent defaultMaterial{};
+        // 選んだエンティティを覚えておき、毎フレームの全走査を省く。
+        // 候補の追加・ShaderClass の変更に追従するため、一定回数ごとに選び直す。
+        static EntityID cachedEntity = g_kINVALID_ENTITY;
+        static ShaderClass cachedClass = ShaderClass::PBR;
+        static uint32_t callsSinceScan = 0;
+        constexpr uint32_t kRescanInterval = 30;
+        if (cachedEntity != g_kINVALID_ENTITY && callsSinceScan < kRescanInterval)
+        {
+            if (Registry::IsAlive(cachedEntity) && ComponentManager::HasComponent<MaterialComponent>(cachedEntity))
+            {
+                const auto& cached = ComponentManager::GetComponentUnchecked<MaterialComponent>(cachedEntity);
+                if (cached.ShaderClassMode == MaterialMode::Manual && cached.ShaderClass == cachedClass)
+                {
+                    ++callsSinceScan;
+                    return cached;
+                }
+            }
+        }
+        callsSinceScan = 0;
+        cachedEntity = g_kINVALID_ENTITY;
+
         EntityID fallbackEntity = g_kINVALID_ENTITY;
         EntityID litEntity = g_kINVALID_ENTITY;
         EntityID selfShadowEntity = g_kINVALID_ENTITY;
@@ -274,27 +339,32 @@ namespace
             }
         }
 
+        EntityID chosen = g_kINVALID_ENTITY;
         if (litEntity != g_kINVALID_ENTITY)
         {
-            return ComponentManager::GetComponentUnchecked<MaterialComponent>(litEntity);
+            chosen = litEntity;
         }
-
-        if (selfShadowEntity != g_kINVALID_ENTITY)
+        else if (selfShadowEntity != g_kINVALID_ENTITY)
         {
-            return ComponentManager::GetComponentUnchecked<MaterialComponent>(selfShadowEntity);
+            chosen = selfShadowEntity;
         }
-
-        if (toonEntity != g_kINVALID_ENTITY)
+        else if (toonEntity != g_kINVALID_ENTITY)
         {
-            return ComponentManager::GetComponentUnchecked<MaterialComponent>(toonEntity);
+            chosen = toonEntity;
         }
-
-        if (fallbackEntity != g_kINVALID_ENTITY)
+        else if (fallbackEntity != g_kINVALID_ENTITY)
         {
-            return ComponentManager::GetComponentUnchecked<MaterialComponent>(fallbackEntity);
+            chosen = fallbackEntity;
         }
 
-        return defaultMaterial;
+        if (chosen == g_kINVALID_ENTITY)
+        {
+            return defaultMaterial;
+        }
+        const auto& chosenMaterial = ComponentManager::GetComponentUnchecked<MaterialComponent>(chosen);
+        cachedEntity = chosen;
+        cachedClass = chosenMaterial.ShaderClass;
+        return chosenMaterial;
     }
 
 } // 名前空間
@@ -383,8 +453,7 @@ void MaterialBindings::SetMaterial(const EntityID entityID, const MaterialCompon
     {
         slot = 0;
     }
-    PBRConstants constants = BuildPBRConstantsFromMaterial(material);
-    static_assert(sizeof(constants) <= g_kPBR_CB_ALIGNED_SIZE,
+    static_assert(sizeof(PBRConstants) <= g_kPBR_CB_ALIGNED_SIZE,
                   "Material constants must fit within one per-entity frame slot");
     static_assert(offsetof(PBRConstants, AssetBaseColor) == 146 * 16);
     const auto textureHeap = FrameConstants::GetCbvHeap();
@@ -398,6 +467,7 @@ void MaterialBindings::SetMaterial(const EntityID entityID, const MaterialCompon
     if (material.RuntimeHandle != 0)
     {
         auto& runtime = MaterialManager::GetRuntime(material.RuntimeHandle);
+        MaterialManager::MarkUsed(runtime);
         if (!runtime.Constants)
         {
             const auto heap = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_UPLOAD);
@@ -415,22 +485,29 @@ void MaterialBindings::SetMaterial(const EntityID entityID, const MaterialCompon
         const auto frame = GraphicsDevice::GetFrameIndex();
         if (runtime.UploadedRevision[frame] != runtime.Revision)
         {
+            // 定数の構築（約3KB）は、このフレームスロットへ未アップロードのときだけ行う。
+            const PBRConstants constants = BuildPBRConstantsFromMaterial(material);
             memcpy(runtime.MappedConstants + frame * g_kPBR_CB_ALIGNED_SIZE, &constants, sizeof(constants));
             runtime.UploadedRevision[frame] = runtime.Revision;
+        }
+        else if (material.Noise[0].Width != 0)
+        {
+            NoiseCacheBindings::Request(); // 構築を省いても、ノイズキャッシュの要求は従来どおり行う。
         }
         m_CommandList->SetGraphicsRootConstantBufferView(3, runtime.Constants->GetGPUVirtualAddress() +
                                                                 frame * g_kPBR_CB_ALIGNED_SIZE);
         return;
     }
 
+    const PBRConstants constants = BuildPBRConstantsFromMaterial(material);
     const UINT frameSlot = GraphicsDevice::GetFrameIndex() * g_kPBR_CB_SLOT_COUNT + slot;
     auto* dst = static_cast<UINT8*>(m_pPBRCbvDataBegin) + frameSlot * g_kPBR_CB_ALIGNED_SIZE;
-    memcpy(dst, &constants, sizeof(constants));
+    StorePBRConstants(m_pPBRCbvDataBegin, frameSlot, g_kPBR_CB_TOTAL_SLOT_COUNT, dst, constants);
     m_CommandList->SetGraphicsRootConstantBufferView(3, GetPBRConstantBufferAddress(slot));
 }
 
 bool MaterialBindings::SetPreviewMaterial(const MaterialComponent& material, ID3D12Resource* buffer, UINT textureBase,
-                                          UINT partIndex, UINT partsPerFrame)
+                                          UINT partIndex, UINT partsPerFrame, uint8_t* persistentMapping)
 {
     if (!buffer)
     {
@@ -460,14 +537,17 @@ bool MaterialBindings::SetPreviewMaterial(const MaterialComponent& material, ID3
     constants.LiveToonTextures.x = previewToonOffset(constants.LiveToonTextures.x);
     constants.LiveToonTextures.y = previewToonOffset(constants.LiveToonTextures.y);
     constants.LiveToonTextures.z = previewToonOffset(constants.LiveToonTextures.z);
-    uint8_t* mapped = nullptr;
-    if (FAILED(buffer->Map(0, nullptr, reinterpret_cast<void**>(&mapped))))
+    uint8_t* mapped = persistentMapping;
+    if (!mapped && FAILED(buffer->Map(0, nullptr, reinterpret_cast<void**>(&mapped))))
     {
         return false;
     }
     const auto frameOffset = (GraphicsDevice::GetFrameIndex() * partsPerFrame + partIndex) * g_kPBR_CB_ALIGNED_SIZE;
     memcpy(mapped + frameOffset, &constants, sizeof(constants));
-    buffer->Unmap(0, nullptr);
+    if (!persistentMapping)
+    {
+        buffer->Unmap(0, nullptr);
+    }
     m_CommandList->SetGraphicsRootConstantBufferView(3, buffer->GetGPUVirtualAddress() + frameOffset);
     m_CommandList->SetGraphicsRootDescriptorTable(
         18, CD3DX12_GPU_DESCRIPTOR_HANDLE(FrameConstants::GetCbvHeap()->GetGPUDescriptorHandleForHeapStart(),
@@ -477,6 +557,23 @@ bool MaterialBindings::SetPreviewMaterial(const MaterialComponent& material, ID3
 
 uint64_t MaterialBindings::GetMaterialBatchHash(const MaterialComponent& material)
 {
+    // アセットマテリアルの定数は Binding から作られ、変更のたびに Revision が進む（SetMaterial のアップロード判定と同じ前提）。
+    // 約3KBの定数を作って全バイトをハッシュする代わりに、ハンドルとリビジョンで識別する。
+    if (material.RuntimeHandle != 0 && !material.LiveSurfaceOverride)
+    {
+        if (const auto* runtime = MaterialManager::FindRuntime(material.RuntimeHandle))
+        {
+            if (material.Noise[0].Width != 0)
+            {
+                NoiseCacheBindings::Request(); // 定数の構築を省いても、ノイズキャッシュの要求は従来どおり行う。
+            }
+            uint64_t hash = 0x9e3779b97f4a7c15ull;
+            hash ^= material.RuntimeHandle + 0x9e3779b97f4a7c15ull + (hash << 6) + (hash >> 2);
+            hash ^= runtime->Revision + 0x9e3779b97f4a7c15ull + (hash << 6) + (hash >> 2);
+            return hash;
+        }
+    }
+
     const PBRConstants constants = BuildPBRConstantsFromMaterial(material);
     uint64_t hash = HashGeometry(&constants, sizeof(constants));
 
@@ -539,7 +636,18 @@ void MaterialBindings::BindAssetSlot(EntityID entity, const MaterialComponent& m
             constants.MaterialIsTransparent |= 2;
         }
     }
-    m_CommandList->SetGraphicsRootDescriptorTable(0, FrameConstants::AllocateTransientConstantBuffer(constants));
+    // 直前に確保した一時定数と内容が同じなら（同じエンティティの複数セクションが同じマテリアルを使う場合など）、
+    // 新しく確保せずにそのハンドルを使い回す。一時定数は1フレームの数に限りがあり、確保のたびにコピーも発生する。
+    if (!g_LastAssetSlotValid || memcmp(&g_LastAssetSlotConstants, &constants, sizeof(constants)) != 0)
+    {
+        g_LastAssetSlotHandle = FrameConstants::AllocateTransientConstantBuffer(constants);
+        g_LastAssetSlotValid = g_LastAssetSlotHandle.ptr != 0;
+        if (g_LastAssetSlotValid)
+        {
+            memcpy(&g_LastAssetSlotConstants, &constants, sizeof(constants));
+        }
+    }
+    m_CommandList->SetGraphicsRootDescriptorTable(0, g_LastAssetSlotHandle);
     SetMaterial(entity, material);
     int base = TextureManager::GetDefaultTextureIndex();
     int normal = base;
@@ -570,14 +678,26 @@ void MaterialBindings::BindAssetSlot(EntityID entity, const MaterialComponent& m
     }
 }
 
+void MaterialBindings::BeginFrame()
+{
+    // 一時定数のスロットがフレームの先頭で巻き戻るので、使い回しのキャッシュも捨てる。
+    g_LastAssetSlotValid = false;
+}
+
+void MaterialBindings::ResetPBRSlotCache()
+{
+    g_PBRSlotHashes.clear();
+    g_PBRSlotHashBase = nullptr;
+}
+
 void MaterialBindings::UpdateDeferredLightingMaterial()
 {
     if (m_pPBRCbvDataBegin)
     {
         PBRConstants pbrConstants = BuildPBRConstantsFromMaterial(GetDeferredLightingMaterial());
-        auto* pbrDst = static_cast<UINT8*>(m_pPBRCbvDataBegin) +
-                       GraphicsDevice::GetFrameIndex() * g_kPBR_CB_SLOT_COUNT * g_kPBR_CB_ALIGNED_SIZE;
-        memcpy(pbrDst, &pbrConstants, sizeof(pbrConstants));
+        const UINT frameSlot = GraphicsDevice::GetFrameIndex() * g_kPBR_CB_SLOT_COUNT;
+        auto* pbrDst = static_cast<UINT8*>(m_pPBRCbvDataBegin) + frameSlot * g_kPBR_CB_ALIGNED_SIZE;
+        StorePBRConstants(m_pPBRCbvDataBegin, frameSlot, g_kPBR_CB_TOTAL_SLOT_COUNT, pbrDst, pbrConstants);
     }
 }
 

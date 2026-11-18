@@ -53,6 +53,21 @@ namespace
     UINT previousSize = 128;
     uint64_t cacheHits = 0;
 
+    // 逆依存の索引：テクスチャ（依存先）→ それを使うマテリアルのエントリー。
+    // 古くなった項目（エントリーの削除・依存の変更）は、引くときに取り除く。
+    std::unordered_map<AssetHandle, std::unordered_set<AssetHandle>> dependents;
+
+    // MarkDirty の遅延：編集中（ドラッグなど）は呼ばれるたびに再生成をやり直さず、
+    // 最後の呼び出しから kDirtyQuietFrames、または最初の呼び出しから kDirtyMaxFrames 経ってから反映する。
+    struct PendingDirty
+    {
+        uint64_t First = 0;
+        uint64_t Last = 0;
+    };
+    std::unordered_map<AssetHandle, PendingDirty> pendingDirty;
+    constexpr uint64_t kDirtyQuietFrames = 20;
+    constexpr uint64_t kDirtyMaxFrames = 90;
+
     uint64_t SourceVersion(const std::filesystem::path& path)
     {
         auto version = ThumbnailRenderer::SourceRevision(path) ^
@@ -260,6 +275,13 @@ namespace
                 return input;
             }
             entry.Dependencies = input.Material.Textures;
+            for (const auto dependency : entry.Dependencies)
+            {
+                if (dependency)
+                {
+                    dependents[dependency].insert(handle);
+                }
+            }
             for (size_t slot = 0; slot < input.Textures.size(); ++slot)
             {
                 auto& source = input.Textures[slot];
@@ -345,6 +367,62 @@ namespace
             AssetThumbnailManager::MarkDirty(handle);
         }
     }
+
+    // 再生成の要求を実際に反映する（遅延なし）
+    void ApplyDirty(AssetHandle guid)
+    {
+        cache.MarkDirty(guid);
+        if (const auto found = entries.find(guid); found != entries.end())
+        {
+            found->second.ForceRegenerate = true;
+            if (MaterialManager::Registry().TypeOf(guid) == AssetType::Texture)
+            {
+                found->second.ChangedSource = true;
+            }
+        }
+        // 逆依存関係は要求されたマテリアルだけを対象とし、プロジェクト全体は走査しない。
+        const auto users = dependents.find(guid);
+        if (users == dependents.end())
+        {
+            return;
+        }
+        for (auto current = users->second.begin(); current != users->second.end();)
+        {
+            const auto entry = entries.find(*current);
+            if (entry == entries.end() ||
+                std::find(entry->second.Dependencies.begin(), entry->second.Dependencies.end(), guid) ==
+                    entry->second.Dependencies.end())
+            {
+                current = users->second.erase(current); // 古い項目
+                continue;
+            }
+            entry->second.ForceRegenerate = true;
+            cache.MarkDirty(*current);
+            ++current;
+        }
+    }
+
+    // 編集が落ち着いた（または長く続いている）項目を反映する
+    void FlushPendingDirty()
+    {
+        if (pendingDirty.empty())
+        {
+            return;
+        }
+        std::vector<AssetHandle> due;
+        for (const auto& [handle, pending] : pendingDirty)
+        {
+            if (frame >= pending.Last + kDirtyQuietFrames || frame >= pending.First + kDirtyMaxFrames)
+            {
+                due.push_back(handle);
+            }
+        }
+        for (const auto handle : due)
+        {
+            pendingDirty.erase(handle);
+            ApplyDirty(handle);
+        }
+    }
 }
 
 ThumbnailSettings& AssetThumbnailManager::Settings()
@@ -396,25 +474,13 @@ ThumbnailHandle AssetThumbnailManager::Request(AssetHandle guid, ThumbnailPriori
 
 void AssetThumbnailManager::MarkDirty(AssetHandle guid)
 {
-    cache.MarkDirty(guid);
-    if (const auto found = entries.find(guid); found != entries.end())
+    // 編集中は呼ばれ続けるので、反映は BeginFrame の FlushPendingDirty に任せる（編集が落ち着いてから再生成）。
+    auto& pending = pendingDirty[guid];
+    if (pending.First == 0 && pending.Last == 0)
     {
-        found->second.ForceRegenerate = true;
-        if (MaterialManager::Registry().TypeOf(guid) == AssetType::Texture)
-        {
-            found->second.ChangedSource = true;
-        }
+        pending.First = frame;
     }
-    // 逆依存関係は要求されたマテリアルだけを対象とし、プロジェクト全体は走査しない。
-    for (auto& [handle, entry] : entries)
-    {
-        if (std::find(entry.Dependencies.begin(), entry.Dependencies.end(), guid) == entry.Dependencies.end())
-        {
-            continue;
-        }
-        entry.ForceRegenerate = true;
-        cache.MarkDirty(handle);
-    }
+    pending.Last = frame;
 }
 
 void AssetThumbnailManager::Remove(AssetHandle guid)
@@ -426,7 +492,8 @@ void AssetThumbnailManager::Remove(AssetHandle guid)
         entries.erase(found);
     }
     cache.Remove(guid);
-    MarkDirty(guid);
+    pendingDirty.erase(guid);
+    ApplyDirty(guid); // 削除は遅らせずに反映する
 }
 
 uint64_t AssetThumbnailManager::MemoryBytes()
@@ -457,6 +524,7 @@ uint64_t AssetThumbnailManager::MemoryBytes()
 void AssetThumbnailManager::BeginFrame(uint64_t frameIndex)
 {
     frame = frameIndex;
+    FlushPendingDirty();
     cache.BeginFrame(frame);
     EditorDescriptors::Collect();
     ThumbnailRenderer::Collect();
@@ -774,6 +842,8 @@ void AssetThumbnailManager::Shutdown()
     }
     writes.clear();
     entries.clear();
+    dependents.clear();
+    pendingDirty.clear();
     retired.clear();
     active.reset();
     prepared.reset();

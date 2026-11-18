@@ -1322,17 +1322,44 @@ string ImGuiManager::MakeDuplicateName(const string& sourceName)
         }
     }
 
-    unordered_set<string> usedNames;
+    // 全エンティティの名前を集合に入れ直さず、「<基準名> (数字)」の形の名前から使用済みの番号だけを拾う。
+    // 番号は to_string の形（先頭に 0 を付けない）だけを使用済みとみなす（従来の完全一致と同じ判定）。
+    const string prefix = baseName + " (";
+    unordered_set<int> usedIndices;
     for (EntityID entity : World::GetView<NameComponent>())
     {
-        usedNames.insert(ComponentManager::GetComponentUnchecked<NameComponent>(entity).Name);
+        const string& name = ComponentManager::GetComponentUnchecked<NameComponent>(entity).Name;
+        if (name.size() <= prefix.size() + 1 || name.back() != ')' || name.compare(0, prefix.size(), prefix) != 0)
+        {
+            continue;
+        }
+        const size_t digitsBegin = prefix.size();
+        const size_t digitsEnd = name.size() - 1;
+        if (name[digitsBegin] == '0' || digitsEnd - digitsBegin > 5)
+        {
+            continue; // 先頭が 0、または 100000 以上
+        }
+        int value = 0;
+        bool digits = true;
+        for (size_t i = digitsBegin; i < digitsEnd; ++i)
+        {
+            if (!isdigit(static_cast<unsigned char>(name[i])))
+            {
+                digits = false;
+                break;
+            }
+            value = value * 10 + (name[i] - '0');
+        }
+        if (digits && value < 100000)
+        {
+            usedIndices.insert(value);
+        }
     }
     for (int index = 1; index < 100000; ++index)
     {
-        string candidate = baseName + " (" + to_string(index) + ")";
-        if (usedNames.find(candidate) == usedNames.end())
+        if (usedIndices.find(index) == usedIndices.end())
         {
-            return candidate;
+            return baseName + " (" + to_string(index) + ")";
         }
     }
     return baseName + " (copy)";
@@ -1544,9 +1571,26 @@ void ImGuiManager::PickEntityFromMouse()
         }
 
         auto& transform = ComponentManager::GetComponentUnchecked<TransformComponent>(entity);
+        const XMMATRIX worldMatrix = BuildWorldMatrix(transform);
+        // ブロードフェーズ：ワールド空間の外接球とレイ（直線）の距離で、明らかに外れるものを先に除く。
+        // 外接球の半径 = ローカルの半対角線 × 最大スケール。直線との距離が半径より大きければ、レイは箱に当たらない。
+        {
+            const XMVECTOR sphereCenter = XMVector3Transform(XMLoadFloat3(&center), worldMatrix);
+            const float maxScale = (std::max)({XMVectorGetX(XMVector3Length(worldMatrix.r[0])),
+                                               XMVectorGetX(XMVector3Length(worldMatrix.r[1])),
+                                               XMVectorGetX(XMVector3Length(worldMatrix.r[2]))});
+            const float radius = XMVectorGetX(XMVector3Length(XMLoadFloat3(&extents))) * maxScale * 1.001f + 0.0001f;
+            const XMVECTOR toCenter = XMVectorSubtract(sphereCenter, nearPoint);
+            const float along = XMVectorGetX(XMVector3Dot(toCenter, rayDir));
+            const float distanceSquared = XMVectorGetX(XMVector3LengthSq(toCenter)) - along * along;
+            if (distanceSquared > radius * radius)
+            {
+                continue;
+            }
+        }
         BoundingOrientedBox localBox(center, extents, XMFLOAT4(0.0f, 0.0f, 0.0f, 1.0f));
         BoundingOrientedBox worldBox;
-        localBox.Transform(worldBox, BuildWorldMatrix(transform));
+        localBox.Transform(worldBox, worldMatrix);
 
         float distance = 0.0f;
         if (worldBox.Intersects(nearPoint, rayDir, distance))
@@ -1920,15 +1964,29 @@ string ImGuiManager::GetSceneDisplayName()
 vector<EntityID> ImGuiManager::CollectSceneEntities()
 {
     const EntityID editorCamera = Camera::GetEditorCameraEntity();
-    vector<EntityID> entities;
-    for (EntityID entity : World::GetView<TransformComponent>()) // EntityID昇順
+    // Transform / TerrainChunk の追加・削除とエディターカメラが変わらない間は、前回の結果を使う
+    // （毎回の全エンティティの走査と判定をやめる）。呼び出し側が結果を変更・保持しても影響しないよう、コピーを返す。
+    static vector<EntityID> cached;
+    static uint64_t cachedTransformStamp = UINT64_MAX;
+    static uint64_t cachedTerrainStamp = UINT64_MAX;
+    static EntityID cachedCamera = g_kINVALID_ENTITY;
+    const uint64_t transformStamp = World::GetViewStamp<TransformComponent>();
+    const uint64_t terrainStamp = World::GetViewStamp<TerrainChunkComponent>();
+    if (transformStamp != cachedTransformStamp || terrainStamp != cachedTerrainStamp || editorCamera != cachedCamera)
     {
-        if (entity != editorCamera && !ComponentManager::HasComponent<TerrainChunkComponent>(entity))
+        cached.clear();
+        for (EntityID entity : World::GetView<TransformComponent>()) // EntityID昇順
         {
-            entities.push_back(entity);
+            if (entity != editorCamera && !ComponentManager::HasComponent<TerrainChunkComponent>(entity))
+            {
+                cached.push_back(entity);
+            }
         }
+        cachedTransformStamp = transformStamp;
+        cachedTerrainStamp = terrainStamp;
+        cachedCamera = editorCamera;
     }
-    return entities;
+    return cached;
 }
 
 uint64_t ImGuiManager::ComputeSceneHash()

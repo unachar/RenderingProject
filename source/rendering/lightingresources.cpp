@@ -32,6 +32,7 @@
 #include <climits>
 #include "frameconstants.h"
 #include "materialbindings.h"
+#include "instancingsystem.h"
 #include "shadowpageregions.h"
 
 namespace
@@ -1252,6 +1253,8 @@ void LightingResources::BeginFrame()
     RenderCulling::BeginFrame(g_FrameSerial);
     g_LightCacheValid = false;
     m_TransientCbSlot = 0;
+    MaterialBindings::BeginFrame(); // 一時定数の使い回しキャッシュを捨てる
+    InstancingSystem::BeginFrame(); // "Sky" エンティティの一覧を作り直す
     RebuildLightCache();
     const auto& memory = GpuMemoryBudget::Options;
     // VSM page addressing retains its logical 2048 grid. Conventional maps can use 1024.

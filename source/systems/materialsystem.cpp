@@ -203,22 +203,24 @@ void MaterialSystem::Update()
         }
     };
 
-    auto staticMaterialEntities = World::GetView<MaterialComponent, StaticModelComponent>();
-    for (EntityID i : staticMaterialEntities)
-    {
-        resolveStaticModelTexture(i);
-    }
-
-    auto animMaterialEntities = World::GetView<MaterialComponent, AnimationModelComponent>();
-    for (EntityID i : animMaterialEntities)
-    {
-        resolveAnimModelTexture(i);
-    }
-
+    // 3回に分けていたビューの走査を1回にまとめる。テクスチャ未解決（TextureID < 0）のときだけ、
+    // 静的モデル → アニメーションモデル → エラーテクスチャの順に解決する（従来と同じ順序）。
     auto materialEntities = World::GetView<MaterialComponent>();
     for (EntityID i : materialEntities)
     {
         auto& mat = ComponentManager::GetComponentUnchecked<MaterialComponent>(i);
+        if (mat.TextureID >= 0)
+        {
+            continue;
+        }
+        if (ComponentManager::HasComponent<StaticModelComponent>(i))
+        {
+            resolveStaticModelTexture(i);
+        }
+        if (ComponentManager::HasComponent<AnimationModelComponent>(i))
+        {
+            resolveAnimModelTexture(i);
+        }
         if (mat.TextureID < 0)
         {
             GpuSceneChanges::Notify(i, GpuSceneDirtyFlags::Material);

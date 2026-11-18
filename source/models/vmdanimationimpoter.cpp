@@ -532,8 +532,113 @@ void SampleVmdBoneTrack(const vector<VmdKeyframe>* keys, float currentFrame, aiQ
     SampleVmdBoneTrackCached(keys, currentFrame, cursor, outRotation, outPosition);
 }
 
+namespace
+{
+    struct CompressedTrackRef
+    {
+        VmdCompressedTrackSource* Source = nullptr;
+        uint32_t Track = 0;
+    };
+    unordered_map<const void*, CompressedTrackRef> g_CompressedTracks;
+    uint64_t g_CompressedGeneration = 1; // 登録 / 解除のたびに進める（カーソルの解決結果を無効にする）
+
+    // keys が圧縮トラックなら、カーソルに解決結果を入れて true を返す。何も登録されていなければ即 false（通常の経路）
+    bool ResolveCompressedTrack(const void* keys, VmdTrackSampleCursor& cursor)
+    {
+        if (g_CompressedTracks.empty() || !keys)
+        {
+            return false;
+        }
+        if (cursor.CompressedKeys != keys || cursor.CompressedGeneration != g_CompressedGeneration)
+        {
+            cursor.CompressedKeys = keys;
+            cursor.CompressedGeneration = g_CompressedGeneration;
+            const auto found = g_CompressedTracks.find(keys);
+            if (found == g_CompressedTracks.end())
+            {
+                cursor.CompressedSource = nullptr;
+            }
+            else
+            {
+                cursor.CompressedSource = found->second.Source;
+                cursor.CompressedTrack = found->second.Track;
+            }
+        }
+        return cursor.CompressedSource != nullptr;
+    }
+
+    void SampleBoneTrackLegacy(const vector<VmdKeyframe>* keys, float currentFrame, VmdTrackSampleCursor& cursor,
+                               aiQuaternion& outRotation, aiVector3D& outPosition);
+    float SampleMorphTrackLegacy(const vector<VmdScalarKeyframe>* keys, float currentFrame,
+                                 VmdTrackSampleCursor& cursor);
+}
+
+void RegisterVmdCompressedBoneTrack(const vector<VmdKeyframe>* keys, VmdCompressedTrackSource* source, uint32_t track)
+{
+    if (keys && source)
+    {
+        g_CompressedTracks[keys] = {source, track};
+        ++g_CompressedGeneration;
+    }
+}
+
+void RegisterVmdCompressedMorphTrack(const vector<VmdScalarKeyframe>* keys, VmdCompressedTrackSource* source,
+                                     uint32_t track)
+{
+    if (keys && source)
+    {
+        g_CompressedTracks[keys] = {source, track};
+        ++g_CompressedGeneration;
+    }
+}
+
+void UnregisterVmdCompressedTrack(const void* keys)
+{
+    if (g_CompressedTracks.erase(keys) != 0)
+    {
+        ++g_CompressedGeneration;
+    }
+}
+
+void SampleVmdBoneTrackRaw(const vector<VmdKeyframe>* keys, float currentFrame, aiQuaternion& outRotation,
+                           aiVector3D& outPosition)
+{
+    VmdTrackSampleCursor cursor{};
+    SampleBoneTrackLegacy(keys, currentFrame, cursor, outRotation, outPosition);
+}
+
+float SampleVmdMorphTrackRaw(const vector<VmdScalarKeyframe>* keys, float currentFrame)
+{
+    VmdTrackSampleCursor cursor{};
+    return SampleMorphTrackLegacy(keys, currentFrame, cursor);
+}
+
 void SampleVmdBoneTrackCached(const vector<VmdKeyframe>* keys, float currentFrame, VmdTrackSampleCursor& cursor,
                               aiQuaternion& outRotation, aiVector3D& outPosition)
+{
+    if (ResolveCompressedTrack(keys, cursor) &&
+        cursor.CompressedSource->SampleBoneTrack(cursor.CompressedTrack, currentFrame, outRotation, outPosition))
+    {
+        return;
+    }
+    SampleBoneTrackLegacy(keys, currentFrame, cursor, outRotation, outPosition);
+}
+
+float SampleVmdMorphTrackCached(const vector<VmdScalarKeyframe>* keys, float currentFrame, VmdTrackSampleCursor& cursor)
+{
+    float value = 0.0f;
+    if (ResolveCompressedTrack(keys, cursor) &&
+        cursor.CompressedSource->SampleMorphTrack(cursor.CompressedTrack, currentFrame, value))
+    {
+        return value;
+    }
+    return SampleMorphTrackLegacy(keys, currentFrame, cursor);
+}
+
+namespace
+{
+void SampleBoneTrackLegacy(const vector<VmdKeyframe>* keys, float currentFrame, VmdTrackSampleCursor& cursor,
+                           aiQuaternion& outRotation, aiVector3D& outPosition)
 {
     outRotation = aiQuaternion(1.0f, 0.0f, 0.0f, 0.0f);
     outPosition = aiVector3D(0.0f, 0.0f, 0.0f);
@@ -582,13 +687,17 @@ void SampleVmdBoneTrackCached(const vector<VmdKeyframe>* keys, float currentFram
     outRotation.Normalize();
 }
 
+} // namespace
+
 float SampleVmdMorphTrack(const vector<VmdScalarKeyframe>* keys, float currentFrame)
 {
     VmdTrackSampleCursor cursor{};
     return SampleVmdMorphTrackCached(keys, currentFrame, cursor);
 }
 
-float SampleVmdMorphTrackCached(const vector<VmdScalarKeyframe>* keys, float currentFrame, VmdTrackSampleCursor& cursor)
+namespace
+{
+float SampleMorphTrackLegacy(const vector<VmdScalarKeyframe>* keys, float currentFrame, VmdTrackSampleCursor& cursor)
 {
     if (!keys || keys->empty())
     {
@@ -617,6 +726,7 @@ float SampleVmdMorphTrackCached(const vector<VmdScalarKeyframe>* keys, float cur
         (currentFrame - static_cast<float>(prev.Frame)) / static_cast<float>(next.Frame - prev.Frame), 0.0f, 1.0f);
     return prev.Value * (1.0f - factor) + next.Value * factor;
 }
+} // namespace
 
 bool SampleVmdIkTrack(const vector<VmdIkKeyframe>* keys, float currentFrame)
 {

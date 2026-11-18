@@ -430,10 +430,25 @@ MaterialGraphVmOutput EvaluateMaterialGraphVm(uint programSlot, MaterialGraphVmI
                                     : SafeNormalizeCommon(mul((float3x3)input.ObjectToWorld, normal), normal); // n_local ∝ n_world · Mᵀ
 
     float4 R[MG_VM_REGS];
+#ifdef MG_VM_FULL_REGISTER_INIT
+    // 全レジスタを 0 にする（従来の動作）。下の部分初期化で DXC が警告（-WX でエラー）を出す場合は、これを定義する
     [unroll] for (uint r = 0; r < MG_VM_REGS; ++r)
     {
         R[r] = 0;
     }
+#else
+    // プログラムが使うレジスタだけを 0 にする（ヘッダー w の bit 8 以上 = 使うレジスタ数。命令は割り当てたレジスタしか読まない）。
+    // 値が無い（0）場合は、従来どおり全レジスタを初期化する
+    uint registerCount = ((uint)header.w) >> 8u;
+    if (registerCount == 0u || registerCount > MG_VM_REGS)
+    {
+        registerCount = MG_VM_REGS;
+    }
+    [loop] for (uint r = 0; r < registerCount; ++r)
+    {
+        R[r] = 0;
+    }
+#endif
 
     [loop] for (uint stepIndex = 0; stepIndex < MG_VM_MAX_STEPS && pc < end; ++stepIndex)
     {
@@ -444,7 +459,12 @@ MaterialGraphVmOutput EvaluateMaterialGraphVm(uint programSlot, MaterialGraphVmI
         uint argTexels = (uint)head.w;
         uint4 i0 = argTexels > 0u ? (uint4)clamp(program.Load(int3((int)(pc + 1u), MG_VM_ROW, 0)), 0.0f, MG_VM_REGS - 1.0f)
                                   : uint4(0, 0, 0, 0);
-        float4 imm = program.Load(int3((int)(pc + 1u + argTexels), MG_VM_ROW, 0));
+        // 即値のテクセルが無い命令（長さ = 1 + 引数テクセル）では、次の命令の先頭を読んでしまうので読まない
+        float4 imm = float4(0, 0, 0, 0);
+        if (instructionTexels > 1u + argTexels)
+        {
+            imm = program.Load(int3((int)(pc + 1u + argTexels), MG_VM_ROW, 0));
+        }
         float4 a = R[i0.x];
         float4 b = R[i0.y];
         float4 c = R[i0.z];
@@ -753,6 +773,8 @@ MaterialGraphVmOutput EvaluateMaterialGraphVm(uint programSlot, MaterialGraphVmI
                 result = a;
                 if (b.z <= 0 || c.x <= 0) break;
                 int steps = (int)clamp(d.x, 8, 64);
+                // 正面から見るほど（b.z = 接空間の視線の z 成分が 1 に近いほど）少ないステップで足りる。斜めでは指定のステップ数のまま
+                steps = max(8, (int)lerp((float)steps, (float)steps * 0.25f, saturate(b.z)));
                 float2 delta = b.xy * clamp(c.x, 0, 0.2) / max(b.z, 0.1) / steps;
                 float previous = 0;
                 for (int i = 0; i <= steps; ++i)
@@ -845,7 +867,10 @@ MaterialGraphVmOutput EvaluateMaterialGraphVm(uint programSlot, MaterialGraphVmI
                 // ProcStudio::VolumeFromImage と同じ重ね方（imm：テクスチャ, シード下位, シード上位, グレー）
                 Texture2D source = LoadMaterialTexture((uint)imm.x);
                 uint seed = MGVM_Seed(imm.y, imm.z);
-                int octaves = clamp((int)b.x, 1, 6);
+                // 遠くでは細かいオクターブは寄与が小さく（振幅は 0.5^オクターブ）画素より細かくなるので、距離に応じて上限を下げる
+                float cameraDistance = length(input.WorldPos - input.CameraPos);
+                int octaveCap = cameraDistance > 60.0f ? 3 : (cameraDistance > 20.0f ? 4 : 6);
+                int octaves = clamp((int)b.x, 1, octaveCap);
                 float3 p = a.xyz;
                 float4 sum = 0;
                 float norm = 0;

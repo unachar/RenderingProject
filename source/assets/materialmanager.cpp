@@ -22,6 +22,21 @@ namespace
     unordered_map<AssetHandle, unique_ptr<MaterialRuntime>> runtimes;
     AssetRegistry registry;
     bool sceneHasAssets = false;
+
+    // 直前に引いたランタイムを覚えておく（同じマテリアルを続けて引くことが多い描画ループ向け）。
+    // ランタイムは unique_ptr で保持され、Shutdown 以外では消えない。Shutdown で世代を進めて無効化する。
+    uint32_t runtimeCacheGeneration = 1;
+    struct LastRuntimeLookup
+    {
+        AssetHandle Handle = 0;
+        MaterialRuntime* Runtime = nullptr;
+        uint32_t Generation = 0;
+    };
+    thread_local LastRuntimeLookup lastRuntimeLookup;
+
+    // 描画時評価で最後に使われたフレーム（UpdateGraphPrograms のフレーム番号）。時刻の更新対象を絞るのに使う。
+    uint64_t graphFrame = 1;
+    constexpr uint64_t kGraphIdleFrames = 30;
 }
 
 bool SceneHasMaterialAssets()
@@ -42,6 +57,7 @@ void MaterialManager::Init()
 void MaterialManager::Shutdown()
 {
     runtimes.clear();
+    ++runtimeCacheGeneration;
     sceneHasAssets = false;
 }
 
@@ -95,9 +111,15 @@ void MaterialManager::Refresh()
 
 MaterialRuntime& MaterialManager::GetRuntime(AssetHandle handle)
 {
+    if (lastRuntimeLookup.Runtime && lastRuntimeLookup.Handle == handle &&
+        lastRuntimeLookup.Generation == runtimeCacheGeneration)
+    {
+        return *lastRuntimeLookup.Runtime;
+    }
     const auto found = runtimes.find(handle);
     if (found != runtimes.end())
     {
+        lastRuntimeLookup = {handle, found->second.get(), runtimeCacheGeneration};
         return *found->second;
     }
     auto runtime = make_unique<MaterialRuntime>();
@@ -121,8 +143,18 @@ MaterialRuntime& MaterialManager::GetRuntime(AssetHandle handle)
 
 const MaterialRuntime* MaterialManager::FindRuntime(AssetHandle handle)
 {
+    if (lastRuntimeLookup.Runtime && lastRuntimeLookup.Handle == handle &&
+        lastRuntimeLookup.Generation == runtimeCacheGeneration)
+    {
+        return lastRuntimeLookup.Runtime;
+    }
     const auto found = runtimes.find(handle);
-    return found == runtimes.end() ? nullptr : found->second.get();
+    if (found == runtimes.end())
+    {
+        return nullptr;
+    }
+    lastRuntimeLookup = {handle, found->second.get(), runtimeCacheGeneration};
+    return found->second.get();
 }
 
 MaterialComponent MaterialManager::BuildPreviewBinding(
@@ -214,7 +246,7 @@ std::vector<ID3D12Resource*> MaterialManager::DisplacementTextures()
     return result;
 }
 
-void MaterialManager::UpdateBinding(MaterialRuntime& runtime, const MaterialAssetData& material)
+void MaterialManager::UpdateBinding(MaterialRuntime& runtime, const MaterialAssetData& material, bool revalidatePaths)
 {
     array<int, static_cast<size_t>(MaterialTextureSlot::Count)> descriptors;
     descriptors.fill(-1);
@@ -222,6 +254,14 @@ void MaterialManager::UpdateBinding(MaterialRuntime& runtime, const MaterialAsse
     const auto noise = runtime.NoiseSources.Update(registry, material, sourceError);
     for (size_t slot = 0; slot < descriptors.size(); ++slot)
     {
+        // 編集（値の変更）では、すでに解決済みのテクスチャのパスを引き直さない。
+        // ファイルの移動・削除は Refresh（revalidatePaths = true）が検出する。
+        if (!revalidatePaths && material.Textures[slot] != 0 && runtime.BoundData.Textures[slot] == material.Textures[slot] &&
+            !runtime.TexturePaths[slot].empty() && runtime.TextureDescriptors[slot] >= 0)
+        {
+            descriptors[slot] = runtime.TextureDescriptors[slot];
+            continue;
+        }
         const auto path = registry.Resolve(material.Textures[slot]);
         if (!path.empty() && registry.TypeOf(material.Textures[slot]) == AssetType::Texture)
         {
@@ -259,8 +299,16 @@ void MaterialManager::UpdateBinding(MaterialRuntime& runtime, const MaterialAsse
             runtime.TexturePaths[slot].clear();
         }
     }
-    const auto displacementPath = registry.Resolve(material.DisplacementMap);
-    if (displacementPath.empty() || registry.TypeOf(material.DisplacementMap) != AssetType::Texture)
+    const bool displacementResolved = !revalidatePaths && material.DisplacementMap != 0 &&
+                                      runtime.BoundData.DisplacementMap == material.DisplacementMap &&
+                                      !runtime.DisplacementTexturePath.empty() && runtime.DisplacementTextureDescriptor >= 0;
+    const auto displacementPath = displacementResolved ? runtime.DisplacementTexturePath
+                                                        : registry.Resolve(material.DisplacementMap);
+    if (displacementResolved)
+    {
+        // 解決済み：そのまま使う
+    }
+    else if (displacementPath.empty() || registry.TypeOf(material.DisplacementMap) != AssetType::Texture)
     {
         runtime.DisplacementTextureDescriptor = -1;
         runtime.DisplacementTexturePath.clear();
@@ -362,7 +410,36 @@ void MaterialManager::SetGraphProgram(AssetHandle handle, const MaterialGraph* g
         DisableGraphProgram(runtime);
         return;
     }
-    const auto program = MaterialGraphVm::Compile(*graph, &MaterialManager::ResolveGraphTexture);
+    // 検証は済んでいる。関数ノードの展開も1回だけ行い、通常用と発光用の2回のコンパイルで共有する。
+    MaterialGraph expandedGraph;
+    const MaterialGraph* source = graph;
+    if (graph->NeedsExpansion())
+    {
+        std::string expandError;
+        if (!graph->Expand(expandedGraph, expandError) || !expandedGraph.Validate(expandError))
+        {
+            runtime.GraphStatus = expandError;
+            DisableGraphProgram(runtime);
+            return;
+        }
+        source = &expandedGraph;
+    }
+    MaterialGraphVm::Options compileOptions;
+    compileOptions.AlreadyValidated = true;
+    // 描画のシェーダーが読む出力（Out0 / Out1）だけをコンパイルする。Height / Normal Intensity / Transmission（Out2）は
+    // ベイクとプレビュー用で、描画では使わない。Opacity Mask は Masked のときだけ読まれる（それ以外は不透明度の式を評価しない）。
+    auto pinBit = [](MaterialOutputPin pin) {
+        return 1u << static_cast<uint32_t>(pin);
+    };
+    compileOptions.PinMask = pinBit(MaterialOutputPin::BaseColor) | pinBit(MaterialOutputPin::Metallic) |
+                             pinBit(MaterialOutputPin::Roughness) | pinBit(MaterialOutputPin::Normal) |
+                             pinBit(MaterialOutputPin::Emissive) | pinBit(MaterialOutputPin::Opacity) |
+                             pinBit(MaterialOutputPin::AO);
+    if (material.Surface == MaterialSurface::Masked)
+    {
+        compileOptions.PinMask |= pinBit(MaterialOutputPin::OpacityMask);
+    }
+    const auto program = MaterialGraphVm::Compile(*source, &MaterialManager::ResolveGraphTexture, compileOptions);
     if (!program.Success)
     {
         runtime.GraphStatus = program.Error;
@@ -370,12 +447,12 @@ void MaterialManager::SetGraphProgram(AssetHandle handle, const MaterialGraph* g
         return;
     }
     runtime.GraphStatus.clear();
-    runtime.GraphInstructions = program.Instructions;
-    runtime.GraphRegisters = program.Registers;
     if (runtime.GraphActive && runtime.GraphProgramHash == program.Hash)
     {
-        return;
+        return; // プログラムが同じなら、命令数なども変わらない
     }
+    runtime.GraphInstructions = program.Instructions;
+    runtime.GraphRegisters = program.Registers;
     // 発光の依存先だけを辿り、表面の色・法線・粗さの命令と更新要因を除く。
     runtime.GraphEmissive = program.Texels.size() > 2 && program.Texels[2][0] >= 0.0f;
     runtime.GraphTexels.clear();
@@ -388,7 +465,8 @@ void MaterialManager::SetGraphProgram(AssetHandle handle, const MaterialGraph* g
         MaterialGraphVm::Options options;
         options.EmissiveOnly = true;
         options.IncludeDefaults = true;
-        auto emission = MaterialGraphVm::Compile(*graph, &MaterialManager::ResolveGraphTexture, options);
+        options.AlreadyValidated = true;
+        auto emission = MaterialGraphVm::Compile(*source, &MaterialManager::ResolveGraphTexture, options);
         // 専用プログラムを作れない場合も、従来の評価結果を維持する。
         if (!emission.Success)
         {
@@ -438,8 +516,22 @@ bool MaterialManager::GetDynamicEmissionSource(AssetHandle handle, DynamicEmissi
     return true;
 }
 
+void MaterialManager::MarkUsed(MaterialRuntime& runtime)
+{
+    runtime.GraphLastUsedFrame = graphFrame;
+}
+
+void MaterialManager::MarkUsed(AssetHandle handle)
+{
+    if (handle != 0)
+    {
+        GetRuntime(handle).GraphLastUsedFrame = graphFrame;
+    }
+}
+
 void MaterialManager::UpdateGraphPrograms()
 {
+    ++graphFrame;
     const float time = GraphTime();
     for (auto& [handle, runtimePointer] : runtimes)
     {
@@ -477,9 +569,11 @@ void MaterialManager::UpdateGraphPrograms()
             // プログラムの最初の書き込みが記録された後に、マテリアル定数へ反映する
             runtime.GraphPublished = true;
             runtime.Binding.GraphProgramID = runtime.GraphProgramSrv;
+            runtime.GraphLastUsedFrame = graphFrame; // 公開直後は使用中とみなす
             ++runtime.Revision;
         }
-        if (runtime.GraphUsesTime)
+        // 時刻の書き込みは、最近描画で使われたマテリアルだけに行う（未使用マテリアルのコピーを毎フレーム記録しない）。
+        if (runtime.GraphUsesTime && graphFrame <= runtime.GraphLastUsedFrame + kGraphIdleFrames)
         {
             auto header = runtime.GraphHeader;
             header[0] = time;
@@ -535,7 +629,7 @@ bool MaterialManager::SetEditing(AssetHandle handle, const MaterialAssetData& ed
     {
         return false;
     }
-    UpdateBinding(runtime, editing);
+    UpdateBinding(runtime, editing, false);
     runtime.Editing = editing;
     runtime.Dirty = runtime.Editing != runtime.Saved;
     AssetThumbnailManager::MarkDirty(handle);
@@ -591,7 +685,7 @@ void MaterialManager::Discard(AssetHandle handle)
     runtime.Dirty = false;
     if (!runtime.Missing)
     {
-        UpdateBinding(runtime, runtime.Saved);
+        UpdateBinding(runtime, runtime.Saved, false);
     }
 }
 

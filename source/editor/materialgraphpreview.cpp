@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <filesystem>
 #include <cstring>
 #include <functional>
 #include <unordered_map>
@@ -173,6 +174,15 @@ namespace MaterialGraphPreview
         };
 
         std::unordered_map<const MaterialGraph*, GraphCache> g_Caches;
+
+        // エディターが同じフレームで計算した ContentSignature（ShareContentSignature で設定）
+        struct SharedContentSignature
+        {
+            const MaterialGraph* Graph = nullptr;
+            int Frame = -1;
+            uint64_t Value = 0;
+        };
+        SharedContentSignature g_SharedSignature;
 
         float Saturate(float v)
         {
@@ -728,11 +738,24 @@ namespace MaterialGraphPreview
             {
                 return hash;
             }
+            // 文字列は8バイトずつ混ぜる（毎フレーム呼ばれるので、1文字ずつの混ぜ込みを避ける）
             auto add = [&](const std::string& text) {
                 hash = Mix(hash, text.size());
-                for (const unsigned char c : text)
+                const char* data = text.data();
+                size_t remaining = text.size();
+                while (remaining >= sizeof(uint64_t))
                 {
-                    hash = Mix(hash, c);
+                    uint64_t word;
+                    memcpy(&word, data, sizeof(word));
+                    hash = Mix(hash, word);
+                    data += sizeof(uint64_t);
+                    remaining -= sizeof(uint64_t);
+                }
+                if (remaining > 0)
+                {
+                    uint64_t word = 0;
+                    memcpy(&word, data, remaining);
+                    hash = Mix(hash, word);
                 }
             };
             add(node.Custom.Code);
@@ -759,12 +782,13 @@ namespace MaterialGraphPreview
             return hash;
         }
 
-        void BuildNodeKeys(const MaterialGraph& document, GraphCache& cache)
+        // includeTextureGeneration = false：セッションをまたいで安定したキーにする（ベイク署名の保存用）
+        void BuildNodeKeys(const MaterialGraph& document, GraphCache& cache, bool includeTextureGeneration = true)
         {
             const auto& topology = cache.Topo;
             const auto& graph = topology.ExpandedGraph ? *topology.ExpandedGraph : document;
             const size_t count = graph.Nodes.size();
-            uint64_t global = Mix(0xC0FFEEull, MaterialGraphTextures::Generation());
+            uint64_t global = Mix(0xC0FFEEull, includeTextureGeneration ? MaterialGraphTextures::Generation() : 0ull);
             const auto& settings = graph.Settings;
             for (const int v : {settings.Mode, settings.Surface, settings.ShadingModel, settings.SolidSpace,
                                 settings.RuntimeEvaluation ? 1 : 0})
@@ -940,7 +964,16 @@ namespace MaterialGraphPreview
         uint64_t ComputeSignature(const MaterialGraph& graph, const GraphCache& cache)
         {
             uint64_t hash = Mix(graph.Revision, graph.ParameterRevision);
-            hash = Mix(hash, ContentSignature(graph));
+            // エディターが同じフレームで計算済みならそれを使う（グラフ全体のハッシュを重ねて計算しない）。
+            // 以降の同フレーム内の編集は、次のフレームのシグネチャ比較で反映される。
+            if (g_SharedSignature.Graph == &graph && g_SharedSignature.Frame == ImGui::GetFrameCount())
+            {
+                hash = Mix(hash, g_SharedSignature.Value);
+            }
+            else
+            {
+                hash = Mix(hash, ContentSignature(graph));
+            }
             hash = Mix(hash, MaterialGraphTextures::Generation()); // テクスチャの読み込み完了で再評価
             // 閉じたプレビューの数（開く / 閉じるで再評価。閉じたノードは評価しない）
             uint64_t collapsed = 0;
@@ -1215,6 +1248,175 @@ namespace MaterialGraphPreview
         {
             draw->AddText(ImVec2(min.x + 4.0f, min.y + 4.0f), IM_COL32(220, 220, 220, 200), "読み込み中...");
         }
+    }
+
+    namespace
+    {
+        // 署名の計算方法を変えたら上げる（保存済みの署名を無効にして、焼き直させる）
+        constexpr uint64_t kBakeSignatureVersion = 1;
+
+        // ベイクのスロットごとに、画像の元になる出力ピン（GPU / CPU のベイクが読むピンと同じ）
+        std::vector<Pin> SlotPins(MaterialTextureSlot slot, AlphaSource alpha)
+        {
+            switch (slot)
+            {
+                case MaterialTextureSlot::BaseColor:
+                    if (alpha == AlphaSource::Opacity)
+                    {
+                        return {Pin::BaseColor, Pin::Opacity};
+                    }
+                    if (alpha == AlphaSource::OpacityMask)
+                    {
+                        return {Pin::BaseColor, Pin::OpacityMask};
+                    }
+                    return {Pin::BaseColor};
+                case MaterialTextureSlot::Normal:
+                    return {Pin::Normal};
+                case MaterialTextureSlot::MetallicRoughness:
+                    return {Pin::Metallic, Pin::Roughness};
+                case MaterialTextureSlot::AO:
+                    return {Pin::AO};
+                case MaterialTextureSlot::Emissive:
+                    return {Pin::Emissive};
+                case MaterialTextureSlot::Height:
+                    return {Pin::Height};
+                default:
+                    return {};
+            }
+        }
+    } // namespace
+
+    uint32_t BakePinMask(uint32_t slotMask, AlphaSource alpha)
+    {
+        uint32_t pins = 0;
+        for (uint32_t slot = 0; slot < static_cast<uint32_t>(MaterialTextureSlot::Count); ++slot)
+        {
+            if (!(slotMask & (1u << slot)))
+            {
+                continue;
+            }
+            for (const Pin pin : SlotPins(static_cast<MaterialTextureSlot>(slot), alpha))
+            {
+                pins |= 1u << static_cast<uint32_t>(pin);
+            }
+        }
+        return pins;
+    }
+
+    std::array<uint64_t, static_cast<size_t>(MaterialTextureSlot::Count)> BakeSlotSignatures(const MaterialGraph& graph,
+                                                                                            AlphaSource alpha)
+    {
+        std::array<uint64_t, static_cast<size_t>(MaterialTextureSlot::Count)> result{};
+        const MaterialGraphNode* output = nullptr;
+        for (const auto& node : graph.Nodes)
+        {
+            if (node.Kind == Kind::Output)
+            {
+                output = &node;
+                break;
+            }
+        }
+        if (!output)
+        {
+            return result;
+        }
+        GraphCache cache; // 一時的なキー計算用（プレビューのキャッシュとは別）
+        MaterialGraphEval::BuildTopology(graph, cache.Topo);
+        // テクスチャの世代（実行ごとに変わる）は使わず、参照テクスチャのファイルの状態を署名に混ぜる。
+        // こうすると、署名をファイルに保存して、次のセッションの起動時に比べられる。
+        BuildNodeKeys(graph, cache, false);
+        const auto& topology = cache.Topo;
+        const auto& expanded = topology.ExpandedGraph ? *topology.ExpandedGraph : graph;
+        const auto found = topology.Index.find(output->Id);
+        if (found == topology.Index.end() || found->second >= expanded.Nodes.size())
+        {
+            return result;
+        }
+        const size_t outputIndex = found->second;
+        const auto& outputNode = expanded.Nodes[outputIndex];
+        const bool table = topology.InputOffset.size() == expanded.Nodes.size() + 1;
+        // ピンの内容：接続されている式のキー（上流を含む）+ ピン横の直値
+        const auto pinKey = [&](Pin pin) {
+            const size_t p = PinIndex(pin);
+            uint64_t hash = Mix(0xBA4E5107ull, p);
+            if (p < outputNode.InputPins.size())
+            {
+                if (table)
+                {
+                    const auto& source = topology.Inputs[topology.InputOffset[outputIndex] + p];
+                    hash = Mix(hash, source.Linked ? 1u : 0u);
+                    if (source.Node >= 0 && static_cast<size_t>(source.Node) < cache.Keys.size())
+                    {
+                        hash = Mix(hash, cache.Keys[static_cast<size_t>(source.Node)]);
+                        hash = Mix(hash, static_cast<uint64_t>(source.Output));
+                    }
+                }
+                else
+                {
+                    hash = Mix(hash, 0xBADull); // 表が無い：変更を検出できないので毎回違う値にする
+                    hash = Mix(hash, static_cast<uint64_t>(ImGui::GetFrameCount()));
+                }
+            }
+            if (p < outputNode.PinValues.size() && std::isfinite(outputNode.PinValues[p]))
+            {
+                hash = Mix(Mix(hash, p + 1), FloatBits(outputNode.PinValues[p]));
+            }
+            if (p < outputNode.PinVectors.size() && MaterialGraph::HasPinVector(outputNode, p))
+            {
+                hash = Mix(hash, (p + 1) << 8);
+                for (const float component : outputNode.PinVectors[p])
+                {
+                    hash = Mix(hash, FloatBits(component));
+                }
+            }
+            return hash;
+        };
+        uint64_t textureStamp = Mix(0x7E57ull, 0);
+        {
+            std::unordered_set<AssetHandle> seen;
+            for (const auto& node : expanded.Nodes)
+            {
+                if (node.Texture == 0 || !seen.insert(node.Texture).second)
+                {
+                    continue;
+                }
+                std::error_code fileError;
+                const auto path = MaterialManager::Registry().Resolve(node.Texture);
+                textureStamp = Mix(textureStamp, node.Texture);
+                if (path.empty())
+                {
+                    continue;
+                }
+                const auto size = std::filesystem::file_size(path, fileError);
+                textureStamp = Mix(textureStamp, fileError ? 0ull : static_cast<uint64_t>(size));
+                fileError.clear();
+                const auto time = std::filesystem::last_write_time(path, fileError);
+                textureStamp = Mix(textureStamp, fileError ? 0ull : static_cast<uint64_t>(time.time_since_epoch().count()));
+            }
+        }
+        const auto& settings = graph.Settings;
+        for (uint32_t slot = 0; slot < static_cast<uint32_t>(MaterialTextureSlot::Count); ++slot)
+        {
+            uint64_t hash = Mix(0x5107ull + slot, kBakeSignatureVersion);
+            hash = Mix(hash, textureStamp);
+            hash = Mix(hash, static_cast<uint64_t>(std::clamp(settings.BakeResolution, 64, 4096)));
+            hash = Mix(hash, FloatBits(settings.BakeTime));
+            if (slot == static_cast<uint32_t>(MaterialTextureSlot::BaseColor))
+            {
+                hash = Mix(hash, static_cast<uint64_t>(alpha) + 1);
+            }
+            for (const Pin pin : SlotPins(static_cast<MaterialTextureSlot>(slot), alpha))
+            {
+                hash = Mix(hash, pinKey(pin));
+            }
+            result[slot] = hash == 0 ? 1 : hash;
+        }
+        return result;
+    }
+
+    void ShareContentSignature(const MaterialGraph& graph, uint64_t signature)
+    {
+        g_SharedSignature = {&graph, ImGui::GetFrameCount(), signature};
     }
 
     uint64_t ContentSignature(const MaterialGraph& graph)

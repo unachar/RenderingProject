@@ -44,6 +44,7 @@ struct MaterialRuntime
     bool GraphActive = false;                      // プログラムあり（コンパイル成功）
     bool GraphPublished = false; // Binding.GraphProgramID に反映済み
     bool GraphChecked = false;   // .graph.json を読んだ / エディターから受け取った
+    uint64_t GraphLastUsedFrame = 0; // 描画（SetMaterial / GPU シーン）で最後に使われたグラフのフレーム番号
     int GraphInstructions = 0;
     int GraphRegisters = 0;
     string GraphStatus; // 空 = 正常。描画時評価できない理由
@@ -82,6 +83,9 @@ class MaterialManager
     // 毎フレーム（描画の記録前）：保存済みグラフの読み込み、プログラムの反映、時刻の更新
     static void UpdateGraphPrograms();
     static bool IsGraphProgramActive(AssetHandle handle);
+    // 描画で使われたことを記録する（Time を使うグラフの時刻更新を、使用中のマテリアルに絞るため）
+    static void MarkUsed(MaterialRuntime& runtime);
+    static void MarkUsed(AssetHandle handle);
     // グラフの時刻（Time ノード。描画時評価と同じ時計）
     static float GraphTime();
     // 発光が視点 / 時刻で変わるグラフ（GI・反射用の発光テクスチャを毎フレーム焼き直す対象）
@@ -97,6 +101,6 @@ class MaterialManager
     static int ResolveGraphTexture(AssetHandle texture, MaterialSamplerType sampler);
 
   private:
-    static void UpdateBinding(MaterialRuntime& runtime, const MaterialAssetData& material);
+    static void UpdateBinding(MaterialRuntime& runtime, const MaterialAssetData& material, bool revalidatePaths = true);
 };
 

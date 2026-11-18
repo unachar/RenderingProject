@@ -11,6 +11,7 @@
 #include "shaderdescription.h"
 #include "raytracing.h"
 #include "graphicslog.h"
+#include "materialbindings.h"
 #include <filesystem>
 #include <mutex>
 
@@ -430,6 +431,7 @@ bool ShaderPipelines::CreatePostProcessPipeline()
         return false;
     }
     m_PBRConstantBuffer->Map(0, nullptr, &m_pPBRCbvDataBegin);
+    MaterialBindings::ResetPBRSlotCache(); // 新しいバッファは未書き込みなので、書き込み済みハッシュを捨てる
 
     ShaderLogToFile("PP: create upscale root sig\n");
     {

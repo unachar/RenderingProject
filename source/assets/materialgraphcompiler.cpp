@@ -2213,6 +2213,11 @@ namespace MaterialGraphVm
                         {
                             continue;
                         }
+                        if (options.PinMask != 0 &&
+                            !(options.PinMask & (1u << static_cast<uint32_t>(pins[i].Pin))))
+                        {
+                            continue; // 必要なピンの式だけをコンパイルする（上流の無関係な式は命令に入らない）
+                        }
                         const size_t index = static_cast<size_t>(pins[i].Pin);
                         const bool linked =
                             index < output->InputPins.size() && m_Graph.InputLink(output->InputPins[index]);
@@ -3556,7 +3561,7 @@ namespace MaterialGraphVm
     Program Compile(const MaterialGraph& graph, const TextureResolver& resolveTexture, const Options& options)
     {
         std::string error;
-        if (!graph.Validate(error))
+        if (!options.AlreadyValidated && !graph.Validate(error))
         {
             Program program;
             program.Error = error;
@@ -3579,7 +3584,8 @@ namespace MaterialGraphVm
     std::array<float, 4> HeaderTexel(const Program& program, float time)
     {
         return {time, static_cast<float>(kHeaderTexels), static_cast<float>(program.Texels.size()),
-                static_cast<float>((program.UsesTime ? 1 : 0) | (program.WorldSolidSpace ? 2 : 0))};
+                static_cast<float>((program.UsesTime ? 1 : 0) | (program.WorldSolidSpace ? 2 : 0) |
+                                   (std::clamp(program.Registers, 0, kMaxRegisters) << 8))}; // bit 8 以上 = 使うレジスタ数
     }
 
     Program Compile(const MaterialGraph& graph, const TextureResolver& resolveTexture)

@@ -27,6 +27,9 @@ class InstancingSystem final : public SystemBase
   public:
     static bool CanInstance(EntityID entity);
     static bool IsEntityVisible(EntityID entity);
+    // フレームの先頭で呼ぶ（"Sky" エンティティの一覧を作り直す）
+    static void BeginFrame();
+    static bool IsSkyEntity(EntityID entity);
 
     static bool IsAvailable()
     {

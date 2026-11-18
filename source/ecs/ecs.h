@@ -257,6 +257,14 @@ class Registry
         return m_ActiveEntities[type];
     }
 
+    // 指定した型の組の最終変更番号。追加・削除があると値が変わる（結果をキャッシュするときの鍵に使う）
+    template <typename... ComponentTypes> static uint64_t GetQueryStamp(ComponentTypes... types)
+    {
+        uint32_t requiredMask = 0;
+        ((requiredMask |= (types.Value < g_kMAX_COMPONENTS ? (1u << types.Value) : 0u)), ...);
+        return MaskStamp(requiredMask);
+    }
+
     template <typename... ComponentTypes> static EntityView GetEntitiesByType(ComponentTypes... types)
     {
         uint32_t requiredMask = 0;
