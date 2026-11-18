@@ -1,5 +1,6 @@
 #pragma once
 #include <array>
+#include <chrono>
 #include <string>
 #include <unordered_map>
 #include "texturemanager.h"
@@ -75,10 +76,25 @@ namespace LiveToonTextures
             return -1;
         }
         static std::unordered_map<std::string, int> cache;
+        // 読み込みに失敗したパスは、毎回 LoadTexture を呼ばないよう、一定時間だけ失敗を覚えておく。
+        static std::unordered_map<std::string, std::chrono::steady_clock::time_point> failedUntil;
         auto it = cache.find(path);
         if (it != cache.end())
         {
             return it->second;
+        }
+        const auto now = std::chrono::steady_clock::now();
+        if (!failedUntil.empty())
+        {
+            const auto failed = failedUntil.find(path);
+            if (failed != failedUntil.end())
+            {
+                if (now < failed->second)
+                {
+                    return -1;
+                }
+                failedUntil.erase(failed);
+            }
         }
         // LoadTexture(const char*) は UTF-8 パスを受け取り、読み込み済みなら同じ番号を返す。
         int descriptor = TextureManager::LoadTexture(path.c_str());
@@ -89,6 +105,11 @@ namespace LiveToonTextures
         if (descriptor >= 0)
         {
             cache.emplace(path, descriptor);
+        }
+        else
+        {
+            // 1 秒後に再試行する（ファイルを後から追加・修正した場合も反映される）。
+            failedUntil[path] = now + std::chrono::seconds(1);
         }
         return descriptor;
     }

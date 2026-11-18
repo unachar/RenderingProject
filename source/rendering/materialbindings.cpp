@@ -16,9 +16,19 @@ namespace
 {
     uint64_t HashGeometry(const void* data, size_t size)
     {
+        // 8バイト単位の FNV-1a 系ハッシュ（1バイトずつより約8倍少ない反復）。バッチ分けのキーにだけ使う。
         uint64_t hash = 1469598103934665603ull;
         const auto* bytes = static_cast<const uint8_t*>(data);
-        for (size_t i = 0; i < size; ++i)
+        size_t i = 0;
+        for (; i + sizeof(uint64_t) <= size; i += sizeof(uint64_t))
+        {
+            uint64_t word;
+            memcpy(&word, bytes + i, sizeof(word));
+            hash ^= word;
+            hash *= 1099511628211ull;
+            hash ^= hash >> 29;
+        }
+        for (; i < size; ++i)
         {
             hash ^= bytes[i];
             hash *= 1099511628211ull;
@@ -383,8 +393,7 @@ void MaterialBindings::SetMaterial(const EntityID entityID, const MaterialCompon
     {
         slot = 0;
     }
-    PBRConstants constants = BuildPBRConstantsFromMaterial(material);
-    static_assert(sizeof(constants) <= g_kPBR_CB_ALIGNED_SIZE,
+    static_assert(sizeof(PBRConstants) <= g_kPBR_CB_ALIGNED_SIZE,
                   "Material constants must fit within one per-entity frame slot");
     static_assert(offsetof(PBRConstants, AssetBaseColor) == 146 * 16);
     const auto textureHeap = FrameConstants::GetCbvHeap();
@@ -415,14 +424,21 @@ void MaterialBindings::SetMaterial(const EntityID entityID, const MaterialCompon
         const auto frame = GraphicsDevice::GetFrameIndex();
         if (runtime.UploadedRevision[frame] != runtime.Revision)
         {
+            // 定数の構築（約3KB）は、このフレームスロットへ未アップロードのときだけ行う。
+            const PBRConstants constants = BuildPBRConstantsFromMaterial(material);
             memcpy(runtime.MappedConstants + frame * g_kPBR_CB_ALIGNED_SIZE, &constants, sizeof(constants));
             runtime.UploadedRevision[frame] = runtime.Revision;
+        }
+        else if (material.Noise[0].Width != 0)
+        {
+            NoiseCacheBindings::Request(); // 構築を省いても、ノイズキャッシュの要求は従来どおり行う。
         }
         m_CommandList->SetGraphicsRootConstantBufferView(3, runtime.Constants->GetGPUVirtualAddress() +
                                                                 frame * g_kPBR_CB_ALIGNED_SIZE);
         return;
     }
 
+    const PBRConstants constants = BuildPBRConstantsFromMaterial(material);
     const UINT frameSlot = GraphicsDevice::GetFrameIndex() * g_kPBR_CB_SLOT_COUNT + slot;
     auto* dst = static_cast<UINT8*>(m_pPBRCbvDataBegin) + frameSlot * g_kPBR_CB_ALIGNED_SIZE;
     memcpy(dst, &constants, sizeof(constants));
@@ -477,6 +493,23 @@ bool MaterialBindings::SetPreviewMaterial(const MaterialComponent& material, ID3
 
 uint64_t MaterialBindings::GetMaterialBatchHash(const MaterialComponent& material)
 {
+    // アセットマテリアルの定数は Binding から作られ、変更のたびに Revision が進む（SetMaterial のアップロード判定と同じ前提）。
+    // 約3KBの定数を作って全バイトをハッシュする代わりに、ハンドルとリビジョンで識別する。
+    if (material.RuntimeHandle != 0 && !material.LiveSurfaceOverride)
+    {
+        if (const auto* runtime = MaterialManager::FindRuntime(material.RuntimeHandle))
+        {
+            if (material.Noise[0].Width != 0)
+            {
+                NoiseCacheBindings::Request(); // 定数の構築を省いても、ノイズキャッシュの要求は従来どおり行う。
+            }
+            uint64_t hash = 0x9e3779b97f4a7c15ull;
+            hash ^= material.RuntimeHandle + 0x9e3779b97f4a7c15ull + (hash << 6) + (hash >> 2);
+            hash ^= runtime->Revision + 0x9e3779b97f4a7c15ull + (hash << 6) + (hash >> 2);
+            return hash;
+        }
+    }
+
     const PBRConstants constants = BuildPBRConstantsFromMaterial(material);
     uint64_t hash = HashGeometry(&constants, sizeof(constants));
 
