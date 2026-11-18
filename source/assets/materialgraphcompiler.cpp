@@ -3584,7 +3584,8 @@ namespace MaterialGraphVm
     std::array<float, 4> HeaderTexel(const Program& program, float time)
     {
         return {time, static_cast<float>(kHeaderTexels), static_cast<float>(program.Texels.size()),
-                static_cast<float>((program.UsesTime ? 1 : 0) | (program.WorldSolidSpace ? 2 : 0))};
+                static_cast<float>((program.UsesTime ? 1 : 0) | (program.WorldSolidSpace ? 2 : 0) |
+                                   (std::clamp(program.Registers, 0, kMaxRegisters) << 8))}; // bit 8 以上 = 使うレジスタ数
     }
 
     Program Compile(const MaterialGraph& graph, const TextureResolver& resolveTexture)

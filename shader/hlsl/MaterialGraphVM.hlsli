@@ -430,10 +430,25 @@ MaterialGraphVmOutput EvaluateMaterialGraphVm(uint programSlot, MaterialGraphVmI
                                     : SafeNormalizeCommon(mul((float3x3)input.ObjectToWorld, normal), normal); // n_local ∝ n_world · Mᵀ
 
     float4 R[MG_VM_REGS];
+#ifdef MG_VM_FULL_REGISTER_INIT
+    // 全レジスタを 0 にする（従来の動作）。下の部分初期化で DXC が警告（-WX でエラー）を出す場合は、これを定義する
     [unroll] for (uint r = 0; r < MG_VM_REGS; ++r)
     {
         R[r] = 0;
     }
+#else
+    // プログラムが使うレジスタだけを 0 にする（ヘッダー w の bit 8 以上 = 使うレジスタ数。命令は割り当てたレジスタしか読まない）。
+    // 値が無い（0）場合は、従来どおり全レジスタを初期化する
+    uint registerCount = ((uint)header.w) >> 8u;
+    if (registerCount == 0u || registerCount > MG_VM_REGS)
+    {
+        registerCount = MG_VM_REGS;
+    }
+    [loop] for (uint r = 0; r < registerCount; ++r)
+    {
+        R[r] = 0;
+    }
+#endif
 
     [loop] for (uint stepIndex = 0; stepIndex < MG_VM_MAX_STEPS && pc < end; ++stepIndex)
     {
