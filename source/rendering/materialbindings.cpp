@@ -507,7 +507,7 @@ void MaterialBindings::SetMaterial(const EntityID entityID, const MaterialCompon
 }
 
 bool MaterialBindings::SetPreviewMaterial(const MaterialComponent& material, ID3D12Resource* buffer, UINT textureBase,
-                                          UINT partIndex, UINT partsPerFrame)
+                                          UINT partIndex, UINT partsPerFrame, uint8_t* persistentMapping)
 {
     if (!buffer)
     {
@@ -537,14 +537,17 @@ bool MaterialBindings::SetPreviewMaterial(const MaterialComponent& material, ID3
     constants.LiveToonTextures.x = previewToonOffset(constants.LiveToonTextures.x);
     constants.LiveToonTextures.y = previewToonOffset(constants.LiveToonTextures.y);
     constants.LiveToonTextures.z = previewToonOffset(constants.LiveToonTextures.z);
-    uint8_t* mapped = nullptr;
-    if (FAILED(buffer->Map(0, nullptr, reinterpret_cast<void**>(&mapped))))
+    uint8_t* mapped = persistentMapping;
+    if (!mapped && FAILED(buffer->Map(0, nullptr, reinterpret_cast<void**>(&mapped))))
     {
         return false;
     }
     const auto frameOffset = (GraphicsDevice::GetFrameIndex() * partsPerFrame + partIndex) * g_kPBR_CB_ALIGNED_SIZE;
     memcpy(mapped + frameOffset, &constants, sizeof(constants));
-    buffer->Unmap(0, nullptr);
+    if (!persistentMapping)
+    {
+        buffer->Unmap(0, nullptr);
+    }
     m_CommandList->SetGraphicsRootConstantBufferView(3, buffer->GetGPUVirtualAddress() + frameOffset);
     m_CommandList->SetGraphicsRootDescriptorTable(
         18, CD3DX12_GPU_DESCRIPTOR_HANDLE(FrameConstants::GetCbvHeap()->GetGPUDescriptorHandleForHeapStart(),

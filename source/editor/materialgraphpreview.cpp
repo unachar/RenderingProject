@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <filesystem>
 #include <cstring>
 #include <functional>
 #include <unordered_map>
@@ -781,12 +782,13 @@ namespace MaterialGraphPreview
             return hash;
         }
 
-        void BuildNodeKeys(const MaterialGraph& document, GraphCache& cache)
+        // includeTextureGeneration = false：セッションをまたいで安定したキーにする（ベイク署名の保存用）
+        void BuildNodeKeys(const MaterialGraph& document, GraphCache& cache, bool includeTextureGeneration = true)
         {
             const auto& topology = cache.Topo;
             const auto& graph = topology.ExpandedGraph ? *topology.ExpandedGraph : document;
             const size_t count = graph.Nodes.size();
-            uint64_t global = Mix(0xC0FFEEull, MaterialGraphTextures::Generation());
+            uint64_t global = Mix(0xC0FFEEull, includeTextureGeneration ? MaterialGraphTextures::Generation() : 0ull);
             const auto& settings = graph.Settings;
             for (const int v : {settings.Mode, settings.Surface, settings.ShadingModel, settings.SolidSpace,
                                 settings.RuntimeEvaluation ? 1 : 0})
@@ -1250,6 +1252,9 @@ namespace MaterialGraphPreview
 
     namespace
     {
+        // 署名の計算方法を変えたら上げる（保存済みの署名を無効にして、焼き直させる）
+        constexpr uint64_t kBakeSignatureVersion = 1;
+
         // ベイクのスロットごとに、画像の元になる出力ピン（GPU / CPU のベイクが読むピンと同じ）
         std::vector<Pin> SlotPins(MaterialTextureSlot slot, AlphaSource alpha)
         {
@@ -1317,7 +1322,9 @@ namespace MaterialGraphPreview
         }
         GraphCache cache; // 一時的なキー計算用（プレビューのキャッシュとは別）
         MaterialGraphEval::BuildTopology(graph, cache.Topo);
-        BuildNodeKeys(graph, cache);
+        // テクスチャの世代（実行ごとに変わる）は使わず、参照テクスチャのファイルの状態を署名に混ぜる。
+        // こうすると、署名をファイルに保存して、次のセッションの起動時に比べられる。
+        BuildNodeKeys(graph, cache, false);
         const auto& topology = cache.Topo;
         const auto& expanded = topology.ExpandedGraph ? *topology.ExpandedGraph : graph;
         const auto found = topology.Index.find(output->Id);
@@ -1364,10 +1371,35 @@ namespace MaterialGraphPreview
             }
             return hash;
         };
+        uint64_t textureStamp = Mix(0x7E57ull, 0);
+        {
+            std::unordered_set<AssetHandle> seen;
+            for (const auto& node : expanded.Nodes)
+            {
+                if (node.Texture == 0 || !seen.insert(node.Texture).second)
+                {
+                    continue;
+                }
+                std::error_code fileError;
+                const auto path = MaterialManager::Registry().Resolve(node.Texture);
+                textureStamp = Mix(textureStamp, node.Texture);
+                if (path.empty())
+                {
+                    continue;
+                }
+                const auto size = std::filesystem::file_size(path, fileError);
+                textureStamp = Mix(textureStamp, fileError ? 0ull : static_cast<uint64_t>(size));
+                fileError.clear();
+                const auto time = std::filesystem::last_write_time(path, fileError);
+                textureStamp = Mix(textureStamp, fileError ? 0ull : static_cast<uint64_t>(time.time_since_epoch().count()));
+            }
+        }
         const auto& settings = graph.Settings;
         for (uint32_t slot = 0; slot < static_cast<uint32_t>(MaterialTextureSlot::Count); ++slot)
         {
-            uint64_t hash = Mix(0x5107ull + slot, static_cast<uint64_t>(std::clamp(settings.BakeResolution, 64, 4096)));
+            uint64_t hash = Mix(0x5107ull + slot, kBakeSignatureVersion);
+            hash = Mix(hash, textureStamp);
+            hash = Mix(hash, static_cast<uint64_t>(std::clamp(settings.BakeResolution, 64, 4096)));
             hash = Mix(hash, FloatBits(settings.BakeTime));
             if (slot == static_cast<uint32_t>(MaterialTextureSlot::BaseColor))
             {

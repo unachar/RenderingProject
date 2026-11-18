@@ -1,6 +1,7 @@
 #include "pch.h"
 #include "backgroundtasks.h"
 #include "materialgraphbake.h"
+#include <bit>
 #include "materialgraphtextures.h"
 #include "proceduralio.h"
 #include "materialmanager.h"
@@ -353,10 +354,17 @@ namespace MaterialGraphBake
             result.Error = request.GpuError.empty() ? "GPU evaluation failed for CustomHLSL." : request.GpuError;
             return result;
         }
+        // CPU 評価で使うテクスチャとサンプラー（分割評価でも再利用する）
+        std::unordered_map<AssetHandle, std::shared_ptr<const MaterialGraphTextures::CpuTexture>> cpuTextures;
+        MaterialGraphEval::TextureSampler cpuSampler;
+        // 高解像度で多くのスロットを焼くと、全スロットの float4 画像が同時にメモリへ載る（4096px で 1 スロット約 268MB）。
+        // 上限を超えるときは、スロットを 1 つずつ評価して書き出し、ピークを 1 スロット分にする。
+        bool splitEvaluation = false;
+        float splitEmissivePeak = 1.0f;
         if (!result.Gpu)
         {
             // 参照テクスチャをフル解像度で読む（ベイク解像度の 2 倍まで。プレビュー用の 256px キャッシュは使わない）
-            std::unordered_map<AssetHandle, std::shared_ptr<const MaterialGraphTextures::CpuTexture>> textures;
+            auto& textures = cpuTextures;
             const int textureLimit = std::clamp(result.Resolution * 2, 256, 4096);
             for (const auto& [handle, path] : request.TexturePaths)
             {
@@ -368,17 +376,20 @@ namespace MaterialGraphBake
                 }
                 textures[handle] = std::move(texture);
             }
-            const MaterialGraphEval::TextureSampler sampler = [&textures](AssetHandle handle, float u, float v, bool raw,
-                                                                          float out[4]) {
-                const auto found = textures.find(handle);
-                if (found == textures.end())
+            cpuSampler = [&cpuTextures](AssetHandle handle, float u, float v, bool raw, float out[4]) {
+                const auto found = cpuTextures.find(handle);
+                if (found == cpuTextures.end())
                 {
                     return false;
                 }
                 MaterialGraphTextures::SampleTexture(*found->second, u, v, raw, out);
                 return true;
             };
-            if (!Evaluate(request, sampler, images, result.Error))
+            constexpr uint64_t kSplitThresholdBytes = 1ull << 30; // 全スロットの float4 画像の合計が 1GiB を超えたら分割
+            const uint64_t pixelCount = static_cast<uint64_t>(result.Resolution) * result.Resolution;
+            const uint64_t maskedSlots = std::popcount(request.Mask & ((1u << kSlotCount) - 1u));
+            splitEvaluation = maskedSlots > 1 && pixelCount * maskedSlots * sizeof(float) * 4 > kSplitThresholdBytes;
+            if (!splitEvaluation && !Evaluate(request, cpuSampler, images, result.Error))
             {
                 return result;
             }
@@ -397,6 +408,20 @@ namespace MaterialGraphBake
                 continue;
             }
             const auto slotKind = static_cast<MaterialTextureSlot>(slot);
+            if (splitEvaluation)
+            {
+                // このスロットだけを評価する（前のスロットの画像はすでに書き出して解放済み）
+                Request single = request;
+                single.Mask = 1u << slot;
+                if (!Evaluate(single, cpuSampler, images, result.Error))
+                {
+                    return result;
+                }
+                if (slotKind == MaterialTextureSlot::Emissive)
+                {
+                    splitEmissivePeak = images.EmissivePeak;
+                }
+            }
             ProcStudio::Image image;
             image.Width = images.Resolution;
             image.Height = images.Resolution;
@@ -443,7 +468,7 @@ namespace MaterialGraphBake
             result.Files[slot] = path;
         }
         result.Mask = request.Mask;
-        result.EmissivePeak = images.EmissivePeak;
+        result.EmissivePeak = splitEvaluation ? splitEmissivePeak : images.EmissivePeak;
         result.Success = true;
         result.Seconds =
             std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();

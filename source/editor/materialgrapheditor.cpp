@@ -153,6 +153,9 @@ namespace
         std::vector<std::unique_ptr<GraphDocument>> FunctionTabs;
         std::vector<uint64_t> FunctionPath;
         uint64_t SyncedRevision = ~0ull;
+        // 同期したときの関数本体のシリアライズ結果と、そのときのタブのグラフの内容署名（同期の比較を1回で済ませる）
+        std::string SyncedSerialized;
+        uint64_t SyncedContent = 0;
         bool SelectTab = false;
         bool TabOpen = true;
         GraphDocument* ActiveFunctionTab = nullptr;
@@ -5331,6 +5334,81 @@ namespace
         return hash;
     }
 
+    // 焼いたスロットの署名をまとめたもの（ライブ更新の登録し直しの判定に使う）
+    uint64_t CombineBakedSignature(const MaterialGraphPreview::BakedTextures& baked)
+    {
+        uint64_t signature = MixHash(0xBA4Eull, baked.Mask);
+        for (size_t slot = 0; slot < MaterialGraphBake::kSlotCount; ++slot)
+        {
+            signature = MixHash(signature, baked.SlotSignatures[slot]);
+        }
+        return signature;
+    }
+
+    // ---- ベイク署名の保存：<マテリアル>_GraphBake/<マテリアル>_signatures.json
+    // 次のセッションで、署名が変わっていないスロットは焼き直さずに、焼いてあるテクスチャを使い続ける。
+    std::filesystem::path BakeSignatureFile(const std::filesystem::path& materialPath)
+    {
+        const auto stem = materialPath.stem().string();
+        return materialPath.parent_path() / (stem + "_GraphBake") / (stem + "_signatures.json");
+    }
+
+    std::string SignatureToHex(uint64_t value)
+    {
+        char text[17];
+        snprintf(text, sizeof(text), "%016llx", static_cast<unsigned long long>(value));
+        return text;
+    }
+
+    void SaveBakeSignatures(const std::filesystem::path& materialPath, const MaterialGraphPreview::BakedTextures& baked)
+    {
+        if (materialPath.empty())
+        {
+            return;
+        }
+        Json::Value root(Json::objectValue);
+        root["version"] = 1;
+        Json::Value slots(Json::objectValue);
+        for (size_t slot = 0; slot < MaterialGraphBake::kSlotCount; ++slot)
+        {
+            if ((baked.Mask & (1u << slot)) && baked.Textures[slot] != 0 && baked.SlotSignatures[slot] != 0)
+            {
+                slots[std::to_string(slot)] = SignatureToHex(baked.SlotSignatures[slot]);
+            }
+        }
+        root["slots"] = slots;
+        Json::StreamWriterBuilder writer;
+        std::string error;
+        WriteAssetFile(BakeSignatureFile(materialPath), Json::writeString(writer, root), error); // 失敗しても焼き直すだけ
+    }
+
+    std::array<uint64_t, MaterialGraphBake::kSlotCount> LoadBakeSignatures(const std::filesystem::path& materialPath)
+    {
+        std::array<uint64_t, MaterialGraphBake::kSlotCount> signatures{};
+        std::ifstream stream(BakeSignatureFile(materialPath));
+        if (!stream)
+        {
+            return signatures;
+        }
+        Json::Value root;
+        Json::CharReaderBuilder reader;
+        std::string error;
+        if (!Json::parseFromStream(reader, stream, &root, &error) || !root.isObject() || root["version"].asInt() != 1 ||
+            !root["slots"].isObject())
+        {
+            return signatures;
+        }
+        for (size_t slot = 0; slot < MaterialGraphBake::kSlotCount; ++slot)
+        {
+            const auto& value = root["slots"][std::to_string(slot)];
+            if (value.isString())
+            {
+                signatures[slot] = std::strtoull(value.asString().c_str(), nullptr, 16);
+            }
+        }
+        return signatures;
+    }
+
     // ベイク結果を受け取り、テクスチャアセットとして登録してエンジンに再読み込みさせる
     bool PollBakeJob(AssetHandle material, GraphDocument& document)
     {
@@ -5389,15 +5467,12 @@ namespace
             baked.EmissivePeak = result.EmissivePeak; // Emissive を焼き直したときだけ更新する
         }
         // 全体の署名：ライブ更新の登録し直しの判定に使う（焼いたスロットの署名をまとめたもの）
-        baked.Signature = MixHash(0xBA4Eull, baked.Mask);
-        for (size_t slot = 0; slot < MaterialGraphBake::kSlotCount; ++slot)
-        {
-            baked.Signature = MixHash(baked.Signature, baked.SlotSignatures[slot]);
-        }
+        baked.Signature = CombineBakedSignature(baked);
         // ディスプレイスメントは別のジョブで焼く。スロットのベイク結果で消さない
         baked.Displacement = document.Baked.Displacement;
         baked.DisplacementSignature = document.Baked.DisplacementSignature;
         document.Baked = baked;
+        SaveBakeSignatures(MaterialManager::Registry().Resolve(material), baked);
         AssetThumbnailManager::MarkDirty(material);
         char status[160];
         snprintf(status, sizeof(status), "ベイク完了: %s（%dpx / %.2f 秒 / %s）", SlotList(result.Mask).c_str(),
@@ -5881,6 +5956,7 @@ namespace
             {
                 const auto stem = materialPath.stem().string();
                 const auto directory = materialPath.parent_path() / (stem + "_GraphBake");
+                const auto savedSignatures = LoadBakeSignatures(materialPath);
                 for (size_t slot = 0; slot < MaterialGraphBake::kSlotCount; ++slot)
                 {
                     const auto file =
@@ -5895,6 +5971,8 @@ namespace
                     if (handle != 0 && handle == runtime.Editing.Textures[slot])
                     {
                         document.Baked.Textures[slot] = handle;
+                        // 保存した署名：現在のグラフの署名と同じなら、ScheduleBake が焼き直さずに使い続ける
+                        document.Baked.SlotSignatures[slot] = savedSignatures[slot];
                         document.Baked.Mask |= 1u << slot;
                         document.ManagedSlots |= 1u << slot;
                         if (slot == static_cast<size_t>(MaterialTextureSlot::Emissive))
@@ -5904,6 +5982,7 @@ namespace
                     }
                 }
             }
+            document.Baked.Signature = CombineBakedSignature(document.Baked);
             // 以前のセッションで焼いたディスプレイスメント（焼き直すまで使い続ける）
             if (!materialPath.empty() && runtime.Editing.DisplacementMap != 0)
             {
@@ -6018,7 +6097,12 @@ namespace
         {
             return;
         }
-        if (tab.Graph.Serialize() != body.Serialize())
+        const std::string bodyText = body.Serialize();
+        // 編集中でなく、内容も前回の同期から変わっていなければ、前回のシリアライズ結果と比べるだけで済む
+        const bool cacheValid = !tab.SyncedSerialized.empty() && !tab.Dirty && !tab.PendingEdit && !tab.PendingMove &&
+                                MaterialGraphPreview::ContentSignature(tab.Graph) == tab.SyncedContent;
+        const bool differs = cacheValid ? tab.SyncedSerialized != bodyText : tab.Graph.Serialize() != bodyText;
+        if (differs)
         {
             tab.Graph = body;
             tab.RestorePositions = true;
@@ -6027,6 +6111,9 @@ namespace
             tab.PendingMove.reset();
             tab.Dirty = false;
         }
+        // ここでタブのグラフは関数本体と同じ内容になっている
+        tab.SyncedSerialized = bodyText;
+        tab.SyncedContent = MaterialGraphPreview::ContentSignature(tab.Graph);
         tab.SyncedRevision = root.Graph.Revision;
     }
 
@@ -6064,6 +6151,7 @@ namespace
             root.Graph = std::move(candidate);
         }
         tab.SyncedRevision = root.Graph.Revision;
+        tab.SyncedSerialized.clear(); // コミットで内容が変わったので、次の同期では完全に比べ直す
         tab.Dirty = false;
         tab.Undo.clear();
         tab.Redo.clear();

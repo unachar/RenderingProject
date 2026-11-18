@@ -46,6 +46,7 @@ namespace
         UINT SrvIndex = g_kMATERIAL_PREVIEW_SRV_INDEX;
         UINT TextureBase = g_kTHUMBNAIL_DESCRIPTOR_START;
         ComPtr<ID3D12Resource> PreviewConstants;
+        uint8_t* MappedPreviewConstants = nullptr; // アップロードバッファは常時マップしておく（描画ごとに Map / Unmap しない）
         XMFLOAT3 Center{};
         XMFLOAT3 ModelOrigin{};
         float Near = 0.05f;
@@ -818,7 +819,7 @@ namespace
         if (preview.PreviewConstants)
         {
             if (!MaterialBindings::SetPreviewMaterial(material, preview.PreviewConstants.Get(), preview.TextureBase,
-                                                      partIndex, partCount))
+                                                      partIndex, partCount, preview.MappedPreviewConstants))
             {
                 const auto restore =
                     CD3DX12_RESOURCE_BARRIER::Transition(preview.Target.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET,
@@ -955,9 +956,11 @@ bool AnimationPreviewContext::Initialize(UINT size, UINT descriptorIndex, UINT m
     const auto description =
         CD3DX12_RESOURCE_DESC::Buffer(RendererState::g_kPBR_CB_ALIGNED_SIZE * RendererState::g_kFRAME_COUNT *
                                       static_cast<UINT64>(m_Impl->MaterialCount));
+    state.MappedPreviewConstants = nullptr;
     if (FAILED(GraphicsDevice::GetDevice()->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &description,
                                                                     D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
-                                                                    IID_PPV_ARGS(&state.PreviewConstants))))
+                                                                    IID_PPV_ARGS(&state.PreviewConstants))) ||
+        FAILED(state.PreviewConstants->Map(0, nullptr, reinterpret_cast<void**>(&state.MappedPreviewConstants))))
     {
         state.Error = "アニメーションプレビューのマテリアルバッファを作成できません";
         return false;
@@ -1181,9 +1184,11 @@ bool ThumbnailPreviewContext::Initialize(UINT size, UINT descriptorIndex)
     const auto heap = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_UPLOAD);
     const auto description =
         CD3DX12_RESOURCE_DESC::Buffer(RendererState::g_kPBR_CB_ALIGNED_SIZE * RendererState::g_kFRAME_COUNT);
+    state.MappedPreviewConstants = nullptr;
     return SUCCEEDED(GraphicsDevice::GetDevice()->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &description,
                                                                           D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
-                                                                          IID_PPV_ARGS(&state.PreviewConstants)));
+                                                                          IID_PPV_ARGS(&state.PreviewConstants))) &&
+           SUCCEEDED(state.PreviewConstants->Map(0, nullptr, reinterpret_cast<void**>(&state.MappedPreviewConstants)));
 }
 
 bool ThumbnailPreviewContext::PreparePipelines(const MaterialComponent& material,
@@ -1263,9 +1268,11 @@ bool ThumbnailPreviewContext::Render(const MaterialComponent& material, const st
         const auto description = CD3DX12_RESOURCE_DESC::Buffer(
             RendererState::g_kPBR_CB_ALIGNED_SIZE * RendererState::g_kFRAME_COUNT * static_cast<UINT64>(count));
         state.PreviewConstants.Reset();
+        state.MappedPreviewConstants = nullptr;
         if (FAILED(GraphicsDevice::GetDevice()->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &description,
                                                                         D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
-                                                                        IID_PPV_ARGS(&state.PreviewConstants))))
+                                                                        IID_PPV_ARGS(&state.PreviewConstants))) ||
+            FAILED(state.PreviewConstants->Map(0, nullptr, reinterpret_cast<void**>(&state.MappedPreviewConstants))))
         {
             return false;
         }
