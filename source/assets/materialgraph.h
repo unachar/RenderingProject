@@ -1,6 +1,7 @@
 #pragma once
 #include "materialasset.h"
 #include <array>
+#include <filesystem>
 #include <cstdint>
 #include <span>
 #include <string>
@@ -209,7 +210,9 @@ enum class MaterialNodeKind
     NamedRerouteUsage,
     FunctionCall,
     FunctionInput,
-    FunctionOutput
+    FunctionOutput,
+    // ---- 2026-11 QoL
+    Swizzle // 成分の並べ替え（.zyx / .xxy など）。Value[i] = 出力 i の元成分（0〜3）、-1 = なし（出力はそこまで）
 };
 
 // Convert To Solid の方式（node.Value[0]）
@@ -431,6 +434,8 @@ struct MaterialGraphNode
     float Width = 0.0f;  // ノード本体の幅（0 = 既定）。右端 / 右下のグリップで変更する
     float Height = 0.0f; // ノード本体の高さ（0 = 内容に合わせる）。下端 / 右下のグリップで変更する
     std::string Comment; // ノードの上に表示するコメント（UE のノードコメント）
+    // バイパス：入力 0 をそのまま出力へ通す（ノードを一時的に無効化。グラフと一緒に保存）
+    bool Bypassed = false;
     // ノードのプレビューを閉じているか（グラフと一緒に保存。開き直しても閉じたまま。手動で開くまで閉じる）
     bool PreviewCollapsed = false;
     // 出力ピンの分割（UE の Split Struct Pin）。空 = 分割なし。要素 = X / Y / Z / W の出力ピン
@@ -465,6 +470,30 @@ struct MaterialGraphNode
     }
 };
 
+// マテリアルインスタンスのパラメーター上書き（パラメーター名で親のノードに当てる）
+struct MaterialParameterOverride
+{
+    std::string Name;
+    std::array<float, 4> Value{};
+    AssetHandle Texture = 0;
+    bool HasTexture = false;
+};
+
+// グラフの診断（ノード上に表示する警告 / エラー）
+struct MaterialGraphDiagnostic
+{
+    uint64_t Node = 0;
+    bool Error = false; // false = 警告
+    std::string Message;
+};
+
+// ノードの負荷の目安（シェーダー命令数とテクスチャサンプル数の推定）
+struct MaterialNodeCost
+{
+    int Instructions = 0;
+    int Samples = 0;
+};
+
 struct MaterialGraphLink
 {
     uint64_t Id = 0;
@@ -487,6 +516,12 @@ class MaterialGraph
     MaterialGraphSettings Settings;
     uint64_t Revision = 0;
     uint64_t ParameterRevision = 0;
+    // 関数ライブラリ（*.mfunc）から取り込んだ関数の元ファイル（関数グラフのみ。空 = ローカル）
+    std::string FunctionSource;
+    // マテリアルインスタンス：親マテリアル（0 = 通常のマテリアル）と上書き。
+    // Nodes / Links は「親のグラフ + 上書き」を展開した結果（そのままベイク / 描画に使える）
+    AssetHandle InstanceParent = 0;
+    std::vector<MaterialParameterOverride> InstanceOverrides;
 
     static std::span<const MaterialNodeDefinition> Definitions();
     static const MaterialNodeDefinition& Definition(MaterialNodeKind kind);
@@ -537,6 +572,67 @@ class MaterialGraph
     const MaterialGraph* FindFunction(uint64_t id) const;
     void RefreshFunctionPorts(uint64_t id);
     uint64_t CollapseFunction(std::span<const uint64_t> selection, const std::string& name, std::string& error);
+    // ---- Material Function の管理（2026-11 完成）
+    // 空の関数を作る（Input 1 つ / Output 1 つのパススルー）。戻り値 = 関数 ID
+    uint64_t CreateFunction(const std::string& name);
+    // 関数を複製する（呼び出しはそのまま）。戻り値 = 新しい関数 ID
+    uint64_t DuplicateFunction(uint64_t id);
+    // 関数定義を削除する。呼び出しノードも一緒に削除する
+    bool RemoveFunction(uint64_t id);
+    // 関数名を変更する（呼び出しノードの表示名も更新）
+    bool RenameFunction(uint64_t id, const std::string& name);
+    // 呼び出しノードの数
+    size_t FunctionUseCount(uint64_t id) const;
+    // 呼び出しノードを、関数の中身に置き換える（インライン展開）
+    bool InlineFunctionCall(uint64_t call, std::string& error);
+    // 呼び出しノードだけを別の関数定義（複製）に切り替える（この呼び出しだけを編集したいとき）
+    uint64_t MakeFunctionCallUnique(uint64_t call);
+    // 関数をファイル（*.mfunc）へ書き出す / 読み込んで取り込む（マテリアル間で再利用）
+    bool ExportFunction(uint64_t id, const std::filesystem::path& path, std::string& error) const;
+    uint64_t ImportFunctionFile(const std::filesystem::path& path, std::string& error);
+    // ---- 関数グラフ内の Function Input / Output（関数グラフでのみ有効）
+    uint64_t AddFunctionPort(MaterialNodeKind kind, float x, float y);
+    bool RemoveFunctionPort(uint64_t node, std::string& error);
+    bool SetFunctionPortType(uint64_t node, MaterialGraphType type);
+    // 並び順（= 呼び出しノードのピン順）を 1 つ上 / 下へ
+    bool MoveFunctionPort(uint64_t node, int direction);
+    // ライブラリの最新の *.mfunc で関数の中身を置き換える（呼び出しは保つ）
+    bool ReloadFunctionFromFile(uint64_t id, const std::filesystem::path& path, std::string& error);
+    // ---- 編集の便利機能（2026-11 QoL）
+    // 入力ピンの今の値でパラメーターノードを作って繋ぐ（UE の Promote to Parameter）。戻り値 = パラメーター ID
+    uint64_t PromoteInputToParameter(uint64_t node, size_t input, const std::string& name);
+    // ノードを別の種類に置き換える（繋がる入出力は保つ）。戻り値 = 新しいノード ID
+    uint64_t ReplaceNode(uint64_t node, MaterialNodeKind kind);
+    // 未接続のノードを線の間に挿入する（source → node → target）
+    bool InsertNodeIntoLink(uint64_t node, uint64_t link);
+    // ノードを抜き取る：入力 0 の接続元と出力先を直接繋ぎ、ノードの線を外す
+    bool ExtractNode(uint64_t node);
+    // 線を Named Reroute に変換（接続元ごとに宣言 1 つ、接続先ごとに Usage 1 つ）。戻り値 = 作った宣言
+    std::vector<uint64_t> ConvertLinksToNamedReroute(std::span<const uint64_t> links);
+    // 選択範囲の外とつながる線（選択の内 ↔ 外）
+    std::vector<uint64_t> BoundaryLinks(std::span<const uint64_t> selection) const;
+    // バイパスできるノードか（入力 0 と出力を持ち、分割出力 / 関数呼び出し / 特殊ノードでない）
+    bool CanBypass(uint64_t node) const;
+    bool SetBypassed(uint64_t node, bool bypassed);
+    // ---- 診断と負荷
+    std::vector<MaterialGraphDiagnostic> Diagnose() const;
+    static MaterialNodeCost EstimateCost(const MaterialGraphNode& node);
+    // ---- マテリアルインスタンス
+    // パラメーター（上書きできるノード）の名前一覧（Scalar / Vector / Color / Vector2 Parameter、Static Switch、
+    // テクスチャを持つノード）
+    static bool IsInstanceParameter(const MaterialGraphNode& node);
+    // 親のグラフに上書きを当てた、インスタンスのグラフを作る（親の Functions / Settings を引き継ぐ）
+    static MaterialGraph BuildInstance(const MaterialGraph& parent, AssetHandle parentHandle,
+                                       const std::vector<MaterialParameterOverride>& overrides);
+    // ---- Named Reroute（無線リルート）
+    // 重複しない名前を作る（base が空なら "Reroute"）
+    std::string UniqueRerouteName(const std::string& base, uint64_t ignore = 0) const;
+    std::vector<uint64_t> NamedRerouteUsages(uint64_t declaration) const;
+    // 通常の Reroute ⇔ Named Reroute の変換（UE の「Convert to Named Reroute」）
+    // 中継ノードを宣言に変え、下流の各リンクを Usage ノードに置き換える。戻り値 = 宣言 ID
+    uint64_t ConvertRerouteToNamed(uint64_t reroute, const std::string& name);
+    // 宣言と Usage をすべて通常のリンクに戻す（宣言は Reroute になる）
+    bool ConvertNamedToReroute(uint64_t declaration);
     bool NeedsExpansion() const;
     bool Expand(MaterialGraph& result, std::string& error) const;
     void CollectTextures(std::vector<AssetHandle>& textures) const;
@@ -577,4 +673,5 @@ class MaterialGraph
     Json::Value ToJson() const;
     static bool FromJson(const Json::Value& document, MaterialGraph& graph, std::string& error, int depth);
 };
+
 

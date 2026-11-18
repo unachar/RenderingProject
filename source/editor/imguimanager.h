@@ -30,6 +30,7 @@ class ImGuiManager
     friend class AnimationPreviewWindow;
     friend class SequencerEditorBridgeImpl;
     friend class EditorShell;
+    friend class MaterialGraphEditor; // マテリアルインスタンスの作成 / 親を開く
 
   private:
     inline static bool m_IsClosing = false;
@@ -482,4 +483,5 @@ class ImGuiManager
         return m_Exposure;
     }
 };
+
 

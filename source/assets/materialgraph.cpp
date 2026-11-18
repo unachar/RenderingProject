@@ -8,6 +8,7 @@
 #include <unordered_set>
 #include <cstdlib>
 #include <limits>
+#include <iterator>
 
 namespace
 {
@@ -538,7 +539,8 @@ namespace
         {Kind::NamedRerouteUsage, "Named Reroute Usage", Type::Numeric, {}},
         {Kind::FunctionCall, "Material Function", Type::Numeric, {}},
         {Kind::FunctionInput, "Function Input", Type::Numeric, {{"Value", Type::Numeric}}},
-        {Kind::FunctionOutput, "Function Output", Type::Numeric, {{"Value", Type::Numeric}}}};
+        {Kind::FunctionOutput, "Function Output", Type::Numeric, {{"Value", Type::Numeric}}},
+        {Kind::Swizzle, "Swizzle", Type::Numeric, {{"Input", Type::Numeric}}}};
 
     int Dimensions(Type type)
     {
@@ -841,6 +843,12 @@ uint64_t MaterialGraph::AddNode(MaterialNodeKind kind, float x, float y)
         case Kind::ComponentMask:
             node.Value = {1, 1, 0, 0}; // R, G
             break;
+        case Kind::Swizzle:
+            node.Value = {2, 1, 0, -1}; // .zyx
+            break;
+        case Kind::NamedRerouteDeclaration:
+            node.PortType = Type::Numeric; // 型は入力に合わせる（固定しない）
+            break;
         case Kind::Constant4Vector:
             node.Value = {0, 0, 0, 1};
             break;
@@ -908,6 +916,10 @@ uint64_t MaterialGraph::AddNode(MaterialNodeKind kind, float x, float y)
             node.SplitPins.push_back(m_NextId++);
         }
     }
+    if (kind == Kind::NamedRerouteDeclaration)
+    {
+        node.Name = UniqueRerouteName("Reroute");
+    }
     const auto id = node.Id;
     Nodes.push_back(std::move(node));
     ++Revision;
@@ -959,16 +971,111 @@ static void ReadFunctionPorts(const MaterialGraph& body, std::vector<MaterialFun
 
 void MaterialGraph::RefreshFunctionPorts(uint64_t id)
 {
-    if (const auto* body = FindFunction(id))
+    const auto* body = FindFunction(id);
+    if (!body)
     {
-        for (auto& call : Nodes)
+        return;
+    }
+    std::vector<MaterialFunctionPort> inputs;
+    std::vector<MaterialFunctionPort> outputs;
+    ReadFunctionPorts(*body, inputs, outputs);
+    // ポートの追加 / 削除 / 並べ替えに合わせて、呼び出しノードのピンを作り直す。
+    // 同じ名前のポートは同じピン ID を使い続ける（接続を保つ）。
+    const auto remap = [&](const std::vector<MaterialFunctionPort>& previous, const std::vector<uint64_t>& oldPins,
+                           const std::vector<MaterialFunctionPort>& current, std::unordered_set<uint64_t>& removed) {
+        std::vector<uint64_t> result(current.size(), 0);
+        std::vector<bool> used(oldPins.size(), false);
+        for (size_t i = 0; i < current.size(); ++i)
         {
-            if (call.Kind == Kind::FunctionCall && call.Reference == id)
+            for (size_t j = 0; j < previous.size() && j < oldPins.size(); ++j)
             {
-                ReadFunctionPorts(*body, call.FunctionInputs, call.FunctionOutputs);
+                if (!used[j] && previous[j].Name == current[i].Name)
+                {
+                    used[j] = true;
+                    result[i] = oldPins[j];
+                    break;
+                }
             }
         }
+        for (size_t i = 0; i < current.size(); ++i)
+        {
+            if (!result[i])
+            {
+                result[i] = m_NextId++;
+            }
+        }
+        for (size_t j = 0; j < oldPins.size(); ++j)
+        {
+            if (!used[j])
+            {
+                removed.insert(oldPins[j]);
+            }
+        }
+        return result;
+    };
+    std::unordered_set<uint64_t> removed;
+    std::unordered_set<uint64_t> callPins;
+    bool changed = false;
+    for (auto& call : Nodes)
+    {
+        if (call.Kind != Kind::FunctionCall || call.Reference != id)
+        {
+            continue;
+        }
+        call.Name = body->FunctionName;
+        if (call.FunctionInputs.size() == inputs.size() && call.FunctionOutputs.size() == outputs.size() &&
+            std::equal(inputs.begin(), inputs.end(), call.FunctionInputs.begin(),
+                       [](const auto& a, const auto& b) { return a.Name == b.Name && a.Type == b.Type; }) &&
+            std::equal(outputs.begin(), outputs.end(), call.FunctionOutputs.begin(),
+                       [](const auto& a, const auto& b) { return a.Name == b.Name && a.Type == b.Type; }))
+        {
+            continue;
+        }
+        changed = true;
+        call.InputPins = remap(call.FunctionInputs, call.InputPins, inputs, removed);
+        std::vector<uint64_t> oldOutputs{call.OutputPin};
+        oldOutputs.insert(oldOutputs.end(), call.SplitPins.begin(), call.SplitPins.end());
+        auto newOutputs = remap(call.FunctionOutputs, oldOutputs, outputs, removed);
+        if (newOutputs.empty())
+        {
+            newOutputs.push_back(call.OutputPin ? call.OutputPin : m_NextId++);
+            removed.erase(newOutputs[0]);
+        }
+        call.OutputPin = newOutputs[0];
+        call.SplitPins.assign(newOutputs.begin() + 1, newOutputs.end());
+        call.PinValues.clear();
+        call.PinVectors.clear();
+        call.FunctionInputs = inputs;
+        call.FunctionOutputs = outputs;
+        callPins.insert(call.InputPins.begin(), call.InputPins.end());
+        callPins.insert(newOutputs.begin(), newOutputs.end());
     }
+    if (!changed)
+    {
+        return;
+    }
+    std::erase_if(Links, [&](const auto& link) {
+        return removed.contains(link.SourcePin) || removed.contains(link.TargetPin);
+    });
+    // 型が合わなくなった接続は外す
+    std::vector<MaterialGraphLink> touched;
+    std::erase_if(Links, [&](const auto& link) {
+        if (callPins.contains(link.SourcePin) || callPins.contains(link.TargetPin))
+        {
+            touched.push_back(link);
+            return true;
+        }
+        return false;
+    });
+    for (const auto& link : touched)
+    {
+        std::string error;
+        if (CanConnect(link.SourcePin, link.TargetPin, error))
+        {
+            Links.push_back(link);
+        }
+    }
+    ++Revision;
 }
 
 uint64_t MaterialGraph::AddFunctionCall(uint64_t function, float x, float y)
@@ -1042,6 +1149,11 @@ void MaterialGraph::CollectTextures(std::vector<AssetHandle>& textures) const
     {
         function.CollectTextures(textures);
     }
+}
+
+namespace
+{
+    void LowerQualityOfLifeNodes(MaterialGraph& result, uint64_t& nextId);
 }
 
 bool MaterialGraph::Expand(MaterialGraph& result, std::string& error) const
@@ -1149,6 +1261,7 @@ bool MaterialGraph::Expand(MaterialGraph& result, std::string& error) const
             result.Links.push_back({result.m_NextId++, pins.at(link.SourcePin), pins.at(link.TargetPin)});
         }
     }
+    LowerQualityOfLifeNodes(result, result.m_NextId);
     if (result.Nodes.size() > MaxNodes || result.Links.size() > MaxLinks || result.m_NextId > MaxIdentity)
     {
         error = "The expanded material graph exceeds the node or link limit.";
@@ -1370,6 +1483,1417 @@ uint64_t MaterialGraph::CollapseFunction(std::span<const uint64_t> selection, co
     }
     *this = std::move(candidate);
     return callId;
+}
+
+// ============================================================ Material Function の管理（2026-11 完成）
+
+uint64_t MaterialGraph::CreateFunction(const std::string& name)
+{
+    MaterialGraph body;
+    body.FunctionName = name.find_first_not_of(" \t\r\n") == std::string::npos ? "Material Function" : name;
+    body.Settings = Settings;
+    body.FunctionId = 1; // ImportFunction で付け直す。AddFunctionPort は FunctionId != 0 を前提にする
+    const uint64_t input = body.AddFunctionPort(Kind::FunctionInput, 0.0f, 0.0f);
+    const uint64_t output = body.AddFunctionPort(Kind::FunctionOutput, 360.0f, 0.0f);
+    const auto* in = body.FindNode(input);
+    const auto* out = body.FindNode(output);
+    if (!in || !out)
+    {
+        return 0;
+    }
+    body.Links.push_back({body.m_NextId++, in->OutputPin, out->InputPins[0]});
+    return ImportFunction(body);
+}
+
+uint64_t MaterialGraph::DuplicateFunction(uint64_t id)
+{
+    const auto* body = FindFunction(id);
+    if (!body)
+    {
+        return 0;
+    }
+    MaterialGraph copy = *body;
+    std::unordered_set<std::string> names;
+    for (const auto& function : Functions)
+    {
+        names.insert(function.FunctionName);
+    }
+    const std::string base = copy.FunctionName + " Copy";
+    copy.FunctionName = base;
+    for (size_t suffix = 2; names.contains(copy.FunctionName); ++suffix)
+    {
+        copy.FunctionName = base + " " + std::to_string(suffix);
+    }
+    return ImportFunction(copy);
+}
+
+size_t MaterialGraph::FunctionUseCount(uint64_t id) const
+{
+    return static_cast<size_t>(std::count_if(Nodes.begin(), Nodes.end(), [id](const auto& node) {
+        return node.Kind == Kind::FunctionCall && node.Reference == id;
+    }));
+}
+
+bool MaterialGraph::RemoveFunction(uint64_t id)
+{
+    if (!FindFunction(id))
+    {
+        return false;
+    }
+    std::vector<uint64_t> calls;
+    for (const auto& node : Nodes)
+    {
+        if (node.Kind == Kind::FunctionCall && node.Reference == id)
+        {
+            calls.push_back(node.Id);
+        }
+    }
+    for (const auto call : calls)
+    {
+        RemoveNode(call);
+    }
+    std::erase_if(Functions, [id](const auto& function) { return function.FunctionId == id; });
+    ++Revision;
+    return true;
+}
+
+bool MaterialGraph::RenameFunction(uint64_t id, const std::string& name)
+{
+    auto* body = FindFunction(id);
+    if (!body || name.find_first_not_of(" \t\r\n") == std::string::npos)
+    {
+        return false;
+    }
+    body->FunctionName = name;
+    for (auto& call : Nodes)
+    {
+        if (call.Kind == Kind::FunctionCall && call.Reference == id)
+        {
+            call.Name = name;
+        }
+    }
+    ++Revision;
+    return true;
+}
+
+uint64_t MaterialGraph::MakeFunctionCallUnique(uint64_t callId)
+{
+    auto* call = FindNode(callId);
+    if (!call || call->Kind != Kind::FunctionCall)
+    {
+        return 0;
+    }
+    const uint64_t copy = DuplicateFunction(call->Reference);
+    call = FindNode(callId);
+    if (!copy || !call)
+    {
+        return 0;
+    }
+    call->Reference = copy;
+    call->Name = FindFunction(copy)->FunctionName;
+    ++Revision;
+    return copy;
+}
+
+bool MaterialGraph::InlineFunctionCall(uint64_t callId, std::string& error)
+{
+    const auto* call = FindNode(callId);
+    if (!call || call->Kind != Kind::FunctionCall)
+    {
+        error = "Select a Material Function call.";
+        return false;
+    }
+    const auto* definition = FindFunction(call->Reference);
+    if (!definition)
+    {
+        error = "Material Function definition is missing.";
+        return false;
+    }
+    const MaterialGraphNode callNode = *call;
+    const MaterialGraph body = *definition;
+    MaterialGraph candidate = *this;
+
+    // 入れ子の関数定義を、このグラフへ取り込む
+    std::unordered_map<uint64_t, uint64_t> functions;
+    for (const auto& nested : body.Functions)
+    {
+        const uint64_t imported = candidate.ImportFunction(nested);
+        if (!imported)
+        {
+            error = "The material graph exceeded the function limit.";
+            return false;
+        }
+        functions.emplace(nested.FunctionId, imported);
+    }
+
+    // 呼び出しノードの外側の接続を記録する
+    std::vector<uint64_t> inputSources(callNode.InputPins.size(), 0);
+    for (size_t i = 0; i < callNode.InputPins.size(); ++i)
+    {
+        if (const auto* link = RawInputLink(callNode.InputPins[i]))
+        {
+            inputSources[i] = link->SourcePin;
+        }
+    }
+    std::vector<uint64_t> callOutputs{callNode.OutputPin};
+    callOutputs.insert(callOutputs.end(), callNode.SplitPins.begin(), callNode.SplitPins.end());
+    std::vector<std::vector<uint64_t>> outputTargets(callOutputs.size());
+    for (const auto& link : Links)
+    {
+        for (size_t i = 0; i < callOutputs.size(); ++i)
+        {
+            if (link.SourcePin == callOutputs[i])
+            {
+                outputTargets[i].push_back(link.TargetPin);
+            }
+        }
+    }
+    candidate.RemoveNode(callId);
+
+    // 中身の配置：関数グラフの左上を呼び出しノードの位置に合わせる
+    float left = std::numeric_limits<float>::max();
+    float top = left;
+    for (const auto& node : body.Nodes)
+    {
+        left = (std::min)(left, node.Position[0]);
+        top = (std::min)(top, node.Position[1]);
+    }
+    if (body.Nodes.empty())
+    {
+        left = top = 0.0f;
+    }
+    const float dx = callNode.Position[0] - left;
+    const float dy = callNode.Position[1] - top;
+
+    std::unordered_map<uint64_t, uint64_t> pins;
+    std::unordered_map<uint64_t, uint64_t> ids;
+    size_t inputIndex = 0;
+    size_t outputIndex = 0;
+    std::vector<std::pair<uint64_t, uint64_t>> extraLinks; // source, target（新しい ID）
+    for (const auto& source : body.Nodes)
+    {
+        if (candidate.Nodes.size() >= MaxNodes || candidate.m_NextId + 64 >= MaxIdentity)
+        {
+            error = "The material graph exceeded the node limit.";
+            return false;
+        }
+        MaterialGraphNode node = source;
+        node.Position = {source.Position[0] + dx, source.Position[1] + dy};
+        if (source.Kind == Kind::FunctionInput)
+        {
+            const size_t index = inputIndex++;
+            const uint64_t outer = index < inputSources.size() ? inputSources[index] : 0;
+            if (outer)
+            {
+                // 接続済み：中継ノードにして、外側の出力をそのまま流す
+                node.Kind = Kind::Reroute;
+                node.PortType = Type::Scalar;
+                node.PinValues.clear();
+                node.PinVectors.clear();
+            }
+            else
+            {
+                // 未接続：既定値の定数に置き換える
+                static const Kind constants[] = {Kind::Constant, Kind::Constant, Kind::Constant2Vector,
+                                                 Kind::Constant3Vector, Kind::Constant4Vector};
+                const auto kind = constants[std::clamp(static_cast<int>(source.PortType), 1, 4)];
+                const uint64_t id = candidate.AddNode(kind, node.Position[0], node.Position[1]);
+                auto* constant = candidate.FindNode(id);
+                if (!constant)
+                {
+                    error = "The material graph exceeded the node limit.";
+                    return false;
+                }
+                constant->Value = source.Value;
+                constant->Name = source.Name;
+                ids.emplace(source.Id, id);
+                pins.emplace(source.OutputPin, constant->OutputPin);
+                continue;
+            }
+        }
+        else if (source.Kind == Kind::FunctionOutput)
+        {
+            node.Kind = Kind::Reroute;
+            node.PortType = Type::Scalar;
+        }
+        else if (source.Kind == Kind::FunctionCall)
+        {
+            const auto found = functions.find(source.Reference);
+            node.Reference = found != functions.end() ? found->second : 0;
+        }
+        node.Id = candidate.m_NextId++;
+        ids.emplace(source.Id, node.Id);
+        for (auto& pin : node.InputPins)
+        {
+            const uint64_t replacement = candidate.m_NextId++;
+            pins.emplace(pin, replacement);
+            pin = replacement;
+        }
+        if (node.OutputPin)
+        {
+            const uint64_t replacement = candidate.m_NextId++;
+            pins.emplace(node.OutputPin, replacement);
+            node.OutputPin = replacement;
+        }
+        for (auto& pin : node.SplitPins)
+        {
+            const uint64_t replacement = candidate.m_NextId++;
+            pins.emplace(pin, replacement);
+            pin = replacement;
+        }
+        if (source.Kind == Kind::FunctionInput)
+        {
+            extraLinks.push_back({inputSources[inputIndex - 1], node.InputPins[0]});
+        }
+        else if (source.Kind == Kind::FunctionOutput)
+        {
+            const size_t index = outputIndex++;
+            if (index < outputTargets.size())
+            {
+                for (const auto target : outputTargets[index])
+                {
+                    extraLinks.push_back({node.OutputPin, target});
+                }
+            }
+        }
+        candidate.Nodes.push_back(std::move(node));
+    }
+    // Named Reroute の参照を付け替え、宣言名の重複を避ける
+    for (const auto& source : body.Nodes)
+    {
+        if (source.Kind == Kind::NamedRerouteDeclaration)
+        {
+            const uint64_t id = ids.at(source.Id);
+            const std::string name = candidate.UniqueRerouteName(source.Name, id);
+            if (auto* declaration = candidate.FindNode(id))
+            {
+                declaration->Name = name;
+            }
+            continue;
+        }
+        if (source.Kind != Kind::NamedRerouteUsage)
+        {
+            continue;
+        }
+        if (auto* usage = candidate.FindNode(ids.at(source.Id)))
+        {
+            const auto found = ids.find(source.Reference);
+            usage->Reference = found != ids.end() ? found->second : 0;
+        }
+    }
+    for (const auto& link : body.Links)
+    {
+        const auto source = pins.find(link.SourcePin);
+        const auto target = pins.find(link.TargetPin);
+        if (source != pins.end() && target != pins.end())
+        {
+            candidate.Links.push_back({candidate.m_NextId++, source->second, target->second});
+        }
+    }
+    for (const auto& [source, target] : extraLinks)
+    {
+        candidate.Links.push_back({candidate.m_NextId++, source, target});
+    }
+    // 使われなくなった関数定義は残す（他の呼び出しや、後で再利用するため）
+    ++candidate.Revision;
+    if (!candidate.Validate(error))
+    {
+        return false;
+    }
+    *this = std::move(candidate);
+    return true;
+}
+
+bool MaterialGraph::ExportFunction(uint64_t id, const std::filesystem::path& path, std::string& error) const
+{
+    const auto* body = FindFunction(id);
+    if (!body)
+    {
+        error = "Material Function definition is missing.";
+        return false;
+    }
+    return body->Save(path, error);
+}
+
+uint64_t MaterialGraph::ImportFunctionFile(const std::filesystem::path& path, std::string& error)
+{
+    MaterialGraph body;
+    if (!Load(path, body, error))
+    {
+        return 0;
+    }
+    if (!body.FunctionId)
+    {
+        error = "The file is not a Material Function (*.mfunc).";
+        return 0;
+    }
+    std::unordered_set<std::string> names;
+    for (const auto& function : Functions)
+    {
+        names.insert(function.FunctionName);
+    }
+    const auto stem = path.stem().u8string();
+    const std::string base = body.FunctionName.empty() ? std::string(stem.begin(), stem.end()) : body.FunctionName;
+    body.FunctionName = base;
+    for (size_t suffix = 2; names.contains(body.FunctionName); ++suffix)
+    {
+        body.FunctionName = base + " " + std::to_string(suffix);
+    }
+    const auto source = path.generic_u8string();
+    body.FunctionSource.assign(source.begin(), source.end());
+    const uint64_t imported = ImportFunction(body);
+    if (!imported)
+    {
+        error = "The material graph exceeded the function limit.";
+    }
+    return imported;
+}
+
+// ---- 関数グラフ内の Function Input / Output
+
+uint64_t MaterialGraph::AddFunctionPort(MaterialNodeKind kind, float x, float y)
+{
+    if (!FunctionId || (kind != Kind::FunctionInput && kind != Kind::FunctionOutput))
+    {
+        return 0;
+    }
+    const uint64_t id = AddNode(kind, x, y);
+    auto* port = FindNode(id);
+    if (!port)
+    {
+        return 0;
+    }
+    port->PortType = Type::Scalar;
+    std::unordered_set<std::string> names;
+    for (const auto& node : Nodes)
+    {
+        if (node.Kind == kind && node.Id != id)
+        {
+            names.insert(node.Name);
+        }
+    }
+    const std::string base = kind == Kind::FunctionInput ? "In" : "Out";
+    port->Name = base;
+    for (size_t suffix = 2; names.contains(port->Name); ++suffix)
+    {
+        port->Name = base + " " + std::to_string(suffix);
+    }
+    return id;
+}
+
+bool MaterialGraph::RemoveFunctionPort(uint64_t id, std::string& error)
+{
+    const auto* node = FindNode(id);
+    if (!node || (node->Kind != Kind::FunctionInput && node->Kind != Kind::FunctionOutput) || node->Reference)
+    {
+        return false;
+    }
+    if (node->Kind == Kind::FunctionOutput &&
+        std::count_if(Nodes.begin(), Nodes.end(), [](const auto& n) { return n.Kind == Kind::FunctionOutput; }) <= 1)
+    {
+        error = "A function graph requires at least one Function Output.";
+        return false;
+    }
+    std::unordered_set<uint64_t> pins(node->InputPins.begin(), node->InputPins.end());
+    pins.insert(node->OutputPin);
+    std::erase_if(Links, [&](const auto& link) { return pins.contains(link.SourcePin) || pins.contains(link.TargetPin); });
+    std::erase_if(Nodes, [id](const auto& candidate) { return candidate.Id == id; });
+    ++Revision;
+    return true;
+}
+
+bool MaterialGraph::SetFunctionPortType(uint64_t id, MaterialGraphType type)
+{
+    auto* node = FindNode(id);
+    if (!node || (node->Kind != Kind::FunctionInput && node->Kind != Kind::FunctionOutput) || type < Type::Scalar ||
+        type > Type::Vector4 || node->PortType == type)
+    {
+        return false;
+    }
+    node->PortType = type;
+    // 型が合わなくなった接続は外す
+    const uint64_t output = node->OutputPin;
+    std::vector<MaterialGraphLink> outgoing;
+    std::erase_if(Links, [&](const auto& link) {
+        if (link.SourcePin == output)
+        {
+            outgoing.push_back(link);
+            return true;
+        }
+        return false;
+    });
+    for (const auto& link : outgoing)
+    {
+        std::string error;
+        if (CanConnect(link.SourcePin, link.TargetPin, error))
+        {
+            Links.push_back(link);
+        }
+    }
+    ++Revision;
+    return true;
+}
+
+bool MaterialGraph::MoveFunctionPort(uint64_t id, int direction)
+{
+    const auto current = std::find_if(Nodes.begin(), Nodes.end(), [id](const auto& node) { return node.Id == id; });
+    if (current == Nodes.end() || (current->Kind != Kind::FunctionInput && current->Kind != Kind::FunctionOutput))
+    {
+        return false;
+    }
+    const auto kind = current->Kind;
+    const auto sameKind = [kind](const auto& node) { return node.Kind == kind; };
+    if (direction < 0)
+    {
+        const auto previous = std::find_if(std::make_reverse_iterator(current), Nodes.rend(), sameKind);
+        if (previous == Nodes.rend())
+        {
+            return false;
+        }
+        std::iter_swap(current, std::prev(previous.base()));
+    }
+    else
+    {
+        const auto next = std::find_if(std::next(current), Nodes.end(), sameKind);
+        if (next == Nodes.end())
+        {
+            return false;
+        }
+        std::iter_swap(current, next);
+    }
+    ++Revision;
+    return true;
+}
+
+// ---- Named Reroute（無線リルート）
+
+std::string MaterialGraph::UniqueRerouteName(const std::string& base, uint64_t ignore) const
+{
+    const std::string root = base.find_first_not_of(" \t\r\n") == std::string::npos ? std::string("Reroute") : base;
+    std::unordered_set<std::string> names;
+    for (const auto& node : Nodes)
+    {
+        if (node.Kind == Kind::NamedRerouteDeclaration && node.Id != ignore)
+        {
+            names.insert(node.Name);
+        }
+    }
+    std::string name = root;
+    for (size_t suffix = 2; names.contains(name); ++suffix)
+    {
+        name = root + " " + std::to_string(suffix);
+    }
+    return name;
+}
+
+std::vector<uint64_t> MaterialGraph::NamedRerouteUsages(uint64_t declaration) const
+{
+    std::vector<uint64_t> usages;
+    for (const auto& node : Nodes)
+    {
+        if (node.Kind == Kind::NamedRerouteUsage && node.Reference == declaration)
+        {
+            usages.push_back(node.Id);
+        }
+    }
+    return usages;
+}
+
+uint64_t MaterialGraph::ConvertRerouteToNamed(uint64_t id, const std::string& name)
+{
+    auto* reroute = FindNode(id);
+    if (!reroute || reroute->Kind != Kind::Reroute || reroute->InputPins.size() != 1)
+    {
+        return 0;
+    }
+    MaterialGraph candidate = *this;
+    auto* declaration = candidate.FindNode(id);
+    declaration->Kind = Kind::NamedRerouteDeclaration;
+    declaration->Name = candidate.UniqueRerouteName(name);
+    const uint64_t output = declaration->OutputPin;
+    const auto position = declaration->Position;
+    std::vector<MaterialGraphLink> outgoing;
+    std::erase_if(candidate.Links, [&](const auto& link) {
+        if (link.SourcePin == output)
+        {
+            outgoing.push_back(link);
+            return true;
+        }
+        return false;
+    });
+    for (const auto& link : outgoing)
+    {
+        const auto* target = candidate.FindPinNode(link.TargetPin);
+        const float x = target ? target->Position[0] - 180.0f : position[0] + 160.0f;
+        const float y = target ? target->Position[1] : position[1];
+        const uint64_t usage = candidate.AddNamedRerouteUsage(id, x, y);
+        const auto* node = candidate.FindNode(usage);
+        if (!node)
+        {
+            return 0;
+        }
+        candidate.Links.push_back({candidate.m_NextId++, node->OutputPin, link.TargetPin});
+    }
+    std::string error;
+    if (!candidate.Validate(error))
+    {
+        return 0;
+    }
+    ++candidate.Revision;
+    *this = std::move(candidate);
+    return id;
+}
+
+bool MaterialGraph::ConvertNamedToReroute(uint64_t id)
+{
+    auto* declaration = FindNode(id);
+    if (!declaration || declaration->Kind != Kind::NamedRerouteDeclaration)
+    {
+        return false;
+    }
+    MaterialGraph candidate = *this;
+    auto* node = candidate.FindNode(id);
+    node->Kind = Kind::Reroute;
+    node->Name = Definition(Kind::Reroute).Name;
+    const uint64_t output = node->OutputPin;
+    for (const auto usageId : candidate.NamedRerouteUsages(id))
+    {
+        const auto* usage = candidate.FindNode(usageId);
+        const uint64_t usageOutput = usage->OutputPin;
+        for (auto& link : candidate.Links)
+        {
+            if (link.SourcePin == usageOutput)
+            {
+                link.SourcePin = output;
+            }
+        }
+        std::erase_if(candidate.Nodes, [usageId](const auto& n) { return n.Id == usageId; });
+    }
+    std::string error;
+    if (!candidate.Validate(error))
+    {
+        return false;
+    }
+    ++candidate.Revision;
+    *this = std::move(candidate);
+    return true;
+}
+
+// ============================================================ 2026-11 QoL：編集の便利機能 / 診断 / インスタンス
+
+namespace
+{
+    // バイパスできるノードの種類か（ノード単体で判断できる部分）
+    bool BypassableNode(const MaterialGraphNode& node)
+    {
+        switch (node.Kind)
+        {
+            case Kind::Output:
+            case Kind::Group:
+            case Kind::Reroute:
+            case Kind::NamedRerouteDeclaration:
+            case Kind::NamedRerouteUsage:
+            case Kind::FunctionCall:
+            case Kind::FunctionInput:
+            case Kind::FunctionOutput:
+            case Kind::CustomHLSL:
+            case Kind::BreakVector:
+                return false;
+            default:
+                break;
+        }
+        if (MaterialGraph::IsComponentConstant(node.Kind) || node.InputPins.empty() || node.OutputPin == 0 ||
+            !node.SplitPins.empty())
+        {
+            return false;
+        }
+        return MaterialGraph::Definition(node.Kind).OutputType != Type::Shading;
+    }
+
+    // Swizzle の出力成分（Value[i] = 0〜3、-1 で終わり）。最低 1 成分
+    int SwizzleCount(const MaterialGraphNode& node)
+    {
+        int count = 0;
+        while (count < 4 && node.Value[count] >= -0.5f)
+        {
+            ++count;
+        }
+        return (std::max)(count, 1);
+    }
+
+    int SwizzleChannel(const MaterialGraphNode& node, int index)
+    {
+        return std::clamp(static_cast<int>(std::lround(node.Value[index])), 0, 3);
+    }
+
+    bool IsTextureNode(Kind kind)
+    {
+        return kind == Kind::TextureSample || kind == Kind::TextureObject || kind == Kind::TriplanarTexture ||
+               kind == Kind::FlowMap;
+    }
+
+    // Expand の後処理：バイパス → 中継、Swizzle → Break Vector + Append
+    void LowerQualityOfLifeNodes(MaterialGraph& result, uint64_t& nextId)
+    {
+        const size_t count = result.Nodes.size();
+        for (size_t i = 0; i < count; ++i)
+        {
+            if (result.Nodes[i].Bypassed && BypassableNode(result.Nodes[i]))
+            {
+                auto& node = result.Nodes[i];
+                std::unordered_set<uint64_t> dropped(node.InputPins.begin() + 1, node.InputPins.end());
+                node.Kind = Kind::Reroute;
+                node.InputPins.resize(1);
+                node.PinValues.clear();
+                node.PinVectors.clear();
+                std::erase_if(result.Links, [&](const auto& link) { return dropped.contains(link.TargetPin); });
+                continue;
+            }
+            if (result.Nodes[i].Kind != Kind::Swizzle)
+            {
+                continue;
+            }
+            const MaterialGraphNode source = result.Nodes[i];
+            const int channels = SwizzleCount(source);
+            MaterialGraphNode split;
+            split.Id = nextId++;
+            split.Kind = Kind::BreakVector;
+            split.Name = MaterialGraph::Definition(Kind::BreakVector).Name;
+            split.Position = source.Position;
+            split.InputPins = {source.InputPins.empty() ? nextId++ : source.InputPins[0]};
+            split.OutputPin = nextId++;
+            for (int c = 0; c < 4; ++c)
+            {
+                split.SplitPins.push_back(nextId++);
+            }
+            uint64_t previous = split.SplitPins[SwizzleChannel(source, 0)];
+            std::vector<MaterialGraphNode> added{split};
+            MaterialGraphNode last;
+            if (channels == 1)
+            {
+                last.Kind = Kind::Reroute;
+                last.Name = MaterialGraph::Definition(Kind::Reroute).Name;
+                last.InputPins = {nextId++};
+                result.Links.push_back({nextId++, previous, last.InputPins[0]});
+            }
+            for (int c = 1; c < channels; ++c)
+            {
+                MaterialGraphNode append;
+                append.Kind = Kind::AppendVector;
+                append.Name = MaterialGraph::Definition(Kind::AppendVector).Name;
+                append.Position = source.Position;
+                append.InputPins = {nextId++, nextId++};
+                result.Links.push_back({nextId++, previous, append.InputPins[0]});
+                result.Links.push_back({nextId++, split.SplitPins[SwizzleChannel(source, c)], append.InputPins[1]});
+                if (c + 1 < channels)
+                {
+                    append.Id = nextId++;
+                    append.OutputPin = nextId++;
+                    previous = append.OutputPin;
+                    added.push_back(std::move(append));
+                }
+                else
+                {
+                    last = std::move(append);
+                }
+            }
+            last.Id = source.Id;
+            last.Position = source.Position;
+            last.OutputPin = source.OutputPin;
+            last.SplitPins = source.SplitPins;
+            last.Comment = source.Comment;
+            result.Nodes[i] = std::move(last);
+            for (auto& node : added)
+            {
+                result.Nodes.push_back(std::move(node));
+            }
+        }
+    }
+}
+
+bool MaterialGraph::CanBypass(uint64_t id) const
+{
+    const auto* node = FindNode(id);
+    return node && BypassableNode(*node);
+}
+
+bool MaterialGraph::SetBypassed(uint64_t id, bool bypassed)
+{
+    auto* node = FindNode(id);
+    if (!node || node->Bypassed == bypassed || (bypassed && !BypassableNode(*node)))
+    {
+        return false;
+    }
+    node->Bypassed = bypassed;
+    ++Revision;
+    return true;
+}
+
+uint64_t MaterialGraph::PromoteInputToParameter(uint64_t id, size_t input, const std::string& name)
+{
+    const auto* node = FindNode(id);
+    if (!node || input >= node->InputPins.size() || RawInputLink(node->InputPins[input]) ||
+        node->Kind == Kind::FunctionCall || node->Kind == Kind::CustomHLSL || node->Kind == Kind::Reroute)
+    {
+        return 0;
+    }
+    Type type = InputType(*node, input);
+    if (type == Type::Numeric)
+    {
+        type = HasPinVector(*node, input) ? Type::Vector3 : Type::Scalar;
+    }
+    Kind kind = Kind::ScalarParameter;
+    switch (type)
+    {
+        case Type::Scalar:
+            kind = Kind::ScalarParameter;
+            break;
+        case Type::Vector2:
+            kind = Kind::Vector2Parameter;
+            break;
+        case Type::Vector3:
+            kind = Kind::VectorParameter;
+            break;
+        case Type::Vector4:
+            kind = Kind::ColorParameter;
+            break;
+        default:
+            return 0; // テクスチャ / シェーディングの入力はパラメーターにしない
+    }
+    const auto value = UnconnectedInputValue(*node, input);
+    const uint64_t pin = node->InputPins[input];
+    const float x = node->Position[0] - 260.0f;
+    const float y = node->Position[1] + 34.0f * static_cast<float>(input);
+    std::string label = name;
+    if (label.find_first_not_of(" \t\r\n") == std::string::npos)
+    {
+        label = input >= Definition(node->Kind).Inputs.size()
+            ? std::string("Param") : std::string(Definition(node->Kind).Inputs[input].Name);
+    }
+    MaterialGraph candidate = *this;
+    const uint64_t parameter = candidate.AddNode(kind, x, y);
+    auto* added = candidate.FindNode(parameter);
+    if (!added)
+    {
+        return 0;
+    }
+    added->Name = label;
+    added->Value = value;
+    if (type == Type::Vector3 || type == Type::Vector4)
+    {
+        added->Value[3] = type == Type::Vector4 ? value[3] : 1.0f;
+    }
+    std::string error;
+    if (!candidate.Connect(added->OutputPin, pin, error))
+    {
+        return 0;
+    }
+    *this = std::move(candidate);
+    return parameter;
+}
+
+uint64_t MaterialGraph::ReplaceNode(uint64_t id, MaterialNodeKind kind)
+{
+    const auto* node = FindNode(id);
+    if (!node || node->Kind == kind || node->Kind == Kind::Output || node->Kind == Kind::Group ||
+        node->Kind == Kind::FunctionCall || node->Kind == Kind::FunctionInput || node->Kind == Kind::FunctionOutput ||
+        node->Kind == Kind::NamedRerouteDeclaration || node->Kind == Kind::NamedRerouteUsage ||
+        kind == Kind::Output || kind == Kind::Group || kind == Kind::FunctionCall || kind == Kind::FunctionInput ||
+        kind == Kind::FunctionOutput || kind == Kind::NamedRerouteUsage)
+    {
+        return 0;
+    }
+    const MaterialGraphNode old = *node;
+    std::vector<std::pair<size_t, uint64_t>> incoming; // 入力番号, 接続元
+    for (size_t i = 0; i < old.InputPins.size(); ++i)
+    {
+        if (const auto* link = RawInputLink(old.InputPins[i]))
+        {
+            incoming.push_back({i, link->SourcePin});
+        }
+    }
+    std::vector<uint64_t> outgoing;
+    for (const auto& link : Links)
+    {
+        if (link.SourcePin == old.OutputPin)
+        {
+            outgoing.push_back(link.TargetPin);
+        }
+    }
+    MaterialGraph candidate = *this;
+    const uint64_t replacement = candidate.AddNode(kind, old.Position[0], old.Position[1]);
+    if (!replacement)
+    {
+        return 0;
+    }
+    candidate.RemoveNode(id);
+    auto* added = candidate.FindNode(replacement);
+    added->Comment = old.Comment;
+    added->Width = old.Width;
+    added->PreviewCollapsed = old.PreviewCollapsed;
+    for (size_t i = 0; i < old.PinValues.size() && i < added->InputPins.size(); ++i)
+    {
+        if (IsPinValueEditable(kind, i) && std::isfinite(old.PinValues[i]))
+        {
+            if (added->PinValues.size() <= i)
+            {
+                added->PinValues.resize(i + 1, std::numeric_limits<float>::quiet_NaN());
+            }
+            added->PinValues[i] = old.PinValues[i];
+        }
+    }
+    const auto inputs = added->InputPins;
+    const auto output = added->OutputPin;
+    std::string error;
+    for (const auto& [index, source] : incoming)
+    {
+        if (index < inputs.size() && candidate.CanConnect(source, inputs[index], error))
+        {
+            candidate.Connect(source, inputs[index], error);
+        }
+    }
+    if (output && candidate.FindNode(replacement)->SplitPins.empty())
+    {
+        for (const auto target : outgoing)
+        {
+            if (candidate.CanConnect(output, target, error))
+            {
+                candidate.Connect(output, target, error);
+            }
+        }
+    }
+    // Named Reroute の宣言を置き換えた場合は、Usage の参照を付け替える
+    for (auto& usage : candidate.Nodes)
+    {
+        if (usage.Kind == Kind::NamedRerouteUsage && usage.Reference == 0 && old.Kind == Kind::NamedRerouteDeclaration)
+        {
+            usage.Reference = replacement;
+        }
+    }
+    if (!candidate.Validate(error))
+    {
+        return 0;
+    }
+    *this = std::move(candidate);
+    return replacement;
+}
+
+bool MaterialGraph::InsertNodeIntoLink(uint64_t id, uint64_t linkId)
+{
+    const auto* node = FindNode(id);
+    const auto link = std::find_if(Links.begin(), Links.end(), [linkId](const auto& l) { return l.Id == linkId; });
+    if (!node || link == Links.end() || node->OutputPin == 0 || node->InputPins.empty() ||
+        node->Kind == Kind::NamedRerouteDeclaration || node->Kind == Kind::Output)
+    {
+        return false;
+    }
+    std::unordered_set<uint64_t> pins(node->InputPins.begin(), node->InputPins.end());
+    pins.insert(node->OutputPin);
+    pins.insert(node->SplitPins.begin(), node->SplitPins.end());
+    if (pins.contains(link->SourcePin) || pins.contains(link->TargetPin) ||
+        std::any_of(Links.begin(), Links.end(), [&](const auto& l) {
+            return pins.contains(l.SourcePin) || pins.contains(l.TargetPin);
+        }))
+    {
+        return false; // 既に繋がっているノードは挿入しない
+    }
+    const uint64_t source = link->SourcePin;
+    const uint64_t target = link->TargetPin;
+    MaterialGraph candidate = *this;
+    candidate.RemoveLink(linkId);
+    const auto* inserted = candidate.FindNode(id);
+    const auto inputs = inserted->InputPins;
+    const uint64_t output = inserted->SplitPins.empty() ? inserted->OutputPin : 0;
+    std::string error;
+    bool connectedInput = false;
+    for (const auto pin : inputs)
+    {
+        if (candidate.CanConnect(source, pin, error) && candidate.Connect(source, pin, error))
+        {
+            connectedInput = true;
+            break;
+        }
+    }
+    if (!connectedInput || !output || !candidate.Connect(output, target, error) || !candidate.Validate(error))
+    {
+        return false;
+    }
+    *this = std::move(candidate);
+    return true;
+}
+
+bool MaterialGraph::ExtractNode(uint64_t id)
+{
+    const auto* node = FindNode(id);
+    if (!node || node->Kind == Kind::Output || node->Kind == Kind::FunctionInput || node->Kind == Kind::FunctionOutput)
+    {
+        return false;
+    }
+    std::unordered_set<uint64_t> pins(node->InputPins.begin(), node->InputPins.end());
+    pins.insert(node->OutputPin);
+    pins.insert(node->SplitPins.begin(), node->SplitPins.end());
+    const auto* first = node->InputPins.empty() ? nullptr : RawInputLink(node->InputPins[0]);
+    const uint64_t source = first ? first->SourcePin : 0;
+    std::vector<uint64_t> targets;
+    bool any = false;
+    for (const auto& link : Links)
+    {
+        if (pins.contains(link.SourcePin) || pins.contains(link.TargetPin))
+        {
+            any = true;
+        }
+        if (link.SourcePin == node->OutputPin)
+        {
+            targets.push_back(link.TargetPin);
+        }
+    }
+    if (!any)
+    {
+        return false;
+    }
+    MaterialGraph candidate = *this;
+    std::erase_if(candidate.Links, [&](const auto& link) {
+        return pins.contains(link.SourcePin) || pins.contains(link.TargetPin);
+    });
+    std::string error;
+    if (source)
+    {
+        for (const auto target : targets)
+        {
+            if (candidate.CanConnect(source, target, error))
+            {
+                candidate.Connect(source, target, error);
+            }
+        }
+    }
+    ++candidate.Revision;
+    if (!candidate.Validate(error))
+    {
+        return false;
+    }
+    *this = std::move(candidate);
+    return true;
+}
+
+std::vector<uint64_t> MaterialGraph::BoundaryLinks(std::span<const uint64_t> selection) const
+{
+    std::unordered_set<uint64_t> selected(selection.begin(), selection.end());
+    std::vector<uint64_t> result;
+    for (const auto& link : Links)
+    {
+        const auto* source = FindPinNode(link.SourcePin);
+        const auto* target = FindPinNode(link.TargetPin);
+        if (source && target && selected.contains(source->Id) != selected.contains(target->Id))
+        {
+            result.push_back(link.Id);
+        }
+    }
+    return result;
+}
+
+std::vector<uint64_t> MaterialGraph::ConvertLinksToNamedReroute(std::span<const uint64_t> linkIds)
+{
+    std::vector<uint64_t> declarations;
+    MaterialGraph candidate = *this;
+    // 接続元ピンごとにまとめる（並び順は線の順）
+    std::vector<uint64_t> sources;
+    std::unordered_map<uint64_t, std::vector<MaterialGraphLink>> groups;
+    for (const auto id : linkIds)
+    {
+        const auto link = std::find_if(Links.begin(), Links.end(), [id](const auto& l) { return l.Id == id; });
+        if (link == Links.end())
+        {
+            continue;
+        }
+        const auto* source = FindPinNode(link->SourcePin);
+        if (!source || source->Kind == Kind::NamedRerouteUsage)
+        {
+            continue; // 既に無線
+        }
+        if (!groups.contains(link->SourcePin))
+        {
+            sources.push_back(link->SourcePin);
+        }
+        groups[link->SourcePin].push_back(*link);
+    }
+    std::string error;
+    float stack = 0.0f;
+    for (const auto sourcePin : sources)
+    {
+        const auto* source = candidate.FindPinNode(sourcePin);
+        if (!source)
+        {
+            continue;
+        }
+        std::string name = source->Name;
+        const int component = candidate.OutputComponent(sourcePin);
+        if (component >= 0)
+        {
+            name += std::string(".") + "XYZW"[component];
+        }
+        const float x = source->Position[0] + 240.0f;
+        const float y = source->Position[1] + stack;
+        stack += 50.0f;
+        const uint64_t declaration = candidate.AddNode(Kind::NamedRerouteDeclaration, x, y);
+        auto* declared = candidate.FindNode(declaration);
+        if (!declared)
+        {
+            return {};
+        }
+        declared->Name = candidate.UniqueRerouteName(name, declaration);
+        candidate.Links.push_back({candidate.m_NextId++, sourcePin, declared->InputPins[0]});
+        std::unordered_map<uint64_t, uint64_t> usageByTarget; // 接続先ノード → Usage
+        for (const auto& link : groups[sourcePin])
+        {
+            std::erase_if(candidate.Links, [&](const auto& l) { return l.Id == link.Id; });
+            bool input = false;
+            size_t index = 0;
+            const auto* target = candidate.FindPinNode(link.TargetPin, &input, &index);
+            if (!target)
+            {
+                continue;
+            }
+            uint64_t& usage = usageByTarget[target->Id];
+            if (!usage)
+            {
+                usage = candidate.AddNamedRerouteUsage(declaration, target->Position[0] - 200.0f,
+                                                       target->Position[1] + 30.0f * static_cast<float>(index));
+                if (!usage)
+                {
+                    return {};
+                }
+            }
+            candidate.Links.push_back({candidate.m_NextId++, candidate.FindNode(usage)->OutputPin, link.TargetPin});
+        }
+        declarations.push_back(declaration);
+    }
+    if (declarations.empty() || !candidate.Validate(error))
+    {
+        return {};
+    }
+    ++candidate.Revision;
+    *this = std::move(candidate);
+    return declarations;
+}
+
+bool MaterialGraph::ReloadFunctionFromFile(uint64_t id, const std::filesystem::path& path, std::string& error)
+{
+    auto* current = FindFunction(id);
+    if (!current)
+    {
+        error = "Material Function definition is missing.";
+        return false;
+    }
+    MaterialGraph body;
+    if (!Load(path, body, error))
+    {
+        return false;
+    }
+    if (!body.FunctionId)
+    {
+        error = "The file is not a Material Function (*.mfunc).";
+        return false;
+    }
+    MaterialGraph candidate = *this;
+    auto* target = candidate.FindFunction(id);
+    const std::string name = target->FunctionName;
+    *target = std::move(body);
+    target->FunctionId = id;
+    target->FunctionName = name;
+    const auto source = path.generic_u8string();
+    target->FunctionSource.assign(source.begin(), source.end());
+    candidate.RefreshFunctionPorts(id);
+    ++candidate.Revision;
+    if (!candidate.Validate(error))
+    {
+        return false;
+    }
+    *this = std::move(candidate);
+    return true;
+}
+
+// ---- 診断
+
+std::vector<MaterialGraphDiagnostic> MaterialGraph::Diagnose() const
+{
+    static const char* typeNames[] = {"Auto", "Scalar", "Vector2", "Vector3", "Vector4"};
+    std::vector<MaterialGraphDiagnostic> result;
+    std::unordered_map<uint64_t, int> usages;
+    for (const auto& node : Nodes)
+    {
+        if (node.Kind == Kind::NamedRerouteUsage)
+        {
+            ++usages[node.Reference];
+        }
+    }
+    for (const auto& node : Nodes)
+    {
+        if (node.Bypassed && BypassableNode(node))
+        {
+            result.push_back({node.Id, false, "バイパス中（入力 0 をそのまま出力）"});
+        }
+        switch (node.Kind)
+        {
+            case Kind::NamedRerouteUsage: {
+                const auto* declaration = FindNode(node.Reference);
+                if (!declaration || declaration->Kind != Kind::NamedRerouteDeclaration)
+                {
+                    result.push_back({node.Id, true, "宣言がありません（右クリック →「宣言元を選択」）"});
+                }
+                break;
+            }
+            case Kind::NamedRerouteDeclaration: {
+                const auto* link = node.InputPins.empty() ? nullptr : InputLink(node.InputPins[0]);
+                if (!link)
+                {
+                    result.push_back({node.Id, false, "入力が未接続です"});
+                }
+                else if (node.PortType >= Type::Scalar && node.PortType <= Type::Vector4)
+                {
+                    std::vector<uint64_t> visiting;
+                    const Type actual = SourcePinType(link->SourcePin, visiting);
+                    if (actual != Type::Numeric && actual != node.PortType)
+                    {
+                        result.push_back({node.Id, false,
+                                          std::string("型が違います：固定 ") + typeNames[static_cast<int>(node.PortType)] +
+                                              " / 入力 " + typeNames[std::clamp(static_cast<int>(actual), 0, 4)]});
+                    }
+                }
+                if (!usages.contains(node.Id))
+                {
+                    result.push_back({node.Id, false, "Usage がありません（どこからも使われていません）"});
+                }
+                break;
+            }
+            case Kind::FunctionCall:
+                if (!FindFunction(node.Reference))
+                {
+                    result.push_back({node.Id, true, "関数の定義がありません"});
+                }
+                break;
+            case Kind::FunctionOutput:
+                if (FunctionId && node.Reference == 0 && !node.InputPins.empty() && !InputLink(node.InputPins[0]))
+                {
+                    result.push_back({node.Id, false, "Function Output が未接続です"});
+                }
+                break;
+            case Kind::Swizzle: {
+                const auto* link = node.InputPins.empty() ? nullptr : InputLink(node.InputPins[0]);
+                if (link)
+                {
+                    std::vector<uint64_t> visiting;
+                    const int dimensions = Dimensions(SourcePinType(link->SourcePin, visiting));
+                    for (int c = 0; c < SwizzleCount(node); ++c)
+                    {
+                        if (SwizzleChannel(node, c) >= dimensions && dimensions > 0)
+                        {
+                            result.push_back({node.Id, false, "入力に無い成分を参照しています"});
+                            break;
+                        }
+                    }
+                }
+                break;
+            }
+            default:
+                if (IsTextureNode(node.Kind) && node.Texture == 0 &&
+                    !(node.Kind == Kind::TextureSample && node.InputPins.size() > 1 && InputLink(node.InputPins.back())))
+                {
+                    result.push_back({node.Id, false, "テクスチャが設定されていません"});
+                }
+                break;
+        }
+    }
+    return result;
+}
+
+MaterialNodeCost MaterialGraph::EstimateCost(const MaterialGraphNode& node)
+{
+    if (node.Bypassed && BypassableNode(node))
+    {
+        return {};
+    }
+    switch (node.Kind)
+    {
+        // 値だけ（命令なし）
+        case Kind::Constant:
+        case Kind::Constant2Vector:
+        case Kind::Constant3Vector:
+        case Kind::Constant4Vector:
+        case Kind::ScalarParameter:
+        case Kind::VectorParameter:
+        case Kind::Vector2Parameter:
+        case Kind::ColorParameter:
+        case Kind::StaticSwitch:
+        case Kind::Pi:
+        case Kind::Reroute:
+        case Kind::NamedRerouteDeclaration:
+        case Kind::NamedRerouteUsage:
+        case Kind::FunctionInput:
+        case Kind::FunctionOutput:
+        case Kind::FunctionCall: // 中身の合計はエディター側で数える
+        case Kind::Output:
+        case Kind::Group:
+        case Kind::UV:
+        case Kind::TextureCoordinate:
+        case Kind::WorldPosition:
+        case Kind::WorldNormal:
+        case Kind::VertexColor:
+        case Kind::Time:
+        case Kind::AppendVector:
+        case Kind::ComponentMask:
+        case Kind::Swizzle:
+        case Kind::BreakVector:
+        case Kind::TextureObject:
+        case Kind::ObjectPosition:
+        case Kind::PerInstanceRandom:
+        case Kind::CameraPosition:
+            return {0, 0};
+        case Kind::TextureSample:
+        case Kind::FlowMap:
+            return {node.Kind == Kind::FlowMap ? 8 : 1, node.Kind == Kind::FlowMap ? 3 : 1};
+        case Kind::TriplanarTexture:
+            return {18, 3};
+        case Kind::ParallaxOcclusionMapping:
+            return {40, 16};
+        case Kind::BumpOffset:
+            return {6, 0};
+        case Kind::NormalFromHeight:
+            return {16, 0};
+        case Kind::ConvertToNormal:
+        case Kind::ConvertToHeight:
+        case Kind::ConvertToNormalHeight:
+            return {20, 9};
+        case Kind::ConvertToTexture:
+        case Kind::ConvertToSolid:
+            return {2, 1};
+        case Kind::Power:
+        case Kind::Sine:
+        case Kind::Cosine:
+        case Kind::Tangent:
+        case Kind::Arcsine:
+        case Kind::Arccosine:
+        case Kind::Arctangent:
+        case Kind::Arctangent2:
+        case Kind::Exponential:
+        case Kind::Exponential2:
+        case Kind::Logarithm2:
+        case Kind::Logarithm10:
+        case Kind::Normalize:
+        case Kind::Distance:
+        case Kind::Length:
+        case Kind::Smoothstep:
+        case Kind::Panner:
+            return {4, 0};
+        case Kind::Fresnel:
+        case Kind::Rotator:
+        case Kind::SphereMask:
+        case Kind::RemapValueRange:
+        case Kind::If:
+        case Kind::Desaturation:
+        case Kind::Luminance:
+        case Kind::DepthFade:
+        case Kind::DistanceFade:
+        case Kind::SlopeMask:
+        case Kind::HeightLerp:
+        case Kind::TransformVector:
+        case Kind::TransformPosition:
+            return {7, 0};
+        case Kind::HueShift:
+        case Kind::Blend:
+        case Kind::ColorAdjust:
+        case Kind::Levels:
+        case Kind::BlackBody:
+        case Kind::RotateAboutAxis:
+        case Kind::BlendAngleCorrectedNormals:
+        case Kind::ThreeColorRamp:
+        case Kind::HeightColorRamp:
+            return {16, 0};
+        case Kind::Noise:
+        case Kind::ProceduralNoise:
+        case Kind::SolidPattern:
+            return {35, 0};
+        case Kind::Voronoi:
+        case Kind::ProceduralCellEdges:
+            return {70, 0};
+        case Kind::FractalNoise:
+        case Kind::SolidTexture:
+        case Kind::NoiseCombine:
+            return {150, 0};
+        case Kind::NoiseLayers:
+            return {300, 0};
+        case Kind::TerrainErosion:
+        case Kind::TerrainCliff:
+        case Kind::TerrainTemperature:
+        case Kind::TerrainMoisture:
+        case Kind::TerrainBiome:
+        case Kind::TerrainBiomeColor:
+        case Kind::CaveTunnel:
+        case Kind::CaveChamber:
+        case Kind::CaveRockDetail:
+        case Kind::CaveUnion:
+        case Kind::ProceduralRockStrata:
+        case Kind::ProceduralUVWarp:
+            return {120, 0};
+        case Kind::CustomHLSL:
+            return {20, 0}; // 中身は不明（目安）
+        default:
+            break;
+    }
+    if (Definition(node.Kind).OutputType == Type::Shading)
+    {
+        return {30, 0};
+    }
+    return {2, 0};
+}
+
+// ---- マテリアルインスタンス
+
+bool MaterialGraph::IsInstanceParameter(const MaterialGraphNode& node)
+{
+    switch (node.Kind)
+    {
+        case Kind::ScalarParameter:
+        case Kind::VectorParameter:
+        case Kind::Vector2Parameter:
+        case Kind::ColorParameter:
+        case Kind::StaticSwitch:
+            return true;
+        default:
+            return IsTextureNode(node.Kind);
+    }
+}
+
+MaterialGraph MaterialGraph::BuildInstance(const MaterialGraph& parent, AssetHandle parentHandle,
+                                           const std::vector<MaterialParameterOverride>& overrides)
+{
+    MaterialGraph result = parent;
+    result.InstanceParent = parentHandle;
+    result.InstanceOverrides = overrides;
+    for (auto& node : result.Nodes)
+    {
+        if (!IsInstanceParameter(node))
+        {
+            continue;
+        }
+        const auto found = std::find_if(overrides.begin(), overrides.end(),
+                                        [&](const auto& item) { return item.Name == node.Name; });
+        if (found == overrides.end())
+        {
+            continue;
+        }
+        if (IsTextureNode(node.Kind))
+        {
+            if (found->HasTexture)
+            {
+                node.Texture = found->Texture;
+            }
+            continue;
+        }
+        node.Value = found->Value;
+    }
+    ++result.Revision;
+    ++result.ParameterRevision;
+    return result;
 }
 
 MaterialGraphNode* MaterialGraph::FindNode(uint64_t id)
@@ -1838,6 +3362,10 @@ MaterialGraphType MaterialGraph::OutputType(uint64_t id, std::vector<uint64_t>& 
         visiting.pop_back();
         return static_cast<Type>(std::clamp(count, 1, 4));
     }
+    if (node->Kind == Kind::Swizzle)
+    {
+        return static_cast<Type>(SwizzleCount(*node));
+    }
     if (node->Kind == Kind::ComponentMask)
     {
         int count = 0;
@@ -2116,6 +3644,10 @@ std::array<float, 4> MaterialGraph::UnconnectedInputValue(const MaterialGraphNod
     {
         return {};
     }
+    if (node.Kind == Kind::FunctionInput)
+    {
+        return node.Value; // 呼び出し側で未接続のときの既定値（UE の Preview Value）
+    }
     const auto& definition = Definition(node.Kind);
     std::array<float, 4> value{};
     if (input < definition.Inputs.size())
@@ -2172,6 +3704,11 @@ bool MaterialGraph::CanConnect(uint64_t source, uint64_t target, std::string& er
         !sourceNode->SplitPins.empty() && source == sourceNode->OutputPin)
     {
         error = "This output is split. Connect from the X / Y / Z / W pins.";
+        return false;
+    }
+    if (sourceNode->Kind == Kind::NamedRerouteDeclaration)
+    {
+        error = "Named Reroute declarations have no output. Use a Named Reroute Usage node.";
         return false;
     }
     if ((targetNode->Kind == Kind::FunctionInput && targetNode->Reference == 0) ||
@@ -2522,6 +4059,32 @@ Json::Value MaterialGraph::ToJson() const
     {
         document["functionId"] = Json::UInt64(FunctionId);
         document["functionName"] = FunctionName;
+        if (!FunctionSource.empty())
+        {
+            document["functionSource"] = FunctionSource;
+        }
+    }
+    if (InstanceParent)
+    {
+        Json::Value instance(Json::objectValue);
+        instance["parent"] = FormatAssetHandle(InstanceParent);
+        instance["overrides"] = Json::Value(Json::arrayValue);
+        for (const auto& item : InstanceOverrides)
+        {
+            Json::Value entry(Json::objectValue);
+            entry["name"] = item.Name;
+            entry["value"] = Json::Value(Json::arrayValue);
+            for (const float component : item.Value)
+            {
+                entry["value"].append(std::isfinite(component) ? component : 0.0f);
+            }
+            if (item.HasTexture)
+            {
+                entry["texture"] = FormatAssetHandle(item.Texture);
+            }
+            instance["overrides"].append(std::move(entry));
+        }
+        document["instance"] = std::move(instance);
     }
     for (const auto& function : Functions)
     {
@@ -2537,7 +4100,8 @@ Json::Value MaterialGraph::ToJson() const
         {
             value["reference"] = Json::UInt64(node.Reference);
         }
-        if (node.Kind == Kind::FunctionInput || node.Kind == Kind::FunctionOutput)
+        if (node.Kind == Kind::FunctionInput || node.Kind == Kind::FunctionOutput ||
+            node.Kind == Kind::NamedRerouteDeclaration)
         {
             value["portType"] = static_cast<int>(node.PortType);
         }
@@ -2604,6 +4168,10 @@ Json::Value MaterialGraph::ToJson() const
         if (node.PreviewCollapsed)
         {
             value["preview_collapsed"] = true;
+        }
+        if (node.Bypassed)
+        {
+            value["bypassed"] = true;
         }
         if (!node.SplitPins.empty())
         {
@@ -2714,6 +4282,43 @@ bool MaterialGraph::FromJson(const Json::Value& document, MaterialGraph& graph, 
     {
         loaded.FunctionId = document["functionId"].asUInt64();
         loaded.FunctionName = document["functionName"].asString();
+        if (document["functionSource"].isString())
+        {
+            loaded.FunctionSource = document["functionSource"].asString();
+        }
+    }
+    if (document.isMember("instance") && document["instance"].isObject() && document["instance"]["parent"].isString())
+    {
+        const Json::Value& instance = document["instance"];
+        loaded.InstanceParent = ParseAssetHandle(instance["parent"].asString());
+        if (instance["overrides"].isArray())
+        {
+            for (const auto& entry : instance["overrides"])
+            {
+                if (!entry.isObject() || !entry["name"].isString())
+                {
+                    continue;
+                }
+                MaterialParameterOverride item;
+                item.Name = entry["name"].asString();
+                if (entry["value"].isArray())
+                {
+                    for (Json::ArrayIndex i = 0; i < entry["value"].size() && i < 4; ++i)
+                    {
+                        if (entry["value"][i].isNumeric())
+                        {
+                            item.Value[i] = entry["value"][i].asFloat();
+                        }
+                    }
+                }
+                if (entry["texture"].isString())
+                {
+                    item.HasTexture = true;
+                    item.Texture = ParseAssetHandle(entry["texture"].asString());
+                }
+                loaded.InstanceOverrides.push_back(std::move(item));
+            }
+        }
     }
     if (document.isMember("functions"))
     {
@@ -2779,9 +4384,15 @@ bool MaterialGraph::FromJson(const Json::Value& document, MaterialGraph& graph, 
         {
             node.Reference = value["reference"].asUInt64();
         }
-        if (node.Kind == Kind::FunctionInput || node.Kind == Kind::FunctionOutput)
+        if (node.Kind == Kind::FunctionInput || node.Kind == Kind::FunctionOutput ||
+            node.Kind == Kind::NamedRerouteDeclaration)
         {
             node.PortType = value["portType"].isInt() ? static_cast<Type>(value["portType"].asInt()) : Type::Numeric;
+            if (node.Kind == Kind::NamedRerouteDeclaration &&
+                (node.PortType < Type::Numeric || node.PortType > Type::Vector4))
+            {
+                node.PortType = Type::Numeric;
+            }
         }
         if (node.Kind == Kind::FunctionCall)
         {
@@ -2820,6 +4431,10 @@ bool MaterialGraph::FromJson(const Json::Value& document, MaterialGraph& graph, 
         if (value.isMember("preview_collapsed") && value["preview_collapsed"].isBool())
         {
             node.PreviewCollapsed = value["preview_collapsed"].asBool();
+        }
+        if (value.isMember("bypassed") && value["bypassed"].isBool())
+        {
+            node.Bypassed = value["bypassed"].asBool();
         }
         if (value.isMember("split") && value["split"].isArray())
         {
@@ -3036,6 +4651,42 @@ bool MaterialGraph::FromJson(const Json::Value& document, MaterialGraph& graph, 
         }
     }
     loaded.m_NextId = highest + 1;
+    // 旧バージョンのグラフ：Named Reroute 宣言の出力から直接引いていた線を、Usage ノード経由に置き換える
+    // （宣言は入力専用。出力は Usage ノードだけが持つ）
+    {
+        std::vector<std::pair<uint64_t, size_t>> declarations; // 宣言 ID, 出力ピン
+        for (const auto& node : loaded.Nodes)
+        {
+            if (node.Kind == Kind::NamedRerouteDeclaration && node.OutputPin)
+            {
+                declarations.push_back({node.Id, node.OutputPin});
+            }
+        }
+        for (const auto& [declaration, output] : declarations)
+        {
+            std::vector<uint64_t> targets;
+            for (const auto& link : loaded.Links)
+            {
+                if (link.SourcePin == output)
+                {
+                    targets.push_back(link.TargetPin);
+                }
+            }
+            std::erase_if(loaded.Links, [output](const auto& link) { return link.SourcePin == output; });
+            for (const auto target : targets)
+            {
+                const auto* targetNode = loaded.FindPinNode(target);
+                const auto* source = loaded.FindNode(declaration);
+                const float x = targetNode ? targetNode->Position[0] - 180.0f : source->Position[0] + 220.0f;
+                const float y = targetNode ? targetNode->Position[1] : source->Position[1];
+                const uint64_t usage = loaded.AddNamedRerouteUsage(declaration, x, y);
+                if (const auto* node = loaded.FindNode(usage))
+                {
+                    loaded.Links.push_back({loaded.m_NextId++, node->OutputPin, target});
+                }
+            }
+        }
+    }
     if (!loaded.Validate(error))
     {
         return false;
@@ -3068,5 +4719,6 @@ bool MaterialGraph::Load(const std::filesystem::path& path, MaterialGraph& graph
     }
     return Deserialize(contents.str(), graph, error);
 }
+
 
 

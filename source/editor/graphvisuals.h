@@ -1,4 +1,4 @@
-﻿#pragma once
+#pragma once
 #include "../assets/materialgraph.h"
 #include "../../External/imgui-node-editor/imgui_node_editor.h"
 #include <imgui.h>
@@ -85,6 +85,7 @@ namespace GraphVisuals
             case MaterialNodeKind::Length:
             case MaterialNodeKind::AppendVector:
             case MaterialNodeKind::ComponentMask:
+            case MaterialNodeKind::Swizzle:
             case MaterialNodeKind::BreakVector:
                 return {"Vector", IM_COL32(108, 78, 146, 255)};
             case MaterialNodeKind::Fresnel:
@@ -283,3 +284,4 @@ namespace GraphVisuals
         draw->AddLine({min.x, max.y}, max, IM_COL32(0, 0, 0, 140));
     }
 }
+

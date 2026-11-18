@@ -24,5 +24,8 @@ class MaterialGraphEditor
     // 新規作成などで、このハンドルの編集中グラフ / 未保存の復元データ / ライブ更新を破棄する
     // （同じ GUID が再利用されたとき、前のマテリアルのグラフが出てこないように）
     static void ForgetMaterial(AssetHandle material);
+    // マテリアルをエディターで開く（インスタンスの作成 / 親を開く）
+    static void OpenMaterial(AssetHandle material);
 };
+
 
