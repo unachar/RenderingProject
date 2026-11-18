@@ -21,6 +21,9 @@ namespace MaterialGraphMath
     using std::min;
     using std::sqrt;
 
+    // Rec. 709 / linear sRGB の RGB から相対輝度を求める係数。
+    inline constexpr std::array<float, 4> LuminanceWeights = {0.2126f, 0.7152f, 0.0722f, 0.0f};
+
 #include "../../shader/hlsl/MaterialGraphTerrain.hlsli"
 
     inline bool IsUnary(Kind kind)
@@ -51,11 +54,17 @@ namespace MaterialGraphMath
     // 未接続の入力が「定数」ではなく、ピクセル / 時間の値を使うピン（UE と同じ挙動）
     inline SpecialInput DefaultInput(Kind kind, size_t input)
     {
-        if ((kind == Kind::RenderFlowUV || kind == Kind::FlipbookUV || kind == Kind::ParallaxOcclusionMapping) && input == 0)
+        if ((kind == Kind::RenderFlowUV || kind == Kind::FlowMap || kind == Kind::FlipbookUV ||
+             kind == Kind::ParallaxOcclusionMapping) && input == 0)
         {
             return SpecialInput::UV;
         }
-        if ((kind == Kind::RenderFlowUV && input == 2) || (kind == Kind::RenderRadialPulse && input == 1))
+        if (((kind == Kind::RenderFlowUV || kind == Kind::FlowMap) && input == 2) ||
+            (kind == Kind::RenderRadialPulse && input == 1))
+        {
+            return SpecialInput::Time;
+        }
+        if ((kind == Kind::LoopPhase || kind == Kind::SinePulse || kind == Kind::SteppedTime) && input == 0)
         {
             return SpecialInput::Time;
         }
@@ -63,7 +72,8 @@ namespace MaterialGraphMath
         {
             return SpecialInput::WorldPosition;
         }
-        if ((kind == Kind::TextureSample || kind == Kind::Panner || kind == Kind::Rotator) && input == 0)
+        if ((kind == Kind::TextureSample || kind == Kind::Panner || kind == Kind::Rotator ||
+             kind == Kind::TilingAndOffset) && input == 0)
         {
             return SpecialInput::UV;
         }
@@ -72,7 +82,9 @@ namespace MaterialGraphMath
             return SpecialInput::Time;
         }
         if ((kind == Kind::Noise || kind == Kind::CaveTunnel || kind == Kind::CaveChamber ||
-             kind == Kind::CaveRockDetail || kind == Kind::ProceduralRockStrata) && input == 0)
+             kind == Kind::CaveRockDetail || kind == Kind::ProceduralRockStrata || kind == Kind::WorldHeight ||
+             kind == Kind::HeightColorRamp || kind == Kind::HeightBandMask || kind == Kind::WorldBoxMask ||
+             kind == Kind::WorldChecker) && input == 0)
         {
             return SpecialInput::WorldPosition;
         }
@@ -563,6 +575,12 @@ namespace MaterialGraphMath
         return std::clamp(v, 0.0f, 1.0f);
     }
 
+    inline float FadeOutside(float distance, float feather)
+    {
+        const float t = Saturate(distance / (std::max)(feather, 1e-5f));
+        return 1.0f - t * t * (3.0f - 2.0f * t);
+    }
+
     // Blend（Photoshop 系の描画モード）。a = Base, b = Blend（各成分 0〜1 想定）
     inline float BlendChannel(int mode, float a, float b)
     {
@@ -808,6 +826,32 @@ namespace MaterialGraphMath
                "  else { dx = rr - l; dy = d - u; }\n"
                "  return normalize(float3(-dx * strength, -dy * strength, 1)); }\n"
                "float3 MG_ThreeColorRamp(float t, float3 a, float3 b, float3 c) { return t < 0.5 ? lerp(a, b, t * 2) : lerp(b, c, (t - 0.5) * 2); }\n"
+               "float3 MG_HeightColorRamp(float y, float start, float end, float3 low, float3 mid, float3 high) {\n"
+               "  float span = end - start; float t = abs(span) > 1e-8 ? saturate((y - start) / span) : 0;\n"
+               "  return MG_ThreeColorRamp(t, low, mid, high); }\n"
+               "float MG_HeightBandMask(float y, float bottom, float top, float feather) {\n"
+               "  float distance = max(min(bottom, top) - y, y - max(bottom, top));\n"
+               "  return 1 - smoothstep(0, max(feather, 1e-5), distance); }\n"
+               "float MG_WorldBoxMask(float3 p, float3 center, float3 halfExtents, float feather) {\n"
+               "  float3 outside = max(abs(p - center) - max(halfExtents, 0), 0);\n"
+               "  return 1 - smoothstep(0, max(feather, 1e-5), length(outside)); }\n"
+               "float MG_WorldChecker(float3 p, float size) {\n"
+               "  float3 cell = floor(p / max(abs(size), 1e-5));\n"
+               "  return 2 * frac(0.5 * (cell.x + cell.y + cell.z)); }\n"
+               "float MG_LoopPhase(float time, float period, float phase) { return frac(time / max(period, 1e-5) + phase); }\n"
+               "float MG_SinePulse(float time, float period, float phase) {\n"
+               "  return 0.5 * (1 - cos(6.283185307 * MG_LoopPhase(time, period, phase))); }\n"
+               "float MG_SteppedTime(float time, float stepDuration) {\n"
+               "  float interval = max(stepDuration, 1e-5); return floor(time / interval) * interval; }\n"
+               "float4 MG_Levels(float4 value, float blackIn, float whiteIn, float gamma, float blackOut, float whiteOut) {\n"
+               "  float4 t = saturate((value - blackIn) / max(whiteIn - blackIn, 1e-5));\n"
+               "  return blackOut + (whiteOut - blackOut) * pow(t, rcp(max(gamma, 1e-4))); }\n"
+               "float MG_ColorMask(float3 color, float3 targetColor, float tolerance, float feather) {\n"
+               "  float delta = distance(color, targetColor) - max(tolerance, 0);\n"
+               "  return 1 - smoothstep(0, max(feather, 1e-5), delta); }\n"
+               "float3 MG_NormalStrength(float3 n, float strength) {\n"
+               "  n.xy *= max(strength, 0);\n"
+               "  return dot(n, n) > 1e-16 ? normalize(n) : float3(0, 0, 1); }\n"
                "float4 MG_SolidTriplanar(Texture2D<float4> t, SamplerState s, float3 p, float3 n, float sharpness) {\n"
                "  float3 w = pow(abs(n) + 1e-5, max(sharpness, 0.01)); w /= dot(w, 1);\n"
                "  return t.Sample(s, p.yz) * w.x + t.Sample(s, p.xz) * w.y + t.Sample(s, p.xy) * w.z; }\n"
@@ -823,6 +867,29 @@ namespace MaterialGraphMath
                "  if (t <= 66) c = float3(255, 99.4708025861*log(t) - 161.1195681661, t <= 19 ? 0 : 138.5177312231*log(t-10) - 305.0447927307);\n"
                "  else c = float3(329.698727446*pow(t-60,-0.1332047592), 288.1221695283*pow(t-60,-0.0755148492), 255);\n"
                "  c = saturate(c / 255); return lerp(pow((c + 0.055) / 1.055, 2.4), c / 12.92, step(c, 0.04045)); }\n"
-               "float4 MG_UnpackNormal(float4 v) { float3 n = v.xyz * 2 - 1; if (v.z <= 0) n.z = sqrt(saturate(1 - dot(n.xy,n.xy))); return float4(n, 1); }\n";
+               "float4 MG_UnpackNormal(float4 v) { float3 n = v.xyz * 2 - 1; if (v.z <= 0) n.z = sqrt(saturate(1 - dot(n.xy,n.xy))); return float4(n, 1); }\n"
+               "float4 MG_FlowMap(Texture2D<float4> t, SamplerState s, float2 uv, float2 flow, float time,\n"
+               "                  float speed, float strength, float phaseOffset, bool normalMap) {\n"
+               "  float phaseA = frac(time * speed + phaseOffset);\n"
+               "  float phaseB = frac(phaseA + 0.5);\n"
+               "  float2 displacement = (flow * 2 - 1) * strength;\n"
+               "  float2 uvA = uv - displacement * (phaseA - 0.5);\n"
+               "  float2 uvB = uv - displacement * (phaseB - 0.5);\n"
+               "  // Each phase has zero weight where its UV resets. Use base UV gradients across the reset.\n"
+               "  float weightA = smoothstep(0, 1, 1 - abs(2 * phaseA - 1));\n"
+               "#if defined(MG_VM_STANDALONE) || defined(SHADER_VISIBILITY_RESOLVE)\n"
+               "  float4 a = t.SampleLevel(s, uvA, 0);\n"
+               "  float4 b = t.SampleLevel(s, uvB, 0);\n"
+               "#else\n"
+               "  float2 dx = ddx(uv), dy = ddy(uv);\n"
+               "  float4 a = t.SampleGrad(s, uvA, dx, dy);\n"
+               "  float4 b = t.SampleGrad(s, uvB, dx, dy);\n"
+               "#endif\n"
+               "  if (normalMap) {\n"
+               "    float3 n = lerp(MG_UnpackNormal(b).xyz, MG_UnpackNormal(a).xyz, weightA);\n"
+               "    return float4(MG_NormalStrength(n, 1), 1);\n"
+               "  }\n"
+               "  return lerp(b, a, weightA);\n"
+               "}\n";
     }
 } // namespace MaterialGraphMath

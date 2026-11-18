@@ -57,6 +57,20 @@ namespace MaterialGraphEval
             v[1] /= length;
             v[2] /= length;
         }
+
+        void UnpackNormal(float* value)
+        {
+            const bool reconstructZ = value[2] <= 0.0f; // BC5
+            for (int component = 0; component < 3; ++component)
+            {
+                value[component] = value[component] * 2.0f - 1.0f;
+            }
+            if (reconstructZ)
+            {
+                value[2] = sqrtf(GraphMath::Saturate(1.0f - value[0] * value[0] - value[1] * value[1]));
+            }
+            value[3] = 1.0f;
+        }
     } // namespace
 
     float LinearToSrgb(float v)
@@ -116,8 +130,19 @@ namespace MaterialGraphEval
         return source;
     }
 
-    void BuildTopology(const MaterialGraph& graph, Topology& topology)
+    void BuildTopology(const MaterialGraph& document, Topology& topology)
     {
+        topology.ExpandedGraph.reset();
+        if (document.NeedsExpansion())
+        {
+            auto expanded = std::make_shared<MaterialGraph>();
+            std::string error;
+            if (document.Expand(*expanded, error))
+            {
+                topology.ExpandedGraph = std::move(expanded);
+            }
+        }
+        const auto& graph = topology.ExpandedGraph ? *topology.ExpandedGraph : document;
         topology.Index.clear();
         topology.Index.reserve(graph.Nodes.size());
         for (size_t i = 0; i < graph.Nodes.size(); ++i)
@@ -291,10 +316,11 @@ namespace MaterialGraphEval
     }
 
     Evaluator::Evaluator(const MaterialGraph& graph, const Topology& topology, TextureSampler sampler)
-        : m_Graph(graph), m_Topology(topology), m_Sampler(std::move(sampler))
+        : m_Graph(topology.ExpandedGraph ? *topology.ExpandedGraph : graph), m_Topology(topology),
+          m_Sampler(std::move(sampler))
     {
-        m_Memo.resize(graph.Nodes.size());
-        m_Done.resize(graph.Nodes.size());
+        m_Memo.resize(m_Graph.Nodes.size());
+        m_Done.resize(m_Graph.Nodes.size());
     }
 
     Evaluator::~Evaluator() = default;
@@ -551,6 +577,9 @@ namespace MaterialGraphEval
         }
         switch (kind)
         {
+            case Kind::FunctionInput:
+            case Kind::FunctionOutput:
+                return Promote(Input(node, 0, depth), static_cast<int>(node.PortType));
             case Kind::Reroute:
             case Kind::BreakVector: // 成分の取り出しは接続先の Input で行う
                 return Input(node, 0, depth);
@@ -560,27 +589,63 @@ namespace MaterialGraphEval
                     return Promote(Input(node, 0, depth), 4); // 未変換：入力をそのまま通す
                 }
                 [[fallthrough]];
-            case Kind::TextureSample: {
+            case Kind::TextureSample:
+            case Kind::FlowMap: {
                 const Value uv = Promote(Input(node, node.Kind == Kind::ConvertToTexture ? 1 : 0, depth), 2);
                 const auto sampler =
                     static_cast<MaterialSamplerType>(std::clamp(static_cast<int>(node.Value[0]), 0, 2));
                 result.N = 4;
-                if (node.Texture != 0 && m_Sampler &&
-                    m_Sampler(node.Texture, uv.V[0], uv.V[1], sampler != MaterialSamplerType::Color, result.V))
+                if (node.Texture != 0 && m_Sampler)
                 {
-                    if (sampler == MaterialSamplerType::Normal)
+                    const bool raw = sampler != MaterialSamplerType::Color;
+                    const bool normalMap = sampler == MaterialSamplerType::Normal;
+                    if (kind == Kind::FlowMap)
                     {
-                        float n[3] = {result.V[0] * 2.0f - 1.0f, result.V[1] * 2.0f - 1.0f, result.V[2] * 2.0f - 1.0f};
-                        if (result.V[2] <= 0.0f) // BC5（2ch）の法線は Z を再構成する
+                        const auto flow = Promote(Input(node, 1, depth), 2);
+                        const float time = Input(node, 2, depth).V[0];
+                        const float speed = Input(node, 3, depth).V[0];
+                        const float strength = Input(node, 4, depth).V[0];
+                        const float cycles = time * speed + Input(node, 5, depth).V[0];
+                        const float phaseA = cycles - std::floor(cycles);
+                        const float shiftedPhase = phaseA + 0.5f;
+                        const float phaseB = shiftedPhase - std::floor(shiftedPhase);
+                        const float displacementU = (flow.V[0] * 2.0f - 1.0f) * strength;
+                        const float displacementV = (flow.V[1] * 2.0f - 1.0f) * strength;
+                        float sampleA[4]{};
+                        float sampleB[4]{};
+                        if (m_Sampler(node.Texture, uv.V[0] - displacementU * (phaseA - 0.5f),
+                                      uv.V[1] - displacementV * (phaseA - 0.5f), raw, sampleA) &&
+                            m_Sampler(node.Texture, uv.V[0] - displacementU * (phaseB - 0.5f),
+                                      uv.V[1] - displacementV * (phaseB - 0.5f), raw, sampleB))
                         {
-                            n[2] = sqrtf(std::clamp(1.0f - n[0] * n[0] - n[1] * n[1], 0.0f, 1.0f));
+                            const float triangle = 1.0f - std::abs(2.0f * phaseA - 1.0f);
+                            const float weightA = triangle * triangle * (3.0f - 2.0f * triangle);
+                            if (normalMap)
+                            {
+                                UnpackNormal(sampleA);
+                                UnpackNormal(sampleB);
+                            }
+                            for (int component = 0; component < 4; ++component)
+                            {
+                                result.V[component] =
+                                    sampleB[component] + (sampleA[component] - sampleB[component]) * weightA;
+                            }
+                            if (normalMap)
+                            {
+                                const float flat[3] = {0, 0, 1};
+                                Normalize3(result.V, flat);
+                            }
+                            return result;
                         }
-                        result.V[0] = n[0];
-                        result.V[1] = n[1];
-                        result.V[2] = n[2];
-                        result.V[3] = 1.0f;
                     }
-                    return result;
+                    else if (m_Sampler(node.Texture, uv.V[0], uv.V[1], raw, result.V))
+                    {
+                        if (normalMap)
+                        {
+                            UnpackNormal(result.V);
+                        }
+                        return result;
+                    }
                 }
                 // 読み込み中 / 未設定はチェッカー（法線サンプラーは平らな法線）
                 if (sampler == MaterialSamplerType::Normal)
@@ -887,6 +952,84 @@ namespace MaterialGraphEval
                 const int mode = std::clamp(static_cast<int>(node.Value[0]), 0, 2);
                 const float y = mode == 2 ? m_Context.Position[1] * 0.5f + 0.5f : m_Context.Position[1];
                 result.V[0] = GraphMath::Saturate((y - start) / (fabsf(end - start) > 1e-6f ? end - start : 1e-6f));
+                return result;
+            }
+            case Kind::WorldHeight: {
+                const auto position = Promote(Input(node, 0, depth), 3);
+                result.V[0] = position.V[1];
+                return result;
+            }
+            case Kind::HeightColorRamp: {
+                const auto position = Promote(Input(node, 0, depth), 3);
+                const float start = Input(node, 1, depth).V[0];
+                const float end = Input(node, 2, depth).V[0];
+                const auto low = Promote(Input(node, 3, depth), 3);
+                const auto middle = Promote(Input(node, 4, depth), 3);
+                const auto high = Promote(Input(node, 5, depth), 3);
+                const float span = end - start;
+                float weight = 0.0f;
+                if (std::abs(span) > 1e-8f)
+                {
+                    weight = GraphMath::Saturate((position.V[1] - start) / span);
+                }
+                result.N = 3;
+                GraphMath::ThreeColorRamp(weight, low.V, middle.V, high.V, result.V);
+                return result;
+            }
+            case Kind::HeightBandMask: {
+                const auto position = Promote(Input(node, 0, depth), 3);
+                const float height = position.V[1];
+                const float bottom = Input(node, 1, depth).V[0];
+                const float top = Input(node, 2, depth).V[0];
+                const float feather = Input(node, 3, depth).V[0];
+                const float below = (std::min)(bottom, top) - height;
+                const float above = height - (std::max)(bottom, top);
+                result.V[0] = GraphMath::FadeOutside((std::max)(below, above), feather);
+                return result;
+            }
+            case Kind::WorldBoxMask: {
+                const auto position = Promote(Input(node, 0, depth), 3);
+                const auto center = Promote(Input(node, 1, depth), 3);
+                const auto halfExtents = Promote(Input(node, 2, depth), 3);
+                const float feather = Input(node, 3, depth).V[0];
+                float outside[3]{};
+                for (int axis = 0; axis < 3; ++axis)
+                {
+                    const float extent = (std::max)(halfExtents.V[axis], 0.0f);
+                    const float distance = std::abs(position.V[axis] - center.V[axis]);
+                    outside[axis] = (std::max)(distance - extent, 0.0f);
+                }
+                result.V[0] = GraphMath::FadeOutside(std::sqrt(Dot3(outside, outside)), feather);
+                return result;
+            }
+            case Kind::WorldChecker: {
+                const auto position = Promote(Input(node, 0, depth), 3);
+                const float size = (std::max)(std::abs(Input(node, 1, depth).V[0]), 1e-5f);
+                const float cellX = std::floor(position.V[0] / size);
+                const float cellY = std::floor(position.V[1] / size);
+                const float cellZ = std::floor(position.V[2] / size);
+                const float halfSum = 0.5f * (cellX + cellY + cellZ);
+                result.V[0] = 2.0f * (halfSum - std::floor(halfSum));
+                return result;
+            }
+            case Kind::LoopPhase:
+            case Kind::SinePulse: {
+                const float time = Input(node, 0, depth).V[0];
+                const float period = (std::max)(Input(node, 1, depth).V[0], 1e-5f);
+                const float offset = Input(node, 2, depth).V[0];
+                const float cycles = time / period + offset;
+                const float phase = cycles - std::floor(cycles);
+                result.V[0] = phase;
+                if (kind == Kind::SinePulse)
+                {
+                    result.V[0] = 0.5f * (1.0f - std::cos(6.283185307f * phase));
+                }
+                return result;
+            }
+            case Kind::SteppedTime: {
+                const float time = Input(node, 0, depth).V[0];
+                const float interval = (std::max)(Input(node, 1, depth).V[0], 1e-5f);
+                result.V[0] = std::floor(time / interval) * interval;
                 return result;
             }
             case Kind::VertexColor: {
@@ -1343,6 +1486,68 @@ namespace MaterialGraphEval
                 result.V[0] = uv.V[0] + flow.V[0] * time + std::sin(uv.V[1] * 6.283185307f + time) * distortion;
                 result.V[1] = uv.V[1] + flow.V[1] * time + std::sin(uv.V[0] * 6.283185307f - time) * distortion;
                 return result;
+            }
+            case Kind::TilingAndOffset: {
+                const auto uv = Promote(Input(node, 0, depth), 2);
+                const float tilingU = Input(node, 1, depth).V[0];
+                const float tilingV = Input(node, 2, depth).V[0];
+                const float offsetU = Input(node, 3, depth).V[0];
+                const float offsetV = Input(node, 4, depth).V[0];
+                result.N = 2;
+                result.V[0] = uv.V[0] * tilingU + offsetU;
+                result.V[1] = uv.V[1] * tilingV + offsetV;
+                return result;
+            }
+            case Kind::Luminance: {
+                const auto color = Promote(Input(node, 0, depth), 3);
+                result.V[0] = Dot3(color.V, GraphMath::LuminanceWeights.data());
+                return result;
+            }
+            case Kind::PackORM:
+                result.N = 3;
+                result.V[0] = Input(node, 0, depth).V[0];
+                result.V[1] = Input(node, 1, depth).V[0];
+                result.V[2] = Input(node, 2, depth).V[0];
+                return result;
+            case Kind::UnpackORM:
+                return Promote(Input(node, 0, depth), 3);
+            case Kind::Levels: {
+                result = Input(node, 0, depth);
+                const float blackIn = Input(node, 1, depth).V[0];
+                const float whiteIn = Input(node, 2, depth).V[0];
+                const float gamma = (std::max)(Input(node, 3, depth).V[0], 1e-4f);
+                const float blackOut = Input(node, 4, depth).V[0];
+                const float whiteOut = Input(node, 5, depth).V[0];
+                const float width = (std::max)(whiteIn - blackIn, 1e-5f);
+                const float exponent = 1.0f / gamma;
+                for (int channel = 0; channel < result.N; ++channel)
+                {
+                    const float t = GraphMath::Saturate((result.V[channel] - blackIn) / width);
+                    result.V[channel] = blackOut + (whiteOut - blackOut) * std::pow(t, exponent);
+                }
+                return result;
+            }
+            case Kind::ColorMask: {
+                const auto color = Promote(Input(node, 0, depth), 3);
+                const auto target = Promote(Input(node, 1, depth), 3);
+                const float tolerance = (std::max)(Input(node, 2, depth).V[0], 0.0f);
+                const float feather = Input(node, 3, depth).V[0];
+                const float delta[3] = {color.V[0] - target.V[0], color.V[1] - target.V[1], color.V[2] - target.V[2]};
+                result.V[0] = GraphMath::FadeOutside(std::sqrt(Dot3(delta, delta)) - tolerance, feather);
+                return result;
+            }
+            case Kind::NormalStrength: {
+                auto normal = Promote(Input(node, 0, depth), 3);
+                const float strength = (std::max)(Input(node, 1, depth).V[0], 0.0f);
+                normal.V[0] *= strength;
+                normal.V[1] *= strength;
+                const float lengthSquared = Dot3(normal.V, normal.V);
+                if (!(lengthSquared > 1e-16f))
+                {
+                    return Make3(0, 0, 1);
+                }
+                const float length = std::sqrt(lengthSquared);
+                return Make3(normal.V[0] / length, normal.V[1] / length, normal.V[2] / length);
             }
             case Kind::RemapValueRange: {
                 result = Input(node, 0, depth);

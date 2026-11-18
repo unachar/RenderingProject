@@ -759,9 +759,10 @@ namespace MaterialGraphPreview
             return hash;
         }
 
-        void BuildNodeKeys(const MaterialGraph& graph, GraphCache& cache)
+        void BuildNodeKeys(const MaterialGraph& document, GraphCache& cache)
         {
             const auto& topology = cache.Topo;
+            const auto& graph = topology.ExpandedGraph ? *topology.ExpandedGraph : document;
             const size_t count = graph.Nodes.size();
             uint64_t global = Mix(0xC0FFEEull, MaterialGraphTextures::Generation());
             const auto& settings = graph.Settings;
@@ -786,6 +787,7 @@ namespace MaterialGraphPreview
                 const auto& node = graph.Nodes[index];
                 uint64_t hash = Mix(global, node.Id);
                 hash = Mix(hash, static_cast<uint64_t>(node.Kind));
+                hash = Mix(hash, static_cast<uint64_t>(node.PortType));
                 hash = Mix(hash, node.Texture);
                 for (const float v : node.Value)
                 {
@@ -1049,6 +1051,10 @@ namespace MaterialGraphPreview
             case Kind::LiveToonShading:
             case Kind::Group:
             case Kind::Reroute:
+            case Kind::NamedRerouteDeclaration:
+            case Kind::NamedRerouteUsage:
+            case Kind::FunctionInput:
+            case Kind::FunctionOutput:
             case Kind::TextureObject:
             case Kind::Time:              // 時刻（数値）
             case Kind::Constant:          // 定数（値はノード上に表示している）
@@ -1218,6 +1224,8 @@ namespace MaterialGraphPreview
         {
             hash = Mix(hash, node.Id);
             hash = Mix(hash, static_cast<uint64_t>(node.Kind));
+            hash = Mix(hash, node.Reference);
+            hash = Mix(hash, static_cast<uint64_t>(node.PortType));
             hash = Mix(hash, node.Texture);
             for (float v : node.Value)
             {
@@ -1254,6 +1262,11 @@ namespace MaterialGraphPreview
         {
             hash = Mix(hash, link.SourcePin);
             hash = Mix(hash, link.TargetPin);
+        }
+        for (const auto& function : graph.Functions)
+        {
+            hash = Mix(hash, function.FunctionId);
+            hash = Mix(hash, ContentSignature(function));
         }
         const auto& settings = graph.Settings;
         hash = Mix(hash, static_cast<uint64_t>(settings.Mode + 8));
@@ -1563,6 +1576,19 @@ namespace MaterialGraphPreview
     BakeResult BakeToMaterial(const MaterialGraph& graph, const MaterialAssetData& current, uint32_t managedSlots,
                               const BakedTextures* baked)
     {
+        if (graph.NeedsExpansion())
+        {
+            MaterialGraph expanded;
+            std::string error;
+            if (graph.Expand(expanded, error))
+            {
+                return BakeToMaterial(expanded, current, managedSlots, baked);
+            }
+            BakeResult failed;
+            failed.Data = current;
+            failed.Notes.push_back(error);
+            return failed;
+        }
         BakeResult result;
         result.Data = current;
         const MaterialGraphNode* output = nullptr;

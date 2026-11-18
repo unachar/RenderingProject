@@ -188,7 +188,28 @@ enum class MaterialNodeKind
     CaveUnion,
     ProceduralUVWarp,
     ProceduralCellEdges,
-    ProceduralRockStrata
+    ProceduralRockStrata,
+    TilingAndOffset,
+    Luminance,
+    PackORM,
+    WorldHeight,
+    HeightColorRamp,
+    HeightBandMask,
+    WorldBoxMask,
+    WorldChecker,
+    LoopPhase,
+    SinePulse,
+    SteppedTime,
+    Levels,
+    ColorMask,
+    NormalStrength,
+    UnpackORM,
+    FlowMap,
+    NamedRerouteDeclaration,
+    NamedRerouteUsage,
+    FunctionCall,
+    FunctionInput,
+    FunctionOutput
 };
 
 // Convert To Solid の方式（node.Value[0]）
@@ -221,6 +242,7 @@ inline bool UsesNodeTexture(MaterialNodeKind kind)
 {
     return kind == MaterialNodeKind::TextureObject || kind == MaterialNodeKind::TextureSample || kind == MaterialNodeKind::ConvertToTexture ||
            kind == MaterialNodeKind::ConvertToSolid || kind == MaterialNodeKind::TriplanarTexture ||
+           kind == MaterialNodeKind::FlowMap ||
            kind == MaterialNodeKind::ParallaxOcclusionMapping || kind == MaterialNodeKind::DisplacementMapping ||
            IsConvertTextureNode(kind);
 }
@@ -384,6 +406,12 @@ struct MaterialCustomHlsl
     bool PixelDiscard = false;
 };
 
+struct MaterialFunctionPort
+{
+    std::string Name;
+    MaterialGraphType Type = MaterialGraphType::Scalar;
+};
+
 struct MaterialGraphNode
 {
     uint64_t Id = 0;
@@ -394,6 +422,10 @@ struct MaterialGraphNode
     std::vector<uint64_t> InputPins;
     uint64_t OutputPin = 0;
     MaterialCustomHlsl Custom;
+    uint64_t Reference = 0; // Named Reroute の宣言、または Material Function の定義
+    MaterialGraphType PortType = MaterialGraphType::Scalar;
+    std::vector<MaterialFunctionPort> FunctionInputs;
+    std::vector<MaterialFunctionPort> FunctionOutputs;
     std::array<float, 2> Position{};
     std::array<float, 2> GroupSize{400.0f, 250.0f};
     float Width = 0.0f;  // ノード本体の幅（0 = 既定）。右端 / 右下のグリップで変更する
@@ -442,11 +474,16 @@ struct MaterialGraphLink
 
 // This is the material document, independent of ImGui/node-editor and GPU resources.
 // The UI keeps undo snapshots of this value; shader jobs consume immutable copies.
+namespace Json { class Value; }
+
 class MaterialGraph
 {
   public:
     std::vector<MaterialGraphNode> Nodes;
     std::vector<MaterialGraphLink> Links;
+    std::vector<MaterialGraph> Functions;
+    uint64_t FunctionId = 0;
+    std::string FunctionName;
     MaterialGraphSettings Settings;
     uint64_t Revision = 0;
     uint64_t ParameterRevision = 0;
@@ -493,6 +530,16 @@ class MaterialGraph
     // マテリアルモードを設定する（Blend Mode も合わせる）
     void SetMode(MaterialGraphMode mode);
     uint64_t AddNode(MaterialNodeKind kind, float x, float y);
+    uint64_t AddFunctionCall(uint64_t function, float x, float y);
+    uint64_t AddNamedRerouteUsage(uint64_t declaration, float x, float y);
+    uint64_t ImportFunction(const MaterialGraph& body);
+    MaterialGraph* FindFunction(uint64_t id);
+    const MaterialGraph* FindFunction(uint64_t id) const;
+    void RefreshFunctionPorts(uint64_t id);
+    uint64_t CollapseFunction(std::span<const uint64_t> selection, const std::string& name, std::string& error);
+    bool NeedsExpansion() const;
+    bool Expand(MaterialGraph& result, std::string& error) const;
+    void CollectTextures(std::vector<AssetHandle>& textures) const;
     bool RemoveNode(uint64_t node);
     bool UsesCustomHlsl(uint64_t target = 0, bool pixelDiscardOnly = false) const;
     void AddCustomPin(MaterialGraphNode& node, bool output);
@@ -526,5 +573,8 @@ class MaterialGraph
     bool Reaches(uint64_t startNode, uint64_t targetNode) const;
     MaterialGraphType OutputType(uint64_t node, std::vector<uint64_t>& visiting) const;
     MaterialGraphType SourcePinType(uint64_t pin, std::vector<uint64_t>& visiting) const;
+    bool ValidateGraph(std::string& error, int depth) const;
+    Json::Value ToJson() const;
+    static bool FromJson(const Json::Value& document, MaterialGraph& graph, std::string& error, int depth);
 };
 

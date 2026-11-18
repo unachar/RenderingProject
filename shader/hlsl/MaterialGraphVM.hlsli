@@ -91,6 +91,7 @@
 #define MG_OP_PROCEDURAL_UV_WARP 58
 #define MG_OP_PROCEDURAL_CELL_EDGES 59
 #define MG_OP_PROCEDURAL_ROCK_STRATA 60
+#define MG_OP_FLOW_MAP 61
 
 struct MaterialGraphVmInput
 {
@@ -773,6 +774,37 @@ MaterialGraphVmOutput EvaluateMaterialGraphVm(uint programSlot, MaterialGraphVmI
                 if ((uint)imm.y == 1u)
                 {
                     result = MGVM_UnpackNormal(result);
+                }
+                break;
+            }
+            case MG_OP_FLOW_MAP:
+            {
+                uint2 extra = (uint2)clamp(program.Load(int3((int)(pc + 2u), MG_VM_ROW, 0)).xy, 0.0f,
+                                          MG_VM_REGS - 1.0f);
+                float phaseA = frac(c.x * d.x + R[extra.y].x);
+                float phaseB = frac(phaseA + 0.5f);
+                float2 displacement = (b.xy * 2 - 1) * R[extra.x].x;
+                float2 uvA = a.xy - displacement * (phaseA - 0.5f);
+                float2 uvB = a.xy - displacement * (phaseB - 0.5f);
+                float weightA = smoothstep(0, 1, 1 - abs(2 * phaseA - 1));
+#if defined(SHADER_VISIBILITY_RESOLVE) || defined(MG_VM_STANDALONE)
+                float4 sampleA = MGVM_Sample((uint)imm.x, uvA, materialSampler);
+                float4 sampleB = MGVM_Sample((uint)imm.x, uvB, materialSampler);
+#else
+                // Use the base UV gradients so phase resets do not disturb mip selection.
+                Texture2D<float4> source = LoadMaterialTexture((uint)imm.x);
+                float2 dx = ddx(a.xy), dy = ddy(a.xy);
+                float4 sampleA = source.SampleGrad(materialSampler, uvA, dx, dy);
+                float4 sampleB = source.SampleGrad(materialSampler, uvB, dx, dy);
+#endif
+                if ((uint)imm.y == 1u)
+                {
+                    float3 n = lerp(MGVM_UnpackNormal(sampleB).xyz, MGVM_UnpackNormal(sampleA).xyz, weightA);
+                    result = float4(SafeNormalizeCommon(n, float3(0, 0, 1)), 1);
+                }
+                else
+                {
+                    result = lerp(sampleB, sampleA, weightA);
                 }
                 break;
             }

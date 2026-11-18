@@ -818,6 +818,12 @@ namespace
                 m_Expressions[node.Id] = expression;
                 return expression;
             }
+            else if (node.Kind == Kind::FunctionInput || node.Kind == Kind::FunctionOutput)
+            {
+                expression = Promote(Input(node, 0), node.PortType);
+                m_Expressions[node.Id] = expression;
+                return expression;
+            }
             else if (MaterialGraphMath::IsConstantNode(node.Kind))
             {
                 if (m_GpuTextures && !m_Graph.HasConnectedComponent(node))
@@ -1139,6 +1145,65 @@ namespace
             {
                 expression = {"MG_PingPong(" + Promote(Input(node, 0), Type::Scalar).Code + ")", Type::Scalar, {}};
             }
+            else if (node.Kind == Kind::TilingAndOffset)
+            {
+                const auto uv = Promote(Input(node, 0), Type::Vector2);
+                const auto tilingU = Promote(Input(node, 1), Type::Scalar);
+                const auto tilingV = Promote(Input(node, 2), Type::Scalar);
+                const auto offsetU = Promote(Input(node, 3), Type::Scalar);
+                const auto offsetV = Promote(Input(node, 4), Type::Scalar);
+                expression = {"(" + uv.Code + "*float2(" + tilingU.Code + "," + tilingV.Code + ")+float2(" +
+                                  offsetU.Code + "," + offsetV.Code + "))",
+                              Type::Vector2, {}};
+            }
+            else if (node.Kind == Kind::Luminance)
+            {
+                const auto color = Promote(Input(node, 0), Type::Vector3);
+                const auto weights = Literal(MaterialGraphMath::LuminanceWeights, Type::Vector3);
+                expression = {"dot(" + color.Code + "," + weights.Code + ")", Type::Scalar, {}};
+            }
+            else if (node.Kind == Kind::PackORM)
+            {
+                const auto occlusion = Promote(Input(node, 0), Type::Scalar);
+                const auto roughness = Promote(Input(node, 1), Type::Scalar);
+                const auto metallic = Promote(Input(node, 2), Type::Scalar);
+                expression = {"float3(" + occlusion.Code + "," + roughness.Code + "," + metallic.Code + ")",
+                              Type::Vector3, {}};
+            }
+            else if (node.Kind == Kind::UnpackORM)
+            {
+                expression = Promote(Input(node, 0), Type::Vector3);
+            }
+            else if (node.Kind == Kind::Levels)
+            {
+                const auto input = Input(node, 0);
+                const auto value = Promote(input, Type::Vector4);
+                const auto blackIn = Promote(Input(node, 1), Type::Scalar);
+                const auto whiteIn = Promote(Input(node, 2), Type::Scalar);
+                const auto gamma = Promote(Input(node, 3), Type::Scalar);
+                const auto blackOut = Promote(Input(node, 4), Type::Scalar);
+                const auto whiteOut = Promote(Input(node, 5), Type::Scalar);
+                expression = Promote({"MG_Levels(" + value.Code + "," + blackIn.Code + "," + whiteIn.Code + "," +
+                                          gamma.Code + "," + blackOut.Code + "," + whiteOut.Code + ")",
+                                      Type::Vector4, {}},
+                                     input.ValueType);
+            }
+            else if (node.Kind == Kind::ColorMask)
+            {
+                const auto color = Promote(Input(node, 0), Type::Vector3);
+                const auto target = Promote(Input(node, 1), Type::Vector3);
+                const auto tolerance = Promote(Input(node, 2), Type::Scalar);
+                const auto feather = Promote(Input(node, 3), Type::Scalar);
+                expression = {"MG_ColorMask(" + color.Code + "," + target.Code + "," + tolerance.Code + "," +
+                                  feather.Code + ")",
+                              Type::Scalar, {}};
+            }
+            else if (node.Kind == Kind::NormalStrength)
+            {
+                const auto normal = Promote(Input(node, 0), Type::Vector3);
+                const auto strength = Promote(Input(node, 1), Type::Scalar);
+                expression = {"MG_NormalStrength(" + normal.Code + "," + strength.Code + ")", Type::Vector3, {}};
+            }
             else if (node.Kind == Kind::RemapValueRange)
             {
                 const auto input = Input(node, 0);
@@ -1390,6 +1455,64 @@ namespace
                                                                            : "context.WorldPosition.y";
                 expression = {
                     "saturate((" + y + "-" + start.Code + ")/(" + end.Code + "-" + start.Code + "))", Type::Scalar, {}};
+            }
+            else if (node.Kind == Kind::WorldHeight)
+            {
+                const auto position = Promote(Input(node, 0), Type::Vector3);
+                expression = {"(" + position.Code + ").y", Type::Scalar, {}};
+            }
+            else if (node.Kind == Kind::HeightColorRamp)
+            {
+                const auto position = Promote(Input(node, 0), Type::Vector3);
+                const auto start = Promote(Input(node, 1), Type::Scalar);
+                const auto end = Promote(Input(node, 2), Type::Scalar);
+                const auto low = Promote(Input(node, 3), Type::Vector3);
+                const auto middle = Promote(Input(node, 4), Type::Vector3);
+                const auto high = Promote(Input(node, 5), Type::Vector3);
+                expression = {"MG_HeightColorRamp((" + position.Code + ").y," + start.Code + "," + end.Code + "," +
+                                  low.Code + "," + middle.Code + "," + high.Code + ")",
+                              Type::Vector3, {}};
+            }
+            else if (node.Kind == Kind::HeightBandMask)
+            {
+                const auto position = Promote(Input(node, 0), Type::Vector3);
+                const auto bottom = Promote(Input(node, 1), Type::Scalar);
+                const auto top = Promote(Input(node, 2), Type::Scalar);
+                const auto feather = Promote(Input(node, 3), Type::Scalar);
+                expression = {"MG_HeightBandMask((" + position.Code + ").y," + bottom.Code + "," + top.Code +
+                                  "," + feather.Code + ")",
+                              Type::Scalar, {}};
+            }
+            else if (node.Kind == Kind::WorldBoxMask)
+            {
+                const auto position = Promote(Input(node, 0), Type::Vector3);
+                const auto center = Promote(Input(node, 1), Type::Vector3);
+                const auto halfExtents = Promote(Input(node, 2), Type::Vector3);
+                const auto feather = Promote(Input(node, 3), Type::Scalar);
+                expression = {"MG_WorldBoxMask(" + position.Code + "," + center.Code + "," + halfExtents.Code +
+                                  "," + feather.Code + ")",
+                              Type::Scalar, {}};
+            }
+            else if (node.Kind == Kind::WorldChecker)
+            {
+                const auto position = Promote(Input(node, 0), Type::Vector3);
+                const auto size = Promote(Input(node, 1), Type::Scalar);
+                expression = {"MG_WorldChecker(" + position.Code + "," + size.Code + ")", Type::Scalar, {}};
+            }
+            else if (node.Kind == Kind::LoopPhase || node.Kind == Kind::SinePulse)
+            {
+                const auto time = Promote(Input(node, 0), Type::Scalar);
+                const auto period = Promote(Input(node, 1), Type::Scalar);
+                const auto phase = Promote(Input(node, 2), Type::Scalar);
+                const std::string function = node.Kind == Kind::LoopPhase ? "MG_LoopPhase" : "MG_SinePulse";
+                expression = {function + "(" + time.Code + "," + period.Code + "," + phase.Code + ")",
+                              Type::Scalar, {}};
+            }
+            else if (node.Kind == Kind::SteppedTime)
+            {
+                const auto time = Promote(Input(node, 0), Type::Scalar);
+                const auto interval = Promote(Input(node, 1), Type::Scalar);
+                expression = {"MG_SteppedTime(" + time.Code + "," + interval.Code + ")", Type::Scalar, {}};
             }
             else if (node.Kind == Kind::VertexColor)
             {
@@ -1693,7 +1816,7 @@ namespace
                 expression = Promote(Input(node, 0), Type::Vector4); // 未変換：入力をそのまま通す
             }
             else if (node.Kind == Kind::TextureSample || node.Kind == Kind::ConvertToTexture ||
-                     node.Kind == Kind::ParallaxOcclusionMapping)
+                     node.Kind == Kind::ParallaxOcclusionMapping || node.Kind == Kind::FlowMap)
             {
                 const bool parallax = node.Kind == Kind::ParallaxOcclusionMapping;
                 if (parallax && node.Texture == 0)
@@ -1702,7 +1825,8 @@ namespace
                 }
                 if (node.Texture == 0)
                 {
-                    m_Program.Error = "Texture Sample node " + std::to_string(node.Id) + " has no texture.";
+                    m_Program.Error = std::string(MaterialGraph::Definition(node.Kind).Name) + " node " +
+                                      std::to_string(node.Id) + " has no texture.";
                 }
                 const auto uv = Promote(Input(node, node.Kind == Kind::ConvertToTexture ? 1 : 0), Type::Vector2);
                 const auto sampler = parallax ? MaterialSamplerType::Linear :
@@ -1720,8 +1844,7 @@ namespace
                     m_Program.Textures.push_back(node.Texture);
                     m_Program.TextureSamplers.push_back(sampler);
                 }
-                std::string texture = "GraphTextures[" + std::to_string(index) + "]";
-                texture = TextureReference(index);
+                const std::string texture = TextureReference(index);
                 if (parallax)
                 {
                     return {"MG_ParallaxUV(" + texture + ",GraphSampler," + uv.Code + "," +
@@ -1729,12 +1852,28 @@ namespace
                                 Promote(Input(node, 2), Type::Scalar).Code + "," +
                                 Promote(Input(node, 3), Type::Scalar).Code + ")", Type::Vector2, {}};
                 }
-                std::string sample = texture + ".Sample(GraphSampler," + uv.Code + ")";
-                if (static_cast<int>(node.Value[0]) == static_cast<int>(MaterialSamplerType::Normal))
+                if (node.Kind == Kind::FlowMap)
                 {
-                    sample = "MG_UnpackNormal(" + sample + ")";
+                    const auto flow = Promote(Input(node, 1), Type::Vector2);
+                    const auto time = Promote(Input(node, 2), Type::Scalar);
+                    const auto speed = Promote(Input(node, 3), Type::Scalar);
+                    const auto strength = Promote(Input(node, 4), Type::Scalar);
+                    const auto phaseOffset = Promote(Input(node, 5), Type::Scalar);
+                    const char* normalMap = sampler == MaterialSamplerType::Normal ? "true" : "false";
+                    expression = {"MG_FlowMap(" + texture + ",GraphSampler," + uv.Code + "," + flow.Code + "," +
+                                      time.Code + "," + speed.Code + "," + strength.Code + "," + phaseOffset.Code +
+                                      "," + normalMap + ")",
+                                  Type::Vector4, {}};
                 }
-                expression = {sample, Type::Vector4, {}};
+                else
+                {
+                    std::string sample = texture + ".Sample(GraphSampler," + uv.Code + ")";
+                    if (sampler == MaterialSamplerType::Normal)
+                    {
+                        sample = "MG_UnpackNormal(" + sample + ")";
+                    }
+                    expression = {sample, Type::Vector4, {}};
+                }
             }
             else if (node.Kind == Kind::Normalize)
             {
@@ -1815,20 +1954,36 @@ namespace
     };
 }
 
+static MaterialGraphProgram GenerateExpanded(const MaterialGraph& graph, uint64_t targetNode, bool runtime,
+                                            const std::function<int(AssetHandle, MaterialSamplerType)>& resolve = {})
+{
+    if (!graph.NeedsExpansion())
+    {
+        return Generator(graph, runtime, resolve).Run(targetNode);
+    }
+    MaterialGraph expanded;
+    MaterialGraphProgram program;
+    if (!graph.Validate(program.Error) || !graph.Expand(expanded, program.Error))
+    {
+        return program;
+    }
+    return Generator(expanded, runtime, resolve).Run(targetNode);
+}
+
 MaterialGraphProgram MaterialGraphCompiler::Generate(const MaterialGraph& graph, uint64_t targetNode)
 {
-    return Generator(graph).Run(targetNode);
+    return GenerateExpanded(graph, targetNode, false);
 }
 
 MaterialGraphProgram MaterialGraphCompiler::GenerateGpu(
     const MaterialGraph& graph, const std::function<int(AssetHandle, MaterialSamplerType)>& resolve, uint64_t targetNode)
 {
-    return Generator(graph, false, resolve).Run(targetNode);
+    return GenerateExpanded(graph, targetNode, false, resolve);
 }
 
 MaterialGraphProgram MaterialGraphCompiler::GenerateRuntime(const MaterialGraph& graph, uint64_t targetNode)
 {
-    return Generator(graph, true).Run(targetNode);
+    return GenerateExpanded(graph, targetNode, true);
 }
 
 // ============================================================================
@@ -1906,6 +2061,7 @@ namespace MaterialGraphVm
             OpProceduralUVWarp = 58,
             OpProceduralCellEdges = 59,
             OpProceduralRockStrata = 60,
+            OpFlowMap = 61,
         };
 
         // OpInput の種類（MaterialGraphVM.hlsli の MG_IN_*）
@@ -2384,6 +2540,13 @@ namespace MaterialGraphVm
                 return Unary(Kind::OneMinus, Arith(ArMul, Type::Scalar, {square.Reg, factor.Reg}));
             }
 
+            Expr FadeOutside(Expr distance, Expr feather)
+            {
+                const auto width = BinaryOp(Kind::Max, Type::Scalar, feather, Scalar(1e-5f));
+                const auto fade = Arith(ArSmoothstep, Type::Scalar, {Scalar(0).Reg, width.Reg, distance.Reg});
+                return Unary(Kind::OneMinus, fade);
+            }
+
             void Unsupported(const MaterialGraphNode& node, const char* reason)
             {
                 if (m_Error.empty())
@@ -2631,6 +2794,10 @@ namespace MaterialGraphVm
                 if (node.Kind == Kind::Reroute || node.Kind == Kind::BreakVector)
                 {
                     return Input(node, 0);
+                }
+                if (node.Kind == Kind::FunctionInput || node.Kind == Kind::FunctionOutput)
+                {
+                    return In(node, 0, node.PortType);
                 }
                 if (node.Kind == Kind::StaticSwitch)
                 {
@@ -2912,6 +3079,61 @@ namespace MaterialGraphVm
                         const auto offset = Arith(ArMul, V2, {wave.Reg, In(node, 3, S).Reg});
                         return Arith(ArAdd, V2, {Arith(ArAdd, V2, {uv.Reg, scroll.Reg}).Reg, offset.Reg});
                     }
+                    case Kind::TilingAndOffset: {
+                        const auto uv = In(node, 0, V2);
+                        const auto tiling = Emit(OpAppend, V2, {In(node, 1, S).Reg, In(node, 2, S).Reg}, {1, 1});
+                        const auto offset = Emit(OpAppend, V2, {In(node, 3, S).Reg, In(node, 4, S).Reg}, {1, 1});
+                        const auto scaled = Arith(ArMul, V2, {uv.Reg, tiling.Reg});
+                        return Arith(ArAdd, V2, {scaled.Reg, offset.Reg});
+                    }
+                    case Kind::Luminance: {
+                        const auto color = In(node, 0, V3);
+                        const auto weights = Const(MaterialGraphMath::LuminanceWeights, V3);
+                        return Emit(OpDot3, S, {color.Reg, weights.Reg});
+                    }
+                    case Kind::PackORM: {
+                        const auto occlusion = In(node, 0, S);
+                        const auto roughness = In(node, 1, S);
+                        const auto metallic = In(node, 2, S);
+                        const auto pair = Emit(OpAppend, V2, {occlusion.Reg, roughness.Reg}, {1, 1});
+                        return Emit(OpAppend, V3, {pair.Reg, metallic.Reg}, {2, 1});
+                    }
+                    case Kind::UnpackORM:
+                        return In(node, 0, V3);
+                    case Kind::Levels: {
+                        const auto value = Input(node, 0);
+                        const auto blackIn = In(node, 1, S);
+                        const auto whiteIn = In(node, 2, S);
+                        const auto gamma = BinaryOp(Kind::Max, S, In(node, 3, S), Scalar(1e-4f));
+                        const auto blackOut = In(node, 4, S);
+                        const auto whiteOut = In(node, 5, S);
+                        const auto span = Arith(ArSub, S, {whiteIn.Reg, blackIn.Reg});
+                        const auto width = BinaryOp(Kind::Max, S, span, Scalar(1e-5f));
+                        const auto offset = Arith(ArSub, value.T, {value.Reg, blackIn.Reg});
+                        const auto normalized = Unary(Kind::Saturate, Arith(ArDiv, value.T, {offset.Reg, width.Reg}));
+                        const auto exponent = Arith(ArDiv, S, {Scalar(1).Reg, gamma.Reg});
+                        const auto corrected = BinaryOp(Kind::Power, value.T, normalized, exponent);
+                        return Arith(ArLerp, value.T, {blackOut.Reg, whiteOut.Reg, corrected.Reg});
+                    }
+                    case Kind::ColorMask: {
+                        const auto color = In(node, 0, V3);
+                        const auto target = In(node, 1, V3);
+                        const auto tolerance = BinaryOp(Kind::Max, S, In(node, 2, S), Scalar(0));
+                        const auto distance = Emit(OpDistance3, S, {color.Reg, target.Reg});
+                        const auto delta = Arith(ArSub, S, {distance.Reg, tolerance.Reg});
+                        return FadeOutside(delta, In(node, 3, S));
+                    }
+                    case Kind::NormalStrength: {
+                        const auto normal = In(node, 0, V3);
+                        const auto strength = BinaryOp(Kind::Max, S, In(node, 1, S), Scalar(0));
+                        const auto scale = Emit(OpAppend, V3, {strength.Reg, Scalar(1).Reg}, {2, 1});
+                        const auto scaled = Arith(ArMul, V3, {normal.Reg, scale.Reg});
+                        const auto lengthSquared = Emit(OpDot3, S, {scaled.Reg, scaled.Reg});
+                        const auto fallback = Const({0, 0, 1, 0}, V3);
+                        const auto valid = Emit(OpIf, V3, {lengthSquared.Reg, Scalar(1e-16f).Reg, scaled.Reg,
+                                                           fallback.Reg, fallback.Reg});
+                        return Emit(OpNormalize3, V3, {valid.Reg});
+                    }
                     case Kind::RemapValueRange: {
                         const Expr a = Input(node, 0);
                         return Emit(
@@ -3128,6 +3350,15 @@ namespace MaterialGraphVm
                         const Expr uv = In(node, node.Kind == Kind::ConvertToTexture ? 1 : 0, V2);
                         return Emit(OpTexSample, V4, {uv.Reg}, {static_cast<float>(heap), static_cast<float>(sampler)});
                     }
+                    case Kind::FlowMap: {
+                        const auto sampler =
+                            static_cast<MaterialSamplerType>(std::clamp(static_cast<int>(node.Value[0]), 0, 2));
+                        const int heap = Texture(node, sampler);
+                        return Emit(OpFlowMap, V4,
+                                    {In(node, 0, V2).Reg, In(node, 1, V2).Reg, In(node, 2, S).Reg,
+                                     In(node, 3, S).Reg, In(node, 4, S).Reg, In(node, 5, S).Reg},
+                                    {static_cast<float>(heap), static_cast<float>(sampler)});
+                    }
                     case Kind::ParallaxOcclusionMapping: {
                         const auto uv = In(node, 0, V2);
                         if (node.Texture == 0)
@@ -3215,6 +3446,68 @@ namespace MaterialGraphVm
                                   {Arith(ArSub, S, {y.Reg, start.Reg}).Reg, Arith(ArSub, S, {end.Reg, start.Reg}).Reg});
                         return Unary(Kind::Saturate, t);
                     }
+                    case Kind::WorldHeight:
+                        return Component(In(node, 0, V3), 1);
+                    case Kind::HeightColorRamp: {
+                        const auto height = Component(In(node, 0, V3), 1);
+                        const auto start = In(node, 1, S);
+                        const auto end = In(node, 2, S);
+                        const auto offset = Arith(ArSub, S, {height.Reg, start.Reg});
+                        const auto span = Arith(ArSub, S, {end.Reg, start.Reg});
+                        const auto weight = Unary(Kind::Saturate, SafeQuotient(offset, span));
+                        return Emit(OpThreeRamp, V3,
+                                    {weight.Reg, In(node, 3, V3).Reg, In(node, 4, V3).Reg, In(node, 5, V3).Reg});
+                    }
+                    case Kind::HeightBandMask: {
+                        const auto height = Component(In(node, 0, V3), 1);
+                        const auto bottom = In(node, 1, S);
+                        const auto top = In(node, 2, S);
+                        const auto low = BinaryOp(Kind::Min, S, bottom, top);
+                        const auto high = BinaryOp(Kind::Max, S, bottom, top);
+                        const auto below = Arith(ArSub, S, {low.Reg, height.Reg});
+                        const auto above = Arith(ArSub, S, {height.Reg, high.Reg});
+                        const auto distance = BinaryOp(Kind::Max, S, below, above);
+                        return FadeOutside(distance, In(node, 3, S));
+                    }
+                    case Kind::WorldBoxMask: {
+                        const auto position = In(node, 0, V3);
+                        const auto center = In(node, 1, V3);
+                        const auto halfExtents = BinaryOp(Kind::Max, V3, In(node, 2, V3), Scalar(0));
+                        const auto delta = Unary(Kind::Abs, Arith(ArSub, V3, {position.Reg, center.Reg}));
+                        const auto boundary = Arith(ArSub, V3, {delta.Reg, halfExtents.Reg});
+                        const auto outside = BinaryOp(Kind::Max, V3, boundary, Scalar(0));
+                        const auto distance = Emit(OpLength, S, {outside.Reg}, {3});
+                        return FadeOutside(distance, In(node, 3, S));
+                    }
+                    case Kind::WorldChecker: {
+                        const auto position = In(node, 0, V3);
+                        const auto size = BinaryOp(Kind::Max, S, Unary(Kind::Abs, In(node, 1, S)), Scalar(1e-5f));
+                        const auto cell = Unary(Kind::Floor, Arith(ArDiv, V3, {position.Reg, size.Reg}));
+                        const auto halfSum = Emit(OpDot3, S, {cell.Reg, Scalar(0.5f).Reg});
+                        const auto parity = Unary(Kind::Frac, halfSum);
+                        return Arith(ArMul, S, {parity.Reg, Scalar(2).Reg});
+                    }
+                    case Kind::LoopPhase:
+                    case Kind::SinePulse: {
+                        const auto time = In(node, 0, S);
+                        const auto period = BinaryOp(Kind::Max, S, In(node, 1, S), Scalar(1e-5f));
+                        const auto cycles = Arith(ArDiv, S, {time.Reg, period.Reg});
+                        const auto phaseOffset = In(node, 2, S);
+                        const auto phase = Unary(Kind::Frac, Arith(ArAdd, S, {cycles.Reg, phaseOffset.Reg}));
+                        if (node.Kind == Kind::LoopPhase)
+                        {
+                            return phase;
+                        }
+                        const auto angle = Arith(ArMul, S, {phase.Reg, Scalar(6.283185307f).Reg});
+                        const auto pulse = Unary(Kind::OneMinus, Unary(Kind::Cosine, angle));
+                        return Arith(ArMul, S, {pulse.Reg, Scalar(0.5f).Reg});
+                    }
+                    case Kind::SteppedTime: {
+                        const auto time = In(node, 0, S);
+                        const auto interval = BinaryOp(Kind::Max, S, In(node, 1, S), Scalar(1e-5f));
+                        const auto step = Unary(Kind::Floor, Arith(ArDiv, S, {time.Reg, interval.Reg}));
+                        return Arith(ArMul, S, {step.Reg, interval.Reg});
+                    }
                     case Kind::VertexColor:
                         return Special(InVertexColor, V4);
                     case Kind::CameraDistance:
@@ -3269,6 +3562,17 @@ namespace MaterialGraphVm
             program.Error = error;
             return program;
         }
+        if (graph.NeedsExpansion())
+        {
+            MaterialGraph expanded;
+            if (!graph.Expand(expanded, error) || !expanded.Validate(error))
+            {
+                Program program;
+                program.Error = error;
+                return program;
+            }
+            return Generator(expanded, resolveTexture).Run(options);
+        }
         return Generator(graph, resolveTexture).Run(options);
     }
 
@@ -3280,13 +3584,6 @@ namespace MaterialGraphVm
 
     Program Compile(const MaterialGraph& graph, const TextureResolver& resolveTexture)
     {
-        std::string error;
-        if (!graph.Validate(error))
-        {
-            Program program;
-            program.Error = error;
-            return program;
-        }
-        return Generator(graph, resolveTexture).Run(Options{});
+        return Compile(graph, resolveTexture, Options{});
     }
 } // namespace MaterialGraphVm

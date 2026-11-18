@@ -39,6 +39,24 @@ namespace
     namespace Nodes = ax::NodeEditor;
     using Kind = MaterialNodeKind;
 
+    bool IsInterfaceNode(Kind kind)
+    {
+        return kind == Kind::Output || kind == Kind::FunctionInput || kind == Kind::FunctionOutput;
+    }
+
+    const char* InputName(const MaterialGraphNode& node, size_t index)
+    {
+        if (node.Kind == Kind::FunctionCall)
+        {
+            return node.FunctionInputs[index].Name.c_str();
+        }
+        if (node.Kind == Kind::CustomHLSL)
+        {
+            return node.Custom.Inputs[index].c_str();
+        }
+        return MaterialGraph::Definition(node.Kind).Inputs[index].Name;
+    }
+
     struct FrameInfo
     {
         std::unordered_map<uint64_t, const MaterialGraphNode*> PinOwner;
@@ -80,6 +98,16 @@ namespace
         char Rename[256]{};
         uint64_t ContextNode = 0;
         uint64_t ContextPin = 0; // 右クリックしたピン
+        uint64_t OpenFunction = 0;
+        std::vector<uint64_t> FoldingSelection;
+        char FunctionName[256]{};
+        uint64_t NavigateToNode = 0;
+        std::vector<std::unique_ptr<GraphDocument>> FunctionTabs;
+        std::vector<uint64_t> FunctionPath;
+        uint64_t SyncedRevision = ~0ull;
+        bool SelectTab = false;
+        bool TabOpen = true;
+        GraphDocument* ActiveFunctionTab = nullptr;
         MaterialGraphProgram Program;
         MaterialGraphShader Shader;
         std::future<MaterialGraphShader> ShaderJob;
@@ -164,8 +192,34 @@ namespace
     AssetHandle focusedMaterial = 0;
     std::vector<MaterialGraphNode> copiedNodes;
     std::vector<MaterialGraphLink> copiedLinks;
+    std::unordered_map<uint64_t, MaterialGraph> copiedFunctions;
+    const Nodes::EditorContext* clipboardContext = nullptr;
     double nextRecoverySave = 0;
     bool showNodePreviews = true; // ノードプレビューの表示（ツールバーで切り替え）
+
+    void CreateCanvasContext(GraphDocument& document)
+    {
+        Nodes::Config config;
+        config.SettingsFile = nullptr;
+        config.UserPointer = &document;
+        config.SaveSettings = [](const char* data, size_t size, Nodes::SaveReasonFlags, void* user) {
+            auto& target = *static_cast<GraphDocument*>(user);
+            target.Layout.assign(data, size);
+            target.RecoveryDirty = true;
+            return true;
+        };
+        config.LoadSettings = [](char* data, void* user) {
+            const auto& layout = static_cast<GraphDocument*>(user)->Layout;
+            if (data)
+            {
+                memcpy(data, layout.data(), layout.size());
+            }
+            return layout.size();
+        };
+        config.CanvasSizeMode = Nodes::CanvasSizeMode::CenterOnly;
+        document.Context = Nodes::CreateEditor(&config);
+        document.FramesUntilFit = document.Layout.empty() ? 2 : 0;
+    }
 
     void ContinueToolbar()
     {
@@ -350,26 +404,7 @@ namespace
                 document.Status = "前回の未保存グラフを復元しました。";
             }
         }
-        Nodes::Config config;
-        config.SettingsFile = nullptr;
-        config.UserPointer = &document;
-        config.SaveSettings = [](const char* data, size_t size, Nodes::SaveReasonFlags, void* user) {
-            auto& target = *static_cast<GraphDocument*>(user);
-            target.Layout.assign(data, size);
-            target.RecoveryDirty = true;
-            return true;
-        };
-        config.LoadSettings = [](char* data, void* user) {
-            const auto& layout = static_cast<GraphDocument*>(user)->Layout;
-            if (data)
-            {
-                memcpy(data, layout.data(), layout.size());
-            }
-            return layout.size();
-        };
-        config.CanvasSizeMode = Nodes::CanvasSizeMode::CenterOnly;
-        document.Context = Nodes::CreateEditor(&config);
-        document.FramesUntilFit = document.Layout.empty() ? 2 : 0;
+        CreateCanvasContext(document);
         return document;
     }
 
@@ -1131,14 +1166,26 @@ namespace
             constexpr const char* labels[] = {"Frame A", "Frame B", "Blend"};
             name = labels[component];
         }
+        else if (node.Kind == Kind::UnpackORM && component < 3)
+        {
+            constexpr const char* labels[] = {"Occlusion (R)", "Roughness (G)", "Metallic (B)"};
+            name = labels[component];
+        }
         const bool custom = node.Kind == Kind::CustomHLSL;
+        const bool function = node.Kind == Kind::FunctionCall;
         if (custom)
         {
             name = node.Custom.Outputs[component].Name.c_str();
         }
-        const auto type = custom ? node.Custom.Outputs[component].Type : MaterialGraphType::Scalar;
+        if (function)
+        {
+            name = node.FunctionOutputs[component + 1].Name.c_str();
+        }
+        const auto type = custom ? node.Custom.Outputs[component].Type :
+                          function ? node.FunctionOutputs[component + 1].Type : MaterialGraphType::Scalar;
+        const bool namedOutput = custom || function;
         const int available = static_cast<int>(document.Graph.ResolveOutputType(node.Id));
-        const bool missing = !custom && ( node.Kind != Kind::BreakVector ? component >= static_cast<size_t>((std::max)(available, 1))
+        const bool missing = !namedOutput && ( node.Kind != Kind::BreakVector ? component >= static_cast<size_t>((std::max)(available, 1))
                                                             : available > 1 && component >= static_cast<size_t>(available));
         const float iconWidth = ImGui::GetTextLineHeight() * 0.72f;
         const float labelWidth = ImGui::CalcTextSize(name).x;
@@ -1158,7 +1205,7 @@ namespace
         {
             ImGui::TextDisabled("%s", name);
         }
-        else if (custom)
+        else if (namedOutput)
         {
             ImGui::TextUnformatted(name);
         }
@@ -1167,11 +1214,12 @@ namespace
             ImGui::TextColored(ComponentColor(component), "%s", name);
         }
         ImGui::SameLine(0.0f, 4.0f);
-        PinIcon(missing ? IM_COL32(90, 90, 96, 255) : (custom ? TypeColor(type) : ImGui::ColorConvertFloat4ToU32(ComponentColor(component))), connected);
+        PinIcon(missing ? IM_COL32(90, 90, 96, 255) : (namedOutput ? TypeColor(type) : ImGui::ColorConvertFloat4ToU32(ComponentColor(component))), connected);
         document.PinY[pin] = PinCenterY();
         Nodes::EndPin();
+        const bool fixedChannels = node.Kind == Kind::BreakVector || node.Kind == Kind::UnpackORM || namedOutput;
         CanvasTooltip("%s（%s）%s%s", name, TypeName(type), missing ? "\n今の出力にはこの成分がありません（0 になります）" : "",
-                      node.Kind == Kind::BreakVector ? "" : "\n右クリック →「ピンを統合」で元に戻します");
+                      fixedChannels ? "" : "\n右クリック →「ピンを統合」で元に戻します");
     }
 
     // 入力ピン横の数値ボックス。ドラッグ / ダブルクリックで入力。既定に戻すのはピンの右クリックメニュー
@@ -1347,7 +1395,8 @@ namespace
         const bool overridden = MaterialGraph::HasPinVector(node, input);
         const auto current = MaterialGraph::UnconnectedInputValue(node, input);
         const bool normal = node.Kind == Kind::Output && input == static_cast<size_t>(MaterialOutputPin::Normal);
-        const bool coordinate = node.Kind == Kind::CaveTunnel || node.Kind == Kind::CaveChamber;
+        const bool coordinate =
+            node.Kind == Kind::CaveTunnel || node.Kind == Kind::CaveChamber || node.Kind == Kind::WorldBoxMask;
         const bool alpha = definition.Inputs[input].Type == MaterialGraphType::Vector4;
         ImVec4 swatch(current[0], current[1], current[2], alpha ? current[3] : 1.0f);
         if (normal)
@@ -1716,13 +1765,14 @@ namespace
             }
             case Kind::TextureObject:
             case Kind::TextureSample:
+            case Kind::FlowMap:
             case Kind::ParallaxOcclusionMapping:
             case Kind::DisplacementMapping:
             case Kind::TriplanarTexture: {
                 auto path = MaterialManager::Registry().Resolve(node.Texture).filename().string();
                 if (path.empty())
                 {
-                    path = "Textureをドロップ";
+                    path = node.Kind == Kind::FlowMap ? "流したいテクスチャをドロップ" : "Textureをドロップ";
                 }
                 ImGui::Button(path.c_str(), ImVec2(width, 0));
                 CanvasTooltip("Content Browser からテクスチャをドロップ");
@@ -2432,23 +2482,43 @@ namespace
             CanvasTooltip(previewCollapsed ? "プレビューを表示" : "プレビューを隠す");
             ImGui::SameLine(0.0f, 4.0f);
         }
-        ImGui::TextUnformatted(node.Name.c_str());
-        if (node.Name != definition.Name)
+        const auto* declaration = node.Kind == Kind::NamedRerouteUsage ? document.Graph.FindNode(node.Reference) : nullptr;
+        const char* title = node.Kind == Kind::NamedRerouteUsage
+            ? (declaration ? declaration->Name.c_str() : "未接続の Named Reroute") : node.Name.c_str();
+        ImGui::TextUnformatted(title);
+        if (node.Kind == Kind::FunctionCall)
+        {
+            CanvasTooltip("ダブルクリックで関数を開く");
+        }
+        else if (node.Kind == Kind::NamedRerouteUsage)
+        {
+            CanvasTooltip(declaration ? "ダブルクリックで宣言元へ移動" : "右クリックから宣言元を選択");
+        }
+        else if (node.Name != definition.Name)
         {
             CanvasTooltip("%s", definition.Name);
         }
         float headerBottom = ImGui::GetItemRectMax().y;
-        if (node.OutputPin && (node.Kind == Kind::CustomHLSL || node.SplitPins.empty())) // 分割中は右側の X / Y / Z / W に置き換わる
+        const bool functionCall = node.Kind == Kind::FunctionCall;
+        if (node.Kind != Kind::FunctionOutput && node.OutputPin &&
+            (node.Kind == Kind::CustomHLSL || functionCall || node.SplitPins.empty()))
         {
             const auto typeFound = frame.OutputTypes.find(node.Id);
             const auto type = typeFound != frame.OutputTypes.end() ? typeFound->second : MaterialGraphType::Numeric;
             ImGui::SameLine(0.0f, 0.0f);
             const float iconWidth = ImGui::GetTextLineHeight() * 0.72f;
-            ImGui::SetCursorScreenPos(
-                ImVec2((std::max)(start.x + width - iconWidth, ImGui::GetCursorScreenPos().x + 6.0f), start.y));
+            const char* outputName = functionCall ? node.FunctionOutputs[0].Name.c_str() : nullptr;
+            const float outputLabelWidth = outputName ? ImGui::CalcTextSize(outputName).x + 4.0f : 0.0f;
+            ImGui::SetCursorScreenPos(ImVec2(
+                (std::max)(start.x + width - iconWidth - outputLabelWidth, ImGui::GetCursorScreenPos().x + 6.0f), start.y));
             Nodes::BeginPin(Nodes::PinId(node.OutputPin), Nodes::PinKind::Output);
             Nodes::PinPivotAlignment(ImVec2(1.0f, 0.5f));
             Nodes::PinPivotSize(ImVec2(0, 0));
+            if (outputName)
+            {
+                ImGui::TextUnformatted(outputName);
+                ImGui::SameLine(0.0f, 4.0f);
+            }
             PinIcon(TypeColor(type), frame.ConnectedPins.contains(node.OutputPin));
             document.PinY[node.OutputPin] = PinCenterY();
             Nodes::EndPin();
@@ -2462,7 +2532,7 @@ namespace
         DrawValueEditors(document, node, width);
 
         // ---- 入力ピン（左）と、分割した出力ピン（右：UE の Split Struct Pin と同じ並び）
-        const size_t rowCount = (std::max)(node.InputPins.size(), node.SplitPins.size());
+        const size_t rowCount = node.Kind == Kind::FunctionInput ? 0 : (std::max)(node.InputPins.size(), node.SplitPins.size());
         for (size_t i = 0; i < rowCount; ++i)
         {
             const float rowY = ImGui::GetCursorScreenPos().y;
@@ -2492,8 +2562,7 @@ namespace
             Nodes::PinPivotAlignment(ImVec2(0.0f, 0.5f));
             Nodes::PinPivotSize(ImVec2(0, 0));
             const bool componentInput = MaterialGraph::IsComponentConstant(node.Kind) && node.Kind != Kind::Constant;
-            const char* inputName = node.Kind == Kind::CustomHLSL ? node.Custom.Inputs[i].c_str()
-                : componentInput ? ComponentName(i) : definition.Inputs[i].Name;
+            const char* inputName = componentInput ? ComponentName(i) : InputName(node, i);
             const ImU32 inputColor = componentInput ? ImGui::ColorConvertFloat4ToU32(ComponentColor(i)) : TypeColor(type);
             PinIcon(inactiveReason ? IM_COL32(90, 90, 96, 255) : inputColor, connected);
             document.PinY[pin] = PinCenterY();
@@ -2526,6 +2595,11 @@ namespace
                 CanvasTooltip("高さマップの Texture Sample、または Noise / Fractal Noise などの式を直接接続します。\n"
                               "式は高さマップ（16 ビット、ベイク解像度）に自動で焼かれます。\n"
                               "値（0〜1）に Displacement Scale を掛け、頂点を法線方向に動かします（Nanite で動的に細分化）。");
+            }
+            else if (node.Kind == Kind::FlowMap && i == 1)
+            {
+                CanvasTooltip("Linear の Texture Sample を接続します。R は U、G は V の流れです。\n"
+                              "0.5 で停止、0.5 より小さいと負方向、大きいと正方向に流れます。");
             }
             // 未接続の Scalar ピン：横に数値ボックス（UE と同じ。接続すると隠れる）
             if (!connected && MaterialGraph::IsComponentConstant(node.Kind))
@@ -2586,6 +2660,8 @@ namespace
     }
 
     // ピンの右クリックメニュー（UE と同じ：出力は「ピンを分割 / 統合」、入力は「既定値に戻す」）
+    uint64_t AddNodeAt(GraphDocument& document, Kind kind, ImVec2 position, uint64_t reference = 0);
+
     void DrawPinMenu(GraphDocument& document)
     {
         bool input = false;
@@ -2599,6 +2675,14 @@ namespace
         const uint64_t nodeId = pinNode->Id;
         if (!input)
         {
+            const auto type = document.Graph.PinOutputType(document.ContextPin);
+            if (type >= MaterialGraphType::Scalar && type <= MaterialGraphType::Vector4 &&
+                ImGui::MenuItem("Named Reroute の宣言を作成"))
+            {
+                document.PendingConnectPin = document.ContextPin;
+                AddNodeAt(document, Kind::NamedRerouteDeclaration, document.AddPosition);
+                return;
+            }
             if (index == 0)
             {
                 const int count = static_cast<int>(document.Graph.ResolveOutputType(nodeId));
@@ -2620,7 +2704,9 @@ namespace
             }
             else
             {
-                if (ImGui::MenuItem("ピンを統合", nullptr, false, pinNode->Kind != Kind::BreakVector))
+                const bool fixedChannels = pinNode->Kind == Kind::BreakVector || pinNode->Kind == Kind::UnpackORM ||
+                                           pinNode->Kind == Kind::FunctionCall;
+                if (ImGui::MenuItem("ピンを統合", nullptr, false, !fixedChannels))
                 {
                     const auto before = document.Graph;
                     if (document.Graph.RecombineOutput(nodeId))
@@ -2630,9 +2716,9 @@ namespace
                         document.RecoveryDirty = true;
                     }
                 }
-                ImGui::SetItemTooltip(pinNode->Kind == Kind::BreakVector ? "Break Vector は常に分割されています"
-                                                                         : "X / Y / Z / W を 1 つの出力に戻します\n"
-                                                                           "（成分ピンの接続は外れます）");
+                ImGui::SetItemTooltip(fixedChannels ? "このノードの出力はチャンネルごとに固定されています"
+                                                    : "X / Y / Z / W を 1 つの出力に戻します\n"
+                                                      "（成分ピンの接続は外れます）");
             }
         }
         else if (ImGui::MenuItem("既定値に戻す", nullptr, false,
@@ -2670,12 +2756,21 @@ namespace
     {
         copiedNodes.clear();
         copiedLinks.clear();
+        copiedFunctions.clear();
+        clipboardContext = document.Context;
         std::unordered_set<uint64_t> pins;
         for (const auto& node : document.Graph.Nodes)
         {
-            if (node.Kind != Kind::Output && Nodes::IsNodeSelected(Nodes::NodeId(node.Id)))
+            if (!IsInterfaceNode(node.Kind) && Nodes::IsNodeSelected(Nodes::NodeId(node.Id)))
             {
                 copiedNodes.push_back(node);
+                if (node.Kind == Kind::FunctionCall)
+                {
+                    if (const auto* definition = document.Graph.FindFunction(node.Reference))
+                    {
+                        copiedFunctions.try_emplace(node.Reference, *definition);
+                    }
+                }
                 pins.insert(node.OutputPin);
                 pins.insert(node.InputPins.begin(), node.InputPins.end());
                 pins.insert(node.SplitPins.begin(), node.SplitPins.end());
@@ -2698,10 +2793,28 @@ namespace
         }
         MaterialGraph candidate = document.Graph;
         std::unordered_map<uint64_t, uint64_t> remappedPins;
+        std::unordered_map<uint64_t, uint64_t> remappedNodes;
+        std::unordered_map<uint64_t, uint64_t> remappedFunctions;
         std::vector<uint64_t> selection;
         for (const auto& source : copiedNodes)
         {
-            const auto id = candidate.AddNode(source.Kind, source.Position[0] + 40, source.Position[1] + 40);
+            const float x = source.Position[0] + 40;
+            const float y = source.Position[1] + 40;
+            uint64_t id = 0;
+            if (source.Kind == Kind::FunctionCall)
+            {
+                auto [entry, inserted] = remappedFunctions.try_emplace(source.Reference, source.Reference);
+                if (inserted && (clipboardContext != document.Context || !candidate.FindFunction(source.Reference)))
+                {
+                    const auto definition = copiedFunctions.find(source.Reference);
+                    entry->second = definition != copiedFunctions.end() ? candidate.ImportFunction(definition->second) : 0;
+                }
+                id = candidate.AddFunctionCall(entry->second, x, y);
+            }
+            else
+            {
+                id = candidate.AddNode(source.Kind, x, y);
+            }
             auto* destination = candidate.FindNode(id);
             if (!destination)
             {
@@ -2715,6 +2828,7 @@ namespace
             destination->Width = source.Width;
             destination->Height = source.Height;
             destination->Comment = source.Comment;
+            destination->PreviewCollapsed = source.PreviewCollapsed;
             destination->PinValues = source.PinValues;
             destination->PinVectors = source.PinVectors;
             if (source.Kind == Kind::CustomHLSL)
@@ -2729,7 +2843,7 @@ namespace
                 }
                 destination->Custom = source.Custom;
             }
-            else if (!source.SplitPins.empty() && destination->SplitPins.empty())
+            else if (source.Kind != Kind::FunctionCall && !source.SplitPins.empty() && destination->SplitPins.empty())
             {
                 // 分割をそのまま複製する（接続前で型が決まっていなくても、同じ成分数で分ける）
                 std::string splitError;
@@ -2745,7 +2859,28 @@ namespace
             {
                 remappedPins[source.InputPins[i]] = destination->InputPins[i];
             }
+            remappedNodes.emplace(source.Id, id);
             selection.push_back(id);
+        }
+        for (const auto& source : copiedNodes)
+        {
+            if (source.Kind != Kind::NamedRerouteUsage)
+            {
+                continue;
+            }
+            auto* usage = candidate.FindNode(remappedNodes.at(source.Id));
+            if (const auto found = remappedNodes.find(source.Reference); found != remappedNodes.end())
+            {
+                usage->Reference = found->second;
+            }
+            else if (clipboardContext == document.Context)
+            {
+                const auto* declaration = candidate.FindNode(source.Reference);
+                if (declaration && declaration->Kind == Kind::NamedRerouteDeclaration)
+                {
+                    usage->Reference = declaration->Id;
+                }
+            }
         }
         for (const auto& link : copiedLinks)
         {
@@ -2759,6 +2894,10 @@ namespace
             {
                 return;
             }
+        }
+        if (!candidate.Validate(document.Error))
+        {
+            return;
         }
         PushHistory(document, document.Graph);
         document.Graph = std::move(candidate);
@@ -3154,14 +3293,26 @@ namespace
     }
 
     // ============================================================ ノード追加（UE のパレット）
-    const char* const kCategoryOrder[] = {"Parameters", "Constants", "Texture",         "Coordinates", "Object", "Math",
+    const char* const kCategoryOrder[] = {"Graph", "Parameters", "Constants", "Texture", "Coordinates", "Object", "Math",
                                           "Vector",     "Color",     "Normal / Height", "Procedural", "Render / Original", "Utility",
                                           "Shading", "Comment"};
 
-    uint64_t AddNodeAt(GraphDocument& document, Kind kind, ImVec2 position)
+    uint64_t AddNodeAt(GraphDocument& document, Kind kind, ImVec2 position, uint64_t reference)
     {
         const auto before = document.Graph;
-        const auto id = document.Graph.AddNode(kind, position.x, position.y);
+        uint64_t id = 0;
+        if (kind == Kind::FunctionCall)
+        {
+            id = document.Graph.AddFunctionCall(reference, position.x, position.y);
+        }
+        else if (kind == Kind::NamedRerouteUsage)
+        {
+            id = document.Graph.AddNamedRerouteUsage(reference, position.x, position.y);
+        }
+        else
+        {
+            id = document.Graph.AddNode(kind, position.x, position.y);
+        }
         if (!id)
         {
             document.Error = "ノードを追加できません（上限に達しています）。";
@@ -3195,7 +3346,8 @@ namespace
                 {
                     // 分割ノード（Break Vector）は X から順に、それ以外はまとめた出力から繋ぐ
                     std::vector<uint64_t> outputs = added->SplitPins;
-                    if ((added->Kind == Kind::CustomHLSL || added->SplitPins.empty()) && added->OutputPin)
+                    if ((added->Kind == Kind::CustomHLSL || added->Kind == Kind::FunctionCall ||
+                         added->SplitPins.empty()) && added->OutputPin)
                     {
                         outputs.push_back(added->OutputPin);
                     }
@@ -3239,8 +3391,42 @@ namespace
                 return "mix interpolate interpolation 補間";
             case Kind::TextureSample:
                 return "tex texture sample テクスチャ";
+            case Kind::FlowMap:
+                return "flowmap vector field water lava magma energy advection フローマップ ベクタフィールド 水 マグマ 溶岩 流れ";
+            case Kind::NamedRerouteDeclaration:
+                return "named reroute namedreroute wireless declaration 配線 無線 リルート 宣言";
             case Kind::TextureCoordinate:
                 return "uv texcoord texture coordinate テクスチャ座標";
+            case Kind::TilingAndOffset:
+                return "uv scale repeat translate タイリング 繰り返し オフセット";
+            case Kind::Luminance:
+                return "grayscale greyscale mask 輝度 グレースケール マスク";
+            case Kind::PackORM:
+                return "channel pack ao occlusion roughness metallic チャンネル 粗さ 金属度";
+            case Kind::WorldHeight:
+                return "position elevation altitude y ワールド座標 高さ 標高";
+            case Kind::HeightColorRamp:
+                return "altitude gradient terrain snow height 高さ 標高 グラデーション 配色";
+            case Kind::HeightBandMask:
+                return "altitude interval waterline layer 高さ 標高 範囲 水位 帯 マスク";
+            case Kind::WorldBoxMask:
+                return "volume region position bounds ワールド座標 領域 ボックス マスク";
+            case Kind::WorldChecker:
+                return "world space grid tiles 3d ワールド座標 格子 チェッカー 市松模様";
+            case Kind::LoopPhase:
+                return "time animation cycle period 時間 アニメーション 周期 ループ";
+            case Kind::SinePulse:
+                return "time animation breath oscillate 時間 アニメーション 脈動 明滅";
+            case Kind::SteppedTime:
+                return "time animation quantize fps stutter 時間 アニメーション コマ送り フレーム";
+            case Kind::Levels:
+                return "black white gamma contrast range レベル補正 ガンマ 階調";
+            case Kind::ColorMask:
+                return "key isolate select rgb 色抽出 色選択 マスク";
+            case Kind::NormalStrength:
+                return "normal map intensity tangent 法線 ノーマル 強度 凹凸";
+            case Kind::UnpackORM:
+                return "channel unpack ao occlusion roughness metallic チャンネル 分解 粗さ 金属度";
             case Kind::TerrainErosion:
                 return "displacement 地形 侵食 浸食";
             case Kind::TerrainCliff:
@@ -3338,14 +3524,55 @@ namespace
         const auto label = [](const MaterialNodeDefinition& definition) {
             return definition.Kind == Kind::Group ? "Comment" : definition.Name;
         };
+        const auto isPaletteNode = [](Kind kind) {
+            return !IsInterfaceNode(kind) && kind != Kind::DisplacementMapping &&
+                   kind != Kind::FunctionCall && kind != Kind::NamedRerouteUsage;
+        };
+        const auto drawReferences = [&] {
+            for (const auto& function : document.Graph.Functions)
+            {
+                const std::string search = function.FunctionName + " Material Function MaterialFunction 関数";
+                if (filter.PassFilter(search.c_str()))
+                {
+                    ImGui::PushID(std::to_string(function.FunctionId).c_str());
+                    const bool chosen = ImGui::MenuItem(function.FunctionName.c_str(), "Material Function");
+                    ImGui::PopID();
+                    if (chosen || enter)
+                    {
+                        AddNodeAt(document, Kind::FunctionCall, document.AddPosition, function.FunctionId);
+                        ImGui::CloseCurrentPopup();
+                        return;
+                    }
+                }
+            }
+            for (const auto& node : document.Graph.Nodes)
+            {
+                if (node.Kind != Kind::NamedRerouteDeclaration)
+                {
+                    continue;
+                }
+                const std::string search = node.Name + " Named Reroute NamedReroute Usage 無線 参照";
+                if (filter.PassFilter(search.c_str()))
+                {
+                    ImGui::PushID(std::to_string(node.Id).c_str());
+                    const bool chosen = ImGui::MenuItem(node.Name.c_str(), "Named Reroute");
+                    ImGui::PopID();
+                    if (chosen || enter)
+                    {
+                        AddNodeAt(document, Kind::NamedRerouteUsage, document.AddPosition, node.Id);
+                        ImGui::CloseCurrentPopup();
+                        return;
+                    }
+                }
+            }
+        };
         if (filter.IsActive())
         {
             // 検索中はカテゴリを開かずに一覧表示
             bool first = true;
             for (const auto& definition : MaterialGraph::Definitions())
             {
-                if (definition.Kind == Kind::Output || definition.Kind == Kind::ConvertToNormalHeight ||
-                    definition.Kind == Kind::DisplacementMapping)
+                if (!isPaletteNode(definition.Kind) || definition.Kind == Kind::ConvertToNormalHeight)
                 {
                     continue;
                 }
@@ -3360,10 +3587,11 @@ namespace
                 {
                     AddNodeAt(document, definition.Kind, document.AddPosition);
                     ImGui::CloseCurrentPopup();
-                    break;
+                    return;
                 }
                 first = false;
             }
+            drawReferences();
             return;
         }
         for (const char* category : kCategoryOrder)
@@ -3374,7 +3602,7 @@ namespace
             }
             for (const auto& definition : MaterialGraph::Definitions())
             {
-                if (definition.Kind == Kind::Output || definition.Kind == Kind::DisplacementMapping ||
+                if (!isPaletteNode(definition.Kind) ||
                     strcmp(Category(definition.Kind).Name, category) != 0)
                 {
                     continue;
@@ -3383,6 +3611,10 @@ namespace
                 {
                     AddNodeAt(document, definition.Kind, document.AddPosition);
                 }
+            }
+            if (strcmp(category, "Graph") == 0)
+            {
+                drawReferences();
             }
             ImGui::EndMenu();
         }
@@ -3459,6 +3691,7 @@ namespace
     void DrawCanvas(GraphDocument& document)
     {
         std::optional<std::pair<uint64_t, uint64_t>> connection;
+        bool openFoldDialog = false;
         // UE 風の配色（暗い背景、オレンジの選択枠）
         Nodes::PushStyleColor(Nodes::StyleColor_Bg, ImVec4(0.09f, 0.09f, 0.10f, 1.0f));
         Nodes::PushStyleColor(Nodes::StyleColor_Grid, ImVec4(1.0f, 1.0f, 1.0f, 0.05f));
@@ -3630,7 +3863,7 @@ namespace
             while (Nodes::QueryDeletedNode(&node))
             {
                 const auto* value = document.Graph.FindNode(node.Get());
-                if (value && value->Kind != Kind::Output)
+                if (value && !IsInterfaceNode(value->Kind))
                 {
                     if (Nodes::AcceptDeletedItem())
                     {
@@ -3692,10 +3925,21 @@ namespace
         }
         if (const auto doubleNode = Nodes::GetDoubleClickedNode())
         {
-            if (const auto* node = document.Graph.FindNode(doubleNode.Get()); node && node->Kind == Kind::Group)
+            if (const auto* node = document.Graph.FindNode(doubleNode.Get()))
             {
-                document.EditingComment = node->Id;
-                snprintf(document.CommentBuffer, sizeof(document.CommentBuffer), "%s", node->Name.c_str());
+                if (node->Kind == Kind::Group)
+                {
+                    document.EditingComment = node->Id;
+                    snprintf(document.CommentBuffer, sizeof(document.CommentBuffer), "%s", node->Name.c_str());
+                }
+                else if (node->Kind == Kind::FunctionCall)
+                {
+                    document.OpenFunction = node->Reference;
+                }
+                else if (node->Kind == Kind::NamedRerouteUsage)
+                {
+                    document.NavigateToNode = node->Reference;
+                }
             }
         }
 
@@ -3710,6 +3954,7 @@ namespace
         if (pinMenu)
         {
             document.ContextPin = contextPin.Get();
+            document.AddPosition = Nodes::ScreenToCanvas(ImGui::GetMousePos());
             ImGui::OpenPopup("MaterialPinMenu");
         }
         if (ImGui::BeginPopup("MaterialPinMenu"))
@@ -3759,15 +4004,73 @@ namespace
         {
             auto* contextNode = document.Graph.FindNode(document.ContextNode);
             const bool isComment = contextNode && contextNode->Kind == Kind::Group;
-            if (ImGui::InputText(isComment ? "タイトル" : "名前", document.Rename, sizeof(document.Rename),
+            if (contextNode && contextNode->Kind != Kind::Output && contextNode->Kind != Kind::NamedRerouteUsage &&
+                ImGui::InputText(isComment ? "タイトル" : "名前", document.Rename, sizeof(document.Rename),
                                  ImGuiInputTextFlags_EnterReturnsTrue))
             {
-                if (contextNode)
+                if (document.Rename[0] != '\0')
                 {
                     PushHistory(document, document.Graph);
                     contextNode->Name = document.Rename;
+                    ++document.Graph.Revision;
+                    if (contextNode->Kind == Kind::FunctionCall)
+                    {
+                        if (auto* definition = document.Graph.FindFunction(contextNode->Reference))
+                        {
+                            definition->FunctionName = document.Rename;
+                        }
+                        for (auto& call : document.Graph.Nodes)
+                        {
+                            if (call.Kind == Kind::FunctionCall && call.Reference == contextNode->Reference)
+                            {
+                                call.Name = document.Rename;
+                            }
+                        }
+                    }
                 }
                 ImGui::CloseCurrentPopup();
+            }
+            if (contextNode && contextNode->Kind == Kind::FunctionCall && ImGui::MenuItem("関数を開く"))
+            {
+                document.OpenFunction = contextNode->Reference;
+            }
+            if (contextNode && contextNode->Kind == Kind::NamedRerouteUsage)
+            {
+                if (ImGui::MenuItem("宣言元へ移動", nullptr, false, contextNode->Reference != 0))
+                {
+                    document.NavigateToNode = contextNode->Reference;
+                }
+                if (ImGui::BeginMenu("宣言元を選択"))
+                {
+                    for (const auto& declaration : document.Graph.Nodes)
+                    {
+                        if (declaration.Kind != Kind::NamedRerouteDeclaration)
+                        {
+                            continue;
+                        }
+                        ImGui::PushID(std::to_string(declaration.Id).c_str());
+                        const bool chosen = ImGui::MenuItem(declaration.Name.c_str(), nullptr,
+                                                            contextNode->Reference == declaration.Id);
+                        ImGui::PopID();
+                        if (chosen && contextNode->Reference != declaration.Id)
+                        {
+                            const auto before = document.Graph;
+                            const uint64_t previous = contextNode->Reference;
+                            contextNode->Reference = declaration.Id;
+                            if (document.Graph.Validate(document.Error))
+                            {
+                                ++document.Graph.Revision;
+                                PushHistory(document, before);
+                            }
+                            else
+                            {
+                                contextNode->Reference = previous;
+                            }
+                            break;
+                        }
+                    }
+                    ImGui::EndMenu();
+                }
             }
             if (contextNode && isComment)
             {
@@ -3817,6 +4120,21 @@ namespace
                 }
             }
             ImGui::Separator();
+            if (Nodes::GetSelectedObjectCount() > 1)
+            {
+                std::vector<Nodes::NodeId> selection(static_cast<size_t>(Nodes::GetSelectedObjectCount()));
+                const int count = Nodes::GetSelectedNodes(selection.data(), static_cast<int>(selection.size()));
+                if (count > 1 && ImGui::MenuItem("選択ノードを関数に折りたたむ"))
+                {
+                    document.FoldingSelection.clear();
+                    for (int i = 0; i < count; ++i)
+                    {
+                        document.FoldingSelection.push_back(selection[i].Get());
+                    }
+                    snprintf(document.FunctionName, sizeof(document.FunctionName), "%s", "Material Function");
+                    openFoldDialog = true;
+                }
+            }
             if (ImGui::BeginMenu("整列"))
             {
                 DrawArrangeMenuItems(document);
@@ -3832,19 +4150,19 @@ namespace
                 PasteSelection(document);
             }
             const auto* sourceNode = document.Graph.FindNode(document.ContextNode);
-            if (sourceNode && sourceNode->OutputPin && (sourceNode->Kind == Kind::CustomHLSL || sourceNode->SplitPins.empty()) && ImGui::BeginMenu("出力の接続先"))
+            if (sourceNode && sourceNode->Kind != Kind::FunctionOutput && sourceNode->OutputPin &&
+                (sourceNode->Kind == Kind::CustomHLSL || sourceNode->Kind == Kind::FunctionCall ||
+                 sourceNode->SplitPins.empty()) && ImGui::BeginMenu("出力の接続先"))
             {
                 const auto sourcePin = sourceNode->OutputPin;
                 for (const auto& target : document.Graph.Nodes)
                 {
-                    const auto& definition = MaterialGraph::Definition(target.Kind);
                     for (size_t i = 0; i < target.InputPins.size(); ++i)
                     {
                         const auto pin = target.InputPins[i];
                         std::string error;
                         const bool compatible = document.Graph.CanConnectActive(sourcePin, pin, error);
-                        const auto label = target.Name + " / " +
-                            (target.Kind == Kind::CustomHLSL ? target.Custom.Inputs[i] : definition.Inputs[i].Name);
+                        const auto label = target.Name + " / " + InputName(target, i);
                         ImGui::PushID(std::to_string(pin).c_str());
                         if (ImGui::MenuItem(label.c_str(), nullptr, false, compatible))
                         {
@@ -3855,13 +4173,52 @@ namespace
                 }
                 ImGui::EndMenu();
             }
-            if (sourceNode && sourceNode->Kind != Kind::Output && ImGui::MenuItem("削除", "Delete"))
+            if (sourceNode && !IsInterfaceNode(sourceNode->Kind) && ImGui::MenuItem("削除", "Delete"))
             {
                 const auto before = document.Graph;
                 if (document.Graph.RemoveNode(document.ContextNode))
                 {
                     PushHistory(document, before);
                 }
+            }
+            ImGui::EndPopup();
+        }
+        if (openFoldDialog)
+        {
+            ImGui::OpenPopup("関数に折りたたむ");
+        }
+        if (ImGui::BeginPopupModal("関数に折りたたむ", nullptr, ImGuiWindowFlags_AlwaysAutoResize))
+        {
+            if (ImGui::IsWindowAppearing())
+            {
+                ImGui::SetKeyboardFocusHere();
+            }
+            const bool entered = ImGui::InputText("関数名", document.FunctionName, sizeof(document.FunctionName),
+                                                  ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_AutoSelectAll);
+            if (ImGui::Button("折りたたむ") || entered)
+            {
+                FinishEdits(document);
+                const auto before = document.Graph;
+                const uint64_t id = document.Graph.CollapseFunction(document.FoldingSelection, document.FunctionName,
+                                                                    document.Error);
+                if (id)
+                {
+                    PushHistory(document, before);
+                    document.RestorePositions = true;
+                    document.PendingSelection = {id};
+                    document.FoldingSelection.clear();
+                    ImGui::CloseCurrentPopup();
+                }
+                else
+                {
+                    ImGui::CloseCurrentPopup();
+                }
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("キャンセル"))
+            {
+                document.FoldingSelection.clear();
+                ImGui::CloseCurrentPopup();
             }
             ImGui::EndPopup();
         }
@@ -3876,6 +4233,15 @@ namespace
         Nodes::Resume();
         SetCanvasFontDensity(canvasFontDensity);
         Nodes::End();
+        if (document.NavigateToNode)
+        {
+            if (document.Graph.FindNode(document.NavigateToNode))
+            {
+                Nodes::SelectNode(Nodes::NodeId(document.NavigateToNode));
+                Nodes::NavigateToSelection(true, 0.25f);
+            }
+            document.NavigateToNode = 0;
+        }
         // 背景クリックは End() 内で確定する。同じフレームのキー状態と画面座標を使う。
         const auto& io = ImGui::GetIO();
         if (Nodes::GetBackgroundClickButtonIndex() == ImGuiMouseButton_Left &&
@@ -4544,6 +4910,190 @@ namespace
                                         document.PendingAlpha);
         }
     }
+
+    MaterialGraph* FindFunctionBody(MaterialGraph& graph, std::span<const uint64_t> path)
+    {
+        auto* body = &graph;
+        for (const auto id : path)
+        {
+            body = body->FindFunction(id);
+            if (!body)
+            {
+                return nullptr;
+            }
+        }
+        return body;
+    }
+
+    void SyncFunctionTab(GraphDocument& root, GraphDocument& tab, const MaterialGraph& body)
+    {
+        if (tab.SyncedRevision == root.Graph.Revision)
+        {
+            return;
+        }
+        if (tab.Graph.Serialize() != body.Serialize())
+        {
+            tab.Graph = body;
+            tab.RestorePositions = true;
+            tab.CanvasSignature = ~0ull;
+            tab.PendingEdit.reset();
+            tab.PendingMove.reset();
+            tab.Dirty = false;
+        }
+        tab.SyncedRevision = root.Graph.Revision;
+    }
+
+    void CommitFunctionTab(GraphDocument& root, GraphDocument& tab)
+    {
+        if (!tab.Dirty || tab.PendingEdit || tab.PendingMove)
+        {
+            return;
+        }
+        const auto* current = FindFunctionBody(root.Graph, tab.FunctionPath);
+        if (!current)
+        {
+            tab.Dirty = false;
+            return;
+        }
+        MaterialGraph candidate = root.Graph;
+        auto* body = FindFunctionBody(candidate, tab.FunctionPath);
+        const auto name = body->FunctionName;
+        *body = tab.Graph;
+        body->FunctionName = name;
+        const auto path = std::span<const uint64_t>(tab.FunctionPath);
+        auto* parent = FindFunctionBody(candidate, path.first(path.size() - 1));
+        parent->RefreshFunctionPorts(path.back());
+        MaterialGraph expanded;
+        if (!candidate.Validate(tab.Error) || !candidate.Expand(expanded, tab.Error) || !expanded.Validate(tab.Error))
+        {
+            tab.Graph = *current;
+            tab.RestorePositions = true;
+            tab.CanvasSignature = ~0ull;
+        }
+        else
+        {
+            PushHistory(root, root.Graph);
+            ++candidate.Revision;
+            root.Graph = std::move(candidate);
+        }
+        tab.SyncedRevision = root.Graph.Revision;
+        tab.Dirty = false;
+        tab.Undo.clear();
+        tab.Redo.clear();
+    }
+
+    void FlushFunctionEdits(GraphDocument& root)
+    {
+        if (auto* tab = root.ActiveFunctionTab)
+        {
+            FinishEdits(*tab);
+            CommitFunctionTab(root, *tab);
+        }
+    }
+
+    void DrawGraphTabs(GraphDocument& root)
+    {
+        auto* previous = root.ActiveFunctionTab;
+        root.ActiveFunctionTab = nullptr;
+        GraphDocument* canvas = nullptr;
+        std::vector<uint64_t> openPath;
+        if (ImGui::BeginTabBar("MaterialGraphTabs", ImGuiTabBarFlags_AutoSelectNewTabs))
+        {
+            if (ImGui::BeginTabItem("Material Graph"))
+            {
+                if (previous)
+                {
+                    FinishEdits(*previous);
+                    CommitFunctionTab(root, *previous);
+                }
+                Nodes::SetCurrentEditor(root.Context);
+                DrawCanvas(root);
+                canvas = &root;
+                ImGui::EndTabItem();
+            }
+            for (auto& tab : root.FunctionTabs)
+            {
+                const auto* body = FindFunctionBody(root.Graph, tab->FunctionPath);
+                if (!body)
+                {
+                    tab->TabOpen = false;
+                }
+                if (!tab->TabOpen)
+                {
+                    continue;
+                }
+                std::string label = body->FunctionName + "###Function";
+                for (const auto id : tab->FunctionPath)
+                {
+                    label += "/" + std::to_string(id);
+                }
+                const auto flags = tab->SelectTab ? ImGuiTabItemFlags_SetSelected : ImGuiTabItemFlags_None;
+                tab->SelectTab = false;
+                if (ImGui::BeginTabItem(label.c_str(), &tab->TabOpen, flags))
+                {
+                    if (previous && previous != tab.get())
+                    {
+                        FinishEdits(*previous);
+                        CommitFunctionTab(root, *previous);
+                        body = FindFunctionBody(root.Graph, tab->FunctionPath);
+                    }
+                    if (body)
+                    {
+                        SyncFunctionTab(root, *tab, *body);
+                        root.ActiveFunctionTab = tab.get();
+                        if (!tab->Error.empty())
+                        {
+                            ImGui::TextWrapped("%s", tab->Error.c_str());
+                        }
+                        Nodes::SetCurrentEditor(tab->Context);
+                        DrawCanvas(*tab);
+                        PollNodeJob(*tab);
+                        CommitFunctionTab(root, *tab);
+                        canvas = tab.get();
+                    }
+                    ImGui::EndTabItem();
+                }
+            }
+            ImGui::EndTabBar();
+        }
+        if (previous && !canvas)
+        {
+            FinishEdits(*previous);
+            CommitFunctionTab(root, *previous);
+        }
+        if (canvas && canvas->OpenFunction)
+        {
+            openPath = canvas->FunctionPath;
+            openPath.push_back(canvas->OpenFunction);
+            canvas->OpenFunction = 0;
+        }
+        if (!openPath.empty() && FindFunctionBody(root.Graph, openPath))
+        {
+            auto found = std::find_if(root.FunctionTabs.begin(), root.FunctionTabs.end(),
+                                      [&](const auto& tab) { return tab->FunctionPath == openPath; });
+            if (found == root.FunctionTabs.end())
+            {
+                auto tab = std::make_unique<GraphDocument>();
+                tab->FunctionPath = std::move(openPath);
+                tab->Material = root.Material;
+                CreateCanvasContext(*tab);
+                root.FunctionTabs.push_back(std::move(tab));
+                found = std::prev(root.FunctionTabs.end());
+            }
+            (*found)->TabOpen = true;
+            (*found)->SelectTab = true;
+        }
+        root.SelectedNode = 0;
+        if (canvas == &root)
+        {
+            Nodes::NodeId selected[2];
+            if (Nodes::GetSelectedNodes(selected, 2) == 1)
+            {
+                root.SelectedNode = selected[0].Get();
+            }
+        }
+        Nodes::SetCurrentEditor(root.Context);
+    }
 } // namespace
 
 uint64_t MaterialGraphEditor::SolidGraphRevision(AssetHandle material)
@@ -4618,6 +5168,7 @@ void MaterialGraphEditor::BeginFrame()
 void MaterialGraphEditor::Draw(AssetHandle material)
 {
     auto& document = Document(material);
+    auto& canvas = document.ActiveFunctionTab ? *document.ActiveFunctionTab : document;
     ImGui::PushID(FormatAssetHandle(material).c_str());
     Nodes::SetCurrentEditor(document.Context);
     if (ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows))
@@ -4626,6 +5177,7 @@ void MaterialGraphEditor::Draw(AssetHandle material)
     }
     if (ImGui::Button("Save Graph"))
     {
+        FlushFunctionEdits(document);
         // グラフとマテリアル（反映済みの値）を両方保存する
         ApplyGraphToMaterial(material, document, true);
         if (Save(material))
@@ -4646,6 +5198,7 @@ void MaterialGraphEditor::Draw(AssetHandle material)
     ImGui::BeginDisabled(document.LoadFailed || document.ShaderJob.valid());
     if (ImGui::Button("Compile Graph"))
     {
+        FlushFunctionEdits(document);
         Nodes::NodeId selection[2];
         const auto* selected = Nodes::GetSelectedNodes(selection, 2) == 1
             ? document.Graph.FindNode(static_cast<uint64_t>(selection[0].Get())) : nullptr;
@@ -4674,7 +5227,9 @@ void MaterialGraphEditor::Draw(AssetHandle material)
     ContinueToolbar();
     if (ImGui::Button("Frame All"))
     {
+        Nodes::SetCurrentEditor(canvas.Context);
         Nodes::NavigateToContent();
+        Nodes::SetCurrentEditor(document.Context);
     }
     ContinueToolbar();
     if (ImGui::Button("整列 ▾"))
@@ -4684,13 +5239,13 @@ void MaterialGraphEditor::Draw(AssetHandle material)
     ImGui::SetItemTooltip("UE と同じノード整理（Shift+W/A/S/D、Q、C）");
     if (ImGui::BeginPopup("GraphArrangeMenu"))
     {
-        DrawArrangeMenuItems(document);
+        DrawArrangeMenuItems(canvas);
         ImGui::EndPopup();
     }
     ContinueToolbar();
     if (ImGui::Button("+ コメント"))
     {
-        document.PendingArrange = static_cast<int>(ArrangeOp::CommentSelection);
+        canvas.PendingArrange = static_cast<int>(ArrangeOp::CommentSelection);
     }
     ImGui::SetItemTooltip("選択ノードをコメントで囲む (C)");
     ContinueToolbar();
@@ -4703,6 +5258,7 @@ void MaterialGraphEditor::Draw(AssetHandle material)
         ContinueToolbar();
         if (ImGui::Button("マテリアルに反映"))
         {
+            FlushFunctionEdits(document);
             ApplyGraphToMaterial(material, document, true);
         }
     }
@@ -4712,6 +5268,7 @@ void MaterialGraphEditor::Draw(AssetHandle material)
     ImGui::BeginDisabled(document.LoadFailed);
     if (ImGui::Button("Generate HLSL"))
     {
+        FlushFunctionEdits(document);
         document.Program = MaterialGraphCompiler::Generate(document.Graph);
         document.Error = document.Program.Error;
         if (document.Program.Success)
@@ -4760,7 +5317,7 @@ void MaterialGraphEditor::Draw(AssetHandle material)
     }
     if (!document.LoadFailed)
     {
-        DrawCanvas(document);
+        DrawGraphTabs(document);
         PollSolidTerrainJob(document);
         if (document.SolidTerrainRequested)
         {
@@ -4772,9 +5329,6 @@ void MaterialGraphEditor::Draw(AssetHandle material)
         {
             ApplyGraphToMaterial(material, document, false);
         }
-        Nodes::NodeId selected[2];
-        document.SelectedNode =
-            Nodes::GetSelectedNodes(selected, 2) == 1 ? static_cast<uint64_t>(selected[0].Get()) : 0;
     }
     else
     {
@@ -4805,7 +5359,7 @@ void MaterialGraphEditor::DrawPreviewPanel(AssetHandle material)
     size_t textures = 0;
     for (const auto& node : document.Graph.Nodes)
     {
-        textures += (node.Kind == Kind::TextureSample || IsConvertTextureNode(node.Kind)) ? 1 : 0;
+        textures += (node.Kind == Kind::TextureSample || node.Kind == Kind::FlowMap || IsConvertTextureNode(node.Kind)) ? 1 : 0;
     }
     ImGui::TextDisabled("ノード %zu / 接続 %zu / テクスチャ %zu", document.Graph.Nodes.size(),
                         document.Graph.Links.size(), textures);
@@ -4848,6 +5402,7 @@ bool MaterialGraphEditor::Save(AssetHandle material)
     }
     auto& document = *found->second;
     FinishEdits(document);
+    FlushFunctionEdits(document);
     if (document.LoadFailed || !WriteDocument(document, document.Path))
     {
         return false;
@@ -4880,6 +5435,7 @@ void MaterialGraphEditor::Revert(AssetHandle material)
     }
     auto& document = *found->second;
     FinishEdits(document);
+    FlushFunctionEdits(document);
     PushHistory(document, document.Graph);
     const auto revision = document.Graph.Revision;
     const auto parameterRevision = document.Graph.ParameterRevision;
@@ -4902,6 +5458,7 @@ void MaterialGraphEditor::Undo(bool redo)
     }
     auto& document = *found->second;
     FinishEdits(document);
+    FlushFunctionEdits(document);
     auto* source = &document.Undo;
     auto* target = &document.Redo;
     if (redo)
@@ -4968,6 +5525,7 @@ void MaterialGraphEditor::FlushRecoveryForExit()
     for (auto& [handle, document] : documents)
     {
         FinishEdits(*document);
+        FlushFunctionEdits(*document);
         if (document->Dirty && !document->LoadFailed)
         {
             WriteDocument(*document, document->RecoveryPath);

@@ -47,6 +47,7 @@ namespace MaterialGraphEval
 
     struct Topology
     {
+        std::shared_ptr<const MaterialGraph> ExpandedGraph;
         std::unordered_map<uint64_t, size_t> Index; // ノード ID → Nodes の添字
         std::vector<uint32_t> InputOffset;          // ノード i の入力は Inputs[InputOffset[i] + ピン]
         std::vector<InputSource> Inputs;

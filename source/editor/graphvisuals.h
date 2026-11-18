@@ -17,6 +17,12 @@ namespace GraphVisuals
     {
         switch (kind)
         {
+            case MaterialNodeKind::NamedRerouteDeclaration:
+            case MaterialNodeKind::NamedRerouteUsage:
+            case MaterialNodeKind::FunctionCall:
+            case MaterialNodeKind::FunctionInput:
+            case MaterialNodeKind::FunctionOutput:
+                return {"Graph", IM_COL32(92, 75, 152, 255)};
             case MaterialNodeKind::ToonShading:
             case MaterialNodeKind::LiveToonShading:
                 return {"Shading", IM_COL32(105, 92, 160, 255)};
@@ -34,18 +40,23 @@ namespace GraphVisuals
             case MaterialNodeKind::ColorParameter:
                 return {"Parameters", IM_COL32(42, 140, 96, 255)};
             case MaterialNodeKind::TextureSample:
+            case MaterialNodeKind::FlowMap:
             case MaterialNodeKind::TriplanarTexture:
             case MaterialNodeKind::ConvertToTexture:
             case MaterialNodeKind::ConvertToHeight:
             case MaterialNodeKind::ConvertToNormal:
+            case MaterialNodeKind::PackORM:
+            case MaterialNodeKind::UnpackORM:
                 return {"Texture", IM_COL32(48, 92, 168, 255)};
             case MaterialNodeKind::ConvertToNormalHeight:
                 return {"Legacy", IM_COL32(48, 92, 168, 255)}; // 追加メニューには出さない
             case MaterialNodeKind::UV:
             case MaterialNodeKind::TextureCoordinate:
+            case MaterialNodeKind::TilingAndOffset:
             case MaterialNodeKind::Panner:
             case MaterialNodeKind::Rotator:
             case MaterialNodeKind::WorldPosition:
+            case MaterialNodeKind::WorldHeight:
             case MaterialNodeKind::WorldNormal:
             case MaterialNodeKind::CameraVector:
             case MaterialNodeKind::ReflectionVector:
@@ -89,12 +100,18 @@ namespace GraphVisuals
             case MaterialNodeKind::DitherOpacity:
             case MaterialNodeKind::DistanceFade:
             case MaterialNodeKind::HeightGradient:
+            case MaterialNodeKind::HeightBandMask:
+            case MaterialNodeKind::WorldBoxMask:
                 return {"Utility", IM_COL32(140, 104, 40, 255)};
             case MaterialNodeKind::Pi:
                 return {"Constants", IM_COL32(56, 118, 70, 255)};
             case MaterialNodeKind::HueShift:
             case MaterialNodeKind::Blend:
             case MaterialNodeKind::ColorAdjust:
+            case MaterialNodeKind::Levels:
+            case MaterialNodeKind::ColorMask:
+            case MaterialNodeKind::HeightColorRamp:
+            case MaterialNodeKind::Luminance:
             case MaterialNodeKind::BlackBody:
                 return {"Color", IM_COL32(170, 70, 120, 255)};
             case MaterialNodeKind::LinearGradient:
@@ -113,6 +130,7 @@ namespace GraphVisuals
             case MaterialNodeKind::CaveUnion:
             case MaterialNodeKind::ProceduralUVWarp:
             case MaterialNodeKind::ProceduralCellEdges:
+            case MaterialNodeKind::WorldChecker:
             case MaterialNodeKind::ProceduralRockStrata:
             case MaterialNodeKind::FractalNoise:
             case MaterialNodeKind::NoiseCombine:
@@ -125,10 +143,14 @@ namespace GraphVisuals
             case MaterialNodeKind::RenderSoftBand:
             case MaterialNodeKind::RenderRadialPulse:
             case MaterialNodeKind::RenderFlowUV:
+            case MaterialNodeKind::LoopPhase:
+            case MaterialNodeKind::SinePulse:
+            case MaterialNodeKind::SteppedTime:
                 return {"Render / Original", IM_COL32(42, 128, 126, 255)};
             case MaterialNodeKind::NormalFromHeight:
             case MaterialNodeKind::BlendAngleCorrectedNormals:
             case MaterialNodeKind::FlattenNormal:
+            case MaterialNodeKind::NormalStrength:
             case MaterialNodeKind::BumpOffset:
                 return {"Normal / Height", IM_COL32(86, 96, 170, 255)};
             case MaterialNodeKind::ReflectVector:

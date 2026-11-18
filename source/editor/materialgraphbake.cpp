@@ -493,15 +493,16 @@ namespace MaterialGraphBake
         std::unordered_map<AssetHandle, std::filesystem::path> GraphTexturePaths(const MaterialGraph& graph)
         {
             std::unordered_map<AssetHandle, std::filesystem::path> paths;
-            for (const auto& node : graph.Nodes)
+            std::vector<AssetHandle> dependencies;
+            graph.CollectTextures(dependencies);
+            for (const auto texture : dependencies)
             {
-                if (UsesNodeTexture(node.Kind) &&
-                    node.Texture != 0 && !paths.contains(node.Texture))
+                if (!paths.contains(texture))
                 {
-                    const auto path = MaterialManager::Registry().Resolve(node.Texture);
+                    const auto path = MaterialManager::Registry().Resolve(texture);
                     if (!path.empty())
                     {
-                        paths[node.Texture] = path;
+                        paths[texture] = path;
                     }
                 }
             }
@@ -568,6 +569,12 @@ namespace MaterialGraphBake
 
     uint32_t TimeDependentSlots(const MaterialGraph& graph, MaterialGraphPreview::AlphaSource alpha)
     {
+        if (graph.NeedsExpansion())
+        {
+            MaterialGraph expanded;
+            std::string error;
+            return graph.Expand(expanded, error) ? TimeDependentSlots(expanded, alpha) : 0;
+        }
         const MaterialGraphNode* output = nullptr;
         for (const auto& node : graph.Nodes)
         {
