@@ -21,5 +21,9 @@ class MaterialBindings : protected RendererState
     }
 
     static void UpdateDeferredLightingMaterial();
+    // フレームの先頭（一時定数のスロットを巻き戻す箇所）で呼ぶ
+    static void BeginFrame();
+    // PBR 定数バッファを作り直したときに呼ぶ（スロットごとの書き込み済みハッシュを捨てる）
+    static void ResetPBRSlotCache();
 };
 

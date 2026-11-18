@@ -896,11 +896,12 @@ void ModelDrawBackend::Draw(RenderPass renderPass, bool receivingPostProcessOnly
             // 以降の描画・間接描画は GPU の判定で破棄される（スキニングは他のパスと共有のため対象外）。
             GpuObjectCulling::Begin(pCommandList, cullView, i);
             writeShadowCb(i);
-            const auto& shadowMaterial = MaterialManager::Resolve(LegacyMaterialForEntity(i));
+            const auto& legacyMaterial = LegacyMaterialForEntity(i);
+            const auto& shadowMaterial = MaterialManager::Resolve(legacyMaterial);
             const bool indirectShadow =
                 !transmission && m_IndirectDraws && !referenceDraw &&
                 LightingResources::IsCurrentShadowPassVirtualPage() &&
-                LegacyMaterialForEntity(i).MaterialSlots.empty() &&
+                legacyMaterial.MaterialSlots.empty() &&
                 MaterialSystem::ResolveShadowMode(shadowMaterial) == MaterialShadowMode::Opaque &&
                 m_IndirectDraws->ExecuteShadow(
                     pCommandList, model, i,
@@ -909,7 +910,7 @@ void ModelDrawBackend::Draw(RenderPass renderPass, bool receivingPostProcessOnly
             for (UINT m = 0; m < model->GetMeshCount(); ++m)
             {
                 const MeshData& meshData = model->GetMeshData(m);
-                const auto& slotMaterial = MaterialManager::Resolve(LegacyMaterialForEntity(i), m);
+                const auto& slotMaterial = MaterialManager::Resolve(legacyMaterial, m);
                 if (!MaterialSystem::CastsShadowInPass(slotMaterial, transmission))
                 {
                     const auto restore = CD3DX12_RESOURCE_BARRIER::Transition(
@@ -955,11 +956,12 @@ void ModelDrawBackend::Draw(RenderPass renderPass, bool receivingPostProcessOnly
 
             GpuObjectCulling::Begin(pCommandList, cullView, i);
             writeShadowCb(i);
-            const auto& shadowMaterial = MaterialManager::Resolve(LegacyMaterialForEntity(i));
+            const auto& legacyMaterial = LegacyMaterialForEntity(i);
+            const auto& shadowMaterial = MaterialManager::Resolve(legacyMaterial);
             const bool indirectShadow =
                 !transmission && m_IndirectDraws && !referenceDraw &&
                 LightingResources::IsCurrentShadowPassVirtualPage() && !VertexDeformation::IsRequested(i) &&
-                LegacyMaterialForEntity(i).MaterialSlots.empty() &&
+                legacyMaterial.MaterialSlots.empty() &&
                 MaterialSystem::ResolveShadowMode(shadowMaterial) == MaterialShadowMode::Opaque &&
                 m_IndirectDraws->ExecuteShadow(
                     pCommandList, model, i,
@@ -972,7 +974,7 @@ void ModelDrawBackend::Draw(RenderPass renderPass, bool receivingPostProcessOnly
                 const auto vertexView = VertexDeformation::TryResolveStaticMesh(i, m, deformation)
                                             ? deformation.CurrentView
                                             : meshData.VertexBufferView;
-                const auto& slotMaterial = MaterialManager::Resolve(LegacyMaterialForEntity(i), m);
+                const auto& slotMaterial = MaterialManager::Resolve(legacyMaterial, m);
                 if (!MaterialSystem::CastsShadowInPass(slotMaterial, transmission))
                 {
                     continue;
@@ -1383,8 +1385,9 @@ void ModelDrawBackend::Draw(RenderPass renderPass, bool receivingPostProcessOnly
 
             const XMMATRIX world =
                 XMLoadFloat4x4(&ComponentManager::GetComponentUnchecked<TransformComponent>(dc.EntityID).WorldMatrix);
+            const auto& legacyMaterial = LegacyMaterialForEntity(dc.EntityID);
             const bool indirectBaseDrawn =
-                LegacyMaterialForEntity(dc.EntityID).MaterialSlots.empty() && !material.LiveSurfaceOverride &&
+                legacyMaterial.MaterialSlots.empty() && !material.LiveSurfaceOverride &&
                 m_IndirectDraws &&
                 m_IndirectDraws->ExecutePrimary(pCommandList, dc.model, dc.EntityID, world, viewProjection, dc.srvIndex,
                                                 heapStart, cbvIncrement, dc.pso);
@@ -1392,14 +1395,14 @@ void ModelDrawBackend::Draw(RenderPass renderPass, bool receivingPostProcessOnly
             for (UINT m = 0; m < dc.model->GetMeshCount(); m++)
             {
                 const MeshData& meshData = dc.model->GetMeshData(m);
-                const auto& slotMaterial = MaterialManager::Resolve(LegacyMaterialForEntity(dc.EntityID), m);
+                const auto& slotMaterial = MaterialManager::Resolve(legacyMaterial, m);
                 ID3D12PipelineState* sectionPso = dc.pso;
                 if (MaterialSystem::IsTransparentMaterial(slotMaterial) != drawTransparent)
                 {
                     continue;
                 }
 
-                if (!LegacyMaterialForEntity(dc.EntityID).MaterialSlots.empty() || slotMaterial.LiveSurfaceOverride)
+                if (!legacyMaterial.MaterialSlots.empty() || slotMaterial.LiveSurfaceOverride)
                 {
                     MaterialBindings::BindAssetSlot(dc.EntityID, slotMaterial);
                 }
@@ -1760,9 +1763,10 @@ void ModelDrawBackend::Draw(RenderPass renderPass, bool receivingPostProcessOnly
                 XMLoadFloat4x4(&ComponentManager::GetComponentUnchecked<TransformComponent>(dc.EntityID).WorldMatrix);
             const bool deforming = VertexDeformation::IsRequested(dc.EntityID);
             const bool gpuBaseDrawn = !drawTransparent && GPUDrivenRenderer::HandlesEntity(dc.EntityID);
+            const auto& legacyMaterial = LegacyMaterialForEntity(dc.EntityID);
             const bool indirectBaseDrawn =
                 gpuBaseDrawn ||
-                (!deforming && LegacyMaterialForEntity(dc.EntityID).MaterialSlots.empty() &&
+                (!deforming && legacyMaterial.MaterialSlots.empty() &&
                  !material.LiveSurfaceOverride && !useMeshShaders &&
                  m_IndirectDraws &&
                  m_IndirectDraws->ExecutePrimary(pCommandList, dc.model, dc.EntityID, world, viewProjection,
@@ -1771,14 +1775,14 @@ void ModelDrawBackend::Draw(RenderPass renderPass, bool receivingPostProcessOnly
             for (UINT m = 0; m < dc.model->GetMeshCount(); m++)
             {
                 const StaticMeshData& meshData = dc.model->GetMeshData(m);
-                const auto& slotMaterial = MaterialManager::Resolve(LegacyMaterialForEntity(dc.EntityID), m);
+                const auto& slotMaterial = MaterialManager::Resolve(legacyMaterial, m);
                 ID3D12PipelineState* sectionPso = dc.pso;
                 if (MaterialSystem::IsTransparentMaterial(slotMaterial) != drawTransparent)
                 {
                     continue;
                 }
 
-                if (!LegacyMaterialForEntity(dc.EntityID).MaterialSlots.empty() || slotMaterial.LiveSurfaceOverride)
+                if (!legacyMaterial.MaterialSlots.empty() || slotMaterial.LiveSurfaceOverride)
                 {
                     MaterialBindings::BindAssetSlot(dc.EntityID, slotMaterial);
                 }

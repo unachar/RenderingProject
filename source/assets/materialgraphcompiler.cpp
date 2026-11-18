@@ -3556,7 +3556,7 @@ namespace MaterialGraphVm
     Program Compile(const MaterialGraph& graph, const TextureResolver& resolveTexture, const Options& options)
     {
         std::string error;
-        if (!graph.Validate(error))
+        if (!options.AlreadyValidated && !graph.Validate(error))
         {
             Program program;
             program.Error = error;

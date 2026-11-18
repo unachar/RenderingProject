@@ -790,7 +790,11 @@ void GpuScene::Execute(ID3D12GraphicsCommandList* commands)
     scene.Stats.Meshes = static_cast<uint32_t>(scene.Meshes.size());
     for (auto& [handle, record] : scene.AssetMaterials)
     {
-        const auto& runtime = MaterialManager::GetRuntime(handle);
+        auto& runtime = MaterialManager::GetRuntime(handle);
+        if (!record.Users.empty())
+        {
+            MaterialManager::MarkUsed(runtime);
+        }
         for (const auto descriptor : runtime.TextureDescriptors)
         {
             if (descriptor >= 0)

@@ -1252,6 +1252,7 @@ void LightingResources::BeginFrame()
     RenderCulling::BeginFrame(g_FrameSerial);
     g_LightCacheValid = false;
     m_TransientCbSlot = 0;
+    MaterialBindings::BeginFrame(); // 一時定数の使い回しキャッシュを捨てる
     RebuildLightCache();
     const auto& memory = GpuMemoryBudget::Options;
     // VSM page addressing retains its logical 2048 grid. Conventional maps can use 1024.
