@@ -16,6 +16,7 @@
 #include "gpudriven/gpudrivenrenderer.h"
 #include "transformmath.h"
 #include "proceduralcomponents.h"
+#include "proceduralscene.h"
 #include <map>
 #include <unordered_map>
 #include <set>
@@ -149,6 +150,7 @@ namespace
     constexpr UINT kNativeVertexBudget = 65536;    // Nanite で描く場合（影 / レイトレーシング用）
     // 1 三角形あたりの最大分割数（以前は 64。2048 の高さマップに対して 1 辺 64 分割では足りなかった）
     constexpr UINT kMaxSubdivision = 256;
+    constexpr UINT kMaxChunkSubdivision = 512;
     // チャンク Plane（タイルごとに専用ジオメトリを持つ）の全タイル合計の頂点上限。
     //  4194304 頂点 × 48B ≒ 192MB。自動 LOD では遠いタイルの頂点が 1/4・1/16 になるので、その重みで割る
     constexpr UINT kChunkTotalVertexBudget = 4194304;
@@ -451,8 +453,10 @@ namespace
                           UINT planeLod = 0, UINT planeFaceDivisions = 0, bool cacheMeshletBounds = false,
                           bool shareStatic = false, bool coarseRing = false,
                           const XMFLOAT2* worldOffset = nullptr,
-                          EntityID poolOwner = g_kINVALID_ENTITY, UINT poolCapacity = 0)
+                          EntityID poolOwner = g_kINVALID_ENTITY, UINT poolCapacity = 0,
+                          UINT maxSubdivision = kMaxSubdivision, XMFLOAT3 planeNormal = {})
     {
+        g_PixelDetails.erase(key);
         if (!base || view.StrideInBytes != sizeof(Vertex) || view.SizeInBytes == 0)
         {
             return false;
@@ -489,11 +493,15 @@ namespace
             const float texels = averageUvEdge * static_cast<float>((std::max)(description.Width, UINT64(description.Height)));
             const UINT texelGrid = texels > 1.0f ? static_cast<UINT>(std::ceil(texels)) : 1u;
             const UINT budgetGrid = static_cast<UINT>(std::floor(std::sqrt(double(vertexBudget) / (std::max)(baseVertices, 1u))));
-            grid = std::clamp((std::min)(texelGrid, budgetGrid), 1u, kMaxSubdivision);
+            grid = std::clamp((std::min)(texelGrid, budgetGrid), 1u, maxSubdivision);
             if (planeFaceDivisions != 0)
             {
                 // Every LOD must contain the complete common boundary lattice.
-                grid = std::bit_floor(grid);
+                const UINT powerOfTwo = std::bit_floor(grid);
+                const UINT intermediate = powerOfTwo + powerOfTwo / 2;
+                // Multiples of eight preserve the same lattice across LODs and 2×2 far tiles.
+                grid = maxSubdivision > kMaxSubdivision && powerOfTwo >= 16 && grid >= intermediate
+                    ? intermediate : powerOfTwo;
                 edgeGrid = planeFaceDivisions * (std::max)(1u, grid >> (coarseRing ? 3 : 2));
                 grid = farTile ? (std::max)(PlaneChunkComponent::FarSpan, grid >> 2)
                                : (std::max)(1u, grid >> planeLod);
@@ -529,8 +537,15 @@ namespace
                 detail.Detail0 = {static_cast<float>(heapIndex), displacement->DisplacementScale,
                                   scroll(0) + tileOffset.x, scroll(1) + tileOffset.y};
                 // w = 読み込み済みの最も細かいミップ（ストリーミング中はそれより細かいミップを読まない）
-                detail.Detail1 = {world ? 1.0f : 0.0f, 0.5f * 1.243f * averageUvEdge * span / subdivision, 1.0f,
-                                  static_cast<float>(residentMip)};
+                if (world)
+                {
+                    detail.Detail1 = {planeNormal.x, planeNormal.y, planeNormal.z, static_cast<float>(residentMip)};
+                }
+                else
+                {
+                    detail.Detail1 = {0.0f, 0.5f * 1.243f * averageUvEdge * span / subdivision, 1.0f,
+                                      static_cast<float>(residentMip)};
+                }
             }
             g_PixelDetails[key] = detail;
         }
@@ -903,11 +918,10 @@ void VertexDeformation::PrepareFrame(ID3D12GraphicsCommandList* commandList, UIN
             const auto lods = planeLods.find(entity);
             const bool chunkedPlane = lods != planeLods.end() && !native &&
                 mesh.PrimitiveType == static_cast<int>(ObjectType::PLANE);
+            const auto* chunks = chunkedPlane ? ProceduralScene::GetActivePlaneChunks(entity) : nullptr;
             const bool coarseRing = chunkedPlane && (lods->second & (1u << PlaneChunkComponent::FarLod));
             const bool cacheBounds = chunkedPlane && MeshShaderPipeline::IsAvailable();
-            const bool stitchPlane = chunkedPlane && !motion.Enabled &&
-                ComponentManager::HasComponent<PlaneChunkComponent>(entity) &&
-                (ComponentManager::GetComponentUnchecked<PlaneChunkComponent>(entity).AutoLod || coarseRing);
+            const bool stitchPlane = chunks && !motion.Enabled && (chunks->AutoLod || coarseRing);
             const UINT faceDivisions = stitchPlane ? std::clamp(mesh.PrimitiveFaceDivisions, 1, 16) : 0;
             const float averageUvEdge = AverageUvEdge(mesh.NaniteMesh.get());
             // チャンク Plane はタイル（と Plane 自身）ごとにワールド位置から UV オフセットを求め、
@@ -916,15 +930,13 @@ void VertexDeformation::PrepareFrame(ID3D12GraphicsCommandList* commandList, UIN
             XMFLOAT2 ownerOffset{};
             const bool ownerWorld = worldContinuous && ChunkPlaneUvOffset(entity, mesh, 1.0f, ownerOffset);
             const auto tileList = planeTiles.find(entity);
-            const int radius = ComponentManager::HasComponent<PlaneChunkComponent>(entity)
-                ? std::clamp(ComponentManager::GetComponentUnchecked<PlaneChunkComponent>(entity).Radius, 1, 3) : 1;
+            const int radius = chunks ? std::clamp(chunks->Radius, 1, 3) : 1;
             const size_t tileCount = static_cast<size_t>(2 * radius + 1) * (2 * radius + 1);
             // 静的な変位（動かない）は共有キャッシュに 1 つだけ持つので、頂点を多く使える
             const bool staticPlane = displacement != nullptr && !motion.Enabled &&
                 displacement->Editing.DisplacementScroll[0] == 0 && displacement->Editing.DisplacementScroll[1] == 0;
             // 自動 LOD：LOD0 は最大 4×4（ヒステリシス込み）、LOD1 は 5×5 の外周まで（頂点 1/4）、残りは 1/16
-            const bool autoLod = ComponentManager::HasComponent<PlaneChunkComponent>(entity) &&
-                ComponentManager::GetComponentUnchecked<PlaneChunkComponent>(entity).AutoLod;
+            const bool autoLod = chunks && chunks->AutoLod;
             const double weightedTiles = autoLod
                 ? (std::min)(tileCount, size_t(16)) +
                       (tileCount > 16 ? double((std::min)(tileCount, size_t(25)) - 16) / 4.0 : 0.0) +
@@ -936,15 +948,29 @@ void VertexDeformation::PrepareFrame(ID3D12GraphicsCommandList* commandList, UIN
             //    VRAM はタイル数 × 1 枚分（半径 1 で約 9 倍）。
             //  自動 LOD オン：遠いタイルの分を近いタイルに回す（合計の上限を重み付きのタイル数で割る）
             const UINT planeBudget = staticPlane ? kStaticVertexBudget : kFallbackVertexBudget;
-            const UINT tileBudget = worldContinuous && autoLod
+            const UINT baseTileBudget = worldContinuous && autoLod
                 ? std::clamp(static_cast<UINT>(kChunkTotalVertexBudget / (std::max)(weightedTiles, 1.0)),
                              kChunkMinVertexBudget, planeBudget)
                 : planeBudget;
+            const UINT budgetMultiplier = chunks && ownerWorld && staticPlane
+                ? static_cast<UINT>(std::clamp(chunks->VertexBudgetMultiplier, 1,
+                                              PlaneChunkComponent::MaxVertexBudgetMultiplier)) : 1u;
+            const UINT maxSubdivision = budgetMultiplier > 1 ? kMaxChunkSubdivision : kMaxSubdivision;
+            const UINT neighborhoodBudget = static_cast<UINT>(kChunkTotalVertexBudget * budgetMultiplier / weightedTiles);
+            const UINT tileBudget = (std::max)(baseTileBudget, (std::min)(baseTileBudget * budgetMultiplier,
+                                                                       neighborhoodBudget));
+            XMFLOAT3 planeNormal{};
+            if (chunks && ownerWorld)
+            {
+                planeNormal = {2.0f * mesh.LocalBoundsExtents.x, 2.0f * mesh.LocalBoundsExtents.z,
+                               std::clamp(chunks->PixelNormalStrength, 0.0f, 1.0f)};
+            }
             const bool subdivided =
                 DispatchGeometry(commandList, key, mesh.VertexBuffer.Get(), mesh.VertexBufferView, motion, displacement,
                                  true, averageUvEdge, native ? kNativeVertexBudget : tileBudget, 0,
                                  faceDivisions, cacheBounds, chunkedPlane, coarseRing,
-                                 ownerWorld ? &ownerOffset : nullptr, entity, static_cast<UINT>(tileCount));
+                                 ownerWorld ? &ownerOffset : nullptr, entity, static_cast<UINT>(tileCount),
+                                 maxSubdivision, planeNormal);
             hasDisplacedPlane |= displacement != nullptr && subdivided && !native;
             if (worldContinuous)
             {
@@ -967,7 +993,7 @@ void VertexDeformation::PrepareFrame(ID3D12GraphicsCommandList* commandList, UIN
                                          displacement, true, averageUvEdge, tileBudget,
                                          stitchPlane ? lod : (lod == PlaneChunkComponent::FarLod ? lod : 0u),
                                          faceDivisions, cacheBounds, chunkedPlane, coarseRing, &tileOffset,
-                                         entity, static_cast<UINT>(tileCount));
+                                         entity, static_cast<UINT>(tileCount), maxSubdivision, planeNormal);
                     }
                 }
             }
@@ -1181,8 +1207,15 @@ bool VertexDeformation::GetPixelDetail(EntityID entity, XMFLOAT4& detail0, XMFLO
     detail0 = {-1.0f, 0.0f, 0.0f, 0.0f};
     detail1 = {};
     const auto find = [&](EntityID owner, int lod) {
-        const auto found = g_PixelDetails.find(GeometryKey(owner, kPrimitiveMesh, lod));
-        if (found == g_PixelDetails.end() || found->second.Detail0.x < 0)
+        const GeometryKey key(owner, kPrimitiveMesh, lod);
+        const auto found = g_PixelDetails.find(key);
+        if (found == g_PixelDetails.end() || found->second.Detail0.x < 0 ||
+            (owner != entity && found->second.Detail1.x > 0.0f))
+        {
+            return false;
+        }
+        VertexDeformationView geometry;
+        if (!Resolve(key, geometry))
         {
             return false;
         }

@@ -106,7 +106,7 @@ cbuffer ConstantBuffer3D : register(b0)
     float4 ToonOutlineColor;
     // ディスプレイスメントの細部法線（ピクセル単位。VertexDeformation::GetPixelDetail）
     float4 DisplacementDetail0; // x = 高さマップ（テクスチャ表の番号、< 0 で無効）, y = 高さの倍率（ローカル）, zw = UV オフセット
-    float4 DisplacementDetail1; // x = 1 でワールド連続（六角）, y = 頂点の UV 間隔, z = 細部の強さ, w = 読み込み済みの最も細かいミップ
+    float4 DisplacementDetail1; // (Plane の幅と奥行き、または 0 と頂点の UV 間隔), 強さ, 読み込み済みミップ
 };
 
 float3 SurfaceViewDirectionCommon(float3 worldPosition, float3 cameraPosition)

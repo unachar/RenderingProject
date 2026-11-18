@@ -715,6 +715,11 @@ void ImGuiManager::DrawInspectorWindow()
         ImGui::SetItemTooltip("ワールド単位。0 でレンダラーの最大描画距離を使用します。");
         changed |= ImGui::Checkbox("遠景タイル (2×2)##PlaneChunks", &chunks.FarTiles);
         ImGui::SetItemTooltip("変位付き Plane の外周を、4チャンク分を覆う低密度タイルで描画します。");
+        changed |= ImGui::SliderInt("頂点予算##PlaneChunks", &chunks.VertexBudgetMultiplier, 1,
+                                   PlaneChunkComponent::MaxVertexBudgetMultiplier, "%d×");
+        ImGui::SetItemTooltip("静的な高さ変位の頂点予算。分割数は高さマップの解像度と自動 LOD にも依存します。");
+        changed |= ImGui::SliderFloat("ピクセル法線##PlaneChunks", &chunks.PixelNormalStrength, 0.0f, 1.0f, "%.2f");
+        ImGui::SetItemTooltip("0 は頂点法線、1 は高さマップの勾配からピクセルごとに計算した法線です。");
         if (changed)
         {
             BeginUndoCapture(entity, before);

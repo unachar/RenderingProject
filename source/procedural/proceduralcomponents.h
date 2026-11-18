@@ -21,11 +21,14 @@ struct PlaneChunkComponent
 {
     static constexpr unsigned FarLod = 3;
     static constexpr unsigned FarSpan = 2;
+    static constexpr int MaxVertexBudgetMultiplier = 4;
     int Radius = 1;
     bool Enabled = true;
     bool AutoLod = true;
     float CullDistance = 0.0f;
     bool FarTiles = false;
+    int VertexBudgetMultiplier = 2;
+    float PixelNormalStrength = 1.0f;
 };
 
 struct ProceduralMotionComponent

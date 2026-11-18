@@ -1088,6 +1088,8 @@ namespace SceneFile
         a("autoLod", c.AutoLod);
         a("cullDistance", c.CullDistance);
         a("farTiles", c.FarTiles);
+        a("vertexBudgetMultiplier", c.VertexBudgetMultiplier);
+        a("pixelNormalStrength", c.PixelNormalStrength);
     }
 
     inline void Visit(Archive& a, ProceduralMotionComponent& c)
