@@ -1697,6 +1697,12 @@
     <ClCompile Include="source\models\fbxaclclip.cpp">
       <Filter>models</Filter>
     </ClCompile>
+    <ClCompile Include="source\models\vmdaclclip.cpp">
+      <Filter>models</Filter>
+    </ClCompile>
+    <ClCompile Include="source\models\aclcompression.cpp">
+      <Filter>models</Filter>
+    </ClCompile>
     <ClCompile Include="source\procedural\proceduralnoisecache.cpp">
       <Filter>procedural</Filter>
     </ClCompile>
@@ -1833,6 +1839,12 @@
       <Filter>models</Filter>
     </ClInclude>
     <ClInclude Include="source\models\fbxaclclip.h">
+      <Filter>models</Filter>
+    </ClInclude>
+    <ClInclude Include="source\models\vmdaclclip.h">
+      <Filter>models</Filter>
+    </ClInclude>
+    <ClInclude Include="source\models\aclcompression.h">
       <Filter>models</Filter>
     </ClInclude>
     <ClInclude Include="source\models\gltfdraco.h">

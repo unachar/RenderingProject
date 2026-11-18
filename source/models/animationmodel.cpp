@@ -1098,6 +1098,32 @@ bool AnimationModelResource::Load(const char* fileName, ID3D12Device* device, bo
     return true;
 }
 
+// 読み込んだ VMD アニメーションを ACL で圧縮し、トラックを登録する（DX12_USE_ACL_ANIMATION=1 のときだけ）。
+// 失敗（誤差が許容を超えるなど）したら、従来の元のキーフレームからのサンプリングをそのまま使う。
+void AnimationModelResource::BuildVmdAclClip(const string& animationName)
+{
+    m_VmdAclClips.erase(animationName);
+    if (!ACLCompression::IsEnabled())
+    {
+        return;
+    }
+    const auto found = m_VmdAnimations.find(animationName);
+    if (found == m_VmdAnimations.end())
+    {
+        return;
+    }
+    string error;
+    auto clip = ACLCompression::BuildAndRegister(found->second, error);
+    if (!clip)
+    {
+        Debug::Log("ACL: keeping legacy VMD sampling (%s): %s\n", animationName.c_str(), error.c_str());
+        return;
+    }
+    Debug::Log("ACL: compressed VMD animation %s (%zu bytes, ratio %.3f)\n", animationName.c_str(),
+               clip->GetCompressedSize(), clip->GetCompressionRatio());
+    m_VmdAclClips[animationName] = move(clip);
+}
+
 bool AnimationModelResource::LoadAnimation(const char* fileName, const char* name)
 {
     const filesystem::path animPath = ModelPathFromUtf8(fileName);
@@ -1150,6 +1176,7 @@ bool AnimationModelResource::LoadAnimation(const char* fileName, const char* nam
     m_Animation[animationName] = anim;
     m_NodeAnimChannelCache.clear();
     m_AnimationSourcePaths[animationName] = fileName;
+    m_VmdAclClips.erase(animationName); // 登録を解除してから、キー列を捨てる
     m_VmdAnimations.erase(animationName);
     ++m_VmdAnimationsVersion;
     InvalidateVmdRuntimeCache();
@@ -1212,8 +1239,10 @@ bool AnimationModelResource::LoadVmdAnimation(const char* fileName, const char* 
     {
         animationName = "";
     }
+    m_VmdAclClips.erase(animationName); // 古いキー列の登録を解除する
     m_VmdAnimations[animationName] = move(animation);
     ++m_VmdAnimationsVersion;
+    BuildVmdAclClip(animationName);
     const auto previous = m_Animation.find(animationName);
     if (previous != m_Animation.end())
     {
@@ -1525,6 +1554,7 @@ void AnimationModelResource::Uninit()
         ReleaseModelScene(pair.second);
     }
     m_Animation.clear();
+    m_VmdAclClips.clear();
     m_VmdAnimations.clear();
     ++m_VmdAnimationsVersion;
 }

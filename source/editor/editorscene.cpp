@@ -1571,9 +1571,26 @@ void ImGuiManager::PickEntityFromMouse()
         }
 
         auto& transform = ComponentManager::GetComponentUnchecked<TransformComponent>(entity);
+        const XMMATRIX worldMatrix = BuildWorldMatrix(transform);
+        // ブロードフェーズ：ワールド空間の外接球とレイ（直線）の距離で、明らかに外れるものを先に除く。
+        // 外接球の半径 = ローカルの半対角線 × 最大スケール。直線との距離が半径より大きければ、レイは箱に当たらない。
+        {
+            const XMVECTOR sphereCenter = XMVector3Transform(XMLoadFloat3(&center), worldMatrix);
+            const float maxScale = (std::max)({XMVectorGetX(XMVector3Length(worldMatrix.r[0])),
+                                               XMVectorGetX(XMVector3Length(worldMatrix.r[1])),
+                                               XMVectorGetX(XMVector3Length(worldMatrix.r[2]))});
+            const float radius = XMVectorGetX(XMVector3Length(XMLoadFloat3(&extents))) * maxScale * 1.001f + 0.0001f;
+            const XMVECTOR toCenter = XMVectorSubtract(sphereCenter, nearPoint);
+            const float along = XMVectorGetX(XMVector3Dot(toCenter, rayDir));
+            const float distanceSquared = XMVectorGetX(XMVector3LengthSq(toCenter)) - along * along;
+            if (distanceSquared > radius * radius)
+            {
+                continue;
+            }
+        }
         BoundingOrientedBox localBox(center, extents, XMFLOAT4(0.0f, 0.0f, 0.0f, 1.0f));
         BoundingOrientedBox worldBox;
-        localBox.Transform(worldBox, BuildWorldMatrix(transform));
+        localBox.Transform(worldBox, worldMatrix);
 
         float distance = 0.0f;
         if (worldBox.Intersects(nearPoint, rayDir, distance))
@@ -1947,15 +1964,29 @@ string ImGuiManager::GetSceneDisplayName()
 vector<EntityID> ImGuiManager::CollectSceneEntities()
 {
     const EntityID editorCamera = Camera::GetEditorCameraEntity();
-    vector<EntityID> entities;
-    for (EntityID entity : World::GetView<TransformComponent>()) // EntityID昇順
+    // Transform / TerrainChunk の追加・削除とエディターカメラが変わらない間は、前回の結果を使う
+    // （毎回の全エンティティの走査と判定をやめる）。呼び出し側が結果を変更・保持しても影響しないよう、コピーを返す。
+    static vector<EntityID> cached;
+    static uint64_t cachedTransformStamp = UINT64_MAX;
+    static uint64_t cachedTerrainStamp = UINT64_MAX;
+    static EntityID cachedCamera = g_kINVALID_ENTITY;
+    const uint64_t transformStamp = World::GetViewStamp<TransformComponent>();
+    const uint64_t terrainStamp = World::GetViewStamp<TerrainChunkComponent>();
+    if (transformStamp != cachedTransformStamp || terrainStamp != cachedTerrainStamp || editorCamera != cachedCamera)
     {
-        if (entity != editorCamera && !ComponentManager::HasComponent<TerrainChunkComponent>(entity))
+        cached.clear();
+        for (EntityID entity : World::GetView<TransformComponent>()) // EntityID昇順
         {
-            entities.push_back(entity);
+            if (entity != editorCamera && !ComponentManager::HasComponent<TerrainChunkComponent>(entity))
+            {
+                cached.push_back(entity);
+            }
         }
+        cachedTransformStamp = transformStamp;
+        cachedTerrainStamp = terrainStamp;
+        cachedCamera = editorCamera;
     }
-    return entities;
+    return cached;
 }
 
 uint64_t ImGuiManager::ComputeSceneHash()

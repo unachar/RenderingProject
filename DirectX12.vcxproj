@@ -863,6 +863,10 @@ if exist "$(ProjectDir)External\NRD\dll\x64\*.dll" copy /Y "$(ProjectDir)Externa
     <ClCompile Include="source\models\fbxaclclip.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
+    <ClCompile Include="source\models\vmdaclclip.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="source\models\aclcompression.cpp" />
     <ClCompile Include="source\models\fastgltfimport.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
       <ExcludedFromBuild Condition="'$(EnableFastGltf)' == 'true'">true</ExcludedFromBuild>
@@ -902,6 +906,8 @@ if exist "$(ProjectDir)External\NRD\dll\x64\*.dll" copy /Y "$(ProjectDir)Externa
     <ClInclude Include="source\systems\lookatsystem.h" />
     <ClInclude Include="source\models\animationmodel.h" />
     <ClInclude Include="source\models\fbxaclclip.h" />
+    <ClInclude Include="source\models\vmdaclclip.h" />
+    <ClInclude Include="source\models\aclcompression.h" />
     <ClInclude Include="source\models\fastgltfimport.h" />
     <ClInclude Include="source\models\gltfdraco.h" />
     <ClInclude Include="source\rendering\ktxbasis.h" />

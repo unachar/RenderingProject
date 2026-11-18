@@ -9,6 +9,7 @@
 #include <array>
 #include <cstdint>
 
+#include "aclcompression.h"
 #include "cimport.h"
 #include "scene.h"
 #include "postprocess.h"
@@ -352,6 +353,10 @@ class AnimationModelResource
 
     unordered_map<string, const aiScene*> m_Animation{};
     unordered_map<string, VmdAnimation> m_VmdAnimations{};
+    // ACL で圧縮した VMD アニメーション（DX12_USE_ACL_ANIMATION=1 のときだけ。誤差が許容を超えたものは入らない）。
+    // 破棄するとトラックの登録も解除される。m_VmdAnimations のキー列を作り直す前に外すこと
+    unordered_map<string, unique_ptr<ACLCompression::AclDecompressor>> m_VmdAclClips{};
+    void BuildVmdAclClip(const string& animationName);
     // VMD アニメーションの検索結果の小さなキャッシュ。m_VmdAnimations を変更したら m_VmdAnimationsVersion を進める
     struct VmdLookupEntry
     {
