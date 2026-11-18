@@ -127,6 +127,8 @@ namespace Procedural
         {
             const int cellX = static_cast<int>(std::floor(x));
             const int cellY = static_cast<int>(std::floor(y));
+            const float localX = x - cellX;
+            const float localY = y - cellY;
             float nearestSquared = (std::numeric_limits<float>::max)();
             for (int row = -1; row <= 1; ++row)
             {
@@ -134,8 +136,8 @@ namespace Procedural
                 {
                     const int sampleX = cellX + column;
                     const int sampleY = cellY + row;
-                    const float deltaX = sampleX + Random01(sampleX, sampleY, seed) - x;
-                    const float deltaY = sampleY + Random01(sampleX, sampleY, seed ^ 0xa511e9b3u) - y;
+                    const float deltaX = (column - localX) + Random01(sampleX, sampleY, seed);
+                    const float deltaY = (row - localY) + Random01(sampleX, sampleY, seed ^ 0xa511e9b3u);
                     nearestSquared = (std::min)(nearestSquared, deltaX * deltaX + deltaY * deltaY);
                 }
             }
@@ -424,6 +426,9 @@ namespace ProcStudio
             const int ix = static_cast<int>(std::floor(x));
             const int iy = static_cast<int>(std::floor(y));
             const int iz = static_cast<int>(std::floor(z));
+            const float localX = x - ix;
+            const float localY = y - iy;
+            const float localZ = z - iz;
             f1 = f2 = 1e9f;
             for (int dz = -1; dz <= 1; ++dz)
             {
@@ -433,10 +438,10 @@ namespace ProcStudio
                     {
                         const uint32_t h =
                             Hash3(Wrap(ix + dx, period), Wrap(iy + dy, period), Wrap(iz + dz, period), seed);
-                        const float px = ix + dx + Unit(h);
-                        const float py = iy + dy + Unit(Hash(h ^ 0x68bc21ebu));
-                        const float pz = iz + dz + Unit(Hash(h ^ 0x02e5be93u));
-                        const float d = (px - x) * (px - x) + (py - y) * (py - y) + (pz - z) * (pz - z);
+                        const float deltaX = (dx - localX) + Unit(h);
+                        const float deltaY = (dy - localY) + Unit(Hash(h ^ 0x68bc21ebu));
+                        const float deltaZ = (dz - localZ) + Unit(Hash(h ^ 0x02e5be93u));
+                        const float d = deltaX * deltaX + deltaY * deltaY + deltaZ * deltaZ;
                         if (d < f1)
                         {
                             f2 = f1;
@@ -515,6 +520,9 @@ namespace ProcStudio
         {
             const int ix = static_cast<int>(std::floor(x)), iy = static_cast<int>(std::floor(y));
             const int iz = static_cast<int>(std::floor(z));
+            const float localX = x - ix;
+            const float localY = y - iy;
+            const float localZ = z - iz;
             float nearest = 1e9f;
             uint32_t nearestHash = 0;
             // Radius two ensures the nearest feature is found even near cell corners.
@@ -526,9 +534,9 @@ namespace ProcStudio
                     {
                         const uint32_t h =
                             Hash3(Wrap(ix + dx, period), Wrap(iy + dy, period), Wrap(iz + dz, period), seed);
-                        const float a = ix + dx + Unit(h) - x;
-                        const float b = iy + dy + Unit(Hash(h ^ 0x68bc21ebu)) - y;
-                        const float c = iz + dz + Unit(Hash(h ^ 0x02e5be93u)) - z;
+                        const float a = (dx - localX) + Unit(h);
+                        const float b = (dy - localY) + Unit(Hash(h ^ 0x68bc21ebu));
+                        const float c = (dz - localZ) + Unit(Hash(h ^ 0x02e5be93u));
                         const float d = a * a + b * b + c * c;
                         if (d < nearest)
                         {
@@ -567,22 +575,57 @@ namespace ProcStudio
             return std::clamp(sum * 0.95f, -1.0f, 1.0f);
         }
 
+        inline std::array<float, 3> PerlinDerivative(float x, float y, float z, uint32_t seed, int period)
+        {
+            const std::array<int, 3> cell = {
+                static_cast<int>(std::floor(x)), static_cast<int>(std::floor(y)), static_cast<int>(std::floor(z))};
+            const std::array<float, 3> local = {x - cell[0], y - cell[1], z - cell[2]};
+            std::array<float, 3> fade{};
+            std::array<float, 3> slope{};
+            for (int axis = 0; axis < 3; ++axis)
+            {
+                const float t = local[axis];
+                const float edge = t * (1.0f - t);
+                fade[axis] = Fade(t);
+                slope[axis] = 30.0f * edge * edge;
+            }
+
+            float value = 0.0f;
+            std::array<float, 3> derivative{};
+            for (int index = 0; index < 8; ++index)
+            {
+                const int dx = index & 1;
+                const int dy = (index >> 1) & 1;
+                const int dz = (index >> 2) & 1;
+                const uint32_t h = Hash3(Wrap(cell[0] + dx, period), Wrap(cell[1] + dy, period),
+                                         Wrap(cell[2] + dz, period), seed);
+                const float g = GradientDot(h, local[0] - dx, local[1] - dy, local[2] - dz);
+                const float wx = dx ? fade[0] : 1.0f - fade[0];
+                const float wy = dy ? fade[1] : 1.0f - fade[1];
+                const float wz = dz ? fade[2] : 1.0f - fade[2];
+                const float weight = wx * wy * wz;
+                value += g * weight;
+                // Product rule: differentiate the corner gradient and its interpolation weight.
+                derivative[0] += GradientDot(h, 1.0f, 0.0f, 0.0f) * weight + g * (dx ? 1.0f : -1.0f) * slope[0] * wy * wz;
+                derivative[1] += GradientDot(h, 0.0f, 1.0f, 0.0f) * weight + g * (dy ? 1.0f : -1.0f) * slope[1] * wx * wz;
+                derivative[2] += GradientDot(h, 0.0f, 0.0f, 1.0f) * weight + g * (dz ? 1.0f : -1.0f) * slope[2] * wx * wy;
+            }
+
+            if (std::abs(value * 0.95f) >= 1.0f)
+            {
+                return {};
+            }
+            return {derivative[0] * 0.95f, derivative[1] * 0.95f, derivative[2] * 0.95f};
+        }
+
         inline std::array<float, 3> CurlVector(float x, float y, float z, uint32_t seed, int period)
         {
-            // Curl of three independent scalar potentials; do not normalize the
-            // vector, since doing so would destroy its divergence-free property.
-            const float e = 0.002f;
+            // Curl of three independent scalar potentials.
             const uint32_t sy = seed ^ 0x68bc21ebu, sz = seed ^ 0x02e5be93u;
-            const float cx = (Perlin(x, y + e, z, sz, period) - Perlin(x, y - e, z, sz, period) -
-                              Perlin(x, y, z + e, sy, period) + Perlin(x, y, z - e, sy, period)) /
-                             (2 * e);
-            const float cy = (Perlin(x, y, z + e, seed, period) - Perlin(x, y, z - e, seed, period) -
-                              Perlin(x + e, y, z, sz, period) + Perlin(x - e, y, z, sz, period)) /
-                             (2 * e);
-            const float cz = (Perlin(x + e, y, z, sy, period) - Perlin(x - e, y, z, sy, period) -
-                              Perlin(x, y + e, z, seed, period) + Perlin(x, y - e, z, seed, period)) /
-                             (2 * e);
-            return {cx, cy, cz};
+            const auto gradientX = PerlinDerivative(x, y, z, seed, period);
+            const auto gradientY = PerlinDerivative(x, y, z, sy, period);
+            const auto gradientZ = PerlinDerivative(x, y, z, sz, period);
+            return {gradientZ[1] - gradientY[2], gradientX[2] - gradientZ[0], gradientY[0] - gradientX[1]};
         }
 
         inline float Spectral(float x, float y, float z, uint32_t seed, int period, bool harmonic)
@@ -631,6 +674,9 @@ namespace ProcStudio
             const float tau = 6.28318530718f;
             const int ix = static_cast<int>(std::floor(x)), iy = static_cast<int>(std::floor(y));
             const int iz = static_cast<int>(std::floor(z));
+            const float localX = x - ix;
+            const float localY = y - iy;
+            const float localZ = z - iz;
             float real = 0, imaginary = 0, spots = 0;
             const float stretch = std::clamp(anisotropy, 1.0f, 8.0f);
             const float frequency = std::clamp(kernelFrequency, 0.25f, 8.0f);
@@ -646,9 +692,9 @@ namespace ProcStudio
                         for (int impulse = 0; impulse < 2; ++impulse)
                         {
                             const uint32_t h = Hash(cellHash + static_cast<uint32_t>(impulse) * 0x9e3779b9u);
-                            const float a = x - (ix + dx + Unit(h));
-                            const float b = y - (iy + dy + Unit(Hash(h ^ 0x68bc21ebu)));
-                            const float c = z - (iz + dz + Unit(Hash(h ^ 0x02e5be93u)));
+                            const float a = (localX - dx) - Unit(h);
+                            const float b = (localY - dy) - Unit(Hash(h ^ 0x68bc21ebu));
+                            const float c = (localZ - dz) - Unit(Hash(h ^ 0x02e5be93u));
                             const float r2 = a * a + b * b + c * c;
                             if (r2 >= 1.0f)
                             {

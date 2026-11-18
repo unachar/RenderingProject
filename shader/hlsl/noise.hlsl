@@ -153,6 +153,7 @@ namespace TextureNoise
     float2 Worley(float3 p, uint seed, int period)
     {
         int3 cell = (int3) floor(p);
+        float3 local = p - cell;
         float2 distances = 1e9;
         [loop]
         for (int z = -1; z <= 1; ++z)
@@ -163,11 +164,13 @@ namespace TextureNoise
                 [loop]
                 for (int x = -1; x <= 1; ++x)
                 {
-                    int3 neighbor = cell + int3(x, y, z);
+                    int3 offset = int3(x, y, z);
+                    int3 neighbor = cell + offset;
                     uint h = Hash3(WrapCell(neighbor, period), seed);
-                    float3 featurePosition =
-                        neighbor + float3(Unit(h), Unit(Hash(h ^ NoiseHashConstants::FeatureSeedY)), Unit(Hash(h ^ NoiseHashConstants::FeatureSeedZ)));
-                    float distance = dot(featurePosition - p, featurePosition - p);
+                    float3 jitter = float3(Unit(h), Unit(Hash(h ^ NoiseHashConstants::FeatureSeedY)),
+                                           Unit(Hash(h ^ NoiseHashConstants::FeatureSeedZ)));
+                    float3 delta = (offset - local) + jitter;
+                    float distance = dot(delta, delta);
                     if (distance < distances.x)
                     {
                         distances.y = distances.x;
@@ -295,10 +298,13 @@ namespace TextureNoise
     {
         const int ix = int(floor(x)), iy = int(floor(y));
         const int iz = int(floor(z));
+        const float localX = x - ix;
+        const float localY = y - iy;
+        const float localZ = z - iz;
         uint nearestHash = HashXYZ(Wrap(ix, period), Wrap(iy, period), Wrap(iz, period), seed);
-        const float centerX = ix + Unit(nearestHash) - x;
-        const float centerY = iy + Unit(Hash(nearestHash ^ NoiseHashConstants::FeatureSeedY)) - y;
-        const float centerZ = iz + Unit(Hash(nearestHash ^ NoiseHashConstants::FeatureSeedZ)) - z;
+        const float centerX = Unit(nearestHash) - localX;
+        const float centerY = Unit(Hash(nearestHash ^ NoiseHashConstants::FeatureSeedY)) - localY;
+        const float centerZ = Unit(Hash(nearestHash ^ NoiseHashConstants::FeatureSeedZ)) - localZ;
         float nearest = centerX * centerX + centerY * centerY + centerZ * centerZ;
         int nearestOrder = 62; // Center of the original 5x5x5 traversal; preserve ties.
         // Keep the radius-two search, but reject cells whose entire box is farther
@@ -306,7 +312,7 @@ namespace TextureNoise
         [loop]
         for (int dz = -2; dz <= 2; ++dz)
         {
-            const float lowerZ = max(0.0f, max(iz + dz - z, z - (iz + dz + 1)));
+            const float lowerZ = max(0.0f, max(dz - localZ, localZ - (dz + 1)));
             const float distanceZ = lowerZ * lowerZ;
             // A small conservative margin keeps rounded distance bounds from rejecting ties.
             [branch]
@@ -319,7 +325,7 @@ namespace TextureNoise
             [loop]
             for (int dy = -2; dy <= 2; ++dy)
             {
-                const float lowerY = max(0.0f, max(iy + dy - y, y - (iy + dy + 1)));
+                const float lowerY = max(0.0f, max(dy - localY, localY - (dy + 1)));
                 const float distanceYZ = lowerY * lowerY + distanceZ;
                 [branch]
                 if (distanceYZ > nearest + 1e-6f)
@@ -331,7 +337,7 @@ namespace TextureNoise
                 [loop]
                 for (int dx = -2; dx <= 2; ++dx)
                 {
-                    const float lowerX = max(0.0f, max(ix + dx - x, x - (ix + dx + 1)));
+                    const float lowerX = max(0.0f, max(dx - localX, localX - (dx + 1)));
                     [branch]
                     if (lowerX * lowerX + distanceYZ > nearest + 1e-6f)
                     {
@@ -339,9 +345,9 @@ namespace TextureNoise
                     }
                     // The Y/Z hash is fixed for this row; reuse it for every X cell.
                     const uint h = Hash((uint) Wrap(ix + dx, period) * NoiseHashConstants::CoordinateMultiplierX ^ yzHash);
-                    const float a = ix + dx + Unit(h) - x;
-                    const float b = iy + dy + Unit(Hash(h ^ NoiseHashConstants::FeatureSeedY)) - y;
-                    const float c = iz + dz + Unit(Hash(h ^ NoiseHashConstants::FeatureSeedZ)) - z;
+                    const float a = (dx - localX) + Unit(h);
+                    const float b = (dy - localY) + Unit(Hash(h ^ NoiseHashConstants::FeatureSeedY));
+                    const float c = (dz - localZ) + Unit(Hash(h ^ NoiseHashConstants::FeatureSeedZ));
                     const float d = a * a + b * b + c * c;
                     const int order = (dz + 2) * 25 + (dy + 2) * 5 + dx + 2;
                     if (d < nearest || (d == nearest && order < nearestOrder))
@@ -384,22 +390,47 @@ namespace TextureNoise
         return clamp(sum * 0.95f, -1.0f, 1.0f);
     }
 
+    float3 PerlinDerivative(float3 p, uint seed, int period)
+    {
+        const int3 cell = int3(floor(p));
+        const float3 local = p - cell;
+        const float3 fade = float3(Fade(local.x), Fade(local.y), Fade(local.z));
+        const float3 edge = local * (1.0f - local);
+        const float3 slope = 30.0f * edge * edge;
+        float value = 0.0f;
+        float3 derivative = 0.0f;
+        [loop]
+        for (int index = 0; index < 8; ++index)
+        {
+            const int3 corner = int3(index & 1, (index >> 1) & 1, (index >> 2) & 1);
+            const uint h = Hash3(WrapCell(cell + corner, period), seed);
+            const float g = GradientDot(h, local - corner);
+            const float3 gradient = float3(GradientDot(h, float3(1, 0, 0)), GradientDot(h, float3(0, 1, 0)),
+                                           GradientDot(h, float3(0, 0, 1)));
+            const float3 weights = lerp(1.0f - fade, fade, float3(corner));
+            const float weight = weights.x * weights.y * weights.z;
+            value += g * weight;
+            // Product rule: differentiate the corner gradient and its interpolation weight.
+            derivative += gradient * weight +
+                          g * (2.0f * corner - 1.0f) * slope * weights.yzx * weights.zxy;
+        }
+
+        if (abs(value * 0.95f) >= 1.0f)
+        {
+            return 0.0f;
+        }
+        return derivative * 0.95f;
+    }
+
     float3 CurlVector(float x, float y, float z, uint seed, int period)
     {
-        // Curl of three independent scalar potentials; do not normalize the
-        // vector, since doing so would destroy its divergence-free property.
-        const float e = 0.002f;
+        // Curl of three independent scalar potentials.
         const uint sy = seed ^ NoiseHashConstants::FeatureSeedY, sz = seed ^ NoiseHashConstants::FeatureSeedZ;
-        const float cx = (Perlin(x, y + e, z, sz, period) - Perlin(x, y - e, z, sz, period) -
-                          Perlin(x, y, z + e, sy, period) + Perlin(x, y, z - e, sy, period)) /
-                         (2 * e);
-        const float cy = (Perlin(x, y, z + e, seed, period) - Perlin(x, y, z - e, seed, period) -
-                          Perlin(x + e, y, z, sz, period) + Perlin(x - e, y, z, sz, period)) /
-                         (2 * e);
-        const float cz = (Perlin(x + e, y, z, sy, period) - Perlin(x - e, y, z, sy, period) -
-                          Perlin(x, y + e, z, seed, period) + Perlin(x, y - e, z, seed, period)) /
-                         (2 * e);
-        return float3(cx, cy, cz);
+        const float3 p = float3(x, y, z);
+        const float3 gradientX = PerlinDerivative(p, seed, period);
+        const float3 gradientY = PerlinDerivative(p, sy, period);
+        const float3 gradientZ = PerlinDerivative(p, sz, period);
+        return float3(gradientZ.y - gradientY.z, gradientX.z - gradientZ.x, gradientY.x - gradientX.y);
     }
 
     float Spectral(float x, float y, float z, uint seed, int period, bool harmonic)
@@ -449,6 +480,9 @@ namespace TextureNoise
         const float tau = 6.28318530718f;
         const int ix = int(floor(x)), iy = int(floor(y));
         const int iz = int(floor(z));
+        const float localX = x - ix;
+        const float localY = y - iy;
+        const float localZ = z - iz;
         float real = 0, imaginary = 0, spots = 0;
         const float stretch = clamp(anisotropy, 1.0f, 8.0f);
         const float frequency = clamp(kernelFrequency, 0.25f, 8.0f);
@@ -468,9 +502,9 @@ namespace TextureNoise
                     for (int impulse = 0; impulse < 2; ++impulse)
                     {
                         const uint h = Hash(cellHash + uint(impulse) * NoiseHashConstants::SequenceMultiplier);
-                        const float a = x - (ix + dx + Unit(h));
-                        const float b = y - (iy + dy + Unit(Hash(h ^ NoiseHashConstants::FeatureSeedY)));
-                        const float c = z - (iz + dz + Unit(Hash(h ^ NoiseHashConstants::FeatureSeedZ)));
+                        const float a = (localX - dx) - Unit(h);
+                        const float b = (localY - dy) - Unit(Hash(h ^ NoiseHashConstants::FeatureSeedY));
+                        const float c = (localZ - dz) - Unit(Hash(h ^ NoiseHashConstants::FeatureSeedZ));
                         const float r2 = a * a + b * b + c * c;
                         if (r2 >= 1.0f)
                         {
@@ -820,6 +854,7 @@ float PeriodicWorley(float3 uv, int period, uint seed)
 {
     float3 p = uv * period;
     int3 cell = int3(floor(p));
+    float3 local = p - cell;
     float nearest = 3;
     [loop]
     for (int z = -1; z <= 1; ++z)
@@ -830,9 +865,9 @@ float PeriodicWorley(float3 uv, int period, uint seed)
             [loop]
             for (int x = -1; x <= 1; ++x)
             {
-                int3 neighbor = cell + int3(x, y, z);
-                float3 offset = neighbor + HashVector(LatticeHash(neighbor, period, seed)) - p;
-                nearest = min(nearest, dot(offset, offset));
+                int3 offset = int3(x, y, z);
+                float3 delta = (offset - local) + HashVector(LatticeHash(cell + offset, period, seed));
+                nearest = min(nearest, dot(delta, delta));
             }
         }
     }
