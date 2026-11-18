@@ -29,6 +29,11 @@ struct PlaneChunkComponent
     bool FarTiles = false;
     int VertexBudgetMultiplier = 2;
     float PixelNormalStrength = 1.0f;
+    bool Solid = false;
+    int SolidResolution = 48;
+    float SolidSize = 10.0f;
+    float SolidHeight = 2.5f;
+    float SolidDepth = 0.5f;
 };
 
 struct ProceduralMotionComponent

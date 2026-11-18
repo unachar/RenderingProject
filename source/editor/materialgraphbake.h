@@ -17,6 +17,8 @@
 #include <unordered_map>
 #include <vector>
 
+namespace ProcStudio { struct Mesh; }
+
 namespace MaterialGraphBake
 {
     constexpr size_t kSlotCount = static_cast<size_t>(MaterialTextureSlot::Count);
@@ -97,7 +99,7 @@ namespace MaterialGraphBake
         std::filesystem::path File;
         double Seconds = 0.0;
     };
-    NodeResult RunNode(const NodeRequest& request);
+    NodeResult RunNode(const NodeRequest& request, ProcStudio::Mesh* solidMesh = nullptr);
 
     // 時間（Time）に依存するスロット（bit = MaterialTextureSlot）
     uint32_t TimeDependentSlots(const MaterialGraph& graph, MaterialGraphPreview::AlphaSource alpha);

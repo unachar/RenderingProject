@@ -11,6 +11,9 @@
 #include "graphicslog.h"
 #include "materialgraphevaluator.h"
 #include "materialmanager.h"
+#include "materialgraphbake.h"
+#include "materialgrapheditor.h"
+#include "proceduralstudio.h"
 #include <chrono>
 #include <fstream>
 #include <cmath>
@@ -83,6 +86,29 @@ namespace
     map<EntityID, TerrainStream> g_TerrainStreams;
     vector<RetiredBuffer> g_RetiredTerrainBuffers;
     future<ChunkBuild> g_TerrainBuild;
+    struct SolidShape
+    {
+        AssetHandle Material;
+        uint64_t Revision;
+        int Resolution;
+        float Size, Height, Depth;
+        bool operator==(const SolidShape&) const = default;
+    };
+
+    struct SolidBuild
+    {
+        map<ChunkCoordinate, vector<Vertex>> Tiles;
+        string Error;
+    };
+
+    struct SolidStream
+    {
+        optional<SolidShape> Requested;
+        future<SolidBuild> Job;
+        TerrainStream Mounted;
+        string Status;
+    };
+    map<EntityID, SolidStream> g_Solids;
     EntityID g_LastTerrainServed = g_kINVALID_ENTITY;
     size_t g_ChunksLoaded = 0;
     size_t g_ChunksUnloaded = 0;
@@ -369,12 +395,148 @@ namespace
             WriteGraphicsLog("Terrain stream %u: first chunk (%d, %d), %zu vertices, source=%s\n",
                              built.Owner, built.Coordinate.first, built.Coordinate.second,
                              plane ? static_cast<size_t>(sourceMesh.VertexCount) : built.Vertices.size(),
-                             built.Far ? "far plane" : plane ? "shared plane" :
+                             built.Far ? "far plane" : plane ? "shared plane" : size == 0 ? "solid graph" :
                                  built.HeightGraph ? "material graph" : "terrain noise");
         }
         chunks.emplace(built.Coordinate, TerrainChunk{entity.GetID(), serial});
         ++g_ChunksLoaded;
         g_FarChunksLoaded += built.Far;
+    }
+
+    SolidBuild BuildSolid(const MaterialGraphBake::NodeRequest& request)
+    {
+        ProcStudio::Mesh mesh;
+        const auto result = MaterialGraphBake::RunNode(request, &mesh);
+        SolidBuild build;
+        if (!result.Success)
+        {
+            build.Error = result.Error;
+            return build;
+        }
+        // Partition complete triangles after extracting the surface so adjoining chunks share normals
+        // and a cave crossing a chunk boundary never gains an internal wall.
+        const int divisions = (request.Resolution + 31) / 32;
+        const auto tile = [&](float sum) {
+            return clamp(static_cast<int>((sum / (3 * request.TerrainSize) + 0.5f) * divisions), 0, divisions - 1);
+        };
+        for (size_t i = 0; i < mesh.Indices.size(); i += 3)
+        {
+            Vertex triangle[3]{};
+            float x = 0, z = 0;
+            for (int j = 0; j < 3; ++j)
+            {
+                const auto index = mesh.Indices[i + j];
+                const auto p = mesh.Positions[index];
+                const auto n = mesh.Normals[index];
+                const auto uv = mesh.UVs[index];
+                triangle[j].Pos = {p.X, p.Y, p.Z};
+                triangle[j].Normal = {n.X, n.Y, n.Z};
+                triangle[j].Tex = {uv.X, uv.Y};
+                triangle[j].Color = {1, 1, 1, 1};
+                x += p.X;
+                z += p.Z;
+            }
+            auto& vertices = build.Tiles[{tile(x), tile(z)}];
+            vertices.insert(vertices.end(), begin(triangle), end(triangle));
+        }
+        return build;
+    }
+
+    void ClearSolid(TerrainStream& stream)
+    {
+        for (const auto& [coordinate, chunk] : stream.Chunks)
+        {
+            UnloadChunk(chunk);
+        }
+        stream.Chunks.clear();
+    }
+
+    void UpdateSolids()
+    {
+        for (auto it = g_Solids.begin(); it != g_Solids.end();)
+        {
+            const auto owner = it->first;
+            if (Registry::IsAlive(owner) && ComponentManager::HasComponent<PlaneChunkComponent>(owner))
+            {
+                const auto& c = ComponentManager::GetComponentUnchecked<PlaneChunkComponent>(owner);
+                if (c.Solid && c.Enabled && !EditorVisibility::IsHidden(owner))
+                {
+                    ++it;
+                    continue;
+                }
+            }
+            auto& state = it->second;
+            ClearSolid(state.Mounted);
+            state.Requested.reset();
+            if (state.Job.valid() && state.Job.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
+                ++it;
+            else
+                it = g_Solids.erase(it);
+        }
+        for (const auto owner : World::GetView<PlaneChunkComponent, MeshComponent, TransformComponent, MaterialComponent>())
+        {
+            const auto& c = ComponentManager::GetComponentUnchecked<PlaneChunkComponent>(owner);
+            if (!c.Enabled || !c.Solid || EditorVisibility::IsHidden(owner))
+                continue;
+            auto& state = g_Solids[owner];
+            const auto material = MaterialManager::SlotHandle(ComponentManager::GetComponentUnchecked<MaterialComponent>(owner), 0);
+            const SolidShape wanted{material, material ? MaterialGraphEditor::SolidGraphRevision(material) : 0,
+                clamp(c.SolidResolution, 16, 128), clamp(c.SolidSize, 0.01f, 10000.0f),
+                clamp(c.SolidHeight, 0.0f, 10000.0f), clamp(c.SolidDepth, 0.01f, 10000.0f)};
+            if (state.Job.valid())
+            {
+                if (state.Job.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
+                    continue;
+                try
+                {
+                    auto result = state.Job.get();
+                    if (state.Requested == wanted && result.Error.empty())
+                    {
+                        TerrainStream replacement;
+                        for (auto& [coordinate, vertices] : result.Tiles)
+                        {
+                            MountChunk(ChunkBuild{owner, 0, coordinate, std::move(vertices)}, replacement, 0);
+                            if (!replacement.Chunks.contains(coordinate))
+                            {
+                                result.Error = "チャンクを GPU に転送できませんでした";
+                                break;
+                            }
+                        }
+                        if (result.Error.empty())
+                        {
+                            state.Mounted.Chunks.swap(replacement.Chunks);
+                            WriteGraphicsLog("Solid terrain %u: mounted %zu chunks, resolution=%d\n",
+                                             owner, state.Mounted.Chunks.size(), wanted.Resolution);
+                        }
+                        ClearSolid(replacement);
+                    }
+                    state.Status = result.Error;
+                }
+                catch (const std::exception& e)
+                {
+                    state.Status = e.what();
+                }
+            }
+            if (state.Requested == wanted)
+                continue;
+            state.Requested = wanted;
+            if (!material)
+            {
+                ClearSolid(state.Mounted);
+                state.Status = "マテリアルを割り当ててください";
+                continue;
+            }
+            MaterialGraphBake::NodeRequest request;
+            request.Resolution = wanted.Resolution;
+            request.TerrainSize = wanted.Size;
+            request.TerrainHeight = wanted.Height;
+            request.TerrainBaseDepth = wanted.Depth;
+            if (MaterialGraphEditor::PrepareSolid(material, request, state.Status))
+            {
+                state.Status = "ソリッドを更新中…";
+                state.Job = std::async(std::launch::async, BuildSolid, std::move(request));
+            }
+        }
     }
 
     bool UpdatePlaneRing(EntityID owner, TerrainStream& stream, const StreamTarget& target, size_t resident)
@@ -542,7 +704,7 @@ const PlaneChunkComponent* ProceduralScene::GetActivePlaneChunks(EntityID entity
         return nullptr;
     }
     const auto& chunks = ComponentManager::GetComponentUnchecked<PlaneChunkComponent>(entity);
-    return chunks.Enabled ? &chunks : nullptr;
+    return chunks.Enabled && !chunks.Solid ? &chunks : nullptr;
 }
 
 bool ProceduralScene::HasResidentPlaneChunks()
@@ -607,10 +769,34 @@ EntityID ProceduralScene::GenerateTerrain(const Procedural::TerrainSettings& set
     return entity.GetID();
 }
 
+EntityID ProceduralScene::CreateSolid(AssetHandle material, const PlaneChunkComponent& settings)
+{
+    auto entity = World::CreateEntity();
+    if (!entity.IsValid())
+        return g_kINVALID_ENTITY;
+    entity.Add<NameComponent>().Add<TransformComponent>().Add<MeshComponent>().Add<MaterialComponent>().Add<PlaneChunkComponent>();
+    entity.SetName("Solid Terrain " + to_string(entity.GetID()));
+    XMStoreFloat4x4(&entity.Get<TransformComponent>().WorldMatrix, XMMatrixIdentity());
+    entity.Get<PlaneChunkComponent>() = settings;
+    if (!MaterialManager::Assign(entity.GetID(), 0, material))
+    {
+        World::DestroyEntity(entity);
+        return g_kINVALID_ENTITY;
+    }
+    return entity.GetID();
+}
+
+std::string ProceduralScene::SolidStatus(EntityID entity)
+{
+    const auto it = g_Solids.find(entity);
+    return it == g_Solids.end() ? std::string{} : it->second.Status;
+}
+
 void ProceduralScene::UpdateTerrainChunks()
 {
     const UINT64 completed = GraphicsDevice::GetCompletedFence();
     std::erase_if(g_RetiredTerrainBuffers, [completed](const auto& buffer) { return buffer.Fence <= completed; });
+    UpdateSolids();
 
     ChunkBuild ready;
     if (g_TerrainBuild.valid() && g_TerrainBuild.wait_for(std::chrono::seconds(0)) == std::future_status::ready)
@@ -637,7 +823,7 @@ void ProceduralScene::UpdateTerrainChunks()
         const auto& mesh = ComponentManager::GetComponentUnchecked<MeshComponent>(owner);
         ChunkCoordinate center;
         XMFLOAT2 cameraTile;
-        if (hasCamera && chunks.Enabled && !EditorVisibility::IsHidden(owner) && mesh.VertexBuffer &&
+        if (hasCamera && chunks.Enabled && !chunks.Solid && !EditorVisibility::IsHidden(owner) && mesh.VertexBuffer &&
             mesh.PrimitiveType == static_cast<int>(ObjectType::PLANE) && mesh.HasLocalBounds &&
             ChunkCenter(owner, cameraPosition, mesh.LocalBoundsExtents.x * 2, mesh.LocalBoundsExtents.z * 2,
                         true, center, &cameraTile))
@@ -892,6 +1078,9 @@ void ProceduralScene::ShutdownTerrainChunks()
 {
     // Scene destruction and engine shutdown already wait for GPU idle.
     g_TerrainBuild = {};
+    for (auto& [owner, solid] : g_Solids)
+        ClearSolid(solid.Mounted);
+    g_Solids.clear();
     if (g_ChunksLoaded > 0)
     {
         WriteGraphicsLog("Terrain streaming: loaded=%zu, unloaded=%zu, peak resident=%zu\n", g_ChunksLoaded,

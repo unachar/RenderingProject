@@ -6,6 +6,7 @@
 #include "modelmeshtable.h"
 #include "materialopticsui.h"
 #include "proceduralio.h"
+#include "proceduralscene.h"
 #include "effects/niagarascene.h"
 #include "animationpreviewwindow.h"
 #include "imguimanager.h"
@@ -702,24 +703,37 @@ void ImGuiManager::DrawInspectorWindow()
     const bool plane = mesh && mesh->PrimitiveType == static_cast<int>(ObjectType::PLANE);
     const auto chunkType = ComponentTypeTraits<PlaneChunkComponent>::value();
     if (ComponentManager::HasComponent<PlaneChunkComponent>(entity) &&
-        DrawRemovableComponentHeader(entity, chunkType, "Plane Chunks"))
+        DrawRemovableComponentHeader(entity, chunkType, "Terrain Chunks"))
     {
         const auto before = CaptureEntity(entity);
         auto& chunks = ComponentManager::GetComponentUnchecked<PlaneChunkComponent>(entity);
         bool changed = ImGui::Checkbox("有効##PlaneChunks", &chunks.Enabled);
-        changed |= ImGui::SliderInt("XZ 表示半径", &chunks.Radius, 1, 3);
-        ImGui::SetItemTooltip("元の Plane の幅と奥行きでカメラ周囲に並べます。各チャンクで UV を繰り返します。");
-        changed |= ImGui::Checkbox("自動 LOD##PlaneChunks", &chunks.AutoLod);
-        ImGui::SetItemTooltip("カメラから遠いチャンクのディスプレイスメントを最大3段階で粗くします。");
-        changed |= ImGui::DragFloat("描画距離##PlaneChunks", &chunks.CullDistance, 10.0f, 0.0f, 1000000.0f, "%.0f");
-        ImGui::SetItemTooltip("ワールド単位。0 でレンダラーの最大描画距離を使用します。");
-        changed |= ImGui::Checkbox("遠景タイル (2×2)##PlaneChunks", &chunks.FarTiles);
-        ImGui::SetItemTooltip("変位付き Plane の外周を、4チャンク分を覆う低密度タイルで描画します。");
-        changed |= ImGui::SliderInt("頂点予算##PlaneChunks", &chunks.VertexBudgetMultiplier, 1,
-                                   PlaneChunkComponent::MaxVertexBudgetMultiplier, "%d×");
-        ImGui::SetItemTooltip("静的な高さ変位の頂点予算。分割数は高さマップの解像度と自動 LOD にも依存します。");
-        changed |= ImGui::SliderFloat("ピクセル法線##PlaneChunks", &chunks.PixelNormalStrength, 0.0f, 1.0f, "%.2f");
-        ImGui::SetItemTooltip("0 は頂点法線、1 は高さマップの勾配からピクセルごとに計算した法線です。");
+        if (chunks.Solid)
+        {
+            changed |= ImGui::SliderInt("ソリッド解像度", &chunks.SolidResolution, 16, 128);
+            changed |= ImGui::DragFloat("幅・奥行き", &chunks.SolidSize, 0.1f, 0.01f, 10000.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+            changed |= ImGui::DragFloat("起伏の高さ", &chunks.SolidHeight, 0.1f, 0.0f, 10000.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+            changed |= ImGui::DragFloat("底面の深さ", &chunks.SolidDepth, 0.1f, 0.01f, 10000.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+            const auto status = ProceduralScene::SolidStatus(entity);
+            if (!status.empty())
+                ImGui::TextWrapped("%s", status.c_str());
+        }
+        else
+        {
+            changed |= ImGui::SliderInt("XZ 表示半径", &chunks.Radius, 1, 3);
+            ImGui::SetItemTooltip("元の Plane の幅と奥行きでカメラ周囲に並べます。各チャンクで UV を繰り返します。");
+            changed |= ImGui::Checkbox("自動 LOD##PlaneChunks", &chunks.AutoLod);
+            ImGui::SetItemTooltip("カメラから遠いチャンクのディスプレイスメントを最大3段階で粗くします。");
+            changed |= ImGui::DragFloat("描画距離##PlaneChunks", &chunks.CullDistance, 10.0f, 0.0f, 1000000.0f, "%.0f");
+            ImGui::SetItemTooltip("ワールド単位。0 でレンダラーの最大描画距離を使用します。");
+            changed |= ImGui::Checkbox("遠景タイル (2×2)##PlaneChunks", &chunks.FarTiles);
+            ImGui::SetItemTooltip("変位付き Plane の外周を、4チャンク分を覆う低密度タイルで描画します。");
+            changed |= ImGui::SliderInt("頂点予算##PlaneChunks", &chunks.VertexBudgetMultiplier, 1,
+                                       PlaneChunkComponent::MaxVertexBudgetMultiplier, "%d×");
+            ImGui::SetItemTooltip("静的な高さ変位の頂点予算。分割数は高さマップの解像度と自動 LOD にも依存します。");
+            changed |= ImGui::SliderFloat("ピクセル法線##PlaneChunks", &chunks.PixelNormalStrength, 0.0f, 1.0f, "%.2f");
+            ImGui::SetItemTooltip("0 は頂点法線、1 は高さマップの勾配からピクセルごとに計算した法線です。");
+        }
         if (changed)
         {
             BeginUndoCapture(entity, before);
@@ -734,6 +748,19 @@ void ImGuiManager::DrawInspectorWindow()
     };
     const bool model = ComponentManager::HasComponent<StaticModelComponent>(entity) ||
                        ComponentManager::HasComponent<AnimationModelComponent>(entity);
+    const bool solidHost = !model && (!mesh || (!mesh->VertexBuffer && !mesh->PrimitiveType)) &&
+                           ComponentManager::HasComponent<TransformComponent>(entity) &&
+                           !ComponentManager::HasComponent<ProceduralTerrainComponent>(entity);
+    filesystem::path sourceMaterial;
+    if ((!mesh || (!mesh->VertexBuffer && !mesh->PrimitiveType)) &&
+        ComponentManager::HasComponent<StaticModelComponent>(entity))
+    {
+        const filesystem::path path = filesystem::u8path(ComponentManager::GetComponentUnchecked<StaticModelComponent>(entity).ModelPath);
+        const auto stem = path.stem().wstring();
+        const auto suffix = stem.rfind(L"_SolidTerrain");
+        if (path.extension() == L".obj" && suffix != wstring::npos)
+            sourceMaterial = path.parent_path() / (stem.substr(0, suffix) + L".material");
+    }
     const AddComponentEntry options[] = {
         {"AABB / Bounds", ComponentType::AABB},
         {"Camera / カメラ", ComponentType::CAMERA},
@@ -742,7 +769,9 @@ void ImGuiManager::DrawInspectorWindow()
         {"Material / マテリアル", ComponentType::MATERIAL},
         {"Niagara / パーティクル", ComponentType::NIAGARA},
         {"Physics / 物理", ComponentType::PHYSICS},
-        {"Plane Chunks / 地形チャンク", chunkType, plane},
+        {!sourceMaterial.empty() ? "Solid Chunks / OBJ をライブソリッドに変換" :
+            solidHost ? "Solid Chunks / ソリッドチャンク" : "Plane Chunks / 地形チャンク",
+            chunkType, plane || solidHost || !sourceMaterial.empty()},
         {"Post Process / ポストプロセス", ComponentType::POST_PROCESS,
          ComponentManager::HasComponent<CameraComponent>(entity)},
         {"Procedural Motion / プロシージャルモーション", ComponentType::PROCEDURAL_MOTION},
@@ -782,6 +811,24 @@ void ImGuiManager::DrawInspectorWindow()
             {
                 PushUndoSnapshot(CaptureEntity(entity));
                 ComponentManager::AddComponent(entity, option.Type);
+                if (option.Type == chunkType && (solidHost || !sourceMaterial.empty()))
+                {
+                    auto& solid = ComponentManager::GetComponentUnchecked<PlaneChunkComponent>(entity);
+                    solid.Solid = true;
+                    if (!sourceMaterial.empty())
+                    {
+                        XMFLOAT3 center{}, extents{};
+                        if (GetLocalAabb(entity, center, extents))
+                        {
+                            solid.SolidSize = (std::max)(0.01f, extents.x * 2);
+                            solid.SolidDepth = (std::max)(0.01f, extents.y - center.y);
+                            solid.SolidHeight = (std::max)(0.0f, center.y + extents.y);
+                        }
+                        ComponentManager::RemoveComponent(entity, ComponentTypeTraits<StaticModelComponent>::value());
+                    }
+                    if (!mesh)
+                        ComponentManager::AddComponent(entity, ComponentType::MESH);
+                }
                 if (option.Type == ComponentType::AABB)
                 {
                     auto& bounds = ComponentManager::GetComponentUnchecked<AABBComponent>(entity);
@@ -802,6 +849,22 @@ void ImGuiManager::DrawInspectorWindow()
                     auto& material = ComponentManager::GetComponentUnchecked<MaterialComponent>(entity);
                     material.TextureID = TextureManager::GetDefaultTextureIndex();
                     material.UseTexture = false;
+                }
+                if (option.Type == chunkType && !sourceMaterial.empty())
+                {
+                    const auto& material = ComponentManager::GetComponentUnchecked<MaterialComponent>(entity);
+                    if (!MaterialManager::SlotHandle(material, 0))
+                    {
+                        std::error_code ec;
+                        if (filesystem::is_regular_file(sourceMaterial, ec))
+                        {
+                            string error;
+                            const auto handle = MaterialManager::Registry().Register(sourceMaterial, AssetType::Material, error);
+                            if (handle)
+                                MaterialManager::Assign(entity, 0, handle);
+                        }
+                    }
+                    GpuSceneChanges::Notify(entity);
                 }
                 ImGui::CloseCurrentPopup();
                 ImGui::EndDisabled();

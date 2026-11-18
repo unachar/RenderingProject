@@ -6,6 +6,8 @@
 class ProceduralScene
 {
   public:
+    static EntityID CreateSolid(AssetHandle material, const PlaneChunkComponent& settings);
+    static std::string SolidStatus(EntityID entity);
     static EntityID GenerateTerrain(const Procedural::TerrainSettings& settings, EntityID target = g_kINVALID_ENTITY);
     static void UpdateTerrainChunks();
     static void ShutdownTerrainChunks();

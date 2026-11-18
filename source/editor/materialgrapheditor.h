@@ -1,10 +1,13 @@
 #pragma once
 #include "materialasset.h"
 
+namespace MaterialGraphBake { struct NodeRequest; }
 class MaterialGraphEditor
 {
   public:
     static void BeginFrame();
+    static uint64_t SolidGraphRevision(AssetHandle material);
+    static bool PrepareSolid(AssetHandle material, MaterialGraphBake::NodeRequest& request, std::string& error);
     static void Draw(AssetHandle material);
     // UE 風の左パネル：ライブプレビュー（グラフ）/ エンジン描画プレビュー、選択ノードのプレビュー
     static void DrawPreviewPanel(AssetHandle material);

@@ -613,8 +613,15 @@ namespace MaterialGraphBake
         return mask;
     }
 
-    static bool SaveSolidMesh(const NodeRequest& request, ProcStudio::Mesh& mesh, std::string& error)
+    static bool SaveSolidMesh(const NodeRequest& request, ProcStudio::Mesh& mesh, std::string& error,
+                              ProcStudio::Mesh* destination)
     {
+        if (destination)
+        {
+            mesh.ComputeNormals();
+            *destination = std::move(mesh);
+            return true;
+        }
         if (mesh.Indices.empty())
         {
             error = "書き出せる地形がありません。洞窟の範囲と地形の厚みを確認してください。";
@@ -633,7 +640,8 @@ namespace MaterialGraphBake
     }
 
     static bool WriteCaveTerrain(const NodeRequest& request, const ProcStudio::Image& image,
-                                 const MaterialGraphNode& output, Evaluator& evaluator, std::string& error)
+                                 const MaterialGraphNode& output, Evaluator& evaluator, std::string& error,
+                                 ProcStudio::Mesh* destination)
     {
         using namespace DirectX;
         using ProcStudio::Float3;
@@ -804,10 +812,11 @@ namespace MaterialGraphBake
                 }
             }
         }
-        return SaveSolidMesh(request, mesh, error);
+        return SaveSolidMesh(request, mesh, error, destination);
     }
 
-    static bool WriteSolidTerrain(const NodeRequest& request, const ProcStudio::Image& image, std::string& error)
+    static bool WriteSolidTerrain(const NodeRequest& request, const ProcStudio::Image& image, std::string& error,
+                                  ProcStudio::Mesh* destination)
     {
         ProcStudio::Mesh mesh;
         const uint32_t side = static_cast<uint32_t>(image.Width);
@@ -871,10 +880,10 @@ namespace MaterialGraphBake
             const uint32_t d = bottom + next;
             mesh.Indices.insert(mesh.Indices.end(), {a, b, c, b, d, c, center, c, d});
         }
-        return SaveSolidMesh(request, mesh, error);
+        return SaveSolidMesh(request, mesh, error, destination);
     }
 
-    NodeResult RunNode(const NodeRequest& request)
+    NodeResult RunNode(const NodeRequest& request, ProcStudio::Mesh* solidMesh)
     {
         const auto start = std::chrono::steady_clock::now();
         NodeResult result;
@@ -1025,7 +1034,10 @@ namespace MaterialGraphBake
             MakeSeamless(image);
         }
         std::error_code filesystemError;
-        std::filesystem::create_directories(request.File.parent_path(), filesystemError);
+        if (!solidMesh)
+        {
+            std::filesystem::create_directories(request.File.parent_path(), filesystemError);
+        }
         if (request.SolidTerrain)
         {
             if (filesystemError)
@@ -1036,11 +1048,11 @@ namespace MaterialGraphBake
             if (caveOutput)
             {
                 Evaluator evaluator(request.Graph, topology, sampler);
-                result.Success = WriteCaveTerrain(request, image, *caveOutput, evaluator, result.Error);
+                result.Success = WriteCaveTerrain(request, image, *caveOutput, evaluator, result.Error, solidMesh);
             }
             else
             {
-                result.Success = WriteSolidTerrain(request, image, result.Error);
+                result.Success = WriteSolidTerrain(request, image, result.Error, solidMesh);
             }
             result.File = request.File;
             result.Seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();

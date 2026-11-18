@@ -1090,6 +1090,11 @@ namespace SceneFile
         a("farTiles", c.FarTiles);
         a("vertexBudgetMultiplier", c.VertexBudgetMultiplier);
         a("pixelNormalStrength", c.PixelNormalStrength);
+        a("solid", c.Solid);
+        a("solidResolution", c.SolidResolution);
+        a("solidSize", c.SolidSize);
+        a("solidHeight", c.SolidHeight);
+        a("solidDepth", c.SolidDepth);
     }
 
     inline void Visit(Archive& a, ProceduralMotionComponent& c)

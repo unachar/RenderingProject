@@ -16,6 +16,7 @@
 #include "materialgraphtextures.h"
 #include "materialpreview.h"
 #include "materialgraphbake.h"
+#include "proceduralscene.h"
 #include "materialgraphmath.h"
 #include "assetthumbnailmanager.h"
 #include "texturemanager.h"
@@ -854,7 +855,7 @@ namespace
             }
             else
             {
-                ImGui::TextDisabled("Displacement Mapping の高さから側面・底面付きの OBJ を作成します");
+                ImGui::TextDisabled("Displacement Mapping の高さから側面・底面付きのソリッドを作成します");
             }
             int resolution = std::min(document.SolidTerrainResolution, hasCave ? 128 : 512);
             if (ImGui::SliderInt("メッシュ解像度", &resolution, 16, hasCave ? 128 : 512))
@@ -867,6 +868,18 @@ namespace
                              ImGuiSliderFlags_AlwaysClamp);
             ImGui::DragFloat("底面の深さ", &document.SolidTerrainBaseDepth, 0.01f, 0.01f, 10000.0f, "%.2f",
                              ImGuiSliderFlags_AlwaysClamp);
+            if (ImGui::Button("ライブソリッドをシーンに追加"))
+            {
+                PlaneChunkComponent chunks;
+                chunks.Solid = true;
+                chunks.SolidSize = document.SolidTerrainSize;
+                chunks.SolidHeight = document.SolidTerrainHeight;
+                chunks.SolidDepth = document.SolidTerrainBaseDepth;
+                chunks.SolidResolution = std::clamp(resolution, 16, 128);
+                document.SolidTerrainStatus = ProceduralScene::CreateSolid(material, chunks) != g_kINVALID_ENTITY
+                    ? "ライブソリッドをシーンに追加しました" : "ライブソリッドを追加できませんでした";
+            }
+            ImGui::SetItemTooltip("配置したソリッドはグラフ編集に追従します。ライブ解像度は最大128です。");
             ImGui::BeginDisabled(document.SolidTerrainJob.valid() || document.SolidTerrainRequested);
             if (ImGui::Button("ソリッド地形を書き出す"))
             {
@@ -4237,6 +4250,52 @@ namespace
                                             : "OBJ を書き出しました。アセット登録失敗: " + error;
     }
 
+    bool PrepareHeightNode(const MaterialGraph& graph, bool solidTerrain, MaterialGraphBake::NodeRequest& request,
+                           std::string& status)
+    {
+        const auto* link = TerrainOutputLink(graph, MaterialOutputPin::Displacement);
+        const bool hasCave = solidTerrain && TerrainOutputLink(graph, MaterialOutputPin::CaveVoid);
+        if (!link && !hasCave)
+        {
+            status = "Material Output の Displacement Mapping に高さを接続してください";
+            return false;
+        }
+        // グラフのコピーに一時的な Convert To Texture を足し、Displacement の式をその Value へ繋いで焼く
+        // （CPU / GPU の評価・保存は Convert To Texture の「Value から作成」と同じ処理）
+        request.Graph = graph;
+        uint64_t sourcePin = link ? link->SourcePin : 0;
+        const auto* source = graph.FindPinNode(sourcePin);
+        if (solidTerrain && source && source->Kind == Kind::DisplacementMapping)
+        {
+            if (!source->Texture)
+            {
+                status = "Displacement Mapping に高さマップを設定してください";
+                return false;
+            }
+            const uint64_t sampleId = request.Graph.AddNode(Kind::TextureSample, 0.0f, 0.0f);
+            auto* sample = request.Graph.FindNode(sampleId);
+            sample->Texture = source->Texture;
+            sample->Value[0] = static_cast<float>(MaterialSamplerType::Linear);
+            sourcePin = sample->OutputPin;
+        }
+        const uint64_t bakeNode = request.Graph.AddNode(Kind::ConvertToTexture, 0.0f, 0.0f);
+        auto* node = request.Graph.FindNode(bakeNode);
+        std::string error;
+        if (!node || node->InputPins.empty() ||
+            (sourcePin && !request.Graph.Connect(sourcePin, node->InputPins[0], error)))
+        {
+            status = error.empty() ? "高さ式を接続できません" : error;
+            return false;
+        }
+        if (!sourcePin)
+        {
+            node->PinValues = {1.0f}; // Cave-only graphs carve a block with a flat top.
+        }
+        node->Texture = 0;
+        request.Node = bakeNode;
+        return true;
+    }
+
     void ScheduleDisplacementBake(AssetHandle material, GraphDocument& document, uint64_t contentSignature,
                                   bool solidTerrain = false)
     {
@@ -4273,51 +4332,16 @@ namespace
             }
             return;
         }
-        const auto* link = TerrainOutputLink(document.Graph, MaterialOutputPin::Displacement);
-        const bool hasCave = solidTerrain && TerrainOutputLink(document.Graph, MaterialOutputPin::CaveVoid);
-        if (!link && !hasCave)
-        {
-            status = "Material Output の Displacement Mapping に高さを接続してください";
-            return;
-        }
-        // グラフのコピーに一時的な Convert To Texture を足し、Displacement の式をその Value へ繋いで焼く
-        // （CPU / GPU の評価・保存は Convert To Texture の「Value から作成」と同じ処理）
         MaterialGraphBake::NodeRequest request;
-        request.Graph = document.Graph;
-        uint64_t sourcePin = link ? link->SourcePin : 0;
-        const auto* source = document.Graph.FindPinNode(sourcePin);
-        if (solidTerrain && source && source->Kind == Kind::DisplacementMapping)
+        if (!PrepareHeightNode(document.Graph, solidTerrain, request, status))
         {
-            if (!source->Texture)
-            {
-                status = "Displacement Mapping に高さマップを設定してください";
-                return;
-            }
-            const uint64_t sampleId = request.Graph.AddNode(Kind::TextureSample, 0.0f, 0.0f);
-            auto* sample = request.Graph.FindNode(sampleId);
-            sample->Texture = source->Texture;
-            sample->Value[0] = static_cast<float>(MaterialSamplerType::Linear);
-            sourcePin = sample->OutputPin;
-        }
-        const uint64_t bakeNode = request.Graph.AddNode(Kind::ConvertToTexture, 0.0f, 0.0f);
-        auto* node = request.Graph.FindNode(bakeNode);
-        std::string error;
-        if (!node || node->InputPins.empty() ||
-            (sourcePin && !request.Graph.Connect(sourcePin, node->InputPins[0], error)))
-        {
-            status = error.empty() ? "高さ式を接続できません" : error;
             if (!solidTerrain)
             {
                 document.FailedDisplacementSignature = signature;
             }
             return;
         }
-        if (!sourcePin)
-        {
-            node->PinValues = {1.0f}; // Cave-only graphs carve a block with a flat top.
-        }
-        node->Texture = 0;
-        request.Node = bakeNode;
+        const bool hasCave = solidTerrain && TerrainOutputLink(document.Graph, MaterialOutputPin::CaveVoid);
         request.Resolution = std::clamp(settings.BakeResolution, 64, 4096);
         request.Time = settings.BakeTime;
         request.Sampler = MaterialSamplerType::Linear;
@@ -4521,6 +4545,36 @@ namespace
         }
     }
 } // namespace
+
+uint64_t MaterialGraphEditor::SolidGraphRevision(AssetHandle material)
+{
+    return Document(material).FrameSignature;
+}
+
+bool MaterialGraphEditor::PrepareSolid(AssetHandle material, MaterialGraphBake::NodeRequest& request, std::string& error)
+{
+    auto& document = Document(material);
+    if (document.LoadFailed)
+    {
+        error = document.Error;
+        return false;
+    }
+    if (!PrepareHeightNode(document.Graph, true, request, error))
+    {
+        return false;
+    }
+    request.SolidTerrain = true;
+    request.Time = document.Graph.Settings.BakeTime;
+    for (const auto& node : request.Graph.Nodes)
+    {
+        if (UsesNodeTexture(node.Kind) && node.Texture)
+        {
+            request.TexturePaths.try_emplace(node.Texture, MaterialManager::Registry().Resolve(node.Texture));
+        }
+    }
+    request.Gpu = SubmitNodeBake(request);
+    return true;
+}
 
 void MaterialGraphEditor::BeginFrame()
 {
