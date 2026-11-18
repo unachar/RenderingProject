@@ -3,6 +3,7 @@
 #include "main.h"
 #include "vector.h"
 #include <string>
+#include <string_view>
 #include <vector>
 #include <unordered_map>
 #include <array>
@@ -351,6 +352,17 @@ class AnimationModelResource
 
     unordered_map<string, const aiScene*> m_Animation{};
     unordered_map<string, VmdAnimation> m_VmdAnimations{};
+    // VMD アニメーションの検索結果の小さなキャッシュ。m_VmdAnimations を変更したら m_VmdAnimationsVersion を進める
+    struct VmdLookupEntry
+    {
+        string Name;
+        const VmdAnimation* Animation = nullptr;
+        uint64_t Version = 0;
+    };
+    mutable array<VmdLookupEntry, 4> m_VmdLookupCache{};
+    mutable size_t m_VmdLookupNext = 0;
+    uint64_t m_VmdAnimationsVersion = 1;
+    const VmdAnimation* FindVmdAnimation(string_view name) const;
     unordered_map<string, uint32_t> m_BoneIndexMap{};
     unordered_map<string, Bone> m_Bone{};
     unordered_map<string, string> m_BoneParentMap{};

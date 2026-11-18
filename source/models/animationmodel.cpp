@@ -1151,6 +1151,7 @@ bool AnimationModelResource::LoadAnimation(const char* fileName, const char* nam
     m_NodeAnimChannelCache.clear();
     m_AnimationSourcePaths[animationName] = fileName;
     m_VmdAnimations.erase(animationName);
+    ++m_VmdAnimationsVersion;
     InvalidateVmdRuntimeCache();
     return true;
 }
@@ -1212,6 +1213,7 @@ bool AnimationModelResource::LoadVmdAnimation(const char* fileName, const char* 
         animationName = "";
     }
     m_VmdAnimations[animationName] = move(animation);
+    ++m_VmdAnimationsVersion;
     const auto previous = m_Animation.find(animationName);
     if (previous != m_Animation.end())
     {
@@ -1524,5 +1526,6 @@ void AnimationModelResource::Uninit()
     }
     m_Animation.clear();
     m_VmdAnimations.clear();
+    ++m_VmdAnimationsVersion;
 }
 

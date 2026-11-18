@@ -705,6 +705,13 @@ struct BatchBuilder
     vector<InstanceBatch> batches;
     unordered_map<BatchKey, size_t, BatchKeyHash> lookup;
 
+    // パスごとに作り直さず使い回す（vector と表の容量を保つ）
+    void Reset()
+    {
+        batches.clear();
+        lookup.clear();
+    }
+
     // プロトタイプは、新しいキーのときだけ makePrototype で作る（既存のバッチへ足すだけなら作らない）
     template <typename MakePrototype> void Add(EntityID entity, const BatchKey& key, MakePrototype&& makePrototype)
     {
@@ -1999,9 +2006,10 @@ void InstancingSystem::Draw(RenderPass renderPass, bool receivingPostProcessOnly
 
     if (renderPass == RenderPass::ShadowMap)
     {
-        BatchBuilder builder;
-        BuildShadowBatches(ctx, builder);
-        ExecuteShadowBatches(ctx, builder.batches);
+        static BatchBuilder shadowBuilder;
+        shadowBuilder.Reset();
+        BuildShadowBatches(ctx, shadowBuilder);
+        ExecuteShadowBatches(ctx, shadowBuilder.batches);
         return;
     }
 
@@ -2017,7 +2025,9 @@ void InstancingSystem::Draw(RenderPass renderPass, bool receivingPostProcessOnly
         // GPU Driven 側の候補（置き換えの判定は GPUOcclusionCS）を集める。
         ImpostorRenderer::BeginPass(ctx.deferredOpaque, ctx.receivingPostProcessOnly);
     }
-    BatchBuilder builder;
+    static BatchBuilder mainBuilder;
+    mainBuilder.Reset();
+    BatchBuilder& builder = mainBuilder;
     BuildMainBatches(ctx, builder);
     if (ctx.impostorPass)
     {

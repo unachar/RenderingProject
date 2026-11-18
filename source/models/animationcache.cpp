@@ -111,6 +111,26 @@ void AnimationModelResource::RebuildVmdRuntimeCache(const VmdAnimation* primaryA
     }
 }
 
+// VMD アニメーションの検索（毎フレーム、同じ名前を何度も引くので、直近の結果を覚えておく）。
+// 見つからなかった結果も覚える。登録・削除（m_VmdAnimationsVersion の更新）で無効になる。
+const VmdAnimation* AnimationModelResource::FindVmdAnimation(string_view name) const
+{
+    for (const auto& entry : m_VmdLookupCache)
+    {
+        if (entry.Version == m_VmdAnimationsVersion && entry.Name == name)
+        {
+            return entry.Animation;
+        }
+    }
+    const auto found = m_VmdAnimations.find(string(name));
+    const VmdAnimation* result = found != m_VmdAnimations.end() ? &found->second : nullptr;
+    auto& slot = m_VmdLookupCache[m_VmdLookupNext++ % m_VmdLookupCache.size()];
+    slot.Name.assign(name);
+    slot.Animation = result;
+    slot.Version = m_VmdAnimationsVersion;
+    return result;
+}
+
 bool AnimationModelResource::IsVmdLayeredRuntimeCacheValid(const vector<AnimationPlaybackLayer>& animationLayers) const
 {
     if (m_CachedVmdLayerAnimations.size() != animationLayers.size())
@@ -120,16 +140,7 @@ bool AnimationModelResource::IsVmdLayeredRuntimeCacheValid(const vector<Animatio
 
     for (size_t layerIndex = 0; layerIndex < animationLayers.size(); ++layerIndex)
     {
-        const auto animationIt = m_VmdAnimations.find(animationLayers[layerIndex].AnimationName);
-        const VmdAnimation* animation;
-        if (animationIt != m_VmdAnimations.end())
-        {
-            animation = &animationIt->second;
-        }
-        else
-        {
-            animation = nullptr;
-        }
+        const VmdAnimation* animation = FindVmdAnimation(animationLayers[layerIndex].AnimationName);
         if (m_CachedVmdLayerAnimations[layerIndex] != animation)
         {
             return false;
@@ -146,17 +157,7 @@ void AnimationModelResource::RebuildVmdLayeredRuntimeCache(const vector<Animatio
     m_CachedVmdLayerAnimations.reserve(animationLayers.size());
     for (const AnimationPlaybackLayer& layer : animationLayers)
     {
-        const auto animationIt = m_VmdAnimations.find(layer.AnimationName);
-        const VmdAnimation* layerAnimation;
-        if (animationIt != m_VmdAnimations.end())
-        {
-            layerAnimation = &animationIt->second;
-        }
-        else
-        {
-            layerAnimation = nullptr;
-        }
-        m_CachedVmdLayerAnimations.push_back(layerAnimation);
+        m_CachedVmdLayerAnimations.push_back(FindVmdAnimation(layer.AnimationName));
     }
 
     m_HumanoidIkLayered = {};

@@ -1322,17 +1322,44 @@ string ImGuiManager::MakeDuplicateName(const string& sourceName)
         }
     }
 
-    unordered_set<string> usedNames;
+    // 全エンティティの名前を集合に入れ直さず、「<基準名> (数字)」の形の名前から使用済みの番号だけを拾う。
+    // 番号は to_string の形（先頭に 0 を付けない）だけを使用済みとみなす（従来の完全一致と同じ判定）。
+    const string prefix = baseName + " (";
+    unordered_set<int> usedIndices;
     for (EntityID entity : World::GetView<NameComponent>())
     {
-        usedNames.insert(ComponentManager::GetComponentUnchecked<NameComponent>(entity).Name);
+        const string& name = ComponentManager::GetComponentUnchecked<NameComponent>(entity).Name;
+        if (name.size() <= prefix.size() + 1 || name.back() != ')' || name.compare(0, prefix.size(), prefix) != 0)
+        {
+            continue;
+        }
+        const size_t digitsBegin = prefix.size();
+        const size_t digitsEnd = name.size() - 1;
+        if (name[digitsBegin] == '0' || digitsEnd - digitsBegin > 5)
+        {
+            continue; // 先頭が 0、または 100000 以上
+        }
+        int value = 0;
+        bool digits = true;
+        for (size_t i = digitsBegin; i < digitsEnd; ++i)
+        {
+            if (!isdigit(static_cast<unsigned char>(name[i])))
+            {
+                digits = false;
+                break;
+            }
+            value = value * 10 + (name[i] - '0');
+        }
+        if (digits && value < 100000)
+        {
+            usedIndices.insert(value);
+        }
     }
     for (int index = 1; index < 100000; ++index)
     {
-        string candidate = baseName + " (" + to_string(index) + ")";
-        if (usedNames.find(candidate) == usedNames.end())
+        if (usedIndices.find(index) == usedIndices.end())
         {
-            return candidate;
+            return baseName + " (" + to_string(index) + ")";
         }
     }
     return baseName + " (copy)";
