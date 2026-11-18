@@ -426,6 +426,19 @@ void MaterialManager::SetGraphProgram(AssetHandle handle, const MaterialGraph* g
     }
     MaterialGraphVm::Options compileOptions;
     compileOptions.AlreadyValidated = true;
+    // 描画のシェーダーが読む出力（Out0 / Out1）だけをコンパイルする。Height / Normal Intensity / Transmission（Out2）は
+    // ベイクとプレビュー用で、描画では使わない。Opacity Mask は Masked のときだけ読まれる（それ以外は不透明度の式を評価しない）。
+    auto pinBit = [](MaterialOutputPin pin) {
+        return 1u << static_cast<uint32_t>(pin);
+    };
+    compileOptions.PinMask = pinBit(MaterialOutputPin::BaseColor) | pinBit(MaterialOutputPin::Metallic) |
+                             pinBit(MaterialOutputPin::Roughness) | pinBit(MaterialOutputPin::Normal) |
+                             pinBit(MaterialOutputPin::Emissive) | pinBit(MaterialOutputPin::Opacity) |
+                             pinBit(MaterialOutputPin::AO);
+    if (material.Surface == MaterialSurface::Masked)
+    {
+        compileOptions.PinMask |= pinBit(MaterialOutputPin::OpacityMask);
+    }
     const auto program = MaterialGraphVm::Compile(*source, &MaterialManager::ResolveGraphTexture, compileOptions);
     if (!program.Success)
     {
