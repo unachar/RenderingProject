@@ -2213,6 +2213,11 @@ namespace MaterialGraphVm
                         {
                             continue;
                         }
+                        if (options.PinMask != 0 &&
+                            !(options.PinMask & (1u << static_cast<uint32_t>(pins[i].Pin))))
+                        {
+                            continue; // 必要なピンの式だけをコンパイルする（上流の無関係な式は命令に入らない）
+                        }
                         const size_t index = static_cast<size_t>(pins[i].Pin);
                         const bool linked =
                             index < output->InputPins.size() && m_Graph.InputLink(output->InputPins[index]);

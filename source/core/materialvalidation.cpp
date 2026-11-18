@@ -3,6 +3,8 @@
 #include "materialvalidation.h"
 #include "givalidation.h"
 #include "materialmanager.h"
+#include "materialgraph.h"
+#include "materialgraphpreview.h"
 #include "materialbindings.h"
 #include "materialpreview.h"
 #include "psomanager.h"
@@ -292,6 +294,75 @@ namespace
         {
             ++failures;
         }
+    }
+
+    // ベイクのスロット署名：変更したスロットだけが変わることを確認する（D3D 不要）
+    void CheckBakeSlotSignatures()
+    {
+        using Slot = MaterialTextureSlot;
+        using Alpha = MaterialGraphPreview::AlphaSource;
+        const auto index = [](Slot slot) {
+            return static_cast<size_t>(slot);
+        };
+        MaterialGraph graph;
+        const uint64_t outputId = graph.AddNode(MaterialNodeKind::Output, 0.0f, 0.0f);
+        const uint64_t baseId = graph.AddNode(MaterialNodeKind::Constant, 0.0f, 0.0f);
+        const uint64_t roughId = graph.AddNode(MaterialNodeKind::Constant, 0.0f, 0.0f);
+        auto* output = graph.FindNode(outputId);
+        auto* base = graph.FindNode(baseId);
+        auto* rough = graph.FindNode(roughId);
+        Check(output && base && rough, "signature fixture graph has output and constants");
+        if (!output || !base || !rough)
+        {
+            return;
+        }
+        std::string error;
+        const size_t basePin = static_cast<size_t>(MaterialOutputPin::BaseColor);
+        const size_t roughnessPin = static_cast<size_t>(MaterialOutputPin::Roughness);
+        Check(basePin < output->InputPins.size() && roughnessPin < output->InputPins.size() &&
+                  graph.Connect(base->OutputPin, output->InputPins[basePin], error) &&
+                  graph.Connect(rough->OutputPin, output->InputPins[roughnessPin], error),
+              "signature fixture connects constants to Base Color and Roughness");
+        const auto reference = MaterialGraphPreview::BakeSlotSignatures(graph, Alpha::BaseColor);
+        Check(reference == MaterialGraphPreview::BakeSlotSignatures(graph, Alpha::BaseColor),
+              "slot signatures are deterministic");
+        Check(reference[index(Slot::BaseColor)] != reference[index(Slot::MetallicRoughness)],
+              "slot signatures differ between slots");
+
+        rough->Value[0] += 0.25f;
+        auto changed = MaterialGraphPreview::BakeSlotSignatures(graph, Alpha::BaseColor);
+        Check(changed[index(Slot::MetallicRoughness)] != reference[index(Slot::MetallicRoughness)] &&
+                  changed[index(Slot::BaseColor)] == reference[index(Slot::BaseColor)] &&
+                  changed[index(Slot::Normal)] == reference[index(Slot::Normal)] &&
+                  changed[index(Slot::AO)] == reference[index(Slot::AO)],
+              "roughness edit changes only the Metallic Roughness slot signature");
+        rough->Value[0] -= 0.25f;
+
+        base->Value[0] += 0.25f;
+        changed = MaterialGraphPreview::BakeSlotSignatures(graph, Alpha::BaseColor);
+        Check(changed[index(Slot::BaseColor)] != reference[index(Slot::BaseColor)] &&
+                  changed[index(Slot::MetallicRoughness)] == reference[index(Slot::MetallicRoughness)],
+              "base color edit changes only the Base Color slot signature");
+        base->Value[0] -= 0.25f;
+
+        changed = MaterialGraphPreview::BakeSlotSignatures(graph, Alpha::Opacity);
+        Check(changed[index(Slot::BaseColor)] != reference[index(Slot::BaseColor)] &&
+                  changed[index(Slot::MetallicRoughness)] == reference[index(Slot::MetallicRoughness)],
+              "alpha source change affects only the Base Color slot signature");
+
+        graph.Settings.BakeResolution = graph.Settings.BakeResolution == 1024 ? 2048 : 1024;
+        changed = MaterialGraphPreview::BakeSlotSignatures(graph, Alpha::BaseColor);
+        bool allChanged = true;
+        for (size_t slot = 0; slot < changed.size(); ++slot)
+        {
+            allChanged = allChanged && changed[slot] != reference[slot];
+        }
+        Check(allChanged, "bake resolution change affects every slot signature");
+
+        const uint32_t pinMask = MaterialGraphPreview::BakePinMask(1u << index(Slot::MetallicRoughness), Alpha::BaseColor);
+        Check(pinMask == ((1u << static_cast<uint32_t>(MaterialOutputPin::Metallic)) |
+                          (1u << static_cast<uint32_t>(MaterialOutputPin::Roughness))),
+              "Metallic Roughness slot maps to the Metallic and Roughness pins");
     }
 
     EntityID MakeCube(float x)
@@ -959,6 +1030,10 @@ void MaterialValidation::BeforeFrame(uint64_t frame)
         return;
     }
     frames = frame + 1;
+    if (frame == 0)
+    {
+        CheckBakeSlotSignatures();
+    }
     if (ParallaxValidationEnabled() && frame > 0)
     {
         ImGuiManager::m_ShowMaterialEditorWindow = false;

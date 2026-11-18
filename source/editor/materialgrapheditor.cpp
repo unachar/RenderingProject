@@ -187,7 +187,12 @@ namespace
         MaterialGraphPreview::BakedTextures Baked;
         std::future<MaterialGraphBake::Result> BakeJob;
         uint64_t BakeJobSignature = 0;
+        std::array<uint64_t, MaterialGraphBake::kSlotCount> BakeJobSlotSignatures{}; // 投入時のスロット署名
+        uint32_t BakeJobMask = 0;                                                    // 投入したスロット
         uint64_t FailedBakeSignature = 0;
+        // スロットごとのベイク署名（内容かアルファの扱いが変わったときだけ計算し直す）
+        std::array<uint64_t, MaterialGraphBake::kSlotCount> SlotSignatures{};
+        uint64_t SlotSignaturesKey = ~0ull;
         uint64_t LastContentSignature = 0;
         double LastContentChange = 0.0;
         uint32_t PendingBakeMask = 0;
@@ -5342,12 +5347,20 @@ namespace
             document.BakeStatus = "ベイク失敗: " + result.Error;
             return false;
         }
-        MaterialGraphPreview::BakedTextures baked;
-        baked.Signature = result.Signature;
-        baked.EmissivePeak = result.EmissivePeak;
+        // 焼いたスロットだけを差し替え、焼かなかったスロットは前回の結果を残す。
+        // ベイク中に不要になったスロット（定数に戻った式など）は捨てる。
+        MaterialGraphPreview::BakedTextures baked = document.Baked;
         auto& registry = MaterialManager::Registry();
         for (size_t slot = 0; slot < MaterialGraphBake::kSlotCount; ++slot)
         {
+            const uint32_t bit = 1u << slot;
+            if (!(result.Mask & bit) && !(document.PendingBakeMask & bit))
+            {
+                baked.Textures[slot] = 0;
+                baked.SlotSignatures[slot] = 0;
+                baked.Mask &= ~bit;
+                continue;
+            }
             if (result.Files[slot].empty())
             {
                 continue;
@@ -5358,14 +5371,28 @@ namespace
             {
                 document.BakeWarnings.push_back(std::string(MaterialGraphBake::SlotName(static_cast<MaterialTextureSlot>(slot))) +
                                                 ": " + error);
+                baked.Textures[slot] = 0;
+                baked.SlotSignatures[slot] = 0;
+                baked.Mask &= ~bit;
                 continue;
             }
             baked.Textures[slot] = handle;
-            baked.Mask |= 1u << slot;
+            baked.SlotSignatures[slot] = document.BakeJobSlotSignatures[slot];
+            baked.Mask |= bit;
             // 同じパス・同じ SRV のまま中身だけ差し替える（SRV を消費しない）
             TextureManager::RequestReload(result.Files[slot]);
             MaterialGraphTextures::Invalidate(handle);
             AssetThumbnailManager::MarkDirty(handle);
+        }
+        if (result.Mask & (1u << static_cast<uint32_t>(MaterialTextureSlot::Emissive)))
+        {
+            baked.EmissivePeak = result.EmissivePeak; // Emissive を焼き直したときだけ更新する
+        }
+        // 全体の署名：ライブ更新の登録し直しの判定に使う（焼いたスロットの署名をまとめたもの）
+        baked.Signature = MixHash(0xBA4Eull, baked.Mask);
+        for (size_t slot = 0; slot < MaterialGraphBake::kSlotCount; ++slot)
+        {
+            baked.Signature = MixHash(baked.Signature, baked.SlotSignatures[slot]);
         }
         // ディスプレイスメントは別のジョブで焼く。スロットのベイク結果で消さない
         baked.Displacement = document.Baked.Displacement;
@@ -5373,16 +5400,23 @@ namespace
         document.Baked = baked;
         AssetThumbnailManager::MarkDirty(material);
         char status[160];
-        snprintf(status, sizeof(status), "ベイク完了: %s（%dpx / %.2f 秒 / %s）", SlotList(baked.Mask).c_str(),
+        snprintf(status, sizeof(status), "ベイク完了: %s（%dpx / %.2f 秒 / %s）", SlotList(result.Mask).c_str(),
                  result.Resolution, result.Seconds, result.Gpu ? "GPU" : "CPU");
         document.BakeStatus = status;
         return true;
     }
 
-    uint64_t BakeSignature(const GraphDocument& document, uint64_t contentSignature)
+    // スロットごとのベイク署名（グラフの内容かアルファの扱いが変わったときだけ計算し直す）
+    const std::array<uint64_t, MaterialGraphBake::kSlotCount>& SlotSignaturesOf(GraphDocument& document,
+                                                                                 uint64_t contentSignature)
     {
-        uint64_t hash = MixHash(contentSignature, document.PendingBakeMask);
-        return MixHash(hash, static_cast<uint64_t>(document.PendingAlpha) + 1);
+        const uint64_t key = MixHash(contentSignature, static_cast<uint64_t>(document.PendingAlpha) + 1);
+        if (document.SlotSignaturesKey != key)
+        {
+            document.SlotSignatures = MaterialGraphPreview::BakeSlotSignatures(document.Graph, document.PendingAlpha);
+            document.SlotSignaturesKey = key;
+        }
+        return document.SlotSignatures;
     }
 
     // ---- GPU 評価（ベイク / ノードの作成）。命令列を作れないグラフ（対応外のノード）は nullptr = CPU で評価
@@ -5428,6 +5462,8 @@ namespace
         }
         MaterialGraphVm::Options options;
         options.IncludeDefaults = true; // 未接続の出力も CPU のベイクと同じ既定値にする
+        // 焼くスロットに必要な出力ピンだけをコンパイルする（焼かないスロットの式は GPU で評価しない）
+        options.PinMask = MaterialGraphPreview::BakePinMask(request.Mask, request.Alpha);
         const auto program = MaterialGraphVm::Compile(request.Graph, &MaterialManager::ResolveGraphTexture, options);
         MaterialGraphGpu::BakeDesc desc;
         if (request.Graph.UsesCustomHlsl())
@@ -5473,10 +5509,34 @@ namespace
             document.BakeRequested = false;
             return;
         }
-        const uint64_t signature = BakeSignature(document, contentSignature);
-        const bool upToDate = document.Baked.Signature == signature &&
-                              (document.Baked.Mask & document.PendingBakeMask) == document.PendingBakeMask;
-        if (document.BakeJob.valid() || (upToDate && !document.BakeRequested))
+        // スロットごとに、前回のベイク時と署名が同じ（= 元になる式が変わっていない）なら焼き直さない
+        const auto& slotSignatures = SlotSignaturesOf(document, contentSignature);
+        uint32_t staleMask = 0;
+        for (size_t slot = 0; slot < MaterialGraphBake::kSlotCount; ++slot)
+        {
+            const uint32_t bit = 1u << slot;
+            if (!(document.PendingBakeMask & bit))
+            {
+                continue;
+            }
+            const bool fresh = (document.Baked.Mask & bit) && document.Baked.Textures[slot] != 0 &&
+                               document.Baked.SlotSignatures[slot] == slotSignatures[slot];
+            if (!fresh)
+            {
+                staleMask |= bit;
+            }
+        }
+        // 「今すぐベイク」は、古いスロットが無くても全スロットを焼き直す（従来どおり）
+        const uint32_t bakeMask = staleMask != 0 ? staleMask : document.PendingBakeMask;
+        uint64_t signature = MixHash(0x5C4EDull, bakeMask);
+        for (size_t slot = 0; slot < MaterialGraphBake::kSlotCount; ++slot)
+        {
+            if (bakeMask & (1u << slot))
+            {
+                signature = MixHash(signature, slotSignatures[slot]);
+            }
+        }
+        if (document.BakeJob.valid() || (staleMask == 0 && !document.BakeRequested))
         {
             return;
         }
@@ -5504,7 +5564,7 @@ namespace
         }
         MaterialGraphBake::Request request;
         request.Graph = document.Graph;
-        request.Mask = document.PendingBakeMask;
+        request.Mask = bakeMask;
         request.Alpha = document.PendingAlpha;
         request.Resolution = std::clamp(settings.BakeResolution, 64, 4096);
         request.Time = settings.BakeTime;
@@ -5524,6 +5584,8 @@ namespace
             }
         }
         document.BakeJobSignature = signature;
+        document.BakeJobSlotSignatures = slotSignatures;
+        document.BakeJobMask = bakeMask;
         document.BakeRequested = false;
         document.BakeStatus = "ベイク中: " + SlotList(request.Mask) + "...";
         request.Gpu = SubmitBake(request); // GPU で評価（できないグラフは CPU）

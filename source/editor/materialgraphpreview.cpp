@@ -1248,6 +1248,140 @@ namespace MaterialGraphPreview
         }
     }
 
+    namespace
+    {
+        // ベイクのスロットごとに、画像の元になる出力ピン（GPU / CPU のベイクが読むピンと同じ）
+        std::vector<Pin> SlotPins(MaterialTextureSlot slot, AlphaSource alpha)
+        {
+            switch (slot)
+            {
+                case MaterialTextureSlot::BaseColor:
+                    if (alpha == AlphaSource::Opacity)
+                    {
+                        return {Pin::BaseColor, Pin::Opacity};
+                    }
+                    if (alpha == AlphaSource::OpacityMask)
+                    {
+                        return {Pin::BaseColor, Pin::OpacityMask};
+                    }
+                    return {Pin::BaseColor};
+                case MaterialTextureSlot::Normal:
+                    return {Pin::Normal};
+                case MaterialTextureSlot::MetallicRoughness:
+                    return {Pin::Metallic, Pin::Roughness};
+                case MaterialTextureSlot::AO:
+                    return {Pin::AO};
+                case MaterialTextureSlot::Emissive:
+                    return {Pin::Emissive};
+                case MaterialTextureSlot::Height:
+                    return {Pin::Height};
+                default:
+                    return {};
+            }
+        }
+    } // namespace
+
+    uint32_t BakePinMask(uint32_t slotMask, AlphaSource alpha)
+    {
+        uint32_t pins = 0;
+        for (uint32_t slot = 0; slot < static_cast<uint32_t>(MaterialTextureSlot::Count); ++slot)
+        {
+            if (!(slotMask & (1u << slot)))
+            {
+                continue;
+            }
+            for (const Pin pin : SlotPins(static_cast<MaterialTextureSlot>(slot), alpha))
+            {
+                pins |= 1u << static_cast<uint32_t>(pin);
+            }
+        }
+        return pins;
+    }
+
+    std::array<uint64_t, static_cast<size_t>(MaterialTextureSlot::Count)> BakeSlotSignatures(const MaterialGraph& graph,
+                                                                                            AlphaSource alpha)
+    {
+        std::array<uint64_t, static_cast<size_t>(MaterialTextureSlot::Count)> result{};
+        const MaterialGraphNode* output = nullptr;
+        for (const auto& node : graph.Nodes)
+        {
+            if (node.Kind == Kind::Output)
+            {
+                output = &node;
+                break;
+            }
+        }
+        if (!output)
+        {
+            return result;
+        }
+        GraphCache cache; // 一時的なキー計算用（プレビューのキャッシュとは別）
+        MaterialGraphEval::BuildTopology(graph, cache.Topo);
+        BuildNodeKeys(graph, cache);
+        const auto& topology = cache.Topo;
+        const auto& expanded = topology.ExpandedGraph ? *topology.ExpandedGraph : graph;
+        const auto found = topology.Index.find(output->Id);
+        if (found == topology.Index.end() || found->second >= expanded.Nodes.size())
+        {
+            return result;
+        }
+        const size_t outputIndex = found->second;
+        const auto& outputNode = expanded.Nodes[outputIndex];
+        const bool table = topology.InputOffset.size() == expanded.Nodes.size() + 1;
+        // ピンの内容：接続されている式のキー（上流を含む）+ ピン横の直値
+        const auto pinKey = [&](Pin pin) {
+            const size_t p = PinIndex(pin);
+            uint64_t hash = Mix(0xBA4E5107ull, p);
+            if (p < outputNode.InputPins.size())
+            {
+                if (table)
+                {
+                    const auto& source = topology.Inputs[topology.InputOffset[outputIndex] + p];
+                    hash = Mix(hash, source.Linked ? 1u : 0u);
+                    if (source.Node >= 0 && static_cast<size_t>(source.Node) < cache.Keys.size())
+                    {
+                        hash = Mix(hash, cache.Keys[static_cast<size_t>(source.Node)]);
+                        hash = Mix(hash, static_cast<uint64_t>(source.Output));
+                    }
+                }
+                else
+                {
+                    hash = Mix(hash, 0xBADull); // 表が無い：変更を検出できないので毎回違う値にする
+                    hash = Mix(hash, static_cast<uint64_t>(ImGui::GetFrameCount()));
+                }
+            }
+            if (p < outputNode.PinValues.size() && std::isfinite(outputNode.PinValues[p]))
+            {
+                hash = Mix(Mix(hash, p + 1), FloatBits(outputNode.PinValues[p]));
+            }
+            if (p < outputNode.PinVectors.size() && MaterialGraph::HasPinVector(outputNode, p))
+            {
+                hash = Mix(hash, (p + 1) << 8);
+                for (const float component : outputNode.PinVectors[p])
+                {
+                    hash = Mix(hash, FloatBits(component));
+                }
+            }
+            return hash;
+        };
+        const auto& settings = graph.Settings;
+        for (uint32_t slot = 0; slot < static_cast<uint32_t>(MaterialTextureSlot::Count); ++slot)
+        {
+            uint64_t hash = Mix(0x5107ull + slot, static_cast<uint64_t>(std::clamp(settings.BakeResolution, 64, 4096)));
+            hash = Mix(hash, FloatBits(settings.BakeTime));
+            if (slot == static_cast<uint32_t>(MaterialTextureSlot::BaseColor))
+            {
+                hash = Mix(hash, static_cast<uint64_t>(alpha) + 1);
+            }
+            for (const Pin pin : SlotPins(static_cast<MaterialTextureSlot>(slot), alpha))
+            {
+                hash = Mix(hash, pinKey(pin));
+            }
+            result[slot] = hash == 0 ? 1 : hash;
+        }
+        return result;
+    }
+
     void ShareContentSignature(const MaterialGraph& graph, uint64_t signature)
     {
         g_SharedSignature = {&graph, ImGui::GetFrameCount(), signature};

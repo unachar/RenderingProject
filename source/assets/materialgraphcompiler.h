@@ -86,6 +86,7 @@ namespace MaterialGraphVm
         bool IncludeDefaults = false; // 未接続の Material Output のピンも既定値で出力する（ベイク用）
         bool EmissiveOnly = false;    // 動的発光用：Emissive とその入力だけを評価する
         bool AlreadyValidated = false; // 呼び出し側で graph.Validate 済み（Compile 内の検証を省く）
+        uint32_t PinMask = 0;         // 0 以外：この出力ピンだけを評価する（bit = MaterialOutputPin の値。ベイクのスロット絞り込み用）
     };
     Program Compile(const MaterialGraph& graph, const TextureResolver& resolveTexture);
     Program Compile(const MaterialGraph& graph, const TextureResolver& resolveTexture, const Options& options);

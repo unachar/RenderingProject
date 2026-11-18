@@ -45,9 +45,11 @@ namespace MaterialGraphPreview
     // ピクセルごとの式をテクスチャへ焼いた結果（MaterialGraphBake が作る）
     struct BakedTextures
     {
-        uint64_t Signature = 0; // 焼いたときのグラフ内容（ContentSignature + 解像度 + 時刻）
+        uint64_t Signature = 0; // 焼いたスロットの署名をまとめたもの（ライブ更新の登録し直しの判定用）
         uint32_t Mask = 0;      // 焼いたスロット（bit = MaterialTextureSlot）
         std::array<AssetHandle, static_cast<size_t>(MaterialTextureSlot::Count)> Textures{};
+        // スロットごとに、焼いたときの BakeSlotSignatures の値（同じなら焼き直さない）
+        std::array<uint64_t, static_cast<size_t>(MaterialTextureSlot::Count)> SlotSignatures{};
         float EmissivePeak = 1.0f; // Emissive は最大値で正規化して保存している
         // Displacement Mapping に直接繋いだ式（Noise など）を焼いた 16 ビット高さマップ
         AssetHandle Displacement = 0;
@@ -74,6 +76,14 @@ namespace MaterialGraphPreview
     };
     BakeResult BakeToMaterial(const MaterialGraph& graph, const MaterialAssetData& current, uint32_t managedSlots,
                               const BakedTextures* baked = nullptr);
+
+    // ベイクのスロットごとの署名：そのスロットの元になる出力ピンの上流の内容 + ベイク解像度 / 時刻 / アルファの扱い。
+    // あるスロットの署名が前回のベイク時と同じなら、そのスロットの画像は焼き直さなくてよい。
+    // Material Output が無いときは全て 0。計算にグラフのトポロジー構築を伴うので、内容が変わったときだけ呼ぶこと。
+    std::array<uint64_t, static_cast<size_t>(MaterialTextureSlot::Count)> BakeSlotSignatures(const MaterialGraph& graph,
+                                                                                            AlphaSource alpha);
+    // スロットのマスク（bit = MaterialTextureSlot）を、評価に必要な出力ピンのマスク（bit = MaterialOutputPin）にする
+    uint32_t BakePinMask(uint32_t slotMask, AlphaSource alpha);
 
     // グラフドキュメントを破棄するときに呼ぶ（キャッシュと GPU 画像の解放）
     void Forget(const MaterialGraph& graph);
