@@ -60,6 +60,34 @@ struct InstanceBatch
     UINT AnimatedMeshIndex = 0;
 };
 
+namespace
+{
+    // アニメーション名を番号にする（0 = 空）。バッチのキーを作るたびに文字列を複製しないため。
+    // バッチの構築は 1 スレッドで完結するので、スレッドごとの表で足りる。
+    uint32_t AnimationNameId(const string& name)
+    {
+        if (name.empty())
+        {
+            return 0;
+        }
+        thread_local unordered_map<string, uint32_t> ids;
+        const auto found = ids.find(name);
+        if (found != ids.end())
+        {
+            return found->second;
+        }
+        const auto id = static_cast<uint32_t>(ids.size() + 1);
+        ids.emplace(name, id);
+        return id;
+    }
+
+    uint64_t MixLayerHash(uint64_t hash, uint64_t value)
+    {
+        hash ^= value + 0x9e3779b97f4a7c15ull + (hash << 6) + (hash >> 2);
+        return hash;
+    }
+} // namespace
+
 struct BatchKey
 {
     UINT8 Kind = 0;
@@ -74,12 +102,12 @@ struct BatchKey
     UINT MeshIndex = 0;
     uint32_t GroupId = 0;
     uint32_t AnimationModelId = 0;
-    string CurrentAnimation;
-    string NextAnimation;
+    uint32_t CurrentAnimation = 0; // アニメーション名の番号（AnimationNameId）。文字列のコピーとハッシュを避ける
+    uint32_t NextAnimation = 0;
     float CurrentTime = 0.0f;
     float NextTime = 0.0f;
     float BlendRate = 0.0f;
-    vector<pair<string, float>> ActiveAnimationLayers;
+    uint64_t ActiveAnimationLayers = 0; // レイヤー（名前の番号と時刻）をまとめたハッシュ。0 = レイヤーなし
 
     bool operator==(const BatchKey& other) const
     {
@@ -118,11 +146,7 @@ struct BatchKeyHash
         hash_combine(key.CurrentTime);
         hash_combine(key.NextTime);
         hash_combine(key.BlendRate);
-        for (const auto& layer : key.ActiveAnimationLayers)
-        {
-            hash_combine(layer.first);
-            hash_combine(layer.second);
-        }
+        hash_combine(key.ActiveAnimationLayers);
         return h;
     }
 };
@@ -131,6 +155,33 @@ static const MaterialComponent& DefaultMaterial()
 {
     static const MaterialComponent material{};
     return material;
+}
+
+// "Sky" という名前のエンティティ（通常は 0 か 1 個）。シャドウパスごと・エンティティごとの文字列比較をやめ、
+// フレームの先頭で 1 回だけ集める（InstancingSystem::BeginFrame）。
+static vector<EntityID> s_SkyEntities;
+static bool s_SkyEntitiesValid = false;
+
+void InstancingSystem::BeginFrame()
+{
+    s_SkyEntitiesValid = false;
+}
+
+bool InstancingSystem::IsSkyEntity(EntityID entity)
+{
+    if (!s_SkyEntitiesValid)
+    {
+        s_SkyEntities.clear();
+        for (EntityID candidate : World::GetView<NameComponent>())
+        {
+            if (ComponentManager::GetComponentUnchecked<NameComponent>(candidate).Name == "Sky")
+            {
+                s_SkyEntities.push_back(candidate);
+            }
+        }
+        s_SkyEntitiesValid = true;
+    }
+    return !s_SkyEntities.empty() && find(s_SkyEntities.begin(), s_SkyEntities.end(), entity) != s_SkyEntities.end();
 }
 
 static bool ShouldCastShadow(EntityID entity)
@@ -151,8 +202,7 @@ static bool ShouldCastShadow(EntityID entity)
     {
         return false;
     }
-    if (ComponentManager::HasComponent<NameComponent>(entity) &&
-        ComponentManager::GetComponentUnchecked<NameComponent>(entity).Name == "Sky")
+    if (InstancingSystem::IsSkyEntity(entity))
     {
         return false;
     }
@@ -331,15 +381,22 @@ BatchKey InstancingSystem::MakeKey(EntityID entity, InstanceKind kind, ID3D12Pip
     if (animation)
     {
         key.AnimationModelId = animation->ModelId;
-        key.CurrentAnimation = animation->CurrentAnimation;
-        key.NextAnimation = animation->NextAnimation;
+        key.CurrentAnimation = AnimationNameId(animation->CurrentAnimation);
+        key.NextAnimation = AnimationNameId(animation->NextAnimation);
         key.CurrentTime = animation->CurrentTime;
         key.NextTime = animation->NextTime;
         key.BlendRate = animation->BlendRate;
-        key.ActiveAnimationLayers.reserve(animation->ActiveAnimationLayers.size());
-        for (const auto& layer : animation->ActiveAnimationLayers)
+        if (!animation->ActiveAnimationLayers.empty())
         {
-            key.ActiveAnimationLayers.emplace_back(layer.AnimationName, layer.CurrentTime);
+            uint64_t layers = animation->ActiveAnimationLayers.size();
+            for (const auto& layer : animation->ActiveAnimationLayers)
+            {
+                uint32_t timeBits;
+                memcpy(&timeBits, &layer.CurrentTime, sizeof(timeBits));
+                layers = MixLayerHash(layers, AnimationNameId(layer.AnimationName));
+                layers = MixLayerHash(layers, timeBits);
+            }
+            key.ActiveAnimationLayers = layers == 0 ? 1 : layers;
         }
     }
     return key;
@@ -648,12 +705,13 @@ struct BatchBuilder
     vector<InstanceBatch> batches;
     unordered_map<BatchKey, size_t, BatchKeyHash> lookup;
 
-    void Add(EntityID entity, InstanceBatch prototype, const BatchKey& key)
+    // プロトタイプは、新しいキーのときだけ makePrototype で作る（既存のバッチへ足すだけなら作らない）
+    template <typename MakePrototype> void Add(EntityID entity, const BatchKey& key, MakePrototype&& makePrototype)
     {
-        auto it = lookup.find(key);
-        if (it == lookup.end())
+        const auto [it, inserted] = lookup.try_emplace(key, batches.size());
+        if (inserted)
         {
-            lookup.emplace(key, batches.size());
+            InstanceBatch prototype = makePrototype();
             prototype.Entities.push_back(entity);
             batches.push_back(move(prototype));
         }
@@ -661,6 +719,13 @@ struct BatchBuilder
         {
             batches[it->second].Entities.push_back(entity);
         }
+    }
+
+    void Add(EntityID entity, const InstanceBatch& prototype, const BatchKey& key)
+    {
+        Add(entity, key, [&prototype] {
+            return prototype;
+        });
     }
 };
 
@@ -791,7 +856,9 @@ void InstancingSystem::BuildShadowBatches(DrawContext& ctx, BatchBuilder& builde
             BatchKey key = MakeKey(entity, InstanceKind::AnimatedMesh, shadowPso, mesh.VertexBufferView.BufferLocation,
                                    0, mesh.VertexCount, mesh.IndexBufferView.BufferLocation, mesh.IndexCount,
                                    textureIndexValue, -1, nullptr, meshIndex, &animation);
-            builder.Add(entity, CreateAnimShadowBatch(mesh, model, meshIndex, shadowPso), key);
+            builder.Add(entity, key, [&] {
+                return CreateAnimShadowBatch(mesh, model, meshIndex, shadowPso);
+            });
         }
     }
 
@@ -834,7 +901,9 @@ void InstancingSystem::BuildShadowBatches(DrawContext& ctx, BatchBuilder& builde
             BatchKey key = MakeKey(entity, InstanceKind::StaticMesh, shadowPso, mesh.VertexBufferView.BufferLocation, 0,
                                    mesh.VertexCount, mesh.IndexBufferView.BufferLocation, mesh.IndexCount,
                                    textureIndex3, -1, nullptr, meshIndex, nullptr);
-            builder.Add(entity, CreateStaticShadowBatch(mesh, model, meshIndex, shadowPso), key);
+            builder.Add(entity, key, [&] {
+                return CreateStaticShadowBatch(mesh, model, meshIndex, shadowPso);
+            });
         }
     }
 
@@ -852,7 +921,9 @@ void InstancingSystem::BuildShadowBatches(DrawContext& ctx, BatchBuilder& builde
         {
             BatchKey key = MakeKey(entity, InstanceKind::Sprite3D, shadowPso, sprite.VertexBufferView.BufferLocation,
                                    sprite.GeometryHash, sprite.VertexCount, 0, 0, -1, -1, nullptr);
-            builder.Add(entity, CreateNonIndexedShadowBatch(sprite, shadowPso, key), key);
+            builder.Add(entity, key, [&] {
+                return CreateNonIndexedShadowBatch(sprite, shadowPso, key);
+            });
         }
     }
     for (EntityID entity : World::GetView<MeshComponent, TransformComponent>())
@@ -873,7 +944,9 @@ void InstancingSystem::BuildShadowBatches(DrawContext& ctx, BatchBuilder& builde
         {
             BatchKey key = MakeKey(entity, InstanceKind::Mesh, shadowPso, mesh.VertexBufferView.BufferLocation,
                                    mesh.GeometryHash, mesh.VertexCount, 0, 0, -1, -1, nullptr);
-            builder.Add(entity, CreateNonIndexedShadowBatch(mesh, shadowPso, key), key);
+            builder.Add(entity, key, [&] {
+                return CreateNonIndexedShadowBatch(mesh, shadowPso, key);
+            });
         }
     }
 }
@@ -1074,8 +1147,8 @@ void InstancingSystem::ExecuteShadowBatches(const DrawContext& ctx, vector<Insta
 
 void InstancingSystem::BuildMainBatches(DrawContext& ctx, BatchBuilder& builder)
 {
-    auto addEntity = [&](EntityID entity, InstanceBatch prototype, const BatchKey& key) {
-        builder.Add(entity, prototype, key);
+    auto addEntity = [&](EntityID entity, const InstanceBatch& prototype, const BatchKey& key) {
+        builder.Add(entity, prototype, key); // 新しいキーのときだけコピーする
     };
 
     // スプライト。
