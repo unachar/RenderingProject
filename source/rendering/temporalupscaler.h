@@ -103,10 +103,12 @@ class TemporalUpscaler final
             }
             return r;
         };
-        const float scale =
-            (std::max)(1.f, float(GraphicsDevice::GetWidth()) / (std::max)(1u, GraphicsDevice::GetSceneWidth()));
-        const UINT phase =
-            RendererState::m_TaaFrameIndex % static_cast<UINT>(std::clamp(8.f * scale * scale, 8.f, 128.f)) + 1;
+        const float scaleX = float(GraphicsDevice::GetWidth()) / (std::max)(1u, GraphicsDevice::GetSceneWidth());
+        const float scaleY = float(GraphicsDevice::GetHeight()) / (std::max)(1u, GraphicsDevice::GetSceneHeight());
+        const float scale = (std::max)(scaleX, scaleY);
+        // The number of subpixel positions to cover grows with the upscale area.
+        const UINT phaseCount = static_cast<UINT>(std::clamp(8.f * scale * scale, 8.f, 384.f));
+        const UINT phase = RendererState::m_TaaFrameIndex % phaseCount + 1;
         return {halton(phase, 2) - .5f, halton(phase, 3) - .5f};
     }
 
@@ -133,6 +135,7 @@ class TemporalUpscaler final
         s_Constants.Reset();
         s_Root.Reset();
         s_Pso.Reset();
+        s_StaticDepthPso.Reset();
         s_Width = s_Height = 0;
         s_Valid = false;
     }
@@ -147,14 +150,15 @@ class TemporalUpscaler final
         }
         auto* device = GraphicsDevice::GetDevice();
         const auto in = color->GetDesc(), out = output->GetDesc();
-        if (!Initialize(device) || !EnsureTargets(device, UINT(out.Width), out.Height, out.Format))
+        if (!(out.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) || !Initialize(device) ||
+            !EnsureTargets(device, UINT(out.Width), out.Height, out.Format))
         {
             Invalidate();
             return false;
         }
         RenderProfiler::ScopedEvent profile("Custom TSR", list);
         slot %= RendererState::g_kFRAME_COUNT;
-        const UINT write = s_Write, history = write ^ 1u, base = slot * 10,
+        const UINT write = s_Write, history = write ^ 1u, base = slot * (kSrvCount + kUavCount),
                    inc = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
         auto cpu = [&](UINT i) {
             return CD3DX12_CPU_DESCRIPTOR_HANDLE(s_Heap->GetCPUDescriptorHandleForHeapStart(), base + i, inc);
@@ -177,17 +181,16 @@ class TemporalUpscaler final
         srv(4, s_Depth[history].Get(), DXGI_FORMAT_R32_FLOAT);
         srv(5, reveal, reveal ? reveal->GetDesc().Format : DXGI_FORMAT_R16_FLOAT);
         srv(6, s_Detail[history].Get(), DXGI_FORMAT_R16G16_FLOAT);
-        for (UINT i = 0; i < 2; ++i)
-        {
+        const auto uav = [&](UINT i, ID3D12Resource* resource, DXGI_FORMAT format) {
             D3D12_UNORDERED_ACCESS_VIEW_DESC d{};
-            d.Format = i ? DXGI_FORMAT_R32_FLOAT : out.Format;
+            d.Format = format;
             d.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
-            device->CreateUnorderedAccessView(i ? s_Depth[write].Get() : s_Color[write].Get(), nullptr, &d, cpu(7 + i));
-        }
-        D3D12_UNORDERED_ACCESS_VIEW_DESC detailUav{};
-        detailUav.Format = DXGI_FORMAT_R16G16_FLOAT;
-        detailUav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
-        device->CreateUnorderedAccessView(s_Detail[write].Get(), nullptr, &detailUav, cpu(9));
+            device->CreateUnorderedAccessView(resource, nullptr, &d, cpu(kSrvCount + i));
+        };
+        uav(0, s_Color[write].Get(), out.Format);
+        uav(1, s_Depth[write].Get(), DXGI_FORMAT_R32_FLOAT);
+        uav(2, s_Detail[write].Get(), DXGI_FORMAT_R16G16_FLOAT);
+        uav(3, output, out.Format);
 
         struct alignas(16) Constants
         {
@@ -221,10 +224,21 @@ class TemporalUpscaler final
                                 s_DetailStability ? 1.f : 0.f};
         constants.Reconstruction.x = s_PlanarDepth ? 1.f : 0.f;
         constants.Reconstruction.y = s_ThinGeometry ? 1.f : 0.f;
+        const auto& previousView = GraphicsDevice::GetPreviousViewMatrix();
+        const XMMATRIX previousProjection = XMLoadFloat4x4(&GraphicsDevice::GetPreviousProjectionMatrix());
+        const XMMATRIX projectionColumns = XMMatrixTranspose(projection);
+        const XMMATRIX previousProjectionColumns = XMMatrixTranspose(previousProjection);
+        // Jitter changes only clip-space XY. Matching view and depth columns leave NDC depth unchanged.
+        const bool sameDepthProjection = memcmp(&currentView, &previousView, sizeof(currentView)) == 0 &&
+                                         XMVector4Equal(projectionColumns.r[2], previousProjectionColumns.r[2]) &&
+                                         XMVector4Equal(projectionColumns.r[3], previousProjectionColumns.r[3]);
+        ID3D12PipelineState* pipeline = s_Pso.Get();
+        if (sameDepthProjection && s_StaticDepthPso)
+        {
+            pipeline = s_StaticDepthPso.Get();
+        }
         XMStoreFloat4x4(&constants.InvCurrent, XMMatrixTranspose(XMMatrixInverse(nullptr, view * projection)));
-        XMStoreFloat4x4(&constants.Previous,
-                        XMMatrixTranspose(XMLoadFloat4x4(&GraphicsDevice::GetPreviousViewMatrix()) *
-                                          XMLoadFloat4x4(&GraphicsDevice::GetPreviousProjectionMatrix())));
+        XMStoreFloat4x4(&constants.Previous, XMMatrixTranspose(XMLoadFloat4x4(&previousView) * previousProjection));
         void* mapped = nullptr;
         const D3D12_RANGE noRead{0, 0};
         if (FAILED(s_Constants->Map(0, &noRead, &mapped)))
@@ -235,44 +249,39 @@ class TemporalUpscaler final
         memcpy(static_cast<BYTE*>(mapped) + slot * 256, &constants, sizeof(constants));
         s_Constants->Unmap(0, nullptr);
         constexpr auto read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        constexpr auto pixelRead = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        constexpr auto writeUav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        D3D12_RESOURCE_BARRIER barriers[8];
+        UINT barrierCount = 0;
         auto transition = [&](ID3D12Resource* resource, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after) {
-            const auto b = CD3DX12_RESOURCE_BARRIER::Transition(resource, before, after);
-            list->ResourceBarrier(1, &b);
+            barriers[barrierCount++] = CD3DX12_RESOURCE_BARRIER::Transition(resource, before, after);
         };
         for (auto* resource : {color, depth, velocity})
         {
-            transition(resource, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, read);
+            transition(resource, pixelRead, read);
         }
         if (reveal)
         {
-            transition(reveal, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, read);
+            transition(reveal, pixelRead, read);
         }
-        transition(s_Color[write].Get(), read, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        transition(s_Depth[write].Get(), read, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        transition(s_Detail[write].Get(), read, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        transition(s_Color[write].Get(), read, writeUav);
+        transition(s_Depth[write].Get(), read, writeUav);
+        transition(s_Detail[write].Get(), read, writeUav);
+        transition(output, pixelRead, writeUav);
+        list->ResourceBarrier(barrierCount, barriers);
         ID3D12DescriptorHeap* heaps[] = {s_Heap.Get()};
         list->SetDescriptorHeaps(1, heaps);
         list->SetComputeRootSignature(s_Root.Get());
-        list->SetPipelineState(s_Pso.Get());
+        list->SetPipelineState(pipeline);
         list->SetComputeRootConstantBufferView(0, s_Constants->GetGPUVirtualAddress() + slot * 256);
         list->SetComputeRootDescriptorTable(1, gpu(0));
-        list->SetComputeRootDescriptorTable(2, gpu(7));
+        list->SetComputeRootDescriptorTable(2, gpu(kSrvCount));
         list->Dispatch((s_Width + 7) / 8, (s_Height + 7) / 8, 1);
-        transition(s_Depth[write].Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, read);
-        transition(s_Color[write].Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
-        transition(s_Detail[write].Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, read);
-        transition(output, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
-        list->CopyResource(output, s_Color[write].Get());
-        transition(output, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-        transition(s_Color[write].Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, read);
-        for (auto* resource : {color, depth, velocity})
+        for (UINT i = 0; i < barrierCount; ++i)
         {
-            transition(resource, read, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+            std::swap(barriers[i].Transition.StateBefore, barriers[i].Transition.StateAfter);
         }
-        if (reveal)
-        {
-            transition(reveal, read, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-        }
+        list->ResourceBarrier(barrierCount, barriers);
         s_Write ^= 1;
         s_Valid = true;
         s_State = state;
@@ -282,6 +291,29 @@ class TemporalUpscaler final
     }
 
   private:
+    static constexpr UINT kSrvCount = 7;
+    static constexpr UINT kUavCount = 4;
+
+    static bool CreatePipeline(ID3D12Device* device, bool staticDepth, ComPtr<ID3D12PipelineState>& pipeline)
+    {
+        const D3D_SHADER_MACRO defines[] = {
+            {"TSR_WRITE_DISPLAY", "1"}, {"TSR_STATIC_DEPTH_PROJECTION", staticDepth ? "1" : "0"}, {nullptr, nullptr}};
+        ComPtr<ID3DBlob> shader, error;
+        if (FAILED(D3DCompileFromFile(L"shader/hlsl/TemporalUpscaleCS.hlsl", defines, D3D_COMPILE_STANDARD_FILE_INCLUDE,
+                                     "main", "cs_6_5", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &shader, &error)))
+        {
+            if (error)
+            {
+                WriteGraphicsLog("Custom TSR: %s\n", static_cast<const char*>(error->GetBufferPointer()));
+            }
+            return false;
+        }
+        D3D12_COMPUTE_PIPELINE_STATE_DESC p{};
+        p.pRootSignature = s_Root.Get();
+        p.CS = {shader->GetBufferPointer(), shader->GetBufferSize()};
+        return SUCCEEDED(PersistentPsoCache::Compute(device, p, pipeline));
+    }
+
     static bool Initialize(ID3D12Device* device)
     {
         if (s_Pso && s_Heap && s_Constants)
@@ -289,8 +321,8 @@ class TemporalUpscaler final
             return true;
         }
         CD3DX12_DESCRIPTOR_RANGE ranges[2];
-        ranges[0].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 7, 0);
-        ranges[1].Init(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 3, 0);
+        ranges[0].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, kSrvCount, 0);
+        ranges[1].Init(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, kUavCount, 0);
         CD3DX12_ROOT_PARAMETER parameters[3];
         parameters[0].InitAsConstantBufferView(0);
         parameters[1].InitAsDescriptorTable(1, &ranges[0]);
@@ -305,25 +337,14 @@ class TemporalUpscaler final
         {
             return false;
         }
-        if (FAILED(D3DCompileFromFile(L"shader/hlsl/TemporalUpscaleCS.hlsl", nullptr, D3D_COMPILE_STANDARD_FILE_INCLUDE,
-                                      "main", "cs_6_5", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &blob, &error)))
-        {
-            if (error)
-            {
-                WriteGraphicsLog("Custom TSR: %s\n", static_cast<const char*>(error->GetBufferPointer()));
-            }
-            return false;
-        }
-        D3D12_COMPUTE_PIPELINE_STATE_DESC p{};
-        p.pRootSignature = s_Root.Get();
-        p.CS = {blob->GetBufferPointer(), blob->GetBufferSize()};
-        if (FAILED(PersistentPsoCache::Compute(device, p, s_Pso)))
+        if (!CreatePipeline(device, false, s_Pso))
         {
             return false;
         }
+        CreatePipeline(device, true, s_StaticDepthPso);
         D3D12_DESCRIPTOR_HEAP_DESC heap{};
         heap.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-        heap.NumDescriptors = 10 * RendererState::g_kFRAME_COUNT;
+        heap.NumDescriptors = (kSrvCount + kUavCount) * RendererState::g_kFRAME_COUNT;
         heap.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
         const auto upload = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_UPLOAD), unused = upload;
         const auto buffer = CD3DX12_RESOURCE_DESC::Buffer(256 * RendererState::g_kFRAME_COUNT);
@@ -375,6 +396,7 @@ class TemporalUpscaler final
 
     static inline ComPtr<ID3D12RootSignature> s_Root;
     static inline ComPtr<ID3D12PipelineState> s_Pso;
+    static inline ComPtr<ID3D12PipelineState> s_StaticDepthPso;
     static inline ComPtr<ID3D12DescriptorHeap> s_Heap;
     static inline ComPtr<ID3D12Resource> s_Constants;
     static inline std::array<ComPtr<ID3D12Resource>, 2> s_Color, s_Depth, s_Detail;
@@ -390,3 +412,4 @@ class TemporalUpscaler final
     static inline bool s_PlanarDepth = true;
     static inline bool s_ThinGeometry = true;
 };
+

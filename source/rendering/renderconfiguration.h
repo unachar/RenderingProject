@@ -9,6 +9,7 @@ class RenderConfiguration : protected RendererState
     static void ApplyPendingRenderMode();
     static void SetHdr(bool enabled);
     static void ApplyPendingHdr();
+    static float GetMinimumResolutionScale();
     static void SetResolutionScale(float scale);
     static void ApplyPendingResolutionScale();
     static void InvalidateScenePipelineCache();

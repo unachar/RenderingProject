@@ -8,6 +8,9 @@ Texture2D<float2> DetailHistory : register(t6);
 RWTexture2D<float4> Output : register(u0);
 RWTexture2D<float> OutputDepth : register(u1);
 RWTexture2D<float2> OutputDetail : register(u2);
+#ifdef TSR_WRITE_DISPLAY
+RWTexture2D<float4> DisplayOutput : register(u3);
+#endif
 SamplerState LinearClamp : register(s0);
 
 cbuffer Constants : register(b0)
@@ -21,6 +24,15 @@ cbuffer Constants : register(b0)
 #ifndef TSR_USE_SHARED_TILE
 #define TSR_USE_SHARED_TILE 1
 #endif
+#ifndef TSR_STATIC_DEPTH_PROJECTION
+#define TSR_STATIC_DEPTH_PROJECTION 0
+#endif
+
+float3 ToY(float3 c)
+{
+    return float3(dot(c, float3(.25, .5, .25)), c.r - c.b, c.g - (c.r + c.b) * .5);
+}
+
 #define TSR_TILE_WIDTH 12
 #if TSR_USE_SHARED_TILE
 groupshared float4 CurrentTileColor[TSR_TILE_WIDTH * TSR_TILE_WIDTH];
@@ -89,28 +101,19 @@ float LoadCurrentDepth(int2 pixel)
     return Depth.Load(int3(pixel, 0));
 }
 
-float3 ToY(float3 c)
-{
-    return float3(dot(c, float3(.25, .5, .25)), c.r - c.b, c.g - (c.r + c.b) * .5);
-}
-
 float3 FromY(float3 c)
 {
     return float3(c.x + c.y * .5 - c.z * .5, c.x + c.z * .5, c.x - c.y * .5 - c.z * .5);
 }
 
-float Cubic(float x)
+float4 CatmullRomWeights(float fraction)
 {
-    x = abs(x);
-    if (x < 1)
-    {
-        return (1.5 * x - 2.5) * x * x + 1;
-    }
-    if (x < 2)
-    {
-        return ((-.5 * x + 2.5) * x - 4) * x + 2;
-    }
-    return 0;
+    float square = fraction * fraction;
+    float cube = square * fraction;
+    return float4(-.5 * fraction + square - .5 * cube,
+                  1 - 2.5 * square + 1.5 * cube,
+                  .5 * fraction + 2 * square - 1.5 * cube,
+                  -.5 * square + .5 * cube);
 }
 
 float4 Reconstruct(float2 uv)
@@ -118,113 +121,134 @@ float4 Reconstruct(float2 uv)
     float2 position = uv * Extent.xy - .5;
     int2 base = int2(floor(position));
     float2 fraction = frac(position);
-    float4 sum = 0;
-    float weights = 0;
-    [unroll] for (int y = -1; y <= 2; ++y)
+    float4 weightsX = CatmullRomWeights(fraction.x);
+    float4 weightsY = CatmullRomWeights(fraction.y);
+    int2 maximumPixel = int2(Extent.xy) - 1;
+    float4 color = 0;
+    float4 supportMin = 1e20;
+    float4 supportMax = -1e20;
+    bool veryLowResolution = any(Extent.xy < Extent.zw * .2);
+    [unroll] for (int y = 0; y < 4; ++y)
     {
-        [unroll] for (int x = -1; x <= 2; ++x)
+        float4 row = 0;
+        [unroll] for (int x = 0; x < 4; ++x)
         {
-            float weight = Cubic(x - fraction.x) * Cubic(y - fraction.y);
-            int2 pixel = clamp(base + int2(x, y), 0, int2(Extent.xy) - 1);
-            sum += LoadCurrentColor(pixel) * weight;
-            weights += weight;
+            int2 pixel = clamp(base + int2(x - 1, y - 1), 0, maximumPixel);
+            float4 sampleColor = LoadCurrentColor(pixel);
+            row += sampleColor * weightsX[x];
+            if (x >= 1 && x <= 2 && y >= 1 && y <= 2 && veryLowResolution)
+            {
+                supportMin = min(supportMin, sampleColor);
+                supportMax = max(supportMax, sampleColor);
+            }
         }
+        color += row * weightsY[y];
     }
-    return max(sum / max(weights, 1e-5), 0);
+    // At more than 5x magnification the side lobes span several display pixels.
+    if (veryLowResolution)
+    {
+        color = clamp(color, supportMin, supportMax);
+    }
+    return max(color, 0);
 }
 
 float4 ReconstructHistory(float2 uv)
 {
-    // 履歴を毎フレーム線形補間すると、移動中に再構築した細部が失われる。
-    // Catmull-Rom の中央 2 タップをまとめ、9 回の読み取りで補間する。
     float2 position = uv * Extent.zw - .5;
+    float2 nearest = round(position);
+    [branch] if (all(abs(position - nearest) < .001))
+    {
+        return max(History.Load(int3(clamp(int2(nearest), 0, int2(Extent.zw) - 1), 0)), 0);
+    }
+
     float2 base = floor(position);
     float2 fraction = position - base;
-    float2 weight0 = -.5 * fraction + fraction * fraction - .5 * fraction * fraction * fraction;
-    float2 weight1 = 1 - 2.5 * fraction * fraction + 1.5 * fraction * fraction * fraction;
-    float2 weight2 = .5 * fraction + 2 * fraction * fraction - 1.5 * fraction * fraction * fraction;
-    float2 weight3 = -.5 * fraction * fraction + .5 * fraction * fraction * fraction;
-    float2 middleWeight = weight1 + weight2;
-    float2 middlePosition = base + weight2 / middleWeight;
-    float2 coordinatesX = float2(base.x - 1, base.x + 2);
-    float2 coordinatesY = float2(base.y - 1, base.y + 2);
-    float4 reconstructed = 0;
-    [unroll] for (int y = 0; y < 3; ++y)
-    {
-        float sampleY = middlePosition.y;
-        float weightY = middleWeight.y;
-        if (y != 1)
-        {
-            sampleY = coordinatesY[y / 2];
-            weightY = y == 0 ? weight0.y : weight3.y;
-        }
-        [unroll] for (int x = 0; x < 3; ++x)
-        {
-            float sampleX = middlePosition.x;
-            float weightX = middleWeight.x;
-            if (x != 1)
-            {
-                sampleX = coordinatesX[x / 2];
-                weightX = x == 0 ? weight0.x : weight3.x;
-            }
-            float2 sampleUv = (float2(sampleX, sampleY) + .5) / Extent.zw;
-            reconstructed += History.SampleLevel(LinearClamp, sampleUv, 0) * weightX * weightY;
-        }
-    }
-    return max(reconstructed, 0);
+    float4 weightsX = CatmullRomWeights(fraction.x);
+    float4 weightsY = CatmullRomWeights(fraction.y);
+    float2 middleWeight = float2(weightsX.y + weightsX.z, weightsY.y + weightsY.z);
+    float2 invExtent = rcp(Extent.zw);
+    float2 middleUv = (base + .5 + float2(weightsX.z, weightsY.z) / middleWeight) * invExtent;
+    float2 lowUv = (base - .5) * invExtent;
+    float2 highUv = (base + 2.5) * invExtent;
+
+    // Merge the two positive taps on each axis using bilinear filtering.
+    // Drop the four weak corner terms and normalize to preserve flat colors.
+    float4 reconstructed = History.SampleLevel(LinearClamp, middleUv, 0) * (middleWeight.x * middleWeight.y);
+    reconstructed += History.SampleLevel(LinearClamp, float2(lowUv.x, middleUv.y), 0) * (weightsX.x * middleWeight.y);
+    reconstructed += History.SampleLevel(LinearClamp, float2(highUv.x, middleUv.y), 0) * (weightsX.w * middleWeight.y);
+    reconstructed += History.SampleLevel(LinearClamp, float2(middleUv.x, lowUv.y), 0) * (weightsY.x * middleWeight.x);
+    reconstructed += History.SampleLevel(LinearClamp, float2(middleUv.x, highUv.y), 0) * (weightsY.w * middleWeight.x);
+    float totalWeight = 1 - (weightsX.x + weightsX.w) * (weightsY.x + weightsY.w);
+    return max(reconstructed / totalWeight, 0);
 }
 
-bool HistoryDepthMatches(float2 uv, float expectedDepth, float footprintTolerance)
+bool DepthMatches(float sampleDepth, float expectedDepth, float tolerance)
+{
+    // Reverse Z uses zero for the sky. Keep even the farthest geometry distinct.
+    return (sampleDepth > 0) == (expectedDepth > 0) && abs(sampleDepth - expectedDepth) <= tolerance;
+}
+
+float HistoryDepthTolerance(float depth)
+{
+    // Preserve the subpixel allowance at ordinary distances. In the distance,
+    // limit it to a fraction of reverse-Z depth to avoid merging distinct surfaces.
+    return max(max(2e-7, depth * .01), min(.0002, depth * .04));
+}
+
+bool HistoryDepthMatches(float2 uv, float centerDepth, float expectedDepth, float footprintTolerance,
+                         bool searchFootprint)
 {
     // 履歴深度はポイントサンプリングする。前景と空を補間すると架空の面が生まれ、
     // 輪郭の AA に必要なサブピクセルの被覆が除外されてしまう。
     // 被覆がジッターに伴って移動するため、入力サンプル 1 個分の投影範囲を覆う。
-    const float tolerance = max(max(.0002, abs(expectedDepth) * .01), footprintTolerance);
+    const float tolerance = max(HistoryDepthTolerance(expectedDepth), footprintTolerance);
+    [branch] if (DepthMatches(centerDepth, expectedDepth, tolerance))
+    {
+        return true;
+    }
+    if (!searchFootprint)
+    {
+        return false;
+    }
     const int2 maximumPixel = int2(Extent.zw) - 1;
-    const int2 center = clamp(int2(uv * Extent.zw), 0, maximumPixel);
-    float difference = abs(HistoryDepth.Load(int3(center, 0)) - expectedDepth);
+    bool matches = false;
     [unroll] for (int y = -1; y <= 1; y += 2)
     {
         [unroll] for (int x = -1; x <= 1; x += 2)
         {
             const float2 sampleUv = uv + float2(x, y) / Extent.xy;
             const int2 samplePixel = clamp(int2(sampleUv * Extent.zw), 0, maximumPixel);
-            difference = min(difference, abs(HistoryDepth.Load(int3(samplePixel, 0)) - expectedDepth));
+            matches = DepthMatches(HistoryDepth.Load(int3(samplePixel, 0)), expectedDepth, tolerance) || matches;
         }
     }
-    return difference <= tolerance;
+    return matches;
 }
-[numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint lane : SV_GroupIndex) {
-#if TSR_USE_SHARED_TILE
-    PrepareCurrentTile(group.xy, lane);
-#endif
-    if (any(id.xy >= uint2(Extent.zw)))
-    {
-        return;
-    }
-    float2 uv = (id.xy + .5) / Extent.zw;
-    float2 source = uv + Jitter.xy;
-    int2 pixel = clamp(int2(source * Extent.xy), 0, int2(Extent.xy) - 1);
-    float4 current = Reconstruct(source);
-    float currentLuma = dot(current.rgb, float3(.2126, .7152, .0722));
-    float depth = LoadCurrentDepth(pixel);
-    OutputDepth[id.xy] = depth;
-    OutputDetail[id.xy] = float2(currentLuma, 0);
-    // 以下の全ての除外経路で、空間再構築をフォールバックとして保つ。
-    Output[id.xy] = current;
-    if (Parameters.x < .5)
-    {
-        return;
-    }
+struct Neighborhood
+{
+    int2 VelocityPixel;
+    float Nearest;
+    float3 MinimumColor;
+    float3 MaximumColor;
+    float3 Mean;
+    float3 Sigma;
+    float3 CenterColor;
+    float4 CardinalLuma;
+    float4 CardinalDepth;
+    float2 EdgeNormal;
+};
 
+Neighborhood GatherNeighborhood(int2 pixel, float depth, bool directionalSupport)
+{
     int2 velocityPixel = pixel;
     float nearest = depth;
     float3 minimumColor = 1e20;
     float3 maximumColor = -1e20;
     float3 mean = 0;
     float3 square = 0;
+    float3 centerColor = LoadCurrentColor(pixel).rgb;
     float4 cardinalLuma = 0; // 3x3 のタップから再利用する左、右、上、下。
     float4 cardinalDepth = depth;
+    float4 cornerLuma = 0; // 左上、右上、左下、右下。
     [unroll] for (int y = -1; y <= 1; ++y)
     {
         [unroll] for (int x = -1; x <= 1; ++x)
@@ -253,6 +277,10 @@ bool HistoryDepthMatches(float2 uv, float expectedDepth, float footprintToleranc
                 velocityPixel = neighbor;
             }
             float3 color = ToY(LoadCurrentColor(neighbor).rgb);
+            if (x != 0 && y != 0)
+            {
+                cornerLuma[y + 1 + (x + 1) / 2] = color.x;
+            }
             if (x == -1 && y == 0)
             {
                 cardinalLuma.x = color.x;
@@ -277,15 +305,80 @@ bool HistoryDepthMatches(float2 uv, float expectedDepth, float footprintToleranc
     }
     mean /= 9;
     float3 sigma = sqrt(max(square / 9 - mean * mean, 0));
+    float2 edgeNormal = 0;
+    [branch] if (directionalSupport)
+    {
+        float2 diagonals = cornerLuma.wy - cornerLuma.xz;
+        float2 gradient = 2 * (cardinalLuma.yw - cardinalLuma.xz) +
+                          float2(diagonals.x + diagonals.y, diagonals.x - diagonals.y);
+        float contrast = max(maximumColor.x - minimumColor.x, .01);
+        float gradientSq = dot(gradient, gradient);
+        float edgeConfidence = saturate((gradientSq / (16 * contrast * contrast) - .25) * 4);
+        edgeNormal = gradient * rsqrt(max(gradientSq, 1e-8)) * sqrt(edgeConfidence);
+    }
     minimumColor = max(minimumColor, mean - 1.5 * sigma);
     maximumColor = min(maximumColor, mean + 1.5 * sigma);
+    Neighborhood result;
+    result.VelocityPixel = velocityPixel;
+    result.Nearest = nearest;
+    result.MinimumColor = minimumColor;
+    result.MaximumColor = maximumColor;
+    result.Mean = mean;
+    result.Sigma = sigma;
+    result.CenterColor = centerColor;
+    result.CardinalLuma = cardinalLuma;
+    result.CardinalDepth = cardinalDepth;
+    result.EdgeNormal = edgeNormal;
+    return result;
+}
+
+float4 Resolve(float2 uv, out float outputDepth, out float2 outputDetail)
+{
+    float2 source = uv + Jitter.xy;
+    int2 pixel = clamp(int2(source * Extent.xy), 0, int2(Extent.xy) - 1);
+    float4 current = Reconstruct(source);
+    float currentLuma = dot(current.rgb, float3(.2126, .7152, .0722));
+    float depth = LoadCurrentDepth(pixel);
+    outputDepth = depth;
+    outputDetail = float2(currentLuma, 0);
+    if (Parameters.x < .5)
+    {
+        return current;
+    }
+
+    bool subpixelAA = Parameters.z > .5;
+    bool directionalSupport = subpixelAA && all(Extent.xy <= Extent.zw * .25);
+    Neighborhood neighborhood = GatherNeighborhood(pixel, depth, directionalSupport);
+    int2 velocityPixel = neighborhood.VelocityPixel;
+    float nearest = neighborhood.Nearest;
+    float3 minimumColor = neighborhood.MinimumColor;
+    float3 maximumColor = neighborhood.MaximumColor;
+    float3 mean = neighborhood.Mean;
+    float3 sigma = neighborhood.Sigma;
+    float3 centerColor = neighborhood.CenterColor;
+    float4 cardinalLuma = neighborhood.CardinalLuma;
+    float4 cardinalDepth = neighborhood.CardinalDepth;
 
     // 速度には投影ジッターを含め、履歴はジッターなしで保存する。
     float2 motion = Velocity.Load(int3(velocityPixel, 0)).zw;
+    float separation = max(2e-7, abs(depth) * .02);
+    bool differentSurfaceMotion = false;
+    [branch] if (Parameters.z > .5 && nearest > depth + separation)
+    {
+        float2 surfaceMotion = Velocity.Load(int3(pixel, 0)).zw;
+        float2 motionDifference = (surfaceMotion - motion) * Extent.zw;
+        // Dilation protects subpixel coverage, but a moving foreground object
+        // must not drag the history of the background surface behind it.
+        if (all(isfinite(surfaceMotion)) && (!all(isfinite(motion)) || dot(motionDifference, motionDifference) > 1))
+        {
+            motion = surfaceMotion;
+            differentSurfaceMotion = true;
+        }
+    }
     float2 oldUv = uv - motion + Jitter.xy - Jitter.zw;
     if (!all(isfinite(motion)) || any(oldUv <= 0) || any(oldUv >= 1))
     {
-        return;
+        return current;
     }
     float motionPixels = length((motion - Jitter.xy + Jitter.zw) * Extent.zw);
     float reactive = 0;
@@ -305,77 +398,87 @@ bool HistoryDepthMatches(float2 uv, float expectedDepth, float footprintToleranc
             reactive = max(reactive, (1 - saturate(adjacentRevealage)) * .5 * saturate(motionPixels));
         }
     }
-    float separation = max(1e-6, abs(depth) * .02);
     bool thinDepthRidge =
         depth > 0.0f && ((cardinalDepth.x < depth - separation && cardinalDepth.y < depth - separation) ||
                          (cardinalDepth.z < depth - separation && cardinalDepth.w < depth - separation));
-    bool observedThinGeometry =
-        Reconstruction.y > .5 && Parameters.w > .5 && thinDepthRidge && motionPixels < .25 && reactive == 0;
+    bool canRetainThinGeometry = Reconstruction.y > .5 && Parameters.w > .5 &&
+                                 motionPixels < .25 && reactive == 0 && !differentSurfaceMotion;
+    bool observedThinGeometry = canRetainThinGeometry && thinDepthRidge;
     // 色の履歴を再利用できない、新しく現れたサンプルでも初期値を与える。
     if (observedThinGeometry)
     {
-        OutputDetail[id.xy] = float2(currentLuma, 1.8);
+        outputDetail.y = 1.8;
     }
-    float4 world = mul(float4(source * float2(2, -2) + float2(-1, 1), depth, 1), InvCurrent);
-    if (depth > 0.0f)
+    float footprintTolerance = 0;
+    if (Reconstruction.x > .5 && depth > 0)
     {
-        if (world.w <= 0.0f)
+        // NDC depth is affine on a continuous projected plane. Evaluate it at
+        // the output sample's position so jitter does not move the stored surface.
+        float2 curvature = abs(cardinalDepth.xz + cardinalDepth.yw - 2 * depth);
+        float2 gradient = .5 * (cardinalDepth.yw - cardinalDepth.xz);
+        float planarityTolerance = max(2e-7, depth * .0005);
+        bool planar = all(curvature < planarityTolerance) && all(cardinalDepth > 0);
+        if (planar && all(abs(gradient) < depth * .1))
         {
-            return;
+            float2 offset = clamp(source * Extent.xy - (float2(pixel) + .5), -.5, .5);
+            outputDepth = saturate(depth + dot(gradient, offset));
+            footprintTolerance = abs(gradient.x) + abs(gradient.y) + planarityTolerance;
         }
-        world /= world.w;
+    }
+#if TSR_STATIC_DEPTH_PROJECTION
+    float expected = outputDepth;
+#else
+    float expected = 0;
+    float4 world = mul(float4(source * float2(2, -2) + float2(-1, 1), outputDepth, 1), InvCurrent);
+    if (depth > 0 && world.w <= 0)
+    {
+        return current;
     }
     // 背景は w = 0 の方向のまま再投影し、カメラ移動による視差を与えない。
     float4 previous = mul(world, Previous);
-    float expected = previous.z / max(previous.w, 1e-8);
-    bool subpixelAA = Parameters.z > .5;
-    float footprintTolerance = 0;
-    if (Reconstruction.x > .5 && depth > 0.0f)
+    if (previous.w <= 0 || !all(isfinite(previous.zw)))
     {
-        // 透視投影の NDC 深度は平面上でアフィンとなる。対称で連続した
-        // 深度勾配だけが入力サンプルの投影範囲を広げられる。
-        // 輪郭や幅の狭い前景物体では、厳密な除外を保つ。
-        float2 curvature = abs(cardinalDepth.xz + cardinalDepth.yw - 2 * depth);
-        float2 slope = .5 * abs(cardinalDepth.yw - cardinalDepth.xz);
-        float planarityTolerance = max(2e-6, abs(depth) * .0005);
-        bool planar = all(curvature < planarityTolerance) && all(cardinalDepth > 0.0f);
-        if (planar && all(slope < abs(depth) * .1))
+        return current;
+    }
+    if (depth > 0)
+    {
+        expected = previous.z / previous.w;
+        if (expected <= 0 || expected > 1 || !isfinite(expected))
         {
-            footprintTolerance = slope.x + slope.y + planarityTolerance;
+            return current;
         }
     }
+#endif
+    int2 historyPixel = clamp(int2(oldUv * Extent.zw), 0, int2(Extent.zw) - 1);
+    float oldDepth = HistoryDepth.Load(int3(historyPixel, 0));
     bool depthMatches;
     if (subpixelAA)
     {
-        depthMatches = HistoryDepthMatches(oldUv, expected, footprintTolerance);
+        // At independently moving boundaries a matching corner cannot validate the center color.
+        depthMatches = HistoryDepthMatches(oldUv, oldDepth, expected, footprintTolerance, !differentSurfaceMotion);
     }
     else
     {
-        float oldDepth = HistoryDepth.SampleLevel(LinearClamp, oldUv, 0);
-        depthMatches = abs(oldDepth - expected) <= max(.0002, abs(expected) * .01);
+        float filteredDepth = HistoryDepth.SampleLevel(LinearClamp, oldUv, 0);
+        depthMatches = DepthMatches(filteredDepth, expected, HistoryDepthTolerance(expected));
     }
-    if (previous.w <= 0)
+    if (canRetainThinGeometry)
     {
-        return;
-    }
-    if (Reconstruction.y > .5 && Parameters.w > .5 && motionPixels < .25 && reactive == 0)
-    {
-        int2 historyPixel = clamp(int2(oldUv * Extent.zw), 0, int2(Extent.zw) - 1);
         float2 previousDetail = DetailHistory.Load(int3(historyPixel, 0));
         // [-1,1] を超える値は、過去に観測した深度の稜線を示す。
         // 観測がないたびに小数部分の信頼度を減衰させ、速度が同じまま
         // 実際の細い物体が消えた場合に、保持期間を制限する。
         float confidence = max(abs(previousDetail.y) - 1, 0);
-        float oldDepth = HistoryDepth.Load(int3(historyPixel, 0));
         if (confidence > .1 && oldDepth > depth + separation && nearest <= oldDepth + separation)
         {
             float4 retained = History.SampleLevel(LinearClamp, oldUv, 0);
             if (all(isfinite(retained)))
             {
-                Output[id.xy] = float4(lerp(current.rgb, retained.rgb, .8), current.a);
-                OutputDepth[id.xy] = oldDepth;
-                OutputDetail[id.xy] = float2(currentLuma, sign(previousDetail.y) * (1 + confidence * .6));
-                return;
+                outputDepth = oldDepth;
+                float smallestScale = min(Extent.x / Extent.z, Extent.y / Extent.w);
+                float confidenceDecay = lerp(.72, .6, saturate((smallestScale - .15) / .05));
+                outputDetail.y = sign(previousDetail.y) * (1 + confidence * confidenceDecay);
+                return float4(lerp(current.rgb, retained.rgb, .8), current.a);
             }
         }
         // 新しく観測したサブピクセルの稜線は、最大の明るさで再開せず、
@@ -387,12 +490,12 @@ bool HistoryDepthMatches(float2 uv, float expectedDepth, float footprintToleranc
     }
     if (!depthMatches)
     {
-        return;
+        return current;
     }
     float4 history = ReconstructHistory(oldUv);
     if (!all(isfinite(history)))
     {
-        return;
+        return current;
     }
     float detailProtection = 0;
     float detailLock = 0;
@@ -411,7 +514,7 @@ bool HistoryDepthMatches(float2 uv, float expectedDepth, float footprintToleranc
         float direction = sign(previousDetail.y);
         if (relativeChange > .05)
         {
-            float centerLuma = ToY(LoadCurrentColor(pixel).rgb).x;
+            float centerLuma = ToY(centerColor).x;
             float horizontalRidge = (centerLuma - cardinalLuma.x) * (centerLuma - cardinalLuma.y);
             float verticalRidge = (centerLuma - cardinalLuma.z) * (centerLuma - cardinalLuma.w);
             // 局所コントラストを使い、影の中の細線にも明るい細線と同じロックを与える。
@@ -424,10 +527,10 @@ bool HistoryDepthMatches(float2 uv, float expectedDepth, float footprintToleranc
             direction = sign(change);
         }
         float stabilityEligibility = saturate(1 - motionPixels) * (1 - reactive);
-        OutputDetail[id.xy] = float2(currentLuma, direction * instability * stabilityEligibility);
+        outputDetail.y = direction * instability * stabilityEligibility;
         if (observedThinGeometry)
         {
-            OutputDetail[id.xy] = float2(currentLuma, (direction == 0 ? 1 : direction) * 1.8);
+            outputDetail.y = (direction == 0 ? 1 : direction) * 1.8;
         }
         // 近傍が平坦な色へ変わるとき、消えかけた細線を保護する。
         // 十分にサンプリングされた輪郭では、元の鮮明な解決を維持する。
@@ -449,20 +552,36 @@ bool HistoryDepthMatches(float2 uv, float expectedDepth, float footprintToleranc
         minimumColor -= noiseAllowance;
         maximumColor += noiseAllowance;
     }
-    float3 clippedHistory = clamp(ToY(history.rgb), minimumColor, maximumColor);
-    clippedHistory = lerp(clippedHistory, ToY(history.rgb), detailProtection);
-    float neighborhoodReaction = saturate(abs(ToY(history.rgb).x - clippedHistory.x) / max(abs(clippedHistory.x), .05));
+    float3 historyY = ToY(history.rgb);
+    float3 clippedHistory = lerp(clamp(historyY, minimumColor, maximumColor), historyY, detailProtection);
+    float neighborhoodReaction = saturate(abs(historyY.x - clippedHistory.x) / max(abs(clippedHistory.x), .05));
     float historyLuma = dot(history.rgb, float3(.2126, .7152, .0722));
     float legacyReaction = saturate(abs(currentLuma - historyLuma) / max(max(currentLuma, historyLuma), .05));
     reactive = max(reactive, subpixelAA ? neighborhoodReaction : legacyReaction);
-    float stillness = subpixelAA ? exp2(-motionPixels * .25) * (1 - reactive) : 0;
-    // 入力解像度が低い場合、元のサンプルが出力ピクセル数個分離れることがある。
-    // 毎フレーム 5 倍に拡大したキュービックの輪郭を平均せず、実際の位置を蓄積する。
+    float motionDecay = .25;
+    if (subpixelAA && footprintTolerance > 0 && DepthMatches(oldDepth, expected, max(2e-7, expected * .01)))
+    {
+        // A reprojected continuous surface can accumulate real samples even during a camera pan.
+        motionDecay = .125;
+    }
+    float stillness = subpixelAA ? exp2(-motionPixels * motionDecay) * (1 - reactive) : 0;
+    // Low-resolution samples can be several output pixels apart. Accumulate each
+    // sample chiefly at its original location instead of integrating prefiltered edges.
     // 移動したピクセルと除外したピクセルでは、空間再構築を維持する。
     float2 sampleDistance = ((float2(pixel) + .5) / Extent.xy - source) * Extent.zw;
-    float sampleConfidence = exp2(-.5 * dot(sampleDistance, sampleDistance));
-    // 5 倍拡大時、遠いサンプルにも固定の重みを与えると、輪郭に低解像度の
-    // 階段が混ざる。静止中は実際のサンプル位置の近くで主に被覆を更新する。
+    float sampleDistanceSq = dot(sampleDistance, sampleDistance);
+    float normalization = 1;
+    if (directionalSupport && !thinDepthRidge)
+    {
+        // Share more samples along a strong edge while keeping its normal width.
+        // Normalize the kernel so the wider tangent does not increase overall history response.
+        float2 edgeTangent = float2(-neighborhood.EdgeNormal.y, neighborhood.EdgeNormal.x);
+        float tangentDistance = dot(sampleDistance, edgeTangent);
+        const float stretch = .2;
+        sampleDistanceSq = max(0, sampleDistanceSq - stretch * tangentDistance * tangentDistance);
+        normalization = sqrt(1 - stretch * dot(edgeTangent, edgeTangent));
+    }
+    float sampleConfidence = exp2(-.5 * sampleDistanceSq) * normalization;
     float currentWeight = lerp(.08, .0001 + .12 * sampleConfidence, stillness);
     if (stablePlane)
     {
@@ -470,6 +589,28 @@ bool HistoryDepthMatches(float2 uv, float expectedDepth, float footprintToleranc
     }
     currentWeight *= lerp(1, .25, detailLock);
     float weight = (1 - currentWeight) * (1 - reactive) * exp2(-motionPixels * .04);
-    float3 temporalSample = lerp(current.rgb, LoadCurrentColor(pixel).rgb, stillness);
-    Output[id.xy] = float4(lerp(temporalSample, FromY(clippedHistory), weight), current.a);
+    float3 temporalSample = lerp(current.rgb, centerColor, stillness);
+    return float4(max(lerp(temporalSample, FromY(clippedHistory), weight), 0), current.a);
 }
+
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
+{
+#if TSR_USE_SHARED_TILE
+    PrepareCurrentTile(group.xy, lane);
+#endif
+    if (any(id.xy >= uint2(Extent.zw)))
+    {
+        return;
+    }
+    float depth;
+    float2 detail;
+    float4 color = Resolve((id.xy + .5) / Extent.zw, depth, detail);
+    Output[id.xy] = color;
+#ifdef TSR_WRITE_DISPLAY
+    DisplayOutput[id.xy] = color;
+#endif
+    OutputDepth[id.xy] = depth;
+    OutputDetail[id.xy] = detail;
+}
+

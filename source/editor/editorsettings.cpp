@@ -2142,6 +2142,7 @@ void ImGuiManager::LoadProjectSettings()
         return;
     }
     LocalHeightFog::Clear();
+    float resolutionScale = RenderConfiguration::GetResolutionScale();
     string line;
     while (getline(stream, line))
     {
@@ -2172,7 +2173,7 @@ void ImGuiManager::LoadProjectSettings()
             }
             else if (key == "resolution_scale")
             {
-                RenderConfiguration::SetResolutionScale(stof(value));
+                resolutionScale = stof(value);
             }
             else if (key == "upscale_mode")
             {
@@ -2441,6 +2442,7 @@ void ImGuiManager::LoadProjectSettings()
         ApplyReleaseRenderingSettings();
     }
     ApplyEnvironmentRenderingOverrides();
+    RenderConfiguration::SetResolutionScale(resolutionScale);
     CloudRenderer::GetSettings().Validate();
     if (auto* physics = SystemManager::GetSystem<PhysicsSystem>())
     {

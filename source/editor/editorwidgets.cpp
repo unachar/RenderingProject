@@ -128,8 +128,10 @@ namespace EditorWidgets
         int resolutionPercent = static_cast<int>(roundf(resolutionScale * 100.0f));
         ImGui::BeginDisabled(vendorUpscaler && quality != UpscaleQuality::Custom);
         // DLSS は 1/3（Ultra Performance）未満を受け付けず Bilateral に落ちてぼやけるので 34% 以上に制限する。
-        const int minimumResolutionPercent = mode == static_cast<int>(UpscaleMode::Dlss) ? 34 : 20;
-        if (resolutionPercent < minimumResolutionPercent)
+        const bool isDlss = mode == static_cast<int>(UpscaleMode::Dlss);
+        const int minimumResolutionPercent =
+            isDlss ? 34 : static_cast<int>(roundf(RenderConfiguration::GetMinimumResolutionScale() * 100.0f));
+        if (isDlss && resolutionPercent < minimumResolutionPercent)
         {
             ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.2f, 1.0f), "DLSS の下限（34%%）未満のため Bilateral になっています");
         }

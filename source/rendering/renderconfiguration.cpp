@@ -6,6 +6,7 @@
 #include "componentmanager.h"
 #include "world.h"
 #include "psomanager.h"
+#include "renderersettings.h"
 
 void RenderConfiguration::Resize(UINT width, UINT height)
 {
@@ -229,9 +230,14 @@ void RenderConfiguration::SetHdr(bool enabled)
     m_HasPendingHdr = true;
 }
 
+float RenderConfiguration::GetMinimumResolutionScale()
+{
+    return RendererSettings::GetUpscaleMode() == UpscaleMode::Tsr ? 0.15f : 0.20f;
+}
+
 void RenderConfiguration::SetResolutionScale(float scale)
 {
-    const float clampedScale = clamp(scale, 0.20f, 1.0f); // FSR / NIS（多段）とも 20% まで
+    const float clampedScale = clamp(scale, GetMinimumResolutionScale(), 1.0f);
     if (fabsf(GetResolutionScale() - clampedScale) < 0.0001f)
     {
         return;
@@ -242,6 +248,11 @@ void RenderConfiguration::SetResolutionScale(float scale)
 
 void RenderConfiguration::ApplyPendingResolutionScale()
 {
+    const float minimumScale = GetMinimumResolutionScale();
+    if (GetResolutionScale() < minimumScale)
+    {
+        SetResolutionScale(minimumScale);
+    }
     if (!m_HasPendingResolutionScale)
     {
         return;

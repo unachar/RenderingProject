@@ -57,6 +57,8 @@ namespace
         double GpuMs = 0;
         double CpuMs = 0;
         UINT TimingFrames = 0;
+        double TsrGpuMs = 0;
+        UINT TsrTimingFrames = 0;
     };
 
     array<Measurement, CaseCount> measurements;
@@ -114,6 +116,7 @@ namespace
 
     void Initialize()
     {
+        RenderProfiler::SetEnabled(true);
         char run[96]{};
         GetEnvironmentVariableA("DX12_TEMPORAL_RUN", run, sizeof(run));
         directory = filesystem::path("build/temporal-lighting") / (run[0] ? run : "manual");
@@ -352,6 +355,16 @@ void TemporalLightingValidation::AfterFrame(uint64_t frame)
             measured.GpuMs += timing.GpuRenderMs;
             measured.CpuMs += timing.CpuFrameMs;
             ++measured.TimingFrames;
+            for (const auto& pass : timing.Passes)
+            {
+                if (pass.Name == "Custom TSR" &&
+                    RenderMeasurement::IsGpuTimingComplete(pass.GpuEvents, pass.GpuSamples, timing.DroppedGpuEvents))
+                {
+                    measured.TsrGpuMs += pass.GpuMs;
+                    ++measured.TsrTimingFrames;
+                    break;
+                }
+            }
         }
     }
     if (frame % FramesPerCase < Warmup)
@@ -442,7 +455,9 @@ bool TemporalLightingValidation::Finish()
 {
     ofstream report(directory / "summary.csv");
     report
-        << "case,mode,angle,input_width,input_height,frames,gi_mean,gi_rms,shadow_mean,shadow_rms,output_mean,output_rms,gpu_ms,cpu_ms,timing_frames,raw_mean,raw_rms,raw_coherent_rms\n";
+        << "case,mode,angle,input_width,input_height,frames,gi_mean,gi_rms,shadow_mean,shadow_rms,"
+           "output_mean,output_rms,gpu_ms,cpu_ms,timing_frames,raw_mean,raw_rms,raw_coherent_rms,"
+           "tsr_gpu_ms,tsr_timing_frames\n";
     report << setprecision(10);
     for (UINT phase = 0; phase < CaseCount; ++phase)
     {
@@ -463,7 +478,12 @@ bool TemporalLightingValidation::Finish()
                << gi.second << ',' << shadow.first << ',' << shadow.second << ',' << output.first << ','
                << output.second << ',' << measured.GpuMs / (std::max)(measured.TimingFrames, 1u) << ','
                << measured.CpuMs / (std::max)(measured.TimingFrames, 1u) << ',' << measured.TimingFrames << ','
-               << raw.first << ',' << raw.second << ',' << sqrt((std::max)(0., coherentVariance)) << '\n';
+               << raw.first << ',' << raw.second << ',' << sqrt((std::max)(0., coherentVariance)) << ',';
+        if (measured.TsrTimingFrames > 0)
+        {
+            report << measured.TsrGpuMs / measured.TsrTimingFrames;
+        }
+        report << ',' << measured.TsrTimingFrames << '\n';
     }
     Check(lastFrame >= FramesPerCase * CaseCount - 1, "complete all angles and upscalers");
     failures += RenderCapture::ReportGraphicsErrors();
