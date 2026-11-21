@@ -410,7 +410,7 @@ namespace
             clear.Color[2] = kMekakureMaskClear[2];
             clear.Color[3] = kMekakureMaskClear[3];
             if (FAILED(device->CreateCommittedResource(&heapProps, D3D12_HEAP_FLAG_NONE, &desc,
-                                                       D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, &clear,
+                                                       D3D12FixBufferState(&heapProps, &desc, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE), &clear,
                                                        IID_PPV_ARGS(&gpu.Mask))))
             {
                 return false;
@@ -1921,3 +1921,4 @@ void ModelDrawBackend::Draw(RenderPass renderPass, bool receivingPostProcessOnly
     }
 
 }
+

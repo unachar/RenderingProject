@@ -28,7 +28,7 @@ namespace ProcStudio
             {
                 description.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
             }
-            if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &description, state, nullptr,
+            if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &description, D3D12FixBufferState(&heap, &description, state), nullptr,
                                                        IID_PPV_ARGS(&output))))
             {
                 error = "GPU texture buffer allocation failed";
@@ -325,3 +325,4 @@ namespace ProcStudio
         return generator.Readback(image, error);
     }
 }
+

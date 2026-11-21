@@ -1,4 +1,4 @@
-﻿#include "pch.h"
+#include "pch.h"
 #include "niagarascene.h"
 #include "niagara.h"
 #include "niagararenderer.h"
@@ -119,7 +119,7 @@ namespace
                 const auto buffer = CD3DX12_RESOURCE_DESC::Buffer(bytes);
                 ComPtr<ID3D12Resource> replacement;
                 if (SUCCEEDED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buffer,
-                                    D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&replacement))))
+                                    D3D12FixBufferState(&heap, &buffer, D3D12_RESOURCE_STATE_COPY_DEST), nullptr, IID_PPV_ARGS(&replacement))))
                 {
                     slot.Buffer = std::move(replacement);
                     slot.Size = bytes;
@@ -760,3 +760,4 @@ bool NiagaraScene::DrawInspector(EntityID entity)
     }
     return changed;
 }
+

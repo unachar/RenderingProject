@@ -248,7 +248,7 @@ namespace
         clear.Color[2] = 0.16f;
         clear.Color[3] = 1;
         if (FAILED(device->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &target,
-                                                   D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, &clear,
+                                                   D3D12FixBufferState(&defaultHeap, &target, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE), &clear,
                                                    IID_PPV_ARGS(&Target))))
         {
             Error = "Failed to create material preview target";
@@ -259,7 +259,7 @@ namespace
         clear.Format = target.Format;
         clear.DepthStencil.Depth = 0.0f;
         if (FAILED(device->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &target,
-                                                   D3D12_RESOURCE_STATE_DEPTH_WRITE, &clear, IID_PPV_ARGS(&Depth))))
+                                                   D3D12FixBufferState(&defaultHeap, &target, D3D12_RESOURCE_STATE_DEPTH_WRITE), &clear, IID_PPV_ARGS(&Depth))))
         {
             Error = "Failed to create preview depth";
             Target.Reset();
@@ -1325,6 +1325,7 @@ uint64_t ThumbnailPreviewContext::MemoryBytes() const
     }
     return bytes;
 }
+
 
 
 

@@ -2,6 +2,7 @@
 
 #include <windows.h>
 #include <d3d12.h>
+#include "../d3d12bufferstate.h"
 #include <wrl.h>
 #include <imgui.h>
 
@@ -206,7 +207,7 @@ class RenderProfiler final
         const D3D12_HEAP_PROPERTIES heap = ReadbackHeapProperties();
         const D3D12_RESOURCE_DESC description = BufferDescription(sizeInBytes);
         return SUCCEEDED(device->CreateCommittedResource(
-            &heap, D3D12_HEAP_FLAG_NONE, &description, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&output)));
+            &heap, D3D12_HEAP_FLAG_NONE, &description, D3D12FixBufferState(&heap, &description, D3D12_RESOURCE_STATE_COPY_DEST), nullptr, IID_PPV_ARGS(&output)));
     }
 
     static bool EnsureGpuResources(ID3D12Device* device, ID3D12CommandQueue* queue)
@@ -1035,3 +1036,4 @@ class RenderProfiler final
         ImGui::End();
     }
 };
+

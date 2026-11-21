@@ -192,7 +192,7 @@ bool SpatialUpscaler::Resize(UINT outputWidth, UINT outputHeight, DXGI_FORMAT fo
     auto desc = CD3DX12_RESOURCE_DESC::Tex2D(format, outputWidth, outputHeight, 1, 1, 1, 0,
                                              D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
     HRESULT hr = g_Device->CreateCommittedResource(&heapProperties, D3D12_HEAP_FLAG_NONE, &desc,
-                                                   D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, nullptr,
+                                                   D3D12FixBufferState(&heapProperties, &desc, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE), nullptr,
                                                    IID_PPV_ARGS(&g_FsrScratch));
     if (FAILED(hr))
     {
@@ -491,3 +491,4 @@ bool SpatialUpscaler::ExecuteRcas(ID3D12GraphicsCommandList* commandList, D3D12_
     commandList->Dispatch((outputWidth + 15u) / 16u, (outputHeight + 15u) / 16u, 1);
     return true;
 }
+

@@ -1,4 +1,4 @@
-﻿#include "pch.h"
+#include "pch.h"
 #include "niagaragpu.h"
 #include "niagaragpugraph.h"
 #include "graphicsdevice.h"
@@ -177,11 +177,11 @@ namespace Niagara
                                                             IID_PPV_ARGS(&newUpload)),
                         "upload buffer", diagnostic) ||
                 !Result(gpu.Device->CreateCommittedResource(&standard, D3D12_HEAP_FLAG_NONE, &uav,
-                                                            D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                            D3D12FixBufferState(&standard, &uav, D3D12_RESOURCE_STATE_COPY_DEST), nullptr,
                                                             IID_PPV_ARGS(&newBuffer)),
                         "simulation buffer", diagnostic) ||
                 !Result(gpu.Device->CreateCommittedResource(&readback, D3D12_HEAP_FLAG_NONE, &resource,
-                                                            D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                            D3D12FixBufferState(&readback, &resource, D3D12_RESOURCE_STATE_COPY_DEST), nullptr,
                                                             IID_PPV_ARGS(&newReadback)),
                         "readback buffer", diagnostic))
             {
@@ -645,3 +645,4 @@ float t=saturate(p.PositionAge.w/max(p.VelocityLifetime.w,1.0/60.0));
         }
     }
 }
+

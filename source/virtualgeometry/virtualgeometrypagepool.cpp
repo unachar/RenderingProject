@@ -1,3 +1,4 @@
+#include "../d3d12bufferstate.h"
 #include "virtualgeometrypagepool.h"
 #include <cstring>
 #include <stdexcept>
@@ -29,7 +30,7 @@ namespace VirtualGeometryStreaming
             description.SampleDesc.Count = 1;
             description.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
             Microsoft::WRL::ComPtr<ID3D12Resource> resource;
-            Check(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &description, state, nullptr,
+            Check(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &description, D3D12FixBufferState(&heap, &description, state), nullptr,
                                                   IID_PPV_ARGS(&resource)));
             return resource;
         }
@@ -181,3 +182,4 @@ namespace VirtualGeometryStreaming
         Shutdown();
     }
 } // 名前空間 VirtualGeometryStreaming の終わり。
+

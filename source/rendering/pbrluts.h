@@ -163,7 +163,7 @@ class PbrLuts final
     {
         const auto heap = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_DEFAULT);
         const auto desc = CD3DX12_RESOURCE_DESC::Tex2D(format, size, size, 1, 1);
-        if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST,
+        if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12FixBufferState(&heap, &desc, D3D12_RESOURCE_STATE_COPY_DEST),
                                                    nullptr, IID_PPV_ARGS(texture.ReleaseAndGetAddressOf()))))
         {
             return false;
@@ -185,3 +185,4 @@ class PbrLuts final
                                           RendererState::g_kQUALITY_DESCRIPTOR_START + index, s_Increment));
     }
 };
+

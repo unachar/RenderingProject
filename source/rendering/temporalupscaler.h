@@ -386,7 +386,7 @@ class TemporalUpscaler final
             const auto description = CD3DX12_RESOURCE_DESC::Tex2D(historyFormat, width, height, 1, 1, 1, 0,
                                                                   D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
             return SUCCEEDED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &description,
-                                                             D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, nullptr,
+                                                             D3D12FixBufferState(&heap, &description, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE), nullptr,
                                                              IID_PPV_ARGS(&resource)));
         };
         for (UINT i = 0; i < 2; ++i)
@@ -427,4 +427,5 @@ class TemporalUpscaler final
     static inline bool s_ThinGeometry = true;
     static inline float s_Sharpness = 0.5f;
 };
+
 

@@ -41,7 +41,7 @@ namespace ProcStudio
         const auto allocate = [&](UINT64 bytes, ComPtr<ID3D12Resource>& resource) {
             const auto description = CD3DX12_RESOURCE_DESC::Buffer(bytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
             return device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &description,
-                                                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr,
+                                                    D3D12_RESOURCE_STATE_COMMON, nullptr,
                                                     IID_PPV_ARGS(&resource));
         };
         if (SUCCEEDED(result))
@@ -92,7 +92,7 @@ namespace ProcStudio
             const auto heap = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_DEFAULT);
             const auto description = CD3DX12_RESOURCE_DESC::Buffer(32, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
             result = device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &description,
-                D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&m_FallbackRequests));
+                D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&m_FallbackRequests));
         }
         if (FAILED(result))
         {

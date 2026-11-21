@@ -65,6 +65,15 @@ float4 LoadSceneDisplacement(ByteAddressBuffer materials, uint materialId)
 //   BoundsExtents.w / LocalExtents.w / asfloat(VisibilityPadding.x) : モデルのローカル AABB 中心
 // 全セクションが同じ中心・距離を持つので、エンティティ内で判定が揃う。
 #define GPU_INSTANCE_IMPOSTOR_READY 32u
+
+// チャンク Plane（ワールド連続の高さ。Flags ビット6）。ビット5（インポスター）と同時には立たない。
+//   BoundsExtents.w / LocalExtents.w : 高さマップの UV オフセット（タイルのワールド位置から。u, v）
+// 高さは六角ストキャスティック・タイリングでサンプルする（VertexDeformationCS と同じ式）
+#define GPU_INSTANCE_CHUNK_PLANE 64u
+float2 GpuInstanceChunkUvOffset(GPUInstanceData instance)
+{
+    return float2(instance.BoundsExtents.w, instance.LocalExtents.w);
+}
 float3 GpuInstanceImpostorCenter(GPUInstanceData instance)
 {
     float3 local = float3(instance.BoundsExtents.w, instance.LocalExtents.w, asfloat(instance.VisibilityPadding.x));

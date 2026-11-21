@@ -151,6 +151,8 @@ void CullMeshlet(uint meshlet, float3 low, float3 high)
     MeshletVisible = MeshBoundsVisible(center, extents) ? 1u : 0u;
 }
 
+// MESH_VISIBILITY_NODE（TerrainMeshNodes.hlsl）：増幅シェーダー / メッシュシェーダーの入口は含めず、共通の関数だけ使う
+#ifndef MESH_VISIBILITY_NODE
 [numthreads(MeshletTriangleCount, 1, 1)] void ASMain(uint3 groupId : SV_GroupID, uint threadIndex : SV_GroupIndex) {
     uint meshlet = MeshletBase + groupId.x;
     if (MeshIndexMode >= 3u)
@@ -185,6 +187,7 @@ void CullMeshlet(uint meshlet, float3 low, float3 high)
     GroupMemoryBarrierWithGroupSync();
     DispatchMesh(MeshletVisible, 1u, 1u, AmplificationPayload);
 }
+#endif
 
 PSInput3D BuildMeshVertex(uint index)
 {
@@ -203,6 +206,7 @@ PSInput3D BuildMeshVertex(uint index)
     return output;
 }
 
+#ifndef MESH_VISIBILITY_NODE
 [outputtopology("triangle")][numthreads(MeshletTriangleCount, 1, 1)] void MSMain(in payload MeshPayload payload,
                                                                uint threadIndex : SV_GroupIndex,
                                                                out vertices PSInput3D outputVertices[MeshletElementCount],
@@ -223,3 +227,4 @@ PSInput3D BuildMeshVertex(uint index)
     outputTriangles[threadIndex] = uint3(outputBase, outputBase + 1u, outputBase + 2u);
 }
 
+#endif

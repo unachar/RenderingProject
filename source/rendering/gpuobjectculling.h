@@ -315,7 +315,7 @@ class GpuObjectCulling final
                                                        IID_PPV_ARGS(&frame.Upload))) ||
                 FAILED(frame.Upload->Map(0, &noRead, reinterpret_cast<void**>(&frame.Mapped))) ||
                 FAILED(device->CreateCommittedResource(&readbackHeap, D3D12_HEAP_FLAG_NONE, &readbackDescription,
-                                                       D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                       D3D12FixBufferState(&readbackHeap, &readbackDescription, D3D12_RESOURCE_STATE_COPY_DEST), nullptr,
                                                        IID_PPV_ARGS(&frame.Readback))))
             {
                 return false;
@@ -587,3 +587,4 @@ class GpuObjectCulling final
         s.LatestReadbackFence = newest->ReadbackFence;
     }
 };
+

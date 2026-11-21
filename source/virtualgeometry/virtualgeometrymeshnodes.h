@@ -30,6 +30,14 @@ namespace VirtualGeometryMeshNodes
         Opaque,   // GBuffer（1 回目 / 2 回目のオクルージョン）
         Velocity, // 速度バッファ
         Overdraw, // デバッグ表示（オーバードロー）
+        MeshletOpaque,   // メッシュレット経路（MeshletMeshNodes.hlsl）の GBuffer
+        MeshletVelocity, // メッシュレット経路の速度バッファ
+        GpuDrivenOpaque, // GPU 駆動 Opaque（GPUDrivenMeshNodes.hlsl）の GBuffer
+        GpuDrivenVelocity, // GPU 駆動の速度バッファ
+        GpuDrivenVisibility, // GPU 駆動のビジビリティバッファ
+        GpuDrivenOccluder,   // GPU 駆動の遮蔽物の深度（背面カリング・カラーターゲットなし）
+        TerrainGeometry,     // チャンク地形（TerrainMeshNodes.hlsl）の GBuffer
+        TerrainVisibility,   // チャンク地形のビジビリティバッファ
         Count
     };
 
@@ -39,7 +47,16 @@ namespace VirtualGeometryMeshNodes
         // 専用 PSO のピクセルシェーダーを区画に組み込む（実験的。PS の改名と mesh launch の上書きを使う。
         // 実機ではまだ確認していないため既定は無効）
         bool Specialization = false;
+        // 経路ごとの有効・無効（Enabled が全体のスイッチ。どちらも true のときだけ使う）
+        // 環境変数：DX12_MESH_NODES_VG / _MESHLET / _GPU_DRIVEN / _TERRAIN（0 = 無効、1 = 有効）
+        bool VirtualGeometry = true; // Opaque / Velocity / Overdraw（VirtualGeometryMeshNodes.hlsl）
+        bool Meshlet = true;         // MeshletOpaque / MeshletVelocity（MeshletMeshNodes.hlsl）
+        bool GpuDriven = true;       // GpuDriven*（GPUDrivenMeshNodes.hlsl）
+        bool Terrain = true;         // TerrainGeometry / TerrainVisibility（TerrainMeshNodes.hlsl）
     };
+
+    // その経路で mesh nodes を使うか（全体のスイッチと経路ごとのスイッチの両方）
+    bool PathEnabled(Variant variant);
 
     struct VariantStatistics
     {
@@ -69,6 +86,9 @@ namespace VirtualGeometryMeshNodes
         ComPtr<ID3D12RootSignature> Root;
         ComPtr<ID3DBlob> OpaquePixel;
         ComPtr<ID3DBlob> VelocityPixel;
+        ComPtr<ID3DBlob> MeshletOpaquePixel;   // メッシュレット経路のピクセルシェーダー
+        ComPtr<ID3DBlob> MeshletVelocityPixel;
+        const wchar_t* PixelEntry = L"main"; // ピクセルシェーダーの入口名（地形のビジビリティは PSMain）
         D3D12_BLEND_DESC Blend{};
         D3D12_BLEND_DESC OverdrawBlend{};
         D3D12_RASTERIZER_DESC Rasterizer{};
@@ -94,14 +114,45 @@ namespace VirtualGeometryMeshNodes
     //  戻り値：このフレームの不透明（overdraw なら Overdraw）を mesh nodes で描けるか。true ならマテリアルビンは不要
     bool BeginFrame(const std::vector<MaterialGraphSpecialization::NativeMaterial>& specialized, bool overdrawView,
                     uint32_t maxClusters);
+    // メッシュレット経路：BeginFrame の直後（MeshShaderRenderer::Prepare）に呼ぶ。メッシュレットの mesh nodes
+    // （2 バリアント）の作成を依頼する。specialized = このフレームの専用 PSO のマテリアル（BuildMeshletMaterials。
+    // 専用 PS の組み込みが無効のときは空でよい）
+    void BeginMeshletFrame(const std::vector<MaterialGraphSpecialization::NativeMaterial>& specialized);
+    // GPU 駆動 Opaque：専用のルートシグネチャ（GPUDrivenRenderer の OpaqueRoot）と SM6 のピクセルシェーダーを登録する
+    // （固定機能は不透明 PSO と同じ）。登録後、BeginGpuDrivenFrame で作成を依頼する
+    void ConfigureGpuDriven(ID3D12RootSignature* root, ID3DBlob* pixel, ID3DBlob* velocityPixel, ID3DBlob* visibilityPixel,
+                            DXGI_FORMAT visibilityFormat, ID3DBlob* occluderPixel);
+    void BeginGpuDrivenFrame();
+    // チャンク地形：MeshShaderPipeline の初期化で 1 回登録する（ルートシグネチャ・ピクセルシェーダー・固定機能は
+    // 従来の AS/MS の PSO と同じ）。毎フレーム BeginTerrainFrame で未作成のバリアントの作成を依頼する
+    struct TerrainDesc
+    {
+        ComPtr<ID3D12RootSignature> Root;
+        ComPtr<ID3DBlob> GeometryPixel;   // GeometryPS（入口 main）
+        ComPtr<ID3DBlob> VisibilityPixel; // MeshVisibilityPS（入口 PSMain）
+        D3D12_BLEND_DESC Blend{};
+        D3D12_RASTERIZER_DESC Rasterizer{};
+        D3D12_DEPTH_STENCIL_DESC Depth{};
+        D3D12_RT_FORMAT_ARRAY GeometryTargets{};
+        D3D12_RT_FORMAT_ARRAY VisibilityTargets{};
+        DXGI_FORMAT DepthFormat = DXGI_FORMAT_D32_FLOAT;
+    };
+    void ConfigureTerrain(const TerrainDesc& desc);
+    void BeginTerrainFrame();
+    // GPU 駆動 Opaque（GBuffer）：BeginGpuDrivenFrame の後に呼ぶ。specialized = このフレームの専用 PSO のマテリアル
+    // （BuildGpuDrivenMaterials。専用 PS の組み込みが無効のときは空でよい）。組が変わったら裏で作り直す
+    void UpdateGpuDrivenMaterials(const std::vector<MaterialGraphSpecialization::NativeMaterial>& specialized);
     bool Ready(Variant variant);
     // ルート引数・描画先・ビューポートを設定した状態で呼ぶ。maxClusters = トラバーサルの可視クラスター数の上限
     // （チャンク数を決める。実際の件数は GPU が読む）。
     // false なら何も記録していない（呼び出し側が従来の ExecuteIndirect で描く）
-    bool DispatchPipline(ID3D12GraphicsCommandList* list, Variant variant, uint32_t maxClusters);
+    //  initialize = false：同じコマンドリストで同じグラフを続けて発行するとき、SetProgram を省く
+    bool DispatchPipline(ID3D12GraphicsCommandList* list, Variant variant, uint32_t maxClusters,
+                         bool initialize = true);
     // このフレームで実際に組み込んでいる専用マテリアル（区画 k + 1 = Materials[k]）
     const std::vector<uint32_t>& SpecializedMaterials();
 
     void DrawDebug();
     void Shutdown();
 } // namespace VirtualGeometryMeshNodes
+

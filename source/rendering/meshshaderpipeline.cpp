@@ -15,6 +15,7 @@
 #include "materialbindings.h"
 #include "scenepasses.h"
 #include "texturemanager.h"
+#include "virtualgeometry/virtualgeometrymeshnodes.h"
 
 static ComPtr<ID3D12Device> g_Device;
 static ComPtr<ID3D12RootSignature> g_RootSignature;
@@ -268,6 +269,26 @@ bool MeshShaderPipeline::Initialize(ID3D12Device* device, ID3D12RootSignature* r
         return false;
     }
     WriteGraphicsLog("Mesh shaders: visibility and MRT pipelines ready\n");
+    {
+        // チャンク地形の mesh nodes（TerrainMeshNodes.hlsl）：上の AS/MS の PSO と同じルート・固定機能・ピクセルシェーダー
+        // （ここでは geometry 用の stream が最後の状態。visibility 用は作り直す）
+        VirtualGeometryMeshNodes::TerrainDesc terrain;
+        terrain.Root = rootSignature;
+        terrain.GeometryPixel = pixelShader;
+        terrain.Blend = stream.Blend.Value;
+        terrain.Rasterizer = stream.Rasterizer.Value;
+        terrain.Depth = stream.DepthStencil.Value;
+        terrain.GeometryTargets = renderTargets;
+        terrain.VisibilityTargets.NumRenderTargets = 1;
+        terrain.VisibilityTargets.RTFormats[0] = DXGI_FORMAT_R32G32B32A32_UINT;
+        terrain.DepthFormat = stream.DepthFormat.Value;
+        ComPtr<ID3DBlob> visibilityPixel;
+        if (CompileShader(L"shader/hlsl/MeshVisibilityPS.hlsl", "PSMain", "ps_6_0", visibilityPixel))
+        {
+            terrain.VisibilityPixel = visibilityPixel;
+            VirtualGeometryMeshNodes::ConfigureTerrain(terrain);
+        }
+    }
     WriteGraphicsLog("Plane chunk indirect batches: %s\n",
                      InitializePlaneBatches(device2.Get(), modelLayout, stream) ? "ready" : "direct draw fallback");
     return true;
@@ -302,6 +323,11 @@ void MeshShaderPipeline::BeginFrame()
 {
     g_Statistics = {};
     g_PlaneBufferIndex = 0;
+    // チャンク地形の mesh nodes（未作成のバリアントの作成を依頼する。できるまでは従来の AS/MS で描く）
+    if (IsAvailable())
+    {
+        VirtualGeometryMeshNodes::BeginTerrainFrame();
+    }
 }
 
 const MeshShaderPipeline::Statistics& MeshShaderPipeline::GetStatistics()
@@ -335,8 +361,11 @@ static bool BindMeshGeometry(ID3D12GraphicsCommandList* commandList, const MeshS
 
 bool MeshShaderPipeline::CanBatchPlanes()
 {
+    // mesh nodes が使えるときは、ExecuteIndirect のバッチ（ルート CBV をコマンドごとに差し替える）を使わず、
+    // タイルごとに DispatchGraph で描く（Work Graph はルート引数をレコードごとに変えられないため）
     return IsSupported() && g_PlaneCullPso && g_PlaneDrawPso && g_PlaneCommandSignature &&
-           !(RendererSettings::GetComputeGBufferEnabled() && VisibilityBuffer::IsAvailable());
+           !(RendererSettings::GetComputeGBufferEnabled() && VisibilityBuffer::IsAvailable()) &&
+           !VirtualGeometryMeshNodes::Ready(VirtualGeometryMeshNodes::Variant::TerrainGeometry);
 }
 
 bool MeshShaderPipeline::DrawPlaneBatches(ID3D12GraphicsCommandList* commandList, int cullView,
@@ -388,7 +417,7 @@ bool MeshShaderPipeline::DrawPlaneBatches(ID3D12GraphicsCommandList* commandList
         const auto commands = CD3DX12_RESOURCE_DESC::Buffer(kPlaneCountOffset + kPlaneBatchLimit * sizeof(UINT),
                                                             D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
         if (FAILED(g_Device->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &commands,
-                                                      D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, nullptr,
+                                                      D3D12FixBufferState(&defaultHeap, &commands, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT), nullptr,
                                                       IID_PPV_ARGS(&buffers.Commands))))
         {
             return false;
@@ -507,9 +536,26 @@ bool MeshShaderPipeline::Draw(ID3D12GraphicsCommandList* commandList, const Geom
     commandList->SetPipelineState(visibilityPass ? g_PipelineState.Get() : g_GeometryPipelineState.Get());
     const bool cachedBounds = BindMeshGeometry(commandList, geometry, localCenter, localExtents);
     const UINT meshletCount = MeshDispatch::MeshletCount(geometry.ElementCount);
-    for (UINT first = 0; first < meshletCount;)
+    // mesh nodes：メッシュレット数を渡すだけ（ページ分割なし。視錐台・Hi-Z の判定は振り分けノードが行う）。
+    // 使えない・記録できなかったときは従来の AS/MS（DispatchMesh をページごとに発行）で描く
+    const auto nodeVariant = visibilityPass ? VirtualGeometryMeshNodes::Variant::TerrainVisibility
+                                            : VirtualGeometryMeshNodes::Variant::TerrainGeometry;
+    bool nodesDispatched = false;
+    if (meshletCount && VirtualGeometryMeshNodes::Ready(nodeVariant))
+    {
+        const UINT first = 0;
+        commandList->SetGraphicsRoot32BitConstants(13, 1, &first, 15);
+        nodesDispatched = VirtualGeometryMeshNodes::DispatchPipline(commandList, nodeVariant, meshletCount);
+        if (nodesDispatched)
+        {
+            ++g_Statistics.Pages;
+            g_Statistics.MaxGroupsPerPage = (max)(g_Statistics.MaxGroupsPerPage, meshletCount);
+        }
+    }
+    for (UINT first = 0; !nodesDispatched && first < meshletCount;)
     {
         const UINT count = MeshDispatch::PageSize(meshletCount, first, g_PageLimit);
+        commandList->SetPipelineState(visibilityPass ? g_PipelineState.Get() : g_GeometryPipelineState.Get());
         commandList->SetGraphicsRoot32BitConstants(13, 1, &first, 15);
         meshCommandList->DispatchMesh(count, 1, 1);
         ++g_Statistics.Pages;
@@ -532,4 +578,5 @@ bool MeshShaderPipeline::Draw(ID3D12GraphicsCommandList* commandList, const Geom
     }
     return true;
 }
+
 

@@ -19,7 +19,7 @@ bool CreateBuffer(UINT64 size, D3D12_HEAP_TYPE heapType, D3D12_RESOURCE_FLAGS fl
     auto heap = CD3DX12_HEAP_PROPERTIES(heapType);
     auto desc = CD3DX12_RESOURCE_DESC::Buffer(size, flags);
     return SUCCEEDED(
-        g_Device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, nullptr, IID_PPV_ARGS(&output)));
+        g_Device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12FixBufferState(&heap, &desc, state), nullptr, IID_PPV_ARGS(&output)));
 }
 
 bool LightInstanceBuilder::Initialize(ID3D12Device* device)
@@ -185,4 +185,5 @@ D3D12_GPU_VIRTUAL_ADDRESS LightInstanceBuilder::GetVolumetricIndexAddress(UINT f
     }
     return 0;
 }
+
 

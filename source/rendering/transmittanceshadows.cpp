@@ -140,7 +140,7 @@ bool TransmittanceShadows::CreateResources()
                                                   D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
     D3D12_CLEAR_VALUE colorClear{DXGI_FORMAT_R16G16B16A16_FLOAT, {1, 1, 1, 1}};
     if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &colorDesc,
-                                               D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, &colorClear,
+                                               D3D12FixBufferState(&heap, &colorDesc, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE), &colorClear,
                                                IID_PPV_ARGS(&g_Color))))
     {
         return false;
@@ -152,7 +152,7 @@ bool TransmittanceShadows::CreateResources()
     depthClear.Format = DXGI_FORMAT_D32_FLOAT;
     depthClear.DepthStencil.Depth = 1;
     if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &depthDesc,
-                                               D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, &depthClear,
+                                               D3D12FixBufferState(&heap, &depthDesc, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE), &depthClear,
                                                IID_PPV_ARGS(&g_Depth))))
     {
         return false;
@@ -370,3 +370,4 @@ void TransmittanceShadows::Shutdown()
     g_HasCasters = false;
     g_HasMaskedCasters = false;
 }
+

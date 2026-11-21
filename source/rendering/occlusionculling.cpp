@@ -148,7 +148,7 @@ bool OcclusionCulling::Resize(UINT width, UINT height)
     for (UINT texture = 0; texture < 2; ++texture)
     {
         g_HiZ[texture].Reset();
-        if (FAILED(g_Device->CreateCommittedResource(&heapProperties, D3D12_HEAP_FLAG_NONE, &resourceDesc, ReadState(),
+        if (FAILED(g_Device->CreateCommittedResource(&heapProperties, D3D12_HEAP_FLAG_NONE, &resourceDesc, D3D12FixBufferState(&heapProperties, &resourceDesc, ReadState()),
                                                      nullptr, IID_PPV_ARGS(&g_HiZ[texture]))))
         {
             return false;
@@ -184,7 +184,7 @@ bool OcclusionCulling::Resize(UINT width, UINT height)
     clear.DepthStencil.Depth = 0.0f;
     g_OccluderDepth.Reset();
     if (FAILED(g_Device->CreateCommittedResource(&heapProperties, D3D12_HEAP_FLAG_NONE, &depthDesc,
-                                                 D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, &clear,
+                                                 D3D12FixBufferState(&heapProperties, &depthDesc, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE), &clear,
                                                  IID_PPV_ARGS(&g_OccluderDepth))))
     {
         return false;
@@ -214,7 +214,7 @@ bool OcclusionCulling::Resize(UINT width, UINT height)
         const auto debugDesc = CD3DX12_RESOURCE_DESC::Tex2D(DXGI_FORMAT_R8G8B8A8_UNORM, 320, 180, 1, 1, 1, 0,
                                                             D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
         if (FAILED(g_Device->CreateCommittedResource(&heapProperties, D3D12_HEAP_FLAG_NONE, &debugDesc,
-                                                     D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr,
+                                                     D3D12FixBufferState(&heapProperties, &debugDesc, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE), nullptr,
                                                      IID_PPV_ARGS(&g_DebugTexture))))
         {
             return false;
@@ -458,3 +458,4 @@ UINT OcclusionCulling::GetMipCount()
 {
     return g_MipCount;
 }
+

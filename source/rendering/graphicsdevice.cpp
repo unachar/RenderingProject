@@ -1,4 +1,6 @@
-﻿#include "pch.h"
+#include "pch.h"
+#include <filesystem>
+#include <fstream>
 #include "niagararenderer.h"
 #include "../effects/niagaragpu.h"
 #include "../effects/niagarascene.h"
@@ -821,6 +823,31 @@ void GraphicsDevice::Uninit()
     }
 }
 
+namespace
+{
+    // D3D12_AUTO_BREADCRUMB_OP を名前にする（ログを数値で読まなくて済むように）
+    const char* DredOperationName(UINT operation)
+    {
+        static const char* const names[] = {"SetMarker", "BeginEvent", "EndEvent", "DrawInstanced",
+            "DrawIndexedInstanced", "ExecuteIndirect", "Dispatch", "CopyBufferRegion", "CopyTextureRegion",
+            "CopyResource", "CopyTiles", "ResolveSubresource", "ClearRTV", "ClearUAV", "ClearDSV",
+            "ResourceBarrier", "ExecuteBundle", "Present", "ResolveQueryData", "BeginSubmission", "EndSubmission",
+            "DecodeFrame", "ProcessFrames", "AtomicCopyBufferUint", "AtomicCopyBufferUint64",
+            "ResolveSubresourceRegion", "WriteBufferImmediate", "DecodeFrame1", "SetProtectedResourceSession",
+            "DecodeFrame2", "ProcessFrames1", "BuildRaytracingAS", "EmitRaytracingASPostbuildInfo",
+            "CopyRaytracingAS", "DispatchRays", "InitializeMetaCommand", "ExecuteMetaCommand", "EstimateMotion",
+            "ResolveMotionVectorHeap", "SetPipelineState1", "InitializeExtensionCommand",
+            "ExecuteExtensionCommand", "DispatchMesh", "EncodeFrame", "ResolveEncoderOutputMetadata", "Barrier",
+            "BeginCommandList", "DispatchGraph", "SetProgram"};
+        return operation < std::size(names) ? names[operation] : "Unknown";
+    }
+}
+
+bool GraphicsDevice::IsDeviceRemoved()
+{
+    return g_DeviceRemovalLogged || (m_Device && FAILED(m_Device->GetDeviceRemovedReason()));
+}
+
 bool GraphicsDevice::CheckDeviceHealth(HRESULT operationResult, const char* operation)
 {
     if (!m_Device)
@@ -934,26 +961,38 @@ bool GraphicsDevice::CheckDeviceHealth(HRESULT operationResult, const char* oper
                 {
                     lastOperation = UINT_MAX;
                 }
-                const char* queueName;
-                if (node->pCommandQueueDebugNameA)
+                // SetName（UTF-16）で付けた名前は W 側にだけ入る
+                const auto debugName = [](const char* ansi, const wchar_t* wide) -> std::string {
+                    if (ansi && ansi[0])
+                    {
+                        return ansi;
+                    }
+                    if (wide && wide[0])
+                    {
+                        char buffer[256]{};
+                        WideCharToMultiByte(CP_UTF8, 0, wide, -1, buffer, sizeof(buffer) - 1, nullptr, nullptr);
+                        return buffer;
+                    }
+                    return "<unnamed>";
+                };
+                const std::string queueName =
+                    debugName(node->pCommandQueueDebugNameA, node->pCommandQueueDebugNameW);
+                const std::string commandListName =
+                    debugName(node->pCommandListDebugNameA, node->pCommandListDebugNameW);
+                const bool hung = node->BreadcrumbCount > 0 && completed < node->BreadcrumbCount && completed > 0;
+                fprintf(log, "Breadcrumb[%u]: queue=%s list=%s completed=%u/%u lastOp=%s%s\n", nodeCount, queueName.c_str(),
+                        commandListName.c_str(), completed, node->BreadcrumbCount, DredOperationName(lastOperation),
+                        hung ? "   <<< HUNG HERE" : "");
+                // Work Graph（mesh nodes）の DispatchGraph でハングした：次回起動から mesh nodes を無効にする印を残す
+                // （VirtualGeometryMeshNodes::ApplyEnvironment が読む。UI で有効に戻すと消える）
+                if (hung && lastOperation == 47u /* D3D12_AUTO_BREADCRUMB_OP_DISPATCHGRAPH */)
                 {
-                    queueName = node->pCommandQueueDebugNameA;
+                    std::error_code markerError;
+                    std::filesystem::create_directories("Data/Cache/MeshNodes", markerError);
+                    std::ofstream("Data/Cache/MeshNodes/vg_hang.marker", std::ios::trunc)
+                        << "DispatchGraph hung (DXGI_ERROR_DEVICE_HUNG)\n";
+                    fprintf(log, "  -> mesh nodes will be disabled on next launch (Data/Cache/MeshNodes/vg_hang.marker)\n");
                 }
-                else
-                {
-                    queueName = "<unnamed>";
-                }
-                const char* commandListName;
-                if (node->pCommandListDebugNameA)
-                {
-                    commandListName = node->pCommandListDebugNameA;
-                }
-                else
-                {
-                    commandListName = "<unnamed>";
-                }
-                fprintf(log, "Breadcrumb[%u]: queue=%s list=%s completed=%u/%u lastOp=%u\n", nodeCount, queueName,
-                        commandListName, completed, node->BreadcrumbCount, lastOperation);
                 if (node->pCommandHistory && node->BreadcrumbCount > 0)
                 {
                     UINT begin;
@@ -978,8 +1017,8 @@ bool GraphicsDevice::CheckDeviceHealth(HRESULT operationResult, const char* oper
                         {
                             completionMarker = "";
                         }
-                        fprintf(log, " %u:%u%s", index, static_cast<UINT>(node->pCommandHistory[index]),
-                                completionMarker);
+                        fprintf(log, " %u:%s%s", index,
+                                DredOperationName(static_cast<UINT>(node->pCommandHistory[index])), completionMarker);
                     }
                     fprintf(log, "\n");
                 }
@@ -1117,3 +1156,4 @@ void GraphicsDevice::SubmitForExternalCompute()
     ID3D12DescriptorHeap* heaps[] = {m_CbvHeap.Get()};
     m_CommandList->SetDescriptorHeaps(1, heaps);
 }
+

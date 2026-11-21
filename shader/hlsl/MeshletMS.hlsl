@@ -31,12 +31,33 @@ struct MeshVertex
 #else
 #define MeshVertex PSInput3D
 #endif
+#ifdef MESHLET_MESH_NODE
+// Work Graph の mesh node 版（MeshletMeshNodes.hlsl）：1 レコード = 可視メッシュレット 1 個（固定グリッド 1）。
+// 件数の確認は振り分けノード側で済んでいる
+struct MLRasterRecord
+{
+    uint VisibleIndex;
+};
+[Shader("node")]
+[NodeLaunch("mesh")]
+[NodeDispatchGrid(1, 1, 1)]
+[NumThreads(64, 1, 1)]
+[OutputTopology("triangle")]
+[NodeId("VGRaster", 0)]
+void VGRasterNode(DispatchNodeInputRecord<MLRasterRecord> nodeInput, uint lane : SV_GroupIndex,
+                  out vertices MeshVertex outputVertices[64], out indices uint3 outputTriangles[126],
+                  out primitives PrimitiveOutput primitiveOutput[126])
+{
+    const uint count = 0xFFFFFFFFu;
+    uint index = nodeInput.Get().VisibleIndex;
+#else
 [outputtopology("triangle")][numthreads(64, 1, 1)] void main(uint3 group : SV_GroupID, uint lane : SV_GroupIndex,
                                                              out vertices MeshVertex outputVertices[64],
                                                              out indices uint3 outputTriangles[126],
                                                              out primitives PrimitiveOutput primitiveOutput[126]) {
     uint count = Statistics.Load(4);
     uint index = group.x + group.y * min(count, 65535u);
+#endif
     MeshletRecord meshlet = (MeshletRecord)0;
     uint2 item = 0;
     if (index < count)

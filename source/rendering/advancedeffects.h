@@ -981,8 +981,8 @@ class AdvancedEffects final
                                                                    ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
                                                                    : D3D12_RESOURCE_FLAG_NONE);
         const auto state =
-            type == D3D12_HEAP_TYPE_UPLOAD ? D3D12_RESOURCE_STATE_GENERIC_READ : D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-        if (FAILED(s_Device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, nullptr,
+            type == D3D12_HEAP_TYPE_UPLOAD ? D3D12_RESOURCE_STATE_GENERIC_READ : D3D12_RESOURCE_STATE_COMMON;
+        if (FAILED(s_Device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12FixBufferState(&heap, &desc, state), nullptr,
                                                      IID_PPV_ARGS(&buffer))))
         {
             return false;
@@ -996,8 +996,8 @@ class AdvancedEffects final
         desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
         const auto heap = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_DEFAULT);
         if (FAILED(s_Device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
-                                                     D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE |
-                                                         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                                     D3D12FixBufferState(&heap, &desc, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE |
+                                                         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
                                                      nullptr, IID_PPV_ARGS(texture.ReleaseAndGetAddressOf()))))
         {
             return false;
@@ -1407,5 +1407,6 @@ class AdvancedEffects final
         }
     }
 };
+
 
 

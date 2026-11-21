@@ -361,10 +361,10 @@ namespace MaterialGraphGpu
             atlasDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
             const auto uploadDesc = CD3DX12_RESOURCE_DESC::Buffer(kRowPitch * kProgramRows);
             if (FAILED(device->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &programDesc,
-                                                       D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, nullptr,
+                                                       D3D12FixBufferState(&defaultHeap, &programDesc, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE), nullptr,
                                                        IID_PPV_ARGS(&s.Programs))) ||
                 FAILED(device->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &atlasDesc,
-                                                       D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr,
+                                                       D3D12FixBufferState(&defaultHeap, &atlasDesc, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE), nullptr,
                                                        IID_PPV_ARGS(&s.Atlas))))
             {
                 return fail("プレビュー用のテクスチャを作れません");
@@ -1002,7 +1002,7 @@ namespace MaterialGraphGpu
                 entry->Uav = EditorDescriptors::Allocate();
                 if (!entry->Uav ||
                     FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
-                                                           D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr,
+                                                           D3D12FixBufferState(&heap, &desc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS), nullptr,
                                                            IID_PPV_ARGS(&entry->Texture))))
                 {
                     entry->Texture.Reset();
@@ -1056,10 +1056,10 @@ namespace MaterialGraphGpu
             auto uav = EditorDescriptors::Allocate();
             if (!uav ||
                 FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &outputDesc,
-                                                       D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr,
+                                                       D3D12FixBufferState(&heap, &outputDesc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS), nullptr,
                                                        IID_PPV_ARGS(&job->Output))) ||
                 FAILED(device->CreateCommittedResource(&readbackHeap, D3D12_HEAP_FLAG_NONE, &readbackDesc,
-                                                       D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                       D3D12FixBufferState(&readbackHeap, &readbackDesc, D3D12_RESOURCE_STATE_COPY_DEST), nullptr,
                                                        IID_PPV_ARGS(&job->Readback))))
             {
                 job->State = 2;
@@ -3120,6 +3120,44 @@ namespace MaterialGraphSpecialization
         return result;
     }
 
+    std::vector<NativeMaterial> BuildMeshletMaterials(size_t maximum)
+    {
+        std::vector<NativeMaterial> result;
+        size_t materialCount = 0;
+        for (const auto& candidate : Candidates(1u, materialCount))
+        {
+            if (result.size() >= maximum)
+            {
+                break;
+            }
+            if (auto* pso = SelectPipeline(candidate.Key, candidate.ValueKey, candidate.ValuesStable, candidate.Features,
+                                           Pipeline::Meshlet))
+            {
+                result.push_back({candidate.Material, pso});
+            }
+        }
+        return result;
+    }
+
+    std::vector<NativeMaterial> BuildGpuDrivenMaterials(size_t maximum)
+    {
+        std::vector<NativeMaterial> result;
+        size_t materialCount = 0;
+        for (const auto& candidate : Candidates(3u, materialCount))
+        {
+            if (result.size() >= maximum)
+            {
+                break;
+            }
+            if (auto* pso = SelectPipeline(candidate.Key, candidate.ValueKey, candidate.ValuesStable, candidate.Features,
+                                           Pipeline::GpuDriven))
+            {
+                result.push_back({candidate.Material, pso});
+            }
+        }
+        return result;
+    }
+
     void Update()
     {
         auto& shared = *SharedState();
@@ -3201,3 +3239,4 @@ namespace MaterialGraphSpecialization
         }
     }
 } // namespace MaterialGraphSpecialization
+

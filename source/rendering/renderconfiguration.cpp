@@ -104,7 +104,7 @@ void RenderConfiguration::Resize(UINT width, UINT height)
 
     auto heapProps = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_DEFAULT);
     hr = m_Device->CreateCommittedResource(&heapProps, D3D12_HEAP_FLAG_NONE, &depthDesc,
-                                           D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, &clearValue,
+                                           D3D12FixBufferState(&heapProps, &depthDesc, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE), &clearValue,
                                            IID_PPV_ARGS(&m_DepthStencilBuffer));
     if (FAILED(hr))
     {
@@ -363,3 +363,4 @@ void RenderConfiguration::ApplyPendingHdr()
     m_TaaBlendPso.Reset();
     PsoManager::CreateAaPsos();
 }
+

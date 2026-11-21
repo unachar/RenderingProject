@@ -80,6 +80,19 @@ class PersistentPsoCache final
         static std::mutex mutex;
         std::lock_guard<std::mutex> lock(mutex);
         key.Add(device->GetAdapterLuid());
+        // ルートシグネチャ・固定機能の変更はシェーダーのバイト列から分からず、古いキャッシュが
+        // CACHEDBLOBDESCMISMATCH を起こす。実行ファイルの更新時刻をキーに混ぜ、ビルドごとに作り直す
+        static const uint64_t buildStamp = [] {
+            wchar_t modulePath[MAX_PATH]{};
+            if (GetModuleFileNameW(nullptr, modulePath, MAX_PATH) == 0)
+            {
+                return uint64_t{0};
+            }
+            std::error_code error;
+            const auto time = std::filesystem::last_write_time(modulePath, error);
+            return error ? uint64_t{0} : static_cast<uint64_t>(time.time_since_epoch().count());
+        }();
+        //TMP key.Add(buildStamp);
         std::ostringstream name;
         name << std::hex << key.Value << ".pso";
         const auto path = CachePaths::Directory("Pso") / name.str();

@@ -304,7 +304,7 @@ XMFLOAT4 g_PreviousShadowDistances{};
         }
         const auto description = CD3DX12_RESOURCE_DESC::Buffer(bytes, flags);
         ComPtr<ID3D12Resource> created;
-        const HRESULT result = g_Device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &description, state,
+        const HRESULT result = g_Device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &description, D3D12FixBufferState(&heap, &description, state),
                                                                  nullptr, IID_PPV_ARGS(&created));
         if (FAILED(result))
         {
@@ -342,7 +342,7 @@ XMFLOAT4 g_PreviousShadowDistances{};
                                                               D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
         ComPtr<ID3D12Resource> created;
         if (FAILED(g_Device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &description,
-                                                     D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr,
+                                                     D3D12FixBufferState(&heap, &description, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE), nullptr,
                                                      IID_PPV_ARGS(&created))))
         {
             return false;
@@ -382,7 +382,7 @@ XMFLOAT4 g_PreviousShadowDistances{};
             CD3DX12_RESOURCE_DESC::Tex2D(format, width, height, 1, 1, 1, 0, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
         ComPtr<ID3D12Resource> created;
         if (FAILED(g_Device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &description,
-                                                     D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr,
+                                                     D3D12FixBufferState(&heap, &description, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE), nullptr,
                                                      IID_PPV_ARGS(&created))))
         {
             return false;
@@ -2619,4 +2619,5 @@ D3D12_GPU_DESCRIPTOR_HANDLE Raytracing::GetGiSrv()
 {
     return RayReflections::GetGiSrv(g_FrameIndex);
 }
+
 

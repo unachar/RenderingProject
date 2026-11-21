@@ -26,7 +26,7 @@ bool RenderCapture::ReadBuffer(ID3D12Resource* source, D3D12_RESOURCE_STATES sta
     const auto heap = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_READBACK);
     const auto description = CD3DX12_RESOURCE_DESC::Buffer(bytes);
     if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &description,
-                                               D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&readback))) ||
+                                               D3D12FixBufferState(&heap, &description, D3D12_RESOURCE_STATE_COPY_DEST), nullptr, IID_PPV_ARGS(&readback))) ||
         FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator))) ||
         FAILED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr,
                                          IID_PPV_ARGS(&commands))))
@@ -87,7 +87,7 @@ static bool ReadTextureSubresource(ID3D12Resource* texture, RenderCapture::Textu
     const auto buffer = CD3DX12_RESOURCE_DESC::Buffer(bytes);
     ComPtr<ID3D12CommandAllocator> allocator;
     ComPtr<ID3D12GraphicsCommandList> commands;
-    if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buffer, D3D12_RESOURCE_STATE_COPY_DEST,
+    if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buffer, D3D12FixBufferState(&heap, &buffer, D3D12_RESOURCE_STATE_COPY_DEST),
                                                nullptr, IID_PPV_ARGS(&readback))) ||
         FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator))) ||
         FAILED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr,
@@ -260,3 +260,4 @@ UINT RenderCapture::ReportGraphicsErrors()
     WriteGraphicsLog("Validation: D3D12 errors = %u\n", errorCount);
     return errorCount;
 }
+

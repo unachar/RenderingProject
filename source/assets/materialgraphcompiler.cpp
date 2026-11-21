@@ -11,9 +11,53 @@
 #include <filesystem>
 #include <map>
 #include <regex>
+#include <exception>
 
 namespace
 {
+    // マテリアルグラフのコンパイルは「ノード → 入力 → 上流ノード」を再帰でたどる。
+    // 1 段あたりのスタックフレームが大きい（VisitNode の巨大な switch）ため、
+    // 既定の 1MB スタックでは数十段のチェーンでスタックオーバーフローして起動時にクラッシュしていた。
+    // 専用スレッドに大きなスタックを確保して実行する（予約のみ。実際にコミットされるのは使った分だけ）。
+    template <class F> auto RunOnLargeStack(F&& function) -> decltype(function())
+    {
+        using Result = decltype(function());
+        constexpr SIZE_T kStackReserve = 256ull * 1024ull * 1024ull;
+        struct Context
+        {
+            F* Function;
+            std::optional<Result> Value;
+            std::exception_ptr Exception;
+        } context{&function, std::nullopt, nullptr};
+        const auto entry = [](LPVOID parameter) -> DWORD {
+            auto* ctx = static_cast<Context*>(parameter);
+            try
+            {
+                ctx->Value.emplace((*ctx->Function)());
+            }
+            catch (...)
+            {
+                ctx->Exception = std::current_exception();
+            }
+            return 0;
+        };
+        HANDLE thread = CreateThread(nullptr, kStackReserve, entry, &context, STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
+        if (!thread)
+        {
+            return function(); // スレッドを作れない場合は従来どおり（深さ制限で保護される）
+        }
+        WaitForSingleObject(thread, INFINITE);
+        CloseHandle(thread);
+        if (context.Exception)
+        {
+            std::rethrow_exception(context.Exception);
+        }
+        return std::move(*context.Value);
+    }
+
+    // 1 ノードあたりの再帰の上限（循環は別途 m_Active で検出する）
+    constexpr int kMaxVisitDepth = 2048;
+
     using Type = MaterialGraphType;
     using Kind = MaterialNodeKind;
     using Float4 = std::array<float, 4>;
@@ -799,6 +843,31 @@ namespace
             {
                 return found->second;
             }
+            // 循環リンク（Named Reroute や関数展開後にできるものを含む）で無限再帰しないよう、訪問中のノードへの再入を打ち切る
+            if (!m_Program.Error.empty())
+            {
+                return {"0.0", Type::Scalar, Float4{0.0f, 0.0f, 0.0f, 0.0f}};
+            }
+            if (m_Active.count(node.Id))
+            {
+                m_Program.Error = std::string(MaterialGraph::Definition(node.Kind).Name) + ": グラフが循環しています";
+                return {"0.0", Type::Scalar, Float4{0.0f, 0.0f, 0.0f, 0.0f}};
+            }
+            if (m_Depth >= kMaxVisitDepth)
+            {
+                m_Program.Error = std::string(MaterialGraph::Definition(node.Kind).Name) + ": グラフが深すぎます";
+                return {"0.0", Type::Scalar, Float4{0.0f, 0.0f, 0.0f, 0.0f}};
+            }
+            ++m_Depth;
+            m_Active.insert(node.Id);
+            Expression result = VisitUnguarded(node);
+            m_Active.erase(node.Id);
+            --m_Depth;
+            return result;
+        }
+
+        Expression VisitUnguarded(const MaterialGraphNode& node)
+        {
             Expression expression;
             if (node.Kind == Kind::CustomHLSL)
             {
@@ -1951,6 +2020,8 @@ namespace
         std::function<int(AssetHandle, MaterialSamplerType)> m_GpuTextures;
         std::unordered_map<uint64_t, Expression> m_Expressions;
         std::unordered_map<std::string, std::string> m_CommonExpressions;
+        std::unordered_set<uint64_t> m_Active;
+        int m_Depth = 0;
     };
 }
 
@@ -1959,7 +2030,7 @@ static MaterialGraphProgram GenerateExpanded(const MaterialGraph& graph, uint64_
 {
     if (!graph.NeedsExpansion())
     {
-        return Generator(graph, runtime, resolve).Run(targetNode);
+        return RunOnLargeStack([&] { return Generator(graph, runtime, resolve).Run(targetNode); });
     }
     MaterialGraph expanded;
     MaterialGraphProgram program;
@@ -1967,7 +2038,7 @@ static MaterialGraphProgram GenerateExpanded(const MaterialGraph& graph, uint64_
     {
         return program;
     }
-    return Generator(expanded, runtime, resolve).Run(targetNode);
+    return RunOnLargeStack([&] { return Generator(expanded, runtime, resolve).Run(targetNode); });
 }
 
 MaterialGraphProgram MaterialGraphCompiler::Generate(const MaterialGraph& graph, uint64_t targetNode)
@@ -2773,13 +2844,25 @@ namespace MaterialGraphVm
                 {
                     return found->second;
                 }
-                if (++m_Depth > 512)
+                // 循環したリンクは再帰が止まらずスタックを使い切るため、訪問中のノードへの再入を検出して打ち切る
+                if (!m_Error.empty())
+                {
+                    return Scalar(0.0f); // エラー確定後は上流をたどらない（無駄な再帰と命令生成を止める）
+                }
+                if (m_Active.count(node.Id))
+                {
+                    Unsupported(node, "グラフが循環しています");
+                    return Scalar(0.0f);
+                }
+                if (++m_Depth > kMaxVisitDepth)
                 {
                     Unsupported(node, "グラフが深すぎます");
                     --m_Depth;
                     return Scalar(0.0f);
                 }
+                m_Active.insert(node.Id);
                 Expr e = VisitNode(node);
+                m_Active.erase(node.Id);
                 --m_Depth;
                 if (e.Reg < 0)
                 {
@@ -3551,6 +3634,7 @@ namespace MaterialGraphVm
             const TextureResolver& m_Resolve;
             std::vector<Instruction> m_Code;
             std::unordered_map<uint64_t, Expr> m_Memo;
+            std::unordered_set<uint64_t> m_Active;
             std::map<Float4, int> m_Constants;
             std::unordered_map<int, int> m_Inputs;
             std::string m_Error;
@@ -3579,9 +3663,9 @@ namespace MaterialGraphVm
                 program.Error = error;
                 return program;
             }
-            return Generator(expanded, resolveTexture).Run(options);
+            return RunOnLargeStack([&] { return Generator(expanded, resolveTexture).Run(options); });
         }
-        return Generator(graph, resolveTexture).Run(options);
+        return RunOnLargeStack([&] { return Generator(graph, resolveTexture).Run(options); });
     }
 
     std::array<float, 4> HeaderTexel(const Program& program, float time)
@@ -3596,3 +3680,4 @@ namespace MaterialGraphVm
         return Compile(graph, resolveTexture, Options{});
     }
 } // namespace MaterialGraphVm
+

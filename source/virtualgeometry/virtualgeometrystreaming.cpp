@@ -638,7 +638,7 @@ namespace VirtualGeometryStreaming
             auto description = CD3DX12_RESOURCE_DESC::Buffer(bytes);
             frame.Readback.Reset();
             if (FAILED(GraphicsDevice::GetDevice()->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &description,
-                                                                            D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                                            D3D12FixBufferState(&heap, &description, D3D12_RESOURCE_STATE_COPY_DEST), nullptr,
                                                                             IID_PPV_ARGS(&frame.Readback))))
             {
                 throw std::runtime_error("Geometry feedback readback allocation failed");
@@ -713,3 +713,4 @@ namespace VirtualGeometryStreaming
         state = {};
     }
 } // 名前空間 VirtualGeometryStreaming の終わり。
+

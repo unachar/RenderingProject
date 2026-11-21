@@ -145,10 +145,10 @@ namespace
         const auto guide = CD3DX12_RESOURCE_DESC::Tex2D(DXGI_FORMAT_R32G32B32A32_FLOAT, width, height, 1, 1, 1, 0,
                                                         D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
         if (FAILED(g_Device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &radiance,
-                                                     D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr,
+                                                     D3D12FixBufferState(&heap, &radiance, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE), nullptr,
                                                      IID_PPV_ARGS(&a))) ||
             FAILED(g_Device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &guide,
-                                                     D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr,
+                                                     D3D12FixBufferState(&heap, &guide, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE), nullptr,
                                                      IID_PPV_ARGS(&b))))
         {
             return false;
@@ -326,7 +326,7 @@ namespace
                     continue;
                 }
                 if (FAILED(g_Device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
-                                                             D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr,
+                                                             D3D12FixBufferState(&heap, &desc, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE), nullptr,
                                                              IID_PPV_ARGS(resource->ReleaseAndGetAddressOf()))))
                 {
                     return false;
@@ -379,7 +379,7 @@ namespace
         for (auto& buffer : g_Reservoirs)
         {
             if (FAILED(g_Device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
-                                                         D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr,
+                                                         D3D12FixBufferState(&heap, &desc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS), nullptr,
                                                          IID_PPV_ARGS(buffer.ReleaseAndGetAddressOf()))))
             {
                 g_Reservoirs[0].Reset();
@@ -402,7 +402,7 @@ namespace
         const auto create = [&](ComPtr<ID3D12Resource>& buffer, UINT64 bytes, const wchar_t* name) {
             const auto desc = CD3DX12_RESOURCE_DESC::Buffer(bytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
             if (FAILED(g_Device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
-                                                         D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr,
+                                                         D3D12FixBufferState(&heap, &desc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS), nullptr,
                                                          IID_PPV_ARGS(buffer.ReleaseAndGetAddressOf()))))
             {
                 return false;
@@ -1828,4 +1828,5 @@ ID3D12Resource* RayReflections::GetGiNoisyResource()
 {
     return g_Frames[g_LastFrame].GiNoisy.Get();
 }
+
 

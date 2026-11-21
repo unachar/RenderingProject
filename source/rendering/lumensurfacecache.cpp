@@ -12,8 +12,8 @@ namespace
         const auto desc = CD3DX12_RESOURCE_DESC::Buffer(
             (std::max)(bytes, 256ull), upload ? D3D12_RESOURCE_FLAG_NONE : D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
         return SUCCEEDED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
-                                                         upload ? D3D12_RESOURCE_STATE_GENERIC_READ
-                                                                : D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                                         D3D12FixBufferState(&heap, &desc, upload ? D3D12_RESOURCE_STATE_GENERIC_READ
+                                                                : D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
                                                          nullptr, IID_PPV_ARGS(resource.ReleaseAndGetAddressOf())));
     }
 
@@ -57,7 +57,7 @@ bool LumenSurfaceCache::Prepare(ID3D12Device* device, UINT frame, const vector<R
                 i == 0 ? DXGI_FORMAT_R32G32B32A32_FLOAT : DXGI_FORMAT_R16G16B16A16_FLOAT, AtlasWidth, AtlasHeight, 1, 1,
                 1, 0, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
             if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
-                                                       D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr,
+                                                       D3D12FixBufferState(&heap, &desc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS), nullptr,
                                                        IID_PPV_ARGS(&m_Atlases[i]))))
             {
                 Reset();
@@ -347,4 +347,5 @@ void LumenSurfaceCache::Reset()
 {
     *this = LumenSurfaceCache{};
 }
+
 

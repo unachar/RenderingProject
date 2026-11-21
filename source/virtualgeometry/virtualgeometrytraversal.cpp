@@ -774,7 +774,7 @@ namespace VirtualGeometryTraversal
             auto heap = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_READBACK);
             auto description = CD3DX12_RESOURCE_DESC::Buffer(1024);
             Check(GraphicsDevice::GetDevice()->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &description,
-                                                                       D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                                       D3D12FixBufferState(&heap, &description, D3D12_RESOURCE_STATE_COPY_DEST), nullptr,
                                                                        IID_PPV_ARGS(&frame.TemporalReadback)));
         }
         auto counters = Import(graph, "Native temporal sample", frame.TemporalCounters,
@@ -919,3 +919,4 @@ namespace VirtualGeometryTraversal
         Data() = {};
     }
 } // 名前空間 VirtualGeometryTraversal の終わり。
+

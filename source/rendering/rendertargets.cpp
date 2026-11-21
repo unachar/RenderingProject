@@ -93,7 +93,7 @@ bool RenderTargets::CreateDepthBuffer()
     clearValue.DepthStencil.Stencil = 0;
 
     hr = m_Device->CreateCommittedResource(&heapProps, D3D12_HEAP_FLAG_NONE, &depthDesc,
-                                           D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, &clearValue,
+                                           D3D12FixBufferState(&heapProps, &depthDesc, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE), &clearValue,
                                            IID_PPV_ARGS(&m_DepthStencilBuffer));
     if (FAILED(hr))
     {
@@ -142,7 +142,7 @@ bool RenderTargets::CreateShadowDepthBuffer(UINT layers, UINT resolution)
     auto heapProps = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_DEFAULT);
     ComPtr<ID3D12Resource> replacement;
     HRESULT hr = m_Device->CreateCommittedResource(&heapProps, D3D12_HEAP_FLAG_NONE, &depthDesc,
-                                                   D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, &clearValue,
+                                                   D3D12FixBufferState(&heapProps, &depthDesc, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE), &clearValue,
                                                    IID_PPV_ARGS(&replacement));
     if (FAILED(hr))
     {
@@ -305,7 +305,7 @@ bool RenderTargets::CreateSceneRenderTarget()
         }
 
         HRESULT hr = m_Device->CreateCommittedResource(&heapProps, D3D12_HEAP_FLAG_NONE, desc,
-                                                       D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, &clearValue,
+                                                       D3D12FixBufferState(&heapProps, desc, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE), &clearValue,
                                                        IID_PPV_ARGS(&GetRenderTarget(type)));
 
         if (FAILED(hr))
@@ -324,7 +324,7 @@ bool RenderTargets::CreateSceneRenderTarget()
     if (!m_TransparentAaAliased)
     {
         hr = m_Device->CreateCommittedResource(&heapProps, D3D12_HEAP_FLAG_NONE, &transparentCopyDesc,
-                                               D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr,
+                                               D3D12FixBufferState(&heapProps, &transparentCopyDesc, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE), nullptr,
                                                IID_PPV_ARGS(&m_TransparentSceneCopy));
         if (FAILED(hr))
         {
@@ -420,7 +420,7 @@ bool RenderTargets::CreateSceneRenderTarget()
         aaClear.Color[3] = m_kSceneClearColor[3];
         m_AaRenderTarget.Reset();
         hr = m_Device->CreateCommittedResource(&heapProps, D3D12_HEAP_FLAG_NONE, &aaDesc,
-                                               D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, &aaClear,
+                                               D3D12FixBufferState(&heapProps, &aaDesc, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE), &aaClear,
                                                IID_PPV_ARGS(&m_AaRenderTarget));
         if (FAILED(hr))
         {
@@ -496,7 +496,7 @@ bool RenderTargets::CreateSceneRenderTarget()
             GetGBufferClearColor(i, gbufferClear.Color);
 
             hr = m_Device->CreateCommittedResource(&heapProps, D3D12_HEAP_FLAG_NONE, &gbufferDesc,
-                                                   D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, &gbufferClear,
+                                                   D3D12FixBufferState(&heapProps, &gbufferDesc, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE), &gbufferClear,
                                                    IID_PPV_ARGS(&m_GBufferTargets[i]));
             if (FAILED(hr))
             {
@@ -580,3 +580,4 @@ void RenderTargets::UpdateMemoryPolicy()
         CreateSceneRenderTarget();
     }
 }
+

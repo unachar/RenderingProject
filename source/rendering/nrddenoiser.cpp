@@ -189,7 +189,7 @@ struct NrdDenoiser::Impl
         const auto description =
             CD3DX12_RESOURCE_DESC::Tex2D(format, (Width + factor - 1) / factor, (Height + factor - 1) / factor, 1, 1, 1,
                                          0, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
-        if (FAILED(Device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &description, texture.State, nullptr,
+        if (FAILED(Device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &description, D3D12FixBufferState(&heap, &description, texture.State), nullptr,
                                                    IID_PPV_ARGS(&texture.Resource))))
         {
             return false;
@@ -693,3 +693,4 @@ const char* NrdDenoiser::GetVersion()
     return "SDK 未導入";
 #endif
 }
+

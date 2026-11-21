@@ -11,6 +11,7 @@
 // ・置き換え（距離）と可視判定はすべて GPU。CPU はアトラスの準備状態とグループ分けだけを扱う。
 //   GPU Driven のモデルは GPUOcclusionCS（結果 w = 4）、インスタンス描画のモデルは GpuInstanceCullLodCS が
 //   判定し、インポスターは ExecuteIndirect で描く（インスタンス数は GPU が書く）。
+#include "../d3d12bufferstate.h"
 #include "rendererstate.h"
 #include "componentmanager.h"
 #include "staticmodel.h"
@@ -1449,7 +1450,7 @@ class ImpostorRenderer : protected RendererState
     {
         const auto heap = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_DEFAULT);
         const auto description = CD3DX12_RESOURCE_DESC::Tex2D(format, size, size, 1, mips, 1, 0, flags);
-        return SUCCEEDED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &description, state, clear,
+        return SUCCEEDED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &description, D3D12FixBufferState(&heap, &description, state), clear,
                                                          IID_PPV_ARGS(&resource)));
     }
 
@@ -1663,4 +1664,5 @@ class ImpostorRenderer : protected RendererState
         return true;
     }
 };
+
 

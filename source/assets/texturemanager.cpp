@@ -499,7 +499,7 @@ ComPtr<ID3D12Resource> LoadTextureToDevice(ID3D12Device* device, const TexMetada
 
     auto defaultHeap = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_DEFAULT);
     HRESULT hr = device->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &desc,
-                                                 D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&texture));
+                                                 D3D12FixBufferState(&defaultHeap, &desc, D3D12_RESOURCE_STATE_COPY_DEST), nullptr, IID_PPV_ARGS(&texture));
 
     if (FAILED(hr))
     {
@@ -925,7 +925,7 @@ ComPtr<ID3D12Resource> TextureManager::CreateSolidColorTexture(ID3D12Device* dev
     ComPtr<ID3D12Resource> texture;
     auto defaultHeap = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_DEFAULT);
     HRESULT hr = device->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &desc,
-                                                 D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&texture));
+                                                 D3D12FixBufferState(&defaultHeap, &desc, D3D12_RESOURCE_STATE_COPY_DEST), nullptr, IID_PPV_ARGS(&texture));
     if (FAILED(hr) || !texture)
     {
         Debug::Log("ERROR: Failed to create solid color texture resource\n");
@@ -1704,7 +1704,7 @@ int TextureManager::CreateDataTexture(const string& name, int width)
     const auto desc = CD3DX12_RESOURCE_DESC::Tex2D(DXGI_FORMAT_R32G32B32A32_FLOAT, static_cast<UINT64>(width), 1, 1, 1);
     ComPtr<ID3D12Resource> resource;
     if (!device || FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
-                                                          D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                          D3D12FixBufferState(&heap, &desc, D3D12_RESOURCE_STATE_COPY_DEST), nullptr,
                                                           IID_PPV_ARGS(&resource))))
     {
         Debug::Log("ERROR: Failed to create data texture %s.\n", name.c_str());
@@ -2002,7 +2002,7 @@ void TextureManager::UpdateStreaming(ID3D12GraphicsCommandList* commandList)
                                                                    static_cast<UINT>(update.Height), 1, 1);
                     ComPtr<ID3D12Resource> resource;
                     if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
-                                                               D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                               D3D12FixBufferState(&heap, &desc, D3D12_RESOURCE_STATE_COPY_DEST), nullptr,
                                                                IID_PPV_ARGS(&resource))))
                     {
                         WriteGraphicsLog("Dynamic texture allocation failed: %s\n", PathToUtf8(update.Path).c_str());
@@ -2218,6 +2218,7 @@ bool TextureManager::IsReservedResourceStreamingAvailable()
 }
 
 #include "texturecompression.inl"
+
 
 
 

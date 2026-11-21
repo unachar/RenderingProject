@@ -247,7 +247,7 @@ class TransparencyEffects final
         value.Format = format;
         memcpy(value.Color, clear, sizeof(value.Color));
         if (FAILED(s_Device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
-                                                     D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, &value,
+                                                     D3D12FixBufferState(&heap, &desc, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE), &value,
                                                      IID_PPV_ARGS(target.ReleaseAndGetAddressOf()))))
         {
             return false;
@@ -290,3 +290,4 @@ class TransparencyEffects final
         return true;
     }
 };
+

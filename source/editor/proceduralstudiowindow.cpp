@@ -87,7 +87,7 @@ namespace ProcStudioEditorDetail
             const auto desc =
                 CD3DX12_RESOURCE_DESC::Tex2D(DXGI_FORMAT_R8G8B8A8_UNORM, kPreviewSize, kPreviewSize, 1, 1);
             if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
-                                                       D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr,
+                                                       D3D12FixBufferState(&heap, &desc, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE), nullptr,
                                                        IID_PPV_ARGS(&Texture))))
             {
                 Error = "プレビューテクスチャを作成できません";
@@ -2834,5 +2834,6 @@ void ProceduralStudioWindow::Shutdown()
 {
     ProcStudioEditorDetail::ShutdownWindow();
 }
+
 
 

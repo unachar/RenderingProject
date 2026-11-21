@@ -111,7 +111,7 @@ namespace
         const auto description =
             CD3DX12_RESOURCE_DESC::Tex2D(format, width, height, 1, 1, 1, 0, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
         if (FAILED(g_Device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &description,
-                                                     D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, nullptr,
+                                                     D3D12FixBufferState(&heap, &description, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE), nullptr,
                                                      IID_PPV_ARGS(&texture))))
         {
             return false;
@@ -514,4 +514,5 @@ bool DlssUpscaler::Execute(ID3D12GraphicsCommandList* commands, UINT frameIndex,
     return false;
 #endif
 }
+
 

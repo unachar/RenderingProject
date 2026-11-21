@@ -23,6 +23,8 @@
 #include "envflags.h"
 #include "componentmanager.h"
 #include "vertexdeformation.h"
+#include "proceduralcomponents.h"
+#include "terraindetailsettings.h"
 #include "texturemanager.h"
 #include "camera.h"
 #include "rendercapture.h"
@@ -30,6 +32,7 @@
 #include "visibility/gpuvisibility.h"
 #include "virtualgeometry/virtualgeometrydebug.h"
 #include "virtualgeometry/virtualgeometrytraversal.h"
+#include "virtualgeometry/virtualgeometrymeshnodes.h"
 #include "occlusionculling.h"
 #include "lightingresources.h"
 #include "materialgraphshader.h"
@@ -173,13 +176,14 @@ namespace
         CD3DX12_DESCRIPTOR_RANGE constants, textures;
         constants.Init(D3D12_DESCRIPTOR_RANGE_TYPE_CBV, 1, 0);
         textures.Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, FrameConstants::g_kMAX_SRVS, 0, 1);
-        CD3DX12_ROOT_PARAMETER opaque[16];
+        CD3DX12_ROOT_PARAMETER opaque[21];
         opaque[0].InitAsConstants(1, 4); // このインデックスはコマンドシグネチャの契約の一部。
         opaque[1].InitAsDescriptorTable(1, &constants);
         opaque[2].InitAsShaderResourceView(30);
         opaque[3].InitAsShaderResourceView(31);
         opaque[4].InitAsDescriptorTable(1, &textures);
-        opaque[5].InitAsConstants(4, 5);
+        // b5：TextureLimits（4）+ チャンク Plane の細部の調整値（TerrainDetailSettings、4 番目から 8 個）
+        opaque[5].InitAsConstants(4 + TerrainDetailSettings::kConstantCount, 5);
         opaque[6].InitAsShaderResourceView(32);
         opaque[7].InitAsShaderResourceView(33);
         opaque[8].InitAsShaderResourceView(34);
@@ -196,6 +200,11 @@ namespace
         opaque[13].InitAsDescriptorTable(1, &sceneDepth);
         opaque[14].InitAsShaderResourceView(0, 15);
         opaque[15].InitAsUnorderedAccessView(0, 15);
+        // mesh nodes 版（GPUDrivenMeshNodes.hlsl）：可視リスト・件数・ジオメトリ・グローバル頂点・インデックス
+        for (uint32_t i = 0; i < 5; ++i)
+        {
+            opaque[16 + i].InitAsShaderResourceView(40 + i);
+        }
         CD3DX12_STATIC_SAMPLER_DESC sampler(0, D3D12_FILTER_ANISOTROPIC);
         sampler.MaxAnisotropy = 16;
         CD3DX12_ROOT_SIGNATURE_DESC opaqueDescription(_countof(opaque), opaque, 1, &sampler,
@@ -252,7 +261,13 @@ namespace
                     }
                     ID3DBlob* shader = pixel ? pixel : genericPixel.Get();
                     desc.PS = {shader->GetBufferPointer(), shader->GetBufferSize()};
-                    return PersistentPsoCache::Graphics(GraphicsDevice::GetDevice(), desc, output);
+                    const HRESULT result = PersistentPsoCache::Graphics(GraphicsDevice::GetDevice(), desc, output);
+                    if (SUCCEEDED(result) && pixel)
+                    {
+                        // mesh nodes の区画（VGRaster[k]）にも同じ専用 PS を組み込めるよう登録する
+                        VirtualGeometryMeshNodes::RegisterSpecializedPixel(output.Get(), pixel);
+                    }
+                    return result;
                 });
         }
         auto compile = [](const wchar_t* file, const char* target, ComPtr<ID3DBlob>& code) {
@@ -267,7 +282,19 @@ namespace
             return SUCCEEDED(hr);
         };
         {
-            ComPtr<ID3DBlob> ps, cs, visibilityVS, velocityVS, velocityPS;
+            ComPtr<ID3DBlob> ps, cs, visibilityVS, velocityVS, velocityPS, nodePixel;
+            // mesh nodes 版：メッシュシェーダーとは SM6 の DXIL でしか組めないため、SM6 版のピクセルシェーダーを作る
+            ComPtr<ID3DBlob> nodeVelocityPixel;
+            ComPtr<ID3DBlob> nodeVisibilityPixel, nodeOccluderPixel;
+            if (compile(L"shader/hlsl/GPUDrivenOpaquePS.hlsl", "ps_6_5", nodePixel) &&
+                compile(L"shader/hlsl/VelocityGeometryPS.hlsl", "ps_6_5", nodeVelocityPixel) &&
+                compile(L"shader/hlsl/GPUDrivenVisibilityPS.hlsl", "ps_6_5", nodeVisibilityPixel) &&
+                compile(L"shader/hlsl/GPUOccluderPS.hlsl", "ps_6_5", nodeOccluderPixel))
+            {
+                VirtualGeometryMeshNodes::ConfigureGpuDriven(
+                    state.OpaqueRoot.Get(), nodePixel.Get(), nodeVelocityPixel.Get(), nodeVisibilityPixel.Get(),
+                    RendererState::GetGBufferFormat(GBufferType::VISIBILITY), nodeOccluderPixel.Get());
+            }
             // 実行時の SM6 シェーダーと従来の SM5 CSO は、同じグラフィックス PSO で共有できない。
             if (compile(L"shader/hlsl/GPUDrivenOpaqueVS.hlsl", "vs_6_5", visibilityVS) &&
                 compile(L"shader/hlsl/GPUDrivenVisibilityPS.hlsl", "ps_6_5", ps) &&
@@ -660,10 +687,13 @@ bool GPUDrivenRenderer::CanDrawNativeDisplacement(uint32_t entity)
     if (ComponentManager::HasComponent<MeshComponent>(entity))
     {
         const auto& mesh = ComponentManager::GetComponentUnchecked<MeshComponent>(entity);
-        if (mesh.PrimitiveType == static_cast<int>(ObjectType::PLANE))
+        // チャンク Plane：遠景タイル（2x2 を粗い格子で覆うリング）は従来の頂点で描く。
+        // 近いタイルと所有者は、画面サイズでテッセレーションする（高さは頂点の変位 CS と同じ式。
+        // 影 / DXR はタイルごとの変形済み頂点のままで、形は揃う）
+        if (ComponentManager::HasComponent<TerrainChunkComponent>(entity) &&
+            ComponentManager::GetComponentUnchecked<TerrainChunkComponent>(entity).PlaneLod ==
+                PlaneChunkComponent::FarLod)
         {
-            // 地形は画面・シャドウマップ・DXR で同じ変形済み頂点を使う。
-            // 別の分割密度で高さをサンプルすると、拡大時に滑らかな斜面でも自己遮蔽が発生する。
             return false;
         }
         return !mesh.IsEnvironment && mesh.NaniteMesh && ready(*mesh.NaniteMesh);
@@ -862,7 +892,7 @@ void GPUDrivenRenderer::Prepare(RenderGraph& graph, RenderGraph::ResourceHandle 
     {
         const auto heap = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_READBACK);
         const auto desc = CD3DX12_RESOURCE_DESC::Buffer(16);
-        if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST,
+        if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12FixBufferState(&heap, &desc, D3D12_RESOURCE_STATE_COPY_DEST),
                                                    nullptr, IID_PPV_ARGS(&frame.Feedback))))
         {
             state.Failed = true;
@@ -1059,10 +1089,37 @@ void GPUDrivenRenderer::Draw(ID3D12GraphicsCommandList* commands)
     input.Resource = GPUVisibility::ResultBuffer();
     const auto selected = graph.ImportResource(input);
     // マテリアルごとの専用 PSO：コマンドをマテリアルの区画に振り分け、区画ごとに自分の PSO で 1 回だけ描く
+    // mesh nodes：コマンド列も振り分けも使わず、可視リストを直接読んで描く（専用 PSO の区画は mesh node 配列
+    // VGRaster[k] が受け持つ）。作成中・非対応・容量超過のときだけ、従来の区画の振り分け + ExecuteIndirect で描く
+    VirtualGeometryMeshNodes::BeginGpuDrivenFrame();
+    const bool computeGBuffer = RendererSettings::GetComputeGBufferEnabled();
+    {
+        // 専用 PS の区画を組み込む設定のときだけ、専用 PSO のマテリアルを集める（集めると専用 PSO のコンパイルが走る）
+        std::vector<MaterialGraphSpecialization::NativeMaterial> specializedMaterials;
+        if (!computeGBuffer && VirtualGeometryMeshNodes::GetSettings().Enabled &&
+            VirtualGeometryMeshNodes::GetSettings().Specialization)
+        {
+            specializedMaterials =
+                MaterialGraphSpecialization::BuildGpuDrivenMaterials(VirtualGeometryMeshNodes::MaxSlots - 1);
+        }
+        VirtualGeometryMeshNodes::UpdateGpuDrivenMaterials(specializedMaterials);
+    }
+    const auto opaqueVariant = computeGBuffer ? VirtualGeometryMeshNodes::Variant::GpuDrivenVisibility
+                                              : VirtualGeometryMeshNodes::Variant::GpuDrivenOpaque;
+    const bool useNodes = Frame().Commands.Capacity() <= VirtualGeometryMeshNodes::MaxClusters &&
+                          VirtualGeometryMeshNodes::Ready(opaqueVariant);
     MaterialGraphSpecialization::DrawPlan plan;
-    if (!RendererSettings::GetComputeGBufferEnabled())
+    if (!computeGBuffer && !useNodes)
     {
         plan = MaterialGraphSpecialization::BuildDrawPlan(MaterialGraphSpecialization::Pipeline::GpuDriven, 3u);
+    }
+    RenderGraph::ResourceHandle nodeVisible, nodeGeometry;
+    if (useNodes)
+    {
+        nodeVisible =
+            Import(graph, "Opaque Node Visible List", Frame().Visible, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        nodeGeometry =
+            Import(graph, "Opaque Node Geometry", state.Geometry, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     }
     graph.AddPass(
         "Opaque GPU Driven",
@@ -1072,14 +1129,23 @@ void GPUDrivenRenderer::Draw(ID3D12GraphicsCommandList* commands)
             builder.Read(instances, sceneRead)
                 .Read(materials, sceneRead)
                 .Read(selected, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)
-                .Read(vertices, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER)
-                .Read(indices, D3D12_RESOURCE_STATE_INDEX_BUFFER)
-                .Read(arguments, plan.Active() ? D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
-                                               : D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT)
-                .Read(count, plan.Active() ? D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
-                                           : D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+                .Read(vertices, useNodes ? D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER |
+                                               D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+                                         : D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER)
+                .Read(indices, useNodes ? D3D12_RESOURCE_STATE_INDEX_BUFFER |
+                                              D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+                                        : D3D12_RESOURCE_STATE_INDEX_BUFFER)
+                .Read(arguments, plan.Active() || useNodes ? D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+                                                           : D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT)
+                .Read(count, plan.Active() || useNodes ? D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+                                                       : D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+            if (useNodes)
+            {
+                builder.Read(nodeVisible, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
+                    .Read(nodeGeometry, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            }
         },
-        [plan](ID3D12GraphicsCommandList* list) {
+        [plan, useNodes, opaqueVariant](ID3D12GraphicsCommandList* list) {
             auto& data = Data();
             RenderProfiler::ScopedEvent profile("Opaque ExecuteIndirect", list);
             // 振り分け（コンピュート）。失敗したら従来どおり 1 本の列を元の PSO で描く……が、
@@ -1135,6 +1201,11 @@ void GPUDrivenRenderer::Draw(ID3D12GraphicsCommandList* commands)
                                                   FrameConstants::g_kTEXTURE_SRV_START_INDEX,
                                               GPUVisibility::ShadingDebugMode()};
             list->SetGraphicsRoot32BitConstants(5, 3, textureLimits, 0);
+            {
+                uint32_t detail[TerrainDetailSettings::kConstantCount];
+                TerrainDetailSettings::Get().Pack(detail);
+                list->SetGraphicsRoot32BitConstants(5, TerrainDetailSettings::kConstantCount, detail, 4);
+            }
             list->SetGraphicsRootConstantBufferView(12, LightingResources::GetCurrentLightConstantBufferAddress());
             const D3D12_VERTEX_BUFFER_VIEW vb{data.Vertices.Resource()->GetGPUVirtualAddress(),
                                               static_cast<UINT>(data.CpuVertices.size() * sizeof(StaticModelVertex)),
@@ -1144,6 +1215,42 @@ void GPUDrivenRenderer::Draw(ID3D12GraphicsCommandList* commands)
             list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             list->IASetVertexBuffers(0, 1, &vb);
             list->IASetIndexBuffer(&ib);
+            if (useNodes)
+            {
+                list->SetGraphicsRootShaderResourceView(16, Frame().Visible.Resource()->GetGPUVirtualAddress());
+                list->SetGraphicsRootShaderResourceView(17, Frame().Count.Resource()->GetGPUVirtualAddress());
+                list->SetGraphicsRootShaderResourceView(18, data.Geometry.Resource()->GetGPUVirtualAddress());
+                list->SetGraphicsRootShaderResourceView(19, data.Vertices.Resource()->GetGPUVirtualAddress());
+                list->SetGraphicsRootShaderResourceView(20, data.Indices.Resource()->GetGPUVirtualAddress());
+                if (VirtualGeometryMeshNodes::DispatchPipline(list, opaqueVariant, capacity))
+                {
+                    ++data.Calls;
+                    return;
+                }
+                // 記録できなかった：従来の ExecuteIndirect で描く（コマンド列を INDIRECT_ARGUMENT にして戻す）
+                const D3D12_RESOURCE_BARRIER toIndirect[] = {
+                    CD3DX12_RESOURCE_BARRIER::Transition(Frame().Commands.Resource(),
+                                                         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                                         D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT),
+                    CD3DX12_RESOURCE_BARRIER::Transition(Frame().Count.Resource(),
+                                                         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                                         D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT)};
+                list->ResourceBarrier(2, toIndirect);
+                list->SetPipelineState(RendererSettings::GetComputeGBufferEnabled() ? data.VisibilityPSO.Get()
+                                                                                    : data.OpaquePSO.Get());
+                list->ExecuteIndirect(data.Signature.Get(), capacity, Frame().Commands.Resource(), 0,
+                                      Frame().Count.Resource(), 0);
+                ++data.Calls;
+                const D3D12_RESOURCE_BARRIER back[] = {
+                    CD3DX12_RESOURCE_BARRIER::Transition(Frame().Commands.Resource(),
+                                                         D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                                                         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                    CD3DX12_RESOURCE_BARRIER::Transition(Frame().Count.Resource(),
+                                                         D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                                                         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)};
+                list->ResourceBarrier(2, back);
+                return;
+            }
             if (!specialized)
             {
                 list->ExecuteIndirect(data.Signature.Get(), capacity, Frame().Commands.Resource(), 0,
@@ -1211,19 +1318,45 @@ void GPUDrivenRenderer::BuildHiZ(ID3D12GraphicsCommandList* commands)
     input.Name = "Occluder Materials";
     input.Resource = GpuScene::MaterialBuffer();
     const auto materials = graph.ImportResource(input);
+    // mesh nodes：コマンド列を使わず可視リストを直接読んで遮蔽物を描く（使えないときは従来の ExecuteIndirect）
+    VirtualGeometryMeshNodes::BeginGpuDrivenFrame();
+    const bool useNodes = Frame().Commands.Capacity() <= VirtualGeometryMeshNodes::MaxClusters &&
+                          VirtualGeometryMeshNodes::Ready(VirtualGeometryMeshNodes::Variant::GpuDrivenOccluder);
+    RenderGraph::ResourceHandle nodeVisible, nodeGeometry;
+    if (useNodes)
+    {
+        nodeVisible =
+            Import(graph, "Occluder Node Visible List", Frame().Visible, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        nodeGeometry =
+            Import(graph, "Occluder Node Geometry", state.Geometry, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    }
     graph.AddPass(
         "Opaque Occluder Depth",
         [=](RenderGraph::PassBuilder& builder) {
-            builder.Read(vertices, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER)
-                .Read(indices, D3D12_RESOURCE_STATE_INDEX_BUFFER)
-                .Read(arguments, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT)
-                .Read(count, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT)
+            if (useNodes)
+            {
+                builder.Read(vertices, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER |
+                                           D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
+                    .Read(indices, D3D12_RESOURCE_STATE_INDEX_BUFFER | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
+                    .Read(arguments, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
+                    .Read(count, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
+                    .Read(nodeVisible, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
+                    .Read(nodeGeometry, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            }
+            else
+            {
+                builder.Read(vertices, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER)
+                    .Read(indices, D3D12_RESOURCE_STATE_INDEX_BUFFER)
+                    .Read(arguments, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT)
+                    .Read(count, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+            }
+            builder
                 .Read(instances,
                       D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)
                 .Read(materials, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)
                 .Write(depth, D3D12_RESOURCE_STATE_DEPTH_WRITE);
         },
-        [](ID3D12GraphicsCommandList* list) {
+        [useNodes](ID3D12GraphicsCommandList* list) {
             RenderProfiler::ScopedEvent profile("Opaque Occluder Depth", list);
             auto& data = Data();
             const auto dsv = OcclusionCulling::GetOccluderDsv();
@@ -1255,6 +1388,42 @@ void GPUDrivenRenderer::BuildHiZ(ID3D12GraphicsCommandList* commands)
             list->IASetVertexBuffers(0, 1, &vb);
             list->IASetIndexBuffer(&ib);
             list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            if (useNodes)
+            {
+                list->SetGraphicsRootShaderResourceView(16, Frame().Visible.Resource()->GetGPUVirtualAddress());
+                list->SetGraphicsRootShaderResourceView(17, Frame().Count.Resource()->GetGPUVirtualAddress());
+                list->SetGraphicsRootShaderResourceView(18, data.Geometry.Resource()->GetGPUVirtualAddress());
+                list->SetGraphicsRootShaderResourceView(19, data.Vertices.Resource()->GetGPUVirtualAddress());
+                list->SetGraphicsRootShaderResourceView(20, data.Indices.Resource()->GetGPUVirtualAddress());
+                if (VirtualGeometryMeshNodes::DispatchPipline(
+                        list, VirtualGeometryMeshNodes::Variant::GpuDrivenOccluder, Frame().Commands.Capacity()))
+                {
+                    list->OMSetRenderTargets(0, nullptr, FALSE, nullptr);
+                    return;
+                }
+                // 記録できなかった：従来の ExecuteIndirect（コマンド列を INDIRECT_ARGUMENT にして戻す）
+                const D3D12_RESOURCE_BARRIER toIndirect[] = {
+                    CD3DX12_RESOURCE_BARRIER::Transition(Frame().Commands.Resource(),
+                                                         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                                         D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT),
+                    CD3DX12_RESOURCE_BARRIER::Transition(Frame().Count.Resource(),
+                                                         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                                         D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT)};
+                list->ResourceBarrier(2, toIndirect);
+                list->SetPipelineState(data.OccluderPSO.Get());
+                list->ExecuteIndirect(data.Signature.Get(), Frame().Commands.Capacity(), Frame().Commands.Resource(), 0,
+                                      Frame().Count.Resource(), 0);
+                const D3D12_RESOURCE_BARRIER back[] = {
+                    CD3DX12_RESOURCE_BARRIER::Transition(Frame().Commands.Resource(),
+                                                         D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                                                         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                    CD3DX12_RESOURCE_BARRIER::Transition(Frame().Count.Resource(),
+                                                         D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                                                         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)};
+                list->ResourceBarrier(2, back);
+                list->OMSetRenderTargets(0, nullptr, FALSE, nullptr);
+                return;
+            }
             list->ExecuteIndirect(data.Signature.Get(), Frame().Commands.Capacity(), Frame().Commands.Resource(), 0,
                                   Frame().Count.Resource(), 0);
             list->OMSetRenderTargets(0, nullptr, FALSE, nullptr);
@@ -1313,6 +1482,54 @@ void GPUDrivenRenderer::DrawVelocity(ID3D12GraphicsCommandList* commands)
                           XMLoadFloat4x4(&GraphicsDevice::GetPreviousProjectionMatrix()));
     commands->SetGraphicsRootDescriptorTable(1, FrameConstants::AllocateTransientConstantBuffer(constants));
     commands->SetGraphicsRootShaderResourceView(2, GpuScene::InstanceBuffer()->GetGPUVirtualAddress());
+    // mesh nodes：コマンド列を使わず可視リストを直接読む。SRV として読む間だけバッファを遷移させる
+    VirtualGeometryMeshNodes::BeginGpuDrivenFrame();
+    const auto nodeVariant = VirtualGeometryMeshNodes::Variant::GpuDrivenVelocity;
+    if (Frame().Commands.Capacity() <= VirtualGeometryMeshNodes::MaxClusters &&
+        VirtualGeometryMeshNodes::Ready(nodeVariant))
+    {
+        constexpr auto read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        struct Item
+        {
+            GpuSceneBuffer* Buffer;
+            D3D12_RESOURCE_STATES Before;
+        };
+        // 読み取り専用のバッファは、現在の状態に NON_PIXEL_SHADER_RESOURCE を足す（コピー元・頂点・インデックスなど）
+        Item items[] = {{&Frame().Visible, Frame().Visible.State},
+                        {&Frame().Count, Frame().Count.State},
+                        {&state.Geometry, state.Geometry.State},
+                        {&state.Vertices, state.Vertices.State},
+                        {&state.Indices, state.Indices.State}};
+        std::vector<D3D12_RESOURCE_BARRIER> toRead, toOriginal;
+        for (const auto& item : items)
+        {
+            if ((item.Before & read) == 0)
+            {
+                toRead.push_back(CD3DX12_RESOURCE_BARRIER::Transition(item.Buffer->Resource(), item.Before, read));
+                toOriginal.push_back(CD3DX12_RESOURCE_BARRIER::Transition(item.Buffer->Resource(), read, item.Before));
+            }
+        }
+        if (!toRead.empty())
+        {
+            commands->ResourceBarrier(static_cast<UINT>(toRead.size()), toRead.data());
+        }
+        commands->SetGraphicsRootShaderResourceView(16, Frame().Visible.Resource()->GetGPUVirtualAddress());
+        commands->SetGraphicsRootShaderResourceView(17, Frame().Count.Resource()->GetGPUVirtualAddress());
+        commands->SetGraphicsRootShaderResourceView(18, state.Geometry.Resource()->GetGPUVirtualAddress());
+        commands->SetGraphicsRootShaderResourceView(19, state.Vertices.Resource()->GetGPUVirtualAddress());
+        commands->SetGraphicsRootShaderResourceView(20, state.Indices.Resource()->GetGPUVirtualAddress());
+        const bool dispatched =
+            VirtualGeometryMeshNodes::DispatchPipline(commands, nodeVariant, Frame().Commands.Capacity());
+        if (!toOriginal.empty())
+        {
+            commands->ResourceBarrier(static_cast<UINT>(toOriginal.size()), toOriginal.data());
+        }
+        if (dispatched)
+        {
+            return;
+        }
+        commands->SetPipelineState(state.IndexedVelocityPSO.Get());
+    }
     commands->ExecuteIndirect(state.Signature.Get(), Frame().Commands.Capacity(), Frame().Commands.Resource(), 0,
                               Frame().Count.Resource(), 0);
 }
@@ -1581,3 +1798,4 @@ bool GPUDrivenRenderer::ResolveVisibility(ID3D12GraphicsCommandList* commands, D
     transition(data.Indices, is);
     return true;
 }
+

@@ -15,6 +15,16 @@ cbuffer TextureLimits : register(b5)
     uint DefaultTexture;
     uint VisibilityDebugMode;
     uint MaterialRate;
+    // チャンク Plane のピクセル側の細部の調整値（TerrainDetailSettings。DisplacementDetail.hlsli の
+    // DisplacementDetailParams と同じ並び）
+    uint DetailFlags;
+    float DetailFbm;
+    float DetailGully;
+    float DetailTiled;
+    float DetailTiledScale;
+    float DetailCavity;
+    uint DetailShadowSteps;
+    float DetailShadowStrength;
 }
 
 StructuredBuffer<uint4> gVisibilityDebug : register(t32);

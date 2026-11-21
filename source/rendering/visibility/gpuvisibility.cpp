@@ -142,7 +142,7 @@ namespace GPUVisibility
             const auto heap = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_READBACK);
             const auto desc = CD3DX12_RESOURCE_DESC::Buffer(bytes);
             if (FAILED(GraphicsDevice::GetDevice()->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
-                                                                            D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                                            D3D12FixBufferState(&heap, &desc, D3D12_RESOURCE_STATE_COPY_DEST), nullptr,
                                                                             IID_PPV_ARGS(&resource))))
             {
                 throw runtime_error("GPU visibility debug readback allocation failed");
@@ -680,3 +680,4 @@ namespace GPUVisibility
         Data() = {};
     }
 } // 名前空間 GPUVisibility
+

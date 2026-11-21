@@ -32,6 +32,9 @@ class VertexDeformation
     static bool TryGetLocalBounds(EntityID entity, XMFLOAT3& center, XMFLOAT3& extents);
     // ピクセル単位の細部法線のパラメーター（ConstantBuffer3D::DisplacementDetail0 / 1）。無効なら false
     static bool GetPixelDetail(EntityID entity, XMFLOAT4& detail0, XMFLOAT4& detail1);
+    // チャンク Plane（タイル / 所有者）を Nanite のメッシュシェーダーで描くときの高さマップの UV オフセット
+    // （ワールド連続。六角タイリングで隣のタイルと同じ高さになる）。チャンクの対象でなければ false
+    static bool GetChunkPlaneUvOffset(EntityID entity, XMFLOAT2& offset);
     static void ResetHistory(EntityID entity);
     static void Shutdown();
     static UINT GetDispatchCount();

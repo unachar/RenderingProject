@@ -40,7 +40,7 @@ class Stbn final
         ComPtr<ID3D12Resource> upload;
         if (!device || !queue ||
             FAILED(device->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &description,
-                D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&s_Buffer))) ||
+                D3D12FixBufferState(&defaultHeap, &description, D3D12_RESOURCE_STATE_COPY_DEST), nullptr, IID_PPV_ARGS(&s_Buffer))) ||
             FAILED(device->CreateCommittedResource(&uploadHeap, D3D12_HEAP_FLAG_NONE, &description,
                 D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&upload))))
         {
@@ -107,3 +107,4 @@ class Stbn final
   private:
     inline static ComPtr<ID3D12Resource> s_Buffer;
 };
+

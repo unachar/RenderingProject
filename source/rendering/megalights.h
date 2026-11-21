@@ -1556,7 +1556,7 @@ class MegaLights final
     {
         const CD3DX12_HEAP_PROPERTIES heapProperties(heapType);
         const auto desc = CD3DX12_RESOURCE_DESC::Buffer(size, flags);
-        if (FAILED(s_Device->CreateCommittedResource(&heapProperties, D3D12_HEAP_FLAG_NONE, &desc, state, nullptr,
+        if (FAILED(s_Device->CreateCommittedResource(&heapProperties, D3D12_HEAP_FLAG_NONE, &desc, D3D12FixBufferState(&heapProperties, &desc, state), nullptr,
                                                      IID_PPV_ARGS(output.ReleaseAndGetAddressOf()))))
         {
             return false;
@@ -2578,3 +2578,4 @@ class MegaLights final
     static inline UINT s_EngineHeapStart = 0, s_EngineIncrement = 0;
     static inline UINT s_SampleWidth = 0, s_SampleHeight = 0, s_SampleScale = 1;
 };
+

@@ -70,7 +70,7 @@ bool ScenePasses::PrepareStaticShadowCache()
         clear.Format = DXGI_FORMAT_D32_FLOAT;
         clear.DepthStencil.Depth = 1;
         if (FAILED(m_Device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &description,
-                                                     D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, &clear,
+                                                     D3D12FixBufferState(&heap, &description, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE), &clear,
                                                      IID_PPV_ARGS(&g_StationaryShadowDepth))))
         {
             return false;
@@ -923,3 +923,4 @@ void ScenePasses::EndVelocityBuffer()
                                              D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     m_CommandList->ResourceBarrier(1, &toVelocitySrv);
 }
+

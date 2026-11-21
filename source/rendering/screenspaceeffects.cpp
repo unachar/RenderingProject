@@ -77,7 +77,7 @@ bool CreateTexture(UINT width, UINT height, UINT16 arraySize, DXGI_FORMAT format
     auto heap = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_DEFAULT);
     auto desc = CD3DX12_RESOURCE_DESC::Tex2D(format, width, height, arraySize, 1, 1, 0,
                                              D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
-    if (FAILED(g_Device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, kShaderReadState, nullptr,
+    if (FAILED(g_Device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12FixBufferState(&heap, &desc, kShaderReadState), nullptr,
                                                  IID_PPV_ARGS(&resource))))
     {
         return false;
@@ -291,7 +291,7 @@ bool ScreenSpaceEffects::Resize(UINT width, UINT height, DXGI_FORMAT lightingFor
 
     auto historyDesc =
         CD3DX12_RESOURCE_DESC::Tex2D(lightingFormat, width, height, 1, 1, 1, 0, D3D12_RESOURCE_FLAG_NONE);
-    if (FAILED(g_Device->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &historyDesc, kShaderReadState,
+    if (FAILED(g_Device->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &historyDesc, D3D12FixBufferState(&defaultHeap, &historyDesc, kShaderReadState),
                                                  nullptr, IID_PPV_ARGS(&g_History))))
     {
         return false;
@@ -468,3 +468,4 @@ D3D12_GPU_DESCRIPTOR_HANDLE ScreenSpaceEffects::GetFallbackSrv()
 {
     return Gpu(RendererState::g_kSS_HISTORY_SRV_INDEX);
 }
+

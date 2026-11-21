@@ -376,7 +376,12 @@ namespace
         {
             auto& mesh = entity.Get<MeshComponent>();
             mesh = sourceMesh;
-            mesh.NaniteMesh.reset();
+            // 遠景タイルは粗い格子の頂点で描く。近いタイルは、所有者と同じ Nanite のメッシュを共有して
+            // 画面サイズのテッセレーションで描く（Nanite で描けない間は従来の頂点で描く）
+            if (built.Far)
+            {
+                mesh.NaniteMesh.reset();
+            }
             entity.Get<TerrainChunkComponent>().MeshSource = built.Owner;
             if (built.Far)
             {

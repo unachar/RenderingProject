@@ -104,7 +104,7 @@ class TransientArena final
             if (!placed)
             {
                 hr = device->CreateCommittedResource(&heap.Properties, D3D12_HEAP_FLAG_NONE, &request.Desc,
-                                                     request.Initial, nullptr, IID_PPV_ARGS(&m_Resources[i]));
+                                                     D3D12FixBufferState(&heap.Properties, &request.Desc, request.Initial), nullptr, IID_PPV_ARGS(&m_Resources[i]));
             }
             if (FAILED(hr))
             {
@@ -167,3 +167,4 @@ class TransientArena final
     bool m_Placed = false;
     UINT64 m_AllocationBytes = 0, m_SavedBytes = 0;
 };
+

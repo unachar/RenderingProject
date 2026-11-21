@@ -7,6 +7,7 @@
 #include <d3dcompiler.h>
 #include <DirectXMath.h>
 #include "d3dx12.h"
+#include "d3d12bufferstate.h"
 
 #pragma comment(lib, "d3dcompiler.lib")
 
@@ -101,3 +102,4 @@ class Debug
 #define ResourceBarrier(NumBarriers, pBarriers)                                                                        \
     ResourceBarrier(NumBarriers, pBarriers), RenderProfiler::RecordResourceBarriers(static_cast<UINT>(NumBarriers))
 #endif
+

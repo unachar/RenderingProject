@@ -19,7 +19,7 @@ SamplerState g_SamplerState : register(s0);
 #include "NormalMapDecode.hlsli"
 #include "ToonLighting.hlsli"
 #include "LiveToonMaterial.hlsli"
-#if !defined(SHADER_GPU_DRIVEN) && !defined(SHADER_VISIBILITY_RESOLVE)
+#if !defined(SHADER_VISIBILITY_RESOLVE)
 #include "DisplacementHeight.hlsli"
 #include "DisplacementDetail.hlsli"
 #endif
@@ -52,8 +52,14 @@ GBufferOutput DebugGeometryGBuffer(PSInput3D input, float3 color)
 // ここで高さマップの勾配から、ピクセルごとに凹凸の法線を作る（Mikkelsen の surface gradient。接線不要）。
 //  ・dP/dx・dP/dy の法線方向成分は外積で消えるので、変位後の WorldPos の微分をそのまま使える
 //  ・テッセレーションが粗い遠景でも、テクスチャの解像度ぶんの陰影が出る
+// 近接の細部の遮蔽（チャンク Plane）。ApplySceneDisplacementNormal が求め、ShadeGBuffer が GBuffer へ書く。
+//  g_DisplacementCavity：マイクロキャビティの AO（EmissionAO.a に掛ける）
+//  g_DisplacementSelfShadow：高さマップのセルフシャドウの可視率（主光源。POM のセルフシャドウと同じ GBuffer の枠に書く）
+static float g_DisplacementCavity = 1.0f;
+static float g_DisplacementSelfShadow = 1.0f;
+
 float3 ApplySceneDisplacementNormal(uint materialID, uint instanceID, float3 normal, float3 dpdx, float3 dpdy,
-                                    float2 uv, float2 duvdx, float2 duvdy)
+                                    float2 uv, float2 duvdx, float2 duvdy, float3 worldPos)
 {
     const float4 displacement = LoadSceneDisplacement(gSceneMaterials, materialID);
     if (displacement.x < 0 || displacement.x >= 512 || displacement.y == 0)
@@ -65,6 +71,36 @@ float3 ApplySceneDisplacementNormal(uint materialID, uint instanceID, float3 nor
 #else
     const float time = 0;
 #endif
+    const GPUInstanceData sceneInstance = gSceneInstances[instanceID];
+    if ((sceneInstance.Flags & GPU_INSTANCE_CHUNK_PLANE) != 0u)
+    {
+        // チャンク Plane：頂点（メッシュシェーダーのテッセレーション）で表せない細部をピクセルで足す。
+        // 六角タイリングのワールド連続な高さ勾配、近づいたときの Catmull-Rom と微細な起伏（DisplacementDetail.hlsli）
+        const float4 detail0 = float4(displacement.x, displacement.y,
+                                      frac(displacement.zw * time) + GpuInstanceChunkUvOffset(sceneInstance));
+        const float4 detail1 = float4(2.0f * sceneInstance.LocalExtents.x, 2.0f * sceneInstance.LocalExtents.z, 1.0f, 0.0f);
+        // 実行時に調整できる値（TerrainDetailSettings。b5 のルート定数）
+        DisplacementDetailParams config;
+        config.Flags = DetailFlags;
+        config.Fbm = DetailFbm;
+        config.Gully = DetailGully;
+        config.Tiled = DetailTiled;
+        config.TiledScale = DetailTiledScale;
+        config.Cavity = DetailCavity;
+        config.ShadowSteps = DetailShadowSteps;
+        config.ShadowStrength = DetailShadowStrength;
+#ifdef POM_HAS_MAIN_LIGHT
+        const float2 occlusion = DisplacementPlaneOcclusion(uv, duvdx, duvdy, g_SamplerState, detail0, detail1,
+                                                            sceneInstance.World, PomMainLightDirection(worldPos), true, config);
+#else
+        const float2 occlusion = DisplacementPlaneOcclusion(uv, duvdx, duvdy, g_SamplerState, detail0, detail1,
+                                                            sceneInstance.World, float3(0.0f, 1.0f, 0.0f), false, config);
+#endif
+        g_DisplacementCavity = occlusion.x;
+        g_DisplacementSelfShadow = occlusion.y;
+        return ApplyDisplacementDetailNormalParams(normal, dpdx, dpdy, uv, duvdx, duvdy, g_SamplerState, detail0, detail1,
+                                                   sceneInstance.World, config);
+    }
     uv += frac(displacement.zw * time);
     Texture2D heightMap = LoadMaterialTexture((uint)displacement.x);
     uint width, height, mips;
@@ -242,7 +278,7 @@ GBufferOutput ShadeGBuffer(PSInput3D In, bool frontFace)
         if (MGSPEC_HAS(MGSPEC_DISPLACEMENT))
         {
             normal = ApplySceneDisplacementNormal(materialID, In.InstanceID, normal, displacementDpdx, displacementDpdy,
-                                                  In.TexCoord, displacementDuvdx, displacementDuvdy);
+                                                  In.TexCoord, displacementDuvdx, displacementDuvdy, In.WorldPos);
         }
 #elif !defined(SHADER_VISIBILITY_RESOLVE)
         // CPU 経路（変位 CS で細分化した頂点）：頂点で表せない細部をピクセルで足す
@@ -294,6 +330,9 @@ GBufferOutput ShadeGBuffer(PSInput3D In, bool frontFace)
 
     GBufferOutput output;
     output.EmissionAO = assetEmissionAO;
+#if defined(SHADER_GPU_DRIVEN) && !defined(SHADER_VISIBILITY_RESOLVE)
+    output.EmissionAO.a *= g_DisplacementCavity; // マイクロキャビティ
+#endif
     output.Color = baseColor;
     output.Normal = MakeGBufferNormal(normal);
     output.Normal.a = -AssetParallaxRayDistance(pom);
@@ -354,6 +393,15 @@ GBufferOutput ShadeGBuffer(PSInput3D In, bool frontFace)
     }
     // POM セルフシャドウ（主光源）。
     WriteAssetParallaxSelfShadow(pom, In.WorldPos, g_SamplerState, output.Shadow, output.Material.a);
+#if defined(SHADER_GPU_DRIVEN) && !defined(SHADER_VISIBILITY_RESOLVE)
+    // 高さマップのセルフシャドウ（PBR のみ。POM が書いた可視率とは小さい方を取る）
+    if (g_DisplacementSelfShadow < 0.999f && abs(output.Material.a - 11.0f) < 0.5f)
+    {
+        const float pomVisibility = output.Shadow.r > 0.999f ? output.Shadow.b : 1.0f;
+        output.Shadow.r = 1.0f;
+        output.Shadow.b = min(pomVisibility, g_DisplacementSelfShadow);
+    }
+#endif
     output.Color.a = 1.0f;
     return output;
 }

@@ -2,6 +2,7 @@
 #include <windows.h>
 #include <d3d12.h>
 #include <cstring>
+#include <iterator>
 
 #if defined(_DEBUG) && (defined(_M_X64) || defined(_M_ARM64))
 #define RENDERINGPROJECT_PIX_GPU_MARKERS 1
@@ -44,10 +45,19 @@ namespace GpuMarkers
         const Record record = Encode(name);
         commands->SetMarker(D3D12_EVENT_METADATA, record.Words, record.Bytes);
 #else
-        // Basic annotations: metadata 1 is ANSI, and the size includes the NUL.
-        commands->SetMarker(1, name, static_cast<UINT>(std::strlen(name) + 1));
+        // metadata 0 = UTF-16 文字列。DRED は UTF-16 / PIX のマーカーだけをブレッドクラムのコンテキストとして記録する
+        // （metadata 1 の ANSI では device_removed.log にパス名が出ない）。サイズは NUL を含むバイト数。
+        wchar_t wide[256];
+        const int length = MultiByteToWideChar(CP_UTF8, 0, name, -1, wide, static_cast<int>(std::size(wide)));
+        if (length <= 0)
+        {
+            return;
+        }
+        wide[std::size(wide) - 1] = L'\0';
+        commands->SetMarker(0, wide, static_cast<UINT>(length * sizeof(wchar_t)));
 #endif
     }
 }
 
 #undef RENDERINGPROJECT_PIX_GPU_MARKERS
+

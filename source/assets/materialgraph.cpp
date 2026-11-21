@@ -1158,6 +1158,18 @@ namespace
 
 bool MaterialGraph::Expand(MaterialGraph& result, std::string& error) const
 {
+    // Material Function が自分自身（または相互に）を呼んでいると展開が無限に再帰するため、入れ子の深さで打ち切る
+    thread_local int s_ExpandDepth = 0;
+    struct ExpandDepthScope
+    {
+        ExpandDepthScope() { ++s_ExpandDepth; }
+        ~ExpandDepthScope() { --s_ExpandDepth; }
+    } depthScope;
+    if (s_ExpandDepth > 32)
+    {
+        error = "Material Functions call themselves recursively or are nested too deeply.";
+        return false;
+    }
     result = {};
     result.Nodes = Nodes;
     result.Links = Links;
@@ -4719,6 +4731,7 @@ bool MaterialGraph::Load(const std::filesystem::path& path, MaterialGraph& graph
     }
     return Deserialize(contents.str(), graph, error);
 }
+
 
 
 

@@ -19,6 +19,7 @@
 #include "virtualgeometry/virtualgeometrystreaming.h"
 #include "virtualgeometry/virtualgeometrybinning.h"
 #include "virtualgeometry/virtualgeometrymeshnodes.h"
+#include "terraindetailsettings.h"
 #include "lightingresources.h"
 #include "materialmanager.h"
 #include "vertexdeformation.h"
@@ -219,7 +220,8 @@ namespace MeshShaderRenderer
             opaque[2].InitAsShaderResourceView(30);
             opaque[3].InitAsShaderResourceView(31);
             opaque[4].InitAsDescriptorTable(1, &textures);
-            opaque[5].InitAsConstants(3, 5);
+            // b5：TextureLimits（先頭 3 個。4 番目の MaterialRate は未使用）+ チャンク Plane の細部の調整値（4 番目から 8 個）
+            opaque[5].InitAsConstants(4 + TerrainDetailSettings::kConstantCount, 5);
             opaque[6].InitAsShaderResourceView(32, 0, D3D12_SHADER_VISIBILITY_PIXEL);
             for (uint32_t i = 0; i < 6; ++i)
             {
@@ -291,7 +293,13 @@ namespace MeshShaderRenderer
                         copy.MeshShader.Value = {filter->GetBufferPointer(), filter->GetBufferSize()};
                         ID3DBlob* shader = pixel ? pixel : genericPixel.Get();
                         copy.PixelShader.Value = {shader->GetBufferPointer(), shader->GetBufferSize()};
-                        return PersistentPsoCache::Mesh(device.Get(), copy, output);
+                        const HRESULT result = PersistentPsoCache::Mesh(device.Get(), copy, output);
+                        if (SUCCEEDED(result) && pixel)
+                        {
+                            // メッシュレットの mesh nodes の区画（VGRaster[k]）にも同じ専用 PS を組み込めるよう登録する
+                            VirtualGeometryMeshNodes::RegisterSpecializedPixel(output.Get(), pixel);
+                        }
+                        return result;
                     });
             }
             const auto nativeAS = NativeAmplificationShader(L"shader/hlsl/VirtualGeometryMS.hlsl");
@@ -461,6 +469,9 @@ namespace MeshShaderRenderer
             stream.DepthStencil.Value.DepthFunc = D3D12_COMPARISON_FUNC_GREATER_EQUAL;
             Check(PersistentPsoCache::Mesh(device2.Get(), stream, state.VelocityPSO));
             nodeDesc.VelocityPixel = velocityPS;
+            // メッシュレット経路の mesh nodes（MeshletMeshNodes.hlsl）：メッシュレットの PSO と同じピクセルシェーダー
+            nodeDesc.MeshletOpaquePixel = ps;
+            nodeDesc.MeshletVelocityPixel = velocityPS;
             nodeDesc.VelocityTargets = stream.RenderTargets.Value;
             nodeDesc.VelocityDepth = stream.DepthStencil.Value;
             setAmplificationShader(nativeAS.Get());
@@ -711,6 +722,15 @@ namespace MeshShaderRenderer
                                                    s.NativeBinnedVelocityPSO.Get() &&
                                                    (!overdraw || s.NativeBinnedOverdrawPSO.Get()),
                                                meshNodes ? "Mesh nodes raster active; material bins skipped" : nullptr);
+            // メッシュレット経路の mesh nodes：専用 PS の区画を組み込む設定のときだけ、専用 PSO のマテリアルを集める
+            // （組み込まないときは汎用の区画だけで描く。集めると専用 PSO のコンパイルが走るため）
+            std::vector<MaterialGraphSpecialization::NativeMaterial> meshletSpecialized;
+            if (VirtualGeometryMeshNodes::GetSettings().Enabled && VirtualGeometryMeshNodes::GetSettings().Specialization)
+            {
+                meshletSpecialized = MaterialGraphSpecialization::BuildMeshletMaterials(
+                    VirtualGeometryMeshNodes::MaxSlots - 1);
+            }
+            VirtualGeometryMeshNodes::BeginMeshletFrame(meshletSpecialized);
         }
         catch (const exception& error)
         {
@@ -828,6 +848,12 @@ namespace MeshShaderRenderer
                 list->SetPipelineState(Data().CullPSO.Get());
                 list->Dispatch((Data().Parameters.Capacity + 63) / 64, 1, 1);
             });
+        // メッシュレットの mesh nodes が使えるときは、DispatchMesh 引数の作成パスを省く（可視件数は GPU が直接読む）
+        const bool meshletNodesReady =
+            VirtualGeometryMeshNodes::Ready(VirtualGeometryMeshNodes::Variant::MeshletOpaque) &&
+            VirtualGeometryMeshNodes::Ready(VirtualGeometryMeshNodes::Variant::MeshletVelocity) &&
+            Data().Parameters.Capacity <= VirtualGeometryMeshNodes::MaxClusters;
+        if (!meshletNodesReady)
         graph.AddPass(
             "Build Mesh Dispatch Arguments",
             [=](RenderGraph::PassBuilder& b) {
@@ -973,6 +999,11 @@ namespace MeshShaderRenderer
                                                FrameConstants::g_kTEXTURE_SRV_START_INDEX,
                                            GPUVisibility::ShadingDebugMode()};
                 commands->SetGraphicsRoot32BitConstants(5, 3, limits, 0);
+                {
+                    uint32_t detail[TerrainDetailSettings::kConstantCount];
+                    TerrainDetailSettings::Get().Pack(detail);
+                    commands->SetGraphicsRoot32BitConstants(5, TerrainDetailSettings::kConstantCount, detail, 4);
+                }
                 ID3D12Resource* resources[] = {MeshletManager::MeshletBuffer().Resource(),
                                                MeshletManager::VertexBuffer().Resource(),
                                                MeshletManager::PrimitiveBuffer().Resource(),
@@ -995,10 +1026,23 @@ namespace MeshShaderRenderer
                     const bool meshletColors =
                         data.Options.Colors || view == VirtualGeometryTraversal::DebugView::Cluster;
                     commands->SetGraphicsRoot32BitConstant(13, meshletColors, 0);
+                    // mesh nodes：BuildMeshDispatchCS の引数もマテリアルの区画への並べ替えも使わず、可視リストと件数を
+                    // GPU が読んで描く（専用 PSO の区画は mesh node 配列 VGRaster[k] が受け持つ）。
+                    // 作成中・非対応・容量超過のときだけ、下の従来の経路（区画の並べ替え + ExecuteIndirect）で描く
+                    const auto meshletVariant = velocity ? VirtualGeometryMeshNodes::Variant::MeshletVelocity
+                                                         : VirtualGeometryMeshNodes::Variant::MeshletOpaque;
+                    bool meshletNodes = false;
+                    if (VirtualGeometryMeshNodes::Ready(meshletVariant))
+                    {
+                        RenderProfiler::ScopedEvent nodeProfile(
+                            velocity ? "Meshlet Velocity Mesh Nodes" : "Meshlet Mesh Nodes", commands);
+                        meshletNodes = VirtualGeometryMeshNodes::DispatchPipline(
+                            commands, meshletVariant, static_cast<uint32_t>(Current().Visible.Capacity()));
+                    }
                     // マテリアルごとの専用 PSO：可視メッシュレットをマテリアルの区画に並べ替え、
                     // 区画ごとに自分の PSO で 1 回だけ描く（メッシュシェーダーの処理は重複しない）
                     MaterialGraphSpecialization::DrawPlan plan;
-                    if (!velocity && !meshletColors)
+                    if (!meshletNodes && !velocity && !meshletColors)
                     {
                         plan = MaterialGraphSpecialization::BuildDrawPlan(MaterialGraphSpecialization::Pipeline::Meshlet,
                                                                           1u);
@@ -1012,7 +1056,11 @@ namespace MeshShaderRenderer
                             commands, plan, Current().Visible.Resource(), Current().Counters.Resource(), 4,
                             Current().Visible.Capacity(), partition);
                     }
-                    if (specialized)
+                    if (meshletNodes)
+                    {
+                        // DispatchGraph で描画済み
+                    }
+                    else if (specialized)
                     {
                         // t37（ルート 11）= 並べ替えた列、t38（ルート 12）= 区画のレコード。描き終えたら元に戻す
                         commands->SetGraphicsRootShaderResourceView(11, partition.Items->GetGPUVirtualAddress());
@@ -1033,8 +1081,8 @@ namespace MeshShaderRenderer
                     else
                     {
                         commands->SetPipelineState(velocity ? data.VelocityPSO.Get() : data.OpaquePSO.Get());
-                        commands->ExecuteIndirect(data.MeshSignature.Get(), 1, Current().Arguments.Resource(), 0,
-                                                  nullptr, 0);
+                        commands->ExecuteIndirect(data.MeshSignature.Get(), 1, Current().Arguments.Resource(), 0, nullptr,
+                                                  0);
                     }
                 }
                 ID3D12Resource* nativeResources[] = {VirtualGeometryResources::ClusterBuffer().Resource(),
@@ -1187,6 +1235,33 @@ namespace MeshShaderRenderer
     void DrawDebug()
     {
         auto& s = Data();
+        {
+            // チャンク Plane（ディスプレイスメント地形）のピクセル側の細部。変更はすぐ反映される
+            auto& detail = TerrainDetailSettings::Get();
+            if (ImGui::CollapsingHeader("Terrain Pixel Detail (chunk plane)"))
+            {
+                ImGui::Checkbox("Super resolution##TerrainDetail", &detail.SuperResolution);
+                ImGui::BeginDisabled(!detail.SuperResolution);
+                ImGui::SliderFloat("fBm strength", &detail.FbmStrength, 0.0f, 2.0f);
+                ImGui::SliderFloat("Gully (erosion) strength", &detail.GullyStrength, 0.0f, 2.0f);
+                ImGui::SliderFloat("Tiled detail strength", &detail.TiledStrength, 0.0f, 2.0f);
+                ImGui::SliderFloat("Tiled detail scale", &detail.TiledScale, 2.0f, 32.0f, "%.2f");
+                ImGui::EndDisabled();
+                ImGui::Checkbox("Micro cavity AO##TerrainDetail", &detail.Cavity);
+                ImGui::BeginDisabled(!detail.Cavity);
+                ImGui::SliderFloat("Cavity strength", &detail.CavityStrength, 0.0f, 4.0f);
+                ImGui::EndDisabled();
+                ImGui::Checkbox("Height self shadow##TerrainDetail", &detail.SelfShadow);
+                ImGui::BeginDisabled(!detail.SelfShadow);
+                ImGui::SliderInt("Self shadow steps", &detail.ShadowSteps, 1, 32);
+                ImGui::SliderFloat("Self shadow strength", &detail.ShadowStrength, 0.0f, 1.0f);
+                ImGui::EndDisabled();
+                if (ImGui::Button("Reset##TerrainDetail"))
+                {
+                    detail = TerrainDetailSettings{};
+                }
+            }
+        }
         ImGui::Checkbox("Enabled##Phase5", &s.Options.Enabled);
         ImGui::Text("Supported: %s Tier: %u Active: %s", s.Supported ? "Yes" : "No", static_cast<uint32_t>(s.Tier),
                     s.Active ? "Yes" : "No");

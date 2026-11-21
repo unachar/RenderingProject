@@ -19,7 +19,7 @@ namespace
         ComPtr<ID3D12Resource> resource;
         const auto heap = CD3DX12_HEAP_PROPERTIES(heapType);
         const auto description = CD3DX12_RESOURCE_DESC::Buffer(bytes, flags);
-        ThrowIfFailed(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &description, state, nullptr,
+        ThrowIfFailed(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &description, D3D12FixBufferState(&heap, &description, state), nullptr,
                                                       IID_PPV_ARGS(&resource)));
         return resource;
     }
@@ -146,3 +146,4 @@ uint64_t GpuSceneBuffer::MemoryBytes() const
     }
     return bytes;
 }
+

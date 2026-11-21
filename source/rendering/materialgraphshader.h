@@ -255,6 +255,10 @@ namespace MaterialGraphSpecialization
         ID3D12PipelineState* Pso = nullptr;
     };
     std::vector<NativeMaterial> BuildNativeMaterials(size_t maximum);
+    // メッシュレット：専用 PSO で描ける GPU マテリアル番号と PSO（mesh nodes の区画配列に組み込む）
+    std::vector<NativeMaterial> BuildMeshletMaterials(size_t maximum);
+    // GPU 駆動：専用 PSO で描ける GPU マテリアル番号と PSO（mesh nodes の区画配列に組み込む）
+    std::vector<NativeMaterial> BuildGpuDrivenMaterials(size_t maximum);
 
     // 毎フレーム（MaterialManager::UpdateGraphPrograms）：使われなくなった PSO の破棄など
     void Update();

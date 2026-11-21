@@ -64,6 +64,8 @@ class GraphicsDevice : protected RendererState
     }
 
     static bool CheckDeviceHealth(HRESULT operationResult, const char* operation);
+    // デバイスが削除された（TDR など）。以降の D3D12 呼び出しはすべて失敗する
+    static bool IsDeviceRemoved();
     static bool WaitForGpuIdle();
     static void SubmitForExternalCompute();
     static bool GpuBasedValidationEnabled();
@@ -89,3 +91,4 @@ class GraphicsDevice : protected RendererState
         return index < g_kFRAME_COUNT ? m_RenderTargets[index].Get() : nullptr;
     }
 };
+

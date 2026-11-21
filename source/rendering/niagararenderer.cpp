@@ -184,7 +184,7 @@ namespace
         const D3D12_CLEAR_VALUE clear{DXGI_FORMAT_R8G8B8A8_UNORM, {0.035f, 0.043f, 0.055f, 1}};
         auto* device = GraphicsDevice::GetDevice();
         if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &target,
-                                                   D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, &clear,
+                                                   D3D12FixBufferState(&heap, &target, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE), &clear,
                                                    IID_PPV_ARGS(&state.Target))))
         {
             state.Error = "Niagara preview texture creation failed.";
@@ -206,7 +206,7 @@ namespace
         depthClear.DepthStencil.Depth = SceneDepth::ClearValue;
         heapDescription.Type = D3D12_DESCRIPTOR_HEAP_TYPE_DSV;
         if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &depth,
-                                                   D3D12_RESOURCE_STATE_DEPTH_WRITE, &depthClear,
+                                                   D3D12FixBufferState(&heap, &depth, D3D12_RESOURCE_STATE_DEPTH_WRITE), &depthClear,
                                                    IID_PPV_ARGS(&state.Depth))) ||
             FAILED(device->CreateDescriptorHeap(&heapDescription, IID_PPV_ARGS(&state.DSV))))
         {
@@ -757,7 +757,7 @@ std::shared_ptr<ThumbnailGpuImage> NiagaraRenderer::RenderThumbnail(
                                                     D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
     const D3D12_CLEAR_VALUE clear{DXGI_FORMAT_R8G8B8A8_UNORM, {0.025f, 0.028f, 0.035f, 1}};
     if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &target,
-                                                D3D12_RESOURCE_STATE_RENDER_TARGET, &clear,
+                                                D3D12FixBufferState(&heap, &target, D3D12_RESOURCE_STATE_RENDER_TARGET), &clear,
                                                 IID_PPV_ARGS(&image->Resource))))
     {
         return {};
@@ -881,3 +881,4 @@ const std::string& NiagaraRenderer::LastError()
 {
     return state.Error;
 }
+

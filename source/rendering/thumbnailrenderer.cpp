@@ -320,7 +320,7 @@ namespace
             const auto description = CD3DX12_RESOURCE_DESC::Tex2D(decoded->format, image->Width, image->Height, 1, 1);
             auto* device = GraphicsDevice::GetDevice();
             if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &description,
-                                                       D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                       D3D12FixBufferState(&heap, &description, D3D12_RESOURCE_STATE_COPY_DEST), nullptr,
                                                        IID_PPV_ARGS(&image->Resource))))
             {
                 return {};
@@ -720,7 +720,7 @@ bool ThumbnailRenderer::BeginReadback(const std::shared_ptr<ThumbnailGpuImage>& 
     const auto heap = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_READBACK);
     const auto buffer = CD3DX12_RESOURCE_DESC::Buffer(bytes);
     if (FAILED(GraphicsDevice::GetDevice()->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buffer,
-                                                                    D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                                    D3D12FixBufferState(&heap, &buffer, D3D12_RESOURCE_STATE_COPY_DEST), nullptr,
                                                                     IID_PPV_ARGS(&image->Readback))))
     {
         return false;
@@ -812,3 +812,4 @@ void ThumbnailRenderer::Shutdown()
 {
     inFlight.clear();
 }
+

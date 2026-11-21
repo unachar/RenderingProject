@@ -484,7 +484,7 @@ bool InstancingSystem::CreateGpuCullingResources(ID3D12Device* device)
                                    ComPtr<ID3D12Resource>& resource) {
         const auto heap = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_DEFAULT);
         const auto description = CD3DX12_RESOURCE_DESC::Buffer(size, flags);
-        return SUCCEEDED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &description, state, nullptr,
+        return SUCCEEDED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &description, D3D12FixBufferState(&heap, &description, state), nullptr,
                                                          IID_PPV_ARGS(&resource)));
     };
 
@@ -2041,5 +2041,6 @@ void InstancingSystem::Draw(RenderPass renderPass, bool receivingPostProcessOnly
         ImpostorRenderer::Flush(ctx.commandList, ctx.frameIndex);
     }
 }
+
 
 

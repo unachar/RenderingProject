@@ -948,6 +948,7 @@ if exist "$(ProjectDir)External\NRD\dll\x64\*.dll" copy /Y "$(ProjectDir)Externa
     <ClInclude Include="source\rendering\occlusionculling.h" />
     <ClInclude Include="source\rendering\scenedepth.h" />
     <ClInclude Include="source\rendering\meshshaderpipeline.h" />
+    <ClInclude Include="source\rendering\terraindetailsettings.h" />
     <ClInclude Include="source\rendering\lightinstancebuilder.h" />
     <ClInclude Include="External\FidelityFX-FSR\ffx_a.h" />
     <ClInclude Include="External\FidelityFX-FSR\ffx_fsr1.h" />
@@ -1189,6 +1190,9 @@ if exist "$(ProjectDir)External\NRD\dll\x64\*.dll" copy /Y "$(ProjectDir)Externa
     <ClInclude Include="source\virtualgeometry\virtualgeometrymeshnodes.h" />
     <ClCompile Include="source\virtualgeometry\virtualgeometrymeshnodes.cpp" />
     <None Include="shader\hlsl\VirtualGeometryMeshNodes.hlsl" />
+    <None Include="shader\hlsl\MeshletMeshNodes.hlsl" />
+    <None Include="shader\hlsl\GPUDrivenMeshNodes.hlsl" />
+    <None Include="shader\hlsl\TerrainMeshNodes.hlsl" />
     <ClCompile Include="source\virtualgeometry\virtualgeometrytraversal.cpp" />
     <ClCompile Include="source\virtualgeometry\virtualgeometryvalidation.cpp" />
     <ClInclude Include="source\virtualgeometry\virtualgeometryvalidation.h" />

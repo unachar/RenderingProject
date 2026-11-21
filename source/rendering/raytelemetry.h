@@ -1,4 +1,5 @@
 #pragma once
+#include "../d3d12bufferstate.h"
 #include "raytelemetrydata.h"
 #include <d3d12.h>
 #include <wrl.h>
@@ -183,7 +184,7 @@ namespace RayTelemetry
             desc.SampleDesc.Count = 1;
             desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
             desc.Flags = flags;
-            return SUCCEEDED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, nullptr,
+            return SUCCEEDED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12FixBufferState(&heap, &desc, state), nullptr,
                                                              IID_PPV_ARGS(buffer.ReleaseAndGetAddressOf())));
         }
 
@@ -222,3 +223,4 @@ namespace RayTelemetry
         return Data().IsCollecting();
     }
 } // 名前空間 RayTelemetry
+

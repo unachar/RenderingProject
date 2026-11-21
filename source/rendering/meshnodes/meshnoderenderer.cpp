@@ -275,7 +275,7 @@ namespace
             const CD3DX12_RESOURCE_DESC description =
                 CD3DX12_RESOURCE_DESC::Buffer(size, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
             if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &description,
-                                                       D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr,
+                                                       D3D12FixBufferState(&heap, &description, D3D12_RESOURCE_STATE_UNORDERED_ACCESS), nullptr,
                                                        IID_PPV_ARGS(&g_BackingMemory))))
             {
                 return Fail("バッキングメモリの作成に失敗しました");
@@ -295,7 +295,7 @@ namespace
         clear.Format = kTargetFormat;
         memcpy(clear.Color, kClearColor, sizeof(clear.Color));
         if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &description,
-                                                   D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, &clear,
+                                                   D3D12FixBufferState(&heap, &description, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE), &clear,
                                                    IID_PPV_ARGS(&g_Target))))
         {
             return Fail("描画ターゲットの作成に失敗しました");
@@ -509,3 +509,4 @@ void MeshNodeRenderer::Shutdown()
     g_TargetReadable = true;
     // プレビュー版 DXC の解放は GraphicsDevice の終了処理（MeshNodeCompiler::Shutdown）で行う
 }
+

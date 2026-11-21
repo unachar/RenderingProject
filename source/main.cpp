@@ -262,6 +262,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow)
     PerformanceGovernor::GetOptions().Enabled = !automatedRun;
     WriteGraphicsLog("Step: Engine::Init\n");
     Engine::Init();
+    WriteGraphicsLog("TMPDBG after Engine::Init\n");
     splash.SetProgress(75);
     MSG msg = {0};
     // Validation sequences own their frames. Normal startup and its smoke test
@@ -271,9 +272,13 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow)
     if ((!automatedRun || startupSmokeFrames > 0) && atoi(validationMode) == 0)
     {
         MaterialManager::PrepareStartupAssets();
+        WriteGraphicsLog("TMPDBG after MM\n");
         const bool deformationReady = VertexDeformation::PreparePipeline();
+        WriteGraphicsLog("TMPDBG after VD\n");
         const bool opaqueMeshReady = PsoManager::PrepareOpaqueMeshPipeline();
+        WriteGraphicsLog("TMPDBG after PsoOpaque\n");
         MeshShaderRenderer::PreparePipelines();
+        WriteGraphicsLog("TMPDBG after MSR\n");
         if (!deformationReady || !opaqueMeshReady)
         {
             WriteGraphicsLog("WARNING: startup mesh displacement pipeline preparation failed\n");
@@ -396,7 +401,43 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow)
         {
             RenderingValidation::BeforeFrame(completedFrames);
         }
-        Engine::Run();
+        bool deviceLost = false;
+        try
+        {
+            Engine::Run();
+        }
+        catch (const std::exception& error)
+        {
+            // デバイス削除後は D3D12 の呼び出しがすべて失敗し、各所の ThrowIfFailed が例外を投げる。
+            // それ以外の例外は従来どおり上へ投げる
+            if (!GraphicsDevice::IsDeviceRemoved())
+            {
+                throw;
+            }
+            WriteGraphicsLog("Device removed; exception during frame: %s\n", error.what());
+            deviceLost = true;
+        }
+        catch (...)
+        {
+            if (!GraphicsDevice::IsDeviceRemoved())
+            {
+                throw;
+            }
+            deviceLost = true;
+        }
+        if (deviceLost || GraphicsDevice::IsDeviceRemoved())
+        {
+            // GPU がハング / 削除された：これ以上フレームを回さず、ログを残して終了する
+            WriteGraphicsLog("Device removed; leaving main loop (see Data/Logs/device_removed.log)\n");
+            if (!automatedRun)
+            {
+                MessageBoxW(hwnd,
+                            L"GPU がハングしたため（DXGI_ERROR_DEVICE_HUNG）、終了します。\n"
+                            L"詳細は Data/Logs/device_removed.log を参照してください。",
+                            L"デバイスが削除されました", MB_OK | MB_ICONERROR);
+            }
+            break;
+        }
         if (renderingBenchmark)
         {
             RenderBenchmark::AfterFrame();
@@ -472,4 +513,5 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow)
     }
     return 0;
 }
+
 

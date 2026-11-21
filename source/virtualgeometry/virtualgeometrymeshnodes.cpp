@@ -24,7 +24,38 @@ namespace VirtualGeometryMeshNodes
         constexpr wchar_t kRasterExport[] = L"VGRasterNode";
         constexpr wchar_t kRasterNode[] = L"VGRaster";
         constexpr wchar_t kPixelEntry[] = L"main"; // VirtualGeometryOpaquePS / MeshletVelocityPS / 専用 PS の入口
+        constexpr wchar_t kMeshletShaderPath[] = L"shader/hlsl/MeshletMeshNodes.hlsl";
+        constexpr wchar_t kGpuDrivenShaderPath[] = L"shader/hlsl/GPUDrivenMeshNodes.hlsl";
+        constexpr wchar_t kTerrainShaderPath[] = L"shader/hlsl/TerrainMeshNodes.hlsl";
         constexpr uint32_t kVariantCount = static_cast<uint32_t>(Variant::Count);
+
+        bool IsMeshlet(Variant variant)
+        {
+            return variant == Variant::MeshletOpaque || variant == Variant::MeshletVelocity;
+        }
+
+        bool IsGpuDriven(Variant variant)
+        {
+            return variant == Variant::GpuDrivenOpaque || variant == Variant::GpuDrivenVelocity ||
+                   variant == Variant::GpuDrivenVisibility || variant == Variant::GpuDrivenOccluder;
+        }
+
+        bool IsTerrain(Variant variant)
+        {
+            return variant == Variant::TerrainGeometry || variant == Variant::TerrainVisibility;
+        }
+
+        // CPU 入力レコードが {チャンク, 可視リストの容量（地形はメッシュレット数）} の経路
+        bool UsesCapacityRecord(Variant variant)
+        {
+            return IsMeshlet(variant) || IsGpuDriven(variant) || IsTerrain(variant);
+        }
+
+        bool IsVelocity(Variant variant)
+        {
+            return variant == Variant::Velocity || variant == Variant::MeshletVelocity ||
+                   variant == Variant::GpuDrivenVelocity;
+        }
 
         struct SlotSource
         {
@@ -78,6 +109,12 @@ namespace VirtualGeometryMeshNodes
             Settings Options;
             Statistics Stats;
             bool Configured = false;
+            bool MeshletConfigured = false;
+            ComPtr<ID3D12RootSignature> GpuDrivenRoot;
+            ComPtr<ID3DBlob> GpuDrivenPixel, GpuDrivenVelocityPixel, GpuDrivenVisibilityPixel, GpuDrivenOccluderPixel;
+            DXGI_FORMAT GpuDrivenVisibilityFormat = DXGI_FORMAT_UNKNOWN;
+            bool TerrainConfigured = false;
+            TerrainDesc Terrain;
             bool EnvironmentApplied = false;
             PipelineDesc Desc;
             std::array<std::shared_ptr<Graph>, kVariantCount> Graphs;
@@ -87,6 +124,10 @@ namespace VirtualGeometryMeshNodes
             uint64_t FrameCounter = 0;
             std::vector<ID3DBlob*> DesiredKey; // 前フレームに望んだ専用 PS の組（作り直しの待ち合わせ用）
             uint32_t StableFrames = 0;
+            std::vector<ID3DBlob*> MeshletDesiredKey; // メッシュレット経路の同じ待ち合わせ
+            uint32_t MeshletStableFrames = 0;
+            std::vector<ID3DBlob*> GpuDrivenDesiredKey; // GPU 駆動 Opaque の同じ待ち合わせ
+            uint32_t GpuDrivenStableFrames = 0;
             std::vector<uint32_t> EmptyMaterials;
             std::string CrashNote; // 前回の異常終了で自動的に無効にしたとき
         };
@@ -110,6 +151,13 @@ namespace VirtualGeometryMeshNodes
         std::filesystem::path CreationMarkerPath()
         {
             return std::filesystem::path("Data/Cache/MeshNodes") / "vg_create.marker";
+        }
+
+        // DispatchGraph の実行中に GPU がハングした（GraphicsDevice::CheckDeviceHealth が DRED を見て書く）。
+        // 作成時の印と違い、UI で有効に戻すまで残す（毎回ハング → 起動不能を防ぐ）
+        std::filesystem::path HangMarkerPath()
+        {
+            return std::filesystem::path("Data/Cache/MeshNodes") / "vg_hang.marker";
         }
 
         struct CreationGuard
@@ -145,11 +193,24 @@ namespace VirtualGeometryMeshNodes
             const D3D12_GLOBAL_ROOT_SIGNATURE globalRoot{desc.Root.Get()};
             const D3D12_DXIL_LIBRARY_DESC nodeLibrary{{library->GetBufferPointer(), library->GetBufferSize()}, 0, nullptr};
             const D3D12_PRIMITIVE_TOPOLOGY_TYPE topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
-            const D3D12_RT_FORMAT_ARRAY targets = variant == Variant::Velocity ? desc.VelocityTargets : desc.Targets;
+            D3D12_RT_FORMAT_ARRAY targets = IsVelocity(variant) ? desc.VelocityTargets : desc.Targets;
+            if (variant == Variant::GpuDrivenVisibility)
+            {
+                // ビジビリティバッファ：レンダーターゲットは 1 つ（VISIBILITY）
+                targets = {};
+                targets.NumRenderTargets = 1;
+                targets.RTFormats[0] = Data().GpuDrivenVisibilityFormat;
+            }
             const DXGI_FORMAT depthFormat = desc.DepthFormat;
-            const D3D12_RASTERIZER_DESC rasterizer = desc.Rasterizer;
+            D3D12_RASTERIZER_DESC rasterizer = desc.Rasterizer;
+            if (variant == Variant::GpuDrivenOccluder)
+            {
+                // 深度専用：カラーターゲットなし。遮蔽物は背面を除外する（従来の OccluderPSO と同じ）
+                targets = {};
+                rasterizer.CullMode = D3D12_CULL_MODE_BACK;
+            }
             const D3D12_BLEND_DESC blend = variant == Variant::Overdraw ? desc.OverdrawBlend : desc.Blend;
-            const D3D12_DEPTH_STENCIL_DESC depth = variant == Variant::Velocity   ? desc.VelocityDepth
+            const D3D12_DEPTH_STENCIL_DESC depth = IsVelocity(variant)           ? desc.VelocityDepth
                                                    : variant == Variant::Overdraw ? desc.OverdrawDepth
                                                                                   : desc.Depth;
             const DXGI_SAMPLE_DESC sample = desc.Sample;
@@ -194,9 +255,9 @@ namespace VirtualGeometryMeshNodes
             std::vector<D3D12_NODE> nodes(size_t(slots) + 2);
             for (uint32_t slot = 0; slot < slots; ++slot)
             {
-                pixelNames[slot] = renamePixels ? L"VGPixel_" + std::to_wstring(slot) : std::wstring(kPixelEntry);
+                pixelNames[slot] = renamePixels ? L"VGPixel_" + std::to_wstring(slot) : std::wstring(desc.PixelEntry);
                 programNames[slot] = L"VGRasterProgram_" + std::to_wstring(slot);
-                pixelExports[slot] = {pixelNames[slot].c_str(), renamePixels ? kPixelEntry : nullptr,
+                pixelExports[slot] = {pixelNames[slot].c_str(), renamePixels ? desc.PixelEntry : nullptr,
                                       D3D12_EXPORT_FLAG_NONE};
                 pixelLibraries[slot] = {{pixels[slot]->GetBufferPointer(), pixels[slot]->GetBufferSize()},
                                         1,
@@ -317,6 +378,18 @@ namespace VirtualGeometryMeshNodes
             {
                 defines.push_back({L"VIRTUAL_GEOMETRY_VELOCITY", L"1"});
             }
+            if (variant == Variant::MeshletVelocity)
+            {
+                defines.push_back({L"MESHLET_VELOCITY", L"1"});
+            }
+            if (variant == Variant::GpuDrivenVelocity)
+            {
+                defines.push_back({L"GD_VELOCITY", L"1"});
+            }
+            if (variant == Variant::GpuDrivenVisibility)
+            {
+                defines.push_back({L"GD_VISIBILITY", L"1"});
+            }
             if (!materials.empty())
             {
                 std::wstring table;
@@ -327,7 +400,11 @@ namespace VirtualGeometryMeshNodes
                 defines.push_back({L"VG_SLOT_COUNT", std::to_wstring(materials.size())});
                 defines.push_back({L"VG_SLOT_MATERIALS", table});
             }
-            return MeshNodeCompiler::Compile(kShaderPath, L"lib_6_9", nullptr, true, defines, library, error);
+            const wchar_t* path = IsMeshlet(variant)    ? kMeshletShaderPath
+                                  : IsGpuDriven(variant) ? kGpuDrivenShaderPath
+                                  : IsTerrain(variant)   ? kTerrainShaderPath
+                                                         : kShaderPath;
+            return MeshNodeCompiler::Compile(path, L"lib_6_9", nullptr, true, defines, library, error);
         }
 
         CompileResult Compile(Variant variant, std::vector<uint32_t> materials)
@@ -373,8 +450,34 @@ namespace VirtualGeometryMeshNodes
                                                   const std::vector<SlotSource>& slots, std::string& note,
                                                   std::string& error)
         {
-            const auto& desc = Data().Desc;
-            ID3DBlob* generic = variant == Variant::Velocity ? desc.VelocityPixel.Get() : desc.OpaquePixel.Get();
+            auto desc = Data().Desc; // GPU 駆動はルートシグネチャだけ差し替える
+            if (IsGpuDriven(variant))
+            {
+                desc.Root = Data().GpuDrivenRoot;
+            }
+            if (IsTerrain(variant))
+            {
+                // 地形は MeshShaderPipeline の AS/MS の PSO と同じ固定機能・ルートシグネチャ
+                const auto& terrain = Data().Terrain;
+                desc = {};
+                desc.Root = terrain.Root;
+                desc.Blend = terrain.Blend;
+                desc.Rasterizer = terrain.Rasterizer;
+                desc.Depth = terrain.Depth;
+                desc.DepthFormat = terrain.DepthFormat;
+                desc.Targets = variant == Variant::TerrainVisibility ? terrain.VisibilityTargets : terrain.GeometryTargets;
+                desc.PixelEntry = variant == Variant::TerrainVisibility ? L"PSMain" : L"main";
+            }
+            ID3DBlob* generic = variant == Variant::TerrainGeometry     ? Data().Terrain.GeometryPixel.Get()
+                                : variant == Variant::TerrainVisibility ? Data().Terrain.VisibilityPixel.Get()
+                                : variant == Variant::GpuDrivenOpaque     ? Data().GpuDrivenPixel.Get()
+                                : variant == Variant::GpuDrivenVelocity ? Data().GpuDrivenVelocityPixel.Get()
+                                : variant == Variant::GpuDrivenVisibility ? Data().GpuDrivenVisibilityPixel.Get()
+                                : variant == Variant::GpuDrivenOccluder   ? Data().GpuDrivenOccluderPixel.Get()
+                                : variant == Variant::Velocity          ? desc.VelocityPixel.Get()
+                                : variant == Variant::MeshletOpaque   ? desc.MeshletOpaquePixel.Get()
+                                : variant == Variant::MeshletVelocity ? desc.MeshletVelocityPixel.Get()
+                                                                      : desc.OpaquePixel.Get();
             if (!desc.Root || !generic)
             {
                 error = "パイプラインの設定が登録されていません";
@@ -534,13 +637,89 @@ namespace VirtualGeometryMeshNodes
             }
             return true;
         }
+        void ApplyEnvironment()
+        {
+            auto& state = Data();
+            if (state.EnvironmentApplied)
+            {
+                return;
+            }
+            state.EnvironmentApplied = true;
+            char value[8]{};
+            if (GetEnvironmentVariableA("DX12_VG_MESH_NODES", value, sizeof(value)) > 0)
+            {
+                state.Options.Enabled = atoi(value) != 0;
+            }
+            // 経路ごとの切り替え（未設定なら既定の有効のまま）
+            const auto readPath = [](const char* name, bool& target) {
+                char text[8]{};
+                if (GetEnvironmentVariableA(name, text, sizeof(text)) > 0)
+                {
+                    target = atoi(text) != 0;
+                    WriteGraphicsLog("VG mesh nodes: %s=%d\n", name, target ? 1 : 0);
+                }
+            };
+            readPath("DX12_MESH_NODES_VG", state.Options.VirtualGeometry);
+            readPath("DX12_MESH_NODES_MESHLET", state.Options.Meshlet);
+            readPath("DX12_MESH_NODES_GPU_DRIVEN", state.Options.GpuDriven);
+            readPath("DX12_MESH_NODES_TERRAIN", state.Options.Terrain);
+            // 前回の起動が CreateStateObject の途中で落ちていたら、今回は無効で始める（UI から再び有効にできる）
+            std::error_code markerError;
+            if (std::filesystem::exists(CreationMarkerPath(), markerError))
+            {
+                std::filesystem::remove(CreationMarkerPath(), markerError);
+                state.Options.Enabled = false;
+                state.CrashNote = "前回の起動でステートオブジェクトの作成中に異常終了したため、mesh nodes を無効にしました";
+                WriteGraphicsLog("VG mesh nodes: previous CreateStateObject crashed; disabled for this run\n");
+            }
+            if (std::filesystem::exists(HangMarkerPath(), markerError))
+            {
+                state.Options.Enabled = false;
+                state.CrashNote = "前回 DispatchGraph の実行中に GPU がハング（TDR）したため、mesh nodes を無効にしました。"
+                                  "チェックを入れると再び有効になります";
+                WriteGraphicsLog("VG mesh nodes: previous DispatchGraph hung; disabled until re-enabled from UI\n");
+            }
+        }
+
+        // VG の BeginFrame が呼ばれない（VG が無効・メッシュレット / GPU 駆動だけ）フレームでも、
+        // 環境設定・対応状況の更新と、完成したステートオブジェクトの入れ替えを行う
+        void ServiceFrame()
+        {
+            ApplyEnvironment();
+            Data().Stats.Supported = GraphicsDevice::GetFeatureCapabilities().MeshNodes;
+            PollBuilds();
+            ReleaseRetired();
+        }
     } // namespace
+
+    bool PathEnabled(Variant variant)
+    {
+        const auto& options = Data().Options;
+        if (!options.Enabled)
+        {
+            return false;
+        }
+        if (IsMeshlet(variant))
+        {
+            return options.Meshlet;
+        }
+        if (IsGpuDriven(variant))
+        {
+            return options.GpuDriven;
+        }
+        if (IsTerrain(variant))
+        {
+            return options.Terrain;
+        }
+        return options.VirtualGeometry; // Opaque / Velocity / Overdraw
+    }
 
     void Configure(const PipelineDesc& desc)
     {
         auto& state = Data();
         state.Desc = desc;
         state.Configured = desc.Root && desc.OpaquePixel && desc.VelocityPixel;
+        state.MeshletConfigured = desc.MeshletOpaquePixel && desc.MeshletVelocityPixel;
         // 設定が変わった（PSO の作り直し）ので、作成済みのグラフも作り直す
         for (uint32_t index = 0; index < kVariantCount; ++index)
         {
@@ -574,24 +753,7 @@ namespace VirtualGeometryMeshNodes
                     uint32_t maxClusters)
     {
         auto& state = Data();
-        if (!state.EnvironmentApplied)
-        {
-            state.EnvironmentApplied = true;
-            char value[8]{};
-            if (GetEnvironmentVariableA("DX12_VG_MESH_NODES", value, sizeof(value)) > 0)
-            {
-                state.Options.Enabled = atoi(value) != 0;
-            }
-            // 前回の起動が CreateStateObject の途中で落ちていたら、今回は無効で始める（UI から再び有効にできる）
-            std::error_code markerError;
-            if (std::filesystem::exists(CreationMarkerPath(), markerError))
-            {
-                std::filesystem::remove(CreationMarkerPath(), markerError);
-                state.Options.Enabled = false;
-                state.CrashNote = "前回の起動でステートオブジェクトの作成中に異常終了したため、mesh nodes を無効にしました";
-                WriteGraphicsLog("VG mesh nodes: previous CreateStateObject crashed; disabled for this run\n");
-            }
-        }
+        ApplyEnvironment();
         auto& stats = state.Stats;
         stats.ActiveThisFrame = false;
         stats.Supported = GraphicsDevice::GetFeatureCapabilities().MeshNodes;
@@ -612,7 +774,18 @@ namespace VirtualGeometryMeshNodes
             stats.Reason = state.CrashNote.empty() ? "無効（従来のマテリアルビンで描画）" : state.CrashNote;
             return false;
         }
+        if (!state.CrashNote.empty())
+        {
+            // UI から有効に戻した：ハングの印も消す
+            std::error_code markerError;
+            std::filesystem::remove(HangMarkerPath(), markerError);
+        }
         state.CrashNote.clear(); // UI から有効に戻した
+        if (!state.Options.VirtualGeometry)
+        {
+            stats.Reason = "VG の mesh nodes は無効（DX12_MESH_NODES_VG=0 または UI）";
+            return false;
+        }
         if (!state.Configured)
         {
             stats.Reason = "メッシュシェーダーのパイプラインが未初期化";
@@ -661,10 +834,147 @@ namespace VirtualGeometryMeshNodes
         return stats.ActiveThisFrame;
     }
 
+    void BeginMeshletFrame(const std::vector<MaterialGraphSpecialization::NativeMaterial>& specialized)
+    {
+        auto& state = Data();
+        ApplyEnvironment();
+        state.Stats.Supported = GraphicsDevice::GetFeatureCapabilities().MeshNodes;
+        if (!state.Configured || !state.MeshletConfigured || !PathEnabled(Variant::MeshletOpaque) ||
+            !state.Stats.Supported)
+        {
+            return;
+        }
+        // VG 側の BeginFrame（ステートオブジェクトの入れ替えを行う）は同じ Prepare で先に呼ばれる。
+        // ここでは未作成・作り直しのメッシュレット用バリアントの作成だけを依頼する（裏でコンパイル）。
+        // 専用 PSO の組が変わったら、VG と同じく組が 30 フレーム変わらなくなってから作り直す
+        // （できるまでは今のグラフで描く。専用 PS を使わない汎用の区画でも結果は同じ）
+        std::vector<SlotSource> slots = DesiredSlots(specialized);
+        std::vector<ID3DBlob*> desiredKey;
+        for (const auto& slot : slots)
+        {
+            desiredKey.push_back(slot.Pixel.Get());
+        }
+        state.MeshletStableFrames = desiredKey == state.MeshletDesiredKey ? state.MeshletStableFrames + 1 : 0;
+        state.MeshletDesiredKey = std::move(desiredKey);
+        const auto& opaque = state.Graphs[Index(Variant::MeshletOpaque)];
+        if (!opaque || (!SameRequest(*opaque, slots) && state.MeshletStableFrames >= 30))
+        {
+            RequestBuild(Variant::MeshletOpaque, std::move(slots));
+        }
+        if (!state.Graphs[Index(Variant::MeshletVelocity)])
+        {
+            RequestBuild(Variant::MeshletVelocity, {});
+        }
+    }
+
+    void ConfigureGpuDriven(ID3D12RootSignature* root, ID3DBlob* pixel, ID3DBlob* velocityPixel, ID3DBlob* visibilityPixel,
+                            DXGI_FORMAT visibilityFormat, ID3DBlob* occluderPixel)
+    {
+        auto& state = Data();
+        state.GpuDrivenRoot = root;
+        state.GpuDrivenPixel = pixel;
+        state.GpuDrivenVelocityPixel = velocityPixel;
+        state.GpuDrivenVisibilityPixel = visibilityPixel;
+        state.GpuDrivenVisibilityFormat = visibilityFormat;
+        state.GpuDrivenOccluderPixel = occluderPixel;
+        for (const Variant variant : {Variant::GpuDrivenOpaque, Variant::GpuDrivenVelocity, Variant::GpuDrivenVisibility,
+                                      Variant::GpuDrivenOccluder})
+        {
+            Retire(std::move(state.Graphs[Index(variant)]));
+            state.Failed[Index(variant)] = false;
+            state.Stats.Variants[Index(variant)].Ready = false;
+        }
+    }
+
+    void BeginGpuDrivenFrame()
+    {
+        ServiceFrame();
+        auto& state = Data();
+        static bool logged = false;
+        if (!logged)
+        {
+            logged = true;
+            WriteGraphicsLog("VG mesh nodes: GPU driven begin (configured=%d root=%d pixel=%d enabled=%d supported=%d)\n",
+                             state.Configured, state.GpuDrivenRoot != nullptr, state.GpuDrivenPixel != nullptr,
+                             state.Options.Enabled, state.Stats.Supported);
+        }
+        if (!state.Configured || !state.GpuDrivenRoot || !state.GpuDrivenPixel ||
+            !PathEnabled(Variant::GpuDrivenOpaque) || !state.Stats.Supported)
+        {
+            return;
+        }
+        for (const Variant variant : {Variant::GpuDrivenOpaque, Variant::GpuDrivenVelocity, Variant::GpuDrivenVisibility,
+                                      Variant::GpuDrivenOccluder})
+        {
+            if (!state.Graphs[Index(variant)] && state.GpuDrivenVelocityPixel && state.GpuDrivenVisibilityPixel &&
+                state.GpuDrivenOccluderPixel)
+            {
+                RequestBuild(variant, {});
+            }
+        }
+    }
+
+    void ConfigureTerrain(const TerrainDesc& desc)
+    {
+        auto& state = Data();
+        state.Terrain = desc;
+        state.TerrainConfigured = desc.Root && desc.GeometryPixel && desc.VisibilityPixel;
+        // 設定が変わった（PSO の作り直し）ので、作成済みのグラフも作り直す
+        for (const Variant variant : {Variant::TerrainGeometry, Variant::TerrainVisibility})
+        {
+            Retire(std::move(state.Graphs[Index(variant)]));
+            state.Failed[Index(variant)] = false;
+            state.Stats.Variants[Index(variant)].Ready = false;
+        }
+    }
+
+    void BeginTerrainFrame()
+    {
+        ServiceFrame();
+        auto& state = Data();
+        if (!state.TerrainConfigured || !PathEnabled(Variant::TerrainGeometry) || !state.Stats.Supported)
+        {
+            return;
+        }
+        // 作成は 1 フレームに 1 つ（裏でコンパイル）。できるまで・失敗したときは従来の AS/MS で描く
+        for (const Variant variant : {Variant::TerrainGeometry, Variant::TerrainVisibility})
+        {
+            if (!state.Graphs[Index(variant)])
+            {
+                RequestBuild(variant, {});
+            }
+        }
+    }
+
+    void UpdateGpuDrivenMaterials(const std::vector<MaterialGraphSpecialization::NativeMaterial>& specialized)
+    {
+        auto& state = Data();
+        if (!state.Configured || !state.GpuDrivenRoot || !state.GpuDrivenPixel ||
+            !PathEnabled(Variant::GpuDrivenOpaque) || !state.Stats.Supported)
+        {
+            return;
+        }
+        // 専用 PSO の組が変わったら、VG と同じく組が 30 フレーム変わらなくなってから作り直す
+        // （できるまでは今のグラフで描く。専用 PS を使わない汎用の区画でも結果は同じ）
+        std::vector<SlotSource> slots = DesiredSlots(specialized);
+        std::vector<ID3DBlob*> desiredKey;
+        for (const auto& slot : slots)
+        {
+            desiredKey.push_back(slot.Pixel.Get());
+        }
+        state.GpuDrivenStableFrames = desiredKey == state.GpuDrivenDesiredKey ? state.GpuDrivenStableFrames + 1 : 0;
+        state.GpuDrivenDesiredKey = std::move(desiredKey);
+        const auto& opaque = state.Graphs[Index(Variant::GpuDrivenOpaque)];
+        if (opaque && !SameRequest(*opaque, slots) && state.GpuDrivenStableFrames >= 30)
+        {
+            RequestBuild(Variant::GpuDrivenOpaque, std::move(slots));
+        }
+    }
+
     bool Ready(Variant variant)
     {
         const auto& state = Data();
-        return state.Options.Enabled && state.Stats.Supported && state.Graphs[Index(variant)] != nullptr;
+        return PathEnabled(variant) && state.Stats.Supported && state.Graphs[Index(variant)] != nullptr;
     }
 
     const std::vector<uint32_t>& SpecializedMaterials()
@@ -673,11 +983,11 @@ namespace VirtualGeometryMeshNodes
         return graph ? graph->Materials : Data().EmptyMaterials;
     }
 
-    bool DispatchPipline(ID3D12GraphicsCommandList* list, Variant variant, uint32_t maxClusters)
+    bool DispatchPipline(ID3D12GraphicsCommandList* list, Variant variant, uint32_t maxClusters, bool initialize)
     {
         auto& state = Data();
         const auto& graph = state.Graphs[Index(variant)];
-        if (!list || !graph || maxClusters > MaxClusters)
+        if (!list || !graph || maxClusters > MaxClusters || !PathEnabled(variant))
         {
             ++state.Stats.FallbackDispatches;
             return false;
@@ -695,35 +1005,44 @@ namespace VirtualGeometryMeshNodes
 
         if (graph->Backing)
         {
-            // 前の DispatchGraph が同じバッキングメモリを使い終えてから初期化する
+            // 前の DispatchGraph が同じバッキングメモリを使い終えてから初期化する（続けて発行するときも同じ）
             const D3D12_RESOURCE_BARRIER barrier = CD3DX12_RESOURCE_BARRIER::UAV(graph->Backing.Get());
             graphList->ResourceBarrier(1, &barrier);
         }
-        D3D12_SET_PROGRAM_DESC program{};
-        program.Type = D3D12_PROGRAM_TYPE_WORK_GRAPH;
-        program.WorkGraph.ProgramIdentifier = graph->Program;
-        program.WorkGraph.Flags = D3D12_SET_WORK_GRAPH_FLAG_INITIALIZE;
-        if (graph->Backing)
+        if (initialize)
         {
-            program.WorkGraph.BackingMemory.StartAddress = graph->Backing->GetGPUVirtualAddress();
-            program.WorkGraph.BackingMemory.SizeInBytes = graph->BackingBytes;
+            D3D12_SET_PROGRAM_DESC program{};
+            program.Type = D3D12_PROGRAM_TYPE_WORK_GRAPH;
+            program.WorkGraph.ProgramIdentifier = graph->Program;
+            program.WorkGraph.Flags = D3D12_SET_WORK_GRAPH_FLAG_INITIALIZE;
+            if (graph->Backing)
+            {
+                program.WorkGraph.BackingMemory.StartAddress = graph->Backing->GetGPUVirtualAddress();
+                program.WorkGraph.BackingMemory.SizeInBytes = graph->BackingBytes;
+            }
+            graphList->SetProgram(&program);
         }
-        graphList->SetProgram(&program);
 
         // チャンク番号を CPU 入力で渡す（レコードは DispatchGraph の呼び出し時に複製される）。
         // 実際の可視クラスター数は VGLaunch が GPU で読み、クラスターの無いチャンクは何もしない
+        // メッシュレット経路のレコードは {チャンク, 可視リストの容量}（MeshletMeshNodes.hlsl の MLLaunchRecord）
         const uint32_t chunks = (std::max)(1u, (maxClusters + ChunkClusters - 1) / ChunkClusters);
-        std::array<uint32_t, MaxChunks> records{};
+        const uint32_t stride = UsesCapacityRecord(variant) ? 2u : 1u;
+        std::array<uint32_t, MaxChunks * 2> records{};
         for (uint32_t chunk = 0; chunk < chunks; ++chunk)
         {
-            records[chunk] = chunk;
+            records[chunk * stride] = chunk;
+            if (stride == 2)
+            {
+                records[chunk * stride + 1] = maxClusters;
+            }
         }
         D3D12_DISPATCH_GRAPH_DESC dispatch{};
         dispatch.Mode = D3D12_DISPATCH_MODE_NODE_CPU_INPUT;
         dispatch.NodeCPUInput.EntrypointIndex = graph->Entrypoint;
         dispatch.NodeCPUInput.NumRecords = chunks;
         dispatch.NodeCPUInput.pRecords = records.data();
-        dispatch.NodeCPUInput.RecordStrideInBytes = sizeof(uint32_t);
+        dispatch.NodeCPUInput.RecordStrideInBytes = stride * sizeof(uint32_t);
         graphList->DispatchGraph(&dispatch);
         if (state.Stats.Dispatches == 0)
         {
@@ -743,13 +1062,24 @@ namespace VirtualGeometryMeshNodes
         ImGui::Checkbox("Use mesh nodes for VG raster", &state.Options.Enabled);
         ImGui::SameLine();
         ImGui::Checkbox("Specialized pixel slots", &state.Options.Specialization);
+        ImGui::BeginDisabled(!state.Options.Enabled);
+        ImGui::Checkbox("VG##meshNodesPath", &state.Options.VirtualGeometry);
+        ImGui::SameLine();
+        ImGui::Checkbox("Meshlet##meshNodesPath", &state.Options.Meshlet);
+        ImGui::SameLine();
+        ImGui::Checkbox("GPU driven##meshNodesPath", &state.Options.GpuDriven);
+        ImGui::SameLine();
+        ImGui::Checkbox("Terrain##meshNodesPath", &state.Options.Terrain);
+        ImGui::EndDisabled();
         ImGui::EndDisabled();
         ImGui::Text("This frame: %s", stats.ActiveThisFrame ? "mesh nodes (material bins skipped)" : "material bins");
         if (!stats.Reason.empty())
         {
             ImGui::TextDisabled("%s", stats.Reason.c_str());
         }
-        const char* names[] = {"Opaque", "Velocity", "Overdraw"};
+        const char* names[] = {"Opaque", "Velocity", "Overdraw", "MeshletOpaque", "MeshletVelocity", "GpuDrivenOpaque",
+                                 "GpuDrivenVelocity", "GpuDrivenVisibility", "GpuDrivenOccluder",
+                                 "TerrainGeometry", "TerrainVisibility"};
         bool anyFailed = false;
         for (uint32_t index = 0; index < kVariantCount; ++index)
         {
@@ -772,7 +1102,8 @@ namespace VirtualGeometryMeshNodes
         ImGui::Text("DispatchGraph %llu / fallback %llu", stats.Dispatches, stats.FallbackDispatches);
         for (const auto& pass : RenderProfiler::GetLatest().Passes)
         {
-            if (pass.Name == "Nanite Mesh Nodes" || pass.Name == "Nanite Velocity Mesh Nodes" ||
+            if (pass.Name == "Terrain Mesh Nodes" || pass.Name == "Meshlet Mesh Nodes" || pass.Name == "Meshlet Velocity Mesh Nodes" ||
+                pass.Name == "Nanite Mesh Nodes" || pass.Name == "Nanite Velocity Mesh Nodes" ||
                 pass.Name == "Nanite Mesh Shader" || pass.Name == "Nanite Velocity Mesh Shader")
             {
                 ImGui::Text("%s: %.4f GPU ms", pass.Name.c_str(), pass.GpuMs);
@@ -812,3 +1143,4 @@ namespace VirtualGeometryMeshNodes
         }
     }
 } // namespace VirtualGeometryMeshNodes
+

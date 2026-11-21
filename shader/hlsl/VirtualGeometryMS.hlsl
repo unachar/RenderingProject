@@ -4,6 +4,9 @@
 #include "GpuSceneCommon.hlsli"
 #include "VirtualGeometryCommon.hlsli"
 #include "VGGeometryDecode.hlsli"
+// チャンク Plane の高さ（六角ストキャスティック）。高さマップの型は Texture2D<float>
+#define DISPLACEMENT_HEIGHT_TEXTURE Texture2D<float>
+#include "DisplacementHeight.hlsli"
 StructuredBuffer<GPUInstanceData> Instances : register(t30);
 ByteAddressBuffer Materials : register(t31);
 StructuredBuffer<VirtualGeometryGPUCluster> Clusters : register(t33);
@@ -216,15 +219,28 @@ NativeVertex ReadNativeVertex(VirtualGeometryGPUAsset asset, VirtualGeometryGPUC
     return result;
 }
 
-float3 DisplacedPosition(NativeVertex vertex, float4 displacement, float time)
+float3 DisplacedPosition(NativeVertex vertex, float4 displacement, float time, GPUInstanceData instance)
 {
     if (displacement.x < 0 || displacement.x >= 512 || displacement.y == 0)
     {
         return vertex.Position;
     }
     const float3 normal = dot(vertex.Normal, vertex.Normal) > 1e-10 ? normalize(vertex.Normal) : float3(0, 1, 0);
-    const float2 uv = vertex.UV + frac(displacement.zw * time);
-    float height = DisplacementTextures[NonUniformResourceIndex((uint)displacement.x)].SampleLevel(DisplacementSampler, uv, 0);
+    float2 uv = vertex.UV + frac(displacement.zw * time);
+    float height;
+    if ((instance.Flags & GPU_INSTANCE_CHUNK_PLANE) != 0u)
+    {
+        // チャンク Plane：隣のタイルと同じ高さになるよう、タイルのワールド位置の UV で六角タイリングする
+        // （VertexDeformationCS の SampleDisplacement と同じ式。影 / DXR の頂点と高さが一致する）
+        uv += GpuInstanceChunkUvOffset(instance);
+        const Texture2D<float> heightMap = DisplacementTextures[NonUniformResourceIndex((uint)displacement.x)];
+        height = SampleDisplacementHeight(heightMap, DisplacementSampler, uv, 0, true,
+                                          DisplacementHeightMean(heightMap, DisplacementSampler));
+    }
+    else
+    {
+        height = DisplacementTextures[NonUniformResourceIndex((uint)displacement.x)].SampleLevel(DisplacementSampler, uv, 0);
+    }
     return vertex.Position + normal * (height * displacement.y);
 }
 
@@ -232,13 +248,13 @@ MeshVertex MakeNativeVertex(NativeVertex input, float4 displacement, GPUInstance
                             VirtualGeometryGPUAsset asset, VirtualGeometryGPUCluster cluster, VisibleVirtualCluster item)
 {
     MeshVertex vertex = (MeshVertex)0;
-    const float3 position = DisplacedPosition(input, displacement, GeometryTime);
+    const float3 position = DisplacedPosition(input, displacement, GeometryTime, instance);
     const float4 world = mul(float4(position, 1), instance.World);
     const float4 view = mul(world, View);
     vertex.Position = mul(view, Projection);
 #ifdef VIRTUAL_GEOMETRY_VELOCITY
     vertex.CurrentClip = vertex.Position;
-    const float3 previous = DisplacedPosition(input, displacement, PreviousGeometryTime);
+    const float3 previous = DisplacedPosition(input, displacement, PreviousGeometryTime, instance);
     vertex.PreviousClip = mul(mul(float4(previous, 1), instance.PreviousWorld), PreviousViewProjection);
     vertex.MaterialFlags = Materials.Load(item.MaterialIndex * GPU_SCENE_MATERIAL_STRIDE + 40);
 #else
@@ -621,8 +637,9 @@ void VGRasterNode(DispatchNodeInputRecord<VGRasterRecord> nodeInput, uint3 group
         const NativeVertex a = ReadNativeVertex(asset, cluster, indices.x);
         const NativeVertex b = ReadNativeVertex(asset, cluster, indices.y);
         const NativeVertex c = ReadNativeVertex(asset, cluster, indices.z);
-        primitiveOutput[primitiveIndex].Cull = !doubleSided && NativeBackFace(DisplacedPosition(a, displacement, GeometryTime),
-            DisplacedPosition(b, displacement, GeometryTime), DisplacedPosition(c, displacement, GeometryTime), instance);
+        primitiveOutput[primitiveIndex].Cull = !doubleSided && NativeBackFace(DisplacedPosition(a, displacement, GeometryTime, instance),
+            DisplacedPosition(b, displacement, GeometryTime, instance),
+            DisplacedPosition(c, displacement, GeometryTime, instance), instance);
     }
 }
 #endif

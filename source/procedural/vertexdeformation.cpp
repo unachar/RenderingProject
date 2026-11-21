@@ -306,9 +306,9 @@ namespace
                                                               D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
             auto* device = GraphicsDevice::GetDevice();
             if (FAILED(device->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &vertices,
-                    D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER, nullptr, IID_PPV_ARGS(&pool->Vertices))) ||
+                    D3D12FixBufferState(&defaultHeap, &vertices, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER), nullptr, IID_PPV_ARGS(&pool->Vertices))) ||
                 FAILED(device->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &bounds,
-                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, nullptr, IID_PPV_ARGS(&pool->Bounds))))
+                    D3D12FixBufferState(&defaultHeap, &bounds, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE), nullptr, IID_PPV_ARGS(&pool->Bounds))))
             {
                 return false;
             }
@@ -357,7 +357,7 @@ namespace
                 break;
             }
             if (FAILED(device->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &vertexDescription,
-                                                       D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER, nullptr,
+                                                       D3D12FixBufferState(&defaultHeap, &vertexDescription, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER), nullptr,
                                                        IID_PPV_ARGS(output->ReleaseAndGetAddressOf()))))
             {
                 return false;
@@ -591,7 +591,7 @@ namespace
             const auto bounds = CD3DX12_RESOURCE_DESC::Buffer(
                 UINT64(meshletCount) * 2 * sizeof(XMFLOAT4), D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
             GraphicsDevice::GetDevice()->CreateCommittedResource(
-                &heap, D3D12_HEAP_FLAG_NONE, &bounds, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, nullptr,
+                &heap, D3D12_HEAP_FLAG_NONE, &bounds, D3D12FixBufferState(&heap, &bounds, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE), nullptr,
                 IID_PPV_ARGS(&geometry.MeshletBounds));
         }
         const bool buildBounds = meshletCount && geometry.MeshletBounds;
@@ -778,6 +778,39 @@ bool VertexDeformation::HasDisplacedPlane()
     return g_HasDisplacedPlane;
 }
 
+bool VertexDeformation::GetChunkPlaneUvOffset(EntityID entity, XMFLOAT2& offset)
+{
+    if (!IsRequested(entity))
+    {
+        return false;
+    }
+    EntityID owner = entity;
+    float span = 1.0f;
+    if (ComponentManager::HasComponent<TerrainChunkComponent>(entity))
+    {
+        const auto& chunk = ComponentManager::GetComponentUnchecked<TerrainChunkComponent>(entity);
+        owner = chunk.MeshSource;
+        span = chunk.PlaneLod == PlaneChunkComponent::FarLod ? static_cast<float>(PlaneChunkComponent::FarSpan) : 1.0f;
+    }
+    if (owner == g_kINVALID_ENTITY || !ProceduralScene::GetActivePlaneChunks(owner) ||
+        !ComponentManager::HasComponent<MeshComponent>(owner))
+    {
+        return false;
+    }
+    const auto& ownerMesh = ComponentManager::GetComponentUnchecked<MeshComponent>(owner);
+    if (ownerMesh.PrimitiveType != static_cast<int>(ObjectType::PLANE))
+    {
+        return false;
+    }
+    // ワールド連続の高さは、動かない変位だけ（動く変位は従来どおりタイルごとの頂点で描く）
+    if (ComponentManager::HasComponent<ProceduralMotionComponent>(owner) &&
+        ComponentManager::GetComponentUnchecked<ProceduralMotionComponent>(owner).Enabled)
+    {
+        return false;
+    }
+    return ChunkPlaneUvOffset(entity, ownerMesh, span, offset);
+}
+
 bool VertexDeformation::IsRequested(EntityID entity)
 {
     if (!Registry::IsAlive(entity) || ComponentManager::HasComponent<AnimationModelComponent>(entity))
@@ -916,7 +949,9 @@ void VertexDeformation::PrepareFrame(ID3D12GraphicsCommandList* commandList, UIN
             // Nanite で描けるものはメッシュシェーダーが画面に合わせて細分化する。ここでの細分化は影 / レイトレーシング用
             const bool native = displacement && GPUDrivenRenderer::CanDrawNativeDisplacement(entity);
             const auto lods = planeLods.find(entity);
-            const bool chunkedPlane = lods != planeLods.end() && !native &&
+            // Nanite で描けるチャンク Plane も、影 / レイトレーシングはタイルごとの頂点を使うので作り続ける
+            // （画面はメッシュシェーダーが画面サイズでテッセレーションし、高さは同じ式なので形は揃う）
+            const bool chunkedPlane = lods != planeLods.end() &&
                 mesh.PrimitiveType == static_cast<int>(ObjectType::PLANE);
             const auto* chunks = chunkedPlane ? ProceduralScene::GetActivePlaneChunks(entity) : nullptr;
             const bool coarseRing = chunkedPlane && (lods->second & (1u << PlaneChunkComponent::FarLod));
@@ -967,7 +1002,7 @@ void VertexDeformation::PrepareFrame(ID3D12GraphicsCommandList* commandList, UIN
             }
             const bool subdivided =
                 DispatchGeometry(commandList, key, mesh.VertexBuffer.Get(), mesh.VertexBufferView, motion, displacement,
-                                 true, averageUvEdge, native ? kNativeVertexBudget : tileBudget, 0,
+                                 true, averageUvEdge, (native && !chunkedPlane) ? kNativeVertexBudget : tileBudget, 0,
                                  faceDivisions, cacheBounds, chunkedPlane, coarseRing,
                                  ownerWorld ? &ownerOffset : nullptr, entity, static_cast<UINT>(tileCount),
                                  maxSubdivision, planeNormal);
@@ -1032,6 +1067,14 @@ void VertexDeformation::PrepareFrame(ID3D12GraphicsCommandList* commandList, UIN
         {
             g_NativeDisplacement[entity] = native;
             GpuSceneChanges::Notify(entity, GpuSceneDirtyFlags::Material);
+            // チャンク Plane のタイルも、Nanite で描けるかが変わる（所有者と同じ判定）
+            if (const auto tiles = planeTiles.find(entity); tiles != planeTiles.end())
+            {
+                for (const EntityID tile : tiles->second)
+                {
+                    GpuSceneChanges::Notify(tile, GpuSceneDirtyFlags::Material);
+                }
+            }
         }
     }
     for (auto it = g_NativeDisplacement.begin(); it != g_NativeDisplacement.end();)
@@ -1273,6 +1316,7 @@ UINT VertexDeformation::GetDispatchCount()
 {
     return g_Dispatches;
 }
+
 
 
 

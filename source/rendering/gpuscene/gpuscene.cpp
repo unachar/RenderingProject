@@ -6,6 +6,7 @@
 #include "gpuscenechanges.h"
 #include "gpusceneslots.h"
 #include "gpuscenebuffer.h"
+#include "vertexdeformation.h"
 #include "gpusceneculling.h"
 #include "gpuscenevalidation.h"
 #include "gpudriven/gpudrivenrenderer.h"
@@ -666,11 +667,27 @@ namespace
             {
                 supported &= GPUDrivenRenderer::GeometryReady(scene.Instances.Data()[id].MeshIndex);
             }
+            // チャンク Plane（ワールド連続の高さ）：タイルのワールド位置の UV オフセットをインスタンスに持たせる
+            // （Flags ビット6 と BoundsExtents.w / LocalExtents.w。GpuSceneCommon.hlsli の GPU_INSTANCE_CHUNK_PLANE）
+            XMFLOAT2 chunkUv{};
+            const bool chunkPlane = supported && VertexDeformation::GetChunkPlaneUvOffset(entity, chunkUv);
             for (auto id : ids)
             {
                 auto instance = scene.Instances.Data()[id];
                 instance.Flags = supported ? (instance.Flags | 4u) : (instance.Flags & ~4u);
                 instance.Flags &= ~16u;
+                if (chunkPlane && (instance.Flags & 32u) == 0u)
+                {
+                    instance.Flags |= 64u;
+                    instance.BoundsExtents.w = chunkUv.x;
+                    instance.LocalExtents.w = chunkUv.y;
+                }
+                else if ((instance.Flags & 64u) != 0u)
+                {
+                    instance.Flags &= ~64u;
+                    instance.BoundsExtents.w = 0.0f;
+                    instance.LocalExtents.w = 0.0f;
+                }
                 const auto& gpuMaterial = scene.Materials.at(instance.MaterialIndex);
                 uint32_t surfaceFlags = 0;
                 memcpy(&surfaceFlags, &gpuMaterial.ShadingParameters[149].w, sizeof(surfaceFlags));
