@@ -1517,6 +1517,7 @@ bool ImGuiManager::PersistentSettings(ostream* output, const string& key, const 
     field("editor.ShowVisibilityWindow", m_ShowVisibilityWindow, 0, 1);
     field("editor.ShowMeshShaderWindow", m_ShowMeshShaderWindow, 0, 1);
     field("editor.ShowMeshNodesWindow", m_ShowMeshNodesWindow, 0, 1);
+    field("editor.ShowAssetStreamingWindow", m_ShowAssetStreamingWindow, 0, 1);
     field("editor.ShowVirtualGeometryWindow", m_ShowVirtualGeometryWindow, 0, 1);
     field("editor.ShowCloudWindow", m_ShowCloudWindow, 0, 1);
     field("editor.ShowTextureListWindow", m_ShowTextureListWindow, 0, 1);

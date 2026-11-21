@@ -53,6 +53,8 @@ void ImGuiManager::InitializeWorkspaces()
         registry.RegisterWindow({"visibility", "Visibility", "Visibility", &m_ShowVisibilityWindow, {}});
         registry.RegisterWindow({"mesh_shader", "Mesh Shader", "Mesh Shader", &m_ShowMeshShaderWindow, {}});
         registry.RegisterWindow({"mesh_nodes", "Mesh Nodes", "Mesh Nodes", &m_ShowMeshNodesWindow, {}});
+        registry.RegisterWindow(
+            {"asset_streaming", "Asset Streaming", "Asset Streaming", &m_ShowAssetStreamingWindow, {}});
         registry.RegisterWindow({"virtual_geometry", "Nanite / LOD", "Nanite / LOD", &m_ShowVirtualGeometryWindow, {}});
         registry.RegisterWindow({"clouds", "プロシージャルクラウド", "プロシージャルクラウド", &m_ShowCloudWindow, {}});
         registry.RegisterWindow({"textures", "Texture Viewer", "テクスチャ一覧", &m_ShowTextureListWindow, {}});

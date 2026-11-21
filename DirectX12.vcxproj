@@ -1186,6 +1186,9 @@ if exist "$(ProjectDir)External\NRD\dll\x64\*.dll" copy /Y "$(ProjectDir)Externa
     <ClInclude Include="source\virtualgeometry\virtualgeometrytemporal.h" />
     <ClInclude Include="source\virtualgeometry\virtualgeometrybinning.h" />
     <ClCompile Include="source\virtualgeometry\virtualgeometrybinning.cpp" />
+    <ClInclude Include="source\virtualgeometry\virtualgeometrymeshnodes.h" />
+    <ClCompile Include="source\virtualgeometry\virtualgeometrymeshnodes.cpp" />
+    <None Include="shader\hlsl\VirtualGeometryMeshNodes.hlsl" />
     <ClCompile Include="source\virtualgeometry\virtualgeometrytraversal.cpp" />
     <ClCompile Include="source\virtualgeometry\virtualgeometryvalidation.cpp" />
     <ClInclude Include="source\virtualgeometry\virtualgeometryvalidation.h" />
@@ -1254,6 +1257,19 @@ if exist "$(ProjectDir)External\NRD\dll\x64\*.dll" copy /Y "$(ProjectDir)Externa
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
     <ClInclude Include="source\rendering\meshnodes\meshnoderenderer.h" />
+    <ClCompile Include="source\rendering\meshnodes\meshnodecompiler.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClInclude Include="source\rendering\meshnodes\meshnodecompiler.h" />
+    <ClCompile Include="source\rendering\geometrymegaheap.cpp" />
+    <ClInclude Include="source\rendering\geometrymegaheap.h" />
+    <ClCompile Include="source\assets\directstorageloader.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <AdditionalIncludeDirectories>$(ProjectDir)packages\Microsoft.Direct3D.DirectStorage.1.3.0\native\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+    </ClCompile>
+    <ClInclude Include="source\assets\directstorageloader.h" />
+    <ClCompile Include="source\models\staticmeshbake.cpp" />
+    <ClInclude Include="source\models\staticmeshbake.h" />
     <None Include="shader\hlsl\MeshNodeDemo.hlsl" />
 
     <ClCompile Include="source\rendering\gpudriven\gpudrivenrenderer.cpp" />

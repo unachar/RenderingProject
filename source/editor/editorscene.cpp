@@ -2970,6 +2970,20 @@ bool ImGuiManager::LoadScene(const filesystem::path& path)
         }
     }
 
+    // 静的モデルのベイクを並列に先読みする（エンティティの破棄・ID の確保と並行してファイルを読む）
+    {
+        vector<pair<string, bool>> models;
+        for (Json::ArrayIndex i = 0; i < records.size(); ++i)
+        {
+            const Json::Value& model = records[i]["staticModel"];
+            if (model.isObject() && model["path"].isString())
+            {
+                models.push_back({model["path"].asString(), model.get("convert", true).asBool()});
+            }
+        }
+        ModelManager::PrefetchStaticModels(models);
+    }
+
     DestroySceneEntities();
 
     // 1回目：ID を確保（カメラの追従対象やタイムラインの参照を付け替えるため）
@@ -3009,6 +3023,8 @@ bool ImGuiManager::LoadScene(const filesystem::path& path)
             created[i] = g_kINVALID_ENTITY;
         }
     }
+
+    ModelManager::EndStaticModelPrefetch(); // 使わなかった先読み（読み込みに失敗したモデルなど）を捨てる
 
     // アセットブラウザの「シーン作成」で作った空シーン：新規シーンと同じ既定のカメラと太陽を置く
     if (records.size() == 0 && root.get("createDefaults", false).asBool())

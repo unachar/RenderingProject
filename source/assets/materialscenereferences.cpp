@@ -7,6 +7,37 @@
 #include <json/json.h>
 #include <fstream>
 #include <cmath>
+#include <future>
+#include <mutex>
+
+namespace
+{
+    // シーンのマテリアル参照の書き込み（裏）。順序を守るため、次の保存・読み込みの前に待つ
+    std::mutex g_ReferenceWriteMutex;
+    std::future<std::string> g_ReferenceWrite; // 空文字列 = 成功
+
+    // g_ReferenceWriteMutex を持った状態で呼ぶ
+    bool WaitReferenceWrite(std::string& error)
+    {
+        if (!g_ReferenceWrite.valid())
+        {
+            return true;
+        }
+        const std::string result = g_ReferenceWrite.get();
+        if (!result.empty())
+        {
+            error = result;
+            return false;
+        }
+        return true;
+    }
+}
+
+bool MaterialManager::FlushSceneReferenceWrites(string& error)
+{
+    std::lock_guard lock(g_ReferenceWriteMutex);
+    return WaitReferenceWrite(error);
+}
 
 namespace
 {
@@ -197,12 +228,32 @@ bool MaterialManager::SaveSceneReferences(const filesystem::path& path, string& 
         root["entities"].append(record);
     }
     Json::StreamWriterBuilder writer;
-    return WriteAssetFile(path, Json::writeString(writer, root), error);
+    std::string contents = Json::writeString(writer, root);
+    std::lock_guard lock(g_ReferenceWriteMutex);
+    // 前回の書き込みの失敗はここで返す（今回の内容は書く）
+    const bool previousOk = WaitReferenceWrite(error);
+    g_ReferenceWrite = std::async(std::launch::async, [path, contents = std::move(contents)]() {
+        std::string writeError;
+        if (!WriteAssetFile(path, contents, writeError) && writeError.empty())
+        {
+            writeError = "Failed to write " + path.generic_string();
+        }
+        return writeError;
+    });
+    return previousOk;
 }
 
 bool MaterialManager::LoadSceneReferences(const filesystem::path& path, string& error)
 {
     error.clear();
+    {
+        // 書き込み中のファイルを読まないよう、裏の保存を終わらせる（失敗はログだけ。読み込みは続ける）
+        string writeError;
+        if (!FlushSceneReferenceWrites(writeError))
+        {
+            Debug::Log("WARNING: scene material references write failed: %s\n", writeError.c_str());
+        }
+    }
     ifstream stream(path);
     if (!stream)
     {

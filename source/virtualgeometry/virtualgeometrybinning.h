@@ -40,7 +40,8 @@ namespace VirtualGeometryBinning
     Settings& GetSettings();
     const Statistics& GetStatistics();
     const std::string& UnavailableReason();
-    void BeginFrame(bool rasterAvailable);
+    // bypassReason：rasterAvailable = false のときに表示する理由（nullptr なら既定の文言）
+    void BeginFrame(bool rasterAvailable, const char* bypassReason = nullptr);
     bool Active();
     void Prepare(RenderGraph& graph, VirtualGeometryTraversal::RasterPhase phase);
     GpuSceneBuffer& VisibleBuffer();

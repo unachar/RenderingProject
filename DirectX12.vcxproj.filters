@@ -1266,6 +1266,30 @@
     <ClCompile Include="source\virtualgeometry\virtualgeometrybinning.cpp">
       <Filter>virtualgeometry</Filter>
     </ClCompile>
+    <ClInclude Include="source\virtualgeometry\virtualgeometrymeshnodes.h">
+      <Filter>virtualgeometry</Filter>
+    </ClInclude>
+    <ClCompile Include="source\rendering\geometrymegaheap.cpp">
+      <Filter>rendering</Filter>
+    </ClCompile>
+    <ClInclude Include="source\rendering\geometrymegaheap.h">
+      <Filter>rendering</Filter>
+    </ClInclude>
+    <ClCompile Include="source\assets\directstorageloader.cpp">
+      <Filter>assets</Filter>
+    </ClCompile>
+    <ClInclude Include="source\assets\directstorageloader.h">
+      <Filter>assets</Filter>
+    </ClInclude>
+    <ClCompile Include="source\models\staticmeshbake.cpp">
+      <Filter>models</Filter>
+    </ClCompile>
+    <ClInclude Include="source\models\staticmeshbake.h">
+      <Filter>models</Filter>
+    </ClInclude>
+    <ClCompile Include="source\virtualgeometry\virtualgeometrymeshnodes.cpp">
+      <Filter>virtualgeometry</Filter>
+    </ClCompile>
     <ClInclude Include="source\virtualgeometry\virtualgeometrydebug.h">
       <Filter>virtualgeometry</Filter>
     </ClInclude>

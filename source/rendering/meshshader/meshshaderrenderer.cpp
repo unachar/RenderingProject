@@ -18,6 +18,7 @@
 #include "virtualgeometry/virtualgeometrytraversal.h"
 #include "virtualgeometry/virtualgeometrystreaming.h"
 #include "virtualgeometry/virtualgeometrybinning.h"
+#include "virtualgeometry/virtualgeometrymeshnodes.h"
 #include "lightingresources.h"
 #include "materialmanager.h"
 #include "vertexdeformation.h"
@@ -309,17 +310,16 @@ namespace MeshShaderRenderer
             stream.MeshShader.Value = {nativeMS->GetBufferPointer(), nativeMS->GetBufferSize()};
             stream.PixelShader.Value = {nativePS->GetBufferPointer(), nativePS->GetBufferSize()};
             Check(createNativePipeline(state.NativeOpaquePSO));
-            auto createOverdraw = [&](ComPtr<ID3D12PipelineState>& output) {
-                const auto originalDepth = stream.DepthStencil.Value;
-                const auto originalBlend = stream.Blend.Value;
-                stream.DepthStencil.Value.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
-                stream.DepthStencil.Value.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
-                stream.Blend.Value.IndependentBlendEnable = TRUE;
-                for (auto& target : stream.Blend.Value.RenderTarget)
+            // オーバードロー表示：深度を書かず常に通し、発光ターゲット（RT5）へ加算する
+            const auto applyOverdraw = [](D3D12_DEPTH_STENCIL_DESC& depth, D3D12_BLEND_DESC& blend) {
+                depth.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+                depth.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+                blend.IndependentBlendEnable = TRUE;
+                for (auto& target : blend.RenderTarget)
                 {
                     target.RenderTargetWriteMask = 0;
                 }
-                auto& emission = stream.Blend.Value.RenderTarget[5];
+                auto& emission = blend.RenderTarget[5];
                 emission.RenderTargetWriteMask =
                     D3D12_COLOR_WRITE_ENABLE_RED | D3D12_COLOR_WRITE_ENABLE_GREEN | D3D12_COLOR_WRITE_ENABLE_BLUE;
                 emission.BlendEnable = TRUE;
@@ -328,6 +328,25 @@ namespace MeshShaderRenderer
                 emission.SrcBlendAlpha = D3D12_BLEND_ONE;
                 emission.DestBlendAlpha = D3D12_BLEND_ZERO;
                 emission.BlendOpAlpha = D3D12_BLEND_OP_ADD;
+            };
+            // VG の mesh nodes（Work Graph）用：ネイティブ不透明 PSO と同じ固定機能を記録する
+            VirtualGeometryMeshNodes::PipelineDesc nodeDesc;
+            nodeDesc.Root = state.OpaqueRoot;
+            nodeDesc.OpaquePixel = nativePS;
+            nodeDesc.Blend = stream.Blend.Value;
+            nodeDesc.Rasterizer = stream.Rasterizer.Value;
+            nodeDesc.Depth = stream.DepthStencil.Value;
+            nodeDesc.Targets = stream.RenderTargets.Value;
+            nodeDesc.DepthFormat = stream.DepthFormat.Value;
+            nodeDesc.Sample = stream.SampleDescription.Value;
+            nodeDesc.SampleMask = stream.SampleMask.Value;
+            nodeDesc.OverdrawDepth = nodeDesc.Depth;
+            nodeDesc.OverdrawBlend = nodeDesc.Blend;
+            applyOverdraw(nodeDesc.OverdrawDepth, nodeDesc.OverdrawBlend);
+            auto createOverdraw = [&](ComPtr<ID3D12PipelineState>& output) {
+                const auto originalDepth = stream.DepthStencil.Value;
+                const auto originalBlend = stream.Blend.Value;
+                applyOverdraw(stream.DepthStencil.Value, stream.Blend.Value);
                 const auto result = createNativePipeline(output);
                 stream.DepthStencil.Value = originalDepth;
                 stream.Blend.Value = originalBlend;
@@ -365,8 +384,14 @@ namespace MeshShaderRenderer
                                                               amplification->GetBufferSize()};
                             copy.MeshShader.Value = {mesh->GetBufferPointer(), mesh->GetBufferSize()};
                             copy.PixelShader.Value = {pixel->GetBufferPointer(), pixel->GetBufferSize()};
-                            return PersistentPsoCache::Mesh(device.Get(), copy, output,
-                                                            copy.AmplificationShader.Value);
+                            const HRESULT result = PersistentPsoCache::Mesh(device.Get(), copy, output,
+                                                                            copy.AmplificationShader.Value);
+                            if (SUCCEEDED(result))
+                            {
+                                // mesh nodes の区画にも同じ専用 PS を組み込めるよう登録する
+                                VirtualGeometryMeshNodes::RegisterSpecializedPixel(output.Get(), pixel);
+                            }
+                            return result;
                         });
                 }
                 createOverdraw(state.NativeBinnedOverdrawPSO);
@@ -435,6 +460,9 @@ namespace MeshShaderRenderer
             stream.DepthStencil.Value.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
             stream.DepthStencil.Value.DepthFunc = D3D12_COMPARISON_FUNC_GREATER_EQUAL;
             Check(PersistentPsoCache::Mesh(device2.Get(), stream, state.VelocityPSO));
+            nodeDesc.VelocityPixel = velocityPS;
+            nodeDesc.VelocityTargets = stream.RenderTargets.Value;
+            nodeDesc.VelocityDepth = stream.DepthStencil.Value;
             setAmplificationShader(nativeAS.Get());
             auto nativeVelocity = Shader("shader/hlsl/build/VirtualGeometryVelocityMS.cso");
             stream.MeshShader.Value = {nativeVelocity->GetBufferPointer(), nativeVelocity->GetBufferSize()};
@@ -466,6 +494,7 @@ namespace MeshShaderRenderer
             traditional.RTVFormats[0] = stream.RenderTargets.Value.RTFormats[0];
             traditional.DepthStencilState = stream.DepthStencil.Value;
             Check(PersistentPsoCache::Graphics(device, traditional, state.VelocityFallbackPSO));
+            VirtualGeometryMeshNodes::Configure(nodeDesc);
             state.Reason = "Ready";
             WriteGraphicsLog("Phase 5 Mesh Shader PSO and indirect signature ready\n");
         }
@@ -675,8 +704,13 @@ namespace MeshShaderRenderer
                 }
                 VirtualGeometryBinning::SetSpecializedMaterials(specialized);
             }
-            VirtualGeometryBinning::BeginFrame(s.NativeBinnedOpaquePSO.Get() && s.NativeBinnedVelocityPSO.Get() &&
-                                               (!overdraw || s.NativeBinnedOverdrawPSO.Get()));
+            // mesh nodes（Work Graph）で描けるフレームは、マテリアルビンの 4 パスと並べ替えを丸ごと省く
+            const bool meshNodes = VirtualGeometryMeshNodes::BeginFrame(
+                s.NativeSpecialized, overdraw, VirtualGeometryTraversal::GetSettings().MaxSelectedClusters);
+            VirtualGeometryBinning::BeginFrame(!meshNodes && s.NativeBinnedOpaquePSO.Get() &&
+                                                   s.NativeBinnedVelocityPSO.Get() &&
+                                                   (!overdraw || s.NativeBinnedOverdrawPSO.Get()),
+                                               meshNodes ? "Mesh nodes raster active; material bins skipped" : nullptr);
         }
         catch (const exception& error)
         {
@@ -819,6 +853,12 @@ namespace MeshShaderRenderer
         }
         RenderGraph graph;
         bool binning = VirtualGeometryBinning::Active();
+        const bool overdrawView =
+            !velocity && VirtualGeometryTraversal::GetSettings().View == VirtualGeometryTraversal::DebugView::Overdraw;
+        const auto nodeVariant = velocity       ? VirtualGeometryMeshNodes::Variant::Velocity
+                                 : overdrawView ? VirtualGeometryMeshNodes::Variant::Overdraw
+                                                : VirtualGeometryMeshNodes::Variant::Opaque;
+        const bool meshNodes = !binning && VirtualGeometryMeshNodes::Ready(nodeVariant);
         VirtualGeometryBinning::Prepare(graph, phase);
         auto vertex =
             Import(graph, "Mesh Shader Global Vertices", vertices, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
@@ -897,7 +937,7 @@ namespace MeshShaderRenderer
                     b.Read(handle, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
                 }
             },
-            [&vertices, velocity, phase, binning](ID3D12GraphicsCommandList* commands) {
+            [&vertices, velocity, phase, binning, meshNodes, nodeVariant](ID3D12GraphicsCommandList* commands) {
                 auto& data = Data();
                 RenderProfiler::ScopedEvent profile(velocity ? "Mesh Shader Velocity" : "Mesh Shader Opaque", commands);
                 ID3D12DescriptorHeap* heap = FrameConstants::GetCbvHeap();
@@ -1061,8 +1101,22 @@ namespace MeshShaderRenderer
                                                        : data.NativeOverdrawPSO.Get());
                 }
                 RenderProfiler::ScopedEvent nativeProfile(
-                    velocity ? "Nanite Velocity Mesh Shader" : "Nanite Mesh Shader", commands);
-                if (binning)
+                    meshNodes ? (velocity ? "Nanite Velocity Mesh Nodes" : "Nanite Mesh Nodes")
+                              : (velocity ? "Nanite Velocity Mesh Shader" : "Nanite Mesh Shader"),
+                    commands);
+                // mesh nodes：トラバーサルの DispatchMesh 引数を GPU 入力レコードにして DispatchGraph 1 回で描く。
+                // 記録できなかったとき（入力の置き場所が足りないなど）は下の従来の ExecuteIndirect で描く
+                const bool graphDispatched =
+                    meshNodes &&
+                    VirtualGeometryMeshNodes::DispatchPipline(
+                        commands, nodeVariant,
+                        VirtualGeometryTraversal::ArgumentBuffer(phase).Resource()->GetGPUVirtualAddress() +
+                            VirtualGeometryTraversal::ArgumentOffset(phase));
+                if (graphDispatched)
+                {
+                    // DispatchGraph で描画済み
+                }
+                else if (binning)
                 {
                     commands->ExecuteIndirect(data.MaterialBinSignature.Get(),
                                               VirtualGeometryBinning::MaximumCommands(),
@@ -1448,6 +1502,8 @@ namespace MeshShaderRenderer
 
     void Shutdown()
     {
+        WriteGraphicsLog("Shutdown: release virtual geometry mesh nodes\n");
+        VirtualGeometryMeshNodes::Shutdown();
         WriteGraphicsLog("Shutdown: release virtual geometry binning\n");
         VirtualGeometryBinning::Shutdown();
         WriteGraphicsLog("Shutdown: release virtual geometry traversal\n");

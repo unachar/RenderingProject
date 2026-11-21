@@ -268,7 +268,7 @@ namespace VirtualGeometryBinning
         return static_cast<uint64_t>(Data().ExactBins + 1 + index) * sizeof(IndirectCommand);
     }
 
-    void BeginFrame(bool rasterAvailable)
+    void BeginFrame(bool rasterAvailable, const char* bypassReason)
     {
         auto& state = Data();
         state.Available = false;
@@ -285,7 +285,7 @@ namespace VirtualGeometryBinning
         }
         if (!rasterAvailable)
         {
-            state.Reason = "Binned raster shaders unavailable; using original dispatch";
+            state.Reason = bypassReason ? bypassReason : "Binned raster shaders unavailable; using original dispatch";
             return;
         }
         if (state.Failed || !VirtualGeometryTraversal::Active() || !VirtualGeometryTraversal::GetSettings().Enabled)

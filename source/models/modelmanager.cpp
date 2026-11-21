@@ -12,6 +12,8 @@
 #include "meshshader/meshshaderrenderer.h"
 #include "renderconfiguration.h"
 #include "renderersettings.h"
+#include "staticmeshbake.h"
+#include "modelimportutils.h"
 #include <chrono>
 #include <algorithm>
 #include <cctype>
@@ -95,6 +97,29 @@ string MakeModelCacheKey(const char* fileName, bool isConvert)
         return static_cast<char>(std::tolower(letter));
     });
     return identity + conversionSuffix;
+}
+
+void ModelManager::PrefetchStaticModels(const vector<pair<string, bool>>& models)
+{
+    vector<pair<string, bool>> wanted;
+    for (const auto& [path, isConvert] : models)
+    {
+        if (path.empty() || m_StaticModelCache.count(MakeModelCacheKey(path.c_str(), isConvert)) ||
+            !StaticMeshBake::IsSupportedSource(ModelPathFromUtf8(path.c_str())))
+        {
+            continue; // 読み込み済み、またはベイクを使わない形式（.obj / .vgmesh など）
+        }
+        if (find(wanted.begin(), wanted.end(), make_pair(path, isConvert)) == wanted.end())
+        {
+            wanted.push_back({path, isConvert});
+        }
+    }
+    StaticMeshBake::Prefetch(wanted);
+}
+
+void ModelManager::EndStaticModelPrefetch()
+{
+    StaticMeshBake::DropPrefetched();
 }
 
 int ModelManager::LoadAnimModel(const char* fileName, bool isConvert)

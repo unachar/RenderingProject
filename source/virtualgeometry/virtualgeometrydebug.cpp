@@ -2,6 +2,7 @@
 #include "virtualgeometrydebug.h"
 #include "virtualgeometrytraversal.h"
 #include "virtualgeometrybinning.h"
+#include "virtualgeometrymeshnodes.h"
 #include "virtualgeometrystreaming.h"
 #include "virtualgeometryruntime.h"
 #include "virtualgeometryresources.h"
@@ -557,6 +558,7 @@ namespace VirtualGeometryDebug
         {
             ImGui::TextDisabled("%s", VirtualGeometryBinning::UnavailableReason().c_str());
         }
+        VirtualGeometryMeshNodes::DrawDebug();
         const auto stats = VirtualGeometryRuntime::GetStatistics();
         ImGui::Text("Cache hits %llu / shared %llu / builds %llu / failures %llu", stats.CacheHits, stats.SharedHits,
                     stats.Builds, stats.Failures);

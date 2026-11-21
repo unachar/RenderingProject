@@ -36,6 +36,10 @@ class ModelManager
                                          shared_ptr<AnimationModelResource>& owner);
     static void CollectRetiredAnimModels();
     static int LoadStaticModel(const char* fileName, bool isConvert = true);
+    // シーンの読み込み前：まだ読み込んでいない静的モデルのベイクを並列に先読みする（DirectStorage）。
+    // 続く LoadStaticModel は先読みしたデータを使う。終わったら EndStaticModelPrefetch で残りを捨てる
+    static void PrefetchStaticModels(const vector<pair<string, bool>>& models);
+    static void EndStaticModelPrefetch();
 
     static bool LoadAnimation(int modelId, const char* fileName, const char* name);
 

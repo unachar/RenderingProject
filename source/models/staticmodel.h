@@ -20,6 +20,10 @@ struct StaticModelVertex
 };
 
 struct VirtualGeometryGPUCluster;
+namespace StaticMeshBake
+{
+    struct Model;
+}
 bool AppendVirtualGeometryCluster(const VirtualGeometryGPUCluster& cluster, std::span<const uint8_t> page,
                                   std::vector<StaticModelVertex>& vertices, std::vector<uint32_t>& indices);
 
@@ -144,6 +148,11 @@ class StaticModelResource
                                       const char* uploadLogTag, ComPtr<ID3D12Resource>& outResource);
     bool BuildLodIndexBuffers(ID3D12Device* device, const vector<StaticModelVertex>& vertices,
                               const vector<unsigned int>& indices, StaticMeshData& meshData);
+    // 境界球と DXR 用の LOD / プロキシ（DX12_DXR_LOD / DX12_DXR_PROXY のときだけ）
+    void BuildRayData(ID3D12Device* device, const vector<StaticModelVertex>& vertices,
+                      const vector<unsigned int>& indices, StaticMeshData& meshData);
+    // ベイク（または CPU 読み込みの結果）から GPU バッファを作る。model のストリームは移される
+    bool CreateFromBake(const char* fileName, ID3D12Device* device, StaticMeshBake::Model& model);
 
   public:
     bool LoadObj(const char* fileName, ID3D12Device* device);
@@ -159,6 +168,9 @@ class StaticModelResource
     void CaptureSourceIdentity(const std::filesystem::path& path);
     bool SourceDependenciesChanged() const;
     bool LoadAssimpModel(const char* fileName, ID3D12Device* device, bool isConvert = true);
+    // CPU だけの読み込み（Assimp / PMX → 最適化・LOD・輪郭線・テクスチャ探索）。GPU とテクスチャマネージャーに触れない。
+    // ワーカースレッドから呼べる（事前ベイク）
+    static bool ImportCpu(const char* fileName, bool isConvert, StaticMeshBake::Model& model, std::string& error);
     bool ApplyMeshShadingOverridePartIds(ID3D12Device* device, const vector<int>& overridePartIds);
     void Uninit();
 

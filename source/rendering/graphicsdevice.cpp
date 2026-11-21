@@ -38,6 +38,11 @@
 #include "graphicsdevice.h"
 #include "gpumemorybudget.h"
 #include "meshshader/meshshaderrenderer.h"
+#include "meshnodes/meshnodecompiler.h"
+#include "virtualgeometry/virtualgeometrymeshnodes.h"
+#include "staticmeshbake.h"
+#include "directstorageloader.h"
+#include "geometrymegaheap.h"
 #include "meshnodes/meshnoderenderer.h"
 #include "rendertargets.h"
 #include "scenepasses.h"
@@ -764,6 +769,12 @@ void GraphicsDevice::Uninit()
     WriteGraphicsLog("Shutdown: release mesh shader pipeline\n");
     MeshShaderPipeline::Shutdown();
     MeshNodeRenderer::Shutdown();
+    VirtualGeometryMeshNodes::Shutdown(); // 裏のステートオブジェクト作成を待ってから DXC プレビューを解放する
+    MeshNodeCompiler::Shutdown();
+    WriteGraphicsLog("Shutdown: release asset streaming\n");
+    StaticMeshBake::Shutdown(); // 裏のベイクの書き込み・先読み・一括ベイクを終わらせる
+    DirectStorageLoader::Shutdown();
+    GeometryMegaHeap::Shutdown();
     LightInstanceBuilder::Shutdown();
     WriteGraphicsLog("Shutdown: release MegaLights\n");
     MegaLights::Shutdown();

@@ -38,6 +38,11 @@
 #include "modelimportutils.h"
 #include "pmxloader.h"
 #include "postprocess.h"
+#include "staticmeshbake.h"
+#include "geometrymegaheap.h"
+#include "directstorageloader.h"
+#include <mutex>
+#include <chrono>
 #include "toonoutlinebuilder.h"
 
 #pragma comment(lib, "assimp-vc143-mt.lib")
@@ -107,58 +112,15 @@ static unordered_map<string, MtlData> ParseMtl(const string& mtlFilePath)
     return materials;
 }
 
-static bool TryLoadStaticEmbeddedTextureByIndex(const aiScene* scene, const aiString& texPath, const char* modelName,
-                                                int& outTexIndex)
+// テクスチャの探索（CPU だけ。結果はベイクに記録する）。
+// 埋め込み画像（"*番号" / ファイル名の一致）は中身を取り出し、外部ファイルは最初に見つかった候補のパスを返す
+static StaticMeshBake::TextureSource ResolveStaticMeshTextureSource(const aiScene* scene, const aiMesh* mesh,
+                                                                    const char* fileName, const string& dirPath)
 {
-    if (!scene || texPath.length == 0 || texPath.data[0] != '*')
-    {
-        return false;
-    }
-
-    const int texIdx = atoi(&texPath.data[1]);
-    if (texIdx < 0 || texIdx >= static_cast<int>(scene->mNumTextures))
-    {
-        return false;
-    }
-
-    aiTexture* aiTex = scene->mTextures[texIdx];
-    string uniqueName = string(modelName) + "_" + texPath.C_Str();
-    outTexIndex = TextureManager::LoadTextureFromMemory(uniqueName.c_str(),
-                                                        reinterpret_cast<const uint8_t*>(aiTex->pcData), aiTex->mWidth);
-    return true;
-}
-
-static bool TryLoadStaticEmbeddedTextureByName(const aiScene* scene, const aiString& texPath, const char* modelName,
-                                               int& outTexIndex)
-{
-    if (!scene)
-    {
-        return false;
-    }
-
-    for (unsigned int i = 0; i < scene->mNumTextures; ++i)
-    {
-        if (strcmp(scene->mTextures[i]->mFilename.C_Str(), texPath.C_Str()) != 0)
-        {
-            continue;
-        }
-
-        aiTexture* aiTex = scene->mTextures[i];
-        string uniqueName = string(modelName) + "_" + texPath.C_Str();
-        outTexIndex = TextureManager::LoadTextureFromMemory(
-            uniqueName.c_str(), reinterpret_cast<const uint8_t*>(aiTex->pcData), aiTex->mWidth);
-        return true;
-    }
-    return false;
-}
-
-static int ResolveStaticMeshTextureIndex(const aiScene* scene, const aiMesh* mesh, const char* fileName,
-                                         const string& dirPath)
-{
-    int textureIndex = TextureManager::GetDefaultTextureIndex();
+    StaticMeshBake::TextureSource source;
     if (!scene || !mesh || mesh->mMaterialIndex >= scene->mNumMaterials)
     {
-        return textureIndex;
+        return source;
     }
 
     aiMaterial* material = scene->mMaterials[mesh->mMaterialIndex];
@@ -167,13 +129,32 @@ static int ResolveStaticMeshTextureIndex(const aiScene* scene, const aiMesh* mes
                             (material->GetTexture(aiTextureType_BASE_COLOR, 0, &texPath) == AI_SUCCESS);
     if (!hasTexture)
     {
-        return textureIndex;
+        return source;
     }
 
-    if (TryLoadStaticEmbeddedTextureByIndex(scene, texPath, fileName, textureIndex) ||
-        TryLoadStaticEmbeddedTextureByName(scene, texPath, fileName, textureIndex))
+    const aiTexture* embedded = nullptr;
+    if (texPath.length > 0 && texPath.data[0] == '*')
     {
-        return textureIndex;
+        const int texIdx = atoi(&texPath.data[1]);
+        if (texIdx >= 0 && texIdx < static_cast<int>(scene->mNumTextures))
+        {
+            embedded = scene->mTextures[texIdx];
+        }
+    }
+    for (unsigned int i = 0; !embedded && i < scene->mNumTextures; ++i)
+    {
+        if (strcmp(scene->mTextures[i]->mFilename.C_Str(), texPath.C_Str()) == 0)
+        {
+            embedded = scene->mTextures[i];
+        }
+    }
+    if (embedded)
+    {
+        source.Type = StaticMeshBake::TextureSource::Embedded;
+        source.Name = string(fileName) + "_" + texPath.C_Str();
+        const auto* bytes = reinterpret_cast<const uint8_t*>(embedded->pcData);
+        source.Bytes.assign(bytes, bytes + embedded->mWidth);
+        return source;
     }
 
     auto toLower = [](string value) {
@@ -214,13 +195,60 @@ static int ResolveStaticMeshTextureIndex(const aiScene* scene, const aiMesh* mes
     {
         if (filesystem::exists(candidate))
         {
-            return TextureManager::LoadTexture(candidate);
+            source.Type = StaticMeshBake::TextureSource::File;
+            source.Path = ModelPathToUtf8(candidate);
+            return source;
         }
     }
 
     Debug::Log("WARNING: Static model texture not found: %s\n", texPath.C_Str());
-    return textureIndex;
+    return source;
 }
+
+// 探索結果のテクスチャを読み込む（メインスレッド）
+static int LoadStaticMeshTexture(const StaticMeshBake::TextureSource& source)
+{
+    switch (source.Type)
+    {
+        case StaticMeshBake::TextureSource::Embedded:
+            return TextureManager::LoadTextureFromMemory(source.Name.c_str(), source.Bytes.data(), source.Bytes.size());
+        case StaticMeshBake::TextureSource::File:
+            return TextureManager::LoadTexture(ModelPathFromUtf8(source.Path.c_str()));
+        default:
+            return TextureManager::GetDefaultTextureIndex();
+    }
+}
+
+// 新しく作った（COMMON の）バッファを最終状態へ遷移させる。バッチ読み込み中ならそのコマンドリストに積む
+static bool TransitionBuffersFromCommon(ID3D12Device* device, const vector<D3D12_RESOURCE_BARRIER>& barriers)
+{
+    if (barriers.empty())
+    {
+        return true;
+    }
+    if (TextureManager::IsBatchLoading())
+    {
+        if (ID3D12GraphicsCommandList* list = TextureManager::GetBatchCommandList())
+        {
+            list->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
+            return true;
+        }
+    }
+    ComPtr<ID3D12CommandAllocator> allocator;
+    ComPtr<ID3D12GraphicsCommandList> list;
+    if (FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator))) ||
+        FAILED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr,
+                                         IID_PPV_ARGS(&list))))
+    {
+        return false;
+    }
+    list->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
+    return TextureManager::ExecuteCommandListAndSync(list.Get());
+}
+
+// Assimp の C API は内部にグローバルな状態（ログ・直近のエラー）を持つため、事前ベイクのワーカーと
+// メインスレッドの読み込みが同時に呼ばないようにする
+static std::mutex g_StaticImportMutex;
 
 bool StaticModelResource::UploadBufferData(ID3D12Device* device, ID3D12Resource* dstResource, const void* srcData,
                                            UINT sizeInBytes, D3D12_RESOURCE_STATES finalState, const char* logTag)
@@ -341,10 +369,8 @@ bool StaticModelResource::CreateDefaultBufferAndUpload(ID3D12Device* device, UIN
         return false;
     }
 
-    CD3DX12_HEAP_PROPERTIES heapProps(D3D12_HEAP_TYPE_DEFAULT);
-    D3D12_RESOURCE_DESC desc = CD3DX12_RESOURCE_DESC::Buffer(sizeInBytes);
-    HRESULT hr = device->CreateCommittedResource(&heapProps, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON,
-                                                 nullptr, IID_PPV_ARGS(&outResource));
+    // 共有の大きなヒープから切り出す（committed の個別確保・ゼロ埋めを省く）。状態は COMMON
+    HRESULT hr = GeometryMegaHeap::CreateBuffer(device, sizeInBytes, outResource);
     if (FAILED(hr) || !outResource)
     {
         Debug::Log("%s", createErrorLog);
@@ -373,14 +399,18 @@ void StaticModelResource::LoadLODMetadata(const char* path)
     }
 }
 
-bool StaticModelResource::BuildLodIndexBuffers(ID3D12Device* device, const vector<StaticModelVertex>& vertices,
-                                               const vector<unsigned int>& indices, StaticMeshData& meshData)
+// LOD 1〜4 のインデックス（CPU だけ。ベイクに記録する）。簡略化できなかった段は空のまま
+static void ComputeLodIndices(const vector<StaticModelVertex>& vertices, const vector<unsigned int>& indices,
+                              array<vector<uint32_t>, StaticMeshData::LodCount - 1>& lods)
 {
-    if (!device || vertices.empty() || indices.size() < 6)
+    for (auto& lod : lods)
     {
-        return true;
+        lod.clear();
     }
-
+    if (vertices.empty() || indices.size() < 6)
+    {
+        return;
+    }
     constexpr float ratios[StaticMeshData::LodCount - 1] = {0.50f, 0.20f, 0.08f, 0.03f};
     constexpr float errors[StaticMeshData::LodCount - 1] = {0.01f, 0.035f, 0.08f, 0.15f};
     for (UINT lod = 0; lod < StaticMeshData::LodCount - 1; ++lod)
@@ -397,7 +427,27 @@ bool StaticModelResource::BuildLodIndexBuffers(ID3D12Device* device, const vecto
         lodIndices.resize(resultCount);
         // Perf: LODインデックスにも頂点キャッシュ最適化を適用。
         meshopt_optimizeVertexCache(lodIndices.data(), lodIndices.data(), lodIndices.size(), vertices.size());
-        const UINT byteSize = static_cast<UINT>(resultCount * sizeof(unsigned int));
+        lods[lod].assign(lodIndices.begin(), lodIndices.end());
+    }
+}
+
+bool StaticModelResource::BuildLodIndexBuffers(ID3D12Device* device, const vector<StaticModelVertex>& vertices,
+                                               const vector<unsigned int>& indices, StaticMeshData& meshData)
+{
+    if (!device || vertices.empty() || indices.size() < 6)
+    {
+        return true;
+    }
+
+    ComputeLodIndices(vertices, indices, meshData.CpuLodIndices);
+    for (UINT lod = 0; lod < StaticMeshData::LodCount - 1; ++lod)
+    {
+        const auto& lodIndices = meshData.CpuLodIndices[lod];
+        if (lodIndices.empty())
+        {
+            continue;
+        }
+        const UINT byteSize = static_cast<UINT>(lodIndices.size() * sizeof(unsigned int));
         if (!CreateDefaultBufferAndUpload(device, byteSize, lodIndices.data(), D3D12_RESOURCE_STATE_INDEX_BUFFER,
                                           "ERROR: Failed to create static LOD index buffer\n",
                                           "static LOD index upload", meshData.LodIndexBuffers[lod]))
@@ -407,10 +457,15 @@ bool StaticModelResource::BuildLodIndexBuffers(ID3D12Device* device, const vecto
         meshData.LodIndexBufferViews[lod].BufferLocation = meshData.LodIndexBuffers[lod]->GetGPUVirtualAddress();
         meshData.LodIndexBufferViews[lod].Format = DXGI_FORMAT_R32_UINT;
         meshData.LodIndexBufferViews[lod].SizeInBytes = byteSize;
-        meshData.LodIndexCounts[lod] = static_cast<UINT>(resultCount);
-        meshData.CpuLodIndices[lod].assign(lodIndices.begin(), lodIndices.end());
+        meshData.LodIndexCounts[lod] = static_cast<UINT>(lodIndices.size());
     }
+    BuildRayData(device, vertices, indices, meshData);
+    return true;
+}
 
+void StaticModelResource::BuildRayData(ID3D12Device* device, const vector<StaticModelVertex>& vertices,
+                                       const vector<unsigned int>& indices, StaticMeshData& meshData)
+{
     // BLAS 頂点の 16bit 量子化判定にも使うため、DXR LOD/プロキシの有無に関係なく境界を求める。
     if (!vertices.empty())
     {
@@ -499,7 +554,6 @@ bool StaticModelResource::BuildLodIndexBuffers(ID3D12Device* device, const vecto
             }
         }
     }
-    return true;
 }
 
 namespace
@@ -900,11 +954,7 @@ bool StaticModelResource::LoadObj(const char* fileName, ID3D12Device* device)
 
     const UINT vertexBufferSize = sizeof(StaticModelVertex) * (UINT)m_Vertices.size();
     {
-        D3D12_RESOURCE_DESC vbDesc = CD3DX12_RESOURCE_DESC::Buffer(vertexBufferSize);
-        CD3DX12_HEAP_PROPERTIES heapProps(D3D12_HEAP_TYPE_DEFAULT);
-        HRESULT hr =
-            device->CreateCommittedResource(&heapProps, D3D12_HEAP_FLAG_NONE, &vbDesc, D3D12_RESOURCE_STATE_COMMON,
-                                            nullptr, IID_PPV_ARGS(&meshData.VertexBuffer));
+        HRESULT hr = GeometryMegaHeap::CreateBuffer(device, vertexBufferSize, meshData.VertexBuffer);
         if (FAILED(hr) || !meshData.VertexBuffer)
         {
             Debug::Log("ERROR: Failed to create DEFAULT vertex buffer for static model\n");
@@ -934,11 +984,7 @@ bool StaticModelResource::LoadObj(const char* fileName, ID3D12Device* device)
 
     const UINT indexBufferSize = sizeof(unsigned int) * (UINT)m_Indices.size();
     {
-        D3D12_RESOURCE_DESC ibDesc = CD3DX12_RESOURCE_DESC::Buffer(indexBufferSize);
-        CD3DX12_HEAP_PROPERTIES heapProps(D3D12_HEAP_TYPE_DEFAULT);
-        HRESULT hr =
-            device->CreateCommittedResource(&heapProps, D3D12_HEAP_FLAG_NONE, &ibDesc, D3D12_RESOURCE_STATE_COMMON,
-                                            nullptr, IID_PPV_ARGS(&meshData.IndexBuffer));
+        HRESULT hr = GeometryMegaHeap::CreateBuffer(device, indexBufferSize, meshData.IndexBuffer);
         if (FAILED(hr) || !meshData.IndexBuffer)
         {
             Debug::Log("ERROR: Failed to create DEFAULT index buffer for static model\n");
@@ -1573,6 +1619,39 @@ bool StaticModelResource::LoadAssimpModel(const char* fileName, ID3D12Device* de
     m_MaterialPath.clear();
     Clear();
 
+    // 事前ベイクがあれば Assimp・最適化・LOD・輪郭線の生成を省く（DX12_STATIC_MESH_BAKE=0 で無効）
+    static const bool bakeEnabled = []() {
+        char value[8]{};
+        return GetEnvironmentVariableA("DX12_STATIC_MESH_BAKE", value, sizeof(value)) == 0 || atoi(value) != 0;
+    }();
+    StaticMeshBake::Model model;
+    if (!bakeEnabled || !StaticMeshBake::Load(fileName, isConvert, model))
+    {
+        std::string error;
+        if (!ImportCpu(fileName, isConvert, model, error))
+        {
+            Debug::Log("ERROR: %s\n", error.c_str());
+            return false;
+        }
+        if (bakeEnabled)
+        {
+            StaticMeshBake::StoreAsync(fileName, isConvert, model); // 次回からはベイクを使う
+        }
+    }
+    if (!CreateFromBake(fileName, device, model))
+    {
+        m_Meshes.clear();
+        m_ResourceMap.Clear();
+        return false;
+    }
+    return true;
+}
+
+bool StaticModelResource::ImportCpu(const char* fileName, bool isConvert, StaticMeshBake::Model& model,
+                                    std::string& error)
+{
+    const auto begin = chrono::steady_clock::now();
+    model = {};
     const filesystem::path modelPath = ModelPathFromUtf8(fileName);
     const bool isPmxModel = ModelPathLowerExtension(modelPath) == ".pmx";
     PmxModel pmxModel{};
@@ -1583,6 +1662,7 @@ bool StaticModelResource::LoadAssimpModel(const char* fileName, ID3D12Device* de
     {
         if (!LoadPmxModel(fileName, pmxModel))
         {
+            error = string("Failed to load PMX model: ") + fileName;
             return false;
         }
         scene = CreatePmxGeneratedScene(pmxModel, pmxMeshVertexIndices);
@@ -1596,7 +1676,13 @@ bool StaticModelResource::LoadAssimpModel(const char* fileName, ID3D12Device* de
         {
             flags |= aiProcess_ConvertToLeftHanded;
         }
+        std::lock_guard lock(g_StaticImportMutex);
         scene = ImportModelScene(fileName, flags);
+        if (!scene)
+        {
+            error = string("Failed to load static model: ") + fileName + " (" + aiGetErrorString() + ")";
+            return false;
+        }
     }
     auto releaseScene = [&]() {
         if (!scene)
@@ -1609,19 +1695,21 @@ bool StaticModelResource::LoadAssimpModel(const char* fileName, ID3D12Device* de
         }
         else
         {
+            std::lock_guard lock(g_StaticImportMutex);
             ReleaseModelScene(scene);
         }
         scene = nullptr;
     };
     if (!scene || !scene->HasMeshes())
     {
-        Debug::Log("ERROR: Failed to load static model: %s (%s)\n", fileName, aiGetErrorString());
+        error = string("Failed to load static model: ") + fileName + " (no meshes)";
         releaseScene();
         return false;
     }
+    ModelResourceMap resourceMap;
     uint32_t nextBone = 0;
-    ModelMapImport::AddNodes(m_ResourceMap, scene->mRootNode, nextBone);
-    ModelMapImport::AddMaterials(m_ResourceMap, scene);
+    ModelMapImport::AddNodes(resourceMap, scene->mRootNode, nextBone);
+    ModelMapImport::AddMaterials(resourceMap, scene);
     const string dirPath = ModelPathToUtf8(modelPath.parent_path());
 
     XMFLOAT3 minPos = {FLT_MAX, FLT_MAX, FLT_MAX};
@@ -1748,146 +1836,229 @@ bool StaticModelResource::LoadAssimpModel(const char* fileName, ID3D12Device* de
                                      sizeof(StaticModelVertex), 1.05f);
         }
 
-        StaticMeshData meshData{};
-        meshData.MaterialIndex = static_cast<int>(mesh->mMaterialIndex);
-        meshData.MeshName = mesh->mName.C_Str();
-        meshData.MaterialName = materialName.C_Str();
-        meshData.MaterialPartId = materialPartId;
-        meshData.AppliedMaterialPartId = meshData.MaterialPartId;
-        meshData.SemanticFlags = semantic.Flags;
-        meshData.SemanticKey = std::move(semantic.Key);
-        meshData.DefaultToonOutlineEnabled = materialPartId != 3.0f;
-        meshData.CpuVertices = vertices;
-        meshData.CpuIndices.assign(indices.begin(), indices.end());
-        const UINT vertexBufferSize = sizeof(StaticModelVertex) * (UINT)vertices.size();
-        auto heapProps = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_DEFAULT);
-        auto vbDesc = CD3DX12_RESOURCE_DESC::Buffer(vertexBufferSize);
-        HRESULT hr =
-            device->CreateCommittedResource(&heapProps, D3D12_HEAP_FLAG_NONE, &vbDesc, D3D12_RESOURCE_STATE_COMMON,
-                                            nullptr, IID_PPV_ARGS(&meshData.VertexBuffer));
-        if (FAILED(hr) || !meshData.VertexBuffer)
+        StaticMeshBake::Mesh baked;
+        baked.MaterialIndex = static_cast<int>(mesh->mMaterialIndex);
+        baked.MeshName = mesh->mName.C_Str();
+        baked.MaterialName = materialName.C_Str();
+        baked.MaterialPartId = materialPartId;
+        baked.SemanticFlags = semantic.Flags;
+        baked.SemanticKey = std::move(semantic.Key);
+        baked.DefaultToonOutlineEnabled = materialPartId != 3.0f;
+        baked.Texture = ResolveStaticMeshTextureSource(scene, mesh, fileName, dirPath);
+        for (int mode = 0; mode < kToonOutlineModeCount; ++mode)
         {
-            Debug::Log("ERROR: Failed to create DEFAULT vertex buffer for static model\n");
-            releaseScene();
-            return false;
-        }
-        if (!UploadBufferData(device, meshData.VertexBuffer.Get(), vertices.data(), vertexBufferSize,
-                              D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER, "static fbx vertex"))
-        {
-            releaseScene();
-            return false;
-        }
-
-        meshData.VertexBufferView.BufferLocation = meshData.VertexBuffer->GetGPUVirtualAddress();
-        meshData.VertexBufferView.StrideInBytes = sizeof(StaticModelVertex);
-        meshData.VertexBufferView.SizeInBytes = vertexBufferSize;
-        meshData.VertexCount = (UINT)vertices.size();
-
-        const UINT indexBufferSize = sizeof(unsigned int) * (UINT)indices.size();
-        auto ibDesc = CD3DX12_RESOURCE_DESC::Buffer(indexBufferSize);
-        hr = device->CreateCommittedResource(&heapProps, D3D12_HEAP_FLAG_NONE, &ibDesc, D3D12_RESOURCE_STATE_COMMON,
-                                             nullptr, IID_PPV_ARGS(&meshData.IndexBuffer));
-        if (FAILED(hr) || !meshData.IndexBuffer)
-        {
-            Debug::Log("ERROR: Failed to create DEFAULT index buffer for static model\n");
-            releaseScene();
-            return false;
-        }
-        if (!UploadBufferData(device, meshData.IndexBuffer.Get(), indices.data(), indexBufferSize,
-                              D3D12_RESOURCE_STATE_INDEX_BUFFER, "static fbx index"))
-        {
-            releaseScene();
-            return false;
-        }
-
-        meshData.IndexBufferView.BufferLocation = meshData.IndexBuffer->GetGPUVirtualAddress();
-        meshData.IndexBufferView.Format = DXGI_FORMAT_R32_UINT;
-        meshData.IndexBufferView.SizeInBytes = indexBufferSize;
-        meshData.IndexCount = (UINT)indices.size();
-        meshData.TextureIndex = ResolveStaticMeshTextureIndex(scene, mesh, fileName, dirPath);
-
-        {
-            for (int mode = 0; mode < kToonOutlineModeCount; ++mode)
+            vector<StaticModelVertex> teoVertices;
+            vector<unsigned int> teoIndices;
+            BuildTeoMesh(vertices, indices, teoVertices, teoIndices, static_cast<ToonOutlineMeshMode>(mode));
+            if (teoVertices.empty() || teoIndices.empty())
             {
-                vector<StaticModelVertex> teoVertices;
-                vector<unsigned int> teoIndices;
-                BuildTeoMesh(vertices, indices, teoVertices, teoIndices, static_cast<ToonOutlineMeshMode>(mode));
-                if (teoVertices.empty() || teoIndices.empty())
-                {
-                    continue;
-                }
-                meshData.CpuTeoVerticesByMode[mode] = teoVertices;
-
-                const UINT teoVertexBufferSize = sizeof(StaticModelVertex) * (UINT)teoVertices.size();
-                if (!CreateDefaultBufferAndUpload(
-                        device, teoVertexBufferSize, teoVertices.data(),
-                        D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
-                        "ERROR: Failed to create DEFAULT TEO vertex buffer for static model\n", "static fbx teo vertex",
-                        meshData.TeoVertexBuffers[mode]))
-                {
-                    releaseScene();
-                    return false;
-                }
-                meshData.TeoVertexBufferViews[mode].BufferLocation =
-                    meshData.TeoVertexBuffers[mode]->GetGPUVirtualAddress();
-                meshData.TeoVertexBufferViews[mode].StrideInBytes = sizeof(StaticModelVertex);
-                meshData.TeoVertexBufferViews[mode].SizeInBytes = teoVertexBufferSize;
-                meshData.TeoVertexCounts[mode] = (UINT)teoVertices.size();
-
-                const UINT teoIndexBufferSize = sizeof(unsigned int) * (UINT)teoIndices.size();
-                if (!CreateDefaultBufferAndUpload(device, teoIndexBufferSize, teoIndices.data(),
-                                                  D3D12_RESOURCE_STATE_INDEX_BUFFER,
-                                                  "ERROR: Failed to create DEFAULT TEO index buffer for static model\n",
-                                                  "static fbx teo index", meshData.TeoIndexBuffers[mode]))
-                {
-                    releaseScene();
-                    return false;
-                }
-                meshData.TeoIndexBufferViews[mode].BufferLocation =
-                    meshData.TeoIndexBuffers[mode]->GetGPUVirtualAddress();
-                meshData.TeoIndexBufferViews[mode].Format = DXGI_FORMAT_R32_UINT;
-                meshData.TeoIndexBufferViews[mode].SizeInBytes = teoIndexBufferSize;
-                meshData.TeoIndexCounts[mode] = (UINT)teoIndices.size();
-
-                if (mode == static_cast<int>(ToonOutlineMeshMode::Balanced))
-                {
-                    meshData.TeoVertexBuffer = meshData.TeoVertexBuffers[mode];
-                    meshData.TeoIndexBuffer = meshData.TeoIndexBuffers[mode];
-                    meshData.TeoVertexBufferView = meshData.TeoVertexBufferViews[mode];
-                    meshData.TeoIndexBufferView = meshData.TeoIndexBufferViews[mode];
-                    meshData.TeoVertexCount = meshData.TeoVertexCounts[mode];
-                    meshData.TeoIndexCount = meshData.TeoIndexCounts[mode];
-                }
+                continue;
             }
+            baked.TeoVertices[mode] = std::move(teoVertices);
+            baked.TeoIndices[mode].assign(teoIndices.begin(), teoIndices.end());
         }
-
-        if (!BuildLodIndexBuffers(device, vertices, indices, meshData))
-        {
-            releaseScene();
-            return false;
-        }
-        meshData.VirtualGeometrySettings = m_VGSettings;
-        MeshletManager::BuildImportedMesh(meshData);
-        m_Meshes.push_back(move(meshData));
+        ComputeLodIndices(vertices, indices, baked.LodIndices);
+        baked.Vertices = std::move(vertices);
+        baked.Indices.assign(indices.begin(), indices.end());
+        model.Meshes.push_back(std::move(baked));
     }
 
-    if (m_Meshes.empty())
+    if (model.Meshes.empty())
     {
-        Debug::Log("ERROR: Static model has no drawable meshes: %s\n", fileName);
+        error = string("Static model has no drawable meshes: ") + fileName;
         releaseScene();
         return false;
     }
 
-    m_AabbCenter.x = (minPos.x + maxPos.x) * 0.5f;
-    m_AabbCenter.y = (minPos.y + maxPos.y) * 0.5f;
-    m_AabbCenter.z = (minPos.z + maxPos.z) * 0.5f;
-    m_AabbExtents.x = (maxPos.x - minPos.x) * 0.5f;
-    m_AabbExtents.y = (maxPos.y - minPos.y) * 0.5f;
-    m_AabbExtents.z = (maxPos.z - minPos.z) * 0.5f;
-
-    ModelMapImport::AddMeshes(m_ResourceMap, m_Meshes);
+    model.AabbCenter = {(minPos.x + maxPos.x) * 0.5f, (minPos.y + maxPos.y) * 0.5f, (minPos.z + maxPos.z) * 0.5f};
+    model.AabbExtents = {(maxPos.x - minPos.x) * 0.5f, (maxPos.y - minPos.y) * 0.5f, (maxPos.z - minPos.z) * 0.5f};
+    std::ostringstream map(std::ios::binary);
+    if (resourceMap.Write(map, 0))
+    {
+        model.ResourceMap = map.str();
+    }
     releaseScene();
+    StaticMeshBake::AddImportTime(chrono::duration<double, milli>(chrono::steady_clock::now() - begin).count());
     return true;
+}
+
+bool StaticModelResource::CreateFromBake(const char* fileName, ID3D12Device* device, StaticMeshBake::Model& model)
+{
+    if (!model.ResourceMap.empty())
+    {
+        std::istringstream input(model.ResourceMap, std::ios::binary);
+        if (!m_ResourceMap.Read(input))
+        {
+            Debug::Log("WARNING: Static model resource map could not be restored: %s\n", fileName);
+        }
+    }
+
+    // バッファはすべて共有ヒープから切り出し（COMMON）、中身はまとめて DirectStorage で転送する
+    struct PendingUpload
+    {
+        ID3D12Resource* Resource;
+        const void* Data;
+        UINT Bytes;
+        D3D12_RESOURCE_STATES State;
+        const char* Tag;
+    };
+    vector<PendingUpload> pending;
+    auto createBuffer = [&](const void* data, size_t bytes, D3D12_RESOURCE_STATES state, const char* tag,
+                            ComPtr<ID3D12Resource>& output) {
+        if (bytes == 0 || bytes > UINT_MAX || FAILED(GeometryMegaHeap::CreateBuffer(device, bytes, output)) || !output)
+        {
+            Debug::Log("ERROR: Failed to create static model buffer (%s)\n", tag);
+            return false;
+        }
+        pending.push_back({output.Get(), data, static_cast<UINT>(bytes), state, tag});
+        return true;
+    };
+
+    m_Meshes.reserve(model.Meshes.size());
+    for (StaticMeshBake::Mesh& baked : model.Meshes)
+    {
+        StaticMeshData meshData{};
+        meshData.MaterialIndex = baked.MaterialIndex;
+        meshData.MeshName = std::move(baked.MeshName);
+        meshData.MaterialName = std::move(baked.MaterialName);
+        meshData.MaterialPartId = baked.MaterialPartId;
+        meshData.AppliedMaterialPartId = meshData.MaterialPartId;
+        meshData.SemanticFlags = baked.SemanticFlags;
+        meshData.SemanticKey = std::move(baked.SemanticKey);
+        meshData.DefaultToonOutlineEnabled = baked.DefaultToonOutlineEnabled;
+        // CPU 側の配列はこの後 m_Meshes へ移すが、vector の移動では中身のアドレスは変わらない（転送元に使える）
+        meshData.CpuVertices = std::move(baked.Vertices);
+        meshData.CpuIndices = std::move(baked.Indices);
+
+        const UINT vertexBytes = static_cast<UINT>(meshData.CpuVertices.size() * sizeof(StaticModelVertex));
+        if (!createBuffer(meshData.CpuVertices.data(), vertexBytes, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
+                          "static fbx vertex", meshData.VertexBuffer))
+        {
+            return false;
+        }
+        meshData.VertexBufferView = {meshData.VertexBuffer->GetGPUVirtualAddress(), vertexBytes,
+                                     sizeof(StaticModelVertex)};
+        meshData.VertexCount = static_cast<UINT>(meshData.CpuVertices.size());
+
+        const UINT indexBytes = static_cast<UINT>(meshData.CpuIndices.size() * sizeof(uint32_t));
+        if (!createBuffer(meshData.CpuIndices.data(), indexBytes, D3D12_RESOURCE_STATE_INDEX_BUFFER, "static fbx index",
+                          meshData.IndexBuffer))
+        {
+            return false;
+        }
+        meshData.IndexBufferView = {meshData.IndexBuffer->GetGPUVirtualAddress(), indexBytes, DXGI_FORMAT_R32_UINT};
+        meshData.IndexCount = static_cast<UINT>(meshData.CpuIndices.size());
+        meshData.TextureIndex = LoadStaticMeshTexture(baked.Texture);
+
+        for (int mode = 0; mode < kToonOutlineModeCount; ++mode)
+        {
+            auto& teoIndices = baked.TeoIndices[mode]; // 転送が終わるまで model が持つ
+            if (baked.TeoVertices[mode].empty() || teoIndices.empty())
+            {
+                continue;
+            }
+            meshData.CpuTeoVerticesByMode[mode] = std::move(baked.TeoVertices[mode]);
+            const auto& teoVertices = meshData.CpuTeoVerticesByMode[mode];
+            const UINT teoVertexBytes = static_cast<UINT>(teoVertices.size() * sizeof(StaticModelVertex));
+            const UINT teoIndexBytes = static_cast<UINT>(teoIndices.size() * sizeof(uint32_t));
+            if (!createBuffer(teoVertices.data(), teoVertexBytes, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
+                              "static fbx teo vertex", meshData.TeoVertexBuffers[mode]) ||
+                !createBuffer(teoIndices.data(), teoIndexBytes, D3D12_RESOURCE_STATE_INDEX_BUFFER,
+                              "static fbx teo index", meshData.TeoIndexBuffers[mode]))
+            {
+                return false;
+            }
+            meshData.TeoVertexBufferViews[mode] = {meshData.TeoVertexBuffers[mode]->GetGPUVirtualAddress(),
+                                                   teoVertexBytes, sizeof(StaticModelVertex)};
+            meshData.TeoVertexCounts[mode] = static_cast<UINT>(teoVertices.size());
+            meshData.TeoIndexBufferViews[mode] = {meshData.TeoIndexBuffers[mode]->GetGPUVirtualAddress(), teoIndexBytes,
+                                                  DXGI_FORMAT_R32_UINT};
+            meshData.TeoIndexCounts[mode] = static_cast<UINT>(teoIndices.size());
+            if (mode == static_cast<int>(ToonOutlineMeshMode::Balanced))
+            {
+                meshData.TeoVertexBuffer = meshData.TeoVertexBuffers[mode];
+                meshData.TeoIndexBuffer = meshData.TeoIndexBuffers[mode];
+                meshData.TeoVertexBufferView = meshData.TeoVertexBufferViews[mode];
+                meshData.TeoIndexBufferView = meshData.TeoIndexBufferViews[mode];
+                meshData.TeoVertexCount = meshData.TeoVertexCounts[mode];
+                meshData.TeoIndexCount = meshData.TeoIndexCounts[mode];
+            }
+        }
+
+        for (UINT lod = 0; lod < StaticMeshData::LodCount - 1; ++lod)
+        {
+            meshData.CpuLodIndices[lod] = std::move(baked.LodIndices[lod]);
+            const auto& lodIndices = meshData.CpuLodIndices[lod];
+            if (lodIndices.empty())
+            {
+                continue;
+            }
+            const UINT lodBytes = static_cast<UINT>(lodIndices.size() * sizeof(uint32_t));
+            if (!createBuffer(lodIndices.data(), lodBytes, D3D12_RESOURCE_STATE_INDEX_BUFFER, "static LOD index upload",
+                              meshData.LodIndexBuffers[lod]))
+            {
+                return false;
+            }
+            meshData.LodIndexBufferViews[lod] = {meshData.LodIndexBuffers[lod]->GetGPUVirtualAddress(), lodBytes,
+                                                 DXGI_FORMAT_R32_UINT};
+            meshData.LodIndexCounts[lod] = static_cast<UINT>(lodIndices.size());
+        }
+        m_Meshes.push_back(std::move(meshData));
+    }
+
+    // 転送：DirectStorage（メモリ → GPU を 1 回の Submit）。使えなければ従来のアップロード（バッチのコマンドリスト）
+    vector<DirectStorageLoader::BufferUpload> uploads;
+    uploads.reserve(pending.size());
+    for (const auto& item : pending)
+    {
+        uploads.push_back({item.Resource, 0, item.Data, item.Bytes});
+    }
+    bool uploaded = false;
+    if (DirectStorageLoader::UploadBuffers(device, uploads))
+    {
+        vector<D3D12_RESOURCE_BARRIER> barriers;
+        barriers.reserve(pending.size());
+        for (const auto& item : pending)
+        {
+            barriers.push_back(
+                CD3DX12_RESOURCE_BARRIER::Transition(item.Resource, D3D12_RESOURCE_STATE_COMMON, item.State));
+        }
+        uploaded = TransitionBuffersFromCommon(device, barriers);
+    }
+    if (!uploaded)
+    {
+        for (const auto& item : pending)
+        {
+            if (!UploadBufferData(device, item.Resource, item.Data, item.Bytes, item.State, item.Tag))
+            {
+                return false;
+            }
+        }
+    }
+
+    for (StaticMeshData& meshData : m_Meshes)
+    {
+        if (meshData.CpuIndices.size() >= 6 && !meshData.CpuVertices.empty())
+        {
+            BuildRayData(device, meshData.CpuVertices, meshData.CpuIndices, meshData);
+        }
+        meshData.VirtualGeometrySettings = m_VGSettings;
+        MeshletManager::BuildImportedMesh(meshData);
+    }
+
+    m_AabbCenter = model.AabbCenter;
+    m_AabbExtents = model.AabbExtents;
+    ModelMapImport::AddMeshes(m_ResourceMap, m_Meshes);
+    return true;
+}
+
+namespace
+{
+    // 事前ベイク（裏で一括）に CPU だけの読み込みを登録する
+    const bool g_StaticBakeImporterRegistered = []() {
+        StaticMeshBake::SetCpuImporter(&StaticModelResource::ImportCpu);
+        return true;
+    }();
 }
 
 bool StaticModelResource::ApplyMeshShadingOverridePartIds(ID3D12Device* device, const vector<int>& overridePartIds)

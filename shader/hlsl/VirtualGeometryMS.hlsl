@@ -331,6 +331,41 @@ struct NativeMeshPayload
     uint Subdivision; // 0 = テッセレーションなし、1〜7 = クラスター内の最大の辺レベル
 };
 
+#ifdef VIRTUAL_GEOMETRY_MESH_NODE
+// Work Graph の mesh node（VirtualGeometryMeshNodes.hlsl）へ渡すレコード。
+// 振り分けノードがクラスターごとに 1 件書き、メッシュグループ数を SV_DispatchGrid で指定する。
+struct VGRasterRecord
+{
+    uint DispatchGrid : SV_DispatchGrid;
+    uint VisibleIndex;
+    uint Subdivision;
+};
+#endif
+
+// クラスターの三角形のうち、このレーンが受け持つものの最大分割レベル（laneCount 本のレーンで分担）。
+// 増幅シェーダーと mesh node の振り分けノードで共通。テッセレーションしないクラスターは 0
+uint NativeLaneSubdivision(VisibleVirtualCluster item, VirtualGeometryGPUCluster cluster, uint lane, uint laneCount)
+{
+    uint level = 0;
+    const float4 displacement = LoadSceneDisplacement(Materials, item.MaterialIndex);
+    if (AlwaysSubdivideDisplacement != 0 && DisplacementActive(displacement))
+    {
+        const GPUInstanceData instance = Instances[item.InstanceIndex];
+        const VirtualGeometryGPUAsset asset = Assets[item.Flags];
+        const float2 size = DisplacementTextureSize(displacement);
+        for (uint face = lane; face < cluster.TriangleCount; face += laneCount)
+        {
+            const uint3 indices = TriangleIndices(asset, cluster, face);
+            const NativeVertex a = ReadNativeVertex(asset, cluster, indices.x);
+            const NativeVertex b = ReadNativeVertex(asset, cluster, indices.y);
+            const NativeVertex c = ReadNativeVertex(asset, cluster, indices.z);
+            const uint3 levels = NativeTriangleLevels(a, b, c, instance, size);
+            level = max(level, max(levels.x, max(levels.y, levels.z)));
+        }
+    }
+    return level;
+}
+
 #ifdef VIRTUAL_GEOMETRY_AMPLIFICATION
 groupshared NativeMeshPayload NativePayload;
 groupshared uint NativeClusterLevel;
@@ -356,22 +391,9 @@ groupshared uint NativeClusterLevel;
         const VisibleVirtualCluster item = Visible[offset + localIndex];
         const VirtualGeometryGPUCluster cluster = Clusters[item.ClusterIndex];
         triangleCount = cluster.TriangleCount;
-        const float4 displacement = LoadSceneDisplacement(Materials, item.MaterialIndex);
-        if (AlwaysSubdivideDisplacement != 0 && DisplacementActive(displacement))
+        const uint level = NativeLaneSubdivision(item, cluster, lane, 32);
+        if (level != 0)
         {
-            const GPUInstanceData instance = Instances[item.InstanceIndex];
-            const VirtualGeometryGPUAsset asset = Assets[item.Flags];
-            const float2 size = DisplacementTextureSize(displacement);
-            uint level = 0;
-            for (uint face = lane; face < cluster.TriangleCount; face += 32)
-            {
-                const uint3 indices = TriangleIndices(asset, cluster, face);
-                const NativeVertex a = ReadNativeVertex(asset, cluster, indices.x);
-                const NativeVertex b = ReadNativeVertex(asset, cluster, indices.y);
-                const NativeVertex c = ReadNativeVertex(asset, cluster, indices.z);
-                const uint3 levels = NativeTriangleLevels(a, b, c, instance, size);
-                level = max(level, max(levels.x, max(levels.y, levels.z)));
-            }
             InterlockedMax(NativeClusterLevel, level);
         }
     }
@@ -498,12 +520,30 @@ NativeVertex InterpolateNativeVertex(NativeVertex a, NativeVertex b, NativeVerte
     return result;
 }
 
+#ifdef VIRTUAL_GEOMETRY_MESH_NODE
+// mesh node 版：増幅シェーダーのペイロードの代わりに、振り分けノードのレコードを受け取る（本体は共通）。
+// 1 クラスター最大 124 三角形 × 256 パッチ = 31744 グループ
+[Shader("node")]
+[NodeLaunch("mesh")]
+[NodeMaxDispatchGrid(32768, 1, 1)]
+[NumThreads(64, 1, 1)]
+[OutputTopology("triangle")]
+[NodeId("VGRaster", 0)]
+void VGRasterNode(DispatchNodeInputRecord<VGRasterRecord> nodeInput, uint3 group : SV_GroupID,
+                  uint lane : SV_GroupIndex, out vertices MeshVertex outputVertices[64],
+                  out indices uint3 outputTriangles[124], out primitives PrimitiveOutput primitiveOutput[124])
+{
+    NativeMeshPayload payload;
+    payload.VisibleIndex = nodeInput.Get().VisibleIndex;
+    payload.Subdivision = nodeInput.Get().Subdivision;
+#else
 [outputtopology("triangle")][numthreads(64, 1, 1)] void main(in payload NativeMeshPayload payload,
                                                              uint3 group : SV_GroupID, uint lane : SV_GroupIndex,
                                                              out vertices MeshVertex outputVertices[64],
                                                              out indices uint3 outputTriangles[124],
                                                              out primitives PrimitiveOutput primitiveOutput[124])
 {
+#endif
     const VisibleVirtualCluster item = Visible[payload.VisibleIndex];
     const VirtualGeometryGPUCluster cluster = Clusters[item.ClusterIndex];
     const GPUInstanceData instance = Instances[item.InstanceIndex];

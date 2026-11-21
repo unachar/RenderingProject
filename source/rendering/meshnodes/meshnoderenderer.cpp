@@ -1,6 +1,7 @@
 #include "pch.h"
 #include "meshnoderenderer.h"
 #include "dxccompiler.h"
+#include "meshnodecompiler.h"
 #include "editordescriptors.h"
 #include "graphicsdevice.h"
 #include "graphicslog.h"
@@ -62,129 +63,24 @@ namespace
         return false;
     }
 
-    // mesh node（[NodeLaunch("mesh")]）はプロジェクト標準の DXC 1.9 では未対応のため、
-    // Microsoft 公式の mesh nodes プレビュー版 DXC（v1.8.2405-mesh-nodes-preview）を別モジュールとして読み込む。
-    // プロジェクト標準の dxcompiler.dll（他のシェーダー用）には影響しない。
-    constexpr wchar_t kPreviewDxcPath[] = L"packages/MeshNodesPreview/DXC/bin/x64/dxcompiler.dll";
-
-    struct PreviewCompiler
-    {
-        HMODULE Module = nullptr;
-        ComPtr<IDxcUtils> Utils;
-        ComPtr<IDxcCompiler3> Compiler;
-        ComPtr<IDxcIncludeHandler> IncludeHandler;
-    };
-
-    PreviewCompiler g_PreviewCompiler;
-    bool g_PreviewCompilerTried = false;
-
-    PreviewCompiler* GetPreviewCompiler()
-    {
-        if (g_PreviewCompiler.Compiler)
-        {
-            return &g_PreviewCompiler;
-        }
-        if (g_PreviewCompilerTried)
-        {
-            return nullptr;
-        }
-        g_PreviewCompilerTried = true;
-        g_PreviewCompiler.Module = LoadLibraryExW(kPreviewDxcPath, nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
-        if (!g_PreviewCompiler.Module)
-        {
-            Fail("mesh nodes 用の DXC プレビューを読み込めません: packages/MeshNodesPreview/DXC/bin/x64/dxcompiler.dll");
-            return nullptr;
-        }
-        const auto createInstance =
-            reinterpret_cast<DxcCreateInstanceProc>(GetProcAddress(g_PreviewCompiler.Module, "DxcCreateInstance"));
-        if (!createInstance || FAILED(createInstance(CLSID_DxcUtils, IID_PPV_ARGS(&g_PreviewCompiler.Utils))) ||
-            FAILED(createInstance(CLSID_DxcCompiler, IID_PPV_ARGS(&g_PreviewCompiler.Compiler))) ||
-            FAILED(g_PreviewCompiler.Utils->CreateDefaultIncludeHandler(&g_PreviewCompiler.IncludeHandler)))
-        {
-            g_PreviewCompiler.IncludeHandler.Reset();
-            g_PreviewCompiler.Compiler.Reset();
-            g_PreviewCompiler.Utils.Reset();
-            Fail("DXC プレビューの初期化に失敗しました");
-            return nullptr;
-        }
-        return &g_PreviewCompiler;
-    }
-
-    // ノードは lib_6_9、ピクセルシェーダーは別途 ps_6_0 でコンパイルする。
+    // ノードは lib_6_9、ピクセルシェーダーは別途 ps_6_0 でコンパイルする（プレビュー版 DXC は MeshNodeCompiler が管理）。
     // dxccompiler.h の互換関数は Bindless 有効時にターゲットを *_6_6 へ書き換えるため使わない。
     bool Compile(const wchar_t* target, const wchar_t* entry, bool library, ComPtr<IDxcBlob>& object,
                  const wchar_t* extraDefine)
     {
-        PreviewCompiler* preview = GetPreviewCompiler();
-        if (!preview)
-        {
-            return false;
-        }
-        PreviewCompiler& state = *preview;
-        ComPtr<IDxcBlobEncoding> source;
-        if (FAILED(state.Utils->LoadFile(kShaderPath, nullptr, &source)) || !source)
-        {
-            return Fail("シェーダーを読み込めません: shader/hlsl/MeshNodeDemo.hlsl");
-        }
-        DxcBuffer buffer{};
-        buffer.Ptr = source->GetBufferPointer();
-        buffer.Size = source->GetBufferSize();
-        buffer.Encoding = DXC_CP_UTF8;
-        BOOL encodingKnown = FALSE;
-        UINT32 codePage = DXC_CP_UTF8;
-        if (SUCCEEDED(source->GetEncoding(&encodingKnown, &codePage)) && encodingKnown)
-        {
-            buffer.Encoding = codePage;
-        }
-
-        // dxil.dll（プロジェクト標準の 1.9 世代）を読み込ませないため、内蔵バリデーターを明示する。
-        // 署名なしの DXIL は開発者モード + 実験的シェーダーモデルでのみ実行できる。
-        std::vector<std::wstring> storage = {kShaderPath, L"-T", target, L"-HV", L"2021", L"-Zpc", L"-O3",
-                                             L"-select-validator", L"internal", L"-I", L"shader/hlsl"};
+        std::vector<MeshNodeCompiler::Define> defines;
         if (library)
         {
-            storage.push_back(L"-D");
-            storage.push_back(L"MESHNODE_LIB=1");
+            defines.push_back({L"MESHNODE_LIB", L"1"});
             if (extraDefine)
             {
-                storage.push_back(L"-D");
-                storage.push_back(extraDefine);
+                defines.push_back({extraDefine, L""});
             }
         }
-        else
+        std::string error;
+        if (!MeshNodeCompiler::Compile(kShaderPath, target, entry, library, defines, object, error))
         {
-            storage.push_back(L"-E");
-            storage.push_back(entry);
-        }
-        std::vector<LPCWSTR> arguments;
-        for (const std::wstring& argument : storage)
-        {
-            arguments.push_back(argument.c_str());
-        }
-
-        ComPtr<IDxcResult> result;
-        const HRESULT compileCall =
-            state.Compiler->Compile(&buffer, arguments.data(), static_cast<UINT32>(arguments.size()),
-                                    state.IncludeHandler.Get(), IID_PPV_ARGS(&result));
-        if (FAILED(compileCall) || !result)
-        {
-            return Fail("IDxcCompiler3::Compile の呼び出しに失敗しました");
-        }
-        ComPtr<IDxcBlobUtf8> errors;
-        if (SUCCEEDED(result->GetOutput(DXC_OUT_ERRORS, IID_PPV_ARGS(&errors), nullptr)) && errors &&
-            errors->GetStringLength() > 0)
-        {
-            WriteGraphicsLog("Mesh nodes: DXC (%ls)\n%s\n", target, errors->GetStringPointer());
-        }
-        HRESULT status = E_FAIL;
-        if (FAILED(result->GetStatus(&status)) || FAILED(status))
-        {
-            return Fail(std::string("シェーダーのコンパイルに失敗しました（詳細は init_log.txt の DXC 出力）。ターゲット: ") +
-                        (library ? "lib_6_9" : "ps_6_0"));
-        }
-        if (FAILED(result->GetOutput(DXC_OUT_OBJECT, IID_PPV_ARGS(&object), nullptr)) || !object)
-        {
-            return Fail("DXIL が生成されませんでした");
+            return Fail(error);
         }
         return true;
     }
@@ -478,10 +374,7 @@ void MeshNodeRenderer::SetEnabled(bool enabled)
     {
         // 失敗後に切り替え直したときは再試行する。
         g_InitAttempted = false;
-        if (!g_PreviewCompiler.Compiler)
-        {
-            g_PreviewCompilerTried = false;
-        }
+        MeshNodeCompiler::Reset();
     }
 }
 
@@ -614,13 +507,5 @@ void MeshNodeRenderer::Shutdown()
     g_RootSignature.Reset();
     g_SeedEntrypointIndex = UINT_MAX;
     g_TargetReadable = true;
-    g_PreviewCompiler.IncludeHandler.Reset();
-    g_PreviewCompiler.Compiler.Reset();
-    g_PreviewCompiler.Utils.Reset();
-    if (g_PreviewCompiler.Module)
-    {
-        FreeLibrary(g_PreviewCompiler.Module);
-        g_PreviewCompiler.Module = nullptr;
-    }
-    g_PreviewCompilerTried = false;
+    // プレビュー版 DXC の解放は GraphicsDevice の終了処理（MeshNodeCompiler::Shutdown）で行う
 }

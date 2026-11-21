@@ -209,6 +209,13 @@ void ImGuiManager::PrepareForExit()
     MaterialGraphEditor::FlushRecoveryForExit();
     EditorWorkspaceManager::Get().Shutdown(); // 最後のタブ / ドックの状態を保存する（資源の解放は軽い）
     PollPendingSceneSave(true);               // バックグラウンドで書いているシーンは最後まで書く
+    {
+        string referenceError;
+        if (!MaterialManager::FlushSceneReferenceWrites(referenceError))
+        {
+            AddLog("Scene save failed: %s", referenceError.c_str());
+        }
+    }
 }
 
 void ImGuiManager::Update()
@@ -225,6 +232,7 @@ void ImGuiManager::Update()
         m_ShowVisibilityWindow = true;
         m_ShowMeshShaderWindow = true;
         m_ShowMeshNodesWindow = true;
+        m_ShowAssetStreamingWindow = true;
         m_ShowVirtualGeometryWindow = true;
         m_ShowCloudWindow = true;
         m_ShowTextureListWindow = true;

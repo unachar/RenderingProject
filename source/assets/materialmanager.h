@@ -84,7 +84,11 @@ class MaterialManager
     static bool IsRenderable(EntityID entity);
     static bool Assign(EntityID entity, size_t slot, AssetHandle handle);
     static void NotifyAssignmentsChanged();
+    // ECS の読み取りと文字列化はこのスレッドで行い、ファイルへの書き込み（WRITE_THROUGH を含む）は裏で行う。
+    // 書き込みの失敗は次の保存・読み込み・FlushSceneReferenceWrites の error で返る
     static bool SaveSceneReferences(const filesystem::path& path, string& error);
+    // 裏の書き込みが終わるまで待つ（終了時・読み込み前）。前回の書き込みが失敗していれば false
+    static bool FlushSceneReferenceWrites(string& error);
     static bool LoadSceneReferences(const filesystem::path& path, string& error);
     // ---- マテリアルグラフの描画時評価（GPU）
     // グラフをプログラムにしてエンジンのシェーダーへ渡す（nullptr / 設定オフ / 未対応ノードで無効 = ベイクの値）
