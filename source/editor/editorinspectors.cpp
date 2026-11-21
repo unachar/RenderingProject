@@ -2607,12 +2607,6 @@ void ImGuiManager::DrawLightInspector(EntityID entity)
         changed |= EditorProps::DragFloat("ボリューム密度", &light.VolumeDensity, 0.01f, 0.0f, 3.0f);
     }
 
-    if (ImGui::Button("メインライトに設定"))
-    {
-        changed = true;
-        light.IsActive = true;
-    }
-
     if (changed)
     {
         BeginUndoCapture(entity, before);
@@ -2743,9 +2737,7 @@ void ImGuiManager::DrawComponentInspector(EntityID entity)
         }
         if (ComponentManager::HasComponent<StaticModelComponent>(entity))
         {
-            auto& staticModel = ComponentManager::GetComponentUnchecked<StaticModelComponent>(entity);
             ImGui::Text("静的モデル: あり");
-            EditorProps::Checkbox("座標変換", &staticModel.IsConvert);
         }
         else
         {
@@ -2753,9 +2745,7 @@ void ImGuiManager::DrawComponentInspector(EntityID entity)
         }
         if (ComponentManager::HasComponent<AnimationModelComponent>(entity))
         {
-            auto& animModel = ComponentManager::GetComponentUnchecked<AnimationModelComponent>(entity);
             ImGui::Text("アニメーションモデル: あり");
-            EditorProps::Checkbox("座標変換", &animModel.IsConvert);
             if (ImGui::Button("アニメーションをプレビュー・設定"))
             {
                 AnimationPreviewWindow::OpenForSelection();
