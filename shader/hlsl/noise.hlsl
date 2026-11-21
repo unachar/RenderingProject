@@ -1,6 +1,12 @@
 #ifndef RENDER_NOISE_HLSL
 #define RENDER_NOISE_HLSL
 
+// オクターブ / ドメインワープのループの属性。マテリアルの専用シェーダー（値も定数の版）は空にして、
+// 回数が定数になったループをコンパイラーが展開できるようにする（周波数・振幅・シードが定数に畳まれる）
+#ifndef MG_NOISE_OCTAVE_LOOP
+#define MG_NOISE_OCTAVE_LOOP [loop]
+#endif
+
 // Include-only noise library. No shader entry point or resource bindings.
 // File-global, compile-time constants shared by all noise hash implementations.
 // Preserve these exact values: changing them changes generated noise patterns.
@@ -624,7 +630,12 @@ namespace TextureNoise
         return BasisNoiseConfigured(basis, p.x, p.y, p.z, seed, period, 0, 4, 2, 0);
     }
 
-    float FractalSum(float3 p, uint basis, uint fractal, uint seed, bool tileable, NoiseSettings settings)
+    // footprint：1 画素あたりの p の変化量（0 = 帯域制限なし。従来どおり）。
+    // FBm だけ、1 画素に 1 周期以上入るオクターブは平均（0）に置き換えて評価を省く（0.5〜1 周期でフェード）。
+    // 勾配ノイズの平均は 0 なので、画素内で平均した値と同じになり、ちらつき（エイリアス）も減る。
+    // 正規化（norm）には全オクターブの振幅を足すので、明るさは変わらない
+    float FractalSum(float3 p, uint basis, uint fractal, uint seed, bool tileable, NoiseSettings settings,
+                     float footprint = 0.0f)
     {
         float frequency = max(settings.Frequency, 0.001);
         // CPU round uses half-away-from-zero; tile frequencies are positive.
@@ -635,11 +646,23 @@ namespace TextureNoise
         float weight = 1;
         // Keep the full basis evaluator at one call site, including unfractalized noise.
         int octaveCount = fractal == FractalNone ? 1 : clamp(settings.Octaves, 1, 12);
-        [loop]
+        MG_NOISE_OCTAVE_LOOP
         for (int octave = 0; octave < octaveCount; ++octave)
         {
             int period = tileable ? max(1, (int) floor(frequency + 0.5)) : 0;
             float scale = tileable ? (float) period : frequency;
+            float bandFade = 1.0f;
+            if (footprint > 0.0f && fractal == FractalFBm)
+            {
+                bandFade = saturate(2.0f - 2.0f * scale * footprint);
+                if (bandFade <= 0.0f)
+                {
+                    norm += amplitude;
+                    amplitude *= settings.Gain;
+                    frequency *= lacunarity;
+                    continue;
+                }
+            }
             float n =
                 BasisNoiseConfigured(basis, p.x * scale, p.y * scale, p.z * scale, Hash(seed + octave * int(NoiseHashConstants::SpectralWaveStride)), period,
                                      settings.Direction, settings.Anisotropy, settings.KernelFrequency, settings.Phase);
@@ -673,7 +696,7 @@ namespace TextureNoise
                         break;
                     }
                 default:
-                    sum += n * amplitude;
+                    sum += n * amplitude * bandFade;
                     break;
             }
             norm += amplitude;
@@ -702,7 +725,7 @@ namespace TextureNoise
         }
     }
 
-    float Noise(float3 p, uint basis, uint fractal, uint seed, NoiseSettings settings)
+    float Noise(float3 p, uint basis, uint fractal, uint seed, NoiseSettings settings, float footprint = 0.0f)
     {
         bool tileable = settings.Tileable != 0;
         bool domainWarp = fractal == FractalDomainWarp;
@@ -710,7 +733,7 @@ namespace TextureNoise
         float2 warp = 0;
         float result = 0;
         // Share the basis evaluator across the two warp samples and the final sample.
-        [loop]
+        MG_NOISE_OCTAVE_LOOP
         for (int sampleIndex = 0; sampleIndex < sampleCount; ++sampleIndex)
         {
             float3 position = p;
@@ -734,7 +757,7 @@ namespace TextureNoise
                     position += float3(warp.x, warp.y, (warp.x - warp.y) * 0.5) * scale;
                 }
             }
-            result = FractalSum(position, basis, sampleFractal, sampleSeed, tileable, settings);
+            result = FractalSum(position, basis, sampleFractal, sampleSeed, tileable, settings, footprint);
             if (sampleIndex == 0)
             {
                 warp.x = result * 2 - 1;

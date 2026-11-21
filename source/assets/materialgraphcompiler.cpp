@@ -1,4 +1,4 @@
-﻿#include "pch.h"
+#include "pch.h"
 #include "materialgraphcompiler.h"
 #include "materialgraphmath.h"
 #include <algorithm>
@@ -2120,6 +2120,7 @@ namespace MaterialGraphVm
             int Dst = -1;
             std::vector<int> Args;
             std::vector<float> Imm;
+            int Dims = 4; // 結果の成分数（スカラーはレジスタの全成分に同じ値が入る）
         };
 
         int Dims(Type type)
@@ -2327,6 +2328,7 @@ namespace MaterialGraphVm
                     const int length = 1 + argTexels + immTexels;
                     texels.push_back({static_cast<float>(instruction.Code), static_cast<float>(instruction.Dst),
                                       static_cast<float>(length), static_cast<float>(argTexels)});
+                    program.InstructionDims.push_back(static_cast<uint8_t>(instruction.Dims));
                     for (int t = 0; t < argTexels; ++t)
                     {
                         Float4 value = {-1, -1, -1, -1};
@@ -2389,6 +2391,7 @@ namespace MaterialGraphVm
                 instruction.Dst = m_NextReg++;
                 instruction.Args = std::move(args);
                 instruction.Imm = std::move(imm);
+                instruction.Dims = (std::clamp)(Dims(type), 1, 4);
                 m_Code.push_back(std::move(instruction));
                 return {m_Code.back().Dst, type == Type::Numeric ? Type::Scalar : type};
             }

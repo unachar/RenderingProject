@@ -1104,6 +1104,8 @@ namespace MaterialGraphGpu
 
     void CancelAll()
     {
+        // 終了処理の最初：専用シェーダーのワーカーも止める（コンパイル中でも待たない）
+        MaterialGraphSpecialization::Shutdown();
         g_Cancelled.store(true, std::memory_order_release);
         std::lock_guard lock(g_Mutex);
         for (auto& job : g_State.Pending)
@@ -1131,3 +1133,2071 @@ namespace MaterialGraphGpu
     }
 } // namespace MaterialGraphGpu
 
+
+// =====================================================================================================
+// MaterialGraphSpecialization（マテリアルごとの専用シェーダー / PSO）
+// =====================================================================================================
+#include "raytracing.h"
+#include "materialmanager.h"
+#include "psomanager.h"
+#include "graphicslog.h"
+#include "backgroundtasks.h"
+#include "shaderpaths.h"
+#include "gpuscene/gpuscene.h"
+#include <cmath>
+#include <condition_variable>
+#include <functional>
+#include <unordered_set>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <fstream>
+#include <thread>
+#include <unordered_map>
+
+namespace MaterialGraphSpecialization
+{
+    namespace
+    {
+        using Float4 = std::array<float, 4>;
+        using Microsoft::WRL::ComPtr;
+
+        constexpr uint32_t kFormatVersion = 2;            // 生成コードの形式を変えたら上げる
+        constexpr uint32_t kRegisters = MaterialGraphVm::kMaxRegisters; // MG_VM_REGS
+        constexpr uint32_t kMaxSteps = 512;               // MG_VM_MAX_STEPS
+        constexpr uint32_t kMaxTexels = MaterialGraphVm::kMaxTexels;
+        constexpr int kOpConst = 1;                       // MG_OP_CONST
+        constexpr int kLastOp = 61;                       // MG_OP_FLOW_MAP（MaterialGraphVM.hlsli の最後の命令）
+        constexpr uint64_t kIdleFrames = 3600;            // 使われなくなったプログラムの PSO を捨てるまで
+        constexpr uint64_t kRetireFrames = 8;             // GPU が使い終わるまで PSO を保持するフレーム数
+        constexpr size_t kMaxPrograms = 96;
+
+        // ピクセルシェーダーの種類（経路ごと）
+        enum ShaderKind : uint32_t
+        {
+            ShaderDeferred = 0,  // CPU 経路：DeferredPS
+            ShaderGpuDriven = 1, // GPU 駆動 / メッシュレット：GPUDrivenOpaquePS（= MeshletOpaquePS）
+            ShaderNanite = 2,    // ネイティブ階層：VirtualGeometryOpaquePS
+            ShaderKindCount = 3,
+        };
+
+        uint32_t ShaderFor(Pipeline pipeline)
+        {
+            return pipeline == Pipeline::Nanite ? ShaderNanite : ShaderGpuDriven;
+        }
+
+        enum State : int
+        {
+            Idle = 0,
+            Queued = 1,
+            Ready = 2,
+            Failed = 3,
+            Compiling = 4, // ワーカーがコンパイル中（同じシェーダーを別のワーカーが待つ）
+        };
+
+        struct ShaderRecord
+        {
+            int Status = Idle;
+            ComPtr<ID3DBlob> Blob;
+            std::string VirtualPath;
+        };
+
+        struct PipelineRecord
+        {
+            int Status = Idle;
+            uint64_t Generation = 0;
+            ComPtr<ID3D12PipelineState> Pso;
+        };
+
+        struct ProgramRecord
+        {
+            std::string Source;          // EvaluateMaterialGraphVmSpecialized を定義する HLSL（コンパイル時に生成）
+            std::vector<Float4> Texels;  // 登録時のプログラム（照合用テクセルを足す前）
+            std::vector<uint8_t> Dims;   // 命令ごとの結果の成分数（空 = 不明）
+            bool Baked = false;          // パラメーターの値も定数にした版（2 段目）
+            uint32_t Features = 0xffffffffu; // 使う機能（MG_SPEC_FEATURES。全ビット 1 = 機能では専用化しない）
+            uint64_t LastUsed = 0;
+            std::array<ShaderRecord, ShaderKindCount> Shaders;
+            std::array<PipelineRecord, static_cast<size_t>(Pipeline::Count)> Pipelines;
+        };
+
+        struct Job
+        {
+            uint64_t Key = 0;          // 0 = 汎用パスの PSO
+            int Target = 0;            // 0 = Deferred のピクセルシェーダーだけ、1 = 経路の PSO
+            Pipeline Path = Pipeline::GpuDriven;
+            uint64_t Generation = 0;
+        };
+
+        struct Shared
+        {
+            std::mutex Mutex;
+            std::condition_variable Wake;
+            std::deque<Job> Queue;
+            std::condition_variable Done; // コンパイル中のシェーダーを待つワーカー用
+            bool Stop = false;
+            uint32_t Workers = 0;
+            std::unordered_map<uint64_t, ProgramRecord> Programs;
+            std::array<PipelineFactory, static_cast<size_t>(Pipeline::Count)> Factories;
+            std::array<uint64_t, static_cast<size_t>(Pipeline::Count)> Generations{};
+            std::array<ShaderRecord, 2> Filters;   // [0] GPU 駆動の頂点シェーダー、[1] メッシュレットのメッシュシェーダー
+            std::array<PipelineRecord, 2> Generic; // 同上の汎用 PSO
+            std::vector<std::pair<uint64_t, ComPtr<ID3D12PipelineState>>> Retired;
+            bool Raytracing = false;
+            uint64_t Frame = 1;
+            Statistics Stats;
+        };
+
+        std::shared_ptr<Shared>& SharedState()
+        {
+            static std::shared_ptr<Shared> state = std::make_shared<Shared>();
+            return state;
+        }
+
+        Settings& SettingsData()
+        {
+            static Settings settings;
+            return settings;
+        }
+
+        // ---------------------------------------------------------------- パス
+        std::string Slashes(std::filesystem::path path)
+        {
+            std::error_code error;
+            auto absolute = std::filesystem::absolute(path, error);
+            return (error ? path : absolute).lexically_normal().generic_string();
+        }
+
+        std::filesystem::path OutputDirectory()
+        {
+            return CachePaths::Directory("MaterialGraphs/Specialized");
+        }
+
+        const char* ShaderSource(uint32_t kind)
+        {
+            switch (kind)
+            {
+                case ShaderDeferred:
+                    return "shader/hlsl/DeferredPS.hlsl";
+                case ShaderNanite:
+                    return "shader/hlsl/VirtualGeometryOpaquePS.hlsl";
+                default:
+                    return "shader/hlsl/GPUDrivenOpaquePS.hlsl";
+            }
+        }
+
+        const char* ShaderName(uint32_t kind)
+        {
+            switch (kind)
+            {
+                case ShaderDeferred:
+                    return "DeferredPS";
+                case ShaderNanite:
+                    return "NativePS";
+                default:
+                    return "GpuDrivenPS";
+            }
+        }
+
+        std::string KeyText(uint64_t key)
+        {
+            char text[32];
+            std::snprintf(text, sizeof(text), "%016llx", static_cast<unsigned long long>(key));
+            return text;
+        }
+
+        // ---------------------------------------------------------------- HLSL の生成
+        uint32_t Bits(float value)
+        {
+            uint32_t bits = 0;
+            std::memcpy(&bits, &value, sizeof(bits));
+            return bits;
+        }
+
+        std::string FloatLiteral(const Float4& value)
+        {
+            char text[96];
+            std::snprintf(text, sizeof(text), "asfloat(uint4(0x%08xu, 0x%08xu, 0x%08xu, 0x%08xu))", Bits(value[0]),
+                          Bits(value[1]), Bits(value[2]), Bits(value[3]));
+            return text;
+        }
+
+        // HLSL の (uint)x（0 以上の有限値）
+        uint32_t ToUint(float value)
+        {
+            if (!std::isfinite(value) || value <= 0.0f)
+            {
+                return 0;
+            }
+            return value >= 4294967040.0f ? 0xffffffffu : static_cast<uint32_t>(value);
+        }
+
+        // (uint4)clamp(x, 0, MG_VM_REGS - 1) の 1 成分
+        uint32_t RegisterIndex(float value)
+        {
+            if (!std::isfinite(value))
+            {
+                return 0;
+            }
+            return static_cast<uint32_t>(std::clamp(value, 0.0f, static_cast<float>(kRegisters - 1)));
+        }
+
+        std::string RegisterLiteral(const Float4& value)
+        {
+            char text[64];
+            std::snprintf(text, sizeof(text), "uint4(%uu, %uu, %uu, %uu)", RegisterIndex(value[0]),
+                          RegisterIndex(value[1]), RegisterIndex(value[2]), RegisterIndex(value[3]));
+            return text;
+        }
+
+        struct Instruction
+        {
+            uint32_t Pc = 0;
+            uint32_t Op = 0;
+            uint32_t Dst = 0;
+            uint32_t Length = 1;
+            uint32_t ArgTexels = 0;
+        };
+
+        // インタープリター（EvaluateMaterialGraphVmInterpreter）と同じ順に命令をたどる。未対応の形は false
+        bool Decode(const std::vector<Float4>& texels, std::vector<Instruction>& code, uint32_t& end)
+        {
+            if (texels.size() < static_cast<size_t>(MaterialGraphVm::kHeaderTexels) || texels.size() + 2 > kMaxTexels)
+            {
+                return false; // 照合用のテクセル（構造キー・値キー）を置く場所が無い
+            }
+            const auto& header = texels[0];
+            uint32_t pc = ToUint((std::max)(header[1], 0.0f));
+            end = (std::min)(ToUint((std::max)(header[2], 0.0f)), kMaxTexels);
+            if (end != texels.size() || pc < static_cast<uint32_t>(MaterialGraphVm::kHeaderTexels))
+            {
+                return false;
+            }
+            for (uint32_t step = 0; step < kMaxSteps && pc < end; ++step)
+            {
+                const auto& head = texels[pc];
+                Instruction instruction;
+                instruction.Pc = pc;
+                instruction.Op = ToUint(head[0]);
+                instruction.Dst = (std::min)(ToUint((std::max)(head[1], 0.0f)), kRegisters - 1);
+                instruction.Length = (std::max)(ToUint(head[2]), 1u);
+                instruction.ArgTexels = ToUint(head[3]);
+                // 命令がプログラムの外を読むなら（壊れたプログラム）専用化しない
+                if (instruction.ArgTexels >= instruction.Length || pc + instruction.Length > end ||
+                    pc + 1 + instruction.ArgTexels > end)
+                {
+                    return false;
+                }
+                code.push_back(instruction);
+                pc += instruction.Length;
+            }
+            return true;
+        }
+
+        uint64_t Fnv(uint64_t hash, const void* data, size_t size)
+        {
+            const auto* bytes = static_cast<const unsigned char*>(data);
+            for (size_t i = 0; i < size; ++i)
+            {
+                hash = (hash ^ bytes[i]) * 1099511628211ull;
+            }
+            return hash;
+        }
+
+        // 構造キー：時刻と Const 命令の値以外のすべて（命令・レジスタ・即値・出力・フラグ）
+        uint64_t StructureKey(const std::vector<Float4>& texels, const std::vector<Instruction>& code,
+                              const std::vector<uint8_t>& dims = {})
+        {
+            std::vector<bool> excluded(texels.size(), false);
+            for (const auto& instruction : code)
+            {
+                if (instruction.Op == kOpConst && instruction.Length > 1 + instruction.ArgTexels)
+                {
+                    excluded[instruction.Pc + 1 + instruction.ArgTexels] = true;
+                }
+            }
+            uint64_t hash = 14695981039346656037ull;
+            hash = Fnv(hash, &kFormatVersion, sizeof(kFormatVersion));
+            const uint64_t size = texels.size();
+            hash = Fnv(hash, &size, sizeof(size));
+            for (size_t i = 0; i < texels.size(); ++i)
+            {
+                if (excluded[i])
+                {
+                    continue;
+                }
+                if (i == 0)
+                {
+                    hash = Fnv(hash, &texels[0][1], sizeof(float) * 3); // [0].x は時刻
+                    continue;
+                }
+                hash = Fnv(hash, texels[i].data(), sizeof(Float4));
+            }
+            if (!dims.empty())
+            {
+                hash = Fnv(hash, dims.data(), dims.size()); // 型が違えば生成コードも違う
+            }
+            return hash == 0 ? 1 : hash;
+        }
+
+        // 照合用テクセル：キーを 16 ビットずつ整数値の float にする（非正規化数や NaN にならない）
+        Float4 KeyTexel(uint64_t key)
+        {
+            return {static_cast<float>(key & 0xffff), static_cast<float>((key >> 16) & 0xffff),
+                    static_cast<float>((key >> 32) & 0xffff), static_cast<float>((key >> 48) & 0xffff)};
+        }
+
+        // 追加の引数テクセルを読む命令（MaterialGraphVMOps.hlsli で MGVM_ARGS1 / ARGS2 / IMM1 を使うもの）。
+        // 命令を足したときはここも合わせる（漏れると不要命令の削除・共通化が誤る）
+        //  ARGS1 = pc+2 をレジスタ番号、ARGS2 = pc+3 をレジスタ番号、IMM1 = pc+2+引数テクセル数 を即値として読む
+        uint32_t ExtraReads(uint32_t op)
+        {
+            switch (op)
+            {
+                case 19: // MG_OP_IF
+                case 23: // MG_OP_REMAP
+                case 38: // MG_OP_CONVERTNORMAL
+                case 57: // MG_OP_TERRAIN_BIOME_COLOR
+                case 61: // MG_OP_FLOW_MAP
+                    return 1u;
+                case 28: // MG_OP_NOISE
+                    return 1u | 2u | 4u;
+                default:
+                    return 0u;
+            }
+        }
+
+        // 値キー：構造キー + Const 命令の値（2 段目の専用シェーダー用）
+        uint64_t ValueKey(uint64_t structure, const std::vector<Float4>& texels, const std::vector<Instruction>& code)
+        {
+            uint64_t hash = Fnv(14695981039346656037ull, &structure, sizeof(structure));
+            const char tag[] = "values";
+            hash = Fnv(hash, tag, sizeof(tag));
+            for (const auto& instruction : code)
+            {
+                if (instruction.Op == kOpConst && instruction.Length > 1 + instruction.ArgTexels)
+                {
+                    hash = Fnv(hash, texels[instruction.Pc + 1 + instruction.ArgTexels].data(), sizeof(Float4));
+                }
+            }
+            return hash == 0 || hash == structure ? hash + 2 : hash;
+        }
+
+        // 不要な命令の削除：出力に届かない命令を生成しない。レジスタは使い回されるので、後ろから生存を追う。
+        // 読むレジスタは引数テクセル（pc+1 〜 pc+引数テクセル数）の全成分とみなす（多めに残すだけで結果は変わらない）
+        std::vector<bool> LiveInstructions(const std::vector<Float4>& texels, const std::vector<Instruction>& code,
+                                           const int (&outputs)[12])
+        {
+            std::vector<bool> keep(code.size(), false);
+            std::array<bool, kRegisters> live{};
+            for (const int output : outputs)
+            {
+                if (output >= 0)
+                {
+                    live[(std::min)(static_cast<uint32_t>(output), kRegisters - 1)] = true;
+                }
+            }
+            for (size_t index = code.size(); index-- > 0;)
+            {
+                const auto& instruction = code[index];
+                if (!live[instruction.Dst])
+                {
+                    continue;
+                }
+                keep[index] = true;
+                live[instruction.Dst] = false;
+                if (instruction.ArgTexels == 0)
+                {
+                    live[0] = true; // 引数なしでも a〜d は R0 を読む（インタープリターと同じ）
+                }
+                // 本体は pc+1（a〜d）と、命令によって pc+2（MGVM_ARGS1）/ pc+3（MGVM_ARGS2）をレジスタ番号として読む。
+                // 引数テクセルの全成分を読むものとみなす（多めに残すだけで安全）
+                const uint32_t extra = ExtraReads(instruction.Op);
+                const uint32_t last = (std::max)({instruction.ArgTexels, 1u, (extra & 1u) ? 2u : 0u,
+                                                  (extra & 2u) ? 3u : 0u});
+                for (uint32_t t = 1; t <= last; ++t)
+                {
+                    const size_t at = static_cast<size_t>(instruction.Pc) + t;
+                    if (at >= texels.size())
+                    {
+                        // 末尾の先は照合用テクセル（大きな整数 → 最後のレジスタ）か 0
+                        live[0] = true;
+                        live[kRegisters - 1] = true;
+                        continue;
+                    }
+                    for (const float value : texels[at])
+                    {
+                        live[RegisterIndex(value)] = true;
+                    }
+                }
+            }
+            return keep;
+        }
+
+        // シーンのシェーダー（ApplyMaterialGraphSurface / ApplyMaterialGraphNormal）が実際に読む出力。
+        // 出力の並び：0 BaseColor 1 Metallic 2 Roughness 3 Normal 4 Emissive 5 Opacity 6 OpacityMask 7 AO
+        //             8 Height 9 NormalIntensity 10 Transmission（Height 以降はプレビュー / ベイク専用）
+        // Opacity は半透明、OpacityMask はマスクのときだけ読む（サーフェスが分からなければ両方）
+        std::array<bool, 12> ConsumedOutputs(uint32_t features)
+        {
+            std::array<bool, 12> consumed{};
+            for (int i = 0; i <= 7; ++i)
+            {
+                consumed[i] = true;
+            }
+            if (features != 0xffffffffu)
+            {
+                const uint32_t surface = (features >> 8u) & 3u;
+                consumed[5] = surface == 2u;
+                consumed[6] = surface == 1u;
+            }
+            return consumed;
+        }
+
+        // ---------------------------------------------------------------- 生成コードの解析（SSA）
+        // レジスタは使い回されるので、命令ごとに「どの値（SSA）を読むか」を求め、値ごとに変数 vN を 1 つ作る。
+        // 配列 R[24] を使わないので、動的添字・メモリへの退避が起きない（D3）
+        constexpr int kZeroValue = -1; // 初期状態のレジスタ（全成分 0）
+
+        // 分岐の中で実行してはいけない命令（暗黙微分・ddx / ddy / fwidth を使う）
+        bool UsesDerivatives(uint32_t op, bool noiseLod)
+        {
+            switch (op)
+            {
+                case 36: // TEXSAMPLE
+                case 40: // TRIPLANAR（クアッド単位の判定を含む）
+                case 49: // SOLIDSTOCHASTIC
+                case 50: // ANTIALIASED_MASK
+                case 51: // PARALLAX_UV
+                case 61: // FLOW_MAP
+                    return true;
+                case 28: // NOISE：オクターブ LOD の微分は分岐の外で求めて渡す（下の Pinned）
+                    (void)noiseLod;
+                    return false;
+                default:
+                    return false;
+            }
+        }
+
+        // 分岐で省く価値のある重い命令
+        bool IsHeavy(uint32_t op)
+        {
+            switch (op)
+            {
+                case 22: case 28: case 29: case 31: case 37: case 38: case 39:
+                case 52: case 53: case 54: case 55: case 56: case 57: case 58: case 59: case 60:
+                    return true;
+                default:
+                    return false;
+            }
+        }
+
+        struct SsaNode
+        {
+            size_t Index = 0;                 // code の番号（変数名 v<Index>）
+            std::array<int, 4> Args{kZeroValue, kZeroValue, kZeroValue, kZeroValue}; // a〜d
+            std::vector<std::pair<uint32_t, int>> Extra; // 追加の読み込み（レジスタ番号, 値）
+            std::vector<int> Reads;           // 読む値（重複あり）
+            int Owner = 0;                    // 0 = 最上位、それ以外 = 遅延評価の枠（番号 + 1）
+        };
+
+        // 遅延評価の枠：命令 Root の operand（値 Value）を、条件 Condition が成り立つときだけ計算する（C1）
+        struct LazySlot
+        {
+            int Root = 0;
+            int Value = 0;
+            std::string Condition;
+            std::vector<int> Members; // 枠に入る値（index 順）
+        };
+
+        std::string ValueName(int value)
+        {
+            return value == kZeroValue ? std::string("float4(0, 0, 0, 0)") : "v" + std::to_string(value);
+        }
+
+        std::string GenerateSource(const std::vector<Float4>& texels, const std::vector<Instruction>& code,
+                                   uint32_t end, uint64_t key, uint64_t valueKey, bool baked,
+                                   const std::string& opsPath, uint32_t features = 0xffffffffu,
+                                   const std::vector<uint8_t>& dims = {})
+        {
+            const auto& header = texels[0];
+            const bool worldSolid = (ToUint(header[3]) & 2u) != 0u;
+            const bool noiseLod = features != 0xffffffffu && (features & 2048u) != 0u;
+            const Float4 keyTexel = KeyTexel(key);
+            const Float4 valueTexel = KeyTexel(valueKey);
+            const Float4 zero{0, 0, 0, 0};
+            // GPU はプログラムの末尾（end）で照合用テクセルを読む。その先は使われない（0 とする）
+            auto texel = [&](uint32_t index) -> Float4 {
+                return index < end ? texels[index] : (index == end ? keyTexel : (index == end + 1 ? valueTexel : zero));
+            };
+            int outputs[12];
+            for (int i = 0; i < 12; ++i)
+            {
+                const float value = texels[1 + i / 4][i % 4];
+                outputs[i] = std::isfinite(value) ? static_cast<int>(value) : -1;
+            }
+            // 読まれない出力に届くだけの命令は生成しない（出力の接続 Out0〜2 はそのまま。値だけ既定値にする）
+            const auto consumed = ConsumedOutputs(features);
+            int liveOutputs[12];
+            for (int i = 0; i < 12; ++i)
+            {
+                liveOutputs[i] = consumed[i] ? outputs[i] : -1;
+            }
+            const auto keep = LiveInstructions(texels, code, liveOutputs);
+
+            // ---- 1. SSA 化と共通部分式の削除
+            std::array<int, kRegisters> current;
+            current.fill(kZeroValue);
+            std::vector<SsaNode> nodes;            // 生成する値（index 順）
+            std::unordered_map<int, size_t> nodeOf; // 値 → nodes の位置
+            std::unordered_map<std::string, int> computed;
+            auto appendBytes = [](std::string& keyText, const void* data, size_t size) {
+                keyText.append(static_cast<const char*>(data), size);
+            };
+            for (size_t index = 0; index < code.size(); ++index)
+            {
+                if (!keep[index])
+                {
+                    continue; // 出力に届かない命令
+                }
+                const auto& instruction = code[index];
+                const uint32_t pc = instruction.Pc;
+                const uint32_t argTexels = instruction.ArgTexels;
+                const uint32_t extra = ExtraReads(instruction.Op);
+                SsaNode node;
+                node.Index = index;
+                const Float4 args0 = argTexels > 0 ? texel(pc + 1) : zero;
+                // 引数の無い命令（Const / Input / TexCoord）は a〜d を読まない（本体で使わない）。
+                // 読むことにすると、定数を先頭へまとめたときに前の値への依存ができてしまう
+                if (argTexels > 0)
+                {
+                    for (int k = 0; k < 4; ++k)
+                    {
+                        node.Args[k] = current[RegisterIndex(args0[k])];
+                        node.Reads.push_back(node.Args[k]);
+                    }
+                }
+                for (uint32_t t = 2; t <= 3; ++t)
+                {
+                    if ((t == 2 && (extra & 1u)) || (t == 3 && (extra & 2u)))
+                    {
+                        for (const float component : texel(pc + t))
+                        {
+                            const uint32_t reg = RegisterIndex(component);
+                            node.Extra.emplace_back(reg, current[reg]);
+                            node.Reads.push_back(current[reg]);
+                        }
+                    }
+                }
+                // 共通部分式：命令・即値・読む値が同じなら同じ値
+                std::string keyText;
+                appendBytes(keyText, &instruction.Op, sizeof(instruction.Op));
+                appendBytes(keyText, &argTexels, sizeof(argTexels));
+                appendBytes(keyText, &instruction.Length, sizeof(instruction.Length));
+                if (instruction.Op == kOpConst && !baked)
+                {
+                    appendBytes(keyText, &pc, sizeof(pc)); // 実行時にこの位置から値を読む
+                }
+                const uint32_t last = (std::max)({instruction.Length - 1, (extra & 4u) ? 2u + argTexels : 0u});
+                for (uint32_t t = argTexels + 1; t <= last; ++t)
+                {
+                    const Float4 value = texel(pc + t);
+                    appendBytes(keyText, value.data(), sizeof(Float4)); // 即値（追加の引数テクセルも含む）
+                }
+                for (const int read : node.Reads)
+                {
+                    appendBytes(keyText, &read, sizeof(read));
+                }
+                if (auto found = computed.find(keyText); found != computed.end())
+                {
+                    current[instruction.Dst] = found->second;
+                    continue;
+                }
+                const int value = static_cast<int>(index);
+                computed.emplace(std::move(keyText), value);
+                current[instruction.Dst] = value;
+                nodeOf[value] = nodes.size();
+                nodes.push_back(std::move(node));
+            }
+            int finalOutputs[12];
+            for (int i = 0; i < 12; ++i)
+            {
+                finalOutputs[i] = liveOutputs[i] >= 0
+                                      ? current[(std::min)(static_cast<uint32_t>(liveOutputs[i]), kRegisters - 1)]
+                                      : kZeroValue;
+            }
+
+            // ---- 2. 使用回数と使う側
+            std::unordered_map<int, std::vector<int>> users; // 値 → 読む値（重複あり）
+            std::unordered_map<int, int> uses;
+            std::unordered_set<int> outputValues;
+            for (const auto& node : nodes)
+            {
+                for (const int read : node.Reads)
+                {
+                    if (read != kZeroValue)
+                    {
+                        users[read].push_back(static_cast<int>(node.Index));
+                        ++uses[read];
+                    }
+                }
+            }
+            for (int i = 0; i < 12; ++i)
+            {
+                if (finalOutputs[i] != kZeroValue)
+                {
+                    outputValues.insert(finalOutputs[i]);
+                    ++uses[finalOutputs[i]];
+                }
+            }
+
+            // ---- 3. 遅延評価の枠（C1）：Lerp の b（係数 0 なら不要）、Blend の b（係数 0 なら不要）、If の 3 方向
+            std::vector<LazySlot> slots;
+            for (const auto& node : nodes)
+            {
+                const auto& instruction = code[node.Index];
+                const uint32_t pc = instruction.Pc;
+                const int root = static_cast<int>(node.Index);
+                const std::string a = ValueName(node.Args[0]);
+                const std::string b = ValueName(node.Args[1]);
+                const std::string c = ValueName(node.Args[2]);
+                if (instruction.Op == 5 && texel(pc + 1 + instruction.ArgTexels)[0] == 4.0f) // ARITH lerp
+                {
+                    slots.push_back({root, node.Args[1], "any(" + c + " != 0)", {}});
+                }
+                else if (instruction.Op == 26) // BLEND
+                {
+                    slots.push_back({root, node.Args[1], c + ".x != 0", {}});
+                }
+                else if (instruction.Op == 19 && !node.Extra.empty()) // IF
+                {
+                    slots.push_back({root, node.Args[2], a + ".x > " + b + ".x", {}});
+                    slots.push_back({root, node.Args[3], a + ".x == " + b + ".x", {}});
+                    slots.push_back({root, node.Extra[0].second,
+                                     "!(" + a + ".x > " + b + ".x) && !(" + a + ".x == " + b + ".x)", {}});
+                }
+            }
+            std::unordered_map<int, int> owner; // 値 → 枠（番号 + 1）
+            std::unordered_set<int> pinned;     // 分岐の外で必要（ノイズの微分の入力）
+            std::vector<LazySlot> accepted;
+            for (auto& slot : slots)
+            {
+                if (slot.Value == kZeroValue || uses[slot.Value] != 1 || !nodeOf.contains(slot.Value) ||
+                    outputValues.contains(slot.Value))
+                {
+                    continue;
+                }
+                // 値の番号の大きい順（使う側が先）に、「使う側がすべて枠の中」の値を集める
+                std::unordered_set<int> members;
+                bool heavy = false;
+                std::unordered_set<int> slotPinned;
+                for (size_t position = nodeOf[slot.Value] + 1; position-- > 0;)
+                {
+                    const auto& candidate = nodes[position];
+                    const int value = static_cast<int>(candidate.Index);
+                    const uint32_t op = code[candidate.Index].Op;
+                    bool inside = value == slot.Value;
+                    if (!inside && uses[value] > 0 && !outputValues.contains(value))
+                    {
+                        inside = true;
+                        for (const int user : users[value])
+                        {
+                            inside &= members.contains(user);
+                        }
+                    }
+                    inside = inside && op != static_cast<uint32_t>(kOpConst) && !UsesDerivatives(op, noiseLod) &&
+                             !owner.contains(value) && !pinned.contains(value) && !slotPinned.contains(value);
+                    if (!inside)
+                    {
+                        continue;
+                    }
+                    members.insert(value);
+                    heavy |= IsHeavy(op);
+                    if (op == 28 && noiseLod)
+                    {
+                        slotPinned.insert(candidate.Args[0]); // 微分は分岐の外で求めるので、座標は外で計算する
+                    }
+                }
+                if (!heavy || !members.contains(slot.Value))
+                {
+                    continue;
+                }
+                // 座標を枠に入れてしまったノイズがあれば（座標が先に処理されることは無いが念のため）諦める
+                bool valid = true;
+                for (const int value : slotPinned)
+                {
+                    valid &= !members.contains(value);
+                }
+                if (!valid)
+                {
+                    continue;
+                }
+                const int id = static_cast<int>(accepted.size()) + 1;
+                for (const int value : members)
+                {
+                    owner[value] = id;
+                    slot.Members.push_back(value);
+                }
+                for (const int value : slotPinned)
+                {
+                    pinned.insert(value);
+                }
+                std::sort(slot.Members.begin(), slot.Members.end());
+                accepted.push_back(slot);
+            }
+            // 入れ子：内側の枠（Root が小さい）に入った値は、外側の枠の Members に残っていても内側で計算する。
+            // 枠は Root の小さい順に確定させたので、owner は内側の枠を指している
+
+            // ---- 4. マスクの早期切り抜き（C2）：マスクに必要な値を先に計算して clip する
+            const uint32_t surface = features != 0xffffffffu ? ((features >> 8u) & 3u) : 3u;
+            int maskValue = kZeroValue;
+            const char* maskSwizzle = ".x";
+            if (surface == 1u)
+            {
+                if (outputs[6] >= 0)
+                {
+                    maskValue = current[(std::min)(static_cast<uint32_t>(outputs[6]), kRegisters - 1)];
+                }
+                else if (outputs[0] >= 0)
+                {
+                    maskValue = current[(std::min)(static_cast<uint32_t>(outputs[0]), kRegisters - 1)];
+                    maskSwizzle = ".w";
+                }
+            }
+            std::unordered_set<int> maskSet;
+            if (maskValue != kZeroValue)
+            {
+                std::vector<int> stack{maskValue};
+                while (!stack.empty())
+                {
+                    const int value = stack.back();
+                    stack.pop_back();
+                    if (value == kZeroValue || !maskSet.insert(value).second)
+                    {
+                        continue;
+                    }
+                    for (const int read : nodes[nodeOf[value]].Reads)
+                    {
+                        stack.push_back(read);
+                    }
+                    // Root に届いたら、その枠の値（とその入力）も必要（枠の値は Root の直前の分岐で計算する）
+                    for (const auto& slot : accepted)
+                    {
+                        if (slot.Root == value)
+                        {
+                            for (const int member : slot.Members)
+                            {
+                                stack.push_back(member);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // ---- 5. 出力
+            std::string s;
+            s.reserve(4096 + nodes.size() * 900);
+            char line[512];
+            s += "// MaterialGraphSpecialization が生成（キー " + KeyText(baked ? valueKey : key) +
+                 (baked ? "、値も定数" : "") + "）。編集しないこと\n";
+            s += "#ifndef MATERIAL_GRAPH_SPECIALIZED_INCLUDED\n#define MATERIAL_GRAPH_SPECIALIZED_INCLUDED\n";
+            // 構造キー（[end]）。値を定数にした版は値キー（[end + 1]）も照合する
+            std::snprintf(line, sizeof(line),
+                          "bool MaterialGraphSpecializedMatches(Texture2D program)\n{\n"
+                          "    bool match = all(program.Load(int3(%u, MG_VM_ROW, 0)) == float4(%.1f, %.1f, %.1f, %.1f));\n",
+                          end, keyTexel[0], keyTexel[1], keyTexel[2], keyTexel[3]);
+            s += line;
+            if (baked)
+            {
+                std::snprintf(line, sizeof(line),
+                              "    match = match && all(program.Load(int3(%u, MG_VM_ROW, 0)) == "
+                              "float4(%.1f, %.1f, %.1f, %.1f));\n",
+                              end + 1, valueTexel[0], valueTexel[1], valueTexel[2], valueTexel[3]);
+                s += line;
+            }
+            s += "    return match;\n}\n";
+            s += "MaterialGraphVmOutput EvaluateMaterialGraphVmSpecialized(uint programSlot, MaterialGraphVmInput input,\n"
+                 "                                                         SamplerState materialSampler)\n{\n"
+                 "    MaterialGraphVmOutput output = (MaterialGraphVmOutput)0;\n"
+                 "    Texture2D program = LoadMaterialTexture(programSlot - 1u);\n"
+                 "    float time = MGVM_TIME(program.Load(int3(0, MG_VM_ROW, 0)).x);\n";
+            s += std::string("    MGVM_DECLARE_CONTEXT(") + (worldSolid ? "true" : "false") + ")\n";
+            s += "#define MGVM_INTERPRETER 0\n"
+                 "#define MGVM_CASE(x) do {\n"
+                 "#define MGVM_END_CASE } while (false);\n"
+                 "#define MGVM_DEFAULT do {\n";
+
+            std::unordered_set<int> emitted;
+            std::unordered_map<int, std::vector<size_t>> slotsOfRoot;
+            for (size_t i = 0; i < accepted.size(); ++i)
+            {
+                slotsOfRoot[accepted[i].Root].push_back(i);
+            }
+            std::function<void(const SsaNode&, const std::string&)> emitNode;
+            std::function<void(int, const std::unordered_set<int>*, const std::string&)> emitScope;
+
+            emitNode = [&](const SsaNode& node, const std::string& indent) {
+                const int value = static_cast<int>(node.Index);
+                const auto& instruction = code[node.Index];
+                const uint32_t pc = instruction.Pc;
+                const uint32_t argTexels = instruction.ArgTexels;
+                // この命令を Root とする遅延評価の枠を先に出す（値は宣言だけして、条件が成り立つときに計算する）
+                if (auto found = slotsOfRoot.find(value); found != slotsOfRoot.end())
+                {
+                    for (const size_t slotIndex : found->second)
+                    {
+                        const auto& slot = accepted[slotIndex];
+                        s += indent + "float4 " + ValueName(slot.Value) + " = 0; // 使わないときは計算しない\n";
+                        s += indent + "[branch] if (" + slot.Condition + ")\n" + indent + "{\n";
+                        emitScope(static_cast<int>(slotIndex) + 1, nullptr, indent + "    ");
+                        s += indent + "}\n";
+                    }
+                }
+                const bool predeclared = owner.contains(value) && accepted[owner[value] - 1].Value == value;
+                std::snprintf(line, sizeof(line), "%s%s%s%s; // [%u] op %u\n", indent.c_str(),
+                              predeclared ? "" : "float4 ", ValueName(value).c_str(), predeclared ? "" : " = 0",
+                              pc, instruction.Op);
+                if (!predeclared)
+                {
+                    s += line;
+                }
+                else
+                {
+                    std::snprintf(line, sizeof(line), "%s// [%u] op %u\n", indent.c_str(), pc, instruction.Op);
+                    s += line;
+                }
+                s += indent + "{\n";
+                const std::string inner = indent + "    ";
+                const bool hasImmediate = instruction.Length > 1 + argTexels;
+                const uint32_t immIndex = pc + 1 + argTexels;
+                if (instruction.Op == static_cast<uint32_t>(kOpConst) && hasImmediate && !baked)
+                {
+                    // パラメーターの値は実行時にプログラムから読む（値の編集で再コンパイルしない）。
+                    // スカラーは全成分が同じなので 1 成分だけ読む（後の計算も 1 成分で済む：A1）
+                    const bool scalar = node.Index < dims.size() && dims[node.Index] == 1;
+                    std::snprintf(line, sizeof(line), "%sfloat4 imm = program.Load(int3(%u, MG_VM_ROW, 0))%s;\n",
+                                  inner.c_str(), immIndex, scalar ? ".xxxx" : "");
+                    s += line;
+                }
+                else
+                {
+                    s += inner + "float4 imm = " + FloatLiteral(hasImmediate ? texel(immIndex) : zero) + ";\n";
+                }
+                s += inner + "float4 a = " + ValueName(node.Args[0]) + ";\n";
+                s += inner + "float4 b = " + ValueName(node.Args[1]) + ";\n";
+                s += inner + "float4 c = " + ValueName(node.Args[2]) + ";\n";
+                s += inner + "float4 d = " + ValueName(node.Args[3]) + ";\n";
+                if (!node.Extra.empty())
+                {
+                    // 追加の引数（MGVM_ARGS1 / ARGS2 のレジスタ）。添字は定数なので配列は消える
+                    s += inner + "float4 R[MG_VM_REGS];\n";
+                    s += inner + "[unroll] for (uint r = 0; r < MG_VM_REGS; ++r)\n" + inner + "{\n" + inner +
+                         "    R[r] = 0;\n" + inner + "}\n";
+                    std::unordered_set<uint32_t> written;
+                    for (const auto& [reg, read] : node.Extra)
+                    {
+                        if (written.insert(reg).second)
+                        {
+                            std::snprintf(line, sizeof(line), "%sR[%u] = %s;\n", inner.c_str(), reg,
+                                          ValueName(read).c_str());
+                            s += line;
+                        }
+                    }
+                }
+                if (instruction.Op >= 1 && static_cast<int>(instruction.Op) <= kLastOp)
+                {
+                    s += inner + "float4 result = 0;\n";
+                    std::snprintf(line, sizeof(line), "#undef MGVM_OP\n#define MGVM_OP %u\n", instruction.Op);
+                    s += line;
+                    s += "#undef MGVM_ARGS1\n#define MGVM_ARGS1 " + RegisterLiteral(texel(pc + 2)) + "\n";
+                    s += "#undef MGVM_ARGS2\n#define MGVM_ARGS2 " + RegisterLiteral(texel(pc + 3)) + "\n";
+                    s += "#undef MGVM_IMM1\n#define MGVM_IMM1 " + FloatLiteral(texel(pc + 2 + argTexels)) + "\n";
+                    const bool footprint = instruction.Op == 28 && noiseLod && owner.contains(value);
+                    if (footprint)
+                    {
+                        s += "#define MGVM_NOISE_FOOTPRINT fp" + std::to_string(value) + "\n";
+                    }
+                    s += "#include \"" + opsPath + "\"\n";
+                    if (footprint)
+                    {
+                        s += "#undef MGVM_NOISE_FOOTPRINT\n";
+                    }
+                }
+                else
+                {
+                    s += inner + "float4 result = a; // 未知の命令（インタープリターの default と同じ）\n";
+                }
+                s += inner + ValueName(value) + " = result;\n" + indent + "}\n";
+            };
+
+            // scope：0 = 最上位、それ以外 = 枠。filter があれば、その集合の値だけ（最上位の 2 段階出力用）
+            emitScope = [&](int scope, const std::unordered_set<int>* filter, const std::string& indent) {
+                for (const auto& node : nodes)
+                {
+                    const int value = static_cast<int>(node.Index);
+                    const int nodeOwner = owner.contains(value) ? owner[value] : 0;
+                    if (nodeOwner != scope || emitted.contains(value) || (filter && !filter->contains(value)))
+                    {
+                        continue;
+                    }
+                    emitted.insert(value);
+                    emitNode(node, indent);
+                }
+            };
+
+            // ノイズの LOD の微分：座標は枠の外で計算されている（pinned）ので、座標の直後に求める
+            // （座標を計算した位置はどの枠の外でも良い。ここでは単純に、座標の値が出た直後に出す）
+            std::unordered_map<int, std::vector<int>> footprintsAfter; // 座標の値 → ノイズの値
+            if (noiseLod)
+            {
+                for (const auto& node : nodes)
+                {
+                    const int value = static_cast<int>(node.Index);
+                    if (code[node.Index].Op == 28 && owner.contains(value))
+                    {
+                        footprintsAfter[node.Args[0]].push_back(value);
+                    }
+                }
+            }
+            if (!footprintsAfter.empty())
+            {
+                // emitNode を包み、座標の値を出した直後（同じ有効範囲）に微分を出す
+                auto base = emitNode;
+                emitNode = [&, base](const SsaNode& node, const std::string& indent) {
+                    base(node, indent);
+                    if (auto found = footprintsAfter.find(static_cast<int>(node.Index)); found != footprintsAfter.end())
+                    {
+                        for (const int noise : found->second)
+                        {
+                            const std::string p =
+                                "clamp(" + ValueName(static_cast<int>(node.Index)) + ".xyz, -10000.0f, 10000.0f)";
+                            s += indent + "const float fp" + std::to_string(noise) + " = max(length(ddx(" + p +
+                                 ")), length(ddy(" + p + ")));\n";
+                        }
+                    }
+                };
+                // 座標が初期値（0）のまま、または定数の前に出るノイズ：微分は 0
+                if (auto found = footprintsAfter.find(kZeroValue); found != footprintsAfter.end())
+                {
+                    for (const int noise : found->second)
+                    {
+                        s += "    const float fp" + std::to_string(noise) + " = 0.0f;\n";
+                    }
+                }
+            }
+
+            // 定数（プログラムからの読み込み）を最初にまとめて出す：互いに依存しないので読み込みの待ちが重なる（D1 / D2）
+            std::unordered_set<int> constants;
+            for (const auto& node : nodes)
+            {
+                const int value = static_cast<int>(node.Index);
+                if (code[node.Index].Op == static_cast<uint32_t>(kOpConst) && !owner.contains(value))
+                {
+                    constants.insert(value);
+                }
+            }
+            emitScope(0, &constants, "    ");
+            if (maskValue != kZeroValue)
+            {
+                // マスクに必要な値だけ先に計算して切り抜く（捨てる画素では、残りのグラフを計算しない）
+                emitScope(0, &maskSet, "    ");
+                s += "#ifndef SHADER_VISIBILITY_RESOLVE\n";
+                s += "    clip(" + ValueName(maskValue) + maskSwizzle + " - g_MaterialGraphClipThreshold);\n";
+                s += "#endif\n";
+            }
+            emitScope(0, nullptr, "    ");
+            s += "#undef MGVM_INTERPRETER\n#undef MGVM_OP\n#undef MGVM_CASE\n#undef MGVM_END_CASE\n#undef MGVM_DEFAULT\n"
+                 "#undef MGVM_ARGS1\n#undef MGVM_ARGS2\n#undef MGVM_IMM1\n";
+            // 出力（インタープリターと同じ既定値）
+            std::snprintf(line, sizeof(line),
+                          "    output.Active = true;\n    output.Out0 = int4(%d, %d, %d, %d);\n"
+                          "    output.Out1 = int4(%d, %d, %d, %d);\n    output.Out2 = int4(%d, %d, %d, %d);\n",
+                          outputs[0], outputs[1], outputs[2], outputs[3], outputs[4], outputs[5], outputs[6], outputs[7],
+                          outputs[8], outputs[9], outputs[10], outputs[11]);
+            s += line;
+            struct Field
+            {
+                const char* Name;
+                const char* Swizzle;
+                const char* Default;
+            };
+            const Field fields[11] = {{"BaseColor", "", "float4(1, 1, 1, 1)"},
+                                      {"Metallic", ".x", "0.0f"},
+                                      {"Roughness", ".x", "0.5f"},
+                                      {"Normal", ".xyz", "float3(0, 0, 1)"},
+                                      {"Emissive", ".xyz", "float3(0, 0, 0)"},
+                                      {"Opacity", ".x", "1.0f"},
+                                      {"OpacityMask", ".x", "1.0f"},
+                                      {"AO", ".x", "1.0f"},
+                                      {"Height", ".x", "0.0f"},
+                                      {"NormalIntensity", ".x", "1.0f"},
+                                      {"Transmission", ".x", "0.0f"}};
+            for (int i = 0; i < 11; ++i)
+            {
+                if (liveOutputs[i] >= 0)
+                {
+                    std::snprintf(line, sizeof(line), "    output.%s = %s%s;\n", fields[i].Name,
+                                  ValueName(finalOutputs[i]).c_str(), fields[i].Swizzle);
+                }
+                else
+                {
+                    std::snprintf(line, sizeof(line), "    output.%s = %s;\n", fields[i].Name, fields[i].Default);
+                }
+                s += line;
+            }
+            s += "    return output;\n}\n#endif\n";
+            return s;
+        }
+
+        // ---------------------------------------------------------------- ワーカー
+        bool WriteText(const std::filesystem::path& path, const std::string& text)
+        {
+            {
+                std::ifstream existing(path, std::ios::binary);
+                if (existing)
+                {
+                    std::string current((std::istreambuf_iterator<char>(existing)), std::istreambuf_iterator<char>());
+                    if (current == text)
+                    {
+                        return true; // 同じ内容（DXC のキャッシュはソースのハッシュで引くので書き直さない）
+                    }
+                }
+            }
+            std::error_code error;
+            std::filesystem::create_directories(path.parent_path(), error);
+            const auto temporary = path.wstring() + L"." + std::to_wstring(GetCurrentThreadId()) + L".tmp";
+            {
+                std::ofstream stream(temporary, std::ios::binary | std::ios::trunc);
+                stream.write(text.data(), static_cast<std::streamsize>(text.size()));
+                if (!stream)
+                {
+                    return false;
+                }
+            }
+            if (!MoveFileExW(temporary.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING))
+            {
+                std::filesystem::remove(temporary, error);
+                return false;
+            }
+            return true;
+        }
+
+        ComPtr<ID3DBlob> CompileFile(const std::filesystem::path& file, bool raytracing, bool filter, const char* profile,
+                                     std::string& error)
+        {
+            std::vector<D3D_SHADER_MACRO> defines;
+            if (raytracing)
+            {
+                defines.push_back({"SHADER_RAYTRACING", "1"});
+            }
+            if (filter)
+            {
+                defines.push_back({"MG_SPECIALIZED_FILTER", "1"});
+            }
+            defines.push_back({nullptr, nullptr});
+            ComPtr<ID3DBlob> blob, diagnostics;
+            const HRESULT result =
+                DxcCompileFromFileCompat(file.wstring().c_str(), defines.data(), D3D_COMPILE_STANDARD_FILE_INCLUDE, "main",
+                                         profile, D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &blob, &diagnostics);
+            if (FAILED(result) || !blob)
+            {
+                error = diagnostics ? std::string(static_cast<const char*>(diagnostics->GetBufferPointer()),
+                                                  diagnostics->GetBufferSize())
+                                    : "DXC failed (HRESULT " + std::to_string(static_cast<unsigned>(result)) + ")";
+                return nullptr;
+            }
+            return blob;
+        }
+
+        void ReportFailure(Shared& shared, const std::string& what, const std::string& error)
+        {
+            WriteGraphicsLog("MaterialGraphSpecialization: %s failed: %s\n", what.c_str(), error.c_str());
+            std::lock_guard lock(shared.Mutex);
+            ++shared.Stats.FailedShaders;
+            shared.Stats.LastError = what + ": " + error.substr(0, 1024);
+        }
+
+        // 専用ピクセルシェーダー（ワーカー）。完成済みならそれを返す
+        ComPtr<ID3DBlob> EnsureShader(Shared& shared, uint64_t key, uint32_t kind)
+        {
+            std::string source;
+            std::vector<Float4> texels;
+            bool baked = false;
+            uint32_t features = 0xffffffffu;
+            std::vector<uint8_t> dims;
+            bool raytracing = false;
+            {
+                std::unique_lock lock(shared.Mutex);
+                for (;;)
+                {
+                    auto found = shared.Programs.find(key);
+                    if (found == shared.Programs.end() || shared.Stop)
+                    {
+                        return nullptr;
+                    }
+                    auto& record = found->second.Shaders[kind];
+                    if (record.Status == Ready)
+                    {
+                        return record.Blob;
+                    }
+                    if (record.Status == Failed)
+                    {
+                        return nullptr;
+                    }
+                    if (record.Status != Compiling)
+                    {
+                        record.Status = Compiling; // 同じシェーダーを別のワーカーが重ねてコンパイルしない
+                        source = found->second.Source;
+                        texels = found->second.Texels;
+                        dims = found->second.Dims;
+                        baked = found->second.Baked;
+                        features = found->second.Features;
+                        break;
+                    }
+                    shared.Done.wait(lock);
+                }
+                raytracing = shared.Raytracing;
+            }
+            if (source.empty())
+            {
+                // HLSL は必要になったときに作る（値を変えるたびに登録される 2 段目の版は、多くがコンパイルされない）
+                std::vector<Instruction> code;
+                uint32_t end = 0;
+                if (Decode(texels, code, end) && !code.empty())
+                {
+                    static const std::string opsPath = Slashes("shader/hlsl/MaterialGraphVMOps.hlsli");
+                    const uint64_t structure = StructureKey(texels, code, dims);
+                    source = GenerateSource(texels, code, end, structure, ValueKey(structure, texels, code), baked,
+                                            opsPath, features, dims);
+                }
+                std::lock_guard lock(shared.Mutex);
+                if (auto found = shared.Programs.find(key); found != shared.Programs.end())
+                {
+                    found->second.Source = source;
+                }
+            }
+            const auto start = std::chrono::steady_clock::now();
+            const auto directory = OutputDirectory();
+            const auto programFile = directory / (KeyText(key) + ".hlsli");
+            const auto wrapperFile = directory / (KeyText(key) + "_" + ShaderName(kind) + ".hlsl");
+            std::string wrapper = "// MaterialGraphSpecialization が生成。編集しないこと\n";
+            wrapper += "#define MG_SPECIALIZED_PROGRAM_FILE \"" + Slashes(programFile) + "\"\n";
+            if (baked)
+            {
+                // 値も定数の版：オクターブ数などが定数になるので、ノイズのループを展開させる
+                wrapper += "#define MG_NOISE_OCTAVE_LOOP\n";
+            }
+            if (features != 0xffffffffu)
+            {
+                char define[64];
+                std::snprintf(define, sizeof(define), "#define MG_SPEC_FEATURES 0x%08xu\n", features);
+                wrapper += define;
+                if (features & 2048u)
+                {
+                    wrapper += "#define MG_SPEC_NOISE_LOD 1\n"; // 画素に収まらないノイズのオクターブを省く
+                }
+            }
+            wrapper += "#include \"" + Slashes(ShaderSource(kind)) + "\"\n";
+            std::string error;
+            ComPtr<ID3DBlob> blob;
+            if (!WriteText(programFile, source) || !WriteText(wrapperFile, wrapper))
+            {
+                error = "cannot write " + Slashes(wrapperFile);
+            }
+            else
+            {
+                blob = CompileFile(wrapperFile, raytracing, false, "ps_6_5", error);
+            }
+            const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+            if (!blob)
+            {
+                ReportFailure(shared, KeyText(key) + " " + ShaderName(kind), error);
+            }
+            std::lock_guard lock(shared.Mutex);
+            shared.Stats.LastCompileSeconds = seconds;
+            shared.Done.notify_all();
+            auto found = shared.Programs.find(key);
+            if (found == shared.Programs.end())
+            {
+                return blob; // 途中で捨てられた
+            }
+            auto& record = found->second.Shaders[kind];
+            record.Status = blob ? Ready : Failed;
+            record.Blob = blob;
+            if (blob && kind == ShaderDeferred)
+            {
+                record.VirtualPath = "mgspec:" + KeyText(key) + ":DeferredPS";
+            }
+            return blob;
+        }
+
+        // 絞り込み付きの頂点 / メッシュシェーダー（ワーカー）
+        ComPtr<ID3DBlob> EnsureFilter(Shared& shared, Pipeline pipeline)
+        {
+            // GPU 駆動は区画ごとのコマンド列を元の頂点シェーダーで描くので、差し替えは要らない。
+            // メッシュレットは区画の先頭から読む版（MG_SPECIALIZED_FILTER = 区画レコードの +8 を足す）
+            if (pipeline != Pipeline::Meshlet)
+            {
+                return nullptr;
+            }
+            const size_t index = 1;
+            bool raytracing = false;
+            {
+                std::unique_lock lock(shared.Mutex);
+                auto& record = shared.Filters[index];
+                while (record.Status == Compiling && !shared.Stop)
+                {
+                    shared.Done.wait(lock);
+                }
+                if (record.Status == Ready || record.Status == Failed || shared.Stop)
+                {
+                    return record.Blob;
+                }
+                record.Status = Compiling;
+                raytracing = shared.Raytracing;
+            }
+            std::string error;
+            ComPtr<ID3DBlob> blob;
+            (void)raytracing;
+            // メッシュシェーダーは LoadShaderBlob でも定義なしでコンパイルされる
+            blob = CompileFile("shader/hlsl/MeshletMS.hlsl", false, true, "ms_6_5", error);
+            if (!blob)
+            {
+                ReportFailure(shared, "MeshletMS segmented", error);
+            }
+            std::lock_guard lock(shared.Mutex);
+            shared.Done.notify_all();
+            auto& record = shared.Filters[index];
+            record.Status = blob ? Ready : Failed;
+            record.Blob = blob;
+            return blob;
+        }
+
+        void Process(Shared& shared, const Job& job)
+        {
+            if (job.Target == 0)
+            {
+                EnsureShader(shared, job.Key, ShaderDeferred);
+                return;
+            }
+            const size_t path = static_cast<size_t>(job.Path);
+            PipelineFactory factory;
+            {
+                std::lock_guard lock(shared.Mutex);
+                factory = shared.Factories[path];
+            }
+            ComPtr<ID3DBlob> filter = EnsureFilter(shared, job.Path);
+            ComPtr<ID3DBlob> pixel;
+            bool ok = factory != nullptr && (job.Path != Pipeline::Meshlet || filter);
+            if (ok && job.Key != 0)
+            {
+                pixel = EnsureShader(shared, job.Key, ShaderFor(job.Path));
+                ok = pixel != nullptr;
+            }
+            ComPtr<ID3D12PipelineState> pso;
+            if (ok)
+            {
+                HRESULT result = E_FAIL;
+                try
+                {
+                    result = factory(filter.Get(), pixel.Get(), pso);
+                }
+                catch (const std::exception& exception)
+                {
+                    WriteGraphicsLog("MaterialGraphSpecialization: pipeline exception: %s\n", exception.what());
+                }
+                if (FAILED(result) || !pso)
+                {
+                    pso.Reset();
+                    ReportFailure(shared, (job.Key ? KeyText(job.Key) : std::string("generic")) + " pipeline",
+                                  "CreatePipelineState HRESULT " + std::to_string(static_cast<unsigned>(result)));
+                }
+            }
+            std::lock_guard lock(shared.Mutex);
+            PipelineRecord* record = nullptr;
+            if (job.Key == 0)
+            {
+                record = &shared.Generic[job.Path == Pipeline::GpuDriven ? 0 : 1];
+            }
+            else if (auto found = shared.Programs.find(job.Key); found != shared.Programs.end())
+            {
+                record = &found->second.Pipelines[path];
+            }
+            if (!record)
+            {
+                return;
+            }
+            if (record->Generation != job.Generation || shared.Generations[path] != job.Generation)
+            {
+                record->Status = Idle; // 経路が作り直された：次の要求でやり直す
+                return;
+            }
+            record->Status = pso ? Ready : Failed;
+            record->Pso = pso;
+        }
+
+        void WorkerMain(std::shared_ptr<Shared> shared)
+        {
+            for (;;)
+            {
+                Job job;
+                {
+                    std::unique_lock lock(shared->Mutex);
+                    shared->Wake.wait(lock, [&] { return shared->Stop || !shared->Queue.empty(); });
+                    if (shared->Stop)
+                    {
+                        return;
+                    }
+                    job = shared->Queue.front();
+                    shared->Queue.pop_front();
+                }
+                BackgroundTasks::Scope task("マテリアルの専用シェーダー");
+                try
+                {
+                    Process(*shared, job);
+                }
+                catch (const std::exception& exception)
+                {
+                    WriteGraphicsLog("MaterialGraphSpecialization: worker exception: %s\n", exception.what());
+                }
+            }
+        }
+
+        // 呼び出し側が Mutex を持っていること
+        void Enqueue(Shared& shared, const Job& job)
+        {
+            if (shared.Stop)
+            {
+                return;
+            }
+            shared.Queue.push_back(job);
+            // コンパイルは並列（CPU の 1/4、1〜3 本）。DXC はスレッドごとのインスタンス
+            const uint32_t wanted = std::clamp(std::thread::hardware_concurrency() / 4u, 1u, 3u);
+            if (shared.Workers < wanted)
+            {
+                ++shared.Workers;
+                std::thread(WorkerMain, SharedState()).detach();
+            }
+            shared.Wake.notify_one();
+        }
+
+        void Retire(Shared& shared, ComPtr<ID3D12PipelineState>& pso)
+        {
+            if (pso)
+            {
+                shared.Retired.emplace_back(shared.Frame, std::move(pso));
+                pso.Reset();
+            }
+        }
+
+        // 経路の PSO を返す / 依頼する（呼び出し側が Mutex を持っていること）
+        ID3D12PipelineState* Request(Shared& shared, PipelineRecord& record, uint64_t key, Pipeline pipeline)
+        {
+            const size_t path = static_cast<size_t>(pipeline);
+            const uint64_t generation = shared.Generations[path];
+            if (record.Generation != generation)
+            {
+                Retire(shared, record.Pso);
+                record.Status = Idle;
+                record.Generation = generation;
+            }
+            if (record.Status == Ready)
+            {
+                return record.Pso.Get();
+            }
+            if (record.Status == Idle && shared.Factories[path])
+            {
+                record.Status = Queued;
+                Enqueue(shared, {key, 1, pipeline, generation});
+            }
+            return nullptr;
+        }
+    } // namespace
+
+    Settings& GetSettings()
+    {
+        return SettingsData();
+    }
+
+    void SetPipelineFactory(Pipeline pipeline, PipelineFactory factory)
+    {
+        auto& shared = *SharedState();
+        std::lock_guard lock(shared.Mutex);
+        const size_t path = static_cast<size_t>(pipeline);
+        shared.Factories[path] = std::move(factory);
+        ++shared.Generations[path];
+        shared.Raytracing = Raytracing::IsAvailable();
+    }
+
+    RegisterResult Register(std::vector<std::array<float, 4>>& texels, const std::vector<uint8_t>& dims)
+    {
+        std::vector<Instruction> code;
+        uint32_t end = 0;
+        if (!Decode(texels, code, end) || code.empty())
+        {
+            return {};
+        }
+        RegisterResult result;
+        result.Key = StructureKey(texels, code, dims);
+        result.ValueKey = ValueKey(result.Key, texels, code);
+        auto& shared = *SharedState();
+        {
+            std::lock_guard lock(shared.Mutex);
+            // 1 段目（構造だけ固定）と 2 段目（値も定数）。HLSL はコンパイルするときに作る
+            auto& structure = shared.Programs[result.Key];
+            if (structure.Texels.empty())
+            {
+                structure.Texels = texels;
+                structure.Dims = dims;
+            }
+            structure.LastUsed = shared.Frame;
+            auto& values = shared.Programs[result.ValueKey];
+            if (values.Texels.empty())
+            {
+                values.Texels = texels;
+                values.Dims = dims;
+                values.Baked = true;
+            }
+            values.LastUsed = shared.Frame;
+            shared.Raytracing = Raytracing::IsAvailable();
+        }
+        texels.push_back(KeyTexel(result.Key));
+        texels.push_back(KeyTexel(result.ValueKey));
+        return result;
+    }
+
+    namespace
+    {
+        // 機能による専用化の版のキー（呼び出し側が Mutex を持っていること）。元のプログラムの記録を写して作る
+        uint64_t VariantKey(Shared& shared, uint64_t key, uint32_t features)
+        {
+            if (key == 0 || features == 0xffffffffu)
+            {
+                return key;
+            }
+            auto base = shared.Programs.find(key);
+            if (base == shared.Programs.end())
+            {
+                return key;
+            }
+            base->second.LastUsed = shared.Frame; // 版から作り直せるよう、元も使用中にしておく
+            uint64_t variant = Fnv(14695981039346656037ull, &key, sizeof(key));
+            variant = Fnv(variant, &features, sizeof(features));
+            const char tag[] = "features";
+            variant = Fnv(variant, tag, sizeof(tag));
+            variant = variant == 0 || variant == key ? variant + 3 : variant;
+            auto found = shared.Programs.find(variant);
+            if (found == shared.Programs.end())
+            {
+                ProgramRecord record;
+                record.Texels = base->second.Texels;
+                record.Dims = base->second.Dims;
+                record.Baked = base->second.Baked;
+                record.Features = features;
+                record.LastUsed = shared.Frame;
+                shared.Programs.emplace(variant, std::move(record));
+            }
+            else
+            {
+                found->second.LastUsed = shared.Frame;
+            }
+            return variant;
+        }
+    } // namespace
+
+    ID3D12PipelineState* SelectPipeline(uint64_t key, uint64_t valueKey, bool valuesStable, uint32_t features,
+                                        Pipeline pipeline)
+    {
+        {
+            auto& shared = *SharedState();
+            std::lock_guard lock(shared.Mutex);
+            key = VariantKey(shared, key, features);
+            valueKey = VariantKey(shared, valueKey, features);
+        }
+        // 値の編集が止まっていれば 2 段目（値も定数）を作って使う。できるまでは 1 段目
+        if (valuesStable && valueKey != 0)
+        {
+            if (auto* pso = SpecializedPipeline(valueKey, pipeline))
+            {
+                return pso;
+            }
+        }
+        return SpecializedPipeline(key, pipeline);
+    }
+
+    ID3D12PipelineState* SpecializedPipeline(uint64_t key, Pipeline pipeline)
+    {
+        if (!SettingsData().Enabled || key == 0)
+        {
+            return nullptr;
+        }
+        auto& shared = *SharedState();
+        std::lock_guard lock(shared.Mutex);
+        auto found = shared.Programs.find(key);
+        if (found == shared.Programs.end())
+        {
+            return nullptr;
+        }
+        found->second.LastUsed = shared.Frame;
+        return Request(shared, found->second.Pipelines[static_cast<size_t>(pipeline)], key, pipeline);
+    }
+
+    ID3D12PipelineState* GenericPipeline(Pipeline pipeline)
+    {
+        if (!SettingsData().Enabled || pipeline == Pipeline::Nanite)
+        {
+            return nullptr;
+        }
+        auto& shared = *SharedState();
+        std::lock_guard lock(shared.Mutex);
+        return Request(shared, shared.Generic[pipeline == Pipeline::GpuDriven ? 0 : 1], 0, pipeline);
+    }
+
+    const char* ResolveDeferredPixelShader(uint64_t runtimeHandle, const char* psPath)
+    {
+        if (!SettingsData().Enabled || runtimeHandle == 0 || !psPath || !PsoManager::IsDeferredMrtScenePass())
+        {
+            return psPath;
+        }
+        // 汎用のディファード（DeferredPS）を使うメッシュだけ（トゥーン等の別シェーダーはそのまま）
+        string deferredPath = ResolvePixelShaderPathForRenderMode(psPath, RenderMode::DEFERRED);
+        replace(deferredPath.begin(), deferredPath.end(), '\\', '/');
+        if (!RendererPathEndsWith(deferredPath, "/DeferredPS.cso"))
+        {
+            return psPath;
+        }
+        const auto* runtime = MaterialManager::FindRuntime(runtimeHandle);
+        if (!runtime || !runtime->GraphActive || !runtime->GraphPublished || runtime->GraphSpecializationKey == 0)
+        {
+            return psPath;
+        }
+        auto& shared = *SharedState();
+        std::lock_guard lock(shared.Mutex);
+        // 準備できていればその仮想パス、まだなら裏でコンパイルを依頼して nullptr
+        const uint32_t features = MaterialManager::SpecializationFeatures(*runtime);
+        auto request = [&](uint64_t key) -> const char* {
+            key = VariantKey(shared, key, features);
+            auto found = shared.Programs.find(key);
+            if (key == 0 || found == shared.Programs.end())
+            {
+                return nullptr;
+            }
+            found->second.LastUsed = shared.Frame;
+            auto& record = found->second.Shaders[ShaderDeferred];
+            if (record.Status == Ready && !record.VirtualPath.empty())
+            {
+                return record.VirtualPath.c_str();
+            }
+            if (record.Status == Idle)
+            {
+                record.Status = Queued;
+                Enqueue(shared, {key, 0, Pipeline::GpuDriven, 0});
+            }
+            return nullptr;
+        };
+        if (runtime->GraphValuesStable)
+        {
+            if (const char* baked = request(runtime->GraphValueKey))
+            {
+                return baked;
+            }
+        }
+        const char* structure = request(runtime->GraphSpecializationKey);
+        return structure ? structure : psPath;
+    }
+
+    bool LoadVirtualShader(const char* path, ID3DBlob** blob)
+    {
+        if (!path || !blob || std::strncmp(path, "mgspec:", 7) != 0)
+        {
+            return false;
+        }
+        *blob = nullptr;
+        const uint64_t key = std::strtoull(path + 7, nullptr, 16);
+        auto& shared = *SharedState();
+        std::lock_guard lock(shared.Mutex);
+        auto found = shared.Programs.find(key);
+        if (found == shared.Programs.end())
+        {
+            return false;
+        }
+        auto& record = found->second.Shaders[ShaderDeferred];
+        if (record.Status != Ready || !record.Blob)
+        {
+            return false;
+        }
+        *blob = record.Blob.Get();
+        (*blob)->AddRef();
+        return true;
+    }
+
+    D3D12_GPU_VIRTUAL_ADDRESS UploadTable(const std::vector<uint32_t>& values)
+    {
+        // フレームごとの領域を順に使う一時アップロード（GPU が読み終わる 3 フレーム後まで上書きしない）
+        constexpr uint64_t kRegion = 256 * 1024;
+        constexpr uint32_t kRegions = RendererState::g_kFRAME_COUNT + 1;
+        static ComPtr<ID3D12Resource> buffer;
+        static uint8_t* mapped = nullptr;
+        static uint64_t lastFrame = UINT64_MAX;
+        static uint32_t region = 0;
+        static uint64_t cursor = 0;
+        if (!buffer)
+        {
+            auto* device = GraphicsDevice::GetDevice();
+            const auto heap = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_UPLOAD);
+            const auto description = CD3DX12_RESOURCE_DESC::Buffer(kRegion * kRegions);
+            if (!device || FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &description,
+                                                                  D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                                                  IID_PPV_ARGS(&buffer))))
+            {
+                buffer.Reset();
+                return 0;
+            }
+            buffer->SetName(L"Material graph specialization tables");
+            const D3D12_RANGE none{0, 0};
+            if (FAILED(buffer->Map(0, &none, reinterpret_cast<void**>(&mapped))))
+            {
+                buffer.Reset();
+                mapped = nullptr;
+                return 0;
+            }
+        }
+        const uint64_t frame = SharedState()->Frame;
+        if (frame != lastFrame)
+        {
+            lastFrame = frame;
+            region = (region + 1) % kRegions;
+            cursor = 0;
+        }
+        const uint64_t bytes = (std::max<uint64_t>)(values.size(), 1) * 4;
+        const uint64_t aligned = (bytes + 255) & ~uint64_t(255);
+        if (cursor + aligned > kRegion)
+        {
+            return 0;
+        }
+        const uint64_t offset = region * kRegion + cursor;
+        cursor += aligned;
+        if (values.empty())
+        {
+            std::memset(mapped + offset, 0, 4);
+        }
+        else
+        {
+            std::memcpy(mapped + offset, values.data(), values.size() * 4);
+        }
+        return buffer->GetGPUVirtualAddress() + offset;
+    }
+
+    namespace
+    {
+        struct Candidate
+        {
+            uint32_t Material = 0;
+            uint64_t Key = 0;
+            uint64_t ValueKey = 0;
+            bool ValuesStable = false;
+            uint32_t Features = 0xffffffffu;
+        };
+
+        std::vector<Candidate> Candidates(uint8_t usageBits, size_t& materialCount)
+        {
+            std::vector<Candidate> result;
+            materialCount = 0;
+            if (!SettingsData().Enabled)
+            {
+                return result;
+            }
+            static std::vector<MaterialManager::SpecializedGraph> graphs;
+            static std::vector<uint8_t> usage;
+            MaterialManager::CollectSpecializedGraphs(graphs);
+            if (graphs.empty())
+            {
+                return result;
+            }
+            GpuScene::MaterialPathUsage(usage);
+            materialCount = usage.size();
+            for (const auto& graph : graphs)
+            {
+                const uint32_t material = GpuScene::FindAssetMaterial(graph.Handle);
+                if (material < usage.size() && (usage[material] & usageBits) != 0)
+                {
+                    result.push_back({material, graph.Key, graph.ValueKey, graph.ValuesStable, graph.Features});
+                }
+            }
+            return result;
+        }
+
+        // ---------------------------------------------------------------- 振り分け（MaterialGraphPartitionCS）
+        struct PartitionPipelines
+        {
+            bool Tried = false;
+            ComPtr<ID3D12RootSignature> Root;
+            ComPtr<ID3D12PipelineState> Clear, Commands, MeshletCount, MeshletPrefix, MeshletScatter;
+        };
+
+        struct PartitionBuffers
+        {
+            ComPtr<ID3D12Resource> Items, Counters;
+            uint64_t ItemBytes = 0;
+            D3D12_RESOURCE_STATES State = D3D12_RESOURCE_STATE_COMMON;
+        };
+
+        PartitionPipelines& Partition()
+        {
+            static PartitionPipelines pipelines;
+            return pipelines;
+        }
+
+        bool InitializePartition()
+        {
+            auto& p = Partition();
+            if (p.Tried)
+            {
+                return p.MeshletScatter != nullptr;
+            }
+            p.Tried = true;
+            auto* device = GraphicsDevice::GetDevice();
+            CD3DX12_ROOT_PARAMETER parameters[7];
+            for (uint32_t i = 0; i < 4; ++i)
+            {
+                parameters[i].InitAsShaderResourceView(i);
+            }
+            parameters[4].InitAsUnorderedAccessView(0);
+            parameters[5].InitAsUnorderedAccessView(1);
+            parameters[6].InitAsConstants(4, 0);
+            CD3DX12_ROOT_SIGNATURE_DESC description(7, parameters);
+            ComPtr<ID3DBlob> blob, error;
+            if (FAILED(D3D12SerializeRootSignature(&description, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &error)) ||
+                FAILED(device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(),
+                                                   IID_PPV_ARGS(&p.Root))))
+            {
+                WriteGraphicsLog("MaterialGraphSpecialization: partition root signature failed\n");
+                return false;
+            }
+            auto compile = [&](const char* entry, ComPtr<ID3D12PipelineState>& output) {
+                ComPtr<ID3DBlob> shader, diagnostics;
+                const HRESULT compiled = DxcCompileFromFileCompat(
+                    L"shader/hlsl/MaterialGraphPartitionCS.hlsl", nullptr, D3D_COMPILE_STANDARD_FILE_INCLUDE, entry,
+                    "cs_6_5", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &shader, &diagnostics);
+                if (FAILED(compiled) || !shader)
+                {
+                    WriteGraphicsLog("MaterialGraphSpecialization: %s failed: %s\n", entry,
+                                     diagnostics ? static_cast<const char*>(diagnostics->GetBufferPointer()) : "");
+                    return false;
+                }
+                D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
+                desc.pRootSignature = p.Root.Get();
+                desc.CS = {shader->GetBufferPointer(), shader->GetBufferSize()};
+                return SUCCEEDED(PersistentPsoCache::Compute(device, desc, output));
+            };
+            if (!compile("ClearCS", p.Clear) || !compile("CommandsCS", p.Commands) ||
+                !compile("MeshletCountCS", p.MeshletCount) || !compile("MeshletPrefixCS", p.MeshletPrefix) ||
+                !compile("MeshletScatterCS", p.MeshletScatter))
+            {
+                p.MeshletScatter.Reset();
+                return false;
+            }
+            return true;
+        }
+
+        constexpr D3D12_RESOURCE_STATES kPartitionRead =
+            D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+
+        // 出力バッファ（経路 × フレーム）。大きくなったら作り直し、古いものは数フレーム保持する
+        bool PrepareBuffers(PartitionBuffers& buffers, uint64_t itemBytes)
+        {
+            static std::vector<std::pair<uint64_t, ComPtr<ID3D12Resource>>> retired;
+            const uint64_t frame = SharedState()->Frame;
+            std::erase_if(retired, [&](const auto& item) { return item.first + 8 < frame; });
+            itemBytes = (std::max<uint64_t>)(itemBytes, 256);
+            auto* device = GraphicsDevice::GetDevice();
+            const auto heap = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_DEFAULT);
+            if (!buffers.Items || buffers.ItemBytes < itemBytes)
+            {
+                if (buffers.Items)
+                {
+                    retired.emplace_back(frame, buffers.Items);
+                }
+                buffers.Items.Reset();
+                const uint64_t size = itemBytes + itemBytes / 4;
+                const auto desc = CD3DX12_RESOURCE_DESC::Buffer(size, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+                if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+                                                           D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                                           IID_PPV_ARGS(&buffers.Items))))
+                {
+                    return false;
+                }
+                buffers.Items->SetName(L"Material graph partition items");
+                buffers.ItemBytes = size;
+                buffers.State = D3D12_RESOURCE_STATE_COMMON;
+            }
+            if (!buffers.Counters)
+            {
+                const auto desc = CD3DX12_RESOURCE_DESC::Buffer(4096, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+                if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+                                                           D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                                           IID_PPV_ARGS(&buffers.Counters))))
+                {
+                    return false;
+                }
+                buffers.Counters->SetName(L"Material graph partition counters");
+                buffers.State = D3D12_RESOURCE_STATE_COMMON;
+            }
+            return true;
+        }
+
+        void Transition(ID3D12GraphicsCommandList* list, PartitionBuffers& buffers, D3D12_RESOURCE_STATES state)
+        {
+            if (buffers.State == state)
+            {
+                return;
+            }
+            const D3D12_RESOURCE_BARRIER barriers[] = {
+                CD3DX12_RESOURCE_BARRIER::Transition(buffers.Items.Get(), buffers.State, state),
+                CD3DX12_RESOURCE_BARRIER::Transition(buffers.Counters.Get(), buffers.State, state)};
+            list->ResourceBarrier(2, barriers);
+            buffers.State = state;
+        }
+
+        void UavBarrier(ID3D12GraphicsCommandList* list, PartitionBuffers& buffers)
+        {
+            const D3D12_RESOURCE_BARRIER barriers[] = {CD3DX12_RESOURCE_BARRIER::UAV(buffers.Items.Get()),
+                                                       CD3DX12_RESOURCE_BARRIER::UAV(buffers.Counters.Get())};
+            list->ResourceBarrier(2, barriers);
+        }
+
+        PartitionBuffers& BuffersFor(Pipeline pipeline)
+        {
+            static std::array<std::array<PartitionBuffers, RendererState::g_kFRAME_COUNT>, 2> buffers;
+            const uint32_t frame = GraphicsDevice::GetFrameIndex() % RendererState::g_kFRAME_COUNT;
+            return buffers[pipeline == Pipeline::GpuDriven ? 0 : 1][frame];
+        }
+
+        void BindPartition(ID3D12GraphicsCommandList* list, const DrawPlan& plan, ID3D12Resource* input,
+                           ID3D12Resource* count, PartitionBuffers& buffers, uint32_t capacity, uint32_t countOffset)
+        {
+            auto& p = Partition();
+            list->SetComputeRootSignature(p.Root.Get());
+            list->SetComputeRootShaderResourceView(0, input->GetGPUVirtualAddress());
+            list->SetComputeRootShaderResourceView(1, count->GetGPUVirtualAddress());
+            list->SetComputeRootShaderResourceView(2, GpuScene::InstanceBuffer()->GetGPUVirtualAddress());
+            list->SetComputeRootShaderResourceView(3, plan.Table);
+            list->SetComputeRootUnorderedAccessView(4, buffers.Items->GetGPUVirtualAddress());
+            list->SetComputeRootUnorderedAccessView(5, buffers.Counters->GetGPUVirtualAddress());
+            const uint32_t constants[] = {capacity, plan.Segments(), plan.TableSize, countOffset};
+            list->SetComputeRoot32BitConstants(6, 4, constants, 0);
+        }
+    } // namespace
+
+    DrawPlan BuildDrawPlan(Pipeline pipeline, uint8_t usageBits)
+    {
+        DrawPlan plan;
+        size_t materialCount = 0;
+        const auto candidates = Candidates(usageBits, materialCount);
+        if (candidates.empty() || pipeline == Pipeline::Nanite || !InitializePartition())
+        {
+            return plan;
+        }
+        // 汎用パスの PSO は候補があれば先に作り始める
+        ID3D12PipelineState* generic = GenericPipeline(pipeline);
+        std::vector<uint32_t> table(materialCount, 0u);
+        for (const auto& candidate : candidates)
+        {
+            auto* pso = SelectPipeline(candidate.Key, candidate.ValueKey, candidate.ValuesStable, candidate.Features,
+                                       pipeline);
+            if (!pso)
+            {
+                continue;
+            }
+            // 同じ PSO（同じグラフ構造・同じ値）のマテリアルは同じ区画にまとめる
+            auto found = std::find(plan.Passes.begin(), plan.Passes.end(), pso);
+            uint32_t segment = 0;
+            if (found != plan.Passes.end())
+            {
+                segment = static_cast<uint32_t>(found - plan.Passes.begin()) + 1u;
+            }
+            else if (plan.Passes.size() + 1 < MaxSegments)
+            {
+                plan.Passes.push_back(pso);
+                segment = static_cast<uint32_t>(plan.Passes.size());
+            }
+            if (segment != 0 && candidate.Material < table.size())
+            {
+                table[candidate.Material] = segment;
+            }
+        }
+        if (!generic || plan.Passes.empty())
+        {
+            plan.Passes.clear();
+            return plan;
+        }
+        plan.Generic = generic;
+        plan.TableSize = static_cast<uint32_t>(table.size());
+        plan.Table = UploadTable(table);
+        if (plan.Table == 0)
+        {
+            plan.Passes.clear();
+            plan.Generic = nullptr;
+        }
+        return plan;
+    }
+
+    bool PartitionCommands(ID3D12GraphicsCommandList* list, const DrawPlan& plan, ID3D12Resource* commands,
+                           ID3D12Resource* count, uint32_t countOffset, uint32_t capacity, PartitionOutput& output)
+    {
+        if (!plan.Active() || !commands || !count || capacity == 0 || !InitializePartition())
+        {
+            return false;
+        }
+        auto& buffers = BuffersFor(Pipeline::GpuDriven);
+        if (!PrepareBuffers(buffers, uint64_t(capacity) * 24 * plan.Segments()))
+        {
+            return false;
+        }
+        auto& p = Partition();
+        Transition(list, buffers, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        BindPartition(list, plan, commands, count, buffers, capacity, countOffset);
+        list->SetPipelineState(p.Clear.Get());
+        list->Dispatch(1, 1, 1);
+        UavBarrier(list, buffers);
+        list->SetPipelineState(p.Commands.Get());
+        list->Dispatch((capacity + 63) / 64, 1, 1);
+        Transition(list, buffers, kPartitionRead);
+        output = {buffers.Items.Get(), buffers.Counters.Get()};
+        return true;
+    }
+
+    bool PartitionMeshlets(ID3D12GraphicsCommandList* list, const DrawPlan& plan, ID3D12Resource* visible,
+                           ID3D12Resource* counters, uint32_t countOffset, uint32_t capacity,
+                           PartitionOutput& output)
+    {
+        if (!plan.Active() || !visible || !counters || capacity == 0 || !InitializePartition())
+        {
+            return false;
+        }
+        auto& buffers = BuffersFor(Pipeline::Meshlet);
+        if (!PrepareBuffers(buffers, uint64_t(capacity) * 8))
+        {
+            return false;
+        }
+        auto& p = Partition();
+        Transition(list, buffers, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        BindPartition(list, plan, visible, counters, buffers, capacity, countOffset);
+        list->SetPipelineState(p.Clear.Get());
+        list->Dispatch(1, 1, 1);
+        UavBarrier(list, buffers);
+        const uint32_t groups = (std::min)((capacity + 63) / 64, 65535u);
+        list->SetPipelineState(p.MeshletCount.Get());
+        list->Dispatch(groups, 1, 1);
+        UavBarrier(list, buffers);
+        list->SetPipelineState(p.MeshletPrefix.Get());
+        list->Dispatch(1, 1, 1);
+        UavBarrier(list, buffers);
+        list->SetPipelineState(p.MeshletScatter.Get());
+        list->Dispatch(groups, 1, 1);
+        Transition(list, buffers, kPartitionRead);
+        output = {buffers.Items.Get(), buffers.Counters.Get()};
+        return true;
+    }
+
+    std::vector<NativeMaterial> BuildNativeMaterials(size_t maximum)
+    {
+        std::vector<NativeMaterial> result;
+        size_t materialCount = 0;
+        for (const auto& candidate : Candidates(2u, materialCount))
+        {
+            if (result.size() >= maximum)
+            {
+                break;
+            }
+            if (auto* pso = SelectPipeline(candidate.Key, candidate.ValueKey, candidate.ValuesStable, candidate.Features,
+                                           Pipeline::Nanite))
+            {
+                result.push_back({candidate.Material, pso});
+            }
+        }
+        return result;
+    }
+
+    void Update()
+    {
+        auto& shared = *SharedState();
+        std::lock_guard lock(shared.Mutex);
+        ++shared.Frame;
+        // 長く使われていないプログラム（グラフの編集で置き換わった古い構造など）を捨てる
+        if (shared.Programs.size() > 8)
+        {
+            std::vector<std::pair<uint64_t, uint64_t>> order;
+            for (const auto& [key, record] : shared.Programs)
+            {
+                order.emplace_back(record.LastUsed, key);
+            }
+            std::sort(order.begin(), order.end());
+            size_t count = shared.Programs.size();
+            for (const auto& [lastUsed, key] : order)
+            {
+                if (count <= kMaxPrograms && lastUsed + kIdleFrames >= shared.Frame)
+                {
+                    break;
+                }
+                auto found = shared.Programs.find(key);
+                bool busy = false;
+                for (const auto& shader : found->second.Shaders)
+                {
+                    busy |= shader.Status == Queued || shader.Status == Compiling;
+                }
+                for (const auto& pipeline : found->second.Pipelines)
+                {
+                    busy |= pipeline.Status == Queued;
+                }
+                if (busy || lastUsed + 4 >= shared.Frame)
+                {
+                    continue;
+                }
+                for (auto& pipeline : found->second.Pipelines)
+                {
+                    Retire(shared, pipeline.Pso);
+                }
+                shared.Programs.erase(found);
+                --count;
+            }
+        }
+        std::erase_if(shared.Retired,
+                      [&](const auto& item) { return item.first + kRetireFrames < shared.Frame; });
+        uint32_t ready = 0;
+        for (const auto& [key, record] : shared.Programs)
+        {
+            for (const auto& pipeline : record.Pipelines)
+            {
+                ready += pipeline.Status == Ready ? 1u : 0u;
+            }
+        }
+        shared.Stats.Programs = static_cast<uint32_t>(shared.Programs.size());
+        shared.Stats.ReadyPipelines = ready;
+        shared.Stats.PendingJobs = static_cast<uint32_t>(shared.Queue.size());
+    }
+
+    Statistics GetStatistics()
+    {
+        auto& shared = *SharedState();
+        std::lock_guard lock(shared.Mutex);
+        return shared.Stats;
+    }
+
+    void Shutdown()
+    {
+        auto& shared = *SharedState();
+        std::lock_guard lock(shared.Mutex);
+        // ワーカーは切り離してあるので待たない（コンパイル中でも終了を遅らせない）。
+        // 共有状態は shared_ptr で、ワーカーが抜けるまで生きている
+        shared.Stop = true;
+        shared.Queue.clear();
+        shared.Wake.notify_all();
+        shared.Done.notify_all();
+        for (auto& factory : shared.Factories)
+        {
+            factory = nullptr;
+        }
+    }
+} // namespace MaterialGraphSpecialization

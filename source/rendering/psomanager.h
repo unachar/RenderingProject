@@ -19,6 +19,8 @@ class PsoManager : protected RendererState
                                            ComPtr<ID3D12PipelineState>& outPso);
 
     static ID3D12PipelineState* GetOrCreateGraphicsPso(const ShaderDescription& resource);
+    // 今のパスが DeferredPS（GBuffer MRT）で描かれるか（Visibility Buffer のときは false）
+    static bool IsDeferredMrtScenePass();
     static bool PrepareOpaqueMeshPipeline();
     static ID3D12PipelineState* GetOrCreateGraphicsPsoSlow(const ShaderDescription& resource, bool requestDeferredScene,
                                                            bool visibilityPass);

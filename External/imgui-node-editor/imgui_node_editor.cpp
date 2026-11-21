@@ -1626,12 +1626,34 @@ void ed::EditorContext::End()
 
         ImVec2 offset    = m_Canvas.ViewOrigin() * (1.0f / m_Canvas.ViewScale());
         ImU32 GRID_COLOR = GetColor(StyleColor_Grid, ImClamp(m_Canvas.ViewScale() * m_Canvas.ViewScale(), 0.0f, 1.0f));
-        float GRID_SX    = 32.0f;// * m_Canvas.ViewScale();
-        float GRID_SY    = 32.0f;// * m_Canvas.ViewScale();
+        float GRID_SX    = 16.0f;// * m_Canvas.ViewScale();
+        float GRID_SY    = 16.0f;// * m_Canvas.ViewScale();
         ImVec2 VIEW_POS  = m_Canvas.ViewRect().Min;
         ImVec2 VIEW_SIZE = m_Canvas.ViewRect().GetSize();
 
         m_DrawList->AddRectFilled(VIEW_POS, VIEW_POS + VIEW_SIZE, GetColor(StyleColor_Bg));
+
+        // UE 風：細かい方眼に加えて 8 マスごとに濃い主線を引く（ズームアウトしても主線は残す）
+        {
+            const float MAJOR_SX = GRID_SX * 8.0f;
+            const float MAJOR_SY = GRID_SY * 8.0f;
+            const ImU32 MAJOR_COLOR = GetColor(StyleColor_Grid, 2.4f);
+            if (ImMin(MAJOR_SX, MAJOR_SY) * m_Canvas.ViewScale() >= c_MinGridLineSpacing && (MAJOR_COLOR & IM_COL32_A_MASK) != 0)
+            {
+                const auto start     = ImVec2(fmodf(offset.x, MAJOR_SX), fmodf(offset.y, MAJOR_SY));
+                const auto lineCount = (VIEW_SIZE - start) / ImVec2(MAJOR_SX, MAJOR_SY);
+                for (int i = 0; static_cast<float>(i) < lineCount.x; ++i)
+                {
+                    const auto x = start.x + i * MAJOR_SX;
+                    ImDrawList_AddLineCompat(m_DrawList, ImVec2(x, 0.0f) + VIEW_POS, ImVec2(x, VIEW_SIZE.y) + VIEW_POS, MAJOR_COLOR);
+                }
+                for (int i = 0; static_cast<float>(i) < lineCount.y; ++i)
+                {
+                    const auto y = start.y + i * MAJOR_SY;
+                    ImDrawList_AddLineCompat(m_DrawList, ImVec2(0.0f, y) + VIEW_POS, ImVec2(VIEW_SIZE.x, y) + VIEW_POS, MAJOR_COLOR);
+                }
+            }
+        }
 
         if (ImMin(GRID_SX, GRID_SY) * m_Canvas.ViewScale() >= c_MinGridLineSpacing && (GRID_COLOR & IM_COL32_A_MASK) != 0)
         {

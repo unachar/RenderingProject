@@ -173,6 +173,13 @@ namespace
     }
 } // 名前空間
 
+bool PsoManager::IsDeferredMrtScenePass()
+{
+    const bool requestDeferredScene = (m_RenderMode == RenderMode::DEFERRED && m_IsDeferredGeometryPass);
+    return requestDeferredScene &&
+           !(RendererSettings::GetComputeGBufferEnabled() && VisibilityBuffer::IsAvailable());
+}
+
 ID3D12PipelineState* PsoManager::GetOrCreateGraphicsPso(const ShaderDescription& resource)
 {
     const bool requestDeferredScene = (m_RenderMode == RenderMode::DEFERRED && m_IsDeferredGeometryPass);

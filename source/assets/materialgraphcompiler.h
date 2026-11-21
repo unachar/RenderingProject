@@ -76,6 +76,8 @@ namespace MaterialGraphVm
         int Instructions = 0;
         int Registers = 0;
         uint64_t Hash = 0;
+        // 命令ごとの結果の成分数（1〜4、命令の並び順）。専用シェーダーがスカラーの計算を 1 成分にするのに使う
+        std::vector<uint8_t> InstructionDims;
     };
 
     // 時刻のテクセル（[0]）を作る
@@ -91,5 +93,3 @@ namespace MaterialGraphVm
     Program Compile(const MaterialGraph& graph, const TextureResolver& resolveTexture);
     Program Compile(const MaterialGraph& graph, const TextureResolver& resolveTexture, const Options& options);
 } // namespace MaterialGraphVm
-
-

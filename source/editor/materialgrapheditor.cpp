@@ -616,6 +616,20 @@ namespace
 
     // UE と同じ：未接続は中抜きの円、接続済みは塗りつぶしの円
     using GraphVisuals::PinIcon;
+    using GraphVisuals::PinIconWidth;
+
+    ImU32 PinColor(MaterialGraphType type)
+    {
+        switch (type)
+        {
+            case MaterialGraphType::MaterialAttributes:
+            case MaterialGraphType::TextureObject:
+            case MaterialGraphType::Shading:
+                return TypeColor(type);
+            default:
+                return IM_COL32(226, 226, 226, 255);
+        }
+    }
 
     float PinCenterY()
     {
@@ -1255,7 +1269,7 @@ namespace
         const int available = static_cast<int>(document.Graph.ResolveOutputType(node.Id));
         const bool missing = !namedOutput && ( node.Kind != Kind::BreakVector ? component >= static_cast<size_t>((std::max)(available, 1))
                                                             : available > 1 && component >= static_cast<size_t>(available));
-        const float iconWidth = ImGui::GetTextLineHeight() * 0.72f;
+        const float iconWidth = PinIconWidth();
         const float labelWidth = ImGui::CalcTextSize(name).x;
         const float right = nodeLeft + width;
         float x = right - labelWidth - 4.0f - iconWidth;
@@ -1273,16 +1287,12 @@ namespace
         {
             ImGui::TextDisabled("%s", name);
         }
-        else if (namedOutput)
-        {
-            ImGui::TextUnformatted(name);
-        }
         else
         {
-            ImGui::TextColored(ComponentColor(component), "%s", name);
+            ImGui::TextColored(connected ? ImVec4(0.95f, 0.95f, 0.95f, 1.0f) : ImVec4(0.80f, 0.80f, 0.80f, 1.0f), "%s", name);
         }
         ImGui::SameLine(0.0f, 4.0f);
-        PinIcon(missing ? IM_COL32(90, 90, 96, 255) : (namedOutput ? TypeColor(type) : ImGui::ColorConvertFloat4ToU32(ComponentColor(component))), connected);
+        PinIcon(missing ? IM_COL32(90, 90, 96, 255) : (namedOutput ? PinColor(type) : ImGui::ColorConvertFloat4ToU32(ComponentColor(component))), connected);
         document.PinY[pin] = PinCenterY();
         Nodes::EndPin();
         const bool fixedChannels = node.Kind == Kind::BreakVector || node.Kind == Kind::UnpackORM || namedOutput;
@@ -2558,7 +2568,7 @@ namespace
     {
         // 中継ノード（UE の Reroute）：ピンだけの小さなノード
         const auto found = frame.OutputTypes.find(node.Id);
-        const ImU32 color = TypeColor(found != frame.OutputTypes.end() ? found->second : MaterialGraphType::Numeric);
+        const ImU32 color = PinColor(found != frame.OutputTypes.end() ? found->second : MaterialGraphType::Numeric);
         Nodes::PushStyleVar(Nodes::StyleVar_NodePadding, ImVec4(3, 2, 3, 2));
         Nodes::PushStyleVar(Nodes::StyleVar_NodeRounding, 8.0f);
         Nodes::BeginNode(Nodes::NodeId(node.Id));
@@ -2747,43 +2757,27 @@ namespace
         Nodes::BeginNode(id);
         ImGui::PushID(std::to_string(node.Id).c_str());
         const ImVec2 start = ImGui::GetCursorScreenPos();
+        const float lineHeight = ImGui::GetTextLineHeight();
 
-        // ---- ヘッダー：プレビュー切替 / タイトル / 出力ピン（UE と同じく右上）
+        // ---- ヘッダー（UE：色帯にタイトル。改名したノードは下段に種類名。右端にプレビューの開閉）
         const bool hasPreview = showNodePreviews && MaterialGraphPreview::HasPreview(node);
         const bool previewCollapsed = MaterialGraphPreview::IsNodePreviewCollapsed(document.Graph, node.Id);
-        if (hasPreview)
-        {
-            ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(2.0f, 0.0f));
-            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0, 0, 0, 0));
-            if (ImGui::SmallButton(previewCollapsed ? "▸" : "▾"))
-            {
-                MaterialGraphPreview::ToggleNodePreview(document.Graph, node.Id);
-                // 開閉はグラフに保存する（保存し忘れても復元データに残る）
-                document.Dirty = true;
-                document.RecoveryDirty = true;
-            }
-            ImGui::PopStyleColor();
-            ImGui::PopStyleVar();
-            CanvasTooltip(previewCollapsed ? "プレビューを表示" : "プレビューを隠す");
-            ImGui::SameLine(0.0f, 4.0f);
-        }
         const auto* declaration = node.Kind == Kind::NamedRerouteUsage ? document.Graph.FindNode(node.Reference) : nullptr;
         const char* title = node.Kind == Kind::NamedRerouteUsage
             ? (declaration ? declaration->Name.c_str() : "未接続の Named Reroute") : node.Name.c_str();
+        std::string titleText = title;
         if (bypassed)
         {
-            ImGui::TextDisabled("%s (Bypass)", title);
+            titleText += " (Bypass)";
         }
         else if (node.Kind == Kind::NamedRerouteDeclaration && node.PortType >= MaterialGraphType::Scalar &&
                  node.PortType <= MaterialGraphType::Vector4)
         {
             static const char* fixed[] = {"", "Scalar", "Vector2", "Vector3", "Vector4"};
-            ImGui::Text("%s : %s", title, fixed[static_cast<int>(node.PortType)]);
+            titleText += std::string(" : ") + fixed[static_cast<int>(node.PortType)];
         }
-        else
-        {
-            ImGui::TextUnformatted(title);
-        }
+        ImGui::Dummy(ImVec2(0.0f, 1.0f));
+        GraphVisuals::HeaderText(titleText.c_str(), bypassed ? IM_COL32(150, 150, 150, 255) : IM_COL32(255, 255, 255, 255));
         if (node.Kind == Kind::FunctionCall)
         {
             CanvasTooltip("ダブルクリックで関数を開く");
@@ -2797,19 +2791,150 @@ namespace
             CanvasTooltip("%s", definition.Name);
         }
         float headerBottom = ImGui::GetItemRectMax().y;
+        if (node.Kind != Kind::NamedRerouteUsage && node.Name != definition.Name)
+        {
+            ImGui::SetCursorScreenPos(ImVec2(start.x, headerBottom));
+            GraphVisuals::HeaderText(definition.Name, bypassed ? IM_COL32(120, 120, 120, 255) : IM_COL32(150, 178, 205, 255));
+            headerBottom = ImGui::GetItemRectMax().y;
+        }
+        if (hasPreview)
+        {
+            const float buttonSize = lineHeight + 2.0f;
+            ImGui::SetCursorScreenPos(ImVec2(start.x + width - buttonSize + 2.0f, start.y));
+            if (ImGui::InvisibleButton("##PreviewToggle", ImVec2(buttonSize, buttonSize)))
+            {
+                MaterialGraphPreview::ToggleNodePreview(document.Graph, node.Id);
+                // 開閉はグラフに保存する（保存し忘れても復元データに残る）
+                document.Dirty = true;
+                document.RecoveryDirty = true;
+            }
+            const ImVec2 buttonMin = ImGui::GetItemRectMin();
+            const ImVec2 center(buttonMin.x + buttonSize * 0.5f, buttonMin.y + buttonSize * 0.5f + 1.0f);
+            const float half = buttonSize * 0.22f;
+            const ImU32 chevron = ImGui::IsItemHovered() ? IM_COL32(255, 255, 255, 255) : IM_COL32(200, 200, 200, 220);
+            const float direction = previewCollapsed ? 1.0f : -1.0f;
+            ImDrawList* draw = ImGui::GetWindowDrawList();
+            draw->AddLine(ImVec2(center.x - half, center.y - direction * half * 0.5f),
+                          ImVec2(center.x, center.y + direction * half * 0.5f), chevron, 1.8f);
+            draw->AddLine(ImVec2(center.x, center.y + direction * half * 0.5f),
+                          ImVec2(center.x + half, center.y - direction * half * 0.5f), chevron, 1.8f);
+            CanvasTooltip(previewCollapsed ? "プレビューを表示" : "プレビューを隠す");
+            headerBottom = (std::max)(headerBottom, ImGui::GetItemRectMax().y - 2.0f);
+        }
+        ImGui::SetCursorScreenPos(ImVec2(start.x, headerBottom));
+        ImGui::Dummy(ImVec2(width, 9.0f)); // ヘッダーの下の余白（ノード幅もここで確定）
+
+        // ---- ピンの行（UE：入力は左、出力は右。最初の出力は 1 行目の入力と同じ高さ）
         const bool functionCall = node.Kind == Kind::FunctionCall;
         // 出力ピンを持たないノード：Function Output（関数の出口）と Named Reroute の宣言（入力専用。出力は Usage 側）
-        if (node.Kind != Kind::FunctionOutput && node.Kind != Kind::NamedRerouteDeclaration && node.OutputPin &&
-            (node.Kind == Kind::CustomHLSL || functionCall || node.SplitPins.empty()))
+        const bool mainOutput = node.Kind != Kind::FunctionOutput && node.Kind != Kind::NamedRerouteDeclaration &&
+                                node.OutputPin && (node.Kind == Kind::CustomHLSL || functionCall || node.SplitPins.empty());
+        const bool functionInput = node.Kind == Kind::FunctionInput;
+        const size_t inputRows = functionInput ? 0 : node.InputPins.size();
+        const size_t outputRows = (mainOutput ? 1 : 0) + (functionInput ? 0 : node.SplitPins.size());
+        const size_t rowCount = (std::max)(inputRows, outputRows);
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(ImGui::GetStyle().ItemSpacing.x, 6.0f));
+        for (size_t row = 0; row < rowCount; ++row)
         {
+            const float rowY = ImGui::GetCursorScreenPos().y;
+            const bool hasInput = row < inputRows;
+            if (hasInput)
+            {
+                const size_t i = row;
+                const uint64_t pin = node.InputPins[i];
+                const bool connected = frame.ConnectedPins.contains(pin);
+                MaterialGraphType type = MaterialGraph::InputType(node, i);
+                if (connected)
+                {
+                    const auto source = frame.InputSource.find(pin);
+                    if (source != frame.InputSource.end())
+                    {
+                        const auto found = frame.PinTypes.find(source->second);
+                        type = found != frame.PinTypes.end() ? found->second : type;
+                    }
+                }
+                // Material Output：マテリアルモードで使えないピンは灰色（接続も不可。既存の接続は無効になる）
+                const char* inactiveReason =
+                    node.Kind == Kind::Output && i < static_cast<size_t>(MaterialOutputPin::Count)
+                        ? MaterialGraph::OutputPinInactiveReason(static_cast<MaterialOutputPin>(i), document.Graph.Settings)
+                        : nullptr;
+                Nodes::BeginPin(Nodes::PinId(pin), Nodes::PinKind::Input);
+                Nodes::PinPivotAlignment(ImVec2(0.0f, 0.5f));
+                Nodes::PinPivotSize(ImVec2(0, 0));
+                const bool componentInput = MaterialGraph::IsComponentConstant(node.Kind) && node.Kind != Kind::Constant;
+                const char* inputName = componentInput ? ComponentName(i) : InputName(node, i);
+                // 未接続の汎用ピンは UE と同じく灰色、接続すると白
+                const ImU32 inputColor = componentInput ? ImGui::ColorConvertFloat4ToU32(ComponentColor(i))
+                                         : connected   ? PinColor(type)
+                                                       : GraphVisuals::ShadeColor(PinColor(type), 0.68f);
+                PinIcon(inactiveReason ? IM_COL32(90, 90, 96, 255) : inputColor, connected);
+                document.PinY[pin] = PinCenterY();
+                ImGui::SameLine(0.0f, 4.0f);
+                if (inactiveReason)
+                {
+                    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.42f, 0.42f, 0.45f, 1.0f));
+                    ImGui::TextUnformatted(inputName);
+                    ImGui::PopStyleColor();
+                }
+                else if (componentInput)
+                {
+                    ImGui::TextColored(ComponentColor(i), "%s", inputName);
+                }
+                else
+                {
+                    ImGui::TextColored(connected ? ImVec4(0.95f, 0.95f, 0.95f, 1.0f) : ImVec4(0.74f, 0.74f, 0.74f, 1.0f), "%s",
+                                       inputName);
+                }
+                Nodes::EndPin();
+                if (inactiveReason)
+                {
+                    CanvasTooltip("%s%s", inactiveReason, connected ? "\n（接続は残っていますが使われません）" : "");
+                }
+                else if (node.Kind == Kind::Output && i == static_cast<size_t>(MaterialOutputPin::Displacement))
+                {
+                    CanvasTooltip("高さマップの Texture Sample、または Noise / Fractal Noise などの式を直接接続します。\n"
+                                  "式は高さマップ（16 ビット、ベイク解像度）に自動で焼かれます。\n"
+                                  "値（0〜1）に Displacement Scale を掛け、頂点を法線方向に動かします（Nanite で動的に細分化）。");
+                }
+                else if (node.Kind == Kind::FlowMap && i == 1)
+                {
+                    CanvasTooltip("Linear の Texture Sample を接続します。R は U、G は V の流れです。\n"
+                                  "0.5 で停止、0.5 より小さいと負方向、大きいと正方向に流れます。");
+                }
+                // 未接続の Scalar ピン：横に数値ボックス（UE と同じ。接続すると隠れる）
+                if (!connected && MaterialGraph::IsComponentConstant(node.Kind))
+                {
+                    DrawComponentValueBox(document, node, i); // 定数の成分（UE の Constant の値）
+                }
+                else if (!connected && !inactiveReason && MaterialGraph::IsPinVectorEditable(node.Kind, i))
+                {
+                    DrawPinVectorBox(document, node, i);
+                }
+                else if (!connected && !inactiveReason && MaterialGraph::IsPinValueEditable(node.Kind, i))
+                {
+                    DrawPinValueBox(document, node, i);
+                }
+            }
+            if (row >= outputRows)
+            {
+                continue;
+            }
+            if (!(mainOutput && row == 0))
+            {
+                DrawSplitOutputPin(document, node, row - (mainOutput ? 1 : 0), frame, start.x, width, rowY, hasInput);
+                continue;
+            }
             const auto typeFound = frame.OutputTypes.find(node.Id);
             const auto type = typeFound != frame.OutputTypes.end() ? typeFound->second : MaterialGraphType::Numeric;
-            ImGui::SameLine(0.0f, 0.0f);
-            const float iconWidth = ImGui::GetTextLineHeight() * 0.72f;
             const char* outputName = functionCall ? node.FunctionOutputs[0].Name.c_str() : nullptr;
             const float outputLabelWidth = outputName ? ImGui::CalcTextSize(outputName).x + 4.0f : 0.0f;
-            ImGui::SetCursorScreenPos(ImVec2(
-                (std::max)(start.x + width - iconWidth - outputLabelWidth, ImGui::GetCursorScreenPos().x + 6.0f), start.y));
+            float x = start.x + width - PinIconWidth() - outputLabelWidth;
+            if (hasInput)
+            {
+                ImGui::SameLine(0.0f, 0.0f);
+                x = (std::max)(x, ImGui::GetCursorScreenPos().x + 12.0f);
+            }
+            ImGui::SetCursorScreenPos(ImVec2(x, rowY));
             Nodes::BeginPin(Nodes::PinId(node.OutputPin), Nodes::PinKind::Output);
             Nodes::PinPivotAlignment(ImVec2(1.0f, 0.5f));
             Nodes::PinPivotSize(ImVec2(0, 0));
@@ -2818,106 +2943,19 @@ namespace
                 ImGui::TextUnformatted(outputName);
                 ImGui::SameLine(0.0f, 4.0f);
             }
-            PinIcon(TypeColor(type), frame.ConnectedPins.contains(node.OutputPin));
+            PinIcon(PinColor(type), frame.ConnectedPins.contains(node.OutputPin));
             document.PinY[node.OutputPin] = PinCenterY();
             Nodes::EndPin();
             CanvasTooltip("出力: %s%s", TypeName(type),
                           document.Graph.CanSplitOutput(node.Id) ? "\n右クリック →「ピンを分割」で X / Y / Z / W に分けられます" : "");
-            headerBottom = (std::max)(headerBottom, ImGui::GetItemRectMax().y);
         }
-        ImGui::Dummy(ImVec2(width, 4.0f)); // ヘッダーの下の余白（ノード幅もここで確定）
+        ImGui::PopStyleVar();
 
-        // ---- 値の編集
-        DrawValueEditors(document, node, width);
-
-        // ---- 入力ピン（左）と、分割した出力ピン（右：UE の Split Struct Pin と同じ並び）
-        const size_t rowCount = node.Kind == Kind::FunctionInput ? 0 : (std::max)(node.InputPins.size(), node.SplitPins.size());
-        for (size_t i = 0; i < rowCount; ++i)
+        if (rowCount > 0)
         {
-            const float rowY = ImGui::GetCursorScreenPos().y;
-            if (i >= node.InputPins.size())
-            {
-                DrawSplitOutputPin(document, node, i, frame, start.x, width, rowY, false);
-                continue;
-            }
-            const uint64_t pin = node.InputPins[i];
-            const bool connected = frame.ConnectedPins.contains(pin);
-            MaterialGraphType type = MaterialGraph::InputType(node, i);
-            if (connected)
-            {
-                const auto source = frame.InputSource.find(pin);
-                if (source != frame.InputSource.end())
-                {
-                    const auto found = frame.PinTypes.find(source->second);
-                    type = found != frame.PinTypes.end() ? found->second : type;
-                }
-            }
-            // Material Output：マテリアルモードで使えないピンは灰色（接続も不可。既存の接続は無効になる）
-            const char* inactiveReason =
-                node.Kind == Kind::Output && i < static_cast<size_t>(MaterialOutputPin::Count)
-                    ? MaterialGraph::OutputPinInactiveReason(static_cast<MaterialOutputPin>(i), document.Graph.Settings)
-                    : nullptr;
-            Nodes::BeginPin(Nodes::PinId(pin), Nodes::PinKind::Input);
-            Nodes::PinPivotAlignment(ImVec2(0.0f, 0.5f));
-            Nodes::PinPivotSize(ImVec2(0, 0));
-            const bool componentInput = MaterialGraph::IsComponentConstant(node.Kind) && node.Kind != Kind::Constant;
-            const char* inputName = componentInput ? ComponentName(i) : InputName(node, i);
-            const ImU32 inputColor = componentInput ? ImGui::ColorConvertFloat4ToU32(ComponentColor(i)) : TypeColor(type);
-            PinIcon(inactiveReason ? IM_COL32(90, 90, 96, 255) : inputColor, connected);
-            document.PinY[pin] = PinCenterY();
-            ImGui::SameLine(0.0f, 4.0f);
-            if (inactiveReason)
-            {
-                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.42f, 0.42f, 0.45f, 1.0f));
-                ImGui::TextUnformatted(inputName);
-                ImGui::PopStyleColor();
-            }
-            else if (componentInput)
-            {
-                ImGui::TextColored(ComponentColor(i), "%s", inputName);
-            }
-            else if (connected)
-            {
-                ImGui::TextUnformatted(inputName);
-            }
-            else
-            {
-                ImGui::TextDisabled("%s", inputName);
-            }
-            Nodes::EndPin();
-            if (inactiveReason)
-            {
-                CanvasTooltip("%s%s", inactiveReason, connected ? "\n（接続は残っていますが使われません）" : "");
-            }
-            else if (node.Kind == Kind::Output && i == static_cast<size_t>(MaterialOutputPin::Displacement))
-            {
-                CanvasTooltip("高さマップの Texture Sample、または Noise / Fractal Noise などの式を直接接続します。\n"
-                              "式は高さマップ（16 ビット、ベイク解像度）に自動で焼かれます。\n"
-                              "値（0〜1）に Displacement Scale を掛け、頂点を法線方向に動かします（Nanite で動的に細分化）。");
-            }
-            else if (node.Kind == Kind::FlowMap && i == 1)
-            {
-                CanvasTooltip("Linear の Texture Sample を接続します。R は U、G は V の流れです。\n"
-                              "0.5 で停止、0.5 より小さいと負方向、大きいと正方向に流れます。");
-            }
-            // 未接続の Scalar ピン：横に数値ボックス（UE と同じ。接続すると隠れる）
-            if (!connected && MaterialGraph::IsComponentConstant(node.Kind))
-            {
-                DrawComponentValueBox(document, node, i); // 定数の成分（UE の Constant の値）
-            }
-            else if (!connected && !inactiveReason && MaterialGraph::IsPinVectorEditable(node.Kind, i))
-            {
-                DrawPinVectorBox(document, node, i);
-            }
-            else if (!connected && !inactiveReason && MaterialGraph::IsPinValueEditable(node.Kind, i))
-            {
-                DrawPinValueBox(document, node, i);
-            }
-            if (i < node.SplitPins.size())
-            {
-                DrawSplitOutputPin(document, node, i, frame, start.x, width, rowY, true);
-            }
+            ImGui::Dummy(ImVec2(0.0f, 1.0f));
         }
+        DrawValueEditors(document, node, width);
 
         // ---- プレビュー（高さを指定している場合は、残りの高さをプレビュー / 余白に使う）
         const float fixedHeight = NodeHeight(node);
@@ -2950,14 +2988,11 @@ namespace
             ImDrawList* background = Nodes::GetNodeBackgroundDrawList(id);
             const float inset = style.NodeBorderWidth * 0.5f;
             const ImVec2 headerMin(position.x + inset, position.y + inset);
-            const ImVec2 headerMax(position.x + size.x - inset, headerBottom + 3.0f);
+            const ImVec2 headerMax(position.x + size.x - inset, headerBottom + 4.0f);
             const ImU32 color = bypassed ? IM_COL32(70, 70, 70, 255) : Category(node.Kind).Color;
-            background->AddRectFilled(headerMin, headerMax, color, style.NodeRounding, ImDrawFlags_RoundCornersTop);
-            // 下に向かって少し暗くする（UE のヘッダーのグラデーション）
-            background->AddRectFilledMultiColor(ImVec2(headerMin.x, (headerMin.y + headerMax.y) * 0.5f), headerMax,
-                                                IM_COL32(0, 0, 0, 0), IM_COL32(0, 0, 0, 0), IM_COL32(0, 0, 0, 70),
-                                                IM_COL32(0, 0, 0, 70));
-            background->AddLine(ImVec2(headerMin.x, headerMax.y), headerMax, IM_COL32(0, 0, 0, 140), 1.0f);
+            GraphVisuals::DrawNodeShadow(background, position, ImVec2(position.x + size.x, position.y + size.y),
+                                         style.NodeRounding);
+            GraphVisuals::PaintHeader(background, headerMin, headerMax, color, style.NodeRounding);
         }
         DrawNodeComment(node);
         DrawNodeAnnotations(document, node, frame);
@@ -4643,20 +4678,17 @@ namespace
         RefreshDiagnostics(document);
         std::optional<std::pair<uint64_t, uint64_t>> connection;
         bool openFoldDialog = false;
-        // UE 風の配色（暗い背景、オレンジの選択枠）
-        Nodes::PushStyleColor(Nodes::StyleColor_Bg, ImVec4(0.09f, 0.09f, 0.10f, 1.0f));
-        Nodes::PushStyleColor(Nodes::StyleColor_Grid, ImVec4(1.0f, 1.0f, 1.0f, 0.05f));
-        Nodes::PushStyleColor(Nodes::StyleColor_NodeBg, ImVec4(0.11f, 0.11f, 0.12f, 0.96f));
-        Nodes::PushStyleColor(Nodes::StyleColor_NodeBorder, ImVec4(0.0f, 0.0f, 0.0f, 0.9f));
-        Nodes::PushStyleColor(Nodes::StyleColor_HovNodeBorder, ImVec4(0.85f, 0.85f, 0.85f, 0.8f));
-        Nodes::PushStyleColor(Nodes::StyleColor_SelNodeBorder, ImVec4(1.0f, 0.66f, 0.15f, 1.0f));
-        Nodes::PushStyleColor(Nodes::StyleColor_SelLinkBorder, ImVec4(1.0f, 0.66f, 0.15f, 1.0f));
+        // UE のマテリアルエディタの配色（灰色の方眼、黒い細枠のノード、オレンジの選択枠）
+        GraphVisuals::PushCanvasStyle(); // Bg / Grid / NodeBg / NodeBorder / HovNodeBorder / SelNodeBorder
+        Nodes::PushStyleColor(Nodes::StyleColor_SelLinkBorder, ImVec4(0.97f, 0.64f, 0.0f, 1.0f));
         Nodes::PushStyleColor(Nodes::StyleColor_Flow, ImVec4(1.0f, 0.80f, 0.35f, 1.0f));
         Nodes::PushStyleColor(Nodes::StyleColor_FlowMarker, ImVec4(1.0f, 0.80f, 0.35f, 1.0f));
-        Nodes::PushStyleVar(Nodes::StyleVar_NodePadding, ImVec4(8, 4, 8, 6));
-        Nodes::PushStyleVar(Nodes::StyleVar_NodeRounding, 6.0f);
-        Nodes::PushStyleVar(Nodes::StyleVar_SelectedNodeBorderWidth, 2.5f);
-        Nodes::PushStyleVar(Nodes::StyleVar_LinkStrength, 120.0f);
+        Nodes::PushStyleVar(Nodes::StyleVar_NodePadding, ImVec4(7, 4, 7, 6));
+        Nodes::PushStyleVar(Nodes::StyleVar_NodeRounding, 5.0f);
+        Nodes::PushStyleVar(Nodes::StyleVar_NodeBorderWidth, 1.0f);
+        Nodes::PushStyleVar(Nodes::StyleVar_HoveredNodeBorderWidth, 1.5f);
+        Nodes::PushStyleVar(Nodes::StyleVar_SelectedNodeBorderWidth, 2.0f);
+        Nodes::PushStyleVar(Nodes::StyleVar_LinkStrength, 110.0f);
         Nodes::PushStyleVar(Nodes::StyleVar_FlowDuration, 1.2f);
         Nodes::Begin("MaterialGraphCanvas");
         const float canvasFontDensity = CanvasFontDensity();
@@ -4793,7 +4825,7 @@ namespace
             const bool chained = chainLinks.contains(link.Id);
             const bool highlight = adjacent || chained;
             const bool dim = !frame.Selected.empty() && !highlight;
-            ImVec4 color = ImGui::ColorConvertU32ToFloat4(TypeColor(type));
+            ImVec4 color = ImGui::ColorConvertU32ToFloat4(PinColor(type));
             if (source != frame.PinOwner.end())
             {
                 const auto& components = source->second->SplitPins;
@@ -4803,8 +4835,8 @@ namespace
                     color = ComponentColor(static_cast<size_t>(component - components.begin()));
                 }
             }
-            color.w = dim ? 0.25f : (highlight ? 1.0f : 0.85f);
-            float thickness = adjacent ? 3.5f : (chained ? 2.75f : 2.0f);
+            color.w = dim ? 0.25f : (highlight ? 1.0f : 0.82f);
+            float thickness = adjacent ? 3.0f : (chained ? 2.5f : 1.75f); // UE のワイヤーは細め
             if (link.Id == document.InsertLinkHint)
             {
                 color = ImVec4(1.0f, 0.85f, 0.2f, 1.0f); // ここに挿入される
@@ -5313,7 +5345,7 @@ namespace
             ImGui::EndDragDropTarget();
         }
         SetCanvasFontDensity(1.0f);
-        Nodes::PopStyleVar(5);
+        Nodes::PopStyleVar(7);
         Nodes::PopStyleColor(9);
         if (document.FramesUntilFit > 0 && --document.FramesUntilFit == 0)
         {

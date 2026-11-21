@@ -2,6 +2,7 @@
 #include "virtualgeometrytraversal.h"
 #include <array>
 #include <string>
+#include <vector>
 
 namespace VirtualGeometryBinning
 {
@@ -46,5 +47,12 @@ namespace VirtualGeometryBinning
     GpuSceneBuffer& ArgumentBuffer();
     GpuSceneBuffer& CounterBuffer();
     uint32_t MaximumCommands();
+    // マテリアルごとの専用 PSO（MaterialGraphSpecialization）：BeginFrame の前に、専用 PSO で描く GPU マテリアル番号を渡す。
+    // そのビンはコンパクトなコマンド列から外れ、ArgumentBuffer の SpecializedCommandOffset(k) に 1 コマンドずつ書かれる
+    inline constexpr uint32_t MaxSpecializedMaterials = 64;
+    void SetSpecializedMaterials(const std::vector<uint32_t>& materials);
+    // このフレームで実際に分けたマテリアル（BeginFrame で決まる。順番 = k）
+    const std::vector<uint32_t>& SpecializedMaterials();
+    uint64_t SpecializedCommandOffset(uint32_t index);
     void Shutdown();
 } // 名前空間 VirtualGeometryBinning の終わり。

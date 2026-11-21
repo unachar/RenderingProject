@@ -41,6 +41,11 @@ struct MeshVertex
     uint2 item = 0;
     if (index < count)
     {
+#ifdef MG_SPECIALIZED_FILTER
+        // マテリアルの区画ごとに描く版（MaterialGraphPartitionCS）。Statistics は区画のレコード（+8 = 先頭）、
+        // Visible は区画ごとに並べ替えた列
+        index += Statistics.Load(8);
+#endif
         item = Visible[index];
         meshlet = Meshlets[item.y];
     }
