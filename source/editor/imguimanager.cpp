@@ -224,6 +224,7 @@ void ImGuiManager::Update()
         m_ShowGpuDrivenWindow = true;
         m_ShowVisibilityWindow = true;
         m_ShowMeshShaderWindow = true;
+        m_ShowMeshNodesWindow = true;
         m_ShowVirtualGeometryWindow = true;
         m_ShowCloudWindow = true;
         m_ShowTextureListWindow = true;

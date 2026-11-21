@@ -55,6 +55,7 @@ class ImGuiManager
     inline static bool m_ShowGpuDrivenWindow = false;
     inline static bool m_ShowVisibilityWindow = false;
     inline static bool m_ShowMeshShaderWindow = false;
+    inline static bool m_ShowMeshNodesWindow = false;
     inline static bool m_ShowVirtualGeometryWindow = false;
     inline static bool m_ShowCloudWindow = false;
     inline static bool m_ShowTextureListWindow = false;

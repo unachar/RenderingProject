@@ -174,7 +174,7 @@ static bool InitializePlaneBatches(ID3D12Device2* device, const D3D12_ROOT_SIGNA
     const CD3DX12_ROOT_SIGNATURE_DESC cullLayout(_countof(cullParameters), cullParameters);
     ComPtr<ID3DBlob> compute;
     if (!createRoot(cullLayout, g_PlaneCullRoot) ||
-        !CompileShader(L"shader/hlsl/PlaneChunkDispatchCS.hlsl", "main", "cs_6_0", compute))
+        !CompileShader(L"shader/hlsl/ChunkDispatchCS.hlsl", "main", "cs_6_0", compute))
     {
         return false;
     }

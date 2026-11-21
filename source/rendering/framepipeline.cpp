@@ -17,6 +17,7 @@
 #include "gpudriven/gpudrivenrenderer.h"
 #include "gpudriven/gpudrivenvalidation.h"
 #include "impostorrenderer.h"
+#include "meshnodes/meshnoderenderer.h"
 
 void FramePipeline::Execute()
 {
@@ -272,6 +273,21 @@ void FramePipeline::Execute()
                     SystemManager::DrawSystem(RenderPass::OverlayScene, false);
                     NiagaraScene::Draw();
                     ScenePasses::EndEditorSceneOverlayPass();
+                });
+
+            const auto meshNodes = graph.CreateLogicalResource("Mesh Nodes Preview");
+            graph.AddPass(
+                "Mesh Nodes Preview",
+                [meshNodes](RenderGraph::PassBuilder& builder) {
+                    builder.Write(meshNodes);
+                },
+                [](ID3D12GraphicsCommandList* passCommandList) {
+                    RenderProfiler::ScopedEvent profile("Mesh Nodes Preview", passCommandList);
+                    if (GPUDrivenValidation::IsGpuValidationRun())
+                    {
+                        return;
+                    }
+                    MeshNodeRenderer::Execute(passCommandList);
                 });
 
             graph.AddPass(

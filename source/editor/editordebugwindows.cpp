@@ -4,6 +4,7 @@
 #include "gpudriven/gpudrivenrenderer.h"
 #include "visibility/gpuvisibility.h"
 #include "meshshader/meshshaderrenderer.h"
+#include "meshnodes/meshnoderenderer.h"
 #include "virtualgeometry/virtualgeometrydebug.h"
 #include "cloud/cloudrenderer.h"
 #include "imguimanager.h"
@@ -129,6 +130,7 @@ void ImGuiManager::DrawRenderFeatureWindows()
         {"gpu_driven", "GPU Driven Rendering", &m_ShowGpuDrivenWindow, GPUDrivenRenderer::DrawDebug},
         {"visibility", "Visibility", &m_ShowVisibilityWindow, GPUVisibility::DrawDebug},
         {"mesh_shader", "Mesh Shader", &m_ShowMeshShaderWindow, MeshShaderRenderer::DrawDebug},
+        {"mesh_nodes", "Mesh Nodes", &m_ShowMeshNodesWindow, MeshNodeRenderer::DrawDebug},
         {"virtual_geometry", "Nanite / LOD", &m_ShowVirtualGeometryWindow, VirtualGeometryDebug::DrawControls},
         {"clouds", "プロシージャルクラウド", &m_ShowCloudWindow, CloudRenderer::DrawDebugUI},
         {"textures", "テクスチャ一覧", &m_ShowTextureListWindow, DrawTextureListContent},

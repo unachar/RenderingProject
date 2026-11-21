@@ -1,12 +1,16 @@
 #include "pch.h"
 #include "graphicslog.h"
+#include <atomic>
 #include <chrono>
 #include <cstdlib>
 
 void WriteGraphicsLog(const char* format, ...)
 {
+    // 起動ごとに上書きする。プロセス内の最初の書き込みだけ "w"、以降は同じ起動内の追記。
+    static std::atomic<bool> firstWrite{true};
+    const char* openMode = firstWrite.exchange(false) ? "w" : "a";
     FILE* fp = nullptr;
-    fopen_s(&fp, "Data/Logs/init_log.txt", "a");
+    fopen_s(&fp, "Data/Logs/init_log.txt", openMode);
     if (!fp)
     {
         return;

@@ -38,6 +38,7 @@
 #include "graphicsdevice.h"
 #include "gpumemorybudget.h"
 #include "meshshader/meshshaderrenderer.h"
+#include "meshnodes/meshnoderenderer.h"
 #include "rendertargets.h"
 #include "scenepasses.h"
 #include "raytracing.h"
@@ -153,6 +154,19 @@ bool GraphicsDevice::Init(HWND hwnd)
         }
     }
 
+    // Mesh Nodes のプレビュー検証用。実験機能はデバイス作成前に有効化する必要がある（開発者モードが必要）。
+    // 既存の描画経路へ影響しないよう、環境変数で明示した場合だけ有効にする。
+    char meshNodesPreview[8]{};
+    if (GetEnvironmentVariableA("DX12_MESH_NODES_PREVIEW", meshNodesPreview, sizeof(meshNodesPreview)) &&
+        atoi(meshNodesPreview) != 0)
+    {
+        const UUID experimentalFeatures[] = {D3D12ExperimentalShaderModels, D3D12StateObjectsExperiment};
+        const HRESULT experimentalResult =
+            D3D12EnableExperimentalFeatures(_countof(experimentalFeatures), experimentalFeatures, nullptr, nullptr);
+        WriteGraphicsLog("Mesh nodes preview: D3D12EnableExperimentalFeatures hr=0x%08X\n",
+                         static_cast<unsigned>(experimentalResult));
+    }
+
     WriteGraphicsLog("Step: D3D12CreateDevice\n");
     ComPtr<IDXGIFactory6> adapterFactory;
     ComPtr<IDXGIAdapter1> selectedAdapter;
@@ -228,6 +242,18 @@ bool GraphicsDevice::Init(HWND hwnd)
         g_FeatureCapabilities.SamplerFeedback =
             options7.SamplerFeedbackTier != D3D12_SAMPLER_FEEDBACK_TIER_NOT_SUPPORTED;
     }
+    D3D12_FEATURE_DATA_D3D12_OPTIONS21 options21{};
+    const bool options21Queried =
+        SUCCEEDED(m_Device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS21, &options21, sizeof(options21)));
+    if (options21Queried)
+    {
+        g_FeatureCapabilities.WorkGraphs = options21.WorkGraphsTier >= D3D12_WORK_GRAPHS_TIER_1_0;
+        g_FeatureCapabilities.MeshNodes = options21.WorkGraphsTier >= D3D12_WORK_GRAPHS_TIER_1_1;
+    }
+    WriteGraphicsLog("Feature capabilities: work_graphs=%u mesh_nodes=%u work_graphs_tier=%d options21_queried=%u\n",
+                     static_cast<unsigned>(g_FeatureCapabilities.WorkGraphs),
+                     static_cast<unsigned>(g_FeatureCapabilities.MeshNodes), static_cast<int>(options21.WorkGraphsTier),
+                     static_cast<unsigned>(options21Queried));
     D3D12_FEATURE_DATA_D3D12_OPTIONS4 options4{};
     D3D12_FEATURE_DATA_SHADER_MODEL shaderModel{D3D_SHADER_MODEL_6_2};
     if (SUCCEEDED(m_Device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS4, &options4, sizeof(options4))) &&
@@ -737,6 +763,7 @@ void GraphicsDevice::Uninit()
     GpuScene::Shutdown();
     WriteGraphicsLog("Shutdown: release mesh shader pipeline\n");
     MeshShaderPipeline::Shutdown();
+    MeshNodeRenderer::Shutdown();
     LightInstanceBuilder::Shutdown();
     WriteGraphicsLog("Shutdown: release MegaLights\n");
     MegaLights::Shutdown();
