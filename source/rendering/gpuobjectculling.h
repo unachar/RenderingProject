@@ -99,6 +99,33 @@ class GpuObjectCulling final
         const UINT64 offset = (static_cast<UINT64>(s.Views[view].Offset) + entity) * sizeof(uint64_t);
         commandList->SetPredication(s.Predicates.Get(), offset, D3D12_PREDICATION_OP_EQUAL_ZERO);
         s.PredicationActive = true;
+        s.ActiveOffset = offset;
+    }
+
+    // Work Graph（DispatchGraph）用：SetPredication で条件付きにせず、述語の値をグラフ自身が GPU で読んで判定する。
+    // Begin で張った述語を外し、述語バッファをシェーダーで読める状態にして、そのエンティティの述語（uint64、
+    // 0 = 描かない）のアドレスを返す。DispatchGraph の後に ResumePredication で元に戻す。Begin していなければ 0
+    static D3D12_GPU_VIRTUAL_ADDRESS SuspendPredicationForShader(ID3D12GraphicsCommandList* commandList)
+    {
+        auto& s = S();
+        if (!s.PredicationActive || !commandList || !s.Predicates)
+        {
+            return 0;
+        }
+        commandList->SetPredication(nullptr, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
+        TransitionPredicates(commandList, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        return s.Predicates->GetGPUVirtualAddress() + s.ActiveOffset;
+    }
+
+    static void ResumePredication(ID3D12GraphicsCommandList* commandList)
+    {
+        auto& s = S();
+        if (!s.PredicationActive || !commandList || !s.Predicates)
+        {
+            return;
+        }
+        EnsurePredicationState(commandList);
+        commandList->SetPredication(s.Predicates.Get(), s.ActiveOffset, D3D12_PREDICATION_OP_EQUAL_ZERO);
     }
 
     static void End(ID3D12GraphicsCommandList* commandList)
@@ -219,6 +246,7 @@ class GpuObjectCulling final
         uint32_t Stride = 0; // ビュー1つの要素数（uint2）
         vector<ViewEntry> Views;
         bool PredicationActive = false;
+        UINT64 ActiveOffset = 0; // Begin で張った述語のバイトオフセット
         bool CameraReadbackQueued = false;
         UINT64 LatestReadbackFence = 0;
         vector<uint8_t> CpuVisible;

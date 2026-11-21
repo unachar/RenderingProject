@@ -13,11 +13,13 @@
 #define MESHLET_MESH_NODE
 #include "MeshletMS.hlsl"
 
-// NVIDIA のプレビュードライバー対策：計算ノードの最大グリッドは 65535 x 2（VG と同じ。詳細は
-// VirtualGeometryMeshNodes.hlsl）。クラスターではなくメッシュレットを 131070 個ずつのチャンクで処理する
-#define ML_CLASSIFY_MAX_X 65535
-#define ML_CLASSIFY_MAX_Y 2
-#define ML_CHUNK_ITEMS (ML_CLASSIFY_MAX_X * ML_CLASSIFY_MAX_Y)
+// NVIDIA のプレビュードライバー対策：計算ノードの「最大グループ数 × 出力レコード数」を 131072 以下にする
+// （詳細は VirtualGeometryMeshNodes.hlsl）。メッシュレットを 131070 個ずつのチャンクで処理し、
+// 振り分けノードは 1 スレッド = メッシュレット 1 個（64 スレッド × 最大 2048 グループ）
+#define ML_CLASSIFY_THREADS 64
+#define ML_CLASSIFY_MAX_GROUPS 2048
+// チャンクの大きさは C++ の VirtualGeometryMeshNodes::ChunkClusters と一致させる
+#define ML_CHUNK_ITEMS (65535 * 2)
 
 // CPU 入力レコード（C++ の VirtualGeometryMeshNodes::DispatchPipline と一致させる）
 struct MLLaunchRecord
@@ -29,8 +31,8 @@ struct MLLaunchRecord
 struct MLClassifyRecord
 {
     uint3 Grid : SV_DispatchGrid;
-    uint Base;  // このチャンクの先頭の可視番号
-    uint Count; // 描く総数（容量で切った後）
+    uint Base; // このチャンクの先頭の可視番号
+    uint End;  // このチャンクの終わり（含まない。容量で切った後）
 };
 
 [Shader("node")]
@@ -47,10 +49,9 @@ void VGLaunch(DispatchNodeInputRecord<MLLaunchRecord> input,
     GroupNodeOutputRecords<MLClassifyRecord> record = classify.GetGroupNodeOutputRecords(items != 0 ? 1 : 0);
     if (items != 0)
     {
-        const uint x = min(items, (uint)ML_CLASSIFY_MAX_X);
-        record.Get().Grid = uint3(x, (items + x - 1) / x, 1);
+        record.Get().Grid = uint3((items + ML_CLASSIFY_THREADS - 1) / ML_CLASSIFY_THREADS, 1, 1);
         record.Get().Base = base;
-        record.Get().Count = count;
+        record.Get().End = base + items;
     }
     record.OutputComplete();
 }
@@ -78,19 +79,20 @@ uint MLMaterialSlot(uint material)
     return 0;
 }
 
-// 1 グループ = メッシュレット 1 個。可視なら、マテリアルの区画の mesh node へ 1 レコードを送る
+// 1 スレッド = メッシュレット 1 個（64 個 / グループ。以前は 1 スレッドのグループで 1 個ずつ処理していた）。
+// 可視なら、マテリアルの区画の mesh node へ 1 レコードを送る
 // （従来のマテリアル区画への並べ替え MaterialGraphPartitionCS と、区画ごとの ExecuteIndirect の代わり）
 [Shader("node")]
 [NodeLaunch("broadcasting")]
-[NodeMaxDispatchGrid(ML_CLASSIFY_MAX_X, ML_CLASSIFY_MAX_Y, 1)]
-[NumThreads(1, 1, 1)]
+[NodeMaxDispatchGrid(ML_CLASSIFY_MAX_GROUPS, 1, 1)]
+[NumThreads(ML_CLASSIFY_THREADS, 1, 1)]
 [NodeId("VGClassify", 0)]
-void VGClassify(DispatchNodeInputRecord<MLClassifyRecord> input, uint3 group : SV_GroupID,
-                [MaxRecords(1)] [NodeId("VGRaster")] [NodeArraySize(ML_SLOT_ARRAY_SIZE)] [AllowSparseNodes]
-                NodeOutputArray<MLRasterRecord> raster)
+void VGClassify(DispatchNodeInputRecord<MLClassifyRecord> input, uint3 group : SV_GroupID, uint lane : SV_GroupIndex,
+                [MaxRecords(ML_CLASSIFY_THREADS)] [NodeId("VGRaster")] [NodeArraySize(ML_SLOT_ARRAY_SIZE)]
+                [AllowSparseNodes] NodeOutputArray<MLRasterRecord> raster)
 {
-    const uint index = input.Get().Base + group.x + group.y * input.Get().Grid.x;
-    const bool active = index < input.Get().Count;
+    const uint index = input.Get().Base + group.x * ML_CLASSIFY_THREADS + lane;
+    const bool active = index < input.Get().End;
     uint slot = 0;
 #if VG_SLOT_COUNT > 0
     if (active)
@@ -98,10 +100,32 @@ void VGClassify(DispatchNodeInputRecord<MLClassifyRecord> input, uint3 group : S
         slot = MLMaterialSlot(Instances[Visible[index].x].MaterialIndex);
     }
 #endif
-    GroupNodeOutputRecords<MLRasterRecord> record = raster[slot].GetGroupNodeOutputRecords(active ? 1 : 0);
+    // 送るものをグループ内で詰め、グループ単位のレコード（動作実績のある形）でまとめて送る。
+    // 区画（専用 PSO）があるときは、区画ごとにグループ内で一様なループで送る
+#if VG_SLOT_COUNT > 0
+    for (uint target = 0; target <= VG_SLOT_COUNT; ++target)
+    {
+        const bool mine = active && slot == target;
+        uint position, total;
+        MeshNodeCompact(mine, lane, position, total);
+        if (total != 0)
+        {
+            GroupNodeOutputRecords<MLRasterRecord> records = raster[target].GetGroupNodeOutputRecords(total);
+            if (mine)
+            {
+                records.Get(position).VisibleIndex = index;
+            }
+            records.OutputComplete();
+        }
+    }
+#else
+    uint position, total;
+    MeshNodeCompact(active, lane, position, total);
+    GroupNodeOutputRecords<MLRasterRecord> records = raster[0].GetGroupNodeOutputRecords(total);
     if (active)
     {
-        record.Get().VisibleIndex = index;
+        records.Get(position).VisibleIndex = index;
     }
-    record.OutputComplete();
+    records.OutputComplete();
+#endif
 }

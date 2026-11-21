@@ -545,7 +545,17 @@ bool MeshShaderPipeline::Draw(ID3D12GraphicsCommandList* commandList, const Geom
     {
         const UINT first = 0;
         commandList->SetGraphicsRoot32BitConstants(13, 1, &first, 15);
-        nodesDispatched = VirtualGeometryMeshNodes::DispatchPipline(commandList, nodeVariant, meshletCount);
+        // タイル単位のカリング（GPU のオブジェクトカリングの述語）もグラフの中で判定する。
+        // 述語付き（SetPredication）の DispatchGraph はプレビュードライバーで GPU がハングしたため使わず、
+        // 述語の値をルート 9（t0 space2。使う側が毎回設定するインスタンス用の枠）で渡して起動ノードが読む
+        const D3D12_GPU_VIRTUAL_ADDRESS predicate = GpuObjectCulling::SuspendPredicationForShader(commandList);
+        if (predicate)
+        {
+            commandList->SetGraphicsRootShaderResourceView(9, predicate);
+        }
+        nodesDispatched = VirtualGeometryMeshNodes::DispatchPipline(commandList, nodeVariant, meshletCount, true,
+                                                                    predicate ? 1u : 0u);
+        GpuObjectCulling::ResumePredication(commandList);
         if (nodesDispatched)
         {
             ++g_Statistics.Pages;

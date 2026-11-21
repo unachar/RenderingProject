@@ -390,6 +390,16 @@ namespace VirtualGeometryMeshNodes
             {
                 defines.push_back({L"GD_VISIBILITY", L"1"});
             }
+            // 三角形を詰め直す mesh node（GPU 駆動・地形）は、固定機能が背面を捨てる PSO のときだけ
+            // シェーダーでも先に背面を捨てる（CreateGraph の固定機能と同じ判定。表は時計回り）
+            {
+                const D3D12_RASTERIZER_DESC& rasterizer =
+                    IsTerrain(variant) ? Data().Terrain.Rasterizer : Data().Desc.Rasterizer;
+                const bool cullBack = (variant == Variant::GpuDrivenOccluder ||
+                                       rasterizer.CullMode == D3D12_CULL_MODE_BACK) &&
+                                      !rasterizer.FrontCounterClockwise;
+                defines.push_back({L"MESH_NODE_CULL_BACK", cullBack ? L"1" : L"0"});
+            }
             if (!materials.empty())
             {
                 std::wstring table;
@@ -983,7 +993,8 @@ namespace VirtualGeometryMeshNodes
         return graph ? graph->Materials : Data().EmptyMaterials;
     }
 
-    bool DispatchPipline(ID3D12GraphicsCommandList* list, Variant variant, uint32_t maxClusters, bool initialize)
+    bool DispatchPipline(ID3D12GraphicsCommandList* list, Variant variant, uint32_t maxClusters, bool initialize,
+                         uint32_t launchFlags)
     {
         auto& state = Data();
         const auto& graph = state.Graphs[Index(variant)];
@@ -1027,14 +1038,19 @@ namespace VirtualGeometryMeshNodes
         // 実際の可視クラスター数は VGLaunch が GPU で読み、クラスターの無いチャンクは何もしない
         // メッシュレット経路のレコードは {チャンク, 可視リストの容量}（MeshletMeshNodes.hlsl の MLLaunchRecord）
         const uint32_t chunks = (std::max)(1u, (maxClusters + ChunkClusters - 1) / ChunkClusters);
-        const uint32_t stride = UsesCapacityRecord(variant) ? 2u : 1u;
-        std::array<uint32_t, MaxChunks * 2> records{};
+        // 地形のレコードは {チャンク, メッシュレット数, 起動フラグ}（TerrainMeshNodes.hlsl の TNLaunchRecord）
+        const uint32_t stride = IsTerrain(variant) ? 3u : UsesCapacityRecord(variant) ? 2u : 1u;
+        std::array<uint32_t, MaxChunks * 3> records{};
         for (uint32_t chunk = 0; chunk < chunks; ++chunk)
         {
             records[chunk * stride] = chunk;
-            if (stride == 2)
+            if (stride >= 2)
             {
                 records[chunk * stride + 1] = maxClusters;
+            }
+            if (stride == 3)
+            {
+                records[chunk * stride + 2] = launchFlags;
             }
         }
         D3D12_DISPATCH_GRAPH_DESC dispatch{};

@@ -444,6 +444,137 @@ namespace
         return true;
     }
 
+    // ---- 変形のディスパッチをフレームの中でまとめて記録する ----
+    // チャンク Plane のタイルの読み込み・高さマップのミップ更新では、多数のタイルを同じフレームで作り直す。
+    // 以前はタイルごとに「遷移 → 変形 CS → UAV バリア → 境界 CS → 遷移を戻す」を記録しており、共有の
+    // 高さマップ・元の頂点・プールのバッファを毎回遷移させるので GPU がタイルごとに直列化していた。
+    // ここでは遷移を重複なしで 1 回にまとめ、全タイルの変形 CS → UAV バリア 1 回 → 全タイルの境界 CS → 遷移を戻す
+    // の順に記録する（各タイルはプールの別の範囲に書くので、変形 CS どうしの間にバリアは要らない）
+    struct PendingDispatch
+    {
+        D3D12_GPU_VIRTUAL_ADDRESS Base = 0;
+        D3D12_GPU_VIRTUAL_ADDRESS Current = 0;
+        D3D12_GPU_VIRTUAL_ADDRESS Previous = 0;
+        D3D12_GPU_VIRTUAL_ADDRESS Constants = 0;
+        D3D12_GPU_VIRTUAL_ADDRESS Bounds = 0; // 0 = 境界を作らない
+        UINT Descriptor = 0;
+        UINT Groups = 0;
+        UINT Meshlets = 0;
+    };
+
+    struct PendingTransition
+    {
+        ID3D12Resource* Resource = nullptr;
+        D3D12_RESOURCE_STATES Before = D3D12_RESOURCE_STATE_COMMON;
+        D3D12_RESOURCE_STATES After = D3D12_RESOURCE_STATE_COMMON;
+    };
+
+    std::vector<PendingDispatch> g_PendingDispatches;
+    std::vector<PendingTransition> g_PendingTransitions;      // 変形 CS の前に張り、最後に戻す
+    std::vector<PendingTransition> g_PendingBoundsTransitions; // 境界 CS の前に張り、最後に戻す
+    std::vector<ID3D12Resource*> g_PendingBoundsUav;           // 境界 CS の前の UAV バリア（変形 CS の書き込み待ち）
+
+    void AddPendingTransition(std::vector<PendingTransition>& list, ID3D12Resource* resource,
+                              D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after)
+    {
+        for (const auto& item : list)
+        {
+            if (item.Resource == resource)
+            {
+                return; // 同じリソースは 1 回だけ遷移させる（このフレームのディスパッチはすべて同じ状態で使う）
+            }
+        }
+        list.push_back({resource, before, after});
+    }
+
+    void FlushPendingDispatches(ID3D12GraphicsCommandList* commandList)
+    {
+        if (g_PendingDispatches.empty())
+        {
+            g_PendingTransitions.clear();
+            g_PendingBoundsTransitions.clear();
+            g_PendingBoundsUav.clear();
+            return;
+        }
+        RenderProfiler::ScopedEvent profile("Procedural Vertex Dispatches", commandList);
+        std::vector<D3D12_RESOURCE_BARRIER> barriers;
+        barriers.reserve(g_PendingTransitions.size() + g_PendingBoundsTransitions.size() + g_PendingBoundsUav.size());
+        for (const auto& item : g_PendingTransitions)
+        {
+            barriers.push_back(CD3DX12_RESOURCE_BARRIER::Transition(item.Resource, item.Before, item.After));
+        }
+        if (!barriers.empty())
+        {
+            commandList->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
+        }
+        auto* heap = FrameConstants::GetCbvHeap();
+        ID3D12DescriptorHeap* heaps[]{heap};
+        commandList->SetDescriptorHeaps(1, heaps);
+        commandList->SetComputeRootSignature(g_Root.Get());
+        commandList->SetPipelineState(g_Pipeline.Get());
+        const UINT increment =
+            GraphicsDevice::GetDevice()->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        const auto bind = [&](const PendingDispatch& item, D3D12_GPU_VIRTUAL_ADDRESS output) {
+            commandList->SetComputeRootShaderResourceView(0, item.Base);
+            commandList->SetComputeRootUnorderedAccessView(1, item.Current);
+            commandList->SetComputeRootUnorderedAccessView(2, output);
+            commandList->SetComputeRootConstantBufferView(3, item.Constants);
+            commandList->SetComputeRootDescriptorTable(
+                4, CD3DX12_GPU_DESCRIPTOR_HANDLE(heap->GetGPUDescriptorHandleForHeapStart(), item.Descriptor, increment));
+        };
+        bool anyBounds = false;
+        for (const auto& item : g_PendingDispatches)
+        {
+            bind(item, item.Previous);
+            commandList->Dispatch((min)(item.Groups, 65535u), (item.Groups + 65534u) / 65535u, 1);
+            anyBounds |= item.Bounds != 0;
+        }
+        barriers.clear();
+        if (anyBounds)
+        {
+            for (ID3D12Resource* resource : g_PendingBoundsUav)
+            {
+                barriers.push_back(CD3DX12_RESOURCE_BARRIER::UAV(resource));
+            }
+            for (const auto& item : g_PendingBoundsTransitions)
+            {
+                barriers.push_back(CD3DX12_RESOURCE_BARRIER::Transition(item.Resource, item.Before, item.After));
+            }
+            commandList->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
+            commandList->SetPipelineState(g_MeshletBoundsPipeline.Get());
+            const UINT page = MeshDispatch::GroupsPerPage;
+            for (const auto& item : g_PendingDispatches)
+            {
+                if (item.Bounds)
+                {
+                    // 境界の出力は u1（ルート 2）
+                    bind(item, item.Bounds);
+                    commandList->Dispatch((min)(item.Meshlets, page), (item.Meshlets + page - 1) / page, 1);
+                }
+            }
+        }
+        barriers.clear();
+        for (const auto* list : {&g_PendingTransitions, &g_PendingBoundsTransitions})
+        {
+            if (list == &g_PendingBoundsTransitions && !anyBounds)
+            {
+                continue;
+            }
+            for (const auto& item : *list)
+            {
+                barriers.push_back(CD3DX12_RESOURCE_BARRIER::Transition(item.Resource, item.After, item.Before));
+            }
+        }
+        if (!barriers.empty())
+        {
+            commandList->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
+        }
+        g_PendingDispatches.clear();
+        g_PendingTransitions.clear();
+        g_PendingBoundsTransitions.clear();
+        g_PendingBoundsUav.clear();
+    }
+
     // triangleList：非インデックスの三角形リスト（プリミティブ）。三角形ごとに細分化し、法線も高さから作り直す。
     // 戻り値：細分化した（grid > 1）か
     bool DispatchGeometry(ID3D12GraphicsCommandList* commandList, const GeometryKey& key, ID3D12Resource* base,
@@ -634,66 +765,49 @@ namespace
         D3D12_HEAP_PROPERTIES heapProperties{};
         base->GetHeapProperties(&heapProperties, nullptr);
         const bool uploadBase = heapProperties.Type == D3D12_HEAP_TYPE_UPLOAD;
-        vector<D3D12_RESOURCE_BARRIER> barriers;
+        // 記録は FlushPendingDispatches がまとめて行う（PrepareFrame の最後。遷移は重複なしで 1 回）
+        (void)commandList;
         if (useDisplacement)
         {
-            barriers.push_back(CD3DX12_RESOURCE_BARRIER::Transition(heightMap.Get(),
-                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE));
+            AddPendingTransition(g_PendingTransitions, heightMap.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                                 D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE |
+                                     D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         }
         if (!uploadBase)
         {
-            barriers.push_back(CD3DX12_RESOURCE_BARRIER::Transition(
-                base, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE));
+            AddPendingTransition(g_PendingTransitions, base, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
+                                 D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         }
-        barriers.push_back(CD3DX12_RESOURCE_BARRIER::Transition(geometry.Current.Get(),
-                                                                D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
-                                                                D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+        AddPendingTransition(g_PendingTransitions, geometry.Current.Get(),
+                             D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         if (geometry.Previous)
         {
-            barriers.push_back(CD3DX12_RESOURCE_BARRIER::Transition(geometry.Previous.Get(),
-                D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+            AddPendingTransition(g_PendingTransitions, geometry.Previous.Get(),
+                                 D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         }
-        commandList->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
-        commandList->SetComputeRootSignature(g_Root.Get());
-        commandList->SetPipelineState(g_Pipeline.Get());
-        commandList->SetComputeRootShaderResourceView(0, view.BufferLocation);
-        const auto currentAddress = geometry.Current->GetGPUVirtualAddress() + geometry.VertexOffset;
-        commandList->SetComputeRootUnorderedAccessView(1, currentAddress);
-        commandList->SetComputeRootUnorderedAccessView(2, geometry.Previous
-            ? geometry.Previous->GetGPUVirtualAddress() : currentAddress);
-        commandList->SetComputeRootConstantBufferView(3, constantAddress);
-        ID3D12DescriptorHeap* heaps[]{heap};
-        commandList->SetDescriptorHeaps(1, heaps);
-        const UINT increment = GraphicsDevice::GetDevice()->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-        const UINT descriptor = useDisplacement ? static_cast<UINT>(texture)
-                                                : static_cast<UINT>(TextureManager::GetDefaultTextureIndex());
-        commandList->SetComputeRootDescriptorTable(4,
-            CD3DX12_GPU_DESCRIPTOR_HANDLE(heap->GetGPUDescriptorHandleForHeapStart(), descriptor, increment));
-        const UINT groups = (constants.Geometry.x + 63u) / 64u;
-        commandList->Dispatch((min)(groups, 65535u), (groups + 65534u) / 65535u, 1);
+        PendingDispatch pending;
+        pending.Base = view.BufferLocation;
+        pending.Current = geometry.Current->GetGPUVirtualAddress() + geometry.VertexOffset;
+        pending.Previous = geometry.Previous ? geometry.Previous->GetGPUVirtualAddress() : pending.Current;
+        pending.Constants = constantAddress;
+        pending.Descriptor = useDisplacement ? static_cast<UINT>(texture)
+                                             : static_cast<UINT>(TextureManager::GetDefaultTextureIndex());
+        pending.Groups = (constants.Geometry.x + 63u) / 64u;
         geometry.MeshletBoundsValid = buildBounds;
         if (buildBounds)
         {
-            const D3D12_RESOURCE_BARRIER prepareBounds[] = {
-                CD3DX12_RESOURCE_BARRIER::UAV(geometry.Current.Get()),
-                CD3DX12_RESOURCE_BARRIER::Transition(geometry.MeshletBounds.Get(),
-                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)};
-            commandList->ResourceBarrier(_countof(prepareBounds), prepareBounds);
-            commandList->SetPipelineState(g_MeshletBoundsPipeline.Get());
-            commandList->SetComputeRootUnorderedAccessView(2,
-                geometry.MeshletBounds->GetGPUVirtualAddress() + geometry.BoundsOffset);
-            const UINT page = MeshDispatch::GroupsPerPage;
-            commandList->Dispatch((min)(meshletCount, page), (meshletCount + page - 1) / page, 1);
-            barriers.push_back(CD3DX12_RESOURCE_BARRIER::Transition(geometry.MeshletBounds.Get(),
-                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+            pending.Bounds = geometry.MeshletBounds->GetGPUVirtualAddress() + geometry.BoundsOffset;
+            pending.Meshlets = meshletCount;
+            if (std::find(g_PendingBoundsUav.begin(), g_PendingBoundsUav.end(), geometry.Current.Get()) ==
+                g_PendingBoundsUav.end())
+            {
+                g_PendingBoundsUav.push_back(geometry.Current.Get());
+            }
+            AddPendingTransition(g_PendingBoundsTransitions, geometry.MeshletBounds.Get(),
+                                 D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         }
-        for (auto& barrier : barriers)
-        {
-            swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
-        }
-        commandList->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
-        history = {view.BufferLocation, constants.Current, motion.Time, true};
+        g_PendingDispatches.push_back(pending);
+        history ={view.BufferLocation, constants.Current, motion.Time, true};
         geometry.Revision = g_Revision;
         geometry.HeightMap = std::move(heightMap);
         geometry.StaticTexture = staticDisplacement ? texture : -1;
@@ -1048,6 +1162,8 @@ void VertexDeformation::PrepareFrame(ID3D12GraphicsCommandList* commandList, UIN
             }
         }
     }
+    // このフレームに作り直したタイル・メッシュの変形をまとめて記録する
+    FlushPendingDispatches(commandList);
     // Nanite で描けるかが変わったエンティティは GPU シーンの対応可否（SupportsEntity）を判定し直す
     for (EntityID entity : candidates)
     {

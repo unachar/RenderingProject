@@ -1182,6 +1182,9 @@ void GPUDrivenRenderer::Draw(ID3D12GraphicsCommandList* commands)
             Camera::GetCameraMatrices(Camera::GetCameraEntity(), view, projection);
             constants.View = XMMatrixTranspose(view);
             constants.Projection = XMMatrixTranspose(projection);
+            // mesh nodes の微小三角形カリング（画素の中心を覆わない三角形を捨てる）が使う描画先の大きさ
+            constants.ViewportSize = {static_cast<float>(GraphicsDevice::GetSceneWidth()),
+                                      static_cast<float>(GraphicsDevice::GetSceneHeight())};
             const auto cameraEntity = Camera::GetCameraEntity();
             if (ComponentManager::HasComponent<TransformComponent>(cameraEntity))
             {
@@ -1377,6 +1380,8 @@ void GPUDrivenRenderer::BuildHiZ(ID3D12GraphicsCommandList* commands)
             ConstantBuffer3D constants{};
             constants.View = XMMatrixTranspose(view);
             constants.Projection = XMMatrixTranspose(projection);
+            constants.ViewportSize = {static_cast<float>(GraphicsDevice::GetSceneWidth()),
+                                      static_cast<float>(GraphicsDevice::GetSceneHeight())};
             list->SetGraphicsRootDescriptorTable(1, FrameConstants::AllocateTransientConstantBuffer(constants));
             list->SetGraphicsRootShaderResourceView(2, GpuScene::InstanceBuffer()->GetGPUVirtualAddress());
             list->SetGraphicsRootShaderResourceView(3, GpuScene::MaterialBuffer()->GetGPUVirtualAddress());
@@ -1477,6 +1482,8 @@ void GPUDrivenRenderer::DrawVelocity(ID3D12GraphicsCommandList* commands)
     Camera::GetCameraMatrices(Camera::GetCameraEntity(), view, projection);
     constants.View = XMMatrixTranspose(view);
     constants.Projection = XMMatrixTranspose(projection);
+    constants.ViewportSize = {static_cast<float>(GraphicsDevice::GetSceneWidth()),
+                              static_cast<float>(GraphicsDevice::GetSceneHeight())};
     constants.PreviousViewProjection =
         XMMatrixTranspose(XMLoadFloat4x4(&GraphicsDevice::GetPreviousViewMatrix()) *
                           XMLoadFloat4x4(&GraphicsDevice::GetPreviousProjectionMatrix()));

@@ -106,12 +106,6 @@ float SampleDisplacementHeight(DISPLACEMENT_HEIGHT_TEXTURE heightMap, SamplerSta
         v2 = base + int2(1, 0);
         v3 = base + int2(0, 1);
     }
-    const float2 c1 = float2(v1.x + 0.5f * v1.y, 0.8660254f * v1.y) / kHexScale;
-    const float2 c2 = float2(v2.x + 0.5f * v2.y, 0.8660254f * v2.y) / kHexScale;
-    const float2 c3 = float2(v3.x + 0.5f * v3.y, 0.8660254f * v3.y) / kHexScale;
-    const float h1 = HeightTap(heightMap, heightSampler, 0.5f + (uv - c1) + DisplacementHexJitter(v1), lod, cubic);
-    const float h2 = HeightTap(heightMap, heightSampler, 0.5f + (uv - c2) + DisplacementHexJitter(v2), lod, cubic);
-    const float h3 = HeightTap(heightMap, heightSampler, 0.5f + (uv - c3) + DisplacementHexJitter(v3), lod, cubic);
     // ---- ぼやけの原因と対策 ----
     // 三角格子の重心座標 w は、格子点の真上以外ではほぼ常に 2〜3 個が 0 より大きい。
     // 以前はこの w のまま 3 つの断片を平均していたため、地表のほとんどで「位置の違う尾根 / 谷」が重なって
@@ -121,6 +115,30 @@ float SampleDisplacementHeight(DISPLACEMENT_HEIGHT_TEXTURE heightMap, SamplerSta
     static const float kBlendSharpness = 12.0f; // 大きいほど混ざる帯が細い（8〜16）
     float3 sharp = pow(max(w, 1e-6f), kBlendSharpness);
     sharp /= max(sharp.x + sharp.y + sharp.z, 1e-20f);
+    // ---- 最適化：重みがほぼ 0 の断片は読まない ----
+    // 鋭くした重みは、セルの大部分で 1 つの断片だけがほぼ 1 になる（他の 2 つは 1e-4 以下）。
+    // 閾値を引いて 0 で切り、正規化し直す。重みは連続のまま（閾値を下回るところで 0 に滑らかに達する）なので
+    // 継ぎ目は出ない（中央差分の勾配もとがらない）。結果の差は閾値の大きさ（高さの 1/4096 程度）以下。
+    // 3 回（Catmull-Rom では 27 回）のサンプルが平均 1.5 回ほどになる。頂点の変位・VG・ピクセルで共通の式
+    static const float kTapThreshold = 1.0f / 4096.0f;
+    sharp = max(sharp - kTapThreshold, 0.0f);
+    sharp /= max(sharp.x + sharp.y + sharp.z, 1e-20f);
+    float h1 = mean, h2 = mean, h3 = mean;
+    [branch] if (sharp.x > 0.0f)
+    {
+        const float2 c1 = float2(v1.x + 0.5f * v1.y, 0.8660254f * v1.y) / kHexScale;
+        h1 = HeightTap(heightMap, heightSampler, 0.5f + (uv - c1) + DisplacementHexJitter(v1), lod, cubic);
+    }
+    [branch] if (sharp.y > 0.0f)
+    {
+        const float2 c2 = float2(v2.x + 0.5f * v2.y, 0.8660254f * v2.y) / kHexScale;
+        h2 = HeightTap(heightMap, heightSampler, 0.5f + (uv - c2) + DisplacementHexJitter(v2), lod, cubic);
+    }
+    [branch] if (sharp.z > 0.0f)
+    {
+        const float2 c3 = float2(v3.x + 0.5f * v3.y, 0.8660254f * v3.y) / kHexScale;
+        h3 = HeightTap(heightMap, heightSampler, 0.5f + (uv - c3) + DisplacementHexJitter(v3), lod, cubic);
+    }
     const float blended = dot(sharp, float3(h1, h2, h3));
     // 帯の中だけ、平均で弱まった起伏の振幅を戻す（帯の外では norm = 1 で何もしない）。
     // 上限で切ると山頂が平らになるので saturate しない（高さはテクスチャの範囲外に少し出てもよい）

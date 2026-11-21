@@ -7,6 +7,7 @@
 // チャンク Plane の高さ（六角ストキャスティック）。高さマップの型は Texture2D<float>
 #define DISPLACEMENT_HEIGHT_TEXTURE Texture2D<float>
 #include "DisplacementHeight.hlsli"
+#include "MeshNodeCulling.hlsli"
 StructuredBuffer<GPUInstanceData> Instances : register(t30);
 ByteAddressBuffer Materials : register(t31);
 StructuredBuffer<VirtualGeometryGPUCluster> Clusters : register(t33);
@@ -358,6 +359,25 @@ struct VGRasterRecord
 };
 #endif
 
+// 細分化レベルの判定用：位置と UV だけを読む（法線・色はデコードしない）
+NativeVertex ReadNativeVertexPositionUV(VirtualGeometryGPUAsset asset, VirtualGeometryGPUCluster cluster, uint index)
+{
+    NativeVertex result = (NativeVertex)0;
+    result.Position = NativePosition(asset, cluster, index);
+    if ((asset.Flags & 2u) != 0)
+    {
+        uint slot = Residency[asset.VertexOffset + cluster.PageIndex].x;
+        ByteAddressBuffer page = GeometryPages[NonUniformResourceIndex(slot)];
+        result.UV = (cluster.Flags & 0x10000u) != 0 ? VGDecodeTexcoord(page, cluster.VertexOffset, index, 0)
+                                                    : asfloat(page.Load2(VertexAddress(asset, cluster, index) + 24));
+    }
+    else
+    {
+        result.UV = asfloat(Vertices.Load2(VertexAddress(asset, cluster, index) + 24));
+    }
+    return result;
+}
+
 // クラスターの三角形のうち、このレーンが受け持つものの最大分割レベル（laneCount 本のレーンで分担）。
 // 増幅シェーダーと mesh node の振り分けノードで共通。テッセレーションしないクラスターは 0
 uint NativeLaneSubdivision(VisibleVirtualCluster item, VirtualGeometryGPUCluster cluster, uint lane, uint laneCount)
@@ -372,9 +392,9 @@ uint NativeLaneSubdivision(VisibleVirtualCluster item, VirtualGeometryGPUCluster
         for (uint face = lane; face < cluster.TriangleCount; face += laneCount)
         {
             const uint3 indices = TriangleIndices(asset, cluster, face);
-            const NativeVertex a = ReadNativeVertex(asset, cluster, indices.x);
-            const NativeVertex b = ReadNativeVertex(asset, cluster, indices.y);
-            const NativeVertex c = ReadNativeVertex(asset, cluster, indices.z);
+            const NativeVertex a = ReadNativeVertexPositionUV(asset, cluster, indices.x);
+            const NativeVertex b = ReadNativeVertexPositionUV(asset, cluster, indices.y);
+            const NativeVertex c = ReadNativeVertexPositionUV(asset, cluster, indices.z);
             const uint3 levels = NativeTriangleLevels(a, b, c, instance, size);
             level = max(level, max(levels.x, max(levels.y, levels.z)));
         }
@@ -536,6 +556,10 @@ NativeVertex InterpolateNativeVertex(NativeVertex a, NativeVertex b, NativeVerte
     return result;
 }
 
+// 頂点のクリップ座標（三角形のカリングで使う。パッチは最大 45 頂点、クラスターは最大 64 頂点）
+groupshared float4 NativeClip[64];
+groupshared uint NativeTessellate;
+
 #ifdef VIRTUAL_GEOMETRY_MESH_NODE
 // mesh node 版：増幅シェーダーのペイロードの代わりに、振り分けノードのレコードを受け取る（本体は共通）。
 // 1 クラスター最大 124 三角形 × 256 パッチ = 31744 グループ
@@ -568,33 +592,69 @@ void VGRasterNode(DispatchNodeInputRecord<VGRasterRecord> nodeInput, uint3 group
     const bool doubleSided = (Materials.Load(item.MaterialIndex * GPU_SCENE_MATERIAL_STRIDE + 40) & 4u) != 0;
     const uint level = min(payload.Subdivision, DisplacementMaxLevel);
     const bool tessellate = level != 0 && DisplacementActive(displacement);
-    const uint grid = DisplacementPatchGrid(level);
-    const uint patchVertices = (grid + 1) * (grid + 2) / 2;
-    const uint patchTriangles = grid * grid;
-    SetMeshOutputCounts(tessellate ? patchVertices : cluster.VertexCount,
-                        tessellate ? patchTriangles : cluster.TriangleCount);
 
+    // テッセレーション：グループ → (三角形, パッチ) の対応はクラスターのレベルで決まる（振り分けノードが
+    // グループ数を決めた式）。出力数は SetMeshOutputCounts を 1 回だけ呼ぶため、先に求める
+    NativeVertex a = (NativeVertex)0;
+    NativeVertex b = (NativeVertex)0;
+    NativeVertex c = (NativeVertex)0;
+    uint3 edgeLevels = uint3(0, 0, 0);
+    uint patch = 0;
+    uint depth = 0;
+    uint grid = 0;
+    bool used = false;
+    uint vertexCount = cluster.VertexCount;
+    uint primitiveCount = cluster.TriangleCount;
     if (tessellate)
     {
-        const uint patchCount = DisplacementPatchCount(level);
-        const uint depth = level > 3 ? level - 3 : 0;
-        const uint face = group.x / patchCount;
-        const uint patch = group.x % patchCount;
+        const uint clusterPatches = DisplacementPatchCount(level);
+        const uint face = group.x / clusterPatches;
+        patch = group.x % clusterPatches;
         const uint3 indices = TriangleIndices(asset, cluster, face);
-        const NativeVertex a = ReadNativeVertex(asset, cluster, indices.x);
-        const NativeVertex b = ReadNativeVertex(asset, cluster, indices.y);
-        const NativeVertex c = ReadNativeVertex(asset, cluster, indices.z);
+        a = ReadNativeVertex(asset, cluster, indices.x);
+        b = ReadNativeVertex(asset, cluster, indices.y);
+        c = ReadNativeVertex(asset, cluster, indices.z);
         // 辺のレベルはクラスターのレベルを超えない（同じ式で求めた最大値がクラスターのレベル）
-        const uint3 edgeLevels = min(NativeTriangleLevels(a, b, c, instance, DisplacementTextureSize(displacement)),
-                                     uint3(level, level, level));
+        edgeLevels = min(NativeTriangleLevels(a, b, c, instance, DisplacementTextureSize(displacement)),
+                         uint3(level, level, level));
+        // 最適化：三角形の内部は「この三角形の辺の最大レベル」で分割する（以前はクラスター内の最大レベルで
+        // すべての三角形を均一に分割していた）。辺の頂点は辺のレベルの格子へ吸着するので、内部の格子が辺より
+        // 細かければ隣の三角形とつながる。必要なパッチより後ろのグループは何も出力しない
+        const uint faceLevel = max(edgeLevels.x, max(edgeLevels.y, edgeLevels.z));
+        depth = faceLevel > 3 ? faceLevel - 3 : 0;
+        grid = DisplacementPatchGrid(faceLevel);
+        used = patch < DisplacementPatchCount(faceLevel);
+        vertexCount = used ? (grid + 1) * (grid + 2) / 2 : 0u;
+        primitiveCount = used ? grid * grid : 0u;
+    }
+    // 分岐の条件を groupshared 経由で読み直す。同じ tessellate で 2 回分岐すると、コンパイラーが分岐を
+    // まとめて SetMeshOutputCounts を両方の経路に複製し、検証（1 回だけ・出力を支配する位置）に通らなくなる
+    if (lane == 0)
+    {
+        NativeTessellate = tessellate ? 1u : 0u;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    SetMeshOutputCounts(vertexCount, primitiveCount);
+
+    if (NativeTessellate != 0u)
+    {
+        if (!used)
+        {
+            return;
+        }
+        const uint patchVertices = vertexCount;
+        const uint patchTriangles = primitiveCount;
         uint3 first, second, third;
         PatchCorners(patch, depth, first, second, third);
         if (lane < patchVertices)
         {
             const uint3 weight = PatchWeight(PatchVertexCoordinates(lane, grid), grid, first, second, third, edgeLevels);
-            outputVertices[lane] =
+            const MeshVertex vertex =
                 MakeNativeVertex(InterpolateNativeVertex(a, b, c, weight), displacement, instance, asset, cluster, item);
+            outputVertices[lane] = vertex;
+            NativeClip[lane] = vertex.Position;
         }
+        GroupMemoryBarrierWithGroupSync();
         if (lane < patchTriangles)
         {
             uint row = 0;
@@ -615,31 +675,35 @@ void VGRasterNode(DispatchNodeInputRecord<VGRasterRecord> nodeInput, uint3 group
                 pa = pb;
                 pb += uint2(0, 1);
             }
-            outputTriangles[lane] = uint3(PatchVertexIndex(pa, grid), PatchVertexIndex(pb, grid), PatchVertexIndex(pc, grid));
+            const uint3 corners3 = uint3(PatchVertexIndex(pa, grid), PatchVertexIndex(pb, grid), PatchVertexIndex(pc, grid));
+            outputTriangles[lane] = corners3;
             const uint3 weightA = PatchWeight(pa, grid, first, second, third, edgeLevels);
             const uint3 weightB = PatchWeight(pb, grid, first, second, third, edgeLevels);
             const uint3 weightC = PatchWeight(pc, grid, first, second, third, edgeLevels);
-            // 辺への吸着で潰れた三角形だけ捨てる（裏面は片面マテリアルならピクセルシェーダーで捨てる）
-            primitiveOutput[lane].Cull = all(weightA == weightB) || all(weightB == weightC) || all(weightC == weightA);
+            // 辺への吸着で潰れた三角形、背面（片面マテリアルだけ）・視錐台・微小三角形（画素の中心を覆わない）を捨てる
+            primitiveOutput[lane].Cull = all(weightA == weightB) || all(weightB == weightC) || all(weightC == weightA) ||
+                                         MeshNodeTriangleCulled(NativeClip[corners3.x], NativeClip[corners3.y],
+                                                                NativeClip[corners3.z], ViewportSize, !doubleSided);
         }
         return;
     }
 
     for (uint vertexIndex = lane; vertexIndex < cluster.VertexCount; vertexIndex += 64)
     {
-        outputVertices[vertexIndex] = MakeNativeVertex(ReadNativeVertex(asset, cluster, vertexIndex), displacement,
-                                                        instance, asset, cluster, item);
+        const MeshVertex vertex = MakeNativeVertex(ReadNativeVertex(asset, cluster, vertexIndex), displacement,
+                                                   instance, asset, cluster, item);
+        outputVertices[vertexIndex] = vertex;
+        NativeClip[vertexIndex] = vertex.Position;
     }
+    GroupMemoryBarrierWithGroupSync();
     for (uint primitiveIndex = lane; primitiveIndex < cluster.TriangleCount; primitiveIndex += 64)
     {
         const uint3 indices = TriangleIndices(asset, cluster, primitiveIndex);
         outputTriangles[primitiveIndex] = indices;
-        const NativeVertex a = ReadNativeVertex(asset, cluster, indices.x);
-        const NativeVertex b = ReadNativeVertex(asset, cluster, indices.y);
-        const NativeVertex c = ReadNativeVertex(asset, cluster, indices.z);
-        primitiveOutput[primitiveIndex].Cull = !doubleSided && NativeBackFace(DisplacedPosition(a, displacement, GeometryTime, instance),
-            DisplacedPosition(b, displacement, GeometryTime, instance),
-            DisplacedPosition(c, displacement, GeometryTime, instance), instance);
+        // 以前は三角形ごとに 3 頂点を読み直して変位（高さマップのサンプル）と変換をやり直していた。
+        // 頂点の出力時に残したクリップ座標で、背面（片面マテリアルだけ）・視錐台・微小三角形を判定する
+        primitiveOutput[primitiveIndex].Cull = MeshNodeTriangleCulled(
+            NativeClip[indices.x], NativeClip[indices.y], NativeClip[indices.z], ViewportSize, !doubleSided);
     }
 }
 #endif

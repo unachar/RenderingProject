@@ -5,12 +5,15 @@
 //        GDLaunch（チャンクごと）→ VGClassify（可視インスタンス 1 件ごとに三角形数を決める）→ VGRaster（mesh node）
 //  ・コマンド列を作らずに、可視リストを直接読んでラスタへ流す（頂点シェーダー経路は従来のフォールバックとして残る）
 //  ・mesh node は三角形 84 枚ずつ（1 グループ）を、グローバル頂点・インデックスバッファから直接読んで描く
+//  ・三角形のカリングはグラフの中（GPU）で判定する：mesh node が三角形ごとに視錐台・背面（CULL_BACK の PSO だけ）・
+//    微小三角形（画素の中心を覆わない）を判定し、残る三角形だけを詰めて頂点属性を出力する
 // ノード名は VG・メッシュレットの Work Graph と同じ（C++ の作成処理を共用する）
 // =====================================================================================================
 #define SHADER_3D
 #define SHADER_GPU_DRIVEN
 #include "common.hlsl"
 #include "GPUDrivenOpaque.hlsli"
+#include "MeshNodeCulling.hlsli"
 
 StructuredBuffer<uint4> GDVisible : register(t40);  // x = インスタンス、y = メッシュ
 ByteAddressBuffer GDCount : register(t41);          // 0 = 可視件数
@@ -41,9 +44,12 @@ struct GDPrimitive
 #endif
 
 #define GD_TRIANGLES_PER_GROUP 84
-#define GD_CLASSIFY_MAX_X 65535
-#define GD_CLASSIFY_MAX_Y 2
-#define GD_CHUNK_ITEMS (GD_CLASSIFY_MAX_X * GD_CLASSIFY_MAX_Y)
+// NVIDIA のプレビュードライバー対策：計算ノードの「最大グループ数 × 出力レコード数」を 131072 以下にする
+// （詳細は VirtualGeometryMeshNodes.hlsl）。64 スレッド × 2048 グループ = 131072 件 / チャンク
+#define GD_CLASSIFY_THREADS 64
+#define GD_CLASSIFY_MAX_GROUPS 2048
+// チャンクの大きさは C++ の VirtualGeometryMeshNodes::ChunkClusters と一致させる
+#define GD_CHUNK_ITEMS (65535 * 2)
 // 1 レコードの最大グループ数（84 x 32768 = 約 275 万三角形まで。超えた分は描かない）
 #define GD_MAX_GROUPS 32768
 
@@ -56,8 +62,8 @@ struct GDLaunchRecord
 struct GDClassifyRecord
 {
     uint3 Grid : SV_DispatchGrid;
-    uint Base;
-    uint Count;
+    uint Base; // このチャンクの先頭の可視番号
+    uint End;  // このチャンクの終わり（含まない）
 };
 
 struct GDRasterRecord
@@ -83,10 +89,9 @@ void GDLaunch(DispatchNodeInputRecord<GDLaunchRecord> input,
     GroupNodeOutputRecords<GDClassifyRecord> record = classify.GetGroupNodeOutputRecords(items != 0 ? 1 : 0);
     if (items != 0)
     {
-        const uint x = min(items, (uint)GD_CLASSIFY_MAX_X);
-        record.Get().Grid = uint3(x, (items + x - 1) / x, 1);
+        record.Get().Grid = uint3((items + GD_CLASSIFY_THREADS - 1) / GD_CLASSIFY_THREADS, 1, 1);
         record.Get().Base = base;
-        record.Get().Count = count;
+        record.Get().End = base + items;
     }
     record.OutputComplete();
 }
@@ -114,23 +119,24 @@ uint GDMaterialSlot(uint material)
     return 0;
 }
 
-// 可視インスタンスのマテリアルの区画（専用 PSO の mesh node）へレコードを送る
+// 1 スレッド = 可視インスタンス 1 件（64 件 / グループ。以前は 1 スレッドのグループで 1 件ずつ処理していた）。
+// マテリアルの区画（専用 PSO の mesh node）へレコードを送る
 // （従来のコマンドの振り分け MaterialGraphPartitionCS と、区画ごとの ExecuteIndirect の代わり）
 [Shader("node")]
 [NodeLaunch("broadcasting")]
-[NodeMaxDispatchGrid(GD_CLASSIFY_MAX_X, GD_CLASSIFY_MAX_Y, 1)]
-[NumThreads(1, 1, 1)]
+[NodeMaxDispatchGrid(GD_CLASSIFY_MAX_GROUPS, 1, 1)]
+[NumThreads(GD_CLASSIFY_THREADS, 1, 1)]
 [NodeId("VGClassify", 0)]
-void VGClassify(DispatchNodeInputRecord<GDClassifyRecord> input, uint3 group : SV_GroupID,
-                [MaxRecords(1)] [NodeId("VGRaster")] [NodeArraySize(GD_SLOT_ARRAY_SIZE)] [AllowSparseNodes]
-                NodeOutputArray<GDRasterRecord> raster)
+void VGClassify(DispatchNodeInputRecord<GDClassifyRecord> input, uint3 group : SV_GroupID, uint lane : SV_GroupIndex,
+                [MaxRecords(GD_CLASSIFY_THREADS)] [NodeId("VGRaster")] [NodeArraySize(GD_SLOT_ARRAY_SIZE)]
+                [AllowSparseNodes] NodeOutputArray<GDRasterRecord> raster)
 {
-    const uint index = input.Get().Base + group.x + group.y * input.Get().Grid.x;
+    const uint index = input.Get().Base + group.x * GD_CLASSIFY_THREADS + lane;
     uint groups = 0;
     uint4 visible = 0;
     uint4 mesh = 0;
     uint triangles = 0;
-    if (index < input.Get().Count)
+    if (index < input.Get().End)
     {
         visible = GDVisible[index];
         mesh = GDGeometry[visible.y];
@@ -145,19 +151,44 @@ void VGClassify(DispatchNodeInputRecord<GDClassifyRecord> input, uint3 group : S
         slot = GDMaterialSlot(gSceneInstances[visible.x].MaterialIndex);
     }
 #endif
-    GroupNodeOutputRecords<GDRasterRecord> record = raster[slot].GetGroupNodeOutputRecords(groups != 0 ? 1 : 0);
+    GDRasterRecord output;
+    output.DispatchGrid = groups;
+    output.InstanceID = visible.x;
+    output.StartIndex = mesh.x;
+    output.BaseVertex = (int)mesh.z;
+    output.TriangleCount = triangles;
+    // 送るものをグループ内で詰め、グループ単位のレコード（動作実績のある形）でまとめて送る。
+    // 区画（専用 PSO）があるときは、区画ごとにグループ内で一様なループで送る
+#if VG_SLOT_COUNT > 0
+    for (uint target = 0; target <= VG_SLOT_COUNT; ++target)
+    {
+        const bool mine = groups != 0 && slot == target;
+        uint position, total;
+        MeshNodeCompact(mine, lane, position, total);
+        if (total != 0)
+        {
+            GroupNodeOutputRecords<GDRasterRecord> records = raster[target].GetGroupNodeOutputRecords(total);
+            if (mine)
+            {
+                records.Get(position) = output;
+            }
+            records.OutputComplete();
+        }
+    }
+#else
+    uint position, total;
+    MeshNodeCompact(groups != 0, lane, position, total);
+    GroupNodeOutputRecords<GDRasterRecord> records = raster[0].GetGroupNodeOutputRecords(total);
     if (groups != 0)
     {
-        record.Get().DispatchGrid = groups;
-        record.Get().InstanceID = visible.x;
-        record.Get().StartIndex = mesh.x;
-        record.Get().BaseVertex = (int)mesh.z;
-        record.Get().TriangleCount = triangles;
+        records.Get(position) = output;
     }
-    record.OutputComplete();
+    records.OutputComplete();
+#endif
 }
 
-// 三角形ごとに頂点を 3 つ出力する（共有しない）。84 枚 x 3 = 252 頂点（上限 256）
+// 1 スレッド = 三角形 1 枚（84 枚 / グループ）。三角形ごとに頂点を 3 つ出力する（共有しない。84 x 3 = 252 頂点）。
+// 視錐台・背面・微小三角形で捨てた三角形は出力しない（残りを三角形番号の順に詰めるので描画順は変わらない）
 [Shader("node")]
 [NodeLaunch("mesh")]
 [NodeMaxDispatchGrid(GD_MAX_GROUPS, 1, 1)]
@@ -171,32 +202,49 @@ void VGRasterNode(DispatchNodeInputRecord<GDRasterRecord> nodeInput, uint3 group
     const GDRasterRecord record = nodeInput.Get();
     const uint first = group.x * GD_TRIANGLES_PER_GROUP;
     const uint triangles = min(record.TriangleCount - first, (uint)GD_TRIANGLES_PER_GROUP);
-    SetMeshOutputCounts(triangles * 3u, triangles);
     const GPUInstanceData instance = gSceneInstances[record.InstanceID];
+    uint addresses[3] = {0u, 0u, 0u};
+    float3 positions[3] = {(float3)0, (float3)0, (float3)0};
+    float4 clips[3] = {(float4)0, (float4)0, (float4)0};
+    bool keep = false;
+    if (lane < triangles)
+    {
+        [unroll] for (uint k = 0; k < 3; ++k)
+        {
+            const int vertexIndex = record.BaseVertex + (int)GDIndices[record.StartIndex + (first + lane) * 3u + k];
+            addresses[k] = (uint)vertexIndex * 48u;
+            positions[k] = asfloat(GDVertices.Load3(addresses[k]));
+            clips[k] = mul(mul(mul(float4(positions[k], 1), instance.World), View), Projection);
+        }
+        keep = !MeshNodeTriangleCulled(clips[0], clips[1], clips[2], ViewportSize, MESH_NODE_CULL_BACK != 0);
+    }
+    uint slot, total;
+    MeshNodeCompact(keep, lane, slot, total);
+    SetMeshOutputCounts(total * 3u, total);
+    if (!keep)
+    {
+        return;
+    }
 #ifndef GD_VELOCITY
     const float4 sniParams = LoadSceneMaterialVector(gSceneMaterials, instance.MaterialIndex, 192u);
     const float sniRadius = max(sniParams.w, 0.0001f);
 #endif
-    for (uint i = lane; i < triangles * 3u; i += 128u)
+    [unroll] for (uint k = 0; k < 3; ++k)
     {
-        const uint corner = first * 3u + i;
-        const int vertexIndex = record.BaseVertex + (int)GDIndices[record.StartIndex + corner];
-        const uint address = (uint)vertexIndex * 48u;
-        const float3 position = asfloat(GDVertices.Load3(address));
 #ifdef GD_VELOCITY
         GDVertex output = (GDVertex)0;
-        output.CurrentClip = mul(mul(mul(float4(position, 1), instance.World), View), Projection);
-        output.PreviousClip = mul(mul(float4(position, 1), instance.PreviousWorld), PreviousViewProjection);
+        output.CurrentClip = clips[k];
+        output.PreviousClip = mul(mul(float4(positions[k], 1), instance.PreviousWorld), PreviousViewProjection);
         output.Position = output.CurrentClip;
 #else
-        const float3 normal = asfloat(GDVertices.Load3(address + 12));
+        const float3 normal = asfloat(GDVertices.Load3(addresses[k] + 12));
         GDVertex output = (GDVertex)0;
-        const float4 world = mul(float4(position, 1), instance.World);
+        const float4 world = mul(float4(positions[k], 1), instance.World);
         const float4 view = mul(world, View);
-        output.Position = mul(view, Projection);
+        output.Position = clips[k];
         output.Normal = normalize(mul(normal, (float3x3)instance.World));
-        output.TexCoord = asfloat(GDVertices.Load2(address + 24));
-        output.Diffuse = asfloat(GDVertices.Load4(address + 32));
+        output.TexCoord = asfloat(GDVertices.Load2(addresses[k] + 24));
+        output.Diffuse = asfloat(GDVertices.Load4(addresses[k] + 32));
         output.WorldPos = world.xyz;
         output.ViewPos = view.xyz;
         output.CameraPos = CameraPos;
@@ -204,15 +252,12 @@ void VGRasterNode(DispatchNodeInputRecord<GDRasterRecord> nodeInput, uint3 group
         const float3 toCenter = (world.xyz - sniParams.xyz) / sniRadius;
         output.SniVector = toCenter * step(0.0f, sniParams.w);
 #endif
-        outputVertices[i] = output;
+        outputVertices[slot * 3u + k] = output;
     }
-    for (uint t = lane; t < triangles; t += 128u)
-    {
-        outputTriangles[t] = uint3(t * 3u, t * 3u + 1u, t * 3u + 2u);
+    outputTriangles[slot] = uint3(slot * 3u, slot * 3u + 1u, slot * 3u + 2u);
 #ifdef GD_VISIBILITY
-        // メッシュシェーダーはピクセルシェーダーの SV_PrimitiveID を明示的に出力する必要がある。
-        // 従来の DrawIndexed と同じく、描画（メッシュ）内の三角形番号
-        outputPrimitives[t].PrimitiveID = first + t;
+    // メッシュシェーダーはピクセルシェーダーの SV_PrimitiveID を明示的に出力する必要がある。
+    // 従来の DrawIndexed と同じく、描画（メッシュ）内の元の三角形番号（詰め直しても変わらない）
+    outputPrimitives[slot].PrimitiveID = first + lane;
 #endif
-    }
 }

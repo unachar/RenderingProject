@@ -302,6 +302,11 @@ float2 DisplacementPlaneOcclusion(float2 uv, float2 duvdx, float2 duvdy, Sampler
         // 遠い遮蔽ほど弱く（ヒット点に近い遮蔽物ほど濃い影）
         const float fade = 1.0f - 0.6f * (float)index / (float)shadowSteps;
         shadow = max(shadow, saturate((terrainRise - rayRise - bias) / softness) * fade);
+        // 以降のステップの寄与は最大でも次の fade（単調に減る）。それ以上の影があれば結果は変わらないので打ち切る
+        if (shadow >= 1.0f - 0.6f * (float)(index + 1u) / (float)shadowSteps)
+        {
+            break;
+        }
     }
     result.y = lerp(1.0f, 1.0f - saturate(shadow * config.ShadowStrength), weight);
     return result;

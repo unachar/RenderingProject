@@ -147,8 +147,10 @@ namespace VirtualGeometryMeshNodes
     // （チャンク数を決める。実際の件数は GPU が読む）。
     // false なら何も記録していない（呼び出し側が従来の ExecuteIndirect で描く）
     //  initialize = false：同じコマンドリストで同じグラフを続けて発行するとき、SetProgram を省く
+    //  launchFlags：地形だけ。ビット 0 = GPU のオブジェクトカリングの述語（ルート 9 = t0 space2 に結び付けたもの）を
+    //  起動ノードが読み、0 ならタイルごと描かない（SetPredication の代わりにグラフの中で判定する）
     bool DispatchPipline(ID3D12GraphicsCommandList* list, Variant variant, uint32_t maxClusters,
-                         bool initialize = true);
+                         bool initialize = true, uint32_t launchFlags = 0);
     // このフレームで実際に組み込んでいる専用マテリアル（区画 k + 1 = Materials[k]）
     const std::vector<uint32_t>& SpecializedMaterials();
 
