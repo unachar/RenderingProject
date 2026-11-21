@@ -80,7 +80,7 @@ void CameraSystem::Update()
             XMStoreFloat3(&cam.Target, target);
         }
 
-        if (isActive && !ProjectManager::IsPlaying() && !cam.IsGameCamera && cam.AllowUserControl &&
+        if (isActive && ProjectManager::UsesEditorCamera() && !cam.IsGameCamera && cam.AllowUserControl &&
             ViewportInputGate::CameraLookActive())
         {
             XMFLOAT3 input = {};

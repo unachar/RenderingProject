@@ -17,7 +17,8 @@ namespace EditorPreferences
         Blender,
         Unity,
         Midnight,
-        Light, // #14 ライトテーマ
+        Light,    // #14 ライトテーマ
+        Original, // このエディター独自：ニュートラルな暗いグレー + 琥珀色の単色アクセント（既定）
         Count
     };
 
@@ -69,12 +70,12 @@ namespace EditorPreferences
 
     struct Settings
     {
-        ThemePreset Theme = ThemePreset::Unreal;
+        ThemePreset Theme = ThemePreset::Original;
         bool CustomAccent = false;
         ImVec4 Accent{0.000f, 0.439f, 0.878f, 1.0f};
         float UiScale = 1.0f;
         float Rounding = 3.0f;
-        bool Compact = false;
+        bool Compact = true; // UE 並みの情報密度（既定で余白を詰める）
         FontChoice Font = FontChoice::Auto;
         float FontSize = 16.0f;
 

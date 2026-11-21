@@ -130,7 +130,8 @@ GBufferOutput ShadeGBuffer(PSInput3D In, bool frontFace)
     uint4 metadata = gSceneMaterials.Load4(address + 32u);
     uint normalTextureIndex = metadata.y;
 #ifndef SHADER_VISIBILITY_RESOLVE
-    if ((metadata.z & 4u) == 0 && !frontFace)
+    // 両面と分かっているマテリアルの専用シェーダーでは消える（discard が無ければ早期深度テストが効きやすい）
+    if (!MGSPEC_HAS(MGSPEC_DOUBLE_SIDED) && (metadata.z & 4u) == 0 && !frontFace)
     {
         discard;
     }
@@ -173,30 +174,8 @@ GBufferOutput ShadeGBuffer(PSInput3D In, bool frontFace)
     // SNI ヘッドマスク: materialPartId + 100.0f でエンコードされている
     float headMask = step(100.0f, materialPartId);
     materialPartId = materialPartId - headMask * 100.0f;
-    float4 baseColor = float4(In.Diffuse.rgb, 1.0f);
-    if (assetMaterial.Surface.z > 0.5f)
-    {
-        baseColor = float4(1, 1, 1, 1);
-    }
-    if (UseTexture != 0)
-    {
-#ifdef SHADER_GPU_DRIVEN
-#ifdef SHADER_VISIBILITY_RESOLVE
-        baseColor *= SampleMaterialGradCommon(LoadMaterialTexture(SceneTextureIndex(metadata.x)), g_SamplerState, materialUv, VisibilityUvDx, VisibilityUvDy);
-#else
-        baseColor *= SampleMaterialBiasCommon(LoadMaterialTexture(SceneTextureIndex(metadata.x)), g_SamplerState, materialUv);
-#endif
-#else
-        baseColor *= SampleMaterialBiasCommon(g_Texture, g_SamplerState, materialUv);
-#endif
-    }
-
-    float assetMetallic = mMetallic;
-    float assetRoughness = mRoughness;
-    float4 assetEmissionAO;
-    ApplyAssetMaterial(assetMaterial, materialUv, g_SamplerState, baseColor, assetMetallic, assetRoughness,
-                       assetEmissionAO);
-    // マテリアルグラフの描画時評価（3D 位置で評価。GPU 駆動 / Visibility 解決でも同じ）
+    // マテリアルグラフの描画時評価（3D 位置で評価。GPU 駆動 / Visibility 解決でも同じ）。
+    // 入力は UV / 位置 / 法線だけなので先に評価し、グラフが上書きする値はベース側で計算しない
     float3 graphGeometryNormal = In.Normal.xyz * ((FlipNormal != 0) ? -1.0f : 1.0f);
     MaterialGraphVmOutput materialGraph = (MaterialGraphVmOutput)0;
     [branch] if (MaterialGraphProgramSlot(assetMaterial) != 0u)
@@ -219,59 +198,94 @@ GBufferOutput ShadeGBuffer(PSInput3D In, bool frontFace)
         graphInput.CameraPos = In.CameraPos;
         graphInput.UV = materialUv;
         graphInput.VertexColor = In.Diffuse;
+#ifndef SHADER_VISIBILITY_RESOLVE
+        g_MaterialGraphClipThreshold = assetMaterial.Surface.w; // 専用シェーダーのマスクの早期切り抜き
+#endif
         materialGraph = EvaluateMaterialGraphVm(MaterialGraphProgramSlot(assetMaterial), graphInput, g_SamplerState);
-        ApplyMaterialGraphSurface(materialGraph, assetMaterial, baseColor, assetMetallic, assetRoughness,
-                                  assetEmissionAO);
     }
+    const uint graphOwned = MaterialGraphOwnedOutputs(materialGraph, assetMaterial);
+    float4 baseColor = float4(In.Diffuse.rgb, 1.0f);
+    if (assetMaterial.Surface.z > 0.5f)
+    {
+        baseColor = float4(1, 1, 1, 1);
+    }
+    // グラフが色を上書きする（不透明）ときは、ベースのテクスチャを読まない
+    if (UseTexture != 0 && (graphOwned & 1u) == 0u)
+    {
+#ifdef SHADER_GPU_DRIVEN
+#ifdef SHADER_VISIBILITY_RESOLVE
+        baseColor *= SampleMaterialGradCommon(LoadMaterialTexture(SceneTextureIndex(metadata.x)), g_SamplerState, materialUv, VisibilityUvDx, VisibilityUvDy);
+#else
+        baseColor *= SampleMaterialBiasCommon(LoadMaterialTexture(SceneTextureIndex(metadata.x)), g_SamplerState, materialUv);
+#endif
+#else
+        baseColor *= SampleMaterialBiasCommon(g_Texture, g_SamplerState, materialUv);
+#endif
+    }
+
+    float assetMetallic = mMetallic;
+    float assetRoughness = mRoughness;
+    float4 assetEmissionAO;
+    ApplyAssetMaterial(assetMaterial, materialUv, g_SamplerState, baseColor, assetMetallic, assetRoughness,
+                       assetEmissionAO, graphOwned);
+    ApplyMaterialGraphSurface(materialGraph, assetMaterial, baseColor, assetMetallic, assetRoughness, assetEmissionAO);
 #ifndef SHADER_VISIBILITY_RESOLVE
     clip(baseColor.a - 0.01f);
 #endif
 
     float3 normal = In.Normal.xyz * ((FlipNormal != 0) ? -1.0f : 1.0f);
+    // グラフが法線を出すときは、変位・法線マップ・高さ法線の結果は使われない（ApplyMaterialGraphNormal は
+    // ジオメトリの法線にグラフの法線を適用する）ので計算しない
+    [branch] if ((graphOwned & 16u) == 0u)
+    {
 #if defined(SHADER_GPU_DRIVEN) && !defined(SHADER_VISIBILITY_RESOLVE)
-    normal = ApplySceneDisplacementNormal(materialID, In.InstanceID, normal, displacementDpdx, displacementDpdy,
-                                          In.TexCoord, displacementDuvdx, displacementDuvdy);
+        if (MGSPEC_HAS(MGSPEC_DISPLACEMENT))
+        {
+            normal = ApplySceneDisplacementNormal(materialID, In.InstanceID, normal, displacementDpdx, displacementDpdy,
+                                                  In.TexCoord, displacementDuvdx, displacementDuvdy);
+        }
 #elif !defined(SHADER_VISIBILITY_RESOLVE)
-    // CPU 経路（変位 CS で細分化した頂点）：頂点で表せない細部をピクセルで足す
-    normal = ApplyDisplacementDetailNormal(normal, displacementDpdx, displacementDpdy, In.TexCoord, displacementDuvdx,
-                                           displacementDuvdy, g_SamplerState);
+        // CPU 経路（変位 CS で細分化した頂点）：頂点で表せない細部をピクセルで足す
+        normal = ApplyDisplacementDetailNormal(normal, displacementDpdx, displacementDpdy, In.TexCoord, displacementDuvdx,
+                                               displacementDuvdy, g_SamplerState);
 #endif
 
 #ifdef SHADER_GPU_DRIVEN
-    bool hasNormalMap = normalTextureIndex != 0xffffffffu && normalTextureIndex >= TextureBase &&
-                        normalTextureIndex - TextureBase < 512u;
+        bool hasNormalMap = normalTextureIndex != 0xffffffffu && normalTextureIndex >= TextureBase &&
+                            normalTextureIndex - TextureBase < 512u;
 
-    // シーン既定のテクスチャは平坦な法線マップではないため、法線としてサンプリングしない。
-    [branch] if (hasNormalMap)
-    {
-        uint textureIndex = SceneTextureIndex(normalTextureIndex);
+        // シーン既定のテクスチャは平坦な法線マップではないため、法線としてサンプリングしない。
+        [branch] if (hasNormalMap)
+        {
+            uint textureIndex = SceneTextureIndex(normalTextureIndex);
 #ifdef SHADER_VISIBILITY_RESOLVE
-        float3 tangentNormal = DecodeTangentNormalSample(
-            SampleMaterialGradCommon(LoadMaterialTexture(textureIndex), g_SamplerState, materialUv, VisibilityUvDx, VisibilityUvDy));
+            float3 tangentNormal = DecodeTangentNormalSample(
+                SampleMaterialGradCommon(LoadMaterialTexture(textureIndex), g_SamplerState, materialUv, VisibilityUvDx, VisibilityUvDy));
 #else
-        float3 tangentNormal = DecodeTangentNormalSample(
-            SampleMaterialBiasCommon(LoadMaterialTexture(textureIndex), g_SamplerState, materialUv));
+            float3 tangentNormal = DecodeTangentNormalSample(
+                SampleMaterialBiasCommon(LoadMaterialTexture(textureIndex), g_SamplerState, materialUv));
 #endif
-        normal = ApplyNormalMapCommon(normal, In.WorldPos, In.TexCoord, ScaleAssetNormal(tangentNormal, assetMaterial));
-    }
+            normal = ApplyNormalMapCommon(normal, In.WorldPos, In.TexCoord, ScaleAssetNormal(tangentNormal, assetMaterial));
+        }
 
 #else
-    if (UseNormalMap != 0)
-    {
-        float3 tangentNormal = DecodeTangentNormalSample(SampleMaterialBiasCommon(g_NormalTexture, g_SamplerState, materialUv));
-        normal = ApplyNormalMapCommon(normal, In.WorldPos, In.TexCoord, ScaleAssetNormal(tangentNormal, assetMaterial));
-    }
+        if (UseNormalMap != 0)
+        {
+            float3 tangentNormal = DecodeTangentNormalSample(SampleMaterialBiasCommon(g_NormalTexture, g_SamplerState, materialUv));
+            normal = ApplyNormalMapCommon(normal, In.WorldPos, In.TexCoord, ScaleAssetNormal(tangentNormal, assetMaterial));
+        }
 #endif
-    // 法線マップが無いときは POM の高さマップから法線を作る（UV シフトだけでは見た目が変わらないため）。
+        // 法線マップが無いときは POM の高さマップから法線を作る（UV シフトだけでは見た目が変わらないため）。
 #ifdef SHADER_GPU_DRIVEN
-    if (!hasNormalMap)
+        if (!hasNormalMap)
 #else
-    if (UseNormalMap == 0)
+        if (UseNormalMap == 0)
 #endif
-    {
-        normal = ApplyAssetHeightNormal(assetMaterial, normal, In.WorldPos, In.TexCoord, materialUv, g_SamplerState);
+        {
+            normal = ApplyAssetHeightNormal(assetMaterial, normal, In.WorldPos, In.TexCoord, materialUv, g_SamplerState);
+        }
+        normal = SafeNormalizeCommon(normal, float3(0.0f, 1.0f, 0.0f));
     }
-    normal = SafeNormalizeCommon(normal, float3(0.0f, 1.0f, 0.0f));
     normal = ApplyMaterialGraphNormal(materialGraph, assetMaterial, normal, graphGeometryNormal, In.WorldPos, In.TexCoord);
 
     // 球面法線補間 (SNI): ヘッドマスク (materialPartId + 100 でエンコード) を使用
@@ -364,5 +378,3 @@ GBufferDepthOutput main(PSInput3D In, bool frontFace : SV_IsFrontFace)
     return output;
 }
 #endif
-
-

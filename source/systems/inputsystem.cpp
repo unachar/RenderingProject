@@ -5,6 +5,7 @@
 #include "componentmanager.h"
 #include "camera.h"
 #include "world.h"
+#include "projectmanager.h"
 
 void InputSystem::Update()
 {
@@ -31,7 +32,8 @@ void InputSystem::Update()
         input.RotateUp = false;
         input.RotateDown = false;
 
-        if (!input.IsActive)
+        // Simulate / Eject（F8）中はプレイヤー入力を渡さない（UE と同じ。キーはエディターカメラが使う）
+        if (!input.IsActive || (ProjectManager::IsPlaying() && ProjectManager::UsesEditorCamera()))
         {
             continue;
         }

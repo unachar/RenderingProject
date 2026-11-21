@@ -1006,6 +1006,33 @@ const GpuSceneStatistics& GpuScene::Statistics()
     return Scene().Stats;
 }
 
+void GpuScene::MaterialPathUsage(std::vector<uint8_t>& usage)
+{
+    auto& scene = Scene();
+    usage.assign(scene.Materials.size(), 0);
+    const auto& instances = scene.Instances.Data();
+    for (GPUInstanceID id = 0; id < static_cast<GPUInstanceID>(instances.size()); ++id)
+    {
+        if (!scene.Instances.IsActive(id))
+        {
+            continue;
+        }
+        const auto& instance = instances[id];
+        if ((instance.Flags & 4u) == 0 || instance.MaterialIndex >= usage.size())
+        {
+            continue;
+        }
+        usage[instance.MaterialIndex] |= (instance.Flags & 16u) != 0 ? 2u : 1u;
+    }
+}
+
+uint32_t GpuScene::FindAssetMaterial(uint64_t runtimeHandle)
+{
+    const auto& materials = Scene().AssetMaterials;
+    const auto found = materials.find(static_cast<AssetHandle>(runtimeHandle));
+    return found != materials.end() ? found->second.Index : UINT32_MAX;
+}
+
 const GPUInstanceData* GpuScene::GetInstance(GPUInstanceID id)
 {
     return Scene().Instances.IsActive(id) ? &Scene().Instances.Data()[id] : nullptr;
@@ -1065,5 +1092,3 @@ void GpuScene::DrawDebug()
         ImGui::TreePop();
     }
 }
-
-

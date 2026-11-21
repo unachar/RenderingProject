@@ -46,6 +46,7 @@
 #include "meshshader/meshshaderrenderer.h"
 #include "visibility/gpuvisibility.h"
 #include "gpudriven/gpudrivenrenderer.h"
+#include "materialgraphshader.h"
 #include <fstream>
 #include <sstream>
 #include <iomanip>
@@ -488,6 +489,27 @@ void ImGuiManager::DrawProjectSettingsWindow()
         if (ImGui::Checkbox("2-phase Occlusion Culling (Hi-Z)", &twoPhase))
         {
             RendererSettings::SetTwoPhaseOcclusionEnabled(twoPhase);
+        }
+
+        auto& specialization = MaterialGraphSpecialization::GetSettings();
+        ImGui::Checkbox("マテリアルグラフの専用シェーダー（マテリアルごとの PSO）", &specialization.Enabled);
+        ImGui::BeginDisabled(!specialization.Enabled);
+        ImGui::Checkbox("  ノイズのオクターブ LOD（画素より細かい FBm を省く）", &specialization.NoiseLod);
+        ImGui::SetItemTooltip("遠景や斜めの面で、1 画素に何周期も入る細かいオクターブを平均値に置き換えます。\n"
+                              "明るさは変わらず、ちらつきが減ります。オフにすると従来どおり全オクターブを評価します。");
+        ImGui::EndDisabled();
+        ImGui::SetItemTooltip("描画時評価のマテリアルグラフを、マテリアルごとに専用のピクセルシェーダーへ変換して描きます。\n"
+                              "結果は汎用の評価と同じで、画面を覆うときのピクセル負荷が下がります。\n"
+                              "コンパイルは裏で行い、できるまでは汎用の評価で描きます。");
+        {
+            const auto stats = MaterialGraphSpecialization::GetStatistics();
+            ImGui::TextDisabled("  プログラム %u / PSO %u / コンパイル待ち %u / 失敗 %u（最後 %.1f 秒）", stats.Programs,
+                                stats.ReadyPipelines, stats.PendingJobs, stats.FailedShaders,
+                                stats.LastCompileSeconds);
+            if (!stats.LastError.empty())
+            {
+                ImGui::SetItemTooltip("%s", stats.LastError.c_str());
+            }
         }
 
         ImGui::SeparatorText("GPU Memory");
@@ -1450,6 +1472,10 @@ bool ImGuiManager::PersistentSettings(ostream* output, const string& key, const 
     matched |= EditorConfig::Value(output, key, value, "memory.ShadowResolution", memory.ShadowResolution, 1024, 2048);
     matched |= EditorConfig::Value(output, key, value, "memory.ReleaseInactive", memory.ReleaseInactive, 0, 1);
     matched |= EditorConfig::Value(output, key, value, "memory.TransientAliasing", memory.TransientAliasing, 0, 1);
+    matched |= EditorConfig::Value(output, key, value, "material.GraphSpecialization",
+                                   MaterialGraphSpecialization::GetSettings().Enabled, 0, 1);
+    matched |= EditorConfig::Value(output, key, value, "material.GraphNoiseLod",
+                                   MaterialGraphSpecialization::GetSettings().NoiseLod, 0, 1);
     auto& textureCompression = TextureCompression::GetSettings();
     matched |= EditorConfig::Value(output, key, value, "texture.CompressOnImport", textureCompression.Enabled, 0, 1);
     matched |= EditorConfig::Value(output, key, value, "texture.BackgroundCompression",
@@ -2464,9 +2490,3 @@ void ImGuiManager::LoadProjectSettings()
         m_StartupScenePath.clear();
     }
 }
-
-
-
-
-
-

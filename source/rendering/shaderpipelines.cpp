@@ -12,6 +12,7 @@
 #include "raytracing.h"
 #include "graphicslog.h"
 #include "materialbindings.h"
+#include "materialgraphshader.h"
 #include <filesystem>
 #include <mutex>
 
@@ -120,6 +121,11 @@ bool ShaderPipelines::LoadShaderBlob(const ShaderDescription& resource, bool all
         return false;
     }
     *ppBlob = nullptr;
+    // マテリアルごとの専用ピクセルシェーダー（MaterialGraphSpecialization がコンパイル済みのものを返す）
+    if (strncmp(csoPath, "mgspec:", 7) == 0)
+    {
+        return MaterialGraphSpecialization::LoadVirtualShader(csoPath, ppBlob);
+    }
     string key = csoPath;
     replace(key.begin(), key.end(), '\\', '/');
     const string leaf = filesystem::path(key).filename().string();
@@ -547,4 +553,3 @@ bool ShaderPipelines::CreatePostProcessPipeline()
     ShaderLogToFile("PP: done\n");
     return true;
 }
-

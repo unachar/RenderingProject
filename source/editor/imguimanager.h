@@ -30,6 +30,7 @@ class ImGuiManager
     friend class AnimationPreviewWindow;
     friend class SequencerEditorBridgeImpl;
     friend class EditorShell;
+    friend class EditorQol; // 独自 QOL（選択履歴 / ブックマーク / ピン留め / 変更点 / PIE の変更保持）
     friend class MaterialGraphEditor; // マテリアルインスタンスの作成 / 親を開く
 
   private:
@@ -86,6 +87,7 @@ class ImGuiManager
     // 右クリックの視点移動中、カーソルをビューポート内にとどめる（Update から毎フレーム）
     static void UpdateRightLookCursorLock();
     inline static bool m_IsSceneViewHovered = false;
+    inline static bool m_SceneViewFocused = false; // シーンビュー（子を含む）にキーボードフォーカスがある
     inline static bool m_SceneGizmoCapturesMouse = false;
     inline static ImVec2 m_LastPickMouse = {-10000.0f, -10000.0f};
     inline static vector<EntityID> m_LastPickCandidates;
@@ -339,6 +341,30 @@ class ImGuiManager
     static bool IsModelFile(const filesystem::path& path);
     static string MakeRelativeAssetPath(const filesystem::path& path);
     static void PickEntityFromMouse();
+    // Ctrl+Alt+左ドラッグの矩形選択（画面座標）。additive なら今の選択に加える
+    static void BoxSelectEntities(ImVec2 screenMin, ImVec2 screenMax, bool additive);
+    // End：選択を真下の面（無ければ Y=0）へ接地させる（UE）
+    static void DropSelectionToFloor();
+    // Alt+ギズモドラッグの複製（UE）：選択全体を複製し、複製側を選択する
+    static void DuplicateSelectionForGizmoDrag();
+    inline static bool m_GizmoWasUsing = false;
+    // ---- アウトライナーのフォルダー（NameComponent::EditorFolder）
+    static void MoveSelectionToFolder(const string& folder);
+    static void RenameOutlinerFolder(const string& from, const string& to);
+    static void DeleteOutlinerFolder(const string& folder);
+    inline static vector<string> m_EmptyOutlinerFolders; // 中身の無いフォルダー（シーンには保存しない）
+    // ---- 変更点の可視化（保存 / 読み込み時点との差分）
+    enum class EntityChangeState : uint8_t
+    {
+        None,
+        Added,
+        Modified,
+    };
+    static EntityChangeState GetEntityChangeState(EntityID entity);
+    static void CollectSceneChanges(vector<EntityID>& added, vector<EntityID>& modified, vector<string>& removed);
+    static vector<string> GetModifiedComponents(EntityID entity);
+    static bool RevertEntityToSaved(EntityID entity, const string& componentKey = {});
+    static const char* SceneComponentLabel(const string& key);
     static bool IsEditableEntity(EntityID entity);
     static void BeginRename(EntityID entity);
     static void CommitRename();

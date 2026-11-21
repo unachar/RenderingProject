@@ -10,6 +10,7 @@
 #include "effects/niagarascene.h"
 #include "animationpreviewwindow.h"
 #include "imguimanager.h"
+#include "editorqol.h"
 #include "world.h"
 #include "editorwidgets.h"
 #include "camera.h"
@@ -475,7 +476,7 @@ void ImGuiManager::DrawInspectorWindow()
             }
             ImGui::PushID(static_cast<int>(entity));
             bool selected = IsEntitySelected(entity);
-            if (ImGui::Checkbox(GetEntityDisplayName(entity), &selected))
+            if (EditorProps::Checkbox(GetEntityDisplayName(entity), &selected))
             {
                 SelectEntity(entity, true);
             }
@@ -497,7 +498,9 @@ void ImGuiManager::DrawInspectorWindow()
     if (m_SelectedEntities.size() > 1)
     {
         ImGui::Text("%zu 個のオブジェクトを選択中", m_SelectedEntities.size());
-        ImGui::TextWrapped("位置・回転・スケールは、最後に選んだオブジェクトを基準にまとめて変更します。");
+        ImGui::TextWrapped("位置・回転・スケールは、最後に選んだオブジェクトを基準にまとめて変更します。"
+                           "数値・チェック・色の項目は、同じコンポーネントを持つ選択中のすべてに同じ値を入れます"
+                           "（ボタン・ファイル指定などの操作は、最後に選んだオブジェクトだけに働きます）。");
         if (ImGui::TreeNode("選択オブジェクト"))
         {
             for (EntityID entity : m_SelectedEntities)
@@ -523,13 +526,34 @@ void ImGuiManager::DrawInspectorWindow()
             ImGui::PopStyleColor();
         }
         ImGui::TextDisabled("Entity #%u", m_SelectedEntity);
+        if (ComponentManager::HasComponent<NameComponent>(m_SelectedEntity))
+        {
+            const auto& folder = ComponentManager::GetComponentUnchecked<NameComponent>(m_SelectedEntity).EditorFolder;
+            if (!folder.empty())
+            {
+                ImGui::SameLine();
+                ImGui::TextDisabled("  フォルダー: %s", folder.c_str());
+            }
+        }
+    }
+    // 独自 QOL：保存時からの変更点（コンポーネント単位で戻せる）
+    EditorQol::DrawDetailsChangeSummary(m_SelectedEntity);
+    // UE の Keep Simulation Changes：再生中に変えた値を停止後も残す
+    if (ProjectManager::IsPlaying())
+    {
+        bool keep = EditorQol::IsKeptOnStop(m_SelectedEntity);
+        if (ImGui::Checkbox("停止後も変更を保持 (K)", &keep))
+        {
+            EditorQol::ToggleKeepOnStop(m_SelectedEntity);
+        }
+        ImGui::SetItemTooltip("再生中に変えた位置や値を、停止したあとも残します（選択中のすべてに使うときは K）");
     }
     if (m_SelectedEntities.size() == 1 && ComponentManager::HasComponent<AnimationModelComponent>(m_SelectedEntity))
     {
         auto& animModel = ComponentManager::GetComponentUnchecked<AnimationModelComponent>(m_SelectedEntity);
         const auto before = CaptureEntity(m_SelectedEntity);
         auto& correction = animModel.FaceCorrection;
-        bool faceChanged = ImGui::Checkbox("顔の角度補正", &correction.Enabled);
+        bool faceChanged = EditorProps::Checkbox("顔の角度補正", &correction.Enabled);
         if (correction.Enabled)
         {
             auto* model = ModelManager::GetAnimModel(animModel.ModelId);
@@ -557,10 +581,10 @@ void ImGuiManager::DrawInspectorWindow()
                 }
                 const char* directions[] = {"左右共通", "右側", "左側", "見上げ"};
                 faceChanged |= ImGui::Combo("補正方向", &correction.Direction, directions, IM_ARRAYSIZE(directions));
-                faceChanged |= ImGui::SliderFloat("補正開始角", &correction.StartAngle, 0.0f, 90.0f, "%.1f°");
-                faceChanged |= ImGui::SliderFloat("補正最大角", &correction.FullAngle, 0.0f, 90.0f, "%.1f°");
-                faceChanged |= ImGui::SliderFloat("補正強さ", &correction.Strength, 0.0f, 1.0f);
-                faceChanged |= ImGui::SliderFloat("補正カーブ", &correction.CurvePower, 0.25f, 4.0f, "%.2f");
+                faceChanged |= EditorProps::SliderFloat("補正開始角", &correction.StartAngle, 0.0f, 90.0f, "%.1f°");
+                faceChanged |= EditorProps::SliderFloat("補正最大角", &correction.FullAngle, 0.0f, 90.0f, "%.1f°");
+                faceChanged |= EditorProps::SliderFloat("補正強さ", &correction.Strength, 0.0f, 1.0f);
+                faceChanged |= EditorProps::SliderFloat("補正カーブ", &correction.CurvePower, 0.25f, 4.0f, "%.2f");
                 float weights[46]{};
                 const float start = clamp(correction.StartAngle, 0.0f, 90.0f);
                 const float end = max(clamp(correction.FullAngle, 0.0f, 90.0f), start + 0.01f);
@@ -572,7 +596,7 @@ void ImGuiManager::DrawInspectorWindow()
                 }
                 ImGui::PlotLines("##FaceCorrectionCurve", weights, IM_ARRAYSIZE(weights), 0, "0° → 90°",
                                  0.0f, 1.0f, ImVec2(0.0f, 54.0f));
-                faceChanged |= ImGui::SliderFloat("モデル正面の角度", &correction.FrontYaw, -180.0f, 180.0f, "%.1f°");
+                faceChanged |= EditorProps::SliderFloat("モデル正面の角度", &correction.FrontYaw, -180.0f, 180.0f, "%.1f°");
                 if (ImGui::BeginCombo("顔の基準位置", correction.HeadBone.empty() ? "モデルの中心"
                                                                                 : correction.HeadBone.c_str()))
                 {
@@ -606,9 +630,13 @@ void ImGuiManager::DrawInspectorWindow()
         ~FilteringScope()
         {
             EditorWidgets::g_InspectorFiltering = false;
+            EditorQol::EndDetails();
         }
     } filteringScope;
+    // ここから先の数値 / チェック / 色の項目に、既定値の印・右クリックのピン留め・複数選択の一括適用を付ける
+    EditorQol::BeginDetails(m_SelectedEntity);
     ImGui::Separator();
+    EditorQol::DrawPinnedSection(m_SelectedEntity);
 
     if (ImGui::BeginPopupContextWindow("InspectorEntityContext", ImGuiPopupFlags_MouseButtonRight))
     {
@@ -669,11 +697,7 @@ void ImGuiManager::DrawInspectorWindow()
             ApplySelectionTransform(before, transform);
         }
     }
-    if (m_SelectedEntities.size() > 1)
-    {
-        ImGui::End();
-        return;
-    }
+    // 複数選択でも、最後に選んだオブジェクトのコンポーネントを表示する（UE と同じく共通の値をまとめて編集）
 
     if (ComponentManager::HasComponent<AABBComponent>(m_SelectedEntity) &&
         EditorWidgets::InspectorSection("AABB", ImGuiTreeNodeFlags_DefaultOpen))
@@ -681,9 +705,9 @@ void ImGuiManager::DrawInspectorWindow()
         auto& aabb = ComponentManager::GetComponentUnchecked<AABBComponent>(m_SelectedEntity);
         EntitySnapshot before = CaptureEntity(m_SelectedEntity);
         bool changed = false;
-        changed |= ImGui::Checkbox("デバッグ描画", &aabb.DrawDebug);
-        changed |= ImGui::DragFloat3("AABB中心", &aabb.Center.x, 0.01f);
-        changed |= ImGui::DragFloat3("AABBサイズ", &aabb.Extents.x, 0.01f, 0.001f, 100.0f);
+        changed |= EditorProps::Checkbox("デバッグ描画", &aabb.DrawDebug);
+        changed |= EditorProps::DragFloat3("AABB中心", &aabb.Center.x, 0.01f);
+        changed |= EditorProps::DragFloat3("AABBサイズ", &aabb.Extents.x, 0.01f, 0.001f, 100.0f);
         if (changed)
         {
             BeginUndoCapture(m_SelectedEntity, before);
@@ -707,31 +731,31 @@ void ImGuiManager::DrawInspectorWindow()
     {
         const auto before = CaptureEntity(entity);
         auto& chunks = ComponentManager::GetComponentUnchecked<PlaneChunkComponent>(entity);
-        bool changed = ImGui::Checkbox("有効##PlaneChunks", &chunks.Enabled);
+        bool changed = EditorProps::Checkbox("有効##PlaneChunks", &chunks.Enabled);
         if (chunks.Solid)
         {
-            changed |= ImGui::SliderInt("ソリッド解像度", &chunks.SolidResolution, 16, 128);
-            changed |= ImGui::DragFloat("幅・奥行き", &chunks.SolidSize, 0.1f, 0.01f, 10000.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
-            changed |= ImGui::DragFloat("起伏の高さ", &chunks.SolidHeight, 0.1f, 0.0f, 10000.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
-            changed |= ImGui::DragFloat("底面の深さ", &chunks.SolidDepth, 0.1f, 0.01f, 10000.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+            changed |= EditorProps::SliderInt("ソリッド解像度", &chunks.SolidResolution, 16, 128);
+            changed |= EditorProps::DragFloat("幅・奥行き", &chunks.SolidSize, 0.1f, 0.01f, 10000.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+            changed |= EditorProps::DragFloat("起伏の高さ", &chunks.SolidHeight, 0.1f, 0.0f, 10000.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+            changed |= EditorProps::DragFloat("底面の深さ", &chunks.SolidDepth, 0.1f, 0.01f, 10000.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
             const auto status = ProceduralScene::SolidStatus(entity);
             if (!status.empty())
                 ImGui::TextWrapped("%s", status.c_str());
         }
         else
         {
-            changed |= ImGui::SliderInt("XZ 表示半径", &chunks.Radius, 1, 3);
+            changed |= EditorProps::SliderInt("XZ 表示半径", &chunks.Radius, 1, 3);
             ImGui::SetItemTooltip("元の Plane の幅と奥行きでカメラ周囲に並べます。各チャンクで UV を繰り返します。");
-            changed |= ImGui::Checkbox("自動 LOD##PlaneChunks", &chunks.AutoLod);
+            changed |= EditorProps::Checkbox("自動 LOD##PlaneChunks", &chunks.AutoLod);
             ImGui::SetItemTooltip("カメラから遠いチャンクのディスプレイスメントを最大3段階で粗くします。");
-            changed |= ImGui::DragFloat("描画距離##PlaneChunks", &chunks.CullDistance, 10.0f, 0.0f, 1000000.0f, "%.0f");
+            changed |= EditorProps::DragFloat("描画距離##PlaneChunks", &chunks.CullDistance, 10.0f, 0.0f, 1000000.0f, "%.0f");
             ImGui::SetItemTooltip("ワールド単位。0 でレンダラーの最大描画距離を使用します。");
-            changed |= ImGui::Checkbox("遠景タイル (2×2)##PlaneChunks", &chunks.FarTiles);
+            changed |= EditorProps::Checkbox("遠景タイル (2×2)##PlaneChunks", &chunks.FarTiles);
             ImGui::SetItemTooltip("変位付き Plane の外周を、4チャンク分を覆う低密度タイルで描画します。");
-            changed |= ImGui::SliderInt("頂点予算##PlaneChunks", &chunks.VertexBudgetMultiplier, 1,
+            changed |= EditorProps::SliderInt("頂点予算##PlaneChunks", &chunks.VertexBudgetMultiplier, 1,
                                        PlaneChunkComponent::MaxVertexBudgetMultiplier, "%d×");
             ImGui::SetItemTooltip("静的な高さ変位の頂点予算。分割数は高さマップの解像度と自動 LOD にも依存します。");
-            changed |= ImGui::SliderFloat("ピクセル法線##PlaneChunks", &chunks.PixelNormalStrength, 0.0f, 1.0f, "%.2f");
+            changed |= EditorProps::SliderFloat("ピクセル法線##PlaneChunks", &chunks.PixelNormalStrength, 0.0f, 1.0f, "%.2f");
             ImGui::SetItemTooltip("0 は頂点法線、1 は高さマップの勾配からピクセルごとに計算した法線です。");
         }
         if (changed)
@@ -1039,7 +1063,7 @@ static bool DrawLiveToonRampInput(const char* label, string& path, LiveToonRampK
             ImGui::TextUnformatted(packed ? "α は肌以外の影から光への補間" : "α は拡散光への加算割合");
         }
         ImGui::SetNextItemWidth(ImGui::GetFontSize() * 13.0f);
-        ImGui::SliderFloat("中間色の位置", &palette.Midpoint, 0.05f, 0.95f, "%.2f");
+        EditorProps::SliderFloat("中間色の位置", &palette.Midpoint, 0.05f, 0.95f, "%.2f");
         const char* stopNames[] = {"左端", "中間", "右端"};
         for (int row = 0; row < rowCount; ++row)
         {
@@ -1052,7 +1076,7 @@ static bool DrawLiveToonRampInput(const char* label, string& path, LiveToonRampK
             for (int stop = 0; stop < 3; ++stop)
             {
                 ImGui::SetNextItemWidth(ImGui::GetFontSize() * 13.0f);
-                ImGui::ColorEdit4(stopNames[stop], &colors[stop].x,
+                EditorProps::ColorEdit4(stopNames[stop], &colors[stop].x,
                                   ImGuiColorEditFlags_Float | (editAlpha ? 0 : ImGuiColorEditFlags_NoAlpha));
             }
             const ImVec2 start = ImGui::GetCursorScreenPos();
@@ -1136,49 +1160,49 @@ static void DrawLiveToonStyleControls(const filesystem::path& assetRoot)
 {
     auto& s = LiveToonStyle::Get();
     ImGui::TextWrapped("学マスのライブ風シェーディング（シーン全体）。トゥーン系クラス（髪・服・肌・トゥーン）に適用されます。");
-    ImGui::SliderFloat("ライブスタイル適用", &s.Blend, 0.0f, 1.0f);
+    EditorProps::SliderFloat("ライブスタイル適用", &s.Blend, 0.0f, 1.0f);
     ImGui::SeparatorText("メインライト（平行光源）");
-    ImGui::ColorEdit3("影の乗算色", &s.ShadowTint.x, ImGuiColorEditFlags_Float);
-    ImGui::SliderFloat("乗算色の効き", &s.ShadowTintStrength, 0.0f, 1.0f);
-    ImGui::SliderFloat("肌の血色", &s.SkinWarmth, 0.0f, 1.0f);
-    ImGui::SliderFloat("落ち影の濃さ", &s.CastShadowDensity, 0.0f, 1.0f);
+    EditorProps::ColorEdit3("影の乗算色", &s.ShadowTint.x, ImGuiColorEditFlags_Float);
+    EditorProps::SliderFloat("乗算色の効き", &s.ShadowTintStrength, 0.0f, 1.0f);
+    EditorProps::SliderFloat("肌の血色", &s.SkinWarmth, 0.0f, 1.0f);
+    EditorProps::SliderFloat("落ち影の濃さ", &s.CastShadowDensity, 0.0f, 1.0f);
     ImGui::SeparatorText("加算ライト（点 / スポット / 矩形）");
-    ImGui::SliderFloat("回り込み", &s.AdditiveSoftness, 0.0f, 1.0f);
-    ImGui::SliderFloat("加算ライト強度", &s.AdditiveGain, 0.0f, 3.0f);
-    ImGui::SliderFloat("加算ライトのハイライト", &s.LocalSpecular, 0.0f, 2.0f);
-    ImGui::SliderFloat("主光源の裏側への補助光", &s.BacklightDiffuse, 0.0f, 1.0f);
+    EditorProps::SliderFloat("回り込み", &s.AdditiveSoftness, 0.0f, 1.0f);
+    EditorProps::SliderFloat("加算ライト強度", &s.AdditiveGain, 0.0f, 3.0f);
+    EditorProps::SliderFloat("加算ライトのハイライト", &s.LocalSpecular, 0.0f, 2.0f);
+    EditorProps::SliderFloat("主光源の裏側への補助光", &s.BacklightDiffuse, 0.0f, 1.0f);
     ImGui::SeparatorText("リム（学マス風）");
-    ImGui::SliderFloat("輪郭リム（画面空間）", &s.ScreenRim, 0.0f, 4.0f);
+    EditorProps::SliderFloat("輪郭リム（画面空間）", &s.ScreenRim, 0.0f, 4.0f);
     ImGui::SetItemTooltip("深度の段差から輪郭を見つけ、ライトのある側に一定幅のリムを乗せます。\n"
                           "ステージの色ライトがそのまま輪郭に乗ります（Deferred のみ。Forward は法線リムで代用）。");
-    ImGui::SliderFloat("輪郭リムの幅 (m)", &s.ScreenRimWidth, 0.001f, 0.05f, "%.3f");
-    ImGui::SliderFloat("輪郭とみなす深度差 (m)", &s.ScreenRimDepth, 0.01f, 1.0f, "%.2f");
-    ImGui::SliderFloat("リムの彩度", &s.RimSaturation, 0.0f, 2.0f);
-    ImGui::SliderFloat("ソフトリム（法線）", &s.RimSoft, 0.0f, 2.0f);
-    ImGui::SliderFloat("ハードリム（法線）", &s.RimHard, 0.0f, 2.0f);
-    ImGui::SliderFloat("リム幅（法線）", &s.RimWidth, 0.02f, 1.0f);
-    ImGui::SliderFloat("リムのライト色", &s.RimLightTint, 0.0f, 1.0f);
+    EditorProps::SliderFloat("輪郭リムの幅 (m)", &s.ScreenRimWidth, 0.001f, 0.05f, "%.3f");
+    EditorProps::SliderFloat("輪郭とみなす深度差 (m)", &s.ScreenRimDepth, 0.01f, 1.0f, "%.2f");
+    EditorProps::SliderFloat("リムの彩度", &s.RimSaturation, 0.0f, 2.0f);
+    EditorProps::SliderFloat("ソフトリム（法線）", &s.RimSoft, 0.0f, 2.0f);
+    EditorProps::SliderFloat("ハードリム（法線）", &s.RimHard, 0.0f, 2.0f);
+    EditorProps::SliderFloat("リム幅（法線）", &s.RimWidth, 0.02f, 1.0f);
+    EditorProps::SliderFloat("リムのライト色", &s.RimLightTint, 0.0f, 1.0f);
     ImGui::SeparatorText("目");
-    ImGui::SliderFloat("目のライト応答", &s.EyeLightResponse, 0.0f, 2.0f);
+    EditorProps::SliderFloat("目のライト応答", &s.EyeLightResponse, 0.0f, 2.0f);
     ImGui::SetItemTooltip("目はライトの色と明るさだけを拾い、影（落ち影・陰影・AO）は付けません。");
-    ImGui::SliderFloat("暗所のハイライト発光", &s.EyeGlow, 0.0f, 4.0f);
-    ImGui::SliderFloat("発光し始める明るさ", &s.EyeGlowThreshold, 0.01f, 5.0f, "%.2f");
+    EditorProps::SliderFloat("暗所のハイライト発光", &s.EyeGlow, 0.0f, 4.0f);
+    EditorProps::SliderFloat("発光し始める明るさ", &s.EyeGlowThreshold, 0.01f, 5.0f, "%.2f");
     ImGui::SetItemTooltip("目に当たるライトの輝度がこれ以下になると、ハイライトが発光し始めます（暗いほど強く）。");
-    ImGui::SliderFloat("瞳の発光", &s.EyeIrisGlow, 0.0f, 1.0f);
+    EditorProps::SliderFloat("瞳の発光", &s.EyeIrisGlow, 0.0f, 1.0f);
     ImGui::SeparatorText("スペキュラ");
-    ImGui::SliderFloat("ランプスペキュラ", &s.RampSpecular, 0.0f, 2.0f);
-    ImGui::SliderFloat("天使の輪（髪）", &s.HairAngelRing, 0.0f, 2.0f);
-    ImGui::SliderFloat("環境スペキュラ", &s.EnvSpecular, 0.0f, 2.0f);
-    ImGui::SliderFloat("環境反射のぼかし", &s.EnvironmentRoughness, 0.0f, 1.0f);
+    EditorProps::SliderFloat("ランプスペキュラ", &s.RampSpecular, 0.0f, 2.0f);
+    EditorProps::SliderFloat("天使の輪（髪）", &s.HairAngelRing, 0.0f, 2.0f);
+    EditorProps::SliderFloat("環境スペキュラ", &s.EnvSpecular, 0.0f, 2.0f);
+    EditorProps::SliderFloat("環境反射のぼかし", &s.EnvironmentRoughness, 0.0f, 1.0f);
     ImGui::SeparatorText("陰影ランプ（シーン全体）");
-    ImGui::Checkbox("RGB / α 形式", &s.PackedShadowRamp);
+    EditorProps::Checkbox("RGB / α 形式", &s.PackedShadowRamp);
     ImGui::TextWrapped(s.PackedShadowRamp ? "RGB は肌の乗算色、α は肌以外の影色から明色への補間。"
                                         : "上段は肌、下段は肌以外。横軸は影から光への遷移。");
     DrawLiveToonRampInput("陰影ランプ画像", s.ShadowRampPath,
                          s.PackedShadowRamp ? LiveToonRampKind::PackedShadow : LiveToonRampKind::Shadow, assetRoot);
-    ImGui::SliderFloat("陰影ランプの強さ", &s.ShadowRampStrength, 0.0f, 1.0f);
+    EditorProps::SliderFloat("陰影ランプの強さ", &s.ShadowRampStrength, 0.0f, 1.0f);
     ImGui::SeparatorText("ライト応答の質感ランプ");
-    ImGui::Checkbox("質感ランプを部位別に使う", &s.SpecularRampByPart);
+    EditorProps::Checkbox("質感ランプを部位別に使う", &s.SpecularRampByPart);
     DrawLiveToonRampInput("質感ランプ画像", s.SpecularRampPath,
                          s.SpecularRampByPart ? LiveToonRampKind::PartLightResponse : LiveToonRampKind::LightResponse,
                          assetRoot);
@@ -1186,7 +1210,7 @@ static void DrawLiveToonStyleControls(const filesystem::path& assetRoot)
     {
         ImGui::TextWrapped("画像を縦に4等分し、上から髪・衣装・肌・汎用トゥーンを配置します。");
     }
-    ImGui::SliderInt("質感ランプの行数", &s.SpecularRampRowCount, 1, 16);
+    EditorProps::SliderInt("質感ランプの行数", &s.SpecularRampRowCount, 1, 16);
     ImGui::SetItemTooltip("マテリアルで「質感ランプの行」を指定したときの縦の分割数（学マスは 6 行）。");
     ImGui::TextWrapped("横軸はハイライトの応答。α でスペキュラの乗算から拡散光への加算に切り替えます。");
     ImGui::TextDisabled("強さは「ランプスペキュラ」で調整します。");
@@ -1226,13 +1250,13 @@ void ImGuiManager::DrawRimSettingsWindow()
     {
         if (ImGui::BeginTabItem("全体"))
         {
-            changed |= ImGui::SliderFloat("リム強度", &material.RimStrength, 0.0f, 3.0f);
-            changed |= ImGui::SliderFloat("リムしきい値", &material.RimThreshold, 0.0f, 1.0f);
-            changed |= ImGui::SliderFloat("リムぼかし", &material.RimSoftness, 0.001f, 0.50f, "%.3f");
-            changed |= ImGui::SliderFloat("リムカーブ", &material.RimPower, 0.05f, 6.0f, "%.2f");
-            changed |= ImGui::ColorEdit3("リム色", &material.RimColor.x, ImGuiColorEditFlags_Float);
-            changed |= ImGui::SliderFloat("ベース色混合", &material.RimAlbedoBlend, 0.0f, 1.0f);
-            changed |= ImGui::SliderFloat("ライト色混合", &material.RimLightBlend, 0.0f, 1.0f);
+            changed |= EditorProps::SliderFloat("リム強度", &material.RimStrength, 0.0f, 3.0f);
+            changed |= EditorProps::SliderFloat("リムしきい値", &material.RimThreshold, 0.0f, 1.0f);
+            changed |= EditorProps::SliderFloat("リムぼかし", &material.RimSoftness, 0.001f, 0.50f, "%.3f");
+            changed |= EditorProps::SliderFloat("リムカーブ", &material.RimPower, 0.05f, 6.0f, "%.2f");
+            changed |= EditorProps::ColorEdit3("リム色", &material.RimColor.x, ImGuiColorEditFlags_Float);
+            changed |= EditorProps::SliderFloat("ベース色混合", &material.RimAlbedoBlend, 0.0f, 1.0f);
+            changed |= EditorProps::SliderFloat("ライト色混合", &material.RimLightBlend, 0.0f, 1.0f);
             if (ImGui::Button("リムを標準値に戻す"))
             {
                 material.RimStrength = 0.45f;
@@ -1287,13 +1311,13 @@ void ImGuiManager::DrawRimSettingsWindow()
                 if (ImGui::TreeNode(partNames[i]))
                 {
                     auto& params = material.PartParams[part];
-                    changed |= ImGui::SliderFloat("リム強度", &params.RimStrength, 0.0f, 3.0f);
-                    changed |= ImGui::SliderFloat("リムしきい値", &params.RimThreshold, 0.0f, 1.0f);
-                    changed |= ImGui::SliderFloat("リムぼかし", &params.RimSoftness, 0.001f, 0.50f, "%.3f");
-                    changed |= ImGui::SliderFloat("リムカーブ", &params.RimPower, 0.05f, 6.0f, "%.2f");
-                    changed |= ImGui::ColorEdit3("リム色", &params.RimColor.x, ImGuiColorEditFlags_Float);
-                    changed |= ImGui::SliderFloat("ベース色混合", &params.RimAlbedoBlend, 0.0f, 1.0f);
-                    changed |= ImGui::SliderFloat("ライト色混合", &params.RimLightBlend, 0.0f, 1.0f);
+                    changed |= EditorProps::SliderFloat("リム強度", &params.RimStrength, 0.0f, 3.0f);
+                    changed |= EditorProps::SliderFloat("リムしきい値", &params.RimThreshold, 0.0f, 1.0f);
+                    changed |= EditorProps::SliderFloat("リムぼかし", &params.RimSoftness, 0.001f, 0.50f, "%.3f");
+                    changed |= EditorProps::SliderFloat("リムカーブ", &params.RimPower, 0.05f, 6.0f, "%.2f");
+                    changed |= EditorProps::ColorEdit3("リム色", &params.RimColor.x, ImGuiColorEditFlags_Float);
+                    changed |= EditorProps::SliderFloat("ベース色混合", &params.RimAlbedoBlend, 0.0f, 1.0f);
+                    changed |= EditorProps::SliderFloat("ライト色混合", &params.RimLightBlend, 0.0f, 1.0f);
                     ImGui::TreePop();
                 }
                 ImGui::PopID();
@@ -1388,11 +1412,11 @@ void ImGuiManager::DrawMaterialInspector(EntityID entity)
             }
             changed = true;
         }
-        changed |= ImGui::SliderFloat("Metallic", &material.Metallic, 0.0f, 1.0f);
-        changed |= ImGui::SliderFloat("Roughness", &material.Roughness, 0.0f, 1.0f);
-        changed |= ImGui::SliderFloat("Fresnel", &material.Fresnel, 0.0f, 1.0f);
+        changed |= EditorProps::SliderFloat("Metallic", &material.Metallic, 0.0f, 1.0f);
+        changed |= EditorProps::SliderFloat("Roughness", &material.Roughness, 0.0f, 1.0f);
+        changed |= EditorProps::SliderFloat("Fresnel", &material.Fresnel, 0.0f, 1.0f);
     }
-    changed |= ImGui::SliderFloat("Alpha", &material.Alpha, 0.0f, 1.0f);
+    changed |= EditorProps::SliderFloat("Alpha", &material.Alpha, 0.0f, 1.0f);
     int shadowMode = static_cast<int>(material.ShadowMode);
     if (ImGui::Combo("Shadow Mode", &shadowMode, "None\0Opaque\0AlphaTest\0Transmittance\0Auto\0"))
     {
@@ -1401,7 +1425,7 @@ void ImGuiManager::DrawMaterialInspector(EntityID entity)
     }
     if (material.ShadowMode == MaterialShadowMode::AlphaTest)
     {
-        changed |= ImGui::SliderFloat("Shadow Cutoff", &material.ShadowCutoff, 0.0f, 1.0f);
+        changed |= EditorProps::SliderFloat("Shadow Cutoff", &material.ShadowCutoff, 0.0f, 1.0f);
     }
     const bool opticsChanged =
         MaterialOpticsUI::Draw(material.IOR, material.Transmission, material.Roughness, material.TransmissionRoughness,
@@ -1443,15 +1467,15 @@ void ImGuiManager::DrawMaterialInspector(EntityID entity)
         material.ToonOutlineWidthModeSetting = static_cast<ToonOutlineWidthMode>(outlineWidthMode);
         changed = true;
     }
-    changed |= ImGui::ColorEdit3("アウトライン色", &material.ToonOutlineColor.x, ImGuiColorEditFlags_Float);
-    changed |= ImGui::SliderFloat("アウトライン幅", &material.ToonOutlineWidth, 0.0f, 0.20f);
-    changed |= ImGui::SliderFloat("スクリーン幅px", &material.ToonOutlineScreenWidth, 0.0f, 24.0f, "%.1f");
-    changed |= ImGui::SliderFloat("TEO幅スケール", &material.ToonOutlineTeoWidthScale, 0.0f, 3.0f);
+    changed |= EditorProps::ColorEdit3("アウトライン色", &material.ToonOutlineColor.x, ImGuiColorEditFlags_Float);
+    changed |= EditorProps::SliderFloat("アウトライン幅", &material.ToonOutlineWidth, 0.0f, 0.20f);
+    changed |= EditorProps::SliderFloat("スクリーン幅px", &material.ToonOutlineScreenWidth, 0.0f, 24.0f, "%.1f");
+    changed |= EditorProps::SliderFloat("TEO幅スケール", &material.ToonOutlineTeoWidthScale, 0.0f, 3.0f);
 
     if (IsModelMaterialEntity(entity))
     {
         ImGui::SeparatorText("メカクレ（前髪越しの目）");
-        changed |= ImGui::Checkbox("メカクレ有効", &material.MekakureEnabled);
+        changed |= EditorProps::Checkbox("メカクレ有効", &material.MekakureEnabled);
         ImGui::BeginDisabled(!material.MekakureEnabled);
         // 透け具合〜フェードはパーツ別のみ。古いシーンの共通設定は初回表示時に各パーツへ移す
         for (MekakurePartParams& part : material.MekakureParts)
@@ -1489,7 +1513,7 @@ void ImGuiManager::DrawMaterialInspector(EntityID entity)
             if (item.Bit != 0)
             {
                 bool on = (static_cast<uint32_t>(material.MekakureTargetMask) & item.Bit) != 0;
-                if (ImGui::Checkbox("##target", &on))
+                if (EditorProps::Checkbox("##target", &on))
                 {
                     uint32_t mask = static_cast<uint32_t>(material.MekakureTargetMask);
                     mask = on ? (mask | item.Bit) : (mask & ~item.Bit);
@@ -1503,14 +1527,14 @@ void ImGuiManager::DrawMaterialInspector(EntityID entity)
                                                 item.Label, part.Opacity);
             if (open)
             {
-                changed |= ImGui::SliderFloat("透け具合", &part.Opacity, 0.0f, 1.0f);
-                changed |= ImGui::SliderFloat("透過する奥行き", &part.Depth, 0.0f, 0.5f, "%.3f");
+                changed |= EditorProps::SliderFloat("透け具合", &part.Opacity, 0.0f, 1.0f);
+                changed |= EditorProps::SliderFloat("透過する奥行き", &part.Depth, 0.0f, 0.5f, "%.3f");
                 ImGui::SetItemTooltip("目の手前この距離（ワールド単位）以内の遮蔽物だけ透けます。後頭部越しには透けません。");
-                changed |= ImGui::SliderFloat("フェード開始 N・V", &part.FadeStart, 0.0f, 1.0f);
-                changed |= ImGui::SliderFloat("フェード終了 N・V", &part.FadeEnd, -1.0f, 1.0f);
-                changed |= ImGui::SliderFloat("マスクの効き", &part.MaskStrength, 0.0f, 1.0f);
+                changed |= EditorProps::SliderFloat("フェード開始 N・V", &part.FadeStart, 0.0f, 1.0f);
+                changed |= EditorProps::SliderFloat("フェード終了 N・V", &part.FadeEnd, -1.0f, 1.0f);
+                changed |= EditorProps::SliderFloat("マスクの効き", &part.MaskStrength, 0.0f, 1.0f);
                 ImGui::SetItemTooltip("共通の「マスクの効き」に乗算（透過マスクが「なし」のときは無効）");
-                changed |= ImGui::Checkbox("皮膚で隠す", &part.SkinOcclusion);
+                changed |= EditorProps::Checkbox("皮膚で隠す", &part.SkinOcclusion);
                 ImGui::SetItemTooltip("目より手前にある瞼・頬などの皮膚越しには透かさない");
                 ImGui::TreePop();
             }
@@ -1540,8 +1564,8 @@ void ImGuiManager::DrawMaterialInspector(EntityID entity)
         }
         if (material.MekakureMaskSource != 0)
         {
-            changed |= ImGui::SliderFloat("マスクの効き", &material.MekakureMaskStrength, 0.0f, 1.0f);
-            changed |= ImGui::Checkbox("マスク反転", &material.MekakureMaskInvert);
+            changed |= EditorProps::SliderFloat("マスクの効き", &material.MekakureMaskStrength, 0.0f, 1.0f);
+            changed |= EditorProps::Checkbox("マスク反転", &material.MekakureMaskInvert);
         }
         if (ImGui::TreeNode("対象メッシュの確認"))
         {
@@ -1593,52 +1617,52 @@ void ImGuiManager::DrawMaterialInspector(EntityID entity)
     ImGui::TextWrapped("トゥーン系クラス（髪・服・肌・トゥーン）に適用。パスを貼り付けて Enter。");
     changed |= DrawLiveToonPathInput("Def テクスチャ", material.LiveToonDefPath);
     ImGui::SetItemTooltip("R = 影しきい値の補正（0.5 で変化なし）、B = 視線角度ランプのマスク");
-    changed |= ImGui::Checkbox("Def の G をスムースネスに使う", &material.LiveToonDefSmoothness);
+    changed |= EditorProps::Checkbox("Def の G をスムースネスに使う", &material.LiveToonDefSmoothness);
     ImGui::SetItemTooltip("有効時は白ほどハイライトが鋭くなります。無効時は G で影境界のぼかしを調整します。");
-    changed |= ImGui::SliderFloat("Def の強さ", &material.LiveToonDefStrength, 0.0f, 2.0f);
+    changed |= EditorProps::SliderFloat("Def の強さ", &material.LiveToonDefStrength, 0.0f, 2.0f);
     changed |= DrawLiveToonPathInput("顔陰影反転", material.LiveToonFacePath);
     ImGui::SetItemTooltip("R = 影側でも光を残す領域（頬など）");
-    changed |= ImGui::SliderFloat("顔陰影反転の強さ", &material.LiveToonFaceStrength, 0.0f, 1.0f);
+    changed |= EditorProps::SliderFloat("顔陰影反転の強さ", &material.LiveToonFaceStrength, 0.0f, 1.0f);
     changed |= DrawLiveToonRampInput("質感ランプ", material.LiveToonTextureRampPath, LiveToonRampKind::ViewAngle,
                                     m_AssetRoot);
     ImGui::SetItemTooltip("横軸 = 視線角度（左 = 正面、右 = 縁）。オーロラ素材・偏光塗料風の色変化");
-    changed |= ImGui::SliderFloat("質感ランプ（乗算）", &material.LiveToonTextureRampMultiply, 0.0f, 1.0f);
-    changed |= ImGui::SliderFloat("質感ランプ（加算）", &material.LiveToonTextureRampAdd, 0.0f, 1.0f);
+    changed |= EditorProps::SliderFloat("質感ランプ（乗算）", &material.LiveToonTextureRampMultiply, 0.0f, 1.0f);
+    changed |= EditorProps::SliderFloat("質感ランプ（加算）", &material.LiveToonTextureRampAdd, 0.0f, 1.0f);
 
     ImGui::SeparatorText("学マス方式（シェードカラー / キャラ別ランプ / 汗）");
-    changed |= ImGui::Checkbox("Def を学マス配置で読む", &material.LiveToonDefGakumasLayout);
+    changed |= EditorProps::Checkbox("Def を学マス配置で読む", &material.LiveToonDefGakumasLayout);
     ImGui::SetItemTooltip("R = 陰影オフセット（& リムマスク）、G = スムースネス、B = メタリック、A = スペキュラマスク");
     ImGui::BeginDisabled(!material.LiveToonDefGakumasLayout && material.LiveToonLayerPath.empty());
-    changed |= ImGui::SliderFloat("リムマスクの効き", &material.LiveToonRimMaskStrength, 0.0f, 1.0f);
+    changed |= EditorProps::SliderFloat("リムマスクの効き", &material.LiveToonRimMaskStrength, 0.0f, 1.0f);
     ImGui::SetItemTooltip("Def の R（0〜0.5 を 0〜1 に引き伸ばし）でリムを抑える量。凹んだ所にリムが乗らなくなります。");
-    changed |= ImGui::SliderFloat("スペキュラマスクの効き", &material.LiveToonSpecularMaskStrength, 0.0f, 1.0f);
+    changed |= EditorProps::SliderFloat("スペキュラマスクの効き", &material.LiveToonSpecularMaskStrength, 0.0f, 1.0f);
     ImGui::EndDisabled();
     changed |= DrawLiveToonPathInput("シェードカラー", material.LiveToonShadeColorPath);
     ImGui::SetItemTooltip("RGB = 影色（落ち影も同じ色）、A = 肌領域のマスク（白 = 肌）");
     ImGui::BeginDisabled(material.LiveToonShadeColorPath.empty());
-    changed |= ImGui::SliderFloat("シェードカラーの強さ", &material.LiveToonShadeColorStrength, 0.0f, 1.0f);
+    changed |= EditorProps::SliderFloat("シェードカラーの強さ", &material.LiveToonShadeColorStrength, 0.0f, 1.0f);
     ImGui::EndDisabled();
     changed |= DrawLiveToonRampInput("キャラ陰影ランプ", material.LiveToonShadowRampPath, LiveToonRampKind::PackedShadow,
                                     m_AssetRoot);
     ImGui::SetItemTooltip("1024x4 の横長ランプ。RGB = 肌の乗算色、A = 肌以外のカラー↔シェードカラーの補間。\n"
                           "キャラ（肌の系統色）ごとに最大 6 枚。7 枚目以降はシーン共通のランプを使います。");
-    changed |= ImGui::SliderInt("質感ランプの行", &material.LiveToonTextureRampRow, 0, 7,
+    changed |= EditorProps::SliderInt("質感ランプの行", &material.LiveToonTextureRampRow, 0, 7,
                                 material.LiveToonTextureRampRow == 0 ? "自動" : "%d");
     ImGui::SetItemTooltip("ライト応答の質感ランプ（ライブスタイル設定）の何行目を使うか。0 = マテリアルクラスから自動。");
     changed |= DrawLiveToonPathInput("レイヤー（汗）", material.LiveToonLayerPath);
     ImGui::SetItemTooltip("2:1 の画像。左半分 = カラー（A = 下地とのブレンド）、右半分 = Def（学マス配置）。");
     ImGui::BeginDisabled(material.LiveToonLayerPath.empty());
-    changed |= ImGui::SliderFloat("汗の量", &material.LiveToonLayerBlend, 0.0f, 1.0f);
+    changed |= EditorProps::SliderFloat("汗の量", &material.LiveToonLayerBlend, 0.0f, 1.0f);
     ImGui::EndDisabled();
 
     ImGui::SeparatorText("球面法線補間 (SNI)");
     ImGui::TextWrapped("頭部を球面として法線を補間し、トゥーン陰影の境界を滑らかにする");
     bool sniChanged = false;
-    sniChanged |= ImGui::Checkbox("有効", reinterpret_cast<bool*>(&material.SniEnabled));
+    sniChanged |= EditorProps::Checkbox("有効", reinterpret_cast<bool*>(&material.SniEnabled));
     ImGui::SetItemTooltip("SNI を有効にする。");
-    sniChanged |= ImGui::SliderFloat3("球中心 (ワールド)", &material.SniSphereCenter.x, -10.0f, 10.0f, "%.3f");
+    sniChanged |= EditorProps::SliderFloat3("球中心 (ワールド)", &material.SniSphereCenter.x, -10.0f, 10.0f, "%.3f");
     ImGui::SetItemTooltip("球の中心位置（ワールド空間）");
-    sniChanged |= ImGui::SliderFloat3("球半径 (楕円対応)", &material.SniSphereRadius.x, 0.01f, 5.0f, "%.3f");
+    sniChanged |= EditorProps::SliderFloat3("球半径 (楕円対応)", &material.SniSphereRadius.x, 0.01f, 5.0f, "%.3f");
     ImGui::SetItemTooltip("球の半径（X/Y/Z 独立）");
 
     if (sniChanged)
@@ -1676,11 +1700,11 @@ void ImGuiManager::DrawMaterialInspector(EntityID entity)
         if (EditorWidgets::InspectorSection("ディファード Toon / PBR", ImGuiTreeNodeFlags_DefaultOpen))
         {
             bool toonChanged = false;
-            toonChanged |= ImGui::SliderFloat("法線ブレンド", &material.NormalBlend, 0.0f, 1.0f);
-            toonChanged |= ImGui::SliderFloat("法線バイアス", &material.NormalBias, -1.0f, 1.0f);
-            toonChanged |= ImGui::SliderFloat("ベース彩度", &material.BaseSaturation, 0.0f, 3.0f);
-            toonChanged |= ImGui::SliderFloat("ベース明度", &material.BaseBrightness, 0.0f, 3.0f);
-            toonChanged |= ImGui::SliderFloat("かわいいブレンド", &material.KawaiiBlend, 0.0f, 1.0f);
+            toonChanged |= EditorProps::SliderFloat("法線ブレンド", &material.NormalBlend, 0.0f, 1.0f);
+            toonChanged |= EditorProps::SliderFloat("法線バイアス", &material.NormalBias, -1.0f, 1.0f);
+            toonChanged |= EditorProps::SliderFloat("ベース彩度", &material.BaseSaturation, 0.0f, 3.0f);
+            toonChanged |= EditorProps::SliderFloat("ベース明度", &material.BaseBrightness, 0.0f, 3.0f);
+            toonChanged |= EditorProps::SliderFloat("かわいいブレンド", &material.KawaiiBlend, 0.0f, 1.0f);
             if (toonChanged)
             {
                 BeginUndoCapture(entity, before);
@@ -1690,13 +1714,13 @@ void ImGuiManager::DrawMaterialInspector(EntityID entity)
         if (EditorWidgets::InspectorSection("影", ImGuiTreeNodeFlags_DefaultOpen))
         {
             bool shadowChanged = false;
-            shadowChanged |= ImGui::SliderFloat("影しきい値", &material.ShadowThreshold, 0.0f, 1.0f);
-            shadowChanged |= ImGui::SliderFloat("影ぼかし", &material.ShadowSoftness, 0.0f, 0.5f);
-            shadowChanged |= ImGui::SliderFloat("影の強さ", &material.ShadowStrength, 0.0f, 2.0f);
-            shadowChanged |= ImGui::SliderFloat("中間色の強さ", &material.MidStrength, 0.0f, 2.0f);
-            shadowChanged |= ImGui::SliderFloat("明部の強さ", &material.LitStrength, 0.0f, 2.0f);
-            shadowChanged |= ImGui::SliderFloat("影しきい値", &material.CastShadowThreshold, 0.0f, 1.0f);
-            shadowChanged |= ImGui::SliderFloat("影ぼかし", &material.CastShadowSoftness, 0.0f, 0.5f);
+            shadowChanged |= EditorProps::SliderFloat("影しきい値", &material.ShadowThreshold, 0.0f, 1.0f);
+            shadowChanged |= EditorProps::SliderFloat("影ぼかし", &material.ShadowSoftness, 0.0f, 0.5f);
+            shadowChanged |= EditorProps::SliderFloat("影の強さ", &material.ShadowStrength, 0.0f, 2.0f);
+            shadowChanged |= EditorProps::SliderFloat("中間色の強さ", &material.MidStrength, 0.0f, 2.0f);
+            shadowChanged |= EditorProps::SliderFloat("明部の強さ", &material.LitStrength, 0.0f, 2.0f);
+            shadowChanged |= EditorProps::SliderFloat("影しきい値", &material.CastShadowThreshold, 0.0f, 1.0f);
+            shadowChanged |= EditorProps::SliderFloat("影ぼかし", &material.CastShadowSoftness, 0.0f, 0.5f);
             if (shadowChanged)
             {
                 BeginUndoCapture(entity, before);
@@ -1706,15 +1730,15 @@ void ImGuiManager::DrawMaterialInspector(EntityID entity)
         if (EditorWidgets::InspectorSection("ライティング", ImGuiTreeNodeFlags_DefaultOpen))
         {
             bool lightingChanged = false;
-            lightingChanged |= ImGui::SliderFloat("リム強度", &material.RimStrength, 0.0f, 2.0f);
-            lightingChanged |= ImGui::SliderFloat("リムしきい値", &material.RimThreshold, 0.0f, 1.0f);
-            lightingChanged |= ImGui::SliderFloat("リムぼかし", &material.RimSoftness, 0.001f, 0.50f, "%.3f");
-            lightingChanged |= ImGui::SliderFloat("リムカーブ", &material.RimPower, 0.05f, 6.0f, "%.2f");
-            lightingChanged |= ImGui::ColorEdit3("リム色", &material.RimColor.x, ImGuiColorEditFlags_Float);
-            lightingChanged |= ImGui::SliderFloat("ベース色混合", &material.RimAlbedoBlend, 0.0f, 1.0f);
-            lightingChanged |= ImGui::SliderFloat("ライト色混合", &material.RimLightBlend, 0.0f, 1.0f);
-            lightingChanged |= ImGui::SliderFloat("スペキュラ強度", &material.SpecularStrength, 0.0f, 2.0f);
-            lightingChanged |= ImGui::SliderFloat("スペキュラしきい値", &material.SpecularThreshold, 0.0f, 1.0f);
+            lightingChanged |= EditorProps::SliderFloat("リム強度", &material.RimStrength, 0.0f, 2.0f);
+            lightingChanged |= EditorProps::SliderFloat("リムしきい値", &material.RimThreshold, 0.0f, 1.0f);
+            lightingChanged |= EditorProps::SliderFloat("リムぼかし", &material.RimSoftness, 0.001f, 0.50f, "%.3f");
+            lightingChanged |= EditorProps::SliderFloat("リムカーブ", &material.RimPower, 0.05f, 6.0f, "%.2f");
+            lightingChanged |= EditorProps::ColorEdit3("リム色", &material.RimColor.x, ImGuiColorEditFlags_Float);
+            lightingChanged |= EditorProps::SliderFloat("ベース色混合", &material.RimAlbedoBlend, 0.0f, 1.0f);
+            lightingChanged |= EditorProps::SliderFloat("ライト色混合", &material.RimLightBlend, 0.0f, 1.0f);
+            lightingChanged |= EditorProps::SliderFloat("スペキュラ強度", &material.SpecularStrength, 0.0f, 2.0f);
+            lightingChanged |= EditorProps::SliderFloat("スペキュラしきい値", &material.SpecularThreshold, 0.0f, 1.0f);
             if (lightingChanged)
             {
                 BeginUndoCapture(entity, before);
@@ -1724,12 +1748,12 @@ void ImGuiManager::DrawMaterialInspector(EntityID entity)
         if (EditorWidgets::InspectorSection("肌", ImGuiTreeNodeFlags_DefaultOpen))
         {
             bool skinChanged = false;
-            skinChanged |= ImGui::SliderFloat("肌散乱強度", &material.SkinScatterStrength, 0.0f, 3.0f);
-            skinChanged |= ImGui::SliderFloat("肌散乱ラップ", &material.SkinScatterWrap, 0.0f, 1.0f);
-            skinChanged |= ImGui::SliderFloat("肌逆光強度", &material.SkinBacklightStrength, 0.0f, 3.0f);
-            skinChanged |= ImGui::SliderFloat("肌リム散乱強度", &material.SkinRimScatterStrength, 0.0f, 3.0f);
-            skinChanged |= ImGui::SliderFloat("スペキュラ強度", &material.SkinOilSpecularStrength, 0.0f, 3.0f);
-            skinChanged |= ImGui::SliderFloat("肌影散乱", &material.SkinShadowScatter, 0.0f, 1.0f);
+            skinChanged |= EditorProps::SliderFloat("肌散乱強度", &material.SkinScatterStrength, 0.0f, 3.0f);
+            skinChanged |= EditorProps::SliderFloat("肌散乱ラップ", &material.SkinScatterWrap, 0.0f, 1.0f);
+            skinChanged |= EditorProps::SliderFloat("肌逆光強度", &material.SkinBacklightStrength, 0.0f, 3.0f);
+            skinChanged |= EditorProps::SliderFloat("肌リム散乱強度", &material.SkinRimScatterStrength, 0.0f, 3.0f);
+            skinChanged |= EditorProps::SliderFloat("スペキュラ強度", &material.SkinOilSpecularStrength, 0.0f, 3.0f);
+            skinChanged |= EditorProps::SliderFloat("肌影散乱", &material.SkinShadowScatter, 0.0f, 1.0f);
             if (skinChanged)
             {
                 BeginUndoCapture(entity, before);
@@ -1738,20 +1762,20 @@ void ImGuiManager::DrawMaterialInspector(EntityID entity)
     }
 
     bool useTexture = material.UseTexture != 0;
-    if (ImGui::Checkbox("テクスチャ使用", &useTexture))
+    if (EditorProps::Checkbox("テクスチャ使用", &useTexture))
     {
         BeginUndoCapture(entity, before);
         material.UseTexture = static_cast<int>(useTexture);
     }
-    if (ImGui::Checkbox("透明", &material.IsTransparent))
+    if (EditorProps::Checkbox("透明", &material.IsTransparent))
     {
         BeginUndoCapture(entity, before);
     }
-    if (ImGui::Checkbox("両面 (Mesh Shader)", &material.DoubleSided))
+    if (EditorProps::Checkbox("両面 (Mesh Shader)", &material.DoubleSided))
     {
         BeginUndoCapture(entity, before);
     }
-    if (ImGui::Checkbox("ポストプロセスを受ける", &material.ReceivingPostProcess))
+    if (EditorProps::Checkbox("ポストプロセスを受ける", &material.ReceivingPostProcess))
     {
         BeginUndoCapture(entity, before);
     }
@@ -2006,7 +2030,7 @@ void ImGuiManager::DrawToonMeshOutlineInspector(EntityID entity, bool embeddedIn
             {
                 widthScale = material.ToonMeshOutlineWidthScales[i];
             }
-            if (ImGui::SetNextItemWidth(-FLT_MIN), ImGui::SliderFloat("##WidthScale", &widthScale, 0.0f, 3.0f, "%.2f"))
+            if (ImGui::SetNextItemWidth(-FLT_MIN), EditorProps::SliderFloat("##WidthScale", &widthScale, 0.0f, 3.0f, "%.2f"))
             {
                 ensureWidthScaleSize();
                 material.ToonMeshOutlineWidthScales[i] = widthScale;
@@ -2317,9 +2341,9 @@ void ImGuiManager::DrawLightInspector(EntityID entity)
         ApplyLightEntityToRuntime(entity);
     }
 
-    changed |= ImGui::Checkbox("有効", &light.IsActive);
-    changed |= ImGui::Checkbox("デバッグ描画", &light.DrawDebug);
-    changed |= ImGui::Checkbox("物理ベース", &light.PhysicallyBased);
+    changed |= EditorProps::Checkbox("有効", &light.IsActive);
+    changed |= EditorProps::Checkbox("デバッグ描画", &light.DrawDebug);
+    changed |= EditorProps::Checkbox("物理ベース", &light.PhysicallyBased);
     if (ImGui::IsItemHovered())
     {
         ImGui::SetTooltip(
@@ -2327,8 +2351,8 @@ void ImGuiManager::DrawLightInspector(EntityID entity)
     }
     if (light.Type == LightType::Capsule)
     {
-        changed |= ImGui::DragFloat("カプセル長", &light.CapsuleLength, 0.05f, 0.0f, 100.0f);
-        changed |= ImGui::DragFloat("カプセル半径", &light.CapsuleRadius, 0.01f, 0.0f, 10.0f);
+        changed |= EditorProps::DragFloat("カプセル長", &light.CapsuleLength, 0.05f, 0.0f, 100.0f);
+        changed |= EditorProps::DragFloat("カプセル半径", &light.CapsuleRadius, 0.01f, 0.0f, 10.0f);
         light.CastShadow = false;
         ImGui::TextDisabled("方向を軸とする線光源。影・MegaLightsサンプリングは非対応。");
     }
@@ -2401,11 +2425,11 @@ void ImGuiManager::DrawLightInspector(EntityID entity)
             }
             ImGui::EndDragDropTarget();
         }
-        changed |= ImGui::DragFloat("反射範囲", &light.Range, 0.1f, 0.1f, 10000.0f, "%.2f m");
-        changed |= ImGui::DragFloat("境界のぼかし幅", &light.ReflectionBlendDistance, 0.05f, 0.01f,
+        changed |= EditorProps::DragFloat("反射範囲", &light.Range, 0.1f, 0.1f, 10000.0f, "%.2f m");
+        changed |= EditorProps::DragFloat("境界のぼかし幅", &light.ReflectionBlendDistance, 0.05f, 0.01f,
                                     max(light.Range, 0.01f), "%.2f m");
-        changed |= ImGui::DragFloat("反射強度", &light.Intensity, 0.02f, 0.0f, 16.0f);
-        changed |= ImGui::SliderFloat("DXR と混ぜ始める粗さ", &light.ReflectionDxrRoughness, 0.0f, 1.0f);
+        changed |= EditorProps::DragFloat("反射強度", &light.Intensity, 0.02f, 0.0f, 16.0f);
+        changed |= EditorProps::SliderFloat("DXR と混ぜ始める粗さ", &light.ReflectionDxrRoughness, 0.0f, 1.0f);
         if (changed)
         {
             BeginUndoCapture(entity, before);
@@ -2413,41 +2437,41 @@ void ImGuiManager::DrawLightInspector(EntityID entity)
         }
         return;
     }
-    changed |= ImGui::Checkbox("不透明に影響", &light.AffectsOpaque);
-    changed |= ImGui::Checkbox("Forwardに影響", &light.AffectsForward);
+    changed |= EditorProps::Checkbox("不透明に影響", &light.AffectsOpaque);
+    changed |= EditorProps::Checkbox("Forwardに影響", &light.AffectsForward);
     ImGui::BeginDisabled(light.Type == LightType::Capsule);
-    changed |= ImGui::Checkbox("大気・ボリュームに影響", &light.AffectsVolumetrics);
+    changed |= EditorProps::Checkbox("大気・ボリュームに影響", &light.AffectsVolumetrics);
     ImGui::EndDisabled();
-    changed |= ImGui::DragFloat("ライト優先度", &light.Priority, 0.05f, -10.0f, 10.0f);
+    changed |= EditorProps::DragFloat("ライト優先度", &light.Priority, 0.05f, -10.0f, 10.0f);
     {
         // 学マス方式：キャラ用（トゥーン）と背景用のライトを分ける
         bool environment = (light.LightingChannels & 1) != 0;
         bool character = (light.LightingChannels & 2) != 0;
-        bool channelChanged = ImGui::Checkbox("背景を照らす", &environment);
+        bool channelChanged = EditorProps::Checkbox("背景を照らす", &environment);
         ImGui::SameLine();
-        channelChanged |= ImGui::Checkbox("キャラを照らす", &character);
+        channelChanged |= EditorProps::Checkbox("キャラを照らす", &character);
         ImGui::SetItemTooltip("キャラ = ライブトゥーン系のマテリアル。片方だけにしたライトは MegaLights のグリッドに入りません。");
         if (channelChanged && (environment || character))
         {
             light.LightingChannels = (environment ? 1 : 0) | (character ? 2 : 0);
             changed = true;
         }
-        changed |= ImGui::SliderFloat("スペキュラ強度", &light.SpecularScale, 0.0f, 1.0f);
+        changed |= EditorProps::SliderFloat("スペキュラ強度", &light.SpecularScale, 0.0f, 1.0f);
         ImGui::SetItemTooltip("ハイライトだけを弱めます（ディフューズは変わりません）。");
     }
     ImGui::BeginDisabled(light.RenderMode != LightRenderMode::Physical || light.Type == LightType::Capsule);
-    changed |= ImGui::Checkbox("影を描画", &light.CastShadow);
+    changed |= EditorProps::Checkbox("影を描画", &light.CastShadow);
     ImGui::EndDisabled();
     if (light.Type == LightType::Directional)
     {
         ImGui::BeginDisabled(!light.CastShadow);
-        changed |= ImGui::Checkbox("影の向きを別にする", &light.UseShadowDirection);
+        changed |= EditorProps::Checkbox("影の向きを別にする", &light.UseShadowDirection);
         ImGui::SetItemTooltip("シャドウマップだけを別の向きから描きます（陰影の向きはそのまま）。\n"
                               "キャラ専用のライトと組み合わせると、顔に落ちる望ましくない影を避けられます。\n"
                               "レイトレーシングの影には適用されません。");
         if (light.UseShadowDirection)
         {
-            changed |= ImGui::DragFloat3("影の向き", &light.ShadowDirection.x, 0.01f, -1.0f, 1.0f, "%.2f");
+            changed |= EditorProps::DragFloat3("影の向き", &light.ShadowDirection.x, 0.01f, -1.0f, 1.0f, "%.2f");
             if (ImGui::SmallButton("ライトの向きをコピー"))
             {
                 light.ShadowDirection = light.Direction;
@@ -2459,7 +2483,7 @@ void ImGuiManager::DrawLightInspector(EntityID entity)
     if (light.Type == LightType::Point || light.Type == LightType::Spot)
     {
         ImGui::BeginDisabled(!light.CastShadow || light.RenderMode != LightRenderMode::Physical);
-        changed |= ImGui::DragFloat("影のぼかし###ソース半径", &light.SourceRadius, 0.005f, 0.0f, 5.0f, "%.3f m",
+        changed |= EditorProps::DragFloat("影のぼかし###ソース半径", &light.SourceRadius, 0.005f, 0.0f, 5.0f, "%.3f m",
                                     ImGuiSliderFlags_AlwaysClamp);
         if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
         {
@@ -2470,7 +2494,7 @@ void ImGuiManager::DrawLightInspector(EntityID entity)
     if (light.Type == LightType::Point || light.Type == LightType::Spot || light.Type == LightType::Rect)
     {
         ImGui::BeginDisabled(light.RenderMode != LightRenderMode::Physical);
-        changed |= ImGui::Checkbox("MegaLights を許可", &light.AllowMegaLights);
+        changed |= EditorProps::Checkbox("MegaLights を許可", &light.AllowMegaLights);
         ImGui::EndDisabled();
         if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
         {
@@ -2505,26 +2529,26 @@ void ImGuiManager::DrawLightInspector(EntityID entity)
                 light.IesProfilePath.clear();
                 changed = true;
             }
-            changed |= ImGui::SliderFloat("IES回転", &light.IesRotationDegrees, -180.0f, 180.0f, "%.1f deg");
+            changed |= EditorProps::SliderFloat("IES回転", &light.IesRotationDegrees, -180.0f, 180.0f, "%.1f deg");
         }
         ImGui::TextDisabled("Type C / TILT=NONE。ライト方向を配光の正面として使用。");
     }
-    changed |= ImGui::ColorEdit3("色", &light.Color.x);
-    changed |= ImGui::DragFloat("ライト強度", &light.Intensity, 0.01f, 0.0f, 20.0f);
-    changed |= ImGui::DragFloat("範囲", &light.Range, 0.05f, 0.1f, 100.0f);
-    changed |= ImGui::DragFloat3("ライト方向", &light.Direction.x, 0.01f, -1.0f, 1.0f);
+    changed |= EditorProps::ColorEdit3("色", &light.Color.x);
+    changed |= EditorProps::DragFloat("ライト強度", &light.Intensity, 0.01f, 0.0f, 20.0f);
+    changed |= EditorProps::DragFloat("範囲", &light.Range, 0.05f, 0.1f, 100.0f);
+    changed |= EditorProps::DragFloat3("ライト方向", &light.Direction.x, 0.01f, -1.0f, 1.0f);
 
     if (light.Type == LightType::Spot)
     {
-        changed |= ImGui::DragFloat("内角", &light.InnerAngle, 0.2f, 0.1f, 89.0f);
-        changed |= ImGui::DragFloat("外角", &light.OuterAngle, 0.2f, light.InnerAngle + 0.1f, 89.5f);
+        changed |= EditorProps::DragFloat("内角", &light.InnerAngle, 0.2f, 0.1f, 89.0f);
+        changed |= EditorProps::DragFloat("外角", &light.OuterAngle, 0.2f, light.InnerAngle + 0.1f, 89.5f);
     }
 
     if (light.Type == LightType::Rect)
     {
         // 発光面は「ライト方向」を法線とする片面の矩形（LTC で評価）。
-        changed |= ImGui::DragFloat("幅", &light.AreaWidth, 0.01f, 0.01f, 50.0f, "%.2f m");
-        changed |= ImGui::DragFloat("高さ", &light.AreaHeight, 0.01f, 0.01f, 50.0f, "%.2f m");
+        changed |= EditorProps::DragFloat("幅", &light.AreaWidth, 0.01f, 0.01f, 50.0f, "%.2f m");
+        changed |= EditorProps::DragFloat("高さ", &light.AreaHeight, 0.01f, 0.01f, 50.0f, "%.2f m");
         // MegaLights M7：発光面のテクスチャ（アセットブラウザからテクスチャをドロップ）
         char areaTexture[260]{};
         strncpy_s(areaTexture, light.AreaTexturePath.c_str(), _TRUNCATE);
@@ -2574,13 +2598,13 @@ void ImGuiManager::DrawLightInspector(EntityID entity)
             light.VolumeShape = volumeShape;
             changed = true;
         }
-        changed |= ImGui::DragFloat("内角", &light.InnerAngle, 0.2f, 0.1f, 89.0f);
-        changed |= ImGui::DragFloat("外角", &light.OuterAngle, 0.2f, light.InnerAngle + 0.1f, 89.5f);
-        changed |= ImGui::DragFloat("ボリューム密度", &light.VolumeDensity, 0.01f, 0.0f, 30.0f);
+        changed |= EditorProps::DragFloat("内角", &light.InnerAngle, 0.2f, 0.1f, 89.0f);
+        changed |= EditorProps::DragFloat("外角", &light.OuterAngle, 0.2f, light.InnerAngle + 0.1f, 89.5f);
+        changed |= EditorProps::DragFloat("ボリューム密度", &light.VolumeDensity, 0.01f, 0.0f, 30.0f);
     }
     else if (light.AffectsVolumetrics)
     {
-        changed |= ImGui::DragFloat("ボリューム密度", &light.VolumeDensity, 0.01f, 0.0f, 3.0f);
+        changed |= EditorProps::DragFloat("ボリューム密度", &light.VolumeDensity, 0.01f, 0.0f, 3.0f);
     }
 
     if (ImGui::Button("メインライトに設定"))
@@ -2603,7 +2627,7 @@ void ImGuiManager::DrawLightInspector(EntityID entity)
         sunChanged |= DrawAxisFloat3("注視点", sun.Target, 0.05f);
         ImGui::TextWrapped(
             "仮想の太陽です。位置からターゲットへ向かう平行光を放ちます。空の太陽は大気設定で描画します。");
-        sunChanged |= ImGui::Checkbox("Directional同期", &sun.SyncDirectionalLight);
+        sunChanged |= EditorProps::Checkbox("Directional同期", &sun.SyncDirectionalLight);
         if (sunChanged)
         {
             Sun::Sync(entity);
@@ -2721,7 +2745,7 @@ void ImGuiManager::DrawComponentInspector(EntityID entity)
         {
             auto& staticModel = ComponentManager::GetComponentUnchecked<StaticModelComponent>(entity);
             ImGui::Text("静的モデル: あり");
-            ImGui::Checkbox("座標変換", &staticModel.IsConvert);
+            EditorProps::Checkbox("座標変換", &staticModel.IsConvert);
         }
         else
         {
@@ -2731,7 +2755,7 @@ void ImGuiManager::DrawComponentInspector(EntityID entity)
         {
             auto& animModel = ComponentManager::GetComponentUnchecked<AnimationModelComponent>(entity);
             ImGui::Text("アニメーションモデル: あり");
-            ImGui::Checkbox("座標変換", &animModel.IsConvert);
+            EditorProps::Checkbox("座標変換", &animModel.IsConvert);
             if (ImGui::Button("アニメーションをプレビュー・設定"))
             {
                 AnimationPreviewWindow::OpenForSelection();
@@ -2838,11 +2862,11 @@ void ImGuiManager::DrawComponentInspector(EntityID entity)
                     changed = true;
                 }
             }
-            changed |= ImGui::Checkbox("再生開始時にVMDを再生", &camera.Animation.PlayOnStart);
-            changed |= ImGui::Checkbox("カメラVMDをループ", &camera.Animation.Loop);
-            changed |= ImGui::DragFloat("カメラ再生速度", &camera.Animation.Speed, 0.01f, 0.0f, 10.0f);
-            changed |= ImGui::DragFloat("VMD座標の倍率", &camera.Animation.Scale, 0.01f, 0.001f, 1000.0f);
-            changed |= ImGui::DragFloat3("VMD位置補正", &camera.Animation.Offset.x, 0.01f);
+            changed |= EditorProps::Checkbox("再生開始時にVMDを再生", &camera.Animation.PlayOnStart);
+            changed |= EditorProps::Checkbox("カメラVMDをループ", &camera.Animation.Loop);
+            changed |= EditorProps::DragFloat("カメラ再生速度", &camera.Animation.Speed, 0.01f, 0.0f, 10.0f);
+            changed |= EditorProps::DragFloat("VMD座標の倍率", &camera.Animation.Scale, 0.01f, 0.001f, 1000.0f);
+            changed |= EditorProps::DragFloat3("VMD位置補正", &camera.Animation.Offset.x, 0.01f);
             camera.Animation.Speed = max(0.0f, camera.Animation.Speed);
             camera.Animation.Scale = max(0.001f, camera.Animation.Scale);
             ImGui::EndDisabled();
@@ -2853,22 +2877,22 @@ void ImGuiManager::DrawComponentInspector(EntityID entity)
             }
         }
 
-        changed |= ImGui::Checkbox("ユーザー操作を許可", &camera.AllowUserControl);
-        changed |= ImGui::DragFloat3("注視点", &camera.Target.x, 0.01f);
-        changed |= ImGui::Checkbox("平行投影", &camera.IsOrthographic);
+        changed |= EditorProps::Checkbox("ユーザー操作を許可", &camera.AllowUserControl);
+        changed |= EditorProps::DragFloat3("注視点", &camera.Target.x, 0.01f);
+        changed |= EditorProps::Checkbox("平行投影", &camera.IsOrthographic);
         if (camera.IsOrthographic)
         {
-            changed |= ImGui::DragFloat("表示範囲の高さ", &camera.OrthographicHeight, 0.01f, 0.001f, 100000.0f);
+            changed |= EditorProps::DragFloat("表示範囲の高さ", &camera.OrthographicHeight, 0.01f, 0.001f, 100000.0f);
             camera.OrthographicHeight = max(0.001f, camera.OrthographicHeight);
         }
         float fovDegrees = XMConvertToDegrees(camera.Fov);
-        if (ImGui::SliderFloat("視野角 (度)", &fovDegrees, 1.0f, 179.0f))
+        if (EditorProps::SliderFloat("視野角 (度)", &fovDegrees, 1.0f, 179.0f))
         {
             camera.Fov = XMConvertToRadians(fovDegrees);
             changed = true;
         }
-        changed |= ImGui::DragFloat("Near Clip", &camera.NearClip, 0.01f, 0.001f, 1000.0f);
-        changed |= ImGui::DragFloat(camera.IsOrthographic ? "Far Clip" : "Effect Range", &camera.FarClip, 1.0f, 0.01f,
+        changed |= EditorProps::DragFloat("Near Clip", &camera.NearClip, 0.01f, 0.001f, 1000.0f);
+        changed |= EditorProps::DragFloat(camera.IsOrthographic ? "Far Clip" : "Effect Range", &camera.FarClip, 1.0f, 0.01f,
                                     1000000.0f);
         if (ImGui::IsItemHovered())
         {
@@ -2898,8 +2922,8 @@ void ImGuiManager::DrawComponentInspector(EntityID entity)
             }
             changed = true;
         }
-        changed |= ImGui::DragFloat3("追従オフセット", &camera.LockOnOffset.x, 0.01f);
-        changed |= ImGui::Checkbox("ポストプロセス有効", &camera.EnablePostProcess);
+        changed |= EditorProps::DragFloat3("追従オフセット", &camera.LockOnOffset.x, 0.01f);
+        changed |= EditorProps::Checkbox("ポストプロセス有効", &camera.EnablePostProcess);
 
         if (ComponentManager::HasComponent<PostProcessComponent>(entity))
         {
@@ -2920,12 +2944,12 @@ void ImGuiManager::DrawComponentInspector(EntityID entity)
             {
                 maxPostProcessIntensity = 1.0f;
             }
-            changed |= ImGui::SliderFloat("エフェクト強度", &post.Intensity, 0.0f, maxPostProcessIntensity);
+            changed |= EditorProps::SliderFloat("エフェクト強度", &post.Intensity, 0.0f, maxPostProcessIntensity);
             if (post.Type == PostProcessType::BLOOM)
             {
-                changed |= ImGui::SliderFloat("Bloom しきい値", &post.BloomThreshold, 0.0f, 16.0f);
-                changed |= ImGui::SliderFloat("Bloom Soft Knee", &post.BloomSoftKnee, 0.0f, 1.0f);
-                changed |= ImGui::SliderFloat("Bloom 半径", &post.BloomRadius, 0.25f, 4.0f);
+                changed |= EditorProps::SliderFloat("Bloom しきい値", &post.BloomThreshold, 0.0f, 16.0f);
+                changed |= EditorProps::SliderFloat("Bloom Soft Knee", &post.BloomSoftKnee, 0.0f, 1.0f);
+                changed |= EditorProps::SliderFloat("Bloom 半径", &post.BloomRadius, 0.25f, 4.0f);
             }
         }
 
@@ -2934,9 +2958,9 @@ void ImGuiManager::DrawComponentInspector(EntityID entity)
         if (ComponentManager::HasComponent<MoveComponent>(entity))
         {
             auto& move = ComponentManager::GetComponentUnchecked<MoveComponent>(entity);
-            changed |= ImGui::Checkbox("移動可能", &move.CanMove);
-            changed |= ImGui::DragFloat("移動速度", &move.Speed, 0.01f, 0.0f, 1000.0f);
-            changed |= ImGui::DragFloat("回転速度", &move.RotationSpeed, 0.001f, 0.0f, 100.0f);
+            changed |= EditorProps::Checkbox("移動可能", &move.CanMove);
+            changed |= EditorProps::DragFloat("移動速度", &move.Speed, 0.01f, 0.0f, 1000.0f);
+            changed |= EditorProps::DragFloat("回転速度", &move.RotationSpeed, 0.001f, 0.0f, 100.0f);
         }
         ImGui::TextWrapped("EditorCamera: 右ドラッグ + WASDQE、Shiftで高速移動");
         if (changed)
@@ -2971,10 +2995,10 @@ void ImGuiManager::DrawComponentInspector(EntityID entity)
             timeline.SeekRequested = true;
             changed = true;
         }
-        changed |= ImGui::DragFloat("曲の開始位置 (秒)", &timeline.MusicOffset, 0.01f, 0.0f, 36000.0f);
-        changed |= ImGui::SliderFloat("曲の音量", &timeline.MusicVolume, 0.0f, 2.0f);
-        changed |= ImGui::DragFloat("BPM", &timeline.BeatsPerMinute, 0.1f, 1.0f, 1000.0f);
-        changed |= ImGui::DragFloat("先頭ビート (秒)", &timeline.BeatOffset, 0.01f);
+        changed |= EditorProps::DragFloat("曲の開始位置 (秒)", &timeline.MusicOffset, 0.01f, 0.0f, 36000.0f);
+        changed |= EditorProps::SliderFloat("曲の音量", &timeline.MusicVolume, 0.0f, 2.0f);
+        changed |= EditorProps::DragFloat("BPM", &timeline.BeatsPerMinute, 0.1f, 1.0f, 1000.0f);
+        changed |= EditorProps::DragFloat("先頭ビート (秒)", &timeline.BeatOffset, 0.01f);
         ImGui::Text("Beat %.2f", (timeline.CurrentTime - timeline.BeatOffset) * timeline.BeatsPerMinute / 60.0f);
         ImGui::Text("Time %.3f / %.3f s", timeline.CurrentTime, timeline.Duration);
         if (!timeline.PlaybackError.empty())
@@ -2985,13 +3009,13 @@ void ImGuiManager::DrawComponentInspector(EntityID entity)
         {
             ImGui::TextWrapped("曲の再生位置に同期します。エディターのPlayで開始してください。再生速度は1倍です。");
         }
-        changed |= ImGui::DragFloat("長さ (秒)", &timeline.Duration, 0.1f, 0.01f, 36000.0f);
+        changed |= EditorProps::DragFloat("長さ (秒)", &timeline.Duration, 0.1f, 0.01f, 36000.0f);
         ImGui::BeginDisabled(!timeline.MusicPath.empty());
-        changed |= ImGui::DragFloat("再生速度", &timeline.Speed, 0.01f, -100.0f, 100.0f);
+        changed |= EditorProps::DragFloat("再生速度", &timeline.Speed, 0.01f, -100.0f, 100.0f);
         ImGui::EndDisabled();
-        changed |= ImGui::Checkbox("Play On Awake", &timeline.PlayOnAwake);
+        changed |= EditorProps::Checkbox("Play On Awake", &timeline.PlayOnAwake);
         ImGui::SameLine();
-        changed |= ImGui::Checkbox("Loop", &timeline.Loop);
+        changed |= EditorProps::Checkbox("Loop", &timeline.Loop);
         timeline.Duration = max(0.01f, timeline.Duration);
 
         const char* statusText8;
@@ -3023,7 +3047,7 @@ void ImGuiManager::DrawComponentInspector(EntityID entity)
             timeline.SeekRequested = true;
             evaluate = true;
         }
-        if (ImGui::SliderFloat("再生ヘッド", &timeline.CurrentTime, 0.0f, timeline.Duration, "%.3f 秒"))
+        if (EditorProps::SliderFloat("再生ヘッド", &timeline.CurrentTime, 0.0f, timeline.Duration, "%.3f 秒"))
         {
             timeline.IsPlaying = false;
             timeline.SeekRequested = true;
@@ -3076,24 +3100,24 @@ void ImGuiManager::DrawComponentInspector(EntityID entity)
                 bool remove = false;
                 if (ImGui::TreeNode("LightGroup", "ライトグループ %zu", index + 1))
                 {
-                    changed |= ImGui::Checkbox("有効", &group.Enabled);
-                    changed |= ImGui::DragFloat("明るさ", &group.Intensity, 0.1f, 0.0f, 100000.0f);
-                    changed |= ImGui::ColorEdit3("色", &group.Color.x);
-                    changed |= ImGui::Checkbox("ビートごとに色切替", &group.AlternateOnBeat);
-                    changed |= ImGui::ColorEdit3("交互色", &group.AlternateColor.x);
-                    changed |= ImGui::SliderAngle("Pan", &group.Pan, -180, 180);
-                    changed |= ImGui::SliderAngle("Tilt", &group.Tilt, -90, 90);
-                    changed |= ImGui::SliderAngle("Pan振幅", &group.PanSweep, 0, 180);
-                    changed |= ImGui::SliderAngle("Tilt振幅", &group.TiltSweep, 0, 90);
-                    changed |= ImGui::DragFloat("首振り周期 (拍)", &group.SweepBeats, 0.1f, 0.01f, 128.0f);
-                    changed |= ImGui::DragFloat("ストロボ回数 / 拍 (0=無効)", &group.StrobesPerBeat, 0.1f, 0.0f, 32.0f);
-                    changed |= ImGui::SliderFloat("ストロボ点灯比率", &group.StrobeDuty, 0.0f, 1.0f);
-                    changed |= ImGui::DragFloat("ビーム密度", &group.BeamDensity, 0.01f, 0.0f, 3.0f);
+                    changed |= EditorProps::Checkbox("有効", &group.Enabled);
+                    changed |= EditorProps::DragFloat("明るさ", &group.Intensity, 0.1f, 0.0f, 100000.0f);
+                    changed |= EditorProps::ColorEdit3("色", &group.Color.x);
+                    changed |= EditorProps::Checkbox("ビートごとに色切替", &group.AlternateOnBeat);
+                    changed |= EditorProps::ColorEdit3("交互色", &group.AlternateColor.x);
+                    changed |= EditorProps::SliderAngle("Pan", &group.Pan, -180, 180);
+                    changed |= EditorProps::SliderAngle("Tilt", &group.Tilt, -90, 90);
+                    changed |= EditorProps::SliderAngle("Pan振幅", &group.PanSweep, 0, 180);
+                    changed |= EditorProps::SliderAngle("Tilt振幅", &group.TiltSweep, 0, 90);
+                    changed |= EditorProps::DragFloat("首振り周期 (拍)", &group.SweepBeats, 0.1f, 0.01f, 128.0f);
+                    changed |= EditorProps::DragFloat("ストロボ回数 / 拍 (0=無効)", &group.StrobesPerBeat, 0.1f, 0.0f, 32.0f);
+                    changed |= EditorProps::SliderFloat("ストロボ点灯比率", &group.StrobeDuty, 0.0f, 1.0f);
+                    changed |= EditorProps::DragFloat("ビーム密度", &group.BeamDensity, 0.01f, 0.0f, 3.0f);
                     for (size_t lightIndex = 0; lightIndex < group.Fixtures.size(); ++lightIndex)
                     {
                         ImGui::PushID(static_cast<int>(lightIndex));
                         changed |= editEntity("Spot Entity", group.Fixtures[lightIndex].Target);
-                        changed |= ImGui::DragFloat("位相 (周期)", &group.Fixtures[lightIndex].Phase, 0.01f);
+                        changed |= EditorProps::DragFloat("位相 (周期)", &group.Fixtures[lightIndex].Phase, 0.01f);
                         ImGui::PopID();
                     }
                     if (ImGui::Button("既存ライトを追加"))
@@ -3135,14 +3159,14 @@ void ImGuiManager::DrawComponentInspector(EntityID entity)
                 {
                     changed |= editEntity("発光メッシュ Entity", monitor.Target);
                     changed |= editEntity("周辺照明 Rect Entity", monitor.SurroundLight);
-                    changed |= ImGui::DragFloat("FPS", &monitor.FramesPerSecond, 0.1f, 0.01f, 240.0f);
-                    changed |= ImGui::Checkbox("有効##Monitor", &monitor.Enabled);
-                    changed |= ImGui::DragFloat("開始 (秒)", &monitor.StartTime, 0.01f, 0.0f, timeline.Duration);
-                    changed |= ImGui::DragFloat("終了 (秒, 0=制限なし)", &monitor.EndTime, 0.01f, 0.0f, timeline.Duration);
-                    changed |= ImGui::DragFloat("オフセット (秒)", &monitor.Offset, 0.01f, 0.0f, 36000.0f);
-                    changed |= ImGui::DragFloat("発光強度", &monitor.EmissiveIntensity, 0.1f, 0.0f, 10000.0f);
-                    changed |= ImGui::DragFloat("周辺照明の強度", &monitor.LightIntensity, 0.1f, 0.0f, 100000.0f);
-                    changed |= ImGui::Checkbox("連番ループ", &monitor.Loop);
+                    changed |= EditorProps::DragFloat("FPS", &monitor.FramesPerSecond, 0.1f, 0.01f, 240.0f);
+                    changed |= EditorProps::Checkbox("有効##Monitor", &monitor.Enabled);
+                    changed |= EditorProps::DragFloat("開始 (秒)", &monitor.StartTime, 0.01f, 0.0f, timeline.Duration);
+                    changed |= EditorProps::DragFloat("終了 (秒, 0=制限なし)", &monitor.EndTime, 0.01f, 0.0f, timeline.Duration);
+                    changed |= EditorProps::DragFloat("オフセット (秒)", &monitor.Offset, 0.01f, 0.0f, 36000.0f);
+                    changed |= EditorProps::DragFloat("発光強度", &monitor.EmissiveIntensity, 0.1f, 0.0f, 10000.0f);
+                    changed |= EditorProps::DragFloat("周辺照明の強度", &monitor.LightIntensity, 0.1f, 0.0f, 100000.0f);
+                    changed |= EditorProps::Checkbox("連番ループ", &monitor.Loop);
                     changed |= DrawLiveMonitorFrames(entity, index, monitor);
                     remove = ImGui::Button("モニター設定を削除");
                     ImGui::TreePop();
@@ -3208,7 +3232,7 @@ void ImGuiManager::DrawComponentInspector(EntityID entity)
                     "TrackNode", ImGuiTreeNodeFlags_DefaultOpen, "%s  (%s)", track.Name.c_str(),
                     propertyNames[clamp(static_cast<int>(track.Property), 0, IM_ARRAYSIZE(propertyNames) - 1)]))
             {
-                changed |= ImGui::Checkbox("有効##Track", &track.Enabled);
+                changed |= EditorProps::Checkbox("有効##Track", &track.Enabled);
                 char trackName[128]{};
                 strncpy_s(trackName, track.Name.c_str(), _TRUNCATE);
                 if (ImGui::InputText("Track名", trackName, IM_ARRAYSIZE(trackName)))
@@ -3261,7 +3285,7 @@ void ImGuiManager::DrawComponentInspector(EntityID entity)
                     track.HasDefaultValue = valid;
                     changed = true;
                 }
-                changed |= ImGui::Checkbox("クリップ外は最寄りのキー値を保持", &track.HoldOutside);
+                changed |= EditorProps::Checkbox("クリップ外は最寄りのキー値を保持", &track.HoldOutside);
                 if (track.Property == TimelineProperty::AnimationTime &&
                     ComponentManager::HasComponent<AnimationModelComponent>(track.Target))
                 {
@@ -3298,7 +3322,7 @@ void ImGuiManager::DrawComponentInspector(EntityID entity)
                     if (ImGui::TreeNodeEx("ClipNode", ImGuiTreeNodeFlags_DefaultOpen, "%s  %.2f - %.2f 秒",
                                           clip.Name.c_str(), clip.StartTime, clip.StartTime + clip.Duration))
                     {
-                        changed |= ImGui::Checkbox("有効##Clip", &clip.Enabled);
+                        changed |= EditorProps::Checkbox("有効##Clip", &clip.Enabled);
                         char clipName[128]{};
                         strncpy_s(clipName, clip.Name.c_str(), _TRUNCATE);
                         if (ImGui::InputText("Clip名", clipName, IM_ARRAYSIZE(clipName)))
@@ -3306,17 +3330,17 @@ void ImGuiManager::DrawComponentInspector(EntityID entity)
                             clip.Name = clipName;
                             changed = true;
                         }
-                        changed |= ImGui::DragFloat("開始 (秒)", &clip.StartTime, 0.01f, 0.0f, timeline.Duration);
+                        changed |= EditorProps::DragFloat("開始 (秒)", &clip.StartTime, 0.01f, 0.0f, timeline.Duration);
                         float endTime = clip.StartTime + clip.Duration;
-                        if (ImGui::DragFloat("終了 (秒)", &endTime, 0.01f, clip.StartTime + 0.001f, timeline.Duration))
+                        if (EditorProps::DragFloat("終了 (秒)", &endTime, 0.01f, clip.StartTime + 0.001f, timeline.Duration))
                         {
                             clip.Duration = endTime - clip.StartTime;
                             changed = true;
                         }
                         clip.StartTime = clamp(clip.StartTime, 0.0f, timeline.Duration);
                         clip.Duration = clamp(clip.Duration, 0.001f, max(0.001f, timeline.Duration - clip.StartTime));
-                        changed |= ImGui::DragFloat("Blend In", &clip.BlendIn, 0.01f, 0.0f, clip.Duration);
-                        changed |= ImGui::DragFloat("Blend Out", &clip.BlendOut, 0.01f, 0.0f, clip.Duration);
+                        changed |= EditorProps::DragFloat("Blend In", &clip.BlendIn, 0.01f, 0.0f, clip.Duration);
+                        changed |= EditorProps::DragFloat("Blend Out", &clip.BlendOut, 0.01f, 0.0f, clip.Duration);
                         clip.BlendIn = clamp(clip.BlendIn, 0.0f, clip.Duration);
                         clip.BlendOut = clamp(clip.BlendOut, 0.0f, clip.Duration);
 
@@ -3348,7 +3372,7 @@ void ImGuiManager::DrawComponentInspector(EntityID entity)
                             bool removeKey = false;
                             if (ImGui::TreeNode("KeyNode", "Key %.3f 秒", key.Time))
                             {
-                                changed |= ImGui::DragFloat("時刻", &key.Time, 0.01f, 0.0f, clip.Duration);
+                                changed |= EditorProps::DragFloat("時刻", &key.Time, 0.01f, 0.0f, clip.Duration);
                                 key.Time = clamp(key.Time, 0.0f, clip.Duration);
                                 const bool vectorProperty = track.Property == TimelineProperty::TransformPosition ||
                                                             track.Property == TimelineProperty::TransformRotation ||
@@ -3361,16 +3385,16 @@ void ImGuiManager::DrawComponentInspector(EntityID entity)
                                                            track.Property == TimelineProperty::EmissiveColor;
                                 if (colorProperty)
                                 {
-                                    changed |= ImGui::ColorEdit3("色", &key.Value.x,
+                                    changed |= EditorProps::ColorEdit3("色", &key.Value.x,
                                                                  ImGuiColorEditFlags_HDR | ImGuiColorEditFlags_Float);
                                 }
                                 else if (vectorProperty)
                                 {
-                                    changed |= ImGui::DragFloat3("値", &key.Value.x, 0.01f);
+                                    changed |= EditorProps::DragFloat3("値", &key.Value.x, 0.01f);
                                 }
                                 else
                                 {
-                                    changed |= ImGui::DragFloat("値", &key.Value.x, 0.01f);
+                                    changed |= EditorProps::DragFloat("値", &key.Value.x, 0.01f);
                                 }
                                 const char* easing[] = {"Step", "Linear", "Ease In", "Ease Out", "Ease In Out",
                                                         "Cubic Bezier"};
@@ -3383,7 +3407,7 @@ void ImGuiManager::DrawComponentInspector(EntityID entity)
                                 }
                                 if (key.Interpolation == TimelineInterpolation::CubicBezier)
                                 {
-                                    changed |= ImGui::DragFloat4("Bezier (x1 y1 x2 y2)", &key.Bezier.x, 0.01f);
+                                    changed |= EditorProps::DragFloat4("Bezier (x1 y1 x2 y2)", &key.Bezier.x, 0.01f);
                                     key.Bezier.x = clamp(key.Bezier.x, 0.0f, 1.0f);
                                     key.Bezier.z = clamp(key.Bezier.z, 0.0f, 1.0f);
                                 }
@@ -3458,10 +3482,10 @@ void ImGuiManager::DrawComponentInspector(EntityID entity)
         auto& physics = ComponentManager::GetComponentUnchecked<PhysicsComponent>(entity);
         bool changed = false;
 
-        changed |= ImGui::Checkbox("物理を使用", &physics.UsePhysics);
+        changed |= EditorProps::Checkbox("物理を使用", &physics.UsePhysics);
         const bool hasAnimationModel = ComponentManager::HasComponent<AnimationModelComponent>(entity);
         ImGui::BeginDisabled(!hasAnimationModel);
-        changed |= ImGui::Checkbox("PMXボーン物理を使用", &physics.UsePhysicsBone);
+        changed |= EditorProps::Checkbox("PMXボーン物理を使用", &physics.UsePhysicsBone);
         ImGui::EndDisabled();
         if (!hasAnimationModel && physics.UsePhysicsBone)
         {
@@ -3580,38 +3604,38 @@ void ImGuiManager::DrawComponentInspector(EntityID entity)
                 ImGui::TextColored(ImVec4(0.95f, 0.75f, 0.25f, 1.0f), "動的Meshは凸形状として扱われます。");
             }
         }
-        changed |= ImGui::DragFloat3("Collider Center", &physics.ColliderCenter.x, 0.01f);
-        changed |= ImGui::DragFloat3("Collider Size", &physics.ColliderSize.x, 0.01f, 0.001f, 10000.0f);
+        changed |= EditorProps::DragFloat3("Collider Center", &physics.ColliderCenter.x, 0.01f);
+        changed |= EditorProps::DragFloat3("Collider Size", &physics.ColliderSize.x, 0.01f, 0.001f, 10000.0f);
         if (physics.Shape == PhysicsShape::Sphere)
         {
-            changed |= ImGui::DragFloat("Sphere Radius", &physics.SphereRadius, 0.01f, 0.001f, 10000.0f);
+            changed |= EditorProps::DragFloat("Sphere Radius", &physics.SphereRadius, 0.01f, 0.001f, 10000.0f);
         }
         if (physics.Shape == PhysicsShape::Capsule)
         {
-            changed |= ImGui::DragFloat("Capsule Radius", &physics.CapsuleRadius, 0.01f, 0.001f, 10000.0f);
-            changed |= ImGui::DragFloat("Capsule Height", &physics.CapsuleHeight, 0.01f, 0.001f, 10000.0f);
+            changed |= EditorProps::DragFloat("Capsule Radius", &physics.CapsuleRadius, 0.01f, 0.001f, 10000.0f);
+            changed |= EditorProps::DragFloat("Capsule Height", &physics.CapsuleHeight, 0.01f, 0.001f, 10000.0f);
         }
-        changed |= ImGui::DragFloat3("初速", &physics.Velocity.x, 0.01f);
-        changed |= ImGui::DragFloat3("初期角速度", &physics.AngularVelocity.x, 0.01f);
-        changed |= ImGui::DragFloat("質量", &physics.Mass, 0.01f, 0.0001f, 100000.0f);
-        changed |= ImGui::SliderFloat("摩擦", &physics.Friction, 0.0f, 2.0f);
-        changed |= ImGui::SliderFloat("反発", &physics.Restitution, 0.0f, 1.0f);
-        changed |= ImGui::SliderFloat("線形減衰", &physics.LinearDamping, 0.0f, 1.0f);
-        changed |= ImGui::SliderFloat("角減衰", &physics.AngularDamping, 0.0f, 1.0f);
-        changed |= ImGui::Checkbox("重力を使用", &physics.UseGravity);
+        changed |= EditorProps::DragFloat3("初速", &physics.Velocity.x, 0.01f);
+        changed |= EditorProps::DragFloat3("初期角速度", &physics.AngularVelocity.x, 0.01f);
+        changed |= EditorProps::DragFloat("質量", &physics.Mass, 0.01f, 0.0001f, 100000.0f);
+        changed |= EditorProps::SliderFloat("摩擦", &physics.Friction, 0.0f, 2.0f);
+        changed |= EditorProps::SliderFloat("反発", &physics.Restitution, 0.0f, 1.0f);
+        changed |= EditorProps::SliderFloat("線形減衰", &physics.LinearDamping, 0.0f, 1.0f);
+        changed |= EditorProps::SliderFloat("角減衰", &physics.AngularDamping, 0.0f, 1.0f);
+        changed |= EditorProps::Checkbox("重力を使用", &physics.UseGravity);
         ImGui::BeginDisabled(!physics.UseGravity);
-        changed |= ImGui::DragFloat("重力倍率", &physics.GravityFactor, 0.01f, -10.0f, 10.0f);
+        changed |= EditorProps::DragFloat("重力倍率", &physics.GravityFactor, 0.01f, -10.0f, 10.0f);
         ImGui::EndDisabled();
-        changed |= ImGui::Checkbox("Continuous Collision Detection", &physics.EnableContinuousCollision);
-        changed |= ImGui::Checkbox("Sleepを許可", &physics.AllowSleeping);
+        changed |= EditorProps::Checkbox("Continuous Collision Detection", &physics.EnableContinuousCollision);
+        changed |= EditorProps::Checkbox("Sleepを許可", &physics.AllowSleeping);
 
         if (hasAnimationModel)
         {
             ImGui::SeparatorText("PMXボーン");
-            changed |= ImGui::DragFloat("PMX 質量倍率", &physics.PmxMassScale, 0.01f, 0.001f, 100.0f);
-            changed |= ImGui::DragFloat("PMX 減衰倍率", &physics.PmxDampingScale, 0.01f, 0.0f, 100.0f);
-            changed |= ImGui::DragFloat("PMX バネ倍率", &physics.PmxStiffnessScale, 0.01f, 0.0f, 100.0f);
-            changed |= ImGui::DragFloat("PMX Collider倍率", &physics.PmxColliderScale, 0.01f, 0.001f, 100.0f);
+            changed |= EditorProps::DragFloat("PMX 質量倍率", &physics.PmxMassScale, 0.01f, 0.001f, 100.0f);
+            changed |= EditorProps::DragFloat("PMX 減衰倍率", &physics.PmxDampingScale, 0.01f, 0.0f, 100.0f);
+            changed |= EditorProps::DragFloat("PMX バネ倍率", &physics.PmxStiffnessScale, 0.01f, 0.0f, 100.0f);
+            changed |= EditorProps::DragFloat("PMX Collider倍率", &physics.PmxColliderScale, 0.01f, 0.001f, 100.0f);
         }
 
         int collisionLayer = physics.CollisionLayer;
@@ -3640,15 +3664,15 @@ void ImGuiManager::DrawComponentInspector(EntityID entity)
     {
         const EntitySnapshot before = CaptureEntity(entity);
         auto& lod = ComponentManager::GetComponentUnchecked<LODComponent>(entity);
-        bool changed = ImGui::Checkbox("GPU LODを使用", &lod.UseLOD);
-        changed |= ImGui::DragFloat("LOD1距離", &lod.Lod1Distance, 0.25f, 0.0f, 100000.0f, "%.2f");
-        changed |= ImGui::DragFloat("LOD2距離", &lod.Lod2Distance, 0.25f, 0.0f, 100000.0f, "%.2f");
+        bool changed = EditorProps::Checkbox("GPU LODを使用", &lod.UseLOD);
+        changed |= EditorProps::DragFloat("LOD1距離", &lod.Lod1Distance, 0.25f, 0.0f, 100000.0f, "%.2f");
+        changed |= EditorProps::DragFloat("LOD2距離", &lod.Lod2Distance, 0.25f, 0.0f, 100000.0f, "%.2f");
         lod.Lod1Distance = max(0.0f, lod.Lod1Distance);
         lod.Lod2Distance = max(lod.Lod1Distance, lod.Lod2Distance);
         if (ComponentManager::HasComponent<StaticModelComponent>(entity))
         {
             ImGui::SeparatorText("インポスター");
-            changed |= ImGui::Checkbox("インポスターを使用", &lod.UseImpostor);
+            changed |= EditorProps::Checkbox("インポスターを使用", &lod.UseImpostor);
             ImGui::SameLine();
             ImGui::TextDisabled("(?)");
             if (ImGui::IsItemHovered())
@@ -3658,7 +3682,7 @@ void ImGuiManager::DrawComponentInspector(EntityID entity)
                                   "有効にすると GPU Driven ではなく CPU インスタンス描画経路になります。");
             }
             ImGui::BeginDisabled(!lod.UseImpostor);
-            changed |= ImGui::DragFloat("切替距離", &lod.ImpostorDistance, 0.5f, 0.0f, 100000.0f, "%.1f m");
+            changed |= EditorProps::DragFloat("切替距離", &lod.ImpostorDistance, 0.5f, 0.0f, 100000.0f, "%.1f m");
             lod.ImpostorDistance = max(0.0f, lod.ImpostorDistance);
             int framesIndex = lod.ImpostorFrames <= 4 ? 0 : (lod.ImpostorFrames <= 8 ? 1 : 2);
             if (ImGui::Combo("視点数", &framesIndex,
@@ -3678,7 +3702,7 @@ void ImGuiManager::DrawComponentInspector(EntityID entity)
                 lod.ImpostorResolution = resolutionIndex == 0 ? 512u : (resolutionIndex == 1 ? 1024u : 2048u);
                 changed = true;
             }
-            changed |= ImGui::Checkbox("上半球のみ (地面に立つ物)", &lod.ImpostorHemisphere);
+            changed |= EditorProps::Checkbox("上半球のみ (地面に立つ物)", &lod.ImpostorHemisphere);
             const char* stateText = "未生成（切替距離を超えると生成）";
             switch (ImpostorRenderer::QueryState(entity))
             {
@@ -3708,9 +3732,9 @@ void ImGuiManager::DrawComponentInspector(EntityID entity)
             auto& impostorSettings = ImpostorRenderer::GetSettings();
             if (ImGui::TreeNode("インポスター全体設定"))
             {
-                ImGui::Checkbox("インポスター描画を有効化", &impostorSettings.Enabled);
-                ImGui::SliderFloat("被覆率しきい値", &impostorSettings.AlphaCutoff, 0.05f, 0.95f, "%.2f");
-                ImGui::SliderFloat("Mip バイアス", &impostorSettings.MipBias, -1.0f, 2.0f, "%.2f");
+                EditorProps::Checkbox("インポスター描画を有効化", &impostorSettings.Enabled);
+                EditorProps::SliderFloat("被覆率しきい値", &impostorSettings.AlphaCutoff, 0.05f, 0.95f, "%.2f");
+                EditorProps::SliderFloat("Mip バイアス", &impostorSettings.MipBias, -1.0f, 2.0f, "%.2f");
                 const auto stats = ImpostorRenderer::GetStatistics();
                 ImGui::Text("アトラス: %u 生成済み / %u 待ち / %u 失敗", stats.ReadyAtlases, stats.PendingAtlases,
                             stats.FailedAtlases);
@@ -3723,7 +3747,7 @@ void ImGuiManager::DrawComponentInspector(EntityID entity)
                 ImGui::TreePop();
             }
         }
-        changed |= ImGui::Checkbox("Use asset LOD metadata", &lod.UseAssetSettings);
+        changed |= EditorProps::Checkbox("Use asset LOD metadata", &lod.UseAssetSettings);
         StaticModelResource* lodModel =
             ComponentManager::HasComponent<StaticModelComponent>(entity)
                 ? ModelManager::GetStaticModel(
@@ -3735,12 +3759,12 @@ void ImGuiManager::DrawComponentInspector(EntityID entity)
         }
         bool screenChanged = false;
         int lodCount = int(lod.ScreenLOD.Count);
-        if (ImGui::SliderInt("LOD Count", &lodCount, 1, 8))
+        if (EditorProps::SliderInt("LOD Count", &lodCount, 1, 8))
         {
             lod.ScreenLOD.Count = uint32_t(lodCount);
             screenChanged = true;
         }
-        screenChanged |= ImGui::SliderFloat("LOD Hysteresis", &lod.ScreenLOD.Hysteresis, 0, 0.5f);
+        screenChanged |= EditorProps::SliderFloat("LOD Hysteresis", &lod.ScreenLOD.Hysteresis, 0, 0.5f);
         for (uint32_t level = 0; level < lod.ScreenLOD.Count; ++level)
         {
             ImGui::PushID(int(level));
@@ -3752,7 +3776,7 @@ void ImGuiManager::DrawComponentInspector(EntityID entity)
                 screenChanged = true;
             }
             screenChanged |=
-                ImGui::SliderFloat("Screen Height Threshold", &lod.ScreenLOD.Thresholds[level], 0, maximum);
+                EditorProps::SliderFloat("Screen Height Threshold", &lod.ScreenLOD.Thresholds[level], 0, maximum);
             if (level > 0)
             {
                 char path[260]{};
@@ -3823,11 +3847,11 @@ void ImGuiManager::DrawComponentInspector(EntityID entity)
     if (ComponentManager::HasComponent<SpriteComponent>(entity) && EditorWidgets::InspectorSection("スプライト"))
     {
         auto& sprite = ComponentManager::GetComponentUnchecked<SpriteComponent>(entity);
-        ImGui::Checkbox("3D", &sprite.Is3D);
-        ImGui::Checkbox("UV変換", &sprite.UseUvTransform);
-        ImGui::DragFloat2("UVオフセット", &sprite.UvOffset.x, 0.001f);
-        ImGui::DragFloat2("UVスケール", &sprite.UvScale.x, 0.001f);
-        ImGui::Checkbox("ポストプロセス使用", &sprite.UsePostProcess);
+        EditorProps::Checkbox("3D", &sprite.Is3D);
+        EditorProps::Checkbox("UV変換", &sprite.UseUvTransform);
+        EditorProps::DragFloat2("UVオフセット", &sprite.UvOffset.x, 0.001f);
+        EditorProps::DragFloat2("UVスケール", &sprite.UvScale.x, 0.001f);
+        EditorProps::Checkbox("ポストプロセス使用", &sprite.UsePostProcess);
     }
 }
 

@@ -4,6 +4,7 @@
 #include "envflags.h"
 #include "transmittanceshadows.h"
 #include "materialmanager.h"
+#include "materialgraphshader.h"
 #include "meshshader/meshshaderrenderer.h"
 #include "modelsystem.h"
 #include "gpudriven/gpudrivenrenderer.h"
@@ -1410,7 +1411,11 @@ void ModelDrawBackend::Draw(RenderPass renderPass, bool receivingPostProcessOnly
                 {
                     ShaderDescription sectionDescription{};
                     sectionDescription.vsPath = GetModelVsPath(dc.EntityID);
-                    sectionDescription.psPath = GetModelPsPath(dc.EntityID);
+                    // 描画時評価のグラフを持つ不透明マテリアルは、専用ピクセルシェーダー（準備できたら）で描く
+                    sectionDescription.psPath =
+                        drawTransparent ? GetModelPsPath(dc.EntityID)
+                                        : MaterialGraphSpecialization::ResolveDeferredPixelShader(
+                                              slotMaterial.RuntimeHandle, GetModelPsPath(dc.EntityID));
                     sectionDescription.isModel = true;
                     sectionDescription.enableAlphaBlend = drawTransparent;
                     sectionDescription.cullMode = D3D12_CULL_MODE_BACK;
@@ -1790,7 +1795,11 @@ void ModelDrawBackend::Draw(RenderPass renderPass, bool receivingPostProcessOnly
                 {
                     ShaderDescription sectionDescription{};
                     sectionDescription.vsPath = GetModelVsPath(dc.EntityID);
-                    sectionDescription.psPath = GetModelPsPath(dc.EntityID);
+                    // 描画時評価のグラフを持つ不透明マテリアルは、専用ピクセルシェーダー（準備できたら）で描く
+                    sectionDescription.psPath =
+                        drawTransparent ? GetModelPsPath(dc.EntityID)
+                                        : MaterialGraphSpecialization::ResolveDeferredPixelShader(
+                                              slotMaterial.RuntimeHandle, GetModelPsPath(dc.EntityID));
                     sectionDescription.isModel = true;
                     sectionDescription.enableAlphaBlend = drawTransparent;
                     sectionDescription.cullMode = D3D12_CULL_MODE_BACK;
@@ -1912,6 +1921,3 @@ void ModelDrawBackend::Draw(RenderPass renderPass, bool receivingPostProcessOnly
     }
 
 }
-
-
-

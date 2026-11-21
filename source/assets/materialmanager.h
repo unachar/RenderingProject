@@ -47,6 +47,15 @@ struct MaterialRuntime
     uint64_t GraphLastUsedFrame = 0; // 描画（SetMaterial / GPU シーン）で最後に使われたグラフのフレーム番号
     int GraphInstructions = 0;
     int GraphRegisters = 0;
+    // マテリアルごとの専用シェーダー（MaterialGraphSpecialization）の構造キー。0 = 専用化しない
+    uint64_t GraphSpecializationKey = 0;
+    // 書き込み待ちの構造キー（プログラムの書き込みが GPU に届くまで、専用 PSO には切り替えない）
+    uint64_t GraphPendingSpecializationKey = 0;
+    uint64_t GraphPendingSpecializationFrame = 0;
+    // 値キー（パラメーターの値も定数にした 2 段目）。値の編集が止まって一定フレーム経ったら使う
+    uint64_t GraphValueKey = 0;
+    uint64_t GraphValueChangedFrame = 0;
+    bool GraphValuesStable = false;
     string GraphStatus; // 空 = 正常。描画時評価できない理由
 };
 
@@ -99,8 +108,20 @@ class MaterialManager
     static bool GetDynamicEmissionSource(AssetHandle handle, DynamicEmissionSource& source);
     // グラフが参照するテクスチャを読み込み、マテリアルのテクスチャ表の番号（0〜511、失敗は -1）を返す
     static int ResolveGraphTexture(AssetHandle texture, MaterialSamplerType sampler);
+    // マテリアルごとの専用シェーダーを使える（プログラムを公開済みの）グラフ
+    struct SpecializedGraph
+    {
+        AssetHandle Handle = 0;
+        uint32_t Slot = 0; // MaterialGraphVM のプログラム番号（テクスチャ番号 + 1）
+        uint64_t Key = 0;  // 構造キー
+        uint64_t ValueKey = 0;     // 値キー（2 段目）
+        bool ValuesStable = false; // 値の編集が止まっている（2 段目を使ってよい）
+        uint32_t Features = 0xffffffffu; // SpecializationFeatures
+    };
+    // 専用シェーダーで使う機能のビット（MaterialSurface.hlsli の MGSPEC_*）。使うかもしれない機能は 1（安全側）
+    static uint32_t SpecializationFeatures(const MaterialRuntime& runtime);
+    static void CollectSpecializedGraphs(std::vector<SpecializedGraph>& graphs);
 
   private:
     static void UpdateBinding(MaterialRuntime& runtime, const MaterialAssetData& material, bool revalidatePaths = true);
 };
-

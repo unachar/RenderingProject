@@ -2,6 +2,7 @@
 #include "../assets/materialgraph.h"
 #include "../../External/imgui-node-editor/imgui_node_editor.h"
 #include <imgui.h>
+#include <imgui_internal.h>
 #include <algorithm>
 
 // マテリアルとNiagaraでノード・ピンの視覚表現を共有する。
@@ -27,7 +28,7 @@ namespace GraphVisuals
             case MaterialNodeKind::LiveToonShading:
                 return {"Shading", IM_COL32(105, 92, 160, 255)};
             case MaterialNodeKind::Output:
-                return {"Output", IM_COL32(72, 72, 78, 255)};
+                return {"Output", IM_COL32(84, 76, 68, 255)}; // UE の Material Result（灰褐色）
             case MaterialNodeKind::Constant:
             case MaterialNodeKind::Constant2Vector:
             case MaterialNodeKind::Constant3Vector:
@@ -160,7 +161,7 @@ namespace GraphVisuals
             case MaterialNodeKind::Group:
                 return {"Comment", IM_COL32(80, 100, 130, 255)};
             default:
-                return {"Math", IM_COL32(64, 70, 80, 255)};
+                return {"Math", IM_COL32(74, 88, 106, 255)}; // UE の演算ノード（青灰色）
         }
     }
 
@@ -236,32 +237,104 @@ namespace GraphVisuals
         return colors[(std::min)(component, size_t{3})];
     }
 
+    // ピンのアイコン幅（UE：円＋右向きの小さな三角）。右寄せのレイアウト計算にも使う
+    inline float PinIconWidth()
+    {
+        return ImGui::GetTextLineHeight() * 0.92f + 1.0f;
+    }
+
+    inline ImU32 ShadeColor(ImU32 color, float scale, float alpha = -1.0f)
+    {
+        ImVec4 c = ImGui::ColorConvertU32ToFloat4(color);
+        c.x *= scale;
+        c.y *= scale;
+        c.z *= scale;
+        if (alpha >= 0.0f)
+        {
+            c.w = alpha;
+        }
+        return ImGui::ColorConvertFloat4ToU32(c);
+    }
+
+    // UE と同じピン：未接続は中抜きの円、接続済みは塗りつぶしの円。右に向きを示す小さな三角
     inline void PinIcon(ImU32 color, bool connected)
     {
-        const float size = ImGui::GetTextLineHeight() * 0.72f;
-        ImGui::Dummy(ImVec2(size, ImGui::GetTextLineHeight()));
+        const float lineHeight = ImGui::GetTextLineHeight();
+        ImGui::Dummy(ImVec2(PinIconWidth(), lineHeight));
         const ImVec2 min = ImGui::GetItemRectMin();
-        const ImVec2 center(min.x + size * 0.5f, min.y + ImGui::GetTextLineHeight() * 0.5f);
+        const float radius = lineHeight * 0.30f;
+        const ImVec2 center(min.x + radius + 1.0f, min.y + lineHeight * 0.5f);
         ImDrawList* draw = ImGui::GetWindowDrawList();
         if (connected)
         {
-            draw->AddCircleFilled(center, size * 0.5f, color, 16);
+            draw->AddCircleFilled(center, radius, color, 20);
         }
         else
         {
-            draw->AddCircle(center, size * 0.5f - 0.75f, color, 16, 1.5f);
+            draw->AddCircleFilled(center, radius - 0.5f, IM_COL32(16, 16, 16, 255), 20);
+            draw->AddCircle(center, radius - 0.8f, color, 20, 1.6f);
+        }
+        const float arrowX = center.x + radius + lineHeight * 0.12f;
+        const float arrowHalf = radius * 0.72f;
+        draw->AddTriangleFilled(ImVec2(arrowX, center.y - arrowHalf), ImVec2(arrowX + arrowHalf * 0.95f, center.y),
+                                ImVec2(arrowX, center.y + arrowHalf), color);
+    }
+
+    // ノードの落ち影（UE のノードは背景から少し浮いて見える）。ノードの外側だけに描く
+    inline void DrawNodeShadow(ImDrawList* draw, ImVec2 min, ImVec2 max, float rounding)
+    {
+        constexpr int steps = 7;
+        for (int i = 1; i <= steps; ++i)
+        {
+            const float o = static_cast<float>(i);
+            const int alpha = static_cast<int>(85.0f * (1.0f - o / (steps + 1)) * (1.0f - o / (steps + 1)));
+            draw->AddRect(ImVec2(min.x - o * 0.8f, min.y - o * 0.5f), ImVec2(max.x + o * 1.1f, max.y + o * 1.5f),
+                          IM_COL32(0, 0, 0, alpha), rounding + o, 0, 1.2f);
         }
     }
 
+    // UE のタイトルバー：左が鮮やかで右へ暗くなるグラデーション、上端のハイライト、下半分の陰
+    inline void PaintHeader(ImDrawList* draw, ImVec2 min, ImVec2 max, ImU32 color, float rounding)
+    {
+        if (max.x <= min.x || max.y <= min.y)
+        {
+            return;
+        }
+        const int first = draw->VtxBuffer.Size;
+        draw->AddRectFilled(min, max, color, rounding, ImDrawFlags_RoundCornersTop);
+        ImGui::ShadeVertsLinearColorGradientKeepAlpha(draw, first, draw->VtxBuffer.Size, min, ImVec2(max.x, min.y),
+                                                      ShadeColor(color, 1.12f), ShadeColor(color, 0.42f));
+        const float middle = min.y + (max.y - min.y) * 0.45f;
+        if (middle > min.y + rounding)
+        {
+            draw->AddRectFilledMultiColor(ImVec2(min.x, middle), max, IM_COL32(0, 0, 0, 0), IM_COL32(0, 0, 0, 0),
+                                          IM_COL32(0, 0, 0, 80), IM_COL32(0, 0, 0, 80));
+        }
+        draw->AddLine(ImVec2(min.x + rounding, min.y + 1.0f), ImVec2(max.x - rounding, min.y + 1.0f),
+                      IM_COL32(255, 255, 255, 46), 1.0f);
+        draw->AddLine(ImVec2(min.x, max.y), max, IM_COL32(0, 0, 0, 170), 1.0f);
+    }
+
+    // ヘッダーの文字（UE と同じく 1px の影を付けて読みやすくする）
+    inline void HeaderText(const char* text, ImU32 color)
+    {
+        const ImVec2 position = ImGui::GetCursorScreenPos();
+        ImGui::GetWindowDrawList()->AddText(ImVec2(position.x + 1.0f, position.y + 1.0f), IM_COL32(0, 0, 0, 200), text);
+        ImGui::PushStyleColor(ImGuiCol_Text, color);
+        ImGui::TextUnformatted(text);
+        ImGui::PopStyleColor();
+    }
+
+    // UE のグラフエディタの配色（灰色の方眼、黒い細枠のノード、オレンジの選択枠）
     inline void PushCanvasStyle()
     {
         namespace Nodes = ax::NodeEditor;
-        Nodes::PushStyleColor(Nodes::StyleColor_Bg, {0.09f, 0.09f, 0.10f, 1.0f});
-        Nodes::PushStyleColor(Nodes::StyleColor_Grid, {1, 1, 1, 0.05f});
-        Nodes::PushStyleColor(Nodes::StyleColor_NodeBg, {0.11f, 0.11f, 0.12f, 0.96f});
-        Nodes::PushStyleColor(Nodes::StyleColor_NodeBorder, {0, 0, 0, 0.9f});
-        Nodes::PushStyleColor(Nodes::StyleColor_HovNodeBorder, {0.85f, 0.85f, 0.85f, 0.8f});
-        Nodes::PushStyleColor(Nodes::StyleColor_SelNodeBorder, {1, 0.66f, 0.15f, 1});
+        Nodes::PushStyleColor(Nodes::StyleColor_Bg, {0.135f, 0.135f, 0.135f, 1.0f});
+        Nodes::PushStyleColor(Nodes::StyleColor_Grid, {0, 0, 0, 0.22f});
+        Nodes::PushStyleColor(Nodes::StyleColor_NodeBg, {0.075f, 0.075f, 0.075f, 0.94f});
+        Nodes::PushStyleColor(Nodes::StyleColor_NodeBorder, {0, 0, 0, 1.0f});
+        Nodes::PushStyleColor(Nodes::StyleColor_HovNodeBorder, {0.75f, 0.75f, 0.75f, 0.55f});
+        Nodes::PushStyleColor(Nodes::StyleColor_SelNodeBorder, {0.97f, 0.64f, 0.0f, 1});
     }
 
     inline void DrawHeader(ax::NodeEditor::NodeId id, float bottom, ImU32 color)
@@ -278,10 +351,8 @@ namespace GraphVisuals
         const ImVec2 min(position.x + inset, position.y + inset);
         const ImVec2 max(position.x + size.x - inset, bottom + 3.0f);
         auto* draw = Nodes::GetNodeBackgroundDrawList(id);
-        draw->AddRectFilled(min, max, color, style.NodeRounding, ImDrawFlags_RoundCornersTop);
-        draw->AddRectFilledMultiColor({min.x, (min.y + max.y) * 0.5f}, max, IM_COL32(0, 0, 0, 0), IM_COL32(0, 0, 0, 0),
-                                      IM_COL32(0, 0, 0, 70), IM_COL32(0, 0, 0, 70));
-        draw->AddLine({min.x, max.y}, max, IM_COL32(0, 0, 0, 140));
+        DrawNodeShadow(draw, position, ImVec2(position.x + size.x, position.y + size.y), style.NodeRounding);
+        PaintHeader(draw, min, max, color, style.NodeRounding);
     }
 }
 

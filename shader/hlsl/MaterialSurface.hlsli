@@ -1,5 +1,31 @@
 #ifndef MATERIAL_SURFACE_INCLUDED
 #define MATERIAL_SURFACE_INCLUDED
+// ---------------------------------------------------------------------------------------------------------
+// マテリアルの機能による専用化（MaterialGraphSpecialization）。専用シェーダーのラッパーが MG_SPEC_FEATURES を定義する。
+// ビットが 0 の機能はそのマテリアルで使われないことが分かっているので、コードごと消える（分岐・サンプル・
+// レジスタが減り、同時に動けるスレッドが増える）。汎用シェーダーでは全部 true で、従来と同じ。
+//  bit0 POM / bit1 色ノイズ / bit2 法線ノイズ / bit3 金属度・粗さテクスチャ / bit4 AO テクスチャ /
+//  bit5 発光テクスチャ / bit6 ディスプレイスメント / bit7 両面、bit8-9 = サーフェス（0 不透明 1 マスク 2 半透明）
+// C++ の MaterialManager::SpecializationFeatures と一致させる
+// ---------------------------------------------------------------------------------------------------------
+#ifdef MG_SPEC_FEATURES
+#define MGSPEC_ASSET true
+#define MGSPEC_HAS(bit) ((MG_SPEC_FEATURES & (bit)) != 0u)
+#define MGSPEC_SURFACE(runtimeValue) ((uint)((MG_SPEC_FEATURES >> 8u) & 3u))
+#else
+#define MGSPEC_ASSET false
+#define MGSPEC_HAS(bit) true
+#define MGSPEC_SURFACE(runtimeValue) (runtimeValue)
+#endif
+#define MGSPEC_POM 1u
+#define MGSPEC_COLOR_NOISE 2u
+#define MGSPEC_NORMAL_NOISE 4u
+#define MGSPEC_METALLIC_TEXTURE 8u
+#define MGSPEC_AO_TEXTURE 16u
+#define MGSPEC_EMISSIVE_TEXTURE 32u
+#define MGSPEC_DISPLACEMENT 64u
+#define MGSPEC_DOUBLE_SIDED 128u
+#define MGSPEC_HEIGHT_NOISE 1024u // 高さがノイズ（0 = 高さテクスチャ。POM のノイズ評価器が消える）
 #include "ToonLighting.hlsli"
 // ラスターシェーダーと GPU 駆動シェーダーで同じテクスチャヒープとパラメーターレイアウトを使う。
 #include "MaterialTextureHeap.hlsli"
@@ -74,6 +100,31 @@ float SampleParallaxDepthTexture(Texture2D heightTexture, float2 uv, float2 uvDx
     return 1.0f - saturate(heightTexture.SampleGrad(materialSampler, uv, uvDx, uvDy).r);
 }
 
+// POM の高さテクスチャのミップ（SampleGrad と同じ規則：異方性 16 倍までの短軸寄り）。
+// 探索の全サンプルで同じ値なので 1 回だけ求め、ループ内は SampleLevel で読む。
+// SampleGrad は多くの GPU でサンプラーのレートが落ち（勾配の転送・異方性の多重タップ）、POM の何十回もの読み込みで効く。
+// 異方性の多重タップ（長軸方向の平均）は省くので、斜めから見た高さがわずかに鋭くなる（ミップは同じ）。
+float ParallaxHeightLod(Texture2D heightTexture, float2 uvDx, float2 uvDy, out float2 texels)
+{
+    uint width, height, levels;
+    heightTexture.GetDimensions(0u, width, height, levels);
+    texels = float2(max(width, 1u), max(height, 1u));
+    float2 dx = uvDx * texels;
+    float2 dy = uvDy * texels;
+    float px = dot(dx, dx);
+    float py = dot(dy, dy);
+    float major = max(px, py);
+    float minor = max(min(px, py), 1e-20f);
+    float ratio = min(major / minor, 256.0f); // 異方性 16 倍（長さの比の 2 乗）
+    float lod = 0.5f * log2(max(major / ratio, 1e-20f));
+    return clamp(lod, 0.0f, (float)max(levels, 1u) - 1.0f);
+}
+
+float SampleParallaxDepthLevel(Texture2D heightTexture, float2 uv, float lod, SamplerState materialSampler)
+{
+    return 1.0f - saturate(heightTexture.SampleLevel(materialSampler, uv, lod).r);
+}
+
 // POM の結果。UV だけでなく、ピクセル深度オフセットとセルフシャドウに必要な接空間とヒット深度を返す。
 struct AssetParallaxResult
 {
@@ -91,6 +142,8 @@ struct AssetParallaxResult
     ProceduralTexture::Parameters HeightNoise;
     uint MaxSteps;
     float PixelsPerUv;  // UV 1 単位あたりの画素数（セルフシャドウのステップ数を画面上の長さで決める）
+    float HeightLod;    // 高さテクスチャのミップ（ParallaxHeightLod。ノイズのときは 0）
+    float TexelsPerUv;  // そのミップでの UV 1 単位あたりのテクセル数（ノイズのときは大きな値）
     bool Active;
 };
 
@@ -114,7 +167,7 @@ AssetParallaxResult ApplyAssetParallaxEx(AssetMaterialParameters material, float
     result.UvDy = uvDy;
     result.Active = false;
     // Mask coverage and shadow passes use the original UVs; keep those materials aligned.
-    if (material.Surface.z < 0.5f || (material.Textures.w & 3u) != 0u ||
+    if (!MGSPEC_HAS(MGSPEC_POM) || material.Surface.z < 0.5f || (material.Textures.w & 3u) != 0u ||
         material.Parallax.x <= 0.0f ||
         (material.Noise[2].Width == 0 && (material.Parallax.z < 0.0f || material.Parallax.z >= 512.0f)))
     {
@@ -170,20 +223,34 @@ AssetParallaxResult ApplyAssetParallaxEx(AssetMaterialParameters material, float
     shiftPixels *= pixelFade;
     uint maxSteps = (uint)clamp(round(material.Parallax.y), 8.0f, 1024.0f);
     uint viewSteps = (uint)ceil(lerp((float)maxSteps, 8.0f, saturate(facing)));
-    // 高さはミップで画素幅にぼけているので、1 ステップ 1 画素より細かく刻んでも結果は変わらない。
-    // 近景（ずれが viewSteps 画素以上）は従来どおり viewSteps、遠方の斜め面だけステップを減らす。
-    uint steps = min(viewSteps, (uint)clamp(ceil(shiftPixels), 8.0f, 1024.0f));
+    uint heightIndex = (uint)material.Parallax.z;
+    const bool heightNoise = MGSPEC_HAS(MGSPEC_HEIGHT_NOISE) && material.Noise[2].Width != 0;
+    // 高さテクスチャのミップと、そのミップでのテクセル密度（ノイズは解像度を持たないので画素だけで決める）
+    float heightLod = 0.0f;
+    float texelsPerUv = 1e9f;
+    [branch] if (!heightNoise)
+    {
+        float2 texels;
+        heightLod = ParallaxHeightLod(LoadMaterialTexture(heightIndex), uvDx, uvDy, texels);
+        texelsPerUv = max(texels.x, texels.y) * exp2(-heightLod);
+    }
+    // ステップ数：高さはミップで画素幅にぼけているので 1 ステップ 1 画素より細かく刻んでも変わらない。
+    // さらに近景（拡大表示）では 1 テクセルが何画素にもなり、テクセル間はバイリニアで滑らかなので、
+    // 1 テクセルに 2 ステップあれば交差を取りこぼさない（最後は二分探索で詰める）。
+    float shiftTexels = length(offset) * texelsPerUv;
+    float wantedSteps = min(ceil(shiftPixels), ceil(shiftTexels * 2.0f));
+    uint steps = min(viewSteps, (uint)clamp(wantedSteps, 8.0f, 1024.0f));
     float layerStep = rcp((float)steps);
     float2 uvStep = offset * layerStep;
-    uint heightIndex = (uint)material.Parallax.z;
     // 層 i（深さ i / steps、UV = uv - uvStep * i）で「高さ - 層の深さ」が初めて 0 以下になる層を探す。
     // 層 steps では深さ 1 になるので、必ずどこかで交差する。
     uint hitIndex = steps;
     float difference = 0.0f;          // 交差した層での差（<= 0）
     float previousDifference = 0.0f;  // その 1 つ手前の層での差（> 0、層 0 で交差したときは 0）
-    [branch] if (material.Noise[2].Width == 0)
+    float hitLayer = 0.0f;
+    [branch] if (!heightNoise)
     {
-        // 高さテクスチャ：4 層ずつまとめてフェッチし、サンプルの待ち時間を重ねる。
+        // 高さテクスチャ：4 層ずつまとめてフェッチし、サンプルの待ち時間を重ねる（SampleLevel）。
         // 範囲外のレーンは層 steps に丸める（必ず交差扱いになり、手前の交差が優先される）。
         Texture2D heightTexture = LoadMaterialTexture(heightIndex);
         [loop] for (uint first = 0u; first <= steps; first += 4u)
@@ -193,7 +260,7 @@ AssetParallaxResult ApplyAssetParallaxEx(AssetMaterialParameters material, float
             [unroll] for (uint lane = 0u; lane < 4u; ++lane)
             {
                 laneDifference[lane] =
-                    SampleParallaxDepthTexture(heightTexture, uv - uvStep * layer[lane], uvDx, uvDy, materialSampler) -
+                    SampleParallaxDepthLevel(heightTexture, uv - uvStep * layer[lane], heightLod, materialSampler) -
                     layer[lane] * layerStep;
             }
             bool4 crossed = laneDifference <= 0.0f;
@@ -207,50 +274,91 @@ AssetParallaxResult ApplyAssetParallaxEx(AssetMaterialParameters material, float
             }
             previousDifference = laneDifference.w;
         }
+        hitLayer = (float)hitIndex;
+        if (hitIndex > 0u)
+        {
+            // 交差した区間を二分探索で 1/8 まで詰める（従来の 8 分割の線形探索：最大 7 回 → 3 回）。
+            // 区間の両端は (前, 後) = (> 0, <= 0) を保つ
+            float low = (float)(hitIndex - 1u);
+            float high = (float)hitIndex;
+            float lowDifference = previousDifference;
+            float highDifference = difference;
+            [unroll] for (uint refinement = 0u; refinement < 3u; ++refinement)
+            {
+                float middle = 0.5f * (low + high);
+                float middleDifference =
+                    SampleParallaxDepthLevel(heightTexture, uv - uvStep * middle, heightLod, materialSampler) -
+                    middle * layerStep;
+                if (middleDifference <= 0.0f)
+                {
+                    high = middle;
+                    highDifference = middleDifference;
+                }
+                else
+                {
+                    low = middle;
+                    lowDifference = middleDifference;
+                }
+            }
+            float interval = lowDifference - highDifference;
+            float previousWeight = interval > 1e-6f ? saturate(-highDifference / interval) : 0.0f;
+            hitLayer = high - (high - low) * previousWeight;
+        }
     }
     else
     {
-        // ノイズ：評価器が大きいので呼び出し箇所は 1 つに保つ。
-        [loop] for (uint layerIndex = 0u; layerIndex <= steps; ++layerIndex)
+        // ノイズ：評価器が大きいので呼び出し箇所は 1 つに保つ（粗い探索と二分探索を同じループで行う）
+        float low = 0.0f;
+        float high = 0.0f;
+        float lowDifference = 0.0f;
+        float highDifference = 0.0f;
+        uint refinement = 0u;
+        bool found = false;
+        uint layerIndex = 0u;
+        [loop] for (uint iteration = 0u; iteration <= steps + 3u; ++iteration)
         {
-            float layerDifference = SampleParallaxDepth(material.Noise[2], heightIndex, uv - uvStep * (float)layerIndex,
-                                                        uvDx, uvDy, materialSampler) -
-                                    (float)layerIndex * layerStep;
-            if (layerDifference <= 0.0f || layerIndex == steps)
+            float layer = found ? 0.5f * (low + high) : (float)layerIndex;
+            float layerDifference =
+                1.0f - ProceduralTexture::Scalar(material.Noise[2], uv - uvStep * layer) - layer * layerStep;
+            if (!found)
             {
-                hitIndex = layerIndex;
-                difference = layerDifference;
+                if (layerDifference <= 0.0f || layerIndex == steps)
+                {
+                    found = true;
+                    high = layer;
+                    highDifference = layerDifference;
+                    low = layerIndex > 0u ? layer - 1.0f : layer;
+                    lowDifference = previousDifference;
+                    if (layerIndex == 0u)
+                    {
+                        break;
+                    }
+                }
+                else
+                {
+                    previousDifference = layerDifference;
+                    ++layerIndex;
+                }
+                continue;
+            }
+            if (layerDifference <= 0.0f)
+            {
+                high = layer;
+                highDifference = layerDifference;
+            }
+            else
+            {
+                low = layer;
+                lowDifference = layerDifference;
+            }
+            if (++refinement >= 3u)
+            {
                 break;
             }
-            previousDifference = layerDifference;
         }
-    }
-    float hitLayer = (float)hitIndex;
-    if (hitIndex > 0u)
-    {
-        // 粗い探索で交差した区間だけを 8 分割して再探索する（Contact Refinement）。
-        // 急な高さ変化を粗い区間の両端だけで補間すると、低 Steps・深い凹凸で層が見える。
-        // 奥側の端点は既に読んであるので、追加サンプルは最大 7 回で済む。
-        const uint refinementSteps = 8u;
-        const float refinementStep = 1.0f / (float)refinementSteps;
-        float intervalStart = (float)(hitIndex - 1u);
-        [loop] for (uint refinement = 1u; refinement < refinementSteps; ++refinement)
-        {
-            float candidateLayer = intervalStart + (float)refinement * refinementStep;
-            float candidateDifference =
-                SampleParallaxDepth(material.Noise[2], heightIndex, uv - uvStep * candidateLayer,
-                                    uvDx, uvDy, materialSampler) - candidateLayer * layerStep;
-            if (candidateDifference <= 0.0f)
-            {
-                hitLayer = candidateLayer;
-                difference = candidateDifference;
-                break;
-            }
-            previousDifference = candidateDifference;
-        }
-        float interval = previousDifference - difference;
-        float previousWeight = interval > 1e-6f ? saturate(-difference / interval) : 0.0f;
-        hitLayer -= refinementStep * previousWeight;
+        float interval = lowDifference - highDifference;
+        float previousWeight = interval > 1e-6f && high > low ? saturate(-highDifference / interval) : 0.0f;
+        hitLayer = high - (high - low) * previousWeight;
     }
     result.Uv = uv - uvStep * hitLayer;
     result.HitDepth = saturate(hitLayer * layerStep);
@@ -264,6 +372,8 @@ AssetParallaxResult ApplyAssetParallaxEx(AssetMaterialParameters material, float
     result.HeightNoise = material.Noise[2];
     result.MaxSteps = maxSteps;
     result.PixelsPerUv = pixelsPerUv;
+    result.HeightLod = heightLod;
+    result.TexelsPerUv = texelsPerUv;
     result.Active = true;
     return result;
 }
@@ -323,26 +433,30 @@ float AssetParallaxSelfShadow(AssetParallaxResult pom, float3 lightDirection, Sa
     // 交差補間で求めた深さは実際の高さより奥に入ることがある。
     // 同じ UV の高さへ戻してから光をたどり、自分自身を遮蔽物として数えない。
     const float depthBias = 0.002f;
-    bool heightTextureSource = pom.HeightNoise.Width == 0;
-    float startDepth = SampleParallaxDepth(pom.HeightNoise, pom.HeightIndex, pom.Uv, pom.UvDx, pom.UvDy, materialSampler);
-    // 遮蔽量は (光線の深さ - 面の深さ - バイアス) で、光線の深さは startDepth 以下。
-    // 上面付近では面の深さ >= 0 なので必ず 0 以下になり、遮蔽は起きない。
-    if (startDepth <= depthBias)
-    {
-        return 1.0f;
-    }
-    // ステップ数：従来の上限（MaxSteps / 2、6〜32）を、光方向にたどる画面上の長さ（1 ステップ 1 画素）で抑える。
+    bool heightTextureSource = !MGSPEC_HAS(MGSPEC_HEIGHT_NOISE) || pom.HeightNoise.Width == 0;
+    // ステップ数：従来の上限（MaxSteps / 2、6〜32）を、光方向にたどる長さ（1 ステップ 1 画素、
+    // 拡大表示では 1 テクセル 2 ステップ）で抑える
     float maxShadowSteps = clamp(round(pom.MaxSteps * 0.5f), 6.0f, 32.0f);
-    float shadowShiftPixels = length(uvPerDepth) * startDepth * pom.PixelsPerUv;
-    uint steps = (uint)clamp(ceil(shadowShiftPixels), 6.0f, maxShadowSteps);
-    float stepRcp = rcp((float)steps);
+    float shadowShiftUv = length(uvPerDepth);
     // saturate(shadow * 8) が 1 になる値。これを超えたら以降のサンプルは結果を変えないので打ち切る。
     const float fullShadow = 0.125f;
     float shadow = 0.0f;
     [branch] if (heightTextureSource)
     {
-        // 高さテクスチャ：4 サンプルずつまとめてフェッチする。範囲外のレーンは fraction = 1（重み 0）に丸める。
         Texture2D heightTexture = LoadMaterialTexture(pom.HeightIndex);
+        float startDepth = SampleParallaxDepthLevel(heightTexture, pom.Uv, pom.HeightLod, materialSampler);
+        // 遮蔽量は (光線の深さ - 面の深さ - バイアス) で、光線の深さは startDepth 以下。
+        // 上面付近では面の深さ >= 0 なので必ず 0 以下になり、遮蔽は起きない。
+        float shiftPixels = shadowShiftUv * startDepth * pom.PixelsPerUv;
+        float shiftTexels = shadowShiftUv * startDepth * pom.TexelsPerUv;
+        // 光方向のずれが半画素・半テクセルに満たないときは、ほぼ同じ点を読み直すだけで遮蔽は生じない
+        if (startDepth <= depthBias || min(shiftPixels, shiftTexels) < 0.5f)
+        {
+            return 1.0f;
+        }
+        uint steps = (uint)clamp(min(ceil(shiftPixels), ceil(shiftTexels * 2.0f)), 6.0f, maxShadowSteps);
+        float stepRcp = rcp((float)steps);
+        // 4 サンプルずつまとめてフェッチする。範囲外のレーンは fraction = 1（重み 0）に丸める。
         [loop] for (uint first = 1u; first <= steps; first += 4u)
         {
             [unroll] for (uint lane = 0u; lane < 4u; ++lane)
@@ -350,8 +464,7 @@ float AssetParallaxSelfShadow(AssetParallaxResult pom, float3 lightDirection, Sa
                 float fraction = min((float)(first + lane) * stepRcp, 1.0f);
                 float rayDepth = startDepth * (1.0f - fraction);
                 float2 sampleUv = pom.Uv + uvPerDepth * (startDepth - rayDepth);
-                float surfaceDepth =
-                    SampleParallaxDepthTexture(heightTexture, sampleUv, pom.UvDx, pom.UvDy, materialSampler);
+                float surfaceDepth = SampleParallaxDepthLevel(heightTexture, sampleUv, pom.HeightLod, materialSampler);
                 // 面が光線より上（深さが浅い）なら遮蔽。ヒット点に近い遮蔽ほど影を濃くする。
                 shadow = max(shadow, (rayDepth - surfaceDepth - depthBias) * (1.0f - fraction));
             }
@@ -363,13 +476,28 @@ float AssetParallaxSelfShadow(AssetParallaxResult pom, float3 lightDirection, Sa
     }
     else
     {
-        [loop] for (uint i = 1u; i <= steps; ++i)
+        // ノイズ：評価器の呼び出し箇所は 1 つ（i = 0 で開始点の深さを読む）
+        float startDepth = 0.0f;
+        uint steps = 6u;
+        float stepRcp = 1.0f / 6.0f;
+        [loop] for (uint i = 0u; i <= steps; ++i)
         {
             float fraction = (float)i * stepRcp;
             float rayDepth = startDepth * (1.0f - fraction);
             float2 sampleUv = pom.Uv + uvPerDepth * (startDepth - rayDepth);
-            float surfaceDepth =
-                SampleParallaxDepth(pom.HeightNoise, pom.HeightIndex, sampleUv, pom.UvDx, pom.UvDy, materialSampler);
+            float surfaceDepth = 1.0f - ProceduralTexture::Scalar(pom.HeightNoise, sampleUv);
+            if (i == 0u)
+            {
+                startDepth = surfaceDepth;
+                float shiftPixels = shadowShiftUv * startDepth * pom.PixelsPerUv;
+                if (startDepth <= depthBias || shiftPixels < 0.5f)
+                {
+                    return 1.0f;
+                }
+                steps = (uint)clamp(ceil(shiftPixels), 6.0f, maxShadowSteps);
+                stepRcp = rcp((float)steps);
+                continue;
+            }
             shadow = max(shadow, (rayDepth - surfaceDepth - depthBias) * (1.0f - fraction));
             if (shadow >= fullShadow)
             {
@@ -422,7 +550,8 @@ void WriteAssetParallaxSelfShadow(AssetParallaxResult pom, float3 worldPos, Samp
 
 bool AssetParallaxEnabled(AssetMaterialParameters material)
 {
-    return material.Surface.z > 0.5f && (material.Textures.w & 3u) == 0u && material.Parallax.x > 0.0f &&
+    return MGSPEC_HAS(MGSPEC_POM) && material.Surface.z > 0.5f && (material.Textures.w & 3u) == 0u &&
+           material.Parallax.x > 0.0f &&
            (material.Noise[2].Width != 0 || (material.Parallax.z >= 0.0f && material.Parallax.z < 512.0f));
 }
 
@@ -440,7 +569,7 @@ float3 ApplyAssetHeightNormal(AssetMaterialParameters material, float3 normal, f
     float2 uvDx = ddx(texCoord);
     float2 uvDy = ddy(texCoord);
 #endif
-    bool normalNoise = material.Surface.z > 0.5f && material.Noise[1].Width != 0;
+    bool normalNoise = MGSPEC_HAS(MGSPEC_NORMAL_NOISE) && material.Surface.z > 0.5f && material.Noise[1].Width != 0;
     if (!normalNoise && !AssetParallaxEnabled(material)) return normal;
     ProceduralTexture::Parameters noise = material.Noise[2];
     if (normalNoise) noise = material.Noise[1];
@@ -448,17 +577,17 @@ float3 ApplyAssetHeightNormal(AssetMaterialParameters material, float3 normal, f
     float2 footprint = float2(max(abs(uvDx.x), abs(uvDy.x)), max(abs(uvDx.y), abs(uvDy.y)));
     float2 e;
     float4 samples = 0;
-    [branch] if (noise.Width == 0)
+    [branch] if (noise.Width == 0 || (!normalNoise && !MGSPEC_HAS(MGSPEC_HEIGHT_NOISE)))
     {
         // 高さテクスチャ：4 サンプルを展開して同時にフェッチする（テクスチャ読み取りだけなので DXIL は小さい）。
         Texture2D heightTexture = LoadMaterialTexture(heightIndex);
-        uint width, height, levels;
-        heightTexture.GetDimensions(0u, width, height, levels);
-        e = max(1.0f / float2(max(width, 1u), max(height, 1u)), footprint);
-        samples.x = 1.0f - SampleParallaxDepthTexture(heightTexture, materialUv - float2(e.x, 0.0f), uvDx, uvDy, materialSampler);
-        samples.y = 1.0f - SampleParallaxDepthTexture(heightTexture, materialUv + float2(e.x, 0.0f), uvDx, uvDy, materialSampler);
-        samples.z = 1.0f - SampleParallaxDepthTexture(heightTexture, materialUv - float2(0.0f, e.y), uvDx, uvDy, materialSampler);
-        samples.w = 1.0f - SampleParallaxDepthTexture(heightTexture, materialUv + float2(0.0f, e.y), uvDx, uvDy, materialSampler);
+        float2 texels;
+        const float lod = ParallaxHeightLod(heightTexture, uvDx, uvDy, texels);
+        e = max(1.0f / texels, footprint);
+        samples.x = 1.0f - SampleParallaxDepthLevel(heightTexture, materialUv - float2(e.x, 0.0f), lod, materialSampler);
+        samples.y = 1.0f - SampleParallaxDepthLevel(heightTexture, materialUv + float2(e.x, 0.0f), lod, materialSampler);
+        samples.z = 1.0f - SampleParallaxDepthLevel(heightTexture, materialUv - float2(0.0f, e.y), lod, materialSampler);
+        samples.w = 1.0f - SampleParallaxDepthLevel(heightTexture, materialUv + float2(0.0f, e.y), lod, materialSampler);
     }
     else
     {
@@ -489,11 +618,14 @@ float4 SampleAssetTexture(uint index, float2 uv, SamplerState materialSampler, f
 #endif
 }
 
+// skip：マテリアルグラフが上書きする値（MaterialGraphOwnedOutputs）。その値のテクスチャ / ノイズは読まない。
+//  bit0 = 色（不透明のときだけ。マスクはベースのアルファで切り抜くので読む）、bit1 = 金属度・粗さ、bit2 = AO、bit3 = 発光
+// 上書きされる値を計算しないだけなので、結果は skip = 0 と同じ
 void ApplyAssetMaterial(AssetMaterialParameters material, float2 uv, SamplerState materialSampler, inout float4 color,
-                        inout float metallic, inout float roughness, out float4 emissionAO)
+                        inout float metallic, inout float roughness, out float4 emissionAO, uint skip = 0u)
 {
     emissionAO = float4(0, 0, 0, 1);
-    if (material.Surface.z < 0.5f)
+    if (!MGSPEC_ASSET && material.Surface.z < 0.5f)
     {
         // マテリアルアセットを持たないシーン内マテリアル（プリミティブなど）でも、インスペクターの
         // ベースカラーと発光（色 × 強度）は効かせる。以前はここで return していたため、
@@ -502,24 +634,40 @@ void ApplyAssetMaterial(AssetMaterialParameters material, float2 uv, SamplerStat
         emissionAO.rgb = material.Emission.rgb * max(material.Emission.a, 0.0f);
         return;
     }
-    if (material.Noise[0].Width != 0)
-    {
 #ifdef SHADER_VISIBILITY_RESOLVE
-        float2 footprint = max(abs(VisibilityUvDx), abs(VisibilityUvDy));
+    float2 footprint = max(abs(VisibilityUvDx), abs(VisibilityUvDy));
 #else
-        float2 footprint = max(abs(ddx(uv)), abs(ddy(uv)));
+    // 微分は分岐の外で取る（分岐の中で ddx / ddy を使わない）
+    float2 footprint = max(abs(ddx(uv)), abs(ddy(uv)));
 #endif
-        color.rgb *= ProceduralTexture::CachedColor(material.Noise[0], uv, footprint);
+    [branch] if ((skip & 1u) == 0u)
+    {
+        if (MGSPEC_HAS(MGSPEC_COLOR_NOISE) && material.Noise[0].Width != 0)
+        {
+            color.rgb *= ProceduralTexture::CachedColor(material.Noise[0], uv, footprint);
+        }
+        color *= material.BaseColor;
     }
-    color *= material.BaseColor;
-    float2 metallicRoughness = SampleAssetTexture(material.Textures.x, uv, materialSampler, 1).rg;
-    metallic *= metallicRoughness.r;
-    roughness *= metallicRoughness.g;
-    float occlusion = SampleAssetTexture(material.Textures.y, uv, materialSampler, 1).r;
-    emissionAO.a = lerp(1.0f, occlusion, material.Surface.y);
-    emissionAO.rgb = material.Emission.rgb * material.Emission.a *
-                     SampleAssetTexture(material.Textures.z, uv, materialSampler, 1).rgb;
-    const uint surface = material.Textures.w & 3u;
+    // テクスチャが無い（ビット 0）ときの値は SampleAssetTexture の既定値 1 と同じ
+    [branch] if ((skip & 2u) == 0u && MGSPEC_HAS(MGSPEC_METALLIC_TEXTURE))
+    {
+        float2 metallicRoughness = SampleAssetTexture(material.Textures.x, uv, materialSampler, 1).rg;
+        metallic *= metallicRoughness.r;
+        roughness *= metallicRoughness.g;
+    }
+    [branch] if ((skip & 4u) == 0u && MGSPEC_HAS(MGSPEC_AO_TEXTURE))
+    {
+        float occlusion = SampleAssetTexture(material.Textures.y, uv, materialSampler, 1).r;
+        emissionAO.a = lerp(1.0f, occlusion, material.Surface.y);
+    }
+    [branch] if ((skip & 8u) == 0u)
+    {
+        const float3 emissiveTexel = MGSPEC_HAS(MGSPEC_EMISSIVE_TEXTURE)
+                                         ? SampleAssetTexture(material.Textures.z, uv, materialSampler, 1).rgb
+                                         : float3(1, 1, 1);
+        emissionAO.rgb = material.Emission.rgb * material.Emission.a * emissiveTexel;
+    }
+    const uint surface = MGSPEC_SURFACE(material.Textures.w & 3u);
     if (surface == 1u)
     {
 #ifndef SHADER_VISIBILITY_RESOLVE
@@ -558,5 +706,3 @@ float3 ScaleAssetNormal(float3 tangentNormal, AssetMaterialParameters material)
 // マテリアルグラフの描画時評価（GPU）。ScaleAssetNormal / LoadMaterialTexture の後に置く
 #include "MaterialGraphVM.hlsli"
 #endif
-
-

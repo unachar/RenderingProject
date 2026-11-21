@@ -15,6 +15,7 @@
 #include <chrono>
 #include "materialgraph.h"
 #include "materialgraphcompiler.h"
+#include "materialgraphshader.h"
 #include "frameconstants.h"
 
 namespace
@@ -356,6 +357,10 @@ namespace
     {
         runtime.GraphActive = false;
         runtime.GraphProgramHash = 0;
+        runtime.GraphSpecializationKey = 0;
+        runtime.GraphPendingSpecializationKey = 0;
+        runtime.GraphValueKey = 0;
+        runtime.GraphValuesStable = false;
         runtime.GraphTexels.clear();
         runtime.GraphUsesView = false;
         runtime.GraphEmissionUsesView = false;
@@ -488,7 +493,25 @@ void MaterialManager::SetGraphProgram(AssetHandle handle, const MaterialGraph* g
             return;
         }
     }
-    TextureManager::UpdateDataTexture(runtime.GraphProgramSrv, 0, program.Texels);
+    // 専用シェーダー用の構造キーを登録し、照合用テクセルをプログラムの末尾に足してから書き込む
+    auto uploadTexels = program.Texels;
+    // 新しいプログラムが GPU に届くまでは専用 PSO を使わない（届いた後で UpdateGraphPrograms が切り替える）
+    const auto registered = MaterialGraphSpecialization::Register(uploadTexels, program.InstructionDims);
+    if (registered.Key == 0 || registered.Key != runtime.GraphSpecializationKey)
+    {
+        // 構造が変わった：新しいプログラムが GPU に届いてから切り替える
+        runtime.GraphSpecializationKey = 0;
+        runtime.GraphPendingSpecializationKey = registered.Key;
+        runtime.GraphPendingSpecializationFrame = graphFrame;
+    }
+    // 構造が同じ（値だけの編集）なら 1 段目の専用 PSO をそのまま使い続ける（値は実行時にテクスチャから読む）
+    if (registered.ValueKey != runtime.GraphValueKey)
+    {
+        runtime.GraphValueKey = registered.ValueKey;
+        runtime.GraphValueChangedFrame = graphFrame;
+        runtime.GraphValuesStable = false; // 2 段目は値が落ち着いてから
+    }
+    TextureManager::UpdateDataTexture(runtime.GraphProgramSrv, 0, std::move(uploadTexels));
     runtime.GraphProgramHash = program.Hash;
     runtime.GraphHeader = program.Texels[0];
     runtime.GraphUsesTime = program.UsesTime;
@@ -532,6 +555,7 @@ void MaterialManager::MarkUsed(AssetHandle handle)
 void MaterialManager::UpdateGraphPrograms()
 {
     ++graphFrame;
+    MaterialGraphSpecialization::Update();
     const float time = GraphTime();
     for (auto& [handle, runtimePointer] : runtimes)
     {
@@ -572,6 +596,16 @@ void MaterialManager::UpdateGraphPrograms()
             runtime.GraphLastUsedFrame = graphFrame; // 公開直後は使用中とみなす
             ++runtime.Revision;
         }
+        // 専用 PSO への切り替え：書き込みの要求から 2 フレーム後（書き込みはそのフレームの記録で GPU へ送られる）
+        if (runtime.GraphPublished && runtime.GraphPendingSpecializationKey != 0 &&
+            graphFrame > runtime.GraphPendingSpecializationFrame + 2)
+        {
+            runtime.GraphSpecializationKey = runtime.GraphPendingSpecializationKey;
+            runtime.GraphPendingSpecializationKey = 0;
+        }
+        // 2 段目（値も定数）：最後の値の変更から約 1 秒（60 フレーム）経ったら使う（ドラッグ中に作り直し続けない）
+        runtime.GraphValuesStable = runtime.GraphValueKey != 0 && runtime.GraphSpecializationKey != 0 &&
+                                    graphFrame > runtime.GraphValueChangedFrame + 60;
         // 時刻の書き込みは、最近描画で使われたマテリアルだけに行う（未使用マテリアルのコピーを毎フレーム記録しない）。
         if (runtime.GraphUsesTime && graphFrame <= runtime.GraphLastUsedFrame + kGraphIdleFrames)
         {
@@ -595,6 +629,53 @@ int MaterialManager::ResolveGraphTexture(AssetHandle texture, MaterialSamplerTyp
                         : TextureManager::LoadTexture(path, TextureUsage::Color);
     const int index = srv - static_cast<int>(FrameConstants::g_kTEXTURE_SRV_START_INDEX);
     return index >= 0 && index < 512 ? index : -1;
+}
+
+uint32_t MaterialManager::SpecializationFeatures(const MaterialRuntime& runtime)
+{
+    const auto& material = runtime.Binding;
+    const auto textured = [](int descriptor) {
+        return descriptor >= static_cast<int>(FrameConstants::g_kTEXTURE_SRV_START_INDEX);
+    };
+    uint32_t features = 0;
+    features |= material.ParallaxDepth > 0.0f ? 1u : 0u;              // POM（高さの有無はシェーダーが判定）
+    features |= material.Noise[0].Width != 0 ? 2u : 0u;              // 色ノイズ
+    features |= material.Noise[1].Width != 0 ? 4u : 0u;              // 法線ノイズ
+    features |= textured(material.MetallicRoughnessID) ? 8u : 0u;
+    features |= textured(material.AOTextureID) ? 16u : 0u;
+    features |= textured(material.EmissiveTextureID) ? 32u : 0u;
+    features |= runtime.DisplacementTextureDescriptor >= 0 && runtime.Editing.DisplacementScale != 0 ? 64u : 0u;
+    features |= material.DoubleSided ? 128u : 0u;                     // 1 = 裏面の discard が起きない
+    features |= (std::min)(static_cast<uint32_t>(material.AssetSurface), 3u) << 8u;
+    features |= material.Noise[2].Width != 0 ? 1024u : 0u;              // 高さがノイズ（POM）
+    features |= MaterialGraphSpecialization::GetSettings().NoiseLod ? 2048u : 0u;
+    return features;
+}
+
+void MaterialManager::CollectSpecializedGraphs(std::vector<SpecializedGraph>& graphs)
+{
+    graphs.clear();
+    if (!MaterialGraphSpecialization::GetSettings().Enabled)
+    {
+        return;
+    }
+    for (const auto& [handle, runtimePointer] : runtimes)
+    {
+        const auto& runtime = *runtimePointer;
+        if (!runtime.GraphActive || !runtime.GraphPublished || runtime.GraphSpecializationKey == 0 ||
+            runtime.GraphProgramSrv < static_cast<int>(FrameConstants::g_kTEXTURE_SRV_START_INDEX))
+        {
+            continue;
+        }
+        const uint32_t offset =
+            static_cast<uint32_t>(runtime.GraphProgramSrv) - FrameConstants::g_kTEXTURE_SRV_START_INDEX;
+        if (offset >= 512u)
+        {
+            continue;
+        }
+        graphs.push_back({handle, offset + 1u, runtime.GraphSpecializationKey, runtime.GraphValueKey,
+                          runtime.GraphValuesStable, SpecializationFeatures(runtime)});
+    }
 }
 
 bool MaterialManager::IsGraphProgramActive(AssetHandle handle)

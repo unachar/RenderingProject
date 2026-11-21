@@ -1507,8 +1507,10 @@ if exist "$(ProjectDir)External\NRD\dll\x64\*.dll" copy /Y "$(ProjectDir)Externa
   </ItemGroup>
   <ItemGroup Label="EditorShell">
     <ClCompile Include="source\editor\editorshell.cpp" />
+    <ClCompile Include="source\editor\editorqol.cpp" />
     <ClCompile Include="source\editor\editorpreferences.cpp" />
     <ClInclude Include="source\editor\editorshell.h" />
+    <ClInclude Include="source\editor\editorqol.h" />
     <ClInclude Include="source\editor\editorpreferences.h" />
     <ClInclude Include="source\editor\editorscenenavigation.h" />
     <ClCompile Include="source\editor\materialgraphpreview.cpp" />

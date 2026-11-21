@@ -23,6 +23,7 @@
 #include "vertexdeformation.h"
 #include "world.h"
 #include "dxccompiler.h"
+#include "materialgraphshader.h"
 #include <bit>
 #include <unordered_set>
 
@@ -88,6 +89,8 @@ namespace MeshShaderRenderer
             ID3D12Resource *Objects = nullptr, *Count = nullptr, *Commands = nullptr;
             Constants Parameters;
             array<uint32_t, 16> Debug{};
+            // このフレームでネイティブ階層を専用 PSO で描くマテリアル（Prepare で決まる）
+            vector<MaterialGraphSpecialization::NativeMaterial> NativeSpecialized;
             vector<array<uint32_t, 4>> DebugRecords;
         };
 
@@ -263,6 +266,33 @@ namespace MeshShaderRenderer
             ComPtr<ID3D12Device2> device2;
             Check(device->QueryInterface(IID_PPV_ARGS(&device2)));
             Check(PersistentPsoCache::Mesh(device2.Get(), stream, state.OpaquePSO));
+            {
+                // マテリアルごとの専用 PSO（メッシュレット）：メッシュシェーダーをマテリアルで振り分ける版に替え、
+                // ピクセルシェーダーを専用版（汎用パスでは元のまま）にした同じ設定の PSO を、ワーカーで作る
+                const MeshStream base = stream;
+                ComPtr<ID3DBlob> genericPixel = ps;
+                ComPtr<ID3D12RootSignature> root = state.OpaqueRoot;
+                MaterialGraphSpecialization::SetPipelineFactory(
+                    MaterialGraphSpecialization::Pipeline::Meshlet,
+                    [base, genericPixel, root](ID3DBlob* filter, ID3DBlob* pixel,
+                                               ComPtr<ID3D12PipelineState>& output) -> HRESULT {
+                        if (!filter)
+                        {
+                            return E_INVALIDARG;
+                        }
+                        ComPtr<ID3D12Device2> device;
+                        if (FAILED(GraphicsDevice::GetDevice()->QueryInterface(IID_PPV_ARGS(&device))))
+                        {
+                            return E_NOINTERFACE;
+                        }
+                        MeshStream copy = base;
+                        copy.Root.Value = root.Get();
+                        copy.MeshShader.Value = {filter->GetBufferPointer(), filter->GetBufferSize()};
+                        ID3DBlob* shader = pixel ? pixel : genericPixel.Get();
+                        copy.PixelShader.Value = {shader->GetBufferPointer(), shader->GetBufferSize()};
+                        return PersistentPsoCache::Mesh(device.Get(), copy, output);
+                    });
+            }
             const auto nativeAS = NativeAmplificationShader(L"shader/hlsl/VirtualGeometryMS.hlsl");
             ComPtr<ID3DBlob> binnedAS;
             const auto setAmplificationShader = [&](ID3DBlob* shader) {
@@ -311,6 +341,34 @@ namespace MeshShaderRenderer
                 auto binnedMS = Shader("shader/hlsl/build/VirtualGeometryBinnedMS.cso");
                 stream.MeshShader.Value = {binnedMS->GetBufferPointer(), binnedMS->GetBufferSize()};
                 Check(createNativePipeline(state.NativeBinnedOpaquePSO));
+                {
+                    // マテリアルごとの専用 PSO（ネイティブ階層）：マテリアルビンの描画と同じ設定で、ピクセルシェーダーだけ専用版
+                    const MeshStream base = stream;
+                    ComPtr<ID3DBlob> amplification = binnedAS, mesh = binnedMS;
+                    ComPtr<ID3D12RootSignature> root = state.OpaqueRoot;
+                    MaterialGraphSpecialization::SetPipelineFactory(
+                        MaterialGraphSpecialization::Pipeline::Nanite,
+                        [base, amplification, mesh, root](ID3DBlob*, ID3DBlob* pixel,
+                                                          ComPtr<ID3D12PipelineState>& output) -> HRESULT {
+                            if (!pixel || !amplification || !mesh)
+                            {
+                                return E_INVALIDARG;
+                            }
+                            ComPtr<ID3D12Device2> device;
+                            if (FAILED(GraphicsDevice::GetDevice()->QueryInterface(IID_PPV_ARGS(&device))))
+                            {
+                                return E_NOINTERFACE;
+                            }
+                            MeshStream copy = base;
+                            copy.Root.Value = root.Get();
+                            copy.AmplificationShader.Value = {amplification->GetBufferPointer(),
+                                                              amplification->GetBufferSize()};
+                            copy.MeshShader.Value = {mesh->GetBufferPointer(), mesh->GetBufferSize()};
+                            copy.PixelShader.Value = {pixel->GetBufferPointer(), pixel->GetBufferSize()};
+                            return PersistentPsoCache::Mesh(device.Get(), copy, output,
+                                                            copy.AmplificationShader.Value);
+                        });
+                }
                 createOverdraw(state.NativeBinnedOverdrawPSO);
             }
             catch (const std::exception& error)
@@ -602,6 +660,21 @@ namespace MeshShaderRenderer
                                               {instances, objects, count, objectResource, countResource, capacity});
             const bool overdraw =
                 VirtualGeometryTraversal::GetSettings().View == VirtualGeometryTraversal::DebugView::Overdraw;
+            {
+                // マテリアルごとの専用 PSO があるマテリアルは、ビンを分けて専用 PSO で描く
+                std::vector<uint32_t> specialized;
+                s.NativeSpecialized.clear();
+                if (!overdraw && s.NativeBinnedOpaquePSO)
+                {
+                    for (const auto& item :
+                         MaterialGraphSpecialization::BuildNativeMaterials(VirtualGeometryBinning::MaxSpecializedMaterials))
+                    {
+                        specialized.push_back(item.Material);
+                        s.NativeSpecialized.push_back(item);
+                    }
+                }
+                VirtualGeometryBinning::SetSpecializedMaterials(specialized);
+            }
             VirtualGeometryBinning::BeginFrame(s.NativeBinnedOpaquePSO.Get() && s.NativeBinnedVelocityPSO.Get() &&
                                                (!overdraw || s.NativeBinnedOverdrawPSO.Get()));
         }
@@ -882,9 +955,47 @@ namespace MeshShaderRenderer
                     const bool meshletColors =
                         data.Options.Colors || view == VirtualGeometryTraversal::DebugView::Cluster;
                     commands->SetGraphicsRoot32BitConstant(13, meshletColors, 0);
-                    commands->SetPipelineState(velocity ? data.VelocityPSO.Get() : data.OpaquePSO.Get());
-                    commands->ExecuteIndirect(data.MeshSignature.Get(), 1, Current().Arguments.Resource(), 0, nullptr,
-                                              0);
+                    // マテリアルごとの専用 PSO：可視メッシュレットをマテリアルの区画に並べ替え、
+                    // 区画ごとに自分の PSO で 1 回だけ描く（メッシュシェーダーの処理は重複しない）
+                    MaterialGraphSpecialization::DrawPlan plan;
+                    if (!velocity && !meshletColors)
+                    {
+                        plan = MaterialGraphSpecialization::BuildDrawPlan(MaterialGraphSpecialization::Pipeline::Meshlet,
+                                                                          1u);
+                    }
+                    MaterialGraphSpecialization::PartitionOutput partition;
+                    bool specialized = false;
+                    if (plan.Active())
+                    {
+                        RenderProfiler::ScopedEvent partitionProfile("Material Partition", commands);
+                        specialized = MaterialGraphSpecialization::PartitionMeshlets(
+                            commands, plan, Current().Visible.Resource(), Current().Counters.Resource(), 4,
+                            Current().Visible.Capacity(), partition);
+                    }
+                    if (specialized)
+                    {
+                        // t37（ルート 11）= 並べ替えた列、t38（ルート 12）= 区画のレコード。描き終えたら元に戻す
+                        commands->SetGraphicsRootShaderResourceView(11, partition.Items->GetGPUVirtualAddress());
+                        for (uint32_t segment = 0; segment < plan.Segments(); ++segment)
+                        {
+                            commands->SetGraphicsRootShaderResourceView(
+                                12, partition.Counters->GetGPUVirtualAddress() +
+                                        MaterialGraphSpecialization::PartitionRecords + segment * 16);
+                            commands->SetPipelineState(segment == 0 ? plan.Generic : plan.Passes[segment - 1]);
+                            commands->ExecuteIndirect(data.MeshSignature.Get(), 1, partition.Counters,
+                                                      MaterialGraphSpecialization::PartitionArguments + segment * 12,
+                                                      nullptr, 0);
+                        }
+                        commands->SetGraphicsRootShaderResourceView(11, Current().Visible.Resource()->GetGPUVirtualAddress());
+                        commands->SetGraphicsRootShaderResourceView(12,
+                                                                    Current().Counters.Resource()->GetGPUVirtualAddress());
+                    }
+                    else
+                    {
+                        commands->SetPipelineState(velocity ? data.VelocityPSO.Get() : data.OpaquePSO.Get());
+                        commands->ExecuteIndirect(data.MeshSignature.Get(), 1, Current().Arguments.Resource(), 0,
+                                                  nullptr, 0);
+                    }
                 }
                 ID3D12Resource* nativeResources[] = {VirtualGeometryResources::ClusterBuffer().Resource(),
                                                      VirtualGeometryResources::AssetBuffer().Resource(),
@@ -957,6 +1068,27 @@ namespace MeshShaderRenderer
                                               VirtualGeometryBinning::MaximumCommands(),
                                               VirtualGeometryBinning::ArgumentBuffer().Resource(), 0,
                                               VirtualGeometryBinning::CounterBuffer().Resource(), 0);
+                    // 専用 PSO に分けたマテリアルのビン（汎用のコマンド列には入っていない）。
+                    // Velocity はビンごとの PSO が要らないので、同じ Velocity PSO で描く
+                    const auto& split = VirtualGeometryBinning::SpecializedMaterials();
+                    for (uint32_t index = 0; index < split.size(); ++index)
+                    {
+                        ID3D12PipelineState* pipeline = nativePipeline;
+                        if (!velocity)
+                        {
+                            for (const auto& item : data.NativeSpecialized)
+                            {
+                                if (item.Material == split[index])
+                                {
+                                    pipeline = item.Pso;
+                                }
+                            }
+                        }
+                        commands->SetPipelineState(pipeline);
+                        commands->ExecuteIndirect(data.MaterialBinSignature.Get(), 1,
+                                                  VirtualGeometryBinning::ArgumentBuffer().Resource(),
+                                                  VirtualGeometryBinning::SpecializedCommandOffset(index), nullptr, 0);
+                    }
                 }
                 else
                 {
@@ -1325,4 +1457,3 @@ namespace MeshShaderRenderer
         Data() = {};
     }
 } // 名前空間 MeshShaderRenderer
-

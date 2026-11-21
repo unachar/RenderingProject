@@ -1,12 +1,18 @@
 #pragma once
 // ============================================================================
 // シーンビューのカメラ操作（EditorSceneNavigation）。
-//  Unity のシーンビューに近いカメラ操作と表示をまとめたもの（ヘッダーのみ）。
-//   ・右ドラッグ + WASD/QE : 既存の CameraSystem が処理（フライ移動）
+//  Unreal Engine のビューポート操作を基本に、テンキー視点 / パイ / Shift+A を併用する（ヘッダーのみ）。
+//   ・右ドラッグ + WASD/QE : 既存の CameraSystem が処理（フライ移動。ホイールで速度）
+//   ・左ドラッグ            : 前後移動（地面と平行）+ 左右旋回（UE）
+//   ・左 + 右ドラッグ       : 上下 / 左右へパン（UE）
 //   ・ホイール             : 注視点までの距離に比例したズーム
-//   ・中ボタンドラッグ      : パン
+//   ・中ボタンドラッグ      : パン（Alt + 中も同じ）
 //   ・Alt + 左ドラッグ      : 注視点を中心にオービット
+//   ・Alt + 右ドラッグ      : ドリー（前後）
+//   ・Ctrl + Alt + 左ドラッグ: 矩形選択（Shift で追加）
+//   ・クリック（ドラッグなしで離す）: 選択
 //   ・F                    : 選択中オブジェクトにフォーカス（滑らかに移動）
+//   ・G                    : ゲームビュー（ギズモ等のエディター表示を隠す）
 //   ・左上に FPS / GPU / 品質段階 のオーバーレイ（右上はナビゲーションギズモ）
 // ============================================================================
 #include <imgui.h>
@@ -15,6 +21,7 @@
 #include "Camera.h"
 #include "performancegovernor.h"
 #include "graphicsdevice.h"
+#include "viewportinputgate.h"
 
 namespace EditorSceneNavigation
 {
@@ -37,6 +44,41 @@ namespace EditorSceneNavigation
     {
         static FocusAnimation animation;
         return animation;
+    }
+
+    // 左ボタンの押下状態（ビューポートで押し始めたドラッグを、外へ出ても追い続ける）
+    struct LeftDragState
+    {
+        bool Active = false;    // ビューポート上で押し始め、まだ離していない
+        bool Moved = false;     // しきい値を超えて動いた（= クリックではない）
+        bool BoxSelect = false; // Ctrl + Alt で押し始めた
+        bool Orbit = false;     // Alt で押し始めた（オービット）
+        ImVec2 PressPos{};
+        // このフレームに離された結果（ImGuiManager が読む）
+        bool ClickReleased = false;
+        bool BoxReleased = false;
+        ImVec2 BoxMin{};
+        ImVec2 BoxMax{};
+    };
+
+    inline LeftDragState& LeftDrag()
+    {
+        static LeftDragState state;
+        return state;
+    }
+
+    // G：ゲームビュー（UE と同じ。ギズモ / ナビゲーション / ライト可視化などを隠す）
+    inline bool& GameView()
+    {
+        static bool enabled = false;
+        return enabled;
+    }
+
+    // 左ドラッグがカメラ操作として使われているか（ピッキング・ギズモより優先する）
+    inline bool IsLeftNavigating()
+    {
+        const auto& drag = LeftDrag();
+        return drag.Active && drag.Moved && !drag.BoxSelect;
     }
 
     inline XMVECTOR ForwardOf(const TransformComponent& transform)
@@ -106,9 +148,67 @@ namespace EditorSceneNavigation
         PivotDistance() = distance;
     }
 
+    // 左ボタンの押下 / ドラッグ / 解放を追跡する（カメラが無くても選択のために動かす）
+    inline void UpdateLeftDrag(bool sceneHovered, bool gizmoInUse)
+    {
+        ImGuiIO& io = ImGui::GetIO();
+        auto& drag = LeftDrag();
+        drag.ClickReleased = false;
+        drag.BoxReleased = false;
+        if (ImGui::IsMouseClicked(ImGuiMouseButton_Left) && sceneHovered && !gizmoInUse)
+        {
+            drag.Active = true;
+            drag.Moved = false;
+            drag.BoxSelect = io.KeyCtrl && io.KeyAlt;
+            drag.Orbit = io.KeyAlt && !io.KeyCtrl;
+            drag.PressPos = io.MousePos;
+        }
+        if (!drag.Active)
+        {
+            return;
+        }
+        const float dx = io.MousePos.x - drag.PressPos.x;
+        const float dy = io.MousePos.y - drag.PressPos.y;
+        if (dx * dx + dy * dy > 16.0f)
+        {
+            drag.Moved = true;
+        }
+        if (drag.BoxSelect && drag.Moved)
+        {
+            drag.BoxMin = ImVec2((std::min)(drag.PressPos.x, io.MousePos.x), (std::min)(drag.PressPos.y, io.MousePos.y));
+            drag.BoxMax = ImVec2((std::max)(drag.PressPos.x, io.MousePos.x), (std::max)(drag.PressPos.y, io.MousePos.y));
+            ImDrawList* draw = ImGui::GetForegroundDrawList();
+            draw->AddRectFilled(drag.BoxMin, drag.BoxMax, IM_COL32(255, 255, 255, 28));
+            draw->AddRect(drag.BoxMin, drag.BoxMax, IM_COL32(255, 255, 255, 190), 0.0f, 0, 1.0f);
+        }
+        if (!ImGui::IsMouseDown(ImGuiMouseButton_Left))
+        {
+            if (drag.BoxSelect && drag.Moved)
+            {
+                drag.BoxReleased = true;
+            }
+            else if (!drag.Moved && !drag.Orbit && !drag.BoxSelect && !ImGui::IsMouseDown(ImGuiMouseButton_Right))
+            {
+                drag.ClickReleased = true;
+            }
+            drag.Active = false;
+        }
+    }
+
     // シーンビュー描画の直後に呼ぶ。
     inline void Update(bool sceneHovered, EntityID selected, bool gizmoInUse)
     {
+        UpdateLeftDrag(sceneHovered, gizmoInUse);
+        ImGuiIO& io = ImGui::GetIO();
+        // G：ゲームビュー（文字入力中・右ドラッグ中は無効）
+        if (sceneHovered && !io.WantTextInput && !ImGui::IsAnyItemActive() && !io.KeyCtrl && !io.KeyAlt &&
+            !io.KeyShift && !ImGui::IsMouseDown(ImGuiMouseButton_Right) && ImGui::IsKeyPressed(ImGuiKey_G, false))
+        {
+            GameView() = !GameView();
+        }
+        // 左右同時 / Alt+右ドラッグの間は、右ドラッグの視点回転・WASD を止める
+        const bool leftDown = ImGui::IsMouseDown(ImGuiMouseButton_Left) && LeftDrag().Active;
+        ViewportInputGate::g_SuppressLook = ViewportInputGate::g_RightLookActive && (leftDown || io.KeyAlt);
         EntityID cameraEntity;
         if (!GetEditorCamera(cameraEntity))
         {
@@ -117,7 +217,6 @@ namespace EditorSceneNavigation
         }
         auto& camera = ComponentManager::GetComponentUnchecked<CameraComponent>(cameraEntity);
         auto& transform = ComponentManager::GetComponentUnchecked<TransformComponent>(cameraEntity);
-        ImGuiIO& io = ImGui::GetIO();
         float& pivotDistance = PivotDistance();
 
         // F でフォーカス（Unity と同じく右ドラッグ中は無効）
@@ -142,7 +241,10 @@ namespace EditorSceneNavigation
             }
         }
 
-        if (!sceneHovered || gizmoInUse)
+        const auto& drag = LeftDrag();
+        // ビューポートで押し始めたドラッグは、カーソルがビューポートの外へ出ても続ける（UE と同じ）
+        const bool dragging = drag.Active && !drag.BoxSelect;
+        if ((!sceneHovered && !dragging && !ViewportInputGate::g_RightLookActive) || gizmoInUse)
         {
             return;
         }
@@ -155,7 +257,7 @@ namespace EditorSceneNavigation
         const ImVec2 mouse = io.MouseDelta;
 
         // ホイール：注視点までの距離に比例
-        if (fabsf(io.MouseWheel) > 0.001f && !ImGui::IsMouseDown(ImGuiMouseButton_Right))
+        if (sceneHovered && fabsf(io.MouseWheel) > 0.001f && !ImGui::IsMouseDown(ImGuiMouseButton_Right))
         {
             const float step = (std::max)(pivotDistance * 0.12f, 0.05f) * io.MouseWheel * (io.KeyShift ? 3.0f : 1.0f);
             eye = XMVectorAdd(eye, XMVectorScale(forward, step));
@@ -165,8 +267,11 @@ namespace EditorSceneNavigation
             return;
         }
 
-        // 中ボタン：パン
-        if (ImGui::IsMouseDown(ImGuiMouseButton_Middle) && (mouse.x != 0.0f || mouse.y != 0.0f))
+        const bool rightHeld = ImGui::IsMouseDown(ImGuiMouseButton_Right) && ViewportInputGate::g_RightLookActive;
+        const bool leftHeld = ImGui::IsMouseDown(ImGuiMouseButton_Left) && dragging;
+        // 中ボタン（Alt + 中も同じ）/ 左 + 右：パン（UE）
+        if (((sceneHovered && ImGui::IsMouseDown(ImGuiMouseButton_Middle)) || (leftHeld && rightHeld && !io.KeyAlt)) &&
+            (mouse.x != 0.0f || mouse.y != 0.0f))
         {
             const float scale = (std::max)(pivotDistance, 0.5f) * 0.0018f;
             eye = XMVectorAdd(eye, XMVectorScale(right, -mouse.x * scale));
@@ -176,10 +281,39 @@ namespace EditorSceneNavigation
             return;
         }
 
-        if (io.KeyAlt && (mouse.x != 0.0f || mouse.y != 0.0f))
+        // Alt + 右：ドリー（UE）
+        if (io.KeyAlt && rightHeld && !leftHeld && (mouse.x != 0.0f || mouse.y != 0.0f))
+        {
+            const float step = (std::max)(pivotDistance, 0.5f) * 0.004f * (mouse.x - mouse.y);
+            eye = XMVectorAdd(eye, XMVectorScale(forward, step));
+            pivotDistance = (std::max)(pivotDistance - step, 0.2f);
+            focus.Active = false;
+            Store(transform, camera, eye, forward);
+            return;
+        }
+
+        // 左ドラッグのみ：地面と平行に前後移動 + 左右旋回（UE）
+        if (leftHeld && !rightHeld && !io.KeyAlt && !io.KeyCtrl && drag.Moved && (mouse.x != 0.0f || mouse.y != 0.0f))
+        {
+            transform.Rotation.y += mouse.x * 0.004f;
+            forward = ForwardOf(transform);
+            XMVECTOR flat = XMVectorSet(XMVectorGetX(forward), 0.0f, XMVectorGetZ(forward), 0.0f);
+            if (XMVectorGetX(XMVector3LengthSq(flat)) < 1.0e-6f)
+            {
+                flat = XMVectorSet(sinf(transform.Rotation.y), 0.0f, cosf(transform.Rotation.y), 0.0f);
+            }
+            flat = XMVector3Normalize(flat);
+            const float speed = (std::max)(pivotDistance, 1.0f) * 0.006f * ViewportInputGate::g_EditorCameraSpeedScale;
+            eye = XMVectorAdd(eye, XMVectorScale(flat, -mouse.y * speed));
+            focus.Active = false;
+            Store(transform, camera, eye, forward);
+            return;
+        }
+
+        if (io.KeyAlt && !io.KeyCtrl && (mouse.x != 0.0f || mouse.y != 0.0f))
         {
             // Alt + 左：オービット
-            if (ImGui::IsMouseDown(ImGuiMouseButton_Left))
+            if (leftHeld)
             {
                 const XMVECTOR pivot = XMVectorAdd(eye, XMVectorScale(forward, pivotDistance));
                 transform.Rotation.y += mouse.x * 0.005f;

@@ -6,6 +6,7 @@
 #include "proceduralstudiowindow.h"
 #include "sequencerbridge.h"
 #include "editorshell.h"
+#include "editorqol.h"
 
 void ImGuiManager::InitializeWorkspaces()
 {
@@ -69,6 +70,8 @@ void ImGuiManager::InitializeWorkspaces()
             {"physics_settings", "物理設定", "物理設定", &m_ShowPhysicsSettingsWindow, DrawPhysicsSettingsWindow});
         registry.RegisterWindow(
             {"history", "Undo History", "Undo History", &m_ShowHistoryWindow, EditorShell::DrawHistoryWindow});
+        registry.RegisterWindow({"changes", "Changes", "変更一覧", &EditorQol::s_ShowChangesWindow,
+                                 EditorQol::DrawChangesWindow});
         registry.RegisterWindow({"preferences", "Editor Preferences", "エディター設定", &m_ShowPreferencesWindow,
                                  EditorShell::DrawPreferencesWindow});
     }

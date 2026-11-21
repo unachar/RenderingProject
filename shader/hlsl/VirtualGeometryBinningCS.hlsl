@@ -12,6 +12,22 @@ cbuffer BinningParameters : register(b0)
     uint Capacity, ExactMaterialBins, MaterialCount, Padding;
 };
 
+// マテリアルごとの専用 PSO（MaterialGraphSpecialization）。表に載ったマテリアル（値 = k + 1）のビンは
+// コンパクトなコマンド列に入れず、固定位置（ExactMaterialBins + 1 + k）に 1 つずつ書く。
+// CPU はそれを専用 PSO で 1 コマンドずつ ExecuteIndirect する。表の大きさは ExactMaterialBins（0 = 対象外）
+ByteAddressBuffer SpecializedTable : register(t2);
+
+int SpecializedBin(uint bin)
+{
+#ifdef VG_SPECIALIZED_BINNING
+    if (bin < ExactMaterialBins)
+    {
+        return (int)SpecializedTable.Load(bin * 4u) - 1;
+    }
+#endif
+    return -1;
+}
+
 uint InputCount()
 {
     return min(InputCounters.Load(4), Capacity);
@@ -117,7 +133,7 @@ uint ExclusiveScan(uint value, uint thread)
     {
         uint count = Bins[bin2].y;
         uint clamped = min(running + count, Capacity) - min(running, Capacity);
-        activeLocal += clamped != 0 ? 1u : 0u;
+        activeLocal += clamped != 0 && SpecializedBin(bin2) < 0 ? 1u : 0u;
         running += count;
     }
     uint activeOffset = ExclusiveScan(activeLocal, thread);
@@ -131,7 +147,16 @@ uint ExclusiveScan(uint value, uint thread)
         uint offset = min(running, Capacity);
         uint count = min(running + raw, Capacity) - offset;
         Bins[bin3] = uint4(offset, count, 0, bin3 < ExactMaterialBins ? bin3 : 0xffffffffu);
-        if (count != 0)
+        int specialized = SpecializedBin(bin3);
+        if (specialized >= 0)
+        {
+            // 空のビンも書く（前のフレームのコマンドが残らないように）。X = 0 のディスパッチは何もしない
+            uint address = (ExactMaterialBins + 1u + (uint)specialized) * 20;
+            uint x = min(count, 65535u);
+            Commands.Store2(address, uint2(offset, count));
+            Commands.Store3(address + 8, count != 0 ? uint3(x, (count + x - 1) / x, 1) : uint3(0, 0, 0));
+        }
+        else if (count != 0)
         {
             uint address = active * 20;
             uint x = min(count, 65535u);

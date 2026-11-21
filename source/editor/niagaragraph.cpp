@@ -79,7 +79,7 @@ namespace NiagaraGraph
             if (node.OutputPin && node.SplitPins.empty())
             {
                 ImGui::SameLine();
-                ImGui::SetCursorScreenPos({start.x + width - ImGui::GetTextLineHeight() * 0.72f, start.y});
+                ImGui::SetCursorScreenPos({start.x + width - GraphVisuals::PinIconWidth(), start.y});
                 Nodes::BeginPin(Nodes::PinId(node.OutputPin), Nodes::PinKind::Output);
                 Nodes::PinPivotAlignment({1, 0.5f});
                 Nodes::PinPivotSize({0, 0});

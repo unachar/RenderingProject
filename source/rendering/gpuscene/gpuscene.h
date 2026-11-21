@@ -17,6 +17,11 @@ class GpuScene
     static ID3D12Resource* VisibilityBuffer();
     static const GpuSceneStatistics& Statistics();
     static const GPUInstanceData* GetInstance(GPUInstanceID id);
+    // アセットマテリアル（実行時ハンドル）の GPU マテリアル番号。無ければ UINT32_MAX
+    static uint32_t FindAssetMaterial(uint64_t runtimeHandle);
+    // GPU マテリアル番号ごとの使われ方（GPU 不透明描画のインスタンスのみ）：bit0 = 通常の形状（頂点 / メッシュレット）、
+    // bit1 = ネイティブ階層（Nanite）。マテリアルごとの専用 PSO を、使われる経路の分だけ作るために使う
+    static void MaterialPathUsage(std::vector<uint8_t>& usage);
     static uint64_t InstanceHistoryGeneration(GPUInstanceID id);
     static uint32_t ResolveEntity(GPUInstanceID id, uint64_t generation);
     static void DrawDebug();
@@ -26,4 +31,3 @@ class GpuScene
     // 距離の判定は GPU（GPUOcclusionCS）が行う。値が変わった場合のみ転送対象になる。
     static void SetEntityImpostor(uint32_t entity, bool ready, const DirectX::XMFLOAT3& localCenter, float distance);
 };
-

@@ -32,6 +32,7 @@
 #include "virtualgeometry/virtualgeometrytraversal.h"
 #include "occlusionculling.h"
 #include "lightingresources.h"
+#include "materialgraphshader.h"
 #include <unordered_set>
 #include <unordered_map>
 
@@ -233,6 +234,27 @@ namespace
         pipeline.DSVFormat = DXGI_FORMAT_D32_FLOAT;
         WriteGraphicsLog("Step: GPU driven opaque pipeline\n");
         Check(PersistentPsoCache::Graphics(device, pipeline, state.OpaquePSO));
+        {
+            // マテリアルごとの専用 PSO（MaterialGraphSpecialization）。コマンドはマテリアルの区画に振り分けてから
+            // 描くので、頂点シェーダーは元のまま。ピクセルシェーダーだけ専用版にした同じ設定の PSO をワーカーで作る
+            const auto description = pipeline;
+            ComPtr<ID3DBlob> genericPixel = ps;
+            ComPtr<ID3D12RootSignature> root = state.OpaqueRoot;
+            MaterialGraphSpecialization::SetPipelineFactory(
+                MaterialGraphSpecialization::Pipeline::GpuDriven,
+                [description, genericPixel, root](ID3DBlob* filter, ID3DBlob* pixel,
+                                                  ComPtr<ID3D12PipelineState>& output) -> HRESULT {
+                    auto desc = description;
+                    desc.pRootSignature = root.Get();
+                    if (filter)
+                    {
+                        desc.VS = {filter->GetBufferPointer(), filter->GetBufferSize()};
+                    }
+                    ID3DBlob* shader = pixel ? pixel : genericPixel.Get();
+                    desc.PS = {shader->GetBufferPointer(), shader->GetBufferSize()};
+                    return PersistentPsoCache::Graphics(GraphicsDevice::GetDevice(), desc, output);
+                });
+        }
         auto compile = [](const wchar_t* file, const char* target, ComPtr<ID3DBlob>& code) {
             ComPtr<ID3DBlob> errors;
             const HRESULT hr =
@@ -1036,6 +1058,12 @@ void GPUDrivenRenderer::Draw(ID3D12GraphicsCommandList* commands)
     input.Name = "Opaque Visibility Debug";
     input.Resource = GPUVisibility::ResultBuffer();
     const auto selected = graph.ImportResource(input);
+    // マテリアルごとの専用 PSO：コマンドをマテリアルの区画に振り分け、区画ごとに自分の PSO で 1 回だけ描く
+    MaterialGraphSpecialization::DrawPlan plan;
+    if (!RendererSettings::GetComputeGBufferEnabled())
+    {
+        plan = MaterialGraphSpecialization::BuildDrawPlan(MaterialGraphSpecialization::Pipeline::GpuDriven, 3u);
+    }
     graph.AddPass(
         "Opaque GPU Driven",
         [=](RenderGraph::PassBuilder& builder) {
@@ -1046,17 +1074,42 @@ void GPUDrivenRenderer::Draw(ID3D12GraphicsCommandList* commands)
                 .Read(selected, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)
                 .Read(vertices, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER)
                 .Read(indices, D3D12_RESOURCE_STATE_INDEX_BUFFER)
-                .Read(arguments, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT)
-                .Read(count, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+                .Read(arguments, plan.Active() ? D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+                                               : D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT)
+                .Read(count, plan.Active() ? D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+                                           : D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
         },
-        [](ID3D12GraphicsCommandList* list) {
+        [plan](ID3D12GraphicsCommandList* list) {
             auto& data = Data();
             RenderProfiler::ScopedEvent profile("Opaque ExecuteIndirect", list);
+            // 振り分け（コンピュート）。失敗したら従来どおり 1 本の列を元の PSO で描く……が、
+            // その場合は列が INDIRECT_ARGUMENT でないので、状態を戻してから描く
+            MaterialGraphSpecialization::PartitionOutput partition;
+            const uint32_t capacity = Frame().Commands.Capacity();
+            bool specialized = false;
+            if (plan.Active() && !RendererSettings::GetComputeGBufferEnabled())
+            {
+                RenderProfiler::ScopedEvent partitionProfile("Material Partition", list);
+                specialized = MaterialGraphSpecialization::PartitionCommands(
+                    list, plan, Frame().Commands.Resource(), Frame().Count.Resource(), 0, capacity, partition);
+            }
+            if (plan.Active() && !specialized)
+            {
+                const D3D12_RESOURCE_BARRIER barriers[] = {
+                    CD3DX12_RESOURCE_BARRIER::Transition(Frame().Commands.Resource(),
+                                                         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                                         D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT),
+                    CD3DX12_RESOURCE_BARRIER::Transition(Frame().Count.Resource(),
+                                                         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                                         D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT)};
+                list->ResourceBarrier(2, barriers);
+            }
             ID3D12DescriptorHeap* heap = FrameConstants::GetCbvHeap();
             list->SetDescriptorHeaps(1, &heap);
             list->SetGraphicsRootSignature(data.OpaqueRoot.Get());
             NoiseCacheBindings::BindGraphics(list, NoiseCacheBindings::GpuDrivenRoot);
             list->SetPipelineState(RendererSettings::GetComputeGBufferEnabled() ? data.VisibilityPSO.Get()
+                                   : specialized                                ? plan.Generic
                                                                                 : data.OpaquePSO.Get());
             ConstantBuffer3D constants{};
             XMMATRIX view, projection;
@@ -1091,9 +1144,34 @@ void GPUDrivenRenderer::Draw(ID3D12GraphicsCommandList* commands)
             list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             list->IASetVertexBuffers(0, 1, &vb);
             list->IASetIndexBuffer(&ib);
-            list->ExecuteIndirect(data.Signature.Get(), Frame().Commands.Capacity(), Frame().Commands.Resource(), 0,
-                                  Frame().Count.Resource(), 0);
-            ++data.Calls;
+            if (!specialized)
+            {
+                list->ExecuteIndirect(data.Signature.Get(), capacity, Frame().Commands.Resource(), 0,
+                                      Frame().Count.Resource(), 0);
+                ++data.Calls;
+                if (plan.Active())
+                {
+                    // 描画パスの終わりの状態（宣言は NON_PIXEL_SHADER_RESOURCE）に戻す
+                    const D3D12_RESOURCE_BARRIER barriers[] = {
+                        CD3DX12_RESOURCE_BARRIER::Transition(Frame().Commands.Resource(),
+                                                             D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                                                             D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                        CD3DX12_RESOURCE_BARRIER::Transition(Frame().Count.Resource(),
+                                                             D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                                                             D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)};
+                    list->ResourceBarrier(2, barriers);
+                }
+                return;
+            }
+            // 区画 0（汎用）→ 区画 1..（専用）。それぞれ自分の区画だけを描く
+            for (uint32_t segment = 0; segment < plan.Segments(); ++segment)
+            {
+                list->SetPipelineState(segment == 0 ? plan.Generic : plan.Passes[segment - 1]);
+                list->ExecuteIndirect(data.Signature.Get(), capacity, partition.Items,
+                                      uint64_t(segment) * capacity * sizeof(GPUIndirectDrawCommand), partition.Counters,
+                                      MaterialGraphSpecialization::PartitionCounts + segment * 4);
+                ++data.Calls;
+            }
         });
     if (!graph.Compile() || !graph.Execute(commands))
     {
@@ -1503,4 +1581,3 @@ bool GPUDrivenRenderer::ResolveVisibility(ID3D12GraphicsCommandList* commands, D
     transition(data.Indices, is);
     return true;
 }
-

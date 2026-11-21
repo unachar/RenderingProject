@@ -390,8 +390,27 @@ float4 MGVM_HexSample(uint heap, float2 uv, SamplerState s, uint seed, float ran
     return result;
 }
 
-// ---------------------------------------------------------------------------- 本体
-MaterialGraphVmOutput EvaluateMaterialGraphVm(uint programSlot, MaterialGraphVmInput input, SamplerState materialSampler)
+// ---------------------------------------------------------------------------- 共通の準備
+// インタープリターと専用シェーダー（マテリアルごとに生成）で同じ値を使う
+#ifdef MG_VM_TIME_OVERRIDE
+#define MGVM_TIME(headerTime) (MG_VM_TIME_OVERRIDE)
+#else
+#define MGVM_TIME(headerTime) (headerTime)
+#endif
+// ソリッド（3 方向投影）の向き：座標と同じ空間の法線を使う（オブジェクト空間なら回しても模様が付いてくる）。n_local ∝ n_world · Mᵀ
+#define MGVM_DECLARE_CONTEXT(WORLD_SOLID)                                                                     \
+    float3 normal = SafeNormalizeCommon(input.Normal, float3(0, 1, 0));                                       \
+    float3 viewDirection = SurfaceViewDirectionCommon(input.WorldPos, input.CameraPos);                       \
+    float3 localPos = MaterialGraphObjectPosition(input.WorldPos, input.ObjectToWorld);                       \
+    float3 objectScale = float3(length(input.ObjectToWorld[0].xyz), length(input.ObjectToWorld[1].xyz),       \
+                                length(input.ObjectToWorld[2].xyz));                                          \
+    bool worldSolid = (WORLD_SOLID);                                                                          \
+    float3 solidNormal =                                                                                      \
+        worldSolid ? normal : SafeNormalizeCommon(mul((float3x3)input.ObjectToWorld, normal), normal);
+
+// ---------------------------------------------------------------------------- 本体（インタープリター）
+#if !defined(MG_SPECIALIZED_PROGRAM_FILE) || defined(MG_VM_PROGRAM_TEXTURE)
+MaterialGraphVmOutput EvaluateMaterialGraphVmInterpreter(uint programSlot, MaterialGraphVmInput input, SamplerState materialSampler)
 {
     MaterialGraphVmOutput output = (MaterialGraphVmOutput)0;
     output.Active = false;
@@ -413,21 +432,8 @@ MaterialGraphVmOutput EvaluateMaterialGraphVm(uint programSlot, MaterialGraphVmI
     output.Out2 = (int4)program.Load(int3(3, MG_VM_ROW, 0));
     uint pc = (uint)max(header.y, 0.0f);
     uint end = min((uint)max(header.z, 0.0f), MG_VM_MAX_TEXELS);
-#ifdef MG_VM_TIME_OVERRIDE
-    float time = MG_VM_TIME_OVERRIDE;
-#else
-    float time = header.x;
-#endif
-    bool worldSolid = (((uint)header.w) & 2u) != 0u;
-
-    float3 normal = SafeNormalizeCommon(input.Normal, float3(0, 1, 0));
-    float3 viewDirection = SurfaceViewDirectionCommon(input.WorldPos, input.CameraPos);
-    float3 localPos = MaterialGraphObjectPosition(input.WorldPos, input.ObjectToWorld);
-    float3 objectScale = float3(length(input.ObjectToWorld[0].xyz), length(input.ObjectToWorld[1].xyz),
-                                length(input.ObjectToWorld[2].xyz));
-    // ソリッド（3 方向投影）の向き：座標と同じ空間の法線を使う（オブジェクト空間なら回しても模様が付いてくる）
-    float3 solidNormal = worldSolid ? normal
-                                    : SafeNormalizeCommon(mul((float3x3)input.ObjectToWorld, normal), normal); // n_local ∝ n_world · Mᵀ
+    float time = MGVM_TIME(header.x);
+    MGVM_DECLARE_CONTEXT((((uint)header.w) & 2u) != 0u)
 
     float4 R[MG_VM_REGS];
 #ifdef MG_VM_FULL_REGISTER_INIT
@@ -472,526 +478,23 @@ MaterialGraphVmOutput EvaluateMaterialGraphVm(uint programSlot, MaterialGraphVmI
         float4 result = 0;
         switch (op)
         {
-            case MG_OP_CONST:
-                result = imm;
-                break;
-            case MG_OP_INPUT:
-            {
-                uint which = (uint)imm.x;
-                if (which == 0u) result = float4(input.UV, 0, 0);
-                else if (which == 1u) result = float4(input.WorldPos, 0);
-                else if (which == 2u) result = float4(localPos, 0);
-                else if (which == 3u) result = float4(worldSolid ? input.WorldPos : localPos, 0);
-                else if (which == 4u) result = float4(normal, 0);
-                else if (which == 5u) result = float4(viewDirection, 0);
-                else if (which == 6u) result = time.xxxx;
-                else if (which == 7u) result = float4(reflect(-viewDirection, normal), 0);
-                else if (which == 8u) result = input.VertexColor;
-#ifdef MG_VM_CAMERA_DISTANCE
-                else if (which == 9u) result = MG_VM_CAMERA_DISTANCE(input).xxxx;
-#else
-                else if (which == 9u) result = length(input.WorldPos - input.CameraPos).xxxx;
-#endif
-                else if (which == 10u) result = float4(input.ObjectToWorld[3].xyz, 0);
-                else if (which == 11u) result = float4(objectScale, 0);
-                else if (which == 12u) result = float4(SafeNormalizeCommon(input.ObjectToWorld[1].xyz, float3(0, 1, 0)), 0);
-                else if (which == 13u) result = length(input.BoundsExtents * objectScale).xxxx;
-                else if (which == 14u) result = float4(input.BoundsCenter, 0);
-                else if (which == 15u) result = float4(input.BoundsExtents * 2, 0);
-                else if (which == 16u) result = float4(input.BoundsCenter - input.BoundsExtents, 0);
-                else if (which == 17u) result = float4(input.BoundsCenter + input.BoundsExtents, 0);
-                else if (which == 18u)
-                    result = float4((localPos - (input.BoundsCenter - input.BoundsExtents)) / (input.BoundsExtents * 2), 0);
-                else if (which == 19u) result = input.InstanceRandom.xxxx;
-                else if (which == 20u) result = float4(input.CameraPos, 0);
-#ifdef MG_VM_PIXEL_DEPTH
-                else if (which == 21u) result = MG_VM_PIXEL_DEPTH(input).xxxx;
-#else
-                else if (which == 21u) result = mul(float4(input.WorldPos, 1), View).z.xxxx;
-#endif
-                else if (which == 23u) result = input.FaceSign.xxxx;
-                else if (which == 24u) result = input.DepthSeparation.xxxx;
-                else
-                {
-                    float4 clip = mul(mul(float4(input.WorldPos, 1), View), Projection);
-                    float2 ndc = clip.xy / (abs(clip.w) > 1e-6f ? clip.w : 1e-6f);
-                    result = float4(ndc * float2(0.5f, -0.5f) + 0.5f, 0, 0);
-                }
-                break;
-            }
-            case MG_OP_ANTIALIASED_MASK:
-#ifdef MG_VM_STANDALONE
-                result = step(b.x, a.x).xxxx;
-#else
-                result = saturate(0.5f + (a.x - b.x) / max(fwidth(a.x), 1e-5f)).xxxx;
-#endif
-                break;
-            case MG_OP_UNARY:
-            {
-                uint kind = (uint)imm.x; // MaterialNodeKind::Abs からの番号
-                if (kind == 0u) result = abs(a);
-                else if (kind == 1u) result = ceil(a);
-                else if (kind == 2u) result = floor(a);
-                else if (kind == 3u) result = frac(a);
-                else if (kind == 4u) result = round(a);
-                else if (kind == 5u) result = trunc(a);
-                else if (kind == 6u) result = sign(a);
-                else if (kind == 7u) result = 1 - a;
-                else if (kind == 8u) result = saturate(a);
-                else if (kind == 9u) result = sqrt(a);
-                else if (kind == 10u) result = sin(a);
-                else if (kind == 11u) result = cos(a);
-                else if (kind == 12u) result = tan(a);
-                else if (kind == 13u) result = asin(a);
-                else if (kind == 14u) result = acos(a);
-                else if (kind == 15u) result = atan(a);
-                else if (kind == 16u) result = exp(a);
-                else result = log2(a);
-                break;
-            }
-            case MG_OP_BINARY:
-            {
-                uint kind = (uint)imm.x; // MaterialNodeKind::Power からの番号
-                if (kind == 0u) result = pow(a, b);
-                else if (kind == 1u) result = min(a, b);
-                else if (kind == 2u) result = max(a, b);
-                else if (kind == 3u) result = fmod(a, b);
-                else if (kind == 4u) result = step(a, b);
-                else result = atan2(a, b);
-                break;
-            }
-            case MG_OP_ARITH:
-            {
-                uint kind = (uint)imm.x;
-                if (kind == 0u) result = a + b;
-                else if (kind == 1u) result = a - b;
-                else if (kind == 2u) result = a * b;
-                else if (kind == 3u) result = a / b;
-                else if (kind == 4u) result = lerp(a, b, c);
-                else if (kind == 5u) result = clamp(a, b, c);
-                else if (kind == 6u) result = smoothstep(a, b, c);
-                else if (kind == 7u) result = (a + b) * c;
-                else
-                {
-                    // TextureNoise::Smooth と同じ（スタジオのソリッドテクスチャ）
-                    float4 t = saturate((c - a) / max(b - a, 1e-6f));
-                    result = t * t * (3 - 2 * t);
-                }
-                break;
-            }
-            case MG_OP_COMPONENT:
-            {
-                uint component = min((uint)imm.x, 3u);
-                result = a[component].xxxx;
-                break;
-            }
-            case MG_OP_PROMOTE4:
-                result = float4(a.xyz, 1);
-                break;
-            case MG_OP_ZEROFILL:
-            {
-                uint count = (uint)imm.x;
-                result = float4(a.x, count > 1u ? a.y : 0, count > 2u ? a.z : 0, count > 3u ? a.w : 0);
-                break;
-            }
-            case MG_OP_SWIZZLE:
-            {
-                uint4 s = (uint4)imm;
-                float4 source = a;
-                result = float4(s.x < 4u ? source[s.x] : 0, s.y < 4u ? source[s.y] : 0, s.z < 4u ? source[s.z] : 0,
-                                s.w < 4u ? source[s.w] : 0);
-                break;
-            }
-            case MG_OP_APPEND:
-            {
-                uint na = (uint)imm.x;
-                float values[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
-                [unroll] for (uint k = 0; k < 4u; ++k)
-                {
-                    uint source = k < na ? k : 4u + (k - na);
-                    result[k] = k < na + (uint)imm.y ? values[min(source, 7u)] : 0.0f;
-                }
-                break;
-            }
-            case MG_OP_DOT3:
-                result = dot(a.xyz, b.xyz).xxxx;
-                break;
-            case MG_OP_CROSS:
-                result = float4(cross(a.xyz, b.xyz), 0);
-                break;
-            case MG_OP_LENGTH:
-            {
-                uint count = (uint)imm.x;
-                float4 v = float4(a.x, count > 1u ? a.y : 0, count > 2u ? a.z : 0, count > 3u ? a.w : 0);
-                result = length(v).xxxx;
-                break;
-            }
-            case MG_OP_DISTANCE3:
-                result = distance(a.xyz, b.xyz).xxxx;
-                break;
-            case MG_OP_NORMALIZE3:
-                result = float4(normalize(a.xyz), 0);
-                break;
-            case MG_OP_TEXCOORD:
-                result = float4(input.UV * imm.xy, 0, 0);
-                break;
-            case MG_OP_ROTATE2:
-            {
-                float s = sin(c.x);
-                float co = cos(c.x);
-                float2 delta = a.xy - b.xy;
-                result = float4(b.xy + float2(delta.x * co - delta.y * s, delta.x * s + delta.y * co), 0, 0);
-                break;
-            }
-            case MG_OP_DESATURATE:
-                result = float4(lerp(a.xyz, dot(a.xyz, float3(0.3f, 0.59f, 0.11f)).xxx, b.x), 0);
-                break;
-            case MG_OP_IF:
-            {
-                uint4 i1 = (uint4)clamp(program.Load(int3((int)(pc + 2u), MG_VM_ROW, 0)), 0.0f, MG_VM_REGS - 1.0f);
-                float4 lessValue = R[i1.x];
-                result = a.x > b.x ? c : (a.x == b.x ? d : lessValue);
-                break;
-            }
-            case MG_OP_SPHEREMASK:
-            {
-                float dd = distance(a.xyz, b.xyz) / max(c.x, 1e-5f);
-                result = saturate((1.0f - dd) / max(1.0f - d.x, 1e-5f)).xxxx;
-                break;
-            }
-            case MG_OP_CHEAPCONTRAST:
-                result = saturate(lerp(-b.x, 1 + b.x, a.x)).xxxx;
-                break;
-            case MG_OP_VALUENOISE:
-                result = MGVM_ValueNoise(a.xyz * b.x).xxxx;
-                break;
-            case MG_OP_REMAP:
-            {
-                uint4 i1 = (uint4)clamp(program.Load(int3((int)(pc + 2u), MG_VM_ROW, 0)), 0.0f, MG_VM_REGS - 1.0f);
-                float4 outHigh = R[i1.x];
-                result = d.x + (outHigh.x - d.x) * ((a - b.x) / (c.x - b.x));
-                break;
-            }
-            case MG_OP_POSTERIZE:
-                result = floor(a * max(b.x, 1)) / max(b.x, 1);
-                break;
-            case MG_OP_HUESHIFT:
-                result = float4(MGVM_HueShift(a.xyz, b.x), 0);
-                break;
-            case MG_OP_BLEND:
-                result = float4(a.xyz + (MGVM_Blend((int)imm.x, a.xyz, b.xyz) - a.xyz) * c.x, 0);
-                break;
-            case MG_OP_RADIALGRADIENT:
-                result = pow(saturate(1 - distance(a.xy, b.xy) / max(c.x, 1e-5f)), max(d.x, 0)).xxxx;
-                break;
-            case MG_OP_NOISE:
-            {
-                // プロシージャルスタジオと同じ TextureNoise::Noise（呼び出しはここ 1 か所だけ）
-                uint4 i1 = (uint4)clamp(program.Load(int3((int)(pc + 2u), MG_VM_ROW, 0)), 0.0f, MG_VM_REGS - 1.0f);
-                uint4 i2 = (uint4)clamp(program.Load(int3((int)(pc + 3u), MG_VM_ROW, 0)), 0.0f, MG_VM_REGS - 1.0f);
-                float4 imm1 = program.Load(int3((int)(pc + 2u + argTexels), MG_VM_ROW, 0));
-                TextureNoise::NoiseSettings settings;
-                settings.Frequency = max(b.x, 0.001f);
-                settings.Octaves = clamp((int)c.x, 1, 12);
-                settings.Lacunarity = d.x;
-                settings.Gain = R[i1.x].x;
-                settings.WarpStrength = R[i1.y].x;
-                settings.RidgeOffset = R[i1.z].x;
-                settings.Direction = R[i1.w].x;
-                settings.Anisotropy = clamp(R[i2.x].x, 1.0f, 8.0f);
-                settings.KernelFrequency = R[i2.y].x;
-                settings.Phase = R[i2.z].x;
-                settings.Tileable = imm1.x > 0.5f ? 1u : 0u;
-                float3 p = clamp(a.xyz, -10000.0f, 10000.0f);
-                result = TextureNoise::Noise(p, (uint)imm.x, (uint)imm.y, MGVM_Seed(imm.z, imm.w), settings).xxxx;
-                break;
-            }
-            case MG_OP_WORLEY:
-                result = float4(TextureNoise::Worley(a.xyz, MGVM_Seed(imm.x, imm.y), 0), 0, 0);
-                break;
-            case MG_OP_NOISECOMBINE:
-                result = MGVM_NoiseCombine((int)imm.x, a.x, b.x, c.x, imm.y > 0.5f).xxxx;
-                break;
-            case MG_OP_VORONOI:
-                result = MGVM_Voronoi(a.xy, b.x, imm.x > 0.5f).xxxx;
-                break;
-            case MG_OP_TERRAIN_EROSION:
-                result = MGTerrainErosion(a.x, a.y, b.x, c.x, d.x).xxxx;
-                break;
-            case MG_OP_TERRAIN_CLIFF:
-                result = MGTerrainCliff(a.x, b.x, c.x, d.x).xxxx;
-                break;
-            case MG_OP_TERRAIN_TEMPERATURE:
-                result = MGTerrainTemperature(a.x, a.y, b.x, c.x, d.x).xxxx;
-                break;
-            case MG_OP_TERRAIN_MOISTURE:
-                result = MGTerrainMoisture(a.x, a.y, b.x, c.x).xxxx;
-                break;
-            case MG_OP_TERRAIN_BIOME:
-                result = MGTerrainBiomeVector(a.x, b.x, c.x, d.x);
-                break;
-            case MG_OP_TERRAIN_BIOME_COLOR:
-            {
-                uint mountain = (uint)clamp(program.Load(int3((int)(pc + 2u), MG_VM_ROW, 0)).x, 0.0f, MG_VM_REGS - 1.0f);
-                result = float4(a.x * b.xyz + a.y * c.xyz + a.z * d.xyz + a.w * R[mountain].xyz, 0);
-                break;
-            }
-            case MG_OP_PROCEDURAL_UV_WARP:
-                result = float4(MGProceduralUVWarpVector(a.xy, b.x, c.x, d.x), 0, 0);
-                break;
-            case MG_OP_PROCEDURAL_CELL_EDGES:
-                result = MGProceduralCellEdgesVector(a.xy, b.x, c.x, d.x).xxxx;
-                break;
-            case MG_OP_PROCEDURAL_ROCK_STRATA:
-                result = MGProceduralRockStrataVector(a.xyz, b.x, c.x, d.x).xxxx;
-                break;
-            case MG_OP_BLENDANGLE:
-            {
-                float3 t = a.xyz + float3(0, 0, 1);
-                float3 u = b.xyz * float3(-1, -1, 1);
-                result = float4(normalize(t * dot(t, u) / max(t.z, 1e-5f) - u), 0);
-                break;
-            }
-            case MG_OP_FLATTEN:
-                result = float4(normalize(a.xyz + (float3(0, 0, 1) - a.xyz) * b.x), 0);
-                break;
-            case MG_OP_ROTATEAXIS:
-            {
-                float3 axis = normalize(a.xyz);
-                float3 closest = c.xyz + axis * dot(axis, d.xyz - c.xyz);
-                float3 u = d.xyz - closest;
-                float3 v = cross(axis, u);
-                float angle = b.x * 6.28318531f;
-                result = float4(closest + u * cos(angle) + v * sin(angle) - d.xyz, 0);
-                break;
-            }
-            case MG_OP_BLACKBODY:
-                result = float4(MGVM_BlackBody(a.x), 0);
-                break;
-            case MG_OP_PARALLAX_UV:
-            {
-                result = a;
-                if (b.z <= 0 || c.x <= 0) break;
-                int steps = (int)clamp(d.x, 8, 64);
-                // 正面から見るほど（b.z = 接空間の視線の z 成分が 1 に近いほど）少ないステップで足りる。斜めでは指定のステップ数のまま
-                steps = max(8, (int)lerp((float)steps, (float)steps * 0.25f, saturate(b.z)));
-                float2 delta = b.xy * clamp(c.x, 0, 0.2) / max(b.z, 0.1) / steps;
-                float previous = 0;
-                for (int i = 0; i <= steps; ++i)
-                {
-                    float2 uv = a.xy - delta * i;
-                    float difference = (float)i / steps - (1 - saturate(MGVM_Sample((uint)imm.x, uv, materialSampler).r));
-                    if (difference >= 0)
-                    {
-                        result.xy = uv + delta * saturate(difference / max(difference - previous, 1e-5));
-                        break;
-                    }
-                    previous = difference;
-                }
-                break;
-            }
-            case MG_OP_TEXSAMPLE:
-            {
-                result = MGVM_Sample((uint)imm.x, a.xy, materialSampler);
-                if ((uint)imm.y == 1u)
-                {
-                    result = MGVM_UnpackNormal(result);
-                }
-                break;
-            }
-            case MG_OP_FLOW_MAP:
-            {
-                uint2 extra = (uint2)clamp(program.Load(int3((int)(pc + 2u), MG_VM_ROW, 0)).xy, 0.0f,
-                                          MG_VM_REGS - 1.0f);
-                float phaseA = frac(c.x * d.x + R[extra.y].x);
-                float phaseB = frac(phaseA + 0.5f);
-                float2 displacement = (b.xy * 2 - 1) * R[extra.x].x;
-                float2 uvA = a.xy - displacement * (phaseA - 0.5f);
-                float2 uvB = a.xy - displacement * (phaseB - 0.5f);
-                float weightA = smoothstep(0, 1, 1 - abs(2 * phaseA - 1));
-#if defined(SHADER_VISIBILITY_RESOLVE) || defined(MG_VM_STANDALONE)
-                float4 sampleA = MGVM_Sample((uint)imm.x, uvA, materialSampler);
-                float4 sampleB = MGVM_Sample((uint)imm.x, uvB, materialSampler);
-#else
-                // Use the base UV gradients so phase resets do not disturb mip selection.
-                Texture2D<float4> source = LoadMaterialTexture((uint)imm.x);
-                float2 dx = ddx(a.xy), dy = ddy(a.xy);
-                float4 sampleA = source.SampleGrad(materialSampler, uvA, dx, dy);
-                float4 sampleB = source.SampleGrad(materialSampler, uvB, dx, dy);
-#endif
-                if ((uint)imm.y == 1u)
-                {
-                    float3 n = lerp(MGVM_UnpackNormal(sampleB).xyz, MGVM_UnpackNormal(sampleA).xyz, weightA);
-                    result = float4(SafeNormalizeCommon(n, float3(0, 0, 1)), 1);
-                }
-                else
-                {
-                    result = lerp(sampleB, sampleA, weightA);
-                }
-                break;
-            }
-            case MG_OP_CONVERTHEIGHT:
-                result = MGVM_ConvertTap((uint)imm.x, a.xy, materialSampler, (int)imm.y, imm.z > 0.5f, b.x, c.x).xxxx;
-                break;
-            case MG_OP_CONVERTNORMAL:
-            {
-                uint4 i1 = (uint4)clamp(program.Load(int3((int)(pc + 2u), MG_VM_ROW, 0)), 0.0f, MG_VM_REGS - 1.0f);
-                uint heap = (uint)imm.x;
-                int channel = (int)imm.y;
-                bool invert = imm.z > 0.5f;
-                float contrast = b.x;
-                float bias = c.x;
-                float strength = d.x;
-                float radius = max(R[i1.x].x, 1e-5f);
-                float2 uv = a.xy;
-                float l = MGVM_ConvertTap(heap, uv + float2(-radius, 0), materialSampler, channel, invert, contrast, bias);
-                float rr = MGVM_ConvertTap(heap, uv + float2(radius, 0), materialSampler, channel, invert, contrast, bias);
-                float up = MGVM_ConvertTap(heap, uv + float2(0, -radius), materialSampler, channel, invert, contrast, bias);
-                float down = MGVM_ConvertTap(heap, uv + float2(0, radius), materialSampler, channel, invert, contrast, bias);
-                float dx = rr - l;
-                float dy = down - up;
-                if (imm.w > 0.5f)
-                {
-                    float lu = MGVM_ConvertTap(heap, uv + float2(-radius, -radius), materialSampler, channel, invert, contrast, bias);
-                    float ru = MGVM_ConvertTap(heap, uv + float2(radius, -radius), materialSampler, channel, invert, contrast, bias);
-                    float ld = MGVM_ConvertTap(heap, uv + float2(-radius, radius), materialSampler, channel, invert, contrast, bias);
-                    float rd = MGVM_ConvertTap(heap, uv + float2(radius, radius), materialSampler, channel, invert, contrast, bias);
-                    dx = ((ru - lu) + dx * 2 + (rd - ld)) * 0.25f;
-                    dy = ((ld - lu) + dy * 2 + (rd - ru)) * 0.25f;
-                }
-                result = float4(normalize(float3(-dx * strength, -dy * strength, 1)), 0);
-                break;
-            }
-            case MG_OP_SOLIDVOLUME:
-            {
-                // ProcStudio::VolumeFromImage と同じ重ね方（imm：テクスチャ, シード下位, シード上位, グレー）
-                Texture2D source = LoadMaterialTexture((uint)imm.x);
-                uint seed = MGVM_Seed(imm.y, imm.z);
-                // 遠くでは細かいオクターブは寄与が小さく（振幅は 0.5^オクターブ）画素より細かくなるので、距離に応じて上限を下げる
-                float cameraDistance = length(input.WorldPos - input.CameraPos);
-                int octaveCap = cameraDistance > 60.0f ? 3 : (cameraDistance > 20.0f ? 4 : 6);
-                int octaves = clamp((int)b.x, 1, octaveCap);
-                float3 p = a.xyz;
-                float4 sum = 0;
-                float norm = 0;
-                float amplitude = 1;
-                [loop] for (int o = 0; o < octaves; ++o)
-                {
-                    float scale = (float)(1u << (uint)o);
-                    uint h = TextureNoise::Hash(seed + (uint)o * 977u);
-                    float angle = p.y * 6.28318531f;
-                    float swing = round(c.x * 2) * 0.5f / scale;
-                    float ox = swing * cos(angle) + TextureNoise::Unit(h);
-                    float oz = swing * sin(angle) + TextureNoise::Unit(TextureNoise::Hash(h));
-                    float4 first = source.SampleLevel(materialSampler, float2(p.x * scale + ox, p.z * scale + oz), 0);
-                    float4 second = source.SampleLevel(materialSampler, float2(p.z * scale - oz + 0.37f, p.y * scale + ox), 0);
-                    sum += (first * 0.7f + second * 0.3f) * amplitude;
-                    norm += amplitude;
-                    amplitude *= 0.5f;
-                }
-                result = sum / max(norm, 1e-5f);
-                if (imm.w > 0.5f)
-                {
-                    float gray = (result.r + result.g + result.b) / 3;
-                    result = float4(gray, gray, gray, result.a);
-                }
-                break;
-            }
-            case MG_OP_SOLIDSTOCHASTIC:
-            {
-                // imm：テクスチャ, シード下位, シード上位, グレー
-                uint heap = (uint)imm.x;
-                uint seed = MGVM_Seed(imm.y, imm.z);
-                float3 w = pow(abs(solidNormal) + 1e-5f, max(b.x, 0.01f));
-                w /= dot(w, 1);
-                float randomness = saturate(c.x);
-                float3 p = a.xyz;
-                result = MGVM_HexSample(heap, p.yz, materialSampler, TextureNoise::Hash(seed), randomness) * w.x +
-                         MGVM_HexSample(heap, p.xz, materialSampler, TextureNoise::Hash(seed + 0x9E3779B9u), randomness) * w.y +
-                         MGVM_HexSample(heap, p.xy, materialSampler, TextureNoise::Hash(seed + 0x3C6EF372u), randomness) * w.z;
-                if (imm.w > 0.5f)
-                {
-                    float gray = (result.r + result.g + result.b) / 3;
-                    result = float4(gray, gray, gray, result.a);
-                }
-                break;
-            }
-            case MG_OP_TRIPLANAR:
-            {
-                // imm：テクスチャ, グレー, サンプラー（1 = 法線）
-                float3 w = pow(abs(solidNormal) + 1e-5f, max(b.x, 0.01f));
-                w /= dot(w, 1);
-                float3 p = a.xyz;
-                result = MGVM_Sample((uint)imm.x, p.yz, materialSampler) * w.x +
-                         MGVM_Sample((uint)imm.x, p.xz, materialSampler) * w.y +
-                         MGVM_Sample((uint)imm.x, p.xy, materialSampler) * w.z;
-                if (imm.y > 0.5f)
-                {
-                    float gray = (result.r + result.g + result.b) / 3;
-                    result = float4(gray, gray, gray, result.a);
-                }
-                if ((uint)imm.z == 1u)
-                {
-                    result = MGVM_UnpackNormal(result);
-                }
-                break;
-            }
-            case MG_OP_THREERAMP:
-                result = float4(a.x < 0.5f ? lerp(b.xyz, c.xyz, a.x * 2) : lerp(c.xyz, d.xyz, (a.x - 0.5f) * 2), 0);
-                break;
-            case MG_OP_FRESNEL:
-                result = pow(1 - saturate(dot(normal, viewDirection)), a.x).xxxx;
-                break;
-            case MG_OP_COLORADJUST:
-            {
-                float3 color = (a.xyz * b.x - 0.5f) * c.x + 0.5f;
-                float luminance = dot(color, float3(0.2126f, 0.7152f, 0.0722f));
-                result = float4(lerp(luminance.xxx, color, d.x), 0);
-                break;
-            }
-            case MG_OP_SLOPEMASK:
-            {
-                float softness = max(c.x, 1e-4f);
-                float t = saturate((dot(normal, normalize(a.xyz)) - (b.x - softness)) / (2 * softness));
-                result = (t * t * (3 - 2 * t)).xxxx;
-                break;
-            }
-            case MG_OP_TRANSFORM:
-            {
-                uint mode = (uint)imm.x;
-                float3x3 axes = (float3x3)input.ObjectToWorld;
-                if (mode == 0u) result = float4(mul(a.xyz, axes), 0);
-                else if (mode == 1u)
-                    result = float4(MaterialGraphObjectPosition(a.xyz + input.ObjectToWorld[3].xyz, input.ObjectToWorld), 0);
-                else if (mode == 2u) result = float4(mul(float4(a.xyz, 1), input.ObjectToWorld).xyz, 0);
-                else if (mode == 3u) result = float4(MaterialGraphObjectPosition(a.xyz, input.ObjectToWorld), 0);
-                else if (mode == 4u) result = float4(mul(a.xyz, (float3x3)View), 0);
-                else result = float4(mul((float3x3)View, a.xyz), 0);
-                break;
-            }
-            case MG_OP_DITHER:
-            {
-                uint2 p = (uint2)max(input.PixelPos, 0.0f) & 3u;
-                const uint table[16] = {0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5};
-                float threshold = (table[(p.y << 2u) | p.x] + 0.5f) / 16.0f;
-                result = (a.x > threshold ? 1.0f : 0.0f).xxxx;
-                break;
-            }
-            case MG_OP_EXPAND4:
-            {
-                uint count = (uint)imm.x;
-                result = count <= 1u ? float4(a.xxx, 1) : float4(a.x, a.y, count > 2u ? a.z : 0.0f, count > 3u ? a.w : 1.0f);
-                break;
-            }
-            case MG_OP_HEIGHTLERPALPHA:
-            {
-                float x = saturate(a.x + b.x * 2 - 1);
-                result = saturate(lerp(-c.x, 1 + c.x, x)).xxxx;
-                break;
-            }
-            default:
-                result = a;
-                break;
+#define MGVM_INTERPRETER 1
+#define MGVM_OP 0
+#define MGVM_CASE(x) case x: {
+#define MGVM_END_CASE } break;
+#define MGVM_DEFAULT default: {
+#define MGVM_ARGS1 ((uint4)clamp(program.Load(int3((int)(pc + 2u), MG_VM_ROW, 0)), 0.0f, MG_VM_REGS - 1.0f))
+#define MGVM_ARGS2 ((uint4)clamp(program.Load(int3((int)(pc + 3u), MG_VM_ROW, 0)), 0.0f, MG_VM_REGS - 1.0f))
+#define MGVM_IMM1 (program.Load(int3((int)(pc + 2u + argTexels), MG_VM_ROW, 0)))
+#include "MaterialGraphVMOps.hlsli"
+#undef MGVM_INTERPRETER
+#undef MGVM_OP
+#undef MGVM_CASE
+#undef MGVM_END_CASE
+#undef MGVM_DEFAULT
+#undef MGVM_ARGS1
+#undef MGVM_ARGS2
+#undef MGVM_IMM1
         }
         R[dst] = result;
         pc += instructionTexels;
@@ -1011,7 +514,40 @@ MaterialGraphVmOutput EvaluateMaterialGraphVm(uint programSlot, MaterialGraphVmI
     output.Transmission = output.Out2.z >= 0 ? R[min((uint)output.Out2.z, MG_VM_REGS - 1u)].x : 0.0f;
     return output;
 }
+#endif
 
+
+// ---------------------------------------------------------------------------- マテリアルごとの専用シェーダー
+// MaterialGraphSpecialization（C++）がプログラムの構造（命令・レジスタ・即値）を固定した HLSL を生成し、
+// MG_SPECIALIZED_PROGRAM_FILE に絶対パスを入れてシーンのピクセルシェーダーをコンパイルし直す（マテリアルごとの PSO）。
+// 生成コードは EvaluateMaterialGraphVmSpecialized を定義する。プログラムの末尾（[header.z]）に書いた構造キーが
+// 一致するときだけ使う。専用シェーダーにはインタープリターを入れない（入れるとレジスタ割り当てが
+// インタープリター側に引きずられ、専用化の効果が薄れる）。CPU 側はプログラムの書き込みが GPU に届いてから
+// 専用 PSO に切り替えるので、通常は必ず一致する。万一違えば、グラフを使わない値（ベイク値）で描く。
+// 専用シェーダーがマスクを先に評価して切り抜くときのしきい値（呼び出し側が Surface.w を入れる）。
+// 既定値では切り抜かない。後の ApplyMaterialGraphSurface の clip と同じ式なので結果は変わらない
+static float g_MaterialGraphClipThreshold = -1e30f;
+#ifdef MG_SPECIALIZED_PROGRAM_FILE
+#include MG_SPECIALIZED_PROGRAM_FILE
+#endif
+
+MaterialGraphVmOutput EvaluateMaterialGraphVm(uint programSlot, MaterialGraphVmInput input, SamplerState materialSampler)
+{
+#if defined(MG_SPECIALIZED_PROGRAM_FILE) && !defined(MG_VM_PROGRAM_TEXTURE)
+    MaterialGraphVmOutput output = (MaterialGraphVmOutput)0;
+    output.Active = false;
+    output.Out0 = int4(-1, -1, -1, -1);
+    output.Out1 = int4(-1, -1, -1, -1);
+    output.Out2 = int4(-1, -1, -1, -1);
+    [branch] if (programSlot != 0u && MaterialGraphSpecializedMatches(LoadMaterialTexture(programSlot - 1u)))
+    {
+        output = EvaluateMaterialGraphVmSpecialized(programSlot, input, materialSampler);
+    }
+    return output;
+#else
+    return EvaluateMaterialGraphVmInterpreter(programSlot, input, materialSampler);
+#endif
+}
 
 #ifndef MG_VM_STANDALONE
 // ApplyAssetMaterial の直後に呼ぶ：色 / 金属度 / 粗さ / 発光 / AO / 不透明度を、グラフの値で置き換える
@@ -1042,7 +578,7 @@ void ApplyMaterialGraphSurface(MaterialGraphVmOutput graph, AssetMaterialParamet
     {
         emissionAO.a = lerp(1.0f, saturate(graph.AO), material.Surface.y);
     }
-    const uint surface = material.Textures.w & 3u;
+    const uint surface = MGSPEC_SURFACE(material.Textures.w & 3u);
     if (surface == 1u)
     {
         float mask = graph.Out1.z >= 0 ? graph.OpacityMask : (graph.Out0.x >= 0 ? graph.BaseColor.a : 1.0f);
@@ -1064,6 +600,25 @@ void ApplyMaterialGraphSurface(MaterialGraphVmOutput graph, AssetMaterialParamet
     }
 }
 
+// グラフが上書きする値（ApplyMaterialGraphSurface / ApplyMaterialGraphNormal で置き換わるもの）。
+// 呼び出し側はこの値を計算しなくてよい（ApplyAssetMaterial の skip、法線マップ / 高さ法線の省略）。
+//  bit0 = 色（不透明のみ）、bit1 = 金属度・粗さ（両方）、bit2 = AO、bit3 = 発光、bit4 = 法線
+// 専用シェーダーでは出力の接続が定数なので、評価が有効かどうかだけの分岐になる
+uint MaterialGraphOwnedOutputs(MaterialGraphVmOutput graph, AssetMaterialParameters material)
+{
+    if (!graph.Active)
+    {
+        return 0u;
+    }
+    uint owned = 0u;
+    owned |= graph.Out0.x >= 0 && (material.Textures.w & 3u) == 0u ? 1u : 0u;
+    owned |= graph.Out0.y >= 0 && graph.Out0.z >= 0 ? 2u : 0u;
+    owned |= graph.Out1.w >= 0 ? 4u : 0u;
+    owned |= graph.Out1.x >= 0 ? 8u : 0u;
+    owned |= graph.Out0.w >= 0 ? 16u : 0u;
+    return owned;
+}
+
 // 法線を決めた後に呼ぶ：グラフの Normal（接空間）を、ジオメトリの法線に適用する
 float3 ApplyMaterialGraphNormal(MaterialGraphVmOutput graph, AssetMaterialParameters material, float3 normal,
                                 float3 geometryNormal, float3 worldPos, float2 uv)
@@ -1079,5 +634,3 @@ float3 ApplyMaterialGraphNormal(MaterialGraphVmOutput graph, AssetMaterialParame
 #endif // MG_VM_STANDALONE
 
 #endif
-
-

@@ -5,6 +5,8 @@
 #include "gpuscene/gpuscene.h"
 #include "renderprofiler.h"
 #include "shaderpipelines.h"
+#include "dxccompiler.h"
+#include "materialgraphshader.h"
 #include <algorithm>
 
 namespace VirtualGeometryBinning
@@ -29,6 +31,11 @@ namespace VirtualGeometryBinning
             std::array<uint64_t, 3> SampleSerial{};
             ComPtr<ID3D12RootSignature> Root;
             ComPtr<ID3D12PipelineState> Reset, Count, Prefix, Scatter;
+            // 専用 PSO のビンを分ける Prefix（VG_SPECIALIZED_BINNING。実行時コンパイル、失敗時は分けない）
+            ComPtr<ID3D12PipelineState> SpecializedPrefix;
+            std::vector<uint32_t> RequestedSpecialized, Specialized;
+            // GPU マテリアル番号 → k + 1（0 = 対象外）。このフレームだけ有効な一時アップロード
+            D3D12_GPU_VIRTUAL_ADDRESS SpecializedTable = 0;
             uint32_t FrameIndex = 0;
             uint32_t Capacity = 1;
             uint32_t ExactBins = 1;
@@ -63,7 +70,7 @@ namespace VirtualGeometryBinning
             {
                 return;
             }
-            CD3DX12_ROOT_PARAMETER parameters[7];
+            CD3DX12_ROOT_PARAMETER parameters[8];
             parameters[0].InitAsShaderResourceView(0);
             parameters[1].InitAsShaderResourceView(1);
             for (uint32_t index = 0; index < 4; ++index)
@@ -71,7 +78,8 @@ namespace VirtualGeometryBinning
                 parameters[2 + index].InitAsUnorderedAccessView(index);
             }
             parameters[6].InitAsConstants(4, 0);
-            CD3DX12_ROOT_SIGNATURE_DESC description(7, parameters);
+            parameters[7].InitAsShaderResourceView(2); // 専用 PSO のマテリアル表（t2）
+            CD3DX12_ROOT_SIGNATURE_DESC description(8, parameters);
             ComPtr<ID3DBlob> blob, error;
             Check(D3D12SerializeRootSignature(&description, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &error));
             auto* device = GraphicsDevice::GetDevice();
@@ -95,6 +103,26 @@ namespace VirtualGeometryBinning
             pipeline("shader/hlsl/build/VirtualGeometryBinsCountCS.cso", state.Count);
             pipeline("shader/hlsl/build/VirtualGeometryBinsPrefixCS.cso", state.Prefix);
             pipeline("shader/hlsl/build/VirtualGeometryBinsScatterCS.cso", state.Scatter);
+            {
+                ComPtr<ID3DBlob> shader, errors;
+                const D3D_SHADER_MACRO defines[] = {{"VG_SPECIALIZED_BINNING", "1"}, {nullptr, nullptr}};
+                const HRESULT compiled = DxcCompileFromFileCompat(
+                    L"shader/hlsl/VirtualGeometryBinningCS.hlsl", defines, D3D_COMPILE_STANDARD_FILE_INCLUDE, "Prefix",
+                    "cs_6_5", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &shader, &errors);
+                D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
+                desc.pRootSignature = state.Root.Get();
+                if (SUCCEEDED(compiled) && shader)
+                {
+                    desc.CS = {shader->GetBufferPointer(), shader->GetBufferSize()};
+                }
+                if (FAILED(compiled) || !shader ||
+                    FAILED(device->CreateComputePipelineState(&desc, IID_PPV_ARGS(&state.SpecializedPrefix))))
+                {
+                    state.SpecializedPrefix.Reset();
+                    WriteGraphicsLog("Native material bins: specialized prefix unavailable: %s\n",
+                                     errors ? static_cast<const char*>(errors->GetBufferPointer()) : "");
+                }
+            }
         }
 
         RenderGraph::ResourceHandle Import(RenderGraph& graph, const char* name, GpuSceneBuffer& buffer,
@@ -133,6 +161,16 @@ namespace VirtualGeometryBinning
             }
             const uint32_t constants[] = {state.Capacity, state.ExactBins, state.Materials, 0};
             commands->SetComputeRoot32BitConstants(6, 4, constants, 0);
+            // 表を読むのは専用 PSO のビンを分ける Prefix だけ。それ以外のパスにも有効なアドレスを渡しておく
+            if (state.SpecializedTable != 0)
+            {
+                commands->SetComputeRootShaderResourceView(7, state.SpecializedTable);
+            }
+            else
+            {
+                commands->SetComputeRootShaderResourceView(
+                    7, VirtualGeometryTraversal::CounterBuffer(phase).Resource()->GetGPUVirtualAddress());
+            }
         }
 
         void Poll()
@@ -215,10 +253,27 @@ namespace VirtualGeometryBinning
         return Data().ExactBins + 1;
     }
 
+    void SetSpecializedMaterials(const std::vector<uint32_t>& materials)
+    {
+        Data().RequestedSpecialized = materials;
+    }
+
+    const std::vector<uint32_t>& SpecializedMaterials()
+    {
+        return Data().Specialized;
+    }
+
+    uint64_t SpecializedCommandOffset(uint32_t index)
+    {
+        return static_cast<uint64_t>(Data().ExactBins + 1 + index) * sizeof(IndirectCommand);
+    }
+
     void BeginFrame(bool rasterAvailable)
     {
         auto& state = Data();
         state.Available = false;
+        state.Specialized.clear();
+        state.SpecializedTable = 0;
         state.FrameIndex = GraphicsDevice::GetFrameIndex();
         ++state.Serial;
         Poll();
@@ -253,7 +308,33 @@ namespace VirtualGeometryBinning
             };
             ensure(frame.Bins, state.ExactBins + 1, 16);
             ensure(frame.Visible, state.Capacity, 16);
-            ensure(frame.Arguments, state.ExactBins + 1, sizeof(IndirectCommand));
+            ensure(frame.Arguments, state.ExactBins + 1 + MaxSpecializedMaterials, sizeof(IndirectCommand));
+            // 専用 PSO で描くマテリアル（正確なビンを持つものだけ、最大 MaxSpecializedMaterials 個）
+            if (state.SpecializedPrefix)
+            {
+                for (const uint32_t material : state.RequestedSpecialized)
+                {
+                    if (material < state.ExactBins && state.Specialized.size() < MaxSpecializedMaterials &&
+                        std::find(state.Specialized.begin(), state.Specialized.end(), material) ==
+                            state.Specialized.end())
+                    {
+                        state.Specialized.push_back(material);
+                    }
+                }
+                if (!state.Specialized.empty())
+                {
+                    std::vector<uint32_t> table(state.ExactBins, 0u);
+                    for (uint32_t index = 0; index < state.Specialized.size(); ++index)
+                    {
+                        table[state.Specialized[index]] = index + 1u;
+                    }
+                    state.SpecializedTable = MaterialGraphSpecialization::UploadTable(table);
+                    if (state.SpecializedTable == 0)
+                    {
+                        state.Specialized.clear(); // 表を置けない：分けずに従来どおり
+                    }
+                }
+            }
             ensure(frame.Counters, 8, 4);
             if (!frame.Readback)
             {
@@ -350,7 +431,8 @@ namespace VirtualGeometryBinning
             [=](ID3D12GraphicsCommandList* list) {
                 RenderProfiler::ScopedEvent profile("Native material bin prefix", list);
                 Bind(list, phase);
-                list->SetPipelineState(Data().Prefix.Get());
+                list->SetPipelineState(Data().Specialized.empty() ? Data().Prefix.Get()
+                                                                  : Data().SpecializedPrefix.Get());
                 list->Dispatch(1, 1, 1);
             });
         graph.AddPass(
