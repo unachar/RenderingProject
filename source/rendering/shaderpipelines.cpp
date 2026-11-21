@@ -365,7 +365,9 @@ bool ShaderPipelines::CreatePostProcessPipeline()
     params[39].InitAsDescriptorTable(_countof(shadowMaterialRanges), shadowMaterialRanges,
                                      D3D12_SHADER_VISIBILITY_PIXEL);
     CD3DX12_STATIC_SAMPLER_DESC samplers[4]{};
-    samplers[0] = CD3DX12_STATIC_SAMPLER_DESC(0, D3D12_FILTER_MIN_MAG_MIP_LINEAR);
+    // 画面空間のポスト処理は隣接画素を読むため、WRAP だと端で反対側の画素が混ざる。CLAMP にする。
+    samplers[0] = CD3DX12_STATIC_SAMPLER_DESC(0, D3D12_FILTER_MIN_MAG_MIP_LINEAR, D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+                                              D3D12_TEXTURE_ADDRESS_MODE_CLAMP, D3D12_TEXTURE_ADDRESS_MODE_CLAMP);
 
     samplers[1] = CD3DX12_STATIC_SAMPLER_DESC(1, D3D12_FILTER_COMPARISON_MIN_MAG_LINEAR_MIP_POINT,
                                               D3D12_TEXTURE_ADDRESS_MODE_BORDER, D3D12_TEXTURE_ADDRESS_MODE_BORDER,
@@ -450,7 +452,8 @@ bool ShaderPipelines::CreatePostProcessPipeline()
         upscaleParams[1].InitAsDescriptorTable(1, &upscaleRange[1], D3D12_SHADER_VISIBILITY_PIXEL);
         upscaleParams[2].InitAsConstantBufferView(0, 0, D3D12_SHADER_VISIBILITY_PIXEL);
 
-        CD3DX12_STATIC_SAMPLER_DESC upscaleSampler(0, D3D12_FILTER_MIN_MAG_MIP_LINEAR);
+        CD3DX12_STATIC_SAMPLER_DESC upscaleSampler(0, D3D12_FILTER_MIN_MAG_MIP_LINEAR, D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+                                                   D3D12_TEXTURE_ADDRESS_MODE_CLAMP, D3D12_TEXTURE_ADDRESS_MODE_CLAMP);
         CD3DX12_ROOT_SIGNATURE_DESC upscaleRsDesc(_countof(upscaleParams), upscaleParams, 1, &upscaleSampler,
                                                   D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT);
 
@@ -490,7 +493,8 @@ bool ShaderPipelines::CreatePostProcessPipeline()
         aaParams[4].InitAsConstants(20, 4, 0, D3D12_SHADER_VISIBILITY_PIXEL);
         aaParams[5].InitAsDescriptorTable(1, &aaRange[3], D3D12_SHADER_VISIBILITY_PIXEL);
 
-        CD3DX12_STATIC_SAMPLER_DESC aaSampler(0, D3D12_FILTER_MIN_MAG_MIP_LINEAR);
+        CD3DX12_STATIC_SAMPLER_DESC aaSampler(0, D3D12_FILTER_MIN_MAG_MIP_LINEAR, D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+                                              D3D12_TEXTURE_ADDRESS_MODE_CLAMP, D3D12_TEXTURE_ADDRESS_MODE_CLAMP);
         CD3DX12_ROOT_SIGNATURE_DESC aaRsDesc(_countof(aaParams), aaParams, 1, &aaSampler,
                                              D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT);
 

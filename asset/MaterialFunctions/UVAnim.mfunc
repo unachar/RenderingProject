@@ -1,0 +1,273 @@
+{
+  "functionId" : 298,
+  "functionName" : "UVAnim",
+  "links" : 
+  [
+    {
+      "id" : 48,
+      "source" : 43,
+      "target" : 45
+    },
+    {
+      "id" : 53,
+      "source" : 43,
+      "target" : 50
+    },
+    {
+      "id" : 58,
+      "source" : 43,
+      "target" : 55
+    },
+    {
+      "id" : 301,
+      "source" : 47,
+      "target" : 299
+    },
+    {
+      "id" : 305,
+      "source" : 52,
+      "target" : 303
+    },
+    {
+      "id" : 309,
+      "source" : 57,
+      "target" : 307
+    }
+  ],
+  "nodeNames" : 2,
+  "nodes" : 
+  [
+    {
+      "id" : 42,
+      "inputs" : [],
+      "kind" : "Time",
+      "name" : "Time",
+      "output" : 43,
+      "position" : 
+      [
+        -296.0,
+        531.0
+      ],
+      "size" : 
+      [
+        400.0,
+        250.0
+      ],
+      "texture" : "guid:0000000000000000",
+      "value" : 
+      [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id" : 44,
+      "inputs" : 
+      [
+        45,
+        46
+      ],
+      "kind" : "Multiply",
+      "name" : "Multiply",
+      "output" : 47,
+      "pinValues" : 
+      {
+        "1" : 0.039999999105930328
+      },
+      "position" : 
+      [
+        -24.0,
+        376.0
+      ],
+      "preview_collapsed" : true,
+      "size" : 
+      [
+        400.0,
+        250.0
+      ],
+      "texture" : "guid:0000000000000000",
+      "value" : 
+      [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id" : 49,
+      "inputs" : 
+      [
+        50,
+        51
+      ],
+      "kind" : "Multiply",
+      "name" : "Multiply",
+      "output" : 52,
+      "pinValues" : 
+      {
+        "1" : 0.014999999664723873
+      },
+      "position" : 
+      [
+        -24.0,
+        504.0
+      ],
+      "preview_collapsed" : true,
+      "size" : 
+      [
+        400.0,
+        250.0
+      ],
+      "texture" : "guid:0000000000000000",
+      "value" : 
+      [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id" : 54,
+      "inputs" : 
+      [
+        55,
+        56
+      ],
+      "kind" : "Multiply",
+      "name" : "Multiply",
+      "output" : 57,
+      "pinValues" : 
+      {
+        "1" : 0.019999999552965164
+      },
+      "position" : 
+      [
+        -24.0,
+        616.0
+      ],
+      "preview_collapsed" : true,
+      "size" : 
+      [
+        400.0,
+        250.0
+      ],
+      "texture" : "guid:0000000000000000",
+      "value" : 
+      [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id" : 298,
+      "inputs" : 
+      [
+        299
+      ],
+      "kind" : "Function Output",
+      "name" : "MoveX",
+      "output" : 300,
+      "portType" : 1,
+      "position" : 
+      [
+        233.0,
+        305.0
+      ],
+      "size" : 
+      [
+        400.0,
+        250.0
+      ],
+      "texture" : "guid:0000000000000000",
+      "value" : 
+      [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id" : 302,
+      "inputs" : 
+      [
+        303
+      ],
+      "kind" : "Function Output",
+      "name" : "MoveY",
+      "output" : 304,
+      "portType" : 1,
+      "position" : 
+      [
+        233.0,
+        433.0
+      ],
+      "size" : 
+      [
+        400.0,
+        250.0
+      ],
+      "texture" : "guid:0000000000000000",
+      "value" : 
+      [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id" : 306,
+      "inputs" : 
+      [
+        307
+      ],
+      "kind" : "Function Output",
+      "name" : "MoveZ",
+      "output" : 308,
+      "portType" : 1,
+      "position" : 
+      [
+        233.0,
+        609.0
+      ],
+      "size" : 
+      [
+        400.0,
+        250.0
+      ],
+      "texture" : "guid:0000000000000000",
+      "value" : 
+      [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    }
+  ],
+  "settings" : 
+  {
+    "alphaCutoff" : -1.0,
+    "autoBake" : true,
+    "bakeResolution" : 512,
+    "bakeTime" : 0.0,
+    "cull" : 0,
+    "liveRate" : 1.0,
+    "liveResolution" : 64,
+    "liveUpdate" : true,
+    "materialMode" : 0,
+    "runtimeEvaluation" : true,
+    "shadingModel" : 0,
+    "shadowMode" : 4,
+    "solidSpace" : 0,
+    "surface" : 0
+  },
+  "version" : 1
+}

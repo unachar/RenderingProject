@@ -644,12 +644,32 @@ void PostProcessPass::ApplyPostProcess(const PostProcessComponent& config)
     bool tsrRendered = false;
     if (upscaleMode == UpscaleMode::Tsr)
     {
-        tsrRendered = TemporalUpscaler::Execute(m_CommandList.Get(), m_FrameIndex, upscaleSource,
-                                                m_GBufferTargets[static_cast<UINT>(GBufferType::DEPTH)].Get(),
-                                                m_GBufferTargets[static_cast<UINT>(GBufferType::VELOCITY)].Get(),
-                                                TransparencyEffects::GetReactiveRevealage(),
-                                                GetRenderTarget(RenderTargetType::EditorScene).Get(),
-                                                ImGuiManager::GetExposure());
+        // TSR 後段シャープン（RCAS）：TSR の表示出力をスクラッチ（表示解像度・同フォーマット）へ書き、
+        // RCAS でスクラッチ → EditorScene へ書く。履歴は TSR 内部のバッファなのでシャープンは蓄積されない。
+        ID3D12Resource* editorScene = GetRenderTarget(RenderTargetType::EditorScene).Get();
+        const float sharpnessStops = TemporalUpscaler::GetSharpnessStops();
+        ID3D12Resource* sharpenScratch =
+            sharpnessStops >= 0.0f ? SpatialUpscaler::GetSharpenScratch(m_Width, m_Height, m_SceneColorFormat)
+                                   : nullptr;
+        tsrRendered = TemporalUpscaler::Execute(
+            m_CommandList.Get(), m_FrameIndex, upscaleSource,
+            m_GBufferTargets[static_cast<UINT>(GBufferType::DEPTH)].Get(),
+            m_GBufferTargets[static_cast<UINT>(GBufferType::VELOCITY)].Get(),
+            TransparencyEffects::GetReactiveRevealage(), sharpenScratch ? sharpenScratch : editorScene,
+            ImGuiManager::GetExposure(),
+            sharpenScratch ? D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+                           : D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        if (tsrRendered && sharpenScratch)
+        {
+            RenderProfiler::ScopedEvent profile("TSR Sharpen (RCAS)", m_CommandList.Get());
+            D3D12_RESOURCE_BARRIER editorToUav = CD3DX12_RESOURCE_BARRIER::Transition(
+                editorScene, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            m_CommandList->ResourceBarrier(1, &editorToUav);
+            tsrRendered = SpatialUpscaler::ExecuteRcas(m_CommandList.Get(), m_EditorSceneUavHandle, m_Width,
+                                                       m_Height, sharpnessStops);
+            swap(editorToUav.Transition.StateBefore, editorToUav.Transition.StateAfter);
+            m_CommandList->ResourceBarrier(1, &editorToUav);
+        }
         ++m_TaaFrameIndex;
         RenderFrame::SetDescriptorHeap();
     }

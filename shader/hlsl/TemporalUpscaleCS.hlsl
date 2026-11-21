@@ -229,6 +229,8 @@ struct Neighborhood
     float Nearest;
     float3 MinimumColor;
     float3 MaximumColor;
+    float3 RawMinimumColor; // 分散で狭める前の 3x3 の最小・最大。
+    float3 RawMaximumColor;
     float3 Mean;
     float3 Sigma;
     float3 CenterColor;
@@ -316,9 +318,11 @@ Neighborhood GatherNeighborhood(int2 pixel, float depth, bool directionalSupport
         float edgeConfidence = saturate((gradientSq / (16 * contrast * contrast) - .25) * 4);
         edgeNormal = gradient * rsqrt(max(gradientSq, 1e-8)) * sqrt(edgeConfidence);
     }
+    Neighborhood result;
+    result.RawMinimumColor = minimumColor;
+    result.RawMaximumColor = maximumColor;
     minimumColor = max(minimumColor, mean - 1.5 * sigma);
     maximumColor = min(maximumColor, mean + 1.5 * sigma);
-    Neighborhood result;
     result.VelocityPixel = velocityPixel;
     result.Nearest = nearest;
     result.MinimumColor = minimumColor;
@@ -538,6 +542,16 @@ float4 Resolve(float2 uv, out float outputDepth, out float2 outputDetail)
         detailLock = saturate((instability - .15) / .5) * stabilityEligibility;
         detailProtection = detailLock * flatNeighborhood;
     }
+    // 深度で同じ面と確認できた静止画素では、分散で狭めた箱ではなく 3x3 の最小・最大を少し広げて使う。
+    // 低解像度の 3x3 はジッターごとに別の細部を拾うため、狭い箱へ毎フレーム異なるクリップを掛けると、
+    // 蓄積した表示解像度の細部が削られ、ぼやけとちらつきになる。大きな変化は引き続き箱で制限する。
+    float staticClip = subpixelAA && !differentSurfaceMotion ? saturate(1 - motionPixels * 2) * (1 - reactive) : 0;
+    [branch] if (staticClip > 0)
+    {
+        float3 rawRange = neighborhood.RawMaximumColor - neighborhood.RawMinimumColor;
+        minimumColor = lerp(minimumColor, neighborhood.RawMinimumColor - .2 * rawRange, staticClip);
+        maximumColor = lerp(maximumColor, neighborhood.RawMaximumColor + .2 * rawRange, staticClip);
+    }
     // ジッター付きの輪郭と蓄積した被覆が異なること自体は正常。
     // 現在の近傍色の範囲外だけを、説明できない変化と見なす。
     bool stablePlane = subpixelAA && Parameters.w > .5 && footprintTolerance > 0 && motionPixels < .25 &&
@@ -555,6 +569,9 @@ float4 Resolve(float2 uv, out float outputDepth, out float2 outputDetail)
     float3 historyY = ToY(history.rgb);
     float3 clippedHistory = lerp(clamp(historyY, minimumColor, maximumColor), historyY, detailProtection);
     float neighborhoodReaction = saturate(abs(historyY.x - clippedHistory.x) / max(abs(clippedHistory.x), .05));
+    // 静止画素の小さなクリップはエイリアスによる差なので、クリップ済みの履歴を使い続ける。
+    // 反応させると、ぼやけた空間補間（Catmull-Rom）が毎フレーム混ざってしまう。
+    neighborhoodReaction = lerp(neighborhoodReaction, saturate((neighborhoodReaction - .05) * 1.5), staticClip);
     float historyLuma = dot(history.rgb, float3(.2126, .7152, .0722));
     float legacyReaction = saturate(abs(currentLuma - historyLuma) / max(max(currentLuma, historyLuma), .05));
     reactive = max(reactive, subpixelAA ? neighborhoodReaction : legacyReaction);
@@ -581,8 +598,14 @@ float4 Resolve(float2 uv, out float outputDepth, out float2 outputDetail)
         sampleDistanceSq = max(0, sampleDistanceSq - stretch * tangentDistance * tangentDistance);
         normalization = sqrt(1 - stretch * dot(edgeTangent, edgeTangent));
     }
-    float sampleConfidence = exp2(-.5 * sampleDistanceSq) * normalization;
-    float currentWeight = lerp(.08, .0001 + .12 * sampleConfidence, stillness);
+    // 蓄積カーネルの幅（出力ピクセル単位）。exp2(-.5 d^2) は σ≈1.2 px で、表示解像度の細部まで平均してぼやける。
+    // 2.2 倍程度までは σ≈0.6 px まで絞り、各サンプルを本来の位置へ鋭く積む。サンプルが疎になる
+    // 極端な低解像度（20% 以下）では穴が出ないよう、従来の幅へ戻す。
+    float upscale = max(Extent.z / Extent.x, Extent.w / Extent.y);
+    float kernelSharpness = lerp(2.0, .5, saturate((upscale - 2.5) / 2.5));
+    float sampleConfidence = exp2(-kernelSharpness * sampleDistanceSq) * normalization;
+    // 狭いカーネルで減る平均の重みを、上限を少し上げて補い、収束の速さを保つ。
+    float currentWeight = lerp(.08, .0001 + .16 * sampleConfidence, stillness);
     if (stablePlane)
     {
         currentWeight *= .5;

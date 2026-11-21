@@ -42,7 +42,7 @@
   },
   "renderState" : 
   {
-    "alphaCutoff" : 0.5,
+    "alphaCutoff" : 0.33329999446868896,
     "cullMode" : "Back",
     "depthWrite" : true,
     "shadowCutoff" : 0.5,

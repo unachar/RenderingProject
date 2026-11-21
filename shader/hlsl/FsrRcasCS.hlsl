@@ -20,7 +20,10 @@ RWTexture2D<float4> OutputTexture : register(u0);
 
 AF4 FsrRcasLoadF(ASU2 p)
 {
-    return InputTexture.Load(int3(ASU2(p), 0));
+    // 画面外の Load は 0（黒）を返し、端の画素で最小値が 0 になってシャープンが過剰に効く。
+    // 端の画素は内側へクランプして読む。
+    const int2 maximumPixel = int2(DispatchInfo.xy) - 1;
+    return InputTexture.Load(int3(clamp(int2(p), int2(0, 0), maximumPixel), 0));
 }
 
 void FsrRcasInputF(inout AF1 r, inout AF1 g, inout AF1 b) {}

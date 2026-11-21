@@ -1,0 +1,204 @@
+{
+  "editor" : "{\"nodes\":{\"node:1\":{\"location\":{\"x\":720,\"y\":40}},\"node:26\":{\"location\":{\"x\":40,\"y\":0}},\"node:29\":{\"location\":{\"x\":40,\"y\":150}},\"node:31\":{\"location\":{\"x\":40,\"y\":250}},\"node:38\":{\"location\":{\"x\":78,\"y\":524}}},\"selection\":null,\"view\":{\"scroll\":{\"x\":265.99993896484375,\"y\":200},\"visible_rect\":{\"max\":{\"x\":580.80010986328125,\"y\":552.00006103515625},\"min\":{\"x\":212.800033569335938,\"y\":160.000030517578125}},\"zoom\":1.2499997615814209}}",
+  "links" : 
+  [
+    {
+      "id" : 28,
+      "source" : 27,
+      "target" : 2
+    },
+    {
+      "id" : 33,
+      "source" : 30,
+      "target" : 3
+    },
+    {
+      "id" : 34,
+      "source" : 32,
+      "target" : 4
+    },
+    {
+      "id" : 43,
+      "source" : 42,
+      "target" : 6
+    }
+  ],
+  "nodeNames" : 2,
+  "nodes" : 
+  [
+    {
+      "id" : 1,
+      "inputs" : 
+      [
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19,
+        20,
+        21,
+        22,
+        23,
+        24,
+        25
+      ],
+      "kind" : "Material Output",
+      "name" : "Material Output",
+      "output" : 0,
+      "position" : 
+      [
+        720.0,
+        40.0
+      ],
+      "size" : 
+      [
+        400.0,
+        250.0
+      ],
+      "texture" : "guid:0000000000000000",
+      "value" : 
+      [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id" : 26,
+      "inputs" : [],
+      "kind" : "Color Parameter",
+      "name" : "Base Color",
+      "output" : 27,
+      "position" : 
+      [
+        40.0,
+        0.0
+      ],
+      "size" : 
+      [
+        400.0,
+        250.0
+      ],
+      "texture" : "guid:0000000000000000",
+      "value" : 
+      [
+        1.0,
+        1.0,
+        1.0,
+        1.0
+      ]
+    },
+    {
+      "id" : 29,
+      "inputs" : [],
+      "kind" : "Scalar Parameter",
+      "name" : "Metallic",
+      "output" : 30,
+      "position" : 
+      [
+        40.0,
+        150.0
+      ],
+      "size" : 
+      [
+        400.0,
+        250.0
+      ],
+      "texture" : "guid:0000000000000000",
+      "value" : 
+      [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id" : 31,
+      "inputs" : [],
+      "kind" : "Scalar Parameter",
+      "name" : "Roughness",
+      "output" : 32,
+      "position" : 
+      [
+        40.0,
+        250.0
+      ],
+      "size" : 
+      [
+        400.0,
+        250.0
+      ],
+      "texture" : "guid:0000000000000000",
+      "value" : 
+      [
+        0.5,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id" : 38,
+      "inputs" : 
+      [
+        39,
+        40,
+        41
+      ],
+      "kind" : "Constant3Vector",
+      "name" : "Constant3Vector",
+      "output" : 42,
+      "position" : 
+      [
+        78.0,
+        524.0
+      ],
+      "size" : 
+      [
+        400.0,
+        250.0
+      ],
+      "texture" : "guid:0000000000000000",
+      "value" : 
+      [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    }
+  ],
+  "settings" : 
+  {
+    "alphaCutoff" : -1.0,
+    "autoBake" : true,
+    "bakeResolution" : 512,
+    "bakeTime" : 0.0,
+    "cull" : 0,
+    "liveRate" : 30.0,
+    "liveResolution" : 256,
+    "liveUpdate" : true,
+    "materialMode" : 0,
+    "runtimeEvaluation" : true,
+    "shadingModel" : 0,
+    "shadowMode" : 4,
+    "solidSpace" : 0,
+    "surface" : 0
+  },
+  "version" : 1
+}

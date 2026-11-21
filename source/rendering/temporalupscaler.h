@@ -46,6 +46,19 @@ class TemporalUpscaler final
         return s_ThinGeometry;
     }
 
+    // TSR 後段の RCAS シャープン（0 = 無効、1 = 最大）。履歴には掛けず、表示する画像にだけ掛ける。
+    static float& Sharpness()
+    {
+        return s_Sharpness;
+    }
+
+    // RCAS に渡す値（stops。0 = 最強、2 = ごく弱い）。Sharpness が 0 なら負（掛けない）。
+    static float GetSharpnessStops()
+    {
+        const float strength = std::clamp(s_Sharpness, 0.0f, 1.0f);
+        return strength <= 0.001f ? -1.0f : (1.0f - strength) * 2.0f;
+    }
+
     static void SetThinGeometryEnabled(bool enabled)
     {
         if (s_ThinGeometry != enabled)
@@ -141,7 +154,8 @@ class TemporalUpscaler final
     }
 
     static bool Execute(ID3D12GraphicsCommandList* list, UINT slot, ID3D12Resource* color, ID3D12Resource* depth,
-                        ID3D12Resource* velocity, ID3D12Resource* reveal, ID3D12Resource* output, double exposure)
+                        ID3D12Resource* velocity, ID3D12Resource* reveal, ID3D12Resource* output, double exposure,
+                        D3D12_RESOURCE_STATES outputState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)
     {
         if (!list || !color || !depth || !velocity || !output)
         {
@@ -267,7 +281,7 @@ class TemporalUpscaler final
         transition(s_Color[write].Get(), read, writeUav);
         transition(s_Depth[write].Get(), read, writeUav);
         transition(s_Detail[write].Get(), read, writeUav);
-        transition(output, pixelRead, writeUav);
+        transition(output, outputState, writeUav);
         list->ResourceBarrier(barrierCount, barriers);
         ID3D12DescriptorHeap* heaps[] = {s_Heap.Get()};
         list->SetDescriptorHeaps(1, heaps);
@@ -411,5 +425,6 @@ class TemporalUpscaler final
     static inline bool s_DetailStability = true;
     static inline bool s_PlanarDepth = true;
     static inline bool s_ThinGeometry = true;
+    static inline float s_Sharpness = 0.5f;
 };
 

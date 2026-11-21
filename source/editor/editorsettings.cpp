@@ -26,6 +26,7 @@
 #include "renderersettings.h"
 #include "texturemipbias.h"
 #include "dlssupscaler.h"
+#include "temporalupscaler.h"
 #include "systemmanager.h"
 #include "texturemanager.h"
 #include "world.h"
@@ -1841,6 +1842,7 @@ bool ImGuiManager::PersistentSettings(ostream* output, const string& key, const 
     auto& dlssSettings = DlssUpscaler::GetSettings();
     field("dlss.Sharpness", dlssSettings.Sharpness, 0, 1);
     field("dlss.RenderPreset", dlssSettings.RenderPreset, 0, 15);
+    field("tsr.Sharpness", TemporalUpscaler::Sharpness(), 0, 1);
     auto& mipBias = TextureMipBias::GetSettings();
     field("textureMipBias.Enabled", mipBias.Enabled, 0, 1);
     field("textureMipBias.ApplyToTsr", mipBias.ApplyToTsr, 0, 1);

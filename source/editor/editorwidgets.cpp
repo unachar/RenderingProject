@@ -96,6 +96,17 @@ namespace EditorWidgets
                 TemporalUpscaler::SetSubpixelAAEnabled(subpixelAA);
             }
             bool inputTaa = TemporalUpscaler::IsInputTaaEnabled();
+            ImGui::SetNextItemWidth(-1.0f);
+            ImGui::SliderFloat("##TsrSharpness", &TemporalUpscaler::Sharpness(), 0.0f, 1.0f, "シャープネス %.2f");
+            if (ImGui::IsItemHovered())
+            {
+                ImGui::SetTooltip("TSR の後段に RCAS（コントラスト適応シャープン）を掛けます。0 で無効。\n"
+                                  "履歴には蓄積しません。上げすぎると輪郭に白い縁（ハロー）が出ます。右クリックで 0.50 に戻す");
+            }
+            if (ImGui::IsItemClicked(ImGuiMouseButton_Right))
+            {
+                TemporalUpscaler::Sharpness() = 0.5f;
+            }
             if (ImGui::Checkbox("入力TAA + TSR（比較用）", &inputTaa))
             {
                 TemporalUpscaler::SetInputTaaEnabled(inputTaa);
