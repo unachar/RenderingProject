@@ -6,6 +6,8 @@
 #include "meshnodes/meshnodecompiler.h"
 #include <imgui.h>
 #include <chrono>
+#include <filesystem>
+#include <fstream>
 #include <future>
 #include <memory>
 #include <mutex>
@@ -17,15 +19,12 @@ namespace VirtualGeometryMeshNodes
     {
         constexpr wchar_t kShaderPath[] = L"shader/hlsl/VirtualGeometryMeshNodes.hlsl";
         constexpr wchar_t kGraphName[] = L"VirtualGeometryRaster";
+        constexpr wchar_t kLaunchNode[] = L"VGLaunch"; // エントリー（固定グリッド。GPU 入力を受ける）
         constexpr wchar_t kClassifyNode[] = L"VGClassify";
         constexpr wchar_t kRasterExport[] = L"VGRasterNode";
         constexpr wchar_t kRasterNode[] = L"VGRaster";
         constexpr wchar_t kPixelEntry[] = L"main"; // VirtualGeometryOpaquePS / MeshletVelocityPS / 専用 PS の入口
         constexpr uint32_t kVariantCount = static_cast<uint32_t>(Variant::Count);
-        // GPU 入力（D3D12_NODE_GPU_INPUT 24 バイト）の置き場所。フレームごとに 16 回分
-        constexpr uint32_t kInputFrames = 3;
-        constexpr uint32_t kInputsPerFrame = 16;
-        constexpr uint32_t kInputStride = 32;
 
         struct SlotSource
         {
@@ -45,17 +44,19 @@ namespace VirtualGeometryMeshNodes
             std::vector<uint32_t> RequestedMaterials;
         };
 
-        struct BuildResult
+        // ワーカースレッドの結果（DXIL のコンパイルだけ。ステートオブジェクトはメインスレッドで作る）
+        struct CompileResult
         {
-            std::shared_ptr<Graph> Result;
+            ComPtr<IDxcBlob> SlotLibrary;    // 専用区画の表を埋め込んだ版（区画があるときだけ）
+            ComPtr<IDxcBlob> GenericLibrary; // 汎用 1 区画の版
             std::string Error;
-            std::string Note;
             double Milliseconds = 0.0;
         };
 
         struct Pending
         {
-            std::future<BuildResult> Future;
+            std::future<CompileResult> Future;
+            std::vector<SlotSource> Slots;
             std::vector<ID3DBlob*> Key;
             std::vector<uint32_t> Materials;
         };
@@ -83,14 +84,11 @@ namespace VirtualGeometryMeshNodes
             std::array<Pending, kVariantCount> Builds;
             std::array<bool, kVariantCount> Failed{};
             std::vector<Retired> RetiredGraphs;
-            ComPtr<ID3D12Resource> InputRing;
-            uint8_t* InputMapped = nullptr;
-            UINT InputFrame = UINT_MAX;
-            uint32_t InputCursor = 0;
             uint64_t FrameCounter = 0;
             std::vector<ID3DBlob*> DesiredKey; // 前フレームに望んだ専用 PS の組（作り直しの待ち合わせ用）
             uint32_t StableFrames = 0;
             std::vector<uint32_t> EmptyMaterials;
+            std::string CrashNote; // 前回の異常終了で自動的に無効にしたとき
         };
 
         State& Data()
@@ -107,7 +105,29 @@ namespace VirtualGeometryMeshNodes
             return static_cast<uint32_t>(variant);
         }
 
-        // ---------------------------------------------------------------- ステートオブジェクトの作成（ワーカースレッド）
+        // ---------------------------------------------------------------- 異常終了の検出
+        // CreateStateObject の前に印のファイルを書き、戻ったら消す。印が残っていれば前回はその中で落ちている
+        std::filesystem::path CreationMarkerPath()
+        {
+            return std::filesystem::path("Data/Cache/MeshNodes") / "vg_create.marker";
+        }
+
+        struct CreationGuard
+        {
+            CreationGuard()
+            {
+                std::error_code error;
+                std::filesystem::create_directories(CreationMarkerPath().parent_path(), error);
+                std::ofstream(CreationMarkerPath(), std::ios::trunc) << "VirtualGeometryMeshNodes CreateStateObject\n";
+            }
+            void Complete()
+            {
+                std::error_code error;
+                std::filesystem::remove(CreationMarkerPath(), error);
+            }
+        };
+
+        // ---------------------------------------------------------------- ステートオブジェクトの作成（メインスレッド）
         HRESULT CreateGraph(Variant variant, IDxcBlob* library, const std::vector<ID3DBlob*>& pixels, bool renamePixels,
                             const PipelineDesc& desc, Graph& graph, std::string& error)
         {
@@ -153,6 +173,16 @@ namespace VirtualGeometryMeshNodes
                 &subobjects[3], &subobjects[4], &subobjects[5], &subobjects[6],
                 &subobjects[7], &subobjects[8], &subobjects[9], &subobjects[10]};
 
+            // 区画が汎用 1 つだけのときは、動作実績のある mesh node デモ（MeshNodeRenderer）と同じ構成にする：
+            //  ピクセルシェーダーは入口名（main）のまま、ノードは INCLUDE_ALL_AVAILABLE_NODES で自動登録（上書き・明示ノードなし）。
+            //  改名・mesh launch の上書き・明示ノードは、専用区画（実験的・既定は無効）のときだけ使う。
+            //  なお CreateStateObject 中のデバイス削除の原因は、計算ノードの大きな NodeMaxDispatchGrid だった
+            //  （VirtualGeometryMeshNodes.hlsl の VG_CHUNK_CLUSTERS を参照）
+            const bool simple = slots == 1;
+            if (simple)
+            {
+                renamePixels = false;
+            }
             // 区画ごと：ピクセルシェーダー（入口 main を VGPixel_k へ改名）と、mesh node + PS の汎用プログラム
             std::vector<std::wstring> pixelNames(slots), programNames(slots);
             std::vector<D3D12_EXPORT_DESC> pixelExports(slots);
@@ -161,7 +191,7 @@ namespace VirtualGeometryMeshNodes
             std::vector<D3D12_GENERIC_PROGRAM_DESC> programs(slots);
             std::vector<D3D12_NODE_ID> nodeIds(slots);
             std::vector<D3D12_MESH_LAUNCH_OVERRIDES> overrides(slots);
-            std::vector<D3D12_NODE> nodes(size_t(slots) + 1);
+            std::vector<D3D12_NODE> nodes(size_t(slots) + 2);
             for (uint32_t slot = 0; slot < slots; ++slot)
             {
                 pixelNames[slot] = renamePixels ? L"VGPixel_" + std::to_wstring(slot) : std::wstring(kPixelEntry);
@@ -183,30 +213,44 @@ namespace VirtualGeometryMeshNodes
                 nodeIds[slot] = {kRasterNode, slot};
                 overrides[slot] = {};
                 overrides[slot].pNewName = &nodeIds[slot];
-                nodes[slot + 1].NodeType = D3D12_NODE_TYPE_PROGRAM;
-                nodes[slot + 1].Program.Program = programNames[slot].c_str();
-                nodes[slot + 1].Program.OverridesType = D3D12_PROGRAM_NODE_OVERRIDES_TYPE_MESH_LAUNCH;
-                nodes[slot + 1].Program.pMeshLaunchOverrides = &overrides[slot];
+                nodes[slot + 2].NodeType = D3D12_NODE_TYPE_PROGRAM;
+                nodes[slot + 2].Program.Program = programNames[slot].c_str();
+                nodes[slot + 2].Program.OverridesType = D3D12_PROGRAM_NODE_OVERRIDES_TYPE_MESH_LAUNCH;
+                nodes[slot + 2].Program.pMeshLaunchOverrides = &overrides[slot];
             }
             nodes[0].NodeType = D3D12_NODE_TYPE_SHADER;
-            nodes[0].Shader.Shader = kClassifyNode;
+            nodes[0].Shader.Shader = kLaunchNode;
             nodes[0].Shader.OverridesType = D3D12_NODE_OVERRIDES_TYPE_NONE;
-            const D3D12_NODE_ID entrypoint{kClassifyNode, 0};
+            nodes[1].NodeType = D3D12_NODE_TYPE_SHADER;
+            nodes[1].Shader.Shader = kClassifyNode;
+            nodes[1].Shader.OverridesType = D3D12_NODE_OVERRIDES_TYPE_NONE;
+            const D3D12_NODE_ID entrypoint{kLaunchNode, 0};
             D3D12_WORK_GRAPH_DESC workGraph{};
             workGraph.ProgramName = kGraphName;
-            // 区画は明示した program node だけにする（VGRasterNode 単体を自動で足すと VGRaster[0] が重複する）
-            workGraph.Flags = D3D12_WORK_GRAPH_FLAG_NONE;
-            workGraph.NumEntrypoints = 1;
-            workGraph.pEntrypoints = &entrypoint;
-            workGraph.NumExplicitlyDefinedNodes = static_cast<UINT>(nodes.size());
-            workGraph.pExplicitlyDefinedNodes = nodes.data();
+            if (simple)
+            {
+                // デモと同じ：ライブラリのノードと汎用プログラムを自動で登録する
+                workGraph.Flags = D3D12_WORK_GRAPH_FLAG_INCLUDE_ALL_AVAILABLE_NODES;
+            }
+            else
+            {
+                // 区画は明示した program node だけにする（VGRasterNode 単体を自動で足すと VGRaster[0] が重複する）
+                workGraph.Flags = D3D12_WORK_GRAPH_FLAG_NONE;
+                workGraph.NumEntrypoints = 1;
+                workGraph.pEntrypoints = &entrypoint;
+                workGraph.NumExplicitlyDefinedNodes = static_cast<UINT>(nodes.size());
+                workGraph.pExplicitlyDefinedNodes = nodes.data();
+            }
             subobjects.back() = {D3D12_STATE_SUBOBJECT_TYPE_WORK_GRAPH, &workGraph};
 
             D3D12_STATE_OBJECT_DESC stateObject{};
             stateObject.Type = D3D12_STATE_OBJECT_TYPE_EXECUTABLE;
             stateObject.NumSubobjects = static_cast<UINT>(subobjects.size());
             stateObject.pSubobjects = subobjects.data();
+            // 作成中に異常終了したら、次回の起動で mesh nodes を自動で無効にする（印のファイルが残る）
+            CreationGuard guard;
             HRESULT result = device->CreateStateObject(&stateObject, IID_PPV_ARGS(&graph.StateObject));
+            guard.Complete();
             if (FAILED(result))
             {
                 char text[96];
@@ -230,12 +274,12 @@ namespace VirtualGeometryMeshNodes
                 error = "ワークグラフのインデックスを取得できません";
                 return E_FAIL;
             }
-            // mesh node を含むグラフは、メモリ要件の問い合わせ前に入力レコード数の上限を指定する（GPU 入力 1 件）
-            graphProperties->SetMaximumInputRecords(graphIndex, 1, 1);
+            // mesh node を含むグラフは、メモリ要件の問い合わせ前に入力レコード数の上限を指定する（チャンク数）
+            graphProperties->SetMaximumInputRecords(graphIndex, MaxChunks, 1);
             graph.Entrypoint = graphProperties->GetEntrypointIndex(graphIndex, entrypoint);
             if (graph.Entrypoint == UINT_MAX)
             {
-                error = "エントリーポイント VGClassify が見つかりません";
+                error = "エントリーポイント VGLaunch が見つかりません";
                 return E_FAIL;
             }
             D3D12_WORK_GRAPH_MEMORY_REQUIREMENTS requirements{};
@@ -254,7 +298,7 @@ namespace VirtualGeometryMeshNodes
                 const CD3DX12_RESOURCE_DESC buffer =
                     CD3DX12_RESOURCE_DESC::Buffer(size, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
                 if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buffer,
-                                                           D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr,
+                                                           D3D12_RESOURCE_STATE_COMMON, nullptr,
                                                            IID_PPV_ARGS(&graph.Backing))))
                 {
                     error = "バッキングメモリの作成に失敗しました";
@@ -286,59 +330,20 @@ namespace VirtualGeometryMeshNodes
             return MeshNodeCompiler::Compile(kShaderPath, L"lib_6_9", nullptr, true, defines, library, error);
         }
 
-        BuildResult Build(Variant variant, std::vector<SlotSource> sources, PipelineDesc desc)
+        CompileResult Compile(Variant variant, std::vector<uint32_t> materials)
         {
             const auto begin = std::chrono::steady_clock::now();
-            BuildResult output;
-            ID3DBlob* generic = variant == Variant::Velocity ? desc.VelocityPixel.Get() : desc.OpaquePixel.Get();
-            if (!desc.Root || !generic)
+            CompileResult output;
+            if (!materials.empty() && !CompileLibrary(variant, materials, output.SlotLibrary, output.Error))
             {
-                output.Error = "パイプラインの設定が登録されていません";
-                return output;
+                // 専用区画の版が作れなくても、汎用の版で続ける
+                WriteGraphicsLog("VG mesh nodes: slot library compile failed: %s\n", output.Error.c_str());
+                output.SlotLibrary.Reset();
+                output.Error.clear();
             }
-            auto attempt = [&](const std::vector<SlotSource>& slots, bool rename, std::string& error) {
-                std::vector<uint32_t> materials;
-                std::vector<ID3DBlob*> pixels = {generic};
-                for (const auto& slot : slots)
-                {
-                    materials.push_back(slot.Material);
-                    pixels.push_back(slot.Pixel.Get());
-                }
-                ComPtr<IDxcBlob> library;
-                if (!CompileLibrary(variant, materials, library, error))
-                {
-                    return std::shared_ptr<Graph>();
-                }
-                auto graph = std::make_shared<Graph>();
-                if (FAILED(CreateGraph(variant, library.Get(), pixels, rename, desc, *graph, error)))
-                {
-                    return std::shared_ptr<Graph>();
-                }
-                graph->Materials = std::move(materials);
-                return graph;
-            };
-            std::string error;
-            output.Result = attempt(sources, true, error);
-            if (!output.Result && !sources.empty())
+            if (!CompileLibrary(variant, {}, output.GenericLibrary, output.Error))
             {
-                // 専用 PS の組み込みに失敗：汎用だけで作り直す（専用マテリアルも汎用 PS で正しく描ける）
-                WriteGraphicsLog("VG mesh nodes: specialized slots rejected (%s); retrying generic only\n",
-                                 error.c_str());
-                output.Note = "専用 PSO の区画を組み込めないため、汎用ピクセルシェーダーだけで描いています: " + error;
-                error.clear();
-                output.Result = attempt({}, true, error);
-            }
-            if (!output.Result)
-            {
-                // ピクセルシェーダーの改名が受理されない環境：入口名のまま 1 区画で作る
-                WriteGraphicsLog("VG mesh nodes: renamed pixel export rejected (%s); retrying entry name\n",
-                                 error.c_str());
-                std::string retryError;
-                output.Result = attempt({}, false, retryError);
-                if (!output.Result)
-                {
-                    output.Error = error + " / " + retryError;
-                }
+                output.GenericLibrary.Reset();
             }
             output.Milliseconds =
                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count();
@@ -363,6 +368,52 @@ namespace VirtualGeometryMeshNodes
                           retired.end());
         }
 
+        // コンパイル済みの DXIL からステートオブジェクトを作る（メインスレッド。描画と並行して作らない）
+        std::shared_ptr<Graph> CreateFromCompiled(Variant variant, const CompileResult& compiled,
+                                                  const std::vector<SlotSource>& slots, std::string& note,
+                                                  std::string& error)
+        {
+            const auto& desc = Data().Desc;
+            ID3DBlob* generic = variant == Variant::Velocity ? desc.VelocityPixel.Get() : desc.OpaquePixel.Get();
+            if (!desc.Root || !generic)
+            {
+                error = "パイプラインの設定が登録されていません";
+                return nullptr;
+            }
+            if (!slots.empty() && compiled.SlotLibrary)
+            {
+                std::vector<ID3DBlob*> pixels = {generic};
+                std::vector<uint32_t> materials;
+                for (const auto& slot : slots)
+                {
+                    pixels.push_back(slot.Pixel.Get());
+                    materials.push_back(slot.Material);
+                }
+                auto graph = std::make_shared<Graph>();
+                if (SUCCEEDED(CreateGraph(variant, compiled.SlotLibrary.Get(), pixels, true, desc, *graph, error)))
+                {
+                    graph->Materials = std::move(materials);
+                    return graph;
+                }
+                // 専用 PS の組み込みに失敗：汎用だけで作り直す（専用マテリアルも汎用 PS で正しく描ける）
+                WriteGraphicsLog("VG mesh nodes: specialized slots rejected (%s); retrying generic only\n",
+                                 error.c_str());
+                note = "専用 PSO の区画を組み込めないため、汎用ピクセルシェーダーだけで描いています: " + error;
+                error.clear();
+            }
+            if (!compiled.GenericLibrary)
+            {
+                error = compiled.Error.empty() ? "シェーダーのコンパイルに失敗しました" : compiled.Error;
+                return nullptr;
+            }
+            auto graph = std::make_shared<Graph>();
+            if (FAILED(CreateGraph(variant, compiled.GenericLibrary.Get(), {generic}, false, desc, *graph, error)))
+            {
+                return nullptr;
+            }
+            return graph;
+        }
+
         void PollBuilds()
         {
             auto& state = Data();
@@ -374,29 +425,37 @@ namespace VirtualGeometryMeshNodes
                 {
                     continue;
                 }
-                BuildResult result = pending.Future.get();
+                const CompileResult compiled = pending.Future.get();
                 auto& stats = state.Stats.Variants[index];
                 stats.Building = false;
-                stats.BuildMilliseconds = result.Milliseconds;
                 ++stats.Builds;
-                stats.Note = result.Note;
-                if (!result.Result)
+                stats.Note.clear();
+                const auto begin = std::chrono::steady_clock::now();
+                std::string error;
+                std::shared_ptr<Graph> graph =
+                    CreateFromCompiled(static_cast<Variant>(index), compiled, pending.Slots, stats.Note, error);
+                stats.BuildMilliseconds =
+                    compiled.Milliseconds +
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count();
+                pending.Slots.clear();
+                if (!graph)
                 {
-                    stats.Error = result.Error;
+                    stats.Error = error;
                     state.Failed[index] = true;
-                    WriteGraphicsLog("VG mesh nodes: variant %u unavailable: %s\n", index, result.Error.c_str());
-                    continue;
+                    WriteGraphicsLog("VG mesh nodes: variant %u unavailable: %s\n", index, error.c_str());
+                    break; // 1 フレームに作るのは 1 つまで
                 }
                 stats.Error.clear();
-                result.Result->RequestedKey = pending.Key;
-                result.Result->RequestedMaterials = pending.Materials;
+                graph->RequestedKey = pending.Key;
+                graph->RequestedMaterials = pending.Materials;
                 Retire(std::move(state.Graphs[index]));
-                state.Graphs[index] = std::move(result.Result);
+                state.Graphs[index] = std::move(graph);
                 stats.Ready = true;
                 stats.Slots = static_cast<uint32_t>(state.Graphs[index]->Materials.size()) + 1u;
                 stats.BackingBytes = state.Graphs[index]->BackingBytes;
                 WriteGraphicsLog("VG mesh nodes: variant %u ready (slots %u, backing %llu bytes, %.1f ms)\n", index,
                                  stats.Slots, stats.BackingBytes, stats.BuildMilliseconds);
+                break; // 1 フレームに作るのは 1 つまで（作成は重く、残りは次のフレーム）
             }
         }
 
@@ -416,8 +475,9 @@ namespace VirtualGeometryMeshNodes
                 pending.Key.push_back(slot.Pixel.Get());
                 pending.Materials.push_back(slot.Material);
             }
+            pending.Slots = std::move(slots);
             state.Stats.Variants[index].Building = true;
-            pending.Future = std::async(std::launch::async, Build, variant, std::move(slots), state.Desc);
+            pending.Future = std::async(std::launch::async, Compile, variant, pending.Materials);
         }
 
         // 登録済みの PS のうち、MaterialGraphSpecialization が破棄した PSO（参照が自分だけ）を捨てる
@@ -474,33 +534,6 @@ namespace VirtualGeometryMeshNodes
             }
             return true;
         }
-
-        bool EnsureInputRing()
-        {
-            auto& state = Data();
-            if (state.InputMapped)
-            {
-                return true;
-            }
-            const CD3DX12_HEAP_PROPERTIES heap(D3D12_HEAP_TYPE_UPLOAD);
-            const CD3DX12_RESOURCE_DESC buffer =
-                CD3DX12_RESOURCE_DESC::Buffer(UINT64(kInputFrames) * kInputsPerFrame * kInputStride);
-            if (FAILED(GraphicsDevice::GetDevice()->CreateCommittedResource(
-                    &heap, D3D12_HEAP_FLAG_NONE, &buffer, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
-                    IID_PPV_ARGS(&state.InputRing))))
-            {
-                return false;
-            }
-            state.InputRing->SetName(L"Virtual Geometry Mesh Nodes GPU Input");
-            const D3D12_RANGE noRead{0, 0};
-            if (FAILED(state.InputRing->Map(0, &noRead, reinterpret_cast<void**>(&state.InputMapped))))
-            {
-                state.InputRing.Reset();
-                state.InputMapped = nullptr;
-                return false;
-            }
-            return true;
-        }
     } // namespace
 
     void Configure(const PipelineDesc& desc)
@@ -549,6 +582,15 @@ namespace VirtualGeometryMeshNodes
             {
                 state.Options.Enabled = atoi(value) != 0;
             }
+            // 前回の起動が CreateStateObject の途中で落ちていたら、今回は無効で始める（UI から再び有効にできる）
+            std::error_code markerError;
+            if (std::filesystem::exists(CreationMarkerPath(), markerError))
+            {
+                std::filesystem::remove(CreationMarkerPath(), markerError);
+                state.Options.Enabled = false;
+                state.CrashNote = "前回の起動でステートオブジェクトの作成中に異常終了したため、mesh nodes を無効にしました";
+                WriteGraphicsLog("VG mesh nodes: previous CreateStateObject crashed; disabled for this run\n");
+            }
         }
         auto& stats = state.Stats;
         stats.ActiveThisFrame = false;
@@ -567,9 +609,10 @@ namespace VirtualGeometryMeshNodes
         }
         if (!state.Options.Enabled)
         {
-            stats.Reason = "無効（従来のマテリアルビンで描画）";
+            stats.Reason = state.CrashNote.empty() ? "無効（従来のマテリアルビンで描画）" : state.CrashNote;
             return false;
         }
+        state.CrashNote.clear(); // UI から有効に戻した
         if (!state.Configured)
         {
             stats.Reason = "メッシュシェーダーのパイプラインが未初期化";
@@ -577,7 +620,7 @@ namespace VirtualGeometryMeshNodes
         }
         if (maxClusters > MaxClusters)
         {
-            stats.Reason = "Max selected clusters が振り分けノードの上限（16,776,960）を超えています";
+            stats.Reason = "Max selected clusters が振り分けノードの上限（4,194,240 = 131070 x 32 チャンク）を超えています（従来のマテリアルビンで描画）";
             return false;
         }
 
@@ -630,11 +673,11 @@ namespace VirtualGeometryMeshNodes
         return graph ? graph->Materials : Data().EmptyMaterials;
     }
 
-    bool DispatchPipline(ID3D12GraphicsCommandList* list, Variant variant, D3D12_GPU_VIRTUAL_ADDRESS gridRecord)
+    bool DispatchPipline(ID3D12GraphicsCommandList* list, Variant variant, uint32_t maxClusters)
     {
         auto& state = Data();
         const auto& graph = state.Graphs[Index(variant)];
-        if (!list || !graph || !gridRecord || !EnsureInputRing())
+        if (!list || !graph || maxClusters > MaxClusters)
         {
             ++state.Stats.FallbackDispatches;
             return false;
@@ -649,24 +692,6 @@ namespace VirtualGeometryMeshNodes
             ++state.Stats.FallbackDispatches;
             return false;
         }
-        const UINT frame = GraphicsDevice::GetFrameIndex() % kInputFrames;
-        if (frame != state.InputFrame)
-        {
-            state.InputFrame = frame;
-            state.InputCursor = 0;
-        }
-        if (state.InputCursor >= kInputsPerFrame)
-        {
-            ++state.Stats.FallbackDispatches;
-            return false;
-        }
-        const UINT64 inputOffset = (UINT64(frame) * kInputsPerFrame + state.InputCursor++) * kInputStride;
-        D3D12_NODE_GPU_INPUT input{};
-        input.EntrypointIndex = graph->Entrypoint;
-        input.NumRecords = 1;
-        input.Records.StartAddress = gridRecord;
-        input.Records.StrideInBytes = sizeof(uint32_t) * 3;
-        memcpy(state.InputMapped + inputOffset, &input, sizeof(input));
 
         if (graph->Backing)
         {
@@ -684,10 +709,26 @@ namespace VirtualGeometryMeshNodes
             program.WorkGraph.BackingMemory.SizeInBytes = graph->BackingBytes;
         }
         graphList->SetProgram(&program);
+
+        // チャンク番号を CPU 入力で渡す（レコードは DispatchGraph の呼び出し時に複製される）。
+        // 実際の可視クラスター数は VGLaunch が GPU で読み、クラスターの無いチャンクは何もしない
+        const uint32_t chunks = (std::max)(1u, (maxClusters + ChunkClusters - 1) / ChunkClusters);
+        std::array<uint32_t, MaxChunks> records{};
+        for (uint32_t chunk = 0; chunk < chunks; ++chunk)
+        {
+            records[chunk] = chunk;
+        }
         D3D12_DISPATCH_GRAPH_DESC dispatch{};
-        dispatch.Mode = D3D12_DISPATCH_MODE_NODE_GPU_INPUT;
-        dispatch.NodeGPUInput = state.InputRing->GetGPUVirtualAddress() + inputOffset;
+        dispatch.Mode = D3D12_DISPATCH_MODE_NODE_CPU_INPUT;
+        dispatch.NodeCPUInput.EntrypointIndex = graph->Entrypoint;
+        dispatch.NodeCPUInput.NumRecords = chunks;
+        dispatch.NodeCPUInput.pRecords = records.data();
+        dispatch.NodeCPUInput.RecordStrideInBytes = sizeof(uint32_t);
         graphList->DispatchGraph(&dispatch);
+        if (state.Stats.Dispatches == 0)
+        {
+            WriteGraphicsLog("VG mesh nodes: first DispatchGraph (variant %u, chunks %u)\n", Index(variant), chunks);
+        }
         ++state.Stats.Dispatches;
         return true;
     }
@@ -761,12 +802,6 @@ namespace VirtualGeometryMeshNodes
         }
         state.Graphs = {};
         state.RetiredGraphs.clear();
-        if (state.InputRing && state.InputMapped)
-        {
-            state.InputRing->Unmap(0, nullptr);
-        }
-        state.InputRing.Reset();
-        state.InputMapped = nullptr;
         state.Configured = false;
         state.Desc = {};
         state.Failed = {};

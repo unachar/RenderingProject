@@ -18,7 +18,12 @@ namespace VirtualGeometryMeshNodes
     // 区画の数（汎用 + 専用 PSO の上限）。VirtualGeometryMeshNodes.hlsl の VG_SLOT_ARRAY_SIZE と一致させる
     inline constexpr uint32_t MaxSlots = 65;
     // トラバーサルの引数は x ≤ 65535、y = 切り上げ。振り分けノードの [NodeMaxDispatchGrid(65535, 256, 1)] に収まる件数
-    inline constexpr uint32_t MaxClusters = 65535u * 256u;
+    // クラスターは 131070 個（振り分けノードの起動グリッド 65535 x 2）ずつのチャンクで処理する。
+    // グリッドをこれ以上大きく宣言すると、NVIDIA のプレビュードライバーが CreateStateObject 中にデバイスを削除する
+    // （VirtualGeometryMeshNodes.hlsl の VG_CHUNK_CLUSTERS と一致させる）
+    inline constexpr uint32_t ChunkClusters = 65535u * 2u;
+    inline constexpr uint32_t MaxChunks = 32;
+    inline constexpr uint32_t MaxClusters = ChunkClusters * MaxChunks;
 
     enum class Variant : uint32_t
     {
@@ -31,7 +36,9 @@ namespace VirtualGeometryMeshNodes
     struct Settings
     {
         bool Enabled = true;
-        bool Specialization = true; // 専用 PSO のピクセルシェーダーを区画に組み込む
+        // 専用 PSO のピクセルシェーダーを区画に組み込む（実験的。PS の改名と mesh launch の上書きを使う。
+        // 実機ではまだ確認していないため既定は無効）
+        bool Specialization = false;
     };
 
     struct VariantStatistics
@@ -88,9 +95,10 @@ namespace VirtualGeometryMeshNodes
     bool BeginFrame(const std::vector<MaterialGraphSpecialization::NativeMaterial>& specialized, bool overdrawView,
                     uint32_t maxClusters);
     bool Ready(Variant variant);
-    // ルート引数・描画先・ビューポートを設定した状態で呼ぶ。gridRecord = トラバーサルの DispatchMesh 引数（uint3）の GPU アドレス。
+    // ルート引数・描画先・ビューポートを設定した状態で呼ぶ。maxClusters = トラバーサルの可視クラスター数の上限
+    // （チャンク数を決める。実際の件数は GPU が読む）。
     // false なら何も記録していない（呼び出し側が従来の ExecuteIndirect で描く）
-    bool DispatchPipline(ID3D12GraphicsCommandList* list, Variant variant, D3D12_GPU_VIRTUAL_ADDRESS gridRecord);
+    bool DispatchPipline(ID3D12GraphicsCommandList* list, Variant variant, uint32_t maxClusters);
     // このフレームで実際に組み込んでいる専用マテリアル（区画 k + 1 = Materials[k]）
     const std::vector<uint32_t>& SpecializedMaterials();
 

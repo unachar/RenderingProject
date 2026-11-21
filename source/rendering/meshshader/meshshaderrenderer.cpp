@@ -1104,14 +1104,12 @@ namespace MeshShaderRenderer
                     meshNodes ? (velocity ? "Nanite Velocity Mesh Nodes" : "Nanite Mesh Nodes")
                               : (velocity ? "Nanite Velocity Mesh Shader" : "Nanite Mesh Shader"),
                     commands);
-                // mesh nodes：トラバーサルの DispatchMesh 引数を GPU 入力レコードにして DispatchGraph 1 回で描く。
-                // 記録できなかったとき（入力の置き場所が足りないなど）は下の従来の ExecuteIndirect で描く
+                // mesh nodes：可視クラスターをチャンク単位で DispatchGraph 1 回にまとめて描く（件数は GPU が読む）。
+                // 記録できなかったとき（クラスター数の上限を超えたなど）は下の従来の ExecuteIndirect で描く
                 const bool graphDispatched =
                     meshNodes &&
                     VirtualGeometryMeshNodes::DispatchPipline(
-                        commands, nodeVariant,
-                        VirtualGeometryTraversal::ArgumentBuffer(phase).Resource()->GetGPUVirtualAddress() +
-                            VirtualGeometryTraversal::ArgumentOffset(phase));
+                        commands, nodeVariant, VirtualGeometryTraversal::GetSettings().MaxSelectedClusters);
                 if (graphDispatched)
                 {
                     // DispatchGraph で描画済み

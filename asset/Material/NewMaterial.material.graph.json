@@ -1,26 +1,11 @@
 {
-  "editor" : "{\"nodes\":{\"node:1\":{\"location\":{\"x\":720,\"y\":40}},\"node:26\":{\"location\":{\"x\":40,\"y\":0}},\"node:29\":{\"location\":{\"x\":40,\"y\":150}},\"node:31\":{\"location\":{\"x\":40,\"y\":250}},\"node:38\":{\"location\":{\"x\":78,\"y\":524}}},\"selection\":null,\"view\":{\"scroll\":{\"x\":265.99993896484375,\"y\":200},\"visible_rect\":{\"max\":{\"x\":580.80010986328125,\"y\":552.00006103515625},\"min\":{\"x\":212.800033569335938,\"y\":160.000030517578125}},\"zoom\":1.2499997615814209}}",
+  "editor" : "{\"nodes\":{\"node:1\":{\"location\":{\"x\":720,\"y\":40}},\"node:38\":{\"location\":{\"x\":249,\"y\":470}}},\"selection\":null,\"view\":{\"scroll\":{\"x\":-16.4999542236328125,\"y\":436.000030517578125},\"visible_rect\":{\"max\":{\"x\":1057.3333740234375,\"y\":835.3333740234375},\"min\":{\"x\":-10.6666669845581055,\"y\":291.333343505859375}},\"zoom\":1.5}}",
   "links" : 
   [
     {
-      "id" : 28,
-      "source" : 27,
-      "target" : 2
-    },
-    {
-      "id" : 33,
-      "source" : 30,
-      "target" : 3
-    },
-    {
-      "id" : 34,
-      "source" : 32,
-      "target" : 4
-    },
-    {
-      "id" : 43,
-      "source" : 42,
-      "target" : 6
+      "id" : 48,
+      "source" : 47,
+      "target" : 22
     }
   ],
   "nodeNames" : 2,
@@ -78,95 +63,25 @@
       ]
     },
     {
-      "id" : 26,
-      "inputs" : [],
-      "kind" : "Color Parameter",
-      "name" : "Base Color",
-      "output" : 27,
-      "position" : 
-      [
-        40.0,
-        0.0
-      ],
-      "size" : 
-      [
-        400.0,
-        250.0
-      ],
-      "texture" : "guid:0000000000000000",
-      "value" : 
-      [
-        1.0,
-        1.0,
-        1.0,
-        1.0
-      ]
-    },
-    {
-      "id" : 29,
-      "inputs" : [],
-      "kind" : "Scalar Parameter",
-      "name" : "Metallic",
-      "output" : 30,
-      "position" : 
-      [
-        40.0,
-        150.0
-      ],
-      "size" : 
-      [
-        400.0,
-        250.0
-      ],
-      "texture" : "guid:0000000000000000",
-      "value" : 
-      [
-        0.0,
-        0.0,
-        0.0,
-        0.0
-      ]
-    },
-    {
-      "id" : 31,
-      "inputs" : [],
-      "kind" : "Scalar Parameter",
-      "name" : "Roughness",
-      "output" : 32,
-      "position" : 
-      [
-        40.0,
-        250.0
-      ],
-      "size" : 
-      [
-        400.0,
-        250.0
-      ],
-      "texture" : "guid:0000000000000000",
-      "value" : 
-      [
-        0.5,
-        0.0,
-        0.0,
-        0.0
-      ]
-    },
-    {
       "id" : 38,
       "inputs" : 
       [
         39,
         40,
-        41
+        41,
+        42,
+        43,
+        44,
+        45,
+        46
       ],
-      "kind" : "Constant3Vector",
-      "name" : "Constant3Vector",
-      "output" : 42,
+      "kind" : "Fractal Noise",
+      "name" : "Fractal Noise",
+      "output" : 47,
       "position" : 
       [
-        78.0,
-        524.0
+        249.0,
+        470.0
       ],
       "size" : 
       [
@@ -176,9 +91,9 @@
       "texture" : "guid:0000000000000000",
       "value" : 
       [
-        1.0,
         0.0,
         0.0,
+        1337.0,
         0.0
       ]
     }
@@ -187,11 +102,11 @@
   {
     "alphaCutoff" : -1.0,
     "autoBake" : true,
-    "bakeResolution" : 512,
+    "bakeResolution" : 4096,
     "bakeTime" : 0.0,
     "cull" : 0,
     "liveRate" : 30.0,
-    "liveResolution" : 256,
+    "liveResolution" : 64,
     "liveUpdate" : true,
     "materialMode" : 0,
     "runtimeEvaluation" : true,
