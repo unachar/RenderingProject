@@ -79,7 +79,7 @@ EntityID Camera::CreateGameCamera(const string& name, XMFLOAT3 position, XMFLOAT
 
 EntityID Camera::GetCameraEntity()
 {
-    if (ProjectManager::IsPlaying())
+    if (ProjectManager::IsPlaying() && !ProjectManager::UsesEditorCamera())
     {
         const EntityID gameCamera = GetGameCameraEntity();
         if (gameCamera != g_kINVALID_ENTITY)

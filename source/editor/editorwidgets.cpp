@@ -378,29 +378,27 @@ namespace EditorWidgets
         ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(0.025f, 0.027f, 0.030f, 1.00f));
         ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, ImVec4(0.050f, 0.055f, 0.064f, 1.00f));
         ImGui::PushStyleColor(ImGuiCol_FrameBgActive, ImVec4(0.070f, 0.082f, 0.100f, 1.00f));
-        if (ImGui::BeginTable("AxisFloat3", defaults ? 5 : 4, ImGuiTableFlags_SizingStretchProp))
         {
-            const char* axisIds[3] = {"##R", "##G", "##B"};
+            // テーブルは列の重みが保存・再配分されて幅が不揃いになるため、毎フレーム均等幅を計算して手動配置する
+            const float spacing = 3.0f;
+            const float barWidth = 3.0f;
+            const float barGap = 2.0f;
+            const float height = ImGui::GetFrameHeight();
+            const float avail = ImGui::GetContentRegionAvail().x;
+            const float resetWidth = defaults ? height : 0.0f;
+            const int gapCount = defaults ? 4 : 3;
+            const float labelWidth = std::clamp(avail * 0.30f, 40.0f, 82.0f);
+            const float fieldCell =
+                std::max(24.0f, (avail - labelWidth - resetWidth - spacing * gapCount) / 3.0f);
+            const float dragWidth = std::max(8.0f, fieldCell - barWidth - barGap);
+
             const ImU32 axisColors[3] = {ImGui::GetColorU32(ImVec4(0.86f, 0.18f, 0.14f, 1.00f)),
                                          ImGui::GetColorU32(ImVec4(0.24f, 0.68f, 0.25f, 1.00f)),
                                          ImGui::GetColorU32(ImVec4(0.18f, 0.42f, 0.86f, 1.00f))};
+            const char* axisIds[3] = {"##R", "##G", "##B"};
 
-            ImGui::TableSetupColumn("Label", ImGuiTableColumnFlags_WidthFixed, 82.0f);
-            ImGui::TableSetupColumn("R", ImGuiTableColumnFlags_WidthStretch);
-            ImGui::TableSetupColumn("G", ImGuiTableColumnFlags_WidthStretch);
-            ImGui::TableSetupColumn("B", ImGuiTableColumnFlags_WidthStretch);
-            if (defaults)
+            ImGui::InvisibleButton("##AxisLabel", ImVec2(labelWidth, height));
             {
-                ImGui::TableSetupColumn("Reset", ImGuiTableColumnFlags_WidthFixed, ImGui::GetFrameHeight());
-            }
-            ImGui::TableNextRow();
-
-            ImGui::TableSetColumnIndex(0);
-            {
-                const float width = ImGui::GetContentRegionAvail().x;
-                const float height = ImGui::GetFrameHeight();
-                ImGui::InvisibleButton("##AxisLabel", ImVec2(width, height));
-
                 ImDrawList* drawList = ImGui::GetWindowDrawList();
                 const ImVec2 min = ImGui::GetItemRectMin();
                 const ImVec2 max = ImGui::GetItemRectMax();
@@ -408,9 +406,11 @@ namespace EditorWidgets
                 drawList->AddRect(min, max, ImGui::GetColorU32(ImVec4(0.18f, 0.19f, 0.20f, 1.00f)), 2.0f);
 
                 const float textY = min.y + (height - ImGui::GetTextLineHeight()) * 0.5f;
+                drawList->PushClipRect(min, ImVec2(max.x - 16.0f, max.y), true);
                 drawList->AddText(ImVec2(min.x + 8.0f, textY), ImGui::GetColorU32(ImGuiCol_Text), label);
+                drawList->PopClipRect();
 
-                const float arrowX = max.x - 13.0f;
+                const float arrowX = max.x - 9.0f;
                 const float arrowY = min.y + height * 0.5f - 1.0f;
                 drawList->AddTriangleFilled(ImVec2(arrowX - 4.0f, arrowY - 2.0f), ImVec2(arrowX + 4.0f, arrowY - 2.0f),
                                             ImVec2(arrowX, arrowY + 3.0f),
@@ -419,18 +419,17 @@ namespace EditorWidgets
 
             for (int i = 0; i < 3; ++i)
             {
-                ImGui::TableNextColumn();
-                const float height = ImGui::GetFrameHeight();
-                ImGui::Dummy(ImVec2(3.0f, height));
+                ImGui::SameLine(0.0f, spacing);
+                ImGui::Dummy(ImVec2(barWidth, height));
                 ImGui::GetWindowDrawList()->AddRectFilled(ImGui::GetItemRectMin(), ImGui::GetItemRectMax(),
                                                           axisColors[i], 1.0f);
-                ImGui::SameLine(0.0f, 2.0f);
-                ImGui::SetNextItemWidth(-FLT_MIN);
+                ImGui::SameLine(0.0f, barGap);
+                ImGui::SetNextItemWidth(dragWidth);
                 changed |= ImGui::DragFloat(axisIds[i], &values[i], speed, minValue, maxValue, "%.3f");
             }
             if (defaults)
             {
-                ImGui::TableNextColumn();
+                ImGui::SameLine(0.0f, spacing);
                 const bool modified = fabsf(values[0] - defaults[0]) > 1e-5f || fabsf(values[1] - defaults[1]) > 1e-5f ||
                                       fabsf(values[2] - defaults[2]) > 1e-5f;
                 if (ResetButton("##Reset", modified))
@@ -441,7 +440,6 @@ namespace EditorWidgets
                     changed = true;
                 }
             }
-            ImGui::EndTable();
         }
         ImGui::PopStyleColor(3);
         ImGui::PopStyleVar(3);

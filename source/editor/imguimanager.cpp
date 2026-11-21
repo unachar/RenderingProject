@@ -30,6 +30,8 @@
 #include "physicssystem.h"
 #include "systemmanager.h"
 #include "timelinesystem.h"
+#include "editorqol.h"
+#include "editorscenenavigation.h"
 #include <fstream>
 #include <sstream>
 #include <iomanip>
@@ -253,7 +255,14 @@ void ImGuiManager::Update()
     ValidateEditorObjects();
     MaterialValidation::InjectDragPayload();
     ImGuizmo::BeginFrame();
-    DebugSystem::SetShowLightDebug(m_ShowLightDebug);
+    // G（ゲームビュー）の間はライトの可視化も隠す
+    DebugSystem::SetShowLightDebug(m_ShowLightDebug && !EditorSceneNavigation::GameView());
+    static bool qolInitialized = false;
+    if (!qolInitialized)
+    {
+        EditorQol::Initialize();
+        qolInitialized = true;
+    }
 
     ImGuiIO& io = ImGui::GetIO();
     if (!NiagaraWindow::HasFocus() && !io.WantTextInput && io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_Z, false))
@@ -359,6 +368,41 @@ void ImGuiManager::Update()
             ProjectManager::TogglePlay();
         }
     }
+    // UE の再生操作：Alt+P 再生 / Alt+S シミュレート / Esc 停止 / F8 Eject / Pause 一時停止
+    if (!io.WantTextInput && !NiagaraWindow::HasFocus())
+    {
+        const bool popupOpen = ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel);
+        if (io.KeyAlt && !io.KeyCtrl && !io.KeyShift && ImGui::IsKeyPressed(ImGuiKey_P, false))
+        {
+            if (!ProjectManager::IsPlaying())
+            {
+                ProjectManager::Play();
+            }
+            else if (ProjectManager::IsPaused())
+            {
+                ProjectManager::TogglePause();
+            }
+        }
+        if (io.KeyAlt && !io.KeyCtrl && !io.KeyShift && ImGui::IsKeyPressed(ImGuiKey_S, false) &&
+            !ProjectManager::IsPlaying())
+        {
+            ProjectManager::Simulate();
+        }
+        if (ProjectManager::IsPlaying() && !popupOpen && !io.KeyCtrl && !io.KeyAlt &&
+            ImGui::IsKeyPressed(ImGuiKey_Escape, false) && m_RenamingEntity == g_kINVALID_ENTITY &&
+            !EditorShell::IsPieOpen())
+        {
+            ProjectManager::Stop();
+        }
+        if (ProjectManager::IsPlaying() && ImGui::IsKeyPressed(ImGuiKey_F8, false))
+        {
+            ProjectManager::ToggleEject();
+        }
+        if (ProjectManager::IsPlaying() && ImGui::IsKeyPressed(ImGuiKey_Pause, false))
+        {
+            ProjectManager::TogglePause();
+        }
+    }
     if (canSwitchGizmo && !io.KeyCtrl && !io.KeyAlt && m_SelectedEntity != g_kINVALID_ENTITY &&
         Registry::IsAlive(m_SelectedEntity) && ComponentManager::HasComponent<NameComponent>(m_SelectedEntity) &&
         !m_AssetBrowserFocused && // アセットブラウザにフォーカスがある間の F2 はアセットのリネーム
@@ -415,8 +459,11 @@ void ImGuiManager::Update()
     //  ・フレーム間の速い動きでも外に出ないよう、OS のカーソル範囲もビューポートの矩形に制限する
     //  ・離すと制限を解除し、カーソルは押した位置に表示される
     UpdateRightLookCursorLock();
-    if (m_IsSceneViewHovered)
+    if (m_IsSceneViewHovered || EditorSceneNavigation::LeftDrag().BoxReleased)
         PickEntityFromMouse();
+    // 独自 QOL：選択履歴 / ブックマーク / End（接地）/ K（再生中の変更を保持）
+    EditorQol::HandleShortcuts();
+    EditorQol::Update();
     DrawPrimitiveSettingsWindow();
     DrawRenderFeatureWindows();
     DrawMaterialAssetClosePrompt();

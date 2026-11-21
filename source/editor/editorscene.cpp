@@ -36,6 +36,7 @@
 #include "renderconfiguration.h"
 #include "editorvisibility.h"
 #include "editoricons.h"
+#include "editorqol.h"
 #include <fstream>
 #include <future>
 #include <thread>
@@ -47,6 +48,7 @@
 #include <cctype>
 #include <cmath>
 #include <unordered_set>
+#include <set>
 #include <functional>
 #include <DirectXCollision.h>
 #include <ImGuizmo.h>
@@ -128,7 +130,11 @@ void ImGuiManager::DrawSceneViewWindow()
     // 修正：ギズモの上で左ドラッグすると、ImGui がウィンドウ本体のドラッグ（ウィンドウ移動 / ドック解除）を
     // 開始してギズモ操作と競合していた。前フレームでギズモにカーソルが乗っていた / 操作中ならウィンドウ移動を止める。
     static bool gizmoHotLastFrame = false;
-    const ImGuiWindowFlags sceneFlags = gizmoHotLastFrame || ImGuizmo::IsUsingAny() ? ImGuiWindowFlags_NoMove : 0;
+    // UE 操作の左ドラッグ（前後移動・旋回 / 矩形選択）でもウィンドウが動かないようにする
+    const ImGuiWindowFlags sceneFlags = gizmoHotLastFrame || ImGuizmo::IsUsingAny() || previousHovered ||
+                                                EditorSceneNavigation::LeftDrag().Active
+                                            ? ImGuiWindowFlags_NoMove
+                                            : 0;
     const bool expanded = EditorWindowRegistry::BeginEditorWindow("シーンビュー", &m_ShowSceneViewWindow, sceneFlags);
     ImGui::PopStyleVar();
     if (!expanded)
@@ -143,6 +149,7 @@ void ImGuiManager::DrawSceneViewWindow()
 
     const auto& preferences = EditorPreferences::Get();
     const bool sceneFocused = ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows);
+    m_SceneViewFocused = sceneFocused;
     if (sceneFocused && !ImGui::GetIO().WantTextInput && !ImGui::IsAnyItemActive() && !ImGuizmo::IsUsingAny() &&
         ImGui::IsKeyPressed(ImGuiKey_Delete, false))
     {
@@ -234,6 +241,7 @@ void ImGuiManager::DrawSceneViewWindow()
     }
     const bool thisHovered = ImGui::IsItemHovered();
     m_IsSceneViewHovered = thisHovered;
+    const bool gameView = EditorSceneNavigation::GameView();
     // ドロップ先はどちらも Image（直前のアイテム）。後続の InvisibleButton より前に処理する
     DrawMaterialDropTarget();
     if (ImGui::BeginDragDropTarget())
@@ -253,8 +261,11 @@ void ImGuiManager::DrawSceneViewWindow()
     }
 
     ImDrawList* drawList = ImGui::GetWindowDrawList();
-    VirtualGeometryDebug::DrawViewport(drawList, cursor, imageSize, m_SelectedEntity);
-    NiagaraScene::DrawBoundsGrid(drawList, cursor, imageSize, m_SelectedEntity);
+    if (!gameView)
+    {
+        VirtualGeometryDebug::DrawViewport(drawList, cursor, imageSize, m_SelectedEntity);
+        NiagaraScene::DrawBoundsGrid(drawList, cursor, imageSize, m_SelectedEntity);
+    }
     ImGuizmo::SetID(static_cast<int>(ImGui::GetID("SceneTransformGizmo")));
     DrawTransformGizmo();
     // 修正：ホバー判定を Image に限定しない（ギズモの軸が画像の端からはみ出しても掴めるように）
@@ -262,18 +273,23 @@ void ImGuiManager::DrawSceneViewWindow()
     // ツールバーの上でドラッグしてもウィンドウが動かないようにする
     gizmoHotLastFrame = gizmoHot || toolbarHoveredLastFrame;
     m_SceneGizmoCapturesMouse |= gizmoHot;
-    if (preferences.ShowViewportStats)
+    if (preferences.ShowViewportStats && !gameView)
     {
         EditorSceneNavigation::DrawOverlay(drawList, ImVec2(cursor.x, cursor.y + toolbarHeight),
                                            ImVec2(imageSize.x, (std::max)(1.0f, imageSize.y - toolbarHeight)));
     }
     // 右上のナビゲーションギズモ（軸クリックで視点切り替え / ドラッグでオービット）。ツールバーの下に置く
-    m_SceneGizmoCapturesMouse |= EditorShell::DrawNavigationGizmo(
-        drawList, ImVec2(cursor.x, cursor.y + toolbarHeight),
-        ImVec2(imageSize.x, (std::max)(1.0f, imageSize.y - toolbarHeight)));
+    if (!gameView)
+    {
+        m_SceneGizmoCapturesMouse |= EditorShell::DrawNavigationGizmo(
+            drawList, ImVec2(cursor.x, cursor.y + toolbarHeight),
+            ImVec2(imageSize.x, (std::max)(1.0f, imageSize.y - toolbarHeight)));
+        // ピン留めしたプロパティ（独自 QOL）。ビューポート右下に小さく重ねる
+        m_SceneGizmoCapturesMouse |= EditorQol::DrawViewportPinnedPanel(cursor, imageSize);
+    }
 
     // #3 左下の XYZ 軸（UE と同じ。カメラの向きに合わせて回る）
-    if (preferences.ShowViewportAxis)
+    if (preferences.ShowViewportAxis && !gameView)
     {
         XMMATRIX view, projection;
         Camera::GetCameraMatrices(Camera::GetCameraEntity(), view, projection);
@@ -344,13 +360,31 @@ void ImGuiManager::DrawSceneViewWindow()
         const ImVec4 color = ProjectManager::IsPaused() ? EditorPreferences::Warning() : EditorPreferences::Success();
         drawList->AddRect(cursor, ImVec2(cursor.x + imageSize.x, cursor.y + imageSize.y), ImGui::GetColorU32(color),
                           0.0f, 0, 2.0f * preferences.UiScale);
+        // 実行モードの表示（下端中央）。Simulate / Eject 中はエディターカメラで操作できることを示す
+        const char* mode = ProjectManager::IsSimulating() ? "シミュレート中  ・  Esc: 停止  ・  K: 選択の変更を保持"
+                           : ProjectManager::IsEjected()  ? "Eject 中（F8 でプレイヤーへ戻る）  ・  K: 選択の変更を保持"
+                                                          : "プレイ中  ・  F8: Eject  ・  Esc: 停止";
+        const ImVec2 textSize = ImGui::CalcTextSize(mode);
+        const float pad = 6.0f * preferences.UiScale;
+        const ImVec2 boxMin(cursor.x + (imageSize.x - textSize.x) * 0.5f - pad,
+                            cursor.y + imageSize.y - textSize.y - pad * 3.0f);
+        const ImVec2 boxMax(boxMin.x + textSize.x + pad * 2.0f, boxMin.y + textSize.y + pad);
+        drawList->AddRectFilled(boxMin, boxMax, ImGui::GetColorU32(EditorPreferences::OverlayBg()), 4.0f);
+        drawList->AddText(ImVec2(boxMin.x + pad, boxMin.y + pad * 0.5f), ImGui::GetColorU32(color), mode);
+    }
+    if (gameView)
+    {
+        const char* label = "ゲームビュー (G)";
+        const ImVec2 size = ImGui::CalcTextSize(label);
+        drawList->AddText(ImVec2(cursor.x + imageSize.x - size.x - 10.0f, cursor.y + imageSize.y - size.y - 8.0f),
+                          ImGui::GetColorU32(EditorPreferences::TextDim()), label);
     }
 
     if (showHintLine)
     {
         ImGui::SetCursorPos(ImVec2(imageCursor.x, imageCursor.y + available.y + ImGui::GetStyle().ItemSpacing.y));
-        ImGui::TextDisabled("左: 選択 / 右ドラッグ+WASD: 飛行 / 中ドラッグ: パン / Alt+左: 回転 / ホイール: ズーム / F: "
-                            "フォーカス / Z: パイ / Shift+A: 追加");
+        ImGui::TextDisabled("クリック: 選択 / 左ドラッグ: 前後・旋回 / 右ドラッグ+WASD: 飛行 / 左右・中ドラッグ: パン / "
+                            "Alt+左: 回転 / Ctrl+Alt+左: 矩形選択 / F: フォーカス / G: ゲームビュー");
     }
     else
     {
@@ -374,7 +408,7 @@ void ImGuiManager::UpdateSceneNavigation()
 
 void ImGuiManager::DrawTransformGizmo()
 {
-    if (m_GizmoOperation == 3)
+    if (m_GizmoOperation == 3 || EditorSceneNavigation::GameView() || EditorSceneNavigation::IsLeftNavigating())
     {
         return; // ハンドツール：ギズモを出さない（行列の取得・計算もしない）
     }
@@ -428,6 +462,13 @@ void ImGuiManager::DrawTransformGizmo()
     const float* snap = EditorShell::GizmoSnap(m_GizmoOperation);
     const bool manipulated =
         ImGuizmo::Manipulate(&viewMatrix._11, &projectionMatrix._11, operation, mode, &modelMatrix._11, nullptr, snap);
+    // Alt を押しながらギズモをドラッグし始めたら、複製して複製側を動かす（UE と同じ）
+    const bool usingGizmo = ImGuizmo::IsUsing();
+    if (usingGizmo && !m_GizmoWasUsing && ImGui::GetIO().KeyAlt && !ProjectManager::IsPlaying())
+    {
+        DuplicateSelectionForGizmoDrag();
+    }
+    m_GizmoWasUsing = usingGizmo;
     if (!manipulated)
     {
         return;
@@ -655,6 +696,20 @@ void ImGuiManager::DrawPrimitiveSettingsWindow()
     }
 }
 
+// 「新しいフォルダー」「新しいフォルダー 2」…で重ならない名前を作る（parent が空ならルート）
+static string MakeUniqueFolderName(const vector<string>& existing, const string& parent)
+{
+    const string prefix = parent.empty() ? string() : parent + "/";
+    for (int index = 1;; ++index)
+    {
+        const string name = prefix + (index == 1 ? string("新しいフォルダー") : "新しいフォルダー " + to_string(index));
+        if (find(existing.begin(), existing.end(), name) == existing.end())
+        {
+            return name;
+        }
+    }
+}
+
 void ImGuiManager::DrawHierarchyWindow()
 {
     SyncEntitySelection();
@@ -817,6 +872,32 @@ void ImGuiManager::DrawHierarchyWindow()
             }
         }
     };
+    // ---- フォルダー（UE のアウトライナーと同じくエディター専用。ルートのオブジェクトだけが入る）
+    set<string> folderSet;
+    auto addFolderPath = [&](const string& path) {
+        for (size_t slash = path.find('/'); slash != string::npos; slash = path.find('/', slash + 1))
+        {
+            folderSet.insert(path.substr(0, slash));
+        }
+        if (!path.empty())
+        {
+            folderSet.insert(path);
+        }
+    };
+    for (EntityID entity : children[g_kINVALID_ENTITY])
+    {
+        if (ComponentManager::HasComponent<NameComponent>(entity))
+        {
+            addFolderPath(ComponentManager::GetComponentUnchecked<NameComponent>(entity).EditorFolder);
+        }
+    }
+    for (const string& empty : m_EmptyOutlinerFolders)
+    {
+        addFolderPath(empty);
+    }
+    const vector<string> outlinerFolders(folderSet.begin(), folderSet.end());
+    string folderMoveTarget;
+    bool folderMoveRequested = false;
     EntityID clicked = g_kINVALID_ENTITY;
     static EntityID pendingClick = g_kINVALID_ENTITY;
     static bool selectionDragged = false;
@@ -874,6 +955,22 @@ void ImGuiManager::DrawHierarchyWindow()
             const float textY = rowMin.y + (rowMax.y - rowMin.y - ImGui::GetTextLineHeight()) * 0.5f;
             ImDrawList* rowDraw = ImGui::GetWindowDrawList();
             rowDraw->AddText(ImVec2(rowMin.x + ImGui::GetTreeNodeToLabelSpacing(), textY), info.Color, info.Icon);
+            // 独自 QOL：保存時から変えた（●）/ 追加した（＋）オブジェクトの印。再生中は「停止後も保持」の印
+            const float markX = rowMin.x + ImGui::GetTreeNodeToLabelSpacing() - 4.0f * outlinerPreferences.UiScale;
+            const float markY = (rowMin.y + rowMax.y) * 0.5f;
+            if (ProjectManager::IsPlaying())
+            {
+                if (EditorQol::IsKeptOnStop(entity))
+                {
+                    rowDraw->AddText(ImVec2(rowMax.x - rowIconsWidth - ImGui::CalcTextSize("K").x - 8.0f, textY),
+                                     ImGui::GetColorU32(EditorPreferences::Success()), "K");
+                }
+            }
+            else if (const auto change = GetEntityChangeState(entity); change != EntityChangeState::None)
+            {
+                const ImU32 color = EditorPreferences::AccentU32(change == EntityChangeState::Added ? 0.6f : 1.0f);
+                rowDraw->AddCircleFilled(ImVec2(markX, markY), 2.5f * outlinerPreferences.UiScale, color);
+            }
             if (outlinerPreferences.ShowOutlinerTypeColumn)
             {
                 const float typeWidth = ImGui::CalcTextSize(info.Type).x;
@@ -928,6 +1025,44 @@ void ImGuiManager::DrawHierarchyWindow()
             if (ImGui::MenuItem("親を解除"))
             {
                 reparentRequested = true;
+            }
+            if (ImGui::BeginMenu("フォルダーへ移動"))
+            {
+                for (const string& folder : outlinerFolders)
+                {
+                    if (ImGui::MenuItem(folder.c_str()))
+                    {
+                        folderMoveTarget = folder;
+                        folderMoveRequested = true;
+                    }
+                }
+                if (!outlinerFolders.empty())
+                {
+                    ImGui::Separator();
+                }
+                if (ImGui::MenuItem("新しいフォルダーを作って移動"))
+                {
+                    folderMoveTarget = MakeUniqueFolderName(outlinerFolders, "");
+                    folderMoveRequested = true;
+                }
+                if (ImGui::MenuItem("フォルダーから出す（ルートへ）"))
+                {
+                    folderMoveTarget.clear();
+                    folderMoveRequested = true;
+                }
+                ImGui::EndMenu();
+            }
+            if (ProjectManager::IsPlaying())
+            {
+                if (ImGui::MenuItem("停止後も変更を保持", "K", EditorQol::IsKeptOnStop(entity)))
+                {
+                    EditorQol::ToggleKeepOnStop(entity);
+                }
+            }
+            else if (GetEntityChangeState(entity) == EntityChangeState::Modified &&
+                     ImGui::MenuItem("保存時の状態に戻す"))
+            {
+                RevertEntityToSaved(entity);
             }
             if (ImGui::MenuItem("削除（子も含む）", "Delete"))
             {
@@ -1007,9 +1142,127 @@ void ImGuiManager::DrawHierarchyWindow()
     }
     else
     {
+        // フォルダー → その直下のフォルダーとオブジェクト、最後にフォルダーに入っていないオブジェクト
+        auto folderOf = [](EntityID entity) -> const string& {
+            static const string kNone;
+            return ComponentManager::HasComponent<NameComponent>(entity)
+                       ? ComponentManager::GetComponentUnchecked<NameComponent>(entity).EditorFolder
+                       : kNone;
+        };
+        static string renamingFolder;
+        static char folderNameBuffer[128] = "";
+        std::function<void(const string&)> drawFolder = [&](const string& folder) {
+            const size_t slash = folder.rfind('/');
+            const string leaf = slash == string::npos ? folder : folder.substr(slash + 1);
+            ImGui::PushID(folder.c_str());
+            ImGui::PushStyleColor(ImGuiCol_Text, EditorPreferences::Favorite());
+            const bool open = ImGui::TreeNodeEx("##Folder", ImGuiTreeNodeFlags_SpanAvailWidth | ImGuiTreeNodeFlags_OpenOnArrow,
+                                                "%s %s", EditorIcons::Folder(), leaf.c_str());
+            ImGui::PopStyleColor();
+            if (ImGui::BeginDragDropTarget())
+            {
+                if (ImGui::AcceptDragDropPayload("SCENE_ENTITIES"))
+                {
+                    folderMoveTarget = folder;
+                    folderMoveRequested = true;
+                }
+                ImGui::EndDragDropTarget();
+            }
+            if (ImGui::BeginPopupContextItem("FolderActions"))
+            {
+                if (ImGui::MenuItem("選択をこのフォルダーへ移動", nullptr, false, !m_SelectedEntities.empty()))
+                {
+                    folderMoveTarget = folder;
+                    folderMoveRequested = true;
+                }
+                if (ImGui::MenuItem("中のオブジェクトをすべて選択"))
+                {
+                    FinalizeUndoCaptureIfIdle(true);
+                    m_SelectedEntities.clear();
+                    for (EntityID entity : children[g_kINVALID_ENTITY])
+                    {
+                        const string& path = folderOf(entity);
+                        if (path == folder || path.starts_with(folder + "/"))
+                        {
+                            m_SelectedEntities.push_back(entity);
+                        }
+                    }
+                    m_SelectedEntity = m_SelectedEntities.empty() ? g_kINVALID_ENTITY : m_SelectedEntities.back();
+                }
+                if (ImGui::MenuItem("サブフォルダーを作成"))
+                {
+                    m_EmptyOutlinerFolders.push_back(MakeUniqueFolderName(outlinerFolders, folder));
+                }
+                if (ImGui::MenuItem("名前を変更"))
+                {
+                    renamingFolder = folder;
+                    snprintf(folderNameBuffer, sizeof(folderNameBuffer), "%s", leaf.c_str());
+                }
+                if (ImGui::MenuItem("フォルダーを削除（中身は上の階層へ）"))
+                {
+                    DeleteOutlinerFolder(folder);
+                }
+                ImGui::EndPopup();
+            }
+            if (renamingFolder == folder)
+            {
+                ImGui::SetNextItemWidth(-FLT_MIN);
+                if (ImGui::IsWindowAppearing() || !ImGui::IsAnyItemActive())
+                {
+                    ImGui::SetKeyboardFocusHere();
+                }
+                if (ImGui::InputText("##FolderName", folderNameBuffer, sizeof(folderNameBuffer),
+                                     ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_AutoSelectAll))
+                {
+                    string name = folderNameBuffer;
+                    std::replace(name.begin(), name.end(), '/', '_');
+                    if (!name.empty())
+                    {
+                        const string parent = slash == string::npos ? string() : folder.substr(0, slash + 1);
+                        RenameOutlinerFolder(folder, parent + name);
+                    }
+                    renamingFolder.clear();
+                }
+                if (ImGui::IsKeyPressed(ImGuiKey_Escape, false) ||
+                    (!ImGui::IsItemActive() && ImGui::IsMouseClicked(ImGuiMouseButton_Left) && !ImGui::IsItemHovered()))
+                {
+                    renamingFolder.clear();
+                }
+            }
+            if (open)
+            {
+                for (const string& sub : outlinerFolders)
+                {
+                    if (sub.size() > folder.size() + 1 && sub.starts_with(folder + "/") &&
+                        sub.find('/', folder.size() + 1) == string::npos)
+                    {
+                        drawFolder(sub);
+                    }
+                }
+                for (EntityID entity : children[g_kINVALID_ENTITY])
+                {
+                    if (folderOf(entity) == folder)
+                    {
+                        drawEntity(entity);
+                    }
+                }
+                ImGui::TreePop();
+            }
+            ImGui::PopID();
+        };
+        for (const string& folder : outlinerFolders)
+        {
+            if (folder.find('/') == string::npos)
+            {
+                drawFolder(folder);
+            }
+        }
         for (EntityID entity : children[g_kINVALID_ENTITY])
         {
-            drawEntity(entity);
+            if (folderOf(entity).empty())
+            {
+                drawEntity(entity);
+            }
         }
     }
     visibleCount = static_cast<int>(visible.size());
@@ -1059,6 +1312,10 @@ void ImGuiManager::DrawHierarchyWindow()
     {
         ReparentSelection(dropParent);
     }
+    if (folderMoveRequested)
+    {
+        MoveSelectionToFolder(folderMoveTarget);
+    }
     if (visibleCount == 0)
     {
         ImGui::TextWrapped("表示するオブジェクトがありません。検索条件を変更するか、+ 作成から追加してください。");
@@ -1070,6 +1327,14 @@ void ImGuiManager::DrawHierarchyWindow()
         {
             DrawPrimitiveCreationMenu();
             ImGui::EndMenu();
+        }
+        if (ImGui::MenuItem("新しいフォルダー"))
+        {
+            m_EmptyOutlinerFolders.push_back(MakeUniqueFolderName(outlinerFolders, ""));
+        }
+        if (ImGui::MenuItem("選択を新しいフォルダーへ", nullptr, false, !m_SelectedEntities.empty()))
+        {
+            MoveSelectionToFolder(MakeUniqueFolderName(outlinerFolders, ""));
         }
         ImGui::EndPopup();
     }
@@ -1510,7 +1775,14 @@ bool ImGuiManager::GetSceneViewRay(const ImVec2& sceneMouse, XMVECTOR& outOrigin
 void ImGuiManager::PickEntityFromMouse()
 {
     ImGuiIO& io = ImGui::GetIO();
-    if (!ImGui::IsMouseClicked(ImGuiMouseButton_Left) || io.KeyAlt || // Alt+左ドラッグはオービット操作
+    // UE と同じく、ドラッグせずに離したときだけ選択する（左ドラッグはカメラ操作 / Ctrl+Alt は矩形選択）
+    if (EditorSceneNavigation::LeftDrag().BoxReleased)
+    {
+        const auto& drag = EditorSceneNavigation::LeftDrag();
+        BoxSelectEntities(drag.BoxMin, drag.BoxMax, io.KeyShift);
+        return;
+    }
+    if (!EditorSceneNavigation::LeftDrag().ClickReleased || io.KeyAlt || // Alt+左ドラッグはオービット操作
         !m_IsSceneViewHovered || m_SceneGizmoCapturesMouse)
     {
         return;
@@ -2212,6 +2484,67 @@ namespace
     };
 
     IncrementalSceneHash g_TrackingHash;
+
+    // ---- 変更点の可視化（独自 QOL）：保存時点のエンティティごとの記録と、今のハッシュ
+    //  参照先は EntityID のまま（恒等写像）で書き出すので、ほかのエンティティの追加・削除で差分が出ない
+    unordered_map<EntityID, EntityID> g_TrackingIdentity;
+    unordered_map<EntityID, uint64_t> g_EntityHashes;   // 今の内容（変更判定の周回ごとに更新）
+    unordered_map<EntityID, uint64_t> g_BaselineHashes; // 保存 / 読み込み時点
+    unordered_map<EntityID, string> g_BaselineBodies;   // 保存 / 読み込み時点の記録（元に戻す / 差分の表示に使う）
+    bool g_BaselineValid = false;
+    bool g_BaselineStale = true;
+
+    uint64_t HashEntityStable(EntityID entity, const unordered_map<EntityID, EntityID>& identity)
+    {
+        uint64_t hash = 1469598103934665603ull;
+        SceneFile::Archive archive(hash);
+        archive.EntityMap = &identity;
+        VisitLiveEntity(archive, entity);
+        return hash;
+    }
+
+    unordered_map<EntityID, EntityID> MakeIdentityMap(const vector<EntityID>& entities)
+    {
+        unordered_map<EntityID, EntityID> identity;
+        identity.reserve(entities.size());
+        for (EntityID entity : entities)
+        {
+            identity[entity] = entity;
+        }
+        return identity;
+    }
+
+    void CaptureChangeBaseline(const vector<EntityID>& entities)
+    {
+        const auto identity = MakeIdentityMap(entities);
+        g_BaselineHashes.clear();
+        g_BaselineBodies.clear();
+        g_BaselineHashes.reserve(entities.size());
+        g_BaselineBodies.reserve(entities.size());
+        for (EntityID entity : entities)
+        {
+            if (!Registry::IsAlive(entity))
+            {
+                continue;
+            }
+            const uint64_t hash = HashEntityStable(entity, identity);
+            g_BaselineHashes[entity] = hash;
+            g_EntityHashes[entity] = hash;
+            StreamEntityBody(entity, identity, g_BaselineBodies[entity]);
+        }
+        g_BaselineValid = true;
+        g_BaselineStale = false;
+    }
+
+    bool ParseEntityBody(const string& body, Json::Value& out)
+    {
+        const string text = "{" + body + "}";
+        Json::CharReaderBuilder builder;
+        std::unique_ptr<Json::CharReader> reader(builder.newCharReader());
+        string errors;
+        return reader->parse(text.data(), text.data() + text.size(), &out, &errors) && out.isObject();
+    }
+
     bool g_SavedHashPending = false;
     uint64_t g_SavedHashRevision = 0;
     constexpr size_t kHashEntitiesPerFrame = 768;
@@ -2722,6 +3055,12 @@ void ImGuiManager::BeginSceneBaseline(double settleSeconds)
     }
     m_SceneSavedHash = ComputeSceneHash();
     m_SceneCurrentHash = m_SceneSavedHash;
+    g_BaselineValid = false;
+    g_BaselineStale = true;
+    EditorQol::OnSceneChanged(); // 選択履歴を捨て、このシーンのブックマークを読む
+    g_EntityHashes.clear();
+    g_BaselineHashes.clear();
+    g_BaselineBodies.clear();
     m_SceneSettleUntil = ImGui::GetTime() + settleSeconds;
     m_SceneSettleRevision = m_EditRevision;
     m_SceneNextHashTime = 0.0;
@@ -2746,6 +3085,7 @@ void ImGuiManager::UpdateSceneTracking()
             {
                 tracking.FileIds[tracking.Entities[i]] = static_cast<EntityID>(i);
             }
+            g_TrackingIdentity = MakeIdentityMap(tracking.Entities);
             tracking.Hash = 1469598103934665603ull;
             SceneFile::Archive start(tracking.Hash);
             const uint64_t count = tracking.Entities.size();
@@ -2765,6 +3105,11 @@ void ImGuiManager::UpdateSceneTracking()
                 if (Registry::IsAlive(entity))
                 {
                     VisitLiveEntity(archive, entity);
+                    // 変更点の可視化：エンティティごとのハッシュ（基準が無い間は計算しない）
+                    if (g_BaselineValid)
+                    {
+                        g_EntityHashes[entity] = HashEntityStable(entity, g_TrackingIdentity);
+                    }
                 }
             }
             if (tracking.Next >= tracking.Entities.size())
@@ -2783,6 +3128,7 @@ void ImGuiManager::UpdateSceneTracking()
                 if (m_EditRevision == g_SavedHashRevision)
                 {
                     m_SceneSavedHash = tracking.Hash;
+                    g_BaselineStale = true; // 保存した内容を変更点の基準にする
                 }
                 g_SavedHashPending = false;
             }
@@ -2790,6 +3136,15 @@ void ImGuiManager::UpdateSceneTracking()
             if (now < m_SceneSettleUntil && m_EditRevision == m_SceneSettleRevision && !ImGui::IsAnyItemActive())
             {
                 m_SceneSavedHash = m_SceneCurrentHash;
+                g_BaselineStale = true;
+            }
+            // 変更点の基準：未保存の変更が無い時点の内容を記録する（読み込みの安定待ちの間は 1 秒おき）
+            static double lastBaselineCapture = 0.0;
+            if (g_BaselineStale && m_SceneSavedHash == m_SceneCurrentHash &&
+                (now >= m_SceneSettleUntil || now - lastBaselineCapture >= 1.0 || !g_BaselineValid))
+            {
+                CaptureChangeBaseline(tracking.Entities);
+                lastBaselineCapture = now;
             }
         }
     }
@@ -3594,3 +3949,497 @@ void ImGuiManager::ValidateEditorObjects()
     WriteGraphicsLog("Editor object validation failures = %d\n", failures);
 }
 
+
+// ============================================================================ 変更点の可視化（独自 QOL）
+//  保存 / 読み込み時点の記録と今の内容を、エンティティごとに比べる（UpdateSceneTracking の周回で更新）
+ImGuiManager::EntityChangeState ImGuiManager::GetEntityChangeState(EntityID entity)
+{
+    if (!g_BaselineValid || !m_SceneTracking || ProjectManager::IsPlaying() || m_SceneSavedHash == m_SceneCurrentHash)
+    {
+        return EntityChangeState::None;
+    }
+    const auto current = g_EntityHashes.find(entity);
+    if (current == g_EntityHashes.end() || !Registry::IsAlive(entity))
+    {
+        return EntityChangeState::None;
+    }
+    const auto baseline = g_BaselineHashes.find(entity);
+    if (baseline == g_BaselineHashes.end())
+    {
+        return EntityChangeState::Added;
+    }
+    return baseline->second != current->second ? EntityChangeState::Modified : EntityChangeState::None;
+}
+
+void ImGuiManager::CollectSceneChanges(vector<EntityID>& added, vector<EntityID>& modified, vector<string>& removed)
+{
+    // ステータスバーから毎フレーム呼ぶため、判定の周回（0.25 秒ごと）で内容が変わったときだけ作り直す
+    static uint64_t cachedCurrent = 0;
+    static uint64_t cachedSaved = 0;
+    static size_t cachedBaseline = SIZE_MAX;
+    static bool cachedPlaying = false;
+    static vector<EntityID> cachedAdded;
+    static vector<EntityID> cachedModified;
+    static vector<string> cachedRemoved;
+    const bool playing = ProjectManager::IsPlaying();
+    if (cachedCurrent == m_SceneCurrentHash && cachedSaved == m_SceneSavedHash && cachedPlaying == playing &&
+        cachedBaseline == (g_BaselineValid ? g_BaselineHashes.size() : SIZE_MAX - 1))
+    {
+        added = cachedAdded;
+        modified = cachedModified;
+        removed = cachedRemoved;
+        erase_if(added, [](EntityID entity) { return !Registry::IsAlive(entity); });
+        erase_if(modified, [](EntityID entity) { return !Registry::IsAlive(entity); });
+        return;
+    }
+    cachedCurrent = m_SceneCurrentHash;
+    cachedSaved = m_SceneSavedHash;
+    cachedPlaying = playing;
+    cachedBaseline = g_BaselineValid ? g_BaselineHashes.size() : SIZE_MAX - 1;
+    struct Store
+    {
+        vector<EntityID>& Added;
+        vector<EntityID>& Modified;
+        vector<string>& Removed;
+        vector<EntityID>& OutAdded;
+        vector<EntityID>& OutModified;
+        vector<string>& OutRemoved;
+        ~Store()
+        {
+            Added = OutAdded;
+            Modified = OutModified;
+            Removed = OutRemoved;
+        }
+    } store{cachedAdded, cachedModified, cachedRemoved, added, modified, removed};
+    added.clear();
+    modified.clear();
+    removed.clear();
+    if (!g_BaselineValid || !m_SceneTracking || playing || m_SceneSavedHash == m_SceneCurrentHash)
+    {
+        return;
+    }
+    const vector<EntityID> entities = CollectSceneEntities();
+    const unordered_set<EntityID> alive(entities.begin(), entities.end());
+    for (EntityID entity : entities)
+    {
+        switch (GetEntityChangeState(entity))
+        {
+            case EntityChangeState::Added:
+                added.push_back(entity);
+                break;
+            case EntityChangeState::Modified:
+                modified.push_back(entity);
+                break;
+            default:
+                break;
+        }
+    }
+    for (const auto& [entity, body] : g_BaselineBodies)
+    {
+        if (alive.contains(entity))
+        {
+            continue;
+        }
+        Json::Value record;
+        string name = "(名前なし) #" + to_string(entity);
+        if (ParseEntityBody(body, record) && record["name"].isObject() && record["name"]["name"].isString())
+        {
+            name = record["name"]["name"].asString();
+        }
+        removed.push_back(name);
+    }
+    sort(removed.begin(), removed.end());
+}
+
+vector<string> ImGuiManager::GetModifiedComponents(EntityID entity)
+{
+    // 同じ内容なら前回の結果を使う（Details で毎フレーム呼ぶため）
+    static EntityID cachedEntity = g_kINVALID_ENTITY;
+    static uint64_t cachedHash = 0;
+    static uint64_t cachedBaseline = 0;
+    static vector<string> cached;
+    if (GetEntityChangeState(entity) != EntityChangeState::Modified)
+    {
+        return {};
+    }
+    const uint64_t hash = g_EntityHashes[entity];
+    const uint64_t baselineHash = g_BaselineHashes[entity];
+    if (cachedEntity == entity && cachedHash == hash && cachedBaseline == baselineHash)
+    {
+        return cached;
+    }
+    cachedEntity = entity;
+    cachedHash = hash;
+    cachedBaseline = baselineHash;
+    cached.clear();
+    Json::Value baseline;
+    Json::Value current;
+    string body;
+    StreamEntityBody(entity, MakeIdentityMap(CollectSceneEntities()), body);
+    if (!ParseEntityBody(g_BaselineBodies[entity], baseline) || !ParseEntityBody(body, current))
+    {
+        return cached;
+    }
+    vector<string> keys = baseline.getMemberNames();
+    for (const string& key : current.getMemberNames())
+    {
+        if (!baseline.isMember(key))
+        {
+            keys.push_back(key);
+        }
+    }
+    sort(keys.begin(), keys.end());
+    keys.erase(unique(keys.begin(), keys.end()), keys.end());
+    for (const string& key : keys)
+    {
+        if (baseline[key] != current[key])
+        {
+            cached.push_back(key);
+        }
+    }
+    return cached;
+}
+
+bool ImGuiManager::RevertEntityToSaved(EntityID entity, const string& componentKey)
+{
+    const auto found = g_BaselineBodies.find(entity);
+    if (found == g_BaselineBodies.end() || !Registry::IsAlive(entity) || ProjectManager::IsPlaying())
+    {
+        return false;
+    }
+    Json::Value baseline;
+    if (!ParseEntityBody(found->second, baseline))
+    {
+        return false;
+    }
+    const auto identity = MakeIdentityMap(CollectSceneEntities());
+    Json::Value record = baseline;
+    if (!componentKey.empty())
+    {
+        string body;
+        StreamEntityBody(entity, identity, body);
+        if (!ParseEntityBody(body, record))
+        {
+            return false;
+        }
+        if (baseline.isMember(componentKey))
+        {
+            record[componentKey] = baseline[componentKey];
+        }
+        else
+        {
+            record.removeMember(componentKey);
+        }
+    }
+    FinalizeUndoCaptureIfIdle(true);
+    PushUndoSnapshot(CaptureEntity(entity));
+    RestoreLoadedEntity(entity, record, identity);
+    GpuSceneChanges::Notify(entity);
+    ++m_EditRevision;
+    m_SceneNextHashTime = 0.0; // 次のフレームで判定し直す
+    return true;
+}
+
+const char* ImGuiManager::SceneComponentLabel(const string& key)
+{
+    static const pair<const char*, const char*> kLabels[] = {
+        {"name", "名前 / フォルダー"}, {"transform", "トランスフォーム"}, {"shader", "シェーダー"},
+        {"staticModel", "スタティックモデル"}, {"animationModel", "アニメーションモデル"}, {"light", "ライト"},
+        {"sun", "太陽光"}, {"terrain", "地形"}, {"planeChunks", "地形チャンク"}, {"motion", "プロシージャルモーション"},
+        {"niagara", "Niagara"}, {"material", "マテリアル"}, {"aabb", "AABB"}, {"sprite", "スプライト"},
+        {"mesh", "メッシュ"}, {"meshVertices", "メッシュ頂点"}, {"camera", "カメラ"}, {"postProcess", "ポストプロセス"},
+        {"input", "入力"}, {"move", "移動"}, {"physics", "物理"}, {"timeline", "タイムライン"}, {"obb", "OBB"},
+        {"lod", "LOD"}, {"instancing", "インスタンシング"},
+    };
+    for (const auto& [id, label] : kLabels)
+    {
+        if (key == id)
+        {
+            return label;
+        }
+    }
+    return key.c_str();
+}
+
+// ============================================================================ UE 風の選択 / 配置操作
+void ImGuiManager::BoxSelectEntities(ImVec2 screenMin, ImVec2 screenMax, bool additive)
+{
+    const EntityID cameraEntity = Camera::GetCameraEntity();
+    if (cameraEntity == g_kINVALID_ENTITY || !Registry::IsAlive(cameraEntity) || m_SceneViewSize.x <= 0.0f ||
+        m_SceneViewSize.y <= 0.0f)
+    {
+        return;
+    }
+    XMMATRIX view;
+    XMMATRIX projection;
+    Camera::GetCameraMatrices(cameraEntity, view, projection);
+    const XMMATRIX viewProjection = view * projection;
+    vector<EntityID> hits;
+    for (EntityID entity : World::GetView<TransformComponent>())
+    {
+        if (!IsEditableEntity(entity) || EditorVisibility::IsLocked(entity) || EditorVisibility::IsHidden(entity))
+        {
+            continue;
+        }
+        XMFLOAT3 center{};
+        XMFLOAT3 extents{};
+        if (!GetLocalAabb(entity, center, extents))
+        {
+            center = {0.0f, 0.0f, 0.0f};
+            extents = {0.05f, 0.05f, 0.05f}; // 形の無いもの（空 / ライト等）は原点の小さな箱
+        }
+        const XMMATRIX world = BuildWorldMatrix(ComponentManager::GetComponentUnchecked<TransformComponent>(entity));
+        ImVec2 boundsMin(FLT_MAX, FLT_MAX);
+        ImVec2 boundsMax(-FLT_MAX, -FLT_MAX);
+        int inFront = 0;
+        for (int corner = 0; corner < 8; ++corner)
+        {
+            const XMVECTOR local = XMVectorSet(center.x + ((corner & 1) ? extents.x : -extents.x),
+                                               center.y + ((corner & 2) ? extents.y : -extents.y),
+                                               center.z + ((corner & 4) ? extents.z : -extents.z), 1.0f);
+            const XMVECTOR clip = XMVector4Transform(XMVector3Transform(local, world), viewProjection);
+            const float w = XMVectorGetW(clip);
+            if (w <= 0.0001f)
+            {
+                continue; // カメラの後ろの角は使わない
+            }
+            ++inFront;
+            const float x = m_SceneViewPos.x + (XMVectorGetX(clip) / w * 0.5f + 0.5f) * m_SceneViewSize.x;
+            const float y = m_SceneViewPos.y + (0.5f - XMVectorGetY(clip) / w * 0.5f) * m_SceneViewSize.y;
+            boundsMin = ImVec2((std::min)(boundsMin.x, x), (std::min)(boundsMin.y, y));
+            boundsMax = ImVec2((std::max)(boundsMax.x, x), (std::max)(boundsMax.y, y));
+        }
+        if (inFront == 0)
+        {
+            continue;
+        }
+        if (boundsMax.x >= screenMin.x && boundsMin.x <= screenMax.x && boundsMax.y >= screenMin.y &&
+            boundsMin.y <= screenMax.y)
+        {
+            hits.push_back(entity);
+        }
+    }
+    FinalizeUndoCaptureIfIdle(true);
+    if (!additive)
+    {
+        m_SelectedEntities.clear();
+        m_SelectedEntity = g_kINVALID_ENTITY;
+    }
+    for (EntityID entity : hits)
+    {
+        if (!IsEntitySelected(entity))
+        {
+            m_SelectedEntities.push_back(entity);
+        }
+        m_SelectedEntity = entity;
+    }
+    if (m_SelectedEntity == g_kINVALID_ENTITY && !m_SelectedEntities.empty())
+    {
+        m_SelectedEntity = m_SelectedEntities.back();
+    }
+    m_EntitySelectionAnchor = m_SelectedEntity;
+}
+
+void ImGuiManager::DropSelectionToFloor()
+{
+    SyncEntitySelection();
+    if (m_SelectedEntities.empty() || (ProjectManager::IsPlaying() && !ProjectManager::UsesEditorCamera()))
+    {
+        return;
+    }
+    const auto roots = EntityHierarchy::SelectionRoots(m_SelectedEntities, SceneHierarchy::Parent);
+    const auto moving = EntityHierarchy::WithDescendants(roots, SceneHierarchy::Entities(), SceneHierarchy::Parent);
+    const unordered_set<EntityID> excluded(moving.begin(), moving.end());
+    auto worldBounds = [](EntityID entity, XMFLOAT3& minimum, XMFLOAT3& maximum) {
+        XMFLOAT3 center{};
+        XMFLOAT3 extents{};
+        if (!GetLocalAabb(entity, center, extents))
+        {
+            center = {0.0f, 0.0f, 0.0f};
+            extents = {0.0f, 0.0f, 0.0f};
+        }
+        const XMMATRIX world = BuildWorldMatrix(ComponentManager::GetComponentUnchecked<TransformComponent>(entity));
+        minimum = {FLT_MAX, FLT_MAX, FLT_MAX};
+        maximum = {-FLT_MAX, -FLT_MAX, -FLT_MAX};
+        for (int corner = 0; corner < 8; ++corner)
+        {
+            XMFLOAT3 point;
+            XMStoreFloat3(&point, XMVector3Transform(XMVectorSet(center.x + ((corner & 1) ? extents.x : -extents.x),
+                                                                 center.y + ((corner & 2) ? extents.y : -extents.y),
+                                                                 center.z + ((corner & 4) ? extents.z : -extents.z),
+                                                                 1.0f),
+                                                     world));
+            minimum = {(std::min)(minimum.x, point.x), (std::min)(minimum.y, point.y), (std::min)(minimum.z, point.z)};
+            maximum = {(std::max)(maximum.x, point.x), (std::max)(maximum.y, point.y), (std::max)(maximum.z, point.z)};
+        }
+    };
+    int moved = 0;
+    for (EntityID root : roots)
+    {
+        if (!ComponentManager::HasComponent<TransformComponent>(root) || EditorVisibility::IsLocked(root))
+        {
+            continue;
+        }
+        XMFLOAT3 minimum;
+        XMFLOAT3 maximum;
+        worldBounds(root, minimum, maximum);
+        const XMVECTOR origin =
+            XMVectorSet((minimum.x + maximum.x) * 0.5f, minimum.y + 0.001f, (minimum.z + maximum.z) * 0.5f, 1.0f);
+        const XMVECTOR down = XMVectorSet(0.0f, -1.0f, 0.0f, 0.0f);
+        float best = FLT_MAX;
+        for (EntityID other : World::GetView<TransformComponent>())
+        {
+            if (excluded.contains(other) || !IsEditableEntity(other) || EditorVisibility::IsHidden(other))
+            {
+                continue;
+            }
+            XMFLOAT3 center{};
+            XMFLOAT3 extents{};
+            if (!GetLocalAabb(other, center, extents))
+            {
+                continue;
+            }
+            BoundingOrientedBox box;
+            BoundingOrientedBox(center, extents, XMFLOAT4(0.0f, 0.0f, 0.0f, 1.0f))
+                .Transform(box, BuildWorldMatrix(ComponentManager::GetComponentUnchecked<TransformComponent>(other)));
+            float distance = 0.0f;
+            if (box.Intersects(origin, down, distance) && distance < best)
+            {
+                best = distance;
+            }
+        }
+        float floorY;
+        if (best != FLT_MAX)
+        {
+            floorY = minimum.y + 0.001f - best;
+        }
+        else if (minimum.y > 0.0f)
+        {
+            floorY = 0.0f; // 下に何も無ければ Y=0 の地面
+        }
+        else
+        {
+            continue;
+        }
+        const float delta = floorY - minimum.y;
+        if (fabsf(delta) < 1.0e-5f)
+        {
+            continue;
+        }
+        BeginUndoCapture(root, CaptureEntity(root));
+        auto& transform = ComponentManager::GetComponentUnchecked<TransformComponent>(root);
+        TransformMath::SetWorld(transform, TransformMath::World(transform) * XMMatrixTranslation(0.0f, delta, 0.0f));
+        ++moved;
+    }
+    if (moved > 0)
+    {
+        SceneHierarchy::Update();
+        for (EntityID entity : moving)
+        {
+            if (ComponentManager::HasComponent<SunComponent>(entity))
+            {
+                Sun::Sync(entity);
+            }
+            else
+            {
+                ApplyLightEntityToRuntime(entity);
+            }
+        }
+        AddLog("接地: %d 個のオブジェクトを下の面へ移動しました", moved);
+    }
+}
+
+void ImGuiManager::DuplicateSelectionForGizmoDrag()
+{
+    SyncEntitySelection();
+    const EntityID primary = m_SelectedEntity;
+    const auto roots = EntityHierarchy::SelectionRoots(m_SelectedEntities, SceneHierarchy::Parent);
+    vector<EntityID> copies;
+    EntityID primaryCopy = g_kINVALID_ENTITY;
+    for (EntityID source : roots)
+    {
+        m_SelectedEntity = source;
+        const EntityID copy = DuplicateSelectedEntity();
+        if (copy == g_kINVALID_ENTITY)
+        {
+            continue;
+        }
+        copies.push_back(copy);
+        if (source == primary)
+        {
+            primaryCopy = copy;
+        }
+    }
+    if (copies.empty())
+    {
+        m_SelectedEntity = primary;
+        return;
+    }
+    m_SelectedEntities = copies;
+    m_SelectedEntity = primaryCopy != g_kINVALID_ENTITY ? primaryCopy : copies.back();
+    m_EntitySelectionAnchor = m_SelectedEntity;
+}
+
+// ============================================================================ アウトライナーのフォルダー
+void ImGuiManager::MoveSelectionToFolder(const string& folder)
+{
+    SyncEntitySelection();
+    for (EntityID entity : EntityHierarchy::SelectionRoots(m_SelectedEntities, SceneHierarchy::Parent))
+    {
+        if (!ComponentManager::HasComponent<NameComponent>(entity) ||
+            ComponentManager::GetComponentUnchecked<NameComponent>(entity).EditorFolder == folder)
+        {
+            continue;
+        }
+        BeginUndoCapture(entity, CaptureEntity(entity));
+        ComponentManager::GetComponentUnchecked<NameComponent>(entity).EditorFolder = folder;
+    }
+    erase(m_EmptyOutlinerFolders, folder);
+}
+
+void ImGuiManager::RenameOutlinerFolder(const string& from, const string& to)
+{
+    if (from.empty() || to.empty() || from == to)
+    {
+        return;
+    }
+    for (EntityID entity : World::GetView<NameComponent>())
+    {
+        const string current = ComponentManager::GetComponentUnchecked<NameComponent>(entity).EditorFolder;
+        if (current == from || current.starts_with(from + "/"))
+        {
+            BeginUndoCapture(entity, CaptureEntity(entity));
+            ComponentManager::GetComponentUnchecked<NameComponent>(entity).EditorFolder = to + current.substr(from.size());
+        }
+    }
+    for (auto& empty : m_EmptyOutlinerFolders)
+    {
+        if (empty == from || empty.starts_with(from + "/"))
+        {
+            empty = to + empty.substr(from.size());
+        }
+    }
+}
+
+void ImGuiManager::DeleteOutlinerFolder(const string& folder)
+{
+    if (folder.empty())
+    {
+        return;
+    }
+    const size_t slash = folder.rfind('/');
+    const string parent = slash == string::npos ? string() : folder.substr(0, slash);
+    for (EntityID entity : World::GetView<NameComponent>())
+    {
+        const string current = ComponentManager::GetComponentUnchecked<NameComponent>(entity).EditorFolder;
+        if (current == folder || current.starts_with(folder + "/"))
+        {
+            BeginUndoCapture(entity, CaptureEntity(entity));
+            const string rest = current.substr(folder.size()); // "" または "/子"
+            ComponentManager::GetComponentUnchecked<NameComponent>(entity).EditorFolder =
+                parent.empty() ? (rest.empty() ? string() : rest.substr(1)) : parent + rest;
+        }
+    }
+    erase_if(m_EmptyOutlinerFolders,
+             [&](const string& empty) { return empty == folder || empty.starts_with(folder + "/"); });
+}

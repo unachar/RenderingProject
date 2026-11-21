@@ -180,6 +180,8 @@ void ProjectManager::Play()
         return;
     }
     CaptureRuntimeState();
+    s_Simulating = false;
+    s_Ejected = false;
     ++s_PlaySession;
     if (s_PlaySession == 0)
     {
@@ -206,6 +208,10 @@ void ProjectManager::Stop()
     {
         return;
     }
+    if (s_BeforeRestore)
+    {
+        s_BeforeRestore();
+    }
     RestoreRuntimeState();
     if (s_RestoreMainCameraPending)
     {
@@ -219,6 +225,33 @@ void ProjectManager::Stop()
     }
     Camera::NotifyCut();
     s_State = ProjectPlayState::Edit;
+    s_Simulating = false;
+    s_Ejected = false;
+    if (s_AfterRestore)
+    {
+        s_AfterRestore();
+    }
+}
+
+void ProjectManager::Simulate()
+{
+    if (s_State != ProjectPlayState::Edit)
+    {
+        return;
+    }
+    Play();
+    s_Simulating = true;
+    Camera::NotifyCut();
+}
+
+void ProjectManager::ToggleEject()
+{
+    if (s_State == ProjectPlayState::Edit || s_Simulating)
+    {
+        return;
+    }
+    s_Ejected = !s_Ejected;
+    Camera::NotifyCut();
 }
 
 void ProjectManager::PlayFromEditorView()

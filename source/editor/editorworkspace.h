@@ -29,6 +29,8 @@ class EditorWindowRegistry
     void HandleContentBrowserShortcut(bool available);
     // Begin/End still follow ImGui's contract. Only the primary panel window uses this entry point.
     static bool BeginEditorWindow(const char* title, bool* open = nullptr, ImGuiWindowFlags flags = 0);
+    // ドロワーの切り替えボタンを押したフレームは「外側クリックで閉じる」を行わない
+    inline static bool s_DrawerToggleClicked = false;
     std::string AreaTitle(const EditorWindowDefinition& area) const;
 
     const std::unordered_map<std::string, std::string>& AreaTypes() const
@@ -55,6 +57,14 @@ class EditorWindowRegistry
         return m_ContentDrawerOpen;
     }
 
+    // UE のドロワー：画面下からせり出す一時表示（Content Browser = Ctrl+Space / Output Log）
+    //  同じドロワーを開いていれば閉じ、別のドロワーなら切り替える
+    void ToggleDrawer(const std::string& id);
+    bool IsDrawerOpen(const std::string& id) const
+    {
+        return m_ContentDrawerOpen && m_DrawerId == id;
+    }
+
   private:
     std::vector<EditorWindowDefinition> m_Windows;
     std::unordered_map<std::string, std::string> m_AreaTypes;
@@ -63,6 +73,7 @@ class EditorWindowRegistry
     bool m_ContentDrawerOpen = false;
     bool m_DrawingContentDrawer = false;
     bool m_FocusContentDrawer = false;
+    std::string m_DrawerId = "assets"; // ドロワーに出すウィンドウ（assets / console）
 };
 
 class EditorWorkspaceManager

@@ -14,10 +14,12 @@ namespace ViewportInputGate
     inline bool g_RightLookActive = false;   // ビューポートで右ボタンを押し始め、まだ離していない
     // #3 エディターカメラのフライ速度の倍率（ビューポートのカメラ速度ボタン / 右ドラッグ + ホイール）
     inline float g_EditorCameraSpeedScale = 1.0f;
+    // UE 操作：左右同時ドラッグ（パン）/ Alt+右ドラッグ（ドリー）の間は、右ドラッグの視点回転と WASD を止める
+    inline bool g_SuppressLook = false;
 
     inline bool CameraLookActive()
     {
-        return g_EditorDrivesInput ? g_RightLookActive : Input::IsKeyHeld(VK_RBUTTON);
+        return g_EditorDrivesInput ? (g_RightLookActive && !g_SuppressLook) : Input::IsKeyHeld(VK_RBUTTON);
     }
 
     // rightDown: 右ボタンが押されているか / rightPressedInViewport: このフレームにビューポート上で押されたか

@@ -43,6 +43,10 @@ class ProjectManager final
     inline static vector<LocalHeightFogVolume> s_EditorFog{};
     inline static EntityID s_RestoreMainCamera = g_kINVALID_ENTITY; // PlayWithCamera の前のメインゲームカメラ
     inline static bool s_RestoreMainCameraPending = false;
+    // UE の Simulate（ゲームカメラに切り替えず、エディターカメラのまま実行）
+    inline static bool s_Simulating = false;
+    // UE の Eject（F8）：再生中にゲームカメラから離れ、エディターカメラで操作する
+    inline static bool s_Ejected = false;
 
     static void CaptureRuntimeState();
     static void RestoreRuntimeState();
@@ -59,6 +63,26 @@ class ProjectManager final
     static void PlayFromEditorView();
     // #12 選択中のカメラで再生：停止すると元のメインゲームカメラに戻す
     static void PlayWithCamera(EntityID camera);
+    // UE の Simulate：エディターカメラのまま実行する（停止で元に戻る）
+    static void Simulate();
+    // UE の Eject / Possess（F8）。Play 中だけ有効（Simulate は常にエディターカメラ）
+    static void ToggleEject();
+    static bool IsSimulating()
+    {
+        return s_State != ProjectPlayState::Edit && s_Simulating;
+    }
+    static bool IsEjected()
+    {
+        return s_State != ProjectPlayState::Edit && s_Ejected;
+    }
+    // 実行中でも、ビューポートをエディターカメラで操作する状態か（Simulate / Eject 中）
+    static bool UsesEditorCamera()
+    {
+        return s_State == ProjectPlayState::Edit || s_Simulating || s_Ejected;
+    }
+    // 停止時の復元の直前 / 直後に呼ぶフック（エディターが「変更を保持」を実装する）
+    inline static void (*s_BeforeRestore)() = nullptr;
+    inline static void (*s_AfterRestore)() = nullptr;
 
     static ProjectPlayState GetPlayState()
     {

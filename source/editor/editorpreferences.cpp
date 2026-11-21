@@ -126,6 +126,24 @@ namespace EditorPreferences
                     p.DockEmpty = Rgb(200, 200, 200);
                     p.Rounding = 3.0f;
                     break;
+                case ThemePreset::Original:
+                    // 独自テーマ：色味の無いグレーで情報を詰め、操作できるもの・状態だけを琥珀色で示す
+                    p.Menu = Rgb(17, 17, 18);
+                    p.Window = Rgb(29, 29, 31);
+                    p.Child = Rgb(24, 24, 26);
+                    p.Popup = Rgb(21, 21, 23, 0.98f);
+                    p.Frame = Rgb(13, 13, 14);
+                    p.FrameHover = Rgb(34, 34, 37);
+                    p.Button = Rgb(46, 46, 50);
+                    p.ButtonHover = Rgb(60, 60, 65);
+                    p.RowHover = Rgb(42, 42, 46);
+                    p.Border = Rgb(7, 7, 8);
+                    p.Text = Rgb(216, 216, 220);
+                    p.TextDim = Rgb(124, 124, 130);
+                    p.Accent = Rgb(232, 146, 52);
+                    p.DockEmpty = Rgb(11, 11, 12);
+                    p.Rounding = 2.0f;
+                    break;
                 case ThemePreset::Unreal:
                 default:
                     p.Menu = Rgb(21, 21, 21);
@@ -148,7 +166,7 @@ namespace EditorPreferences
             return p;
         }
 
-        Palette g_Palette = MakePalette(ThemePreset::Unreal);
+        Palette g_Palette = MakePalette(ThemePreset::Original);
 
         const char* FontPath(FontChoice font, int& faceIndex)
         {
@@ -170,12 +188,12 @@ namespace EditorPreferences
         {
             const auto& s = g_Settings;
             std::ostringstream out;
-            out << "theme=" << static_cast<int>(s.Theme) << "\n";
+            out << "theme_v2=" << static_cast<int>(s.Theme) << "\n";
             out << "custom_accent=" << (s.CustomAccent ? 1 : 0) << "\n";
             out << "accent=" << s.Accent.x << "," << s.Accent.y << "," << s.Accent.z << "\n";
             out << "ui_scale=" << s.UiScale << "\n";
             out << "rounding=" << s.Rounding << "\n";
-            out << "compact=" << (s.Compact ? 1 : 0) << "\n";
+            out << "compact_v2=" << (s.Compact ? 1 : 0) << "\n";
             out << "font=" << static_cast<int>(s.Font) << "\n";
             out << "font_size=" << s.FontSize << "\n";
             out << "toolbar=" << (s.ShowToolbar ? 1 : 0) << "\n";
@@ -225,7 +243,7 @@ namespace EditorPreferences
             auto& s = g_Settings;
             if (static_cast<int>(s.Theme) < 0 || s.Theme >= ThemePreset::Count)
             {
-                s.Theme = ThemePreset::Unreal;
+                s.Theme = ThemePreset::Original;
             }
             if (static_cast<int>(s.Font) < 0 || s.Font >= FontChoice::Count)
             {
@@ -297,6 +315,8 @@ namespace EditorPreferences
                 return "Midnight（シアン）";
             case ThemePreset::Light:
                 return "Light（ライト）";
+            case ThemePreset::Original:
+                return "Render オリジナル（琥珀）";
             default:
                 return "?";
         }
@@ -336,7 +356,8 @@ namespace EditorPreferences
                 }
                 const std::string key = line.substr(0, separator);
                 const std::string value = line.substr(separator + 1);
-                if (key == "theme")
+                // 独自テーマを既定にしたので、旧キー（theme / compact）は読まない
+                if (key == "theme_v2")
                     s.Theme = static_cast<ThemePreset>(atoi(value.c_str()));
                 else if (key == "custom_accent")
                     s.CustomAccent = ParseBool(value);
@@ -352,7 +373,7 @@ namespace EditorPreferences
                     s.UiScale = ParseFloat(value, s.UiScale);
                 else if (key == "rounding")
                     s.Rounding = ParseFloat(value, s.Rounding);
-                else if (key == "compact")
+                else if (key == "compact_v2")
                     s.Compact = ParseBool(value);
                 else if (key == "font")
                     s.Font = static_cast<FontChoice>(atoi(value.c_str()));

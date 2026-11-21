@@ -1640,6 +1640,9 @@
     <ClCompile Include="source\editor\editorshell.cpp">
       <Filter>editor</Filter>
     </ClCompile>
+    <ClCompile Include="source\editor\editorqol.cpp">
+      <Filter>editor</Filter>
+    </ClCompile>
     <ClCompile Include="source\editor\editorworkspace.cpp">
       <Filter>editor</Filter>
     </ClCompile>
@@ -1773,6 +1776,9 @@
       <Filter>editor</Filter>
     </ClInclude>
     <ClInclude Include="source\editor\editorshell.h">
+      <Filter>editor</Filter>
+    </ClInclude>
+    <ClInclude Include="source\editor\editorqol.h">
       <Filter>editor</Filter>
     </ClInclude>
     <ClInclude Include="source\editor\editorworkspace.h">

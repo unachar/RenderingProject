@@ -161,10 +161,21 @@ void EditorWindowRegistry::ShowEditorType(const std::string& id)
     m_PendingTypes[id] = id;
 }
 
+void EditorWindowRegistry::ToggleDrawer(const std::string& id)
+{
+    if (m_ContentDrawerOpen && m_DrawerId == id)
+    {
+        m_ContentDrawerOpen = false;
+        return;
+    }
+    m_DrawerId = id;
+    m_ContentDrawerOpen = true;
+    m_FocusContentDrawer = true;
+}
+
 void EditorWindowRegistry::HandleContentBrowserShortcut(bool available)
 {
     const auto& io = ImGui::GetIO();
-    m_FocusContentDrawer = false;
     if (!available)
     {
         m_ContentDrawerOpen = false;
@@ -175,11 +186,12 @@ void EditorWindowRegistry::HandleContentBrowserShortcut(bool available)
     {
         return;
     }
-    if (!io.KeyCtrl && !io.KeyAlt && io.KeyShift && !ImGui::IsAnyItemActive() &&
-        ImGui::IsKeyPressed(ImGuiKey_C, false))
+    // Ctrl+Space（UE のコンテンツドロワー）/ Shift+C（従来）
+    if (!ImGui::IsAnyItemActive() &&
+        ((io.KeyCtrl && !io.KeyAlt && !io.KeyShift && ImGui::IsKeyPressed(ImGuiKey_Space, false)) ||
+         (!io.KeyCtrl && !io.KeyAlt && io.KeyShift && ImGui::IsKeyPressed(ImGuiKey_C, false))))
     {
-        m_ContentDrawerOpen = !m_ContentDrawerOpen;
-        m_FocusContentDrawer = m_ContentDrawerOpen;
+        ToggleDrawer("assets");
     }
     if (m_ContentDrawerOpen && !ImGui::GetDragDropPayload() && ImGui::IsKeyPressed(ImGuiKey_Escape, false))
     {
@@ -195,9 +207,9 @@ void EditorWindowRegistry::DrawVisibleWindows()
         const auto& typeId = selected == m_AreaTypes.end() ? area.Id : selected->second;
         return *area.Visible && workspaces.IsMaximized(area.Id) && typeId == "material";
     });
-    const bool niagaraVisible = IsTypeVisible("niagara");
-    HandleContentBrowserShortcut(materialMaximized ||
-                                 (niagaraVisible && (NiagaraWindow::HasFocus() || m_ContentDrawerOpen)));
+    (void)materialMaximized;
+    // ドロワーはどの Workspace でも使える（UE と同じ）
+    HandleContentBrowserShortcut(true);
     for (const auto& area : m_Windows)
     {
         if (!*area.Visible || !area.Draw || !EditorWorkspaceManager::Get().IsAreaDrawn(area.Id))
@@ -228,8 +240,8 @@ void EditorWindowRegistry::DrawVisibleWindows()
     }
     if (m_ContentDrawerOpen)
     {
-        const auto browser = std::find_if(m_Windows.begin(), m_Windows.end(), [](const auto& window) {
-            return window.Id == "assets";
+        const auto browser = std::find_if(m_Windows.begin(), m_Windows.end(), [&](const auto& window) {
+            return window.Id == m_DrawerId;
         });
         if (browser != m_Windows.end() && browser->Draw)
         {
@@ -237,12 +249,33 @@ void EditorWindowRegistry::DrawVisibleWindows()
             {
                 ImGui::SetNextWindowFocus();
             }
-            // 通常のブラウザの表示設定・ドッキング配置を変更せず、同じ内容を一時表示する。
+            // 通常のウィンドウの表示設定・ドッキング配置を変更せず、同じ内容を一時表示する。
+            const bool sourceVisible = *browser->Visible;
+            *browser->Visible = true;
             m_DrawingContentDrawer = true;
             browser->Draw();
             m_DrawingContentDrawer = false;
+            *browser->Visible = sourceVisible;
+            // UE と同じく、ドロワーの外をクリックしたら閉じる（ドラッグ中のアセットは除く）
+            ImGuiContext& context = *GImGui;
+            ImGuiWindow* drawer = ImGui::FindWindowByName("###EditorDrawer");
+            const bool overDrawer = drawer && context.HoveredWindow && context.HoveredWindow->RootWindow == drawer;
+            const bool popupOpen =
+                ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel);
+            if (!m_FocusContentDrawer && !overDrawer && !popupOpen && !ImGui::GetDragDropPayload() &&
+                (ImGui::IsMouseClicked(ImGuiMouseButton_Left) || ImGui::IsMouseClicked(ImGuiMouseButton_Right)) &&
+                !EditorWindowRegistry::s_DrawerToggleClicked)
+            {
+                m_ContentDrawerOpen = false;
+            }
+        }
+        else
+        {
+            m_ContentDrawerOpen = false;
         }
     }
+    m_FocusContentDrawer = false;
+    s_DrawerToggleClicked = false;
 }
 
 std::string EditorWindowRegistry::AreaTitle(const EditorWindowDefinition& area) const
@@ -311,7 +344,9 @@ bool EditorWindowRegistry::BeginEditorWindow(const char* title, bool* open, ImGu
         flags &= ~ImGuiWindowFlags_AlwaysAutoResize;
         flags |= ImGuiWindowFlags_NoDocking | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize |
                  ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoCollapse;
-        return ImGui::Begin("Content Browser (Shift+C)###MaterialContentDrawer", &registry.m_ContentDrawerOpen, flags);
+        const char* drawerTitle = registry.m_DrawerId == "console" ? "Output Log###EditorDrawer"
+                                                                   : "Content Drawer (Ctrl+Space)###EditorDrawer";
+        return ImGui::Begin(drawerTitle, &registry.m_ContentDrawerOpen, flags);
     }
     if (!area)
     {
@@ -392,10 +427,10 @@ bool EditorWindowRegistry::BeginEditorWindow(const char* title, bool* open, ImGu
             ImGui::SetWindowPos(position);
         }
     }
-    const bool ctrlSpace = ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) &&
-                           !ImGui::GetIO().WantTextInput && ImGui::GetIO().KeyCtrl &&
-                           ImGui::IsKeyPressed(ImGuiKey_Space, false);
-    if (ctrlSpace)
+    const bool shiftSpace = ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) &&
+                            !ImGui::GetIO().WantTextInput && ImGui::GetIO().KeyShift && !ImGui::GetIO().KeyCtrl &&
+                            ImGui::IsKeyPressed(ImGuiKey_Space, false);
+    if (shiftSpace)
     {
         workspaces.RequestMaximize(area->Id);
     }
@@ -406,7 +441,7 @@ bool EditorWindowRegistry::BeginEditorWindow(const char* title, bool* open, ImGu
     }
     if (!EditorPreferences::Get().ShowAreaHeaders)
     {
-        // ヘッダー非表示（既定）：タブの右クリックでエディタータイプを切り替え。Ctrl+Space / 右上のボタンで最大化
+        // ヘッダー非表示（既定）：タブの右クリックでエディタータイプを切り替え。Shift+Space / 右上のボタンで最大化
         return true;
     }
     // Blender のエリアヘッダーのように、1 行・小さめのフレームで表示する（エディタータイプ切替のみ）
@@ -498,7 +533,9 @@ EditorWorkspaceManager::Workspace EditorWorkspaceManager::MakeWorkspace(const st
     }
     else
     {
-        workspace.VisibleWindows = {"scene", "hierarchy", "inspector", "assets", "console"};
+        // UE のレベルエディターと同じ：ビューポート + 右列（アウトライナー / Details）。
+        // Content Browser と Output Log はドロワー（Ctrl+Space / ステータスバー）で開く
+        workspace.VisibleWindows = {"scene", "hierarchy", "inspector"};
     }
     return workspace;
 }
@@ -522,31 +559,7 @@ void EditorWorkspaceManager::Initialize(bool persistent)
         m_Workspaces.push_back(MakeWorkspace(preset, preset));
     }
 
-    // Import the old layout only once. Existing project visibility preferences are kept.
-    if (persistent)
-    {
-        std::ifstream legacy("Save/editor_layout.cfg", std::ios::binary);
-        if (legacy)
-        {
-            std::ostringstream contents;
-            contents << legacy.rdbuf();
-            m_Workspaces.front().Layout = contents.str();
-        }
-        if (m_Workspaces.front().Layout.empty())
-        {
-            size_t length = 0;
-            const char* layout = ImGui::SaveIniSettingsToMemory(&length);
-            m_Workspaces.front().Layout.assign(layout, length);
-        }
-        m_Workspaces.front().VisibleWindows.clear();
-        for (const auto& window : m_Registry.Windows())
-        {
-            if (*window.Visible)
-            {
-                m_Workspaces.front().VisibleWindows.push_back(window.Id);
-            }
-        }
-    }
+    // レイアウト形式 2：UE に近い既定配置（旧形式の保存済み配置は引き継がない）
     ApplyActive();
 }
 
@@ -1094,10 +1107,18 @@ void EditorWorkspaceManager::DrawDockSpace()
         ImGui::DockBuilderAddNode(root, ImGuiDockNodeFlags_DockSpace);
         ImGui::DockBuilderSetNodeSize(root, ImGui::GetContentRegionAvail());
         ImGuiID center = root;
-        const ImGuiID bottom = ImGui::DockBuilderSplitNode(center, ImGuiDir_Down, 0.27f, nullptr, &center);
-        const ImGuiID left = ImGui::DockBuilderSplitNode(center, ImGuiDir_Left, 0.20f, nullptr, &center);
-        const ImGuiID right = ImGui::DockBuilderSplitNode(center, ImGuiDir_Right, 0.30f, nullptr, &center);
         const auto& preset = m_Workspaces[m_Active].Preset;
+        const bool levelEditor = preset == "Layout";
+        // UE 配置：右列を 24% にして上下（アウトライナー 40% / Details 60%）。下段・左列は使うときだけ
+        ImGuiID right = ImGui::DockBuilderSplitNode(center, ImGuiDir_Right, levelEditor ? 0.24f : 0.30f, nullptr, &center);
+        const ImGuiID bottom = ImGui::DockBuilderSplitNode(center, ImGuiDir_Down, 0.27f, nullptr, &center);
+        ImGuiID left = levelEditor ? 0 : ImGui::DockBuilderSplitNode(center, ImGuiDir_Left, 0.20f, nullptr, &center);
+        ImGuiID rightTop = right;
+        if (levelEditor)
+        {
+            rightTop = ImGui::DockBuilderSplitNode(right, ImGuiDir_Up, 0.40f, nullptr, &right);
+            left = rightTop;
+        }
         for (const auto& window : m_Registry.Windows())
         {
             if (!*window.Visible || window.DockTitle.empty())
@@ -1110,7 +1131,8 @@ void EditorWorkspaceManager::DrawDockSpace()
             {
                 node = center;
             }
-            else if (window.Id == "hierarchy" || window.Id == "render_debug" || window.Id == "textures")
+            else if (window.Id == "hierarchy" || window.Id == "render_debug" || window.Id == "textures" ||
+                     window.Id == "changes")
             {
                 node = left;
             }
@@ -1175,6 +1197,7 @@ bool EditorWorkspaceManager::IsMaximized(const std::string& area) const
 
 bool EditorWorkspaceManager::Load()
 {
+    constexpr int kLayoutVersion = 2;
     std::ifstream input(WorkspacePath, std::ios::binary);
     if (!input)
     {
@@ -1189,7 +1212,7 @@ bool EditorWorkspaceManager::Load()
     Json::CharReaderBuilder reader;
     std::string parseError;
     if (!Json::parseFromStream(reader, input, &document, &parseError) || !document.isObject() ||
-        !document["version"].isInt() || document["version"].asInt() != 1 || !document["active"].isString() ||
+        !document["version"].isInt() || document["version"].asInt() != kLayoutVersion || !document["active"].isString() ||
         !document["workspaces"].isArray() || document["workspaces"].empty() ||
         document["workspaces"].size() > MaxWorkspaces)
     {
@@ -1293,7 +1316,8 @@ void EditorWorkspaceManager::Save()
         return;
     }
     Json::Value document(Json::objectValue);
-    document["version"] = 1;
+    constexpr int kLayoutVersion = 2;
+    document["version"] = kLayoutVersion;
     document["active"] = m_Workspaces[m_Active].Id;
     document["workspaces"] = Json::Value(Json::arrayValue);
     for (const auto& workspace : m_Workspaces)

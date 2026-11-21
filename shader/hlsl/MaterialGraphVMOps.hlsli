@@ -650,18 +650,23 @@ MGVM_CASE(MG_OP_TRIPLANAR)
         // 重み 0 の投影軸は読まない。判定は 2x2 クアッド単位（クアッド内の誰かが使う軸は全員が読む）なので、
         // 暗黙微分（ミップ選択）は従来と同じ。読まない項は 0 * 重み 0 = 0 で、式の形も同じなので結果は変わらない
         float3 quadWeight = max(max(w, QuadReadAcrossX(w)), max(QuadReadAcrossY(w), QuadReadAcrossDiagonal(w)));
+        // 分岐の中で暗黙微分（SampleBias）を使うと DXC が「wave 依存の制御フロー内の勾配演算」と警告するため、
+        // 微分は分岐の外で取り、分岐の中は SampleGrad で読む（ミップバイアスは SampleMaterialGradCommon が反映する）
+        const float2 dxYz = ddx(p.yz), dyYz = ddy(p.yz);
+        const float2 dxXz = ddx(p.xz), dyXz = ddy(p.xz);
+        const float2 dxXy = ddx(p.xy), dyXy = ddy(p.xy);
         float4 sampleX = 0, sampleY = 0, sampleZ = 0;
         [branch] if (quadWeight.x > 0)
         {
-            sampleX = MGVM_Sample((uint)imm.x, p.yz, materialSampler);
+            sampleX = SampleMaterialGradCommon(LoadMaterialTexture((uint)imm.x), materialSampler, p.yz, dxYz, dyYz);
         }
         [branch] if (quadWeight.y > 0)
         {
-            sampleY = MGVM_Sample((uint)imm.x, p.xz, materialSampler);
+            sampleY = SampleMaterialGradCommon(LoadMaterialTexture((uint)imm.x), materialSampler, p.xz, dxXz, dyXz);
         }
         [branch] if (quadWeight.z > 0)
         {
-            sampleZ = MGVM_Sample((uint)imm.x, p.xy, materialSampler);
+            sampleZ = SampleMaterialGradCommon(LoadMaterialTexture((uint)imm.x), materialSampler, p.xy, dxXy, dyXy);
         }
         result = sampleX * w.x + sampleY * w.y + sampleZ * w.z;
 #undef MGVM_TRIPLANAR_SKIP

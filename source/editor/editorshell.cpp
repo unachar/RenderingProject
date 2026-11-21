@@ -17,6 +17,7 @@
 #include "renderersettings.h"
 #include "editoricons.h"
 #include "editorvisibility.h"
+#include "editorqol.h"
 #include "backgroundtasks.h"
 #include "assetthumbnailmanager.h"
 #include <unordered_map>
@@ -549,12 +550,27 @@ void EditorShell::DrawViewMenuItems()
     ImGui::MenuItem("カメラ速度ボタン", nullptr, &prefs.ShowViewportSpeed);
     ImGui::MenuItem("統計オーバーレイ", nullptr, &prefs.ShowViewportStats);
     ImGui::SetItemTooltip("FPS / GPU 時間 / 品質 / 解像度はステータスバーにも表示しています");
+    ImGui::MenuItem("ゲームビュー（エディター表示を隠す）", "G", &EditorSceneNavigation::GameView());
+    if (ImGui::MenuItem("ピン留めパネル（右下）", nullptr, EditorQol::ShowViewportPins()))
+    {
+        EditorQol::ShowViewportPins() = !EditorQol::ShowViewportPins();
+    }
+    ImGui::SetItemTooltip("Details の項目を右クリック →「ピン留め」で追加した項目をビューポートに表示します");
+    if (ImGui::BeginMenu("ブックマーク"))
+    {
+        EditorQol::DrawBookmarkMenuItems();
+        ImGui::EndMenu();
+    }
     ImGui::Separator();
     DrawViewDirectionItems();
     ImGui::Separator();
     if (ImGui::MenuItem("選択にフォーカス", "F / Num ."))
     {
         EditorSceneNavigation::FocusOn(ImGuiManager::m_SelectedEntity);
+    }
+    if (ImGui::MenuItem("選択を接地", "End"))
+    {
+        ImGuiManager::DropSelectionToFloor();
     }
 }
 
@@ -819,6 +835,16 @@ void EditorShell::BuildCommandList(void* output)
     add("編集", "選択解除", "", [] { ImGuiManager::SelectEntity(g_kINVALID_ENTITY); }, hasSelection);
     add("編集", "選択にフォーカス", "F", [] { EditorSceneNavigation::FocusOn(ImGuiManager::m_SelectedEntity); },
         hasSelection);
+    add("編集", "選択を接地", "End", [] { ImGuiManager::DropSelectionToFloor(); }, hasSelection);
+    add("編集", "前の選択へ戻る", "Alt+←", [] { EditorQol::GoBack(); }, EditorQol::CanGoBack());
+    add("編集", "次の選択へ進む", "Alt+→", [] { EditorQol::GoForward(); }, EditorQol::CanGoForward());
+    add("編集", "変更一覧を開く", "", [] { EditorWorkspaceManager::Get().Registry().ShowEditorType("changes"); });
+    for (int slot = 0; slot < 10; ++slot)
+    {
+        add("ブックマーク", "記録 " + std::to_string(slot), "", [slot] { EditorQol::SetBookmark(slot); });
+        add("ブックマーク", "移動 " + std::to_string(slot), "", [slot] { EditorQol::JumpToBookmark(slot); },
+            EditorQol::HasBookmark(slot));
+    }
     add("編集", "Undo History を開く", "", [] { EditorWorkspaceManager::Get().Registry().ShowEditorType("history"); });
     add("編集", "エディター設定", "Ctrl+,",
         [] { EditorWorkspaceManager::Get().Registry().ShowEditorType("preferences"); });
@@ -840,6 +866,11 @@ void EditorShell::BuildCommandList(void* output)
     add("再生", ProjectManager::IsPaused() ? "再開" : "一時停止", "Ctrl+Shift+P", [] { ProjectManager::TogglePause(); },
         ProjectManager::IsPlaying());
     add("再生", "ここから再生", "", [] { ProjectManager::PlayFromEditorView(); }, !ProjectManager::IsPlaying());
+    add("再生", "シミュレート", "Alt+S", [] { ProjectManager::Simulate(); }, !ProjectManager::IsPlaying());
+    add("再生", ProjectManager::IsEjected() ? "Possess（プレイヤーへ戻る）" : "Eject（エディターカメラ）", "F8",
+        [] { ProjectManager::ToggleEject(); }, ProjectManager::IsPlaying() && !ProjectManager::IsSimulating());
+    add("再生", "選択の変更を停止後も保持", "K", [] { EditorQol::KeepSelectionOnStop(); },
+        ProjectManager::IsPlaying() && hasSelection);
     add("再生", "選択中のカメラで再生", "", [] { ProjectManager::PlayWithCamera(ImGuiManager::m_SelectedEntity); },
         !ProjectManager::IsPlaying() && hasSelection &&
             ComponentManager::HasComponent<CameraComponent>(ImGuiManager::m_SelectedEntity));
@@ -880,6 +911,9 @@ void EditorShell::BuildCommandList(void* output)
     add("表示", "ステータスバー 切り替え", "",
         [] { EditorPreferences::Get().ShowStatusBar = !EditorPreferences::Get().ShowStatusBar; });
     add("表示", "ショートカット一覧", "F1", [] { g_ShowShortcuts = true; });
+    add("表示", "コンテンツドロワー", "Ctrl+Space", [] { EditorWorkspaceManager::Get().Registry().ToggleDrawer("assets"); });
+    add("表示", "出力ログ（ドロワー）", "", [] { EditorWorkspaceManager::Get().Registry().ToggleDrawer("console"); });
+    add("表示", "ゲームビュー 切り替え", "G", [] { EditorSceneNavigation::GameView() = !EditorSceneNavigation::GameView(); });
     add("表示", "Workspace の初期レイアウトに戻す", "", [] { EditorWorkspaceManager::Get().RequestReset(); });
 
     for (int i = 0; i < static_cast<int>(EditorPreferences::ThemePreset::Count); ++i)
@@ -1180,8 +1214,14 @@ namespace
                 {"Ctrl+,", "エディター設定"},    {"Ctrl+S / Ctrl+Shift+S", "保存 / 名前を付けて保存"},
                 {"Ctrl+N", "新規シーン"},        {"Ctrl+Z / Ctrl+Y", "元に戻す / やり直し"},
                 {"Ctrl+D", "複製"},              {"Delete", "削除"},
-                {"F2", "名前の変更"},            {"Ctrl+P / Ctrl+Shift+P", "再生・停止 / 一時停止"},
-                {"Ctrl+Space", "パネルを最大化 / 戻す"},
+                {"F2", "名前の変更"},            {"Alt+P / Alt+S", "再生 / シミュレート"},
+                {"Esc / Pause", "停止 / 一時停止（再生中）"},
+                {"F8", "Eject / Possess（再生中）"},
+                {"K", "選択の変更を停止後も保持（再生中）"},
+                {"Ctrl+P / Ctrl+Shift+P", "再生・停止 / 一時停止"},
+                {"Ctrl+Space", "コンテンツドロワー"},
+                {"Shift+Space", "パネルを最大化 / 戻す"},
+                {"Alt+← / Alt+→", "選択履歴（マウスの戻る / 進むでも可）"},
             };
             const Entry viewport3d[] = {
                 {"Q / W / E / R", "ハンド / 移動 / 回転 / スケール"},
@@ -1191,9 +1231,17 @@ namespace
                 {"Shift+A", "追加メニュー"},
                 {"F / Num .", "選択にフォーカス"},
                 {"Num 1 / 3 / 7", "正面 / 右 / 上（Ctrl で反対側）"},
-                {"右ドラッグ + WASD/QE", "フライ移動"},
-                {"中ドラッグ", "パン"},
+                {"クリック", "選択（Ctrl: 切り替え / Shift: 追加）"},
+                {"左ドラッグ", "前後移動 + 旋回"},
+                {"右ドラッグ + WASD/QE", "フライ移動（ホイールで速度）"},
+                {"左右同時 / 中ドラッグ", "パン"},
                 {"Alt + 左ドラッグ", "オービット"},
+                {"Alt + 右ドラッグ", "ドリー"},
+                {"Ctrl+Alt + 左ドラッグ", "矩形選択（Shift で追加）"},
+                {"Alt + ギズモをドラッグ", "複製して移動"},
+                {"End", "選択を接地"},
+                {"G", "ゲームビュー"},
+                {"Ctrl+0〜9 / 0〜9", "ブックマークの記録 / 移動"},
                 {"ナビギズモ", "軸クリックで視点切替 / ドラッグで回転"},
             };
             auto table = [](const char* id, const Entry* entries, int count) {
@@ -1425,6 +1473,9 @@ void EditorShell::DrawToolbar()
         }
         ImGui::SetItemTooltip("やり直し (%s)", Shortcut("編集", "やり直し", "Ctrl+Y"));
         ImGui::EndDisabled();
+        ImGui::SameLine();
+        // 独自 QOL：選択履歴（戻る / 進む）
+        EditorQol::DrawSelectionHistoryButtons();
         VerticalSeparator();
         if (ImGui::Button((EditorIcons::Label(EditorIcons::Add(), "追加") + " ▾##ToolbarAdd").c_str()))
         {
@@ -1491,10 +1542,15 @@ void EditorShell::DrawToolbar()
             ImGui::SetItemTooltip("再生オプション");
             if (ImGui::BeginPopup("##PlayOptionsPopup"))
             {
-                if (ImGui::MenuItem("再生（ゲームカメラ）", Shortcut("再生", "再生", "Ctrl+P")))
+                if (ImGui::MenuItem("再生（ゲームカメラ）", Shortcut("再生", "再生", "Alt+P / Ctrl+P")))
                 {
                     ProjectManager::Play();
                 }
+                if (ImGui::MenuItem("シミュレート", Shortcut("再生", "シミュレート", "Alt+S")))
+                {
+                    ProjectManager::Simulate();
+                }
+                ImGui::SetItemTooltip("ゲームカメラに切り替えず、エディターカメラのまま実行します（UE の Simulate）");
                 if (ImGui::MenuItem("ここから再生", Shortcut("再生", "ここから再生", "")))
                 {
                     ProjectManager::PlayFromEditorView();
@@ -1528,8 +1584,25 @@ void EditorShell::DrawToolbar()
                 ProjectManager::Stop();
             }
             ImGui::PopStyleColor();
-            ImGui::SetItemTooltip("停止 (Ctrl+P)");
+            ImGui::SetItemTooltip("停止 (Esc / Ctrl+P)");
             ImGui::EndDisabled();
+            // UE の Eject / Possess（F8）
+            if (playing && !ProjectManager::IsSimulating())
+            {
+                ImGui::SameLine(0.0f, buttonGap);
+                const bool ejected = ProjectManager::IsEjected();
+                if (ToggleButton(ejected ? "Possess##ToolbarEject" : "Eject##ToolbarEject", ejected,
+                                 ejected ? "プレイヤーのカメラに戻る (F8)" : "エディターカメラで自由に見回す (F8)"))
+                {
+                    ProjectManager::ToggleEject();
+                }
+            }
+            else if (ProjectManager::IsSimulating())
+            {
+                ImGui::SameLine(0.0f, buttonGap);
+                ImGui::AlignTextToFramePadding();
+                ImGui::TextColored(EditorPreferences::Success(), "シミュレート中");
+            }
         }
 
         // ---- 右：表示切替 / 設定
@@ -1602,13 +1675,68 @@ void EditorShell::DrawStatusBar()
         {
             hint = "Ctrl: スナップを反転    Esc: キャンセル（Ctrl+Z）";
         }
+        else if (ProjectManager::IsPlaying())
+        {
+            hint = ProjectManager::UsesEditorCamera() ? "Esc: 停止   F8: プレイヤーへ戻る   K: 選択の変更を保持   Pause: 一時停止"
+                                                      : "Esc: 停止   F8: Eject（エディターカメラ）   Pause: 一時停止";
+        }
         else if (ImGuiManager::m_IsSceneViewHovered)
         {
-            hint = "左: 選択   右+WASD: 飛行   中: パン   Alt+左: 回転   Z: パイ   Shift+A: 追加   Num1/3/7: 視点";
+            hint = "クリック: 選択   左ドラッグ: 前後・旋回   右+WASD: 飛行   左右/中: パン   Alt+左: 回転   "
+                   "Ctrl+Alt+左: 矩形選択   End: 接地   Ctrl+数字: ブックマーク";
         }
         else
         {
-            hint = "F3: コマンド検索   F1: ショートカット   Ctrl+Space: パネル最大化   Ctrl+,: 設定";
+            hint = "F3: コマンド検索   F1: ショートカット   Ctrl+Space: コンテンツドロワー   Shift+Space: パネル最大化";
+        }
+        // ---- 左端：UE と同じドロワーボタン（Content Drawer / Output Log）と、独自 QOL の変更一覧
+        {
+            auto& registry = EditorWorkspaceManager::Get().Registry();
+            ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(6.0f * scale, 0.0f));
+            const auto drawerButton = [&](const char* label, const char* id, const char* tooltip) {
+                const bool open = registry.IsDrawerOpen(id);
+                if (open)
+                {
+                    ImGui::PushStyleColor(ImGuiCol_Button, EditorPreferences::AccentActive());
+                }
+                if (ImGui::SmallButton(label))
+                {
+                    registry.ToggleDrawer(id);
+                    EditorWindowRegistry::s_DrawerToggleClicked = true;
+                }
+                if (open)
+                {
+                    ImGui::PopStyleColor();
+                }
+                ImGui::SetItemTooltip("%s", tooltip);
+                ImGui::SameLine(0.0f, 4.0f * scale);
+            };
+            drawerButton((EditorIcons::Label(EditorIcons::Folder(), "コンテンツドロワー") + "##StatusDrawer").c_str(),
+                         "assets", "Content Browser を下から一時表示 (Ctrl+Space)");
+            drawerButton("≡ 出力ログ##StatusLogDrawer", "console", "Output Log を下から一時表示");
+            std::vector<EntityID> added;
+            std::vector<EntityID> modified;
+            std::vector<std::string> removed;
+            ImGuiManager::CollectSceneChanges(added, modified, removed);
+            const size_t changeCount = added.size() + modified.size() + removed.size();
+            char changeLabel[64];
+            snprintf(changeLabel, sizeof(changeLabel), changeCount ? "● 変更 %zu##StatusChanges" : "変更なし##StatusChanges",
+                     changeCount);
+            if (changeCount)
+            {
+                ImGui::PushStyleColor(ImGuiCol_Text, EditorPreferences::Accent());
+            }
+            if (ImGui::SmallButton(changeLabel))
+            {
+                EditorWorkspaceManager::Get().Registry().ShowEditorType("changes");
+            }
+            if (changeCount)
+            {
+                ImGui::PopStyleColor();
+            }
+            ImGui::SetItemTooltip("保存時から変更・追加・削除したオブジェクトの一覧（独自 QOL）");
+            ImGui::PopStyleVar();
+            ImGui::SameLine(0.0f, 10.0f * scale);
         }
         ImGui::TextColored(dim, "%s", hint);
 
@@ -1678,10 +1806,11 @@ void EditorShell::DrawStatusBar()
             const ImVec2 start = ImGui::GetCursorScreenPos();
             if (ImGui::InvisibleButton("##StatusLog", ImVec2(logWidth, ImGui::GetTextLineHeight())))
             {
-                EditorWorkspaceManager::Get().Registry().ShowEditorType("console");
+                EditorWorkspaceManager::Get().Registry().ToggleDrawer("console");
+                EditorWindowRegistry::s_DrawerToggleClicked = true;
             }
             const bool hovered = ImGui::IsItemHovered();
-            ImGui::SetItemTooltip("%s\n(クリックでコンソールを開く)", lastLog.c_str());
+            ImGui::SetItemTooltip("%s\n(クリックで出力ログを開く)", lastLog.c_str());
             ImDrawList* draw = ImGui::GetWindowDrawList();
             const ImVec4 color = EditorShell::LogLevelColor(lastLevel);
             draw->PushClipRect(start, ImVec2(start.x + logWidth, start.y + ImGui::GetTextLineHeight()), true);

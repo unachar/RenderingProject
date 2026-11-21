@@ -466,6 +466,8 @@ struct NameComponent
     string PrefabAssetPath;
     uint32_t PrefabLocalId = g_kINVALID_ENTITY;
     bool IsPrefabRoot = false;
+    // エディター専用：アウトライナーのフォルダー（'/' 区切り。空ならルート）。実行時の動作には影響しない
+    string EditorFolder;
 };
 
 struct MoveComponent

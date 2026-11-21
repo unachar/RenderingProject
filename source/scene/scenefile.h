@@ -925,6 +925,11 @@ namespace SceneFile
         a("prefabAsset", c.PrefabAssetPath);
         a("prefabLocalId", c.PrefabLocalId);
         a("prefabRoot", c.IsPrefabRoot);
+        // 空のときは書き出さない（フォルダーを使わないシーンのファイルを変えない）
+        if (!c.EditorFolder.empty() || a.Reading())
+        {
+            a("folder", c.EditorFolder);
+        }
     }
 
     inline void Visit(Archive& a, TransformComponent& c)
