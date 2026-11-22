@@ -57,6 +57,21 @@ struct MaterialRuntime
     uint64_t GraphValueChangedFrame = 0;
     bool GraphValuesStable = false;
     string GraphStatus; // 空 = 正常。描画時評価できない理由
+    // ---- ディスプレイスメントのリアルタイム計算（MaterialGraphSettings::RealtimeDisplacement）
+    //  Displacement に繋いだ式だけをコンパイルした VM プログラム。頂点の変形 CS（VertexDeformationCS の
+    //  BuildHeightLattice）が頂点の格子点ごとに評価する。出力は Out0.x（= Base Color の x）
+    int DisplacementProgramSrv = -1;             // プログラムのデータテクスチャ（テクスチャ表の SRV）
+    bool DisplacementProgramActive = false;      // コンパイル済み
+    uint64_t DisplacementProgramHash = 0;        // 書き込んだプログラム（+ 評価時刻）
+    uint64_t DisplacementProgramPendingFrame = 0;
+    // GPU に届いたプログラムのハッシュ（0 = まだ使えない）。頂点のキャッシュの判定にも使う
+    uint64_t DisplacementProgramPublishedHash = 0;
+    float DisplacementProgramTime = 0.0f; // Time ノードの値（ベイク時刻）
+    string DisplacementProgramStatus;     // 空 = 正常。リアルタイム計算できない理由
+    bool HasRealtimeDisplacement() const
+    {
+        return DisplacementProgramActive && DisplacementProgramSrv >= 0 && DisplacementProgramPublishedHash != 0;
+    }
 };
 
 class MaterialManager

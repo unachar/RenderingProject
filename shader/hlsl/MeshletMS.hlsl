@@ -74,8 +74,26 @@ void VGRasterNode(DispatchNodeInputRecord<MLRasterRecord> nodeInput, uint lane :
         item = Visible[index];
         meshlet = Meshlets[item.y];
     }
-    SetMeshOutputCounts(meshlet.VertexCount, meshlet.PrimitiveCount);
     GPUInstanceData instance = Instances[item.x];
+#if defined(MESHLET_VELOCITY) && !defined(MESHLET_MESH_NODE)
+    if (index < count)
+    {
+        bool moving = (instance.Flags & 8u) != 0u;
+        [unroll] for (uint row = 0u; row < 4u; ++row)
+        {
+            if (any(instance.World[row] != instance.PreviousWorld[row]))
+            {
+                moving = true;
+            }
+        }
+        if (!moving)
+        {
+            meshlet.VertexCount = 0u;
+            meshlet.PrimitiveCount = 0u;
+        }
+    }
+#endif
+    SetMeshOutputCounts(meshlet.VertexCount, meshlet.PrimitiveCount);
     const bool doubleSided = (Materials.Load(instance.MaterialIndex * GPU_SCENE_MATERIAL_STRIDE + 40) & 4u) != 0;
     for (uint i = lane; i < meshlet.VertexCount; i += 64)
     {

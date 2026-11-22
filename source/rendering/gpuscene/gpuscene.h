@@ -30,4 +30,6 @@ class GpuScene
     // インポスター置き換えの準備状態を全インスタンスへ書く（ビット5・切替距離・モデル中心）。
     // 距離の判定は GPU（GPUOcclusionCS）が行う。値が変わった場合のみ転送対象になる。
     static void SetEntityImpostor(uint32_t entity, bool ready, const DirectX::XMFLOAT3& localCenter, float distance);
+    // 移動中・頂点変形中・変位スクロール中のインスタンスが 1 件以上あるか（Velocity の静的スキップ判定用）。
+    static bool HasDynamicVelocity();
 };

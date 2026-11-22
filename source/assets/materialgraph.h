@@ -357,7 +357,7 @@ struct MaterialGraphSettings
     int ShadingModel = -1;     // 0 標準 / 1 クリアコート / 2 布 / 3 肌 / 4 髪 / 5 異方性
     int ShadowMode = -1;       // 0 None / 1 Opaque / 2 AlphaTest / 3 Transmittance / 4 Auto
     float AlphaCutoff = -1.0f; // Opacity Mask Clip Value（負値 = UE 既定 0.3333）
-    int BakeResolution = 512;  // ピクセルごとの式をテクスチャへ焼くときの解像度
+    int BakeResolution = 512;  // ピクセルごとの式をテクスチャへ焼くときの解像度（8192 / 16384 はディスプレイスメントだけ）
     float BakeTime = 0.0f;     // Time ノードを焼くときの時刻（秒）
     bool AutoBake = true;      // グラフ変更後に自動でテクスチャを焼き直す
     // ライブ更新：Time を使う式を、実行中に焼いたテクスチャへ連続で書き込む（マテリアルが動く）
@@ -367,6 +367,9 @@ struct MaterialGraphSettings
     // 描画時評価（GPU）：グラフを GPU プログラムにして、エンジンのシェーダーが画素ごとに 3D 位置で評価する。
     // ソリッドテクスチャ / ノイズが UV に依存せず継ぎ目なく貼られる。対応外のノードがあるとベイクに戻る
     bool RuntimeEvaluation = true;
+    // ディスプレイスメントのリアルタイム計算：Displacement に繋いだ式を高さマップに焼かず、頂点の細分化（変形 CS）が
+    // 頂点ごとに GPU で直接評価する。高さがテクスチャの解像度に依存しない（ピクセルの細部は頂点法線のみ）
+    bool RealtimeDisplacement = false;
     int SolidSpace = 0; // ソリッドテクスチャ / ノイズの既定の座標：0 オブジェクト空間 / 1 ワールド空間
     bool operator==(const MaterialGraphSettings&) const = default;
 };

@@ -73,21 +73,41 @@ float MaximumScale(GPUInstanceData instance)
 
 float4 WorldSphere(float4 bounds, GPUInstanceData instance)
 {
-    const float displacement = instance.MaterialIndex < MaterialCount
-        ? abs(LoadSceneDisplacement(Materials, instance.MaterialIndex).y) : 0;
-    return float4(mul(float4(bounds.xyz, 1), instance.World).xyz, (bounds.w + displacement) * MaximumScale(instance));
+    float displacement = 0.0f;
+    if (instance.MaterialIndex < MaterialCount)
+    {
+        displacement = LoadSceneDisplacement(Materials, instance.MaterialIndex).y;
+    }
+    float3 localCenter = bounds.xyz;
+    float localRadius = bounds.w;
+    if (displacement != 0.0f)
+    {
+        if ((instance.Flags & GPU_INSTANCE_CHUNK_PLANE) != 0u)
+        {
+            // 六角ストキャスティック変位 [-0.85, +1.85] * scale の中心 (+0.5 * scale) と半径 (1.35 * |scale|) を反映する。
+            localCenter.y += 0.5f * displacement;
+            localRadius += 1.35f * abs(displacement);
+        }
+        else
+        {
+            localRadius += 1.15f * abs(displacement);
+        }
+    }
+    return float4(mul(float4(localCenter, 1.0f), instance.World).xyz, localRadius * MaximumScale(instance));
 }
 
 bool FrustumCull(float4 sphere)
 {
+    const float frustumGuard = 1.02f;
     float4 c0 = float4(VP[0][0], VP[1][0], VP[2][0], VP[3][0]);
     float4 c1 = float4(VP[0][1], VP[1][1], VP[2][1], VP[3][1]);
     float4 c2 = float4(VP[0][2], VP[1][2], VP[2][2], VP[3][2]);
     float4 c3 = float4(VP[0][3], VP[1][3], VP[2][3], VP[3][3]);
-    float4 planes[6] = {c3 + c0, c3 - c0, c3 + c1, c3 - c1, c2, c3 - c2};
-    for (uint plane = 0; plane < 6; ++plane)
+    float4 guardedC3 = c3 * frustumGuard;
+    float4 planes[6] = {guardedC3 + c0, guardedC3 - c0, guardedC3 + c1, guardedC3 - c1, c2, c3 - c2};
+    [unroll] for (uint plane = 0; plane < 6; ++plane)
     {
-        if (dot(float4(sphere.xyz, 1), planes[plane]) < -sphere.w * length(planes[plane].xyz))
+        if (dot(float4(sphere.xyz, 1.0f), planes[plane]) < -sphere.w * length(planes[plane].xyz))
         {
             return true;
         }
@@ -108,20 +128,34 @@ bool OcclusionCull(float4 sphere, GPUInstanceData instance)
             return false;
         }
     }
-    float2 minimum = 1;
-    float2 maximum = 0;
-    float nearest = 0;
-    for (uint corner = 0; corner < 8; ++corner)
+    const row_major float4x4 projectionMatrix = TemporalPhase == 2 ? VP : PreviousVP;
+    const float4 clipCenter = mul(float4(sphere.xyz, 1.0f), projectionMatrix);
+    const float4 clipAxisX = projectionMatrix[0] * sphere.w;
+    const float4 clipAxisY = projectionMatrix[1] * sphere.w;
+    const float4 clipAxisZ = projectionMatrix[2] * sphere.w;
+    const float4 baseNeg = clipCenter - clipAxisX;
+    const float4 basePos = clipCenter + clipAxisX;
+    const float4 yNeg0 = baseNeg - clipAxisY;
+    const float4 yPos0 = baseNeg + clipAxisY;
+    const float4 yNeg1 = basePos - clipAxisY;
+    const float4 yPos1 = basePos + clipAxisY;
+    const float4 corners[8] = {
+        yNeg0 - clipAxisZ, yNeg1 - clipAxisZ, yPos0 - clipAxisZ, yPos1 - clipAxisZ,
+        yNeg0 + clipAxisZ, yNeg1 + clipAxisZ, yPos0 + clipAxisZ, yPos1 + clipAxisZ
+    };
+
+    float2 minimum = 1.0f;
+    float2 maximum = 0.0f;
+    float nearest = 0.0f;
+    [unroll] for (uint corner = 0; corner < 8; ++corner)
     {
-        float3 sign = float3((corner & 1) ? 1 : -1, (corner & 2) ? 1 : -1, (corner & 4) ? 1 : -1);
-        float4 Point = float4(sphere.xyz + sign * sphere.w, 1);
-        float4 clip = TemporalPhase == 2 ? mul(Point, VP) : mul(Point, PreviousVP);
-        if (!all(isfinite(clip)) || clip.w <= 1e-5 || clip.z <= 0 || clip.z >= clip.w)
+        const float4 clip = corners[corner];
+        if (!all(isfinite(clip)) || clip.w <= 1e-5 || clip.z <= 0.0f || clip.z >= clip.w)
         {
             return false;
         }
-        float3 ndc = clip.xyz / clip.w;
-        float2 uv = ndc.xy * float2(0.5, -0.5) + 0.5;
+        const float3 ndc = clip.xyz / clip.w;
+        const float2 uv = ndc.xy * float2(0.5f, -0.5f) + 0.5f;
         minimum = min(minimum, uv);
         maximum = max(maximum, uv);
         nearest = max(nearest, ndc.z);

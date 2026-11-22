@@ -55,11 +55,13 @@ GBufferOutput DebugGeometryGBuffer(PSInput3D input, float3 color)
 // 近接の細部の遮蔽（チャンク Plane）。ApplySceneDisplacementNormal が求め、ShadeGBuffer が GBuffer へ書く。
 //  g_DisplacementCavity：マイクロキャビティの AO（EmissionAO.a に掛ける）
 //  g_DisplacementSelfShadow：高さマップのセルフシャドウの可視率（主光源。POM のセルフシャドウと同じ GBuffer の枠に書く）
+//  g_DisplacementRayLift：影 / AO / 反射レイの始点を、面から高さ場の点まで視線上で持ち上げる距離（GBuffer 法線の a）
 static float g_DisplacementCavity = 1.0f;
 static float g_DisplacementSelfShadow = 1.0f;
+static float g_DisplacementRayLift = 0.0f;
 
 float3 ApplySceneDisplacementNormal(uint materialID, uint instanceID, float3 normal, float3 dpdx, float3 dpdy,
-                                    float2 uv, float2 duvdx, float2 duvdy, float3 worldPos)
+                                    float2 uv, float2 duvdx, float2 duvdy, float3 worldPos, float3 cameraPos)
 {
     const float4 displacement = LoadSceneDisplacement(gSceneMaterials, materialID);
     if (displacement.x < 0 || displacement.x >= 512 || displacement.y == 0)
@@ -89,17 +91,22 @@ float3 ApplySceneDisplacementNormal(uint materialID, uint instanceID, float3 nor
         config.Cavity = DetailCavity;
         config.ShadowSteps = DetailShadowSteps;
         config.ShadowStrength = DetailShadowStrength;
+        config.DistanceScale = DetailDistanceScale;
+        float2 occlusion = float2(1.0f, 1.0f);
 #ifdef POM_HAS_MAIN_LIGHT
-        const float2 occlusion = DisplacementPlaneOcclusion(uv, duvdx, duvdy, g_SamplerState, detail0, detail1,
-                                                            sceneInstance.World, PomMainLightDirection(worldPos), true, config);
+        const float3 planeNormal = EvaluateDisplacementPlaneSurface(
+            normal, uv, duvdx, duvdy, g_SamplerState, detail0, detail1, sceneInstance.World,
+            PomMainLightDirection(worldPos), true, config, occlusion);
 #else
-        const float2 occlusion = DisplacementPlaneOcclusion(uv, duvdx, duvdy, g_SamplerState, detail0, detail1,
-                                                            sceneInstance.World, float3(0.0f, 1.0f, 0.0f), false, config);
+        const float3 planeNormal = EvaluateDisplacementPlaneSurface(
+            normal, uv, duvdx, duvdy, g_SamplerState, detail0, detail1, sceneInstance.World,
+            float3(0.0f, 1.0f, 0.0f), false, config, occlusion);
 #endif
         g_DisplacementCavity = occlusion.x;
         g_DisplacementSelfShadow = occlusion.y;
-        return ApplyDisplacementDetailNormalParams(normal, dpdx, dpdy, uv, duvdx, duvdy, g_SamplerState, detail0, detail1,
-                                                   sceneInstance.World, config);
+        g_DisplacementRayLift = DisplacementPlaneRayLift(uv, duvdx, duvdy, g_SamplerState, detail0, detail1,
+                                                         sceneInstance.World, worldPos, cameraPos);
+        return planeNormal;
     }
     uv += frac(displacement.zw * time);
     Texture2D heightMap = LoadMaterialTexture((uint)displacement.x);
@@ -165,7 +172,7 @@ GBufferOutput ShadeGBuffer(PSInput3D In, bool frontFace)
     uint address = materialID * GPU_SCENE_MATERIAL_STRIDE;
     uint4 metadata = gSceneMaterials.Load4(address + 32u);
     uint normalTextureIndex = metadata.y;
-#ifndef SHADER_VISIBILITY_RESOLVE
+#if !defined(SHADER_VISIBILITY_RESOLVE) && !defined(SHADER_NATIVE_OPAQUE_NO_DISCARD)
     // 両面と分かっているマテリアルの専用シェーダーでは消える（discard が無ければ早期深度テストが効きやすい）
     if (!MGSPEC_HAS(MGSPEC_DOUBLE_SIDED) && (metadata.z & 4u) == 0 && !frontFace)
     {
@@ -265,7 +272,7 @@ GBufferOutput ShadeGBuffer(PSInput3D In, bool frontFace)
     ApplyAssetMaterial(assetMaterial, materialUv, g_SamplerState, baseColor, assetMetallic, assetRoughness,
                        assetEmissionAO, graphOwned);
     ApplyMaterialGraphSurface(materialGraph, assetMaterial, baseColor, assetMetallic, assetRoughness, assetEmissionAO);
-#ifndef SHADER_VISIBILITY_RESOLVE
+#if !defined(SHADER_VISIBILITY_RESOLVE) && !defined(SHADER_NATIVE_OPAQUE_NO_DISCARD)
     clip(baseColor.a - 0.01f);
 #endif
 
@@ -278,7 +285,8 @@ GBufferOutput ShadeGBuffer(PSInput3D In, bool frontFace)
         if (MGSPEC_HAS(MGSPEC_DISPLACEMENT))
         {
             normal = ApplySceneDisplacementNormal(materialID, In.InstanceID, normal, displacementDpdx, displacementDpdy,
-                                                  In.TexCoord, displacementDuvdx, displacementDuvdy, In.WorldPos);
+                                                  In.TexCoord, displacementDuvdx, displacementDuvdy, In.WorldPos,
+                                                  In.CameraPos);
         }
 #elif !defined(SHADER_VISIBILITY_RESOLVE)
         // CPU 経路（変位 CS で細分化した頂点）：頂点で表せない細部をピクセルで足す
@@ -336,6 +344,10 @@ GBufferOutput ShadeGBuffer(PSInput3D In, bool frontFace)
     output.Color = baseColor;
     output.Normal = MakeGBufferNormal(normal);
     output.Normal.a = -AssetParallaxRayDistance(pom);
+#if defined(SHADER_GPU_DRIVEN) && !defined(SHADER_VISIBILITY_RESOLVE)
+    // 地形（チャンク Plane）：影 / AO / 反射レイは面ではなく、ピクセル法線が表す高さ場の点から飛ばす
+    output.Normal.a = -max(-output.Normal.a, g_DisplacementRayLift);
+#endif
 
     // ピクセル深度オフセット：GBuffer 深度（ライティング・影・SSAO・反射レイの始点）を凹凸の奥へ。
     output.Depth = AssetParallaxPixelDepth(pom, In.WorldPos, In.CameraPos, saturate(In.Position.z));

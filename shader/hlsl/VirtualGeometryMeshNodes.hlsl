@@ -97,20 +97,29 @@ void VGClassify(DispatchNodeInputRecord<VGClassifyRecord> input, uint3 group : S
     GroupMemoryBarrierWithGroupSync();
     VisibleVirtualCluster item = (VisibleVirtualCluster)0;
     uint triangleCount = 0;
+    bool emitVelocity = true;
     if (active)
     {
         item = Visible[localIndex];
         const VirtualGeometryGPUCluster cluster = Clusters[item.ClusterIndex];
         triangleCount = cluster.TriangleCount;
-        const uint laneLevel = NativeLaneSubdivision(item, cluster, lane, 32);
-        if (laneLevel != 0)
+#ifdef VIRTUAL_GEOMETRY_VELOCITY
+        const GPUInstanceData velocityInstance = Instances[item.InstanceIndex];
+        const float4 velocityDisplacement = LoadSceneDisplacement(Materials, item.MaterialIndex);
+        emitVelocity = NativeClusterNeedsVelocity(velocityInstance, velocityDisplacement);
+#endif
+        if (emitVelocity)
         {
-            InterlockedMax(VGClassifyLevel, laneLevel);
+            const uint laneLevel = NativeLaneSubdivision(item, cluster, lane, 32);
+            if (laneLevel != 0)
+            {
+                InterlockedMax(VGClassifyLevel, laneLevel);
+            }
         }
     }
     GroupMemoryBarrierWithGroupSync();
     const uint level = VGClassifyLevel;
-    const uint meshGroups = active ? (level != 0 ? triangleCount * DisplacementPatchCount(level) : 1u) : 0u;
+    const uint meshGroups = (active && emitVelocity) ? DisplacementMeshGroupCount(triangleCount, level) : 0u;
     // 区画・件数はグループ内で一様（クラスターが 1 個なので）
     const uint slot = active ? VGMaterialSlot(item.MaterialIndex) : 0u;
     GroupNodeOutputRecords<VGRasterRecord> record = raster[slot].GetGroupNodeOutputRecords(meshGroups != 0 ? 1 : 0);

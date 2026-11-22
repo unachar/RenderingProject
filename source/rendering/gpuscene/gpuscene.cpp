@@ -45,12 +45,14 @@ namespace
             uint32_t Index = 0;
             uint64_t Revision = 0;
             uint64_t PipelineRevision = 0;
+            float DisplacementScale = 0.0f;
             unordered_set<uint32_t> Users;
         };
 
         unordered_map<AssetHandle, AssetMaterialRecord> AssetMaterials;
         unordered_map<uint32_t, vector<AssetHandle>> EntityAssets;
         unordered_map<uint32_t, vector<GPUInstanceID>> Entities;
+        unordered_set<uint32_t> DynamicMotionEntities;
         vector<uint32_t> CpuOpaqueStatic;
         unordered_map<uint32_t, size_t> CpuOpaquePositions;
         GpuSceneBuffer InstanceBuffer, MeshBuffer, MaterialBuffer;
@@ -119,6 +121,7 @@ namespace
         GPUDrivenRenderer::TrackEntityTextures(entity, {});
         SetCpuOpaqueEntity(entity, false);
         auto& scene = Scene();
+        scene.DynamicMotionEntities.erase(entity);
         const auto assets = scene.EntityAssets.find(entity);
         if (assets != scene.EntityAssets.end())
         {
@@ -337,11 +340,22 @@ namespace
             }
             const XMFLOAT3 meshCenter = center;
             const XMFLOAT3 meshExtents = extents;
-            if (ComponentManager::HasComponent<AABBComponent>(entity))
+            // LocalCenter / LocalExtents は元の未変位形状のまま保持する（DeferredPS の Plane 幅・奥行きや
+            // MaterialGraphSetObject が参照するため）。フラスタム / オクルージョンカリング用の Bounds だけ変位分を拡張する。
+            XMFLOAT3 cullCenter = center;
+            XMFLOAT3 cullExtents = extents;
+            XMFLOAT3 deformedCenter{};
+            XMFLOAT3 deformedExtents{};
+            if (VertexDeformation::TryGetLocalBounds(entity, deformedCenter, deformedExtents))
+            {
+                cullCenter = deformedCenter;
+                cullExtents = deformedExtents;
+            }
+            else if (ComponentManager::HasComponent<AABBComponent>(entity))
             {
                 const auto& bounds = ComponentManager::GetComponentUnchecked<AABBComponent>(entity);
-                center = bounds.Center;
-                extents = bounds.Extents;
+                cullCenter = bounds.Center;
+                cullExtents = bounds.Extents;
             }
             GPUInstanceData instance{};
             instance.Entity = entity;
@@ -362,13 +376,14 @@ namespace
             instance.LocalExtents = XMFLOAT4(meshExtents.x, meshExtents.y, meshExtents.z, 0);
             const XMMATRIX world = XMLoadFloat4x4(&instance.World);
             XMFLOAT3 worldCenter;
-            XMStoreFloat3(&worldCenter, XMVector3TransformCoord(XMLoadFloat3(&center), world));
+            XMStoreFloat3(&worldCenter, XMVector3TransformCoord(XMLoadFloat3(&cullCenter), world));
             const auto& matrix = instance.World;
             instance.BoundsCenter = XMFLOAT4(worldCenter.x, worldCenter.y, worldCenter.z, 1);
-            instance.BoundsExtents =
-                XMFLOAT4(abs(matrix._11) * extents.x + abs(matrix._21) * extents.y + abs(matrix._31) * extents.z,
-                         abs(matrix._12) * extents.x + abs(matrix._22) * extents.y + abs(matrix._32) * extents.z,
-                         abs(matrix._13) * extents.x + abs(matrix._23) * extents.y + abs(matrix._33) * extents.z, 0);
+            instance.BoundsExtents = XMFLOAT4(
+                abs(matrix._11) * cullExtents.x + abs(matrix._21) * cullExtents.y + abs(matrix._31) * cullExtents.z,
+                abs(matrix._12) * cullExtents.x + abs(matrix._22) * cullExtents.y + abs(matrix._32) * cullExtents.z,
+                abs(matrix._13) * cullExtents.x + abs(matrix._23) * cullExtents.y + abs(matrix._33) * cullExtents.z,
+                0);
             if (ComponentManager::HasComponent<InstancingComponent>(entity) &&
                 !ComponentManager::GetComponentUnchecked<InstancingComponent>(entity).EnableFrustumCulling)
             {
@@ -415,7 +430,11 @@ namespace
                         const auto& runtime = MaterialManager::GetRuntime(handle);
                         scene.AssetMaterials.emplace(
                             handle,
-                            SceneState::AssetMaterialRecord{index, runtime.Revision, runtime.PipelineRevision, {}});
+                            SceneState::AssetMaterialRecord{index,
+                                                            runtime.Revision,
+                                                            runtime.PipelineRevision,
+                                                            runtime.Editing.DisplacementScale,
+                                                            {}});
                         instance.MaterialIndex = index;
                     }
                     else
@@ -662,6 +681,17 @@ namespace
         }
         else
         {
+            const bool hasDynamicMotion =
+                ComponentManager::HasComponent<ProceduralMotionComponent>(entity) &&
+                ComponentManager::GetComponentUnchecked<ProceduralMotionComponent>(entity).Enabled;
+            if (hasDynamicMotion)
+            {
+                scene.DynamicMotionEntities.insert(entity);
+            }
+            else
+            {
+                scene.DynamicMotionEntities.erase(entity);
+            }
             bool supported = GPUDrivenRenderer::SupportsEntity(entity);
             for (auto id : ids)
             {
@@ -748,6 +778,14 @@ void GpuScene::Execute(ID3D12GraphicsCommandList* commands)
             }
             record.PipelineRevision = runtime.PipelineRevision;
         }
+        if (record.DisplacementScale != runtime.Editing.DisplacementScale)
+        {
+            for (const auto entity : record.Users)
+            {
+                GpuSceneChanges::Notify(entity, GpuSceneDirtyFlags::Bounds);
+            }
+            record.DisplacementScale = runtime.Editing.DisplacementScale;
+        }
     }
     auto pending = GpuSceneChanges::Take();
     bool occluderChanged = pending.ResetScene || !pending.Destroyed.empty();
@@ -775,6 +813,7 @@ void GpuScene::Execute(ID3D12GraphicsCommandList* commands)
         }
         scene.Entities.clear();
         scene.EntityAssets.clear();
+        scene.DynamicMotionEntities.clear();
         for (auto& [handle, record] : scene.AssetMaterials)
         {
             record.Users.clear();
@@ -1108,4 +1147,33 @@ void GpuScene::DrawDebug()
         }
         ImGui::TreePop();
     }
+}
+
+bool GpuScene::HasDynamicVelocity()
+{
+    const auto& scene = Scene();
+    if (scene.Instances.HasMoving())
+    {
+        return true;
+    }
+    if (!scene.DynamicMotionEntities.empty())
+    {
+        return true;
+    }
+    for (const auto& [handle, record] : scene.AssetMaterials)
+    {
+        if (record.Users.empty())
+        {
+            continue;
+        }
+        const auto& editing = MaterialManager::GetRuntime(handle).Editing;
+        const bool hasAnimatedDisplacement =
+            editing.DisplacementMap && editing.DisplacementScale != 0.0f &&
+            (editing.DisplacementScroll[0] != 0.0f || editing.DisplacementScroll[1] != 0.0f);
+        if (hasAnimatedDisplacement)
+        {
+            return true;
+        }
+    }
+    return false;
 }

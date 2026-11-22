@@ -267,12 +267,20 @@ class GpuObjectCulling final
     {
         XMFLOAT4X4 m;
         XMStoreFloat4x4(&m, viewProjection);
-        const XMFLOAT4 planes[6] = {{m._14 + m._11, m._24 + m._21, m._34 + m._31, m._44 + m._41},
-                                    {m._14 - m._11, m._24 - m._21, m._34 - m._31, m._44 - m._41},
-                                    {m._14 + m._12, m._24 + m._22, m._34 + m._32, m._44 + m._42},
-                                    {m._14 - m._12, m._24 - m._22, m._34 - m._32, m._44 - m._42},
-                                    {m._13, m._23, m._33, m._43},
-                                    {m._14 - m._13, m._24 - m._23, m._34 - m._33, m._44 - m._43}};
+        // TAA / DLSS / TSR のジッターや低解像度・浮動小数点誤差で画面端（特に下端）の地形が欠けないよう余裕を持たせる。
+        constexpr float kFrustumGuard = 1.02f;
+        const XMFLOAT4 planes[6] = {
+            {m._14 * kFrustumGuard + m._11, m._24 * kFrustumGuard + m._21, m._34 * kFrustumGuard + m._31,
+             m._44 * kFrustumGuard + m._41},
+            {m._14 * kFrustumGuard - m._11, m._24 * kFrustumGuard - m._21, m._34 * kFrustumGuard - m._31,
+             m._44 * kFrustumGuard - m._41},
+            {m._14 * kFrustumGuard + m._12, m._24 * kFrustumGuard + m._22, m._34 * kFrustumGuard + m._32,
+             m._44 * kFrustumGuard + m._42},
+            {m._14 * kFrustumGuard - m._12, m._24 * kFrustumGuard - m._22, m._34 * kFrustumGuard - m._32,
+             m._44 * kFrustumGuard - m._42},
+            {m._13, m._23, m._33, m._43},
+            {m._14 - m._13, m._24 - m._23, m._34 - m._33, m._44 - m._43},
+        };
         for (int index = 0; index < 6; ++index)
         {
             XMStoreFloat4(&outPlanes[index], SceneDepth::NormalizeFrustumPlane(XMLoadFloat4(&planes[index])));

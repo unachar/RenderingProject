@@ -220,7 +220,8 @@ NativeVertex ReadNativeVertex(VirtualGeometryGPUAsset asset, VirtualGeometryGPUC
     return result;
 }
 
-float3 DisplacedPosition(NativeVertex vertex, float4 displacement, float time, GPUInstanceData instance)
+float3 DisplacedPosition(NativeVertex vertex, float4 displacement, float time, GPUInstanceData instance,
+                         float heightMean)
 {
     if (displacement.x < 0 || displacement.x >= 512 || displacement.y == 0)
     {
@@ -235,8 +236,7 @@ float3 DisplacedPosition(NativeVertex vertex, float4 displacement, float time, G
         // （VertexDeformationCS の SampleDisplacement と同じ式。影 / DXR の頂点と高さが一致する）
         uv += GpuInstanceChunkUvOffset(instance);
         const Texture2D<float> heightMap = DisplacementTextures[NonUniformResourceIndex((uint)displacement.x)];
-        height = SampleDisplacementHeight(heightMap, DisplacementSampler, uv, 0, true,
-                                          DisplacementHeightMean(heightMap, DisplacementSampler));
+        height = SampleDisplacementHeight(heightMap, DisplacementSampler, uv, 0, true, heightMean);
     }
     else
     {
@@ -246,16 +246,17 @@ float3 DisplacedPosition(NativeVertex vertex, float4 displacement, float time, G
 }
 
 MeshVertex MakeNativeVertex(NativeVertex input, float4 displacement, GPUInstanceData instance,
-                            VirtualGeometryGPUAsset asset, VirtualGeometryGPUCluster cluster, VisibleVirtualCluster item)
+                            VirtualGeometryGPUAsset asset, VirtualGeometryGPUCluster cluster, VisibleVirtualCluster item,
+                            float heightMean)
 {
     MeshVertex vertex = (MeshVertex)0;
-    const float3 position = DisplacedPosition(input, displacement, GeometryTime, instance);
+    const float3 position = DisplacedPosition(input, displacement, GeometryTime, instance, heightMean);
     const float4 world = mul(float4(position, 1), instance.World);
     const float4 view = mul(world, View);
     vertex.Position = mul(view, Projection);
 #ifdef VIRTUAL_GEOMETRY_VELOCITY
     vertex.CurrentClip = vertex.Position;
-    const float3 previous = DisplacedPosition(input, displacement, PreviousGeometryTime, instance);
+    const float3 previous = DisplacedPosition(input, displacement, PreviousGeometryTime, instance, heightMean);
     vertex.PreviousClip = mul(mul(float4(previous, 1), instance.PreviousWorld), PreviousViewProjection);
     vertex.MaterialFlags = Materials.Load(item.MaterialIndex * GPU_SCENE_MATERIAL_STRIDE + 40);
 #else
@@ -316,8 +317,18 @@ uint DisplacementEdgeLevel(float3 p0, float3 p1, float2 uv0, float2 uv1, GPUInst
     const float divisor = orthographic ? 1.0f : max(length(middle - CameraPos), 0.001f);
     const float pixels = worldLength * abs(Projection[1][1]) * ViewportSize.y * 0.5f / divisor;
     const float texels = length((uv1 - uv0) * textureSize);
-    // 画面で細かすぎる分割も、高さマップの解像度を超える分割も無駄なので、小さい方に合わせる
-    const float segments = min(pixels / DisplacementTargetEdgePixels, texels);
+    float maxSegments = texels;
+    if ((instance.Flags & GPU_INSTANCE_CHUNK_PLANE) != 0u)
+    {
+        // チャンク Plane が複数メッシュレット（例: 8×8）に事前分割されていても、タイル全体での最大密度は
+        // 元の 1 辺 128 分割と同等に揃え、近距離チャンクでの過剰テッセレーションを防ぐ。
+        // Chebyshev 長（max(|du|, |dv|)）を使うため、対角辺も直交辺も同じ分割レベル上限に揃い対称性も保たれる。
+        const float2 uvSpan = abs(uv1 - uv0);
+        const float tileEdgeCap = max(128.0f * max(uvSpan.x, uvSpan.y), 2.0f);
+        maxSegments = min(maxSegments, tileEdgeCap);
+    }
+    // 画面で細かすぎる分割も、高さマップの解像度・タイル密度上限を超える分割も無駄なので、小さい方に合わせる
+    const float segments = min(pixels / DisplacementTargetEdgePixels, maxSegments);
     if (!(segments > 2.0f))
     {
         return 1; // 2 分割（奇数分割は吸着の向きがずれるため最小 2）
@@ -340,6 +351,45 @@ uint DisplacementPatchCount(uint level)
 uint DisplacementPatchGrid(uint level)
 {
     return level >= 3 ? PatchGridMax : (1u << level);
+}
+
+// レベル 1 は 8 三角形/グループ（48 頂点・32 三角形）、レベル 2 は 4 三角形/グループ（60 頂点・64 三角形）に
+// 詰め込んでグループ数とスレッドの遊びを減らす。レベル 3 以上は従来どおり 1 パッチ/グループ。
+uint DisplacementMeshGroupCount(uint triangleCount, uint level)
+{
+    if (level == 0u)
+    {
+        return 1u;
+    }
+    if (level == 1u)
+    {
+        return (triangleCount + 7u) >> 3u;
+    }
+    if (level == 2u)
+    {
+        return (triangleCount + 3u) >> 2u;
+    }
+    return triangleCount * DisplacementPatchCount(level);
+}
+
+bool NativeClusterNeedsVelocity(GPUInstanceData instance, float4 displacement)
+{
+    if ((instance.Flags & 8u) != 0u)
+    {
+        return true;
+    }
+    [unroll] for (uint row = 0u; row < 4u; ++row)
+    {
+        if (any(instance.World[row] != instance.PreviousWorld[row]))
+        {
+            return true;
+        }
+    }
+    if (DisplacementActive(displacement) && any(displacement.zw != 0.0f) && GeometryTime != PreviousGeometryTime)
+    {
+        return true;
+    }
+    return false;
 }
 
 struct NativeMeshPayload
@@ -422,15 +472,24 @@ groupshared uint NativeClusterLevel;
     }
     GroupMemoryBarrierWithGroupSync();
     uint triangleCount = 0;
+    bool emitVelocity = true;
     if (localIndex < count)
     {
         const VisibleVirtualCluster item = Visible[offset + localIndex];
         const VirtualGeometryGPUCluster cluster = Clusters[item.ClusterIndex];
         triangleCount = cluster.TriangleCount;
-        const uint level = NativeLaneSubdivision(item, cluster, lane, 32);
-        if (level != 0)
+#ifdef VIRTUAL_GEOMETRY_VELOCITY
+        const GPUInstanceData velocityInstance = Instances[item.InstanceIndex];
+        const float4 velocityDisplacement = LoadSceneDisplacement(Materials, item.MaterialIndex);
+        emitVelocity = NativeClusterNeedsVelocity(velocityInstance, velocityDisplacement);
+#endif
+        if (emitVelocity)
         {
-            InterlockedMax(NativeClusterLevel, level);
+            const uint level = NativeLaneSubdivision(item, cluster, lane, 32);
+            if (level != 0)
+            {
+                InterlockedMax(NativeClusterLevel, level);
+            }
         }
     }
     GroupMemoryBarrierWithGroupSync();
@@ -442,9 +501,9 @@ groupshared uint NativeClusterLevel;
     }
     GroupMemoryBarrierWithGroupSync();
     uint meshGroups = 0;
-    if (localIndex < count)
+    if (localIndex < count && emitVelocity)
     {
-        meshGroups = clusterLevel != 0 ? triangleCount * DisplacementPatchCount(clusterLevel) : 1u;
+        meshGroups = DisplacementMeshGroupCount(triangleCount, clusterLevel);
     }
     DispatchMesh(meshGroups, 1, 1, NativePayload);
 }
@@ -556,9 +615,42 @@ NativeVertex InterpolateNativeVertex(NativeVertex a, NativeVertex b, NativeVerte
     return result;
 }
 
-// 頂点のクリップ座標（三角形のカリングで使う。パッチは最大 45 頂点、クラスターは最大 64 頂点）
+void PatchTriangleCorners(uint index, uint grid, out uint2 pa, out uint2 pb, out uint2 pc)
+{
+    uint row = 0u;
+    uint rowTriangles = 2u * grid - 1u;
+    while (index >= rowTriangles)
+    {
+        index -= rowTriangles;
+        rowTriangles -= 2u;
+        ++row;
+    }
+    const uint column = index / 2u;
+    pa = uint2(row, column);
+    pb = pa + uint2(1u, 0u);
+    pc = pa + uint2(0u, 1u);
+    if ((index & 1u) != 0u)
+    {
+        pa = pb;
+        pb += uint2(0u, 1u);
+    }
+}
+
+// 頂点のクリップ座標（三角形のカリングで使う。パッチは最大 45 頂点、パック時は最大 60 頂点、クラスターは最大 64 頂点）
 groupshared float4 NativeClip[64];
-groupshared uint NativeTessellate;
+// クラスター頂点（mode 1 では最大 64 頂点を並列ロード、mode 2 では先頭 3 要素に対象三角形の 3 頂点を保持し VGPR を節約）
+groupshared NativeVertex NativeClusterVertices[64];
+// 0 = 通常クラスター, 1 = レベル 1〜2 の複数三角形パック, 2 = レベル 3 以上の単一パッチ, 3 = 空
+groupshared uint NativeMode;
+groupshared uint NativeVertexCount;
+groupshared uint NativePrimitiveCount;
+groupshared float2 NativeDispTexSize;
+groupshared float NativeDispHeightMean;
+groupshared uint3 PackedFaceIndices[8];
+groupshared uint3 PackedFaceEdgeLevels[8];
+groupshared uint3 NativeSingleEdgeLevels;
+groupshared uint NativeSingleGrid;
+groupshared uint NativeSingleDepth;
 
 #ifdef VIRTUAL_GEOMETRY_MESH_NODE
 // mesh node 版：増幅シェーダーのペイロードの代わりに、振り分けノードのレコードを受け取る（本体は共通）。
@@ -591,119 +683,243 @@ void VGRasterNode(DispatchNodeInputRecord<VGRasterRecord> nodeInput, uint3 group
     const float4 displacement = LoadSceneDisplacement(Materials, item.MaterialIndex);
     const bool doubleSided = (Materials.Load(item.MaterialIndex * GPU_SCENE_MATERIAL_STRIDE + 40) & 4u) != 0;
     const uint level = min(payload.Subdivision, DisplacementMaxLevel);
-    const bool tessellate = level != 0 && DisplacementActive(displacement);
+    const bool hasDisplacement = DisplacementActive(displacement);
+    const bool tessellate = level != 0u && hasDisplacement;
 
-    // テッセレーション：グループ → (三角形, パッチ) の対応はクラスターのレベルで決まる（振り分けノードが
-    // グループ数を決めた式）。出力数は SetMeshOutputCounts を 1 回だけ呼ぶため、先に求める
-    NativeVertex a = (NativeVertex)0;
-    NativeVertex b = (NativeVertex)0;
-    NativeVertex c = (NativeVertex)0;
-    uint3 edgeLevels = uint3(0, 0, 0);
-    uint patch = 0;
-    uint depth = 0;
-    uint grid = 0;
-    bool used = false;
-    uint vertexCount = cluster.VertexCount;
-    uint primitiveCount = cluster.TriangleCount;
-    if (tessellate)
+    // 高さマップの解像度と平均値をグループ先頭レーンだけで 1 回取得する（以前は全頂点で最大 45 回取得していた）。
+    if (lane == 0u)
+    {
+        if (hasDisplacement)
+        {
+            const Texture2D<float> heightMap = DisplacementTextures[NonUniformResourceIndex((uint)displacement.x)];
+            uint width, height, mips;
+            heightMap.GetDimensions(0, width, height, mips);
+            NativeDispTexSize = float2(max(width, 1u), max(height, 1u));
+            if ((instance.Flags & GPU_INSTANCE_CHUNK_PLANE) != 0u)
+            {
+                const float maxLod = (float)max(mips, 1u) - 1.0f;
+                NativeDispHeightMean = heightMap.SampleLevel(DisplacementSampler, float2(0.5f, 0.5f), maxLod).r;
+            }
+            else
+            {
+                NativeDispHeightMean = 0.5f;
+            }
+        }
+        else
+        {
+            NativeDispTexSize = float2(1.0f, 1.0f);
+            NativeDispHeightMean = 0.5f;
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    const float2 dispTexSize = NativeDispTexSize;
+    const float dispHeightMean = NativeDispHeightMean;
+
+    uint singlePatch = 0u;
+    uint packedFacesPerGroup = 1u;
+    uint packedFirstFace = 0u;
+    uint packedGroupFaces = 0u;
+    uint packedSubGrid = 0u;
+    uint packedVertsPerFace = 0u;
+    uint packedTrisPerFace = 0u;
+
+    if (tessellate && level <= 2u)
+    {
+        packedFacesPerGroup = level == 1u ? 8u : 4u;
+        packedFirstFace = group.x * packedFacesPerGroup;
+        packedGroupFaces = packedFirstFace < cluster.TriangleCount
+            ? min(packedFacesPerGroup, cluster.TriangleCount - packedFirstFace)
+            : 0u;
+        packedSubGrid = 1u << level;
+        packedVertsPerFace = (packedSubGrid + 1u) * (packedSubGrid + 2u) / 2u;
+        packedTrisPerFace = packedSubGrid * packedSubGrid;
+        if (lane < min(cluster.VertexCount, 64u))
+        {
+            NativeClusterVertices[lane] = ReadNativeVertex(asset, cluster, lane);
+        }
+        if (lane < packedGroupFaces)
+        {
+            const uint3 indices = TriangleIndices(asset, cluster, packedFirstFace + lane);
+            PackedFaceIndices[lane] = indices;
+            const NativeVertex fa = ReadNativeVertexPositionUV(asset, cluster, indices.x);
+            const NativeVertex fb = ReadNativeVertexPositionUV(asset, cluster, indices.y);
+            const NativeVertex fc = ReadNativeVertexPositionUV(asset, cluster, indices.z);
+            PackedFaceEdgeLevels[lane] =
+                min(NativeTriangleLevels(fa, fb, fc, instance, dispTexSize), uint3(level, level, level));
+        }
+        if (lane == 0u)
+        {
+            if (packedGroupFaces != 0u)
+            {
+                NativeMode = 1u;
+                NativeVertexCount = packedGroupFaces * packedVertsPerFace;
+                NativePrimitiveCount = packedGroupFaces * packedTrisPerFace;
+            }
+            else
+            {
+                NativeMode = 3u;
+                NativeVertexCount = 0u;
+                NativePrimitiveCount = 0u;
+            }
+        }
+    }
+    else if (tessellate)
     {
         const uint clusterPatches = DisplacementPatchCount(level);
         const uint face = group.x / clusterPatches;
-        patch = group.x % clusterPatches;
-        const uint3 indices = TriangleIndices(asset, cluster, face);
-        a = ReadNativeVertex(asset, cluster, indices.x);
-        b = ReadNativeVertex(asset, cluster, indices.y);
-        c = ReadNativeVertex(asset, cluster, indices.z);
-        // 辺のレベルはクラスターのレベルを超えない（同じ式で求めた最大値がクラスターのレベル）
-        edgeLevels = min(NativeTriangleLevels(a, b, c, instance, DisplacementTextureSize(displacement)),
-                         uint3(level, level, level));
-        // 最適化：三角形の内部は「この三角形の辺の最大レベル」で分割する（以前はクラスター内の最大レベルで
-        // すべての三角形を均一に分割していた）。辺の頂点は辺のレベルの格子へ吸着するので、内部の格子が辺より
-        // 細かければ隣の三角形とつながる。必要なパッチより後ろのグループは何も出力しない
-        const uint faceLevel = max(edgeLevels.x, max(edgeLevels.y, edgeLevels.z));
-        depth = faceLevel > 3 ? faceLevel - 3 : 0;
-        grid = DisplacementPatchGrid(faceLevel);
-        used = patch < DisplacementPatchCount(faceLevel);
-        vertexCount = used ? (grid + 1) * (grid + 2) / 2 : 0u;
-        primitiveCount = used ? grid * grid : 0u;
+        singlePatch = group.x % clusterPatches;
+        if (lane == 0u)
+        {
+            if (face >= cluster.TriangleCount)
+            {
+                NativeMode = 3u;
+                NativeVertexCount = 0u;
+                NativePrimitiveCount = 0u;
+                NativeSingleGrid = 0u;
+                NativeSingleDepth = 0u;
+                NativeSingleEdgeLevels = uint3(0u, 0u, 0u);
+            }
+            else
+            {
+                const uint3 indices = TriangleIndices(asset, cluster, face);
+                const NativeVertex singleA = ReadNativeVertex(asset, cluster, indices.x);
+                const NativeVertex singleB = ReadNativeVertex(asset, cluster, indices.y);
+                const NativeVertex singleC = ReadNativeVertex(asset, cluster, indices.z);
+                NativeClusterVertices[0] = singleA;
+                NativeClusterVertices[1] = singleB;
+                NativeClusterVertices[2] = singleC;
+                const uint3 edgeLevels =
+                    min(NativeTriangleLevels(singleA, singleB, singleC, instance, dispTexSize), uint3(level, level, level));
+                const uint faceLevel = max(edgeLevels.x, max(edgeLevels.y, edgeLevels.z));
+                const uint depth = faceLevel > 3u ? faceLevel - 3u : 0u;
+                const uint grid = DisplacementPatchGrid(faceLevel);
+                const bool keepPatch = singlePatch < DisplacementPatchCount(faceLevel);
+                NativeSingleEdgeLevels = edgeLevels;
+                NativeSingleGrid = grid;
+                NativeSingleDepth = depth;
+                if (keepPatch)
+                {
+                    NativeMode = 2u;
+                    NativeVertexCount = (grid + 1u) * (grid + 2u) / 2u;
+                    NativePrimitiveCount = grid * grid;
+                }
+                else
+                {
+                    NativeMode = 3u;
+                    NativeVertexCount = 0u;
+                    NativePrimitiveCount = 0u;
+                }
+            }
+        }
     }
-    // 分岐の条件を groupshared 経由で読み直す。同じ tessellate で 2 回分岐すると、コンパイラーが分岐を
-    // まとめて SetMeshOutputCounts を両方の経路に複製し、検証（1 回だけ・出力を支配する位置）に通らなくなる
-    if (lane == 0)
+    else if (lane == 0u)
     {
-        NativeTessellate = tessellate ? 1u : 0u;
+        NativeMode = 0u;
+        NativeVertexCount = cluster.VertexCount;
+        NativePrimitiveCount = cluster.TriangleCount;
     }
-    GroupMemoryBarrierWithGroupSync();
-    SetMeshOutputCounts(vertexCount, primitiveCount);
 
-    if (NativeTessellate != 0u)
+    // SetMeshOutputCounts の直前に mode 分岐を置かない（LLVM のジャンプスレッドによる複製・非支配エラーを防ぐ）。
+    GroupMemoryBarrierWithGroupSync();
+    const uint vertexCount = NativeVertexCount;
+    const uint primitiveCount = NativePrimitiveCount;
+    SetMeshOutputCounts(vertexCount, primitiveCount);
+    const uint mode = NativeMode;
+    if (mode == 3u)
     {
-        if (!used)
-        {
-            return;
-        }
-        const uint patchVertices = vertexCount;
-        const uint patchTriangles = primitiveCount;
-        uint3 first, second, third;
-        PatchCorners(patch, depth, first, second, third);
-        if (lane < patchVertices)
-        {
-            const uint3 weight = PatchWeight(PatchVertexCoordinates(lane, grid), grid, first, second, third, edgeLevels);
-            const MeshVertex vertex =
-                MakeNativeVertex(InterpolateNativeVertex(a, b, c, weight), displacement, instance, asset, cluster, item);
-            outputVertices[lane] = vertex;
-            NativeClip[lane] = vertex.Position;
-        }
-        GroupMemoryBarrierWithGroupSync();
-        if (lane < patchTriangles)
-        {
-            uint row = 0;
-            uint index = lane;
-            uint rowTriangles = 2 * grid - 1;
-            while (index >= rowTriangles)
-            {
-                index -= rowTriangles;
-                rowTriangles -= 2;
-                ++row;
-            }
-            const uint column = index / 2;
-            uint2 pa = uint2(row, column);
-            uint2 pb = pa + uint2(1, 0);
-            const uint2 pc = pa + uint2(0, 1);
-            if ((index & 1u) != 0)
-            {
-                pa = pb;
-                pb += uint2(0, 1);
-            }
-            const uint3 corners3 = uint3(PatchVertexIndex(pa, grid), PatchVertexIndex(pb, grid), PatchVertexIndex(pc, grid));
-            outputTriangles[lane] = corners3;
-            const uint3 weightA = PatchWeight(pa, grid, first, second, third, edgeLevels);
-            const uint3 weightB = PatchWeight(pb, grid, first, second, third, edgeLevels);
-            const uint3 weightC = PatchWeight(pc, grid, first, second, third, edgeLevels);
-            // 辺への吸着で潰れた三角形、背面（片面マテリアルだけ）・視錐台・微小三角形（画素の中心を覆わない）を捨てる
-            primitiveOutput[lane].Cull = all(weightA == weightB) || all(weightB == weightC) || all(weightC == weightA) ||
-                                         MeshNodeTriangleCulled(NativeClip[corners3.x], NativeClip[corners3.y],
-                                                                NativeClip[corners3.z], ViewportSize, !doubleSided);
-        }
         return;
     }
 
-    for (uint vertexIndex = lane; vertexIndex < cluster.VertexCount; vertexIndex += 64)
+    // MakeNativeVertex（六角変位サンプルを含む）をシェーダー内で 1 か所に統一し、
+    // Work Graph メッシュノードの命令サイズとレジスタ圧迫を抑える。
+    const uint3 fullFirst = uint3(EdgeGrid, 0u, 0u);
+    const uint3 fullSecond = uint3(0u, EdgeGrid, 0u);
+    const uint3 fullThird = uint3(0u, 0u, EdgeGrid);
+    uint3 singleFirst = fullFirst;
+    uint3 singleSecond = fullSecond;
+    uint3 singleThird = fullThird;
+    if (mode == 2u)
     {
-        const MeshVertex vertex = MakeNativeVertex(ReadNativeVertex(asset, cluster, vertexIndex), displacement,
-                                                   instance, asset, cluster, item);
-        outputVertices[vertexIndex] = vertex;
-        NativeClip[vertexIndex] = vertex.Position;
+        PatchCorners(singlePatch, NativeSingleDepth, singleFirst, singleSecond, singleThird);
     }
-    GroupMemoryBarrierWithGroupSync();
-    for (uint primitiveIndex = lane; primitiveIndex < cluster.TriangleCount; primitiveIndex += 64)
+
+    if (lane < vertexCount)
     {
-        const uint3 indices = TriangleIndices(asset, cluster, primitiveIndex);
-        outputTriangles[primitiveIndex] = indices;
-        // 以前は三角形ごとに 3 頂点を読み直して変位（高さマップのサンプル）と変換をやり直していた。
-        // 頂点の出力時に残したクリップ座標で、背面（片面マテリアルだけ）・視錐台・微小三角形を判定する
-        primitiveOutput[primitiveIndex].Cull = MeshNodeTriangleCulled(
-            NativeClip[indices.x], NativeClip[indices.y], NativeClip[indices.z], ViewportSize, !doubleSided);
+        NativeVertex sourceVertex = (NativeVertex)0;
+        if (mode == 0u)
+        {
+            sourceVertex = ReadNativeVertex(asset, cluster, lane);
+        }
+        else if (mode == 1u)
+        {
+            const uint localFace = lane / packedVertsPerFace;
+            const uint localVertex = lane % packedVertsPerFace;
+            const uint3 indices = PackedFaceIndices[localFace];
+            const NativeVertex fa = NativeClusterVertices[indices.x];
+            const NativeVertex fb = NativeClusterVertices[indices.y];
+            const NativeVertex fc = NativeClusterVertices[indices.z];
+            const uint3 weight = PatchWeight(PatchVertexCoordinates(localVertex, packedSubGrid), packedSubGrid,
+                                             fullFirst, fullSecond, fullThird, PackedFaceEdgeLevels[localFace]);
+            sourceVertex = InterpolateNativeVertex(fa, fb, fc, weight);
+        }
+        else
+        {
+            const uint grid = NativeSingleGrid;
+            const uint3 weight = PatchWeight(PatchVertexCoordinates(lane, grid), grid, singleFirst, singleSecond,
+                                             singleThird, NativeSingleEdgeLevels);
+            sourceVertex = InterpolateNativeVertex(NativeClusterVertices[0], NativeClusterVertices[1],
+                                                   NativeClusterVertices[2], weight);
+        }
+        const MeshVertex vertex =
+            MakeNativeVertex(sourceVertex, displacement, instance, asset, cluster, item, dispHeightMean);
+        outputVertices[lane] = vertex;
+        NativeClip[lane] = vertex.Position;
+    }
+
+    GroupMemoryBarrierWithGroupSync();
+
+    for (uint primitiveIndex = lane; primitiveIndex < primitiveCount; primitiveIndex += 64u)
+    {
+        uint3 corners3 = uint3(0u, 0u, 0u);
+        bool degenerate = false;
+        if (mode == 0u)
+        {
+            corners3 = TriangleIndices(asset, cluster, primitiveIndex);
+        }
+        else
+        {
+            uint grid = NativeSingleGrid;
+            uint localTri = primitiveIndex;
+            uint vertexBase = 0u;
+            uint3 firstCorner = singleFirst;
+            uint3 secondCorner = singleSecond;
+            uint3 thirdCorner = singleThird;
+            uint3 edgeLevels = NativeSingleEdgeLevels;
+            if (mode == 1u)
+            {
+                const uint localFace = primitiveIndex / packedTrisPerFace;
+                localTri = primitiveIndex % packedTrisPerFace;
+                vertexBase = localFace * packedVertsPerFace;
+                grid = packedSubGrid;
+                firstCorner = fullFirst;
+                secondCorner = fullSecond;
+                thirdCorner = fullThird;
+                edgeLevels = PackedFaceEdgeLevels[localFace];
+            }
+            uint2 pa, pb, pc;
+            PatchTriangleCorners(localTri, grid, pa, pb, pc);
+            corners3 = vertexBase + uint3(PatchVertexIndex(pa, grid), PatchVertexIndex(pb, grid),
+                                          PatchVertexIndex(pc, grid));
+            const uint3 weightA = PatchWeight(pa, grid, firstCorner, secondCorner, thirdCorner, edgeLevels);
+            const uint3 weightB = PatchWeight(pb, grid, firstCorner, secondCorner, thirdCorner, edgeLevels);
+            const uint3 weightC = PatchWeight(pc, grid, firstCorner, secondCorner, thirdCorner, edgeLevels);
+            degenerate = all(weightA == weightB) || all(weightB == weightC) || all(weightC == weightA);
+        }
+        outputTriangles[primitiveIndex] = corners3;
+        primitiveOutput[primitiveIndex].Cull =
+            degenerate || MeshNodeTriangleCulled(NativeClip[corners3.x], NativeClip[corners3.y], NativeClip[corners3.z],
+                                                 ViewportSize, !doubleSided);
     }
 }
 #endif

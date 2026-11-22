@@ -239,7 +239,11 @@ void ImGuiManager::Update()
     }
     if (!m_ProjectSettingsLoaded)
     {
-        if (SceneTrackingAllowed())
+        char loadSavedScene[8]{};
+        const bool benchmarkLoadSavedScene =
+            GetEnvironmentVariableA("DX12_BENCHMARK_LOAD_SAVED_SCENE", loadSavedScene, sizeof(loadSavedScene)) > 0 &&
+            atoi(loadSavedScene) != 0;
+        if (SceneTrackingAllowed() || benchmarkLoadSavedScene)
         {
             LoadProjectSettings();
             if (m_ScenePath.empty())

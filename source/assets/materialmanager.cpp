@@ -353,6 +353,107 @@ void MaterialManager::UpdateBinding(MaterialRuntime& runtime, const MaterialAsse
 // ---------------------------------------------------------------------------------------------
 namespace
 {
+    void DisableDisplacementProgram(MaterialRuntime& runtime)
+    {
+        runtime.DisplacementProgramActive = false;
+        runtime.DisplacementProgramHash = 0;
+        runtime.DisplacementProgramPublishedHash = 0;
+    }
+
+    // ディスプレイスメントのリアルタイム計算：Material Output の Displacement に繋いだ式だけを VM プログラムにする。
+    // エディターのディスプレイスメントのベイク（PrepareHeightNode）と同じく、グラフのコピーに Convert To Texture を
+    // 足して式を繋ぎ、そのノードを対象にコンパイルする（ベイクした高さマップと同じ値が出る）
+    void UpdateDisplacementProgram(MaterialRuntime& runtime, const MaterialGraph& graph, uint64_t frame)
+    {
+        runtime.DisplacementProgramStatus.clear();
+        if (!graph.Settings.RealtimeDisplacement)
+        {
+            DisableDisplacementProgram(runtime);
+            return;
+        }
+        const auto fail = [&](const std::string& message) {
+            runtime.DisplacementProgramStatus = message;
+            DisableDisplacementProgram(runtime);
+        };
+        MaterialGraph expanded;
+        const MaterialGraph* source = &graph;
+        if (graph.NeedsExpansion())
+        {
+            std::string error;
+            if (!graph.Expand(expanded, error) || !expanded.Validate(error))
+            {
+                fail(error);
+                return;
+            }
+            source = &expanded;
+        }
+        const size_t displacementPin = static_cast<size_t>(MaterialOutputPin::Displacement);
+        const MaterialGraphLink* link = nullptr;
+        for (const auto& node : source->Nodes)
+        {
+            if (node.Kind == MaterialNodeKind::Output && displacementPin < node.InputPins.size())
+            {
+                link = source->InputLink(node.InputPins[displacementPin]);
+                break;
+            }
+        }
+        const auto* expression = link ? source->FindPinNode(link->SourcePin) : nullptr;
+        if (!expression || expression->Kind == MaterialNodeKind::DisplacementMapping)
+        {
+            fail("リアルタイム計算：Displacement に Noise などの式を接続してください（高さマップの直結は対象外）");
+            return;
+        }
+        if (source->UsesCustomHlsl(expression->Id))
+        {
+            fail("リアルタイム計算：CustomHLSL を含む式は対象外です（ベイクしてください）");
+            return;
+        }
+        MaterialGraph heightGraph = *source;
+        const uint64_t target = heightGraph.AddNode(MaterialNodeKind::ConvertToTexture, 0.0f, 0.0f);
+        auto* targetNode = heightGraph.FindNode(target);
+        std::string connectError;
+        if (!targetNode || targetNode->InputPins.empty() ||
+            !heightGraph.Connect(link->SourcePin, targetNode->InputPins[0], connectError))
+        {
+            fail(connectError.empty() ? "リアルタイム計算：高さの式を接続できません" : connectError);
+            return;
+        }
+        targetNode->Texture = 0;
+        MaterialGraphVm::Options options;
+        options.TargetNode = target;
+        const auto program = MaterialGraphVm::Compile(heightGraph, &MaterialManager::ResolveGraphTexture, options);
+        if (!program.Success)
+        {
+            fail(program.Error);
+            return;
+        }
+        // 評価時刻もハッシュに含める（頂点のキャッシュは、このハッシュが変わったときだけ作り直す）
+        uint32_t timeBits = 0;
+        std::memcpy(&timeBits, &graph.Settings.BakeTime, sizeof(timeBits));
+        const uint64_t hash = (program.Hash ^ (uint64_t(timeBits) * 0x9E3779B97F4A7C15ull)) | 1ull;
+        runtime.DisplacementProgramTime = graph.Settings.BakeTime;
+        if (runtime.DisplacementProgramActive && runtime.DisplacementProgramHash == hash)
+        {
+            return;
+        }
+        if (runtime.DisplacementProgramSrv < 0)
+        {
+            runtime.DisplacementProgramSrv =
+                TextureManager::CreateDataTexture("MaterialDisplacementProgram", MaterialGraphVm::kMaxTexels);
+            if (runtime.DisplacementProgramSrv < 0)
+            {
+                fail("リアルタイム計算：プログラム用のテクスチャを作れません（テクスチャ表が一杯です）");
+                return;
+            }
+        }
+        TextureManager::UpdateDataTexture(runtime.DisplacementProgramSrv, 0, program.Texels);
+        runtime.DisplacementProgramHash = hash;
+        runtime.DisplacementProgramPendingFrame = frame;
+        runtime.DisplacementProgramActive = true;
+        // DisplacementProgramPublishedHash は、書き込みが GPU に届いてから UpdateGraphPrograms が更新する。
+        // それまでは前のプログラム（とその頂点のキャッシュ）を使い続ける
+    }
+
     void DisableGraphProgram(MaterialRuntime& runtime)
     {
         runtime.GraphActive = false;
@@ -388,6 +489,7 @@ void MaterialManager::SetGraphProgram(AssetHandle handle, const MaterialGraph* g
     {
         runtime.GraphStatus.clear();
         DisableGraphProgram(runtime);
+        DisableDisplacementProgram(runtime);
         return;
     }
     std::string validationError;
@@ -395,8 +497,11 @@ void MaterialManager::SetGraphProgram(AssetHandle handle, const MaterialGraph* g
     {
         runtime.GraphStatus = validationError;
         DisableGraphProgram(runtime);
+        DisableDisplacementProgram(runtime);
         return;
     }
+    // ディスプレイスメントのリアルタイム計算は、描画時評価（RuntimeEvaluation）の有無と関係なく作る
+    UpdateDisplacementProgram(runtime, *graph, graphFrame);
     auto material = runtime.Editing;
     graph->ApplyShading(material);
     if (material != runtime.Editing)
@@ -583,6 +688,13 @@ void MaterialManager::UpdateGraphPrograms()
                     }
                 }
             }
+        }
+        // ディスプレイスメントのプログラム：書き込みの要求から 2 フレーム後（GPU へ送られた後）に公開する
+        if (runtime.DisplacementProgramActive && runtime.DisplacementProgramPublishedHash != runtime.DisplacementProgramHash &&
+            TextureManager::IsDataTextureReady(runtime.DisplacementProgramSrv) &&
+            graphFrame > runtime.DisplacementProgramPendingFrame + 2)
+        {
+            runtime.DisplacementProgramPublishedHash = runtime.DisplacementProgramHash;
         }
         if (!runtime.GraphActive || runtime.GraphProgramSrv < 0)
         {

@@ -45,6 +45,7 @@
 #include "virtualgeometry/virtualgeometrybinning.h"
 #include "virtualgeometry/virtualgeometrydebug.h"
 #include "meshshader/meshshaderrenderer.h"
+#include "terraindetailsettings.h"
 #include "visibility/gpuvisibility.h"
 #include "gpudriven/gpudrivenrenderer.h"
 #include "materialgraphshader.h"
@@ -1841,6 +1842,19 @@ bool ImGuiManager::PersistentSettings(ostream* output, const string& key, const 
     field("mesh_shader.ConeAxes", mesh_shader.ConeAxes, 0, 1);
     field("mesh_shader.Bias", mesh_shader.Bias, -1000000, 1000000);
     field("mesh_shader.MaxMeshlets", mesh_shader.MaxMeshlets, 1, 10000000);
+    // チャンク Plane のピクセル側の細部（Mesh Shader ウィンドウの Terrain Pixel Detail）。範囲は UI のスライダーと同じ
+    auto& terrainDetail = TerrainDetailSettings::Get();
+    field("terrain_detail.SuperResolution", terrainDetail.SuperResolution, 0, 1);
+    field("terrain_detail.FbmStrength", terrainDetail.FbmStrength, 0, 2);
+    field("terrain_detail.GullyStrength", terrainDetail.GullyStrength, 0, 2);
+    field("terrain_detail.TiledStrength", terrainDetail.TiledStrength, 0, 2);
+    field("terrain_detail.TiledScale", terrainDetail.TiledScale, 2, 32);
+    field("terrain_detail.SuperResolutionDistance", terrainDetail.SuperResolutionDistance, 1, 64);
+    field("terrain_detail.Cavity", terrainDetail.Cavity, 0, 1);
+    field("terrain_detail.CavityStrength", terrainDetail.CavityStrength, 0, 4);
+    field("terrain_detail.SelfShadow", terrainDetail.SelfShadow, 0, 1);
+    field("terrain_detail.ShadowSteps", terrainDetail.ShadowSteps, 1, 32);
+    field("terrain_detail.ShadowStrength", terrainDetail.ShadowStrength, 0, 1);
     auto& dlssSettings = DlssUpscaler::GetSettings();
     field("dlss.Sharpness", dlssSettings.Sharpness, 0, 1);
     field("dlss.RenderPreset", dlssSettings.RenderPreset, 0, 15);

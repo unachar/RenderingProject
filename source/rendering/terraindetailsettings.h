@@ -25,10 +25,14 @@ struct TerrainDetailSettings
     float CavityStrength = 1.5f;  // 谷の AO の濃さ
     int ShadowSteps = 12;         // セルフシャドウの光方向のステップ数（1 ステップ = 2 テクセル）
     float ShadowStrength = 1.0f;  // セルフシャドウの濃さ
+    // 超解像が効き始める距離の倍率。1 = ピクセルが細部の波長を解像できる距離（物理的に正しい上限）。
+    // 大きくするほど遠くから細部が出るが、1 を超えた分は解像できない細部なので遠景でちらつくことがある
+    float SuperResolutionDistance = 1.0f;
 
-    static constexpr uint32_t kConstantCount = 8;
+    static constexpr uint32_t kConstantCount = 9;
 
-    // HLSL の DisplacementDetailParams の並び：flags, fbm, gully, tiled, tiledScale, cavity, shadowSteps, shadowStrength
+    // HLSL の DisplacementDetailParams の並び：flags, fbm, gully, tiled, tiledScale, cavity, shadowSteps, shadowStrength,
+    // distanceScale
     void Pack(uint32_t (&out)[kConstantCount]) const
     {
         const auto bits = [](float value) {
@@ -44,6 +48,7 @@ struct TerrainDetailSettings
         out[5] = bits(std::max(CavityStrength, 0.0f));
         out[6] = static_cast<uint32_t>(std::clamp(ShadowSteps, 1, 32));
         out[7] = bits(std::clamp(ShadowStrength, 0.0f, 1.0f));
+        out[8] = bits(std::clamp(SuperResolutionDistance, 1.0f, 64.0f));
     }
 
     static TerrainDetailSettings& Get()

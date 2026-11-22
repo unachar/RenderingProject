@@ -32,6 +32,8 @@ struct DisplacementDetailParams
     float Cavity;
     uint ShadowSteps;
     float ShadowStrength;
+    // 超解像が効き始める距離の倍率（1 = ピクセルが波長を解像できる距離＝ナイキスト。2 なら 2 倍遠くから）
+    float DistanceScale;
 };
 
 DisplacementDetailParams DisplacementDetailDefaults()
@@ -45,14 +47,16 @@ DisplacementDetailParams DisplacementDetailDefaults()
     params.Cavity = 1.5f;
     params.ShadowSteps = 12u;
     params.ShadowStrength = 1.0f;
+    params.DistanceScale = 1.0f;
     return params;
 }
 
 // ---- 浸食（斜面に沿った溝）----
 // 斜面の向き（高さの勾配）に直交する方向を位相にして、斜面を下る溝と尾根のしま模様を作る（3 オクターブ）。
 // 位相は値ノイズでゆがめて規則性を消す。溝の向きの変化による微分は無視する（法線の細部には影響が小さい）。
-// 戻り値は勾配に足す向き（斜面に直交）で、おおよそ 1 のオーダー
-float2 DisplacementGullyGradient(float2 uv, float2 textureSize, float2 slope)
+// 戻り値は勾配に足す向き（斜面に直交）で、おおよそ 1 のオーダー。オクターブの波長は 4・2・1 テクセルで、
+// ピクセルが解像できる帯域だけを足す（DisplacementBandWeight）
+float2 DisplacementGullyGradient(float2 uv, float2 textureSize, float2 slope, float rawLod)
 {
     const float slopeLength = length(slope);
     if (slopeLength < 1e-5f)
@@ -66,9 +70,11 @@ float2 DisplacementGullyGradient(float2 uv, float2 textureSize, float2 slope)
     float frequency = 0.5f; // p 空間の周期数（最初の波長は 4 テクセル）
     [unroll] for (uint octave = 0; octave < 3; ++octave)
     {
+        // p の 1 は 2 テクセルなので、波長は 2 / frequency テクセル
+        const float weight = DisplacementBandWeight(rawLod, 2.0f / frequency);
         const float3 warp = DisplacementValueNoised(p * 0.31f + float2(7.7f, 3.1f) * (float)octave);
         const float phase = 6.2831853f * (dot(p, across) * frequency + 0.8f * warp.x);
-        gradient += across * (cos(phase) * amplitude);
+        gradient += across * (cos(phase) * amplitude * weight);
         frequency *= 2.0f;
         amplitude *= 0.5f;
     }
@@ -84,36 +90,48 @@ float2 DisplacementTiledDetailGradient(DISPLACEMENT_HEIGHT_TEXTURE heightMap, Sa
 {
     const float2 tiledUv = uv * tiledScale + float2(0.37f, 0.61f);
     const float2 delta = exp2(lod) / textureSize;
-    const float2 gradient = DisplacementHeightGradient(heightMap, heightSampler, tiledUv, delta, lod, worldContinuous,
-                                                       mean, false);
+    const float2 gradient = DisplacementHeightGradientSized(heightMap, heightSampler, tiledUv, delta, lod,
+                                                            worldContinuous, mean, false, float2(1.0f, 1.0f));
     // dh/d(tiledUv) → dh/duv は K 倍。高さの振幅は K^-0.85 倍
     return gradient * pow(tiledScale, 0.15f);
 }
 
-// テクスチャの解像度を超える細部を、勾配に足す量を返す（magnification = 拡大度、0 なら何もしない）。
+// テクスチャの解像度を超える細部を、勾配に足す量を返す（enabled = false なら何もしない）。
 //  ・解析微分つき fBm（等方な細かい起伏）
 //  ・浸食の溝（erosionWeight > 0 のとき。急斜面）
 //  ・高さマップ自身の高周波タイリング
+// 以前は全体を 1 つの拡大度（1 ピクセル = 1 テクセルで 0、1/4 テクセルで 1）で薄めていたため、ピクセルが解像できる
+// 帯域もかなり近づくまで弱かった。ここでは帯域ごとに、その波長をピクセルが解像できる距離（ナイキスト）から足す
 float2 DisplacementSuperResolution(DISPLACEMENT_HEIGHT_TEXTURE heightMap, SamplerState heightSampler, float2 heightUv,
-                                   float2 textureSize, float2 gradient, float magnification, bool worldContinuous,
+                                   float2 textureSize, float2 gradient, bool enabled, bool worldContinuous,
                                    float mean, float rawLod, float minLod, float maxLod, float erosionWeight,
                                    DisplacementDetailParams config)
 {
-    if (magnification <= 0.0f)
+    // いちばん長い波長（浸食の 4 テクセル）も解像できない遠景では何もしない
+    // 帯域の判定だけ、ピクセルを DistanceScale 倍細かいとみなす（遠くから効かせる）。
+    // 1 より大きいとナイキストを超えるので、遠景で細部がちらつくことがある（タイリングのミップは rawLod のまま）
+    const float bandLod = rawLod - log2(max(config.DistanceScale, 1.0f));
+    if (!enabled || DisplacementBandWeight(bandLod, 4.0f) <= 0.0f)
     {
         return float2(0.0f, 0.0f);
     }
     const float baseSlope = max(length(gradient), DisplacementDetailMinimumSlope);
-    float2 extra = DisplacementDetailGradient(heightUv, textureSize) *
-                   (config.Fbm * magnification * baseSlope);
+    float2 extra = DisplacementDetailGradient(heightUv, textureSize, bandLod) * (config.Fbm * baseSlope);
     if (erosionWeight > 0.0f)
     {
-        extra += DisplacementGullyGradient(heightUv, textureSize, gradient) *
-                 (config.Gully * magnification * erosionWeight * baseSlope);
+        extra += DisplacementGullyGradient(heightUv, textureSize, gradient, bandLod) *
+                 (config.Gully * erosionWeight * baseSlope);
     }
-    const float tiledLod = clamp(rawLod + log2(config.TiledScale), minLod, maxLod);
-    extra += DisplacementTiledDetailGradient(heightMap, heightSampler, heightUv, textureSize, tiledLod, worldContinuous,
-                                             mean, config.TiledScale) * (config.Tiled * magnification);
+    // タイリングは倍率ぶん粗いミップで読むので、ピクセルが解像できない帯域はミップが落とす（折り返さない）。
+    // 高さマップに無い帯域（波長 2 テクセル未満）が解像できるところから足す
+    const float tiledWeight = DisplacementBandWeight(bandLod, 2.0f);
+    if (tiledWeight > 0.0f)
+    {
+        const float tiledLod = clamp(rawLod + log2(config.TiledScale), minLod, maxLod);
+        extra += DisplacementTiledDetailGradient(heightMap, heightSampler, heightUv, textureSize, tiledLod,
+                                                 worldContinuous, mean, config.TiledScale) *
+                 (config.Tiled * tiledWeight);
+    }
     return extra;
 }
 
@@ -142,19 +160,22 @@ float3 ApplyDisplacementDetailNormalParams(float3 normal, float3 dpdx, float3 dp
     // 0 → 2 オクターブ（4 倍拡大）で 0 から 1 へ。このとき Catmull-Rom で勾配を滑らかにし、
     // 高さマップに無い微細な起伏（解析微分つき fBm）を勾配へ足す
     const float rawLod = 0.5f * log2(max(max(dot(footprintX, footprintX), dot(footprintY, footprintY)), 1e-8f));
-    const float magnification = (config.Flags & 1u) != 0u ? saturate((minLod - rawLod) * 0.5f) : 0.0f;
-    const bool cubic = rawLod < minLod + 0.5f;
+    const bool superResolution = (config.Flags & 1u) != 0u;
+    // 双三次補間は 1 テクセルより拡大する近景のみに限定し、縮小領域での無駄な 5 タップ補間を省く。
+    const bool cubic = rawLod < minLod;
     const float2 fineDelta = exp2(fineLod) / size * (cubic ? 0.5f : 1.0f);
+    const float2 mipSize = max(floor(size / exp2(floor(fineLod))), float2(1.0f, 1.0f));
     // Plane のパラメーターは (幅, 奥行き, 強さ, 読み込み済みミップ)。
     if (detail1.x > 0.0f)
     {
-        const float mean = DisplacementHeightMean(heightMap, heightSampler);
-        float2 gradient = DisplacementHeightGradient(heightMap, heightSampler, heightUv, fineDelta, fineLod, true, mean,
-                                                     cubic);
+        const float mean = heightMap.SampleLevel(heightSampler, float2(0.5f, 0.5f), maxLod).r;
+        float2 gradient = DisplacementHeightGradientSized(heightMap, heightSampler, heightUv, fineDelta, fineLod, true,
+                                                          mean, cubic, mipSize);
         // 急斜面（約 8° から 40°）ほど浸食の溝を強くする。勾配はローカルの dh/dx（高さ / 長さ）に直す
         const float steepness = length(gradient * detail0.y / float2(detail1.x, detail1.y));
-        gradient += DisplacementSuperResolution(heightMap, heightSampler, heightUv, size, gradient, magnification, true,
-                                                mean, rawLod, minLod, maxLod, smoothstep(0.15f, 0.8f, steepness), config);
+        gradient += DisplacementSuperResolution(heightMap, heightSampler, heightUv, size, gradient, superResolution,
+                                                true, mean, rawLod, minLod, maxLod, smoothstep(0.15f, 0.8f, steepness),
+                                                config);
         const float2 slope = gradient * detail0.y;
         // Plane の +U は -X、+V は +Z。変位を含む接線を変換して非等方スケールにも対応する。
         const float3 tangentU = mul(float3(-detail1.x, slope.x, 0.0f), (float3x3)objectWorld);
@@ -182,7 +203,7 @@ float3 ApplyDisplacementDetailNormalParams(float3 normal, float3 dpdx, float3 dp
     const float2 coarseDelta = max(1.0f / size, float2(vertexStep, vertexStep));
     float2 fine = DisplacementHeightGradient(heightMap, heightSampler, heightUv, fineDelta, fineLod, false, 0.5f,
                                              cubic);
-    fine += DisplacementSuperResolution(heightMap, heightSampler, heightUv, size, fine, magnification, false, 0.5f,
+    fine += DisplacementSuperResolution(heightMap, heightSampler, heightUv, size, fine, superResolution, false, 0.5f,
                                         rawLod, minLod, maxLod, 0.0f, config);
     const float2 coarse = DisplacementHeightGradient(heightMap, heightSampler, heightUv, coarseDelta, coarseLod,
                                                      false, 0.5f);
@@ -310,6 +331,247 @@ float2 DisplacementPlaneOcclusion(float2 uv, float2 duvdx, float2 duvdy, Sampler
     }
     result.y = lerp(1.0f, 1.0f - saturate(shadow * config.ShadowStrength), weight);
     return result;
+}
+
+// チャンク Plane 用：法線・マイクロキャビティ AO・高さセルフシャドウを 1 回のパスに統合する。
+// GetDimensions / DisplacementHeightMean を 1 回だけ評価し、非 Catmull-Rom 領域では隣接 4 点のサンプルを共用する。
+float3 EvaluateDisplacementPlaneSurface(float3 normal, float2 uv, float2 duvdx, float2 duvdy,
+                                        SamplerState heightSampler, float4 detail0, float4 detail1,
+                                        float4x4 objectWorld, float3 lightDirection, bool hasLight,
+                                        DisplacementDetailParams config, out float2 occlusion)
+{
+    occlusion = float2(1.0f, 1.0f);
+    if (detail0.x < 0.0f || detail0.x >= 512.0f || detail0.y == 0.0f || detail1.x <= 0.0f || detail1.y <= 0.0f)
+    {
+        return normal;
+    }
+
+    Texture2D heightMap = LoadMaterialTexture((uint)detail0.x);
+    uint width, height, mips;
+    heightMap.GetDimensions(0, width, height, mips);
+    const float2 size = float2(max(width, 1u), max(height, 1u));
+    const float maxLod = (float)max(mips, 1u) - 1.0f;
+    const float minLod = clamp(detail1.w, 0.0f, maxLod);
+    const float2 footprintX = duvdx * size;
+    const float2 footprintY = duvdy * size;
+    const float rawLod = 0.5f * log2(max(max(dot(footprintX, footprintX), dot(footprintY, footprintY)), 1e-8f));
+    const float fineLod = clamp(rawLod, minLod, maxLod);
+    const float2 heightUv = uv + detail0.zw;
+    const float mean = heightMap.SampleLevel(heightSampler, float2(0.5f, 0.5f), maxLod).r;
+
+    const bool superResolution = (config.Flags & 1u) != 0u;
+    // 双三次補間は 1 テクセルより拡大する近景のみに限定し、中・遠景での余分な 5 タップ補間を省く。
+    const bool cubic = rawLod < minLod;
+    const float2 texelUv = exp2(fineLod) / size;
+    const float2 fineDelta = texelUv * (cubic ? 0.5f : 1.0f);
+    const float2 mipSize = max(floor(size / exp2(floor(fineLod))), float2(1.0f, 1.0f));
+    const DisplacementHexState centerState = DisplacementEvaluateHex(heightUv);
+
+    float hu0 = 0.0f;
+    float hu1 = 0.0f;
+    float hv0 = 0.0f;
+    float hv1 = 0.0f;
+    float2 gradient = float2(0.0f, 0.0f);
+
+    if (detail1.z > 0.0f)
+    {
+        SampleDisplacementNeighborsSized(heightMap, heightSampler, heightUv, fineDelta, fineLod, true, mean, cubic,
+                                         mipSize, centerState, true, hu0, hu1, hv0, hv1);
+        gradient = float2(hu1 - hu0, hv1 - hv0) / (2.0f * fineDelta);
+    }
+
+    // 先に法線を確定させ、主光源に対して背面となる斜面では 12 ステップのセルフシャドウ走査を完全に省く。
+    float3 finalNormal = normal;
+    if (detail1.z > 0.0f)
+    {
+        const float steepness = length(gradient * detail0.y / float2(detail1.x, detail1.y));
+        gradient += DisplacementSuperResolution(heightMap, heightSampler, heightUv, size, gradient, superResolution,
+                                                true, mean, rawLod, minLod, maxLod, smoothstep(0.15f, 0.8f, steepness),
+                                                config);
+        const float2 slope = gradient * detail0.y;
+        const float3 tangentU = mul(float3(-detail1.x, slope.x, 0.0f), (float3x3)objectWorld);
+        const float3 tangentV = mul(float3(0.0f, slope.y, detail1.y), (float3x3)objectWorld);
+        float3 planeNormal = cross(tangentU, tangentV);
+        const float3 restNormal = cross(objectWorld[2].xyz, objectWorld[0].xyz);
+        if (dot(restNormal, normal) < 0.0f)
+        {
+            planeNormal = -planeNormal;
+        }
+        const float3 baseNormal = SafeNormalizeCommon(normal, float3(0.0f, 1.0f, 0.0f));
+        planeNormal = SafeNormalizeCommon(planeNormal, baseNormal);
+        finalNormal = SafeNormalizeCommon(lerp(baseNormal, planeNormal, detail1.z), baseNormal);
+    }
+
+    const float occlusionWeight = (config.Flags & 6u) != 0u ? saturate(minLod + 2.0f - rawLod) : 0.0f;
+    if (occlusionWeight > 0.0f)
+    {
+        const bool computeCavity = (config.Flags & 2u) != 0u;
+        const bool computeSelfShadow = hasLight && (config.Flags & 4u) != 0u && dot(finalNormal, lightDirection) > 0.0f;
+        if (computeCavity || computeSelfShadow)
+        {
+            const float2 texelLocal = float2(detail1.x, detail1.y) * texelUv;
+            const float meanTexel = max(0.5f * (texelLocal.x + texelLocal.y), 1e-6f);
+            const float scale = detail0.y;
+            const float h0 = SampleDisplacementHeightFromState(heightMap, heightSampler, heightUv, fineLod, mean, false,
+                                                               mipSize, centerState);
+            if (computeCavity)
+            {
+                float neighborAvg;
+                float stepCompensation = 1.0f;
+                if (detail1.z > 0.0f)
+                {
+                    // 勾配計算で既に取得済みの隣接 4 点を共用し、追加の 4 サンプルを省く。
+                    // Catmull-Rom 領域は 0.5 テクセル幅のためラプラシアン係数を補正する。
+                    neighborAvg = (hu0 + hu1 + hv0 + hv1) * 0.25f;
+                    stepCompensation = cubic ? 2.5f : 1.0f;
+                }
+                else
+                {
+                    float cu0;
+                    float cu1;
+                    float cv0;
+                    float cv1;
+                    SampleDisplacementNeighborsSized(heightMap, heightSampler, heightUv, texelUv, fineLod, true, mean,
+                                                     false, mipSize, centerState, true, cu0, cu1, cv0, cv1);
+                    neighborAvg = (cu0 + cu1 + cv0 + cv1) * 0.25f;
+                }
+                const float concavity = max(neighborAvg - h0, 0.0f) * stepCompensation * abs(scale) / meanTexel;
+                occlusion.x = lerp(1.0f, 1.0f - saturate(concavity * config.Cavity), occlusionWeight);
+            }
+
+            if (computeSelfShadow)
+            {
+                const float3 r0 = objectWorld[0].xyz;
+                const float3 r1 = objectWorld[1].xyz;
+                const float3 r2 = objectWorld[2].xyz;
+                const float determinantValue = dot(r0, cross(r1, r2));
+                if (abs(determinantValue) > 1e-12f)
+                {
+                    float3 localLight = float3(dot(lightDirection, cross(r1, r2)), dot(lightDirection, cross(r2, r0)),
+                                               dot(lightDirection, cross(r0, r1))) /
+                                        determinantValue;
+                    localLight = localLight / max(length(localLight), 1e-8f);
+                    const float riseSign = sign(scale);
+                    if (localLight.y * riseSign >= 0.05f)
+                    {
+                        const float2 uvPerLength = float2(-localLight.x / detail1.x, localLight.z / detail1.y);
+                        const float stepLength = 2.0f * meanTexel;
+                        const float softness = 2.0f * meanTexel;
+                        const float bias = 0.35f * meanTexel;
+                        const float maximumRise = max((1.25f - h0) * abs(scale), 0.0f);
+                        float shadow = 0.0f;
+                        const uint maxShadowSteps = clamp(config.ShadowSteps, 1u, 32u);
+                        // 遠ざかりフェードする中景では重みに応じてステップ数を減らし、ピクセル負荷を抑える。
+                        const uint shadowSteps =
+                            max(1u, min(maxShadowSteps, (uint)ceil((float)maxShadowSteps * occlusionWeight)));
+
+                        const float maxRayUv = length(uvPerLength) * (stepLength * (float)shadowSteps);
+                        float2 rayOrigin;
+                        float2 rayBasisU;
+                        float2 rayBasisV;
+                        const bool singleCellRay = DisplacementTryGetSingleCellBasis(
+                            centerState, heightUv, maxRayUv, rayOrigin, rayBasisU, rayBasisV);
+                        const float2 rayUvStep = uvPerLength * stepLength;
+                        const float2 raySampleStep = rayBasisU * rayUvStep.x + rayBasisV * rayUvStep.y;
+
+                        [loop] for (uint index = 1u; index <= shadowSteps; ++index)
+                        {
+                            const float travel = stepLength * (float)index;
+                            const float rayRise = localLight.y * riseSign * travel;
+                            if (rayRise > maximumRise)
+                            {
+                                break;
+                            }
+                            float sampleHeight;
+                            if (singleCellRay)
+                            {
+                                sampleHeight = heightMap.SampleLevel(heightSampler,
+                                                                     rayOrigin + raySampleStep * (float)index, fineLod)
+                                                   .r;
+                            }
+                            else
+                            {
+                                sampleHeight = SampleDisplacementHeightSized(
+                                    heightMap, heightSampler, heightUv + rayUvStep * (float)index, fineLod, true, mean,
+                                    false, mipSize);
+                            }
+                            const float terrainRise = (sampleHeight - h0) * abs(scale);
+                            const float fade = 1.0f - 0.6f * (float)index / (float)maxShadowSteps;
+                            shadow = max(shadow, saturate((terrainRise - rayRise - bias) / softness) * fade);
+                            if (shadow >= 1.0f - 0.6f * (float)(index + 1u) / (float)maxShadowSteps)
+                            {
+                                break;
+                            }
+                        }
+                        occlusion.y = lerp(1.0f, 1.0f - saturate(shadow * config.ShadowStrength), occlusionWeight);
+                    }
+                }
+            }
+        }
+    }
+
+    return finalNormal;
+}
+
+// ---- 影・AO・反射レイの始点（チャンク Plane 用）----
+// 画面の面（細分化した頂点の区分線形の面）は、凸部（尾根・山頂）で本来の高さ場より低くなる。一方ピクセル法線は
+// 高さ場の向きなので、面の上から影 / AO レイを飛ばすと、法線は光を向いているのに自分の面や隣の面に当たり、
+// 三角形の形をした暗い影が出る（シャドウ ターミネーター問題。面の大きさに比例するので遠景でも見える）。
+// ピクセルの法線が表している本来の高さ場の点は、視線上で面より手前にある。そこまでの距離（ワールドの長さ）を返し、
+// ライティング側（GBuffer 法線の a。POM と同じ規約で -距離）はその点からレイを飛ばす。
+// 凹部（面が高さ場より上）は 0：面の下からは飛ばさない（隣の面による遮蔽は本来の地形でも起きる）
+float DisplacementPlaneRayLift(float2 uv, float2 duvdx, float2 duvdy, SamplerState heightSampler, float4 detail0,
+                               float4 detail1, float4x4 objectWorld, float3 worldPos, float3 cameraPos)
+{
+    if (detail0.x < 0.0f || detail0.x >= 512.0f || detail0.y == 0.0f)
+    {
+        return 0.0f;
+    }
+    // ワールド → オブジェクト空間の高さ（行ベクトル規約：world = local.x * r0 + local.y * r1 + local.z * r2 + r3）
+    const float3 r0 = objectWorld[0].xyz;
+    const float3 r1 = objectWorld[1].xyz;
+    const float3 r2 = objectWorld[2].xyz;
+    const float3 r3 = objectWorld[3].xyz;
+    const float3 planeAxis = cross(r2, r0); // 元の面（Plane の +Y 面）のワールド法線方向（正規化前）
+    // dot(world - r3, planeAxis) = local.y * dot(r1, planeAxis) なので、これで割るとローカルの高さになる
+    const float determinantValue = dot(r1, planeAxis);
+    if (!(abs(determinantValue) > 1e-12f))
+    {
+        return 0.0f;
+    }
+    const float surfaceHeight = dot(worldPos - r3, planeAxis) / determinantValue;
+
+    // 法線（EvaluateDisplacementPlaneSurface）と同じミップの高さ場。頂点の変位 CS と同じ式（六角タイリング）
+    Texture2D heightMap = LoadMaterialTexture((uint)detail0.x);
+    uint width, height, mips;
+    heightMap.GetDimensions(0, width, height, mips);
+    const float2 size = float2(max(width, 1u), max(height, 1u));
+    const float maxLod = (float)max(mips, 1u) - 1.0f;
+    const float minLod = clamp(detail1.w, 0.0f, maxLod);
+    const float2 footprintX = duvdx * size;
+    const float2 footprintY = duvdy * size;
+    const float rawLod = 0.5f * log2(max(max(dot(footprintX, footprintX), dot(footprintY, footprintY)), 1e-8f));
+    const float fineLod = clamp(rawLod, minLod, maxLod);
+    const float mean = heightMap.SampleLevel(heightSampler, float2(0.5f, 0.5f), maxLod).r;
+    const float fieldHeight =
+        detail0.y * SampleDisplacementHeight(heightMap, heightSampler, uv + detail0.zw, fineLod, true, mean);
+    const float lift = fieldHeight - surfaceHeight; // オブジェクト空間の高さの差（+ = 高さ場が面より上）
+    if (!(lift > 0.0f))
+    {
+        return 0.0f;
+    }
+
+    // 面の法線方向にワールドで lift * (r1・n) 持ち上がる点を、視線（カメラ向き）上でたどる距離に直す
+    const float3 axis = normalize(planeAxis);
+    const float rise = lift * dot(r1, axis);
+    const float3 toCamera = normalize(cameraPos - worldPos);
+    const float facing = dot(toCamera, axis) * sign(rise);
+    if (!(facing > 0.0f))
+    {
+        return 0.0f; // 裏側から見ている
+    }
+    // 視線が面とほぼ平行なときに距離が発散しないよう、POM（AssetParallaxRayDistance）と同じく 0.1 で抑える
+    return abs(rise) / max(facing, 0.1f);
 }
 
 

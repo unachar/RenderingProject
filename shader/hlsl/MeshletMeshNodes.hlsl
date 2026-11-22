@@ -92,7 +92,22 @@ void VGClassify(DispatchNodeInputRecord<MLClassifyRecord> input, uint3 group : S
                 [AllowSparseNodes] NodeOutputArray<MLRasterRecord> raster)
 {
     const uint index = input.Get().Base + group.x * ML_CLASSIFY_THREADS + lane;
-    const bool active = index < input.Get().End;
+    bool active = index < input.Get().End;
+#ifdef MESHLET_VELOCITY
+    if (active)
+    {
+        const GPUInstanceData velocityInstance = Instances[Visible[index].x];
+        bool moving = (velocityInstance.Flags & 8u) != 0u;
+        [unroll] for (uint row = 0u; row < 4u; ++row)
+        {
+            if (any(velocityInstance.World[row] != velocityInstance.PreviousWorld[row]))
+            {
+                moving = true;
+            }
+        }
+        active = moving;
+    }
+#endif
     uint slot = 0;
 #if VG_SLOT_COUNT > 0
     if (active)

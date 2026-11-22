@@ -14,6 +14,8 @@
 #include "materialgraphbake.h"
 #include "materialgrapheditor.h"
 #include "proceduralstudio.h"
+#include "staticmodel.h"
+#include "virtualgeometry/virtualgeometryimport.h"
 #include <chrono>
 #include <fstream>
 #include <cmath>
@@ -75,6 +77,7 @@ namespace
         vector<Vertex> Vertices;
         shared_ptr<const TerrainHeightGraph> HeightGraph;
         bool Far = false;
+        shared_ptr<StaticMeshData> PrebuiltMesh;
     };
 
     struct RetiredBuffer
@@ -95,9 +98,15 @@ namespace
         bool operator==(const SolidShape&) const = default;
     };
 
+    struct SolidTileBuild
+    {
+        vector<Vertex> Vertices;
+        shared_ptr<StaticMeshData> PrebuiltMesh;
+    };
+
     struct SolidBuild
     {
-        map<ChunkCoordinate, vector<Vertex>> Tiles;
+        map<ChunkCoordinate, SolidTileBuild> Tiles;
         string Error;
     };
 
@@ -333,16 +342,44 @@ namespace
         }
         vector<Vertex> vertices;
         vertices.reserve(6 * resolution * resolution);
-        for (int z = 0; z < resolution; ++z)
+        // 4×4 ブロック単位で三角形を並べることで、非インデックスのメッシュレット境界も密な 2D パッチになる。
+        constexpr int kBlockSize = 4;
+        for (int blockZ = 0; blockZ < resolution; blockZ += kBlockSize)
         {
-            for (int x = 0; x < resolution; ++x)
+            const int endZ = (min)(blockZ + kBlockSize, resolution);
+            for (int blockX = 0; blockX < resolution; blockX += kBlockSize)
             {
-                const int first = z * side + x;
-                vertices.insert(vertices.end(), {lattice[first], lattice[first + side], lattice[first + 1],
-                                                lattice[first + 1], lattice[first + side], lattice[first + side + 1]});
+                const int endX = (min)(blockX + kBlockSize, resolution);
+                for (int z = blockZ; z < endZ; ++z)
+                {
+                    for (int x = blockX; x < endX; ++x)
+                    {
+                        const int first = z * side + x;
+                        vertices.insert(vertices.end(),
+                                        {lattice[first], lattice[first + side], lattice[first + 1], lattice[first + 1],
+                                         lattice[first + side], lattice[first + side + 1]});
+                    }
+                }
             }
         }
         return vertices;
+    }
+
+    shared_ptr<StaticMeshData> BuildTerrainChunkMeshData(const vector<Vertex>& vertices)
+    {
+        if (vertices.empty() || vertices.size() % 3 != 0)
+        {
+            return nullptr;
+        }
+        VGImportSettings settings{};
+        settings.Enabled = true;
+        settings.BackgroundBuild = false;
+        settings.Quality = VGQuality::Custom;
+        settings.Custom = VGSettings::Production();
+        settings.Custom.MaxClusterVertices = 64u;
+        settings.Custom.MaxClusterTriangles = 64u;
+        settings.Custom.TargetClustersPerGroup = 4u;
+        return PrimitiveGeometry::BuildStaticMeshData(vertices, true, &settings);
     }
 
     void MountChunk(const ChunkBuild& built, TerrainStream& stream, float size, bool plane = false)
@@ -366,8 +403,10 @@ namespace
         const float bias = built.Far ? (kFarSpan - 1) * 0.5f : 0.0f;
         const XMMATRIX offset = XMMatrixTranslation((built.Coordinate.first + bias) * width, 0,
                                                     (built.Coordinate.second + bias) * depth);
+        // GpuSceneChanges::Notify より前にマテリアルを設定し、初回登録時から変位バウンドを反映する。
+        entity.Get<MaterialComponent>() = ComponentManager::GetComponentUnchecked<MaterialComponent>(built.Owner);
         if (!TransformMath::SetWorld(transform, offset * TransformMath::World(parent)) ||
-            (!plane && !PrimitiveGeometry::UploadVertices(entity.GetID(), built.Vertices, false)))
+            (!plane && !PrimitiveGeometry::UploadVertices(entity.GetID(), built.Vertices, built.PrebuiltMesh)))
         {
             World::DestroyEntity(entity);
             return;
@@ -389,10 +428,11 @@ namespace
                 mesh.LocalBoundsExtents.z *= kFarSpan;
                 entity.Get<TerrainChunkComponent>().PlaneLod = PlaneChunkComponent::FarLod;
             }
-            GpuSceneChanges::Notify(entity.GetID(), GpuSceneDirtyFlags::Mesh | GpuSceneDirtyFlags::Bounds);
+            GpuSceneChanges::Notify(entity.GetID(),
+                                    GpuSceneDirtyFlags::Mesh | GpuSceneDirtyFlags::Bounds |
+                                        GpuSceneDirtyFlags::Material);
         }
         SceneHierarchy::SetParent(entity.GetID(), built.Owner);
-        entity.Get<MaterialComponent>() = ComponentManager::GetComponentUnchecked<MaterialComponent>(built.Owner);
         const uint64_t serial = ++g_NextChunkSerial;
         entity.Get<TerrainChunkComponent>().Serial = serial;
         if (chunks.empty())
@@ -441,8 +481,12 @@ namespace
                 x += p.X;
                 z += p.Z;
             }
-            auto& vertices = build.Tiles[{tile(x), tile(z)}];
+            auto& vertices = build.Tiles[{tile(x), tile(z)}].Vertices;
             vertices.insert(vertices.end(), begin(triangle), end(triangle));
+        }
+        for (auto& [coordinate, tileBuild] : build.Tiles)
+        {
+            tileBuild.PrebuiltMesh = BuildTerrainChunkMeshData(tileBuild.Vertices);
         }
         return build;
     }
@@ -498,9 +542,15 @@ namespace
                     if (state.Requested == wanted && result.Error.empty())
                     {
                         TerrainStream replacement;
-                        for (auto& [coordinate, vertices] : result.Tiles)
+                        for (auto& [coordinate, tileBuild] : result.Tiles)
                         {
-                            MountChunk(ChunkBuild{owner, 0, coordinate, std::move(vertices)}, replacement, 0);
+                            ChunkBuild chunkBuild{};
+                            chunkBuild.Owner = owner;
+                            chunkBuild.Revision = 0;
+                            chunkBuild.Coordinate = coordinate;
+                            chunkBuild.Vertices = std::move(tileBuild.Vertices);
+                            chunkBuild.PrebuiltMesh = std::move(tileBuild.PrebuiltMesh);
+                            MountChunk(chunkBuild, replacement, 0);
                             if (!replacement.Chunks.contains(coordinate))
                             {
                                 result.Error = "チャンクを GPU に転送できませんでした";
@@ -833,6 +883,7 @@ void ProceduralScene::UpdateTerrainChunks()
             ChunkCenter(owner, cameraPosition, mesh.LocalBoundsExtents.x * 2, mesh.LocalBoundsExtents.z * 2,
                         true, center, &cameraTile))
         {
+            PrimitiveGeometry::EnsureChunkPlaneMeshlets(owner);
             const bool farTiles = chunks.FarTiles && VertexDeformation::CanTileDisplacedPlane(owner);
             auto& stream = g_TerrainStreams.try_emplace(owner).first->second;
             if (farTiles)
@@ -915,6 +966,7 @@ void ProceduralScene::UpdateTerrainChunks()
             state.HeightSourceLoaded = false;
             state.HeightGraph.reset();
         }
+        const auto& ownerMesh = ComponentManager::GetComponentUnchecked<MeshComponent>(owner);
         for (auto chunk = state.Chunks.begin(); chunk != state.Chunks.end();)
         {
             const bool alive = ChunkAlive(chunk->second);
@@ -931,6 +983,19 @@ void ProceduralScene::UpdateTerrainChunks()
                 ComponentManager::GetComponentUnchecked<MaterialComponent>(chunk->second.Entity) = material;
                 if (target.Plane)
                 {
+                    auto& chunkMesh = ComponentManager::GetComponentUnchecked<MeshComponent>(chunk->second.Entity);
+                    bool meshUpdated = false;
+                    if (chunkMesh.NaniteMesh != ownerMesh.NaniteMesh)
+                    {
+                        chunkMesh.NaniteMesh = ownerMesh.NaniteMesh;
+                        meshUpdated = true;
+                    }
+                    if (meshUpdated || materialChanged)
+                    {
+                        GpuSceneChanges::Notify(chunk->second.Entity,
+                                                GpuSceneDirtyFlags::Mesh | GpuSceneDirtyFlags::Bounds |
+                                                    GpuSceneDirtyFlags::Material);
+                    }
                     auto& instance = ComponentManager::GetComponentUnchecked<TerrainChunkComponent>(chunk->second.Entity);
                     instance.PlaneLod = PlaneLod(target, chunk->first, instance.PlaneLod);
                 }
@@ -945,8 +1010,17 @@ void ProceduralScene::UpdateTerrainChunks()
                 return true;
             }
             ComponentManager::GetComponentUnchecked<MaterialComponent>(entry.second.Entity) = material;
+            if (materialChanged)
+            {
+                GpuSceneChanges::Notify(entry.second.Entity,
+                                        GpuSceneDirtyFlags::Material | GpuSceneDirtyFlags::Bounds);
+            }
             return false;
         });
+        if (target.Plane && materialChanged)
+        {
+            state.Material = materialHandle;
+        }
         resident += state.Chunks.size() + state.FarChunks.size();
         ++stream;
     }
@@ -1072,7 +1146,10 @@ void ProceduralScene::UpdateTerrainChunks()
             g_TerrainBuild = std::async(std::launch::async, [owner, nearest, settings = terrain.Settings,
                 revision = stream.BuildRevision, graph = stream.HeightGraph, materialPath] {
                 const auto heightGraph = graph ? graph : LoadTerrainHeightGraph(materialPath);
-                return ChunkBuild{owner, revision, nearest, BuildChunk(settings, nearest, heightGraph.get()), heightGraph};
+                vector<Vertex> vertices = BuildChunk(settings, nearest, heightGraph.get());
+                shared_ptr<StaticMeshData> prebuiltMesh = BuildTerrainChunkMeshData(vertices);
+                return ChunkBuild{owner, revision, nearest, std::move(vertices), heightGraph, false,
+                                  std::move(prebuiltMesh)};
             });
             return;
         }

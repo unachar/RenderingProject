@@ -11,6 +11,22 @@ SamplerState Sampler : register(s0);
 #include "DisplacementHeight.hlsli"
 #include "DisplacementDetail.hlsli"
 
+cbuffer MeshDispatchConstants : register(b4)
+{
+    uint MeshIndexCount;
+    uint MeshIndexMode;
+    uint OcclusionPhase;
+    uint PreviousHiZValid;
+    uint CurrentHiZValid;
+    uint HiZWidth;
+    uint HiZHeight;
+    uint HiZMipCount;
+    float3 MeshLocalCenter;
+    uint MeshFrustumEnabled;
+    float3 MeshLocalExtents;
+    uint MeshletBase;
+};
+
 PS_OUTPUT_GEOMETRY_DEPTH main(PSInput3D input, bool frontFace : SV_IsFrontFace)
 {
     PS_OUTPUT_GEOMETRY_DEPTH output;
@@ -19,6 +35,17 @@ PS_OUTPUT_GEOMETRY_DEPTH main(PSInput3D input, bool frontFace : SV_IsFrontFace)
     const float3 displacementDpdy = ddy(input.WorldPos);
     const float2 displacementDuvdx = ddx(input.TexCoord);
     const float2 displacementDuvdy = ddy(input.TexCoord);
+
+    if ((MeshFrustumEnabled & 2u) != 0u)
+    {
+        output = (PS_OUTPUT_GEOMETRY_DEPTH)0;
+        output.Color = float4(input.Diffuse.rgb, 1.0f);
+        output.Normal = MakeGBufferNormal(normalize(input.Normal));
+        output.Depth = saturate(input.Position.z);
+        output.HardwareDepth = input.Position.z;
+        output.EmissionAO.a = 1.0f;
+        return output;
+    }
 
 #ifdef SHADER_GPU_DRIVEN
     AssetMaterialParameters assetMaterial = LoadAssetMaterial(materialID);

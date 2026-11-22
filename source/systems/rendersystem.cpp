@@ -298,10 +298,17 @@ void RenderSystem::Draw(RenderPass renderPass, bool receivingPostProcessOnly)
             }
             const auto& transform = ComponentManager::GetComponentUnchecked<TransformComponent>(entity);
             // 負荷削減：動いていない物は全画面のカメラ Velocity と同じ値になるので描かない
-            // （安い判定を先に。マテリアル解決・インスタンシング判定は残った物だけ）
-            if (RenderCulling::GetSettings().StaticVelocitySkip && transform.HasPreviousWorld &&
-                memcmp(&transform.WorldMatrix, &transform.PreviousWorldMatrix, sizeof(transform.WorldMatrix)) == 0 &&
-                !VertexDeformation::IsRequested(entity))
+            // （静的な共有ディスプレイスメント地形も Current == Previous なので省略できる）
+            const bool transformUnchanged =
+                transform.HasPreviousWorld &&
+                memcmp(&transform.WorldMatrix, &transform.PreviousWorldMatrix, sizeof(transform.WorldMatrix)) == 0;
+            VertexDeformationView deformation;
+            const bool hasDeformation = VertexDeformation::TryResolveMesh(entity, deformation);
+            const bool hasDynamicDeformation =
+                VertexDeformation::IsRequested(entity) &&
+                (!hasDeformation || deformation.SharedGeneration == 0 ||
+                 deformation.CurrentView.BufferLocation != deformation.PreviousView.BufferLocation);
+            if (RenderCulling::GetSettings().StaticVelocitySkip && transformUnchanged && !hasDynamicDeformation)
             {
                 ++RenderCulling::MutableStats().VelocitySkipped;
                 return;
@@ -318,8 +325,7 @@ void RenderSystem::Draw(RenderPass renderPass, bool receivingPostProcessOnly)
             cb.PreviousViewProjection = XMMatrixTranspose(previousViewProjection);
             commandList->SetGraphicsRootDescriptorTable(0, FrameConstants::AllocateTransientConstantBuffer(cb));
             D3D12_VERTEX_BUFFER_VIEW views[2] = {vbv, vbv};
-            VertexDeformationView deformation;
-            if (VertexDeformation::TryResolveMesh(entity, deformation))
+            if (hasDeformation)
             {
                 views[0] = deformation.CurrentView;
                 views[1] = deformation.PreviousView;
@@ -407,6 +413,11 @@ void RenderSystem::Draw(RenderPass renderPass, bool receivingPostProcessOnly)
     Camera::GetCameraMatrices(Camera::GetCameraEntity(), viewMat, projMat);
     const XMMATRIX transposedView = XMMatrixTranspose(viewMat);
     const XMMATRIX transposedProj = XMMatrixTranspose(projMat);
+    const XMMATRIX transposedPreviousViewProjection =
+        XMMatrixTranspose(XMLoadFloat4x4(&GraphicsDevice::GetPreviousViewMatrix()) *
+                          XMLoadFloat4x4(&GraphicsDevice::GetPreviousProjectionMatrix()));
+    const XMFLOAT2 sceneViewportSize = {static_cast<float>(GraphicsDevice::GetSceneWidth()),
+                                        static_cast<float>(GraphicsDevice::GetSceneHeight())};
     const float sceneAspectRatio = GraphicsDevice::GetSceneAspectRatio();
     const int defaultTextureIndex = TextureManager::GetDefaultTextureIndex();
     XMFLOAT3 cameraPosition = {0.0f, 0.0f, 5.0f};
@@ -492,13 +503,18 @@ void RenderSystem::Draw(RenderPass renderPass, bool receivingPostProcessOnly)
                     continue;
                 }
 
-                XMMATRIX world =
-                    XMLoadFloat4x4(&ComponentManager::GetComponentUnchecked<TransformComponent>(i).WorldMatrix);
+                const auto& transform = ComponentManager::GetComponentUnchecked<TransformComponent>(i);
+                XMMATRIX world = XMLoadFloat4x4(&transform.WorldMatrix);
+                XMMATRIX previousWorld =
+                    transform.HasPreviousWorld ? XMLoadFloat4x4(&transform.PreviousWorldMatrix) : world;
 
                 ConstantBuffer3D cb3D{};
                 cb3D.World = XMMatrixTranspose(world);
                 cb3D.View = transposedView;
                 cb3D.Projection = transposedProj;
+                cb3D.ViewportSize = sceneViewportSize;
+                cb3D.PreviousWorld = XMMatrixTranspose(previousWorld);
+                cb3D.PreviousViewProjection = transposedPreviousViewProjection;
                 cb3D.UseTexture = 0;
                 MaterialBindings::FillObjectConstants(cb3D, i);
 
@@ -719,12 +735,18 @@ void RenderSystem::Draw(RenderPass renderPass, bool receivingPostProcessOnly)
             continue;
         }
 
-        XMMATRIX world = XMLoadFloat4x4(&ComponentManager::GetComponentUnchecked<TransformComponent>(i).WorldMatrix);
+        const auto& transform = ComponentManager::GetComponentUnchecked<TransformComponent>(i);
+        XMMATRIX world = XMLoadFloat4x4(&transform.WorldMatrix);
+        XMMATRIX previousWorld =
+            transform.HasPreviousWorld ? XMLoadFloat4x4(&transform.PreviousWorldMatrix) : world;
 
         ConstantBuffer3D cb3D{};
         cb3D.World = XMMatrixTranspose(world);
         cb3D.View = transposedView;
         cb3D.Projection = transposedProj;
+        cb3D.ViewportSize = sceneViewportSize;
+        cb3D.PreviousWorld = XMMatrixTranspose(previousWorld);
+        cb3D.PreviousViewProjection = transposedPreviousViewProjection;
         cb3D.UseTexture = 0;
         MaterialBindings::FillObjectConstants(cb3D, i);
 
@@ -819,9 +841,11 @@ void RenderSystem::Draw(RenderPass renderPass, bool receivingPostProcessOnly)
                              : GpuObjectCulling::CameraView(pCommandList);
 
     const auto canDrawPlaneMeshlets = [](const DrawCall& call, const MaterialComponent& material) {
+        const bool isChunkTerrain =
+            ProceduralScene::GetActivePlaneChunks(call.EntityID) != nullptr ||
+            ComponentManager::HasComponent<TerrainChunkComponent>(call.EntityID);
         return material.RuntimeHandle != 0 && material.AssetCull == MaterialCull::Back && material.AssetDepthWrite &&
-               !ComponentManager::HasComponent<ShaderComponent>(call.EntityID) &&
-               ProceduralScene::GetActivePlaneChunks(call.EntityID);
+               !ComponentManager::HasComponent<ShaderComponent>(call.EntityID) && isChunkTerrain;
     };
     std::unordered_set<EntityID> batchedPlanes;
     auto submitDrawCalls = [&](const vector<DrawCall>& drawCalls) {

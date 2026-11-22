@@ -25,6 +25,7 @@ cbuffer TextureLimits : register(b5)
     float DetailCavity;
     uint DetailShadowSteps;
     float DetailShadowStrength;
+    float DetailDistanceScale;
 }
 
 StructuredBuffer<uint4> gVisibilityDebug : register(t32);

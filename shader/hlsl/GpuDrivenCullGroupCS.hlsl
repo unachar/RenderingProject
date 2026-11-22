@@ -45,9 +45,9 @@ groupshared uint GroupCommandCount;
 
 uint IsObjectVisible()
 {
-    row_major float4x4 objectWorld = World;
-    float3 objectCenter = LocalCenter.xyz;
-    float3 objectExtents = LocalExtents.xyz;
+    row_major float4x4 localToClip = (row_major float4x4)0;
+    float3 boundsCenter = LocalCenter.xyz;
+    float3 boundsExtents = LocalExtents.xyz;
     if (SceneInstanceId != 0xffffffffu)
     {
         GPUInstanceData instance = SceneInstances[SceneInstanceId];
@@ -55,34 +55,77 @@ uint IsObjectVisible()
         {
             return 0;
         }
-        objectWorld = instance.World;
-        objectCenter = instance.LocalCenter.xyz;
-        objectExtents = instance.LocalExtents.xyz;
+        // GPU シーンのワールド境界にはディスプレイスメント・頂点変形の拡張分が含まれる。
+        localToClip = ViewProjection;
+        boundsCenter = instance.BoundsCenter.xyz;
+        boundsExtents = instance.BoundsExtents.xyz;
     }
+    else
+    {
+        localToClip = mul(World, ViewProjection);
+    }
+
+    const float frustumGuard = 1.02f;
+    const float4 clipCenter = mul(float4(boundsCenter, 1.0f), localToClip);
+    const float4 clipAxisX = localToClip[0] * boundsExtents.x;
+    const float4 clipAxisY = localToClip[1] * boundsExtents.y;
+    const float4 clipAxisZ = localToClip[2] * boundsExtents.z;
+    const float4 baseNeg = clipCenter - clipAxisX;
+    const float4 basePos = clipCenter + clipAxisX;
+    const float4 yNeg0 = baseNeg - clipAxisY;
+    const float4 yPos0 = baseNeg + clipAxisY;
+    const float4 yNeg1 = basePos - clipAxisY;
+    const float4 yPos1 = basePos + clipAxisY;
+    const float4 corners[8] = {
+        yNeg0 - clipAxisZ, yNeg1 - clipAxisZ, yPos0 - clipAxisZ, yPos1 - clipAxisZ,
+        yNeg0 + clipAxisZ, yNeg1 + clipAxisZ, yPos0 + clipAxisZ, yPos1 + clipAxisZ
+    };
+
     uint result = 1u;
     uint outsideMask = 0x3fu;
     float2 uvMinimum = 1.0f;
     float2 uvMaximum = 0.0f;
     float nearestDepth = 0.0f;
-    uint crossesNearPlane = 0u;
+    uint invalidOcclusion = 0u;
 
     [unroll] for (uint cornerIndex = 0; cornerIndex < 8; ++cornerIndex)
     {
-        float3 signValue = float3((cornerIndex & 1) ? 1.0f : -1.0f, (cornerIndex & 2) ? 1.0f : -1.0f,
-                                  (cornerIndex & 4) ? 1.0f : -1.0f);
-        float3 localPosition = objectCenter + objectExtents * signValue;
-        float4 worldPosition = mul(float4(localPosition, 1.0f), objectWorld);
-        float4 clipPosition = mul(worldPosition, ViewProjection);
-
-        uint cornerMask =
-            (clipPosition.x < -clipPosition.w ? 0x01u : 0u) | (clipPosition.x > clipPosition.w ? 0x02u : 0u) |
-            (clipPosition.y < -clipPosition.w ? 0x04u : 0u) | (clipPosition.y > clipPosition.w ? 0x08u : 0u) |
-            (clipPosition.z < 0.0f ? 0x10u : 0u) | (clipPosition.z > clipPosition.w ? 0x20u : 0u);
+        const float4 clipPosition = corners[cornerIndex];
+        const float guardW = clipPosition.w * frustumGuard;
+        uint cornerMask = 0u;
+        if (clipPosition.x < -guardW)
+        {
+            cornerMask |= 0x01u;
+        }
+        if (clipPosition.x > guardW)
+        {
+            cornerMask |= 0x02u;
+        }
+        if (clipPosition.y < -guardW)
+        {
+            cornerMask |= 0x04u;
+        }
+        if (clipPosition.y > guardW)
+        {
+            cornerMask |= 0x08u;
+        }
+        if (clipPosition.z < 0.0f)
+        {
+            cornerMask |= 0x10u;
+        }
+        if (clipPosition.z > clipPosition.w)
+        {
+            cornerMask |= 0x20u;
+        }
         outsideMask &= cornerMask;
-        crossesNearPlane |= (clipPosition.w <= 0.0f || clipPosition.z >= clipPosition.w) ? 1u : 0u;
-        float inverseW = rcp(max(abs(clipPosition.w), 1.0e-5f));
-        float3 ndc = clipPosition.xyz * inverseW;
-        float2 uv = ndc.xy * float2(0.5f, -0.5f) + 0.5f;
+        if (!all(isfinite(clipPosition)) || clipPosition.w <= 1.0e-5f || clipPosition.z <= 0.0f ||
+            clipPosition.z >= clipPosition.w)
+        {
+            invalidOcclusion = 1u;
+        }
+        const float inverseW = rcp(max(abs(clipPosition.w), 1.0e-5f));
+        const float3 ndc = clipPosition.xyz * inverseW;
+        const float2 uv = ndc.xy * float2(0.5f, -0.5f) + 0.5f;
         uvMinimum = min(uvMinimum, uv);
         uvMaximum = max(uvMaximum, uv);
         nearestDepth = max(nearestDepth, ndc.z);
@@ -93,26 +136,34 @@ uint IsObjectVisible()
         result = 0u;
     }
 
-    if (result != 0u && EnableOcclusion != 0u && Phase != 0u && crossesNearPlane == 0u)
+    if (result != 0u && EnableOcclusion != 0u && Phase != 0u && invalidOcclusion == 0u)
     {
-        uvMinimum = saturate(uvMinimum);
-        uvMaximum = saturate(uvMaximum);
-        nearestDepth = saturate(nearestDepth);
-        if (Phase == 1u)
+        const float2 hiZInvSize = 1.0f / float2(max(HiZWidth, 1u), max(HiZHeight, 1u));
+        uvMinimum -= hiZInvSize;
+        uvMaximum += hiZInvSize;
+        const bool insideHiZ = all(uvMinimum >= 0.0f) && all(uvMaximum < 1.0f) && all(uvMaximum >= uvMinimum);
+        if (insideHiZ)
         {
-            if (PreviousHiZValid != 0u && IsOccluded(PreviousHiZ, uvMinimum, uvMaximum, nearestDepth))
+            nearestDepth = saturate(nearestDepth);
+            if (Phase == 1u)
             {
-                result = 0u;
+                if (PreviousHiZValid != 0u && IsOccluded(PreviousHiZ, uvMinimum, uvMaximum, nearestDepth))
+                {
+                    result = 0u;
+                }
+            }
+            else if (Phase == 2u)
+            {
+                if (PreviousHiZValid == 0u || !IsOccluded(PreviousHiZ, uvMinimum, uvMaximum, nearestDepth) ||
+                    (CurrentHiZValid != 0u && IsOccluded(CurrentHiZ, uvMinimum, uvMaximum, nearestDepth)))
+                {
+                    result = 0u;
+                }
             }
         }
         else if (Phase == 2u)
         {
-
-            if (PreviousHiZValid == 0u || !IsOccluded(PreviousHiZ, uvMinimum, uvMaximum, nearestDepth) ||
-                (CurrentHiZValid != 0u && IsOccluded(CurrentHiZ, uvMinimum, uvMaximum, nearestDepth)))
-            {
-                result = 0u;
-            }
+            result = 0u;
         }
     }
     return result;

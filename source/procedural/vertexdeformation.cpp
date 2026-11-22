@@ -23,6 +23,7 @@
 #include <tuple>
 #include <cmath>
 #include <bit>
+#include <cfloat>
 
 namespace
 {
@@ -44,6 +45,9 @@ namespace
         XMUINT4 Geometry{};
         XMFLOAT4 Displacement{}; // amplitude, current U, current V, previous U
         XMFLOAT4 DisplacementPrevious{}; // previous V, shared plane edge subdivisions
+        // リアルタイム計算：プログラムのテクスチャ表の番号、高さの格子の先頭（要素）、格子の一辺（grid + 3）
+        XMUINT4 Realtime{};
+        XMFLOAT4 RealtimeTime{}; // x = Time ノードの値
     };
 
     static_assert(sizeof(Constants) <= kConstantSize);
@@ -135,6 +139,22 @@ namespace
     ComPtr<ID3D12RootSignature> g_Root;
     ComPtr<ID3D12PipelineState> g_Pipeline;
     ComPtr<ID3D12PipelineState> g_MeshletBoundsPipeline;
+    // ディスプレイスメントのリアルタイム計算（VertexDeformationCS を DEFORMATION_REALTIME でコンパイル）
+    //  g_LatticePipeline：格子点ごとに式を評価（BuildHeightLattice）、g_RealtimePipeline：格子から頂点を作る（main）
+    ComPtr<ID3D12PipelineState> g_RealtimePipeline;
+    ComPtr<ID3D12PipelineState> g_LatticePipeline;
+    // 高さの格子（float、このフレームのリアルタイム計算のディスパッチ全部で共有。各ディスパッチは別の範囲を使う）
+    ComPtr<ID3D12Resource> g_LatticeScratch;
+    UINT64 g_LatticeCapacity = 0; // 要素数
+    UINT64 g_LatticeCursor = 0;   // このフレームに割り当てた要素数
+    // 大きくしたときの古いバッファ。記録済みのフレームが GPU で終わるまで（kFrameCount 回のフラッシュ）残す
+    vector<pair<UINT64, ComPtr<ID3D12Resource>>> g_RetiredLattice;
+    UINT64 g_FlushCount = 0;
+
+    bool RealtimePipelinesReady()
+    {
+        return g_RealtimePipeline && g_LatticePipeline;
+    }
     UINT g_FrameIndex = 0;
     UINT g_Dispatches = 0;
     UINT64 g_Revision = 0;
@@ -148,6 +168,10 @@ namespace
     //  1048576 頂点 × 48B ≒ 48MB。2 三角形の Plane なら 1 辺 256 分割（以前は 128 分割 = 1/4 の頂点数）
     constexpr UINT kStaticVertexBudget = 1048576;
     constexpr UINT kNativeVertexBudget = 65536;    // Nanite で描く場合（影 / レイトレーシング用）
+    // Nanite 描画のチャンク Plane の影 / DXR BLAS 用上限（LOD0=256, LOD1=128, LOD2=64 を維持して
+    // DXR 自己遮蔽を防ぎつつ、384/512 分割による VRAM 膨張・BLAS TDR を抑える）
+    constexpr UINT kNativeChunkVertexBudget = 420000;
+    constexpr UINT kMaxNativeChunkSubdivision = 256;
     // 1 三角形あたりの最大分割数（以前は 64。2048 の高さマップに対して 1 辺 64 分割では足りなかった）
     constexpr UINT kMaxSubdivision = 256;
     constexpr UINT kMaxChunkSubdivision = 512;
@@ -155,6 +179,10 @@ namespace
     //  4194304 頂点 × 48B ≒ 192MB。自動 LOD では遠いタイルの頂点が 1/4・1/16 になるので、その重みで割る
     constexpr UINT kChunkTotalVertexBudget = 4194304;
     constexpr UINT kChunkMinVertexBudget = 16384;
+    // 六角ストキャスティック変位の分散保存ブレンド（norm >= 1/sqrt(3)）と Catmull-Rom のオーバーシュートを含む保守的な高さ範囲
+    constexpr float kHexDisplacementMinFactor = -0.85f;
+    constexpr float kHexDisplacementMaxFactor = 1.85f;
+    constexpr float kGeneralDisplacementScaleFactor = 1.15f;
 
     // 三角形の UV 辺の平均長（細分化数をテクセル密度に合わせるため）。メッシュごとに一度だけ計算する。
     float AverageUvEdge(const StaticMeshData* mesh)
@@ -188,6 +216,339 @@ namespace
         return entry.second;
     }
 
+    // ---- 細分化した三角形のメッシュレット分割（不揃いな形）----
+    // VertexDeformationCS の出力は 64 三角形ごとに 1 メッシュレット（境界・カリングの単位）になる。
+    // 以前は 8 分割の小三角形がそのまま 1 メッシュレットで、三角形と菱形が規則的に並ぶタイル模様だった。
+    // ここでは 32 分割の三角形ブロック（1024 三角形 = 16 メッシュレット）の中を、容量制約付きの重心ボロノイ分割
+    // （Balzer 2009 の CCVT。各領域はちょうど 64 三角形）で不揃いな多角形に分けた表を作る。
+    // 表は数通り用意し、CS がブロックごとに表と三角形の対称変換（頂点の入れ替え 6 通り）をハッシュで選ぶ。
+    // 表の中身：スロット（メッシュレット × 64 + 番号）→ ブロック内の三角形番号（TriSubdivisionWeights と同じ並び）
+    constexpr UINT kPartitionGrid = 32;
+    constexpr UINT kPartitionFaces = kPartitionGrid * kPartitionGrid;
+    constexpr UINT kPartitionRegionFaces = MeshDispatch::TrianglesPerMeshlet;
+    constexpr UINT kPartitionRegions = kPartitionFaces / kPartitionRegionFaces;
+    constexpr UINT kPartitionTables = 4;
+    constexpr UINT kPartitionIterations = 6;
+    static_assert(kPartitionFaces % kPartitionRegionFaces == 0);
+    ComPtr<ID3D12Resource> g_MeshletPartition;
+
+    struct PartitionLattice
+    {
+        vector<XMFLOAT2> Centroids;            // 格子座標（1 = 小三角形の脚の長さ）
+        vector<vector<UINT>> Neighbors;        // 辺を共有する三角形
+    };
+
+    // VertexDeformationCS の TriSubdivisionWeights と同じ番号付け（行 r の先頭は r * (2g - r)、奇数番は逆向き）
+    array<XMINT2, 3> PartitionFaceCorners(UINT face)
+    {
+        constexpr int grid = static_cast<int>(kPartitionGrid);
+        int row = 0;
+        while ((row + 1) * (2 * grid - row - 1) <= static_cast<int>(face))
+        {
+            ++row;
+        }
+        const int index = static_cast<int>(face) - row * (2 * grid - row);
+        const int x = row;
+        const int y = index / 2;
+        if (index & 1)
+        {
+            return {XMINT2{x + 1, y}, XMINT2{x + 1, y + 1}, XMINT2{x, y + 1}};
+        }
+        return {XMINT2{x, y}, XMINT2{x + 1, y}, XMINT2{x, y + 1}};
+    }
+
+    PartitionLattice BuildPartitionLattice()
+    {
+        PartitionLattice lattice;
+        lattice.Centroids.resize(kPartitionFaces);
+        lattice.Neighbors.resize(kPartitionFaces);
+        vector<array<XMINT2, 3>> corners(kPartitionFaces);
+        for (UINT face = 0; face < kPartitionFaces; ++face)
+        {
+            corners[face] = PartitionFaceCorners(face);
+            const auto& c = corners[face];
+            lattice.Centroids[face] = {(c[0].x + c[1].x + c[2].x) / 3.0f, (c[0].y + c[1].y + c[2].y) / 3.0f};
+        }
+        const auto same = [](XMINT2 a, XMINT2 b) { return a.x == b.x && a.y == b.y; };
+        for (UINT a = 0; a < kPartitionFaces; ++a)
+        {
+            for (UINT b = a + 1; b < kPartitionFaces; ++b)
+            {
+                int shared = 0;
+                for (const auto& p : corners[a])
+                {
+                    for (const auto& q : corners[b])
+                    {
+                        shared += same(p, q) ? 1 : 0;
+                    }
+                }
+                if (shared == 2)
+                {
+                    lattice.Neighbors[a].push_back(b);
+                    lattice.Neighbors[b].push_back(a);
+                }
+            }
+        }
+        return lattice;
+    }
+
+    // 領域 region の連結成分（大きい順）
+    vector<vector<UINT>> PartitionComponents(const PartitionLattice& lattice, const vector<UINT>& owner, UINT region)
+    {
+        vector<vector<UINT>> components;
+        vector<uint8_t> visited(kPartitionFaces, 0);
+        for (UINT start = 0; start < kPartitionFaces; ++start)
+        {
+            if (owner[start] != region || visited[start])
+            {
+                continue;
+            }
+            vector<UINT> component{start};
+            visited[start] = 1;
+            for (size_t cursor = 0; cursor < component.size(); ++cursor)
+            {
+                for (UINT next : lattice.Neighbors[component[cursor]])
+                {
+                    if (owner[next] == region && !visited[next])
+                    {
+                        visited[next] = 1;
+                        component.push_back(next);
+                    }
+                }
+            }
+            components.push_back(std::move(component));
+        }
+        std::sort(components.begin(), components.end(),
+                  [](const auto& a, const auto& b) { return a.size() > b.size(); });
+        return components;
+    }
+
+    // 離散の CCVT では、まれに 1 三角形だけ他の領域に囲まれて飛び地になる。飛び地を囲んでいる領域へ渡し、
+    // 代わりにその領域から、元の領域の本体に接する三角形（相手が分断されないもの）を 1 つもらって数を保つ
+    bool RepairPartition(const PartitionLattice& lattice, vector<UINT>& owner)
+    {
+        for (UINT attempt = 0; attempt < kPartitionFaces; ++attempt)
+        {
+            UINT region = kPartitionRegions;
+            vector<vector<UINT>> components;
+            for (UINT candidate = 0; candidate < kPartitionRegions && region == kPartitionRegions; ++candidate)
+            {
+                components = PartitionComponents(lattice, owner, candidate);
+                if (components.size() > 1)
+                {
+                    region = candidate;
+                }
+            }
+            if (region == kPartitionRegions)
+            {
+                return true; // すべて連結
+            }
+            const vector<UINT>& body = components[0];
+            const UINT stray = components[1][0];
+            UINT receiver = kPartitionRegions;
+            for (UINT next : lattice.Neighbors[stray])
+            {
+                if (owner[next] != region)
+                {
+                    receiver = owner[next];
+                    break;
+                }
+            }
+            if (receiver == kPartitionRegions)
+            {
+                return false;
+            }
+            owner[stray] = receiver;
+
+            XMFLOAT2 bodyCenter{};
+            const float bodyWeight = 1.0f / static_cast<float>(body.size());
+            for (UINT face : body)
+            {
+                bodyCenter.x += lattice.Centroids[face].x * bodyWeight;
+                bodyCenter.y += lattice.Centroids[face].y * bodyWeight;
+            }
+            vector<uint8_t> inBody(kPartitionFaces, 0);
+            for (UINT face : body)
+            {
+                inBody[face] = 1;
+            }
+            UINT best = kPartitionFaces;
+            float bestDistance = FLT_MAX;
+            for (UINT face = 0; face < kPartitionFaces; ++face)
+            {
+                if (owner[face] != receiver || face == stray)
+                {
+                    continue;
+                }
+                const auto& next = lattice.Neighbors[face];
+                if (std::none_of(next.begin(), next.end(), [&](UINT n) { return inBody[n] != 0; }))
+                {
+                    continue;
+                }
+                owner[face] = region;
+                const bool receiverConnected = PartitionComponents(lattice, owner, receiver).size() == 1;
+                owner[face] = receiver;
+                const float dx = lattice.Centroids[face].x - bodyCenter.x;
+                const float dy = lattice.Centroids[face].y - bodyCenter.y;
+                if (receiverConnected && dx * dx + dy * dy < bestDistance)
+                {
+                    bestDistance = dx * dx + dy * dy;
+                    best = face;
+                }
+            }
+            if (best == kPartitionFaces)
+            {
+                return false;
+            }
+            owner[best] = region;
+        }
+        return false;
+    }
+
+    uint64_t PartitionRandom(uint64_t& state)
+    {
+        // splitmix64
+        state += 0x9E3779B97F4A7C15ull;
+        uint64_t z = state;
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+        return z ^ (z >> 31);
+    }
+
+    // 1 枚の表（スロット → 三角形番号）を作る。失敗（数や連結性が崩れた）なら false
+    bool BuildPartitionTable(const PartitionLattice& lattice, uint64_t seed, vector<UINT>& slotToFace)
+    {
+        // 母点：三角形の内側に一様乱数で置く（規則的な初期配置にしないことで、形が揃わない）
+        vector<XMFLOAT2> sites;
+        while (sites.size() < kPartitionRegions)
+        {
+            const double x = double(PartitionRandom(seed) >> 11) / double(1ull << 53) * kPartitionGrid;
+            const double y = double(PartitionRandom(seed) >> 11) / double(1ull << 53) * kPartitionGrid;
+            if (x + y < kPartitionGrid)
+            {
+                sites.push_back({static_cast<float>(x), static_cast<float>(y)});
+            }
+        }
+        // 各領域の数は最初から 64 にしておき、以降は 2 つの領域の間で三角形を交換するだけにする（数は変わらない）
+        vector<UINT> owner(kPartitionFaces);
+        for (UINT face = 0; face < kPartitionFaces; ++face)
+        {
+            owner[face] = face / kPartitionRegionFaces;
+        }
+        const auto distance = [&](UINT face, UINT region) {
+            const float dx = lattice.Centroids[face].x - sites[region].x;
+            const float dy = lattice.Centroids[face].y - sites[region].y;
+            return dx * dx + dy * dy;
+        };
+        vector<pair<float, UINT>> gainsA, gainsB;
+        for (UINT iteration = 0; iteration < kPartitionIterations; ++iteration)
+        {
+            // CCVT の交換：領域 a の三角形 f と b の三角形 g を入れ替えると、距離の合計が
+            // (d(f,a) - d(f,b)) + (d(g,b) - d(g,a)) だけ減る。減る組がなくなるまで、利得の大きい順に交換する
+            bool swapped = true;
+            for (UINT pass = 0; swapped && pass < 256; ++pass)
+            {
+                swapped = false;
+                for (UINT a = 0; a < kPartitionRegions; ++a)
+                {
+                    for (UINT b = a + 1; b < kPartitionRegions; ++b)
+                    {
+                        gainsA.clear();
+                        gainsB.clear();
+                        for (UINT face = 0; face < kPartitionFaces; ++face)
+                        {
+                            if (owner[face] == a)
+                            {
+                                gainsA.push_back({distance(face, a) - distance(face, b), face});
+                            }
+                            else if (owner[face] == b)
+                            {
+                                gainsB.push_back({distance(face, b) - distance(face, a), face});
+                            }
+                        }
+                        std::sort(gainsA.begin(), gainsA.end(), std::greater<>());
+                        std::sort(gainsB.begin(), gainsB.end(), std::greater<>());
+                        for (size_t k = 0; k < gainsA.size() && k < gainsB.size() &&
+                                           gainsA[k].first + gainsB[k].first > 1e-5f; ++k)
+                        {
+                            owner[gainsA[k].second] = b;
+                            owner[gainsB[k].second] = a;
+                            swapped = true;
+                        }
+                    }
+                }
+            }
+            // 母点を領域の重心へ（Lloyd 反復）
+            vector<XMFLOAT2> sums(kPartitionRegions, XMFLOAT2{});
+            for (UINT face = 0; face < kPartitionFaces; ++face)
+            {
+                sums[owner[face]].x += lattice.Centroids[face].x;
+                sums[owner[face]].y += lattice.Centroids[face].y;
+            }
+            for (UINT region = 0; region < kPartitionRegions; ++region)
+            {
+                sites[region] = {sums[region].x / kPartitionRegionFaces, sums[region].y / kPartitionRegionFaces};
+            }
+        }
+        if (!RepairPartition(lattice, owner))
+        {
+            return false;
+        }
+        slotToFace.clear();
+        slotToFace.reserve(kPartitionFaces);
+        for (UINT region = 0; region < kPartitionRegions; ++region)
+        {
+            const size_t first = slotToFace.size();
+            for (UINT face = 0; face < kPartitionFaces; ++face)
+            {
+                if (owner[face] == region)
+                {
+                    slotToFace.push_back(face);
+                }
+            }
+            if (slotToFace.size() - first != kPartitionRegionFaces)
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // 表を作って GPU（アップロードヒープ。読むのは変形 CS だけ）に置く。失敗したら従来の 8×8 の並びのまま
+    void CreateMeshletPartition(ID3D12Device* device)
+    {
+        const PartitionLattice lattice = BuildPartitionLattice();
+        vector<UINT> tables;
+        tables.reserve(size_t(kPartitionTables) * kPartitionFaces);
+        vector<UINT> table;
+        for (UINT index = 0; index < kPartitionTables; ++index)
+        {
+            if (!BuildPartitionTable(lattice, 0x6D65736864657631ull + index * 0x1000193ull, table))
+            {
+                Debug::Log("Vertex deformation: meshlet partition table %u failed; using 8x8 patches\n", index);
+                return;
+            }
+            tables.insert(tables.end(), table.begin(), table.end());
+        }
+        const UINT64 bytes = tables.size() * sizeof(UINT);
+        const auto heap = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_UPLOAD);
+        const auto description = CD3DX12_RESOURCE_DESC::Buffer(bytes);
+        ComPtr<ID3D12Resource> buffer;
+        void* mapped = nullptr;
+        const CD3DX12_RANGE noRead(0, 0);
+        if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &description,
+                                                   D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                                   IID_PPV_ARGS(&buffer))) ||
+            FAILED(buffer->Map(0, &noRead, &mapped)))
+        {
+            return;
+        }
+        memcpy(mapped, tables.data(), bytes);
+        buffer->Unmap(0, nullptr);
+        buffer->SetName(L"Procedural Meshlet Partition");
+        g_MeshletPartition = std::move(buffer);
+    }
+
     bool Initialize()
     {
         if (g_Pipeline)
@@ -201,15 +562,21 @@ namespace
         }
         CD3DX12_DESCRIPTOR_RANGE textureRange;
         textureRange.Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 1);
-        CD3DX12_ROOT_PARAMETER parameters[5];
+        // 6：マテリアルのテクスチャ表（t0, space1。リアルタイム計算の式のプログラムと、式が読むテクスチャ）
+        CD3DX12_DESCRIPTOR_RANGE materialRange;
+        materialRange.Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 512, 0, 1);
+        CD3DX12_ROOT_PARAMETER parameters[8];
         parameters[0].InitAsShaderResourceView(0);
         parameters[1].InitAsUnorderedAccessView(0);
         parameters[2].InitAsUnorderedAccessView(1);
         parameters[3].InitAsConstantBufferView(0);
         parameters[4].InitAsDescriptorTable(1, &textureRange);
+        parameters[5].InitAsShaderResourceView(2); // メッシュレット分割の表（CreateMeshletPartition）
+        parameters[6].InitAsDescriptorTable(1, &materialRange);
+        parameters[7].InitAsUnorderedAccessView(2); // 高さの格子（リアルタイム計算）
         const CD3DX12_STATIC_SAMPLER_DESC sampler(0, D3D12_FILTER_MIN_MAG_MIP_LINEAR,
             D3D12_TEXTURE_ADDRESS_MODE_WRAP, D3D12_TEXTURE_ADDRESS_MODE_WRAP, D3D12_TEXTURE_ADDRESS_MODE_WRAP);
-        const CD3DX12_ROOT_SIGNATURE_DESC description(5, parameters, 1, &sampler);
+        const CD3DX12_ROOT_SIGNATURE_DESC description(8, parameters, 1, &sampler);
         ComPtr<ID3DBlob> serialized, errors;
         if (FAILED(D3D12SerializeRootSignature(&description, D3D_ROOT_SIGNATURE_VERSION_1, &serialized, &errors)) ||
             FAILED(device->CreateRootSignature(0, serialized->GetBufferPointer(), serialized->GetBufferSize(),
@@ -244,6 +611,26 @@ namespace
             pipeline.CS = CD3DX12_SHADER_BYTECODE(shader.Get());
             device->CreateComputePipelineState(&pipeline, IID_PPV_ARGS(&g_MeshletBoundsPipeline));
         }
+        CreateMeshletPartition(device);
+        // リアルタイム計算のパイプライン。作れなくても通常の変形は使える（その場合は高さマップで描く）
+        const D3D_SHADER_MACRO realtimeDefines[] = {{"DEFORMATION_REALTIME", "1"}, {nullptr, nullptr}};
+        const auto compileRealtime = [&](const char* entry, ComPtr<ID3D12PipelineState>& target) {
+            ComPtr<ID3DBlob> blob, messages;
+            if (FAILED(D3DCompileFromFile(L"shader/hlsl/VertexDeformationCS.hlsl", realtimeDefines,
+                                          D3D_COMPILE_STANDARD_FILE_INCLUDE, entry, "cs_6_0",
+                                          D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &blob, &messages)))
+            {
+                Debug::Log("Vertex deformation (realtime %s): %s\n", entry,
+                           messages ? static_cast<const char*>(messages->GetBufferPointer()) : "compile failed");
+                return;
+            }
+            D3D12_COMPUTE_PIPELINE_STATE_DESC realtime{};
+            realtime.pRootSignature = g_Root.Get();
+            realtime.CS = CD3DX12_SHADER_BYTECODE(blob.Get());
+            device->CreateComputePipelineState(&realtime, IID_PPV_ARGS(&target));
+        };
+        compileRealtime("main", g_RealtimePipeline);
+        compileRealtime("BuildHeightLattice", g_LatticePipeline);
         return true;
     }
 
@@ -400,7 +787,8 @@ namespace
         const auto& material = ComponentManager::GetComponentUnchecked<MaterialComponent>(entity);
         const AssetHandle handle = MaterialManager::Resolve(material, section).RuntimeHandle;
         const auto* runtime = handle ? MaterialManager::FindRuntime(handle) : nullptr;
-        if (!runtime || !runtime->Editing.DisplacementMap || runtime->Editing.DisplacementScale == 0)
+        if (!runtime || runtime->Editing.DisplacementScale == 0 ||
+            (!runtime->Editing.DisplacementMap && !runtime->HasRealtimeDisplacement()))
         {
             return nullptr;
         }
@@ -460,7 +848,38 @@ namespace
         UINT Descriptor = 0;
         UINT Groups = 0;
         UINT Meshlets = 0;
+        bool Realtime = false;  // リアルタイム計算：先に BuildHeightLattice で格子を作る
+        UINT LatticeGroups = 0; // 格子のスレッドグループ数（64 点 / グループ）
     };
+
+    // このフレームのリアルタイム計算に必要な格子のバッファを用意する（足りなければ作り直す）
+    bool EnsureLatticeScratch()
+    {
+        if (g_LatticeCursor <= g_LatticeCapacity && g_LatticeScratch)
+        {
+            return true;
+        }
+        const UINT64 capacity = (std::max)(g_LatticeCursor + g_LatticeCursor / 4, UINT64(1) << 20);
+        const auto heap = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_DEFAULT);
+        const auto description =
+            CD3DX12_RESOURCE_DESC::Buffer(capacity * sizeof(float), D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        ComPtr<ID3D12Resource> buffer;
+        if (FAILED(GraphicsDevice::GetDevice()->CreateCommittedResource(
+                &heap, D3D12_HEAP_FLAG_NONE, &description,
+                D3D12FixBufferState(&heap, &description, D3D12_RESOURCE_STATE_UNORDERED_ACCESS), nullptr,
+                IID_PPV_ARGS(&buffer))))
+        {
+            return false;
+        }
+        buffer->SetName(L"Procedural Realtime Height Lattice");
+        if (g_LatticeScratch)
+        {
+            g_RetiredLattice.push_back({g_FlushCount, std::move(g_LatticeScratch)});
+        }
+        g_LatticeScratch = std::move(buffer);
+        g_LatticeCapacity = capacity;
+        return true;
+    }
 
     struct PendingTransition
     {
@@ -494,6 +913,7 @@ namespace
             g_PendingTransitions.clear();
             g_PendingBoundsTransitions.clear();
             g_PendingBoundsUav.clear();
+            g_LatticeCursor = 0;
             return;
         }
         RenderProfiler::ScopedEvent profile("Procedural Vertex Dispatches", commandList);
@@ -511,9 +931,12 @@ namespace
         ID3D12DescriptorHeap* heaps[]{heap};
         commandList->SetDescriptorHeaps(1, heaps);
         commandList->SetComputeRootSignature(g_Root.Get());
-        commandList->SetPipelineState(g_Pipeline.Get());
         const UINT increment =
             GraphicsDevice::GetDevice()->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        // リアルタイム計算の格子。用意できなければ、そのディスパッチは記録しない（前の頂点のまま）
+        const bool latticeReady = g_LatticeCursor == 0 || EnsureLatticeScratch();
+        const CD3DX12_GPU_DESCRIPTOR_HANDLE materialTable(heap->GetGPUDescriptorHandleForHeapStart(),
+                                                          FrameConstants::g_kTEXTURE_SRV_START_INDEX, increment);
         const auto bind = [&](const PendingDispatch& item, D3D12_GPU_VIRTUAL_ADDRESS output) {
             commandList->SetComputeRootShaderResourceView(0, item.Base);
             commandList->SetComputeRootUnorderedAccessView(1, item.Current);
@@ -521,10 +944,51 @@ namespace
             commandList->SetComputeRootConstantBufferView(3, item.Constants);
             commandList->SetComputeRootDescriptorTable(
                 4, CD3DX12_GPU_DESCRIPTOR_HANDLE(heap->GetGPUDescriptorHandleForHeapStart(), item.Descriptor, increment));
+            // 表が無いときは CS が読まない（Geometry.z のビット 5 が 0）。ルート引数は未設定にしないよう基本頂点を結ぶ
+            commandList->SetComputeRootShaderResourceView(
+                5, g_MeshletPartition ? g_MeshletPartition->GetGPUVirtualAddress() : item.Base);
+            // 6・7 はリアルタイム計算だけが読む。それ以外でも未設定にしないよう、格子が無ければ出力の頂点を結ぶ
+            commandList->SetComputeRootDescriptorTable(6, materialTable);
+            commandList->SetComputeRootUnorderedAccessView(
+                7, g_LatticeScratch ? g_LatticeScratch->GetGPUVirtualAddress() : item.Current);
         };
-        bool anyBounds = false;
+        const auto skipped = [&](const PendingDispatch& item) { return item.Realtime && !latticeReady; };
+        // 1 段目：リアルタイム計算の格子（式の評価）。各ディスパッチは格子の別の範囲に書くので、間のバリアは要らない
+        bool anyLattice = false;
         for (const auto& item : g_PendingDispatches)
         {
+            if (!item.Realtime || !item.LatticeGroups || skipped(item))
+            {
+                continue;
+            }
+            if (!anyLattice)
+            {
+                commandList->SetPipelineState(g_LatticePipeline.Get());
+                anyLattice = true;
+            }
+            bind(item, item.Previous);
+            commandList->Dispatch((min)(item.LatticeGroups, 65535u), (item.LatticeGroups + 65534u) / 65535u, 1);
+        }
+        if (anyLattice)
+        {
+            const auto latticeBarrier = CD3DX12_RESOURCE_BARRIER::UAV(g_LatticeScratch.Get());
+            commandList->ResourceBarrier(1, &latticeBarrier);
+        }
+        // 2 段目：頂点の変形
+        bool anyBounds = false;
+        ID3D12PipelineState* current = nullptr;
+        for (const auto& item : g_PendingDispatches)
+        {
+            if (skipped(item))
+            {
+                continue;
+            }
+            ID3D12PipelineState* pipeline = item.Realtime ? g_RealtimePipeline.Get() : g_Pipeline.Get();
+            if (pipeline != current)
+            {
+                commandList->SetPipelineState(pipeline);
+                current = pipeline;
+            }
             bind(item, item.Previous);
             commandList->Dispatch((min)(item.Groups, 65535u), (item.Groups + 65534u) / 65535u, 1);
             anyBounds |= item.Bounds != 0;
@@ -545,7 +1009,7 @@ namespace
             const UINT page = MeshDispatch::GroupsPerPage;
             for (const auto& item : g_PendingDispatches)
             {
-                if (item.Bounds)
+                if (item.Bounds && !skipped(item))
                 {
                     // 境界の出力は u1（ルート 2）
                     bind(item, item.Bounds);
@@ -573,6 +1037,9 @@ namespace
         g_PendingTransitions.clear();
         g_PendingBoundsTransitions.clear();
         g_PendingBoundsUav.clear();
+        g_LatticeCursor = 0;
+        ++g_FlushCount;
+        std::erase_if(g_RetiredLattice, [](const auto& entry) { return entry.first + kFrameCount + 1 < g_FlushCount; });
     }
 
     // triangleList：非インデックスの三角形リスト（プリミティブ）。三角形ごとに細分化し、法線も高さから作り直す。
@@ -598,13 +1065,23 @@ namespace
             return false;
         }
         const auto* displacement = displacementRuntime ? &displacementRuntime->Editing : nullptr;
-        const int texture = displacementRuntime ? displacementRuntime->DisplacementTextureDescriptor : -1;
+        // リアルタイム計算：高さマップの代わりにグラフの式を格子点ごとに評価する（三角形リストの細分化のみ）
+        const int realtimeProgram = displacementRuntime && displacementRuntime->HasRealtimeDisplacement()
+            ? displacementRuntime->DisplacementProgramSrv - static_cast<int>(FrameConstants::g_kTEXTURE_SRV_START_INDEX)
+            : -1;
+        const bool realtime = triangleList && RealtimePipelinesReady() && realtimeProgram >= 0 && realtimeProgram < 512;
+        const int texture = displacementRuntime && !realtime ? displacementRuntime->DisplacementTextureDescriptor : -1;
         UINT residentMip = 0;
         UINT64 textureContentRevision = 0;
         auto heightMap = texture >= 0
             ? TextureManager::GetTextureResource(texture, &residentMip, &textureContentRevision) : nullptr;
         const auto errorMap = TextureManager::GetTextureResource(TextureManager::GetErrorTextureIndex());
-        const bool useDisplacement = heightMap && heightMap.Get() != errorMap.Get();
+        const bool useDisplacement = realtime || (heightMap && heightMap.Get() != errorMap.Get());
+        if (realtime)
+        {
+            // 頂点のキャッシュは、公開済みのプログラム（+ 評価時刻）が変わったときだけ作り直す
+            textureContentRevision = displacementRuntime->DisplacementProgramPublishedHash;
+        }
         if (!motion.Enabled && !useDisplacement)
         {
             return false;
@@ -620,9 +1097,16 @@ namespace
         const float span = farTile ? static_cast<float>(PlaneChunkComponent::FarSpan) : 1.0f;
         if (canSubdivide)
         {
-            const auto description = heightMap->GetDesc();
-            const float texels = averageUvEdge * static_cast<float>((std::max)(description.Width, UINT64(description.Height)));
-            const UINT texelGrid = texels > 1.0f ? static_cast<UINT>(std::ceil(texels)) : 1u;
+            // 高さマップは、テクセル密度より細かく分割しても形が変わらない。リアルタイム計算は解像度が無いので、
+            // 頂点数の上限だけで決める
+            UINT texelGrid = maxSubdivision;
+            if (!realtime)
+            {
+                const auto description = heightMap->GetDesc();
+                const float texels =
+                    averageUvEdge * static_cast<float>((std::max)(description.Width, UINT64(description.Height)));
+                texelGrid = texels > 1.0f ? static_cast<UINT>(std::ceil(texels)) : 1u;
+            }
             const UINT budgetGrid = static_cast<UINT>(std::floor(std::sqrt(double(vertexBudget) / (std::max)(baseVertices, 1u))));
             grid = std::clamp((std::min)(texelGrid, budgetGrid), 1u, maxSubdivision);
             if (planeFaceDivisions != 0)
@@ -742,7 +1226,8 @@ namespace
         constants.Previous = reset ? constants.Current : history.Motion;
         constants.Geometry = {vertexCount, view.StrideInBytes,
                               (useDisplacement ? 1u : 0u) | (useDisplacement && triangleList ? 2u : 0u) |
-                                  (staticDisplacement ? 4u : 0u) | (skipPrevious ? 8u : 0u) | (world ? 16u : 0u), grid};
+                                  (staticDisplacement ? 4u : 0u) | (skipPrevious ? 8u : 0u) | (world ? 16u : 0u) |
+                                  (g_MeshletPartition ? 32u : 0u), grid};
         if (useDisplacement)
         {
             const double now = motion.Time;
@@ -756,6 +1241,22 @@ namespace
             constants.DisplacementPrevious.y = static_cast<float>(edgeGrid);
             constants.DisplacementPrevious.z = span;
         }
+        UINT latticeGroups = 0;
+        if (realtime)
+        {
+            // 元の三角形ごとに (grid + 3)² 点の格子（外周 1 点を含む）。このフレームの格子の後ろに割り当てる
+            const UINT64 side = UINT64(grid) + 3u;
+            const UINT64 points = UINT64(baseVertices / 3u) * side * side;
+            if (g_LatticeCursor + points > UINT_MAX || points / 64u + 1u > UINT_MAX)
+            {
+                return false;
+            }
+            constants.Realtime = {static_cast<UINT>(realtimeProgram), static_cast<UINT>(g_LatticeCursor),
+                                  static_cast<UINT>(side), 0u};
+            constants.RealtimeTime.x = displacementRuntime->DisplacementProgramTime;
+            g_LatticeCursor += points;
+            latticeGroups = static_cast<UINT>((points + 63u) / 64u);
+        }
         const D3D12_GPU_VIRTUAL_ADDRESS constantAddress = WriteConstants(&constants, sizeof(constants));
         if (!constantAddress)
         {
@@ -767,7 +1268,7 @@ namespace
         const bool uploadBase = heapProperties.Type == D3D12_HEAP_TYPE_UPLOAD;
         // 記録は FlushPendingDispatches がまとめて行う（PrepareFrame の最後。遷移は重複なしで 1 回）
         (void)commandList;
-        if (useDisplacement)
+        if (heightMap)
         {
             AddPendingTransition(g_PendingTransitions, heightMap.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
                                  D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE |
@@ -790,9 +1291,11 @@ namespace
         pending.Current = geometry.Current->GetGPUVirtualAddress() + geometry.VertexOffset;
         pending.Previous = geometry.Previous ? geometry.Previous->GetGPUVirtualAddress() : pending.Current;
         pending.Constants = constantAddress;
-        pending.Descriptor = useDisplacement ? static_cast<UINT>(texture)
-                                             : static_cast<UINT>(TextureManager::GetDefaultTextureIndex());
+        pending.Descriptor = texture >= 0 ? static_cast<UINT>(texture)
+                                          : static_cast<UINT>(TextureManager::GetDefaultTextureIndex());
         pending.Groups = (constants.Geometry.x + 63u) / 64u;
+        pending.Realtime = realtime;
+        pending.LatticeGroups = latticeGroups;
         geometry.MeshletBoundsValid = buildBounds;
         if (buildBounds)
         {
@@ -923,6 +1426,25 @@ bool VertexDeformation::GetChunkPlaneUvOffset(EntityID entity, XMFLOAT2& offset)
         return false;
     }
     return ChunkPlaneUvOffset(entity, ownerMesh, span, offset);
+}
+
+bool VertexDeformation::UsesRealtimeDisplacement(EntityID entity)
+{
+    if (!Registry::IsAlive(entity) || !RealtimePipelinesReady())
+    {
+        return false;
+    }
+    // チャンク Plane のタイルは、元の Plane のマテリアルで決まる
+    if (ComponentManager::HasComponent<TerrainChunkComponent>(entity))
+    {
+        entity = ComponentManager::GetComponentUnchecked<TerrainChunkComponent>(entity).MeshSource;
+        if (entity == g_kINVALID_ENTITY || !Registry::IsAlive(entity))
+        {
+            return false;
+        }
+    }
+    const auto* runtime = DisplacementMaterial(entity, 0);
+    return runtime && runtime->HasRealtimeDisplacement();
 }
 
 bool VertexDeformation::IsRequested(EntityID entity)
@@ -1072,7 +1594,17 @@ void VertexDeformation::PrepareFrame(ID3D12GraphicsCommandList* commandList, UIN
             const bool cacheBounds = chunkedPlane && MeshShaderPipeline::IsAvailable();
             const bool stitchPlane = chunks && !motion.Enabled && (chunks->AutoLod || coarseRing);
             const UINT faceDivisions = stitchPlane ? std::clamp(mesh.PrimitiveFaceDivisions, 1, 16) : 0;
-            const float averageUvEdge = AverageUvEdge(mesh.NaniteMesh.get());
+            float averageUvEdge = AverageUvEdge(mesh.NaniteMesh.get());
+            if (mesh.PrimitiveType == static_cast<int>(ObjectType::PLANE))
+            {
+                const bool naniteMeshSubdivided =
+                    mesh.NaniteMesh != nullptr && mesh.NaniteMesh->VertexCount != mesh.VertexCount;
+                if (chunkedPlane || naniteMeshSubdivided || averageUvEdge <= 0.0f)
+                {
+                    const int baseDivisions = std::clamp(mesh.PrimitiveFaceDivisions, 1, 16);
+                    averageUvEdge = (2.0f + std::sqrt(2.0f)) / (3.0f * static_cast<float>(baseDivisions));
+                }
+            }
             // チャンク Plane はタイル（と Plane 自身）ごとにワールド位置から UV オフセットを求め、
             // 高さマップをワールド連続でサンプルする。
             const bool worldContinuous = chunkedPlane && displacement != nullptr && !motion.Enabled;
@@ -1114,12 +1646,17 @@ void VertexDeformation::PrepareFrame(ID3D12GraphicsCommandList* commandList, UIN
                 planeNormal = {2.0f * mesh.LocalBoundsExtents.x, 2.0f * mesh.LocalBoundsExtents.z,
                                std::clamp(chunks->PixelNormalStrength, 0.0f, 1.0f)};
             }
+            // Nanite で描く近いチャンク Plane の頂点変形は影 / DXR BLAS 用に限定し、VRAM と BLAS 再構築負荷を抑える。
+            // 遠景タイル（FarLod）と非 Nanite 経路は従来どおり tileBudget を使う。
+            const UINT ownerVertexBudget = native ? (chunkedPlane ? kNativeChunkVertexBudget : kNativeVertexBudget) : tileBudget;
+            const UINT ownerMaxSubdivision =
+                (native && chunkedPlane) ? kMaxNativeChunkSubdivision : maxSubdivision;
             const bool subdivided =
                 DispatchGeometry(commandList, key, mesh.VertexBuffer.Get(), mesh.VertexBufferView, motion, displacement,
-                                 true, averageUvEdge, (native && !chunkedPlane) ? kNativeVertexBudget : tileBudget, 0,
+                                 true, averageUvEdge, ownerVertexBudget, 0,
                                  faceDivisions, cacheBounds, chunkedPlane, coarseRing,
                                  ownerWorld ? &ownerOffset : nullptr, entity, static_cast<UINT>(tileCount),
-                                 maxSubdivision, planeNormal);
+                                 ownerMaxSubdivision, planeNormal);
             hasDisplacedPlane |= displacement != nullptr && subdivided && !native;
             if (worldContinuous)
             {
@@ -1129,8 +1666,8 @@ void VertexDeformation::PrepareFrame(ID3D12GraphicsCommandList* commandList, UIN
                     {
                         const unsigned lod =
                             ComponentManager::GetComponentUnchecked<TerrainChunkComponent>(tile).PlaneLod;
-                        const float span = lod == PlaneChunkComponent::FarLod
-                            ? static_cast<float>(PlaneChunkComponent::FarSpan) : 1.0f;
+                        const bool isFarTile = lod == PlaneChunkComponent::FarLod;
+                        const float span = isFarTile ? static_cast<float>(PlaneChunkComponent::FarSpan) : 1.0f;
                         XMFLOAT2 tileOffset{};
                         if (!ChunkPlaneUvOffset(tile, mesh, span, tileOffset))
                         {
@@ -1138,11 +1675,16 @@ void VertexDeformation::PrepareFrame(ID3D12GraphicsCommandList* commandList, UIN
                         }
                         const GeometryKey tileKey(tile, kPrimitiveMesh, -1);
                         live.insert(tileKey);
+                        const bool useNativeNearBudget = native && !isFarTile;
+                        const UINT perTileBudget = useNativeNearBudget ? kNativeChunkVertexBudget : tileBudget;
+                        const UINT perTileMaxSubdivision =
+                            useNativeNearBudget ? kMaxNativeChunkSubdivision : maxSubdivision;
+                        const unsigned effectiveLod = stitchPlane ? lod : (isFarTile ? lod : 0u);
                         DispatchGeometry(commandList, tileKey, mesh.VertexBuffer.Get(), mesh.VertexBufferView, motion,
-                                         displacement, true, averageUvEdge, tileBudget,
-                                         stitchPlane ? lod : (lod == PlaneChunkComponent::FarLod ? lod : 0u),
+                                         displacement, true, averageUvEdge, perTileBudget,
+                                         effectiveLod,
                                          faceDivisions, cacheBounds, chunkedPlane, coarseRing, &tileOffset,
-                                         entity, static_cast<UINT>(tileCount), maxSubdivision, planeNormal);
+                                         entity, static_cast<UINT>(tileCount), perTileMaxSubdivision, planeNormal);
                     }
                 }
             }
@@ -1288,6 +1830,7 @@ bool VertexDeformation::TryGetLocalBounds(EntityID entity, XMFLOAT3& center, XMF
     {
         return false;
     }
+    bool isPlanePrimitive = false;
     if (ComponentManager::HasComponent<StaticModelComponent>(entity))
     {
         const auto* model =
@@ -1308,16 +1851,33 @@ bool VertexDeformation::TryGetLocalBounds(EntityID entity, XMFLOAT3& center, XMF
         }
         center = mesh.LocalBoundsCenter;
         extents = mesh.LocalBoundsExtents;
+        const auto& sourceMesh = ComponentManager::GetComponentUnchecked<MeshComponent>(entity);
+        isPlanePrimitive = sourceMesh.PrimitiveType == static_cast<int>(ObjectType::PLANE);
     }
     else
     {
         return false;
     }
-    float displacementPadding = 0;
+
+    float maxAbsDisplacement = 0.0f;
+    float minSignedHeight = 0.0f;
+    float maxSignedHeight = 0.0f;
+    const auto accumulateDisplacementScale = [&](float scale) {
+        if (!std::isfinite(scale) || scale == 0.0f)
+        {
+            return;
+        }
+        maxAbsDisplacement = (std::max)(maxAbsDisplacement, std::abs(scale));
+        const float hexLow = scale * kHexDisplacementMinFactor;
+        const float hexHigh = scale * kHexDisplacementMaxFactor;
+        minSignedHeight = (std::min)(minSignedHeight, (std::min)(hexLow, hexHigh));
+        maxSignedHeight = (std::max)(maxSignedHeight, (std::max)(hexLow, hexHigh));
+    };
+
     const auto* displacement = DisplacementMaterial(entity, 0);
     if (displacement)
     {
-        displacementPadding = std::abs(displacement->Editing.DisplacementScale);
+        accumulateDisplacementScale(displacement->Editing.DisplacementScale);
     }
     if (ComponentManager::HasComponent<MaterialComponent>(entity))
     {
@@ -1326,13 +1886,29 @@ bool VertexDeformation::TryGetLocalBounds(EntityID entity, XMFLOAT3& center, XMF
         {
             if (const auto* section = DisplacementMaterial(entity, i))
             {
-                displacementPadding = (std::max)(displacementPadding, std::abs(section->Editing.DisplacementScale));
+                accumulateDisplacementScale(section->Editing.DisplacementScale);
             }
         }
     }
-    extents.x += displacementPadding;
-    extents.y += displacementPadding;
-    extents.z += displacementPadding;
+
+    if (maxAbsDisplacement > 0.0f)
+    {
+        if (isPlanePrimitive)
+        {
+            // Plane の法線は +Y のみ。六角ストキャスティック変位の非対称な高さ範囲を Y 軸だけに反映する。
+            const float minY = (center.y - extents.y) + minSignedHeight;
+            const float maxY = (center.y + extents.y) + maxSignedHeight;
+            center.y = 0.5f * (minY + maxY);
+            extents.y = 0.5f * (maxY - minY);
+        }
+        else
+        {
+            const float displacementPadding = maxAbsDisplacement * kGeneralDisplacementScaleFactor;
+            extents.x += displacementPadding;
+            extents.y += displacementPadding;
+            extents.z += displacementPadding;
+        }
+    }
     if (!ComponentManager::HasComponent<ProceduralMotionComponent>(entity))
     {
         return true;
@@ -1421,6 +1997,13 @@ void VertexDeformation::Shutdown()
     g_History.clear();
     g_Pipeline.Reset();
     g_MeshletBoundsPipeline.Reset();
+    g_MeshletPartition.Reset();
+    g_RealtimePipeline.Reset();
+    g_LatticePipeline.Reset();
+    g_LatticeScratch.Reset();
+    g_LatticeCapacity = 0;
+    g_LatticeCursor = 0;
+    g_RetiredLattice.clear();
     g_Root.Reset();
     g_Dispatches = 0;
     g_Revision = 0;

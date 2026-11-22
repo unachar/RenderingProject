@@ -915,6 +915,95 @@ namespace MaterialGraphBake
         return SaveSolidMesh(request, mesh, error, destination);
     }
 
+    namespace
+    {
+        // 分割ベイクのタイルの一辺。1 タイルの GPU 出力（RGBA32F）と読み戻しは各 64MB に収まる
+        constexpr int kTiledBakeTile = 2048;
+
+        // 4096 を超える高さマップ（8192 / 16384）を GPU でタイルごとに焼き、16 ビットで保存する。
+        // 全体を float4 で持つと 16384 で 4GB になるので、結果は 1 画素 2 バイトの配列（16384 で 512MB）に直接詰める
+        NodeResult RunHeightTiled(const NodeRequest& request, std::chrono::steady_clock::time_point start)
+        {
+            NodeResult result;
+            result.Node = request.Node;
+            const int resolution = request.Resolution;
+            std::vector<uint16_t> pixels;
+            try
+            {
+                pixels.resize(static_cast<size_t>(resolution) * resolution);
+            }
+            catch (const std::bad_alloc&)
+            {
+                result.Error = "高さマップのメモリを確保できません（解像度を下げてください）";
+                return result;
+            }
+            const int tiles = (resolution + kTiledBakeTile - 1) / kTiledBakeTile;
+            for (int tileY = 0; tileY < tiles; ++tileY)
+            {
+                for (int tileX = 0; tileX < tiles; ++tileX)
+                {
+                    if (MaterialGraphGpu::IsCancelled())
+                    {
+                        result.Error = "アプリの終了により変換を中止しました";
+                        return result;
+                    }
+                    const int originX = tileX * kTiledBakeTile;
+                    const int originY = tileY * kTiledBakeTile;
+                    const int width = std::min(kTiledBakeTile, resolution - originX);
+                    const int height = std::min(kTiledBakeTile, resolution - originY);
+                    // 正方形のタイルで焼き、はみ出した分は捨てる（解像度は 2 のべき乗なので通常ははみ出さない）
+                    MaterialGraphGpu::BakeDesc desc = request.GpuTileTemplate;
+                    desc.Resolution = kTiledBakeTile;
+                    desc.FullResolution = resolution;
+                    desc.TileX = originX;
+                    desc.TileY = originY;
+                    std::array<MaterialGraphGpu::Texels, 6> slices;
+                    const auto job = MaterialGraphGpu::Submit(std::move(desc));
+                    if (!job || !MaterialGraphGpu::Wait(job, 60.0, slices) ||
+                        slices[0].size() != static_cast<size_t>(kTiledBakeTile) * kTiledBakeTile)
+                    {
+                        result.Error = "GPU での分割ベイクに失敗しました（8192 以上は GPU が必要です）";
+                        return result;
+                    }
+                    for (int y = 0; y < height; ++y)
+                    {
+                        const auto* source = &slices[0][static_cast<size_t>(y) * kTiledBakeTile];
+                        uint16_t* destination = &pixels[static_cast<size_t>(originY + y) * resolution + originX];
+                        for (int x = 0; x < width; ++x)
+                        {
+                            const float value = std::isfinite(source[x][0]) ? std::clamp(source[x][0], 0.0f, 1.0f) : 0.0f;
+                            destination[x] = static_cast<uint16_t>(value * 65535.0f + 0.5f);
+                        }
+                    }
+                }
+            }
+            std::error_code filesystemError;
+            std::filesystem::create_directories(request.File.parent_path(), filesystemError);
+            const auto temporary = std::filesystem::path(request.File).replace_extension(".baking.png");
+            if (!ProceduralIO::SaveHeight16File(temporary, resolution, resolution, pixels, result.Error))
+            {
+                std::filesystem::remove(temporary, filesystemError);
+                return result;
+            }
+            std::filesystem::rename(temporary, request.File, filesystemError);
+            if (filesystemError)
+            {
+                std::filesystem::remove(request.File, filesystemError);
+                std::filesystem::rename(temporary, request.File, filesystemError);
+            }
+            if (filesystemError)
+            {
+                result.Error = filesystemError.message();
+                std::filesystem::remove(temporary, filesystemError);
+                return result;
+            }
+            result.File = request.File;
+            result.Success = true;
+            result.Seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+            return result;
+        }
+    } // namespace
+
     NodeResult RunNode(const NodeRequest& request, ProcStudio::Mesh* solidMesh)
     {
         const auto start = std::chrono::steady_clock::now();
@@ -934,6 +1023,11 @@ namespace MaterialGraphBake
             }
         } scope{SUCCEEDED(apartment)};
 #endif
+        // 8192 / 16384 の高さマップ：GPU で分割して焼く（保存の WIC が COM を使うので、初期化の後で分岐する）
+        if (request.GpuTiled && request.HeightEncoding && !request.SolidTerrain)
+        {
+            return RunHeightTiled(request, start);
+        }
         const auto* node = request.Graph.FindNode(request.Node);
         if (!node || (node->Kind != Kind::ConvertToTexture && node->Kind != Kind::ConvertToSolid))
         {

@@ -1,4 +1,7 @@
 #define NATIVE_GEOMETRY_DEBUG
+// VirtualGeometryTraversalCS がアルファテスト・マスク・両面を既に除外済みのため、
+// ピクセルシェーダーの discard/clip を外して保守的 Early-Z（SV_DepthLessEqual + GREATER）を有効化する。
+#define SHADER_NATIVE_OPAQUE_NO_DISCARD
 #define main ShadeNativeGeometry
 #include "GPUDrivenOpaquePS.hlsl"
 #undef main

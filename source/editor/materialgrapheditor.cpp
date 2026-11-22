@@ -890,11 +890,14 @@ namespace
         }
         ImGui::SeparatorText("テクスチャベイク（エンジン反映）");
         {
-            // 4096 はディスプレイスメント（地形）向け。16 ビットで 32MB + ミップ、ベイクにも時間がかかる
-            static const int resolutions[] = {128, 256, 512, 1024, 2048, 4096};
-            static const char* resolutionNames[] = {"128", "256", "512", "1024", "2048", "4096"};
+            // 4096 はディスプレイスメント（地形）向け。16 ビットで 32MB + ミップ、ベイクにも時間がかかる。
+            // 8192 / 16384 はディスプレイスメントだけ（GPU でタイルに分けて焼く。16384 は 16 ビットで 512MB + ミップ）。
+            // 色などのスロットは 4096 で焼く
+            static const int resolutions[] = {128, 256, 512, 1024, 2048, 4096, 8192, 16384};
+            static const char* resolutionNames[] = {"128", "256", "512", "1024", "2048", "4096", "8192", "16384"};
+            constexpr int resolutionCount = static_cast<int>(std::size(resolutions));
             int current = 2;
-            for (int i = 0; i < 6; ++i)
+            for (int i = 0; i < resolutionCount; ++i)
             {
                 if (resolutions[i] == settings.BakeResolution)
                 {
@@ -906,7 +909,7 @@ namespace
             bool changed = false;
             if (ImGui::BeginCombo("解像度", resolutionNames[current]))
             {
-                for (int i = 0; i < 6; ++i)
+                for (int i = 0; i < resolutionCount; ++i)
                 {
                     if (ImGui::Selectable(resolutionNames[i], i == current))
                     {
@@ -917,8 +920,24 @@ namespace
                 ImGui::EndCombo();
             }
             ImGui::SetItemTooltip("ピクセルごとの式（UV 演算 / Noise / Blend / Normal From Height など）を焼くテクスチャの解像度\n"
-                                  "ディスプレイスメント（地形）の細かさはこの解像度で決まります（4096 推奨）");
+                                  "ディスプレイスメント（地形）の細かさはこの解像度で決まります（4096 推奨）\n"
+                                  "8192 / 16384 はディスプレイスメントだけに使います（GPU で分割して焼く。他のスロットは 4096）");
             TrackSettingsEdit(document, before, changed);
+        }
+        {
+            const MaterialGraphSettings before = settings;
+            const bool changed = ImGui::Checkbox("ディスプレイスメントをリアルタイム計算", &settings.RealtimeDisplacement);
+            ImGui::SetItemTooltip("Displacement Mapping に繋いだ式を高さマップに焼かず、頂点の細分化で GPU が直接評価します\n"
+                                  "高さがテクスチャの解像度に依存しません（細かさは頂点数の上限で決まります）\n"
+                                  "・式は形が変わったときだけ評価します（静止した地形は毎フレームは計算しない）\n"
+                                  "・ピクセルの細部（超解像 / キャビティ / セルフシャドウ）は使わず、頂点法線で陰影を付けます\n"
+                                  "・Time はベイク時刻の値で評価します");
+            TrackSettingsEdit(document, before, changed);
+            const auto* runtime = settings.RealtimeDisplacement ? MaterialManager::FindRuntime(material) : nullptr;
+            if (runtime && !runtime->DisplacementProgramStatus.empty())
+            {
+                ImGui::TextColored(ImVec4(1.0f, 0.7f, 0.3f, 1.0f), "%s", runtime->DisplacementProgramStatus.c_str());
+            }
         }
         {
             const MaterialGraphSettings before = settings;
@@ -5527,16 +5546,15 @@ namespace
     }
 
     // ---- GPU 評価（ベイク / ノードの作成）。命令列を作れないグラフ（対応外のノード）は nullptr = CPU で評価
-    std::shared_ptr<MaterialGraphGpu::Job> SubmitNodeBake(MaterialGraphBake::NodeRequest& request)
+    bool BuildNodeBakeDesc(MaterialGraphBake::NodeRequest& request, MaterialGraphGpu::BakeDesc& desc)
     {
         if (!MaterialGraphGpu::IsAvailable())
         {
-            return nullptr;
+            return false;
         }
         MaterialGraphVm::Options options;
         options.TargetNode = request.Node; // 自分自身のテクスチャは外してあるので、入力（Value）がそのまま出る
         const auto program = MaterialGraphVm::Compile(request.Graph, &MaterialManager::ResolveGraphTexture, options);
-        MaterialGraphGpu::BakeDesc desc;
         int dimensions = program.TargetDims;
         if (request.Graph.UsesCustomHlsl(request.Node))
         {
@@ -5545,12 +5563,12 @@ namespace
             dimensions = custom.TargetDimensions;
             if (!desc.Custom)
             {
-                return nullptr;
+                return false;
             }
         }
         else if (!program.Success)
         {
-            return nullptr;
+            return false;
         }
         desc.Program = program.Texels;
         desc.JobMode = MaterialGraphGpu::Mode::BakeNode;
@@ -5558,6 +5576,16 @@ namespace
         desc.Time = request.Time;
         desc.Flags = request.Sampler == MaterialSamplerType::Normal ? 1u : 0u;
         desc.SlotMask = static_cast<uint32_t>(dimensions) << 4u;
+        return true;
+    }
+
+    std::shared_ptr<MaterialGraphGpu::Job> SubmitNodeBake(MaterialGraphBake::NodeRequest& request)
+    {
+        MaterialGraphGpu::BakeDesc desc;
+        if (!BuildNodeBakeDesc(request, desc))
+        {
+            return nullptr;
+        }
         return MaterialGraphGpu::Submit(std::move(desc));
     }
 
@@ -5750,7 +5778,7 @@ namespace
     uint64_t DisplacementBakeSignature(const GraphDocument& document, uint64_t contentSignature)
     {
         return MixHash(contentSignature, 0xD15B1ACE0000ull + static_cast<uint64_t>(
-                                                           std::clamp(document.Graph.Settings.BakeResolution, 64, 4096)));
+                                                           std::clamp(document.Graph.Settings.BakeResolution, 64, 16384)));
     }
 
     // 焼き上がった高さマップをテクスチャアセットとして登録する。登録できたら true（マテリアルへ反映し直す）
@@ -5901,7 +5929,7 @@ namespace
             return;
         }
         const bool hasCave = solidTerrain && TerrainOutputLink(document.Graph, MaterialOutputPin::CaveVoid);
-        request.Resolution = std::clamp(settings.BakeResolution, 64, 4096);
+        request.Resolution = std::clamp(settings.BakeResolution, 64, solidTerrain ? 4096 : 16384);
         request.Time = settings.BakeTime;
         request.Sampler = MaterialSamplerType::Linear;
         request.HeightEncoding = true; // 16 ビット（8 ビットだと起伏が段々になる）
@@ -5952,7 +5980,23 @@ namespace
             document.DisplacementJobSignature = signature;
         }
         status = solidTerrain ? "ソリッド地形を作成中..." : "ディスプレイスメントをベイク中...";
-        request.Gpu = SubmitNodeBake(request);
+        if (!solidTerrain && request.Resolution > 4096)
+        {
+            // 8192 / 16384：GPU でタイルに分けて焼く（ワーカースレッドがタイルを順に Submit / Wait する）
+            if (!BuildNodeBakeDesc(request, request.GpuTileTemplate))
+            {
+                status = "ディスプレイスメントのベイク失敗: 8192 以上は GPU での評価が必要です" +
+                         (request.GpuError.empty() ? std::string() : "（" + request.GpuError + "）");
+                document.FailedDisplacementSignature = signature;
+                return;
+            }
+            request.GpuTiled = true;
+            status = "ディスプレイスメントをベイク中（" + std::to_string(request.Resolution) + "px、GPU 分割）...";
+        }
+        else
+        {
+            request.Gpu = SubmitNodeBake(request);
+        }
         auto& job = solidTerrain ? document.SolidTerrainJob : document.DisplacementJob;
         job = std::async(std::launch::async, [request = std::move(request)] {
             BackgroundTasks::Scope task(request.SolidTerrain ? "ソリッド地形の書き出し" : "ディスプレイスメントのベイク");

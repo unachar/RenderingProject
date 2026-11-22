@@ -90,6 +90,10 @@ namespace MaterialGraphBake
         std::unordered_map<AssetHandle, std::filesystem::path> TexturePaths;
         std::string GpuError;
         std::shared_ptr<MaterialGraphGpu::Job> Gpu; // GPU で評価する場合（失敗したら CPU）
+        // 4096 を超える高さマップ（8192 / 16384）：GPU でタイルごとに焼く。Gpu の代わりにこの雛形を使い、
+        // ワーカースレッドがタイルを 1 枚ずつ Submit / Wait して 16 ビットの画像へ詰める（CPU 評価には戻さない）
+        bool GpuTiled = false;
+        MaterialGraphGpu::BakeDesc GpuTileTemplate;
     };
     struct NodeResult
     {

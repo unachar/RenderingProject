@@ -3,27 +3,39 @@
 // AABB 全体を 1 ピクセル拡張して覆う。投影が不確かな場合は可視として扱う。
 bool ProjectBounds(GPUInstanceData instance, out float2 minimum, out float2 maximum, out float nearest)
 {
-    minimum = 1;
-    maximum = 0;
-    nearest = 0;
+    minimum = 1.0f;
+    maximum = 0.0f;
+    nearest = 0.0f;
+    const float4 clipCenter = mul(float4(instance.BoundsCenter.xyz, 1.0f), PreviousViewProjection);
+    const float4 clipAxisX = PreviousViewProjection[0] * instance.BoundsExtents.x;
+    const float4 clipAxisY = PreviousViewProjection[1] * instance.BoundsExtents.y;
+    const float4 clipAxisZ = PreviousViewProjection[2] * instance.BoundsExtents.z;
+    const float4 baseNeg = clipCenter - clipAxisX;
+    const float4 basePos = clipCenter + clipAxisX;
+    const float4 yNeg0 = baseNeg - clipAxisY;
+    const float4 yPos0 = baseNeg + clipAxisY;
+    const float4 yNeg1 = basePos - clipAxisY;
+    const float4 yPos1 = basePos + clipAxisY;
+    const float4 corners[8] = {
+        yNeg0 - clipAxisZ, yNeg1 - clipAxisZ, yPos0 - clipAxisZ, yPos1 - clipAxisZ,
+        yNeg0 + clipAxisZ, yNeg1 + clipAxisZ, yPos0 + clipAxisZ, yPos1 + clipAxisZ
+    };
     [unroll] for (uint corner = 0; corner < 8; ++corner)
     {
-        float3 signs = float3((corner & 1) ? 1 : -1, (corner & 2) ? 1 : -1, (corner & 4) ? 1 : -1);
-        float3 world = instance.BoundsCenter.xyz + signs * instance.BoundsExtents.xyz;
-        float4 clip = mul(float4(world, 1), PreviousViewProjection);
-        if (!all(isfinite(clip)) || clip.w <= 0.00001f || clip.z <= 0 || clip.z >= clip.w)
+        const float4 clip = corners[corner];
+        if (!all(isfinite(clip)) || clip.w <= 0.00001f || clip.z <= 0.0f || clip.z >= clip.w)
         {
             return false;
         }
-        float3 ndc = clip.xyz / clip.w;
-        float2 uv = ndc.xy * float2(0.5f, -0.5f) + 0.5f;
+        const float3 ndc = clip.xyz / clip.w;
+        const float2 uv = ndc.xy * float2(0.5f, -0.5f) + 0.5f;
         minimum = min(minimum, uv);
         maximum = max(maximum, uv);
         nearest = max(nearest, ndc.z);
     }
     minimum -= 1.0f / HiZSize;
     maximum += 1.0f / HiZSize;
-    return all(minimum >= 0) && all(maximum < 1) && all(maximum >= minimum);
+    return all(minimum >= 0.0f) && all(maximum < 1.0f) && all(maximum >= minimum);
 }
 
 bool Occluded(float2 minimum, float2 maximum, float nearest)

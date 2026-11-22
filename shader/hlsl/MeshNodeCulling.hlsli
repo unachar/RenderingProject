@@ -39,16 +39,16 @@ bool MeshNodeTriangleCulled(float4 a, float4 b, float4 c, float2 viewport, bool 
     const float2 pa = a.xy / a.w;
     const float2 pb = b.xy / b.w;
     const float2 pc = c.xy / c.w;
-    if (viewport.x > 0.0f && viewport.y > 0.0f)
+    if (viewport.x > 1.0f && viewport.y > 1.0f)
     {
-        // 画素座標（画素の中心は k + 0.5）。ラスタライザーのサブピクセル精度（1/256）より広い余裕を取る
+        // 画素座標（画素の中心は k + 0.5）。ラスタライザーのサブピクセル精度（1/256）より広い余裕を取る。
+        // round() は偶数丸めのため境界で外れることがあるので、厳密に [low, high] に k + 0.5 が無いか判定する。
         const float2 sa = float2(pa.x * 0.5f + 0.5f, 0.5f - pa.y * 0.5f) * viewport;
         const float2 sb = float2(pb.x * 0.5f + 0.5f, 0.5f - pb.y * 0.5f) * viewport;
         const float2 sc = float2(pc.x * 0.5f + 0.5f, 0.5f - pc.y * 0.5f) * viewport;
         const float2 low = min(sa, min(sb, sc)) - 1.0f / 64.0f;
         const float2 high = max(sa, max(sb, sc)) + 1.0f / 64.0f;
-        // round(low) == round(high) なら [low, high] に k + 0.5 が無い（どの画素の中心も覆わない）
-        if (any(round(low) == round(high)))
+        if (any(ceil(low - 0.5f) > floor(high - 0.5f)))
         {
             return true;
         }

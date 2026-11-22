@@ -79,68 +79,162 @@ bool MeshObjectOccluded(Texture2D<float> hierarchy, float2 uvMinimum, float2 uvM
     return depth > nearestDepth + 0.0015f;
 }
 
-bool MeshBoundsVisible(float3 center, float3 extents)
+bool ProjectMeshBoundsToHiZ(float3 center, float3 extents, float4x4 localToClip, out float2 uvMinimum,
+                            out float2 uvMaximum, out float nearestDepth)
 {
-    bool outsideLeft = true;
-    bool outsideRight = true;
-    bool outsideBottom = true;
-    bool outsideTop = true;
-    bool outsideNear = true;
-    bool outsideFar = true;
-    bool crossesNearPlane = false;
-    float2 uvMinimum = 1.0f;
-    float2 uvMaximum = 0.0f;
-    float nearestDepth = 0.0f;
+    uvMinimum = 1.0f;
+    uvMaximum = 0.0f;
+    nearestDepth = 0.0f;
+
+    const float4 clipCenter = mul(float4(center, 1.0f), localToClip);
+    const float4 clipAxisX = localToClip[0] * extents.x;
+    const float4 clipAxisY = localToClip[1] * extents.y;
+    const float4 clipAxisZ = localToClip[2] * extents.z;
+    const float4 baseNeg = clipCenter - clipAxisX;
+    const float4 basePos = clipCenter + clipAxisX;
+    const float4 yNeg0 = baseNeg - clipAxisY;
+    const float4 yPos0 = baseNeg + clipAxisY;
+    const float4 yNeg1 = basePos - clipAxisY;
+    const float4 yPos1 = basePos + clipAxisY;
+    const float4 corners[8] = {
+        yNeg0 - clipAxisZ, yNeg1 - clipAxisZ, yPos0 - clipAxisZ, yPos1 - clipAxisZ,
+        yNeg0 + clipAxisZ, yNeg1 + clipAxisZ, yPos0 + clipAxisZ, yPos1 + clipAxisZ
+    };
+
     [unroll] for (uint corner = 0u; corner < 8u; ++corner)
     {
-        float3 signValue =
-            float3((corner & 1u) ? 1.0f : -1.0f, (corner & 2u) ? 1.0f : -1.0f, (corner & 4u) ? 1.0f : -1.0f);
-        float3 localPosition = center + extents * signValue;
-        float4 worldPosition = mul(float4(localPosition, 1.0f), World);
-        float4 viewPosition = mul(worldPosition, View);
-        float4 clipPosition = mul(viewPosition, Projection);
-        outsideLeft = outsideLeft && clipPosition.x < -clipPosition.w;
-        outsideRight = outsideRight && clipPosition.x > clipPosition.w;
-        outsideBottom = outsideBottom && clipPosition.y < -clipPosition.w;
-        outsideTop = outsideTop && clipPosition.y > clipPosition.w;
-        outsideNear = outsideNear && clipPosition.z < 0.0f;
-        outsideFar = outsideFar && clipPosition.z > clipPosition.w;
-        crossesNearPlane = crossesNearPlane || clipPosition.w <= 0.0f || clipPosition.z >= clipPosition.w;
-        float3 ndc = clipPosition.xyz / max(abs(clipPosition.w), 1.0e-5f);
-        float2 uv = ndc.xy * float2(0.5f, -0.5f) + 0.5f;
+        const float4 clipPosition = corners[corner];
+        if (!all(isfinite(clipPosition)) || clipPosition.w <= 1.0e-5f || clipPosition.z <= 0.0f ||
+            clipPosition.z >= clipPosition.w)
+        {
+            return false;
+        }
+        const float3 ndc = clipPosition.xyz / clipPosition.w;
+        const float2 uv = ndc.xy * float2(0.5f, -0.5f) + 0.5f;
         uvMinimum = min(uvMinimum, uv);
         uvMaximum = max(uvMaximum, uv);
         nearestDepth = max(nearestDepth, ndc.z);
     }
-    const bool outsideFrustum = outsideLeft || outsideRight || outsideBottom || outsideTop || outsideNear || outsideFar;
-    if (outsideFrustum)
+
+    const float2 hiZInvSize = 1.0f / float2(max(HiZWidth, 1u), max(HiZHeight, 1u));
+    uvMinimum -= hiZInvSize;
+    uvMaximum += hiZInvSize;
+    return all(uvMinimum >= 0.0f) && all(uvMaximum < 1.0f) && all(uvMaximum >= uvMinimum);
+}
+
+bool MeshBoundsVisible(float3 center, float3 extents)
+{
+    const float frustumGuard = 1.02f;
+    const float4x4 localToClip = mul(mul(World, View), Projection);
+    const float4 clipCenter = mul(float4(center, 1.0f), localToClip);
+    const float4 clipAxisX = localToClip[0] * extents.x;
+    const float4 clipAxisY = localToClip[1] * extents.y;
+    const float4 clipAxisZ = localToClip[2] * extents.z;
+    const float4 baseNeg = clipCenter - clipAxisX;
+    const float4 basePos = clipCenter + clipAxisX;
+    const float4 yNeg0 = baseNeg - clipAxisY;
+    const float4 yPos0 = baseNeg + clipAxisY;
+    const float4 yNeg1 = basePos - clipAxisY;
+    const float4 yPos1 = basePos + clipAxisY;
+    const float4 corners[8] = {
+        yNeg0 - clipAxisZ, yNeg1 - clipAxisZ, yPos0 - clipAxisZ, yPos1 - clipAxisZ,
+        yNeg0 + clipAxisZ, yNeg1 + clipAxisZ, yPos0 + clipAxisZ, yPos1 + clipAxisZ
+    };
+
+    uint outsideMask = 0x3fu;
+    [unroll] for (uint corner = 0u; corner < 8u; ++corner)
     {
-        return MeshFrustumEnabled == 0u && OcclusionPhase != 2u;
+        const float4 clipPosition = corners[corner];
+        const float guardW = clipPosition.w * frustumGuard;
+        uint cornerMask = 0u;
+        if (clipPosition.x < -guardW)
+        {
+            cornerMask |= 0x01u;
+        }
+        if (clipPosition.x > guardW)
+        {
+            cornerMask |= 0x02u;
+        }
+        if (clipPosition.y < -guardW)
+        {
+            cornerMask |= 0x04u;
+        }
+        if (clipPosition.y > guardW)
+        {
+            cornerMask |= 0x08u;
+        }
+        if (clipPosition.z < 0.0f)
+        {
+            cornerMask |= 0x10u;
+        }
+        if (clipPosition.z > clipPosition.w)
+        {
+            cornerMask |= 0x20u;
+        }
+        outsideMask &= cornerMask;
+    }
+
+    if (outsideMask != 0u)
+    {
+        return (MeshFrustumEnabled & 1u) == 0u && OcclusionPhase != 2u;
     }
     if (OcclusionPhase == 0u)
     {
         return true;
     }
-    if (crossesNearPlane)
+
+    // 前フレーム Hi-Z との比較は前フレームのビュー射影（PreviousWorld * PreviousViewProjection）を使う。
+    float2 previousUvMin = 1.0f;
+    float2 previousUvMax = 0.0f;
+    float previousNearest = 0.0f;
+    bool occludedByPrevious = false;
+    if (PreviousHiZValid != 0u)
     {
-        return OcclusionPhase != 2u;
+        const float4x4 previousLocalToClip = mul(PreviousWorld, PreviousViewProjection);
+        if (ProjectMeshBoundsToHiZ(center, extents, previousLocalToClip, previousUvMin, previousUvMax, previousNearest))
+        {
+            occludedByPrevious = MeshObjectOccluded(PreviousHiZ, previousUvMin, previousUvMax, saturate(previousNearest));
+        }
     }
-    uvMinimum = saturate(uvMinimum);
-    uvMaximum = saturate(uvMaximum);
-    nearestDepth = saturate(nearestDepth);
+
     if (OcclusionPhase == 1u)
     {
-        return PreviousHiZValid == 0u || !MeshObjectOccluded(PreviousHiZ, uvMinimum, uvMaximum, nearestDepth);
+        return !occludedByPrevious;
     }
-    if (PreviousHiZValid == 0u)
+    if (!occludedByPrevious)
     {
         return false;
     }
-    if (!MeshObjectOccluded(PreviousHiZ, uvMinimum, uvMaximum, nearestDepth))
+    if (CurrentHiZValid == 0u)
     {
-        return false;
+        return true;
     }
-    return CurrentHiZValid == 0u || !MeshObjectOccluded(CurrentHiZ, uvMinimum, uvMaximum, nearestDepth);
+
+    float2 currentUvMin = 1.0f;
+    float2 currentUvMax = 0.0f;
+    float currentNearest = 0.0f;
+    [unroll] for (uint cornerIndex = 0u; cornerIndex < 8u; ++cornerIndex)
+    {
+        const float4 clipPosition = corners[cornerIndex];
+        if (!all(isfinite(clipPosition)) || clipPosition.w <= 1.0e-5f || clipPosition.z <= 0.0f ||
+            clipPosition.z >= clipPosition.w)
+        {
+            return true;
+        }
+        const float3 ndc = clipPosition.xyz / clipPosition.w;
+        const float2 uv = ndc.xy * float2(0.5f, -0.5f) + 0.5f;
+        currentUvMin = min(currentUvMin, uv);
+        currentUvMax = max(currentUvMax, uv);
+        currentNearest = max(currentNearest, ndc.z);
+    }
+    const float2 hiZInvSize = 1.0f / float2(max(HiZWidth, 1u), max(HiZHeight, 1u));
+    currentUvMin -= hiZInvSize;
+    currentUvMax += hiZInvSize;
+    if (any(currentUvMin < 0.0f) || any(currentUvMax >= 1.0f) || any(currentUvMax < currentUvMin))
+    {
+        return true;
+    }
+    return !MeshObjectOccluded(CurrentHiZ, currentUvMin, currentUvMax, saturate(currentNearest));
 }
 
 void CullMeshlet(uint meshlet, float3 low, float3 high)
@@ -189,7 +283,18 @@ void CullMeshlet(uint meshlet, float3 low, float3 high)
 }
 #endif
 
-PSInput3D BuildMeshVertex(uint index)
+float3 MeshletDebugColor(uint meshletIndex)
+{
+    uint id = ((meshletIndex + 1u) * 0x9e3779b1u) ^ 0x85ebca6bu;
+    id ^= id >> 16;
+    id *= 0x7feb352du;
+    id ^= id >> 15;
+    id *= 0x846ca68bu;
+    id ^= id >> 16;
+    return 0.18f + 0.82f * (float3(id & 255u, (id >> 8) & 255u, (id >> 16) & 255u) / 255.0f);
+}
+
+PSInput3D BuildMeshVertex(uint index, uint meshletIndex)
 {
     StaticVertex input = MeshVertices[index];
     PSInput3D output;
@@ -199,6 +304,10 @@ PSInput3D BuildMeshVertex(uint index)
     output.Normal = normalize(mul(input.Normal, (float3x3)World));
     output.TexCoord = input.TexCoord;
     output.Diffuse = input.Diffuse;
+    if ((MeshFrustumEnabled & 2u) != 0u)
+    {
+        output.Diffuse.rgb = MeshletDebugColor(meshletIndex);
+    }
     output.WorldPos = worldPosition.xyz;
     output.ViewPos = viewPosition.xyz;
     output.CameraPos = CameraPos;
@@ -221,9 +330,9 @@ PSInput3D BuildMeshVertex(uint index)
         return;
     }
     const uint outputBase = threadIndex * 3u;
-    outputVertices[outputBase + 0u] = BuildMeshVertex(LoadMeshIndex(firstIndex + outputBase + 0u));
-    outputVertices[outputBase + 1u] = BuildMeshVertex(LoadMeshIndex(firstIndex + outputBase + 1u));
-    outputVertices[outputBase + 2u] = BuildMeshVertex(LoadMeshIndex(firstIndex + outputBase + 2u));
+    outputVertices[outputBase + 0u] = BuildMeshVertex(LoadMeshIndex(firstIndex + outputBase + 0u), payload.MeshletIndex);
+    outputVertices[outputBase + 1u] = BuildMeshVertex(LoadMeshIndex(firstIndex + outputBase + 1u), payload.MeshletIndex);
+    outputVertices[outputBase + 2u] = BuildMeshVertex(LoadMeshIndex(firstIndex + outputBase + 2u), payload.MeshletIndex);
     outputTriangles[threadIndex] = uint3(outputBase, outputBase + 1u, outputBase + 2u);
 }
 

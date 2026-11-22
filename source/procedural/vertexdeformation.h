@@ -24,6 +24,9 @@ class VertexDeformation
     static bool HasDisplacedPlane();
     static bool CanTileDisplacedPlane(EntityID entity);
     static bool IsRequested(EntityID entity);
+    // ディスプレイスメントをリアルタイム計算（マテリアルグラフの式を頂点ごとに評価）で作るか。
+    // 画面のテッセレーション（Nanite）は高さマップを読むので、これが true のものは頂点の変形で描く
+    static bool UsesRealtimeDisplacement(EntityID entity);
     // 安全なフレームアロケーターのリセット後、ジオメトリの各パスより前に一度だけ呼ぶ。
     static void PrepareFrame(ID3D12GraphicsCommandList* commandList, UINT frameIndex);
     static bool TryResolveMesh(EntityID entity, VertexDeformationView& output);

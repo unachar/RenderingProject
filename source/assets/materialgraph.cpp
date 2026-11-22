@@ -4253,6 +4253,7 @@ Json::Value MaterialGraph::ToJson() const
         settings["autoBake"] = Settings.AutoBake;
         settings["liveUpdate"] = Settings.LiveUpdate;
         settings["runtimeEvaluation"] = Settings.RuntimeEvaluation;
+        settings["realtimeDisplacement"] = Settings.RealtimeDisplacement;
         settings["solidSpace"] = Settings.SolidSpace;
         settings["liveResolution"] = Settings.LiveResolution;
         settings["liveRate"] = Settings.LiveRate;
@@ -4610,11 +4611,15 @@ bool MaterialGraph::FromJson(const Json::Value& document, MaterialGraph& graph, 
         readInt("shadingModel", loaded.Settings.ShadingModel, -1, 5);
         readInt("shadowMode", loaded.Settings.ShadowMode, -1, 4);
         readFloat("alphaCutoff", loaded.Settings.AlphaCutoff, -1.0f, 1.0f);
-        readInt("bakeResolution", loaded.Settings.BakeResolution, 64, 4096);
+        readInt("bakeResolution", loaded.Settings.BakeResolution, 64, 16384);
         readFloat("bakeTime", loaded.Settings.BakeTime, 0.0f, 3600.0f);
         if (settings["runtimeEvaluation"].isBool())
         {
             loaded.Settings.RuntimeEvaluation = settings["runtimeEvaluation"].asBool();
+        }
+        if (settings["realtimeDisplacement"].isBool())
+        {
+            loaded.Settings.RealtimeDisplacement = settings["realtimeDisplacement"].asBool();
         }
         readInt("solidSpace", loaded.Settings.SolidSpace, 0, 1);
         if (settings["liveUpdate"].isBool())

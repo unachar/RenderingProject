@@ -140,13 +140,14 @@ void VGClassify(DispatchNodeInputRecord<TNClassifyRecord> input, uint3 group : S
     records.OutputComplete();
 }
 
-float4 TNClipPosition(uint index)
+float4 TNClipPosition(uint index, float4x4 localToClip)
 {
-    return mul(mul(mul(float4(MeshVertices[index].Position, 1.0f), World), View), Projection);
+    return mul(float4(MeshVertices[index].Position, 1.0f), localToClip);
 }
 
 // 1 レコード = 見えるメッシュレット 1 個（頂点は三角形ごとに 3 つ。MeshVisibility.hlsl の MSMain と同じ出力）。
-// 視錐台・背面・微小三角形で捨てた三角形は出力しない（残りを三角形番号の順に詰める）
+// 視錐台・背面・微小三角形で捨てた三角形は出力しない（残りを三角形番号の順に詰める）。
+// MeshNodeCompact をまたぐ生レジスタを uint3 だけに抑えて占有率を保ちつつ、localToClip で行列積を減らす。
 [Shader("node")]
 [NodeLaunch("mesh")]
 [NodeDispatchGrid(1, 1, 1)]
@@ -157,18 +158,20 @@ void VGRasterNode(DispatchNodeInputRecord<TNRasterRecord> nodeInput, uint thread
                   out vertices PSInput3D outputVertices[MeshletElementCount],
                   out indices uint3 outputTriangles[MeshletTriangleCount])
 {
-    const uint firstIndex = nodeInput.Get().MeshletIndex * MeshletElementCount;
+    const uint meshletIndex = nodeInput.Get().MeshletIndex;
+    const uint firstIndex = meshletIndex * MeshletElementCount;
     const uint indexLimit = MeshIndexLimit();
     const uint remainingIndices = firstIndex < indexLimit ? indexLimit - firstIndex : 0u;
     const uint primitiveCount = min(remainingIndices / 3u, MeshletTriangleCount);
     const uint inputBase = firstIndex + threadIndex * 3u;
-    uint3 corners = 0;
+    uint3 corners = uint3(0u, 0u, 0u);
     bool keep = false;
     if (threadIndex < primitiveCount)
     {
+        const float4x4 localToClip = mul(mul(World, View), Projection);
         corners = uint3(LoadMeshIndex(inputBase), LoadMeshIndex(inputBase + 1u), LoadMeshIndex(inputBase + 2u));
-        keep = !MeshNodeTriangleCulled(TNClipPosition(corners.x), TNClipPosition(corners.y), TNClipPosition(corners.z),
-                                       ViewportSize, MESH_NODE_CULL_BACK != 0);
+        keep = !MeshNodeTriangleCulled(TNClipPosition(corners.x, localToClip), TNClipPosition(corners.y, localToClip),
+                                       TNClipPosition(corners.z, localToClip), ViewportSize, MESH_NODE_CULL_BACK != 0);
     }
     uint slot, total;
     MeshNodeCompact(keep, threadIndex, slot, total);
@@ -176,9 +179,9 @@ void VGRasterNode(DispatchNodeInputRecord<TNRasterRecord> nodeInput, uint thread
     if (keep)
     {
         const uint outputBase = slot * 3u;
-        outputVertices[outputBase + 0u] = BuildMeshVertex(corners.x);
-        outputVertices[outputBase + 1u] = BuildMeshVertex(corners.y);
-        outputVertices[outputBase + 2u] = BuildMeshVertex(corners.z);
+        outputVertices[outputBase + 0u] = BuildMeshVertex(corners.x, meshletIndex);
+        outputVertices[outputBase + 1u] = BuildMeshVertex(corners.y, meshletIndex);
+        outputVertices[outputBase + 2u] = BuildMeshVertex(corners.z, meshletIndex);
         outputTriangles[slot] = uint3(outputBase, outputBase + 1u, outputBase + 2u);
     }
 }

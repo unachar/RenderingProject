@@ -34,6 +34,7 @@
 #include "virtualgeometry/virtualgeometrytraversal.h"
 #include "virtualgeometry/virtualgeometrymeshnodes.h"
 #include "occlusionculling.h"
+#include "cpuculling.h"
 #include "lightingresources.h"
 #include "materialgraphshader.h"
 #include <unordered_set>
@@ -648,6 +649,12 @@ void GPUDrivenRenderer::UpdateGeometry(const StaticMeshData& mesh)
 bool GPUDrivenRenderer::CanDrawNativeDisplacement(uint32_t entity)
 {
     if (!MeshShaderRenderer::NativePipelineReady() || !VirtualGeometryTraversal::GetSettings().Enabled)
+    {
+        return false;
+    }
+    // リアルタイム計算のディスプレイスメントは高さマップが無い（画面のテッセレーションは高さマップを読む）。
+    // 頂点の変形（格子点ごとにグラフの式を評価した頂点）で描く
+    if (VertexDeformation::UsesRealtimeDisplacement(entity))
     {
         return false;
     }
@@ -1452,6 +1459,11 @@ void GPUDrivenRenderer::DrawVelocity(ID3D12GraphicsCommandList* commands)
 {
     auto& state = Data();
     if (!state.Active || !commands)
+    {
+        return;
+    }
+    // 移動・頂点変形・変位スクロールのいずれも無いフレームは、全画面 Velocity パスと同一のため描画を省く。
+    if (RenderCulling::GetSettings().StaticVelocitySkip && !GpuScene::HasDynamicVelocity())
     {
         return;
     }

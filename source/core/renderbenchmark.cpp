@@ -19,6 +19,8 @@
 #include "renderquality.h"
 #include "renderersettings.h"
 #include "virtualgeometry/virtualgeometrystreaming.h"
+#include "virtualgeometry/virtualgeometrytraversal.h"
+#include "meshshader/meshshaderrenderer.h"
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -59,6 +61,10 @@ namespace
     uint64_t g_FirstSerial = 0;
     uint64_t g_LastRecorded = 0;
     XMFLOAT3 g_CameraOrigin{}, g_CameraTarget{};
+    bool g_HasCameraOverride = false;
+    XMFLOAT3 g_OverrideOrigin{}, g_OverrideTarget{};
+    bool g_DebugMeshletColors = false;
+    bool g_DebugVgStats = false;
     bool g_Failed = false;
     bool g_SettingsCaptured = false;
     bool g_NativeResolution = false;
@@ -264,6 +270,25 @@ namespace
         g_Streaming << "Serial,ResidentPages,RequestedPages,LoadingPages,EvictedPages,IoErrors,DiskBytes,PoolBytes,"
                        "StagingBytes,IoMilliseconds,CopyMilliseconds,ClusteredBlas\n";
         g_FixedCamera = ReadCount("DX12_RENDER_BENCHMARK_FIXED_CAMERA", 0, 0) != 0;
+        char cameraOverride[128]{};
+        if (GetEnvironmentVariableA("DX12_BENCHMARK_CAMERA", cameraOverride, sizeof(cameraOverride)) > 0 &&
+            cameraOverride[0] != '\0')
+        {
+            float ox = 0.0f;
+            float oy = 0.0f;
+            float oz = 0.0f;
+            float tx = 0.0f;
+            float ty = 0.0f;
+            float tz = 0.0f;
+            if (sscanf_s(cameraOverride, "%f,%f,%f,%f,%f,%f", &ox, &oy, &oz, &tx, &ty, &tz) == 6)
+            {
+                g_HasCameraOverride = true;
+                g_OverrideOrigin = {ox, oy, oz};
+                g_OverrideTarget = {tx, ty, tz};
+            }
+        }
+        g_DebugMeshletColors = ReadCount("DX12_BENCHMARK_MESHLET_COLORS", 0, 0) != 0;
+        g_DebugVgStats = ReadCount("DX12_BENCHMARK_VG_STATS", 0, 0) != 0 || g_DebugMeshletColors;
         g_Frames << std::setprecision(17);
         g_Passes << std::setprecision(17);
         g_Frames
@@ -447,10 +472,29 @@ void RenderBenchmark::BeforeFrame(uint64_t frame)
             {
                 ProjectManager::Stop();
             }
-            g_CameraOrigin =
-                ComponentManager::GetComponentUnchecked<TransformComponent>(Camera::GetCameraEntity()).Position;
-            g_CameraTarget = ComponentManager::GetComponentUnchecked<CameraComponent>(Camera::GetCameraEntity()).Target;
+            if (g_HasCameraOverride)
+            {
+                g_CameraOrigin = g_OverrideOrigin;
+                g_CameraTarget = g_OverrideTarget;
+            }
+            else
+            {
+                g_CameraOrigin =
+                    ComponentManager::GetComponentUnchecked<TransformComponent>(Camera::GetCameraEntity()).Position;
+                g_CameraTarget =
+                    ComponentManager::GetComponentUnchecked<CameraComponent>(Camera::GetCameraEntity()).Target;
+            }
             RenderConfiguration::Resize(1280, 720);
+        }
+        if (g_DebugMeshletColors)
+        {
+            VirtualGeometryTraversal::GetSettings().View = VirtualGeometryTraversal::DebugView::Cluster;
+            VirtualGeometryTraversal::GetSettings().LevelColors = true;
+            MeshShaderRenderer::GetSettings().Colors = true;
+        }
+        if (g_DebugVgStats)
+        {
+            VirtualGeometryTraversal::GetSettings().DebugReadback = true;
         }
         ApplyLightingWorkload(frame);
         auto& transform = ComponentManager::GetComponentUnchecked<TransformComponent>(Camera::GetCameraEntity());
@@ -591,6 +635,20 @@ bool RenderBenchmark::Finish()
     g_Streaming.close();
     output.close();
     const bool written = g_Frames.good() && g_Passes.good() && g_Streaming.good() && output.good();
+    if (g_DebugVgStats)
+    {
+        const auto& counters = VirtualGeometryTraversal::DebugCounters();
+        const auto& temporal = VirtualGeometryTraversal::GetTemporalStatistics();
+        std::ofstream vgStats(g_Directory / "vg_stats.txt");
+        vgStats << "visibleClusters=" << counters[1]
+                << " succeededObjects=" << counters[4]
+                << " culledClusters=" << counters[5]
+                << " visibleTriangles=" << counters[6]
+                << " level0Clusters=" << counters[8]
+                << " firstVisible=" << temporal.FirstVisible
+                << " candidates=" << temporal.Candidates
+                << " secondVisible=" << temporal.SecondVisible << '\n';
+    }
     WriteGraphicsLog("Render benchmark: complete=%u frames=%zu GPU=%zu path=%s\n", complete && written,
                      summary.FrameSamples, summary.GpuSamples, g_Directory.string().c_str());
     return complete && written;

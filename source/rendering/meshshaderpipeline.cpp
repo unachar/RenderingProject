@@ -15,7 +15,9 @@
 #include "materialbindings.h"
 #include "scenepasses.h"
 #include "texturemanager.h"
+#include "meshshader/meshshaderrenderer.h"
 #include "virtualgeometry/virtualgeometrymeshnodes.h"
+#include "virtualgeometry/virtualgeometrytraversal.h"
 
 static ComPtr<ID3D12Device> g_Device;
 static ComPtr<ID3D12RootSignature> g_RootSignature;
@@ -343,6 +345,11 @@ static bool BindMeshGeometry(ID3D12GraphicsCommandList* commandList, const MeshS
     const auto indexOrBounds = geometry.Indices ? geometry.IndexView.BufferLocation :
         (cachedBounds ? geometry.MeshletBounds : geometry.VertexView.BufferLocation);
     commandList->SetGraphicsRootShaderResourceView(12, indexOrBounds);
+    const bool frustumEnabled = RenderCulling::GetSettings().ObjectFrustumCulling;
+    const bool debugMeshletColors =
+        MeshShaderRenderer::GetSettings().Colors ||
+        VirtualGeometryTraversal::GetSettings().View == VirtualGeometryTraversal::DebugView::Cluster;
+    const UINT dispatchFlags = (frustumEnabled ? 1u : 0u) | (debugMeshletColors ? 2u : 0u);
     const UINT constants[16] = {geometry.ElementCount,
                                geometry.Indices ? static_cast<UINT>(geometry.IndexView.Format == DXGI_FORMAT_R16_UINT)
                                                 : (cachedBounds ? (geometry.Pooled ? 4u : 3u) : 2u),
@@ -351,7 +358,7 @@ static bool BindMeshGeometry(ID3D12GraphicsCommandList* commandList, const MeshS
                                static_cast<UINT>(OcclusionCulling::HasCurrent()),
                                OcclusionCulling::GetWidth(), OcclusionCulling::GetHeight(), OcclusionCulling::GetMipCount(),
                                FloatBits(localCenter.x), FloatBits(localCenter.y), FloatBits(localCenter.z),
-                               static_cast<UINT>(RenderCulling::GetSettings().ObjectFrustumCulling),
+                               dispatchFlags,
                                FloatBits(localExtents.x), FloatBits(localExtents.y), FloatBits(localExtents.z), 0u};
     commandList->SetGraphicsRoot32BitConstants(13, _countof(constants), constants, 0);
     commandList->SetGraphicsRootDescriptorTable(14, OcclusionCulling::GetPreviousSrv());

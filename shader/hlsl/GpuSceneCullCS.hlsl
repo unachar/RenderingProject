@@ -32,15 +32,52 @@ cbuffer SceneCullConstants : register(b0)
         Visibility[id] = 0;
         return;
     }
+    const float frustumGuard = 1.02f;
+    const float4 clipCenter = mul(float4(instance.BoundsCenter.xyz, 1.0f), ViewProjection);
+    const float4 clipAxisX = ViewProjection[0] * instance.BoundsExtents.x;
+    const float4 clipAxisY = ViewProjection[1] * instance.BoundsExtents.y;
+    const float4 clipAxisZ = ViewProjection[2] * instance.BoundsExtents.z;
+    const float4 baseNeg = clipCenter - clipAxisX;
+    const float4 basePos = clipCenter + clipAxisX;
+    const float4 yNeg0 = baseNeg - clipAxisY;
+    const float4 yPos0 = baseNeg + clipAxisY;
+    const float4 yNeg1 = basePos - clipAxisY;
+    const float4 yPos1 = basePos + clipAxisY;
+    const float4 corners[8] = {
+        yNeg0 - clipAxisZ, yNeg1 - clipAxisZ, yPos0 - clipAxisZ, yPos1 - clipAxisZ,
+        yNeg0 + clipAxisZ, yNeg1 + clipAxisZ, yPos0 + clipAxisZ, yPos1 + clipAxisZ
+    };
+
     uint outside = 63u;
     [unroll] for (uint corner = 0; corner < 8; ++corner)
     {
-        float3 signs = float3((corner & 1) ? 1 : -1, (corner & 2) ? 1 : -1, (corner & 4) ? 1 : -1);
-        float4 position =
-            mul(float4(instance.BoundsCenter.xyz + signs * instance.BoundsExtents.xyz, 1), ViewProjection);
-        uint mask = (position.x < -position.w ? 1u : 0u) | (position.x > position.w ? 2u : 0u) |
-                    (position.y < -position.w ? 4u : 0u) | (position.y > position.w ? 8u : 0u) |
-                    (position.z < 0 ? 16u : 0u) | (position.z > position.w ? 32u : 0u);
+        const float4 position = corners[corner];
+        const float guardW = position.w * frustumGuard;
+        uint mask = 0u;
+        if (position.x < -guardW)
+        {
+            mask |= 1u;
+        }
+        if (position.x > guardW)
+        {
+            mask |= 2u;
+        }
+        if (position.y < -guardW)
+        {
+            mask |= 4u;
+        }
+        if (position.y > guardW)
+        {
+            mask |= 8u;
+        }
+        if (position.z < 0.0f)
+        {
+            mask |= 16u;
+        }
+        if (position.z > position.w)
+        {
+            mask |= 32u;
+        }
         outside &= mask;
     }
     Visibility[id] = !EnableFrustum || !(instance.Flags & 2u) || outside == 0 ? 1u : 0u;

@@ -197,6 +197,63 @@ namespace ProceduralIO
         return string(text.begin(), text.end());
     }
 
+    namespace
+    {
+        // 拡張子に合う形式で 1 枚の画像を保存する（SaveImageFile / SaveHeight16File 共通）
+        bool SaveTarget(const filesystem::path& path, const DirectX::Image& target, string& error)
+        {
+            const wstring extension = Lower(path.extension().wstring());
+            HRESULT result = E_FAIL;
+            if (extension == L".dds")
+            {
+                result = SaveToDDSFile(target, DDS_FLAGS_NONE, path.c_str());
+            }
+            else if (extension == L".tga")
+            {
+                result = SaveToTGAFile(target, path.c_str());
+            }
+            else
+            {
+                const auto codec = extension == L".jpg" || extension == L".jpeg"   ? WIC_CODEC_JPEG
+                                   : extension == L".bmp"                          ? WIC_CODEC_BMP
+                                   : extension == L".tif" || extension == L".tiff" ? WIC_CODEC_TIFF
+                                                                                   : WIC_CODEC_PNG;
+                result = SaveToWICFile(target, WIC_FLAGS_NONE, GetWICCodec(codec), path.c_str());
+            }
+            if (FAILED(result))
+            {
+                char text[16];
+                snprintf(text, sizeof(text), "%08X", static_cast<unsigned>(result));
+                error = string("画像の保存に失敗しました (HRESULT 0x") + text + ")";
+                return false;
+            }
+            return true;
+        }
+    }
+
+    bool SaveHeight16File(const filesystem::path& path, int width, int height, const vector<uint16_t>& pixels,
+                          string& error)
+    {
+        if (width <= 0 || height <= 0 || pixels.size() != static_cast<size_t>(width) * height)
+        {
+            error = "高さマップの大きさが不正です";
+            return false;
+        }
+        ScratchImage scratch;
+        if (FAILED(scratch.Initialize2D(DXGI_FORMAT_R16_UNORM, width, height, 1, 1)))
+        {
+            error = "画像バッファを確保できません";
+            return false;
+        }
+        const auto* target = scratch.GetImage(0, 0, 0);
+        for (int y = 0; y < height; ++y)
+        {
+            memcpy(target->pixels + static_cast<size_t>(y) * target->rowPitch,
+                   pixels.data() + static_cast<size_t>(y) * width, static_cast<size_t>(width) * sizeof(uint16_t));
+        }
+        return SaveTarget(path, *target, error);
+    }
+
     bool SaveImageFile(const filesystem::path& path, const ProcStudio::Image& image, Encoding encoding, string& error)
     {
         const wstring extension = Lower(path.extension().wstring());
@@ -229,33 +286,7 @@ namespace ProceduralIO
                 row[x * 4 + 3] = ToByte(p.W);
             }
         }
-        HRESULT result = E_FAIL;
-        if (extension == L".dds")
-        {
-            result = SaveToDDSFile(*target, DDS_FLAGS_NONE, path.c_str());
-        }
-        else if (extension == L".tga")
-        {
-            result = SaveToTGAFile(*target, path.c_str());
-        }
-        else
-        {
-            const auto codec = extension == L".jpg" || extension == L".jpeg"   ? WIC_CODEC_JPEG
-                               : extension == L".bmp"                          ? WIC_CODEC_BMP
-                               : extension == L".tif" || extension == L".tiff" ? WIC_CODEC_TIFF
-                                                                               : WIC_CODEC_PNG;
-            result = SaveToWICFile(*target, WIC_FLAGS_NONE, GetWICCodec(codec), path.c_str());
-        }
-        if (FAILED(result))
-        {
-            error = "画像の保存に失敗しました (HRESULT 0x" + [&] {
-                char text[16];
-                snprintf(text, sizeof(text), "%08X", static_cast<unsigned>(result));
-                return string(text);
-            }() + ")";
-            return false;
-        }
-        return true;
+        return SaveTarget(path, *target, error);
     }
 
     namespace

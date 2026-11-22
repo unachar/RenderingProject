@@ -1034,10 +1034,21 @@ namespace MeshShaderRenderer
                     bool meshletNodes = false;
                     if (VirtualGeometryMeshNodes::Ready(meshletVariant))
                     {
+                        // 登録済みメッシュレットの最大数 × アクティブインスタンス数で起動チャンク数を抑える
+                        // （常に 200 万容量で 16 チャンクの空 Work Graph を起動するオーバーヘッドを省く）。
+                        uint32_t maxMeshletsPerMesh = 0;
+                        for (const auto& range : MeshletManager::Ranges())
+                        {
+                            maxMeshletsPerMesh = (max)(maxMeshletsPerMesh, range.MeshletCount);
+                        }
+                        const uint64_t sceneUpperBound =
+                            uint64_t(GpuScene::Statistics().ActiveInstances) * uint64_t(maxMeshletsPerMesh);
+                        const uint32_t dispatchCapacity = static_cast<uint32_t>(
+                            (min)(uint64_t(Current().Visible.Capacity()), (max)(sceneUpperBound, uint64_t(1))));
                         RenderProfiler::ScopedEvent nodeProfile(
                             velocity ? "Meshlet Velocity Mesh Nodes" : "Meshlet Mesh Nodes", commands);
-                        meshletNodes = VirtualGeometryMeshNodes::DispatchPipline(
-                            commands, meshletVariant, static_cast<uint32_t>(Current().Visible.Capacity()));
+                        meshletNodes =
+                            VirtualGeometryMeshNodes::DispatchPipline(commands, meshletVariant, dispatchCapacity);
                     }
                     // マテリアルごとの専用 PSO：可視メッシュレットをマテリアルの区画に並べ替え、
                     // 区画ごとに自分の PSO で 1 回だけ描く（メッシュシェーダーの処理は重複しない）
@@ -1246,6 +1257,14 @@ namespace MeshShaderRenderer
                 ImGui::SliderFloat("Gully (erosion) strength", &detail.GullyStrength, 0.0f, 2.0f);
                 ImGui::SliderFloat("Tiled detail strength", &detail.TiledStrength, 0.0f, 2.0f);
                 ImGui::SliderFloat("Tiled detail scale", &detail.TiledScale, 2.0f, 32.0f, "%.2f");
+                // 対数スライダー：1 = 解像できる距離から（既定）、2 = 2 倍遠くから …
+                ImGui::SliderFloat("Super resolution distance", &detail.SuperResolutionDistance, 1.0f, 64.0f, "x%.2f",
+                                   ImGuiSliderFlags_Logarithmic);
+                if (ImGui::IsItemHovered())
+                {
+                    ImGui::SetTooltip("超解像が効き始める距離の倍率。1 はピクセルが細部を解像できる距離（物理的に正しい）。\n"
+                                      "大きくするほど遠くから細部が出るが、遠景でちらつくことがある");
+                }
                 ImGui::EndDisabled();
                 ImGui::Checkbox("Micro cavity AO##TerrainDetail", &detail.Cavity);
                 ImGui::BeginDisabled(!detail.Cavity);

@@ -6,7 +6,9 @@
 #include "meshlets/meshletmanager.h"
 #include "gpudriven/gpudrivenrenderer.h"
 #include "cpuculling.h"
+#include "graphicslog.h"
 #include <numeric>
+#include <mutex>
 #include "../../External/meshoptimizer/src/meshoptimizer.h"
 
 namespace
@@ -704,7 +706,301 @@ namespace
         }
         return match;
     }
+
+    struct ChunkPlaneMeshKey
+    {
+        uint32_t HalfWidthBits = 0;
+        uint32_t HalfDepthBits = 0;
+        uint32_t ColorRBits = 0;
+        uint32_t ColorGBits = 0;
+        uint32_t ColorBBits = 0;
+        uint32_t ColorABits = 0;
+
+        bool operator==(const ChunkPlaneMeshKey&) const = default;
+    };
+
+    struct ChunkPlaneMeshKeyHash
+    {
+        size_t operator()(const ChunkPlaneMeshKey& key) const
+        {
+            return static_cast<size_t>(HashGeometry(&key, sizeof(key)));
+        }
+    };
+
+    constexpr int kChunkPlaneGridResolution = 8;
+    constexpr uint32_t kChunkPlaneMinimumLeafClusters = 16;
+
+    ChunkPlaneMeshKey MakeChunkPlaneMeshKey(float halfWidth, float halfDepth, const XMFLOAT4& color)
+    {
+        ChunkPlaneMeshKey key{};
+        memcpy(&key.HalfWidthBits, &halfWidth, sizeof(uint32_t));
+        memcpy(&key.HalfDepthBits, &halfDepth, sizeof(uint32_t));
+        memcpy(&key.ColorRBits, &color.x, sizeof(uint32_t));
+        memcpy(&key.ColorGBits, &color.y, sizeof(uint32_t));
+        memcpy(&key.ColorBBits, &color.z, sizeof(uint32_t));
+        memcpy(&key.ColorABits, &color.w, sizeof(uint32_t));
+        return key;
+    }
+
+    unordered_map<ChunkPlaneMeshKey, weak_ptr<StaticMeshData>, ChunkPlaneMeshKeyHash>& ChunkPlaneMeshCache()
+    {
+        static unordered_map<ChunkPlaneMeshKey, weak_ptr<StaticMeshData>, ChunkPlaneMeshKeyHash> cache;
+        return cache;
+    }
+
+    mutex& ChunkPlaneMeshCacheMutex()
+    {
+        static mutex cacheMutex;
+        return cacheMutex;
+    }
+
+    shared_ptr<StaticMeshData> BuildChunkPlaneStaticMesh(float halfWidth, float halfDepth, const XMFLOAT4& vertexColor)
+    {
+        const ChunkPlaneMeshKey key = MakeChunkPlaneMeshKey(halfWidth, halfDepth, vertexColor);
+        {
+            lock_guard<mutex> lock(ChunkPlaneMeshCacheMutex());
+            const auto found = ChunkPlaneMeshCache().find(key);
+            if (found != ChunkPlaneMeshCache().end())
+            {
+                if (auto cached = found->second.lock())
+                {
+                    return cached;
+                }
+            }
+        }
+
+        const int resolution = kChunkPlaneGridResolution;
+        const int verticesPerSide = resolution + 1;
+        const float fullWidth = halfWidth * 2.0f;
+        const float fullDepth = halfDepth * 2.0f;
+
+        auto meshData = make_shared<StaticMeshData>();
+        meshData->MeshName = "Chunk plane meshlet grid";
+        meshData->AppliedMaterialPartId = vertexColor.w;
+        meshData->IndexBufferView.Format = DXGI_FORMAT_R32_UINT;
+        meshData->CpuVertices.reserve(static_cast<size_t>(verticesPerSide) * static_cast<size_t>(verticesPerSide));
+
+        // CreatePlaneVertices と完全に同じ座標系・UV 向き（+U = -X, +V = +Z, 法線 = +Y）で共有頂点格子を作る。
+        for (int row = 0; row < verticesPerSide; ++row)
+        {
+            const float v = static_cast<float>(row) / static_cast<float>(resolution);
+            const float posZ = (v - 0.5f) * fullDepth;
+            for (int column = 0; column < verticesPerSide; ++column)
+            {
+                const float u = static_cast<float>(column) / static_cast<float>(resolution);
+                const float posX = (0.5f - u) * fullWidth;
+                StaticModelVertex vertex{};
+                vertex.Position = {posX, 0.0f, posZ};
+                vertex.Normal = {0.0f, 1.0f, 0.0f};
+                vertex.TexCoord = {u, v};
+                vertex.Diffuse = vertexColor;
+                meshData->CpuVertices.push_back(vertex);
+            }
+        }
+
+        meshData->CpuIndices.reserve(static_cast<size_t>(resolution) * static_cast<size_t>(resolution) * 6u);
+        // 2×2 クワッド（8 三角形 = 1 リーフメッシュレット）ごとにまとめて並べることで、空間局所性の高い 64 メッシュレットを作る。
+        for (int blockRow = 0; blockRow < resolution; blockRow += 2)
+        {
+            for (int blockColumn = 0; blockColumn < resolution; blockColumn += 2)
+            {
+                const int maxRow = (min)(blockRow + 2, resolution);
+                const int maxColumn = (min)(blockColumn + 2, resolution);
+                for (int row = blockRow; row < maxRow; ++row)
+                {
+                    for (int column = blockColumn; column < maxColumn; ++column)
+                    {
+                        const uint32_t v00 = static_cast<uint32_t>(row * verticesPerSide + column);
+                        const uint32_t v10 = v00 + 1u;
+                        const uint32_t v01 = v00 + static_cast<uint32_t>(verticesPerSide);
+                        const uint32_t v11 = v01 + 1u;
+                        meshData->CpuIndices.push_back(v00);
+                        meshData->CpuIndices.push_back(v10);
+                        meshData->CpuIndices.push_back(v11);
+                        meshData->CpuIndices.push_back(v00);
+                        meshData->CpuIndices.push_back(v11);
+                        meshData->CpuIndices.push_back(v01);
+                    }
+                }
+            }
+        }
+
+        meshData->VertexCount = static_cast<UINT>(meshData->CpuVertices.size());
+        meshData->IndexCount = static_cast<UINT>(meshData->CpuIndices.size());
+
+        VGImportSettings settings{};
+        settings.Enabled = true;
+        settings.BackgroundBuild = false;
+        settings.Quality = VGQuality::Custom;
+        settings.Custom = VGSettings::Production();
+        settings.Custom.MaxClusterVertices = 16u;
+        settings.Custom.MaxClusterTriangles = 8u;
+        settings.Custom.TargetClustersPerGroup = 4u;
+        meshData->VirtualGeometrySettings = settings;
+
+        MeshletManager::BuildImportedMesh(*meshData);
+
+        if (meshData->VirtualGeometryLODs[0] && meshData->VirtualGeometryLODs[0]->Error.empty())
+        {
+            const auto& stats = meshData->VirtualGeometryLODs[0]->Hierarchy.Stats;
+            WriteGraphicsLog("Chunk plane meshlets ready: %ux%u grid, leafClusters=%u, totalClusters=%u, meshlets=%zu\n",
+                             static_cast<unsigned>(resolution), static_cast<unsigned>(resolution), stats.LeafClusters,
+                             stats.TotalClusters, meshData->MeshletLODs[0].Meshlets.size());
+            lock_guard<mutex> lock(ChunkPlaneMeshCacheMutex());
+            ChunkPlaneMeshCache()[key] = meshData;
+        }
+        return meshData;
+    }
+
+    bool UploadVertexBufferOnly(EntityID entity, const vector<Vertex>& vertices, uint64_t geometryHash,
+                                bool allowReuse, ComPtr<ID3D12Resource>& outBuffer)
+    {
+        ID3D12Device* device = GraphicsDevice::GetDevice();
+        if (!device || vertices.empty() || !Registry::IsAlive(entity) ||
+            !ComponentManager::HasComponent<MeshComponent>(entity) || vertices.size() > UINT_MAX / sizeof(Vertex))
+        {
+            return false;
+        }
+        const UINT byteSize = static_cast<UINT>(vertices.size() * sizeof(Vertex));
+        auto& mesh = ComponentManager::GetComponentUnchecked<MeshComponent>(entity);
+        const auto heap = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_UPLOAD);
+        const auto description = CD3DX12_RESOURCE_DESC::Buffer(byteSize);
+        if (allowReuse && mesh.VertexBuffer && mesh.VertexCount == vertices.size() && GraphicsDevice::WaitForGpuIdle())
+        {
+            outBuffer = mesh.VertexBuffer;
+        }
+        else if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &description,
+                                                        D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                                        IID_PPV_ARGS(&outBuffer))))
+        {
+            return false;
+        }
+        void* mapped = nullptr;
+        const CD3DX12_RANGE noRead(0, 0);
+        if (FAILED(outBuffer->Map(0, &noRead, &mapped)))
+        {
+            return false;
+        }
+        memcpy(mapped, vertices.data(), byteSize);
+        outBuffer->Unmap(0, nullptr);
+        outBuffer->SetName(L"Primitive or Procedural Mesh");
+
+        mesh.PrimitiveType = 0;
+        mesh.VertexBuffer = outBuffer;
+        mesh.VertexBufferView = {mesh.VertexBuffer->GetGPUVirtualAddress(), byteSize, sizeof(Vertex)};
+        mesh.VertexCount = static_cast<UINT>(vertices.size());
+        mesh.GeometryHash = geometryHash;
+        CalculateGeometryBounds(vertices, mesh.LocalBoundsCenter, mesh.LocalBoundsExtents);
+        mesh.HasLocalBounds = true;
+        return true;
+    }
 } // 名前空間
+
+std::shared_ptr<StaticMeshData> PrimitiveGeometry::BuildStaticMeshData(const vector<Vertex>& vertices, bool buildLods,
+                                                                       const VGImportSettings* customSettings)
+{
+    if (vertices.empty() || vertices.size() % 3 != 0 || vertices.size() > UINT_MAX / sizeof(Vertex))
+    {
+        return nullptr;
+    }
+    auto source = make_shared<StaticMeshData>();
+    source->VertexCount = static_cast<UINT>(vertices.size());
+    source->IndexCount = source->VertexCount;
+    source->IndexBufferView.Format = DXGI_FORMAT_R32_UINT;
+    source->MeshName = "Procedural/Primitive mesh";
+    source->AppliedMaterialPartId = vertices.front().Color.w;
+    source->CpuVertices.reserve(vertices.size());
+    for (const auto& vertex : vertices)
+    {
+        source->CpuVertices.push_back({vertex.Pos, vertex.Normal, vertex.Tex, vertex.Color});
+    }
+    source->CpuIndices.resize(vertices.size());
+    iota(source->CpuIndices.begin(), source->CpuIndices.end(), 0u);
+    if (customSettings != nullptr)
+    {
+        source->VirtualGeometrySettings = *customSettings;
+    }
+    if (buildLods)
+    {
+        BuildPrimitiveLODs(*source);
+    }
+    MeshletManager::BuildImportedMesh(*source);
+    return source;
+}
+
+bool PrimitiveGeometry::UploadVertices(EntityID entity, const vector<Vertex>& vertices,
+                                       std::shared_ptr<StaticMeshData> prebuiltMesh)
+{
+    if (vertices.empty() || !Registry::IsAlive(entity) || !ComponentManager::HasComponent<MeshComponent>(entity) ||
+        vertices.size() > UINT_MAX / sizeof(Vertex))
+    {
+        return false;
+    }
+    const UINT byteSize = static_cast<UINT>(vertices.size() * sizeof(Vertex));
+    const uint64_t geometryHash = HashGeometry(vertices.data(), byteSize);
+    ComPtr<ID3D12Resource> buffer;
+    if (!UploadVertexBufferOnly(entity, vertices, geometryHash, false, buffer))
+    {
+        return false;
+    }
+    auto& mesh = ComponentManager::GetComponentUnchecked<MeshComponent>(entity);
+    if (prebuiltMesh != nullptr && prebuiltMesh->VertexCount == mesh.VertexCount && !prebuiltMesh->CpuIndices.empty())
+    {
+        prebuiltMesh->VertexBuffer = mesh.VertexBuffer;
+        prebuiltMesh->VertexBufferView = mesh.VertexBufferView;
+        mesh.NaniteMesh = move(prebuiltMesh);
+    }
+    else
+    {
+        mesh.NaniteMesh.reset();
+    }
+    GpuSceneChanges::Notify(entity, GpuSceneDirtyFlags::Mesh | GpuSceneDirtyFlags::Bounds);
+    return true;
+}
+
+bool PrimitiveGeometry::EnsureChunkPlaneMeshlets(EntityID owner)
+{
+    if (!Registry::IsAlive(owner) || !ComponentManager::HasComponent<MeshComponent>(owner))
+    {
+        return false;
+    }
+    auto& mesh = ComponentManager::GetComponentUnchecked<MeshComponent>(owner);
+    if (mesh.PrimitiveType != static_cast<int>(ObjectType::PLANE) || !mesh.HasLocalBounds || !mesh.VertexBuffer)
+    {
+        return false;
+    }
+    const float halfWidth = mesh.LocalBoundsExtents.x;
+    const float halfDepth = mesh.LocalBoundsExtents.z;
+    if (!(halfWidth > 1e-6f) || !(halfDepth > 1e-6f))
+    {
+        return false;
+    }
+    if (mesh.NaniteMesh != nullptr && mesh.NaniteMesh->VirtualGeometryLODs[0] != nullptr &&
+        mesh.NaniteMesh->VirtualGeometryLODs[0]->Error.empty() &&
+        mesh.NaniteMesh->VirtualGeometryLODs[0]->Hierarchy.Stats.LeafClusters >= kChunkPlaneMinimumLeafClusters)
+    {
+        return false;
+    }
+
+    XMFLOAT4 vertexColor = GetVertexColor(static_cast<Color>(mesh.PrimitiveColor));
+    if (mesh.NaniteMesh != nullptr && !mesh.NaniteMesh->CpuVertices.empty())
+    {
+        vertexColor = mesh.NaniteMesh->CpuVertices.front().Diffuse;
+    }
+
+    auto chunkMesh = BuildChunkPlaneStaticMesh(halfWidth, halfDepth, vertexColor);
+    if (chunkMesh == nullptr || chunkMesh->VirtualGeometryLODs[0] == nullptr ||
+        !chunkMesh->VirtualGeometryLODs[0]->Error.empty())
+    {
+        return false;
+    }
+
+    chunkMesh->VertexBuffer = mesh.VertexBuffer;
+    chunkMesh->VertexBufferView = mesh.VertexBufferView;
+    mesh.NaniteMesh = move(chunkMesh);
+    GpuSceneChanges::Notify(owner, GpuSceneDirtyFlags::Mesh | GpuSceneDirtyFlags::Bounds);
+    return true;
+}
 
 bool PrimitiveGeometry::UploadVertices(EntityID entity, const vector<Vertex>& vertices, bool buildMeshlets)
 {

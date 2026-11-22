@@ -134,4 +134,9 @@ class GpuSceneSlots
     {
         return m_Updates;
     }
+
+    bool HasMoving() const
+    {
+        return !m_Moving.empty();
+    }
 };
