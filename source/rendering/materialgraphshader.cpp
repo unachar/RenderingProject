@@ -186,6 +186,7 @@ namespace MaterialGraphGpu
         constexpr int kDynamicRowStart = kPreviewSlots + kJobRows;
         constexpr int kProgramRows = kPreviewSlots + kJobRows + kDynamicRows;
         constexpr UINT kDynamicResolution = 128;      // 発光の動的ベイクの解像度（GI の光源なので低解像度で十分）
+        constexpr UINT kDynamicOpacityResolution = 256; // 不透明度マスクの動的ベイク（影の輪郭になるので発光より細かく）
         constexpr uint64_t kDynamicKeepFrames = 240;  // 要求されなくなってから解放するまでのフレーム数
         constexpr int kCell = 96;
         constexpr int kCellsPerRow = 16;
@@ -651,9 +652,13 @@ namespace MaterialGraphGpu
         }
         auto& constants = entry.Constants;
         constants = GpuConstants{};
-        constants.Mode = static_cast<uint32_t>(Mode::DynamicEmission);
+        constants.Mode = static_cast<uint32_t>(request.BakeMode);
         constants.ProgramRow = static_cast<uint32_t>(entry.Row);
         constants.Resolution = kDynamicResolution;
+        if (request.BakeMode == Mode::DynamicOpacity)
+        {
+            constants.Resolution = kDynamicOpacityResolution;
+        }
         constants.Time = request.Time;
         constants.ViewCamera[0] = request.Camera[0];
         constants.ViewCamera[1] = request.Camera[1];
@@ -992,12 +997,19 @@ namespace MaterialGraphGpu
         // ---- 発光の動的ベイク（GI / 反射 / Lumen が読む発光テクスチャを焼き直す）
         for (auto* entry : dynamics)
         {
+            // 焼いていない間の状態。発光は PIXEL_SHADER_RESOURCE（RayReflections の前提）。
+            // 不透明度マスクは MegaLights / DXR の影（コンピュート）でも読むので、マテリアルのテクスチャと同じ両方の状態
+            D3D12_RESOURCE_STATES readState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+            if (entry->Constants.Mode == static_cast<uint32_t>(Mode::DynamicOpacity))
+            {
+                readState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+            }
             bool created = false;
             if (!entry->Texture)
             {
                 const auto heap = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_DEFAULT);
-                auto desc = CD3DX12_RESOURCE_DESC::Tex2D(DXGI_FORMAT_R16G16B16A16_FLOAT, kDynamicResolution,
-                                                         kDynamicResolution, 1, 1);
+                const UINT resolution = entry->Constants.Resolution;
+                auto desc = CD3DX12_RESOURCE_DESC::Tex2D(DXGI_FORMAT_R16G16B16A16_FLOAT, resolution, resolution, 1, 1);
                 desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
                 entry->Uav = EditorDescriptors::Allocate();
                 if (!entry->Uav ||
@@ -1020,15 +1032,15 @@ namespace MaterialGraphGpu
             if (!created)
             {
                 auto barrier = CD3DX12_RESOURCE_BARRIER::Transition(
-                    entry->Texture.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                    entry->Texture.Get(), readState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
                 commands->ResourceBarrier(1, &barrier);
             }
             commands->SetComputeRootDescriptorTable(3, entry->Uav->Gpu);
             commands->SetComputeRoot32BitConstants(0, sizeof(GpuConstants) / 4, &entry->Constants, 0);
-            const UINT groups = (kDynamicResolution + 7u) / 8u;
+            const UINT groups = (entry->Constants.Resolution + 7u) / 8u;
             commands->Dispatch(groups, groups, 1);
             auto barrier = CD3DX12_RESOURCE_BARRIER::Transition(
-                entry->Texture.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+                entry->Texture.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, readState);
             commands->ResourceBarrier(1, &barrier);
             entry->InputHash = entry->PendingHash;
             entry->Ready = true;

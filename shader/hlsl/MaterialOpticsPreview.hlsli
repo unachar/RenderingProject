@@ -19,6 +19,11 @@ float3 MaterialStudioEnvironment(float3 direction, float roughness)
 
 float3 MaterialStudioBackdrop(float3 origin, float3 direction)
 {
+    if (SceneRayParameters.x > 0.5f)
+    {
+        // スカイボックス表示中は、背景に見えている環境マップをそのまま透過させる。
+        return SampleEnvironmentLatLong(direction, 0.0f);
+    }
     float3 facing = SafeNormalizeCommon(CameraPos, float3(0, 0, -1));
     float denominator = dot(direction, facing);
     if (abs(denominator) < 1e-5f)
@@ -131,11 +136,50 @@ bool MaterialPreviewExit(float3 p, float3 direction, uint shape, float thickness
     return distance >= 0;
 }
 
+// プレビュー形状（球 / キューブ / 平面）が光線を遮るか。床への影と形状の自己遮蔽に使う。
+// 形状は原点中心の解析形状として扱う（変位マップによるずれは無視する）。
+float MaterialPreviewShadow(float3 position, float3 L)
+{
+    const float startBias = 1e-3f;
+    uint shape = (uint)round(SceneRayParameters.z);
+    if (shape == 1)
+    {
+        float b = dot(position, L);
+        float discriminant = b * b - dot(position, position) + 1.0f;
+        if (discriminant <= 0)
+        {
+            return 1.0f;
+        }
+        float nearHit = -b - sqrt(discriminant);
+        return nearHit > startBias ? 0.0f : 1.0f;
+    }
+    if (shape == 2)
+    {
+        float3 safeDirection = select(abs(L) < 1e-6f, select(L < 0, -1e-6f, 1e-6f), L);
+        float3 inverseDirection = 1.0f / safeDirection;
+        float3 first = (-1.0f - position) * inverseDirection;
+        float3 second = (1.0f - position) * inverseDirection;
+        float3 nearPlanes = min(first, second);
+        float3 farPlanes = max(first, second);
+        float nearHit = max(nearPlanes.x, max(nearPlanes.y, nearPlanes.z));
+        float farHit = min(farPlanes.x, min(farPlanes.y, farPlanes.z));
+        return nearHit > startBias && nearHit < farHit ? 0.0f : 1.0f;
+    }
+    if (shape == 3 && abs(L.z) > 1e-6f)
+    {
+        float hit = -position.z / L.z;
+        float2 p = position.xy + L.xy * hit;
+        return hit > startBias && all(abs(p) <= 1.0f) ? 0.0f : 1.0f;
+    }
+    return 1.0f;
+}
+
 // 環境マップ照明ではなく、単一の解析的なスタジオの直接光を使う。
-float3 MaterialStudioDirect(SurfaceData surface, float3 N, float3 V)
+float3 MaterialStudioDirect(SurfaceData surface, float3 position, float3 N, float3 V)
 {
     const float PI = 3.14159265359f;
     float3 L = normalize(float3(-0.5f, 0.7f, -0.8f));
+    float shadow = MaterialPreviewShadow(position, L);
     float3 H = SafeNormalizeCommon(L + V, N);
     float NoL = saturate(dot(N, L));
     float NoV = max(saturate(dot(N, V)), 1e-4f);
@@ -155,7 +199,7 @@ float3 MaterialStudioDirect(SurfaceData surface, float3 N, float3 V)
     float3 specular = D * G * F / max(4 * NoL * NoV, 1e-5f);
     float3 diffuse =
         (1 - F) * surface.BaseColor * (1 - saturate(surface.Transmission)) * (1 - saturate(surface.Metallic)) / PI;
-    return (specular + diffuse) * NoL * float3(1, 0.96f, 0.9f) * max(SceneRayParameters.y, 0.0f);
+    return (specular + diffuse) * NoL * shadow * float3(1, 0.96f, 0.9f) * max(SceneRayParameters.y, 0.0f);
 }
 
 float3 EvaluateMaterialOpticsPreview(SurfaceData surface, float3 position, float3 viewDir)
@@ -172,7 +216,7 @@ float3 EvaluateMaterialOpticsPreview(SurfaceData surface, float3 position, float
     float3 result;
     if (glassMaterial)
     {
-        result = MaterialStudioDirect(surface, N, viewDir);
+        result = MaterialStudioDirect(surface, position, N, viewDir);
     }
     else
     {
@@ -217,6 +261,6 @@ float3 EvaluateMaterialOpticsPreview(SurfaceData surface, float3 position, float
         return result + surface.Emissive;
     }
     return (1 - metallic) * result + metallic * surface.BaseColor * reflection +
-           MaterialStudioDirect(surface, N, viewDir) + surface.Emissive;
+           MaterialStudioDirect(surface, position, N, viewDir) + surface.Emissive;
 }
 #endif

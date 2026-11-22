@@ -89,6 +89,48 @@ namespace
         geometry.EmissionRevision = texture.Revision;
     }
 
+    // マテリアルグラフの不透明度マスク（Time で動く Dissolve など）でアルファテストの影を落とすとき、
+    // 影レイが読むテクスチャを、マスクをオブジェクトごとに焼き直したテクスチャへ差し替える。
+    // 影レイはグラフを評価できず、差し替えないとベイク時刻のマスク（ほぼ不透明）のまま影が落ちる。
+    void ApplyDynamicShadowMask(RaytracingGeometry& geometry, EntityID entity, size_t slot)
+    {
+        geometry.ShadowTexture.Reset();
+        if (!g_DynamicEmissionView.Valid || !Raytracing::UsesMaterialRayShadows())
+        {
+            return;
+        }
+        if (geometry.ShadowMode != static_cast<UINT>(MaterialShadowMode::AlphaTest))
+        {
+            return;
+        }
+        if (!ComponentManager::HasComponent<MaterialComponent>(entity))
+        {
+            return;
+        }
+        const auto& source = ComponentManager::GetComponentUnchecked<MaterialComponent>(entity);
+        const AssetHandle handle = MaterialManager::SlotHandle(source, slot);
+        MaterialManager::DynamicOpacitySource opacity;
+        if (handle == 0 || !MaterialManager::GetDynamicOpacitySource(handle, opacity))
+        {
+            return;
+        }
+        MaterialGraphGpu::DynamicEmissionRequest request;
+        // 発光の動的ベイクと同じエンティティ + スロットでも別のテクスチャにするため、最上位ビットを立てる
+        constexpr uint64_t kOpacityKeyBit = 1ull << 63;
+        request.Key = kOpacityKeyBit | (static_cast<uint64_t>(entity) << 32) | static_cast<uint64_t>(slot & 0xFFFFFFFFu);
+        request.BakeMode = MaterialGraphGpu::Mode::DynamicOpacity;
+        request.Program = opacity.Program;
+        request.ProgramHash = opacity.Hash;
+        request.UsesTime = opacity.UsesTime;
+        request.Time = g_DynamicEmissionView.Time;
+        MaterialGraphGpu::DynamicEmissionTexture texture;
+        if (!MaterialGraphGpu::RequestDynamicEmission(request, texture) || !texture.Texture)
+        {
+            return; // まだ焼けていない：このフレームは従来のベイク済みテクスチャ
+        }
+        geometry.ShadowTexture = texture.Texture;
+    }
+
     void SetMaterial(RaytracingGeometry& geometry, EntityID entity, int modelTexture = -1, size_t slot = 0)
     {
         geometry.MediumID = static_cast<UINT>(entity);
@@ -185,6 +227,7 @@ namespace
             TextureManager::TouchTexture(geometry.TextureIndex);
             geometry.TextureResidentMip = TextureManager::GetTextureResidentMip(geometry.TextureIndex);
         }
+        ApplyDynamicShadowMask(geometry, entity, slot);
     }
 
     bool IsRayGeometryVisible(const MaterialComponent& material)

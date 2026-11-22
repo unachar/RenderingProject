@@ -24,6 +24,19 @@ void main(float4 position : SV_POSITION, float2 uv : TEXCOORD, float vertexOpaci
     clip((float)shadowMode - 0.5f);
     clip(2.5f - (float)shadowMode);
 
+    // Masked：アセットマテリアルのベーステクスチャ（グラフのベイク結果を含む）のアルファで、色パスと同じ
+    // 閾値（Surface.w）で切り抜く。ApplyAssetMaterial の中で clip される。
+    // （以前は ConstantBuffer3D の UseTexture / t0 だけを見ていたため、アセットのテクスチャが影に効かなかった）
+    if (MGSPEC_SURFACE(material.Textures.w & 3u) == 1u)
+    {
+        float4 maskColor = float4(1, 1, 1, 1);
+        float maskMetallic = Metallic;
+        float maskRoughness = Roughness;
+        float4 maskEmissionAO;
+        ApplyAssetMaterial(material, uv, MaterialSampler, maskColor, maskMetallic, maskRoughness, maskEmissionAO,
+                           2u | 4u | 8u);
+    }
+
     // マテリアルグラフの不透明度（Dissolve など）も影に反映する。
     // 色パスと同じグラフ（3D 位置で評価）を評価し、Masked は Opacity Mask のしきい値で、
     // Transparent は Opacity を不透明度に掛けて影から抜く。

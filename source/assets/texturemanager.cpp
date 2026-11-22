@@ -208,6 +208,23 @@ HRESULT LoadImageFromFile(const wchar_t* wPath, TexMetadata& metadata, ScratchIm
         // Material shaders currently bind Texture2D, not array/cube views.
         return SUCCEEDED(loaded) && metadata.arraySize != 1 ? E_NOTIMPL : loaded;
     }
+    if (ext == ".hdr")
+    {
+        // Radiance HDR（環境マップ）。32bit float は帯域が大きいので half float に落とす（BC 圧縮の対象外）。
+        ScratchImage source;
+        HRESULT loaded = LoadFromHDRFile(wPath, &metadata, source);
+        if (FAILED(loaded))
+        {
+            return loaded;
+        }
+        loaded = Convert(*source.GetImage(0, 0, 0), DXGI_FORMAT_R16G16B16A16_FLOAT, TEX_FILTER_DEFAULT,
+                         TEX_THRESHOLD_DEFAULT, image);
+        if (SUCCEEDED(loaded))
+        {
+            metadata = image.GetMetadata();
+        }
+        return loaded;
+    }
 
     HRESULT hr = LoadFromWICFile(wPath, WIC_FLAGS_NONE, &metadata, image);
     if (FAILED(hr))

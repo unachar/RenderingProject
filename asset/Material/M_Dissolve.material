@@ -21,10 +21,10 @@
     "emissiveColor" : 
     [
       1.0,
-      1.0,
-      1.0
+      0.0,
+      0.0
     ],
-    "emissiveIntensity" : 1.0,
+    "emissiveIntensity" : 0.96391755342483521,
     "ior" : 1.5,
     "metallic" : 0.0,
     "normalScale" : 1.0,
@@ -54,7 +54,7 @@
   {
     "ao" : "guid:0000000000000000",
     "baseColor" : "guid:12ae561d58c78ed9",
-    "emissive" : "guid:eb1ecc484ae04da9",
+    "emissive" : "guid:0000000000000000",
     "height" : "guid:0000000000000000",
     "metallicRoughness" : "guid:0000000000000000",
     "normal" : "guid:0000000000000000"

@@ -1182,7 +1182,14 @@ XMFLOAT4 g_PreviousShadowDistances{};
             // z = 影のアルファテストのしきい値、w = 影のモード（0〜3）+ 4（両面）。RayShadowMaterial.hlsli が読む
             m.OpticalExtra = {g.TransmissionRoughness, g.Fresnel, g.ShadowCutoff,
                               static_cast<float>((g.ShadowMode & 3u) + (g.TwoSidedShadow ? 4u : 0u))};
-            m.Flags = {g.MediumID, static_cast<UINT>(g.Texture != nullptr),
+            // 影レイ / ガラスが読むベーステクスチャ。グラフの不透明度マスクを動的ベイクしていれば、そちらを読む
+            const ComPtr<ID3D12Resource>& surfaceTexture = g.ShadowTexture ? g.ShadowTexture : g.Texture;
+            UINT surfaceResidentMip = g.TextureResidentMip;
+            if (g.ShadowTexture)
+            {
+                surfaceResidentMip = 0;
+            }
+            m.Flags = {g.MediumID, static_cast<UINT>(surfaceTexture != nullptr),
                        g.Indices ? g.IndexCount / 3 : g.VertexView.SizeInBytes / g.VertexView.StrideInBytes / 3,
                        static_cast<UINT>(g.UsesAssetMaterial)};
             meshes[i] = m;
@@ -1204,7 +1211,7 @@ XMFLOAT4 g_PreviousShadowDistances{};
             }
             D3D12_SHADER_RESOURCE_VIEW_DESC tex{};
             tex.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-            tex.Format = g.Texture ? g.Texture->GetDesc().Format : DXGI_FORMAT_R8G8B8A8_UNORM;
+            tex.Format = surfaceTexture ? surfaceTexture->GetDesc().Format : DXGI_FORMAT_R8G8B8A8_UNORM;
             tex.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
             switch (tex.Format)
             {
@@ -1232,16 +1239,16 @@ XMFLOAT4 g_PreviousShadowDistances{};
                 default:
                     break;
             }
-            tex.Texture2D.MipLevels = g.Texture ? g.Texture->GetDesc().MipLevels : 1;
-            tex.Texture2D.ResourceMinLODClamp = static_cast<float>(g.TextureResidentMip);
-            if (!cached.Valid || cached.Texture.Get() != g.Texture.Get() || cached.ResidentMip != g.TextureResidentMip)
+            tex.Texture2D.MipLevels = surfaceTexture ? surfaceTexture->GetDesc().MipLevels : 1;
+            tex.Texture2D.ResourceMinLODClamp = static_cast<float>(surfaceResidentMip);
+            if (!cached.Valid || cached.Texture.Get() != surfaceTexture.Get() || cached.ResidentMip != surfaceResidentMip)
             {
-                g_Device->CreateShaderResourceView(g.Texture.Get(), &tex, Cpu(start + 1 + 2 * kMaximumInstances + i));
+                g_Device->CreateShaderResourceView(surfaceTexture.Get(), &tex, Cpu(start + 1 + 2 * kMaximumInstances + i));
             }
             cached.Vertices = g.Vertices;
             cached.Indices = g.Indices;
-            cached.Texture = g.Texture;
-            cached.ResidentMip = g.TextureResidentMip;
+            cached.Texture = surfaceTexture;
+            cached.ResidentMip = surfaceResidentMip;
             cached.Valid = true;
         }
         frame.GlassMetadata->Unmap(0, nullptr);

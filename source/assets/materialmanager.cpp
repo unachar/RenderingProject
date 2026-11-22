@@ -468,6 +468,8 @@ namespace
         runtime.GraphValueKey = 0;
         runtime.GraphValuesStable = false;
         runtime.GraphTexels.clear();
+        runtime.GraphOpacityTexels.clear();
+        runtime.GraphOpacityHash = 0;
         runtime.GraphUsesView = false;
         runtime.GraphEmissionUsesView = false;
         runtime.GraphEmissionUsesTime = false;
@@ -603,6 +605,15 @@ void MaterialManager::SetGraphProgram(AssetHandle handle, const MaterialGraph* g
         runtime.GraphEmissionUsesTime = emission.UsesTime;
         runtime.GraphEmissionHash = emission.Hash;
     }
+    // 出力レジスタ Out1（テクセル 2）の z = Opacity Mask（-1 = 未接続）。MaterialGraphVM.hlsli と同じ並び
+    runtime.GraphOpacityTexels.clear();
+    runtime.GraphOpacityHash = 0;
+    const bool opacityMaskConnected = program.Texels.size() > 2 && program.Texels[2][2] >= 0.0f;
+    if (opacityMaskConnected)
+    {
+        runtime.GraphOpacityTexels = program.Texels;
+        runtime.GraphOpacityHash = program.Hash;
+    }
     if (runtime.GraphProgramSrv < 0)
     {
         runtime.GraphProgramSrv =
@@ -663,6 +674,19 @@ bool MaterialManager::GetDynamicEmissionSource(AssetHandle handle, DynamicEmissi
     source.Hash = runtime->GraphEmissionHash;
     source.UsesTime = runtime->GraphEmissionUsesTime;
     source.UsesView = runtime->GraphEmissionUsesView;
+    return true;
+}
+
+bool MaterialManager::GetDynamicOpacitySource(AssetHandle handle, DynamicOpacitySource& source)
+{
+    const auto* runtime = FindRuntime(handle);
+    if (!runtime || !runtime->GraphActive || !runtime->GraphPublished || runtime->GraphOpacityTexels.empty())
+    {
+        return false;
+    }
+    source.Program = &runtime->GraphOpacityTexels;
+    source.Hash = runtime->GraphOpacityHash;
+    source.UsesTime = runtime->GraphUsesTime;
     return true;
 }
 

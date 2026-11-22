@@ -53,6 +53,8 @@ namespace MaterialGraphGpu
         Bake = 3,
         BakeNode = 4,
         DynamicEmission = 5,
+        // 不透明度マスクの動的ベイク（DXR の影レイ用）。RGBA16F の a にマスク、rgb は 1
+        DynamicOpacity = 6,
     };
 
     // ---- プレビュー（UI スレッド）
@@ -105,6 +107,8 @@ namespace MaterialGraphGpu
     struct DynamicEmissionRequest
     {
         uint64_t Key = 0;              // (エンティティ << 32) | スロット
+        // DynamicEmission（発光）または DynamicOpacity（不透明度マスク。影レイ用）。Key は用途ごとに分けること
+        Mode BakeMode = Mode::DynamicEmission;
         const Texels* Program = nullptr;
         uint64_t ProgramHash = 0;
         bool UsesTime = false;

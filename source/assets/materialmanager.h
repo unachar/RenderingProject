@@ -41,6 +41,9 @@ struct MaterialRuntime
     uint64_t GraphEmissionHash = 0;
     bool GraphEmissive = false;                    // Material Output の Emissive が繋がっている
     std::vector<std::array<float, 4>> GraphTexels; // 発光だけを評価する動的ベイク用プログラム
+    // 不透明度マスクの動的ベイク用（描画時評価と同じプログラム全体）。Opacity Mask が繋がっていないときは空
+    std::vector<std::array<float, 4>> GraphOpacityTexels;
+    uint64_t GraphOpacityHash = 0;
     bool GraphActive = false;                      // プログラムあり（コンパイル成功）
     bool GraphPublished = false; // Binding.GraphProgramID に反映済み
     bool GraphChecked = false;   // .graph.json を読んだ / エディターから受け取った
@@ -124,6 +127,14 @@ class MaterialManager
         bool UsesView = false;
     };
     static bool GetDynamicEmissionSource(AssetHandle handle, DynamicEmissionSource& source);
+    // 不透明度マスクがグラフで決まる（Opacity Mask が繋がっている）グラフ。DXR の影レイ用にマスクを焼き直す対象
+    struct DynamicOpacitySource
+    {
+        const std::vector<std::array<float, 4>>* Program = nullptr;
+        uint64_t Hash = 0;
+        bool UsesTime = false;
+    };
+    static bool GetDynamicOpacitySource(AssetHandle handle, DynamicOpacitySource& source);
     // グラフが参照するテクスチャを読み込み、マテリアルのテクスチャ表の番号（0〜511、失敗は -1）を返す
     static int ResolveGraphTexture(AssetHandle texture, MaterialSamplerType sampler);
     // マテリアルごとの専用シェーダーを使える（プログラムを公開済みの）グラフ

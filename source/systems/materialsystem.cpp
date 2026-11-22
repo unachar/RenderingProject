@@ -68,6 +68,13 @@ bool MaterialSystem::CastsShadowInPass(const MaterialComponent& material, bool t
             (mode != MaterialShadowMode::Opaque && !Raytracing::UsesMaterialRayShadows()));
 }
 
+bool MaterialSystem::UsesGraphShadowMask(const MaterialComponent& material)
+{
+    const bool hasRuntimeGraph = material.GraphProgramID >= 0;
+    const bool alphaTestShadow = ResolveShadowMode(material) == MaterialShadowMode::AlphaTest;
+    return hasRuntimeGraph && alphaTestShadow;
+}
+
 bool MaterialSystem::IsReceivingPostProcess(EntityID entity)
 {
     if (ComponentManager::HasComponent<SpriteComponent>(entity))

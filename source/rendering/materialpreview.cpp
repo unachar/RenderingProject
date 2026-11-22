@@ -58,7 +58,6 @@ namespace
         float Pitch = 0.2f;
         float Distance = 4.5f;
         float LightIntensity = 2.0f;
-        bool SceneEnvironment = false;
         string Error;
         ComPtr<ID3D12Resource> Target;
         ComPtr<ID3D12Resource> Depth;
@@ -77,6 +76,17 @@ namespace
         array<ComPtr<ID3D12PipelineState>, 24> Pipelines;
         array<ComPtr<ID3D12PipelineState>, 2> DebugPipelines;
         ID3D12PipelineState* DebugPipeline(bool wireframe);
+
+        // マテリアルエディターのスタジオ（スカイボックス + 床）。サムネイル / アニメーションでは使わない。
+        int EnvironmentTexture = -1;
+        ComPtr<ID3D12Resource> FloorVertices;
+        D3D12_VERTEX_BUFFER_VIEW FloorView{};
+        ComPtr<ID3D12Resource> FloorConstants;
+        uint8_t* MappedFloorConstants = nullptr;
+        ComPtr<ID3D12PipelineState> SkyPipelineState;
+        bool IsStudio() const { return SrvIndex == g_kMATERIAL_PREVIEW_SRV_INDEX; }
+        bool InitializeStudio();
+        ID3D12PipelineState* SkyPipeline();
 
         D3D12_CPU_DESCRIPTOR_HANDLE CpuSrv() const
         {
@@ -227,6 +237,33 @@ namespace
         return vertices;
     }
 
+    // プレビュー形状（-1〜1 の範囲）の真下に置く床。物体の底面と Z ファイティングしないよう少し下げる。
+    constexpr float floorHeight = -1.002f;
+    constexpr float floorHalfExtent = 4.0f;
+    constexpr float floorTextureRepeat = 4.0f;
+
+    vector<StaticModelVertex> MakeFloorGeometry()
+    {
+        const auto corner = [](float x, float z) {
+            return Vertex(x * floorHalfExtent, floorHeight, z * floorHalfExtent, 0, 1, 0,
+                          (x + 1.0f) * 0.5f * floorTextureRepeat, (1.0f - z) * 0.5f * floorTextureRepeat);
+        };
+        vector<StaticModelVertex> vertices;
+        Triangle(vertices, corner(-1, -1), corner(1, -1), corner(1, 1));
+        Triangle(vertices, corner(-1, -1), corner(1, 1), corner(-1, 1));
+        return vertices;
+    }
+
+    MaterialComponent MakeFloorMaterial()
+    {
+        MaterialComponent floor;
+        floor.BaseColor = {0.45f, 0.45f, 0.45f, 1.0f};
+        floor.Metallic = 0.0f;
+        floor.Roughness = 0.8f;
+        floor.AssetCull = MaterialCull::Back; // 床の下からはスカイが見えるようにする。
+        return floor;
+    }
+
     bool PreviewState::Initialize()
     {
         if (Target)
@@ -335,6 +372,48 @@ namespace
             Vertices[shape]->Unmap(0, nullptr);
             Views[shape] = {Vertices[shape]->GetGPUVirtualAddress(), bytes, sizeof(StaticModelVertex)};
         }
+        if (IsStudio() && !InitializeStudio())
+        {
+            Target.Reset();
+            return false;
+        }
+        return true;
+    }
+
+    bool PreviewState::InitializeStudio()
+    {
+        auto* device = GraphicsDevice::GetDevice();
+        const auto uploadHeap = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_UPLOAD);
+        const auto floor = MakeFloorGeometry();
+        const UINT floorBytes = static_cast<UINT>(floor.size() * sizeof(StaticModelVertex));
+        const auto floorDescription = CD3DX12_RESOURCE_DESC::Buffer(floorBytes);
+        void* mappedFloor = nullptr;
+        if (FAILED(device->CreateCommittedResource(&uploadHeap, D3D12_HEAP_FLAG_NONE, &floorDescription,
+                                                   D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                                   IID_PPV_ARGS(&FloorVertices))) ||
+            FAILED(FloorVertices->Map(0, nullptr, &mappedFloor)))
+        {
+            Error = "Failed to create preview floor mesh";
+            return false;
+        }
+        memcpy(mappedFloor, floor.data(), floorBytes);
+        FloorVertices->Unmap(0, nullptr);
+        FloorView = {FloorVertices->GetGPUVirtualAddress(), floorBytes, sizeof(StaticModelVertex)};
+
+        // 床のマテリアル定数は物体と別のバッファに置く（同じフレームで両方を描くため）。
+        const auto constantsDescription =
+            CD3DX12_RESOURCE_DESC::Buffer(RendererState::g_kPBR_CB_ALIGNED_SIZE * RendererState::g_kFRAME_COUNT);
+        if (FAILED(device->CreateCommittedResource(&uploadHeap, D3D12_HEAP_FLAG_NONE, &constantsDescription,
+                                                   D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                                   IID_PPV_ARGS(&FloorConstants))) ||
+            FAILED(FloorConstants->Map(0, nullptr, reinterpret_cast<void**>(&MappedFloorConstants))))
+        {
+            Error = "Failed to create preview floor constants";
+            return false;
+        }
+
+        // スカイボックス兼 IBL の環境マップ（緯度経度の HDR）。
+        EnvironmentTexture = TextureManager::LoadTexture("asset\\model\\sky\\debris_basement_corridor_1k.hdr");
         return true;
     }
 
@@ -570,6 +649,51 @@ namespace
         }
         return pipeline.Get();
     }
+
+    ID3D12PipelineState* PreviewState::SkyPipeline()
+    {
+        if (SkyPipelineState)
+        {
+            return SkyPipelineState.Get();
+        }
+        ComPtr<ID3DBlob> vertex;
+        ComPtr<ID3DBlob> pixel;
+        constexpr auto path = L"shader/hlsl/MaterialPreviewSky.hlsl";
+        if (FAILED(D3DCompileFromFile(path, nullptr, D3D_COMPILE_STANDARD_FILE_INCLUDE, "VSMain", "vs_5_1",
+                                      0, 0, vertex.GetAddressOf(), nullptr)) ||
+            FAILED(D3DCompileFromFile(path, nullptr, D3D_COMPILE_STANDARD_FILE_INCLUDE, "PSMain", "ps_5_1",
+                                      0, 0, pixel.GetAddressOf(), nullptr)))
+        {
+            Error = "スカイボックスのシェーダーをコンパイルできません";
+            return nullptr;
+        }
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC desc{};
+        desc.pRootSignature = ShaderPipelines::GetModelRootSignature();
+        desc.VS = CD3DX12_SHADER_BYTECODE(vertex.Get());
+        desc.PS = CD3DX12_SHADER_BYTECODE(pixel.Get());
+        desc.RasterizerState = CD3DX12_RASTERIZER_DESC(D3D12_DEFAULT);
+        desc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE; // カメラは立方体の内側にある。
+        // 背景として最初に描くので、深度は読み書きしない。
+        desc.DepthStencilState = CD3DX12_DEPTH_STENCIL_DESC(D3D12_DEFAULT);
+        desc.DepthStencilState.DepthEnable = FALSE;
+        desc.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+        desc.BlendState = CD3DX12_BLEND_DESC(D3D12_DEFAULT);
+        desc.SampleMask = UINT_MAX;
+        desc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        desc.NumRenderTargets = 1;
+        desc.RTVFormats[0] = Target->GetDesc().Format;
+        desc.DSVFormat = DXGI_FORMAT_D32_FLOAT;
+        desc.SampleDesc.Count = 1;
+        const D3D12_INPUT_ELEMENT_DESC layout[] = {
+            {"POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0}};
+        desc.InputLayout = {layout, 1};
+        if (FAILED(PersistentPsoCache::Graphics(GraphicsDevice::GetDevice(), desc, SkyPipelineState)))
+        {
+            Error = "スカイボックスのパイプラインを作成できません";
+            return nullptr;
+        }
+        return SkyPipelineState.Get();
+    }
 } // 名前空間
 
 void MaterialPreview::SetVisible(bool visible)
@@ -608,20 +732,6 @@ void MaterialPreview::DrawControls()
         }
     }
 
-    const bool glassMaterial =
-        preview.Material != 0 && MaterialManager::GetRuntime(preview.Material).Binding.Transmission > 0.0f;
-    ImGui::BeginDisabled(glassMaterial);
-    ImGui::Checkbox("IBL（シーン環境光）", &preview.SceneEnvironment);
-    ImGui::EndDisabled();
-    if (glassMaterial)
-    {
-        ImGui::SetItemTooltip(
-            "IBL is disabled for transmissive glass. Direct lighting and refracted background remain enabled.");
-    }
-    else
-    {
-        ImGui::SetItemTooltip("シーンの空 / 環境マップで照らします（反射・金属の見え方を確認できます）");
-    }
     ImGui::SetNextItemWidth((std::max)(80.0f, ImGui::GetContentRegionAvail().x * 0.6f));
     ImGui::SliderFloat("ライト", &preview.LightIntensity, 0, 5);
     if (ImGui::Button("カメラをリセット"))
@@ -713,6 +823,71 @@ namespace
         return constants;
     }
 
+    void WriteMaterialDrawConstants(const PreviewState& preview, const MaterialComponent& material,
+                                    ConstantBuffer3D& constants)
+    {
+        constants.UseTexture = material.UseTexture;
+        constants.UseNormalMap = material.NormalMapID >= 0;
+        constants.MaterialMode = 1;
+        constants.ShaderClass = static_cast<int>(material.ShaderClass);
+        constants.MaterialMetallic = material.Metallic;
+        constants.MaterialRoughness = material.Roughness;
+        constants.MaterialFresnel = material.Fresnel;
+        constants.MaterialAlpha = material.Alpha;
+        constants.ViewportSize = {static_cast<float>(preview.Size), static_cast<float>(preview.Size)};
+        constants.MaterialIsTransparent = material.IsTransparent;
+    }
+
+    // スタジオの背景（スカイボックス）と床を、物体より先に描く。
+    // ライト・光学定数・t6（環境マップ）は呼び出し側で設定済みであること。
+    bool DrawStudioBackground(PreviewState& preview)
+    {
+        static const MaterialComponent floorMaterial = MakeFloorMaterial();
+        auto* skyPipeline = preview.SkyPipeline();
+        auto* floorPipeline = preview.Pipeline(floorMaterial);
+        if (!skyPipeline || !floorPipeline)
+        {
+            return false;
+        }
+        const auto skyConstants = FrameConstants::AllocateTransientConstantBuffer(PreviewCameraConstants(preview));
+        auto floorCamera = PreviewCameraConstants(preview);
+        WriteMaterialDrawConstants(preview, floorMaterial, floorCamera);
+        const auto floorConstants = FrameConstants::AllocateTransientConstantBuffer(floorCamera);
+        if (!skyConstants.ptr || !floorConstants.ptr)
+        {
+            preview.Error = "Preview frame constant budget exhausted";
+            return false;
+        }
+        auto* commands = GraphicsDevice::GetCommandList();
+
+        // スカイボックス：キューブ形状の頂点をカメラ中心の向きとして使う。
+        commands->SetPipelineState(skyPipeline);
+        commands->SetGraphicsRootDescriptorTable(0, skyConstants);
+        const auto& skyView = preview.Views[1];
+        commands->IASetVertexBuffers(0, 1, &skyView);
+        commands->IASetIndexBuffer(nullptr);
+        commands->DrawInstanced(skyView.SizeInBytes / skyView.StrideInBytes, 1, 0, 0);
+
+        // 床：物体と同じ本番 PBR シェーダー・同じライト / IBL で描く（影はシェーダーで形状から求める）。
+        commands->SetPipelineState(floorPipeline);
+        commands->SetGraphicsRootDescriptorTable(0, floorConstants);
+        if (!MaterialBindings::SetPreviewMaterial(floorMaterial, preview.FloorConstants.Get(),
+                                                  FrameConstants::g_kTEXTURE_SRV_START_INDEX, 0, 1,
+                                                  preview.MappedFloorConstants))
+        {
+            return false;
+        }
+        const auto heap = FrameConstants::GetCbvHeap()->GetGPUDescriptorHandleForHeapStart();
+        const auto increment = FrameConstants::GetCbvIncrementSize();
+        const auto defaultTexture =
+            CD3DX12_GPU_DESCRIPTOR_HANDLE(heap, TextureManager::GetDefaultTextureIndex(), increment);
+        commands->SetGraphicsRootDescriptorTable(1, defaultTexture);
+        commands->SetGraphicsRootDescriptorTable(6, defaultTexture);
+        commands->IASetVertexBuffers(0, 1, &preview.FloorView);
+        commands->DrawInstanced(preview.FloorView.SizeInBytes / preview.FloorView.StrideInBytes, 1, 0, 0);
+        return true;
+    }
+
     bool RenderPreview(PreviewState& preview, const MaterialComponent& material, UINT firstVertex = 0,
                        UINT vertexCount = 0, UINT partIndex = 0, UINT partCount = 1, const MeshData* mesh = nullptr,
                        const D3D12_VERTEX_BUFFER_VIEW* weights = nullptr, bool wireframe = false, bool showWeights = false,
@@ -745,7 +920,6 @@ namespace
         commands->RSSetViewports(1, &viewport);
         commands->RSSetScissorRects(1, &scissor);
         ScenePasses::BeginPass(ShaderPipelines::GetModelRootSignature(), D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-        commands->SetPipelineState(pipeline);
         auto* lights =
             reinterpret_cast<XMFLOAT4*>(preview.MappedLights + GraphicsDevice::GetFrameIndex() * constantBytes);
         memset(lights, 0, constantBytes);
@@ -774,14 +948,16 @@ namespace
         auto* optics =
             reinterpret_cast<XMFLOAT4*>(preview.MappedOpticsGlobals + GraphicsDevice::GetFrameIndex() * 2816);
         memset(optics, 0, 2816);
-        if (preview.SrvIndex == RendererState::g_kMATERIAL_PREVIEW_SRV_INDEX)
+        if (preview.IsStudio())
         {
-            optics[1] = {preview.SceneEnvironment && material.Transmission <= 0.0f ? 1.0f : 0.0f,
-                         preview.LightIntensity, static_cast<float>(preview.Shape + 1), 1.0f};
+            // x：環境マップ（IBL）を使う。ガラスも背景のスカイボックスを透過して見せる。
+            const bool environmentReady = preview.EnvironmentTexture >= 0;
+            optics[1] = {environmentReady ? 1.0f : 0.0f, preview.LightIntensity,
+                         static_cast<float>(preview.Shape + 1), 1.0f};
             if (MaterialValidation::Enabled() && ImGui::GetFrameCount() <= 4)
             {
                 WriteGraphicsLog("Material preview draw: frame=%d light=%.3f environment=%d material=%llu\n",
-                                 ImGui::GetFrameCount(), preview.LightIntensity, preview.SceneEnvironment,
+                                 ImGui::GetFrameCount(), preview.LightIntensity, environmentReady ? 1 : 0,
                                  material.RuntimeHandle);
             }
         }
@@ -789,6 +965,20 @@ namespace
                                                             GraphicsDevice::GetFrameIndex() * 2816);
         commands->SetGraphicsRootConstantBufferView(26, zeroAddress);
         commands->SetGraphicsRootConstantBufferView(27, zeroAddress);
+        const auto heap = FrameConstants::GetCbvHeap()->GetGPUDescriptorHandleForHeapStart();
+        const auto increment = FrameConstants::GetCbvIncrementSize();
+        // t6：スタジオはスカイボックスの HDR で常に IBL を当てる。サムネイル等は環境光なし（既定テクスチャ）。
+        int environment = TextureManager::GetDefaultTextureIndex();
+        if (preview.IsStudio() && preview.EnvironmentTexture >= 0)
+        {
+            environment = preview.EnvironmentTexture;
+        }
+        commands->SetGraphicsRootDescriptorTable(7, CD3DX12_GPU_DESCRIPTOR_HANDLE(heap, environment, increment));
+        if (preview.IsStudio() && partIndex == 0)
+        {
+            DrawStudioBackground(preview); // 失敗時は Error に理由が入り、物体だけを描く。
+        }
+        commands->SetPipelineState(pipeline);
         auto constants = PreviewCameraConstants(preview);
         constants.MaterialPadding = showWeights ? 1.0f : 0.0f;
         if (wireframe)
@@ -796,16 +986,7 @@ namespace
             // The preview debug shader uses the outline color slot for its wireframe tint.
             constants.ToonOutlineColor = {wireframeColor.x, wireframeColor.y, wireframeColor.z, 1.0f};
         }
-        constants.UseTexture = material.UseTexture;
-        constants.UseNormalMap = material.NormalMapID >= 0;
-        constants.MaterialMode = 1;
-        constants.ShaderClass = static_cast<int>(material.ShaderClass);
-        constants.MaterialMetallic = material.Metallic;
-        constants.MaterialRoughness = material.Roughness;
-        constants.MaterialFresnel = material.Fresnel;
-        constants.MaterialAlpha = material.Alpha;
-        constants.ViewportSize = {static_cast<float>(preview.Size), static_cast<float>(preview.Size)};
-        constants.MaterialIsTransparent = material.IsTransparent;
+        WriteMaterialDrawConstants(preview, material, constants);
         const auto drawConstants = FrameConstants::AllocateTransientConstantBuffer(constants);
         if (!drawConstants.ptr)
         {
@@ -832,8 +1013,6 @@ namespace
         {
             MaterialBindings::SetMaterial(g_kINVALID_ENTITY, material);
         }
-        const auto heap = FrameConstants::GetCbvHeap()->GetGPUDescriptorHandleForHeapStart();
-        const auto increment = FrameConstants::GetCbvIncrementSize();
         int albedo = TextureManager::GetDefaultTextureIndex();
         int normal = albedo;
         if (material.TextureID >= 0)
@@ -846,11 +1025,6 @@ namespace
         }
         commands->SetGraphicsRootDescriptorTable(1, CD3DX12_GPU_DESCRIPTOR_HANDLE(heap, albedo, increment));
         commands->SetGraphicsRootDescriptorTable(6, CD3DX12_GPU_DESCRIPTOR_HANDLE(heap, normal, increment));
-        if (!preview.SceneEnvironment || material.Transmission > 0.0f)
-        {
-            commands->SetGraphicsRootDescriptorTable(
-                7, CD3DX12_GPU_DESCRIPTOR_HANDLE(heap, TextureManager::GetDefaultTextureIndex(), increment));
-        }
         if (mesh)
         {
             commands->IASetVertexBuffers(0, 1, &mesh->VertexBufferView);
@@ -892,6 +1066,10 @@ void MaterialPreview::Render()
         {
             TextureManager::TouchTexture(texture);
         }
+    }
+    if (preview.EnvironmentTexture >= 0)
+    {
+        TextureManager::TouchTexture(preview.EnvironmentTexture); // ストリーミングで高解像度のミップを保つ。
     }
     const auto vertices = preview.DisplacementView(runtime.Editing);
     RenderPreview(preview, runtime.Binding, 0, 0, 0, 1, nullptr, nullptr, false, false, {}, &vertices);
@@ -1171,8 +1349,7 @@ bool ThumbnailPreviewContext::Initialize(UINT size, UINT descriptorIndex)
 {
     auto& state = m_Impl->State;
     state.Size = size;
-    state.SrvIndex = descriptorIndex;
-    state.SceneEnvironment = false;
+    state.SrvIndex = descriptorIndex; // マテリアルエディター以外の番号なので、スカイ / 床 / IBL は付かない。
     const auto sphereFit = FitThumbnailCamera(1.0f);
     state.Distance = sphereFit.Distance;
     state.Near = sphereFit.Near;

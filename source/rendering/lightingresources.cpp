@@ -233,9 +233,38 @@ namespace
                                               max(0.0f, min(1.0f, atmosphere.LightShaftBlur)));
     }
 
+    // 時刻で変わるマテリアルグラフ（Dissolve など）が影の形を決めるか。位置が動かなくても影は毎フレーム変わる。
+    bool HasTimeAnimatedShadowShape(EntityID entity)
+    {
+        if (!ComponentManager::HasComponent<MaterialComponent>(entity))
+        {
+            return false;
+        }
+        const auto& source = ComponentManager::GetComponentUnchecked<MaterialComponent>(entity);
+        const size_t slotCount = max(size_t(1), source.MaterialSlots.size());
+        for (size_t slot = 0; slot < slotCount; ++slot)
+        {
+            const auto& material = MaterialManager::Resolve(source, slot);
+            if (material.RuntimeHandle == 0 || !MaterialSystem::UsesGraphShadowMask(material))
+            {
+                continue;
+            }
+            if (MaterialManager::GetRuntime(material.RuntimeHandle).GraphUsesTime)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
     bool IsMovingShadowCaster(EntityID entity)
     {
         if (ComponentManager::HasComponent<AnimationModelComponent>(entity) || VertexDeformation::IsRequested(entity))
+        {
+            return true;
+        }
+        // 静的シャドウキャッシュ（Stationary）に入れると、最初に描いた形のまま止まってしまう
+        if (HasTimeAnimatedShadowShape(entity))
         {
             return true;
         }

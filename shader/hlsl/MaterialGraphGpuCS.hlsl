@@ -13,7 +13,7 @@
 cbuffer GraphGpuConstants : register(b0)
 {
     uint g_Mode;        // 0 ノード（平面）, 1 ノード（球）, 2 Material Output（球）, 3 ベイク, 4 ノードを焼く,
-                        // 5 発光の動的ベイク
+                        // 5 発光の動的ベイク, 6 不透明度マスクの動的ベイク（DXR の影レイ用）
     uint g_ProgramRow;  // プログラム表の行
     uint g_CellX;       // 出力先の左上（プレビューの表）
     uint g_CellY;
@@ -329,6 +329,28 @@ void main(uint3 id : SV_DispatchThreadID)
         float3 e = dynamicGraph.Emissive;
         e = float3(isfinite(e.x) ? max(e.x, 0) : 0, isfinite(e.y) ? max(e.y, 0) : 0, isfinite(e.z) ? max(e.z, 0) : 0);
         BakeOutput[uint3(p, 0)] = float4(min(e, 65504.0f), 1);
+        return;
+    }
+    if (g_Mode == 6u)
+    {
+        // 不透明度マスクの動的ベイク（DXR の影レイ用）：通常のベイクと同じ点で、時刻だけ実際の値にする。
+        // 影レイは BaseColor × テクスチャのアルファをしきい値と比べるので、rgb は 1、a にマスクを書く。
+        // マスクの選び方は ShadowMapPS（ラスターの影）と同じ
+        MaterialGraphVmOutput maskGraph = EvaluateEditorGraph(pt);
+        float mask = 1.0f;
+        if (maskGraph.Out1.z >= 0)
+        {
+            mask = maskGraph.OpacityMask;
+        }
+        else if (maskGraph.Out0.x >= 0)
+        {
+            mask = maskGraph.BaseColor.a;
+        }
+        if (!isfinite(mask))
+        {
+            mask = 1.0f;
+        }
+        BakeOutput[uint3(p, 0)] = float4(1, 1, 1, saturate(mask));
         return;
     }
     MaterialGraphVmOutput graph = EvaluateEditorGraph(pt);
