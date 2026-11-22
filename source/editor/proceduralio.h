@@ -19,9 +19,6 @@ namespace ProceduralIO
     };
     bool SaveImageFile(const std::filesystem::path& path, const ProcStudio::Image& image, Encoding encoding,
                        std::string& error);
-    // 16 ビットの単一チャンネル（高さ）を保存する。大きな高さマップ（16384 など）を float4 の画像にせず書き出す
-    bool SaveHeight16File(const std::filesystem::path& path, int width, int height, const std::vector<uint16_t>& pixels,
-                          std::string& error);
     // WIC / DDS / TGA / HDR 画像に対応。3D DDS は先頭スライスを返す（ボリュームには LoadVolume を使う）。
     // srgbEncoded: 非 null なら、ファイルの値を sRGB とみなして線形化したかを返す
     // （8 ビット以下の非 HDR 画像は true）。格納値そのものが必要な処理（高さの抽出など）で使う。

@@ -15,7 +15,7 @@
       1.0,
       1.0
     ],
-    "displacementScale" : 0.10000000149011612,
+    "displacementScale" : 0.059999998658895493,
     "displacementScrollU" : 0.0,
     "displacementScrollV" : 0.0,
     "emissiveColor" : 
@@ -54,7 +54,7 @@
   {
     "ao" : "guid:0000000000000000",
     "baseColor" : "guid:0000000000000000",
-    "displacement" : "guid:0307650694a79df5",
+    "displacement" : "guid:6e6f0e5415193bbe",
     "emissive" : "guid:0000000000000000",
     "height" : "guid:0000000000000000",
     "metallicRoughness" : "guid:0000000000000000",

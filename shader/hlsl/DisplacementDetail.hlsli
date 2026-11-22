@@ -333,12 +333,75 @@ float2 DisplacementPlaneOcclusion(float2 uv, float2 duvdx, float2 duvdy, Sampler
     return result;
 }
 
+// ---- 超解像のリアルタイム計算（マテリアルグラフの式をピクセルで評価する）----
+// 高さマップは、Displacement に繋いだ式をベイク解像度で焼いたもの。テクセルより細かい起伏は失われているので、
+// ピクセルがテクセルより細かくなる帯域では、合成の細部（fBm など）の代わりに式そのものを評価して本物の勾配を使う。
+// 式は焼いたときと同じ入力（UV 平面。MaterialGraphGpuCS の PlanePoint）で評価し、高さマップと同じ六角タイリング
+// （セルごとのアフィン変換と重み）を通すので、低い周波数では高さマップ・頂点の形と一致する。
+// 1 セルあたり 3 回（中心と u・v 方向の前進差分）評価する。重みが 0 のセルは評価しない。
+// VM のインタープリターが使えるシェーダー（マテリアルごとの専用シェーダーでないもの）だけで有効
+#if defined(MATERIAL_GRAPH_VM_INCLUDED) && !defined(MG_SPECIALIZED_PROGRAM_FILE) && !defined(MG_VM_STANDALONE)
+#define DISPLACEMENT_REALTIME_DETAIL 1
+
+// 式の値（0〜1。ベイクの 16 ビット UNORM と同じ範囲）。programSlot はテクスチャ表の番号 + 1
+float DisplacementRealtimeTap(uint programSlot, float2 uv, SamplerState materialSampler)
+{
+    MaterialGraphVmInput input;
+    input.FaceSign = 1;
+    input.DepthSeparation = 1e20f;
+    input.WorldPos = float3(uv.x * 2 - 1, 1 - uv.y * 2, 0);
+    input.Normal = float3(0, 0, -1);
+    input.CameraPos = input.WorldPos + float3(0, 0, -3);
+    input.UV = uv;
+    input.VertexColor = float4(1, 1, 1, 1);
+    input.ObjectToWorld = float4x4(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1);
+    input.BoundsCenter = float3(0, 0, 0);
+    input.BoundsExtents = float3(1, 1, 1);
+    input.InstanceRandom = 0.5f;
+    input.PixelPos = float2(0, 0);
+    const float height = EvaluateMaterialGraphVmInterpreter(programSlot, input, materialSampler).BaseColor.x;
+    return isfinite(height) ? saturate(height) : 0.0f;
+}
+
+// 六角タイリングした高さの UV 勾配（dh/duv）。step はピクセルの大きさ（UV）で、差分がピクセルより細かい起伏を拾わない
+float2 DisplacementRealtimeGradient(uint programSlot, float2 uv, DisplacementHexState state, float step,
+                                    SamplerState materialSampler)
+{
+    float2 gradient = float2(0.0f, 0.0f);
+    [unroll] for (uint index = 0; index < 3u; ++index)
+    {
+        const float weight = index == 0u ? state.SharpWeights.x : index == 1u ? state.SharpWeights.y : state.SharpWeights.z;
+        const int2 cell = index == 0u ? state.Cell1 : index == 1u ? state.Cell2 : state.Cell3;
+        [branch] if (weight > 0.0f)
+        {
+            float2 origin;
+            float2 basisU;
+            float2 basisV;
+            DisplacementCellBasis(uv, cell, origin, basisU, basisV);
+            // 高さマップの折り返し（WRAP）と同じく 0〜1 へ。差分の 3 点は同じだけずらすので、間で値が飛ばない
+            origin -= floor(origin);
+            const float h0 = DisplacementRealtimeTap(programSlot, origin, materialSampler);
+            const float hu = DisplacementRealtimeTap(programSlot, origin + float2(step, 0.0f), materialSampler);
+            const float hv = DisplacementRealtimeTap(programSlot, origin + float2(0.0f, step), materialSampler);
+            const float2 sampleGradient = float2(hu - h0, hv - h0) / step;
+            // サンプル座標 = basisU * local.x + basisV * local.y + offset（local = uv - セル中心）なので、連鎖律で UV へ戻す
+            gradient += weight * float2(dot(sampleGradient, basisU), dot(sampleGradient, basisV));
+        }
+    }
+    // SampleDisplacementHeightFromState と同じゲイン（重みの和の補正）
+    const float3 sharp = state.SharpWeights;
+    const float invNorm = rsqrt(max(dot(sharp, sharp), 0.36f));
+    return gradient * lerp(1.0f, min(invNorm, 1.25f), 0.60f);
+}
+#endif
+
 // チャンク Plane 用：法線・マイクロキャビティ AO・高さセルフシャドウを 1 回のパスに統合する。
 // GetDimensions / DisplacementHeightMean を 1 回だけ評価し、非 Catmull-Rom 領域では隣接 4 点のサンプルを共用する。
+// realtimeProgram：超解像のリアルタイム計算に使う式のプログラム（テクスチャ表の番号 + 1。0 = 使わない）
 float3 EvaluateDisplacementPlaneSurface(float3 normal, float2 uv, float2 duvdx, float2 duvdy,
                                         SamplerState heightSampler, float4 detail0, float4 detail1,
                                         float4x4 objectWorld, float3 lightDirection, bool hasLight,
-                                        DisplacementDetailParams config, out float2 occlusion)
+                                        DisplacementDetailParams config, uint realtimeProgram, out float2 occlusion)
 {
     occlusion = float2(1.0f, 1.0f);
     if (detail0.x < 0.0f || detail0.x >= 512.0f || detail0.y == 0.0f || detail1.x <= 0.0f || detail1.y <= 0.0f)
@@ -385,9 +448,27 @@ float3 EvaluateDisplacementPlaneSurface(float3 normal, float2 uv, float2 duvdx, 
     if (detail1.z > 0.0f)
     {
         const float steepness = length(gradient * detail0.y / float2(detail1.x, detail1.y));
+        // 超解像のリアルタイム計算：テクスチャに無い帯域（波長 2 テクセル未満）が解像できるところでは、
+        // 式を評価した本物の勾配へ置き換え、その分だけ合成の細部を弱める（二重に足さない）
+        float realtimeWeight = 0.0f;
+#ifdef DISPLACEMENT_REALTIME_DETAIL
+        [branch] if (superResolution && realtimeProgram != 0u)
+        {
+            const float bandLod = rawLod - log2(max(config.DistanceScale, 1.0f));
+            realtimeWeight = DisplacementBandWeight(bandLod, 2.0f);
+            [branch] if (realtimeWeight > 0.0f)
+            {
+                // 差分の間隔はピクセルの大きさ（UV）。テクセルより細かく、ピクセルより細かい起伏は拾わない
+                const float pixelUv = max(exp2(rawLod) / max(size.x, size.y), 1e-7f);
+                const float2 realtimeGradient =
+                    DisplacementRealtimeGradient(realtimeProgram, heightUv, centerState, pixelUv, heightSampler);
+                gradient = lerp(gradient, realtimeGradient, realtimeWeight);
+            }
+        }
+#endif
         gradient += DisplacementSuperResolution(heightMap, heightSampler, heightUv, size, gradient, superResolution,
                                                 true, mean, rawLod, minLod, maxLod, smoothstep(0.15f, 0.8f, steepness),
-                                                config);
+                                                config) * (1.0f - realtimeWeight);
         const float2 slope = gradient * detail0.y;
         const float3 tangentU = mul(float3(-detail1.x, slope.x, 0.0f), (float3x3)objectWorld);
         const float3 tangentV = mul(float3(0.0f, slope.y, detail1.y), (float3x3)objectWorld);

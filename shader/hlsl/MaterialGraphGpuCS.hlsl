@@ -30,8 +30,7 @@ cbuffer GraphGpuConstants : register(b0)
     float3 g_ViewCamera;   // 5：実カメラのワールド座標（Camera Position ノード）
     float g_ViewDistance;  // 5：カメラからオブジェクトまでの距離（Camera Distance / Distance Fade）
     float g_ViewDepth;     // 5：オブジェクトのビュー深度（Pixel Depth）
-    float g_BakeFullResolution; // 4：分割ベイクの全体の一辺（0 = 分割なし）。タイルの原点は g_CellX / g_CellY
-    float2 g_ViewPadding;
+    float3 g_ViewPadding;
 };
 
 Texture2D<float4> GraphPrograms : register(t0);
@@ -320,12 +319,7 @@ void main(uint3 id : SV_DispatchThreadID)
     }
 
     // ---- ベイク：CPU の MaterialGraphBake::Evaluate と同じ（UV 0〜1、正面から見た値）
-    //  分割ベイク（8192 / 16384 のディスプレイスメント）：このディスパッチは全体のうち 1 タイル。
-    //  UV は全体の解像度で求め、出力はタイルの左上を 0 とする
-    const bool tiledBake = g_Mode == 4u && g_BakeFullResolution > 0.5f;
-    const uint2 bakeOrigin = tiledBake ? uint2(g_CellX, g_CellY) : uint2(0, 0);
-    const uint bakeResolution = tiledBake ? (uint)g_BakeFullResolution : g_Resolution;
-    PreviewPoint pt = PlanePoint(p + bakeOrigin, bakeResolution);
+    PreviewPoint pt = PlanePoint(p, g_Resolution);
     if (g_Mode == 5u)
     {
         // 発光の動的ベイク：模様（UV / 位置）は通常のベイクと同じ点で評価し、

@@ -92,11 +92,6 @@ namespace MaterialGraphGpu
         float Time = 0.0f;
         uint32_t Flags = 0;   // Bake：bit0-1 アルファ, bit2 旧グラフの色の法線 / BakeNode：1 = 法線
         uint32_t SlotMask = 0; // Bake：焼くスロット / BakeNode：bit4-6 成分数
-        // BakeNode の分割ベイク：全体の一辺（0 = 分割なし）と、このジョブが焼くタイルの左上（全体の画素）。
-        // Resolution はタイルの一辺（4096 以下）。8192 / 16384 のディスプレイスメントを少ないメモリで焼くのに使う
-        int FullResolution = 0;
-        int TileX = 0;
-        int TileY = 0;
     };
     std::shared_ptr<Job> Submit(BakeDesc desc);
     // 完了まで待ち、スロットごとの値（線形 RGBA）を返す。失敗 / タイムアウトは false（CPU 評価に戻す）

@@ -1,5 +1,5 @@
 {
-  "editor" : "{\"nodes\":{\"node:1\":{\"location\":{\"x\":720,\"y\":40}},\"node:38\":{\"location\":{\"x\":249,\"y\":470}}},\"selection\":null,\"view\":{\"scroll\":{\"x\":-16.4999542236328125,\"y\":436.000030517578125},\"visible_rect\":{\"max\":{\"x\":1057.3333740234375,\"y\":835.3333740234375},\"min\":{\"x\":-10.6666669845581055,\"y\":291.333343505859375}},\"zoom\":1.5}}",
+  "editor" : "{\"nodes\":{\"node:1\":{\"location\":{\"x\":720,\"y\":40}},\"node:38\":{\"location\":{\"x\":297,\"y\":500}}},\"selection\":[\"node:1\"],\"view\":{\"scroll\":{\"x\":235,\"y\":452},\"visible_rect\":{\"max\":{\"x\":932,\"y\":799},\"min\":{\"x\":235,\"y\":452}},\"zoom\":1}}",
   "links" : 
   [
     {
@@ -43,6 +43,10 @@
       "kind" : "Material Output",
       "name" : "Material Output",
       "output" : 0,
+      "pinValues" : 
+      {
+        "21" : 0.059999998658895493
+      },
       "position" : 
       [
         720.0,
@@ -78,10 +82,14 @@
       "kind" : "Fractal Noise",
       "name" : "Fractal Noise",
       "output" : 47,
+      "pinValues" : 
+      {
+        "2" : 16.0
+      },
       "position" : 
       [
-        249.0,
-        470.0
+        297.0,
+        500.0
       ],
       "size" : 
       [
@@ -94,7 +102,7 @@
         0.0,
         0.0,
         1337.0,
-        0.0
+        1.0
       ]
     }
   ],
@@ -106,9 +114,10 @@
     "bakeTime" : 0.0,
     "cull" : 0,
     "liveRate" : 30.0,
-    "liveResolution" : 64,
+    "liveResolution" : 256,
     "liveUpdate" : true,
     "materialMode" : 0,
+    "realtimeDetail" : true,
     "runtimeEvaluation" : true,
     "shadingModel" : 0,
     "shadowMode" : 4,

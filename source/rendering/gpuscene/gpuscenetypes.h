@@ -71,7 +71,10 @@ struct GPUMaterialData
     uint32_t ShaderClass = 0;
     uint32_t ParameterVectorCount = 0;
     uint32_t ShaderMode = 0;
-    uint32_t Padding[2]{};
+    // 超解像のリアルタイム計算：Displacement の式の VM プログラム（テクスチャ表の番号 + 1、0 = なし）。
+    // HLSL：LoadSceneRealtimeDetailProgram（オフセット 56）
+    uint32_t RealtimeDetailProgram = 0;
+    uint32_t Padding = 0;
     array<DirectX::XMFLOAT4, GpuSceneMaterialParameterVectors> ShadingParameters{};
     DirectX::XMFLOAT4 Displacement{-1, 0, 0, 0}; // texture descriptor, scale, UV scroll
 
@@ -87,6 +90,7 @@ static_assert(offsetof(GPUInstanceData, LocalCenter) == 176);
 static_assert(sizeof(GPUMeshData) == 64);
 static_assert(sizeof(GPUMaterialData) == 3200); // HLSL: GPU_SCENE_MATERIAL_STRIDE
 static_assert(offsetof(GPUMaterialData, ShadingParameters) == 64);
+static_assert(offsetof(GPUMaterialData, RealtimeDetailProgram) == 56);
 
 struct GpuSceneStatistics
 {

@@ -652,12 +652,6 @@ bool GPUDrivenRenderer::CanDrawNativeDisplacement(uint32_t entity)
     {
         return false;
     }
-    // リアルタイム計算のディスプレイスメントは高さマップが無い（画面のテッセレーションは高さマップを読む）。
-    // 頂点の変形（格子点ごとにグラフの式を評価した頂点）で描く
-    if (VertexDeformation::UsesRealtimeDisplacement(entity))
-    {
-        return false;
-    }
     if (ComponentManager::HasComponent<AnimationModelComponent>(entity))
     {
         return false;

@@ -325,9 +325,10 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow)
             }
             if (std::chrono::steady_clock::now() - preparationStart > std::chrono::seconds(120))
             {
-                WriteGraphicsLog("ERROR: startup assets timed out\n");
-                Engine::Uninit();
-                return 1;
+                // 初回起動などでシェーダーのコンパイルが長引いても終了せず、
+                // ウィンドウを表示して残りの準備はメインループ側で続ける。
+                WriteGraphicsLog("WARNING: startup assets not ready after timeout; showing window anyway\n");
+                break;
             }
             MsgWaitForMultipleObjectsEx(0, nullptr, 1, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
         }

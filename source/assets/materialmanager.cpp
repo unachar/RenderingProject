@@ -353,27 +353,31 @@ void MaterialManager::UpdateBinding(MaterialRuntime& runtime, const MaterialAsse
 // ---------------------------------------------------------------------------------------------
 namespace
 {
-    void DisableDisplacementProgram(MaterialRuntime& runtime)
+    void DisableDetailProgram(MaterialRuntime& runtime)
     {
-        runtime.DisplacementProgramActive = false;
-        runtime.DisplacementProgramHash = 0;
-        runtime.DisplacementProgramPublishedHash = 0;
+        if (runtime.DetailProgramPublished)
+        {
+            ++runtime.Revision; // マテリアルの GPU 記録（RealtimeDetailProgram）を作り直す
+        }
+        runtime.DetailProgramActive = false;
+        runtime.DetailProgramPublished = false;
+        runtime.DetailProgramHash = 0;
     }
 
-    // ディスプレイスメントのリアルタイム計算：Material Output の Displacement に繋いだ式だけを VM プログラムにする。
+    // 超解像のリアルタイム計算：Material Output の Displacement に繋いだ式だけを VM プログラムにする。
     // エディターのディスプレイスメントのベイク（PrepareHeightNode）と同じく、グラフのコピーに Convert To Texture を
-    // 足して式を繋ぎ、そのノードを対象にコンパイルする（ベイクした高さマップと同じ値が出る）
-    void UpdateDisplacementProgram(MaterialRuntime& runtime, const MaterialGraph& graph, uint64_t frame)
+    // 足して式を繋ぎ、そのノードを対象にコンパイルする（焼いた高さマップと同じ値が出る）
+    void UpdateDetailProgram(MaterialRuntime& runtime, const MaterialGraph& graph, uint64_t frame)
     {
-        runtime.DisplacementProgramStatus.clear();
-        if (!graph.Settings.RealtimeDisplacement)
+        runtime.DetailProgramStatus.clear();
+        if (!graph.Settings.RealtimeDetail)
         {
-            DisableDisplacementProgram(runtime);
+            DisableDetailProgram(runtime);
             return;
         }
         const auto fail = [&](const std::string& message) {
-            runtime.DisplacementProgramStatus = message;
-            DisableDisplacementProgram(runtime);
+            runtime.DetailProgramStatus = message;
+            DisableDetailProgram(runtime);
         };
         MaterialGraph expanded;
         const MaterialGraph* source = &graph;
@@ -400,12 +404,12 @@ namespace
         const auto* expression = link ? source->FindPinNode(link->SourcePin) : nullptr;
         if (!expression || expression->Kind == MaterialNodeKind::DisplacementMapping)
         {
-            fail("リアルタイム計算：Displacement に Noise などの式を接続してください（高さマップの直結は対象外）");
+            fail("超解像のリアルタイム計算：Displacement に Noise などの式を接続してください（高さマップの直結は対象外）");
             return;
         }
         if (source->UsesCustomHlsl(expression->Id))
         {
-            fail("リアルタイム計算：CustomHLSL を含む式は対象外です（ベイクしてください）");
+            fail("超解像のリアルタイム計算：CustomHLSL を含む式は対象外です");
             return;
         }
         MaterialGraph heightGraph = *source;
@@ -415,7 +419,7 @@ namespace
         if (!targetNode || targetNode->InputPins.empty() ||
             !heightGraph.Connect(link->SourcePin, targetNode->InputPins[0], connectError))
         {
-            fail(connectError.empty() ? "リアルタイム計算：高さの式を接続できません" : connectError);
+            fail(connectError.empty() ? "超解像のリアルタイム計算：高さの式を接続できません" : connectError);
             return;
         }
         targetNode->Texture = 0;
@@ -427,31 +431,32 @@ namespace
             fail(program.Error);
             return;
         }
-        // 評価時刻もハッシュに含める（頂点のキャッシュは、このハッシュが変わったときだけ作り直す）
-        uint32_t timeBits = 0;
-        std::memcpy(&timeBits, &graph.Settings.BakeTime, sizeof(timeBits));
-        const uint64_t hash = (program.Hash ^ (uint64_t(timeBits) * 0x9E3779B97F4A7C15ull)) | 1ull;
-        runtime.DisplacementProgramTime = graph.Settings.BakeTime;
-        if (runtime.DisplacementProgramActive && runtime.DisplacementProgramHash == hash)
+        if (runtime.DetailProgramActive && runtime.DetailProgramHash == program.Hash)
         {
             return;
         }
-        if (runtime.DisplacementProgramSrv < 0)
+        if (runtime.DetailProgramSrv < 0)
         {
-            runtime.DisplacementProgramSrv =
-                TextureManager::CreateDataTexture("MaterialDisplacementProgram", MaterialGraphVm::kMaxTexels);
-            if (runtime.DisplacementProgramSrv < 0)
+            runtime.DetailProgramSrv =
+                TextureManager::CreateDataTexture("MaterialDetailProgram", MaterialGraphVm::kMaxTexels);
+            if (runtime.DetailProgramSrv < 0)
             {
-                fail("リアルタイム計算：プログラム用のテクスチャを作れません（テクスチャ表が一杯です）");
+                fail("超解像のリアルタイム計算：プログラム用のテクスチャを作れません（テクスチャ表が一杯です）");
                 return;
             }
         }
-        TextureManager::UpdateDataTexture(runtime.DisplacementProgramSrv, 0, program.Texels);
-        runtime.DisplacementProgramHash = hash;
-        runtime.DisplacementProgramPendingFrame = frame;
-        runtime.DisplacementProgramActive = true;
-        // DisplacementProgramPublishedHash は、書き込みが GPU に届いてから UpdateGraphPrograms が更新する。
-        // それまでは前のプログラム（とその頂点のキャッシュ）を使い続ける
+        // 時刻（header.x）はベイク時刻にする（焼いた高さマップと同じ値）
+        auto texels = program.Texels;
+        if (!texels.empty())
+        {
+            texels[0][0] = graph.Settings.BakeTime;
+        }
+        TextureManager::UpdateDataTexture(runtime.DetailProgramSrv, 0, std::move(texels));
+        runtime.DetailProgramHash = program.Hash;
+        runtime.DetailProgramPendingFrame = frame;
+        runtime.DetailProgramActive = true;
+        // 公開（DetailProgramPublished）は、書き込みが GPU に届いてから UpdateGraphPrograms が行う。
+        // 既に公開済みなら、届くまでの数フレームは前のプログラムのまま
     }
 
     void DisableGraphProgram(MaterialRuntime& runtime)
@@ -489,7 +494,7 @@ void MaterialManager::SetGraphProgram(AssetHandle handle, const MaterialGraph* g
     {
         runtime.GraphStatus.clear();
         DisableGraphProgram(runtime);
-        DisableDisplacementProgram(runtime);
+        DisableDetailProgram(runtime);
         return;
     }
     std::string validationError;
@@ -497,11 +502,22 @@ void MaterialManager::SetGraphProgram(AssetHandle handle, const MaterialGraph* g
     {
         runtime.GraphStatus = validationError;
         DisableGraphProgram(runtime);
-        DisableDisplacementProgram(runtime);
+        DisableDetailProgram(runtime);
         return;
     }
-    // ディスプレイスメントのリアルタイム計算は、描画時評価（RuntimeEvaluation）の有無と関係なく作る
-    UpdateDisplacementProgram(runtime, *graph, graphFrame);
+    // 超解像のリアルタイム計算は、描画時評価（RuntimeEvaluation）の有無と関係なく作る。
+    // 式の評価には VM のインタープリターが要るので、使うマテリアルは専用シェーダー（MaterialGraphSpecialization）にしない。
+    // オン / オフが切り替わったら、描画時評価のプログラムを登録し直す（専用化の有無を反映する）
+    const bool hadDetailProgram = runtime.DetailProgramActive;
+    UpdateDetailProgram(runtime, *graph, graphFrame);
+    if (hadDetailProgram != runtime.DetailProgramActive)
+    {
+        runtime.GraphProgramHash = 0;
+        runtime.GraphSpecializationKey = 0;
+        runtime.GraphPendingSpecializationKey = 0;
+        runtime.GraphValueKey = 0;
+        runtime.GraphValuesStable = false;
+    }
     auto material = runtime.Editing;
     graph->ApplyShading(material);
     if (material != runtime.Editing)
@@ -600,8 +616,14 @@ void MaterialManager::SetGraphProgram(AssetHandle handle, const MaterialGraph* g
     }
     // 専用シェーダー用の構造キーを登録し、照合用テクセルをプログラムの末尾に足してから書き込む
     auto uploadTexels = program.Texels;
-    // 新しいプログラムが GPU に届くまでは専用 PSO を使わない（届いた後で UpdateGraphPrograms が切り替える）
-    const auto registered = MaterialGraphSpecialization::Register(uploadTexels, program.InstructionDims);
+    // 新しいプログラムが GPU に届くまでは専用 PSO を使わない（届いた後で UpdateGraphPrograms が切り替える）。
+    // 超解像のリアルタイム計算を使うマテリアルは専用化しない（Key = 0 として扱う）
+    auto registered = MaterialGraphSpecialization::Register(uploadTexels, program.InstructionDims);
+    if (runtime.DetailProgramActive)
+    {
+        registered.Key = 0;
+        registered.ValueKey = 0;
+    }
     if (registered.Key == 0 || registered.Key != runtime.GraphSpecializationKey)
     {
         // 構造が変わった：新しいプログラムが GPU に届いてから切り替える
@@ -689,12 +711,13 @@ void MaterialManager::UpdateGraphPrograms()
                 }
             }
         }
-        // ディスプレイスメントのプログラム：書き込みの要求から 2 フレーム後（GPU へ送られた後）に公開する
-        if (runtime.DisplacementProgramActive && runtime.DisplacementProgramPublishedHash != runtime.DisplacementProgramHash &&
-            TextureManager::IsDataTextureReady(runtime.DisplacementProgramSrv) &&
-            graphFrame > runtime.DisplacementProgramPendingFrame + 2)
+        // 超解像のプログラム：書き込みの要求から 2 フレーム後（GPU へ送られた後）に、マテリアルの GPU 記録へ反映する
+        if (runtime.DetailProgramActive && !runtime.DetailProgramPublished &&
+            TextureManager::IsDataTextureReady(runtime.DetailProgramSrv) &&
+            graphFrame > runtime.DetailProgramPendingFrame + 2)
         {
-            runtime.DisplacementProgramPublishedHash = runtime.DisplacementProgramHash;
+            runtime.DetailProgramPublished = true;
+            ++runtime.Revision;
         }
         if (!runtime.GraphActive || runtime.GraphProgramSrv < 0)
         {

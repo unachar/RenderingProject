@@ -45,9 +45,6 @@ namespace
         XMUINT4 Geometry{};
         XMFLOAT4 Displacement{}; // amplitude, current U, current V, previous U
         XMFLOAT4 DisplacementPrevious{}; // previous V, shared plane edge subdivisions
-        // リアルタイム計算：プログラムのテクスチャ表の番号、高さの格子の先頭（要素）、格子の一辺（grid + 3）
-        XMUINT4 Realtime{};
-        XMFLOAT4 RealtimeTime{}; // x = Time ノードの値
     };
 
     static_assert(sizeof(Constants) <= kConstantSize);
@@ -139,22 +136,6 @@ namespace
     ComPtr<ID3D12RootSignature> g_Root;
     ComPtr<ID3D12PipelineState> g_Pipeline;
     ComPtr<ID3D12PipelineState> g_MeshletBoundsPipeline;
-    // ディスプレイスメントのリアルタイム計算（VertexDeformationCS を DEFORMATION_REALTIME でコンパイル）
-    //  g_LatticePipeline：格子点ごとに式を評価（BuildHeightLattice）、g_RealtimePipeline：格子から頂点を作る（main）
-    ComPtr<ID3D12PipelineState> g_RealtimePipeline;
-    ComPtr<ID3D12PipelineState> g_LatticePipeline;
-    // 高さの格子（float、このフレームのリアルタイム計算のディスパッチ全部で共有。各ディスパッチは別の範囲を使う）
-    ComPtr<ID3D12Resource> g_LatticeScratch;
-    UINT64 g_LatticeCapacity = 0; // 要素数
-    UINT64 g_LatticeCursor = 0;   // このフレームに割り当てた要素数
-    // 大きくしたときの古いバッファ。記録済みのフレームが GPU で終わるまで（kFrameCount 回のフラッシュ）残す
-    vector<pair<UINT64, ComPtr<ID3D12Resource>>> g_RetiredLattice;
-    UINT64 g_FlushCount = 0;
-
-    bool RealtimePipelinesReady()
-    {
-        return g_RealtimePipeline && g_LatticePipeline;
-    }
     UINT g_FrameIndex = 0;
     UINT g_Dispatches = 0;
     UINT64 g_Revision = 0;
@@ -562,21 +543,16 @@ namespace
         }
         CD3DX12_DESCRIPTOR_RANGE textureRange;
         textureRange.Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 1);
-        // 6：マテリアルのテクスチャ表（t0, space1。リアルタイム計算の式のプログラムと、式が読むテクスチャ）
-        CD3DX12_DESCRIPTOR_RANGE materialRange;
-        materialRange.Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 512, 0, 1);
-        CD3DX12_ROOT_PARAMETER parameters[8];
+        CD3DX12_ROOT_PARAMETER parameters[6];
         parameters[0].InitAsShaderResourceView(0);
         parameters[1].InitAsUnorderedAccessView(0);
         parameters[2].InitAsUnorderedAccessView(1);
         parameters[3].InitAsConstantBufferView(0);
         parameters[4].InitAsDescriptorTable(1, &textureRange);
         parameters[5].InitAsShaderResourceView(2); // メッシュレット分割の表（CreateMeshletPartition）
-        parameters[6].InitAsDescriptorTable(1, &materialRange);
-        parameters[7].InitAsUnorderedAccessView(2); // 高さの格子（リアルタイム計算）
         const CD3DX12_STATIC_SAMPLER_DESC sampler(0, D3D12_FILTER_MIN_MAG_MIP_LINEAR,
             D3D12_TEXTURE_ADDRESS_MODE_WRAP, D3D12_TEXTURE_ADDRESS_MODE_WRAP, D3D12_TEXTURE_ADDRESS_MODE_WRAP);
-        const CD3DX12_ROOT_SIGNATURE_DESC description(8, parameters, 1, &sampler);
+        const CD3DX12_ROOT_SIGNATURE_DESC description(6, parameters, 1, &sampler);
         ComPtr<ID3DBlob> serialized, errors;
         if (FAILED(D3D12SerializeRootSignature(&description, D3D_ROOT_SIGNATURE_VERSION_1, &serialized, &errors)) ||
             FAILED(device->CreateRootSignature(0, serialized->GetBufferPointer(), serialized->GetBufferSize(),
@@ -612,25 +588,6 @@ namespace
             device->CreateComputePipelineState(&pipeline, IID_PPV_ARGS(&g_MeshletBoundsPipeline));
         }
         CreateMeshletPartition(device);
-        // リアルタイム計算のパイプライン。作れなくても通常の変形は使える（その場合は高さマップで描く）
-        const D3D_SHADER_MACRO realtimeDefines[] = {{"DEFORMATION_REALTIME", "1"}, {nullptr, nullptr}};
-        const auto compileRealtime = [&](const char* entry, ComPtr<ID3D12PipelineState>& target) {
-            ComPtr<ID3DBlob> blob, messages;
-            if (FAILED(D3DCompileFromFile(L"shader/hlsl/VertexDeformationCS.hlsl", realtimeDefines,
-                                          D3D_COMPILE_STANDARD_FILE_INCLUDE, entry, "cs_6_0",
-                                          D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &blob, &messages)))
-            {
-                Debug::Log("Vertex deformation (realtime %s): %s\n", entry,
-                           messages ? static_cast<const char*>(messages->GetBufferPointer()) : "compile failed");
-                return;
-            }
-            D3D12_COMPUTE_PIPELINE_STATE_DESC realtime{};
-            realtime.pRootSignature = g_Root.Get();
-            realtime.CS = CD3DX12_SHADER_BYTECODE(blob.Get());
-            device->CreateComputePipelineState(&realtime, IID_PPV_ARGS(&target));
-        };
-        compileRealtime("main", g_RealtimePipeline);
-        compileRealtime("BuildHeightLattice", g_LatticePipeline);
         return true;
     }
 
@@ -787,8 +744,7 @@ namespace
         const auto& material = ComponentManager::GetComponentUnchecked<MaterialComponent>(entity);
         const AssetHandle handle = MaterialManager::Resolve(material, section).RuntimeHandle;
         const auto* runtime = handle ? MaterialManager::FindRuntime(handle) : nullptr;
-        if (!runtime || runtime->Editing.DisplacementScale == 0 ||
-            (!runtime->Editing.DisplacementMap && !runtime->HasRealtimeDisplacement()))
+        if (!runtime || !runtime->Editing.DisplacementMap || runtime->Editing.DisplacementScale == 0)
         {
             return nullptr;
         }
@@ -848,38 +804,7 @@ namespace
         UINT Descriptor = 0;
         UINT Groups = 0;
         UINT Meshlets = 0;
-        bool Realtime = false;  // リアルタイム計算：先に BuildHeightLattice で格子を作る
-        UINT LatticeGroups = 0; // 格子のスレッドグループ数（64 点 / グループ）
     };
-
-    // このフレームのリアルタイム計算に必要な格子のバッファを用意する（足りなければ作り直す）
-    bool EnsureLatticeScratch()
-    {
-        if (g_LatticeCursor <= g_LatticeCapacity && g_LatticeScratch)
-        {
-            return true;
-        }
-        const UINT64 capacity = (std::max)(g_LatticeCursor + g_LatticeCursor / 4, UINT64(1) << 20);
-        const auto heap = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_DEFAULT);
-        const auto description =
-            CD3DX12_RESOURCE_DESC::Buffer(capacity * sizeof(float), D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
-        ComPtr<ID3D12Resource> buffer;
-        if (FAILED(GraphicsDevice::GetDevice()->CreateCommittedResource(
-                &heap, D3D12_HEAP_FLAG_NONE, &description,
-                D3D12FixBufferState(&heap, &description, D3D12_RESOURCE_STATE_UNORDERED_ACCESS), nullptr,
-                IID_PPV_ARGS(&buffer))))
-        {
-            return false;
-        }
-        buffer->SetName(L"Procedural Realtime Height Lattice");
-        if (g_LatticeScratch)
-        {
-            g_RetiredLattice.push_back({g_FlushCount, std::move(g_LatticeScratch)});
-        }
-        g_LatticeScratch = std::move(buffer);
-        g_LatticeCapacity = capacity;
-        return true;
-    }
 
     struct PendingTransition
     {
@@ -913,7 +838,6 @@ namespace
             g_PendingTransitions.clear();
             g_PendingBoundsTransitions.clear();
             g_PendingBoundsUav.clear();
-            g_LatticeCursor = 0;
             return;
         }
         RenderProfiler::ScopedEvent profile("Procedural Vertex Dispatches", commandList);
@@ -931,12 +855,9 @@ namespace
         ID3D12DescriptorHeap* heaps[]{heap};
         commandList->SetDescriptorHeaps(1, heaps);
         commandList->SetComputeRootSignature(g_Root.Get());
+        commandList->SetPipelineState(g_Pipeline.Get());
         const UINT increment =
             GraphicsDevice::GetDevice()->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-        // リアルタイム計算の格子。用意できなければ、そのディスパッチは記録しない（前の頂点のまま）
-        const bool latticeReady = g_LatticeCursor == 0 || EnsureLatticeScratch();
-        const CD3DX12_GPU_DESCRIPTOR_HANDLE materialTable(heap->GetGPUDescriptorHandleForHeapStart(),
-                                                          FrameConstants::g_kTEXTURE_SRV_START_INDEX, increment);
         const auto bind = [&](const PendingDispatch& item, D3D12_GPU_VIRTUAL_ADDRESS output) {
             commandList->SetComputeRootShaderResourceView(0, item.Base);
             commandList->SetComputeRootUnorderedAccessView(1, item.Current);
@@ -947,48 +868,10 @@ namespace
             // 表が無いときは CS が読まない（Geometry.z のビット 5 が 0）。ルート引数は未設定にしないよう基本頂点を結ぶ
             commandList->SetComputeRootShaderResourceView(
                 5, g_MeshletPartition ? g_MeshletPartition->GetGPUVirtualAddress() : item.Base);
-            // 6・7 はリアルタイム計算だけが読む。それ以外でも未設定にしないよう、格子が無ければ出力の頂点を結ぶ
-            commandList->SetComputeRootDescriptorTable(6, materialTable);
-            commandList->SetComputeRootUnorderedAccessView(
-                7, g_LatticeScratch ? g_LatticeScratch->GetGPUVirtualAddress() : item.Current);
         };
-        const auto skipped = [&](const PendingDispatch& item) { return item.Realtime && !latticeReady; };
-        // 1 段目：リアルタイム計算の格子（式の評価）。各ディスパッチは格子の別の範囲に書くので、間のバリアは要らない
-        bool anyLattice = false;
-        for (const auto& item : g_PendingDispatches)
-        {
-            if (!item.Realtime || !item.LatticeGroups || skipped(item))
-            {
-                continue;
-            }
-            if (!anyLattice)
-            {
-                commandList->SetPipelineState(g_LatticePipeline.Get());
-                anyLattice = true;
-            }
-            bind(item, item.Previous);
-            commandList->Dispatch((min)(item.LatticeGroups, 65535u), (item.LatticeGroups + 65534u) / 65535u, 1);
-        }
-        if (anyLattice)
-        {
-            const auto latticeBarrier = CD3DX12_RESOURCE_BARRIER::UAV(g_LatticeScratch.Get());
-            commandList->ResourceBarrier(1, &latticeBarrier);
-        }
-        // 2 段目：頂点の変形
         bool anyBounds = false;
-        ID3D12PipelineState* current = nullptr;
         for (const auto& item : g_PendingDispatches)
         {
-            if (skipped(item))
-            {
-                continue;
-            }
-            ID3D12PipelineState* pipeline = item.Realtime ? g_RealtimePipeline.Get() : g_Pipeline.Get();
-            if (pipeline != current)
-            {
-                commandList->SetPipelineState(pipeline);
-                current = pipeline;
-            }
             bind(item, item.Previous);
             commandList->Dispatch((min)(item.Groups, 65535u), (item.Groups + 65534u) / 65535u, 1);
             anyBounds |= item.Bounds != 0;
@@ -1009,7 +892,7 @@ namespace
             const UINT page = MeshDispatch::GroupsPerPage;
             for (const auto& item : g_PendingDispatches)
             {
-                if (item.Bounds && !skipped(item))
+                if (item.Bounds)
                 {
                     // 境界の出力は u1（ルート 2）
                     bind(item, item.Bounds);
@@ -1037,9 +920,6 @@ namespace
         g_PendingTransitions.clear();
         g_PendingBoundsTransitions.clear();
         g_PendingBoundsUav.clear();
-        g_LatticeCursor = 0;
-        ++g_FlushCount;
-        std::erase_if(g_RetiredLattice, [](const auto& entry) { return entry.first + kFrameCount + 1 < g_FlushCount; });
     }
 
     // triangleList：非インデックスの三角形リスト（プリミティブ）。三角形ごとに細分化し、法線も高さから作り直す。
@@ -1065,23 +945,13 @@ namespace
             return false;
         }
         const auto* displacement = displacementRuntime ? &displacementRuntime->Editing : nullptr;
-        // リアルタイム計算：高さマップの代わりにグラフの式を格子点ごとに評価する（三角形リストの細分化のみ）
-        const int realtimeProgram = displacementRuntime && displacementRuntime->HasRealtimeDisplacement()
-            ? displacementRuntime->DisplacementProgramSrv - static_cast<int>(FrameConstants::g_kTEXTURE_SRV_START_INDEX)
-            : -1;
-        const bool realtime = triangleList && RealtimePipelinesReady() && realtimeProgram >= 0 && realtimeProgram < 512;
-        const int texture = displacementRuntime && !realtime ? displacementRuntime->DisplacementTextureDescriptor : -1;
+        const int texture = displacementRuntime ? displacementRuntime->DisplacementTextureDescriptor : -1;
         UINT residentMip = 0;
         UINT64 textureContentRevision = 0;
         auto heightMap = texture >= 0
             ? TextureManager::GetTextureResource(texture, &residentMip, &textureContentRevision) : nullptr;
         const auto errorMap = TextureManager::GetTextureResource(TextureManager::GetErrorTextureIndex());
-        const bool useDisplacement = realtime || (heightMap && heightMap.Get() != errorMap.Get());
-        if (realtime)
-        {
-            // 頂点のキャッシュは、公開済みのプログラム（+ 評価時刻）が変わったときだけ作り直す
-            textureContentRevision = displacementRuntime->DisplacementProgramPublishedHash;
-        }
+        const bool useDisplacement = heightMap && heightMap.Get() != errorMap.Get();
         if (!motion.Enabled && !useDisplacement)
         {
             return false;
@@ -1097,16 +967,9 @@ namespace
         const float span = farTile ? static_cast<float>(PlaneChunkComponent::FarSpan) : 1.0f;
         if (canSubdivide)
         {
-            // 高さマップは、テクセル密度より細かく分割しても形が変わらない。リアルタイム計算は解像度が無いので、
-            // 頂点数の上限だけで決める
-            UINT texelGrid = maxSubdivision;
-            if (!realtime)
-            {
-                const auto description = heightMap->GetDesc();
-                const float texels =
-                    averageUvEdge * static_cast<float>((std::max)(description.Width, UINT64(description.Height)));
-                texelGrid = texels > 1.0f ? static_cast<UINT>(std::ceil(texels)) : 1u;
-            }
+            const auto description = heightMap->GetDesc();
+            const float texels = averageUvEdge * static_cast<float>((std::max)(description.Width, UINT64(description.Height)));
+            const UINT texelGrid = texels > 1.0f ? static_cast<UINT>(std::ceil(texels)) : 1u;
             const UINT budgetGrid = static_cast<UINT>(std::floor(std::sqrt(double(vertexBudget) / (std::max)(baseVertices, 1u))));
             grid = std::clamp((std::min)(texelGrid, budgetGrid), 1u, maxSubdivision);
             if (planeFaceDivisions != 0)
@@ -1241,22 +1104,6 @@ namespace
             constants.DisplacementPrevious.y = static_cast<float>(edgeGrid);
             constants.DisplacementPrevious.z = span;
         }
-        UINT latticeGroups = 0;
-        if (realtime)
-        {
-            // 元の三角形ごとに (grid + 3)² 点の格子（外周 1 点を含む）。このフレームの格子の後ろに割り当てる
-            const UINT64 side = UINT64(grid) + 3u;
-            const UINT64 points = UINT64(baseVertices / 3u) * side * side;
-            if (g_LatticeCursor + points > UINT_MAX || points / 64u + 1u > UINT_MAX)
-            {
-                return false;
-            }
-            constants.Realtime = {static_cast<UINT>(realtimeProgram), static_cast<UINT>(g_LatticeCursor),
-                                  static_cast<UINT>(side), 0u};
-            constants.RealtimeTime.x = displacementRuntime->DisplacementProgramTime;
-            g_LatticeCursor += points;
-            latticeGroups = static_cast<UINT>((points + 63u) / 64u);
-        }
         const D3D12_GPU_VIRTUAL_ADDRESS constantAddress = WriteConstants(&constants, sizeof(constants));
         if (!constantAddress)
         {
@@ -1268,7 +1115,7 @@ namespace
         const bool uploadBase = heapProperties.Type == D3D12_HEAP_TYPE_UPLOAD;
         // 記録は FlushPendingDispatches がまとめて行う（PrepareFrame の最後。遷移は重複なしで 1 回）
         (void)commandList;
-        if (heightMap)
+        if (useDisplacement)
         {
             AddPendingTransition(g_PendingTransitions, heightMap.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
                                  D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE |
@@ -1291,11 +1138,9 @@ namespace
         pending.Current = geometry.Current->GetGPUVirtualAddress() + geometry.VertexOffset;
         pending.Previous = geometry.Previous ? geometry.Previous->GetGPUVirtualAddress() : pending.Current;
         pending.Constants = constantAddress;
-        pending.Descriptor = texture >= 0 ? static_cast<UINT>(texture)
-                                          : static_cast<UINT>(TextureManager::GetDefaultTextureIndex());
+        pending.Descriptor = useDisplacement ? static_cast<UINT>(texture)
+                                             : static_cast<UINT>(TextureManager::GetDefaultTextureIndex());
         pending.Groups = (constants.Geometry.x + 63u) / 64u;
-        pending.Realtime = realtime;
-        pending.LatticeGroups = latticeGroups;
         geometry.MeshletBoundsValid = buildBounds;
         if (buildBounds)
         {
@@ -1426,25 +1271,6 @@ bool VertexDeformation::GetChunkPlaneUvOffset(EntityID entity, XMFLOAT2& offset)
         return false;
     }
     return ChunkPlaneUvOffset(entity, ownerMesh, span, offset);
-}
-
-bool VertexDeformation::UsesRealtimeDisplacement(EntityID entity)
-{
-    if (!Registry::IsAlive(entity) || !RealtimePipelinesReady())
-    {
-        return false;
-    }
-    // チャンク Plane のタイルは、元の Plane のマテリアルで決まる
-    if (ComponentManager::HasComponent<TerrainChunkComponent>(entity))
-    {
-        entity = ComponentManager::GetComponentUnchecked<TerrainChunkComponent>(entity).MeshSource;
-        if (entity == g_kINVALID_ENTITY || !Registry::IsAlive(entity))
-        {
-            return false;
-        }
-    }
-    const auto* runtime = DisplacementMaterial(entity, 0);
-    return runtime && runtime->HasRealtimeDisplacement();
 }
 
 bool VertexDeformation::IsRequested(EntityID entity)
@@ -1998,12 +1824,6 @@ void VertexDeformation::Shutdown()
     g_Pipeline.Reset();
     g_MeshletBoundsPipeline.Reset();
     g_MeshletPartition.Reset();
-    g_RealtimePipeline.Reset();
-    g_LatticePipeline.Reset();
-    g_LatticeScratch.Reset();
-    g_LatticeCapacity = 0;
-    g_LatticeCursor = 0;
-    g_RetiredLattice.clear();
     g_Root.Reset();
     g_Dispatches = 0;
     g_Revision = 0;

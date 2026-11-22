@@ -211,8 +211,7 @@ namespace MaterialGraphGpu
             float ViewCamera[3] = {0.0f, 0.0f, 0.0f}; // 5：実カメラ
             float ViewDistance = 0.0f;                // 5：カメラ → オブジェクトの距離
             float ViewDepth = 0.0f;                   // 5：ビュー深度
-            float BakeFullResolution = 0.0f;          // 4：分割ベイクの全体の一辺（0 = 分割なし）
-            float ViewPadding[2] = {0.0f, 0.0f};
+            float ViewPadding[3] = {0.0f, 0.0f, 0.0f};
         };
         static_assert(sizeof(GpuConstants) == 80, "MaterialGraphGpuCS.hlsl の GraphGpuConstants と揃える");
 
@@ -1076,13 +1075,6 @@ namespace MaterialGraphGpu
             constants.Mode = static_cast<uint32_t>(desc.JobMode);
             constants.ProgramRow = static_cast<uint32_t>(job->Row);
             constants.Resolution = resolution;
-            if (nodeMode && desc.FullResolution > 0)
-            {
-                // 分割ベイク：タイルの原点（全体の画素）と全体の一辺
-                constants.CellX = static_cast<uint32_t>(desc.TileX);
-                constants.CellY = static_cast<uint32_t>(desc.TileY);
-                constants.BakeFullResolution = static_cast<float>(desc.FullResolution);
-            }
             constants.Time = desc.Time;
             constants.Flags = desc.Flags;
             constants.BakeMask = desc.SlotMask;

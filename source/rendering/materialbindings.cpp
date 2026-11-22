@@ -413,6 +413,15 @@ GPUMaterialData MaterialBindings::BuildGpuSceneMaterial(const MaterialComponent&
             const auto& source = runtime->Editing;
             result.Displacement = {static_cast<float>(descriptor), source.DisplacementScale,
                                    source.DisplacementScroll[0], source.DisplacementScroll[1]};
+            // 超解像のリアルタイム計算（高さマップを焼いた式を、ピクセルでも評価する）
+            if (runtime->HasRealtimeDetail())
+            {
+                const int program = runtime->DetailProgramSrv - FrameConstants::g_kTEXTURE_SRV_START_INDEX;
+                if (program >= 0 && program < 512)
+                {
+                    result.RealtimeDetailProgram = static_cast<uint32_t>(program) + 1u;
+                }
+            }
         }
     }
     return result;

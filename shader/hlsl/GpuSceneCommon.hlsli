@@ -60,6 +60,13 @@ float4 LoadSceneDisplacement(ByteAddressBuffer materials, uint materialId)
     return asfloat(materials.Load4(materialId * GPU_SCENE_MATERIAL_STRIDE + GPU_SCENE_DISPLACEMENT_OFFSET));
 }
 
+// 超解像のリアルタイム計算に使う、Displacement の式の VM プログラム（テクスチャ表の番号 + 1、0 = なし）。
+// C++ の GPUMaterialData::RealtimeDetailProgram（オフセット 56）
+uint LoadSceneRealtimeDetailProgram(ByteAddressBuffer materials, uint materialId)
+{
+    return materials.Load(materialId * GPU_SCENE_MATERIAL_STRIDE + 56u);
+}
+
 // インポスター置き換え（Flags ビット5 = アトラス準備済み。CPU は距離判定を行わない）。
 //   LodDistances.w      : 切替距離
 //   BoundsExtents.w / LocalExtents.w / asfloat(VisibilityPadding.x) : モデルのローカル AABB 中心

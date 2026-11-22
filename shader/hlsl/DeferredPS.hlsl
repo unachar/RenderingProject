@@ -92,15 +92,17 @@ float3 ApplySceneDisplacementNormal(uint materialID, uint instanceID, float3 nor
         config.ShadowSteps = DetailShadowSteps;
         config.ShadowStrength = DetailShadowStrength;
         config.DistanceScale = DetailDistanceScale;
+        // 超解像のリアルタイム計算に使う式のプログラム（テクスチャ表の番号 + 1、0 = なし）
+        const uint realtimeProgram = LoadSceneRealtimeDetailProgram(gSceneMaterials, materialID);
         float2 occlusion = float2(1.0f, 1.0f);
 #ifdef POM_HAS_MAIN_LIGHT
         const float3 planeNormal = EvaluateDisplacementPlaneSurface(
             normal, uv, duvdx, duvdy, g_SamplerState, detail0, detail1, sceneInstance.World,
-            PomMainLightDirection(worldPos), true, config, occlusion);
+            PomMainLightDirection(worldPos), true, config, realtimeProgram, occlusion);
 #else
         const float3 planeNormal = EvaluateDisplacementPlaneSurface(
             normal, uv, duvdx, duvdy, g_SamplerState, detail0, detail1, sceneInstance.World,
-            float3(0.0f, 1.0f, 0.0f), false, config, occlusion);
+            float3(0.0f, 1.0f, 0.0f), false, config, realtimeProgram, occlusion);
 #endif
         g_DisplacementCavity = occlusion.x;
         g_DisplacementSelfShadow = occlusion.y;

@@ -2191,16 +2191,8 @@ namespace MaterialGraphPreview
                 {
                     // Noise / Fractal Noise / Voronoi / 演算など、ピクセルごとに変わる式を直接接続した場合：
                     // 式を UV 0〜1 の 16 ビット高さマップに焼き、それをディスプレイスメントに使う（R、0〜1）
-                    // リアルタイム計算のときは焼かずに、頂点の細分化（変形 CS）が式を直接評価する
-                    // （MaterialManager の DisplacementProgram）。高さマップは割り当てない
-                    const bool realtime = graph.Settings.RealtimeDisplacement;
-                    result.DisplacementBake = !realtime;
-                    if (realtime)
-                    {
-                        applyOutputScale(1.0f);
-                        result.Notes.push_back("Displacement Mapping: リアルタイム計算（頂点ごとに式を評価。ピクセルの細部はオフ）");
-                    }
-                    else if (baked && baked->Displacement != 0)
+                    result.DisplacementBake = true;
+                    if (baked && baked->Displacement != 0)
                     {
                         result.Data.DisplacementMap = baked->Displacement;
                         applyOutputScale(1.0f);
