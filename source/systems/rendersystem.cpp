@@ -206,6 +206,8 @@ void RenderSystem::Draw(RenderPass renderPass, bool receivingPostProcessOnly)
             ConstantBuffer3D cb{};
             cb.World = XMMatrixTranspose(world);
             cb.UseTexture = 0;
+            // マテリアルグラフ（Dissolve など）が影パスでも色パスと同じ結果になるよう、オブジェクトの範囲を渡す
+            MaterialBindings::FillObjectConstants(cb, entity);
             memcpy(pCbvDataBegin + (entity * FrameConstants::g_kCB_ALIGNED_SIZE), &cb, sizeof(cb));
             pCommandList->SetGraphicsRootDescriptorTable(0, FrameConstants::GetConstantBufferHandle(entity));
             const auto& material =

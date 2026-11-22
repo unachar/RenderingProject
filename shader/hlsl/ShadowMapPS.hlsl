@@ -7,7 +7,8 @@
 Texture2D<float4> BaseTexture : register(t0);
 SamplerState MaterialSampler : register(s0);
 
-void main(float4 position : SV_POSITION, float2 uv : TEXCOORD, float vertexOpacity : COLOR)
+void main(float4 position : SV_POSITION, float2 uv : TEXCOORD, float vertexOpacity : COLOR,
+          float3 worldPosition : TEXCOORD1, float3 normalWS : NORMAL)
 {
     AssetMaterialParameters material = LoadAssetMaterial(0);
     float opacity = saturate(MaterialAlpha);
@@ -22,6 +23,46 @@ void main(float4 position : SV_POSITION, float2 uv : TEXCOORD, float vertexOpaci
     int shadowMode = (int)round(PBRPadding.x);
     clip((float)shadowMode - 0.5f);
     clip(2.5f - (float)shadowMode);
+
+    // マテリアルグラフの不透明度（Dissolve など）も影に反映する。
+    // 色パスと同じグラフ（3D 位置で評価）を評価し、Masked は Opacity Mask のしきい値で、
+    // Transparent は Opacity を不透明度に掛けて影から抜く。
+    [branch] if (MaterialGraphProgramSlot(material) != 0u)
+    {
+        MaterialGraphVmInput graphInput;
+        graphInput.FaceSign = 1.0f;
+        graphInput.DepthSeparation = 1e20f;
+        graphInput.WorldPos = worldPosition;
+        graphInput.PixelPos = position.xy;
+        MaterialGraphSetObject(graphInput, World, ObjectBoundsCenter.xyz,
+                               ObjectBoundsExtents.w > 0.5f ? ObjectBoundsExtents.xyz : float3(0, 0, 0),
+                               (uint)ObjectBoundsCenter.w, ObjectBoundsExtents.w > 0.5f || ObjectBoundsCenter.w > 0.5f);
+        graphInput.Normal = normalWS;
+        graphInput.CameraPos = CameraPos;
+        graphInput.UV = uv;
+        graphInput.VertexColor = float4(1.0f, 1.0f, 1.0f, vertexOpacity);
+        MaterialGraphVmOutput graph = EvaluateMaterialGraphVm(MaterialGraphProgramSlot(material), graphInput, MaterialSampler);
+        if (graph.Active)
+        {
+            const uint surface = MGSPEC_SURFACE(material.Textures.w & 3u);
+            if (surface == 1u)
+            {
+                float mask = graph.Out1.z >= 0 ? graph.OpacityMask : (graph.Out0.x >= 0 ? graph.BaseColor.a : 1.0f);
+                clip(mask - material.Surface.w);
+            }
+            else if (surface == 2u)
+            {
+                if (graph.Out1.y >= 0)
+                {
+                    opacity *= saturate(graph.Opacity);
+                }
+                else if (graph.Out0.x >= 0)
+                {
+                    opacity *= saturate(graph.BaseColor.a);
+                }
+            }
+        }
+    }
     if (shadowMode == 2)
     {
         if (UseTexture != 0)
