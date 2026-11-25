@@ -336,8 +336,9 @@ Neighborhood GatherNeighborhood(int2 pixel, float depth, bool directionalSupport
     return result;
 }
 
-float4 Resolve(float2 uv, out float outputDepth, out float2 outputDetail)
+float4 Resolve(float2 uv, out float outputDepth, out float2 outputDetail, out float outputHistoryState)
 {
+    outputHistoryState = 0;
     float2 source = uv + Jitter.xy;
     int2 pixel = clamp(int2(source * Extent.xy), 0, int2(Extent.xy) - 1);
     float4 current = Reconstruct(source);
@@ -420,6 +421,21 @@ float4 Resolve(float2 uv, out float outputDepth, out float2 outputDetail)
         // the output sample's position so jitter does not move the stored surface.
         float2 curvature = abs(cardinalDepth.xz + cardinalDepth.yw - 2 * depth);
         float2 gradient = .5 * (cardinalDepth.yw - cardinalDepth.xz);
+        // The clamped cardinal footprint duplicates the center at the viewport
+        // boundary. Use two inward samples so jitter cannot disable the plane fit.
+        int2 lastPixel = int2(Extent.xy) - 1;
+        [unroll] for (int axis = 0; axis < 2; ++axis)
+        {
+            if (lastPixel[axis] >= 2 && (pixel[axis] == 0 || pixel[axis] == lastPixel[axis]))
+            {
+                int2 step = 0;
+                step[axis] = pixel[axis] == 0 ? 1 : -1;
+                float first = LoadCurrentDepth(pixel + step);
+                float second = Depth.Load(int3(pixel + 2 * step, 0));
+                curvature[axis] = second > 0 ? abs(depth + second - 2 * first) : depth;
+                gradient[axis] = step[axis] * (first - depth);
+            }
+        }
         float planarityTolerance = max(2e-7, depth * .0005);
         bool planar = all(curvature < planarityTolerance) && all(cardinalDepth > 0);
         if (planar && all(abs(gradient) < depth * .1))
@@ -566,6 +582,33 @@ float4 Resolve(float2 uv, out float outputDepth, out float2 outputDetail)
         minimumColor -= noiseAllowance;
         maximumColor += noiseAllowance;
     }
+    bool planarDepthMatches = subpixelAA && footprintTolerance > 0 &&
+                              DepthMatches(oldDepth, expected, max(2e-7, expected * .01));
+    [branch] if (directionalSupport && Parameters.w > .5 && planarDepthMatches && !differentSurfaceMotion &&
+                 !thinDepthRidge && motionPixels < .01 && reactive == 0)
+    {
+        // Read the two 4-bit counters at the matched pixel. The display output retains its own alpha.
+        uint historyState = (uint)round(saturate(History.Load(int3(historyPixel, 0)).a) * 255);
+        if (!stablePlane || historyState != 0)
+        {
+            uint quietFrames = stablePlane ? historyState & 15u : 0u;
+            // A jitter phase can miss thin texture detail for several frames.
+            // A sustained uniform neighborhood is evidence that it has actually disappeared.
+            if (quietFrames >= 10)
+            {
+                return current;
+            }
+            uint observations = historyState >> 4;
+            float2 sampleOffset = ((float2(pixel) + .5) / Extent.xy - source) * Extent.zw;
+            float confidence = exp2(-4.2 * dot(sampleOffset, sampleOffset));
+            // Build the output detail from the first nearby samples, then reduce jitter-driven variation.
+            float convergence = saturate((float(observations) - 5) / 4.0);
+            float update = lerp(.70, .08, convergence) * confidence;
+            observations = min(observations + (confidence > .1 ? 1u : 0u), 9u);
+            outputHistoryState = ((observations << 4) | (quietFrames + 1u)) / 255.0;
+            return float4(lerp(history.rgb, centerColor, update), current.a);
+        }
+    }
     float3 historyY = ToY(history.rgb);
     float3 clippedHistory = lerp(clamp(historyY, minimumColor, maximumColor), historyY, detailProtection);
     float neighborhoodReaction = saturate(abs(historyY.x - clippedHistory.x) / max(abs(clippedHistory.x), .05));
@@ -576,7 +619,7 @@ float4 Resolve(float2 uv, out float outputDepth, out float2 outputDetail)
     float legacyReaction = saturate(abs(currentLuma - historyLuma) / max(max(currentLuma, historyLuma), .05));
     reactive = max(reactive, subpixelAA ? neighborhoodReaction : legacyReaction);
     float motionDecay = .25;
-    if (subpixelAA && footprintTolerance > 0 && DepthMatches(oldDepth, expected, max(2e-7, expected * .01)))
+    if (planarDepthMatches)
     {
         // A reprojected continuous surface can accumulate real samples even during a camera pan.
         motionDecay = .125;
@@ -628,8 +671,9 @@ void main(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint lane : 
     }
     float depth;
     float2 detail;
-    float4 color = Resolve((id.xy + .5) / Extent.zw, depth, detail);
-    Output[id.xy] = color;
+    float historyState;
+    float4 color = Resolve((id.xy + .5) / Extent.zw, depth, detail, historyState);
+    Output[id.xy] = float4(color.rgb, historyState);
 #ifdef TSR_WRITE_DISPLAY
     DisplayOutput[id.xy] = color;
 #endif
