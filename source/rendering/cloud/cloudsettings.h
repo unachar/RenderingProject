@@ -17,6 +17,22 @@ enum class CloudPreset
     Overcast,
     Storm
 };
+// 雲の形をどこから作るか。
+//  Procedural : ノイズで形を作り、高さ・被覆率・密度を手で決める（従来の方式）
+//  Simulation : 科学エンジンの雲解像モデル（ScienceEngine::Clouds）の雲水量から形と光学特性を作る
+enum class CloudShapeSource
+{
+    Procedural,
+    Simulation
+};
+// 雲解像モデルの格子をどう補間して読むか。
+//  Trilinear : 隣接 8 セルの線形補間（格子の面が角ばって見えやすい）
+//  Tricubic  : 3 次 B スプライン（線形補間 8 回で 64 セルを読む。滑らかだが、ごく小さな雲は薄くなる）
+enum class CloudSimulationFilter
+{
+    Trilinear,
+    Tricubic
+};
 enum class CloudDebug
 {
     Normal,
@@ -32,13 +48,11 @@ enum class CloudDebug
 // 継承した第1層により、既存の設定と検証 API を維持する。
 struct CloudLayerSettings
 {
+    // 地表の空気塊の状態（気温・湿度・気圧）はワールド共通の大気設定（Science::AtmosphereSettings）を使う。
+    // レイヤーごとに持つのは、地形や前線で強制的に持ち上げられる高さだけ。
     struct CondensationSettings
     {
         bool Enabled = false;
-        float TemperatureCelsius = 20.0f;
-        float RelativeHumidityPercent = 85.0f;
-        float PressureHectopascals = 1013.25f;
-        float SourceWorldHeight = 0.0f;
         float AvailableLiftMeters = 650.0f;
     };
 
@@ -64,10 +78,6 @@ struct CloudLayerSettings
         BaseScale = bounded(BaseScale, 0.006f, 0.00001f, 1);
         DetailScale = bounded(DetailScale, 0.04f, 0.00001f, 4);
         DetailStrength = bounded(DetailStrength, 0.18f, 0, 1);
-        Condensation.TemperatureCelsius = bounded(Condensation.TemperatureCelsius, 20, -20, 45);
-        Condensation.RelativeHumidityPercent = bounded(Condensation.RelativeHumidityPercent, 85, 0, 100);
-        Condensation.PressureHectopascals = bounded(Condensation.PressureHectopascals, 1013.25f, 500, 1100);
-        Condensation.SourceWorldHeight = bounded(Condensation.SourceWorldHeight, 0, -10000, 10000);
         Condensation.AvailableLiftMeters = bounded(Condensation.AvailableLiftMeters, 650, 0, 6000);
     }
 };
@@ -79,7 +89,16 @@ struct CloudSettings : CloudLayerSettings
     CloudLayerSettings AdditionalLayers[MaxLayers - 1];
     bool Enabled = false;
     bool CastShadows = true;
-    float MetersPerWorldUnit = 1.0f;
+    CloudShapeSource ShapeSource = CloudShapeSource::Procedural;
+    // シミュレーションの計算領域（水平は周期境界）を水平方向に敷き詰めて描くか。false なら領域の外は晴れ。
+    bool TileSimulation = true;
+    CloudSimulationFilter SimulationFilter = CloudSimulationFilter::Tricubic;
+    // 敷き詰めた計算領域の繰り返しを崩す水平のずらし。振幅は領域幅に対する割合、周期は領域幅の何倍か。
+    // 周期を整数にすると、ずらしの模様も領域にそろって繰り返すので、半端な値にする。
+    float TileWarpStrength = 0.25f;
+    float TileWarpPeriod = 3.7f;
+    // 格子より細かい濃淡を強く効かせる輪郭の範囲。消散係数 [1/m] がこれより小さい所ほど強く効く。
+    float DetailEdgeExtinction = 0.05f;
     float Extinction = 0.12f;
     float PhaseG = 0.65f;
     float AmbientStrength = 0.5f;
@@ -176,7 +195,11 @@ struct CloudSettings : CloudLayerSettings
         {
             layer.ValidateLayer();
         }
-        MetersPerWorldUnit = bounded(MetersPerWorldUnit, 1, 0.1f, 1000);
+        ShapeSource = static_cast<CloudShapeSource>(std::clamp(static_cast<int>(ShapeSource), 0, 1));
+        SimulationFilter = static_cast<CloudSimulationFilter>(std::clamp(static_cast<int>(SimulationFilter), 0, 1));
+        TileWarpStrength = bounded(TileWarpStrength, 0.25f, 0, 1);
+        TileWarpPeriod = bounded(TileWarpPeriod, 3.7f, 0.5f, 20);
+        DetailEdgeExtinction = bounded(DetailEdgeExtinction, 0.05f, 0.001f, 1);
         Extinction = bounded(Extinction, 0.12f, 0, 10);
         PhaseG = bounded(PhaseG, 0.65f, -0.9f, 0.9f);
         AmbientStrength = bounded(AmbientStrength, 0.5f, 0, 10);

@@ -22,7 +22,97 @@ cbuffer CloudParameters : register(b9)
     float4 CloudExtent;   // 全体の幅と高さ、雲の幅と高さ
     float4 CloudTrace;    // 最大距離、ノイズスライス、有効フラグ、影の有効フラグ
     CloudLayerParameters CloudAdditionalLayers[3];
+    float4 CloudOptics;             // Mie 近似の係数：g_HG、g_D、α、w_D（Jendersie & d'Eon 2023）
+    float4 CloudSimulation;         // 雲解像モデル：領域原点 X, Z、1 / 領域幅、モード（0 無効、1 敷き詰め、2 単一領域）
+    float4 CloudSimulationVertical; // 領域の下端 Y、1 / 領域の高さ
+    float4 CloudSimulationSampling; // 敷き詰めのずらし振幅（領域幅比）、1 / ずらし周期（領域幅単位）、補間（0 線形、1 3 次）、輪郭の消散係数
 };
+
+bool CloudUsesSimulation()
+{
+    return CloudSimulation.w > 0.5;
+}
+
+// 3 次 B スプラインによる 3D テクスチャの補間（Sigg & Hadwiger 2005, GPU Gems 2 Ch. 20）。
+// 4×4×4 セルの重み付き和を、位置をずらした線形補間 8 回で求める。
+float CloudSampleTricubic(Texture3D<float> volume, float3 uv)
+{
+    float3 size;
+    volume.GetDimensions(size.x, size.y, size.z);
+    float3 coordinate = uv * size - 0.5;
+    float3 index = floor(coordinate);
+    float3 fraction = coordinate - index;
+    float3 inverse = 1 - fraction;
+    float3 w0 = inverse * inverse * inverse / 6;
+    float3 w1 = 2.0 / 3.0 - 0.5 * fraction * fraction * (2 - fraction);
+    float3 w2 = 2.0 / 3.0 - 0.5 * inverse * inverse * (2 - inverse);
+    float3 w3 = fraction * fraction * fraction / 6;
+    float3 g0 = w0 + w1;
+    float3 g1 = w2 + w3;
+    // 2 セルずつの重みを 1 回の線形補間にまとめる位置（テクセル中心は +0.5）。
+    float3 uv0 = (index - 1 + w1 / g0 + 0.5) / size;
+    float3 uv1 = (index + 1 + w3 / g1 + 0.5) / size;
+    float y0z0 = lerp(volume.SampleLevel(CloudWrap, float3(uv1.x, uv0.y, uv0.z), 0),
+                      volume.SampleLevel(CloudWrap, float3(uv0.x, uv0.y, uv0.z), 0), g0.x);
+    float y1z0 = lerp(volume.SampleLevel(CloudWrap, float3(uv1.x, uv1.y, uv0.z), 0),
+                      volume.SampleLevel(CloudWrap, float3(uv0.x, uv1.y, uv0.z), 0), g0.x);
+    float z0 = lerp(y1z0, y0z0, g0.y);
+    float y0z1 = lerp(volume.SampleLevel(CloudWrap, float3(uv1.x, uv0.y, uv1.z), 0),
+                      volume.SampleLevel(CloudWrap, float3(uv0.x, uv0.y, uv1.z), 0), g0.x);
+    float y1z1 = lerp(volume.SampleLevel(CloudWrap, float3(uv1.x, uv1.y, uv1.z), 0),
+                      volume.SampleLevel(CloudWrap, float3(uv0.x, uv1.y, uv1.z), 0), g0.x);
+    float z1 = lerp(y1z1, y0z1, g0.y);
+    return lerp(z1, z0, g0.z);
+}
+
+// 敷き詰めた計算領域の繰り返しを崩す水平のずらし（領域 UV 単位）。
+// 周期のある詳細ノイズを領域より大きな周期で読み、高さによらず同じだけずらす（雲の柱がちぎれない）。
+float2 CloudSimulationWarp(float2 horizontal)
+{
+    float strength = CloudSimulationSampling.x;
+    if (strength <= 0)
+    {
+        return 0;
+    }
+    float2 position = horizontal * CloudSimulationSampling.y;
+    float2 noise = float2(CloudDetailNoise.SampleLevel(CloudWrap, float3(position, 0.23), 0),
+                          CloudDetailNoise.SampleLevel(CloudWrap, float3(position.yx + 0.5, 0.71), 0));
+    return (noise * 2 - 1) * strength;
+}
+
+// 雲解像モデルの体積消散係数 σ_ext [1/m]（CloudBaseNoise のスロットに束縛される）。
+// CloudShape.w（m / ワールド単位）を掛けると、ワールド単位あたりの消散係数になる。
+float CloudSimulationExtinction(float3 worldPosition, CloudLayerParameters layer, bool detail)
+{
+    if (worldPosition.y <= layer.Layer.x || worldPosition.y >= layer.Layer.y)
+    {
+        return 0;
+    }
+    float2 horizontal = (worldPosition.xz - CloudSimulation.xy) * CloudSimulation.z;
+    if (CloudSimulation.w > 1.5 && (any(horizontal < 0) || any(horizontal > 1)))
+    {
+        return 0; // 単一領域モードでは、計算領域の外は晴れ
+    }
+    // 水平は周期境界なので、ラップ付きサンプラーで一般風による流れと敷き詰めをそのまま表せる。
+    float2 warp = CloudSimulationWarp(horizontal);
+    float3 uv = float3(horizontal.x - layer.Wind.x + warp.x,
+                       (worldPosition.y - CloudSimulationVertical.x) * CloudSimulationVertical.y,
+                       horizontal.y - layer.Wind.y + warp.y);
+    float sampled = CloudSimulationSampling.z > 0.5 ? CloudSampleTricubic(CloudBaseNoise, uv)
+                                                    : CloudBaseNoise.SampleLevel(CloudWrap, uv, 0);
+    float extinction = max(sampled, 0);
+    if (!detail || extinction <= 0 || layer.Shape.z <= 0)
+    {
+        return extinction;
+    }
+    // 格子より細かい乱流の濃淡：平均 0.5 前後の詳細ノイズを 2 倍して掛け、平均の消散係数をおおむね保つ。
+    // 雲の中心は格子で解像されているので、薄い輪郭（σ が小さい所）ほど強く効かせる。
+    float3 detailUv = worldPosition * layer.Shape.y;
+    detailUv.xz -= layer.Wind.zw;
+    float detailNoise = CloudDetailNoise.SampleLevel(CloudWrap, detailUv, 0);
+    float edge = 1 - saturate(extinction / CloudSimulationSampling.w);
+    return extinction * lerp(1, 2 * detailNoise, layer.Shape.z * edge);
+}
 
 CloudLayerParameters GetCloudLayer(uint index)
 {
@@ -138,6 +228,10 @@ uint CloudIntervals(float3 origin, float3 direction, float limit, out float2 int
 // 空白のスキップと、遠い光のサンプルで使う。浸食は輪郭を削るだけなので、基本形状は上限として安全。
 float CloudLayerDensityLod(float3 worldPosition, CloudLayerParameters layer, uint index, bool detail)
 {
+    [branch] if (CloudUsesSimulation())
+    {
+        return index == 0 && layer.Layer.z > 0 ? CloudSimulationExtinction(worldPosition, layer, detail) : 0;
+    }
     if (layer.Layer.z <= 0 || layer.Layer.w <= 0)
     {
         return 0;
@@ -252,6 +346,31 @@ float CloudHGg(float cosine, float g)
 float CloudDualPhase(float cosine, float g)
 {
     return lerp(CloudHGg(cosine, -0.25 * saturate(g / 0.85)), CloudHGg(cosine, g), 0.75);
+}
+
+// Draine (2003) の位相関数。α = 0 で HG、g = 0, α = 1 で Rayleigh になる。
+float CloudDraine(float cosine, float g, float alpha)
+{
+    float g2 = g * g;
+    float hg = (1 - g2) / (12.566370614 * pow(max(1 + g2 - 2 * g * cosine, 0.001), 1.5));
+    return hg * (1 + alpha * cosine * cosine) / (1 + alpha * (1 + 2 * g2) / 3);
+}
+
+// 水滴による Mie 散乱の近似：HG の前方ピークと Draine の本体の混合（Jendersie & d'Eon 2023, Eq. 3）。
+// anisotropyScale は多重散乱のオクターブで異方性を弱めるための倍率。
+float CloudMiePhase(float cosine, float anisotropyScale)
+{
+    return lerp(CloudHGg(cosine, CloudOptics.x * anisotropyScale),
+                CloudDraine(cosine, CloudOptics.y * anisotropyScale, CloudOptics.z), CloudOptics.w);
+}
+
+float CloudPhase(float cosine, float anisotropyScale)
+{
+    [branch] if (CloudUsesSimulation())
+    {
+        return CloudMiePhase(cosine, anisotropyScale);
+    }
+    return CloudDualPhase(cosine, CloudLighting.x * anisotropyScale);
 }
 
 float CloudLightTransmittance(float3 position, float3 towardSun)

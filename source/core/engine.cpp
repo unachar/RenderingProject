@@ -16,6 +16,9 @@
 #include "renderprofiler.h"
 #include "systemmanager.h"
 #include "world.h"
+#include "science/core/scienceengine.h"
+#include "science/gpu/computesolver.h"
+#include "science/presentation/sciencescenedisplay.h"
 #include "../../External/tracy/public/tracy/Tracy.hpp"
 
 #include <chrono>
@@ -38,6 +41,8 @@ void Engine::Uninit()
     WriteGraphicsLog("Shutdown: wait for graphics queue\n");
     GraphicsDevice::WaitForGpuIdle();
     WriteGraphicsLog("Shutdown: stop simulation and save settings\n");
+    Science::ScienceEngine::Shutdown();
+    Science::ComputeSolver::Shutdown(); // 科学計算の GPU 資源（デバイスより先に解放する）
     if (ProjectManager::IsPlaying())
     {
         ProjectManager::Stop();
@@ -63,6 +68,8 @@ void Engine::PrepareForFastExit()
     WriteGraphicsLog("Shutdown(fast): wait for graphics queue\n");
     GraphicsDevice::WaitForGpuIdle();
     WriteGraphicsLog("Shutdown(fast): save settings\n");
+    Science::ScienceEngine::Shutdown();
+    Science::ComputeSolver::Shutdown(); // 科学計算の GPU 資源（デバイスより先に解放する）
     if (ProjectManager::IsPlaying())
     {
         ProjectManager::Stop();
@@ -107,6 +114,10 @@ void Engine::Update()
     }
 
     SystemManager::UpdateSystem();
+    // 科学計算は描画フレームとは独立した物理時間で進み、各ソルバーの更新頻度はスケジューラーが決める。
+    Science::ScienceEngine::Update(ImGui::GetIO().DeltaTime);
+    // Science シーンのプレーンに、科学計算の結果をテクスチャとして描く（シーンが使っているものだけ）
+    Science::ScienceSceneDisplay::Update(ImGui::GetIO().DeltaTime);
 }
 
 void Engine::Draw()

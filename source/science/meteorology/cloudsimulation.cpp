@@ -1,0 +1,1325 @@
+#include "cloudsimulation.h"
+
+#include "science/core/unitsystem.h"
+#include "science/matter/substancedatabase.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstring>
+#include <execution>
+#include <limits>
+#include <numeric>
+
+namespace Science
+{
+    namespace
+    {
+
+        // ---- 数値スキームの設定（物性値ではない）
+        constexpr double MaxTimeStepSeconds = 5.0;
+        constexpr double MinTimeStepSeconds = 0.25;
+        constexpr double AdvectiveCourantLimit = 1.5; // セミラグランジュ法は無条件安定。精度のための上限
+        constexpr int PressureIterations = 60;
+        constexpr double OverRelaxation = 1.7;
+        constexpr double SpongeStartFraction = 0.75;
+        constexpr double SpongeTimescaleSeconds = 200.0;
+        constexpr double SurfaceNoiseKelvin = 0.02;   // 対称性を破る地表の温度ゆらぎ
+        constexpr double MaxPendingSeconds = 120.0;
+        constexpr double JobBudgetMilliseconds = 80.0;
+        constexpr double SpinUpBudgetMilliseconds = 250.0;
+
+        // ---- Kessler 微物理の係数（Klemp & Wilhelmson 1978、WRF module_mp_kessler と同じ値）
+        constexpr double AutoconversionRate = 1.0e-3;      // k₁ [1/s]
+        constexpr double AutoconversionThreshold = 1.0e-3; // a [kg/kg]
+        constexpr double AccretionRate = 2.2;              // k₂ [1/s]
+        // ---- 光学
+        constexpr double DropletSpectralRatio = 0.80; // k = r_v³ / r_e³（海洋性、Martin et al. 1994）
+        constexpr double MarshallPalmerIntercept = 8.0e6; // N₀ [1/m⁴]（Marshall & Palmer 1948）
+        constexpr double CloudWaterThreshold = 1.0e-5;    // 雲の有無の判定 [kg/kg]
+        // ---- 氷相（簡略）：0 °C 未満で生じた降水は雪になり、0 °C を超えると融ける
+        constexpr double FreezingKelvin = 273.15;
+        constexpr double RainFreezingTimescale = 600.0; // 過冷却の雨が凍る時定数 [s]（仮定値）
+        constexpr double SnowMeltingTimescale = 600.0;  // 雪が融ける時定数 [s]（仮定値）
+        constexpr double SnowFallSpeed = 1.0;           // m/s（非雲粒付着の集合体、Locatelli & Hobbs 1974）
+        constexpr double SnowIntercept = 3.0e6;         // N₀s [1/m⁴]（Lin et al. 1983）
+        constexpr double SnowBulkDensity = 100.0;       // ρ_s [kg/m³]（Lin et al. 1983）
+        // ---- 地表の水循環
+        constexpr double DegreeDayFactor = 4.0 / 86400.0; // 積雪の融解 [kg/(m²·s·K)]（雪の典型値 3–5 mm/(日·K)、Hock 2003）
+        constexpr double SoilStressFraction = 0.75;        // 蒸発効率 β = W / (0.75 W_fc)（Manabe 1969）
+        // ---- 視程
+        constexpr double KoschmiederConstant = 3.912; // V = 3.912 / σ（コントラスト閾値 2 %）
+        constexpr double FogVisibilityMeters = 1000.0;
+
+        double LatentHeatOfFusion()
+        {
+            return 333.6e3; // J/kg（CRC。scientificmaterial.cpp の水と同じ値）
+        }
+
+        // z 方向の各スライスを並列に処理する。格子の大きさは設定で変わるので、スライス数を受け取る。
+        template <class Function>
+        void ParallelForSlices(int sliceCount, Function&& function)
+        {
+            std::vector<int> slices(static_cast<size_t>(sliceCount));
+            std::iota(slices.begin(), slices.end(), 0);
+            std::for_each(std::execution::par, slices.begin(), slices.end(), function);
+        }
+
+        uint16_t FloatToHalf(float value)
+        {
+            uint32_t bits = 0;
+            std::memcpy(&bits, &value, sizeof(bits));
+            const uint32_t sign = (bits >> 16) & 0x8000u;
+            const int exponent = static_cast<int>((bits >> 23) & 0xffu) - 127 + 15;
+            uint32_t mantissa = bits & 0x7fffffu;
+            if (exponent <= 0)
+            {
+                if (exponent < -10)
+                {
+                    return static_cast<uint16_t>(sign);
+                }
+                mantissa |= 0x800000u;
+                const int shift = 14 - exponent;
+                uint32_t half = mantissa >> shift;
+                if ((mantissa >> (shift - 1)) & 1u)
+                {
+                    ++half;
+                }
+                return static_cast<uint16_t>(sign | half);
+            }
+            if (exponent >= 31)
+            {
+                return static_cast<uint16_t>(sign | 0x7c00u);
+            }
+            uint32_t half = sign | (static_cast<uint32_t>(exponent) << 10) | (mantissa >> 13);
+            if (mantissa & 0x1000u)
+            {
+                ++half; // 最近接への丸め（繰り上がりで指数が増えても正しい値になる）
+            }
+            return static_cast<uint16_t>(half);
+        }
+
+        double Heterogeneous(const std::vector<float>& pattern, int sizeX, int x, int z)
+        {
+            return pattern.empty() ? 1.0 : pattern[static_cast<size_t>(z) * sizeX + x];
+        }
+    }
+
+    void CloudModelSettings::Validate()
+    {
+        const auto bounded = [](float value, float fallback, float low, float high) {
+            return std::clamp(std::isfinite(value) ? value : fallback, low, high);
+        };
+        DomainWidthMeters = bounded(DomainWidthMeters, 6400.0f, 640.0f, 25600.0f);
+        SurfaceHeterogeneity = bounded(SurfaceHeterogeneity, 0.5f, 0.0f, 1.0f);
+        SpinUpMinutes = bounded(SpinUpMinutes, 20.0f, 0.0f, 120.0f);
+        FieldCapacityMillimeters = bounded(FieldCapacityMillimeters, 150.0f, 1.0f, 1000.0f);
+        InitialSoilWaterMillimeters = bounded(InitialSoilWaterMillimeters, 100.0f, 0.0f, FieldCapacityMillimeters);
+        // 鉛直セル数（3/4）が整数になり、並列化の単位がそろうよう 16 の倍数に丸める。
+        HorizontalCells = std::clamp((HorizontalCells + 8) / 16 * 16, MinHorizontalCells, MaxHorizontalCells);
+    }
+
+    CloudSimulation::CloudSimulation(const AtmosphereSettings& atmosphere, const CloudModelSettings& model)
+        : m_AtmosphereSource(atmosphere), m_ModelSource(model)
+    {
+        // 格子は最初の計算ジョブの初期化で、設定の解像度に合わせて確保する。
+    }
+
+    // 格子の大きさが変わったときだけ、すべての場を作り直す（計算スレッドから呼ぶ）。
+    void CloudSimulation::ResizeGrid(int sizeX, int sizeY, int sizeZ)
+    {
+        if (sizeX == m_SizeX && sizeY == m_SizeY && sizeZ == m_SizeZ)
+        {
+            return;
+        }
+        m_SizeX = sizeX;
+        m_SizeY = sizeY;
+        m_SizeZ = sizeZ;
+        m_VelocityX = ScientificField("速度 u", "m/s", sizeX, sizeY, sizeZ, 0.0f, 0.5f, 0.5f);
+        m_VelocityY = ScientificField("速度 v（鉛直）", "m/s", sizeX, sizeY + 1, sizeZ, 0.5f, 0.0f, 0.5f);
+        m_VelocityZ = ScientificField("速度 w", "m/s", sizeX, sizeY, sizeZ, 0.5f, 0.5f, 0.0f);
+        m_PotentialTemperature = ScientificField("温位偏差", "K", sizeX, sizeY, sizeZ, 0.5f, 0.5f, 0.5f);
+        m_VaporMixing = ScientificField("比湿", "kg/kg", sizeX, sizeY, sizeZ, 0.5f, 0.5f, 0.5f);
+        m_CloudWater = ScientificField("雲水", "kg/kg", sizeX, sizeY, sizeZ, 0.5f, 0.5f, 0.5f);
+        m_RainWater = ScientificField("雨水", "kg/kg", sizeX, sizeY, sizeZ, 0.5f, 0.5f, 0.5f);
+        m_Snow = ScientificField("雪", "kg/kg", sizeX, sizeY, sizeZ, 0.5f, 0.5f, 0.5f);
+        m_Pressure = ScientificField("射影ポテンシャル", "m²/s", sizeX, sizeY, sizeZ, 0.5f, 0.5f, 0.5f);
+        m_Scratch = ScientificField("作業領域", "", sizeX, sizeY, sizeZ, 0.5f, 0.5f, 0.5f);
+    }
+
+    CloudSimulation::~CloudSimulation()
+    {
+        if (m_Job.valid())
+        {
+            m_Job.wait();
+        }
+    }
+
+    void CloudSimulation::RequestReset()
+    {
+        m_ResetRequested = true;
+    }
+
+    void CloudSimulation::WaitForIdle()
+    {
+        if (m_Job.valid())
+        {
+            m_Job.wait();
+        }
+    }
+
+    std::shared_ptr<const CloudFieldSnapshot> CloudSimulation::Snapshot() const
+    {
+        std::lock_guard lock(m_PublishMutex);
+        return m_Snapshot;
+    }
+
+    CloudDiagnostics CloudSimulation::Diagnostics() const
+    {
+        std::lock_guard lock(m_PublishMutex);
+        CloudDiagnostics diagnostics = m_Diagnostics;
+        diagnostics.PendingSeconds += m_PendingSeconds;
+        diagnostics.DroppedSeconds = m_DroppedSeconds;
+        return diagnostics;
+    }
+
+    bool CloudSimulation::BaseStateChanged(const JobInput& previous, const JobInput& next)
+    {
+        const AtmosphereSettings& a = previous.Atmosphere;
+        const AtmosphereSettings& b = next.Atmosphere;
+        return a.SurfaceTemperatureCelsius != b.SurfaceTemperatureCelsius ||
+               a.SurfacePressureHectopascals != b.SurfacePressureHectopascals ||
+               a.SurfaceRelativeHumidityPercent != b.SurfaceRelativeHumidityPercent ||
+               a.BoundaryLayerDepthMeters != b.BoundaryLayerDepthMeters ||
+               a.FreeLapseRateKelvinPerKilometer != b.FreeLapseRateKelvinPerKilometer ||
+               a.FreeRelativeHumidityPercent != b.FreeRelativeHumidityPercent ||
+               a.InversionHeightMeters != b.InversionHeightMeters ||
+               a.InversionStrengthKelvin != b.InversionStrengthKelvin ||
+               a.AboveInversionRelativeHumidityPercent != b.AboveInversionRelativeHumidityPercent ||
+               a.AboveInversionLapseRateKelvinPerKilometer != b.AboveInversionLapseRateKelvinPerKilometer ||
+               a.TropopauseHeightMeters != b.TropopauseHeightMeters ||
+               previous.Model.DomainWidthMeters != next.Model.DomainWidthMeters ||
+               previous.Model.HorizontalCells != next.Model.HorizontalCells ||
+               previous.Model.ClosedWaterCycle != next.Model.ClosedWaterCycle ||
+               previous.Model.InitialSoilWaterMillimeters != next.Model.InitialSoilWaterMillimeters ||
+               previous.Model.FieldCapacityMillimeters != next.Model.FieldCapacityMillimeters ||
+               previous.Model.SurfaceHeterogeneity != next.Model.SurfaceHeterogeneity ||
+               previous.Model.Seed != next.Model.Seed;
+    }
+
+    void CloudSimulation::Advance(double simulatedSeconds)
+    {
+        if (!m_ModelSource.Enabled)
+        {
+            m_PendingSeconds = 0.0;
+            return;
+        }
+        m_PendingSeconds += simulatedSeconds;
+        if (m_Job.valid())
+        {
+            if (m_Job.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
+            {
+                // 計算が追いつかない間は物理時間を溜める。溜めすぎた分は捨て、描画の時間と大きくずれないようにする。
+                if (m_PendingSeconds > MaxPendingSeconds)
+                {
+                    m_DroppedSeconds += m_PendingSeconds - MaxPendingSeconds;
+                    m_PendingSeconds = MaxPendingSeconds;
+                }
+                return;
+            }
+            m_Job.get();
+            m_PendingSeconds += m_JobLeftoverSeconds;
+            m_JobLeftoverSeconds = 0.0;
+        }
+
+        JobInput input{m_AtmosphereSource, m_ModelSource, m_PendingSeconds, m_ResetRequested.exchange(false)};
+        input.Atmosphere.Validate();
+        input.Model.Validate();
+        if (m_HasLaunched && BaseStateChanged(m_LastLaunched, input))
+        {
+            input.Reset = true;
+        }
+        if (input.Reset)
+        {
+            m_DroppedSeconds = 0.0;
+            input.SimulatedSeconds = 0.0;
+        }
+        m_LastLaunched = input;
+        m_HasLaunched = true;
+        m_PendingSeconds = 0.0;
+        m_Job = std::async(std::launch::async, [this, input] {
+            RunJob(input);
+        });
+    }
+
+    void CloudSimulation::RunJob(JobInput input)
+    {
+        const auto start = std::chrono::steady_clock::now();
+        double remaining = input.SimulatedSeconds;
+        if (input.Reset || !m_Initialized)
+        {
+            Initialize(input);
+            remaining += input.Model.SpinUpMinutes * 60.0;
+        }
+        const bool spinningUp = remaining > MaxPendingSeconds;
+        const double budget = spinningUp ? SpinUpBudgetMilliseconds : JobBudgetMilliseconds;
+        while (remaining > 0.0)
+        {
+            const double stable = StableTimeStep();
+            // 端数が小さすぎる場合は次の Job へ回し、極端に短い刻みを避ける。
+            if (remaining < stable * 0.25)
+            {
+                break;
+            }
+            const double timeStep = std::min(stable, remaining);
+            const auto stepStart = std::chrono::steady_clock::now();
+            Step(timeStep, input.Atmosphere);
+            const auto stepEnd = std::chrono::steady_clock::now();
+            m_LastStepMilliseconds = std::chrono::duration<double, std::milli>(stepEnd - stepStart).count();
+            remaining -= timeStep;
+            if (std::chrono::duration<double, std::milli>(stepEnd - start).count() > budget)
+            {
+                break;
+            }
+        }
+        m_JobLeftoverSeconds = std::max(remaining, 0.0);
+        Publish(input.Atmosphere);
+        std::lock_guard lock(m_PublishMutex);
+        m_Diagnostics.LastJobMilliseconds =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+        m_Diagnostics.PendingSeconds = m_JobLeftoverSeconds;
+        m_Diagnostics.SpinningUp = m_JobLeftoverSeconds > MaxPendingSeconds;
+    }
+
+    void CloudSimulation::Initialize(const JobInput& input)
+    {
+        ResizeGrid(input.Model.HorizontalCells, input.Model.VerticalCells(), input.Model.HorizontalCells);
+        m_CellMeters = input.Model.CellMeters();
+        const AtmosphereProfile profile(input.Atmosphere);
+        m_Base.resize(m_SizeY);
+        for (int y = 0; y < m_SizeY; ++y)
+        {
+            const AtmosphereSample sample = profile.At((y + 0.5) * m_CellMeters);
+            m_Base[y] = {sample.TemperatureKelvin, sample.PressurePascals,     sample.DensityKilogramsPerCubicMeter,
+                         sample.PotentialTemperatureKelvin, sample.ExnerFunction, sample.SpecificHumidity};
+        }
+
+        m_Random.seed(input.Model.Seed);
+        m_VelocityX.Fill(0.0f);
+        m_VelocityY.Fill(0.0f);
+        m_VelocityZ.Fill(0.0f);
+        m_Pressure.Fill(0.0f);
+        m_CloudWater.Fill(0.0f);
+        m_RainWater.Fill(0.0f);
+        m_Snow.Fill(0.0f);
+        m_PotentialTemperature.Fill(0.0f);
+        m_ClosedWaterCycle = input.Model.ClosedWaterCycle;
+        m_FieldCapacity = input.Model.FieldCapacityMillimeters; // 1 mm = 1 kg/m²
+        m_SoilWater.assign(static_cast<size_t>(m_SizeX) * m_SizeZ, input.Model.InitialSoilWaterMillimeters);
+        m_Snowpack.assign(static_cast<size_t>(m_SizeX) * m_SizeZ, 0.0);
+        std::uniform_real_distribution<float> perturbation(-0.1f, 0.1f);
+        for (int z = 0; z < m_SizeZ; ++z)
+        {
+            for (int y = 0; y < m_SizeY; ++y)
+            {
+                for (int x = 0; x < m_SizeX; ++x)
+                {
+                    m_VaporMixing.At(x, y, z) = static_cast<float>(m_Base[y].SpecificHumidity);
+                    if (y < 3)
+                    {
+                        m_PotentialTemperature.At(x, y, z) = perturbation(m_Random);
+                    }
+                }
+            }
+        }
+
+        // 地表の不均一さ：周期境界に合う低波数のフーリエモードを重ねる（平均 1、非負）。
+        m_SurfacePattern.assign(static_cast<size_t>(m_SizeX) * m_SizeZ, 1.0f);
+        if (input.Model.SurfaceHeterogeneity > 0.0f)
+        {
+            std::uniform_real_distribution<double> phase(0.0, 2.0 * Units::Pi);
+            struct Mode
+            {
+                int Kx, Kz;
+                double Phase, Amplitude;
+            };
+            std::vector<Mode> modes;
+            for (int kx = -4; kx <= 4; ++kx)
+            {
+                for (int kz = 0; kz <= 4; ++kz)
+                {
+                    const double wavenumber = std::sqrt(double(kx * kx + kz * kz));
+                    if (wavenumber < 1.0 || wavenumber > 4.5 || (kz == 0 && kx < 0))
+                    {
+                        continue;
+                    }
+                    modes.push_back({kx, kz, phase(m_Random), 1.0 / wavenumber});
+                }
+            }
+            std::vector<double> values(m_SurfacePattern.size(), 0.0);
+            double peak = 0.0;
+            for (int z = 0; z < m_SizeZ; ++z)
+            {
+                for (int x = 0; x < m_SizeX; ++x)
+                {
+                    double value = 0.0;
+                    for (const Mode& mode : modes)
+                    {
+                        value += mode.Amplitude *
+                                 std::cos(2.0 * Units::Pi * (mode.Kx * (x + 0.5) / m_SizeX + mode.Kz * (z + 0.5) / m_SizeZ) + mode.Phase);
+                    }
+                    values[static_cast<size_t>(z) * m_SizeX + x] = value;
+                    peak = std::max(peak, std::fabs(value));
+                }
+            }
+            double sum = 0.0;
+            for (size_t index = 0; index < values.size(); ++index)
+            {
+                const double normalized = peak > 0.0 ? values[index] / peak : 0.0;
+                m_SurfacePattern[index] =
+                    static_cast<float>(std::max(0.0, 1.0 + input.Model.SurfaceHeterogeneity * normalized));
+                sum += m_SurfacePattern[index];
+            }
+            // 非負に切った分を戻し、領域平均のフラックスを設定値に一致させる。
+            const float scale = static_cast<float>(values.size() / std::max(sum, 1e-9));
+            for (float& value : m_SurfacePattern)
+            {
+                value *= scale;
+            }
+        }
+
+        m_Time = 0.0;
+        m_Precipitation = 0.0;
+        m_Snowfall = 0.0;
+        m_LastDivergence = 0.0;
+        m_Water.Reset(TotalWaterKilograms());
+        m_Initialized = true;
+    }
+
+    double CloudSimulation::StableTimeStep() const
+    {
+        float maximum = 0.0f;
+        for (const ScientificField* field : {&m_VelocityX, &m_VelocityY, &m_VelocityZ})
+        {
+            for (float value : field->Values())
+            {
+                maximum = std::max(maximum, std::fabs(value));
+            }
+        }
+        if (maximum <= 0.0f)
+        {
+            return MaxTimeStepSeconds;
+        }
+        return std::clamp(AdvectiveCourantLimit * m_CellMeters / maximum, MinTimeStepSeconds, MaxTimeStepSeconds);
+    }
+
+    void CloudSimulation::SampleVelocity(float x, float y, float z, float& u, float& v, float& w) const
+    {
+        u = m_VelocityX.Sample(x, y, z);
+        v = m_VelocityY.Sample(x, y, z);
+        w = m_VelocityZ.Sample(x, y, z);
+    }
+
+    void CloudSimulation::Step(double timeStep, const AtmosphereSettings& atmosphere)
+    {
+        Advect(timeStep);
+        ApplyTurbulentMixing(timeStep);
+        ApplySurfaceAndRadiation(timeStep, atmosphere);
+        ApplyMicrophysics(timeStep);
+        SedimentPrecipitation(timeStep);
+        ApplyBuoyancy(timeStep);
+        ApplySponge(timeStep);
+        Project();
+        m_Time += timeStep;
+        m_LastTimeStep = timeStep;
+    }
+
+    void CloudSimulation::Advect(double timeStep)
+    {
+        // 全ての量を同じ（移流前の）速度場で運ぶ。RK2（中点法）で出発点をたどり、三線形補間で値を取る。
+        const float cellsPerMeter = static_cast<float>(1.0 / m_CellMeters);
+        const float dt = static_cast<float>(timeStep);
+        // 温位は基本場からの偏差 θ' で持つが、保存されるのは全温位 θ₀(y) + θ' なので、
+        // 出発点の基本場を足して運び、到着点の基本場を引く（成層による −w ∂θ₀/∂z の項がここで入る）。
+        std::vector<float> basePotentialTemperature(m_SizeY);
+        for (int y = 0; y < m_SizeY; ++y)
+        {
+            basePotentialTemperature[y] = static_cast<float>(m_Base[y].PotentialTemperature);
+        }
+        const auto baseAt = [&](float gridY) {
+            const float position = std::clamp(gridY - 0.5f, 0.0f, static_cast<float>(m_SizeY - 1));
+            const int lower = std::min(static_cast<int>(position), m_SizeY - 2);
+            const float t = position - lower;
+            return basePotentialTemperature[lower] + (basePotentialTemperature[lower + 1] - basePotentialTemperature[lower]) * t;
+        };
+        const auto advect = [&](const ScientificField& source, float offsetX, float offsetY, float offsetZ, int sizeY,
+                                bool addBaseState = false) {
+            std::vector<float> result(source.Values().size());
+            ParallelForSlices(m_SizeZ, [&](int z) {
+                for (int y = 0; y < sizeY; ++y)
+                {
+                    for (int x = 0; x < m_SizeX; ++x)
+                    {
+                        const float px = x + offsetX;
+                        const float py = y + offsetY;
+                        const float pz = z + offsetZ;
+                        float u, v, w;
+                        SampleVelocity(px, py, pz, u, v, w);
+                        const float mx = px - 0.5f * dt * u * cellsPerMeter;
+                        const float my = py - 0.5f * dt * v * cellsPerMeter;
+                        const float mz = pz - 0.5f * dt * w * cellsPerMeter;
+                        SampleVelocity(mx, my, mz, u, v, w);
+                        const float departureY = py - dt * v * cellsPerMeter;
+                        float value = source.Sample(px - dt * u * cellsPerMeter, departureY, pz - dt * w * cellsPerMeter);
+                        if (addBaseState)
+                        {
+                            value += baseAt(departureY) - basePotentialTemperature[y];
+                        }
+                        result[source.Index(x, y, z)] = value;
+                    }
+                }
+            });
+            return result;
+        };
+
+        // セミラグランジュ移流は保存形でないため、移流の前後で各物質の総量を測り、大域的な質量補正をかける
+        // （Priestley 1993, Mon. Wea. Rev. 121, 621 の考え方を一様な倍率に簡略化）。
+        const auto densityWeightedSum = [&](const std::vector<float>& values) {
+            double total = 0.0;
+            for (int z = 0; z < m_SizeZ; ++z)
+            {
+                for (int y = 0; y < m_SizeY; ++y)
+                {
+                    double row = 0.0;
+                    const size_t start = m_Scratch.Index(0, y, z);
+                    for (int x = 0; x < m_SizeX; ++x)
+                    {
+                        row += values[start + x];
+                    }
+                    total += row * m_Base[y].Density;
+                }
+            }
+            return total;
+        };
+        const auto restoreTotal = [&](std::vector<float>& values, double target) {
+            const double current = densityWeightedSum(values);
+            if (current > 0.0 && target > 0.0)
+            {
+                const float scale = static_cast<float>(target / current);
+                for (float& value : values)
+                {
+                    value *= scale;
+                }
+            }
+        };
+        const auto restoreMean = [&](std::vector<float>& values, double target) {
+            double massSum = 0.0;
+            for (int y = 0; y < m_SizeY; ++y)
+            {
+                massSum += m_Base[y].Density * m_SizeX * m_SizeZ;
+            }
+            const float shift = static_cast<float>((target - densityWeightedSum(values)) / massSum);
+            for (float& value : values)
+            {
+                value += shift;
+            }
+        };
+        const double vaporBefore = densityWeightedSum(m_VaporMixing.Values());
+        const double cloudBefore = densityWeightedSum(m_CloudWater.Values());
+        const double rainBefore = densityWeightedSum(m_RainWater.Values());
+        const double snowBefore = densityWeightedSum(m_Snow.Values());
+        const double thetaBefore = densityWeightedSum(m_PotentialTemperature.Values());
+
+        auto velocityX = advect(m_VelocityX, 0.0f, 0.5f, 0.5f, m_SizeY);
+        auto velocityY = advect(m_VelocityY, 0.5f, 0.0f, 0.5f, m_SizeY + 1);
+        auto velocityZ = advect(m_VelocityZ, 0.5f, 0.5f, 0.0f, m_SizeY);
+        auto temperature = advect(m_PotentialTemperature, 0.5f, 0.5f, 0.5f, m_SizeY, true);
+        auto vapor = advect(m_VaporMixing, 0.5f, 0.5f, 0.5f, m_SizeY);
+        auto cloud = advect(m_CloudWater, 0.5f, 0.5f, 0.5f, m_SizeY);
+        auto rain = advect(m_RainWater, 0.5f, 0.5f, 0.5f, m_SizeY);
+        auto snow = advect(m_Snow, 0.5f, 0.5f, 0.5f, m_SizeY);
+        restoreTotal(vapor, vaporBefore);
+        restoreTotal(cloud, cloudBefore);
+        restoreTotal(rain, rainBefore);
+        restoreTotal(snow, snowBefore);
+        restoreMean(temperature, thetaBefore);
+        m_VelocityX.Values().swap(velocityX);
+        m_VelocityY.Values().swap(velocityY);
+        m_VelocityZ.Values().swap(velocityZ);
+        m_PotentialTemperature.Values().swap(temperature);
+        m_VaporMixing.Values().swap(vapor);
+        m_CloudWater.Values().swap(cloud);
+        m_RainWater.Values().swap(rain);
+        m_Snow.Values().swap(snow);
+        for (int z = 0; z < m_SizeZ; ++z)
+        {
+            for (int x = 0; x < m_SizeX; ++x)
+            {
+                m_VelocityY.At(x, 0, z) = 0.0f; // 地表と上端の滑り壁
+                m_VelocityY.At(x, m_SizeY, z) = 0.0f;
+            }
+        }
+    }
+
+    void CloudSimulation::ApplyTurbulentMixing(double timeStep)
+    {
+        // Smagorinsky–Lilly のサブグリッド渦粘性 ν = (C_s Δ)² |S| で、格子より小さい乱流による混合を表す。
+        // 応力の発散は ν∇² で近似し、スカラーは乱流プラントル数 1/3 で拡散する（Deardorff 1972 の値）。
+        constexpr double SmagorinskyConstant = 0.18;
+        constexpr double TurbulentPrandtl = 1.0 / 3.0;
+        const double h = m_CellMeters;
+        const double inverseTwoH = 0.5 / h;
+        // 陽解法の拡散の安定条件 ν_scalar Δt / h² ≤ 1/6 を満たすよう上限を設ける。
+        const double viscosityLimit = TurbulentPrandtl * h * h / (6.0 * timeStep);
+
+        ScientificField centerU("u（中心）", "m/s", m_SizeX, m_SizeY, m_SizeZ, 0.5f, 0.5f, 0.5f);
+        ScientificField centerV("v（中心）", "m/s", m_SizeX, m_SizeY, m_SizeZ, 0.5f, 0.5f, 0.5f);
+        ScientificField centerW("w（中心）", "m/s", m_SizeX, m_SizeY, m_SizeZ, 0.5f, 0.5f, 0.5f);
+        ParallelForSlices(m_SizeZ, [&](int z) {
+            const int nextZ = ScientificField::Wrap(z + 1, m_SizeZ);
+            for (int y = 0; y < m_SizeY; ++y)
+            {
+                for (int x = 0; x < m_SizeX; ++x)
+                {
+                    const int nextX = ScientificField::Wrap(x + 1, m_SizeX);
+                    centerU.At(x, y, z) = 0.5f * (m_VelocityX.At(x, y, z) + m_VelocityX.At(nextX, y, z));
+                    centerV.At(x, y, z) = 0.5f * (m_VelocityY.At(x, y, z) + m_VelocityY.At(x, y + 1, z));
+                    centerW.At(x, y, z) = 0.5f * (m_VelocityZ.At(x, y, z) + m_VelocityZ.At(x, y, nextZ));
+                }
+            }
+        });
+
+        auto& viscosity = m_Scratch;
+        ParallelForSlices(m_SizeZ, [&](int z) {
+            for (int y = 0; y < m_SizeY; ++y)
+            {
+                const int below = std::max(y - 1, 0);
+                const int above = std::min(y + 1, m_SizeY - 1);
+                const double verticalScale = 1.0 / ((above - below) * h);
+                for (int x = 0; x < m_SizeX; ++x)
+                {
+                    const auto gradient = [&](const ScientificField& field, double result[3]) {
+                        result[0] = (field.AtWrapped(x + 1, y, z) - field.AtWrapped(x - 1, y, z)) * inverseTwoH;
+                        result[1] = (field.At(x, above, z) - field.At(x, below, z)) * verticalScale;
+                        result[2] = (field.AtWrapped(x, y, z + 1) - field.AtWrapped(x, y, z - 1)) * inverseTwoH;
+                    };
+                    double du[3], dv[3], dw[3];
+                    gradient(centerU, du);
+                    gradient(centerV, dv);
+                    gradient(centerW, dw);
+                    // 対角成分は MAC 格子の差分でそのまま求まる。
+                    du[0] = (m_VelocityX.AtWrapped(x + 1, y, z) - m_VelocityX.At(x, y, z)) / h;
+                    dv[1] = (m_VelocityY.At(x, y + 1, z) - m_VelocityY.At(x, y, z)) / h;
+                    dw[2] = (m_VelocityZ.AtWrapped(x, y, z + 1) - m_VelocityZ.At(x, y, z)) / h;
+                    const double sxy = 0.5 * (du[1] + dv[0]);
+                    const double sxz = 0.5 * (du[2] + dw[0]);
+                    const double syz = 0.5 * (dv[2] + dw[1]);
+                    const double strain = std::sqrt(
+                        2.0 * (du[0] * du[0] + dv[1] * dv[1] + dw[2] * dw[2] + 2.0 * (sxy * sxy + sxz * sxz + syz * syz)));
+                    const double value = SmagorinskyConstant * h * SmagorinskyConstant * h * strain;
+                    viscosity.At(x, y, z) = static_cast<float>(std::min(value, viscosityLimit));
+                }
+            }
+        });
+
+        const float dtOverHSquared = static_cast<float>(timeStep / (h * h));
+        const float scalarFactor = static_cast<float>(1.0 / TurbulentPrandtl);
+        const auto diffuse = [&](ScientificField& field, float offsetX, float offsetY, float offsetZ, int firstY,
+                                 int endY, float factor) {
+            const int sizeY = field.SizeY();
+            std::vector<float> result = field.Values();
+            ParallelForSlices(m_SizeZ, [&](int z) {
+                for (int y = firstY; y < endY; ++y)
+                {
+                    const int below = std::max(y - 1, 0);
+                    const int above = std::min(y + 1, sizeY - 1);
+                    for (int x = 0; x < m_SizeX; ++x)
+                    {
+                        const float center = field.At(x, y, z);
+                        // 上下の端は勾配 0（断熱・滑り）として、外側の値を中心値で置き換える。
+                        const float laplacian = field.AtWrapped(x - 1, y, z) + field.AtWrapped(x + 1, y, z) +
+                                                field.At(x, below, z) + field.At(x, above, z) +
+                                                field.AtWrapped(x, y, z - 1) + field.AtWrapped(x, y, z + 1) - 6.0f * center;
+                        const float nu = viscosity.Sample(x + offsetX, y + offsetY, z + offsetZ) * factor;
+                        result[field.Index(x, y, z)] = center + dtOverHSquared * nu * laplacian;
+                    }
+                }
+            });
+            field.Values().swap(result);
+        };
+        diffuse(m_VelocityX, 0.0f, 0.5f, 0.5f, 0, m_SizeY, 1.0f);
+        diffuse(m_VelocityY, 0.5f, 0.0f, 0.5f, 1, m_SizeY, 1.0f);
+        diffuse(m_VelocityZ, 0.5f, 0.5f, 0.0f, 0, m_SizeY, 1.0f);
+
+        // スカラーは保存形 ∂(ρf)/∂t = ∇·(ρ ν_t ∇f) で拡散し、密度で重み付けした総量を厳密に保つ。
+        // 温位は全温位 θ₀ + θ' の勾配で拡散する（base に基本場を渡す）。
+        const auto diffuseScalar = [&](ScientificField& field, const std::vector<float>* base = nullptr) {
+            const auto baseOf = [&](int y) {
+                return base ? (*base)[y] : 0.0f;
+            };
+            std::vector<float> result = field.Values();
+            ParallelForSlices(m_SizeZ, [&](int z) {
+                for (int y = 0; y < m_SizeY; ++y)
+                {
+                    const double density = m_Base[y].Density;
+                    for (int x = 0; x < m_SizeX; ++x)
+                    {
+                        const float center = field.At(x, y, z);
+                        const float nu = viscosity.At(x, y, z);
+                        const auto face = [&](float neighborValue, float neighborNu, double faceDensity) {
+                            return faceDensity * 0.5 * (nu + neighborNu) * (neighborValue - center);
+                        };
+                        double flux = density * (face(field.AtWrapped(x - 1, y, z), viscosity.AtWrapped(x - 1, y, z), 1.0) +
+                                                 face(field.AtWrapped(x + 1, y, z), viscosity.AtWrapped(x + 1, y, z), 1.0) +
+                                                 face(field.AtWrapped(x, y, z - 1), viscosity.AtWrapped(x, y, z - 1), 1.0) +
+                                                 face(field.AtWrapped(x, y, z + 1), viscosity.AtWrapped(x, y, z + 1), 1.0));
+                        if (y > 0)
+                        {
+                            flux += face(field.At(x, y - 1, z) + baseOf(y - 1) - baseOf(y), viscosity.At(x, y - 1, z),
+                                         0.5 * (density + m_Base[y - 1].Density));
+                        }
+                        if (y < m_SizeY - 1)
+                        {
+                            flux += face(field.At(x, y + 1, z) + baseOf(y + 1) - baseOf(y), viscosity.At(x, y + 1, z),
+                                         0.5 * (density + m_Base[y + 1].Density));
+                        }
+                        result[field.Index(x, y, z)] =
+                            center + static_cast<float>(dtOverHSquared * scalarFactor * flux / density);
+                    }
+                }
+            });
+            field.Values().swap(result);
+        };
+        std::vector<float> basePotentialTemperature(m_SizeY);
+        for (int y = 0; y < m_SizeY; ++y)
+        {
+            basePotentialTemperature[y] = static_cast<float>(m_Base[y].PotentialTemperature);
+        }
+        diffuseScalar(m_PotentialTemperature, &basePotentialTemperature);
+        diffuseScalar(m_VaporMixing);
+        diffuseScalar(m_CloudWater);
+        diffuseScalar(m_RainWater);
+        diffuseScalar(m_Snow);
+    }
+
+    void CloudSimulation::ApplySurfaceAndRadiation(double timeStep, const AtmosphereSettings& atmosphere)
+    {
+        const double heatCapacity = SubstanceDatabase::DryAirIsobaricHeatCapacity();
+        const BaseLevel& surface = m_Base[0];
+        const double latent = SubstanceDatabase::LatentHeatOfVaporization(surface.Temperature);
+        // 地表フラックス [W/m²] を最下層セルの加熱率・水蒸気の供給率へ換算する。
+        const double heating = atmosphere.SensibleHeatFluxWattsPerSquareMeter * timeStep /
+                               (surface.Density * heatCapacity * m_CellMeters * surface.Exner);
+        const double moistening =
+            atmosphere.LatentHeatFluxWattsPerSquareMeter * timeStep / (surface.Density * latent * m_CellMeters);
+        const double cooling = Units::KelvinPerDayToKelvinPerSecond(atmosphere.RadiativeCoolingKelvinPerDay) * timeStep;
+        std::uniform_real_distribution<float> noise(static_cast<float>(-SurfaceNoiseKelvin),
+                                                    static_cast<float>(SurfaceNoiseKelvin));
+        // 最下層セルの比湿 1 あたりの水の量 [kg/m²]
+        const double columnMassPerMixing = surface.Density * m_CellMeters;
+        double suppliedPerArea = 0.0; // 大気へ入った水の総和 [kg/m²]（セル面積あたりの和）
+        for (int z = 0; z < m_SizeZ; ++z)
+        {
+            for (int x = 0; x < m_SizeX; ++x)
+            {
+                const double pattern = Heterogeneous(m_SurfacePattern, m_SizeX, x, z);
+                m_PotentialTemperature.At(x, 0, z) += static_cast<float>(heating * pattern) + noise(m_Random);
+                float& vapor = m_VaporMixing.At(x, 0, z);
+                double supply = moistening * pattern;
+                const size_t column = static_cast<size_t>(z) * m_SizeX + x;
+                if (m_ClosedWaterCycle && supply > 0.0)
+                {
+                    // 土壌が乾くほど蒸発しにくい（蒸発効率 β、Manabe 1969）。バケツにある分しか蒸発しない。
+                    const double efficiency = std::min(1.0, m_SoilWater[column] / (SoilStressFraction * m_FieldCapacity));
+                    supply = std::min(supply * efficiency, m_SoilWater[column] / columnMassPerMixing);
+                }
+                // 露の付着（負の潜熱フラックス）は、空気中にある水蒸気までしか取れない。
+                supply = std::max(supply, -static_cast<double>(std::max(vapor, 0.0f)));
+                vapor = static_cast<float>(vapor + supply);
+                if (m_ClosedWaterCycle)
+                {
+                    // 容量を超えた分（露が多い場合）は降水の処理で表面流出として出す。
+                    m_SoilWater[column] -= supply * columnMassPerMixing;
+                }
+                suppliedPerArea += supply * columnMassPerMixing;
+            }
+        }
+        if (!m_ClosedWaterCycle)
+        {
+            // 地表は無限の水源：大気へ入った水は外部からの流入
+            const double supplied = suppliedPerArea * m_CellMeters * m_CellMeters;
+            if (supplied >= 0.0)
+            {
+                m_Water.AddInflow(supplied);
+            }
+            else
+            {
+                m_Water.AddOutflow(-supplied);
+            }
+        }
+
+        // 積雪の融解（積算暖度法）。融けた水は土壌へ入る。
+        for (int z = 0; z < m_SizeZ; ++z)
+        {
+            for (int x = 0; x < m_SizeX; ++x)
+            {
+                const size_t column = static_cast<size_t>(z) * m_SizeX + x;
+                if (m_Snowpack[column] <= 0.0)
+                {
+                    continue;
+                }
+                const double airTemperature = (surface.PotentialTemperature + m_PotentialTemperature.At(x, 0, z)) * surface.Exner;
+                const double melt = std::min(m_Snowpack[column],
+                                             DegreeDayFactor * std::max(airTemperature - FreezingKelvin, 0.0) * timeStep);
+                m_Snowpack[column] -= melt;
+                m_SoilWater[column] += melt;
+            }
+        }
+
+        // 長波放射による一様な冷却（雲の放射効果は扱わない）。
+        for (int y = 0; y < m_SizeY; ++y)
+        {
+            const float decrease = static_cast<float>(cooling / m_Base[y].Exner);
+            for (int z = 0; z < m_SizeZ; ++z)
+            {
+                for (int x = 0; x < m_SizeX; ++x)
+                {
+                    m_PotentialTemperature.At(x, y, z) -= decrease;
+                }
+            }
+        }
+    }
+
+    void CloudSimulation::ApplyMicrophysics(double timeStep)
+    {
+        const double heatCapacity = SubstanceDatabase::DryAirIsobaricHeatCapacity();
+        const double vaporGasConstant = SubstanceDatabase::Get(SubstanceId::WaterVapor).SpecificGasConstant;
+        ParallelForSlices(m_SizeZ, [&](int z) {
+            for (int y = 0; y < m_SizeY; ++y)
+            {
+                const BaseLevel& base = m_Base[y];
+                for (int x = 0; x < m_SizeX; ++x)
+                {
+                    double vapor = m_VaporMixing.At(x, y, z);
+                    double cloud = std::max(0.0f, m_CloudWater.At(x, y, z));
+                    double rain = std::max(0.0f, m_RainWater.At(x, y, z));
+                    double snow = std::max(0.0f, m_Snow.At(x, y, z));
+                    double theta = m_PotentialTemperature.At(x, y, z);
+                    const double fusionHeating = LatentHeatOfFusion() / (heatCapacity * base.Exner);
+                    const double temperatureBefore = (base.PotentialTemperature + theta) * base.Exner;
+                    const bool freezing = temperatureBefore < FreezingKelvin;
+
+                    // 雲水 → 降水：併合（暗に解く）と自動変換。WRF の Kessler 実装と同じ離散化。
+                    // 0 °C 未満では降水を雪として作る（過冷却雲から雪が育つ過程の簡略化）。併合する相手は雨と雪の合計。
+                    if (cloud > 0.0)
+                    {
+                        const double remaining = cloud / (1.0 + AccretionRate * timeStep * std::pow(rain + snow, 0.875));
+                        const double autoconversion = AutoconversionRate * timeStep / (1.0 + AutoconversionRate * timeStep) *
+                                                      std::max(remaining - AutoconversionThreshold, 0.0);
+                        const double production = std::min(cloud - remaining + autoconversion, cloud);
+                        cloud -= production;
+                        if (freezing)
+                        {
+                            snow += production;
+                            theta += fusionHeating * production;
+                        }
+                        else
+                        {
+                            rain += production;
+                        }
+                    }
+                    // 過冷却の雨の凍結と、0 °C を超えた雪の融解（融解熱の出入りを温位へ返す）。
+                    if (freezing && rain > 0.0)
+                    {
+                        const double frozen = rain * std::min(1.0, timeStep / RainFreezingTimescale);
+                        rain -= frozen;
+                        snow += frozen;
+                        theta += fusionHeating * frozen;
+                    }
+                    else if (!freezing && snow > 0.0)
+                    {
+                        // 融解熱で 0 °C より下げない量を上限にする。
+                        const double limit = (temperatureBefore - FreezingKelvin) * heatCapacity / LatentHeatOfFusion();
+                        const double melted = std::min(snow, limit * std::min(1.0, timeStep / SnowMeltingTimescale));
+                        snow -= melted;
+                        rain += melted;
+                        theta -= fusionHeating * melted;
+                    }
+
+                    // 飽和調節：過飽和分を凝結、未飽和なら雲水を蒸発させ、潜熱を温位へ返す。
+                    double saturation = 0.0;
+                    double gamma = 0.0;
+                    double temperature = 0.0;
+                    double latent = 0.0;
+                    for (int iteration = 0; iteration < 2; ++iteration)
+                    {
+                        temperature = (base.PotentialTemperature + theta) * base.Exner;
+                        latent = SubstanceDatabase::LatentHeatOfVaporization(temperature);
+                        saturation = SubstanceDatabase::SaturationSpecificHumidity(temperature, base.Pressure);
+                        gamma = latent * latent * saturation /
+                                (heatCapacity * vaporGasConstant * temperature * temperature);
+                        double condensed = (vapor - saturation) / (1.0 + gamma);
+                        if (condensed < 0.0)
+                        {
+                            condensed = std::max(condensed, -cloud);
+                        }
+                        vapor -= condensed;
+                        cloud += condensed;
+                        theta += latent * condensed / (heatCapacity * base.Exner);
+                    }
+
+                    // 未飽和の空気中での雨滴の蒸発（換気係数込み、KW78 式 (2.14)）。
+                    if (rain > 0.0 && vapor < saturation)
+                    {
+                        const double rainDensity = 1.0e-3 * base.Density * rain; // g/cm³
+                        const double ventilation =
+                            (1.6 + 124.9 * std::pow(rainDensity, 0.2046)) * std::pow(rainDensity, 0.525);
+                        double evaporated = timeStep * ventilation / (2.55e8 / (base.Pressure * saturation) + 5.4e5) *
+                                            (saturation - vapor) / (1.0e-3 * base.Density * saturation);
+                        evaporated = std::min({evaporated, rain, (saturation - vapor) / (1.0 + gamma)});
+                        rain -= evaporated;
+                        vapor += evaporated;
+                        theta -= latent * evaporated / (heatCapacity * base.Exner);
+                    }
+
+                    // 雪の昇華：雨滴の蒸発式を雪の量に当てはめた近似。昇華熱 L_s = L_v + L_f を使う。
+                    if (snow > 0.0 && vapor < saturation)
+                    {
+                        const double snowDensity = 1.0e-3 * base.Density * snow;
+                        const double ventilation =
+                            (1.6 + 124.9 * std::pow(snowDensity, 0.2046)) * std::pow(snowDensity, 0.525);
+                        double sublimated = timeStep * ventilation / (2.55e8 / (base.Pressure * saturation) + 5.4e5) *
+                                            (saturation - vapor) / (1.0e-3 * base.Density * saturation);
+                        sublimated = std::min({sublimated, snow, (saturation - vapor) / (1.0 + gamma)});
+                        snow -= sublimated;
+                        vapor += sublimated;
+                        theta -= (latent + LatentHeatOfFusion()) * sublimated / (heatCapacity * base.Exner);
+                    }
+
+                    m_VaporMixing.At(x, y, z) = static_cast<float>(std::max(vapor, 0.0));
+                    m_CloudWater.At(x, y, z) = static_cast<float>(cloud);
+                    m_RainWater.At(x, y, z) = static_cast<float>(rain);
+                    m_Snow.At(x, y, z) = static_cast<float>(snow);
+                    m_PotentialTemperature.At(x, y, z) = static_cast<float>(theta);
+                }
+            }
+        });
+    }
+
+    void CloudSimulation::SedimentPrecipitation(double timeStep)
+    {
+        const double surfaceDensity = m_Base[0].Density;
+        const size_t columns = static_cast<size_t>(m_SizeX) * m_SizeZ;
+        std::vector<double> rainFallen(columns, 0.0); // 列ごとに地表へ落ちた量 [kg/m²]
+        std::vector<double> snowFallen(columns, 0.0);
+        // 1 本の鉛直列で、終端速度 fallSpeed の降水を風上差分で落とす。地表に落ちた量を返す。
+        const auto sediment = [&](ScientificField& field, int x, int z, std::vector<double>& fallSpeed,
+                                  std::vector<double>& flux) {
+            double maximumSpeed = 0.0;
+            for (double speed : fallSpeed)
+            {
+                maximumSpeed = std::max(maximumSpeed, speed);
+            }
+            if (maximumSpeed <= 0.0)
+            {
+                return 0.0;
+            }
+            // 風上差分の安定条件 V Δt / Δz ≤ 1 を満たすよう分割する。
+            const int substeps = std::max(1, static_cast<int>(std::ceil(maximumSpeed * timeStep / (0.9 * m_CellMeters))));
+            const double dt = timeStep / substeps;
+            double fallen = 0.0;
+            for (int substep = 0; substep < substeps; ++substep)
+            {
+                for (int y = 0; y < m_SizeY; ++y)
+                {
+                    // セル y の下面を通って落ちる質量フラックス [kg/(m²·s)]
+                    flux[y] = m_Base[y].Density * field.At(x, y, z) * fallSpeed[y];
+                }
+                flux[m_SizeY] = 0.0;
+                for (int y = 0; y < m_SizeY; ++y)
+                {
+                    float& value = field.At(x, y, z);
+                    value = static_cast<float>(
+                        std::max(0.0, value + dt * (flux[y + 1] - flux[y]) / (m_Base[y].Density * m_CellMeters)));
+                }
+                fallen += flux[0] * dt;
+            }
+            return fallen;
+        };
+        ParallelForSlices(m_SizeZ, [&](int z) {
+            std::vector<double> fallSpeed(m_SizeY);
+            std::vector<double> flux(m_SizeY + 1);
+            for (int x = 0; x < m_SizeX; ++x)
+            {
+                const size_t column = static_cast<size_t>(z) * m_SizeX + x;
+                for (int y = 0; y < m_SizeY; ++y)
+                {
+                    const double rain = m_RainWater.At(x, y, z);
+                    // 雨の終端速度（KW78 式 (2.15)、密度補正つき）
+                    fallSpeed[y] = rain > 0.0 ? 36.34 * std::pow(1.0e-3 * m_Base[y].Density * rain, 0.1364) *
+                                                    std::sqrt(surfaceDensity / m_Base[y].Density)
+                                              : 0.0;
+                }
+                rainFallen[column] = sediment(m_RainWater, x, z, fallSpeed, flux);
+                for (int y = 0; y < m_SizeY; ++y)
+                {
+                    fallSpeed[y] = m_Snow.At(x, y, z) > 0.0f ? SnowFallSpeed * std::sqrt(surfaceDensity / m_Base[y].Density)
+                                                             : 0.0;
+                }
+                snowFallen[column] = sediment(m_Snow, x, z, fallSpeed, flux);
+            }
+        });
+        const double rainTotal = std::accumulate(rainFallen.begin(), rainFallen.end(), 0.0);
+        const double snowTotal = std::accumulate(snowFallen.begin(), snowFallen.end(), 0.0);
+        if (m_ClosedWaterCycle)
+        {
+            // 降水は地表へ戻る。雨は土壌へ、雪は積雪へ。土壌の容量を超えた分は表面流出として系の外へ出す。
+            double runoff = 0.0;
+            for (size_t column = 0; column < columns; ++column)
+            {
+                m_SoilWater[column] += rainFallen[column];
+                m_Snowpack[column] += snowFallen[column];
+                const double excess = std::max(m_SoilWater[column] - m_FieldCapacity, 0.0);
+                m_SoilWater[column] -= excess;
+                runoff += excess;
+            }
+            m_Water.AddOutflow(runoff * m_CellMeters * m_CellMeters);
+        }
+        else
+        {
+            m_Water.AddOutflow((rainTotal + snowTotal) * m_CellMeters * m_CellMeters);
+        }
+        m_Precipitation += rainTotal / columns;
+        m_Snowfall += snowTotal / columns;
+    }
+
+    void CloudSimulation::ApplyBuoyancy(double timeStep)
+    {
+        const double gravity = Units::StandardGravity;
+        const double virtualFactor = 1.0 / SubstanceDatabase::MolecularWeightRatio() - 1.0;
+        // 浮力 b = g (θ'/θ₀ + 0.61 q_v' − q_c − q_r)。水平平均を除き、静水圧の釣り合い分を射影に任せない。
+        auto& buoyancy = m_Scratch;
+        std::vector<double> levelMean(m_SizeY, 0.0);
+        for (int y = 0; y < m_SizeY; ++y)
+        {
+            const BaseLevel& base = m_Base[y];
+            double sum = 0.0;
+            for (int z = 0; z < m_SizeZ; ++z)
+            {
+                for (int x = 0; x < m_SizeX; ++x)
+                {
+                    const double value =
+                        gravity * (m_PotentialTemperature.At(x, y, z) / base.PotentialTemperature +
+                                   virtualFactor * (m_VaporMixing.At(x, y, z) - base.SpecificHumidity) -
+                                   m_CloudWater.At(x, y, z) - m_RainWater.At(x, y, z) - m_Snow.At(x, y, z));
+                    buoyancy.At(x, y, z) = static_cast<float>(value);
+                    sum += value;
+                }
+            }
+            levelMean[y] = sum / (m_SizeX * m_SizeZ);
+        }
+        for (int z = 0; z < m_SizeZ; ++z)
+        {
+            for (int y = 1; y < m_SizeY; ++y)
+            {
+                for (int x = 0; x < m_SizeX; ++x)
+                {
+                    const double face = 0.5 * (buoyancy.At(x, y - 1, z) - levelMean[y - 1] + buoyancy.At(x, y, z) - levelMean[y]);
+                    m_VelocityY.At(x, y, z) += static_cast<float>(timeStep * face);
+                }
+            }
+        }
+    }
+
+    void CloudSimulation::ApplySponge(double timeStep)
+    {
+        // 上端付近で速度を減衰させ、温位偏差を水平平均へ戻す（重力波の反射を防ぐ）。
+        const auto strength = [&](double heightFraction) {
+            if (heightFraction <= SpongeStartFraction)
+            {
+                return 1.0;
+            }
+            const double depth = (heightFraction - SpongeStartFraction) / (1.0 - SpongeStartFraction);
+            return std::exp(-depth * depth * timeStep / SpongeTimescaleSeconds);
+        };
+        for (int y = 0; y <= m_SizeY; ++y)
+        {
+            const float faceFactor = static_cast<float>(strength(static_cast<double>(y) / m_SizeY));
+            const float cellFactor = static_cast<float>(strength((y + 0.5) / m_SizeY));
+            if (faceFactor >= 1.0f && cellFactor >= 1.0f)
+            {
+                continue;
+            }
+            double meanTheta = 0.0;
+            if (y < m_SizeY)
+            {
+                for (int z = 0; z < m_SizeZ; ++z)
+                {
+                    for (int x = 0; x < m_SizeX; ++x)
+                    {
+                        meanTheta += m_PotentialTemperature.At(x, y, z);
+                    }
+                }
+                meanTheta /= m_SizeX * m_SizeZ;
+            }
+            for (int z = 0; z < m_SizeZ; ++z)
+            {
+                for (int x = 0; x < m_SizeX; ++x)
+                {
+                    m_VelocityY.At(x, y, z) *= faceFactor;
+                    if (y < m_SizeY)
+                    {
+                        m_VelocityX.At(x, y, z) *= cellFactor;
+                        m_VelocityZ.At(x, y, z) *= cellFactor;
+                        float& theta = m_PotentialTemperature.At(x, y, z);
+                        theta = static_cast<float>(meanTheta + (theta - meanTheta) * cellFactor);
+                    }
+                }
+            }
+        }
+    }
+
+    void CloudSimulation::Project()
+    {
+        // ∇²φ = ∇·u を赤黒 SOR で解き、u ← u − ∇φ で発散を除く（φ は前回値から始める）。
+        const double h = m_CellMeters;
+        auto& divergence = m_Scratch;
+        const auto computeDivergence = [&](int z) {
+            for (int y = 0; y < m_SizeY; ++y)
+            {
+                for (int x = 0; x < m_SizeX; ++x)
+                {
+                    const int nextX = ScientificField::Wrap(x + 1, m_SizeX);
+                    const int nextZ = ScientificField::Wrap(z + 1, m_SizeZ);
+                    divergence.At(x, y, z) = static_cast<float>(
+                        (m_VelocityX.At(nextX, y, z) - m_VelocityX.At(x, y, z) + m_VelocityY.At(x, y + 1, z) -
+                         m_VelocityY.At(x, y, z) + m_VelocityZ.At(x, y, nextZ) - m_VelocityZ.At(x, y, z)) /
+                        h);
+                }
+            }
+        };
+        ParallelForSlices(m_SizeZ, computeDivergence);
+
+        const float relaxation = static_cast<float>(OverRelaxation);
+        const float hSquared = static_cast<float>(h * h);
+        for (int iteration = 0; iteration < PressureIterations; ++iteration)
+        {
+            for (int color = 0; color < 2; ++color)
+            {
+                ParallelForSlices(m_SizeZ, [&](int z) {
+                    const int previousZ = ScientificField::Wrap(z - 1, m_SizeZ);
+                    const int nextZ = ScientificField::Wrap(z + 1, m_SizeZ);
+                    for (int y = 0; y < m_SizeY; ++y)
+                    {
+                        for (int x = (y + z + color) & 1; x < m_SizeX; x += 2)
+                        {
+                            const int previousX = ScientificField::Wrap(x - 1, m_SizeX);
+                            const int nextX = ScientificField::Wrap(x + 1, m_SizeX);
+                            float sum = m_Pressure.At(previousX, y, z) + m_Pressure.At(nextX, y, z) +
+                                        m_Pressure.At(x, y, previousZ) + m_Pressure.At(x, y, nextZ);
+                            float neighbors = 4.0f;
+                            if (y > 0)
+                            {
+                                sum += m_Pressure.At(x, y - 1, z);
+                                neighbors += 1.0f;
+                            }
+                            if (y < m_SizeY - 1)
+                            {
+                                sum += m_Pressure.At(x, y + 1, z);
+                                neighbors += 1.0f;
+                            }
+                            float& value = m_Pressure.At(x, y, z);
+                            const float solved = (sum - hSquared * divergence.At(x, y, z)) / neighbors;
+                            value += relaxation * (solved - value);
+                        }
+                    }
+                });
+            }
+        }
+
+        const float inverseH = static_cast<float>(1.0 / h);
+        ParallelForSlices(m_SizeZ, [&](int z) {
+            const int previousZ = ScientificField::Wrap(z - 1, m_SizeZ);
+            for (int y = 0; y < m_SizeY; ++y)
+            {
+                for (int x = 0; x < m_SizeX; ++x)
+                {
+                    const int previousX = ScientificField::Wrap(x - 1, m_SizeX);
+                    const float center = m_Pressure.At(x, y, z);
+                    m_VelocityX.At(x, y, z) -= (center - m_Pressure.At(previousX, y, z)) * inverseH;
+                    m_VelocityZ.At(x, y, z) -= (center - m_Pressure.At(x, y, previousZ)) * inverseH;
+                    if (y > 0)
+                    {
+                        m_VelocityY.At(x, y, z) -= (center - m_Pressure.At(x, y - 1, z)) * inverseH;
+                    }
+                }
+            }
+        });
+
+        ParallelForSlices(m_SizeZ, computeDivergence);
+        double squared = 0.0;
+        for (float value : divergence.Values())
+        {
+            squared += static_cast<double>(value) * value;
+        }
+        m_LastDivergence = std::sqrt(squared / divergence.Values().size());
+    }
+
+    double CloudSimulation::TotalWaterKilograms() const
+    {
+        const double cellVolume = m_CellMeters * m_CellMeters * m_CellMeters;
+        double total = 0.0;
+        for (int z = 0; z < m_SizeZ; ++z)
+        {
+            for (int y = 0; y < m_SizeY; ++y)
+            {
+                double row = 0.0;
+                for (int x = 0; x < m_SizeX; ++x)
+                {
+                    row += m_VaporMixing.At(x, y, z) + m_CloudWater.At(x, y, z) + m_RainWater.At(x, y, z) +
+                           m_Snow.At(x, y, z);
+                }
+                total += row * m_Base[y].Density * cellVolume;
+            }
+        }
+        if (m_ClosedWaterCycle)
+        {
+            // 地表の水と積雪も同じ閉じた系の一部
+            const double cellArea = m_CellMeters * m_CellMeters;
+            for (size_t column = 0; column < m_SoilWater.size(); ++column)
+            {
+                total += (m_SoilWater[column] + m_Snowpack[column]) * cellArea;
+            }
+        }
+        return total;
+    }
+
+    void CloudSimulation::Publish(const AtmosphereSettings& atmosphere)
+    {
+        const double waterDensity = SubstanceDatabase::Get(SubstanceId::LiquidWater).DensityKilogramsPerCubicMeter;
+        const double dropletNumber =
+            Units::PerCubicCentimeterToPerCubicMeter(atmosphere.CloudDropletNumberPerCubicCentimeter);
+        auto snapshot = std::make_shared<CloudFieldSnapshot>();
+        snapshot->SizeX = m_SizeX;
+        snapshot->SizeY = m_SizeY;
+        snapshot->SizeZ = m_SizeZ;
+        snapshot->DomainWidthMeters = m_SizeX * m_CellMeters;
+        snapshot->DomainHeightMeters = m_SizeY * m_CellMeters;
+        snapshot->SimulatedSeconds = m_Time;
+        snapshot->ExtinctionHalf.resize(static_cast<size_t>(m_SizeX) * m_SizeY * m_SizeZ);
+
+        int lowestCloud = m_SizeY;
+        int highestCloud = -1;
+        double weightedDiameter = 0.0;
+        double cloudWaterMass = 0.0;
+        double maximumCloud = 0.0;
+        double maximumRain = 0.0;
+        double maximumSnow = 0.0;
+        double minimumVisibility = std::numeric_limits<double>::infinity();
+        int foggyColumns = 0;
+        double liquidWaterPath = 0.0;
+        int cloudyColumns = 0;
+        for (int z = 0; z < m_SizeZ; ++z)
+        {
+            for (int x = 0; x < m_SizeX; ++x)
+            {
+                bool cloudyColumn = false;
+                for (int y = 0; y < m_SizeY; ++y)
+                {
+                    const double density = m_Base[y].Density;
+                    const double cloud = std::max(0.0f, m_CloudWater.At(x, y, z));
+                    const double rain = std::max(0.0f, m_RainWater.At(x, y, z));
+                    const double snow = std::max(0.0f, m_Snow.At(x, y, z));
+                    double extinction = 0.0;
+                    // 幾何光学近似（消散効率 Q_ext ≈ 2）：σ = 3 LWC / (2 ρ_w r_e)
+                    if (cloud > 0.0)
+                    {
+                        const double liquidWater = density * cloud; // kg/m³
+                        const double volumeRadius =
+                            std::cbrt(3.0 * liquidWater / (4.0 * Units::Pi * waterDensity * dropletNumber));
+                        const double effectiveRadius = volumeRadius / std::cbrt(DropletSpectralRatio);
+                        extinction += 3.0 * liquidWater / (2.0 * waterDensity * effectiveRadius);
+                        if (cloud > CloudWaterThreshold)
+                        {
+                            weightedDiameter += 2.0e6 * effectiveRadius * liquidWater;
+                            cloudWaterMass += liquidWater;
+                            lowestCloud = std::min(lowestCloud, y);
+                            highestCloud = std::max(highestCloud, y);
+                            cloudyColumn = true;
+                        }
+                        liquidWaterPath += liquidWater * m_CellMeters;
+                    }
+                    if (rain > 0.0)
+                    {
+                        // Marshall–Palmer 分布 n(D) = N₀ e^{−λD} の有効半径は 1.5/λ。
+                        const double rainWater = density * rain;
+                        const double slope = std::pow(Units::Pi * waterDensity * MarshallPalmerIntercept / rainWater, 0.25);
+                        extinction += 3.0 * rainWater / (2.0 * waterDensity * (1.5 / slope));
+                    }
+                    if (snow > 0.0)
+                    {
+                        // 指数分布の雪片（Lin et al. 1983）。幾何光学で σ = π N₀ / λ³。
+                        const double snowWater = density * snow;
+                        const double slope = std::pow(Units::Pi * SnowBulkDensity * SnowIntercept / snowWater, 0.25);
+                        extinction += Units::Pi * SnowIntercept / (slope * slope * slope);
+                    }
+                    if (y == 0)
+                    {
+                        const double visibility = extinction > 0.0 ? KoschmiederConstant / extinction
+                                                                   : std::numeric_limits<double>::infinity();
+                        minimumVisibility = std::min(minimumVisibility, visibility);
+                        foggyColumns += visibility < FogVisibilityMeters ? 1 : 0;
+                    }
+                    maximumSnow = std::max(maximumSnow, snow);
+                    maximumCloud = std::max(maximumCloud, cloud);
+                    maximumRain = std::max(maximumRain, rain);
+                    snapshot->ExtinctionHalf[(static_cast<size_t>(z) * m_SizeY + y) * m_SizeX + x] =
+                        FloatToHalf(static_cast<float>(extinction));
+                }
+                cloudyColumns += cloudyColumn ? 1 : 0;
+            }
+        }
+        if (highestCloud >= lowestCloud)
+        {
+            snapshot->CloudBottomMeters = lowestCloud * m_CellMeters;
+            snapshot->CloudTopMeters = (highestCloud + 1) * m_CellMeters;
+        }
+        snapshot->EffectiveDiameterMicrometers =
+            cloudWaterMass > 0.0 ? weightedDiameter / cloudWaterMass : snapshot->EffectiveDiameterMicrometers;
+
+        double maximumUpdraft = 0.0;
+        for (float value : m_VelocityY.Values())
+        {
+            maximumUpdraft = std::max(maximumUpdraft, static_cast<double>(value));
+        }
+        m_Water.Measure(TotalWaterKilograms());
+
+        std::lock_guard lock(m_PublishMutex);
+        snapshot->Version = ++m_Version;
+        m_Snapshot = snapshot;
+        CloudDiagnostics& diagnostics = m_Diagnostics;
+        diagnostics.SimulatedSeconds = m_Time;
+        diagnostics.StepMilliseconds = m_LastStepMilliseconds;
+        diagnostics.TimeStepSeconds = m_LastTimeStep;
+        diagnostics.MaxUpdraftMetersPerSecond = maximumUpdraft;
+        diagnostics.MaxCloudWaterGramsPerKilogram = maximumCloud * 1000.0;
+        diagnostics.MaxRainWaterGramsPerKilogram = maximumRain * 1000.0;
+        diagnostics.CloudCoverFraction = static_cast<double>(cloudyColumns) / (m_SizeX * m_SizeZ);
+        diagnostics.LiquidWaterPathGramsPerSquareMeter = liquidWaterPath * 1000.0 / (m_SizeX * m_SizeZ);
+        diagnostics.AccumulatedPrecipitationMillimeters = m_Precipitation; // 1 kg/m² = 1 mm
+        diagnostics.AccumulatedSnowfallMillimeters = m_Snowfall;
+        diagnostics.MaxSnowGramsPerKilogram = maximumSnow * 1000.0;
+        const double columns = static_cast<double>(m_SizeX) * m_SizeZ;
+        diagnostics.SoilWaterMillimeters =
+            m_ClosedWaterCycle ? std::accumulate(m_SoilWater.begin(), m_SoilWater.end(), 0.0) / columns : 0.0;
+        diagnostics.SnowpackMillimeters =
+            m_ClosedWaterCycle ? std::accumulate(m_Snowpack.begin(), m_Snowpack.end(), 0.0) / columns : 0.0;
+        diagnostics.SurfaceVisibilityMeters = minimumVisibility;
+        diagnostics.FogFraction = foggyColumns / columns;
+        diagnostics.DivergenceResidualPerSecond = m_LastDivergence;
+        diagnostics.CloudBottomMeters = snapshot->CloudBottomMeters;
+        diagnostics.CloudTopMeters = snapshot->CloudTopMeters;
+        diagnostics.EffectiveDiameterMicrometers = cloudWaterMass > 0.0 ? snapshot->EffectiveDiameterMicrometers : 0.0;
+        diagnostics.Water = m_Water;
+    }
+}

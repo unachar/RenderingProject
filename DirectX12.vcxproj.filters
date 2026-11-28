@@ -16,6 +16,45 @@
     <Filter Include="science">
       <UniqueIdentifier>{04bc3668-4010-49a8-95a2-868cec56765b}</UniqueIdentifier>
     </Filter>
+    <Filter Include="science\core">
+      <UniqueIdentifier>{5a6c1d1e-3b0f-4a51-9f39-2f6f0f6e8a11}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="science\matter">
+      <UniqueIdentifier>{8f0e9c6b-6d0a-4b8f-9d67-0f2b7c1d4e22}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="science\biology">
+      <UniqueIdentifier>{721e5e0d-c6b6-41cc-bb3e-64578114c2a1}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="science\chemistry">
+      <UniqueIdentifier>{b2cd2cd0-dfed-4376-b8b9-130224e8c3b3}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="science\geology">
+      <UniqueIdentifier>{907d56d6-7411-4d4f-80b3-29833427e653}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="science\gpu">
+      <UniqueIdentifier>{f8412387-621a-4e50-91aa-5102bf85f589}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="science\learning">
+      <UniqueIdentifier>{009d6e86-51dc-41e6-9be0-1cd88ec678e0}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="science\materials">
+      <UniqueIdentifier>{793bad45-eb58-4e52-bc24-f841239b36ed}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="science\optics">
+      <UniqueIdentifier>{f6d4e1c3-4467-489e-a040-5dc516510a82}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="science\physics">
+      <UniqueIdentifier>{ab12db32-edda-4066-9363-4705b6059050}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="science\thermodynamics">
+      <UniqueIdentifier>{33a34ba6-a328-4fbb-ae2d-95241f70881a}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="science\presentation">
+      <UniqueIdentifier>{be008f4b-9019-40a8-91a9-8c9b3dac72f2}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="science\meteorology">
+      <UniqueIdentifier>{c3b2a1f0-7e5d-4c3b-a291-1e0f9d8c7b33}</UniqueIdentifier>
+    </Filter>
     <Filter Include="entities">
       <UniqueIdentifier>{6cb068a0-f516-4ad2-81f3-0cc0aeaa341a}</UniqueIdentifier>
     </Filter>
@@ -166,6 +205,93 @@
       <Filter>science</Filter>
     </ClCompile>
     <ClCompile Include="source\editor\editorchemistry.cpp">
+      <Filter>editor</Filter>
+    </ClCompile>
+    <ClCompile Include="source\science\core\simulationgraph.cpp">
+      <Filter>science\core</Filter>
+    </ClCompile>
+    <ClCompile Include="source\science\core\simulationscheduler.cpp">
+      <Filter>science\core</Filter>
+    </ClCompile>
+    <ClCompile Include="source\science\core\scienceengine.cpp">
+      <Filter>science\core</Filter>
+    </ClCompile>
+    <ClCompile Include="source\science\matter\substancedatabase.cpp">
+      <Filter>science\matter</Filter>
+    </ClCompile>
+    <ClCompile Include="source\science\meteorology\atmospherestate.cpp">
+      <Filter>science\meteorology</Filter>
+    </ClCompile>
+    <ClCompile Include="source\science\meteorology\cloudsimulation.cpp">
+      <Filter>science\meteorology</Filter>
+    </ClCompile>
+    <ClCompile Include="source\science\biology\growth.cpp">
+      <Filter>science\biology</Filter>
+    </ClCompile>
+    <ClCompile Include="source\science\chemistry\chemistrysimulation.cpp">
+      <Filter>science\chemistry</Filter>
+    </ClCompile>
+    <ClCompile Include="source\science\chemistry\corrosion.cpp">
+      <Filter>science\chemistry</Filter>
+    </ClCompile>
+    <ClCompile Include="source\science\chemistry\reactiondiffusion.cpp">
+      <Filter>science\chemistry</Filter>
+    </ClCompile>
+    <ClCompile Include="source\science\chemistry\reactionkinetics.cpp">
+      <Filter>science\chemistry</Filter>
+    </ClCompile>
+    <ClCompile Include="source\science\chemistry\thermochemistry.cpp">
+      <Filter>science\chemistry</Filter>
+    </ClCompile>
+    <ClCompile Include="source\science\core\laboratory.cpp">
+      <Filter>science\core</Filter>
+    </ClCompile>
+    <ClCompile Include="source\science\geology\erosion.cpp">
+      <Filter>science\geology</Filter>
+    </ClCompile>
+    <ClCompile Include="source\science\gpu\computesolver_d3d12.cpp">
+      <Filter>science\gpu</Filter>
+    </ClCompile>
+    <ClCompile Include="source\science\gpu\simulationlod.cpp">
+      <Filter>science\gpu</Filter>
+    </ClCompile>
+    <ClCompile Include="source\science\gpu\transportreference.cpp">
+      <Filter>science\gpu</Filter>
+    </ClCompile>
+    <ClCompile Include="source\science\learning\autodiff.cpp">
+      <Filter>science\learning</Filter>
+    </ClCompile>
+    <ClCompile Include="source\science\materials\sciencematerial.cpp">
+      <Filter>science\materials</Filter>
+    </ClCompile>
+    <ClCompile Include="source\science\matter\scientificmaterial.cpp">
+      <Filter>science\matter</Filter>
+    </ClCompile>
+    <ClCompile Include="source\science\optics\geometricoptics.cpp">
+      <Filter>science\optics</Filter>
+    </ClCompile>
+    <ClCompile Include="source\science\optics\spectral.cpp">
+      <Filter>science\optics</Filter>
+    </ClCompile>
+    <ClCompile Include="source\science\physics\electromagnetics.cpp">
+      <Filter>science\physics</Filter>
+    </ClCompile>
+    <ClCompile Include="source\science\physics\gravity.cpp">
+      <Filter>science\physics</Filter>
+    </ClCompile>
+    <ClCompile Include="source\science\thermodynamics\heatsimulation.cpp">
+      <Filter>science\thermodynamics</Filter>
+    </ClCompile>
+    <ClCompile Include="source\science\thermodynamics\heatsolver.cpp">
+      <Filter>science\thermodynamics</Filter>
+    </ClCompile>
+    <ClCompile Include="source\editor\editorsciencestudio.cpp">
+      <Filter>editor</Filter>
+    </ClCompile>
+    <ClCompile Include="source\science\presentation\sciencescenedisplay.cpp">
+      <Filter>science\presentation</Filter>
+    </ClCompile>
+    <ClCompile Include="source\editor\editorscience.cpp">
       <Filter>editor</Filter>
     </ClCompile>
     <ClCompile Include="source\models\animator.cpp">
@@ -427,6 +553,108 @@
     </ClInclude>
     <ClInclude Include="source\science\cloudthermodynamics.h">
       <Filter>science</Filter>
+    </ClInclude>
+    <ClInclude Include="source\science\core\unitsystem.h">
+      <Filter>science\core</Filter>
+    </ClInclude>
+    <ClInclude Include="source\science\core\scientificfield.h">
+      <Filter>science\core</Filter>
+    </ClInclude>
+    <ClInclude Include="source\science\core\conservationvalidator.h">
+      <Filter>science\core</Filter>
+    </ClInclude>
+    <ClInclude Include="source\science\core\simulationgraph.h">
+      <Filter>science\core</Filter>
+    </ClInclude>
+    <ClInclude Include="source\science\core\simulationscheduler.h">
+      <Filter>science\core</Filter>
+    </ClInclude>
+    <ClInclude Include="source\science\core\scienceengine.h">
+      <Filter>science\core</Filter>
+    </ClInclude>
+    <ClInclude Include="source\science\matter\substancedatabase.h">
+      <Filter>science\matter</Filter>
+    </ClInclude>
+    <ClInclude Include="source\science\meteorology\atmospherestate.h">
+      <Filter>science\meteorology</Filter>
+    </ClInclude>
+    <ClInclude Include="source\science\biology\growth.h">
+      <Filter>science\biology</Filter>
+    </ClInclude>
+    <ClInclude Include="source\science\chemistry\chemistrysimulation.h">
+      <Filter>science\chemistry</Filter>
+    </ClInclude>
+    <ClInclude Include="source\science\chemistry\corrosion.h">
+      <Filter>science\chemistry</Filter>
+    </ClInclude>
+    <ClInclude Include="source\science\chemistry\reactiondiffusion.h">
+      <Filter>science\chemistry</Filter>
+    </ClInclude>
+    <ClInclude Include="source\science\chemistry\reactionkinetics.h">
+      <Filter>science\chemistry</Filter>
+    </ClInclude>
+    <ClInclude Include="source\science\chemistry\thermochemistry.h">
+      <Filter>science\chemistry</Filter>
+    </ClInclude>
+    <ClInclude Include="source\science\core\fieldslice.h">
+      <Filter>science\core</Filter>
+    </ClInclude>
+    <ClInclude Include="source\science\core\laboratory.h">
+      <Filter>science\core</Filter>
+    </ClInclude>
+    <ClInclude Include="source\science\core\validationreport.h">
+      <Filter>science\core</Filter>
+    </ClInclude>
+    <ClInclude Include="source\science\geology\erosion.h">
+      <Filter>science\geology</Filter>
+    </ClInclude>
+    <ClInclude Include="source\science\gpu\computesolver.h">
+      <Filter>science\gpu</Filter>
+    </ClInclude>
+    <ClInclude Include="source\science\gpu\simulationlod.h">
+      <Filter>science\gpu</Filter>
+    </ClInclude>
+    <ClInclude Include="source\science\gpu\sparsefield.h">
+      <Filter>science\gpu</Filter>
+    </ClInclude>
+    <ClInclude Include="source\science\gpu\transportreference.h">
+      <Filter>science\gpu</Filter>
+    </ClInclude>
+    <ClInclude Include="source\science\learning\autodiff.h">
+      <Filter>science\learning</Filter>
+    </ClInclude>
+    <ClInclude Include="source\science\materials\sciencematerial.h">
+      <Filter>science\materials</Filter>
+    </ClInclude>
+    <ClInclude Include="source\science\matter\materialstate.h">
+      <Filter>science\matter</Filter>
+    </ClInclude>
+    <ClInclude Include="source\science\matter\scientificmaterial.h">
+      <Filter>science\matter</Filter>
+    </ClInclude>
+    <ClInclude Include="source\science\optics\geometricoptics.h">
+      <Filter>science\optics</Filter>
+    </ClInclude>
+    <ClInclude Include="source\science\optics\spectral.h">
+      <Filter>science\optics</Filter>
+    </ClInclude>
+    <ClInclude Include="source\science\physics\electromagnetics.h">
+      <Filter>science\physics</Filter>
+    </ClInclude>
+    <ClInclude Include="source\science\physics\gravity.h">
+      <Filter>science\physics</Filter>
+    </ClInclude>
+    <ClInclude Include="source\science\thermodynamics\heatsimulation.h">
+      <Filter>science\thermodynamics</Filter>
+    </ClInclude>
+    <ClInclude Include="source\science\thermodynamics\heatsolver.h">
+      <Filter>science\thermodynamics</Filter>
+    </ClInclude>
+    <ClInclude Include="source\science\presentation\sciencescenedisplay.h">
+      <Filter>science\presentation</Filter>
+    </ClInclude>
+    <ClInclude Include="source\science\meteorology\cloudsimulation.h">
+      <Filter>science\meteorology</Filter>
     </ClInclude>
     <ClInclude Include="source\models\animator.h">
       <Filter>models</Filter>
@@ -827,6 +1055,9 @@
       <Filter>shader\hlsl</Filter>
     </FxCompile>
     <FxCompile Include="shader\hlsl\ShadowMapVS.hlsl">
+      <Filter>shader\hlsl</Filter>
+    </FxCompile>
+    <FxCompile Include="shader\hlsl\ScienceTransportCS.hlsl">
       <Filter>shader\hlsl</Filter>
     </FxCompile>
     <FxCompile Include="shader\hlsl\GpuInstanceCullLodCS.hlsl">

@@ -32,6 +32,7 @@
 #include "texturemanager.h"
 #include "world.h"
 #include "atmosphere.h"
+#include "science/core/scienceengine.h"
 #include "simulationconfiguration.h"
 #include "raytracing.h"
 #include "rayreflections.h"
@@ -1766,7 +1767,12 @@ bool ImGuiManager::PersistentSettings(ostream* output, const string& key, const 
     auto& cloud = CloudRenderer::GetSettings();
     field("cloud.Enabled", cloud.Enabled, 0, 1);
     field("cloud.CastShadows", cloud.CastShadows, 0, 1);
-    field("cloud.MetersPerWorldUnit", cloud.MetersPerWorldUnit, 0.1, 1000);
+    field("cloud.ShapeSource", cloud.ShapeSource, 0, 1);
+    field("cloud.TileSimulation", cloud.TileSimulation, 0, 1);
+    field("cloud.SimulationFilter", cloud.SimulationFilter, 0, 1);
+    field("cloud.TileWarpStrength", cloud.TileWarpStrength, 0, 1);
+    field("cloud.TileWarpPeriod", cloud.TileWarpPeriod, 0.5, 20);
+    field("cloud.DetailEdgeExtinction", cloud.DetailEdgeExtinction, 0.001, 1);
     field("cloud.BottomHeight", cloud.BottomHeight, -1000000, 1000000);
     field("cloud.TopHeight", cloud.TopHeight, -1000000, 1000000);
     field("cloud.Coverage", cloud.Coverage, -1000000, 1000000);
@@ -1778,10 +1784,6 @@ bool ImGuiManager::PersistentSettings(ostream* output, const string& key, const 
     field("cloud.LayerEnabled", cloud.LayerEnabled, 0, 1);
     const auto visitCondensation = [&](const string& prefix, CloudLayerSettings::CondensationSettings& settings) {
         field((prefix + "Enabled").c_str(), settings.Enabled, 0, 1);
-        field((prefix + "TemperatureCelsius").c_str(), settings.TemperatureCelsius, -20, 45);
-        field((prefix + "RelativeHumidityPercent").c_str(), settings.RelativeHumidityPercent, 0, 100);
-        field((prefix + "PressureHectopascals").c_str(), settings.PressureHectopascals, 500, 1100);
-        field((prefix + "SourceWorldHeight").c_str(), settings.SourceWorldHeight, -10000, 10000);
         field((prefix + "AvailableLiftMeters").c_str(), settings.AvailableLiftMeters, 0, 6000);
     };
     visitCondensation("cloud.Condensation.", cloud.Condensation);
@@ -1814,6 +1816,88 @@ bool ImGuiManager::PersistentSettings(ostream* output, const string& key, const 
     field("cloud.LightSteps", cloud.LightSteps, -1, 10000000);
     field("cloud.Seed", cloud.Seed, 0, 4294967295);
     field("cloud.Debug", cloud.Debug, 0, 7);
+    // ワールド共通の科学設定（大気・雲解像モデル・時間）
+    auto& atmosphere = Science::ScienceEngine::Atmosphere();
+    field("science.MetersPerWorldUnit", atmosphere.MetersPerWorldUnit, 0.01, 1000);
+    field("science.GroundWorldHeight", atmosphere.GroundWorldHeight, -100000, 100000);
+    field("science.SurfaceTemperatureCelsius", atmosphere.SurfaceTemperatureCelsius, -30, 45);
+    field("science.SurfacePressureHectopascals", atmosphere.SurfacePressureHectopascals, 500, 1100);
+    field("science.SurfaceRelativeHumidityPercent", atmosphere.SurfaceRelativeHumidityPercent, 1, 100);
+    field("science.BoundaryLayerDepthMeters", atmosphere.BoundaryLayerDepthMeters, 0, 4000);
+    field("science.FreeLapseRateKelvinPerKilometer", atmosphere.FreeLapseRateKelvinPerKilometer, 0, 9.8);
+    field("science.FreeRelativeHumidityPercent", atmosphere.FreeRelativeHumidityPercent, 1, 100);
+    field("science.InversionHeightMeters", atmosphere.InversionHeightMeters, 0, 15000);
+    field("science.InversionStrengthKelvin", atmosphere.InversionStrengthKelvin, 0, 20);
+    field("science.AboveInversionRelativeHumidityPercent", atmosphere.AboveInversionRelativeHumidityPercent, 1, 100);
+    field("science.AboveInversionLapseRateKelvinPerKilometer", atmosphere.AboveInversionLapseRateKelvinPerKilometer, 0,
+          9.8);
+    field("science.TropopauseHeightMeters", atmosphere.TropopauseHeightMeters, 2000, 18000);
+    field("science.WindSpeedMetersPerSecond", atmosphere.WindSpeedMetersPerSecond, 0, 60);
+    field("science.WindDirectionDegrees", atmosphere.WindDirectionDegrees, -360, 360);
+    field("science.SensibleHeatFluxWattsPerSquareMeter", atmosphere.SensibleHeatFluxWattsPerSquareMeter, -100, 800);
+    field("science.LatentHeatFluxWattsPerSquareMeter", atmosphere.LatentHeatFluxWattsPerSquareMeter, -100, 1000);
+    field("science.RadiativeCoolingKelvinPerDay", atmosphere.RadiativeCoolingKelvinPerDay, 0, 20);
+    field("science.CloudDropletNumberPerCubicCentimeter", atmosphere.CloudDropletNumberPerCubicCentimeter, 10, 3000);
+    auto& cloudModel = Science::ScienceEngine::CloudModel();
+    field("science.CloudModel.Enabled", cloudModel.Enabled, 0, 1);
+    field("science.CloudModel.DomainWidthMeters", cloudModel.DomainWidthMeters, 640, 25600);
+    field("science.CloudModel.HorizontalCells", cloudModel.HorizontalCells, 32, 128);
+    field("science.CloudModel.SurfaceHeterogeneity", cloudModel.SurfaceHeterogeneity, 0, 1);
+    field("science.CloudModel.SpinUpMinutes", cloudModel.SpinUpMinutes, 0, 120);
+    field("science.CloudModel.Seed", cloudModel.Seed, 0, 4294967295);
+    field("science.CloudModel.ClosedWaterCycle", cloudModel.ClosedWaterCycle, 0, 1);
+    field("science.CloudModel.InitialSoilWaterMillimeters", cloudModel.InitialSoilWaterMillimeters, 0, 500);
+    field("science.CloudModel.FieldCapacityMillimeters", cloudModel.FieldCapacityMillimeters, 10, 500);
+    auto& heat = Science::ScienceEngine::HeatScene();
+    field("science.Heat.Enabled", heat.Enabled, 0, 1);
+    field("science.Heat.CellsPerSide", heat.CellsPerSide, 8, 48);
+    field("science.Heat.CellMeters", heat.CellMeters, 0.001, 1);
+    field("science.Heat.SlabMaterial", heat.SlabMaterial, 0, static_cast<int>(Science::MaterialId::Air) - 1);
+    field("science.Heat.BlockMaterial", heat.BlockMaterial, 0, static_cast<int>(Science::MaterialId::Air) - 1);
+    field("science.Heat.BlockCelsius", heat.BlockCelsius, -150, 1000);
+    field("science.Heat.HeaterWatts", heat.HeaterWatts, 0, 100000);
+    field("science.Heat.ConvectionCoefficient", heat.ConvectionCoefficient, 0, 1000);
+    field("science.Heat.SolarIrradiance", heat.SolarIrradiance, 0, 1400);
+    field("science.Heat.TimeScale", heat.TimeScale, 0, 1000);
+    auto& chemistry = Science::ScienceEngine::ChemistryScene();
+    field("science.Chemistry.ReactionDiffusionEnabled", chemistry.ReactionDiffusionEnabled, 0, 1);
+    field("science.Chemistry.PatternCells", chemistry.PatternCells, 64, 256);
+    field("science.Chemistry.Feed", chemistry.Feed, 0, 0.1);
+    field("science.Chemistry.Kill", chemistry.Kill, 0, 0.1);
+    field("science.Chemistry.PatternTimePerSecond", chemistry.PatternTimePerSecond, 0, 2000);
+    field("science.Chemistry.CombustionEnabled", chemistry.CombustionEnabled, 0, 1);
+    field("science.Chemistry.EquivalenceRatio", chemistry.EquivalenceRatio, 0.3, 3);
+    field("science.Chemistry.InitialKelvin", chemistry.InitialKelvin, 300, 2000);
+    field("science.Chemistry.CombustionTimeScale", chemistry.CombustionTimeScale, 1e-6, 1);
+    field("science.Chemistry.CorrosionEnabled", chemistry.CorrosionEnabled, 0, 1);
+    field("science.Chemistry.SulfurDioxideDeposition", chemistry.SulfurDioxideDeposition, 0, 200);
+    field("science.Chemistry.ChlorideDeposition", chemistry.ChlorideDeposition, 0, 1500);
+    field("science.Chemistry.CorrosionDaysPerSecond", chemistry.CorrosionDaysPerSecond, 0, 3650);
+    field("science.Chemistry.FurnaceCelsius", chemistry.FurnaceCelsius, 20, 1200);
+    field("science.Chemistry.OxidationMinutesPerSecond", chemistry.OxidationMinutesPerSecond, 0, 600);
+    auto& lab = Science::ScienceEngine::Laboratory();
+    field("science.Lab.ErosionEnabled", lab.ErosionEnabled, 0, 1);
+    field("science.Lab.ErosionCells", lab.ErosionCells, 64, 256);
+    field("science.Lab.ErosionStepsPerSecond", lab.ErosionStepsPerSecond, 0, 200);
+    field("science.Lab.TalusAngleDegrees", lab.TalusAngleDegrees, 5, 80);
+    field("science.Lab.RainMillimetersPerStep", lab.RainMillimetersPerStep, 0, 50);
+    field("science.Lab.SedimentCapacity", lab.SedimentCapacity, 0, 1);
+    field("science.Lab.ElectromagneticEnabled", lab.ElectromagneticEnabled, 0, 1);
+    field("science.Lab.FieldStepsPerSecond", lab.FieldStepsPerSecond, 0, 6000);
+    field("science.Lab.SourceFrequencyGigahertz", lab.SourceFrequencyGigahertz, 1, 60);
+    field("science.Lab.PlasmaEnabled", lab.PlasmaEnabled, 0, 1);
+    field("science.Lab.PlasmaTimePerSecond", lab.PlasmaTimePerSecond, 0, 100);
+    field("science.Lab.PlasmaPerturbation", lab.PlasmaPerturbation, 0, 0.2);
+    field("science.Lab.GravityEnabled", lab.GravityEnabled, 0, 1);
+    field("science.Lab.GravityDaysPerSecond", lab.GravityDaysPerSecond, 0, 3650);
+    field("science.Lab.GrowthEnabled", lab.GrowthEnabled, 0, 1);
+    field("science.Lab.GrowthHoursPerSecond", lab.GrowthHoursPerSecond, 0, 24);
+    auto& scienceTime = Science::ScienceEngine::Time();
+    field("science.TimeScale", scienceTime.TimeScale, 0, 600);
+    field("science.Paused", scienceTime.Paused, 0, 1);
+    field("science.BudgetMillisecondsPerSecond", scienceTime.BudgetMillisecondsPerSecond, 0, 1000);
+    field("editor.ShowScienceSettingsWindow", m_ShowScienceSettingsWindow, 0, 1);
+    field("editor.ShowScienceStudioWindow", m_ShowScienceStudioWindow, 0, 1);
     auto& nanite = VirtualGeometryTraversal::GetSettings();
     field("nanite.Enabled", nanite.Enabled, 0, 1);
     field("nanite.TargetErrorPixels", nanite.TargetErrorPixels, -1000000, 1000000);

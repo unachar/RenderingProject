@@ -160,9 +160,8 @@ CloudOutput MarchCloud(float2 uv, float2 pixel)
             float anisotropy = 1;
             [unroll] for (uint octave = 0; octave < 3; ++octave)
             {
-                float g = CloudLighting.x * anisotropy;
-                sunLight += contribution * exp(-sunDepth * extinction * attenuation) * CloudDualPhase(sunCosine, g);
-                moonLight += contribution * exp(-moonDepth * extinction * attenuation) * CloudDualPhase(moonCosine, g);
+                sunLight += contribution * exp(-sunDepth * extinction * attenuation) * CloudPhase(sunCosine, anisotropy);
+                moonLight += contribution * exp(-moonDepth * extinction * attenuation) * CloudPhase(moonCosine, anisotropy);
                 contribution *= 0.5;
                 attenuation *= 0.4;
                 anisotropy *= 0.5;

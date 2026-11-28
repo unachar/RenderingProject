@@ -435,6 +435,14 @@ if exist "$(ProjectDir)External\NRD\dll\x64\*.dll" copy /Y "$(ProjectDir)Externa
       <ObjectFileOutput>$(ProjectDir)shader\hlsl\build\%(Filename).cso</ObjectFileOutput>
       <ExcludedFromBuild Condition="'$(Platform)' == 'x64'">true</ExcludedFromBuild>
     </FxCompile>
+    <FxCompile Include="shader\hlsl\ScienceTransportCS.hlsl">
+      <ShaderType Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">Compute</ShaderType>
+      <ShaderType Condition="'$(Configuration)|$(Platform)'=='Release|x64'">Compute</ShaderType>
+      <ObjectFileOutput Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">$(ProjectDir)shader\hlsl\build\%(Filename).cso</ObjectFileOutput>
+      <ObjectFileOutput Condition="'$(Configuration)|$(Platform)'=='Release|x64'">$(ProjectDir)shader\hlsl\build\%(Filename).cso</ObjectFileOutput>
+      <ShaderModel Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">5.1</ShaderModel>
+      <ShaderModel Condition="'$(Configuration)|$(Platform)'=='Release|x64'">5.1</ShaderModel>
+    </FxCompile>
     <FxCompile Include="shader\hlsl\GpuInstanceCullLodCS.hlsl">
       <ShaderType Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">Compute</ShaderType>
       <ShaderType Condition="'$(Configuration)|$(Platform)'=='Release|x64'">Compute</ShaderType>
@@ -799,6 +807,85 @@ if exist "$(ProjectDir)External\NRD\dll\x64\*.dll" copy /Y "$(ProjectDir)Externa
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
     <ClCompile Include="source\editor\editorchemistry.cpp" />
+    <ClCompile Include="source\science\core\simulationgraph.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="source\science\core\simulationscheduler.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="source\science\core\scienceengine.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="source\science\matter\substancedatabase.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="source\science\meteorology\atmospherestate.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="source\science\meteorology\cloudsimulation.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="source\editor\editorscience.cpp" />
+    <ClCompile Include="source\science\biology\growth.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="source\science\chemistry\chemistrysimulation.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="source\science\chemistry\corrosion.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="source\science\chemistry\reactiondiffusion.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="source\science\chemistry\reactionkinetics.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="source\science\chemistry\thermochemistry.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="source\science\core\laboratory.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="source\science\geology\erosion.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="source\science\gpu\computesolver_d3d12.cpp" />
+    <ClCompile Include="source\science\gpu\simulationlod.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="source\science\gpu\transportreference.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="source\science\learning\autodiff.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="source\science\materials\sciencematerial.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="source\science\matter\scientificmaterial.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="source\science\optics\geometricoptics.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="source\science\optics\spectral.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="source\science\physics\electromagnetics.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="source\science\physics\gravity.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="source\science\thermodynamics\heatsimulation.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="source\science\thermodynamics\heatsolver.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="source\editor\editorsciencestudio.cpp" />
+    <ClCompile Include="source\science\presentation\sciencescenedisplay.cpp" />
     <ClCompile Include="source\models\animator.cpp" />
     <ClCompile Include="source\editor\imguimanager.cpp" />
     <ClCompile Include="External\imgui-node-editor\crude_json.cpp">
@@ -906,6 +993,40 @@ if exist "$(ProjectDir)External\NRD\dll\x64\*.dll" copy /Y "$(ProjectDir)Externa
     <ClInclude Include="source\scene\atmosphere.h" />
     <ClInclude Include="source\science\chemistryengine.h" />
     <ClInclude Include="source\science\cloudthermodynamics.h" />
+    <ClInclude Include="source\science\core\unitsystem.h" />
+    <ClInclude Include="source\science\core\scientificfield.h" />
+    <ClInclude Include="source\science\core\conservationvalidator.h" />
+    <ClInclude Include="source\science\core\simulationgraph.h" />
+    <ClInclude Include="source\science\core\simulationscheduler.h" />
+    <ClInclude Include="source\science\core\scienceengine.h" />
+    <ClInclude Include="source\science\matter\substancedatabase.h" />
+    <ClInclude Include="source\science\meteorology\atmospherestate.h" />
+    <ClInclude Include="source\science\meteorology\cloudsimulation.h" />
+    <ClInclude Include="source\science\presentation\sciencescenedisplay.h" />
+    <ClInclude Include="source\science\biology\growth.h" />
+    <ClInclude Include="source\science\chemistry\chemistrysimulation.h" />
+    <ClInclude Include="source\science\chemistry\corrosion.h" />
+    <ClInclude Include="source\science\chemistry\reactiondiffusion.h" />
+    <ClInclude Include="source\science\chemistry\reactionkinetics.h" />
+    <ClInclude Include="source\science\chemistry\thermochemistry.h" />
+    <ClInclude Include="source\science\core\fieldslice.h" />
+    <ClInclude Include="source\science\core\laboratory.h" />
+    <ClInclude Include="source\science\core\validationreport.h" />
+    <ClInclude Include="source\science\geology\erosion.h" />
+    <ClInclude Include="source\science\gpu\computesolver.h" />
+    <ClInclude Include="source\science\gpu\simulationlod.h" />
+    <ClInclude Include="source\science\gpu\sparsefield.h" />
+    <ClInclude Include="source\science\gpu\transportreference.h" />
+    <ClInclude Include="source\science\learning\autodiff.h" />
+    <ClInclude Include="source\science\materials\sciencematerial.h" />
+    <ClInclude Include="source\science\matter\materialstate.h" />
+    <ClInclude Include="source\science\matter\scientificmaterial.h" />
+    <ClInclude Include="source\science\optics\geometricoptics.h" />
+    <ClInclude Include="source\science\optics\spectral.h" />
+    <ClInclude Include="source\science\physics\electromagnetics.h" />
+    <ClInclude Include="source\science\physics\gravity.h" />
+    <ClInclude Include="source\science\thermodynamics\heatsimulation.h" />
+    <ClInclude Include="source\science\thermodynamics\heatsolver.h" />
     <ClInclude Include="source\models\animator.h" />
     <ClInclude Include="source\models\lookatsettings.h" />
     <ClInclude Include="source\models\lookatsolver.h" />

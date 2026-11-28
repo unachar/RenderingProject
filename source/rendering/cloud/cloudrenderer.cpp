@@ -5,7 +5,7 @@
 #include "graphicslog.h"
 #include "proceduralio.h"
 #include "proceduralstudio.h"
-#include "science/cloudthermodynamics.h"
+#include "science/core/scienceengine.h"
 #include <future>
 #include <DirectXPackedVector.h>
 #include <cstddef>
@@ -43,10 +43,19 @@ namespace
         XMFLOAT4 Extent;
         XMFLOAT4 Trace;
         LayerConstants AdditionalLayers[CloudSettings::MaxLayers - 1];
+        // Mie 散乱の近似位相関数（Jendersie & d'Eon 2023）の係数：g_HG, g_D, α, w_D
+        XMFLOAT4 Optics;
+        // 雲解像モデルの場：領域原点 X, Z（ワールド）、1 / 領域幅（ワールド）、モード（0 無効、1 敷き詰め、2 単一領域）
+        XMFLOAT4 Simulation;
+        // 領域の下端 Y（ワールド）、1 / 領域の高さ（ワールド）、未使用 2 つ
+        XMFLOAT4 SimulationVertical;
+        // 敷き詰めのずらし振幅（領域幅に対する割合）、1 / ずらしの周期（領域幅単位）、補間（0 線形、1 3 次）、
+        // 細部を効かせる輪郭の消散係数 [1/m]
+        XMFLOAT4 SimulationSampling;
     };
 
-    static_assert(sizeof(Constants) == 256 && offsetof(Constants, Quality) == 64 && offsetof(Constants, Trace) == 96);
-    static_assert(offsetof(Constants, AdditionalLayers) == 112);
+    static_assert(sizeof(Constants) == 320 && offsetof(Constants, Quality) == 64 && offsetof(Constants, Trace) == 96);
+    static_assert(offsetof(Constants, AdditionalLayers) == 112 && offsetof(Constants, Optics) == 256);
     constexpr UINT kConstantStride = (sizeof(Constants) + 255) & ~255u;
 
     struct FrameResources
@@ -57,34 +66,47 @@ namespace
         UINT Height = 0;
     };
 
+    // 凝結モードのレイヤー：ワールド共通の大気から地表の空気塊を持ち上げ、雲底と雲頂を決める。
+    //  雲底 = 持ち上げ凝結高度（LCL）
+    //  雲頂 = 強制上昇の高さ。その途中で自由対流高度（LFC）に達すれば、浮力で平衡高度（EL）まで昇る
     struct CondensationLayer
     {
-        std::optional<Science::LiftingCondensationLevel> Level;
+        Science::ParcelAnalysis Parcel;
+        double TopMeters = 0.0;
+        bool FreeConvection = false;
         float BottomHeight = 0.0f;
         float TopHeight = 0.0f;
 
         bool FormsCloud() const
         {
-            return Level.has_value() && TopHeight > BottomHeight;
+            return Parcel.LiftingCondensationLevel.has_value() && TopHeight > BottomHeight;
         }
     };
 
-    CondensationLayer ResolveCondensation(const CloudLayerSettings::CondensationSettings& settings,
-                                         float metersPerWorldUnit)
+    CondensationLayer ResolveCondensation(const CloudLayerSettings::CondensationSettings& settings)
     {
+        const auto& atmosphere = Science::ScienceEngine::Atmosphere();
         CondensationLayer result;
-        result.Level = Science::FindLiftingCondensationLevel(
-            {settings.TemperatureCelsius, settings.RelativeHumidityPercent, settings.PressureHectopascals});
-        if (result.Level)
+        result.Parcel = Science::ScienceEngine::SurfaceParcel();
+        if (!result.Parcel.LiftingCondensationLevel)
         {
-            result.BottomHeight = static_cast<float>(settings.SourceWorldHeight +
-                                                     result.Level->RiseMeters / metersPerWorldUnit);
-            result.TopHeight = settings.SourceWorldHeight + settings.AvailableLiftMeters / metersPerWorldUnit;
+            return result;
         }
+        result.TopMeters = settings.AvailableLiftMeters;
+        const auto& freeConvection = result.Parcel.LevelOfFreeConvection;
+        if (freeConvection && *freeConvection <= settings.AvailableLiftMeters && result.Parcel.EquilibriumLevel)
+        {
+            result.FreeConvection = true;
+            result.TopMeters = std::max(result.TopMeters, *result.Parcel.EquilibriumLevel);
+        }
+        const double metersPerUnit = atmosphere.MetersPerWorldUnit;
+        result.BottomHeight =
+            static_cast<float>(atmosphere.GroundWorldHeight + *result.Parcel.LiftingCondensationLevel / metersPerUnit);
+        result.TopHeight = static_cast<float>(atmosphere.GroundWorldHeight + result.TopMeters / metersPerUnit);
         return result;
     }
 
-    XMFLOAT4 ResolveLayerForRendering(const CloudLayerSettings& layer, float metersPerWorldUnit)
+    XMFLOAT4 ResolveLayerForRendering(const CloudLayerSettings& layer)
     {
         float coverage = 0.0f;
         if (layer.LayerEnabled)
@@ -93,7 +115,7 @@ namespace
         }
         if (layer.Condensation.Enabled && coverage > 0.0f)
         {
-            const auto result = ResolveCondensation(layer.Condensation, metersPerWorldUnit);
+            const auto result = ResolveCondensation(layer.Condensation);
             if (result.FormsCloud())
             {
                 return {result.BottomHeight, result.TopHeight, coverage, layer.Density};
@@ -136,6 +158,11 @@ namespace
     bool g_CustomActive = false;
     bool g_CustomPending = false;
     array<ComPtr<ID3D12Resource>, kFrames> g_CustomUploads;
+    // 雲解像モデルの消散係数 σ_ext [1/m]。形状ソースが Simulation の間、kBaseSrv をこの場へ向ける。
+    ComPtr<ID3D12Resource> g_SimulationVolume;
+    array<ComPtr<ID3D12Resource>, kFrames> g_SimulationUploads;
+    std::shared_ptr<const Science::CloudFieldSnapshot> g_SimulationSnapshot; // 最後にアップロードした場
+    bool g_SimulationBound = false;
 
     D3D12_CPU_DESCRIPTOR_HANDLE Cpu(UINT index)
     {
@@ -363,6 +390,146 @@ namespace
         Transition(commands, g_BaseNoise.Get(), D3D12_RESOURCE_STATE_COPY_DEST, kNoiseRead);
         return copied;
     }
+
+    void BindBaseVolume(ID3D12Resource* resource)
+    {
+        D3D12_SHADER_RESOURCE_VIEW_DESC view{};
+        view.Format = resource->GetDesc().Format;
+        view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
+        view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        view.Texture3D.MipLevels = 1;
+        g_Device->CreateShaderResourceView(resource, &view, Cpu(kBaseSrv));
+    }
+
+    // 形状ソースの切り替え時だけ SRV を書き換える。書き換え直後のフレームでは、実行中の前フレームが
+    // もう一方の（どちらも有効な）ボリュームを読む可能性があるため、両方のリソースを生存させておく。
+    void SelectBaseVolume(bool simulation)
+    {
+        if (simulation == g_SimulationBound)
+        {
+            return;
+        }
+        ID3D12Resource* resource = simulation ? g_SimulationVolume.Get() : g_BaseNoise.Get();
+        if (!resource)
+        {
+            return;
+        }
+        BindBaseVolume(resource);
+        g_SimulationBound = simulation;
+    }
+
+    bool UploadSimulationField(ID3D12GraphicsCommandList* commands, UINT frame,
+                               const Science::CloudFieldSnapshot& snapshot)
+    {
+        const UINT width = static_cast<UINT>(snapshot.SizeX);
+        const UINT height = static_cast<UINT>(snapshot.SizeY);
+        const UINT depth = static_cast<UINT>(snapshot.SizeZ);
+        if (snapshot.ExtinctionHalf.size() != size_t(width) * height * depth)
+        {
+            return false;
+        }
+        const auto matches = [&](const D3D12_RESOURCE_DESC& desc) {
+            return desc.Width == width && desc.Height == height && desc.DepthOrArraySize == depth;
+        };
+        if (!g_SimulationVolume || !matches(g_SimulationVolume->GetDesc()))
+        {
+            const auto heap = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_DEFAULT);
+            const auto desc =
+                CD3DX12_RESOURCE_DESC::Tex3D(DXGI_FORMAT_R16_FLOAT, width, height, static_cast<UINT16>(depth), 1);
+            ComPtr<ID3D12Resource> volume;
+            if (FAILED(g_Device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+                                                         D3D12FixBufferState(&heap, &desc, kNoiseRead), nullptr,
+                                                         IID_PPV_ARGS(&volume))))
+            {
+                return false;
+            }
+            volume->SetName(L"Cloud Resolving Model Extinction");
+            g_SimulationVolume = volume;
+            if (g_SimulationBound)
+            {
+                BindBaseVolume(g_SimulationVolume.Get());
+            }
+        }
+        auto& upload = g_SimulationUploads[frame % kFrames];
+        const UINT64 bytes = GetRequiredIntermediateSize(g_SimulationVolume.Get(), 0, 1);
+        if (!upload || upload->GetDesc().Width < bytes)
+        {
+            const auto heap = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_UPLOAD);
+            const auto desc = CD3DX12_RESOURCE_DESC::Buffer(bytes);
+            if (FAILED(g_Device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+                                                         D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                                         IID_PPV_ARGS(upload.ReleaseAndGetAddressOf()))))
+            {
+                return false;
+            }
+            upload->SetName(L"Cloud Resolving Model Upload");
+        }
+        D3D12_SUBRESOURCE_DATA data{};
+        data.pData = snapshot.ExtinctionHalf.data();
+        data.RowPitch = LONG_PTR(width) * 2;
+        data.SlicePitch = data.RowPitch * height;
+        Transition(commands, g_SimulationVolume.Get(), kNoiseRead, D3D12_RESOURCE_STATE_COPY_DEST);
+        const bool copied = UpdateSubresources(commands, g_SimulationVolume.Get(), upload.Get(), 0, 0, 1, &data) != 0;
+        Transition(commands, g_SimulationVolume.Get(), D3D12_RESOURCE_STATE_COPY_DEST, kNoiseRead);
+        return copied;
+    }
+
+    // Jendersie & d'Eon (2023) "An Approximate Mie Scattering Function for Fog and Cloud Rendering",
+    // Eq. (4)-(7)。水滴の直径 d [µm] から HG + Draine 混合の係数を求める（適用範囲 5 < d < 50 µm）。
+    XMFLOAT4 MiePhaseParameters(double diameterMicrometers)
+    {
+        const double d = std::clamp(diameterMicrometers, 5.0, 50.0);
+        const double henyeyGreenstein = std::exp(-0.0990567 / (d - 1.67154));
+        const double draine = std::exp(-2.20679 / (d + 3.91029) - 0.428934);
+        const double alpha = std::exp(3.62489 - 8.29288 / (d + 5.52825));
+        const double weight = std::exp(-0.599085 / (d - 0.641583) - 0.665888);
+        return {static_cast<float>(henyeyGreenstein), static_cast<float>(draine), static_cast<float>(alpha),
+                static_cast<float>(weight)};
+    }
+
+    // 形状ソースが Simulation のときの定数。モデルの SI 単位からワールド単位へ換算する。
+    void FillSimulationConstants(Constants& constants)
+    {
+        const auto& atmosphere = Science::ScienceEngine::Atmosphere();
+        const auto& snapshot = g_SimulationSnapshot;
+        constants.Quality.w = 1;
+        if (!snapshot || snapshot->DomainWidthMeters <= 0.0)
+        {
+            constants.Layer = {0, 1, 0, 0};
+            return;
+        }
+        const double metersPerUnit = atmosphere.MetersPerWorldUnit;
+        const double width = snapshot->DomainWidthMeters / metersPerUnit;
+        const double height = snapshot->DomainHeightMeters / metersPerUnit;
+        const double ground = atmosphere.GroundWorldHeight;
+        // 雲のある高さだけをレイマーチの範囲にする（上下に半セルの余白を取り、補間の裾を含める）。
+        const double halfCell = 0.5 * snapshot->DomainHeightMeters / snapshot->SizeY / metersPerUnit;
+        const bool cloudy = snapshot->CloudTopMeters > snapshot->CloudBottomMeters;
+        const float bottom = static_cast<float>(ground + snapshot->CloudBottomMeters / metersPerUnit - halfCell);
+        const float top = static_cast<float>(ground + snapshot->CloudTopMeters / metersPerUnit + halfCell);
+        constants.Layer = cloudy ? XMFLOAT4{bottom, top, 1, 1} : XMFLOAT4{0, 1, 0, 0};
+        // σ_ext [1/m] に (m / ワールド単位) を掛けると、ワールド単位あたりの消散係数になる。
+        constants.Shape = {0, g_Settings.DetailScale, g_Settings.DetailStrength, static_cast<float>(metersPerUnit)};
+        // 計算領域は一般風で流される（モデルは風と一緒に動く座標系で解いている）。
+        const double direction = atmosphere.WindDirectionDegrees * (3.14159265358979323846 / 180.0);
+        const double drift = atmosphere.WindSpeedMetersPerSecond * snapshot->SimulatedSeconds;
+        const auto wrapped = [](double offset) {
+            return static_cast<float>(offset - floor(offset));
+        };
+        constants.Wind = {wrapped(drift * cos(direction) / snapshot->DomainWidthMeters),
+                          wrapped(drift * sin(direction) / snapshot->DomainWidthMeters),
+                          wrapped(drift * cos(direction) / metersPerUnit * g_Settings.DetailScale),
+                          wrapped(drift * sin(direction) / metersPerUnit * g_Settings.DetailScale)};
+        constants.Optics = MiePhaseParameters(snapshot->EffectiveDiameterMicrometers);
+        constants.Simulation = {static_cast<float>(-0.5 * width), static_cast<float>(-0.5 * width),
+                                static_cast<float>(1.0 / width), g_Settings.TileSimulation ? 1.0f : 2.0f};
+        constants.SimulationVertical = {static_cast<float>(ground), static_cast<float>(1.0 / height), 0, 0};
+        // 単一領域モードでは繰り返しがないので、ずらさない（領域の位置がずれて見えるのを避ける）。
+        const float warp = g_Settings.TileSimulation ? g_Settings.TileWarpStrength : 0.0f;
+        constants.SimulationSampling = {warp, 1.0f / g_Settings.TileWarpPeriod,
+                                        static_cast<float>(g_Settings.SimulationFilter),
+                                        g_Settings.DetailEdgeExtinction};
+    }
 } // 名前空間
 
 void CloudRenderer::SetCustomBaseNoise(const vector<float>& density, int extent, const string& label)
@@ -404,6 +571,8 @@ bool CloudRenderer::Initialize(ID3D12Device* device, ID3D12DescriptorHeap* heap,
     g_Device = device;
     g_Heap = heap;
     g_Increment = increment;
+    g_SimulationBound = false;
+    g_SimulationSnapshot.reset();
     // 雲の初期化に失敗しても、有効な null ボリュームにより遅延描画パイプラインを利用可能に保つ。
     D3D12_SHADER_RESOURCE_VIEW_DESC nullVolume{};
     nullVolume.Format = DXGI_FORMAT_R8_UNORM;
@@ -487,6 +656,10 @@ void CloudRenderer::Shutdown()
     g_Constants.Reset();
     g_BaseNoise.Reset();
     g_DetailNoise.Reset();
+    g_SimulationVolume.Reset();
+    g_SimulationUploads = {};
+    g_SimulationSnapshot.reset();
+    g_SimulationBound = false;
     g_RaymarchPso.Reset();
     g_CompositeHdrPso.Reset();
     g_CompositeLdrPso.Reset();
@@ -571,6 +744,20 @@ void CloudRenderer::PrepareLighting(ID3D12GraphicsCommandList* commands, UINT fr
             g_CustomPending = false;
         }
     }
+    const bool simulation = g_Settings.ShapeSource == CloudShapeSource::Simulation;
+    if (simulation && g_Settings.Enabled)
+    {
+        auto latest = Science::ScienceEngine::Clouds().Snapshot();
+        if (latest && (!g_SimulationSnapshot || latest->Version != g_SimulationSnapshot->Version))
+        {
+            RenderProfiler::ScopedEvent profile("Cloud Simulation Upload", commands);
+            if (UploadSimulationField(commands, index, *latest))
+            {
+                g_SimulationSnapshot = latest;
+            }
+        }
+    }
+    SelectBaseVolume(simulation && g_SimulationSnapshot && g_SimulationVolume);
     const double length = sqrt(static_cast<double>(g_Settings.WindX) * g_Settings.WindX +
                                static_cast<double>(g_Settings.WindZ) * g_Settings.WindZ);
     const double delta = isfinite(deltaTime) ? clamp(deltaTime, 0.0f, 1.0f) : 0;
@@ -580,7 +767,7 @@ void CloudRenderer::PrepareLighting(ID3D12GraphicsCommandList* commands, UINT fr
         g_WindZ += g_Settings.WindZ / length * g_Settings.WindSpeed * delta;
     }
     Constants constants{};
-    constants.Layer = ResolveLayerForRendering(g_Settings, g_Settings.MetersPerWorldUnit);
+    constants.Layer = ResolveLayerForRendering(g_Settings);
     constants.Shape = {g_Settings.BaseScale, g_Settings.DetailScale, g_Settings.DetailStrength, g_Settings.Extinction};
     constants.Lighting = {g_Settings.PhaseG, g_Settings.AmbientStrength, g_Settings.PowderStrength,
                           g_Settings.JitterStrength};
@@ -598,7 +785,7 @@ void CloudRenderer::PrepareLighting(ID3D12GraphicsCommandList* commands, UINT fr
             continue;
         }
         auto& target = constants.AdditionalLayers[index - 1];
-        target.Layer = ResolveLayerForRendering(layer, g_Settings.MetersPerWorldUnit);
+        target.Layer = ResolveLayerForRendering(layer);
         target.Shape = {layer.BaseScale, layer.DetailScale, layer.DetailStrength, 0};
         target.Wind = {wrapped(g_WindX * layer.BaseScale), wrapped(g_WindZ * layer.BaseScale),
                        wrapped(g_WindX * layer.DetailScale * 1.15), wrapped(g_WindZ * layer.DetailScale * 1.15)};
@@ -609,6 +796,11 @@ void CloudRenderer::PrepareLighting(ID3D12GraphicsCommandList* commands, UINT fr
                         static_cast<float>(cloudHeight)};
     constants.Trace = {g_Settings.MaxTraceDistance, g_Settings.NoiseSlice, static_cast<float>(g_Settings.Enabled),
                        static_cast<float>(g_Settings.CastShadows)};
+    if (g_SimulationBound)
+    {
+        constants.Lighting.z = 0; // パウダー効果は経験的な補正なので、物理モードでは使わない
+        FillSimulationConstants(constants);
+    }
     memcpy(g_Mapped + index * kConstantStride, &constants, sizeof(constants));
 }
 
@@ -618,7 +810,8 @@ D3D12_GPU_VIRTUAL_ADDRESS CloudRenderer::CopyFogResources(ID3D12Device* device, 
     const UINT increment = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     for (UINT index = 0; index < 2; ++index)
     {
-        ID3D12Resource* noise = index == 0 ? g_BaseNoise.Get() : g_DetailNoise.Get();
+        ID3D12Resource* baseVolume = g_SimulationBound ? g_SimulationVolume.Get() : g_BaseNoise.Get();
+        ID3D12Resource* noise = index == 0 ? baseVolume : g_DetailNoise.Get();
         D3D12_SHADER_RESOURCE_VIEW_DESC view{};
         view.Format = noise ? noise->GetDesc().Format : DXGI_FORMAT_R16_FLOAT;
         view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
@@ -870,43 +1063,112 @@ namespace
 
 namespace
 {
-    void DrawCondensationControls(CloudLayerSettings::CondensationSettings& settings, float metersPerWorldUnit)
+    void DrawCondensationControls(CloudLayerSettings::CondensationSettings& settings)
     {
-        ImGui::SliderFloat("出発点の気温", &settings.TemperatureCelsius, -20, 45, "%.1f °C",
-                           ImGuiSliderFlags_AlwaysClamp);
-        ImGui::SliderFloat("相対湿度（水面基準）", &settings.RelativeHumidityPercent, 0, 100, "%.1f %%",
-                           ImGuiSliderFlags_AlwaysClamp);
-        ImGui::DragFloat("出発点の気圧", &settings.PressureHectopascals, 1.0f, 500, 1100, "%.1f hPa",
+        ImGui::DragFloat("強制上昇の高さ", &settings.AvailableLiftMeters, 5.0f, 0, 6000, "%.0f m",
                          ImGuiSliderFlags_AlwaysClamp);
-        ImGui::DragFloat("出発点の高さ", &settings.SourceWorldHeight, 1.0f, -10000, 10000, "Y = %.1f",
-                         ImGuiSliderFlags_AlwaysClamp);
-        ImGui::DragFloat("上昇できる高さ", &settings.AvailableLiftMeters, 5.0f, 0, 6000, "%.0f m",
-                         ImGuiSliderFlags_AlwaysClamp);
-
-        const auto result = ResolveCondensation(settings, metersPerWorldUnit);
-        if (!result.Level)
+        ImGui::SetItemTooltip("地形や前線で空気が押し上げられる高さ。途中で自由対流高度に達すると、"
+                              "浮力で平衡高度まで昇ります。");
+        const auto result = ResolveCondensation(settings);
+        if (!result.Parcel.LiftingCondensationLevel)
         {
-            if (settings.RelativeHumidityPercent <= 0.0f)
-            {
-                ImGui::TextWrapped("雲なし。空気に水蒸気がありません。");
-            }
-            else
-            {
-                ImGui::TextWrapped("雲なし。液滴モデルの温度範囲内で飽和に達しません。");
-            }
-            return;
-        }
-
-        ImGui::Text("凝結に必要な上昇 %.1f m（%.1f °C）", result.Level->RiseMeters,
-                    result.Level->TemperatureCelsius);
-        if (result.FormsCloud())
-        {
-            ImGui::Text("雲底 Y %.1f  /  雲頂 Y %.1f", result.BottomHeight, result.TopHeight);
+            ImGui::TextWrapped("雲なし。地表の空気は、液滴モデルの温度範囲内で飽和に達しません。");
         }
         else
         {
-            ImGui::TextWrapped("雲なし。凝結高度より上まで上昇できません。");
+            ImGui::Text("雲底 Y %.1f（持ち上げ凝結高度 %.0f m）", result.BottomHeight,
+                        *result.Parcel.LiftingCondensationLevel);
+            if (result.FormsCloud())
+            {
+                ImGui::Text("雲頂 Y %.1f（%s %.0f m）", result.TopHeight,
+                            result.FreeConvection ? "平衡高度" : "強制上昇", result.TopMeters);
+            }
+            else
+            {
+                ImGui::TextWrapped("雲なし。凝結高度まで持ち上がりません。");
+            }
         }
+        ImGui::TextDisabled("地表の気温・湿度・気圧は「科学設定」の大気で変更します。");
+    }
+
+    void DrawSimulationControls()
+    {
+        auto& model = Science::ScienceEngine::CloudModel();
+        if (!model.Enabled)
+        {
+            ImGui::TextWrapped("雲解像モデルが停止しています。");
+            if (ImGui::Button("モデルを開始"))
+            {
+                model.Enabled = true;
+            }
+        }
+        const auto diagnostics = Science::ScienceEngine::Clouds().Diagnostics();
+        const int minutes = static_cast<int>(diagnostics.SimulatedSeconds / 60.0);
+        ImGui::Text("物理時間 %d:%02d", minutes / 60, minutes % 60);
+        if (diagnostics.SpinningUp)
+        {
+            ImGui::SameLine();
+            ImGui::TextDisabled("（スピンアップ中、残り %.0f 分）", diagnostics.PendingSeconds / 60.0);
+        }
+        if (diagnostics.CloudTopMeters > diagnostics.CloudBottomMeters)
+        {
+            ImGui::Text("雲底 %.0f m / 雲頂 %.0f m（地表から）", diagnostics.CloudBottomMeters,
+                        diagnostics.CloudTopMeters);
+            ImGui::Text("雲量 %.0f %% | 雲粒の有効直径 %.1f µm", diagnostics.CloudCoverFraction * 100.0,
+                        diagnostics.EffectiveDiameterMicrometers);
+            const double domainHeight = model.DomainHeightMeters();
+            if (diagnostics.CloudTopMeters >= domainHeight - 1.0)
+            {
+                ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f),
+                                   "雲頂が計算領域の上端に達しています。科学設定で領域を広げてください。");
+            }
+        }
+        else
+        {
+            ImGui::TextDisabled("雲はまだできていません。");
+        }
+
+        ImGui::SeparatorText("描画範囲");
+        ImGui::Checkbox("計算領域を水平に敷き詰める", &g_Settings.TileSimulation);
+        ImGui::SetItemTooltip("計算領域は水平方向に周期境界なので、敷き詰めても継ぎ目はできません。"
+                              "オフにすると領域の外は晴れになります。");
+        ImGui::BeginDisabled(!g_Settings.TileSimulation);
+        ImGui::SliderFloat("繰り返しのずらし", &g_Settings.TileWarpStrength, 0, 1, "%.2f");
+        ImGui::SetItemTooltip("同じ計算領域が並んで見えるのを崩すため、場所ごとに読み出す位置を水平にずらします。\n"
+                              "値は計算領域の幅に対する割合です。大きいほど繰り返しが分かりにくくなる一方、"
+                              "雲が横に引き伸ばされます。0 で無効。");
+        ImGui::SliderFloat("ずらしの周期", &g_Settings.TileWarpPeriod, 0.5f, 20, "領域 × %.2f",
+                           ImGuiSliderFlags_Logarithmic);
+        ImGui::SetItemTooltip("ずらしの模様の大きさ（計算領域の幅の何倍か）。短いほど雲がゆがみます。\n"
+                              "整数にすると模様も領域ごとに繰り返すので、3.7 のような半端な値にします。");
+        ImGui::EndDisabled();
+        ImGui::DragFloat("最大描画距離", &g_Settings.MaxTraceDistance, 10, 0.1f, 100000, "%.0f");
+        ImGui::SliderFloat("描画解像度", &g_Settings.ResolutionScale, 0.25f, 1);
+
+        ImGui::SeparatorText("格子の補間");
+        int filter = static_cast<int>(g_Settings.SimulationFilter);
+        ImGui::RadioButton("線形（8 セル）", &filter, 0);
+        ImGui::SameLine();
+        ImGui::RadioButton("3 次 B スプライン（64 セル）", &filter, 1);
+        g_Settings.SimulationFilter = static_cast<CloudSimulationFilter>(filter);
+        ImGui::SetItemTooltip("線形補間は格子の面が角ばって見えます。3 次は滑らかですが、"
+                              "1〜2 セルの小さな雲は薄くなり、読み出しが 8 倍になります。\n"
+                              "角ばりの根本対策は「科学設定」で水平セル数を増やすことです。");
+
+        ImGui::SeparatorText("格子より細かい濃淡");
+        ImGui::TextWrapped("格子（%.0f m）より小さい乱流の濃淡を、平均の消散係数を保ったままノイズで加えます。",
+                           model.CellMeters());
+        ImGui::DragFloat("細部のスケール", &g_Settings.DetailScale, 0.0001f, 0.00001f, 4, "%.5f");
+        ImGui::SliderFloat("細部の強さ", &g_Settings.DetailStrength, 0, 1);
+        ImGui::SliderFloat("輪郭とみなす消散係数", &g_Settings.DetailEdgeExtinction, 0.001f, 1, "%.3f /m",
+                           ImGuiSliderFlags_Logarithmic);
+        ImGui::SetItemTooltip("消散係数がこの値より小さい雲の縁ほど、細部の濃淡を強く効かせます。\n"
+                              "大きくすると雲の内部まで崩れ、小さくすると縁だけが崩れます。");
+
+        ImGui::SeparatorText("光学");
+        ImGui::TextWrapped("消散係数は雲水量と雲粒の数濃度から、位相関数は雲粒の直径から求めます（Mie 散乱の近似）。");
+        ImGui::SliderFloat("空からの散乱光", &g_Settings.AmbientStrength, 0, 10);
+        ImGui::TextDisabled("大気・風・地表のフラックスは「科学設定」で変更します。");
     }
 }
 
@@ -918,10 +1180,25 @@ void CloudRenderer::DrawDebugUI()
     {
         ImGui::TextUnformatted("Cloud pipelines unavailable");
     }
-    if (ImGui::TreeNodeEx("Layers", ImGuiTreeNodeFlags_DefaultOpen))
+    int source = static_cast<int>(g_Settings.ShapeSource);
+    bool sourceChanged = ImGui::RadioButton("プロシージャル（ノイズ）", &source, 0);
+    ImGui::SameLine();
+    sourceChanged |= ImGui::RadioButton("物理シミュレーション", &source, 1);
+    if (sourceChanged)
     {
-        ImGui::DragFloat("高度換算（全レイヤー）", &g_Settings.MetersPerWorldUnit, 0.1f, 0.1f, 1000.0f,
-                         "%.2f m / unit", ImGuiSliderFlags_AlwaysClamp);
+        g_Settings.ShapeSource = static_cast<CloudShapeSource>(source);
+        if (g_Settings.ShapeSource == CloudShapeSource::Simulation)
+        {
+            Science::ScienceEngine::CloudModel().Enabled = true;
+        }
+    }
+    const bool simulation = g_Settings.ShapeSource == CloudShapeSource::Simulation;
+    if (simulation)
+    {
+        DrawSimulationControls();
+    }
+    if (!simulation && ImGui::TreeNodeEx("Layers", ImGuiTreeNodeFlags_DefaultOpen))
+    {
         int removeIndex = -1;
         for (int index = 0; index < g_Settings.LayerCount; ++index)
         {
@@ -933,7 +1210,7 @@ void CloudRenderer::DrawDebugUI()
                 ImGui::Checkbox("凝結条件から雲を生成", &layer.Condensation.Enabled);
                 if (layer.Condensation.Enabled)
                 {
-                    DrawCondensationControls(layer.Condensation, g_Settings.MetersPerWorldUnit);
+                    DrawCondensationControls(layer.Condensation);
                 }
                 else
                 {
@@ -965,17 +1242,17 @@ void CloudRenderer::DrawDebugUI()
             g_Settings.AddLayer();
         }
         ImGui::EndDisabled();
-        ImGui::TextWrapped("凝結モードでは上昇の上限が雲頂になります。被覆率と密度は見た目を調整します。");
+        ImGui::TextWrapped("凝結モードでは、ワールド共通の大気から雲底と雲頂を求めます。被覆率と密度は見た目を調整します。");
         ImGui::TreePop();
     }
-    if (ImGui::TreeNode("Wind"))
+    if (!simulation && ImGui::TreeNode("Wind"))
     {
         ImGui::SliderFloat("Direction X", &g_Settings.WindX, -1, 1);
         ImGui::SliderFloat("Direction Z", &g_Settings.WindZ, -1, 1);
         ImGui::DragFloat("Speed", &g_Settings.WindSpeed, 0.1f, 0, 1000);
         ImGui::TreePop();
     }
-    if (ImGui::TreeNode("Lighting"))
+    if (!simulation && ImGui::TreeNode("Lighting"))
     {
         ImGui::DragFloat("Extinction", &g_Settings.Extinction, 0.001f, 0, 10, "%.4f");
         ImGui::SliderFloat("Phase G", &g_Settings.PhaseG, -0.9f, 0.9f);
@@ -1006,7 +1283,7 @@ void CloudRenderer::DrawDebugUI()
         ImGui::SliderFloat("Jitter Strength", &g_Settings.JitterStrength, 0, 1);
         ImGui::TreePop();
     }
-    if (ImGui::TreeNode("Noise"))
+    if (!simulation && ImGui::TreeNode("Noise"))
     {
         ImGui::InputScalar("Seed", ImGuiDataType_U32, &g_Settings.Seed);
         if (ImGui::Button("Regenerate"))
@@ -1017,7 +1294,7 @@ void CloudRenderer::DrawDebugUI()
         ImGui::Text("Generations: %u", g_GenerationCount);
         ImGui::TreePop();
     }
-    if (ImGui::TreeNodeEx("ノイズテクスチャ (形状ノイズの差し替え)", ImGuiTreeNodeFlags_DefaultOpen))
+    if (!simulation && ImGui::TreeNodeEx("ノイズテクスチャ (形状ノイズの差し替え)", ImGuiTreeNodeFlags_DefaultOpen))
     {
         DrawCustomNoiseUI();
         ImGui::TreePop();
@@ -1030,7 +1307,7 @@ void CloudRenderer::DrawDebugUI()
         g_Settings.Debug = static_cast<CloudDebug>(debug);
     }
     int preset = -1;
-    if (ImGui::Combo("Layer 1 preset", &preset, "Clear\0Fair\0Cloudy\0Overcast\0Storm\0"))
+    if (!simulation && ImGui::Combo("Layer 1 preset", &preset, "Clear\0Fair\0Cloudy\0Overcast\0Storm\0"))
     {
         g_Settings.ApplyPreset(static_cast<CloudPreset>(preset));
     }

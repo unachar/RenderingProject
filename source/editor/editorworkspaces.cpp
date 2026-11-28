@@ -48,6 +48,13 @@ void ImGuiManager::InitializeWorkspaces()
                                  [] { NiagaraWindow::Draw(&m_ShowNiagaraWindow); }, kAuthoring, "Niagara Particles"});
         registry.RegisterWindow({"chemistry", "化学シミュレーション", "化学シミュレーション", &m_ShowChemistryWindow,
                                  DrawChemistryWindow, kAuthoring, "Science Chemistry Simulation NaCl Diffusion"});
+        registry.RegisterWindow({"science_settings", "科学設定", "科学設定", &m_ShowScienceSettingsWindow,
+                                 DrawScienceSettingsWindow, kAuthoring,
+                                 "Science Settings Atmosphere Weather Temperature Pressure Humidity Cloud Simulation"});
+        registry.RegisterWindow({"science_studio", "ScienceStudio", "ScienceStudio", &m_ShowScienceStudioWindow,
+                                 DrawScienceStudioWindow, kAuthoring,
+                                 "Science Studio Heat Chemistry Combustion Corrosion Optics Erosion FDTD Plasma Gravity "
+                                 "Growth Autodiff Validation Profiler Substance Field Visualizer"});
         registry.RegisterWindow({"sequencer", "シーケンサー", "シーケンサー", &m_ShowSequencerWindow,
                                  [] { SequencerEditorBridge::Draw(&m_ShowSequencerWindow); }, kAuthoring, "Sequencer"});
         registry.RegisterWindow({"textures", "テクスチャ一覧", "テクスチャ一覧", &m_ShowTextureListWindow, {}, kAuthoring,
