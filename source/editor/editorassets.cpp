@@ -569,7 +569,7 @@ void ImGuiManager::DrawAssetBrowserWindow()
         const int selectedCount = static_cast<int>(m_SelectedAssetKeys.size());
         if (selectedCount > 1)
         {
-            ImGui::TextDisabled("%d 件 / %d 個選択", g_AssetBrowserItemCount, selectedCount);
+            ImGui::TextDisabled("%d 件中 %d 個を選択", g_AssetBrowserItemCount, selectedCount);
         }
         else
         {
@@ -641,12 +641,14 @@ void ImGuiManager::DrawAssetBrowserWindow()
     //  幅が足りないときだけ次の行へ折り返す
     const ImGuiStyle& style = ImGui::GetStyle();
     const float spacing = style.ItemSpacing.x;
-    const float sliderWidth = 110.0f;
     auto& browserPrefs = EditorPreferences::Get();
+    // UI スケールを上げたときに文字だけ大きくなって欄からはみ出さないよう、幅もスケールする
+    const float browserScale = browserPrefs.UiScale;
+    const float sliderWidth = 120.0f * browserScale;
     const float iconButton = ImGui::GetFrameHeight() + style.FramePadding.x;
     const float refreshWidth = iconButton;
-    const float typeWidth = 110.0f;
-    const float searchMin = 140.0f, searchMax = 320.0f;
+    const float typeWidth = 110.0f * browserScale;
+    const float searchMin = 140.0f * browserScale, searchMax = 320.0f * browserScale;
     // 種類フィルター / 検索 / サイズ / 表示切り替え ×2 / サムネイル更新
     const float rightFixed = typeWidth + spacing + sliderWidth + spacing + iconButton * 2.0f + spacing * 2.0f +
                              refreshWidth + spacing;
@@ -698,7 +700,7 @@ void ImGuiManager::DrawAssetBrowserWindow()
     ImGui::SameLine();
     int thumbnailSize = static_cast<int>(AssetThumbnailManager::Settings().Size);
     ImGui::SetNextItemWidth(sliderWidth);
-    if (ImGui::SliderInt("##ThumbnailSize", &thumbnailSize, 32, 256, "サイズ %d"))
+    if (ImGui::SliderInt("##ThumbnailSize", &thumbnailSize, 32, 256, "サイズ %d px"))
     {
         AssetThumbnailManager::Settings().Size = static_cast<UINT>(thumbnailSize);
     }
@@ -755,7 +757,10 @@ void ImGuiManager::DrawAssetBrowserWindow()
             }
             if (items.empty())
             {
-                ImGui::TextDisabled(favorites ? "（右クリック → お気に入りに追加）" : "（まだありません）");
+                // ツリーは幅が狭いので、案内は切れずに折り返す
+                ImGui::PushTextWrapPos(0.0f);
+                ImGui::TextDisabled(favorites ? "アセットを右クリック →「お気に入りに追加」" : "まだありません");
+                ImGui::PopTextWrapPos();
             }
             for (const auto& key : items)
             {

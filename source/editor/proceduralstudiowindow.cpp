@@ -1,4 +1,5 @@
 #include "pch.h"
+#include "editorpreferences.h"
 #include "editorworkspace.h"
 #include "proceduralstudiowindow.h"
 #include "proceduralstudio.h"
@@ -2622,7 +2623,7 @@ namespace ProcStudioEditorDetail
                     {
                         s.PreviewDirty = true;
                     }
-                    if (ImGui::CollapsingHeader("プレビューモデル", ImGuiTreeNodeFlags_DefaultOpen))
+                    if (EditorPreferences::SectionHeader("プレビューモデル", ImGuiTreeNodeFlags_DefaultOpen))
                     {
                         if (ModelWidgets(s.Model))
                         {

@@ -307,7 +307,22 @@ namespace
         char preview[32];
         snprintf(preview, sizeof(preview), format, value);
         ImGui::SetNextItemWidth(ImGui::CalcTextSize(preview).x + ImGui::GetFrameHeight() + 10.0f * Scale());
-        if (ImGui::BeginCombo("##Step", preview, ImGuiComboFlags_HeightLarge))
+        // スナップがオフのときは刻み幅を薄く出す（値が効いていないことを見た目で分かるように）
+        if (!enabled)
+        {
+            ImGui::PushStyleColor(ImGuiCol_Text, EditorPreferences::TextDim());
+        }
+        const bool comboOpen = ImGui::BeginCombo("##Step", preview, ImGuiComboFlags_HeightLarge);
+        if (!enabled)
+        {
+            ImGui::PopStyleColor();
+        }
+        if (!comboOpen)
+        {
+            // 開いている間は直前のアイテムがポップアップ側になるので、閉じているときだけ出す
+            ImGui::SetItemTooltip(enabled ? "刻み幅" : "刻み幅（スナップはオフ。選ぶとオンになります）");
+        }
+        else
         {
             for (int i = 0; i < count; ++i)
             {
@@ -845,7 +860,7 @@ void EditorShell::BuildCommandList(void* output)
         add("ブックマーク", "移動 " + std::to_string(slot), "", [slot] { EditorQol::JumpToBookmark(slot); },
             EditorQol::HasBookmark(slot));
     }
-    add("編集", "Undo History を開く", "", [] { EditorWorkspaceManager::Get().Registry().ShowEditorType("history"); });
+    add("編集", "操作履歴を開く", "", [] { EditorWorkspaceManager::Get().Registry().ShowEditorType("history"); });
     add("編集", "エディター設定", "Ctrl+,",
         [] { EditorWorkspaceManager::Get().Registry().ShowEditorType("preferences"); });
 
@@ -914,7 +929,8 @@ void EditorShell::BuildCommandList(void* output)
     add("表示", "コンテンツドロワー", "Ctrl+Space", [] { EditorWorkspaceManager::Get().Registry().ToggleDrawer("assets"); });
     add("表示", "出力ログ（ドロワー）", "", [] { EditorWorkspaceManager::Get().Registry().ToggleDrawer("console"); });
     add("表示", "ゲームビュー 切り替え", "G", [] { EditorSceneNavigation::GameView() = !EditorSceneNavigation::GameView(); });
-    add("表示", "Workspace の初期レイアウトに戻す", "", [] { EditorWorkspaceManager::Get().RequestReset(); });
+    add("表示", "このワークスペースのレイアウトを初期状態に戻す", "",
+        [] { EditorWorkspaceManager::Get().RequestReset(); });
 
     for (int i = 0; i < static_cast<int>(EditorPreferences::ThemePreset::Count); ++i)
     {
@@ -928,7 +944,7 @@ void EditorShell::BuildCommandList(void* output)
     auto& workspaces = EditorWorkspaceManager::Get();
     for (size_t i = 0; i < workspaces.WorkspaceCount(); ++i)
     {
-        add("Workspace", "切り替え: " + workspaces.WorkspaceName(i), "",
+        add("ワークスペース", "切り替え: " + workspaces.WorkspaceName(i), "",
             [i] { EditorWorkspaceManager::Get().RequestSwitch(i); }, i != workspaces.ActiveWorkspace());
     }
     for (const auto& window : workspaces.Registry().Windows())
@@ -946,6 +962,11 @@ void EditorShell::BuildCommandList(void* output)
                 registry.ShowEditorType(id);
             }
         });
+        // 表示名は日本語なので、英語名（"3D Viewport" など）でも引けるよう検索対象に足す
+        if (!window.SearchAlias.empty())
+        {
+            out.back().SearchKey += " " + ToLowerAscii(window.SearchAlias.c_str());
+        }
     }
 }
 
@@ -1712,8 +1733,9 @@ void EditorShell::DrawStatusBar()
                 ImGui::SameLine(0.0f, 4.0f * scale);
             };
             drawerButton((EditorIcons::Label(EditorIcons::Folder(), "コンテンツドロワー") + "##StatusDrawer").c_str(),
-                         "assets", "Content Browser を下から一時表示 (Ctrl+Space)");
-            drawerButton("≡ 出力ログ##StatusLogDrawer", "console", "Output Log を下から一時表示");
+                         "assets", "コンテンツブラウザーを下から一時表示 (Ctrl+Space)");
+            drawerButton((EditorIcons::Label(EditorIcons::ListView(), "出力ログ") + "##StatusLogDrawer").c_str(),
+                         "console", "出力ログを下から一時表示");
             std::vector<EntityID> added;
             std::vector<EntityID> modified;
             std::vector<std::string> removed;

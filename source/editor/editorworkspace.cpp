@@ -92,7 +92,7 @@ namespace
 
         if (hovered && !io.MouseDown[0])
         {
-            ImGui::SetTooltip("%s", maximized ? "元の配置に戻す (Ctrl+Space)" : "この領域を最大化 (Ctrl+Space)");
+            ImGui::SetTooltip("%s", maximized ? "元の配置に戻す (Shift+Space)" : "この領域を最大化 (Shift+Space)");
         }
         // 押した場所が同じボタン内で、ほとんど動かさずに離したときだけクリック扱い（タブのドラッグ操作と衝突させない）
         const ImVec2 moved(io.MousePos.x - io.MouseClickedPos[0].x, io.MousePos.y - io.MouseClickedPos[0].y);
@@ -344,8 +344,8 @@ bool EditorWindowRegistry::BeginEditorWindow(const char* title, bool* open, ImGu
         flags &= ~ImGuiWindowFlags_AlwaysAutoResize;
         flags |= ImGuiWindowFlags_NoDocking | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize |
                  ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoCollapse;
-        const char* drawerTitle = registry.m_DrawerId == "console" ? "Output Log###EditorDrawer"
-                                                                   : "Content Drawer (Ctrl+Space)###EditorDrawer";
+        const char* drawerTitle = registry.m_DrawerId == "console" ? "出力ログ###EditorDrawer"
+                                                                   : "コンテンツドロワー（Ctrl+Space で閉じる）###EditorDrawer";
         return ImGui::Begin(drawerTitle, &registry.m_ContentDrawerOpen, flags);
     }
     if (!area)
@@ -389,7 +389,7 @@ bool EditorWindowRegistry::BeginEditorWindow(const char* title, bool* open, ImGu
         }
         ImGui::Separator();
         const bool maximizedNow = workspaces.IsMaximized(area->Id);
-        if (ImGui::MenuItem(maximizedNow ? "元の配置に戻す" : "この領域を最大化", "Ctrl+Space"))
+        if (ImGui::MenuItem(maximizedNow ? "元の配置に戻す" : "この領域を最大化", "Shift+Space"))
         {
             workspaces.RequestMaximize(area->Id);
         }
@@ -465,7 +465,7 @@ bool EditorWindowRegistry::BeginEditorWindow(const char* title, bool* open, ImGu
         }
         ImGui::EndCombo();
     }
-    ImGui::SetItemTooltip("Editor Type: 配置とサイズを維持して、この領域の機能を切り替えます");
+    ImGui::SetItemTooltip("エディタータイプ: 配置とサイズを維持して、この領域の機能を切り替えます");
     ImGui::PopStyleVar();
     ImGui::Separator();
     return true;
@@ -473,8 +473,8 @@ bool EditorWindowRegistry::BeginEditorWindow(const char* title, bool* open, ImGu
 
 void EditorWindowRegistry::DrawWindowMenu()
 {
-    for (const auto& window : m_Windows)
-    {
+    // 1 項目：エリアのエディタータイプを切り替えていれば「エリア名 / 今のタイプ」と出す
+    auto drawItem = [&](const EditorWindowDefinition& window) {
         ImGui::PushID(window.Id.c_str());
         std::string label = window.Label;
         const auto selected = m_AreaTypes.find(window.Id);
@@ -490,6 +490,48 @@ void EditorWindowRegistry::DrawWindowMenu()
         }
         ImGui::MenuItem(label.c_str(), nullptr, window.Visible);
         ImGui::PopID();
+    };
+    auto drawGroup = [&](const char* group) {
+        for (const auto& window : m_Windows)
+        {
+            if (window.MenuGroup == group)
+            {
+                drawItem(window);
+            }
+        }
+    };
+
+    // 30 を超えるウィンドウを 1 列に並べると探せないので、用途ごとに見出しで区切る
+    using namespace EditorWindowGroup;
+    for (const char* group : {kScene, kAuthoring, kRendering, kSettings})
+    {
+        ImGui::SeparatorText(group);
+        drawGroup(group);
+    }
+    ImGui::Separator();
+    if (ImGui::BeginMenu(kDebug))
+    {
+        drawGroup(kDebug);
+        ImGui::EndMenu();
+    }
+
+    // 見出しを指定せずに登録されたウィンドウ（拡張など）も必ずどこかに出す
+    const auto isKnownGroup = [](const std::string& group) {
+        return group == kScene || group == kAuthoring || group == kRendering || group == kSettings || group == kDebug;
+    };
+    const bool hasOther = std::any_of(m_Windows.begin(), m_Windows.end(), [&](const auto& window) {
+        return !isKnownGroup(window.MenuGroup);
+    });
+    if (hasOther && ImGui::BeginMenu("その他"))
+    {
+        for (const auto& window : m_Windows)
+        {
+            if (!isKnownGroup(window.MenuGroup))
+            {
+                drawItem(window);
+            }
+        }
+        ImGui::EndMenu();
     }
 }
 
@@ -965,7 +1007,7 @@ void EditorWorkspaceManager::DrawTabs(float reserveRight)
                 ImVec2(start.x, start.y + ImGui::GetFrameHeight() - 2.0f * uiScale),
                 ImVec2(start.x + width, start.y + ImGui::GetFrameHeight()), ImGui::GetColorU32(accent));
         }
-        ImGui::SetItemTooltip("Workspace: %s\n右クリック: 名前変更 / 複製 / 移動 / レイアウトの保存・復元 / 削除",
+        ImGui::SetItemTooltip("ワークスペース: %s\n右クリック: 名前変更 / 複製 / 移動 / レイアウトの保存・復元 / 削除",
                               workspace.Name.c_str());
         if (ImGui::BeginPopupContextItem("WorkspaceMenu"))
         {
@@ -973,7 +1015,7 @@ void EditorWorkspaceManager::DrawTabs(float reserveRight)
             {
                 snprintf(m_Rename, sizeof(m_Rename), "%s", workspace.Name.c_str());
             }
-            ImGui::TextUnformatted("Workspace");
+            ImGui::SeparatorText("ワークスペース");
             ImGui::SetNextItemWidth(220.0f);
             if (ImGui::InputText("名前", m_Rename, sizeof(m_Rename), ImGuiInputTextFlags_EnterReturnsTrue) &&
                 m_Rename[0] != '\0')
@@ -1009,7 +1051,7 @@ void EditorWorkspaceManager::DrawTabs(float reserveRight)
             {
                 Queue(Action::Reset, workspace.Id);
             }
-            if (ImGui::MenuItem("Workspaceを削除", nullptr, false, m_Workspaces.size() > 1))
+            if (ImGui::MenuItem("ワークスペースを削除", nullptr, false, m_Workspaces.size() > 1))
             {
                 Queue(Action::Delete, workspace.Id);
             }
@@ -1038,7 +1080,7 @@ void EditorWorkspaceManager::DrawTabs(float reserveRight)
     {
         Queue(Action::Add, {});
     }
-    ImGui::SetItemTooltip("Workspace を追加");
+    ImGui::SetItemTooltip("ワークスペースを追加");
     ImGui::EndDisabled();
     ImGui::PopStyleVar(2);
     if (!m_SaveError.empty())

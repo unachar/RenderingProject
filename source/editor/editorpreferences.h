@@ -145,6 +145,14 @@ namespace EditorPreferences
     ImVec4 PrefabColor();
     ImVec4 Favorite();
 
+    // ---- テーマを適用した共通部品（色・寸法をここに集約し、各パネルに直書きしない）
+    // セクション見出し：選択色（アクセント）と区別するため、ニュートラルな帯で描く。
+    // 引数と戻り値は ImGui::CollapsingHeader と同じ。
+    bool SectionHeader(const char* label, ImGuiTreeNodeFlags flags = 0);
+    bool SectionHeader(const char* label, bool* visible, ImGuiTreeNodeFlags flags = 0);
+    // 「ラベル | 値」の行で、ラベル列に使う幅。行の残り幅から決める
+    float PropertyLabelWidth(float availableWidth);
+
     // 設定ウィンドウの中身（BeginEditorWindow の内側から呼ぶ）
     void DrawPreferencesContent();
 } // namespace EditorPreferences

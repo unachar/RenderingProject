@@ -6,6 +6,16 @@
 #include <cstdint>
 #include <imgui.h>
 
+// ウィンドウメニューの見出し。メニューはこの順に並ぶ（DrawWindowMenu）
+namespace EditorWindowGroup
+{
+    inline constexpr const char* kScene = "シーン編集";
+    inline constexpr const char* kAuthoring = "制作ツール";
+    inline constexpr const char* kRendering = "レンダリング";
+    inline constexpr const char* kSettings = "設定";
+    inline constexpr const char* kDebug = "解析・デバッグ"; // 項目が多く使用頻度が低いのでサブメニューにする
+} // namespace EditorWindowGroup
+
 // Window IDs are persistence keys; labels can be translated without changing them.
 struct EditorWindowDefinition
 {
@@ -14,6 +24,8 @@ struct EditorWindowDefinition
     std::string DockTitle;
     bool* Visible = nullptr;
     std::function<void()> Draw;
+    std::string MenuGroup;   // EditorWindowGroup のいずれか。空なら「その他」に並ぶ
+    std::string SearchAlias; // コマンド検索で英語名でも見つけられるようにする（例: "3D Viewport"）
 };
 
 class EditorWindowRegistry

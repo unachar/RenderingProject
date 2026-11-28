@@ -354,6 +354,14 @@ void main(uint3 id : SV_DispatchThreadID)
         return;
     }
     MaterialGraphVmOutput graph = EvaluateEditorGraph(pt);
+    if (g_Mode == 7u)
+    {
+        BakeOutput[uint3(p, 0)] = graph.BaseColor;
+        BakeOutput[uint3(p, 1)] = float4(graph.Normal, graph.AO);
+        BakeOutput[uint3(p, 2)] = float4(graph.Metallic, graph.Roughness, graph.Opacity, graph.OpacityMask);
+        BakeOutput[uint3(p, 3)] = float4(graph.Emissive, 0);
+        return;
+    }
     if (g_Mode == 4u)
     {
         float4 value = graph.BaseColor; // Expand 済みではない：成分数で揃える

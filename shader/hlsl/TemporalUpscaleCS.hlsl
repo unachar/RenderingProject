@@ -116,7 +116,7 @@ float4 CatmullRomWeights(float fraction)
                   -.5 * square + .5 * cube);
 }
 
-float4 Reconstruct(float2 uv)
+float4 Reconstruct(float2 uv, out float highFrequency)
 {
     float2 position = uv * Extent.xy - .5;
     int2 base = int2(floor(position));
@@ -128,6 +128,7 @@ float4 Reconstruct(float2 uv)
     float4 supportMin = 1e20;
     float4 supportMax = -1e20;
     bool veryLowResolution = any(Extent.xy < Extent.zw * .2);
+    float4 rowLuma[4];
     [unroll] for (int y = 0; y < 4; ++y)
     {
         float4 row = 0;
@@ -135,6 +136,7 @@ float4 Reconstruct(float2 uv)
         {
             int2 pixel = clamp(base + int2(x - 1, y - 1), 0, maximumPixel);
             float4 sampleColor = LoadCurrentColor(pixel);
+            rowLuma[y][x] = dot(sampleColor.rgb, float3(.2126, .7152, .0722));
             row += sampleColor * weightsX[x];
             if (x >= 1 && x <= 2 && y >= 1 && y <= 2 && veryLowResolution)
             {
@@ -143,6 +145,15 @@ float4 Reconstruct(float2 uv)
             }
         }
         color += row * weightsY[y];
+    }
+    // キャットマル・ロムは 2 次式まで正確に再構築するので、ジッターで再構築値が揺れる量は
+    // 4x4 の 3 階差分（高周波成分）で抑えられる。滑らかなグラデーションではほぼ 0 になる。
+    highFrequency = 0;
+    [unroll] for (int tap = 0; tap < 4; ++tap)
+    {
+        const float4 column = float4(rowLuma[0][tap], rowLuma[1][tap], rowLuma[2][tap], rowLuma[3][tap]);
+        highFrequency = max(highFrequency, abs(dot(rowLuma[tap], float4(-1, 3, -3, 1))));
+        highFrequency = max(highFrequency, abs(dot(column, float4(-1, 3, -3, 1))));
     }
     // At more than 5x magnification the side lobes span several display pixels.
     if (veryLowResolution)
@@ -239,6 +250,14 @@ struct Neighborhood
     float2 EdgeNormal;
 };
 
+// 生の 3x3 の範囲を、平均 ±1.5σ の分散ボックスで狭める。
+Neighborhood CompleteNeighborhood(Neighborhood neighborhood)
+{
+    neighborhood.MinimumColor = max(neighborhood.RawMinimumColor, neighborhood.Mean - 1.5 * neighborhood.Sigma);
+    neighborhood.MaximumColor = min(neighborhood.RawMaximumColor, neighborhood.Mean + 1.5 * neighborhood.Sigma);
+    return neighborhood;
+}
+
 Neighborhood GatherNeighborhood(int2 pixel, float depth, bool directionalSupport)
 {
     int2 velocityPixel = pixel;
@@ -321,19 +340,158 @@ Neighborhood GatherNeighborhood(int2 pixel, float depth, bool directionalSupport
     Neighborhood result;
     result.RawMinimumColor = minimumColor;
     result.RawMaximumColor = maximumColor;
-    minimumColor = max(minimumColor, mean - 1.5 * sigma);
-    maximumColor = min(maximumColor, mean + 1.5 * sigma);
     result.VelocityPixel = velocityPixel;
     result.Nearest = nearest;
-    result.MinimumColor = minimumColor;
-    result.MaximumColor = maximumColor;
     result.Mean = mean;
     result.Sigma = sigma;
     result.CenterColor = centerColor;
     result.CardinalLuma = cardinalLuma;
     result.CardinalDepth = cardinalDepth;
     result.EdgeNormal = edgeNormal;
-    return result;
+    return CompleteNeighborhood(result);
+}
+
+bool UseDirectionalSupport()
+{
+    return Parameters.z > .5 && all(Extent.xy <= Extent.zw * .25);
+}
+
+#if TSR_USE_SHARED_TILE
+// 近傍の統計は入力画素だけで決まる。拡大時は同じ入力画素を複数の出力画素が参照するため、
+// 8x8 グループが参照する入力画素ぶんだけ先に計算して共有する。拡大率 r で計算量はおよそ 1/r^2 になり、
+// 入力解像度を下げるほど TSR 自体の負荷も下がる。
+#define TSR_NEIGHBORHOOD_WIDTH 9
+#define TSR_NEIGHBORHOOD_COUNT (TSR_NEIGHBORHOOD_WIDTH * TSR_NEIGHBORHOOD_WIDTH)
+groupshared float3 CachedRawMinimum[TSR_NEIGHBORHOOD_COUNT];
+groupshared float3 CachedRawMaximum[TSR_NEIGHBORHOOD_COUNT];
+groupshared float3 CachedMean[TSR_NEIGHBORHOOD_COUNT];
+groupshared float3 CachedSigma[TSR_NEIGHBORHOOD_COUNT];
+groupshared float4 CachedCardinalLuma[TSR_NEIGHBORHOOD_COUNT];
+groupshared float3 CachedEdgeNormalNearest[TSR_NEIGHBORHOOD_COUNT]; // xy: 輪郭の法線、z: 最も近い深度。
+groupshared int2 CachedVelocityOffset[TSR_NEIGHBORHOOD_COUNT];
+groupshared int2 NeighborhoodOrigin;
+groupshared int2 NeighborhoodSize;
+
+bool UseNeighborhoodCache()
+{
+    // 拡大率が 1.25 倍未満では、グループが参照する入力画素数が出力画素数（64）を超えて得をしない。
+    return Parameters.x > .5 && all(Extent.xy * 1.25 <= Extent.zw);
+}
+
+void PrepareNeighborhoodCache(uint2 group, uint lane)
+{
+    // Resolve() の pixel = int(source * Extent.xy) と同じ式で、グループ内の最初と最後の入力画素を求める。
+    const float2 first = ((float2(group * 8) + .5) / Extent.zw + Jitter.xy) * Extent.xy;
+    const float2 last = ((float2(group * 8 + 7) + .5) / Extent.zw + Jitter.xy) * Extent.xy;
+    const int2 maximumPixel = int2(Extent.xy) - 1;
+    const int2 origin = clamp(int2(floor(first)), 0, maximumPixel);
+    const int2 end = clamp(int2(floor(last)), 0, maximumPixel);
+    const int2 size = min(end - origin + 1, TSR_NEIGHBORHOOD_WIDTH);
+    if (lane == 0)
+    {
+        NeighborhoodOrigin = origin;
+        NeighborhoodSize = size;
+    }
+    const bool directionalSupport = UseDirectionalSupport();
+    for (uint index = lane; index < uint(size.x * size.y); index += 64)
+    {
+        const int2 local = int2(index % uint(size.x), index / uint(size.x));
+        const int2 pixel = origin + local;
+        const Neighborhood neighborhood = GatherNeighborhood(pixel, LoadCurrentDepth(pixel), directionalSupport);
+        const uint slot = local.y * TSR_NEIGHBORHOOD_WIDTH + local.x;
+        CachedRawMinimum[slot] = neighborhood.RawMinimumColor;
+        CachedRawMaximum[slot] = neighborhood.RawMaximumColor;
+        CachedMean[slot] = neighborhood.Mean;
+        CachedSigma[slot] = neighborhood.Sigma;
+        CachedCardinalLuma[slot] = neighborhood.CardinalLuma;
+        CachedEdgeNormalNearest[slot] = float3(neighborhood.EdgeNormal, neighborhood.Nearest);
+        CachedVelocityOffset[slot] = neighborhood.VelocityPixel - pixel;
+    }
+    GroupMemoryBarrierWithGroupSync();
+}
+#endif
+
+Neighborhood LoadNeighborhood(int2 pixel, float depth, bool directionalSupport)
+{
+#if TSR_USE_SHARED_TILE
+    if (UseNeighborhoodCache())
+    {
+        const int2 local = pixel - NeighborhoodOrigin;
+        if (all(local >= 0) && all(local < NeighborhoodSize))
+        {
+            const uint slot = local.y * TSR_NEIGHBORHOOD_WIDTH + local.x;
+            const int2 maximumPixel = int2(Extent.xy) - 1;
+            const float3 edgeNormalNearest = CachedEdgeNormalNearest[slot];
+            Neighborhood result;
+            result.VelocityPixel = pixel + CachedVelocityOffset[slot];
+            result.Nearest = edgeNormalNearest.z;
+            result.RawMinimumColor = CachedRawMinimum[slot];
+            result.RawMaximumColor = CachedRawMaximum[slot];
+            result.Mean = CachedMean[slot];
+            result.Sigma = CachedSigma[slot];
+            result.CenterColor = LoadCurrentColor(pixel).rgb;
+            result.CardinalLuma = CachedCardinalLuma[slot];
+            // 深度は共有タイルから直接読むほうが、キャッシュへ保存するより安い。
+            result.CardinalDepth = float4(LoadCurrentDepth(clamp(pixel - int2(1, 0), 0, maximumPixel)),
+                                          LoadCurrentDepth(clamp(pixel + int2(1, 0), 0, maximumPixel)),
+                                          LoadCurrentDepth(clamp(pixel - int2(0, 1), 0, maximumPixel)),
+                                          LoadCurrentDepth(clamp(pixel + int2(0, 1), 0, maximumPixel)));
+            result.EdgeNormal = edgeNormalNearest.xy;
+            return CompleteNeighborhood(result);
+        }
+    }
+#endif
+    return GatherNeighborhood(pixel, depth, directionalSupport);
+}
+
+// 前フレームの再構築輝度（Rec.709）と比べ、ジッターでは説明できない輝度変化を 0..1 で返す。
+// ジッターは入力画像と再構築位置を同じだけずらすので、再構築値は同じ場所を指し、
+// 揺れるのは再構築誤差（highFrequency で上限を見積もる）だけになる。
+// 静止時は滑らかなアニメーションのわずかな変化も検出でき、ゆっくり流れる模様のゴーストを防げる。
+float MeasureShadingChange(float currentLuma, float previousLuma, float highFrequency, float lumaRange,
+                           float motionPixels)
+{
+    // 移動中は前フレームの輝度をバイリニアで再投影するので、その補間誤差も許容する。
+    const float tolerance = .35 * highFrequency + .5 * lumaRange * saturate(motionPixels * 2) + .004 +
+                            .025 * max(currentLuma, previousLuma);
+    return saturate((abs(currentLuma - previousLuma) - tolerance) / (tolerance + .01));
+}
+
+// ジッターで細部を取り逃す画素は、輝度の変化方向が反転を繰り返す（DetailHistory.y の不安定度）。
+// これはサンプリング不足であってアニメーションではないので、色変化の検出から外す。
+float JitterAliasingEvidence(float previousInstability)
+{
+    float instability = abs(previousInstability);
+    if (instability > 1)
+    {
+        instability -= 1; // 1 を超える値は細い形状の保持の印。小数部分が不安定度。
+    }
+    return saturate((instability - .15) / .5);
+}
+
+// 履歴色のアルファには、静止平面の高速経路が 2 つの 4 ビットカウンター（最大 0x9F）を保存する。
+// 残りの 160..255 を、アニメーションを検出したことの記憶（減衰する 0..1）に使う。
+// シーン色が R8G8B8A8_UNORM の場合も表現できるよう、負の値は使わない。
+static const uint kAnimationStateBase = 160u;
+static const float kAnimationStateRange = 95.0;
+
+uint DecodeHistoryState(float alpha)
+{
+    return (uint)round(saturate(alpha) * 255);
+}
+
+float DecodeAnimationMemory(uint historyState)
+{
+    return historyState >= kAnimationStateBase ? float(historyState - kAnimationStateBase) / kAnimationStateRange : 0;
+}
+
+float EncodeAnimationMemory(float animation)
+{
+    if (animation < .02)
+    {
+        return 0;
+    }
+    return float(kAnimationStateBase + (uint)round(saturate(animation) * kAnimationStateRange)) / 255.0;
 }
 
 float4 Resolve(float2 uv, out float outputDepth, out float2 outputDetail, out float outputHistoryState)
@@ -341,7 +499,8 @@ float4 Resolve(float2 uv, out float outputDepth, out float2 outputDetail, out fl
     outputHistoryState = 0;
     float2 source = uv + Jitter.xy;
     int2 pixel = clamp(int2(source * Extent.xy), 0, int2(Extent.xy) - 1);
-    float4 current = Reconstruct(source);
+    float highFrequency;
+    float4 current = Reconstruct(source, highFrequency);
     float currentLuma = dot(current.rgb, float3(.2126, .7152, .0722));
     float depth = LoadCurrentDepth(pixel);
     outputDepth = depth;
@@ -352,8 +511,8 @@ float4 Resolve(float2 uv, out float outputDepth, out float2 outputDetail, out fl
     }
 
     bool subpixelAA = Parameters.z > .5;
-    bool directionalSupport = subpixelAA && all(Extent.xy <= Extent.zw * .25);
-    Neighborhood neighborhood = GatherNeighborhood(pixel, depth, directionalSupport);
+    bool directionalSupport = UseDirectionalSupport();
+    Neighborhood neighborhood = LoadNeighborhood(pixel, depth, directionalSupport);
     int2 velocityPixel = neighborhood.VelocityPixel;
     float nearest = neighborhood.Nearest;
     float3 minimumColor = neighborhood.MinimumColor;
@@ -403,11 +562,35 @@ float4 Resolve(float2 uv, out float outputDepth, out float2 outputDetail, out fl
             reactive = max(reactive, (1 - saturate(adjacentRevealage)) * .5 * saturate(motionPixels));
         }
     }
+    int2 historyPixel = clamp(int2(oldUv * Extent.zw), 0, int2(Extent.zw) - 1);
+    // アニメーションするマテリアルは、深度も速度も静止した面と同じに見える。
+    // 前フレームの再構築輝度との差で実際の色変化を検出し、履歴を長く保つ経路（静止平面の高速経路、
+    // 細部の保護、広げたクリップ、細い形状の保持）から外す。外さないとクリップされない履歴が残りゴーストになる。
+    float2 previousDetail = 0;
+    uint previousHistoryState = 0;
+    float shadingChange = 0;
+    float animation = 0;
+    if (subpixelAA)
+    {
+        previousDetail = DetailHistory.SampleLevel(LinearClamp, oldUv, 0);
+        previousHistoryState = DecodeHistoryState(History.Load(int3(historyPixel, 0)).a);
+        // YCoCg の範囲から Rec.709 輝度の幅の上限を求める（L = Y + .0702 Co + .2152 Cg）。
+        const float3 rawRange = neighborhood.RawMaximumColor - neighborhood.RawMinimumColor;
+        const float lumaRange = dot(rawRange, float3(1, .0702, .2152));
+        shadingChange = MeasureShadingChange(currentLuma, previousDetail.x, highFrequency, lumaRange, motionPixels);
+        if (Parameters.w > .5)
+        {
+            shadingChange *= 1 - JitterAliasingEvidence(previousDetail.y);
+        }
+        // 一度検出した面はしばらく記憶し、変化が小さいフレームでも長い蓄積へ戻さない。
+        animation = max(shadingChange, DecodeAnimationMemory(previousHistoryState) * .9);
+        reactive = max(reactive, shadingChange * .5);
+    }
     bool thinDepthRidge =
         depth > 0.0f && ((cardinalDepth.x < depth - separation && cardinalDepth.y < depth - separation) ||
                          (cardinalDepth.z < depth - separation && cardinalDepth.w < depth - separation));
     bool canRetainThinGeometry = Reconstruction.y > .5 && Parameters.w > .5 &&
-                                 motionPixels < .25 && reactive == 0 && !differentSurfaceMotion;
+                                 motionPixels < .25 && reactive == 0 && animation < .05 && !differentSurfaceMotion;
     bool observedThinGeometry = canRetainThinGeometry && thinDepthRidge;
     // 色の履歴を再利用できない、新しく現れたサンプルでも初期値を与える。
     if (observedThinGeometry)
@@ -469,7 +652,6 @@ float4 Resolve(float2 uv, out float outputDepth, out float2 outputDetail, out fl
         }
     }
 #endif
-    int2 historyPixel = clamp(int2(oldUv * Extent.zw), 0, int2(Extent.zw) - 1);
     float oldDepth = HistoryDepth.Load(int3(historyPixel, 0));
     bool depthMatches;
     if (subpixelAA)
@@ -523,7 +705,6 @@ float4 Resolve(float2 uv, out float outputDepth, out float2 outputDetail, out fl
     {
         // 符号付きの不安定度に最後の変化方向を保持する。符号反転の反復は
         // サンプリング不足の細部を示し、一方向に続く変化はロックを減衰させる。
-        float2 previousDetail = DetailHistory.SampleLevel(LinearClamp, oldUv, 0);
         if (abs(previousDetail.y) > 1)
         {
             previousDetail.y = sign(previousDetail.y) * (abs(previousDetail.y) - 1);
@@ -555,13 +736,16 @@ float4 Resolve(float2 uv, out float outputDepth, out float2 outputDetail, out fl
         // 近傍が平坦な色へ変わるとき、消えかけた細線を保護する。
         // 十分にサンプリングされた輪郭では、元の鮮明な解決を維持する。
         float flatNeighborhood = saturate(1 - sigma.x * 8);
-        detailLock = saturate((instability - .15) / .5) * stabilityEligibility;
+        // 振動するアニメーション（ノイズの明滅など）も符号反転を繰り返すため、細線と区別して保護しない。
+        detailLock = saturate((instability - .15) / .5) * stabilityEligibility * (1 - animation);
         detailProtection = detailLock * flatNeighborhood;
     }
     // 深度で同じ面と確認できた静止画素では、分散で狭めた箱ではなく 3x3 の最小・最大を少し広げて使う。
     // 低解像度の 3x3 はジッターごとに別の細部を拾うため、狭い箱へ毎フレーム異なるクリップを掛けると、
     // 蓄積した表示解像度の細部が削られ、ぼやけとちらつきになる。大きな変化は引き続き箱で制限する。
-    float staticClip = subpixelAA && !differentSurfaceMotion ? saturate(1 - motionPixels * 2) * (1 - reactive) : 0;
+    float staticClip = subpixelAA && !differentSurfaceMotion
+                           ? saturate(1 - motionPixels * 2) * (1 - reactive) * (1 - animation)
+                           : 0;
     [branch] if (staticClip > 0)
     {
         float3 rawRange = neighborhood.RawMaximumColor - neighborhood.RawMinimumColor;
@@ -585,11 +769,33 @@ float4 Resolve(float2 uv, out float outputDepth, out float2 outputDetail, out fl
     bool planarDepthMatches = subpixelAA && footprintTolerance > 0 &&
                               DepthMatches(oldDepth, expected, max(2e-7, expected * .01));
     [branch] if (directionalSupport && Parameters.w > .5 && planarDepthMatches && !differentSurfaceMotion &&
-                 !thinDepthRidge && motionPixels < .01 && reactive == 0)
+                 !thinDepthRidge && motionPixels < .01 && reactive == 0 && animation < .05)
     {
         // Read the two 4-bit counters at the matched pixel. The display output retains its own alpha.
-        uint historyState = (uint)round(saturate(History.Load(int3(historyPixel, 0)).a) * 255);
-        if (!stablePlane || historyState != 0)
+        // アニメーションの記憶（kAnimationStateBase 以上）はカウンターではないので 0 として扱う。
+        uint historyState = previousHistoryState < kAnimationStateBase ? previousHistoryState : 0u;
+        // この経路は近傍でクリップしない。テクスチャのある面で履歴が現在の生の 3x3 の範囲から
+        // 外れていれば、ジッターでは説明できない色変化なので通常のクリップ経路へ回す。
+        // 平坦な面では、ジッターで取り逃した細部を quietFrames の上限まで保持する従来の動作を残す。
+        float3 fastHistoryY = ToY(history.rgb);
+        float3 rawRange = neighborhood.RawMaximumColor - neighborhood.RawMinimumColor;
+        // 余裕を広めに取り、ジッターで一時的に 3x3 から外れた細部は保持する。大きな色変化だけを拒否する。
+        float3 explainedMargin = .35 * rawRange + .005 + .03 * abs(mean.x);
+        bool historyExplained = stablePlane ||
+                                (all(fastHistoryY >= neighborhood.RawMinimumColor - explainedMargin) &&
+                                 all(fastHistoryY <= neighborhood.RawMaximumColor + explainedMargin));
+        if (!historyExplained)
+        {
+            // 次のフレーム以降もしばらく高速経路へ戻らないようにし、毎フレームの再収束によるブロック状の模様を防ぐ。
+            animation = max(animation, .5);
+            // このフレームも、広げたクリップと細部の保護を使わず分散ボックスでクリップする。
+            // （拒否は平坦でない面に限るので、stablePlane のノイズ許容は加わっていない。）
+            minimumColor = neighborhood.MinimumColor;
+            maximumColor = neighborhood.MaximumColor;
+            staticClip = 0;
+            detailProtection = 0;
+        }
+        else if (!stablePlane || historyState != 0)
         {
             uint quietFrames = stablePlane ? historyState & 15u : 0u;
             // A jitter phase can miss thin texture detail for several frames.
@@ -654,8 +860,14 @@ float4 Resolve(float2 uv, out float outputDepth, out float2 outputDetail, out fl
         currentWeight *= .5;
     }
     currentWeight *= lerp(1, .25, detailLock);
+    // 静止時の狭いカーネルでは、サンプルから離れた出力画素の現在フレームの重みがほぼ 0 になり、
+    // 色が変わり続ける面ではクリップ範囲の端に履歴が残ってゴーストになる。
+    // アニメーションを検出した面は重みの下限を上げ、履歴の追従を数フレームに抑える。
+    // 現在フレーム側も最寄りの入力画素ではなく空間再構築を使い、ブロック状の模様を出さない。
+    currentWeight = max(currentWeight, .3 * animation);
     float weight = (1 - currentWeight) * (1 - reactive) * exp2(-motionPixels * .04);
-    float3 temporalSample = lerp(current.rgb, centerColor, stillness);
+    float3 temporalSample = lerp(current.rgb, centerColor, stillness * (1 - animation));
+    outputHistoryState = EncodeAnimationMemory(animation);
     return float4(max(lerp(temporalSample, FromY(clippedHistory), weight), 0), current.a);
 }
 
@@ -664,6 +876,11 @@ void main(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint lane : 
 {
 #if TSR_USE_SHARED_TILE
     PrepareCurrentTile(group.xy, lane);
+    // 定数バッファだけで決まる一様な条件なので、バリアを含む呼び出しを分岐内に置いてよい。
+    if (UseNeighborhoodCache())
+    {
+        PrepareNeighborhoodCache(group.xy, lane);
+    }
 #endif
     if (any(id.xy >= uint2(Extent.zw)))
     {

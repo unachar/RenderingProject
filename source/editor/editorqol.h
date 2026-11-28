@@ -88,8 +88,13 @@ class EditorQol
 };
 
 // Details で使う ImGui ウィジェットの置き換え（引数と既定値は ImGui と同じ）
+//  行頭に置いたものは「ラベル | 値」の 2 列で描く（ラベル列の幅は全行でそろう）。
+//  SameLine の後ろや表のセルの中では、従来どおり値の右にラベルを描く。
 namespace EditorProps
 {
+    // 任意の ImGui ウィジェットを Details と同じ「ラベル | 値」の行に置く。
+    // 戻り値をそのままウィジェットのラベル引数に渡す（例: ImGui::Combo(EditorProps::RowLabel("種類").c_str(), ...)）
+    std::string RowLabel(const char* label);
     bool DragFloat(const char* label, float* v, float speed = 1.0f, float minValue = 0.0f, float maxValue = 0.0f,
                    const char* format = "%.3f", ImGuiSliderFlags flags = 0);
     bool DragFloat2(const char* label, float v[2], float speed = 1.0f, float minValue = 0.0f, float maxValue = 0.0f,

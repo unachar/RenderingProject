@@ -331,7 +331,7 @@ void ImGuiManager::DrawMaterialEditorWindow()
     ImGui::BeginChild("Properties", ImVec2(0, -ImGui::GetTextLineHeightWithSpacing()));
     MaterialAssetData editing = runtime.Editing;
     bool changed = false;
-    if (ImGui::CollapsingHeader("Surface", ImGuiTreeNodeFlags_DefaultOpen))
+    if (EditorPreferences::SectionHeader("Surface", ImGuiTreeNodeFlags_DefaultOpen))
     {
         ImGui::TextUnformatted("Shader: PBR");
         int surface = static_cast<int>(editing.Surface);
@@ -345,7 +345,7 @@ void ImGuiManager::DrawMaterialEditorWindow()
             changed = true;
         }
     }
-    if (ImGui::CollapsingHeader("Base Color", ImGuiTreeNodeFlags_DefaultOpen))
+    if (EditorPreferences::SectionHeader("Base Color", ImGuiTreeNodeFlags_DefaultOpen))
     {
         changed |= ImGui::ColorEdit3("Color", editing.BaseColor.data());
         float transparency = 1.0f - editing.BaseColor[3];
@@ -367,19 +367,19 @@ void ImGuiManager::DrawMaterialEditorWindow()
                                               transparencyMaximum.x, transparencyMaximum.y);
         changed |= DrawTextureSlot("Base Color", editing.Textures[0], true);
     }
-    if (ImGui::CollapsingHeader("Metallic / Roughness", ImGuiTreeNodeFlags_DefaultOpen))
+    if (EditorPreferences::SectionHeader("Metallic / Roughness", ImGuiTreeNodeFlags_DefaultOpen))
     {
         changed |= ImGui::SliderFloat("Metallic", &editing.Metallic, 0, 1);
         changed |= ImGui::SliderFloat("Roughness", &editing.Roughness, 0, 1);
         ImGui::TextDisabled("Texture: R = Metallic / G = Roughness");
         changed |= DrawTextureSlot("Metallic Roughness", editing.Textures[2]);
     }
-    if (ImGui::CollapsingHeader("Normal", ImGuiTreeNodeFlags_DefaultOpen))
+    if (EditorPreferences::SectionHeader("Normal", ImGuiTreeNodeFlags_DefaultOpen))
     {
         changed |= DrawTextureSlot("Normal", editing.Textures[1], true);
         changed |= ImGui::SliderFloat("Strength", &editing.NormalScale, 0, 8);
     }
-    if (ImGui::CollapsingHeader("Parallax Occlusion Mapping"))
+    if (EditorPreferences::SectionHeader("Parallax Occlusion Mapping"))
     {
         changed |= DrawTextureSlot("Height (POM)", editing.Textures[5], true);
         changed |= ImGui::SliderFloat("Parallax Depth", &editing.ParallaxDepth, 0.0f, 0.2f, "%.3f");
@@ -403,19 +403,19 @@ void ImGuiManager::DrawMaterialEditorWindow()
             }
         }
     }
-    if (ImGui::CollapsingHeader("Ambient Occlusion"))
+    if (EditorPreferences::SectionHeader("Ambient Occlusion"))
     {
         changed |= DrawTextureSlot("AO", editing.Textures[3]);
         changed |= ImGui::SliderFloat("AO Strength", &editing.AOStrength, 0, 1);
     }
-    if (ImGui::CollapsingHeader("Emission"))
+    if (EditorPreferences::SectionHeader("Emission"))
     {
         changed |= ImGui::ColorEdit3("Emission Color", editing.EmissiveColor.data(),
                                      ImGuiColorEditFlags_HDR | ImGuiColorEditFlags_Float);
         changed |= ImGui::SliderFloat("Intensity", &editing.EmissiveIntensity, 0, 30);
         changed |= DrawTextureSlot("Emission", editing.Textures[4]);
     }
-    if (ImGui::CollapsingHeader("Shading Model", ImGuiTreeNodeFlags_DefaultOpen))
+    if (EditorPreferences::SectionHeader("Shading Model", ImGuiTreeNodeFlags_DefaultOpen))
     {
         int model = static_cast<int>(editing.ShadingModel);
         if (ImGui::Combo("Model", &model, "Standard\0Clear Coat\0Sheen (Cloth)\0Skin\0Hair\0Anisotropic\0"))
@@ -429,7 +429,7 @@ void ImGuiManager::DrawMaterialEditorWindow()
         ImGui::TextDisabled(
             "ClearCoat=塗装の層 / Sheen=布の光沢 / Skin=肌の散乱 / Hair=髪のハイライト / Anisotropic=ヘアライン金属");
     }
-    if (ImGui::CollapsingHeader("Advanced"))
+    if (EditorPreferences::SectionHeader("Advanced"))
     {
         int cull = static_cast<int>(editing.Cull);
         if (ImGui::Combo("Cull Mode", &cull, "Back\0None\0Front\0"))
@@ -572,7 +572,7 @@ void ImGuiManager::AssignMaterialAsset(EntityID entity, size_t slot, AssetHandle
 
 void ImGuiManager::DrawMaterialAssetSlots(EntityID entity)
 {
-    if (!MaterialManager::IsRenderable(entity) || !EditorWidgets::InspectorSection("Materials", ImGuiTreeNodeFlags_DefaultOpen))
+    if (!MaterialManager::IsRenderable(entity) || !EditorWidgets::InspectorSection("マテリアルスロット", ImGuiTreeNodeFlags_DefaultOpen))
     {
         return;
     }
@@ -585,7 +585,7 @@ void ImGuiManager::DrawMaterialAssetSlots(EntityID entity)
         // #10 UE と同じく、サムネイル + 名前のスロット。
         //  ・ドロップで差し替え / クリックでプロパティ / ダブルクリックでマテリアルグラフを開く
         const float thumb = ImGui::GetFrameHeight() * 2.4f;
-        ImGui::TextDisabled("Element %zu", slot);
+        ImGui::TextDisabled("スロット %zu", slot);
         const ImVec2 slotStart = ImGui::GetCursorScreenPos();
         const float slotWidth = (std::max)(thumb + 40.0f, ImGui::GetContentRegionAvail().x - 34.0f);
         const bool clicked = ImGui::Selectable("##MaterialSlot", false, ImGuiSelectableFlags_AllowDoubleClick,
@@ -760,7 +760,7 @@ void ImGuiManager::DrawMaterialDropTarget()
                     {
                         dropEntity = target;
                         dropMaterial = asset->Handle;
-                        ImGui::OpenPopup("Material Slotを選択");
+                        ImGui::OpenPopup("マテリアルスロットを選択");
                     }
                 }
             }
@@ -775,12 +775,12 @@ void ImGuiManager::DrawMaterialDropTarget()
         }
         ImGui::EndDragDropTarget();
     }
-    if (ImGui::BeginPopup("Material Slotを選択"))
+    if (ImGui::BeginPopup("マテリアルスロットを選択"))
     {
         const size_t slotCount = MaterialManager::SlotCount(dropEntity);
         for (size_t slot = 0; slot < slotCount; ++slot)
         {
-            if (ImGui::Selectable(("Element " + to_string(slot)).c_str()))
+            if (ImGui::Selectable(("スロット " + to_string(slot)).c_str()))
             {
                 AssignMaterialAsset(dropEntity, slot, dropMaterial);
             }

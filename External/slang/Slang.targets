@@ -4,27 +4,108 @@
     <PropertyPageSchema Include="$(MSBuildThisFileDirectory)Slang.xml" />
   </ItemGroup>
 
-  <!-- デフォルト値とコマンドラインテンプレートの設定 -->
+  <!--
+    Slang コンパイル基盤:
+    - 単一 EntryPoint のシェーダーは従来通り <SlangShader Include="..."> に直接メタデータを指定する。
+    - 複数 EntryPoint を持つシェーダーは、<SlangShader Include="..."> をプロジェクト項目として1回だけ登録し、
+      各 EntryPoint を <SlangEntryPoint Include="一意な識別子"> として個別に定義する。
+      <SlangEntryPoint> で <Source> が参照された <SlangShader> は自動的に複数 EntryPoint モードとして扱われる。
+      各 EntryPoint ごとに <Outputs>, <Profile>, <Stage>, <AdditionalOptions>, <AdditionalDependencies>, <ExcludedFromBuild> を指定可能。
+  -->
   <ItemDefinitionGroup>
     <SlangShader>
       <Stage>compute</Stage>
       <EntryPoint>main</EntryPoint>
       <Profile>sm_6_0</Profile>
       <ExcludedFromBuild>false</ExcludedFromBuild>
+      <AdditionalOptions></AdditionalOptions>
+      <AdditionalDependencies></AdditionalDependencies>
       <Outputs>$(ProjectDir)shader\slang\build\%(Filename).cso</Outputs>
       <ExecutionDescription>Compiling Slang shader [%(Stage)]: %(Filename).slang</ExecutionDescription>
       <!-- [AllOptions] によって、Slang.xmlで定義された Switch の値が全て展開されます -->
       <CommandLineTemplate>"$(ProjectDir)External\RTXNS\slang\bin\slangc.exe" "%(FullPath)" -target dxil [AllOptions] [AdditionalOptions]</CommandLineTemplate>
     </SlangShader>
+
+    <SlangEntryPoint>
+      <Source></Source>
+      <Stage>compute</Stage>
+      <EntryPoint>main</EntryPoint>
+      <Profile>sm_6_0</Profile>
+      <ExcludedFromBuild>false</ExcludedFromBuild>
+      <AdditionalOptions></AdditionalOptions>
+      <AdditionalDependencies></AdditionalDependencies>
+      <Outputs></Outputs>
+    </SlangEntryPoint>
   </ItemDefinitionGroup>
 
-  <!-- ビルド実行ターゲット。カスタムツール用のタスクは少し工夫が必要 -->
-  <Target Name="SlangCompile" BeforeTargets="ClCompile">
+  <Target Name="PrepareSlangCompile">
+    <Error Condition="'%(SlangEntryPoint.ExcludedFromBuild)' != 'true' and '%(SlangEntryPoint.Identity)' != '' and '%(SlangEntryPoint.Source)' == ''"
+           Text="SlangEntryPoint '%(SlangEntryPoint.Identity)' requires a &lt;Source&gt; metadata pointing to a .slang file." />
+
     <ItemGroup>
-      <SlangShaderToCompile Include="@(SlangShader)" Condition="'%(SlangShader.ExcludedFromBuild)' != 'true'" />
+      <!-- SlangEntryPoint から参照されている Slang ファイルは、単一 EntryPoint コンパイル対象から除外する -->
+      <_SlangMultiEntrySources Include="@(SlangEntryPoint->'%(Source)')"
+                               Condition="'%(SlangEntryPoint.Source)' != ''" />
+
+      <_SlangSingleEntryShaders Include="@(SlangShader)"
+                                Exclude="@(_SlangMultiEntrySources)"
+                                Condition="'%(SlangShader.ExcludedFromBuild)' != 'true'" />
+
+      <_SlangActiveEntryPoints Include="@(SlangEntryPoint)"
+                               Condition="'%(SlangEntryPoint.ExcludedFromBuild)' != 'true'" />
+
+      <!-- 単一 EntryPoint の SlangShader をコンパイル単位へ変換（後方互換性） -->
+      <_SlangCompileUnit Include="%(_SlangSingleEntryShaders.Outputs)"
+                         Condition="'@(_SlangSingleEntryShaders)' != ''">
+        <SourceFullPath>%(_SlangSingleEntryShaders.FullPath)</SourceFullPath>
+        <SourceDisplayName>%(_SlangSingleEntryShaders.Filename)%(_SlangSingleEntryShaders.Extension)</SourceDisplayName>
+        <EntryPoint>%(_SlangSingleEntryShaders.EntryPoint)</EntryPoint>
+        <Stage>%(_SlangSingleEntryShaders.Stage)</Stage>
+        <Profile>%(_SlangSingleEntryShaders.Profile)</Profile>
+        <Outputs>%(_SlangSingleEntryShaders.Outputs)</Outputs>
+        <AdditionalOptions>%(_SlangSingleEntryShaders.AdditionalOptions)</AdditionalOptions>
+        <AdditionalDependencies>%(_SlangSingleEntryShaders.AdditionalDependencies)</AdditionalDependencies>
+        <ExecutionDescription>Compiling Slang shader [%(_SlangSingleEntryShaders.Stage):%(_SlangSingleEntryShaders.EntryPoint) (%(_SlangSingleEntryShaders.Profile))]: %(_SlangSingleEntryShaders.Filename)%(_SlangSingleEntryShaders.Extension) -&gt; $([System.IO.Path]::GetFileName('%(_SlangSingleEntryShaders.Outputs)'))</ExecutionDescription>
+      </_SlangCompileUnit>
+
+      <!-- 複数 EntryPoint の SlangEntryPoint をコンパイル単位へ変換 -->
+      <_SlangResolvedEntryPoints Include="@(_SlangActiveEntryPoints)"
+                                 Condition="'@(_SlangActiveEntryPoints)' != ''">
+        <ResolvedSourceFullPath>$([System.IO.Path]::GetFullPath($([System.IO.Path]::Combine('$(MSBuildProjectDirectory)', '%(_SlangActiveEntryPoints.Source)'))))</ResolvedSourceFullPath>
+        <ResolvedOutputs Condition="'%(_SlangActiveEntryPoints.Outputs)' != ''">%(_SlangActiveEntryPoints.Outputs)</ResolvedOutputs>
+        <ResolvedOutputs Condition="'%(_SlangActiveEntryPoints.Outputs)' == ''">$(ProjectDir)shader\slang\build\$([System.IO.Path]::GetFileNameWithoutExtension('%(_SlangActiveEntryPoints.Source)'))_%(_SlangActiveEntryPoints.EntryPoint).cso</ResolvedOutputs>
+      </_SlangResolvedEntryPoints>
+
+      <_SlangCompileUnit Include="%(_SlangResolvedEntryPoints.ResolvedOutputs)"
+                         Condition="'@(_SlangResolvedEntryPoints)' != ''">
+        <SourceFullPath>%(_SlangResolvedEntryPoints.ResolvedSourceFullPath)</SourceFullPath>
+        <SourceDisplayName>$([System.IO.Path]::GetFileName('%(_SlangResolvedEntryPoints.ResolvedSourceFullPath)'))</SourceDisplayName>
+        <EntryPoint>%(_SlangResolvedEntryPoints.EntryPoint)</EntryPoint>
+        <Stage>%(_SlangResolvedEntryPoints.Stage)</Stage>
+        <Profile>%(_SlangResolvedEntryPoints.Profile)</Profile>
+        <Outputs>%(_SlangResolvedEntryPoints.ResolvedOutputs)</Outputs>
+        <AdditionalOptions>%(_SlangResolvedEntryPoints.AdditionalOptions)</AdditionalOptions>
+        <AdditionalDependencies>%(_SlangResolvedEntryPoints.AdditionalDependencies)</AdditionalDependencies>
+        <ExecutionDescription>Compiling Slang shader [%(_SlangResolvedEntryPoints.Stage):%(_SlangResolvedEntryPoints.EntryPoint) (%(_SlangResolvedEntryPoints.Profile))]: $([System.IO.Path]::GetFileName('%(_SlangResolvedEntryPoints.ResolvedSourceFullPath)')) -&gt; $([System.IO.Path]::GetFileName('%(_SlangResolvedEntryPoints.ResolvedOutputs)'))</ExecutionDescription>
+      </_SlangCompileUnit>
     </ItemGroup>
-    <Message Condition="'@(SlangShaderToCompile)' != ''" Importance="High" Text="%(SlangShaderToCompile.ExecutionDescription)" />
-    <!-- 実行パスをコマンド文字列に置換して実行 -->
-    <Exec Condition="'@(SlangShaderToCompile)' != ''" Command="set &quot;PATH=$(ProjectDir)External\RTXNS\slang\bin;$(WindowsSDK_ExecutablePath_x64);$(WindowsSdkDir)bin\10.0.26100.0\x64;$(WindowsSdkDir)bin\10.0.22621.0\x64;$(WindowsSdkDir)bin\10.0.22000.0\x64;%PATH%&quot; &amp;&amp; &quot;$(ProjectDir)External\RTXNS\slang\bin\slangc.exe&quot; &quot;%(SlangShaderToCompile.FullPath)&quot; -target dxil -entry %(SlangShaderToCompile.EntryPoint) -stage %(SlangShaderToCompile.Stage) -profile %(SlangShaderToCompile.Profile) -o &quot;%(SlangShaderToCompile.Outputs)&quot;" />
+  </Target>
+
+  <!-- 出力ファイル単位でターゲットバッチングし、インクリメンタルビルドに対応する -->
+  <!-- Target の Condition は DependsOnTargets より先に評価されるため、ここには @(_SlangCompileUnit) の条件を書かない -->
+  <Target Name="SlangCompile"
+          BeforeTargets="ClCompile"
+          DependsOnTargets="PrepareSlangCompile"
+          Inputs="%(_SlangCompileUnit.SourceFullPath);%(_SlangCompileUnit.AdditionalDependencies);$(MSBuildThisFileFullPath)"
+          Outputs="%(_SlangCompileUnit.Outputs)">
+    <Message Condition="'@(_SlangCompileUnit)' != ''" Importance="High" Text="%(_SlangCompileUnit.ExecutionDescription)" />
+    <MakeDir Condition="'@(_SlangCompileUnit)' != ''" Directories="$([System.IO.Path]::GetDirectoryName('%(_SlangCompileUnit.Outputs)'))" />
+    <Exec Condition="'@(_SlangCompileUnit)' != ''" Command="set &quot;PATH=$(ProjectDir)External\RTXNS\slang\bin;$(DirectXShaderCompilerPackageRoot)build\native\bin\x64;$(WindowsSDK_ExecutablePath_x64);%PATH%&quot; &amp;&amp; &quot;$(ProjectDir)External\RTXNS\slang\bin\slangc.exe&quot; &quot;%(_SlangCompileUnit.SourceFullPath)&quot; -I &quot;$(ProjectDir)External\RTXNS\src\NeuralShading_Shaders&quot; -target dxil -entry %(_SlangCompileUnit.EntryPoint) -stage %(_SlangCompileUnit.Stage) -profile %(_SlangCompileUnit.Profile) %(_SlangCompileUnit.AdditionalOptions) -o &quot;%(_SlangCompileUnit.Outputs)&quot;" />
+  </Target>
+
+  <Target Name="SlangClean"
+          AfterTargets="Clean"
+          DependsOnTargets="PrepareSlangCompile">
+    <Delete Files="@(_SlangCompileUnit->'%(Outputs)')" Condition="'@(_SlangCompileUnit)' != ''" />
   </Target>
 </Project>

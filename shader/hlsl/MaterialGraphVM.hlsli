@@ -28,6 +28,7 @@
 #endif
 #define MG_VM_REGS 24          // MaterialGraphVm::kMaxRegisters と一致させる
 #define MG_VM_MAX_TEXELS 1024u // MaterialGraphVm::kMaxTexels
+#include "NeuralMaterialFeatures.hlsli"
 #define MG_VM_MAX_STEPS 512u
 
 // opcode（materialgraphcompiler.cpp の Op と同じ番号）
@@ -432,6 +433,40 @@ MaterialGraphVmOutput EvaluateMaterialGraphVmInterpreter(uint programSlot, Mater
     output.Out2 = (int4)program.Load(int3(3, MG_VM_ROW, 0));
     uint pc = (uint)max(header.y, 0.0f);
     uint end = min((uint)max(header.z, 0.0f), MG_VM_MAX_TEXELS);
+    [branch] if ((((uint)header.w & NM_PROGRAM_FLAG) != 0u) &&
+                 end <= MG_VM_MAX_TEXELS - NM_FEATURES * NM_PLANES &&
+                 all(input.UV >= 0.0f) && all(input.UV <= 1.0f))
+    {
+        float basis[NM_FEATURES];
+        NeuralMaterialFeatures(input.UV, basis);
+        float4 baseColor = 0;
+        float4 normalAndAo = 0;
+        float4 surface = 0;
+        float3 emissive = 0;
+        [loop]
+        for (uint feature = 0; feature < NM_FEATURES; ++feature)
+        {
+            const int location = (int)(end + feature);
+            const float weight = basis[feature];
+            baseColor += weight * program.Load(int3(location, MG_VM_ROW, 0));
+            normalAndAo += weight * program.Load(int3(location + NM_FEATURES, MG_VM_ROW, 0));
+            surface += weight * program.Load(int3(location + 2 * NM_FEATURES, MG_VM_ROW, 0));
+            emissive += weight * program.Load(int3(location + 3 * NM_FEATURES, MG_VM_ROW, 0)).rgb;
+        }
+        output.Active = true;
+        output.BaseColor = float4(max(baseColor.rgb, 0.0f), saturate(baseColor.a));
+        float3 normal = normalAndAo.xyz;
+        float normalLengthSquared = dot(normal, normal);
+        output.Normal = normalLengthSquared > 1e-8f ? normal * rsqrt(normalLengthSquared) : float3(0, 0, 1);
+        output.AO = saturate(normalAndAo.w);
+        output.Metallic = saturate(surface.x);
+        output.Roughness = saturate(surface.y);
+        output.Opacity = saturate(surface.z);
+        output.OpacityMask = saturate(surface.w);
+        output.Emissive = max(emissive, 0.0f);
+        output.NormalIntensity = 1.0f;
+        return output;
+    }
     float time = MGVM_TIME(header.x);
     MGVM_DECLARE_CONTEXT((((uint)header.w) & 2u) != 0u)
 

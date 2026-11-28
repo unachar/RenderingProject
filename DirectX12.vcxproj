@@ -1000,6 +1000,44 @@ if exist "$(ProjectDir)External\NRD\dll\x64\*.dll" copy /Y "$(ProjectDir)Externa
   </ItemGroup>
   <Import Project="External\slang\Slang.targets" />
   <ItemGroup>
+    <SlangShader Include="shader\slang\NeuralMaterialTrain.slang">
+      <EntryPoint>train</EntryPoint>
+      <Outputs>$(ProjectDir)shader\slang\build\NeuralMaterialTrain.cso</Outputs>
+      <AdditionalDependencies>shader\hlsl\NeuralMaterialFeatures.hlsli</AdditionalDependencies>
+    </SlangShader>
+    <ClCompile Include="source\rendering\neuralmaterial.cpp" />
+    <ClInclude Include="source\rendering\neuralmaterial.h" />
+    <SlangShader Include="shader\slang\NeuralBrdf.slang" />
+    <SlangEntryPoint Include="NeuralBrdf.train">
+      <Source>shader\slang\NeuralBrdf.slang</Source>
+      <EntryPoint>train</EntryPoint>
+      <Stage>compute</Stage>
+      <Profile>sm_6_0</Profile>
+      <Outputs>$(ProjectDir)shader\slang\build\NeuralBrdfTrain.cso</Outputs>
+      <AdditionalDependencies>shader\slang\NeuralMlp.slang;shader\slang\NeuralModelLayout.h</AdditionalDependencies>
+    </SlangEntryPoint>
+    <SlangEntryPoint Include="NeuralBrdf.renderPreview">
+      <Source>shader\slang\NeuralBrdf.slang</Source>
+      <EntryPoint>renderPreview</EntryPoint>
+      <Stage>compute</Stage>
+      <Profile>sm_6_0</Profile>
+      <Outputs>$(ProjectDir)shader\slang\build\NeuralBrdfPreview.cso</Outputs>
+      <AdditionalDependencies>shader\slang\NeuralMlp.slang;shader\slang\NeuralModelLayout.h</AdditionalDependencies>
+    </SlangEntryPoint>
+    <SlangEntryPoint Include="NeuralBrdf.renderPreviewHalf">
+      <Source>shader\slang\NeuralBrdf.slang</Source>
+      <EntryPoint>renderPreviewHalf</EntryPoint>
+      <Stage>compute</Stage>
+      <Profile>sm_6_2</Profile>
+      <Outputs>$(ProjectDir)shader\slang\build\NeuralBrdfPreviewHalf.cso</Outputs>
+      <AdditionalDependencies>shader\slang\NeuralMlp.slang;shader\slang\NeuralModelLayout.h</AdditionalDependencies>
+    </SlangEntryPoint>
+    <None Include="shader\slang\NeuralMlp.slang" />
+    <ClInclude Include="shader\slang\NeuralModelLayout.h" />
+    <ClCompile Include="source\rendering\neuralbrdf.cpp" />
+    <ClInclude Include="source\rendering\neuralbrdf.h" />
+  </ItemGroup>
+  <ItemGroup>
     <ClInclude Include="source\dxccompiler.h" />
     <ClInclude Include="source\dxcshadercache.h" />
     <ClCompile Include="source\editor\editorassets.cpp" />

@@ -1,4 +1,5 @@
 ﻿#include "pch.h"
+#include "editorpreferences.h"
 #include "niagarawindow.h"
 #include "imguimanager.h"
 #include "editorworkspace.h"
@@ -504,7 +505,7 @@ namespace
         const char* scopes[] = {"User Exposed", "System Attributes", "Emitter Attributes", "Particle Attributes"};
         for (int group = 0; group < 4; ++group)
         {
-            if (!ImGui::CollapsingHeader(scopes[group], ImGuiTreeNodeFlags_DefaultOpen))
+            if (!EditorPreferences::SectionHeader(scopes[group], ImGuiTreeNodeFlags_DefaultOpen))
             {
                 continue;
             }

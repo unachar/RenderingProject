@@ -1,6 +1,7 @@
 #include "pch.h"
 #include "rendering/scenedepth.h"
 #include "materialpreview.h"
+#include "neuralbrdf.h"
 #include "persistentpsocache.h"
 #include "animationpreviewcontext.h"
 #include "animationmodel.h"
@@ -34,6 +35,9 @@ namespace
 
     struct PreviewState : RendererState
     {
+        static constexpr UINT NeuralUavIndex = g_kMATERIAL_PREVIEW_SRV_INDEX + 1;
+        static_assert(NeuralUavIndex < g_kTRANSMITTANCE_SHADOW_SRV_START);
+
         struct DisplacedFrame
         {
             AssetHandle Texture = 0;
@@ -52,6 +56,8 @@ namespace
         float Near = 0.05f;
         float Far = 100.0f;
         bool Visible = false;
+        bool NeuralTargetSupported = false;
+        bool NeuralPreview = false;
         AssetHandle Material = 0;
         int Shape = 0;
         float Yaw = 0.45f;
@@ -278,6 +284,14 @@ namespace
         const auto defaultHeap = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_DEFAULT);
         auto target = CD3DX12_RESOURCE_DESC::Tex2D(GetSceneColorFormat(), Size, Size, 1, 1, 1, 0,
                                                    D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+        D3D12_FEATURE_DATA_FORMAT_SUPPORT formatSupport{target.Format};
+        NeuralTargetSupported = IsStudio() &&
+            SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &formatSupport, sizeof(formatSupport))) &&
+            (formatSupport.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE) != 0;
+        if (NeuralTargetSupported)
+        {
+            target.Flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        }
         D3D12_CLEAR_VALUE clear{};
         clear.Format = target.Format;
         clear.Color[0] = 0.12f;
@@ -324,6 +338,16 @@ namespace
         srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
         srv.Texture2D.MipLevels = 1;
         device->CreateShaderResourceView(Target.Get(), &srv, CpuSrv());
+        if (NeuralTargetSupported)
+        {
+            const CD3DX12_CPU_DESCRIPTOR_HANDLE uav(
+                FrameConstants::GetCbvHeap()->GetCPUDescriptorHandleForHeapStart(), NeuralUavIndex,
+                FrameConstants::GetCbvIncrementSize());
+            D3D12_UNORDERED_ACCESS_VIEW_DESC view{};
+            view.Format = srv.Format;
+            view.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+            device->CreateUnorderedAccessView(Target.Get(), nullptr, &view, uav);
+        }
         const auto uploadHeap = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_UPLOAD);
         const auto lightDescription = CD3DX12_RESOURCE_DESC::Buffer(constantBytes * g_kFRAME_COUNT);
         if (FAILED(device->CreateCommittedResource(&uploadHeap, D3D12_HEAP_FLAG_NONE, &lightDescription,
@@ -699,6 +723,10 @@ namespace
 void MaterialPreview::SetVisible(bool visible)
 {
     preview.Visible = visible;
+    if (!visible)
+    {
+        preview.NeuralPreview = false;
+    }
 }
 
 void MaterialPreview::DrawControls()
@@ -742,6 +770,10 @@ void MaterialPreview::DrawControls()
     }
     ImGui::SameLine();
     ImGui::TextDisabled("ドラッグ: 回転 / ホイール: ズーム");
+    if (preview.NeuralTargetSupported)
+    {
+        preview.NeuralPreview = NeuralBrdf::DrawControls();
+    }
 }
 
 void MaterialPreview::DrawImage(AssetHandle material)
@@ -1060,6 +1092,12 @@ void MaterialPreview::Render()
         return;
     }
     auto& runtime = MaterialManager::GetRuntime(preview.Material);
+    if (preview.NeuralPreview && NeuralBrdf::Render(preview.Target.Get(), PreviewState::NeuralUavIndex,
+                                                   runtime.Editing, preview.Yaw, preview.Pitch, preview.Distance,
+                                                   preview.LightIntensity))
+    {
+        return;
+    }
     for (int texture : runtime.TextureDescriptors)
     {
         if (texture >= 0)
@@ -1077,6 +1115,7 @@ void MaterialPreview::Render()
 
 void MaterialPreview::Shutdown()
 {
+    NeuralBrdf::Shutdown();
     preview = PreviewState{};
     std::lock_guard lock(thumbnailPipelineMutex);
     thumbnailPipelines = {};

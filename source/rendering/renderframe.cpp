@@ -1,5 +1,6 @@
 ﻿#include "pch.h"
 #include "niagararenderer.h"
+#include "neuralmaterial.h"
 #include "materialpreview.h"
 #include "animationpreviewwindow.h"
 #include "modelmanager.h"
@@ -86,6 +87,7 @@ void RenderFrame::EndDraw()
     MaterialPreview::Render();
     // マテリアルグラフの GPU 評価（ノードプレビュー / ベイク）。UI の後、ImGui の描画の前に記録する
     MaterialGraphGpu::Execute(m_CommandList.Get());
+    NeuralMaterial::Execute(m_CommandList.Get());
     SetDescriptorHeap();
     AssetThumbnailManager::ProcessGenerationBudget();
     {

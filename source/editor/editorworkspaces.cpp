@@ -14,69 +14,81 @@ void ImGuiManager::InitializeWorkspaces()
     auto& registry = workspaces.Registry();
     if (registry.Windows().empty())
     {
-        registry.RegisterWindow({"scene", "3D Viewport", "シーンビュー", &m_ShowSceneViewWindow, DrawSceneViewWindow});
-        registry.RegisterWindow(
-            {"hierarchy", "Scene Outliner", "ヒエラルキー", &m_ShowHierarchyWindow, DrawHierarchyWindow});
-        registry.RegisterWindow(
-            {"inspector", "Inspector", "インスペクター", &m_ShowInspectorWindow, DrawInspectorWindow});
-        registry.RegisterWindow(
-            {"assets", "Content Browser", "プロジェクト", &m_ShowAssetBrowser, DrawAssetBrowserWindow});
-        registry.RegisterWindow({"material", "Material Editor", "マテリアルエディター", &m_ShowMaterialEditorWindow,
-                                 DrawMaterialEditorWindow});
-        registry.RegisterWindow(
-            {"procedural_studio", "Procedural Studio", "プロシージャルスタジオ", &m_ShowProceduralStudioWindow, [] {
-                 ProceduralStudioWindow::Draw(&m_ShowProceduralStudioWindow);
-             }});
-        registry.RegisterWindow({"procedural", "Procedural Parameters", "プロシージャルエディター",
-                                 &m_ShowProceduralWindow, DrawProceduralWindow});
-        registry.RegisterWindow(
-            {"animation", "Animation Preview", "アニメーションプレビュー", &m_ShowAnimationPreviewWindow, [] {
-                 AnimationPreviewWindow::Draw(&m_ShowAnimationPreviewWindow);
-             }});
-        registry.RegisterWindow({"niagara", "Niagara", "Niagara", &m_ShowNiagaraWindow, [] {
-            NiagaraWindow::Draw(&m_ShowNiagaraWindow);
-        }});
-        registry.RegisterWindow({"sequencer", "Sequencer", "シーケンサー", &m_ShowSequencerWindow, [] {
-                                     SequencerEditorBridge::Draw(&m_ShowSequencerWindow);
-                                 }});
-        registry.RegisterWindow({"render_settings", "Rendering Settings", "レンダーコントロール",
-                                 &m_ShowAdjustmentPanel, DrawAdjustmentPanel});
-        registry.RegisterWindow(
-            {"render_debug", "Rendering Overview", "描画概要", &m_ShowRenderDebugger, DrawRenderDebuggerWindow});
-        registry.RegisterWindow(
-            {"performance", "Performance", "パフォーマンス", &m_ShowPerformanceWindow, DrawPerformanceWindow});
-        registry.RegisterWindow({"gbuffer", "GBuffer Viewer", "Gバッファ", &m_ShowGBufferWindow, DrawGBufferWindow});
-        registry.RegisterWindow({"console", "Console", "ログ", &m_ShowLogWindow, DrawLogWindow});
-        registry.RegisterWindow({"gpu_scene", "GPU Scene", "GPU Scene", &m_ShowGpuSceneWindow, {}});
-        registry.RegisterWindow(
-            {"gpu_driven", "GPU Driven Rendering", "GPU Driven Rendering", &m_ShowGpuDrivenWindow, {}});
-        registry.RegisterWindow({"visibility", "Visibility", "Visibility", &m_ShowVisibilityWindow, {}});
-        registry.RegisterWindow({"mesh_shader", "Mesh Shader", "Mesh Shader", &m_ShowMeshShaderWindow, {}});
-        registry.RegisterWindow({"mesh_nodes", "Mesh Nodes", "Mesh Nodes", &m_ShowMeshNodesWindow, {}});
-        registry.RegisterWindow(
-            {"asset_streaming", "Asset Streaming", "Asset Streaming", &m_ShowAssetStreamingWindow, {}});
-        registry.RegisterWindow({"virtual_geometry", "Nanite / LOD", "Nanite / LOD", &m_ShowVirtualGeometryWindow, {}});
-        registry.RegisterWindow({"clouds", "プロシージャルクラウド", "プロシージャルクラウド", &m_ShowCloudWindow, {}});
-        registry.RegisterWindow({"textures", "Texture Viewer", "テクスチャ一覧", &m_ShowTextureListWindow, {}});
-        registry.RegisterWindow({"rim", "リム設定", "リム設定", &m_ShowRimSettingsWindow, DrawRimSettingsWindow});
-        registry.RegisterWindow({"outline", "メッシュ単位のアウトライン", "メッシュ単位のアウトライン",
-                                 &m_ShowMeshOutlineWindow, DrawMeshOutlineWindow});
-        registry.RegisterWindow({"mesh_shading", "メッシュ単位のシェーディング", "メッシュ単位のシェーディング",
-                                 &m_ShowMeshShadingWindow, DrawMeshShadingWindow});
+        // {Id（保存キー・変更しない）, メニュー/タブの表示名, DockTitle（Draw の無いウィンドウでは実際の ImGui 名・変更しない）,
+        //  表示フラグ, 描画, メニューの見出し, コマンド検索用の英語名}
+        using namespace EditorWindowGroup;
+        registry.RegisterWindow({"scene", "ビューポート", "シーンビュー", &m_ShowSceneViewWindow, DrawSceneViewWindow,
+                                 kScene, "3D Viewport"});
+        registry.RegisterWindow({"hierarchy", "アウトライナー", "ヒエラルキー", &m_ShowHierarchyWindow,
+                                 DrawHierarchyWindow, kScene, "Scene Outliner Hierarchy"});
+        registry.RegisterWindow({"inspector", "インスペクター", "インスペクター", &m_ShowInspectorWindow,
+                                 DrawInspectorWindow, kScene, "Inspector Details"});
+        registry.RegisterWindow({"assets", "コンテンツブラウザー", "プロジェクト", &m_ShowAssetBrowser,
+                                 DrawAssetBrowserWindow, kScene, "Content Browser Assets"});
+        registry.RegisterWindow({"console", "出力ログ", "ログ", &m_ShowLogWindow, DrawLogWindow, kScene,
+                                 "Console Output Log"});
+        registry.RegisterWindow({"history", "操作履歴", "Undo History", &m_ShowHistoryWindow,
+                                 EditorShell::DrawHistoryWindow, kScene, "Undo History"});
+        registry.RegisterWindow({"changes", "変更一覧", "変更一覧", &EditorQol::s_ShowChangesWindow,
+                                 EditorQol::DrawChangesWindow, kScene, "Changes"});
+
+        registry.RegisterWindow({"material", "マテリアルエディター", "マテリアルエディター", &m_ShowMaterialEditorWindow,
+                                 DrawMaterialEditorWindow, kAuthoring, "Material Editor"});
+        registry.RegisterWindow({"procedural_studio", "プロシージャルスタジオ", "プロシージャルスタジオ",
+                                 &m_ShowProceduralStudioWindow,
+                                 [] { ProceduralStudioWindow::Draw(&m_ShowProceduralStudioWindow); }, kAuthoring,
+                                 "Procedural Studio"});
+        registry.RegisterWindow({"procedural", "プロシージャルパラメーター", "プロシージャルエディター",
+                                 &m_ShowProceduralWindow, DrawProceduralWindow, kAuthoring, "Procedural Parameters"});
+        registry.RegisterWindow({"animation", "アニメーションプレビュー", "アニメーションプレビュー",
+                                 &m_ShowAnimationPreviewWindow,
+                                 [] { AnimationPreviewWindow::Draw(&m_ShowAnimationPreviewWindow); }, kAuthoring,
+                                 "Animation Preview"});
+        registry.RegisterWindow({"niagara", "Niagara（パーティクル）", "Niagara", &m_ShowNiagaraWindow,
+                                 [] { NiagaraWindow::Draw(&m_ShowNiagaraWindow); }, kAuthoring, "Niagara Particles"});
+        registry.RegisterWindow({"sequencer", "シーケンサー", "シーケンサー", &m_ShowSequencerWindow,
+                                 [] { SequencerEditorBridge::Draw(&m_ShowSequencerWindow); }, kAuthoring, "Sequencer"});
+        registry.RegisterWindow({"textures", "テクスチャ一覧", "テクスチャ一覧", &m_ShowTextureListWindow, {}, kAuthoring,
+                                 "Texture Viewer"});
+
+        registry.RegisterWindow({"render_settings", "レンダー設定", "レンダーコントロール", &m_ShowAdjustmentPanel,
+                                 DrawAdjustmentPanel, kRendering, "Rendering Settings"});
         registry.RegisterWindow({"atmosphere", "大気シミュレーション", "大気シミュレーション", &m_ShowAtmosphereWindow,
-                                 DrawAtmosphereWindow});
-        registry.RegisterWindow(
-            {"raytracing", "レイトレーシング", "レイトレーシング", &m_ShowRaytracingWindow, DrawRaytracingWindow});
-        registry.RegisterWindow(
-            {"project_settings", "環境設定", "環境設定", &m_ShowProjectSettingsWindow, DrawProjectSettingsWindow});
-        registry.RegisterWindow(
-            {"physics_settings", "物理設定", "物理設定", &m_ShowPhysicsSettingsWindow, DrawPhysicsSettingsWindow});
-        registry.RegisterWindow(
-            {"history", "Undo History", "Undo History", &m_ShowHistoryWindow, EditorShell::DrawHistoryWindow});
-        registry.RegisterWindow({"changes", "Changes", "変更一覧", &EditorQol::s_ShowChangesWindow,
-                                 EditorQol::DrawChangesWindow});
-        registry.RegisterWindow({"preferences", "Editor Preferences", "エディター設定", &m_ShowPreferencesWindow,
-                                 EditorShell::DrawPreferencesWindow});
+                                 DrawAtmosphereWindow, kRendering, "Atmosphere"});
+        registry.RegisterWindow({"clouds", "プロシージャルクラウド", "プロシージャルクラウド", &m_ShowCloudWindow, {},
+                                 kRendering, "Clouds"});
+        registry.RegisterWindow({"raytracing", "レイトレーシング", "レイトレーシング", &m_ShowRaytracingWindow,
+                                 DrawRaytracingWindow, kRendering, "Ray Tracing"});
+        registry.RegisterWindow({"rim", "リム設定", "リム設定", &m_ShowRimSettingsWindow, DrawRimSettingsWindow,
+                                 kRendering, "Rim Light"});
+        registry.RegisterWindow({"outline", "メッシュ単位のアウトライン", "メッシュ単位のアウトライン",
+                                 &m_ShowMeshOutlineWindow, DrawMeshOutlineWindow, kRendering, "Mesh Outline"});
+        registry.RegisterWindow({"mesh_shading", "メッシュ単位のシェーディング", "メッシュ単位のシェーディング",
+                                 &m_ShowMeshShadingWindow, DrawMeshShadingWindow, kRendering, "Mesh Shading"});
+
+        registry.RegisterWindow({"project_settings", "環境設定", "環境設定", &m_ShowProjectSettingsWindow,
+                                 DrawProjectSettingsWindow, kSettings, "Project Settings"});
+        registry.RegisterWindow({"physics_settings", "物理設定", "物理設定", &m_ShowPhysicsSettingsWindow,
+                                 DrawPhysicsSettingsWindow, kSettings, "Physics Settings"});
+        registry.RegisterWindow({"preferences", "エディター設定", "エディター設定", &m_ShowPreferencesWindow,
+                                 EditorShell::DrawPreferencesWindow, kSettings, "Editor Preferences"});
+
+        registry.RegisterWindow({"render_debug", "描画の概要", "描画概要", &m_ShowRenderDebugger,
+                                 DrawRenderDebuggerWindow, kDebug, "Rendering Overview"});
+        registry.RegisterWindow({"performance", "パフォーマンス", "パフォーマンス", &m_ShowPerformanceWindow,
+                                 DrawPerformanceWindow, kDebug, "Performance Profiler"});
+        registry.RegisterWindow({"gbuffer", "G バッファー表示", "Gバッファ", &m_ShowGBufferWindow, DrawGBufferWindow,
+                                 kDebug, "GBuffer Viewer"});
+        registry.RegisterWindow({"gpu_scene", "GPU Scene", "GPU Scene", &m_ShowGpuSceneWindow, {}, kDebug});
+        registry.RegisterWindow({"gpu_driven", "GPU Driven Rendering", "GPU Driven Rendering", &m_ShowGpuDrivenWindow,
+                                 {}, kDebug});
+        registry.RegisterWindow({"visibility", "Visibility", "Visibility", &m_ShowVisibilityWindow, {}, kDebug});
+        registry.RegisterWindow({"mesh_shader", "Mesh Shader", "Mesh Shader", &m_ShowMeshShaderWindow, {}, kDebug});
+        registry.RegisterWindow({"mesh_nodes", "Mesh Nodes", "Mesh Nodes", &m_ShowMeshNodesWindow, {}, kDebug});
+        registry.RegisterWindow({"asset_streaming", "Asset Streaming", "Asset Streaming", &m_ShowAssetStreamingWindow,
+                                 {}, kDebug});
+        registry.RegisterWindow({"virtual_geometry", "Nanite / LOD", "Nanite / LOD", &m_ShowVirtualGeometryWindow, {},
+                                 kDebug});
     }
     // 最適化：環境変数の確認は初回だけ（以前は毎フレーム GetEnvironmentVariableA を呼んでいた）
     static const bool validation = [] {

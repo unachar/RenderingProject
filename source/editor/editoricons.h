@@ -187,6 +187,18 @@ namespace EditorIcons
     }
 
     // ラベル付きボタン用："<アイコン> テキスト"
+    // その他の操作（U+E712 横の三点）
+    inline const char* More()
+    {
+        return g_IconFont ? "\xEE\x9C\x92" : "…";
+    }
+
+    // 削除（U+E74D ごみ箱）
+    inline const char* Delete()
+    {
+        return g_IconFont ? "\xEE\x9D\x8D" : "✕";
+    }
+
     inline std::string Label(const char* icon, const char* text)
     {
         return std::string(icon) + " " + text;

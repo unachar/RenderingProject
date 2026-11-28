@@ -582,7 +582,7 @@ void ImGuiManager::DrawEditorMainMenu()
             SelectEntity(g_kINVALID_ENTITY);
         }
         ImGui::Separator();
-        if (ImGui::MenuItem("Undo History"))
+        if (ImGui::MenuItem("操作履歴"))
         {
             EditorWorkspaceManager::Get().Registry().ShowEditorType("history");
         }
@@ -611,7 +611,7 @@ void ImGuiManager::DrawEditorMainMenu()
     {
         EditorWorkspaceManager::Get().Registry().DrawWindowMenu();
         ImGui::Separator();
-        if (ImGui::BeginMenu("Workspace"))
+        if (ImGui::BeginMenu("ワークスペースを切り替え"))
         {
             auto& workspaces = EditorWorkspaceManager::Get();
             for (size_t i = 0; i < workspaces.WorkspaceCount(); ++i)
@@ -623,8 +623,10 @@ void ImGuiManager::DrawEditorMainMenu()
             }
             ImGui::EndMenu();
         }
-        if (ImGui::MenuItem("Workspaceの初期レイアウトに戻す"))
+        if (ImGui::MenuItem("このワークスペースのレイアウトを初期状態に戻す"))
+        {
             EditorWorkspaceManager::Get().RequestReset();
+        }
         ImGui::EndMenu();
     }
     if (ImGui::BeginMenu("ヘルプ"))
@@ -780,27 +782,18 @@ void ImGuiManager::DrawAdjustmentPanel()
         if (EditorWindowRegistry::BeginEditorWindow("レンダーコントロール", &m_ShowAdjustmentPanel))
         {
             const float fps = World::GetFrameRate();
-            ImVec4 healthyColor;
-            if (fps >= 55.0f)
+            ImVec4 fpsColor = EditorPreferences::Success();
+            if (fps < 30.0f)
             {
-                healthyColor = ImVec4(0.34f, 0.86f, 0.62f, 1.0f);
+                fpsColor = EditorPreferences::Error();
             }
-            else
+            else if (fps < 55.0f)
             {
-                ImVec4 statusColor;
-                if (fps >= 30.0f)
-                {
-                    statusColor = ImVec4(0.96f, 0.72f, 0.28f, 1.0f);
-                }
-                else
-                {
-                    statusColor = ImVec4(0.96f, 0.38f, 0.38f, 1.0f);
-                }
-                healthyColor = (statusColor);
+                fpsColor = EditorPreferences::Warning();
             }
-            ImGui::TextColored(ImVec4(0.28f, 0.78f, 0.92f, 1.0f), "DIRECTX 12  /  DEFERRED");
+            ImGui::TextColored(fpsColor, "%.1f FPS", fps);
             ImGui::SameLine();
-            ImGui::TextColored(healthyColor, "%.1f FPS", fps);
+            ImGui::TextDisabled("DirectX 12 · Deferred");
             ImGui::TextDisabled("%u x %u  |  internal %u x %u  |  %.2f ms", GraphicsDevice::GetWidth(),
                                 GraphicsDevice::GetHeight(), GraphicsDevice::GetSceneWidth(),
                                 GraphicsDevice::GetSceneHeight(), World::GetFrameTimeMs());
@@ -812,16 +805,16 @@ void ImGuiManager::DrawAdjustmentPanel()
             {
                 m_cameraPostProcess = 0;
             }
-            ImGui::SetNextItemWidth(-1.0f);
-            if (ImGui::Combo("##CameraPostProcess", &m_cameraPostProcess, m_cameraPostProcessModeItems,
+            if (ImGui::Combo(EditorProps::RowLabel("ポストエフェクト").c_str(), &m_cameraPostProcess,
+                             m_cameraPostProcessModeItems,
                              IM_ARRAYSIZE(m_cameraPostProcessModeItems)))
             {
                 Camera::SetCameraPostProcess(static_cast<PostProcessType>(m_cameraPostProcess));
             }
 
             m_antiAliasingMode = static_cast<int>(RendererState::m_AntiAliasingMode);
-            ImGui::SetNextItemWidth(-1.0f);
-            if (ImGui::Combo("アンチエイリアシング", &m_antiAliasingMode, m_antiAliasingModeItems,
+            if (ImGui::Combo(EditorProps::RowLabel("アンチエイリアシング").c_str(), &m_antiAliasingMode,
+                             m_antiAliasingModeItems,
                              IM_ARRAYSIZE(m_antiAliasingModeItems)))
             {
                 RendererState::m_AntiAliasingMode = static_cast<AntiAliasingMode>(m_antiAliasingMode);
@@ -838,13 +831,11 @@ void ImGuiManager::DrawAdjustmentPanel()
             }
             ImGui::SameLine();
             ImGui::Checkbox("ACES", &m_ToneMapEnabled);
-            ImGui::SetNextItemWidth(-1.0f);
-            ImGui::SliderFloat("露光", &m_Exposure, 0.01f, 10.0f, "%.2f", ImGuiSliderFlags_Logarithmic);
+            ImGui::SliderFloat(EditorProps::RowLabel("露光").c_str(), &m_Exposure, 0.01f, 10.0f, "%.2f", ImGuiSliderFlags_Logarithmic);
 
             float postProcessIntensity = Camera::GetCameraPostProcessIntensity();
             const PostProcessType activePostProcess = Camera::GetCameraPostProcess();
             ImGui::BeginDisabled(activePostProcess == PostProcessType::NONE);
-            ImGui::SetNextItemWidth(-1.0f);
             float maxPostProcessIntensity;
             if (activePostProcess == PostProcessType::BLOOM)
             {
@@ -854,7 +845,7 @@ void ImGuiManager::DrawAdjustmentPanel()
             {
                 maxPostProcessIntensity = 1.0f;
             }
-            if (ImGui::SliderFloat("エフェクト強度", &postProcessIntensity, 0.0f, maxPostProcessIntensity, "%.2f"))
+            if (ImGui::SliderFloat(EditorProps::RowLabel("エフェクト強度").c_str(), &postProcessIntensity, 0.0f, maxPostProcessIntensity, "%.2f"))
             {
                 Camera::SetCameraPostProcessIntensity(postProcessIntensity);
             }
@@ -863,18 +854,15 @@ void ImGuiManager::DrawAdjustmentPanel()
                 float bloomThreshold = Camera::GetCameraBloomThreshold();
                 float bloomSoftKnee = Camera::GetCameraBloomSoftKnee();
                 float bloomRadius = Camera::GetCameraBloomRadius();
-                ImGui::SetNextItemWidth(-1.0f);
-                if (ImGui::SliderFloat("Bloom しきい値", &bloomThreshold, 0.0f, 16.0f, "%.2f"))
+                if (ImGui::SliderFloat(EditorProps::RowLabel("Bloom しきい値").c_str(), &bloomThreshold, 0.0f, 16.0f, "%.2f"))
                 {
                     Camera::SetCameraBloomThreshold(bloomThreshold);
                 }
-                ImGui::SetNextItemWidth(-1.0f);
-                if (ImGui::SliderFloat("Bloom Soft Knee", &bloomSoftKnee, 0.0f, 1.0f, "%.2f"))
+                if (ImGui::SliderFloat(EditorProps::RowLabel("Bloom Soft Knee").c_str(), &bloomSoftKnee, 0.0f, 1.0f, "%.2f"))
                 {
                     Camera::SetCameraBloomSoftKnee(bloomSoftKnee);
                 }
-                ImGui::SetNextItemWidth(-1.0f);
-                if (ImGui::SliderFloat("Bloom 半径", &bloomRadius, 0.25f, 4.0f, "%.2f"))
+                if (ImGui::SliderFloat(EditorProps::RowLabel("Bloom 半径").c_str(), &bloomRadius, 0.25f, 4.0f, "%.2f"))
                 {
                     Camera::SetCameraBloomRadius(bloomRadius);
                 }
@@ -897,8 +885,7 @@ void ImGuiManager::DrawAdjustmentPanel()
             }
             int targetFrameRate = World::GetTargetFrameRate();
             ImGui::BeginDisabled(!fixedFrameRateEnabled);
-            ImGui::SetNextItemWidth(-1.0f);
-            if (ImGui::SliderInt("目標 FPS", &targetFrameRate, 15, 360))
+            if (ImGui::SliderInt(EditorProps::RowLabel("目標 FPS").c_str(), &targetFrameRate, 15, 360))
             {
                 World::SetTargetFrameRate(targetFrameRate);
             }

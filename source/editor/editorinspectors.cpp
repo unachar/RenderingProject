@@ -11,6 +11,8 @@
 #include "animationpreviewwindow.h"
 #include "imguimanager.h"
 #include "editorqol.h"
+#include "editorshell.h"
+#include "editoricons.h"
 #include "world.h"
 #include "editorwidgets.h"
 #include "camera.h"
@@ -431,6 +433,192 @@ bool ImGuiManager::DrawLiveMonitorFrames(EntityID entity, size_t monitorIndex, L
     return changed;
 }
 
+// 何も選んでいないとき：次に何をすればよいかを示す
+void ImGuiManager::DrawInspectorEmptyState()
+{
+    ImGui::Spacing();
+    ImGui::TextUnformatted("オブジェクトが選択されていません");
+    ImGui::Spacing();
+    ImGui::PushStyleColor(ImGuiCol_Text, EditorPreferences::TextDim());
+    ImGui::PushTextWrapPos(0.0f);
+    ImGui::TextUnformatted("アウトライナーかビューポートでクリックすると、ここで設定を編集できます。");
+    ImGui::Spacing();
+    ImGui::TextUnformatted("新しく置く: ツールバーの「追加」/ ビューポート上で Shift+A");
+    ImGui::PopTextWrapPos();
+    ImGui::PopStyleColor();
+}
+
+void ImGuiManager::SelectAllEditableEntities()
+{
+    FinalizeUndoCaptureIfIdle(true);
+    m_SelectedEntities.clear();
+    for (EntityID entity : World::GetView<TransformComponent>())
+    {
+        if (IsEditableEntity(entity))
+        {
+            m_SelectedEntities.push_back(entity);
+            m_SelectedEntity = entity;
+        }
+    }
+}
+
+// 見出し右端の ⋯ から開く操作メニュー。選択を変えた / 消したら true（以降のプロパティを描かない）
+bool ImGuiManager::DrawInspectorActionsMenu()
+{
+    if (!ImGui::BeginPopup("InspectorActions"))
+    {
+        return false;
+    }
+    bool selectionChanged = false;
+    const EntityID entity = m_SelectedEntity;
+    const bool single = m_SelectedEntities.size() <= 1;
+    if (ImGui::MenuItem("名前を変更", "F2", false, single && ComponentManager::HasComponent<NameComponent>(entity)))
+    {
+        BeginRename(entity);
+    }
+    if (ImGui::MenuItem("複製", EditorShell::Shortcut("編集", "複製", "Ctrl+D")))
+    {
+        DuplicateSelectedEntity();
+        selectionChanged = true;
+    }
+    if (ImGui::MenuItem("プレハブとして保存", nullptr, false, CanCreatePrefabFromSelection()))
+    {
+        selectionChanged = CreatePrefabFromSelection();
+    }
+    ImGui::SetItemTooltip("コンテンツブラウザーで開いているフォルダーに .prefab を作ります");
+    ImGui::Separator();
+    if (ImGui::BeginMenu("選択"))
+    {
+        if (ImGui::MenuItem("すべて選択"))
+        {
+            SelectAllEditableEntities();
+            selectionChanged = true;
+        }
+        if (ImGui::MenuItem("選択を解除"))
+        {
+            SelectEntity(g_kINVALID_ENTITY);
+            selectionChanged = true;
+        }
+        ImGui::SeparatorText("個別に選ぶ");
+        const float scale = EditorPreferences::Get().UiScale;
+        ImGui::BeginChild("SelectionList", ImVec2(260.0f * scale, 240.0f * scale));
+        for (EntityID candidate : World::GetView<TransformComponent>())
+        {
+            if (!IsEditableEntity(candidate))
+            {
+                continue;
+            }
+            ImGui::PushID(static_cast<int>(candidate));
+            bool selected = IsEntitySelected(candidate);
+            if (ImGui::Checkbox(GetEntityDisplayName(candidate), &selected))
+            {
+                SelectEntity(candidate, true);
+                selectionChanged = true;
+            }
+            ImGui::PopID();
+        }
+        ImGui::EndChild();
+        ImGui::EndMenu();
+    }
+    ImGui::Separator();
+    // 取り消しは Ctrl+Z。削除は色と位置（最後）で他の操作と区別する
+    ImGui::PushStyleColor(ImGuiCol_Text, EditorPreferences::Error());
+    const bool deleteClicked = ImGui::MenuItem("削除（子オブジェクトも含む）", "Delete");
+    ImGui::PopStyleColor();
+    if (deleteClicked)
+    {
+        DeleteSelectedEntity();
+        selectionChanged = true;
+    }
+    ImGui::EndPopup();
+    return selectionChanged;
+}
+
+// 見出し：[種類アイコン] 名前 ……… [⋯]
+//          種類 · #ID · フォルダー
+// 戻り値：⋯ の操作で選択が変わった（呼び出し側は描画をやめる）
+bool ImGuiManager::DrawInspectorHeader()
+{
+    const EntityID entity = m_SelectedEntity;
+    const size_t selectedCount = m_SelectedEntities.size();
+    const float actionsWidth = ImGui::GetFrameHeight() * 1.4f;
+    const char* typeName = "";
+    bool selectionChanged = false;
+    if (ImGui::BeginTable("InspectorHeader", 2, ImGuiTableFlags_None))
+    {
+        ImGui::TableSetupColumn("Name", ImGuiTableColumnFlags_WidthStretch);
+        ImGui::TableSetupColumn("Actions", ImGuiTableColumnFlags_WidthFixed, actionsWidth);
+        ImGui::TableNextRow();
+        ImGui::TableNextColumn();
+        ImGui::AlignTextToFramePadding();
+        typeName = DrawEntityTypeIcon(entity);
+        ImGui::SameLine();
+        if (m_RenamingEntity == entity)
+        {
+            DrawRenameInput(entity);
+        }
+        else
+        {
+            const bool prefab = GetPrefabRoot(entity) != g_kINVALID_ENTITY;
+            ImGui::PushStyleColor(ImGuiCol_Text,
+                                  prefab ? EditorPreferences::PrefabColor() : EditorPreferences::TextColor());
+            ImGui::TextUnformatted(GetEntityDisplayName(entity));
+            ImGui::PopStyleColor();
+            if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left) && selectedCount <= 1 &&
+                ComponentManager::HasComponent<NameComponent>(entity))
+            {
+                BeginRename(entity);
+            }
+            ImGui::SetItemTooltip("ダブルクリック / F2 で名前を変更");
+        }
+        ImGui::TableNextColumn();
+        const std::string actionsLabel = std::string(EditorIcons::More()) + "##InspectorActions";
+        if (ImGui::Button(actionsLabel.c_str(), ImVec2(-FLT_MIN, 0.0f)))
+        {
+            ImGui::OpenPopup("InspectorActions");
+        }
+        ImGui::SetItemTooltip("名前の変更・複製・プレハブとして保存・削除");
+        selectionChanged = DrawInspectorActionsMenu();
+        ImGui::EndTable();
+    }
+    if (selectionChanged)
+    {
+        return true;
+    }
+
+    // 2 行目：種類・ID・フォルダー（補助情報なので控えめに）
+    std::string meta = std::string(typeName) + "  ·  #" + std::to_string(entity);
+    if (ComponentManager::HasComponent<NameComponent>(entity))
+    {
+        const auto& folder = ComponentManager::GetComponentUnchecked<NameComponent>(entity).EditorFolder;
+        if (!folder.empty())
+        {
+            meta += "  ·  フォルダー: " + folder;
+        }
+    }
+    ImGui::TextDisabled("%s", meta.c_str());
+
+    // 複数選択：件数と、まとめて編集するときの約束（長い説明はツールチップへ）
+    if (selectedCount > 1)
+    {
+        ImGui::TextColored(EditorPreferences::Accent(), "%zu 個を選択中", selectedCount);
+        ImGui::SameLine();
+        ImGui::TextDisabled("(?)");
+        ImGui::SetItemTooltip("位置・回転・スケールは、最後に選んだオブジェクトを基準にまとめて変更します。\n"
+                              "数値・チェック・色は、同じコンポーネントを持つすべてに同じ値を入れます。\n"
+                              "ボタン・ファイル指定などの操作は、最後に選んだオブジェクトだけに働きます。");
+        if (ImGui::TreeNode("選択中のオブジェクト"))
+        {
+            for (EntityID selected : m_SelectedEntities)
+            {
+                ImGui::BulletText("%s (#%u)", GetEntityDisplayName(selected), selected);
+            }
+            ImGui::TreePop();
+        }
+    }
+    return false;
+}
+
 void ImGuiManager::DrawInspectorWindow()
 {
     m_LiveMonitorDropTargets.clear();
@@ -443,98 +631,20 @@ void ImGuiManager::DrawInspectorWindow()
         return;
     }
 
-    if (ImGui::Button("選択対象を変更"))
-    {
-        ImGui::OpenPopup("InspectorSelection");
-    }
-    if (ImGui::BeginPopup("InspectorSelection"))
-    {
-        if (ImGui::Button("すべて選択"))
-        {
-            FinalizeUndoCaptureIfIdle(true);
-            m_SelectedEntities.clear();
-            for (EntityID entity : World::GetView<TransformComponent>())
-            {
-                if (IsEditableEntity(entity))
-                {
-                    m_SelectedEntities.push_back(entity);
-                    m_SelectedEntity = entity;
-                }
-            }
-        }
-        ImGui::SameLine();
-        if (ImGui::Button("選択解除"))
-        {
-            SelectEntity(g_kINVALID_ENTITY);
-        }
-        ImGui::BeginChild("SelectionList", ImVec2(280.0f, 260.0f));
-        for (EntityID entity : World::GetView<TransformComponent>())
-        {
-            if (!IsEditableEntity(entity))
-            {
-                continue;
-            }
-            ImGui::PushID(static_cast<int>(entity));
-            bool selected = IsEntitySelected(entity);
-            if (EditorProps::Checkbox(GetEntityDisplayName(entity), &selected))
-            {
-                SelectEntity(entity, true);
-            }
-            ImGui::PopID();
-        }
-        ImGui::EndChild();
-        ImGui::EndPopup();
-    }
     if (m_SelectedEntity == g_kINVALID_ENTITY || !Registry::IsAlive(m_SelectedEntity))
     {
         EditorWidgets::g_InspectorFiltering = false;
-        ImGui::SeparatorText("オブジェクト未選択");
-        ImGui::TextWrapped(
-            "ヒエラルキーまたはシーンビューでオブジェクトを選択すると、ここでプロパティを編集できます。");
+        DrawInspectorEmptyState();
         ImGui::End();
         return;
     }
 
-    if (m_SelectedEntities.size() > 1)
+    // ---- 見出し：種類アイコン + 名前（ダブルクリック / F2 で変更）+ 操作メニュー（⋯）
+    //  名前変更・複製・プレハブ化・削除は ⋯ にまとめ、プロパティ編集の流れの中に削除ボタンを置かない
+    if (DrawInspectorHeader())
     {
-        ImGui::Text("%zu 個のオブジェクトを選択中", m_SelectedEntities.size());
-        ImGui::TextWrapped("位置・回転・スケールは、最後に選んだオブジェクトを基準にまとめて変更します。"
-                           "数値・チェック・色の項目は、同じコンポーネントを持つ選択中のすべてに同じ値を入れます"
-                           "（ボタン・ファイル指定などの操作は、最後に選んだオブジェクトだけに働きます）。");
-        if (ImGui::TreeNode("選択オブジェクト"))
-        {
-            for (EntityID entity : m_SelectedEntities)
-            {
-                ImGui::BulletText("%s (#%u)", GetEntityDisplayName(entity), entity);
-            }
-            ImGui::TreePop();
-        }
-    }
-    if (m_RenamingEntity == m_SelectedEntity)
-    {
-        DrawRenameInput(m_SelectedEntity);
-    }
-    else
-    {
-        if (GetPrefabRoot(m_SelectedEntity) != g_kINVALID_ENTITY)
-        {
-            ImGui::PushStyleColor(ImGuiCol_Text, EditorPreferences::PrefabColor());
-        }
-        ImGui::TextWrapped("%s", GetEntityDisplayName(m_SelectedEntity));
-        if (GetPrefabRoot(m_SelectedEntity) != g_kINVALID_ENTITY)
-        {
-            ImGui::PopStyleColor();
-        }
-        ImGui::TextDisabled("Entity #%u", m_SelectedEntity);
-        if (ComponentManager::HasComponent<NameComponent>(m_SelectedEntity))
-        {
-            const auto& folder = ComponentManager::GetComponentUnchecked<NameComponent>(m_SelectedEntity).EditorFolder;
-            if (!folder.empty())
-            {
-                ImGui::SameLine();
-                ImGui::TextDisabled("  フォルダー: %s", folder.c_str());
-            }
-        }
+        ImGui::End();
+        return;
     }
     // 独自 QOL：保存時からの変更点（コンポーネント単位で戻せる）
     EditorQol::DrawDetailsChangeSummary(m_SelectedEntity);
@@ -542,7 +652,7 @@ void ImGuiManager::DrawInspectorWindow()
     if (ProjectManager::IsPlaying())
     {
         bool keep = EditorQol::IsKeptOnStop(m_SelectedEntity);
-        if (ImGui::Checkbox("停止後も変更を保持 (K)", &keep))
+        if (ImGui::Checkbox(EditorProps::RowLabel("停止後も変更を保持 (K)").c_str(), &keep))
         {
             EditorQol::ToggleKeepOnStop(m_SelectedEntity);
         }
@@ -565,7 +675,7 @@ void ImGuiManager::DrawInspectorWindow()
             else
             {
                 const bool valid = correction.Morph >= 0 && static_cast<size_t>(correction.Morph) < names.size();
-                if (ImGui::BeginCombo("補正モーフ", valid ? names[correction.Morph].c_str() : "選択"))
+                if (ImGui::BeginCombo(EditorProps::RowLabel("補正モーフ").c_str(), valid ? names[correction.Morph].c_str() : "選択"))
                 {
                     for (int index = 0; index < static_cast<int>(names.size()); ++index)
                     {
@@ -580,7 +690,7 @@ void ImGuiManager::DrawInspectorWindow()
                     ImGui::EndCombo();
                 }
                 const char* directions[] = {"左右共通", "右側", "左側", "見上げ"};
-                faceChanged |= ImGui::Combo("補正方向", &correction.Direction, directions, IM_ARRAYSIZE(directions));
+                faceChanged |= ImGui::Combo(EditorProps::RowLabel("補正方向").c_str(), &correction.Direction, directions, IM_ARRAYSIZE(directions));
                 faceChanged |= EditorProps::SliderFloat("補正開始角", &correction.StartAngle, 0.0f, 90.0f, "%.1f°");
                 faceChanged |= EditorProps::SliderFloat("補正最大角", &correction.FullAngle, 0.0f, 90.0f, "%.1f°");
                 faceChanged |= EditorProps::SliderFloat("補正強さ", &correction.Strength, 0.0f, 1.0f);
@@ -597,7 +707,7 @@ void ImGuiManager::DrawInspectorWindow()
                 ImGui::PlotLines("##FaceCorrectionCurve", weights, IM_ARRAYSIZE(weights), 0, "0° → 90°",
                                  0.0f, 1.0f, ImVec2(0.0f, 54.0f));
                 faceChanged |= EditorProps::SliderFloat("モデル正面の角度", &correction.FrontYaw, -180.0f, 180.0f, "%.1f°");
-                if (ImGui::BeginCombo("顔の基準位置", correction.HeadBone.empty() ? "モデルの中心"
+                if (ImGui::BeginCombo(EditorProps::RowLabel("顔の基準位置").c_str(), correction.HeadBone.empty() ? "モデルの中心"
                                                                                 : correction.HeadBone.c_str()))
                 {
                     if (ImGui::Selectable("モデルの中心", correction.HeadBone.empty()))
@@ -662,12 +772,6 @@ void ImGuiManager::DrawInspectorWindow()
         return;
     }
     DrawParentSelector();
-    if (ImGui::Button("選択を削除（子も含む）"))
-    {
-        DeleteSelectedEntity();
-        ImGui::End();
-        return;
-    }
     if (ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) && !ImGui::GetIO().WantTextInput &&
         !ImGui::IsAnyItemActive() && ImGui::IsKeyPressed(ImGuiKey_Delete, false))
     {
@@ -807,7 +911,7 @@ void ImGuiManager::DrawInspectorWindow()
     const float buttonWidth = (std::min)(ImGui::GetContentRegionAvail().x, 220.0f);
     ImGui::SetCursorPosX(ImGui::GetCursorPosX() + (ImGui::GetContentRegionAvail().x - buttonWidth) * 0.5f);
     static ImGuiTextFilter componentSearch;
-    if (ImGui::Button("Add Component", ImVec2(buttonWidth, 0)))
+    if (ImGui::Button("コンポーネントを追加", ImVec2(buttonWidth, 0)))
     {
         componentSearch.Clear();
         ImGui::OpenPopup("##AddInspectorComponent");
@@ -820,7 +924,13 @@ void ImGuiManager::DrawInspectorWindow()
         {
             ImGui::SetKeyboardFocusHere();
         }
-        componentSearch.Draw("##ComponentSearch", -1);
+        // 何を打てばよいか分かるよう、空欄に例を出す（ImGuiTextFilter::Draw はヒントを出せない）
+        ImGui::SetNextItemWidth(-FLT_MIN);
+        if (ImGui::InputTextWithHint("##ComponentSearch", "名前で絞り込む（例: ライト, Camera）", componentSearch.InputBuf,
+                                     IM_ARRAYSIZE(componentSearch.InputBuf)))
+        {
+            componentSearch.Build();
+        }
         ImGui::Separator();
         bool hasResult = false;
         for (const auto& option : options)
@@ -1364,7 +1474,7 @@ void ImGuiManager::DrawMaterialInspector(EntityID entity)
 
     const char* shaderModes[] = {"自動", "手動"};
     int shaderClassMode = static_cast<int>(material.ShaderClassMode);
-    if (ImGui::Combo("シェーダークラスモード", &shaderClassMode, shaderModes, IM_ARRAYSIZE(shaderModes)))
+    if (ImGui::Combo(EditorProps::RowLabel("シェーダークラスモード").c_str(), &shaderClassMode, shaderModes, IM_ARRAYSIZE(shaderModes)))
     {
         material.ShaderClassMode = static_cast<MaterialMode>(shaderClassMode);
         changed = true;
@@ -1391,7 +1501,7 @@ void ImGuiManager::DrawMaterialInspector(EntityID entity)
     }
     if (isManualMode)
     {
-        if (ImGui::Combo("シェーダークラス", &shaderClassIndex, shaderClasses, IM_ARRAYSIZE(shaderClasses)))
+        if (ImGui::Combo(EditorProps::RowLabel("シェーダークラス").c_str(), &shaderClassIndex, shaderClasses, IM_ARRAYSIZE(shaderClasses)))
         {
             const ShaderClass newShaderClass = static_cast<ShaderClass>(shaderClassValues[shaderClassIndex]);
             material.ShaderClass = newShaderClass;
@@ -1418,7 +1528,7 @@ void ImGuiManager::DrawMaterialInspector(EntityID entity)
     }
     changed |= EditorProps::SliderFloat("Alpha", &material.Alpha, 0.0f, 1.0f);
     int shadowMode = static_cast<int>(material.ShadowMode);
-    if (ImGui::Combo("Shadow Mode", &shadowMode, "None\0Opaque\0AlphaTest\0Transmittance\0Auto\0"))
+    if (ImGui::Combo(EditorProps::RowLabel("Shadow Mode").c_str(), &shadowMode, "None\0Opaque\0AlphaTest\0Transmittance\0Auto\0"))
     {
         material.ShadowMode = static_cast<MaterialShadowMode>(shadowMode);
         changed = true;
@@ -1448,21 +1558,21 @@ void ImGuiManager::DrawMaterialInspector(EntityID entity)
     ImGui::SeparatorText("セクション");
     const char* outlineModes[] = {"押し出し", "TEO", "MIX"};
     int outlineMode = static_cast<int>(material.ToonOutlineRenderMode);
-    if (ImGui::Combo("アウトラインモード", &outlineMode, outlineModes, IM_ARRAYSIZE(outlineModes)))
+    if (ImGui::Combo(EditorProps::RowLabel("アウトラインモード").c_str(), &outlineMode, outlineModes, IM_ARRAYSIZE(outlineModes)))
     {
         material.ToonOutlineRenderMode = static_cast<ToonOutlineMode>(outlineMode);
         changed = true;
     }
     const char* teoModes[] = {"バランス", "境界", "ハードエッジ", "クリーン"};
     int teoMode = static_cast<int>(material.ToonTeoRenderMode);
-    if (ImGui::Combo("TEOモード", &teoMode, teoModes, IM_ARRAYSIZE(teoModes)))
+    if (ImGui::Combo(EditorProps::RowLabel("TEOモード").c_str(), &teoMode, teoModes, IM_ARRAYSIZE(teoModes)))
     {
         material.ToonTeoRenderMode = static_cast<ToonTeoMode>(teoMode);
         changed = true;
     }
     const char* outlineWidthModes[] = {"ワールド単位", "スクリーンピクセル"};
     int outlineWidthMode = static_cast<int>(material.ToonOutlineWidthModeSetting);
-    if (ImGui::Combo("幅モード", &outlineWidthMode, outlineWidthModes, IM_ARRAYSIZE(outlineWidthModes)))
+    if (ImGui::Combo(EditorProps::RowLabel("幅モード").c_str(), &outlineWidthMode, outlineWidthModes, IM_ARRAYSIZE(outlineWidthModes)))
     {
         material.ToonOutlineWidthModeSetting = static_cast<ToonOutlineWidthMode>(outlineWidthMode);
         changed = true;
@@ -1544,19 +1654,19 @@ void ImGuiManager::DrawMaterialInspector(EntityID entity)
         char excludeBuffer[256]{};
         strncpy_s(includeBuffer, material.MekakureIncludeNames.c_str(), _TRUNCATE);
         strncpy_s(excludeBuffer, material.MekakureExcludeNames.c_str(), _TRUNCATE);
-        if (ImGui::InputText("追加対象名", includeBuffer, IM_ARRAYSIZE(includeBuffer)))
+        if (ImGui::InputText(EditorProps::RowLabel("追加対象名").c_str(), includeBuffer, IM_ARRAYSIZE(includeBuffer)))
         {
             material.MekakureIncludeNames = includeBuffer;
             changed = true;
         }
         ImGui::SetItemTooltip("メッシュ名 / マテリアル名の部分一致。カンマ区切り（例: eye_L, 瞳）");
-        if (ImGui::InputText("除外名", excludeBuffer, IM_ARRAYSIZE(excludeBuffer)))
+        if (ImGui::InputText(EditorProps::RowLabel("除外名").c_str(), excludeBuffer, IM_ARRAYSIZE(excludeBuffer)))
         {
             material.MekakureExcludeNames = excludeBuffer;
             changed = true;
         }
         const char* maskSources[] = {"なし（奥行きだけで判定）", "髪テクスチャのアルファ", "専用マスク画像（R）"};
-        changed |= ImGui::Combo("透過マスク", &material.MekakureMaskSource, maskSources, IM_ARRAYSIZE(maskSources));
+        changed |= ImGui::Combo(EditorProps::RowLabel("透過マスク").c_str(), &material.MekakureMaskSource, maskSources, IM_ARRAYSIZE(maskSources));
         ImGui::SetItemTooltip("前髪のどこから・どれだけ目を透かすか。白 = 透かす、黒 = 透かさない（髪の UV 空間）。");
         if (material.MekakureMaskSource == 2)
         {
@@ -1799,7 +1909,7 @@ void ImGuiManager::DrawMaterialInspector(EntityID entity)
         strncpy_s(texturePath, material.TexturePath.c_str(), _TRUNCATE);
     }
 
-    ImGui::InputText("テクスチャパス", texturePath, IM_ARRAYSIZE(texturePath));
+    ImGui::InputText(EditorProps::RowLabel("テクスチャパス").c_str(), texturePath, IM_ARRAYSIZE(texturePath));
     if (ImGui::Button("テクスチャ適用"))
     {
         BeginUndoCapture(entity, before);
@@ -2333,7 +2443,7 @@ void ImGuiManager::DrawLightInspector(EntityID entity)
     bool changed = false;
     const char* lightTypes[] = {"Directional", "Point", "Spot", "Volume", "Rect (エリア)", "Capsule"};
     int typeIndex = static_cast<int>(light.Type);
-    if (ImGui::Combo("ライトタイプ", &typeIndex, lightTypes, IM_ARRAYSIZE(lightTypes)))
+    if (ImGui::Combo(EditorProps::RowLabel("ライトタイプ").c_str(), &typeIndex, lightTypes, IM_ARRAYSIZE(lightTypes)))
     {
         changed = true;
         light.Type = static_cast<LightType>(typeIndex);
@@ -2358,7 +2468,7 @@ void ImGuiManager::DrawLightInspector(EntityID entity)
     }
     const char* renderModes[] = {"Physical", "Decal (軽量)", "Emission Only", "局所反射プローブ"};
     int renderMode = static_cast<int>(light.RenderMode);
-    if (ImGui::Combo("照明経路", &renderMode, renderModes, IM_ARRAYSIZE(renderModes)))
+    if (ImGui::Combo(EditorProps::RowLabel("照明経路").c_str(), &renderMode, renderModes, IM_ARRAYSIZE(renderModes)))
     {
         light.RenderMode = static_cast<LightRenderMode>(renderMode);
         if (light.RenderMode == LightRenderMode::Decal || light.RenderMode == LightRenderMode::EmissionOnly)
@@ -2379,7 +2489,7 @@ void ImGuiManager::DrawLightInspector(EntityID entity)
         const auto* shot = ComponentManager::HasComponent<NameComponent>(light.ShotCamera)
                                ? &ComponentManager::GetComponentUnchecked<NameComponent>(light.ShotCamera)
                                : nullptr;
-        if (ImGui::BeginCombo("ショットカメラ", shot ? shot->Name.c_str() : "すべてのカメラ"))
+        if (ImGui::BeginCombo(EditorProps::RowLabel("ショットカメラ").c_str(), shot ? shot->Name.c_str() : "すべてのカメラ"))
         {
             if (ImGui::Selectable("すべてのカメラ", light.ShotCamera == g_kINVALID_ENTITY))
             {
@@ -2404,7 +2514,7 @@ void ImGuiManager::DrawLightInspector(EntityID entity)
     {
         char path[1024]{};
         strncpy_s(path, light.ReflectionTexturePath.c_str(), _TRUNCATE);
-        if (ImGui::InputText("HDR 環境マップ", path, sizeof(path), ImGuiInputTextFlags_EnterReturnsTrue))
+        if (ImGui::InputText(EditorProps::RowLabel("HDR 環境マップ").c_str(), path, sizeof(path), ImGuiInputTextFlags_EnterReturnsTrue))
         {
             light.ReflectionTexturePath = path;
             changed = true;
@@ -2447,8 +2557,8 @@ void ImGuiManager::DrawLightInspector(EntityID entity)
         // 学マス方式：キャラ用（トゥーン）と背景用のライトを分ける
         bool environment = (light.LightingChannels & 1) != 0;
         bool character = (light.LightingChannels & 2) != 0;
+        // 2 つとも「ラベル左・チェック右」の行にそろえる（横並びにするとラベルの位置が左右で食い違う）
         bool channelChanged = EditorProps::Checkbox("背景を照らす", &environment);
-        ImGui::SameLine();
         channelChanged |= EditorProps::Checkbox("キャラを照らす", &character);
         ImGui::SetItemTooltip("キャラ = ライブトゥーン系のマテリアル。片方だけにしたライトは MegaLights のグリッドに入りません。");
         if (channelChanged && (environment || character))
@@ -2506,7 +2616,7 @@ void ImGuiManager::DrawLightInspector(EntityID entity)
     {
         char iesPath[1024]{};
         strncpy_s(iesPath, light.IesProfilePath.c_str(), _TRUNCATE);
-        if (ImGui::InputText("IESプロファイル", iesPath, sizeof(iesPath), ImGuiInputTextFlags_EnterReturnsTrue))
+        if (ImGui::InputText(EditorProps::RowLabel("IESプロファイル").c_str(), iesPath, sizeof(iesPath), ImGuiInputTextFlags_EnterReturnsTrue))
         {
             light.IesProfilePath = iesPath;
             changed = true;
@@ -2552,7 +2662,7 @@ void ImGuiManager::DrawLightInspector(EntityID entity)
         // MegaLights M7：発光面のテクスチャ（アセットブラウザからテクスチャをドロップ）
         char areaTexture[260]{};
         strncpy_s(areaTexture, light.AreaTexturePath.c_str(), _TRUNCATE);
-        if (ImGui::InputText("発光テクスチャ", areaTexture, sizeof(areaTexture), ImGuiInputTextFlags_EnterReturnsTrue))
+        if (ImGui::InputText(EditorProps::RowLabel("発光テクスチャ").c_str(), areaTexture, sizeof(areaTexture), ImGuiInputTextFlags_EnterReturnsTrue))
         {
             light.AreaTexturePath = areaTexture;
             changed = true;
@@ -2593,7 +2703,7 @@ void ImGuiManager::DrawLightInspector(EntityID entity)
     {
         const char* volumeShapes[] = {"円錐", "円柱"};
         int volumeShape = light.VolumeShape;
-        if (ImGui::Combo("ボリューム形状", &volumeShape, volumeShapes, IM_ARRAYSIZE(volumeShapes)))
+        if (ImGui::Combo(EditorProps::RowLabel("ボリューム形状").c_str(), &volumeShape, volumeShapes, IM_ARRAYSIZE(volumeShapes)))
         {
             light.VolumeShape = volumeShape;
             changed = true;
@@ -2819,13 +2929,13 @@ void ImGuiManager::DrawComponentInspector(EntityID entity)
             {
                 ImGui::TextColored(ImVec4(0.25f, 0.9f, 0.4f, 1.0f), "Main GameCamera");
             }
-            changed |= ImGui::InputInt("優先度", &camera.Priority);
+            changed |= ImGui::InputInt(EditorProps::RowLabel("優先度").c_str(), &camera.Priority);
 
             ImGui::SeparatorText("VMDカメラアニメーション");
             ImGui::BeginDisabled(ProjectManager::IsPlaying());
             char vmdPath[1024]{};
             strncpy_s(vmdPath, camera.Animation.Path.c_str(), _TRUNCATE);
-            if (ImGui::InputText("カメラVMD", vmdPath, sizeof(vmdPath), ImGuiInputTextFlags_EnterReturnsTrue))
+            if (ImGui::InputText(EditorProps::RowLabel("カメラVMD").c_str(), vmdPath, sizeof(vmdPath), ImGuiInputTextFlags_EnterReturnsTrue))
             {
                 camera.Animation.Path = vmdPath;
                 camera.Animation.Error.clear();
@@ -2900,7 +3010,7 @@ void ImGuiManager::DrawComponentInspector(EntityID entity)
         {
             lockTarget = static_cast<int>(camera.LockOnTarget);
         }
-        if (ImGui::InputInt("追従Entity ID (-1=なし)", &lockTarget))
+        if (ImGui::InputInt(EditorProps::RowLabel("追従Entity ID (-1=なし)").c_str(), &lockTarget))
         {
             if (lockTarget < 0)
             {
@@ -2920,7 +3030,7 @@ void ImGuiManager::DrawComponentInspector(EntityID entity)
             auto& post = ComponentManager::GetComponentUnchecked<PostProcessComponent>(entity);
             const char* postNames[] = {"なし", "ブラー", "セピア", "グレースケール", "反転", "ブルーム"};
             int type = static_cast<int>(post.Type);
-            if (ImGui::Combo("ポストプロセス", &type, postNames, IM_ARRAYSIZE(postNames)))
+            if (ImGui::Combo(EditorProps::RowLabel("ポストプロセス").c_str(), &type, postNames, IM_ARRAYSIZE(postNames)))
             {
                 post.Type = static_cast<PostProcessType>(clamp(type, 0, static_cast<int>(PostProcessType::COUNT) - 1));
                 changed = true;
@@ -2978,7 +3088,7 @@ void ImGuiManager::DrawComponentInspector(EntityID entity)
 
         char musicPath[1024]{};
         strncpy_s(musicPath, timeline.MusicPath.c_str(), _TRUNCATE);
-        if (ImGui::InputText("LiveDirector / 曲 (PCM16・float32 WAV)", musicPath, IM_ARRAYSIZE(musicPath)))
+        if (ImGui::InputText(EditorProps::RowLabel("LiveDirector / 曲 (PCM16・float32 WAV)").c_str(), musicPath, IM_ARRAYSIZE(musicPath)))
         {
             timeline.MusicPath = musicPath;
             timeline.MusicDuration = 0.0f;
@@ -3003,9 +3113,8 @@ void ImGuiManager::DrawComponentInspector(EntityID entity)
         ImGui::BeginDisabled(!timeline.MusicPath.empty());
         changed |= EditorProps::DragFloat("再生速度", &timeline.Speed, 0.01f, -100.0f, 100.0f);
         ImGui::EndDisabled();
-        changed |= EditorProps::Checkbox("Play On Awake", &timeline.PlayOnAwake);
-        ImGui::SameLine();
-        changed |= EditorProps::Checkbox("Loop", &timeline.Loop);
+        changed |= EditorProps::Checkbox("開始時に再生", &timeline.PlayOnAwake);
+        changed |= EditorProps::Checkbox("ループ", &timeline.Loop);
         timeline.Duration = max(0.01f, timeline.Duration);
 
         const char* statusText8;
@@ -3225,7 +3334,7 @@ void ImGuiManager::DrawComponentInspector(EntityID entity)
                 changed |= EditorProps::Checkbox("有効##Track", &track.Enabled);
                 char trackName[128]{};
                 strncpy_s(trackName, track.Name.c_str(), _TRUNCATE);
-                if (ImGui::InputText("Track名", trackName, IM_ARRAYSIZE(trackName)))
+                if (ImGui::InputText(EditorProps::RowLabel("Track名").c_str(), trackName, IM_ARRAYSIZE(trackName)))
                 {
                     track.Name = trackName;
                     changed = true;
@@ -3239,7 +3348,7 @@ void ImGuiManager::DrawComponentInspector(EntityID entity)
                 {
                     targetId = static_cast<int>(track.Target);
                 }
-                if (ImGui::InputInt("対象Entity ID", &targetId))
+                if (ImGui::InputInt(EditorProps::RowLabel("対象Entity ID").c_str(), &targetId))
                 {
                     if (targetId < 0)
                     {
@@ -3258,7 +3367,7 @@ void ImGuiManager::DrawComponentInspector(EntityID entity)
                 int property = static_cast<int>(track.Property);
                 if (track.Property == TimelineProperty::FogDensity || track.Property == TimelineProperty::FogColor)
                 {
-                    changed |= ImGui::InputInt("Fog Volume Index", &track.FogVolumeIndex);
+                    changed |= ImGui::InputInt(EditorProps::RowLabel("Fog Volume Index").c_str(), &track.FogVolumeIndex);
                 }
                 bool targetValid = false;
                 TimeLineSystem::ReadProperty(track.Target, track.Property, &targetValid, track.FogVolumeIndex);
@@ -3266,7 +3375,7 @@ void ImGuiManager::DrawComponentInspector(EntityID entity)
                 {
                     ImGui::TextWrapped("対象EntityのComponent、またはFog Volume Indexを確認してください。");
                 }
-                if (ImGui::Combo("パラメーター", &property, propertyNames, IM_ARRAYSIZE(propertyNames)))
+                if (ImGui::Combo(EditorProps::RowLabel("パラメーター").c_str(), &property, propertyNames, IM_ARRAYSIZE(propertyNames)))
                 {
                     track.Property = static_cast<TimelineProperty>(clamp(property, 0, IM_ARRAYSIZE(propertyNames) - 1));
                     bool valid = false;
@@ -3315,7 +3424,7 @@ void ImGuiManager::DrawComponentInspector(EntityID entity)
                         changed |= EditorProps::Checkbox("有効##Clip", &clip.Enabled);
                         char clipName[128]{};
                         strncpy_s(clipName, clip.Name.c_str(), _TRUNCATE);
-                        if (ImGui::InputText("Clip名", clipName, IM_ARRAYSIZE(clipName)))
+                        if (ImGui::InputText(EditorProps::RowLabel("Clip名").c_str(), clipName, IM_ARRAYSIZE(clipName)))
                         {
                             clip.Name = clipName;
                             changed = true;
@@ -3389,7 +3498,7 @@ void ImGuiManager::DrawComponentInspector(EntityID entity)
                                 const char* easing[] = {"Step", "Linear", "Ease In", "Ease Out", "Ease In Out",
                                                         "Cubic Bezier"};
                                 int interpolation = static_cast<int>(key.Interpolation);
-                                if (ImGui::Combo("補間", &interpolation, easing, IM_ARRAYSIZE(easing)))
+                                if (ImGui::Combo(EditorProps::RowLabel("補間").c_str(), &interpolation, easing, IM_ARRAYSIZE(easing)))
                                 {
                                     key.Interpolation = static_cast<TimelineInterpolation>(
                                         clamp(interpolation, 0, IM_ARRAYSIZE(easing) - 1));
@@ -3485,7 +3594,7 @@ void ImGuiManager::DrawComponentInspector(EntityID entity)
 
         const char* engineNames[] = {"Bullet Physics", "Jolt Physics", "NVIDIA PhysX"};
         int engine = static_cast<int>(physics.UsePhysicsEngine);
-        if (ImGui::Combo("物理エンジン", &engine, engineNames, IM_ARRAYSIZE(engineNames)))
+        if (ImGui::Combo(EditorProps::RowLabel("物理エンジン").c_str(), &engine, engineNames, IM_ARRAYSIZE(engineNames)))
         {
             physics.UsePhysicsEngine = static_cast<PhysicsEngine>(clamp(engine, 0, 2));
             changed = true;
@@ -3557,21 +3666,21 @@ void ImGuiManager::DrawComponentInspector(EntityID entity)
         }
         const char* colliderRoles[] = {"Default", "Floor", "Wall", "Obstacle"};
         int colliderRole = static_cast<int>(physics.ColliderRole);
-        if (ImGui::Combo("Collider Role", &colliderRole, colliderRoles, IM_ARRAYSIZE(colliderRoles)))
+        if (ImGui::Combo(EditorProps::RowLabel("Collider Role").c_str(), &colliderRole, colliderRoles, IM_ARRAYSIZE(colliderRoles)))
         {
             physics.ColliderRole = static_cast<PhysicsColliderRole>(clamp(colliderRole, 0, 3));
             changed = true;
         }
         const char* bodyTypes[] = {"Static", "Dynamic", "Kinematic"};
         int bodyType = static_cast<int>(physics.BodyType);
-        if (ImGui::Combo("Body Type", &bodyType, bodyTypes, IM_ARRAYSIZE(bodyTypes)))
+        if (ImGui::Combo(EditorProps::RowLabel("Body Type").c_str(), &bodyType, bodyTypes, IM_ARRAYSIZE(bodyTypes)))
         {
             physics.BodyType = static_cast<PhysicsBodyType>(clamp(bodyType, 0, 2));
             changed = true;
         }
         const char* shapes[] = {"Box", "Sphere", "Capsule", "Mesh (Convex)"};
         int shape = static_cast<int>(physics.Shape);
-        if (ImGui::Combo("Collider Shape", &shape, shapes, IM_ARRAYSIZE(shapes)))
+        if (ImGui::Combo(EditorProps::RowLabel("Collider Shape").c_str(), &shape, shapes, IM_ARRAYSIZE(shapes)))
         {
             physics.Shape = static_cast<PhysicsShape>(clamp(shape, 0, 3));
             changed = true;
@@ -3631,12 +3740,12 @@ void ImGuiManager::DrawComponentInspector(EntityID entity)
         int collisionLayer = physics.CollisionLayer;
         int collisionMask = physics.CollisionMask;
         ImGui::SeparatorText("Collision Filter");
-        if (ImGui::InputInt("Collision Layer", &collisionLayer))
+        if (ImGui::InputInt(EditorProps::RowLabel("Collision Layer").c_str(), &collisionLayer))
         {
             physics.CollisionLayer = static_cast<uint16_t>(clamp(collisionLayer, 0, 15));
             changed = true;
         }
-        if (ImGui::InputInt("Collision Mask", &collisionMask))
+        if (ImGui::InputInt(EditorProps::RowLabel("Collision Mask").c_str(), &collisionMask))
         {
             physics.CollisionMask = static_cast<uint16_t>(clamp(collisionMask, 0, 65535));
             changed = true;
@@ -3675,7 +3784,7 @@ void ImGuiManager::DrawComponentInspector(EntityID entity)
             changed |= EditorProps::DragFloat("切替距離", &lod.ImpostorDistance, 0.5f, 0.0f, 100000.0f, "%.1f m");
             lod.ImpostorDistance = max(0.0f, lod.ImpostorDistance);
             int framesIndex = lod.ImpostorFrames <= 4 ? 0 : (lod.ImpostorFrames <= 8 ? 1 : 2);
-            if (ImGui::Combo("視点数", &framesIndex,
+            if (ImGui::Combo(EditorProps::RowLabel("視点数").c_str(), &framesIndex,
                              "4 x 4 (軽量)\0"
                              "8 x 8 (標準)\0"
                              "16 x 16 (高品質)\0"))
@@ -3684,7 +3793,7 @@ void ImGuiManager::DrawComponentInspector(EntityID entity)
                 changed = true;
             }
             int resolutionIndex = lod.ImpostorResolution <= 512 ? 0 : (lod.ImpostorResolution <= 1024 ? 1 : 2);
-            if (ImGui::Combo("アトラス解像度", &resolutionIndex,
+            if (ImGui::Combo(EditorProps::RowLabel("アトラス解像度").c_str(), &resolutionIndex,
                              "512 (約 2.7 MB)\0"
                              "1024 (約 11 MB)\0"
                              "2048 (約 43 MB)\0"))
@@ -3771,7 +3880,7 @@ void ImGuiManager::DrawComponentInspector(EntityID entity)
             {
                 char path[260]{};
                 strncpy_s(path, lod.ScreenLOD.MeshPaths[level].c_str(), _TRUNCATE);
-                if (ImGui::InputText("Mesh asset (Enter to apply)", path, sizeof(path),
+                if (ImGui::InputText(EditorProps::RowLabel("Mesh asset (Enter to apply)").c_str(), path, sizeof(path),
                                      ImGuiInputTextFlags_EnterReturnsTrue))
                 {
                     lod.ScreenLOD.MeshPaths[level] = path;

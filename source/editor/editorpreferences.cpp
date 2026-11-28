@@ -70,7 +70,7 @@ namespace EditorPreferences
                     p.RowHover = Rgb(64, 64, 64);
                     p.Border = Rgb(26, 26, 26);
                     p.Text = Rgb(230, 230, 230);
-                    p.TextDim = Rgb(140, 140, 140);
+                    p.TextDim = Rgb(160, 160, 160); // パネル色に対して 4.5:1 以上
                     p.Accent = Rgb(71, 114, 179);
                     p.DockEmpty = Rgb(29, 29, 29);
                     p.Rounding = 4.0f;
@@ -87,7 +87,7 @@ namespace EditorPreferences
                     p.RowHover = Rgb(69, 69, 69);
                     p.Border = Rgb(25, 25, 25);
                     p.Text = Rgb(210, 210, 210);
-                    p.TextDim = Rgb(128, 128, 128);
+                    p.TextDim = Rgb(165, 165, 165); // パネル色に対して 4.5:1 以上
                     p.Accent = Rgb(60, 136, 206);
                     p.DockEmpty = Rgb(40, 40, 40);
                     p.Rounding = 2.0f;
@@ -121,28 +121,30 @@ namespace EditorPreferences
                     p.RowHover = Rgb(220, 228, 240);
                     p.Border = Rgb(180, 180, 180);
                     p.Text = Rgb(30, 30, 30);
-                    p.TextDim = Rgb(120, 120, 120);
+                    p.TextDim = Rgb(100, 100, 100); // パネル色に対して 4.5:1 以上
                     p.Accent = Rgb(0, 102, 204);
                     p.DockEmpty = Rgb(200, 200, 200);
                     p.Rounding = 3.0f;
                     break;
                 case ThemePreset::Original:
                     // 独自テーマ：色味の無いグレーで情報を詰め、操作できるもの・状態だけを琥珀色で示す
-                    p.Menu = Rgb(17, 17, 18);
-                    p.Window = Rgb(29, 29, 31);
-                    p.Child = Rgb(24, 24, 26);
-                    p.Popup = Rgb(21, 21, 23, 0.98f);
-                    p.Frame = Rgb(13, 13, 14);
-                    p.FrameHover = Rgb(34, 34, 37);
-                    p.Button = Rgb(46, 46, 50);
-                    p.ButtonHover = Rgb(60, 60, 65);
-                    p.RowHover = Rgb(42, 42, 46);
-                    p.Border = Rgb(7, 7, 8);
-                    p.Text = Rgb(216, 216, 220);
-                    p.TextDim = Rgb(124, 124, 130);
+                    //  面は 3 段（外枠 < パネル < 浮いたポップアップ）、入力欄はパネルより一段沈める。
+                    //  補助テキストはパネル色に対して 5:1 程度を確保する（以前は 4:1 未満で読みにくかった）
+                    p.Menu = Rgb(20, 21, 23);
+                    p.Window = Rgb(32, 33, 36);
+                    p.Child = Rgb(27, 28, 31);
+                    p.Popup = Rgb(38, 39, 43, 0.99f);
+                    p.Frame = Rgb(20, 21, 23);
+                    p.FrameHover = Rgb(41, 42, 46);
+                    p.Button = Rgb(50, 51, 56);
+                    p.ButtonHover = Rgb(64, 65, 71);
+                    p.RowHover = Rgb(46, 47, 52);
+                    p.Border = Rgb(12, 12, 14);
+                    p.Text = Rgb(226, 227, 230);
+                    p.TextDim = Rgb(152, 153, 160);
                     p.Accent = Rgb(232, 146, 52);
-                    p.DockEmpty = Rgb(11, 11, 12);
-                    p.Rounding = 2.0f;
+                    p.DockEmpty = Rgb(14, 14, 16);
+                    p.Rounding = 3.0f;
                     break;
                 case ThemePreset::Unreal:
                 default:
@@ -157,7 +159,7 @@ namespace EditorPreferences
                     p.RowHover = Rgb(52, 52, 52);
                     p.Border = Rgb(10, 10, 10);
                     p.Text = Rgb(204, 204, 204);
-                    p.TextDim = Rgb(118, 118, 118);
+                    p.TextDim = Rgb(150, 150, 150); // パネル色に対して 4.5:1 以上
                     p.Accent = Rgb(0, 112, 224);
                     p.DockEmpty = Rgb(14, 14, 14);
                     p.Rounding = 3.0f;
@@ -590,7 +592,8 @@ namespace EditorPreferences
         c[ImGuiCol_Header] = WithAlpha(accent, 0.55f);
         c[ImGuiCol_HeaderHovered] = p.RowHover;
         c[ImGuiCol_HeaderActive] = WithAlpha(accent, 0.75f);
-        c[ImGuiCol_Separator] = p.Border;
+        // 区切り線は外枠の境界色（ほぼ黒）だとパネル上で見えないため、本文色を薄く混ぜる
+        c[ImGuiCol_Separator] = Lerp(p.Window, p.Text, IsLightTheme() ? 0.22f : 0.13f);
         c[ImGuiCol_SeparatorHovered] = accent;
         c[ImGuiCol_SeparatorActive] = accentHover;
         c[ImGuiCol_ResizeGrip] = ImVec4(0, 0, 0, 0);
@@ -611,7 +614,8 @@ namespace EditorPreferences
         c[ImGuiCol_PlotHistogramHovered] = accentHover;
         c[ImGuiCol_TableHeaderBg] = Lerp(p.Menu, p.Window, 0.5f);
         c[ImGuiCol_TableBorderStrong] = p.Border;
-        c[ImGuiCol_TableBorderLight] = Lerp(p.Border, p.Window, 0.5f);
+        c[ImGuiCol_TableBorderLight] = Lerp(p.Window, p.Text, IsLightTheme() ? 0.14f : 0.08f);
+        c[ImGuiCol_TreeLines] = Lerp(p.Window, p.Text, IsLightTheme() ? 0.25f : 0.18f);
         c[ImGuiCol_TableRowBg] = ImVec4(0, 0, 0, 0);
         c[ImGuiCol_TableRowBgAlt] = IsLightTheme() ? ImVec4(0, 0, 0, 0.035f) : ImVec4(1, 1, 1, 0.025f);
         c[ImGuiCol_TextSelectedBg] = WithAlpha(accent, 0.40f);
@@ -622,14 +626,24 @@ namespace EditorPreferences
         c[ImGuiCol_ModalWindowDimBg] = ImVec4(0, 0, 0, 0.55f);
 
         const float rounding = s.Rounding;
-        style.WindowPadding = s.Compact ? ImVec2(6.0f, 6.0f) : ImVec2(8.0f, 8.0f);
-        style.FramePadding = s.Compact ? ImVec2(6.0f, 2.0f) : ImVec2(8.0f, 4.0f);
-        style.CellPadding = s.Compact ? ImVec2(4.0f, 2.0f) : ImVec2(5.0f, 3.0f);
-        style.ItemSpacing = s.Compact ? ImVec2(6.0f, 3.0f) : ImVec2(8.0f, 5.0f);
+        // 余白の基準値（コンパクト / 標準）。行の高さを揃え、クリック対象が小さくなりすぎないようにする
+        style.WindowPadding = s.Compact ? ImVec2(8.0f, 6.0f) : ImVec2(10.0f, 8.0f);
+        style.FramePadding = s.Compact ? ImVec2(6.0f, 3.0f) : ImVec2(8.0f, 4.0f);
+        style.CellPadding = s.Compact ? ImVec2(4.0f, 3.0f) : ImVec2(6.0f, 4.0f);
+        style.ItemSpacing = s.Compact ? ImVec2(6.0f, 4.0f) : ImVec2(8.0f, 6.0f);
         style.ItemInnerSpacing = ImVec2(5.0f, 4.0f);
         style.IndentSpacing = 14.0f;
         style.ScrollbarSize = 12.0f;
         style.GrabMinSize = 10.0f;
+        // アウトライナーなどの階層を線でつなぎ、親子関係を字下げだけに頼らない
+        style.TreeLinesFlags = ImGuiTreeNodeFlags_DrawLinesToNodes;
+        style.TreeLinesSize = 1.0f;
+        style.TreeLinesRounding = 0.0f;
+        // パネルの「×」は選択中のタブにカーソルを乗せたときだけ出す（誤って閉じる事故と視覚ノイズを減らす）
+        style.TabCloseButtonMinWidthSelected = 0.0f;
+        style.TabCloseButtonMinWidthUnselected = FLT_MAX;
+        // ドックノード右端の「×」（ノード内の全タブを閉じる）は、タブの「×」と重複するので出さない
+        style.DockingNodeHasCloseButton = false;
         style.WindowBorderSize = 1.0f;
         style.ChildBorderSize = 1.0f;
         style.PopupBorderSize = 1.0f;
@@ -637,7 +651,7 @@ namespace EditorPreferences
         style.TabBorderSize = 0.0f;
         style.TabBarBorderSize = 1.0f;
         style.TabBarOverlineSize = 2.0f;
-        style.DockingSeparatorSize = 2.0f;
+        style.DockingSeparatorSize = 3.0f; // 分割線をつかみやすくする
         style.WindowRounding = rounding + 1.0f;
         style.ChildRounding = rounding;
         style.FrameRounding = rounding;
@@ -648,7 +662,7 @@ namespace EditorPreferences
         style.WindowTitleAlign = ImVec2(0.0f, 0.5f);
         style.WindowMenuButtonPosition = ImGuiDir_None;
         style.SeparatorTextBorderSize = 1.0f;
-        style.SeparatorTextPadding = ImVec2(12.0f, 4.0f);
+        style.SeparatorTextPadding = ImVec2(8.0f, 5.0f);
         style.DisabledAlpha = 0.45f;
         style.ScaleAllSizes(s.UiScale);
 
@@ -775,6 +789,43 @@ namespace EditorPreferences
     ImVec4 Favorite()
     {
         return ImVec4(1.0f, 0.78f, 0.20f, 1.0f);
+    }
+
+    namespace
+    {
+        // セクション見出しの帯の色（パネルより一段明るいニュートラル。ホバー・押下だけアクセントを混ぜる）
+        void PushSectionHeaderColors()
+        {
+            const Palette& p = g_Palette;
+            const ImVec4 band = Lerp(p.Window, p.Button, IsLightTheme() ? 0.85f : 0.62f);
+            ImGui::PushStyleColor(ImGuiCol_Header, band);
+            ImGui::PushStyleColor(ImGuiCol_HeaderHovered, Lerp(band, p.Accent, 0.18f));
+            ImGui::PushStyleColor(ImGuiCol_HeaderActive, Lerp(band, p.Accent, 0.32f));
+        }
+    } // namespace
+
+    bool SectionHeader(const char* label, ImGuiTreeNodeFlags flags)
+    {
+        PushSectionHeaderColors();
+        const bool open = ImGui::CollapsingHeader(label, flags);
+        ImGui::PopStyleColor(3);
+        return open;
+    }
+
+    bool SectionHeader(const char* label, bool* visible, ImGuiTreeNodeFlags flags)
+    {
+        PushSectionHeaderColors();
+        const bool open = ImGui::CollapsingHeader(label, visible, flags);
+        ImGui::PopStyleColor(3);
+        return open;
+    }
+
+    float PropertyLabelWidth(float availableWidth)
+    {
+        // 狭いパネルでも値の欄が残るよう、ラベルは最大 40% まで。広いパネルでは読みやすい幅で止める
+        const float scale = g_Settings.UiScale;
+        const float preferred = availableWidth * 0.40f;
+        return std::clamp(preferred, (std::min)(64.0f * scale, preferred), 190.0f * scale);
     }
 
     const char* ViewModeName(ViewMode mode)

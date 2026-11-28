@@ -1,4 +1,5 @@
 ﻿#include "pch.h"
+#include "editorpreferences.h"
 #include "editorworkspace.h"
 #include "animationpreviewwindow.h"
 #include "animationpreviewstate.h"
@@ -1485,7 +1486,7 @@ namespace
             return;
         }
         const auto& names = preview.Model->GetBoneNames();
-        if (names.size() < 2 || !ImGui::CollapsingHeader("揺れボーン設定"))
+        if (names.size() < 2 || !EditorPreferences::SectionHeader("揺れボーン設定"))
         {
             return;
         }
@@ -2031,7 +2032,7 @@ void AnimationPreviewWindow::Draw(bool* open)
         ImGui::TableSetColumnIndex(0);
         ImGui::BeginChild("##AnimationSettings", ImVec2(0, 0), ImGuiChildFlags_None);
         DrawModelSettings();
-        if (preview.Model && ImGui::CollapsingHeader("モデル読み込み診断"))
+        if (preview.Model && EditorPreferences::SectionHeader("モデル読み込み診断"))
         {
             ImGui::Text("メッシュ %u", preview.Model->GetMeshCount());
             ImGui::Text("ボーン %zu", preview.Model->GetBoneNames().size());

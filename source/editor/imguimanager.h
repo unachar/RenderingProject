@@ -215,7 +215,6 @@ class ImGuiManager
     static void DrawTransformGizmo();
     static void DrawEditorMainMenu();
     static void DrawHierarchyWindow();
-    static void DrawPrimitiveCreationMenu();
     static EntityID CreatePrimitiveEntity(const char* name, ObjectType type);
     static EntityID CreateEmptyEntity();
     static EntityID CreateGameCameraEntity();
@@ -278,6 +277,16 @@ class ImGuiManager
                                        const TransformComponent* placement = nullptr,
                                        const XMFLOAT3* position = nullptr, vector<EntitySnapshot>* history = nullptr);
     static bool DrawPrefabInspector();
+    // インスペクターの見出し（種類アイコン・名前・⋯ の操作メニュー）と、未選択時の案内
+    static bool DrawInspectorHeader();
+    static bool DrawInspectorActionsMenu();
+    static void DrawInspectorEmptyState();
+    static void SelectAllEditableEntities();
+    // 選択（ルートが 1 つ）からプレハブを作る。作れたら true（呼び出し側は以降の描画をやめる）
+    static bool CreatePrefabFromSelection();
+    static bool CanCreatePrefabFromSelection();
+    // アウトライナーと同じ種類アイコンを描き、種類名（Mesh / Camera など）を返す
+    static const char* DrawEntityTypeIcon(EntityID entity);
     static void ValidateEditorObjects();
 
     static void ApplySelectionTransform(const TransformComponent& before, const TransformComponent& after);

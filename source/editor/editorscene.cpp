@@ -572,47 +572,6 @@ EntityID ImGuiManager::CreateGameCameraEntity()
     return camera;
 }
 
-void ImGuiManager::DrawPrimitiveCreationMenu()
-{
-    struct PrimitiveEntry
-    {
-        const char* Label;
-        const char* Name;
-        ObjectType Type;
-    };
-
-    const PrimitiveEntry shapes2D[] = {{"円", "Circle", ObjectType::CIRCLE},
-                                       {"四角", "Square", ObjectType::QUAD},
-                                       {"三角", "Triangle", ObjectType::TRIANGLE}};
-    const PrimitiveEntry shapes3D[] = {{"球", "Sphere", ObjectType::SPHERE},
-                                       {"キューブ", "Cube", ObjectType::CUBE},
-                                       {"カプセル", "Capsule", ObjectType::CAPSULE},
-                                       {"円柱", "Cylinder", ObjectType::CYLINDER},
-                                       {"円錐", "Cone", ObjectType::CONE},
-                                       {"三角錐", "Tetrahedron", ObjectType::TETRAHEDRON},
-                                       {"三角柱", "Triangular Prism", ObjectType::TRIANGULAR_PRISM},
-                                       {"平面", "Plane", ObjectType::PLANE}};
-    const auto drawEntries = [&](const auto& entries) {
-        for (const auto& entry : entries)
-        {
-            if (ImGui::MenuItem(entry.Label))
-            {
-                CreatePrimitiveEntity(entry.Name, entry.Type);
-            }
-        }
-    };
-    if (ImGui::BeginMenu("2Dオブジェクト"))
-    {
-        drawEntries(shapes2D);
-        ImGui::EndMenu();
-    }
-    if (ImGui::BeginMenu("3Dオブジェクト"))
-    {
-        drawEntries(shapes3D);
-        ImGui::EndMenu();
-    }
-}
-
 void ImGuiManager::DrawPrimitiveSettingsWindow()
 {
     auto& state = primitiveCreation;
@@ -721,20 +680,38 @@ void ImGuiManager::DrawHierarchyWindow()
         return;
     }
 
-    // Unityと同じく、先頭に現在のシーン名を表示（未保存の変更があれば「*」）
+    // ---- 見出し：シーン名（未保存の変更があれば「*」）……… [＋ 追加]
+    //  作成メニューはメインメニュー「作成」・ツールバー「追加」と同じ中身にする（場所によって作れる物が変わらない）
     {
         const string sceneLabel = GetSceneDisplayName() + (IsSceneDirty() ? "*" : "");
-        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.92f, 0.92f, 0.92f, 1.0f));
+        const string addLabel = EditorIcons::Label(EditorIcons::Add(), "追加");
+        const float addWidth = ImGui::CalcTextSize(addLabel.c_str()).x + ImGui::GetStyle().FramePadding.x * 2.0f;
+        ImGui::AlignTextToFramePadding();
+        ImGui::PushStyleColor(ImGuiCol_Text, EditorPreferences::TextColor());
         ImGui::TextUnformatted(sceneLabel.c_str());
         ImGui::PopStyleColor();
         if (ImGui::IsItemHovered())
         {
-            ImGui::SetTooltip("%s", m_ScenePath.empty() ? "未保存のシーン（Ctrl+S で保存）"
-                                                        : m_ScenePath.generic_string().c_str());
+            ImGui::SetTooltip("%s\n右クリック: シーンの保存・読み込み",
+                              m_ScenePath.empty() ? "未保存のシーン（Ctrl+S で保存）"
+                                                  : m_ScenePath.generic_string().c_str());
         }
         if (ImGui::BeginPopupContextItem("SceneHeaderMenu"))
         {
             DrawSceneFileMenu();
+            ImGui::EndPopup();
+        }
+        ImGui::SameLine();
+        const float addX = ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x - addWidth;
+        ImGui::SetCursorPosX((std::max)(ImGui::GetCursorPosX(), addX));
+        if (ImGui::Button((addLabel + "##HierarchyCreate").c_str()))
+        {
+            ImGui::OpenPopup("HierarchyCreatePopup");
+        }
+        ImGui::SetItemTooltip("オブジェクトを追加（ビューポート上では Shift+A）");
+        if (ImGui::BeginPopup("HierarchyCreatePopup"))
+        {
+            EditorShell::DrawAddMenuItems();
             ImGui::EndPopup();
         }
     }
@@ -744,54 +721,6 @@ void ImGuiManager::DrawHierarchyWindow()
         m_RenamingEntity == g_kINVALID_ENTITY && ImGui::IsKeyPressed(ImGuiKey_Delete, false))
     {
         DeleteSelectedEntity();
-    }
-    ImGui::BeginDisabled(m_SelectedEntity == g_kINVALID_ENTITY);
-    if (ImGui::Button("選択解除"))
-    {
-        SelectEntity(g_kINVALID_ENTITY);
-    }
-    ImGui::EndDisabled();
-    ImGui::SameLine();
-    if (ImGui::Button("+ 作成"))
-    {
-        ImGui::OpenPopup("HierarchyCreatePopup");
-    }
-    if (ImGui::BeginPopup("HierarchyCreatePopup"))
-    {
-        if (ImGui::MenuItem("空のオブジェクト"))
-        {
-            SelectEntity(CreateEmptyEntity());
-        }
-        DrawPrimitiveCreationMenu();
-        if (ImGui::MenuItem("GameCamera"))
-        {
-            SelectEntity(CreateGameCameraEntity());
-        }
-        if (ImGui::BeginMenu("ライト"))
-        {
-            if (ImGui::MenuItem("Directional"))
-            {
-                m_SelectedEntity = CreateLightEntity(LightType::Directional);
-            }
-            if (ImGui::MenuItem("Point"))
-            {
-                m_SelectedEntity = CreateLightEntity(LightType::Point);
-            }
-            if (ImGui::MenuItem("Rect Area"))
-            {
-                m_SelectedEntity = CreateLightEntity(LightType::Rect);
-            }
-            if (ImGui::MenuItem("Capsule"))
-            {
-                m_SelectedEntity = CreateLightEntity(LightType::Capsule);
-            }
-            if (ImGui::MenuItem("Spot"))
-            {
-                m_SelectedEntity = CreateLightEntity(LightType::Spot);
-            }
-            ImGui::EndMenu();
-        }
-        ImGui::EndPopup();
     }
 
     static ImGuiTextFilter entityFilter;
@@ -1299,14 +1228,32 @@ void ImGuiManager::DrawHierarchyWindow()
         m_SelectedEntities = visible;
         m_SelectedEntity = visible.back();
     }
-    ImGui::Selectable("ここにドロップして親を解除", false);
-    if (ImGui::BeginDragDropTarget())
+    // 親子関係を解除するドロップ先は、行をドラッグしている間だけ出す（普段は意味のない行が一覧の末尾に残らない）
+    const ImGuiPayload* dragPayload = ImGui::GetDragDropPayload();
+    if (dragPayload != nullptr && dragPayload->IsDataType("SCENE_ENTITIES"))
     {
-        if (ImGui::AcceptDragDropPayload("SCENE_ENTITIES"))
+        ImGui::Spacing();
+        ImVec4 dropBackground = EditorPreferences::Accent();
+        dropBackground.w = 0.16f;
+        ImGui::PushStyleColor(ImGuiCol_Header, dropBackground);
+        ImGui::PushStyleColor(ImGuiCol_Text, EditorPreferences::Accent());
+        ImGui::Selectable("ここにドロップ: 親子関係を解除して最上位へ", true, ImGuiSelectableFlags_None,
+                          ImVec2(0.0f, ImGui::GetFrameHeight()));
+        ImGui::PopStyleColor(2);
+        if (ImGui::BeginDragDropTarget())
         {
-            reparentRequested = true;
+            if (ImGui::AcceptDragDropPayload("SCENE_ENTITIES"))
+            {
+                reparentRequested = true;
+            }
+            ImGui::EndDragDropTarget();
         }
-        ImGui::EndDragDropTarget();
+    }
+    // 一覧の何もないところをクリックしたら選択を外す（UE / Unity と同じ）
+    if (ImGui::IsWindowHovered() && ImGui::IsMouseClicked(ImGuiMouseButton_Left) && !ImGui::IsAnyItemHovered() &&
+        !ImGui::GetIO().KeyCtrl && !ImGui::GetIO().KeyShift && clicked == g_kINVALID_ENTITY)
+    {
+        SelectEntity(g_kINVALID_ENTITY);
     }
     if (reparentRequested)
     {
@@ -1316,18 +1263,40 @@ void ImGuiManager::DrawHierarchyWindow()
     {
         MoveSelectionToFolder(folderMoveTarget);
     }
+    // 空の状態：シーンが空なのか、絞り込みで隠れているのかを分けて伝え、次の一手を出す
     if (visibleCount == 0)
     {
-        ImGui::TextWrapped("表示するオブジェクトがありません。検索条件を変更するか、+ 作成から追加してください。");
+        ImGui::Spacing();
+        ImGui::PushStyleColor(ImGuiCol_Text, EditorPreferences::TextDim());
+        if (totalCount == 0)
+        {
+            ImGui::TextWrapped("シーンにオブジェクトがありません。右上の「追加」かビューポートの Shift+A で置けます。");
+            ImGui::PopStyleColor();
+        }
+        else
+        {
+            ImGui::TextWrapped("条件に合うオブジェクトがありません（全 %d 件）。", totalCount);
+            ImGui::PopStyleColor();
+            if (ImGui::Button("絞り込みを解除"))
+            {
+                entityFilter.Clear();
+                typeFilter = 0;
+            }
+        }
     }
     if (ImGui::BeginPopupContextWindow("HierarchyBackgroundActions",
                                        ImGuiPopupFlags_MouseButtonRight | ImGuiPopupFlags_NoOpenOverItems))
     {
-        if (ImGui::BeginMenu("オブジェクトの作成"))
+        if (ImGui::BeginMenu("追加"))
         {
-            DrawPrimitiveCreationMenu();
+            EditorShell::DrawAddMenuItems();
             ImGui::EndMenu();
         }
+        if (ImGui::MenuItem("選択を解除", nullptr, false, !m_SelectedEntities.empty()))
+        {
+            SelectEntity(g_kINVALID_ENTITY);
+        }
+        ImGui::Separator();
         if (ImGui::MenuItem("新しいフォルダー"))
         {
             m_EmptyOutlinerFolders.push_back(MakeUniqueFolderName(outlinerFolders, ""));
@@ -1347,7 +1316,15 @@ void ImGuiManager::DrawHierarchyWindow()
     {
         DeleteSelectedEntity();
     }
-    ImGui::TextDisabled("%d / %d 件 | %zu 選択", visibleCount, totalCount, m_SelectedEntities.size());
+    if (anyFilterActive)
+    {
+        ImGui::TextDisabled("%d / %d 件を表示（絞り込み中）  ·  %zu 個を選択", visibleCount, totalCount,
+                            m_SelectedEntities.size());
+    }
+    else
+    {
+        ImGui::TextDisabled("%d 件  ·  %zu 個を選択", totalCount, m_SelectedEntities.size());
+    }
     ImGui::End();
 }
 
@@ -1472,7 +1449,7 @@ void ImGuiManager::DrawParentSelector()
     {
         label = GetEntityDisplayName(current);
     }
-    if (ImGui::BeginCombo("親", label))
+    if (ImGui::BeginCombo(EditorProps::RowLabel("親").c_str(), label))
     {
         if (ImGui::Selectable("なし（ルート）", !mixed && current == g_kINVALID_ENTITY))
         {
@@ -3761,31 +3738,49 @@ bool ImGuiManager::DrawPrefabInspector()
             PushUndoGroup(before);
         }
     }
-    const auto roots = EntityHierarchy::SelectionRoots(m_SelectedEntities, SceneHierarchy::Parent);
-    ImGui::BeginDisabled(roots.size() != 1);
-    if (ImGui::Button("選択からプレハブを作成"))
-    {
-        string name = GetEntityDisplayName(roots.front());
-        for (char& character : name)
-        {
-            if (static_cast<unsigned char>(character) < 32 || string("<>:\"/\\|?*").find(character) != string::npos)
-            {
-                character = '_';
-            }
-        }
-        auto directory = m_CurrentAssetDirectory;
-        error_code error;
-        if (!filesystem::is_directory(directory, error) || !IsInsideAssetRoot(directory))
-        {
-            directory = m_AssetRoot;
-        }
-        const auto target = MakeUniqueAssetPath(directory, filesystem::u8path(name), ".prefab");
-        ImGui::EndDisabled();
-        SavePrefabAsset(roots.front(), target);
-        return true;
-    }
-    ImGui::EndDisabled();
+    // 「選択からプレハブを作成」はインスペクター見出しの操作メニュー（⋯）へ移した
     return false;
+}
+
+bool ImGuiManager::CanCreatePrefabFromSelection()
+{
+    return EntityHierarchy::SelectionRoots(m_SelectedEntities, SceneHierarchy::Parent).size() == 1;
+}
+
+bool ImGuiManager::CreatePrefabFromSelection()
+{
+    const auto roots = EntityHierarchy::SelectionRoots(m_SelectedEntities, SceneHierarchy::Parent);
+    if (roots.size() != 1)
+    {
+        return false;
+    }
+    // ファイル名に使えない文字は _ に置き換える
+    string name = GetEntityDisplayName(roots.front());
+    for (char& character : name)
+    {
+        if (static_cast<unsigned char>(character) < 32 || string("<>:\"/\\|?*").find(character) != string::npos)
+        {
+            character = '_';
+        }
+    }
+    auto directory = m_CurrentAssetDirectory;
+    error_code error;
+    if (!filesystem::is_directory(directory, error) || !IsInsideAssetRoot(directory))
+    {
+        directory = m_AssetRoot;
+    }
+    const auto target = MakeUniqueAssetPath(directory, filesystem::u8path(name), ".prefab");
+    SavePrefabAsset(roots.front(), target);
+    return true;
+}
+
+const char* ImGuiManager::DrawEntityTypeIcon(EntityID entity)
+{
+    const OutlinerTypeInfo info = ClassifyOutlinerEntity(entity);
+    ImGui::PushStyleColor(ImGuiCol_Text, info.Color);
+    ImGui::TextUnformatted(info.Icon);
+    ImGui::PopStyleColor();
+    return info.Type;
 }
 
 void ImGuiManager::ValidateEditorObjects()

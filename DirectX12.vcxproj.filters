@@ -55,6 +55,9 @@
     <Filter Include="shader\hlsl">
       <UniqueIdentifier>{118d6462-5ea1-4758-84f4-997901d799e9}</UniqueIdentifier>
     </Filter>
+    <Filter Include="shader\slang">
+      <UniqueIdentifier>{a6e4c3f1-82b7-4e9d-9f31-5c7b2d18e409}</UniqueIdentifier>
+    </Filter>
     <Filter Include="systems">
       <UniqueIdentifier>{b02fe446-1d29-409d-ac1b-d8aafe636873}</UniqueIdentifier>
     </Filter>
@@ -1567,6 +1570,18 @@
     <ClCompile Include="source\rendering\materialpreview.cpp">
       <Filter>rendering</Filter>
     </ClCompile>
+    <ClCompile Include="source\rendering\neuralmaterial.cpp">
+      <Filter>rendering</Filter>
+    </ClCompile>
+    <ClInclude Include="source\rendering\neuralmaterial.h">
+      <Filter>rendering</Filter>
+    </ClInclude>
+    <ClCompile Include="source\rendering\neuralbrdf.cpp">
+      <Filter>rendering</Filter>
+    </ClCompile>
+    <ClInclude Include="source\rendering\neuralbrdf.h">
+      <Filter>rendering</Filter>
+    </ClInclude>
     <ClInclude Include="source\rendering\materialpreview.h">
       <Filter>rendering</Filter>
     </ClInclude>
@@ -1943,5 +1958,17 @@
     <None Include="shader\hlsl\niagaraparticles.hlsl">
       <Filter>shader\hlsl</Filter>
     </None>
+    <SlangShader Include="shader\slang\NeuralMaterialTrain.slang">
+      <Filter>shader\slang</Filter>
+    </SlangShader>
+    <SlangShader Include="shader\slang\NeuralBrdf.slang">
+      <Filter>shader\slang</Filter>
+    </SlangShader>
+    <None Include="shader\slang\NeuralMlp.slang">
+      <Filter>shader\slang</Filter>
+    </None>
+    <ClInclude Include="shader\slang\NeuralModelLayout.h">
+      <Filter>shader\slang</Filter>
+    </ClInclude>
   </ItemGroup>
 </Project>

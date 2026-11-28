@@ -1,4 +1,5 @@
 #include "pch.h"
+#include "editorpreferences.h"
 #include "livetoonstyle.h"
 #include "editorworkspace.h"
 #include "gpumemorybudget.h"
@@ -325,14 +326,14 @@ void ImGuiManager::DrawProjectSettingsWindow()
         return;
     }
 
-    if (ImGui::CollapsingHeader("システム", ImGuiTreeNodeFlags_DefaultOpen))
+    if (EditorPreferences::SectionHeader("システム", ImGuiTreeNodeFlags_DefaultOpen))
     {
         ImGui::TextUnformatted("レンダリング API: DirectX 12");
         ImGui::Text("バックバッファ: %u x %u", GraphicsDevice::GetWidth(), GraphicsDevice::GetHeight());
         ImGui::Text("シーン解像度: %u x %u", GraphicsDevice::GetSceneWidth(), GraphicsDevice::GetSceneHeight());
         ImGui::TextUnformatted("描画パス: Deferred");
     }
-    if (ImGui::CollapsingHeader("レイトレーシング", ImGuiTreeNodeFlags_DefaultOpen))
+    if (EditorPreferences::SectionHeader("レイトレーシング", ImGuiTreeNodeFlags_DefaultOpen))
     {
         ImGui::TextWrapped("%s", Raytracing::GetStatus());
         ImGui::BeginDisabled(!Raytracing::IsAvailable());
@@ -415,7 +416,7 @@ void ImGuiManager::DrawProjectSettingsWindow()
     ImGui::SameLine();
     ImGui::TextDisabled("%s", kProjectEnvironmentPath);
 
-    if (ImGui::CollapsingHeader("表示とフレーム", ImGuiTreeNodeFlags_DefaultOpen))
+    if (EditorPreferences::SectionHeader("表示とフレーム", ImGuiTreeNodeFlags_DefaultOpen))
     {
         ImGui::TextDisabled(
             "適用後: %u x %u",
@@ -443,7 +444,7 @@ void ImGuiManager::DrawProjectSettingsWindow()
         PerformanceGovernor::DrawImGui();
     }
 
-    if (ImGui::CollapsingHeader("グラフィックス", ImGuiTreeNodeFlags_DefaultOpen))
+    if (EditorPreferences::SectionHeader("グラフィックス", ImGuiTreeNodeFlags_DefaultOpen))
     {
         DrawUpscaleControls();
         bool computeGBuffer = RendererSettings::GetAuthoredComputeGBufferEnabled();
@@ -466,7 +467,7 @@ void ImGuiManager::DrawProjectSettingsWindow()
         ImGui::SliderFloat("露光", &m_Exposure, 0.01f, 10.0f, "%.2f", ImGuiSliderFlags_Logarithmic);
     }
 
-    if (ImGui::CollapsingHeader("Advanced GPU", ImGuiTreeNodeFlags_DefaultOpen))
+    if (EditorPreferences::SectionHeader("Advanced GPU", ImGuiTreeNodeFlags_DefaultOpen))
     {
         bool meshShaders = RendererSettings::GetMeshShadersEnabled();
         ImGui::BeginDisabled(!MeshShaderPipeline::IsAvailable());
@@ -1122,7 +1123,7 @@ void ImGuiManager::DrawProjectSettingsWindow()
         ImGui::EndDisabled();
     }
 
-    if (ImGui::CollapsingHeader("照明予算", ImGuiTreeNodeFlags_DefaultOpen))
+    if (EditorPreferences::SectionHeader("照明予算", ImGuiTreeNodeFlags_DefaultOpen))
     {
         int screenBudget = RendererSettings::GetScreenLightBudget();
         if (ImGui::SliderInt("画面内 Physical Light", &screenBudget, 1, 32))
@@ -1186,7 +1187,7 @@ void ImGuiManager::DrawProjectSettingsWindow()
             "ライトは GPU 上でタイル別 instance list と volumetric shaft list に圧縮され、ピクセル当たりの評価数はタイル重複予算を超えません。");
     }
 
-    if (ImGui::CollapsingHeader("IES配光", ImGuiTreeNodeFlags_DefaultOpen))
+    if (EditorPreferences::SectionHeader("IES配光", ImGuiTreeNodeFlags_DefaultOpen))
     {
         bool iesEnabled = RendererSettings::GetIesProfilesEnabled();
         if (ImGui::Checkbox("IESプロファイルを有効化", &iesEnabled))
@@ -1197,7 +1198,7 @@ void ImGuiManager::DrawProjectSettingsWindow()
                            "明るさはライト強度で調整できます。");
     }
 
-    const bool showShadowSettings = ImGui::CollapsingHeader("シャドウ", ImGuiTreeNodeFlags_DefaultOpen);
+    const bool showShadowSettings = EditorPreferences::SectionHeader("シャドウ", ImGuiTreeNodeFlags_DefaultOpen);
     const bool rasterShadows = Raytracing::NeedsRasterShadowMaps();
     if (showShadowSettings && !rasterShadows)
     {
@@ -1389,7 +1390,7 @@ void ImGuiManager::DrawProjectSettingsWindow()
         }
     }
 
-    if (ImGui::CollapsingHeader("Local Height Fog", ImGuiTreeNodeFlags_DefaultOpen))
+    if (EditorPreferences::SectionHeader("Local Height Fog", ImGuiTreeNodeFlags_DefaultOpen))
     {
         if (ImGui::Button("Height Fog を追加"))
         {

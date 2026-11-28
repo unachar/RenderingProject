@@ -1,4 +1,5 @@
 #include "pch.h"
+#include "neuralmaterial.h"
 #include "materialmanager.h"
 #include "editorvisibility.h"
 #include "assetthumbnailmanager.h"
@@ -575,7 +576,12 @@ void MaterialManager::SetGraphProgram(AssetHandle handle, const MaterialGraph* g
         return;
     }
     runtime.GraphStatus.clear();
-    if (runtime.GraphActive && runtime.GraphProgramHash == program.Hash)
+    auto uploadTexels = program.Texels;
+    uint64_t neuralHash = 0;
+    if (material.Surface != MaterialSurface::Masked && !program.UsesTime && !program.UsesView)
+        neuralHash = NeuralMaterial::AppendModel(MaterialManager::Registry().Resolve(handle), *graph, uploadTexels);
+    const uint64_t effectiveHash = program.Hash ^ neuralHash;
+    if (runtime.GraphActive && runtime.GraphProgramHash == effectiveHash)
     {
         return; // プログラムが同じなら、命令数なども変わらない
     }
@@ -626,10 +632,11 @@ void MaterialManager::SetGraphProgram(AssetHandle handle, const MaterialGraph* g
         }
     }
     // 専用シェーダー用の構造キーを登録し、照合用テクセルをプログラムの末尾に足してから書き込む
-    auto uploadTexels = program.Texels;
     // 新しいプログラムが GPU に届くまでは専用 PSO を使わない（届いた後で UpdateGraphPrograms が切り替える）。
     // 超解像のリアルタイム計算を使うマテリアルは専用化しない（Key = 0 として扱う）
-    auto registered = MaterialGraphSpecialization::Register(uploadTexels, program.InstructionDims);
+    MaterialGraphSpecialization::RegisterResult registered;
+    if (!neuralHash)
+        registered = MaterialGraphSpecialization::Register(uploadTexels, program.InstructionDims);
     if (runtime.DetailProgramActive)
     {
         registered.Key = 0;
@@ -650,7 +657,7 @@ void MaterialManager::SetGraphProgram(AssetHandle handle, const MaterialGraph* g
         runtime.GraphValuesStable = false; // 2 段目は値が落ち着いてから
     }
     TextureManager::UpdateDataTexture(runtime.GraphProgramSrv, 0, std::move(uploadTexels));
-    runtime.GraphProgramHash = program.Hash;
+    runtime.GraphProgramHash = effectiveHash;
     runtime.GraphHeader = program.Texels[0];
     runtime.GraphUsesTime = program.UsesTime;
     runtime.GraphActive = true;

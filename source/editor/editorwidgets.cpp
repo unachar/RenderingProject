@@ -1,6 +1,7 @@
 #include "pch.h"
 #include "editorpreferences.h"
 #include "editoricons.h"
+#include "editorqol.h"
 #include "spatialupscaler.h"
 #include "graphicsdevice.h"
 #include "transformmath.h"
@@ -65,8 +66,7 @@ namespace EditorWidgets
         const char* modes[] = {"Bilateral", "AMD FidelityFX FSR 1", "NVIDIA Image Scaling",
                                "NVIDIA DLSS Super Resolution", "Custom TSR"};
         int mode = static_cast<int>(RendererSettings::GetUpscaleMode());
-        ImGui::SetNextItemWidth(-1.0f);
-        if (ImGui::Combo("アップスケーラー", &mode, modes, IM_ARRAYSIZE(modes)))
+        if (ImGui::Combo(EditorProps::RowLabel("アップスケーラー").c_str(), &mode, modes, IM_ARRAYSIZE(modes)))
         {
             RendererSettings::SetUpscaleMode(static_cast<UpscaleMode>(mode));
             RendererState::m_TaaFrameIndex = 0;
@@ -96,8 +96,8 @@ namespace EditorWidgets
                 TemporalUpscaler::SetSubpixelAAEnabled(subpixelAA);
             }
             bool inputTaa = TemporalUpscaler::IsInputTaaEnabled();
-            ImGui::SetNextItemWidth(-1.0f);
-            ImGui::SliderFloat("##TsrSharpness", &TemporalUpscaler::Sharpness(), 0.0f, 1.0f, "シャープネス %.2f");
+            ImGui::SliderFloat(EditorProps::RowLabel("シャープネス").c_str(), &TemporalUpscaler::Sharpness(), 0.0f, 1.0f,
+                               "%.2f");
             if (ImGui::IsItemHovered())
             {
                 ImGui::SetTooltip("TSR の後段に RCAS（コントラスト適応シャープン）を掛けます。0 で無効。\n"
@@ -123,8 +123,7 @@ namespace EditorWidgets
             const char* qualities[] = {"Ultra Quality (1.3x)", "Quality (1.5x)", "Balanced (1.7x)",
                                        "Performance (2.0x)", "Custom"};
             int qualityIndex = static_cast<int>(quality);
-            ImGui::SetNextItemWidth(-1.0f);
-            if (ImGui::Combo("品質", &qualityIndex, qualities, IM_ARRAYSIZE(qualities)))
+            if (ImGui::Combo(EditorProps::RowLabel("品質").c_str(), &qualityIndex, qualities, IM_ARRAYSIZE(qualities)))
             {
                 quality = static_cast<UpscaleQuality>(qualityIndex);
                 RendererSettings::SetUpscaleQuality(quality);
@@ -144,7 +143,7 @@ namespace EditorWidgets
             isDlss ? 34 : static_cast<int>(roundf(RenderConfiguration::GetMinimumResolutionScale() * 100.0f));
         if (isDlss && resolutionPercent < minimumResolutionPercent)
         {
-            ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.2f, 1.0f), "DLSS の下限（34%%）未満のため Bilateral になっています");
+            ImGui::TextColored(EditorPreferences::Warning(), "DLSS の下限（34%%）未満のため Bilateral になっています");
         }
         // ドラッグ中は毎フレーム解像度を変えない。
         // 解像度の変更は「GPU 待機 + シーンの全レンダーターゲット再作成 + 全時間方向履歴の破棄」なので、
@@ -155,7 +154,8 @@ namespace EditorWidgets
         {
             resolutionPercent = s_DraggingPercent;
         }
-        ImGui::SliderInt("内部解像度", &resolutionPercent, minimumResolutionPercent, 100, "%d%%");
+        ImGui::SliderInt(EditorProps::RowLabel("内部解像度").c_str(), &resolutionPercent, minimumResolutionPercent, 100,
+                         "%d%%");
         if (ImGui::IsItemActive())
         {
             s_DraggingPercent = resolutionPercent;
@@ -204,8 +204,7 @@ namespace EditorWidgets
         {
             ImGui::TextWrapped("%s", DlssUpscaler::GetStatus());
             auto& dlss = DlssUpscaler::GetSettings();
-            ImGui::SetNextItemWidth(-1.0f);
-            ImGui::SliderFloat("##DlssSharpness", &dlss.Sharpness, 0.0f, 1.0f, "シャープネス %.2f");
+            ImGui::SliderFloat(EditorProps::RowLabel("シャープネス").c_str(), &dlss.Sharpness, 0.0f, 1.0f, "%.2f");
             if (ImGui::IsItemHovered())
             {
                 ImGui::SetTooltip("DLSS の後段に RCAS（コントラスト適応シャープン）を掛けます。0 で無効。\n"
@@ -217,8 +216,8 @@ namespace EditorWidgets
             }
             {
                 const char* presets[] = {"既定（ドライバー）", "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K"};
-                ImGui::SetNextItemWidth(-1.0f);
-                ImGui::Combo("##DlssPreset", &dlss.RenderPreset, presets, IM_ARRAYSIZE(presets));
+                ImGui::Combo(EditorProps::RowLabel("DLSS モデル").c_str(), &dlss.RenderPreset, presets,
+                             IM_ARRAYSIZE(presets));
                 if (ImGui::IsItemHovered())
                 {
                     ImGui::SetTooltip("DLSS のモデル（レンダープリセット）。新しいもの（J / K = Transformer）ほど\n"
@@ -244,8 +243,7 @@ namespace EditorWidgets
                 ImGui::Checkbox("TSR にも適用##TextureMipBias", &mipBias.ApplyToTsr);
             }
             ImGui::BeginDisabled(!mipBias.Enabled);
-            ImGui::SetNextItemWidth(-1.0f);
-            ImGui::SliderFloat("##TextureMipBiasOffset", &mipBias.Offset, -1.0f, 1.0f, "微調整 %+.2f");
+            ImGui::SliderFloat(EditorProps::RowLabel("微調整").c_str(), &mipBias.Offset, -1.0f, 1.0f, "%+.2f");
             if (ImGui::IsItemHovered())
             {
                 ImGui::SetTooltip("マイナス：さらにシャープ（モアレ・ちらつきが出やすい）\nプラス：穏やか\n右クリックで 0 に戻す");
@@ -291,7 +289,7 @@ namespace EditorWidgets
                 InspectorCategory Category;
             } kMap[] = {
                 {"トランスフォーム", InspectorCategory::Transform}, {"AABB", InspectorCategory::Transform},
-                {"マテリアル", InspectorCategory::Material},         {"Materials", InspectorCategory::Material},
+                {"マテリアル", InspectorCategory::Material},         {"マテリアルスロット", InspectorCategory::Material},
                 {"ライト", InspectorCategory::Rendering},            {"Sun", InspectorCategory::Rendering},
                 {"カメラ", InspectorCategory::Rendering},            {"LOD", InspectorCategory::Rendering},
                 {"スプライト", InspectorCategory::Rendering},        {"物理設定", InspectorCategory::Physics},
@@ -375,68 +373,55 @@ namespace EditorWidgets
                 ImGui::SetNextItemOpen(true); // 検索で見つかったセクションは開く
             }
         }
-        return ImGui::CollapsingHeader(label, flags);
+        return EditorPreferences::SectionHeader(label, flags);
     }
 
     bool DrawAxisFloat3(const char* label, float* values, float speed, float minValue, float maxValue,
                         const float* defaults)
     {
+        // 「ラベル | X Y Z | 既定値に戻す」の 1 行。ラベル列は Details の他の行（EditorProps）と同じ幅にそろえる。
+        //  以前はラベルをドロップダウン風の箱と ▼ で描いていたが、押しても何も起きない見た目だけの印だったので、
+        //  普通のラベルにした（押せそうに見えるものは押せる、という約束を守る）
         bool changed = false;
         ImGui::PushID(label);
-        ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, ImVec2(3.0f, 2.0f));
-        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(6.0f, 2.0f));
-        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(3.0f, 2.0f));
-        ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(0.025f, 0.027f, 0.030f, 1.00f));
-        ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, ImVec4(0.050f, 0.055f, 0.064f, 1.00f));
-        ImGui::PushStyleColor(ImGuiCol_FrameBgActive, ImVec4(0.070f, 0.082f, 0.100f, 1.00f));
+        const float scale = EditorPreferences::Get().UiScale;
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(3.0f * scale, ImGui::GetStyle().ItemSpacing.y));
         {
             // テーブルは列の重みが保存・再配分されて幅が不揃いになるため、毎フレーム均等幅を計算して手動配置する
-            const float spacing = 3.0f;
-            const float barWidth = 3.0f;
-            const float barGap = 2.0f;
+            const float spacing = 3.0f * scale;
+            const float barWidth = 3.0f * scale;
+            const float barGap = 2.0f * scale;
             const float height = ImGui::GetFrameHeight();
             const float avail = ImGui::GetContentRegionAvail().x;
             const float resetWidth = defaults ? height : 0.0f;
             const int gapCount = defaults ? 4 : 3;
-            const float labelWidth = std::clamp(avail * 0.30f, 40.0f, 82.0f);
+            const float labelWidth = EditorPreferences::PropertyLabelWidth(avail);
             const float fieldCell =
-                std::max(24.0f, (avail - labelWidth - resetWidth - spacing * gapCount) / 3.0f);
+                std::max(24.0f * scale, (avail - labelWidth - resetWidth - spacing * gapCount) / 3.0f);
             const float dragWidth = std::max(8.0f, fieldCell - barWidth - barGap);
+            const char* axisIds[3] = {"##X", "##Y", "##Z"};
+            const char* axisNames[3] = {"X", "Y", "Z"};
 
-            const ImU32 axisColors[3] = {ImGui::GetColorU32(ImVec4(0.86f, 0.18f, 0.14f, 1.00f)),
-                                         ImGui::GetColorU32(ImVec4(0.24f, 0.68f, 0.25f, 1.00f)),
-                                         ImGui::GetColorU32(ImVec4(0.18f, 0.42f, 0.86f, 1.00f))};
-            const char* axisIds[3] = {"##R", "##G", "##B"};
-
-            ImGui::InvisibleButton("##AxisLabel", ImVec2(labelWidth, height));
+            ImGui::Dummy(ImVec2(labelWidth, height));
             {
-                ImDrawList* drawList = ImGui::GetWindowDrawList();
                 const ImVec2 min = ImGui::GetItemRectMin();
-                const ImVec2 max = ImGui::GetItemRectMax();
-                drawList->AddRectFilled(min, max, ImGui::GetColorU32(ImVec4(0.095f, 0.100f, 0.108f, 1.00f)), 2.0f);
-                drawList->AddRect(min, max, ImGui::GetColorU32(ImVec4(0.18f, 0.19f, 0.20f, 1.00f)), 2.0f);
-
                 const float textY = min.y + (height - ImGui::GetTextLineHeight()) * 0.5f;
-                drawList->PushClipRect(min, ImVec2(max.x - 16.0f, max.y), true);
-                drawList->AddText(ImVec2(min.x + 8.0f, textY), ImGui::GetColorU32(ImGuiCol_Text), label);
+                ImDrawList* drawList = ImGui::GetWindowDrawList();
+                drawList->PushClipRect(min, ImVec2(min.x + labelWidth - 6.0f * scale, min.y + height), true);
+                drawList->AddText(ImVec2(min.x, textY), ImGui::GetColorU32(ImGuiCol_Text), label);
                 drawList->PopClipRect();
-
-                const float arrowX = max.x - 9.0f;
-                const float arrowY = min.y + height * 0.5f - 1.0f;
-                drawList->AddTriangleFilled(ImVec2(arrowX - 4.0f, arrowY - 2.0f), ImVec2(arrowX + 4.0f, arrowY - 2.0f),
-                                            ImVec2(arrowX, arrowY + 3.0f),
-                                            ImGui::GetColorU32(ImVec4(0.62f, 0.66f, 0.70f, 1.00f)));
             }
 
             for (int i = 0; i < 3; ++i)
             {
-                ImGui::SameLine(0.0f, spacing);
+                ImGui::SameLine(0.0f, i == 0 ? ImGui::GetStyle().ItemInnerSpacing.x : spacing);
                 ImGui::Dummy(ImVec2(barWidth, height));
                 ImGui::GetWindowDrawList()->AddRectFilled(ImGui::GetItemRectMin(), ImGui::GetItemRectMax(),
-                                                          axisColors[i], 1.0f);
+                                                          EditorPreferences::AxisColor(i), 1.0f);
                 ImGui::SameLine(0.0f, barGap);
                 ImGui::SetNextItemWidth(dragWidth);
                 changed |= ImGui::DragFloat(axisIds[i], &values[i], speed, minValue, maxValue, "%.3f");
+                ImGui::SetItemTooltip("%s %s（ドラッグで変更 / ダブルクリックで入力）", label, axisNames[i]);
             }
             if (defaults)
             {
@@ -452,8 +437,7 @@ namespace EditorWidgets
                 }
             }
         }
-        ImGui::PopStyleColor(3);
-        ImGui::PopStyleVar(3);
+        ImGui::PopStyleVar();
         ImGui::PopID();
         return changed;
     }

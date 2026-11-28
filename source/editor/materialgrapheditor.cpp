@@ -1,4 +1,5 @@
 #include "pch.h"
+#include "editorpreferences.h"
 #include "../cachepaths.h"
 #include "../cachefile.h"
 #include "graphvisuals.h"
@@ -7,6 +8,7 @@
 #include <imgui_internal.h>
 #include <limits>
 #include <functional>
+#include "neuralmaterial.h"
 #include "materialgrapheditor.h"
 #include "materialgraph.h"
 #include "materialgraphcompiler.h"
@@ -980,7 +982,7 @@ namespace
         }
         const bool hasCave = TerrainOutputLink(document.Graph, MaterialOutputPin::CaveVoid) != nullptr;
         if ((hasCave || TerrainOutputLink(document.Graph, MaterialOutputPin::Displacement)) &&
-            ImGui::CollapsingHeader("地形をソリッド化"))
+            EditorPreferences::SectionHeader("地形をソリッド化"))
         {
             if (hasCave)
             {
@@ -7176,6 +7178,8 @@ void MaterialGraphEditor::DrawPreviewPanel(AssetHandle material)
     MaterialPreview::DrawImage(material);
     ImGui::EndChild();
     MaterialPreview::DrawControls();
+    if (!document.LoadFailed)
+        NeuralMaterial::Draw(material, document.Graph);
 
     ImGui::SeparatorText("グラフ");
     size_t textures = 0;
@@ -7189,7 +7193,7 @@ void MaterialGraphEditor::DrawPreviewPanel(AssetHandle material)
     {
         ImGui::TextDisabled("マテリアル設定は親マテリアルで変更します（インスタンス）");
     }
-    else if (!document.LoadFailed && ImGui::CollapsingHeader("マテリアル設定（Details）", ImGuiTreeNodeFlags_DefaultOpen))
+    else if (!document.LoadFailed && EditorPreferences::SectionHeader("マテリアル設定（Details）", ImGuiTreeNodeFlags_DefaultOpen))
     {
         DrawGraphSettings(document, material);
     }
@@ -7379,6 +7383,7 @@ void MaterialGraphEditor::Shutdown()
     MaterialGraphGpu::CancelAll();
     MaterialGraphLive::Shutdown();
     MaterialGraphGpu::Shutdown(); // GPU 待ちのワーカーを解放してから、ドキュメント（ジョブの future）を破棄する
+    NeuralMaterial::Shutdown();
     documents.clear();
     MaterialGraphTextures::Clear();
     focusedMaterial = 0;

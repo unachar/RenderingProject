@@ -1099,7 +1099,7 @@ void EditorQol::DrawPinnedSection(EntityID entity)
         return;
     }
     ImGui::PushStyleColor(ImGuiCol_Header, EditorPreferences::AccentActive());
-    const bool open = ImGui::CollapsingHeader("★ ピン留め##DetailsPinned", ImGuiTreeNodeFlags_DefaultOpen);
+    const bool open = EditorPreferences::SectionHeader("★ ピン留め##DetailsPinned", ImGuiTreeNodeFlags_DefaultOpen);
     ImGui::PopStyleColor();
     ImGui::SetItemTooltip("各項目の右クリック →「ピン留め」で追加 / 外す");
     if (open)
@@ -1308,10 +1308,48 @@ namespace EditorProps
 {
     using Kind = EditorQol::PropertyKind;
 
+    std::string RowLabel(const char* label)
+    {
+        ImGuiContext& g = *GImGui;
+        ImGuiWindow* window = g.CurrentWindow;
+        const char* visibleEnd = ImGui::FindRenderedTextEnd(label);
+        // 見えるラベルが無い / 行の途中（SameLine の後）/ 表の中では、呼び出し側の並びを崩さない
+        const bool canUseRow = visibleEnd != label && !window->SkipItems && !window->DC.IsSameLine &&
+                               g.CurrentTable == nullptr;
+        if (!canUseRow)
+        {
+            return label;
+        }
+        const ImGuiStyle& style = g.Style;
+        const float scale = EditorPreferences::Get().UiScale;
+        const float labelWidth = EditorPreferences::PropertyLabelWidth(ImGui::GetContentRegionAvail().x);
+        const ImVec2 rowMin = window->DC.CursorPos;
+        const float rowHeight = ImGui::GetFrameHeight();
+        // ラベル列の右端は、既定値から変えた印（AfterProperty が値の左に描く点）のために空けておく
+        const float textMaxX = rowMin.x + labelWidth - 8.0f * scale;
+        const ImVec2 textSize = ImGui::CalcTextSize(label, visibleEnd);
+        ImGui::RenderTextEllipsis(window->DrawList, ImVec2(rowMin.x, rowMin.y + style.FramePadding.y),
+                                  ImVec2(textMaxX, rowMin.y + rowHeight), textMaxX, label, visibleEnd, &textSize);
+        const bool truncated = textSize.x > textMaxX - rowMin.x;
+        if (truncated && ImGui::IsWindowHovered() &&
+            ImGui::IsMouseHoveringRect(rowMin, ImVec2(textMaxX, rowMin.y + rowHeight)))
+        {
+            ImGui::SetTooltip("%.*s", static_cast<int>(visibleEnd - label), label);
+        }
+        // ラベルは ImGui のアイテムにせず、カーソルだけ値の列へ進める。
+        // こうすると呼び出し側の SetNextItemWidth などの指定が、そのままウィジェットに届く
+        ImGui::SetCursorScreenPos(ImVec2(rowMin.x + labelWidth + style.ItemSpacing.x, rowMin.y));
+        if (!(g.NextItemData.HasFlags & ImGuiNextItemDataFlags_HasWidth))
+        {
+            ImGui::SetNextItemWidth(-FLT_MIN);
+        }
+        return std::string("##") + label;
+    }
+
     bool DragFloat(const char* label, float* v, float speed, float minValue, float maxValue, const char* format,
                    ImGuiSliderFlags flags)
     {
-        const bool changed = ImGui::DragFloat(label, v, speed, minValue, maxValue, format, flags);
+        const bool changed = ImGui::DragFloat(RowLabel(label).c_str(), v, speed, minValue, maxValue, format, flags);
         return EditorQol::AfterProperty(Kind::DragFloat, v, 1, label, speed, minValue, maxValue, format, flags, changed) ||
                changed;
     }
@@ -1319,7 +1357,7 @@ namespace EditorProps
     bool DragFloat2(const char* label, float v[2], float speed, float minValue, float maxValue, const char* format,
                     ImGuiSliderFlags flags)
     {
-        const bool changed = ImGui::DragFloat2(label, v, speed, minValue, maxValue, format, flags);
+        const bool changed = ImGui::DragFloat2(RowLabel(label).c_str(), v, speed, minValue, maxValue, format, flags);
         return EditorQol::AfterProperty(Kind::DragFloat, v, 2, label, speed, minValue, maxValue, format, flags, changed) ||
                changed;
     }
@@ -1327,7 +1365,7 @@ namespace EditorProps
     bool DragFloat3(const char* label, float v[3], float speed, float minValue, float maxValue, const char* format,
                     ImGuiSliderFlags flags)
     {
-        const bool changed = ImGui::DragFloat3(label, v, speed, minValue, maxValue, format, flags);
+        const bool changed = ImGui::DragFloat3(RowLabel(label).c_str(), v, speed, minValue, maxValue, format, flags);
         return EditorQol::AfterProperty(Kind::DragFloat, v, 3, label, speed, minValue, maxValue, format, flags, changed) ||
                changed;
     }
@@ -1335,7 +1373,7 @@ namespace EditorProps
     bool DragFloat4(const char* label, float v[4], float speed, float minValue, float maxValue, const char* format,
                     ImGuiSliderFlags flags)
     {
-        const bool changed = ImGui::DragFloat4(label, v, speed, minValue, maxValue, format, flags);
+        const bool changed = ImGui::DragFloat4(RowLabel(label).c_str(), v, speed, minValue, maxValue, format, flags);
         return EditorQol::AfterProperty(Kind::DragFloat, v, 4, label, speed, minValue, maxValue, format, flags, changed) ||
                changed;
     }
@@ -1343,7 +1381,7 @@ namespace EditorProps
     bool SliderFloat(const char* label, float* v, float minValue, float maxValue, const char* format,
                      ImGuiSliderFlags flags)
     {
-        const bool changed = ImGui::SliderFloat(label, v, minValue, maxValue, format, flags);
+        const bool changed = ImGui::SliderFloat(RowLabel(label).c_str(), v, minValue, maxValue, format, flags);
         return EditorQol::AfterProperty(Kind::SliderFloat, v, 1, label, 0.0f, minValue, maxValue, format, flags,
                                         changed) ||
                changed;
@@ -1352,7 +1390,7 @@ namespace EditorProps
     bool SliderFloat2(const char* label, float v[2], float minValue, float maxValue, const char* format,
                       ImGuiSliderFlags flags)
     {
-        const bool changed = ImGui::SliderFloat2(label, v, minValue, maxValue, format, flags);
+        const bool changed = ImGui::SliderFloat2(RowLabel(label).c_str(), v, minValue, maxValue, format, flags);
         return EditorQol::AfterProperty(Kind::SliderFloat, v, 2, label, 0.0f, minValue, maxValue, format, flags,
                                         changed) ||
                changed;
@@ -1361,7 +1399,7 @@ namespace EditorProps
     bool SliderFloat3(const char* label, float v[3], float minValue, float maxValue, const char* format,
                       ImGuiSliderFlags flags)
     {
-        const bool changed = ImGui::SliderFloat3(label, v, minValue, maxValue, format, flags);
+        const bool changed = ImGui::SliderFloat3(RowLabel(label).c_str(), v, minValue, maxValue, format, flags);
         return EditorQol::AfterProperty(Kind::SliderFloat, v, 3, label, 0.0f, minValue, maxValue, format, flags,
                                         changed) ||
                changed;
@@ -1370,7 +1408,7 @@ namespace EditorProps
     bool DragInt(const char* label, int* v, float speed, int minValue, int maxValue, const char* format,
                  ImGuiSliderFlags flags)
     {
-        const bool changed = ImGui::DragInt(label, v, speed, minValue, maxValue, format, flags);
+        const bool changed = ImGui::DragInt(RowLabel(label).c_str(), v, speed, minValue, maxValue, format, flags);
         return EditorQol::AfterProperty(Kind::DragInt, v, 1, label, speed, static_cast<float>(minValue),
                                         static_cast<float>(maxValue), format, flags, changed) ||
                changed;
@@ -1378,7 +1416,7 @@ namespace EditorProps
 
     bool SliderInt(const char* label, int* v, int minValue, int maxValue, const char* format, ImGuiSliderFlags flags)
     {
-        const bool changed = ImGui::SliderInt(label, v, minValue, maxValue, format, flags);
+        const bool changed = ImGui::SliderInt(RowLabel(label).c_str(), v, minValue, maxValue, format, flags);
         return EditorQol::AfterProperty(Kind::SliderInt, v, 1, label, 0.0f, static_cast<float>(minValue),
                                         static_cast<float>(maxValue), format, flags, changed) ||
                changed;
@@ -1386,20 +1424,20 @@ namespace EditorProps
 
     bool Checkbox(const char* label, bool* v)
     {
-        const bool changed = ImGui::Checkbox(label, v);
+        const bool changed = ImGui::Checkbox(RowLabel(label).c_str(), v);
         return EditorQol::AfterProperty(Kind::Checkbox, v, 1, label, 0.0f, 0.0f, 0.0f, nullptr, 0, changed) || changed;
     }
 
     bool ColorEdit3(const char* label, float color[3], ImGuiColorEditFlags flags)
     {
-        const bool changed = ImGui::ColorEdit3(label, color, flags);
+        const bool changed = ImGui::ColorEdit3(RowLabel(label).c_str(), color, flags);
         return EditorQol::AfterProperty(Kind::Color3, color, 3, label, 0.0f, 0.0f, 0.0f, nullptr, flags, changed) ||
                changed;
     }
 
     bool ColorEdit4(const char* label, float color[4], ImGuiColorEditFlags flags)
     {
-        const bool changed = ImGui::ColorEdit4(label, color, flags);
+        const bool changed = ImGui::ColorEdit4(RowLabel(label).c_str(), color, flags);
         return EditorQol::AfterProperty(Kind::Color4, color, 4, label, 0.0f, 0.0f, 0.0f, nullptr, flags, changed) ||
                changed;
     }
@@ -1407,7 +1445,7 @@ namespace EditorProps
     bool SliderAngle(const char* label, float* radians, float minDegrees, float maxDegrees, const char* format,
                      ImGuiSliderFlags flags)
     {
-        const bool changed = ImGui::SliderAngle(label, radians, minDegrees, maxDegrees, format, flags);
+        const bool changed = ImGui::SliderAngle(RowLabel(label).c_str(), radians, minDegrees, maxDegrees, format, flags);
         return EditorQol::AfterProperty(Kind::SliderAngle, radians, 1, label, 0.0f, minDegrees, maxDegrees, format,
                                         flags, changed) ||
                changed;

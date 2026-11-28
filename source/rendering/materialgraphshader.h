@@ -55,6 +55,7 @@ namespace MaterialGraphGpu
         DynamicEmission = 5,
         // 不透明度マスクの動的ベイク（DXR の影レイ用）。RGBA16F の a にマスク、rgb は 1
         DynamicOpacity = 6,
+        NeuralReference = 7,
     };
 
     // ---- プレビュー（UI スレッド）
