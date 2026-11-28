@@ -46,6 +46,8 @@ void ImGuiManager::InitializeWorkspaces()
                                  "Animation Preview"});
         registry.RegisterWindow({"niagara", "Niagara（パーティクル）", "Niagara", &m_ShowNiagaraWindow,
                                  [] { NiagaraWindow::Draw(&m_ShowNiagaraWindow); }, kAuthoring, "Niagara Particles"});
+        registry.RegisterWindow({"chemistry", "化学シミュレーション", "化学シミュレーション", &m_ShowChemistryWindow,
+                                 DrawChemistryWindow, kAuthoring, "Science Chemistry Simulation NaCl Diffusion"});
         registry.RegisterWindow({"sequencer", "シーケンサー", "シーケンサー", &m_ShowSequencerWindow,
                                  [] { SequencerEditorBridge::Draw(&m_ShowSequencerWindow); }, kAuthoring, "Sequencer"});
         registry.RegisterWindow({"textures", "テクスチャ一覧", "テクスチャ一覧", &m_ShowTextureListWindow, {}, kAuthoring,

@@ -1,9 +1,10 @@
-// ProceduralTexture::Scalar の値と uv 勾配を、Slang の前進モード自動微分で求める HLSL を生成する。
+// ProceduralTexture::Scalar の値と uv 勾配を、Slang の自動微分で求める HLSL を生成する。
 // 生成物：shader/hlsl/ProceduralTextureGradient.generated.hlsli（tools/generate_procedural_gradient.ps1 が作る）。
 // DXC でコンパイルする既存シェーダーは生成物を #include して使う。このファイルを直接 DXC に渡さないこと。
 //
 // 中心差分の法線は Scalar（フラクタルノイズ一式）を 4 回評価していた。
-// 前進モードでは 1 方向あたり「値 + 方向微分」を 1 回の評価で求めるので、u・v の 2 回で済む。
+// 一般経路では、前進モードで u・v の方向微分をそれぞれ 1 回の評価で求める。
+// Perlin / Value の単一オクターブと FBm は、逆モードで同じ格子の u・v 偏微分をまとめて求める。
 //
 // 中心差分 (f(u+e) - f(u-e)) / 2e は「画素幅で平均した傾き」なので、ただの微分とは次の点で違う。勾配版もこれに揃える。
 //  1. 細かい振動はなまる（周波数 k の成分は sinc(2πke) 倍）。
@@ -11,11 +12,12 @@
 //  2. 折れ目（abs, min, max, saturate, clamp, smoothstep の端など）と急な段差は、画素幅に広がる。
 //     → それらの関数の導関数を「入力を線形とみなしたときの、画素幅の割線」に置き換える（NoiseSecant*）。
 //        割線は区分線形の関数では厳密で、滑らかな部分では普通の微分と一致する。値は元の関数のまま。
-//  値が飛ぶ（不連続な）パターンは割線でも再現できないので、呼び出し側（ProceduralTexture::GradientSupported）が
+//  値が飛ぶ（不連続な）パターンは割線でも再現できないので、呼び出し側（ProceduralTexture::UseAutodiffSlope）が
 //  中心差分を使う。
 
 #define PROCEDURAL_TEXTURE_GRADIENT_GENERATOR 1
 #define NOISE_DIFFERENTIABLE [ForwardDifferentiable]
+#define NOISE_LATTICE_DIFFERENTIABLE [Differentiable]
 #define NOISE_SMOOTH_DIFFERENTIABLE [ForwardDerivative(NoiseSecantSmoothForward)]
 #define NOISE_NO_DIFF no_diff
 #define NOISE_NO_DIFF_VALUE(expression) no_diff(expression)
@@ -34,13 +36,18 @@ static const float NoiseBandLimitCyclesPerCell = 0.75f;
 // 0 のときは割線ではなく普通の微分になる。
 static float NoiseSecantHalfStep = 0.0f;
 
+float NoiseBandLimitAttenuation(float cycles)
+{
+    const float t = 2.0f * NoiseBandLimitPi * NoiseBandLimitCyclesPerCell * cycles;
+    return t < 1e-3f ? 1.0f : (t < NoiseBandLimitPi ? sin(t) / t : 0.0f);
+}
+
 // 値は value のまま、導関数だけを sinc(2π * cycles) 倍にする（cycles = 半ステップあたりの周期数）。
 // 中心差分の減衰 sin(t) / t は t > π で負になる（＝エイリアス）ので、そこから先は 0 にする。
 [ForwardDifferentiable]
 float NoiseBandLimitDerivative(float value, no_diff float cycles)
 {
-    const float t = 2.0f * NoiseBandLimitPi * NoiseBandLimitCyclesPerCell * cycles;
-    const float attenuation = t < 1e-3f ? 1.0f : (t < NoiseBandLimitPi ? sin(t) / t : 0.0f);
+    const float attenuation = no_diff(NoiseBandLimitAttenuation(cycles));
     const float constant = detach(value);
     return constant + (value - constant) * attenuation;
 }
@@ -266,10 +273,111 @@ int2 NoiseSecantClamp(int2 x, int2 low, int2 high) { return clamp(x, low, high);
 #undef sin
 #undef cos
 
+// At z = 0, the lattice fade selects the lower plane. Hash those four corners
+// once and share them between the primal value and the reverse-mode derivative.
+[BackwardDifferentiable]
+float LatticeNoiseXY(uint basis, float2 position, uint4 hashes)
+{
+    float4 corners;
+    [ForceUnroll]
+    for (int index = 0; index < 4; ++index)
+    {
+        float2 offset = float2(index & 1, (index >> 1) & 1);
+        corners[index] = TextureNoise::LatticeCorner(basis, hashes[index], float3(position - offset, 0));
+    }
+    return TextureNoise::LatticeBilinear(corners, TextureNoise::LatticeFade(float3(position, 0)).xy);
+}
+
+float2 LatticeSecantClip(float value, float2 derivative, float2 footprint, float low, float high)
+{
+    float2 halfRange = abs(derivative) * footprint;
+    float2 slope;
+    [ForceUnroll]
+    for (int axis = 0; axis < 2; ++axis)
+    {
+        float belowHigh = NoiseSecantFractionBelow(value, halfRange[axis], high);
+        float belowLow = NoiseSecantFractionBelow(value, halfRange[axis], low);
+        slope[axis] = (belowHigh - belowLow) * derivative[axis];
+    }
+    return slope;
+}
+
+float3 LatticeTextureValueGradient(ProceduralTexture::Parameters params, float2 uv, float2 footprint)
+{
+    bool tileable = params.Tileable != 0;
+    bool singleOctave = params.Fractal == TextureNoise::FractalNone;
+    float frequency = max(params.Frequency, 0.001f);
+    float lacunarity = tileable ? max(1.0f, floor(params.Lacunarity + 0.5f)) : params.Lacunarity;
+    int octaveCount = singleOctave ? 1 : clamp(params.Octaves, 1, 12);
+    float amplitude = 1.0f;
+    float normalization = 0.0f;
+    float3 sum = 0.0f;
+    [loop]
+    for (int octave = 0; octave < octaveCount; ++octave)
+    {
+        int period = tileable ? max(1, (int)floor(frequency + 0.5f)) : 0;
+        float scale = tileable ? (float)period : frequency;
+        uint seed = TextureNoise::Hash(params.Seed + octave * int(NoiseHashConstants::SpectralWaveStride));
+        float2 position = uv * scale;
+        int2 cell = int2(floor(position));
+        uint4 hashes;
+        [ForceUnroll]
+        for (int index = 0; index < 4; ++index)
+        {
+            int2 offset = int2(index & 1, (index >> 1) & 1);
+            hashes[index] = TextureNoise::Hash3(TextureNoise::WrapCell(int3(cell + offset, 0), period), seed);
+        }
+        DifferentialPair<float2> latticePosition = diffPair(position - float2(cell));
+        bwd_diff(LatticeNoiseXY)(params.BasisType, latticePosition, hashes, 1.0f);
+        float value = LatticeNoiseXY(params.BasisType, latticePosition.p, hashes);
+        float2 slope = latticePosition.d * scale;
+        if (params.BasisType == TextureNoise::BasisPerlin)
+        {
+            value *= 0.95f;
+            slope = LatticeSecantClip(value, slope * 0.95f, footprint, -1.0f, 1.0f);
+            value = clamp(value, -1.0f, 1.0f);
+        }
+        slope *= float2(NoiseBandLimitAttenuation(scale * footprint.x),
+                        NoiseBandLimitAttenuation(scale * footprint.y));
+        sum += float3(value, slope) * amplitude;
+        normalization += amplitude;
+        amplitude *= params.Gain;
+        frequency *= lacunarity;
+    }
+    if (singleOctave)
+    {
+        sum *= 0.5f;
+    }
+    else
+    {
+        sum = sum / max(normalization, 1e-5f) * 0.8f;
+    }
+    float noise = saturate(sum.x + 0.5f);
+    float2 slope = LatticeSecantClip(sum.x + 0.5f, sum.yz, footprint, 0.0f, 1.0f);
+    float value = (noise - 0.5f) * params.Contrast + 0.5f + params.Bias;
+    slope *= params.Contrast;
+    if (0.5f * abs(params.Contrast) + abs(params.Bias) > 0.5f)
+    {
+        slope = LatticeSecantClip(value, slope, footprint, 0.0f, 1.0f);
+    }
+    else if (value <= 0.0f || value >= 1.0f)
+    {
+        slope = 0.0f;
+    }
+    return float3(saturate(value), slope);
+}
+
 // x = 値、yz = (∂/∂u, ∂/∂v)。footprint は u・v それぞれの中心差分の半ステップ（平均する画素幅の半分）。
-// 2 方向を 1 つのループで回し、ノイズの評価器を DXIL に 1 つだけ展開させる。
+// 一般経路では 2 方向を 1 つのループで回し、ノイズの評価器を DXIL に 1 つだけ展開させる。
 float3 ProceduralTextureValueGradient(ProceduralTexture::Parameters params, float2 uv, float2 footprint)
 {
+    [branch]
+    if (params.Kind == ProceduralTexture::TextureFractalNoise &&
+        (params.BasisType == TextureNoise::BasisPerlin || params.BasisType == TextureNoise::BasisValue) &&
+        (params.Fractal == TextureNoise::FractalNone || params.Fractal == TextureNoise::FractalFBm))
+    {
+        return LatticeTextureValueGradient(params, uv, footprint);
+    }
     float3 result = 0;
     [loop]
     for (int axis = 0; axis < 2; ++axis)

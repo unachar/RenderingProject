@@ -82,7 +82,7 @@ foreach ($fieldLine in ($structMatch.Groups[1].Value -split "\r?\n")) {
 
 $header = @"
 // 生成ファイル。編集しないこと（tools/generate_procedural_gradient.ps1 が
-// shader/slang/ProceduralTextureGradient.slang から Slang の前進モード自動微分で作る）。
+// shader/slang/ProceduralTextureGradient.slang から Slang の自動微分で作る）。
 // ProceduralTexture::ValueGradient(params, uv, footprint)：x = Scalar の値、yz = uv についての勾配。
 // footprint は u・v それぞれの中心差分の半ステップで、導関数だけを同じ幅で帯域制限する。
 #ifndef PROCEDURAL_TEXTURE_GRADIENT_GENERATED_HLSLI

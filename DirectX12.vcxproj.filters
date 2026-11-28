@@ -13,6 +13,9 @@
     <Filter Include="editor">
       <UniqueIdentifier>{7c0a9750-7900-4976-a5e5-0a3122e521e1}</UniqueIdentifier>
     </Filter>
+    <Filter Include="science">
+      <UniqueIdentifier>{04bc3668-4010-49a8-95a2-868cec56765b}</UniqueIdentifier>
+    </Filter>
     <Filter Include="entities">
       <UniqueIdentifier>{6cb068a0-f516-4ad2-81f3-0cc0aeaa341a}</UniqueIdentifier>
     </Filter>
@@ -158,6 +161,12 @@
     </ClCompile>
     <ClCompile Include="source\scene\atmosphere.cpp">
       <Filter>scene</Filter>
+    </ClCompile>
+    <ClCompile Include="source\science\chemistryengine.cpp">
+      <Filter>science</Filter>
+    </ClCompile>
+    <ClCompile Include="source\editor\editorchemistry.cpp">
+      <Filter>editor</Filter>
     </ClCompile>
     <ClCompile Include="source\models\animator.cpp">
       <Filter>models</Filter>
@@ -412,6 +421,12 @@
     </ClInclude>
     <ClInclude Include="source\scene\atmosphere.h">
       <Filter>scene</Filter>
+    </ClInclude>
+    <ClInclude Include="source\science\chemistryengine.h">
+      <Filter>science</Filter>
+    </ClInclude>
+    <ClInclude Include="source\science\cloudthermodynamics.h">
+      <Filter>science</Filter>
     </ClInclude>
     <ClInclude Include="source\models\animator.h">
       <Filter>models</Filter>

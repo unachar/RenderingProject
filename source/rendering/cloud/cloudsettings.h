@@ -32,6 +32,16 @@ enum class CloudDebug
 // 継承した第1層により、既存の設定と検証 API を維持する。
 struct CloudLayerSettings
 {
+    struct CondensationSettings
+    {
+        bool Enabled = false;
+        float TemperatureCelsius = 20.0f;
+        float RelativeHumidityPercent = 85.0f;
+        float PressureHectopascals = 1013.25f;
+        float SourceWorldHeight = 0.0f;
+        float AvailableLiftMeters = 650.0f;
+    };
+
     bool LayerEnabled = true;
     float BottomHeight = 20.0f;
     float TopHeight = 40.0f;
@@ -40,6 +50,7 @@ struct CloudLayerSettings
     float BaseScale = 0.006f;
     float DetailScale = 0.04f;
     float DetailStrength = 0.18f;
+    CondensationSettings Condensation;
 
     void ValidateLayer()
     {
@@ -53,6 +64,11 @@ struct CloudLayerSettings
         BaseScale = bounded(BaseScale, 0.006f, 0.00001f, 1);
         DetailScale = bounded(DetailScale, 0.04f, 0.00001f, 4);
         DetailStrength = bounded(DetailStrength, 0.18f, 0, 1);
+        Condensation.TemperatureCelsius = bounded(Condensation.TemperatureCelsius, 20, -20, 45);
+        Condensation.RelativeHumidityPercent = bounded(Condensation.RelativeHumidityPercent, 85, 0, 100);
+        Condensation.PressureHectopascals = bounded(Condensation.PressureHectopascals, 1013.25f, 500, 1100);
+        Condensation.SourceWorldHeight = bounded(Condensation.SourceWorldHeight, 0, -10000, 10000);
+        Condensation.AvailableLiftMeters = bounded(Condensation.AvailableLiftMeters, 650, 0, 6000);
     }
 };
 
@@ -63,6 +79,7 @@ struct CloudSettings : CloudLayerSettings
     CloudLayerSettings AdditionalLayers[MaxLayers - 1];
     bool Enabled = false;
     bool CastShadows = true;
+    float MetersPerWorldUnit = 1.0f;
     float Extinction = 0.12f;
     float PhaseG = 0.65f;
     float AmbientStrength = 0.5f;
@@ -159,6 +176,7 @@ struct CloudSettings : CloudLayerSettings
         {
             layer.ValidateLayer();
         }
+        MetersPerWorldUnit = bounded(MetersPerWorldUnit, 1, 0.1f, 1000);
         Extinction = bounded(Extinction, 0.12f, 0, 10);
         PhaseG = bounded(PhaseG, 0.65f, -0.9f, 0.9f);
         AmbientStrength = bounded(AmbientStrength, 0.5f, 0, 10);

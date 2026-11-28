@@ -14,6 +14,9 @@
 #ifndef NOISE_DIFFERENTIABLE
 #define NOISE_DIFFERENTIABLE
 #endif
+#ifndef NOISE_LATTICE_DIFFERENTIABLE
+#define NOISE_LATTICE_DIFFERENTIABLE NOISE_DIFFERENTIABLE
+#endif
 // NOISE_NO_DIFF: 微分しない float 引数の印（Slang の no_diff）。DXC では空。
 #ifndef NOISE_NO_DIFF
 #define NOISE_NO_DIFF
@@ -169,7 +172,7 @@ namespace TextureNoise
         return t * t * (3 - 2 * t);
     }
 
-    NOISE_DIFFERENTIABLE
+    NOISE_LATTICE_DIFFERENTIABLE
     float GradientDot(uint h, float3 p)
     {
         switch (h % 12)
@@ -239,6 +242,44 @@ namespace TextureNoise
         return sqrt(distances);
     }
 
+    NOISE_LATTICE_DIFFERENTIABLE
+    float LatticeCorner(uint basis, uint hash, float3 offset)
+    {
+        return basis == BasisValue ? Unit(hash) * 2 - 1 : GradientDot(hash, offset);
+    }
+
+    NOISE_LATTICE_DIFFERENTIABLE
+    float3 LatticeFade(float3 local)
+    {
+        return local * local * local * (local * (local * 6 - 15) + 10);
+    }
+
+    NOISE_LATTICE_DIFFERENTIABLE
+    float LatticeBilinear(float4 corners, float2 fade)
+    {
+        return lerp(lerp(corners.x, corners.y, fade.x), lerp(corners.z, corners.w, fade.x), fade.y);
+    }
+
+    NOISE_DIFFERENTIABLE
+    float InterpolateLatticeNoise(uint basis, float3 p, uint seed, int period)
+    {
+        int3 cell = (int3) floor(p);
+        float3 local = p - cell;
+        float3 fade = LatticeFade(local);
+        float corners[8];
+        [unroll]
+        NOISE_DIFF_UNROLL
+        for (int index = 0; index < 8; ++index)
+        {
+            int3 offset = int3(index & 1, (index >> 1) & 1, (index >> 2) & 1);
+            uint h = Hash3(WrapCell(cell + offset, period), seed);
+            corners[index] = LatticeCorner(basis, h, local - offset);
+        }
+        float a = LatticeBilinear(float4(corners[0], corners[1], corners[2], corners[3]), fade.xy);
+        float b = LatticeBilinear(float4(corners[4], corners[5], corners[6], corners[7]), fade.xy);
+        return lerp(a, b, fade.z);
+    }
+
     NOISE_DIFFERENTIABLE
     float LatticeBasisNoise(uint basis, float3 p, uint seed, int period)
     {
@@ -249,21 +290,7 @@ namespace TextureNoise
                 basis == BasisWorley ? saturate(distances.x * 1.2) : saturate((distances.y - distances.x) * 2);
             return value * 2 - 1;
         }
-        int3 cell = (int3) floor(p);
-        float3 local = p - cell;
-        float3 fade = local * local * local * (local * (local * 6 - 15) + 10);
-        float corners[8];
-        [unroll]
-        NOISE_DIFF_UNROLL
-        for (int index = 0; index < 8; ++index)
-        {
-            int3 offset = int3(index & 1, (index >> 1) & 1, (index >> 2) & 1);
-            uint h = Hash3(WrapCell(cell + offset, period), seed);
-            corners[index] = basis == BasisValue ? Unit(h) * 2 - 1 : GradientDot(h, local - offset);
-        }
-        float a = lerp(lerp(corners[0], corners[1], fade.x), lerp(corners[2], corners[3], fade.x), fade.y);
-        float b = lerp(lerp(corners[4], corners[5], fade.x), lerp(corners[6], corners[7], fade.x), fade.y);
-        float value = lerp(a, b, fade.z);
+        float value = InterpolateLatticeNoise(basis, p, seed, period);
         return basis == BasisValue ? value : clamp(value * 0.95, -1, 1);
     }
 

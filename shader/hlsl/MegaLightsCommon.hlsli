@@ -203,14 +203,18 @@ uint MLCellIndexFromWorld(float3 worldPos)
     return MLCellIndex(tile, MLSliceFromViewZ(view.z));
 }
 
-// GBuffer の深度からワールド座標（ピクセル中心）
-float3 MLWorldPositionFromDepth(uint2 pixel, float depth)
+// GBuffer の深度からビュー座標（ピクセル中心）
+float3 MLViewPositionFromViewZ(uint2 pixel, float viewZ)
 {
-    float viewZ = MLViewZFromDepth(depth);
     float2 ndc = float2((pixel.x + 0.5f) / MLScreen.x * 2.0f - 1.0f, 1.0f - (pixel.y + 0.5f) / MLScreen.y * 2.0f);
     float projectionW = (MLGrid.w & ML_GRID_ORTHOGRAPHIC) != 0u ? 1.0f : viewZ;
-    float3 view = float3((ndc.x - MLProjection.z) / MLProjection.x * projectionW,
-                         (ndc.y - MLProjection.w) / MLProjection.y * projectionW, viewZ);
+    return float3((ndc.x - MLProjection.z) / MLProjection.x * projectionW,
+                  (ndc.y - MLProjection.w) / MLProjection.y * projectionW, viewZ);
+}
+
+float3 MLWorldPositionFromDepth(uint2 pixel, float depth)
+{
+    float3 view = MLViewPositionFromViewZ(pixel, MLViewZFromDepth(depth));
     return mul(float4(view, 1.0f), MLViewToWorld).xyz;
 }
 

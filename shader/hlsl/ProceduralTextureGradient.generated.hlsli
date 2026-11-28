@@ -1,5 +1,5 @@
 // 生成ファイル。編集しないこと（tools/generate_procedural_gradient.ps1 が
-// shader/slang/ProceduralTextureGradient.slang から Slang の前進モード自動微分で作る）。
+// shader/slang/ProceduralTextureGradient.slang から Slang の自動微分で作る）。
 // ProceduralTexture::ValueGradient(params, uv, footprint)：x = Scalar の値、yz = uv についての勾配。
 // footprint は u・v それぞれの中心差分の半ステップで、導関数だけを同じ幅で帯域制限する。
 #ifndef PROCEDURAL_TEXTURE_GRADIENT_GENERATED_HLSLI
@@ -57,6 +57,696 @@ struct ProceduralTexture_Parameters_0
 
 
 
+uint TextureNoise_Hash_0(uint value_0)
+{
+    uint _S1 = (value_0 ^ (value_0 >> 16U)) * 2146121005U;
+    uint _S2 = (_S1 ^ (_S1 >> 15U)) * 2221713035U;
+    return _S2 ^ (_S2 >> 16U);
+}
+
+int TextureNoise_Wrap_0(int value_1, int period_0)
+{
+    if(period_0 <= int(0))
+    {
+        return value_1;
+    }
+    int remainder_0 = value_1 % period_0;
+    int _S3;
+    if(remainder_0 < int(0))
+    {
+        _S3 = remainder_0 + period_0;
+    }
+    else
+    {
+        _S3 = remainder_0;
+    }
+    return _S3;
+}
+
+int3 TextureNoise_WrapCell_0(int3 cell_0, int period_1)
+{
+    int _S4 = TextureNoise_Wrap_0(cell_0.x, period_1);
+    int _S5 = TextureNoise_Wrap_0(cell_0.y, period_1);
+    int _S6 = TextureNoise_Wrap_0(cell_0.z, period_1);
+    return int3(_S4, _S5, _S6);
+}
+
+uint TextureNoise_Hash3_0(int3 cell_1, uint seed_0)
+{
+    return TextureNoise_Hash_0((uint(cell_1.x) * 2376512323U) ^ (TextureNoise_Hash_0((uint(cell_1.y) * 3625334849U) ^ (TextureNoise_Hash_0((uint(cell_1.z) * 3407524639U) ^ seed_0)))));
+}
+
+float TextureNoise_Unit_0(uint h_0)
+{
+    return float(h_0 >> 8U) / 1.6777216e+07f;
+}
+
+float TextureNoise_GradientDot_0(uint h_1, float3 p_0)
+{
+    switch(h_1 % 12U)
+    {
+    case 0U:
+        {
+            return p_0.x + p_0.y;
+        }
+    case 1U:
+        {
+            return - p_0.x + p_0.y;
+        }
+    case 2U:
+        {
+            return p_0.x - p_0.y;
+        }
+    case 3U:
+        {
+            return - p_0.x - p_0.y;
+        }
+    case 4U:
+        {
+            return p_0.x + p_0.z;
+        }
+    case 5U:
+        {
+            return - p_0.x + p_0.z;
+        }
+    case 6U:
+        {
+            return p_0.x - p_0.z;
+        }
+    case 7U:
+        {
+            return - p_0.x - p_0.z;
+        }
+    case 8U:
+        {
+            return p_0.y + p_0.z;
+        }
+    case 9U:
+        {
+            return - p_0.y + p_0.z;
+        }
+    case 10U:
+        {
+            return p_0.y - p_0.z;
+        }
+    default:
+        {
+            return - p_0.y - p_0.z;
+        }
+    }
+}
+
+float TextureNoise_LatticeCorner_0(uint basis_0, uint hash_0, float3 offset_0)
+{
+    float _S7;
+    if(basis_0 == 1U)
+    {
+        _S7 = TextureNoise_Unit_0(hash_0) * 2.0f - 1.0f;
+    }
+    else
+    {
+        _S7 = TextureNoise_GradientDot_0(hash_0, offset_0);
+    }
+    return _S7;
+}
+
+float3 TextureNoise_LatticeFade_0(float3 local_0)
+{
+    return local_0 * local_0 * local_0 * (local_0 * (local_0 * 6.0f - 15.0f) + 10.0f);
+}
+
+struct DiffPair_float_0
+{
+    float primal_0;
+    float differential_0;
+};
+
+void _d_lerp_0(inout DiffPair_float_0 dpx_0, inout DiffPair_float_0 dpy_0, inout DiffPair_float_0 dps_0, float dOut_0)
+{
+    float _S8 = (1.0f - dps_0.primal_0) * dOut_0;
+    dpx_0.primal_0 = dpx_0.primal_0;
+    dpx_0.differential_0 = _S8;
+    DiffPair_float_0 _S9 = dpy_0;
+    float _S10 = dps_0.primal_0 * dOut_0;
+    dpy_0.primal_0 = dpy_0.primal_0;
+    dpy_0.differential_0 = _S10;
+    float _S11 = (_S9.primal_0 - dpx_0.primal_0) * dOut_0;
+    dps_0.primal_0 = _S9.primal_0;
+    dps_0.differential_0 = _S11;
+    return;
+}
+
+DiffPair_float_0 _d_lerp_1(DiffPair_float_0 dpx_1, DiffPair_float_0 dpy_1, DiffPair_float_0 dps_1)
+{
+    DiffPair_float_0 _S12 = { lerp(dpx_1.primal_0, dpy_1.primal_0, dps_1.primal_0), (1.0f - dps_1.primal_0) * dpx_1.differential_0 + dps_1.primal_0 * dpy_1.differential_0 + (dpy_1.primal_0 - dpx_1.primal_0) * dps_1.differential_0 };
+    return _S12;
+}
+
+float TextureNoise_LatticeBilinear_0(float4 corners_0, float2 fade_0)
+{
+    float _S13 = fade_0.x;
+    return lerp(lerp(corners_0.x, corners_0.y, _S13), lerp(corners_0.z, corners_0.w, _S13), fade_0.y);
+}
+
+float LatticeNoiseXY_0(uint basis_1, float2 position_0, uint4 hashes_0)
+{
+    float4 corners_1;
+    float3 _S14 = float3(position_0, 0.0f);
+    corners_1[int(0)] = TextureNoise_LatticeCorner_0(basis_1, hashes_0[int(0)], _S14);
+    corners_1[int(1)] = TextureNoise_LatticeCorner_0(basis_1, hashes_0[int(1)], float3(position_0 - float2(1.0f, 0.0f), 0.0f));
+    corners_1[int(2)] = TextureNoise_LatticeCorner_0(basis_1, hashes_0[int(2)], float3(position_0 - float2(0.0f, 1.0f), 0.0f));
+    corners_1[int(3)] = TextureNoise_LatticeCorner_0(basis_1, hashes_0[int(3)], float3(position_0 - float2(1.0f, 1.0f), 0.0f));
+    return TextureNoise_LatticeBilinear_0(corners_1, TextureNoise_LatticeFade_0(_S14).xy);
+}
+
+float NoiseSecantFractionBelow_0(float x_0, float halfRange_0, float edge_0)
+{
+    if(halfRange_0 > 0.0f)
+    {
+        return saturate((edge_0 - (x_0 - halfRange_0)) / (2.0f * halfRange_0));
+    }
+    float _S15;
+    if(x_0 < edge_0)
+    {
+        _S15 = 1.0f;
+    }
+    else
+    {
+        if(x_0 > edge_0)
+        {
+            _S15 = 0.0f;
+        }
+        else
+        {
+            _S15 = 0.5f;
+        }
+    }
+    return _S15;
+}
+
+float2 LatticeSecantClip_0(float value_2, float2 derivative_0, float2 footprint_0, float low_0, float high_0)
+{
+    float2 _S16 = abs(derivative_0) * footprint_0;
+    float2 slope_0;
+    slope_0[int(0)] = (NoiseSecantFractionBelow_0(value_2, _S16[int(0)], high_0) - NoiseSecantFractionBelow_0(value_2, _S16[int(0)], low_0)) * derivative_0[int(0)];
+    slope_0[int(1)] = (NoiseSecantFractionBelow_0(value_2, _S16[int(1)], high_0) - NoiseSecantFractionBelow_0(value_2, _S16[int(1)], low_0)) * derivative_0[int(1)];
+    return slope_0;
+}
+
+float NoiseBandLimitAttenuation_0(float cycles_0)
+{
+    float t_0 = 4.71238899230957031f * cycles_0;
+    float _S17;
+    if(t_0 < 0.00100000004749745f)
+    {
+        _S17 = 1.0f;
+    }
+    else
+    {
+        if(t_0 < 3.14159274101257324f)
+        {
+            _S17 = sin(t_0) / t_0;
+        }
+        else
+        {
+            _S17 = 0.0f;
+        }
+    }
+    return _S17;
+}
+
+struct DiffPair_vectorx3Cfloatx2C2x3E_0
+{
+    float2 primal_0;
+    float2 differential_0;
+};
+
+float s_primal_ctx_TextureNoise_GradientDot_0(uint h_2, float3 dpp_0)
+{
+    float _S18;
+    switch(h_2 % 12U)
+    {
+    case 0U:
+        {
+            _S18 = dpp_0.x + dpp_0.y;
+            break;
+        }
+    case 1U:
+        {
+            _S18 = - dpp_0.x + dpp_0.y;
+            break;
+        }
+    case 2U:
+        {
+            _S18 = dpp_0.x - dpp_0.y;
+            break;
+        }
+    case 3U:
+        {
+            _S18 = - dpp_0.x - dpp_0.y;
+            break;
+        }
+    case 4U:
+        {
+            _S18 = dpp_0.x + dpp_0.z;
+            break;
+        }
+    case 5U:
+        {
+            _S18 = - dpp_0.x + dpp_0.z;
+            break;
+        }
+    case 6U:
+        {
+            _S18 = dpp_0.x - dpp_0.z;
+            break;
+        }
+    case 7U:
+        {
+            _S18 = - dpp_0.x - dpp_0.z;
+            break;
+        }
+    case 8U:
+        {
+            _S18 = dpp_0.y + dpp_0.z;
+            break;
+        }
+    case 9U:
+        {
+            _S18 = - dpp_0.y + dpp_0.z;
+            break;
+        }
+    case 10U:
+        {
+            _S18 = dpp_0.y - dpp_0.z;
+            break;
+        }
+    default:
+        {
+            _S18 = - dpp_0.y - dpp_0.z;
+            break;
+        }
+    }
+    return _S18;
+}
+
+float s_primal_ctx_TextureNoise_LatticeCorner_0(uint basis_2, uint hash_1, float3 dpoffset_0)
+{
+    float _S19;
+    if(basis_2 == 1U)
+    {
+        _S19 = TextureNoise_Unit_0(hash_1) * 2.0f - 1.0f;
+    }
+    else
+    {
+        _S19 = s_primal_ctx_TextureNoise_GradientDot_0(hash_1, dpoffset_0);
+    }
+    return _S19;
+}
+
+float3 s_primal_ctx_TextureNoise_LatticeFade_0(float3 dplocal_0)
+{
+    return dplocal_0 * dplocal_0 * dplocal_0 * (dplocal_0 * (dplocal_0 * 6.0f - 15.0f) + 10.0f);
+}
+
+struct DiffPair_vectorx3Cfloatx2C4x3E_0
+{
+    float4 primal_0;
+    float4 differential_0;
+};
+
+float s_primal_ctx_lerp_0(float _S20, float _S21, float _S22)
+{
+    return lerp(_S20, _S21, _S22);
+}
+
+void s_bwd_prop_lerp_0(inout DiffPair_float_0 _S23, inout DiffPair_float_0 _S24, inout DiffPair_float_0 _S25, float _S26)
+{
+    _d_lerp_0(_S23, _S24, _S25, _S26);
+    return;
+}
+
+void s_bwd_prop_TextureNoise_LatticeBilinear_0(inout DiffPair_vectorx3Cfloatx2C4x3E_0 dpcorners_0, inout DiffPair_vectorx3Cfloatx2C2x3E_0 dpfade_0, float _s_dOut_0)
+{
+    float _S27 = dpcorners_0.primal_0.x;
+    float _S28 = dpcorners_0.primal_0.y;
+    float _S29 = dpfade_0.primal_0.x;
+    float _S30 = dpcorners_0.primal_0.z;
+    float _S31 = dpcorners_0.primal_0.w;
+    float _S32 = s_primal_ctx_lerp_0(_S30, _S31, _S29);
+    float _S33 = dpfade_0.primal_0.y;
+    DiffPair_float_0 _S34;
+    _S34.primal_0 = s_primal_ctx_lerp_0(_S27, _S28, _S29);
+    _S34.differential_0 = 0.0f;
+    DiffPair_float_0 _S35;
+    _S35.primal_0 = _S32;
+    _S35.differential_0 = 0.0f;
+    DiffPair_float_0 _S36;
+    _S36.primal_0 = _S33;
+    _S36.differential_0 = 0.0f;
+    s_bwd_prop_lerp_0(_S34, _S35, _S36, _s_dOut_0);
+    DiffPair_float_0 _S37;
+    _S37.primal_0 = _S30;
+    _S37.differential_0 = 0.0f;
+    DiffPair_float_0 _S38;
+    _S38.primal_0 = _S31;
+    _S38.differential_0 = 0.0f;
+    DiffPair_float_0 _S39;
+    _S39.primal_0 = _S29;
+    _S39.differential_0 = 0.0f;
+    s_bwd_prop_lerp_0(_S37, _S38, _S39, _S35.differential_0);
+    DiffPair_float_0 _S40;
+    _S40.primal_0 = _S27;
+    _S40.differential_0 = 0.0f;
+    DiffPair_float_0 _S41;
+    _S41.primal_0 = _S28;
+    _S41.differential_0 = 0.0f;
+    DiffPair_float_0 _S42;
+    _S42.primal_0 = _S29;
+    _S42.differential_0 = 0.0f;
+    s_bwd_prop_lerp_0(_S40, _S41, _S42, _S34.differential_0);
+    float2 _S43 = float2(_S39.differential_0 + _S42.differential_0, _S36.differential_0);
+    dpfade_0.primal_0 = dpfade_0.primal_0;
+    dpfade_0.differential_0 = _S43;
+    float4 _S44 = float4(_S40.differential_0, _S41.differential_0, _S37.differential_0, _S38.differential_0);
+    dpcorners_0.primal_0 = dpcorners_0.primal_0;
+    dpcorners_0.differential_0 = _S44;
+    return;
+}
+
+struct DiffPair_vectorx3Cfloatx2C3x3E_0
+{
+    float3 primal_0;
+    float3 differential_0;
+};
+
+void s_bwd_prop_TextureNoise_LatticeFade_0(inout DiffPair_vectorx3Cfloatx2C3x3E_0 dplocal_1, float3 _s_dOut_1)
+{
+    float3 _S45 = dplocal_1.primal_0;
+    float3 _S46 = _S45 * _S45;
+    float3 _S47 = dplocal_1.primal_0 * 6.0f - 15.0f;
+    float3 _S48 = _S46 * dplocal_1.primal_0 * _s_dOut_1;
+    float3 _S49 = (dplocal_1.primal_0 * _S47 + 10.0f) * _s_dOut_1;
+    float3 _S50 = dplocal_1.primal_0 * (dplocal_1.primal_0 * _S49);
+    float3 _S51 = _S47 * _S48 + (float3)6.0f * (dplocal_1.primal_0 * _S48) + _S46 * _S49 + _S50 + _S50;
+    dplocal_1.primal_0 = dplocal_1.primal_0;
+    dplocal_1.differential_0 = _S51;
+    return;
+}
+
+void s_bwd_prop_TextureNoise_GradientDot_0(uint h_3, inout DiffPair_vectorx3Cfloatx2C3x3E_0 dpp_1, float _s_dOut_2)
+{
+    float3 _S52;
+    switch(h_3 % 12U)
+    {
+    case 0U:
+        {
+            _S52 = float3(_s_dOut_2, _s_dOut_2, 0.0f);
+            break;
+        }
+    case 1U:
+        {
+            _S52 = float3(- _s_dOut_2, _s_dOut_2, 0.0f);
+            break;
+        }
+    case 2U:
+        {
+            _S52 = float3(_s_dOut_2, - _s_dOut_2, 0.0f);
+            break;
+        }
+    case 3U:
+        {
+            float _S53 = - _s_dOut_2;
+            _S52 = float3(_S53, _S53, 0.0f);
+            break;
+        }
+    case 4U:
+        {
+            _S52 = float3(_s_dOut_2, 0.0f, _s_dOut_2);
+            break;
+        }
+    case 5U:
+        {
+            _S52 = float3(- _s_dOut_2, 0.0f, _s_dOut_2);
+            break;
+        }
+    case 6U:
+        {
+            _S52 = float3(_s_dOut_2, 0.0f, - _s_dOut_2);
+            break;
+        }
+    case 7U:
+        {
+            float _S54 = - _s_dOut_2;
+            _S52 = float3(_S54, 0.0f, _S54);
+            break;
+        }
+    case 8U:
+        {
+            _S52 = float3(0.0f, _s_dOut_2, _s_dOut_2);
+            break;
+        }
+    case 9U:
+        {
+            _S52 = float3(0.0f, - _s_dOut_2, _s_dOut_2);
+            break;
+        }
+    case 10U:
+        {
+            _S52 = float3(0.0f, _s_dOut_2, - _s_dOut_2);
+            break;
+        }
+    default:
+        {
+            float _S55 = - _s_dOut_2;
+            _S52 = float3(0.0f, _S55, _S55);
+            break;
+        }
+    }
+    dpp_1.primal_0 = dpp_1.primal_0;
+    dpp_1.differential_0 = _S52;
+    return;
+}
+
+void s_bwd_prop_TextureNoise_LatticeCorner_0(uint basis_3, uint hash_2, inout DiffPair_vectorx3Cfloatx2C3x3E_0 dpoffset_1, float _s_dOut_3)
+{
+    DiffPair_vectorx3Cfloatx2C3x3E_0 _S56 = dpoffset_1;
+    float3 _S57 = (float3)0.0f;
+    float3 _S58;
+    if(basis_3 == 1U)
+    {
+        _S58 = _S57;
+    }
+    else
+    {
+        DiffPair_vectorx3Cfloatx2C3x3E_0 _S59;
+        _S59.primal_0 = _S56.primal_0;
+        _S59.differential_0 = _S57;
+        s_bwd_prop_TextureNoise_GradientDot_0(hash_2, _S59, _s_dOut_3);
+        _S58 = _S59.differential_0;
+    }
+    dpoffset_1.primal_0 = dpoffset_1.primal_0;
+    dpoffset_1.differential_0 = _S58;
+    return;
+}
+
+void s_bwd_prop_LatticeNoiseXY_0(uint basis_4, inout DiffPair_vectorx3Cfloatx2C2x3E_0 dpposition_0, uint4 hashes_1, float _s_dOut_4)
+{
+    float4 corners_2 = (float4)0.0f;
+    float3 _S60 = float3(dpposition_0.primal_0, 0.0f);
+    float _S61 = s_primal_ctx_TextureNoise_LatticeCorner_0(basis_4, hashes_1[int(0)], _S60);
+    float4 _S62 = corners_2;
+    _S62[int(0)] = _S61;
+    float3 _S63 = float3(dpposition_0.primal_0 - float2(1.0f, 0.0f), 0.0f);
+    _S62[int(1)] = s_primal_ctx_TextureNoise_LatticeCorner_0(basis_4, hashes_1[int(1)], _S63);
+    float3 _S64 = float3(dpposition_0.primal_0 - float2(0.0f, 1.0f), 0.0f);
+    _S62[int(2)] = s_primal_ctx_TextureNoise_LatticeCorner_0(basis_4, hashes_1[int(2)], _S64);
+    float3 _S65 = float3(dpposition_0.primal_0 - float2(1.0f, 1.0f), 0.0f);
+    _S62[int(3)] = s_primal_ctx_TextureNoise_LatticeCorner_0(basis_4, hashes_1[int(3)], _S65);
+    float2 _S66 = s_primal_ctx_TextureNoise_LatticeFade_0(_S60).xy;
+    DiffPair_vectorx3Cfloatx2C4x3E_0 _S67;
+    _S67.primal_0 = _S62;
+    _S67.differential_0 = corners_2;
+    float2 _S68 = (float2)0.0f;
+    DiffPair_vectorx3Cfloatx2C2x3E_0 _S69;
+    _S69.primal_0 = _S66;
+    _S69.differential_0 = _S68;
+    s_bwd_prop_TextureNoise_LatticeBilinear_0(_S67, _S69, _s_dOut_4);
+    float3 _S70 = float3(_S69.differential_0[int(0)], _S69.differential_0[int(1)], 0.0f);
+    float3 _S71 = (float3)0.0f;
+    DiffPair_vectorx3Cfloatx2C3x3E_0 _S72;
+    _S72.primal_0 = _S60;
+    _S72.differential_0 = _S71;
+    s_bwd_prop_TextureNoise_LatticeFade_0(_S72, _S70);
+    DiffPair_vectorx3Cfloatx2C3x3E_0 _S73;
+    _S73.primal_0 = _S65;
+    _S73.differential_0 = _S71;
+    s_bwd_prop_TextureNoise_LatticeCorner_0(basis_4, hashes_1[int(3)], _S73, _S67.differential_0[int(3)]);
+    float2 _S74 = _S73.differential_0.xy;
+    DiffPair_vectorx3Cfloatx2C3x3E_0 _S75;
+    _S75.primal_0 = _S64;
+    _S75.differential_0 = _S71;
+    s_bwd_prop_TextureNoise_LatticeCorner_0(basis_4, hashes_1[int(2)], _S75, _S67.differential_0[int(2)]);
+    float2 _S76 = _S75.differential_0.xy;
+    DiffPair_vectorx3Cfloatx2C3x3E_0 _S77;
+    _S77.primal_0 = _S63;
+    _S77.differential_0 = _S71;
+    s_bwd_prop_TextureNoise_LatticeCorner_0(basis_4, hashes_1[int(1)], _S77, _S67.differential_0[int(1)]);
+    float2 _S78 = _S77.differential_0.xy;
+    DiffPair_vectorx3Cfloatx2C3x3E_0 _S79;
+    _S79.primal_0 = _S60;
+    _S79.differential_0 = _S71;
+    s_bwd_prop_TextureNoise_LatticeCorner_0(basis_4, hashes_1[int(0)], _S79, _S67.differential_0[int(0)]);
+    float2 _S80 = _S74 + _S76 + _S78 + (_S72.differential_0 + _S79.differential_0).xy;
+    dpposition_0.primal_0 = dpposition_0.primal_0;
+    dpposition_0.differential_0 = _S80;
+    return;
+}
+
+void s_bwd_LatticeNoiseXY_0(uint _S81, inout DiffPair_vectorx3Cfloatx2C2x3E_0 _S82, uint4 _S83, float _S84)
+{
+    s_bwd_prop_LatticeNoiseXY_0(_S81, _S82, _S83, _S84);
+    return;
+}
+
+float3 LatticeTextureValueGradient_0(ProceduralTexture_Parameters_0 params_0, float2 uv_0, float2 footprint_1)
+{
+    bool tileable_0 = (params_0.Tileable_0) != 0U;
+    bool singleOctave_0 = (params_0.Fractal_0) == 6U;
+    float _S85 = max(params_0.Frequency_0, 0.00100000004749745f);
+    float _S86;
+    if(tileable_0)
+    {
+        _S86 = max(1.0f, floor(params_0.Lacunarity_0 + 0.5f));
+    }
+    else
+    {
+        _S86 = params_0.Lacunarity_0;
+    }
+    int _S87;
+    if(singleOctave_0)
+    {
+        _S87 = int(1);
+    }
+    else
+    {
+        _S87 = clamp(params_0.Octaves_0, int(1), int(12));
+    }
+    float2 slope_1;
+    float3 _S88 = (float3)0.0f;
+    int octave_0 = int(0);
+    float frequency_0 = _S85;
+    float3 sum_0 = _S88;
+    float normalization_0 = 0.0f;
+    float amplitude_0 = 1.0f;
+    [loop]
+    for(;;)
+    {
+        if(octave_0 < _S87)
+        {
+        }
+        else
+        {
+            break;
+        }
+        int period_2;
+        if(tileable_0)
+        {
+            period_2 = max(int(1), int(floor(frequency_0 + 0.5f)));
+        }
+        else
+        {
+            period_2 = int(0);
+        }
+        float scale_0;
+        if(tileable_0)
+        {
+            scale_0 = float(period_2);
+        }
+        else
+        {
+            scale_0 = frequency_0;
+        }
+        uint _S89 = TextureNoise_Hash_0(params_0.Seed_0 + uint(octave_0 * int(1013)));
+        float2 position_1 = uv_0 * scale_0;
+        int2 _S90 = int2(floor(position_1));
+        uint4 hashes_2;
+        int3 _S91 = TextureNoise_WrapCell_0(int3(_S90, int(0)), period_2);
+        hashes_2[int(0)] = TextureNoise_Hash3_0(_S91, _S89);
+        int3 _S92 = TextureNoise_WrapCell_0(int3(_S90 + int2(int(1), int(0)), int(0)), period_2);
+        hashes_2[int(1)] = TextureNoise_Hash3_0(_S92, _S89);
+        int3 _S93 = TextureNoise_WrapCell_0(int3(_S90 + int2(int(0), int(1)), int(0)), period_2);
+        hashes_2[int(2)] = TextureNoise_Hash3_0(_S93, _S89);
+        int3 _S94 = TextureNoise_WrapCell_0(int3(_S90 + int2(int(1), int(1)), int(0)), period_2);
+        hashes_2[int(3)] = TextureNoise_Hash3_0(_S94, _S89);
+        float2 _S95 = (float2)0.0f;
+        DiffPair_vectorx3Cfloatx2C2x3E_0 latticePosition_0;
+        latticePosition_0.primal_0 = position_1 - float2(_S90);
+        latticePosition_0.differential_0 = _S95;
+        s_bwd_LatticeNoiseXY_0(params_0.BasisType_0, latticePosition_0, hashes_2, 1.0f);
+        float value_3 = LatticeNoiseXY_0(params_0.BasisType_0, latticePosition_0.primal_0, hashes_2);
+        float2 slope_2 = latticePosition_0.differential_0 * scale_0;
+        float value_4;
+        if((params_0.BasisType_0) == 0U)
+        {
+            float value_5 = value_3 * 0.94999998807907104f;
+            float _S96 = clamp(value_5, -1.0f, 1.0f);
+            slope_1 = LatticeSecantClip_0(value_5, slope_2 * 0.94999998807907104f, footprint_1, -1.0f, 1.0f);
+            value_4 = _S96;
+        }
+        else
+        {
+            slope_1 = slope_2;
+            value_4 = value_3;
+        }
+        float3 sum_1 = sum_0 + float3(value_4, slope_1 * float2(NoiseBandLimitAttenuation_0(scale_0 * footprint_1.x), NoiseBandLimitAttenuation_0(scale_0 * footprint_1.y))) * amplitude_0;
+        float normalization_1 = normalization_0 + amplitude_0;
+        float amplitude_1 = amplitude_0 * params_0.Gain_0;
+        float frequency_1 = frequency_0 * _S86;
+        octave_0 = octave_0 + int(1);
+        frequency_0 = frequency_1;
+        sum_0 = sum_1;
+        normalization_0 = normalization_1;
+        amplitude_0 = amplitude_1;
+    }
+    if(singleOctave_0)
+    {
+        sum_0 = sum_0 * 0.5f;
+    }
+    else
+    {
+        sum_0 = sum_0 / max(normalization_0, 0.00000999999974738f) * 0.80000001192092896f;
+    }
+    float _S97 = sum_0.x + 0.5f;
+    float value_6 = (saturate(_S97) - 0.5f) * params_0.Contrast_0 + 0.5f + params_0.Bias_0;
+    float2 slope_3 = LatticeSecantClip_0(_S97, sum_0.yz, footprint_1, 0.0f, 1.0f) * params_0.Contrast_0;
+    if((0.5f * abs(params_0.Contrast_0) + abs(params_0.Bias_0)) > 0.5f)
+    {
+        slope_1 = LatticeSecantClip_0(value_6, slope_3, footprint_1, 0.0f, 1.0f);
+    }
+    else
+    {
+        bool _S98;
+        if(value_6 <= 0.0f)
+        {
+            _S98 = true;
+        }
+        else
+        {
+            _S98 = value_6 >= 1.0f;
+        }
+        if(_S98)
+        {
+            slope_1 = (float2)0.0f;
+        }
+        else
+        {
+            slope_1 = slope_3;
+        }
+    }
+    return float3(saturate(value_6), slope_1);
+}
+
 static float NoiseSecantHalfStep_0 = 0.0f;
 
 struct TextureNoise_NoiseSettings_0
@@ -76,67 +766,36 @@ struct TextureNoise_NoiseSettings_0
 
 TextureNoise_NoiseSettings_0 TextureNoise_NoiseSettings_x24init_0(float Frequency_2, int Octaves_2, float Lacunarity_2, float Gain_2, float WarpStrength_2, float RidgeOffset_2, uint Tileable_2, float Direction_2, float Anisotropy_2, float KernelFrequency_2, float Phase_2)
 {
-    TextureNoise_NoiseSettings_0 _S1;
-    _S1.Frequency_1 = Frequency_2;
-    _S1.Octaves_1 = Octaves_2;
-    _S1.Lacunarity_1 = Lacunarity_2;
-    _S1.Gain_1 = Gain_2;
-    _S1.WarpStrength_1 = WarpStrength_2;
-    _S1.RidgeOffset_1 = RidgeOffset_2;
-    _S1.Tileable_1 = Tileable_2;
-    _S1.Direction_1 = Direction_2;
-    _S1.Anisotropy_1 = Anisotropy_2;
-    _S1.KernelFrequency_1 = KernelFrequency_2;
-    _S1.Phase_1 = Phase_2;
-    return _S1;
+    TextureNoise_NoiseSettings_0 _S99;
+    _S99.Frequency_1 = Frequency_2;
+    _S99.Octaves_1 = Octaves_2;
+    _S99.Lacunarity_1 = Lacunarity_2;
+    _S99.Gain_1 = Gain_2;
+    _S99.WarpStrength_1 = WarpStrength_2;
+    _S99.RidgeOffset_1 = RidgeOffset_2;
+    _S99.Tileable_1 = Tileable_2;
+    _S99.Direction_1 = Direction_2;
+    _S99.Anisotropy_1 = Anisotropy_2;
+    _S99.KernelFrequency_1 = KernelFrequency_2;
+    _S99.Phase_1 = Phase_2;
+    return _S99;
 }
 
-float NoiseSecantHalfRange_0(float derivative_0)
+float NoiseSecantHalfRange_0(float derivative_1)
 {
-    return abs(derivative_0) * NoiseSecantHalfStep_0;
+    return abs(derivative_1) * NoiseSecantHalfStep_0;
 }
-
-float NoiseSecantFractionBelow_0(float x_0, float halfRange_0, float edge_0)
-{
-    if(halfRange_0 > 0.0f)
-    {
-        return saturate((edge_0 - (x_0 - halfRange_0)) / (2.0f * halfRange_0));
-    }
-    float _S2;
-    if(x_0 < edge_0)
-    {
-        _S2 = 1.0f;
-    }
-    else
-    {
-        if(x_0 > edge_0)
-        {
-            _S2 = 0.0f;
-        }
-        else
-        {
-            _S2 = 0.5f;
-        }
-    }
-    return _S2;
-}
-
-struct DiffPair_float_0
-{
-    float primal_0;
-    float differential_0;
-};
 
 DiffPair_float_0 NoiseSecantMaxForward_0(DiffPair_float_0 a_0, DiffPair_float_0 b_0)
 {
     float chooseA_0 = 1.0f - NoiseSecantFractionBelow_0(a_0.primal_0 - b_0.primal_0, NoiseSecantHalfRange_0(a_0.differential_0 - b_0.differential_0), 0.0f);
-    DiffPair_float_0 _S3 = { max(a_0.primal_0, b_0.primal_0), chooseA_0 * a_0.differential_0 + (1.0f - chooseA_0) * b_0.differential_0 };
-    return _S3;
+    DiffPair_float_0 _S100 = { max(a_0.primal_0, b_0.primal_0), chooseA_0 * a_0.differential_0 + (1.0f - chooseA_0) * b_0.differential_0 };
+    return _S100;
 }
 
-int NoiseSecantClamp_0(int x_1, int low_0, int high_0)
+int NoiseSecantClamp_0(int x_1, int low_1, int high_1)
 {
-    return clamp(x_1, low_0, high_0);
+    return clamp(x_1, low_1, high_1);
 }
 
 int NoiseSecantMax_0(int a_1, int b_1)
@@ -147,113 +806,57 @@ int NoiseSecantMax_0(int a_1, int b_1)
 DiffPair_float_0 NoiseSecantSaturateForward_0(DiffPair_float_0 x_2)
 {
     float halfRange_1 = NoiseSecantHalfRange_0(x_2.differential_0);
-    DiffPair_float_0 _S4 = { saturate(x_2.primal_0), (NoiseSecantFractionBelow_0(x_2.primal_0, halfRange_1, 1.0f) - NoiseSecantFractionBelow_0(x_2.primal_0, halfRange_1, 0.0f)) * x_2.differential_0 };
-    return _S4;
+    DiffPair_float_0 _S101 = { saturate(x_2.primal_0), (NoiseSecantFractionBelow_0(x_2.primal_0, halfRange_1, 1.0f) - NoiseSecantFractionBelow_0(x_2.primal_0, halfRange_1, 0.0f)) * x_2.differential_0 };
+    return _S101;
 }
 
-uint TextureNoise_Hash_0(uint value_0)
+DiffPair_float_0 _d_dot_0(DiffPair_vectorx3Cfloatx2C3x3E_0 dpx_2, DiffPair_vectorx3Cfloatx2C3x3E_0 dpy_2)
 {
-    uint _S5 = (value_0 ^ (value_0 >> 16U)) * 2146121005U;
-    uint _S6 = (_S5 ^ (_S5 >> 15U)) * 2221713035U;
-    return _S6 ^ (_S6 >> 16U);
-}
-
-int TextureNoise_Wrap_0(int value_1, int period_0)
-{
-    if(period_0 <= int(0))
-    {
-        return value_1;
-    }
-    int remainder_0 = value_1 % period_0;
-    int _S7;
-    if(remainder_0 < int(0))
-    {
-        _S7 = remainder_0 + period_0;
-    }
-    else
-    {
-        _S7 = remainder_0;
-    }
-    return _S7;
-}
-
-int3 TextureNoise_WrapCell_0(int3 cell_0, int period_1)
-{
-    int _S8 = TextureNoise_Wrap_0(cell_0.x, period_1);
-    int _S9 = TextureNoise_Wrap_0(cell_0.y, period_1);
-    int _S10 = TextureNoise_Wrap_0(cell_0.z, period_1);
-    return int3(_S8, _S9, _S10);
-}
-
-uint TextureNoise_Hash3_0(int3 cell_1, uint seed_0)
-{
-    return TextureNoise_Hash_0((uint(cell_1.x) * 2376512323U) ^ (TextureNoise_Hash_0((uint(cell_1.y) * 3625334849U) ^ (TextureNoise_Hash_0((uint(cell_1.z) * 3407524639U) ^ seed_0)))));
-}
-
-float TextureNoise_Unit_0(uint h_0)
-{
-    return float(h_0 >> 8U) / 1.6777216e+07f;
-}
-
-struct DiffPair_vectorx3Cfloatx2C3x3E_0
-{
-    float3 primal_0;
-    float3 differential_0;
-};
-
-DiffPair_float_0 _d_dot_0(DiffPair_vectorx3Cfloatx2C3x3E_0 dpx_0, DiffPair_vectorx3Cfloatx2C3x3E_0 dpy_0)
-{
-    DiffPair_float_0 _S11 = { dpx_0.primal_0[int(0)] * dpy_0.primal_0[int(0)] + dpx_0.primal_0[int(1)] * dpy_0.primal_0[int(1)] + dpx_0.primal_0[int(2)] * dpy_0.primal_0[int(2)], dpx_0.primal_0[int(0)] * dpy_0.differential_0[int(0)] + dpy_0.primal_0[int(0)] * dpx_0.differential_0[int(0)] + dpx_0.primal_0[int(1)] * dpy_0.differential_0[int(1)] + dpy_0.primal_0[int(1)] * dpx_0.differential_0[int(1)] + dpx_0.primal_0[int(2)] * dpy_0.differential_0[int(2)] + dpy_0.primal_0[int(2)] * dpx_0.differential_0[int(2)] };
-    return _S11;
+    DiffPair_float_0 _S102 = { dpx_2.primal_0[int(0)] * dpy_2.primal_0[int(0)] + dpx_2.primal_0[int(1)] * dpy_2.primal_0[int(1)] + dpx_2.primal_0[int(2)] * dpy_2.primal_0[int(2)], dpx_2.primal_0[int(0)] * dpy_2.differential_0[int(0)] + dpy_2.primal_0[int(0)] * dpx_2.differential_0[int(0)] + dpx_2.primal_0[int(1)] * dpy_2.differential_0[int(1)] + dpy_2.primal_0[int(1)] * dpx_2.differential_0[int(1)] + dpx_2.primal_0[int(2)] * dpy_2.differential_0[int(2)] + dpy_2.primal_0[int(2)] * dpx_2.differential_0[int(2)] };
+    return _S102;
 }
 
 DiffPair_float_0 NoiseSecantMinForward_0(DiffPair_float_0 a_2, DiffPair_float_0 b_2)
 {
     float chooseA_1 = NoiseSecantFractionBelow_0(a_2.primal_0 - b_2.primal_0, NoiseSecantHalfRange_0(a_2.differential_0 - b_2.differential_0), 0.0f);
-    DiffPair_float_0 _S12 = { min(a_2.primal_0, b_2.primal_0), chooseA_1 * a_2.differential_0 + (1.0f - chooseA_1) * b_2.differential_0 };
-    return _S12;
+    DiffPair_float_0 _S103 = { min(a_2.primal_0, b_2.primal_0), chooseA_1 * a_2.differential_0 + (1.0f - chooseA_1) * b_2.differential_0 };
+    return _S103;
 }
 
-DiffPair_float_0 _d_sqrt_0(DiffPair_float_0 dpx_1)
+DiffPair_float_0 _d_sqrt_0(DiffPair_float_0 dpx_3)
 {
-    DiffPair_float_0 _S13 = { sqrt(dpx_1.primal_0), 0.5f / sqrt(max(1.00000001168609742e-07f, dpx_1.primal_0)) * dpx_1.differential_0 };
-    return _S13;
+    DiffPair_float_0 _S104 = { sqrt(dpx_3.primal_0), 0.5f / sqrt(max(1.00000001168609742e-07f, dpx_3.primal_0)) * dpx_3.differential_0 };
+    return _S104;
 }
 
 DiffPair_float_0 NoiseSecantSqrtForward_0(DiffPair_float_0 x_3)
 {
-    float value_2 = sqrt(x_3.primal_0);
+    float value_7 = sqrt(x_3.primal_0);
     float step_0 = x_3.differential_0 * NoiseSecantHalfStep_0;
-    float derivative_1;
+    float derivative_2;
     if((x_3.primal_0) > 0.0f)
     {
-        derivative_1 = 0.5f * x_3.differential_0 / value_2;
+        derivative_2 = 0.5f * x_3.differential_0 / value_7;
     }
     else
     {
-        derivative_1 = 0.0f;
+        derivative_2 = 0.0f;
     }
     if((abs(step_0)) > (0.00100000004749745f * abs(x_3.primal_0)))
     {
-        derivative_1 = (sqrt(max(x_3.primal_0 + step_0, 0.0f)) - sqrt(max(x_3.primal_0 - step_0, 0.0f))) / (2.0f * NoiseSecantHalfStep_0);
+        derivative_2 = (sqrt(max(x_3.primal_0 + step_0, 0.0f)) - sqrt(max(x_3.primal_0 - step_0, 0.0f))) / (2.0f * NoiseSecantHalfStep_0);
     }
-    DiffPair_float_0 _S14 = { value_2, derivative_1 };
-    return _S14;
+    DiffPair_float_0 _S105 = { value_7, derivative_2 };
+    return _S105;
 }
 
-DiffPair_float_0 _d_lerp_0(DiffPair_float_0 dpx_2, DiffPair_float_0 dpy_1, DiffPair_float_0 dps_0)
-{
-    DiffPair_float_0 _S15 = { lerp(dpx_2.primal_0, dpy_1.primal_0, dps_0.primal_0), (1.0f - dps_0.primal_0) * dpx_2.differential_0 + dps_0.primal_0 * dpy_1.differential_0 + (dpy_1.primal_0 - dpx_2.primal_0) * dps_0.differential_0 };
-    return _S15;
-}
-
-DiffPair_float_0 NoiseSecantClampForward_0(DiffPair_float_0 x_4, DiffPair_float_0 low_1, DiffPair_float_0 high_1)
+DiffPair_float_0 NoiseSecantClampForward_0(DiffPair_float_0 x_4, DiffPair_float_0 low_2, DiffPair_float_0 high_2)
 {
     float halfRange_2 = NoiseSecantHalfRange_0(x_4.differential_0);
-    float below_0 = NoiseSecantFractionBelow_0(x_4.primal_0, halfRange_2, low_1.primal_0);
-    float above_0 = 1.0f - NoiseSecantFractionBelow_0(x_4.primal_0, halfRange_2, high_1.primal_0);
-    DiffPair_float_0 _S16 = { clamp(x_4.primal_0, low_1.primal_0, high_1.primal_0), max(1.0f - below_0 - above_0, 0.0f) * x_4.differential_0 + below_0 * low_1.differential_0 + above_0 * high_1.differential_0 };
-    return _S16;
+    float below_0 = NoiseSecantFractionBelow_0(x_4.primal_0, halfRange_2, low_2.primal_0);
+    float above_0 = 1.0f - NoiseSecantFractionBelow_0(x_4.primal_0, halfRange_2, high_2.primal_0);
+    DiffPair_float_0 _S106 = { clamp(x_4.primal_0, low_2.primal_0, high_2.primal_0), max(1.0f - below_0 - above_0, 0.0f) * x_4.differential_0 + below_0 * low_2.differential_0 + above_0 * high_2.differential_0 };
+    return _S106;
 }
 
 uint TextureNoise_HashXYZ_0(int x_5, int y_0, int z_0, uint seed_1)
@@ -261,18 +864,18 @@ uint TextureNoise_HashXYZ_0(int x_5, int y_0, int z_0, uint seed_1)
     return TextureNoise_Hash3_0(int3(x_5, y_0, z_0), seed_1);
 }
 
-float NoiseSmoothValue_0(float a_3, float b_3, float value_3)
+float NoiseSmoothValue_0(float a_3, float b_3, float value_8)
 {
-    float t_0 = saturate((value_3 - a_3) / max(b_3 - a_3, 9.99999997475242708e-07f));
-    return t_0 * t_0 * (3.0f - 2.0f * t_0);
+    float t_1 = saturate((value_8 - a_3) / max(b_3 - a_3, 9.99999997475242708e-07f));
+    return t_1 * t_1 * (3.0f - 2.0f * t_1);
 }
 
-DiffPair_float_0 NoiseSecantSmoothForward_0(DiffPair_float_0 a_4, DiffPair_float_0 b_4, DiffPair_float_0 value_4)
+DiffPair_float_0 NoiseSecantSmoothForward_0(DiffPair_float_0 a_4, DiffPair_float_0 b_4, DiffPair_float_0 value_9)
 {
     float width_0 = max(b_4.primal_0 - a_4.primal_0, 9.99999997475242708e-07f);
-    float linear_0 = (value_4.primal_0 - a_4.primal_0) / width_0;
-    float t_1 = saturate(linear_0);
-    float slopeT_0 = 6.0f * t_1 * (1.0f - t_1);
+    float linear_0 = (value_9.primal_0 - a_4.primal_0) / width_0;
+    float t_2 = saturate(linear_0);
+    float slopeT_0 = 6.0f * t_2 * (1.0f - t_2);
     bool insideBand_0;
     if(linear_0 > 0.0f)
     {
@@ -282,165 +885,153 @@ DiffPair_float_0 NoiseSecantSmoothForward_0(DiffPair_float_0 a_4, DiffPair_float
     {
         insideBand_0 = false;
     }
-    float derivative_2;
+    float derivative_3;
     if(insideBand_0)
     {
-        derivative_2 = slopeT_0 * (- a_4.differential_0 - linear_0 * (b_4.differential_0 - a_4.differential_0)) / width_0;
-    }
-    else
-    {
-        derivative_2 = 0.0f;
-    }
-    float step_1 = value_4.differential_0 * NoiseSecantHalfStep_0;
-    if((abs(step_1)) > (0.00100000004749745f * width_0))
-    {
-        derivative_2 = derivative_2 + (NoiseSmoothValue_0(a_4.primal_0, b_4.primal_0, value_4.primal_0 + step_1) - NoiseSmoothValue_0(a_4.primal_0, b_4.primal_0, value_4.primal_0 - step_1)) / (2.0f * NoiseSecantHalfStep_0);
-    }
-    else
-    {
-        float _S17;
-        if(insideBand_0)
-        {
-            _S17 = slopeT_0 * value_4.differential_0 / width_0;
-        }
-        else
-        {
-            _S17 = 0.0f;
-        }
-        derivative_2 = derivative_2 + _S17;
-    }
-    DiffPair_float_0 _S18 = { NoiseSmoothValue_0(a_4.primal_0, b_4.primal_0, value_4.primal_0), derivative_2 };
-    return _S18;
-}
-
-DiffPair_float_0 _d_sin_0(DiffPair_float_0 dpx_3)
-{
-    DiffPair_float_0 _S19 = { sin(dpx_3.primal_0), cos(dpx_3.primal_0) * dpx_3.differential_0 };
-    return _S19;
-}
-
-float NoiseSecantSinc_0(float s_0)
-{
-    float _S20;
-    if((abs(s_0)) < 0.00009999999747379f)
-    {
-        _S20 = 1.0f;
-    }
-    else
-    {
-        _S20 = sin(s_0) / s_0;
-    }
-    return _S20;
-}
-
-DiffPair_float_0 NoiseSecantCosForward_0(DiffPair_float_0 x_6)
-{
-    DiffPair_float_0 _S21 = { cos(x_6.primal_0), - sin(x_6.primal_0) * x_6.differential_0 * NoiseSecantSinc_0(x_6.differential_0 * NoiseSecantHalfStep_0) };
-    return _S21;
-}
-
-DiffPair_float_0 NoiseSecantSinForward_0(DiffPair_float_0 x_7)
-{
-    DiffPair_float_0 _S22 = { sin(x_7.primal_0), cos(x_7.primal_0) * x_7.differential_0 * NoiseSecantSinc_0(x_7.differential_0 * NoiseSecantHalfStep_0) };
-    return _S22;
-}
-
-DiffPair_float_0 _d_exp_0(DiffPair_float_0 dpx_4)
-{
-    float _S23 = exp(dpx_4.primal_0);
-    DiffPair_float_0 _S24 = { _S23, _S23 * dpx_4.differential_0 };
-    return _S24;
-}
-
-DiffPair_float_0 NoiseSecantAbsForward_0(DiffPair_float_0 x_8)
-{
-    float halfRange_3 = NoiseSecantHalfRange_0(x_8.differential_0);
-    float slope_0;
-    if(halfRange_3 > 0.0f)
-    {
-        slope_0 = clamp(x_8.primal_0 / halfRange_3, -1.0f, 1.0f);
-    }
-    else
-    {
-        slope_0 = float(sign(x_8.primal_0));
-    }
-    DiffPair_float_0 _S25 = { abs(x_8.primal_0), slope_0 * x_8.differential_0 };
-    return _S25;
-}
-
-DiffPair_vectorx3Cfloatx2C3x3E_0 _d_lerp_vector_0(DiffPair_vectorx3Cfloatx2C3x3E_0 dpx_5, DiffPair_vectorx3Cfloatx2C3x3E_0 dpy_2, DiffPair_vectorx3Cfloatx2C3x3E_0 dpz_0)
-{
-    DiffPair_float_0 _S26 = { dpx_5.primal_0[int(0)], dpx_5.differential_0[int(0)] };
-    DiffPair_float_0 _S27 = { dpy_2.primal_0[int(0)], dpy_2.differential_0[int(0)] };
-    DiffPair_float_0 _S28 = { dpz_0.primal_0[int(0)], dpz_0.differential_0[int(0)] };
-    DiffPair_float_0 dp_elem_0 = _d_lerp_0(_S26, _S27, _S28);
-    float3 result_0;
-    result_0[int(0)] = dp_elem_0.primal_0;
-    float3 d_result_0;
-    d_result_0[int(0)] = dp_elem_0.differential_0;
-    DiffPair_float_0 _S29 = { dpx_5.primal_0[int(1)], dpx_5.differential_0[int(1)] };
-    DiffPair_float_0 _S30 = { dpy_2.primal_0[int(1)], dpy_2.differential_0[int(1)] };
-    DiffPair_float_0 _S31 = { dpz_0.primal_0[int(1)], dpz_0.differential_0[int(1)] };
-    DiffPair_float_0 dp_elem_1 = _d_lerp_0(_S29, _S30, _S31);
-    result_0[int(1)] = dp_elem_1.primal_0;
-    d_result_0[int(1)] = dp_elem_1.differential_0;
-    DiffPair_float_0 _S32 = { dpx_5.primal_0[int(2)], dpx_5.differential_0[int(2)] };
-    DiffPair_float_0 _S33 = { dpy_2.primal_0[int(2)], dpy_2.differential_0[int(2)] };
-    DiffPair_float_0 _S34 = { dpz_0.primal_0[int(2)], dpz_0.differential_0[int(2)] };
-    DiffPair_float_0 dp_elem_2 = _d_lerp_0(_S32, _S33, _S34);
-    result_0[int(2)] = dp_elem_2.primal_0;
-    d_result_0[int(2)] = dp_elem_2.differential_0;
-    DiffPair_vectorx3Cfloatx2C3x3E_0 _S35 = { result_0, d_result_0 };
-    return _S35;
-}
-
-int2 NoiseSecantClamp_1(int2 x_9, int2 low_2, int2 high_2)
-{
-    return clamp(x_9, low_2, high_2);
-}
-
-DiffPair_float_0 _d_frac_0(DiffPair_float_0 dpx_6)
-{
-    DiffPair_float_0 _S36 = { frac(dpx_6.primal_0), dpx_6.differential_0 };
-    return _S36;
-}
-
-struct DiffPair_vectorx3Cfloatx2C2x3E_0
-{
-    float2 primal_0;
-    float2 differential_0;
-};
-
-DiffPair_vectorx3Cfloatx2C2x3E_0 _d_frac_vector_0(DiffPair_vectorx3Cfloatx2C2x3E_0 dpx_7)
-{
-    DiffPair_vectorx3Cfloatx2C2x3E_0 _S37 = { frac(dpx_7.primal_0), dpx_7.differential_0 };
-    return _S37;
-}
-
-DiffPair_float_0 NoiseSecantPowForward_0(DiffPair_float_0 x_10, DiffPair_float_0 y_1)
-{
-    float value_5 = pow(x_10.primal_0, y_1.primal_0);
-    float step_2 = x_10.differential_0 * NoiseSecantHalfStep_0;
-    bool _S38 = (x_10.primal_0) > 0.0f;
-    float derivative_3;
-    if(_S38)
-    {
-        derivative_3 = y_1.primal_0 * pow(x_10.primal_0, y_1.primal_0 - 1.0f) * x_10.differential_0;
+        derivative_3 = slopeT_0 * (- a_4.differential_0 - linear_0 * (b_4.differential_0 - a_4.differential_0)) / width_0;
     }
     else
     {
         derivative_3 = 0.0f;
     }
+    float step_1 = value_9.differential_0 * NoiseSecantHalfStep_0;
+    if((abs(step_1)) > (0.00100000004749745f * width_0))
+    {
+        derivative_3 = derivative_3 + (NoiseSmoothValue_0(a_4.primal_0, b_4.primal_0, value_9.primal_0 + step_1) - NoiseSmoothValue_0(a_4.primal_0, b_4.primal_0, value_9.primal_0 - step_1)) / (2.0f * NoiseSecantHalfStep_0);
+    }
+    else
+    {
+        float _S107;
+        if(insideBand_0)
+        {
+            _S107 = slopeT_0 * value_9.differential_0 / width_0;
+        }
+        else
+        {
+            _S107 = 0.0f;
+        }
+        derivative_3 = derivative_3 + _S107;
+    }
+    DiffPair_float_0 _S108 = { NoiseSmoothValue_0(a_4.primal_0, b_4.primal_0, value_9.primal_0), derivative_3 };
+    return _S108;
+}
+
+float NoiseSecantSinc_0(float s_0)
+{
+    float _S109;
+    if((abs(s_0)) < 0.00009999999747379f)
+    {
+        _S109 = 1.0f;
+    }
+    else
+    {
+        _S109 = sin(s_0) / s_0;
+    }
+    return _S109;
+}
+
+DiffPair_float_0 NoiseSecantCosForward_0(DiffPair_float_0 x_6)
+{
+    DiffPair_float_0 _S110 = { cos(x_6.primal_0), - sin(x_6.primal_0) * x_6.differential_0 * NoiseSecantSinc_0(x_6.differential_0 * NoiseSecantHalfStep_0) };
+    return _S110;
+}
+
+DiffPair_float_0 NoiseSecantSinForward_0(DiffPair_float_0 x_7)
+{
+    DiffPair_float_0 _S111 = { sin(x_7.primal_0), cos(x_7.primal_0) * x_7.differential_0 * NoiseSecantSinc_0(x_7.differential_0 * NoiseSecantHalfStep_0) };
+    return _S111;
+}
+
+DiffPair_float_0 _d_exp_0(DiffPair_float_0 dpx_4)
+{
+    float _S112 = exp(dpx_4.primal_0);
+    DiffPair_float_0 _S113 = { _S112, _S112 * dpx_4.differential_0 };
+    return _S113;
+}
+
+DiffPair_float_0 NoiseSecantAbsForward_0(DiffPair_float_0 x_8)
+{
+    float halfRange_3 = NoiseSecantHalfRange_0(x_8.differential_0);
+    float slope_4;
+    if(halfRange_3 > 0.0f)
+    {
+        slope_4 = clamp(x_8.primal_0 / halfRange_3, -1.0f, 1.0f);
+    }
+    else
+    {
+        slope_4 = float(sign(x_8.primal_0));
+    }
+    DiffPair_float_0 _S114 = { abs(x_8.primal_0), slope_4 * x_8.differential_0 };
+    return _S114;
+}
+
+DiffPair_vectorx3Cfloatx2C3x3E_0 _d_lerp_vector_0(DiffPair_vectorx3Cfloatx2C3x3E_0 dpx_5, DiffPair_vectorx3Cfloatx2C3x3E_0 dpy_3, DiffPair_vectorx3Cfloatx2C3x3E_0 dpz_0)
+{
+    DiffPair_float_0 _S115 = { dpx_5.primal_0[int(0)], dpx_5.differential_0[int(0)] };
+    DiffPair_float_0 _S116 = { dpy_3.primal_0[int(0)], dpy_3.differential_0[int(0)] };
+    DiffPair_float_0 _S117 = { dpz_0.primal_0[int(0)], dpz_0.differential_0[int(0)] };
+    DiffPair_float_0 dp_elem_0 = _d_lerp_1(_S115, _S116, _S117);
+    float3 result_0;
+    result_0[int(0)] = dp_elem_0.primal_0;
+    float3 d_result_0;
+    d_result_0[int(0)] = dp_elem_0.differential_0;
+    DiffPair_float_0 _S118 = { dpx_5.primal_0[int(1)], dpx_5.differential_0[int(1)] };
+    DiffPair_float_0 _S119 = { dpy_3.primal_0[int(1)], dpy_3.differential_0[int(1)] };
+    DiffPair_float_0 _S120 = { dpz_0.primal_0[int(1)], dpz_0.differential_0[int(1)] };
+    DiffPair_float_0 dp_elem_1 = _d_lerp_1(_S118, _S119, _S120);
+    result_0[int(1)] = dp_elem_1.primal_0;
+    d_result_0[int(1)] = dp_elem_1.differential_0;
+    DiffPair_float_0 _S121 = { dpx_5.primal_0[int(2)], dpx_5.differential_0[int(2)] };
+    DiffPair_float_0 _S122 = { dpy_3.primal_0[int(2)], dpy_3.differential_0[int(2)] };
+    DiffPair_float_0 _S123 = { dpz_0.primal_0[int(2)], dpz_0.differential_0[int(2)] };
+    DiffPair_float_0 dp_elem_2 = _d_lerp_1(_S121, _S122, _S123);
+    result_0[int(2)] = dp_elem_2.primal_0;
+    d_result_0[int(2)] = dp_elem_2.differential_0;
+    DiffPair_vectorx3Cfloatx2C3x3E_0 _S124 = { result_0, d_result_0 };
+    return _S124;
+}
+
+int2 NoiseSecantClamp_1(int2 x_9, int2 low_3, int2 high_3)
+{
+    return clamp(x_9, low_3, high_3);
+}
+
+DiffPair_float_0 _d_frac_0(DiffPair_float_0 dpx_6)
+{
+    DiffPair_float_0 _S125 = { frac(dpx_6.primal_0), dpx_6.differential_0 };
+    return _S125;
+}
+
+DiffPair_vectorx3Cfloatx2C2x3E_0 _d_frac_vector_0(DiffPair_vectorx3Cfloatx2C2x3E_0 dpx_7)
+{
+    DiffPair_vectorx3Cfloatx2C2x3E_0 _S126 = { frac(dpx_7.primal_0), dpx_7.differential_0 };
+    return _S126;
+}
+
+DiffPair_float_0 NoiseSecantPowForward_0(DiffPair_float_0 x_10, DiffPair_float_0 y_1)
+{
+    float value_10 = pow(x_10.primal_0, y_1.primal_0);
+    float step_2 = x_10.differential_0 * NoiseSecantHalfStep_0;
+    bool _S127 = (x_10.primal_0) > 0.0f;
+    float derivative_4;
+    if(_S127)
+    {
+        derivative_4 = y_1.primal_0 * pow(x_10.primal_0, y_1.primal_0 - 1.0f) * x_10.differential_0;
+    }
+    else
+    {
+        derivative_4 = 0.0f;
+    }
     if((abs(step_2)) > (0.00100000004749745f * abs(x_10.primal_0)))
     {
-        derivative_3 = (pow(max(x_10.primal_0 + step_2, 0.0f), y_1.primal_0) - pow(max(x_10.primal_0 - step_2, 0.0f), y_1.primal_0)) / (2.0f * NoiseSecantHalfStep_0);
+        derivative_4 = (pow(max(x_10.primal_0 + step_2, 0.0f), y_1.primal_0) - pow(max(x_10.primal_0 - step_2, 0.0f), y_1.primal_0)) / (2.0f * NoiseSecantHalfStep_0);
     }
-    if(_S38)
+    if(_S127)
     {
-        derivative_3 = derivative_3 + value_5 * log(x_10.primal_0) * y_1.differential_0;
+        derivative_4 = derivative_4 + value_10 * log(x_10.primal_0) * y_1.differential_0;
     }
-    DiffPair_float_0 _S39 = { value_5, derivative_3 };
-    return _S39;
+    DiffPair_float_0 _S128 = { value_10, derivative_4 };
+    return _S128;
 }
 
 DiffPair_float_0 NoiseSaturateRangeForward_0(DiffPair_float_0 x_11, bool mayClip_0)
@@ -458,39 +1049,39 @@ DiffPair_float_0 NoiseSaturateRangeForward_0(DiffPair_float_0 x_11, bool mayClip
     {
         inside_0 = false;
     }
-    float _S40 = saturate(x_11.primal_0);
-    float _S41;
+    float _S129 = saturate(x_11.primal_0);
+    float _S130;
     if(inside_0)
     {
-        _S41 = x_11.differential_0;
+        _S130 = x_11.differential_0;
     }
     else
     {
-        _S41 = 0.0f;
+        _S130 = 0.0f;
     }
-    DiffPair_float_0 _S42 = { _S40, _S41 };
-    return _S42;
+    DiffPair_float_0 _S131 = { _S129, _S130 };
+    return _S131;
 }
 
 DiffPair_vectorx3Cfloatx2C2x3E_0 s_fwd_NoiseSecantSqrt_0(DiffPair_vectorx3Cfloatx2C2x3E_0 dpx_8)
 {
-    DiffPair_float_0 _S43 = { dpx_8.primal_0.x, dpx_8.differential_0.x };
-    DiffPair_float_0 _S44 = NoiseSecantSqrtForward_0(_S43);
-    DiffPair_float_0 _S45 = { dpx_8.primal_0.y, dpx_8.differential_0.y };
-    DiffPair_float_0 _S46 = NoiseSecantSqrtForward_0(_S45);
-    DiffPair_vectorx3Cfloatx2C2x3E_0 _S47 = { float2(_S44.primal_0, _S46.primal_0), float2(_S44.differential_0, _S46.differential_0) };
-    return _S47;
+    DiffPair_float_0 _S132 = { dpx_8.primal_0.x, dpx_8.differential_0.x };
+    DiffPair_float_0 _S133 = NoiseSecantSqrtForward_0(_S132);
+    DiffPair_float_0 _S134 = { dpx_8.primal_0.y, dpx_8.differential_0.y };
+    DiffPair_float_0 _S135 = NoiseSecantSqrtForward_0(_S134);
+    DiffPair_vectorx3Cfloatx2C2x3E_0 _S136 = { float2(_S133.primal_0, _S135.primal_0), float2(_S133.differential_0, _S135.differential_0) };
+    return _S136;
 }
 
-DiffPair_vectorx3Cfloatx2C2x3E_0 s_fwd_TextureNoise_Worley_0(DiffPair_vectorx3Cfloatx2C3x3E_0 dpp_0, uint seed_2, int period_2)
+DiffPair_vectorx3Cfloatx2C2x3E_0 s_fwd_TextureNoise_Worley_0(DiffPair_vectorx3Cfloatx2C3x3E_0 dpp_2, uint seed_2, int period_3)
 {
-    int3 _S48 = int3(floor(dpp_0.primal_0));
-    float3 _S49 = dpp_0.primal_0 - float3(_S48);
-    float2 _S50 = (float2)1.0e+09f;
-    float2 _S51 = (float2)0.0f;
+    int3 _S137 = int3(floor(dpp_2.primal_0));
+    float3 _S138 = dpp_2.primal_0 - float3(_S137);
+    float2 _S139 = (float2)1.0e+09f;
+    float2 _S140 = (float2)0.0f;
     int z_1 = int(-1);
-    float2 distances_0 = _S50;
-    float2 s_diff_distances_0 = _S51;
+    float2 distances_0 = _S139;
+    float2 s_diff_distances_0 = _S140;
     for(;;)
     {
         if(z_1 <= int(1))
@@ -522,34 +1113,34 @@ DiffPair_vectorx3Cfloatx2C2x3E_0 s_fwd_TextureNoise_Worley_0(DiffPair_vectorx3Cf
                 {
                     break;
                 }
-                int3 offset_0 = int3(x_12, y_2, z_1);
-                int3 _S52 = TextureNoise_WrapCell_0(_S48 + offset_0, period_2);
-                uint h_1 = TextureNoise_Hash3_0(_S52, seed_2);
-                DiffPair_vectorx3Cfloatx2C3x3E_0 _S53 = { float3(offset_0) - _S49 + float3(TextureNoise_Unit_0(h_1), TextureNoise_Unit_0(TextureNoise_Hash_0(h_1 ^ 1757159915U)), TextureNoise_Unit_0(TextureNoise_Hash_0(h_1 ^ 48610963U))), (float3)0.0f - dpp_0.differential_0 };
-                DiffPair_float_0 _S54 = _d_dot_0(_S53, _S53);
-                float _S55 = distances_1.x;
-                float _S56 = s_diff_distances_1.x;
+                int3 offset_1 = int3(x_12, y_2, z_1);
+                int3 _S141 = TextureNoise_WrapCell_0(_S137 + offset_1, period_3);
+                uint h_4 = TextureNoise_Hash3_0(_S141, seed_2);
+                DiffPair_vectorx3Cfloatx2C3x3E_0 _S142 = { float3(offset_1) - _S138 + float3(TextureNoise_Unit_0(h_4), TextureNoise_Unit_0(TextureNoise_Hash_0(h_4 ^ 1757159915U)), TextureNoise_Unit_0(TextureNoise_Hash_0(h_4 ^ 48610963U))), (float3)0.0f - dpp_2.differential_0 };
+                DiffPair_float_0 _S143 = _d_dot_0(_S142, _S142);
+                float _S144 = distances_1.x;
+                float _S145 = s_diff_distances_1.x;
                 float2 distances_2;
                 float2 s_diff_distances_2;
-                if((_S54.primal_0) < _S55)
+                if((_S143.primal_0) < _S144)
                 {
                     distances_2 = distances_1;
-                    distances_2[int(1)] = _S55;
+                    distances_2[int(1)] = _S144;
                     s_diff_distances_2 = s_diff_distances_1;
-                    s_diff_distances_2[int(1)] = _S56;
-                    distances_2[int(0)] = _S54.primal_0;
-                    s_diff_distances_2[int(0)] = _S54.differential_0;
+                    s_diff_distances_2[int(1)] = _S145;
+                    distances_2[int(0)] = _S143.primal_0;
+                    s_diff_distances_2[int(0)] = _S143.differential_0;
                     distances_1 = distances_2;
                     s_diff_distances_1 = s_diff_distances_2;
                 }
                 else
                 {
-                    if((_S54.primal_0) < (distances_1.y))
+                    if((_S143.primal_0) < (distances_1.y))
                     {
                         distances_2 = distances_1;
-                        distances_2[int(1)] = _S54.primal_0;
+                        distances_2[int(1)] = _S143.primal_0;
                         s_diff_distances_2 = s_diff_distances_1;
-                        s_diff_distances_2[int(1)] = _S54.differential_0;
+                        s_diff_distances_2[int(1)] = _S143.differential_0;
                     }
                     else
                     {
@@ -567,449 +1158,380 @@ DiffPair_vectorx3Cfloatx2C2x3E_0 s_fwd_TextureNoise_Worley_0(DiffPair_vectorx3Cf
         }
         z_1 = z_1 + int(1);
     }
-    DiffPair_float_0 _S57 = { distances_0.x, s_diff_distances_0.x };
-    DiffPair_float_0 _S58 = { distances_0.y, s_diff_distances_0.y };
-    DiffPair_float_0 _S59 = NoiseSecantMinForward_0(_S57, _S58);
-    DiffPair_float_0 _S60 = NoiseSecantMaxForward_0(_S57, _S58);
-    DiffPair_vectorx3Cfloatx2C2x3E_0 _S61 = { float2(_S59.primal_0, _S60.primal_0), float2(_S59.differential_0, _S60.differential_0) };
-    DiffPair_vectorx3Cfloatx2C2x3E_0 _S62 = s_fwd_NoiseSecantSqrt_0(_S61);
-    DiffPair_vectorx3Cfloatx2C2x3E_0 _S63 = { _S62.primal_0, _S62.differential_0 };
-    return _S63;
+    DiffPair_float_0 _S146 = { distances_0.x, s_diff_distances_0.x };
+    DiffPair_float_0 _S147 = { distances_0.y, s_diff_distances_0.y };
+    DiffPair_float_0 _S148 = NoiseSecantMinForward_0(_S146, _S147);
+    DiffPair_float_0 _S149 = NoiseSecantMaxForward_0(_S146, _S147);
+    DiffPair_vectorx3Cfloatx2C2x3E_0 _S150 = { float2(_S148.primal_0, _S149.primal_0), float2(_S148.differential_0, _S149.differential_0) };
+    DiffPair_vectorx3Cfloatx2C2x3E_0 _S151 = s_fwd_NoiseSecantSqrt_0(_S150);
+    DiffPair_vectorx3Cfloatx2C2x3E_0 _S152 = { _S151.primal_0, _S151.differential_0 };
+    return _S152;
 }
 
-DiffPair_float_0 s_fwd_TextureNoise_GradientDot_0(uint h_2, DiffPair_vectorx3Cfloatx2C3x3E_0 dpp_1)
+DiffPair_vectorx3Cfloatx2C3x3E_0 s_fwd_TextureNoise_LatticeFade_0(DiffPair_vectorx3Cfloatx2C3x3E_0 dplocal_2)
 {
-    switch(h_2 % 12U)
+    float3 _S153 = dplocal_2.primal_0;
+    float3 _S154 = _S153 * _S153;
+    float3 _S155 = dplocal_2.differential_0 * dplocal_2.primal_0;
+    float3 _S156 = _S154 * dplocal_2.primal_0;
+    float3 _S157 = dplocal_2.primal_0 * 6.0f - 15.0f;
+    float3 _S158 = dplocal_2.primal_0 * _S157 + 10.0f;
+    DiffPair_vectorx3Cfloatx2C3x3E_0 _S159 = { _S156 * _S158, ((_S155 + _S155) * dplocal_2.primal_0 + dplocal_2.differential_0 * _S154) * _S158 + (dplocal_2.differential_0 * _S157 + dplocal_2.differential_0 * 6.0f * dplocal_2.primal_0) * _S156 };
+    return _S159;
+}
+
+DiffPair_float_0 s_fwd_TextureNoise_GradientDot_0(uint h_5, DiffPair_vectorx3Cfloatx2C3x3E_0 dpp_3)
+{
+    switch(h_5 % 12U)
     {
     case 0U:
         {
-            DiffPair_float_0 _S64 = { dpp_1.primal_0.x + dpp_1.primal_0.y, dpp_1.differential_0.x + dpp_1.differential_0.y };
-            return _S64;
+            DiffPair_float_0 _S160 = { dpp_3.primal_0.x + dpp_3.primal_0.y, dpp_3.differential_0.x + dpp_3.differential_0.y };
+            return _S160;
         }
     case 1U:
         {
-            DiffPair_float_0 _S65 = { - dpp_1.primal_0.x + dpp_1.primal_0.y, - dpp_1.differential_0.x + dpp_1.differential_0.y };
-            return _S65;
+            DiffPair_float_0 _S161 = { - dpp_3.primal_0.x + dpp_3.primal_0.y, - dpp_3.differential_0.x + dpp_3.differential_0.y };
+            return _S161;
         }
     case 2U:
         {
-            DiffPair_float_0 _S66 = { dpp_1.primal_0.x - dpp_1.primal_0.y, dpp_1.differential_0.x - dpp_1.differential_0.y };
-            return _S66;
+            DiffPair_float_0 _S162 = { dpp_3.primal_0.x - dpp_3.primal_0.y, dpp_3.differential_0.x - dpp_3.differential_0.y };
+            return _S162;
         }
     case 3U:
         {
-            DiffPair_float_0 _S67 = { - dpp_1.primal_0.x - dpp_1.primal_0.y, - dpp_1.differential_0.x - dpp_1.differential_0.y };
-            return _S67;
+            DiffPair_float_0 _S163 = { - dpp_3.primal_0.x - dpp_3.primal_0.y, - dpp_3.differential_0.x - dpp_3.differential_0.y };
+            return _S163;
         }
     case 4U:
         {
-            DiffPair_float_0 _S68 = { dpp_1.primal_0.x + dpp_1.primal_0.z, dpp_1.differential_0.x + dpp_1.differential_0.z };
-            return _S68;
+            DiffPair_float_0 _S164 = { dpp_3.primal_0.x + dpp_3.primal_0.z, dpp_3.differential_0.x + dpp_3.differential_0.z };
+            return _S164;
         }
     case 5U:
         {
-            DiffPair_float_0 _S69 = { - dpp_1.primal_0.x + dpp_1.primal_0.z, - dpp_1.differential_0.x + dpp_1.differential_0.z };
-            return _S69;
+            DiffPair_float_0 _S165 = { - dpp_3.primal_0.x + dpp_3.primal_0.z, - dpp_3.differential_0.x + dpp_3.differential_0.z };
+            return _S165;
         }
     case 6U:
         {
-            DiffPair_float_0 _S70 = { dpp_1.primal_0.x - dpp_1.primal_0.z, dpp_1.differential_0.x - dpp_1.differential_0.z };
-            return _S70;
+            DiffPair_float_0 _S166 = { dpp_3.primal_0.x - dpp_3.primal_0.z, dpp_3.differential_0.x - dpp_3.differential_0.z };
+            return _S166;
         }
     case 7U:
         {
-            DiffPair_float_0 _S71 = { - dpp_1.primal_0.x - dpp_1.primal_0.z, - dpp_1.differential_0.x - dpp_1.differential_0.z };
-            return _S71;
+            DiffPair_float_0 _S167 = { - dpp_3.primal_0.x - dpp_3.primal_0.z, - dpp_3.differential_0.x - dpp_3.differential_0.z };
+            return _S167;
         }
     case 8U:
         {
-            DiffPair_float_0 _S72 = { dpp_1.primal_0.y + dpp_1.primal_0.z, dpp_1.differential_0.y + dpp_1.differential_0.z };
-            return _S72;
+            DiffPair_float_0 _S168 = { dpp_3.primal_0.y + dpp_3.primal_0.z, dpp_3.differential_0.y + dpp_3.differential_0.z };
+            return _S168;
         }
     case 9U:
         {
-            DiffPair_float_0 _S73 = { - dpp_1.primal_0.y + dpp_1.primal_0.z, - dpp_1.differential_0.y + dpp_1.differential_0.z };
-            return _S73;
+            DiffPair_float_0 _S169 = { - dpp_3.primal_0.y + dpp_3.primal_0.z, - dpp_3.differential_0.y + dpp_3.differential_0.z };
+            return _S169;
         }
     case 10U:
         {
-            DiffPair_float_0 _S74 = { dpp_1.primal_0.y - dpp_1.primal_0.z, dpp_1.differential_0.y - dpp_1.differential_0.z };
-            return _S74;
+            DiffPair_float_0 _S170 = { dpp_3.primal_0.y - dpp_3.primal_0.z, dpp_3.differential_0.y - dpp_3.differential_0.z };
+            return _S170;
         }
     default:
         {
-            DiffPair_float_0 _S75 = { - dpp_1.primal_0.y - dpp_1.primal_0.z, - dpp_1.differential_0.y - dpp_1.differential_0.z };
-            return _S75;
+            DiffPair_float_0 _S171 = { - dpp_3.primal_0.y - dpp_3.primal_0.z, - dpp_3.differential_0.y - dpp_3.differential_0.z };
+            return _S171;
         }
     }
 }
 
-DiffPair_float_0 s_fwd_TextureNoise_LatticeBasisNoise_0(uint basis_0, DiffPair_vectorx3Cfloatx2C3x3E_0 dpp_2, uint seed_3, int period_3)
+DiffPair_float_0 s_fwd_TextureNoise_LatticeCorner_0(uint basis_5, uint hash_3, DiffPair_vectorx3Cfloatx2C3x3E_0 dpoffset_2)
 {
-    bool _S76 = basis_0 == 2U;
-    bool _S77;
-    if(_S76)
+    float _S172;
+    float _S173;
+    if(basis_5 == 1U)
     {
-        _S77 = true;
+        _S172 = TextureNoise_Unit_0(hash_3) * 2.0f - 1.0f;
+        _S173 = 0.0f;
     }
     else
     {
-        _S77 = basis_0 == 3U;
+        DiffPair_vectorx3Cfloatx2C3x3E_0 _S174 = { dpoffset_2.primal_0, dpoffset_2.differential_0 };
+        DiffPair_float_0 _S175 = s_fwd_TextureNoise_GradientDot_0(hash_3, _S174);
+        _S172 = _S175.primal_0;
+        _S173 = _S175.differential_0;
     }
-    float value_6;
-    float s_diff_value_0;
-    if(_S77)
+    DiffPair_float_0 _S176 = { _S172, _S173 };
+    return _S176;
+}
+
+DiffPair_float_0 s_fwd_TextureNoise_LatticeBilinear_0(DiffPair_vectorx3Cfloatx2C4x3E_0 dpcorners_1, DiffPair_vectorx3Cfloatx2C2x3E_0 dpfade_1)
+{
+    DiffPair_float_0 _S177 = { dpcorners_1.primal_0.x, dpcorners_1.differential_0.x };
+    DiffPair_float_0 _S178 = { dpcorners_1.primal_0.y, dpcorners_1.differential_0.y };
+    DiffPair_float_0 _S179 = { dpfade_1.primal_0.x, dpfade_1.differential_0.x };
+    DiffPair_float_0 _S180 = _d_lerp_1(_S177, _S178, _S179);
+    DiffPair_float_0 _S181 = { dpcorners_1.primal_0.z, dpcorners_1.differential_0.z };
+    DiffPair_float_0 _S182 = { dpcorners_1.primal_0.w, dpcorners_1.differential_0.w };
+    DiffPair_float_0 _S183 = _d_lerp_1(_S181, _S182, _S179);
+    DiffPair_float_0 _S184 = { _S180.primal_0, _S180.differential_0 };
+    DiffPair_float_0 _S185 = { _S183.primal_0, _S183.differential_0 };
+    DiffPair_float_0 _S186 = { dpfade_1.primal_0.y, dpfade_1.differential_0.y };
+    DiffPair_float_0 _S187 = _d_lerp_1(_S184, _S185, _S186);
+    DiffPair_float_0 _S188 = { _S187.primal_0, _S187.differential_0 };
+    return _S188;
+}
+
+DiffPair_float_0 s_fwd_TextureNoise_InterpolateLatticeNoise_0(uint basis_6, DiffPair_vectorx3Cfloatx2C3x3E_0 dpp_4, uint seed_3, int period_4)
+{
+    int3 _S189 = int3(floor(dpp_4.primal_0));
+    float3 local_1 = dpp_4.primal_0 - float3(_S189);
+    DiffPair_vectorx3Cfloatx2C3x3E_0 _S190 = { local_1, dpp_4.differential_0 };
+    DiffPair_vectorx3Cfloatx2C3x3E_0 _S191 = s_fwd_TextureNoise_LatticeFade_0(_S190);
+    int3 offset_2 = int3(int(1), int(0), int(0));
+    int3 _S192 = _S189 + offset_2;
+    float3 _S193 = local_1 - float3(offset_2);
+    int3 offset_3 = int3(int(0), int(1), int(0));
+    int3 _S194 = _S189 + offset_3;
+    float3 _S195 = local_1 - float3(offset_3);
+    int3 offset_4 = int3(int(1), int(1), int(0));
+    int3 _S196 = _S189 + offset_4;
+    float3 _S197 = local_1 - float3(offset_4);
+    int3 offset_5 = int3(int(0), int(0), int(1));
+    int3 _S198 = _S189 + offset_5;
+    float3 _S199 = local_1 - float3(offset_5);
+    int3 offset_6 = int3(int(1), int(0), int(1));
+    int3 _S200 = _S189 + offset_6;
+    float3 _S201 = local_1 - float3(offset_6);
+    int3 offset_7 = int3(int(0), int(1), int(1));
+    int3 _S202 = _S189 + offset_7;
+    float3 _S203 = local_1 - float3(offset_7);
+    int3 offset_8 = int3(int(1), int(1), int(1));
+    int3 _S204 = _S189 + offset_8;
+    float3 _S205 = local_1 - float3(offset_8);
+    float2 _S206 = _S191.primal_0.xy;
+    float2 _S207 = _S191.differential_0.xy;
+    float _S208 = _S191.primal_0.z;
+    float _S209 = _S191.differential_0.z;
+    int3 _S210 = TextureNoise_WrapCell_0(_S189, period_4);
+    DiffPair_float_0 _S211 = s_fwd_TextureNoise_LatticeCorner_0(basis_6, TextureNoise_Hash3_0(_S210, seed_3), _S190);
+    int3 _S212 = TextureNoise_WrapCell_0(_S192, period_4);
+    DiffPair_vectorx3Cfloatx2C3x3E_0 _S213 = { _S193, dpp_4.differential_0 };
+    DiffPair_float_0 _S214 = s_fwd_TextureNoise_LatticeCorner_0(basis_6, TextureNoise_Hash3_0(_S212, seed_3), _S213);
+    int3 _S215 = TextureNoise_WrapCell_0(_S194, period_4);
+    DiffPair_vectorx3Cfloatx2C3x3E_0 _S216 = { _S195, dpp_4.differential_0 };
+    DiffPair_float_0 _S217 = s_fwd_TextureNoise_LatticeCorner_0(basis_6, TextureNoise_Hash3_0(_S215, seed_3), _S216);
+    int3 _S218 = TextureNoise_WrapCell_0(_S196, period_4);
+    DiffPair_vectorx3Cfloatx2C3x3E_0 _S219 = { _S197, dpp_4.differential_0 };
+    DiffPair_float_0 _S220 = s_fwd_TextureNoise_LatticeCorner_0(basis_6, TextureNoise_Hash3_0(_S218, seed_3), _S219);
+    int3 _S221 = TextureNoise_WrapCell_0(_S198, period_4);
+    DiffPair_vectorx3Cfloatx2C3x3E_0 _S222 = { _S199, dpp_4.differential_0 };
+    DiffPair_float_0 _S223 = s_fwd_TextureNoise_LatticeCorner_0(basis_6, TextureNoise_Hash3_0(_S221, seed_3), _S222);
+    int3 _S224 = TextureNoise_WrapCell_0(_S200, period_4);
+    DiffPair_vectorx3Cfloatx2C3x3E_0 _S225 = { _S201, dpp_4.differential_0 };
+    DiffPair_float_0 _S226 = s_fwd_TextureNoise_LatticeCorner_0(basis_6, TextureNoise_Hash3_0(_S224, seed_3), _S225);
+    int3 _S227 = TextureNoise_WrapCell_0(_S202, period_4);
+    DiffPair_vectorx3Cfloatx2C3x3E_0 _S228 = { _S203, dpp_4.differential_0 };
+    DiffPair_float_0 _S229 = s_fwd_TextureNoise_LatticeCorner_0(basis_6, TextureNoise_Hash3_0(_S227, seed_3), _S228);
+    int3 _S230 = TextureNoise_WrapCell_0(_S204, period_4);
+    DiffPair_vectorx3Cfloatx2C3x3E_0 _S231 = { _S205, dpp_4.differential_0 };
+    DiffPair_float_0 _S232 = s_fwd_TextureNoise_LatticeCorner_0(basis_6, TextureNoise_Hash3_0(_S230, seed_3), _S231);
+    DiffPair_vectorx3Cfloatx2C4x3E_0 _S233 = { float4(_S211.primal_0, _S214.primal_0, _S217.primal_0, _S220.primal_0), float4(_S211.differential_0, _S214.differential_0, _S217.differential_0, _S220.differential_0) };
+    DiffPair_vectorx3Cfloatx2C2x3E_0 _S234 = { _S206, _S207 };
+    DiffPair_float_0 _S235 = s_fwd_TextureNoise_LatticeBilinear_0(_S233, _S234);
+    DiffPair_vectorx3Cfloatx2C4x3E_0 _S236 = { float4(_S223.primal_0, _S226.primal_0, _S229.primal_0, _S232.primal_0), float4(_S223.differential_0, _S226.differential_0, _S229.differential_0, _S232.differential_0) };
+    DiffPair_float_0 _S237 = s_fwd_TextureNoise_LatticeBilinear_0(_S236, _S234);
+    DiffPair_float_0 _S238 = { _S235.primal_0, _S235.differential_0 };
+    DiffPair_float_0 _S239 = { _S237.primal_0, _S237.differential_0 };
+    DiffPair_float_0 _S240 = { _S208, _S209 };
+    DiffPair_float_0 _S241 = _d_lerp_1(_S238, _S239, _S240);
+    DiffPair_float_0 _S242 = { _S241.primal_0, _S241.differential_0 };
+    return _S242;
+}
+
+DiffPair_float_0 s_fwd_TextureNoise_LatticeBasisNoise_0(uint basis_7, DiffPair_vectorx3Cfloatx2C3x3E_0 dpp_5, uint seed_4, int period_5)
+{
+    bool _S243 = basis_7 == 2U;
+    bool _S244;
+    if(_S243)
     {
-        DiffPair_vectorx3Cfloatx2C3x3E_0 _S78 = { dpp_2.primal_0, dpp_2.differential_0 };
-        DiffPair_vectorx3Cfloatx2C2x3E_0 _S79 = s_fwd_TextureNoise_Worley_0(_S78, seed_3, period_3);
-        if(_S76)
+        _S244 = true;
+    }
+    else
+    {
+        _S244 = basis_7 == 3U;
+    }
+    float value_11;
+    float s_diff_value_0;
+    if(_S244)
+    {
+        DiffPair_vectorx3Cfloatx2C3x3E_0 _S245 = { dpp_5.primal_0, dpp_5.differential_0 };
+        DiffPair_vectorx3Cfloatx2C2x3E_0 _S246 = s_fwd_TextureNoise_Worley_0(_S245, seed_4, period_5);
+        if(_S243)
         {
-            DiffPair_float_0 _S80 = { _S79.primal_0.x * 1.20000004768371582f, _S79.differential_0.x * 1.20000004768371582f };
-            DiffPair_float_0 _S81 = NoiseSecantSaturateForward_0(_S80);
-            value_6 = _S81.primal_0;
-            s_diff_value_0 = _S81.differential_0;
+            DiffPair_float_0 _S247 = { _S246.primal_0.x * 1.20000004768371582f, _S246.differential_0.x * 1.20000004768371582f };
+            DiffPair_float_0 _S248 = NoiseSecantSaturateForward_0(_S247);
+            value_11 = _S248.primal_0;
+            s_diff_value_0 = _S248.differential_0;
         }
         else
         {
-            DiffPair_float_0 _S82 = { (_S79.primal_0.y - _S79.primal_0.x) * 2.0f, (_S79.differential_0.y - _S79.differential_0.x) * 2.0f };
-            DiffPair_float_0 _S83 = NoiseSecantSaturateForward_0(_S82);
-            value_6 = _S83.primal_0;
-            s_diff_value_0 = _S83.differential_0;
+            DiffPair_float_0 _S249 = { (_S246.primal_0.y - _S246.primal_0.x) * 2.0f, (_S246.differential_0.y - _S246.differential_0.x) * 2.0f };
+            DiffPair_float_0 _S250 = NoiseSecantSaturateForward_0(_S249);
+            value_11 = _S250.primal_0;
+            s_diff_value_0 = _S250.differential_0;
         }
-        DiffPair_float_0 _S84 = { value_6 * 2.0f - 1.0f, s_diff_value_0 * 2.0f };
-        return _S84;
+        DiffPair_float_0 _S251 = { value_11 * 2.0f - 1.0f, s_diff_value_0 * 2.0f };
+        return _S251;
     }
-    int3 _S85 = int3(floor(dpp_2.primal_0));
-    float3 local_0 = dpp_2.primal_0 - float3(_S85);
-    float3 _S86 = local_0 * local_0;
-    float3 _S87 = dpp_2.differential_0 * local_0;
-    float3 _S88 = _S86 * local_0;
-    float3 _S89 = local_0 * 6.0f - 15.0f;
-    float3 _S90 = local_0 * _S89 + 10.0f;
-    float3 fade_0 = _S88 * _S90;
-    float3 s_diff_fade_0 = ((_S87 + _S87) * local_0 + dpp_2.differential_0 * _S86) * _S90 + (dpp_2.differential_0 * _S89 + dpp_2.differential_0 * 6.0f * local_0) * _S88;
-    bool _S91 = basis_0 == 1U;
-    int3 offset_1 = int3(int(1), int(0), int(0));
-    int3 _S92 = _S85 + offset_1;
-    float3 _S93 = local_0 - float3(offset_1);
-    int3 offset_2 = int3(int(0), int(1), int(0));
-    int3 _S94 = _S85 + offset_2;
-    float3 _S95 = local_0 - float3(offset_2);
-    int3 offset_3 = int3(int(1), int(1), int(0));
-    int3 _S96 = _S85 + offset_3;
-    float3 _S97 = local_0 - float3(offset_3);
-    int3 offset_4 = int3(int(0), int(0), int(1));
-    int3 _S98 = _S85 + offset_4;
-    float3 _S99 = local_0 - float3(offset_4);
-    int3 offset_5 = int3(int(1), int(0), int(1));
-    int3 _S100 = _S85 + offset_5;
-    float3 _S101 = local_0 - float3(offset_5);
-    int3 offset_6 = int3(int(0), int(1), int(1));
-    int3 _S102 = _S85 + offset_6;
-    float3 _S103 = local_0 - float3(offset_6);
-    int3 offset_7 = int3(int(1), int(1), int(1));
-    int3 _S104 = _S85 + offset_7;
-    float3 _S105 = local_0 - float3(offset_7);
-    float _S106 = fade_0.x;
-    float _S107 = s_diff_fade_0.x;
-    float _S108 = fade_0.y;
-    float _S109 = s_diff_fade_0.y;
-    float _S110 = fade_0.z;
-    float _S111 = s_diff_fade_0.z;
-    int3 _S112 = TextureNoise_WrapCell_0(_S85, period_3);
-    uint h_3 = TextureNoise_Hash3_0(_S112, seed_3);
-    if(_S91)
+    DiffPair_vectorx3Cfloatx2C3x3E_0 _S252 = { dpp_5.primal_0, dpp_5.differential_0 };
+    DiffPair_float_0 _S253 = s_fwd_TextureNoise_InterpolateLatticeNoise_0(basis_7, _S252, seed_4, period_5);
+    if(basis_7 == 1U)
     {
-        value_6 = TextureNoise_Unit_0(h_3) * 2.0f - 1.0f;
-        s_diff_value_0 = 0.0f;
+        value_11 = _S253.primal_0;
+        s_diff_value_0 = _S253.differential_0;
     }
     else
     {
-        DiffPair_vectorx3Cfloatx2C3x3E_0 _S113 = { local_0, dpp_2.differential_0 };
-        DiffPair_float_0 _S114 = s_fwd_TextureNoise_GradientDot_0(h_3, _S113);
-        value_6 = _S114.primal_0;
-        s_diff_value_0 = _S114.differential_0;
+        DiffPair_float_0 _S254 = { _S253.primal_0 * 0.94999998807907104f, _S253.differential_0 * 0.94999998807907104f };
+        DiffPair_float_0 _S255 = { -1.0f, 0.0f };
+        DiffPair_float_0 _S256 = { 1.0f, 0.0f };
+        DiffPair_float_0 _S257 = NoiseSecantClampForward_0(_S254, _S255, _S256);
+        value_11 = _S257.primal_0;
+        s_diff_value_0 = _S257.differential_0;
     }
-    int3 _S115 = TextureNoise_WrapCell_0(_S92, period_3);
-    uint h_4 = TextureNoise_Hash3_0(_S115, seed_3);
-    float _S116;
-    float _S117;
-    if(_S91)
-    {
-        _S116 = TextureNoise_Unit_0(h_4) * 2.0f - 1.0f;
-        _S117 = 0.0f;
-    }
-    else
-    {
-        DiffPair_vectorx3Cfloatx2C3x3E_0 _S118 = { _S93, dpp_2.differential_0 };
-        DiffPair_float_0 _S119 = s_fwd_TextureNoise_GradientDot_0(h_4, _S118);
-        _S116 = _S119.primal_0;
-        _S117 = _S119.differential_0;
-    }
-    int3 _S120 = TextureNoise_WrapCell_0(_S94, period_3);
-    uint h_5 = TextureNoise_Hash3_0(_S120, seed_3);
-    float _S121;
-    float _S122;
-    if(_S91)
-    {
-        _S121 = TextureNoise_Unit_0(h_5) * 2.0f - 1.0f;
-        _S122 = 0.0f;
-    }
-    else
-    {
-        DiffPair_vectorx3Cfloatx2C3x3E_0 _S123 = { _S95, dpp_2.differential_0 };
-        DiffPair_float_0 _S124 = s_fwd_TextureNoise_GradientDot_0(h_5, _S123);
-        _S121 = _S124.primal_0;
-        _S122 = _S124.differential_0;
-    }
-    int3 _S125 = TextureNoise_WrapCell_0(_S96, period_3);
-    uint h_6 = TextureNoise_Hash3_0(_S125, seed_3);
-    float _S126;
-    float _S127;
-    if(_S91)
-    {
-        _S126 = TextureNoise_Unit_0(h_6) * 2.0f - 1.0f;
-        _S127 = 0.0f;
-    }
-    else
-    {
-        DiffPair_vectorx3Cfloatx2C3x3E_0 _S128 = { _S97, dpp_2.differential_0 };
-        DiffPair_float_0 _S129 = s_fwd_TextureNoise_GradientDot_0(h_6, _S128);
-        _S126 = _S129.primal_0;
-        _S127 = _S129.differential_0;
-    }
-    int3 _S130 = TextureNoise_WrapCell_0(_S98, period_3);
-    uint h_7 = TextureNoise_Hash3_0(_S130, seed_3);
-    float _S131;
-    float _S132;
-    if(_S91)
-    {
-        _S131 = TextureNoise_Unit_0(h_7) * 2.0f - 1.0f;
-        _S132 = 0.0f;
-    }
-    else
-    {
-        DiffPair_vectorx3Cfloatx2C3x3E_0 _S133 = { _S99, dpp_2.differential_0 };
-        DiffPair_float_0 _S134 = s_fwd_TextureNoise_GradientDot_0(h_7, _S133);
-        _S131 = _S134.primal_0;
-        _S132 = _S134.differential_0;
-    }
-    int3 _S135 = TextureNoise_WrapCell_0(_S100, period_3);
-    uint h_8 = TextureNoise_Hash3_0(_S135, seed_3);
-    float _S136;
-    float _S137;
-    if(_S91)
-    {
-        _S136 = TextureNoise_Unit_0(h_8) * 2.0f - 1.0f;
-        _S137 = 0.0f;
-    }
-    else
-    {
-        DiffPair_vectorx3Cfloatx2C3x3E_0 _S138 = { _S101, dpp_2.differential_0 };
-        DiffPair_float_0 _S139 = s_fwd_TextureNoise_GradientDot_0(h_8, _S138);
-        _S136 = _S139.primal_0;
-        _S137 = _S139.differential_0;
-    }
-    int3 _S140 = TextureNoise_WrapCell_0(_S102, period_3);
-    uint h_9 = TextureNoise_Hash3_0(_S140, seed_3);
-    float _S141;
-    float _S142;
-    if(_S91)
-    {
-        _S141 = TextureNoise_Unit_0(h_9) * 2.0f - 1.0f;
-        _S142 = 0.0f;
-    }
-    else
-    {
-        DiffPair_vectorx3Cfloatx2C3x3E_0 _S143 = { _S103, dpp_2.differential_0 };
-        DiffPair_float_0 _S144 = s_fwd_TextureNoise_GradientDot_0(h_9, _S143);
-        _S141 = _S144.primal_0;
-        _S142 = _S144.differential_0;
-    }
-    int3 _S145 = TextureNoise_WrapCell_0(_S104, period_3);
-    uint h_10 = TextureNoise_Hash3_0(_S145, seed_3);
-    float _S146;
-    float _S147;
-    if(_S91)
-    {
-        _S146 = TextureNoise_Unit_0(h_10) * 2.0f - 1.0f;
-        _S147 = 0.0f;
-    }
-    else
-    {
-        DiffPair_vectorx3Cfloatx2C3x3E_0 _S148 = { _S105, dpp_2.differential_0 };
-        DiffPair_float_0 _S149 = s_fwd_TextureNoise_GradientDot_0(h_10, _S148);
-        _S146 = _S149.primal_0;
-        _S147 = _S149.differential_0;
-    }
-    DiffPair_float_0 _S150 = { value_6, s_diff_value_0 };
-    DiffPair_float_0 _S151 = { _S116, _S117 };
-    DiffPair_float_0 _S152 = { _S106, _S107 };
-    DiffPair_float_0 _S153 = _d_lerp_0(_S150, _S151, _S152);
-    DiffPair_float_0 _S154 = { _S121, _S122 };
-    DiffPair_float_0 _S155 = { _S126, _S127 };
-    DiffPair_float_0 _S156 = _d_lerp_0(_S154, _S155, _S152);
-    DiffPair_float_0 _S157 = { _S153.primal_0, _S153.differential_0 };
-    DiffPair_float_0 _S158 = { _S156.primal_0, _S156.differential_0 };
-    DiffPair_float_0 _S159 = { _S108, _S109 };
-    DiffPair_float_0 _S160 = _d_lerp_0(_S157, _S158, _S159);
-    DiffPair_float_0 _S161 = { _S131, _S132 };
-    DiffPair_float_0 _S162 = { _S136, _S137 };
-    DiffPair_float_0 _S163 = _d_lerp_0(_S161, _S162, _S152);
-    DiffPair_float_0 _S164 = { _S141, _S142 };
-    DiffPair_float_0 _S165 = { _S146, _S147 };
-    DiffPair_float_0 _S166 = _d_lerp_0(_S164, _S165, _S152);
-    DiffPair_float_0 _S167 = { _S163.primal_0, _S163.differential_0 };
-    DiffPair_float_0 _S168 = { _S166.primal_0, _S166.differential_0 };
-    DiffPair_float_0 _S169 = _d_lerp_0(_S167, _S168, _S159);
-    DiffPair_float_0 _S170 = { _S160.primal_0, _S160.differential_0 };
-    DiffPair_float_0 _S171 = { _S169.primal_0, _S169.differential_0 };
-    DiffPair_float_0 _S172 = { _S110, _S111 };
-    DiffPair_float_0 _S173 = _d_lerp_0(_S170, _S171, _S172);
-    DiffPair_float_0 _S174 = { _S173.primal_0 * 0.94999998807907104f, _S173.differential_0 * 0.94999998807907104f };
-    DiffPair_float_0 _S175 = { -1.0f, 0.0f };
-    DiffPair_float_0 _S176 = { 1.0f, 0.0f };
-    DiffPair_float_0 _S177 = NoiseSecantClampForward_0(_S174, _S175, _S176);
-    if(_S91)
-    {
-        value_6 = _S173.primal_0;
-        s_diff_value_0 = _S173.differential_0;
-    }
-    else
-    {
-        value_6 = _S177.primal_0;
-        s_diff_value_0 = _S177.differential_0;
-    }
-    DiffPair_float_0 _S178 = { value_6, s_diff_value_0 };
-    return _S178;
+    DiffPair_float_0 _S258 = { value_11, s_diff_value_0 };
+    return _S258;
 }
 
-DiffPair_float_0 s_fwd_TextureNoise_ValueNoise_0(DiffPair_float_0 dpx_9, DiffPair_float_0 dpy_3, DiffPair_float_0 dpz_1, uint seed_4, int period_4)
+DiffPair_float_0 s_fwd_TextureNoise_ValueNoise_0(DiffPair_float_0 dpx_9, DiffPair_float_0 dpy_4, DiffPair_float_0 dpz_1, uint seed_5, int period_6)
 {
-    DiffPair_vectorx3Cfloatx2C3x3E_0 _S179 = { float3(dpx_9.primal_0, dpy_3.primal_0, dpz_1.primal_0), float3(dpx_9.differential_0, dpy_3.differential_0, dpz_1.differential_0) };
-    DiffPair_float_0 _S180 = s_fwd_TextureNoise_LatticeBasisNoise_0(1U, _S179, seed_4, period_4);
-    DiffPair_float_0 _S181 = { _S180.primal_0, _S180.differential_0 };
-    return _S181;
+    DiffPair_vectorx3Cfloatx2C3x3E_0 _S259 = { float3(dpx_9.primal_0, dpy_4.primal_0, dpz_1.primal_0), float3(dpx_9.differential_0, dpy_4.differential_0, dpz_1.differential_0) };
+    DiffPair_float_0 _S260 = s_fwd_TextureNoise_LatticeBasisNoise_0(1U, _S259, seed_5, period_6);
+    DiffPair_float_0 _S261 = { _S260.primal_0, _S260.differential_0 };
+    return _S261;
 }
 
-DiffPair_float_0 s_fwd_TextureNoise_SimplexRaw_0(DiffPair_float_0 dpx_10, DiffPair_float_0 dpy_4, DiffPair_float_0 dpz_2, uint seed_5)
+DiffPair_float_0 s_fwd_TextureNoise_SimplexRaw_0(DiffPair_float_0 dpx_10, DiffPair_float_0 dpy_5, DiffPair_float_0 dpz_2, uint seed_6)
 {
-    float skew_0 = (dpx_10.primal_0 + dpy_4.primal_0 + dpz_2.primal_0) / 3.0f;
+    float skew_0 = (dpx_10.primal_0 + dpy_5.primal_0 + dpz_2.primal_0) / 3.0f;
     int i_0 = int(floor(dpx_10.primal_0 + skew_0));
-    int j_0 = int(floor(dpy_4.primal_0 + skew_0));
+    int j_0 = int(floor(dpy_5.primal_0 + skew_0));
     int k_0 = int(floor(dpz_2.primal_0 + skew_0));
     float unskew_0 = float(i_0 + j_0 + k_0) / 6.0f;
     float a_5 = dpx_10.primal_0 - (float(i_0) - unskew_0);
-    float b_5 = dpy_4.primal_0 - (float(j_0) - unskew_0);
+    float b_5 = dpy_5.primal_0 - (float(j_0) - unskew_0);
     float c_0 = dpz_2.primal_0 - (float(k_0) - unskew_0);
-    bool _S182 = a_5 >= b_5;
-    bool _S183;
-    if(_S182)
+    bool _S262 = a_5 >= b_5;
+    bool _S263;
+    if(_S262)
     {
-        _S183 = a_5 >= c_0;
+        _S263 = a_5 >= c_0;
     }
     else
     {
-        _S183 = false;
+        _S263 = false;
     }
-    int _S184;
-    if(_S183)
+    int _S264;
+    if(_S263)
     {
-        _S184 = int(1);
-    }
-    else
-    {
-        _S184 = int(0);
-    }
-    bool _S185 = b_5 > a_5;
-    if(_S185)
-    {
-        _S183 = b_5 >= c_0;
+        _S264 = int(1);
     }
     else
     {
-        _S183 = false;
+        _S264 = int(0);
     }
-    int _S186;
-    if(_S183)
+    bool _S265 = b_5 > a_5;
+    if(_S265)
     {
-        _S186 = int(1);
-    }
-    else
-    {
-        _S186 = int(0);
-    }
-    bool _S187 = c_0 > a_5;
-    if(_S187)
-    {
-        _S183 = c_0 > b_5;
+        _S263 = b_5 >= c_0;
     }
     else
     {
-        _S183 = false;
+        _S263 = false;
     }
-    int _S188;
-    if(_S183)
+    int _S266;
+    if(_S263)
     {
-        _S188 = int(1);
-    }
-    else
-    {
-        _S188 = int(0);
-    }
-    if(_S182)
-    {
-        _S183 = true;
+        _S266 = int(1);
     }
     else
     {
-        _S183 = a_5 >= c_0;
+        _S266 = int(0);
     }
-    int _S189;
-    if(_S183)
+    bool _S267 = c_0 > a_5;
+    if(_S267)
     {
-        _S189 = int(1);
-    }
-    else
-    {
-        _S189 = int(0);
-    }
-    if(_S185)
-    {
-        _S183 = true;
+        _S263 = c_0 > b_5;
     }
     else
     {
-        _S183 = b_5 >= c_0;
+        _S263 = false;
     }
-    int _S190;
-    if(_S183)
+    int _S268;
+    if(_S263)
     {
-        _S190 = int(1);
-    }
-    else
-    {
-        _S190 = int(0);
-    }
-    if(_S187)
-    {
-        _S183 = true;
+        _S268 = int(1);
     }
     else
     {
-        _S183 = c_0 > b_5;
+        _S268 = int(0);
     }
-    int _S191;
-    if(_S183)
+    if(_S262)
     {
-        _S191 = int(1);
+        _S263 = true;
     }
     else
     {
-        _S191 = int(0);
+        _S263 = a_5 >= c_0;
+    }
+    int _S269;
+    if(_S263)
+    {
+        _S269 = int(1);
+    }
+    else
+    {
+        _S269 = int(0);
+    }
+    if(_S265)
+    {
+        _S263 = true;
+    }
+    else
+    {
+        _S263 = b_5 >= c_0;
+    }
+    int _S270;
+    if(_S263)
+    {
+        _S270 = int(1);
+    }
+    else
+    {
+        _S270 = int(0);
+    }
+    if(_S267)
+    {
+        _S263 = true;
+    }
+    else
+    {
+        _S263 = c_0 > b_5;
+    }
+    int _S271;
+    if(_S263)
+    {
+        _S271 = int(1);
+    }
+    else
+    {
+        _S271 = int(0);
     }
     int corner_0 = int(0);
-    float sum_0 = 0.0f;
+    float sum_2 = 0.0f;
     float s_diff_sum_0 = 0.0f;
     for(;;)
     {
@@ -1020,9 +1542,9 @@ DiffPair_float_0 s_fwd_TextureNoise_SimplexRaw_0(DiffPair_float_0 dpx_10, DiffPa
         {
             break;
         }
-        bool _S192 = corner_0 == int(0);
+        bool _S272 = corner_0 == int(0);
         int dx_0;
-        if(_S192)
+        if(_S272)
         {
             dx_0 = int(0);
         }
@@ -1030,13 +1552,13 @@ DiffPair_float_0 s_fwd_TextureNoise_SimplexRaw_0(DiffPair_float_0 dpx_10, DiffPa
         {
             if(corner_0 == int(1))
             {
-                dx_0 = _S184;
+                dx_0 = _S264;
             }
             else
             {
                 if(corner_0 == int(2))
                 {
-                    dx_0 = _S189;
+                    dx_0 = _S269;
                 }
                 else
                 {
@@ -1045,7 +1567,7 @@ DiffPair_float_0 s_fwd_TextureNoise_SimplexRaw_0(DiffPair_float_0 dpx_10, DiffPa
             }
         }
         int dy_0;
-        if(_S192)
+        if(_S272)
         {
             dy_0 = int(0);
         }
@@ -1053,13 +1575,13 @@ DiffPair_float_0 s_fwd_TextureNoise_SimplexRaw_0(DiffPair_float_0 dpx_10, DiffPa
         {
             if(corner_0 == int(1))
             {
-                dy_0 = _S186;
+                dy_0 = _S266;
             }
             else
             {
                 if(corner_0 == int(2))
                 {
-                    dy_0 = _S190;
+                    dy_0 = _S270;
                 }
                 else
                 {
@@ -1068,7 +1590,7 @@ DiffPair_float_0 s_fwd_TextureNoise_SimplexRaw_0(DiffPair_float_0 dpx_10, DiffPa
             }
         }
         int dz_0;
-        if(_S192)
+        if(_S272)
         {
             dz_0 = int(0);
         }
@@ -1076,13 +1598,13 @@ DiffPair_float_0 s_fwd_TextureNoise_SimplexRaw_0(DiffPair_float_0 dpx_10, DiffPa
         {
             if(corner_0 == int(1))
             {
-                dz_0 = _S188;
+                dz_0 = _S268;
             }
             else
             {
                 if(corner_0 == int(2))
                 {
-                    dz_0 = _S191;
+                    dz_0 = _S271;
                 }
                 else
                 {
@@ -1090,78 +1612,78 @@ DiffPair_float_0 s_fwd_TextureNoise_SimplexRaw_0(DiffPair_float_0 dpx_10, DiffPa
                 }
             }
         }
-        float _S193 = float(corner_0);
-        float px_0 = a_5 - float(dx_0) + _S193 / 6.0f;
-        float py_0 = b_5 - float(dy_0) + _S193 / 6.0f;
-        float pz_0 = c_0 - float(dz_0) + _S193 / 6.0f;
-        float _S194 = dpx_10.differential_0 * px_0;
-        float _S195 = dpy_4.differential_0 * py_0;
-        float _S196 = dpz_2.differential_0 * pz_0;
-        DiffPair_float_0 _S197 = { 0.0f, 0.0f };
-        DiffPair_float_0 _S198 = { 0.60000002384185791f - px_0 * px_0 - py_0 * py_0 - pz_0 * pz_0, 0.0f - (_S194 + _S194) - (_S195 + _S195) - (_S196 + _S196) };
-        DiffPair_float_0 _S199 = NoiseSecantMaxForward_0(_S197, _S198);
-        float _S200 = _S199.primal_0;
-        float _S201 = _S200 * _S200;
-        float _S202 = _S199.differential_0 * _S199.primal_0;
-        float _S203 = _S201 * _S199.primal_0;
-        float _S204 = _S203 * _S199.primal_0;
-        DiffPair_vectorx3Cfloatx2C3x3E_0 _S205 = { float3(px_0, py_0, pz_0), float3(dpx_10.differential_0, dpy_4.differential_0, dpz_2.differential_0) };
-        DiffPair_float_0 _S206 = s_fwd_TextureNoise_GradientDot_0(TextureNoise_HashXYZ_0(i_0 + dx_0, j_0 + dy_0, k_0 + dz_0, seed_5), _S205);
-        float sum_1 = sum_0 + _S204 * _S206.primal_0;
-        float s_diff_sum_1 = s_diff_sum_0 + ((((_S202 + _S202) * _S199.primal_0 + _S199.differential_0 * _S201) * _S199.primal_0 + _S199.differential_0 * _S203) * _S206.primal_0 + _S206.differential_0 * _S204);
+        float _S273 = float(corner_0);
+        float px_0 = a_5 - float(dx_0) + _S273 / 6.0f;
+        float py_0 = b_5 - float(dy_0) + _S273 / 6.0f;
+        float pz_0 = c_0 - float(dz_0) + _S273 / 6.0f;
+        float _S274 = dpx_10.differential_0 * px_0;
+        float _S275 = dpy_5.differential_0 * py_0;
+        float _S276 = dpz_2.differential_0 * pz_0;
+        DiffPair_float_0 _S277 = { 0.0f, 0.0f };
+        DiffPair_float_0 _S278 = { 0.60000002384185791f - px_0 * px_0 - py_0 * py_0 - pz_0 * pz_0, 0.0f - (_S274 + _S274) - (_S275 + _S275) - (_S276 + _S276) };
+        DiffPair_float_0 _S279 = NoiseSecantMaxForward_0(_S277, _S278);
+        float _S280 = _S279.primal_0;
+        float _S281 = _S280 * _S280;
+        float _S282 = _S279.differential_0 * _S279.primal_0;
+        float _S283 = _S281 * _S279.primal_0;
+        float _S284 = _S283 * _S279.primal_0;
+        DiffPair_vectorx3Cfloatx2C3x3E_0 _S285 = { float3(px_0, py_0, pz_0), float3(dpx_10.differential_0, dpy_5.differential_0, dpz_2.differential_0) };
+        DiffPair_float_0 _S286 = s_fwd_TextureNoise_GradientDot_0(TextureNoise_HashXYZ_0(i_0 + dx_0, j_0 + dy_0, k_0 + dz_0, seed_6), _S285);
+        float sum_3 = sum_2 + _S284 * _S286.primal_0;
+        float s_diff_sum_1 = s_diff_sum_0 + ((((_S282 + _S282) * _S279.primal_0 + _S279.differential_0 * _S281) * _S279.primal_0 + _S279.differential_0 * _S283) * _S286.primal_0 + _S286.differential_0 * _S284);
         corner_0 = corner_0 + int(1);
-        sum_0 = sum_1;
+        sum_2 = sum_3;
         s_diff_sum_0 = s_diff_sum_1;
     }
-    DiffPair_float_0 _S207 = { 32.0f * sum_0, s_diff_sum_0 * 32.0f };
-    DiffPair_float_0 _S208 = { -1.0f, 0.0f };
-    DiffPair_float_0 _S209 = { 1.0f, 0.0f };
-    DiffPair_float_0 _S210 = NoiseSecantClampForward_0(_S207, _S208, _S209);
-    DiffPair_float_0 _S211 = { _S210.primal_0, _S210.differential_0 };
-    return _S211;
+    DiffPair_float_0 _S287 = { 32.0f * sum_2, s_diff_sum_0 * 32.0f };
+    DiffPair_float_0 _S288 = { -1.0f, 0.0f };
+    DiffPair_float_0 _S289 = { 1.0f, 0.0f };
+    DiffPair_float_0 _S290 = NoiseSecantClampForward_0(_S287, _S288, _S289);
+    DiffPair_float_0 _S291 = { _S290.primal_0, _S290.differential_0 };
+    return _S291;
 }
 
 DiffPair_float_0 s_fwd_TextureNoise_Fade_0(DiffPair_float_0 dpt_0)
 {
-    float _S212 = dpt_0.primal_0;
-    float _S213 = _S212 * _S212;
-    float _S214 = dpt_0.differential_0 * dpt_0.primal_0;
-    float _S215 = _S213 * dpt_0.primal_0;
-    float _S216 = dpt_0.primal_0 * 6.0f - 15.0f;
-    float _S217 = dpt_0.primal_0 * _S216 + 10.0f;
-    DiffPair_float_0 _S218 = { _S215 * _S217, ((_S214 + _S214) * dpt_0.primal_0 + dpt_0.differential_0 * _S213) * _S217 + (dpt_0.differential_0 * _S216 + dpt_0.differential_0 * 6.0f * dpt_0.primal_0) * _S215 };
-    return _S218;
+    float _S292 = dpt_0.primal_0;
+    float _S293 = _S292 * _S292;
+    float _S294 = dpt_0.differential_0 * dpt_0.primal_0;
+    float _S295 = _S293 * dpt_0.primal_0;
+    float _S296 = dpt_0.primal_0 * 6.0f - 15.0f;
+    float _S297 = dpt_0.primal_0 * _S296 + 10.0f;
+    DiffPair_float_0 _S298 = { _S295 * _S297, ((_S294 + _S294) * dpt_0.primal_0 + dpt_0.differential_0 * _S293) * _S297 + (dpt_0.differential_0 * _S296 + dpt_0.differential_0 * 6.0f * dpt_0.primal_0) * _S295 };
+    return _S298;
 }
 
-DiffPair_float_0 s_fwd_TextureNoise_Simplex_0(DiffPair_float_0 dpx_11, DiffPair_float_0 dpy_5, DiffPair_float_0 dpz_3, uint seed_6, int period_5)
+DiffPair_float_0 s_fwd_TextureNoise_Simplex_0(DiffPair_float_0 dpx_11, DiffPair_float_0 dpy_6, DiffPair_float_0 dpz_3, uint seed_7, int period_7)
 {
-    if(period_5 <= int(0))
+    if(period_7 <= int(0))
     {
-        DiffPair_float_0 _S219 = { dpx_11.primal_0, dpx_11.differential_0 };
-        DiffPair_float_0 _S220 = { dpy_5.primal_0, dpy_5.differential_0 };
-        DiffPair_float_0 _S221 = { dpz_3.primal_0, dpz_3.differential_0 };
-        DiffPair_float_0 _S222 = s_fwd_TextureNoise_SimplexRaw_0(_S219, _S220, _S221, seed_6);
-        DiffPair_float_0 _S223 = { _S222.primal_0, _S222.differential_0 };
-        return _S223;
+        DiffPair_float_0 _S299 = { dpx_11.primal_0, dpx_11.differential_0 };
+        DiffPair_float_0 _S300 = { dpy_6.primal_0, dpy_6.differential_0 };
+        DiffPair_float_0 _S301 = { dpz_3.primal_0, dpz_3.differential_0 };
+        DiffPair_float_0 _S302 = s_fwd_TextureNoise_SimplexRaw_0(_S299, _S300, _S301, seed_7);
+        DiffPair_float_0 _S303 = { _S302.primal_0, _S302.differential_0 };
+        return _S303;
     }
-    float _S224 = float(period_5);
-    float px_1 = dpx_11.primal_0 - floor(dpx_11.primal_0 / _S224) * _S224;
-    float py_1 = dpy_5.primal_0 - floor(dpy_5.primal_0 / _S224) * _S224;
-    float pz_1 = dpz_3.primal_0 - floor(dpz_3.primal_0 / _S224) * _S224;
-    DiffPair_float_0 _S225 = { px_1 / _S224, dpx_11.differential_0 / _S224 };
-    DiffPair_float_0 _S226 = s_fwd_TextureNoise_Fade_0(_S225);
-    DiffPair_float_0 _S227 = { py_1 / _S224, dpy_5.differential_0 / _S224 };
-    DiffPair_float_0 _S228 = s_fwd_TextureNoise_Fade_0(_S227);
-    DiffPair_float_0 _S229 = { pz_1 / _S224, dpz_3.differential_0 / _S224 };
-    DiffPair_float_0 _S230 = s_fwd_TextureNoise_Fade_0(_S229);
-    float _S231 = 1.0f - _S226.primal_0;
-    float _S232 = 0.0f - _S226.differential_0;
-    float _S233 = 1.0f - _S228.primal_0;
-    float _S234 = 0.0f - _S228.differential_0;
-    float _S235 = 1.0f - _S230.primal_0;
-    float _S236 = 0.0f - _S230.differential_0;
+    float _S304 = float(period_7);
+    float px_1 = dpx_11.primal_0 - floor(dpx_11.primal_0 / _S304) * _S304;
+    float py_1 = dpy_6.primal_0 - floor(dpy_6.primal_0 / _S304) * _S304;
+    float pz_1 = dpz_3.primal_0 - floor(dpz_3.primal_0 / _S304) * _S304;
+    DiffPair_float_0 _S305 = { px_1 / _S304, dpx_11.differential_0 / _S304 };
+    DiffPair_float_0 _S306 = s_fwd_TextureNoise_Fade_0(_S305);
+    DiffPair_float_0 _S307 = { py_1 / _S304, dpy_6.differential_0 / _S304 };
+    DiffPair_float_0 _S308 = s_fwd_TextureNoise_Fade_0(_S307);
+    DiffPair_float_0 _S309 = { pz_1 / _S304, dpz_3.differential_0 / _S304 };
+    DiffPair_float_0 _S310 = s_fwd_TextureNoise_Fade_0(_S309);
+    float _S311 = 1.0f - _S306.primal_0;
+    float _S312 = 0.0f - _S306.differential_0;
+    float _S313 = 1.0f - _S308.primal_0;
+    float _S314 = 0.0f - _S308.differential_0;
+    float _S315 = 1.0f - _S310.primal_0;
+    float _S316 = 0.0f - _S310.differential_0;
     int dz_1 = int(0);
-    float sum_2 = 0.0f;
+    float sum_4 = 0.0f;
     float s_diff_sum_2 = 0.0f;
     for(;;)
     {
@@ -1172,8 +1694,8 @@ DiffPair_float_0 s_fwd_TextureNoise_Simplex_0(DiffPair_float_0 dpx_11, DiffPair_
         {
             break;
         }
-        float _S237 = pz_1 - float(dz_1 * period_5);
-        bool _S238 = dz_1 == int(0);
+        float _S317 = pz_1 - float(dz_1 * period_7);
+        bool _S318 = dz_1 == int(0);
         int dy_1 = int(0);
         for(;;)
         {
@@ -1184,10 +1706,10 @@ DiffPair_float_0 s_fwd_TextureNoise_Simplex_0(DiffPair_float_0 dpx_11, DiffPair_
             {
                 break;
             }
-            float _S239 = py_1 - float(dy_1 * period_5);
-            bool _S240 = dy_1 == int(0);
+            float _S319 = py_1 - float(dy_1 * period_7);
+            bool _S320 = dy_1 == int(0);
             int dx_1 = int(0);
-            float sum_3 = sum_2;
+            float sum_5 = sum_4;
             float s_diff_sum_3 = s_diff_sum_2;
             for(;;)
             {
@@ -1198,90 +1720,90 @@ DiffPair_float_0 s_fwd_TextureNoise_Simplex_0(DiffPair_float_0 dpx_11, DiffPair_
                 {
                     break;
                 }
-                DiffPair_float_0 _S241 = { px_1 - float(dx_1 * period_5), dpx_11.differential_0 };
-                DiffPair_float_0 _S242 = { _S239, dpy_5.differential_0 };
-                DiffPair_float_0 _S243 = { _S237, dpz_3.differential_0 };
-                DiffPair_float_0 _S244 = s_fwd_TextureNoise_SimplexRaw_0(_S241, _S242, _S243, seed_6);
-                float _S245;
-                float _S246;
+                DiffPair_float_0 _S321 = { px_1 - float(dx_1 * period_7), dpx_11.differential_0 };
+                DiffPair_float_0 _S322 = { _S319, dpy_6.differential_0 };
+                DiffPair_float_0 _S323 = { _S317, dpz_3.differential_0 };
+                DiffPair_float_0 _S324 = s_fwd_TextureNoise_SimplexRaw_0(_S321, _S322, _S323, seed_7);
+                float _S325;
+                float _S326;
                 if(dx_1 == int(0))
                 {
-                    _S245 = _S231;
-                    _S246 = _S232;
+                    _S325 = _S311;
+                    _S326 = _S312;
                 }
                 else
                 {
-                    _S245 = _S226.primal_0;
-                    _S246 = _S226.differential_0;
+                    _S325 = _S306.primal_0;
+                    _S326 = _S306.differential_0;
                 }
-                float _S247 = _S244.primal_0 * _S245;
-                float _S248 = _S244.differential_0 * _S245 + _S246 * _S244.primal_0;
-                float _S249;
-                float _S250;
-                if(_S240)
+                float _S327 = _S324.primal_0 * _S325;
+                float _S328 = _S324.differential_0 * _S325 + _S326 * _S324.primal_0;
+                float _S329;
+                float _S330;
+                if(_S320)
                 {
-                    _S249 = _S233;
-                    _S250 = _S234;
+                    _S329 = _S313;
+                    _S330 = _S314;
                 }
                 else
                 {
-                    _S249 = _S228.primal_0;
-                    _S250 = _S228.differential_0;
+                    _S329 = _S308.primal_0;
+                    _S330 = _S308.differential_0;
                 }
-                float _S251 = _S247 * _S249;
-                float _S252 = _S248 * _S249 + _S250 * _S247;
-                float _S253;
-                float _S254;
-                if(_S238)
+                float _S331 = _S327 * _S329;
+                float _S332 = _S328 * _S329 + _S330 * _S327;
+                float _S333;
+                float _S334;
+                if(_S318)
                 {
-                    _S253 = _S235;
-                    _S254 = _S236;
+                    _S333 = _S315;
+                    _S334 = _S316;
                 }
                 else
                 {
-                    _S253 = _S230.primal_0;
-                    _S254 = _S230.differential_0;
+                    _S333 = _S310.primal_0;
+                    _S334 = _S310.differential_0;
                 }
-                float sum_4 = sum_3 + _S251 * _S253;
-                float s_diff_sum_4 = s_diff_sum_3 + (_S252 * _S253 + _S254 * _S251);
+                float sum_6 = sum_5 + _S331 * _S333;
+                float s_diff_sum_4 = s_diff_sum_3 + (_S332 * _S333 + _S334 * _S331);
                 dx_1 = dx_1 + int(1);
-                sum_3 = sum_4;
+                sum_5 = sum_6;
                 s_diff_sum_3 = s_diff_sum_4;
             }
             dy_1 = dy_1 + int(1);
-            sum_2 = sum_3;
+            sum_4 = sum_5;
             s_diff_sum_2 = s_diff_sum_3;
         }
         dz_1 = dz_1 + int(1);
     }
-    DiffPair_float_0 _S255 = { sum_2, s_diff_sum_2 };
-    return _S255;
+    DiffPair_float_0 _S335 = { sum_4, s_diff_sum_2 };
+    return _S335;
 }
 
-DiffPair_float_0 s_fwd_TextureNoise_VoronoiCell_0(DiffPair_float_0 dpx_12, DiffPair_float_0 dpy_6, DiffPair_float_0 dpz_4, uint seed_7, int period_6)
+DiffPair_float_0 s_fwd_TextureNoise_VoronoiCell_0(DiffPair_float_0 dpx_12, DiffPair_float_0 dpy_7, DiffPair_float_0 dpz_4, uint seed_8, int period_8)
 {
     int ix_0 = int(floor(dpx_12.primal_0));
-    int iy_0 = int(floor(dpy_6.primal_0));
+    int iy_0 = int(floor(dpy_7.primal_0));
     int iz_0 = int(floor(dpz_4.primal_0));
     float localX_0 = dpx_12.primal_0 - float(ix_0);
-    float localY_0 = dpy_6.primal_0 - float(iy_0);
+    float localY_0 = dpy_7.primal_0 - float(iy_0);
     float localZ_0 = dpz_4.primal_0 - float(iz_0);
-    int _S256 = TextureNoise_Wrap_0(ix_0, period_6);
-    int _S257 = TextureNoise_Wrap_0(iy_0, period_6);
-    int _S258 = TextureNoise_Wrap_0(iz_0, period_6);
-    uint nearestHash_0 = TextureNoise_HashXYZ_0(_S256, _S257, _S258, seed_7);
+    int _S336 = TextureNoise_Wrap_0(ix_0, period_8);
+    int _S337 = TextureNoise_Wrap_0(iy_0, period_8);
+    int _S338 = TextureNoise_Wrap_0(iz_0, period_8);
+    uint nearestHash_0 = TextureNoise_HashXYZ_0(_S336, _S337, _S338, seed_8);
     float centerX_0 = TextureNoise_Unit_0(nearestHash_0) - localX_0;
     float s_diff_centerX_0 = 0.0f - dpx_12.differential_0;
     float centerY_0 = TextureNoise_Unit_0(TextureNoise_Hash_0(nearestHash_0 ^ 1757159915U)) - localY_0;
-    float s_diff_centerY_0 = 0.0f - dpy_6.differential_0;
+    float s_diff_centerY_0 = 0.0f - dpy_7.differential_0;
     float centerZ_0 = TextureNoise_Unit_0(TextureNoise_Hash_0(nearestHash_0 ^ 48610963U)) - localZ_0;
     float s_diff_centerZ_0 = 0.0f - dpz_4.differential_0;
-    float _S259 = s_diff_centerX_0 * centerX_0;
-    float _S260 = s_diff_centerY_0 * centerY_0;
-    float _S261 = s_diff_centerZ_0 * centerZ_0;
-    float _S262 = _S259 + _S259 + (_S260 + _S260) + (_S261 + _S261);
+    float _S339 = s_diff_centerX_0 * centerX_0;
+    float _S340 = s_diff_centerY_0 * centerY_0;
+    float _S341 = s_diff_centerZ_0 * centerZ_0;
+    float _S342 = _S339 + _S339 + (_S340 + _S340) + (_S341 + _S341);
     float nearest_0 = centerX_0 * centerX_0 + centerY_0 * centerY_0 + centerZ_0 * centerZ_0;
-    float s_diff_nearest_0 = _S262;
+    float s_diff_nearest_0 = _S342;
     int nearestOrder_0 = int(62);
     uint nearestHash_1 = nearestHash_0;
     int dz_2 = int(-2);
@@ -1294,15 +1816,15 @@ DiffPair_float_0 s_fwd_TextureNoise_VoronoiCell_0(DiffPair_float_0 dpx_12, DiffP
         {
             break;
         }
-        float _S263 = float(dz_2) - localZ_0;
-        int _S264 = dz_2 + int(1);
-        DiffPair_float_0 _S265 = { _S263, s_diff_centerZ_0 };
-        DiffPair_float_0 _S266 = { localZ_0 - float(_S264), dpz_4.differential_0 };
-        DiffPair_float_0 _S267 = NoiseSecantMaxForward_0(_S265, _S266);
-        DiffPair_float_0 _S268 = { 0.0f, 0.0f };
-        DiffPair_float_0 _S269 = { _S267.primal_0, _S267.differential_0 };
-        float _S270 = NoiseSecantMaxForward_0(_S268, _S269).primal_0;
-        float distanceZ_0 = _S270 * _S270;
+        float _S343 = float(dz_2) - localZ_0;
+        int _S344 = dz_2 + int(1);
+        DiffPair_float_0 _S345 = { _S343, s_diff_centerZ_0 };
+        DiffPair_float_0 _S346 = { localZ_0 - float(_S344), dpz_4.differential_0 };
+        DiffPair_float_0 _S347 = NoiseSecantMaxForward_0(_S345, _S346);
+        DiffPair_float_0 _S348 = { 0.0f, 0.0f };
+        DiffPair_float_0 _S349 = { _S347.primal_0, _S347.differential_0 };
+        float _S350 = NoiseSecantMaxForward_0(_S348, _S349).primal_0;
+        float distanceZ_0 = _S350 * _S350;
         float nearest_1;
         float s_diff_nearest_1;
         int nearestOrder_1;
@@ -1317,12 +1839,12 @@ DiffPair_float_0 s_fwd_TextureNoise_VoronoiCell_0(DiffPair_float_0 dpx_12, DiffP
             s_diff_nearest_0 = s_diff_nearest_1;
             nearestOrder_0 = nearestOrder_1;
             nearestHash_1 = nearestHash_2;
-            dz_2 = _S264;
+            dz_2 = _S344;
             continue;
         }
-        int wrappedZ_0 = TextureNoise_Wrap_0(iz_0 + dz_2, period_6);
-        uint _S271 = TextureNoise_Hash_0((uint(wrappedZ_0) * 3407524639U) ^ seed_7);
-        int _S272 = (dz_2 + int(2)) * int(25);
+        int wrappedZ_0 = TextureNoise_Wrap_0(iz_0 + dz_2, period_8);
+        uint _S351 = TextureNoise_Hash_0((uint(wrappedZ_0) * 3407524639U) ^ seed_8);
+        int _S352 = (dz_2 + int(2)) * int(25);
         float nearest_2 = nearest_0;
         float s_diff_nearest_2 = s_diff_nearest_0;
         int nearestOrder_2 = nearestOrder_0;
@@ -1337,14 +1859,14 @@ DiffPair_float_0 s_fwd_TextureNoise_VoronoiCell_0(DiffPair_float_0 dpx_12, DiffP
             {
                 break;
             }
-            float _S273 = float(dy_2) - localY_0;
-            int _S274 = dy_2 + int(1);
-            DiffPair_float_0 _S275 = { _S273, s_diff_centerY_0 };
-            DiffPair_float_0 _S276 = { localY_0 - float(_S274), dpy_6.differential_0 };
-            DiffPair_float_0 _S277 = NoiseSecantMaxForward_0(_S275, _S276);
-            DiffPair_float_0 _S278 = { _S277.primal_0, _S277.differential_0 };
-            float _S279 = NoiseSecantMaxForward_0(_S268, _S278).primal_0;
-            float distanceYZ_0 = _S279 * _S279 + distanceZ_0;
+            float _S353 = float(dy_2) - localY_0;
+            int _S354 = dy_2 + int(1);
+            DiffPair_float_0 _S355 = { _S353, s_diff_centerY_0 };
+            DiffPair_float_0 _S356 = { localY_0 - float(_S354), dpy_7.differential_0 };
+            DiffPair_float_0 _S357 = NoiseSecantMaxForward_0(_S355, _S356);
+            DiffPair_float_0 _S358 = { _S357.primal_0, _S357.differential_0 };
+            float _S359 = NoiseSecantMaxForward_0(_S348, _S358).primal_0;
+            float distanceYZ_0 = _S359 * _S359 + distanceZ_0;
             if(distanceYZ_0 > (nearest_2 + 9.99999997475242708e-07f))
             {
                 nearest_1 = nearest_2;
@@ -1355,12 +1877,12 @@ DiffPair_float_0 s_fwd_TextureNoise_VoronoiCell_0(DiffPair_float_0 dpx_12, DiffP
                 s_diff_nearest_2 = s_diff_nearest_1;
                 nearestOrder_2 = nearestOrder_1;
                 nearestHash_3 = nearestHash_2;
-                dy_2 = _S274;
+                dy_2 = _S354;
                 continue;
             }
-            int wrappedY_0 = TextureNoise_Wrap_0(iy_0 + dy_2, period_6);
-            uint _S280 = TextureNoise_Hash_0((uint(wrappedY_0) * 3625334849U) ^ _S271);
-            int _S281 = _S272 + (dy_2 + int(2)) * int(5);
+            int wrappedY_0 = TextureNoise_Wrap_0(iy_0 + dy_2, period_8);
+            uint _S360 = TextureNoise_Hash_0((uint(wrappedY_0) * 3625334849U) ^ _S351);
+            int _S361 = _S352 + (dy_2 + int(2)) * int(5);
             nearest_1 = nearest_2;
             s_diff_nearest_1 = s_diff_nearest_2;
             nearestOrder_1 = nearestOrder_2;
@@ -1375,55 +1897,55 @@ DiffPair_float_0 s_fwd_TextureNoise_VoronoiCell_0(DiffPair_float_0 dpx_12, DiffP
                 {
                     break;
                 }
-                float _S282 = float(dx_2) - localX_0;
-                int _S283 = dx_2 + int(1);
-                DiffPair_float_0 _S284 = { _S282, s_diff_centerX_0 };
-                DiffPair_float_0 _S285 = { localX_0 - float(_S283), dpx_12.differential_0 };
-                DiffPair_float_0 _S286 = NoiseSecantMaxForward_0(_S284, _S285);
-                DiffPair_float_0 _S287 = { _S286.primal_0, _S286.differential_0 };
-                float _S288 = NoiseSecantMaxForward_0(_S268, _S287).primal_0;
-                if((_S288 * _S288 + distanceYZ_0) > (nearest_1 + 9.99999997475242708e-07f))
+                float _S362 = float(dx_2) - localX_0;
+                int _S363 = dx_2 + int(1);
+                DiffPair_float_0 _S364 = { _S362, s_diff_centerX_0 };
+                DiffPair_float_0 _S365 = { localX_0 - float(_S363), dpx_12.differential_0 };
+                DiffPair_float_0 _S366 = NoiseSecantMaxForward_0(_S364, _S365);
+                DiffPair_float_0 _S367 = { _S366.primal_0, _S366.differential_0 };
+                float _S368 = NoiseSecantMaxForward_0(_S348, _S367).primal_0;
+                if((_S368 * _S368 + distanceYZ_0) > (nearest_1 + 9.99999997475242708e-07f))
                 {
-                    dx_2 = _S283;
+                    dx_2 = _S363;
                     continue;
                 }
-                int _S289 = TextureNoise_Wrap_0(ix_0 + dx_2, period_6);
-                uint h_11 = TextureNoise_Hash_0((uint(_S289) * 2376512323U) ^ _S280);
-                float a_6 = _S282 + TextureNoise_Unit_0(h_11);
-                float b_6 = _S273 + TextureNoise_Unit_0(TextureNoise_Hash_0(h_11 ^ 1757159915U));
-                float c_1 = _S263 + TextureNoise_Unit_0(TextureNoise_Hash_0(h_11 ^ 48610963U));
-                float _S290 = s_diff_centerX_0 * a_6;
-                float _S291 = s_diff_centerY_0 * b_6;
-                float _S292 = s_diff_centerZ_0 * c_1;
+                int _S369 = TextureNoise_Wrap_0(ix_0 + dx_2, period_8);
+                uint h_6 = TextureNoise_Hash_0((uint(_S369) * 2376512323U) ^ _S360);
+                float a_6 = _S362 + TextureNoise_Unit_0(h_6);
+                float b_6 = _S353 + TextureNoise_Unit_0(TextureNoise_Hash_0(h_6 ^ 1757159915U));
+                float c_1 = _S343 + TextureNoise_Unit_0(TextureNoise_Hash_0(h_6 ^ 48610963U));
+                float _S370 = s_diff_centerX_0 * a_6;
+                float _S371 = s_diff_centerY_0 * b_6;
+                float _S372 = s_diff_centerZ_0 * c_1;
                 float d_0 = a_6 * a_6 + b_6 * b_6 + c_1 * c_1;
-                float s_diff_d_0 = _S290 + _S290 + (_S291 + _S291) + (_S292 + _S292);
-                int order_0 = _S281 + dx_2 + int(2);
-                bool _S293;
+                float s_diff_d_0 = _S370 + _S370 + (_S371 + _S371) + (_S372 + _S372);
+                int order_0 = _S361 + dx_2 + int(2);
+                bool _S373;
                 if(d_0 < nearest_1)
                 {
-                    _S293 = true;
+                    _S373 = true;
                 }
                 else
                 {
                     if(d_0 == nearest_1)
                     {
-                        _S293 = order_0 < nearestOrder_1;
+                        _S373 = order_0 < nearestOrder_1;
                     }
                     else
                     {
-                        _S293 = false;
+                        _S373 = false;
                     }
                 }
                 float nearest_3;
                 float s_diff_nearest_3;
                 int nearestOrder_3;
                 uint nearestHash_4;
-                if(_S293)
+                if(_S373)
                 {
                     nearest_3 = d_0;
                     s_diff_nearest_3 = s_diff_d_0;
                     nearestOrder_3 = order_0;
-                    nearestHash_4 = h_11;
+                    nearestHash_4 = h_6;
                 }
                 else
                 {
@@ -1436,13 +1958,13 @@ DiffPair_float_0 s_fwd_TextureNoise_VoronoiCell_0(DiffPair_float_0 dpx_12, DiffP
                 s_diff_nearest_1 = s_diff_nearest_3;
                 nearestOrder_1 = nearestOrder_3;
                 nearestHash_2 = nearestHash_4;
-                dx_2 = _S283;
+                dx_2 = _S363;
             }
             nearest_2 = nearest_1;
             s_diff_nearest_2 = s_diff_nearest_1;
             nearestOrder_2 = nearestOrder_1;
             nearestHash_3 = nearestHash_2;
-            dy_2 = _S274;
+            dy_2 = _S354;
         }
         nearest_1 = nearest_2;
         s_diff_nearest_1 = s_diff_nearest_2;
@@ -1452,49 +1974,49 @@ DiffPair_float_0 s_fwd_TextureNoise_VoronoiCell_0(DiffPair_float_0 dpx_12, DiffP
         s_diff_nearest_0 = s_diff_nearest_1;
         nearestOrder_0 = nearestOrder_1;
         nearestHash_1 = nearestHash_2;
-        dz_2 = _S264;
+        dz_2 = _S344;
     }
-    DiffPair_float_0 _S294 = { TextureNoise_Unit_0(TextureNoise_Hash_0(nearestHash_1 ^ 3039394381U)) * 2.0f - 1.0f, 0.0f };
-    return _S294;
+    DiffPair_float_0 _S374 = { TextureNoise_Unit_0(TextureNoise_Hash_0(nearestHash_1 ^ 3039394381U)) * 2.0f - 1.0f, 0.0f };
+    return _S374;
 }
 
 DiffPair_float_0 s_fwd_TextureNoise_CompactWavelet_0(DiffPair_float_0 dpr2_0)
 {
-    DiffPair_float_0 _S295 = { 0.0f, 0.0f };
-    DiffPair_float_0 _S296 = { 1.0f - dpr2_0.primal_0, 0.0f - dpr2_0.differential_0 };
-    DiffPair_float_0 _S297 = NoiseSecantMaxForward_0(_S295, _S296);
-    float _S298 = _S297.primal_0;
-    float _S299 = _S298 * _S298;
-    float _S300 = _S297.differential_0 * _S297.primal_0;
-    float _S301 = _S299 * _S297.primal_0;
-    float _S302 = 1.0f - 3.66666674613952637f * dpr2_0.primal_0;
-    DiffPair_float_0 _S303 = { _S301 * _S302, ((_S300 + _S300) * _S297.primal_0 + _S297.differential_0 * _S299) * _S302 + (0.0f - dpr2_0.differential_0 * 3.66666674613952637f) * _S301 };
-    return _S303;
+    DiffPair_float_0 _S375 = { 0.0f, 0.0f };
+    DiffPair_float_0 _S376 = { 1.0f - dpr2_0.primal_0, 0.0f - dpr2_0.differential_0 };
+    DiffPair_float_0 _S377 = NoiseSecantMaxForward_0(_S375, _S376);
+    float _S378 = _S377.primal_0;
+    float _S379 = _S378 * _S378;
+    float _S380 = _S377.differential_0 * _S377.primal_0;
+    float _S381 = _S379 * _S377.primal_0;
+    float _S382 = 1.0f - 3.66666674613952637f * dpr2_0.primal_0;
+    DiffPair_float_0 _S383 = { _S381 * _S382, ((_S380 + _S380) * _S377.primal_0 + _S377.differential_0 * _S379) * _S382 + (0.0f - dpr2_0.differential_0 * 3.66666674613952637f) * _S381 };
+    return _S383;
 }
 
-DiffPair_float_0 s_fwd_TextureNoise_KernelNoise_0(uint basis_1, DiffPair_float_0 dpx_13, DiffPair_float_0 dpy_7, DiffPair_float_0 dpz_5, uint seed_8, int period_7, DiffPair_float_0 dpdirection_0, DiffPair_float_0 dpanisotropy_0, DiffPair_float_0 dpkernelFrequency_0, DiffPair_float_0 dpphase_0)
+DiffPair_float_0 s_fwd_TextureNoise_KernelNoise_0(uint basis_8, DiffPair_float_0 dpx_13, DiffPair_float_0 dpy_8, DiffPair_float_0 dpz_5, uint seed_9, int period_9, DiffPair_float_0 dpdirection_0, DiffPair_float_0 dpanisotropy_0, DiffPair_float_0 dpkernelFrequency_0, DiffPair_float_0 dpphase_0)
 {
     int ix_1 = int(floor(dpx_13.primal_0));
-    int iy_1 = int(floor(dpy_7.primal_0));
+    int iy_1 = int(floor(dpy_8.primal_0));
     int iz_1 = int(floor(dpz_5.primal_0));
-    float _S304 = dpx_13.primal_0 - float(ix_1);
-    float _S305 = dpy_7.primal_0 - float(iy_1);
-    float _S306 = dpz_5.primal_0 - float(iz_1);
-    DiffPair_float_0 _S307 = { dpanisotropy_0.primal_0, dpanisotropy_0.differential_0 };
-    DiffPair_float_0 _S308 = { 1.0f, 0.0f };
-    DiffPair_float_0 _S309 = { 8.0f, 0.0f };
-    DiffPair_float_0 _S310 = NoiseSecantClampForward_0(_S307, _S308, _S309);
-    DiffPair_float_0 _S311 = { dpkernelFrequency_0.primal_0, dpkernelFrequency_0.differential_0 };
-    DiffPair_float_0 _S312 = { 0.25f, 0.0f };
-    DiffPair_float_0 _S313 = NoiseSecantClampForward_0(_S311, _S312, _S309);
-    bool _S314 = basis_1 == 13U;
-    bool _S315 = basis_1 == 9U;
-    bool _S316 = basis_1 == 12U;
-    bool _S317 = basis_1 == 18U;
-    bool _S318 = basis_1 == 17U;
-    float _S319 = 6.28318548202514648f * _S313.primal_0;
-    float _S320 = _S313.differential_0 * 6.28318548202514648f;
-    bool _S321 = basis_1 == 14U;
+    float _S384 = dpx_13.primal_0 - float(ix_1);
+    float _S385 = dpy_8.primal_0 - float(iy_1);
+    float _S386 = dpz_5.primal_0 - float(iz_1);
+    DiffPair_float_0 _S387 = { dpanisotropy_0.primal_0, dpanisotropy_0.differential_0 };
+    DiffPair_float_0 _S388 = { 1.0f, 0.0f };
+    DiffPair_float_0 _S389 = { 8.0f, 0.0f };
+    DiffPair_float_0 _S390 = NoiseSecantClampForward_0(_S387, _S388, _S389);
+    DiffPair_float_0 _S391 = { dpkernelFrequency_0.primal_0, dpkernelFrequency_0.differential_0 };
+    DiffPair_float_0 _S392 = { 0.25f, 0.0f };
+    DiffPair_float_0 _S393 = NoiseSecantClampForward_0(_S391, _S392, _S389);
+    bool _S394 = basis_8 == 13U;
+    bool _S395 = basis_8 == 9U;
+    bool _S396 = basis_8 == 12U;
+    bool _S397 = basis_8 == 18U;
+    bool _S398 = basis_8 == 17U;
+    float _S399 = 6.28318548202514648f * _S393.primal_0;
+    float _S400 = _S393.differential_0 * 6.28318548202514648f;
+    bool _S401 = basis_8 == 14U;
     float spots_0 = 0.0f;
     float s_diff_spots_0 = 0.0f;
     int dz_3 = int(-1);
@@ -1511,8 +2033,8 @@ DiffPair_float_0 s_fwd_TextureNoise_KernelNoise_0(uint basis_1, DiffPair_float_0
         {
             break;
         }
-        int _S322 = iz_1 + dz_3;
-        float _S323 = _S306 - float(dz_3);
+        int _S402 = iz_1 + dz_3;
+        float _S403 = _S386 - float(dz_3);
         int dy_3 = int(-1);
         for(;;)
         {
@@ -1523,8 +2045,8 @@ DiffPair_float_0 s_fwd_TextureNoise_KernelNoise_0(uint basis_1, DiffPair_float_0
             {
                 break;
             }
-            int _S324 = iy_1 + dy_3;
-            float _S325 = _S305 - float(dy_3);
+            int _S404 = iy_1 + dy_3;
+            float _S405 = _S385 - float(dy_3);
             float spots_1 = spots_0;
             float s_diff_spots_1 = s_diff_spots_0;
             int dx_3 = int(-1);
@@ -1541,11 +2063,11 @@ DiffPair_float_0 s_fwd_TextureNoise_KernelNoise_0(uint basis_1, DiffPair_float_0
                 {
                     break;
                 }
-                int _S326 = TextureNoise_Wrap_0(ix_1 + dx_3, period_7);
-                int _S327 = TextureNoise_Wrap_0(_S324, period_7);
-                int _S328 = TextureNoise_Wrap_0(_S322, period_7);
-                uint _S329 = TextureNoise_HashXYZ_0(_S326, _S327, _S328, seed_8);
-                float _S330 = _S304 - float(dx_3);
+                int _S406 = TextureNoise_Wrap_0(ix_1 + dx_3, period_9);
+                int _S407 = TextureNoise_Wrap_0(_S404, period_9);
+                int _S408 = TextureNoise_Wrap_0(_S402, period_9);
+                uint _S409 = TextureNoise_HashXYZ_0(_S406, _S407, _S408, seed_9);
+                float _S410 = _S384 - float(dx_3);
                 float spots_2 = spots_1;
                 float s_diff_spots_2 = s_diff_spots_1;
                 int impulse_0 = int(0);
@@ -1562,70 +2084,70 @@ DiffPair_float_0 s_fwd_TextureNoise_KernelNoise_0(uint basis_1, DiffPair_float_0
                     {
                         break;
                     }
-                    uint h_12 = TextureNoise_Hash_0(_S329 + uint(impulse_0) * 2654435769U);
-                    float a_7 = _S330 - TextureNoise_Unit_0(h_12);
-                    float b_7 = _S325 - TextureNoise_Unit_0(TextureNoise_Hash_0(h_12 ^ 1757159915U));
-                    float c_2 = _S323 - TextureNoise_Unit_0(TextureNoise_Hash_0(h_12 ^ 48610963U));
-                    float _S331 = dpx_13.differential_0 * a_7;
-                    float _S332 = dpy_7.differential_0 * b_7;
-                    float _S333 = c_2 * c_2;
-                    float _S334 = dpz_5.differential_0 * c_2;
-                    float _S335 = _S334 + _S334;
-                    float r2_0 = a_7 * a_7 + b_7 * b_7 + _S333;
-                    float s_diff_r2_0 = _S331 + _S331 + (_S332 + _S332) + _S335;
+                    uint h_7 = TextureNoise_Hash_0(_S409 + uint(impulse_0) * 2654435769U);
+                    float a_7 = _S410 - TextureNoise_Unit_0(h_7);
+                    float b_7 = _S405 - TextureNoise_Unit_0(TextureNoise_Hash_0(h_7 ^ 1757159915U));
+                    float c_2 = _S403 - TextureNoise_Unit_0(TextureNoise_Hash_0(h_7 ^ 48610963U));
+                    float _S411 = dpx_13.differential_0 * a_7;
+                    float _S412 = dpy_8.differential_0 * b_7;
+                    float _S413 = c_2 * c_2;
+                    float _S414 = dpz_5.differential_0 * c_2;
+                    float _S415 = _S414 + _S414;
+                    float r2_0 = a_7 * a_7 + b_7 * b_7 + _S413;
+                    float s_diff_r2_0 = _S411 + _S411 + (_S412 + _S412) + _S415;
                     if(r2_0 >= 1.0f)
                     {
                         impulse_0 = impulse_0 + int(1);
                         continue;
                     }
-                    float t_2 = 1.0f - r2_0;
+                    float t_3 = 1.0f - r2_0;
                     float s_diff_t_0 = 0.0f - s_diff_r2_0;
-                    float weight_0 = TextureNoise_Unit_0(TextureNoise_Hash_0(h_12 ^ 3039394381U)) * 2.0f - 1.0f;
-                    if(_S315)
+                    float weight_0 = TextureNoise_Unit_0(TextureNoise_Hash_0(h_7 ^ 3039394381U)) * 2.0f - 1.0f;
+                    if(_S395)
                     {
-                        DiffPair_float_0 _S336 = { r2_0, s_diff_r2_0 };
-                        DiffPair_float_0 _S337 = s_fwd_TextureNoise_CompactWavelet_0(_S336);
-                        float s_diff_real_3 = s_diff_real_2 + _S337.differential_0 * weight_0;
-                        real_2 = real_2 + weight_0 * _S337.primal_0;
+                        DiffPair_float_0 _S416 = { r2_0, s_diff_r2_0 };
+                        DiffPair_float_0 _S417 = s_fwd_TextureNoise_CompactWavelet_0(_S416);
+                        float s_diff_real_3 = s_diff_real_2 + _S417.differential_0 * weight_0;
+                        real_2 = real_2 + weight_0 * _S417.primal_0;
                         s_diff_real_2 = s_diff_real_3;
                         impulse_0 = impulse_0 + int(1);
                         continue;
                     }
-                    if(_S316)
+                    if(_S396)
                     {
-                        float _S338 = weight_0 * t_2;
-                        float _S339 = _S338 * t_2;
-                        float s_diff_real_4 = s_diff_real_2 + ((s_diff_t_0 * weight_0 * t_2 + s_diff_t_0 * _S338) * t_2 + s_diff_t_0 * _S339);
-                        real_2 = real_2 + _S339 * t_2;
+                        float _S418 = weight_0 * t_3;
+                        float _S419 = _S418 * t_3;
+                        float s_diff_real_4 = s_diff_real_2 + ((s_diff_t_0 * weight_0 * t_3 + s_diff_t_0 * _S418) * t_3 + s_diff_t_0 * _S419);
+                        real_2 = real_2 + _S419 * t_3;
                         s_diff_real_2 = s_diff_real_4;
                         impulse_0 = impulse_0 + int(1);
                         continue;
                     }
-                    if(_S314)
+                    if(_S394)
                     {
-                        float radius_0 = 0.20000000298023224f + 0.34999999403953552f * TextureNoise_Unit_0(TextureNoise_Hash_0(h_12 ^ 458671337U));
-                        DiffPair_float_0 _S340 = { r2_0, s_diff_r2_0 };
-                        DiffPair_float_0 _S341 = NoiseSecantSqrtForward_0(_S340);
-                        DiffPair_float_0 _S342 = { radius_0 * 0.60000002384185791f, 0.0f };
-                        DiffPair_float_0 _S343 = { radius_0, 0.0f };
-                        DiffPair_float_0 _S344 = { _S341.primal_0, _S341.differential_0 };
-                        DiffPair_float_0 _S345 = NoiseSecantSmoothForward_0(_S342, _S343, _S344);
-                        DiffPair_float_0 _S346 = { spots_2, s_diff_spots_2 };
-                        DiffPair_float_0 _S347 = { 1.0f - _S345.primal_0, 0.0f - _S345.differential_0 };
-                        DiffPair_float_0 _S348 = NoiseSecantMaxForward_0(_S346, _S347);
-                        spots_2 = _S348.primal_0;
-                        s_diff_spots_2 = _S348.differential_0;
+                        float radius_0 = 0.20000000298023224f + 0.34999999403953552f * TextureNoise_Unit_0(TextureNoise_Hash_0(h_7 ^ 458671337U));
+                        DiffPair_float_0 _S420 = { r2_0, s_diff_r2_0 };
+                        DiffPair_float_0 _S421 = NoiseSecantSqrtForward_0(_S420);
+                        DiffPair_float_0 _S422 = { radius_0 * 0.60000002384185791f, 0.0f };
+                        DiffPair_float_0 _S423 = { radius_0, 0.0f };
+                        DiffPair_float_0 _S424 = { _S421.primal_0, _S421.differential_0 };
+                        DiffPair_float_0 _S425 = NoiseSecantSmoothForward_0(_S422, _S423, _S424);
+                        DiffPair_float_0 _S426 = { spots_2, s_diff_spots_2 };
+                        DiffPair_float_0 _S427 = { 1.0f - _S425.primal_0, 0.0f - _S425.differential_0 };
+                        DiffPair_float_0 _S428 = NoiseSecantMaxForward_0(_S426, _S427);
+                        spots_2 = _S428.primal_0;
+                        s_diff_spots_2 = _S428.differential_0;
                         impulse_0 = impulse_0 + int(1);
                         continue;
                     }
                     bool directed_0;
-                    if(_S317)
+                    if(_S397)
                     {
                         directed_0 = true;
                     }
                     else
                     {
-                        directed_0 = _S318;
+                        directed_0 = _S398;
                     }
                     float angle_0;
                     float s_diff_angle_0;
@@ -1636,67 +2158,67 @@ DiffPair_float_0 s_fwd_TextureNoise_KernelNoise_0(uint basis_1, DiffPair_float_0
                     }
                     else
                     {
-                        angle_0 = 6.28318548202514648f * TextureNoise_Unit_0(TextureNoise_Hash_0(h_12 ^ 458671337U));
+                        angle_0 = 6.28318548202514648f * TextureNoise_Unit_0(TextureNoise_Hash_0(h_7 ^ 458671337U));
                         s_diff_angle_0 = 0.0f;
                     }
-                    DiffPair_float_0 _S349 = { angle_0, s_diff_angle_0 };
-                    DiffPair_float_0 _S350 = NoiseSecantCosForward_0(_S349);
-                    DiffPair_float_0 _S351 = NoiseSecantSinForward_0(_S349);
-                    float along_0 = a_7 * _S350.primal_0 + b_7 * _S351.primal_0;
-                    float s_diff_along_0 = dpx_13.differential_0 * _S350.primal_0 + _S350.differential_0 * a_7 + (dpy_7.differential_0 * _S351.primal_0 + _S351.differential_0 * b_7);
-                    float _S352 = - a_7;
-                    float across_0 = _S352 * _S351.primal_0 + b_7 * _S350.primal_0;
-                    float _S353 = along_0 * along_0;
-                    float _S354 = s_diff_along_0 * along_0;
-                    float _S355 = _S354 + _S354;
-                    float _S356 = across_0 * across_0;
-                    float _S357 = (- dpx_13.differential_0 * _S351.primal_0 + _S351.differential_0 * _S352 + (dpy_7.differential_0 * _S350.primal_0 + _S350.differential_0 * b_7)) * across_0;
-                    float _S358 = _S357 + _S357;
-                    float _S359;
-                    float _S360;
+                    DiffPair_float_0 _S429 = { angle_0, s_diff_angle_0 };
+                    DiffPair_float_0 _S430 = NoiseSecantCosForward_0(_S429);
+                    DiffPair_float_0 _S431 = NoiseSecantSinForward_0(_S429);
+                    float along_0 = a_7 * _S430.primal_0 + b_7 * _S431.primal_0;
+                    float s_diff_along_0 = dpx_13.differential_0 * _S430.primal_0 + _S430.differential_0 * a_7 + (dpy_8.differential_0 * _S431.primal_0 + _S431.differential_0 * b_7);
+                    float _S432 = - a_7;
+                    float across_0 = _S432 * _S431.primal_0 + b_7 * _S430.primal_0;
+                    float _S433 = along_0 * along_0;
+                    float _S434 = s_diff_along_0 * along_0;
+                    float _S435 = _S434 + _S434;
+                    float _S436 = across_0 * across_0;
+                    float _S437 = (- dpx_13.differential_0 * _S431.primal_0 + _S431.differential_0 * _S432 + (dpy_8.differential_0 * _S430.primal_0 + _S430.differential_0 * b_7)) * across_0;
+                    float _S438 = _S437 + _S437;
+                    float _S439;
+                    float _S440;
                     if(directed_0)
                     {
-                        _S359 = _S310.primal_0;
-                        _S360 = _S310.differential_0;
+                        _S439 = _S390.primal_0;
+                        _S440 = _S390.differential_0;
                     }
                     else
                     {
-                        _S359 = 1.0f;
-                        _S360 = 0.0f;
+                        _S439 = 1.0f;
+                        _S440 = 0.0f;
                     }
-                    DiffPair_float_0 _S361 = { -4.0f * (_S353 + _S356 * _S359 + _S333), (_S355 + (_S358 * _S359 + _S360 * _S356) + _S335) * -4.0f };
-                    DiffPair_float_0 _S362 = _d_exp_0(_S361);
-                    float _S363 = _S362.primal_0 * t_2;
-                    float envelope_0 = _S363 * t_2;
-                    float s_diff_envelope_0 = (_S362.differential_0 * t_2 + s_diff_t_0 * _S362.primal_0) * t_2 + s_diff_t_0 * _S363;
-                    float _S364 = _S320 * along_0 + s_diff_along_0 * _S319 + dpphase_0.differential_0;
-                    float theta_0 = _S319 * along_0 + dpphase_0.primal_0 + 6.28318548202514648f * TextureNoise_Unit_0(TextureNoise_Hash_0(h_12 ^ 2524612763U));
+                    DiffPair_float_0 _S441 = { -4.0f * (_S433 + _S436 * _S439 + _S413), (_S435 + (_S438 * _S439 + _S440 * _S436) + _S415) * -4.0f };
+                    DiffPair_float_0 _S442 = _d_exp_0(_S441);
+                    float _S443 = _S442.primal_0 * t_3;
+                    float envelope_0 = _S443 * t_3;
+                    float s_diff_envelope_0 = (_S442.differential_0 * t_3 + s_diff_t_0 * _S442.primal_0) * t_3 + s_diff_t_0 * _S443;
+                    float _S444 = _S400 * along_0 + s_diff_along_0 * _S399 + dpphase_0.differential_0;
+                    float theta_0 = _S399 * along_0 + dpphase_0.primal_0 + 6.28318548202514648f * TextureNoise_Unit_0(TextureNoise_Hash_0(h_7 ^ 2524612763U));
                     float real_3;
                     float s_diff_real_5;
                     float imaginary_3;
                     float s_diff_imaginary_3;
-                    if(_S321)
+                    if(_S401)
                     {
-                        DiffPair_float_0 _S365 = { theta_0, _S364 };
-                        DiffPair_float_0 _S366 = NoiseSecantCosForward_0(_S365);
-                        DiffPair_float_0 _S367 = { theta_0 * 1.9299999475479126f + float(h_12 % 17U), _S364 * 1.9299999475479126f };
-                        DiffPair_float_0 _S368 = NoiseSecantCosForward_0(_S367);
-                        float _S369 = _S366.primal_0 + 0.5f * _S368.primal_0;
-                        float s_diff_real_6 = s_diff_real_2 + (s_diff_envelope_0 * _S369 + (_S366.differential_0 + _S368.differential_0 * 0.5f) * envelope_0);
-                        real_3 = real_2 + envelope_0 * _S369;
+                        DiffPair_float_0 _S445 = { theta_0, _S444 };
+                        DiffPair_float_0 _S446 = NoiseSecantCosForward_0(_S445);
+                        DiffPair_float_0 _S447 = { theta_0 * 1.9299999475479126f + float(h_7 % 17U), _S444 * 1.9299999475479126f };
+                        DiffPair_float_0 _S448 = NoiseSecantCosForward_0(_S447);
+                        float _S449 = _S446.primal_0 + 0.5f * _S448.primal_0;
+                        float s_diff_real_6 = s_diff_real_2 + (s_diff_envelope_0 * _S449 + (_S446.differential_0 + _S448.differential_0 * 0.5f) * envelope_0);
+                        real_3 = real_2 + envelope_0 * _S449;
                         s_diff_real_5 = s_diff_real_6;
                         imaginary_3 = imaginary_2;
                         s_diff_imaginary_3 = s_diff_imaginary_2;
                     }
                     else
                     {
-                        DiffPair_float_0 _S370 = { theta_0, _S364 };
-                        DiffPair_float_0 _S371 = NoiseSecantCosForward_0(_S370);
-                        float s_diff_real_7 = s_diff_real_2 + (s_diff_envelope_0 * _S371.primal_0 + _S371.differential_0 * envelope_0);
-                        DiffPair_float_0 _S372 = NoiseSecantSinForward_0(_S370);
-                        float imaginary_4 = imaginary_2 + envelope_0 * _S372.primal_0;
-                        float s_diff_imaginary_4 = s_diff_imaginary_2 + (s_diff_envelope_0 * _S372.primal_0 + _S372.differential_0 * envelope_0);
-                        real_3 = real_2 + envelope_0 * _S371.primal_0;
+                        DiffPair_float_0 _S450 = { theta_0, _S444 };
+                        DiffPair_float_0 _S451 = NoiseSecantCosForward_0(_S450);
+                        float s_diff_real_7 = s_diff_real_2 + (s_diff_envelope_0 * _S451.primal_0 + _S451.differential_0 * envelope_0);
+                        DiffPair_float_0 _S452 = NoiseSecantSinForward_0(_S450);
+                        float imaginary_4 = imaginary_2 + envelope_0 * _S452.primal_0;
+                        float s_diff_imaginary_4 = s_diff_imaginary_2 + (s_diff_envelope_0 * _S452.primal_0 + _S452.differential_0 * envelope_0);
+                        real_3 = real_2 + envelope_0 * _S451.primal_0;
                         s_diff_real_5 = s_diff_real_7;
                         imaginary_3 = imaginary_4;
                         s_diff_imaginary_3 = s_diff_imaginary_4;
@@ -1727,61 +2249,61 @@ DiffPair_float_0 s_fwd_TextureNoise_KernelNoise_0(uint basis_1, DiffPair_float_0
         }
         dz_3 = dz_3 + int(1);
     }
-    if(_S314)
+    if(_S394)
     {
-        DiffPair_float_0 _S373 = { spots_0 * 2.0f - 1.0f, s_diff_spots_0 * 2.0f };
-        return _S373;
+        DiffPair_float_0 _S453 = { spots_0 * 2.0f - 1.0f, s_diff_spots_0 * 2.0f };
+        return _S453;
     }
-    if(_S318)
+    if(_S398)
     {
-        float _S374 = s_diff_real_0 * real_0;
-        float _S375 = s_diff_imaginary_0 * imaginary_0;
-        DiffPair_float_0 _S376 = { real_0 * real_0 + imaginary_0 * imaginary_0, _S374 + _S374 + (_S375 + _S375) };
-        DiffPair_float_0 _S377 = { 9.999999960041972e-13f, 0.0f };
-        DiffPair_float_0 _S378 = NoiseSecantMaxForward_0(_S376, _S377);
-        DiffPair_float_0 _S379 = { _S378.primal_0, _S378.differential_0 };
-        DiffPair_float_0 _S380 = NoiseSecantSqrtForward_0(_S379);
-        DiffPair_float_0 _S381 = { real_0 / _S380.primal_0, (s_diff_real_0 * _S380.primal_0 - real_0 * _S380.differential_0) / (_S380.primal_0 * _S380.primal_0) };
-        return _S381;
+        float _S454 = s_diff_real_0 * real_0;
+        float _S455 = s_diff_imaginary_0 * imaginary_0;
+        DiffPair_float_0 _S456 = { real_0 * real_0 + imaginary_0 * imaginary_0, _S454 + _S454 + (_S455 + _S455) };
+        DiffPair_float_0 _S457 = { 9.999999960041972e-13f, 0.0f };
+        DiffPair_float_0 _S458 = NoiseSecantMaxForward_0(_S456, _S457);
+        DiffPair_float_0 _S459 = { _S458.primal_0, _S458.differential_0 };
+        DiffPair_float_0 _S460 = NoiseSecantSqrtForward_0(_S459);
+        DiffPair_float_0 _S461 = { real_0 / _S460.primal_0, (s_diff_real_0 * _S460.primal_0 - real_0 * _S460.differential_0) / (_S460.primal_0 * _S460.primal_0) };
+        return _S461;
     }
-    DiffPair_float_0 _S382 = { real_0, s_diff_real_0 };
-    DiffPair_float_0 _S383 = NoiseSecantAbsForward_0(_S382);
-    float _S384 = 1.0f + _S383.primal_0;
-    DiffPair_float_0 _S385 = { real_0 / _S384, (s_diff_real_0 * _S384 - real_0 * _S383.differential_0) / (_S384 * _S384) };
-    return _S385;
+    DiffPair_float_0 _S462 = { real_0, s_diff_real_0 };
+    DiffPair_float_0 _S463 = NoiseSecantAbsForward_0(_S462);
+    float _S464 = 1.0f + _S463.primal_0;
+    DiffPair_float_0 _S465 = { real_0 / _S464, (s_diff_real_0 * _S464 - real_0 * _S463.differential_0) / (_S464 * _S464) };
+    return _S465;
 }
 
-DiffPair_vectorx3Cfloatx2C3x3E_0 s_fwd_TextureNoise_PerlinDerivative_0(DiffPair_vectorx3Cfloatx2C3x3E_0 dpp_3, uint seed_9, int period_8)
+DiffPair_vectorx3Cfloatx2C3x3E_0 s_fwd_TextureNoise_PerlinDerivative_0(DiffPair_vectorx3Cfloatx2C3x3E_0 dpp_6, uint seed_10, int period_10)
 {
-    int3 _S386 = int3(floor(dpp_3.primal_0));
-    float3 local_1 = dpp_3.primal_0 - float3(_S386);
-    DiffPair_float_0 _S387 = { local_1.x, dpp_3.differential_0.x };
-    DiffPair_float_0 _S388 = s_fwd_TextureNoise_Fade_0(_S387);
-    DiffPair_float_0 _S389 = { local_1.y, dpp_3.differential_0.y };
-    DiffPair_float_0 _S390 = s_fwd_TextureNoise_Fade_0(_S389);
-    DiffPair_float_0 _S391 = { local_1.z, dpp_3.differential_0.z };
-    DiffPair_float_0 _S392 = s_fwd_TextureNoise_Fade_0(_S391);
-    float3 _S393 = float3(_S388.primal_0, _S390.primal_0, _S392.primal_0);
-    float3 _S394 = float3(_S388.differential_0, _S390.differential_0, _S392.differential_0);
-    float3 _S395 = 1.0f - local_1;
-    float3 edge_1 = local_1 * _S395;
-    float3 s_diff_edge_0 = dpp_3.differential_0 * _S395 + (0.0f - dpp_3.differential_0) * local_1;
-    float3 _S396 = 30.0f * edge_1;
-    float3 _S397 = _S396 * edge_1;
-    float3 _S398 = s_diff_edge_0 * 30.0f * edge_1 + s_diff_edge_0 * _S396;
-    float3 _S399 = (float3)0.0f;
-    float3 _S400 = (float3)0.0f;
-    float3 _S401 = float3(1.0f, 0.0f, 0.0f);
-    float3 _S402 = float3(0.0f, 0.0f, 0.0f);
-    float3 _S403 = float3(0.0f, 1.0f, 0.0f);
-    float3 _S404 = float3(0.0f, 0.0f, 1.0f);
-    float3 _S405 = 1.0f - _S393;
-    float3 _S406 = 0.0f - _S394;
+    int3 _S466 = int3(floor(dpp_6.primal_0));
+    float3 local_2 = dpp_6.primal_0 - float3(_S466);
+    DiffPair_float_0 _S467 = { local_2.x, dpp_6.differential_0.x };
+    DiffPair_float_0 _S468 = s_fwd_TextureNoise_Fade_0(_S467);
+    DiffPair_float_0 _S469 = { local_2.y, dpp_6.differential_0.y };
+    DiffPair_float_0 _S470 = s_fwd_TextureNoise_Fade_0(_S469);
+    DiffPair_float_0 _S471 = { local_2.z, dpp_6.differential_0.z };
+    DiffPair_float_0 _S472 = s_fwd_TextureNoise_Fade_0(_S471);
+    float3 _S473 = float3(_S468.primal_0, _S470.primal_0, _S472.primal_0);
+    float3 _S474 = float3(_S468.differential_0, _S470.differential_0, _S472.differential_0);
+    float3 _S475 = 1.0f - local_2;
+    float3 edge_1 = local_2 * _S475;
+    float3 s_diff_edge_0 = dpp_6.differential_0 * _S475 + (0.0f - dpp_6.differential_0) * local_2;
+    float3 _S476 = 30.0f * edge_1;
+    float3 _S477 = _S476 * edge_1;
+    float3 _S478 = s_diff_edge_0 * 30.0f * edge_1 + s_diff_edge_0 * _S476;
+    float3 _S479 = (float3)0.0f;
+    float3 _S480 = (float3)0.0f;
+    float3 _S481 = float3(1.0f, 0.0f, 0.0f);
+    float3 _S482 = float3(0.0f, 0.0f, 0.0f);
+    float3 _S483 = float3(0.0f, 1.0f, 0.0f);
+    float3 _S484 = float3(0.0f, 0.0f, 1.0f);
+    float3 _S485 = 1.0f - _S473;
+    float3 _S486 = 0.0f - _S474;
     int index_0 = int(0);
-    float value_7 = 0.0f;
+    float value_12 = 0.0f;
     float s_diff_value_1 = 0.0f;
-    float3 derivative_4 = _S399;
-    float3 s_diff_derivative_0 = _S400;
+    float3 derivative_5 = _S479;
+    float3 s_diff_derivative_0 = _S480;
     for(;;)
     {
         if(index_0 < int(8))
@@ -1792,81 +2314,81 @@ DiffPair_vectorx3Cfloatx2C3x3E_0 s_fwd_TextureNoise_PerlinDerivative_0(DiffPair_
             break;
         }
         int3 corner_1 = int3(index_0 & int(1), (index_0 >> int(1)) & int(1), (index_0 >> int(2)) & int(1));
-        int3 _S407 = TextureNoise_WrapCell_0(_S386 + corner_1, period_8);
-        uint h_13 = TextureNoise_Hash3_0(_S407, seed_9);
-        float3 _S408 = float3(corner_1);
-        DiffPair_vectorx3Cfloatx2C3x3E_0 _S409 = { local_1 - _S408, dpp_3.differential_0 };
-        DiffPair_float_0 _S410 = s_fwd_TextureNoise_GradientDot_0(h_13, _S409);
-        DiffPair_vectorx3Cfloatx2C3x3E_0 _S411 = { _S401, _S402 };
-        DiffPair_float_0 _S412 = s_fwd_TextureNoise_GradientDot_0(h_13, _S411);
-        DiffPair_vectorx3Cfloatx2C3x3E_0 _S413 = { _S403, _S402 };
-        DiffPair_float_0 _S414 = s_fwd_TextureNoise_GradientDot_0(h_13, _S413);
-        DiffPair_vectorx3Cfloatx2C3x3E_0 _S415 = { _S404, _S402 };
-        DiffPair_float_0 _S416 = s_fwd_TextureNoise_GradientDot_0(h_13, _S415);
-        float3 gradient_0 = float3(_S412.primal_0, _S414.primal_0, _S416.primal_0);
-        DiffPair_vectorx3Cfloatx2C3x3E_0 _S417 = { _S405, _S406 };
-        DiffPair_vectorx3Cfloatx2C3x3E_0 _S418 = { _S393, _S394 };
-        DiffPair_vectorx3Cfloatx2C3x3E_0 _S419 = { _S408, _S400 };
-        DiffPair_vectorx3Cfloatx2C3x3E_0 _S420 = _d_lerp_vector_0(_S417, _S418, _S419);
-        float _S421 = _S420.primal_0.x;
-        float _S422 = _S420.primal_0.y;
-        float _S423 = _S421 * _S422;
-        float _S424 = _S420.primal_0.z;
-        float weight_1 = _S423 * _S424;
-        float s_diff_weight_0 = (_S420.differential_0.x * _S422 + _S420.differential_0.y * _S421) * _S424 + _S420.differential_0.z * _S423;
-        float value_8 = value_7 + _S410.primal_0 * weight_1;
-        float s_diff_value_2 = s_diff_value_1 + (_S410.differential_0 * weight_1 + s_diff_weight_0 * _S410.primal_0);
-        float3 _S425 = 2.0f * _S408 - 1.0f;
-        float3 _S426 = _S410.primal_0 * _S425;
-        float3 _S427 = _S426 * _S397;
-        float3 _S428 = _S420.primal_0.yzx;
-        float3 _S429 = _S427 * _S428;
-        float3 _S430 = _S420.primal_0.zxy;
-        float3 derivative_5 = derivative_4 + (gradient_0 * weight_1 + _S429 * _S430);
-        float3 s_diff_derivative_1 = s_diff_derivative_0 + (float3(_S412.differential_0, _S414.differential_0, _S416.differential_0) * weight_1 + s_diff_weight_0 * gradient_0 + (((_S410.differential_0 * _S425 * _S397 + _S398 * _S426) * _S428 + _S420.differential_0.yzx * _S427) * _S430 + _S420.differential_0.zxy * _S429));
+        int3 _S487 = TextureNoise_WrapCell_0(_S466 + corner_1, period_10);
+        uint h_8 = TextureNoise_Hash3_0(_S487, seed_10);
+        float3 _S488 = float3(corner_1);
+        DiffPair_vectorx3Cfloatx2C3x3E_0 _S489 = { local_2 - _S488, dpp_6.differential_0 };
+        DiffPair_float_0 _S490 = s_fwd_TextureNoise_GradientDot_0(h_8, _S489);
+        DiffPair_vectorx3Cfloatx2C3x3E_0 _S491 = { _S481, _S482 };
+        DiffPair_float_0 _S492 = s_fwd_TextureNoise_GradientDot_0(h_8, _S491);
+        DiffPair_vectorx3Cfloatx2C3x3E_0 _S493 = { _S483, _S482 };
+        DiffPair_float_0 _S494 = s_fwd_TextureNoise_GradientDot_0(h_8, _S493);
+        DiffPair_vectorx3Cfloatx2C3x3E_0 _S495 = { _S484, _S482 };
+        DiffPair_float_0 _S496 = s_fwd_TextureNoise_GradientDot_0(h_8, _S495);
+        float3 gradient_0 = float3(_S492.primal_0, _S494.primal_0, _S496.primal_0);
+        DiffPair_vectorx3Cfloatx2C3x3E_0 _S497 = { _S485, _S486 };
+        DiffPair_vectorx3Cfloatx2C3x3E_0 _S498 = { _S473, _S474 };
+        DiffPair_vectorx3Cfloatx2C3x3E_0 _S499 = { _S488, _S480 };
+        DiffPair_vectorx3Cfloatx2C3x3E_0 _S500 = _d_lerp_vector_0(_S497, _S498, _S499);
+        float _S501 = _S500.primal_0.x;
+        float _S502 = _S500.primal_0.y;
+        float _S503 = _S501 * _S502;
+        float _S504 = _S500.primal_0.z;
+        float weight_1 = _S503 * _S504;
+        float s_diff_weight_0 = (_S500.differential_0.x * _S502 + _S500.differential_0.y * _S501) * _S504 + _S500.differential_0.z * _S503;
+        float value_13 = value_12 + _S490.primal_0 * weight_1;
+        float s_diff_value_2 = s_diff_value_1 + (_S490.differential_0 * weight_1 + s_diff_weight_0 * _S490.primal_0);
+        float3 _S505 = 2.0f * _S488 - 1.0f;
+        float3 _S506 = _S490.primal_0 * _S505;
+        float3 _S507 = _S506 * _S477;
+        float3 _S508 = _S500.primal_0.yzx;
+        float3 _S509 = _S507 * _S508;
+        float3 _S510 = _S500.primal_0.zxy;
+        float3 derivative_6 = derivative_5 + (gradient_0 * weight_1 + _S509 * _S510);
+        float3 s_diff_derivative_1 = s_diff_derivative_0 + (float3(_S492.differential_0, _S494.differential_0, _S496.differential_0) * weight_1 + s_diff_weight_0 * gradient_0 + (((_S490.differential_0 * _S505 * _S477 + _S478 * _S506) * _S508 + _S500.differential_0.yzx * _S507) * _S510 + _S500.differential_0.zxy * _S509));
         index_0 = index_0 + int(1);
-        value_7 = value_8;
+        value_12 = value_13;
         s_diff_value_1 = s_diff_value_2;
-        derivative_4 = derivative_5;
+        derivative_5 = derivative_6;
         s_diff_derivative_0 = s_diff_derivative_1;
     }
-    DiffPair_float_0 _S431 = { value_7 * 0.94999998807907104f, s_diff_value_1 * 0.94999998807907104f };
-    if((NoiseSecantAbsForward_0(_S431).primal_0) >= 1.0f)
+    DiffPair_float_0 _S511 = { value_12 * 0.94999998807907104f, s_diff_value_1 * 0.94999998807907104f };
+    if((NoiseSecantAbsForward_0(_S511).primal_0) >= 1.0f)
     {
-        DiffPair_vectorx3Cfloatx2C3x3E_0 _S432 = { _S399, _S400 };
-        return _S432;
+        DiffPair_vectorx3Cfloatx2C3x3E_0 _S512 = { _S479, _S480 };
+        return _S512;
     }
-    DiffPair_vectorx3Cfloatx2C3x3E_0 _S433 = { derivative_4 * 0.94999998807907104f, s_diff_derivative_0 * 0.94999998807907104f };
-    return _S433;
+    DiffPair_vectorx3Cfloatx2C3x3E_0 _S513 = { derivative_5 * 0.94999998807907104f, s_diff_derivative_0 * 0.94999998807907104f };
+    return _S513;
 }
 
-DiffPair_vectorx3Cfloatx2C3x3E_0 s_fwd_TextureNoise_CurlVector_0(DiffPair_float_0 dpx_14, DiffPair_float_0 dpy_8, DiffPair_float_0 dpz_6, uint seed_10, int period_9)
+DiffPair_vectorx3Cfloatx2C3x3E_0 s_fwd_TextureNoise_CurlVector_0(DiffPair_float_0 dpx_14, DiffPair_float_0 dpy_9, DiffPair_float_0 dpz_6, uint seed_11, int period_11)
 {
-    uint sy_0 = seed_10 ^ 1757159915U;
-    uint sz_0 = seed_10 ^ 48610963U;
-    DiffPair_vectorx3Cfloatx2C3x3E_0 _S434 = { float3(dpx_14.primal_0, dpy_8.primal_0, dpz_6.primal_0), float3(dpx_14.differential_0, dpy_8.differential_0, dpz_6.differential_0) };
-    DiffPair_vectorx3Cfloatx2C3x3E_0 _S435 = s_fwd_TextureNoise_PerlinDerivative_0(_S434, seed_10, period_9);
-    DiffPair_vectorx3Cfloatx2C3x3E_0 _S436 = s_fwd_TextureNoise_PerlinDerivative_0(_S434, sy_0, period_9);
-    DiffPair_vectorx3Cfloatx2C3x3E_0 _S437 = s_fwd_TextureNoise_PerlinDerivative_0(_S434, sz_0, period_9);
-    DiffPair_vectorx3Cfloatx2C3x3E_0 _S438 = { float3(_S437.primal_0.y - _S436.primal_0.z, _S435.primal_0.z - _S437.primal_0.x, _S436.primal_0.x - _S435.primal_0.y), float3(_S437.differential_0.y - _S436.differential_0.z, _S435.differential_0.z - _S437.differential_0.x, _S436.differential_0.x - _S435.differential_0.y) };
-    return _S438;
+    uint sy_0 = seed_11 ^ 1757159915U;
+    uint sz_0 = seed_11 ^ 48610963U;
+    DiffPair_vectorx3Cfloatx2C3x3E_0 _S514 = { float3(dpx_14.primal_0, dpy_9.primal_0, dpz_6.primal_0), float3(dpx_14.differential_0, dpy_9.differential_0, dpz_6.differential_0) };
+    DiffPair_vectorx3Cfloatx2C3x3E_0 _S515 = s_fwd_TextureNoise_PerlinDerivative_0(_S514, seed_11, period_11);
+    DiffPair_vectorx3Cfloatx2C3x3E_0 _S516 = s_fwd_TextureNoise_PerlinDerivative_0(_S514, sy_0, period_11);
+    DiffPair_vectorx3Cfloatx2C3x3E_0 _S517 = s_fwd_TextureNoise_PerlinDerivative_0(_S514, sz_0, period_11);
+    DiffPair_vectorx3Cfloatx2C3x3E_0 _S518 = { float3(_S517.primal_0.y - _S516.primal_0.z, _S515.primal_0.z - _S517.primal_0.x, _S516.primal_0.x - _S515.primal_0.y), float3(_S517.differential_0.y - _S516.differential_0.z, _S515.differential_0.z - _S517.differential_0.x, _S516.differential_0.x - _S515.differential_0.y) };
+    return _S518;
 }
 
-DiffPair_float_0 s_fwd_TextureNoise_Perlin_0(DiffPair_float_0 dpx_15, DiffPair_float_0 dpy_9, DiffPair_float_0 dpz_7, uint seed_11, int period_10)
+DiffPair_float_0 s_fwd_TextureNoise_Perlin_0(DiffPair_float_0 dpx_15, DiffPair_float_0 dpy_10, DiffPair_float_0 dpz_7, uint seed_12, int period_12)
 {
-    DiffPair_vectorx3Cfloatx2C3x3E_0 _S439 = { float3(dpx_15.primal_0, dpy_9.primal_0, dpz_7.primal_0), float3(dpx_15.differential_0, dpy_9.differential_0, dpz_7.differential_0) };
-    DiffPair_float_0 _S440 = s_fwd_TextureNoise_LatticeBasisNoise_0(0U, _S439, seed_11, period_10);
-    DiffPair_float_0 _S441 = { _S440.primal_0, _S440.differential_0 };
-    return _S441;
+    DiffPair_vectorx3Cfloatx2C3x3E_0 _S519 = { float3(dpx_15.primal_0, dpy_10.primal_0, dpz_7.primal_0), float3(dpx_15.differential_0, dpy_10.differential_0, dpz_7.differential_0) };
+    DiffPair_float_0 _S520 = s_fwd_TextureNoise_LatticeBasisNoise_0(0U, _S519, seed_12, period_12);
+    DiffPair_float_0 _S521 = { _S520.primal_0, _S520.differential_0 };
+    return _S521;
 }
 
-DiffPair_float_0 s_fwd_TextureNoise_Spectral_0(DiffPair_float_0 dpx_16, DiffPair_float_0 dpy_10, DiffPair_float_0 dpz_8, uint seed_12, int period_11, bool harmonic_0)
+DiffPair_float_0 s_fwd_TextureNoise_Spectral_0(DiffPair_float_0 dpx_16, DiffPair_float_0 dpy_11, DiffPair_float_0 dpz_8, uint seed_13, int period_13, bool harmonic_0)
 {
-    uint _S442 = TextureNoise_Hash_0(seed_12);
-    bool _S443 = period_11 > int(0);
-    float _S444 = float(period_11);
+    uint _S522 = TextureNoise_Hash_0(seed_13);
+    bool _S523 = period_13 > int(0);
+    float _S524 = float(period_13);
     int wave_0 = int(0);
-    float sum_5 = 0.0f;
+    float sum_7 = 0.0f;
     float s_diff_sum_5 = 0.0f;
     float norm_0 = 0.0f;
     for(;;)
@@ -1878,47 +2400,47 @@ DiffPair_float_0 s_fwd_TextureNoise_Spectral_0(DiffPair_float_0 dpx_16, DiffPair
         {
             break;
         }
-        uint h_14;
+        uint h_9;
         if(harmonic_0)
         {
-            h_14 = _S442;
+            h_9 = _S522;
         }
         else
         {
-            h_14 = TextureNoise_Hash_0(seed_12 + uint(wave_0) * 1013U);
+            h_9 = TextureNoise_Hash_0(seed_13 + uint(wave_0) * 1013U);
         }
-        float a_8 = TextureNoise_Unit_0(h_14) * 2.0f - 1.0f;
-        float b_8 = TextureNoise_Unit_0(TextureNoise_Hash_0(h_14 ^ 1757159915U)) * 2.0f - 1.0f;
-        float c_3 = TextureNoise_Unit_0(TextureNoise_Hash_0(h_14 ^ 48610963U)) * 2.0f - 1.0f;
+        float a_8 = TextureNoise_Unit_0(h_9) * 2.0f - 1.0f;
+        float b_8 = TextureNoise_Unit_0(TextureNoise_Hash_0(h_9 ^ 1757159915U)) * 2.0f - 1.0f;
+        float c_3 = TextureNoise_Unit_0(TextureNoise_Hash_0(h_9 ^ 48610963U)) * 2.0f - 1.0f;
         float a_9;
         float b_9;
         float c_4;
-        if(_S443)
+        if(_S523)
         {
-            float a_10 = floor(a_8 * _S444 + 0.5f) / _S444;
-            float b_10 = floor(b_8 * _S444 + 0.5f) / _S444;
-            float c_5 = floor(c_3 * _S444 + 0.5f) / _S444;
-            bool _S445;
+            float a_10 = floor(a_8 * _S524 + 0.5f) / _S524;
+            float b_10 = floor(b_8 * _S524 + 0.5f) / _S524;
+            float c_5 = floor(c_3 * _S524 + 0.5f) / _S524;
+            bool _S525;
             if(a_10 == 0.0f)
             {
-                _S445 = b_10 == 0.0f;
+                _S525 = b_10 == 0.0f;
             }
             else
             {
-                _S445 = false;
+                _S525 = false;
             }
-            bool _S446;
-            if(_S445)
+            bool _S526;
+            if(_S525)
             {
-                _S446 = c_5 == 0.0f;
+                _S526 = c_5 == 0.0f;
             }
             else
             {
-                _S446 = false;
+                _S526 = false;
             }
-            if(_S446)
+            if(_S526)
             {
-                a_9 = 1.0f / _S444;
+                a_9 = 1.0f / _S524;
             }
             else
             {
@@ -1942,57 +2464,57 @@ DiffPair_float_0 s_fwd_TextureNoise_Spectral_0(DiffPair_float_0 dpx_16, DiffPair
         {
             multiple_0 = 1.0f;
         }
-        float amplitude_0;
+        float amplitude_2;
         if(harmonic_0)
         {
-            amplitude_0 = 1.0f / (multiple_0 * multiple_0);
+            amplitude_2 = 1.0f / (multiple_0 * multiple_0);
         }
         else
         {
-            amplitude_0 = 1.0f;
+            amplitude_2 = 1.0f;
         }
-        float _S447 = 6.28318548202514648f * multiple_0;
-        DiffPair_float_0 _S448 = { _S447 * (a_9 * dpx_16.primal_0 + b_9 * dpy_10.primal_0 + c_4 * dpz_8.primal_0) + 6.28318548202514648f * TextureNoise_Unit_0(TextureNoise_Hash_0(seed_12 + uint(wave_0) * 7919U)), (dpx_16.differential_0 * a_9 + dpy_10.differential_0 * b_9 + dpz_8.differential_0 * c_4) * _S447 };
-        DiffPair_float_0 _S449 = NoiseSecantSinForward_0(_S448);
-        float sum_6 = sum_5 + _S449.primal_0 * amplitude_0;
-        float s_diff_sum_6 = s_diff_sum_5 + _S449.differential_0 * amplitude_0;
-        float norm_1 = norm_0 + amplitude_0;
+        float _S527 = 6.28318548202514648f * multiple_0;
+        DiffPair_float_0 _S528 = { _S527 * (a_9 * dpx_16.primal_0 + b_9 * dpy_11.primal_0 + c_4 * dpz_8.primal_0) + 6.28318548202514648f * TextureNoise_Unit_0(TextureNoise_Hash_0(seed_13 + uint(wave_0) * 7919U)), (dpx_16.differential_0 * a_9 + dpy_11.differential_0 * b_9 + dpz_8.differential_0 * c_4) * _S527 };
+        DiffPair_float_0 _S529 = NoiseSecantSinForward_0(_S528);
+        float sum_8 = sum_7 + _S529.primal_0 * amplitude_2;
+        float s_diff_sum_6 = s_diff_sum_5 + _S529.differential_0 * amplitude_2;
+        float norm_1 = norm_0 + amplitude_2;
         wave_0 = wave_0 + int(1);
-        sum_5 = sum_6;
+        sum_7 = sum_8;
         s_diff_sum_5 = s_diff_sum_6;
         norm_0 = norm_1;
     }
-    DiffPair_float_0 _S450 = { sum_5 / norm_0, s_diff_sum_5 * norm_0 / (norm_0 * norm_0) };
-    return _S450;
+    DiffPair_float_0 _S530 = { sum_7 / norm_0, s_diff_sum_5 * norm_0 / (norm_0 * norm_0) };
+    return _S530;
 }
 
-DiffPair_float_0 s_fwd_TextureNoise_Flow_0(DiffPair_float_0 dpx_17, DiffPair_float_0 dpy_11, DiffPair_float_0 dpz_9, uint seed_13, int period_12, DiffPair_float_0 dpphase_1)
+DiffPair_float_0 s_fwd_TextureNoise_Flow_0(DiffPair_float_0 dpx_17, DiffPair_float_0 dpy_12, DiffPair_float_0 dpz_9, uint seed_14, int period_14, DiffPair_float_0 dpphase_1)
 {
     int ix_2 = int(floor(dpx_17.primal_0));
-    int iy_2 = int(floor(dpy_11.primal_0));
+    int iy_2 = int(floor(dpy_12.primal_0));
     int iz_2 = int(floor(dpz_9.primal_0));
     float a_11 = dpx_17.primal_0 - float(ix_2);
-    float b_11 = dpy_11.primal_0 - float(iy_2);
+    float b_11 = dpy_12.primal_0 - float(iy_2);
     float c_6 = dpz_9.primal_0 - float(iz_2);
-    DiffPair_float_0 _S451 = { a_11, dpx_17.differential_0 };
-    DiffPair_float_0 _S452 = s_fwd_TextureNoise_Fade_0(_S451);
-    DiffPair_float_0 _S453 = { b_11, dpy_11.differential_0 };
-    DiffPair_float_0 _S454 = s_fwd_TextureNoise_Fade_0(_S453);
-    DiffPair_float_0 _S455 = { c_6, dpz_9.differential_0 };
-    DiffPair_float_0 _S456 = s_fwd_TextureNoise_Fade_0(_S455);
-    DiffPair_float_0 _S457 = { dpphase_1.primal_0, dpphase_1.differential_0 };
-    DiffPair_float_0 _S458 = NoiseSecantCosForward_0(_S457);
-    DiffPair_float_0 _S459 = NoiseSecantSinForward_0(_S457);
-    float _S460 = - _S459.primal_0;
-    float _S461 = - _S459.differential_0;
-    float _S462 = 1.0f - _S452.primal_0;
-    float _S463 = 0.0f - _S452.differential_0;
-    float _S464 = 1.0f - _S454.primal_0;
-    float _S465 = 0.0f - _S454.differential_0;
-    float _S466 = 1.0f - _S456.primal_0;
-    float _S467 = 0.0f - _S456.differential_0;
+    DiffPair_float_0 _S531 = { a_11, dpx_17.differential_0 };
+    DiffPair_float_0 _S532 = s_fwd_TextureNoise_Fade_0(_S531);
+    DiffPair_float_0 _S533 = { b_11, dpy_12.differential_0 };
+    DiffPair_float_0 _S534 = s_fwd_TextureNoise_Fade_0(_S533);
+    DiffPair_float_0 _S535 = { c_6, dpz_9.differential_0 };
+    DiffPair_float_0 _S536 = s_fwd_TextureNoise_Fade_0(_S535);
+    DiffPair_float_0 _S537 = { dpphase_1.primal_0, dpphase_1.differential_0 };
+    DiffPair_float_0 _S538 = NoiseSecantCosForward_0(_S537);
+    DiffPair_float_0 _S539 = NoiseSecantSinForward_0(_S537);
+    float _S540 = - _S539.primal_0;
+    float _S541 = - _S539.differential_0;
+    float _S542 = 1.0f - _S532.primal_0;
+    float _S543 = 0.0f - _S532.differential_0;
+    float _S544 = 1.0f - _S534.primal_0;
+    float _S545 = 0.0f - _S534.differential_0;
+    float _S546 = 1.0f - _S536.primal_0;
+    float _S547 = 0.0f - _S536.differential_0;
     int dz_4 = int(0);
-    float sum_7 = 0.0f;
+    float sum_9 = 0.0f;
     float s_diff_sum_7 = 0.0f;
     for(;;)
     {
@@ -2003,9 +2525,9 @@ DiffPair_float_0 s_fwd_TextureNoise_Flow_0(DiffPair_float_0 dpx_17, DiffPair_flo
         {
             break;
         }
-        int _S468 = iz_2 + dz_4;
+        int _S548 = iz_2 + dz_4;
         float pz_2 = c_6 - float(dz_4);
-        bool _S469 = dz_4 == int(0);
+        bool _S549 = dz_4 == int(0);
         int dy_5 = int(0);
         for(;;)
         {
@@ -2016,15 +2538,15 @@ DiffPair_float_0 s_fwd_TextureNoise_Flow_0(DiffPair_float_0 dpx_17, DiffPair_flo
             {
                 break;
             }
-            int _S470 = iy_2 + dy_5;
+            int _S550 = iy_2 + dy_5;
             float py_2 = b_11 - float(dy_5);
-            float _S471 = _S459.primal_0 * py_2;
-            float _S472 = _S459.differential_0 * py_2 + dpy_11.differential_0 * _S459.primal_0;
-            float _S473 = _S458.primal_0 * py_2;
-            float _S474 = _S458.differential_0 * py_2 + dpy_11.differential_0 * _S458.primal_0;
-            bool _S475 = dy_5 == int(0);
+            float _S551 = _S539.primal_0 * py_2;
+            float _S552 = _S539.differential_0 * py_2 + dpy_12.differential_0 * _S539.primal_0;
+            float _S553 = _S538.primal_0 * py_2;
+            float _S554 = _S538.differential_0 * py_2 + dpy_12.differential_0 * _S538.primal_0;
+            bool _S555 = dy_5 == int(0);
             int dx_5 = int(0);
-            float sum_8 = sum_7;
+            float sum_10 = sum_9;
             float s_diff_sum_8 = s_diff_sum_7;
             for(;;)
             {
@@ -2035,129 +2557,129 @@ DiffPair_float_0 s_fwd_TextureNoise_Flow_0(DiffPair_float_0 dpx_17, DiffPair_flo
                 {
                     break;
                 }
-                int _S476 = TextureNoise_Wrap_0(ix_2 + dx_5, period_12);
-                int _S477 = TextureNoise_Wrap_0(_S470, period_12);
-                int _S478 = TextureNoise_Wrap_0(_S468, period_12);
+                int _S556 = TextureNoise_Wrap_0(ix_2 + dx_5, period_14);
+                int _S557 = TextureNoise_Wrap_0(_S550, period_14);
+                int _S558 = TextureNoise_Wrap_0(_S548, period_14);
                 float px_2 = a_11 - float(dx_5);
-                DiffPair_vectorx3Cfloatx2C3x3E_0 _S479 = { float3(_S458.primal_0 * px_2 + _S471, _S460 * px_2 + _S473, pz_2), float3(_S458.differential_0 * px_2 + dpx_17.differential_0 * _S458.primal_0 + _S472, _S461 * px_2 + dpx_17.differential_0 * _S460 + _S474, dpz_9.differential_0) };
-                DiffPair_float_0 _S480 = s_fwd_TextureNoise_GradientDot_0(TextureNoise_HashXYZ_0(_S476, _S477, _S478, seed_13), _S479);
-                float _S481;
-                float _S482;
+                DiffPair_vectorx3Cfloatx2C3x3E_0 _S559 = { float3(_S538.primal_0 * px_2 + _S551, _S540 * px_2 + _S553, pz_2), float3(_S538.differential_0 * px_2 + dpx_17.differential_0 * _S538.primal_0 + _S552, _S541 * px_2 + dpx_17.differential_0 * _S540 + _S554, dpz_9.differential_0) };
+                DiffPair_float_0 _S560 = s_fwd_TextureNoise_GradientDot_0(TextureNoise_HashXYZ_0(_S556, _S557, _S558, seed_14), _S559);
+                float _S561;
+                float _S562;
                 if(dx_5 == int(0))
                 {
-                    _S481 = _S462;
-                    _S482 = _S463;
+                    _S561 = _S542;
+                    _S562 = _S543;
                 }
                 else
                 {
-                    _S481 = _S452.primal_0;
-                    _S482 = _S452.differential_0;
+                    _S561 = _S532.primal_0;
+                    _S562 = _S532.differential_0;
                 }
-                float _S483 = _S480.primal_0 * _S481;
-                float _S484 = _S480.differential_0 * _S481 + _S482 * _S480.primal_0;
-                float _S485;
-                float _S486;
-                if(_S475)
+                float _S563 = _S560.primal_0 * _S561;
+                float _S564 = _S560.differential_0 * _S561 + _S562 * _S560.primal_0;
+                float _S565;
+                float _S566;
+                if(_S555)
                 {
-                    _S485 = _S464;
-                    _S486 = _S465;
+                    _S565 = _S544;
+                    _S566 = _S545;
                 }
                 else
                 {
-                    _S485 = _S454.primal_0;
-                    _S486 = _S454.differential_0;
+                    _S565 = _S534.primal_0;
+                    _S566 = _S534.differential_0;
                 }
-                float _S487 = _S483 * _S485;
-                float _S488 = _S484 * _S485 + _S486 * _S483;
-                float _S489;
-                float _S490;
-                if(_S469)
+                float _S567 = _S563 * _S565;
+                float _S568 = _S564 * _S565 + _S566 * _S563;
+                float _S569;
+                float _S570;
+                if(_S549)
                 {
-                    _S489 = _S466;
-                    _S490 = _S467;
+                    _S569 = _S546;
+                    _S570 = _S547;
                 }
                 else
                 {
-                    _S489 = _S456.primal_0;
-                    _S490 = _S456.differential_0;
+                    _S569 = _S536.primal_0;
+                    _S570 = _S536.differential_0;
                 }
-                float sum_9 = sum_8 + _S487 * _S489;
-                float s_diff_sum_9 = s_diff_sum_8 + (_S488 * _S489 + _S490 * _S487);
+                float sum_11 = sum_10 + _S567 * _S569;
+                float s_diff_sum_9 = s_diff_sum_8 + (_S568 * _S569 + _S570 * _S567);
                 dx_5 = dx_5 + int(1);
-                sum_8 = sum_9;
+                sum_10 = sum_11;
                 s_diff_sum_8 = s_diff_sum_9;
             }
             dy_5 = dy_5 + int(1);
-            sum_7 = sum_8;
+            sum_9 = sum_10;
             s_diff_sum_7 = s_diff_sum_8;
         }
         dz_4 = dz_4 + int(1);
     }
-    DiffPair_float_0 _S491 = { sum_7 * 0.94999998807907104f, s_diff_sum_7 * 0.94999998807907104f };
-    DiffPair_float_0 _S492 = { -1.0f, 0.0f };
-    DiffPair_float_0 _S493 = { 1.0f, 0.0f };
-    DiffPair_float_0 _S494 = NoiseSecantClampForward_0(_S491, _S492, _S493);
-    DiffPair_float_0 _S495 = { _S494.primal_0, _S494.differential_0 };
-    return _S495;
+    DiffPair_float_0 _S571 = { sum_9 * 0.94999998807907104f, s_diff_sum_7 * 0.94999998807907104f };
+    DiffPair_float_0 _S572 = { -1.0f, 0.0f };
+    DiffPair_float_0 _S573 = { 1.0f, 0.0f };
+    DiffPair_float_0 _S574 = NoiseSecantClampForward_0(_S571, _S572, _S573);
+    DiffPair_float_0 _S575 = { _S574.primal_0, _S574.differential_0 };
+    return _S575;
 }
 
-DiffPair_float_0 s_fwd_TextureNoise_BasisNoiseConfigured_0(uint basis_2, DiffPair_float_0 dpx_18, DiffPair_float_0 dpy_12, DiffPair_float_0 dpz_10, uint seed_14, int period_13, DiffPair_float_0 dpdirection_1, DiffPair_float_0 dpanisotropy_1, DiffPair_float_0 dpkernelFrequency_1, DiffPair_float_0 dpphase_2)
+DiffPair_float_0 s_fwd_TextureNoise_BasisNoiseConfigured_0(uint basis_9, DiffPair_float_0 dpx_18, DiffPair_float_0 dpy_13, DiffPair_float_0 dpz_10, uint seed_15, int period_15, DiffPair_float_0 dpdirection_1, DiffPair_float_0 dpanisotropy_1, DiffPair_float_0 dpkernelFrequency_1, DiffPair_float_0 dpphase_2)
 {
-    switch(basis_2)
+    switch(basis_9)
     {
     case 1U:
         {
-            DiffPair_float_0 _S496 = { dpx_18.primal_0, dpx_18.differential_0 };
-            DiffPair_float_0 _S497 = { dpy_12.primal_0, dpy_12.differential_0 };
-            DiffPair_float_0 _S498 = { dpz_10.primal_0, dpz_10.differential_0 };
-            DiffPair_float_0 _S499 = s_fwd_TextureNoise_ValueNoise_0(_S496, _S497, _S498, seed_14, period_13);
-            DiffPair_float_0 _S500 = { _S499.primal_0, _S499.differential_0 };
-            return _S500;
+            DiffPair_float_0 _S576 = { dpx_18.primal_0, dpx_18.differential_0 };
+            DiffPair_float_0 _S577 = { dpy_13.primal_0, dpy_13.differential_0 };
+            DiffPair_float_0 _S578 = { dpz_10.primal_0, dpz_10.differential_0 };
+            DiffPair_float_0 _S579 = s_fwd_TextureNoise_ValueNoise_0(_S576, _S577, _S578, seed_15, period_15);
+            DiffPair_float_0 _S580 = { _S579.primal_0, _S579.differential_0 };
+            return _S580;
         }
     case 2U:
     case 3U:
         {
-            DiffPair_vectorx3Cfloatx2C3x3E_0 _S501 = { float3(dpx_18.primal_0, dpy_12.primal_0, dpz_10.primal_0), float3(dpx_18.differential_0, dpy_12.differential_0, dpz_10.differential_0) };
-            DiffPair_float_0 _S502 = s_fwd_TextureNoise_LatticeBasisNoise_0(basis_2, _S501, seed_14, period_13);
-            DiffPair_float_0 _S503 = { _S502.primal_0, _S502.differential_0 };
-            return _S503;
+            DiffPair_vectorx3Cfloatx2C3x3E_0 _S581 = { float3(dpx_18.primal_0, dpy_13.primal_0, dpz_10.primal_0), float3(dpx_18.differential_0, dpy_13.differential_0, dpz_10.differential_0) };
+            DiffPair_float_0 _S582 = s_fwd_TextureNoise_LatticeBasisNoise_0(basis_9, _S581, seed_15, period_15);
+            DiffPair_float_0 _S583 = { _S582.primal_0, _S582.differential_0 };
+            return _S583;
         }
     case 4U:
         {
             int ix_3 = int(floor(dpx_18.primal_0));
-            int iy_3 = int(floor(dpy_12.primal_0));
+            int iy_3 = int(floor(dpy_13.primal_0));
             int iz_3 = int(floor(dpz_10.primal_0));
-            int _S504 = TextureNoise_Wrap_0(ix_3, period_13);
-            int _S505 = TextureNoise_Wrap_0(iy_3, period_13);
-            int _S506 = TextureNoise_Wrap_0(iz_3, period_13);
-            DiffPair_float_0 _S507 = { TextureNoise_Unit_0(TextureNoise_HashXYZ_0(int((dpx_18.primal_0 - float(ix_3)) * 256.0f), int((dpy_12.primal_0 - float(iy_3)) * 256.0f), int((dpz_10.primal_0 - float(iz_3)) * 256.0f), TextureNoise_HashXYZ_0(_S504, _S505, _S506, seed_14))) * 2.0f - 1.0f, 0.0f };
-            return _S507;
+            int _S584 = TextureNoise_Wrap_0(ix_3, period_15);
+            int _S585 = TextureNoise_Wrap_0(iy_3, period_15);
+            int _S586 = TextureNoise_Wrap_0(iz_3, period_15);
+            DiffPair_float_0 _S587 = { TextureNoise_Unit_0(TextureNoise_HashXYZ_0(int((dpx_18.primal_0 - float(ix_3)) * 256.0f), int((dpy_13.primal_0 - float(iy_3)) * 256.0f), int((dpz_10.primal_0 - float(iz_3)) * 256.0f), TextureNoise_HashXYZ_0(_S584, _S585, _S586, seed_15))) * 2.0f - 1.0f, 0.0f };
+            return _S587;
         }
     case 5U:
         {
-            DiffPair_float_0 _S508 = { dpx_18.primal_0, dpx_18.differential_0 };
-            DiffPair_float_0 _S509 = { dpy_12.primal_0, dpy_12.differential_0 };
-            DiffPair_float_0 _S510 = { dpz_10.primal_0, dpz_10.differential_0 };
-            DiffPair_float_0 _S511 = s_fwd_TextureNoise_Simplex_0(_S508, _S509, _S510, seed_14, period_13);
-            DiffPair_float_0 _S512 = { _S511.primal_0, _S511.differential_0 };
-            return _S512;
+            DiffPair_float_0 _S588 = { dpx_18.primal_0, dpx_18.differential_0 };
+            DiffPair_float_0 _S589 = { dpy_13.primal_0, dpy_13.differential_0 };
+            DiffPair_float_0 _S590 = { dpz_10.primal_0, dpz_10.differential_0 };
+            DiffPair_float_0 _S591 = s_fwd_TextureNoise_Simplex_0(_S588, _S589, _S590, seed_15, period_15);
+            DiffPair_float_0 _S592 = { _S591.primal_0, _S591.differential_0 };
+            return _S592;
         }
     case 6U:
         {
-            DiffPair_float_0 _S513 = { dpx_18.primal_0, dpx_18.differential_0 };
-            DiffPair_float_0 _S514 = { dpy_12.primal_0, dpy_12.differential_0 };
-            DiffPair_float_0 _S515 = { dpz_10.primal_0, dpz_10.differential_0 };
-            DiffPair_float_0 _S516 = s_fwd_TextureNoise_VoronoiCell_0(_S513, _S514, _S515, seed_14, period_13);
-            DiffPair_float_0 _S517 = { _S516.primal_0, _S516.differential_0 };
-            return _S517;
+            DiffPair_float_0 _S593 = { dpx_18.primal_0, dpx_18.differential_0 };
+            DiffPair_float_0 _S594 = { dpy_13.primal_0, dpy_13.differential_0 };
+            DiffPair_float_0 _S595 = { dpz_10.primal_0, dpz_10.differential_0 };
+            DiffPair_float_0 _S596 = s_fwd_TextureNoise_VoronoiCell_0(_S593, _S594, _S595, seed_15, period_15);
+            DiffPair_float_0 _S597 = { _S596.primal_0, _S596.differential_0 };
+            return _S597;
         }
     case 7U:
         {
-            int _S518 = TextureNoise_Wrap_0(int(floor(dpx_18.primal_0)), period_13);
-            int _S519 = TextureNoise_Wrap_0(int(floor(dpy_12.primal_0)), period_13);
-            int _S520 = TextureNoise_Wrap_0(int(floor(dpz_10.primal_0)), period_13);
-            DiffPair_float_0 _S521 = { TextureNoise_Unit_0(TextureNoise_HashXYZ_0(_S518, _S519, _S520, seed_14)) * 2.0f - 1.0f, 0.0f };
-            return _S521;
+            int _S598 = TextureNoise_Wrap_0(int(floor(dpx_18.primal_0)), period_15);
+            int _S599 = TextureNoise_Wrap_0(int(floor(dpy_13.primal_0)), period_15);
+            int _S600 = TextureNoise_Wrap_0(int(floor(dpz_10.primal_0)), period_15);
+            DiffPair_float_0 _S601 = { TextureNoise_Unit_0(TextureNoise_HashXYZ_0(_S598, _S599, _S600, seed_15)) * 2.0f - 1.0f, 0.0f };
+            return _S601;
         }
     case 8U:
     case 18U:
@@ -2167,496 +2689,478 @@ DiffPair_float_0 s_fwd_TextureNoise_BasisNoiseConfigured_0(uint basis_2, DiffPai
     case 14U:
     case 17U:
         {
-            DiffPair_float_0 _S522 = { dpx_18.primal_0, dpx_18.differential_0 };
-            DiffPair_float_0 _S523 = { dpy_12.primal_0, dpy_12.differential_0 };
-            DiffPair_float_0 _S524 = { dpz_10.primal_0, dpz_10.differential_0 };
-            DiffPair_float_0 _S525 = { dpdirection_1.primal_0, dpdirection_1.differential_0 };
-            DiffPair_float_0 _S526 = { dpanisotropy_1.primal_0, dpanisotropy_1.differential_0 };
-            DiffPair_float_0 _S527 = { dpkernelFrequency_1.primal_0, dpkernelFrequency_1.differential_0 };
-            DiffPair_float_0 _S528 = { dpphase_2.primal_0, dpphase_2.differential_0 };
-            DiffPair_float_0 _S529 = s_fwd_TextureNoise_KernelNoise_0(basis_2, _S522, _S523, _S524, seed_14, period_13, _S525, _S526, _S527, _S528);
-            DiffPair_float_0 _S530 = { _S529.primal_0, _S529.differential_0 };
-            return _S530;
+            DiffPair_float_0 _S602 = { dpx_18.primal_0, dpx_18.differential_0 };
+            DiffPair_float_0 _S603 = { dpy_13.primal_0, dpy_13.differential_0 };
+            DiffPair_float_0 _S604 = { dpz_10.primal_0, dpz_10.differential_0 };
+            DiffPair_float_0 _S605 = { dpdirection_1.primal_0, dpdirection_1.differential_0 };
+            DiffPair_float_0 _S606 = { dpanisotropy_1.primal_0, dpanisotropy_1.differential_0 };
+            DiffPair_float_0 _S607 = { dpkernelFrequency_1.primal_0, dpkernelFrequency_1.differential_0 };
+            DiffPair_float_0 _S608 = { dpphase_2.primal_0, dpphase_2.differential_0 };
+            DiffPair_float_0 _S609 = s_fwd_TextureNoise_KernelNoise_0(basis_9, _S602, _S603, _S604, seed_15, period_15, _S605, _S606, _S607, _S608);
+            DiffPair_float_0 _S610 = { _S609.primal_0, _S609.differential_0 };
+            return _S610;
         }
     case 10U:
         {
-            DiffPair_float_0 _S531 = { dpx_18.primal_0, dpx_18.differential_0 };
-            DiffPair_float_0 _S532 = { dpy_12.primal_0, dpy_12.differential_0 };
-            DiffPair_float_0 _S533 = { dpz_10.primal_0, dpz_10.differential_0 };
-            DiffPair_vectorx3Cfloatx2C3x3E_0 _S534 = s_fwd_TextureNoise_CurlVector_0(_S531, _S532, _S533, seed_14, period_13);
-            DiffPair_float_0 _S535 = { _S534.primal_0[int(2)], _S534.differential_0[int(2)] };
-            DiffPair_float_0 _S536 = NoiseSecantAbsForward_0(_S535);
-            float _S537 = 1.0f + _S536.primal_0;
-            DiffPair_float_0 _S538 = { _S534.primal_0[int(2)] / _S537, (_S534.differential_0[int(2)] * _S537 - _S534.primal_0[int(2)] * _S536.differential_0) / (_S537 * _S537) };
-            return _S538;
+            DiffPair_float_0 _S611 = { dpx_18.primal_0, dpx_18.differential_0 };
+            DiffPair_float_0 _S612 = { dpy_13.primal_0, dpy_13.differential_0 };
+            DiffPair_float_0 _S613 = { dpz_10.primal_0, dpz_10.differential_0 };
+            DiffPair_vectorx3Cfloatx2C3x3E_0 _S614 = s_fwd_TextureNoise_CurlVector_0(_S611, _S612, _S613, seed_15, period_15);
+            DiffPair_float_0 _S615 = { _S614.primal_0[int(2)], _S614.differential_0[int(2)] };
+            DiffPair_float_0 _S616 = NoiseSecantAbsForward_0(_S615);
+            float _S617 = 1.0f + _S616.primal_0;
+            DiffPair_float_0 _S618 = { _S614.primal_0[int(2)] / _S617, (_S614.differential_0[int(2)] * _S617 - _S614.primal_0[int(2)] * _S616.differential_0) / (_S617 * _S617) };
+            return _S618;
         }
     case 11U:
         {
-            DiffPair_float_0 _S539 = { dpx_18.primal_0, dpx_18.differential_0 };
-            DiffPair_float_0 _S540 = { dpy_12.primal_0, dpy_12.differential_0 };
-            DiffPair_float_0 _S541 = { dpz_10.primal_0, dpz_10.differential_0 };
-            DiffPair_float_0 _S542 = s_fwd_TextureNoise_ValueNoise_0(_S539, _S540, _S541, seed_14, period_13);
-            DiffPair_float_0 _S543 = s_fwd_TextureNoise_Perlin_0(_S539, _S540, _S541, seed_14, period_13);
-            DiffPair_float_0 _S544 = { 0.5f * (_S542.primal_0 + _S543.primal_0), (_S542.differential_0 + _S543.differential_0) * 0.5f };
-            return _S544;
+            DiffPair_float_0 _S619 = { dpx_18.primal_0, dpx_18.differential_0 };
+            DiffPair_float_0 _S620 = { dpy_13.primal_0, dpy_13.differential_0 };
+            DiffPair_float_0 _S621 = { dpz_10.primal_0, dpz_10.differential_0 };
+            DiffPair_float_0 _S622 = s_fwd_TextureNoise_ValueNoise_0(_S619, _S620, _S621, seed_15, period_15);
+            DiffPair_float_0 _S623 = s_fwd_TextureNoise_Perlin_0(_S619, _S620, _S621, seed_15, period_15);
+            DiffPair_float_0 _S624 = { 0.5f * (_S622.primal_0 + _S623.primal_0), (_S622.differential_0 + _S623.differential_0) * 0.5f };
+            return _S624;
         }
     case 15U:
         {
-            float offset_8 = TextureNoise_Unit_0(TextureNoise_Hash_0(seed_14));
-            float v_0 = dpy_12.primal_0 + offset_8;
-            DiffPair_float_0 _S545 = { (v_0 - floor(v_0)) * 2.0f - 1.0f, dpy_12.differential_0 * 2.0f };
-            DiffPair_float_0 _S546 = NoiseSecantAbsForward_0(_S545);
-            DiffPair_float_0 _S547 = { 6.28318548202514648f * (dpx_18.primal_0 + _S546.primal_0 + offset_8 + dpphase_2.primal_0 / 6.28318548202514648f), (dpx_18.differential_0 + _S546.differential_0 + dpphase_2.differential_0 * 0.15915493667125702f) * 6.28318548202514648f };
-            DiffPair_float_0 _S548 = NoiseSecantSinForward_0(_S547);
-            DiffPair_float_0 _S549 = { _S548.primal_0, _S548.differential_0 };
-            return _S549;
+            float offset_9 = TextureNoise_Unit_0(TextureNoise_Hash_0(seed_15));
+            float v_0 = dpy_13.primal_0 + offset_9;
+            DiffPair_float_0 _S625 = { (v_0 - floor(v_0)) * 2.0f - 1.0f, dpy_13.differential_0 * 2.0f };
+            DiffPair_float_0 _S626 = NoiseSecantAbsForward_0(_S625);
+            DiffPair_float_0 _S627 = { 6.28318548202514648f * (dpx_18.primal_0 + _S626.primal_0 + offset_9 + dpphase_2.primal_0 / 6.28318548202514648f), (dpx_18.differential_0 + _S626.differential_0 + dpphase_2.differential_0 * 0.15915493667125702f) * 6.28318548202514648f };
+            DiffPair_float_0 _S628 = NoiseSecantSinForward_0(_S627);
+            DiffPair_float_0 _S629 = { _S628.primal_0, _S628.differential_0 };
+            return _S629;
         }
     case 16U:
     case 19U:
         {
-            DiffPair_float_0 _S550 = { dpx_18.primal_0, dpx_18.differential_0 };
-            DiffPair_float_0 _S551 = { dpy_12.primal_0, dpy_12.differential_0 };
-            DiffPair_float_0 _S552 = { dpz_10.primal_0, dpz_10.differential_0 };
-            DiffPair_float_0 _S553 = s_fwd_TextureNoise_Spectral_0(_S550, _S551, _S552, seed_14, period_13, basis_2 == 19U);
-            DiffPair_float_0 _S554 = { _S553.primal_0, _S553.differential_0 };
-            return _S554;
+            DiffPair_float_0 _S630 = { dpx_18.primal_0, dpx_18.differential_0 };
+            DiffPair_float_0 _S631 = { dpy_13.primal_0, dpy_13.differential_0 };
+            DiffPair_float_0 _S632 = { dpz_10.primal_0, dpz_10.differential_0 };
+            DiffPair_float_0 _S633 = s_fwd_TextureNoise_Spectral_0(_S630, _S631, _S632, seed_15, period_15, basis_9 == 19U);
+            DiffPair_float_0 _S634 = { _S633.primal_0, _S633.differential_0 };
+            return _S634;
         }
     case 20U:
         {
-            DiffPair_float_0 _S555 = { dpx_18.primal_0, dpx_18.differential_0 };
-            DiffPair_float_0 _S556 = { dpy_12.primal_0, dpy_12.differential_0 };
-            DiffPair_float_0 _S557 = { dpz_10.primal_0, dpz_10.differential_0 };
-            DiffPair_float_0 _S558 = { dpphase_2.primal_0, dpphase_2.differential_0 };
-            DiffPair_float_0 _S559 = s_fwd_TextureNoise_Flow_0(_S555, _S556, _S557, seed_14, period_13, _S558);
-            DiffPair_float_0 _S560 = { _S559.primal_0, _S559.differential_0 };
-            return _S560;
+            DiffPair_float_0 _S635 = { dpx_18.primal_0, dpx_18.differential_0 };
+            DiffPair_float_0 _S636 = { dpy_13.primal_0, dpy_13.differential_0 };
+            DiffPair_float_0 _S637 = { dpz_10.primal_0, dpz_10.differential_0 };
+            DiffPair_float_0 _S638 = { dpphase_2.primal_0, dpphase_2.differential_0 };
+            DiffPair_float_0 _S639 = s_fwd_TextureNoise_Flow_0(_S635, _S636, _S637, seed_15, period_15, _S638);
+            DiffPair_float_0 _S640 = { _S639.primal_0, _S639.differential_0 };
+            return _S640;
         }
     case 21U:
         {
-            DiffPair_float_0 _S561 = { dpx_18.primal_0, dpx_18.differential_0 };
-            DiffPair_float_0 _S562 = { dpy_12.primal_0, dpy_12.differential_0 };
-            DiffPair_float_0 _S563 = { dpz_10.primal_0, dpz_10.differential_0 };
-            DiffPair_float_0 _S564 = s_fwd_TextureNoise_Perlin_0(_S561, _S562, _S563, seed_14, period_13);
-            DiffPair_float_0 _S565 = { _S564.primal_0, _S564.differential_0 };
-            DiffPair_float_0 _S566 = NoiseSecantAbsForward_0(_S565);
-            DiffPair_float_0 _S567 = { 1.0f - 2.0f * _S566.primal_0, 0.0f - _S566.differential_0 * 2.0f };
-            return _S567;
+            DiffPair_float_0 _S641 = { dpx_18.primal_0, dpx_18.differential_0 };
+            DiffPair_float_0 _S642 = { dpy_13.primal_0, dpy_13.differential_0 };
+            DiffPair_float_0 _S643 = { dpz_10.primal_0, dpz_10.differential_0 };
+            DiffPair_float_0 _S644 = s_fwd_TextureNoise_Perlin_0(_S641, _S642, _S643, seed_15, period_15);
+            DiffPair_float_0 _S645 = { _S644.primal_0, _S644.differential_0 };
+            DiffPair_float_0 _S646 = NoiseSecantAbsForward_0(_S645);
+            DiffPair_float_0 _S647 = { 1.0f - 2.0f * _S646.primal_0, 0.0f - _S646.differential_0 * 2.0f };
+            return _S647;
         }
     default:
         {
-            DiffPair_float_0 _S568 = { dpx_18.primal_0, dpx_18.differential_0 };
-            DiffPair_float_0 _S569 = { dpy_12.primal_0, dpy_12.differential_0 };
-            DiffPair_float_0 _S570 = { dpz_10.primal_0, dpz_10.differential_0 };
-            DiffPair_float_0 _S571 = s_fwd_TextureNoise_Perlin_0(_S568, _S569, _S570, seed_14, period_13);
-            DiffPair_float_0 _S572 = { _S571.primal_0, _S571.differential_0 };
-            return _S572;
+            DiffPair_float_0 _S648 = { dpx_18.primal_0, dpx_18.differential_0 };
+            DiffPair_float_0 _S649 = { dpy_13.primal_0, dpy_13.differential_0 };
+            DiffPair_float_0 _S650 = { dpz_10.primal_0, dpz_10.differential_0 };
+            DiffPair_float_0 _S651 = s_fwd_TextureNoise_Perlin_0(_S648, _S649, _S650, seed_15, period_15);
+            DiffPair_float_0 _S652 = { _S651.primal_0, _S651.differential_0 };
+            return _S652;
         }
     }
 }
 
-DiffPair_float_0 s_fwd_NoiseBandLimitDerivative_0(DiffPair_float_0 dpvalue_0, float cycles_0)
+DiffPair_float_0 s_fwd_NoiseBandLimitDerivative_0(DiffPair_float_0 dpvalue_0, float cycles_1)
 {
-    float t_3 = 4.71238899230957031f * cycles_0;
-    float attenuation_0;
-    if(t_3 < 0.00100000004749745f)
-    {
-        attenuation_0 = 1.0f;
-    }
-    else
-    {
-        if(t_3 < 3.14159274101257324f)
-        {
-            DiffPair_float_0 _S573 = { t_3, 0.0f };
-            attenuation_0 = _d_sin_0(_S573).primal_0 / t_3;
-        }
-        else
-        {
-            attenuation_0 = 0.0f;
-        }
-    }
-    DiffPair_float_0 _S574 = { dpvalue_0.primal_0, dpvalue_0.differential_0 * attenuation_0 };
-    return _S574;
+    DiffPair_float_0 _S653 = { dpvalue_0.primal_0, dpvalue_0.differential_0 * NoiseBandLimitAttenuation_0(cycles_1) };
+    return _S653;
 }
 
-DiffPair_float_0 s_fwd_TextureNoise_FractalSum_0(DiffPair_vectorx3Cfloatx2C3x3E_0 dpp_4, uint basis_3, uint fractal_0, uint seed_15, bool tileable_0, TextureNoise_NoiseSettings_0 settings_0, float footprint_0, float derivativeFootprint_0)
+DiffPair_float_0 s_fwd_TextureNoise_FractalSum_0(DiffPair_vectorx3Cfloatx2C3x3E_0 dpp_7, uint basis_10, uint fractal_0, uint seed_16, bool tileable_1, TextureNoise_NoiseSettings_0 settings_0, float footprint_2, float derivativeFootprint_0)
 {
-    DiffPair_float_0 _S575 = { settings_0.Frequency_1, 0.0f };
-    DiffPair_float_0 _S576 = { 0.00100000004749745f, 0.0f };
-    DiffPair_float_0 _S577 = NoiseSecantMaxForward_0(_S575, _S576);
-    float _S578;
-    float _S579;
-    if(tileable_0)
+    DiffPair_float_0 _S654 = { settings_0.Frequency_1, 0.0f };
+    DiffPair_float_0 _S655 = { 0.00100000004749745f, 0.0f };
+    DiffPair_float_0 _S656 = NoiseSecantMaxForward_0(_S654, _S655);
+    float _S657;
+    float _S658;
+    if(tileable_1)
     {
-        DiffPair_float_0 _S580 = { 1.0f, 0.0f };
-        DiffPair_float_0 _S581 = { floor(settings_0.Lacunarity_1 + 0.5f), 0.0f };
-        DiffPair_float_0 _S582 = NoiseSecantMaxForward_0(_S580, _S581);
-        _S578 = _S582.primal_0;
-        _S579 = _S582.differential_0;
+        DiffPair_float_0 _S659 = { 1.0f, 0.0f };
+        DiffPair_float_0 _S660 = { floor(settings_0.Lacunarity_1 + 0.5f), 0.0f };
+        DiffPair_float_0 _S661 = NoiseSecantMaxForward_0(_S659, _S660);
+        _S657 = _S661.primal_0;
+        _S658 = _S661.differential_0;
     }
     else
     {
-        _S578 = settings_0.Lacunarity_1;
-        _S579 = 0.0f;
+        _S657 = settings_0.Lacunarity_1;
+        _S658 = 0.0f;
     }
-    bool _S583 = fractal_0 == 6U;
-    int _S584;
-    if(_S583)
+    bool _S662 = fractal_0 == 6U;
+    int _S663;
+    if(_S662)
     {
-        _S584 = int(1);
+        _S663 = int(1);
     }
     else
     {
-        _S584 = NoiseSecantClamp_0(settings_0.Octaves_1, int(1), int(12));
+        _S663 = NoiseSecantClamp_0(settings_0.Octaves_1, int(1), int(12));
     }
-    bool _S585 = footprint_0 > 0.0f;
-    bool _S586 = fractal_0 == 0U;
-    float _S587 = dpp_4.primal_0.x;
-    float _S588 = dpp_4.differential_0.x;
-    float _S589 = dpp_4.primal_0.y;
-    float _S590 = dpp_4.differential_0.y;
-    float _S591 = dpp_4.primal_0.z;
-    float _S592 = dpp_4.differential_0.z;
-    float _S593 = settings_0.RidgeOffset_1 * 0.69999998807907104f;
-    int octave_0 = int(0);
-    float frequency_0 = _S577.primal_0;
-    float s_diff_frequency_0 = _S577.differential_0;
-    float amplitude_1 = 1.0f;
+    bool _S664 = footprint_2 > 0.0f;
+    bool _S665 = fractal_0 == 0U;
+    float _S666 = dpp_7.primal_0.x;
+    float _S667 = dpp_7.differential_0.x;
+    float _S668 = dpp_7.primal_0.y;
+    float _S669 = dpp_7.differential_0.y;
+    float _S670 = dpp_7.primal_0.z;
+    float _S671 = dpp_7.differential_0.z;
+    float _S672 = settings_0.RidgeOffset_1 * 0.69999998807907104f;
+    int octave_1 = int(0);
+    float frequency_2 = _S656.primal_0;
+    float s_diff_frequency_0 = _S656.differential_0;
+    float amplitude_3 = 1.0f;
     float s_diff_amplitude_0 = 0.0f;
     float norm_2 = 0.0f;
     float s_diff_norm_0 = 0.0f;
     float weight_2 = 1.0f;
     float s_diff_weight_1 = 0.0f;
-    float sum_10 = 0.0f;
+    float sum_12 = 0.0f;
     float s_diff_sum_10 = 0.0f;
     for(;;)
     {
-        if(octave_0 < _S584)
+        if(octave_1 < _S663)
         {
         }
         else
         {
             break;
         }
-        int period_14;
-        if(tileable_0)
+        int period_16;
+        if(tileable_1)
         {
-            period_14 = NoiseSecantMax_0(int(1), int(floor(frequency_0 + 0.5f)));
+            period_16 = NoiseSecantMax_0(int(1), int(floor(frequency_2 + 0.5f)));
         }
         else
         {
-            period_14 = int(0);
+            period_16 = int(0);
         }
-        float scale_0;
+        float scale_1;
         float s_diff_scale_0;
-        if(tileable_0)
+        if(tileable_1)
         {
-            scale_0 = float(period_14);
+            scale_1 = float(period_16);
             s_diff_scale_0 = 0.0f;
         }
         else
         {
-            scale_0 = frequency_0;
+            scale_1 = frequency_2;
             s_diff_scale_0 = s_diff_frequency_0;
         }
-        bool _S594;
-        if(_S585)
+        bool _S673;
+        if(_S664)
         {
-            _S594 = _S586;
+            _S673 = _S665;
         }
         else
         {
-            _S594 = false;
+            _S673 = false;
         }
         float bandFade_0;
         float s_diff_bandFade_0;
-        if(_S594)
+        if(_S673)
         {
-            DiffPair_float_0 _S595 = { 2.0f - 2.0f * scale_0 * footprint_0, 0.0f - s_diff_scale_0 * 2.0f * footprint_0 };
-            DiffPair_float_0 _S596 = NoiseSecantSaturateForward_0(_S595);
-            if((_S596.primal_0) <= 0.0f)
+            DiffPair_float_0 _S674 = { 2.0f - 2.0f * scale_1 * footprint_2, 0.0f - s_diff_scale_0 * 2.0f * footprint_2 };
+            DiffPair_float_0 _S675 = NoiseSecantSaturateForward_0(_S674);
+            if((_S675.primal_0) <= 0.0f)
             {
-                float norm_3 = norm_2 + amplitude_1;
+                float norm_3 = norm_2 + amplitude_3;
                 float s_diff_norm_1 = s_diff_norm_0 + s_diff_amplitude_0;
-                float amplitude_2 = amplitude_1 * settings_0.Gain_1;
-                float _S597 = s_diff_amplitude_0 * settings_0.Gain_1;
-                float s_diff_frequency_1 = s_diff_frequency_0 * _S578 + _S579 * frequency_0;
-                frequency_0 = frequency_0 * _S578;
+                float amplitude_4 = amplitude_3 * settings_0.Gain_1;
+                float _S676 = s_diff_amplitude_0 * settings_0.Gain_1;
+                float s_diff_frequency_1 = s_diff_frequency_0 * _S657 + _S658 * frequency_2;
+                frequency_2 = frequency_2 * _S657;
                 s_diff_frequency_0 = s_diff_frequency_1;
-                amplitude_1 = amplitude_2;
-                s_diff_amplitude_0 = _S597;
+                amplitude_3 = amplitude_4;
+                s_diff_amplitude_0 = _S676;
                 norm_2 = norm_3;
                 s_diff_norm_0 = s_diff_norm_1;
-                octave_0 = octave_0 + int(1);
+                octave_1 = octave_1 + int(1);
                 continue;
             }
-            bandFade_0 = _S596.primal_0;
-            s_diff_bandFade_0 = _S596.differential_0;
+            bandFade_0 = _S675.primal_0;
+            s_diff_bandFade_0 = _S675.differential_0;
         }
         else
         {
             bandFade_0 = 1.0f;
             s_diff_bandFade_0 = 0.0f;
         }
-        DiffPair_float_0 _S598 = { _S587 * scale_0, _S588 * scale_0 + s_diff_scale_0 * _S587 };
-        DiffPair_float_0 _S599 = { _S589 * scale_0, _S590 * scale_0 + s_diff_scale_0 * _S589 };
-        DiffPair_float_0 _S600 = { _S591 * scale_0, _S592 * scale_0 + s_diff_scale_0 * _S591 };
-        DiffPair_float_0 _S601 = { settings_0.Direction_1, 0.0f };
-        DiffPair_float_0 _S602 = { settings_0.Anisotropy_1, 0.0f };
-        DiffPair_float_0 _S603 = { settings_0.KernelFrequency_1, 0.0f };
-        DiffPair_float_0 _S604 = { settings_0.Phase_1, 0.0f };
-        DiffPair_float_0 _S605 = s_fwd_TextureNoise_BasisNoiseConfigured_0(basis_3, _S598, _S599, _S600, TextureNoise_Hash_0(seed_15 + uint(octave_0 * int(1013))), period_14, _S601, _S602, _S603, _S604);
-        DiffPair_float_0 _S606 = { _S605.primal_0, _S605.differential_0 };
-        DiffPair_float_0 _S607 = s_fwd_NoiseBandLimitDerivative_0(_S606, scale_0 * derivativeFootprint_0);
+        DiffPair_float_0 _S677 = { _S666 * scale_1, _S667 * scale_1 + s_diff_scale_0 * _S666 };
+        DiffPair_float_0 _S678 = { _S668 * scale_1, _S669 * scale_1 + s_diff_scale_0 * _S668 };
+        DiffPair_float_0 _S679 = { _S670 * scale_1, _S671 * scale_1 + s_diff_scale_0 * _S670 };
+        DiffPair_float_0 _S680 = { settings_0.Direction_1, 0.0f };
+        DiffPair_float_0 _S681 = { settings_0.Anisotropy_1, 0.0f };
+        DiffPair_float_0 _S682 = { settings_0.KernelFrequency_1, 0.0f };
+        DiffPair_float_0 _S683 = { settings_0.Phase_1, 0.0f };
+        DiffPair_float_0 _S684 = s_fwd_TextureNoise_BasisNoiseConfigured_0(basis_10, _S677, _S678, _S679, TextureNoise_Hash_0(seed_16 + uint(octave_1 * int(1013))), period_16, _S680, _S681, _S682, _S683);
+        DiffPair_float_0 _S685 = { _S684.primal_0, _S684.differential_0 };
+        DiffPair_float_0 _S686 = s_fwd_NoiseBandLimitDerivative_0(_S685, scale_1 * derivativeFootprint_0);
         float weight_3;
         float s_diff_weight_2;
-        float sum_11;
+        float sum_13;
         float s_diff_sum_11;
         switch(fractal_0)
         {
         case 1U:
             {
-                DiffPair_float_0 _S608 = { _S607.primal_0, _S607.differential_0 };
-                DiffPair_float_0 _S609 = NoiseSecantAbsForward_0(_S608);
-                float n_0 = settings_0.RidgeOffset_1 - _S609.primal_0;
-                float s_diff_n_0 = 0.0f - _S609.differential_0;
-                float _S610 = n_0 * weight_2;
-                float n_1 = n_0 * _S610;
-                float s_diff_n_1 = s_diff_n_0 * _S610 + (s_diff_n_0 * weight_2 + s_diff_weight_1 * n_0) * n_0;
-                DiffPair_float_0 _S611 = { n_1 * 2.0f, s_diff_n_1 * 2.0f };
-                DiffPair_float_0 _S612 = NoiseSecantSaturateForward_0(_S611);
-                float sum_12 = sum_10 + n_1 * amplitude_1;
-                float s_diff_sum_12 = s_diff_sum_10 + (s_diff_n_1 * amplitude_1 + s_diff_amplitude_0 * n_1);
-                weight_3 = _S612.primal_0;
-                s_diff_weight_2 = _S612.differential_0;
-                sum_11 = sum_12;
+                DiffPair_float_0 _S687 = { _S686.primal_0, _S686.differential_0 };
+                DiffPair_float_0 _S688 = NoiseSecantAbsForward_0(_S687);
+                float n_0 = settings_0.RidgeOffset_1 - _S688.primal_0;
+                float s_diff_n_0 = 0.0f - _S688.differential_0;
+                float _S689 = n_0 * weight_2;
+                float n_1 = n_0 * _S689;
+                float s_diff_n_1 = s_diff_n_0 * _S689 + (s_diff_n_0 * weight_2 + s_diff_weight_1 * n_0) * n_0;
+                DiffPair_float_0 _S690 = { n_1 * 2.0f, s_diff_n_1 * 2.0f };
+                DiffPair_float_0 _S691 = NoiseSecantSaturateForward_0(_S690);
+                float sum_14 = sum_12 + n_1 * amplitude_3;
+                float s_diff_sum_12 = s_diff_sum_10 + (s_diff_n_1 * amplitude_3 + s_diff_amplitude_0 * n_1);
+                weight_3 = _S691.primal_0;
+                s_diff_weight_2 = _S691.differential_0;
+                sum_13 = sum_14;
                 s_diff_sum_11 = s_diff_sum_12;
                 break;
             }
         case 7U:
             {
-                float _S613 = 1.0f + _S607.primal_0 * amplitude_1;
-                float weight_4 = weight_2 * _S613;
-                float s_diff_weight_3 = s_diff_weight_1 * _S613 + (_S607.differential_0 * amplitude_1 + s_diff_amplitude_0 * _S607.primal_0) * weight_2;
-                float _S614 = weight_4 - 1.0f;
+                float _S692 = 1.0f + _S686.primal_0 * amplitude_3;
+                float weight_4 = weight_2 * _S692;
+                float s_diff_weight_3 = s_diff_weight_1 * _S692 + (_S686.differential_0 * amplitude_3 + s_diff_amplitude_0 * _S686.primal_0) * weight_2;
+                float _S693 = weight_4 - 1.0f;
                 weight_3 = weight_4;
                 s_diff_weight_2 = s_diff_weight_3;
-                sum_11 = _S614;
+                sum_13 = _S693;
                 s_diff_sum_11 = s_diff_weight_3;
                 break;
             }
         case 8U:
             {
-                float _S615 = _S607.primal_0 + settings_0.RidgeOffset_1;
-                float signal_0 = _S615 * amplitude_1;
-                float s_diff_signal_0 = _S607.differential_0 * amplitude_1 + s_diff_amplitude_0 * _S615;
-                if(octave_0 == int(0))
+                float _S694 = _S686.primal_0 + settings_0.RidgeOffset_1;
+                float signal_0 = _S694 * amplitude_3;
+                float s_diff_signal_0 = _S686.differential_0 * amplitude_3 + s_diff_amplitude_0 * _S694;
+                if(octave_1 == int(0))
                 {
                     weight_3 = signal_0;
                     s_diff_weight_2 = s_diff_signal_0;
                 }
                 else
                 {
-                    float _S616 = s_diff_signal_0 * sum_10 + s_diff_sum_10 * signal_0;
-                    weight_3 = signal_0 * sum_10;
-                    s_diff_weight_2 = _S616;
+                    float _S695 = s_diff_signal_0 * sum_12 + s_diff_sum_10 * signal_0;
+                    weight_3 = signal_0 * sum_12;
+                    s_diff_weight_2 = _S695;
                 }
-                float sum_13 = sum_10 + weight_3;
+                float sum_15 = sum_12 + weight_3;
                 float s_diff_sum_13 = s_diff_sum_10 + s_diff_weight_2;
                 weight_3 = weight_2;
                 s_diff_weight_2 = s_diff_weight_1;
-                sum_11 = sum_13;
+                sum_13 = sum_15;
                 s_diff_sum_11 = s_diff_sum_13;
                 break;
             }
         case 2U:
             {
-                DiffPair_float_0 _S617 = { _S607.primal_0, _S607.differential_0 };
-                DiffPair_float_0 _S618 = NoiseSecantAbsForward_0(_S617);
-                float _S619 = _S618.primal_0 * 2.0f - 1.0f;
-                float sum_14 = sum_10 + _S619 * amplitude_1;
-                float s_diff_sum_14 = s_diff_sum_10 + (_S618.differential_0 * 2.0f * amplitude_1 + s_diff_amplitude_0 * _S619);
+                DiffPair_float_0 _S696 = { _S686.primal_0, _S686.differential_0 };
+                DiffPair_float_0 _S697 = NoiseSecantAbsForward_0(_S696);
+                float _S698 = _S697.primal_0 * 2.0f - 1.0f;
+                float sum_16 = sum_12 + _S698 * amplitude_3;
+                float s_diff_sum_14 = s_diff_sum_10 + (_S697.differential_0 * 2.0f * amplitude_3 + s_diff_amplitude_0 * _S698);
                 weight_3 = weight_2;
                 s_diff_weight_2 = s_diff_weight_1;
-                sum_11 = sum_14;
+                sum_13 = sum_16;
                 s_diff_sum_11 = s_diff_sum_14;
                 break;
             }
         case 3U:
             {
-                DiffPair_float_0 _S620 = { _S607.primal_0, _S607.differential_0 };
-                DiffPair_float_0 _S621 = NoiseSecantAbsForward_0(_S620);
-                float sum_15 = sum_10 + _S621.primal_0 * amplitude_1;
-                float s_diff_sum_15 = s_diff_sum_10 + (_S621.differential_0 * amplitude_1 + s_diff_amplitude_0 * _S621.primal_0);
+                DiffPair_float_0 _S699 = { _S686.primal_0, _S686.differential_0 };
+                DiffPair_float_0 _S700 = NoiseSecantAbsForward_0(_S699);
+                float sum_17 = sum_12 + _S700.primal_0 * amplitude_3;
+                float s_diff_sum_15 = s_diff_sum_10 + (_S700.differential_0 * amplitude_3 + s_diff_amplitude_0 * _S700.primal_0);
                 weight_3 = weight_2;
                 s_diff_weight_2 = s_diff_weight_1;
-                sum_11 = sum_15;
+                sum_13 = sum_17;
                 s_diff_sum_11 = s_diff_sum_15;
                 break;
             }
         case 4U:
             {
-                float _S622 = _S607.primal_0 + _S593;
-                float signal_1 = _S622 * amplitude_1;
-                float s_diff_signal_1 = _S607.differential_0 * amplitude_1 + s_diff_amplitude_0 * _S622;
-                if(octave_0 == int(0))
+                float _S701 = _S686.primal_0 + _S672;
+                float signal_1 = _S701 * amplitude_3;
+                float s_diff_signal_1 = _S686.differential_0 * amplitude_3 + s_diff_amplitude_0 * _S701;
+                if(octave_1 == int(0))
                 {
                     weight_3 = signal_1;
                     s_diff_weight_2 = s_diff_signal_1;
                 }
                 else
                 {
-                    DiffPair_float_0 _S623 = { weight_2, s_diff_weight_1 };
-                    DiffPair_float_0 _S624 = { 1.0f, 0.0f };
-                    DiffPair_float_0 _S625 = NoiseSecantMinForward_0(_S623, _S624);
-                    float _S626 = s_diff_signal_1 * _S625.primal_0 + _S625.differential_0 * signal_1;
-                    weight_3 = signal_1 * _S625.primal_0;
-                    s_diff_weight_2 = _S626;
+                    DiffPair_float_0 _S702 = { weight_2, s_diff_weight_1 };
+                    DiffPair_float_0 _S703 = { 1.0f, 0.0f };
+                    DiffPair_float_0 _S704 = NoiseSecantMinForward_0(_S702, _S703);
+                    float _S705 = s_diff_signal_1 * _S704.primal_0 + _S704.differential_0 * signal_1;
+                    weight_3 = signal_1 * _S704.primal_0;
+                    s_diff_weight_2 = _S705;
                 }
-                float sum_16 = sum_10 + weight_3;
+                float sum_18 = sum_12 + weight_3;
                 float s_diff_sum_16 = s_diff_sum_10 + s_diff_weight_2;
-                DiffPair_float_0 _S627 = { weight_2 * signal_1 * 2.0f, (s_diff_weight_1 * signal_1 + s_diff_signal_1 * weight_2) * 2.0f };
-                DiffPair_float_0 _S628 = { 1.0f, 0.0f };
-                DiffPair_float_0 _S629 = NoiseSecantMinForward_0(_S627, _S628);
-                weight_3 = _S629.primal_0;
-                s_diff_weight_2 = _S629.differential_0;
-                sum_11 = sum_16;
+                DiffPair_float_0 _S706 = { weight_2 * signal_1 * 2.0f, (s_diff_weight_1 * signal_1 + s_diff_signal_1 * weight_2) * 2.0f };
+                DiffPair_float_0 _S707 = { 1.0f, 0.0f };
+                DiffPair_float_0 _S708 = NoiseSecantMinForward_0(_S706, _S707);
+                weight_3 = _S708.primal_0;
+                s_diff_weight_2 = _S708.differential_0;
+                sum_13 = sum_18;
                 s_diff_sum_11 = s_diff_sum_16;
                 break;
             }
         default:
             {
-                float _S630 = _S607.primal_0 * amplitude_1;
-                float sum_17 = sum_10 + _S630 * bandFade_0;
-                float s_diff_sum_17 = s_diff_sum_10 + ((_S607.differential_0 * amplitude_1 + s_diff_amplitude_0 * _S607.primal_0) * bandFade_0 + s_diff_bandFade_0 * _S630);
+                float _S709 = _S686.primal_0 * amplitude_3;
+                float sum_19 = sum_12 + _S709 * bandFade_0;
+                float s_diff_sum_17 = s_diff_sum_10 + ((_S686.differential_0 * amplitude_3 + s_diff_amplitude_0 * _S686.primal_0) * bandFade_0 + s_diff_bandFade_0 * _S709);
                 weight_3 = weight_2;
                 s_diff_weight_2 = s_diff_weight_1;
-                sum_11 = sum_17;
+                sum_13 = sum_19;
                 s_diff_sum_11 = s_diff_sum_17;
                 break;
             }
         }
-        float norm_4 = norm_2 + amplitude_1;
+        float norm_4 = norm_2 + amplitude_3;
         float s_diff_norm_2 = s_diff_norm_0 + s_diff_amplitude_0;
-        float amplitude_3 = amplitude_1 * settings_0.Gain_1;
-        float _S631 = s_diff_amplitude_0 * settings_0.Gain_1;
-        float s_diff_frequency_2 = s_diff_frequency_0 * _S578 + _S579 * frequency_0;
-        frequency_0 = frequency_0 * _S578;
+        float amplitude_5 = amplitude_3 * settings_0.Gain_1;
+        float _S710 = s_diff_amplitude_0 * settings_0.Gain_1;
+        float s_diff_frequency_2 = s_diff_frequency_0 * _S657 + _S658 * frequency_2;
+        frequency_2 = frequency_2 * _S657;
         s_diff_frequency_0 = s_diff_frequency_2;
-        amplitude_1 = amplitude_3;
-        s_diff_amplitude_0 = _S631;
+        amplitude_3 = amplitude_5;
+        s_diff_amplitude_0 = _S710;
         norm_2 = norm_4;
         s_diff_norm_0 = s_diff_norm_2;
         weight_2 = weight_3;
         s_diff_weight_1 = s_diff_weight_2;
-        sum_10 = sum_11;
+        sum_12 = sum_13;
         s_diff_sum_10 = s_diff_sum_11;
-        octave_0 = octave_0 + int(1);
+        octave_1 = octave_1 + int(1);
     }
-    if(_S583)
+    if(_S662)
     {
-        DiffPair_float_0 _S632 = { sum_10 * 0.5f + 0.5f, s_diff_sum_10 * 0.5f };
-        DiffPair_float_0 _S633 = NoiseSecantSaturateForward_0(_S632);
-        DiffPair_float_0 _S634 = { _S633.primal_0, _S633.differential_0 };
-        return _S634;
+        DiffPair_float_0 _S711 = { sum_12 * 0.5f + 0.5f, s_diff_sum_10 * 0.5f };
+        DiffPair_float_0 _S712 = NoiseSecantSaturateForward_0(_S711);
+        DiffPair_float_0 _S713 = { _S712.primal_0, _S712.differential_0 };
+        return _S713;
     }
-    DiffPair_float_0 _S635 = { norm_2, s_diff_norm_0 };
-    DiffPair_float_0 _S636 = { 0.00000999999974738f, 0.0f };
-    DiffPair_float_0 _S637 = NoiseSecantMaxForward_0(_S635, _S636);
-    float value_9 = sum_10 / _S637.primal_0;
-    float s_diff_value_3 = (s_diff_sum_10 * _S637.primal_0 - sum_10 * _S637.differential_0) / (_S637.primal_0 * _S637.primal_0);
+    DiffPair_float_0 _S714 = { norm_2, s_diff_norm_0 };
+    DiffPair_float_0 _S715 = { 0.00000999999974738f, 0.0f };
+    DiffPair_float_0 _S716 = NoiseSecantMaxForward_0(_S714, _S715);
+    float value_14 = sum_12 / _S716.primal_0;
+    float s_diff_value_3 = (s_diff_sum_10 * _S716.primal_0 - sum_12 * _S716.differential_0) / (_S716.primal_0 * _S716.primal_0);
     switch(fractal_0)
     {
     case 1U:
         {
-            DiffPair_float_0 _S638 = { settings_0.RidgeOffset_1 * settings_0.RidgeOffset_1, 0.0f };
-            DiffPair_float_0 _S639 = { 0.25f, 0.0f };
-            DiffPair_float_0 _S640 = NoiseSecantMaxForward_0(_S638, _S639);
-            DiffPair_float_0 _S641 = { value_9 / _S640.primal_0, (s_diff_value_3 * _S640.primal_0 - value_9 * _S640.differential_0) / (_S640.primal_0 * _S640.primal_0) };
-            DiffPair_float_0 _S642 = NoiseSecantSaturateForward_0(_S641);
-            DiffPair_float_0 _S643 = { _S642.primal_0, _S642.differential_0 };
-            return _S643;
+            DiffPair_float_0 _S717 = { settings_0.RidgeOffset_1 * settings_0.RidgeOffset_1, 0.0f };
+            DiffPair_float_0 _S718 = { 0.25f, 0.0f };
+            DiffPair_float_0 _S719 = NoiseSecantMaxForward_0(_S717, _S718);
+            DiffPair_float_0 _S720 = { value_14 / _S719.primal_0, (s_diff_value_3 * _S719.primal_0 - value_14 * _S719.differential_0) / (_S719.primal_0 * _S719.primal_0) };
+            DiffPair_float_0 _S721 = NoiseSecantSaturateForward_0(_S720);
+            DiffPair_float_0 _S722 = { _S721.primal_0, _S721.differential_0 };
+            return _S722;
         }
     case 3U:
         {
-            DiffPair_float_0 _S644 = { value_9 * 1.60000002384185791f, s_diff_value_3 * 1.60000002384185791f };
-            DiffPair_float_0 _S645 = NoiseSecantSaturateForward_0(_S644);
-            DiffPair_float_0 _S646 = { _S645.primal_0, _S645.differential_0 };
-            return _S646;
+            DiffPair_float_0 _S723 = { value_14 * 1.60000002384185791f, s_diff_value_3 * 1.60000002384185791f };
+            DiffPair_float_0 _S724 = NoiseSecantSaturateForward_0(_S723);
+            DiffPair_float_0 _S725 = { _S724.primal_0, _S724.differential_0 };
+            return _S725;
         }
     case 4U:
         {
-            DiffPair_float_0 _S647 = { value_9 * 0.80000001192092896f, s_diff_value_3 * 0.80000001192092896f };
-            DiffPair_float_0 _S648 = NoiseSecantSaturateForward_0(_S647);
-            DiffPair_float_0 _S649 = { _S648.primal_0, _S648.differential_0 };
-            return _S649;
+            DiffPair_float_0 _S726 = { value_14 * 0.80000001192092896f, s_diff_value_3 * 0.80000001192092896f };
+            DiffPair_float_0 _S727 = NoiseSecantSaturateForward_0(_S726);
+            DiffPair_float_0 _S728 = { _S727.primal_0, _S727.differential_0 };
+            return _S728;
         }
     case 7U:
         {
-            float _S650 = 0.5f * sum_10;
-            DiffPair_float_0 _S651 = { sum_10, s_diff_sum_10 };
-            DiffPair_float_0 _S652 = NoiseSecantAbsForward_0(_S651);
-            float _S653 = 1.0f + _S652.primal_0;
-            DiffPair_float_0 _S654 = { 0.5f + _S650 / _S653, (s_diff_sum_10 * 0.5f * _S653 - _S650 * _S652.differential_0) / (_S653 * _S653) };
-            DiffPair_float_0 _S655 = NoiseSecantSaturateForward_0(_S654);
-            DiffPair_float_0 _S656 = { _S655.primal_0, _S655.differential_0 };
-            return _S656;
+            float _S729 = 0.5f * sum_12;
+            DiffPair_float_0 _S730 = { sum_12, s_diff_sum_10 };
+            DiffPair_float_0 _S731 = NoiseSecantAbsForward_0(_S730);
+            float _S732 = 1.0f + _S731.primal_0;
+            DiffPair_float_0 _S733 = { 0.5f + _S729 / _S732, (s_diff_sum_10 * 0.5f * _S732 - _S729 * _S731.differential_0) / (_S732 * _S732) };
+            DiffPair_float_0 _S734 = NoiseSecantSaturateForward_0(_S733);
+            DiffPair_float_0 _S735 = { _S734.primal_0, _S734.differential_0 };
+            return _S735;
         }
     case 8U:
         {
-            DiffPair_float_0 _S657 = { sum_10, s_diff_sum_10 };
-            DiffPair_float_0 _S658 = NoiseSecantAbsForward_0(_S657);
-            float _S659 = 1.0f + _S658.primal_0;
-            DiffPair_float_0 _S660 = { sum_10 / _S659, (s_diff_sum_10 * _S659 - sum_10 * _S658.differential_0) / (_S659 * _S659) };
-            DiffPair_float_0 _S661 = NoiseSecantSaturateForward_0(_S660);
-            DiffPair_float_0 _S662 = { _S661.primal_0, _S661.differential_0 };
-            return _S662;
+            DiffPair_float_0 _S736 = { sum_12, s_diff_sum_10 };
+            DiffPair_float_0 _S737 = NoiseSecantAbsForward_0(_S736);
+            float _S738 = 1.0f + _S737.primal_0;
+            DiffPair_float_0 _S739 = { sum_12 / _S738, (s_diff_sum_10 * _S738 - sum_12 * _S737.differential_0) / (_S738 * _S738) };
+            DiffPair_float_0 _S740 = NoiseSecantSaturateForward_0(_S739);
+            DiffPair_float_0 _S741 = { _S740.primal_0, _S740.differential_0 };
+            return _S741;
         }
     default:
         {
-            DiffPair_float_0 _S663 = { value_9 * 0.80000001192092896f + 0.5f, s_diff_value_3 * 0.80000001192092896f };
-            DiffPair_float_0 _S664 = NoiseSecantSaturateForward_0(_S663);
-            DiffPair_float_0 _S665 = { _S664.primal_0, _S664.differential_0 };
-            return _S665;
+            DiffPair_float_0 _S742 = { value_14 * 0.80000001192092896f + 0.5f, s_diff_value_3 * 0.80000001192092896f };
+            DiffPair_float_0 _S743 = NoiseSecantSaturateForward_0(_S742);
+            DiffPair_float_0 _S744 = { _S743.primal_0, _S743.differential_0 };
+            return _S744;
         }
     }
 }
 
-DiffPair_float_0 s_fwd_TextureNoise_Noise_0(DiffPair_vectorx3Cfloatx2C3x3E_0 dpp_5, uint basis_4, uint fractal_1, uint seed_16, TextureNoise_NoiseSettings_0 settings_1, float footprint_1, float derivativeFootprint_1)
+DiffPair_float_0 s_fwd_TextureNoise_Noise_0(DiffPair_vectorx3Cfloatx2C3x3E_0 dpp_8, uint basis_11, uint fractal_1, uint seed_17, TextureNoise_NoiseSettings_0 settings_1, float footprint_3, float derivativeFootprint_1)
 {
-    bool _S666 = (settings_1.Tileable_1) != 0U;
+    bool _S745 = (settings_1.Tileable_1) != 0U;
     bool domainWarp_0 = fractal_1 == 5U;
-    int _S667;
+    int _S746;
     if(domainWarp_0)
     {
-        _S667 = int(3);
+        _S746 = int(3);
     }
     else
     {
-        _S667 = int(1);
+        _S746 = int(1);
     }
-    float2 _S668 = float2((int2)int(0));
-    float3 position_0 = dpp_5.primal_0 + float3(5.19999980926513672f, 1.29999995231628418f, 2.70000004768371582f);
-    float3 position_1 = dpp_5.primal_0 + float3(1.70000004768371582f, 9.19999980926513672f, 4.09999990463256836f);
-    uint sampleSeed_0 = seed_16 ^ 2654435769U;
-    DiffPair_float_0 _S669 = { settings_1.Frequency_1, 0.0f };
-    DiffPair_float_0 _S670 = { 0.00100000004749745f, 0.0f };
-    DiffPair_float_0 _S671 = NoiseSecantMaxForward_0(_S669, _S670);
-    float2 _S672 = (float2)0.0f;
+    float2 _S747 = float2((int2)int(0));
+    float3 position_2 = dpp_8.primal_0 + float3(5.19999980926513672f, 1.29999995231628418f, 2.70000004768371582f);
+    float3 position_3 = dpp_8.primal_0 + float3(1.70000004768371582f, 9.19999980926513672f, 4.09999990463256836f);
+    uint sampleSeed_0 = seed_17 ^ 2654435769U;
+    DiffPair_float_0 _S748 = { settings_1.Frequency_1, 0.0f };
+    DiffPair_float_0 _S749 = { 0.00100000004749745f, 0.0f };
+    DiffPair_float_0 _S750 = NoiseSecantMaxForward_0(_S748, _S749);
+    float2 _S751 = (float2)0.0f;
     float result_1 = 0.0f;
     float s_diff_result_0 = 0.0f;
     int sampleIndex_0 = int(0);
-    float2 warp_0 = _S668;
-    float2 s_diff_warp_0 = _S672;
+    float2 warp_0 = _S747;
+    float2 s_diff_warp_0 = _S751;
     for(;;)
     {
-        if(sampleIndex_0 < _S667)
+        if(sampleIndex_0 < _S746)
         {
         }
         else
         {
             break;
         }
-        float3 position_2;
+        float3 position_4;
         float3 s_diff_position_0;
         uint sampleFractal_0;
         uint sampleSeed_1;
@@ -2664,55 +3168,55 @@ DiffPair_float_0 s_fwd_TextureNoise_Noise_0(DiffPair_vectorx3Cfloatx2C3x3E_0 dpp
         {
             if(sampleIndex_0 == int(0))
             {
-                position_2 = position_0;
-                s_diff_position_0 = dpp_5.differential_0;
-                sampleFractal_0 = seed_16;
+                position_4 = position_2;
+                s_diff_position_0 = dpp_8.differential_0;
+                sampleFractal_0 = seed_17;
             }
             else
             {
                 if(sampleIndex_0 == int(1))
                 {
-                    position_2 = position_1;
-                    s_diff_position_0 = dpp_5.differential_0;
+                    position_4 = position_3;
+                    s_diff_position_0 = dpp_8.differential_0;
                     sampleFractal_0 = sampleSeed_0;
                 }
                 else
                 {
-                    float scale_1 = settings_1.WarpStrength_1 / _S671.primal_0;
-                    float _S673 = warp_0.x;
-                    float _S674 = s_diff_warp_0.x;
-                    float _S675 = warp_0.y;
-                    float _S676 = s_diff_warp_0.y;
-                    float3 _S677 = float3(_S673, _S675, (_S673 - _S675) * 0.5f);
-                    float3 s_diff_position_1 = dpp_5.differential_0 + (float3(_S674, _S676, (_S674 - _S676) * 0.5f) * scale_1 + (0.0f - settings_1.WarpStrength_1 * _S671.differential_0) / (_S671.primal_0 * _S671.primal_0) * _S677);
-                    position_2 = dpp_5.primal_0 + _S677 * scale_1;
+                    float scale_2 = settings_1.WarpStrength_1 / _S750.primal_0;
+                    float _S752 = warp_0.x;
+                    float _S753 = s_diff_warp_0.x;
+                    float _S754 = warp_0.y;
+                    float _S755 = s_diff_warp_0.y;
+                    float3 _S756 = float3(_S752, _S754, (_S752 - _S754) * 0.5f);
+                    float3 s_diff_position_1 = dpp_8.differential_0 + (float3(_S753, _S755, (_S753 - _S755) * 0.5f) * scale_2 + (0.0f - settings_1.WarpStrength_1 * _S750.differential_0) / (_S750.primal_0 * _S750.primal_0) * _S756);
+                    position_4 = dpp_8.primal_0 + _S756 * scale_2;
                     s_diff_position_0 = s_diff_position_1;
-                    sampleFractal_0 = seed_16;
+                    sampleFractal_0 = seed_17;
                 }
             }
-            uint _S678 = sampleFractal_0;
+            uint _S757 = sampleFractal_0;
             sampleFractal_0 = 0U;
-            sampleSeed_1 = _S678;
+            sampleSeed_1 = _S757;
         }
         else
         {
             sampleFractal_0 = fractal_1;
-            position_2 = dpp_5.primal_0;
-            s_diff_position_0 = dpp_5.differential_0;
-            sampleSeed_1 = seed_16;
+            position_4 = dpp_8.primal_0;
+            s_diff_position_0 = dpp_8.differential_0;
+            sampleSeed_1 = seed_17;
         }
-        DiffPair_vectorx3Cfloatx2C3x3E_0 _S679 = { position_2, s_diff_position_0 };
-        DiffPair_float_0 _S680 = s_fwd_TextureNoise_FractalSum_0(_S679, basis_4, sampleFractal_0, sampleSeed_1, _S666, settings_1, footprint_1, derivativeFootprint_1);
+        DiffPair_vectorx3Cfloatx2C3x3E_0 _S758 = { position_4, s_diff_position_0 };
+        DiffPair_float_0 _S759 = s_fwd_TextureNoise_FractalSum_0(_S758, basis_11, sampleFractal_0, sampleSeed_1, _S745, settings_1, footprint_3, derivativeFootprint_1);
         float2 warp_1;
         float2 s_diff_warp_1;
         if(sampleIndex_0 == int(0))
         {
-            float _S681 = _S680.differential_0 * 2.0f;
-            float _S682 = _S680.primal_0 * 2.0f - 1.0f;
+            float _S760 = _S759.differential_0 * 2.0f;
+            float _S761 = _S759.primal_0 * 2.0f - 1.0f;
             warp_1 = warp_0;
-            warp_1[int(0)] = _S682;
+            warp_1[int(0)] = _S761;
             s_diff_warp_1 = s_diff_warp_0;
-            s_diff_warp_1[int(0)] = _S681;
+            s_diff_warp_1[int(0)] = _S760;
         }
         else
         {
@@ -2721,14 +3225,14 @@ DiffPair_float_0 s_fwd_TextureNoise_Noise_0(DiffPair_vectorx3Cfloatx2C3x3E_0 dpp
         }
         if(sampleIndex_0 == int(1))
         {
-            float _S683 = _S680.differential_0 * 2.0f;
-            float _S684 = _S680.primal_0 * 2.0f - 1.0f;
-            float2 _S685 = warp_1;
-            _S685[int(1)] = _S684;
-            float2 _S686 = s_diff_warp_1;
-            _S686[int(1)] = _S683;
-            warp_0 = _S685;
-            s_diff_warp_0 = _S686;
+            float _S762 = _S759.differential_0 * 2.0f;
+            float _S763 = _S759.primal_0 * 2.0f - 1.0f;
+            float2 _S764 = warp_1;
+            _S764[int(1)] = _S763;
+            float2 _S765 = s_diff_warp_1;
+            _S765[int(1)] = _S762;
+            warp_0 = _S764;
+            s_diff_warp_0 = _S765;
         }
         else
         {
@@ -2736,243 +3240,243 @@ DiffPair_float_0 s_fwd_TextureNoise_Noise_0(DiffPair_vectorx3Cfloatx2C3x3E_0 dpp
             s_diff_warp_0 = s_diff_warp_1;
         }
         int sampleIndex_1 = sampleIndex_0 + int(1);
-        result_1 = _S680.primal_0;
-        s_diff_result_0 = _S680.differential_0;
+        result_1 = _S759.primal_0;
+        s_diff_result_0 = _S759.differential_0;
         sampleIndex_0 = sampleIndex_1;
     }
-    DiffPair_float_0 _S687 = { result_1, s_diff_result_0 };
-    return _S687;
+    DiffPair_float_0 _S766 = { result_1, s_diff_result_0 };
+    return _S766;
 }
 
 DiffPair_float_0 s_fwd_length_impl_0(DiffPair_vectorx3Cfloatx2C2x3E_0 dpx_19)
 {
-    float _S688 = dpx_19.primal_0[int(0)];
-    float _S689 = dpx_19.differential_0[int(0)] * dpx_19.primal_0[int(0)];
-    float _S690 = dpx_19.primal_0[int(1)];
-    float _S691 = dpx_19.differential_0[int(1)] * dpx_19.primal_0[int(1)];
-    DiffPair_float_0 _S692 = { _S688 * _S688 + _S690 * _S690, _S689 + _S689 + (_S691 + _S691) };
-    DiffPair_float_0 _S693 = _d_sqrt_0(_S692);
-    DiffPair_float_0 _S694 = { _S693.primal_0, _S693.differential_0 };
-    return _S694;
+    float _S767 = dpx_19.primal_0[int(0)];
+    float _S768 = dpx_19.differential_0[int(0)] * dpx_19.primal_0[int(0)];
+    float _S769 = dpx_19.primal_0[int(1)];
+    float _S770 = dpx_19.differential_0[int(1)] * dpx_19.primal_0[int(1)];
+    DiffPair_float_0 _S771 = { _S767 * _S767 + _S769 * _S769, _S768 + _S768 + (_S770 + _S770) };
+    DiffPair_float_0 _S772 = _d_sqrt_0(_S771);
+    DiffPair_float_0 _S773 = { _S772.primal_0, _S772.differential_0 };
+    return _S773;
 }
 
-DiffPair_float_0 s_fwd_ProceduralTexture_GeometricMask_0(ProceduralTexture_Parameters_0 params_0, DiffPair_vectorx3Cfloatx2C2x3E_0 dpuv_0)
+DiffPair_float_0 s_fwd_ProceduralTexture_GeometricMask_0(ProceduralTexture_Parameters_0 params_1, DiffPair_vectorx3Cfloatx2C2x3E_0 dpuv_0)
 {
-    float2 _S695 = float2(NoiseSecantClamp_1(int2(params_0.RepeatX_0, params_0.RepeatY_0), (int2)int(1), (int2)int(128)));
-    DiffPair_vectorx3Cfloatx2C2x3E_0 _S696 = { dpuv_0.primal_0 * _S695, dpuv_0.differential_0 * _S695 };
-    DiffPair_vectorx3Cfloatx2C2x3E_0 _S697 = _d_frac_vector_0(_S696);
-    float2 local_2 = _S697.primal_0 - 0.5f;
-    DiffPair_float_0 _S698 = { params_0.PatternSize_0, 0.0f };
-    DiffPair_float_0 _S699 = { 0.05000000074505806f, 0.0f };
-    DiffPair_float_0 _S700 = { 0.94999998807907104f, 0.0f };
-    DiffPair_float_0 _S701 = NoiseSecantClampForward_0(_S698, _S699, _S700);
-    DiffPair_float_0 _S702 = { params_0.PatternSoftness_0, 0.0f };
-    DiffPair_float_0 _S703 = { 0.00100000004749745f, 0.0f };
-    DiffPair_float_0 _S704 = { 0.15000000596046448f, 0.0f };
-    DiffPair_float_0 _S705 = NoiseSecantClampForward_0(_S702, _S703, _S704);
+    float2 _S774 = float2(NoiseSecantClamp_1(int2(params_1.RepeatX_0, params_1.RepeatY_0), (int2)int(1), (int2)int(128)));
+    DiffPair_vectorx3Cfloatx2C2x3E_0 _S775 = { dpuv_0.primal_0 * _S774, dpuv_0.differential_0 * _S774 };
+    DiffPair_vectorx3Cfloatx2C2x3E_0 _S776 = _d_frac_vector_0(_S775);
+    float2 local_3 = _S776.primal_0 - 0.5f;
+    DiffPair_float_0 _S777 = { params_1.PatternSize_0, 0.0f };
+    DiffPair_float_0 _S778 = { 0.05000000074505806f, 0.0f };
+    DiffPair_float_0 _S779 = { 0.94999998807907104f, 0.0f };
+    DiffPair_float_0 _S780 = NoiseSecantClampForward_0(_S777, _S778, _S779);
+    DiffPair_float_0 _S781 = { params_1.PatternSoftness_0, 0.0f };
+    DiffPair_float_0 _S782 = { 0.00100000004749745f, 0.0f };
+    DiffPair_float_0 _S783 = { 0.15000000596046448f, 0.0f };
+    DiffPair_float_0 _S784 = NoiseSecantClampForward_0(_S781, _S782, _S783);
     float distance_0;
     float s_diff_distance_0;
-    switch(params_0.Pattern_0)
+    switch(params_1.Pattern_0)
     {
     case int(0):
         {
-            DiffPair_float_0 _S706 = { local_2.x, _S697.differential_0.x };
-            DiffPair_float_0 _S707 = NoiseSecantAbsForward_0(_S706);
-            float _S708 = _S707.differential_0 - _S701.differential_0 * 0.5f;
-            distance_0 = _S707.primal_0 - _S701.primal_0 * 0.5f;
-            s_diff_distance_0 = _S708;
+            DiffPair_float_0 _S785 = { local_3.x, _S776.differential_0.x };
+            DiffPair_float_0 _S786 = NoiseSecantAbsForward_0(_S785);
+            float _S787 = _S786.differential_0 - _S780.differential_0 * 0.5f;
+            distance_0 = _S786.primal_0 - _S780.primal_0 * 0.5f;
+            s_diff_distance_0 = _S787;
             break;
         }
     case int(1):
         {
-            DiffPair_float_0 _S709 = { local_2.x, _S697.differential_0.x };
-            DiffPair_float_0 _S710 = NoiseSecantAbsForward_0(_S709);
-            DiffPair_float_0 _S711 = { local_2.y, _S697.differential_0.y };
-            DiffPair_float_0 _S712 = NoiseSecantAbsForward_0(_S711);
-            DiffPair_float_0 _S713 = { 0.5f - _S710.primal_0, 0.0f - _S710.differential_0 };
-            DiffPair_float_0 _S714 = { 0.5f - _S712.primal_0, 0.0f - _S712.differential_0 };
-            DiffPair_float_0 _S715 = NoiseSecantMinForward_0(_S713, _S714);
-            float _S716 = _S715.differential_0 - _S701.differential_0 * 0.5f;
-            distance_0 = _S715.primal_0 - _S701.primal_0 * 0.5f;
-            s_diff_distance_0 = _S716;
+            DiffPair_float_0 _S788 = { local_3.x, _S776.differential_0.x };
+            DiffPair_float_0 _S789 = NoiseSecantAbsForward_0(_S788);
+            DiffPair_float_0 _S790 = { local_3.y, _S776.differential_0.y };
+            DiffPair_float_0 _S791 = NoiseSecantAbsForward_0(_S790);
+            DiffPair_float_0 _S792 = { 0.5f - _S789.primal_0, 0.0f - _S789.differential_0 };
+            DiffPair_float_0 _S793 = { 0.5f - _S791.primal_0, 0.0f - _S791.differential_0 };
+            DiffPair_float_0 _S794 = NoiseSecantMinForward_0(_S792, _S793);
+            float _S795 = _S794.differential_0 - _S780.differential_0 * 0.5f;
+            distance_0 = _S794.primal_0 - _S780.primal_0 * 0.5f;
+            s_diff_distance_0 = _S795;
             break;
         }
     case int(2):
         {
-            DiffPair_vectorx3Cfloatx2C2x3E_0 _S717 = { local_2, _S697.differential_0 };
-            DiffPair_float_0 _S718 = s_fwd_length_impl_0(_S717);
-            float _S719 = _S718.differential_0 - _S701.differential_0 * 0.5f;
-            distance_0 = _S718.primal_0 - _S701.primal_0 * 0.5f;
-            s_diff_distance_0 = _S719;
+            DiffPair_vectorx3Cfloatx2C2x3E_0 _S796 = { local_3, _S776.differential_0 };
+            DiffPair_float_0 _S797 = s_fwd_length_impl_0(_S796);
+            float _S798 = _S797.differential_0 - _S780.differential_0 * 0.5f;
+            distance_0 = _S797.primal_0 - _S780.primal_0 * 0.5f;
+            s_diff_distance_0 = _S798;
             break;
         }
     case int(3):
         {
-            DiffPair_float_0 _S720 = { local_2.x, _S697.differential_0.x };
-            DiffPair_float_0 _S721 = NoiseSecantAbsForward_0(_S720);
-            DiffPair_float_0 _S722 = { local_2.y, _S697.differential_0.y };
-            DiffPair_float_0 _S723 = NoiseSecantAbsForward_0(_S722);
-            float _S724 = _S721.primal_0 + _S723.primal_0 - _S701.primal_0 * 0.5f;
-            DiffPair_float_0 _S725 = { 2.0f, 0.0f };
-            DiffPair_float_0 _S726 = NoiseSecantSqrtForward_0(_S725);
-            float _S727 = ((_S721.differential_0 + _S723.differential_0 - _S701.differential_0 * 0.5f) * _S726.primal_0 - _S724 * _S726.differential_0) / (_S726.primal_0 * _S726.primal_0);
-            distance_0 = _S724 / _S726.primal_0;
-            s_diff_distance_0 = _S727;
+            DiffPair_float_0 _S799 = { local_3.x, _S776.differential_0.x };
+            DiffPair_float_0 _S800 = NoiseSecantAbsForward_0(_S799);
+            DiffPair_float_0 _S801 = { local_3.y, _S776.differential_0.y };
+            DiffPair_float_0 _S802 = NoiseSecantAbsForward_0(_S801);
+            float _S803 = _S800.primal_0 + _S802.primal_0 - _S780.primal_0 * 0.5f;
+            DiffPair_float_0 _S804 = { 2.0f, 0.0f };
+            DiffPair_float_0 _S805 = NoiseSecantSqrtForward_0(_S804);
+            float _S806 = ((_S800.differential_0 + _S802.differential_0 - _S780.differential_0 * 0.5f) * _S805.primal_0 - _S803 * _S805.differential_0) / (_S805.primal_0 * _S805.primal_0);
+            distance_0 = _S803 / _S805.primal_0;
+            s_diff_distance_0 = _S806;
             break;
         }
     case int(4):
         {
-            DiffPair_float_0 _S728 = { local_2.x, _S697.differential_0.x };
-            DiffPair_float_0 _S729 = NoiseSecantAbsForward_0(_S728);
-            DiffPair_float_0 _S730 = { local_2.y, _S697.differential_0.y };
-            DiffPair_float_0 _S731 = NoiseSecantAbsForward_0(_S730);
-            DiffPair_float_0 _S732 = { _S729.primal_0 * 0.86602538824081421f + _S731.primal_0 * 0.5f, _S729.differential_0 * 0.86602538824081421f + _S731.differential_0 * 0.5f };
-            DiffPair_float_0 _S733 = { _S731.primal_0, _S731.differential_0 };
-            DiffPair_float_0 _S734 = NoiseSecantMaxForward_0(_S732, _S733);
-            float _S735 = _S734.differential_0 - _S701.differential_0 * 0.4330126941204071f;
-            distance_0 = _S734.primal_0 - _S701.primal_0 * 0.4330126941204071f;
-            s_diff_distance_0 = _S735;
+            DiffPair_float_0 _S807 = { local_3.x, _S776.differential_0.x };
+            DiffPair_float_0 _S808 = NoiseSecantAbsForward_0(_S807);
+            DiffPair_float_0 _S809 = { local_3.y, _S776.differential_0.y };
+            DiffPair_float_0 _S810 = NoiseSecantAbsForward_0(_S809);
+            DiffPair_float_0 _S811 = { _S808.primal_0 * 0.86602538824081421f + _S810.primal_0 * 0.5f, _S808.differential_0 * 0.86602538824081421f + _S810.differential_0 * 0.5f };
+            DiffPair_float_0 _S812 = { _S810.primal_0, _S810.differential_0 };
+            DiffPair_float_0 _S813 = NoiseSecantMaxForward_0(_S811, _S812);
+            float _S814 = _S813.differential_0 - _S780.differential_0 * 0.4330126941204071f;
+            distance_0 = _S813.primal_0 - _S780.primal_0 * 0.4330126941204071f;
+            s_diff_distance_0 = _S814;
             break;
         }
     case int(5):
         {
-            float2 triangleLocal_0 = local_2 + float2(int2(int(-1), int(-1)));
-            float _S736 = _S697.differential_0.x;
-            DiffPair_float_0 _S737 = { triangleLocal_0.x, _S736 };
-            DiffPair_float_0 _S738 = NoiseSecantAbsForward_0(_S737);
-            float _S739 = triangleLocal_0.y;
-            float _S740 = _S697.differential_0.y;
-            float _S741 = _S740 * 0.5f;
-            float _S742 = - _S740;
-            DiffPair_float_0 _S743 = { _S738.primal_0 * 0.86602538824081421f + _S739 * 0.5f, _S738.differential_0 * 0.86602538824081421f + _S741 };
-            DiffPair_float_0 _S744 = { - _S739, _S742 };
-            DiffPair_float_0 _S745 = NoiseSecantMaxForward_0(_S743, _S744);
-            float _S746 = _S701.primal_0 * 0.25f;
-            float _S747 = _S701.differential_0 * 0.25f;
-            DiffPair_float_0 _S748 = { 1.0f, 0.0f };
-            DiffPair_float_0 _S749 = { _S745.primal_0 - _S746, _S745.differential_0 - _S747 };
-            DiffPair_float_0 _S750 = NoiseSecantMinForward_0(_S748, _S749);
-            float2 triangleLocal_1 = local_2 + float2(int2(int(0), int(-1)));
-            DiffPair_float_0 _S751 = { triangleLocal_1.x, _S736 };
-            DiffPair_float_0 _S752 = NoiseSecantAbsForward_0(_S751);
-            float _S753 = triangleLocal_1.y;
-            DiffPair_float_0 _S754 = { _S752.primal_0 * 0.86602538824081421f + _S753 * 0.5f, _S752.differential_0 * 0.86602538824081421f + _S741 };
-            DiffPair_float_0 _S755 = { - _S753, _S742 };
-            DiffPair_float_0 _S756 = NoiseSecantMaxForward_0(_S754, _S755);
-            DiffPair_float_0 _S757 = { _S750.primal_0, _S750.differential_0 };
-            DiffPair_float_0 _S758 = { _S756.primal_0 - _S746, _S756.differential_0 - _S747 };
-            DiffPair_float_0 _S759 = NoiseSecantMinForward_0(_S757, _S758);
-            float2 triangleLocal_2 = local_2 + float2(int2(int(1), int(-1)));
-            DiffPair_float_0 _S760 = { triangleLocal_2.x, _S736 };
-            DiffPair_float_0 _S761 = NoiseSecantAbsForward_0(_S760);
-            float _S762 = triangleLocal_2.y;
-            DiffPair_float_0 _S763 = { _S761.primal_0 * 0.86602538824081421f + _S762 * 0.5f, _S761.differential_0 * 0.86602538824081421f + _S741 };
-            DiffPair_float_0 _S764 = { - _S762, _S742 };
-            DiffPair_float_0 _S765 = NoiseSecantMaxForward_0(_S763, _S764);
-            DiffPair_float_0 _S766 = { _S759.primal_0, _S759.differential_0 };
-            DiffPair_float_0 _S767 = { _S765.primal_0 - _S746, _S765.differential_0 - _S747 };
-            DiffPair_float_0 _S768 = NoiseSecantMinForward_0(_S766, _S767);
-            float2 triangleLocal_3 = local_2 + float2(int2(int(-1), int(0)));
-            DiffPair_float_0 _S769 = { triangleLocal_3.x, _S736 };
-            DiffPair_float_0 _S770 = NoiseSecantAbsForward_0(_S769);
-            float _S771 = triangleLocal_3.y;
-            DiffPair_float_0 _S772 = { _S770.primal_0 * 0.86602538824081421f + _S771 * 0.5f, _S770.differential_0 * 0.86602538824081421f + _S741 };
-            DiffPair_float_0 _S773 = { - _S771, _S742 };
-            DiffPair_float_0 _S774 = NoiseSecantMaxForward_0(_S772, _S773);
-            DiffPair_float_0 _S775 = { _S768.primal_0, _S768.differential_0 };
-            DiffPair_float_0 _S776 = { _S774.primal_0 - _S746, _S774.differential_0 - _S747 };
-            DiffPair_float_0 _S777 = NoiseSecantMinForward_0(_S775, _S776);
-            DiffPair_float_0 _S778 = { local_2.x, _S736 };
-            DiffPair_float_0 _S779 = NoiseSecantAbsForward_0(_S778);
-            float _S780 = local_2.y;
-            DiffPair_float_0 _S781 = { _S779.primal_0 * 0.86602538824081421f + _S780 * 0.5f, _S779.differential_0 * 0.86602538824081421f + _S741 };
-            DiffPair_float_0 _S782 = { - _S780, _S742 };
-            DiffPair_float_0 _S783 = NoiseSecantMaxForward_0(_S781, _S782);
-            DiffPair_float_0 _S784 = { _S777.primal_0, _S777.differential_0 };
-            DiffPair_float_0 _S785 = { _S783.primal_0 - _S746, _S783.differential_0 - _S747 };
-            DiffPair_float_0 _S786 = NoiseSecantMinForward_0(_S784, _S785);
-            float2 triangleLocal_4 = local_2 + float2(int2(int(1), int(0)));
-            DiffPair_float_0 _S787 = { triangleLocal_4.x, _S736 };
-            DiffPair_float_0 _S788 = NoiseSecantAbsForward_0(_S787);
-            float _S789 = triangleLocal_4.y;
-            DiffPair_float_0 _S790 = { _S788.primal_0 * 0.86602538824081421f + _S789 * 0.5f, _S788.differential_0 * 0.86602538824081421f + _S741 };
-            DiffPair_float_0 _S791 = { - _S789, _S742 };
-            DiffPair_float_0 _S792 = NoiseSecantMaxForward_0(_S790, _S791);
-            DiffPair_float_0 _S793 = { _S786.primal_0, _S786.differential_0 };
-            DiffPair_float_0 _S794 = { _S792.primal_0 - _S746, _S792.differential_0 - _S747 };
-            DiffPair_float_0 _S795 = NoiseSecantMinForward_0(_S793, _S794);
-            float2 triangleLocal_5 = local_2 + float2(int2(int(-1), int(1)));
-            DiffPair_float_0 _S796 = { triangleLocal_5.x, _S736 };
-            DiffPair_float_0 _S797 = NoiseSecantAbsForward_0(_S796);
-            float _S798 = triangleLocal_5.y;
-            DiffPair_float_0 _S799 = { _S797.primal_0 * 0.86602538824081421f + _S798 * 0.5f, _S797.differential_0 * 0.86602538824081421f + _S741 };
-            DiffPair_float_0 _S800 = { - _S798, _S742 };
-            DiffPair_float_0 _S801 = NoiseSecantMaxForward_0(_S799, _S800);
-            DiffPair_float_0 _S802 = { _S795.primal_0, _S795.differential_0 };
-            DiffPair_float_0 _S803 = { _S801.primal_0 - _S746, _S801.differential_0 - _S747 };
-            DiffPair_float_0 _S804 = NoiseSecantMinForward_0(_S802, _S803);
-            float2 triangleLocal_6 = local_2 + float2(int2(int(0), int(1)));
-            DiffPair_float_0 _S805 = { triangleLocal_6.x, _S736 };
-            DiffPair_float_0 _S806 = NoiseSecantAbsForward_0(_S805);
-            float _S807 = triangleLocal_6.y;
-            DiffPair_float_0 _S808 = { _S806.primal_0 * 0.86602538824081421f + _S807 * 0.5f, _S806.differential_0 * 0.86602538824081421f + _S741 };
-            DiffPair_float_0 _S809 = { - _S807, _S742 };
-            DiffPair_float_0 _S810 = NoiseSecantMaxForward_0(_S808, _S809);
-            DiffPair_float_0 _S811 = { _S804.primal_0, _S804.differential_0 };
-            DiffPair_float_0 _S812 = { _S810.primal_0 - _S746, _S810.differential_0 - _S747 };
-            DiffPair_float_0 _S813 = NoiseSecantMinForward_0(_S811, _S812);
-            float2 triangleLocal_7 = local_2 + float2(int2(int(1), int(1)));
-            DiffPair_float_0 _S814 = { triangleLocal_7.x, _S736 };
-            DiffPair_float_0 _S815 = NoiseSecantAbsForward_0(_S814);
-            float _S816 = triangleLocal_7.y;
-            DiffPair_float_0 _S817 = { _S815.primal_0 * 0.86602538824081421f + _S816 * 0.5f, _S815.differential_0 * 0.86602538824081421f + _S741 };
-            DiffPair_float_0 _S818 = { - _S816, _S742 };
-            DiffPair_float_0 _S819 = NoiseSecantMaxForward_0(_S817, _S818);
-            DiffPair_float_0 _S820 = { _S813.primal_0, _S813.differential_0 };
-            DiffPair_float_0 _S821 = { _S819.primal_0 - _S746, _S819.differential_0 - _S747 };
-            DiffPair_float_0 _S822 = NoiseSecantMinForward_0(_S820, _S821);
-            distance_0 = _S822.primal_0;
-            s_diff_distance_0 = _S822.differential_0;
+            float2 triangleLocal_0 = local_3 + float2(int2(int(-1), int(-1)));
+            float _S815 = _S776.differential_0.x;
+            DiffPair_float_0 _S816 = { triangleLocal_0.x, _S815 };
+            DiffPair_float_0 _S817 = NoiseSecantAbsForward_0(_S816);
+            float _S818 = triangleLocal_0.y;
+            float _S819 = _S776.differential_0.y;
+            float _S820 = _S819 * 0.5f;
+            float _S821 = - _S819;
+            DiffPair_float_0 _S822 = { _S817.primal_0 * 0.86602538824081421f + _S818 * 0.5f, _S817.differential_0 * 0.86602538824081421f + _S820 };
+            DiffPair_float_0 _S823 = { - _S818, _S821 };
+            DiffPair_float_0 _S824 = NoiseSecantMaxForward_0(_S822, _S823);
+            float _S825 = _S780.primal_0 * 0.25f;
+            float _S826 = _S780.differential_0 * 0.25f;
+            DiffPair_float_0 _S827 = { 1.0f, 0.0f };
+            DiffPair_float_0 _S828 = { _S824.primal_0 - _S825, _S824.differential_0 - _S826 };
+            DiffPair_float_0 _S829 = NoiseSecantMinForward_0(_S827, _S828);
+            float2 triangleLocal_1 = local_3 + float2(int2(int(0), int(-1)));
+            DiffPair_float_0 _S830 = { triangleLocal_1.x, _S815 };
+            DiffPair_float_0 _S831 = NoiseSecantAbsForward_0(_S830);
+            float _S832 = triangleLocal_1.y;
+            DiffPair_float_0 _S833 = { _S831.primal_0 * 0.86602538824081421f + _S832 * 0.5f, _S831.differential_0 * 0.86602538824081421f + _S820 };
+            DiffPair_float_0 _S834 = { - _S832, _S821 };
+            DiffPair_float_0 _S835 = NoiseSecantMaxForward_0(_S833, _S834);
+            DiffPair_float_0 _S836 = { _S829.primal_0, _S829.differential_0 };
+            DiffPair_float_0 _S837 = { _S835.primal_0 - _S825, _S835.differential_0 - _S826 };
+            DiffPair_float_0 _S838 = NoiseSecantMinForward_0(_S836, _S837);
+            float2 triangleLocal_2 = local_3 + float2(int2(int(1), int(-1)));
+            DiffPair_float_0 _S839 = { triangleLocal_2.x, _S815 };
+            DiffPair_float_0 _S840 = NoiseSecantAbsForward_0(_S839);
+            float _S841 = triangleLocal_2.y;
+            DiffPair_float_0 _S842 = { _S840.primal_0 * 0.86602538824081421f + _S841 * 0.5f, _S840.differential_0 * 0.86602538824081421f + _S820 };
+            DiffPair_float_0 _S843 = { - _S841, _S821 };
+            DiffPair_float_0 _S844 = NoiseSecantMaxForward_0(_S842, _S843);
+            DiffPair_float_0 _S845 = { _S838.primal_0, _S838.differential_0 };
+            DiffPair_float_0 _S846 = { _S844.primal_0 - _S825, _S844.differential_0 - _S826 };
+            DiffPair_float_0 _S847 = NoiseSecantMinForward_0(_S845, _S846);
+            float2 triangleLocal_3 = local_3 + float2(int2(int(-1), int(0)));
+            DiffPair_float_0 _S848 = { triangleLocal_3.x, _S815 };
+            DiffPair_float_0 _S849 = NoiseSecantAbsForward_0(_S848);
+            float _S850 = triangleLocal_3.y;
+            DiffPair_float_0 _S851 = { _S849.primal_0 * 0.86602538824081421f + _S850 * 0.5f, _S849.differential_0 * 0.86602538824081421f + _S820 };
+            DiffPair_float_0 _S852 = { - _S850, _S821 };
+            DiffPair_float_0 _S853 = NoiseSecantMaxForward_0(_S851, _S852);
+            DiffPair_float_0 _S854 = { _S847.primal_0, _S847.differential_0 };
+            DiffPair_float_0 _S855 = { _S853.primal_0 - _S825, _S853.differential_0 - _S826 };
+            DiffPair_float_0 _S856 = NoiseSecantMinForward_0(_S854, _S855);
+            DiffPair_float_0 _S857 = { local_3.x, _S815 };
+            DiffPair_float_0 _S858 = NoiseSecantAbsForward_0(_S857);
+            float _S859 = local_3.y;
+            DiffPair_float_0 _S860 = { _S858.primal_0 * 0.86602538824081421f + _S859 * 0.5f, _S858.differential_0 * 0.86602538824081421f + _S820 };
+            DiffPair_float_0 _S861 = { - _S859, _S821 };
+            DiffPair_float_0 _S862 = NoiseSecantMaxForward_0(_S860, _S861);
+            DiffPair_float_0 _S863 = { _S856.primal_0, _S856.differential_0 };
+            DiffPair_float_0 _S864 = { _S862.primal_0 - _S825, _S862.differential_0 - _S826 };
+            DiffPair_float_0 _S865 = NoiseSecantMinForward_0(_S863, _S864);
+            float2 triangleLocal_4 = local_3 + float2(int2(int(1), int(0)));
+            DiffPair_float_0 _S866 = { triangleLocal_4.x, _S815 };
+            DiffPair_float_0 _S867 = NoiseSecantAbsForward_0(_S866);
+            float _S868 = triangleLocal_4.y;
+            DiffPair_float_0 _S869 = { _S867.primal_0 * 0.86602538824081421f + _S868 * 0.5f, _S867.differential_0 * 0.86602538824081421f + _S820 };
+            DiffPair_float_0 _S870 = { - _S868, _S821 };
+            DiffPair_float_0 _S871 = NoiseSecantMaxForward_0(_S869, _S870);
+            DiffPair_float_0 _S872 = { _S865.primal_0, _S865.differential_0 };
+            DiffPair_float_0 _S873 = { _S871.primal_0 - _S825, _S871.differential_0 - _S826 };
+            DiffPair_float_0 _S874 = NoiseSecantMinForward_0(_S872, _S873);
+            float2 triangleLocal_5 = local_3 + float2(int2(int(-1), int(1)));
+            DiffPair_float_0 _S875 = { triangleLocal_5.x, _S815 };
+            DiffPair_float_0 _S876 = NoiseSecantAbsForward_0(_S875);
+            float _S877 = triangleLocal_5.y;
+            DiffPair_float_0 _S878 = { _S876.primal_0 * 0.86602538824081421f + _S877 * 0.5f, _S876.differential_0 * 0.86602538824081421f + _S820 };
+            DiffPair_float_0 _S879 = { - _S877, _S821 };
+            DiffPair_float_0 _S880 = NoiseSecantMaxForward_0(_S878, _S879);
+            DiffPair_float_0 _S881 = { _S874.primal_0, _S874.differential_0 };
+            DiffPair_float_0 _S882 = { _S880.primal_0 - _S825, _S880.differential_0 - _S826 };
+            DiffPair_float_0 _S883 = NoiseSecantMinForward_0(_S881, _S882);
+            float2 triangleLocal_6 = local_3 + float2(int2(int(0), int(1)));
+            DiffPair_float_0 _S884 = { triangleLocal_6.x, _S815 };
+            DiffPair_float_0 _S885 = NoiseSecantAbsForward_0(_S884);
+            float _S886 = triangleLocal_6.y;
+            DiffPair_float_0 _S887 = { _S885.primal_0 * 0.86602538824081421f + _S886 * 0.5f, _S885.differential_0 * 0.86602538824081421f + _S820 };
+            DiffPair_float_0 _S888 = { - _S886, _S821 };
+            DiffPair_float_0 _S889 = NoiseSecantMaxForward_0(_S887, _S888);
+            DiffPair_float_0 _S890 = { _S883.primal_0, _S883.differential_0 };
+            DiffPair_float_0 _S891 = { _S889.primal_0 - _S825, _S889.differential_0 - _S826 };
+            DiffPair_float_0 _S892 = NoiseSecantMinForward_0(_S890, _S891);
+            float2 triangleLocal_7 = local_3 + float2(int2(int(1), int(1)));
+            DiffPair_float_0 _S893 = { triangleLocal_7.x, _S815 };
+            DiffPair_float_0 _S894 = NoiseSecantAbsForward_0(_S893);
+            float _S895 = triangleLocal_7.y;
+            DiffPair_float_0 _S896 = { _S894.primal_0 * 0.86602538824081421f + _S895 * 0.5f, _S894.differential_0 * 0.86602538824081421f + _S820 };
+            DiffPair_float_0 _S897 = { - _S895, _S821 };
+            DiffPair_float_0 _S898 = NoiseSecantMaxForward_0(_S896, _S897);
+            DiffPair_float_0 _S899 = { _S892.primal_0, _S892.differential_0 };
+            DiffPair_float_0 _S900 = { _S898.primal_0 - _S825, _S898.differential_0 - _S826 };
+            DiffPair_float_0 _S901 = NoiseSecantMinForward_0(_S899, _S900);
+            distance_0 = _S901.primal_0;
+            s_diff_distance_0 = _S901.differential_0;
             break;
         }
     default:
         {
-            DiffPair_float_0 _S823 = { 0.0f, 0.0f };
-            return _S823;
+            DiffPair_float_0 _S902 = { 0.0f, 0.0f };
+            return _S902;
         }
     }
-    DiffPair_float_0 _S824 = { - _S705.primal_0 * 0.5f, - _S705.differential_0 * 0.5f };
-    DiffPair_float_0 _S825 = { _S705.primal_0 * 0.5f, _S705.differential_0 * 0.5f };
-    DiffPair_float_0 _S826 = { distance_0, s_diff_distance_0 };
-    DiffPair_float_0 _S827 = NoiseSecantSmoothForward_0(_S824, _S825, _S826);
-    DiffPair_float_0 _S828 = { 1.0f - _S827.primal_0, 0.0f - _S827.differential_0 };
-    return _S828;
+    DiffPair_float_0 _S903 = { - _S784.primal_0 * 0.5f, - _S784.differential_0 * 0.5f };
+    DiffPair_float_0 _S904 = { _S784.primal_0 * 0.5f, _S784.differential_0 * 0.5f };
+    DiffPair_float_0 _S905 = { distance_0, s_diff_distance_0 };
+    DiffPair_float_0 _S906 = NoiseSecantSmoothForward_0(_S903, _S904, _S905);
+    DiffPair_float_0 _S907 = { 1.0f - _S906.primal_0, 0.0f - _S906.differential_0 };
+    return _S907;
 }
 
-DiffPair_float_0 s_fwd_ProceduralTexture_Scalar_0(ProceduralTexture_Parameters_0 params_1, DiffPair_vectorx3Cfloatx2C2x3E_0 dpuv_1, float derivativeFootprint_2)
+DiffPair_float_0 s_fwd_ProceduralTexture_Scalar_0(ProceduralTexture_Parameters_0 params_2, DiffPair_vectorx3Cfloatx2C2x3E_0 dpuv_1, float derivativeFootprint_2)
 {
-    float3 p_0 = float3(dpuv_1.primal_0, 0.0f);
+    float3 p_1 = float3(dpuv_1.primal_0, 0.0f);
     float3 s_diff_p_0 = float3(dpuv_1.differential_0, 0.0f);
-    float2 _S829 = float2((int2)int(0));
-    bool _S830;
-    if((params_1.Kind_0) == 4U)
+    float2 _S908 = float2((int2)int(0));
+    bool _S909;
+    if((params_2.Kind_0) == 4U)
     {
-        _S830 = true;
+        _S909 = true;
     }
     else
     {
-        _S830 = (params_1.Kind_0) == 6U;
+        _S909 = (params_2.Kind_0) == 6U;
     }
-    if(_S830)
+    if(_S909)
     {
-        _S830 = true;
+        _S909 = true;
     }
     else
     {
-        _S830 = (params_1.Kind_0) == 11U;
+        _S909 = (params_2.Kind_0) == 11U;
     }
     int noiseCount_0;
-    if(_S830)
+    if(_S909)
     {
         noiseCount_0 = int(0);
     }
@@ -2980,43 +3484,43 @@ DiffPair_float_0 s_fwd_ProceduralTexture_Scalar_0(ProceduralTexture_Parameters_0
     {
         noiseCount_0 = int(1);
     }
-    bool _S831 = (params_1.Kind_0) == 3U;
-    if(_S831)
+    bool _S910 = (params_2.Kind_0) == 3U;
+    if(_S910)
     {
-        _S830 = true;
+        _S909 = true;
     }
     else
     {
-        _S830 = (params_1.Kind_0) == 7U;
+        _S909 = (params_2.Kind_0) == 7U;
     }
-    if(_S830)
+    if(_S909)
     {
-        _S830 = true;
+        _S909 = true;
     }
     else
     {
-        _S830 = (params_1.Kind_0) == 8U;
+        _S909 = (params_2.Kind_0) == 8U;
     }
-    if(_S830)
+    if(_S909)
     {
         noiseCount_0 = int(2);
     }
     float positionScale_0;
-    TextureNoise_NoiseSettings_0 _S832 = TextureNoise_NoiseSettings_x24init_0(params_1.Frequency_0, params_1.Octaves_0, params_1.Lacunarity_0, params_1.Gain_0, params_1.WarpStrength_0, params_1.RidgeOffset_0, params_1.Tileable_0, params_1.Direction_0, params_1.Anisotropy_0, params_1.KernelFrequency_0, params_1.Phase_0);
-    bool _S833 = (params_1.Kind_0) == 7U;
-    float3 position_3 = p_0 * 4.0f;
-    float3 _S834 = s_diff_p_0 * 4.0f;
-    float time_0 = params_1.Time_0 * 0.15000000596046448f;
-    bool _S835 = (params_1.Kind_0) == 8U;
-    float3 _S836 = float3(time_0, time_0 * 0.60000002384185791f, time_0 * 0.30000001192092896f);
-    float _S837 = - time_0;
-    float3 _S838 = float3(_S837 * 0.69999998807907104f, time_0 * 0.40000000596046448f, _S837 * 0.20000000298023224f);
-    uint seed_17 = (params_1.Seed_0) ^ 2135587861U;
-    uint seed_18 = (params_1.Seed_0) ^ 5369127U;
-    float2 _S839 = (float2)0.0f;
+    TextureNoise_NoiseSettings_0 _S911 = TextureNoise_NoiseSettings_x24init_0(params_2.Frequency_0, params_2.Octaves_0, params_2.Lacunarity_0, params_2.Gain_0, params_2.WarpStrength_0, params_2.RidgeOffset_0, params_2.Tileable_0, params_2.Direction_0, params_2.Anisotropy_0, params_2.KernelFrequency_0, params_2.Phase_0);
+    bool _S912 = (params_2.Kind_0) == 7U;
+    float3 position_5 = p_1 * 4.0f;
+    float3 _S913 = s_diff_p_0 * 4.0f;
+    float time_0 = params_2.Time_0 * 0.15000000596046448f;
+    bool _S914 = (params_2.Kind_0) == 8U;
+    float3 _S915 = float3(time_0, time_0 * 0.60000002384185791f, time_0 * 0.30000001192092896f);
+    float _S916 = - time_0;
+    float3 _S917 = float3(_S916 * 0.69999998807907104f, time_0 * 0.40000000596046448f, _S916 * 0.20000000298023224f);
+    uint seed_18 = (params_2.Seed_0) ^ 2135587861U;
+    uint seed_19 = (params_2.Seed_0) ^ 5369127U;
+    float2 _S918 = (float2)0.0f;
     int sampleIndex_2 = int(0);
-    float2 noiseValues_0 = _S829;
-    float2 s_diff_noiseValues_0 = _S839;
+    float2 noiseValues_0 = _S908;
+    float2 s_diff_noiseValues_0 = _S918;
     for(;;)
     {
         if(sampleIndex_2 < noiseCount_0)
@@ -3026,239 +3530,239 @@ DiffPair_float_0 s_fwd_ProceduralTexture_Scalar_0(ProceduralTexture_Parameters_0
         {
             break;
         }
-        uint basis_5;
+        uint basis_12;
         uint fractal_2;
-        uint seed_19;
-        float3 position_4;
+        uint seed_20;
+        float3 position_6;
         float3 s_diff_position_2;
-        if(_S831)
+        if(_S910)
         {
             if(sampleIndex_2 == int(0))
             {
-                basis_5 = 2U;
+                basis_12 = 2U;
                 fractal_2 = 0U;
                 positionScale_0 = 1.0f;
-                position_4 = p_0;
+                position_6 = p_1;
                 s_diff_position_2 = s_diff_p_0;
             }
             else
             {
-                basis_5 = params_1.BasisType_0;
-                fractal_2 = params_1.Fractal_0;
+                basis_12 = params_2.BasisType_0;
+                fractal_2 = params_2.Fractal_0;
                 positionScale_0 = 4.0f;
-                position_4 = position_3;
-                s_diff_position_2 = _S834;
+                position_6 = position_5;
+                s_diff_position_2 = _S913;
             }
-            seed_19 = params_1.Seed_0;
+            seed_20 = params_2.Seed_0;
         }
         else
         {
-            if(_S833)
+            if(_S912)
             {
-                bool _S840 = sampleIndex_2 == int(0);
-                if(_S840)
+                bool _S919 = sampleIndex_2 == int(0);
+                if(_S919)
                 {
-                    basis_5 = 0U;
+                    basis_12 = 0U;
                 }
                 else
                 {
-                    basis_5 = 1U;
+                    basis_12 = 1U;
                 }
-                if(_S840)
+                if(_S919)
                 {
-                    position_4 = _S836;
+                    position_6 = _S915;
                 }
                 else
                 {
-                    position_4 = _S838;
+                    position_6 = _S917;
                 }
-                float3 position_5 = p_0 + position_4;
+                float3 position_7 = p_1 + position_6;
                 if(sampleIndex_2 == int(1))
                 {
-                    fractal_2 = seed_18;
+                    fractal_2 = seed_19;
                 }
                 else
                 {
-                    fractal_2 = params_1.Seed_0;
+                    fractal_2 = params_2.Seed_0;
                 }
-                uint _S841 = basis_5;
-                uint _S842 = fractal_2;
-                basis_5 = params_1.BasisType_0;
-                fractal_2 = _S841;
-                position_4 = position_5;
-                seed_19 = _S842;
+                uint _S920 = basis_12;
+                uint _S921 = fractal_2;
+                basis_12 = params_2.BasisType_0;
+                fractal_2 = _S920;
+                position_6 = position_7;
+                seed_20 = _S921;
             }
             else
             {
-                if(_S835)
+                if(_S914)
                 {
                     if(sampleIndex_2 == int(1))
                     {
-                        basis_5 = 2U;
-                        fractal_2 = seed_17;
+                        basis_12 = 2U;
+                        fractal_2 = seed_18;
                     }
                     else
                     {
-                        basis_5 = params_1.BasisType_0;
-                        fractal_2 = params_1.Seed_0;
+                        basis_12 = params_2.BasisType_0;
+                        fractal_2 = params_2.Seed_0;
                     }
-                    uint _S843 = fractal_2;
+                    uint _S922 = fractal_2;
                     fractal_2 = 0U;
-                    seed_19 = _S843;
+                    seed_20 = _S922;
                 }
                 else
                 {
-                    basis_5 = params_1.BasisType_0;
-                    fractal_2 = params_1.Fractal_0;
-                    seed_19 = params_1.Seed_0;
+                    basis_12 = params_2.BasisType_0;
+                    fractal_2 = params_2.Fractal_0;
+                    seed_20 = params_2.Seed_0;
                 }
-                position_4 = p_0;
+                position_6 = p_1;
             }
             positionScale_0 = 1.0f;
             s_diff_position_2 = s_diff_p_0;
         }
-        DiffPair_vectorx3Cfloatx2C3x3E_0 _S844 = { position_4, s_diff_position_2 };
-        DiffPair_float_0 _S845 = s_fwd_TextureNoise_Noise_0(_S844, basis_5, fractal_2, seed_19, _S832, 0.0f, derivativeFootprint_2 * positionScale_0);
-        noiseValues_0[sampleIndex_2] = _S845.primal_0;
-        s_diff_noiseValues_0[sampleIndex_2] = _S845.differential_0;
+        DiffPair_vectorx3Cfloatx2C3x3E_0 _S923 = { position_6, s_diff_position_2 };
+        DiffPair_float_0 _S924 = s_fwd_TextureNoise_Noise_0(_S923, basis_12, fractal_2, seed_20, _S911, 0.0f, derivativeFootprint_2 * positionScale_0);
+        noiseValues_0[sampleIndex_2] = _S924.primal_0;
+        s_diff_noiseValues_0[sampleIndex_2] = _S924.differential_0;
         sampleIndex_2 = sampleIndex_2 + int(1);
     }
     float s_diff_value_4;
-    switch(params_1.Kind_0)
+    switch(params_2.Kind_0)
     {
     case 11U:
         {
-            DiffPair_vectorx3Cfloatx2C2x3E_0 _S846 = { dpuv_1.primal_0, dpuv_1.differential_0 };
-            DiffPair_float_0 _S847 = s_fwd_ProceduralTexture_GeometricMask_0(params_1, _S846);
-            positionScale_0 = _S847.primal_0;
-            s_diff_value_4 = _S847.differential_0;
+            DiffPair_vectorx3Cfloatx2C2x3E_0 _S925 = { dpuv_1.primal_0, dpuv_1.differential_0 };
+            DiffPair_float_0 _S926 = s_fwd_ProceduralTexture_GeometricMask_0(params_2, _S925);
+            positionScale_0 = _S926.primal_0;
+            s_diff_value_4 = _S926.differential_0;
             break;
         }
     case 1U:
         {
-            float _S848 = floor(params_1.RingCount_0 + 0.5f);
-            DiffPair_float_0 _S849 = { (dpuv_1.primal_0.x * _S848 + noiseValues_0.x * params_1.Turbulence_0) * 2.0f * 3.14159274101257324f, (dpuv_1.differential_0.x * _S848 + s_diff_noiseValues_0.x * params_1.Turbulence_0) * 2.0f * 3.14159274101257324f };
-            DiffPair_float_0 _S850 = NoiseSecantSinForward_0(_S849);
-            DiffPair_float_0 _S851 = { 0.5f + 0.5f * _S850.primal_0, _S850.differential_0 * 0.5f };
-            DiffPair_float_0 _S852 = { 0.60000002384185791f, 0.0f };
-            DiffPair_float_0 _S853 = NoiseSecantPowForward_0(_S851, _S852);
-            positionScale_0 = _S853.primal_0;
-            s_diff_value_4 = _S853.differential_0;
+            float _S927 = floor(params_2.RingCount_0 + 0.5f);
+            DiffPair_float_0 _S928 = { (dpuv_1.primal_0.x * _S927 + noiseValues_0.x * params_2.Turbulence_0) * 2.0f * 3.14159274101257324f, (dpuv_1.differential_0.x * _S927 + s_diff_noiseValues_0.x * params_2.Turbulence_0) * 2.0f * 3.14159274101257324f };
+            DiffPair_float_0 _S929 = NoiseSecantSinForward_0(_S928);
+            DiffPair_float_0 _S930 = { 0.5f + 0.5f * _S929.primal_0, _S929.differential_0 * 0.5f };
+            DiffPair_float_0 _S931 = { 0.60000002384185791f, 0.0f };
+            DiffPair_float_0 _S932 = NoiseSecantPowForward_0(_S930, _S931);
+            positionScale_0 = _S932.primal_0;
+            s_diff_value_4 = _S932.differential_0;
             break;
         }
     case 2U:
         {
-            DiffPair_vectorx3Cfloatx2C2x3E_0 _S854 = { dpuv_1.primal_0 - 0.5f, dpuv_1.differential_0 };
-            DiffPair_float_0 _S855 = s_fwd_length_impl_0(_S854);
-            DiffPair_float_0 _S856 = { _S855.primal_0 * params_1.RingCount_0 * 2.0f + noiseValues_0.x * params_1.Turbulence_0 * 0.5f, _S855.differential_0 * params_1.RingCount_0 * 2.0f + s_diff_noiseValues_0.x * params_1.Turbulence_0 * 0.5f };
-            DiffPair_float_0 _S857 = _d_frac_0(_S856);
-            DiffPair_float_0 _S858 = { 0.0f, 0.0f };
-            DiffPair_float_0 _S859 = { 0.80000001192092896f, 0.0f };
-            DiffPair_float_0 _S860 = { _S857.primal_0, _S857.differential_0 };
-            DiffPair_float_0 _S861 = NoiseSecantSmoothForward_0(_S858, _S859, _S860);
-            DiffPair_float_0 _S862 = { 0.85000002384185791f, 0.0f };
-            DiffPair_float_0 _S863 = { 1.0f, 0.0f };
-            DiffPair_float_0 _S864 = NoiseSecantSmoothForward_0(_S862, _S863, _S860);
-            float _S865 = 1.0f - _S864.primal_0;
-            float _S866 = _S861.differential_0 * _S865 + (0.0f - _S864.differential_0) * _S861.primal_0;
-            positionScale_0 = _S861.primal_0 * _S865;
-            s_diff_value_4 = _S866;
+            DiffPair_vectorx3Cfloatx2C2x3E_0 _S933 = { dpuv_1.primal_0 - 0.5f, dpuv_1.differential_0 };
+            DiffPair_float_0 _S934 = s_fwd_length_impl_0(_S933);
+            DiffPair_float_0 _S935 = { _S934.primal_0 * params_2.RingCount_0 * 2.0f + noiseValues_0.x * params_2.Turbulence_0 * 0.5f, _S934.differential_0 * params_2.RingCount_0 * 2.0f + s_diff_noiseValues_0.x * params_2.Turbulence_0 * 0.5f };
+            DiffPair_float_0 _S936 = _d_frac_0(_S935);
+            DiffPair_float_0 _S937 = { 0.0f, 0.0f };
+            DiffPair_float_0 _S938 = { 0.80000001192092896f, 0.0f };
+            DiffPair_float_0 _S939 = { _S936.primal_0, _S936.differential_0 };
+            DiffPair_float_0 _S940 = NoiseSecantSmoothForward_0(_S937, _S938, _S939);
+            DiffPair_float_0 _S941 = { 0.85000002384185791f, 0.0f };
+            DiffPair_float_0 _S942 = { 1.0f, 0.0f };
+            DiffPair_float_0 _S943 = NoiseSecantSmoothForward_0(_S941, _S942, _S939);
+            float _S944 = 1.0f - _S943.primal_0;
+            float _S945 = _S940.differential_0 * _S944 + (0.0f - _S943.differential_0) * _S940.primal_0;
+            positionScale_0 = _S940.primal_0 * _S944;
+            s_diff_value_4 = _S945;
             break;
         }
     case 3U:
         {
-            DiffPair_float_0 _S867 = { noiseValues_0.x * 0.60000002384185791f + noiseValues_0.y * 0.40000000596046448f, s_diff_noiseValues_0.x * 0.60000002384185791f + s_diff_noiseValues_0.y * 0.40000000596046448f };
-            DiffPair_float_0 _S868 = NoiseSecantSaturateForward_0(_S867);
-            if((_S868.primal_0) > 0.62000000476837158f)
+            DiffPair_float_0 _S946 = { noiseValues_0.x * 0.60000002384185791f + noiseValues_0.y * 0.40000000596046448f, s_diff_noiseValues_0.x * 0.60000002384185791f + s_diff_noiseValues_0.y * 0.40000000596046448f };
+            DiffPair_float_0 _S947 = NoiseSecantSaturateForward_0(_S946);
+            if((_S947.primal_0) > 0.62000000476837158f)
             {
                 positionScale_0 = 1.0f;
                 s_diff_value_4 = 0.0f;
             }
             else
             {
-                if((_S868.primal_0) < 0.30000001192092896f)
+                if((_S947.primal_0) < 0.30000001192092896f)
                 {
                     positionScale_0 = 0.0f;
                     s_diff_value_4 = 0.0f;
                 }
                 else
                 {
-                    positionScale_0 = _S868.primal_0;
-                    s_diff_value_4 = _S868.differential_0;
+                    positionScale_0 = _S947.primal_0;
+                    s_diff_value_4 = _S947.differential_0;
                 }
             }
             break;
         }
     case 4U:
         {
-            bool _S869 = (params_1.Tileable_0) != 0U;
-            int period_15;
-            if(_S869)
+            bool _S948 = (params_2.Tileable_0) != 0U;
+            int period_17;
+            if(_S948)
             {
-                period_15 = NoiseSecantMax_0(int(1), int(floor(params_1.Frequency_0 + 0.5f)));
+                period_17 = NoiseSecantMax_0(int(1), int(floor(params_2.Frequency_0 + 0.5f)));
             }
             else
             {
-                period_15 = int(0);
+                period_17 = int(0);
             }
-            if(_S869)
+            if(_S948)
             {
-                positionScale_0 = float(period_15);
+                positionScale_0 = float(period_17);
             }
             else
             {
-                positionScale_0 = params_1.Frequency_0;
+                positionScale_0 = params_2.Frequency_0;
             }
-            DiffPair_vectorx3Cfloatx2C3x3E_0 _S870 = { p_0 * positionScale_0, s_diff_p_0 * positionScale_0 };
-            DiffPair_vectorx3Cfloatx2C2x3E_0 _S871 = s_fwd_TextureNoise_Worley_0(_S870, params_1.Seed_0, period_15);
-            DiffPair_float_0 _S872 = { (_S871.primal_0.y - _S871.primal_0.x) * 3.0f, (_S871.differential_0.y - _S871.differential_0.x) * 3.0f };
-            DiffPair_float_0 _S873 = NoiseSecantSaturateForward_0(_S872);
-            positionScale_0 = _S873.primal_0;
-            s_diff_value_4 = _S873.differential_0;
+            DiffPair_vectorx3Cfloatx2C3x3E_0 _S949 = { p_1 * positionScale_0, s_diff_p_0 * positionScale_0 };
+            DiffPair_vectorx3Cfloatx2C2x3E_0 _S950 = s_fwd_TextureNoise_Worley_0(_S949, params_2.Seed_0, period_17);
+            DiffPair_float_0 _S951 = { (_S950.primal_0.y - _S950.primal_0.x) * 3.0f, (_S950.differential_0.y - _S950.differential_0.x) * 3.0f };
+            DiffPair_float_0 _S952 = NoiseSecantSaturateForward_0(_S951);
+            positionScale_0 = _S952.primal_0;
+            s_diff_value_4 = _S952.differential_0;
             break;
         }
     case 5U:
         {
-            float2 _S874 = float2(int2(params_1.BricksX_0, params_1.BricksY_0));
-            float2 brick_0 = dpuv_1.primal_0 * _S874;
-            float2 _S875 = dpuv_1.differential_0 * _S874;
-            float _S876 = brick_0.y;
-            int row_0 = int(floor(_S876));
+            float2 _S953 = float2(int2(params_2.BricksX_0, params_2.BricksY_0));
+            float2 brick_0 = dpuv_1.primal_0 * _S953;
+            float2 _S954 = dpuv_1.differential_0 * _S953;
+            float _S955 = brick_0.y;
+            int row_0 = int(floor(_S955));
             float shifted_0 = brick_0.x + float(row_0 & int(1)) * 0.5f;
-            DiffPair_float_0 _S877 = { shifted_0, _S875.x };
-            DiffPair_float_0 _S878 = _d_frac_0(_S877);
-            DiffPair_float_0 _S879 = { _S876, _S875.y };
-            DiffPair_float_0 _S880 = _d_frac_0(_S879);
-            DiffPair_float_0 _S881 = { _S878.primal_0, _S878.differential_0 };
-            DiffPair_float_0 _S882 = { 1.0f - _S878.primal_0, 0.0f - _S878.differential_0 };
-            DiffPair_float_0 _S883 = NoiseSecantMinForward_0(_S881, _S882);
-            DiffPair_float_0 _S884 = { 0.0f, 0.0f };
-            DiffPair_float_0 _S885 = { params_1.Mortar_0 * float(params_1.BricksX_0) * 0.5f, 0.0f };
-            DiffPair_float_0 _S886 = { _S883.primal_0, _S883.differential_0 };
-            DiffPair_float_0 _S887 = NoiseSecantSmoothForward_0(_S884, _S885, _S886);
-            DiffPair_float_0 _S888 = { _S880.primal_0, _S880.differential_0 };
-            DiffPair_float_0 _S889 = { 1.0f - _S880.primal_0, 0.0f - _S880.differential_0 };
-            DiffPair_float_0 _S890 = NoiseSecantMinForward_0(_S888, _S889);
-            DiffPair_float_0 _S891 = { params_1.Mortar_0 * float(params_1.BricksY_0) * 0.5f, 0.0f };
-            DiffPair_float_0 _S892 = { _S890.primal_0, _S890.differential_0 };
-            DiffPair_float_0 _S893 = NoiseSecantSmoothForward_0(_S884, _S891, _S892);
-            DiffPair_float_0 _S894 = { _S887.primal_0, _S887.differential_0 };
-            DiffPair_float_0 _S895 = { _S893.primal_0, _S893.differential_0 };
-            DiffPair_float_0 _S896 = NoiseSecantMinForward_0(_S894, _S895);
-            int _S897 = TextureNoise_Wrap_0(int(floor(shifted_0)), NoiseSecantMax_0(params_1.BricksX_0, int(1)));
-            int _S898 = TextureNoise_Wrap_0(row_0, NoiseSecantMax_0(params_1.BricksY_0, int(1)));
-            float _S899 = 0.60000002384185791f + 0.40000000596046448f * TextureNoise_Unit_0(TextureNoise_Hash3_0(int3(_S897, _S898, int(0)), params_1.Seed_0));
-            float _S900 = _S896.primal_0 * _S899;
-            float _S901 = 0.85000002384185791f + 0.15000000596046448f * noiseValues_0.x;
-            float _S902 = _S896.differential_0 * _S899 * _S901 + s_diff_noiseValues_0.x * 0.15000000596046448f * _S900;
-            positionScale_0 = _S900 * _S901;
-            s_diff_value_4 = _S902;
+            DiffPair_float_0 _S956 = { shifted_0, _S954.x };
+            DiffPair_float_0 _S957 = _d_frac_0(_S956);
+            DiffPair_float_0 _S958 = { _S955, _S954.y };
+            DiffPair_float_0 _S959 = _d_frac_0(_S958);
+            DiffPair_float_0 _S960 = { _S957.primal_0, _S957.differential_0 };
+            DiffPair_float_0 _S961 = { 1.0f - _S957.primal_0, 0.0f - _S957.differential_0 };
+            DiffPair_float_0 _S962 = NoiseSecantMinForward_0(_S960, _S961);
+            DiffPair_float_0 _S963 = { 0.0f, 0.0f };
+            DiffPair_float_0 _S964 = { params_2.Mortar_0 * float(params_2.BricksX_0) * 0.5f, 0.0f };
+            DiffPair_float_0 _S965 = { _S962.primal_0, _S962.differential_0 };
+            DiffPair_float_0 _S966 = NoiseSecantSmoothForward_0(_S963, _S964, _S965);
+            DiffPair_float_0 _S967 = { _S959.primal_0, _S959.differential_0 };
+            DiffPair_float_0 _S968 = { 1.0f - _S959.primal_0, 0.0f - _S959.differential_0 };
+            DiffPair_float_0 _S969 = NoiseSecantMinForward_0(_S967, _S968);
+            DiffPair_float_0 _S970 = { params_2.Mortar_0 * float(params_2.BricksY_0) * 0.5f, 0.0f };
+            DiffPair_float_0 _S971 = { _S969.primal_0, _S969.differential_0 };
+            DiffPair_float_0 _S972 = NoiseSecantSmoothForward_0(_S963, _S970, _S971);
+            DiffPair_float_0 _S973 = { _S966.primal_0, _S966.differential_0 };
+            DiffPair_float_0 _S974 = { _S972.primal_0, _S972.differential_0 };
+            DiffPair_float_0 _S975 = NoiseSecantMinForward_0(_S973, _S974);
+            int _S976 = TextureNoise_Wrap_0(int(floor(shifted_0)), NoiseSecantMax_0(params_2.BricksX_0, int(1)));
+            int _S977 = TextureNoise_Wrap_0(row_0, NoiseSecantMax_0(params_2.BricksY_0, int(1)));
+            float _S978 = 0.60000002384185791f + 0.40000000596046448f * TextureNoise_Unit_0(TextureNoise_Hash3_0(int3(_S976, _S977, int(0)), params_2.Seed_0));
+            float _S979 = _S975.primal_0 * _S978;
+            float _S980 = 0.85000002384185791f + 0.15000000596046448f * noiseValues_0.x;
+            float _S981 = _S975.differential_0 * _S978 * _S980 + s_diff_noiseValues_0.x * 0.15000000596046448f * _S979;
+            positionScale_0 = _S979 * _S980;
+            s_diff_value_4 = _S981;
             break;
         }
     case 6U:
         {
-            float _S903 = float(params_1.BricksX_0);
-            if(((int(floor(dpuv_1.primal_0.x * _S903)) + int(floor(dpuv_1.primal_0.y * _S903))) & int(1)) != int(0))
+            float _S982 = float(params_2.BricksX_0);
+            if(((int(floor(dpuv_1.primal_0.x * _S982)) + int(floor(dpuv_1.primal_0.y * _S982))) & int(1)) != int(0))
             {
                 noiseCount_0 = int(1);
             }
@@ -3272,54 +3776,91 @@ DiffPair_float_0 s_fwd_ProceduralTexture_Scalar_0(ProceduralTexture_Parameters_0
         }
     case 7U:
         {
-            DiffPair_float_0 _S904 = { noiseValues_0.x, s_diff_noiseValues_0.x };
-            DiffPair_float_0 _S905 = { noiseValues_0.y, s_diff_noiseValues_0.y };
-            DiffPair_float_0 _S906 = { params_1.Choppiness_0, 0.0f };
-            DiffPair_float_0 _S907 = _d_lerp_0(_S904, _S905, _S906);
-            if((params_1.Choppiness_0) < 0.0f)
+            DiffPair_float_0 _S983 = { noiseValues_0.x, s_diff_noiseValues_0.x };
+            DiffPair_float_0 _S984 = { noiseValues_0.y, s_diff_noiseValues_0.y };
+            DiffPair_float_0 _S985 = { params_2.Choppiness_0, 0.0f };
+            DiffPair_float_0 _S986 = _d_lerp_1(_S983, _S984, _S985);
+            if((params_2.Choppiness_0) < 0.0f)
             {
-                _S830 = true;
+                _S909 = true;
             }
             else
             {
-                _S830 = (params_1.Choppiness_0) > 1.0f;
+                _S909 = (params_2.Choppiness_0) > 1.0f;
             }
-            DiffPair_float_0 _S908 = { _S907.primal_0, _S907.differential_0 };
-            DiffPair_float_0 _S909 = NoiseSaturateRangeForward_0(_S908, _S830);
-            positionScale_0 = _S909.primal_0;
-            s_diff_value_4 = _S909.differential_0;
+            DiffPair_float_0 _S987 = { _S986.primal_0, _S986.differential_0 };
+            DiffPair_float_0 _S988 = NoiseSaturateRangeForward_0(_S987, _S909);
+            positionScale_0 = _S988.primal_0;
+            s_diff_value_4 = _S988.differential_0;
             break;
         }
     case 8U:
         {
-            float _S910 = 1.0f - params_1.Coverage_0;
-            float _S911 = params_1.CloudSoftness_0 * 0.5f;
-            DiffPair_float_0 _S912 = { _S910 - _S911, 0.0f };
-            DiffPair_float_0 _S913 = { _S910 + _S911, 0.0f };
-            DiffPair_float_0 _S914 = { noiseValues_0.x * 0.64999997615814209f + (1.0f - noiseValues_0.y) * 0.34999999403953552f, s_diff_noiseValues_0.x * 0.64999997615814209f + (0.0f - s_diff_noiseValues_0.y) * 0.34999999403953552f };
-            DiffPair_float_0 _S915 = NoiseSecantSmoothForward_0(_S912, _S913, _S914);
-            positionScale_0 = _S915.primal_0;
-            s_diff_value_4 = _S915.differential_0;
+            float _S989 = 1.0f - params_2.Coverage_0;
+            float _S990 = params_2.CloudSoftness_0 * 0.5f;
+            DiffPair_float_0 _S991 = { _S989 - _S990, 0.0f };
+            DiffPair_float_0 _S992 = { _S989 + _S990, 0.0f };
+            DiffPair_float_0 _S993 = { noiseValues_0.x * 0.64999997615814209f + (1.0f - noiseValues_0.y) * 0.34999999403953552f, s_diff_noiseValues_0.x * 0.64999997615814209f + (0.0f - s_diff_noiseValues_0.y) * 0.34999999403953552f };
+            DiffPair_float_0 _S994 = NoiseSecantSmoothForward_0(_S991, _S992, _S993);
+            positionScale_0 = _S994.primal_0;
+            s_diff_value_4 = _S994.differential_0;
             break;
         }
     default:
         {
-            float _S916 = s_diff_noiseValues_0.x;
+            float _S995 = s_diff_noiseValues_0.x;
             positionScale_0 = noiseValues_0.x;
-            s_diff_value_4 = _S916;
+            s_diff_value_4 = _S995;
             break;
         }
     }
-    DiffPair_float_0 _S917 = { params_1.Contrast_0, 0.0f };
-    DiffPair_float_0 _S918 = { params_1.Bias_0, 0.0f };
-    DiffPair_float_0 _S919 = { (positionScale_0 - 0.5f) * params_1.Contrast_0 + 0.5f + params_1.Bias_0, s_diff_value_4 * params_1.Contrast_0 };
-    DiffPair_float_0 _S920 = NoiseSaturateRangeForward_0(_S919, (0.5f * NoiseSecantAbsForward_0(_S917).primal_0 + NoiseSecantAbsForward_0(_S918).primal_0) > 0.5f);
-    DiffPair_float_0 _S921 = { _S920.primal_0, _S920.differential_0 };
-    return _S921;
+    DiffPair_float_0 _S996 = { params_2.Contrast_0, 0.0f };
+    DiffPair_float_0 _S997 = { params_2.Bias_0, 0.0f };
+    DiffPair_float_0 _S998 = { (positionScale_0 - 0.5f) * params_2.Contrast_0 + 0.5f + params_2.Bias_0, s_diff_value_4 * params_2.Contrast_0 };
+    DiffPair_float_0 _S999 = NoiseSaturateRangeForward_0(_S998, (0.5f * NoiseSecantAbsForward_0(_S996).primal_0 + NoiseSecantAbsForward_0(_S997).primal_0) > 0.5f);
+    DiffPair_float_0 _S1000 = { _S999.primal_0, _S999.differential_0 };
+    return _S1000;
 }
 
-float3 ProceduralTextureValueGradient_0(ProceduralTexture_Parameters_0 params_2, float2 uv_0, float2 footprint_2)
+float3 ProceduralTextureValueGradient_0(ProceduralTexture_Parameters_0 params_3, float2 uv_1, float2 footprint_4)
 {
+    bool _S1001;
+    if((params_3.Kind_0) == 0U)
+    {
+        if((params_3.BasisType_0) == 0U)
+        {
+            _S1001 = true;
+        }
+        else
+        {
+            _S1001 = (params_3.BasisType_0) == 1U;
+        }
+    }
+    else
+    {
+        _S1001 = false;
+    }
+    if(_S1001)
+    {
+        if((params_3.Fractal_0) == 6U)
+        {
+            _S1001 = true;
+        }
+        else
+        {
+            _S1001 = (params_3.Fractal_0) == 0U;
+        }
+    }
+    else
+    {
+        _S1001 = false;
+    }
+    [branch]
+    if(_S1001)
+    {
+        float3 _S1002 = LatticeTextureValueGradient_0(params_3, uv_1, footprint_4);
+        return _S1002;
+    }
     float3 result_2 = float3((int3)int(0));
     int axis_0 = int(0);
     [loop]
@@ -3332,9 +3873,9 @@ float3 ProceduralTextureValueGradient_0(ProceduralTexture_Parameters_0 params_2,
         {
             break;
         }
-        bool _S922 = axis_0 == int(0);
+        bool _S1003 = axis_0 == int(0);
         float2 direction_0;
-        if(_S922)
+        if(_S1003)
         {
             direction_0 = float2(1.0f, 0.0f);
         }
@@ -3343,17 +3884,17 @@ float3 ProceduralTextureValueGradient_0(ProceduralTexture_Parameters_0 params_2,
             direction_0 = float2(0.0f, 1.0f);
         }
         float halfStep_0;
-        if(_S922)
+        if(_S1003)
         {
-            halfStep_0 = footprint_2.x;
+            halfStep_0 = footprint_4.x;
         }
         else
         {
-            halfStep_0 = footprint_2.y;
+            halfStep_0 = footprint_4.y;
         }
         NoiseSecantHalfStep_0 = halfStep_0;
-        DiffPair_vectorx3Cfloatx2C2x3E_0 _S923 = { uv_0, direction_0 };
-        DiffPair_float_0 evaluated_0 = s_fwd_ProceduralTexture_Scalar_0(params_2, _S923, halfStep_0);
+        DiffPair_vectorx3Cfloatx2C2x3E_0 _S1004 = { uv_1, direction_0 };
+        DiffPair_float_0 evaluated_0 = s_fwd_ProceduralTexture_Scalar_0(params_3, _S1004, halfStep_0);
         result_2[int(0)] = evaluated_0.primal_0;
         result_2[int(1) + axis_0] = evaluated_0.differential_0;
         axis_0 = axis_0 + int(1);

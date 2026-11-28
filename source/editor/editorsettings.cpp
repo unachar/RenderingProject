@@ -1766,6 +1766,7 @@ bool ImGuiManager::PersistentSettings(ostream* output, const string& key, const 
     auto& cloud = CloudRenderer::GetSettings();
     field("cloud.Enabled", cloud.Enabled, 0, 1);
     field("cloud.CastShadows", cloud.CastShadows, 0, 1);
+    field("cloud.MetersPerWorldUnit", cloud.MetersPerWorldUnit, 0.1, 1000);
     field("cloud.BottomHeight", cloud.BottomHeight, -1000000, 1000000);
     field("cloud.TopHeight", cloud.TopHeight, -1000000, 1000000);
     field("cloud.Coverage", cloud.Coverage, -1000000, 1000000);
@@ -1775,6 +1776,15 @@ bool ImGuiManager::PersistentSettings(ostream* output, const string& key, const 
     field("cloud.DetailStrength", cloud.DetailStrength, -1000000, 1000000);
     field("cloud.LayerCount", cloud.LayerCount, 1, CloudSettings::MaxLayers);
     field("cloud.LayerEnabled", cloud.LayerEnabled, 0, 1);
+    const auto visitCondensation = [&](const string& prefix, CloudLayerSettings::CondensationSettings& settings) {
+        field((prefix + "Enabled").c_str(), settings.Enabled, 0, 1);
+        field((prefix + "TemperatureCelsius").c_str(), settings.TemperatureCelsius, -20, 45);
+        field((prefix + "RelativeHumidityPercent").c_str(), settings.RelativeHumidityPercent, 0, 100);
+        field((prefix + "PressureHectopascals").c_str(), settings.PressureHectopascals, 500, 1100);
+        field((prefix + "SourceWorldHeight").c_str(), settings.SourceWorldHeight, -10000, 10000);
+        field((prefix + "AvailableLiftMeters").c_str(), settings.AvailableLiftMeters, 0, 6000);
+    };
+    visitCondensation("cloud.Condensation.", cloud.Condensation);
     for (int index = 1; index < CloudSettings::MaxLayers; ++index)
     {
         auto& layer = cloud.Layer(index);
@@ -1787,6 +1797,7 @@ bool ImGuiManager::PersistentSettings(ostream* output, const string& key, const 
         field((prefix + "BaseScale").c_str(), layer.BaseScale, -1000000, 1000000);
         field((prefix + "DetailScale").c_str(), layer.DetailScale, -1000000, 1000000);
         field((prefix + "DetailStrength").c_str(), layer.DetailStrength, -1000000, 1000000);
+        visitCondensation(prefix + "Condensation.", layer.Condensation);
     }
     field("cloud.Extinction", cloud.Extinction, -1000000, 1000000);
     field("cloud.PhaseG", cloud.PhaseG, -1000000, 1000000);

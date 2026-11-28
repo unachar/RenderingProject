@@ -29,6 +29,7 @@ cbuffer RaytracingConstants : register(b0)
 
 #include "../../source/rendering/stablesampling.h"
 #include "Stbn.hlsli"
+#include "RayShadowDifferentials.generated.hlsli"
 
 // マテリアル対応の影レイ（Masked はアルファテストで遮る。半透明は通し、色付き透過率はライティングで掛ける）。
 // 表はルート引数 12（space12〜14）。Stability.w = 表のインスタンス数（0 = 無効）
@@ -111,11 +112,16 @@ float TraceHitDistance(float3 origin, float3 direction, float distance, bool clo
 #endif
     float4 normalSample = Normal.Load(int3(pixel, 0));
     float3 normal = normalize(normalSample.xyz * 2.0f - 1.0f);
-    // Homogeneous subtraction gives the camera ray for perspective and orthographic views.
-    float4 nearPoint = mul(float4(uv.x * 2 - 1, 1 - uv.y * 2, 1, 1), InvViewProjection);
-    float4 farPoint = mul(float4(uv.x * 2 - 1, 1 - uv.y * 2, 0, 1), InvViewProjection);
-    float3 viewDirection = normalize(nearPoint.xyz * farPoint.w - farPoint.xyz * nearPoint.w);
-    float3 origin = position + viewDirection * max(-normalSample.a, 0.0f) + normal * Distances.z;
+    float3 origin = position;
+    // Only displaced receivers need the camera ray. Evaluate the depth
+    // differential at the far endpoint to avoid cancellation in reverse Z.
+    [branch] if (normalSample.a < 0.0f)
+    {
+        float4 farPoint = mul(float4(uv.x * 2 - 1, 1 - uv.y * 2, 0, 1), InvViewProjection);
+        float3 viewDirection = RayShadowDifferentials::RayDirection(farPoint, InvViewProjection[2]);
+        origin += viewDirection * -normalSample.a;
+    }
+    origin += normal * Distances.z;
     float3 tangent = Tangent(normal);
     float3 bitangent = cross(normal, tangent);
     const bool sunActive = Features.x != 0 && SunDirection.w > 0.5f;

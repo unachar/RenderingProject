@@ -5,6 +5,7 @@
 #include "graphicslog.h"
 #include "proceduralio.h"
 #include "proceduralstudio.h"
+#include "science/cloudthermodynamics.h"
 #include <future>
 #include <DirectXPackedVector.h>
 #include <cstddef>
@@ -55,6 +56,52 @@ namespace
         UINT Width = 0;
         UINT Height = 0;
     };
+
+    struct CondensationLayer
+    {
+        std::optional<Science::LiftingCondensationLevel> Level;
+        float BottomHeight = 0.0f;
+        float TopHeight = 0.0f;
+
+        bool FormsCloud() const
+        {
+            return Level.has_value() && TopHeight > BottomHeight;
+        }
+    };
+
+    CondensationLayer ResolveCondensation(const CloudLayerSettings::CondensationSettings& settings,
+                                         float metersPerWorldUnit)
+    {
+        CondensationLayer result;
+        result.Level = Science::FindLiftingCondensationLevel(
+            {settings.TemperatureCelsius, settings.RelativeHumidityPercent, settings.PressureHectopascals});
+        if (result.Level)
+        {
+            result.BottomHeight = static_cast<float>(settings.SourceWorldHeight +
+                                                     result.Level->RiseMeters / metersPerWorldUnit);
+            result.TopHeight = settings.SourceWorldHeight + settings.AvailableLiftMeters / metersPerWorldUnit;
+        }
+        return result;
+    }
+
+    XMFLOAT4 ResolveLayerForRendering(const CloudLayerSettings& layer, float metersPerWorldUnit)
+    {
+        float coverage = 0.0f;
+        if (layer.LayerEnabled)
+        {
+            coverage = layer.Coverage;
+        }
+        if (layer.Condensation.Enabled && coverage > 0.0f)
+        {
+            const auto result = ResolveCondensation(layer.Condensation, metersPerWorldUnit);
+            if (result.FormsCloud())
+            {
+                return {result.BottomHeight, result.TopHeight, coverage, layer.Density};
+            }
+            coverage = 0.0f;
+        }
+        return {layer.BottomHeight, layer.TopHeight, coverage, layer.Density};
+    }
 
     CloudSettings g_Settings;
     ComPtr<ID3D12Device> g_Device;
@@ -533,12 +580,7 @@ void CloudRenderer::PrepareLighting(ID3D12GraphicsCommandList* commands, UINT fr
         g_WindZ += g_Settings.WindZ / length * g_Settings.WindSpeed * delta;
     }
     Constants constants{};
-    float firstCoverage = 0;
-    if (g_Settings.LayerEnabled)
-    {
-        firstCoverage = g_Settings.Coverage;
-    }
-    constants.Layer = {g_Settings.BottomHeight, g_Settings.TopHeight, firstCoverage, g_Settings.Density};
+    constants.Layer = ResolveLayerForRendering(g_Settings, g_Settings.MetersPerWorldUnit);
     constants.Shape = {g_Settings.BaseScale, g_Settings.DetailScale, g_Settings.DetailStrength, g_Settings.Extinction};
     constants.Lighting = {g_Settings.PhaseG, g_Settings.AmbientStrength, g_Settings.PowderStrength,
                           g_Settings.JitterStrength};
@@ -556,7 +598,7 @@ void CloudRenderer::PrepareLighting(ID3D12GraphicsCommandList* commands, UINT fr
             continue;
         }
         auto& target = constants.AdditionalLayers[index - 1];
-        target.Layer = {layer.BottomHeight, layer.TopHeight, layer.Coverage, layer.Density};
+        target.Layer = ResolveLayerForRendering(layer, g_Settings.MetersPerWorldUnit);
         target.Shape = {layer.BaseScale, layer.DetailScale, layer.DetailStrength, 0};
         target.Wind = {wrapped(g_WindX * layer.BaseScale), wrapped(g_WindZ * layer.BaseScale),
                        wrapped(g_WindX * layer.DetailScale * 1.15), wrapped(g_WindZ * layer.DetailScale * 1.15)};
@@ -826,6 +868,48 @@ namespace
     }
 } // 名前空間
 
+namespace
+{
+    void DrawCondensationControls(CloudLayerSettings::CondensationSettings& settings, float metersPerWorldUnit)
+    {
+        ImGui::SliderFloat("出発点の気温", &settings.TemperatureCelsius, -20, 45, "%.1f °C",
+                           ImGuiSliderFlags_AlwaysClamp);
+        ImGui::SliderFloat("相対湿度（水面基準）", &settings.RelativeHumidityPercent, 0, 100, "%.1f %%",
+                           ImGuiSliderFlags_AlwaysClamp);
+        ImGui::DragFloat("出発点の気圧", &settings.PressureHectopascals, 1.0f, 500, 1100, "%.1f hPa",
+                         ImGuiSliderFlags_AlwaysClamp);
+        ImGui::DragFloat("出発点の高さ", &settings.SourceWorldHeight, 1.0f, -10000, 10000, "Y = %.1f",
+                         ImGuiSliderFlags_AlwaysClamp);
+        ImGui::DragFloat("上昇できる高さ", &settings.AvailableLiftMeters, 5.0f, 0, 6000, "%.0f m",
+                         ImGuiSliderFlags_AlwaysClamp);
+
+        const auto result = ResolveCondensation(settings, metersPerWorldUnit);
+        if (!result.Level)
+        {
+            if (settings.RelativeHumidityPercent <= 0.0f)
+            {
+                ImGui::TextWrapped("雲なし。空気に水蒸気がありません。");
+            }
+            else
+            {
+                ImGui::TextWrapped("雲なし。液滴モデルの温度範囲内で飽和に達しません。");
+            }
+            return;
+        }
+
+        ImGui::Text("凝結に必要な上昇 %.1f m（%.1f °C）", result.Level->RiseMeters,
+                    result.Level->TemperatureCelsius);
+        if (result.FormsCloud())
+        {
+            ImGui::Text("雲底 Y %.1f  /  雲頂 Y %.1f", result.BottomHeight, result.TopHeight);
+        }
+        else
+        {
+            ImGui::TextWrapped("雲なし。凝結高度より上まで上昇できません。");
+        }
+    }
+}
+
 void CloudRenderer::DrawDebugUI()
 {
     ImGui::Checkbox("Enable clouds", &g_Settings.Enabled);
@@ -836,6 +920,8 @@ void CloudRenderer::DrawDebugUI()
     }
     if (ImGui::TreeNodeEx("Layers", ImGuiTreeNodeFlags_DefaultOpen))
     {
+        ImGui::DragFloat("高度換算（全レイヤー）", &g_Settings.MetersPerWorldUnit, 0.1f, 0.1f, 1000.0f,
+                         "%.2f m / unit", ImGuiSliderFlags_AlwaysClamp);
         int removeIndex = -1;
         for (int index = 0; index < g_Settings.LayerCount; ++index)
         {
@@ -844,8 +930,16 @@ void CloudRenderer::DrawDebugUI()
             if (ImGui::TreeNodeEx("Layer", ImGuiTreeNodeFlags_DefaultOpen, "Layer %d", index + 1))
             {
                 ImGui::Checkbox("Enabled", &layer.LayerEnabled);
-                ImGui::DragFloat("Bottom Height", &layer.BottomHeight, 0.5f);
-                ImGui::DragFloat("Top Height", &layer.TopHeight, 0.5f);
+                ImGui::Checkbox("凝結条件から雲を生成", &layer.Condensation.Enabled);
+                if (layer.Condensation.Enabled)
+                {
+                    DrawCondensationControls(layer.Condensation, g_Settings.MetersPerWorldUnit);
+                }
+                else
+                {
+                    ImGui::DragFloat("Bottom Height", &layer.BottomHeight, 0.5f);
+                    ImGui::DragFloat("Top Height", &layer.TopHeight, 0.5f);
+                }
                 ImGui::SliderFloat("Coverage", &layer.Coverage, 0, 1);
                 ImGui::SliderFloat("Density", &layer.Density, 0, 10);
                 ImGui::DragFloat("Base Scale", &layer.BaseScale, 0.0001f, 0.00001f, 1, "%.5f");
@@ -871,7 +965,7 @@ void CloudRenderer::DrawDebugUI()
             g_Settings.AddLayer();
         }
         ImGui::EndDisabled();
-        ImGui::TextWrapped("Height sets thickness; density sets transparency. Wind and lighting are shared.");
+        ImGui::TextWrapped("凝結モードでは上昇の上限が雲頂になります。被覆率と密度は見た目を調整します。");
         ImGui::TreePop();
     }
     if (ImGui::TreeNode("Wind"))

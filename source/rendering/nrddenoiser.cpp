@@ -12,6 +12,26 @@ namespace
     constexpr UINT kMaxDispatches = 128;
     constexpr nrd::Identifier kIdentifier = 0;
 
+    const wchar_t* DifferentialSigmaShader(const nrd::LibraryDesc& library, const char* identifier)
+    {
+        // The adapted spatial shaders use the resources and constants of NRD 4.17.3.
+        if (library.versionMajor != 4 || library.versionMinor != 17 || library.versionBuild != 3 ||
+            library.normalEncoding != nrd::NormalEncoding::R10_G10_B10_A2_UNORM ||
+            library.roughnessEncoding != nrd::RoughnessEncoding::LINEAR)
+        {
+            return nullptr;
+        }
+        if (strcmp(identifier, "SIGMA_Blur.cs.hlsl|TRANSLUCENCY=0|FIRST_PASS=1") == 0)
+        {
+            return L"shader/hlsl/build/SigmaDifferentialBlur1.cso";
+        }
+        if (strcmp(identifier, "SIGMA_Blur.cs.hlsl|TRANSLUCENCY=0|FIRST_PASS=0") == 0)
+        {
+            return L"shader/hlsl/build/SigmaDifferentialBlur0.cso";
+        }
+        return nullptr;
+    }
+
     DXGI_FORMAT ToDxgi(nrd::Format format)
     {
         constexpr DXGI_FORMAT formats[] = {DXGI_FORMAT_R8_UNORM,
@@ -253,15 +273,32 @@ struct NrdDenoiser::Impl
             return false;
         }
         Pipelines.resize(description.pipelinesNum);
+        const auto* library = nrd::GetLibraryDesc();
         for (UINT index = 0; index < description.pipelinesNum; ++index)
         {
-            const auto shader = description.pipelines[index].computeShaderDXIL;
+            const auto& pipelineDescription = description.pipelines[index];
+            const auto shader = pipelineDescription.computeShaderDXIL;
             if (!shader.bytecode || !shader.size)
             {
                 return false;
             }
             D3D12_COMPUTE_PIPELINE_STATE_DESC pipeline{};
             pipeline.pRootSignature = Root.Get();
+            if (signal == NrdSignal::Shadow && library)
+            {
+                const wchar_t* path = DifferentialSigmaShader(*library, pipelineDescription.shaderIdentifier);
+                ComPtr<ID3DBlob> optimized;
+                if (path && SUCCEEDED(D3DReadFileToBlob(path, &optimized)))
+                {
+                    pipeline.CS = {optimized->GetBufferPointer(), optimized->GetBufferSize()};
+                    if (SUCCEEDED(Device->CreateComputePipelineState(&pipeline, IID_PPV_ARGS(&Pipelines[index]))))
+                    {
+                        WriteGraphicsLog("NRD: Slang SIGMA spatial shader active (%s)\n",
+                                         pipelineDescription.shaderIdentifier);
+                        continue;
+                    }
+                }
+            }
             pipeline.CS = {shader.bytecode, static_cast<SIZE_T>(shader.size)};
             if (FAILED(Device->CreateComputePipelineState(&pipeline, IID_PPV_ARGS(&Pipelines[index]))))
             {
@@ -596,6 +633,9 @@ struct NrdDenoiser::Impl
             commands->SetComputeRootConstantBufferView(0, Constants->GetGPUVirtualAddress() + constantOffset);
             commands->SetComputeRootDescriptorTable(1, gpu(0));
             commands->SetComputeRootDescriptorTable(2, gpu(SrvCount));
+            const bool sigmaSpatial = Signal == NrdSignal::Shadow &&
+                                      std::string_view(pipeline.shaderIdentifier).starts_with("SIGMA_Blur.cs.hlsl|");
+            RenderProfiler::ScopedEvent spatialProfile(sigmaSpatial ? "DXR Shadow SIGMA Spatial" : nullptr, commands);
             commands->Dispatch(dispatch.gridWidth, dispatch.gridHeight, 1);
         }
         Constants->Unmap(0, nullptr);

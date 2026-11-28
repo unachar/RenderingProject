@@ -26,7 +26,7 @@ struct Parameters
 };
 
 // Enum values mirror proceduralstudio.h; GPU parity tests exercise every supported value.
-static const uint TextureMarble = 1, TextureWood = 2, TextureGranite = 3, TextureVoronoi = 4;
+static const uint TextureFractalNoise = 0, TextureMarble = 1, TextureWood = 2, TextureGranite = 3, TextureVoronoi = 4;
 static const uint TextureBrick = 5, TextureChecker = 6, TextureWater = 7, TextureCloud = 8;
 static const uint TextureGeometric = 11;
 static const uint OutputColor = 0;
@@ -382,7 +382,7 @@ float3 CachedColor(Parameters params, float2 uv)
 
 }
 
-// Slang の自動微分で生成した ProceduralTexture::ValueGradient（値と uv 勾配を 1 回の前進モード評価×2 で求める）。
+// Slang の自動微分で生成した ProceduralTexture::ValueGradient（値と uv 勾配）。
 // 生成元：shader/slang/ProceduralTextureGradient.slang。生成元のコンパイル中は自分自身を取り込まない。
 #ifndef PROCEDURAL_TEXTURE_GRADIENT_GENERATOR
 #include "ProceduralTextureGradient.generated.hlsli"
@@ -480,7 +480,7 @@ bool UseAutodiffSlope(Parameters params, float2 halfStep)
 }
 
 // Scalar の uv 勾配。halfStep は中心差分の半ステップ（画素フットプリント）で、勾配はこの幅でぼかした値になる。
-// 条件を満たすときは自動微分（評価 2 回分）、満たさないときは従来の中心差分（評価 4 回）で求める。
+// 条件を満たすときは自動微分、満たさないときは従来の中心差分（評価 4 回）で求める。
 float2 Slope(Parameters params, float2 uv, float2 halfStep)
 {
     float2 e = max(abs(halfStep), 0.00001.xx);

@@ -244,8 +244,11 @@ float3 LoadNormal(uint2 pixel)
     }
     const float depth = GBufferDepth.Load(int3(pixel, 0));
     const float3 normal = LoadNormal(pixel);
-    const float3 worldPos = MLWorldPositionFromDepth(pixel, depth);
     const float viewZ = MLViewZFromDepth(depth);
+    const float3 viewPosition = MLViewPositionFromViewZ(pixel, viewZ);
+    // Translation cancels in the plane distance. Transform the plane normal once
+    // so that all taps can use view-space offsets.
+    const float3 viewPlaneNormal = mul((float3x3)MLViewToWorld, normal);
     // 1 ピクセルの大きさ（ワールド）。平面距離の許容をこれに比例させる
     const float pixelFootprint = 2.0f * viewZ / (MLProjection.y * (float)MLScreen.y);
 
@@ -300,9 +303,9 @@ float3 LoadNormal(uint2 pixel)
                 continue;
             }
             const float qDepth = GBufferDepth.Load(int3(q, 0));
-            const float3 qWorld = MLWorldPositionFromDepth(uint2(q), qDepth);
+            const float3 tapViewPosition = MLViewPositionFromViewZ(uint2(q), MLViewZFromDepth(qDepth));
             const float3 qNormal = LoadNormal(uint2(q));
-            const float wPlane = abs(dot(normal, qWorld - worldPos)) * planeScale;
+            const float wPlane = abs(dot(viewPlaneNormal, tapViewPosition - viewPosition)) * planeScale;
             const float wNormal = pow(saturate(dot(normal, qNormal)), PhiNormal);
             const float wLuminance = abs(Luminance(tapColor.rgb) - centerLuminance) * luminanceScale;
             const float w = kernel[abs(x)] * kernel[abs(y)] * wNormal * exp(-wPlane - wLuminance);

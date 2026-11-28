@@ -46,7 +46,7 @@ float2 CloudHeightBounds()
     {
         return CloudLayer.xy;
     }
-    float2 bounds = float2(20000, -10000);
+    float2 bounds = float2(1e30, -1e30);
     [loop] for (uint index = 0; index < CloudQuality.w; ++index)
     {
         float4 layer = GetCloudLayer(index).Layer;

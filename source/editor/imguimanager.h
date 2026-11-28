@@ -72,6 +72,7 @@ class ImGuiManager
     inline static bool m_ShowProceduralWindow = false;
     inline static bool m_ShowProceduralStudioWindow = false;
     inline static bool m_ShowNiagaraWindow = false;
+    inline static bool m_ShowChemistryWindow = false;
     inline static bool m_ShowAnimationPreviewWindow = false;
     inline static bool m_ShowSequencerWindow = true;
     inline static bool m_ShowRaytracingWindow = false;
@@ -247,6 +248,7 @@ class ImGuiManager
     static void DrawMeshOutlineWindow();
     static void DrawMeshShadingWindow();
     static void DrawAtmosphereWindow();
+    static void DrawChemistryWindow();
     static void DrawProceduralWindow();
     static void DrawRaytracingWindow();
     static void DrawProjectSettingsWindow();
