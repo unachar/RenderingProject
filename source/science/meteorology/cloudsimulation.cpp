@@ -1,5 +1,6 @@
 #include "cloudsimulation.h"
 
+#include "science/core/backgroundwork.h"
 #include "science/core/unitsystem.h"
 #include "science/matter/substancedatabase.h"
 
@@ -7,7 +8,6 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
-#include <execution>
 #include <limits>
 #include <numeric>
 
@@ -18,16 +18,23 @@ namespace Science
 
         // ---- 数値スキームの設定（物性値ではない）
         constexpr double MaxTimeStepSeconds = 5.0;
+        // スピンアップ中の上限。熱気泡が育つまでの過渡は表示しないので、精度より速さを取る。
+        // セミラグランジュ移流は無条件安定で、拡散の上限は刻みから決め、降水の落下は分割するので、
+        // 安定性を決めるのは浮力振動（N Δt ≲ 1、対流圏で N ≈ 0.01–0.02 /s）で、12 s なら十分小さい。
+        constexpr double SpinUpMaxTimeStepSeconds = 12.0;
         constexpr double MinTimeStepSeconds = 0.25;
         constexpr double AdvectiveCourantLimit = 1.5; // セミラグランジュ法は無条件安定。精度のための上限
         constexpr int PressureIterations = 60;
         constexpr double OverRelaxation = 1.7;
         constexpr double SpongeStartFraction = 0.75;
         constexpr double SpongeTimescaleSeconds = 200.0;
+        // 水平平均の風を基本場の風へ戻す時定数。LES の大規模強制（地衡風への緩和）でよく使う 30 分程度。
+        constexpr double LargeScaleWindTimescaleSeconds = 1800.0;
         constexpr double SurfaceNoiseKelvin = 0.02;   // 対称性を破る地表の温度ゆらぎ
         constexpr double MaxPendingSeconds = 120.0;
         constexpr double JobBudgetMilliseconds = 80.0;
-        constexpr double SpinUpBudgetMilliseconds = 250.0;
+        // スピンアップ中は途中経過を表示しないので、1 回の Job を長くして Job の合間の待ち時間を減らす。
+        constexpr double SpinUpBudgetMilliseconds = 1000.0;
 
         // ---- Kessler 微物理の係数（Klemp & Wilhelmson 1978、WRF module_mp_kessler と同じ値）
         constexpr double AutoconversionRate = 1.0e-3;      // k₁ [1/s]
@@ -57,12 +64,12 @@ namespace Science
         }
 
         // z 方向の各スライスを並列に処理する。格子の大きさは設定で変わるので、スライス数を受け取る。
+        // 全コアを通常優先度で埋めると主スレッドが周期的に止まるため、低優先度の常駐スレッドで分担する。
         template <class Function>
         void ParallelForSlices(int sliceCount, Function&& function)
         {
-            std::vector<int> slices(static_cast<size_t>(sliceCount));
-            std::iota(slices.begin(), slices.end(), 0);
-            std::for_each(std::execution::par, slices.begin(), slices.end(), function);
+            const std::function<void(int)> body = [&function](int slice) { function(slice); };
+            BackgroundParallelFor::Get().Run(sliceCount, body);
         }
 
         uint16_t FloatToHalf(float value)
@@ -248,6 +255,7 @@ namespace Science
         m_HasLaunched = true;
         m_PendingSeconds = 0.0;
         m_Job = std::async(std::launch::async, [this, input] {
+            const ScopedBackgroundPriority priority;
             RunJob(input);
         });
     }
@@ -265,7 +273,8 @@ namespace Science
         const double budget = spinningUp ? SpinUpBudgetMilliseconds : JobBudgetMilliseconds;
         while (remaining > 0.0)
         {
-            const double stable = StableTimeStep();
+            const bool spinUpStep = remaining > MaxPendingSeconds;
+            const double stable = StableTimeStep(spinUpStep ? SpinUpMaxTimeStepSeconds : MaxTimeStepSeconds);
             // 端数が小さすぎる場合は次の Job へ回し、極端に短い刻みを避ける。
             if (remaining < stable * 0.25)
             {
@@ -301,13 +310,25 @@ namespace Science
         {
             const AtmosphereSample sample = profile.At((y + 0.5) * m_CellMeters);
             m_Base[y] = {sample.TemperatureKelvin, sample.PressurePascals,     sample.DensityKilogramsPerCubicMeter,
-                         sample.PotentialTemperatureKelvin, sample.ExnerFunction, sample.SpecificHumidity};
+                         sample.PotentialTemperatureKelvin, sample.ExnerFunction, sample.SpecificHumidity,
+                         0.0,                               0.0};
         }
+        SetBaseWind(input.Atmosphere);
 
         m_Random.seed(input.Model.Seed);
-        m_VelocityX.Fill(0.0f);
         m_VelocityY.Fill(0.0f);
-        m_VelocityZ.Fill(0.0f);
+        // 水平風は基本場の風（鉛直シア）から始める。
+        for (int z = 0; z < m_SizeZ; ++z)
+        {
+            for (int y = 0; y < m_SizeY; ++y)
+            {
+                for (int x = 0; x < m_SizeX; ++x)
+                {
+                    m_VelocityX.At(x, y, z) = static_cast<float>(m_Base[y].WindX);
+                    m_VelocityZ.At(x, y, z) = static_cast<float>(m_Base[y].WindZ);
+                }
+            }
+        }
         m_Pressure.Fill(0.0f);
         m_CloudWater.Fill(0.0f);
         m_RainWater.Fill(0.0f);
@@ -396,7 +417,7 @@ namespace Science
         m_Initialized = true;
     }
 
-    double CloudSimulation::StableTimeStep() const
+    double CloudSimulation::StableTimeStep(double maxTimeStep) const
     {
         float maximum = 0.0f;
         for (const ScientificField* field : {&m_VelocityX, &m_VelocityY, &m_VelocityZ})
@@ -408,9 +429,9 @@ namespace Science
         }
         if (maximum <= 0.0f)
         {
-            return MaxTimeStepSeconds;
+            return maxTimeStep;
         }
-        return std::clamp(AdvectiveCourantLimit * m_CellMeters / maximum, MinTimeStepSeconds, MaxTimeStepSeconds);
+        return std::clamp(AdvectiveCourantLimit * m_CellMeters / maximum, MinTimeStepSeconds, maxTimeStep);
     }
 
     void CloudSimulation::SampleVelocity(float x, float y, float z, float& u, float& v, float& w) const
@@ -420,14 +441,31 @@ namespace Science
         w = m_VelocityZ.Sample(x, y, z);
     }
 
+    // 一般風と一緒に動く座標系なので、地表の風は 0。上空ほど風下へ向かう風が強まり、シア層の上端より上は一定。
+    // 毎ステップ設定から作り直し、風のシアを変えてもモデルをやり直さずに大規模強制だけを切り替える。
+    void CloudSimulation::SetBaseWind(const AtmosphereSettings& atmosphere)
+    {
+        const double direction = atmosphere.WindDirectionDegrees * Units::Pi / 180.0;
+        const double shearTop = std::max<double>(atmosphere.ShearLayerTopMeters, 1.0);
+        for (int y = 0; y < m_SizeY; ++y)
+        {
+            const double height = (y + 0.5) * m_CellMeters;
+            const double speed = atmosphere.WindShearMetersPerSecond * std::min(height / shearTop, 1.0);
+            m_Base[y].WindX = speed * std::cos(direction);
+            m_Base[y].WindZ = speed * std::sin(direction);
+        }
+    }
+
     void CloudSimulation::Step(double timeStep, const AtmosphereSettings& atmosphere)
     {
+        SetBaseWind(atmosphere);
         Advect(timeStep);
         ApplyTurbulentMixing(timeStep);
         ApplySurfaceAndRadiation(timeStep, atmosphere);
         ApplyMicrophysics(timeStep);
         SedimentPrecipitation(timeStep);
         ApplyBuoyancy(timeStep);
+        ApplyLargeScaleWind(timeStep);
         ApplySponge(timeStep);
         Project();
         m_Time += timeStep;
@@ -452,30 +490,62 @@ namespace Science
             const float t = position - lower;
             return basePotentialTemperature[lower] + (basePotentialTemperature[lower + 1] - basePotentialTemperature[lower]) * t;
         };
-        const auto advect = [&](const ScientificField& source, float offsetX, float offsetY, float offsetZ, int sizeY,
-                                bool addBaseState = false) {
+        // 格子座標 p から RK2（中点法）で 1 ステップ前の出発点をたどる。
+        const auto departurePoint = [&](float px, float py, float pz, float& dx, float& dy, float& dz) {
+            float u, v, w;
+            SampleVelocity(px, py, pz, u, v, w);
+            const float mx = px - 0.5f * dt * u * cellsPerMeter;
+            const float my = py - 0.5f * dt * v * cellsPerMeter;
+            const float mz = pz - 0.5f * dt * w * cellsPerMeter;
+            SampleVelocity(mx, my, mz, u, v, w);
+            dx = px - dt * u * cellsPerMeter;
+            dy = py - dt * v * cellsPerMeter;
+            dz = pz - dt * w * cellsPerMeter;
+        };
+        // 速度の各成分は格子の面に置くので、成分ごとに出発点を求める。
+        const auto advect = [&](const ScientificField& source, float offsetX, float offsetY, float offsetZ, int sizeY) {
             std::vector<float> result(source.Values().size());
             ParallelForSlices(m_SizeZ, [&](int z) {
                 for (int y = 0; y < sizeY; ++y)
                 {
                     for (int x = 0; x < m_SizeX; ++x)
                     {
-                        const float px = x + offsetX;
-                        const float py = y + offsetY;
-                        const float pz = z + offsetZ;
-                        float u, v, w;
-                        SampleVelocity(px, py, pz, u, v, w);
-                        const float mx = px - 0.5f * dt * u * cellsPerMeter;
-                        const float my = py - 0.5f * dt * v * cellsPerMeter;
-                        const float mz = pz - 0.5f * dt * w * cellsPerMeter;
-                        SampleVelocity(mx, my, mz, u, v, w);
-                        const float departureY = py - dt * v * cellsPerMeter;
-                        float value = source.Sample(px - dt * u * cellsPerMeter, departureY, pz - dt * w * cellsPerMeter);
+                        float dx, dy, dz;
+                        departurePoint(x + offsetX, y + offsetY, z + offsetZ, dx, dy, dz);
+                        result[source.Index(x, y, z)] = source.Sample(dx, dy, dz);
+                    }
+                }
+            });
+            return result;
+        };
+        // 格子の中心に置く量（温位・水蒸気・雲水・雨・雪）は出発点が同じなので、一度だけ求めて使い回す。
+        // 出発点の計算（速度の補間 6 回）が移流の大半を占めるため、量ごとに求め直すより大幅に速い。
+        const size_t cellCount = static_cast<size_t>(m_SizeX) * m_SizeY * m_SizeZ;
+        std::vector<float> departureX(cellCount), departureY(cellCount), departureZ(cellCount);
+        ParallelForSlices(m_SizeZ, [&](int z) {
+            for (int y = 0; y < m_SizeY; ++y)
+            {
+                for (int x = 0; x < m_SizeX; ++x)
+                {
+                    const size_t index = m_Scratch.Index(x, y, z);
+                    departurePoint(x + 0.5f, y + 0.5f, z + 0.5f, departureX[index], departureY[index], departureZ[index]);
+                }
+            }
+        });
+        const auto advectCentered = [&](const ScientificField& source, bool addBaseState = false) {
+            std::vector<float> result(source.Values().size());
+            ParallelForSlices(m_SizeZ, [&](int z) {
+                for (int y = 0; y < m_SizeY; ++y)
+                {
+                    for (int x = 0; x < m_SizeX; ++x)
+                    {
+                        const size_t index = source.Index(x, y, z);
+                        float value = source.Sample(departureX[index], departureY[index], departureZ[index]);
                         if (addBaseState)
                         {
-                            value += baseAt(departureY) - basePotentialTemperature[y];
+                            value += baseAt(departureY[index]) - basePotentialTemperature[y];
                         }
-                        result[source.Index(x, y, z)] = value;
+                        result[index] = value;
                     }
                 }
             });
@@ -533,11 +603,11 @@ namespace Science
         auto velocityX = advect(m_VelocityX, 0.0f, 0.5f, 0.5f, m_SizeY);
         auto velocityY = advect(m_VelocityY, 0.5f, 0.0f, 0.5f, m_SizeY + 1);
         auto velocityZ = advect(m_VelocityZ, 0.5f, 0.5f, 0.0f, m_SizeY);
-        auto temperature = advect(m_PotentialTemperature, 0.5f, 0.5f, 0.5f, m_SizeY, true);
-        auto vapor = advect(m_VaporMixing, 0.5f, 0.5f, 0.5f, m_SizeY);
-        auto cloud = advect(m_CloudWater, 0.5f, 0.5f, 0.5f, m_SizeY);
-        auto rain = advect(m_RainWater, 0.5f, 0.5f, 0.5f, m_SizeY);
-        auto snow = advect(m_Snow, 0.5f, 0.5f, 0.5f, m_SizeY);
+        auto temperature = advectCentered(m_PotentialTemperature, true);
+        auto vapor = advectCentered(m_VaporMixing);
+        auto cloud = advectCentered(m_CloudWater);
+        auto rain = advectCentered(m_RainWater);
+        auto snow = advectCentered(m_Snow);
         restoreTotal(vapor, vaporBefore);
         restoreTotal(cloud, cloudBefore);
         restoreTotal(rain, rainBefore);
@@ -1031,9 +1101,40 @@ namespace Science
         }
     }
 
+    void CloudSimulation::ApplyLargeScaleWind(double timeStep)
+    {
+        // 対流が運ぶ運動量で平均の風の鉛直分布は崩れていくが、実際の大気では大規模場（気圧傾度）がそれを保つ。
+        // その効果を、各高さの水平平均の風だけを基本場の風へ緩和して表す。平均からのずれ（対流の擾乱）には触れない。
+        const double relaxation = 1.0 - std::exp(-timeStep / LargeScaleWindTimescaleSeconds);
+        const double cellsPerLevel = static_cast<double>(m_SizeX) * m_SizeZ;
+        for (int y = 0; y < m_SizeY; ++y)
+        {
+            double meanX = 0.0;
+            double meanZ = 0.0;
+            for (int z = 0; z < m_SizeZ; ++z)
+            {
+                for (int x = 0; x < m_SizeX; ++x)
+                {
+                    meanX += m_VelocityX.At(x, y, z);
+                    meanZ += m_VelocityZ.At(x, y, z);
+                }
+            }
+            const float shiftX = static_cast<float>((m_Base[y].WindX - meanX / cellsPerLevel) * relaxation);
+            const float shiftZ = static_cast<float>((m_Base[y].WindZ - meanZ / cellsPerLevel) * relaxation);
+            for (int z = 0; z < m_SizeZ; ++z)
+            {
+                for (int x = 0; x < m_SizeX; ++x)
+                {
+                    m_VelocityX.At(x, y, z) += shiftX;
+                    m_VelocityZ.At(x, y, z) += shiftZ;
+                }
+            }
+        }
+    }
+
     void CloudSimulation::ApplySponge(double timeStep)
     {
-        // 上端付近で速度を減衰させ、温位偏差を水平平均へ戻す（重力波の反射を防ぐ）。
+        // 上端付近で速度の擾乱（基本場の風からのずれ）を減衰させ、温位偏差を水平平均へ戻す（重力波の反射を防ぐ）。
         const auto strength = [&](double heightFraction) {
             if (heightFraction <= SpongeStartFraction)
             {
@@ -1069,8 +1170,12 @@ namespace Science
                     m_VelocityY.At(x, y, z) *= faceFactor;
                     if (y < m_SizeY)
                     {
-                        m_VelocityX.At(x, y, z) *= cellFactor;
-                        m_VelocityZ.At(x, y, z) *= cellFactor;
+                        const float baseX = static_cast<float>(m_Base[y].WindX);
+                        const float baseZ = static_cast<float>(m_Base[y].WindZ);
+                        float& u = m_VelocityX.At(x, y, z);
+                        float& w = m_VelocityZ.At(x, y, z);
+                        u = baseX + (u - baseX) * cellFactor;
+                        w = baseZ + (w - baseZ) * cellFactor;
                         float& theta = m_PotentialTemperature.At(x, y, z);
                         theta = static_cast<float>(meanTheta + (theta - meanTheta) * cellFactor);
                     }

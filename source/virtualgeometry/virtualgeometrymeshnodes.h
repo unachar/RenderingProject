@@ -38,6 +38,7 @@ namespace VirtualGeometryMeshNodes
         GpuDrivenOccluder,   // GPU 駆動の遮蔽物の深度（背面カリング・カラーターゲットなし）
         TerrainGeometry,     // チャンク地形（TerrainMeshNodes.hlsl）の GBuffer
         TerrainVisibility,   // チャンク地形のビジビリティバッファ
+        OpaqueNoDepth,       // GBuffer のうち POM の無いマテリアル（深度を出力しない PS。VRS の粗いシェーディングが効く）
         Count
     };
 
@@ -85,6 +86,7 @@ namespace VirtualGeometryMeshNodes
     {
         ComPtr<ID3D12RootSignature> Root;
         ComPtr<ID3DBlob> OpaquePixel;
+        ComPtr<ID3DBlob> OpaqueNoDepthPixel; // 深度を出力しない版（無ければ OpaqueNoDepth は作らない）
         ComPtr<ID3DBlob> VelocityPixel;
         ComPtr<ID3DBlob> MeshletOpaquePixel;   // メッシュレット経路のピクセルシェーダー
         ComPtr<ID3DBlob> MeshletVelocityPixel;

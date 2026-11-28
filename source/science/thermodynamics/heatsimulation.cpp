@@ -4,7 +4,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <cstring>
 
 namespace Science
 {
@@ -49,22 +48,21 @@ namespace Science
     {
     }
 
-    HeatEnvironment HeatSimulation::Environment() const
+    void HeatSimulation::PublishCompleted()
     {
-        HeatEnvironment environment;
-        environment.AmbientKelvin = Units::CelsiusToKelvin(m_Atmosphere.SurfaceTemperatureCelsius);
-        environment.RelativeHumidity = m_Atmosphere.SurfaceRelativeHumidityPercent / 100.0;
-        environment.ConvectionCoefficient = m_Settings.ConvectionCoefficient;
-        environment.SolarIrradiance = m_Settings.SolarIrradiance;
-        return environment;
+        m_Job.Publish(m_Latest);
     }
 
-    void HeatSimulation::Build()
+    void HeatSimulation::WaitForIdle()
     {
-        const int n = m_Settings.CellsPerSide;
-        m_Grid = HeatGrid(n, n, n, m_Settings.CellMeters);
-        const double ambient = Units::CelsiusToKelvin(m_Atmosphere.SurfaceTemperatureCelsius);
-        const double block = Units::CelsiusToKelvin(m_Settings.BlockCelsius);
+        m_Job.WaitForIdle();
+    }
+
+    void HeatSimulation::Build(const HeatSceneSettings& settings, double ambientKelvin)
+    {
+        const int n = settings.CellsPerSide;
+        m_Grid = HeatGrid(n, n, n, settings.CellMeters);
+        const double block = Units::CelsiusToKelvin(settings.BlockCelsius);
         const int slab = std::max(2, n / 6);
         const int blockLow = n / 3;
         const int blockHigh = n - n / 3;
@@ -77,18 +75,18 @@ namespace Science
                 {
                     if (y < slab)
                     {
-                        m_Grid.SetCell(x, y, z, m_Settings.SlabMaterial, ambient);
+                        m_Grid.SetCell(x, y, z, settings.SlabMaterial, ambientKelvin);
                     }
                     else if (y < blockTop && x >= blockLow && x < blockHigh && z >= blockLow && z < blockHigh)
                     {
-                        m_Grid.SetCell(x, y, z, m_Settings.BlockMaterial, block);
+                        m_Grid.SetCell(x, y, z, settings.BlockMaterial, block);
                     }
                 }
             }
         }
         // 下面は地面に置いた断熱面。発熱は板の下面中央の 2×2 セルに配る。
         m_Grid.SetBoundary(2, HeatBoundary::Adiabatic);
-        m_Built = m_Settings;
+        m_Built = settings;
         m_DroppedSeconds = 0.0;
         m_Grid.BeginValidation();
     }
@@ -97,16 +95,40 @@ namespace Science
     {
         if (!m_Settings.Enabled)
         {
+            m_QueuedSeconds = 0.0;
             return;
         }
-        if (m_ResetRequested || !SameScene(m_Built, m_Settings) || m_Grid.SizeX() == 0)
+        m_QueuedSeconds += simulatedSeconds * m_Settings.TimeScale;
+        if (m_Job.Pending())
         {
-            Build();
-            m_ResetRequested = false;
+            return;
+        }
+
+        const HeatSceneSettings settings = m_Settings;
+        HeatEnvironment environment;
+        environment.AmbientKelvin = Units::CelsiusToKelvin(m_Atmosphere.SurfaceTemperatureCelsius);
+        environment.RelativeHumidity = m_Atmosphere.SurfaceRelativeHumidityPercent / 100.0;
+        environment.ConvectionCoefficient = settings.ConvectionCoefficient;
+        environment.SolarIrradiance = settings.SolarIrradiance;
+        const double seconds = m_QueuedSeconds;
+        const bool reset = m_ResetRequested;
+        m_Job.Start([this, settings, environment, seconds, reset] {
+            return Solve(settings, environment, seconds, reset);
+        });
+        m_QueuedSeconds = 0.0;
+        m_ResetRequested = false;
+    }
+
+    HeatSimulation::Snapshot HeatSimulation::Solve(const HeatSceneSettings& settings, const HeatEnvironment& environment,
+                                                    double seconds, bool reset)
+    {
+        if (reset || !SameScene(m_Built, settings) || m_Grid.SizeX() == 0)
+        {
+            Build(settings, environment.AmbientKelvin);
         }
         const int n = m_Grid.SizeX();
         const int center = n / 2;
-        const double heater = m_Settings.HeaterWatts / 4.0;
+        const double heater = settings.HeaterWatts / 4.0;
         for (int z = center - 1; z <= center; ++z)
         {
             for (int x = center - 1; x <= center; ++x)
@@ -114,8 +136,9 @@ namespace Science
                 m_Grid.SetHeater(x, 0, z, heater);
             }
         }
-        const double requested = simulatedSeconds * m_Settings.TimeScale;
-        const double advanced = m_Grid.Advance(requested, Environment(), MaxStepsPerUpdate);
-        m_DroppedSeconds += std::max(requested - advanced, 0.0);
+        const double advanced = m_Grid.Advance(seconds, environment, MaxStepsPerUpdate);
+        m_DroppedSeconds += std::max(seconds - advanced, 0.0);
+        return {m_Grid.TemperatureSlice(center), m_Grid.LiquidSlice(center), m_Grid.Energy().Current(),
+                m_Grid.Water().Current(), m_DroppedSeconds};
     }
 }

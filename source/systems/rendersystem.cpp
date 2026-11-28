@@ -32,10 +32,8 @@
 #include "gpuobjectculling.h"
 #include "renderprofiler.h"
 #include <optional>
-#include <chrono>
 #include <map>
 #include <unordered_set>
-#include "graphicslog.h"
 
 static const MaterialComponent& DefaultMaterial()
 {
@@ -175,7 +173,6 @@ const char* GetMeshPsPath(EntityID entity)
     return "shader/hlsl/build/modelshaderPS.cso";
 }
 
-static UINT s_MeshShaderDraws = 0;
 
 void RenderSystem::Draw(RenderPass renderPass, bool receivingPostProcessOnly)
 {
@@ -929,7 +926,6 @@ void RenderSystem::Draw(RenderPass renderPass, bool receivingPostProcessOnly)
                 XMFLOAT3 center = mesh.LocalBoundsCenter, extents = mesh.LocalBoundsExtents;
                 VertexDeformation::TryGetLocalBounds(dc.EntityID, center, extents);
                 meshShaderDrawn = MeshShaderPipeline::Draw(pCommandList, geometry, center, extents);
-                s_MeshShaderDraws += meshShaderDrawn ? 1u : 0u;
             }
             if (meshShaderDrawn)
             {
@@ -1022,19 +1018,6 @@ void RenderSystem::Draw(RenderPass renderPass, bool receivingPostProcessOnly)
         }
         submitDrawCalls(m_ModelDrawCalls);
     }
-    // 何件がこの CPU 経路に来ているか（GPU 駆動が受け持てていない物の数）。ログに 1 秒ごと
-    static auto lastLog = chrono::steady_clock::now();
-    if (drawDeferredOpaque && chrono::steady_clock::now() - lastLog > chrono::seconds(1))
-    {
-        lastLog = chrono::steady_clock::now();
-        WriteGraphicsLog("RenderSystem(CPU path): sprites=%zu models=%zu meshShaderDraws=%u cachedBoundsMeshlets=%u planeBatches=%u batchedPlaneCandidates=%u gpuDriven=%d\n",
-                         m_SpriteDrawCalls.size(), m_ModelDrawCalls.size(), s_MeshShaderDraws,
-                         MeshShaderPipeline::GetStatistics().CachedBoundsMeshlets,
-                         MeshShaderPipeline::GetStatistics().PlaneBatches,
-                         MeshShaderPipeline::GetStatistics().BatchedPlaneChunks,
-                         GPUDrivenRenderer::IsActive() ? 1 : 0);
-    }
-    s_MeshShaderDraws = 0;
 }
 
 

@@ -14,10 +14,12 @@
 #include "renderersettings.h"
 #include "staticmeshbake.h"
 #include "modelimportutils.h"
+#include "renderprofiler.h"
 #include <chrono>
 #include <algorithm>
 #include <cctype>
 #include <filesystem>
+#include <future>
 #include <unordered_set>
 
 namespace
@@ -26,9 +28,31 @@ namespace
     {
         std::filesystem::file_time_type Source{}, Settings{}, Lod{};
         bool Convert = true;
+        bool operator==(const SourceWatch&) const = default;
     };
 
     std::unordered_map<int, SourceWatch> sourceWatches;
+
+    struct SourceScanEntry
+    {
+        int ModelId;
+        std::string Path;
+        SourceWatch Previous;
+        std::vector<StaticModelResource::SourceDependencyStamp> Dependencies;
+        bool RequiresOriginal;
+    };
+
+    struct SourceChange
+    {
+        int ModelId;
+        SourceWatch Previous;
+        SourceWatch Current;
+        bool DependenciesChanged;
+    };
+
+    std::future<std::vector<SourceChange>> sourceScan;
+    std::vector<SourceChange> pendingSourceChanges;
+    std::chrono::steady_clock::time_point nextSourceScan;
 
     struct RetiredModel
     {
@@ -51,6 +75,24 @@ namespace
     {
         return {Stamp(std::filesystem::u8path(path)), Stamp(std::filesystem::u8path(path + ".vgsettings")),
                 Stamp(std::filesystem::u8path(path + ".lod")), convert};
+    }
+
+    std::vector<SourceChange> ScanSources(const std::vector<SourceScanEntry>& entries)
+    {
+        std::vector<SourceChange> changes;
+        for (const auto& entry : entries)
+        {
+            const auto current = Watch(entry.Path, entry.Previous.Convert);
+            const bool dependenciesChanged = std::any_of(entry.Dependencies.begin(), entry.Dependencies.end(),
+                                                          [](const auto& dependency) {
+                return Stamp(dependency.first) != dependency.second;
+            });
+            if (current != entry.Previous || dependenciesChanged || entry.RequiresOriginal)
+            {
+                changes.push_back({entry.ModelId, entry.Previous, current, dependenciesChanged});
+            }
+        }
+        return changes;
     }
 }
 
@@ -319,6 +361,10 @@ StaticModelResource* ModelManager::GetStaticModel(int modelId)
 
 void ModelManager::Uninit()
 {
+    // Release the async future before clearing the watch registry.
+    sourceScan = {};
+    pendingSourceChanges.clear();
+    nextSourceScan = {};
     animationLifetime.Shutdown();
     m_OwnedAnimModels.clear();
     for (auto& model : m_AnimModels)
@@ -363,89 +409,113 @@ bool ModelManager::SaveVirtualGeometrySettings(const std::filesystem::path& path
     return true;
 }
 
+bool ModelManager::ApplySourceChange(int modelId, bool geometryChanged, bool convert)
+{
+    auto& model = *m_StaticModels.at(modelId);
+    const auto path = model.GetSourcePath();
+    if (!geometryChanged && !model.UsesDerivedVirtualGeometry())
+    {
+        model.LoadLODMetadata(path.c_str());
+        model.RebuildVirtualGeometry(model.GetVirtualGeometrySettings());
+    }
+    else
+    {
+        // Reload from the source geometry, bypassing a potentially stale derived cache.
+        auto& mode = GetGeometryRenderingMode();
+        const auto replacement = [&] {
+            struct RestoreMode
+            {
+                GeometryRenderingMode& Mode;
+                GeometryRenderingMode Previous;
+
+                ~RestoreMode()
+                {
+                    Mode = Previous;
+                }
+            } restore{mode, mode};
+            mode = GeometryRenderingMode::Legacy;
+            return LoadStaticModelDetailed(path.c_str(), convert);
+        }();
+        if (!replacement.Succeeded)
+        {
+            return false; // Keep the last complete mesh while a source file is being written.
+        }
+        retiredModels.push_back({GraphicsDevice::GetPendingSubmissionFence(), std::move(m_StaticModels[modelId])});
+        m_StaticModels[modelId] = std::move(m_StaticModels.back());
+        m_StaticModels.pop_back();
+        sourceWatches.erase(replacement.ModelId);
+    }
+    for (auto entity : World::GetView<StaticModelComponent>())
+    {
+        if (ComponentManager::GetComponentUnchecked<StaticModelComponent>(entity).ModelId == modelId)
+        {
+            GpuSceneChanges::Notify(entity, GpuSceneDirtyFlags::All);
+        }
+    }
+    return true;
+}
+
 void ModelManager::UpdateVirtualGeometry()
 {
     const auto completed = GraphicsDevice::GetCompletedFence();
     std::erase_if(retiredModels, [completed](const auto& item) {
         return item.Fence <= completed;
     });
-    static auto nextScan = std::chrono::steady_clock::now();
-    if (std::chrono::steady_clock::now() >= nextScan)
     {
-        nextScan = std::chrono::steady_clock::now() + std::chrono::seconds(1);
-        std::vector<int> reloads;
-        for (const auto& [id, previous] : sourceWatches)
+        RenderProfiler::ScopedEvent profile("Model Source Monitoring", nullptr);
+        if (sourceScan.valid() && sourceScan.wait_for(std::chrono::seconds(0)) == std::future_status::ready)
         {
-            bool requiresOriginal = GetGeometryRenderingMode() == GeometryRenderingMode::Legacy ||
-                                    !MeshShaderRenderer::Supported() ||
-                                    RenderConfiguration::GetRenderMode() != RenderMode::DEFERRED ||
-                                    RendererSettings::GetComputeGBufferEnabled();
-            if (m_StaticModels.at(id)->UsesDerivedVirtualGeometry() && !requiresOriginal)
+            pendingSourceChanges = sourceScan.get();
+        }
+        const auto now = std::chrono::steady_clock::now();
+        if (!sourceScan.valid() && pendingSourceChanges.empty() && !sourceWatches.empty() && now >= nextSourceScan)
+        {
+            nextSourceScan = now + std::chrono::seconds(1);
+            const bool requiresOriginal = GetGeometryRenderingMode() == GeometryRenderingMode::Legacy ||
+                                          !MeshShaderRenderer::Supported() ||
+                                          RenderConfiguration::GetRenderMode() != RenderMode::DEFERRED ||
+                                          RendererSettings::GetComputeGBufferEnabled();
+            std::unordered_set<int> incompatibleModels;
+            if (!requiresOriginal)
             {
                 for (auto entity : World::GetView<StaticModelComponent>())
                 {
-                    if (ComponentManager::GetComponentUnchecked<StaticModelComponent>(entity).ModelId == id &&
+                    const int id = ComponentManager::GetComponentUnchecked<StaticModelComponent>(entity).ModelId;
+                    const auto* model = GetStaticModel(id);
+                    if (model && model->UsesDerivedVirtualGeometry() && !incompatibleModels.contains(id) &&
                         !GPUDrivenRenderer::SupportsEntity(entity))
                     {
-                        requiresOriginal = true;
-                        break;
+                        incompatibleModels.insert(id);
                     }
                 }
             }
-            const auto current = Watch(m_StaticModels.at(id)->GetSourcePath(), previous.Convert);
-            if (current.Source != previous.Source || current.Settings != previous.Settings ||
-                current.Lod != previous.Lod || m_StaticModels.at(id)->SourceDependenciesChanged() ||
-                (requiresOriginal && m_StaticModels.at(id)->UsesDerivedVirtualGeometry()))
+            std::vector<SourceScanEntry> entries;
+            entries.reserve(sourceWatches.size());
+            for (const auto& [id, previous] : sourceWatches)
             {
-                reloads.push_back(id);
+                const auto& model = *m_StaticModels.at(id);
+                entries.push_back({id, model.GetSourcePath(), previous, model.GetSourceDependencyStamps(),
+                                   model.UsesDerivedVirtualGeometry() &&
+                                       (requiresOriginal || incompatibleModels.contains(id))});
             }
+            // Only immutable paths and timestamps cross the thread boundary.
+            sourceScan = std::async(std::launch::async, [entries = std::move(entries)] {
+                return ScanSources(entries);
+            });
         }
-        for (const int id : reloads)
+
+        // Importing and publishing meshes uses graphics resources and the main-thread ECS.
+        if (!pendingSourceChanges.empty())
         {
-            const auto path = m_StaticModels.at(id)->GetSourcePath();
-            const bool convert = sourceWatches.at(id).Convert;
-            const auto stamp = Watch(path, convert);
-            if (stamp.Source == sourceWatches.at(id).Source && !m_StaticModels.at(id)->SourceDependenciesChanged() &&
-                !m_StaticModels.at(id)->UsesDerivedVirtualGeometry())
+            const auto change = pendingSourceChanges.back();
+            pendingSourceChanges.pop_back();
+            const int id = change.ModelId;
+            const auto watched = sourceWatches.find(id);
+            if (watched != sourceWatches.end() && watched->second == change.Previous &&
+                ApplySourceChange(id, change.Current.Source != change.Previous.Source || change.DependenciesChanged,
+                                  change.Current.Convert))
             {
-                m_StaticModels.at(id)->LoadLODMetadata(path.c_str());
-                m_StaticModels.at(id)->RebuildVirtualGeometry(m_StaticModels.at(id)->GetVirtualGeometrySettings());
-                sourceWatches[id] = stamp;
-            }
-            else
-            {
-                // 互換用のフォールバックでは、派生キャッシュによる高速インポートを迂回する。
-                const auto previousMode = GetGeometryRenderingMode();
-
-                struct RestoreMode
-                {
-                    GeometryRenderingMode Value;
-
-                    ~RestoreMode()
-                    {
-                        GetGeometryRenderingMode() = Value;
-                    }
-                } restore{previousMode};
-
-                GetGeometryRenderingMode() = GeometryRenderingMode::Legacy;
-                const auto replacement = LoadStaticModelDetailed(path.c_str(), convert);
-                GetGeometryRenderingMode() = previousMode;
-                if (!replacement.Succeeded)
-                {
-                    continue; // 書き込み途中のソースで、最後の完全なメッシュを置き換えない。
-                }
-                retiredModels.push_back({GraphicsDevice::GetPendingSubmissionFence(), std::move(m_StaticModels[id])});
-                m_StaticModels[id] = std::move(m_StaticModels.back());
-                m_StaticModels.pop_back();
-                sourceWatches.erase(replacement.ModelId);
-                sourceWatches[id] = stamp;
-            }
-            for (auto entity : World::GetView<StaticModelComponent>())
-            {
-                if (ComponentManager::GetComponentUnchecked<StaticModelComponent>(entity).ModelId == id)
-                {
-                    GpuSceneChanges::Notify(entity, GpuSceneDirtyFlags::All);
-                }
+                sourceWatches.at(id) = change.Current;
             }
         }
     }
@@ -461,12 +531,15 @@ void ModelManager::UpdateVirtualGeometry()
             m_StaticModels[index]->PublishDerivedVirtualGeometry(watch->second.Convert);
         }
     }
-    for (auto entity : World::GetView<StaticModelComponent>())
+    if (!changed.empty())
     {
-        const auto& component = ComponentManager::GetComponentUnchecked<StaticModelComponent>(entity);
-        if (changed.contains(component.ModelId))
+        for (auto entity : World::GetView<StaticModelComponent>())
         {
-            GpuSceneChanges::Notify(entity, GpuSceneDirtyFlags::Mesh);
+            const auto& component = ComponentManager::GetComponentUnchecked<StaticModelComponent>(entity);
+            if (changed.contains(component.ModelId))
+            {
+                GpuSceneChanges::Notify(entity, GpuSceneDirtyFlags::Mesh);
+            }
         }
     }
     for (auto entity : World::GetView<MeshComponent>())

@@ -47,7 +47,7 @@ namespace
         XMFLOAT4 Optics;
         // 雲解像モデルの場：領域原点 X, Z（ワールド）、1 / 領域幅（ワールド）、モード（0 無効、1 敷き詰め、2 単一領域）
         XMFLOAT4 Simulation;
-        // 領域の下端 Y（ワールド）、1 / 領域の高さ（ワールド）、未使用 2 つ
+        // 領域の下端 Y（ワールド）、1 / 領域の高さ（ワールド）、輪郭のぼけ幅、空の光の遮りの強さ
         XMFLOAT4 SimulationVertical;
         // 敷き詰めのずらし振幅（領域幅に対する割合）、1 / ずらしの周期（領域幅単位）、補間（0 線形、1 3 次）、
         // 細部を効かせる輪郭の消散係数 [1/m]
@@ -139,6 +139,9 @@ namespace
     ComPtr<ID3D12Resource> g_DetailNoise;
     ComPtr<ID3D12Resource> g_Constants;
     array<FrameResources, kFrames> g_Frames;
+    // このフレームの Render で雲を描いたか（レンズフレアの遮蔽判定用）。Render の冒頭で毎フレーム下ろす。
+    bool g_RenderedValid = false;
+    UINT g_RenderedIndex = 0;
     UINT8* g_Mapped = nullptr;
     UINT g_Increment = 0;
     UINT g_RtvIncrement = 0;
@@ -160,7 +163,16 @@ namespace
     array<ComPtr<ID3D12Resource>, kFrames> g_CustomUploads;
     // 雲解像モデルの消散係数 σ_ext [1/m]。形状ソースが Simulation の間、kBaseSrv をこの場へ向ける。
     ComPtr<ID3D12Resource> g_SimulationVolume;
-    array<ComPtr<ID3D12Resource>, kFrames> g_SimulationUploads;
+    struct SimulationUpload
+    {
+        ComPtr<ID3D12Resource> Buffer;
+        std::shared_ptr<const Science::CloudFieldSnapshot> Snapshot;
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT Layout{};
+        BYTE* Mapped = nullptr;
+        UINT64 Capacity = 0;
+        UINT64 Fence = 0;
+        size_t RowsCopied = 0;
+    } g_SimulationUpload;
     std::shared_ptr<const Science::CloudFieldSnapshot> g_SimulationSnapshot; // 最後にアップロードした場
     bool g_SimulationBound = false;
 
@@ -418,60 +430,113 @@ namespace
         g_SimulationBound = simulation;
     }
 
-    bool UploadSimulationField(ID3D12GraphicsCommandList* commands, UINT frame,
-                               const Science::CloudFieldSnapshot& snapshot)
+    bool BeginSimulationUpload(const std::shared_ptr<const Science::CloudFieldSnapshot>& snapshot)
     {
-        const UINT width = static_cast<UINT>(snapshot.SizeX);
-        const UINT height = static_cast<UINT>(snapshot.SizeY);
-        const UINT depth = static_cast<UINT>(snapshot.SizeZ);
-        if (snapshot.ExtinctionHalf.size() != size_t(width) * height * depth)
+        auto& upload = g_SimulationUpload;
+        if (GraphicsDevice::GetCompletedFence() < upload.Fence ||
+            snapshot->SizeX <= 0 || snapshot->SizeY <= 0 || snapshot->SizeZ <= 0 ||
+            snapshot->ExtinctionHalf.size() != size_t(snapshot->SizeX) * snapshot->SizeY * snapshot->SizeZ)
         {
             return false;
         }
-        const auto matches = [&](const D3D12_RESOURCE_DESC& desc) {
-            return desc.Width == width && desc.Height == height && desc.DepthOrArraySize == depth;
-        };
-        if (!g_SimulationVolume || !matches(g_SimulationVolume->GetDesc()))
+        const auto desc = CD3DX12_RESOURCE_DESC::Tex3D(DXGI_FORMAT_R16_FLOAT, snapshot->SizeX, snapshot->SizeY,
+                                                      static_cast<UINT16>(snapshot->SizeZ), 1);
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT layout{};
+        UINT64 bytes = 0;
+        g_Device->GetCopyableFootprints(&desc, 0, 1, 0, &layout, nullptr, nullptr, &bytes);
+        if (bytes == 0 || bytes == UINT64_MAX)
         {
+            return false;
+        }
+        if (upload.Capacity < bytes)
+        {
+            const auto heap = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_UPLOAD);
+            const auto bufferDesc = CD3DX12_RESOURCE_DESC::Buffer(bytes);
+            ComPtr<ID3D12Resource> buffer;
+            const D3D12_RANGE noRead{0, 0};
+            void* mapped = nullptr;
+            if (FAILED(g_Device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &bufferDesc,
+                                                         D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                                         IID_PPV_ARGS(&buffer))) ||
+                FAILED(buffer->Map(0, &noRead, &mapped)))
+            {
+                return false;
+            }
+            if (upload.Buffer)
+            {
+                upload.Buffer->Unmap(0, nullptr);
+            }
+            buffer->SetName(L"Cloud Resolving Model Upload");
+            upload.Buffer = std::move(buffer);
+            upload.Mapped = static_cast<BYTE*>(mapped);
+            upload.Capacity = bytes;
+        }
+        upload.Snapshot = snapshot;
+        upload.Layout = layout;
+        upload.RowsCopied = 0;
+        return true;
+    }
+
+    void UpdateSimulationUpload(ID3D12GraphicsCommandList* commands)
+    {
+        auto& upload = g_SimulationUpload;
+        const auto& footprint = upload.Layout.Footprint;
+        const size_t rowBytes = size_t(footprint.Width) * sizeof(uint16_t);
+        const size_t rowCount = size_t(footprint.Height) * footprint.Depth;
+        constexpr size_t copyBudget = 256 * 1024;
+        const size_t rowsPerFrame = (std::max)(size_t{1}, copyBudget / footprint.RowPitch);
+        const size_t rowsToCopy = (std::min)(rowsPerFrame, rowCount - upload.RowsCopied);
+        const auto* source = reinterpret_cast<const BYTE*>(upload.Snapshot->ExtinctionHalf.data());
+        auto* destination = upload.Mapped + upload.Layout.Offset;
+        if (rowBytes == footprint.RowPitch)
+        {
+            const size_t offset = upload.RowsCopied * rowBytes;
+            memcpy(destination + offset, source + offset, rowsToCopy * rowBytes);
+        }
+        else
+        {
+            for (size_t row = upload.RowsCopied; row < upload.RowsCopied + rowsToCopy; ++row)
+            {
+                memcpy(destination + row * footprint.RowPitch, source + row * rowBytes, rowBytes);
+            }
+        }
+        upload.RowsCopied += rowsToCopy;
+        if (upload.RowsCopied != rowCount)
+        {
+            return;
+        }
+        if (!g_SimulationSnapshot || g_SimulationSnapshot->SizeX != upload.Snapshot->SizeX ||
+            g_SimulationSnapshot->SizeY != upload.Snapshot->SizeY || g_SimulationSnapshot->SizeZ != upload.Snapshot->SizeZ)
+        {
+            if (g_SimulationVolume && !GraphicsDevice::WaitForGpuIdle())
+            {
+                return;
+            }
             const auto heap = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_DEFAULT);
-            const auto desc =
-                CD3DX12_RESOURCE_DESC::Tex3D(DXGI_FORMAT_R16_FLOAT, width, height, static_cast<UINT16>(depth), 1);
+            const auto desc = CD3DX12_RESOURCE_DESC::Tex3D(DXGI_FORMAT_R16_FLOAT, footprint.Width, footprint.Height,
+                                                          static_cast<UINT16>(footprint.Depth), 1);
             ComPtr<ID3D12Resource> volume;
             if (FAILED(g_Device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
                                                          D3D12FixBufferState(&heap, &desc, kNoiseRead), nullptr,
                                                          IID_PPV_ARGS(&volume))))
             {
-                return false;
+                return;
             }
             volume->SetName(L"Cloud Resolving Model Extinction");
-            g_SimulationVolume = volume;
+            g_SimulationVolume = std::move(volume);
             if (g_SimulationBound)
             {
                 BindBaseVolume(g_SimulationVolume.Get());
             }
         }
-        auto& upload = g_SimulationUploads[frame % kFrames];
-        const UINT64 bytes = GetRequiredIntermediateSize(g_SimulationVolume.Get(), 0, 1);
-        if (!upload || upload->GetDesc().Width < bytes)
-        {
-            const auto heap = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_UPLOAD);
-            const auto desc = CD3DX12_RESOURCE_DESC::Buffer(bytes);
-            if (FAILED(g_Device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
-                                                         D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
-                                                         IID_PPV_ARGS(upload.ReleaseAndGetAddressOf()))))
-            {
-                return false;
-            }
-            upload->SetName(L"Cloud Resolving Model Upload");
-        }
-        D3D12_SUBRESOURCE_DATA data{};
-        data.pData = snapshot.ExtinctionHalf.data();
-        data.RowPitch = LONG_PTR(width) * 2;
-        data.SlicePitch = data.RowPitch * height;
+        RenderProfiler::ScopedEvent profile("Cloud Simulation Upload", commands);
         Transition(commands, g_SimulationVolume.Get(), kNoiseRead, D3D12_RESOURCE_STATE_COPY_DEST);
-        const bool copied = UpdateSubresources(commands, g_SimulationVolume.Get(), upload.Get(), 0, 0, 1, &data) != 0;
+        const CD3DX12_TEXTURE_COPY_LOCATION target(g_SimulationVolume.Get(), 0);
+        const CD3DX12_TEXTURE_COPY_LOCATION staging(upload.Buffer.Get(), upload.Layout);
+        commands->CopyTextureRegion(&target, 0, 0, 0, &staging, nullptr);
         Transition(commands, g_SimulationVolume.Get(), D3D12_RESOURCE_STATE_COPY_DEST, kNoiseRead);
-        return copied;
+        upload.Fence = GraphicsDevice::GetPendingSubmissionFence();
+        g_SimulationSnapshot = std::move(upload.Snapshot);
     }
 
     // Jendersie & d'Eon (2023) "An Approximate Mie Scattering Function for Fog and Cloud Rendering",
@@ -509,7 +574,10 @@ namespace
         const float top = static_cast<float>(ground + snapshot->CloudTopMeters / metersPerUnit + halfCell);
         constants.Layer = cloudy ? XMFLOAT4{bottom, top, 1, 1} : XMFLOAT4{0, 1, 0, 0};
         // σ_ext [1/m] に (m / ワールド単位) を掛けると、ワールド単位あたりの消散係数になる。
-        constants.Shape = {0, g_Settings.DetailScale, g_Settings.DetailStrength, static_cast<float>(metersPerUnit)};
+        // 詳細ノイズ（Worley fBm）は 1 周期に最大 4 個のこぶを持つので、周期をこぶの大きさの 4 倍にする。
+        const double billowPeriod = 4.0 * g_Settings.SimulationBillowMeters / metersPerUnit;
+        const float billowScale = static_cast<float>(1.0 / billowPeriod);
+        constants.Shape = {0, billowScale, g_Settings.SimulationErosion, static_cast<float>(metersPerUnit)};
         // 計算領域は一般風で流される（モデルは風と一緒に動く座標系で解いている）。
         const double direction = atmosphere.WindDirectionDegrees * (3.14159265358979323846 / 180.0);
         const double drift = atmosphere.WindSpeedMetersPerSecond * snapshot->SimulatedSeconds;
@@ -518,12 +586,13 @@ namespace
         };
         constants.Wind = {wrapped(drift * cos(direction) / snapshot->DomainWidthMeters),
                           wrapped(drift * sin(direction) / snapshot->DomainWidthMeters),
-                          wrapped(drift * cos(direction) / metersPerUnit * g_Settings.DetailScale),
-                          wrapped(drift * sin(direction) / metersPerUnit * g_Settings.DetailScale)};
+                          wrapped(drift * cos(direction) / metersPerUnit * billowScale),
+                          wrapped(drift * sin(direction) / metersPerUnit * billowScale)};
         constants.Optics = MiePhaseParameters(snapshot->EffectiveDiameterMicrometers);
         constants.Simulation = {static_cast<float>(-0.5 * width), static_cast<float>(-0.5 * width),
                                 static_cast<float>(1.0 / width), g_Settings.TileSimulation ? 1.0f : 2.0f};
-        constants.SimulationVertical = {static_cast<float>(ground), static_cast<float>(1.0 / height), 0, 0};
+        constants.SimulationVertical = {static_cast<float>(ground), static_cast<float>(1.0 / height),
+                                        g_Settings.SimulationEdgeSoftness, g_Settings.SimulationSkyOcclusion};
         // 単一領域モードでは繰り返しがないので、ずらさない（領域の位置がずれて見えるのを避ける）。
         const float warp = g_Settings.TileSimulation ? g_Settings.TileWarpStrength : 0.0f;
         constants.SimulationSampling = {warp, 1.0f / g_Settings.TileWarpPeriod,
@@ -657,7 +726,11 @@ void CloudRenderer::Shutdown()
     g_BaseNoise.Reset();
     g_DetailNoise.Reset();
     g_SimulationVolume.Reset();
-    g_SimulationUploads = {};
+    if (g_SimulationUpload.Buffer)
+    {
+        g_SimulationUpload.Buffer->Unmap(0, nullptr);
+    }
+    g_SimulationUpload = {};
     g_SimulationSnapshot.reset();
     g_SimulationBound = false;
     g_RaymarchPso.Reset();
@@ -708,6 +781,15 @@ ID3D12Resource* CloudRenderer::GetCloudResource(UINT frame)
     return g_Frames[frame % kFrames].Color.Get();
 }
 
+ID3D12Resource* CloudRenderer::GetRenderedCloudResource(UINT frame)
+{
+    if (!g_RenderedValid || g_RenderedIndex != frame % kFrames)
+    {
+        return nullptr;
+    }
+    return g_Frames[g_RenderedIndex].Color.Get();
+}
+
 ID3D12Resource* CloudRenderer::GetBaseNoiseResource()
 {
     return g_BaseNoise.Get();
@@ -747,15 +829,23 @@ void CloudRenderer::PrepareLighting(ID3D12GraphicsCommandList* commands, UINT fr
     const bool simulation = g_Settings.ShapeSource == CloudShapeSource::Simulation;
     if (simulation && g_Settings.Enabled)
     {
-        auto latest = Science::ScienceEngine::Clouds().Snapshot();
-        if (latest && (!g_SimulationSnapshot || latest->Version != g_SimulationSnapshot->Version))
+        if (!g_SimulationUpload.Snapshot)
         {
-            RenderProfiler::ScopedEvent profile("Cloud Simulation Upload", commands);
-            if (UploadSimulationField(commands, index, *latest))
+            const auto latest = Science::ScienceEngine::Clouds().Snapshot();
+            if (latest && (!g_SimulationSnapshot || latest->Version != g_SimulationSnapshot->Version))
             {
-                g_SimulationSnapshot = latest;
+                BeginSimulationUpload(latest);
             }
         }
+        if (g_SimulationUpload.Snapshot)
+        {
+            RenderProfiler::ScopedEvent profile("Cloud Simulation Staging", nullptr);
+            UpdateSimulationUpload(commands);
+        }
+    }
+    else
+    {
+        g_SimulationUpload.Snapshot.reset();
     }
     SelectBaseVolume(simulation && g_SimulationSnapshot && g_SimulationVolume);
     const double length = sqrt(static_cast<double>(g_Settings.WindX) * g_Settings.WindX +
@@ -856,6 +946,7 @@ void CloudRenderer::Render(ID3D12GraphicsCommandList* commands, UINT frameIndex,
                            D3D12_GPU_VIRTUAL_ADDRESS camera, D3D12_GPU_VIRTUAL_ADDRESS light,
                            D3D12_CPU_DESCRIPTOR_HANDLE sceneRtv, DXGI_FORMAT sceneFormat)
 {
+    g_RenderedValid = false;
     if (!g_Available || !g_Settings.Enabled || !commands || !width || !height || !camera || !light || !g_RtvStart.ptr)
     {
         return;
@@ -910,6 +1001,8 @@ void CloudRenderer::Render(ID3D12GraphicsCommandList* commands, UINT frameIndex,
                                                                                  : g_CompositeLdrPso.Get());
         commands->DrawInstanced(3, 1, 0, 0);
     }
+    g_RenderedValid = true;
+    g_RenderedIndex = index;
 }
 
 namespace
@@ -1155,19 +1248,30 @@ namespace
                               "1〜2 セルの小さな雲は薄くなり、読み出しが 8 倍になります。\n"
                               "角ばりの根本対策は「科学設定」で水平セル数を増やすことです。");
 
-        ImGui::SeparatorText("格子より細かい濃淡");
-        ImGui::TextWrapped("格子（%.0f m）より小さい乱流の濃淡を、平均の消散係数を保ったままノイズで加えます。",
+        ImGui::SeparatorText("格子より細かい輪郭（もくもく感）");
+        ImGui::TextWrapped("格子（%.0f m）では積雲の縁のこぶと鋭い輪郭を解像できないため、"
+                           "雲の縁をノイズのこぶで削り、くっきりした輪郭に作り直します。",
                            model.CellMeters());
-        ImGui::DragFloat("細部のスケール", &g_Settings.DetailScale, 0.0001f, 0.00001f, 4, "%.5f");
-        ImGui::SliderFloat("細部の強さ", &g_Settings.DetailStrength, 0, 1);
+        ImGui::SliderFloat("こぶの大きさ", &g_Settings.SimulationBillowMeters, 5, 5000, "%.0f m",
+                           ImGuiSliderFlags_Logarithmic);
+        ImGui::SetItemTooltip("最も大きなこぶの大きさ。格子の 1〜2 倍が目安です。小さなこぶはこの約 1/3 で重なります。");
+        ImGui::SliderFloat("こぶの間を削る強さ", &g_Settings.SimulationErosion, 0, 1, "%.2f");
+        ImGui::SetItemTooltip("0 で格子の補間のまま（ぼんやりした従来の見た目）。大きいほどカリフラワー状になります。");
+        ImGui::SliderFloat("輪郭のぼけ幅", &g_Settings.SimulationEdgeSoftness, 0.02f, 1, "%.2f",
+                           ImGuiSliderFlags_Logarithmic);
+        ImGui::SetItemTooltip("小さいほど縁がくっきりします。霧や層雲のような柔らかい雲は大きめにします。");
         ImGui::SliderFloat("輪郭とみなす消散係数", &g_Settings.DetailEdgeExtinction, 0.001f, 1, "%.3f /m",
                            ImGuiSliderFlags_Logarithmic);
-        ImGui::SetItemTooltip("消散係数がこの値より小さい雲の縁ほど、細部の濃淡を強く効かせます。\n"
-                              "大きくすると雲の内部まで崩れ、小さくすると縁だけが崩れます。");
+        ImGui::SetItemTooltip("消散係数がこの値より小さい所を雲の縁とみなし、こぶで作り直してこの濃さで埋めます。\n"
+                              "大きくすると雲の内部まで崩れ、小さくすると縁だけが変わります。");
 
         ImGui::SeparatorText("光学");
         ImGui::TextWrapped("消散係数は雲水量と雲粒の数濃度から、位相関数は雲粒の直径から求めます（Mie 散乱の近似）。");
         ImGui::SliderFloat("空からの散乱光", &g_Settings.AmbientStrength, 0, 10);
+        ImGui::SliderFloat("上の雲による空の光の遮り", &g_Settings.SimulationSkyOcclusion, 0, 4, "%.2f");
+        ImGui::SetItemTooltip("真上にある雲が空の光を遮る強さ。雲底や塔の間の谷間が暗くなり、立体感が出ます。0 で無効。");
+        ImGui::SliderFloat("パウダー効果", &g_Settings.PowderStrength, 0, 2, "%.2f");
+        ImGui::SetItemTooltip("雲の縁の、光が入り込みきらない部分を明るくします（こぶの輪郭が際立ちます）。");
         ImGui::TextDisabled("大気・風・地表のフラックスは「科学設定」で変更します。");
     }
 }

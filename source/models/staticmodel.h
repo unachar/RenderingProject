@@ -166,7 +166,8 @@ class StaticModelResource
     }
 
     void CaptureSourceIdentity(const std::filesystem::path& path);
-    bool SourceDependenciesChanged() const;
+    using SourceDependencyStamp = std::pair<std::filesystem::path, std::filesystem::file_time_type>;
+    std::vector<SourceDependencyStamp> GetSourceDependencyStamps() const;
     bool LoadAssimpModel(const char* fileName, ID3D12Device* device, bool isConvert = true);
     // CPU だけの読み込み（Assimp / PMX → 最適化・LOD・輪郭線・テクスチャ探索）。GPU とテクスチャマネージャーに触れない。
     // ワーカースレッドから呼べる（事前ベイク）

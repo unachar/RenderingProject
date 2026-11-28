@@ -11,6 +11,7 @@
 #include <functional>
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 #include "virtualgeometry/virtualgeometryconfig.h"
@@ -140,6 +141,7 @@ class RenderProfiler final
         bool PipelineQueryStarted = false;
         UINT TimestampQueryCount = 0;
         vector<GpuEvent> GpuEvents;
+        vector<RenderMeasurement::EventInterval> Intervals;
         FrameSnapshot Snapshot{};
     };
 
@@ -166,6 +168,7 @@ class RenderProfiler final
     static inline uint64_t s_FrameSerial = 0;
 
     static inline FrameSnapshot s_Latest{};
+    static inline FrameSnapshot s_PreRenderCpu{};
     static inline bool s_HasLatest = false;
     static inline bool s_Enabled = true;
     static inline bool s_ForcePipelineStatistics = false;
@@ -266,7 +269,7 @@ class RenderProfiler final
         return true;
     }
 
-    static PassTiming& FindOrCreatePass(FrameSnapshot& snapshot, const string& name)
+    static PassTiming& FindOrCreatePass(FrameSnapshot& snapshot, std::string_view name)
     {
         for (PassTiming& pass : snapshot.Passes)
         {
@@ -275,7 +278,7 @@ class RenderProfiler final
                 return pass;
             }
         }
-        snapshot.Passes.push_back({name});
+        snapshot.Passes.push_back({string(name)});
         return snapshot.Passes.back();
     }
 
@@ -296,7 +299,7 @@ class RenderProfiler final
             return;
         }
 
-        FrameSnapshot snapshot = slot.Snapshot;
+        FrameSnapshot& snapshot = slot.Snapshot;
         snapshot.Rays = RayTelemetry::Data().Consume(frameIndex, snapshot.Serial);
 
         if (s_GpuResourcesReady && slot.TimestampQueryCount > 0)
@@ -310,8 +313,10 @@ class RenderProfiler final
             {
                 const auto* timestamps =
                     reinterpret_cast<const UINT64*>(static_cast<const uint8_t*>(mapped) + byteOffset);
-                vector<RenderMeasurement::EventInterval> intervals;
+                auto& intervals = slot.Intervals;
+                intervals.clear();
                 intervals.reserve(slot.GpuEvents.size());
+                snapshot.GpuEvents.reserve(slot.GpuEvents.size());
                 for (UINT index = 0; index < slot.GpuEvents.size(); ++index)
                 {
                     const GpuEvent& event = slot.GpuEvents[index];
@@ -380,7 +385,7 @@ class RenderProfiler final
             }
         }
 
-        s_Latest = move(snapshot);
+        std::swap(s_Latest, snapshot);
         s_HasLatest = true;
         PushHistory(s_CpuHistory, static_cast<float>(s_Latest.CpuRenderMs));
         if (s_Latest.GpuTimingValid)
@@ -400,6 +405,14 @@ class RenderProfiler final
     }
 
   public:
+    static void RecordPreRenderCpuPass(std::string_view name, double milliseconds)
+    {
+        if (s_Enabled)
+        {
+            FindOrCreatePass(s_PreRenderCpu, name).CpuMs += milliseconds;
+        }
+    }
+
     class ScopedEvent final
     {
       private:
@@ -422,7 +435,10 @@ class RenderProfiler final
             m_FrameSerial = ActiveSnapshot()->Serial;
             m_DrawCallsBegin = ActiveSnapshot()->Calls.DrawCalls;
             m_CpuBegin = Clock::now();
-            m_GpuToken = RenderProfiler::BeginGpuEvent(name, commandList);
+            if (commandList)
+            {
+                m_GpuToken = RenderProfiler::BeginGpuEvent(name, commandList);
+            }
         }
 
         ScopedEvent(const ScopedEvent&) = delete;
@@ -446,9 +462,10 @@ class RenderProfiler final
             }
             RenderProfiler::EndGpuEvent(m_GpuToken, m_CommandList);
             const double cpuMs = chrono::duration<double, milli>(Clock::now() - m_CpuBegin).count();
-            RenderProfiler::RecordCpuPass(m_Name, cpuMs);
-            FindOrCreatePass(*ActiveSnapshot(), m_Name).DrawCalls +=
-                ActiveSnapshot()->Calls.DrawCalls - m_DrawCallsBegin;
+            auto& snapshot = *ActiveSnapshot();
+            auto& pass = FindOrCreatePass(snapshot, m_Name);
+            pass.CpuMs += cpuMs;
+            pass.DrawCalls += snapshot.Calls.DrawCalls - m_DrawCallsBegin;
         }
     };
 
@@ -571,7 +588,17 @@ class RenderProfiler final
         slot.GpuEvents.clear();
         slot.GpuEvents.reserve(kMaxTimestampQueriesPerFrame / 2);
         s_OpenGpuEvents.clear();
-        slot.Snapshot = {};
+        FrameSnapshot next{};
+        next.Passes.swap(slot.Snapshot.Passes);
+        next.GpuEvents.swap(slot.Snapshot.GpuEvents);
+        next.Passes.clear();
+        next.GpuEvents.clear();
+        slot.Snapshot = move(next);
+        for (const auto& pass : s_PreRenderCpu.Passes)
+        {
+            FindOrCreatePass(slot.Snapshot, pass.Name).CpuMs += pass.CpuMs;
+        }
+        s_PreRenderCpu.Passes.clear();
         slot.Snapshot.InjectedFault = s_ValidationFault;
         // パイプライン統計クエリはフレーム全体を対象にするためGPU負荷が高い。ウィンドウ表示中だけ取る。
         slot.PipelineQueryStarted = s_GpuResourcesReady && (s_ShowWindow || s_ForcePipelineStatistics);
@@ -665,16 +692,6 @@ class RenderProfiler final
         {
             s_OpenGpuEvents.erase(open);
         }
-    }
-
-    static void RecordCpuPass(const char* name, double milliseconds)
-    {
-        FrameSnapshot* snapshot = ActiveSnapshot();
-        if (!snapshot || !name)
-        {
-            return;
-        }
-        FindOrCreatePass(*snapshot, name).CpuMs += milliseconds;
     }
 
     static void EndFrame(ID3D12GraphicsCommandList* commandList)

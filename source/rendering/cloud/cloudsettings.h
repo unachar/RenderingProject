@@ -97,8 +97,15 @@ struct CloudSettings : CloudLayerSettings
     // 周期を整数にすると、ずらしの模様も領域にそろって繰り返すので、半端な値にする。
     float TileWarpStrength = 0.25f;
     float TileWarpPeriod = 3.7f;
-    // 格子より細かい濃淡を強く効かせる輪郭の範囲。消散係数 [1/m] がこれより小さい所ほど強く効く。
+    // 格子より細かい輪郭を作り直す範囲。消散係数 [1/m] がこれより小さい雲の縁を、もくもくした輪郭に置き換える。
     float DetailEdgeExtinction = 0.05f;
+    // ---- 雲解像モデルの格子より細かい輪郭（カリフラワー状のこぶ）。長さは実際のメートル。
+    // 格子の大きさ（50–200 m）では、積雲の縁の細かなこぶと鋭い輪郭は解像できないので、描画で補う。
+    float SimulationBillowMeters = 150.0f;  // 最も大きなこぶの大きさ。格子の 1–2 倍が目安
+    float SimulationErosion = 0.65f;        // こぶの間を削る強さ。0 で格子の補間のまま（従来の見た目）
+    float SimulationEdgeSoftness = 0.15f;   // 輪郭のぼけ幅（輪郭の範囲に対する割合）。小さいほど縁がくっきりする
+    // 雲の上にある雲で空の光が遮られる強さ。雲底や雲の谷間が暗くなり、立体感が出る。0 で無効。
+    float SimulationSkyOcclusion = 1.0f;
     float Extinction = 0.12f;
     float PhaseG = 0.65f;
     float AmbientStrength = 0.5f;
@@ -200,6 +207,10 @@ struct CloudSettings : CloudLayerSettings
         TileWarpStrength = bounded(TileWarpStrength, 0.25f, 0, 1);
         TileWarpPeriod = bounded(TileWarpPeriod, 3.7f, 0.5f, 20);
         DetailEdgeExtinction = bounded(DetailEdgeExtinction, 0.05f, 0.001f, 1);
+        SimulationBillowMeters = bounded(SimulationBillowMeters, 150.0f, 5.0f, 5000.0f);
+        SimulationErosion = bounded(SimulationErosion, 0.65f, 0, 1);
+        SimulationEdgeSoftness = bounded(SimulationEdgeSoftness, 0.15f, 0.02f, 1);
+        SimulationSkyOcclusion = bounded(SimulationSkyOcclusion, 1.0f, 0, 4);
         Extinction = bounded(Extinction, 0.12f, 0, 10);
         PhaseG = bounded(PhaseG, 0.65f, -0.9f, 0.9f);
         AmbientStrength = bounded(AmbientStrength, 0.5f, 0, 10);

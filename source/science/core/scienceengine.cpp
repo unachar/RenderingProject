@@ -68,7 +68,7 @@ namespace Science
             std::clamp(std::isfinite(BudgetMillisecondsPerSecond) ? BudgetMillisecondsPerSecond : 50.0f, 0.0f, 1000.0f);
     }
 
-    void ScienceEngine::Update(double wallSeconds)
+    void ScienceEngine::Update(double wallSeconds, SimulationScheduler::TimingSink timing)
     {
         EngineState& state = State();
         state.Atmosphere.Validate();
@@ -77,16 +77,26 @@ namespace Science
         state.ChemistryScene.Validate();
         state.Laboratory.Validate();
         state.Time.Validate();
+        state.Heat->PublishCompleted();
+        state.Fields->PublishCompleted();
+        state.Chemistry->PublishCompleted();
+        state.Erosion->PublishCompleted();
+        state.AstroBio->PublishCompleted();
         state.Scheduler.SetTimeScale(state.Time.TimeScale);
         state.Scheduler.SetPaused(state.Time.Paused);
         state.Scheduler.SetBudget(state.Time.BudgetMillisecondsPerSecond);
-        state.Scheduler.Update(wallSeconds);
+        state.Scheduler.Update(wallSeconds, timing);
     }
 
     void ScienceEngine::Shutdown()
     {
         // 計算スレッドの完了を待つ。静的破棄の順序に依存せず、終了処理の中で止める。
         State().Clouds->WaitForIdle();
+        State().Heat->WaitForIdle();
+        State().Fields->WaitForIdle();
+        State().Chemistry->WaitForIdle();
+        State().Erosion->WaitForIdle();
+        State().AstroBio->WaitForIdle();
     }
 
     AtmosphereSettings& ScienceEngine::Atmosphere()

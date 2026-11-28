@@ -76,6 +76,7 @@ namespace MeshShaderRenderer
         {
             Settings Options;
             bool Supported = false, Active = false, Failed = false;
+            bool CoarseShadingSupported = false; // VRS Tier 2（三角形ごとの画素レート）
             D3D12_MESH_SHADER_TIER Tier = D3D12_MESH_SHADER_TIER_NOT_SUPPORTED;
             string Reason = "Not initialized";
             ComPtr<ID3D12RootSignature> ComputeRoot, OpaqueRoot;
@@ -84,6 +85,8 @@ namespace MeshShaderRenderer
             ComPtr<ID3D12PipelineState> NativeOpaquePSO, NativeVelocityPSO;
             ComPtr<ID3D12PipelineState> NativeBinnedOpaquePSO, NativeBinnedVelocityPSO;
             ComPtr<ID3D12PipelineState> NativeOverdrawPSO, NativeBinnedOverdrawPSO;
+            // 深度を出力しない PS の版（POM の無いマテリアル用。PS が深度を出力すると VRS が効かないため分ける）
+            ComPtr<ID3D12PipelineState> NativeOpaqueNoDepthPSO, NativeBinnedOpaqueNoDepthPSO;
             ComPtr<ID3D12CommandSignature> MeshSignature, FallbackSignature;
             ComPtr<ID3D12CommandSignature> MaterialBinSignature;
             array<Frame, GpuSceneBuffer::FrameCount> Frames;
@@ -227,7 +230,9 @@ namespace MeshShaderRenderer
             {
                 opaque[7 + i].InitAsShaderResourceView(33 + i);
             }
-            opaque[13].InitAsConstants(4, 6);
+            // b6：デバッグ表示, 時刻, 前フレームの時刻, 常に細分化, 粗く塗る画素の大きさ,
+            //     深度出力の有無によるマテリアルの絞り込み（後ろ 2 つは Nanite の不透明 AS/MS と mesh nodes だけが使う）
+            opaque[13].InitAsConstants(6, 6);
             CD3DX12_DESCRIPTOR_RANGE pages;
             pages.Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, VirtualGeometryStreaming::MaximumSlots, 0, 2);
             opaque[14].InitAsShaderResourceView(39);
@@ -318,6 +323,30 @@ namespace MeshShaderRenderer
             stream.MeshShader.Value = {nativeMS->GetBufferPointer(), nativeMS->GetBufferSize()};
             stream.PixelShader.Value = {nativePS->GetBufferPointer(), nativePS->GetBufferSize()};
             Check(createNativePipeline(state.NativeOpaquePSO));
+            // 深度を出力しない PS の版。無くても従来どおり 1 種類の PS ですべて描ける
+            ComPtr<ID3DBlob> nativeNoDepthPS;
+            try
+            {
+                nativeNoDepthPS = Shader("shader/hlsl/build/VirtualGeometryOpaqueNoDepthPS.cso");
+            }
+            catch (const std::exception& error)
+            {
+                WriteGraphicsLog("Nanite no-depth pixel shader unavailable: %s\n", error.what());
+            }
+            const auto createNoDepthPipeline = [&](ComPtr<ID3D12PipelineState>& output) {
+                if (!nativeNoDepthPS)
+                {
+                    return;
+                }
+                const auto original = stream.PixelShader.Value;
+                stream.PixelShader.Value = {nativeNoDepthPS->GetBufferPointer(), nativeNoDepthPS->GetBufferSize()};
+                if (FAILED(createNativePipeline(output)))
+                {
+                    output.Reset();
+                }
+                stream.PixelShader.Value = original;
+            };
+            createNoDepthPipeline(state.NativeOpaqueNoDepthPSO);
             // オーバードロー表示：深度を書かず常に通し、発光ターゲット（RT5）へ加算する
             const auto applyOverdraw = [](D3D12_DEPTH_STENCIL_DESC& depth, D3D12_BLEND_DESC& blend) {
                 depth.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
@@ -341,6 +370,7 @@ namespace MeshShaderRenderer
             VirtualGeometryMeshNodes::PipelineDesc nodeDesc;
             nodeDesc.Root = state.OpaqueRoot;
             nodeDesc.OpaquePixel = nativePS;
+            nodeDesc.OpaqueNoDepthPixel = nativeNoDepthPS;
             nodeDesc.Blend = stream.Blend.Value;
             nodeDesc.Rasterizer = stream.Rasterizer.Value;
             nodeDesc.Depth = stream.DepthStencil.Value;
@@ -368,6 +398,7 @@ namespace MeshShaderRenderer
                 auto binnedMS = Shader("shader/hlsl/build/VirtualGeometryBinnedMS.cso");
                 stream.MeshShader.Value = {binnedMS->GetBufferPointer(), binnedMS->GetBufferSize()};
                 Check(createNativePipeline(state.NativeBinnedOpaquePSO));
+                createNoDepthPipeline(state.NativeBinnedOpaqueNoDepthPSO);
                 {
                     // マテリアルごとの専用 PSO（ネイティブ階層）：マテリアルビンの描画と同じ設定で、ピクセルシェーダーだけ専用版
                     const MeshStream base = stream;
@@ -597,6 +628,17 @@ namespace MeshShaderRenderer
             SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &bindings, sizeof(bindings))) &&
             bindings.ResourceBindingTier >= D3D12_RESOURCE_BINDING_TIER_2;
         s.Tier = options.MeshShaderTier;
+        D3D12_FEATURE_DATA_D3D12_OPTIONS6 shadingRate{};
+        s.CoarseShadingSupported =
+            SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS6, &shadingRate, sizeof(shadingRate))) &&
+            shadingRate.VariableShadingRateTier >= D3D12_VARIABLE_SHADING_RATE_TIER_2;
+        // メッシュシェーダーから SV_ShadingRate を出すには、この機能も必要（無いと動作は未定義）
+        D3D12_FEATURE_DATA_D3D12_OPTIONS10 meshShadingRate{};
+        s.CoarseShadingSupported =
+            s.CoarseShadingSupported &&
+            SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS10, &meshShadingRate,
+                                                  sizeof(meshShadingRate))) &&
+            meshShadingRate.MeshShaderPerPrimitiveShadingRateSupported;
         s.Reason = s.Supported ? "Nanite automatic static geometry rendering"
                                : "Mesh Shader/SM6.5 unsupported; traditional rendering";
         char env[8]{};
@@ -625,6 +667,11 @@ namespace MeshShaderRenderer
     bool IsActive()
     {
         return Data().Active;
+    }
+
+    bool CoarseShadingSupported()
+    {
+        return Data().CoarseShadingSupported;
     }
 
     bool NativePipelineReady()
@@ -1137,75 +1184,140 @@ namespace MeshShaderRenderer
                 // ディスプレイスメントの動的テッセレーションは Debug / Release とも常に有効
                 // （以前は Debug で 0 になり、平面がローポリのまま表示されていた）
                 constexpr uint32_t alwaysSubdivideDisplacement = 1;
+                // 接近時の粗いシェーディング：不透明の GBuffer 描画だけ（デバッグ表示中は等倍で見せる）
+                ComPtr<ID3D12GraphicsCommandList5> shadingRateCommands;
+                const bool coarseShading = !velocity && debugView == 0 && visualization.CoarseShadingWhenMagnified &&
+                                           data.CoarseShadingSupported &&
+                                           SUCCEEDED(commands->QueryInterface(IID_PPV_ARGS(&shadingRateCommands)));
+                const float coarseWorldPerPixel =
+                    coarseShading ? std::clamp(visualization.CoarseShadingMillimetersPerPixel, 0.1f, 50.0f) * 0.001f
+                                  : 0.0f;
+                // 深度出力の有無によるマテリアルの絞り込み（VirtualGeometryMS.hlsl の NATIVE_DEPTH_FILTER_* と一致させる）
+                constexpr uint32_t depthFilterAll = 0, depthFilterExporting = 1, depthFilterPlain = 2;
                 const uint32_t geometryConstants[] = {debugView, std::bit_cast<uint32_t>(time),
                                                      std::bit_cast<uint32_t>(previousTime),
-                                                     alwaysSubdivideDisplacement};
+                                                     alwaysSubdivideDisplacement,
+                                                     std::bit_cast<uint32_t>(coarseWorldPerPixel), depthFilterAll};
                 commands->SetGraphicsRoot32BitConstants(13, _countof(geometryConstants), geometryConstants, 0);
+                const auto setDepthFilter = [commands](uint32_t filter) {
+                    commands->SetGraphicsRoot32BitConstants(13, 1, &filter, 5);
+                };
                 commands->SetGraphicsRootShaderResourceView(
                     14, VirtualGeometryStreaming::ResidencyBuffer().Resource()->GetGPUVirtualAddress());
                 commands->SetGraphicsRootDescriptorTable(15, VirtualGeometryStreaming::PageDescriptors());
+                const bool overdraw = !velocity && visualization.View == VirtualGeometryTraversal::DebugView::Overdraw;
                 ID3D12PipelineState* nativePipeline = nullptr;
+                ID3D12PipelineState* noDepthPipeline = nullptr;
                 if (binning)
                 {
                     nativePipeline = velocity ? data.NativeBinnedVelocityPSO.Get() : data.NativeBinnedOpaquePSO.Get();
+                    noDepthPipeline = data.NativeBinnedOpaqueNoDepthPSO.Get();
                 }
                 else
                 {
                     nativePipeline = velocity ? data.NativeVelocityPSO.Get() : data.NativeOpaquePSO.Get();
+                    noDepthPipeline = data.NativeOpaqueNoDepthPSO.Get();
                 }
-                commands->SetPipelineState(nativePipeline);
-                if (!velocity && visualization.View == VirtualGeometryTraversal::DebugView::Overdraw)
+                ID3D12PipelineState* genericPipeline = nativePipeline;
+                if (overdraw)
                 {
-                    commands->SetPipelineState(binning ? data.NativeBinnedOverdrawPSO.Get()
-                                                       : data.NativeOverdrawPSO.Get());
+                    genericPipeline = binning ? data.NativeBinnedOverdrawPSO.Get() : data.NativeOverdrawPSO.Get();
                 }
+                // PS が深度を出力すると VRS の粗いシェーディングが無効になる（D3D12 の仕様）。粗く塗るときは
+                // POM を使うマテリアル（深度を出力する PS）と使わないマテリアル（深度を出力しない PS）を分けて 2 回描く。
+                // mesh nodes は、深度を出力しない版のグラフができていて、専用 PS の区画が無い（汎用 PS だけの）ときに限る
+                const bool noDepthReady =
+                    meshNodes ? VirtualGeometryMeshNodes::Ready(VirtualGeometryMeshNodes::Variant::OpaqueNoDepth) &&
+                                    VirtualGeometryMeshNodes::SpecializedMaterials().empty()
+                              : noDepthPipeline != nullptr;
+                const bool splitByDepthExport = coarseShading && !overdraw && noDepthReady;
                 RenderProfiler::ScopedEvent nativeProfile(
                     meshNodes ? (velocity ? "Nanite Velocity Mesh Nodes" : "Nanite Mesh Nodes")
                               : (velocity ? "Nanite Velocity Mesh Shader" : "Nanite Mesh Shader"),
                     commands);
-                // mesh nodes：可視クラスターをチャンク単位で DispatchGraph 1 回にまとめて描く（件数は GPU が読む）。
-                // 記録できなかったとき（クラスター数の上限を超えたなど）は下の従来の ExecuteIndirect で描く
-                const bool graphDispatched =
-                    meshNodes &&
-                    VirtualGeometryMeshNodes::DispatchPipline(
-                        commands, nodeVariant, VirtualGeometryTraversal::GetSettings().MaxSelectedClusters);
-                if (graphDispatched)
+                if (shadingRateCommands)
                 {
-                    // DispatchGraph で描画済み
+                    // 三角形ごとの画素レート（SV_ShadingRate）を採用する。基準は 1×1 なので、MS が 1×1 を出せば従来どおり
+                    const D3D12_SHADING_RATE_COMBINER combiners[D3D12_RS_SET_SHADING_RATE_COMBINER_COUNT] = {
+                        D3D12_SHADING_RATE_COMBINER_MAX, D3D12_SHADING_RATE_COMBINER_PASSTHROUGH};
+                    shadingRateCommands->RSSetShadingRate(D3D12_SHADING_RATE_1X1, combiners);
                 }
-                else if (binning)
-                {
+                // ExecuteIndirect で描く（mesh nodes を使わないとき・記録できなかったとき）。
+                // drawSpecialized：専用 PSO のビンも描くか（2 回に分けるときは 1 回目だけ）
+                const auto drawIndirect = [&](ID3D12PipelineState* pipeline, bool drawSpecialized) {
+                    commands->SetPipelineState(pipeline);
+                    if (!binning)
+                    {
+                        commands->ExecuteIndirect(data.MeshSignature.Get(), 1,
+                                                  VirtualGeometryTraversal::ArgumentBuffer(phase).Resource(),
+                                                  VirtualGeometryTraversal::ArgumentOffset(phase), nullptr, 0);
+                        return;
+                    }
                     commands->ExecuteIndirect(data.MaterialBinSignature.Get(),
                                               VirtualGeometryBinning::MaximumCommands(),
                                               VirtualGeometryBinning::ArgumentBuffer().Resource(), 0,
                                               VirtualGeometryBinning::CounterBuffer().Resource(), 0);
+                    if (!drawSpecialized)
+                    {
+                        return;
+                    }
                     // 専用 PSO に分けたマテリアルのビン（汎用のコマンド列には入っていない）。
-                    // Velocity はビンごとの PSO が要らないので、同じ Velocity PSO で描く
+                    // Velocity はビンごとの PSO が要らないので、同じ Velocity PSO で描く。
+                    // 専用 PS は深度を出力するので、絞り込まずにすべて描く
+                    setDepthFilter(depthFilterAll);
                     const auto& split = VirtualGeometryBinning::SpecializedMaterials();
                     for (uint32_t index = 0; index < split.size(); ++index)
                     {
-                        ID3D12PipelineState* pipeline = nativePipeline;
+                        ID3D12PipelineState* specializedPipeline = nativePipeline;
                         if (!velocity)
                         {
                             for (const auto& item : data.NativeSpecialized)
                             {
                                 if (item.Material == split[index])
                                 {
-                                    pipeline = item.Pso;
+                                    specializedPipeline = item.Pso;
                                 }
                             }
                         }
-                        commands->SetPipelineState(pipeline);
+                        commands->SetPipelineState(specializedPipeline);
                         commands->ExecuteIndirect(data.MaterialBinSignature.Get(), 1,
                                                   VirtualGeometryBinning::ArgumentBuffer().Resource(),
                                                   VirtualGeometryBinning::SpecializedCommandOffset(index), nullptr, 0);
                     }
+                };
+                // mesh nodes：可視クラスターをチャンク単位で DispatchGraph 1 回にまとめて描く（件数は GPU が読む）。
+                // 記録できなかったとき（クラスター数の上限を超えたなど）は従来の ExecuteIndirect で描く
+                const auto drawPass = [&](VirtualGeometryMeshNodes::Variant variant, ID3D12PipelineState* pipeline,
+                                          bool drawSpecialized) {
+                    const bool graphDispatched =
+                        meshNodes &&
+                        VirtualGeometryMeshNodes::DispatchPipline(
+                            commands, variant, VirtualGeometryTraversal::GetSettings().MaxSelectedClusters);
+                    if (!graphDispatched)
+                    {
+                        drawIndirect(pipeline, drawSpecialized);
+                    }
+                };
+                if (splitByDepthExport)
+                {
+                    // 1 回目：POM のあるマテリアル（と専用 PSO のビン）を、深度を出力する PS で描く
+                    setDepthFilter(depthFilterExporting);
+                    drawPass(nodeVariant, nativePipeline, true);
+                    // 2 回目：POM の無いマテリアルを、深度を出力しない PS で描く（VRS の 2×2 が効く）。
+                    // 深度を出力しない PSO が無いときの ExecuteIndirect は、深度を出力する PSO で描く（見た目は同じ）
+                    setDepthFilter(depthFilterPlain);
+                    drawPass(VirtualGeometryMeshNodes::Variant::OpaqueNoDepth,
+                             noDepthPipeline ? noDepthPipeline : nativePipeline, false);
+                    setDepthFilter(depthFilterAll);
                 }
                 else
                 {
-                    commands->ExecuteIndirect(data.MeshSignature.Get(), 1,
-                                              VirtualGeometryTraversal::ArgumentBuffer(phase).Resource(),
-                                              VirtualGeometryTraversal::ArgumentOffset(phase), nullptr, 0);
+                    drawPass(nodeVariant, genericPipeline, true);
+                }
+                if (shadingRateCommands)
+                {
+                    // 後続のパスへ持ち越さない（既定の 1×1・合成なしへ戻す）
+                    shadingRateCommands->RSSetShadingRate(D3D12_SHADING_RATE_1X1, nullptr);
                 }
                 if (!displacementBarriers.empty())
                 {

@@ -10,11 +10,15 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <deque>
-#include <functional>
+#include <future>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -77,10 +81,101 @@ namespace Science
             return value <= 0.0031308 ? 12.92 * value : 1.055 * std::pow(value, 1.0 / 2.4) - 0.055;
         }
 
-        // テクスチャへ書き込む。プレーンの UV は +U = −X、+V = +Z なので、見る人の向き（左上が奥・左）に
-        // 合わせて 180° 回して詰める。立方体・球の単色テクスチャは向きに関係しない。
-        void Upload(const std::string& path, const Image& image)
+        uint8_t EncodeSrgb8Exact(double value)
         {
+            return static_cast<uint8_t>(std::lround(EncodeSrgb(value) * 255.0));
+        }
+
+        // 線形の値 → 8 bit の sRGB。画素ごとの pow をやめ、表引きにする。
+        //  ・各段階の境目（線形の値）は EncodeSrgb8Exact そのものを二分法で解いて求める
+        //  ・[0, 1) を等分した区間ごとに、区間の下端での段階を持つ
+        //  ・値の段階は「区間の下端の段階」から、越えた境目の分だけ進めて求める（1 区間で越える境目は高々 1 つ）
+        // 境目を正確に比べるので、結果は pow で求めた値と同じになる。
+        class SrgbEncoder
+        {
+        public:
+            SrgbEncoder()
+            {
+                for (int level = 1; level <= 255; ++level)
+                {
+                    m_Thresholds[level - 1] = LowestValueReaching(level);
+                }
+                for (int bucket = 0; bucket < BucketCount; ++bucket)
+                {
+                    const double lowerEdge = static_cast<double>(bucket) / BucketCount;
+                    m_BucketLevel[bucket] = LevelBySearch(lowerEdge);
+                }
+            }
+
+            uint8_t Encode(double linear) const
+            {
+                // NaN は比較がすべて偽になるので先に除く（従来の pow 経由でも 0 になっていた）
+                if (std::isnan(linear) || linear <= 0.0)
+                {
+                    return 0;
+                }
+                if (linear >= 1.0)
+                {
+                    return 255;
+                }
+                // BucketCount は 2 の累乗なので linear * BucketCount は丸め誤差なく求まり、区間の下端 <= linear が保証される
+                const int bucket = static_cast<int>(linear * BucketCount);
+                int level = m_BucketLevel[bucket];
+                while (level < 255 && linear >= m_Thresholds[level])
+                {
+                    ++level;
+                }
+                return static_cast<uint8_t>(level);
+            }
+
+        private:
+            // EncodeSrgb8Exact(value) >= level となる最小の値（EncodeSrgb は単調増加）
+            static double LowestValueReaching(int level)
+            {
+                double below = 0.0; // 常に level 未満
+                double reached = 1.0; // 常に level 以上
+                while (true)
+                {
+                    const double middle = below + (reached - below) * 0.5;
+                    const bool converged = middle <= below || middle >= reached;
+                    if (converged)
+                    {
+                        return reached;
+                    }
+                    if (EncodeSrgb8Exact(middle) >= level)
+                    {
+                        reached = middle;
+                    }
+                    else
+                    {
+                        below = middle;
+                    }
+                }
+            }
+
+            // linear 以下の境目の数が 8 bit の値になる
+            uint8_t LevelBySearch(double linear) const
+            {
+                const auto passed = std::upper_bound(m_Thresholds.begin(), m_Thresholds.end(), linear);
+                return static_cast<uint8_t>(passed - m_Thresholds.begin());
+            }
+
+            static constexpr int BucketCount = 4096;
+            std::array<double, 255> m_Thresholds{}; // m_Thresholds[i]：段階 i + 1 に達する最小の値
+            std::array<uint8_t, BucketCount> m_BucketLevel{};
+        };
+
+        const SrgbEncoder& Srgb()
+        {
+            static const SrgbEncoder encoder;
+            return encoder;
+        }
+
+        // テクスチャへ書き込む RGBA8 の画素。プレーンの UV は +U = −X、+V = +Z なので、見る人の向き
+        // （左上が奥・左）に合わせて 180° 回して詰める。立方体・球の単色テクスチャは向きに関係しない。
+        std::vector<uint8_t> EncodePixels(const Image& image)
+        {
+            const SrgbEncoder& srgb = Srgb();
             std::vector<uint8_t> bytes(static_cast<size_t>(image.Width) * image.Height * 4);
             for (int y = 0; y < image.Height; ++y)
             {
@@ -90,13 +185,22 @@ namespace Science
                     const size_t target = (static_cast<size_t>(image.Height - 1 - y) * image.Width + (image.Width - 1 - x)) * 4;
                     for (int c = 0; c < 3; ++c)
                     {
-                        bytes[target + c] = static_cast<uint8_t>(std::lround(EncodeSrgb(pixel[c]) * 255.0));
+                        bytes[target + c] = srgb.Encode(pixel[c]);
                     }
                     bytes[target + 3] = 255;
                 }
             }
-            TextureManager::UpdateDynamicPixels(std::filesystem::u8path(path), image.Width, image.Height, 1, true,
-                                                std::move(bytes));
+            return bytes;
+        }
+
+        void UploadPixels(const std::string& path, int width, int height, std::vector<uint8_t> bytes)
+        {
+            TextureManager::UpdateDynamicPixels(std::filesystem::u8path(path), width, height, 1, true, std::move(bytes));
+        }
+
+        void Upload(const std::string& path, const Image& image)
+        {
+            UploadPixels(path, image.Width, image.Height, EncodePixels(image));
         }
 
         // ---- 色の対応 --------------------------------------------------------------------------
@@ -131,7 +235,9 @@ namespace Science
         constexpr Rgb EmptyCellColor{0.05, 0.05, 0.06};
 
         // FieldSlice を正方形の画像に双線形で引き伸ばす。FieldSlice は行 0 が画像の上になるよう格納されている。
-        Image FieldImage(const FieldSlice& slice, const std::function<Rgb(double)>& colorOf, double minimum, double maximum)
+        // colorOf はテンプレートで受け、画素ごとの std::function 呼び出しを避ける（インライン化させる）。
+        template<class ColorOf>
+        Image FieldImage(const FieldSlice& slice, const ColorOf& colorOf, double minimum, double maximum)
         {
             Image image(FieldResolution, FieldResolution);
             if (slice.Width < 2 || slice.Height < 2 || slice.Values.empty())
@@ -199,17 +305,16 @@ namespace Science
 
         Image DrawHeat(bool liquid)
         {
-            const HeatGrid& grid = ScienceEngine::Heat().Grid();
-            if (grid.SizeX() == 0)
+            const auto& heat = ScienceEngine::Heat().Latest();
+            if (heat.Revision == 0)
             {
                 return Image(FieldResolution, FieldResolution);
             }
-            const int middle = grid.SizeX() / 2;
             if (liquid)
             {
-                return FieldImage(grid.LiquidSlice(middle), [](double t) { return Rgb{0.1 + 0.1 * t, 0.15 + 0.45 * t, 0.25 + 0.75 * t}; }, 0.0, 1.0);
+                return FieldImage(heat.Liquid, [](double t) { return Rgb{0.1 + 0.1 * t, 0.15 + 0.45 * t, 0.25 + 0.75 * t}; }, 0.0, 1.0);
             }
-            return SequentialField(grid.TemperatureSlice(middle));
+            return SequentialField(heat.Temperature);
         }
 
         Image DrawFlame()
@@ -361,13 +466,13 @@ namespace Science
 
         Image DrawErosion()
         {
-            const TerrainErosion& terrain = ScienceEngine::Erosion().Terrain();
-            if (terrain.Width() == 0)
+            const auto& terrain = ScienceEngine::Erosion().Latest();
+            if (terrain.Height.Width == 0)
             {
                 return Image(FieldResolution, FieldResolution);
             }
-            const FieldSlice height = terrain.HeightSlice();
-            const FieldSlice water = terrain.WaterSlice();
+            const FieldSlice& height = terrain.Height;
+            const FieldSlice& water = terrain.Water;
             float low = 0.0f, high = 0.0f;
             FiniteRange(height, low, high);
             Image image = FieldImage(height, [](double t) {
@@ -397,12 +502,12 @@ namespace Science
 
         Image DrawElectricField()
         {
-            const ElectromagneticField& field = ScienceEngine::Fields().Field();
-            if (field.Width() == 0)
+            const auto& electric = ScienceEngine::Fields().Latest().Electric;
+            if (!electric)
             {
                 return Image(FieldResolution, FieldResolution, {1.0, 1.0, 1.0});
             }
-            const FieldSlice slice = field.ElectricSlice();
+            const auto& slice = *electric;
             float minimum = 0.0f, maximum = 0.0f;
             FiniteRange(slice, minimum, maximum);
             const double extent = std::max({std::fabs(minimum), std::fabs(maximum), 1.0e-12f});
@@ -412,24 +517,12 @@ namespace Science
         Image DrawPlasma()
         {
             // 位相空間（横：位置 x、縦：速度 v）の粒子の密度
-            const ElectrostaticPlasma& plasma = ScienceEngine::Fields().Plasma();
-            Image image(FieldResolution, FieldResolution, {0.02, 0.02, 0.05});
-            if (plasma.Cells() == 0)
+            const auto& counts = ScienceEngine::Fields().Latest().PhaseCounts;
+            constexpr int resolution = FieldSimulation::PhaseResolution;
+            Image image(resolution, resolution, {0.02, 0.02, 0.05});
+            if (counts.empty())
             {
                 return image;
-            }
-            const double velocityRange = std::max(0.03, 2.0 * ScienceEngine::Laboratory().PlasmaPerturbation);
-            std::vector<int> counts(static_cast<size_t>(FieldResolution) * FieldResolution, 0);
-            const auto& positions = plasma.Positions();
-            const auto& velocities = plasma.Velocities();
-            for (size_t p = 0; p < positions.size(); ++p)
-            {
-                const int x = static_cast<int>(positions[p] / plasma.Length() * FieldResolution);
-                const int y = static_cast<int>((0.5 - 0.5 * velocities[p] / velocityRange) * FieldResolution);
-                if (x >= 0 && y >= 0 && x < FieldResolution && y < FieldResolution)
-                {
-                    ++counts[static_cast<size_t>(y) * FieldResolution + x];
-                }
             }
             for (size_t index = 0; index < counts.size(); ++index)
             {
@@ -444,8 +537,7 @@ namespace Science
             // 上から見た内側の太陽系（火星までが収まる縮尺）。軌跡は直近の位置を残して描く。
             constexpr size_t TrailLength = 160;
             Image image(FieldResolution, FieldResolution, {0.01, 0.01, 0.03});
-            const GravitySystem& gravity = ScienceEngine::AstroBio().Gravity();
-            const auto& bodies = gravity.Bodies();
+            const auto& bodies = ScienceEngine::AstroBio().Latest().Bodies;
             if (bodies.empty())
             {
                 return image;
@@ -477,13 +569,13 @@ namespace Science
 
         Image DrawColony()
         {
-            const ColonyGrowth& colony = ScienceEngine::AstroBio().Colony();
-            if (colony.TotalBiomass() <= 0.0)
+            const auto& colony = ScienceEngine::AstroBio().Latest();
+            if (colony.TotalBiomass <= 0.0)
             {
                 return Image(FieldResolution, FieldResolution, {0.85, 0.8, 0.6});
             }
             float minimum = 0.0f, maximum = 0.0f;
-            const FieldSlice slice = colony.BiomassSlice();
+            const FieldSlice& slice = colony.Biomass;
             FiniteRange(slice, minimum, maximum);
             // 寒天培地（淡い黄）の上のコロニー（白〜クリーム色）
             return FieldImage(slice, [](double t) {
@@ -561,10 +653,13 @@ namespace Science
             double Time = 0.0;
             double FlameDoneSeconds = 0.0;
             size_t NextSample = 0;                         // 次に描き直す kSamples の位置（1 フレームに 1 つずつ回る）
-            std::unordered_set<int> Present;               // シーンが使っている現象
+            std::unordered_map<int, int> Present;          // シーンが使っている現象と SRV
             std::unordered_set<int> Activated;             // ソルバーを有効にした現象
             std::unordered_map<int, Image> StaticImages;   // 一度描いた静的な現象の画像
+            std::unordered_map<int, uint64_t> UploadedRevision;
             std::vector<std::deque<std::array<double, 2>>> Trails;
+            // 水面の集光は光線追跡が重いので、主スレッドを止めないよう計算スレッドで RGBA8 まで作る
+            std::future<std::vector<uint8_t>> CausticsPixels;
         };
 
         DisplayState& State()
@@ -573,33 +668,86 @@ namespace Science
             return state;
         }
 
-        std::string NormalizedPath(std::string path)
+        bool SamePathCharacters(std::string_view input, std::string_view expected)
         {
-            std::replace(path.begin(), path.end(), '\\', '/');
-            std::transform(path.begin(), path.end(), path.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-            return path;
+            return std::equal(input.begin(), input.end(), expected.begin(), expected.end(),
+                              [](unsigned char a, unsigned char b) {
+                if (a == '\\')
+                {
+                    a = '/';
+                }
+                return std::tolower(a) == std::tolower(b);
+            });
         }
 
         // シーンのマテリアルが使っている Science テクスチャを集める
-        std::unordered_set<int> ScanScene()
+        std::unordered_map<int, int> ScanScene()
         {
-            std::unordered_set<std::string> paths;
+            std::unordered_map<int, int> present;
+            const std::string_view folder = TextureFolder;
             ComponentManager::ForEachComponent<MaterialComponent>([&](EntityID, MaterialComponent& material) {
-                if (!material.TexturePath.empty())
+                const std::string_view path = material.TexturePath;
+                if (path.size() <= folder.size() || !SamePathCharacters(path.substr(0, folder.size()), folder))
                 {
-                    paths.insert(NormalizedPath(material.TexturePath));
+                    return;
+                }
+                for (const SampleInfo& sample : kSamples)
+                {
+                    if (SamePathCharacters(path.substr(folder.size()), sample.File))
+                    {
+                        const int id = static_cast<int>(sample.Id);
+                        auto [entry, inserted] = present.try_emplace(id, material.TextureID);
+                        if (!inserted && entry->second < 0)
+                        {
+                            entry->second = material.TextureID;
+                        }
+                        break;
+                    }
                 }
             });
-            std::unordered_set<int> present;
-            const std::string folder = NormalizedPath(TextureFolder);
             for (const SampleInfo& sample : kSamples)
             {
-                if (paths.count(folder + NormalizedPath(sample.File)))
+                const auto entry = present.find(static_cast<int>(sample.Id));
+                if (entry != present.end() && entry->second < 0)
                 {
-                    present.insert(static_cast<int>(sample.Id));
+                    entry->second = TextureManager::FindLoadedTexture(std::filesystem::u8path(
+                        std::string(TextureFolder) + sample.File));
                 }
             }
             return present;
+        }
+
+        std::optional<uint64_t> DisplayRevision(const SampleInfo& sample)
+        {
+            if (!sample.Animated)
+            {
+                return 0;
+            }
+            switch (sample.Id)
+            {
+                case Sample::HeatTemperature:
+                case Sample::HeatLiquid:
+                    return ScienceEngine::Heat().Latest().Revision;
+                case Sample::GrayScott:
+                case Sample::Flame:
+                    return ScienceEngine::Chemistry().Revision();
+                case Sample::Steel:
+                case Sample::SiliconLive:
+                    return ScienceEngine::Corrosion().Revision();
+                case Sample::Mirage:
+                    // 蜃気楼の図は地表の気温だけで決まる。気温のビット列を版として使い、変わったときだけ描き直す。
+                    return std::bit_cast<uint32_t>(ScienceEngine::Atmosphere().SurfaceTemperatureCelsius);
+                case Sample::Erosion:
+                    return ScienceEngine::Erosion().Latest().Revision;
+                case Sample::ElectricField:
+                case Sample::Plasma:
+                    return ScienceEngine::Fields().Latest().Revision;
+                case Sample::Orbits:
+                case Sample::Colony:
+                    return ScienceEngine::AstroBio().Latest().Revision;
+                default:
+                    return std::nullopt;
+            }
         }
 
         // シーンに初めて現れた現象のソルバーを動かす（以後は ScienceStudio の設定どおり）
@@ -652,7 +800,7 @@ namespace Science
             case Sample::HeatLiquid:
                 return DrawHeat(true);
             case Sample::GrayScott:
-                return SequentialField(ScienceEngine::Chemistry().Pattern().SliceV());
+                return SequentialField(ScienceEngine::Chemistry().PatternSlice());
             case Sample::Flame:
                 return DrawFlame();
             case Sample::Steel:
@@ -700,6 +848,28 @@ namespace Science
         }
 
         // 燃え尽きた反応器を数秒後に初期状態へ戻し、着火から燃焼までを繰り返し見せる
+        // 前回の計算が終わっていればその画素を書き込み、次の時刻の計算を始める。書き込んだら true。
+        // DrawCaustics は時刻だけで決まる純粋な計算で、ソルバーの状態に触れないので別スレッドで描いてよい。
+        bool PublishCaustics(DisplayState& state, const std::string& path)
+        {
+            auto& job = state.CausticsPixels;
+            if (job.valid() && job.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
+            {
+                return false;
+            }
+            bool uploaded = false;
+            if (job.valid())
+            {
+                UploadPixels(path, FieldResolution, FieldResolution, job.get());
+                uploaded = true;
+            }
+            const double time = state.Time;
+            job = std::async(std::launch::async, [time] {
+                return EncodePixels(DrawCaustics(time));
+            });
+            return uploaded;
+        }
+
         void LoopCombustion(DisplayState& state, double wallSeconds)
         {
             const CombustionReactor& reactor = ScienceEngine::Chemistry().Reactor();
@@ -737,33 +907,60 @@ namespace Science
                 {
                     Activate(sample.Id);
                 }
-                // 静的な見本は描いた画像を保持し、調べるたびに送り直す（シーンを読み直してテクスチャが作り直された場合に備える）
-                if (!sample.Animated)
-                {
-                    auto cached = state.StaticImages.find(id);
-                    if (cached == state.StaticImages.end())
-                    {
-                        cached = state.StaticImages.emplace(id, Draw(sample.Id, state)).first;
-                    }
-                    Upload(std::string(TextureFolder) + sample.File, cached->second);
-                }
             }
         }
         if (state.Present.count(static_cast<int>(Sample::Flame)))
         {
             LoopCombustion(state, wallSeconds);
         }
-        // 動く見本は 1 フレームに 1 つずつ順番に描き直し、描画の負荷をフレーム間に分散する
+        // Publish at most one texture per frame, including static previews after a scene load.
         constexpr size_t SampleCount = std::size(kSamples);
         for (size_t tried = 0; tried < SampleCount; ++tried)
         {
             const SampleInfo& sample = kSamples[state.NextSample];
             state.NextSample = (state.NextSample + 1) % SampleCount;
-            if (sample.Animated && state.Present.count(static_cast<int>(sample.Id)))
+            const int id = static_cast<int>(sample.Id);
+            const auto visible = state.Present.find(id);
+            if (visible == state.Present.end() || visible->second < 0)
             {
-                Upload(std::string(TextureFolder) + sample.File, Draw(sample.Id, state));
-                break;
+                continue;
             }
+            const auto revision = DisplayRevision(sample);
+            if (revision)
+            {
+                uint64_t textureRevision = 0;
+                TextureManager::GetTextureResource(visible->second, nullptr, &textureRevision);
+                const auto last = state.UploadedRevision.find(id);
+                if (textureRevision != 0 && last != state.UploadedRevision.end() && last->second == *revision)
+                {
+                    continue;
+                }
+                state.UploadedRevision.insert_or_assign(id, *revision);
+            }
+            const auto path = std::string(TextureFolder) + sample.File;
+            if (sample.Id == Sample::Caustics)
+            {
+                // 計算中なら、このフレームの書き込みは次の現象に譲る
+                if (PublishCaustics(state, path))
+                {
+                    break;
+                }
+                continue;
+            }
+            if (sample.Animated)
+            {
+                Upload(path, Draw(sample.Id, state));
+            }
+            else
+            {
+                auto cached = state.StaticImages.find(id);
+                if (cached == state.StaticImages.end())
+                {
+                    cached = state.StaticImages.emplace(id, Draw(sample.Id, state)).first;
+                }
+                Upload(path, cached->second);
+            }
+            break;
         }
     }
 }

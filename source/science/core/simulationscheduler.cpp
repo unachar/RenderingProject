@@ -48,7 +48,7 @@ namespace Science
         m_TimeScale = std::isfinite(scale) ? std::clamp(scale, 0.0, 10000.0) : 1.0;
     }
 
-    void SimulationScheduler::Update(double wallSeconds)
+    void SimulationScheduler::Update(double wallSeconds, TimingSink timing)
     {
         if (m_Paused || !std::isfinite(wallSeconds) || wallSeconds <= 0.0)
         {
@@ -71,7 +71,12 @@ namespace Science
             entry.System->Advance(entry.PendingWallSeconds * timeScale);
             const auto end = std::chrono::steady_clock::now();
             entry.LastCostMilliseconds = std::chrono::duration<double, std::milli>(end - start).count();
-            entry.AverageCostMilliseconds += 0.2 * (entry.LastCostMilliseconds - entry.AverageCostMilliseconds);
+            if (timing)
+            {
+                timing(entry.System->Name(), entry.LastCostMilliseconds);
+            }
+            const double computeCost = entry.LastCostMilliseconds + entry.System->WorkerCostMilliseconds();
+            entry.AverageCostMilliseconds += 0.2 * (computeCost - entry.AverageCostMilliseconds);
             entry.MeasuredRateHz = 1.0 / entry.PendingWallSeconds;
             entry.PendingWallSeconds = 0.0;
         }
@@ -99,7 +104,7 @@ namespace Science
         {
             const Entry& entry = m_Entries[index];
             status.push_back({std::string(entry.System->Name()), entry.System->UpdateRateHz(), entry.MeasuredRateHz,
-                              entry.LastCostMilliseconds, entry.RateScale});
+                              entry.LastCostMilliseconds, entry.RateScale, entry.System->WorkerCostMilliseconds()});
         }
         return status;
     }

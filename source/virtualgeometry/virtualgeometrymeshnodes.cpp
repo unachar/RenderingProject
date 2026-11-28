@@ -487,6 +487,7 @@ namespace VirtualGeometryMeshNodes
                                 : variant == Variant::Velocity          ? desc.VelocityPixel.Get()
                                 : variant == Variant::MeshletOpaque   ? desc.MeshletOpaquePixel.Get()
                                 : variant == Variant::MeshletVelocity ? desc.MeshletVelocityPixel.Get()
+                                : variant == Variant::OpaqueNoDepth   ? desc.OpaqueNoDepthPixel.Get()
                                                                       : desc.OpaquePixel.Get();
             if (!desc.Root || !generic)
             {
@@ -830,6 +831,11 @@ namespace VirtualGeometryMeshNodes
         {
             RequestBuild(Variant::Overdraw, {});
         }
+        // POM の無いマテリアルを深度を出力しない PS で描く版（汎用 PS だけの 1 区画。粗いシェーディング用）
+        if (state.Desc.OpaqueNoDepthPixel && !state.Graphs[Index(Variant::OpaqueNoDepth)])
+        {
+            RequestBuild(Variant::OpaqueNoDepth, {});
+        }
         const Variant primary = overdrawView ? Variant::Overdraw : Variant::Opaque;
         stats.ActiveThisFrame = state.Graphs[Index(primary)] != nullptr;
         if (!stats.ActiveThisFrame)
@@ -1095,7 +1101,7 @@ namespace VirtualGeometryMeshNodes
         }
         const char* names[] = {"Opaque", "Velocity", "Overdraw", "MeshletOpaque", "MeshletVelocity", "GpuDrivenOpaque",
                                  "GpuDrivenVelocity", "GpuDrivenVisibility", "GpuDrivenOccluder",
-                                 "TerrainGeometry", "TerrainVisibility"};
+                                 "TerrainGeometry", "TerrainVisibility", "OpaqueNoDepth"};
         bool anyFailed = false;
         for (uint32_t index = 0; index < kVariantCount; ++index)
         {

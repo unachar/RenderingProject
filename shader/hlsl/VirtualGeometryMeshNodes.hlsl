@@ -107,6 +107,9 @@ void VGClassify(DispatchNodeInputRecord<VGClassifyRecord> input, uint3 group : S
         const GPUInstanceData velocityInstance = Instances[item.InstanceIndex];
         const float4 velocityDisplacement = LoadSceneDisplacement(Materials, item.MaterialIndex);
         emitVelocity = NativeClusterNeedsVelocity(velocityInstance, velocityDisplacement);
+#else
+        // 深度出力の有無で PS を分けて 2 回描くとき（グラフを 2 つ発行）、このパスの対象外のマテリアルは描かない
+        emitVelocity = NativeMaterialInDepthFilter(item.MaterialIndex);
 #endif
         if (emitVelocity)
         {

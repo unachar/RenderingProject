@@ -23,34 +23,47 @@ cbuffer BloomConstants : register(b0)
     float Time;
     float WindX;
     uint FirstLevel;
-    uint Flags; // bit0 = ブルーム、bit1 = フレア、bit2 = 雨、bit3 = 雪、bit4 = 太陽のレンズフレア、bit5 = ディフュージョン
+    // bit0 = ブルーム、bit1 = フレア、bit2 = 雨、bit3 = 雪、bit4 = 太陽のレンズフレア、bit5 = ディフュージョン、
+    // bit6 = 月のレンズフレア、bit7 = 雲の透過率（t4）が有効
+    uint Flags;
     float DiffusionAmount;
     float DiffusionRadius; // 出力解像度のピクセル
     float2 DiffusionPad;
 };
 
-// 太陽のレンズフレア（AdvancedEffects::SunFlareConstants と同じ並び）
+// 太陽・月のレンズフレア（AdvancedEffects::FlareSourceConstants と同じ並び）
+struct FlareSource
+{
+    float2 Uv;        // 光源の画面 UV（画面外のこともある）
+    float Visible;    // 画面内 / 高度によるフェード
+    float Aspect;     // 幅 / 高さ
+    float3 Color;     // 光源の色 × 強度（線形 HDR。露出前のシーンと同じ単位なので、露出も同じだけ掛かる）
+    float Intensity;
+    float Glare;
+    float Starburst;
+    float Ghosts;
+    float Halo;
+    float Anamorphic;
+    float Blades;     // 絞り羽根の枚数
+    float Rotation;   // 絞り多角形の頂点の向き（センサー固定）
+    float DiscRadius; // 円盤の半径（画面の高さ基準の UV）
+};
+
 cbuffer SunFlareConstants : register(b1)
 {
-    float2 SunUv;      // 太陽の画面 UV（画面外のこともある）
-    float SunVisible;  // 画面内 / 高度によるフェード
-    float SunAspect;   // 幅 / 高さ
-    float3 SunColor;   // 太陽光の色 × 強度（線形 HDR）
-    float SunFlareIntensity;
-    float SunGlare;
-    float SunStarburst;
-    float SunGhosts;
-    float SunHalo;
-    float SunAnamorphic;
-    float SunBlades;
-    float SunRotation;
-    float SunUnused;
+    FlareSource Sun;
+};
+
+cbuffer MoonFlareConstants : register(b2)
+{
+    FlareSource Moon;
 };
 
 Texture2D<float4> Source0 : register(t0);
 Texture2D<float4> Source1 : register(t1);
 Texture2D<float4> Source2 : register(t2);
 Texture2D<float> SceneDepth : register(t3);
+Texture2D<float4> CloudScatteringTransmittance : register(t4); // RGB = 雲の散乱、A = 視線方向の透過率
 RWTexture2D<float4> Destination : register(u0);
 SamplerState LinearClamp : register(s0);
 
@@ -232,114 +245,166 @@ float SnowLayer(float2 uv, float scale, float speed, float seed, float aspect)
 }
 
 // =============================================================================================
-// 太陽のレンズフレア（大気シミュレーションの太陽から生成。参照：実写の逆光）
-//  ・グレア     : 太陽の周りの明るいにじみ（ベーリンググレア）
-//  ・光芒       : 絞り羽根の回折による放射状の光条（羽根の枚数 × 2 本）と細かい筋
-//  ・ゴースト   : 太陽 → 画面中心 → 反対側の軸上に並ぶ、絞りの形（多角形）の反射像。縁は色収差で虹色
-//  ・ハロー     : 太陽を囲む淡い虹色のリング
+// 太陽・月のレンズフレア（物理ベース。参照：実写の逆光）
+//  ・可視度     : 円盤上の 64 点（面積が均等な黄金角らせん）で「深度で空か × 雲の透過率」を平均する。
+//                 建物・木の裏や厚い雲では 0、薄い雲では透過率に応じて弱まり、円盤の一部だけの遮蔽も表せる。
+//                 フレアの明るさは絞りに入る直達光の量に比例するので、全成分に可視度を掛ける
+//  ・グレア     : 光学系の散乱によるにじみ（グレア拡散関数 ∝ 1/θ²）
+//  ・光芒       : 多角形の絞りの各辺によるフラウンホーファー回折。辺に垂直な方向へ伸び、強度は距離の
+//                 二乗に反比例する。羽根が偶数枚なら向かい合う辺が平行で N 本、奇数枚なら 2N 本。
+//                 回折像の大きさは波長に比例するので、赤い成分ほど長く伸びる
+//  ・ゴースト   : 2 枚のレンズ面の間の二重反射。光軸（画面中心）を通る直線上で、光源と反対側（倍率が負）
+//                 または同じ側に、絞りの形の像として並ぶ。明るさ = 2 面の反射率の積 / 像の面積（光量保存）。
+//                 反射率は単層 AR コートの薄膜干渉から波長ごとに求めるので、コートの色が付く
+//  ・ハロー     : 光源を囲む淡い虹色のリング（任意）
 //  ・ストリーク : アナモルフィックレンズ風の横長の光（任意）
-//  遮蔽は 8x8 グループ単位で、太陽の円盤の周りの深度 64 点を調べて空の割合を求める（建物・木の裏で消える）
+//  強度はすべて「光源の色 × 強度 × 可視度」に比例する。露出前の線形 HDR に足すので、露出も光源と同じだけ掛かる
 // =============================================================================================
-groupshared float gs_SunOcclusion[64];
+groupshared float2 gs_SourceVisibility[64]; // x = 太陽、y = 月
 
-float SunFlareHash(float x)
-{
-    return frac(sin(x * 127.1f) * 43758.5453f);
-}
+static const float kPi = 3.14159265f;
+static const float3 kWavelengths = float3(650.0f, 550.0f, 450.0f); // RGB の代表波長（nm）
 
-// 正 N 角形（中心からの距離を多角形の内接円で正規化）。N が大きいほど円に近い
+// 正 N 角形（中心からの距離を多角形の外接円で正規化。頂点で 1）。頂点は角度 rotation + k * 2π / N
 float PolygonDistance(float2 p, float blades, float rotation)
 {
-    const float sector = 6.28318530718f / blades;
-    float angle = atan2(p.y, p.x) + rotation;
-    float local = fmod(angle + 31.4159265f * blades, sector) - sector * 0.5f; // 正の剰余
+    const float sector = 2.0f * kPi / blades;
+    const float angle = atan2(p.y, p.x) - rotation;
+    const float local = angle - sector * floor(angle / sector) - sector * 0.5f; // 辺の中点で 0、頂点で ±sector / 2
     return length(p) * cos(local) / cos(sector * 0.5f);
 }
 
-// 1 つのゴースト。R/G/B で半径を少し変えて縁に色収差を出す
-float3 SunGhost(float2 p, float2 center, float radius, float3 tint, float ringWeight)
+// 光源の円盤上の 1 点が見えている割合（0～1）
+float SourceVisibilityTap(FlareSource source, uint index)
+{
+    const float t = (index + 0.5f) / 64.0f;
+    const float angle = index * 2.39996323f;
+    const float radius = sqrt(t) * source.DiscRadius;
+    const float2 uv = source.Uv + float2(cos(angle) / max(source.Aspect, 0.01f), sin(angle)) * radius;
+    // 幾何遮蔽（逆 Z：空は深度 0）。画面外は遮蔽物が分からないので見えているとみなす
+    float geometry = 1.0f;
+    if (all(uv >= 0.0f) && all(uv <= 1.0f))
+    {
+        geometry = SceneDepth.SampleLevel(LinearClamp, uv, 0) <= 0.0f ? 1.0f : 0.0f;
+    }
+    // 雲の遮蔽：その方向の視線の透過率が、光源から届く直達光の割合そのもの。
+    // 雲のレイマーチは透過率 1% で打ち切るため、そこを 0 とする。画面外は画面端の値で近似する
+    float cloud = 1.0f;
+    if ((Flags & 128u) != 0)
+    {
+        const float transmittance = CloudScatteringTransmittance.SampleLevel(LinearClamp, saturate(uv), 0).a;
+        cloud = saturate((transmittance - 0.01f) / 0.99f);
+    }
+    return geometry * cloud;
+}
+
+// 多角形の絞りの回折スパイク
+float3 DiffractionSpikes(float2 toSource, float blades, float rotation)
+{
+    const uint bladeCount = (uint)blades;
+    const float sector = 2.0f * kPi / blades;
+    // 偶数枚は向かい合う辺が平行なので、光条の向きは N / 2 通り（N 本）。奇数枚は N 通り（2N 本）
+    const uint directions = (bladeCount & 1u) != 0 ? bladeCount : bladeCount / 2u;
+    const float3 wavelengthScale = kWavelengths / 550.0f;
+    const float3 width = 0.0012f * wavelengthScale; // 光条の幅（辺の長さに反比例、波長に比例）
+    const float3 reach = 0.03f * wavelengthScale;   // 1/ρ² の裾が始まる距離（波長に比例）
+    float3 result = 0.0f;
+    [loop] for (uint edge = 0; edge < directions; ++edge)
+    {
+        // 辺の法線は隣り合う頂点の中間の向き
+        const float normalAngle = rotation + (edge + 0.5f) * sector;
+        const float2 normal = float2(cos(normalAngle), sin(normalAngle));
+        const float along = abs(dot(toSource, normal)); // 光条に沿った距離（± の 2 本をまとめて扱う）
+        const float across = dot(toSource, float2(-normal.y, normal.x));
+        const float3 profile = exp(-(across * across) / (width * width));
+        const float3 ratio = along / reach;
+        result += profile / (1.0f + ratio * ratio);
+    }
+    return result;
+}
+
+// 単層 AR コート（MgF2、n = 1.38。設計波長 designWavelength で 1/4 波長厚）を付けたガラス面（n = 1.52）の反射率。
+// 薄膜干渉：δ = π λ0 cosθt / λ、R = (r01² + r12² + 2 r01 r12 cos δ) / (1 + r01² r12² + 2 r01 r12 cos δ)
+float3 CoatingReflectance(float designWavelength, float sinIncidence)
+{
+    const float filmIndex = 1.38f;
+    const float r01 = (1.0f - filmIndex) / (1.0f + filmIndex);
+    const float r12 = (filmIndex - 1.52f) / (filmIndex + 1.52f);
+    const float sinFilm = sinIncidence / filmIndex;
+    const float cosFilm = sqrt(saturate(1.0f - sinFilm * sinFilm));
+    const float3 cosDelta = cos(kPi * designWavelength * cosFilm / kWavelengths);
+    const float cross = 2.0f * r01 * r12;
+    return (r01 * r01 + r12 * r12 + cross * cosDelta) / (1.0f + r01 * r01 * r12 * r12 + cross * cosDelta);
+}
+
+// 1 つのゴースト（絞りの形の像）。R/G/B で半径を少し変えて、縁に色収差を出す
+float3 GhostShape(float2 p, float2 center, float radius, float blades, float rotation)
 {
     float3 result;
     [unroll] for (int channel = 0; channel < 3; ++channel)
     {
-        const float r = radius * (1.0f + (channel - 1) * 0.035f);
-        const float d = PolygonDistance(p - center, SunBlades, SunRotation * 2.0f) / r;
-        const float body = smoothstep(1.0f, 0.82f, d); // 内側は塗り、縁はやわらかく
-        const float ring = exp(-pow((d - 0.94f) * 14.0f, 2.0f));
-        result[channel] = body * (0.55f + 0.45f * d) + ring * ringWeight;
+        const float r = radius * (1.0f + (channel - 1) * 0.03f);
+        const float d = PolygonDistance(p - center, blades, rotation) / r;
+        const float body = smoothstep(1.0f, 0.85f, d);           // 内側はほぼ一様、縁はやわらかく
+        const float rim = exp(-pow((d - 0.95f) * 14.0f, 2.0f)); // 縁で光が集まる（コースティクス）
+        result[channel] = body * 0.85f + rim * 0.3f;
     }
-    return result * tint;
+    return result;
 }
 
-float SunOcclusionTap(uint index)
+float3 SourceLensFlare(float2 uv, FlareSource source, float visibility)
 {
-    // 太陽の円盤（視直径 約 0.5 度）より少し広い範囲を、黄金角のらせんで 64 点
-    const float t = (index + 0.5f) / 64.0f;
-    const float angle = index * 2.39996323f;
-    const float radius = sqrt(t) * 0.012f;
-    float2 uv = SunUv + float2(cos(angle) / max(SunAspect, 0.01f), sin(angle)) * radius;
-    if (any(uv < 0.0f) || any(uv > 1.0f))
-    {
-        return 1.0f; // 画面外の部分は遮蔽物が分からないので見えているとみなす
-    }
-    // 逆 Z：空（何も描かれていない）は深度 0
-    return SceneDepth.SampleLevel(LinearClamp, uv, 0) <= 0.0f ? 1.0f : 0.0f;
-}
-
-float3 SunLensFlare(float2 uv, float visibility)
-{
-    // アスペクト補正した画面中心基準の座標
-    const float2 aspect = float2(SunAspect, 1.0f);
+    // アスペクト補正した、画面中心（光軸）基準の座標
+    const float2 aspect = float2(source.Aspect, 1.0f);
     const float2 p = (uv - 0.5f) * aspect;
-    const float2 sun = (SunUv - 0.5f) * aspect;
-    const float2 toSun = p - sun;
-    const float distance = length(toSun);
-    const float3 sunLight = SunColor * (SunFlareIntensity * visibility);
+    const float2 light = (source.Uv - 0.5f) * aspect;
+    const float2 toSource = p - light;
+    const float distance = length(toSource);
     float3 result = 0.0f;
 
     // ---- グレア：芯の明るい点 + 広いにじみ（距離の逆二乗で減衰）
     const float core = 1.0f / (1.0f + pow(distance * 90.0f, 2.0f));
     const float veil = 1.0f / (1.0f + pow(distance * 9.0f, 2.0f));
-    result += (core * 2.0f + veil * 0.12f) * SunGlare;
+    result += (core * 2.0f + veil * 0.12f) * source.Glare;
 
-    // ---- 光芒：羽根の数 × 2 本の主光条 + ハッシュで揺らした細い筋
+    // ---- 光芒：絞りの辺による回折
+    if (source.Starburst > 0.0f)
     {
-        const float angle = atan2(toSun.y, toSun.x) - SunRotation;
-        const float rays = pow(abs(cos(angle * SunBlades * 0.5f)), 220.0f);
-        const float fine = SunFlareHash(floor((angle + 3.14159265f) * 60.0f));
-        const float streaks = pow(abs(cos(angle * 37.0f + fine * 6.28f)), 60.0f) * fine;
-        const float falloff = 1.0f / (1.0f + distance * 7.0f) * exp(-distance * 2.2f);
-        result += (rays * 0.9f + streaks * 0.35f) * falloff * 0.6f * SunStarburst;
+        result += DiffractionSpikes(toSource, source.Blades, source.Rotation) * 1.2f * source.Starburst;
     }
 
-    // ---- ゴースト：太陽と画面中心を結ぶ軸上（反対側へ伸びる）
-    if (SunGhosts > 0.0f)
+    // ---- ゴースト：光軸を通る直線上に、2 面間の反射像を並べる
+    if (source.Ghosts > 0.0f)
     {
-        // 太陽が画面中心に近いほどゴーストが重なって明るい
-        const float centered = saturate(1.0f - length(sun) * 0.9f);
-        // 位置（軸上の比率：1 = 太陽、0 = 中心、負 = 反対側）、半径、色
-        static const float3 kGhosts[8] = {float3(0.62f, 0.016f, 0.0f), float3(0.35f, 0.035f, 1.0f),
-                                          float3(0.12f, 0.010f, 2.0f), float3(-0.18f, 0.060f, 3.0f),
-                                          float3(-0.42f, 0.022f, 4.0f), float3(-0.70f, 0.105f, 5.0f),
-                                          float3(-1.05f, 0.040f, 6.0f), float3(-1.40f, 0.150f, 7.0f)};
-        static const float3 kTints[8] = {float3(1.0f, 0.65f, 0.30f), float3(0.35f, 1.0f, 0.55f),
-                                         float3(1.0f, 0.85f, 0.45f), float3(0.55f, 0.35f, 1.0f),
-                                         float3(0.40f, 0.95f, 0.65f), float3(0.70f, 0.40f, 0.95f),
-                                         float3(1.0f, 0.55f, 0.35f), float3(0.45f, 0.65f, 1.0f)};
+        // 光軸から離れるほど入射角が大きく（コートの色がずれる）、鏡筒の口径食でゴーストが欠ける
+        const float offAxis = length(light);
+        const float sinIncidence = saturate(offAxis * 0.6f);
+        const float vignetting = saturate(1.0f - offAxis * 0.65f) * 0.65f + 0.35f;
+        // x = 像の位置の倍率（光源の位置 × 倍率。負は光軸の反対側）、y = 像の半径、
+        // z / w = 反射する 2 面の AR コートの設計波長（nm）
+        static const float4 kGhostSurfaces[8] = {
+            float4(-0.18f, 0.030f, 510.0f, 580.0f), float4(-0.42f, 0.055f, 600.0f, 470.0f),
+            float4(-0.70f, 0.090f, 540.0f, 620.0f), float4(-1.05f, 0.045f, 460.0f, 560.0f),
+            float4(-1.45f, 0.160f, 580.0f, 500.0f), float4(0.30f, 0.022f, 640.0f, 520.0f),
+            float4(0.62f, 0.040f, 480.0f, 600.0f), float4(-2.00f, 0.240f, 530.0f, 450.0f)};
+        // 光源の明るさ（色 × 強度）からセンサー上の光量への換算。全ゴーストで共通なので、相対的な明るさは
+        // 反射率と像の面積だけで決まる
+        const float kGhostFlux = 0.15f;
         float3 ghosts = 0.0f;
         [unroll] for (int ghost = 0; ghost < 8; ++ghost)
         {
-            const float2 center = sun * kGhosts[ghost].x;
-            const float radius = kGhosts[ghost].y * (1.0f + length(sun) * 0.6f);
-            // 小さいゴーストは明るく、大きいものは淡く（同じ光量が広がる）
-            const float brightness = 0.02f / (radius + 0.02f);
-            ghosts += SunGhost(p, center, radius, kTints[ghost], 0.6f) * brightness;
+            const float4 surface = kGhostSurfaces[ghost];
+            const float2 center = light * surface.x;
+            const float3 reflectance = CoatingReflectance(surface.z, sinIncidence) *
+                                       CoatingReflectance(surface.w, sinIncidence);
+            const float area = kPi * surface.y * surface.y;
+            ghosts += GhostShape(p, center, surface.y, source.Blades, source.Rotation) * reflectance / area;
         }
-        result += ghosts * 0.04f * (0.35f + 0.65f * centered) * SunGhosts;
+        result += ghosts * kGhostFlux * vignetting * source.Ghosts;
     }
 
-    // ---- ハロー：太陽を囲む虹色のリング（波長ごとに半径を変える）
-    if (SunHalo > 0.0f)
+    // ---- ハロー：光源を囲む虹色のリング（波長ごとに半径を変える）
+    if (source.Halo > 0.0f)
     {
         float3 halo;
         [unroll] for (int channel = 0; channel < 3; ++channel)
@@ -347,35 +412,36 @@ float3 SunLensFlare(float2 uv, float visibility)
             const float radius = 0.30f + channel * 0.012f;
             halo[channel] = exp(-pow((distance - radius) * 38.0f, 2.0f));
         }
-        result += halo * 0.012f * SunHalo;
+        result += halo * 0.012f * source.Halo;
     }
 
     // ---- アナモルフィック・ストリーク
-    if (SunAnamorphic > 0.0f)
+    if (source.Anamorphic > 0.0f)
     {
-        const float streak = exp(-abs(toSun.y) * 260.0f) * exp(-abs(toSun.x) * 1.6f);
-        result += streak * float3(0.55f, 0.75f, 1.0f) * 0.08f * SunAnamorphic;
+        const float streak = exp(-abs(toSource.y) * 260.0f) * exp(-abs(toSource.x) * 1.6f);
+        result += streak * float3(0.55f, 0.75f, 1.0f) * 0.08f * source.Anamorphic;
     }
-    return result * sunLight;
+    return result * source.Color * (source.Intensity * visibility);
 }
 
 [numthreads(8, 8, 1)] void BloomCombine(uint3 id : SV_DispatchThreadID, uint groupIndex : SV_GroupIndex) {
-    // 太陽の遮蔽（グループ全体で 64 点を分担）。早期 return より前に行う（バリアを全スレッドで通過させる）
-    float sunVisibility = 0.0f;
-    if ((Flags & 16u) != 0)
+    // 太陽・月の可視度（グループ全体で円盤上の 64 点を分担）。早期 return より前に行う（バリアを全スレッドで通過させる）
+    float2 sourceVisibility = 0.0f;
+    if ((Flags & (16u | 64u)) != 0)
     {
-        gs_SunOcclusion[groupIndex] = SunOcclusionTap(groupIndex);
+        gs_SourceVisibility[groupIndex] =
+            float2((Flags & 16u) != 0 ? SourceVisibilityTap(Sun, groupIndex) : 0.0f,
+                   (Flags & 64u) != 0 ? SourceVisibilityTap(Moon, groupIndex) : 0.0f);
         GroupMemoryBarrierWithGroupSync();
         [unroll] for (uint stride = 32; stride > 0; stride >>= 1)
         {
             if (groupIndex < stride)
             {
-                gs_SunOcclusion[groupIndex] += gs_SunOcclusion[groupIndex + stride];
+                gs_SourceVisibility[groupIndex] += gs_SourceVisibility[groupIndex + stride];
             }
             GroupMemoryBarrierWithGroupSync();
         }
-        // 一部が隠れると急に暗くなる（実際のフレアも絞りに入る光量にほぼ比例）
-        sunVisibility = (gs_SunOcclusion[0] / 64.0f) * SunVisible;
+        sourceVisibility = (gs_SourceVisibility[0] / 64.0f) * float2(Sun.Visible, Moon.Visible);
     }
     if (any(id.xy >= DestinationSize))
     {
@@ -415,9 +481,13 @@ float3 SunLensFlare(float2 uv, float visibility)
     {
         color += LensFlare(uv) * FlareIntensity * 0.05f;
     }
-    if ((Flags & 16u) != 0 && sunVisibility > 0.0001f)
+    if ((Flags & 16u) != 0 && sourceVisibility.x > 0.0001f)
     {
-        color += SunLensFlare(uv, sunVisibility);
+        color += SourceLensFlare(uv, Sun, sourceVisibility.x);
+    }
+    if ((Flags & 64u) != 0 && sourceVisibility.y > 0.0001f)
+    {
+        color += SourceLensFlare(uv, Moon, sourceVisibility.y);
     }
     float ambient = dot(bloom, kLuma) + 0.02f;
     if ((Flags & 4u) != 0)

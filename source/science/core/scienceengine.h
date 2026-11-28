@@ -16,7 +16,7 @@ namespace Science
     {
         float TimeScale = 30.0f; // 実時間 1 秒あたりに進める物理時間 [s]
         bool Paused = false;
-        // 主スレッドで動く系の負荷の予算 [ms/実時間 1 s]。超えると重要度の低い系から更新頻度を下げる。0 で無制限。
+        // 計算負荷の予算 [ms/実時間 1 s]。超えると重要度の低い系から更新頻度を下げる。0 で無制限。
         float BudgetMillisecondsPerSecond = 50.0f;
 
         void Validate();
@@ -27,7 +27,7 @@ namespace Science
     class ScienceEngine
     {
     public:
-        static void Update(double wallSeconds);
+        static void Update(double wallSeconds, SimulationScheduler::TimingSink timing = nullptr);
         static void Shutdown();
 
         static AtmosphereSettings& Atmosphere();

@@ -59,9 +59,12 @@ namespace Science
         {
             return static_cast<size_t>(y) * m_Width + x;
         }
-        // 反応項の陽解法の安定条件
-        double ReactionTimeLimit(const GrayScottParameters& parameters) const;
-        void Step(double timeStep, const GrayScottParameters& parameters);
+        static double ReactionStiffness(double u, double v);
+        double LargestReactionStiffness() const;
+        // 反応項の陽解法の安定条件。largestStiffness は格子全体の ReactionStiffness の最大値。
+        static double ReactionTimeLimit(const GrayScottParameters& parameters, double largestStiffness);
+        // 1 刻み進め、進めた後の格子での ReactionStiffness の最大値を返す（次の刻みの安定条件に使う）。
+        double Step(double timeStep, const GrayScottParameters& parameters);
 
         int m_Width = 0;
         int m_Height = 0;

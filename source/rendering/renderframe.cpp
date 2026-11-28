@@ -42,9 +42,12 @@ void RenderFrame::BeginDraw()
     m_CommandAllocator[m_FrameIndex]->Reset();
     m_CommandList->Reset(m_CommandAllocator[m_FrameIndex].Get(), nullptr);
     RenderProfiler::BeginFrame(m_Device.Get(), m_CommandQueue.Get(), m_CommandList.Get(), m_FrameIndex);
-    // マテリアルグラフの描画時評価：プログラムの反映と時刻の更新（コピーは直後の UpdateStreaming で記録される）
-    MaterialManager::UpdateGraphPrograms();
-    TextureManager::UpdateStreaming(m_CommandList.Get());
+    {
+        RenderProfiler::ScopedEvent profile("Texture Streaming / Material Updates", m_CommandList.Get());
+        // Graph program updates enqueue copies for the streaming pass to record.
+        MaterialManager::UpdateGraphPrograms();
+        TextureManager::UpdateStreaming(m_CommandList.Get());
+    }
     NoiseCacheBindings::BeginFrame(m_CommandList.Get());
 
     m_CommandList->RSSetViewports(1, &m_Viewport);
@@ -70,7 +73,10 @@ void RenderFrame::BeginDraw()
     static uint64_t editorFrame = 0;
     AssetThumbnailManager::BeginFrame(++editorFrame);
     NiagaraRenderer::BeginFrame();
-    ImGuiManager::Update();
+    {
+        RenderProfiler::ScopedEvent profile("Editor Update", nullptr);
+        ImGuiManager::Update();
+    }
 
     // UI でシーンを読み替えるとライトの EntityID も変わるため、更新後のシーンからキャッシュを作る。
     TransmittanceShadows::PrepareFrame();
@@ -103,6 +109,7 @@ void RenderFrame::EndDraw()
             m_Device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV));
         CD3DX12_CPU_DESCRIPTOR_HANDLE dsvHandle(m_DsvHeap->GetCPUDescriptorHandleForHeapStart());
         m_CommandList->OMSetRenderTargets(1, &rtvHandle, FALSE, nullptr);
+        RenderProfiler::ScopedEvent profile("Editor Draw", m_CommandList.Get());
         ImGuiManager::Draw(m_CommandList.Get());
     }
 

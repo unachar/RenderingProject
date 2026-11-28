@@ -26,6 +26,10 @@ namespace Science
         virtual double UpdateRateHz() const = 0;
         // simulatedSeconds だけ物理時間を進める。刻み幅の分割はシステム側の安定条件で決める。
         virtual void Advance(double simulatedSeconds) = 0;
+        virtual double WorkerCostMilliseconds() const
+        {
+            return 0.0;
+        }
         // 負荷が予算を超えたとき、重要度の低い系から更新頻度を下げる（Simulation LOD）。
         virtual double Importance() const
         {
@@ -50,10 +54,12 @@ namespace Science
             double MeasuredRateHz = 0.0;
             double LastCostMilliseconds = 0.0;
             double RateScale = 1.0; // Simulation LOD による更新頻度の倍率
+            double WorkerMilliseconds = 0.0;
         };
 
         void Register(std::shared_ptr<SimulationSystem> system);
-        void Update(double wallSeconds);
+        using TimingSink = void (*)(std::string_view, double);
+        void Update(double wallSeconds, TimingSink timing = nullptr);
 
         void SetTimeScale(double scale);
         double TimeScale() const
@@ -81,7 +87,7 @@ namespace Science
             return m_GraphError;
         }
         std::vector<SystemStatus> Status() const;
-        // 主スレッドで同期して動く系の負荷の予算 [ms/実時間 1 s]。0 なら制限しない。
+        // 計算負荷の予算 [ms/実時間 1 s]。0 なら制限しない。
         void SetBudget(double millisecondsPerSecond)
         {
             m_BudgetMillisecondsPerSecond = std::isfinite(millisecondsPerSecond) ? std::max(millisecondsPerSecond, 0.0) : 0.0;

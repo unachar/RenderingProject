@@ -3,10 +3,12 @@
 #include "reactiondiffusion.h"
 #include "reactionkinetics.h"
 #include "science/core/simulationscheduler.h"
+#include "science/core/solverjob.h"
 #include "science/materials/sciencematerial.h"
 #include "science/meteorology/atmospherestate.h"
 
 #include <array>
+#include <cstdint>
 
 namespace Science
 {
@@ -40,6 +42,14 @@ namespace Science
     class ChemistrySimulation : public SimulationSystem
     {
     public:
+        struct Snapshot
+        {
+            FieldSlice Pattern;
+            CombustionReactor Reactor;
+            uint64_t Revision = 0;
+            double WorkerMilliseconds = 0.0;
+        };
+
         explicit ChemistrySimulation(const ChemistrySceneSettings& settings);
 
         std::string_view Name() const override
@@ -60,30 +70,45 @@ namespace Science
             return true;
         }
         void Advance(double wallSeconds) override;
+        void PublishCompleted();
+        void WaitForIdle();
 
         void RequestReset()
         {
             m_ResetRequested = true;
         }
-        const ReactionDiffusion& Pattern() const
+        const FieldSlice& PatternSlice() const
         {
-            return m_Pattern;
+            return m_Latest.Pattern;
+        }
+        uint64_t Revision() const
+        {
+            return m_Latest.Revision;
+        }
+        double WorkerCostMilliseconds() const override
+        {
+            return m_Settings.ReactionDiffusionEnabled || m_Settings.CombustionEnabled ? m_Latest.WorkerMilliseconds : 0.0;
         }
         const CombustionReactor& Reactor() const
         {
-            return m_Reactor;
+            return m_Latest.Reactor;
         }
 
     private:
-        void Reset();
+        void Reset(const ChemistrySceneSettings& settings);
+        Snapshot Solve(const ChemistrySceneSettings& settings, double seconds, bool reset);
 
         const ChemistrySceneSettings& m_Settings;
+        Snapshot m_Latest;
+        double m_QueuedSeconds = 0.0;
+        bool m_ResetRequested = true;
+
         ReactionDiffusion m_Pattern;
         CombustionReactor m_Reactor;
         int m_BuiltCells = 0;
         float m_BuiltEquivalence = 0.0f;
         float m_BuiltInitialKelvin = 0.0f;
-        bool m_ResetRequested = true;
+        SolverJob<Snapshot> m_Job;
     };
 
     // 腐食と酸化：大気にさらした炭素鋼と、炉の中のシリコン（推奨 0.1–1 Hz）
@@ -132,10 +157,16 @@ namespace Science
         {
             return m_FurnaceMinutes;
         }
+        // 鋼・シリコンの状態が変わるたびに増える。表示側は同じ値の間は描き直さない。
+        uint64_t Revision() const
+        {
+            return m_Revision;
+        }
 
     private:
         const ChemistrySceneSettings& m_Settings;
         const AtmosphereSettings& m_Atmosphere;
+        uint64_t m_Revision = 0;
         ScienceMaterial m_Steel{ScienceMaterialKind::CarbonSteel};
         ScienceMaterial m_Silicon{ScienceMaterialKind::Silicon};
         double m_ExposedDays = 0.0;

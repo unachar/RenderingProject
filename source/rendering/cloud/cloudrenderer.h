@@ -33,6 +33,9 @@ class CloudRenderer
     static void DrawDebugUI();
     static bool IsAvailable();
     static ID3D12Resource* GetCloudResource(UINT frameIndex);
+    // このフレームの Render で描いた雲（RGB = 散乱、A = 視線方向の透過率、状態は PIXEL_SHADER_RESOURCE）。
+    // 描いていなければ nullptr。太陽・月のレンズフレアの遮蔽判定に使う。
+    static ID3D12Resource* GetRenderedCloudResource(UINT frameIndex);
     static ID3D12Resource* GetBaseNoiseResource();
     static UINT GetNoiseGenerationCount();
 };

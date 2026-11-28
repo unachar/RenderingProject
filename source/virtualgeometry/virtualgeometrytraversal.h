@@ -35,6 +35,9 @@ namespace VirtualGeometryTraversal
         float MaxPrefetchDistance = 50.0f;
         uint32_t MaxSelectedClusters = 2000000;
         uint32_t MaxGroupStates = 2000000;
+        // 拡大表示の三角形を 2×2 の画素レート（VRS）で塗り、接近しても GBuffer の画素負荷が増えないようにする
+        bool CoarseShadingWhenMagnified = true;
+        float CoarseShadingMillimetersPerPixel = 2.0f; // 1 画素が覆うワールド長がこれより短い三角形を粗くする
     };
 
     struct FrameInputs

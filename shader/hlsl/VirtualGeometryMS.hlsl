@@ -21,11 +21,46 @@ ByteAddressBuffer GeometryPages[16384] : register(t0, space2);
 Texture2D<float> DisplacementTextures[512] : register(t0, space1);
 SamplerState DisplacementSampler : register(s0);
 
+// 拡大表示の三角形だけ粗く塗るのは GBuffer の不透明描画だけ（Velocity は従来どおり 1×1）。
+// mesh nodes（Work Graph）も同じルートシグネチャ（b6 の定数 6 個）なので同じく粗く塗る
+#if !defined(VIRTUAL_GEOMETRY_VELOCITY)
+#define VIRTUAL_GEOMETRY_COARSE_SHADING 1
+#endif
+// DepthExportFilter の値（C++ の MeshShaderRenderer と一致させる）
+#define NATIVE_DEPTH_FILTER_ALL 0u       // すべてのマテリアルを描く
+#define NATIVE_DEPTH_FILTER_EXPORTING 1u // 深度を出力する PS が要るマテリアル（POM あり）だけ描く
+#define NATIVE_DEPTH_FILTER_PLAIN 2u     // 深度を出力しない PS で描けるマテリアル（POM なし）だけ描く
 cbuffer MeshDebug : register(b6)
 {
     uint LevelColors;
     float GeometryTime, PreviousGeometryTime;
     uint AlwaysSubdivideDisplacement;
+    // 1 画素あたりのワールド長 [m] がこれより短い（拡大表示の）三角形を 2×2 の粗い画素レートで塗る。0 で無効。
+    // Velocity 版は使わないが、定数の並びをそろえるため常に宣言する
+    float CoarseShadingWorldPerPixel;
+    // このパスで描くマテリアルの絞り込み（NATIVE_DEPTH_FILTER_*）
+    uint DepthExportFilter;
+}
+
+// POM（ピクセル深度オフセット）を使うマテリアルか。使うなら深度を出力する PS で描く必要がある。
+// MaterialSurface.hlsli の ApplyAssetParallaxEx が深度をずらすのは Parallax.x（深さ）> 0 のときだけなので、
+// それ以外の条件は見ずに安全側（深度を出力する側）へ倒す。Parallax は素材ベクトル 150 番（LoadAssetMaterial と同じ）
+bool NativeMaterialNeedsDepthExport(uint materialIndex)
+{
+    const float parallaxDepth =
+        asfloat(Materials.Load(materialIndex * GPU_SCENE_MATERIAL_STRIDE + 64u + 150u * 16u));
+    return parallaxDepth > 0.0f;
+}
+
+// このパスでそのマテリアルのクラスターを描くか
+bool NativeMaterialInDepthFilter(uint materialIndex)
+{
+    if (DepthExportFilter == NATIVE_DEPTH_FILTER_ALL)
+    {
+        return true;
+    }
+    const bool exporting = NativeMaterialNeedsDepthExport(materialIndex);
+    return DepthExportFilter == NATIVE_DEPTH_FILTER_EXPORTING ? exporting : !exporting;
 }
 #ifdef VIRTUAL_GEOMETRY_BINNED
 cbuffer MaterialBin : register(b7)
@@ -36,7 +71,34 @@ cbuffer MaterialBin : register(b7)
 struct PrimitiveOutput
 {
     bool Cull : SV_CullPrimitive;
+#ifdef VIRTUAL_GEOMETRY_COARSE_SHADING
+    uint ShadingRate : SV_ShadingRate;
+#endif
 };
+
+#ifdef VIRTUAL_GEOMETRY_COARSE_SHADING
+// 接近しても画素シェーダーの負荷が増えないよう、三角形ごとに画素レートを決める。
+// 1 画素が覆うワールド長は 2w / (P11 × 画面の高さ)（w はクリップ座標の w = 視点からの奥行き）。
+// 三角形のいちばん遠い頂点で判定するので、粗くなるのは三角形全体が十分に拡大されているときだけ。
+// 拡大表示の面ではマテリアルの模様が画素より十分なめらかなので、2×2 で塗っても見た目はほとんど変わらない。
+// 深度・輪郭（カバレッジ）は等倍のままなので、シルエットはぼけない。
+uint CoarseShadingRate(float4 a, float4 b, float4 c)
+{
+    const uint rate1x1 = 0x0u; // D3D12_SHADING_RATE_1X1
+    const uint rate2x2 = 0x5u; // D3D12_SHADING_RATE_2X2
+    if (CoarseShadingWorldPerPixel <= 0.0f || ViewportSize.y <= 1.0f || Projection[1][1] <= 0.0f)
+    {
+        return rate1x1;
+    }
+    const float farthestDepth = max(a.w, max(b.w, c.w));
+    if (!(farthestDepth > 0.0f))
+    {
+        return rate1x1;
+    }
+    const float worldPerPixel = 2.0f * farthestDepth / (Projection[1][1] * ViewportSize.y);
+    return worldPerPixel < CoarseShadingWorldPerPixel ? rate2x2 : rate1x1;
+}
+#endif
 #ifdef VIRTUAL_GEOMETRY_VELOCITY
 struct MeshVertex
 {
@@ -482,6 +544,9 @@ groupshared uint NativeClusterLevel;
         const GPUInstanceData velocityInstance = Instances[item.InstanceIndex];
         const float4 velocityDisplacement = LoadSceneDisplacement(Materials, item.MaterialIndex);
         emitVelocity = NativeClusterNeedsVelocity(velocityInstance, velocityDisplacement);
+#else
+        // 深度出力の有無で PS を分けて 2 回描くとき、このパスの対象外のマテリアルは描かない
+        emitVelocity = NativeMaterialInDepthFilter(item.MaterialIndex);
 #endif
         if (emitVelocity)
         {
@@ -920,6 +985,10 @@ void VGRasterNode(DispatchNodeInputRecord<VGRasterRecord> nodeInput, uint3 group
         primitiveOutput[primitiveIndex].Cull =
             degenerate || MeshNodeTriangleCulled(NativeClip[corners3.x], NativeClip[corners3.y], NativeClip[corners3.z],
                                                  ViewportSize, !doubleSided);
+#ifdef VIRTUAL_GEOMETRY_COARSE_SHADING
+        primitiveOutput[primitiveIndex].ShadingRate =
+            CoarseShadingRate(NativeClip[corners3.x], NativeClip[corners3.y], NativeClip[corners3.z]);
+#endif
     }
 }
 #endif

@@ -59,6 +59,8 @@ namespace Science
         TropopauseHeightMeters = Bounded(TropopauseHeightMeters, 11000.0f, 2000.0f, 18000.0f);
         WindSpeedMetersPerSecond = Bounded(WindSpeedMetersPerSecond, 5.0f, 0.0f, 60.0f);
         WindDirectionDegrees = Bounded(WindDirectionDegrees, 0.0f, -360.0f, 360.0f);
+        WindShearMetersPerSecond = Bounded(WindShearMetersPerSecond, 0.0f, 0.0f, 40.0f);
+        ShearLayerTopMeters = Bounded(ShearLayerTopMeters, 10000.0f, 500.0f, 18000.0f);
         SensibleHeatFluxWattsPerSquareMeter = Bounded(SensibleHeatFluxWattsPerSquareMeter, 60.0f, -100.0f, 800.0f);
         LatentHeatFluxWattsPerSquareMeter = Bounded(LatentHeatFluxWattsPerSquareMeter, 180.0f, -100.0f, 1000.0f);
         RadiativeCoolingKelvinPerDay = Bounded(RadiativeCoolingKelvinPerDay, 2.0f, 0.0f, 20.0f);

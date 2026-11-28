@@ -222,6 +222,9 @@
     <ClCompile Include="source\science\meteorology\atmospherestate.cpp">
       <Filter>science\meteorology</Filter>
     </ClCompile>
+    <ClCompile Include="source\science\meteorology\cloudprofiles.cpp">
+      <Filter>science\meteorology</Filter>
+    </ClCompile>
     <ClCompile Include="source\science\meteorology\cloudsimulation.cpp">
       <Filter>science\meteorology</Filter>
     </ClCompile>
@@ -569,6 +572,12 @@
     <ClInclude Include="source\science\core\simulationscheduler.h">
       <Filter>science\core</Filter>
     </ClInclude>
+    <ClInclude Include="source\science\core\backgroundwork.h">
+      <Filter>science\core</Filter>
+    </ClInclude>
+    <ClInclude Include="source\science\core\solverjob.h">
+      <Filter>ヘッダー ファイル</Filter>
+    </ClInclude>
     <ClInclude Include="source\science\core\scienceengine.h">
       <Filter>science\core</Filter>
     </ClInclude>
@@ -576,6 +585,9 @@
       <Filter>science\matter</Filter>
     </ClInclude>
     <ClInclude Include="source\science\meteorology\atmospherestate.h">
+      <Filter>science\meteorology</Filter>
+    </ClInclude>
+    <ClInclude Include="source\science\meteorology\cloudprofiles.h">
       <Filter>science\meteorology</Filter>
     </ClInclude>
     <ClInclude Include="source\science\biology\growth.h">
@@ -1058,6 +1070,9 @@
       <Filter>shader\hlsl</Filter>
     </FxCompile>
     <FxCompile Include="shader\hlsl\ScienceTransportCS.hlsl">
+      <Filter>shader\hlsl</Filter>
+    </FxCompile>
+    <FxCompile Include="shader\hlsl\ScienceElectromagneticsCS.hlsl">
       <Filter>shader\hlsl</Filter>
     </FxCompile>
     <FxCompile Include="shader\hlsl\GpuInstanceCullLodCS.hlsl">

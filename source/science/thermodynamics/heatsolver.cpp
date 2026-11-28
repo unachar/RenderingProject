@@ -51,6 +51,8 @@ namespace Science
         m_Heater.assign(count, 0.0);
         m_Temperature.assign(count, 0.0);
         m_Liquid.assign(count, 0.0);
+        m_Conductivity.assign(count, 0.0);
+        m_EnergyDelta.resize(count);
     }
 
     void HeatGrid::SetCell(int x, int y, int z, MaterialId material, double temperatureKelvin)
@@ -121,8 +123,10 @@ namespace Science
             {
                 continue;
             }
-            MaterialOf(index).StateFromEnthalpy(m_Enthalpy[index] / MaterialVolume(index), m_Temperature[index],
-                                                m_Liquid[index]);
+            const ScientificMaterial& material = MaterialOf(index);
+            material.StateFromEnthalpy(m_Enthalpy[index] / MaterialVolume(index), m_Temperature[index], m_Liquid[index]);
+            // 熱伝導率は液相率だけで決まるので、温度と一緒に求めておく（刻みの中で何度も読む）
+            m_Conductivity[index] = material.Conductivity(m_Liquid[index]);
         }
     }
 
@@ -203,26 +207,34 @@ namespace Science
         const int steps = static_cast<int>(std::ceil(seconds / stable));
         const int taken = std::min(steps, maxSteps);
         const double timeStep = seconds / steps;
+        // Step は終わりに温度を求め直すので、ループの後に改めて UpdateTemperatures を呼ぶ必要はない。
         for (int step = 0; step < taken; ++step)
         {
             Step(timeStep, environment);
         }
-        UpdateTemperatures();
         m_Energy.Measure(TotalEnergy());
         m_Water.Measure(TotalWater());
         return timeStep * taken;
     }
 
+    HeatGrid::SurfaceAir HeatGrid::MakeSurfaceAir(const HeatEnvironment& environment)
+    {
+        SurfaceAir air;
+        air.VaporDensity = environment.RelativeHumidity * SaturationVaporDensity(environment.AmbientKelvin);
+        air.MassTransfer = MassTransferCoefficient(environment.ConvectionCoefficient);
+        return air;
+    }
+
     void HeatGrid::ExposedFace(size_t index, bool facesUp, double timeStep, const HeatEnvironment& environment,
-                               std::vector<double>& delta)
+                               const SurfaceAir& air, std::vector<double>& delta)
     {
         const ScientificMaterial& material = MaterialOf(index);
         const double area = m_Cell * m_Cell;
         const double ambient = environment.AmbientKelvin;
         const bool isWater = m_Material[index] == static_cast<int8_t>(MaterialId::Water);
         const bool wet = isWater || m_Film[index] > 0.0;
-        const double ambientVapor = environment.RelativeHumidity * SaturationVaporDensity(ambient);
-        const double massTransfer = MassTransferCoefficient(environment.ConvectionCoefficient);
+        const double ambientVapor = air.VaporDensity;
+        const double massTransfer = air.MassTransfer;
         // 表面温度 T_s での熱流束 [W/m²]（物体へ入る向きが正）。蒸発の潜熱は含めない（質量の出入りと一緒に扱う）。
         const auto sensibleFlux = [&](double surface) {
             double flux = environment.ConvectionCoefficient * (ambient - surface);
@@ -248,7 +260,7 @@ namespace Science
         // セル中心と表面の間には半セル分の伝導抵抗がある。表面の熱収支 f(T_s) = (2k/h)(T_s − T) を
         // セル中心の温度で線形化した 1 回の Newton 法で T_s を求める（f' は数値微分）。
         const double center = m_Temperature[index];
-        const double halfCell = 2.0 * material.Conductivity(m_Liquid[index]) / m_Cell;
+        const double halfCell = 2.0 * m_Conductivity[index] / m_Cell;
         const auto totalFlux = [&](double surface) {
             return sensibleFlux(surface) + latentFlux(surface);
         };
@@ -310,8 +322,10 @@ namespace Science
 
     void HeatGrid::Step(double timeStep, const HeatEnvironment& environment)
     {
-        UpdateTemperatures();
-        std::vector<double> delta(m_Enthalpy.size(), 0.0);
+        // 温度・液相率・熱伝導率は、呼び出し前に UpdateTemperatures で現在のエンタルピーから求めてある。
+        const SurfaceAir air = MakeSurfaceAir(environment);
+        auto& delta = m_EnergyDelta;
+        std::fill(delta.begin(), delta.end(), 0.0);
         for (int z = 0; z < m_SizeZ; ++z)
         {
             for (int y = 0; y < m_SizeY; ++y)
@@ -323,7 +337,7 @@ namespace Science
                     {
                         continue;
                     }
-                    const double conductivity = MaterialOf(index).Conductivity(m_Liquid[index]);
+                    const double conductivity = m_Conductivity[index];
                     if (m_Heater[index] != 0.0)
                     {
                         const double heat = m_Heater[index] * timeStep;
@@ -341,12 +355,12 @@ namespace Science
                             const size_t neighbor = Index(nx, ny, nz);
                             if (m_Material[neighbor] == Empty)
                             {
-                                ExposedFace(index, face == 3, timeStep, environment, delta);
+                                ExposedFace(index, face == 3, timeStep, environment, air, delta);
                             }
                             else if (face % 2 == 1)
                             {
                                 // 各面を 1 回だけ処理し、両側へ同じ量を逆符号で渡す（総量が厳密に保存される）。
-                                const double other = MaterialOf(neighbor).Conductivity(m_Liquid[neighbor]);
+                                const double other = m_Conductivity[neighbor];
                                 const double conductance = m_Cell * 2.0 * conductivity * other / (conductivity + other);
                                 const double heat = conductance * (m_Temperature[neighbor] - m_Temperature[index]) * timeStep;
                                 delta[index] += heat;
@@ -357,7 +371,7 @@ namespace Science
                         switch (m_Boundary[face])
                         {
                             case HeatBoundary::Exposed:
-                                ExposedFace(index, face == 3, timeStep, environment, delta);
+                                ExposedFace(index, face == 3, timeStep, environment, air, delta);
                                 break;
                             case HeatBoundary::Fixed:
                             {
@@ -400,6 +414,7 @@ namespace Science
             }
         }
         m_Time += timeStep;
+        UpdateTemperatures();
     }
 
     FieldSlice HeatGrid::TemperatureSlice(int sliceZ) const

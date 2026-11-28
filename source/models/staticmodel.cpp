@@ -1592,17 +1592,15 @@ void StaticModelResource::CaptureSourceIdentity(const std::filesystem::path& pat
     }
 }
 
-bool StaticModelResource::SourceDependenciesChanged() const
+std::vector<StaticModelResource::SourceDependencyStamp> StaticModelResource::GetSourceDependencyStamps() const
 {
+    std::vector<SourceDependencyStamp> stamps;
+    stamps.reserve(m_VGDependencies.size());
     for (size_t index = 0; index < m_VGDependencies.size(); ++index)
     {
-        std::error_code ec;
-        if (std::filesystem::last_write_time(m_VGDependencies[index], ec) != m_VGDependencyTimes[index])
-        {
-            return true;
-        }
+        stamps.emplace_back(m_VGDependencies[index], m_VGDependencyTimes[index]);
     }
-    return false;
+    return stamps;
 }
 
 bool StaticModelResource::LoadAssimpModel(const char* fileName, ID3D12Device* device, bool isConvert)

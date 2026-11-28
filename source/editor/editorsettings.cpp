@@ -1773,6 +1773,10 @@ bool ImGuiManager::PersistentSettings(ostream* output, const string& key, const 
     field("cloud.TileWarpStrength", cloud.TileWarpStrength, 0, 1);
     field("cloud.TileWarpPeriod", cloud.TileWarpPeriod, 0.5, 20);
     field("cloud.DetailEdgeExtinction", cloud.DetailEdgeExtinction, 0.001, 1);
+    field("cloud.SimulationBillowMeters", cloud.SimulationBillowMeters, 5, 5000);
+    field("cloud.SimulationErosion", cloud.SimulationErosion, 0, 1);
+    field("cloud.SimulationEdgeSoftness", cloud.SimulationEdgeSoftness, 0.02, 1);
+    field("cloud.SimulationSkyOcclusion", cloud.SimulationSkyOcclusion, 0, 4);
     field("cloud.BottomHeight", cloud.BottomHeight, -1000000, 1000000);
     field("cloud.TopHeight", cloud.TopHeight, -1000000, 1000000);
     field("cloud.Coverage", cloud.Coverage, -1000000, 1000000);
@@ -1834,6 +1838,8 @@ bool ImGuiManager::PersistentSettings(ostream* output, const string& key, const 
     field("science.TropopauseHeightMeters", atmosphere.TropopauseHeightMeters, 2000, 18000);
     field("science.WindSpeedMetersPerSecond", atmosphere.WindSpeedMetersPerSecond, 0, 60);
     field("science.WindDirectionDegrees", atmosphere.WindDirectionDegrees, -360, 360);
+    field("science.WindShearMetersPerSecond", atmosphere.WindShearMetersPerSecond, 0, 40);
+    field("science.ShearLayerTopMeters", atmosphere.ShearLayerTopMeters, 500, 18000);
     field("science.SensibleHeatFluxWattsPerSquareMeter", atmosphere.SensibleHeatFluxWattsPerSquareMeter, -100, 800);
     field("science.LatentHeatFluxWattsPerSquareMeter", atmosphere.LatentHeatFluxWattsPerSquareMeter, -100, 1000);
     field("science.RadiativeCoolingKelvinPerDay", atmosphere.RadiativeCoolingKelvinPerDay, 0, 20);
@@ -1912,6 +1918,8 @@ bool ImGuiManager::PersistentSettings(ostream* output, const string& key, const 
     field("nanite.DebugReadback", nanite.DebugReadback, 0, 1);
     field("nanite.View", nanite.View, 0, 11);
     field("nanite.AutoGrowBuffers", nanite.AutoGrowBuffers, 0, 1);
+    field("nanite.CoarseShadingWhenMagnified", nanite.CoarseShadingWhenMagnified, 0, 1);
+    field("nanite.CoarseShadingMillimetersPerPixel", nanite.CoarseShadingMillimetersPerPixel, 0.1, 50);
     field("nanite.PredictiveStreaming", nanite.PredictiveStreaming, 0, 1);
     field("nanite.PrefetchSeconds", nanite.PrefetchSeconds, -1000000, 1000000);
     field("nanite.MaxPrefetchDistance", nanite.MaxPrefetchDistance, -1000000, 1000000);
@@ -2113,13 +2121,10 @@ string ImGuiManager::SerializeProjectSettings()
     stream << "decal_tile_light_budget=" << RendererSettings::GetDecalTileLightBudget() << '\n';
     stream << "volumetric_light_budget=" << RendererSettings::GetVolumetricLightBudget() << '\n';
     stream << "shadow_light_budget=" << RendererSettings::GetShadowLightBudget() << '\n';
-    for (const auto& info : TextureManager::GetLoadedTextureInfos())
+    const auto monitorTexturePath = TextureManager::GetTexturePath(RenderConfiguration::GetMonitorTextureIndex());
+    if (!monitorTexturePath.empty())
     {
-        if (info.SrvIndex == RenderConfiguration::GetMonitorTextureIndex())
-        {
-            stream << "monitor_texture=" << info.Path << '\n';
-            break;
-        }
+        stream << "monitor_texture=" << monitorTexturePath << '\n';
     }
     for (const auto& fog : LocalHeightFog::GetVolumes())
     {
@@ -2144,13 +2149,13 @@ void ImGuiManager::SaveProjectSettings()
     {
         return;
     }
-    error_code ec;
-    filesystem::create_directories("Save", ec);
     const string contents = SerializeProjectSettings();
     if (contents == m_LastSavedProjectSettings)
     {
         return;
     }
+    error_code ec;
+    filesystem::create_directories("Save", ec);
     const filesystem::path destination = kProjectEnvironmentPath;
     auto temporary = destination;
     temporary += ".tmp";

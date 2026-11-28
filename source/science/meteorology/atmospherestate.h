@@ -32,6 +32,10 @@ namespace Science
         // ---- 一般風（雲の領域ごと流れる）
         float WindSpeedMetersPerSecond = 5.0f;
         float WindDirectionDegrees = 0.0f; // 風が吹いていく向き。+X から +Z へ測る
+        // 風の鉛直シア：上空ほど一般風と同じ向きに風が強まる分。地表の 0 からシア層の上端まで直線的に増え、その上は一定。
+        // 積乱雲の雲頂が風下へ流され、かなとこ雲になる。
+        float WindShearMetersPerSecond = 0.0f;
+        float ShearLayerTopMeters = 10000.0f;
 
         // ---- 地表のエネルギー収支
         float SensibleHeatFluxWattsPerSquareMeter = 60.0f;

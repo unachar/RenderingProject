@@ -133,10 +133,20 @@ namespace Science
         {
             return CellVolume() * m_Amount[index];
         }
+        // 周囲の空気について、1 刻みの間は変わらない値
+        struct SurfaceAir
+        {
+            double VaporDensity = 0.0; // 周囲の水蒸気密度 [kg/m³]
+            double MassTransfer = 0.0; // 物質伝達係数 [m/s]
+        };
+        static SurfaceAir MakeSurfaceAir(const HeatEnvironment& environment);
+
+        // エンタルピーから温度・液相率・熱伝導率を求め直す。
         void UpdateTemperatures();
+        // 1 刻み進める。終わりに UpdateTemperatures を呼び、温度を新しいエンタルピーにそろえる。
         void Step(double timeStep, const HeatEnvironment& environment);
         void ExposedFace(size_t index, bool facesUp, double timeStep, const HeatEnvironment& environment,
-                         std::vector<double>& delta);
+                         const SurfaceAir& air, std::vector<double>& delta);
 
         int m_SizeX = 0;
         int m_SizeY = 0;
@@ -149,6 +159,8 @@ namespace Science
         std::vector<double> m_Heater;      // 発熱 [W]
         std::vector<double> m_Temperature; // [K]（m_Enthalpy から求めた値）
         std::vector<double> m_Liquid;      // 液相率
+        std::vector<double> m_Conductivity; // 熱伝導率 [W/(m·K)]（m_Liquid から求めた値）
+        std::vector<double> m_EnergyDelta; // 刻みごとの熱収支に再利用する。
         std::array<HeatBoundary, 6> m_Boundary{HeatBoundary::Exposed, HeatBoundary::Exposed, HeatBoundary::Adiabatic,
                                                HeatBoundary::Exposed, HeatBoundary::Exposed, HeatBoundary::Exposed};
         std::array<double, 6> m_FixedKelvin{};

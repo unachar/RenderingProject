@@ -26,6 +26,7 @@ class ModelManager
 
     static LoadModelResult LoadAnimModelDetailed(const char* fileName, bool isConvert = true);
     static LoadModelResult LoadStaticModelDetailed(const char* fileName, bool isConvert = true);
+    static bool ApplySourceChange(int modelId, bool geometryChanged, bool convert);
 
   public:
     static int LoadAnimModel(const char* fileName, bool isConvert = true);

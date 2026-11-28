@@ -5,6 +5,7 @@
 #include <vector>
 #include <array>
 #include <mutex>
+#include <optional>
 #include <future>
 #include <filesystem>
 #include "texturecompression.h"
@@ -23,9 +24,14 @@ class TextureManager
         int64_t SourceTime = 0;
         uint64_t CompressionCacheKey = 0;
         uint64_t ContentRevision = 0; // Nonzero when pixels can change without replacing the resource.
+        std::optional<uint64_t> CommittedBytes;
     };
 
-    static unordered_map<string, TextureData> m_Textures;
+    using TextureMap = unordered_map<string, TextureData>;
+    static TextureMap m_Textures;
+    static vector<TextureMap::value_type*> m_TexturesBySrv;
+    static void StoreTexture(const string& key, TextureData texture);
+    static TextureMap::value_type* FindTextureBySrv(int srvIndex);
     static int m_NextSrvIndex;
     static ComPtr<ID3D12Resource> m_DefaultTexture;
     static ComPtr<ID3D12Resource> m_ErrorTexture;
@@ -62,6 +68,7 @@ class TextureManager
     static int GetErrorTextureIndex();
     static bool GetTextureSize(int srvIndex, UINT& outWidth, UINT& outHeight);
     static vector<TextureInfo> GetLoadedTextureInfos();
+    static string GetTexturePath(int srvIndex);
     static int FindLoadedTexture(const filesystem::path& path);
     static void TouchTexture(int srvIndex);
     // ファイルを書き換えたテクスチャ（マテリアルグラフのベイク結果など）を、同じ SRV 番号のまま読み直す。

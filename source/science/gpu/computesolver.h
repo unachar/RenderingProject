@@ -1,5 +1,7 @@
 #pragma once
 
+#include "science/core/fieldslice.h"
+#include <memory>
 #include <string>
 
 namespace Science
@@ -19,12 +21,19 @@ namespace Science
         double GpuTotal = 0.0;
     };
 
-    // D3D12 の計算キュー（Async Compute）で科学計算のカーネルを動かす。描画フレームとは別のキューで実行し、完了を待つ。
+    // D3D12 の計算キューで比較を実行し、エディターは完了済みの結果を受け取る。
     class ComputeSolver
     {
     public:
-        // TransportProblem（transportreference.h）を GPU と CPU で解いて比べる。主スレッドから呼ぶ。
-        static GpuTransportComparison RunTransportComparison();
+        static constexpr int ElectricGridSide = 160;
+        static bool AdvanceElectricField(int steps, double cellMeters, double frequencyHz, bool reset,
+                                         std::shared_ptr<const FieldSlice>& preview, double& seconds, double& energy);
+        static void RequestTransportComparison();
+        static bool TransportComparisonPending();
+        static bool PollTransportComparison(GpuTransportComparison& result);
         static void Shutdown();
+
+    private:
+        static GpuTransportComparison RunTransportComparison();
     };
 }

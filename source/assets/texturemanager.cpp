@@ -16,9 +16,9 @@
 #include "gpumemorybudget.h"
 #include "graphicslog.h"
 #include <atomic>
-#include <unordered_set>
 
-unordered_map<string, TextureManager::TextureData> TextureManager::m_Textures;
+TextureManager::TextureMap TextureManager::m_Textures;
+vector<TextureManager::TextureMap::value_type*> TextureManager::m_TexturesBySrv;
 int TextureManager::m_NextSrvIndex = 0;
 static uint64_t g_IesProfileRevision = 1;
 ComPtr<ID3D12Resource> TextureManager::m_DefaultTexture;
@@ -58,6 +58,7 @@ struct TextureStreamingState
     UINT StandardMipCount = 0;
     UINT TotalMipCount = 0;
     uint64_t LastTouchedFrame = 0;
+    uint64_t ResidentBytes = 0;
 };
 
 // A borrowed reserved resource (thumbnails, ray descriptor caches) must keep its
@@ -144,7 +145,6 @@ struct RetiredTextureHeap
 
 static vector<RetiredTextureHeap> g_RetiredTextureHeaps;
 static uint64_t g_StreamingFrame = 1;
-static std::vector<uint64_t> g_TouchedSrvFrame; // SRV ごとの最後に TouchTexture を処理したフレーム
 static bool g_ReservedResourcesSupported = false;
 
 static constexpr bool g_MaterialMipMapsEnabled = true;
@@ -468,6 +468,7 @@ ComPtr<ID3D12Resource> LoadReservedTextureToDevice(ID3D12Device* device, const T
     streaming->TotalMipCount = static_cast<UINT>(metadata.mipLevels);
     streaming->LastTouchedFrame = g_StreamingFrame;
     streaming->TailHeap = residentHeap;
+    streaming->ResidentBytes = residentHeap->GetDesc().SizeInBytes;
     streaming->TailFirstMip = firstResidentMip;
     streaming->TileHeaps.resize(firstResidentMip);
     streaming->Mips.resize(metadata.mipLevels);
@@ -862,7 +863,7 @@ void TextureManager::EndTextureLoading()
                 TextureManager::CreateShaderResourceView(m_ErrorTexture.Get(), m_ErrorTexture->GetDesc(), d.SrvIndex);
             }
             lock_guard<mutex> lock(g_TextureMutex);
-            m_Textures[d.Key] = td;
+            StoreTexture(d.Key, move(td));
             continue;
         }
 
@@ -882,7 +883,7 @@ void TextureManager::EndTextureLoading()
                 TextureManager::CreateShaderResourceView(m_ErrorTexture.Get(), m_ErrorTexture->GetDesc(), d.SrvIndex);
             }
             lock_guard<mutex> lock(g_TextureMutex);
-            m_Textures[d.Key] = td;
+            StoreTexture(d.Key, move(td));
             continue;
         }
 
@@ -901,7 +902,7 @@ void TextureManager::EndTextureLoading()
             td.SourceTime = timestamp.time_since_epoch().count();
         }
         lock_guard<mutex> lock(g_TextureMutex);
-        m_Textures[d.Key] = td;
+        StoreTexture(d.Key, move(td));
     }
 
     if (!ok)
@@ -1058,17 +1059,48 @@ void TextureManager::Init()
     TextureData whiteData;
     whiteData.Resource = m_DefaultTexture;
     whiteData.SrvIndex = whiteIndex;
-    m_Textures.emplace("DEFAULT", whiteData);
+    m_TexturesBySrv.resize(FrameConstants::g_kMAX_SRVS);
+    StoreTexture("DEFAULT", move(whiteData));
 
     TextureData pinkData;
     pinkData.Resource = m_ErrorTexture;
     pinkData.SrvIndex = pinkIndex;
-    m_Textures.emplace("ERROR", pinkData);
+    StoreTexture("ERROR", move(pinkData));
+}
+
+// Callers hold g_TextureMutex. Rehashing the name map preserves pointers to its entries.
+void TextureManager::StoreTexture(const string& key, TextureData texture)
+{
+    auto [entry, inserted] = m_Textures.try_emplace(key, move(texture));
+    if (!inserted && entry->second.SrvIndex == texture.SrvIndex)
+    {
+        entry->second = move(texture);
+    }
+    const int index = entry->second.SrvIndex - static_cast<int>(FrameConstants::g_kTEXTURE_SRV_START_INDEX);
+    if (index >= 0 && static_cast<size_t>(index) < m_TexturesBySrv.size())
+    {
+        m_TexturesBySrv[index] = &*entry;
+    }
+}
+
+TextureManager::TextureMap::value_type* TextureManager::FindTextureBySrv(int srvIndex)
+{
+    if (srvIndex < static_cast<int>(FrameConstants::g_kTEXTURE_SRV_START_INDEX))
+    {
+        return nullptr;
+    }
+    const size_t index = static_cast<size_t>(srvIndex) - FrameConstants::g_kTEXTURE_SRV_START_INDEX;
+    if (index < m_TexturesBySrv.size())
+    {
+        return m_TexturesBySrv[index];
+    }
+    return nullptr;
 }
 
 void TextureManager::Uninit()
 {
     ++g_IesProfileRevision;
+    m_TexturesBySrv.clear();
     m_Textures.clear();
     {
         lock_guard<mutex> dataLock(g_DataTextureMutex);
@@ -1082,7 +1114,6 @@ void TextureManager::Uninit()
     g_DeferredUploadReturns.clear();
     g_ReservedResourcesSupported = false;
     g_StreamingFrame = 1;
-    g_TouchedSrvFrame.clear();
     g_SingleFence.Reset();
     g_BatchFence.Reset();
     if (g_SingleFenceEvent)
@@ -1249,7 +1280,7 @@ int TextureManager::LoadTexture(const filesystem::path& fileName, TextureUsage u
         tData.SrvIndex = srvIndex;
         {
             lock_guard<mutex> lock(g_TextureMutex);
-            m_Textures.emplace(key, tData);
+            StoreTexture(key, move(tData));
             g_PendingTextures.push_back(entry);
         }
         return srvIndex;
@@ -1299,7 +1330,7 @@ int TextureManager::LoadTexture(const filesystem::path& fileName, TextureUsage u
     }
     {
         lock_guard<mutex> lock(g_TextureMutex);
-        m_Textures.emplace(key, tData);
+        StoreTexture(key, move(tData));
     }
 
     return srvIndex;
@@ -1365,7 +1396,7 @@ int TextureManager::LoadIesProfile(const filesystem::path& fileName)
     const int result = data.SrvIndex;
     {
         lock_guard<mutex> lock(g_TextureMutex);
-        m_Textures.emplace(key, std::move(data));
+        StoreTexture(key, move(data));
         if (result >= 0)
         {
             ++g_IesProfileRevision;
@@ -1482,7 +1513,7 @@ int TextureManager::LoadTextureFromMemory(const char* name, const uint8_t* pData
     }
     {
         lock_guard<mutex> lock(g_TextureMutex);
-        m_Textures.emplace(key, tData);
+        StoreTexture(key, move(tData));
     }
 
     return srvIndex;
@@ -1502,33 +1533,30 @@ int TextureManager::GetDefaultTextureIndex()
 ComPtr<ID3D12Resource> TextureManager::GetTextureResource(int srvIndex, UINT* residentMip, uint64_t* contentRevision)
 {
     lock_guard<mutex> lock(g_TextureMutex);
-    for (const auto& pair : m_Textures)
+    const auto* entry = FindTextureBySrv(srvIndex);
+    if (!entry)
     {
-        if (pair.second.SrvIndex == srvIndex)
-        {
-            if (residentMip)
-            {
-                *residentMip = pair.second.Streaming ? pair.second.Streaming->MostDetailedResidentMip : 0;
-            }
-            if (contentRevision)
-            {
-                *contentRevision = pair.second.ContentRevision;
-            }
-            return pair.second.Resource;
-        }
+        return {};
     }
-    return {};
+    const auto& texture = entry->second;
+    if (residentMip)
+    {
+        *residentMip = texture.Streaming ? texture.Streaming->MostDetailedResidentMip : 0;
+    }
+    if (contentRevision)
+    {
+        *contentRevision = texture.ContentRevision;
+    }
+    return texture.Resource;
 }
 
 UINT TextureManager::GetTextureResidentMip(int srvIndex)
 {
     lock_guard<mutex> lock(g_TextureMutex);
-    for (const auto& pair : m_Textures)
+    const auto* entry = FindTextureBySrv(srvIndex);
+    if (entry && entry->second.Streaming)
     {
-        if (pair.second.SrvIndex == srvIndex)
-        {
-            return pair.second.Streaming ? pair.second.Streaming->MostDetailedResidentMip : 0;
-        }
+        return entry->second.Streaming->MostDetailedResidentMip;
     }
     return 0;
 }
@@ -1547,15 +1575,13 @@ int TextureManager::GetErrorTextureIndex()
 bool TextureManager::GetTextureSize(int srvIndex, UINT& outWidth, UINT& outHeight)
 {
     lock_guard<mutex> lock(g_TextureMutex);
-    for (const auto& pair : m_Textures)
+    const auto* entry = FindTextureBySrv(srvIndex);
+    if (entry && entry->second.Resource)
     {
-        if (pair.second.SrvIndex == srvIndex && pair.second.Resource)
-        {
-            D3D12_RESOURCE_DESC desc = pair.second.Resource->GetDesc();
-            outWidth = static_cast<UINT>(desc.Width);
-            outHeight = desc.Height;
-            return true;
-        }
+        const auto desc = entry->second.Resource->GetDesc();
+        outWidth = static_cast<UINT>(desc.Width);
+        outHeight = desc.Height;
+        return true;
     }
     outWidth = 0;
     outHeight = 0;
@@ -1592,6 +1618,17 @@ vector<TextureManager::TextureInfo> TextureManager::GetLoadedTextureInfos()
     return infos;
 }
 
+string TextureManager::GetTexturePath(int srvIndex)
+{
+    lock_guard<mutex> lock(g_TextureMutex);
+    const auto* entry = FindTextureBySrv(srvIndex);
+    if (entry && !entry->first.starts_with("IES:"))
+    {
+        return TextureCompression::StripKeySuffix(entry->first);
+    }
+    return {};
+}
+
 void TextureManager::TouchTexture(int srvIndex)
 {
     if (srvIndex < 0)
@@ -1599,26 +1636,10 @@ void TextureManager::TouchTexture(int srvIndex)
         return;
     }
     lock_guard<mutex> lock(g_TextureMutex);
-    // 同じフレームでは、同じ SRV を一度だけ処理する（全テクスチャの線形探索を、描画ごとに繰り返さない）。
-    auto& touchedFrame = g_TouchedSrvFrame;
-    const size_t index = static_cast<size_t>(srvIndex);
-    if (index >= touchedFrame.size())
+    auto* entry = FindTextureBySrv(srvIndex);
+    if (entry && entry->second.Streaming)
     {
-        touchedFrame.resize(index + 1, 0);
-    }
-    if (touchedFrame[index] == g_StreamingFrame)
-    {
-        return;
-    }
-    for (auto& pair : m_Textures)
-    {
-        auto& texture = pair.second;
-        if (texture.SrvIndex == srvIndex && texture.Streaming)
-        {
-            texture.Streaming->LastTouchedFrame = g_StreamingFrame;
-            touchedFrame[index] = g_StreamingFrame;
-            return;
-        }
+        entry->second.Streaming->LastTouchedFrame = g_StreamingFrame;
     }
 }
 
@@ -1810,45 +1831,39 @@ void TextureManager::UpdateStreaming(ID3D12GraphicsCommandList* commandList)
     auto* device = GraphicsDevice::GetDevice();
     auto& stats = GpuMemoryBudget::Stats;
     const auto& options = GpuMemoryBudget::Options;
-    const auto allocationBytes = [&](const TextureData& texture) -> uint64_t {
+    const auto allocationBytes = [&](TextureData& texture) -> uint64_t {
         if (!texture.Resource)
         {
             return 0;
         }
         if (texture.Streaming)
         {
-            uint64_t bytes = texture.Streaming->TailHeap->GetDesc().SizeInBytes;
-            for (const auto& heap : texture.Streaming->TileHeaps)
-            {
-                if (heap)
-                {
-                    bytes += heap->GetDesc().SizeInBytes;
-                }
-            }
-            return bytes;
+            return texture.Streaming->ResidentBytes;
         }
-        const auto desc = texture.Resource->GetDesc();
-        const auto info = device->GetResourceAllocationInfo(0, 1, &desc);
-        return info.SizeInBytes == UINT64_MAX ? 0 : info.SizeInBytes;
+        if (!texture.CommittedBytes)
+        {
+            const auto desc = texture.Resource->GetDesc();
+            const auto info = device->GetResourceAllocationInfo(0, 1, &desc);
+            texture.CommittedBytes = info.SizeInBytes == UINT64_MAX ? 0 : info.SizeInBytes;
+        }
+        return *texture.CommittedBytes;
     };
     stats.TextureBytes = 0;
-    unordered_set<ID3D12Resource*> counted;
-    for (const auto& pair : m_Textures)
+    bool countedErrorTexture = false;
+    for (auto& pair : m_Textures)
     {
-        if (counted.insert(pair.second.Resource.Get()).second)
+        // Batch placeholders can share the error texture. All other entries own distinct resources.
+        if (pair.second.Resource.Get() == m_ErrorTexture.Get())
         {
-            stats.TextureBytes += allocationBytes(pair.second);
+            if (countedErrorTexture)
+            {
+                continue;
+            }
+            countedErrorTexture = true;
         }
+        stats.TextureBytes += allocationBytes(pair.second);
     }
-    GpuMemoryBudget::Update();
-    if (g_StreamingFrame % 120 == 0)
-    {
-        WriteGraphicsLog(
-            "VRAM: policy=%u local=%.2f budget=%.2f textures=%.2f texture_budget=%.2f evicted=%.2f BC=%llu MiB\n",
-            unsigned(options.Enabled), stats.Usage / 1048576.0, stats.Budget / 1048576.0,
-            stats.TextureBytes / 1048576.0, stats.TextureBudget / 1048576.0, stats.EvictedBytes / 1048576.0,
-            stats.CompressedReplacements);
-    }
+    GpuMemoryBudget::UpdateTextureBudget();
     bool idle = false;
     const auto ensureIdle = [&]() {
         if (!idle)
@@ -1898,6 +1913,7 @@ void TextureManager::UpdateStreaming(ID3D12GraphicsCommandList* commandList)
                 auto& texture = found->second;
                 texture.Resource = move(replacement);
                 texture.Streaming.reset();
+                texture.CommittedBytes.reset();
                 texture.CompressionCacheKey = 0;
                 texture.ContentRevision = 0;
                 if (TextureCompression::GetSettings().Enabled && TextureCompression::IsCompressible(metadata))
@@ -2028,6 +2044,7 @@ void TextureManager::UpdateStreaming(ID3D12GraphicsCommandList* commandList)
                     resource->SetName(L"MaterialGraphLive");
                     texture.Resource = resource; // 古いリソースは GPU アイドル後なので即解放してよい
                     texture.Streaming.reset();
+                    texture.CommittedBytes.reset();
                     texture.CompressionCacheKey = 0; // BC 版での置き換えを止める
                     CreateShaderResourceView(texture.Resource.Get(), texture.Resource->GetDesc(), texture.SrvIndex, 0);
                     state = {texture.Resource.Get(), format, update.Width, update.Height};
@@ -2108,6 +2125,7 @@ void TextureManager::UpdateStreaming(ID3D12GraphicsCommandList* commandList)
             const uint64_t previous = allocationBytes(texture);
             texture.Resource = move(replacement);
             texture.Streaming = move(streaming);
+            texture.CommittedBytes.reset();
             texture.CompressionCacheKey = 0;
             CreateShaderResourceView(texture.Resource.Get(), texture.Resource->GetDesc(), texture.SrvIndex,
                                      texture.Streaming ? texture.Streaming->MostDetailedResidentMip : 0);
@@ -2160,6 +2178,7 @@ void TextureManager::UpdateStreaming(ID3D12GraphicsCommandList* commandList)
                 g_RetiredTextureHeaps.push_back({move(state.TileHeaps[mip]), 0});
                 ++state.MostDetailedResidentMip;
                 state.LastChangedFrame = g_StreamingFrame;
+                state.ResidentBytes -= bytes;
                 stats.TextureBytes -= bytes;
                 stats.EvictedBytes += bytes;
                 CreateShaderResourceView(texture->Resource.Get(), texture->Resource->GetDesc(), texture->SrvIndex,
@@ -2217,6 +2236,7 @@ void TextureManager::UpdateStreaming(ID3D12GraphicsCommandList* commandList)
         commandList->ResourceBarrier(1, &toShader);
         state->TileHeaps[mip] = move(mipHeap);
         state->MostDetailedResidentMip = mip;
+        state->ResidentBytes += bytes;
         stats.TextureBytes += bytes;
         CreateShaderResourceView(texture.Resource.Get(), texture.Resource->GetDesc(), texture.SrvIndex, mip);
         g_StreamingUploads.push_back({move(upload), uploadSize, 0});

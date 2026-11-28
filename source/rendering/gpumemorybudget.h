@@ -47,13 +47,8 @@ namespace GpuMemoryBudget
         }
     }
 
-    inline void Update()
+    inline void UpdateTextureBudget()
     {
-        DXGI_QUERY_VIDEO_MEMORY_INFO info{};
-        Stats.Valid = Adapter && SUCCEEDED(Adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info));
-        Stats.Usage = info.CurrentUsage;
-        Stats.Budget = info.Budget;
-        Stats.Target = info.Budget * std::clamp(Options.TargetPercent, 50u, 95u) / 100;
         const uint64_t limit = uint64_t(std::clamp(Options.TextureMiB, 32u, 4096u)) * 1024 * 1024;
         Stats.TextureBudget = limit;
         if (Options.Enabled && Stats.Valid)
@@ -62,6 +57,16 @@ namespace GpuMemoryBudget
             const uint64_t available = Stats.Target > other ? Stats.Target - other : 0;
             Stats.TextureBudget = (std::min)(limit, available);
         }
+    }
+
+    inline void Update()
+    {
+        DXGI_QUERY_VIDEO_MEMORY_INFO info{};
+        Stats.Valid = Adapter && SUCCEEDED(Adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info));
+        Stats.Usage = info.CurrentUsage;
+        Stats.Budget = info.Budget;
+        Stats.Target = info.Budget * std::clamp(Options.TargetPercent, 50u, 95u) / 100;
+        UpdateTextureBudget();
     }
 
     inline bool UnderPressure()

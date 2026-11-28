@@ -1,6 +1,7 @@
 #include "pch.h"
 #include "editorworkspace.h"
 #include "imguimanager.h"
+#include "renderprofiler.h"
 #include "science/chemistry/corrosion.h"
 #include "science/core/scienceengine.h"
 #include "science/gpu/computesolver.h"
@@ -17,6 +18,8 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <future>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -62,6 +65,14 @@ namespace
             ImGui::TextDisabled("（まだ計算していません）");
             return;
         }
+        const float aspect = static_cast<float>(slice.Height) / slice.Width;
+        const ImVec2 extent(size, size * aspect);
+        if (!ImGui::IsRectVisible(extent))
+        {
+            ImGui::Dummy(extent);
+            ImGui::TextDisabled("%s", slice.Name.c_str());
+            return;
+        }
         float minimum = 0.0f, maximum = 0.0f;
         slice.Range(minimum, maximum);
         if (slice.Signed)
@@ -73,9 +84,7 @@ namespace
         const float span = maximum > minimum ? maximum - minimum : 1.0f;
         const int columns = std::min(slice.Width, 96);
         const int rows = std::min(slice.Height, 96);
-        const float aspect = static_cast<float>(slice.Height) / slice.Width;
         const ImVec2 origin = ImGui::GetCursorScreenPos();
-        const ImVec2 extent(size, size * aspect);
         ImDrawList* drawList = ImGui::GetWindowDrawList();
         for (int row = 0; row < rows; ++row)
         {
@@ -173,13 +182,58 @@ namespace
 
     void DrawValidationTab()
     {
-        ImGui::TextWrapped("各ソルバーを解析解・保存則・文献値と比べます。主スレッドで実行するので、すべてで数秒止まります。");
+        using Result = std::pair<size_t, ValidationGroup>;
+        static std::future<std::vector<Result>> job;
+        static std::string error;
+        auto& groups = ValidationGroups();
+        if (job.valid() && job.wait_for(std::chrono::seconds(0)) == std::future_status::ready)
+        {
+            try
+            {
+                for (auto& [index, result] : job.get())
+                {
+                    groups[index] = std::move(result);
+                }
+            }
+            catch (const std::exception& failure)
+            {
+                error = failure.what();
+            }
+        }
+        const auto launch = [&](std::optional<size_t> selected) {
+            std::vector<Result> pending;
+            for (size_t index = 0; index < groups.size(); ++index)
+            {
+                if (!selected || *selected == index)
+                {
+                    const auto& group = groups[index];
+                    pending.emplace_back(index, ValidationGroup{group.Phase, group.Name, group.Run});
+                }
+            }
+            error.clear();
+            job = std::async(std::launch::async, [pending = std::move(pending)]() mutable {
+                for (auto& entry : pending)
+                {
+                    RunGroup(entry.second);
+                }
+                return pending;
+            });
+        };
+
+        ImGui::TextWrapped("各ソルバーを解析解・保存則・文献値と比べます。");
+        ImGui::BeginDisabled(job.valid());
         if (ImGui::Button("すべて実行"))
         {
-            for (ValidationGroup& group : ValidationGroups())
-            {
-                RunGroup(group);
-            }
+            launch(std::nullopt);
+        }
+        ImGui::EndDisabled();
+        if (job.valid())
+        {
+            ImGui::TextDisabled("検証を実行中");
+        }
+        if (!error.empty())
+        {
+            ImGui::TextColored(FailColor, "%s", error.c_str());
         }
         int passed = 0, failed = 0;
         for (const ValidationGroup& group : ValidationGroups())
@@ -192,8 +246,9 @@ namespace
         ImGui::SameLine();
         ImGui::TextColored(failed ? FailColor : PassColor, "合格 %d | 不合格 %d", passed, failed);
 
-        for (ValidationGroup& group : ValidationGroups())
+        for (size_t index = 0; index < groups.size(); ++index)
         {
+            const auto& group = groups[index];
             ImGui::PushID(group.Name);
             const bool ok = group.Ran && AllPassed(group.Result);
             char header[160];
@@ -201,10 +256,12 @@ namespace
                           !group.Ran ? "" : (ok ? "  ✓" : "  ✗"));
             const bool open = ImGui::CollapsingHeader(header);
             ImGui::SameLine(ImGui::GetContentRegionAvail().x - ImGui::GetFontSize() * 3.0f);
+            ImGui::BeginDisabled(job.valid());
             if (ImGui::SmallButton("実行"))
             {
-                RunGroup(group);
+                launch(index);
             }
+            ImGui::EndDisabled();
             if (open && group.Ran)
             {
                 ImGui::TextDisabled("%.2f s", group.Seconds);
@@ -283,20 +340,18 @@ namespace
         ImGui::SliderFloat("日射", &scene.SolarIrradiance, 0.0f, 1400.0f, "%.0f W/m²", Clamp);
         ImGui::SliderFloat("追加の時間倍率", &scene.TimeScale, 0.0f, 1000.0f, "%.1f 倍", Clamp | ImGuiSliderFlags_Logarithmic);
 
-        const HeatSimulation& heat = ScienceEngine::Heat();
-        const HeatGrid& grid = heat.Grid();
-        if (!scene.Enabled || grid.SizeX() == 0)
+        const auto& heat = ScienceEngine::Heat().Latest();
+        if (!scene.Enabled || heat.Revision == 0)
         {
             return;
         }
-        if (heat.DroppedSeconds() > 0.0)
+        if (heat.DroppedSeconds > 0.0)
         {
-            ImGui::TextColored(WarningColor, "安定条件の刻みが足りず %.0f s を省略しました。", heat.DroppedSeconds());
+            ImGui::TextColored(WarningColor, "安定条件の刻みが足りず %.0f s を省略しました。", heat.DroppedSeconds);
         }
-        ImGui::Text("全エネルギー %.4e J | 全水量 %.4e kg", grid.TotalEnergy(), grid.TotalWater());
-        const int middle = grid.SizeX() / 2;
-        DrawFieldSlice("heat_temperature", grid.TemperatureSlice(middle), FieldSize());
-        DrawFieldSlice("heat_liquid", grid.LiquidSlice(middle), FieldSize() * 0.5f);
+        ImGui::Text("全エネルギー %.4e J | 全水量 %.4e kg", heat.Energy, heat.Water);
+        DrawFieldSlice("heat_temperature", heat.Temperature, FieldSize());
+        DrawFieldSlice("heat_liquid", heat.Liquid, FieldSize() * 0.5f);
     }
 
     // ---- Phase 4：化学・材料 ----------------------------------------------------------------
@@ -318,7 +373,7 @@ namespace
         ImGui::SliderInt("格子", &scene.PatternCells, 64, 256, "%d", Clamp);
         if (scene.ReactionDiffusionEnabled)
         {
-            DrawFieldSlice("gray_scott", ScienceEngine::Chemistry().Pattern().SliceV(), FieldSize());
+            DrawFieldSlice("gray_scott", ScienceEngine::Chemistry().PatternSlice(), FieldSize());
         }
 
         ImGui::SeparatorText("燃焼（CH₄ + 2 O₂ → CO₂ + 2 H₂O、Westbrook & Dryer 1981）");
@@ -456,17 +511,15 @@ namespace
         ImGui::SliderFloat("1 回の雨量", &lab.RainMillimetersPerStep, 0.0f, 50.0f, "%.1f mm", Clamp);
         ImGui::SliderFloat("土砂の運搬能力", &lab.SedimentCapacity, 0.0f, 1.0f, "%.3f", Clamp);
         ImGui::SliderInt("格子", &lab.ErosionCells, 64, 256, "%d", Clamp);
-        const ErosionSimulation& erosion = ScienceEngine::Erosion();
-        const TerrainErosion& terrain = erosion.Terrain();
-        if (!lab.ErosionEnabled || terrain.Width() == 0)
+        const auto& terrain = ScienceEngine::Erosion().Latest();
+        if (!lab.ErosionEnabled || terrain.Height.Width == 0)
         {
             return;
         }
-        ImGui::Text("%lld 回 | 体積の相対変化 %+.2e | 最大斜面 %.1f°", erosion.Steps(),
-                    erosion.InitialVolume() > 0.0 ? terrain.TotalVolume() / erosion.InitialVolume() - 1.0 : 0.0,
-                    terrain.MaxSlopeDegrees());
-        DrawFieldSlice("terrain", terrain.HeightSlice(), FieldSize());
-        DrawFieldSlice("water", terrain.WaterSlice(), FieldSize() * 0.5f);
+        ImGui::Text("%lld 回 | 体積の相対変化 %+.2e | 最大斜面 %.1f°", terrain.Steps,
+                    terrain.RelativeVolumeChange, terrain.MaxSlopeDegrees);
+        DrawFieldSlice("terrain", terrain.Height, FieldSize());
+        DrawFieldSlice("water", terrain.Water, FieldSize() * 0.5f);
     }
 
     // ---- Phase 6 ---------------------------------------------------------------------------------
@@ -483,28 +536,25 @@ namespace
         }
         ImGui::SliderInt("1 秒あたりの刻み", &lab.FieldStepsPerSecond, 0, 6000, "%d", Clamp);
         ImGui::SliderFloat("波源の周波数", &lab.SourceFrequencyGigahertz, 1.0f, 60.0f, "%.1f GHz", Clamp);
-        const FieldSimulation& fields = ScienceEngine::Fields();
-        if (lab.ElectromagneticEnabled && fields.Field().Width() > 0)
+        const auto& fields = ScienceEngine::Fields().Latest();
+        if (lab.ElectromagneticEnabled && fields.Electric)
         {
-            ImGui::Text("物理時間 %.3f ns | エネルギー %.3e J/m", fields.Field().TimeSeconds() * 1.0e9, fields.Field().Energy());
-            DrawFieldSlice("ez", fields.Field().ElectricSlice(), FieldSize());
+            ImGui::Text("%s | 物理時間 %.3f ns | エネルギー %.3e J/m",
+                        fields.ElectricOnGpu ? "GPU FDTD" : "CPU FDTD",
+                        fields.ElectricSeconds * 1.0e9, fields.ElectricEnergy);
+            DrawFieldSlice("ez", *fields.Electric, FieldSize());
         }
 
         ImGui::SeparatorText("プラズマ（1 次元静電 PIC、冷たいプラズマ振動）");
         ImGui::Checkbox("プラズマを動かす", &lab.PlasmaEnabled);
         ImGui::SliderFloat("1 秒あたりの ω_p t", &lab.PlasmaTimePerSecond, 0.0f, 100.0f, "%.1f", Clamp);
         ImGui::SliderFloat("初期の変位", &lab.PlasmaPerturbation, 0.0f, 0.2f, "%.3f", Clamp);
-        if (lab.PlasmaEnabled && fields.Plasma().Cells() > 0)
+        if (lab.PlasmaEnabled && !fields.PlasmaField.empty())
         {
-            const ElectrostaticPlasma& plasma = fields.Plasma();
-            ImGui::Text("ω_p t = %.1f | 電場 %.3e | 運動 %.3e | 合計 %.4e", fields.PlasmaTime(), plasma.FieldEnergy(),
-                        plasma.KineticEnergy(), plasma.FieldEnergy() + plasma.KineticEnergy());
-            std::vector<float> field(plasma.Cells());
-            for (int cell = 0; cell < plasma.Cells(); ++cell)
-            {
-                field[cell] = static_cast<float>(plasma.FieldAt(cell));
-            }
-            ImGui::PlotLines("電場 E(x)", field.data(), static_cast<int>(field.size()), 0, nullptr, -0.02f, 0.02f,
+            ImGui::Text("ω_p t = %.1f | 電場 %.3e | 運動 %.3e | 合計 %.4e", fields.PlasmaTime, fields.PlasmaFieldEnergy,
+                        fields.PlasmaKineticEnergy, fields.PlasmaFieldEnergy + fields.PlasmaKineticEnergy);
+            ImGui::PlotLines("電場 E(x)", fields.PlasmaField.data(), static_cast<int>(fields.PlasmaField.size()),
+                             0, nullptr, -0.02f, 0.02f,
                              ImVec2(0.0f, ImGui::GetFontSize() * 5.0f));
         }
     }
@@ -512,7 +562,7 @@ namespace
     void DrawAstroBioTab()
     {
         auto& lab = ScienceEngine::Laboratory();
-        const AstroBioSimulation& simulation = ScienceEngine::AstroBio();
+        const auto& simulation = ScienceEngine::AstroBio().Latest();
         ImGui::SeparatorText("天体（内側の太陽系、N 体・速度 Verlet）");
         ImGui::Checkbox("天体を動かす", &lab.GravityEnabled);
         ImGui::SameLine();
@@ -521,11 +571,10 @@ namespace
             ScienceEngine::AstroBio().RequestReset();
         }
         ImGui::SliderFloat("1 秒あたりの日数", &lab.GravityDaysPerSecond, 0.0f, 3650.0f, "%.1f 日", Clamp | ImGuiSliderFlags_Logarithmic);
-        if (lab.GravityEnabled && !simulation.Gravity().Bodies().empty())
+        if (lab.GravityEnabled && !simulation.Bodies.empty())
         {
-            const GravitySystem& gravity = simulation.Gravity();
-            ImGui::Text("経過 %.1f 年 | 全エネルギーの相対変化 %+.2e", simulation.ElapsedDays() / 365.25,
-                        gravity.TotalEnergy() / simulation.InitialEnergy() - 1.0);
+            ImGui::Text("経過 %.1f 年 | 全エネルギーの相対変化 %+.2e", simulation.ElapsedDays / 365.25,
+                        simulation.RelativeEnergyChange);
             // 上から見た軌道（火星までが見える縮尺、木星は枠の外なら端に描く）
             const float size = FieldSize();
             const ImVec2 origin = ImGui::GetCursorScreenPos();
@@ -533,7 +582,7 @@ namespace
             ImDrawList* drawList = ImGui::GetWindowDrawList();
             drawList->AddRectFilled(origin, ImVec2(origin.x + size, origin.y + size), IM_COL32(10, 12, 20, 255));
             const double scale = size * 0.5 / (1.7 * GravitySystem::AstronomicalUnit);
-            for (const Body& body : gravity.Bodies())
+            for (const Body& body : simulation.Bodies)
             {
                 const float x = std::clamp(static_cast<float>(center.x + body.Position[0] * scale), origin.x, origin.x + size);
                 const float y = std::clamp(static_cast<float>(center.y - body.Position[1] * scale), origin.y, origin.y + size);
@@ -552,10 +601,9 @@ namespace
         ImGui::SliderFloat("1 秒あたりの時間", &lab.GrowthHoursPerSecond, 0.0f, 24.0f, "%.2f 時間", Clamp | ImGuiSliderFlags_Logarithmic);
         if (lab.GrowthEnabled)
         {
-            const ColonyGrowth& colony = simulation.Colony();
-            ImGui::Text("経過 %.1f 時間 | 生物量の合計 %.3f | 基質の合計 %.3f（格子 1.28 cm 四方）", simulation.ElapsedHours(),
-                        colony.TotalBiomass(), colony.TotalSubstrate());
-            DrawFieldSlice("colony", colony.BiomassSlice(), FieldSize());
+            ImGui::Text("経過 %.1f 時間 | 生物量の合計 %.3f | 基質の合計 %.3f（格子 1.28 cm 四方）",
+                        simulation.ElapsedHours, simulation.TotalBiomass, simulation.TotalSubstrate);
+            DrawFieldSlice("colony", simulation.Biomass, FieldSize());
         }
     }
 
@@ -585,20 +633,21 @@ namespace
     {
         auto& time = ScienceEngine::Time();
         ImGui::SliderFloat("負荷の予算", &time.BudgetMillisecondsPerSecond, 0.0f, 500.0f, "%.0f ms/s", Clamp);
-        ImGui::SetItemTooltip("主スレッドで動く系の合計の目安。超えると重要度の低い系から更新頻度を下げます（Simulation LOD）。0 で無制限。");
+        ImGui::SetItemTooltip("計測したソルバーの計算負荷の目安。超えると重要度の低い系から更新頻度を下げます（Simulation LOD）。0 で無制限。");
         const auto& scheduler = ScienceEngine::Scheduler();
         if (!scheduler.GraphError().empty())
         {
             ImGui::TextColored(FailColor, "%s", scheduler.GraphError().c_str());
         }
         double load = 0.0;
-        if (ImGui::BeginTable("profiler", 5, ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_RowBg))
+        if (ImGui::BeginTable("profiler", 6, ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_RowBg))
         {
             ImGui::TableSetupColumn("ソルバー（依存順）");
             ImGui::TableSetupColumn("目標");
             ImGui::TableSetupColumn("実測");
             ImGui::TableSetupColumn("LOD");
-            ImGui::TableSetupColumn("1 回の負荷");
+            ImGui::TableSetupColumn("主スレッド");
+            ImGui::TableSetupColumn("ワーカー");
             ImGui::TableHeadersRow();
             for (const auto& system : scheduler.Status())
             {
@@ -614,7 +663,9 @@ namespace
                                    system.RateScale);
                 ImGui::TableNextColumn();
                 ImGui::Text("%.2f ms", system.LastCostMilliseconds);
-                load += system.LastCostMilliseconds * system.MeasuredRateHz;
+                ImGui::TableNextColumn();
+                ImGui::Text("%.2f ms", system.WorkerMilliseconds);
+                load += (system.LastCostMilliseconds + system.WorkerMilliseconds) * system.MeasuredRateHz;
             }
             ImGui::EndTable();
         }
@@ -622,11 +673,19 @@ namespace
 
         ImGui::SeparatorText("GPU 輸送ソルバー（Async Compute）と CPU 参照の比較");
         static GpuTransportComparison comparison;
+        ComputeSolver::PollTransportComparison(comparison);
         const TransportProblem problem;
         ImGui::TextDisabled("%d × %d × %d セル、%d 刻みの移流と拡散", problem.Grid.SizeX, problem.Grid.SizeY, problem.Grid.SizeZ, problem.Steps);
+        const bool comparisonPending = ComputeSolver::TransportComparisonPending();
+        ImGui::BeginDisabled(comparisonPending);
         if (ImGui::Button("GPU で実行して比べる"))
         {
-            comparison = ComputeSolver::RunTransportComparison();
+            ComputeSolver::RequestTransportComparison();
+        }
+        ImGui::EndDisabled();
+        if (comparisonPending)
+        {
+            ImGui::TextDisabled("比較を実行中");
         }
         if (comparison.Ran)
         {
@@ -709,6 +768,7 @@ namespace
 
 void ImGuiManager::DrawScienceStudioWindow()
 {
+    RenderProfiler::ScopedEvent profile("Science Studio UI", nullptr);
     ImGui::SetNextWindowSize(ImVec2(560.0f, 720.0f), ImGuiCond_FirstUseEver);
     if (!EditorWindowRegistry::BeginEditorWindow("ScienceStudio", &m_ShowScienceStudioWindow))
     {

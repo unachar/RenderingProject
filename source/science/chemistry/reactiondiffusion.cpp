@@ -56,46 +56,86 @@ namespace Science
         return 1.0 / (4.0 * diffusion);
     }
 
-    double ReactionDiffusion::ReactionTimeLimit(const GrayScottParameters& parameters) const
+    double ReactionDiffusion::ReactionStiffness(double u, double v)
     {
-        // 反応項のヤコビアンの大きさ |∂(uv²)/∂u| + |∂(uv²)/∂v| = v² + 2uv に F + k を足した値の逆数。
-        // F + k が小さく v が大きくなる条件では、拡散の安定条件より厳しくなる。
-        double stiffness = parameters.Feed + parameters.Kill;
+        // 反応項のヤコビアンの大きさ |∂(uv²)/∂u| + |∂(uv²)/∂v| = v² + 2uv
+        const double absoluteU = std::fabs(u);
+        const double absoluteV = std::fabs(v);
+        return absoluteV * absoluteV + 2.0 * absoluteU * absoluteV;
+    }
+
+    double ReactionDiffusion::LargestReactionStiffness() const
+    {
         double largest = 0.0;
         for (size_t index = 0; index < m_U.size(); ++index)
         {
-            const double u = std::fabs(m_U[index]);
-            const double v = std::fabs(m_V[index]);
-            largest = std::max(largest, v * v + 2.0 * u * v);
+            largest = std::max(largest, ReactionStiffness(m_U[index], m_V[index]));
         }
-        stiffness += largest;
-        return stiffness > 0.0 ? 1.0 / stiffness : std::numeric_limits<double>::infinity();
+        return largest;
     }
 
-    void ReactionDiffusion::Step(double timeStep, const GrayScottParameters& p)
+    double ReactionDiffusion::ReactionTimeLimit(const GrayScottParameters& parameters, double largestStiffness)
     {
+        // 反応項の大きさに F + k を足した値の逆数。
+        // F + k が小さく v が大きくなる条件では、拡散の安定条件より厳しくなる。
+        const double stiffness = parameters.Feed + parameters.Kill + largestStiffness;
+        if (stiffness > 0.0)
+        {
+            return 1.0 / stiffness;
+        }
+        return std::numeric_limits<double>::infinity();
+    }
+
+    double ReactionDiffusion::Step(double timeStep, const GrayScottParameters& p)
+    {
+        // 次の刻みの安定条件に使う反応項の最大値を、更新と同じ走査で求める（格子をもう一度読まずに済む）。
+        double largestStiffness = 0.0;
+        const int lastX = m_Width - 1;
         for (int y = 0; y < m_Height; ++y)
         {
-            const int up = Wrap(y - 1, m_Height);
-            const int down = Wrap(y + 1, m_Height);
-            for (int x = 0; x < m_Width; ++x)
+            int up = y - 1;
+            if (y == 0)
             {
-                const int left = Wrap(x - 1, m_Width);
-                const int right = Wrap(x + 1, m_Width);
-                const size_t center = Index(x, y);
-                const double u = m_U[center];
-                const double v = m_V[center];
-                const double laplacianU =
-                    m_U[Index(left, y)] + m_U[Index(right, y)] + m_U[Index(x, up)] + m_U[Index(x, down)] - 4.0 * u;
-                const double laplacianV =
-                    m_V[Index(left, y)] + m_V[Index(right, y)] + m_V[Index(x, up)] + m_V[Index(x, down)] - 4.0 * v;
-                const double reaction = u * v * v;
-                m_NextU[center] = u + timeStep * (p.DiffusionU * laplacianU - reaction + p.Feed * (1.0 - u));
-                m_NextV[center] = v + timeStep * (p.DiffusionV * laplacianV + reaction - (p.Feed + p.Kill) * v);
+                up = m_Height - 1;
             }
+            int down = y + 1;
+            if (down == m_Height)
+            {
+                down = 0;
+            }
+            // 行の先頭を指すポインターで読む。周期境界の折り返しは左右の端の 2 列だけで起きる。
+            const double* rowU = &m_U[Index(0, y)];
+            const double* rowV = &m_V[Index(0, y)];
+            const double* upU = &m_U[Index(0, up)];
+            const double* upV = &m_V[Index(0, up)];
+            const double* downU = &m_U[Index(0, down)];
+            const double* downV = &m_V[Index(0, down)];
+            double* nextU = &m_NextU[Index(0, y)];
+            double* nextV = &m_NextV[Index(0, y)];
+            const auto updateCell = [&](int x, int left, int right) {
+                const double u = rowU[x];
+                const double v = rowV[x];
+                // 足し合わせの順序は変えない（結果をビット単位で同じに保つ）
+                const double laplacianU = rowU[left] + rowU[right] + upU[x] + downU[x] - 4.0 * u;
+                const double laplacianV = rowV[left] + rowV[right] + upV[x] + downV[x] - 4.0 * v;
+                const double reaction = u * v * v;
+                const double newU = u + timeStep * (p.DiffusionU * laplacianU - reaction + p.Feed * (1.0 - u));
+                const double newV = v + timeStep * (p.DiffusionV * laplacianV + reaction - (p.Feed + p.Kill) * v);
+                nextU[x] = newU;
+                nextV[x] = newV;
+                largestStiffness = std::max(largestStiffness, ReactionStiffness(newU, newV));
+            };
+            // 左端・内側・右端に分け、内側のループから折り返しの分岐をなくす
+            updateCell(0, lastX, 1);
+            for (int x = 1; x < lastX; ++x)
+            {
+                updateCell(x, x - 1, x + 1);
+            }
+            updateCell(lastX, lastX - 1, 0);
         }
         m_U.swap(m_NextU);
         m_V.swap(m_NextV);
+        return largestStiffness;
     }
 
     void ReactionDiffusion::Advance(double time, const GrayScottParameters& parameters)
@@ -105,11 +145,13 @@ namespace Science
             return;
         }
         const double diffusionLimit = SafetyFactor * StableTimeStep(parameters);
+        double largestStiffness = LargestReactionStiffness();
         double remaining = time;
         while (remaining > 0.0)
         {
-            const double timeStep = std::min({remaining, diffusionLimit, SafetyFactor * ReactionTimeLimit(parameters)});
-            Step(timeStep, parameters);
+            const double reactionLimit = SafetyFactor * ReactionTimeLimit(parameters, largestStiffness);
+            const double timeStep = std::min({remaining, diffusionLimit, reactionLimit});
+            largestStiffness = Step(timeStep, parameters);
             remaining -= timeStep;
         }
     }

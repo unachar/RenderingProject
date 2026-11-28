@@ -24,7 +24,7 @@ cbuffer CloudParameters : register(b9)
     CloudLayerParameters CloudAdditionalLayers[3];
     float4 CloudOptics;             // Mie 近似の係数：g_HG、g_D、α、w_D（Jendersie & d'Eon 2023）
     float4 CloudSimulation;         // 雲解像モデル：領域原点 X, Z、1 / 領域幅、モード（0 無効、1 敷き詰め、2 単一領域）
-    float4 CloudSimulationVertical; // 領域の下端 Y、1 / 領域の高さ
+    float4 CloudSimulationVertical; // 領域の下端 Y、1 / 領域の高さ、輪郭のぼけ幅、空の光の遮りの強さ
     float4 CloudSimulationSampling; // 敷き詰めのずらし振幅（領域幅比）、1 / ずらし周期（領域幅単位）、補間（0 線形、1 3 次）、輪郭の消散係数
 };
 
@@ -80,6 +80,36 @@ float2 CloudSimulationWarp(float2 horizontal)
     return (noise * 2 - 1) * strength;
 }
 
+// 格子より細かい雲のこぶ（カリフラワー状の盛り上がり）。こぶの中心で 1、こぶの間で 0 に近い。
+// Worley fBm（特徴点までの距離）を反転すると、特徴点の周りが丸く盛り上がった形になる。
+// 大きなこぶの上に小さなこぶが乗るよう、周期をずらした 2 オクターブを重ねる。
+float CloudSimulationBillows(float3 worldPosition, CloudLayerParameters layer)
+{
+    float3 uv = worldPosition * layer.Shape.y;
+    uv.xz -= layer.Wind.zw;
+    float large = CloudDetailNoise.SampleLevel(CloudWrap, uv, 0);
+    float small = CloudDetailNoise.SampleLevel(CloudWrap, uv * 2.83 + float3(0.31, 0.57, 0.13), 0);
+    float distanceToFeature = large * 0.7 + small * 0.3;
+    // 距離の分布は 0.1–0.7 程度に偏るので、0–1 へ広げてこぶの高低差をはっきりさせる。
+    return saturate((0.75 - distanceToFeature) / 0.6);
+}
+
+// 格子より細かい雲の輪郭を作り直す。
+// 実際の積雲の縁は数 m で晴天から雲の内部の濃さへ変わるが、格子（50–200 m）の補間では数百 m にわたる
+// 薄い霞になり、のっぺり見える。そこで σ < σ_edge の範囲を「雲の縁の候補」とし、こぶの間を削って、
+// 残った部分を σ_edge の濃さで埋める。
+//   c = σ / σ_edge（0：晴天、1：格子で解像された雲の内部）
+//   閾値 t = lerp(最小, 1 − ぼけ幅, 浸食 × (1 − こぶ))、 σ' = σ_edge × saturate((c − t) / ぼけ幅)
+// c = 1 で σ' = σ_edge となり、内部の値と連続する。縁の範囲で平均した濃さはおおむね保たれる。
+float CloudSimulationEdge(float extinction, float edgeExtinction, float billow, float erosion)
+{
+    const float minimumCoverage = 0.05; // これより薄い霞（σ < 0.05 σ_edge）は雲の縁とみなさない
+    float softness = clamp(CloudSimulationVertical.z, 0.02, 1);
+    float coverage = extinction / edgeExtinction;
+    float threshold = lerp(minimumCoverage, max(1 - softness, minimumCoverage), erosion * (1 - billow));
+    return edgeExtinction * saturate((coverage - threshold) / softness);
+}
+
 // 雲解像モデルの体積消散係数 σ_ext [1/m]（CloudBaseNoise のスロットに束縛される）。
 // CloudShape.w（m / ワールド単位）を掛けると、ワールド単位あたりの消散係数になる。
 float CloudSimulationExtinction(float3 worldPosition, CloudLayerParameters layer, bool detail)
@@ -101,17 +131,17 @@ float CloudSimulationExtinction(float3 worldPosition, CloudLayerParameters layer
     float sampled = CloudSimulationSampling.z > 0.5 ? CloudSampleTricubic(CloudBaseNoise, uv)
                                                     : CloudBaseNoise.SampleLevel(CloudWrap, uv, 0);
     float extinction = max(sampled, 0);
-    if (!detail || extinction <= 0 || layer.Shape.z <= 0)
+    float erosion = layer.Shape.z;
+    float edgeExtinction = CloudSimulationSampling.w;
+    // 格子で解像された雲の内部（σ ≥ σ_edge）はそのまま。浸食 0 なら従来どおり補間値のまま。
+    if (extinction <= 0 || erosion <= 0 || extinction >= edgeExtinction)
     {
         return extinction;
     }
-    // 格子より細かい乱流の濃淡：平均 0.5 前後の詳細ノイズを 2 倍して掛け、平均の消散係数をおおむね保つ。
-    // 雲の中心は格子で解像されているので、薄い輪郭（σ が小さい所）ほど強く効かせる。
-    float3 detailUv = worldPosition * layer.Shape.y;
-    detailUv.xz -= layer.Wind.zw;
-    float detailNoise = CloudDetailNoise.SampleLevel(CloudWrap, detailUv, 0);
-    float edge = 1 - saturate(extinction / CloudSimulationSampling.w);
-    return extinction * lerp(1, 2 * detailNoise, layer.Shape.z * edge);
+    // detail = false（空白の探索・遠い光のサンプル）は、こぶの中心（最も削らない）として扱う。
+    // こうすると、詳細ありで雲になる場所は必ず詳細なしでも雲になり、空白の読み飛ばしで縁を取りこぼさない。
+    float billow = detail ? CloudSimulationBillows(worldPosition, layer) : 1;
+    return CloudSimulationEdge(extinction, edgeExtinction, billow, erosion);
 }
 
 CloudLayerParameters GetCloudLayer(uint index)
@@ -298,6 +328,17 @@ float CloudDensityLod(float3 worldPosition, bool detail)
         density += CloudLayerDensityLod(worldPosition, GetCloudLayer(index), index, detail);
     }
     return density;
+}
+
+// 空の光（環境光）がどれだけ届くか：真上の 2 点の雲による遮り（雲解像モデル用）。
+// 光は多重散乱で回り込むので、光学的厚さを 1/10 に弱めて使う（濃い雲の内部でも真っ暗にしない）。
+// 雲底や塔の間の谷間が暗く、雲頂が明るくなり、のっぺりした一様な明るさを崩す。
+float CloudSimulationSkyVisibility(float3 position, float distance)
+{
+    const float3 up = float3(0, 1, 0);
+    float opticalDepth = CloudDensityLod(position + up * (distance * 0.08), false) * (distance * 0.16) +
+                         CloudDensityLod(position + up * (distance * 0.30), false) * (distance * 0.28);
+    return exp(-0.1 * CloudSimulationVertical.w * opticalDepth * CloudShape.w);
 }
 
 // 雲の内部の照明用の光マーチ。地表の影用（CloudLightTransmittance）とは別。

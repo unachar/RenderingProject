@@ -135,7 +135,7 @@ struct AssetParallaxResult
     uint MaxSteps;
     float PixelsPerUv;  // UV 1 単位あたりの画素数（セルフシャドウのステップ数を画面上の長さで決める）
     float HeightLod;    // 高さテクスチャのミップ（ParallaxHeightLod。ノイズのときは 0）
-    float TexelsPerUv;  // そのミップでの UV 1 単位あたりのテクセル数（ノイズのときは大きな値）
+    float TexelsPerUv;  // そのミップでの UV 1 単位あたりのテクセル数（ノイズのときは最細オクターブ周波数の 2 倍）
     bool Active;
 };
 
@@ -220,7 +220,14 @@ AssetParallaxResult ApplyAssetParallaxEx(AssetMaterialParameters material, float
     // 高さテクスチャのミップと、そのミップでのテクセル密度（ノイズは解像度を持たないので画素だけで決める）
     float heightLod = 0.0f;
     float texelsPerUv = 1e9f;
-    [branch] if (!heightNoise)
+    [branch] if (heightNoise)
+    {
+        // ノイズは最も細かいオクターブの 1 周期より細かい凹凸を持たないので、1 周期を 2 テクセルとみなす。
+        // これが無いと拡大表示でステップ数が画素数に比例して増え続け（最大 MaxSteps 回のノイズ評価）、
+        // 接近するほど GBuffer が重くなる。
+        texelsPerUv = 2.0f * ProceduralTexture::FinestNoiseFrequency(material.Noise[2]);
+    }
+    else
     {
         float2 texels;
         heightLod = ParallaxHeightLod(LoadMaterialTexture(heightIndex), uvDx, uvDy, texels);
@@ -486,7 +493,8 @@ float AssetParallaxSelfShadow(AssetParallaxResult pom, float3 lightDirection, Sa
                 {
                     return 1.0f;
                 }
-                steps = (uint)clamp(ceil(shiftPixels), 6.0f, maxShadowSteps);
+                float shiftTexels = shadowShiftUv * startDepth * pom.TexelsPerUv;
+                steps = (uint)clamp(min(ceil(shiftPixels), ceil(shiftTexels * 2.0f)), 6.0f, maxShadowSteps);
                 stepRcp = rcp((float)steps);
                 continue;
             }

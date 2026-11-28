@@ -461,6 +461,15 @@ namespace VirtualGeometryDebug
         ImGui::SliderFloat("Target Error Pixels", &native.TargetErrorPixels, 0.1f, 8.0f, "%.2f");
         ImGui::Checkbox("LOD hysteresis", &native.HysteresisEnabled);
         ImGui::SliderFloat("LOD hysteresis width", &native.HysteresisFraction, 0.0f, 0.5f, "%.2f");
+        ImGui::Checkbox("接近時の粗いシェーディング（VRS 2×2）", &native.CoarseShadingWhenMagnified);
+        ImGui::SetItemTooltip("拡大表示された三角形だけを 2×2 画素単位で塗り、近づいても GBuffer の画素負荷が増えないようにします。\n"
+                              "深度と輪郭は等倍のままです。GPU が VRS Tier 2 に対応しているときだけ有効です。");
+        ImGui::BeginDisabled(!native.CoarseShadingWhenMagnified);
+        ImGui::SliderFloat("  粗くする画素の大きさ", &native.CoarseShadingMillimetersPerPixel, 0.1f, 50.0f, "%.1f mm 未満",
+                           ImGuiSliderFlags_AlwaysClamp | ImGuiSliderFlags_Logarithmic);
+        ImGui::SetItemTooltip("1 画素が覆うワールド長がこれより短い三角形を粗くします。大きいほど遠くから粗くなります。");
+        ImGui::EndDisabled();
+        ImGui::TextDisabled("  VRS Tier 2: %s", MeshShaderRenderer::CoarseShadingSupported() ? "対応" : "非対応");
         ImGui::Checkbox("Native two-pass occlusion", &native.TwoPassOcclusion);
         const auto& temporal = VirtualGeometryTraversal::GetTemporalStatistics();
         if (temporal.HasSample)

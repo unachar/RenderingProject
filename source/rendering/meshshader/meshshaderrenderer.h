@@ -21,6 +21,8 @@ namespace MeshShaderRenderer
     bool PreparePipelines();
     bool Supported();
     bool IsActive();
+    // VRS Tier 2（メッシュシェーダーが三角形ごとに画素レートを出せる）に対応しているか
+    bool CoarseShadingSupported();
     bool NativeReady();
     // ディスプレイスメント付きプリミティブの有無を見ない判定（Nanite で描けるかの事前判定に使う）
     bool NativePipelineReady();

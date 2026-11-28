@@ -103,6 +103,7 @@ namespace Science
     //  ・熱力学：温位と比湿を移流し、飽和調節で凝結・蒸発させ潜熱を戻す
     //  ・微物理：自動変換・併合・雨の蒸発・落下（Kessler 1969, Klemp & Wilhelmson 1978）
     //  ・境界：水平は周期境界、上下面は滑り壁、上部 25 % に波を吸収するスポンジ層
+    //  ・一般風の鉛直シア：水平平均の風を基本場の風へ緩和する（大規模場による強制）
     // 計算は別スレッドで行い、描画スレッドは CloudFieldSnapshot だけを読む。
     class CloudSimulation : public SimulationSystem
     {
@@ -136,6 +137,9 @@ namespace Science
             double PotentialTemperature;
             double Exner;
             double SpecificHumidity;
+            // 一般風（地表の風）と一緒に動く座標系から見た、この高さの水平風 [m/s]（風の鉛直シア）。
+            double WindX;
+            double WindZ;
         };
 
         struct JobInput
@@ -149,7 +153,7 @@ namespace Science
         void RunJob(JobInput input);
         void Initialize(const JobInput& input);
         void Step(double timeStep, const AtmosphereSettings& atmosphere);
-        double StableTimeStep() const;
+        double StableTimeStep(double maxTimeStep) const;
 
         void Advect(double timeStep);
         void ApplyTurbulentMixing(double timeStep);
@@ -157,6 +161,8 @@ namespace Science
         void ApplyMicrophysics(double timeStep);
         void SedimentPrecipitation(double timeStep);
         void ApplyBuoyancy(double timeStep);
+        void SetBaseWind(const AtmosphereSettings& atmosphere);
+        void ApplyLargeScaleWind(double timeStep);
         void ApplySponge(double timeStep);
         void Project();
 

@@ -576,7 +576,8 @@ class AdvancedEffects final
     // --- デュアルフィルターのブルーム / レンズフレア / 天候の重ね合わせ ---
     static constexpr UINT kMaxBloomLevels = 8;
     static constexpr UINT kBloomTablesPerFrame = kMaxBloomLevels * 2 + 1;
-    static constexpr UINT kBloomTableSize = 5; // 読み取り元レジスター：t0～t3、書き込み先レジスター：u0
+    static constexpr UINT kBloomSrvCount = 5;                  // 読み取り元レジスター：t0～t4（t4 = 雲の透過率）
+    static constexpr UINT kBloomTableSize = kBloomSrvCount + 1; // 書き込み先レジスター：u0
     static inline bool s_BloomAvailable = false;
     static inline bool s_BloomRequested = false;
     static inline ComPtr<ID3D12RootSignature> s_BloomRoot;
@@ -597,46 +598,76 @@ class AdvancedEffects final
 
     static_assert(sizeof(BloomConstants) == 80);
 
-    // 太陽のレンズフレア（b1）。太陽の画面位置・色は CPU で求め、遮蔽は GPU で深度から判定する
-    struct SunFlareConstants
+    // 太陽・月のレンズフレア（b1 = 太陽、b2 = 月。BloomCS.hlsl の FlareSource と同じ並び）。
+    // 画面位置・色・円盤の大きさは CPU で求め、遮蔽（深度 + 雲の透過率）は GPU が円盤上の 64 点で判定する
+    struct FlareSourceConstants
     {
-        float SunU, SunV, Visible, Aspect;          // 画面 UV、画面内フェード、幅 / 高さ
-        float ColorR, ColorG, ColorB, Intensity;    // 太陽光の色 × 強度
-        float Glare, Starburst, Ghosts, Halo;       // 各成分の強さ
-        float Anamorphic, Blades, Rotation, Unused; // ストリーク、絞り羽根の枚数、光芒の回転
+        float U, V, Visible, Aspect;                    // 画面 UV、画面内 / 高度によるフェード、幅 / 高さ
+        float ColorR, ColorG, ColorB, Intensity;        // 光源の色 × 強度（線形 HDR、露出前のシーンと同じ単位）
+        float Glare, Starburst, Ghosts, Halo;           // 各成分の強さ
+        float Anamorphic, Blades, Rotation, DiscRadius; // ストリーク、絞り羽根の枚数と向き、円盤の半径（画面の高さ基準の UV）
     };
 
-    static_assert(sizeof(SunFlareConstants) == 64);
+    static_assert(sizeof(FlareSourceConstants) == 64);
 
-    // 大気シミュレーションの太陽（最初の Sun の物理平行光）を画面へ投影する
-    static SunFlareConstants ComputeSunFlare(const RenderQuality::Settings& quality)
+    static constexpr float kSunAngularRadius = 0.00465f;  // 太陽の視半径（約 0.27 度）
+    static constexpr float kMoonAngularRadius = 0.00465f; // SkyAtmosphere.hlsli の月の円盤と同じ
+    // CelestialLighting.hlsli の VirtualMoonDirection と同じ（ワールド +Z、仰角 35 度）
+    static constexpr XMFLOAT3 kMoonDirection = {0.0f, 0.5735764f, 0.8191520f};
+
+    static float SmoothStep(float edge0, float edge1, float x)
     {
-        SunFlareConstants flare{};
+        const float t = std::clamp((x - edge0) / (edge1 - edge0), 0.0f, 1.0f);
+        return t * t * (3.0f - 2.0f * t);
+    }
+
+    // CelestialLighting.hlsli の CelestialAtmosphereTransmission と同じ計算（球状の大気、8 区間）
+    static XMFLOAT3 CelestialAtmosphereTransmission(float altitude, const XMFLOAT3& direction)
+    {
+        const AtmosphereParameters& atmosphere = Atmosphere::GetParameters();
+        constexpr double kGround = 6360000.0, kTop = 6460000.0;
+        const double originY = kGround + (std::max)(static_cast<double>(altitude), 2.0);
+        const double projection = originY * direction.y;
+        const double originSq = originY * originY;
+        const double groundDiscriminant = projection * projection - originSq + kGround * kGround;
+        if (groundDiscriminant >= 0.0 && -projection - sqrt(groundDiscriminant) > 0.0)
+        {
+            return {0.0f, 0.0f, 0.0f};
+        }
+        const double distance = -projection + sqrt((std::max)(projection * projection - originSq + kTop * kTop, 0.0));
+        double rayleighDepth = 0.0, mieDepth = 0.0;
+        for (int i = 0; i < 8; ++i)
+        {
+            const double a = i / 8.0, b = (i + 1) / 8.0;
+            const double t = 0.5 * (a * a + b * b) * distance;
+            const double x = direction.x * t, y = originY + direction.y * t, z = direction.z * t;
+            const double height = (std::max)(sqrt(x * x + y * y + z * z) - kGround, 0.0);
+            const double segment = (b * b - a * a) * distance;
+            rayleighDepth += exp(-height / 8000.0) * segment;
+            mieDepth += exp(-height / 1200.0) * segment;
+        }
+        const double scale = (std::max)(atmosphere.Density, 0.0f) / 0.36;
+        const double rayleigh = (std::max)(atmosphere.RayleighStrength, 0.0f) / 0.42 * scale;
+        const double mie = 21e-6 * (std::max)(atmosphere.MieStrength, 0.0f) / 0.075 * scale * mieDepth;
+        return {static_cast<float>(exp(-5.8e-6 * rayleigh * rayleighDepth - mie)),
+                static_cast<float>(exp(-13.5e-6 * rayleigh * rayleighDepth - mie)),
+                static_cast<float>(exp(-33.1e-6 * rayleigh * rayleighDepth - mie))};
+    }
+
+    static FlareSourceConstants EmptyFlareSource()
+    {
+        FlareSourceConstants flare{};
         flare.Aspect = static_cast<float>(s_Width) / static_cast<float>((std::max)(s_Height, 1u));
-        if (!quality.SunFlare || quality.SunFlareIntensity <= 0.0f)
-        {
-            return flare;
-        }
-        const auto suns = World::GetView<SunComponent, LightComponent>();
-        if (suns.empty())
-        {
-            return flare;
-        }
-        const auto& light = ComponentManager::GetComponentUnchecked<LightComponent>(*suns.begin());
-        if (!light.IsActive || light.Type != LightType::Directional || light.Intensity <= 0.0f)
-        {
-            return flare;
-        }
-        XMVECTOR towardSun = XMLoadFloat3(&light.Direction);
-        if (XMVectorGetX(XMVector3LengthSq(towardSun)) < 1e-8f)
-        {
-            return flare;
-        }
-        towardSun = XMVector3Normalize(towardSun);
-        const float elevation = XMVectorGetY(towardSun);
-        // 地平線の下では出さない。地平線付近は大気の消散で弱く、色は太陽光の色（夕日は赤）に従う
-        const float elevationFade = std::clamp((elevation + 0.02f) / 0.08f, 0.0f, 1.0f);
-        if (elevationFade <= 0.0f)
+        return flare;
+    }
+
+    // 無限遠の光源（towardSource は正規化済み）を画面へ投影し、フレアの定数を作る。
+    // 画面から大きく外れる、カメラの後ろ、などで出さないときは Visible = 0 を返す
+    static FlareSourceConstants ProjectFlareSource(const RenderQuality::Settings& quality, FXMVECTOR towardSource,
+                                                   float angularRadius, const XMFLOAT3& color, float fade)
+    {
+        FlareSourceConstants flare = EmptyFlareSource();
+        if (fade <= 0.0f || (color.x <= 0.0f && color.y <= 0.0f && color.z <= 0.0f))
         {
             return flare;
         }
@@ -648,7 +679,7 @@ class AdvancedEffects final
         XMMATRIX view, projection;
         Camera::GetCameraMatrices(camera, view, projection);
         // 方向ベクトルとして投影（w = 0）：カメラ位置に依存しない無限遠の点
-        const XMVECTOR clip = XMVector4Transform(XMVectorSetW(towardSun, 0.0f), view * projection);
+        const XMVECTOR clip = XMVector4Transform(XMVectorSetW(towardSource, 0.0f), view * projection);
         const float w = XMVectorGetW(clip);
         if (w <= 1e-5f)
         {
@@ -663,12 +694,12 @@ class AdvancedEffects final
         {
             return flare;
         }
-        flare.SunU = ndcX * 0.5f + 0.5f;
-        flare.SunV = -ndcY * 0.5f + 0.5f;
-        flare.Visible = screenFade * elevationFade;
-        flare.ColorR = (std::max)(light.Color.x, 0.0f) * light.Intensity;
-        flare.ColorG = (std::max)(light.Color.y, 0.0f) * light.Intensity;
-        flare.ColorB = (std::max)(light.Color.z, 0.0f) * light.Intensity;
+        flare.U = ndcX * 0.5f + 0.5f;
+        flare.V = -ndcY * 0.5f + 0.5f;
+        flare.Visible = screenFade * fade;
+        flare.ColorR = (std::max)(color.x, 0.0f);
+        flare.ColorG = (std::max)(color.y, 0.0f);
+        flare.ColorB = (std::max)(color.z, 0.0f);
         flare.Intensity = quality.SunFlareIntensity;
         flare.Glare = (std::max)(0.0f, quality.SunFlareGlare);
         flare.Starburst = (std::max)(0.0f, quality.SunFlareStarburst);
@@ -676,25 +707,105 @@ class AdvancedEffects final
         flare.Halo = (std::max)(0.0f, quality.SunFlareHalo);
         flare.Anamorphic = (std::max)(0.0f, quality.SunFlareAnamorphic);
         flare.Blades = static_cast<float>(std::clamp(quality.SunFlareBlades, 4, 12));
-        // 光芒はカメラの向きに合わせてわずかに回転する（静止時は固定）
-        XMFLOAT4X4 viewMatrix;
-        XMStoreFloat4x4(&viewMatrix, view);
-        flare.Rotation = atan2f(viewMatrix._21, viewMatrix._11) * 0.5f;
+        // 絞りはセンサーに固定されているので、光芒とゴーストの向きはカメラを回しても画面上で変わらない
+        // （羽根の頂点の 1 つを真上に置く）
+        flare.Rotation = XM_PIDIV2;
+        // 円盤の半径：視半径を投影の縦の拡大率で UV（画面の高さ基準）へ。遮蔽のサンプルが 1 ピクセルに
+        // 集まらないよう、最低 1.5 ピクセルは取る
+        XMFLOAT4X4 projectionMatrix;
+        XMStoreFloat4x4(&projectionMatrix, projection);
+        const float discRadius = tanf(angularRadius) * fabsf(projectionMatrix._22) * 0.5f;
+        flare.DiscRadius = (std::max)(discRadius, 1.5f / static_cast<float>((std::max)(s_Height, 1u)));
         return flare;
+    }
+
+    // 大気シミュレーションの太陽（最初の Sun の平行光）
+    static FlareSourceConstants ComputeSunFlare(const RenderQuality::Settings& quality)
+    {
+        if (!quality.SunFlare || quality.SunFlareIntensity <= 0.0f)
+        {
+            return EmptyFlareSource();
+        }
+        const auto suns = World::GetView<SunComponent, LightComponent>();
+        if (suns.empty())
+        {
+            return EmptyFlareSource();
+        }
+        const auto& light = ComponentManager::GetComponentUnchecked<LightComponent>(*suns.begin());
+        if (!light.IsActive || light.Type != LightType::Directional || light.Intensity <= 0.0f)
+        {
+            return EmptyFlareSource();
+        }
+        XMVECTOR towardSun = XMLoadFloat3(&light.Direction);
+        if (XMVectorGetX(XMVector3LengthSq(towardSun)) < 1e-8f)
+        {
+            return EmptyFlareSource();
+        }
+        towardSun = XMVector3Normalize(towardSun);
+        // 地平線の下では出さない。地平線付近は大気の消散で弱く、色は太陽光の色（夕日は赤）に従う
+        const float elevationFade = std::clamp((XMVectorGetY(towardSun) + 0.02f) / 0.08f, 0.0f, 1.0f);
+        const XMFLOAT3 color = {light.Color.x * light.Intensity, light.Color.y * light.Intensity,
+                                light.Color.z * light.Intensity};
+        return ProjectFlareSource(quality, towardSun, kSunAngularRadius, color, elevationFade);
+    }
+
+    // 空の月（CelestialLighting.hlsli の VirtualMoonIrradiance と同じ明るさ × 大気の透過率）
+    static FlareSourceConstants ComputeMoonFlare(const RenderQuality::Settings& quality)
+    {
+        const AtmosphereParameters& atmosphere = Atmosphere::GetParameters();
+        if (!quality.SunFlare || quality.SunFlareIntensity <= 0.0f || !atmosphere.Enabled || !atmosphere.PhysicalSky)
+        {
+            return EmptyFlareSource();
+        }
+        // 月の明るさは太陽の高度で決まる（LightingResources の SkySunDirection と同じ選択規則）
+        const XMFLOAT4 cycle = DayNightCycle::GetSunDirection();
+        XMFLOAT3 sunDirection = {cycle.x, cycle.y, cycle.z};
+        const auto suns = World::GetView<SunComponent, LightComponent>();
+        if (!suns.empty())
+        {
+            const auto& light = ComponentManager::GetComponentUnchecked<LightComponent>(*suns.begin());
+            if (light.IsActive && light.Type == LightType::Directional && light.RenderMode == LightRenderMode::Physical)
+            {
+                sunDirection = light.Direction;
+            }
+        }
+        const float sunLengthSq = XMVectorGetX(XMVector3LengthSq(XMLoadFloat3(&sunDirection)));
+        if (sunLengthSq < 1e-8f)
+        {
+            return EmptyFlareSource();
+        }
+        const float sunElevationSine = sunDirection.y / sqrtf(sunLengthSq);
+        // 薄明で徐々に見え始め、太陽高度が -12 度で夜の明るさに達する
+        const float nightVisibility = 1.0f - SmoothStep(-0.2079117f, -0.0174524f, sunElevationSine);
+        if (nightVisibility <= 0.0f)
+        {
+            return EmptyFlareSource();
+        }
+        float altitude = 2.0f;
+        const EntityID camera = Camera::GetCameraEntity();
+        if (camera != g_kINVALID_ENTITY && ComponentManager::HasComponent<TransformComponent>(camera))
+        {
+            altitude = ComponentManager::GetComponentUnchecked<TransformComponent>(camera).Position.y;
+        }
+        const XMFLOAT3 transmission = CelestialAtmosphereTransmission(altitude, kMoonDirection);
+        const XMFLOAT3 color = {0.55f * nightVisibility * transmission.x, 0.65f * nightVisibility * transmission.y,
+                                0.80f * nightVisibility * transmission.z};
+        return ProjectFlareSource(quality, XMLoadFloat3(&kMoonDirection), kMoonAngularRadius, color, 1.0f);
     }
 
     static bool InitializeBloom(ID3D12Device* device)
     {
         CD3DX12_DESCRIPTOR_RANGE ranges[2];
-        ranges[0].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 4, 0, 0, 0);
-        ranges[1].Init(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 0, 4);
-        CD3DX12_ROOT_PARAMETER parameters[3];
+        ranges[0].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, kBloomSrvCount, 0, 0, 0);
+        ranges[1].Init(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 0, kBloomSrvCount);
+        CD3DX12_ROOT_PARAMETER parameters[4];
         parameters[0].InitAsConstants(sizeof(BloomConstants) / 4, 0);
         parameters[1].InitAsDescriptorTable(2, ranges);
-        parameters[2].InitAsConstants(sizeof(SunFlareConstants) / 4, 1); // 太陽のレンズフレア（b1）
+        parameters[2].InitAsConstants(sizeof(FlareSourceConstants) / 4, 1); // 太陽のレンズフレア（b1）
+        parameters[3].InitAsConstants(sizeof(FlareSourceConstants) / 4, 2); // 月のレンズフレア（b2）
         const CD3DX12_STATIC_SAMPLER_DESC sampler(0, D3D12_FILTER_MIN_MAG_MIP_LINEAR, D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
                                                   D3D12_TEXTURE_ADDRESS_MODE_CLAMP, D3D12_TEXTURE_ADDRESS_MODE_CLAMP);
-        const CD3DX12_ROOT_SIGNATURE_DESC root(3, parameters, 1, &sampler);
+        const CD3DX12_ROOT_SIGNATURE_DESC root(_countof(parameters), parameters, 1, &sampler);
         ComPtr<ID3DBlob> blob, errors;
         if (FAILED(D3D12SerializeRootSignature(&root, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &errors)) ||
             FAILED(device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(),
@@ -783,7 +894,7 @@ class AdvancedEffects final
         return CD3DX12_GPU_DESCRIPTOR_HANDLE(s_BloomHeap->GetGPUDescriptorHandleForHeapStart(), index, s_Increment);
     }
 
-    // srvs は最大4個（リソース、ミップ。nullptr は null 記述子）。GPU テーブルのハンドルを返す。
+    // srvs は最大 kBloomSrvCount 個（リソース、ミップ。nullptr は null 記述子）。GPU テーブルのハンドルを返す。
     static D3D12_GPU_DESCRIPTOR_HANDLE WriteBloomTable(UINT table,
                                                        std::initializer_list<std::pair<ID3D12Resource*, UINT>> srvs,
                                                        ID3D12Resource* uav, UINT uavMip)
@@ -805,7 +916,7 @@ class AdvancedEffects final
             s_Device->CreateShaderResourceView(srv.first, &desc, BloomCpu(base + index));
             ++index;
         }
-        for (; index < 4; ++index)
+        for (; index < kBloomSrvCount; ++index)
         {
             D3D12_SHADER_RESOURCE_VIEW_DESC desc{};
             desc.Format = index == 3 ? DXGI_FORMAT_R32_FLOAT : DXGI_FORMAT_R16G16B16A16_FLOAT;
@@ -818,7 +929,7 @@ class AdvancedEffects final
         desc.Format = uav->GetDesc().Format;
         desc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
         desc.Texture2D.MipSlice = uavMip;
-        s_Device->CreateUnorderedAccessView(uav, nullptr, &desc, BloomCpu(base + 4));
+        s_Device->CreateUnorderedAccessView(uav, nullptr, &desc, BloomCpu(base + kBloomSrvCount));
         return BloomGpu(base);
     }
 
@@ -837,9 +948,10 @@ class AdvancedEffects final
         commands->SetComputeRootSignature(s_BloomRoot.Get());
         BloomConstants constants{};
         {
-            // b1 は合成パスだけが使うが、ルート引数は全ディスパッチで初期化しておく（デバッグレイヤー対策）
-            const SunFlareConstants noFlare{};
+            // b1 / b2 は合成パスだけが使うが、ルート引数は全ディスパッチで初期化しておく（デバッグレイヤー対策）
+            const FlareSourceConstants noFlare{};
             commands->SetComputeRoot32BitConstants(2, sizeof(noFlare) / 4, &noFlare, 0);
+            commands->SetComputeRoot32BitConstants(3, sizeof(noFlare) / 4, &noFlare, 0);
         }
         constants.Threshold = (std::max)(0.0f, quality.BloomThreshold);
         constants.Radius = std::clamp(quality.BloomRadius, 0.0f, 1.0f);
@@ -929,25 +1041,41 @@ class AdvancedEffects final
         constants.Time = s_Time;
         constants.WindX = quality.WindX;
         constants.FirstLevel = 0;
-        const SunFlareConstants sunFlare = ComputeSunFlare(quality);
+        const FlareSourceConstants sunFlare = ComputeSunFlare(quality);
+        const FlareSourceConstants moonFlare = ComputeMoonFlare(quality);
+        // 雲の遮蔽：このフレームに描いた雲の透過率（A）を、太陽・月の円盤上でサンプリングする
+        ID3D12Resource* cloud = (sunFlare.Visible > 0.0f || moonFlare.Visible > 0.0f)
+                                    ? CloudRenderer::GetRenderedCloudResource(slot)
+                                    : nullptr;
         const bool diffusion = quality.Diffusion && quality.DiffusionAmount > 0.001f;
         constants.DiffusionAmount = diffusion ? std::clamp(quality.DiffusionAmount, 0.0f, 1.0f) : 0.0f;
         // 1080p 換算の半径を出力解像度に合わせる（解像度が変わってもにじみの見た目が同じ）
         constants.DiffusionRadius = std::clamp(quality.DiffusionRadius, 1.0f, 24.0f) * static_cast<float>(s_Height) / 1080.0f;
         constants.Flags = (dualBloom ? 1u : 0u) | (quality.LensFlare ? 2u : 0u) |
                           (constants.RainIntensity > 0.001f ? 4u : 0u) | (constants.SnowIntensity > 0.001f ? 8u : 0u) |
-                          (sunFlare.Visible > 0.0f ? 16u : 0u) | (diffusion ? 32u : 0u);
+                          (sunFlare.Visible > 0.0f ? 16u : 0u) | (diffusion ? 32u : 0u) |
+                          (moonFlare.Visible > 0.0f ? 64u : 0u) | (cloud ? 128u : 0u);
         commands->SetPipelineState(s_BloomCombinePso.Get());
         commands->SetComputeRoot32BitConstants(0, sizeof(constants) / 4, &constants, 0);
         commands->SetComputeRoot32BitConstants(2, sizeof(sunFlare) / 4, &sunFlare, 0);
+        commands->SetComputeRoot32BitConstants(3, sizeof(moonFlare) / 4, &moonFlare, 0);
         const UINT flareMip = (std::min)(2u, s_BloomLevels - 1);
         commands->SetComputeRootDescriptorTable(
             1, WriteBloomTable(tableBase + 2 * kMaxBloomLevels,
-                               {{input, 0u}, {s_BloomUp.Get(), 0u}, {s_BloomDown.Get(), flareMip}, {depth, 0u}}, output,
-                               0));
+                               {{input, 0u}, {s_BloomUp.Get(), 0u}, {s_BloomDown.Get(), flareMip}, {depth, 0u}, {cloud, 0u}},
+                               output, 0));
+        if (cloud)
+        {
+            // 雲のテクスチャはピクセルシェーダー用の状態にある。コンピュートで読む間だけ広げる
+            Barrier(commands, cloud, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, kRead);
+        }
         Barrier(commands, output, kRead, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         commands->Dispatch((s_Width + 7) / 8, (s_Height + 7) / 8, 1);
         Barrier(commands, output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kRead);
+        if (cloud)
+        {
+            Barrier(commands, cloud, kRead, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        }
         return output;
     }
 

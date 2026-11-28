@@ -145,6 +145,12 @@ class TemporalUpscaler final
             detail.Reset();
         }
         s_Heap.Reset();
+        s_HistoryViewsReady = {};
+        if (s_MappedConstants)
+        {
+            s_Constants->Unmap(0, nullptr);
+            s_MappedConstants = nullptr;
+        }
         s_Constants.Reset();
         s_Root.Reset();
         s_Pso.Reset();
@@ -172,13 +178,17 @@ class TemporalUpscaler final
         }
         RenderProfiler::ScopedEvent profile("Custom TSR", list);
         slot %= RendererState::g_kFRAME_COUNT;
-        const UINT write = s_Write, history = write ^ 1u, base = slot * (kSrvCount + kUavCount),
-                   inc = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        const UINT write = s_Write;
+        const UINT history = write ^ 1u;
+        const UINT base = (slot * 2 + write) * (kSrvCount + kUavCount);
+        const UINT increment = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        const auto cpuStart = s_Heap->GetCPUDescriptorHandleForHeapStart();
+        const auto gpuStart = s_Heap->GetGPUDescriptorHandleForHeapStart();
         auto cpu = [&](UINT i) {
-            return CD3DX12_CPU_DESCRIPTOR_HANDLE(s_Heap->GetCPUDescriptorHandleForHeapStart(), base + i, inc);
+            return CD3DX12_CPU_DESCRIPTOR_HANDLE(cpuStart, base + i, increment);
         };
         auto gpu = [&](UINT i) {
-            return CD3DX12_GPU_DESCRIPTOR_HANDLE(s_Heap->GetGPUDescriptorHandleForHeapStart(), base + i, inc);
+            return CD3DX12_GPU_DESCRIPTOR_HANDLE(gpuStart, base + i, increment);
         };
         auto srv = [&](UINT i, ID3D12Resource* resource, DXGI_FORMAT format) {
             D3D12_SHADER_RESOURCE_VIEW_DESC d{};
@@ -191,19 +201,24 @@ class TemporalUpscaler final
         srv(0, color, in.Format);
         srv(1, depth, DXGI_FORMAT_R32_FLOAT);
         srv(2, velocity, velocity->GetDesc().Format);
-        srv(3, s_Color[history].Get(), out.Format);
-        srv(4, s_Depth[history].Get(), DXGI_FORMAT_R32_FLOAT);
         srv(5, reveal, reveal ? reveal->GetDesc().Format : DXGI_FORMAT_R16_FLOAT);
-        srv(6, s_Detail[history].Get(), DXGI_FORMAT_R16G16_FLOAT);
         const auto uav = [&](UINT i, ID3D12Resource* resource, DXGI_FORMAT format) {
             D3D12_UNORDERED_ACCESS_VIEW_DESC d{};
             d.Format = format;
             d.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
             device->CreateUnorderedAccessView(resource, nullptr, &d, cpu(kSrvCount + i));
         };
-        uav(0, s_Color[write].Get(), out.Format);
-        uav(1, s_Depth[write].Get(), DXGI_FORMAT_R32_FLOAT);
-        uav(2, s_Detail[write].Get(), DXGI_FORMAT_R16G16_FLOAT);
+        // Each back-buffer slot has both ping-pong layouts. History views only change when targets are recreated.
+        if (!s_HistoryViewsReady[slot][write])
+        {
+            srv(3, s_Color[history].Get(), out.Format);
+            srv(4, s_Depth[history].Get(), DXGI_FORMAT_R32_FLOAT);
+            srv(6, s_Detail[history].Get(), DXGI_FORMAT_R16G16_FLOAT);
+            uav(0, s_Color[write].Get(), out.Format);
+            uav(1, s_Depth[write].Get(), DXGI_FORMAT_R32_FLOAT);
+            uav(2, s_Detail[write].Get(), DXGI_FORMAT_R16G16_FLOAT);
+            s_HistoryViewsReady[slot][write] = true;
+        }
         uav(3, output, out.Format);
 
         struct alignas(16) Constants
@@ -253,15 +268,7 @@ class TemporalUpscaler final
         }
         XMStoreFloat4x4(&constants.InvCurrent, XMMatrixTranspose(XMMatrixInverse(nullptr, view * projection)));
         XMStoreFloat4x4(&constants.Previous, XMMatrixTranspose(XMLoadFloat4x4(&previousView) * previousProjection));
-        void* mapped = nullptr;
-        const D3D12_RANGE noRead{0, 0};
-        if (FAILED(s_Constants->Map(0, &noRead, &mapped)))
-        {
-            Invalidate();
-            return false;
-        }
-        memcpy(static_cast<BYTE*>(mapped) + slot * 256, &constants, sizeof(constants));
-        s_Constants->Unmap(0, nullptr);
+        memcpy(s_MappedConstants + slot * 256, &constants, sizeof(constants));
         constexpr auto read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
         constexpr auto pixelRead = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
         constexpr auto writeUav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
@@ -330,7 +337,7 @@ class TemporalUpscaler final
 
     static bool Initialize(ID3D12Device* device)
     {
-        if (s_Pso && s_Heap && s_Constants)
+        if (s_Pso && s_Heap && s_MappedConstants)
         {
             return true;
         }
@@ -358,14 +365,26 @@ class TemporalUpscaler final
         CreatePipeline(device, true, s_StaticDepthPso);
         D3D12_DESCRIPTOR_HEAP_DESC heap{};
         heap.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-        heap.NumDescriptors = (kSrvCount + kUavCount) * RendererState::g_kFRAME_COUNT;
+        heap.NumDescriptors = (kSrvCount + kUavCount) * 2 * RendererState::g_kFRAME_COUNT;
         heap.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
-        const auto upload = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_UPLOAD), unused = upload;
+        const auto upload = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_UPLOAD);
         const auto buffer = CD3DX12_RESOURCE_DESC::Buffer(256 * RendererState::g_kFRAME_COUNT);
-        return SUCCEEDED(device->CreateDescriptorHeap(&heap, IID_PPV_ARGS(&s_Heap))) &&
-               SUCCEEDED(device->CreateCommittedResource(&upload, D3D12_HEAP_FLAG_NONE, &buffer,
-                                                         D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
-                                                         IID_PPV_ARGS(&s_Constants)));
+        if (FAILED(device->CreateDescriptorHeap(&heap, IID_PPV_ARGS(&s_Heap))) ||
+            FAILED(device->CreateCommittedResource(&upload, D3D12_HEAP_FLAG_NONE, &buffer,
+                                                   D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                                   IID_PPV_ARGS(&s_Constants))))
+        {
+            return false;
+        }
+        const D3D12_RANGE noRead{0, 0};
+        void* mapped = nullptr;
+        if (FAILED(s_Constants->Map(0, &noRead, &mapped)))
+        {
+            s_Constants.Reset();
+            return false;
+        }
+        s_MappedConstants = static_cast<BYTE*>(mapped);
+        return true;
     }
 
     static bool EnsureTargets(ID3D12Device* device, UINT width, UINT height, DXGI_FORMAT format)
@@ -400,6 +419,7 @@ class TemporalUpscaler final
         s_Color = colors;
         s_Depth = depths;
         s_Detail = details;
+        s_HistoryViewsReady = {};
         s_Width = width;
         s_Height = height;
         s_Format = format;
@@ -413,6 +433,8 @@ class TemporalUpscaler final
     static inline ComPtr<ID3D12PipelineState> s_StaticDepthPso;
     static inline ComPtr<ID3D12DescriptorHeap> s_Heap;
     static inline ComPtr<ID3D12Resource> s_Constants;
+    static inline BYTE* s_MappedConstants = nullptr;
+    static inline std::array<std::array<bool, 2>, RendererState::g_kFRAME_COUNT> s_HistoryViewsReady{};
     static inline std::array<ComPtr<ID3D12Resource>, 2> s_Color, s_Depth, s_Detail;
     static inline UINT s_Width = 0, s_Height = 0, s_Write = 0;
     static inline DXGI_FORMAT s_Format = DXGI_FORMAT_UNKNOWN;

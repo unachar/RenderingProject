@@ -1,6 +1,7 @@
 #include "laboratory.h"
 
 #include "science/core/unitsystem.h"
+#include "science/gpu/computesolver.h"
 
 #include <algorithm>
 #include <cmath>
@@ -11,7 +12,7 @@ namespace Science
     {
         constexpr double Day = 86400.0;
         constexpr double FieldCellMeters = 1.0e-3;
-        constexpr int FieldCells = 160;
+        constexpr int FieldCells = ComputeSolver::ElectricGridSide;
         constexpr int MaxFieldStepsPerUpdate = 200;
         constexpr int MaxErosionStepsPerUpdate = 20;
         constexpr double PlasmaTimeStep = 0.05;
@@ -56,11 +57,39 @@ namespace Science
     {
         if (!m_Settings.ErosionEnabled)
         {
+            m_QueuedSeconds = 0.0;
             return;
         }
-        if (m_ResetRequested || m_Terrain.Width() != m_Settings.ErosionCells)
+        m_QueuedSeconds += wallSeconds;
+        if (m_Job.Pending())
         {
-            const int size = m_Settings.ErosionCells;
+            return;
+        }
+        const LaboratorySettings settings = m_Settings;
+        const double seconds = m_QueuedSeconds;
+        const bool reset = m_ResetRequested;
+        m_Job.Start([this, settings, seconds, reset] {
+            return Solve(settings, seconds, reset);
+        });
+        m_QueuedSeconds = 0.0;
+        m_ResetRequested = false;
+    }
+
+    void ErosionSimulation::PublishCompleted()
+    {
+        m_Job.Publish(m_Latest);
+    }
+
+    void ErosionSimulation::WaitForIdle()
+    {
+        m_Job.WaitForIdle();
+    }
+
+    ErosionSimulation::Snapshot ErosionSimulation::Solve(const LaboratorySettings& settings, double seconds, bool reset)
+    {
+        if (reset || m_Terrain.Width() != settings.ErosionCells)
+        {
+            const int size = settings.ErosionCells;
             m_Terrain = TerrainErosion(size, size, 1.0);
             for (int y = 0; y < size; ++y)
             {
@@ -72,13 +101,12 @@ namespace Science
             m_InitialVolume = m_Terrain.TotalVolume();
             m_PendingSteps = 0.0;
             m_Steps = 0;
-            m_ResetRequested = false;
         }
         ErosionSettings erosion;
-        erosion.TalusAngleDegrees = m_Settings.TalusAngleDegrees;
-        erosion.RainMetersPerStep = m_Settings.RainMillimetersPerStep * 1.0e-3;
-        erosion.SedimentCapacity = m_Settings.SedimentCapacity;
-        m_PendingSteps += wallSeconds * m_Settings.ErosionStepsPerSecond;
+        erosion.TalusAngleDegrees = settings.TalusAngleDegrees;
+        erosion.RainMetersPerStep = settings.RainMillimetersPerStep * 1.0e-3;
+        erosion.SedimentCapacity = settings.SedimentCapacity;
+        m_PendingSteps += seconds * settings.ErosionStepsPerSecond;
         const int steps = std::min(static_cast<int>(m_PendingSteps), MaxErosionStepsPerUpdate);
         m_PendingSteps = std::min(m_PendingSteps - steps, 1.0); // 追いつけない分は捨てる
         for (int step = 0; step < steps; ++step)
@@ -87,6 +115,12 @@ namespace Science
             m_Terrain.ThermalStep(erosion);
             ++m_Steps;
         }
+        double relativeVolumeChange = 0.0;
+        if (m_InitialVolume > 0.0)
+        {
+            relativeVolumeChange = m_Terrain.TotalVolume() / m_InitialVolume - 1.0;
+        }
+        return {m_Terrain.HeightSlice(), m_Terrain.WaterSlice(), relativeVolumeChange, m_Terrain.MaxSlopeDegrees(), m_Steps};
     }
 
     FieldSimulation::FieldSimulation(const LaboratorySettings& settings) : m_Settings(settings)
@@ -97,40 +131,105 @@ namespace Science
     {
         if (!m_Settings.ElectromagneticEnabled && !m_Settings.PlasmaEnabled)
         {
+            m_QueuedWallSeconds = 0.0;
             return;
         }
-        if (m_ResetRequested)
+        m_QueuedWallSeconds += wallSeconds;
+        if (m_Job.Pending())
+        {
+            return;
+        }
+        const LaboratorySettings settings = m_Settings;
+        const double seconds = m_QueuedWallSeconds;
+        const bool reset = m_ResetRequested;
+        m_Job.Start([this, settings, seconds, reset] {
+            return Solve(settings, seconds, reset);
+        });
+        m_QueuedWallSeconds = 0.0;
+        m_ResetRequested = false;
+    }
+
+    void FieldSimulation::PublishCompleted()
+    {
+        m_Job.Publish(m_Latest);
+    }
+
+    void FieldSimulation::WaitForIdle()
+    {
+        m_Job.WaitForIdle();
+    }
+
+    FieldSimulation::Snapshot FieldSimulation::Solve(const LaboratorySettings& settings, double wallSeconds, bool reset)
+    {
+        if (reset)
         {
             m_Field = ElectromagneticField(FieldCells, FieldCells, FieldCellMeters);
             m_Plasma = ElectrostaticPlasma(64, 20000, 2.0 * Units::Pi);
-            m_Plasma.Perturb(m_Settings.PlasmaPerturbation, 1);
+            m_Plasma.Perturb(settings.PlasmaPerturbation, 1);
             m_PlasmaTime = 0.0;
             m_PendingFieldSteps = 0.0;
-            m_ResetRequested = false;
+            m_ElectricNeedsReset = true;
         }
-        if (m_Settings.ElectromagneticEnabled)
+        Snapshot snapshot;
+        if (settings.ElectromagneticEnabled)
         {
-            m_PendingFieldSteps += wallSeconds * m_Settings.FieldStepsPerSecond;
+            m_PendingFieldSteps += wallSeconds * settings.FieldStepsPerSecond;
             const int steps = std::min(static_cast<int>(m_PendingFieldSteps), MaxFieldStepsPerUpdate);
             m_PendingFieldSteps = std::min(m_PendingFieldSteps - steps, 1.0);
-            const double omega = 2.0 * Units::Pi * m_Settings.SourceFrequencyGigahertz * 1.0e9;
-            for (int step = 0; step < steps; ++step)
+            const double frequencyHz = settings.SourceFrequencyGigahertz * 1.0e9;
+            if (m_TryGpuElectric)
             {
-                // 中央の点に正弦波の電流源（小さな振幅を毎刻み足す）
-                m_Field.AddSoftSource(FieldCells / 3, FieldCells / 2, std::sin(omega * m_Field.TimeSeconds()));
-                m_Field.Step();
+                m_TryGpuElectric = ComputeSolver::AdvanceElectricField(steps, FieldCellMeters, frequencyHz,
+                                                                      m_ElectricNeedsReset, snapshot.Electric,
+                                                                      snapshot.ElectricSeconds, snapshot.ElectricEnergy);
+                m_ElectricNeedsReset = false;
+            }
+            snapshot.ElectricOnGpu = m_TryGpuElectric;
+            if (!snapshot.ElectricOnGpu)
+            {
+                const double omega = 2.0 * Units::Pi * frequencyHz;
+                for (int step = 0; step < steps; ++step)
+                {
+                    m_Field.AddSoftSource(FieldCells / 3, FieldCells / 2, std::sin(omega * m_Field.TimeSeconds()));
+                    m_Field.Step();
+                }
+                snapshot.Electric = std::make_shared<FieldSlice>(m_Field.ElectricSlice());
+                snapshot.ElectricSeconds = m_Field.TimeSeconds();
+                snapshot.ElectricEnergy = m_Field.Energy();
             }
         }
-        if (m_Settings.PlasmaEnabled)
+        if (settings.PlasmaEnabled)
         {
-            const double target = wallSeconds * m_Settings.PlasmaTimePerSecond;
+            const double target = wallSeconds * settings.PlasmaTimePerSecond;
             const int steps = std::min(static_cast<int>(std::ceil(target / PlasmaTimeStep)), 200);
             for (int step = 0; step < steps; ++step)
             {
                 m_Plasma.Step(PlasmaTimeStep);
             }
             m_PlasmaTime += steps * PlasmaTimeStep;
+            snapshot.PlasmaTime = m_PlasmaTime;
+            snapshot.PlasmaFieldEnergy = m_Plasma.FieldEnergy();
+            snapshot.PlasmaKineticEnergy = m_Plasma.KineticEnergy();
+            snapshot.PlasmaField.resize(m_Plasma.Cells());
+            for (int cell = 0; cell < m_Plasma.Cells(); ++cell)
+            {
+                snapshot.PlasmaField[cell] = static_cast<float>(m_Plasma.FieldAt(cell));
+            }
+            snapshot.PhaseCounts.resize(size_t(PhaseResolution) * PhaseResolution);
+            const double velocityRange = std::max(0.03, 2.0 * settings.PlasmaPerturbation);
+            const auto& positions = m_Plasma.Positions();
+            const auto& velocities = m_Plasma.Velocities();
+            for (size_t particle = 0; particle < positions.size(); ++particle)
+            {
+                const int x = static_cast<int>(positions[particle] / m_Plasma.Length() * PhaseResolution);
+                const int y = static_cast<int>((0.5 - 0.5 * velocities[particle] / velocityRange) * PhaseResolution);
+                if (x >= 0 && x < PhaseResolution && y >= 0 && y < PhaseResolution)
+                {
+                    ++snapshot.PhaseCounts[size_t(y) * PhaseResolution + x];
+                }
+            }
         }
+        return snapshot;
     }
 
     AstroBioSimulation::AstroBioSimulation(const LaboratorySettings& settings) : m_Settings(settings)
@@ -141,9 +240,37 @@ namespace Science
     {
         if (!m_Settings.GravityEnabled && !m_Settings.GrowthEnabled)
         {
+            m_QueuedSeconds = 0.0;
             return;
         }
-        if (m_ResetRequested)
+        m_QueuedSeconds += wallSeconds;
+        if (m_Job.Pending())
+        {
+            return;
+        }
+        const LaboratorySettings settings = m_Settings;
+        const double seconds = m_QueuedSeconds;
+        const bool reset = m_ResetRequested;
+        m_Job.Start([this, settings, seconds, reset] {
+            return Solve(settings, seconds, reset);
+        });
+        m_ResetRequested = false;
+        m_QueuedSeconds = 0.0;
+    }
+
+    void AstroBioSimulation::PublishCompleted()
+    {
+        m_Job.Publish(m_Latest);
+    }
+
+    void AstroBioSimulation::WaitForIdle()
+    {
+        m_Job.WaitForIdle();
+    }
+
+    AstroBioSimulation::Snapshot AstroBioSimulation::Solve(const LaboratorySettings& settings, double seconds, bool reset)
+    {
+        if (reset)
         {
             m_Gravity = GravitySystem::InnerSolarSystem();
             m_InitialEnergy = m_Gravity.TotalEnergy();
@@ -151,19 +278,27 @@ namespace Science
             m_Colony = ColonyGrowth(64, 64, 2.0e-4, 1.0);
             m_Colony.Inoculate(32, 32, 3, 0.05);
             m_ElapsedHours = 0.0;
-            m_ResetRequested = false;
         }
-        if (m_Settings.GravityEnabled)
+        Snapshot snapshot;
+        if (settings.GravityEnabled)
         {
-            const double days = std::min(wallSeconds * m_Settings.GravityDaysPerSecond, 365.0);
+            const double days = std::min(seconds * settings.GravityDaysPerSecond, 365.0);
             m_Gravity.Advance(days * Day, 0.25 * Day);
             m_ElapsedDays += days;
+            snapshot.Bodies = m_Gravity.Bodies();
+            snapshot.RelativeEnergyChange = m_Gravity.TotalEnergy() / m_InitialEnergy - 1.0;
+            snapshot.ElapsedDays = m_ElapsedDays;
         }
-        if (m_Settings.GrowthEnabled)
+        if (settings.GrowthEnabled)
         {
-            const double hours = std::min(wallSeconds * m_Settings.GrowthHoursPerSecond, 1.0);
+            const double hours = std::min(seconds * settings.GrowthHoursPerSecond, 1.0);
             m_Colony.Advance(hours * 3600.0, GrowthParameters{});
             m_ElapsedHours += hours;
+            snapshot.Biomass = m_Colony.BiomassSlice();
+            snapshot.TotalBiomass = m_Colony.TotalBiomass();
+            snapshot.TotalSubstrate = m_Colony.TotalSubstrate();
+            snapshot.ElapsedHours = m_ElapsedHours;
         }
+        return snapshot;
     }
 }

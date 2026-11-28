@@ -1,7 +1,10 @@
 #include "pch.h"
+#include "cloud/cloudrenderer.h"
 #include "editorworkspace.h"
 #include "imguimanager.h"
+#include "renderprofiler.h"
 #include "science/core/scienceengine.h"
+#include "science/meteorology/cloudprofiles.h"
 #include "science/core/unitsystem.h"
 #include "science/matter/substancedatabase.h"
 
@@ -32,12 +35,13 @@ namespace
         {
             ImGui::TextColored(ImVec4(1.0f, 0.5f, 0.4f, 1.0f), "%s", scheduler.GraphError().c_str());
         }
-        if (ImGui::BeginTable("science_systems", 4, ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_RowBg))
+        if (ImGui::BeginTable("science_systems", 5, ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_RowBg))
         {
             ImGui::TableSetupColumn("ソルバー");
             ImGui::TableSetupColumn("目標");
             ImGui::TableSetupColumn("実測");
             ImGui::TableSetupColumn("主スレッド");
+            ImGui::TableSetupColumn("ワーカー");
             ImGui::TableHeadersRow();
             for (const auto& system : scheduler.Status())
             {
@@ -50,9 +54,58 @@ namespace
                 ImGui::Text("%.1f Hz", system.MeasuredRateHz);
                 ImGui::TableNextColumn();
                 ImGui::Text("%.2f ms", system.LastCostMilliseconds);
+                ImGui::TableNextColumn();
+                ImGui::Text("%.2f ms", system.WorkerMilliseconds);
             }
             ImGui::EndTable();
         }
+    }
+
+    void DrawCloudProfileSection(AtmosphereSettings& atmosphere)
+    {
+        auto& model = ScienceEngine::CloudModel();
+        const std::vector<CloudProfile>& profiles = CloudProfiles();
+        const int current = MatchingCloudProfile(atmosphere, model);
+        static int selected = 0;
+        selected = std::clamp(selected, 0, static_cast<int>(profiles.size()) - 1);
+
+        ImGui::TextWrapped("雲の種類ごとの大気条件と計算領域のひな形です。適用すると、大気・風・地表・雲粒と"
+                           "雲解像モデルの設定を置き換え、モデルを最初からやり直します。");
+        ImGui::Text("現在の設定：%s", current >= 0 ? profiles[current].Name.c_str() : "カスタム（手動で調整）");
+        // 見出し（CollapsingHeader「雲プロファイル」）と同じラベルにすると ID が衝突するので、別の名前にする。
+        if (ImGui::BeginCombo("雲の種類", profiles[selected].Name.c_str()))
+        {
+            for (int index = 0; index < static_cast<int>(profiles.size()); ++index)
+            {
+                if (ImGui::Selectable(profiles[index].Name.c_str(), index == selected))
+                {
+                    selected = index;
+                }
+                if (ImGui::IsItemHovered())
+                {
+                    ImGui::SetTooltip("%s", profiles[index].Description.c_str());
+                }
+            }
+            ImGui::EndCombo();
+        }
+        ImGui::TextDisabled("%s", profiles[selected].Description.c_str());
+        ImGui::BeginDisabled(selected == current);
+        if (ImGui::Button("このプロファイルを適用"))
+        {
+            ApplyCloudProfile(profiles[selected], atmosphere, model);
+            // 選んだ雲がすぐ見えるよう、雲の描画を物理シミュレーションの形状で有効にする。
+            auto& cloud = CloudRenderer::GetSettings();
+            cloud.Enabled = true;
+            cloud.ShapeSource = CloudShapeSource::Simulation;
+            // 積乱雲の計算領域（約 20 km）は既定の描画距離より広いので、領域 2 つ分は見えるよう広げる（縮めはしない）。
+            const float domainWorldWidth = model.DomainWidthMeters / atmosphere.MetersPerWorldUnit;
+            cloud.MaxTraceDistance = std::max(cloud.MaxTraceDistance, 2.0f * domainWorldWidth);
+            cloud.Validate();
+            ScienceEngine::Clouds().RequestReset();
+        }
+        ImGui::EndDisabled();
+        ImGui::SameLine();
+        ImGui::TextDisabled("ワールドの尺度・風向き・シードはそのまま");
     }
 
     void DrawWorldSection(AtmosphereSettings& atmosphere)
@@ -148,6 +201,13 @@ namespace
         ImGui::SliderFloat("風速", &atmosphere.WindSpeedMetersPerSecond, 0.0f, 60.0f, "%.1f m/s", Clamp);
         ImGui::SliderFloat("風が吹いていく向き", &atmosphere.WindDirectionDegrees, -180.0f, 180.0f, "%.0f°", Clamp);
         ImGui::SetItemTooltip("+X を 0°、+Z を 90° とする向き。");
+        ImGui::SliderFloat("風の鉛直シア", &atmosphere.WindShearMetersPerSecond, 0.0f, 40.0f, "+%.1f m/s", Clamp);
+        ImGui::SetItemTooltip("上空ほど風下へ向かう風が強まる分（地表との風速差）。\n"
+                              "積乱雲の雲頂が風下へ流れてかなとこ雲になり、塔も風下へ傾きます。");
+        ImGui::BeginDisabled(atmosphere.WindShearMetersPerSecond <= 0.0f);
+        ImGui::DragFloat("シア層の上端", &atmosphere.ShearLayerTopMeters, 50.0f, 500.0f, 18000.0f, "%.0f m", Clamp);
+        ImGui::SetItemTooltip("地表からこの高さまで風速差が直線的に増え、その上は一定です。");
+        ImGui::EndDisabled();
         ImGui::SeparatorText("地表のエネルギー収支");
         ImGui::DragFloat("顕熱フラックス", &atmosphere.SensibleHeatFluxWattsPerSquareMeter, 1.0f, -100.0f, 800.0f,
                          "%.0f W/m²", Clamp);
@@ -267,6 +327,7 @@ namespace
 
 void ImGuiManager::DrawScienceSettingsWindow()
 {
+    RenderProfiler::ScopedEvent profile("Science Settings UI", nullptr);
     ImGui::SetNextWindowSize(ImVec2(440.0f, 640.0f), ImGuiCond_FirstUseEver);
     if (!EditorWindowRegistry::BeginEditorWindow("科学設定", &m_ShowScienceSettingsWindow))
     {
@@ -278,6 +339,10 @@ void ImGuiManager::DrawScienceSettingsWindow()
     if (ImGui::CollapsingHeader("時間とソルバー", ImGuiTreeNodeFlags_DefaultOpen))
     {
         DrawTimeSection();
+    }
+    if (ImGui::CollapsingHeader("雲プロファイル", ImGuiTreeNodeFlags_DefaultOpen))
+    {
+        DrawCloudProfileSection(atmosphere);
     }
     if (ImGui::CollapsingHeader("ワールドの尺度"))
     {

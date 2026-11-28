@@ -2,6 +2,7 @@
 
 #include "heatsolver.h"
 #include "science/core/simulationscheduler.h"
+#include "science/core/solverjob.h"
 #include "science/meteorology/atmospherestate.h"
 
 namespace Science
@@ -27,6 +28,17 @@ namespace Science
     class HeatSimulation : public SimulationSystem
     {
     public:
+        struct Snapshot
+        {
+            FieldSlice Temperature;
+            FieldSlice Liquid;
+            double Energy = 0.0;
+            double Water = 0.0;
+            double DroppedSeconds = 0.0;
+            uint64_t Revision = 0;
+            double WorkerMilliseconds = 0.0;
+        };
+
         HeatSimulation(const HeatSceneSettings& settings, const AtmosphereSettings& atmosphere);
 
         std::string_view Name() const override
@@ -39,29 +51,37 @@ namespace Science
             return 5.0;
         }
         void Advance(double simulatedSeconds) override;
+        void PublishCompleted();
+        void WaitForIdle();
 
         void RequestReset()
         {
             m_ResetRequested = true;
         }
-        const HeatGrid& Grid() const
+        const Snapshot& Latest() const
         {
-            return m_Grid;
+            return m_Latest;
         }
-        HeatEnvironment Environment() const;
-        double DroppedSeconds() const
+        double WorkerCostMilliseconds() const override
         {
-            return m_DroppedSeconds;
+            return m_Settings.Enabled ? m_Latest.WorkerMilliseconds : 0.0;
         }
 
     private:
-        void Build();
+        void Build(const HeatSceneSettings& settings, double ambientKelvin);
+        Snapshot Solve(const HeatSceneSettings& settings, const HeatEnvironment& environment,
+                       double seconds, bool reset);
 
         const HeatSceneSettings& m_Settings;
         const AtmosphereSettings& m_Atmosphere;
+        Snapshot m_Latest;
+        double m_QueuedSeconds = 0.0;
+        bool m_ResetRequested = true;
+
+        // Owned by the in-flight job. The main thread consumes only its published slice and diagnostics.
         HeatSceneSettings m_Built{};
         HeatGrid m_Grid;
-        bool m_ResetRequested = true;
         double m_DroppedSeconds = 0.0;
+        SolverJob<Snapshot> m_Job;
     };
 }

@@ -1,5 +1,8 @@
 #pragma once
 
+#include <cstdint>
+#include "solverjob.h"
+
 #include "science/biology/growth.h"
 #include "science/core/simulationscheduler.h"
 #include "science/geology/erosion.h"
@@ -40,6 +43,17 @@ namespace Science
     class ErosionSimulation : public SimulationSystem
     {
     public:
+        struct Snapshot
+        {
+            FieldSlice Height;
+            FieldSlice Water;
+            double RelativeVolumeChange = 0.0;
+            double MaxSlopeDegrees = 0.0;
+            long long Steps = 0;
+            uint64_t Revision = 0;
+            double WorkerMilliseconds = 0.0;
+        };
+
         explicit ErosionSimulation(const LaboratorySettings& settings);
         std::string_view Name() const override
         {
@@ -58,36 +72,55 @@ namespace Science
             return true;
         }
         void Advance(double wallSeconds) override;
+        void PublishCompleted();
+        void WaitForIdle();
         void RequestReset()
         {
             m_ResetRequested = true;
         }
-        const TerrainErosion& Terrain() const
+        const Snapshot& Latest() const
         {
-            return m_Terrain;
+            return m_Latest;
         }
-        double InitialVolume() const
+        double WorkerCostMilliseconds() const override
         {
-            return m_InitialVolume;
-        }
-        long long Steps() const
-        {
-            return m_Steps;
+            return m_Settings.ErosionEnabled ? m_Latest.WorkerMilliseconds : 0.0;
         }
 
     private:
+        Snapshot Solve(const LaboratorySettings& settings, double seconds, bool reset);
         const LaboratorySettings& m_Settings;
+        Snapshot m_Latest;
+        double m_QueuedSeconds = 0.0;
+        bool m_ResetRequested = true;
+
         TerrainErosion m_Terrain;
         double m_InitialVolume = 0.0;
         double m_PendingSteps = 0.0;
         long long m_Steps = 0;
-        bool m_ResetRequested = true;
+        SolverJob<Snapshot> m_Job;
     };
 
     // 電磁場（FDTD）と静電プラズマ（PIC）
     class FieldSimulation : public SimulationSystem
     {
     public:
+        static constexpr int PhaseResolution = 128;
+        struct Snapshot
+        {
+            std::shared_ptr<const FieldSlice> Electric;
+            std::vector<float> PlasmaField;
+            std::vector<uint16_t> PhaseCounts;
+            double ElectricSeconds = 0.0;
+            double ElectricEnergy = 0.0;
+            bool ElectricOnGpu = false;
+            double PlasmaTime = 0.0;
+            double PlasmaFieldEnergy = 0.0;
+            double PlasmaKineticEnergy = 0.0;
+            uint64_t Revision = 0;
+            double WorkerMilliseconds = 0.0;
+        };
+
         explicit FieldSimulation(const LaboratorySettings& settings);
         std::string_view Name() const override
         {
@@ -106,36 +139,55 @@ namespace Science
             return true;
         }
         void Advance(double wallSeconds) override;
+        void PublishCompleted();
+        void WaitForIdle();
         void RequestReset()
         {
             m_ResetRequested = true;
         }
-        const ElectromagneticField& Field() const
+        const Snapshot& Latest() const
         {
-            return m_Field;
+            return m_Latest;
         }
-        const ElectrostaticPlasma& Plasma() const
+        double WorkerCostMilliseconds() const override
         {
-            return m_Plasma;
-        }
-        double PlasmaTime() const
-        {
-            return m_PlasmaTime;
+            return m_Settings.ElectromagneticEnabled || m_Settings.PlasmaEnabled ? m_Latest.WorkerMilliseconds : 0.0;
         }
 
     private:
+        Snapshot Solve(const LaboratorySettings& settings, double wallSeconds, bool reset);
+
         const LaboratorySettings& m_Settings;
+        Snapshot m_Latest;
+        double m_QueuedWallSeconds = 0.0;
+        bool m_ResetRequested = true;
+
         ElectromagneticField m_Field;
         ElectrostaticPlasma m_Plasma;
         double m_PlasmaTime = 0.0;
         double m_PendingFieldSteps = 0.0;
-        bool m_ResetRequested = true;
+        bool m_TryGpuElectric = true;
+        bool m_ElectricNeedsReset = true;
+        SolverJob<Snapshot> m_Job;
     };
 
     // 天体（N 体重力）とコロニーの成長
     class AstroBioSimulation : public SimulationSystem
     {
     public:
+        struct Snapshot
+        {
+            std::vector<Body> Bodies;
+            FieldSlice Biomass;
+            double RelativeEnergyChange = 0.0;
+            double ElapsedDays = 0.0;
+            double ElapsedHours = 0.0;
+            double TotalBiomass = 0.0;
+            double TotalSubstrate = 0.0;
+            uint64_t Revision = 0;
+            double WorkerMilliseconds = 0.0;
+        };
+
         explicit AstroBioSimulation(const LaboratorySettings& settings);
         std::string_view Name() const override
         {
@@ -154,38 +206,33 @@ namespace Science
             return true;
         }
         void Advance(double wallSeconds) override;
+        void PublishCompleted();
+        void WaitForIdle();
         void RequestReset()
         {
             m_ResetRequested = true;
         }
-        const GravitySystem& Gravity() const
+        const Snapshot& Latest() const
         {
-            return m_Gravity;
+            return m_Latest;
         }
-        double InitialEnergy() const
+        double WorkerCostMilliseconds() const override
         {
-            return m_InitialEnergy;
-        }
-        double ElapsedDays() const
-        {
-            return m_ElapsedDays;
-        }
-        const ColonyGrowth& Colony() const
-        {
-            return m_Colony;
-        }
-        double ElapsedHours() const
-        {
-            return m_ElapsedHours;
+            return m_Settings.GravityEnabled || m_Settings.GrowthEnabled ? m_Latest.WorkerMilliseconds : 0.0;
         }
 
     private:
+        Snapshot Solve(const LaboratorySettings& settings, double seconds, bool reset);
         const LaboratorySettings& m_Settings;
+        Snapshot m_Latest;
+        double m_QueuedSeconds = 0.0;
+        bool m_ResetRequested = true;
+
         GravitySystem m_Gravity;
         ColonyGrowth m_Colony;
         double m_InitialEnergy = 0.0;
         double m_ElapsedDays = 0.0;
         double m_ElapsedHours = 0.0;
-        bool m_ResetRequested = true;
+        SolverJob<Snapshot> m_Job;
     };
 }

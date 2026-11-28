@@ -443,6 +443,11 @@ if exist "$(ProjectDir)External\NRD\dll\x64\*.dll" copy /Y "$(ProjectDir)Externa
       <ShaderModel Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">5.1</ShaderModel>
       <ShaderModel Condition="'$(Configuration)|$(Platform)'=='Release|x64'">5.1</ShaderModel>
     </FxCompile>
+    <FxCompile Include="shader\hlsl\ScienceElectromagneticsCS.hlsl">
+      <ShaderType>Compute</ShaderType>
+      <ShaderModel>5.1</ShaderModel>
+      <ObjectFileOutput>$(ProjectDir)shader\hlsl\build\%(Filename).cso</ObjectFileOutput>
+    </FxCompile>
     <FxCompile Include="shader\hlsl\GpuInstanceCullLodCS.hlsl">
       <ShaderType Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">Compute</ShaderType>
       <ShaderType Condition="'$(Configuration)|$(Platform)'=='Release|x64'">Compute</ShaderType>
@@ -822,6 +827,9 @@ if exist "$(ProjectDir)External\NRD\dll\x64\*.dll" copy /Y "$(ProjectDir)Externa
     <ClCompile Include="source\science\meteorology\atmospherestate.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
+    <ClCompile Include="source\science\meteorology\cloudprofiles.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
     <ClCompile Include="source\science\meteorology\cloudsimulation.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
@@ -998,9 +1006,12 @@ if exist "$(ProjectDir)External\NRD\dll\x64\*.dll" copy /Y "$(ProjectDir)Externa
     <ClInclude Include="source\science\core\conservationvalidator.h" />
     <ClInclude Include="source\science\core\simulationgraph.h" />
     <ClInclude Include="source\science\core\simulationscheduler.h" />
+    <ClInclude Include="source\science\core\backgroundwork.h" />
+    <ClInclude Include="source\science\core\solverjob.h" />
     <ClInclude Include="source\science\core\scienceengine.h" />
     <ClInclude Include="source\science\matter\substancedatabase.h" />
     <ClInclude Include="source\science\meteorology\atmospherestate.h" />
+    <ClInclude Include="source\science\meteorology\cloudprofiles.h" />
     <ClInclude Include="source\science\meteorology\cloudsimulation.h" />
     <ClInclude Include="source\science\presentation\sciencescenedisplay.h" />
     <ClInclude Include="source\science\biology\growth.h" />

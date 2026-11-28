@@ -115,9 +115,24 @@ void Engine::Update()
 
     SystemManager::UpdateSystem();
     // 科学計算は描画フレームとは独立した物理時間で進み、各ソルバーの更新頻度はスケジューラーが決める。
-    Science::ScienceEngine::Update(ImGui::GetIO().DeltaTime);
+    const double scienceDelta = ImGui::GetIO().DeltaTime;
+    const auto scienceBegin = std::chrono::steady_clock::now();
+    Science::SimulationScheduler::TimingSink scienceTiming = nullptr;
+    if (RenderProfiler::IsEnabled())
+    {
+        scienceTiming = &RenderProfiler::RecordPreRenderCpuPass;
+    }
+    Science::ScienceEngine::Update(scienceDelta, scienceTiming);
+    const auto displayBegin = std::chrono::steady_clock::now();
     // Science シーンのプレーンに、科学計算の結果をテクスチャとして描く（シーンが使っているものだけ）
-    Science::ScienceSceneDisplay::Update(ImGui::GetIO().DeltaTime);
+    Science::ScienceSceneDisplay::Update(scienceDelta);
+    if (RenderProfiler::IsEnabled())
+    {
+        using Milliseconds = std::chrono::duration<double, std::milli>;
+        RenderProfiler::RecordPreRenderCpuPass("Science Simulation", Milliseconds(displayBegin - scienceBegin).count());
+        RenderProfiler::RecordPreRenderCpuPass(
+            "Science Scene Display", Milliseconds(std::chrono::steady_clock::now() - displayBegin).count());
+    }
 }
 
 void Engine::Draw()
