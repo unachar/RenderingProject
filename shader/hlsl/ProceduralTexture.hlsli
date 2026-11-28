@@ -35,6 +35,7 @@ static const int PatternDiamonds = 3, PatternHexagons = 4, PatternTriangles = 5;
 
 static const float Pi = 3.14159265358979323846;
 
+NOISE_DIFFERENTIABLE
 float GeometricMask(Parameters params, float2 uv)
 {
     float2 local = frac(uv * clamp(int2(params.RepeatX, params.RepeatY), 1, 128)) - 0.5;
@@ -61,9 +62,11 @@ float GeometricMask(Parameters params, float2 uv)
         case PatternTriangles:
             distance = 1;
             [unroll]
+            NOISE_DIFF_UNROLL
             for (int y = -1; y <= 1; ++y)
             {
                 [unroll]
+                NOISE_DIFF_UNROLL
                 for (int x = -1; x <= 1; ++x)
                 {
                     float2 triangleLocal = local + int2(x, y);
@@ -77,7 +80,9 @@ float GeometricMask(Parameters params, float2 uv)
     return 1 - TextureNoise::Smooth(-softness * 0.5, softness * 0.5, distance);
 }
 
-float Scalar(Parameters params, float2 uv)
+// derivativeFootprint：勾配版（ProceduralTextureGradient.hlsli）だけが使う、uv 方向の中心差分の半ステップ。値には影響しない
+NOISE_DIFFERENTIABLE
+float Scalar(Parameters params, float2 uv, NOISE_NO_DIFF float derivativeFootprint = 0.0f)
 {
     float3 p = float3(uv, 0);
     float2 noiseValues = 0;
@@ -93,9 +98,11 @@ float Scalar(Parameters params, float2 uv)
     // A shared call site keeps the GPU program small instead of inlining the full
     // fractal evaluator separately into every material branch.
 
+    NOISE_DIFF_MAX_ITERS(2)
     for (int sampleIndex = 0; sampleIndex < noiseCount; ++sampleIndex)
     {
         float3 position = p;
+        float positionScale = 1.0f;
         uint basis = params.BasisType;
         uint fractal = params.Fractal;
         uint seed = params.Seed;
@@ -109,6 +116,7 @@ float Scalar(Parameters params, float2 uv)
             else
             {
                 position *= 4;
+                positionScale = 4.0f;
             }
         }
         else if (params.Kind == TextureWater)
@@ -131,7 +139,8 @@ float Scalar(Parameters params, float2 uv)
                 seed ^= 0x7f4a7c15;
             }
         }
-        noiseValues[sampleIndex] = TextureNoise::Noise(position, basis, fractal, seed, noiseSettings);
+        noiseValues[sampleIndex] =
+            TextureNoise::Noise(position, basis, fractal, seed, noiseSettings, 0.0f, derivativeFootprint * positionScale);
     }
     float value = 0;
     switch (params.Kind)
@@ -140,7 +149,7 @@ float Scalar(Parameters params, float2 uv)
             value = GeometricMask(params, uv);
             break;
         case TextureMarble:
-            value = 0.5 + 0.5 * sin((uv.x * floor(params.RingCount + 0.5) + noiseValues.x * params.Turbulence) * 2 * Pi);
+            value = 0.5 + 0.5 * sin((uv.x * NOISE_NO_DIFF_VALUE(floor(params.RingCount + 0.5)) + noiseValues.x * params.Turbulence) * 2 * Pi);
             value = pow(value, 0.6);
             break;
         case TextureWood:
@@ -179,7 +188,9 @@ float Scalar(Parameters params, float2 uv)
             break;
         case TextureWater:
         {
-            value = saturate(lerp(noiseValues.x, noiseValues.y, params.Choppiness));
+            // 2 つのノイズ値は [0, 1] なので、Choppiness が [0, 1] なら補間ははみ出さない
+            value = NOISE_SATURATE_RANGE(lerp(noiseValues.x, noiseValues.y, params.Choppiness),
+                                         params.Choppiness < 0 || params.Choppiness > 1);
             break;
         }
         case TextureCloud:
@@ -192,7 +203,9 @@ float Scalar(Parameters params, float2 uv)
             value = noiseValues.x;
             break;
     }
-    return saturate((value - 0.5) * params.Contrast + 0.5 + params.Bias);
+    // どの種類も value は [0, 1]。コントラストとバイアスで [0, 1] をはみ出しうるときだけ、ここで実際に切れる
+    return NOISE_SATURATE_RANGE((value - 0.5) * params.Contrast + 0.5 + params.Bias,
+                                0.5 * abs(params.Contrast) + abs(params.Bias) > 0.5);
 }
 
 float3 Color(Parameters params, float value)
@@ -367,21 +380,133 @@ float3 CachedColor(Parameters params, float2 uv)
     return Color(params, Scalar(params, uv));
 }
 
-// Return a tangent-space normal, with the same V-axis convention as studio image export.
-float3 Normal(Parameters params, float2 uv, float2 footprint)
+}
+
+// Slang の自動微分で生成した ProceduralTexture::ValueGradient（値と uv 勾配を 1 回の前進モード評価×2 で求める）。
+// 生成元：shader/slang/ProceduralTextureGradient.slang。生成元のコンパイル中は自分自身を取り込まない。
+#ifndef PROCEDURAL_TEXTURE_GRADIENT_GENERATOR
+#include "ProceduralTextureGradient.generated.hlsli"
+
+namespace ProceduralTexture
 {
-    float2 e = max(abs(footprint), 0.00001.xx);
+// 自動微分の勾配を使ってよい「最も細かいオクターブの、半ステップあたりの周期数」の上限。
+// 0 の基底は常に中心差分を使う（不連続な模様・白色雑音など、差分で平均しないと勾配が意味を持たないもの）。
+// 上限は GradientBench で、画素フットプリント上で箱フィルターした勾配を基準に、自動微分の誤差が
+// 中心差分より「平均 0.05 度・99 パーセンタイル 1 度」を超えて悪化しない範囲として計測した値。
+static const float AutodiffCyclesSmooth = 1.0f / 16.0f; // 格子・波形を補間する滑らかな基底
+static const float AutodiffCyclesKernel = 1.0f / 64.0f; // 疎なカーネルを重ねる基底、ノイズで歪める縞模様
+static const float AutodiffCyclesSharpKernel = 1.0f / 128.0f; // カーネルの中に細かい波を持つ基底
+
+float AutodiffBasisCycleLimit(uint basis)
+{
+    switch (basis)
+    {
+        case TextureNoise::BasisPerlin:
+        case TextureNoise::BasisValue:
+        case TextureNoise::BasisWorley:
+        case TextureNoise::BasisSimplex:
+        case TextureNoise::BasisWavelet:
+        case TextureNoise::BasisValueGradient:
+        case TextureNoise::BasisSparseConvolution:
+        case TextureNoise::BasisLatticeFree:
+        case TextureNoise::BasisHarmonic:
+        case TextureNoise::BasisFlow:
+        case TextureNoise::BasisRidged:
+            return AutodiffCyclesSmooth;
+        case TextureNoise::BasisCurl:
+        case TextureNoise::BasisSpot:
+        case TextureNoise::BasisAnisotropicGabor:
+            return AutodiffCyclesKernel;
+        case TextureNoise::BasisGabor:
+        case TextureNoise::BasisLocalRandom:
+            return AutodiffCyclesSharpKernel;
+        default:
+            return 0.0f;
+    }
+}
+
+// 最も細かいオクターブの周波数（uv 1 あたりの周期数）。FractalSum と同じ規則でオクターブを数える。
+float FinestNoiseFrequency(Parameters params)
+{
+    bool tileable = params.Tileable != 0;
+    float frequency = tileable ? max(1.0f, floor(params.Frequency + 0.5f)) : max(params.Frequency, 0.001f);
+    if (params.Fractal == TextureNoise::FractalNone)
+    {
+        return frequency;
+    }
+    float lacunarity = tileable ? max(1.0f, floor(params.Lacunarity + 0.5f)) : params.Lacunarity;
+    int octaveCount = clamp(params.Octaves, 1, 12);
+    // lacunarity < 1 では最初のオクターブが最も細かい
+    return frequency * pow(max(lacunarity, 1.0f), (float)(octaveCount - 1));
+}
+
+// 半ステップ halfStep（uv 単位）の勾配を、自動微分で求めても中心差分と同じ品質になるか。
+// 半ステップに対して模様が細かすぎるときは、中心差分の平均化（ぼかし）に合わせられないので差分に任せる。
+bool UseAutodiffSlope(Parameters params, float2 halfStep)
+{
+    if (params.Kind == TextureGranite || params.Kind == TextureVoronoi || params.Kind == TextureChecker ||
+        params.Kind > TextureCloud)
+    {
+        return false; // 閾値で切る・セルの境界で折れる模様（幾何学模様を含む）
+    }
+    float step = max(halfStep.x, halfStep.y);
+    float limit = AutodiffBasisCycleLimit(params.BasisType);
+    float cycles = FinestNoiseFrequency(params) * step;
+    // 計測は KernelFrequency = 2、Anisotropy = 4、WarpStrength = 0.6、Turbulence = 4（各既定値）で行った。
+    // これより細かくなる設定では、その分だけ周期数を多く見積もる。
+    if (params.BasisType == TextureNoise::BasisGabor || params.BasisType == TextureNoise::BasisAnisotropicGabor)
+    {
+        cycles *= max(1.0f, clamp(params.KernelFrequency, 0.25f, 8.0f) * 0.5f);
+    }
+    if (params.BasisType == TextureNoise::BasisAnisotropicGabor)
+    {
+        cycles *= max(1.0f, clamp(params.Anisotropy, 1.0f, 8.0f) * 0.25f);
+    }
+    if (params.Fractal == TextureNoise::FractalDomainWarp)
+    {
+        cycles *= 1.0f + max(params.WarpStrength, 0.0f) / 0.6f;
+    }
+    if (params.Kind == TextureMarble || params.Kind == TextureWood)
+    {
+        limit = min(limit, AutodiffCyclesKernel);
+        cycles *= max(1.0f, abs(params.Turbulence) * 0.25f);
+    }
+    else if (params.Kind == TextureBrick)
+    {
+        // 目地のなだらかな斜面（幅 Mortar / 2）も、半ステップより十分広いときだけ
+        cycles = max(cycles, step / max(params.Mortar * 0.5f, 0.0001f));
+    }
+    return limit > 0.0f && cycles <= limit;
+}
+
+// Scalar の uv 勾配。halfStep は中心差分の半ステップ（画素フットプリント）で、勾配はこの幅でぼかした値になる。
+// 条件を満たすときは自動微分（評価 2 回分）、満たさないときは従来の中心差分（評価 4 回）で求める。
+float2 Slope(Parameters params, float2 uv, float2 halfStep)
+{
+    float2 e = max(abs(halfStep), 0.00001.xx);
+    [branch] if (UseAutodiffSlope(params, e))
+    {
+        return ValueGradient(params, uv, e).yz;
+    }
     float4 samples = 0;
+    // A single call site avoids duplicating the entire noise evaluator four times in DXIL.
     [loop] for (uint i = 0; i < 4; ++i)
     {
         float2 offset = i < 2 ? float2((i == 0 ? -1 : 1) * e.x, 0) :
                                float2(0, (i == 2 ? -1 : 1) * e.y);
         samples[i] = Scalar(params, uv + offset);
     }
-    float2 slope = float2(samples.y - samples.x, samples.w - samples.z) / (2 * e);
+    return float2(samples.y - samples.x, samples.w - samples.z) / (2 * e);
+}
+
+// Return a tangent-space normal, with the same V-axis convention as studio image export.
+float3 Normal(Parameters params, float2 uv, float2 footprint)
+{
+    float2 slope = Slope(params, uv, footprint);
     // Match NormalStrength at the studio's 512-pixel reference view, independently of export resolution.
     slope *= params.NormalStrength / 256.0;
     return normalize(float3(-slope.x, slope.y, 1));
 }
-}
+} // namespace ProceduralTexture
+#endif
 #endif

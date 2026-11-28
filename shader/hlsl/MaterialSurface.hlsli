@@ -85,14 +85,6 @@ AssetMaterialParameters LoadAssetMaterial(uint materialID)
     return result;
 }
 
-float SampleParallaxDepth(ProceduralTexture::Parameters noise, uint index, float2 uv, float2 uvDx, float2 uvDy, SamplerState materialSampler)
-{
-    if (noise.Width != 0)
-        return 1.0f - ProceduralTexture::Scalar(noise, uv);
-    // Height maps use white for the original surface and black for the deepest recess.
-    return 1.0f - saturate(LoadMaterialTexture(index).SampleGrad(materialSampler, uv, uvDx, uvDy).r);
-}
-
 // 高さテクスチャだけを読む版。ノイズ評価器を含まないので、ループ内で複数回展開しても DXIL が膨らまない。
 float SampleParallaxDepthTexture(Texture2D heightTexture, float2 uv, float2 uvDx, float2 uvDy,
                                  SamplerState materialSampler)
@@ -575,32 +567,29 @@ float3 ApplyAssetHeightNormal(AssetMaterialParameters material, float3 normal, f
     if (normalNoise) noise = material.Noise[1];
     uint heightIndex = (uint)material.Parallax.z;
     float2 footprint = float2(max(abs(uvDx.x), abs(uvDy.x)), max(abs(uvDx.y), abs(uvDy.y)));
-    float2 e;
-    float4 samples = 0;
+    // 高さ（白 = 1）の uv 勾配
+    float2 heightSlope;
     [branch] if (noise.Width == 0 || (!normalNoise && !MGSPEC_HAS(MGSPEC_HEIGHT_NOISE)))
     {
         // 高さテクスチャ：4 サンプルを展開して同時にフェッチする（テクスチャ読み取りだけなので DXIL は小さい）。
         Texture2D heightTexture = LoadMaterialTexture(heightIndex);
         float2 texels;
         const float lod = ParallaxHeightLod(heightTexture, uvDx, uvDy, texels);
-        e = max(1.0f / texels, footprint);
+        const float2 e = max(1.0f / texels, footprint);
+        float4 samples;
         samples.x = 1.0f - SampleParallaxDepthLevel(heightTexture, materialUv - float2(e.x, 0.0f), lod, materialSampler);
         samples.y = 1.0f - SampleParallaxDepthLevel(heightTexture, materialUv + float2(e.x, 0.0f), lod, materialSampler);
         samples.z = 1.0f - SampleParallaxDepthLevel(heightTexture, materialUv - float2(0.0f, e.y), lod, materialSampler);
         samples.w = 1.0f - SampleParallaxDepthLevel(heightTexture, materialUv + float2(0.0f, e.y), lod, materialSampler);
+        heightSlope = float2(samples.y - samples.x, samples.w - samples.z) / (2.0f * e);
     }
     else
     {
-        e = max(0.00001.xx, footprint);
-        // A single call site avoids duplicating the entire noise evaluator four times in DXIL.
-        [loop] for (uint i = 0; i < 4; ++i)
-        {
-            float2 offset = i < 2 ? float2((i == 0 ? -1 : 1) * e.x, 0) : float2(0, (i == 2 ? -1 : 1) * e.y);
-            samples[i] = 1.0f - SampleParallaxDepth(noise, heightIndex, materialUv + offset, uvDx, uvDy, materialSampler);
-        }
+        // ノイズの高さは Scalar そのもの（SampleParallaxDepth = 1 - Scalar）。勾配は自動微分か中心差分で求める
+        heightSlope = ProceduralTexture::Slope(noise, materialUv, max(0.00001.xx, footprint));
     }
     float scale = normalNoise ? noise.NormalStrength * material.Surface.x / 256.0f : clamp(material.Parallax.x, 0.0f, 0.2f);
-    float2 slope = float2(samples.y - samples.x, samples.w - samples.z) / (2.0f * e) * scale;
+    float2 slope = heightSlope * scale;
     float3 tangentNormal = normalize(float3(-slope.x, normalNoise ? slope.y : -slope.y, 1.0f));
     return ApplyNormalMapCommon(normal, worldPos, texCoord, tangentNormal);
 }

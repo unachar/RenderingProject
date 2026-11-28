@@ -596,13 +596,22 @@ void ApplyReflectionParallax(uint instance, ReflectionGeometry mesh, float3 p0, 
         normal = normalize(tangentNormal.x * tangent + tangentNormal.y * bitangent + tangentNormal.z * normal);
         return;
     }
-    float2 e = mesh.Noise[2].Width != 0 ? max(uvFootprint, 1e-5f).xx :
-               max(1.0f / float2(max(width, 1u), max(height, 1u)) * exp2(lod), 1e-5f);
-    float left = ReflectionHeight(instance, mesh.Noise[2], uv - float2(e.x, 0), lod);
-    float right = ReflectionHeight(instance, mesh.Noise[2], uv + float2(e.x, 0), lod);
-    float down = ReflectionHeight(instance, mesh.Noise[2], uv - float2(0, e.y), lod);
-    float up = ReflectionHeight(instance, mesh.Noise[2], uv + float2(0, e.y), lod);
-    float2 slope = float2(right - left, up - down) / (2.0f * e) * depthScale;
+    float2 heightSlope;
+    [branch] if (mesh.Noise[2].Width != 0)
+    {
+        // ノイズの高さは Scalar そのもの。勾配は自動微分か中心差分で求める
+        heightSlope = ProceduralTexture::Slope(mesh.Noise[2], uv, max(uvFootprint, 1e-5f).xx);
+    }
+    else
+    {
+        float2 e = max(1.0f / float2(max(width, 1u), max(height, 1u)) * exp2(lod), 1e-5f);
+        float left = ReflectionHeight(instance, mesh.Noise[2], uv - float2(e.x, 0), lod);
+        float right = ReflectionHeight(instance, mesh.Noise[2], uv + float2(e.x, 0), lod);
+        float down = ReflectionHeight(instance, mesh.Noise[2], uv - float2(0, e.y), lod);
+        float up = ReflectionHeight(instance, mesh.Noise[2], uv + float2(0, e.y), lod);
+        heightSlope = float2(right - left, up - down) / (2.0f * e);
+    }
+    float2 slope = heightSlope * depthScale;
     float3 tangentNormal = normalize(float3(-slope, 1.0f));
     float3 mapped = tangentNormal.x * tangent + tangentNormal.y * bitangent + tangentNormal.z * normal;
     normal = dot(mapped, mapped) > 1e-8f ? normalize(mapped) : normal;

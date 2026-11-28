@@ -7,6 +7,49 @@
 #define MG_NOISE_OCTAVE_LOOP [loop]
 #endif
 
+// Slang の自動微分で勾配版を生成するとき（shader/slang/ProceduralTextureGradient.slang）だけ意味を持つ。
+// NOISE_DIFFERENTIABLE: 微分する関数の印。DXC でコンパイルするときは空。
+// NOISE_BAND_LIMIT_DERIVATIVE: 値はそのままで、導関数だけを帯域制限する。cycles は半ステップあたりの周期数。
+//   中心差分 (f(x+e) - f(x-e)) / 2e は周波数 k の成分を sinc(2πke) 倍にするので、勾配版も同じ減衰を掛けて揃える。
+#ifndef NOISE_DIFFERENTIABLE
+#define NOISE_DIFFERENTIABLE
+#endif
+// NOISE_NO_DIFF: 微分しない float 引数の印（Slang の no_diff）。DXC では空。
+#ifndef NOISE_NO_DIFF
+#define NOISE_NO_DIFF
+#endif
+// NOISE_NO_DIFF_VALUE: 導関数が 0 の式（floor など）の印（Slang の no_diff(式)）。DXC では式そのもの。
+#ifndef NOISE_NO_DIFF_VALUE
+#define NOISE_NO_DIFF_VALUE(expression) (expression)
+#endif
+// NOISE_DIFF_MAX_ITERS: 回数が実行時に決まるループの上限（Slang の [MaxIters(n)]）。DXC では空。
+#ifndef NOISE_DIFF_MAX_ITERS
+#define NOISE_DIFF_MAX_ITERS(count)
+#endif
+// NOISE_DIFF_UNROLL: [unroll] のループを Slang 側でも展開させる（[ForceUnroll]）。生成された HLSL では
+//   ループ属性が落ちるため、展開しないと局所配列（格子の角など）が動的インデックスのままスクラッチに置かれる。DXC では空。
+#ifndef NOISE_DIFF_UNROLL
+#define NOISE_DIFF_UNROLL
+#endif
+// NOISE_SMOOTH_DIFFERENTIABLE: Smooth（smoothstep）の印。勾配版では、画素幅の割線を返す専用の導関数を付ける。DXC では空。
+#ifndef NOISE_SMOOTH_DIFFERENTIABLE
+#define NOISE_SMOOTH_DIFFERENTIABLE
+#endif
+// NOISE_CREASE_MIN / NOISE_CREASE_MAX: a <= b が分かっている 2 値の小さい方 / 大きい方。値は a / b そのもの。
+//   勾配版では、Worley の F1 と F2 が入れ替わる折れ目で、導関数を画素幅の割線にする（min / max の滑らかな導関数）。
+#ifndef NOISE_CREASE_MIN
+#define NOISE_CREASE_MIN(a, b) (a)
+#define NOISE_CREASE_MAX(a, b) (b)
+#endif
+// NOISE_SATURATE_RANGE: saturate(x)。mayClip = false は「x は作りから [0, 1] に収まり、丸めの保険でしかない」の印。
+//   勾配版では、そのときだけ割線ではなく普通の微分にする（割線は線形外挿で、はみ出さない値もはみ出すと見なすため）。
+#ifndef NOISE_SATURATE_RANGE
+#define NOISE_SATURATE_RANGE(x, mayClip) saturate(x)
+#endif
+#ifndef NOISE_BAND_LIMIT_DERIVATIVE
+#define NOISE_BAND_LIMIT_DERIVATIVE(value, cycles) (value)
+#endif
+
 // Include-only noise library. No shader entry point or resource bindings.
 // File-global, compile-time constants shared by all noise hash implementations.
 // Preserve these exact values: changing them changes generated noise patterns.
@@ -119,12 +162,14 @@ namespace TextureNoise
         return int3(Wrap(cell.x, period), Wrap(cell.y, period), Wrap(cell.z, period));
     }
 
+    NOISE_SMOOTH_DIFFERENTIABLE
     float Smooth(float a, float b, float value)
     {
         float t = saturate((value - a) / max(b - a, 1e-6));
         return t * t * (3 - 2 * t);
     }
 
+    NOISE_DIFFERENTIABLE
     float GradientDot(uint h, float3 p)
     {
         switch (h % 12)
@@ -156,6 +201,7 @@ namespace TextureNoise
         }
     }
 
+    NOISE_DIFFERENTIABLE
     float2 Worley(float3 p, uint seed, int period)
     {
         int3 cell = (int3) floor(p);
@@ -189,9 +235,11 @@ namespace TextureNoise
                 }
             }
         }
+        distances = float2(NOISE_CREASE_MIN(distances.x, distances.y), NOISE_CREASE_MAX(distances.x, distances.y));
         return sqrt(distances);
     }
 
+    NOISE_DIFFERENTIABLE
     float LatticeBasisNoise(uint basis, float3 p, uint seed, int period)
     {
         if (basis == BasisWorley || basis == BasisCellEdge)
@@ -206,6 +254,7 @@ namespace TextureNoise
         float3 fade = local * local * local * (local * (local * 6 - 15) + 10);
         float corners[8];
         [unroll]
+        NOISE_DIFF_UNROLL
         for (int index = 0; index < 8; ++index)
         {
             int3 offset = int3(index & 1, (index >> 1) & 1, (index >> 2) & 1);
@@ -218,6 +267,7 @@ namespace TextureNoise
         return basis == BasisValue ? value : clamp(value * 0.95, -1, 1);
     }
 
+    NOISE_DIFFERENTIABLE
     float Fade(float t)
     {
         return t * t * t * (t * (t * 6 - 15) + 10);
@@ -228,11 +278,13 @@ namespace TextureNoise
         return Hash3(int3(x, y, z), seed);
     }
 
+    NOISE_DIFFERENTIABLE
     float Perlin(float x, float y, float z, uint seed, int period)
     {
         return LatticeBasisNoise(BasisPerlin, float3(x, y, z), seed, period);
     }
 
+    NOISE_DIFFERENTIABLE
     float ValueNoise(float x, float y, float z, uint seed, int period)
     {
         return LatticeBasisNoise(BasisValue, float3(x, y, z), seed, period);
@@ -240,6 +292,7 @@ namespace TextureNoise
 
     // Compact kernels share a bounded neighborhood and wrapped *hashes*, not wrapped
     // offsets: this is essential to preserve both continuity and tileability.
+    NOISE_DIFFERENTIABLE
     float SimplexRaw(float x, float y, float z, uint seed)
     {
         const float skew = (x + y + z) / 3.0f;
@@ -270,6 +323,7 @@ namespace TextureNoise
         return clamp(32.0f * sum, -1.0f, 1.0f);
     }
 
+    NOISE_DIFFERENTIABLE
     float Simplex(float x, float y, float z, uint seed, int period)
     {
         if (period <= 0)
@@ -278,9 +332,9 @@ namespace TextureNoise
         }
         // Blend translated simplex fields with quintic weights. Skewed simplex
         // lattice coordinates cannot be wrapped as Cartesian lattice cells.
-        const float px = x - floor(x / period) * period;
-        const float py = y - floor(y / period) * period;
-        const float pz = z - floor(z / period) * period;
+        const float px = x - NOISE_NO_DIFF_VALUE(floor(x / period)) * period;
+        const float py = y - NOISE_NO_DIFF_VALUE(floor(y / period)) * period;
+        const float pz = z - NOISE_NO_DIFF_VALUE(floor(z / period)) * period;
         const float u = Fade(px / period), v = Fade(py / period), w = Fade(pz / period);
         float sum = 0;
         [loop]
@@ -300,6 +354,7 @@ namespace TextureNoise
         return sum;
     }
 
+    NOISE_DIFFERENTIABLE
     float VoronoiCell(float x, float y, float z, uint seed, int period)
     {
         const int ix = int(floor(x)), iy = int(floor(y));
@@ -368,6 +423,7 @@ namespace TextureNoise
         return Unit(Hash(nearestHash ^ NoiseHashConstants::CellValueSeed)) * 2 - 1;
     }
 
+    NOISE_DIFFERENTIABLE
     float Flow(float x, float y, float z, uint seed, int period, float phase)
     {
         const int ix = int(floor(x)), iy = int(floor(y));
@@ -396,6 +452,7 @@ namespace TextureNoise
         return clamp(sum * 0.95f, -1.0f, 1.0f);
     }
 
+    NOISE_DIFFERENTIABLE
     float3 PerlinDerivative(float3 p, uint seed, int period)
     {
         const int3 cell = int3(floor(p));
@@ -428,6 +485,7 @@ namespace TextureNoise
         return derivative * 0.95f;
     }
 
+    NOISE_DIFFERENTIABLE
     float3 CurlVector(float x, float y, float z, uint seed, int period)
     {
         // Curl of three independent scalar potentials.
@@ -439,6 +497,7 @@ namespace TextureNoise
         return float3(gradientZ.y - gradientY.z, gradientX.z - gradientZ.x, gradientY.x - gradientX.y);
     }
 
+    NOISE_DIFFERENTIABLE
     float Spectral(float x, float y, float z, uint seed, int period, bool harmonic)
     {
         const float tau = 6.28318530718f;
@@ -455,9 +514,9 @@ namespace TextureNoise
             float c = Unit(Hash(h ^ NoiseHashConstants::FeatureSeedZ)) * 2 - 1;
             if (period > 0)
             {
-                a = floor(a * period + 0.5f) / period;
-                b = floor(b * period + 0.5f) / period;
-                c = floor(c * period + 0.5f) / period;
+                a = NOISE_NO_DIFF_VALUE(floor(a * period + 0.5f)) / period;
+                b = NOISE_NO_DIFF_VALUE(floor(b * period + 0.5f)) / period;
+                c = NOISE_NO_DIFF_VALUE(floor(c * period + 0.5f)) / period;
                 if (a == 0 && b == 0 && c == 0)
                 {
                     a = 1.0f / period;
@@ -472,6 +531,7 @@ namespace TextureNoise
         return sum / norm;
     }
 
+    NOISE_DIFFERENTIABLE
     float CompactWavelet(float r2)
     {
         // Laplacian of the compact radial bump (1-r^2)^5 in 3D, rescaled.
@@ -480,6 +540,7 @@ namespace TextureNoise
         return t * t * t * (1.0f - (11.0f / 3.0f) * r2);
     }
 
+    NOISE_DIFFERENTIABLE
     float KernelNoise(uint basis, float x, float y, float z, uint seed, int period, float direction, float anisotropy,
                       float kernelFrequency, float phase)
     {
@@ -567,6 +628,7 @@ namespace TextureNoise
         return real / (1.0f + abs(real));
     }
 
+    NOISE_DIFFERENTIABLE
     float BasisNoiseConfigured(uint basis, float x, float y, float z, uint seed, int period, float direction,
                                float anisotropy, float kernelFrequency, float phase)
     {
@@ -610,7 +672,7 @@ namespace TextureNoise
                     const float tau = 6.28318530718f;
                     const float offset = Unit(Hash(seed));
                     const float v = y + offset;
-                    const float chevronWave = abs((v - floor(v)) * 2 - 1);
+                    const float chevronWave = abs((v - NOISE_NO_DIFF_VALUE(floor(v))) * 2 - 1);
                     return sin(tau * (x + chevronWave + offset + phase / tau));
                 }
             case BasisLatticeFree:
@@ -625,6 +687,7 @@ namespace TextureNoise
         }
     }
 
+    NOISE_DIFFERENTIABLE
     float BasisNoise(uint basis, float3 p, uint seed, int period)
     {
         return BasisNoiseConfigured(basis, p.x, p.y, p.z, seed, period, 0, 4, 2, 0);
@@ -634,12 +697,15 @@ namespace TextureNoise
     // FBm だけ、1 画素に 1 周期以上入るオクターブは平均（0）に置き換えて評価を省く（0.5〜1 周期でフェード）。
     // 勾配ノイズの平均は 0 なので、画素内で平均した値と同じになり、ちらつき（エイリアス）も減る。
     // 正規化（norm）には全オクターブの振幅を足すので、明るさは変わらない
+    // derivativeFootprint：勾配版（自動微分）だけが使う、中心差分の半ステップ（p 単位）。値には影響しない
+    NOISE_DIFFERENTIABLE
     float FractalSum(float3 p, uint basis, uint fractal, uint seed, bool tileable, NoiseSettings settings,
-                     float footprint = 0.0f)
+                     NOISE_NO_DIFF float footprint = 0.0f,
+                     NOISE_NO_DIFF float derivativeFootprint = 0.0f)
     {
         float frequency = max(settings.Frequency, 0.001);
         // CPU round uses half-away-from-zero; tile frequencies are positive.
-        float lacunarity = tileable ? max(1.0, floor(settings.Lacunarity + 0.5)) : settings.Lacunarity;
+        float lacunarity = tileable ? max(1.0, NOISE_NO_DIFF_VALUE(floor(settings.Lacunarity + 0.5))) : settings.Lacunarity;
         float amplitude = 1;
         float sum = 0;
         float norm = 0;
@@ -647,6 +713,7 @@ namespace TextureNoise
         // Keep the full basis evaluator at one call site, including unfractalized noise.
         int octaveCount = fractal == FractalNone ? 1 : clamp(settings.Octaves, 1, 12);
         MG_NOISE_OCTAVE_LOOP
+        NOISE_DIFF_MAX_ITERS(12)
         for (int octave = 0; octave < octaveCount; ++octave)
         {
             int period = tileable ? max(1, (int) floor(frequency + 0.5)) : 0;
@@ -666,6 +733,7 @@ namespace TextureNoise
             float n =
                 BasisNoiseConfigured(basis, p.x * scale, p.y * scale, p.z * scale, Hash(seed + octave * int(NoiseHashConstants::SpectralWaveStride)), period,
                                      settings.Direction, settings.Anisotropy, settings.KernelFrequency, settings.Phase);
+            n = NOISE_BAND_LIMIT_DERIVATIVE(n, scale * derivativeFootprint);
             switch (fractal)
             {
                 case FractalRidged:
@@ -725,7 +793,9 @@ namespace TextureNoise
         }
     }
 
-    float Noise(float3 p, uint basis, uint fractal, uint seed, NoiseSettings settings, float footprint = 0.0f)
+    NOISE_DIFFERENTIABLE
+    float Noise(float3 p, uint basis, uint fractal, uint seed, NoiseSettings settings, NOISE_NO_DIFF float footprint = 0.0f,
+                NOISE_NO_DIFF float derivativeFootprint = 0.0f)
     {
         bool tileable = settings.Tileable != 0;
         bool domainWarp = fractal == FractalDomainWarp;
@@ -734,6 +804,7 @@ namespace TextureNoise
         float result = 0;
         // Share the basis evaluator across the two warp samples and the final sample.
         MG_NOISE_OCTAVE_LOOP
+        NOISE_DIFF_MAX_ITERS(3)
         for (int sampleIndex = 0; sampleIndex < sampleCount; ++sampleIndex)
         {
             float3 position = p;
@@ -757,7 +828,7 @@ namespace TextureNoise
                     position += float3(warp.x, warp.y, (warp.x - warp.y) * 0.5) * scale;
                 }
             }
-            result = FractalSum(position, basis, sampleFractal, sampleSeed, tileable, settings, footprint);
+            result = FractalSum(position, basis, sampleFractal, sampleSeed, tileable, settings, footprint, derivativeFootprint);
             if (sampleIndex == 0)
             {
                 warp.x = result * 2 - 1;
