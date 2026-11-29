@@ -16,14 +16,17 @@
 #include <chrono>
 #include "materialgraph.h"
 #include "materialgraphcompiler.h"
+#include "materialgraphevaluator.h"
 #include "materialgraphshader.h"
 #include "frameconstants.h"
+#include "../../shader/hlsl/NeuralDisplacement.hlsli"
 
 namespace
 {
     unordered_map<AssetHandle, unique_ptr<MaterialRuntime>> runtimes;
     AssetRegistry registry;
     bool sceneHasAssets = false;
+    bool neuralMaterialsEnabled = true;
 
     // 直前に引いたランタイムを覚えておく（同じマテリアルを続けて引くことが多い描画ループ向け）。
     // ランタイムは unique_ptr で保持され、Shutdown 以外では消えない。Shutdown で世代を進めて無効化する。
@@ -354,6 +357,164 @@ void MaterialManager::UpdateBinding(MaterialRuntime& runtime, const MaterialAsse
 // ---------------------------------------------------------------------------------------------
 namespace
 {
+    void FitNeuralDisplacement(const MaterialGraph& graph, uint64_t target, const MaterialGraphVm::Program& program,
+                               std::vector<std::array<float, 4>>& texels)
+    {
+        constexpr int side = NEURAL_DISPLACEMENT_SIDE;
+        constexpr int trainingSize = 16;
+        constexpr double pi = 3.14159265358979323846;
+        if (program.UsesTime || program.UsesView || program.Instructions > 128 ||
+            texels.size() + side > MaterialGraphVm::kMaxTexels)
+        {
+            return;
+        }
+
+        MaterialGraphEval::Topology topology;
+        MaterialGraphEval::BuildTopology(graph, topology);
+        const auto targetIndex = topology.Index.at(target);
+        if (topology.Spatial[targetIndex] || topology.TimeDependent[targetIndex] || topology.ViewDependent[targetIndex])
+        {
+            return;
+        }
+        // CPU fitting is limited to operations with matching CPU and VM semantics.
+        std::vector<bool> visited(graph.Nodes.size());
+        std::vector<size_t> pending{targetIndex};
+        while (!pending.empty())
+        {
+            const size_t index = pending.back();
+            pending.pop_back();
+            if (visited[index])
+            {
+                continue;
+            }
+            visited[index] = true;
+            const auto& node = graph.Nodes[index];
+            if (node.Texture != 0)
+            {
+                return;
+            }
+            using Kind = MaterialNodeKind;
+            switch (node.Kind)
+            {
+                case Kind::ConvertToTexture:
+                case Kind::Constant:
+                case Kind::Constant2Vector:
+                case Kind::Constant3Vector:
+                case Kind::Constant4Vector:
+                case Kind::ScalarParameter:
+                case Kind::VectorParameter:
+                case Kind::ColorParameter:
+                case Kind::UV:
+                case Kind::TextureCoordinate:
+                case Kind::Add:
+                case Kind::Subtract:
+                case Kind::Multiply:
+                case Kind::Lerp:
+                case Kind::Saturate:
+                case Kind::OneMinus:
+                case Kind::Sine:
+                case Kind::Cosine:
+                case Kind::Swizzle:
+                case Kind::Reroute:
+                    break;
+                default:
+                    return;
+            }
+            for (size_t pin = 0; pin < node.InputPins.size(); ++pin)
+            {
+                const int32_t source = topology.Inputs[topology.InputOffset[index] + pin].Node;
+                if (source >= 0)
+                {
+                    pending.push_back(static_cast<size_t>(source));
+                }
+            }
+        }
+
+        MaterialGraphEval::Evaluator evaluator(graph, topology, {});
+        const auto height = [&](double u, double v) {
+            MaterialGraphEval::Context context;
+            context.UV[0] = static_cast<float>(u);
+            context.UV[1] = static_cast<float>(v);
+            evaluator.Reset(context);
+            return std::clamp(evaluator.Node(targetIndex).V[0], 0.0f, 1.0f);
+        };
+        const auto features = [&](double uv) {
+            return std::array<double, side>{1.0, std::cos(pi * uv), std::cos(2.0 * pi * uv), std::cos(3.0 * pi * uv)};
+        };
+        std::array<std::array<double, side>, side> fit{};
+        for (int y = 0; y < trainingSize; ++y)
+        {
+            const double v = (y + 0.5) / trainingSize;
+            const auto fy = features(v);
+            for (int x = 0; x < trainingSize; ++x)
+            {
+                const double u = (x + 0.5) / trainingSize;
+                const double h = height(u, v);
+                const auto fx = features(u);
+                for (int j = 0; j < side; ++j)
+                {
+                    for (int i = 0; i < side; ++i)
+                    {
+                        fit[j][i] += h * fx[i] * fy[j];
+                    }
+                }
+            }
+        }
+        std::array<std::array<float, 4>, side> rows{};
+        for (int j = 0; j < side; ++j)
+        {
+            for (int i = 0; i < side; ++i)
+            {
+                rows[j][i] = static_cast<float>(fit[j][i] * (i ? 2 : 1) * (j ? 2 : 1) /
+                                                (trainingSize * trainingSize));
+                if (!std::isfinite(rows[j][i]))
+                {
+                    return;
+                }
+            }
+        }
+        const auto predict = [&](double u, double v) {
+            const auto fx = features(u);
+            const auto fy = features(v);
+            double h = 0;
+            for (int j = 0; j < side; ++j)
+            {
+                for (int i = 0; i < side; ++i)
+                {
+                    h += rows[j][i] * fx[i] * fy[j];
+                }
+            }
+            return h;
+        };
+        // Validate the derivatives used for shading on a grid distinct from training.
+        for (double step : {static_cast<double>(NEURAL_DISPLACEMENT_STEP_MIN), 1.0 / 512.0,
+                            static_cast<double>(NEURAL_DISPLACEMENT_STEP_MAX)})
+        {
+            constexpr int grid = 24;
+            for (int y = 0; y < grid; ++y)
+            {
+                const double v = y * (1.0 - step) / (grid - 1);
+                for (int x = 0; x < grid; ++x)
+                {
+                    const double u = x * (1.0 - step) / (grid - 1);
+                    const double actual = height(u, v);
+                    const double fitted = predict(u, v);
+                    const double expectedU = (height(u + step, v) - actual) / step;
+                    const double expectedV = (height(u, v + step) - actual) / step;
+                    const double error = std::hypot((predict(u + step, v) - fitted) / step - expectedU,
+                                                    (predict(u, v + step) - fitted) / step - expectedV);
+                    if (!std::isfinite(error) || std::abs(actual - fitted) > 0.002 ||
+                        error > 0.035 + 0.05 * std::hypot(expectedU, expectedV))
+                    {
+                        return;
+                    }
+                }
+            }
+        }
+        texels[0][3] = static_cast<float>(static_cast<uint32_t>(texels[0][3]) | NEURAL_DISPLACEMENT_FLAG);
+        texels.insert(texels.end(), rows.begin(), rows.end());
+    }
+
     void DisableDetailProgram(MaterialRuntime& runtime)
     {
         if (runtime.DetailProgramPublished)
@@ -451,6 +612,7 @@ namespace
         if (!texels.empty())
         {
             texels[0][0] = graph.Settings.BakeTime;
+            FitNeuralDisplacement(heightGraph, target, program, texels);
         }
         TextureManager::UpdateDataTexture(runtime.DetailProgramSrv, 0, std::move(texels));
         runtime.DetailProgramHash = program.Hash;
@@ -462,6 +624,7 @@ namespace
 
     void DisableGraphProgram(MaterialRuntime& runtime)
     {
+        runtime.NeuralGraph.reset();
         runtime.GraphActive = false;
         runtime.GraphProgramHash = 0;
         runtime.GraphSpecializationKey = 0;
@@ -481,6 +644,28 @@ namespace
             runtime.GraphPublished = false;
             runtime.Binding.GraphProgramID = -1;
             ++runtime.Revision; // マテリアル定数（AssetTextures.w）を作り直す
+        }
+    }
+}
+
+bool MaterialManager::GetNeuralMaterialsEnabled()
+{
+    return neuralMaterialsEnabled;
+}
+
+void MaterialManager::SetNeuralMaterialsEnabled(bool enabled)
+{
+    if (neuralMaterialsEnabled == enabled)
+    {
+        return;
+    }
+    neuralMaterialsEnabled = enabled;
+    for (auto& [handle, runtime] : runtimes)
+    {
+        const auto graph = runtime->NeuralGraph;
+        if (graph)
+        {
+            SetGraphProgram(handle, graph.get());
         }
     }
 }
@@ -580,6 +765,19 @@ void MaterialManager::SetGraphProgram(AssetHandle handle, const MaterialGraph* g
     uint64_t neuralHash = 0;
     if (material.Surface != MaterialSurface::Masked && !program.UsesTime && !program.UsesView)
         neuralHash = NeuralMaterial::AppendModel(MaterialManager::Registry().Resolve(handle), *graph, uploadTexels);
+    if (!neuralHash)
+    {
+        runtime.NeuralGraph.reset();
+    }
+    else if (runtime.NeuralGraph.get() != graph)
+    {
+        runtime.NeuralGraph = std::make_shared<MaterialGraph>(*graph);
+    }
+    if (neuralHash && !neuralMaterialsEnabled)
+    {
+        uploadTexels = program.Texels;
+        neuralHash = 0;
+    }
     const uint64_t effectiveHash = program.Hash ^ neuralHash;
     if (runtime.GraphActive && runtime.GraphProgramHash == effectiveHash)
     {
@@ -663,10 +861,22 @@ void MaterialManager::SetGraphProgram(AssetHandle handle, const MaterialGraph* g
     runtime.GraphActive = true;
 }
 
+static float s_GraphTimeOverride = -1.0f;
+static float s_GraphFrameTime = 0.0f;
+static bool s_AnimatedGraphInUse = false;
+
+void MaterialManager::SetGraphTimeOverride(float seconds)
+{
+    s_GraphTimeOverride = seconds;
+}
+
 float MaterialManager::GraphTime()
 {
-    static const auto start = std::chrono::steady_clock::now();
-    return std::chrono::duration<float>(std::chrono::steady_clock::now() - start).count();
+    if (s_GraphTimeOverride >= 0.0f)
+    {
+        return s_GraphTimeOverride;
+    }
+    return s_GraphFrameTime;
 }
 
 bool MaterialManager::GetDynamicEmissionSource(AssetHandle handle, DynamicEmissionSource& source)
@@ -713,7 +923,11 @@ void MaterialManager::MarkUsed(AssetHandle handle)
 void MaterialManager::UpdateGraphPrograms()
 {
     ++graphFrame;
+    s_AnimatedGraphInUse = false;
     MaterialGraphSpecialization::Update();
+    // GPU プログラムとエディターのプレビューで、このフレームの時刻を共有する。
+    static const auto start = std::chrono::steady_clock::now();
+    s_GraphFrameTime = std::chrono::duration<float>(std::chrono::steady_clock::now() - start).count();
     const float time = GraphTime();
     for (auto& [handle, runtimePointer] : runtimes)
     {
@@ -775,11 +989,17 @@ void MaterialManager::UpdateGraphPrograms()
         // 時刻の書き込みは、最近描画で使われたマテリアルだけに行う（未使用マテリアルのコピーを毎フレーム記録しない）。
         if (runtime.GraphUsesTime && graphFrame <= runtime.GraphLastUsedFrame + kGraphIdleFrames)
         {
+            s_AnimatedGraphInUse = true;
             auto header = runtime.GraphHeader;
             header[0] = time;
             TextureManager::UpdateDataTexture(runtime.GraphProgramSrv, 0, {header});
         }
     }
+}
+
+bool MaterialManager::IsAnimatedGraphInUse()
+{
+    return s_AnimatedGraphInUse;
 }
 
 int MaterialManager::ResolveGraphTexture(AssetHandle texture, MaterialSamplerType sampler)
@@ -840,7 +1060,7 @@ void MaterialManager::CollectSpecializedGraphs(std::vector<SpecializedGraph>& gr
             continue;
         }
         graphs.push_back({handle, offset + 1u, runtime.GraphSpecializationKey, runtime.GraphValueKey,
-                          runtime.GraphValuesStable, SpecializationFeatures(runtime)});
+                          runtime.GraphValuesStable, SpecializationFeatures(runtime), runtime.GraphUsesTime});
     }
 }
 

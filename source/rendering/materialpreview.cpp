@@ -1109,6 +1109,7 @@ void MaterialPreview::Render()
     {
         TextureManager::TouchTexture(preview.EnvironmentTexture); // ストリーミングで高解像度のミップを保つ。
     }
+    MaterialManager::MarkUsed(runtime);
     const auto vertices = preview.DisplacementView(runtime.Editing);
     RenderPreview(preview, runtime.Binding, 0, 0, 0, 1, nullptr, nullptr, false, false, {}, &vertices);
 }

@@ -78,6 +78,9 @@ compile_commands.json
 
 !packages/
 !packages/**
+/packages/Microsoft.Direct3D.D3D12.1.722.1-preview/
+/packages/Microsoft.Direct3D.DXC.1.10.2605.37-preview/
+/packages/Slang.2026.23/
 
 vcpkg_installed/
 

@@ -433,6 +433,8 @@ void ImGuiManager::DrawTransformGizmo()
     XMFLOAT4X4 projectionMatrix{};
     XMStoreFloat4x4(&viewMatrix, view);
     XMStoreFloat4x4(&projectionMatrix, proj);
+    // ギズモの描画とマウス判定は、時間 AA のサブピクセルジッターを除いた投影で行う。
+    SceneDepth::SetProjectionJitter(projectionMatrix, {0.0f, 0.0f});
 
     auto& transform = ComponentManager::GetComponentUnchecked<TransformComponent>(m_SelectedEntity);
     const TransformComponent beforeTransform = transform;

@@ -25,6 +25,8 @@ class Raytracing
         bool AmbientOcclusion = true;
         bool Reflections = true;
         bool Denoise = true;
+        bool NeuralRaySampling = false;
+        bool NeuralGiVisibility = false;
         bool StableNrdProfile = true;
         bool StableSampling = true;
         DenoiserType RadianceDenoiser = DenoiserType::Nrd;
@@ -83,6 +85,8 @@ class Raytracing
     static bool IsActive();
     static const char* GetStatus();
     static Settings& GetSettings();
+    static bool NeuralRaySamplingEnabled();
+    static bool NeuralGiVisibilityEnabled();
     static D3D12_GPU_DESCRIPTOR_HANDLE GetResultSrv();
     static ID3D12Resource* GetResultResource();
     static XMFLOAT4 GetSunDirection();

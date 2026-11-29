@@ -42,6 +42,36 @@ class GPUDrivenRenderer
     static void Draw(ID3D12GraphicsCommandList* commands);
     static bool ResolveVisibility(ID3D12GraphicsCommandList* commands, D3D12_GPU_DESCRIPTOR_HANDLE visibility,
                                   D3D12_GPU_DESCRIPTOR_HANDLE depthSrv, UINT width, UINT height);
+
+    // 表示解像度のマテリアル再評価（GPUDrivenDisplayDetailCS.hlsl）の入力。
+    // TSR が検出した明滅やアニメーションに応じて、Output を表示画素の位置で評価した色へ寄せる。
+    struct DisplayMaterialDetailInputs
+    {
+        ID3D12Resource* Output = nullptr; // 表示解像度・UAV 可
+        D3D12_RESOURCE_STATES OutputState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        ID3D12Resource* TsrHistory = nullptr; // 表示解像度。アルファに TSR の履歴状態
+        D3D12_RESOURCE_STATES TsrHistoryState = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        ID3D12Resource* TsrDetailHistory = nullptr; // 表示解像度、NON_PIXEL_SHADER_RESOURCE
+        ID3D12Resource* TsrPreviousHistory = nullptr; // 前フレームの表示解像度の履歴色、NON_PIXEL_SHADER_RESOURCE
+        // 内部解像度（どれも PIXEL_SHADER_RESOURCE で渡す）
+        ID3D12Resource* InternalBaseColor = nullptr;
+        ID3D12Resource* InternalEmission = nullptr;
+        ID3D12Resource* InternalDepth = nullptr; // G-buffer の深度（R32_FLOAT、逆 Z）。ラスター版で使う
+        ID3D12Resource* InternalDisplayColor = nullptr; // TSR の入力（内部解像度・表示変換後）
+        ID3D12Resource* Visibility = nullptr;
+        D3D12_GPU_DESCRIPTOR_HANDLE VisibilitySrv{};
+        ID3D12Resource* SceneLighting = nullptr; // 照明結果（後処理の前）
+        D3D12_GPU_DESCRIPTOR_HANDLE SceneLightingSrv{};
+        UINT FrameSlot = 0;
+        XMFLOAT2 JitterUv{}; // このフレームのジッター（正規化 UV、+Y 下向き。TSR と同じ値）
+        float Strength = 1.0f;
+        float Exposure = 1.0f;
+    };
+    // Visibility 解決が走ったフレームは Visibility バッファの三角形を使う。ラスター G-buffer のフレームは、
+    // 必要な画素の三角形 ID を表示解像度で描き直す。
+    // 何もしなかったときは false。
+    static bool ResolveDisplayMaterialDetail(ID3D12GraphicsCommandList* commands,
+                                             const DisplayMaterialDetailInputs& inputs);
     static void DrawSecondPass(ID3D12GraphicsCommandList* commands);
     static void DrawVelocity(ID3D12GraphicsCommandList* commands);
     static void BuildHiZ(ID3D12GraphicsCommandList* commands);

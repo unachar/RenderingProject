@@ -31,6 +31,54 @@ class TemporalUpscaler final
         return s_InputTaa;
     }
 
+    static bool IsNeuralAssistEnabled()
+    {
+        return s_NeuralAssist;
+    }
+
+    static void SetNeuralAssistEnabled(bool enabled)
+    {
+        if (s_NeuralAssist != enabled)
+        {
+            Invalidate();
+        }
+        s_NeuralAssist = enabled;
+    }
+
+    // 補助 MLP のファインチューニング用データ取得（検証ハーネス専用）。
+    // 有効な間は補助ありの PSO に TSR_NEURAL_CAPTURE を付け、出力画素ごとのレコードを書き出す。
+    static void SetNeuralCaptureEnabled(bool enabled)
+    {
+        if (s_NeuralCapture != enabled)
+        {
+            // 記録済みのコマンドが使う PSO を解放しないよう、GPU の完了を待つ。
+            GraphicsDevice::WaitForGpuIdle();
+            s_NeuralPso = {};
+            s_NeuralCompileAttempted = {};
+            Invalidate();
+        }
+        s_NeuralCapture = enabled;
+    }
+
+    // レコードは出力画素ごとに kNeuralCaptureStride 個の float4。状態は COMMON（暗黙の昇格で UAV として使う）。
+    static ID3D12Resource* GetNeuralCaptureBuffer()
+    {
+        return s_CaptureBuffer.Get();
+    }
+
+    static UINT64 GetNeuralCaptureBytes()
+    {
+        return UINT64(s_CaptureWidth) * s_CaptureHeight * kNeuralCaptureStride * sizeof(XMFLOAT4);
+    }
+
+    static constexpr UINT kNeuralCaptureStride = 5;
+
+    // 参照画像の作成用に、ジッターの位相数を固定する（0 で通常の位相数）。
+    static void SetJitterPhaseCountOverride(UINT phaseCount)
+    {
+        s_JitterPhaseCountOverride = phaseCount;
+    }
+
     static bool IsDetailStabilityEnabled()
     {
         return s_DetailStability;
@@ -50,6 +98,43 @@ class TemporalUpscaler final
     static float& Sharpness()
     {
         return s_Sharpness;
+    }
+
+    // 表示解像度のマテリアル再評価（GPUDrivenRenderer::ResolveDisplayMaterialDetail）。
+    // 明滅する浅い角度の面やアニメーションする面を、表示画素の位置で評価し直す。
+    static bool& DisplayMaterialDetail()
+    {
+        return s_DisplayMaterialDetail;
+    }
+
+    // 細部の強さ（0 = 足さない、1 = 評価した差分をそのまま）
+    static float& DisplayMaterialDetailStrength()
+    {
+        return s_DisplayMaterialDetailStrength;
+    }
+
+    // 直前の Execute が書いた履歴色（表示解像度。アルファに履歴状態）。状態は NON_PIXEL_SHADER_RESOURCE。
+    static ID3D12Resource* GetLatestHistoryColor()
+    {
+        return s_Valid ? s_Color[s_Write ^ 1u].Get() : nullptr;
+    }
+
+    // x は現在の輝度、y は変化の方向と不安定度。状態は NON_PIXEL_SHADER_RESOURCE。
+    static ID3D12Resource* GetLatestDetailHistory()
+    {
+        return s_Valid ? s_Detail[s_Write ^ 1u].Get() : nullptr;
+    }
+
+    // Execute 直後、次の書き込み先にはひとつ前のフレームの履歴色が残っている。
+    static ID3D12Resource* GetPreviousHistoryColor()
+    {
+        return s_Valid ? s_Color[s_Write].Get() : nullptr;
+    }
+
+    // 直前の Execute で使ったジッター（正規化 UV、+Y 下向き）
+    static XMFLOAT2 GetLatestJitterUv()
+    {
+        return s_PreviousJitter;
     }
 
     // RCAS に渡す値（stops。0 = 最強、2 = ごく弱い）。Sharpness が 0 なら負（掛けない）。
@@ -120,7 +205,9 @@ class TemporalUpscaler final
         const float scaleY = float(GraphicsDevice::GetHeight()) / (std::max)(1u, GraphicsDevice::GetSceneHeight());
         const float scale = (std::max)(scaleX, scaleY);
         // The number of subpixel positions to cover grows with the upscale area.
-        const UINT phaseCount = static_cast<UINT>(std::clamp(8.f * scale * scale, 8.f, 384.f));
+        const UINT phaseCount = s_JitterPhaseCountOverride
+                                    ? s_JitterPhaseCountOverride
+                                    : static_cast<UINT>(std::clamp(8.f * scale * scale, 8.f, 384.f));
         const UINT phase = RendererState::m_TaaFrameIndex % phaseCount + 1;
         return {halton(phase, 2) - .5f, halton(phase, 3) - .5f};
     }
@@ -155,6 +242,10 @@ class TemporalUpscaler final
         s_Root.Reset();
         s_Pso.Reset();
         s_StaticDepthPso.Reset();
+        s_NeuralPso = {};
+        s_NeuralCompileAttempted = {};
+        s_CaptureBuffer.Reset();
+        s_CaptureWidth = s_CaptureHeight = 0;
         s_Width = s_Height = 0;
         s_Valid = false;
     }
@@ -220,6 +311,11 @@ class TemporalUpscaler final
             s_HistoryViewsReady[slot][write] = true;
         }
         uav(3, output, out.Format);
+        if (!BindNeuralCapture(device, cpu(kSrvCount + 4), UINT(out.Width), out.Height))
+        {
+            Invalidate();
+            return false;
+        }
 
         struct alignas(16) Constants
         {
@@ -261,10 +357,23 @@ class TemporalUpscaler final
         const bool sameDepthProjection = memcmp(&currentView, &previousView, sizeof(currentView)) == 0 &&
                                          XMVector4Equal(projectionColumns.r[2], previousProjectionColumns.r[2]) &&
                                          XMVector4Equal(projectionColumns.r[3], previousProjectionColumns.r[3]);
-        ID3D12PipelineState* pipeline = s_Pso.Get();
-        if (sameDepthProjection && s_StaticDepthPso)
+        const bool staticDepth = sameDepthProjection && s_StaticDepthPso;
+        ID3D12PipelineState* pipeline = staticDepth ? s_StaticDepthPso.Get() : s_Pso.Get();
+        if (s_NeuralAssist)
         {
-            pipeline = s_StaticDepthPso.Get();
+            const size_t variant = staticDepth ? 1 : 0;
+            if (!s_NeuralCompileAttempted[variant])
+            {
+                s_NeuralCompileAttempted[variant] = true;
+                if (!CreatePipeline(device, staticDepth, s_NeuralPso[variant], true))
+                {
+                    WriteGraphicsLog("Custom TSR: neural PSO unavailable (static depth=%d)\n", staticDepth);
+                }
+            }
+            if (s_NeuralPso[variant])
+            {
+                pipeline = s_NeuralPso[variant].Get();
+            }
         }
         XMStoreFloat4x4(&constants.InvCurrent, XMMatrixTranspose(XMMatrixInverse(nullptr, view * projection)));
         XMStoreFloat4x4(&constants.Previous, XMMatrixTranspose(XMLoadFloat4x4(&previousView) * previousProjection));
@@ -313,12 +422,56 @@ class TemporalUpscaler final
 
   private:
     static constexpr UINT kSrvCount = 7;
-    static constexpr UINT kUavCount = 4;
+    static constexpr UINT kUavCount = 5; // u4 は補助 MLP のデータ取得用。通常は null UAV。
 
-    static bool CreatePipeline(ID3D12Device* device, bool staticDepth, ComPtr<ID3D12PipelineState>& pipeline)
+    // u4 に取得バッファ、取得しないときは null UAV を置く。
+    static bool BindNeuralCapture(ID3D12Device* device, D3D12_CPU_DESCRIPTOR_HANDLE handle, UINT width, UINT height)
     {
+        D3D12_UNORDERED_ACCESS_VIEW_DESC view{};
+        view.Format = DXGI_FORMAT_UNKNOWN;
+        view.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+        view.Buffer.StructureByteStride = sizeof(XMFLOAT4);
+        if (!s_NeuralCapture)
+        {
+            view.Buffer.NumElements = 1;
+            device->CreateUnorderedAccessView(nullptr, nullptr, &view, handle);
+            return true;
+        }
+        if (!s_CaptureBuffer || s_CaptureWidth != width || s_CaptureHeight != height)
+        {
+            if (!GraphicsDevice::WaitForGpuIdle())
+            {
+                return false;
+            }
+            s_CaptureBuffer.Reset();
+            const auto heap = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_DEFAULT);
+            const UINT64 bytes = UINT64(width) * height * kNeuralCaptureStride * sizeof(XMFLOAT4);
+            const auto description =
+                CD3DX12_RESOURCE_DESC::Buffer(bytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+            if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &description,
+                                                       D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                                       IID_PPV_ARGS(&s_CaptureBuffer))))
+            {
+                WriteGraphicsLog("Custom TSR: neural capture buffer allocation failed\n");
+                return false;
+            }
+            s_CaptureBuffer->SetName(L"Custom TSR neural capture");
+            s_CaptureWidth = width;
+            s_CaptureHeight = height;
+        }
+        view.Buffer.NumElements = width * height * kNeuralCaptureStride;
+        device->CreateUnorderedAccessView(s_CaptureBuffer.Get(), nullptr, &view, handle);
+        return true;
+    }
+
+    static bool CreatePipeline(ID3D12Device* device, bool staticDepth, ComPtr<ID3D12PipelineState>& pipeline,
+                               bool neural = false)
+    {
+        const bool capture = neural && s_NeuralCapture;
         const D3D_SHADER_MACRO defines[] = {
-            {"TSR_WRITE_DISPLAY", "1"}, {"TSR_STATIC_DEPTH_PROJECTION", staticDepth ? "1" : "0"}, {nullptr, nullptr}};
+            {"TSR_WRITE_DISPLAY", "1"}, {"TSR_STATIC_DEPTH_PROJECTION", staticDepth ? "1" : "0"},
+            {"TSR_NEURAL_ASSIST", neural ? "1" : "0"}, {"TSR_NEURAL_CAPTURE", capture ? "1" : "0"},
+            {nullptr, nullptr}};
         ComPtr<ID3DBlob> shader, error;
         if (FAILED(D3DCompileFromFile(L"shader/hlsl/TemporalUpscaleCS.hlsl", defines, D3D_COMPILE_STANDARD_FILE_INCLUDE,
                                      "main", "cs_6_5", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &shader, &error)))
@@ -431,6 +584,8 @@ class TemporalUpscaler final
     static inline ComPtr<ID3D12RootSignature> s_Root;
     static inline ComPtr<ID3D12PipelineState> s_Pso;
     static inline ComPtr<ID3D12PipelineState> s_StaticDepthPso;
+    static inline std::array<ComPtr<ID3D12PipelineState>, 2> s_NeuralPso;
+    static inline std::array<bool, 2> s_NeuralCompileAttempted{};
     static inline ComPtr<ID3D12DescriptorHeap> s_Heap;
     static inline ComPtr<ID3D12Resource> s_Constants;
     static inline BYTE* s_MappedConstants = nullptr;
@@ -443,7 +598,17 @@ class TemporalUpscaler final
     static inline XMFLOAT4X4 s_PreviousView{};
     static inline TemporalHistory::State s_State;
     static inline bool s_SubpixelAA = true;
+    static inline bool s_DisplayMaterialDetail = true;
+    static inline float s_DisplayMaterialDetailStrength = 1.0f;
     static inline bool s_InputTaa = false;
+    static inline bool s_NeuralAssist = [] {
+        wchar_t value[2]{};
+        return GetEnvironmentVariableW(L"DX12_TSR_NEURAL_ASSIST", value, _countof(value)) == 1 && value[0] == L'1';
+    }();
+    static inline bool s_NeuralCapture = false;
+    static inline ComPtr<ID3D12Resource> s_CaptureBuffer;
+    static inline UINT s_CaptureWidth = 0, s_CaptureHeight = 0;
+    static inline UINT s_JitterPhaseCountOverride = 0;
     static inline bool s_DetailStability = true;
     static inline bool s_PlanarDepth = true;
     static inline bool s_ThinGeometry = true;

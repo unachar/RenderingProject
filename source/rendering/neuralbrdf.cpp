@@ -61,7 +61,10 @@ namespace
         ComPtr<ID3D12PipelineState> Train;
         ComPtr<ID3D12PipelineState> Preview;
         ComPtr<ID3D12PipelineState> PreviewHalf;
+        ComPtr<ID3D12PipelineState> PackLinAlgWeights;
+        ComPtr<ID3D12PipelineState> PreviewLinAlg;
         ComPtr<ID3D12Resource> Weights;
+        ComPtr<ID3D12Resource> Matrices;
         ComPtr<ID3D12Resource> Upload;
         ComPtr<ID3D12Resource> Readback;
         ComPtr<ID3D12QueryHeap> Timestamps;
@@ -80,10 +83,10 @@ namespace
         int StepLimit = 1200;
         int Display = split;
         int ShaderModel = 0;
-        unsigned CooperativeVectorTier = 0;
-        HRESULT CooperativeQuery = E_NOTIMPL;
+        uint32_t LinearAlgebraTier = 0;
         bool Native16Bit = false;
         bool UseHalf = false;
+        bool MatricesDirty = true;
         bool Attempted = false;
         bool Ready = false;
         bool UploadPending = false;
@@ -131,7 +134,7 @@ namespace
             return Fail("Create neural buffer", result);
         output->SetName(name);
         if (type == D3D12_HEAP_TYPE_DEFAULT)
-            runtime.AllocationBytes = device->GetResourceAllocationInfo(0, 1, &desc).SizeInBytes;
+            runtime.AllocationBytes += device->GetResourceAllocationInfo(0, 1, &desc).SizeInBytes;
         return true;
     }
 
@@ -152,7 +155,7 @@ namespace
     void QueryCapabilities(ID3D12Device* device)
     {
         // Some runtimes reject enum values newer than the highest shader model they know.
-        for (int requested = 0x6a; requested >= 0x60; --requested)
+        for (int requested = D3D_SHADER_MODEL_6_10; requested >= D3D_SHADER_MODEL_6_0; --requested)
         {
             D3D12_FEATURE_DATA_SHADER_MODEL shaderModel{static_cast<D3D_SHADER_MODEL>(requested)};
             if (SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &shaderModel, sizeof(shaderModel))))
@@ -161,18 +164,9 @@ namespace
                 break;
             }
         }
-        runtime.Native16Bit = GraphicsDevice::GetFeatureCapabilities().Native16BitShaderOps;
-        // D3D12_FEATURE_D3D12_OPTIONS_EXPERIMENTAL has enum value 9 and returns one 32-bit tier
-        // in the DirectX-Headers revision used by RTXNS. The engine's headers omit this preview ABI.
-        constexpr auto cooperativeOptions = static_cast<D3D12_FEATURE>(9);
-        if (runtime.ShaderModel >= 0x69)
-        {
-            runtime.CooperativeQuery = device->CheckFeatureSupport(cooperativeOptions, &runtime.CooperativeVectorTier,
-                                                                    sizeof(runtime.CooperativeVectorTier));
-        }
-        WriteGraphicsLog("Neural BRDF: shader model=0x%x native16=%d cooperative query=0x%08X tier=0x%x\n",
-                         runtime.ShaderModel, runtime.Native16Bit, static_cast<unsigned>(runtime.CooperativeQuery),
-                         runtime.CooperativeVectorTier);
+        const auto& capabilities = GraphicsDevice::GetFeatureCapabilities();
+        runtime.Native16Bit = capabilities.Native16BitShaderOps;
+        runtime.LinearAlgebraTier = capabilities.LinearAlgebraTier;
     }
 
     bool Initialize()
@@ -188,10 +182,12 @@ namespace
             return Fail("Shader Model 6.0 check", E_NOTIMPL);
 
         CD3DX12_DESCRIPTOR_RANGE range(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 1);
-        CD3DX12_ROOT_PARAMETER roots[3];
+        CD3DX12_ROOT_PARAMETER roots[5];
         roots[0].InitAsConstants(sizeof(Settings) / sizeof(uint32_t), 0);
         roots[1].InitAsUnorderedAccessView(0);
         roots[2].InitAsDescriptorTable(1, &range);
+        roots[3].InitAsUnorderedAccessView(2);
+        roots[4].InitAsShaderResourceView(0);
         const CD3DX12_ROOT_SIGNATURE_DESC rootDesc(_countof(roots), roots);
         ComPtr<ID3DBlob> serialized;
         ComPtr<ID3DBlob> errors;
@@ -230,6 +226,27 @@ namespace
             runtime.Error.clear();
         }
 
+        // PSO creation also validates the FP16 matrix shape and layout against the driver.
+        if (runtime.ShaderModel >= D3D_SHADER_MODEL_6_10 &&
+            runtime.LinearAlgebraTier >= D3D12_LINEAR_ALGEBRA_TIER_1_0)
+        {
+            const bool linAlgReady =
+                CreatePipeline(device, L"shader/slang/build/NeuralBrdfPackLinAlgWeights.cso",
+                               "Create LinAlg weight packing PSO", runtime.PackLinAlgWeights) &&
+                CreatePipeline(device, L"shader/slang/build/NeuralBrdfPreviewLinAlg.cso",
+                               "Create LinAlg preview PSO", runtime.PreviewLinAlg) &&
+                CreateBuffer(device, D3D12_HEAP_TYPE_DEFAULT, NEURAL_LINALG_BUFFER_BYTES,
+                             L"Neural BRDF LinAlg matrices", runtime.Matrices);
+            if (!linAlgReady)
+            {
+                runtime.PackLinAlgWeights.Reset();
+                runtime.PreviewLinAlg.Reset();
+                runtime.Status = runtime.Error;
+                runtime.Error.clear();
+            }
+        }
+        WriteGraphicsLog("Neural BRDF: LinAlg inference PSO ready=%d\n", runtime.PreviewLinAlg != nullptr);
+
         runtime.UploadPending = true;
         runtime.Ready = true;
         return true;
@@ -252,6 +269,7 @@ namespace
         runtime.InferenceMs = 0;
         runtime.LatestSampleFence = 0;
         runtime.UploadPending = true;
+        runtime.MatricesDirty = true;
         runtime.Error.clear();
     }
 
@@ -447,6 +465,12 @@ namespace
     }
 }
 
+bool& NeuralBrdf::LinAlgEnabled()
+{
+    static bool enabled = true;
+    return enabled;
+}
+
 bool NeuralBrdf::DrawControls()
 {
     const bool open = ImGui::TreeNode("Neural BRDF / GGX");
@@ -465,7 +489,10 @@ bool NeuralBrdf::DrawControls()
     const char* modes[] = {"Reference GGX", "Neural", "Reference / Neural", "Error heatmap"};
     ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x * 0.72f);
     ImGui::Combo("Preview", &runtime.Display, modes, _countof(modes));
-    if (runtime.PreviewHalf && ImGui::Checkbox("FP16 inference", &runtime.UseHalf))
+    if (runtime.PreviewLinAlg && ImGui::Checkbox("LinAlg FP16 inference", &LinAlgEnabled()))
+        runtime.InferenceMs = 0.0f;
+    if (!(runtime.PreviewLinAlg && LinAlgEnabled()) && runtime.PreviewHalf &&
+        ImGui::Checkbox("FP16 inference", &runtime.UseHalf))
         runtime.InferenceMs = 0.0f;
     if (ImGui::Button("Start new"))
         StartTraining();
@@ -516,13 +543,8 @@ bool NeuralBrdf::DrawControls()
         ImGui::Text("GPU model allocation %llu KiB", runtime.AllocationBytes / 1024);
         ImGui::Text("SM %d.%d | native FP16 %s", runtime.ShaderModel >> 4, runtime.ShaderModel & 15,
                     runtime.Native16Bit ? "yes" : "no");
-        if (SUCCEEDED(runtime.CooperativeQuery))
-            ImGui::Text("Cooperative Vector tier 0x%02x", runtime.CooperativeVectorTier);
-        else if (runtime.ShaderModel < 0x69)
-            ImGui::TextWrapped("Cooperative Vector requires at least SM 6.9.");
-        else
-            ImGui::TextWrapped("Cooperative Vector query unavailable (0x%08X)",
-                               static_cast<unsigned>(runtime.CooperativeQuery));
+        ImGui::Text("LinAlg tier 0x%02x | inference %s", runtime.LinearAlgebraTier,
+                    runtime.PreviewLinAlg ? "available" : "unavailable");
 
         ComPtr<ID3D12InfoQueue> info;
         if (SUCCEEDED(GraphicsDevice::GetDevice()->QueryInterface(IID_PPV_ARGS(&info))) &&
@@ -594,6 +616,7 @@ bool NeuralBrdf::Render(ID3D12Resource* target, unsigned uavIndex, const Materia
             commands->ResourceBarrier(1, &uav);
         }
         commands->EndQuery(runtime.Timestamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, query + 1);
+        runtime.MatricesDirty = true;
     }
 
     {
@@ -606,10 +629,38 @@ bool NeuralBrdf::Render(ID3D12Resource* target, unsigned uavIndex, const Materia
         commands->SetComputeRootDescriptorTable(2, CD3DX12_GPU_DESCRIPTOR_HANDLE(
             heap->GetGPUDescriptorHandleForHeapStart(), uavIndex, FrameConstants::GetCbvIncrementSize()));
         auto* pipeline = runtime.UseHalf ? runtime.PreviewHalf.Get() : runtime.Preview.Get();
-        commands->SetPipelineState(pipeline);
+        const bool useLinAlg = runtime.PreviewLinAlg && LinAlgEnabled();
         commands->EndQuery(runtime.Timestamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, query + 2);
+        if (useLinAlg)
+        {
+            auto* matrices = runtime.Matrices.Get();
+            auto matrixState = D3D12_RESOURCE_STATE_COMMON;
+            if (runtime.MatricesDirty)
+            {
+                matrixState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+                barrier = CD3DX12_RESOURCE_BARRIER::Transition(matrices, D3D12_RESOURCE_STATE_COMMON, matrixState);
+                commands->ResourceBarrier(1, &barrier);
+                commands->SetComputeRootUnorderedAccessView(3, matrices->GetGPUVirtualAddress());
+                commands->SetPipelineState(runtime.PackLinAlgWeights.Get());
+                commands->Dispatch(1, 1, 1);
+                runtime.MatricesDirty = false;
+            }
+            barrier = CD3DX12_RESOURCE_BARRIER::Transition(matrices, matrixState,
+                                                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            commands->ResourceBarrier(1, &barrier);
+            commands->SetComputeRootShaderResourceView(4, matrices->GetGPUVirtualAddress());
+            pipeline = runtime.PreviewLinAlg.Get();
+        }
+        commands->SetPipelineState(pipeline);
         commands->Dispatch((settings.Width + 7) / 8, (settings.Height + 7) / 8, 1);
         commands->EndQuery(runtime.Timestamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, query + 3);
+        if (useLinAlg)
+        {
+            barrier = CD3DX12_RESOURCE_BARRIER::Transition(runtime.Matrices.Get(),
+                                                           D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                                           D3D12_RESOURCE_STATE_COMMON);
+            commands->ResourceBarrier(1, &barrier);
+        }
         barrier = CD3DX12_RESOURCE_BARRIER::Transition(target, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                                                        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
         commands->ResourceBarrier(1, &barrier);

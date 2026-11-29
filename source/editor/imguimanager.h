@@ -27,6 +27,7 @@ class ImGuiManager
 {
     friend class RenderingValidation;
     friend class MaterialValidation;
+    friend class TsrNeuralCapture; // 補助超解像の学習データ取得でシーンを直接読み込む
     friend class AnimationPreviewWindow;
     friend class SequencerEditorBridgeImpl;
     friend class EditorShell;

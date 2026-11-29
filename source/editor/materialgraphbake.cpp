@@ -1453,6 +1453,7 @@ namespace MaterialGraphLive
             g_NextDiscovery = time + 2.0;
             Discover();
         }
+        const float graphTime = MaterialManager::GraphTime();
         for (auto& [handle, entry] : g_Entries)
         {
             if (entry.Job.valid())
@@ -1481,7 +1482,7 @@ namespace MaterialGraphLive
                 MaterialGraphGpu::BakeDesc desc;
                 desc.Custom = entry.Data->Custom;
                 desc.Resolution = std::clamp(entry.Data->Graph.Settings.LiveResolution, 32, 1024);
-                desc.Time = static_cast<float>(time);
+                desc.Time = graphTime;
                 desc.Flags = entry.Data->BakeFlags;
                 desc.SlotMask = entry.Data->Mask;
                 gpu = MaterialGraphGpu::Submit(std::move(desc));
@@ -1490,9 +1491,9 @@ namespace MaterialGraphLive
                     continue;
                 }
             }
-            entry.Job = std::async(std::launch::async, [data = entry.Data, textures = entry.Textures, time, gpu] {
+            entry.Job = std::async(std::launch::async, [data = entry.Data, textures = entry.Textures, graphTime, gpu] {
                 BackgroundTasks::Scope task("ライブプレビューの評価");
-                return Evaluate(data, textures, static_cast<float>(time), gpu);
+                return Evaluate(data, textures, graphTime, gpu);
             });
         }
     }

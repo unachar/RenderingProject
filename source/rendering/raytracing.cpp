@@ -2056,8 +2056,8 @@ void Raytracing::Execute(ID3D12GraphicsCommandList* commandList, ID3D12Resource*
             const bool materialShadows =
                 rayShadows && sceneReady && current.GlassReady && Raytracing::UsesMaterialRayShadows();
             lighting.MaterialFlags = {materialShadows ? 1.0f : 0.0f,
-                                      materialShadows && current.HasTransmittanceShadowCasters ? 1.0f : 0.0f, 0.0f,
-                                      0.0f};
+                                      materialShadows && current.HasTransmittanceShadowCasters ? 1.0f : 0.0f,
+                                      NeuralRaySamplingEnabled() ? 1.0f : 0.0f, 0.0f};
         }
         void* mapped = nullptr;
         D3D12_RANGE noRead{0, 0};
@@ -2428,6 +2428,32 @@ const char* Raytracing::GetStatus()
 Raytracing::Settings& Raytracing::GetSettings()
 {
     return g_Settings;
+}
+
+namespace
+{
+    int NeuralSamplingOverride(const wchar_t* name)
+    {
+        wchar_t value[2]{};
+        if (GetEnvironmentVariableW(name, value, _countof(value)) == 1 &&
+            (value[0] == L'0' || value[0] == L'1'))
+        {
+            return value[0] - L'0';
+        }
+        return -1;
+    }
+}
+
+bool Raytracing::NeuralRaySamplingEnabled()
+{
+    static const int override = NeuralSamplingOverride(L"DX12_NEURAL_RAY_SAMPLING");
+    return override < 0 ? g_Settings.NeuralRaySampling : override != 0;
+}
+
+bool Raytracing::NeuralGiVisibilityEnabled()
+{
+    static const int override = NeuralSamplingOverride(L"DX12_NEURAL_GI_VISIBILITY");
+    return override < 0 ? g_Settings.NeuralGiVisibility : override != 0;
 }
 
 D3D12_GPU_DESCRIPTOR_HANDLE Raytracing::GetResultSrv()

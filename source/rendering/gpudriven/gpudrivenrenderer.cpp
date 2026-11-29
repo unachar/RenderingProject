@@ -29,6 +29,7 @@
 #include "camera.h"
 #include "rendercapture.h"
 #include "graphicslog.h"
+#include "scenedepth.h"
 #include "visibility/gpuvisibility.h"
 #include "virtualgeometry/virtualgeometrydebug.h"
 #include "virtualgeometry/virtualgeometrytraversal.h"
@@ -87,6 +88,20 @@ namespace
         vector<GPUIndirectDrawCommand> DebugCommands;
         GPUDrivenRenderer::OverflowStatistics Overflow;
         uint64_t LatestFeedbackFence = 0;
+        // 表示解像度のマテリアル再評価（ResolveDisplayMaterialDetail）。初回の使用時にコンパイルする。
+        ComPtr<ID3D12PipelineState> DisplayDetailPSO;
+        bool DisplayDetailCompileAttempted = false;
+        // ラスター版：深度マスク（全画面）と、描き直した三角形 ID を読む合成。三角形 ID は VisibilityPSO で描く
+        ComPtr<ID3D12PipelineState> DisplayDetailMaskPSO, DisplayDetailRasterPSO;
+        bool DisplayDetailRasterCompileAttempted = false;
+        // ラスター版の描き先（表示解像度）。大きさが変わったら作り直し、古いものは GPU が使い終わってから捨てる
+        ComPtr<ID3D12Resource> DisplayIds, DisplayDepth;
+        D3D12_RESOURCE_STATES DisplayIdsState = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        ComPtr<ID3D12DescriptorHeap> DisplayIdsRtvHeap, DisplayDepthDsvHeap;
+        vector<pair<uint64_t, ComPtr<ID3D12Resource>>> RetiredDisplayTargets;
+        // このフレームの Visibility 解決で使ったカメラ（Visibility バッファの三角形と同じ投影で再評価する）
+        ConstantBuffer3D LastResolveConstants{};
+        bool VisibilityResolvedThisFrame = false;
     };
 
     State& Data()
@@ -839,6 +854,7 @@ void GPUDrivenRenderer::Prepare(RenderGraph& graph, RenderGraph::ResourceHandle 
         pending.FeedbackFence = 0;
     }
     state.Active = false;
+    state.VisibilityResolvedThisFrame = false;
     state.Calls = 0;
     state.SubmissionMs = 0;
     const bool compatible = GetGeometryRenderingMode() != GeometryRenderingMode::Legacy &&
@@ -1749,6 +1765,76 @@ void GPUDrivenRenderer::EndFrame()
     }
 }
 
+namespace
+{
+    // GPU 駆動のマテリアル評価（DeferredPS を含むコンピュート）に共通のルート引数を設定する。
+    // 頂点・インデックスは呼び出し側で NON_PIXEL_SHADER_RESOURCE にしておく（ScopedGeometryRead）。
+    void BindMaterialEvaluationRoot(ID3D12GraphicsCommandList* commands, State& data, ID3D12PipelineState* pipeline,
+                                    D3D12_GPU_DESCRIPTOR_HANDLE constants)
+    {
+        ID3D12DescriptorHeap* heap = FrameConstants::GetCbvHeap();
+        commands->SetDescriptorHeaps(1, &heap);
+        commands->SetComputeRootSignature(data.OpaqueRoot.Get());
+        NoiseCacheBindings::BindCompute(commands, NoiseCacheBindings::GpuDrivenRoot);
+        commands->SetPipelineState(pipeline);
+        commands->SetComputeRootDescriptorTable(1, constants);
+        commands->SetComputeRootShaderResourceView(2, GpuScene::InstanceBuffer()->GetGPUVirtualAddress());
+        commands->SetComputeRootShaderResourceView(3, GpuScene::MaterialBuffer()->GetGPUVirtualAddress());
+        commands->SetComputeRootShaderResourceView(6, GPUVisibility::ResultBuffer()->GetGPUVirtualAddress());
+        commands->SetComputeRootShaderResourceView(7, data.Vertices.Resource()->GetGPUVirtualAddress());
+        commands->SetComputeRootShaderResourceView(8, data.Indices.Resource()->GetGPUVirtualAddress());
+        commands->SetComputeRootShaderResourceView(9, data.Geometry.Resource()->GetGPUVirtualAddress());
+        commands->SetComputeRootDescriptorTable(4,
+                                                CD3DX12_GPU_DESCRIPTOR_HANDLE(heap->GetGPUDescriptorHandleForHeapStart(),
+                                                                              FrameConstants::g_kTEXTURE_SRV_START_INDEX,
+                                                                              FrameConstants::GetCbvIncrementSize()));
+        static const bool rate = ReadEnvironmentFlagOnce("DX12_MATERIAL_SHADING_RATE");
+        const UINT limits[] = {FrameConstants::g_kTEXTURE_SRV_START_INDEX,
+                               static_cast<UINT>(TextureManager::GetDefaultTextureIndex()) -
+                                   FrameConstants::g_kTEXTURE_SRV_START_INDEX,
+                               GPUVisibility::ShadingDebugMode(), rate ? 1u : 0u};
+        commands->SetComputeRoot32BitConstants(5, 4, limits, 0);
+        uint32_t detail[TerrainDetailSettings::kConstantCount];
+        TerrainDetailSettings::Get().Pack(detail);
+        commands->SetComputeRoot32BitConstants(5, TerrainDetailSettings::kConstantCount, detail, 4);
+        commands->SetComputeRootConstantBufferView(12, LightingResources::GetCurrentLightConstantBufferAddress());
+    }
+
+    // 頂点・インデックスを一時的にコンピュートから読める状態にする（スコープの終わりで元へ戻す）。
+    class ScopedGeometryRead
+    {
+      public:
+        ScopedGeometryRead(ID3D12GraphicsCommandList* commands, State& data)
+            : m_Commands(commands), m_Data(data), m_VertexState(data.Vertices.State), m_IndexState(data.Indices.State)
+        {
+            Transition(m_Data.Vertices, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            Transition(m_Data.Indices, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        }
+        ~ScopedGeometryRead()
+        {
+            Transition(m_Data.Vertices, m_VertexState);
+            Transition(m_Data.Indices, m_IndexState);
+        }
+        ScopedGeometryRead(const ScopedGeometryRead&) = delete;
+        ScopedGeometryRead& operator=(const ScopedGeometryRead&) = delete;
+
+      private:
+        void Transition(GpuSceneBuffer& buffer, D3D12_RESOURCE_STATES after)
+        {
+            if (buffer.State != after)
+            {
+                const auto barrier = CD3DX12_RESOURCE_BARRIER::Transition(buffer.Resource(), buffer.State, after);
+                m_Commands->ResourceBarrier(1, &barrier);
+                buffer.State = after;
+            }
+        }
+
+        ID3D12GraphicsCommandList* m_Commands;
+        State& m_Data;
+        D3D12_RESOURCE_STATES m_VertexState, m_IndexState;
+    };
+}
+
 bool GPUDrivenRenderer::ResolveVisibility(ID3D12GraphicsCommandList* commands, D3D12_GPU_DESCRIPTOR_HANDLE visibility,
                                           D3D12_GPU_DESCRIPTOR_HANDLE depthSrv, UINT width, UINT height)
 {
@@ -1757,22 +1843,7 @@ bool GPUDrivenRenderer::ResolveVisibility(ID3D12GraphicsCommandList* commands, D
     {
         return false;
     }
-    auto transition = [&](GpuSceneBuffer& buffer, D3D12_RESOURCE_STATES after) {
-        if (buffer.State != after)
-        {
-            const auto b = CD3DX12_RESOURCE_BARRIER::Transition(buffer.Resource(), buffer.State, after);
-            commands->ResourceBarrier(1, &b);
-            buffer.State = after;
-        }
-    };
-    const auto vs = data.Vertices.State, is = data.Indices.State;
-    transition(data.Vertices, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    transition(data.Indices, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    ID3D12DescriptorHeap* heap = FrameConstants::GetCbvHeap();
-    commands->SetDescriptorHeaps(1, &heap);
-    commands->SetComputeRootSignature(data.OpaqueRoot.Get());
-    NoiseCacheBindings::BindCompute(commands, NoiseCacheBindings::GpuDrivenRoot);
-    commands->SetPipelineState(data.VisibilityResolvePSO.Get());
+    ScopedGeometryRead geometryRead(commands, data);
     ConstantBuffer3D constants{};
     XMMATRIX view, projection;
     Camera::GetCameraMatrices(Camera::GetCameraEntity(), view, projection);
@@ -1783,23 +1854,11 @@ bool GPUDrivenRenderer::ResolveVisibility(ID3D12GraphicsCommandList* commands, D
     {
         constants.CameraPos = ComponentManager::GetComponentUnchecked<TransformComponent>(entity).Position;
     }
-    commands->SetComputeRootDescriptorTable(1, FrameConstants::AllocateTransientConstantBuffer(constants));
-    commands->SetComputeRootShaderResourceView(2, GpuScene::InstanceBuffer()->GetGPUVirtualAddress());
-    commands->SetComputeRootShaderResourceView(3, GpuScene::MaterialBuffer()->GetGPUVirtualAddress());
-    commands->SetComputeRootShaderResourceView(6, GPUVisibility::ResultBuffer()->GetGPUVirtualAddress());
-    commands->SetComputeRootShaderResourceView(7, data.Vertices.Resource()->GetGPUVirtualAddress());
-    commands->SetComputeRootShaderResourceView(8, data.Indices.Resource()->GetGPUVirtualAddress());
-    commands->SetComputeRootShaderResourceView(9, data.Geometry.Resource()->GetGPUVirtualAddress());
-    commands->SetComputeRootDescriptorTable(4, CD3DX12_GPU_DESCRIPTOR_HANDLE(heap->GetGPUDescriptorHandleForHeapStart(),
-                                                                             FrameConstants::g_kTEXTURE_SRV_START_INDEX,
-                                                                             FrameConstants::GetCbvIncrementSize()));
-    static const bool rate = ReadEnvironmentFlagOnce("DX12_MATERIAL_SHADING_RATE");
-    const UINT limits[] = {FrameConstants::g_kTEXTURE_SRV_START_INDEX,
-                           static_cast<UINT>(TextureManager::GetDefaultTextureIndex()) -
-                               FrameConstants::g_kTEXTURE_SRV_START_INDEX,
-                           GPUVisibility::ShadingDebugMode(), rate ? 1u : 0u};
-    commands->SetComputeRoot32BitConstants(5, 4, limits, 0);
-    commands->SetComputeRootConstantBufferView(12, LightingResources::GetCurrentLightConstantBufferAddress());
+    data.LastResolveConstants = constants;
+    data.VisibilityResolvedThisFrame = true;
+    BindMaterialEvaluationRoot(commands, data, data.VisibilityResolvePSO.Get(),
+                               FrameConstants::AllocateTransientConstantBuffer(constants));
+    ID3D12DescriptorHeap* heap = FrameConstants::GetCbvHeap();
     commands->SetComputeRootDescriptorTable(10, visibility);
     commands->SetComputeRootDescriptorTable(13, depthSrv);
     commands->SetComputeRootDescriptorTable(11,
@@ -1807,8 +1866,574 @@ bool GPUDrivenRenderer::ResolveVisibility(ID3D12GraphicsCommandList* commands, D
                                                                           RendererState::g_kGBUFFER_UAV_START_INDEX,
                                                                           FrameConstants::GetCbvIncrementSize()));
     commands->Dispatch((width + 15) / 16, (height + 15) / 16, 1);
-    transition(data.Vertices, vs);
-    transition(data.Indices, is);
+    return true;
+}
+
+namespace
+{
+    // GPUDrivenDisplayDetailCS.hlsl の定数（common.hlsl の SHADER_DISPLAY_MATERIAL_DETAIL と同じ並び）
+    struct DisplayDetailConstants
+    {
+        ConstantBuffer3D Base;
+        XMFLOAT4 Params; // xy = ジッター（正規化 UV）, z = 強さ, w = 露出
+        // x = TSR 入力の SRV のヒープ番号、最上位ビットは時間で動くグラフの使用中フラグ
+        // y・z = 専用版が受け持つマテリアル（GPU マテリアル番号 + 1 を 16 ビットずつ、最大 4 つ。0 = 空き）
+        // w = この dispatch が受け持つマテリアル + 1（0 = 汎用版：y・z 以外のすべて）
+        XMUINT4 Indices;
+    };
+    // 専用版で評価するマテリアルの上限（Indices.y・z に入る数）。超えた分は汎用版が受け持つ
+    constexpr size_t kMaxSpecializedDisplayDetailMaterials = 4;
+    constexpr uint32_t kMaxPackedDisplayDetailMaterial = 0xfffeu;
+    constexpr uint32_t kAnimatedGraphInUseBit = 0x80000000u;
+    static_assert(sizeof(DisplayDetailConstants) <= RendererState::g_kCB_ALIGNED_SIZE,
+                  "Display detail constants must fit one transient constant buffer slot");
+    static_assert(offsetof(DisplayDetailConstants, Params) == sizeof(ConstantBuffer3D),
+                  "Display detail values must follow ConstantBuffer3D directly");
+
+    constexpr const wchar_t* kDisplayDetailComputeShader = L"shader/hlsl/GPUDrivenDisplayDetailCS.hlsl";
+    constexpr const wchar_t* kDisplayDetailMaskShader = L"shader/hlsl/GPUDrivenDisplayDetailMask.hlsl";
+
+    bool CompileDisplayDetailShader(const wchar_t* file, const char* entry, const char* target,
+                                    const D3D_SHADER_MACRO* defines, ComPtr<ID3DBlob>& code)
+    {
+        ComPtr<ID3DBlob> errors;
+        const HRESULT hr =
+            D3DCompileFromFile(file, defines, D3D_COMPILE_STANDARD_FILE_INCLUDE, entry, target,
+                               D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &errors);
+        if (FAILED(hr))
+        {
+            WriteGraphicsLog("Display material detail shader (%s): %s\n", entry,
+                             errors ? static_cast<const char*>(errors->GetBufferPointer()) : "compile failed");
+            return false;
+        }
+        return true;
+    }
+
+    // 内部解像度の G-buffer・TSR 履歴を型付き UAV で読むため、追加フォーマットの読み込みが必要。
+    // TSR 入力はルート引数に空きが無いので、ヒープの番号で読む（bindless）。
+    bool SupportsDisplayDetailLoads(ID3D12Device* device)
+    {
+        if (!g_BindlessShaderSettings.Enabled)
+        {
+            WriteGraphicsLog("Display material detail: bindless resources unavailable; disabled\n");
+            return false;
+        }
+        D3D12_FEATURE_DATA_D3D12_OPTIONS options{};
+        if (FAILED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &options, sizeof(options))) ||
+            !options.TypedUAVLoadAdditionalFormats)
+        {
+            WriteGraphicsLog("Display material detail: typed UAV loads unsupported; disabled\n");
+            return false;
+        }
+        return true;
+    }
+
+    // マテリアルグラフの微分（fwidth など）とクアッド演算をコンピュートで使うので SM 6.6
+    bool CreateDisplayDetailComputePso(State& data, const D3D_SHADER_MACRO* defines,
+                                       ComPtr<ID3D12PipelineState>& pipeline)
+    {
+        ComPtr<ID3DBlob> code;
+        if (!CompileDisplayDetailShader(kDisplayDetailComputeShader, "main", "cs_6_6", defines, code))
+        {
+            return false;
+        }
+        D3D12_COMPUTE_PIPELINE_STATE_DESC description{};
+        description.pRootSignature = data.OpaqueRoot.Get();
+        description.CS = {code->GetBufferPointer(), code->GetBufferSize()};
+        if (FAILED(PersistentPsoCache::Compute(GraphicsDevice::GetDevice(), description, pipeline)) || !pipeline)
+        {
+            pipeline.Reset();
+            return false;
+        }
+        return true;
+    }
+
+    // Visibility 版（コンピュート G-buffer のフレーム）
+    bool EnsureDisplayDetailPipeline(State& data)
+    {
+        if (data.DisplayDetailPSO || data.DisplayDetailCompileAttempted)
+        {
+            return data.DisplayDetailPSO != nullptr;
+        }
+        data.DisplayDetailCompileAttempted = true;
+        auto* device = GraphicsDevice::GetDevice();
+        if (!device || !data.OpaqueRoot || !SupportsDisplayDetailLoads(device))
+        {
+            return false;
+        }
+        if (!CreateDisplayDetailComputePso(data, nullptr, data.DisplayDetailPSO))
+        {
+            WriteGraphicsLog("Display material detail: PSO creation failed\n");
+            return false;
+        }
+        WriteGraphicsLog("Display material detail: pipeline ready\n");
+        return true;
+    }
+
+    // ラスター版（ラスター G-buffer のフレーム）：深度マスクと合成。三角形 ID は既存の VisibilityPSO で描く
+    bool EnsureDisplayDetailRasterPipelines(State& data)
+    {
+        if (data.DisplayDetailRasterCompileAttempted)
+        {
+            return data.DisplayDetailRasterPSO && data.DisplayDetailMaskPSO;
+        }
+        data.DisplayDetailRasterCompileAttempted = true;
+        auto* device = GraphicsDevice::GetDevice();
+        if (!device || !data.OpaqueRoot || !data.VisibilityPSO || !data.Signature ||
+            !SupportsDisplayDetailLoads(device))
+        {
+            WriteGraphicsLog("Display material detail (raster): prerequisites unavailable; disabled\n");
+            return false;
+        }
+        const D3D_SHADER_MACRO rasterDefines[] = {{"DISPLAY_DETAIL_RASTER_IDS", "1"}, {nullptr, nullptr}};
+        ComPtr<ID3DBlob> vertexShader, pixelShader;
+        if (!CreateDisplayDetailComputePso(data, rasterDefines, data.DisplayDetailRasterPSO) ||
+            !CompileDisplayDetailShader(kDisplayDetailMaskShader, "FullscreenVS", "vs_6_6", nullptr, vertexShader) ||
+            !CompileDisplayDetailShader(kDisplayDetailMaskShader, "MaskPS", "ps_6_6", nullptr, pixelShader))
+        {
+            data.DisplayDetailRasterPSO.Reset();
+            WriteGraphicsLog("Display material detail (raster): PSO creation failed\n");
+            return false;
+        }
+        // 全画面三角形で深度だけを書く（色は書かない）。比較は常に通す
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC mask{};
+        mask.pRootSignature = data.OpaqueRoot.Get();
+        mask.VS = {vertexShader->GetBufferPointer(), vertexShader->GetBufferSize()};
+        mask.PS = {pixelShader->GetBufferPointer(), pixelShader->GetBufferSize()};
+        mask.RasterizerState = CD3DX12_RASTERIZER_DESC(D3D12_DEFAULT);
+        mask.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+        mask.BlendState = CD3DX12_BLEND_DESC(D3D12_DEFAULT);
+        mask.DepthStencilState = CD3DX12_DEPTH_STENCIL_DESC(D3D12_DEFAULT);
+        mask.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+        mask.SampleMask = UINT_MAX;
+        mask.SampleDesc.Count = 1;
+        mask.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        mask.NumRenderTargets = 0;
+        mask.DSVFormat = DXGI_FORMAT_D32_FLOAT;
+        if (FAILED(PersistentPsoCache::Graphics(device, mask, data.DisplayDetailMaskPSO)) || !data.DisplayDetailMaskPSO)
+        {
+            data.DisplayDetailRasterPSO.Reset();
+            data.DisplayDetailMaskPSO.Reset();
+            WriteGraphicsLog("Display material detail (raster): mask PSO creation failed\n");
+            return false;
+        }
+        // 時間で動くマテリアルごとの専用版（MaterialGraphSpecialization がグラフを固定してコンパイルする）。
+        // 合成の費用の大半はマテリアルグラフのインタープリターなので、専用版があるマテリアルはそちらで評価する
+        ComPtr<ID3D12RootSignature> root = data.OpaqueRoot;
+        MaterialGraphSpecialization::SetPipelineFactory(
+            MaterialGraphSpecialization::Pipeline::DisplayDetail,
+            [root](ID3DBlob*, ID3DBlob* compute, ComPtr<ID3D12PipelineState>& output) -> HRESULT {
+                if (!compute)
+                {
+                    return E_INVALIDARG; // 汎用版は自前で持つ（DisplayDetailRasterPSO）
+                }
+                D3D12_COMPUTE_PIPELINE_STATE_DESC description{};
+                description.pRootSignature = root.Get();
+                description.CS = {compute->GetBufferPointer(), compute->GetBufferSize()};
+                return PersistentPsoCache::Compute(GraphicsDevice::GetDevice(), description, output);
+            });
+        WriteGraphicsLog("Display material detail (raster): pipeline ready\n");
+        return true;
+    }
+
+    // ラスター版の描き先（表示解像度の三角形 ID と深度）。大きさが変わったときだけ作り直す
+    bool EnsureDisplayDetailTargets(State& data, UINT width, UINT height)
+    {
+        const uint64_t completed = GraphicsDevice::GetCompletedFence();
+        std::erase_if(data.RetiredDisplayTargets, [completed](const auto& retired) {
+            return retired.first <= completed;
+        });
+        if (data.DisplayIds)
+        {
+            const auto desc = data.DisplayIds->GetDesc();
+            if (desc.Width == width && desc.Height == height)
+            {
+                return true;
+            }
+            // 記録済みのコマンドがまだ読むかもしれないので、GPU が使い終わるまで残す
+            const uint64_t fence = GraphicsDevice::GetPendingSubmissionFence();
+            data.RetiredDisplayTargets.emplace_back(fence, std::move(data.DisplayIds));
+            data.RetiredDisplayTargets.emplace_back(fence, std::move(data.DisplayDepth));
+        }
+        auto* device = GraphicsDevice::GetDevice();
+        if (!data.DisplayIdsRtvHeap)
+        {
+            D3D12_DESCRIPTOR_HEAP_DESC heap{};
+            heap.NumDescriptors = 1;
+            heap.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+            if (FAILED(device->CreateDescriptorHeap(&heap, IID_PPV_ARGS(&data.DisplayIdsRtvHeap))))
+            {
+                return false;
+            }
+            heap.Type = D3D12_DESCRIPTOR_HEAP_TYPE_DSV;
+            if (FAILED(device->CreateDescriptorHeap(&heap, IID_PPV_ARGS(&data.DisplayDepthDsvHeap))))
+            {
+                data.DisplayIdsRtvHeap.Reset();
+                return false;
+            }
+        }
+        const CD3DX12_HEAP_PROPERTIES heapProperties(D3D12_HEAP_TYPE_DEFAULT);
+        const auto idFormat = RendererState::GetGBufferFormat(GBufferType::VISIBILITY);
+        const auto idDesc = CD3DX12_RESOURCE_DESC::Tex2D(idFormat, width, height, 1, 1, 1, 0,
+                                                         D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+        D3D12_CLEAR_VALUE idClear{};
+        idClear.Format = idFormat;
+        const auto depthDesc = CD3DX12_RESOURCE_DESC::Tex2D(
+            DXGI_FORMAT_D32_FLOAT, width, height, 1, 1, 1, 0,
+            D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE);
+        const CD3DX12_CLEAR_VALUE depthClear(DXGI_FORMAT_D32_FLOAT, 0.0f, 0);
+        if (FAILED(device->CreateCommittedResource(&heapProperties, D3D12_HEAP_FLAG_NONE, &idDesc,
+                                                   D3D12_RESOURCE_STATE_RENDER_TARGET, &idClear,
+                                                   IID_PPV_ARGS(&data.DisplayIds))) ||
+            FAILED(device->CreateCommittedResource(&heapProperties, D3D12_HEAP_FLAG_NONE, &depthDesc,
+                                                   D3D12_RESOURCE_STATE_DEPTH_WRITE, &depthClear,
+                                                   IID_PPV_ARGS(&data.DisplayDepth))))
+        {
+            data.DisplayIds.Reset();
+            data.DisplayDepth.Reset();
+            return false;
+        }
+        data.DisplayIds->SetName(L"Display Material Detail Triangle IDs");
+        data.DisplayDepth->SetName(L"Display Material Detail Mask Depth");
+        data.DisplayIdsState = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        device->CreateRenderTargetView(data.DisplayIds.Get(), nullptr,
+                                       data.DisplayIdsRtvHeap->GetCPUDescriptorHandleForHeapStart());
+        device->CreateDepthStencilView(data.DisplayDepth.Get(), nullptr,
+                                       data.DisplayDepthDsvHeap->GetCPUDescriptorHandleForHeapStart());
+        return true;
+    }
+
+    // TSR 入力と細部履歴は、シェーダー側でヒープの番号から参照する。
+    void BindDisplayDetailInputs(ID3D12Device* device, const GPUDrivenRenderer::DisplayMaterialDetailInputs& inputs,
+                                 UINT first, CD3DX12_CPU_DESCRIPTOR_HANDLE cpuFirst, DisplayDetailConstants& constants)
+    {
+        const UINT increment = FrameConstants::GetCbvIncrementSize();
+        device->CreateShaderResourceView(
+            inputs.InternalDisplayColor, nullptr,
+            CD3DX12_CPU_DESCRIPTOR_HANDLE(cpuFirst, RendererState::g_kDISPLAY_DETAIL_INPUT_SRV_OFFSET, increment));
+        device->CreateShaderResourceView(
+            inputs.TsrDetailHistory, nullptr,
+            CD3DX12_CPU_DESCRIPTOR_HANDLE(cpuFirst, RendererState::g_kDISPLAY_DETAIL_HISTORY_SRV_OFFSET, increment));
+        constants.Indices.x = first + RendererState::g_kDISPLAY_DETAIL_INPUT_SRV_OFFSET;
+        if (MaterialManager::IsAnimatedGraphInUse())
+        {
+            constants.Indices.x |= kAnimatedGraphInUseBit;
+        }
+    }
+
+    // resource が null なら null UAV（フォーマットは何でもよいが、型付きの 2D を指定する）。
+    void CreateTextureUav(ID3D12Device* device, ID3D12Resource* resource, D3D12_CPU_DESCRIPTOR_HANDLE handle)
+    {
+        D3D12_UNORDERED_ACCESS_VIEW_DESC view{};
+        view.Format = resource ? resource->GetDesc().Format : DXGI_FORMAT_R8G8B8A8_UNORM;
+        view.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+        device->CreateUnorderedAccessView(resource, nullptr, &view, handle);
+    }
+
+    // GpuSceneBuffer を一時的に別の状態へ移す（スコープの終わりで元へ戻す）。
+    class ScopedBufferState
+    {
+      public:
+        ScopedBufferState(ID3D12GraphicsCommandList* commands, GpuSceneBuffer& buffer, D3D12_RESOURCE_STATES state)
+            : m_Commands(commands), m_Buffer(buffer), m_Original(buffer.State)
+        {
+            Transition(state);
+        }
+        ~ScopedBufferState()
+        {
+            Transition(m_Original);
+        }
+        ScopedBufferState(const ScopedBufferState&) = delete;
+        ScopedBufferState& operator=(const ScopedBufferState&) = delete;
+
+      private:
+        void Transition(D3D12_RESOURCE_STATES after)
+        {
+            if (m_Buffer.State != after)
+            {
+                const auto barrier = CD3DX12_RESOURCE_BARRIER::Transition(m_Buffer.Resource(), m_Buffer.State, after);
+                m_Commands->ResourceBarrier(1, &barrier);
+                m_Buffer.State = after;
+            }
+        }
+
+        ID3D12GraphicsCommandList* m_Commands;
+        GpuSceneBuffer& m_Buffer;
+        D3D12_RESOURCE_STATES m_Original;
+    };
+
+    // GPU 駆動の不透明描画（GPUDrivenRenderer::Draw）と同じグラフィックスのルート引数。
+    void BindGraphicsMaterialRoot(ID3D12GraphicsCommandList* commands, State& data,
+                                  D3D12_GPU_DESCRIPTOR_HANDLE constants, D3D12_GPU_DESCRIPTOR_HANDLE uavTable)
+    {
+        ID3D12DescriptorHeap* heap = FrameConstants::GetCbvHeap();
+        commands->SetDescriptorHeaps(1, &heap);
+        commands->SetGraphicsRootSignature(data.OpaqueRoot.Get());
+        NoiseCacheBindings::BindGraphics(commands, NoiseCacheBindings::GpuDrivenRoot);
+        commands->SetGraphicsRootDescriptorTable(1, constants);
+        commands->SetGraphicsRootShaderResourceView(2, GpuScene::InstanceBuffer()->GetGPUVirtualAddress());
+        commands->SetGraphicsRootShaderResourceView(3, GpuScene::MaterialBuffer()->GetGPUVirtualAddress());
+        commands->SetGraphicsRootShaderResourceView(6, GPUVisibility::ResultBuffer()->GetGPUVirtualAddress());
+        commands->SetGraphicsRootDescriptorTable(4, CD3DX12_GPU_DESCRIPTOR_HANDLE(
+                                                        heap->GetGPUDescriptorHandleForHeapStart(),
+                                                        FrameConstants::g_kTEXTURE_SRV_START_INDEX,
+                                                        FrameConstants::GetCbvIncrementSize()));
+        const uint32_t textureLimits[] = {FrameConstants::g_kTEXTURE_SRV_START_INDEX,
+                                          static_cast<uint32_t>(TextureManager::GetDefaultTextureIndex()) -
+                                              FrameConstants::g_kTEXTURE_SRV_START_INDEX,
+                                          GPUVisibility::ShadingDebugMode()};
+        commands->SetGraphicsRoot32BitConstants(5, 3, textureLimits, 0);
+        uint32_t detail[TerrainDetailSettings::kConstantCount];
+        TerrainDetailSettings::Get().Pack(detail);
+        commands->SetGraphicsRoot32BitConstants(5, TerrainDetailSettings::kConstantCount, detail, 4);
+        commands->SetGraphicsRootConstantBufferView(12, LightingResources::GetCurrentLightConstantBufferAddress());
+        commands->SetGraphicsRootDescriptorTable(11, uavTable);
+    }
+
+    // ラスター版：表示解像度で三角形 ID を描き直し、その ID でマテリアルを評価して TSR の出力を置き換える。
+    //   1. 深度マスク（全画面）：内部解像度の深度で埋め、内部解像度で隠れていた三角形を描き直さない
+    //   2. 三角形 ID：このフレームの可視リスト（GPU 駆動のコマンド列）を、ジッターなしの投影で VisibilityPSO で描く
+    //   3. 合成（コンピュート）：汎用版のあと、時間で動くマテリアルごとの専用版（グラフを固定したもの）
+    void RecordRasterDisplayDetail(ID3D12GraphicsCommandList* commands, State& data,
+                                   const GPUDrivenRenderer::DisplayMaterialDetailInputs& inputs, UINT width,
+                                   UINT height, UINT first,
+                                   CD3DX12_CPU_DESCRIPTOR_HANDLE cpuFirst, CD3DX12_GPU_DESCRIPTOR_HANDLE gpuFirst)
+    {
+        auto* device = GraphicsDevice::GetDevice();
+        const UINT increment = FrameConstants::GetCbvIncrementSize();
+        // u0 出力、u1 内部の基本色、u2 内部の発光、u3 TSR 履歴、u4 内部の深度、u5 前フレームの TSR 履歴色
+        ID3D12Resource* uavResources[RendererState::g_kDISPLAY_DETAIL_UAVS_PER_FRAME] = {
+            inputs.Output, inputs.InternalBaseColor, inputs.InternalEmission, inputs.TsrHistory, inputs.InternalDepth,
+            inputs.TsrPreviousHistory};
+        for (UINT i = 0; i < RendererState::g_kDISPLAY_DETAIL_UAVS_PER_FRAME; ++i)
+        {
+            CreateTextureUav(device, uavResources[i], CD3DX12_CPU_DESCRIPTOR_HANDLE(cpuFirst, i, increment));
+        }
+        D3D12_SHADER_RESOURCE_VIEW_DESC idView{};
+        idView.Format = RendererState::GetGBufferFormat(GBufferType::VISIBILITY);
+        idView.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        idView.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        idView.Texture2D.MipLevels = 1;
+        device->CreateShaderResourceView(
+            data.DisplayIds.Get(), &idView,
+            CD3DX12_CPU_DESCRIPTOR_HANDLE(cpuFirst, RendererState::g_kDISPLAY_DETAIL_ID_SRV_OFFSET, increment));
+
+        // ジッターなしのカメラ：TSR の出力と同じ表示画素の中心で描き、評価する
+        DisplayDetailConstants constants{};
+        XMMATRIX view, projection;
+        Camera::GetCameraMatrices(Camera::GetCameraEntity(), view, projection);
+        XMFLOAT4X4 unjittered;
+        XMStoreFloat4x4(&unjittered, projection);
+        SceneDepth::SetProjectionJitter(unjittered, {});
+        constants.Base.View = XMMatrixTranspose(view);
+        constants.Base.Projection = XMMatrixTranspose(XMLoadFloat4x4(&unjittered));
+        constants.Base.ViewportSize = {static_cast<float>(width), static_cast<float>(height)};
+        const auto cameraEntity = Camera::GetCameraEntity();
+        if (ComponentManager::HasComponent<TransformComponent>(cameraEntity))
+        {
+            constants.Base.CameraPos = ComponentManager::GetComponentUnchecked<TransformComponent>(cameraEntity).Position;
+        }
+        constants.Params = {inputs.JitterUv.x, inputs.JitterUv.y, inputs.Strength, inputs.Exposure};
+        BindDisplayDetailInputs(device, inputs, first, cpuFirst, constants);
+        // 専用版のあるマテリアル（汎用版はこれらの画素を飛ばす）
+        std::vector<MaterialGraphSpecialization::NativeMaterial> specialized;
+        for (const auto& material :
+             MaterialGraphSpecialization::BuildDisplayDetailMaterials(kMaxSpecializedDisplayDetailMaterials))
+        {
+            if (material.Material > kMaxPackedDisplayDetailMaterial)
+            {
+                continue;
+            }
+            const uint32_t packed = material.Material + 1u;
+            const size_t slot = specialized.size();
+            uint32_t& word = slot < 2 ? constants.Indices.y : constants.Indices.z;
+            word |= packed << ((slot & 1u) * 16u);
+            specialized.push_back(material);
+        }
+        const auto constantsHandle = FrameConstants::AllocateTransientConstantBuffer(&constants, sizeof(constants));
+
+        constexpr auto pixelRead = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        constexpr auto computeRead = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        constexpr auto anyRead = pixelRead | computeRead;
+        constexpr auto uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        D3D12_RESOURCE_BARRIER barriers[] = {
+            CD3DX12_RESOURCE_BARRIER::Transition(inputs.Output, inputs.OutputState, uav),
+            CD3DX12_RESOURCE_BARRIER::Transition(inputs.TsrHistory, inputs.TsrHistoryState, uav),
+            CD3DX12_RESOURCE_BARRIER::Transition(inputs.TsrPreviousHistory, computeRead, uav),
+            CD3DX12_RESOURCE_BARRIER::Transition(inputs.TsrDetailHistory, computeRead, anyRead),
+            CD3DX12_RESOURCE_BARRIER::Transition(inputs.InternalBaseColor, pixelRead, uav),
+            CD3DX12_RESOURCE_BARRIER::Transition(inputs.InternalEmission, pixelRead, uav),
+            CD3DX12_RESOURCE_BARRIER::Transition(inputs.InternalDepth, pixelRead, uav),
+            CD3DX12_RESOURCE_BARRIER::Transition(inputs.SceneLighting, pixelRead, anyRead),
+            CD3DX12_RESOURCE_BARRIER::Transition(inputs.InternalDisplayColor, pixelRead, anyRead),
+            CD3DX12_RESOURCE_BARRIER::Transition(GpuScene::InstanceBuffer(), computeRead, anyRead),
+            CD3DX12_RESOURCE_BARRIER::Transition(GpuScene::MaterialBuffer(), computeRead, anyRead),
+            CD3DX12_RESOURCE_BARRIER::Transition(GPUVisibility::ResultBuffer(), computeRead, anyRead)};
+        commands->ResourceBarrier(_countof(barriers), barriers);
+        if (data.DisplayIdsState != D3D12_RESOURCE_STATE_RENDER_TARGET)
+        {
+            const auto toTarget = CD3DX12_RESOURCE_BARRIER::Transition(data.DisplayIds.Get(), data.DisplayIdsState,
+                                                                       D3D12_RESOURCE_STATE_RENDER_TARGET);
+            commands->ResourceBarrier(1, &toTarget);
+            data.DisplayIdsState = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        }
+        {
+            RenderProfiler::ScopedEvent profile("Display Detail Triangle IDs", commands);
+            ScopedBufferState arguments(commands, Frame().Commands, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+            ScopedBufferState count(commands, Frame().Count, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+            ScopedBufferState vertices(commands, data.Vertices, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+            ScopedBufferState indices(commands, data.Indices, D3D12_RESOURCE_STATE_INDEX_BUFFER);
+            const auto rtv = data.DisplayIdsRtvHeap->GetCPUDescriptorHandleForHeapStart();
+            const auto dsv = data.DisplayDepthDsvHeap->GetCPUDescriptorHandleForHeapStart();
+            const float noTriangle[4] = {};
+            commands->ClearRenderTargetView(rtv, noTriangle, 0, nullptr);
+            const D3D12_VIEWPORT viewport{0.0f, 0.0f, float(width), float(height), 0.0f, 1.0f};
+            const D3D12_RECT scissor{0, 0, LONG(width), LONG(height)};
+            commands->RSSetViewports(1, &viewport);
+            commands->RSSetScissorRects(1, &scissor);
+            BindGraphicsMaterialRoot(commands, data, constantsHandle, gpuFirst);
+            commands->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            // 1. 深度マスク
+            commands->OMSetRenderTargets(0, nullptr, FALSE, &dsv);
+            commands->SetPipelineState(data.DisplayDetailMaskPSO.Get());
+            commands->DrawInstanced(3, 1, 0, 0);
+            // 2. 三角形 ID（マスクで残った画素だけピクセルシェーダーが走る）
+            commands->OMSetRenderTargets(1, &rtv, FALSE, &dsv);
+            commands->SetPipelineState(data.VisibilityPSO.Get());
+            const D3D12_VERTEX_BUFFER_VIEW vb{data.Vertices.Resource()->GetGPUVirtualAddress(),
+                                              static_cast<UINT>(data.CpuVertices.size() * sizeof(StaticModelVertex)),
+                                              sizeof(StaticModelVertex)};
+            const D3D12_INDEX_BUFFER_VIEW ib{data.Indices.Resource()->GetGPUVirtualAddress(),
+                                             static_cast<UINT>(data.CpuIndices.size() * 4), DXGI_FORMAT_R32_UINT};
+            commands->IASetVertexBuffers(0, 1, &vb);
+            commands->IASetIndexBuffer(&ib);
+            commands->ExecuteIndirect(data.Signature.Get(), Frame().Commands.Capacity(), Frame().Commands.Resource(), 0,
+                                      Frame().Count.Resource(), 0);
+        }
+        {
+            const auto toRead = CD3DX12_RESOURCE_BARRIER::Transition(
+                data.DisplayIds.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            commands->ResourceBarrier(1, &toRead);
+            data.DisplayIdsState = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        }
+        {
+            // 3. 合成
+            ScopedGeometryRead geometryRead(commands, data);
+            BindMaterialEvaluationRoot(commands, data, data.DisplayDetailRasterPSO.Get(), constantsHandle);
+            commands->SetComputeRootDescriptorTable(
+                10, CD3DX12_GPU_DESCRIPTOR_HANDLE(gpuFirst, RendererState::g_kDISPLAY_DETAIL_ID_SRV_OFFSET, increment));
+            commands->SetComputeRootDescriptorTable(13, inputs.SceneLightingSrv);
+            commands->SetComputeRootDescriptorTable(11, gpuFirst);
+            const UINT groupsX = (width + 7) / 8, groupsY = (height + 7) / 8;
+            commands->Dispatch(groupsX, groupsY, 1); // 汎用版
+            // 専用版：受け持つマテリアルの画素だけ。各画素を書くのはどれか 1 つの dispatch なので、間の障壁は要らない
+            for (const auto& material : specialized)
+            {
+                DisplayDetailConstants own = constants;
+                own.Indices.w = material.Material + 1u;
+                commands->SetPipelineState(material.Pso);
+                commands->SetComputeRootDescriptorTable(
+                    1, FrameConstants::AllocateTransientConstantBuffer(&own, sizeof(own)));
+                commands->Dispatch(groupsX, groupsY, 1);
+            }
+        }
+        for (auto& barrier : barriers)
+        {
+            std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+        }
+        commands->ResourceBarrier(_countof(barriers), barriers);
+    }
+}
+
+bool GPUDrivenRenderer::ResolveDisplayMaterialDetail(ID3D12GraphicsCommandList* commands,
+                                                     const DisplayMaterialDetailInputs& inputs)
+{
+    auto& data = Data();
+    // このフレームに Visibility 解決が走っていなければ、Visibility バッファの三角形 ID は古いので使わない。
+    const bool resolvedThisFrame = data.VisibilityResolvedThisFrame;
+    data.VisibilityResolvedThisFrame = false;
+    if (!commands || !data.Active || inputs.Strength <= 0.0f || !inputs.Output || !inputs.TsrHistory ||
+        !inputs.TsrDetailHistory || !inputs.TsrPreviousHistory || !inputs.InternalBaseColor || !inputs.InternalEmission ||
+        !inputs.SceneLighting || !inputs.InternalDisplayColor)
+    {
+        return false;
+    }
+    const auto outputDesc = inputs.Output->GetDesc();
+    const auto historyDesc = inputs.TsrHistory->GetDesc();
+    const auto internalDesc = inputs.InternalBaseColor->GetDesc();
+    if (historyDesc.Width != outputDesc.Width || historyDesc.Height != outputDesc.Height ||
+        (internalDesc.Width >= outputDesc.Width && internalDesc.Height >= outputDesc.Height) ||
+        !(outputDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS))
+    {
+        return false;
+    }
+    if (resolvedThisFrame ? (!inputs.Visibility || !EnsureDisplayDetailPipeline(data))
+                          : (!inputs.InternalDepth || !EnsureDisplayDetailRasterPipelines(data)))
+    {
+        return false;
+    }
+    const UINT width = static_cast<UINT>(outputDesc.Width), height = outputDesc.Height;
+    if (!resolvedThisFrame && !EnsureDisplayDetailTargets(data, width, height))
+    {
+        return false;
+    }
+    RenderProfiler::ScopedEvent profile("Display Material Detail", commands);
+    auto* device = GraphicsDevice::GetDevice();
+    ID3D12DescriptorHeap* heap = FrameConstants::GetCbvHeap();
+    const UINT increment = FrameConstants::GetCbvIncrementSize();
+    const UINT first = RendererState::g_kDISPLAY_DETAIL_DESCRIPTOR_START +
+                       (inputs.FrameSlot % RendererState::g_kFRAME_COUNT) *
+                           RendererState::g_kDISPLAY_DETAIL_DESCRIPTORS_PER_FRAME;
+    const CD3DX12_CPU_DESCRIPTOR_HANDLE cpuFirst(heap->GetCPUDescriptorHandleForHeapStart(), first, increment);
+    const CD3DX12_GPU_DESCRIPTOR_HANDLE gpuFirst(heap->GetGPUDescriptorHandleForHeapStart(), first, increment);
+    if (!resolvedThisFrame)
+    {
+        RecordRasterDisplayDetail(commands, data, inputs, width, height, first, cpuFirst, gpuFirst);
+        return true;
+    }
+
+    // u0 出力、u1 内部の基本色、u2 内部の発光、u3 TSR 履歴、u4 null、u5 前フレームの TSR 履歴色
+    ID3D12Resource* uavResources[RendererState::g_kDISPLAY_DETAIL_UAVS_PER_FRAME] = {
+        inputs.Output, inputs.InternalBaseColor, inputs.InternalEmission, inputs.TsrHistory, nullptr,
+        inputs.TsrPreviousHistory};
+    for (UINT i = 0; i < RendererState::g_kDISPLAY_DETAIL_UAVS_PER_FRAME; ++i)
+    {
+        CreateTextureUav(device, uavResources[i], CD3DX12_CPU_DESCRIPTOR_HANDLE(cpuFirst, i, increment));
+    }
+
+    constexpr auto pixelRead = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    constexpr auto anyRead = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    constexpr auto uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    D3D12_RESOURCE_BARRIER barriers[] = {
+        CD3DX12_RESOURCE_BARRIER::Transition(inputs.Output, inputs.OutputState, uav),
+        CD3DX12_RESOURCE_BARRIER::Transition(inputs.TsrHistory, inputs.TsrHistoryState, uav),
+        CD3DX12_RESOURCE_BARRIER::Transition(inputs.TsrPreviousHistory,
+                                             D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, uav),
+        CD3DX12_RESOURCE_BARRIER::Transition(inputs.InternalBaseColor, pixelRead, uav),
+        CD3DX12_RESOURCE_BARRIER::Transition(inputs.InternalEmission, pixelRead, uav),
+        CD3DX12_RESOURCE_BARRIER::Transition(inputs.Visibility, pixelRead, anyRead),
+        CD3DX12_RESOURCE_BARRIER::Transition(inputs.SceneLighting, pixelRead, anyRead),
+        CD3DX12_RESOURCE_BARRIER::Transition(inputs.InternalDisplayColor, pixelRead, anyRead)};
+    commands->ResourceBarrier(_countof(barriers), barriers);
+    {
+        ScopedGeometryRead geometryRead(commands, data);
+        DisplayDetailConstants constants{};
+        constants.Base = data.LastResolveConstants;
+        constants.Base.ViewportSize = {static_cast<float>(width), static_cast<float>(height)};
+        constants.Params = {inputs.JitterUv.x, inputs.JitterUv.y, inputs.Strength, inputs.Exposure};
+        BindDisplayDetailInputs(device, inputs, first, cpuFirst, constants);
+        BindMaterialEvaluationRoot(commands, data, data.DisplayDetailPSO.Get(),
+                                   FrameConstants::AllocateTransientConstantBuffer(&constants, sizeof(constants)));
+        commands->SetComputeRootDescriptorTable(10, inputs.VisibilitySrv);
+        commands->SetComputeRootDescriptorTable(13, inputs.SceneLightingSrv);
+        commands->SetComputeRootDescriptorTable(11, gpuFirst);
+        commands->Dispatch((width + 7) / 8, (height + 7) / 8, 1);
+    }
+    for (auto& barrier : barriers)
+    {
+        std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+    }
+    commands->ResourceBarrier(_countof(barriers), barriers);
     return true;
 }
 

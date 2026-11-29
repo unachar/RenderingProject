@@ -10,7 +10,7 @@
 - プレビューでは予測分布を参照 GGX 以下に制限する。同じ方向対を入れ替えても分布項は変わらず、鏡面項は対応する参照式のエネルギーを超えない。BSDF サンプリングと PDF の変更は後続工程に属する。
 - 1 ステップは GPU 上で生成する 64 サンプルのバッチ。Slang の逆モード自動微分、ワークグループ内の勾配集約、個別勾配のクリップ、RTXNS の Adam を使う。独立した 64 点で対数補正の MSE を測る。別の材質、画像、実シーンへの汎化を測る指標には画像・シーンの検証が必要になる。
 - GPU 時間は既存のグラフィックスキューのタイムスタンプから取得する。学習時間はそのフレームで記録した全学習 Dispatch、プレビュー時間は選択中の表示モードの Dispatch を含む。直近の学習時間を使って次のフレームのステップ数を調整する。最小 1 ステップのため厳密な時間上限ではない。表示するメモリは D3D12 が報告するモデルの既定ヒープ割当サイズで、プレビューターゲットは既存のものを使用する。
-- 学習と BRDF の評価は FP32。ネイティブ FP16 と対応 PSO が利用できる場合、プレビューの MLP 演算を **FP16 inference** で切り替えられる。Cooperative Vector の旧プレビュー ABI の照会結果を表示する。Tensor Core、FP8、Shader Model 6.10 の Linear Algebra を使った実行経路は未導入。
+- 学習と BRDF の評価は FP32。Shader Model 6.10 と LinAlg 対応の PSO を利用できる場合は **LinAlg FP16 inference** が自動で有効になる。MLP の 2 層を FP16 の行列とベクトルの積で評価し、重み行列は GPU 上で作成する。LinAlg をオフにした場合は FP32 か、対応環境で **FP16 inference** を選べる。**GPU details** に Shader Model と LinAlg Tier を表示する。
 
 ## エンジンとの接続
 
@@ -20,7 +20,7 @@
 
 ## 実機での測定
 
-GeForce RTX 3050 Laptop GPU（4 GiB）、ドライバー 617.14、Release x64。DX12 デバイスの Shader Model は 6.8 で、ネイティブ FP16 を確認した。同梱 RTXNS の旧 Cooperative Vector 向け構成は Agility SDK 1.717.0-preview と対応 DXC を想定しており、エンジンは SDK 715 と DXC 1.9.2602.24 を使用する。Microsoft の Linear Algebra プレビューの前提も異なる。[DirectX Linear Algebra の互換性要件](https://devblogs.microsoft.com/directx/d3d12-linalg-preview/)
+以下は LinAlg 導入前の計測値。GeForce RTX 3050 Laptop GPU（4 GiB）、ドライバー 617.14、Release x64、Shader Model 6.8 で計測した。[DirectX Linear Algebra の互換性要件](https://devblogs.microsoft.com/directx/d3d12-linalg-preview/)
 
 | 項目 | 実測値 |
 | --- | --- |

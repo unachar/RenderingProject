@@ -1024,7 +1024,7 @@ namespace MaterialGraphPreview
                     ReleaseTexture(it->second.Texture);
                     it = cache.Images.erase(it);
                 }
-                EvaluateImages(graph, cache, static_cast<float>(now), !changed);
+                EvaluateImages(graph, cache, MaterialManager::GraphTime(), !changed);
             }
             return cache;
         }
@@ -1175,7 +1175,7 @@ namespace MaterialGraphPreview
             request.Clip = ClipValue(graph);
             request.Resolution = gpu->second.Resolution;
             request.Animated = gpu->second.Animated;
-            request.Time = static_cast<float>(ImGui::GetTime());
+            request.Time = MaterialManager::GraphTime();
             MaterialGraphGpu::PreviewImage image;
             if (MaterialGraphGpu::RequestPreview(request, image))
             {

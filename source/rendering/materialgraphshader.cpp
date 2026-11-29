@@ -1191,12 +1191,21 @@ namespace MaterialGraphSpecialization
             ShaderDeferred = 0,  // CPU 経路：DeferredPS
             ShaderGpuDriven = 1, // GPU 駆動 / メッシュレット：GPUDrivenOpaquePS（= MeshletOpaquePS）
             ShaderNanite = 2,    // ネイティブ階層：VirtualGeometryOpaquePS
-            ShaderKindCount = 3,
+            ShaderDisplayDetail = 3, // 表示解像度のマテリアル再評価：GPUDrivenDisplayDetailCS（コンピュート）
+            ShaderKindCount = 4,
         };
 
         uint32_t ShaderFor(Pipeline pipeline)
         {
-            return pipeline == Pipeline::Nanite ? ShaderNanite : ShaderGpuDriven;
+            switch (pipeline)
+            {
+                case Pipeline::Nanite:
+                    return ShaderNanite;
+                case Pipeline::DisplayDetail:
+                    return ShaderDisplayDetail;
+                default:
+                    return ShaderGpuDriven;
+            }
         }
 
         enum State : int
@@ -1294,6 +1303,8 @@ namespace MaterialGraphSpecialization
                     return "shader/hlsl/DeferredPS.hlsl";
                 case ShaderNanite:
                     return "shader/hlsl/VirtualGeometryOpaquePS.hlsl";
+                case ShaderDisplayDetail:
+                    return "shader/hlsl/GPUDrivenDisplayDetailCS.hlsl";
                 default:
                     return "shader/hlsl/GPUDrivenOpaquePS.hlsl";
             }
@@ -1307,6 +1318,8 @@ namespace MaterialGraphSpecialization
                     return "DeferredPS";
                 case ShaderNanite:
                     return "NativePS";
+                case ShaderDisplayDetail:
+                    return "DisplayDetailCS";
                 default:
                     return "GpuDrivenPS";
             }
@@ -2310,6 +2323,12 @@ namespace MaterialGraphSpecialization
                     wrapper += "#define MG_SPEC_NOISE_LOD 1\n"; // 画素に収まらないノイズのオクターブを省く
                 }
             }
+            const bool compute = kind == ShaderDisplayDetail;
+            if (compute)
+            {
+                // 専用版を使うのはラスター G-buffer のフレーム（マテリアルのあるシーンはコンピュート G-buffer を使わない）
+                wrapper += "#define DISPLAY_DETAIL_RASTER_IDS 1\n";
+            }
             wrapper += "#include \"" + Slashes(ShaderSource(kind)) + "\"\n";
             std::string error;
             ComPtr<ID3DBlob> blob;
@@ -2319,7 +2338,8 @@ namespace MaterialGraphSpecialization
             }
             else
             {
-                blob = CompileFile(wrapperFile, raytracing, false, "ps_6_5", error);
+                // 合成はクアッド演算とコンピュートの微分を使うので SM 6.6。レイトレーシングの影は使わない
+                blob = CompileFile(wrapperFile, raytracing && !compute, false, compute ? "cs_6_6" : "ps_6_5", error);
             }
             const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
             if (!blob)
@@ -2810,6 +2830,7 @@ namespace MaterialGraphSpecialization
             uint64_t ValueKey = 0;
             bool ValuesStable = false;
             uint32_t Features = 0xffffffffu;
+            bool UsesTime = false;
         };
 
         std::vector<Candidate> Candidates(uint8_t usageBits, size_t& materialCount)
@@ -2834,7 +2855,8 @@ namespace MaterialGraphSpecialization
                 const uint32_t material = GpuScene::FindAssetMaterial(graph.Handle);
                 if (material < usage.size() && (usage[material] & usageBits) != 0)
                 {
-                    result.push_back({material, graph.Key, graph.ValueKey, graph.ValuesStable, graph.Features});
+                    result.push_back(
+                        {material, graph.Key, graph.ValueKey, graph.ValuesStable, graph.Features, graph.UsesTime});
                 }
             }
             return result;
@@ -3163,6 +3185,29 @@ namespace MaterialGraphSpecialization
             }
             if (auto* pso = SelectPipeline(candidate.Key, candidate.ValueKey, candidate.ValuesStable, candidate.Features,
                                            Pipeline::GpuDriven))
+            {
+                result.push_back({candidate.Material, pso});
+            }
+        }
+        return result;
+    }
+
+    std::vector<NativeMaterial> BuildDisplayDetailMaterials(size_t maximum)
+    {
+        std::vector<NativeMaterial> result;
+        size_t materialCount = 0;
+        for (const auto& candidate : Candidates(3u, materialCount))
+        {
+            if (result.size() >= maximum)
+            {
+                break;
+            }
+            if (!candidate.UsesTime)
+            {
+                continue; // 再評価は時間で動くマテリアルの面が主な対象。それ以外は汎用版で足りる
+            }
+            if (auto* pso = SelectPipeline(candidate.Key, candidate.ValueKey, candidate.ValuesStable, candidate.Features,
+                                           Pipeline::DisplayDetail))
             {
                 result.push_back({candidate.Material, pso});
             }

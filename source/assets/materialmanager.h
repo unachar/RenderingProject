@@ -4,6 +4,7 @@
 #include "componentmanager.h"
 #include <functional>
 #include <array>
+#include <memory>
 
 class MaterialGraph;
 enum class MaterialSamplerType : int;
@@ -33,6 +34,8 @@ struct MaterialRuntime
     // ---- マテリアルグラフの描画時評価（MaterialGraphVM.hlsli）
     int GraphProgramSrv = -1;           // プログラムのデータテクスチャ（テクスチャ表の SRV）
     uint64_t GraphProgramHash = 0;      // 書き込み済みのプログラム
+    // 適用済みモデルの描画経路を、編集中のグラフから切り替えるために保持する。
+    std::shared_ptr<const MaterialGraph> NeuralGraph;
     std::array<float, 4> GraphHeader{}; // [0] テクセル（毎フレーム時刻を書き換える）
     bool GraphUsesTime = false;
     bool GraphUsesView = false; // グラフ全体が視点で変わる
@@ -110,6 +113,8 @@ class MaterialManager
     // ---- マテリアルグラフの描画時評価（GPU）
     // グラフをプログラムにしてエンジンのシェーダーへ渡す（nullptr / 設定オフ / 未対応ノードで無効 = ベイクの値）
     static void SetGraphProgram(AssetHandle handle, const MaterialGraph* graph);
+    static bool GetNeuralMaterialsEnabled();
+    static void SetNeuralMaterialsEnabled(bool enabled);
     // 毎フレーム（描画の記録前）：保存済みグラフの読み込み、プログラムの反映、時刻の更新
     static void UpdateGraphPrograms();
     static bool IsGraphProgramActive(AssetHandle handle);
@@ -118,6 +123,10 @@ class MaterialManager
     static void MarkUsed(AssetHandle handle);
     // グラフの時刻（Time ノード。描画時評価と同じ時計）
     static float GraphTime();
+    // 検証用：0 以上を設定するとグラフの時刻をその値に固定する（負の値で通常の時計に戻す）
+    static void SetGraphTimeOverride(float seconds);
+    // 時刻で変わるグラフ（Time ノード）を、最近の描画で使っているマテリアルがあるか（UpdateGraphPrograms で更新）
+    static bool IsAnimatedGraphInUse();
     // 発光が視点 / 時刻で変わるグラフ（GI・反射用の発光テクスチャを毎フレーム焼き直す対象）
     struct DynamicEmissionSource
     {
@@ -146,6 +155,7 @@ class MaterialManager
         uint64_t ValueKey = 0;     // 値キー（2 段目）
         bool ValuesStable = false; // 値の編集が止まっている（2 段目を使ってよい）
         uint32_t Features = 0xffffffffu; // SpecializationFeatures
+        bool UsesTime = false;           // 時間で動くグラフ
     };
     // 専用シェーダーで使う機能のビット（MaterialSurface.hlsli の MGSPEC_*）。使うかもしれない機能は 1（安全側）
     static uint32_t SpecializationFeatures(const MaterialRuntime& runtime);

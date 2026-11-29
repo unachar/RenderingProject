@@ -95,6 +95,11 @@ namespace EditorWidgets
             {
                 TemporalUpscaler::SetSubpixelAAEnabled(subpixelAA);
             }
+            bool neuralAssist = TemporalUpscaler::IsNeuralAssistEnabled();
+            if (ImGui::Checkbox("ニューラル補助超解像・AA", &neuralAssist))
+            {
+                TemporalUpscaler::SetNeuralAssistEnabled(neuralAssist);
+            }
             bool inputTaa = TemporalUpscaler::IsInputTaaEnabled();
             ImGui::SliderFloat(EditorProps::RowLabel("シャープネス").c_str(), &TemporalUpscaler::Sharpness(), 0.0f, 1.0f,
                                "%.2f");
@@ -106,6 +111,21 @@ namespace EditorWidgets
             if (ImGui::IsItemClicked(ImGuiMouseButton_Right))
             {
                 TemporalUpscaler::Sharpness() = 0.5f;
+            }
+            ImGui::Checkbox("ちらつく面を表示解像度で再評価", &TemporalUpscaler::DisplayMaterialDetail());
+            if (ImGui::IsItemHovered())
+            {
+                ImGui::SetTooltip("浅い角度で明滅する面やアニメーションする面を、表示画素の位置で評価し直します。\n"
+                                  "GPU 駆動の Visibility バッファとラスター G-buffer に対応します。");
+            }
+            if (TemporalUpscaler::DisplayMaterialDetail())
+            {
+                ImGui::SliderFloat(EditorProps::RowLabel("再評価の強さ").c_str(),
+                                   &TemporalUpscaler::DisplayMaterialDetailStrength(), 0.0f, 1.0f, "%.2f");
+                if (ImGui::IsItemClicked(ImGuiMouseButton_Right))
+                {
+                    TemporalUpscaler::DisplayMaterialDetailStrength() = 1.0f;
+                }
             }
             if (ImGui::Checkbox("入力TAA + TSR（比較用）", &inputTaa))
             {
@@ -252,6 +272,20 @@ namespace EditorWidgets
             {
                 mipBias.Offset = 0.0f;
             }
+            ImGui::Checkbox("浅い角度を安定化##TextureMipBias", &mipBias.GrazingStabilization);
+            if (ImGui::IsItemHovered())
+            {
+                ImGui::SetTooltip("斜めから見た面で、奥行き方向だけバイアスを戻してちらつきを抑えます。\n"
+                                  "横方向のシャープさは保ちます。異方性フィルタに収まらない画素だけ追加で読み込みます。");
+            }
+            ImGui::BeginDisabled(!mipBias.GrazingStabilization);
+            ImGui::DragFloatRange2(EditorProps::RowLabel("異方性比").c_str(), &mipBias.GrazingStart, &mipBias.GrazingEnd,
+                                   0.05f, 1.0f, 32.0f, "開始 %.1f", "完全 %.1f");
+            if (ImGui::IsItemHovered())
+            {
+                ImGui::SetTooltip("足跡の長軸 / 短軸。平面では約 1 / cos(視線と法線の角度)\n2 ≈ 60°、4 ≈ 75°、6 ≈ 80°");
+            }
+            ImGui::EndDisabled();
             ImGui::EndDisabled();
             ImGui::TextDisabled("自動 %+.2f → 適用中 %+.2f（log2(内部 / 表示)）", TextureMipBias::ComputeAutomaticBias(),
                                 TextureMipBias::GetCurrentBias());

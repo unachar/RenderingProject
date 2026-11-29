@@ -23,7 +23,7 @@
       <Outputs>$(ProjectDir)shader\slang\build\%(Filename).cso</Outputs>
       <ExecutionDescription>Compiling Slang shader [%(Stage)]: %(Filename).slang</ExecutionDescription>
       <!-- [AllOptions] によって、Slang.xmlで定義された Switch の値が全て展開されます -->
-      <CommandLineTemplate>"$(ProjectDir)External\RTXNS\slang\bin\slangc.exe" "%(FullPath)" -target dxil [AllOptions] [AdditionalOptions]</CommandLineTemplate>
+      <CommandLineTemplate>"$(SlangCompiler)" "%(FullPath)" -target dxil [AllOptions] [AdditionalOptions]</CommandLineTemplate>
     </SlangShader>
 
     <SlangEntryPoint>
@@ -96,11 +96,12 @@
   <Target Name="SlangCompile"
           BeforeTargets="ClCompile"
           DependsOnTargets="PrepareSlangCompile"
-          Inputs="%(_SlangCompileUnit.SourceFullPath);%(_SlangCompileUnit.AdditionalDependencies);$(MSBuildThisFileFullPath)"
+          Inputs="%(_SlangCompileUnit.SourceFullPath);%(_SlangCompileUnit.AdditionalDependencies);$(MSBuildThisFileFullPath);$(MSBuildProjectFullPath);$(RenderRoot)config\msbuild\Directory.Build.props;$(SlangCompiler);$(DirectXShaderCompilerPackageRoot)build\native\bin\x64\dxcompiler.dll;$(DirectXShaderCompilerPackageRoot)build\native\include\hlsl\dx\linalg.h"
           Outputs="%(_SlangCompileUnit.Outputs)">
     <Message Condition="'@(_SlangCompileUnit)' != ''" Importance="High" Text="%(_SlangCompileUnit.ExecutionDescription)" />
     <MakeDir Condition="'@(_SlangCompileUnit)' != ''" Directories="$([System.IO.Path]::GetDirectoryName('%(_SlangCompileUnit.Outputs)'))" />
-    <Exec Condition="'@(_SlangCompileUnit)' != ''" Command="set &quot;PATH=$(ProjectDir)External\RTXNS\slang\bin;$(DirectXShaderCompilerPackageRoot)build\native\bin\x64;$(WindowsSDK_ExecutablePath_x64);%PATH%&quot; &amp;&amp; &quot;$(ProjectDir)External\RTXNS\slang\bin\slangc.exe&quot; &quot;%(_SlangCompileUnit.SourceFullPath)&quot; -I &quot;$(ProjectDir)External\RTXNS\src\NeuralShading_Shaders&quot; -target dxil -entry %(_SlangCompileUnit.EntryPoint) -stage %(_SlangCompileUnit.Stage) -profile %(_SlangCompileUnit.Profile) %(_SlangCompileUnit.AdditionalOptions) -o &quot;%(_SlangCompileUnit.Outputs)&quot;" />
+    <Error Condition="'@(_SlangCompileUnit)' != '' and !Exists('$(SlangCompiler)')" Text="SlangC $(SlangVersion) is missing. Run tools\restore_shader_toolchain.ps1." />
+    <Exec Condition="'@(_SlangCompileUnit)' != ''" Command="set &quot;PATH=$(DirectXShaderCompilerPackageRoot)build\native\bin\x64;%PATH%&quot; &amp;&amp; &quot;$(SlangCompiler)&quot; &quot;%(_SlangCompileUnit.SourceFullPath)&quot; -I &quot;$(ProjectDir)External\RTXNS\src\NeuralShading_Shaders&quot; -Xdxc &quot;-I$(DirectXShaderCompilerPackageRoot)build\native\include\hlsl&quot; -target dxil -entry %(_SlangCompileUnit.EntryPoint) -stage %(_SlangCompileUnit.Stage) -profile %(_SlangCompileUnit.Profile) %(_SlangCompileUnit.AdditionalOptions) -o &quot;%(_SlangCompileUnit.Outputs)&quot;" />
   </Target>
 
   <Target Name="SlangClean"

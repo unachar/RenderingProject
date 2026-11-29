@@ -107,6 +107,12 @@ cbuffer ConstantBuffer3D : register(b0)
     // ディスプレイスメントの細部法線（ピクセル単位。VertexDeformation::GetPixelDetail）
     float4 DisplacementDetail0; // x = 高さマップ（テクスチャ表の番号、< 0 で無効）, y = 高さの倍率（ローカル）, zw = UV オフセット
     float4 DisplacementDetail1; // (Plane の幅と奥行き、または 0 と頂点の UV 間隔), 強さ, 読み込み済みミップ
+#ifdef SHADER_DISPLAY_MATERIAL_DETAIL
+    // 表示解像度のマテリアル再評価（GPUDrivenDisplayDetailCS.hlsl）だけが使う末尾の値（DisplayDetailConstants と同じ並び）
+    // 解像度は各テクスチャの大きさから取る（定数バッファの 1 枠に収めるため）
+    float4 DisplayDetailParams; // xy = このフレームのジッター（正規化 UV、+Y 下向き）, z = 強さ, w = 露出
+    uint4 DisplayDetailIndices; // x = TSR 入力の SRV のヒープ番号、最上位ビットは時間で動くグラフの使用中フラグ
+#endif
 };
 
 float3 SurfaceViewDirectionCommon(float3 worldPosition, float3 cameraPosition)
@@ -1472,10 +1478,125 @@ float MaterialMipBiasCommon()
 #endif
 }
 
+// ---------------------------------------------------------------------------------------------
+// 浅い角度の足跡の安定化（TextureSamplingParams.zw = 異方性比の開始・終了。終了 <= 開始で無効）
+//   浅い角度では画素の足跡が UV 上で細長い楕円になる。負のバイアスは「ジッターの積み重ねで細部を復元する」前提だが、
+//   浅い角度は再投影の誤差が大きく履歴が当てにならないので、長軸方向は毎フレーム単独で帯域制限しておく必要がある。
+//   そこで負のバイアスを楕円の軸ごとに分ける：
+//     短軸（画面上で面を横切る方向）… バイアスをそのまま掛ける（シャープさを保つ）
+//     長軸（奥へ向かう圧縮方向）    … 異方性比に応じてバイアスを 0（内部解像度の正しいフィルタ）へ戻す
+//   ハードウェアの異方性フィルタ（静的サンプラーは最大 16 倍）に収まらない足跡は、長軸に沿って分割して
+//   複数回読む（最大 kMaterialFootprintMaxTaps 回）。難しい画素にだけサンプルを足す「逆の可変レート」。
+//   どれも現在フレームのサンプリングだけを変えるので、TSR の履歴（ゴースト）には影響しない。
+// ---------------------------------------------------------------------------------------------
+static const float kMaterialSamplerMaxAnisotropy = 16.0f; // マテリアル用の静的サンプラー（s0）の MaxAnisotropy
+static const uint kMaterialFootprintMaxTaps = 4u;
+
+float2 MaterialFootprintStabilizationRange()
+{
+#ifdef RP_MATERIAL_MIP_BIAS_ACTIVE
+    float2 range = TextureSamplingParams.zw;
+    return all(isfinite(range)) ? range : float2(0.0f, 0.0f);
+#else
+    return float2(0.0f, 0.0f);
+#endif
+}
+
+// UV 足跡の楕円（画面の 1 画素 → UV の線形写像 J = [uvDx uvDy]）。
+//   majorAxis：長軸の単位方向、majorLength / minorLength：半軸ではなく 1 画素ぶんの長さ（特異値）
+struct MaterialFootprint
+{
+    float2 MajorAxis;
+    float MajorLength;
+    float MinorLength;
+};
+
+MaterialFootprint AnalyzeMaterialFootprint(float2 uvDx, float2 uvDy)
+{
+    // J J^T = [[p, q], [q, r]] の固有値が特異値の 2 乗。短軸は |det J| / 長軸で求め、桁落ちを避ける。
+    const float p = uvDx.x * uvDx.x + uvDy.x * uvDy.x;
+    const float q = uvDx.x * uvDx.y + uvDy.x * uvDy.y;
+    const float r = uvDx.y * uvDx.y + uvDy.y * uvDy.y;
+    const float halfDifference = 0.5f * (p - r);
+    const float majorSquared = 0.5f * (p + r) + sqrt(halfDifference * halfDifference + q * q);
+    const float determinant = abs(uvDx.x * uvDy.y - uvDx.y * uvDy.x);
+
+    MaterialFootprint footprint;
+    footprint.MajorLength = sqrt(max(majorSquared, 0.0f));
+    footprint.MinorLength = footprint.MajorLength > 0.0f ? determinant / footprint.MajorLength : 0.0f;
+    // 固有ベクトルは 2 通りの式のうち、成分の大きい方を使う（q ≈ 0 の軸平行な足跡でも安定させる）。
+    const float2 fromRow0 = float2(q, majorSquared - p);
+    const float2 fromRow1 = float2(majorSquared - r, q);
+    const float2 axis = dot(fromRow0, fromRow0) > dot(fromRow1, fromRow1) ? fromRow0 : fromRow1;
+    const float axisLengthSquared = dot(axis, axis);
+    footprint.MajorAxis = axisLengthSquared > 1.0e-30f ? axis * rsqrt(axisLengthSquared) : float2(1.0f, 0.0f);
+    return footprint;
+}
+
+// 勾配の長軸成分だけを majorScale 倍、それ以外を minorScale 倍する。
+float2 ScaleFootprintGradient(float2 gradient, float2 majorAxis, float minorScale, float majorScale)
+{
+    return gradient * minorScale + majorAxis * (dot(gradient, majorAxis) * (majorScale - minorScale));
+}
+
+float4 SampleMaterialFootprintCommon(Texture2D source, SamplerState samplerState, float2 uv, float2 uvDx, float2 uvDy,
+                                     float bias, out bool handled)
+{
+    handled = false;
+    const float2 range = MaterialFootprintStabilizationRange();
+    if (bias >= 0.0f || range.y <= range.x)
+    {
+        return 0;
+    }
+    const MaterialFootprint footprint = AnalyzeMaterialFootprint(uvDx, uvDy);
+    if (!(footprint.MinorLength > 0.0f) || !isfinite(footprint.MajorLength))
+    {
+        return 0; // 退化した足跡（面と平行な視線など）は従来どおり
+    }
+    const float anisotropy = footprint.MajorLength / footprint.MinorLength;
+    const float stabilization = smoothstep(range.x, range.y, anisotropy);
+    if (stabilization <= 0.0f)
+    {
+        return 0;
+    }
+    handled = true;
+
+    const float minorScale = exp2(bias);
+    // 長軸方向に読み込む UV の総延長（1 画素の長軸の長さ × 長軸側のバイアス）
+    const float majorSpan = footprint.MajorLength * exp2(bias * (1.0f - stabilization));
+    // 1 回の読み込みでハードウェアの異方性に収まる長軸の長さ。超えた分だけ長軸に沿って分割する。
+    const float minorFiltered = footprint.MinorLength * minorScale;
+    const float tapLimit = minorFiltered * kMaterialSamplerMaxAnisotropy;
+    const uint taps = (uint)clamp(ceil(majorSpan / max(tapLimit, 1.0e-30f)), 1.0f, (float)kMaterialFootprintMaxTaps);
+    const float tapSpan = majorSpan / taps;
+    const float majorScale = tapSpan / footprint.MajorLength;
+    const float2 tapDx = ScaleFootprintGradient(uvDx, footprint.MajorAxis, minorScale, majorScale);
+    const float2 tapDy = ScaleFootprintGradient(uvDy, footprint.MajorAxis, minorScale, majorScale);
+
+    float4 sum = 0;
+    [loop] for (uint tap = 0; tap < taps; ++tap)
+    {
+        // 総延長を taps 等分した区間の中心（1 回のときは中心そのもの）
+        const float offset = ((tap + 0.5f) / taps - 0.5f) * majorSpan;
+        sum += source.SampleGrad(samplerState, uv + footprint.MajorAxis * offset, tapDx, tapDy);
+    }
+    return sum / taps;
+}
+
 float4 SampleMaterialBiasCommon(Texture2D source, SamplerState samplerState, float2 uv)
 {
 #ifdef RP_MATERIAL_MIP_BIAS_ACTIVE
-    return source.SampleBias(samplerState, uv, MaterialMipBiasCommon());
+    const float bias = MaterialMipBiasCommon();
+    // 微分は分岐の外で取る（足跡の判定は画素ごとに分かれる）
+    const float2 uvDx = ddx(uv);
+    const float2 uvDy = ddy(uv);
+    bool handled;
+    const float4 stabilized = SampleMaterialFootprintCommon(source, samplerState, uv, uvDx, uvDy, bias, handled);
+    if (handled)
+    {
+        return stabilized;
+    }
+    return source.SampleBias(samplerState, uv, bias);
 #else
     return source.Sample(samplerState, uv);
 #endif
@@ -1483,7 +1604,14 @@ float4 SampleMaterialBiasCommon(Texture2D source, SamplerState samplerState, flo
 
 float4 SampleMaterialGradCommon(Texture2D source, SamplerState samplerState, float2 uv, float2 uvDx, float2 uvDy)
 {
-    float scale = exp2(MaterialMipBiasCommon());
+    const float bias = MaterialMipBiasCommon();
+    bool handled;
+    const float4 stabilized = SampleMaterialFootprintCommon(source, samplerState, uv, uvDx, uvDy, bias, handled);
+    if (handled)
+    {
+        return stabilized;
+    }
+    float scale = exp2(bias);
     return source.SampleGrad(samplerState, uv, uvDx * scale, uvDy * scale);
 }
 

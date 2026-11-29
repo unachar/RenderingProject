@@ -106,6 +106,12 @@ class RenderTargets : protected RendererState
         return GetRenderTarget(RenderTargetType::EditorScene).Get();
     }
 
+    // アップスケール前のポストプロセス結果（Custom TSR の入力）。
+    static ID3D12Resource* GetPostProcessResource()
+    {
+        return GetRenderTarget(RenderTargetType::PostProcess).Get();
+    }
+
     static D3D12_GPU_DESCRIPTOR_HANDLE GetGBufferSrvHandle(GBufferType type)
     {
         return m_GBufferSrvHandles[static_cast<UINT>(type)];

@@ -4,9 +4,7 @@
 #define main EvaluateMaterial
 #include "DeferredPS.hlsl"
 #undef main
-ByteAddressBuffer Vertices : register(t33);
-ByteAddressBuffer Indices : register(t34);
-StructuredBuffer<uint4> Geometry : register(t35);
+#include "VisibilityReconstruct.hlsli"
 Texture2D<uint4> Visibility : register(t36);
 Texture2D<float> HardwareDepth : register(t45);
 RWTexture2D<float4> OutColor : register(u0);
@@ -15,115 +13,6 @@ RWTexture2D<float> OutDepth : register(u2);
 RWTexture2D<float4> OutMaterial : register(u3);
 RWTexture2D<float4> OutShadow : register(u4);
 RWTexture2D<float4> OutEmission : register(u5);
-
-struct VertexData
-{
-    float3 P, N;
-    float2 U;
-    float4 C;
-};
-
-VertexData Vertex(uint index)
-{
-    uint a = index * 48u;
-    VertexData v;
-    v.P = asfloat(Vertices.Load3(a));
-    v.N = asfloat(Vertices.Load3(a + 12));
-    v.U = asfloat(Vertices.Load2(a + 24));
-    v.C = asfloat(Vertices.Load4(a + 32));
-    return v;
-}
-
-float Cross2(float2 a, float2 b)
-{
-    return a.x * b.y - a.y * b.x;
-}
-
-bool Reconstruct(uint4 id, float2 pixel, uint2 extent, out PSInput3D input)
-{
-    input = (PSInput3D)0;
-    uint4 geometry = Geometry[id.y];
-    if (geometry.w == 0 || id.z >= geometry.y / 3u)
-    {
-        return false;
-    }
-    uint3 index = Indices.Load3((geometry.x + id.z * 3u) * 4u) + geometry.zzz;
-    VertexData a = Vertex(index.x), b = Vertex(index.y), c = Vertex(index.z);
-    GPUInstanceData instance = gSceneInstances[id.x];
-    float4 wa = mul(float4(a.P, 1), instance.World);
-    float4 wb = mul(float4(b.P, 1), instance.World);
-    float4 wc = mul(float4(c.P, 1), instance.World);
-    float4 ca = mul(mul(wa, View), Projection);
-    float4 cb = mul(mul(wb, View), Projection);
-    float4 cc = mul(mul(wc, View), Projection);
-    if (min(abs(ca.w), min(abs(cb.w), abs(cc.w))) < 1e-7)
-    {
-        return false;
-    }
-    float2 pa = ca.xy / ca.w;
-    float2 pb = cb.xy / cb.w;
-    float2 pc = cc.xy / cc.w;
-    float2 p = pixel / float2(extent) * float2(2, -2) + float2(-1, 1);
-    float determinant = Cross2(pb - pa, pc - pa);
-    if (abs(determinant) < 1e-12)
-    {
-        return false;
-    }
-    float3 bary;
-    bary.y = Cross2(p - pa, pc - pa) / determinant;
-    bary.z = Cross2(pb - pa, p - pa) / determinant;
-    bary.x = 1 - bary.y - bary.z;
-    float depth = dot(bary, float3(ca.z / ca.w, cb.z / cb.w, cc.z / cc.w));
-    float3 weights = bary / float3(ca.w, cb.w, cc.w);
-    float sum = weights.x + weights.y + weights.z;
-    if (abs(sum) < 1e-9)
-    {
-        return false;
-    }
-    weights /= sum;
-    input.Position = float4(pixel, saturate(depth), 1);
-    input.WorldPos = wa.xyz * weights.x + wb.xyz * weights.y + wc.xyz * weights.z;
-    input.ViewPos = mul(float4(input.WorldPos, 1), View).xyz;
-    input.Normal = normalize(mul(a.N * weights.x + b.N * weights.y + c.N * weights.z, (float3x3)instance.World));
-    input.TexCoord = a.U * weights.x + b.U * weights.y + c.U * weights.z;
-    input.Diffuse = a.C * weights.x + b.C * weights.y + c.C * weights.z;
-    input.CameraPos = CameraPos;
-    input.InstanceID = id.x;
-    return all(isfinite(input.WorldPos)) && all(isfinite(input.TexCoord));
-}
-
-#if GEOMETRIC_SPECULAR_AA
-void PrepareVisibilityMaterialGradients(PSInput3D input, uint4 id, uint2 extent)
-{
-    PSInput3D x, y;
-    bool vx = Reconstruct(id, input.Position.xy + float2(1, 0), extent, x);
-    bool vy = Reconstruct(id, input.Position.xy + float2(0, 1), extent, y);
-    VisibilityUvDx = vx ? x.TexCoord - input.TexCoord : 0;
-    VisibilityUvDy = vy ? y.TexCoord - input.TexCoord : 0;
-    VisibilityWorldDx = vx ? x.WorldPos - input.WorldPos : 0;
-    VisibilityWorldDy = vy ? y.WorldPos - input.WorldPos : 0;
-    // Reconstruct extrapolates this triangle, never a neighboring visibility-buffer triangle.
-    VisibilityNormalDx = GeometricSpecularAA::NormalDifference(input.Normal.xyz, x.Normal.xyz, vx);
-    VisibilityNormalDy = GeometricSpecularAA::NormalDifference(input.Normal.xyz, y.Normal.xyz, vy);
-}
-#endif
-
-GBufferOutput Shade(PSInput3D input, uint4 id, uint2 extent)
-{
-#if GEOMETRIC_SPECULAR_AA
-    PrepareVisibilityMaterialGradients(input, id, extent);
-#else
-    // Preserve the original OFF path, including compiler inlining and operation order.
-    PSInput3D x, y;
-    bool vx = Reconstruct(id, input.Position.xy + float2(1, 0), extent, x);
-    bool vy = Reconstruct(id, input.Position.xy + float2(0, 1), extent, y);
-    VisibilityUvDx = vx ? x.TexCoord - input.TexCoord : 0;
-    VisibilityUvDy = vy ? y.TexCoord - input.TexCoord : 0;
-    VisibilityWorldDx = vx ? x.WorldPos - input.WorldPos : 0;
-    VisibilityWorldDy = vy ? y.WorldPos - input.WorldPos : 0;
-#endif
-    return EvaluateMaterial(input, (id.w & 1u) != 0);
-}
 
 void Store(uint2 p, GBufferOutput v, float depth)
 {

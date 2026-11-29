@@ -1934,6 +1934,9 @@
     <ClCompile Include="source\core\temporallightingvalidation.cpp">
       <Filter>core</Filter>
     </ClCompile>
+    <ClCompile Include="source\core\tsrneuralcapture.cpp">
+      <Filter>core</Filter>
+    </ClCompile>
     <ClCompile Include="source\editor\editorpreferences.cpp">
       <Filter>editor</Filter>
     </ClCompile>
@@ -2064,6 +2067,9 @@
       <Filter>core</Filter>
     </ClInclude>
     <ClInclude Include="source\core\temporallightingvalidation.h">
+      <Filter>core</Filter>
+    </ClInclude>
+    <ClInclude Include="source\core\tsrneuralcapture.h">
       <Filter>core</Filter>
     </ClInclude>
     <ClInclude Include="source\core\viewportinputgate.h">

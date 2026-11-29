@@ -16,6 +16,7 @@ namespace RenderFeature
         bool BindlessResources = false;
         // SM6.2 のネイティブ 16bit 演算（-enable-16bit-types）。Requirements には含めない（各シェーダーが自動で退避）。
         bool Native16BitShaderOps = false;
+        uint32_t LinearAlgebraTier = 0;
         // Work Graphs（Tier 1.0 以上）と Mesh Nodes（Tier 1.1 以上。Agility SDK 1.715.0-preview で確認）。
         // 判定のみで、Requirements / Evaluate の対象には含めない。
         bool WorkGraphs = false;

@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
-  <Import Project="packages\Microsoft.Direct3D.D3D12.1.715.0-preview\build\native\Microsoft.Direct3D.D3D12.props" Condition="Exists('packages\Microsoft.Direct3D.D3D12.1.715.0-preview\build\native\Microsoft.Direct3D.D3D12.props')" />
+  <Import Project="packages\Microsoft.Direct3D.D3D12.1.722.1-preview\build\native\Microsoft.Direct3D.D3D12.props" Condition="Exists('packages\Microsoft.Direct3D.D3D12.1.722.1-preview\build\native\Microsoft.Direct3D.D3D12.props')" />
   <ItemGroup Label="ProjectConfigurations">
     <ProjectConfiguration Include="Debug|Win32">
       <Configuration>Debug</Configuration>
@@ -138,7 +138,7 @@
       <PrecompiledHeader>Use</PrecompiledHeader>
       <PrecompiledHeaderFile>pch.h</PrecompiledHeaderFile>
       <PrecompiledHeaderOutputFile>$(IntDir)$(TargetName).pch</PrecompiledHeaderOutputFile>
-      <AdditionalIncludeDirectories>$(ProjectDir)source\assets;$(ProjectDir)source\core;$(ProjectDir)source\ecs;$(ProjectDir)source\editor;$(ProjectDir)source\entities;$(ProjectDir)source\models;$(ProjectDir)source\physics;$(ProjectDir)source\rendering;$(ProjectDir)source\scene;$(ProjectDir)source\systems;$(ProjectDir)source\utils;$(ProjectDir)packages\Microsoft.Direct3D.DXC.1.9.2602.24\build\native\include;$(ProjectDir)External\ImGuizmo;$(ProjectDir)External\ImGUI;$(ProjectDir)External\DirectXTex\DirectXTex;$(ProjectDir)External\RTXNS\src;$(ProjectDir)External\RTXNS\src\NeuralShading;$(ProjectDir)External\RTXNS\src\Utils;$(ProjectDir)External\RTXNS\external\donut\include;$(ProjectDir)External\RTXNS\external\donut\nvrhi\include;$(ProjectDir)External\RTXNS\external\donut\thirdparty\jsoncpp\include;$(ProjectDir)External\BulletPhysics\src;$(ProjectDir)External\JoltPhysics;$(ProjectDir)External\PhysX\physx\include;$(ProjectDir)External\include\assimp;$(ProjectDir)source;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>$(ProjectDir)source\assets;$(ProjectDir)source\core;$(ProjectDir)source\ecs;$(ProjectDir)source\editor;$(ProjectDir)source\entities;$(ProjectDir)source\models;$(ProjectDir)source\physics;$(ProjectDir)source\rendering;$(ProjectDir)source\scene;$(ProjectDir)source\systems;$(ProjectDir)source\utils;$(DirectXShaderCompilerPackageRoot)build\native\include;$(ProjectDir)External\ImGuizmo;$(ProjectDir)External\ImGUI;$(ProjectDir)External\DirectXTex\DirectXTex;$(ProjectDir)External\RTXNS\src;$(ProjectDir)External\RTXNS\src\NeuralShading;$(ProjectDir)External\RTXNS\src\Utils;$(ProjectDir)External\RTXNS\external\donut\include;$(ProjectDir)External\RTXNS\external\donut\nvrhi\include;$(ProjectDir)External\RTXNS\external\donut\thirdparty\jsoncpp\include;$(ProjectDir)External\BulletPhysics\src;$(ProjectDir)External\JoltPhysics;$(ProjectDir)External\PhysX\physx\include;$(ProjectDir)External\include\assimp;$(ProjectDir)source;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <LanguageStandard>stdcpp23</LanguageStandard>
     </ClCompile>
     <Link>
@@ -146,7 +146,7 @@
       <ProgramDatabaseFile>$(ProjectDir)build\symbols\$(Platform)\$(Configuration)\$(TargetName).pdb</ProgramDatabaseFile>
       <ImportLibrary>$(IntDir)$(TargetName).lib</ImportLibrary>
       <GenerateDebugInformation>true</GenerateDebugInformation>
-      <AdditionalLibraryDirectories>$(ProjectDir)packages\Microsoft.Direct3D.DXC.1.9.2602.24\build\native\lib\x64;$(ProjectDir)External\DirectXTex\DirectXTex\Bin\Desktop_2022\x64\Debug;$(ProjectDir)External\Build\Bullet-vs18\lib\Debug;$(ProjectDir)External\Build\Jolt-vs18\Debug;$(ProjectDir)External\Build\PhysX-output-static\bin\win.x86_64.vc143.mt\debug;$(ProjectDir)External\lib;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
+      <AdditionalLibraryDirectories>$(DirectXShaderCompilerPackageRoot)build\native\lib\x64;$(ProjectDir)External\DirectXTex\DirectXTex\Bin\Desktop_2022\x64\Debug;$(ProjectDir)External\Build\Bullet-vs18\lib\Debug;$(ProjectDir)External\Build\Jolt-vs18\Debug;$(ProjectDir)External\Build\PhysX-output-static\bin\win.x86_64.vc143.mt\debug;$(ProjectDir)External\lib;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
       <AdditionalDependencies>BulletDynamics_Debug.lib;BulletCollision_Debug.lib;LinearMath_Debug.lib;Jolt.lib;PhysXExtensions_static.lib;PhysX_static.lib;PhysXCommon_static.lib;PhysXFoundation_static.lib;PhysXPvdSDK_static.lib;DirectXTex.lib;$(RtxnsLibDir)NeuralShading.lib;$(RtxnsLibDir)Utils.lib;$(RtxnsLibDir)nvrhi.lib;$(RtxnsLibDir)nvrhi_d3d12.lib;$(RtxnsLibDir)donut_core.lib;$(RtxnsLibDir)donut_engine.lib;$(RtxnsLibDir)jsoncpp.lib;$(RtxnsLibDir)miniz.lib;$(RtxnsLibDir)slang.lib;$(RtxnsLibDir)slang-rt.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
     <FxCompile>
@@ -154,8 +154,8 @@
     </FxCompile>
     <PostBuildEvent>
       <Command>copy /Y "$(ProjectDir)External\dll\assimp\assimp-vc143-mt.dll" "$(OutDir)"
-copy /Y "$(ProjectDir)packages\Microsoft.Direct3D.DXC.1.9.2602.24\build\native\bin\x64\dxcompiler.dll" "$(OutDir)"
-copy /Y "$(ProjectDir)packages\Microsoft.Direct3D.DXC.1.9.2602.24\build\native\bin\x64\dxil.dll" "$(OutDir)"
+copy /Y "$(DirectXShaderCompilerPackageRoot)build\native\bin\x64\dxcompiler.dll" "$(OutDir)"
+copy /Y "$(DirectXShaderCompilerPackageRoot)build\native\bin\x64\dxil.dll" "$(OutDir)"
 if exist "$(ProjectDir)External\DLSS\dll\x64\*.dll" copy /Y "$(ProjectDir)External\DLSS\dll\x64\*.dll" "$(OutDir)"
 if exist "$(ProjectDir)External\NVAPI\dll\x64\*.dll" copy /Y "$(ProjectDir)External\NVAPI\dll\x64\*.dll" "$(OutDir)"
 if exist "$(ProjectDir)External\NRD\dll\x64\*.dll" copy /Y "$(ProjectDir)External\NRD\dll\x64\*.dll" "$(OutDir)"
@@ -177,7 +177,7 @@ if exist "$(ProjectDir)External\NRD\dll\x64\*.dll" copy /Y "$(ProjectDir)Externa
       <PrecompiledHeader>Use</PrecompiledHeader>
       <PrecompiledHeaderFile>pch.h</PrecompiledHeaderFile>
       <PrecompiledHeaderOutputFile>$(IntDir)$(TargetName).pch</PrecompiledHeaderOutputFile>
-      <AdditionalIncludeDirectories>$(ProjectDir)source\assets;$(ProjectDir)source\core;$(ProjectDir)source\ecs;$(ProjectDir)source\editor;$(ProjectDir)source\entities;$(ProjectDir)source\models;$(ProjectDir)source\physics;$(ProjectDir)source\rendering;$(ProjectDir)source\scene;$(ProjectDir)source\systems;$(ProjectDir)source\utils;$(ProjectDir)packages\Microsoft.Direct3D.DXC.1.9.2602.24\build\native\include;$(ProjectDir)External\ImGuizmo;$(ProjectDir)External\ImGUI;$(ProjectDir)External\DirectXTex\DirectXTex;$(ProjectDir)External\RTXNS\src;$(ProjectDir)External\RTXNS\src\NeuralShading;$(ProjectDir)External\RTXNS\src\Utils;$(ProjectDir)External\RTXNS\external\donut\include;$(ProjectDir)External\RTXNS\external\donut\nvrhi\include;$(ProjectDir)External\RTXNS\external\donut\thirdparty\jsoncpp\include;$(ProjectDir)External\BulletPhysics\src;$(ProjectDir)External\JoltPhysics;$(ProjectDir)External\PhysX\physx\include;$(ProjectDir)External\include\assimp;$(ProjectDir)source;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>$(ProjectDir)source\assets;$(ProjectDir)source\core;$(ProjectDir)source\ecs;$(ProjectDir)source\editor;$(ProjectDir)source\entities;$(ProjectDir)source\models;$(ProjectDir)source\physics;$(ProjectDir)source\rendering;$(ProjectDir)source\scene;$(ProjectDir)source\systems;$(ProjectDir)source\utils;$(DirectXShaderCompilerPackageRoot)build\native\include;$(ProjectDir)External\ImGuizmo;$(ProjectDir)External\ImGUI;$(ProjectDir)External\DirectXTex\DirectXTex;$(ProjectDir)External\RTXNS\src;$(ProjectDir)External\RTXNS\src\NeuralShading;$(ProjectDir)External\RTXNS\src\Utils;$(ProjectDir)External\RTXNS\external\donut\include;$(ProjectDir)External\RTXNS\external\donut\nvrhi\include;$(ProjectDir)External\RTXNS\external\donut\thirdparty\jsoncpp\include;$(ProjectDir)External\BulletPhysics\src;$(ProjectDir)External\JoltPhysics;$(ProjectDir)External\PhysX\physx\include;$(ProjectDir)External\include\assimp;$(ProjectDir)source;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <LanguageStandard>stdcpp23</LanguageStandard>
     </ClCompile>
     <Link>
@@ -187,7 +187,7 @@ if exist "$(ProjectDir)External\NRD\dll\x64\*.dll" copy /Y "$(ProjectDir)Externa
       <ProgramDatabaseFile>$(ProjectDir)build\symbols\$(Platform)\$(Configuration)\$(TargetName).pdb</ProgramDatabaseFile>
       <ImportLibrary>$(IntDir)$(TargetName).lib</ImportLibrary>
       <GenerateDebugInformation>true</GenerateDebugInformation>
-      <AdditionalLibraryDirectories>$(ProjectDir)packages\Microsoft.Direct3D.DXC.1.9.2602.24\build\native\lib\x64;$(ProjectDir)External\DirectXTex\DirectXTex\Bin\Desktop_2022\x64\Release;$(ProjectDir)External\Build\Bullet-vs18\lib\Release;$(ProjectDir)External\Build\Jolt-vs18\Release;$(ProjectDir)External\Build\PhysX-output-static\bin\win.x86_64.vc143.mt\release;$(ProjectDir)External\lib;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
+      <AdditionalLibraryDirectories>$(DirectXShaderCompilerPackageRoot)build\native\lib\x64;$(ProjectDir)External\DirectXTex\DirectXTex\Bin\Desktop_2022\x64\Release;$(ProjectDir)External\Build\Bullet-vs18\lib\Release;$(ProjectDir)External\Build\Jolt-vs18\Release;$(ProjectDir)External\Build\PhysX-output-static\bin\win.x86_64.vc143.mt\release;$(ProjectDir)External\lib;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
       <AdditionalDependencies>BulletDynamics.lib;BulletCollision.lib;LinearMath.lib;Jolt.lib;PhysXExtensions_static.lib;PhysX_static.lib;PhysXCommon_static.lib;PhysXFoundation_static.lib;PhysXPvdSDK_static.lib;DirectXTex.lib;$(RtxnsLibDir)NeuralShading.lib;$(RtxnsLibDir)Utils.lib;$(RtxnsLibDir)nvrhi.lib;$(RtxnsLibDir)nvrhi_d3d12.lib;$(RtxnsLibDir)donut_core.lib;$(RtxnsLibDir)donut_engine.lib;$(RtxnsLibDir)jsoncpp.lib;$(RtxnsLibDir)miniz.lib;$(RtxnsLibDir)slang.lib;$(RtxnsLibDir)slang-rt.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
     <FxCompile>
@@ -195,8 +195,8 @@ if exist "$(ProjectDir)External\NRD\dll\x64\*.dll" copy /Y "$(ProjectDir)Externa
     </FxCompile>
     <PostBuildEvent>
       <Command>copy /Y "$(ProjectDir)External\dll\assimp\assimp-vc143-mt.dll" "$(OutDir)"
-copy /Y "$(ProjectDir)packages\Microsoft.Direct3D.DXC.1.9.2602.24\build\native\bin\x64\dxcompiler.dll" "$(OutDir)"
-copy /Y "$(ProjectDir)packages\Microsoft.Direct3D.DXC.1.9.2602.24\build\native\bin\x64\dxil.dll" "$(OutDir)"
+copy /Y "$(DirectXShaderCompilerPackageRoot)build\native\bin\x64\dxcompiler.dll" "$(OutDir)"
+copy /Y "$(DirectXShaderCompilerPackageRoot)build\native\bin\x64\dxil.dll" "$(OutDir)"
 if exist "$(ProjectDir)External\DLSS\dll\x64\*.dll" copy /Y "$(ProjectDir)External\DLSS\dll\x64\*.dll" "$(OutDir)"
 if exist "$(ProjectDir)External\NVAPI\dll\x64\*.dll" copy /Y "$(ProjectDir)External\NVAPI\dll\x64\*.dll" "$(OutDir)"
 if exist "$(ProjectDir)External\NRD\dll\x64\*.dll" copy /Y "$(ProjectDir)External\NRD\dll\x64\*.dll" "$(OutDir)"
@@ -1170,6 +1170,22 @@ if exist "$(ProjectDir)External\NRD\dll\x64\*.dll" copy /Y "$(ProjectDir)Externa
       <Outputs>$(ProjectDir)shader\slang\build\NeuralBrdfPreviewHalf.cso</Outputs>
       <AdditionalDependencies>shader\slang\NeuralMlp.slang;shader\slang\NeuralModelLayout.h</AdditionalDependencies>
     </SlangEntryPoint>
+    <SlangEntryPoint Include="NeuralBrdf.packLinAlgWeights">
+      <Source>shader\slang\NeuralBrdf.slang</Source>
+      <EntryPoint>packLinAlgWeights</EntryPoint>
+      <Profile>sm_6_0</Profile>
+      <AdditionalOptions>-DNEURAL_ENABLE_LINALG=1</AdditionalOptions>
+      <Outputs>$(ProjectDir)shader\slang\build\NeuralBrdfPackLinAlgWeights.cso</Outputs>
+      <AdditionalDependencies>shader\slang\NeuralMlp.slang;shader\slang\NeuralModelLayout.h</AdditionalDependencies>
+    </SlangEntryPoint>
+    <SlangEntryPoint Include="NeuralBrdf.renderPreviewLinAlg">
+      <Source>shader\slang\NeuralBrdf.slang</Source>
+      <EntryPoint>renderPreviewLinAlg</EntryPoint>
+      <Profile>sm_6_10</Profile>
+      <AdditionalOptions>-DNEURAL_ENABLE_LINALG=1</AdditionalOptions>
+      <Outputs>$(ProjectDir)shader\slang\build\NeuralBrdfPreviewLinAlg.cso</Outputs>
+      <AdditionalDependencies>shader\slang\NeuralMlp.slang;shader\slang\NeuralModelLayout.h</AdditionalDependencies>
+    </SlangEntryPoint>
     <None Include="shader\slang\NeuralMlp.slang" />
     <ClInclude Include="shader\slang\NeuralModelLayout.h" />
     <ClCompile Include="source\rendering\neuralbrdf.cpp" />
@@ -1295,14 +1311,14 @@ if exist "$(ProjectDir)External\NRD\dll\x64\*.dll" copy /Y "$(ProjectDir)Externa
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Label="ExtensionTargets">
     <!-- 修正：古い 1.618.5 の targets も同時に読み込んでいたため削除（D3D12Core.dll の二重コピー / バージョン混在の原因） -->
-    <Import Project="packages\Microsoft.Direct3D.D3D12.1.715.0-preview\build\native\Microsoft.Direct3D.D3D12.targets" Condition="Exists('packages\Microsoft.Direct3D.D3D12.1.715.0-preview\build\native\Microsoft.Direct3D.D3D12.targets')" />
+    <Import Project="packages\Microsoft.Direct3D.D3D12.1.722.1-preview\build\native\Microsoft.Direct3D.D3D12.targets" Condition="Exists('packages\Microsoft.Direct3D.D3D12.1.722.1-preview\build\native\Microsoft.Direct3D.D3D12.targets')" />
   </ImportGroup>
   <Target Name="EnsureNuGetPackageBuildImports" BeforeTargets="PrepareForBuild">
     <PropertyGroup>
       <ErrorText>This project references NuGet packages that are missing on this computer. Use NuGet Package Restore to download them. Missing file: {0}.</ErrorText>
     </PropertyGroup>
-    <Error Condition="!Exists('packages\Microsoft.Direct3D.D3D12.1.715.0-preview\build\native\Microsoft.Direct3D.D3D12.props')" Text="$([System.String]::Format('$(ErrorText)', 'packages\Microsoft.Direct3D.D3D12.1.715.0-preview\build\native\Microsoft.Direct3D.D3D12.props'))" />
-    <Error Condition="!Exists('packages\Microsoft.Direct3D.D3D12.1.715.0-preview\build\native\Microsoft.Direct3D.D3D12.targets')" Text="$([System.String]::Format('$(ErrorText)', 'packages\Microsoft.Direct3D.D3D12.1.715.0-preview\build\native\Microsoft.Direct3D.D3D12.targets'))" />
+    <Error Condition="!Exists('packages\Microsoft.Direct3D.D3D12.1.722.1-preview\build\native\Microsoft.Direct3D.D3D12.props')" Text="$([System.String]::Format('$(ErrorText)', 'packages\Microsoft.Direct3D.D3D12.1.722.1-preview\build\native\Microsoft.Direct3D.D3D12.props'))" />
+    <Error Condition="!Exists('packages\Microsoft.Direct3D.D3D12.1.722.1-preview\build\native\Microsoft.Direct3D.D3D12.targets')" Text="$([System.String]::Format('$(ErrorText)', 'packages\Microsoft.Direct3D.D3D12.1.722.1-preview\build\native\Microsoft.Direct3D.D3D12.targets'))" />
   </Target>
   <ItemGroup>
     <ClCompile Include="source\rendering\dlssupscaler.cpp" />
@@ -1594,9 +1610,11 @@ if exist "$(ProjectDir)External\NRD\dll\x64\*.dll" copy /Y "$(ProjectDir)Externa
     <ClCompile Include="source\core\geometricaavalidation.cpp" />
     <ClCompile Include="source\core\givalidation.cpp" />
     <ClCompile Include="source\core\temporallightingvalidation.cpp" />
+    <ClCompile Include="source\core\tsrneuralcapture.cpp" />
     <ClCompile Include="source\core\celestialocclusionvalidation.cpp" />
     <ClInclude Include="source\core\celestialocclusionvalidation.h" />
     <ClInclude Include="source\core\temporallightingvalidation.h" />
+    <ClInclude Include="source\core\tsrneuralcapture.h" />
     <ClInclude Include="source\core\givalidation.h" />
     <ClInclude Include="source\core\materialvalidation.h" />
     <ClInclude Include="source\core\geometricaavalidation.h" />

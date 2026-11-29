@@ -11,6 +11,13 @@ RWTexture2D<float2> OutputDetail : register(u2);
 #ifdef TSR_WRITE_DISPLAY
 RWTexture2D<float4> DisplayOutput : register(u3);
 #endif
+#if TSR_NEURAL_CAPTURE
+// 補助 MLP のファインチューニング用（tools/tsr_neural_finetune.py）。
+// 補助を適用した出力画素ごとに、特徴量と最終ブレンドの入力を 5 個の float4 で書き出す。
+#define TSR_NEURAL_CAPTURE_STRIDE 5
+RWStructuredBuffer<float4> NeuralCapture : register(u4);
+static float4 g_NeuralCapture[TSR_NEURAL_CAPTURE_STRIDE];
+#endif
 SamplerState LinearClamp : register(s0);
 
 cbuffer Constants : register(b0)
@@ -494,6 +501,10 @@ float EncodeAnimationMemory(float animation)
     return float(kAnimationStateBase + (uint)round(saturate(animation) * kAnimationStateRange)) / 255.0;
 }
 
+#if TSR_NEURAL_ASSIST
+#include "TsrNeuralAssist.hlsli"
+#endif
+
 float4 Resolve(float2 uv, out float outputDepth, out float2 outputDetail, out float outputHistoryState)
 {
     outputHistoryState = 0;
@@ -865,8 +876,35 @@ float4 Resolve(float2 uv, out float outputDepth, out float2 outputDetail, out fl
     // アニメーションを検出した面は重みの下限を上げ、履歴の追従を数フレームに抑える。
     // 現在フレーム側も最寄りの入力画素ではなく空間再構築を使い、ブロック状の模様を出さない。
     currentWeight = max(currentWeight, .3 * animation);
-    float weight = (1 - currentWeight) * (1 - reactive) * exp2(-motionPixels * .04);
+    float historyLimit = (1 - reactive) * exp2(-motionPixels * .04);
+    float weight = (1 - currentWeight) * historyLimit;
     float3 temporalSample = lerp(current.rgb, centerColor, stillness * (1 - animation));
+#if TSR_NEURAL_ASSIST
+    // Keep depth rejection, thin-geometry retention and the static fast path
+    // authoritative. Reuse the spatial reconstruction for AA on candidate edges.
+    [branch] if (subpixelAA && upscale > 1.15 && !thinDepthRidge &&
+                 !differentSurfaceMotion && reactive < .35 && animation < .25 && motionPixels < 4 &&
+                 highFrequency > .03 && !stablePlane)
+    {
+        float lumaScale = max(max(currentLuma, historyLuma), .05);
+        float4 features = saturate(float4(highFrequency, sampleConfidence,
+                                          4 * abs(historyLuma - currentLuma) / lumaScale,
+                                          JitterAliasingEvidence(previousDetail.y)));
+        float motionFeature = saturate(motionPixels * .25);
+        float2 prediction = PredictTsrBlend(features, motionFeature);
+        float confidence = (1 - reactive) * (1 - animation);
+#if TSR_NEURAL_CAPTURE
+        g_NeuralCapture[0] = features;
+        g_NeuralCapture[1] = float4(motionFeature, confidence, sampleConfidence, weight);
+        g_NeuralCapture[2] = float4(temporalSample, historyLimit);
+        g_NeuralCapture[3] = float4(current.rgb, 1);
+        g_NeuralCapture[4] = float4(FromY(clippedHistory), 0);
+#endif
+        weight = clamp(weight + .14 * (prediction.x - .5) * confidence, 0, historyLimit);
+        temporalSample = lerp(temporalSample, current.rgb,
+                              .30 * prediction.y * (1 - sampleConfidence) * confidence);
+    }
+#endif
     outputHistoryState = EncodeAnimationMemory(animation);
     return float4(max(lerp(temporalSample, FromY(clippedHistory), weight), 0), current.a);
 }
@@ -889,7 +927,21 @@ void main(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint lane : 
     float depth;
     float2 detail;
     float historyState;
+#if TSR_NEURAL_CAPTURE
+    [unroll] for (uint cleared = 0; cleared < TSR_NEURAL_CAPTURE_STRIDE; ++cleared)
+    {
+        g_NeuralCapture[cleared] = 0;
+    }
+#endif
     float4 color = Resolve((id.xy + .5) / Extent.zw, depth, detail, historyState);
+#if TSR_NEURAL_CAPTURE
+    // 補助を通らなかった画素は w = 0 のレコードになる。
+    uint captureBase = (id.y * uint(Extent.z) + id.x) * TSR_NEURAL_CAPTURE_STRIDE;
+    [unroll] for (uint record = 0; record < TSR_NEURAL_CAPTURE_STRIDE; ++record)
+    {
+        NeuralCapture[captureBase + record] = g_NeuralCapture[record];
+    }
+#endif
     Output[id.xy] = float4(color.rgb, historyState);
 #ifdef TSR_WRITE_DISPLAY
     DisplayOutput[id.xy] = color;

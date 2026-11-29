@@ -342,6 +342,7 @@ float2 DisplacementPlaneOcclusion(float2 uv, float2 duvdx, float2 duvdy, Sampler
 // VM のインタープリターが使えるシェーダー（マテリアルごとの専用シェーダーでないもの）だけで有効
 #if defined(MATERIAL_GRAPH_VM_INCLUDED) && !defined(MG_SPECIALIZED_PROGRAM_FILE) && !defined(MG_VM_STANDALONE)
 #define DISPLACEMENT_REALTIME_DETAIL 1
+#include "NeuralDisplacement.hlsli"
 
 // 式の値（0〜1。ベイクの 16 ビット UNORM と同じ範囲）。programSlot はテクスチャ表の番号 + 1
 float DisplacementRealtimeTap(uint programSlot, float2 uv, SamplerState materialSampler)
@@ -365,8 +366,25 @@ float DisplacementRealtimeTap(uint programSlot, float2 uv, SamplerState material
 
 // 六角タイリングした高さの UV 勾配（dh/duv）。step はピクセルの大きさ（UV）で、差分がピクセルより細かい起伏を拾わない
 float2 DisplacementRealtimeGradient(uint programSlot, float2 uv, DisplacementHexState state, float step,
-                                    SamplerState materialSampler)
+                                    SamplerState materialSampler, bool neuralGradient)
 {
+    float4 weights[NEURAL_DISPLACEMENT_SIDE];
+    bool useNetwork = false;
+    if (neuralGradient && step >= NEURAL_DISPLACEMENT_STEP_MIN && step <= NEURAL_DISPLACEMENT_STEP_MAX)
+    {
+        Texture2D program = LoadMaterialTexture(programSlot - 1u);
+        const float4 header = program.Load(int3(0, MG_VM_ROW, 0));
+        const uint end = (uint)header.z;
+        useNetwork = ((uint)header.w & NEURAL_DISPLACEMENT_FLAG) != 0u &&
+                     end <= MG_VM_MAX_TEXELS - NEURAL_DISPLACEMENT_SIDE;
+        if (useNetwork)
+        {
+            [unroll] for (uint row = 0; row < NEURAL_DISPLACEMENT_SIDE; ++row)
+            {
+                weights[row] = program.Load(int3(end + row, MG_VM_ROW, 0));
+            }
+        }
+    }
     float2 gradient = float2(0.0f, 0.0f);
     [unroll] for (uint index = 0; index < 3u; ++index)
     {
@@ -380,10 +398,18 @@ float2 DisplacementRealtimeGradient(uint programSlot, float2 uv, DisplacementHex
             DisplacementCellBasis(uv, cell, origin, basisU, basisV);
             // 高さマップの折り返し（WRAP）と同じく 0〜1 へ。差分の 3 点は同じだけずらすので、間で値が飛ばない
             origin -= floor(origin);
-            const float h0 = DisplacementRealtimeTap(programSlot, origin, materialSampler);
-            const float hu = DisplacementRealtimeTap(programSlot, origin + float2(step, 0.0f), materialSampler);
-            const float hv = DisplacementRealtimeTap(programSlot, origin + float2(0.0f, step), materialSampler);
-            const float2 sampleGradient = float2(hu - h0, hv - h0) / step;
+            float2 sampleGradient;
+            [branch] if (useNetwork && all(origin + step <= 1.0f))
+            {
+                sampleGradient = EvaluateNeuralDisplacement(weights, origin, step);
+            }
+            else
+            {
+                const float h0 = DisplacementRealtimeTap(programSlot, origin, materialSampler);
+                const float hu = DisplacementRealtimeTap(programSlot, origin + float2(step, 0.0f), materialSampler);
+                const float hv = DisplacementRealtimeTap(programSlot, origin + float2(0.0f, step), materialSampler);
+                sampleGradient = float2(hu - h0, hv - h0) / step;
+            }
             // サンプル座標 = basisU * local.x + basisV * local.y + offset（local = uv - セル中心）なので、連鎖律で UV へ戻す
             gradient += weight * float2(dot(sampleGradient, basisU), dot(sampleGradient, basisV));
         }
@@ -461,7 +487,8 @@ float3 EvaluateDisplacementPlaneSurface(float3 normal, float2 uv, float2 duvdx, 
                 // 差分の間隔はピクセルの大きさ（UV）。テクセルより細かく、ピクセルより細かい起伏は拾わない
                 const float pixelUv = max(exp2(rawLod) / max(size.x, size.y), 1e-7f);
                 const float2 realtimeGradient =
-                    DisplacementRealtimeGradient(realtimeProgram, heightUv, centerState, pixelUv, heightSampler);
+                    DisplacementRealtimeGradient(realtimeProgram, heightUv, centerState, pixelUv, heightSampler,
+                                                 (config.Flags & 8u) != 0u);
                 gradient = lerp(gradient, realtimeGradient, realtimeWeight);
             }
         }

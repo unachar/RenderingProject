@@ -10,11 +10,13 @@ cbuffer SceneRayGlobals : register(b5)
     uint4 SceneShadowLights[160];
     // x = マテリアル対応の影レイが有効（アルファテスト / 透過率のキャスターを影レイで評価する）
     // y = 透過率のキャスターがある（太陽のデノイズ済み可視性に、色付きの透過率を掛ける）
+    // z = ローカルライトの影でニューラルレイ選択を使う
     float4 SceneRayMaterialFlags;
 };
 #endif
 
 #ifdef SHADER_RAYTRACING
+#include "NeuralRaySampling.hlsli"
 RaytracingAccelerationStructure LightingScene : register(t25);
 
 #if defined(RP_RAY_SHADOW_MATERIALS)
@@ -113,6 +115,19 @@ float TraceSceneDirectionalShadow(float3 position, float3 normal, float3 directi
     return SceneShadowScalar(TraceSceneDirectionalShadowColor(position, normal, direction));
 }
 
+static const uint kLocalShadowTaps = 8;
+
+float3 TraceSceneLocalShadowTap(float3 position, float3 normal, float3 toLight, float3 tangent,
+                                float3 bitangent, float sourceRadius, uint tap)
+{
+    const float angle = tap * 2.39996323f;
+    const float radius = sourceRadius * sqrt((tap + 0.5f) / kLocalShadowTaps);
+    const float3 ray = toLight + radius * (cos(angle) * tangent + sin(angle) * bitangent);
+    const float distanceToSample = length(ray);
+    return TraceSceneShadowColor(position, normal, ray / distanceToSample,
+                                 min(distanceToSample, SceneRayParameters.x));
+}
+
 float3 TraceSceneLocalShadowColor(float3 position, float3 normal, float3 lightDirection, float3 lightPosition,
                                   float sourceRadius)
 {
@@ -127,18 +142,41 @@ float3 TraceSceneLocalShadowColor(float3 position, float3 normal, float3 lightDi
     const float3 up = abs(direction.y) < 0.99f ? float3(0, 1, 0) : float3(1, 0, 0);
     const float3 tangent = normalize(cross(up, direction));
     const float3 bitangent = cross(direction, tangent);
-    const uint sampleCount = 8u;
     float3 visibility = 0.0f;
-    [loop] for (uint sample = 0; sample < sampleCount; ++sample)
+    uint firstTap = 0;
+    uint endTap = kLocalShadowTaps;
+    [branch] if (SceneRayMaterialFlags.z > 0.5f && SceneRayMaterialFlags.y < 0.5f &&
+                 sourceRadius < .25f * distanceToLight)
     {
-        const float angle = sample * 2.39996323f;
-        const float radius = sourceRadius * sqrt((sample + 0.5f) / sampleCount);
-        const float3 ray = toLight + radius * (cos(angle) * tangent + sin(angle) * bitangent);
-        const float distanceToSample = length(ray);
-        visibility += TraceSceneShadowColor(position, normal, ray / distanceToSample,
-                                            min(distanceToSample, SceneRayParameters.x));
+        // The outer five taps enclose the three inner taps. A split outer
+        // result always gets the full sample count.
+        [loop] for (uint tap = 3; tap < kLocalShadowTaps; ++tap)
+        {
+            visibility += TraceSceneLocalShadowTap(position, normal, toLight, tangent, bitangent, sourceRadius, tap);
+        }
+        const bool allBlocked = all(visibility == 0.0f);
+        const bool allVisible = all(visibility == 5.0f);
+        const float3 features = float3(4 * sourceRadius / distanceToLight,
+                                       1 - saturate(dot(normal, direction)), allBlocked ? 1 : 0);
+        if ((allBlocked || allVisible) && PredictUniformShadowInterior(features))
+        {
+            // Verify the innermost tap too, where an enclosed blocker could be missed.
+            const float3 probe = TraceSceneLocalShadowTap(position, normal, toLight, tangent, bitangent, sourceRadius, 0);
+            const float knownVisibility = allBlocked ? 0.0f : 1.0f;
+            if (all(probe == knownVisibility))
+            {
+                return knownVisibility;
+            }
+            visibility += probe;
+            firstTap = 1;
+        }
+        endTap = 3;
     }
-    return visibility / sampleCount;
+    [loop] for (uint tap = firstTap; tap < endTap; ++tap)
+    {
+        visibility += TraceSceneLocalShadowTap(position, normal, toLight, tangent, bitangent, sourceRadius, tap);
+    }
+    return visibility / kLocalShadowTaps;
 }
 
 float TraceSceneLocalShadow(float3 position, float3 normal, float3 lightDirection, float3 lightPosition,

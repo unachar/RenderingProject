@@ -23,12 +23,14 @@
 #include "temporalhistory.h"
 #include "gpumemorybudget.h"
 #include "shader16bit.h"
+#include "../../shader/hlsl/NeuralGiVisibility.hlsli"
 #include <map>
 #include <algorithm>
 
 namespace
 {
     constexpr UINT kFrames = RendererState::g_kFRAME_COUNT;
+    constexpr UINT kNeuralGiRootParameter = 25;
     constexpr UINT kMaximumMeshes = 16384;
     // 0～3は GBuffer とフィルター済み入力、4～7は信号 UAV、8～11は GI 入力、12～13は空
     // LUT、16～19は放射輝度キャッシュ。
@@ -164,6 +166,12 @@ namespace
     ComPtr<ID3D12PipelineState> g_ReSTIRTemporal, g_ReSTIRSpatial;
     ComPtr<ID3D12PipelineState> g_TraceTelemetry, g_GiTraceTelemetry, g_ReSTIRSpatialTelemetry;
     bool g_TelemetryPipelinesTried = false;
+    ComPtr<ID3D12PipelineState> g_NeuralGiTrace[2], g_NeuralGiClear;
+    ComPtr<ID3D12Resource> g_NeuralGiCells;
+    bool g_NeuralGiTried[2]{};
+    bool g_NeuralGiActive = false;
+    uint64_t g_NeuralGiSignature = 0;
+    UINT g_NeuralGiSequence = 0;
     // ReSTIR GI リザーバー（追跡ピクセルごとに32バイト）。現在と履歴を交互に使う。
     ComPtr<ID3D12Resource> g_Reservoirs[2];
     UINT g_ReservoirWidth = 0, g_ReservoirHeight = 0, g_ReservoirCurrent = 0;
@@ -479,13 +487,14 @@ namespace
     }
 
     bool CompileRadiancePipeline(const char* entry, ComPtr<ID3D12PipelineState>& pipeline, bool telemetry = false,
-                                 bool sharc = false)
+                                 bool sharc = false, bool neuralGi = false)
     {
         WriteGraphicsLog("Step: radiance shader %s (telemetry=%u sharc=%u)\n", entry,
                          static_cast<UINT>(telemetry), static_cast<UINT>(sharc));
         const D3D_SHADER_MACRO defines[] = {{"USE_NRD", NrdDenoiser::IsCompiled() ? "1" : "0"},
                                             {"ENABLE_RAY_TELEMETRY", telemetry ? "1" : "0"},
                                             {"RTXGI_SHARC", sharc ? "1" : "0"},
+                                            {"NEURAL_GI_VISIBILITY", neuralGi ? "1" : "0"},
                                             {}};
         ComPtr<ID3DBlob> blob, errors;
         HRESULT compiled = E_FAIL;
@@ -517,6 +526,37 @@ namespace
         }
         g_LastShaderError = string(entry) + ": CreateComputePipelineState failed";
         return false;
+    }
+
+    bool EnsureNeuralGiVisibility(bool telemetry)
+    {
+        const size_t variant = telemetry ? 1 : 0;
+        if (!g_NeuralGiTried[variant])
+        {
+            g_NeuralGiTried[variant] = true;
+            if ((!g_NeuralGiClear && !CompileRadiancePipeline("ClearNeuralGiVisibility", g_NeuralGiClear,
+                                                              false, false, true)) ||
+                !CompileRadiancePipeline("TraceDiffuse", g_NeuralGiTrace[variant], telemetry, false, true))
+            {
+                WriteGraphicsLog("DXR GI: neural visibility pipelines unavailable\n");
+                return false;
+            }
+            if (!g_NeuralGiCells)
+            {
+                const auto heap = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_DEFAULT);
+                const auto desc = CD3DX12_RESOURCE_DESC::Buffer(NEURAL_GI_CELL_COUNT * NEURAL_GI_CELL_BYTES,
+                                                               D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+                const auto state = D3D12FixBufferState(&heap, &desc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                if (FAILED(g_Device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, nullptr,
+                                                              IID_PPV_ARGS(&g_NeuralGiCells))))
+                {
+                    WriteGraphicsLog("DXR GI: neural visibility buffer allocation failed\n");
+                    return false;
+                }
+                g_NeuralGiCells->SetName(L"Neural GI Visibility Cells");
+            }
+        }
+        return g_NeuralGiTrace[variant] && g_NeuralGiClear && g_NeuralGiCells;
     }
 
     bool EnsureSharcPipelines()
@@ -592,7 +632,7 @@ bool RayReflections::Initialize(ID3D12Device* device, ID3D12DescriptorHeap* engi
     ranges[12].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 3, 0, 11, 0);
     ranges[13].Init(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 11, 0, 11, 3);
     ranges[14].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, kMaximumMeshes, 0, 12); // POM の高さマップ
-    CD3DX12_ROOT_PARAMETER parameters[25];
+    CD3DX12_ROOT_PARAMETER parameters[kNeuralGiRootParameter + 1];
     parameters[0].InitAsShaderResourceView(25);
     parameters[1].InitAsShaderResourceView(0);
     parameters[2].InitAsConstantBufferView(6);
@@ -617,6 +657,7 @@ bool RayReflections::Initialize(ID3D12Device* device, ID3D12DescriptorHeap* engi
     parameters[22].InitAsShaderResourceView(0, 15);
     parameters[23].InitAsUnorderedAccessView(0, 15);
     parameters[24].InitAsShaderResourceView(0, 16);
+    parameters[kNeuralGiRootParameter].InitAsUnorderedAccessView(0, 17);
     const CD3DX12_STATIC_SAMPLER_DESC samplers[2] = {
         CD3DX12_STATIC_SAMPLER_DESC(0, D3D12_FILTER_MIN_MAG_MIP_LINEAR, D3D12_TEXTURE_ADDRESS_MODE_WRAP,
                                     D3D12_TEXTURE_ADDRESS_MODE_WRAP, D3D12_TEXTURE_ADDRESS_MODE_WRAP),
@@ -725,6 +766,12 @@ void RayReflections::Shutdown()
     g_GiTraceTelemetry.Reset();
     g_ReSTIRSpatialTelemetry.Reset();
     g_TelemetryPipelinesTried = false;
+    g_NeuralGiTrace[0].Reset();
+    g_NeuralGiTrace[1].Reset();
+    g_NeuralGiClear.Reset();
+    g_NeuralGiCells.Reset();
+    g_NeuralGiTried[0] = g_NeuralGiTried[1] = false;
+    g_NeuralGiActive = false;
     g_OptixGi.reset();
     g_OptixReflections.reset();
     g_OptixGiActive = g_OptixReflectionActive = false;
@@ -1232,7 +1279,8 @@ bool RayReflections::Execute(ID3D12GraphicsCommandList* commands, ID3D12Resource
     // 以前は環境変数でしか有効にできなかった。設定（既定 ON）から有効化する。環境変数でも強制できる
     static const bool budgetForced = ReadEnvironmentFlagOnce("DX12_GI_UPDATE_BUDGET");
     const bool budgetRequested = budgetForced || RendererSettings::GetGiUpdateBudgetEnabled();
-    const bool adaptive = adaptiveRequested && !lumenRequested && velocity && g_AdaptiveCapture &&
+    const bool neuralReflection = Raytracing::NeuralRaySamplingEnabled();
+    const bool adaptive = (adaptiveRequested || neuralReflection) && !lumenRequested && velocity && g_AdaptiveCapture &&
                           Raytracing::ReflectionsRequested() && EnsureAdaptiveHistory(frame.Width, frame.Height);
     uint64_t signature = 1469598103934665603ull;
     for (const auto& entry : geometry)
@@ -1319,16 +1367,63 @@ bool RayReflections::Execute(ID3D12GraphicsCommandList* commands, ID3D12Resource
         }
     }
     g_Lumen.WriteDescriptors(g_Device.Get(), slot, Cpu(frame.Heap.Get(), kLumenDescriptors), g_Increment);
+    const auto& raySettings = Raytracing::GetSettings();
+    const bool neuralGiRequested = RendererSettings::GetGiMode() == GlobalIlluminationMode::Realtime &&
+                                   Raytracing::NeuralGiVisibilityEnabled();
+    uint64_t neuralSignature = 0;
+    if (neuralGiRequested)
+    {
+        neuralSignature = 14695981039346656037ull;
+        HashEmission(neuralSignature, &raySettings.NormalBias, sizeof(raySettings.NormalBias));
+        HashEmission(neuralSignature, &raySettings.ShadowDistance, sizeof(raySettings.ShadowDistance));
+        HashEmission(neuralSignature, &nrdFrame.LightDirection, sizeof(nrdFrame.LightDirection));
+        for (const auto& light : lights)
+        {
+            HashEmission(neuralSignature, &light.Direction, sizeof(light.Direction));
+            HashEmission(neuralSignature, &light.PositionType, sizeof(light.PositionType));
+            HashEmission(neuralSignature, &light.Extras, sizeof(light.Extras));
+            HashEmission(neuralSignature, &light.Flags, sizeof(light.Flags));
+        }
+        for (const auto& entry : geometry)
+        {
+            HashEmission(neuralSignature, &entry.SurfaceOwner, sizeof(entry.SurfaceOwner));
+            HashEmission(neuralSignature, &entry.World, sizeof(entry.World));
+            HashEmission(neuralSignature, &entry.VertexView, sizeof(entry.VertexView));
+            HashEmission(neuralSignature, &entry.IndexView, sizeof(entry.IndexView));
+            HashEmission(neuralSignature, &entry.IndexCount, sizeof(entry.IndexCount));
+            HashEmission(neuralSignature, &entry.CastShadow, sizeof(entry.CastShadow));
+            HashEmission(neuralSignature, &entry.SharedGeometryGeneration, sizeof(entry.SharedGeometryGeneration));
+            if (entry.Deforming)
+            {
+                HashEmission(neuralSignature, &nrdFrame.Sequence, sizeof(nrdFrame.Sequence));
+            }
+        }
+    }
+    const bool neuralGiStable = neuralGiRequested && neuralSignature == g_NeuralGiSignature &&
+                                nrdFrame.Sequence == g_NeuralGiSequence + 1u && !nrdFrame.ResetHistory;
+    const bool neuralGi = neuralGiStable && EnsureNeuralGiVisibility(instrumented);
+    const bool clearNeuralGi = neuralGi && !g_NeuralGiActive;
+    if (neuralGi != g_NeuralGiActive)
+    {
+        if (cacheEnabled)
+        {
+            g_Cache.NeedsClear = true;
+        }
+        g_GiHistoryValid = false;
+        g_ReSTIRHistoryValid = false;
+        constants.ReSTIRState.x = 0;
+    }
     const bool reuse = adaptive && g_AdaptiveValid && !nrdFrame.ResetHistory && g_AdaptiveSignature == signature &&
                        nrdFrame.Sequence == g_AdaptiveSequence + 1u;
-    const bool budget = budgetRequested && !sharc && cacheEnabled && !restir && velocity && g_BudgetValid &&
+    const bool budget = budgetRequested && !neuralGi && !sharc && cacheEnabled && !restir && velocity && g_BudgetValid &&
                         !nrdFrame.ResetHistory && g_BudgetSignature == signature &&
                         nrdFrame.Sequence == g_BudgetSequence + 1u;
     if (budgetRequested && cacheEnabled && (!g_BudgetValid || g_BudgetSignature != signature || nrdFrame.ResetHistory))
     {
         g_Cache.NeedsClear = true;
     }
-    constants.AdaptiveSampling = {adaptive ? 1.f : 0.f, reuse ? 1.f : 0.f, .2f, budget ? 4.f : 1.f};
+    constants.AdaptiveSampling = {adaptive ? (neuralReflection ? 2.f : 1.f) : 0.f,
+                                  reuse ? 1.f : 0.f, neuralReflection ? .38f : .2f, budget ? 4.f : 1.f};
     g_BudgetSignature = signature;
     g_BudgetSequence = nrdFrame.Sequence;
     g_BudgetValid = budgetRequested && cacheEnabled && !restir;
@@ -1582,7 +1677,19 @@ bool RayReflections::Execute(ID3D12GraphicsCommandList* commands, ID3D12Resource
             g_Cache.NeedsClear = false;
         }
         ID3D12PipelineState* giTrace = g_GiTrace.Get();
-        if (sharc)
+        if (neuralGi)
+        {
+            giTrace = g_NeuralGiTrace[instrumented ? 1 : 0].Get();
+            if (clearNeuralGi)
+            {
+                bind(g_NeuralGiClear.Get());
+                commands->SetComputeRootUnorderedAccessView(kNeuralGiRootParameter, g_NeuralGiCells->GetGPUVirtualAddress());
+                commands->Dispatch(NEURAL_GI_CELL_COUNT / 64, 1, 1);
+                const auto barrier = CD3DX12_RESOURCE_BARRIER::UAV(g_NeuralGiCells.Get());
+                commands->ResourceBarrier(1, &barrier);
+            }
+        }
+        else if (sharc)
         {
             giTrace = instrumented ? g_SharcTraceTelemetry.Get() : g_SharcTrace.Get();
         }
@@ -1591,6 +1698,10 @@ bool RayReflections::Execute(ID3D12GraphicsCommandList* commands, ID3D12Resource
             giTrace = g_GiTraceTelemetry.Get();
         }
         bind(giTrace);
+        if (neuralGi)
+        {
+            commands->SetComputeRootUnorderedAccessView(kNeuralGiRootParameter, g_NeuralGiCells->GetGPUVirtualAddress());
+        }
         commands->SetComputeRootDescriptorTable(5, Gpu(frame.Heap.Get(), 8));
         commands->SetComputeRootDescriptorTable(6, Gpu(frame.Heap.Get(), 6));
         UINT traceWidth = frame.Width;
@@ -1599,6 +1710,14 @@ bool RayReflections::Execute(ID3D12GraphicsCommandList* commands, ID3D12Resource
             traceWidth = (traceWidth + 1) / 2;
         }
         commands->Dispatch((traceWidth + 7) / 8, (frame.Height + 7) / 8, 1);
+        if (neuralGi)
+        {
+            const auto barrier = CD3DX12_RESOURCE_BARRIER::UAV(g_NeuralGiCells.Get());
+            commands->ResourceBarrier(1, &barrier);
+        }
+        g_NeuralGiActive = neuralGi;
+        g_NeuralGiSignature = neuralSignature;
+        g_NeuralGiSequence = nrdFrame.Sequence;
         if (restir)
         {
             // バウンスのサンプルを時間方向、次に空間方向へ再サンプリングする（ReSTIR GI）。
@@ -1727,10 +1846,17 @@ bool RayReflections::Execute(ID3D12GraphicsCommandList* commands, ID3D12Resource
         {
             g_Status = "RTXGI SHaRC 利用不可。既存 DXR GI を使用中（ログを確認）";
         }
+        else if (neuralGiRequested)
+        {
+            g_Status = neuralGi         ? "Realtime GI 動作中（学習済みの遮蔽を推論）"
+                       : neuralGiStable ? "ニューラル遮蔽を利用できないため既存 DXR GI を使用中"
+                                        : "ニューラル遮蔽はシーンの安定待ち。既存 DXR GI を使用中";
+        }
     }
     else
     {
         g_GiHistoryValid = false;
+        g_NeuralGiActive = false;
     }
     if (adaptive)
     {

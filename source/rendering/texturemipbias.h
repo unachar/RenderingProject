@@ -29,6 +29,13 @@ class TextureMipBias
         bool ApplyToTsr = true;
         // 計算値に足す微調整。マイナスでさらにシャープ（モアレ・ちらつきが出やすい）、プラスで穏やか。
         float Offset = 0.0f;
+        // 浅い角度の安定化（common.hlsl の SampleMaterialFootprintCommon）。
+        // 画素の UV 足跡の異方性比（長軸 / 短軸。平面なら約 1 / cos(視線と法線の角度)）が
+        // GrazingStart から GrazingEnd にかけて、長軸方向だけバイアスを 0 へ戻す。短軸方向のシャープさは保つ。
+        // 例：2 → 約 60°、6 → 約 80°。
+        bool GrazingStabilization = true;
+        float GrazingStart = 2.0f;
+        float GrazingEnd = 6.0f;
     };
 
     static Settings& GetSettings()
@@ -68,10 +75,25 @@ class TextureMipBias
         return std::isfinite(bias) ? std::clamp(bias, -3.0f, 1.0f) : 0.0f;
     }
 
-    // TextureSamplingParams（x = バイアス, y = 2^バイアス, zw = 予約）
+    // 浅い角度の安定化の範囲（異方性比の開始・終了）。無効なときは (0, 0) で、シェーダーは従来の読み込みになる。
+    static XMFLOAT2 GetGrazingRange()
+    {
+        const Settings& settings = GetSettings();
+        if (!settings.GrazingStabilization || !std::isfinite(settings.GrazingStart) ||
+            !std::isfinite(settings.GrazingEnd))
+        {
+            return {0.0f, 0.0f};
+        }
+        const float start = (std::max)(1.0f, settings.GrazingStart);
+        const float end = (std::max)(start + 0.25f, settings.GrazingEnd);
+        return {start, end};
+    }
+
+    // TextureSamplingParams（x = バイアス, y = 2^バイアス, zw = 浅い角度の安定化の異方性比の範囲）
     static XMFLOAT4 GetShaderParams()
     {
         const float bias = GetCurrentBias();
-        return {bias, std::exp2(bias), 0.0f, 0.0f};
+        const XMFLOAT2 grazing = GetGrazingRange();
+        return {bias, std::exp2(bias), grazing.x, grazing.y};
     }
 };

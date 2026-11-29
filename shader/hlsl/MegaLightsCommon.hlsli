@@ -28,6 +28,7 @@
 #define ML_GRID_ORTHOGRAPHIC (1u << 18)
 #define ML_GRID_VOLUMETRIC (1u << 16) // MLGrid.w：フォグ用に視錐台全体（ジオメトリの手前のスライスも）を構築
 #define ML_FLAG_SCREEN_TRACE 64u      // M5：ワールドトレースの前にスクリーントレース（深度バッファ）で遮蔽を探す
+#define ML_FLAG_NEURAL_SAMPLING 128u
 
 // サンプル（uint4）x のビット
 #define ML_SAMPLE_VALID 0x00010000u

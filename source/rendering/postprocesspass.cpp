@@ -1,5 +1,6 @@
 #include "pch.h"
 #include "temporalupscaler.h"
+#include "gpudriven/gpudrivenrenderer.h"
 #include "megalights.h"
 #include "transmittanceshadows.h"
 #include "cloud/cloudrenderer.h"
@@ -669,6 +670,30 @@ void PostProcessPass::ApplyPostProcess(const PostProcessComponent& config)
                                                        m_Height, sharpnessStops);
             swap(editorToUav.Transition.StateBefore, editorToUav.Transition.StateAfter);
             m_CommandList->ResourceBarrier(1, &editorToUav);
+        }
+        if (tsrRendered && TemporalUpscaler::DisplayMaterialDetail())
+        {
+            // 明滅する浅い角度の面とアニメーションする面を表示画素の位置で再評価する。
+            // シャープン後に足すので、足した細部は RCAS で強調されない。
+            GPUDrivenRenderer::DisplayMaterialDetailInputs detail;
+            detail.Output = editorScene;
+            detail.OutputState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+            detail.TsrHistory = TemporalUpscaler::GetLatestHistoryColor();
+            detail.TsrDetailHistory = TemporalUpscaler::GetLatestDetailHistory();
+            detail.TsrPreviousHistory = TemporalUpscaler::GetPreviousHistoryColor();
+            detail.InternalBaseColor = m_GBufferTargets[static_cast<UINT>(GBufferType::BASE_COLOR)].Get();
+            detail.InternalEmission = m_GBufferTargets[static_cast<UINT>(GBufferType::EMISSION_AO)].Get();
+            detail.InternalDepth = m_GBufferTargets[static_cast<UINT>(GBufferType::DEPTH)].Get();
+            detail.InternalDisplayColor = upscaleSource;
+            detail.Visibility = m_GBufferTargets[static_cast<UINT>(GBufferType::VISIBILITY)].Get();
+            detail.VisibilitySrv = m_GBufferSrvHandles[static_cast<UINT>(GBufferType::VISIBILITY)];
+            detail.SceneLighting = GetRenderTarget(RenderTargetType::Scene).Get();
+            detail.SceneLightingSrv = GetRenderTargetSrvHandle(RenderTargetType::Scene);
+            detail.FrameSlot = m_FrameIndex;
+            detail.JitterUv = TemporalUpscaler::GetLatestJitterUv();
+            detail.Strength = TemporalUpscaler::DisplayMaterialDetailStrength();
+            detail.Exposure = static_cast<float>(ImGuiManager::GetExposure());
+            GPUDrivenRenderer::ResolveDisplayMaterialDetail(m_CommandList.Get(), detail);
         }
         ++m_TaaFrameIndex;
         RenderFrame::SetDescriptorHeap();

@@ -485,6 +485,8 @@ float TraceBounceVisibility(float3 position, float3 normal, float3 direction, fl
     return query.CommittedStatus() == COMMITTED_NOTHING ? 1 : 0;
 }
 
+#include "NeuralGiVisibility.hlsli"
+
 float3 SampleVisibleReflectionSky(float3 position, float3 normal, float3 direction, float angularFootprint,
                                   bool includeDiscs)
 {
@@ -717,6 +719,10 @@ float3 ShadeReflectionHit(uint instance, uint primitive, float2 barycentrics, fl
         float3 selectedRadiance = 0;
         float selectedRange = 0;
         bool selectedShadow = false;
+#if NEURAL_GI_VISIBILITY
+        uint neuralLight = 0xffffffffu;
+        bool neuralLocalLight = false;
+#endif
         // Lumen モードでは、ライトの部分集合を制限する（包含確率 M/N、N/M 倍で補正）。キャッシュの
         // ミスやプローブのヒットで O(ライト数) を払わない。既存の DXR GI は全ループを維持する。
         uint candidates = (uint)count;
@@ -732,7 +738,8 @@ float3 ShadeReflectionHit(uint instance, uint primitive, float2 barycentrics, fl
         }
         [loop] for (uint k = 0; k < candidates; ++k)
         {
-            ReflectionLight light = ReflectionLights[(start + k * stride) % (uint)count];
+            const uint lightIndex = (start + k * stride) % (uint)count;
+            ReflectionLight light = ReflectionLights[lightIndex];
             float3 direction;
             float attenuation, volume;
             ResolveSingleLightCommon(position, light.Direction, light.PositionType, light.Extras, direction,
@@ -752,6 +759,11 @@ float3 ShadeReflectionHit(uint instance, uint primitive, float2 barycentrics, fl
                 selectedDirection = direction;
                 selectedRadiance = incident;
                 selectedShadow = light.Flags.x != 0;
+#if NEURAL_GI_VISIBILITY
+                // Directional, point and spot lights use one deterministic endpoint or direction.
+                neuralLight = light.PositionType.w < 2.5f ? lightIndex : 0xffffffffu;
+                neuralLocalLight = light.PositionType.w >= 0.5f;
+#endif
                 selectedRange = light.PositionType.w < 0.5f
                                     ? SceneRayParameters.x
                                     : min(length(light.PositionType.xyz - position), SceneRayParameters.x);
@@ -763,8 +775,22 @@ float3 ShadeReflectionHit(uint instance, uint primitive, float2 barycentrics, fl
         }
         if (selectedWeight > 0)
         {
-            float shadow =
-                selectedShadow ? TraceBounceVisibility(position, normal, selectedDirection, selectedRange) : 1;
+            float shadow = 1.0f;
+            if (selectedShadow)
+            {
+#if NEURAL_GI_VISIBILITY
+                if (neuralLight != 0xffffffffu && mesh.Surface.z == 0u && mesh.Noise[1].Width == 0u &&
+                    dot(normal, selectedDirection) > 0.25f)
+                {
+                    shadow = EvaluateNeuralGiVisibility(instance, primitive, neuralLight, randomSeed, position, normal,
+                                                        selectedDirection, selectedRange, neuralLocalLight);
+                }
+                else
+#endif
+                {
+                    shadow = TraceBounceVisibility(position, normal, selectedDirection, selectedRange);
+                }
+            }
             radiance += diffuse * selectedRadiance * (shadow * totalWeight / selectedWeight * subsetScale);
         }
         return radiance;
@@ -849,24 +875,30 @@ float3 ShadeReflectionHit(uint instance, uint primitive, float2 barycentrics, fl
                               surfaceDiffuse, surfaceNormal);
 }
 
-bool AdaptiveReflection(uint2 pixel, float depth, float3 position, float3 normal, float roughness, out float4 signal)
+bool AdaptiveReflection(uint2 pixel, float depth, float3 position, float3 normal, float roughness,
+                        bool checkerboard, out float4 signal)
 {
     signal = 0;
     if (AdaptiveSampling.x < .5 || AdaptiveSampling.y < .5 || roughness < AdaptiveSampling.z)
     {
         return false;
     }
-    uint period = roughness > .55 ? 4u : 2u;
-    if (((pixel.x + pixel.y * 2u + ReflectionExtent.z) % period) == 0)
+    const bool neural = AdaptiveSampling.x > 1.5f;
+    const uint refreshPhase = pixel.x + pixel.y * 2u + PixelSampleIndex(ReflectionExtent.z, checkerboard);
+    const uint defaultPeriod = roughness > .55 ? 4u : 2u;
+    if ((!neural && refreshPhase % defaultPeriod == 0) || (neural && refreshPhase % 4u == 0))
     {
         return false;
     }
     float2 motion = GiVelocity.Load(int3(pixel, 0)).zw;
-    if (!all(isfinite(motion)) || length(motion * ReflectionExtent.xy) > .5)
+    const float motionPixels = length(motion * ReflectionExtent.xy);
+    if (!isfinite(motionPixels) || motionPixels > .5)
     {
         return false;
     }
     float tolerance = max(2e-5, abs(depth) * .005);
+    float maxDepthError = 0;
+    float minNormalAgreement = 1;
     [unroll] for (uint i = 0; i < 4; ++i)
     {
         int2 offset = int2(0, -1);
@@ -883,14 +915,18 @@ bool AdaptiveReflection(uint2 pixel, float depth, float3 position, float3 normal
             offset = int2(0, 1);
         }
         int2 p = clamp(int2(pixel) + offset, 0, int2(ReflectionExtent.xy) - 1);
-        if (abs(ReflectionDepth.Load(int3(p, 0)) - depth) > tolerance)
+        const float depthError = abs(ReflectionDepth.Load(int3(p, 0)) - depth);
+        if (!(depthError <= tolerance))
         {
             return false;
         }
-        if (dot(normalize(ReflectionNormal.Load(int3(p, 0)).xyz * 2 - 1), normal) < .995)
+        const float normalAgreement = dot(normalize(ReflectionNormal.Load(int3(p, 0)).xyz * 2 - 1), normal);
+        if (!(normalAgreement >= .995))
         {
             return false;
         }
+        maxDepthError = max(maxDepthError, depthError);
+        minNormalAgreement = min(minNormalAgreement, normalAgreement);
     }
     float4 previous = mul(float4(position, 1), AdaptivePreviousViewProjection);
     if (previous.w <= 0)
@@ -905,9 +941,22 @@ bool AdaptiveReflection(uint2 pixel, float depth, float3 position, float3 normal
     }
     uint2 old = min(uint2(uv * ReflectionExtent.xy), ReflectionExtent.xy - 1);
     float4 guide = AdaptiveGuide.Load(int3(old, 0));
-    if (abs(guide.w - ndc.z) > tolerance || dot(guide.xyz, normal) < .995)
+    const float historyDepthError = abs(guide.w - ndc.z);
+    const float historyNormalAgreement = dot(guide.xyz, normal);
+    if (!(historyDepthError <= tolerance && historyNormalAgreement >= .995))
     {
         return false;
+    }
+    [branch] if (neural)
+    {
+        const float4 features = saturate(float4(roughness, 2 * motionPixels,
+            (1 - min(minNormalAgreement, historyNormalAgreement)) / .005f,
+            max(maxDepthError, historyDepthError) / tolerance));
+        const float confidence = PredictReflectionHistoryConfidence(features);
+        if (confidence < .74f || (confidence < .84f && refreshPhase % 2u == 0))
+        {
+            return false;
+        }
     }
     signal = AdaptiveRadiance.Load(int3(old, 0));
     return all(isfinite(signal)) && all(signal.rgb >= 0);
@@ -958,7 +1007,7 @@ bool AdaptiveReflection(uint2 pixel, float depth, float3 position, float3 normal
     float3 view = CameraViewDirection(position, ReflectionCamera.xyz, ReflectionInvViewProjection);
     float roughness = clamp(ReflectionMaterial.Load(int3(pixel, 0)).y, 0.02f, 1);
     float4 adaptiveSignal;
-    if (AdaptiveReflection(pixel, depth, position, normal, roughness, adaptiveSignal))
+    if (AdaptiveReflection(pixel, depth, position, normal, roughness, checkerboard, adaptiveSignal))
     {
         ReflectionRadiance[pixel] = adaptiveSignal;
         float distance = abs(adaptiveSignal.w) > 0 ? abs(adaptiveSignal.w) : 65504;

@@ -394,7 +394,18 @@ namespace
         if (path.empty() || !WriteAssetFile(ModelPath(path), Encode(model), studio.Message))
             return;
         MaterialManager::SetGraphProgram(material, &graph);
-        studio.Message = enabled ? "ニューラルモデルをシーンに適用しました。" : "元のグラフを使用します。モデルは保持されます。";
+        if (!enabled)
+        {
+            studio.Message = "元のグラフを使用します。モデルは保持されます。";
+        }
+        else if (MaterialManager::GetNeuralMaterialsEnabled())
+        {
+            studio.Message = "ニューラルモデルをシーンに適用しました。";
+        }
+        else
+        {
+            studio.Message = "材質の適用状態を保存しました。描画には環境設定で Neural Material を有効にしてください。";
+        }
     }
 }
 
@@ -416,6 +427,10 @@ void NeuralMaterial::Draw(AssetHandle material, const MaterialGraph& graph)
     if (!ImGui::TreeNode("Neural Material Studio"))
         return;
     studio.Visible = true;
+    if (!MaterialManager::GetNeuralMaterialsEnabled())
+    {
+        ImGui::TextDisabled("環境設定でシーンの Neural Material がオフです。");
+    }
     const bool busy = studio.Fence || studio.ReferenceTask.valid();
     if (studio.Material != material && !busy)
     {

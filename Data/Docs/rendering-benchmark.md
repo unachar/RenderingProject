@@ -54,6 +54,54 @@ VRAMはDXGIが返すプロセスのlocalメモリ使用量と予算。エンジ�
 
 別バイナリを指定する場合も、実行時のシェーダー・アセットは同じ作業ディレクトリから読む。過去のシェーダー版との比較には使わず、今後追加する同一バイナリ内の独立した機能切替、または完全な実行時アセット一式で比較する。
 
+## Custom TSR のニューラル補助を比較する
+
+シェーダーの小型 MLP（`shader/hlsl/TsrNeuralAssist.hlsli`）は、合成データで学習した重みを、エディターが実際に表示する視点の描画結果でファインチューニングしている。出力は履歴の重み補正と、既存の空間再構築へブレンドする補助 AA の強さ。履歴の深度検査を通過した画素の一部だけで計算し、追加のテクスチャや描画パスは使わない。エディターの Custom TSR 設定にある「ニューラル補助超解像・AA」で切り替えられる。
+
+同じビルドの既存の時間安定性検証を 2 回実行する。測定結果は `build/temporal-lighting/neural-tsr-0/` と `build/temporal-lighting/neural-tsr-1/` に出力される。
+
+```powershell
+$env:DX12_GI_TEST = '4'
+$env:DX12_VALIDATION_MODE = '1'
+$env:DX12_STARTUP_SMOKE_FRAMES = '512'
+foreach ($mode in '0', '1') {
+    $env:DX12_TSR_NEURAL_ASSIST = $mode
+    $env:DX12_TEMPORAL_RUN = "neural-tsr-$mode"
+    $run = Start-Process .\bin\x64\Release\DirectX12.exe -WindowStyle Hidden -PassThru -Wait
+    if ($run.ExitCode -ne 0) { throw "Temporal lighting validation failed ($mode)" }
+}
+```
+
+### 補助の重みをファインチューニングする
+
+`DX12_GI_TEST=6` の取得ハーネス（`source/core/tsrneuralcapture.cpp`）は、視点ごとに解像度 100%・ジッター 64 位相の平均を参照画像にし、解像度スケール 25% と 50% で TSR を収束させてから、補助を通った画素の特徴量と最終ブレンドの入力を `records.bin` に書き出す。全画素と補助画素の誤差（Reinhard 後の輝度 RMSE）は `summary.csv` に出る。カメラは静止させるため、動きの特徴量はデータに含まれない。
+
+`DX12_TSR_CAPTURE_LIVE=1` では検証モードを使わずに起動し、エディターが復元した表示中のカメラ（視点 0）と、注視点の周りに ±8° 回した視点を使う。通常起動はエディターのレイアウトとプロジェクト設定を `Save/` に書き戻すため、実行前に `Save/` を退避し、終了後に戻す。要約を書いた後の終了処理が止まる場合があるので、`summary.csv` ができたらプロセスを終了してよい。
+
+```powershell
+Copy-Item -Recurse Save build\Save-backup
+$env:DX12_GI_TEST = '6'
+$env:DX12_TSR_CAPTURE_LIVE = '1'
+$env:DX12_STARTUP_SMOKE_FRAMES = '1200'
+$env:DX12_TSR_CAPTURE_OUTPUT = 'build/tsr-neural/live-base'
+Start-Process .\bin\x64\Release\DirectX12.exe -WindowStyle Hidden
+# summary.csv ができたらプロセスを終了し、Save/ を build\Save-backup から戻す。
+python -I tools/tsr_neural_finetune.py build/tsr-neural/live-base --output shader/hlsl/TsrNeuralAssist.hlsli
+```
+
+シーンを指定する場合は `DX12_TSR_CAPTURE_LIVE` を外し、`DX12_VALIDATION_MODE=1` と `DX12_TSR_CAPTURE_SCENE`（例：`asset/Scenes/terra.scene`）を設定する。この場合はシーンに保存されたカメラを基準に ±20° の視点を使う。学習スクリプトは視点 2 を検証用に除外し、記録した履歴を固定した 1 フレームの近似で学習する。重みを変えたら同じ取得を再実行し、`summary.csv` の誤差で実際の効果を確かめる。
+
+2026-11-29 の terra（エディターの表示視点）での結果を示す。RTX 3050 Laptop GPU、Release x64 で、各条件 2 回の平均。実行ごとのばらつきは約 0.6〜0.8%。
+
+| 解像度スケール | 全画素 RMSE（元 → 調整後） | 補助画素 RMSE（元 → 調整後） |
+| --- | --- | --- |
+| 25% | 0.01308 → 0.01268（−3.1%） | 0.02137 → 0.01976（−7.5%） |
+| 50% | 0.01214 → 0.01179（−2.9%） | 0.02507 → 0.02393（−4.6%） |
+
+学習に使っていない構図では、GlovalIlmination の補助画素が −3.6%、terra のシーンカメラが全画素 −4.8%・補助画素 −7.2% だった。Materials は全画素 +5.1%、補助画素 −0.6% で、このシーンの実行ごとのばらつき（全画素で約 5%）と区別できない。
+
+DXR の比較では、環境変数 `DX12_NEURAL_RAY_SAMPLING` と `DX12_NEURAL_GI_VISIBILITY` をそれぞれ `0` または `1` に設定する。Ray Sampling は MegaLights のライト選択、有限サイズのローカルライトの影、粗い面の反射に適用する。GI Visibility は Realtime GI のバウンス先に適用する。両方を有効にした比較に加え、影・反射と GI の影響を個別に測定する。
+
 ## 単体検証
 
 ```powershell

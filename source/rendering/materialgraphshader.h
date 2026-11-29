@@ -163,7 +163,8 @@ namespace MaterialGraphSpecialization
         GpuDriven = 0, // GPU 駆動（頂点シェーダー + ExecuteIndirect）
         Meshlet = 1,   // メッシュシェーダー（メッシュレット）
         Nanite = 2,    // ネイティブ階層（マテリアルビン）
-        Count = 3,
+        DisplayDetail = 3, // 表示解像度のマテリアル再評価（GPUDrivenDisplayDetailCS のラスター版。コンピュート）
+        Count = 4,
     };
 
     struct Settings
@@ -175,8 +176,10 @@ namespace MaterialGraphSpecialization
     Settings& GetSettings();
 
     // 経路ごとの PSO の作り方（ワーカースレッドから呼ばれる）。
-    //  filter：GPU 駆動 = 絞り込み付き頂点シェーダー、メッシュレット = 絞り込み付きメッシュシェーダー、Nanite = nullptr
-    //  pixel ：専用ピクセルシェーダー。nullptr なら経路の汎用ピクセルシェーダー（絞り込みだけを付けた汎用 PSO）
+    //  filter：GPU 駆動 = 絞り込み付き頂点シェーダー、メッシュレット = 絞り込み付きメッシュシェーダー、
+    //          Nanite・DisplayDetail = nullptr
+    //  pixel ：専用ピクセルシェーダー（DisplayDetail は専用コンピュートシェーダー）。
+    //          nullptr なら経路の汎用ピクセルシェーダー（絞り込みだけを付けた汎用 PSO）
     using PipelineFactory = std::function<HRESULT(ID3DBlob* filter, ID3DBlob* pixel,
                                                   Microsoft::WRL::ComPtr<ID3D12PipelineState>& pipeline)>;
     // 経路の初期化時に登録する（作り直すと、その経路の PSO は捨てて作り直す）
@@ -264,6 +267,9 @@ namespace MaterialGraphSpecialization
     std::vector<NativeMaterial> BuildMeshletMaterials(size_t maximum);
     // GPU 駆動：専用 PSO で描ける GPU マテリアル番号と PSO（mesh nodes の区画配列に組み込む）
     std::vector<NativeMaterial> BuildGpuDrivenMaterials(size_t maximum);
+    // 表示解像度のマテリアル再評価：時間で動くグラフのマテリアル（GPU 駆動・ネイティブ階層の形状で使われているもの）の
+    // GPU マテリアル番号と専用 PSO。まだできていないマテリアルは入らない（汎用版が受け持つ）
+    std::vector<NativeMaterial> BuildDisplayDetailMaterials(size_t maximum);
 
     // 毎フレーム（MaterialManager::UpdateGraphPrograms）：使われなくなった PSO の破棄など
     void Update();

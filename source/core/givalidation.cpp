@@ -2,6 +2,7 @@
 #include "givalidation.h"
 #include "envflags.h"
 #include "temporallightingvalidation.h"
+#include "tsrneuralcapture.h"
 #include "celestialocclusionvalidation.h"
 #include "world.h"
 #include "camera.h"
@@ -133,6 +134,11 @@ void GiValidation::BeforeFrame(uint64_t frame)
     if (CelestialOcclusionValidation::Enabled())
     {
         CelestialOcclusionValidation::BeforeFrame(frame);
+        return;
+    }
+    if (TsrNeuralCapture::Enabled())
+    {
+        TsrNeuralCapture::BeforeFrame(frame);
         return;
     }
     if (TemporalLightingValidation::Enabled())
@@ -301,6 +307,11 @@ void GiValidation::AfterFrame(uint64_t frame)
     if (CelestialOcclusionValidation::Enabled())
     {
         CelestialOcclusionValidation::AfterFrame(frame);
+        return;
+    }
+    if (TsrNeuralCapture::Enabled())
+    {
+        TsrNeuralCapture::AfterFrame(frame);
         return;
     }
     if (TemporalLightingValidation::Enabled())
@@ -496,6 +507,10 @@ bool GiValidation::Finish()
     if (CelestialOcclusionValidation::Enabled())
     {
         return CelestialOcclusionValidation::Finish();
+    }
+    if (TsrNeuralCapture::Enabled())
+    {
+        return TsrNeuralCapture::Finish();
     }
     if (TemporalLightingValidation::Enabled())
     {

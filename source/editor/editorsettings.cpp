@@ -14,6 +14,7 @@
 #include "pbrluts.h"
 #include "asynccompute.h"
 #include "materialmanager.h"
+#include "neuralbrdf.h"
 #include "imguimanager.h"
 #include "editorwidgets.h"
 #include "envflags.h"
@@ -358,6 +359,8 @@ void ImGuiManager::DrawProjectSettingsWindow()
         ImGui::Checkbox("ノイズ除去を使用", &rays.Denoise);
         ImGui::Checkbox("NRDの時間・安定化設定を固定", &rays.StableNrdProfile);
         ImGui::Checkbox("GI・影・反射の低偏差サンプリング", &rays.StableSampling);
+        ImGui::Checkbox("ニューラル補助で影・反射レイを削減", &rays.NeuralRaySampling);
+        ImGui::SetItemTooltip("面積のあるローカルライトの影と、履歴が安定した粗い面の反射に適用します。");
         if (ImGui::TreeNode("加速構造 (BLAS)"))
         {
             ImGui::Checkbox("RTX Mega Geometry を使用", &rays.MegaGeometry);
@@ -496,6 +499,16 @@ void ImGuiManager::DrawProjectSettingsWindow()
         }
 
         auto& specialization = MaterialGraphSpecialization::GetSettings();
+        bool neuralMaterials = MaterialManager::GetNeuralMaterialsEnabled();
+        if (ImGui::Checkbox("適用済みの Neural Material を使用", &neuralMaterials))
+        {
+            MaterialManager::SetNeuralMaterialsEnabled(neuralMaterials);
+        }
+        ImGui::SetItemTooltip("オフにすると元のグラフで描画します。材質ごとのモデルと適用状態は保持されます。");
+        ImGui::Checkbox("Neural GGX プレビューで LinAlg FP16 を使用", &NeuralBrdf::LinAlgEnabled());
+        ImGui::SetItemTooltip("対応する GPU とドライバーでプレビューのニューラル推論を切り替えます。");
+        ImGui::Checkbox("地形の高さ勾配をニューラル推論で評価", &TerrainDetailSettings::Get().NeuralGradient);
+        ImGui::SetItemTooltip("リアルタイム詳細が有効な地形で、検証済みの静的な高さ式に使用します。");
         ImGui::Checkbox("マテリアルグラフの専用シェーダー（マテリアルごとの PSO）", &specialization.Enabled);
         ImGui::BeginDisabled(!specialization.Enabled);
         ImGui::Checkbox("  ノイズのオクターブ LOD（画素より細かい FBm を省く）", &specialization.NoiseLod);
@@ -639,6 +652,10 @@ void ImGuiManager::DrawProjectSettingsWindow()
         }
         if (RendererSettings::GetRealtimeGiEnabled())
         {
+            ImGui::BeginDisabled(giMode != static_cast<int>(GlobalIlluminationMode::Realtime));
+            ImGui::Checkbox("間接光の遮蔽をニューラル推論で予測", &Raytracing::GetSettings().NeuralGiVisibility);
+            ImGui::SetItemTooltip("Realtime GI のヒット先で、学習済みのセルに限り平行光・点光源・スポット光の遮蔽レイを省きます。");
+            ImGui::EndDisabled();
             // 物理ベースの放射照度なので 1.0 がエネルギー保存（SSGI の強度とは別管理）
             float rtGiIntensity = RendererSettings::GetRealtimeGiIntensity();
             if (ImGui::SliderFloat("GI Intensity", &rtGiIntensity, 0.0f, 3.0f, "%.2f"))
@@ -1467,6 +1484,7 @@ bool ImGuiManager::PersistentSettings(ostream* output, const string& key, const 
     auto& temporalRays = Raytracing::GetSettings();
     matched |= EditorConfig::Value(output, key, value, "ray.StableNrdProfile", temporalRays.StableNrdProfile, 0, 1);
     matched |= EditorConfig::Value(output, key, value, "ray.StableSampling", temporalRays.StableSampling, 0, 1);
+    matched |= EditorConfig::Value(output, key, value, "ray.NeuralRaySampling", temporalRays.NeuralRaySampling, 0, 1);
     auto& memory = GpuMemoryBudget::Options;
     matched |= EditorConfig::Value(output, key, value, "memory.Enabled", memory.Enabled, 0, 1);
     matched |= EditorConfig::Value(output, key, value, "memory.TextureMiB", memory.TextureMiB, 32, 4096);
@@ -1478,6 +1496,14 @@ bool ImGuiManager::PersistentSettings(ostream* output, const string& key, const 
     matched |= EditorConfig::Value(output, key, value, "memory.TransientAliasing", memory.TransientAliasing, 0, 1);
     matched |= EditorConfig::Value(output, key, value, "material.GraphSpecialization",
                                    MaterialGraphSpecialization::GetSettings().Enabled, 0, 1);
+    bool neuralMaterials = MaterialManager::GetNeuralMaterialsEnabled();
+    if (EditorConfig::Value(output, key, value, "material.NeuralMaterials", neuralMaterials, 0, 1))
+    {
+        MaterialManager::SetNeuralMaterialsEnabled(neuralMaterials);
+        matched = true;
+    }
+    matched |= EditorConfig::Value(output, key, value, "material.NeuralBrdfLinAlg",
+                                   NeuralBrdf::LinAlgEnabled(), 0, 1);
     matched |= EditorConfig::Value(output, key, value, "material.GraphNoiseLod",
                                    MaterialGraphSpecialization::GetSettings().NoiseLod, 0, 1);
     auto& textureCompression = TextureCompression::GetSettings();
@@ -1501,6 +1527,7 @@ bool ImGuiManager::PersistentSettings(ostream* output, const string& key, const 
     matched |= EditorConfig::Value(output, key, value, "ray.AmbientOcclusion", temporalRays.AmbientOcclusion, 0, 1);
     matched |= EditorConfig::Value(output, key, value, "ray.Reflections", temporalRays.Reflections, 0, 1);
     matched |= EditorConfig::Value(output, key, value, "ray.Denoise", temporalRays.Denoise, 0, 1);
+    matched |= EditorConfig::Value(output, key, value, "ray.NeuralGiVisibility", temporalRays.NeuralGiVisibility, 0, 1);
     matched |= EditorConfig::Value(output, key, value, "ray.RadianceDenoiser", temporalRays.RadianceDenoiser, 0, 1);
     matched |= EditorConfig::Value(output, key, value, "ray.Samples", temporalRays.Samples, 1, 64);
     matched |= EditorConfig::Value(output, key, value, "ray.ShadowDistance", temporalRays.ShadowDistance, 1, 100000);
@@ -1949,6 +1976,7 @@ bool ImGuiManager::PersistentSettings(ostream* output, const string& key, const 
     // チャンク Plane のピクセル側の細部（Mesh Shader ウィンドウの Terrain Pixel Detail）。範囲は UI のスライダーと同じ
     auto& terrainDetail = TerrainDetailSettings::Get();
     field("terrain_detail.SuperResolution", terrainDetail.SuperResolution, 0, 1);
+    field("terrain_detail.NeuralGradient", terrainDetail.NeuralGradient, 0, 1);
     field("terrain_detail.FbmStrength", terrainDetail.FbmStrength, 0, 2);
     field("terrain_detail.GullyStrength", terrainDetail.GullyStrength, 0, 2);
     field("terrain_detail.TiledStrength", terrainDetail.TiledStrength, 0, 2);
@@ -1963,10 +1991,15 @@ bool ImGuiManager::PersistentSettings(ostream* output, const string& key, const 
     field("dlss.Sharpness", dlssSettings.Sharpness, 0, 1);
     field("dlss.RenderPreset", dlssSettings.RenderPreset, 0, 15);
     field("tsr.Sharpness", TemporalUpscaler::Sharpness(), 0, 1);
+    field("tsr.DisplayMaterialDetail", TemporalUpscaler::DisplayMaterialDetail(), 0, 1);
+    field("tsr.DisplayMaterialDetailStrength", TemporalUpscaler::DisplayMaterialDetailStrength(), 0, 1);
     auto& mipBias = TextureMipBias::GetSettings();
     field("textureMipBias.Enabled", mipBias.Enabled, 0, 1);
     field("textureMipBias.ApplyToTsr", mipBias.ApplyToTsr, 0, 1);
     field("textureMipBias.Offset", mipBias.Offset, -1, 1);
+    field("textureMipBias.GrazingStabilization", mipBias.GrazingStabilization, 0, 1);
+    field("textureMipBias.GrazingStart", mipBias.GrazingStart, 1, 32);
+    field("textureMipBias.GrazingEnd", mipBias.GrazingEnd, 1, 64);
     auto& visibility = GPUVisibility::GetSettings();
     field("visibility.Frustum", visibility.Frustum, 0, 1);
     field("visibility.Occlusion", visibility.Occlusion, 0, 1);

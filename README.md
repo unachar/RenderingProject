@@ -2,6 +2,10 @@
 
 DirectX 12 レンダラー。Visual Studio の `DirectX12.sln` から x64 の Debug / Release をビルドします。
 
+初回ビルドの前に `powershell -ExecutionPolicy Bypass -File .\tools\restore_shader_toolchain.ps1` を実行します。
+Neural BRDF / GGX の LinAlg FP16 推論には、Windows の開発者モードと SM 6.10／LinAlg 対応 GPU ドライバーが必要です。
+対応環境ではプレビューの `LinAlg FP16 inference` が自動で有効になり、学習済みモデルの行列積を GPU で実行します。
+
 | フォルダ | 内容 |
 | --- | --- |
 | `source` | アプリケーションの C++ ソース |

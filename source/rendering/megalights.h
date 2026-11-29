@@ -1211,7 +1211,7 @@ class MegaLights final
     static constexpr UINT64 kLightStride =
         ((kLightDataBytes + g_kMAX_ENTITIES * sizeof(UINT) + 767ull) / 768ull) * 768ull;
     static constexpr UINT kFlagStochastic = 1u, kFlagReference = 2u, kFlagAccumulate = 4u, kFlagHasReference = 8u,
-                          kFlagDenoised = 16u, kFlagGuide = 32u, kFlagScreenTrace = 64u;
+                          kFlagDenoised = 16u, kFlagGuide = 32u, kFlagScreenTrace = 64u, kFlagNeuralSampling = 128u;
     static constexpr UINT kGridVolumetric = 1u << 16; // Grid.w：フォグ用に視錐台全体を構築
     static constexpr UINT kGridForward = 1u << 17;    // Grid.w：Forward / 半透明もグリッドで評価（M7）
 
@@ -1844,6 +1844,10 @@ class MegaLights final
         if (mode == Mode::Stochastic && s_Settings.ScreenTrace)
         {
             flags |= kFlagScreenTrace;
+        }
+        if (mode == Mode::Stochastic && Raytracing::NeuralRaySamplingEnabled())
+        {
+            flags |= kFlagNeuralSampling;
         }
         if (denoise)
         {

@@ -290,6 +290,18 @@ class RendererState
                   "Hi-Z auxiliary descriptors overlap the material preview range");
     static_assert(g_kHIZ_DEBUG_UAV_INDEX <= g_kENGINE_DESCRIPTOR_END,
                   "The Hi-Z descriptor range exceeds the engine-owned descriptor range.");
+    // 表示解像度のマテリアル再評価（GPUDrivenRenderer::ResolveDisplayMaterialDetail）：
+    // フレームスロットごとに UAV 表（出力、内部の基本色、内部の発光、TSR 履歴、内部の深度、前フレームの TSR 履歴）と、
+    // 表示解像度の三角形 ID、TSR 入力、TSR 細部履歴の SRV を 1 組。
+    static constexpr UINT g_kDISPLAY_DETAIL_UAVS_PER_FRAME = g_kGEOMETRY_GBUFFER_COUNT;
+    static constexpr UINT g_kDISPLAY_DETAIL_ID_SRV_OFFSET = g_kDISPLAY_DETAIL_UAVS_PER_FRAME;
+    static constexpr UINT g_kDISPLAY_DETAIL_INPUT_SRV_OFFSET = g_kDISPLAY_DETAIL_ID_SRV_OFFSET + 1;
+    static constexpr UINT g_kDISPLAY_DETAIL_HISTORY_SRV_OFFSET = g_kDISPLAY_DETAIL_INPUT_SRV_OFFSET + 1;
+    static constexpr UINT g_kDISPLAY_DETAIL_DESCRIPTORS_PER_FRAME = g_kDISPLAY_DETAIL_HISTORY_SRV_OFFSET + 1;
+    static constexpr UINT g_kDISPLAY_DETAIL_DESCRIPTOR_START = g_kHIZ_DEBUG_UAV_INDEX + 1;
+    static_assert(g_kDISPLAY_DETAIL_DESCRIPTOR_START + g_kFRAME_COUNT * g_kDISPLAY_DETAIL_DESCRIPTORS_PER_FRAME <=
+                      g_kMATERIAL_PREVIEW_SRV_INDEX,
+                  "Display material detail descriptors overlap the material preview range");
     static constexpr UINT g_kMAX_DYNAMIC_VERTICES = 65536;
     static constexpr UINT g_kTHUMBNAIL_DESCRIPTOR_START = g_kENGINE_DESCRIPTOR_END + 1;
     static constexpr UINT g_kTHUMBNAIL_DESCRIPTOR_COUNT = 512;

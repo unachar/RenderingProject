@@ -161,18 +161,21 @@ bool GraphicsDevice::Init(HWND hwnd)
         }
     }
 
-    // Mesh Nodes のプレビュー検証用。実験機能はデバイス作成前に有効化する必要がある（開発者モードが必要）。
-    // 既存の描画経路へ影響しないよう、環境変数で明示した場合だけ有効にする。
+    // SM 6.10 のプレビューはデバイス作成前の実験機能の有効化が必要。
     char meshNodesPreview[8]{};
-    if (GetEnvironmentVariableA("DX12_MESH_NODES_PREVIEW", meshNodesPreview, sizeof(meshNodesPreview)) &&
-        atoi(meshNodesPreview) != 0)
+    const bool enableMeshNodes =
+        GetEnvironmentVariableA("DX12_MESH_NODES_PREVIEW", meshNodesPreview, sizeof(meshNodesPreview)) &&
+        atoi(meshNodesPreview) != 0;
+    const UUID experimentalFeatures[] = {D3D12ExperimentalShaderModels, D3D12StateObjectsExperiment};
+    HRESULT experimentalResult =
+        D3D12EnableExperimentalFeatures(enableMeshNodes ? 2 : 1, experimentalFeatures, nullptr, nullptr);
+    if (enableMeshNodes && FAILED(experimentalResult))
     {
-        const UUID experimentalFeatures[] = {D3D12ExperimentalShaderModels, D3D12StateObjectsExperiment};
-        const HRESULT experimentalResult =
-            D3D12EnableExperimentalFeatures(_countof(experimentalFeatures), experimentalFeatures, nullptr, nullptr);
         WriteGraphicsLog("Mesh nodes preview: D3D12EnableExperimentalFeatures hr=0x%08X\n",
                          static_cast<unsigned>(experimentalResult));
+        experimentalResult = D3D12EnableExperimentalFeatures(1, experimentalFeatures, nullptr, nullptr);
     }
+    WriteGraphicsLog("Experimental shader models: hr=0x%08X\n", static_cast<unsigned>(experimentalResult));
 
     WriteGraphicsLog("Step: D3D12CreateDevice\n");
     ComPtr<IDXGIFactory6> adapterFactory;
@@ -216,6 +219,18 @@ bool GraphicsDevice::Init(HWND hwnd)
     }
 
     GpuMemoryBudget::Initialize(m_Device.Get());
+
+    D3D12_FEATURE_DATA_SHADER_MODEL linAlgShaderModel{D3D_SHADER_MODEL_6_10};
+    const HRESULT shaderModelResult = m_Device->CheckFeatureSupport(
+        D3D12_FEATURE_SHADER_MODEL, &linAlgShaderModel, sizeof(linAlgShaderModel));
+    D3D12_FEATURE_DATA_LINEAR_ALGEBRA_SUPPORT linAlg{};
+    const HRESULT linAlgResult = m_Device->CheckFeatureSupport(
+        D3D12_FEATURE_LINEAR_ALGEBRA_SUPPORT, &linAlg, sizeof(linAlg));
+    g_FeatureCapabilities.LinearAlgebraTier = SUCCEEDED(linAlgResult) ? linAlg.LinearAlgebraTier : 0;
+    WriteGraphicsLog("LinAlg: shader_model=0x%x (hr=0x%08X) tier=0x%x (hr=0x%08X)\n",
+                     SUCCEEDED(shaderModelResult) ? static_cast<unsigned>(linAlgShaderModel.HighestShaderModel) : 0u,
+                     static_cast<unsigned>(shaderModelResult), g_FeatureCapabilities.LinearAlgebraTier,
+                     static_cast<unsigned>(linAlgResult));
 
     D3D12_FEATURE_DATA_D3D12_OPTIONS options{};
     if (SUCCEEDED(m_Device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &options, sizeof(options))))

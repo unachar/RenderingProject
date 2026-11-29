@@ -18,6 +18,7 @@ struct TerrainDetailSettings
     bool SuperResolution = true;
     bool Cavity = true;
     bool SelfShadow = true;
+    bool NeuralGradient = false;
     float FbmStrength = 0.4f;     // 等方な細かい起伏（勾配の大きさに対する比）
     float GullyStrength = 0.8f;   // 浸食の溝（急斜面ほど強い）
     float TiledStrength = 0.8f;   // 高さマップ自身の高周波タイリング
@@ -40,7 +41,8 @@ struct TerrainDetailSettings
             std::memcpy(&result, &value, sizeof(result));
             return result;
         };
-        out[0] = (SuperResolution ? 1u : 0u) | (Cavity ? 2u : 0u) | (SelfShadow ? 4u : 0u);
+        out[0] = (SuperResolution ? 1u : 0u) | (Cavity ? 2u : 0u) | (SelfShadow ? 4u : 0u) |
+                 (NeuralGradient ? 8u : 0u);
         out[1] = bits(std::max(FbmStrength, 0.0f));
         out[2] = bits(std::max(GullyStrength, 0.0f));
         out[3] = bits(std::max(TiledStrength, 0.0f));

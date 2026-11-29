@@ -2,8 +2,11 @@
 <Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
   <PropertyGroup>
     <RenderRoot>$(MSBuildProjectDirectory)\</RenderRoot>
-    <DirectXShaderCompilerPackageVersion>1.9.2602.24</DirectXShaderCompilerPackageVersion>
+    <DirectXShaderCompilerPackageVersion>1.10.2605.37-preview</DirectXShaderCompilerPackageVersion>
     <DirectXShaderCompilerPackageRoot>$(RenderRoot)packages\Microsoft.Direct3D.DXC.$(DirectXShaderCompilerPackageVersion)\</DirectXShaderCompilerPackageRoot>
+    <SlangVersion>2026.23</SlangVersion>
+    <SlangBin>$(RenderRoot)packages\Slang.$(SlangVersion)\bin</SlangBin>
+    <SlangCompiler>$(SlangBin)\slangc.exe</SlangCompiler>
     <DlssSdkRoot>$(RenderRoot)External\DLSS\sdk\</DlssSdkRoot>
     <EnableDlss Condition="'$(EnableDlss)' == '' and '$(Platform)' == 'x64' and Exists('$(DlssSdkRoot)include\nvsdk_ngx.h') and Exists('$(DlssSdkRoot)lib\Windows_x86_64\x64\nvsdk_ngx_s.lib') and Exists('$(DlssSdkRoot)lib\Windows_x86_64\x64\nvsdk_ngx_s_dbg.lib') and Exists('$(DlssSdkRoot)lib\Windows_x86_64\rel\nvngx_dlss.dll')">true</EnableDlss>
     <EnableDlss Condition="'$(EnableDlss)' == ''">false</EnableDlss>

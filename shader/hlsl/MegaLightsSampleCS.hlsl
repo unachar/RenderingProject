@@ -21,6 +21,7 @@
 // =============================================================================================
 #define MEGALIGHTS_CB_REGISTER b0
 #include "MegaLightsCommon.hlsli"
+#include "NeuralRaySampling.hlsli"
 
 #define ML_MAX_SPP 4u
 
@@ -119,6 +120,11 @@ bool MLLoadPreviousHash(uint2 pixel, out uint4 hash)
 float MLLuminance(float3 color)
 {
     return dot(color, float3(0.2126f, 0.7152f, 0.0722f));
+}
+
+bool MLUsesFixedShadowEndpoint(MegaLightData light)
+{
+    return light.PositionType.w >= .5f && light.PositionType.w < 2.5f && light.Flags.y <= 1e-4f;
 }
 
 bool MLIsPbrSurface(float shaderClass)
@@ -225,7 +231,17 @@ float MLTargetWeight(MegaLightData light, float3 worldPos, float3 N, float3 V, f
     // M4：ガイド。前フレームのタイルのハッシュが空（何も見えていない / 初回）ならガイドしない
     uint4 previousHash;
     const bool guided = MLLoadPreviousHash(pixel, previousHash) && MLHashOccupancy(previousHash) != 0u;
-    const float guideMin = clamp(MLDepth2.w, 0.001f, 1.0f);
+    float guideMin = clamp(MLDepth2.w, 0.001f, 1.0f);
+    const bool neuralSampling = (MLStochastic.x & ML_FLAG_NEURAL_SAMPLING) != 0u;
+    [branch] if (guided && neuralSampling)
+    {
+        const float occupied = float(MLHashOccupancy(previousHash));
+        const float motion = length(GBufferVelocity.Load(int3(pixel, 0)).zw * float2(MLScreen.xy));
+        const float3 features = saturate(float3(occupied / max(2.0f * cell.y, 1.0f),
+                                               motion / float(ML_HASH_TILE), occupied / 128.0f));
+        const float trust = isfinite(motion) ? PredictLightGuideConfidence(features) : 0.0f;
+        guideMin = lerp(1.0f, guideMin, trust);
+    }
 
     float weightSum = 0.0f;
     uint candidates = 0u;
@@ -302,6 +318,24 @@ float MLTargetWeight(MegaLightData light, float3 worldPos, float3 N, float3 V, f
                 result.y = asuint(1.0f / pdf);
                 result.z = MLPackUv(uv);
                 result.w = 0u;
+                // For a fixed endpoint, repeated selections have exactly the
+                // same visibility. Keep their combined estimator weight and
+                // submit the segment once.
+                [branch] if (neuralSampling && castShadow && MLUsesFixedShadowEndpoint(light))
+                {
+                    [loop] for (uint previous = 0; previous < k; ++previous)
+                    {
+                        uint4 selected = Samples[base + previous];
+                        const uint key = ML_SAMPLE_VALID | ML_SAMPLE_TRACE | ML_SAMPLE_INDEX;
+                        if ((selected.x & key) == result.x)
+                        {
+                            selected.y = asuint(asfloat(selected.y) + asfloat(result.y));
+                            Samples[base + previous] = selected;
+                            result = 0u;
+                            break;
+                        }
+                    }
+                }
             }
         }
         Samples[base + k] = result;
@@ -428,7 +462,10 @@ bool MLScreenTraceOccluded(uint2 pixel, float3 worldPos, float3 normal, float3 t
         const float3 target = MLLightSamplePoint(light, worldPos, MLUnpackUv(lightSample.z));
         float hitDistance;
         float3 shadowPosition = worldPos + MLViewDirection(worldPos) * max(-GBufferNormal.Load(int3(pixel, 0)).a, 0.0f);
-        if (MLScreenTraceOccluded(pixel, shadowPosition, N, target, MLSeed(pixel, MLStochastic.z, 0x5354u + k), hitDistance))
+        const bool sharedEndpoint = (MLStochastic.x & ML_FLAG_NEURAL_SAMPLING) != 0u && MLUsesFixedShadowEndpoint(light);
+        const uint shadowStream = sharedEndpoint ? lightSample.x & ML_SAMPLE_INDEX : k;
+        if (MLScreenTraceOccluded(pixel, shadowPosition, N, target,
+                                  MLSeed(pixel, MLStochastic.z, 0x5354u + shadowStream), hitDistance))
         {
             lightSample.x = (lightSample.x & ~ML_SAMPLE_VISIBLE) | ML_SAMPLE_SCREEN;
             lightSample.w = asuint(hitDistance);

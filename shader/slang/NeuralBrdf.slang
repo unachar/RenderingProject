@@ -156,7 +156,66 @@ void train(uint lane : SV_GroupIndex)
     }
 }
 
-float3 shade<let mixedPrecision : bool>(float3 normal, float3 light, bool useNetwork, MlpParameters weights)
+enum Inference
+{
+    Float32,
+    Float16,
+    LinAlg
+};
+
+#ifdef NEURAL_ENABLE_LINALG
+RWByteAddressBuffer packedMatrices : register(u2);
+ByteAddressBuffer inferenceMatrices : register(t0);
+
+uint packHalfPair(float low, float high)
+{
+    return f32tof16(low) | (f32tof16(high) << 16);
+}
+
+[shader("compute")]
+[numthreads(NEURAL_HIDDEN_WIDTH, 1, 1)]
+void packLinAlgWeights(uint row : SV_GroupIndex)
+{
+    const float weight = asfloat(model.Load(4 * row));
+    const float bias = asfloat(model.Load(4 * (NEURAL_HIDDEN_WIDTH + row)));
+    uint inputPair = packHalfPair(weight, bias);
+    packedMatrices.Store4(NEURAL_INPUT_MATRIX_OFFSET + row * NEURAL_MATRIX_ROW_BYTES, uint4(inputPair, 0, 0, 0));
+
+    // The output layer has one live row. Pad the matrix to the same 8x8 shape.
+    uint4 outputRow = 0;
+    if (row == 0)
+    {
+        [ForceUnroll]
+        for (int pair = 0; pair < NEURAL_HIDDEN_WIDTH / 2; ++pair)
+        {
+            int offset = 4 * (2 * NEURAL_HIDDEN_WIDTH + 2 * pair);
+            float2 outputWeights = asfloat(model.Load2(offset));
+            outputRow[pair] = packHalfPair(outputWeights.x, outputWeights.y);
+        }
+    }
+    packedMatrices.Store4(NEURAL_OUTPUT_MATRIX_OFFSET + row * NEURAL_MATRIX_ROW_BYTES, outputRow);
+}
+
+float evaluateLinAlg(float input)
+{
+    CoopVec<half, NEURAL_HIDDEN_WIDTH> features = CoopVec<half, NEURAL_HIDDEN_WIDTH>(half(0));
+    features[0] = half(input);
+    features[1] = half(1);
+    var hidden = coopVecMatMul<half, NEURAL_HIDDEN_WIDTH, NEURAL_HIDDEN_WIDTH>(
+        features, CoopVecComponentType::Float16, inferenceMatrices, NEURAL_INPUT_MATRIX_OFFSET,
+        CoopVecComponentType::Float16, CoopVecMatrixLayout::RowMajor, false, NEURAL_MATRIX_ROW_BYTES);
+    [ForceUnroll]
+    for (int neuron = 0; neuron < NEURAL_HIDDEN_WIDTH; ++neuron)
+        hidden[neuron] = max(hidden[neuron], half(0.05) * hidden[neuron]);
+    let output = coopVecMatMul<half, NEURAL_HIDDEN_WIDTH, NEURAL_HIDDEN_WIDTH>(
+        hidden, CoopVecComponentType::Float16, inferenceMatrices, NEURAL_OUTPUT_MATRIX_OFFSET,
+        CoopVecComponentType::Float16, CoopVecMatrixLayout::RowMajor, false, NEURAL_MATRIX_ROW_BYTES);
+    float bias = asfloat(model.Load(4 * 3 * NEURAL_HIDDEN_WIDTH));
+    return float(output[0]) + bias;
+}
+#endif
+
+float3 shade<let inference : Inference>(float3 normal, float3 light, bool useNetwork, MlpParameters weights)
 {
     float3 view = float3(0, 0, 1);
     float3 halfway = normalize(light + view);
@@ -180,7 +239,12 @@ float3 shade<let mixedPrecision : bool>(float3 normal, float3 light, bool useNet
         if (ratio <= 12.0)
         {
             float prediction;
-            if (mixedPrecision)
+#ifdef NEURAL_ENABLE_LINALG
+            if (inference == Inference::LinAlg)
+                prediction = saturate(evaluateLinAlg(ratio / 12.0));
+            else
+#endif
+            if (inference == Inference::Float16)
                 prediction = saturate(evaluateHalf(weights, ratio / 12.0));
             else
                 prediction = saturate(evaluate(weights, ratio / 12.0));
@@ -206,7 +270,7 @@ float3 displayColor(float3 linear)
     return pow(saturate(linear / (1.0 + linear)), 1.0 / 2.2);
 }
 
-void writePreview<let mixedPrecision : bool>(uint2 pixel)
+void writePreview<let inference : Inference>(uint2 pixel)
 {
     if (pixel.x >= settings.width || pixel.y >= settings.height)
         return;
@@ -230,12 +294,12 @@ void writePreview<let mixedPrecision : bool>(uint2 pixel)
                                     cos(settings.yaw) * cos(settings.pitch) + 0.25));
     bool ready = model.Load(4 * NEURAL_STEP_INDEX) > 0 && model.Load(4 * NEURAL_INVALID_INDEX) == 0;
     MlpParameters weights = {};
-    if (ready && (neural || settings.display == 3))
+    if (inference != Inference::LinAlg && ready && (neural || settings.display == 3))
         weights = readParameters();
-    float3 color = shade<mixedPrecision>(normal, light, neural && ready, weights);
+    float3 color = shade<inference>(normal, light, neural && ready, weights);
     if (settings.display == 3 && ready)
     {
-        float3 prediction = shade<mixedPrecision>(normal, light, true, weights);
+        float3 prediction = shade<inference>(normal, light, true, weights);
         float3 difference = abs(displayColor(color) - displayColor(prediction));
         float error = saturate(max(difference.r, max(difference.g, difference.b)) * 20.0);
         preview[pixel] = float4(error, error * error * 0.65, 0.05, 1);
@@ -248,12 +312,21 @@ void writePreview<let mixedPrecision : bool>(uint2 pixel)
 [numthreads(8, 8, 1)]
 void renderPreview(uint2 pixel : SV_DispatchThreadID)
 {
-    writePreview<false>(pixel);
+    writePreview<Inference::Float32>(pixel);
 }
 
 [shader("compute")]
 [numthreads(8, 8, 1)]
 void renderPreviewHalf(uint2 pixel : SV_DispatchThreadID)
 {
-    writePreview<true>(pixel);
+    writePreview<Inference::Float16>(pixel);
 }
+
+#ifdef NEURAL_ENABLE_LINALG
+[shader("compute")]
+[numthreads(8, 8, 1)]
+void renderPreviewLinAlg(uint2 pixel : SV_DispatchThreadID)
+{
+    writePreview<Inference::LinAlg>(pixel);
+}
+#endif
