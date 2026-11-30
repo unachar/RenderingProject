@@ -222,6 +222,20 @@ namespace
         {
             constants.AssetTextures.w |= (program + 1u) << 16u;
         }
+        if (const auto* runtime = MaterialManager::FindRuntime(material.RuntimeHandle))
+        {
+            const auto& editing = runtime->Editing;
+            const bool animatedGraph = material.GraphProgramID >= 0 && runtime->GraphUsesTime;
+            const bool displacementScrolls = editing.DisplacementScroll[0] != 0.0f ||
+                                             editing.DisplacementScroll[1] != 0.0f;
+            const bool animatedDisplacement = runtime->DisplacementTextureDescriptor >= 0 &&
+                editing.DisplacementScale != 0.0f && (runtime->LiveDisplacement || displacementScrolls);
+            if (animatedGraph || runtime->LiveBakedSurface || animatedDisplacement)
+            {
+                // bit 26: 時間で変化するマテリアル（MaterialSurface.hlsli）。
+                constants.AssetTextures.w |= 1u << 26u;
+            }
+        }
         constants.LiveToonTextures = {LiveToonTextures::ResolveHeapOffset(material.LiveToonDefPath),
                                       LiveToonTextures::ResolveHeapOffset(material.LiveToonFacePath),
                                       LiveToonTextures::ResolveHeapOffset(material.LiveToonTextureRampPath),

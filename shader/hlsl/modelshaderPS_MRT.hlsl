@@ -79,6 +79,7 @@ GBufferDepthOutput main(in PSInput3D In, bool frontFace : SV_IsFrontFace)
     GBufferDepthOutput output;
     output.EmissionAO = assetEmissionAO;
     output.Color = baseColor;
+    output.Color.a = EncodeGBufferBaseColorAlpha(assetMaterial, baseColor.a);
     output.Normal = MakeGBufferNormal(normal);
     // DeferredPS / GeometryPS と同じく、POM で潜った距離を法線の alpha に入れる（影の受け位置を元のメッシュへ戻す）。
     output.Normal.a = -AssetParallaxRayDistance(pom);

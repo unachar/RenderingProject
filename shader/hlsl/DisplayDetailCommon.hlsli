@@ -1,5 +1,6 @@
 #ifndef DISPLAY_DETAIL_COMMON_HLSLI
 #define DISPLAY_DETAIL_COMMON_HLSLI
+#include "TemporalMaterialState.hlsli"
 // 表示解像度のマテリアル再評価（GPUDrivenDisplayDetailCS / GPUDrivenDisplayDetailMask）の共通部分。
 // 定数は common.hlsl の SHADER_DISPLAY_MATERIAL_DETAIL（DisplayDetailParams / DisplayDetailIndices）。
 

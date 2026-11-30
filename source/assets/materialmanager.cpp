@@ -857,7 +857,11 @@ void MaterialManager::SetGraphProgram(AssetHandle handle, const MaterialGraph* g
     TextureManager::UpdateDataTexture(runtime.GraphProgramSrv, 0, std::move(uploadTexels));
     runtime.GraphProgramHash = effectiveHash;
     runtime.GraphHeader = program.Texels[0];
-    runtime.GraphUsesTime = program.UsesTime;
+    if (runtime.GraphUsesTime != program.UsesTime)
+    {
+        runtime.GraphUsesTime = program.UsesTime;
+        ++runtime.Revision; // GPU のマテリアル定数へ時間変化フラグを反映する。
+    }
     runtime.GraphActive = true;
 }
 

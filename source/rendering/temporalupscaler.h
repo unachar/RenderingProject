@@ -251,7 +251,8 @@ class TemporalUpscaler final
     }
 
     static bool Execute(ID3D12GraphicsCommandList* list, UINT slot, ID3D12Resource* color, ID3D12Resource* depth,
-                        ID3D12Resource* velocity, ID3D12Resource* reveal, ID3D12Resource* output, double exposure,
+                        ID3D12Resource* velocity, ID3D12Resource* reveal, ID3D12Resource* baseColor,
+                        ID3D12Resource* output, double exposure,
                         D3D12_RESOURCE_STATES outputState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)
     {
         if (!list || !color || !depth || !velocity || !output)
@@ -293,6 +294,7 @@ class TemporalUpscaler final
         srv(1, depth, DXGI_FORMAT_R32_FLOAT);
         srv(2, velocity, velocity->GetDesc().Format);
         srv(5, reveal, reveal ? reveal->GetDesc().Format : DXGI_FORMAT_R16_FLOAT);
+        srv(7, baseColor, RendererState::GetGBufferFormat(GBufferType::BASE_COLOR));
         const auto uav = [&](UINT i, ID3D12Resource* resource, DXGI_FORMAT format) {
             D3D12_UNORDERED_ACCESS_VIEW_DESC d{};
             d.Format = format;
@@ -349,6 +351,7 @@ class TemporalUpscaler final
                                 s_DetailStability ? 1.f : 0.f};
         constants.Reconstruction.x = s_PlanarDepth ? 1.f : 0.f;
         constants.Reconstruction.y = s_ThinGeometry ? 1.f : 0.f;
+        constants.Reconstruction.z = baseColor ? 1.f : 0.f;
         const auto& previousView = GraphicsDevice::GetPreviousViewMatrix();
         const XMMATRIX previousProjection = XMLoadFloat4x4(&GraphicsDevice::GetPreviousProjectionMatrix());
         const XMMATRIX projectionColumns = XMMatrixTranspose(projection);
@@ -381,7 +384,7 @@ class TemporalUpscaler final
         constexpr auto read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
         constexpr auto pixelRead = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
         constexpr auto writeUav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-        D3D12_RESOURCE_BARRIER barriers[8];
+        D3D12_RESOURCE_BARRIER barriers[9];
         UINT barrierCount = 0;
         auto transition = [&](ID3D12Resource* resource, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after) {
             barriers[barrierCount++] = CD3DX12_RESOURCE_BARRIER::Transition(resource, before, after);
@@ -393,6 +396,10 @@ class TemporalUpscaler final
         if (reveal)
         {
             transition(reveal, pixelRead, read);
+        }
+        if (baseColor)
+        {
+            transition(baseColor, pixelRead, read);
         }
         transition(s_Color[write].Get(), read, writeUav);
         transition(s_Depth[write].Get(), read, writeUav);
@@ -421,7 +428,7 @@ class TemporalUpscaler final
     }
 
   private:
-    static constexpr UINT kSrvCount = 7;
+    static constexpr UINT kSrvCount = 8;
     static constexpr UINT kUavCount = 5; // u4 は補助 MLP のデータ取得用。通常は null UAV。
 
     // u4 に取得バッファ、取得しないときは null UAV を置く。

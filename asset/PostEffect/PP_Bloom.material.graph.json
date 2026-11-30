@@ -1,101 +1,112 @@
 {
-  "links": [
+  "editor" : "{\"nodes\":{\"node:1\":{\"location\":{\"x\":0,\"y\":0}},\"node:10\":{\"location\":{\"x\":-455,\"y\":383}},\"node:12\":{\"location\":{\"x\":-311,\"y\":543}},\"node:14\":{\"location\":{\"x\":-295,\"y\":719}},\"node:16\":{\"location\":{\"x\":100,\"y\":300}},\"node:26\":{\"location\":{\"x\":400,\"y\":500}},\"node:28\":{\"location\":{\"x\":650,\"y\":300}},\"node:34\":{\"location\":{\"x\":900,\"y\":0}},\"node:4\":{\"location\":{\"x\":300,\"y\":0}},\"node:40\":{\"location\":{\"x\":1200,\"y\":0}},\"node:8\":{\"location\":{\"x\":-300,\"y\":250}}},\"selection\":[\"link:22\"],\"view\":{\"scroll\":{\"x\":70,\"y\":-86},\"visible_rect\":{\"max\":{\"x\":1890,\"y\":878},\"min\":{\"x\":140,\"y\":-172}},\"zoom\":0.5}}",
+  "links" : 
+  [
     {
-      "id": 7,
-      "source": 3,
-      "target": 5
+      "id" : 7,
+      "source" : 3,
+      "target" : 5
     },
     {
-      "id": 22,
-      "source": 9,
-      "target": 17
+      "id" : 22,
+      "source" : 9,
+      "target" : 17
     },
     {
-      "id": 23,
-      "source": 11,
-      "target": 18
+      "id" : 23,
+      "source" : 11,
+      "target" : 18
     },
     {
-      "id": 24,
-      "source": 13,
-      "target": 19
+      "id" : 24,
+      "source" : 13,
+      "target" : 19
     },
     {
-      "id": 25,
-      "source": 15,
-      "target": 20
+      "id" : 25,
+      "source" : 15,
+      "target" : 20
     },
     {
-      "id": 32,
-      "source": 21,
-      "target": 29
+      "id" : 32,
+      "source" : 21,
+      "target" : 29
     },
     {
-      "id": 33,
-      "source": 27,
-      "target": 30
+      "id" : 33,
+      "source" : 27,
+      "target" : 30
     },
     {
-      "id": 38,
-      "source": 6,
-      "target": 35
+      "id" : 38,
+      "source" : 6,
+      "target" : 35
     },
     {
-      "id": 39,
-      "source": 31,
-      "target": 36
+      "id" : 39,
+      "source" : 31,
+      "target" : 36
     },
     {
-      "id": 66,
-      "source": 37,
-      "target": 45
+      "id" : 65,
+      "source" : 37,
+      "target" : 45
     }
   ],
-  "nodeNames": 2,
-  "nodes": [
+  "nodeNames" : 2,
+  "nodes" : 
+  [
     {
-      "id": 1,
-      "inputs": [
+      "comment" : "PostProcessInput0\uff08\u8272\u53ce\u5dee\u8fbc\u307f\uff09",
+      "id" : 1,
+      "inputs" : 
+      [
         2
       ],
-      "kind": "Scene Texture",
-      "name": "Scene Texture",
-      "output": 3,
-      "position": [
+      "kind" : "Scene Texture",
+      "name" : "Scene Texture",
+      "output" : 3,
+      "position" : 
+      [
         0.0,
         0.0
       ],
-      "size": [
+      "size" : 
+      [
         400.0,
         250.0
       ],
-      "texture": "guid:0000000000000000",
-      "value": [
+      "texture" : "guid:0000000000000000",
+      "value" : 
+      [
         0.0,
         0.0,
         0.0,
         0.0
-      ],
-      "comment": "PostProcessInput0（色収差込み）"
+      ]
     },
     {
-      "id": 4,
-      "inputs": [
+      "id" : 4,
+      "inputs" : 
+      [
         5
       ],
-      "kind": "Component Mask",
-      "name": "Component Mask",
-      "output": 6,
-      "position": [
+      "kind" : "Component Mask",
+      "name" : "Component Mask",
+      "output" : 6,
+      "position" : 
+      [
         300.0,
         0.0
       ],
-      "size": [
+      "size" : 
+      [
         400.0,
         250.0
       ],
-      "texture": "guid:0000000000000000",
-      "value": [
+      "texture" : "guid:0000000000000000",
+      "value" : 
+      [
         1.0,
         1.0,
         1.0,
@@ -103,21 +114,24 @@
       ]
     },
     {
-      "id": 8,
-      "inputs": [],
-      "kind": "Screen Position",
-      "name": "Screen Position",
-      "output": 9,
-      "position": [
+      "id" : 8,
+      "inputs" : [],
+      "kind" : "Screen Position",
+      "name" : "Screen Position",
+      "output" : 9,
+      "position" : 
+      [
         -300.0,
         250.0
       ],
-      "size": [
+      "size" : 
+      [
         400.0,
         250.0
       ],
-      "texture": "guid:0000000000000000",
-      "value": [
+      "texture" : "guid:0000000000000000",
+      "value" : 
+      [
         0.0,
         0.0,
         0.0,
@@ -125,21 +139,24 @@
       ]
     },
     {
-      "id": 10,
-      "inputs": [],
-      "kind": "Scalar Parameter",
-      "name": "BloomThreshold",
-      "output": 11,
-      "position": [
-        -300.0,
-        350.0
+      "id" : 10,
+      "inputs" : [],
+      "kind" : "Scalar Parameter",
+      "name" : "BloomThreshold",
+      "output" : 11,
+      "position" : 
+      [
+        -455.0,
+        383.0
       ],
-      "size": [
+      "size" : 
+      [
         400.0,
         250.0
       ],
-      "texture": "guid:0000000000000000",
-      "value": [
+      "texture" : "guid:0000000000000000",
+      "value" : 
+      [
         2.0,
         0.0,
         0.0,
@@ -147,21 +164,24 @@
       ]
     },
     {
-      "id": 12,
-      "inputs": [],
-      "kind": "Scalar Parameter",
-      "name": "BloomSoftKnee",
-      "output": 13,
-      "position": [
-        -300.0,
-        450.0
+      "id" : 12,
+      "inputs" : [],
+      "kind" : "Scalar Parameter",
+      "name" : "BloomSoftKnee",
+      "output" : 13,
+      "position" : 
+      [
+        -311.0,
+        543.0
       ],
-      "size": [
+      "size" : 
+      [
         400.0,
         250.0
       ],
-      "texture": "guid:0000000000000000",
-      "value": [
+      "texture" : "guid:0000000000000000",
+      "value" : 
+      [
         0.5,
         0.0,
         0.0,
@@ -169,21 +189,24 @@
       ]
     },
     {
-      "id": 14,
-      "inputs": [],
-      "kind": "Scalar Parameter",
-      "name": "BloomRadius",
-      "output": 15,
-      "position": [
-        -300.0,
-        550.0
+      "id" : 14,
+      "inputs" : [],
+      "kind" : "Scalar Parameter",
+      "name" : "BloomRadius",
+      "output" : 15,
+      "position" : 
+      [
+        -295.0,
+        719.0
       ],
-      "size": [
+      "size" : 
+      [
         400.0,
         250.0
       ],
-      "texture": "guid:0000000000000000",
-      "value": [
+      "texture" : "guid:0000000000000000",
+      "value" : 
+      [
         1.0,
         0.0,
         0.0,
@@ -191,60 +214,69 @@
       ]
     },
     {
-      "id": 16,
-      "inputs": [
+      "comment" : "Scalar Parameter \u306e\u5024\u306f\u30ab\u30e1\u30e9\u306e Bloom \u8a2d\u5b9a\u3067\u4e0a\u66f8\u304d\u3055\u308c\u308b",
+      "customHlsl" : 
+      {
+        "code" : "// \u8f1d\u5ea6\u306e\u3057\u304d\u3044\u5024\uff08\u30bd\u30d5\u30c8\u30cb\u30fc\uff09\u3067\u660e\u308b\u3044\u90e8\u5206\u3092\u629c\u304d\u51fa\u3057\u30013x3 \u306e\u30c6\u30f3\u30c8\u3067\u307c\u304b\u3059\uff08\u65e7 postProcessBloomPS \u3068\u540c\u3058\uff09\nconst float2 offsets[9] = {float2(0, 0), float2(1, 0), float2(-1, 0), float2(0, 1), float2(0, -1),\n                           float2(1, 1), float2(1, -1), float2(-1, 1), float2(-1, -1)};\nconst float weights[9] = {0.20, 0.12, 0.12, 0.12, 0.12, 0.08, 0.08, 0.08, 0.08};\nconst float2 texel = max(Radius, 0.01) * MG_PPTexelSize();\nconst float knee = Threshold * saturate(SoftKnee);\nfloat3 bloom = 0;\n[unroll] for (int i = 0; i < 9; ++i)\n{\n    const float3 color = MG_PPSceneTexture(1u, UV + offsets[i] * texel).rgb;\n    const float brightness = dot(color, float3(0.2126, 0.7152, 0.0722));\n    const float soft = clamp(brightness - Threshold + knee, 0, 2 * knee);\n    const float softPart = soft * soft / max(4 * knee, 1e-5);\n    const float hardPart = max(brightness - Threshold, 0);\n    bloom += color * (max(softPart, hardPart) / max(brightness, 1e-5)) * weights[i];\n}\nreturn bloom;",
+        "inputs" : 
+        [
+          "UV",
+          "Threshold",
+          "SoftKnee",
+          "Radius"
+        ],
+        "pixelDiscard" : false,
+        "type" : 3
+      },
+      "id" : 16,
+      "inputs" : 
+      [
         17,
         18,
         19,
         20
       ],
-      "kind": "CustomHLSL",
-      "name": "Bloom Extract + Blur",
-      "output": 21,
-      "position": [
+      "kind" : "CustomHLSL",
+      "name" : "Bloom Extract + Blur",
+      "output" : 21,
+      "position" : 
+      [
         100.0,
         300.0
       ],
-      "size": [
+      "size" : 
+      [
         400.0,
         250.0
       ],
-      "texture": "guid:0000000000000000",
-      "value": [
+      "texture" : "guid:0000000000000000",
+      "value" : 
+      [
         0.0,
         0.0,
         0.0,
         0.0
-      ],
-      "customHlsl": {
-        "code": "// 輝度のしきい値（ソフトニー）で明るい部分を抜き出し、3x3 のテントでぼかす（旧 postProcessBloomPS と同じ）\nconst float2 offsets[9] = {float2(0, 0), float2(1, 0), float2(-1, 0), float2(0, 1), float2(0, -1),\n                           float2(1, 1), float2(1, -1), float2(-1, 1), float2(-1, -1)};\nconst float weights[9] = {0.20, 0.12, 0.12, 0.12, 0.12, 0.08, 0.08, 0.08, 0.08};\nconst float2 texel = max(Radius, 0.01) * MG_PPTexelSize();\nconst float knee = Threshold * saturate(SoftKnee);\nfloat3 bloom = 0;\n[unroll] for (int i = 0; i < 9; ++i)\n{\n    const float3 color = MG_PPSceneTexture(1u, UV + offsets[i] * texel).rgb;\n    const float brightness = dot(color, float3(0.2126, 0.7152, 0.0722));\n    const float soft = clamp(brightness - Threshold + knee, 0, 2 * knee);\n    const float softPart = soft * soft / max(4 * knee, 1e-5);\n    const float hardPart = max(brightness - Threshold, 0);\n    bloom += color * (max(softPart, hardPart) / max(brightness, 1e-5)) * weights[i];\n}\nreturn bloom;",
-        "type": 3,
-        "pixelDiscard": false,
-        "inputs": [
-          "UV",
-          "Threshold",
-          "SoftKnee",
-          "Radius"
-        ]
-      },
-      "comment": "Scalar Parameter の値はカメラの Bloom 設定で上書きされる"
+      ]
     },
     {
-      "id": 26,
-      "inputs": [],
-      "kind": "Scalar Parameter",
-      "name": "Intensity",
-      "output": 27,
-      "position": [
+      "id" : 26,
+      "inputs" : [],
+      "kind" : "Scalar Parameter",
+      "name" : "Intensity",
+      "output" : 27,
+      "position" : 
+      [
         400.0,
         500.0
       ],
-      "size": [
+      "size" : 
+      [
         400.0,
         250.0
       ],
-      "texture": "guid:0000000000000000",
-      "value": [
+      "texture" : "guid:0000000000000000",
+      "value" : 
+      [
         1.0,
         0.0,
         0.0,
@@ -252,24 +284,28 @@
       ]
     },
     {
-      "id": 28,
-      "inputs": [
+      "id" : 28,
+      "inputs" : 
+      [
         29,
         30
       ],
-      "kind": "Multiply",
-      "name": "Multiply",
-      "output": 31,
-      "position": [
+      "kind" : "Multiply",
+      "name" : "Multiply",
+      "output" : 31,
+      "position" : 
+      [
         650.0,
         300.0
       ],
-      "size": [
+      "size" : 
+      [
         400.0,
         250.0
       ],
-      "texture": "guid:0000000000000000",
-      "value": [
+      "texture" : "guid:0000000000000000",
+      "value" : 
+      [
         0.0,
         0.0,
         0.0,
@@ -277,24 +313,28 @@
       ]
     },
     {
-      "id": 34,
-      "inputs": [
+      "id" : 34,
+      "inputs" : 
+      [
         35,
         36
       ],
-      "kind": "Add",
-      "name": "Add",
-      "output": 37,
-      "position": [
+      "kind" : "Add",
+      "name" : "Add",
+      "output" : 37,
+      "position" : 
+      [
         900.0,
         0.0
       ],
-      "size": [
+      "size" : 
+      [
         400.0,
         250.0
       ],
-      "texture": "guid:0000000000000000",
-      "value": [
+      "texture" : "guid:0000000000000000",
+      "value" : 
+      [
         0.0,
         0.0,
         0.0,
@@ -302,8 +342,9 @@
       ]
     },
     {
-      "id": 40,
-      "inputs": [
+      "id" : 40,
+      "inputs" : 
+      [
         41,
         42,
         43,
@@ -329,19 +370,22 @@
         63,
         64
       ],
-      "kind": "Material Output",
-      "name": "Material Output",
-      "output": 65,
-      "position": [
+      "kind" : "Material Output",
+      "name" : "Material Output",
+      "output" : 0,
+      "position" : 
+      [
         1200.0,
         0.0
       ],
-      "size": [
+      "size" : 
+      [
         400.0,
         250.0
       ],
-      "texture": "guid:0000000000000000",
-      "value": [
+      "texture" : "guid:0000000000000000",
+      "value" : 
+      [
         0.0,
         0.0,
         0.0,
@@ -349,25 +393,26 @@
       ]
     }
   ],
-  "settings": {
-    "materialMode": 0,
-    "surface": -1,
-    "cull": -1,
-    "shadingModel": -1,
-    "shadowMode": -1,
-    "alphaCutoff": -1.0,
-    "bakeResolution": 512,
-    "bakeTime": 0.0,
-    "autoBake": false,
-    "liveUpdate": false,
-    "runtimeEvaluation": false,
-    "realtimeDetail": false,
-    "solidSpace": 0,
-    "liveResolution": 256,
-    "liveRate": 30.0,
-    "materialDomain": 1,
-    "blendableLocation": 0,
-    "postLensEffects": true
+  "settings" : 
+  {
+    "alphaCutoff" : -1.0,
+    "autoBake" : false,
+    "bakeResolution" : 512,
+    "bakeTime" : 0.0,
+    "blendableLocation" : 0,
+    "cull" : -1,
+    "liveRate" : 30.0,
+    "liveResolution" : 256,
+    "liveUpdate" : false,
+    "materialDomain" : 1,
+    "materialMode" : 0,
+    "postLensEffects" : true,
+    "realtimeDetail" : false,
+    "runtimeEvaluation" : false,
+    "shadingModel" : -1,
+    "shadowMode" : -1,
+    "solidSpace" : 0,
+    "surface" : -1
   },
-  "version": 1
+  "version" : 1
 }

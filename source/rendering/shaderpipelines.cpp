@@ -479,19 +479,21 @@ bool ShaderPipelines::CreatePostProcessPipeline()
 
     ShaderLogToFile("PP: create AA root sig\n");
     {
-        CD3DX12_DESCRIPTOR_RANGE aaRange[4];
+        CD3DX12_DESCRIPTOR_RANGE aaRange[5];
         aaRange[0].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0);
         aaRange[1].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 1);
         aaRange[2].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 2);
         aaRange[3].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 3);
+        aaRange[4].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 4);
 
-        CD3DX12_ROOT_PARAMETER aaParams[6];
+        CD3DX12_ROOT_PARAMETER aaParams[7];
         aaParams[0].InitAsConstantBufferView(0, 0, D3D12_SHADER_VISIBILITY_PIXEL);
         aaParams[1].InitAsDescriptorTable(1, &aaRange[0], D3D12_SHADER_VISIBILITY_PIXEL);
         aaParams[2].InitAsDescriptorTable(1, &aaRange[1], D3D12_SHADER_VISIBILITY_PIXEL);
         aaParams[3].InitAsDescriptorTable(1, &aaRange[2], D3D12_SHADER_VISIBILITY_PIXEL);
-        aaParams[4].InitAsConstants(20, 4, 0, D3D12_SHADER_VISIBILITY_PIXEL);
+        aaParams[4].InitAsConstants(21, 4, 0, D3D12_SHADER_VISIBILITY_PIXEL);
         aaParams[5].InitAsDescriptorTable(1, &aaRange[3], D3D12_SHADER_VISIBILITY_PIXEL);
+        aaParams[6].InitAsDescriptorTable(1, &aaRange[4], D3D12_SHADER_VISIBILITY_PIXEL);
 
         CD3DX12_STATIC_SAMPLER_DESC aaSampler(0, D3D12_FILTER_MIN_MAG_MIP_LINEAR, D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
                                               D3D12_TEXTURE_ADDRESS_MODE_CLAMP, D3D12_TEXTURE_ADDRESS_MODE_CLAMP);

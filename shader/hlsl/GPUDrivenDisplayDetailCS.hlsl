@@ -24,6 +24,7 @@
 //        細部 = 表示変換(Scene補間 + L ×（表示の基本色 - 補間の基本色）+（表示の発光 - 補間の発光）)
 //             - 表示変換(Scene補間)        （表示変換の局所的な傾きは Reinhard で近似）
 //      TSR の出力を、アニメーションの記憶に応じた重みで置き換え先へ寄せる。
+//      履歴を使わない面は、現在フレームの鏡面反射の差分を表示色へ足す。
 //
 //   マテリアルグラフの一部の演算（fwidth など）はハードウェアの微分を使うため、評価は 2x2 の quad 単位で揃える。
 // =====================================================================================================
@@ -197,6 +198,29 @@ bool IsSameSurface(int2 internalPixel, uint4 surfaceId, float surfaceDepth)
 #endif
 }
 
+// Primary directional-light GGX lobe. The low-resolution scene still supplies
+// shadows, indirect lighting and every other light.
+float3 DirectionalSpecular(float3 normal, float3 viewDir, float3 albedo, float3 material)
+{
+    const float3 lightDir = SafeNormalizeCommon(LightDirection.xyz, float3(0, 1, 0));
+    const float3 halfDir = SafeNormalizeCommon(lightDir + viewDir, normal);
+    const float ndl = saturate(dot(normal, lightDir));
+    const float ndv = saturate(dot(normal, viewDir));
+    const float ndh = saturate(dot(normal, halfDir));
+    const float vdh = saturate(dot(viewDir, halfDir));
+    const float roughness = clamp(material.g, 0.04f, 1.0f);
+    const float alpha = roughness * roughness;
+    const float denominator = ndh * ndh * (alpha * alpha - 1.0f) + 1.0f;
+    const float distribution = alpha * alpha / max(3.14159265f * denominator * denominator, 1.0e-5f);
+    const float k = (roughness + 1.0f) * (roughness + 1.0f) * 0.125f;
+    const float visibility = ndl * ndv /
+        max((ndl * (1.0f - k) + k) * (ndv * (1.0f - k) + k), 1.0e-5f);
+    const float3 f0 = lerp(saturate(material.b).xxx, albedo, saturate(material.r));
+    const float3 fresnel = f0 + (1.0f - f0) * pow(1.0f - vdh, 5.0f);
+    return distribution * visibility * fresnel * ndl / max(4.0f * ndl * ndv, 1.0e-5f) *
+           max(LightColor.rgb, 0.0f) * max(LightColor.a, 0.0f);
+}
+
 // 同じ面の内部解像度の値を、表示画素の位置へ双一次補間したもの
 struct InternalSurface
 {
@@ -221,7 +245,6 @@ bool InterpolateInternalSurface(float2 internalPosition, uint2 internalExtent, u
         const int2 samplePixel = clamp(internalBase + offset, 0, lastInternal);
         if (!IsSameSurface(samplePixel, surfaceId, surfaceDepth))
         {
-            // 輪郭では TSR が蓄積したサブピクセルの被覆を保つ。
             return false;
         }
         const float2 bilinear = lerp(1.0f - fraction, fraction, float2(offset));
@@ -236,6 +259,90 @@ bool InterpolateInternalSurface(float2 internalPosition, uint2 internalExtent, u
         surface.Lighting += max(scene - emission, 0.0f) / max(albedo, kMinimumAlbedo) * w;
     }
     return true;
+}
+
+void ResolveCurrentReflection(uint2 pixel, uint2 displayExtent, uint2 internalExtent, uint4 id, float2 shadePosition)
+{
+    const uint materialIndex = gSceneInstances[id.x].MaterialIndex;
+    const float4 displacement = LoadSceneDisplacement(gSceneMaterials, materialIndex);
+    if (displacement.x < 0.0f || displacement.x >= 512.0f || displacement.y == 0.0f ||
+        LightPositionType.w >= 0.5f || LightColor.a <= 0.0f)
+    {
+        return;
+    }
+    const AssetMaterialParameters asset = LoadAssetMaterial(materialIndex);
+    if (!MaterialHasTemporalAnimation(asset) || (asset.Textures.w & 3u) != 0u)
+    {
+        return;
+    }
+
+    PSInput3D input;
+    if (!Reconstruct(id, shadePosition, displayExtent, input))
+    {
+        return;
+    }
+    const Texture2D<float4> internalNormal = ResourceDescriptorHeap[DisplayDetailInputIndex() + 2u];
+    const Texture2D<float4> internalMaterial = ResourceDescriptorHeap[DisplayDetailInputIndex() + 3u];
+    const float2 uv = (float2(pixel) + 0.5f) / float2(displayExtent);
+    const float2 internalPosition = InternalPositionForDisplayUv(uv, internalExtent);
+    const int2 base = (int2)floor(internalPosition);
+    const float2 fraction = frac(internalPosition);
+    const int2 last = int2(internalExtent) - 1;
+    float coverage = 0.0f;
+    float3 lowNormal = 0.0f, material = 0.0f, albedo = 0.0f, scene = 0.0f;
+    [unroll] for (uint i = 0; i < 4u; ++i)
+    {
+        const int2 offset = int2(i & 1u, i >> 1u);
+        const int2 tap = clamp(base + offset, 0, last);
+        const float4 baseColor = InternalBaseColor[tap];
+        const float4 pbr = internalMaterial.Load(int3(tap, 0));
+        if (baseColor.a == 0.0f && abs(pbr.a - 11.0f) < 0.5f && IsSameSurface(tap, id, input.Position.z))
+        {
+            const float2 axis = lerp(1.0f - fraction, fraction, float2(offset));
+            const float weight = axis.x * axis.y;
+            coverage += weight;
+            lowNormal += (internalNormal.Load(int3(tap, 0)).xyz * 2.0f - 1.0f) * weight;
+            material += pbr.rgb * weight;
+            albedo += baseColor.rgb * weight;
+            scene += max(SceneLighting.Load(int3(tap, 0)).rgb - InternalEmission[tap].rgb, 0.0f) * weight;
+        }
+    }
+    if (coverage <= 1.0e-4f)
+    {
+        return;
+    }
+
+    const float3 luma = float3(.2126f, .7152f, .0722f);
+    const float3 viewDir = SurfaceViewDirectionCommon(input.WorldPos, CameraPos);
+    const float3 surfaceNormal = SafeNormalizeCommon(lowNormal, input.Normal.xyz);
+    material /= coverage;
+    albedo /= coverage;
+    scene /= coverage;
+    const float lowSpecular = dot(DirectionalSpecular(surfaceNormal, viewDir, albedo, material), luma);
+    // Only refine an existing highlight. The low-resolution lighting supplies
+    // its visibility, and bounds the correction in shadow and at the terminator.
+    const float sceneLuma = dot(scene, luma);
+    if (lowSpecular < max(0.002f, sceneLuma * 0.08f))
+    {
+        return;
+    }
+    PSInput3D x, y;
+    if (!Reconstruct(id, shadePosition + float2(1, 0), displayExtent, x) ||
+        !Reconstruct(id, shadePosition + float2(0, 1), displayExtent, y))
+    {
+        return;
+    }
+    // A two-pixel footprint suppresses unresolved height-map glints before evaluating GGX.
+    const float3 highNormal = ApplySceneDisplacementNormal(
+        materialIndex, id.x, input.Normal.xyz, 2.0f * (x.WorldPos - input.WorldPos), 2.0f * (y.WorldPos - input.WorldPos),
+        input.TexCoord, 2.0f * (x.TexCoord - input.TexCoord), 2.0f * (y.TexCoord - input.TexCoord),
+        input.WorldPos, CameraPos, false);
+    const float highSpecular = dot(DirectionalSpecular(highNormal, viewDir, albedo, material), luma);
+    const float visibility = saturate(sceneLuma / max(lowSpecular, 1.0e-4f));
+    const float delta = (highSpecular - lowSpecular) * visibility / max(sceneLuma, 0.04f);
+    const float strength = coverage * saturate(DisplayDetailParams.z);
+    const float4 current = Output[pixel];
+    Output[pixel] = float4(current.rgb * (1.0f + clamp(delta, -0.18f, 0.22f) * strength), current.a);
 }
 
 [numthreads(8, 8, 1)] void main(uint3 thread : SV_DispatchThreadID)
@@ -258,23 +365,37 @@ bool InterpolateInternalSurface(float2 internalPosition, uint2 internalExtent, u
     if (inside)
     {
         const float instability = DisplayDetailInstability(pixel) * DisplayDetailParams.z;
-        const float4 current = (instability > 0.0f || DisplayDetailHasAnimatedGraph()) ? TsrHistory[pixel] : 0.0f;
-        const float animation = DisplayDetailHasAnimatedGraph() ? DisplayDetailWeight(current.a) : 0.0f;
-        if (max(instability, animation) > 0.0f)
+        const float4 current = TsrHistory[pixel];
+        if (IsCurrentFrameMaterial(current.a))
         {
-            currentColor = current.rgb;
-            previousOffset = PreviousTsrHistory[pixel].rgb - currentColor;
-            // 入力が明滅しても、TSR の出力が安定しているなら再評価は不要。
-            if (dot(previousOffset, previousOffset) >= kMinimumOutputChange * kMinimumOutputChange)
+            // The generic dispatch owns the lightweight displacement reflection,
+            // including materials with a separate specialized graph dispatch.
+            uint4 reflectionId;
+            float2 reflectionPosition;
+            if (DisplayDetailIndices.w == 0u && DisplayDetailParams.z > 0.0f &&
+                FindDisplayTriangle(pixel, displayExtent, internalExtent, reflectionId, reflectionPosition))
             {
-                const uint4 candidate = CandidateTriangle(pixel, displayExtent, internalExtent);
-                if (IsTriangleId(candidate))
+                ResolveCurrentReflection(pixel, displayExtent, internalExtent, reflectionId, reflectionPosition);
+            }
+        }
+        else
+        {
+            const float animation = DisplayDetailHasAnimatedGraph() ? DisplayDetailWeight(current.a) : 0.0f;
+            if (max(instability, animation) > 0.0f)
+            {
+                currentColor = current.rgb;
+                previousOffset = PreviousTsrHistory[pixel].rgb - currentColor;
+                if (dot(previousOffset, previousOffset) >= kMinimumOutputChange * kMinimumOutputChange)
                 {
-                    const uint material = gSceneInstances[candidate.x].MaterialIndex;
-                    if (IsHandledByThisDispatch(material))
+                    const uint4 candidate = CandidateTriangle(pixel, displayExtent, internalExtent);
+                    if (IsTriangleId(candidate))
                     {
-                        flickerWeight = instability;
-                        animationWeight = animation > 0.0f && MaterialAnimatesWithTime(material) ? animation : 0.0f;
+                        const uint material = gSceneInstances[candidate.x].MaterialIndex;
+                        if (IsHandledByThisDispatch(material))
+                        {
+                            flickerWeight = instability;
+                            animationWeight = animation > 0.0f && MaterialAnimatesWithTime(material) ? animation : 0.0f;
+                        }
                     }
                 }
             }

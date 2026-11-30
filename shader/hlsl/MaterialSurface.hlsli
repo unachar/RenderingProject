@@ -692,6 +692,17 @@ float EncodeShadingModel(AssetMaterialParameters material, float fallback)
     return packed / 255.0f;
 }
 
+bool MaterialHasTemporalAnimation(AssetMaterialParameters material)
+{
+    return (material.Textures.w & (1u << 26u)) != 0u;
+}
+
+float EncodeGBufferBaseColorAlpha(AssetMaterialParameters material, float alpha)
+{
+    // alpha 0 はカットアウト判定後に書く、時間変化するマテリアルの印。
+    return MaterialHasTemporalAnimation(material) ? 0.0f : alpha;
+}
+
 float3 ScaleAssetNormal(float3 tangentNormal, AssetMaterialParameters material)
 {
     if (material.Surface.z > 0.5f)

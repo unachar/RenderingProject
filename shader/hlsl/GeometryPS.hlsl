@@ -114,6 +114,7 @@ PS_OUTPUT_GEOMETRY_DEPTH main(PSInput3D input, bool frontFace : SV_IsFrontFace)
     normal = ApplyMaterialGraphNormal(materialGraph, assetMaterial, normal, input.Normal, input.WorldPos, input.TexCoord);
 
     output.Color = baseColor;
+    output.Color.a = EncodeGBufferBaseColorAlpha(assetMaterial, baseColor.a);
     output.Normal = MakeGBufferNormal(normal);
     output.Normal.a = -AssetParallaxRayDistance(pom);
 

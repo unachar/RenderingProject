@@ -1122,12 +1122,20 @@ namespace
                                           ImGuiSliderFlags_AlwaysClamp);
             TrackSettingsEdit(document, before, changed);
         }
-        if (const uint32_t live = MaterialGraphLive::ActiveSlots(material))
+        const uint32_t liveSlots = MaterialGraphLive::ActiveSlots(material);
+        const bool liveDisplacement = MaterialGraphLive::DisplacementActive(material);
+        if (liveSlots != 0 || liveDisplacement)
         {
-            ImGui::TextColored(ImVec4(0.45f, 0.82f, 0.50f, 1.0f), "● 更新中: %s（%.1f ms / 回）", SlotList(live).c_str(),
+            std::string targets = SlotList(liveSlots);
+            if (liveDisplacement)
+            {
+                targets += targets.empty() ? "Displacement" : ", Displacement";
+            }
+            ImGui::TextColored(ImVec4(0.45f, 0.82f, 0.50f, 1.0f), "● 更新中: %s（%.1f ms / 回）", targets.c_str(),
                                MaterialGraphLive::LastSeconds(material) * 1000.0);
         }
-        else if (MaterialGraphBake::TimeDependentSlots(document.Graph, document.PendingAlpha) != 0)
+        else if (MaterialGraphBake::TimeDependentSlots(document.Graph, document.PendingAlpha) != 0 ||
+                 MaterialGraphBake::DisplacementTimeDependent(document.Graph))
         {
             ImGui::TextDisabled(settings.LiveUpdate ? "ベイクが終わると動き始めます" : "ライブ更新はオフです");
         }
@@ -6177,8 +6185,9 @@ namespace
         PollNodeJob(document);
         // ライブ更新：Time を使う式を、ベイク済みテクスチャへ書き込み続ける（内容かベイクが変わったときだけ登録し直す）
         // 登録はグラフ全体のシリアライズを伴うので、操作中は行わず、反映が追いついてから 1 回だけ行う
-        const uint64_t liveSignature = MixHash(MixHash(signature, document.Baked.Signature),
-                                               static_cast<uint64_t>(document.PendingAlpha) + 1);
+        const uint64_t liveSignature =
+            MixHash(MixHash(MixHash(signature, document.Baked.Signature), document.Baked.DisplacementSignature),
+                    static_cast<uint64_t>(document.PendingAlpha) + 1);
         if (liveSignature != document.LiveSignature && !document.BakeJob.valid() && !editing &&
             document.AppliedSignature == signature)
         {
@@ -6191,8 +6200,11 @@ namespace
                     files[slot] = MaterialManager::Registry().Resolve(document.Baked.Textures[slot]);
                 }
             }
+            const std::filesystem::path displacementFile =
+                document.Baked.Displacement != 0 ? MaterialManager::Registry().Resolve(document.Baked.Displacement)
+                                                 : std::filesystem::path{};
             MaterialGraphLive::Register(material, document.Graph, files, document.Baked.EmissivePeak,
-                                        document.PendingAlpha);
+                                        document.PendingAlpha, displacementFile);
         }
     }
 
@@ -7102,7 +7114,7 @@ void MaterialGraphEditor::Draw(AssetHandle material)
     if (ImGui::Button("Generate HLSL"))
     {
         FlushFunctionEdits(document);
-        document.Program = MaterialGraphCompiler::Generate(document.Graph);
+        document.Program = MaterialGraphCompiler::Generate(document.Graph, 0, true);
         document.Error = document.Program.Error;
         if (document.Program.Success)
         {

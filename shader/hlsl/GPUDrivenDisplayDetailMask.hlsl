@@ -34,7 +34,9 @@ float MaskPS(float4 position : SV_Position) : SV_Depth
     TsrHistory.GetDimensions(displayExtent.x, displayExtent.y);
     InternalDepth.GetDimensions(internalExtent.x, internalExtent.y);
     const uint2 pixel = uint2(position.xy);
-    const bool animated = DisplayDetailHasAnimatedGraph() && DisplayDetailWeight(TsrHistory[pixel].a) > 0.0f;
+    const float historyAlpha = TsrHistory[pixel].a;
+    const bool animated = IsCurrentFrameMaterial(historyAlpha) ||
+                          (DisplayDetailHasAnimatedGraph() && DisplayDetailWeight(historyAlpha) > 0.0f);
     if (!animated && DisplayDetailInstability(pixel) == 0.0f)
     {
         return kRejectAllDepth;

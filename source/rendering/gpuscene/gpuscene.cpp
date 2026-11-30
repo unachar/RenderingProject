@@ -1172,10 +1172,12 @@ bool GpuScene::HasDynamicVelocity()
         {
             continue;
         }
-        const auto& editing = MaterialManager::GetRuntime(handle).Editing;
+        const auto& runtime = MaterialManager::GetRuntime(handle);
+        const auto& editing = runtime.Editing;
         const bool hasAnimatedDisplacement =
             editing.DisplacementMap && editing.DisplacementScale != 0.0f &&
-            (editing.DisplacementScroll[0] != 0.0f || editing.DisplacementScroll[1] != 0.0f);
+            (editing.DisplacementScroll[0] != 0.0f || editing.DisplacementScroll[1] != 0.0f ||
+             runtime.LiveDisplacement);
         if (hasAnimatedDisplacement)
         {
             return true;

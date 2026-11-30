@@ -587,17 +587,20 @@ void PostProcessPass::ApplyPostProcess(const PostProcessComponent& config)
                     5, CD3DX12_GPU_DESCRIPTOR_HANDLE(m_CbvHeap->GetGPUDescriptorHandleForHeapStart(),
                                                      RendererState::g_kVELOCITY_CALCULATION_SRV_INDEX,
                                                      m_CbvIncrementSize));
+                m_CommandList->SetGraphicsRootDescriptorTable(
+                    6, m_GBufferSrvHandles[static_cast<UINT>(GBufferType::BASE_COLOR)]);
 
                 XMMATRIX prevView = XMLoadFloat4x4(&m_PrevViewMatrix);
                 XMMATRIX prevProj = XMLoadFloat4x4(&m_PrevProjMatrix);
                 XMMATRIX prevViewProj = XMMatrixTranspose(prevView * prevProj);
-                float constants[20] = {};
+                float constants[21] = {};
                 memcpy(constants, &prevViewProj, sizeof(XMFLOAT4X4));
                 constants[16] = 0.90f;
                 constants[17] = 1.0f / max(static_cast<float>(m_SceneWidth), 1.0f);
                 constants[18] = 1.0f / max(static_cast<float>(m_SceneHeight), 1.0f);
                 constants[19] = static_cast<float>(g_CanReuseTaaHistory);
-                m_CommandList->SetGraphicsRoot32BitConstants(4, 20, constants, 0);
+                constants[20] = static_cast<float>(m_RenderMode == RenderMode::DEFERRED);
+                m_CommandList->SetGraphicsRoot32BitConstants(4, _countof(constants), constants, 0);
             }
             else
             {
@@ -666,11 +669,17 @@ void PostProcessPass::ApplyPostProcess(const PostProcessComponent& config)
         ID3D12Resource* sharpenScratch =
             sharpnessStops >= 0.0f ? SpatialUpscaler::GetSharpenScratch(m_Width, m_Height, m_SceneColorFormat)
                                    : nullptr;
+        ID3D12Resource* baseColor = nullptr;
+        if (m_RenderMode == RenderMode::DEFERRED)
+        {
+            baseColor = m_GBufferTargets[static_cast<UINT>(GBufferType::BASE_COLOR)].Get();
+        }
         tsrRendered = TemporalUpscaler::Execute(
             m_CommandList.Get(), m_FrameIndex, upscaleSource,
             m_GBufferTargets[static_cast<UINT>(GBufferType::DEPTH)].Get(),
             m_GBufferTargets[static_cast<UINT>(GBufferType::VELOCITY)].Get(),
-            TransparencyEffects::GetReactiveRevealage(), sharpenScratch ? sharpenScratch : editorScene,
+            TransparencyEffects::GetReactiveRevealage(), baseColor,
+            sharpenScratch ? sharpenScratch : editorScene,
             ImGuiManager::GetExposure(),
             sharpenScratch ? D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
                            : D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
@@ -696,6 +705,8 @@ void PostProcessPass::ApplyPostProcess(const PostProcessComponent& config)
             detail.TsrDetailHistory = TemporalUpscaler::GetLatestDetailHistory();
             detail.TsrPreviousHistory = TemporalUpscaler::GetPreviousHistoryColor();
             detail.InternalBaseColor = m_GBufferTargets[static_cast<UINT>(GBufferType::BASE_COLOR)].Get();
+            detail.InternalNormal = m_GBufferTargets[static_cast<UINT>(GBufferType::NORMAL)].Get();
+            detail.InternalMaterial = m_GBufferTargets[static_cast<UINT>(GBufferType::MATERIAL)].Get();
             detail.InternalEmission = m_GBufferTargets[static_cast<UINT>(GBufferType::EMISSION_AO)].Get();
             detail.InternalDepth = m_GBufferTargets[static_cast<UINT>(GBufferType::DEPTH)].Get();
             detail.InternalDisplayColor = upscaleSource;
@@ -993,18 +1004,21 @@ void PostProcessPass::ApplyAntiAliasing()
                                                              RendererState::g_kVELOCITY_CALCULATION_SRV_INDEX,
                                                              m_CbvIncrementSize);
         m_CommandList->SetGraphicsRootDescriptorTable(5, velocityCalculationSrv);
+        m_CommandList->SetGraphicsRootDescriptorTable(
+            6, m_GBufferSrvHandles[static_cast<UINT>(GBufferType::BASE_COLOR)]);
 
         XMMATRIX prevView = XMLoadFloat4x4(&m_PrevViewMatrix);
         XMMATRIX prevProj = XMLoadFloat4x4(&m_PrevProjMatrix);
         XMMATRIX prevViewProj = XMMatrixTranspose(prevView * prevProj);
 
-        float cbData[20] = {};
+        float cbData[21] = {};
         memcpy(cbData, &prevViewProj, 64);
         cbData[16] = 0.90f;
         cbData[17] = 1.0f / (float)m_Width;
         cbData[18] = 1.0f / (float)m_Height;
         cbData[19] = static_cast<float>(g_CanReuseTaaHistory);
-        m_CommandList->SetGraphicsRoot32BitConstants(4, 20, cbData, 0);
+        cbData[20] = static_cast<float>(m_RenderMode == RenderMode::DEFERRED);
+        m_CommandList->SetGraphicsRoot32BitConstants(4, _countof(cbData), cbData, 0);
     }
 
     m_CommandList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);

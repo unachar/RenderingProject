@@ -1,5 +1,4 @@
 #include "pch.h"
-#include "backgroundtasks.h"
 #include "materialgraphbake.h"
 #include <bit>
 #include "materialgraphtextures.h"
@@ -58,6 +57,36 @@ namespace MaterialGraphBake
             }
             value.N = count;
             return value;
+        }
+
+        const MaterialGraphNode* FindOutputNode(const MaterialGraph& graph)
+        {
+            for (const auto& node : graph.Nodes)
+            {
+                if (node.Kind == Kind::Output)
+                {
+                    return &node;
+                }
+            }
+            return nullptr;
+        }
+
+        // UV 平面のピクセル (x, y) を評価するときの入力（ベイクと同じ：正面から見た平面）
+        Context PixelContext(int x, int y, int resolution, float time)
+        {
+            Context context;
+            context.UV[0] = (x + 0.5f) / resolution;
+            context.UV[1] = (y + 0.5f) / resolution;
+            context.Position[0] = context.UV[0] * 2.0f - 1.0f;
+            context.Position[1] = 1.0f - context.UV[1] * 2.0f;
+            context.Position[2] = 0.0f;
+            context.Normal[0] = context.Normal[1] = 0.0f;
+            context.Normal[2] = -1.0f;
+            context.Camera[0] = context.Camera[1] = 0.0f;
+            context.Camera[2] = -1.0f;
+            context.Time = time;
+            context.PixelSize = 1.0f / resolution;
+            return context;
         }
     } // namespace
 
@@ -915,6 +944,34 @@ namespace MaterialGraphBake
         return SaveSolidMesh(request, mesh, error, destination);
     }
 
+    bool DisplacementTimeDependent(const MaterialGraph& graph)
+    {
+        if (graph.NeedsExpansion())
+        {
+            MaterialGraph expanded;
+            std::string error;
+            return graph.Expand(expanded, error) && DisplacementTimeDependent(expanded);
+        }
+        const MaterialGraphNode* output = FindOutputNode(graph);
+        if (!output)
+        {
+            return false;
+        }
+        const auto* source = MaterialGraphEval::ResolveSource(graph, *output, PinIndex(Pin::Displacement));
+        if (!source || source->Kind == Kind::DisplacementMapping)
+        {
+            return false;
+        }
+        MaterialGraphEval::Topology topology;
+        MaterialGraphEval::BuildTopology(graph, topology);
+        if (!topology.Animated)
+        {
+            return false;
+        }
+        const auto found = topology.Index.find(source->Id);
+        return found != topology.Index.end() && topology.TimeDependent[found->second] != 0;
+    }
+
     NodeResult RunNode(const NodeRequest& request, ProcStudio::Mesh* solidMesh)
     {
         const auto start = std::chrono::steady_clock::now();
@@ -1137,6 +1194,10 @@ namespace MaterialGraphLive
             MaterialGraphGpu::Pipeline Custom;
             bool RequiresCustom = false;
             uint32_t BakeFlags = 0;
+            // Displacement の式を焼いた高さマップ。Time に依存し、CPU で評価できるときだけ LiveDisplacement = true
+            std::filesystem::path DisplacementFile;
+            bool LiveDisplacement = false;
+            MaterialGraphEval::Topology DisplacementTopology;
         };
 
         struct Entry
@@ -1160,32 +1221,105 @@ namespace MaterialGraphLive
         }
 
         uint64_t Signature(const MaterialGraph& graph, const std::array<std::filesystem::path, kSlotCount>& files,
-                           float peak, Alpha alpha)
+                           const std::filesystem::path& displacementFile, float peak, Alpha alpha)
         {
             uint64_t hash = 14695981039346656037ull;
             for (const unsigned char c : graph.Serialize())
             {
                 hash = Mix(hash, c);
             }
-            for (const auto& file : files)
-            {
+            const auto mixPath = [&hash](const std::filesystem::path& file) {
                 for (const unsigned char c : file.generic_string())
                 {
                     hash = Mix(hash, c);
                 }
                 hash = Mix(hash, 0xFF);
+            };
+            for (const auto& file : files)
+            {
+                mixPath(file);
             }
+            mixPath(displacementFile);
             uint32_t bits = 0;
             std::memcpy(&bits, &peak, sizeof(bits));
             hash = Mix(hash, bits);
             return Mix(hash, static_cast<uint64_t>(alpha) + 1);
         }
 
-        void Set(AssetHandle material, const MaterialGraph& graph,
-                 const std::array<std::filesystem::path, kSlotCount>& files, float emissivePeak, Alpha alpha,
-                 bool fromEditor)
+        // Displacement の式を CPU でライブ評価できるか（Time に依存し、上流に CustomHLSL がない）
+        bool DisplacementEvaluable(const MaterialGraph& graph)
         {
-            const uint64_t signature = Signature(graph, files, emissivePeak, alpha);
+            if (!MaterialGraphBake::DisplacementTimeDependent(graph))
+            {
+                return false;
+            }
+            const auto* output = MaterialGraphBake::FindOutputNode(graph);
+            const auto* source =
+                output ? MaterialGraphEval::ResolveSource(graph, *output, static_cast<size_t>(MaterialOutputPin::Displacement))
+                       : nullptr;
+            return source && !graph.UsesCustomHlsl(source->Id);
+        }
+
+        // 描画側へ、ライブベイクで表面や頂点が変わることを伝える。
+        void SetRuntimeLiveBake(AssetHandle material, bool surface, bool displacement)
+        {
+            if (MaterialManager::FindRuntime(material))
+            {
+                auto& runtime = MaterialManager::GetRuntime(material);
+                if (runtime.LiveBakedSurface != surface || runtime.LiveDisplacement != displacement)
+                {
+                    runtime.LiveBakedSurface = surface;
+                    runtime.LiveDisplacement = displacement;
+                    ++runtime.Revision;
+                }
+            }
+        }
+
+        // Displacement の式を評価し、焼いた高さマップ（16 ビット、R に高さ）へ書き込む（ワーカースレッド）
+        bool WriteDisplacement(const Source& source, const MaterialGraphEval::TextureSampler& sampler, int resolution,
+                               float time)
+        {
+            const auto& topology = source.DisplacementTopology;
+            const auto& graph = topology.ExpandedGraph ? *topology.ExpandedGraph : source.Graph;
+            const auto* output = MaterialGraphBake::FindOutputNode(graph);
+            if (!output)
+            {
+                return false;
+            }
+            const size_t displacementPin = static_cast<size_t>(MaterialOutputPin::Displacement);
+            constexpr size_t kBytesPerPixel = 4 * sizeof(uint16_t); // RGBA16（ベイクの 16 ビット高さと同じ精度）
+            std::vector<uint8_t> bytes(static_cast<size_t>(resolution) * resolution * kBytesPerPixel);
+            MaterialGraphEval::Evaluator evaluator(source.Graph, topology, sampler);
+            for (int y = 0; y < resolution; ++y)
+            {
+                if (MaterialGraphGpu::IsCancelled())
+                {
+                    return false;
+                }
+                for (int x = 0; x < resolution; ++x)
+                {
+                    evaluator.Reset(MaterialGraphBake::PixelContext(x, y, resolution, time));
+                    const float height = MaterialGraphBake::Saturate(evaluator.Input(*output, displacementPin, 0).V[0]);
+                    const uint16_t value = static_cast<uint16_t>(std::lround(height * 65535.0f));
+                    const uint16_t texel[4] = {value, value, value, 65535};
+                    std::memcpy(&bytes[(static_cast<size_t>(y) * resolution + x) * kBytesPerPixel], texel,
+                                sizeof(texel));
+                }
+            }
+            if (MaterialGraphGpu::IsCancelled())
+            {
+                return false;
+            }
+            TextureManager::UpdateDynamicPixels(source.DisplacementFile, resolution, resolution, 2, false,
+                                                std::move(bytes));
+            return true;
+        }
+
+        void Set(AssetHandle material, const MaterialGraph& graph,
+                 const std::array<std::filesystem::path, kSlotCount>& files,
+                 const std::filesystem::path& displacementFile, float emissivePeak, Alpha alpha, bool fromEditor)
+        {
+            const uint64_t signature = Signature(graph, files, displacementFile, emissivePeak, alpha);
             auto& entry = g_Entries[material];
             entry.FromEditor |= fromEditor;
             if (entry.Data && entry.Data->Signature == signature)
@@ -1204,6 +1338,12 @@ namespace MaterialGraphLive
                 baked |= files[slot].empty() ? 0u : (1u << slot);
             }
             source->Mask = MaterialGraphBake::TimeDependentSlots(graph, alpha) & baked;
+            source->DisplacementFile = displacementFile;
+            source->LiveDisplacement = !displacementFile.empty() && DisplacementEvaluable(graph);
+            if (source->LiveDisplacement)
+            {
+                MaterialGraphEval::BuildTopology(source->Graph, source->DisplacementTopology);
+            }
             source->RequiresCustom = graph.UsesCustomHlsl();
             if (source->RequiresCustom && source->Mask && graph.Settings.LiveUpdate)
             {
@@ -1242,37 +1382,50 @@ namespace MaterialGraphLive
                         std::shared_ptr<std::unordered_map<AssetHandle,
                                                            std::shared_ptr<const MaterialGraphTextures::CpuTexture>>>
                             textures,
-                        float time, const std::shared_ptr<MaterialGraphGpu::Job>& gpu)
+                        float time, const std::shared_ptr<MaterialGraphGpu::Job>& gpu, bool slots,
+                        bool displacement)
         {
             const auto start = std::chrono::steady_clock::now();
 #ifdef _WIN32
+            const HANDLE thread = GetCurrentThread();
+            const int priority = GetThreadPriority(thread);
+            // 描画の CPU 提出を優先し、プールへ戻る前にワーカーの優先度を復元する。
+            const bool lowerPriority = priority != THREAD_PRIORITY_ERROR_RETURN && priority > THREAD_PRIORITY_BELOW_NORMAL &&
+                                       SetThreadPriority(thread, THREAD_PRIORITY_BELOW_NORMAL);
             const HRESULT apartment = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
             struct Scope
             {
                 bool Active;
+                HANDLE Thread;
+                int Priority;
+                bool RestorePriority;
                 ~Scope()
                 {
                     if (Active)
                     {
                         CoUninitialize();
                     }
+                    if (RestorePriority)
+                    {
+                        SetThreadPriority(Thread, Priority);
+                    }
                 }
-            } scope{SUCCEEDED(apartment)};
+            } scope{SUCCEEDED(apartment), thread, priority, lowerPriority};
 #endif
             const auto& settings = source->Graph.Settings;
             const int resolution = std::clamp(settings.LiveResolution, 32, 1024);
 
-            MaterialGraphBake::Request request;
-            request.Graph = source->Graph;
-            request.Mask = source->Mask;
-            request.Alpha = source->AlphaMode;
-            request.Resolution = resolution;
-            request.Time = time;
-            request.EmissiveScale = source->EmissivePeak;
-            request.Threads = (std::max)(1, static_cast<int>(std::thread::hardware_concurrency()) / 4);
+            const uint32_t slotMask = slots ? source->Mask : 0;
             MaterialGraphBake::Images images;
-            std::string error;
-            if (gpu)
+            const bool cpuEvaluation = (slotMask != 0 && !gpu) || displacement;
+            if (cpuEvaluation)
+            {
+                MaterialGraphBake::LoadTextures(source->TexturePaths, std::clamp(resolution * 2, 256, 2048),
+                                                *textures, nullptr);
+            }
+            const auto sampler = MaterialGraphBake::MakeSampler(*textures);
+            // slotMask == 0：スロットは更新しない（描画時評価中 / 時間に依存しない）。Displacement だけを書き込む
+            if (slotMask != 0 && gpu)
             {
                 if (!MaterialGraphGpu::Wait(gpu, 5.0, images.Pixels))
                 {
@@ -1289,11 +1442,17 @@ namespace MaterialGraphLive
                     }
                 }
             }
-            else
+            else if (slotMask != 0)
             {
-                MaterialGraphBake::LoadTextures(source->TexturePaths, std::clamp(resolution * 2, 256, 2048),
-                                                *textures, nullptr);
-                const auto sampler = MaterialGraphBake::MakeSampler(*textures);
+                MaterialGraphBake::Request request;
+                request.Graph = source->Graph;
+                request.Mask = slotMask;
+                request.Alpha = source->AlphaMode;
+                request.Resolution = resolution;
+                request.Time = time;
+                request.EmissiveScale = source->EmissivePeak;
+                request.Threads = 1;
+                std::string error;
                 if (!MaterialGraphBake::Evaluate(request, sampler, images, error))
                 {
                     return -1.0;
@@ -1301,7 +1460,7 @@ namespace MaterialGraphLive
             }
             for (size_t slot = 0; slot < kSlotCount; ++slot)
             {
-                if (!(source->Mask & (1u << slot)) || images.Pixels[slot].empty())
+                if (!(slotMask & (1u << slot)) || images.Pixels[slot].empty())
                 {
                     continue;
                 }
@@ -1332,6 +1491,10 @@ namespace MaterialGraphLive
                 }
                 TextureManager::UpdateDynamicPixels(source->Files[slot], resolution, resolution, wide ? 2 : 1, color,
                                                     std::move(bytes));
+            }
+            if (displacement && !WriteDisplacement(*source, sampler, resolution, time))
+            {
+                return -1.0;
             }
             return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
         }
@@ -1392,32 +1555,31 @@ namespace MaterialGraphLive
                     }
                     // ベイク済み（<マテリアル名>_GraphBake フォルダの）テクスチャだけを書き換える
                     const auto bakeDirectory = materialPath.parent_path() / (materialPath.stem().string() + "_GraphBake");
+                    const auto bakedPath = [&](AssetHandle texture) {
+                        const auto path = texture ? MaterialManager::Registry().Resolve(texture) : std::filesystem::path{};
+                        const bool baked =
+                            !path.empty() && path.parent_path().lexically_normal() == bakeDirectory.lexically_normal();
+                        return baked ? path : std::filesystem::path{};
+                    };
                     std::array<std::filesystem::path, kSlotCount> files{};
+                    uint32_t bakedMask = 0;
                     for (size_t textureSlot = 0; textureSlot < kSlotCount; ++textureSlot)
                     {
-                        const auto texture = runtime->Editing.Textures[textureSlot];
-                        const auto path = texture ? MaterialManager::Registry().Resolve(texture) : std::filesystem::path{};
-                        if (!path.empty() && path.parent_path().lexically_normal() == bakeDirectory.lexically_normal())
-                        {
-                            files[textureSlot] = path;
-                        }
+                        files[textureSlot] = bakedPath(runtime->Editing.Textures[textureSlot]);
+                        bakedMask |= files[textureSlot].empty() ? 0u : (1u << textureSlot);
                     }
+                    const auto displacementFile = bakedPath(runtime->Editing.DisplacementMap);
                     const Alpha alpha = AlphaFor(graph);
-                    if ((MaterialGraphBake::TimeDependentSlots(graph, alpha) & [&] {
-                            uint32_t mask = 0;
-                            for (size_t i = 0; i < kSlotCount; ++i)
-                            {
-                                mask |= files[i].empty() ? 0u : (1u << i);
-                            }
-                            return mask;
-                        }()) == 0)
+                    const bool liveSlots = (MaterialGraphBake::TimeDependentSlots(graph, alpha) & bakedMask) != 0;
+                    const bool liveDisplacement = !displacementFile.empty() && DisplacementEvaluable(graph);
+                    if (!liveSlots && !liveDisplacement)
                     {
                         continue;
                     }
                     g_Checked[handle] = true;
                     if (!g_Entries.contains(handle) || !g_Entries[handle].FromEditor)
                     {
-                        Set(handle, graph, files, runtime->Editing.EmissiveIntensity, alpha, false);
+                        Set(handle, graph, files, displacementFile, runtime->Editing.EmissiveIntensity, alpha, false);
                     }
                 }
             }
@@ -1426,9 +1588,9 @@ namespace MaterialGraphLive
 
     void Register(AssetHandle material, const MaterialGraph& graph,
                   const std::array<std::filesystem::path, MaterialGraphBake::kSlotCount>& files, float emissivePeak,
-                  MaterialGraphPreview::AlphaSource alpha)
+                  MaterialGraphPreview::AlphaSource alpha, const std::filesystem::path& displacementFile)
     {
-        Set(material, graph, files, emissivePeak, alpha, true);
+        Set(material, graph, files, displacementFile, emissivePeak, alpha, true);
     }
 
     void Unregister(AssetHandle material)
@@ -1444,6 +1606,7 @@ namespace MaterialGraphLive
         }
         g_Entries.erase(found);
         g_Checked.erase(material);
+        SetRuntimeLiveBake(material, false, false);
     }
 
     void Update(double time)
@@ -1464,36 +1627,41 @@ namespace MaterialGraphLive
                 }
                 entry.LastSeconds = entry.Job.get();
             }
-            // 描画時評価（GPU）が動いているマテリアルは、シェーダーが毎フレーム計算するので CPU 更新は不要
-            if (!entry.Data || entry.Data->Mask == 0 || !entry.Data->Graph.Settings.LiveUpdate || time < entry.NextTime ||
-                MaterialManager::IsGraphProgramActive(handle))
+            const bool liveUpdate = entry.Data && entry.Data->Graph.Settings.LiveUpdate;
+            // 描画時評価（GPU）が動いているマテリアルは、シェーダーが毎フレーム計算するのでスロットの CPU 更新は不要。
+            // ディスプレイスメントはシェーダーが高さマップを読むので、描画時評価中も書き込み続ける
+            bool slots = liveUpdate && entry.Data->Mask != 0 && !MaterialManager::IsGraphProgramActive(handle);
+            const bool displacement = liveUpdate && entry.Data->LiveDisplacement;
+            SetRuntimeLiveBake(handle, slots, displacement);
+            if ((!slots && !displacement) || time < entry.NextTime)
             {
                 continue;
             }
             const float rate = std::clamp(entry.Data->Graph.Settings.LiveRate, 1.0f, 120.0f);
             entry.NextTime = time + 1.0 / rate;
             std::shared_ptr<MaterialGraphGpu::Job> gpu;
-            if (entry.Data->RequiresCustom)
+            if (slots && entry.Data->RequiresCustom)
             {
-                if (!entry.Data->Custom)
+                if (entry.Data->Custom)
                 {
-                    continue;
+                    MaterialGraphGpu::BakeDesc desc;
+                    desc.Custom = entry.Data->Custom;
+                    desc.Resolution = std::clamp(entry.Data->Graph.Settings.LiveResolution, 32, 1024);
+                    desc.Time = graphTime;
+                    desc.Flags = entry.Data->BakeFlags;
+                    desc.SlotMask = entry.Data->Mask;
+                    gpu = MaterialGraphGpu::Submit(std::move(desc));
                 }
-                MaterialGraphGpu::BakeDesc desc;
-                desc.Custom = entry.Data->Custom;
-                desc.Resolution = std::clamp(entry.Data->Graph.Settings.LiveResolution, 32, 1024);
-                desc.Time = graphTime;
-                desc.Flags = entry.Data->BakeFlags;
-                desc.SlotMask = entry.Data->Mask;
-                gpu = MaterialGraphGpu::Submit(std::move(desc));
-                if (!gpu)
+                // CustomHLSL を CPU では評価できないので、GPU に出せなかったらスロットは今回見送る
+                slots = gpu != nullptr;
+                if (!slots && !displacement)
                 {
                     continue;
                 }
             }
-            entry.Job = std::async(std::launch::async, [data = entry.Data, textures = entry.Textures, graphTime, gpu] {
-                BackgroundTasks::Scope task("ライブプレビューの評価");
-                return Evaluate(data, textures, graphTime, gpu);
+            entry.Job = std::async(std::launch::async, [data = entry.Data, textures = entry.Textures, graphTime, gpu,
+                                                        slots, displacement] {
+                return Evaluate(data, textures, graphTime, gpu, slots, displacement);
             });
         }
     }
@@ -1518,6 +1686,13 @@ namespace MaterialGraphLive
                        !MaterialManager::IsGraphProgramActive(material)
                    ? found->second.Data->Mask
                    : 0;
+    }
+
+    bool DisplacementActive(AssetHandle material)
+    {
+        const auto found = g_Entries.find(material);
+        return found != g_Entries.end() && found->second.Data && found->second.Data->Graph.Settings.LiveUpdate &&
+               found->second.Data->LiveDisplacement;
     }
 
     double LastSeconds(AssetHandle material)

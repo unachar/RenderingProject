@@ -1,0 +1,346 @@
+{
+  "editor" : "{\"nodes\":{\"node:1\":{\"location\":{\"x\":217,\"y\":58}},\"node:110\":{\"location\":{\"x\":-183,\"y\":409}},\"node:117\":{\"location\":{\"x\":25,\"y\":521}},\"node:45\":{\"location\":{\"x\":-919,\"y\":406}},\"node:80\":{\"location\":{\"x\":-663,\"y\":585}},\"node:87\":{\"location\":{\"x\":-1111,\"y\":610}},\"node:97\":{\"location\":{\"x\":-455,\"y\":585}}},\"selection\":null,\"view\":{\"scroll\":{\"x\":-1117,\"y\":317},\"visible_rect\":{\"max\":{\"x\":481,\"y\":1094},\"min\":{\"x\":-1117,\"y\":317}},\"zoom\":1}}",
+  "links" : 
+  [
+    {
+      "id" : 86,
+      "source" : 54,
+      "target" : 81
+    },
+    {
+      "id" : 101,
+      "source" : 85,
+      "target" : 98
+    },
+    {
+      "id" : 102,
+      "source" : 96,
+      "target" : 99
+    },
+    {
+      "id" : 114,
+      "source" : 54,
+      "target" : 111
+    },
+    {
+      "id" : 115,
+      "source" : 100,
+      "target" : 112
+    },
+    {
+      "id" : 121,
+      "source" : 113,
+      "target" : 118
+    },
+    {
+      "id" : 122,
+      "source" : 120,
+      "target" : 22
+    }
+  ],
+  "nodeNames" : 2,
+  "nodes" : 
+  [
+    {
+      "id" : 1,
+      "inputs" : 
+      [
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19,
+        20,
+        21,
+        22,
+        23,
+        24,
+        25
+      ],
+      "kind" : "Material Output",
+      "name" : "Material Output",
+      "output" : 0,
+      "pinValues" : 
+      {
+        "21" : 0.63599997758865356
+      },
+      "pinVectors" : 
+      {
+        "22" : 
+        [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "position" : 
+      [
+        217.0,
+        58.0
+      ],
+      "size" : 
+      [
+        400.0,
+        250.0
+      ],
+      "texture" : "guid:0000000000000000",
+      "value" : 
+      [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id" : 45,
+      "inputs" : 
+      [
+        46,
+        47,
+        48,
+        49,
+        50,
+        51,
+        52,
+        53
+      ],
+      "kind" : "Fractal Noise",
+      "name" : "Fractal Noise",
+      "output" : 54,
+      "pinValues" : 
+      {
+        "1" : 4.8600001335144043,
+        "2" : 6.4200000762939453,
+        "3" : 6.440000057220459,
+        "4" : 2.1600000858306885,
+        "5" : 0.46299999952316284,
+        "6" : 1.8600000143051147,
+        "7" : 0.94999998807907104
+      },
+      "position" : 
+      [
+        -919.0,
+        406.0
+      ],
+      "size" : 
+      [
+        400.0,
+        250.0
+      ],
+      "texture" : "guid:0000000000000000",
+      "value" : 
+      [
+        0.0,
+        0.0,
+        1359.0,
+        1.0
+      ]
+    },
+    {
+      "id" : 80,
+      "inputs" : 
+      [
+        81,
+        82,
+        83,
+        84
+      ],
+      "kind" : "Render Soft Band",
+      "name" : "Render Soft Band",
+      "output" : 85,
+      "pinValues" : 
+      {
+        "1" : 0.77999997138977051,
+        "2" : 0.02199999988079071,
+        "3" : 0.33000001311302185
+      },
+      "position" : 
+      [
+        -663.0,
+        585.0
+      ],
+      "size" : 
+      [
+        400.0,
+        250.0
+      ],
+      "texture" : "guid:0000000000000000",
+      "value" : 
+      [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id" : 87,
+      "inputs" : 
+      [
+        88,
+        89,
+        90,
+        91,
+        92,
+        93,
+        94,
+        95
+      ],
+      "kind" : "Fractal Noise",
+      "name" : "Fractal Noise",
+      "output" : 96,
+      "pinValues" : 
+      {
+        "2" : 2.6099998950958252,
+        "3" : 13.5,
+        "5" : 0.51599997282028198
+      },
+      "position" : 
+      [
+        -1111.0,
+        610.0
+      ],
+      "size" : 
+      [
+        400.0,
+        250.0
+      ],
+      "texture" : "guid:0000000000000000",
+      "value" : 
+      [
+        0.0,
+        0.0,
+        1398.0,
+        1.0
+      ]
+    },
+    {
+      "id" : 97,
+      "inputs" : 
+      [
+        98,
+        99
+      ],
+      "kind" : "Multiply",
+      "name" : "Multiply",
+      "output" : 100,
+      "position" : 
+      [
+        -455.0,
+        585.0
+      ],
+      "size" : 
+      [
+        400.0,
+        250.0
+      ],
+      "texture" : "guid:0000000000000000",
+      "value" : 
+      [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id" : 110,
+      "inputs" : 
+      [
+        111,
+        112
+      ],
+      "kind" : "Add",
+      "name" : "Add",
+      "output" : 113,
+      "position" : 
+      [
+        -183.0,
+        409.0
+      ],
+      "size" : 
+      [
+        400.0,
+        250.0
+      ],
+      "texture" : "guid:0000000000000000",
+      "value" : 
+      [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id" : 117,
+      "inputs" : 
+      [
+        118,
+        119
+      ],
+      "kind" : "Multiply",
+      "name" : "Multiply",
+      "output" : 120,
+      "pinValues" : 
+      {
+        "1" : 0.60000002384185791
+      },
+      "position" : 
+      [
+        25.0,
+        521.0
+      ],
+      "size" : 
+      [
+        400.0,
+        250.0
+      ],
+      "texture" : "guid:0000000000000000",
+      "value" : 
+      [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    }
+  ],
+  "settings" : 
+  {
+    "alphaCutoff" : -1.0,
+    "autoBake" : true,
+    "bakeResolution" : 4096,
+    "bakeTime" : 0.0,
+    "blendableLocation" : 0,
+    "cull" : 0,
+    "liveRate" : 30.0,
+    "liveResolution" : 256,
+    "liveUpdate" : false,
+    "materialDomain" : 0,
+    "materialMode" : 0,
+    "postLensEffects" : true,
+    "realtimeDetail" : true,
+    "runtimeEvaluation" : true,
+    "shadingModel" : 0,
+    "shadowMode" : 4,
+    "solidSpace" : 0,
+    "surface" : 0
+  },
+  "version" : 1
+}

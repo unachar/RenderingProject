@@ -1,9 +1,14 @@
 {
   "links": [
     {
-      "id": 30,
+      "id": 7,
       "source": 3,
-      "target": 9
+      "target": 5
+    },
+    {
+      "id": 33,
+      "source": 6,
+      "target": 13
     }
   ],
   "nodeNames": 2,
@@ -36,10 +41,30 @@
     {
       "id": 4,
       "inputs": [
-        5,
-        6,
-        7,
-        8,
+        5
+      ],
+      "kind": "Component Mask",
+      "name": "Component Mask",
+      "output": 6,
+      "position": [
+        300.0,
+        0.0
+      ],
+      "size": [
+        400.0,
+        250.0
+      ],
+      "texture": "guid:0000000000000000",
+      "value": [
+        1.0,
+        1.0,
+        1.0,
+        0.0
+      ]
+    },
+    {
+      "id": 8,
+      "inputs": [
         9,
         10,
         11,
@@ -59,13 +84,17 @@
         25,
         26,
         27,
-        28
+        28,
+        29,
+        30,
+        31,
+        32
       ],
       "kind": "Material Output",
       "name": "Material Output",
-      "output": 29,
+      "output": 0,
       "position": [
-        500.0,
+        600.0,
         0.0
       ],
       "size": [

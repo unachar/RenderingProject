@@ -1,3 +1,5 @@
+#include "TemporalMaterialState.hlsli"
+
 Texture2D<float4> Color : register(t0);
 Texture2D<float> Depth : register(t1);
 Texture2D<float4> Velocity : register(t2);
@@ -5,6 +7,7 @@ Texture2D<float4> History : register(t3);
 Texture2D<float> HistoryDepth : register(t4);
 Texture2D<float> Revealage : register(t5);
 Texture2D<float2> DetailHistory : register(t6);
+Texture2D<float4> GBufferBaseColor : register(t7);
 RWTexture2D<float4> Output : register(u0);
 RWTexture2D<float> OutputDepth : register(u1);
 RWTexture2D<float2> OutputDetail : register(u2);
@@ -26,7 +29,7 @@ cbuffer Constants : register(b0)
     float4 Jitter;     // 現在 xy、前回 zw。正規化 UV の +Y は下向き。
     float4 Parameters; // 履歴の有効フラグ、透過残量の有効フラグ、サブピクセル AA、細部の安定性。
     float4x4 InvCurrent, Previous;
-    float4 Reconstruction; // 平面の深度、薄い形状、zw は予約領域。
+    float4 Reconstruction; // 平面の深度、薄い形状、マテリアルの時間変化マスク、予約領域。
 };
 #ifndef TSR_USE_SHARED_TILE
 #define TSR_USE_SHARED_TILE 1
@@ -516,6 +519,22 @@ float4 Resolve(float2 uv, out float outputDepth, out float2 outputDetail, out fl
     float depth = LoadCurrentDepth(pixel);
     outputDepth = depth;
     outputDetail = float2(currentLuma, 0);
+    // 画素の中心を囲む 2x2 を見る。拡大時にアニメーション面の輪郭へ履歴がにじむのを防ぐ。
+    [branch] if (Reconstruction.z > .5)
+    {
+        const bool4 animated = GBufferBaseColor.GatherAlpha(LinearClamp, source) == 0.0f;
+        if (any(animated))
+        {
+            outputHistoryState = float(kCurrentFrameMaterialState) / 255.0f;
+            // At a material boundary, use a positive reconstruction kernel so the
+            // current geometry coverage blends without Catmull-Rom ringing.
+            if (!all(animated))
+            {
+                return Color.SampleLevel(LinearClamp, source, 0);
+            }
+            return current;
+        }
+    }
     if (Parameters.x < .5)
     {
         return current;
@@ -574,6 +593,11 @@ float4 Resolve(float2 uv, out float outputDepth, out float2 outputDetail, out fl
         }
     }
     int2 historyPixel = clamp(int2(oldUv * Extent.zw), 0, int2(Extent.zw) - 1);
+    const float previousHistoryAlpha = History.Load(int3(historyPixel, 0)).a;
+    if (IsCurrentFrameMaterial(previousHistoryAlpha))
+    {
+        return current;
+    }
     // アニメーションするマテリアルは、深度も速度も静止した面と同じに見える。
     // 前フレームの再構築輝度との差で実際の色変化を検出し、履歴を長く保つ経路（静止平面の高速経路、
     // 細部の保護、広げたクリップ、細い形状の保持）から外す。外さないとクリップされない履歴が残りゴーストになる。
@@ -584,7 +608,7 @@ float4 Resolve(float2 uv, out float outputDepth, out float2 outputDetail, out fl
     if (subpixelAA)
     {
         previousDetail = DetailHistory.SampleLevel(LinearClamp, oldUv, 0);
-        previousHistoryState = DecodeHistoryState(History.Load(int3(historyPixel, 0)).a);
+        previousHistoryState = DecodeHistoryState(previousHistoryAlpha);
         // YCoCg の範囲から Rec.709 輝度の幅の上限を求める（L = Y + .0702 Co + .2152 Cg）。
         const float3 rawRange = neighborhood.RawMaximumColor - neighborhood.RawMinimumColor;
         const float lumaRange = dot(rawRange, float3(1, .0702, .2152));
@@ -784,7 +808,7 @@ float4 Resolve(float2 uv, out float outputDepth, out float2 outputDetail, out fl
     {
         // Read the two 4-bit counters at the matched pixel. The display output retains its own alpha.
         // アニメーションの記憶（kAnimationStateBase 以上）はカウンターではないので 0 として扱う。
-        uint historyState = previousHistoryState < kAnimationStateBase ? previousHistoryState : 0u;
+        uint historyState = previousHistoryState < kCurrentFrameMaterialState ? previousHistoryState : 0u;
         // この経路は近傍でクリップしない。テクスチャのある面で履歴が現在の生の 3x3 の範囲から
         // 外れていれば、ジッターでは説明できない色変化なので通常のクリップ経路へ回す。
         // 平坦な面では、ジッターで取り逃した細部を quietFrames の上限まで保持する従来の動作を残す。

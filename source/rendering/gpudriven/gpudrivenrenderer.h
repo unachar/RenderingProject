@@ -55,6 +55,8 @@ class GPUDrivenRenderer
         ID3D12Resource* TsrPreviousHistory = nullptr; // 前フレームの表示解像度の履歴色、NON_PIXEL_SHADER_RESOURCE
         // 内部解像度（どれも PIXEL_SHADER_RESOURCE で渡す）
         ID3D12Resource* InternalBaseColor = nullptr;
+        ID3D12Resource* InternalNormal = nullptr;
+        ID3D12Resource* InternalMaterial = nullptr;
         ID3D12Resource* InternalEmission = nullptr;
         ID3D12Resource* InternalDepth = nullptr; // G-buffer の深度（R32_FLOAT、逆 Z）。ラスター版で使う
         ID3D12Resource* InternalDisplayColor = nullptr; // TSR の入力（内部解像度・表示変換後）

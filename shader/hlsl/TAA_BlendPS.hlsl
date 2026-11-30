@@ -10,12 +10,12 @@
 //     ジッターのたびに箱の外へ出て履歴が捨てられ、点滅する。分散クリップは平均へ向けて線分で切るので安定
 //   ・静止していて履歴とよく合うピクセルほど γ を広げ、履歴を長く使う（遠景のちらつき対策の本体）
 //   ・輝度による重み付け（Karis）：明るい 1px が履歴を支配して明滅するのを抑える
-//   定数・ルート引数は従来と同じ
 // =============================================================================================
 Texture2D<float4> CurrentColor : register(t0);
 Texture2D<float4> HistoryColor : register(t1);
 Texture2D<float> DepthBuffer : register(t2);
 Texture2D<float4> VelocityBuffer : register(t3);
+Texture2D<float4> GBufferBaseColor : register(t4);
 SamplerState LinearSampler : register(s0);
 
 cbuffer AaConstants : register(b4)
@@ -24,6 +24,7 @@ cbuffer AaConstants : register(b4)
     float BlendFactor;
     float2 RcpFrame;
     float HistoryValid;
+    float HasMaterialAnimationMask;
 };
 
 float3 RgbToYCoCg(float3 c)
@@ -99,6 +100,17 @@ float4 main(PSInputPostProcess input) : SV_TARGET
 
     // ---- 近傍の統計（YCoCg・輝度重み付き）と、最も手前のピクセル
     const float3 currentRgb = CurrentColor.Load(int3(pixel, 0)).rgb;
+    // マテリアルの色や法線の変化は、メッシュの速度ベクトルには現れない。
+    if (HasMaterialAnimationMask > 0.5f)
+    {
+        uint2 materialExtent;
+        GBufferBaseColor.GetDimensions(materialExtent.x, materialExtent.y);
+        const int2 materialPixel = min(int2(uv * materialExtent), int2(materialExtent) - 1);
+        if (GBufferBaseColor.Load(int3(materialPixel, 0)).a == 0.0f)
+        {
+            return float4(currentRgb, 1.0f);
+        }
+    }
     const float3 current = RgbToYCoCg(currentRgb);
     float3 moment1 = 0.0f;
     float3 moment2 = 0.0f;

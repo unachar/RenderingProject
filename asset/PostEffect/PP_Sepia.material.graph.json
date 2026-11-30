@@ -71,7 +71,7 @@
       "target": 58
     },
     {
-      "id": 89,
+      "id": 88,
       "source": 59,
       "target": 68
     }
@@ -407,7 +407,7 @@
       ],
       "kind": "Material Output",
       "name": "Material Output",
-      "output": 88,
+      "output": 0,
       "position": [
         1200.0,
         0.0

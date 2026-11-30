@@ -103,25 +103,32 @@ namespace MaterialGraphBake
 
     // 時間（Time）に依存するスロット（bit = MaterialTextureSlot）
     uint32_t TimeDependentSlots(const MaterialGraph& graph, MaterialGraphPreview::AlphaSource alpha);
+    // Material Output > Displacement に直接繋いだ式（Noise など）が Time に依存するか
+    // （Displacement Mapping ノード＝高さマップ直結は、シェーダーの Scroll で動くので対象外）
+    bool DisplacementTimeDependent(const MaterialGraph& graph);
 } // namespace MaterialGraphBake
 
 // ============================================================================
 // MaterialGraphLive：Time を使うマテリアルを実行中に動かす
 //  ・ベイク済みテクスチャ（同じ SRV）へ、ワーカースレッドで評価した最新の時刻の画像を書き込み続ける
+//  ・Displacement に繋いだ式も、焼いた高さマップへ書き込み続ける（頂点が動く = 波など）
 //  ・エディターで開いたマテリアルは Register、開いていないものはシーンのマテリアルから自動で見つける
 // ============================================================================
 namespace MaterialGraphLive
 {
     // files：スロットごとのベイク済みテクスチャのパス（空 = 未ベイク）
+    // displacementFile：Displacement の式を焼いた高さマップのパス（空 = 未ベイク / 対象外）
     void Register(AssetHandle material, const MaterialGraph& graph,
                   const std::array<std::filesystem::path, MaterialGraphBake::kSlotCount>& files, float emissivePeak,
-                  MaterialGraphPreview::AlphaSource alpha);
+                  MaterialGraphPreview::AlphaSource alpha, const std::filesystem::path& displacementFile);
     void Unregister(AssetHandle material);
     // 毎フレーム（メインスレッド）
     void Update(double time);
     void Shutdown();
     // UI 用：更新中のスロット（0 = 動いていない）と直近の評価時間
     uint32_t ActiveSlots(AssetHandle material);
+    // UI 用：Displacement の高さマップを更新中か
+    bool DisplacementActive(AssetHandle material);
     double LastSeconds(AssetHandle material);
 } // namespace MaterialGraphLive
 

@@ -148,7 +148,6 @@ namespace
     // 静的な変位（スクロール / 頂点アニメーションなし）。共有キャッシュに 1 つだけ、Previous なしなので多めに使える
     //  1048576 頂点 × 48B ≒ 48MB。2 三角形の Plane なら 1 辺 256 分割（以前は 128 分割 = 1/4 の頂点数）
     constexpr UINT kStaticVertexBudget = 1048576;
-    constexpr UINT kNativeVertexBudget = 65536;    // Nanite で描く場合（影 / レイトレーシング用）
     // Nanite 描画のチャンク Plane の影 / DXR BLAS 用上限（LOD0=256, LOD1=128, LOD2=64 を維持して
     // DXR 自己遮蔽を防ぎつつ、384/512 分割による VRAM 膨張・BLAS TDR を抑える）
     constexpr UINT kNativeChunkVertexBudget = 420000;
@@ -1474,7 +1473,10 @@ void VertexDeformation::PrepareFrame(ID3D12GraphicsCommandList* commandList, UIN
             }
             // Nanite で描く近いチャンク Plane の頂点変形は影 / DXR BLAS 用に限定し、VRAM と BLAS 再構築負荷を抑える。
             // 遠景タイル（FarLod）と非 Nanite 経路は従来どおり tileBudget を使う。
-            const UINT ownerVertexBudget = native ? (chunkedPlane ? kNativeChunkVertexBudget : kNativeVertexBudget) : tileBudget;
+            // チャンクでない Nanite のメッシュも tileBudget を使う。画面はメッシュシェーダーがテクセル単位まで
+            // 細分化するので、BLAS を粗くすると谷で画面の面が BLAS の下に沈み、影 / AO レイが自分の地形に
+            // 当たって黒い斑点になる（以前の 65536 頂点では 16 分割の Plane が 1 辺約 96 分割しかなかった）。
+            const UINT ownerVertexBudget = native && chunkedPlane ? kNativeChunkVertexBudget : tileBudget;
             const UINT ownerMaxSubdivision =
                 (native && chunkedPlane) ? kMaxNativeChunkSubdivision : maxSubdivision;
             const bool subdivided =

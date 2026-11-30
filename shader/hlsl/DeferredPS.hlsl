@@ -19,7 +19,7 @@ SamplerState g_SamplerState : register(s0);
 #include "NormalMapDecode.hlsli"
 #include "ToonLighting.hlsli"
 #include "LiveToonMaterial.hlsli"
-#if !defined(SHADER_VISIBILITY_RESOLVE)
+#if !defined(SHADER_VISIBILITY_RESOLVE) || defined(SHADER_DISPLAY_MATERIAL_DETAIL)
 #include "DisplacementHeight.hlsli"
 #include "DisplacementDetail.hlsli"
 #endif
@@ -47,7 +47,7 @@ GBufferOutput DebugGeometryGBuffer(PSInput3D input, float3 color)
 }
 #endif
 
-#if defined(SHADER_GPU_DRIVEN) && !defined(SHADER_VISIBILITY_RESOLVE)
+#if defined(SHADER_GPU_DRIVEN) && (!defined(SHADER_VISIBILITY_RESOLVE) || defined(SHADER_DISPLAY_MATERIAL_DETAIL))
 // ディスプレイスメントの法線（GBuffer）。メッシュシェーダーは位置だけを動かし、法線は元の面の向きのまま渡す。
 // ここで高さマップの勾配から、ピクセルごとに凹凸の法線を作る（Mikkelsen の surface gradient。接線不要）。
 //  ・dP/dx・dP/dy の法線方向成分は外積で消えるので、変位後の WorldPos の微分をそのまま使える
@@ -61,7 +61,8 @@ static float g_DisplacementSelfShadow = 1.0f;
 static float g_DisplacementRayLift = 0.0f;
 
 float3 ApplySceneDisplacementNormal(uint materialID, uint instanceID, float3 normal, float3 dpdx, float3 dpdy,
-                                    float2 uv, float2 duvdx, float2 duvdy, float3 worldPos, float3 cameraPos)
+                                    float2 uv, float2 duvdx, float2 duvdy, float3 worldPos, float3 cameraPos,
+                                    bool useTerrainDetail = true)
 {
     const float4 displacement = LoadSceneDisplacement(gSceneMaterials, materialID);
     if (displacement.x < 0 || displacement.x >= 512 || displacement.y == 0)
@@ -70,11 +71,13 @@ float3 ApplySceneDisplacementNormal(uint materialID, uint instanceID, float3 nor
     }
 #ifdef NATIVE_GEOMETRY_DEBUG
     const float time = GeometryAnimationTime;
+#elif defined(SHADER_DISPLAY_MATERIAL_DETAIL)
+    const float time = ConstantPadding; // 表示解像度パスの変位スクロール時刻
 #else
     const float time = 0;
 #endif
     const GPUInstanceData sceneInstance = gSceneInstances[instanceID];
-    if ((sceneInstance.Flags & GPU_INSTANCE_CHUNK_PLANE) != 0u)
+    if (useTerrainDetail && (sceneInstance.Flags & GPU_INSTANCE_CHUNK_PLANE) != 0u)
     {
         // チャンク Plane：頂点（メッシュシェーダーのテッセレーション）で表せない細部をピクセルで足す。
         // 六角タイリングのワールド連続な高さ勾配、近づいたときの Catmull-Rom と微細な起伏（DisplacementDetail.hlsli）
@@ -424,7 +427,7 @@ GBufferOutput ShadeGBuffer(PSInput3D In, bool frontFace)
     output.Color.rgb = lerp(output.Color.rgb, hematite, oxide);
     output.EmissionAO.rgb += matterInstance.ScienceEmission.rgb;
 #endif
-    output.Color.a = 1.0f;
+    output.Color.a = EncodeGBufferBaseColorAlpha(assetMaterial, 1.0f);
     return output;
 }
 

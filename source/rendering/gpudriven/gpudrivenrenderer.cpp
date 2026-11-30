@@ -2114,7 +2114,14 @@ namespace
         device->CreateShaderResourceView(
             inputs.TsrDetailHistory, nullptr,
             CD3DX12_CPU_DESCRIPTOR_HANDLE(cpuFirst, RendererState::g_kDISPLAY_DETAIL_HISTORY_SRV_OFFSET, increment));
+        device->CreateShaderResourceView(
+            inputs.InternalNormal, nullptr,
+            CD3DX12_CPU_DESCRIPTOR_HANDLE(cpuFirst, RendererState::g_kDISPLAY_DETAIL_NORMAL_SRV_OFFSET, increment));
+        device->CreateShaderResourceView(
+            inputs.InternalMaterial, nullptr,
+            CD3DX12_CPU_DESCRIPTOR_HANDLE(cpuFirst, RendererState::g_kDISPLAY_DETAIL_MATERIAL_SRV_OFFSET, increment));
         constants.Indices.x = first + RendererState::g_kDISPLAY_DETAIL_INPUT_SRV_OFFSET;
+        constants.Base.ConstantPadding = MaterialManager::GraphTime();
         if (MaterialManager::IsAnimatedGraphInUse())
         {
             constants.Indices.x |= kAnimatedGraphInUseBit;
@@ -2262,6 +2269,8 @@ namespace
             CD3DX12_RESOURCE_BARRIER::Transition(inputs.TsrPreviousHistory, computeRead, uav),
             CD3DX12_RESOURCE_BARRIER::Transition(inputs.TsrDetailHistory, computeRead, anyRead),
             CD3DX12_RESOURCE_BARRIER::Transition(inputs.InternalBaseColor, pixelRead, uav),
+            CD3DX12_RESOURCE_BARRIER::Transition(inputs.InternalNormal, pixelRead, anyRead),
+            CD3DX12_RESOURCE_BARRIER::Transition(inputs.InternalMaterial, pixelRead, anyRead),
             CD3DX12_RESOURCE_BARRIER::Transition(inputs.InternalEmission, pixelRead, uav),
             CD3DX12_RESOURCE_BARRIER::Transition(inputs.InternalDepth, pixelRead, uav),
             CD3DX12_RESOURCE_BARRIER::Transition(inputs.SceneLighting, pixelRead, anyRead),
@@ -2354,7 +2363,7 @@ bool GPUDrivenRenderer::ResolveDisplayMaterialDetail(ID3D12GraphicsCommandList* 
     data.VisibilityResolvedThisFrame = false;
     if (!commands || !data.Active || inputs.Strength <= 0.0f || !inputs.Output || !inputs.TsrHistory ||
         !inputs.TsrDetailHistory || !inputs.TsrPreviousHistory || !inputs.InternalBaseColor || !inputs.InternalEmission ||
-        !inputs.SceneLighting || !inputs.InternalDisplayColor)
+        !inputs.InternalNormal || !inputs.InternalMaterial || !inputs.SceneLighting || !inputs.InternalDisplayColor)
     {
         return false;
     }
@@ -2410,6 +2419,8 @@ bool GPUDrivenRenderer::ResolveDisplayMaterialDetail(ID3D12GraphicsCommandList* 
         CD3DX12_RESOURCE_BARRIER::Transition(inputs.TsrPreviousHistory,
                                              D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, uav),
         CD3DX12_RESOURCE_BARRIER::Transition(inputs.InternalBaseColor, pixelRead, uav),
+        CD3DX12_RESOURCE_BARRIER::Transition(inputs.InternalNormal, pixelRead, anyRead),
+        CD3DX12_RESOURCE_BARRIER::Transition(inputs.InternalMaterial, pixelRead, anyRead),
         CD3DX12_RESOURCE_BARRIER::Transition(inputs.InternalEmission, pixelRead, uav),
         CD3DX12_RESOURCE_BARRIER::Transition(inputs.Visibility, pixelRead, anyRead),
         CD3DX12_RESOURCE_BARRIER::Transition(inputs.SceneLighting, pixelRead, anyRead),

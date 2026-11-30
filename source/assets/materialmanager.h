@@ -19,6 +19,9 @@ struct MaterialRuntime
     array<int, static_cast<size_t>(MaterialTextureSlot::Count)> TextureDescriptors{-1, -1, -1, -1, -1, -1};
     int DisplacementTextureDescriptor = -1;
     std::filesystem::path DisplacementTexturePath;
+    // マテリアルグラフのライブ更新が、高さマップ（Displacement）を毎フレーム書き換えている（頂点が動く）
+    bool LiveDisplacement = false;
+    bool LiveBakedSurface = false;
     MaterialNoiseSources NoiseSources;
     MaterialComponent Binding;
     uint64_t Revision = 0;

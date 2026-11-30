@@ -33,7 +33,10 @@ class MaterialGraphCompiler
 {
   public:
     // targetNode==0 compiles Material Output; preview compilation visits only the chosen node's inputs.
-    static MaterialGraphProgram Generate(const MaterialGraph& graph, uint64_t targetNode = 0);
+    // includeAuxiliaryOutputs: Material Output の Shading / POM / Displacement 系 / Cave Void も
+    // EvaluateMaterialGraphAuxiliary として出力する（Generate HLSL での確認用。描画用のシェーダーには使わない）
+    static MaterialGraphProgram Generate(const MaterialGraph& graph, uint64_t targetNode = 0,
+                                         bool includeAuxiliaryOutputs = false);
     // Production shaders supply parameter/texture descriptors through the material texture heap.
     static MaterialGraphProgram GenerateGpu(const MaterialGraph& graph,
                                             const std::function<int(AssetHandle, MaterialSamplerType)>& resolve,
