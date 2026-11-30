@@ -1,0 +1,1625 @@
+{
+  "links": [
+    {
+      "id": 16,
+      "source": 11,
+      "target": 13
+    },
+    {
+      "id": 17,
+      "source": 4,
+      "target": 14
+    },
+    {
+      "id": 22,
+      "source": 2,
+      "target": 19
+    },
+    {
+      "id": 23,
+      "source": 15,
+      "target": 20
+    },
+    {
+      "id": 27,
+      "source": 21,
+      "target": 25
+    },
+    {
+      "id": 36,
+      "source": 31,
+      "target": 33
+    },
+    {
+      "id": 37,
+      "source": 4,
+      "target": 34
+    },
+    {
+      "id": 42,
+      "source": 2,
+      "target": 39
+    },
+    {
+      "id": 43,
+      "source": 35,
+      "target": 40
+    },
+    {
+      "id": 47,
+      "source": 41,
+      "target": 45
+    },
+    {
+      "id": 52,
+      "source": 26,
+      "target": 49
+    },
+    {
+      "id": 53,
+      "source": 46,
+      "target": 50
+    },
+    {
+      "id": 62,
+      "source": 57,
+      "target": 59
+    },
+    {
+      "id": 63,
+      "source": 4,
+      "target": 60
+    },
+    {
+      "id": 68,
+      "source": 2,
+      "target": 65
+    },
+    {
+      "id": 69,
+      "source": 61,
+      "target": 66
+    },
+    {
+      "id": 73,
+      "source": 67,
+      "target": 71
+    },
+    {
+      "id": 78,
+      "source": 51,
+      "target": 75
+    },
+    {
+      "id": 79,
+      "source": 72,
+      "target": 76
+    },
+    {
+      "id": 88,
+      "source": 83,
+      "target": 85
+    },
+    {
+      "id": 89,
+      "source": 4,
+      "target": 86
+    },
+    {
+      "id": 94,
+      "source": 2,
+      "target": 91
+    },
+    {
+      "id": 95,
+      "source": 87,
+      "target": 92
+    },
+    {
+      "id": 99,
+      "source": 93,
+      "target": 97
+    },
+    {
+      "id": 104,
+      "source": 77,
+      "target": 101
+    },
+    {
+      "id": 105,
+      "source": 98,
+      "target": 102
+    },
+    {
+      "id": 113,
+      "source": 103,
+      "target": 110
+    },
+    {
+      "id": 114,
+      "source": 108,
+      "target": 111
+    },
+    {
+      "id": 123,
+      "source": 118,
+      "target": 120
+    },
+    {
+      "id": 124,
+      "source": 4,
+      "target": 121
+    },
+    {
+      "id": 129,
+      "source": 2,
+      "target": 126
+    },
+    {
+      "id": 130,
+      "source": 122,
+      "target": 127
+    },
+    {
+      "id": 134,
+      "source": 128,
+      "target": 132
+    },
+    {
+      "id": 139,
+      "source": 112,
+      "target": 136
+    },
+    {
+      "id": 140,
+      "source": 133,
+      "target": 137
+    },
+    {
+      "id": 149,
+      "source": 144,
+      "target": 146
+    },
+    {
+      "id": 150,
+      "source": 4,
+      "target": 147
+    },
+    {
+      "id": 155,
+      "source": 2,
+      "target": 152
+    },
+    {
+      "id": 156,
+      "source": 148,
+      "target": 153
+    },
+    {
+      "id": 160,
+      "source": 154,
+      "target": 158
+    },
+    {
+      "id": 165,
+      "source": 138,
+      "target": 162
+    },
+    {
+      "id": 166,
+      "source": 159,
+      "target": 163
+    },
+    {
+      "id": 175,
+      "source": 170,
+      "target": 172
+    },
+    {
+      "id": 176,
+      "source": 4,
+      "target": 173
+    },
+    {
+      "id": 181,
+      "source": 2,
+      "target": 178
+    },
+    {
+      "id": 182,
+      "source": 174,
+      "target": 179
+    },
+    {
+      "id": 186,
+      "source": 180,
+      "target": 184
+    },
+    {
+      "id": 191,
+      "source": 164,
+      "target": 188
+    },
+    {
+      "id": 192,
+      "source": 185,
+      "target": 189
+    },
+    {
+      "id": 201,
+      "source": 196,
+      "target": 198
+    },
+    {
+      "id": 202,
+      "source": 4,
+      "target": 199
+    },
+    {
+      "id": 207,
+      "source": 2,
+      "target": 204
+    },
+    {
+      "id": 208,
+      "source": 200,
+      "target": 205
+    },
+    {
+      "id": 212,
+      "source": 206,
+      "target": 210
+    },
+    {
+      "id": 217,
+      "source": 190,
+      "target": 214
+    },
+    {
+      "id": 218,
+      "source": 211,
+      "target": 215
+    },
+    {
+      "id": 226,
+      "source": 216,
+      "target": 223
+    },
+    {
+      "id": 227,
+      "source": 221,
+      "target": 224
+    },
+    {
+      "id": 231,
+      "source": 7,
+      "target": 229
+    },
+    {
+      "id": 235,
+      "source": 225,
+      "target": 233
+    },
+    {
+      "id": 243,
+      "source": 230,
+      "target": 239
+    },
+    {
+      "id": 244,
+      "source": 234,
+      "target": 240
+    },
+    {
+      "id": 245,
+      "source": 237,
+      "target": 241
+    },
+    {
+      "id": 272,
+      "source": 242,
+      "target": 251
+    }
+  ],
+  "nodeNames": 2,
+  "nodes": [
+    {
+      "id": 1,
+      "inputs": [],
+      "kind": "Screen Position",
+      "name": "Screen Position",
+      "output": 2,
+      "position": [
+        -900.0,
+        0.0
+      ],
+      "size": [
+        400.0,
+        250.0
+      ],
+      "texture": "guid:0000000000000000",
+      "value": [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": 3,
+      "inputs": [],
+      "kind": "Scene Texel Size",
+      "name": "Scene Texel Size",
+      "output": 4,
+      "position": [
+        -900.0,
+        200.0
+      ],
+      "size": [
+        400.0,
+        250.0
+      ],
+      "texture": "guid:0000000000000000",
+      "value": [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": 5,
+      "inputs": [
+        6
+      ],
+      "kind": "Scene Texture",
+      "name": "Scene Texture",
+      "output": 7,
+      "position": [
+        0.0,
+        0.0
+      ],
+      "size": [
+        400.0,
+        250.0
+      ],
+      "texture": "guid:0000000000000000",
+      "value": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "comment": "元の色"
+    },
+    {
+      "id": 8,
+      "inputs": [
+        9,
+        10
+      ],
+      "kind": "Constant2Vector",
+      "name": "Offset",
+      "output": 11,
+      "position": [
+        -600.0,
+        300.0
+      ],
+      "size": [
+        400.0,
+        250.0
+      ],
+      "texture": "guid:0000000000000000",
+      "value": [
+        -1.0,
+        -1.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": 12,
+      "inputs": [
+        13,
+        14
+      ],
+      "kind": "Multiply",
+      "name": "Multiply",
+      "output": 15,
+      "position": [
+        -400.0,
+        300.0
+      ],
+      "size": [
+        400.0,
+        250.0
+      ],
+      "texture": "guid:0000000000000000",
+      "value": [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": 18,
+      "inputs": [
+        19,
+        20
+      ],
+      "kind": "Add",
+      "name": "Add",
+      "output": 21,
+      "position": [
+        -200.0,
+        300.0
+      ],
+      "size": [
+        400.0,
+        250.0
+      ],
+      "texture": "guid:0000000000000000",
+      "value": [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": 24,
+      "inputs": [
+        25
+      ],
+      "kind": "Scene Texture",
+      "name": "Scene Texture",
+      "output": 26,
+      "position": [
+        0.0,
+        300.0
+      ],
+      "size": [
+        400.0,
+        250.0
+      ],
+      "texture": "guid:0000000000000000",
+      "value": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": 28,
+      "inputs": [
+        29,
+        30
+      ],
+      "kind": "Constant2Vector",
+      "name": "Offset",
+      "output": 31,
+      "position": [
+        -600.0,
+        420.0
+      ],
+      "size": [
+        400.0,
+        250.0
+      ],
+      "texture": "guid:0000000000000000",
+      "value": [
+        0.0,
+        -1.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": 32,
+      "inputs": [
+        33,
+        34
+      ],
+      "kind": "Multiply",
+      "name": "Multiply",
+      "output": 35,
+      "position": [
+        -400.0,
+        420.0
+      ],
+      "size": [
+        400.0,
+        250.0
+      ],
+      "texture": "guid:0000000000000000",
+      "value": [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": 38,
+      "inputs": [
+        39,
+        40
+      ],
+      "kind": "Add",
+      "name": "Add",
+      "output": 41,
+      "position": [
+        -200.0,
+        420.0
+      ],
+      "size": [
+        400.0,
+        250.0
+      ],
+      "texture": "guid:0000000000000000",
+      "value": [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": 44,
+      "inputs": [
+        45
+      ],
+      "kind": "Scene Texture",
+      "name": "Scene Texture",
+      "output": 46,
+      "position": [
+        0.0,
+        420.0
+      ],
+      "size": [
+        400.0,
+        250.0
+      ],
+      "texture": "guid:0000000000000000",
+      "value": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": 48,
+      "inputs": [
+        49,
+        50
+      ],
+      "kind": "Add",
+      "name": "Add",
+      "output": 51,
+      "position": [
+        300.0,
+        420.0
+      ],
+      "size": [
+        400.0,
+        250.0
+      ],
+      "texture": "guid:0000000000000000",
+      "value": [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": 54,
+      "inputs": [
+        55,
+        56
+      ],
+      "kind": "Constant2Vector",
+      "name": "Offset",
+      "output": 57,
+      "position": [
+        -600.0,
+        540.0
+      ],
+      "size": [
+        400.0,
+        250.0
+      ],
+      "texture": "guid:0000000000000000",
+      "value": [
+        1.0,
+        -1.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": 58,
+      "inputs": [
+        59,
+        60
+      ],
+      "kind": "Multiply",
+      "name": "Multiply",
+      "output": 61,
+      "position": [
+        -400.0,
+        540.0
+      ],
+      "size": [
+        400.0,
+        250.0
+      ],
+      "texture": "guid:0000000000000000",
+      "value": [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": 64,
+      "inputs": [
+        65,
+        66
+      ],
+      "kind": "Add",
+      "name": "Add",
+      "output": 67,
+      "position": [
+        -200.0,
+        540.0
+      ],
+      "size": [
+        400.0,
+        250.0
+      ],
+      "texture": "guid:0000000000000000",
+      "value": [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": 70,
+      "inputs": [
+        71
+      ],
+      "kind": "Scene Texture",
+      "name": "Scene Texture",
+      "output": 72,
+      "position": [
+        0.0,
+        540.0
+      ],
+      "size": [
+        400.0,
+        250.0
+      ],
+      "texture": "guid:0000000000000000",
+      "value": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": 74,
+      "inputs": [
+        75,
+        76
+      ],
+      "kind": "Add",
+      "name": "Add",
+      "output": 77,
+      "position": [
+        300.0,
+        540.0
+      ],
+      "size": [
+        400.0,
+        250.0
+      ],
+      "texture": "guid:0000000000000000",
+      "value": [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": 80,
+      "inputs": [
+        81,
+        82
+      ],
+      "kind": "Constant2Vector",
+      "name": "Offset",
+      "output": 83,
+      "position": [
+        -600.0,
+        660.0
+      ],
+      "size": [
+        400.0,
+        250.0
+      ],
+      "texture": "guid:0000000000000000",
+      "value": [
+        -1.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": 84,
+      "inputs": [
+        85,
+        86
+      ],
+      "kind": "Multiply",
+      "name": "Multiply",
+      "output": 87,
+      "position": [
+        -400.0,
+        660.0
+      ],
+      "size": [
+        400.0,
+        250.0
+      ],
+      "texture": "guid:0000000000000000",
+      "value": [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": 90,
+      "inputs": [
+        91,
+        92
+      ],
+      "kind": "Add",
+      "name": "Add",
+      "output": 93,
+      "position": [
+        -200.0,
+        660.0
+      ],
+      "size": [
+        400.0,
+        250.0
+      ],
+      "texture": "guid:0000000000000000",
+      "value": [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": 96,
+      "inputs": [
+        97
+      ],
+      "kind": "Scene Texture",
+      "name": "Scene Texture",
+      "output": 98,
+      "position": [
+        0.0,
+        660.0
+      ],
+      "size": [
+        400.0,
+        250.0
+      ],
+      "texture": "guid:0000000000000000",
+      "value": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": 100,
+      "inputs": [
+        101,
+        102
+      ],
+      "kind": "Add",
+      "name": "Add",
+      "output": 103,
+      "position": [
+        300.0,
+        660.0
+      ],
+      "size": [
+        400.0,
+        250.0
+      ],
+      "texture": "guid:0000000000000000",
+      "value": [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": 106,
+      "inputs": [
+        107
+      ],
+      "kind": "Scene Texture",
+      "name": "Scene Texture",
+      "output": 108,
+      "position": [
+        0.0,
+        780.0
+      ],
+      "size": [
+        400.0,
+        250.0
+      ],
+      "texture": "guid:0000000000000000",
+      "value": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": 109,
+      "inputs": [
+        110,
+        111
+      ],
+      "kind": "Add",
+      "name": "Add",
+      "output": 112,
+      "position": [
+        300.0,
+        780.0
+      ],
+      "size": [
+        400.0,
+        250.0
+      ],
+      "texture": "guid:0000000000000000",
+      "value": [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": 115,
+      "inputs": [
+        116,
+        117
+      ],
+      "kind": "Constant2Vector",
+      "name": "Offset",
+      "output": 118,
+      "position": [
+        -600.0,
+        900.0
+      ],
+      "size": [
+        400.0,
+        250.0
+      ],
+      "texture": "guid:0000000000000000",
+      "value": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": 119,
+      "inputs": [
+        120,
+        121
+      ],
+      "kind": "Multiply",
+      "name": "Multiply",
+      "output": 122,
+      "position": [
+        -400.0,
+        900.0
+      ],
+      "size": [
+        400.0,
+        250.0
+      ],
+      "texture": "guid:0000000000000000",
+      "value": [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": 125,
+      "inputs": [
+        126,
+        127
+      ],
+      "kind": "Add",
+      "name": "Add",
+      "output": 128,
+      "position": [
+        -200.0,
+        900.0
+      ],
+      "size": [
+        400.0,
+        250.0
+      ],
+      "texture": "guid:0000000000000000",
+      "value": [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": 131,
+      "inputs": [
+        132
+      ],
+      "kind": "Scene Texture",
+      "name": "Scene Texture",
+      "output": 133,
+      "position": [
+        0.0,
+        900.0
+      ],
+      "size": [
+        400.0,
+        250.0
+      ],
+      "texture": "guid:0000000000000000",
+      "value": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": 135,
+      "inputs": [
+        136,
+        137
+      ],
+      "kind": "Add",
+      "name": "Add",
+      "output": 138,
+      "position": [
+        300.0,
+        900.0
+      ],
+      "size": [
+        400.0,
+        250.0
+      ],
+      "texture": "guid:0000000000000000",
+      "value": [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": 141,
+      "inputs": [
+        142,
+        143
+      ],
+      "kind": "Constant2Vector",
+      "name": "Offset",
+      "output": 144,
+      "position": [
+        -600.0,
+        1020.0
+      ],
+      "size": [
+        400.0,
+        250.0
+      ],
+      "texture": "guid:0000000000000000",
+      "value": [
+        -1.0,
+        1.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": 145,
+      "inputs": [
+        146,
+        147
+      ],
+      "kind": "Multiply",
+      "name": "Multiply",
+      "output": 148,
+      "position": [
+        -400.0,
+        1020.0
+      ],
+      "size": [
+        400.0,
+        250.0
+      ],
+      "texture": "guid:0000000000000000",
+      "value": [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": 151,
+      "inputs": [
+        152,
+        153
+      ],
+      "kind": "Add",
+      "name": "Add",
+      "output": 154,
+      "position": [
+        -200.0,
+        1020.0
+      ],
+      "size": [
+        400.0,
+        250.0
+      ],
+      "texture": "guid:0000000000000000",
+      "value": [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": 157,
+      "inputs": [
+        158
+      ],
+      "kind": "Scene Texture",
+      "name": "Scene Texture",
+      "output": 159,
+      "position": [
+        0.0,
+        1020.0
+      ],
+      "size": [
+        400.0,
+        250.0
+      ],
+      "texture": "guid:0000000000000000",
+      "value": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": 161,
+      "inputs": [
+        162,
+        163
+      ],
+      "kind": "Add",
+      "name": "Add",
+      "output": 164,
+      "position": [
+        300.0,
+        1020.0
+      ],
+      "size": [
+        400.0,
+        250.0
+      ],
+      "texture": "guid:0000000000000000",
+      "value": [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": 167,
+      "inputs": [
+        168,
+        169
+      ],
+      "kind": "Constant2Vector",
+      "name": "Offset",
+      "output": 170,
+      "position": [
+        -600.0,
+        1140.0
+      ],
+      "size": [
+        400.0,
+        250.0
+      ],
+      "texture": "guid:0000000000000000",
+      "value": [
+        0.0,
+        1.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": 171,
+      "inputs": [
+        172,
+        173
+      ],
+      "kind": "Multiply",
+      "name": "Multiply",
+      "output": 174,
+      "position": [
+        -400.0,
+        1140.0
+      ],
+      "size": [
+        400.0,
+        250.0
+      ],
+      "texture": "guid:0000000000000000",
+      "value": [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": 177,
+      "inputs": [
+        178,
+        179
+      ],
+      "kind": "Add",
+      "name": "Add",
+      "output": 180,
+      "position": [
+        -200.0,
+        1140.0
+      ],
+      "size": [
+        400.0,
+        250.0
+      ],
+      "texture": "guid:0000000000000000",
+      "value": [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": 183,
+      "inputs": [
+        184
+      ],
+      "kind": "Scene Texture",
+      "name": "Scene Texture",
+      "output": 185,
+      "position": [
+        0.0,
+        1140.0
+      ],
+      "size": [
+        400.0,
+        250.0
+      ],
+      "texture": "guid:0000000000000000",
+      "value": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": 187,
+      "inputs": [
+        188,
+        189
+      ],
+      "kind": "Add",
+      "name": "Add",
+      "output": 190,
+      "position": [
+        300.0,
+        1140.0
+      ],
+      "size": [
+        400.0,
+        250.0
+      ],
+      "texture": "guid:0000000000000000",
+      "value": [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": 193,
+      "inputs": [
+        194,
+        195
+      ],
+      "kind": "Constant2Vector",
+      "name": "Offset",
+      "output": 196,
+      "position": [
+        -600.0,
+        1260.0
+      ],
+      "size": [
+        400.0,
+        250.0
+      ],
+      "texture": "guid:0000000000000000",
+      "value": [
+        1.0,
+        1.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": 197,
+      "inputs": [
+        198,
+        199
+      ],
+      "kind": "Multiply",
+      "name": "Multiply",
+      "output": 200,
+      "position": [
+        -400.0,
+        1260.0
+      ],
+      "size": [
+        400.0,
+        250.0
+      ],
+      "texture": "guid:0000000000000000",
+      "value": [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": 203,
+      "inputs": [
+        204,
+        205
+      ],
+      "kind": "Add",
+      "name": "Add",
+      "output": 206,
+      "position": [
+        -200.0,
+        1260.0
+      ],
+      "size": [
+        400.0,
+        250.0
+      ],
+      "texture": "guid:0000000000000000",
+      "value": [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": 209,
+      "inputs": [
+        210
+      ],
+      "kind": "Scene Texture",
+      "name": "Scene Texture",
+      "output": 211,
+      "position": [
+        0.0,
+        1260.0
+      ],
+      "size": [
+        400.0,
+        250.0
+      ],
+      "texture": "guid:0000000000000000",
+      "value": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": 213,
+      "inputs": [
+        214,
+        215
+      ],
+      "kind": "Add",
+      "name": "Add",
+      "output": 216,
+      "position": [
+        300.0,
+        1260.0
+      ],
+      "size": [
+        400.0,
+        250.0
+      ],
+      "texture": "guid:0000000000000000",
+      "value": [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": 219,
+      "inputs": [
+        220
+      ],
+      "kind": "Constant",
+      "name": "1/9",
+      "output": 221,
+      "position": [
+        300.0,
+        1450.0
+      ],
+      "size": [
+        400.0,
+        250.0
+      ],
+      "texture": "guid:0000000000000000",
+      "value": [
+        0.1111111111111111,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": 222,
+      "inputs": [
+        223,
+        224
+      ],
+      "kind": "Multiply",
+      "name": "Multiply",
+      "output": 225,
+      "position": [
+        550.0,
+        1300.0
+      ],
+      "size": [
+        400.0,
+        250.0
+      ],
+      "texture": "guid:0000000000000000",
+      "value": [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": 228,
+      "inputs": [
+        229
+      ],
+      "kind": "Component Mask",
+      "name": "Component Mask",
+      "output": 230,
+      "position": [
+        300.0,
+        0.0
+      ],
+      "size": [
+        400.0,
+        250.0
+      ],
+      "texture": "guid:0000000000000000",
+      "value": [
+        1.0,
+        1.0,
+        1.0,
+        0.0
+      ]
+    },
+    {
+      "id": 232,
+      "inputs": [
+        233
+      ],
+      "kind": "Component Mask",
+      "name": "Component Mask",
+      "output": 234,
+      "position": [
+        750.0,
+        1300.0
+      ],
+      "size": [
+        400.0,
+        250.0
+      ],
+      "texture": "guid:0000000000000000",
+      "value": [
+        1.0,
+        1.0,
+        1.0,
+        0.0
+      ]
+    },
+    {
+      "id": 236,
+      "inputs": [],
+      "kind": "Scalar Parameter",
+      "name": "Intensity",
+      "output": 237,
+      "position": [
+        750.0,
+        600.0
+      ],
+      "size": [
+        400.0,
+        250.0
+      ],
+      "texture": "guid:0000000000000000",
+      "value": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": 238,
+      "inputs": [
+        239,
+        240,
+        241
+      ],
+      "kind": "Lerp",
+      "name": "Lerp",
+      "output": 242,
+      "position": [
+        1000.0,
+        0.0
+      ],
+      "size": [
+        400.0,
+        250.0
+      ],
+      "texture": "guid:0000000000000000",
+      "value": [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": 246,
+      "inputs": [
+        247,
+        248,
+        249,
+        250,
+        251,
+        252,
+        253,
+        254,
+        255,
+        256,
+        257,
+        258,
+        259,
+        260,
+        261,
+        262,
+        263,
+        264,
+        265,
+        266,
+        267,
+        268,
+        269,
+        270
+      ],
+      "kind": "Material Output",
+      "name": "Material Output",
+      "output": 271,
+      "position": [
+        1300.0,
+        0.0
+      ],
+      "size": [
+        400.0,
+        250.0
+      ],
+      "texture": "guid:0000000000000000",
+      "value": [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    }
+  ],
+  "settings": {
+    "materialMode": 0,
+    "surface": -1,
+    "cull": -1,
+    "shadingModel": -1,
+    "shadowMode": -1,
+    "alphaCutoff": -1.0,
+    "bakeResolution": 512,
+    "bakeTime": 0.0,
+    "autoBake": false,
+    "liveUpdate": false,
+    "runtimeEvaluation": false,
+    "realtimeDetail": false,
+    "solidSpace": 0,
+    "liveResolution": 256,
+    "liveRate": 30.0,
+    "materialDomain": 1,
+    "blendableLocation": 0,
+    "postLensEffects": false
+  },
+  "version": 1
+}

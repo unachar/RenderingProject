@@ -41,6 +41,7 @@
 #include <cctype>
 #include <DirectXCollision.h>
 #include <ImGuizmo.h>
+#include "postprocessmaterial.h"
 
 using namespace EditorWidgets;
 
@@ -895,6 +896,7 @@ void ImGuiManager::DrawInspectorWindow()
         {"Light / ライト", ComponentType::LIGHT},
         {"LOD Group", ComponentType::LOD, mesh || model},
         {"Material / マテリアル", ComponentType::MATERIAL},
+        {"NaturalScience / 物質・環境", ComponentTypeTraits<Science::NaturalScienceComponent>::value(), true},
         {"Niagara / パーティクル", ComponentType::NIAGARA},
         {"Physics / 物理", ComponentType::PHYSICS},
         {!sourceMaterial.empty() ? "Solid Chunks / OBJ をライブソリッドに変換" :
@@ -2759,6 +2761,7 @@ bool ImGuiManager::DrawRemovableComponentHeader(EntityID entity, ComponentType t
 
 void ImGuiManager::DrawComponentInspector(EntityID entity)
 {
+    DrawNaturalScienceInspector(entity);
     if (EditorWidgets::InspectorSection("コンポーネント"))
     {
         ImGui::Text("エンティティID: %u", entity);
@@ -3034,6 +3037,62 @@ void ImGuiManager::DrawComponentInspector(EntityID entity)
             {
                 post.Type = static_cast<PostProcessType>(clamp(type, 0, static_cast<int>(PostProcessType::COUNT) - 1));
                 changed = true;
+            }
+            // ポストプロセスマテリアル（UE の Post Process Materials。Material Domain = Post Process のマテリアル）
+            {
+                const filesystem::path shownMaterial = post.Material.empty()
+                                                           ? PostProcessMaterial::BuiltInMaterial(post.Type)
+                                                           : filesystem::u8path(post.Material);
+                const string label = post.Material.empty()
+                                         ? "（組み込み）" + shownMaterial.filename().string()
+                                         : shownMaterial.filename().string();
+                ImGui::Button((label + "##PostMaterial").c_str(),
+                              ImVec2(ImGui::GetContentRegionAvail().x * 0.55f, 0.0f));
+                ImGui::SetItemTooltip("Material Domain = Post Process のマテリアル（*.material）をドロップします。\n"
+                                      "空のときはポストプロセスの種類に対応する asset/PostEffect のマテリアルで描きます。\n"
+                                      "グラフを保存すると画面に反映されます。");
+                if (ImGui::BeginDragDropTarget())
+                {
+                    if (const auto* payload = ImGui::AcceptDragDropPayload("ASSET_PATH"))
+                    {
+                        if (payload->Data && payload->DataSize > 0)
+                        {
+                            const string dropped(static_cast<const char*>(payload->Data),
+                                                 strnlen_s(static_cast<const char*>(payload->Data), payload->DataSize));
+                            filesystem::path path = filesystem::u8path(dropped);
+                            error_code relativeError;
+                            const auto relative = filesystem::relative(path, filesystem::current_path(), relativeError);
+                            if (!relativeError && !relative.empty() && relative.native()[0] != L'.')
+                            {
+                                path = relative;
+                            }
+                            if (path.extension() == ".material")
+                            {
+                                post.Material = path.generic_string();
+                                changed = true;
+                            }
+                        }
+                    }
+                    ImGui::EndDragDropTarget();
+                }
+                ImGui::SameLine();
+                ImGui::TextUnformatted("ポストマテリアル");
+                if (!post.Material.empty())
+                {
+                    ImGui::SameLine();
+                    if (ImGui::SmallButton("解除##PostMaterial"))
+                    {
+                        post.Material.clear();
+                        changed = true;
+                    }
+                }
+                const string status = PostProcessMaterial::Status(shownMaterial);
+                if (!status.empty())
+                {
+                    const string firstLine = status.substr(0, status.find('\n'));
+                    ImGui::TextDisabled("%s", firstLine.c_str());
+                    ImGui::SetItemTooltip("%s", status.c_str());
+                }
             }
             float maxPostProcessIntensity;
             if (post.Type == PostProcessType::BLOOM)

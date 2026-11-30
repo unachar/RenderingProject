@@ -39,6 +39,11 @@ class MaterialGraphCompiler
                                             const std::function<int(AssetHandle, MaterialSamplerType)>& resolve,
                                             uint64_t targetNode = 0);
     static MaterialGraphProgram GenerateRuntime(const MaterialGraph& graph, uint64_t targetNode = 0);
+    // Material Domain = Post Process のグラフを画面全体のピクセルシェーダー用に生成する（PostProcessMaterial が使う）。
+    // テクスチャは GenerateGpu と同じくエンジンのテクスチャ表（LoadMaterialTexture）から読む。
+    // Scene Texture などは MG_PPSceneTexture / MG_PPViewSize / MG_PPTexelSize / MG_PPCameraParameter を呼ぶ
+    static MaterialGraphProgram GeneratePostProcess(const MaterialGraph& graph,
+                                                    const std::function<int(AssetHandle, MaterialSamplerType)>& resolve);
 };
 
 // ============================================================================

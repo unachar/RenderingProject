@@ -1,6 +1,8 @@
 #include "pch.h"
 #include "editorworkspace.h"
 #include "imguimanager.h"
+#include "materialsystem.h"
+#include "projectmanager.h"
 #include "renderprofiler.h"
 #include "science/chemistry/corrosion.h"
 #include "science/core/scienceengine.h"
@@ -8,12 +10,18 @@
 #include "science/gpu/simulationlod.h"
 #include "science/gpu/transportreference.h"
 #include "science/learning/autodiff.h"
+#include "science/matter/gasfield.h"
+#include "science/matter/mattersimulation.h"
 #include "science/matter/scientificmaterial.h"
+#include "science/matter/substances.h"
 #include "science/optics/geometricoptics.h"
 #include "science/optics/spectral.h"
 #include "science/core/unitsystem.h"
+#include "science/presentation/naturalscienceparameters.h"
+#include "science/presentation/sciencescenedisplay.h"
 
 #include <algorithm>
+#include <array>
 #include <cfloat>
 #include <chrono>
 #include <cmath>
@@ -21,6 +29,7 @@
 #include <future>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <vector>
 
 // ScienceStudio：Phase 1–6 の科学計算をまとめて操作・可視化・検証するウィンドウ。
@@ -364,11 +373,15 @@ namespace
         ImGui::SameLine();
         if (ImGui::Button("リセット###chemistry_reset"))
         {
-            ScienceEngine::Chemistry().RequestReset();
+            ScienceEngine::Chemistry().RequestPatternReset();
         }
         ImGui::SliderFloat("供給率 F", &scene.Feed, 0.0f, 0.1f, "%.4f", Clamp);
         ImGui::SliderFloat("除去率 k", &scene.Kill, 0.0f, 0.1f, "%.4f", Clamp);
         ImGui::SetItemTooltip("Pearson 1993 の相図：F 0.035 / k 0.060 で斑点の自己複製、F 0.04 / k 0.06 で縞、F 0.025 / k 0.05 で波。");
+        ImGui::SliderFloat("X 方向の流速", &scene.PatternFlowX, -1.0f, 1.0f, "%.2f", Clamp);
+        ImGui::SetItemTooltip("単位はセル / 無次元時間。濃度は格子の端から反対側へ回り込みます。");
+        ImGui::SliderFloat("Y 方向の流速", &scene.PatternFlowY, -1.0f, 1.0f, "%.2f", Clamp);
+        ImGui::SetItemTooltip("単位はセル / 無次元時間。濃度は格子の端から反対側へ回り込みます。");
         ImGui::SliderFloat("1 秒あたりの無次元時間", &scene.PatternTimePerSecond, 0.0f, 2000.0f, "%.0f", Clamp);
         ImGui::SliderInt("格子", &scene.PatternCells, 64, 256, "%d", Clamp);
         if (scene.ReactionDiffusionEnabled)
@@ -446,12 +459,43 @@ namespace
 
         static float filmNanometers = 300.0f;
         static float filmIndex = 1.33f;
-        ImGui::SliderFloat("膜の厚さ", &filmNanometers, 0.0f, 1500.0f, "%.0f nm", Clamp);
-        ImGui::SliderFloat("膜の屈折率", &filmIndex, 1.0f, 2.5f, "%.2f", Clamp);
-        const Rgb film = Spectral::ReflectanceColor([&](double wavelength) {
-            return Spectral::ThinFilmReflectance(wavelength, 1.0, filmIndex, filmNanometers, {1.0, 0.0});
-        });
-        ColorSwatch("空気中の膜（シャボン玉）", film);
+        static float incidenceDegrees = 0.0f;
+        static int polarization = 0;
+        static bool hasFilmSpectrum = false;
+        static Rgb filmColor{};
+        static std::array<float, 81> filmSpectrum{};
+        bool filmChanged = ImGui::SliderFloat("膜の厚さ", &filmNanometers, 0.0f, 1500.0f, "%.0f nm", Clamp);
+        filmChanged |= ImGui::SliderFloat("膜の屈折率", &filmIndex, 1.0f, 2.5f, "%.2f", Clamp);
+        filmChanged |= ImGui::SliderFloat("入射角（法線から）", &incidenceDegrees, 0.0f, 89.0f, "%.1f°", Clamp);
+        filmChanged |= ImGui::Combo("入射光の偏光", &polarization, "無偏光\0s 偏光\0p 偏光\0");
+        if (filmChanged || !hasFilmSpectrum)
+        {
+            const double incidenceRadians = incidenceDegrees * Units::Pi / 180.0;
+            const auto reflectance = [&](double wavelength) {
+                const auto polarized = Spectral::ThinFilmReflectanceAtAngle(wavelength, 1.0, filmIndex, filmNanometers,
+                                                                           {1.0, 0.0}, incidenceRadians);
+                switch (polarization)
+                {
+                    case 1:
+                        return polarized.S;
+                    case 2:
+                        return polarized.P;
+                    default:
+                        return 0.5 * (polarized.S + polarized.P);
+                }
+            };
+            filmColor = Spectral::ReflectanceColor(reflectance);
+            const double wavelengthRange = Spectral::MaximumWavelength - Spectral::MinimumWavelength;
+            for (size_t index = 0; index < filmSpectrum.size(); ++index)
+            {
+                const double wavelength = Spectral::MinimumWavelength + index * wavelengthRange / (filmSpectrum.size() - 1);
+                filmSpectrum[index] = static_cast<float>(100.0 * reflectance(wavelength));
+            }
+            hasFilmSpectrum = true;
+        }
+        ColorSwatch("空気中の膜の反射色", filmColor);
+        ImGui::PlotLines("反射率 (%)", filmSpectrum.data(), static_cast<int>(filmSpectrum.size()), 0, "380–780 nm", 0.0f,
+                         100.0f, ImVec2(0.0f, ImGui::GetFontSize() * 6.0f));
         ImGui::TextDisabled("BK7 の屈折率 n_d = %.5f（Sellmeier）", Spectral::Bk7RefractiveIndex(587.56));
 
         ImGui::SeparatorText("コースティクス（水面 → 水底の光子追跡）");
@@ -791,11 +835,587 @@ void ImGuiManager::DrawScienceStudioWindow()
         {
             if (ImGui::BeginTabItem(tab.Label))
             {
+                const bool sceneControlsTab = ScienceEngine::HasSceneSettings() &&
+                    (tab.Draw == DrawHeatTab || tab.Draw == DrawChemistryTab || tab.Draw == DrawGeologyTab ||
+                     tab.Draw == DrawFieldsTab || tab.Draw == DrawAstroBioTab || tab.Draw == DrawProfilerTab);
+                if (sceneControlsTab)
+                {
+                    ImGui::TextDisabled("このシーンの設定は NaturalScience の Inspector で変更できます。");
+                }
+                ImGui::BeginDisabled(sceneControlsTab);
                 tab.Draw();
+                ImGui::EndDisabled();
                 ImGui::EndTabItem();
             }
         }
         ImGui::EndTabBar();
     }
     ImGui::End();
+}
+
+namespace
+{
+    // Totals, conservation errors and a vertical slice of the shared gas field.
+    void DrawGasFieldDebug()
+    {
+        const Science::GasField* field = Science::MatterSimulation::SceneGasField();
+        ImGui::Separator();
+        if (!field)
+        {
+            ImGui::TextDisabled("気体場を構築できませんでした。物質の気相データと環境を確認してください。");
+            return;
+        }
+        const auto& d = field->Diagnostics();
+        const auto cells = field->Cells();
+        ImGui::Text("気体場 %d × %d × %d セル（%.3g m）  |  物理時間 %.1f s  |  刻み %.3g s", cells[0], cells[1], cells[2],
+            field->CellMeters(), d.SimulatedSeconds, d.StepSeconds);
+        ImGui::Text("質量 %.6g kg  |  凝縮物 %.4g kg  |  最大流速 %.3g m/s", d.MassKg, d.CondensateKg, d.MaximumSpeedMPerS);
+        ImGui::Text("質量保存誤差 %.3g kg（%.2g）", d.MassErrorKg, d.MassKg > 0.0 ? d.MassErrorKg / d.MassKg : 0.0);
+        ImGui::Text("エネルギー保存誤差 %.3g J（%.2g）", d.EnergyErrorJ,
+            d.EnergyJ != 0.0 ? d.EnergyErrorJ / std::abs(d.EnergyJ) : 0.0);
+        ImGui::TextDisabled("境界からの流入 %.4g kg  |  放出 %.4g kg  |  沈降による流出 %.4g kg", d.BoundaryMassKg,
+            d.SourceMassKg, d.PrecipitationMassKg);
+        if (d.DroppedSeconds > 0.0)
+        {
+            ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f), "予算超過で省略した物理時間 %.1f s", d.DroppedSeconds);
+        }
+
+        static int view = 0;
+        static int species = 0;
+        constexpr const char* views = "温度\0圧力\0密度\0速さ\0相対湿度（水）\0凝縮物\0凝縮物の氷の割合\0化学種\0";
+        ImGui::Combo("表示する場", &view, views);
+        const auto& list = field->Species();
+        if (view == static_cast<int>(Science::GasFieldView::Species) && !list.empty())
+        {
+            species = std::clamp(species, 0, static_cast<int>(list.size()) - 1);
+            if (ImGui::BeginCombo("化学種", list[species].Definition->Id.c_str()))
+            {
+                for (int index = 0; index < static_cast<int>(list.size()); ++index)
+                {
+                    if (ImGui::Selectable(list[index].Definition->Id.c_str(), index == species))
+                    {
+                        species = index;
+                    }
+                }
+                ImGui::EndCombo();
+            }
+        }
+        const Science::FieldSlice slice = field->Slice(static_cast<Science::GasFieldView>(view), static_cast<std::size_t>(species));
+        float minimum = 0.0f, maximum = 0.0f;
+        slice.Range(minimum, maximum);
+        ImGui::TextDisabled("中央の x–y 断面（上が +y）  %.4g 〜 %.4g %s", minimum, maximum, slice.Unit.c_str());
+        DrawFieldSlice("gas_field", slice, (std::min)(ImGui::GetContentRegionAvail().x, 320.0f));
+    }
+
+    bool DrawMatterInspector(EntityID entity, Science::MatterSettings& settings)
+    {
+        const auto number = [](const char* label, double& value, double low, double high, float speed = 0.1f) {
+            return ImGui::DragScalar(label, ImGuiDataType_Double, &value, speed, &low, &high, "%.6g",
+                ImGuiSliderFlags_AlwaysClamp);
+        };
+        const auto temperature = [&](const char* label, double& kelvin) {
+            double celsius = kelvin - 273.15;
+            if (!number(label, celsius, -272.15, 29726.85))
+            {
+                return false;
+            }
+            kelvin = celsius + 273.15;
+            return true;
+        };
+        const bool playing = ProjectManager::IsPlaying();
+        bool changed = false;
+        if (!ImGui::BeginTabBar("matterTabs", ImGuiTabBarFlags_FittingPolicyScroll))
+        {
+            return false;
+        }
+        if (ImGui::BeginTabItem("基本設定"))
+        {
+            ImGui::BeginDisabled(playing);
+            int role = static_cast<int>(settings.Role);
+            if (ImGui::Combo("役割", &role, "物質\0シーン環境\0局所環境\0"))
+            {
+                settings.Role = static_cast<Science::MatterRole>(role);
+                changed = true;
+            }
+            if (settings.Role == Science::MatterRole::Substance)
+            {
+                int phase = static_cast<int>(settings.InitialState);
+                if (ImGui::Combo("初期相", &phase, "固体\0液体\0気体\0"))
+                {
+                    settings.InitialState = static_cast<Science::MatterState>(phase);
+                    changed = true;
+                }
+                if (ImGui::BeginCombo("物質", settings.Substance.c_str()))
+                {
+                    for (const auto& substance : Science::SubstanceDatabase::MatterPresets())
+                    {
+                        const auto properties = Science::EvaluateProperties(substance, {}, settings.InitialState, 293.15, 101325.0);
+                        if (properties.SpecificHeatJPerKgK <= 0.0)
+                        {
+                            continue;
+                        }
+                        std::string label = substance.Id;
+                        if (substance.Id == "H2O")
+                        {
+                            constexpr const char* waterNames[] = {"Ice (H2O)", "Water (H2O)", "Water Vapor (H2O)"};
+                            label = waterNames[phase];
+                        }
+                        if (ImGui::Selectable(label.c_str(), substance.Id == settings.Substance))
+                        {
+                            settings.Substance = substance.Id;
+                            changed = true;
+                        }
+                    }
+                    ImGui::EndCombo();
+                }
+                changed |= number("質量 (kg) / 0で自動", settings.MassKg, 0.0, 1e12);
+                changed |= number("体積 (m³) / 0で形状から算出", settings.VolumeM3, 0.0, 1e12);
+            }
+            changed |= temperature("温度 (°C)", settings.TemperatureK);
+            changed |= number("圧力 (Pa)", settings.PressurePa, 1.0, 1e9, 10.0f);
+            if (settings.Role != Science::MatterRole::Substance)
+            {
+                const auto percent = [&](const char* label, double& fraction) {
+                    double value = fraction * 100.0;
+                    if (!number(label, value, 0.0, 100.0))
+                    {
+                        return false;
+                    }
+                    fraction = value / 100.0;
+                    return true;
+                };
+                changed |= percent("相対湿度 (%)", settings.RelativeHumidity);
+                changed |= percent("乾燥空気中の酸素 (mol%)", settings.OxygenMoleFraction);
+                changed |= number("気温減率 (K/km)", settings.LapseRateKPerKm, -50.0, 50.0, 0.05f);
+                float wind[3] = {static_cast<float>(settings.WindMPerS[0]), static_cast<float>(settings.WindMPerS[1]),
+                                 static_cast<float>(settings.WindMPerS[2])};
+                if (ImGui::DragFloat3("風 (m/s)", wind, 0.1f, -100.0f, 100.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp))
+                {
+                    settings.WindMPerS = {wind[0], wind[1], wind[2]};
+                    changed = true;
+                }
+                if (settings.Role == Science::MatterRole::GlobalEnvironment)
+                {
+                    changed |= number("物理時間の倍率", settings.TimeScale, 0.0, 3600.0, 0.1f);
+                }
+                ImGui::TextDisabled(settings.Role == Science::MatterRole::GlobalEnvironment ?
+                    "シーン環境は開いた大気です。物質との交換後も設定した状態に保たれます。" :
+                    "局所環境はこの範囲の気体です。内側の物質と熱・物質を交換して状態が変わります。");
+            }
+            ImGui::EndDisabled();
+            ImGui::EndTabItem();
+        }
+        if (settings.Role == Science::MatterRole::Substance)
+        {
+            if (ImGui::BeginTabItem("組成"))
+            {
+                ImGui::BeginDisabled(playing);
+                ImGui::TextDisabled("各質量比は合計で正規化されます。");
+                for (std::size_t index = 0; index < settings.Composition.size(); ++index)
+                {
+                    auto& entry = settings.Composition[index];
+                    ImGui::PushID(static_cast<int>(index));
+                    int phase = std::clamp(entry.PhaseOverride, -1, 2) + 1;
+                    if (ImGui::Combo("初期相", &phase, "基本設定に従う\0固体\0液体\0気体\0"))
+                    {
+                        entry.PhaseOverride = phase - 1;
+                        changed = true;
+                    }
+                    const auto initialPhase = phase == 0 ? settings.InitialState : static_cast<Science::MatterState>(phase - 1);
+                    if (ImGui::BeginCombo("化学種", entry.Id.c_str()))
+                    {
+                        for (const auto& definition : Science::SubstanceDatabase::MatterPresets())
+                        {
+                            if (definition.Composition.empty() &&
+                                definition.Phases[static_cast<std::size_t>(initialPhase)].SpecificHeatJPerKgK > 0.0 &&
+                                ImGui::Selectable(definition.Id.c_str(), definition.Id == entry.Id))
+                            {
+                                entry.Id = definition.Id;
+                                changed = true;
+                            }
+                        }
+                        ImGui::EndCombo();
+                    }
+                    changed |= number("質量比", entry.MassFraction, 0.0, 1.0, 0.001f);
+                    const bool remove = ImGui::Button("削除");
+                    ImGui::PopID();
+                    if (remove)
+                    {
+                        settings.Composition.erase(settings.Composition.begin() + index);
+                        changed = true;
+                        break;
+                    }
+                }
+                if (ImGui::Button(settings.Composition.empty() ? "プリセットを編集" : "化学種を追加"))
+                {
+                    const auto* preset = Science::SubstanceDatabase::FindMatterPreset(settings.Substance);
+                    if (settings.Composition.empty() && preset && !preset->Composition.empty())
+                    {
+                        settings.Composition = preset->Composition;
+                    }
+                    else
+                    {
+                        settings.Composition.push_back({settings.Substance, settings.Composition.empty() ? 1.0 : 0.0});
+                    }
+                    changed = true;
+                }
+                if (!settings.Composition.empty() && ImGui::Button("プリセットに戻す"))
+                {
+                    settings.Composition.clear();
+                    changed = true;
+                }
+                ImGui::EndDisabled();
+                ImGui::EndTabItem();
+            }
+            if (ImGui::BeginTabItem("化学反応"))
+            {
+                ImGui::BeginDisabled(playing);
+                changed |= ImGui::Checkbox("化学反応を有効化", &settings.Chemistry);
+                ImGui::EndDisabled();
+                if (const auto* sample = Science::MatterSimulation::Sample(entity))
+                {
+                    ImGui::Text("反応進行速度の合計 %.6g mol/s", sample->ReactionRateMolPerS);
+                }
+                ImGui::EndTabItem();
+            }
+            if (ImGui::BeginTabItem("物性"))
+            {
+                ImGui::BeginDisabled(playing);
+                ImGui::TextDisabled("0 はプリセット値を使用");
+                changed |= number("密度 (kg/m³)", settings.DensityKgM3, 0.0, 1e6);
+                changed |= number("比熱容量 (J/kg/K)", settings.SpecificHeatJPerKgK, 0.0, 1e6);
+                changed |= number("熱伝導率 (W/m/K)", settings.ConductivityWPerMK, 0.0, 1e5);
+                if (settings.InitialState != Science::MatterState::Gas)
+                {
+                    changed |= number("熱膨張係数 (1/K)", settings.ExpansionPerK, -1.0, 1.0, 0.000001f);
+                    changed |= number("放射率", settings.Emissivity, 0.0, 1.0, 0.001f);
+                }
+                ImGui::EndDisabled();
+                ImGui::EndTabItem();
+            }
+            if (ImGui::BeginTabItem("熱・相転移"))
+            {
+                ImGui::BeginDisabled(playing);
+                changed |= ImGui::Checkbox("熱計算", &settings.Thermal);
+                changed |= ImGui::Checkbox("接触する物質と熱・物質を交換", &settings.Interaction);
+                changed |= ImGui::Checkbox("相転移", &settings.PhaseTransition);
+                changed |= number("外部からの加熱 (W)", settings.HeatingW, -1e12, 1e12, 10.0f);
+                changed |= number("環境との熱伝達率 (W/m²/K)", settings.ConvectionWPerM2K, 0.0, 1e5);
+                changed |= number("融点 (K) / 0で自動", settings.MeltingK, 0.0, 30000.0);
+                changed |= number("標準圧力での沸点 (K) / 0で自動", settings.BoilingK, 0.0, 30000.0);
+                changed |= number("融解潜熱 (J/kg) / 0で自動", settings.FusionJPerKg, 0.0, 1e9, 10.0f);
+                changed |= number("気化潜熱 (J/kg) / 0で自動", settings.VaporizationJPerKg, 0.0, 1e9, 10.0f);
+                ImGui::EndDisabled();
+                ImGui::EndTabItem();
+            }
+            if (settings.InitialState != Science::MatterState::Solid && ImGui::BeginTabItem("物質移動"))
+            {
+                ImGui::BeginDisabled(playing);
+                changed |= number("拡散係数 (m²/s)", settings.DiffusivityM2PerS, -1.0, 10.0, 0.000001f);
+                ImGui::TextDisabled("負の値で自動選択。液体の混合には両方に正の値を設定します。");
+                ImGui::EndDisabled();
+                ImGui::EndTabItem();
+            }
+            if (settings.InitialState == Science::MatterState::Gas && ImGui::BeginTabItem("ボリューム"))
+            {
+                auto& volume = settings.GasVolume;
+                ImGui::BeginDisabled(playing);
+                changed |= ImGui::Checkbox("3D の気体場で計算", &volume.Enabled);
+                ImGui::BeginDisabled(!volume.Enabled);
+                int mode = static_cast<int>(volume.Mode);
+                if (ImGui::Combo("領域モード", &mode, "初期分布\0境界内\0開いた領域\0放出源\0"))
+                {
+                    volume.Mode = static_cast<Science::GasVolumeMode>(mode);
+                    volume.OpenBoundary = volume.Mode != Science::GasVolumeMode::Bounded;
+                    changed = true;
+                }
+                constexpr const char* modeHelp[] = {
+                    "Entity の範囲を初期の気体分布にし、周囲の空間まで計算します。",
+                    "Entity の範囲だけを計算します。",
+                    "Entity の範囲だけを計算し、面を通して環境と気体が出入りします。",
+                    "初期分布に加えて、Entity の範囲から気体を放出し続けます。"};
+                ImGui::TextDisabled("%s", modeHelp[std::clamp(mode, 0, 3)]);
+                const bool expands = volume.Mode == Science::GasVolumeMode::Initial || volume.Mode == Science::GasVolumeMode::Emitter;
+                if (expands)
+                {
+                    changed |= number("計算領域の倍率", volume.DomainScale, 1.0, 16.0, 0.05f);
+                }
+                if (volume.Mode != Science::GasVolumeMode::Bounded)
+                {
+                    changed |= ImGui::Checkbox("計算領域の面を環境に開く", &volume.OpenBoundary);
+                }
+                if (volume.Mode == Science::GasVolumeMode::Emitter)
+                {
+                    changed |= number("放出量 (kg/s)", volume.EmissionKgPerS, 0.0, 1e6, 0.001f);
+                }
+                changed |= ImGui::SliderInt("解像度（最長辺のセル数）", &volume.Resolution, 8, 96, "%d", ImGuiSliderFlags_AlwaysClamp);
+                double radiusMicrometers = volume.ParticleRadiusM * 1e6;
+                if (number("凝縮粒子の半径 (µm)", radiusMicrometers, 0.1, 10000.0))
+                {
+                    volume.ParticleRadiusM = radiusMicrometers * 1e-6;
+                    changed = true;
+                }
+                changed |= number("1 フレームの計算予算 (ms)", volume.BudgetMilliseconds, 0.5, 100.0);
+                if (settings.Substance == "Air" && settings.Composition.empty())
+                {
+                    double humidity = settings.RelativeHumidity * 100.0;
+                    if (number("相対湿度 (%)", humidity, 0.0, 100.0))
+                    {
+                        settings.RelativeHumidity = humidity / 100.0;
+                        changed = true;
+                    }
+                    double oxygen = settings.OxygenMoleFraction * 100.0;
+                    if (number("乾燥空気中の酸素 (mol%)", oxygen, 0.0, 100.0))
+                    {
+                        settings.OxygenMoleFraction = oxygen / 100.0;
+                        changed = true;
+                    }
+                }
+                ImGui::TextDisabled("シーンの Gas はひとつの共有格子で計算します。解像度と境界は格子全体で共通です。");
+                ImGui::EndDisabled();
+                ImGui::EndDisabled();
+                ImGui::EndTabItem();
+            }
+            if (ImGui::BeginTabItem("計算状態"))
+            {
+                if (const auto* sample = Science::MatterSimulation::Sample(entity))
+                {
+                    ImGui::Text("温度 %.2f °C  |  圧力 %.1f Pa", sample->TemperatureK - 273.15, sample->PressurePa);
+                    ImGui::Text("質量 %.6g kg  |  密度 %.6g kg/m³", sample->MassKg, sample->DensityKgM3);
+                    ImGui::Text("体積 %.6g m³  |  エンタルピー %.6g J", sample->VolumeM3, sample->EnthalpyJ);
+                    ImGui::Text("正味熱流 %.6g W", sample->HeatFlowW);
+                    constexpr const char* phaseNames[] = {"固体", "液体", "気体"};
+                    for (std::size_t index = 0; index < sample->PhaseMassKg.size(); ++index)
+                    {
+                        ImGui::Text("%s %.6g kg", phaseNames[index], sample->PhaseMassKg[index]);
+                    }
+                    ImGui::Separator();
+                    for (const auto& species : sample->Species)
+                    {
+                        const double fraction = species.MassKg / sample->MassKg;
+                        ImGui::Text("%.*s  %.6g kg  (%.2f%%)", static_cast<int>(species.Id.size()), species.Id.data(),
+                            species.MassKg, fraction * 100.0);
+                    }
+                    if (playing)
+                    {
+                        const auto& balance = Science::MatterSimulation::LastBalance();
+                        ImGui::Separator();
+                        ImGui::Text("シーン全体、直近の計算ステップ");
+                        ImGui::Text("質量収支の残差 %.3g kg", balance.MassResidualKg);
+                        ImGui::Text("エンタルピー収支の残差 %.3g J", balance.EnthalpyResidualJ);
+                        if (balance.DroppedSeconds > 0.0)
+                        {
+                            ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f), "計算が追いつかず省略した物理時間 %.1f s",
+                                balance.DroppedSeconds);
+                        }
+                    }
+                    if (Science::MatterSimulation::UsesGasField(settings))
+                    {
+                        DrawGasFieldDebug();
+                    }
+                }
+                else if (Science::MatterSimulation::UsesGasField(settings))
+                {
+                    ImGui::TextUnformatted("気体場は再生中に計算します。");
+                }
+                else
+                {
+                    ImGui::TextUnformatted("Transformと初期相に対応する物質を設定してください。");
+                }
+                ImGui::EndTabItem();
+            }
+            if (ImGui::BeginTabItem("描画"))
+            {
+                ImGui::BeginDisabled(playing);
+                changed |= ImGui::Checkbox("GPU駆動描画に熱放射と酸化色を反映", &settings.RenderSurface);
+                ImGui::BeginDisabled(!settings.RenderSurface);
+                changed |= number("熱放射の表示倍率", settings.ThermalEmissionGain, 0.0, 100.0, 0.01f);
+                ImGui::EndDisabled();
+                ImGui::EndDisabled();
+                ImGui::EndTabItem();
+            }
+        }
+        else
+        {
+            if (ImGui::BeginTabItem("放射"))
+            {
+                ImGui::BeginDisabled(playing);
+                changed |= number("日射 (W/m²)", settings.SolarWPerM2, 0.0, 1e6);
+                ImGui::EndDisabled();
+                ImGui::EndTabItem();
+            }
+            if (ImGui::BeginTabItem("計算状態"))
+            {
+                const auto* sample = Science::MatterSimulation::Sample(entity);
+                if (sample && sample->MassKg > 0.0)
+                {
+                    double moles = 0.0;
+                    double waterMoles = 0.0;
+                    for (const auto& species : sample->Species)
+                    {
+                        const auto* definition = Science::SubstanceDatabase::FindMatterPreset(std::string(species.Id));
+                        const double amount = definition && definition->MolarMassKg > 0.0 ? species.MassKg / definition->MolarMassKg : 0.0;
+                        moles += amount;
+                        waterMoles += species.Id == "H2O" ? amount : 0.0;
+                    }
+                    const double saturation = Science::MatterSimulation::SaturationPressure("H2O", sample->TemperatureK);
+                    const double vaporPressure = moles > 0.0 ? sample->PressurePa * waterMoles / moles : 0.0;
+                    ImGui::Text("温度 %.2f °C  |  圧力 %.1f Pa", sample->TemperatureK - 273.15, sample->PressurePa);
+                    ImGui::Text("水蒸気圧 %.1f Pa  |  相対湿度 %.1f %%", vaporPressure,
+                        saturation > 0.0 ? 100.0 * vaporPressure / saturation : 0.0);
+                    ImGui::Text("質量 %.6g kg  |  体積 %.6g m³", sample->MassKg, sample->VolumeM3);
+                    ImGui::Separator();
+                    for (const auto& species : sample->Species)
+                    {
+                        const auto* definition = Science::SubstanceDatabase::FindMatterPreset(std::string(species.Id));
+                        const double amount = definition && definition->MolarMassKg > 0.0 ? species.MassKg / definition->MolarMassKg : 0.0;
+                        ImGui::Text("%.*s  %.6g kg  (%.4f mol%%)", static_cast<int>(species.Id.size()), species.Id.data(),
+                            species.MassKg, moles > 0.0 ? 100.0 * amount / moles : 0.0);
+                    }
+                    if (settings.Role == Science::MatterRole::GlobalEnvironment)
+                    {
+                        ImGui::TextDisabled("表示は各計算ステップの開始時に設定値へ戻した後、物質と交換した直後の状態です。");
+                    }
+                }
+                else
+                {
+                    ImGui::TextUnformatted("組成に対応する物質を設定してください。");
+                }
+                ImGui::EndTabItem();
+            }
+        }
+        ImGui::EndTabBar();
+        return changed;
+    }
+}
+
+void ImGuiManager::DrawNaturalScienceInspector(EntityID entity)
+{
+    const auto type = ComponentTypeTraits<NaturalScienceComponent>::value();
+    if (!ComponentManager::HasComponent<NaturalScienceComponent>(entity) ||
+        !DrawRemovableComponentHeader(entity, type, "NaturalScience"))
+    {
+        return;
+    }
+
+    ImGui::PushID("NaturalScience");
+    auto& component = ComponentManager::GetComponentUnchecked<NaturalScienceComponent>(entity);
+    const auto before = component;
+    if (!component.LaboratoryDisplay)
+    {
+        ImGui::BeginDisabled(ProjectManager::IsPlaying());
+        bool changed = ImGui::Checkbox("シミュレーションを有効化", &component.Enabled);
+        ImGui::EndDisabled();
+        changed |= DrawMatterInspector(entity, component.Matter);
+        if (changed)
+        {
+            auto snapshot = CaptureEntity(entity);
+            snapshot.NaturalScience = before;
+            BeginUndoCapture(entity, snapshot);
+        }
+        ImGui::PopID();
+        return;
+    }
+    ImGui::BeginDisabled(ProjectManager::IsPlaying());
+    bool changed = ImGui::Checkbox("このシーンで自然現象を制御", &component.Enabled);
+    if (ImGui::BeginTabBar("parameters", ImGuiTabBarFlags_FittingPolicyScroll))
+    {
+        if (ImGui::BeginTabItem("表示面"))
+        {
+            static std::size_t output = 0;
+            if (ImGui::BeginCombo("現象", ScienceSceneDisplay::OutputName(output)))
+            {
+                for (std::size_t index = 0; index < ScienceSceneDisplay::OutputCount(); ++index)
+                {
+                    if (ImGui::Selectable(ScienceSceneDisplay::OutputName(index), index == output))
+                    {
+                        output = index;
+                    }
+                }
+                ImGui::EndCombo();
+            }
+            if (ImGui::Button("シーンに表示面を追加"))
+            {
+                FinalizeUndoCaptureIfIdle(true);
+                auto controllerBefore = CaptureEntity(entity);
+                float nextX = 0.0f;
+                ComponentManager::ForEachComponent<MaterialComponent>([&](EntityID existing, const MaterialComponent& material) {
+                    if (ScienceSceneDisplay::IsOutputTexture(material.TexturePath) &&
+                        ComponentManager::HasComponent<TransformComponent>(existing))
+                    {
+                        const auto& transform = ComponentManager::GetComponentUnchecked<TransformComponent>(existing);
+                        nextX = std::max(nextX, transform.Position.x + 1.25f);
+                    }
+                });
+                const EntityID display = CreatePrimitiveEntity(ScienceSceneDisplay::OutputName(output), ObjectType::QUAD);
+                if (display != g_kINVALID_ENTITY)
+                {
+                    MaterialSystem::SetTexture(display, ScienceSceneDisplay::OutputPath(output).c_str());
+                    auto& material = ComponentManager::GetComponentUnchecked<MaterialComponent>(display);
+                    material.ShaderClass = ShaderClass::Unlit;
+                    material.AssetCull = MaterialCull::None;
+                    material.DoubleSided = true;
+                    auto& transform = ComponentManager::GetComponentUnchecked<TransformComponent>(display);
+                    transform.Position = {nextX, 0.75f, 0.0f};
+                    transform.IsDirty = true;
+                    ScienceSceneDisplay::EnableOutput(component, output);
+                    EntitySnapshot created;
+                    created.Entity = display;
+                    created.WasAlive = false;
+                    PushUndoGroup({controllerBefore, created});
+                }
+            }
+            if (ImGui::Button("シミュレーションを初期状態に戻す"))
+            {
+                ScienceSceneDisplay::RestartScene();
+            }
+            ImGui::EndTabItem();
+        }
+        VisitNaturalScienceParameters(component, [&](const char*, const char* label, auto fields) {
+            if (!ImGui::BeginTabItem(label))
+            {
+                return;
+            }
+            fields([&](const char*, const char* name, auto& value, auto... range) {
+                using Value = std::remove_reference_t<decltype(value)>;
+                if constexpr (std::is_same_v<Value, bool>)
+                {
+                    changed |= ImGui::Checkbox(name, &value);
+                }
+                else if constexpr (std::is_same_v<Value, uint32_t>)
+                {
+                    changed |= ImGui::InputScalar(name, ImGuiDataType_U32, &value);
+                }
+                else if constexpr (std::is_same_v<Value, MaterialId>)
+                {
+                    const auto previous = value;
+                    MaterialCombo(name, value);
+                    changed |= previous != value;
+                }
+                else if constexpr (std::is_same_v<Value, int>)
+                {
+                    changed |= ImGui::SliderInt(name, &value, range..., Clamp);
+                }
+                else if constexpr (std::is_same_v<Value, double>)
+                {
+                    const auto [minimum, maximum, format] = std::tuple{range...};
+                    changed |= ImGui::SliderScalar(name, ImGuiDataType_Double, &value, &minimum, &maximum, format, Clamp);
+                }
+                else
+                {
+                    changed |= ImGui::SliderFloat(name, &value, range..., Clamp);
+                }
+            });
+            ImGui::EndTabItem();
+        });
+        ImGui::EndTabBar();
+    }
+    ImGui::EndDisabled();
+    if (changed)
+    {
+        auto snapshot = CaptureEntity(entity);
+        snapshot.NaturalScience = before;
+        BeginUndoCapture(entity, snapshot);
+    }
+    ImGui::PopID();
 }

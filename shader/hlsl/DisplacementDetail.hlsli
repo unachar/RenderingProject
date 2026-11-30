@@ -350,6 +350,7 @@ float DisplacementRealtimeTap(uint programSlot, float2 uv, SamplerState material
     MaterialGraphVmInput input;
     input.FaceSign = 1;
     input.DepthSeparation = 1e20f;
+    input.MatterProperties = 0;
     input.WorldPos = float3(uv.x * 2 - 1, 1 - uv.y * 2, 0);
     input.Normal = float3(0, 0, -1);
     input.CameraPos = input.WorldPos + float3(0, 0, -3);

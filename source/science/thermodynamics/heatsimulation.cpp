@@ -110,6 +110,8 @@ namespace Science
         environment.RelativeHumidity = m_Atmosphere.SurfaceRelativeHumidityPercent / 100.0;
         environment.ConvectionCoefficient = settings.ConvectionCoefficient;
         environment.SolarIrradiance = settings.SolarIrradiance;
+        environment.Radiation = settings.Radiation;
+        environment.Evaporation = settings.Evaporation;
         const double seconds = m_QueuedSeconds;
         const bool reset = m_ResetRequested;
         m_Job.Start([this, settings, environment, seconds, reset] {
@@ -138,7 +140,8 @@ namespace Science
         }
         const double advanced = m_Grid.Advance(seconds, environment, MaxStepsPerUpdate);
         m_DroppedSeconds += std::max(seconds - advanced, 0.0);
-        return {m_Grid.TemperatureSlice(center), m_Grid.LiquidSlice(center), m_Grid.Energy().Current(),
+        return {m_Grid.TemperatureSlice(center), m_Grid.LiquidSlice(center), m_Grid.MoistureSlice(center, false),
+                m_Grid.MoistureSlice(center, true), m_Grid.Energy().Current(),
                 m_Grid.Water().Current(), m_DroppedSeconds};
     }
 }

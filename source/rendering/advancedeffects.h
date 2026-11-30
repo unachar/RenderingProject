@@ -28,6 +28,7 @@
 #include "light.h"
 #include "sun.h"
 #include "cloud/cloudrenderer.h"
+#include "gasvolumetexture.h"
 #include "megalights.h"
 #include "lightingresources.h"
 #include "texturemanager.h"
@@ -101,6 +102,12 @@ class AdvancedEffects final
     static bool IsFroxelFogActive()
     {
         return s_Available && s_Settings.FroxelFog;
+    }
+
+    // フロクセルのパスを動かすか（ユーザーのフォグ設定、または NaturalScience の気体場）。
+    static bool FogPassNeeded()
+    {
+        return s_Settings.FroxelFog || GasVolumeTexture::Wanted();
     }
 
     static float GetLastExposure()
@@ -258,6 +265,7 @@ class AdvancedEffects final
         s_Integrated.Reset();
         s_PostA.Reset();
         s_PostB.Reset();
+        GasVolumeTexture::Shutdown();
         s_BloomAvailable = false;
         s_BloomRoot.Reset();
         s_BloomDownPso.Reset();
@@ -286,9 +294,9 @@ class AdvancedEffects final
         const bool bloom = (quality.DualBloom && s_BloomRequested) || quality.LensFlare || quality.SunFlare || weather ||
                            quality.Diffusion;
         const bool lens = s_Settings.HalfResolutionLens && (s_Settings.MotionBlur || s_Settings.DepthOfField);
-        const bool any = s_Settings.FroxelFog || s_Settings.AutoExposure || s_Settings.MotionBlur ||
+        const bool any = FogPassNeeded() || s_Settings.AutoExposure || s_Settings.MotionBlur ||
                          s_Settings.DepthOfField || bloom;
-        const bool releaseFog = !s_Settings.FroxelFog && s_Froxels[0];
+        const bool releaseFog = !FogPassNeeded() && s_Froxels[0];
         const bool releaseBloom = !bloom && s_BloomDown;
         const bool releaseLens = !lens && s_HalfLens[0];
         const bool releasePost = !any && s_PostA;
@@ -337,7 +345,10 @@ class AdvancedEffects final
                         ID3D12Resource* velocity, UINT frameIndex)
     {
         const Settings& settings = s_Settings;
-        const bool fog = settings.FroxelFog;
+        // The froxel pass also runs for the NaturalScience gas field alone; the atmosphere and local fog then
+        // contribute nothing, so the per-pixel atmosphere pass keeps drawing the sky as before.
+        const bool gasOnly = !settings.FroxelFog && GasVolumeTexture::Wanted();
+        const bool fog = settings.FroxelFog || gasOnly;
         const bool exposure = settings.AutoExposure;
         const bool motionBlur = settings.MotionBlur && velocity;
         const bool dof = settings.DepthOfField;
@@ -373,9 +384,13 @@ class AdvancedEffects final
         ++s_Frame;
         const UINT current = s_Frame & 1u;
         // M6：グリッドがフォグ用に構築されていれば、グリッドのライトはフォグでも MegaLights が受け持つ
-        s_MegaLightsFog = fog && MegaLights::IsVolumetricGridActive();
+        s_MegaLightsFog = settings.FroxelFog && MegaLights::IsVolumetricGridActive();
+        if (fog)
+        {
+            GasVolumeTexture::Upload(s_Device.Get(), commands);
+        }
         const UINT lightCount = UploadLights(slot);
-        UploadConstants(slot, lightCount, fog, exposure, motionBlur, dof);
+        UploadConstants(slot, lightCount, fog, gasOnly, exposure, motionBlur, dof);
         WriteDescriptors(slot, scene, depth, velocity ? velocity : depth, current);
 
         ID3D12DescriptorHeap* heaps[] = {s_Heap.Get()};
@@ -550,6 +565,8 @@ class AdvancedEffects final
         XMUINT4 Features;
         XMFLOAT4 LocalFogData0[kMaxLocalFog], LocalFogData1[kMaxLocalFog], LocalFogColor[kMaxLocalFog];
         XMUINT4 MegaLightsFog; // x: MegaLights のグリッドを使う, y: フロクセルあたりのサンプル数
+        XMFLOAT4 GasVolumeMin; // NaturalScience の気体場：xyz = 範囲の最小（ワールド）、w = 有効フラグ
+        XMFLOAT4 GasVolumeMax; // xyz = 範囲の最大（ワールド）、w = 凝縮物の非対称因子 g
     };
 
     static constexpr UINT kDisabledCloudOffset = (sizeof(Constants) + 255u) & ~255u;
@@ -1209,7 +1226,7 @@ class AdvancedEffects final
         const bool sceneChanged =
             width != s_Width || height != s_Height || format != s_Format || aliasRequested != s_AliasRequested;
         const bool froxelChanged =
-            s_Settings.FroxelFog &&
+            FogPassNeeded() &&
             (froxels.x != s_FroxelExtent.x || froxels.y != s_FroxelExtent.y || froxels.z != s_FroxelExtent.z);
         if (!sceneChanged && !froxelChanged)
         {
@@ -1378,7 +1395,15 @@ class AdvancedEffects final
         srv3D(s_Integrated.Get(), 5);
         srv2D(s_PostA.Get(), 6);
         srv2D(s_PostB.Get(), 7);
-        srv2D(s_PostA.Get(), 8); // 予約済み
+        {
+            // t8：気体場の凝縮物の消散係数。気体場がなければ null ビュー。
+            D3D12_SHADER_RESOURCE_VIEW_DESC desc{};
+            desc.Format = DXGI_FORMAT_R16_FLOAT;
+            desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
+            desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            desc.Texture3D.MipLevels = 1;
+            s_Device->CreateShaderResourceView(GasVolumeTexture::Resource(), &desc, Cpu(base + 8));
+        }
         srv2D(s_PostB.Get(), 9); // 予約済み
         uavTexture(s_Froxels[current].Get(), 0, true);
         uavTexture(s_Integrated.Get(), 1, true);
@@ -1435,7 +1460,8 @@ class AdvancedEffects final
         return count;
     }
 
-    static void UploadConstants(UINT slot, UINT lightCount, bool fog, bool exposure, bool motionBlur, bool dof)
+    static void UploadConstants(UINT slot, UINT lightCount, bool fog, bool gasOnly, bool exposure, bool motionBlur,
+                                bool dof)
     {
         const Settings& settings = s_Settings;
         Constants constants{};
@@ -1461,12 +1487,13 @@ class AdvancedEffects final
         const float farDistance = (std::max)(nearDistance + 1.0f, settings.FogFar);
         const auto& air = Atmosphere::GetParameters();
         const auto& fogVolumes = LocalHeightFog::GetVolumes();
-        const UINT fogCount = static_cast<UINT>((std::min)(fogVolumes.size(), static_cast<size_t>(kMaxLocalFog)));
+        const UINT fogCount =
+            gasOnly ? 0u : static_cast<UINT>((std::min)(fogVolumes.size(), static_cast<size_t>(kMaxLocalFog)));
         constants.Extent = {s_Width, s_Height, s_Frame, lightCount};
         constants.FroxelExtent = {s_FroxelExtent.x, s_FroxelExtent.y, s_FroxelExtent.z, fogCount};
         constants.FogDepth = {nearDistance, farDistance, log2f(farDistance / nearDistance),
                               std::clamp(settings.FogHistoryWeight, 0.0f, 0.97f)};
-        const float density = air.Enabled ? (std::max)(0.0f, air.Density) : 0.0f;
+        const float density = air.Enabled && !gasOnly ? (std::max)(0.0f, air.Density) : 0.0f;
         constants.FogMedium0 = {density, (std::max)(0.0f, air.HeightFalloff), (std::max)(0.0f, air.Extinction),
                                 (std::max)(0.0001f, air.DistanceScale)};
         constants.FogMedium1 = {(std::max)(0.0f, air.RayleighStrength), (std::max)(0.0f, air.MieStrength),
@@ -1489,6 +1516,24 @@ class AdvancedEffects final
             constants.LocalFogColor[index] = {volume.Color.x, volume.Color.y, volume.Color.z, 0.0f};
         }
         constants.MegaLightsFog = {s_MegaLightsFog ? 1u : 0u, static_cast<UINT>(MegaLights::GetFogSamples()), 0u, 0u};
+        const bool gasVolume = fog && GasVolumeTexture::Resource();
+        if (gasVolume)
+        {
+            XMFLOAT3 corners[BoundingBox::CORNER_COUNT];
+            GasVolumeTexture::Bounds().GetCorners(corners);
+            XMFLOAT3 minimum = corners[0], maximum = corners[0];
+            for (const auto& corner : corners)
+            {
+                minimum = {(std::min)(minimum.x, corner.x), (std::min)(minimum.y, corner.y),
+                           (std::min)(minimum.z, corner.z)};
+                maximum = {(std::max)(maximum.x, corner.x), (std::max)(maximum.y, corner.y),
+                           (std::max)(maximum.z, corner.z)};
+            }
+            // 雲の水滴（有効半径 約 10 µm）の可視域の非対称因子（Hansen & Travis 1974）。
+            constexpr float kCondensateAsymmetry = 0.85f;
+            constants.GasVolumeMin = {minimum.x, minimum.y, minimum.z, 1.0f};
+            constants.GasVolumeMax = {maximum.x, maximum.y, maximum.z, kCondensateAsymmetry};
+        }
         const float minLog = -10.0f, maxLog = 6.0f;
         constants.ExposureParams = {minLog, maxLog - minLog, settings.ExposureCompensation,
                                     (std::max)(0.01f, settings.ExposureSpeed)};
@@ -1509,11 +1554,17 @@ class AdvancedEffects final
                                dofRadius, std::clamp(settings.NearBlurStrength, 0.0f, 1.0f)};
         // ビット1：物理スカイは自身の大気をすでに積分しているため、従来の大気パスと同様に、
         // 背景には追加のフォグを適用しない。
+        // ビット8：気体場だけを描く（大気・ローカルフォグ・ライトの光芒を加えない）。
+        // 気体場があるときは、空を背景にした雲も見えるように、物理スカイの空のピクセルにもフォグを合成する。
         UINT fogFlags = 0;
         if (fog)
         {
             fogFlags |= 1u;
-            if (air.Enabled && air.PhysicalSky)
+            if (gasOnly)
+            {
+                fogFlags |= 8u;
+            }
+            if (air.Enabled && air.PhysicalSky && !gasVolume)
             {
                 fogFlags |= 2u;
             }

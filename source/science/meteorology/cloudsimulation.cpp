@@ -44,8 +44,15 @@ namespace Science
         constexpr double DropletSpectralRatio = 0.80; // k = r_v³ / r_e³（海洋性、Martin et al. 1994）
         constexpr double MarshallPalmerIntercept = 8.0e6; // N₀ [1/m⁴]（Marshall & Palmer 1948）
         constexpr double CloudWaterThreshold = 1.0e-5;    // 雲の有無の判定 [kg/kg]
-        // ---- 氷相（簡略）：0 °C 未満で生じた降水は雪になり、0 °C を超えると融ける
+        // ---- 氷相のバルク近似。数濃度を予報せず、雲氷と降水性の雪を区別する。
         constexpr double FreezingKelvin = 273.15;
+        constexpr double HomogeneousFreezingKelvin = 235.15;
+        constexpr double IceNucleationOnsetKelvin = 263.15;
+        constexpr double IceDepositionTimescale = 60.0;  // s、未解像の結晶成長を緩和で近似
+        constexpr double IceToSnowTimescale = 600.0;    // s、凝集の仮定値
+        constexpr double IceToSnowThreshold = 1.0e-4;   // kg/kg、凝集の仮定値
+        constexpr double IceEffectiveRadiusMeters = 30.0e-6;
+        constexpr double IceDensity = 917.0;            // kg/m³
         constexpr double RainFreezingTimescale = 600.0; // 過冷却の雨が凍る時定数 [s]（仮定値）
         constexpr double SnowMeltingTimescale = 600.0;  // 雪が融ける時定数 [s]（仮定値）
         constexpr double SnowFallSpeed = 1.0;           // m/s（非雲粒付着の集合体、Locatelli & Hobbs 1974）
@@ -61,6 +68,19 @@ namespace Science
         double LatentHeatOfFusion()
         {
             return 333.6e3; // J/kg（CRC。scientificmaterial.cpp の水と同じ値）
+        }
+
+        double SaturationSpecificHumidityOverIce(double temperature, double pressure)
+        {
+            // Murphy & Koop (2005), Eq. (7). 氷点より上では残存する雪に液面の平衡値を使う。
+            if (temperature >= FreezingKelvin)
+            {
+                return SubstanceDatabase::SaturationSpecificHumidity(temperature, pressure);
+            }
+            const double vaporPressure = std::exp(9.550426 - 5723.265 / temperature +
+                                                  3.53068 * std::log(temperature) - 0.00728332 * temperature);
+            const double epsilon = SubstanceDatabase::MolecularWeightRatio();
+            return epsilon * vaporPressure / (pressure - (1.0 - epsilon) * vaporPressure);
         }
 
         // z 方向の各スライスを並列に処理する。格子の大きさは設定で変わるので、スライス数を受け取る。
@@ -148,6 +168,7 @@ namespace Science
         m_PotentialTemperature = ScientificField("温位偏差", "K", sizeX, sizeY, sizeZ, 0.5f, 0.5f, 0.5f);
         m_VaporMixing = ScientificField("比湿", "kg/kg", sizeX, sizeY, sizeZ, 0.5f, 0.5f, 0.5f);
         m_CloudWater = ScientificField("雲水", "kg/kg", sizeX, sizeY, sizeZ, 0.5f, 0.5f, 0.5f);
+        m_CloudIce = ScientificField("雲氷", "kg/kg", sizeX, sizeY, sizeZ, 0.5f, 0.5f, 0.5f);
         m_RainWater = ScientificField("雨水", "kg/kg", sizeX, sizeY, sizeZ, 0.5f, 0.5f, 0.5f);
         m_Snow = ScientificField("雪", "kg/kg", sizeX, sizeY, sizeZ, 0.5f, 0.5f, 0.5f);
         m_Pressure = ScientificField("射影ポテンシャル", "m²/s", sizeX, sizeY, sizeZ, 0.5f, 0.5f, 0.5f);
@@ -313,6 +334,14 @@ namespace Science
                          sample.PotentialTemperatureKelvin, sample.ExnerFunction, sample.SpecificHumidity,
                          0.0,                               0.0};
         }
+        m_UpperFaceDensityRatio.assign(m_SizeY, 0.0f);
+        m_LowerFaceDensityRatio.assign(m_SizeY, 0.0f);
+        for (int y = 1; y < m_SizeY; ++y)
+        {
+            const double faceDensity = profile.At(y * m_CellMeters).DensityKilogramsPerCubicMeter;
+            m_UpperFaceDensityRatio[y - 1] = static_cast<float>(faceDensity / m_Base[y - 1].Density);
+            m_LowerFaceDensityRatio[y] = static_cast<float>(faceDensity / m_Base[y].Density);
+        }
         SetBaseWind(input.Atmosphere);
 
         m_Random.seed(input.Model.Seed);
@@ -331,6 +360,7 @@ namespace Science
         }
         m_Pressure.Fill(0.0f);
         m_CloudWater.Fill(0.0f);
+        m_CloudIce.Fill(0.0f);
         m_RainWater.Fill(0.0f);
         m_Snow.Fill(0.0f);
         m_PotentialTemperature.Fill(0.0f);
@@ -596,6 +626,7 @@ namespace Science
         };
         const double vaporBefore = densityWeightedSum(m_VaporMixing.Values());
         const double cloudBefore = densityWeightedSum(m_CloudWater.Values());
+        const double iceBefore = densityWeightedSum(m_CloudIce.Values());
         const double rainBefore = densityWeightedSum(m_RainWater.Values());
         const double snowBefore = densityWeightedSum(m_Snow.Values());
         const double thetaBefore = densityWeightedSum(m_PotentialTemperature.Values());
@@ -610,6 +641,12 @@ namespace Science
         auto snow = advectCentered(m_Snow);
         restoreTotal(vapor, vaporBefore);
         restoreTotal(cloud, cloudBefore);
+        if (iceBefore > 0.0)
+        {
+            auto ice = advectCentered(m_CloudIce);
+            restoreTotal(ice, iceBefore);
+            m_CloudIce.Values().swap(ice);
+        }
         restoreTotal(rain, rainBefore);
         restoreTotal(snow, snowBefore);
         restoreMean(temperature, thetaBefore);
@@ -768,6 +805,7 @@ namespace Science
         diffuseScalar(m_PotentialTemperature, &basePotentialTemperature);
         diffuseScalar(m_VaporMixing);
         diffuseScalar(m_CloudWater);
+        diffuseScalar(m_CloudIce);
         diffuseScalar(m_RainWater);
         diffuseScalar(m_Snow);
     }
@@ -872,6 +910,7 @@ namespace Science
                 {
                     double vapor = m_VaporMixing.At(x, y, z);
                     double cloud = std::max(0.0f, m_CloudWater.At(x, y, z));
+                    double ice = std::max(0.0f, m_CloudIce.At(x, y, z));
                     double rain = std::max(0.0f, m_RainWater.At(x, y, z));
                     double snow = std::max(0.0f, m_Snow.At(x, y, z));
                     double theta = m_PotentialTemperature.At(x, y, z);
@@ -880,28 +919,20 @@ namespace Science
                     const bool freezing = temperatureBefore < FreezingKelvin;
 
                     // 雲水 → 降水：併合（暗に解く）と自動変換。WRF の Kessler 実装と同じ離散化。
-                    // 0 °C 未満では降水を雪として作る（過冷却雲から雪が育つ過程の簡略化）。併合する相手は雨と雪の合計。
                     if (cloud > 0.0)
                     {
-                        const double remaining = cloud / (1.0 + AccretionRate * timeStep * std::pow(rain + snow, 0.875));
+                        const double remaining = cloud / (1.0 + AccretionRate * timeStep * std::pow(rain, 0.875));
                         const double autoconversion = AutoconversionRate * timeStep / (1.0 + AutoconversionRate * timeStep) *
                                                       std::max(remaining - AutoconversionThreshold, 0.0);
                         const double production = std::min(cloud - remaining + autoconversion, cloud);
                         cloud -= production;
-                        if (freezing)
-                        {
-                            snow += production;
-                            theta += fusionHeating * production;
-                        }
-                        else
-                        {
-                            rain += production;
-                        }
+                        rain += production;
                     }
                     // 過冷却の雨の凍結と、0 °C を超えた雪の融解（融解熱の出入りを温位へ返す）。
                     if (freezing && rain > 0.0)
                     {
-                        const double frozen = rain * std::min(1.0, timeStep / RainFreezingTimescale);
+                        const double limit = (FreezingKelvin - temperatureBefore) * heatCapacity / LatentHeatOfFusion();
+                        const double frozen = std::min(limit, rain * std::min(1.0, timeStep / RainFreezingTimescale));
                         rain -= frozen;
                         snow += frozen;
                         theta += fusionHeating * frozen;
@@ -916,14 +947,31 @@ namespace Science
                         theta -= fusionHeating * melted;
                     }
 
-                    // 飽和調節：過飽和分を凝結、未飽和なら雲水を蒸発させ、潜熱を温位へ返す。
+                    double temperature = (base.PotentialTemperature + theta) * base.Exner;
+                    if (temperature > FreezingKelvin && ice > 0.0)
+                    {
+                        const double melted = std::min(ice, (temperature - FreezingKelvin) * heatCapacity / LatentHeatOfFusion());
+                        ice -= melted;
+                        cloud += melted;
+                        theta -= fusionHeating * melted;
+                    }
+
+                    // 過冷却雲水は液面に対して飽和調節し、均質凍結域では氷相の調節を使う。
                     double saturation = 0.0;
                     double gamma = 0.0;
-                    double temperature = 0.0;
                     double latent = 0.0;
                     for (int iteration = 0; iteration < 2; ++iteration)
                     {
                         temperature = (base.PotentialTemperature + theta) * base.Exner;
+                        if (temperature <= HomogeneousFreezingKelvin)
+                        {
+                            const double frozen = std::min(cloud, (HomogeneousFreezingKelvin - temperature) *
+                                                                 heatCapacity / LatentHeatOfFusion());
+                            cloud -= frozen;
+                            ice += frozen;
+                            theta += fusionHeating * frozen;
+                            break;
+                        }
                         latent = SubstanceDatabase::LatentHeatOfVaporization(temperature);
                         saturation = SubstanceDatabase::SaturationSpecificHumidity(temperature, base.Pressure);
                         gamma = latent * latent * saturation /
@@ -938,36 +986,76 @@ namespace Science
                         theta += latent * condensed / (heatCapacity * base.Exner);
                     }
 
-                    // 未飽和の空気中での雨滴の蒸発（換気係数込み、KW78 式 (2.14)）。
-                    if (rain > 0.0 && vapor < saturation)
+                    temperature = (base.PotentialTemperature + theta) * base.Exner;
+                    const double activation = std::clamp((IceNucleationOnsetKelvin - temperature) /
+                                                             (IceNucleationOnsetKelvin - HomogeneousFreezingKelvin),
+                                                         0.0, 1.0);
+                    if (temperature <= FreezingKelvin && (ice > 0.0 || activation > 0.0))
                     {
+                        const double iceSaturation = SaturationSpecificHumidityOverIce(temperature, base.Pressure);
+                        const double sublimationHeat = SubstanceDatabase::LatentHeatOfVaporization(temperature) + LatentHeatOfFusion();
+                        const double feedback = sublimationHeat * sublimationHeat * iceSaturation /
+                                                (heatCapacity * vaporGasConstant * temperature * temperature);
+                        double relaxation = -std::expm1(-timeStep / IceDepositionTimescale);
+                        if (temperature <= HomogeneousFreezingKelvin)
+                        {
+                            relaxation = 1.0;
+                        }
+                        else if (ice <= 0.0)
+                        {
+                            relaxation *= activation;
+                        }
+                        const double deposited = std::max(-ice, relaxation * (vapor - iceSaturation) / (1.0 + feedback));
+                        vapor -= deposited;
+                        ice += deposited;
+                        theta += sublimationHeat * deposited / (heatCapacity * base.Exner);
+
+                        const double aggregated = -std::expm1(-timeStep / IceToSnowTimescale) *
+                                                  std::max(ice - IceToSnowThreshold, 0.0);
+                        ice -= aggregated;
+                        snow += aggregated;
+                    }
+
+                    // 未飽和の空気中での雨滴の蒸発（換気係数込み、KW78 式 (2.14)）。
+                    if (rain > 0.0)
+                    {
+                        temperature = (base.PotentialTemperature + theta) * base.Exner;
+                        latent = SubstanceDatabase::LatentHeatOfVaporization(temperature);
+                        saturation = SubstanceDatabase::SaturationSpecificHumidity(temperature, base.Pressure);
+                        gamma = latent * latent * saturation / (heatCapacity * vaporGasConstant * temperature * temperature);
                         const double rainDensity = 1.0e-3 * base.Density * rain; // g/cm³
                         const double ventilation =
                             (1.6 + 124.9 * std::pow(rainDensity, 0.2046)) * std::pow(rainDensity, 0.525);
                         double evaporated = timeStep * ventilation / (2.55e8 / (base.Pressure * saturation) + 5.4e5) *
                                             (saturation - vapor) / (1.0e-3 * base.Density * saturation);
-                        evaporated = std::min({evaporated, rain, (saturation - vapor) / (1.0 + gamma)});
+                        evaporated = std::clamp(evaporated, 0.0, std::min(rain, std::max(0.0, (saturation - vapor) / (1.0 + gamma))));
                         rain -= evaporated;
                         vapor += evaporated;
                         theta -= latent * evaporated / (heatCapacity * base.Exner);
                     }
 
                     // 雪の昇華：雨滴の蒸発式を雪の量に当てはめた近似。昇華熱 L_s = L_v + L_f を使う。
-                    if (snow > 0.0 && vapor < saturation)
+                    if (snow > 0.0)
                     {
+                        temperature = (base.PotentialTemperature + theta) * base.Exner;
+                        const double sublimationHeat = SubstanceDatabase::LatentHeatOfVaporization(temperature) + LatentHeatOfFusion();
+                        saturation = SaturationSpecificHumidityOverIce(temperature, base.Pressure);
+                        gamma = sublimationHeat * sublimationHeat * saturation /
+                                (heatCapacity * vaporGasConstant * temperature * temperature);
                         const double snowDensity = 1.0e-3 * base.Density * snow;
                         const double ventilation =
                             (1.6 + 124.9 * std::pow(snowDensity, 0.2046)) * std::pow(snowDensity, 0.525);
                         double sublimated = timeStep * ventilation / (2.55e8 / (base.Pressure * saturation) + 5.4e5) *
                                             (saturation - vapor) / (1.0e-3 * base.Density * saturation);
-                        sublimated = std::min({sublimated, snow, (saturation - vapor) / (1.0 + gamma)});
+                        sublimated = std::clamp(sublimated, 0.0, std::min(snow, std::max(0.0, (saturation - vapor) / (1.0 + gamma))));
                         snow -= sublimated;
                         vapor += sublimated;
-                        theta -= (latent + LatentHeatOfFusion()) * sublimated / (heatCapacity * base.Exner);
+                        theta -= sublimationHeat * sublimated / (heatCapacity * base.Exner);
                     }
 
                     m_VaporMixing.At(x, y, z) = static_cast<float>(std::max(vapor, 0.0));
                     m_CloudWater.At(x, y, z) = static_cast<float>(cloud);
+                    m_CloudIce.At(x, y, z) = static_cast<float>(ice);
                     m_RainWater.At(x, y, z) = static_cast<float>(rain);
                     m_Snow.At(x, y, z) = static_cast<float>(snow);
                     m_PotentialTemperature.At(x, y, z) = static_cast<float>(theta);
@@ -1067,7 +1155,7 @@ namespace Science
     {
         const double gravity = Units::StandardGravity;
         const double virtualFactor = 1.0 / SubstanceDatabase::MolecularWeightRatio() - 1.0;
-        // 浮力 b = g (θ'/θ₀ + 0.61 q_v' − q_c − q_r)。水平平均を除き、静水圧の釣り合い分を射影に任せない。
+        // 浮力には全凝結物の荷重を含め、静水圧と釣り合う水平平均を除く。
         auto& buoyancy = m_Scratch;
         std::vector<double> levelMean(m_SizeY, 0.0);
         for (int y = 0; y < m_SizeY; ++y)
@@ -1081,7 +1169,8 @@ namespace Science
                     const double value =
                         gravity * (m_PotentialTemperature.At(x, y, z) / base.PotentialTemperature +
                                    virtualFactor * (m_VaporMixing.At(x, y, z) - base.SpecificHumidity) -
-                                   m_CloudWater.At(x, y, z) - m_RainWater.At(x, y, z) - m_Snow.At(x, y, z));
+                                   m_CloudWater.At(x, y, z) - m_CloudIce.At(x, y, z) -
+                                   m_RainWater.At(x, y, z) - m_Snow.At(x, y, z));
                     buoyancy.At(x, y, z) = static_cast<float>(value);
                     sum += value;
                 }
@@ -1186,7 +1275,8 @@ namespace Science
 
     void CloudSimulation::Project()
     {
-        // ∇²φ = ∇·u を赤黒 SOR で解き、u ← u − ∇φ で発散を除く（φ は前回値から始める）。
+        // ∇·(ρ₀∇φ) = ∇·(ρ₀u)。各セルの式を ρ₀ で割って赤黒 SOR で解く。
+        // 面密度は隣接セルで共有し、閉じた上下境界の流束はゼロ。
         const double h = m_CellMeters;
         auto& divergence = m_Scratch;
         const auto computeDivergence = [&](int z) {
@@ -1197,8 +1287,10 @@ namespace Science
                     const int nextX = ScientificField::Wrap(x + 1, m_SizeX);
                     const int nextZ = ScientificField::Wrap(z + 1, m_SizeZ);
                     divergence.At(x, y, z) = static_cast<float>(
-                        (m_VelocityX.At(nextX, y, z) - m_VelocityX.At(x, y, z) + m_VelocityY.At(x, y + 1, z) -
-                         m_VelocityY.At(x, y, z) + m_VelocityZ.At(x, y, nextZ) - m_VelocityZ.At(x, y, z)) /
+                        (m_VelocityX.At(nextX, y, z) - m_VelocityX.At(x, y, z) +
+                         m_UpperFaceDensityRatio[y] * m_VelocityY.At(x, y + 1, z) -
+                         m_LowerFaceDensityRatio[y] * m_VelocityY.At(x, y, z) +
+                         m_VelocityZ.At(x, y, nextZ) - m_VelocityZ.At(x, y, z)) /
                         h);
                 }
             }
@@ -1225,13 +1317,13 @@ namespace Science
                             float neighbors = 4.0f;
                             if (y > 0)
                             {
-                                sum += m_Pressure.At(x, y - 1, z);
-                                neighbors += 1.0f;
+                                sum += m_LowerFaceDensityRatio[y] * m_Pressure.At(x, y - 1, z);
+                                neighbors += m_LowerFaceDensityRatio[y];
                             }
                             if (y < m_SizeY - 1)
                             {
-                                sum += m_Pressure.At(x, y + 1, z);
-                                neighbors += 1.0f;
+                                sum += m_UpperFaceDensityRatio[y] * m_Pressure.At(x, y + 1, z);
+                                neighbors += m_UpperFaceDensityRatio[y];
                             }
                             float& value = m_Pressure.At(x, y, z);
                             const float solved = (sum - hSquared * divergence.At(x, y, z)) / neighbors;
@@ -1282,7 +1374,7 @@ namespace Science
                 for (int x = 0; x < m_SizeX; ++x)
                 {
                     row += m_VaporMixing.At(x, y, z) + m_CloudWater.At(x, y, z) + m_RainWater.At(x, y, z) +
-                           m_Snow.At(x, y, z);
+                        m_CloudIce.At(x, y, z) + m_Snow.At(x, y, z);
                 }
                 total += row * m_Base[y].Density * cellVolume;
             }
@@ -1312,17 +1404,32 @@ namespace Science
         snapshot->DomainHeightMeters = m_SizeY * m_CellMeters;
         snapshot->SimulatedSeconds = m_Time;
         snapshot->ExtinctionHalf.resize(static_cast<size_t>(m_SizeX) * m_SizeY * m_SizeZ);
+        const size_t sectionSize = static_cast<size_t>(m_SizeX) * m_SizeY;
+        snapshot->Rain = {"雨水の鉛直断面", "g/kg", m_SizeX, m_SizeY, std::vector<float>(sectionSize)};
+        snapshot->Snow = {"降雪の鉛直断面", "g/kg", m_SizeX, m_SizeY, std::vector<float>(sectionSize)};
+        const size_t surfaceSize = static_cast<size_t>(m_SizeX) * m_SizeZ;
+        snapshot->Fog = {"地表の視程", "m", m_SizeX, m_SizeZ, std::vector<float>(surfaceSize), 0.0f, 1000.0f};
+        if (m_ClosedWaterCycle)
+        {
+            snapshot->Soil = {"土壌の水", "mm", m_SizeX, m_SizeZ, std::vector<float>(surfaceSize)};
+            snapshot->Snowpack = {"積雪（水換算）", "mm", m_SizeX, m_SizeZ, std::vector<float>(surfaceSize)};
+            const auto toFloat = [](double value) { return static_cast<float>(value); };
+            std::transform(m_SoilWater.begin(), m_SoilWater.end(), snapshot->Soil.Values.begin(), toFloat);
+            std::transform(m_Snowpack.begin(), m_Snowpack.end(), snapshot->Snowpack.Values.begin(), toFloat);
+        }
 
         int lowestCloud = m_SizeY;
         int highestCloud = -1;
         double weightedDiameter = 0.0;
         double cloudWaterMass = 0.0;
         double maximumCloud = 0.0;
+        double maximumIce = 0.0;
         double maximumRain = 0.0;
         double maximumSnow = 0.0;
         double minimumVisibility = std::numeric_limits<double>::infinity();
         int foggyColumns = 0;
         double liquidWaterPath = 0.0;
+        double iceWaterPath = 0.0;
         int cloudyColumns = 0;
         for (int z = 0; z < m_SizeZ; ++z)
         {
@@ -1333,8 +1440,15 @@ namespace Science
                 {
                     const double density = m_Base[y].Density;
                     const double cloud = std::max(0.0f, m_CloudWater.At(x, y, z));
+                    const double ice = std::max(0.0f, m_CloudIce.At(x, y, z));
                     const double rain = std::max(0.0f, m_RainWater.At(x, y, z));
                     const double snow = std::max(0.0f, m_Snow.At(x, y, z));
+                    if (z == m_SizeZ / 2)
+                    {
+                        const size_t pixel = static_cast<size_t>(m_SizeY - 1 - y) * m_SizeX + x;
+                        snapshot->Rain.Values[pixel] = static_cast<float>(rain * 1000.0);
+                        snapshot->Snow.Values[pixel] = static_cast<float>(snow * 1000.0);
+                    }
                     double extinction = 0.0;
                     // 幾何光学近似（消散効率 Q_ext ≈ 2）：σ = 3 LWC / (2 ρ_w r_e)
                     if (cloud > 0.0)
@@ -1348,11 +1462,25 @@ namespace Science
                         {
                             weightedDiameter += 2.0e6 * effectiveRadius * liquidWater;
                             cloudWaterMass += liquidWater;
-                            lowestCloud = std::min(lowestCloud, y);
-                            highestCloud = std::max(highestCloud, y);
-                            cloudyColumn = true;
                         }
                         liquidWaterPath += liquidWater * m_CellMeters;
+                    }
+                    if (ice > 0.0)
+                    {
+                        const double iceWater = density * ice;
+                        extinction += 3.0 * iceWater / (2.0 * IceDensity * IceEffectiveRadiusMeters);
+                        iceWaterPath += iceWater * m_CellMeters;
+                        if (ice > CloudWaterThreshold)
+                        {
+                            weightedDiameter += 2.0e6 * IceEffectiveRadiusMeters * iceWater;
+                            cloudWaterMass += iceWater;
+                        }
+                    }
+                    if (cloud + ice > CloudWaterThreshold)
+                    {
+                        lowestCloud = std::min(lowestCloud, y);
+                        highestCloud = std::max(highestCloud, y);
+                        cloudyColumn = true;
                     }
                     if (rain > 0.0)
                     {
@@ -1374,9 +1502,12 @@ namespace Science
                                                                    : std::numeric_limits<double>::infinity();
                         minimumVisibility = std::min(minimumVisibility, visibility);
                         foggyColumns += visibility < FogVisibilityMeters ? 1 : 0;
+                        snapshot->Fog.Values[static_cast<size_t>(z) * m_SizeX + x] =
+                            static_cast<float>(std::min(visibility, FogVisibilityMeters));
                     }
                     maximumSnow = std::max(maximumSnow, snow);
                     maximumCloud = std::max(maximumCloud, cloud);
+                    maximumIce = std::max(maximumIce, ice);
                     maximumRain = std::max(maximumRain, rain);
                     snapshot->ExtinctionHalf[(static_cast<size_t>(z) * m_SizeY + y) * m_SizeX + x] =
                         FloatToHalf(static_cast<float>(extinction));
@@ -1408,9 +1539,11 @@ namespace Science
         diagnostics.TimeStepSeconds = m_LastTimeStep;
         diagnostics.MaxUpdraftMetersPerSecond = maximumUpdraft;
         diagnostics.MaxCloudWaterGramsPerKilogram = maximumCloud * 1000.0;
+        diagnostics.MaxCloudIceGramsPerKilogram = maximumIce * 1000.0;
         diagnostics.MaxRainWaterGramsPerKilogram = maximumRain * 1000.0;
         diagnostics.CloudCoverFraction = static_cast<double>(cloudyColumns) / (m_SizeX * m_SizeZ);
         diagnostics.LiquidWaterPathGramsPerSquareMeter = liquidWaterPath * 1000.0 / (m_SizeX * m_SizeZ);
+        diagnostics.IceWaterPathGramsPerSquareMeter = iceWaterPath * 1000.0 / (m_SizeX * m_SizeZ);
         diagnostics.AccumulatedPrecipitationMillimeters = m_Precipitation; // 1 kg/m² = 1 mm
         diagnostics.AccumulatedSnowfallMillimeters = m_Snowfall;
         diagnostics.MaxSnowGramsPerKilogram = maximumSnow * 1000.0;

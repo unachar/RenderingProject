@@ -1,0 +1,257 @@
+{
+  "links": [
+    {
+      "id": 7,
+      "source": 3,
+      "target": 5
+    },
+    {
+      "id": 17,
+      "source": 6,
+      "target": 14
+    },
+    {
+      "id": 18,
+      "source": 12,
+      "target": 15
+    },
+    {
+      "id": 26,
+      "source": 6,
+      "target": 22
+    },
+    {
+      "id": 27,
+      "source": 16,
+      "target": 23
+    },
+    {
+      "id": 28,
+      "source": 20,
+      "target": 24
+    },
+    {
+      "id": 55,
+      "source": 25,
+      "target": 34
+    }
+  ],
+  "nodeNames": 2,
+  "nodes": [
+    {
+      "id": 1,
+      "inputs": [
+        2
+      ],
+      "kind": "Scene Texture",
+      "name": "Scene Texture",
+      "output": 3,
+      "position": [
+        0.0,
+        0.0
+      ],
+      "size": [
+        400.0,
+        250.0
+      ],
+      "texture": "guid:0000000000000000",
+      "value": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": 4,
+      "inputs": [
+        5
+      ],
+      "kind": "Component Mask",
+      "name": "Component Mask",
+      "output": 6,
+      "position": [
+        300.0,
+        0.0
+      ],
+      "size": [
+        400.0,
+        250.0
+      ],
+      "texture": "guid:0000000000000000",
+      "value": [
+        1.0,
+        1.0,
+        1.0,
+        0.0
+      ]
+    },
+    {
+      "id": 8,
+      "inputs": [
+        9,
+        10,
+        11
+      ],
+      "kind": "Constant3Vector",
+      "name": "Luma Weights",
+      "output": 12,
+      "position": [
+        300.0,
+        160.0
+      ],
+      "size": [
+        400.0,
+        250.0
+      ],
+      "texture": "guid:0000000000000000",
+      "value": [
+        0.299,
+        0.587,
+        0.114,
+        0.0
+      ]
+    },
+    {
+      "id": 13,
+      "inputs": [
+        14,
+        15
+      ],
+      "kind": "Dot Product",
+      "name": "Dot Product",
+      "output": 16,
+      "position": [
+        600.0,
+        80.0
+      ],
+      "size": [
+        400.0,
+        250.0
+      ],
+      "texture": "guid:0000000000000000",
+      "value": [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": 19,
+      "inputs": [],
+      "kind": "Scalar Parameter",
+      "name": "Intensity",
+      "output": 20,
+      "position": [
+        600.0,
+        260.0
+      ],
+      "size": [
+        400.0,
+        250.0
+      ],
+      "texture": "guid:0000000000000000",
+      "value": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": 21,
+      "inputs": [
+        22,
+        23,
+        24
+      ],
+      "kind": "Lerp",
+      "name": "Lerp",
+      "output": 25,
+      "position": [
+        900.0,
+        0.0
+      ],
+      "size": [
+        400.0,
+        250.0
+      ],
+      "texture": "guid:0000000000000000",
+      "value": [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": 29,
+      "inputs": [
+        30,
+        31,
+        32,
+        33,
+        34,
+        35,
+        36,
+        37,
+        38,
+        39,
+        40,
+        41,
+        42,
+        43,
+        44,
+        45,
+        46,
+        47,
+        48,
+        49,
+        50,
+        51,
+        52,
+        53
+      ],
+      "kind": "Material Output",
+      "name": "Material Output",
+      "output": 54,
+      "position": [
+        1200.0,
+        0.0
+      ],
+      "size": [
+        400.0,
+        250.0
+      ],
+      "texture": "guid:0000000000000000",
+      "value": [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    }
+  ],
+  "settings": {
+    "materialMode": 0,
+    "surface": -1,
+    "cull": -1,
+    "shadingModel": -1,
+    "shadowMode": -1,
+    "alphaCutoff": -1.0,
+    "bakeResolution": 512,
+    "bakeTime": 0.0,
+    "autoBake": false,
+    "liveUpdate": false,
+    "runtimeEvaluation": false,
+    "realtimeDetail": false,
+    "solidSpace": 0,
+    "liveResolution": 256,
+    "liveRate": 30.0,
+    "materialDomain": 1,
+    "blendableLocation": 0,
+    "postLensEffects": false
+  },
+  "version": 1
+}

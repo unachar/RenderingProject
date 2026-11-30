@@ -11,17 +11,14 @@ namespace Science
     {
         struct EngineState
         {
-            AtmosphereSettings Atmosphere;
-            CloudModelSettings CloudModel;
-            ScienceTimeSettings Time;
+            SceneSimulationSettings Project;
+            SceneSimulationSettings Runtime;
+            bool SceneControlled = false;
             SimulationScheduler Scheduler;
             std::shared_ptr<CloudSimulation> Clouds;
-            HeatSceneSettings HeatScene;
             std::shared_ptr<HeatSimulation> Heat;
-            ChemistrySceneSettings ChemistryScene;
             std::shared_ptr<ChemistrySimulation> Chemistry;
             std::shared_ptr<CorrosionSimulation> Corrosion;
-            LaboratorySettings Laboratory;
             std::shared_ptr<ErosionSimulation> Erosion;
             std::shared_ptr<FieldSimulation> Fields;
             std::shared_ptr<AstroBioSimulation> AstroBio;
@@ -31,13 +28,13 @@ namespace Science
 
             EngineState()
             {
-                Clouds = std::make_shared<CloudSimulation>(Atmosphere, CloudModel);
-                Heat = std::make_shared<HeatSimulation>(HeatScene, Atmosphere);
-                Chemistry = std::make_shared<ChemistrySimulation>(ChemistryScene);
-                Corrosion = std::make_shared<CorrosionSimulation>(ChemistryScene, Atmosphere);
-                Erosion = std::make_shared<ErosionSimulation>(Laboratory);
-                Fields = std::make_shared<FieldSimulation>(Laboratory);
-                AstroBio = std::make_shared<AstroBioSimulation>(Laboratory);
+                Clouds = std::make_shared<CloudSimulation>(Runtime.Atmosphere, Runtime.Clouds);
+                Heat = std::make_shared<HeatSimulation>(Runtime.Heat, Runtime.Atmosphere);
+                Chemistry = std::make_shared<ChemistrySimulation>(Runtime.Chemistry);
+                Corrosion = std::make_shared<CorrosionSimulation>(Runtime.Chemistry, Runtime.Atmosphere);
+                Erosion = std::make_shared<ErosionSimulation>(Runtime.Laboratory);
+                Fields = std::make_shared<FieldSimulation>(Runtime.Laboratory);
+                AstroBio = std::make_shared<AstroBioSimulation>(Runtime.Laboratory);
                 // 無効な系は Advance の先頭ですぐ戻るので、登録しておいても負荷はほとんどない
                 Scheduler.Register(Clouds);
                 Scheduler.Register(Heat);
@@ -55,6 +52,12 @@ namespace Science
             return state;
         }
 
+        SceneSimulationSettings& EffectiveSettings()
+        {
+            auto& state = State();
+            return state.SceneControlled ? state.Runtime : state.Project;
+        }
+
         bool SameSettings(const AtmosphereSettings& a, const AtmosphereSettings& b)
         {
             return std::memcmp(&a, &b, sizeof(AtmosphereSettings)) == 0;
@@ -68,23 +71,31 @@ namespace Science
             std::clamp(std::isfinite(BudgetMillisecondsPerSecond) ? BudgetMillisecondsPerSecond : 50.0f, 0.0f, 1000.0f);
     }
 
-    void ScienceEngine::Update(double wallSeconds, SimulationScheduler::TimingSink timing)
+    void ScienceEngine::Update(double wallSeconds, SimulationScheduler::TimingSink timing,
+                               const SceneSimulationSettings* scene)
     {
         EngineState& state = State();
-        state.Atmosphere.Validate();
-        state.CloudModel.Validate();
-        state.HeatScene.Validate();
-        state.ChemistryScene.Validate();
-        state.Laboratory.Validate();
-        state.Time.Validate();
+        state.SceneControlled = scene != nullptr;
+        auto& settings = state.Runtime;
+        settings = scene ? *scene : state.Project;
+        settings.Atmosphere.Validate();
+        settings.Clouds.Validate();
+        settings.Heat.Validate();
+        settings.Chemistry.Validate();
+        settings.Laboratory.Validate();
+        settings.Time.Validate();
+        if (!scene)
+        {
+            state.Project = settings;
+        }
         state.Heat->PublishCompleted();
         state.Fields->PublishCompleted();
         state.Chemistry->PublishCompleted();
         state.Erosion->PublishCompleted();
         state.AstroBio->PublishCompleted();
-        state.Scheduler.SetTimeScale(state.Time.TimeScale);
-        state.Scheduler.SetPaused(state.Time.Paused);
-        state.Scheduler.SetBudget(state.Time.BudgetMillisecondsPerSecond);
+        state.Scheduler.SetTimeScale(settings.Time.TimeScale);
+        state.Scheduler.SetPaused(settings.Time.Paused);
+        state.Scheduler.SetBudget(settings.Time.BudgetMillisecondsPerSecond);
         state.Scheduler.Update(wallSeconds, timing);
     }
 
@@ -101,17 +112,27 @@ namespace Science
 
     AtmosphereSettings& ScienceEngine::Atmosphere()
     {
-        return State().Atmosphere;
+        return EffectiveSettings().Atmosphere;
+    }
+
+    SceneSimulationSettings& ScienceEngine::ProjectSettings()
+    {
+        return State().Project;
+    }
+
+    bool ScienceEngine::HasSceneSettings()
+    {
+        return State().SceneControlled;
     }
 
     CloudModelSettings& ScienceEngine::CloudModel()
     {
-        return State().CloudModel;
+        return EffectiveSettings().Clouds;
     }
 
     ScienceTimeSettings& ScienceEngine::Time()
     {
-        return State().Time;
+        return EffectiveSettings().Time;
     }
 
     SimulationScheduler& ScienceEngine::Scheduler()
@@ -126,7 +147,7 @@ namespace Science
 
     HeatSceneSettings& ScienceEngine::HeatScene()
     {
-        return State().HeatScene;
+        return EffectiveSettings().Heat;
     }
 
     HeatSimulation& ScienceEngine::Heat()
@@ -136,7 +157,7 @@ namespace Science
 
     ChemistrySceneSettings& ScienceEngine::ChemistryScene()
     {
-        return State().ChemistryScene;
+        return EffectiveSettings().Chemistry;
     }
 
     ChemistrySimulation& ScienceEngine::Chemistry()
@@ -151,7 +172,7 @@ namespace Science
 
     LaboratorySettings& ScienceEngine::Laboratory()
     {
-        return State().Laboratory;
+        return EffectiveSettings().Laboratory;
     }
 
     ErosionSimulation& ScienceEngine::Erosion()
@@ -172,12 +193,13 @@ namespace Science
     const AtmosphereProfile& ScienceEngine::Profile()
     {
         EngineState& state = State();
-        state.Atmosphere.Validate();
-        if (!state.Profile || !SameSettings(state.ProfileSource, state.Atmosphere))
+        auto& atmosphere = Atmosphere();
+        atmosphere.Validate();
+        if (!state.Profile || !SameSettings(state.ProfileSource, atmosphere))
         {
-            state.Profile.emplace(state.Atmosphere);
+            state.Profile.emplace(atmosphere);
             state.Parcel = state.Profile->LiftSurfaceParcel();
-            state.ProfileSource = state.Atmosphere;
+            state.ProfileSource = atmosphere;
         }
         return *state.Profile;
     }

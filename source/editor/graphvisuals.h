@@ -160,6 +160,10 @@ namespace GraphVisuals
                 return {"Vector", IM_COL32(108, 78, 146, 255)};
             case MaterialNodeKind::Group:
                 return {"Comment", IM_COL32(80, 100, 130, 255)};
+            case MaterialNodeKind::SceneTexture:
+            case MaterialNodeKind::ViewSize:
+            case MaterialNodeKind::SceneTexelSize:
+                return {"Post Process", IM_COL32(150, 92, 48, 255)};
             default:
                 return {"Math", IM_COL32(74, 88, 106, 255)}; // UE の演算ノード（青灰色）
         }

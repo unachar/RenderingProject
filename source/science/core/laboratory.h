@@ -21,20 +21,31 @@ namespace Science
         float TalusAngleDegrees = 33.0f;
         float RainMillimetersPerStep = 2.0f;
         float SedimentCapacity = 0.05f;
+        float ErosionCellMeters = 1.0f;
+        float ThermalErosionRate = 0.5f;
+        float ErosionEvaporationFraction = 0.02f;
+        float ErosionFraction = 0.3f;
+        float DepositionFraction = 0.3f;
 
         bool ElectromagneticEnabled = false;
         int FieldStepsPerSecond = 300;
         float SourceFrequencyGigahertz = 10.0f; // 1 mm の格子で波長 30 セル
+        float FieldCellMillimeters = 1.0f;
 
         bool PlasmaEnabled = false;
         float PlasmaTimePerSecond = 5.0f; // 規格化時間 ω_p t
         float PlasmaPerturbation = 0.01f;
+        int PlasmaCells = 64;
+        int PlasmaParticles = 20000;
+        int PlasmaMode = 1;
 
         bool GravityEnabled = false;
         float GravityDaysPerSecond = 10.0f;
+        float GravityMaxStepHours = 6.0f;
 
         bool GrowthEnabled = false;
         float GrowthHoursPerSecond = 0.5f;
+        GrowthParameters Growth;
 
         void Validate();
     };
@@ -95,6 +106,7 @@ namespace Science
         bool m_ResetRequested = true;
 
         TerrainErosion m_Terrain;
+        float m_TerrainCellMeters = 0.0f;
         double m_InitialVolume = 0.0;
         double m_PendingSteps = 0.0;
         long long m_Steps = 0;
@@ -168,6 +180,11 @@ namespace Science
         double m_PendingFieldSteps = 0.0;
         bool m_TryGpuElectric = true;
         bool m_ElectricNeedsReset = true;
+        float m_FieldCellMillimeters = 0.0f;
+        float m_PlasmaPerturbation = 0.0f;
+        int m_PlasmaCells = 0;
+        int m_PlasmaParticles = 0;
+        int m_PlasmaMode = 0;
         SolverJob<Snapshot> m_Job;
     };
 

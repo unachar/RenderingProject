@@ -19,12 +19,18 @@ namespace Science
         int PatternCells = 128;
         float Feed = 0.035f;
         float Kill = 0.060f;
+        float PatternFlowX = 0.0f;
+        float PatternFlowY = 0.0f;
+        float PatternDiffusionU = 0.16f;
+        float PatternDiffusionV = 0.08f;
+        int PatternSeedHalfSize = 0; // 0 は格子の大きさに合わせる。
         float PatternTimePerSecond = 200.0f;
 
         // 燃焼（断熱・定圧の均一反応器。物理時間はワールドの時間倍率に従う）
         bool CombustionEnabled = false;
         float EquivalenceRatio = 1.0f;
         float InitialKelvin = 1200.0f;
+        float CombustionPressureHectopascals = 1013.25f;
         float CombustionTimeScale = 1.0e-3f; // 燃焼は ms 単位で進むので、さらに遅くして観察する
 
         // 腐食・酸化（年単位の現象なので、1 実秒あたりの日数で進める）
@@ -75,7 +81,16 @@ namespace Science
 
         void RequestReset()
         {
-            m_ResetRequested = true;
+            m_ResetPattern = true;
+            m_ResetCombustion = true;
+        }
+        void RequestPatternReset()
+        {
+            m_ResetPattern = true;
+        }
+        void RequestCombustionReset()
+        {
+            m_ResetCombustion = true;
         }
         const FieldSlice& PatternSlice() const
         {
@@ -95,19 +110,21 @@ namespace Science
         }
 
     private:
-        void Reset(const ChemistrySceneSettings& settings);
-        Snapshot Solve(const ChemistrySceneSettings& settings, double seconds, bool reset);
+        Snapshot Solve(const ChemistrySceneSettings& settings, double seconds, bool resetPattern, bool resetCombustion);
 
         const ChemistrySceneSettings& m_Settings;
         Snapshot m_Latest;
         double m_QueuedSeconds = 0.0;
-        bool m_ResetRequested = true;
+        bool m_ResetPattern = true;
+        bool m_ResetCombustion = true;
 
         ReactionDiffusion m_Pattern;
         CombustionReactor m_Reactor;
         int m_BuiltCells = 0;
+        int m_BuiltSeedHalfSize = -1;
         float m_BuiltEquivalence = 0.0f;
         float m_BuiltInitialKelvin = 0.0f;
+        float m_BuiltPressure = 0.0f;
         SolverJob<Snapshot> m_Job;
     };
 

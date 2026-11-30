@@ -24,6 +24,7 @@ class TextureManager
         int64_t SourceTime = 0;
         uint64_t CompressionCacheKey = 0;
         uint64_t ContentRevision = 0; // Nonzero when pixels can change without replacing the resource.
+        bool GeneratedSrgb = false;
         std::optional<uint64_t> CommittedBytes;
     };
 

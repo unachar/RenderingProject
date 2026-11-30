@@ -894,6 +894,13 @@ if exist "$(ProjectDir)External\NRD\dll\x64\*.dll" copy /Y "$(ProjectDir)Externa
     </ClCompile>
     <ClCompile Include="source\editor\editorsciencestudio.cpp" />
     <ClCompile Include="source\science\presentation\sciencescenedisplay.cpp" />
+    <ClCompile Include="source\science\matter\mattersimulation.cpp" />
+    <ClCompile Include="source\science\matter\phasecurve.cpp" />
+    <ClCompile Include="source\science\matter\gasfield.cpp" />
+    <ClCompile Include="source\rendering\gasvolumetexture.cpp" />
+    <ClCompile Include="source\science\presentation\mattersurface.cpp" />
+    <ClCompile Include="source\science\matter\substances.cpp" />
+    <ClCompile Include="source\science\chemistry\matterreactions.cpp" />
     <ClCompile Include="source\models\animator.cpp" />
     <ClCompile Include="source\editor\imguimanager.cpp" />
     <ClCompile Include="External\imgui-node-editor\crude_json.cpp">
@@ -1014,6 +1021,16 @@ if exist "$(ProjectDir)External\NRD\dll\x64\*.dll" copy /Y "$(ProjectDir)Externa
     <ClInclude Include="source\science\meteorology\cloudprofiles.h" />
     <ClInclude Include="source\science\meteorology\cloudsimulation.h" />
     <ClInclude Include="source\science\presentation\sciencescenedisplay.h" />
+    <ClInclude Include="source\science\presentation\naturalsciencecomponent.h" />
+    <ClInclude Include="source\science\matter\mattersettings.h" />
+    <ClInclude Include="source\science\matter\mattersimulation.h" />
+    <ClInclude Include="source\science\matter\phasecurve.h" />
+    <ClInclude Include="source\science\matter\gasfield.h" />
+    <ClInclude Include="source\rendering\gasvolumetexture.h" />
+    <ClInclude Include="source\science\presentation\mattersurface.h" />
+    <ClInclude Include="source\science\chemistry\matterreactions.h" />
+    <ClInclude Include="source\science\matter\substances.h" />
+    <ClInclude Include="source\science\presentation\naturalscienceparameters.h" />
     <ClInclude Include="source\science\biology\growth.h" />
     <ClInclude Include="source\science\chemistry\chemistrysimulation.h" />
     <ClInclude Include="source\science\chemistry\corrosion.h" />
@@ -1227,6 +1244,8 @@ if exist "$(ProjectDir)External\NRD\dll\x64\*.dll" copy /Y "$(ProjectDir)Externa
     <ClInclude Include="source\rendering\materialbindings.h" />
     <ClCompile Include="source\rendering\postprocesspass.cpp" />
     <ClInclude Include="source\rendering\postprocesspass.h" />
+    <ClCompile Include="source\rendering\postprocessmaterial.cpp" />
+    <ClInclude Include="source\rendering\postprocessmaterial.h" />
     <ClCompile Include="source\rendering\primitivegeometry.cpp" />
     <ClInclude Include="source\rendering\primitivegeometry.h" />
     <ClCompile Include="source\rendering\renderconfiguration.cpp" />

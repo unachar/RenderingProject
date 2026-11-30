@@ -107,6 +107,7 @@ struct MaterialGraphVmInput
     float InstanceRandom; // オブジェクトごとの 0〜1
     float FaceSign;
     float DepthSeparation; // World units to the opaque scene behind the fragment.
+    float4 MatterProperties;
     float2 PixelPos;      // 画面上の画素位置（SV_Position.xy）
 };
 
@@ -176,6 +177,7 @@ void MaterialGraphSetObject(inout MaterialGraphVmInput input, float4x4 world, fl
         seed = bits.x ^ (bits.y * 0x9E3779B9u) ^ (bits.z * 0x85EBCA6Bu);
     }
     input.InstanceRandom = MaterialGraphInstanceRandom(seed);
+    input.MatterProperties = 0;
 }
 
 // ---------------------------------------------------------------------------- ヘルパー（グラフのノードと同じ式）

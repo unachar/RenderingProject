@@ -1,4 +1,5 @@
 #include "pch.h"
+#include "science/presentation/mattersurface.h"
 #include "editorvisibility.h"
 #include "noisecachebindings.h"
 #include "cpuculling.h"
@@ -359,6 +360,11 @@ namespace
             }
             GPUInstanceData instance{};
             instance.Entity = entity;
+            if (const auto* surface = Science::MatterSurface::Sample(entity))
+            {
+                instance.ScienceEmission = surface->Emission;
+                instance.ScienceProperties = surface->Properties;
+            }
             instance.Flags = 3;
             if (section < ids.size())
             {

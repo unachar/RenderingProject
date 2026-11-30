@@ -234,6 +234,7 @@ GBufferOutput ShadeGBuffer(PSInput3D In, bool frontFace)
         GPUInstanceData graphInstance = gSceneInstances[In.InstanceID];
         MaterialGraphSetObject(graphInput, graphInstance.World, graphInstance.LocalCenter.xyz,
                                graphInstance.LocalExtents.xyz, graphInstance.Entity, graphInstance.Entity != 0xFFFFFFFFu);
+        graphInput.MatterProperties = graphInstance.ScienceProperties;
 #else
         MaterialGraphSetObject(graphInput, World, ObjectBoundsCenter.xyz,
                                ObjectBoundsExtents.w > 0.5f ? ObjectBoundsExtents.xyz : float3(0, 0, 0),
@@ -415,6 +416,13 @@ GBufferOutput ShadeGBuffer(PSInput3D In, bool frontFace)
         output.Shadow.r = 1.0f;
         output.Shadow.b = min(pomVisibility, g_DisplacementSelfShadow);
     }
+#endif
+#ifdef SHADER_GPU_DRIVEN
+    const GPUInstanceData matterInstance = gSceneInstances[In.InstanceID];
+    const float oxide = saturate(matterInstance.ScienceProperties.y) * matterInstance.ScienceEmission.w;
+    const float3 hematite = float3(0.24f, 0.065f, 0.035f);
+    output.Color.rgb = lerp(output.Color.rgb, hematite, oxide);
+    output.EmissionAO.rgb += matterInstance.ScienceEmission.rgb;
 #endif
     output.Color.a = 1.0f;
     return output;

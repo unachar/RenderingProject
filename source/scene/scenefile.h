@@ -1,4 +1,6 @@
 #pragma once
+
+#include "science/presentation/naturalsciencecomponent.h"
 // ============================================================================
 // SceneFile : .scene ファイル（JSON）の読み書きとシーンの変更検知用ハッシュ。ヘッダーのみ。
 //
@@ -1115,6 +1117,8 @@ namespace SceneFile
         a("previewInEditor", c.PreviewInEditor);
     }
 
+    void Visit(Archive& a, Science::NaturalScienceComponent& c);
+
     inline void Visit(Archive& a, NiagaraComponent& c)
     {
         a("asset", c.AssetPath);
@@ -1359,6 +1363,7 @@ namespace SceneFile
         a("bloomThreshold", c.BloomThreshold);
         a("bloomSoftKnee", c.BloomSoftKnee);
         a("bloomRadius", c.BloomRadius);
+        a("material", c.Material);
     }
 
     inline void Visit(Archive& a, InputComponent& c)

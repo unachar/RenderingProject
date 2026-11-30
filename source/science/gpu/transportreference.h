@@ -44,6 +44,7 @@ namespace Science
         std::vector<std::array<float, 3>> Velocity;
 
         static TransportProblem Make();
+        static TransportProblem Make(const TransportGrid& grid, float angularSpeed, float verticalSpeed, float radiusCells);
         // CPU で Steps 回（移流 → 拡散）進めた結果
         std::vector<float> SolveOnCpu() const;
     };

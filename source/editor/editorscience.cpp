@@ -61,6 +61,18 @@ namespace
         }
     }
 
+    void RestartRenderedClouds(const AtmosphereSettings& atmosphere, CloudModelSettings& model)
+    {
+        model.Enabled = true;
+        auto& cloud = CloudRenderer::GetSettings();
+        cloud.Enabled = true;
+        cloud.ShapeSource = CloudShapeSource::Simulation;
+        const float domainWorldWidth = model.DomainWidthMeters / atmosphere.MetersPerWorldUnit;
+        cloud.MaxTraceDistance = std::max(cloud.MaxTraceDistance, 2.0f * domainWorldWidth);
+        cloud.Validate();
+        ScienceEngine::Clouds().RequestReset();
+    }
+
     void DrawCloudProfileSection(AtmosphereSettings& atmosphere)
     {
         auto& model = ScienceEngine::CloudModel();
@@ -93,19 +105,47 @@ namespace
         if (ImGui::Button("このプロファイルを適用"))
         {
             ApplyCloudProfile(profiles[selected], atmosphere, model);
-            // 選んだ雲がすぐ見えるよう、雲の描画を物理シミュレーションの形状で有効にする。
-            auto& cloud = CloudRenderer::GetSettings();
-            cloud.Enabled = true;
-            cloud.ShapeSource = CloudShapeSource::Simulation;
-            // 積乱雲の計算領域（約 20 km）は既定の描画距離より広いので、領域 2 つ分は見えるよう広げる（縮めはしない）。
-            const float domainWorldWidth = model.DomainWidthMeters / atmosphere.MetersPerWorldUnit;
-            cloud.MaxTraceDistance = std::max(cloud.MaxTraceDistance, 2.0f * domainWorldWidth);
-            cloud.Validate();
-            ScienceEngine::Clouds().RequestReset();
+            RestartRenderedClouds(atmosphere, model);
         }
         ImGui::EndDisabled();
         ImGui::SameLine();
         ImGui::TextDisabled("ワールドの尺度・風向き・シードはそのまま");
+    }
+
+    void DrawTokyoObservations(AtmosphereSettings& atmosphere)
+    {
+        static bool climatology = true;
+        static int year = JmaTokyoLastYear;
+        static int month = 7;
+        ImGui::TextUnformatted("気象庁 東京（1926〜2025年）");
+        ImGui::Checkbox("100年間の同月平均", &climatology);
+        if (!climatology)
+        {
+            ImGui::SliderInt("観測年", &year, JmaTokyoFirstYear, JmaTokyoLastYear, "%d 年", Clamp);
+        }
+        ImGui::SliderInt("観測月", &month, 1, 12, "%d 月", Clamp);
+        const JmaTokyoMonth observation = TokyoMonthlyObservation(month, climatology ? std::nullopt : std::optional{year});
+        const auto drawValue = [](const char* label, std::optional<float> value, const char* unit) {
+            if (value)
+            {
+                ImGui::Text("%s %.1f %s", label, *value, unit);
+            }
+            else
+            {
+                ImGui::TextDisabled("%s 有効値なし", label);
+            }
+        };
+        drawValue("気温", observation.TemperatureCelsius, "°C");
+        drawValue("現地気圧", observation.StationPressureHectopascals, "hPa");
+        drawValue("相対湿度", observation.RelativeHumidityPercent, "%");
+        drawValue("平均風速", observation.WindSpeedMetersPerSecond, "m/s");
+        drawValue("観測雲量（参考）", observation.CloudCoverPercent, "%");
+        ImGui::TextWrapped("利用できる地上4項目を適用して雲を再計算します。有効値がない項目には現在の設定を使います。");
+        if (ImGui::Button("観測条件を適用"))
+        {
+            ApplyTokyoMonthlyObservation(observation, atmosphere);
+            RestartRenderedClouds(atmosphere, ScienceEngine::CloudModel());
+        }
     }
 
     void DrawWorldSection(AtmosphereSettings& atmosphere)
@@ -294,6 +334,8 @@ namespace
                     diagnostics.MaxRainWaterGramsPerKilogram);
         ImGui::Text("雲量 %.0f %% | 雲水量の鉛直積分 %.1f g/m²", diagnostics.CloudCoverFraction * 100.0,
                     diagnostics.LiquidWaterPathGramsPerSquareMeter);
+        ImGui::Text("最大雲氷量 %.2f g/kg | 雲氷量の鉛直積分 %.1f g/m²", diagnostics.MaxCloudIceGramsPerKilogram,
+                    diagnostics.IceWaterPathGramsPerSquareMeter);
         if (diagnostics.CloudTopMeters > diagnostics.CloudBottomMeters)
         {
             ImGui::Text("雲底 %.0f m | 雲頂 %.0f m | 雲粒の有効直径 %.1f µm", diagnostics.CloudBottomMeters,
@@ -321,7 +363,7 @@ namespace
         ImGui::Text("蒸発で流入 %.3e kg | 降水で流出 %.3e kg", water.Inflow(), water.Outflow());
         ImGui::Text("収支のずれ %+.2e %%", water.RelativeResidual() * 100.0);
         ImGui::SetItemTooltip("初期量 + 流入 − 流出 と現在量の差。数値スキームの誤差を表します。");
-        ImGui::Text("速度発散の残差 %.2e 1/s", diagnostics.DivergenceResidualPerSecond);
+        ImGui::Text("密度で重み付けした発散の残差 %.2e 1/s", diagnostics.DivergenceResidualPerSecond);
     }
 }
 
@@ -335,6 +377,12 @@ void ImGuiManager::DrawScienceSettingsWindow()
         return;
     }
     auto& atmosphere = ScienceEngine::Atmosphere();
+    const bool sceneControlled = ScienceEngine::HasSceneSettings();
+    if (sceneControlled)
+    {
+        ImGui::TextDisabled("このシーンの設定は NaturalScience の Inspector で変更できます。");
+    }
+    ImGui::BeginDisabled(sceneControlled);
     ImGui::TextWrapped("ワールド全体で共有する物理条件です。雲・霧などの現象はここの値を参照します。");
     if (ImGui::CollapsingHeader("時間とソルバー", ImGuiTreeNodeFlags_DefaultOpen))
     {
@@ -343,6 +391,10 @@ void ImGuiManager::DrawScienceSettingsWindow()
     if (ImGui::CollapsingHeader("雲プロファイル", ImGuiTreeNodeFlags_DefaultOpen))
     {
         DrawCloudProfileSection(atmosphere);
+    }
+    if (ImGui::CollapsingHeader("気象庁の月別観測"))
+    {
+        DrawTokyoObservations(atmosphere);
     }
     if (ImGui::CollapsingHeader("ワールドの尺度"))
     {
@@ -362,5 +414,6 @@ void ImGuiManager::DrawScienceSettingsWindow()
         DrawCloudModelSection();
     }
     atmosphere.Validate();
+    ImGui::EndDisabled();
     ImGui::End();
 }

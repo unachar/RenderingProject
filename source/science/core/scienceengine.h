@@ -24,11 +24,24 @@ namespace Science
 
     // ワールドで共有する科学の状態（大気など）と、全ソルバーのスケジューラーを持つ。
     // 設定値は主スレッドで編集し、各ソルバーは更新の開始時に値をコピーして使う。
+    struct SceneSimulationSettings
+    {
+        ScienceTimeSettings Time;
+        AtmosphereSettings Atmosphere;
+        CloudModelSettings Clouds;
+        HeatSceneSettings Heat;
+        ChemistrySceneSettings Chemistry;
+        LaboratorySettings Laboratory;
+    };
+
     class ScienceEngine
     {
     public:
-        static void Update(double wallSeconds, SimulationScheduler::TimingSink timing = nullptr);
+        static void Update(double wallSeconds, SimulationScheduler::TimingSink timing = nullptr,
+                           const SceneSimulationSettings* scene = nullptr);
         static void Shutdown();
+        static SceneSimulationSettings& ProjectSettings();
+        static bool HasSceneSettings();
 
         static AtmosphereSettings& Atmosphere();
         static CloudModelSettings& CloudModel();

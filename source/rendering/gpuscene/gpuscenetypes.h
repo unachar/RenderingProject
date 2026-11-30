@@ -18,7 +18,8 @@ enum class GpuSceneDirtyFlags : uint32_t
     Mesh = 2,
     Material = 4,
     Bounds = 8,
-    All = 15
+    ScienceSurface = 16,
+    All = 31
 };
 
 inline GpuSceneDirtyFlags operator|(GpuSceneDirtyFlags first, GpuSceneDirtyFlags second)
@@ -45,6 +46,8 @@ struct GPUInstanceData
     uint32_t LODGroupIndex = UINT32_MAX;
     uint32_t VirtualGeometryAssetIndex = UINT32_MAX;
     uint32_t VisibilityPadding[2]{};
+    DirectX::XMFLOAT4 ScienceEmission{};
+    DirectX::XMFLOAT4 ScienceProperties{};
 };
 
 struct GPUMeshData
@@ -80,7 +83,10 @@ struct GPUMaterialData
 
 };
 
-static_assert(sizeof(GPUInstanceData) == 240);
+static_assert(sizeof(GPUInstanceData) == 272);
+static_assert(offsetof(GPUInstanceData, MaterialIndex) == 132);
+static_assert(offsetof(GPUInstanceData, ScienceEmission) == 240);
+static_assert(offsetof(GPUInstanceData, ScienceProperties) == 256);
 static_assert(offsetof(GPUInstanceData, LODGroupIndex) == 224);
 static_assert(offsetof(GPUInstanceData, VirtualGeometryAssetIndex) == 228);
 static_assert(offsetof(GPUInstanceData, PreviousWorld) == 64);

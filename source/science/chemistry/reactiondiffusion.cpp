@@ -31,12 +31,14 @@ namespace Science
         const size_t index = Index(Wrap(x, m_Width), Wrap(y, m_Height));
         m_U[index] = u;
         m_V[index] = v;
+        m_StiffnessDirty = true;
     }
 
     void ReactionDiffusion::SeedCenter(int halfSize)
     {
         std::fill(m_U.begin(), m_U.end(), 1.0);
         std::fill(m_V.begin(), m_V.end(), 0.0);
+        m_StiffnessDirty = true;
         const int cx = m_Width / 2;
         const int cy = m_Height / 2;
         for (int y = cy - halfSize; y < cy + halfSize; ++y)
@@ -53,7 +55,7 @@ namespace Science
     double ReactionDiffusion::StableTimeStep(const GrayScottParameters& parameters) const
     {
         const double diffusion = std::max({parameters.DiffusionU, parameters.DiffusionV, 1.0e-9});
-        return 1.0 / (4.0 * diffusion);
+        return 1.0 / (4.0 * diffusion + std::fabs(parameters.FlowX) + std::fabs(parameters.FlowY));
     }
 
     double ReactionDiffusion::ReactionStiffness(double u, double v)
@@ -86,10 +88,13 @@ namespace Science
         return std::numeric_limits<double>::infinity();
     }
 
+    template <bool Advect>
     double ReactionDiffusion::Step(double timeStep, const GrayScottParameters& p)
     {
         // 次の刻みの安定条件に使う反応項の最大値を、更新と同じ走査で求める（格子をもう一度読まずに済む）。
         double largestStiffness = 0.0;
+        const double flowSpeedX = std::fabs(p.FlowX);
+        const double flowSpeedY = std::fabs(p.FlowY);
         const int lastX = m_Width - 1;
         for (int y = 0; y < m_Height; ++y)
         {
@@ -110,6 +115,8 @@ namespace Science
             const double* upV = &m_V[Index(0, up)];
             const double* downU = &m_U[Index(0, down)];
             const double* downV = &m_V[Index(0, down)];
+            const double* upstreamRowU = p.FlowY >= 0.0 ? upU : downU;
+            const double* upstreamRowV = p.FlowY >= 0.0 ? upV : downV;
             double* nextU = &m_NextU[Index(0, y)];
             double* nextV = &m_NextV[Index(0, y)];
             const auto updateCell = [&](int x, int left, int right) {
@@ -119,8 +126,16 @@ namespace Science
                 const double laplacianU = rowU[left] + rowU[right] + upU[x] + downU[x] - 4.0 * u;
                 const double laplacianV = rowV[left] + rowV[right] + upV[x] + downV[x] - 4.0 * v;
                 const double reaction = u * v * v;
-                const double newU = u + timeStep * (p.DiffusionU * laplacianU - reaction + p.Feed * (1.0 - u));
-                const double newV = v + timeStep * (p.DiffusionV * laplacianV + reaction - (p.Feed + p.Kill) * v);
+                double rateU = p.DiffusionU * laplacianU - reaction + p.Feed * (1.0 - u);
+                double rateV = p.DiffusionV * laplacianV + reaction - (p.Feed + p.Kill) * v;
+                if constexpr (Advect)
+                {
+                    const int upstreamX = p.FlowX >= 0.0 ? left : right;
+                    rateU += flowSpeedX * (rowU[upstreamX] - u) + flowSpeedY * (upstreamRowU[x] - u);
+                    rateV += flowSpeedX * (rowV[upstreamX] - v) + flowSpeedY * (upstreamRowV[x] - v);
+                }
+                const double newU = u + timeStep * rateU;
+                const double newV = v + timeStep * rateV;
                 nextU[x] = newU;
                 nextV[x] = newV;
                 largestStiffness = std::max(largestStiffness, ReactionStiffness(newU, newV));
@@ -140,18 +155,34 @@ namespace Science
 
     void ReactionDiffusion::Advance(double time, const GrayScottParameters& parameters)
     {
-        if (m_Width == 0 || time <= 0.0)
+        if (m_Width == 0 || !std::isfinite(time) || time <= 0.0 ||
+            !std::isfinite(parameters.FlowX) || !std::isfinite(parameters.FlowY))
         {
             return;
         }
-        const double diffusionLimit = SafetyFactor * StableTimeStep(parameters);
-        double largestStiffness = LargestReactionStiffness();
+        if (m_StiffnessDirty)
+        {
+            m_LargestStiffness = LargestReactionStiffness();
+            m_StiffnessDirty = false;
+        }
+        const double transportLimit = StableTimeStep(parameters);
+        const bool hasFlow = parameters.FlowX != 0.0 || parameters.FlowY != 0.0;
         double remaining = time;
         while (remaining > 0.0)
         {
-            const double reactionLimit = SafetyFactor * ReactionTimeLimit(parameters, largestStiffness);
-            const double timeStep = std::min({remaining, diffusionLimit, reactionLimit});
-            largestStiffness = Step(timeStep, parameters);
+            const double reactionLimit = ReactionTimeLimit(parameters, m_LargestStiffness);
+            double stepLimit = std::min(transportLimit, reactionLimit);
+            if (hasFlow)
+            {
+                // 輸送と反応を同じ陽的更新で足すため、濃度を減らす係数の上限も足す。
+                stepLimit = 1.0 / (1.0 / transportLimit + 1.0 / reactionLimit);
+            }
+            const double timeStep = std::min(remaining, SafetyFactor * stepLimit);
+            if (remaining - timeStep == remaining)
+            {
+                break;
+            }
+            m_LargestStiffness = hasFlow ? Step<true>(timeStep, parameters) : Step<false>(timeStep, parameters);
             remaining -= timeStep;
         }
     }

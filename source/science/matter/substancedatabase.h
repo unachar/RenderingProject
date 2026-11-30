@@ -1,10 +1,13 @@
 #pragma once
 
 #include <cmath>
+#include <string>
 #include <string_view>
+#include <vector>
 
 namespace Science
 {
+    struct SubstanceDefinition;
     enum class SubstanceId
     {
         DryAir,
@@ -46,6 +49,8 @@ namespace Science
     {
     public:
         static const Substance& Get(SubstanceId id);
+        static const std::vector<SubstanceDefinition>& MatterPresets();
+        static const SubstanceDefinition* FindMatterPreset(const std::string& id);
 
         // 液体の水に対する飽和水蒸気圧 [Pa]。Romps (2017) Eq. (4)。
         static double SaturationVaporPressureOverLiquid(double temperatureKelvin);

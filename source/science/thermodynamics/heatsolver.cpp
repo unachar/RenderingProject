@@ -454,6 +454,33 @@ namespace Science
         return slice;
     }
 
+    FieldSlice HeatGrid::MoistureSlice(int sliceZ, bool condensation) const
+    {
+        FieldSlice slice{condensation ? "結露量" : "水の残存率", condensation ? "g/m²" : "", m_SizeX, m_SizeY};
+        if (!condensation)
+        {
+            slice.FixedMaximum = 1.0f;
+        }
+        slice.Values.resize(static_cast<size_t>(m_SizeX) * m_SizeY);
+        for (int y = 0; y < m_SizeY; ++y)
+        {
+            for (int x = 0; x < m_SizeX; ++x)
+            {
+                const size_t index = Index(x, y, sliceZ);
+                const size_t pixel = static_cast<size_t>(m_SizeY - 1 - y) * m_SizeX + x;
+                if (condensation)
+                {
+                    slice.Values[pixel] = static_cast<float>(m_Film[index] * 1000.0 / (m_Cell * m_Cell));
+                }
+                else if (m_Material[index] == static_cast<int8_t>(MaterialId::Water))
+                {
+                    slice.Values[pixel] = static_cast<float>(m_Amount[index]);
+                }
+            }
+        }
+        return slice;
+    }
+
     // ---------------------------------------------------------------- 検証
     namespace
     {

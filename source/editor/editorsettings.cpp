@@ -1848,7 +1848,8 @@ bool ImGuiManager::PersistentSettings(ostream* output, const string& key, const 
     field("cloud.Seed", cloud.Seed, 0, 4294967295);
     field("cloud.Debug", cloud.Debug, 0, 7);
     // ワールド共通の科学設定（大気・雲解像モデル・時間）
-    auto& atmosphere = Science::ScienceEngine::Atmosphere();
+    auto& scienceProject = Science::ScienceEngine::ProjectSettings();
+    auto& atmosphere = scienceProject.Atmosphere;
     field("science.MetersPerWorldUnit", atmosphere.MetersPerWorldUnit, 0.01, 1000);
     field("science.GroundWorldHeight", atmosphere.GroundWorldHeight, -100000, 100000);
     field("science.SurfaceTemperatureCelsius", atmosphere.SurfaceTemperatureCelsius, -30, 45);
@@ -1871,7 +1872,7 @@ bool ImGuiManager::PersistentSettings(ostream* output, const string& key, const 
     field("science.LatentHeatFluxWattsPerSquareMeter", atmosphere.LatentHeatFluxWattsPerSquareMeter, -100, 1000);
     field("science.RadiativeCoolingKelvinPerDay", atmosphere.RadiativeCoolingKelvinPerDay, 0, 20);
     field("science.CloudDropletNumberPerCubicCentimeter", atmosphere.CloudDropletNumberPerCubicCentimeter, 10, 3000);
-    auto& cloudModel = Science::ScienceEngine::CloudModel();
+    auto& cloudModel = scienceProject.Clouds;
     field("science.CloudModel.Enabled", cloudModel.Enabled, 0, 1);
     field("science.CloudModel.DomainWidthMeters", cloudModel.DomainWidthMeters, 640, 25600);
     field("science.CloudModel.HorizontalCells", cloudModel.HorizontalCells, 32, 128);
@@ -1881,7 +1882,7 @@ bool ImGuiManager::PersistentSettings(ostream* output, const string& key, const 
     field("science.CloudModel.ClosedWaterCycle", cloudModel.ClosedWaterCycle, 0, 1);
     field("science.CloudModel.InitialSoilWaterMillimeters", cloudModel.InitialSoilWaterMillimeters, 0, 500);
     field("science.CloudModel.FieldCapacityMillimeters", cloudModel.FieldCapacityMillimeters, 10, 500);
-    auto& heat = Science::ScienceEngine::HeatScene();
+    auto& heat = scienceProject.Heat;
     field("science.Heat.Enabled", heat.Enabled, 0, 1);
     field("science.Heat.CellsPerSide", heat.CellsPerSide, 8, 48);
     field("science.Heat.CellMeters", heat.CellMeters, 0.001, 1);
@@ -1892,11 +1893,13 @@ bool ImGuiManager::PersistentSettings(ostream* output, const string& key, const 
     field("science.Heat.ConvectionCoefficient", heat.ConvectionCoefficient, 0, 1000);
     field("science.Heat.SolarIrradiance", heat.SolarIrradiance, 0, 1400);
     field("science.Heat.TimeScale", heat.TimeScale, 0, 1000);
-    auto& chemistry = Science::ScienceEngine::ChemistryScene();
+    auto& chemistry = scienceProject.Chemistry;
     field("science.Chemistry.ReactionDiffusionEnabled", chemistry.ReactionDiffusionEnabled, 0, 1);
     field("science.Chemistry.PatternCells", chemistry.PatternCells, 64, 256);
     field("science.Chemistry.Feed", chemistry.Feed, 0, 0.1);
     field("science.Chemistry.Kill", chemistry.Kill, 0, 0.1);
+    field("science.Chemistry.PatternFlowX", chemistry.PatternFlowX, -1, 1);
+    field("science.Chemistry.PatternFlowY", chemistry.PatternFlowY, -1, 1);
     field("science.Chemistry.PatternTimePerSecond", chemistry.PatternTimePerSecond, 0, 2000);
     field("science.Chemistry.CombustionEnabled", chemistry.CombustionEnabled, 0, 1);
     field("science.Chemistry.EquivalenceRatio", chemistry.EquivalenceRatio, 0.3, 3);
@@ -1908,7 +1911,7 @@ bool ImGuiManager::PersistentSettings(ostream* output, const string& key, const 
     field("science.Chemistry.CorrosionDaysPerSecond", chemistry.CorrosionDaysPerSecond, 0, 3650);
     field("science.Chemistry.FurnaceCelsius", chemistry.FurnaceCelsius, 20, 1200);
     field("science.Chemistry.OxidationMinutesPerSecond", chemistry.OxidationMinutesPerSecond, 0, 600);
-    auto& lab = Science::ScienceEngine::Laboratory();
+    auto& lab = scienceProject.Laboratory;
     field("science.Lab.ErosionEnabled", lab.ErosionEnabled, 0, 1);
     field("science.Lab.ErosionCells", lab.ErosionCells, 64, 256);
     field("science.Lab.ErosionStepsPerSecond", lab.ErosionStepsPerSecond, 0, 200);
@@ -1925,7 +1928,7 @@ bool ImGuiManager::PersistentSettings(ostream* output, const string& key, const 
     field("science.Lab.GravityDaysPerSecond", lab.GravityDaysPerSecond, 0, 3650);
     field("science.Lab.GrowthEnabled", lab.GrowthEnabled, 0, 1);
     field("science.Lab.GrowthHoursPerSecond", lab.GrowthHoursPerSecond, 0, 24);
-    auto& scienceTime = Science::ScienceEngine::Time();
+    auto& scienceTime = scienceProject.Time;
     field("science.TimeScale", scienceTime.TimeScale, 0, 600);
     field("science.Paused", scienceTime.Paused, 0, 1);
     field("science.BudgetMillisecondsPerSecond", scienceTime.BudgetMillisecondsPerSecond, 0, 1000);

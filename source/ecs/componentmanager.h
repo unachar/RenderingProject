@@ -458,6 +458,9 @@ struct PostProcessComponent
     float BloomThreshold = 2.0f;
     float BloomSoftKnee = 0.5f;
     float BloomRadius = 1.0f;
+    // ポストプロセスマテリアル（Material Domain = Post Process の *.material）。
+    // 空なら Type に対応する組み込みのマテリアル（asset/PostEffect）を使う
+    string Material;
 };
 
 struct NameComponent

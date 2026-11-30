@@ -522,6 +522,12 @@
     <ClCompile Include="source\rendering\materialbindings.cpp">
       <Filter>rendering</Filter>
     </ClCompile>
+    <ClCompile Include="source\rendering\postprocessmaterial.cpp">
+      <Filter>rendering</Filter>
+    </ClCompile>
+    <ClInclude Include="source\rendering\postprocessmaterial.h">
+      <Filter>rendering</Filter>
+    </ClInclude>
     <ClCompile Include="source\rendering\postprocesspass.cpp">
       <Filter>rendering</Filter>
     </ClCompile>

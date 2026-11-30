@@ -126,6 +126,25 @@ namespace
     }
 
     CloudSettings g_Settings;
+
+    bool UsesSimulatedClouds()
+    {
+        if (Science::ScienceEngine::HasSceneSettings())
+        {
+            return Science::ScienceEngine::CloudModel().Enabled;
+        }
+        return g_Settings.ShapeSource == CloudShapeSource::Simulation;
+    }
+
+    bool CloudsEnabled()
+    {
+        if (Science::ScienceEngine::HasSceneSettings() && Science::ScienceEngine::CloudModel().Enabled)
+        {
+            return true;
+        }
+        return g_Settings.Enabled && (!Science::ScienceEngine::HasSceneSettings() ||
+                                      g_Settings.ShapeSource != CloudShapeSource::Simulation);
+    }
     ComPtr<ID3D12Device> g_Device;
     ComPtr<ID3D12DescriptorHeap> g_Heap;
     ComPtr<ID3D12RootSignature> g_DrawRoot;
@@ -808,7 +827,8 @@ void CloudRenderer::PrepareLighting(ID3D12GraphicsCommandList* commands, UINT fr
     const UINT cloudHeight = max(1u, static_cast<UINT>(ceilf(height * g_Settings.ResolutionScale)));
     ID3D12DescriptorHeap* heaps[] = {g_Heap.Get()};
     commands->SetDescriptorHeaps(1, heaps);
-    if (g_Settings.Enabled && (g_NoiseDirty || g_GeneratedSeed != g_Settings.Seed))
+    const bool cloudsEnabled = CloudsEnabled();
+    if (cloudsEnabled && (g_NoiseDirty || g_GeneratedSeed != g_Settings.Seed))
     {
         RenderProfiler::ScopedEvent profile("Cloud Noise Generation", commands);
         DispatchNoise(commands, g_BaseNoise.Get(), g_BasePso.Get(), kBaseUav, 128);
@@ -826,8 +846,8 @@ void CloudRenderer::PrepareLighting(ID3D12GraphicsCommandList* commands, UINT fr
             g_CustomPending = false;
         }
     }
-    const bool simulation = g_Settings.ShapeSource == CloudShapeSource::Simulation;
-    if (simulation && g_Settings.Enabled)
+    const bool simulation = UsesSimulatedClouds();
+    if (simulation && cloudsEnabled)
     {
         if (!g_SimulationUpload.Snapshot)
         {
@@ -884,7 +904,7 @@ void CloudRenderer::PrepareLighting(ID3D12GraphicsCommandList* commands, UINT fr
                          static_cast<UINT>(g_Settings.Debug), static_cast<UINT>(g_Settings.LayerCount)};
     constants.Extent = {static_cast<float>(width), static_cast<float>(height), static_cast<float>(cloudWidth),
                         static_cast<float>(cloudHeight)};
-    constants.Trace = {g_Settings.MaxTraceDistance, g_Settings.NoiseSlice, static_cast<float>(g_Settings.Enabled),
+    constants.Trace = {g_Settings.MaxTraceDistance, g_Settings.NoiseSlice, static_cast<float>(cloudsEnabled),
                        static_cast<float>(g_Settings.CastShadows)};
     if (g_SimulationBound)
     {
@@ -947,7 +967,7 @@ void CloudRenderer::Render(ID3D12GraphicsCommandList* commands, UINT frameIndex,
                            D3D12_CPU_DESCRIPTOR_HANDLE sceneRtv, DXGI_FORMAT sceneFormat)
 {
     g_RenderedValid = false;
-    if (!g_Available || !g_Settings.Enabled || !commands || !width || !height || !camera || !light || !g_RtvStart.ptr)
+    if (!g_Available || !CloudsEnabled() || !commands || !width || !height || !camera || !light || !g_RtvStart.ptr)
     {
         return;
     }

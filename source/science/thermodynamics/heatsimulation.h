@@ -20,6 +20,8 @@ namespace Science
         float HeaterWatts = 150.0f;
         float ConvectionCoefficient = 10.0f; // W/(m²·K)
         float SolarIrradiance = 0.0f;        // W/m²
+        bool Radiation = true;
+        bool Evaporation = true;
         float TimeScale = 1.0f;              // ワールドの時間倍率にさらに掛ける倍率
 
         void Validate();
@@ -32,6 +34,8 @@ namespace Science
         {
             FieldSlice Temperature;
             FieldSlice Liquid;
+            FieldSlice WaterAmount;
+            FieldSlice Condensation;
             double Energy = 0.0;
             double Water = 0.0;
             double DroppedSeconds = 0.0;

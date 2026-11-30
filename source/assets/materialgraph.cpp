@@ -540,7 +540,12 @@ namespace
         {Kind::FunctionCall, "Material Function", Type::Numeric, {}},
         {Kind::FunctionInput, "Function Input", Type::Numeric, {{"Value", Type::Numeric}}},
         {Kind::FunctionOutput, "Function Output", Type::Numeric, {{"Value", Type::Numeric}}},
-        {Kind::Swizzle, "Swizzle", Type::Numeric, {{"Input", Type::Numeric}}}};
+        {Kind::Swizzle, "Swizzle", Type::Numeric, {{"Input", Type::Numeric}}},
+        {Kind::MatterProperties, "Matter Properties", Type::Vector4, {}},
+        // ---- ポストプロセス（UE の Material Domain = Post Process）
+        {Kind::SceneTexture, "Scene Texture", Type::Vector4, {{"UV", Type::Vector2}}},
+        {Kind::ViewSize, "View Size", Type::Vector2, {}},
+        {Kind::SceneTexelSize, "Scene Texel Size", Type::Vector2, {}}};
 
     int Dimensions(Type type)
     {
@@ -2644,6 +2649,11 @@ std::vector<MaterialGraphDiagnostic> MaterialGraph::Diagnose() const
         {
             result.push_back({node.Id, false, "バイパス中（入力 0 をそのまま出力）"});
         }
+        if (IsPostProcessNode(node.Kind) && !Settings.IsPostProcess())
+        {
+            result.push_back({node.Id, false,
+                              "Post Process ドメイン専用のノードです（Surface ではプレビュー用の値になります）"});
+        }
         switch (node.Kind)
         {
             case Kind::NamedRerouteUsage: {
@@ -3043,6 +3053,11 @@ MaterialGraphMode MaterialGraph::ModeFromMaterial(const MaterialAssetData& mater
 const char* MaterialGraph::OutputPinInactiveReason(MaterialOutputPin pin, const MaterialGraphSettings& settings)
 {
     using Pin = MaterialOutputPin;
+    if (settings.IsPostProcess())
+    {
+        // UE と同じく、Post Process ドメインでは Emissive Color が画面の最終色になる
+        return pin == Pin::Emissive ? nullptr : "Post Process ドメインでは Emissive Color だけを使います";
+    }
     if (pin == Pin::ShadingStrength && settings.ShadingModel == 0)
     {
         return "Shading Model が Default Lit のときは使えません";
@@ -4257,6 +4272,9 @@ Json::Value MaterialGraph::ToJson() const
         settings["solidSpace"] = Settings.SolidSpace;
         settings["liveResolution"] = Settings.LiveResolution;
         settings["liveRate"] = Settings.LiveRate;
+        settings["materialDomain"] = Settings.Domain;
+        settings["blendableLocation"] = Settings.BlendableLocation;
+        settings["postLensEffects"] = Settings.PostLensEffects;
         document["settings"] = std::move(settings);
     }
     return document;
@@ -4628,6 +4646,13 @@ bool MaterialGraph::FromJson(const Json::Value& document, MaterialGraph& graph, 
         }
         readInt("liveResolution", loaded.Settings.LiveResolution, 32, 1024);
         readFloat("liveRate", loaded.Settings.LiveRate, 1.0f, 120.0f);
+        readInt("materialDomain", loaded.Settings.Domain, 0, static_cast<int>(MaterialGraphDomain::Count) - 1);
+        readInt("blendableLocation", loaded.Settings.BlendableLocation, 0,
+                static_cast<int>(MaterialBlendableLocation::Count) - 1);
+        if (settings["postLensEffects"].isBool())
+        {
+            loaded.Settings.PostLensEffects = settings["postLensEffects"].asBool();
+        }
         if (settings["autoBake"].isBool())
         {
             loaded.Settings.AutoBake = settings["autoBake"].asBool();

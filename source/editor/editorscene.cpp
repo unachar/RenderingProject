@@ -19,6 +19,10 @@
 #include "texturemanager.h"
 #include "modelmanager.h"
 #include "scenefile.h"
+#include "science/presentation/naturalscienceparameters.h"
+#include "science/matter/gasfield.h"
+#include "science/matter/mattersimulation.h"
+#include <tuple>
 #include "editorwidgets.h"
 #include "camera.h"
 #include "graphicsdevice.h"
@@ -57,8 +61,203 @@
 
 using namespace EditorWidgets;
 
+void SceneFile::Visit(Archive& a, Science::NaturalScienceComponent& c)
+{
+    a("enabled", c.Enabled);
+    if (a.Reading())
+    {
+        c.LaboratoryDisplay = true;
+    }
+    if (a.Reading() || !c.LaboratoryDisplay)
+    {
+        a.Object("matter", [&](Archive& matter) {
+            c.LaboratoryDisplay = false;
+            auto& settings = c.Matter;
+            matter("role", settings.Role);
+            matter("initialState", settings.InitialState);
+            matter("substance", settings.Substance);
+            matter.Array("composition", settings.Composition, [](Archive& species, Science::SpeciesFraction& entry) {
+                species("species", entry.Id);
+                species("massFraction", entry.MassFraction);
+                species("phase", entry.PhaseOverride);
+            });
+            matter("temperatureK", settings.TemperatureK);
+            matter("pressurePa", settings.PressurePa);
+            matter("massKg", settings.MassKg);
+            matter("volumeM3", settings.VolumeM3);
+            matter("densityKgM3", settings.DensityKgM3);
+            matter("specificHeatJPerKgK", settings.SpecificHeatJPerKgK);
+            matter("conductivityWPerMK", settings.ConductivityWPerMK);
+            matter("expansionPerK", settings.ExpansionPerK);
+            matter("meltingK", settings.MeltingK);
+            matter("boilingK", settings.BoilingK);
+            matter("fusionJPerKg", settings.FusionJPerKg);
+            matter("vaporizationJPerKg", settings.VaporizationJPerKg);
+            matter("emissivity", settings.Emissivity);
+            matter("heatingW", settings.HeatingW);
+            matter("convectionWPerM2K", settings.ConvectionWPerM2K);
+            matter("thermal", settings.Thermal);
+            matter("phaseTransition", settings.PhaseTransition);
+            matter("interaction", settings.Interaction);
+            matter("diffusivityM2PerS", settings.DiffusivityM2PerS);
+            matter("chemistry", settings.Chemistry);
+            matter("renderSurface", settings.RenderSurface);
+            matter("thermalEmissionGain", settings.ThermalEmissionGain);
+            matter("relativeHumidity", settings.RelativeHumidity);
+            matter("oxygenMoleFraction", settings.OxygenMoleFraction);
+            matter("solarWPerM2", settings.SolarWPerM2);
+            matter("altitudeM", settings.AltitudeM);
+            matter("groundTemperatureK", settings.GroundTemperatureK);
+            matter("gravityMPerS2", settings.GravityMPerS2);
+            matter("windMPerS", settings.WindMPerS);
+            matter("lapseRateKPerKm", settings.LapseRateKPerKm);
+            matter("timeScale", settings.TimeScale);
+            matter.Object("gasVolume", [&](Archive& gas) {
+                auto& volume = settings.GasVolume;
+                gas("enabled", volume.Enabled);
+                gas("mode", volume.Mode);
+                gas("domainScale", volume.DomainScale);
+                gas("openBoundary", volume.OpenBoundary);
+                gas("resolution", volume.Resolution);
+                gas("emissionKgPerS", volume.EmissionKgPerS);
+                gas("particleRadiusM", volume.ParticleRadiusM);
+                gas("budgetMilliseconds", volume.BudgetMilliseconds);
+            });
+        });
+    }
+    if (!c.LaboratoryDisplay)
+    {
+        if (a.Reading())
+        {
+            c.Matter.Role = static_cast<Science::MatterRole>(std::clamp(static_cast<int>(c.Matter.Role), 0, 2));
+            c.Matter.InitialState = static_cast<Science::MatterState>(std::clamp(static_cast<int>(c.Matter.InitialState), 0, 2));
+            auto& volume = c.Matter.GasVolume;
+            volume.Mode = static_cast<Science::GasVolumeMode>(std::clamp(static_cast<int>(volume.Mode), 0, 3));
+            volume.DomainScale = std::isfinite(volume.DomainScale) ? std::clamp(volume.DomainScale, 1.0, 16.0) : 2.0;
+            volume.Resolution = std::clamp(volume.Resolution, 8, 96);
+            volume.ParticleRadiusM = std::isfinite(volume.ParticleRadiusM) ? std::clamp(volume.ParticleRadiusM, 1e-7, 1e-2) : 10e-6;
+            volume.BudgetMilliseconds = std::isfinite(volume.BudgetMilliseconds) ? std::clamp(volume.BudgetMilliseconds, 0.5, 100.0) : 8.0;
+            c.Matter.TimeScale = std::isfinite(c.Matter.TimeScale) ? std::clamp(c.Matter.TimeScale, 0.0, 3600.0) : 1.0;
+        }
+        return;
+    }
+    Science::VisitNaturalScienceParameters(c, [&](const char* key, const char*, auto fields) {
+        a.Object(key, [&](Archive& group) {
+            fields([&](const char* name, const char*, auto& value, auto... range) {
+                group(name, value);
+                if constexpr (sizeof...(range) == 3)
+                {
+                    if (group.Reading())
+                    {
+                        const auto [minimum, maximum, format] = std::tuple{range...};
+                        if constexpr (std::is_floating_point_v<std::remove_reference_t<decltype(value)>>)
+                        {
+                            if (!std::isfinite(value))
+                            {
+                                value = minimum;
+                            }
+                        }
+                        value = std::clamp(value, minimum, maximum);
+                    }
+                }
+            });
+        });
+    });
+    if (a.Reading())
+    {
+        c.Simulation.Heat.Validate();
+        c.Simulation.Clouds.Validate();
+    }
+}
+
 namespace
 {
+    // ---- NaturalScience の気体ボリューム：メッシュの代わりに、範囲をワイヤーフレームの箱で重ねる
+    //  ・実線：Entity の範囲（気体を置いた場所）。選択中は太く明るく
+    //  ・淡い線：Initial / Emitter が広がる範囲（範囲の倍率）。再生中は共有の計算領域も重ねる
+    void DrawWorldLine(ImDrawList* draw, XMVECTOR start, XMVECTOR end, FXMMATRIX viewProjection, ImVec2 origin,
+                       ImVec2 size, ImU32 color, float thickness)
+    {
+        XMVECTOR first = XMVector4Transform(start, viewProjection);
+        XMVECTOR second = XMVector4Transform(end, viewProjection);
+        // 同次座標で視錐台にクリップし、カメラの後ろへ回った端点で線が反転しないようにする（逆 Z も同じ式で扱える）
+        const XMVECTOR planes[] = {XMVectorSet(1, 0, 0, 1), XMVectorSet(-1, 0, 0, 1), XMVectorSet(0, 1, 0, 1),
+                                   XMVectorSet(0, -1, 0, 1), XMVectorSet(0, 0, 1, 0), XMVectorSet(0, 0, -1, 1)};
+        for (const auto& plane : planes)
+        {
+            const float a = XMVectorGetX(XMVector4Dot(first, plane));
+            const float b = XMVectorGetX(XMVector4Dot(second, plane));
+            if (a < 0.0f && b < 0.0f)
+            {
+                return;
+            }
+            if ((a < 0.0f) != (b < 0.0f))
+            {
+                const XMVECTOR intersection = XMVectorLerp(first, second, a / (a - b));
+                (a < 0.0f ? first : second) = intersection;
+            }
+        }
+        const auto toScreen = [&](FXMVECTOR clip) {
+            const float w = (std::max)(XMVectorGetW(clip), 1e-6f);
+            return ImVec2(origin.x + (XMVectorGetX(clip) / w * 0.5f + 0.5f) * size.x,
+                          origin.y + (0.5f - XMVectorGetY(clip) / w * 0.5f) * size.y);
+        };
+        draw->AddLine(toScreen(first), toScreen(second), color, thickness);
+    }
+
+    void DrawWorldBox(ImDrawList* draw, const BoundingBox& box, FXMMATRIX viewProjection, ImVec2 origin, ImVec2 size,
+                      ImU32 color, float thickness)
+    {
+        XMFLOAT3 corners[BoundingBox::CORNER_COUNT];
+        box.GetCorners(corners);
+        // GetCorners の順序：0–3 が手前の面、4–7 が奥の面（どちらも同じ回り順）
+        constexpr int kEdges[12][2] = {{0, 1}, {1, 2}, {2, 3}, {3, 0}, {4, 5}, {5, 6},
+                                       {6, 7}, {7, 4}, {0, 4}, {1, 5}, {2, 6}, {3, 7}};
+        for (const auto& edge : kEdges)
+        {
+            DrawWorldLine(draw, XMVectorSetW(XMLoadFloat3(&corners[edge[0]]), 1.0f),
+                          XMVectorSetW(XMLoadFloat3(&corners[edge[1]]), 1.0f), viewProjection, origin, size, color,
+                          thickness);
+        }
+    }
+
+    void DrawGasVolumeBounds(ImDrawList* draw, ImVec2 origin, ImVec2 size, EntityID selected)
+    {
+        if (!draw || size.x <= 0.0f || size.y <= 0.0f || EditorVisibility::g_Replaced.empty())
+        {
+            return;
+        }
+        XMMATRIX view, projection;
+        Camera::GetCameraMatrices(Camera::GetCameraEntity(), view, projection);
+        const XMMATRIX viewProjection = view * projection;
+        const float scale = EditorPreferences::Get().UiScale;
+        draw->PushClipRect(origin, {origin.x + size.x, origin.y + size.y}, true);
+        if (const auto* field = Science::MatterSimulation::SceneGasField(); field && field->Valid())
+        {
+            DrawWorldBox(draw, field->Domain(), viewProjection, origin, size, IM_COL32(120, 200, 255, 60), 1.0f * scale);
+        }
+        for (const uint32_t entity : EditorVisibility::g_Replaced)
+        {
+            BoundingBox volume, domain;
+            if (EditorVisibility::IsHiddenByUser(entity) ||
+                !Science::MatterSimulation::GasVolumeBounds(entity, volume, domain))
+            {
+                continue;
+            }
+            const bool isSelected = entity == selected;
+            if (domain.Extents.x != volume.Extents.x || domain.Extents.y != volume.Extents.y ||
+                domain.Extents.z != volume.Extents.z)
+            {
+                DrawWorldBox(draw, domain, viewProjection, origin, size,
+                             isSelected ? IM_COL32(150, 215, 255, 110) : IM_COL32(150, 215, 255, 55), 1.0f * scale);
+            }
+            DrawWorldBox(draw, volume, viewProjection, origin, size,
+                         isSelected ? IM_COL32(170, 225, 255, 255) : IM_COL32(150, 215, 255, 170),
+                         (isSelected ? 2.0f : 1.25f) * scale);
+        }
+        draw->PopClipRect();
+    }
+
     struct PrimitiveCreationState
     {
         EntityID Entity = g_kINVALID_ENTITY;
@@ -265,6 +464,7 @@ void ImGuiManager::DrawSceneViewWindow()
     {
         VirtualGeometryDebug::DrawViewport(drawList, cursor, imageSize, m_SelectedEntity);
         NiagaraScene::DrawBoundsGrid(drawList, cursor, imageSize, m_SelectedEntity);
+        DrawGasVolumeBounds(drawList, cursor, imageSize, m_SelectedEntity);
     }
     ImGuizmo::SetID(static_cast<int>(ImGui::GetID("SceneTransformGizmo")));
     DrawTransformGizmo();
@@ -1809,7 +2009,7 @@ void ImGuiManager::PickEntityFromMouse()
     for (EntityID entity : World::GetView<TransformComponent>())
     {
         // #5 ロック中 / 非表示はビューポートのクリックで選ばない
-        if (!IsEditableEntity(entity) || EditorVisibility::IsLocked(entity) || EditorVisibility::IsHidden(entity))
+        if (!IsEditableEntity(entity) || EditorVisibility::IsLocked(entity) || EditorVisibility::IsHiddenByUser(entity))
         {
             continue;
         }
@@ -2104,6 +2304,7 @@ namespace
         VisitLiveComponent<PlaneChunkComponent>(archive, "planeChunks", entity);
         VisitLiveComponent<ProceduralMotionComponent>(archive, "motion", entity);
         VisitLiveComponent<NiagaraComponent>(archive, "niagara", entity);
+        VisitLiveComponent<Science::NaturalScienceComponent>(archive, "naturalScience", entity);
         VisitLiveComponent<MaterialComponent>(archive, "material", entity);
         VisitLiveComponent<AABBComponent>(archive, "aabb", entity);
         VisitLiveComponent<SpriteComponent>(archive, "sprite", entity);
@@ -2695,6 +2896,7 @@ void ImGuiManager::RestoreLoadedEntity(EntityID entity, Json::Value& record,
     SceneFile::Component(archive, "planeChunks", snapshot.HasPlaneChunk, snapshot.PlaneChunk);
     SceneFile::Component(archive, "motion", snapshot.HasProceduralMotion, snapshot.ProceduralMotion);
     SceneFile::Component(archive, "niagara", snapshot.HasNiagara, snapshot.Niagara);
+    SceneFile::Component(archive, "naturalScience", snapshot.HasNaturalScience, snapshot.NaturalScience);
     SceneFile::Component(archive, "material", snapshot.HasMaterial, snapshot.Material);
     SceneFile::Component(archive, "aabb", snapshot.HasAabb, snapshot.Aabb);
     SceneFile::Component(archive, "sprite", snapshot.HasSprite, snapshot.Sprite);
@@ -4159,7 +4361,7 @@ const char* ImGuiManager::SceneComponentLabel(const string& key)
         {"name", "名前 / フォルダー"}, {"transform", "トランスフォーム"}, {"shader", "シェーダー"},
         {"staticModel", "スタティックモデル"}, {"animationModel", "アニメーションモデル"}, {"light", "ライト"},
         {"sun", "太陽光"}, {"terrain", "地形"}, {"planeChunks", "地形チャンク"}, {"motion", "プロシージャルモーション"},
-        {"niagara", "Niagara"}, {"material", "マテリアル"}, {"aabb", "AABB"}, {"sprite", "スプライト"},
+        {"niagara", "Niagara"}, {"naturalScience", "NaturalScience"}, {"material", "マテリアル"}, {"aabb", "AABB"}, {"sprite", "スプライト"},
         {"mesh", "メッシュ"}, {"meshVertices", "メッシュ頂点"}, {"camera", "カメラ"}, {"postProcess", "ポストプロセス"},
         {"input", "入力"}, {"move", "移動"}, {"physics", "物理"}, {"timeline", "タイムライン"}, {"obb", "OBB"},
         {"lod", "LOD"}, {"instancing", "インスタンシング"},
@@ -4190,7 +4392,7 @@ void ImGuiManager::BoxSelectEntities(ImVec2 screenMin, ImVec2 screenMax, bool ad
     vector<EntityID> hits;
     for (EntityID entity : World::GetView<TransformComponent>())
     {
-        if (!IsEditableEntity(entity) || EditorVisibility::IsLocked(entity) || EditorVisibility::IsHidden(entity))
+        if (!IsEditableEntity(entity) || EditorVisibility::IsLocked(entity) || EditorVisibility::IsHiddenByUser(entity))
         {
             continue;
         }

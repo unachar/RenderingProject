@@ -1,0 +1,373 @@
+{
+  "links": [
+    {
+      "id": 7,
+      "source": 3,
+      "target": 5
+    },
+    {
+      "id": 22,
+      "source": 9,
+      "target": 17
+    },
+    {
+      "id": 23,
+      "source": 11,
+      "target": 18
+    },
+    {
+      "id": 24,
+      "source": 13,
+      "target": 19
+    },
+    {
+      "id": 25,
+      "source": 15,
+      "target": 20
+    },
+    {
+      "id": 32,
+      "source": 21,
+      "target": 29
+    },
+    {
+      "id": 33,
+      "source": 27,
+      "target": 30
+    },
+    {
+      "id": 38,
+      "source": 6,
+      "target": 35
+    },
+    {
+      "id": 39,
+      "source": 31,
+      "target": 36
+    },
+    {
+      "id": 66,
+      "source": 37,
+      "target": 45
+    }
+  ],
+  "nodeNames": 2,
+  "nodes": [
+    {
+      "id": 1,
+      "inputs": [
+        2
+      ],
+      "kind": "Scene Texture",
+      "name": "Scene Texture",
+      "output": 3,
+      "position": [
+        0.0,
+        0.0
+      ],
+      "size": [
+        400.0,
+        250.0
+      ],
+      "texture": "guid:0000000000000000",
+      "value": [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "comment": "PostProcessInput0（色収差込み）"
+    },
+    {
+      "id": 4,
+      "inputs": [
+        5
+      ],
+      "kind": "Component Mask",
+      "name": "Component Mask",
+      "output": 6,
+      "position": [
+        300.0,
+        0.0
+      ],
+      "size": [
+        400.0,
+        250.0
+      ],
+      "texture": "guid:0000000000000000",
+      "value": [
+        1.0,
+        1.0,
+        1.0,
+        0.0
+      ]
+    },
+    {
+      "id": 8,
+      "inputs": [],
+      "kind": "Screen Position",
+      "name": "Screen Position",
+      "output": 9,
+      "position": [
+        -300.0,
+        250.0
+      ],
+      "size": [
+        400.0,
+        250.0
+      ],
+      "texture": "guid:0000000000000000",
+      "value": [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": 10,
+      "inputs": [],
+      "kind": "Scalar Parameter",
+      "name": "BloomThreshold",
+      "output": 11,
+      "position": [
+        -300.0,
+        350.0
+      ],
+      "size": [
+        400.0,
+        250.0
+      ],
+      "texture": "guid:0000000000000000",
+      "value": [
+        2.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": 12,
+      "inputs": [],
+      "kind": "Scalar Parameter",
+      "name": "BloomSoftKnee",
+      "output": 13,
+      "position": [
+        -300.0,
+        450.0
+      ],
+      "size": [
+        400.0,
+        250.0
+      ],
+      "texture": "guid:0000000000000000",
+      "value": [
+        0.5,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": 14,
+      "inputs": [],
+      "kind": "Scalar Parameter",
+      "name": "BloomRadius",
+      "output": 15,
+      "position": [
+        -300.0,
+        550.0
+      ],
+      "size": [
+        400.0,
+        250.0
+      ],
+      "texture": "guid:0000000000000000",
+      "value": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": 16,
+      "inputs": [
+        17,
+        18,
+        19,
+        20
+      ],
+      "kind": "CustomHLSL",
+      "name": "Bloom Extract + Blur",
+      "output": 21,
+      "position": [
+        100.0,
+        300.0
+      ],
+      "size": [
+        400.0,
+        250.0
+      ],
+      "texture": "guid:0000000000000000",
+      "value": [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "customHlsl": {
+        "code": "// 輝度のしきい値（ソフトニー）で明るい部分を抜き出し、3x3 のテントでぼかす（旧 postProcessBloomPS と同じ）\nconst float2 offsets[9] = {float2(0, 0), float2(1, 0), float2(-1, 0), float2(0, 1), float2(0, -1),\n                           float2(1, 1), float2(1, -1), float2(-1, 1), float2(-1, -1)};\nconst float weights[9] = {0.20, 0.12, 0.12, 0.12, 0.12, 0.08, 0.08, 0.08, 0.08};\nconst float2 texel = max(Radius, 0.01) * MG_PPTexelSize();\nconst float knee = Threshold * saturate(SoftKnee);\nfloat3 bloom = 0;\n[unroll] for (int i = 0; i < 9; ++i)\n{\n    const float3 color = MG_PPSceneTexture(1u, UV + offsets[i] * texel).rgb;\n    const float brightness = dot(color, float3(0.2126, 0.7152, 0.0722));\n    const float soft = clamp(brightness - Threshold + knee, 0, 2 * knee);\n    const float softPart = soft * soft / max(4 * knee, 1e-5);\n    const float hardPart = max(brightness - Threshold, 0);\n    bloom += color * (max(softPart, hardPart) / max(brightness, 1e-5)) * weights[i];\n}\nreturn bloom;",
+        "type": 3,
+        "pixelDiscard": false,
+        "inputs": [
+          "UV",
+          "Threshold",
+          "SoftKnee",
+          "Radius"
+        ]
+      },
+      "comment": "Scalar Parameter の値はカメラの Bloom 設定で上書きされる"
+    },
+    {
+      "id": 26,
+      "inputs": [],
+      "kind": "Scalar Parameter",
+      "name": "Intensity",
+      "output": 27,
+      "position": [
+        400.0,
+        500.0
+      ],
+      "size": [
+        400.0,
+        250.0
+      ],
+      "texture": "guid:0000000000000000",
+      "value": [
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": 28,
+      "inputs": [
+        29,
+        30
+      ],
+      "kind": "Multiply",
+      "name": "Multiply",
+      "output": 31,
+      "position": [
+        650.0,
+        300.0
+      ],
+      "size": [
+        400.0,
+        250.0
+      ],
+      "texture": "guid:0000000000000000",
+      "value": [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": 34,
+      "inputs": [
+        35,
+        36
+      ],
+      "kind": "Add",
+      "name": "Add",
+      "output": 37,
+      "position": [
+        900.0,
+        0.0
+      ],
+      "size": [
+        400.0,
+        250.0
+      ],
+      "texture": "guid:0000000000000000",
+      "value": [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    {
+      "id": 40,
+      "inputs": [
+        41,
+        42,
+        43,
+        44,
+        45,
+        46,
+        47,
+        48,
+        49,
+        50,
+        51,
+        52,
+        53,
+        54,
+        55,
+        56,
+        57,
+        58,
+        59,
+        60,
+        61,
+        62,
+        63,
+        64
+      ],
+      "kind": "Material Output",
+      "name": "Material Output",
+      "output": 65,
+      "position": [
+        1200.0,
+        0.0
+      ],
+      "size": [
+        400.0,
+        250.0
+      ],
+      "texture": "guid:0000000000000000",
+      "value": [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    }
+  ],
+  "settings": {
+    "materialMode": 0,
+    "surface": -1,
+    "cull": -1,
+    "shadingModel": -1,
+    "shadowMode": -1,
+    "alphaCutoff": -1.0,
+    "bakeResolution": 512,
+    "bakeTime": 0.0,
+    "autoBake": false,
+    "liveUpdate": false,
+    "runtimeEvaluation": false,
+    "realtimeDetail": false,
+    "solidSpace": 0,
+    "liveResolution": 256,
+    "liveRate": 30.0,
+    "materialDomain": 1,
+    "blendableLocation": 0,
+    "postLensEffects": true
+  },
+  "version": 1
+}

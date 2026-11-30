@@ -114,6 +114,46 @@ namespace Science
         return std::norm(r);
     }
 
+    PolarizedReflectance Spectral::ThinFilmReflectanceAtAngle(double wavelength, double ambientIndex, double filmIndex,
+                                                            double thicknessNanometers, std::complex<double> substrateIndex,
+                                                            double incidenceRadians)
+    {
+        using Complex = std::complex<double>;
+        const double ambientSquared = ambientIndex * ambientIndex;
+        const double filmSquared = filmIndex * filmIndex;
+        const Complex substrateSquared = substrateIndex * substrateIndex;
+        const double ambientNormal = ambientIndex * std::cos(incidenceRadians);
+        const double tangential = ambientIndex * std::sin(incidenceRadians);
+        const double tangentialSquared = tangential * tangential;
+        const Complex filmNormal = std::sqrt(Complex(filmSquared - tangentialSquared, 0.0));
+        const Complex substrateNormal = std::sqrt(substrateSquared - tangentialSquared);
+
+        // Byrnes, arXiv:1603.02720, §§2–4。q = n cos θ とし、臨界角でも連続な (exp(i L q) − 1) / q を使う。
+        const double roundTrip = 4.0 * Units::Pi * thicknessNanometers / wavelength;
+        Complex phasePerFilmNormal(0.0, roundTrip);
+        if (filmNormal.imag() > 0.0)
+        {
+            phasePerFilmNormal = std::expm1(-roundTrip * filmNormal.imag()) / filmNormal;
+        }
+        else if (filmNormal.real() > 0.0)
+        {
+            const double phase = roundTrip * filmNormal.real();
+            const double halfPhaseSine = std::sin(0.5 * phase);
+            phasePerFilmNormal = Complex(-2.0 * halfPhaseSine * halfPhaseSine, std::sin(phase)) / filmNormal.real();
+        }
+
+        const auto reflectance = [](double ambient, Complex film, Complex substrate, Complex phasePerFilm) {
+            // Airy の式に Fresnel 係数を代入し、膜の法線方向波数で約分した形。
+            const Complex coupling = (film - substrate) * phasePerFilm;
+            const Complex numerator = 2.0 * (ambient - substrate) + (ambient + film) * coupling;
+            const Complex denominator = 2.0 * (ambient + substrate) + (ambient - film) * coupling;
+            return std::norm(numerator / denominator);
+        };
+        return {reflectance(ambientNormal, filmNormal, substrateNormal, phasePerFilmNormal),
+                reflectance(ambientNormal / ambientSquared, filmNormal / filmSquared, substrateNormal / substrateSquared,
+                            phasePerFilmNormal * filmSquared)};
+    }
+
     double Spectral::Bk7RefractiveIndex(double wavelength)
     {
         const double l2 = (wavelength * 1.0e-3) * (wavelength * 1.0e-3); // µm²

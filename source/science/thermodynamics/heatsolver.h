@@ -114,6 +114,7 @@ namespace Science
         // z = sliceZ の鉛直断面（x 横、y 縦）。物質のないセルは NaN。
         FieldSlice TemperatureSlice(int sliceZ) const;
         FieldSlice LiquidSlice(int sliceZ) const;
+        FieldSlice MoistureSlice(int sliceZ, bool condensation) const;
 
     private:
         size_t Index(int x, int y, int z) const

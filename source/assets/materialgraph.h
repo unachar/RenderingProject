@@ -212,8 +212,45 @@ enum class MaterialNodeKind
     FunctionInput,
     FunctionOutput,
     // ---- 2026-11 QoL
-    Swizzle // 成分の並べ替え（.zyx / .xxy など）。Value[i] = 出力 i の元成分（0〜3）、-1 = なし（出力はそこまで）
+    Swizzle, // 成分の並べ替え（.zyx / .xxy など）。Value[i] = 出力 i の元成分（0〜3）、-1 = なし（出力はそこまで）
+    MatterProperties, // Temperature [K], iron oxide mass fraction in solids, liquid fraction, liquid water fraction.
+    // ---- ポストプロセス（UE の Material Domain = Post Process 用ノード）
+    SceneTexture,   // 画面のテクスチャ（UE の SceneTexture）。Value[0] = MaterialSceneTextureId
+    ViewSize,       // 描画解像度（ピクセル）
+    SceneTexelSize  // 1 ピクセルの UV 幅（1 / ViewSize）
 };
+
+// マテリアルの用途（UE の Material Domain）
+enum class MaterialGraphDomain : int
+{
+    Surface = 0,     // メッシュの表面
+    PostProcess = 1, // 画面全体のポストプロセス（Material Output の Emissive Color が最終色）
+    Count
+};
+
+// ポストプロセスを挿入する位置（UE の Blendable Location）
+enum class MaterialBlendableLocation : int
+{
+    BeforeTonemapping = 0, // 線形 HDR のシーンを受け取り、出力をエンジンがトーンマップする
+    AfterTonemapping = 1,  // トーンマップ済みの色を受け取り、出力をそのまま表示する
+    Count
+};
+
+// Scene Texture ノードの種類（node.Value[0]。UE の SceneTextureId）
+enum class MaterialSceneTextureId : int
+{
+    PostProcessInput0 = 0, // 直前までのシーンの色（レンズ効果が有効なら色収差込み）
+    SceneColor = 1,        // シーンの色（色収差なし）
+    PostProcessInput1 = 2, // ブルームのバッファ（無ければシーンの色）
+    Count
+};
+
+// ポストプロセス専用ノードか（Surface ドメインでは画面のテクスチャを読めないため、プレビュー用の値になる）
+inline bool IsPostProcessNode(MaterialNodeKind kind)
+{
+    return kind == MaterialNodeKind::SceneTexture || kind == MaterialNodeKind::ViewSize ||
+           kind == MaterialNodeKind::SceneTexelSize;
+}
 
 // Convert To Solid の方式（node.Value[0]）
 enum class MaterialSolidConvertMethod : int
@@ -371,6 +408,15 @@ struct MaterialGraphSettings
     // ピクセルごとに評価して法線を作る（合成の細部の代わりに本物の起伏）。チャンク Plane（GPU 駆動）のみ
     bool RealtimeDetail = false;
     int SolidSpace = 0; // ソリッドテクスチャ / ノイズの既定の座標：0 オブジェクト空間 / 1 ワールド空間
+    // ---- ポストプロセス（UE の Material Domain / Blendable Location）
+    int Domain = 0;            // MaterialGraphDomain
+    int BlendableLocation = 0; // MaterialBlendableLocation（Domain = PostProcess のときだけ使う）
+    // エンジンのレンズ効果（ビネット / フィルムグレイン / PostProcessInput0 の色収差）を掛けるか
+    bool PostLensEffects = true;
+    bool IsPostProcess() const
+    {
+        return Domain == static_cast<int>(MaterialGraphDomain::PostProcess);
+    }
     bool operator==(const MaterialGraphSettings&) const = default;
 };
 

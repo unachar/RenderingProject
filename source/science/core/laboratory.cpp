@@ -11,7 +11,6 @@ namespace Science
     namespace
     {
         constexpr double Day = 86400.0;
-        constexpr double FieldCellMeters = 1.0e-3;
         constexpr int FieldCells = ComputeSolver::ElectricGridSide;
         constexpr int MaxFieldStepsPerUpdate = 200;
         constexpr int MaxErosionStepsPerUpdate = 20;
@@ -41,11 +40,21 @@ namespace Science
         TalusAngleDegrees = Bounded(TalusAngleDegrees, 33.0f, 5.0f, 80.0f);
         RainMillimetersPerStep = Bounded(RainMillimetersPerStep, 2.0f, 0.0f, 50.0f);
         SedimentCapacity = Bounded(SedimentCapacity, 0.05f, 0.0f, 1.0f);
+        ErosionCellMeters = Bounded(ErosionCellMeters, 1.0f, 0.1f, 20.0f);
+        ThermalErosionRate = Bounded(ThermalErosionRate, 0.5f, 0.0f, 0.5f);
+        ErosionEvaporationFraction = Bounded(ErosionEvaporationFraction, 0.02f, 0.0f, 1.0f);
+        ErosionFraction = Bounded(ErosionFraction, 0.3f, 0.0f, 1.0f);
+        DepositionFraction = Bounded(DepositionFraction, 0.3f, 0.0f, 1.0f);
         FieldStepsPerSecond = std::clamp(FieldStepsPerSecond, 0, 6000);
         SourceFrequencyGigahertz = Bounded(SourceFrequencyGigahertz, 10.0f, 1.0f, 60.0f);
+        FieldCellMillimeters = Bounded(FieldCellMillimeters, 1.0f, 0.1f, 3.0f);
         PlasmaTimePerSecond = Bounded(PlasmaTimePerSecond, 5.0f, 0.0f, 100.0f);
         PlasmaPerturbation = Bounded(PlasmaPerturbation, 0.01f, 0.0f, 0.2f);
+        PlasmaCells = std::clamp(PlasmaCells, 16, 256);
+        PlasmaParticles = std::clamp(PlasmaParticles, 1024, 100000);
+        PlasmaMode = std::clamp(PlasmaMode, 1, PlasmaCells / 2);
         GravityDaysPerSecond = Bounded(GravityDaysPerSecond, 10.0f, 0.0f, 3650.0f);
+        GravityMaxStepHours = Bounded(GravityMaxStepHours, 6.0f, 0.25f, 24.0f);
         GrowthHoursPerSecond = Bounded(GrowthHoursPerSecond, 0.5f, 0.0f, 24.0f);
     }
 
@@ -87,10 +96,11 @@ namespace Science
 
     ErosionSimulation::Snapshot ErosionSimulation::Solve(const LaboratorySettings& settings, double seconds, bool reset)
     {
-        if (reset || m_Terrain.Width() != settings.ErosionCells)
+        if (reset || m_Terrain.Width() != settings.ErosionCells || m_TerrainCellMeters != settings.ErosionCellMeters)
         {
             const int size = settings.ErosionCells;
-            m_Terrain = TerrainErosion(size, size, 1.0);
+            m_TerrainCellMeters = settings.ErosionCellMeters;
+            m_Terrain = TerrainErosion(size, size, m_TerrainCellMeters);
             for (int y = 0; y < size; ++y)
             {
                 for (int x = 0; x < size; ++x)
@@ -106,6 +116,11 @@ namespace Science
         erosion.TalusAngleDegrees = settings.TalusAngleDegrees;
         erosion.RainMetersPerStep = settings.RainMillimetersPerStep * 1.0e-3;
         erosion.SedimentCapacity = settings.SedimentCapacity;
+        erosion.CellMeters = settings.ErosionCellMeters;
+        erosion.ThermalRate = settings.ThermalErosionRate;
+        erosion.EvaporationFraction = settings.ErosionEvaporationFraction;
+        erosion.ErosionFraction = settings.ErosionFraction;
+        erosion.DepositionFraction = settings.DepositionFraction;
         m_PendingSteps += seconds * settings.ErosionStepsPerSecond;
         const int steps = std::min(static_cast<int>(m_PendingSteps), MaxErosionStepsPerUpdate);
         m_PendingSteps = std::min(m_PendingSteps - steps, 1.0); // 追いつけない分は捨てる
@@ -161,14 +176,24 @@ namespace Science
 
     FieldSimulation::Snapshot FieldSimulation::Solve(const LaboratorySettings& settings, double wallSeconds, bool reset)
     {
-        if (reset)
+        const double fieldCellMeters = settings.FieldCellMillimeters * 1.0e-3;
+        if (reset || m_FieldCellMillimeters != settings.FieldCellMillimeters)
         {
-            m_Field = ElectromagneticField(FieldCells, FieldCells, FieldCellMeters);
-            m_Plasma = ElectrostaticPlasma(64, 20000, 2.0 * Units::Pi);
-            m_Plasma.Perturb(settings.PlasmaPerturbation, 1);
-            m_PlasmaTime = 0.0;
+            m_Field = ElectromagneticField(FieldCells, FieldCells, fieldCellMeters);
+            m_FieldCellMillimeters = settings.FieldCellMillimeters;
             m_PendingFieldSteps = 0.0;
             m_ElectricNeedsReset = true;
+        }
+        if (reset || m_PlasmaCells != settings.PlasmaCells || m_PlasmaParticles != settings.PlasmaParticles ||
+            m_PlasmaMode != settings.PlasmaMode || m_PlasmaPerturbation != settings.PlasmaPerturbation)
+        {
+            m_Plasma = ElectrostaticPlasma(settings.PlasmaCells, settings.PlasmaParticles, 2.0 * Units::Pi);
+            m_Plasma.Perturb(settings.PlasmaPerturbation, settings.PlasmaMode);
+            m_PlasmaCells = settings.PlasmaCells;
+            m_PlasmaParticles = settings.PlasmaParticles;
+            m_PlasmaMode = settings.PlasmaMode;
+            m_PlasmaPerturbation = settings.PlasmaPerturbation;
+            m_PlasmaTime = 0.0;
         }
         Snapshot snapshot;
         if (settings.ElectromagneticEnabled)
@@ -179,7 +204,7 @@ namespace Science
             const double frequencyHz = settings.SourceFrequencyGigahertz * 1.0e9;
             if (m_TryGpuElectric)
             {
-                m_TryGpuElectric = ComputeSolver::AdvanceElectricField(steps, FieldCellMeters, frequencyHz,
+                m_TryGpuElectric = ComputeSolver::AdvanceElectricField(steps, fieldCellMeters, frequencyHz,
                                                                       m_ElectricNeedsReset, snapshot.Electric,
                                                                       snapshot.ElectricSeconds, snapshot.ElectricEnergy);
                 m_ElectricNeedsReset = false;
@@ -283,7 +308,7 @@ namespace Science
         if (settings.GravityEnabled)
         {
             const double days = std::min(seconds * settings.GravityDaysPerSecond, 365.0);
-            m_Gravity.Advance(days * Day, 0.25 * Day);
+            m_Gravity.Advance(days * Day, settings.GravityMaxStepHours * 3600.0);
             m_ElapsedDays += days;
             snapshot.Bodies = m_Gravity.Bodies();
             snapshot.RelativeEnergyChange = m_Gravity.TotalEnergy() / m_InitialEnergy - 1.0;
@@ -292,7 +317,7 @@ namespace Science
         if (settings.GrowthEnabled)
         {
             const double hours = std::min(seconds * settings.GrowthHoursPerSecond, 1.0);
-            m_Colony.Advance(hours * 3600.0, GrowthParameters{});
+            m_Colony.Advance(hours * 3600.0, settings.Growth);
             m_ElapsedHours += hours;
             snapshot.Biomass = m_Colony.BiomassSlice();
             snapshot.TotalBiomass = m_Colony.TotalBiomass();

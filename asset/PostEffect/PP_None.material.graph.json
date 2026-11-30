@@ -1,0 +1,105 @@
+{
+  "links": [
+    {
+      "id": 30,
+      "source": 3,
+      "target": 9
+    }
+  ],
+  "nodeNames": 2,
+  "nodes": [
+    {
+      "id": 1,
+      "inputs": [
+        2
+      ],
+      "kind": "Scene Texture",
+      "name": "Scene Texture",
+      "output": 3,
+      "position": [
+        0.0,
+        0.0
+      ],
+      "size": [
+        400.0,
+        250.0
+      ],
+      "texture": "guid:0000000000000000",
+      "value": [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "comment": "PostProcessInput0（色収差・ビネット・グレインはレンズ効果で掛かる）"
+    },
+    {
+      "id": 4,
+      "inputs": [
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19,
+        20,
+        21,
+        22,
+        23,
+        24,
+        25,
+        26,
+        27,
+        28
+      ],
+      "kind": "Material Output",
+      "name": "Material Output",
+      "output": 29,
+      "position": [
+        500.0,
+        0.0
+      ],
+      "size": [
+        400.0,
+        250.0
+      ],
+      "texture": "guid:0000000000000000",
+      "value": [
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    }
+  ],
+  "settings": {
+    "materialMode": 0,
+    "surface": -1,
+    "cull": -1,
+    "shadingModel": -1,
+    "shadowMode": -1,
+    "alphaCutoff": -1.0,
+    "bakeResolution": 512,
+    "bakeTime": 0.0,
+    "autoBake": false,
+    "liveUpdate": false,
+    "runtimeEvaluation": false,
+    "realtimeDetail": false,
+    "solidSpace": 0,
+    "liveResolution": 256,
+    "liveRate": 30.0,
+    "materialDomain": 1,
+    "blendableLocation": 0,
+    "postLensEffects": true
+  },
+  "version": 1
+}

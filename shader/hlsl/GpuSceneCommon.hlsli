@@ -1,6 +1,8 @@
 #ifndef GPU_SCENE_COMMON_INCLUDED
 #define GPU_SCENE_COMMON_INCLUDED
 #define GPU_SCENE_MATERIAL_PARAMETER_VECTORS 195u
+#define GPU_SCENE_INSTANCE_STRIDE 272u
+#define GPU_SCENE_INSTANCE_MATERIAL_OFFSET 132u
 
 // バイト単位のストライドとオフセットは gpuscenetypes.h で検証する。全行列は
 // StructuredBuffer のメンバーも含め、DirectXMath の行ベクトル規約を使う。
@@ -20,6 +22,8 @@ struct GPUInstanceData
     uint LODGroupIndex;
     uint VirtualGeometryAssetIndex;
     uint2 VisibilityPadding;
+    float4 ScienceEmission;
+    float4 ScienceProperties;
 };
 
 struct GPUMeshData

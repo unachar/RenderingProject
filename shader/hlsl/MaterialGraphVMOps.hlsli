@@ -65,6 +65,7 @@ MGVM_CASE(MG_OP_INPUT)
 #endif
         else if (which == 23u) result = input.FaceSign.xxxx;
         else if (which == 24u) result = input.DepthSeparation.xxxx;
+        else if (which == 25u) result = input.MatterProperties;
         else
         {
             float4 clip = mul(mul(float4(input.WorldPos, 1), View), Projection);

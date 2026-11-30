@@ -18,6 +18,8 @@
 #include "world.h"
 #include "science/core/scienceengine.h"
 #include "science/gpu/computesolver.h"
+#include "science/matter/mattersimulation.h"
+#include "science/presentation/mattersurface.h"
 #include "science/presentation/sciencescenedisplay.h"
 #include "../../External/tracy/public/tracy/Tracy.hpp"
 
@@ -122,7 +124,9 @@ void Engine::Update()
     {
         scienceTiming = &RenderProfiler::RecordPreRenderCpuPass;
     }
-    Science::ScienceEngine::Update(scienceDelta, scienceTiming);
+    Science::ScienceEngine::Update(scienceDelta, scienceTiming, Science::ScienceSceneDisplay::PrepareScene());
+    Science::MatterSimulation::Update(scienceDelta, ProjectManager::IsPlaying());
+    Science::MatterSurface::Update();
     const auto displayBegin = std::chrono::steady_clock::now();
     // Science シーンのプレーンに、科学計算の結果をテクスチャとして描く（シーンが使っているものだけ）
     Science::ScienceSceneDisplay::Update(scienceDelta);

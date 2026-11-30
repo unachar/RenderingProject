@@ -1,4 +1,6 @@
 #pragma once
+
+#include "science/presentation/naturalsciencecomponent.h"
 #include "pch.h"
 #include "ecs.h"
 #include "materialasset.h"
@@ -197,6 +199,8 @@ class ImGuiManager
         PhysicsComponent Physics{};
         bool HasNiagara = false;
         NiagaraComponent Niagara{};
+        bool HasNaturalScience = false;
+        Science::NaturalScienceComponent NaturalScience{};
         bool HasTimeline = false;
         TimelineComponent Timeline{};
         bool HasObb = false;
@@ -254,6 +258,7 @@ class ImGuiManager
     static void DrawChemistryWindow();
     static void DrawScienceSettingsWindow();
     static void DrawScienceStudioWindow();
+    static void DrawNaturalScienceInspector(EntityID entity);
     static void DrawProceduralWindow();
     static void DrawRaytracingWindow();
     static void DrawProjectSettingsWindow();

@@ -86,13 +86,18 @@ namespace Science
 
     TransportProblem TransportProblem::Make()
     {
+        return Make(TransportProblem{}.Grid, 0.002f, 0.5f, 6.0f);
+    }
+
+    TransportProblem TransportProblem::Make(const TransportGrid& grid, float angularSpeed, float verticalSpeed,
+                                            float radiusCells)
+    {
         TransportProblem problem;
-        const TransportGrid& grid = problem.Grid;
+        problem.Grid = grid;
         problem.Initial.resize(grid.Count());
         problem.Velocity.resize(grid.Count());
         const float centerX = 0.5f * grid.SizeX;
         const float centerZ = 0.5f * grid.SizeZ;
-        const float angularSpeed = 0.002f; // rad/s
         for (int z = 0; z < grid.SizeZ; ++z)
         {
             for (int y = 0; y < grid.SizeY; ++y)
@@ -103,11 +108,11 @@ namespace Science
                     const float dx = (x - 0.35f * grid.SizeX);
                     const float dy = (y - 0.3f * grid.SizeY);
                     const float dz = (z - 0.5f * grid.SizeZ);
-                    problem.Initial[index] = std::exp(-(dx * dx + dy * dy + dz * dz) / (2.0f * 6.0f * 6.0f));
+                    problem.Initial[index] = std::exp(-(dx * dx + dy * dy + dz * dz) / (2.0f * radiusCells * radiusCells));
                     // 鉛直軸まわりの剛体回転 + 一様な上昇流
                     const float rx = (x - centerX) * grid.CellMeters;
                     const float rz = (z - centerZ) * grid.CellMeters;
-                    problem.Velocity[index] = {-angularSpeed * rz, 0.5f, angularSpeed * rx};
+                    problem.Velocity[index] = {-angularSpeed * rz, verticalSpeed, angularSpeed * rx};
                 }
             }
         }

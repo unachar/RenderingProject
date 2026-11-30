@@ -907,6 +907,11 @@ namespace MaterialGraphEval
             case Kind::ObjectRadius:
                 result.V[0] = 1.7320508f;
                 return result;
+            case Kind::MatterProperties: {
+                // プレビューには NaturalScience の Entity が無いので、すべて 0 として評価する
+                const float noMatter[4]{};
+                return Make(noMatter, 4);
+            }
             case Kind::ObjectBounds: {
                 const int mode = std::clamp(static_cast<int>(node.Value[0]), 0, 3);
                 const float value = mode == 0 ? 2.0f : mode == 1 ? 0.0f : mode == 2 ? -1.0f : 1.0f;
@@ -931,6 +936,45 @@ namespace MaterialGraphEval
             case Kind::ScreenPosition: {
                 const float uv[2] = {m_Context.UV[0], m_Context.UV[1]};
                 return Make(uv, 2);
+            }
+            // ---- ポストプロセス：プレビューには画面が無いので、HLSL の MG_PPSceneTexture のプレビューと同じ代わりの画像
+            case Kind::ViewSize: {
+                const float size[2] = {1920.0f, 1080.0f};
+                return Make(size, 2);
+            }
+            case Kind::SceneTexelSize: {
+                const float texel[2] = {1.0f / 1920.0f, 1.0f / 1080.0f};
+                return Make(texel, 2);
+            }
+            case Kind::SceneTexture: {
+                auto uvValue = Input(node, 0, depth);
+                const float u = uvValue.V[0];
+                const float v = uvValue.N >= 2 ? uvValue.V[1] : uvValue.V[0];
+                const auto mix = [](float a, float b, float t) { return a + (b - a) * t; };
+                const float skyT = std::clamp(v * 1.6f, 0.0f, 1.0f);
+                float color[4] = {mix(0.85f, 0.20f, skyT), mix(0.55f, 0.35f, skyT), mix(0.30f, 0.70f, skyT), 1.0f};
+                if (v > 0.62f)
+                {
+                    const bool stripe = (u * 6.0f - floorf(u * 6.0f)) > 0.5f;
+                    color[0] = stripe ? 0.35f : 0.18f;
+                    color[1] = stripe ? 0.30f : 0.16f;
+                    color[2] = stripe ? 0.22f : 0.12f;
+                }
+                const float sx = (u - 0.7f) * 1.78f, sy = v - 0.35f;
+                if (sx * sx + sy * sy <= 0.004f)
+                {
+                    color[0] += 6.0f;
+                    color[1] += 5.0f;
+                    color[2] += 3.5f;
+                }
+                if (static_cast<int>(node.Value[0]) == static_cast<int>(MaterialSceneTextureId::PostProcessInput1))
+                {
+                    for (int c = 0; c < 3; ++c)
+                    {
+                        color[c] = (std::max)(color[c] - 1.0f, 0.0f);
+                    }
+                }
+                return Make(color, 4);
             }
             case Kind::DitherOpacity: {
                 const float opacity = Input(node, 0, depth).V[0];

@@ -33,6 +33,8 @@ cbuffer AdvancedConstants : register(b0)
     float4 LocalFogData1[16];    // 高度による減衰、密度、形状（1 = 球）、有効フラグ
     float4 LocalFogColor[16];
     uint4 MegaLightsFog; // x: MegaLights のグリッドを使う, y: フロクセルあたりのサンプル数
+    float4 GasVolumeMin; // NaturalScience の気体場：xyz = 範囲の最小（ワールド）、w = 有効フラグ
+    float4 GasVolumeMax; // xyz = 範囲の最大（ワールド）、w = 凝縮物の非対称因子 g
 };
 
 struct FogLight
@@ -56,6 +58,8 @@ Texture3D<float4> FroxelCurrent : register(t4);
 Texture3D<float4> FroxelIntegrated : register(t5);
 Texture2D<float4> PostA : register(t6);
 Texture2D<float4> PostB : register(t7);
+// 気体場の凝縮物（水滴・氷晶）の消散係数 σ_ext [1/m]。gasvolumetexture.cpp がセルごとに書く。
+Texture3D<float> GasExtinction : register(t8);
 RaytracingAccelerationStructure ShadowScene : register(t10);
 StructuredBuffer<FogLight> FogLights : register(t11);
 
@@ -164,6 +168,47 @@ void EvaluateMedium(float3 position, out float globalDensity, out float3 localEm
         extinction += sigma;
         localEmission += LocalFogColor[index].rgb * sigma;
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// NaturalScience の気体場。気体そのものは透明として扱い、浮遊する凝縮物だけが光を散乱・吸収する。
+// 水滴と氷晶の可視域の単一散乱アルベドはほぼ 1 なので、散乱係数 = 消散係数とする。
+// ---------------------------------------------------------------------------------------------
+bool GasFieldEnabled()
+{
+    return GasVolumeMin.w > 0.5f;
+}
+
+float GasExtinctionAt(float3 position)
+{
+    float3 uvw = (position - GasVolumeMin.xyz) / max(GasVolumeMax.xyz - GasVolumeMin.xyz, 0.0001f);
+    if (!GasFieldEnabled() || any(uvw < 0) || any(uvw > 1))
+    {
+        return 0;
+    }
+    return max(GasExtinction.SampleLevel(LinearClamp, uvw, 0), 0);
+}
+
+// 光源へ向かう光が気体場を抜けるまでの透過率（Beer–Lambert、8 区間の中点則）。
+float GasTransmittance(float3 position, float3 direction)
+{
+    float3 safeDirection = select(abs(direction) < 0.000001f, 0.000001f, direction);
+    float3 near = (GasVolumeMin.xyz - position) / safeDirection;
+    float3 far = (GasVolumeMax.xyz - position) / safeDirection;
+    float3 exitAxes = max(near, far);
+    float exitDistance = min(exitAxes.x, min(exitAxes.y, exitAxes.z));
+    if (exitDistance <= 0)
+    {
+        return 1;
+    }
+    const uint kSteps = 8;
+    float stepLength = exitDistance / kSteps;
+    float opticalDepth = 0;
+    [loop] for (uint step = 0; step < kSteps; ++step)
+    {
+        opticalDepth += GasExtinctionAt(position + direction * ((step + 0.5f) * stepLength));
+    }
+    return exp(-opticalDepth * stepLength);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -295,6 +340,11 @@ float3 MegaLightsFogScattering(uint3 id, float3 position, float3 viewToCamera, f
     float3 localEmission;
     float extinction;
     EvaluateMedium(position, globalDensity, localEmission, extinction);
+    // ビット8：気体場だけを描く。大気とローカルフォグは UploadConstants で 0 にしてあり、ライトの光芒もここで外す。
+    bool gasOnly = (Features.x & 8u) != 0;
+    float gas = GasExtinctionAt(position);
+    extinction += gas;
+    float3 gasScattering = 0;
 
     float3 scattering = localEmission;
     float3 viewToCamera = -rayDirection;
@@ -336,10 +386,15 @@ float3 MegaLightsFogScattering(uint3 id, float3 position, float3 viewToCamera, f
         float3 response =
             phase * globalDensity * FogMedium0.w + (type == 0 ? 0.025f : 0.16f) *
                 StageVolumeDensity(light.Color.w) * 0.0795775f;
+        if (gasOnly)
+        {
+            response = 0;
+        }
+        float gasResponse = gas * HenyeyGreenstein(cosine, GasVolumeMax.w);
         float3 incident =
             light.Color.rgb * attenuation *
             SampleIesProfile(light.IesProfile, light.DirectionRange.xyz, position - light.PositionType.xyz);
-        if (all(response * incident < 0.0000001f))
+        if (all(response * incident < 0.0000001f) && gasResponse <= 0)
         {
             continue;
         }
@@ -355,11 +410,19 @@ float3 MegaLightsFogScattering(uint3 id, float3 position, float3 viewToCamera, f
             visibility *= toLight.y > 0 ? CloudLightTransmittance(position, toLight) : 0;
         }
         scattering += response * incident * visibility * FogMedium1.w;
+        if (gasResponse > 0)
+        {
+            // 気体場の凝縮物は物理量なので、演出用の光芒の強さ（FogMedium1.w）を掛けない。
+            gasScattering += gasResponse * incident * visibility * GasTransmittance(position, toLight);
+        }
     }
     scattering +=
         MegaLightsFogScattering(id, position, viewToCamera, globalDensity, scatterAlbedo, mieAlbedo) * FogMedium1.w;
     // 低コストの多重散乱と空の環境光で、影の中のフォグが真っ黒になるのを防ぐ。
     scattering += FogAmbientColor.rgb * FogRayleighColor.w * globalDensity * FogMedium0.w;
+    // 凝縮物の多重散乱と空からの光の近似：空の環境光を一様な入射光として等方的に散乱させる。
+    gasScattering += FogAmbientColor.rgb * gas;
+    scattering += gasScattering;
 
     float4 current = float4(scattering, extinction);
     if (PrevCameraPosition.w > 0.5f)

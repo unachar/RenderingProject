@@ -1,9 +1,19 @@
 #include "cloudprofiles.h"
 
+#include <array>
+#include <cstdint>
+
 namespace Science
 {
     namespace
     {
+        constexpr int16_t MissingObservation = -32768;
+        constexpr int MonthsPerYear = 12;
+        constexpr std::array<int16_t, 5> TokyoObservations[] = {
+#include "jmatokyomonthly.inc"
+        };
+        static_assert(std::size(TokyoObservations) == (JmaTokyoLastYear - JmaTokyoFirstYear + 1) * MonthsPerYear);
+
         // ---- 各プロファイル。値は典型的な観測（ゾンデ・地表フラックス）の範囲から選んだ代表値。
 
         // 晴れた日の午後の小さな積雲。逆転層（2 km）が雲頂を抑え、背の低い綿のような雲が散らばる。
@@ -281,5 +291,46 @@ namespace Science
             }
         }
         return -1;
+    }
+
+    JmaTokyoMonth TokyoMonthlyObservation(int month, std::optional<int> year)
+    {
+        if (month < 1 || month > MonthsPerYear || (year && (*year < JmaTokyoFirstYear || *year > JmaTokyoLastYear)))
+        {
+            return {};
+        }
+
+        std::array<int, 5> sums{};
+        std::array<int, 5> counts{};
+        for (int currentYear = year.value_or(JmaTokyoFirstYear); currentYear <= year.value_or(JmaTokyoLastYear); ++currentYear)
+        {
+            const auto& values = TokyoObservations[(currentYear - JmaTokyoFirstYear) * MonthsPerYear + month - 1];
+            for (size_t field = 0; field < values.size(); ++field)
+            {
+                if (values[field] != MissingObservation)
+                {
+                    sums[field] += values[field];
+                    ++counts[field];
+                }
+            }
+        }
+
+        const auto mean = [&](size_t field, float unitScale) -> std::optional<float> {
+            if (counts[field] == 0)
+            {
+                return std::nullopt;
+            }
+            return sums[field] * unitScale / counts[field];
+        };
+        return {mean(0, 0.1f), mean(1, 0.1f), mean(2, 0.1f), mean(3, 0.1f), mean(4, 1.0f)};
+    }
+
+    void ApplyTokyoMonthlyObservation(const JmaTokyoMonth& observation, AtmosphereSettings& atmosphere)
+    {
+        atmosphere.SurfaceTemperatureCelsius = observation.TemperatureCelsius.value_or(atmosphere.SurfaceTemperatureCelsius);
+        atmosphere.SurfacePressureHectopascals = observation.StationPressureHectopascals.value_or(atmosphere.SurfacePressureHectopascals);
+        atmosphere.SurfaceRelativeHumidityPercent = observation.RelativeHumidityPercent.value_or(atmosphere.SurfaceRelativeHumidityPercent);
+        atmosphere.WindSpeedMetersPerSecond = observation.WindSpeedMetersPerSecond.value_or(atmosphere.WindSpeedMetersPerSecond);
+        atmosphere.Validate();
     }
 }

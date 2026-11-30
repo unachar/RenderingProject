@@ -1,0 +1,42 @@
+[
+  {
+    "name": "Wet iron oxidation (hematite proxy)",
+    "source": "Heat: NIST Chemistry WebBook, hematite standard enthalpy of formation at 298.15 K. Rate is a phenomenological parameter.",
+    "reactants": [
+      {"species": "Iron", "phase": "solid", "coefficient": 2, "order": 0},
+      {"species": "Oxygen", "phase": "gas", "coefficient": 1.5, "order": 1}
+    ],
+    "products": [{"species": "IronOxide", "phase": "solid"}],
+    "catalyst": {"species": "H2O", "phase": "liquid"},
+    "forward": {"preExponential": 0.01, "activationEnergyJPerMole": 8000},
+    "heatJPerMole": 825500
+  },
+  {
+    "name": "Cellulose proxy with a carbon residue",
+    "source": "Global cellulose oxidation model. Heat and rates are illustrative parameters.",
+    "reactants": [
+      {"species": "Wood", "phase": "solid", "order": 0},
+      {"species": "Oxygen", "phase": "gas", "coefficient": 5, "order": 1}
+    ],
+    "products": [
+      {"species": "CarbonDioxide", "phase": "gas", "coefficient": 5},
+      {"species": "H2O", "phase": "gas", "coefficient": 5},
+      {"species": "Carbon", "phase": "solid"}
+    ],
+    "minimumTemperatureK": 575,
+    "forward": {"preExponential": 850, "activationEnergyJPerMole": 40000},
+    "heatJPerMole": 2200000
+  },
+  {
+    "name": "Carbon oxidation",
+    "source": "Heat: NIST Chemistry WebBook, CO2 standard enthalpy of formation at 298.15 K. Rate is a phenomenological parameter.",
+    "reactants": [
+      {"species": "Carbon", "phase": "solid", "order": 0},
+      {"species": "Oxygen", "phase": "gas"}
+    ],
+    "products": [{"species": "CarbonDioxide", "phase": "gas"}],
+    "minimumTemperatureK": 700,
+    "forward": {"preExponential": 2000, "activationEnergyJPerMole": 55000},
+    "heatJPerMole": 393510
+  }
+]

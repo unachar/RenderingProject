@@ -2,6 +2,7 @@
 
 #include "atmospherestate.h"
 #include "science/core/conservationvalidator.h"
+#include "science/core/fieldslice.h"
 #include "science/core/scientificfield.h"
 #include "science/core/simulationscheduler.h"
 
@@ -59,12 +60,17 @@ namespace Science
         int SizeZ = 0;
         // 体積消散係数 σ_ext [1/m] の半精度浮動小数。x が最も速く、次に y（鉛直）、z の順。
         std::vector<uint16_t> ExtinctionHalf;
+        FieldSlice Rain;
+        FieldSlice Snow;
+        FieldSlice Fog;
+        FieldSlice Soil;
+        FieldSlice Snowpack;
         double DomainWidthMeters = 0.0;
         double DomainHeightMeters = 0.0;
         // 雲の存在する高さ（地表からの m）。雲がなければ Top < Bottom。
         double CloudBottomMeters = 0.0;
         double CloudTopMeters = -1.0;
-        // 雲水量で重み付けした雲粒の有効直径 [µm]。位相関数の計算に使う。
+        // 雲水と雲氷の質量で重み付けした有効直径 [µm]。位相関数の計算に使う。
         double EffectiveDiameterMicrometers = 20.0;
         double SimulatedSeconds = 0.0;
         uint64_t Version = 0;
@@ -80,17 +86,19 @@ namespace Science
         double TimeStepSeconds = 0.0;
         double MaxUpdraftMetersPerSecond = 0.0;
         double MaxCloudWaterGramsPerKilogram = 0.0;
+        double MaxCloudIceGramsPerKilogram = 0.0;
         double MaxRainWaterGramsPerKilogram = 0.0;
         double MaxSnowGramsPerKilogram = 0.0;
         double CloudCoverFraction = 0.0;
         double LiquidWaterPathGramsPerSquareMeter = 0.0; // 領域平均
+        double IceWaterPathGramsPerSquareMeter = 0.0;    // 領域平均（雲氷）
         double AccumulatedPrecipitationMillimeters = 0.0; // 雨（領域平均）
         double AccumulatedSnowfallMillimeters = 0.0;      // 雪（水換算、領域平均）
         double SoilWaterMillimeters = 0.0;                // 閉じた水循環のときの地表の水（領域平均）
         double SnowpackMillimeters = 0.0;                 // 積雪（水換算、領域平均）
         double SurfaceVisibilityMeters = 0.0;             // 最下層の最小視程（Koschmieder）
         double FogFraction = 0.0;                         // 最下層の視程が 1 km 未満の地点の割合（WMO の霧）
-        double DivergenceResidualPerSecond = 0.0;        // 射影後の速度発散の RMS
+        double DivergenceResidualPerSecond = 0.0;        // 射影後の ∇·(ρ₀u)/ρ₀ の RMS
         double CloudBottomMeters = 0.0;
         double CloudTopMeters = -1.0;
         double EffectiveDiameterMicrometers = 0.0;
@@ -98,8 +106,8 @@ namespace Science
         bool SpinningUp = false;
     };
 
-    // 湿潤 Boussinesq 方程式と Kessler の暖かい雨の微物理による 3 次元雲解像モデル。
-    //  ・力学：MAC 格子、セミラグランジュ移流（Stam 1999）、浮力、圧力射影による非圧縮条件
+    // 混合相のバルク微物理を用いる 3 次元雲解像モデル。
+    //  ・力学：MAC 格子、セミラグランジュ移流、浮力、基本場の密度を重みとする圧力射影
     //  ・熱力学：温位と比湿を移流し、飽和調節で凝結・蒸発させ潜熱を戻す
     //  ・微物理：自動変換・併合・雨の蒸発・落下（Kessler 1969, Klemp & Wilhelmson 1978）
     //  ・境界：水平は周期境界、上下面は滑り壁、上部 25 % に波を吸収するスポンジ層
@@ -115,10 +123,10 @@ namespace Science
         {
             return "雲の力学と微物理";
         }
-        // 大気・雲の物理は 5–15 Hz を推奨。中間の 10 Hz で更新する。
+        // 実時間での更新目標。物理時間の積分刻みは StableTimeStep で決める。
         double UpdateRateHz() const override
         {
-            return 10.0;
+            return 24.0;
         }
         void Advance(double simulatedSeconds) override;
 
@@ -183,10 +191,13 @@ namespace Science
         int m_SizeZ = 0;
         double m_CellMeters = 100.0;
         std::vector<BaseLevel> m_Base;
+        std::vector<float> m_UpperFaceDensityRatio;
+        std::vector<float> m_LowerFaceDensityRatio;
         ScientificField m_VelocityX, m_VelocityY, m_VelocityZ;
         ScientificField m_PotentialTemperature; // 基本場からの偏差 θ' [K]
         ScientificField m_VaporMixing;          // 比湿 q_v [kg/kg]
         ScientificField m_CloudWater;           // 雲水 q_c [kg/kg]
+        ScientificField m_CloudIce;             // 雲氷 q_i [kg/kg]
         ScientificField m_RainWater;            // 雨水 q_r [kg/kg]
         ScientificField m_Snow;                 // 雪 q_s [kg/kg]
         ScientificField m_Pressure;             // 射影のポテンシャル（前回値を初期値に使う）

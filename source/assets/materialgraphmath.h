@@ -73,7 +73,7 @@ namespace MaterialGraphMath
             return SpecialInput::WorldPosition;
         }
         if ((kind == Kind::TextureSample || kind == Kind::Panner || kind == Kind::Rotator ||
-             kind == Kind::TilingAndOffset) && input == 0)
+             kind == Kind::TilingAndOffset || kind == Kind::SceneTexture) && input == 0)
         {
             return SpecialInput::UV;
         }
@@ -305,6 +305,13 @@ namespace MaterialGraphMath
     }
 
     // ---- オブジェクト / カメラのノードの選択肢
+    // Scene Texture の種類（UE の SceneTextureId）
+    inline const char* SceneTextureIdName(int index)
+    {
+        static const char* names[] = {"PostProcessInput0", "SceneColor", "PostProcessInput1"};
+        return names[std::clamp(index, 0, 2)];
+    }
+
     inline const char* ObjectBoundsOutputName(int index)
     {
         static const char* names[] = {"大きさ", "中心", "最小", "最大"};

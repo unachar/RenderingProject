@@ -9,9 +9,11 @@
 //  ・Meshlet*：可視メッシュレット（uint2：インスタンス, メッシュレット）。数える → 区画の先頭を決める → 詰める。
 //    区画ごとのレコード（MeshletMS の Statistics と同じ並び：+4 件数、+8 先頭）と DispatchMesh 引数も書く
 // =====================================================================================================
+#include "GpuSceneCommon.hlsli"
+
 ByteAddressBuffer Input : register(t0);      // コマンド / 可視メッシュレット
 ByteAddressBuffer InputCount : register(t1); // 件数（CountOffset の uint）
-ByteAddressBuffer Instances : register(t2);  // GPUInstanceData（240 バイト、MaterialIndex は +132）
+ByteAddressBuffer Instances : register(t2);  // GPUInstanceData
 ByteAddressBuffer Table : register(t3);      // GPU マテリアル番号 → 区画
 RWByteAddressBuffer Output : register(u0);
 RWByteAddressBuffer Counters : register(u1);
@@ -32,7 +34,7 @@ cbuffer PartitionParameters : register(b0)
 
 uint SegmentOf(uint instance)
 {
-    const uint material = Instances.Load(instance * 240u + 132u);
+    const uint material = Instances.Load(instance * GPU_SCENE_INSTANCE_STRIDE + GPU_SCENE_INSTANCE_MATERIAL_OFFSET);
     const uint segment = material < TableSize ? Table.Load(material * 4u) : 0u;
     return segment < Segments ? segment : 0u;
 }

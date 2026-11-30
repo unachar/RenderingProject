@@ -1,10 +1,12 @@
 #include "pch.h"
 #include "sciencescenedisplay.h"
+#include "naturalsciencecomponent.h"
 
 #include "componentmanager.h"
 #include "texturemanager.h"
 #include "science/core/scienceengine.h"
 #include "science/core/unitsystem.h"
+#include "science/gpu/transportreference.h"
 #include "science/optics/geometricoptics.h"
 #include "science/optics/spectral.h"
 
@@ -354,27 +356,39 @@ namespace Science
             return SolidImage(silicon.Appearance().BaseColor);
         }
 
-        Image DrawSoapFilm()
+        Image DrawSoapFilm(const NaturalOpticsSettings& settings)
         {
-            // 水の膜（n = 1.33）を、上（奥）0 nm → 下（手前）1200 nm のくさび形にする。
-            // 反射率は最大でも 0.1 程度と暗いので、表示用に 3 倍する。
-            constexpr double DisplayGain = 3.0;
+            const double incidence = settings.FilmIncidenceDegrees * Units::Pi / 180.0;
             Image image(FieldResolution, FieldResolution);
             for (int y = 0; y < FieldResolution; ++y)
             {
-                const double thickness = 1200.0 * (y + 0.5) / FieldResolution;
-                const Rgb color = Spectral::ReflectanceColor([&](double wavelength) {
-                    return Spectral::ThinFilmReflectance(wavelength, 1.0, 1.33, thickness, {1.0, 0.0});
+                const double thickness = std::lerp(static_cast<double>(settings.FilmStartNanometers),
+                                                   static_cast<double>(settings.FilmEndNanometers),
+                                                   (y + 0.5) / FieldResolution);
+                Rgb color = Spectral::ReflectanceColor([&](double wavelength) {
+                    const auto result = Spectral::ThinFilmReflectanceAtAngle(
+                        wavelength, settings.FilmAmbientIndex, settings.FilmIndex, thickness,
+                        {settings.FilmSubstrateIndex, settings.FilmSubstrateExtinction}, incidence);
+                    switch (settings.FilmPolarization)
+                    {
+                        case 1: return result.S;
+                        case 2: return result.P;
+                        default: return 0.5 * (result.S + result.P);
+                    }
                 });
+                for (double& channel : color)
+                {
+                    channel *= settings.FilmDisplayGain;
+                }
                 for (int x = 0; x < FieldResolution; ++x)
                 {
-                    image.At(x, y) = {color[0] * DisplayGain, color[1] * DisplayGain, color[2] * DisplayGain};
+                    image.At(x, y) = color;
                 }
             }
             return image;
         }
 
-        Image DrawSpectrum()
+        Image DrawSpectrum(double temperature)
         {
             // 上半分：単色光の色（等色関数 → sRGB、明るさをそろえる）。下半分：5800 K の黒体の分光放射輝度の曲線。
             Image image(FieldResolution, FieldResolution, {0.02, 0.02, 0.02});
@@ -385,7 +399,7 @@ namespace Science
             double peak = 0.0;
             for (int x = 0; x < FieldResolution; ++x)
             {
-                peak = std::max(peak, Spectral::PlanckRadiance(wavelengthAt(x), 5800.0));
+                peak = std::max(peak, Spectral::PlanckRadiance(wavelengthAt(x), temperature));
             }
             for (int x = 0; x < FieldResolution; ++x)
             {
@@ -398,7 +412,7 @@ namespace Science
                 {
                     image.At(x, y) = {color[0] * luminance, color[1] * luminance, color[2] * luminance};
                 }
-                const double radiance = Spectral::PlanckRadiance(wavelength, 5800.0) / peak;
+                const double radiance = Spectral::PlanckRadiance(wavelength, temperature) / peak;
                 const int top = FieldResolution - 1 - static_cast<int>(radiance * (FieldResolution / 2 - 4));
                 for (int y = top; y < FieldResolution; ++y)
                 {
@@ -409,19 +423,47 @@ namespace Science
             return image;
         }
 
-        Image DrawCaustics(double time)
+        Image DrawGlassDispersion(double incidenceDegrees)
+        {
+            // 空気 → BK7 の屈折角と 550 nm の屈折角の差を、固定した縦軸（±0.6°）に描く。
+            const double sine = std::sin(incidenceDegrees * Units::Pi / 180.0);
+            const auto angleAt = [sine](double wavelength) {
+                return std::asin(sine / Spectral::Bk7RefractiveIndex(wavelength));
+            };
+            const double referenceAngle = angleAt(550.0);
+            Image image(FieldResolution, FieldResolution, {0.02, 0.02, 0.02});
+            for (int x = 0; x < FieldResolution; ++x)
+            {
+                const auto wavelength = std::lerp(Spectral::MinimumWavelength, Spectral::MaximumWavelength,
+                                                  static_cast<double>(x) / (FieldResolution - 1));
+                const double deviation = (angleAt(wavelength) - referenceAngle) * 180.0 / Units::Pi;
+                const double height = std::clamp(0.5 + deviation / 1.2, 0.0, 1.0);
+                const int row = static_cast<int>(8.0 + (1.0 - height) * (FieldResolution - 17));
+                const Rgb color = NormalizeBrightest(Spectral::XyzToLinearSrgb(Spectral::ColorMatching(wavelength)));
+                for (int y = row - 2; y <= row + 2; ++y)
+                {
+                    image.Blend(x, y, color, 1.0);
+                }
+            }
+            return image;
+        }
+
+        Image DrawCaustics(double time, const NaturalOpticsSettings& optics)
         {
             CausticSettings settings;
-            // 1 フレームの描画を数 ms に収めるため、水面の分割と光子数を抑える
-            settings.SurfaceCells = 48;
-            settings.PhotonsPerCell = 2;
-            settings.DepthMeters = 0.6;
+            settings.SurfaceCells = optics.CausticCells;
+            settings.PhotonsPerCell = optics.CausticPhotons;
+            settings.DepthMeters = optics.CausticDepthMeters;
+            settings.CellMeters = optics.CausticCellMeters;
+            settings.WaterIndex = optics.CausticWaterIndex;
+            const double amplitudeScale = optics.CausticAmplitudeMillimeters / 3.0;
+            time *= optics.CausticWaveSpeed;
             const double size = settings.SurfaceCells * settings.CellMeters;
             constexpr double TwoPi = 2.0 * Units::Pi;
             const FieldSlice slice = CausticTracer::Trace(settings, [&](double x, double z) {
-                return 0.003 * std::cos(TwoPi * 3.0 * x / size + 1.1 * time) +
+                return amplitudeScale * (0.003 * std::cos(TwoPi * 3.0 * x / size + 1.1 * time) +
                        0.0025 * std::sin(TwoPi * 2.0 * z / size - 0.8 * time) +
-                       0.0015 * std::cos(TwoPi * (4.0 * x + 3.0 * z) / size + 1.7 * time);
+                       0.0015 * std::cos(TwoPi * (4.0 * x + 3.0 * z) / size + 1.7 * time));
             });
             // 水底の砂の色に照度を掛ける（照度 1 = 平らな水面の下）
             return FieldImage(slice, [](double t) {
@@ -430,17 +472,21 @@ namespace Science
             }, 0.0, 3.0);
         }
 
-        Image DrawMirage()
+        Image DrawMirage(const NaturalOpticsSettings& optics)
         {
-            // 横から見た図：横 1500 m、縦 0–4 m。背景は気温（地面に近いほど暖色）、白い線が目の高さ 1.6 m から出た光線。
-            constexpr double Distance = 1500.0;
-            constexpr double Top = 4.0;
+            const double distance = optics.MirageDistanceMeters;
+            const double top = std::max(4.0, static_cast<double>(optics.MirageEyeMeters) * 2.5);
             AtmosphereLayer air;
-            air.AirKelvin = Units::CelsiusToKelvin(ScienceEngine::Atmosphere().SurfaceTemperatureCelsius);
+            const auto& atmosphere = ScienceEngine::Atmosphere();
+            air.AirKelvin = Units::CelsiusToKelvin(atmosphere.SurfaceTemperatureCelsius);
+            air.PressurePascals = Units::HectopascalsToPascals(atmosphere.SurfacePressureHectopascals);
+            air.GroundExcessKelvin = optics.MirageExcessKelvin;
+            air.ScaleHeightMeters = optics.MirageScaleMeters;
+            air.LinearGradient = optics.MirageLinearGradient;
             Image image(FieldResolution, FieldResolution);
             for (int y = 0; y < FieldResolution; ++y)
             {
-                const double height = Top * (1.0 - (y + 0.5) / FieldResolution);
+                const double height = top * (1.0 - (y + 0.5) / FieldResolution);
                 const double excess = std::clamp((air.Temperature(height) - air.AirKelvin) / 15.0, 0.0, 1.0);
                 for (int x = 0; x < FieldResolution; ++x)
                 {
@@ -450,10 +496,10 @@ namespace Science
             for (int ray = 0; ray < 13; ++ray)
             {
                 const double elevation = (-6.0 + 8.0 * ray / 12.0) * 1.0e-3;
-                for (const RayPoint& point : MirageTracer::Trace(air, 1.6, elevation, Distance, 2.0))
+                for (const RayPoint& point : MirageTracer::Trace(air, optics.MirageEyeMeters, elevation, distance, 2.0))
                 {
-                    const double px = point.X / Distance * FieldResolution;
-                    const double py = (1.0 - point.Z / Top) * FieldResolution;
+                    const double px = point.X / distance * FieldResolution;
+                    const double py = (1.0 - point.Z / top) * FieldResolution;
                     image.Blend(static_cast<int>(px), static_cast<int>(py), {1.0, 1.0, 1.0}, 0.9);
                 }
             }
@@ -462,6 +508,35 @@ namespace Science
                 image.At(x, FieldResolution - 1) = {0.2, 0.18, 0.15}; // 地面
             }
             return image;
+        }
+
+        Image DrawTransport(const NaturalTransportSettings& settings)
+        {
+            const TransportGrid grid{settings.CellsX, settings.CellsY, settings.CellsZ, settings.CellMeters};
+            auto problem = TransportProblem::Make(grid, settings.AngularSpeed, settings.VerticalSpeed, settings.RadiusCells);
+            problem.Steps = settings.Steps;
+            problem.Diffusivity = settings.Diffusivity;
+            problem.TimeStep = settings.TimeStepSeconds;
+            if (problem.Diffusivity > 0.0f)
+            {
+                problem.TimeStep = std::min(problem.TimeStep, grid.CellMeters * grid.CellMeters / (6.0f * problem.Diffusivity));
+            }
+            const auto concentration = problem.SolveOnCpu();
+            FieldSlice projection{"濃度の鉛直最大値", "", grid.SizeX, grid.SizeZ};
+            projection.Values.resize(static_cast<size_t>(grid.SizeX) * grid.SizeZ);
+            for (int z = 0; z < grid.SizeZ; ++z)
+            {
+                for (int x = 0; x < grid.SizeX; ++x)
+                {
+                    float maximum = 0.0f;
+                    for (int y = 0; y < grid.SizeY; ++y)
+                    {
+                        maximum = std::max(maximum, concentration[grid.Index(x, y, z)]);
+                    }
+                    projection.Values[static_cast<size_t>(z) * grid.SizeX + x] = maximum;
+                }
+            }
+            return FieldImage(projection, Sequential, 0.0, 1.0);
         }
 
         Image DrawErosion()
@@ -611,40 +686,63 @@ namespace Science
             Plasma,
             Orbits,
             Colony,
+            Blackbody,
+            Oxide,
+            WaterAmount,
+            Condensation,
+            Rain,
+            Snow,
+            Fog,
+            Soil,
+            Snowpack,
+            Transport,
+            GlassDispersion,
         };
 
         struct SampleInfo
         {
             Sample Id;
             const char* File;
+            const char* Label;
             bool Animated; // false なら初めて見つけたときに 1 回だけ描く
         };
 
         constexpr SampleInfo kSamples[] = {
-            {Sample::HeatTemperature, "heat_temperature.png", true},
-            {Sample::HeatLiquid, "heat_liquid.png", true},
-            {Sample::GrayScott, "gray_scott.png", true},
-            {Sample::Flame, "flame.png", true},
-            {Sample::Steel, "steel_rust.png", true},
-            {Sample::SiliconLive, "silicon_furnace.png", true},
-            {Sample::Oxide50, "oxide_050nm.png", false},
-            {Sample::Oxide100, "oxide_100nm.png", false},
-            {Sample::Oxide200, "oxide_200nm.png", false},
-            {Sample::Oxide300, "oxide_300nm.png", false},
-            {Sample::Oxide500, "oxide_500nm.png", false},
-            {Sample::Blackbody1500, "blackbody_1500K.png", false},
-            {Sample::Blackbody3000, "blackbody_3000K.png", false},
-            {Sample::Blackbody5800, "blackbody_5800K.png", false},
-            {Sample::Blackbody10000, "blackbody_10000K.png", false},
-            {Sample::SoapFilm, "soap_film.png", false},
-            {Sample::Spectrum, "spectrum.png", false},
-            {Sample::Caustics, "caustics.png", true},
-            {Sample::Mirage, "mirage.png", true},
-            {Sample::Erosion, "erosion.png", true},
-            {Sample::ElectricField, "fdtd.png", true},
-            {Sample::Plasma, "plasma.png", true},
-            {Sample::Orbits, "orbits.png", true},
-            {Sample::Colony, "colony.png", true},
+            {Sample::HeatTemperature, "heat_temperature.png", "温度分布", true},
+            {Sample::HeatLiquid, "heat_liquid.png", "液相率（融解・凝固）", true},
+            {Sample::GrayScott, "gray_scott.png", "反応拡散（Gray–Scott）", true},
+            {Sample::Flame, "flame.png", "メタンの燃焼", true},
+            {Sample::Steel, "steel_rust.png", "鋼の腐食", true},
+            {Sample::SiliconLive, "silicon_furnace.png", "シリコンの熱酸化", true},
+            {Sample::Oxide50, "oxide_050nm.png", "酸化膜 50 nm", false},
+            {Sample::Oxide100, "oxide_100nm.png", "酸化膜 100 nm", false},
+            {Sample::Oxide200, "oxide_200nm.png", "酸化膜 200 nm", false},
+            {Sample::Oxide300, "oxide_300nm.png", "酸化膜 300 nm", false},
+            {Sample::Oxide500, "oxide_500nm.png", "酸化膜 500 nm", false},
+            {Sample::Blackbody1500, "blackbody_1500K.png", "黒体 1500 K", false},
+            {Sample::Blackbody3000, "blackbody_3000K.png", "黒体 3000 K", false},
+            {Sample::Blackbody5800, "blackbody_5800K.png", "黒体 5800 K", false},
+            {Sample::Blackbody10000, "blackbody_10000K.png", "黒体 10000 K", false},
+            {Sample::SoapFilm, "soap_film.png", "薄膜干渉", false},
+            {Sample::Spectrum, "spectrum.png", "可視スペクトル", false},
+            {Sample::Caustics, "caustics.png", "水面のコースティクス", true},
+            {Sample::Mirage, "mirage.png", "蜃気楼（光線）", true},
+            {Sample::Erosion, "erosion.png", "地形侵食", true},
+            {Sample::ElectricField, "fdtd.png", "電磁波（FDTD）", true},
+            {Sample::Plasma, "plasma.png", "プラズマ振動", true},
+            {Sample::Orbits, "orbits.png", "天体の軌道", true},
+            {Sample::Colony, "colony.png", "コロニーの成長", true},
+            {Sample::Blackbody, "blackbody.png", "黒体放射（温度を調整）", false},
+            {Sample::Oxide, "oxide.png", "酸化膜の干渉色（膜厚を調整）", false},
+            {Sample::WaterAmount, "heat_water.png", "蒸発（水の残存率）", true},
+            {Sample::Condensation, "heat_condensation.png", "結露（水膜）", true},
+            {Sample::Rain, "rain.png", "雨水の鉛直断面", true},
+            {Sample::Snow, "snow.png", "降雪の鉛直断面", true},
+            {Sample::Fog, "fog.png", "霧（地表の視程）", true},
+            {Sample::Soil, "soil_water.png", "土壌の水分布", true},
+            {Sample::Snowpack, "snowpack.png", "地表の積雪", true},
+            {Sample::Transport, "transport.png", "移流・拡散（濃度）", true},
+            {Sample::GlassDispersion, "bk7_dispersion.png", "BK7 の分散（屈折角）", false},
         };
 
         struct DisplayState
@@ -660,6 +758,15 @@ namespace Science
             std::vector<std::deque<std::array<double, 2>>> Trails;
             // 水面の集光は光線追跡が重いので、主スレッドを止めないよう計算スレッドで RGBA8 まで作る
             std::future<std::vector<uint8_t>> CausticsPixels;
+            std::future<std::vector<uint8_t>> TransportPixels;
+            NaturalOpticsSettings Optics;
+            NaturalTransportSettings Transport;
+            EntityID Owner = g_kINVALID_ENTITY;
+            uint64_t OwnerStamp = 0;
+            uint64_t OpticsRevision = 0;
+            uint64_t CausticsRevision = 0;
+            uint64_t TransportRevision = 0;
+            uint64_t TransportJobRevision = 0;
         };
 
         DisplayState& State()
@@ -680,6 +787,12 @@ namespace Science
             });
         }
 
+        bool IsSciencePath(std::string_view path)
+        {
+            const std::string_view folder = TextureFolder;
+            return path.size() > folder.size() && SamePathCharacters(path.substr(0, folder.size()), folder);
+        }
+
         // シーンのマテリアルが使っている Science テクスチャを集める
         std::unordered_map<int, int> ScanScene()
         {
@@ -687,7 +800,7 @@ namespace Science
             const std::string_view folder = TextureFolder;
             ComponentManager::ForEachComponent<MaterialComponent>([&](EntityID, MaterialComponent& material) {
                 const std::string_view path = material.TexturePath;
-                if (path.size() <= folder.size() || !SamePathCharacters(path.substr(0, folder.size()), folder))
+                if (!material.UseTexture || !IsSciencePath(path))
                 {
                     return;
                 }
@@ -727,7 +840,18 @@ namespace Science
             {
                 case Sample::HeatTemperature:
                 case Sample::HeatLiquid:
+                case Sample::WaterAmount:
+                case Sample::Condensation:
                     return ScienceEngine::Heat().Latest().Revision;
+                case Sample::Rain:
+                case Sample::Snow:
+                case Sample::Fog:
+                case Sample::Soil:
+                case Sample::Snowpack:
+                {
+                    const auto clouds = ScienceEngine::Clouds().Snapshot();
+                    return clouds ? clouds->Version : 0;
+                }
                 case Sample::GrayScott:
                 case Sample::Flame:
                     return ScienceEngine::Chemistry().Revision();
@@ -735,8 +859,11 @@ namespace Science
                 case Sample::SiliconLive:
                     return ScienceEngine::Corrosion().Revision();
                 case Sample::Mirage:
-                    // 蜃気楼の図は地表の気温だけで決まる。気温のビット列を版として使い、変わったときだけ描き直す。
-                    return std::bit_cast<uint32_t>(ScienceEngine::Atmosphere().SurfaceTemperatureCelsius);
+                {
+                    const auto& air = ScienceEngine::Atmosphere();
+                    return (static_cast<uint64_t>(std::bit_cast<uint32_t>(air.SurfaceTemperatureCelsius)) << 32) |
+                           std::bit_cast<uint32_t>(air.SurfacePressureHectopascals);
+                }
                 case Sample::Erosion:
                     return ScienceEngine::Erosion().Latest().Revision;
                 case Sample::ElectricField:
@@ -751,15 +878,15 @@ namespace Science
         }
 
         // シーンに初めて現れた現象のソルバーを動かす（以後は ScienceStudio の設定どおり）
-        void Activate(Sample sample)
+        void Activate(Sample sample, HeatSceneSettings& heat, ChemistrySceneSettings& chemistry, LaboratorySettings& lab)
         {
-            auto& chemistry = ScienceEngine::ChemistryScene();
-            auto& lab = ScienceEngine::Laboratory();
             switch (sample)
             {
             case Sample::HeatTemperature:
             case Sample::HeatLiquid:
-                ScienceEngine::HeatScene().Enabled = true;
+            case Sample::WaterAmount:
+            case Sample::Condensation:
+                heat.Enabled = true;
                 break;
             case Sample::GrayScott:
                 chemistry.ReactionDiffusionEnabled = true;
@@ -826,13 +953,13 @@ namespace Science
             case Sample::Blackbody10000:
                 return SolidImage(NormalizeBrightest(Spectral::BlackbodyColor(10000.0)));
             case Sample::SoapFilm:
-                return DrawSoapFilm();
+                return DrawSoapFilm(state.Optics);
             case Sample::Spectrum:
-                return DrawSpectrum();
+                return DrawSpectrum(state.Optics.BlackbodyKelvin);
             case Sample::Caustics:
-                return DrawCaustics(state.Time);
+                return DrawCaustics(state.Time, state.Optics);
             case Sample::Mirage:
-                return DrawMirage();
+                return DrawMirage(state.Optics);
             case Sample::Erosion:
                 return DrawErosion();
             case Sample::ElectricField:
@@ -843,6 +970,39 @@ namespace Science
                 return DrawOrbits(state.Trails);
             case Sample::Colony:
                 return DrawColony();
+            case Sample::Blackbody:
+                return SolidImage(NormalizeBrightest(Spectral::BlackbodyColor(state.Optics.BlackbodyKelvin)));
+            case Sample::Oxide:
+                return DrawOxide(state.Optics.OxideNanometers);
+            case Sample::WaterAmount:
+                return SequentialField(ScienceEngine::Heat().Latest().WaterAmount);
+            case Sample::Condensation:
+                return SequentialField(ScienceEngine::Heat().Latest().Condensation);
+            case Sample::Rain:
+            case Sample::Snow:
+            case Sample::Fog:
+            case Sample::Soil:
+            case Sample::Snowpack:
+            {
+                const auto clouds = ScienceEngine::Clouds().Snapshot();
+                if (!clouds)
+                {
+                    return Image(FieldResolution, FieldResolution);
+                }
+                switch (sample)
+                {
+                    case Sample::Rain: return SequentialField(clouds->Rain);
+                    case Sample::Snow: return SequentialField(clouds->Snow);
+                    case Sample::Soil: return SequentialField(clouds->Soil);
+                    case Sample::Snowpack: return SequentialField(clouds->Snowpack);
+                    default: return FieldImage(clouds->Fog, [](double visibility) { return Sequential(1.0 - visibility); },
+                                               0.0, 1000.0);
+                }
+            }
+            case Sample::Transport:
+                break; // 計算と画像化はバックグラウンドで行う。
+            case Sample::GlassDispersion:
+                return DrawGlassDispersion(state.Optics.DispersionIncidenceDegrees);
             }
             return SolidImage({1.0, 0.0, 1.0});
         }
@@ -860,14 +1020,47 @@ namespace Science
             bool uploaded = false;
             if (job.valid())
             {
-                UploadPixels(path, FieldResolution, FieldResolution, job.get());
-                uploaded = true;
+                auto pixels = job.get();
+                if (state.CausticsRevision == state.OpticsRevision)
+                {
+                    UploadPixels(path, FieldResolution, FieldResolution, std::move(pixels));
+                    uploaded = true;
+                }
             }
             const double time = state.Time;
-            job = std::async(std::launch::async, [time] {
-                return EncodePixels(DrawCaustics(time));
+            state.CausticsRevision = state.OpticsRevision;
+            job = std::async(std::launch::async, [time, optics = state.Optics] {
+                return EncodePixels(DrawCaustics(time, optics));
             });
             return uploaded;
+        }
+
+        bool PublishTransport(DisplayState& state, const std::string& path, int id)
+        {
+            auto& job = state.TransportPixels;
+            if (job.valid())
+            {
+                if (job.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
+                {
+                    return false;
+                }
+                auto pixels = job.get();
+                if (state.TransportJobRevision == state.TransportRevision)
+                {
+                    UploadPixels(path, FieldResolution, FieldResolution, std::move(pixels));
+                    state.UploadedRevision.insert_or_assign(id, state.TransportRevision);
+                    return true;
+                }
+            }
+            const auto uploaded = state.UploadedRevision.find(id);
+            if (uploaded == state.UploadedRevision.end() || uploaded->second != state.TransportRevision)
+            {
+                state.TransportJobRevision = state.TransportRevision;
+                job = std::async(std::launch::async, [settings = state.Transport] {
+                    return EncodePixels(DrawTransport(settings));
+                });
+            }
+            return false;
         }
 
         void LoopCombustion(DisplayState& state, double wallSeconds)
@@ -877,9 +1070,112 @@ namespace Science
             state.FlameDoneSeconds = finished ? state.FlameDoneSeconds + wallSeconds : 0.0;
             if (state.FlameDoneSeconds > 4.0)
             {
-                ScienceEngine::Chemistry().RequestReset();
+                ScienceEngine::Chemistry().RequestCombustionReset();
                 state.FlameDoneSeconds = 0.0;
             }
+        }
+    }
+
+    const SceneSimulationSettings* ScienceSceneDisplay::PrepareScene()
+    {
+        DisplayState& state = State();
+        const auto type = ComponentTypeTraits<NaturalScienceComponent>::value();
+        EntityID owner = g_kINVALID_ENTITY;
+        const NaturalScienceComponent* component = nullptr;
+        for (EntityID entity : Registry::GetActiveEntities(type))
+        {
+            const auto& candidate = ComponentManager::GetComponentUnchecked<NaturalScienceComponent>(entity);
+            if (candidate.Enabled && candidate.LaboratoryDisplay && (!component || entity < owner))
+            {
+                owner = entity;
+                component = &candidate;
+            }
+        }
+
+        const uint64_t stamp = Registry::GetQueryStamp(type);
+        if (state.Owner != owner || (component && state.OwnerStamp != stamp))
+        {
+            state.Owner = owner;
+            state.OwnerStamp = stamp;
+            RestartScene();
+        }
+        const NaturalOpticsSettings optics = component ? component->Optics : NaturalOpticsSettings{};
+        if (state.Optics != optics)
+        {
+            state.Optics = optics;
+            ++state.OpticsRevision;
+            state.StaticImages.clear();
+            state.UploadedRevision.clear();
+        }
+        const NaturalTransportSettings transport = component ? component->Transport : NaturalTransportSettings{};
+        if (state.Transport != transport)
+        {
+            state.Transport = transport;
+            ++state.TransportRevision;
+        }
+        return component ? &component->Simulation : nullptr;
+    }
+
+    void ScienceSceneDisplay::RestartScene()
+    {
+        DisplayState& state = State();
+        state.SinceScan = ScanIntervalSeconds;
+        state.Time = 0.0;
+        state.FlameDoneSeconds = 0.0;
+        state.Activated.clear();
+        state.UploadedRevision.clear();
+        state.Trails.clear();
+        ++state.OpticsRevision;
+        ++state.TransportRevision;
+        ScienceEngine::Clouds().RequestReset();
+        ScienceEngine::Heat().RequestReset();
+        ScienceEngine::Chemistry().RequestReset();
+        ScienceEngine::Corrosion().RequestReset();
+        ScienceEngine::Erosion().RequestReset();
+        ScienceEngine::Fields().RequestReset();
+        ScienceEngine::AstroBio().RequestReset();
+    }
+
+    std::size_t ScienceSceneDisplay::OutputCount()
+    {
+        return std::size(kSamples);
+    }
+
+    const char* ScienceSceneDisplay::OutputName(std::size_t output)
+    {
+        return kSamples[output].Label;
+    }
+
+    std::string ScienceSceneDisplay::OutputPath(std::size_t output)
+    {
+        return std::string(TextureFolder) + kSamples[output].File;
+    }
+
+    bool ScienceSceneDisplay::IsOutputTexture(std::string_view path)
+    {
+        if (!IsSciencePath(path))
+        {
+            return false;
+        }
+        const auto file = path.substr(std::string_view(TextureFolder).size());
+        return std::any_of(std::begin(kSamples), std::end(kSamples), [&](const SampleInfo& sample) {
+            return SamePathCharacters(file, sample.File);
+        });
+    }
+
+    void ScienceSceneDisplay::EnableOutput(NaturalScienceComponent& component, std::size_t output)
+    {
+        auto& settings = component.Simulation;
+        const Sample sample = kSamples[output].Id;
+        Activate(sample, settings.Heat, settings.Chemistry, settings.Laboratory);
+        if (sample == Sample::Rain || sample == Sample::Snow || sample == Sample::Fog || sample == Sample::Soil ||
+            sample == Sample::Snowpack)
+        {
+            settings.Clouds.Enabled = true;
+        }
+        if (sample == Sample::Soil || sample == Sample::Snowpack)
+        {
+            settings.Clouds.ClosedWaterCycle = true;
         }
     }
 
@@ -890,7 +1186,11 @@ namespace Science
             return;
         }
         DisplayState& state = State();
-        state.Time += wallSeconds;
+        const bool paused = ScienceEngine::Time().Paused;
+        if (!paused)
+        {
+            state.Time += wallSeconds;
+        }
         state.SinceScan += wallSeconds;
         if (state.SinceScan >= ScanIntervalSeconds)
         {
@@ -903,13 +1203,13 @@ namespace Science
                 {
                     continue;
                 }
-                if (state.Activated.insert(id).second)
+                if (!ScienceEngine::HasSceneSettings() && state.Activated.insert(id).second)
                 {
-                    Activate(sample.Id);
+                    Activate(sample.Id, ScienceEngine::HeatScene(), ScienceEngine::ChemistryScene(), ScienceEngine::Laboratory());
                 }
             }
         }
-        if (state.Present.count(static_cast<int>(Sample::Flame)))
+        if (!paused && ScienceEngine::ChemistryScene().CombustionEnabled && state.Present.count(static_cast<int>(Sample::Flame)))
         {
             LoopCombustion(state, wallSeconds);
         }
@@ -938,6 +1238,14 @@ namespace Science
                 state.UploadedRevision.insert_or_assign(id, *revision);
             }
             const auto path = std::string(TextureFolder) + sample.File;
+            if (sample.Id == Sample::Transport)
+            {
+                if (PublishTransport(state, path, id))
+                {
+                    break;
+                }
+                continue;
+            }
             if (sample.Id == Sample::Caustics)
             {
                 // 計算中なら、このフレームの書き込みは次の現象に譲る

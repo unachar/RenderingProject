@@ -37,6 +37,7 @@
 #include "gpuscene/gpuscene.h"
 #include "lightinstancebuilder.h"
 #include "megalights.h"
+#include "postprocessmaterial.h"
 #include "graphicsdevice.h"
 #include "gpumemorybudget.h"
 #include "meshshader/meshshaderrenderer.h"
@@ -746,6 +747,7 @@ void GraphicsDevice::Uninit()
 
     m_PsoCache.clear();
     m_PostProcessPsoMap.clear();
+    PostProcessMaterial::Reset();
     m_BloomExtractPso.Reset();
     m_AtmospherePso.Reset();
 

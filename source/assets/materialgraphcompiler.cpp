@@ -179,8 +179,9 @@ namespace
     {
       public:
         explicit Generator(const MaterialGraph& graph, bool runtime = false,
-                           std::function<int(AssetHandle, MaterialSamplerType)> gpuTextures = {})
-            : m_Graph(graph), m_Runtime(runtime), m_GpuTextures(std::move(gpuTextures)) {}
+                           std::function<int(AssetHandle, MaterialSamplerType)> gpuTextures = {},
+                           bool postProcess = false)
+            : m_Graph(graph), m_Runtime(runtime), m_PostProcess(postProcess), m_GpuTextures(std::move(gpuTextures)) {}
 
         MaterialGraphProgram Run(uint64_t target)
         {
@@ -381,6 +382,28 @@ namespace
                     "float3 MG_SolidColor(float v, int kind, float3 a, float3 b, float3 c) {\n"
                     "  if (kind == 5) return lerp(float3(0.32, 0.52, 0.86), lerp(b, 1.0.xxx, 0.5), v);\n"
                     "  return v < 0.5 ? lerp(a, b, v * 2) : lerp(b, c, (v - 0.5) * 2); }\n";
+            }
+            if (!m_PostProcess && (m_UsesPostProcessNodes || m_Graph.Settings.IsPostProcess()))
+            {
+                // プレビュー（ノード / Material Output）には画面が無いので、代わりの画像と解像度を使う。
+                // 本番のポストプロセスでは PostProcessMaterial のシェーダーが同じ名前の関数を定義する
+                header +=
+                    "float2 MG_PPViewSize() { return float2(1920, 1080); }\n"
+                    "float2 MG_PPTexelSize() { return 1.0 / MG_PPViewSize(); }\n"
+                    "float MG_PPCameraParameter(int index) { return index == 1 ? 2.0 : index == 2 ? 0.5 : 1.0; }\n"
+                    "float4 MG_PPSceneTexture(uint id, float2 uv) {\n"
+                    "  float3 sky = lerp(float3(0.85, 0.55, 0.30), float3(0.20, 0.35, 0.70), saturate(uv.y * 1.6));\n"
+                    "  float3 ground = lerp(float3(0.18, 0.16, 0.12), float3(0.35, 0.30, 0.22), frac(uv.x * 6) > 0.5 ? 1 : 0);\n"
+                    "  float3 color = uv.y > 0.62 ? ground : sky;\n"
+                    "  float2 sun = (uv - float2(0.7, 0.35)) * float2(1.78, 1);\n"
+                    "  color += float3(6, 5, 3.5) * step(dot(sun, sun), 0.004);\n"
+                    "  return float4(id == 2u ? max(color - 1, 0) : color, 1); }\n";
+            }
+            if (m_PostProcess)
+            {
+                // 生成コードの外（PostProcessMaterial のシェーダー）で定義する関数
+                header += "// Post Process domain: MG_PPSceneTexture / MG_PPViewSize / MG_PPTexelSize / "
+                          "MG_PPCameraParameter are provided by the post-process driver.\n";
             }
             if (m_Runtime)
             {
@@ -713,6 +736,20 @@ namespace
             return "GraphTextures[" + number + "]";
         }
 
+        // カメラの PostProcess 設定と対応するパラメーター名（PostProcessMaterial の MG_PPCameraParameter と同じ順）
+        static int CameraParameterIndex(const std::string& name)
+        {
+            static const char* names[] = {"Intensity", "BloomThreshold", "BloomSoftKnee", "BloomRadius", "Exposure"};
+            for (int i = 0; i < static_cast<int>(std::size(names)); ++i)
+            {
+                if (name == names[i])
+                {
+                    return i;
+                }
+            }
+            return -1;
+        }
+
         static std::string CustomLocal(const MaterialGraphNode& node, size_t index)
         {
             return "custom_" + std::to_string(node.Id) + "_out_" + std::to_string(index);
@@ -892,6 +929,31 @@ namespace
                 expression = Promote(Input(node, 0), node.PortType);
                 m_Expressions[node.Id] = expression;
                 return expression;
+            }
+            else if (m_PostProcess && node.Kind == Kind::ScalarParameter && CameraParameterIndex(node.Name) >= 0)
+            {
+                // UE のポストプロセスボリュームがマテリアルインスタンスの値を上書きするのと同じく、
+                // カメラの PostProcess 設定（強度 / ブルーム）と同じ名前のパラメーターは実行時の値を読む
+                expression = {"MG_PPCameraParameter(" + std::to_string(CameraParameterIndex(node.Name)) + ")",
+                              Type::Scalar, {}};
+            }
+            else if (node.Kind == Kind::SceneTexture)
+            {
+                m_UsesPostProcessNodes = true;
+                const int id = std::clamp(static_cast<int>(node.Value[0]), 0,
+                                          static_cast<int>(MaterialSceneTextureId::Count) - 1);
+                const auto uv = Promote(Input(node, 0), Type::Vector2);
+                expression = {"MG_PPSceneTexture(" + std::to_string(id) + "u," + uv.Code + ")", Type::Vector4, {}};
+            }
+            else if (node.Kind == Kind::ViewSize)
+            {
+                m_UsesPostProcessNodes = true;
+                expression = {"MG_PPViewSize()", Type::Vector2, {}};
+            }
+            else if (node.Kind == Kind::SceneTexelSize)
+            {
+                m_UsesPostProcessNodes = true;
+                expression = {"MG_PPTexelSize()", Type::Vector2, {}};
             }
             else if (MaterialGraphMath::IsConstantNode(node.Kind))
             {
@@ -1474,6 +1536,10 @@ namespace
             {
                 expression = Literal({1.7320508f, 0, 0, 0}, Type::Scalar);
             }
+            else if (node.Kind == Kind::MatterProperties)
+            {
+                expression = Literal({0, 0, 0, 0}, Type::Vector4);
+            }
             else if (node.Kind == Kind::ObjectBounds)
             {
                 const int mode = std::clamp(static_cast<int>(node.Value[0]), 0, 3);
@@ -2012,6 +2078,8 @@ namespace
 
         const MaterialGraph& m_Graph;
         bool m_Runtime = false;
+        bool m_PostProcess = false;
+        bool m_UsesPostProcessNodes = false;
         bool m_UsesProceduralNoise = false;
         bool m_UsesTerrain = false;
         MaterialGraphProgram m_Program;
@@ -2026,11 +2094,12 @@ namespace
 }
 
 static MaterialGraphProgram GenerateExpanded(const MaterialGraph& graph, uint64_t targetNode, bool runtime,
-                                            const std::function<int(AssetHandle, MaterialSamplerType)>& resolve = {})
+                                            const std::function<int(AssetHandle, MaterialSamplerType)>& resolve = {},
+                                            bool postProcess = false)
 {
     if (!graph.NeedsExpansion())
     {
-        return RunOnLargeStack([&] { return Generator(graph, runtime, resolve).Run(targetNode); });
+        return RunOnLargeStack([&] { return Generator(graph, runtime, resolve, postProcess).Run(targetNode); });
     }
     MaterialGraph expanded;
     MaterialGraphProgram program;
@@ -2038,7 +2107,19 @@ static MaterialGraphProgram GenerateExpanded(const MaterialGraph& graph, uint64_
     {
         return program;
     }
-    return RunOnLargeStack([&] { return Generator(expanded, runtime, resolve).Run(targetNode); });
+    return RunOnLargeStack([&] { return Generator(expanded, runtime, resolve, postProcess).Run(targetNode); });
+}
+
+MaterialGraphProgram MaterialGraphCompiler::GeneratePostProcess(
+    const MaterialGraph& graph, const std::function<int(AssetHandle, MaterialSamplerType)>& resolve)
+{
+    if (!graph.Settings.IsPostProcess())
+    {
+        MaterialGraphProgram program;
+        program.Error = "Material Domain が Post Process ではありません。";
+        return program;
+    }
+    return GenerateExpanded(graph, 0, false, resolve, true);
 }
 
 MaterialGraphProgram MaterialGraphCompiler::Generate(const MaterialGraph& graph, uint64_t targetNode)
@@ -2163,6 +2244,7 @@ namespace MaterialGraphVm
             InScreenUV = 22,
             InFaceSign = 23,
             InDepthSeparation = 24,
+            InMatterProperties = 25,
         };
 
         // OpArith の種類
@@ -3490,6 +3572,8 @@ namespace MaterialGraphVm
                         return Special(InObjectOrientation, V3);
                     case Kind::ObjectRadius:
                         return Special(InObjectRadius, S);
+                    case Kind::MatterProperties:
+                        return Special(InMatterProperties, V4);
                     case Kind::ObjectBounds: {
                         static const int inputs[] = {InBoundsSize, InBoundsCenter, InBoundsMin, InBoundsMax};
                         return Special(inputs[std::clamp(static_cast<int>(node.Value[0]), 0, 3)], V3);

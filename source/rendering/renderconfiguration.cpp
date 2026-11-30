@@ -6,6 +6,7 @@
 #include "componentmanager.h"
 #include "world.h"
 #include "psomanager.h"
+#include "postprocessmaterial.h"
 #include "renderersettings.h"
 
 void RenderConfiguration::Resize(UINT width, UINT height)
@@ -332,6 +333,7 @@ void RenderConfiguration::ApplyPendingHdr()
 
     m_PsoCache.clear();
     m_PostProcessPsoMap.clear();
+    PostProcessMaterial::Reset();
     m_DeferredLightingPso.Reset();
     m_DeferredLightingRasterPso.Reset();
     m_AtmospherePso.Reset();

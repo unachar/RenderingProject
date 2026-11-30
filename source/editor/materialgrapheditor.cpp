@@ -718,6 +718,65 @@ namespace
     {
         auto& settings = document.Graph.Settings;
         const float width = ImGui::GetContentRegionAvail().x * 0.55f;
+        // ---- Material Domain（UE と同じ）。Post Process は画面全体のポストプロセスになる
+        {
+            static const char* domains[] = {"Surface", "Post Process"};
+            const MaterialGraphSettings before = settings;
+            int domain = std::clamp(settings.Domain, 0, static_cast<int>(MaterialGraphDomain::Count) - 1);
+            bool changed = false;
+            ImGui::SetNextItemWidth(width);
+            if (ImGui::BeginCombo("Material Domain", domains[domain]))
+            {
+                for (int i = 0; i < static_cast<int>(MaterialGraphDomain::Count); ++i)
+                {
+                    if (ImGui::Selectable(domains[i], i == domain) && i != domain)
+                    {
+                        settings.Domain = i;
+                        changed = true;
+                    }
+                }
+                ImGui::EndCombo();
+            }
+            ImGui::SetItemTooltip("Surface：メッシュの表面\n"
+                                  "Post Process：画面全体のポストプロセス。Material Output の Emissive Color が最終色になり、\n"
+                                  "Scene Texture ノードで画面を読みます。カメラの「ポストマテリアル」にドロップして使います");
+            TrackSettingsEdit(document, before, changed);
+        }
+        if (settings.IsPostProcess())
+        {
+            {
+                static const char* locations[] = {"Before Tonemapping", "After Tonemapping"};
+                const MaterialGraphSettings before = settings;
+                int location = std::clamp(settings.BlendableLocation, 0,
+                                          static_cast<int>(MaterialBlendableLocation::Count) - 1);
+                bool changed = false;
+                ImGui::SetNextItemWidth(width);
+                if (ImGui::BeginCombo("Blendable Location", locations[location]))
+                {
+                    for (int i = 0; i < static_cast<int>(MaterialBlendableLocation::Count); ++i)
+                    {
+                        if (ImGui::Selectable(locations[i], i == location) && i != location)
+                        {
+                            settings.BlendableLocation = i;
+                            changed = true;
+                        }
+                    }
+                    ImGui::EndCombo();
+                }
+                ImGui::SetItemTooltip("Before Tonemapping：線形 HDR のシーンを読み、出力をエンジンが露出・トーンマップします\n"
+                                      "After Tonemapping：トーンマップ済みの色を読み、出力をそのまま表示します");
+                TrackSettingsEdit(document, before, changed);
+            }
+            {
+                const MaterialGraphSettings before = settings;
+                const bool changed = ImGui::Checkbox("レンズ効果", &settings.PostLensEffects);
+                ImGui::SetItemTooltip("エンジンのビネット / フィルムグレイン / 色収差（PostProcessInput0）を掛けます");
+                TrackSettingsEdit(document, before, changed);
+            }
+            ImGui::TextDisabled("Scalar Parameter の Intensity / BloomThreshold / BloomSoftKnee / BloomRadius は\n"
+                                "カメラの PostProcess 設定の値で上書きされます");
+            return; // 表面用の設定（Blend Mode / Shading Model / ベイクなど）は使わない
+        }
         // ---- マテリアルモード（UE の Blend Mode に相当）。Material Output の使えるピンが変わる
         {
             static const char* modes[] = {"Opaque（不透明）", "Masked（切り抜き）", "Translucent（半透明）",
@@ -1968,6 +2027,16 @@ namespace
                 CanvasTooltip("Color: カラー（sRGB）\nNormal: 法線マップ（-1〜1 に展開）\nLinear: マスク / 高さ / ラフネス");
                 break;
             }
+            // ---- ポストプロセス
+            case Kind::SceneTexture:
+                NodeCombo(node, "SceneTextureId", 0, static_cast<int>(MaterialSceneTextureId::Count),
+                          &MaterialGraphMath::SceneTextureIdName, "", width);
+                CanvasTooltip("UE の SceneTexture。Material Domain = Post Process で画面のテクスチャを読みます。\n"
+                              "PostProcessInput0：直前までのシーン（レンズ効果が有効なら色収差込み）\n"
+                              "SceneColor：シーンの色（色収差なし）\n"
+                              "PostProcessInput1：ブルームのバッファ（無ければシーン）\n"
+                              "プレビューでは代わりの画像を使います");
+                break;
             // ---- オブジェクト / カメラ
             case Kind::ObjectBounds:
                 NodeCombo(node, "BoundsOutput", 0, 4, &MaterialGraphMath::ObjectBoundsOutputName, "出力: ", width);

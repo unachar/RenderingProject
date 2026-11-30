@@ -110,6 +110,11 @@ ImGuiManager::EntitySnapshot ImGuiManager::CaptureEntity(EntityID entity)
         snapshot.HasNiagara = true;
         snapshot.Niagara = ComponentManager::GetComponentUnchecked<NiagaraComponent>(entity);
     }
+    if (ComponentManager::HasComponent<Science::NaturalScienceComponent>(entity))
+    {
+        snapshot.HasNaturalScience = true;
+        snapshot.NaturalScience = ComponentManager::GetComponentUnchecked<Science::NaturalScienceComponent>(entity);
+    }
     if (ComponentManager::HasComponent<ProceduralMotionComponent>(entity))
     {
         snapshot.HasProceduralMotion = true;
@@ -282,6 +287,14 @@ void ImGuiManager::ApplySnapshot(const EntitySnapshot& snapshot)
     else if (ComponentManager::HasComponent<NiagaraComponent>(snapshot.Entity))
     {
         ComponentManager::RemoveComponent(snapshot.Entity, ComponentType::NIAGARA);
+    }
+    if (snapshot.HasNaturalScience)
+    {
+        RestoreSnapshotComponent(snapshot.Entity, snapshot.NaturalScience);
+    }
+    else if (ComponentManager::HasComponent<Science::NaturalScienceComponent>(snapshot.Entity))
+    {
+        ComponentManager::RemoveComponent(snapshot.Entity, ComponentTypeTraits<Science::NaturalScienceComponent>::value());
     }
     if (snapshot.HasProceduralMotion)
     {

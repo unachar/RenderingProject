@@ -1,0 +1,93 @@
+[
+  {
+    "id": "H2O", "molarMassKg": 0.01801528, "meltingK": 273.15, "boilingK": 373.15,
+    "fusionJPerKg": 333550, "vaporizationJPerKg": 2257000, "triplePointPa": 611.657, "emissivity": 0.96,
+    "solid":  {"density": 917, "specificHeat": 2090, "conductivity": 2.22, "expansion": 0.000051},
+    "liquid": {"density": 998, "specificHeat": 4182, "conductivity": 0.598, "expansion": 0.000207},
+    "gas":    {"specificHeat": 1864, "conductivity": 0.025}
+  },
+  {
+    "id": "Iron", "molarMassKg": 0.055845, "meltingK": 1811, "boilingK": 3134,
+    "fusionJPerKg": 247000, "vaporizationJPerKg": 6090000, "emissivity": 0.30,
+    "solid":  {"density": 7874, "specificHeat": 449, "conductivity": 80, "expansion": 0.0000118},
+    "liquid": {"density": 6980, "specificHeat": 824, "conductivity": 34},
+    "gas":    {"specificHeat": 372}
+  },
+  {
+    "id": "IronOxide", "molarMassKg": 0.159688, "emissivity": 0.80,
+    "solid": {"density": 5260, "specificHeat": 650, "conductivity": 6}
+  },
+  {
+    "id": "Copper", "molarMassKg": 0.063546, "meltingK": 1357.77, "boilingK": 2835,
+    "fusionJPerKg": 205000, "vaporizationJPerKg": 4730000, "emissivity": 0.10,
+    "solid":  {"density": 8960, "specificHeat": 385, "conductivity": 401, "expansion": 0.0000165},
+    "liquid": {"density": 8020, "specificHeat": 495, "conductivity": 155},
+    "gas":    {"specificHeat": 327}
+  },
+  {
+    "id": "Aluminum", "molarMassKg": 0.0269815, "meltingK": 933.47, "boilingK": 2743,
+    "fusionJPerKg": 397000, "vaporizationJPerKg": 10500000, "emissivity": 0.09,
+    "solid":  {"density": 2700, "specificHeat": 897, "conductivity": 237, "expansion": 0.0000231},
+    "liquid": {"density": 2375, "specificHeat": 1178, "conductivity": 91},
+    "gas":    {"specificHeat": 770}
+  },
+  {
+    "id": "Steel", "emissivity": 0.65,
+    "solid": {"density": 7850, "specificHeat": 486, "conductivity": 45, "expansion": 0.000012}
+  },
+  {
+    "id": "Wood", "molarMassKg": 0.1621406, "emissivity": 0.90,
+    "solid": {"density": 600, "specificHeat": 1500, "conductivity": 0.13}
+  },
+  {
+    "id": "Stone", "emissivity": 0.90,
+    "solid": {"density": 2700, "specificHeat": 790, "conductivity": 2.8, "expansion": 0.000008}
+  },
+  {
+    "id": "Salt", "molarMassKg": 0.058443, "meltingK": 1074, "boilingK": 1738,
+    "fusionJPerKg": 482000, "vaporizationJPerKg": 2900000, "emissivity": 0.85,
+    "solid":  {"density": 2165, "specificHeat": 864, "conductivity": 6},
+    "liquid": {"density": 1550, "specificHeat": 1100, "conductivity": 0.5},
+    "gas":    {"specificHeat": 500}
+  },
+  {
+    "id": "Carbon", "molarMassKg": 0.012011, "emissivity": 0.85,
+    "solid": {"density": 2200, "specificHeat": 710, "conductivity": 120}
+  },
+  {
+    "id": "Oil", "emissivity": 0.90,
+    "liquid": {"density": 900, "specificHeat": 1950, "conductivity": 0.17, "expansion": 0.0007}
+  },
+  {
+    "id": "Ethanol", "molarMassKg": 0.0460684, "meltingK": 159.05, "boilingK": 351.44,
+    "fusionJPerKg": 109000, "vaporizationJPerKg": 837000, "emissivity": 0.90,
+    "solid":  {"density": 940, "specificHeat": 1500, "conductivity": 0.25},
+    "liquid": {"density": 789, "specificHeat": 2440, "conductivity": 0.17, "expansion": 0.0011},
+    "gas":    {"specificHeat": 1430, "conductivity": 0.018}
+  },
+  {
+    "id": "Air", "molarMassKg": 0.028965,
+    "composition": {"Nitrogen": 0.7552, "Oxygen": 0.2314, "Argon": 0.0129, "CarbonDioxide": 0.0005},
+    "gas": {"specificHeat": 1006, "conductivity": 0.0257}
+  },
+  {
+    "id": "Oxygen", "molarMassKg": 0.0319988,
+    "gas": {"specificHeat": 918, "conductivity": 0.0263}
+  },
+  {
+    "id": "Nitrogen", "molarMassKg": 0.0280134,
+    "gas": {"specificHeat": 1040, "conductivity": 0.0258}
+  },
+  {
+    "id": "Hydrogen", "molarMassKg": 0.0020159,
+    "gas": {"specificHeat": 14300, "conductivity": 0.180}
+  },
+  {
+    "id": "Argon", "molarMassKg": 0.039948,
+    "gas": {"specificHeat": 520.3, "conductivity": 0.0177}
+  },
+  {
+    "id": "CarbonDioxide", "molarMassKg": 0.0440095,
+    "gas": {"specificHeat": 846, "conductivity": 0.0166}
+  }
+]

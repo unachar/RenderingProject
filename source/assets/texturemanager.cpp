@@ -2,6 +2,7 @@
 #include "graphicsdevice.h"
 #include "DirectXTex.h"
 #include "texturemanager.h"
+#include "science/presentation/sciencescenedisplay.h"
 #include "texturecompression.h"
 #include "ktxbasis.h"
 #include "iesprofile.h"
@@ -1226,12 +1227,29 @@ int TextureManager::LoadTexture(const filesystem::path& fileName, TextureUsage u
 
     const string key = MakeTextureCacheKey(fileName) + TextureCompression::KeySuffix(usage);
     const string displayPath = PathToUtf8(fileName);
+    const bool generatedScience = usage == TextureUsage::Color && Science::ScienceSceneDisplay::IsOutputTexture(displayPath);
     {
         lock_guard<mutex> lock(g_TextureMutex);
         auto it = m_Textures.find(key);
         if (it != m_Textures.end())
         {
             return it->second.SrvIndex;
+        }
+        if (generatedScience)
+        {
+            const int limit = FrameConstants::g_kTEXTURE_SRV_START_INDEX + FrameConstants::g_kMAX_SRVS;
+            if (!m_DefaultTexture || m_NextSrvIndex >= limit ||
+                !CreateShaderResourceView(m_DefaultTexture.Get(), m_DefaultTexture->GetDesc(), m_NextSrvIndex))
+            {
+                return GetErrorTextureIndex();
+            }
+            TextureData data;
+            data.Resource = m_DefaultTexture;
+            data.SrvIndex = m_NextSrvIndex++;
+            data.GeneratedSrgb = true;
+            const int index = data.SrvIndex;
+            StoreTexture(key, std::move(data));
+            return index;
         }
     }
 
@@ -2017,7 +2035,8 @@ void TextureManager::UpdateStreaming(ID3D12GraphicsCommandList* commandList)
                 {
                     // 元のテクスチャと同じ色空間の扱いにする（_SRGB ならハードウェアで線形化）
                     const DXGI_FORMAT original = current ? state.Format : texture.Resource->GetDesc().Format;
-                    format = IsSrgbFormat(original) ? DXGI_FORMAT_R8G8B8A8_UNORM_SRGB : DXGI_FORMAT_R8G8B8A8_UNORM;
+                    format = (texture.GeneratedSrgb || IsSrgbFormat(original)) ? DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+                                                                              : DXGI_FORMAT_R8G8B8A8_UNORM;
                 }
                 const bool recreate =
                     !current || state.Format != format || state.Width != update.Width || state.Height != update.Height;

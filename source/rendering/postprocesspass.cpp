@@ -7,6 +7,7 @@
 #include "raytracing.h"
 #include "dlssupscaler.h"
 #include "postprocesspass.h"
+#include "postprocessmaterial.h"
 #include "scenepasses.h"
 #include "renderframe.h"
 #include "frameconstants.h"
@@ -281,8 +282,21 @@ void PostProcessPass::ApplyPostProcess(const PostProcessComponent& config)
 
     // AdvancedEffects のデュアルフィルターブルームが HDR に加算済みなので、二重適用を避ける。
     const bool dualBloomReplacesLegacy = config.Type == PostProcessType::BLOOM && AdvancedEffects::IsDualBloomActive();
-    ID3D12PipelineState* postProcessPso =
-        PsoManager::GetPostProcessPso(dualBloomReplacesLegacy ? PostProcessType::NONE : config.Type);
+    const PostProcessType postProcessType = dualBloomReplacesLegacy ? PostProcessType::NONE : config.Type;
+    ID3D12PipelineState* postProcessPso = PsoManager::GetPostProcessPso(postProcessType);
+    // 最終のポストプロセスはマテリアルグラフ（Material Domain = Post Process）で描く。
+    // カメラに指定が無ければ、PostProcessType に対応する組み込みのマテリアル（asset/PostEffect）を使う。
+    // グラフのコンパイル中 / 失敗時は、従来のシェーダー（postProcess*PS.hlsl）で描く
+    {
+        const std::filesystem::path material = config.Material.empty()
+                                                   ? PostProcessMaterial::BuiltInMaterial(postProcessType)
+                                                   : std::filesystem::u8path(config.Material);
+        if (ID3D12PipelineState* graphPso = PostProcessMaterial::Acquire(
+                material, m_Device.Get(), m_PostProcessRootSignature.Get(), m_SceneColorFormat))
+        {
+            postProcessPso = graphPso;
+        }
+    }
 
     if (m_RenderMode == RenderMode::DEFERRED)
     {
