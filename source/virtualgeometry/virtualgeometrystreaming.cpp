@@ -26,8 +26,9 @@ namespace VirtualGeometryStreaming
             Clock::time_point SubmittedAt{};
             uint32_t RayPageBase = UINT32_MAX;
             uint64_t RayPageRevision = 0;
-            std::vector<uint8_t> RayPayload;
-            // RayPayload を読み込むたびに振る全体で一意の番号（0 = なし）。RT Clusters の CLAS キャッシュのキー。
+            // レイ用に追跡するページ（RayPageBase あり）を読み込むたびに振る全体で一意の番号（0 = なし / 非常駐）。
+            // RT Clusters の CLAS キャッシュのキー。ページ内容の CPU 側の写しは持たない（レイ用メッシュは GPU の
+            // 常駐ページから組み立てる：Raytracing の VGRayAssembleCS）。
             uint64_t RayPayloadGeneration = 0;
         };
 
@@ -54,7 +55,6 @@ namespace VirtualGeometryStreaming
             std::array<Frame, 3> Frames;
             uint64_t Serial = 0;
             uint32_t Outstanding = 0;
-            uint64_t RayPayloadBytes = 0;
             uint64_t NextRayPayloadGeneration = 1;
             bool Initialized = false, Available = false;
         };
@@ -332,16 +332,6 @@ namespace VirtualGeometryStreaming
         return state.Sources[page].RayPayloadGeneration;
     }
 
-    std::span<const uint8_t> ResidentRayPage(uint32_t page)
-    {
-        const auto& state = Data();
-        if (page >= state.Sources.size() || state.Manager.Pages()[page].State != PageState::Resident)
-        {
-            return {};
-        }
-        return state.Sources[page].RayPayload;
-    }
-
     bool CanRegister(const VirtualGeometryPageCache::PageManifest& manifest)
     {
         auto& state = Data();
@@ -428,8 +418,6 @@ namespace VirtualGeometryStreaming
                     source.SubmittedAt = Clock::now();
                     if (fence && source.RayPageBase != UINT32_MAX)
                     {
-                        state.RayPayloadBytes += result.Payload.size();
-                        source.RayPayload = std::move(result.Payload);
                         source.RayPayloadGeneration = state.NextRayPayloadGeneration++;
                     }
                     state.Stats.SubmittedBytes += 65536;
@@ -538,8 +526,6 @@ namespace VirtualGeometryStreaming
                     if (source.RayPageBase != UINT32_MAX)
                     {
                         ++state.Sources[source.RayPageBase].RayPageRevision;
-                        state.RayPayloadBytes -= source.RayPayload.size();
-                        std::vector<uint8_t>().swap(source.RayPayload);
                         source.RayPayloadGeneration = 0;
                     }
                 }
@@ -608,7 +594,7 @@ namespace VirtualGeometryStreaming
         stats.PoolBytes = state.Available ? state.Pool->MemoryBytes() : 0;
         stats.UploadBytes = state.Available ? state.Pool->UploadBytes() : 0;
         stats.StagingBytes =
-            state.Available ? state.Io->StagingBytes() + state.Ready.size() * 65536ull + state.RayPayloadBytes : 0;
+            state.Available ? state.Io->StagingBytes() + state.Ready.size() * 65536ull : 0;
         stats.CpuMilliseconds = std::chrono::duration<double, std::milli>(Clock::now() - begin).count();
     }
 

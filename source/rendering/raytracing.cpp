@@ -1960,7 +1960,7 @@ XMFLOAT4 g_PreviousShadowDistances{};
                 if (!all_of(parents.begin(), parents.end(), [&](uint32_t parent) { return active[parent]; }) ||
                     !all_of(children.begin(), children.end(), [&](uint32_t child) {
                         const uint32_t page = pageBase + geometry.Clusters[child].PageIndex;
-                        return !VirtualGeometryStreaming::ResidentRayPage(page).empty();
+                        return VirtualGeometryStreaming::ResidentRayPageGeneration(page) != 0;
                     }))
                 {
                     continue;
@@ -1994,24 +1994,6 @@ XMFLOAT4 g_PreviousShadowDistances{};
             }
         }
         return clusters;
-    }
-
-    bool UploadStreamedRayBuffer(ComPtr<ID3D12Resource>& buffer, const void* data, UINT bytes, const wchar_t* name)
-    {
-        if (!EnsureBuffer(buffer, bytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, name))
-        {
-            return false;
-        }
-        const D3D12_RANGE noRead{0, 0};
-        void* mapped = nullptr;
-        if (FAILED(buffer->Map(0, &noRead, &mapped)))
-        {
-            return false;
-        }
-        memcpy(mapped, data, bytes);
-        const D3D12_RANGE written{0, bytes};
-        buffer->Unmap(0, &written);
-        return true;
     }
 
     // VGRayAssembleCS.hlsl の RayAssembleJob と同じ並び。
@@ -2238,63 +2220,13 @@ XMFLOAT4 g_PreviousShadowDistances{};
         return true;
     }
 
+    // 常駐ページの CPU 側の写しは持たないので、組み立ては GPU 版だけ（使えないときはルートだけのメッシュを使う）。
     bool BuildStreamedRayMesh(ID3D12GraphicsCommandList* commands, FrameResources& frame,
                               const VirtualGeometryGPU::PackedAsset& geometry, uint32_t pageBase,
                               span<const uint32_t> clusters, StaticMeshData& mesh)
     {
         mesh.VirtualGeometryRootFallback = true;
-        if (AssembleStreamedRayMeshGpu(commands, frame, geometry, pageBase, clusters, mesh))
-        {
-            return true;
-        }
-        // CPU 版（GPU 版が使えないとき）：常駐ページの CPU 側の写しをデコードして連結し、アップロードする。
-        mesh.VirtualGeometryRootTriangleCounts.clear();
-        mesh.VirtualGeometryRayClusterKeys.clear();
-        mesh.RayClusterPositions.Reset();
-        for (uint32_t id : clusters)
-        {
-            const auto& cluster = geometry.Clusters[id];
-            const auto page = VirtualGeometryStreaming::ResidentRayPage(pageBase + cluster.PageIndex);
-            if (page.empty() || !AppendVirtualGeometryCluster(cluster, page, mesh.CpuVertices, mesh.CpuIndices))
-            {
-                return false;
-            }
-            mesh.VirtualGeometryRootTriangleCounts.push_back(cluster.TriangleCount);
-            mesh.VirtualGeometryRayClusterKeys.emplace_back(
-                VirtualGeometryStreaming::ResidentRayPageGeneration(pageBase + cluster.PageIndex), id);
-        }
-        // 世代の分からないページがあればキャッシュしない（毎回すべて構築する）
-        if (any_of(mesh.VirtualGeometryRayClusterKeys.begin(), mesh.VirtualGeometryRayClusterKeys.end(),
-                   [](const auto& key) { return key.first == 0; }))
-        {
-            mesh.VirtualGeometryRayClusterKeys.clear();
-        }
-        if (mesh.CpuVertices.empty() || mesh.CpuIndices.empty() ||
-            mesh.CpuVertices.size() > UINT_MAX / sizeof(StaticModelVertex) ||
-            mesh.CpuIndices.size() > UINT_MAX / sizeof(uint32_t))
-        {
-            return false;
-        }
-        const UINT vertexBytes = static_cast<UINT>(mesh.CpuVertices.size() * sizeof(StaticModelVertex));
-        const UINT indexBytes = static_cast<UINT>(mesh.CpuIndices.size() * sizeof(uint32_t));
-        // IndexCount / IndexBufferView は索引部分だけを指すので、後ろの表は BLAS 構築とラスターに影響しない。
-        vector<uint32_t> uploadIndices = mesh.CpuIndices;
-        const vector<uint32_t> table = BuildClusterSlotTable(clusters, mesh);
-        uploadIndices.insert(uploadIndices.end(), table.begin(), table.end());
-        if (uploadIndices.size() > UINT_MAX / sizeof(uint32_t))
-        {
-            return false;
-        }
-        const UINT uploadIndexBytes = static_cast<UINT>(uploadIndices.size() * sizeof(uint32_t));
-        if (!UploadStreamedRayBuffer(mesh.VertexBuffer, mesh.CpuVertices.data(), vertexBytes, L"VG ray vertices") ||
-            !UploadStreamedRayBuffer(mesh.IndexBuffer, uploadIndices.data(), uploadIndexBytes, L"VG ray indices"))
-        {
-            return false;
-        }
-        mesh.VertexBufferView = {mesh.VertexBuffer->GetGPUVirtualAddress(), vertexBytes, sizeof(StaticModelVertex)};
-        mesh.IndexBufferView = {mesh.IndexBuffer->GetGPUVirtualAddress(), indexBytes, DXGI_FORMAT_R32_UINT};
-        mesh.IndexCount = static_cast<UINT>(mesh.CpuIndices.size());
-        return true;
+        return AssembleStreamedRayMeshGpu(commands, frame, geometry, pageBase, clusters, mesh);
     }
 
     void ResolveStreamedRayGeometry(ID3D12GraphicsCommandList* commands, FrameResources& frame, RaytracingGeometry& entry)
@@ -2306,7 +2238,8 @@ XMFLOAT4 g_PreviousShadowDistances{};
             return;
         }
         const auto& runtime = mesh->VirtualGeometryLODs[0];
-        if (!runtime || !runtime->Pages)
+        // 詳細クラスターは GPU の常駐ページから組み立てる。組み立てられなければルートだけのメッシュのまま。
+        if (!runtime || !runtime->Pages || !EnsureAssemblePipeline())
         {
             return;
         }
