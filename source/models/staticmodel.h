@@ -77,6 +77,9 @@ struct StaticMeshData
     string VirtualGeometryBuildError;
     bool VirtualGeometryRootFallback = false;
     vector<UINT> VirtualGeometryRootTriangleCounts;
+    // VirtualGeometryRootTriangleCounts と並ぶ、ストリーミングしたクラスターの識別（ページ世代, クラスター番号）。
+    // RT Clusters の CLAS キャッシュのキー。空ならキャッシュせず毎回すべて構築する。
+    vector<std::pair<uint64_t, uint32_t>> VirtualGeometryRayClusterKeys;
     vector<uint32_t> CpuIndices{}; // 最適化済み LOD0 の正確なアップロードデータ。GPU の読み戻しからは再構築しない。
     array<vector<uint32_t>, LodCount - 1> CpuLodIndices{};
     array<vector<StaticModelVertex>, kToonOutlineModeCount> CpuTeoVerticesByMode{};

@@ -27,6 +27,8 @@ namespace VirtualGeometryStreaming
             uint32_t RayPageBase = UINT32_MAX;
             uint64_t RayPageRevision = 0;
             std::vector<uint8_t> RayPayload;
+            // RayPayload を読み込むたびに振る全体で一意の番号（0 = なし）。RT Clusters の CLAS キャッシュのキー。
+            uint64_t RayPayloadGeneration = 0;
         };
 
         struct Frame
@@ -53,6 +55,7 @@ namespace VirtualGeometryStreaming
             uint64_t Serial = 0;
             uint32_t Outstanding = 0;
             uint64_t RayPayloadBytes = 0;
+            uint64_t NextRayPayloadGeneration = 1;
             bool Initialized = false, Available = false;
         };
 
@@ -319,6 +322,16 @@ namespace VirtualGeometryStreaming
         return pageBase < sources.size() ? sources[pageBase].RayPageRevision : 0;
     }
 
+    uint64_t ResidentRayPageGeneration(uint32_t page)
+    {
+        const auto& state = Data();
+        if (page >= state.Sources.size() || state.Manager.Pages()[page].State != PageState::Resident)
+        {
+            return 0;
+        }
+        return state.Sources[page].RayPayloadGeneration;
+    }
+
     std::span<const uint8_t> ResidentRayPage(uint32_t page)
     {
         const auto& state = Data();
@@ -417,6 +430,7 @@ namespace VirtualGeometryStreaming
                     {
                         state.RayPayloadBytes += result.Payload.size();
                         source.RayPayload = std::move(result.Payload);
+                        source.RayPayloadGeneration = state.NextRayPayloadGeneration++;
                     }
                     state.Stats.SubmittedBytes += 65536;
                     transferred += 65536;
@@ -526,6 +540,7 @@ namespace VirtualGeometryStreaming
                         ++state.Sources[source.RayPageBase].RayPageRevision;
                         state.RayPayloadBytes -= source.RayPayload.size();
                         std::vector<uint8_t>().swap(source.RayPayload);
+                        source.RayPayloadGeneration = 0;
                     }
                 }
             }

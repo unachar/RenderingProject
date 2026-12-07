@@ -70,6 +70,8 @@ namespace VirtualGeometryStreaming
                       uint32_t priority = UINT32_MAX, bool retainRayPages = false);
     uint64_t RayPageRevision(uint32_t pageBase);
     std::span<const uint8_t> ResidentRayPage(uint32_t page);
+    // 常駐中のレイ用ページ内容の世代（読み込みごとに全体で一意。非常駐は 0）。同じ値なら内容は同一。
+    uint64_t ResidentRayPageGeneration(uint32_t page);
     bool CanRegister(const VirtualGeometryPageCache::PageManifest& manifest);
     void Prepare(RenderGraph& graph);
     void RecordFeedbackCopy(RenderGraph& graph);
