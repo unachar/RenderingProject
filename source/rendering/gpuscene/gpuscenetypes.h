@@ -45,7 +45,7 @@ struct GPUInstanceData
     DirectX::XMFLOAT4 LodDistances{}; // 既存コンポーネントの情報を維持し、新たな LOD 選択は行わない。
     uint32_t LODGroupIndex = UINT32_MAX;
     uint32_t VirtualGeometryAssetIndex = UINT32_MAX;
-    uint32_t VisibilityPadding[2]{};
+    uint32_t VisibilityPadding[2]{}; // [0] = インポスター時のローカル中心 z、[1] = 非チャンク変位の最大分割レベル + 1（0 = 制限なし）
     DirectX::XMFLOAT4 ScienceEmission{};
     DirectX::XMFLOAT4 ScienceProperties{};
 };

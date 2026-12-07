@@ -622,15 +622,16 @@ float3 EvaluateDisplacementPlaneSurface(float3 normal, float2 uv, float2 duvdx, 
     return finalNormal;
 }
 
-// ---- 影・AO・反射レイの始点（チャンク Plane 用）----
+// ---- 影・AO・反射レイの始点（チャンク / 非チャンク Plane 共用）----
 // 画面の面（細分化した頂点の区分線形の面）は、凸部（尾根・山頂）で本来の高さ場より低くなる。一方ピクセル法線は
 // 高さ場の向きなので、面の上から影 / AO レイを飛ばすと、法線は光を向いているのに自分の面や隣の面に当たり、
-// 三角形の形をした暗い影が出る（シャドウ ターミネーター問題。面の大きさに比例するので遠景でも見える）。
+// 三角形の形をした暗い影やモアレが出る（シャドウ ターミネーター問題。面の大きさに比例するので拡大時・遠景でも見える）。
 // ピクセルの法線が表している本来の高さ場の点は、視線上で面より手前にある。そこまでの距離（ワールドの長さ）を返し、
 // ライティング側（GBuffer 法線の a。POM と同じ規約で -距離）はその点からレイを飛ばす。
 // 凹部（面が高さ場より上）は 0：面の下からは飛ばさない（隣の面による遮蔽は本来の地形でも起きる）
 float DisplacementPlaneRayLift(float2 uv, float2 duvdx, float2 duvdy, SamplerState heightSampler, float4 detail0,
-                               float4 detail1, float4x4 objectWorld, float3 worldPos, float3 cameraPos)
+                               float4 detail1, float4x4 objectWorld, float3 worldPos, float3 cameraPos,
+                               bool worldContinuous = true, float localBaseHeight = 0.0f)
 {
     if (detail0.x < 0.0f || detail0.x >= 512.0f || detail0.y == 0.0f)
     {
@@ -648,9 +649,9 @@ float DisplacementPlaneRayLift(float2 uv, float2 duvdx, float2 duvdy, SamplerSta
     {
         return 0.0f;
     }
-    const float surfaceHeight = dot(worldPos - r3, planeAxis) / determinantValue;
+    const float surfaceHeight = dot(worldPos - r3, planeAxis) / determinantValue - localBaseHeight;
 
-    // 法線（EvaluateDisplacementPlaneSurface）と同じミップの高さ場。頂点の変位 CS と同じ式（六角タイリング）
+    // 頂点の変位 CS（BLAS）と同じ式で高さ場を評価する。
     Texture2D heightMap = LoadMaterialTexture((uint)detail0.x);
     uint width, height, mips;
     heightMap.GetDimensions(0, width, height, mips);
@@ -661,9 +662,22 @@ float DisplacementPlaneRayLift(float2 uv, float2 duvdx, float2 duvdy, SamplerSta
     const float2 footprintY = duvdy * size;
     const float rawLod = 0.5f * log2(max(max(dot(footprintX, footprintX), dot(footprintY, footprintY)), 1e-8f));
     const float fineLod = clamp(rawLod, minLod, maxLod);
-    const float mean = heightMap.SampleLevel(heightSampler, float2(0.5f, 0.5f), maxLod).r;
-    const float fieldHeight =
-        detail0.y * SampleDisplacementHeight(heightMap, heightSampler, uv + detail0.zw, fineLod, true, mean);
+    const float2 heightUv = uv + detail0.zw;
+    float fieldHeight = 0.0f;
+    if (worldContinuous)
+    {
+        const float mean = heightMap.SampleLevel(heightSampler, float2(0.5f, 0.5f), maxLod).r;
+        const float fineHeight = SampleDisplacementHeight(heightMap, heightSampler, heightUv, fineLod, true, mean);
+        fieldHeight = detail0.y * fineHeight;
+    }
+    else
+    {
+        // 非チャンク BLAS は mip 0 で頂点変位しているため、中・遠景で fineLod が粗くても
+        // BLAS の山頂を越えられるよう mip 0 と fineLod の高い側を採用する。
+        const float heightMip0 = heightMap.SampleLevel(heightSampler, heightUv, 0.0f).r;
+        const float heightFine = heightMap.SampleLevel(heightSampler, heightUv, fineLod).r;
+        fieldHeight = max(detail0.y * heightMip0, detail0.y * heightFine);
+    }
     const float lift = fieldHeight - surfaceHeight; // オブジェクト空間の高さの差（+ = 高さ場が面より上）
     if (!(lift > 0.0f))
     {

@@ -1050,7 +1050,7 @@ bool AdaptiveReflection(uint2 pixel, float depth, float3 position, float3 normal
     }
     float alpha = roughness * roughness;
     RayDesc ray;
-    ray.Origin = position + normal * SceneRayParameters.y;
+    ray.Origin = ReflectionMeshPosition(position, pixel) + normal * SceneRayParameters.y;
     ray.TMin = SceneRayParameters.y * 0.25f;
     ray.TMax = SceneRayParameters.x;
     bool hit = false;

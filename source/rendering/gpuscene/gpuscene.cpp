@@ -707,11 +707,21 @@ namespace
             // （Flags ビット6 と BoundsExtents.w / LocalExtents.w。GpuSceneCommon.hlsli の GPU_INSTANCE_CHUNK_PLANE）
             XMFLOAT2 chunkUv{};
             const bool chunkPlane = supported && VertexDeformation::GetChunkPlaneUvOffset(entity, chunkUv);
+            uint32_t encodedDisplacementLevel = 0;
+            if (supported && !chunkPlane)
+            {
+                uint32_t maxDisplacementLevel = 0;
+                if (VertexDeformation::GetNativeDisplacementMaxLevel(entity, maxDisplacementLevel))
+                {
+                    encodedDisplacementLevel = maxDisplacementLevel + 1u;
+                }
+            }
             for (auto id : ids)
             {
                 auto instance = scene.Instances.Data()[id];
                 instance.Flags = supported ? (instance.Flags | 4u) : (instance.Flags & ~4u);
                 instance.Flags &= ~16u;
+                instance.VisibilityPadding[1] = encodedDisplacementLevel;
                 if (chunkPlane && (instance.Flags & 32u) == 0u)
                 {
                     instance.Flags |= 64u;

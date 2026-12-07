@@ -91,6 +91,13 @@ float3 GpuInstanceImpostorCenter(GPUInstanceData instance)
     return mul(float4(local, 1.0f), instance.World).xyz;
 }
 
+// 非チャンク Nanite ディスプレイスメントの最大辺分割レベル + 1（0 = 制限なし、1 = 分割なし、2..8 = 上限 1..7）。
+// DXR BLAS（VertexDeformationCS）の 2 の累乗格子に揃え、拡大時の自己交差を防ぐ。
+uint GpuInstanceEncodedMaxDisplacementLevel(GPUInstanceData instance)
+{
+    return instance.VisibilityPadding.y;
+}
+
 float4 LoadSceneMaterialVector(ByteAddressBuffer materials, uint materialId, uint vectorIndex)
 {
     return asfloat(materials.Load4(materialId * GPU_SCENE_MATERIAL_STRIDE + 64u + vectorIndex * 16u));

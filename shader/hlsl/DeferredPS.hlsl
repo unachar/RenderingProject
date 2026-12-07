@@ -64,6 +64,9 @@ float3 ApplySceneDisplacementNormal(uint materialID, uint instanceID, float3 nor
                                     float2 uv, float2 duvdx, float2 duvdy, float3 worldPos, float3 cameraPos,
                                     bool useTerrainDetail = true)
 {
+    g_DisplacementCavity = 1.0f;
+    g_DisplacementSelfShadow = 1.0f;
+    g_DisplacementRayLift = 0.0f;
     const float4 displacement = LoadSceneDisplacement(gSceneMaterials, materialID);
     if (displacement.x < 0 || displacement.x >= 512 || displacement.y == 0)
     {
@@ -114,6 +117,17 @@ float3 ApplySceneDisplacementNormal(uint materialID, uint instanceID, float3 nor
         return planeNormal;
     }
     uv += frac(displacement.zw * time);
+    const bool isFlatPlane =
+        sceneInstance.LocalExtents.y <= 1e-4f && sceneInstance.LocalExtents.x > 0.0f && sceneInstance.LocalExtents.z > 0.0f;
+    if (useTerrainDetail && isFlatPlane)
+    {
+        const float4 planeDetail0 = float4(displacement.x, displacement.y, 0.0f, 0.0f);
+        const float4 planeDetail1 =
+            float4(2.0f * sceneInstance.LocalExtents.x, 2.0f * sceneInstance.LocalExtents.z, 1.0f, 0.0f);
+        g_DisplacementRayLift = DisplacementPlaneRayLift(uv, duvdx, duvdy, g_SamplerState, planeDetail0, planeDetail1,
+                                                         sceneInstance.World, worldPos, cameraPos, false,
+                                                         sceneInstance.LocalCenter.y);
+    }
     Texture2D heightMap = LoadMaterialTexture((uint)displacement.x);
     uint width, height, mips;
     heightMap.GetDimensions(0, width, height, mips);

@@ -121,6 +121,10 @@ namespace
         XMFLOAT4 Detail1{};
     };
     map<GeometryKey, PixelDetail> g_PixelDetails;
+    // DXR BLAS に使った各三角形の細分化格子数（1 辺の分割数）。Nanite の動的テッセレーション上限と揃えるのに使う。
+    map<GeometryKey, UINT> g_SubdivisionGrids;
+    // GPU シーンへ通知済みの細分化上限（0 = 制限なし、1 + level = 上限 level）。変わったらインスタンスを再同期する。
+    map<EntityID, uint32_t> g_ReportedDisplacementLevels;
 
     constexpr UINT kConstantPageEntries = 256; // 64KB / 256B
     struct ConstantRing
@@ -145,9 +149,12 @@ namespace
 
     // 細分化の頂点数の上限（Current / Previous × フレーム数ぶん確保するため控えめにする）
     constexpr UINT kFallbackVertexBudget = 196608; // 通常の頂点パスで描く場合（動く変位：3 フレーム × 前後で 6 倍持つ）
-    // 静的な変位（スクロール / 頂点アニメーションなし）。共有キャッシュに 1 つだけ、Previous なしなので多めに使える
-    //  1048576 頂点 × 48B ≒ 48MB。2 三角形の Plane なら 1 辺 256 分割（以前は 128 分割 = 1/4 の頂点数）
-    constexpr UINT kStaticVertexBudget = 1048576;
+    // 静的な変位（スクロール / 頂点アニメーションなし）。共有キャッシュに 1 つだけ、Previous なしなので多めに使える。
+    //  1572864 頂点 × 48B ≒ 72MB。16×16 分割の Plane でも 2 の累乗格子（grid=32、1 辺 512 分割）を保てる。
+    constexpr UINT kStaticVertexBudget = 1572864;
+    // Nanite の動的テッセレーション（VirtualGeometryMS.hlsl の DisplacementMaxLevel = 7 → 2^7 = 128 分割）の上限。
+    constexpr UINT kMaxNativeDisplacementLevel = 7;
+    constexpr UINT kMaxNativeDisplacementSubdivision = 1u << kMaxNativeDisplacementLevel;
     // Nanite 描画のチャンク Plane の影 / DXR BLAS 用上限（LOD0=256, LOD1=128, LOD2=64 を維持して
     // DXR 自己遮蔽を防ぎつつ、384/512 分割による VRAM 膨張・BLAS TDR を抑える）
     constexpr UINT kNativeChunkVertexBudget = 420000;
@@ -931,9 +938,11 @@ namespace
                           bool shareStatic = false, bool coarseRing = false,
                           const XMFLOAT2* worldOffset = nullptr,
                           EntityID poolOwner = g_kINVALID_ENTITY, UINT poolCapacity = 0,
-                          UINT maxSubdivision = kMaxSubdivision, XMFLOAT3 planeNormal = {})
+                          UINT maxSubdivision = kMaxSubdivision, XMFLOAT3 planeNormal = {},
+                          bool alignPowerOfTwo = false)
     {
         g_PixelDetails.erase(key);
+        g_SubdivisionGrids.erase(key);
         if (!base || view.StrideInBytes != sizeof(Vertex) || view.SizeInBytes == 0)
         {
             return false;
@@ -983,6 +992,16 @@ namespace
                 grid = farTile ? (std::max)(PlaneChunkComponent::FarSpan, grid >> 2)
                                : (std::max)(1u, grid >> planeLod);
             }
+            else if (alignPowerOfTwo)
+            {
+                // Nanite の動的テッセレーション（2^L 分割）と三角形の格子を完全に一致させ、
+                // 拡大時の BLAS 自己交差（黒い斑点・モアレ縞）を防ぐ。
+                grid = std::bit_floor(grid);
+            }
+        }
+        if (useDisplacement && triangleList)
+        {
+            g_SubdivisionGrids[key] = grid;
         }
         if (view.SizeInBytes > UINT_MAX / (grid * grid))
         {
@@ -1272,6 +1291,35 @@ bool VertexDeformation::GetChunkPlaneUvOffset(EntityID entity, XMFLOAT2& offset)
     return ChunkPlaneUvOffset(entity, ownerMesh, span, offset);
 }
 
+bool VertexDeformation::GetNativeDisplacementMaxLevel(EntityID entity, uint32_t& outLevel)
+{
+    outLevel = 0;
+    if (!Registry::IsAlive(entity) || ComponentManager::HasComponent<TerrainChunkComponent>(entity) ||
+        !ComponentManager::HasComponent<MeshComponent>(entity))
+    {
+        return false;
+    }
+    if (ProceduralScene::GetActivePlaneChunks(entity) != nullptr)
+    {
+        return false;
+    }
+    const auto& mesh = ComponentManager::GetComponentUnchecked<MeshComponent>(entity);
+    if (!mesh.NaniteMesh || mesh.NaniteMesh->VertexCount != mesh.VertexCount)
+    {
+        return false;
+    }
+    const GeometryKey key(entity, kPrimitiveMesh, -1);
+    const auto found = g_SubdivisionGrids.find(key);
+    if (found == g_SubdivisionGrids.end())
+    {
+        return false;
+    }
+    const UINT alignedGrid = std::bit_floor((std::max)(found->second, 1u));
+    const uint32_t level = static_cast<uint32_t>(std::countr_zero(alignedGrid));
+    outLevel = (std::min)(level, kMaxNativeDisplacementLevel);
+    return true;
+}
+
 bool VertexDeformation::IsRequested(EntityID entity)
 {
     if (!Registry::IsAlive(entity) || ComponentManager::HasComponent<AnimationModelComponent>(entity))
@@ -1476,15 +1524,25 @@ void VertexDeformation::PrepareFrame(ID3D12GraphicsCommandList* commandList, UIN
             // チャンクでない Nanite のメッシュも tileBudget を使う。画面はメッシュシェーダーがテクセル単位まで
             // 細分化するので、BLAS を粗くすると谷で画面の面が BLAS の下に沈み、影 / AO レイが自分の地形に
             // 当たって黒い斑点になる（以前の 65536 頂点では 16 分割の Plane が 1 辺約 96 分割しかなかった）。
-            const UINT ownerVertexBudget = native && chunkedPlane ? kNativeChunkVertexBudget : tileBudget;
-            const UINT ownerMaxSubdivision =
-                (native && chunkedPlane) ? kMaxNativeChunkSubdivision : maxSubdivision;
+            UINT ownerVertexBudget = tileBudget;
+            UINT ownerMaxSubdivision = maxSubdivision;
+            bool alignOwnerPowerOfTwo = false;
+            if (native && chunkedPlane)
+            {
+                ownerVertexBudget = kNativeChunkVertexBudget;
+                ownerMaxSubdivision = kMaxNativeChunkSubdivision;
+            }
+            else if (native)
+            {
+                ownerMaxSubdivision = (std::min)(maxSubdivision, kMaxNativeDisplacementSubdivision);
+                alignOwnerPowerOfTwo = true;
+            }
             const bool subdivided =
                 DispatchGeometry(commandList, key, mesh.VertexBuffer.Get(), mesh.VertexBufferView, motion, displacement,
                                  true, averageUvEdge, ownerVertexBudget, 0,
                                  faceDivisions, cacheBounds, chunkedPlane, coarseRing,
                                  ownerWorld ? &ownerOffset : nullptr, entity, static_cast<UINT>(tileCount),
-                                 ownerMaxSubdivision, planeNormal);
+                                 ownerMaxSubdivision, planeNormal, alignOwnerPowerOfTwo);
             hasDisplacedPlane |= displacement != nullptr && subdivided && !native;
             if (worldContinuous)
             {
@@ -1547,6 +1605,10 @@ void VertexDeformation::PrepareFrame(ID3D12GraphicsCommandList* commandList, UIN
                 g_NativeDisplacement.erase(found);
                 GpuSceneChanges::Notify(entity, GpuSceneDirtyFlags::Material);
             }
+            if (g_ReportedDisplacementLevels.erase(entity) > 0)
+            {
+                GpuSceneChanges::Notify(entity, GpuSceneDirtyFlags::Material);
+            }
             continue;
         }
         if (found == g_NativeDisplacement.end() || found->second != native)
@@ -1562,10 +1624,37 @@ void VertexDeformation::PrepareFrame(ID3D12GraphicsCommandList* commandList, UIN
                 }
             }
         }
+
+        uint32_t encodedLevel = 0;
+        if (native)
+        {
+            uint32_t maxLevel = 0;
+            if (GetNativeDisplacementMaxLevel(entity, maxLevel))
+            {
+                encodedLevel = maxLevel + 1u;
+            }
+        }
+        const auto reported = g_ReportedDisplacementLevels.find(entity);
+        if (reported == g_ReportedDisplacementLevels.end() || reported->second != encodedLevel)
+        {
+            g_ReportedDisplacementLevels[entity] = encodedLevel;
+            GpuSceneChanges::Notify(entity, GpuSceneDirtyFlags::Material);
+        }
     }
     for (auto it = g_NativeDisplacement.begin(); it != g_NativeDisplacement.end();)
     {
         it = candidates.count(it->first) ? next(it) : g_NativeDisplacement.erase(it);
+    }
+    for (auto it = g_ReportedDisplacementLevels.begin(); it != g_ReportedDisplacementLevels.end();)
+    {
+        if (candidates.count(it->first))
+        {
+            ++it;
+        }
+        else
+        {
+            it = g_ReportedDisplacementLevels.erase(it);
+        }
     }
     if (hasDisplacedPlane != g_HasDisplacedPlane)
     {
@@ -1592,6 +1681,7 @@ void VertexDeformation::PrepareFrame(ID3D12GraphicsCommandList* commandList, UIN
         }
     }
     std::erase_if(g_PixelDetails, [&](const auto& entry) { return !live.count(entry.first); });
+    std::erase_if(g_SubdivisionGrids, [&](const auto& entry) { return !live.count(entry.first); });
     for (auto it = g_TilePools.begin(); it != g_TilePools.end();)
     {
         std::erase_if(it->second, [](const shared_ptr<TilePool>& page) {
@@ -1814,6 +1904,8 @@ void VertexDeformation::Shutdown()
     g_SharedGeometry.clear();
     g_TilePools.clear();
     g_PixelDetails.clear();
+    g_SubdivisionGrids.clear();
+    g_ReportedDisplacementLevels.clear();
     for (auto& ring : g_ConstantRings)
     {
         for (auto& page : ring.Pages)

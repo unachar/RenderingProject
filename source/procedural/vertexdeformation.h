@@ -35,6 +35,9 @@ class VertexDeformation
     // チャンク Plane（タイル / 所有者）を Nanite のメッシュシェーダーで描くときの高さマップの UV オフセット
     // （ワールド連続。六角タイリングで隣のタイルと同じ高さになる）。チャンクの対象でなければ false
     static bool GetChunkPlaneUvOffset(EntityID entity, XMFLOAT2& offset);
+    // 非チャンクの Nanite ディスプレイスメントメッシュについて、DXR BLAS と画面の細分化格子を一致させるための
+    // 最大辺分割レベル（0〜7、VirtualGeometryMS の 2^L 分割に対応）を返す。対象外なら false
+    static bool GetNativeDisplacementMaxLevel(EntityID entity, uint32_t& outLevel);
     static void ResetHistory(EntityID entity);
     static void Shutdown();
     static UINT GetDispatchCount();

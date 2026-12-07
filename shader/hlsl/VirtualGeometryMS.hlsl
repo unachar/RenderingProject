@@ -389,13 +389,19 @@ uint DisplacementEdgeLevel(float3 p0, float3 p1, float2 uv0, float2 uv1, GPUInst
         const float tileEdgeCap = max(128.0f * max(uvSpan.x, uvSpan.y), 2.0f);
         maxSegments = min(maxSegments, tileEdgeCap);
     }
+    uint maxLevel = DisplacementMaxLevel;
+    const uint encodedMaxLevel = GpuInstanceEncodedMaxDisplacementLevel(instance);
+    if (encodedMaxLevel >= 2u)
+    {
+        maxLevel = min(maxLevel, encodedMaxLevel - 1u);
+    }
     // 画面で細かすぎる分割も、高さマップの解像度・タイル密度上限を超える分割も無駄なので、小さい方に合わせる
     const float segments = min(pixels / DisplacementTargetEdgePixels, maxSegments);
     if (!(segments > 2.0f))
     {
         return 1; // 2 分割（奇数分割は吸着の向きがずれるため最小 2）
     }
-    return (uint)clamp(ceil(log2(segments)), 1.0f, (float)DisplacementMaxLevel);
+    return (uint)clamp(ceil(log2(segments)), 1.0f, (float)maxLevel);
 }
 
 uint3 NativeTriangleLevels(NativeVertex a, NativeVertex b, NativeVertex c, GPUInstanceData instance, float2 size)
@@ -499,6 +505,10 @@ uint NativeLaneSubdivision(VisibleVirtualCluster item, VirtualGeometryGPUCluster
     if (AlwaysSubdivideDisplacement != 0 && DisplacementActive(displacement))
     {
         const GPUInstanceData instance = Instances[item.InstanceIndex];
+        if (GpuInstanceEncodedMaxDisplacementLevel(instance) == 1u)
+        {
+            return 0u;
+        }
         const VirtualGeometryGPUAsset asset = Assets[item.Flags];
         const float2 size = DisplacementTextureSize(displacement);
         for (uint face = lane; face < cluster.TriangleCount; face += laneCount)
