@@ -13,6 +13,7 @@
 #include <unordered_map>
 #include <vector>
 #include "shaderdescription.h"
+#include "persistentpsocache.h"
 
 class GpuDrivenIndirectDrawCache
 {
@@ -211,7 +212,7 @@ class GpuDrivenIndirectDrawCache
         D3D12_COMPUTE_PIPELINE_STATE_DESC pipelineDescription{};
         pipelineDescription.pRootSignature = m_CullRootSignature.Get();
         pipelineDescription.CS = {computeShader->GetBufferPointer(), computeShader->GetBufferSize()};
-        if (FAILED(device->CreateComputePipelineState(&pipelineDescription, IID_PPV_ARGS(&m_CullPipelineState))))
+        if (FAILED(PersistentPsoCache::Compute(device, pipelineDescription, m_CullPipelineState)))
         {
             return false;
         }

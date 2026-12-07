@@ -15,6 +15,7 @@
 #include "world.h"
 #include <numeric>
 #include <cmath>
+#include "persistentpsocache.h"
 
 namespace VirtualGeometryTraversal
 {
@@ -169,7 +170,7 @@ namespace VirtualGeometryTraversal
                 D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
                 desc.pRootSignature = state.Root.Get();
                 desc.CS = {shader->GetBufferPointer(), shader->GetBufferSize()};
-                Check(GraphicsDevice::GetDevice()->CreateComputePipelineState(&desc, IID_PPV_ARGS(&target)));
+                Check(PersistentPsoCache::Compute(GraphicsDevice::GetDevice(), desc, target));
             };
             pipeline("shader/hlsl/build/VirtualGeometryResetCS.cso", state.ResetPSO);
             pipeline("shader/hlsl/build/VirtualGeometryTraversalCS.cso", state.TraversePSO);

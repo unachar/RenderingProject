@@ -7,6 +7,7 @@
 #include <cstring>
 #include <iomanip>
 #include <sstream>
+#include "persistentpsocache.h"
 
 namespace Niagara
 {
@@ -401,7 +402,7 @@ float t=saturate(p.PositionAge.w/max(p.VelocityLifetime.w,1.0/60.0));
             description.pRootSignature = gpu.Root.Get();
             description.CS = {bytecode->GetBufferPointer(), bytecode->GetBufferSize()};
             ComPtr<ID3D12PipelineState> created;
-            if (!Result(gpu.Device->CreateComputePipelineState(&description, IID_PPV_ARGS(&created)),
+            if (!Result(PersistentPsoCache::Compute(gpu.Device.Get(), description, created),
                         "compute pipeline", diagnostic))
             {
                 return false;

@@ -12,6 +12,7 @@
 #include <d3d12sdklayers.h>
 #include <filesystem>
 #include <json/json.h>
+#include "persistentpsocache.h"
 
 namespace
 {
@@ -148,7 +149,7 @@ namespace
         D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
         desc.pRootSignature = runtime.Root.Get();
         desc.CS = {shader->GetBufferPointer(), shader->GetBufferSize()};
-        const HRESULT result = device->CreateComputePipelineState(&desc, IID_PPV_ARGS(&output));
+        const HRESULT result = PersistentPsoCache::Compute(device, desc, output);
         return SUCCEEDED(result) || Fail(name, result);
     }
 

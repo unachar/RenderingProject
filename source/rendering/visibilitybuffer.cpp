@@ -2,6 +2,7 @@
 #include "gpudriven/gpudrivenrenderer.h"
 #include "visibilitybuffer.h"
 #include "rendererstate.h"
+#include "persistentpsocache.h"
 
 ComPtr<ID3D12Device> g_VisibilityDevice;
 ComPtr<ID3D12DescriptorHeap> g_VisibilityDescriptorHeap;
@@ -57,7 +58,7 @@ bool VisibilityBuffer::Initialize(ID3D12Device* device, ID3D12DescriptorHeap* de
     D3D12_COMPUTE_PIPELINE_STATE_DESC psoDesc{};
     psoDesc.pRootSignature = g_VisibilityRootSignature.Get();
     psoDesc.CS = CD3DX12_SHADER_BYTECODE(shader.Get());
-    return SUCCEEDED(device->CreateComputePipelineState(&psoDesc, IID_PPV_ARGS(&g_VisibilityPso)));
+    return SUCCEEDED(PersistentPsoCache::Compute(device, psoDesc, g_VisibilityPso));
 }
 
 void VisibilityBuffer::Shutdown()

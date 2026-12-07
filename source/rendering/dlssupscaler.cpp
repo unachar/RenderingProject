@@ -1,4 +1,5 @@
 #include "pch.h"
+#include "persistentpsocache.h"
 #include "dlssupscaler.h"
 #include "graphicsdevice.h"
 #include "graphicslog.h"
@@ -99,7 +100,7 @@ namespace
             D3D12_COMPUTE_PIPELINE_STATE_DESC description{};
             description.pRootSignature = g_Root.Get();
             description.CS = {shader->GetBufferPointer(), shader->GetBufferSize()};
-            return SUCCEEDED(g_Device->CreateComputePipelineState(&description, IID_PPV_ARGS(&pipeline)));
+            return SUCCEEDED(PersistentPsoCache::Compute(g_Device, description, pipeline));
         };
         return createPipeline(L"shader/hlsl/build/DlssPrepareCS.cso", g_PreparePipeline);
     }

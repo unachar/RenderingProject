@@ -34,6 +34,7 @@
 #include "texturemanager.h"
 #include <algorithm>
 #include <cmath>
+#include "persistentpsocache.h"
 
 class AdvancedEffects final
 {
@@ -206,7 +207,7 @@ class AdvancedEffects final
             desc.pRootSignature = s_Root.Get();
             desc.CS = CD3DX12_SHADER_BYTECODE(blob.Get());
             if (FAILED(
-                    device->CreateComputePipelineState(&desc, IID_PPV_ARGS(entry.Pipeline->ReleaseAndGetAddressOf()))))
+                    PersistentPsoCache::Compute(device, desc, *entry.Pipeline)))
             {
                 Shutdown();
                 return false;
@@ -859,7 +860,7 @@ class AdvancedEffects final
             desc.pRootSignature = s_BloomRoot.Get();
             desc.CS = CD3DX12_SHADER_BYTECODE(blob.Get());
             if (FAILED(
-                    device->CreateComputePipelineState(&desc, IID_PPV_ARGS(entry.Pipeline->ReleaseAndGetAddressOf()))))
+                    PersistentPsoCache::Compute(device, desc, *entry.Pipeline)))
             {
                 return false;
             }
@@ -1188,7 +1189,7 @@ class AdvancedEffects final
                 D3D12_COMPUTE_PIPELINE_STATE_DESC d{};
                 d.pRootSignature = s_Root.Get();
                 d.CS = {code->GetBufferPointer(), code->GetBufferSize()};
-                return SUCCEEDED(s_Device->CreateComputePipelineState(&d, IID_PPV_ARGS(&pso)));
+                return SUCCEEDED(PersistentPsoCache::Compute(s_Device.Get(), d, pso));
             };
             if (!compile("ResolveHalf", s_ResolveHalf) || !compile("DofHalf", s_DofHalf) ||
                 !compile("UpsampleLens", s_UpsampleLens))

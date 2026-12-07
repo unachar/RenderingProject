@@ -1144,7 +1144,7 @@ XMFLOAT4 g_PreviousShadowDistances{};
                 D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
                 desc.pRootSignature = g_RootSignature.Get();
                 desc.CS = CD3DX12_SHADER_BYTECODE(shader.Get());
-                g_Device->CreateComputePipelineState(&desc, IID_PPV_ARGS(&g_TelemetryPipeline));
+                PersistentPsoCache::Compute(g_Device.Get(), desc, g_TelemetryPipeline);
             }
             if (!g_TelemetryPipeline)
             {

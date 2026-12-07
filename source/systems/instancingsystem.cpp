@@ -28,6 +28,7 @@
 #include "renderconfiguration.h"
 #include "impostorrenderer.h"
 #include "gpuobjectculling.h"
+#include "persistentpsocache.h"
 
 enum class InstanceKind : UINT8
 {
@@ -578,7 +579,7 @@ bool InstancingSystem::CreateGpuCullingResources(ID3D12Device* device)
         D3D12_COMPUTE_PIPELINE_STATE_DESC pipelineDescription{};
         pipelineDescription.pRootSignature = rootSignature;
         pipelineDescription.CS = CD3DX12_SHADER_BYTECODE(shader.Get());
-        return SUCCEEDED(device->CreateComputePipelineState(&pipelineDescription, IID_PPV_ARGS(&pipeline)));
+        return SUCCEEDED(PersistentPsoCache::Compute(device, pipelineDescription, pipeline));
     };
     if (!createComputePipeline("shader/hlsl/build/GpuInstanceCullLodCS.cso", m_CullLodRootSignature.Get(),
                                m_CullLodPipeline) ||

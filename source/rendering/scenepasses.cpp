@@ -22,6 +22,7 @@
 #include "graphicslog.h"
 #include "gpumemorybudget.h"
 #include "mekakure.h"
+#include "persistentpsocache.h"
 
 namespace
 {
@@ -139,7 +140,7 @@ bool ScenePasses::PrepareStaticShadowCache()
         pso.SampleMask = UINT_MAX;
         pso.SampleDesc.Count = 1;
         pso.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
-        return SUCCEEDED(m_Device->CreateGraphicsPipelineState(&pso, IID_PPV_ARGS(&g_ShadowCopyPso)));
+        return SUCCEEDED(PersistentPsoCache::Graphics(m_Device.Get(), pso, g_ShadowCopyPso));
     };
     if (!create())
     {

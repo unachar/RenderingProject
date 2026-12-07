@@ -9,6 +9,7 @@
 
 #include <chrono>
 #include <future>
+#include "persistentpsocache.h"
 
 namespace Science
 {
@@ -87,7 +88,7 @@ namespace Science
             D3D12_COMPUTE_PIPELINE_STATE_DESC pso{};
             pso.pRootSignature = pipeline.Root.Get();
             pso.CS = {shader->GetBufferPointer(), shader->GetBufferSize()};
-            if (FAILED(device->CreateComputePipelineState(&pso, IID_PPV_ARGS(&pipeline.State))))
+            if (FAILED(PersistentPsoCache::Compute(device, pso, pipeline.State)))
             {
                 return "計算パイプラインを作れません";
             }

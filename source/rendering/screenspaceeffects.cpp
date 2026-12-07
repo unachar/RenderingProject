@@ -71,7 +71,7 @@ static bool LoadPipeline(const wchar_t* path, ComPtr<ID3D12PipelineState>& outpu
     D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
     desc.pRootSignature = g_RootSignature.Get();
     desc.CS = CD3DX12_SHADER_BYTECODE(shader.Get());
-    return SUCCEEDED(g_Device->CreateComputePipelineState(&desc, IID_PPV_ARGS(&output)));
+    return SUCCEEDED(PersistentPsoCache::Compute(g_Device.Get(), desc, output));
 }
 
 bool CreateTexture(UINT width, UINT height, UINT16 arraySize, DXGI_FORMAT format, ComPtr<ID3D12Resource>& resource,

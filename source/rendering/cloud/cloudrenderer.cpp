@@ -9,6 +9,7 @@
 #include <future>
 #include <DirectXPackedVector.h>
 #include <cstddef>
+#include "persistentpsocache.h"
 
 namespace
 {
@@ -246,7 +247,7 @@ namespace
         D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
         desc.pRootSignature = g_NoiseRoot.Get();
         desc.CS = CD3DX12_SHADER_BYTECODE(shader.Get());
-        return SUCCEEDED(g_Device->CreateComputePipelineState(&desc, IID_PPV_ARGS(&pso)));
+        return SUCCEEDED(PersistentPsoCache::Compute(g_Device.Get(), desc, pso));
     }
 
     bool LoadGraphics(const wchar_t* path, DXGI_FORMAT format, bool composite, ComPtr<ID3D12PipelineState>& pso)
@@ -285,7 +286,7 @@ namespace
             blend.SrcBlendAlpha = D3D12_BLEND_ZERO;
             blend.DestBlendAlpha = D3D12_BLEND_ONE;
         }
-        return SUCCEEDED(g_Device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&pso)));
+        return SUCCEEDED(PersistentPsoCache::Graphics(g_Device.Get(), desc, pso));
     }
 
     bool CreateNoise(UINT extent, UINT srvIndex, UINT uavIndex, ComPtr<ID3D12Resource>& resource)

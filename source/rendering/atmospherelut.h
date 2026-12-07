@@ -26,6 +26,7 @@
 #include "world.h"
 #include <cmath>
 #include <algorithm>
+#include "persistentpsocache.h"
 
 class AtmosphereLut final
 {
@@ -109,7 +110,7 @@ class AtmosphereLut final
             desc.pRootSignature = s_Root.Get();
             desc.CS = CD3DX12_SHADER_BYTECODE(blob.Get());
             if (FAILED(
-                    device->CreateComputePipelineState(&desc, IID_PPV_ARGS(entry.Pipeline->ReleaseAndGetAddressOf()))))
+                    PersistentPsoCache::Compute(device, desc, *entry.Pipeline)))
             {
                 return Fail("pipeline");
             }

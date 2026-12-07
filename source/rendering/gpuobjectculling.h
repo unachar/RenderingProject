@@ -30,6 +30,7 @@
 #include "shaderdescription.h"
 #include <cstring>
 #include <vector>
+#include "persistentpsocache.h"
 
 class GpuObjectCulling final
 {
@@ -325,7 +326,7 @@ class GpuObjectCulling final
         D3D12_COMPUTE_PIPELINE_STATE_DESC pipeline{};
         pipeline.pRootSignature = s.Root.Get();
         pipeline.CS = CD3DX12_SHADER_BYTECODE(shader.Get());
-        if (FAILED(device->CreateComputePipelineState(&pipeline, IID_PPV_ARGS(&s.Pipeline))))
+        if (FAILED(PersistentPsoCache::Compute(device, pipeline, s.Pipeline)))
         {
             return false;
         }

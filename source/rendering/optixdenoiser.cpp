@@ -5,6 +5,7 @@
 #include "graphicslog.h"
 #include "rendererstate.h"
 #include "renderprofiler.h"
+#include "persistentpsocache.h"
 
 namespace
 {
@@ -107,7 +108,7 @@ bool OptixDenoiser::Initialize(ID3D12Device* device)
         D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
         desc.pRootSignature = g_Root.Get();
         desc.CS = CD3DX12_SHADER_BYTECODE(blob.Get());
-        return SUCCEEDED(device->CreateComputePipelineState(&desc, IID_PPV_ARGS(&pipeline)));
+        return SUCCEEDED(PersistentPsoCache::Compute(device, desc, pipeline));
     };
     return compile("Pack", g_Pack) && compile("Unpack", g_Unpack);
 }

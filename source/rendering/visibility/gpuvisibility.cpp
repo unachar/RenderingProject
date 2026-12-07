@@ -12,6 +12,7 @@
 #include "shaderpipelines.h"
 #include "meshshader/meshshaderrenderer.h"
 #include "virtualgeometry/virtualgeometrytraversal.h"
+#include "persistentpsocache.h"
 
 namespace GPUVisibility
 {
@@ -123,7 +124,7 @@ namespace GPUVisibility
                 D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
                 desc.pRootSignature = state.Root.Get();
                 desc.CS = {shader->GetBufferPointer(), shader->GetBufferSize()};
-                if (FAILED(device->CreateComputePipelineState(&desc, IID_PPV_ARGS(&output))))
+                if (FAILED(PersistentPsoCache::Compute(device, desc, output)))
                 {
                     throw runtime_error("GPU visibility compute pipeline failed");
                 }

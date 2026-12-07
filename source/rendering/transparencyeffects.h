@@ -16,6 +16,7 @@
 #include "graphicslog.h"
 #include "graphicsdevice.h"
 #include "raytracing.h"
+#include "persistentpsocache.h"
 
 class TransparencyEffects final
 {
@@ -82,7 +83,7 @@ class TransparencyEffects final
         desc.NumRenderTargets = 1;
         desc.RTVFormats[0] = DXGI_FORMAT_R16G16B16A16_FLOAT;
         desc.SampleDesc.Count = 1;
-        if (FAILED(device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&s_CompositePso))))
+        if (FAILED(PersistentPsoCache::Graphics(device, desc, s_CompositePso)))
         {
             return Fail("composite PSO");
         }

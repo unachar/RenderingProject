@@ -4,6 +4,7 @@
 #include <cstring>
 #include <chrono>
 #include <thread>
+#include "persistentpsocache.h"
 
 namespace ProcStudio
 {
@@ -113,7 +114,7 @@ namespace ProcStudio
             D3D12_COMPUTE_PIPELINE_STATE_DESC pipelineDescription{};
             pipelineDescription.pRootSignature = impl.Root.Get();
             pipelineDescription.CS = CD3DX12_SHADER_BYTECODE(shader.Get());
-            if (FAILED(device->CreateComputePipelineState(&pipelineDescription, IID_PPV_ARGS(&pipeline))))
+            if (FAILED(PersistentPsoCache::Compute(device, pipelineDescription, pipeline)))
             {
                 error = "GPU texture pipeline creation failed";
                 return false;

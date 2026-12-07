@@ -38,6 +38,7 @@
 #include <cstring>
 #include <unordered_map>
 #include <vector>
+#include "persistentpsocache.h"
 
 class ImpostorRenderer : protected RendererState
 {
@@ -1291,7 +1292,7 @@ class ImpostorRenderer : protected RendererState
                 D3D12_COMPUTE_PIPELINE_STATE_DESC compute{};
                 compute.pRootSignature = s.CullRoot.Get();
                 compute.CS = CD3DX12_SHADER_BYTECODE(cull.Get());
-                if (FAILED(device->CreateComputePipelineState(&compute, IID_PPV_ARGS(&s.CullPso))))
+                if (FAILED(PersistentPsoCache::Compute(device, compute, s.CullPso)))
                 {
                     s.CullPso.Reset();
                 }

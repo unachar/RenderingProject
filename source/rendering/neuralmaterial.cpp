@@ -11,6 +11,7 @@
 #include <cmath>
 #include <future>
 #include <utility>
+#include "persistentpsocache.h"
 
 namespace
 {
@@ -256,7 +257,7 @@ namespace
         D3D12_COMPUTE_PIPELINE_STATE_DESC pipeline{};
         pipeline.pRootSignature = studio.Root.Get();
         pipeline.CS = {shader->GetBufferPointer(), shader->GetBufferSize()};
-        return SUCCEEDED(device->CreateComputePipelineState(&pipeline, IID_PPV_ARGS(&studio.Pipeline)));
+        return SUCCEEDED(PersistentPsoCache::Compute(device, pipeline, studio.Pipeline));
     }
 
     Texel Predict(unsigned plane, unsigned x, unsigned y)

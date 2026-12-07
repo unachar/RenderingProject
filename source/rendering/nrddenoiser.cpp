@@ -1,4 +1,5 @@
 #include "pch.h"
+#include "persistentpsocache.h"
 #include "nrddenoiser.h"
 #include "graphicslog.h"
 #include <map>
@@ -291,7 +292,7 @@ struct NrdDenoiser::Impl
                 if (path && SUCCEEDED(D3DReadFileToBlob(path, &optimized)))
                 {
                     pipeline.CS = {optimized->GetBufferPointer(), optimized->GetBufferSize()};
-                    if (SUCCEEDED(Device->CreateComputePipelineState(&pipeline, IID_PPV_ARGS(&Pipelines[index]))))
+                    if (SUCCEEDED(PersistentPsoCache::Compute(Device.Get(), pipeline, Pipelines[index])))
                     {
                         WriteGraphicsLog("NRD: Slang SIGMA spatial shader active (%s)\n",
                                          pipelineDescription.shaderIdentifier);
@@ -300,7 +301,7 @@ struct NrdDenoiser::Impl
                 }
             }
             pipeline.CS = {shader.bytecode, static_cast<SIZE_T>(shader.size)};
-            if (FAILED(Device->CreateComputePipelineState(&pipeline, IID_PPV_ARGS(&Pipelines[index]))))
+            if (FAILED(PersistentPsoCache::Compute(Device.Get(), pipeline, Pipelines[index])))
             {
                 return false;
             }

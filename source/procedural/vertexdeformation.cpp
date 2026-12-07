@@ -24,6 +24,7 @@
 #include <cmath>
 #include <bit>
 #include <cfloat>
+#include "persistentpsocache.h"
 
 namespace
 {
@@ -580,7 +581,7 @@ namespace
         D3D12_COMPUTE_PIPELINE_STATE_DESC pipeline{};
         pipeline.pRootSignature = g_Root.Get();
         pipeline.CS = CD3DX12_SHADER_BYTECODE(shader.Get());
-        if (FAILED(device->CreateComputePipelineState(&pipeline, IID_PPV_ARGS(&g_Pipeline))))
+        if (FAILED(PersistentPsoCache::Compute(device, pipeline, g_Pipeline)))
         {
             return false;
         }
@@ -591,7 +592,7 @@ namespace
                                        D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &shader, &errors)))
         {
             pipeline.CS = CD3DX12_SHADER_BYTECODE(shader.Get());
-            device->CreateComputePipelineState(&pipeline, IID_PPV_ARGS(&g_MeshletBoundsPipeline));
+            PersistentPsoCache::Compute(device, pipeline, g_MeshletBoundsPipeline);
         }
         CreateMeshletPartition(device);
         return true;

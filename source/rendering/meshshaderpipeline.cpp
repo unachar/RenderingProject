@@ -184,7 +184,7 @@ static bool InitializePlaneBatches(ID3D12Device2* device, const D3D12_ROOT_SIGNA
     D3D12_COMPUTE_PIPELINE_STATE_DESC cullPipeline{};
     cullPipeline.pRootSignature = g_PlaneCullRoot.Get();
     cullPipeline.CS = CD3DX12_SHADER_BYTECODE(compute.Get());
-    return SUCCEEDED(device->CreateComputePipelineState(&cullPipeline, IID_PPV_ARGS(&g_PlaneCullPso)));
+    return SUCCEEDED(PersistentPsoCache::Compute(device, cullPipeline, g_PlaneCullPso));
 }
 
 bool MeshShaderPipeline::Initialize(ID3D12Device* device, ID3D12RootSignature* rootSignature,
