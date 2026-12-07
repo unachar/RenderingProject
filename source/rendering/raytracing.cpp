@@ -917,7 +917,9 @@ XMFLOAT4 g_PreviousShadowDistances{};
         triangles.maxArgCount = count;
         triangles.type = NVAPI_D3D12_RAYTRACING_MULTI_INDIRECT_CLUSTER_OPERATION_TYPE_BUILD_CLAS_FROM_TRIANGLES;
         triangles.flags = NVAPI_D3D12_RAYTRACING_MULTI_INDIRECT_CLUSTER_OPERATION_FLAG_FAST_TRACE;
-        triangles.trianglesDesc = {DXGI_FORMAT_R32G32B32_FLOAT, 0, 1, trianglesPerCluster, verticesPerCluster,
+        // maxGeometryIndexValue：GeometryIndex にクラスターの先頭三角形番号を入れる（kClusterGeometryTableBit 参照）
+        triangles.trianglesDesc = {DXGI_FORMAT_R32G32B32_FLOAT, static_cast<UINT>(indices.size() / 3), 1,
+                                   trianglesPerCluster, verticesPerCluster,
                                    static_cast<UINT>(indices.size() / 3), static_cast<UINT>(indices.size()), 0};
         Inputs blas{};
         blas.maxArgCount = 1;
@@ -978,8 +980,12 @@ XMFLOAT4 g_PreviousShadowDistances{};
             args.triangleCount = clusterTriangles[i];
             args.vertexCount = args.triangleCount * 3;
             args.indexFormat = NVAPI_D3D12_RAYTRACING_MULTI_INDIRECT_CLUSTER_OPERATION_INDEX_FORMAT_16BIT;
+            // D3D12 標準版と同じ符号化：GeometryIndex = 先頭三角形番号（ClusterPrimitive.hlsli で元の番号に戻す）
             args.baseGeometryIndexAndFlags =
-                NVAPI_D3D12_RAYTRACING_MULTI_INDIRECT_CLUSTER_OPERATION_GEOMETRY_FLAG_OPAQUE;
+                static_cast<UINT>(NVAPI_D3D12_RAYTRACING_MULTI_INDIRECT_CLUSTER_OPERATION_GEOMETRY_FLAG_OPAQUE) |
+                static_cast<UINT>(
+                    NVAPI_D3D12_RAYTRACING_MULTI_INDIRECT_CLUSTER_OPERATION_GEOMETRY_FLAG_NO_DUPLICATE_ANYHIT_INVOCATION) |
+                (start / 3);
             args.indexBuffer = inputAddress + indexOffset;
             args.vertexBuffer = inputAddress + positionOffset + start * sizeof(XMFLOAT3);
             memcpy(bytes + sizeof(TriangleArgs) * i, &args, sizeof(args));
@@ -2133,23 +2139,16 @@ XMFLOAT4 g_PreviousShadowDistances{};
             ResolveStreamedRayGeometry(entry);
         }
         std::erase_if(g_StreamedGeometry, [](const auto& item) { return item.second.LastSeen != g_Serial; });
-        // クラスター BLAS の PrimitiveIndex はクラスター内の番号になる。D3D12 標準版は GeometryIndex に元の番号への
-        // 戻し方を入れる（kClusterGeometryTableBit）ので、反射 / GI / ガラス / マテリアル影でもそのまま使える。
-        // NVAPI 版はこの符号化をしていないので、三角形番号を読むパス（反射 / GI / ガラス / マテリアル影）が無いときだけ使う。
-        const bool standardClusters = UseStandardClusters();
+        // クラスター BLAS の PrimitiveIndex はクラスター内の番号になる。D3D12 標準版・NVAPI 版とも GeometryIndex に
+        // 元の番号への戻し方を入れる（kClusterGeometryTableBit）ので、反射 / GI / ガラス / マテリアル影でもそのまま使える。
+        const bool useClusters = g_Settings.MegaGeometry && (g_ClusterApi.Execute || UseStandardClusters());
         const bool materialShadows = Raytracing::UsesMaterialRayShadows();
-        const bool useClusters =
-            g_Settings.MegaGeometry &&
-            (standardClusters ||
-             (g_ClusterApi.Execute && !Raytracing::RadianceRequested() &&
-              none_of(geometry.begin(), geometry.end(), [](const auto& entry) { return entry.Transmission > 0.001f; })));
-        // マテリアル対応の影キャスター（アルファテスト / 透過率）。NVAPI 版では通常の BLAS を使う。
+        // マテリアル対応の影キャスター（アルファテスト / 透過率）。インスタンスを FORCE_NON_OPAQUE にして候補を評価する。
         const auto materialShadowCaster = [materialShadows](const RaytracingGeometry& entry) {
             return materialShadows && (entry.ShadowMode == 2u || entry.ShadowMode == 3u);
         };
-        const auto geometryKey = [useClusters, standardClusters, materialShadowCaster](const RaytracingGeometry& entry) {
+        const auto geometryKey = [useClusters](const RaytracingGeometry& entry) {
             const bool clustered = useClusters && entry.ClusterSource &&
-                                   (standardClusters || !materialShadowCaster(entry)) &&
                                    (entry.ClusterSource->VirtualGeometryRootFallback || entry.IndexCount >= 3072) &&
                                    entry.ClusterSource->CpuIndices.size() == entry.IndexCount;
             return GeometryKey(entry.VertexView.BufferLocation, entry.IndexView.BufferLocation,
