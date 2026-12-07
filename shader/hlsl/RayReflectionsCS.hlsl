@@ -449,12 +449,10 @@ float3 SampleVisibleGgx(float3 view, float3 normal, float roughness, float2 rand
 }
 
 // RT Clusters（クラスター BLAS）のヒットを元の三角形番号に戻す（ClusterPrimitive.hlsli）。
-// 変換表はインデックスの後ろ（索引オフセット + 三角形数 × 12 バイト）にある。
+// 変換表はインデックスバッファのリソース先頭にある。
 uint ResolveReflectionPrimitive(uint instance, uint geometryIndex, uint primitive)
 {
-    ReflectionGeometry mesh = ReflectionMeshes[instance];
-    return ResolveClusterPrimitive(SceneIndices[NonUniformResourceIndex(instance)], mesh.Layout.w + mesh.Surface.x * 12u,
-                                   geometryIndex, primitive);
+    return ResolveClusterPrimitive(SceneIndices[NonUniformResourceIndex(instance)], geometryIndex, primitive);
 }
 
 #define REFLECTION_COMMITTED_PRIMITIVE(query) \

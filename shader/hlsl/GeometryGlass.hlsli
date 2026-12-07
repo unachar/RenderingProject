@@ -60,10 +60,9 @@ bool TraceGlassBoundary(float3 origin, float3 direction, float coneAngle, float 
         return false;
     }
     GlassMeshData mesh = GlassMeshes[instance];
-    // RT Clusters のヒットは元の三角形番号に戻す（変換表はインデックスの後ろ）
+    // RT Clusters のヒットは元の三角形番号に戻す（変換表はインデックスバッファのリソース先頭）
     uint primitive = ResolveClusterPrimitive(GlassIndices[NonUniformResourceIndex(instance)],
-                                             mesh.Layout.w + mesh.Flags.z * 12u, query.CommittedGeometryIndex(),
-                                             query.CommittedPrimitiveIndex());
+                                             query.CommittedGeometryIndex(), query.CommittedPrimitiveIndex());
     if (primitive >= mesh.Flags.z)
     {
         return false;

@@ -83,6 +83,9 @@ struct StaticMeshData
     // GPU で組み立てた VG のレイ用メッシュ（Raytracing の BuildStreamedRayMesh）の、三角形順に展開した位置
     // （float3 × 3 / 三角形、GENERIC_READ）。クラスター BLAS の構築入力。あるときは CpuVertices / CpuIndices は空。
     ComPtr<ID3D12Resource> RayClusterPositions;
+    // VirtualGeometryRootTriangleCounts と並ぶ、各クラスターの先頭三角形番号（インデックスバッファ内）。
+    // 空なら連続配置。VG のレイ用メッシュは差分更新のアリーナに置くので飛び飛び（空きは縮退三角形）。
+    vector<UINT> VirtualGeometryRayTriangleStarts;
     vector<uint32_t> CpuIndices{}; // 最適化済み LOD0 の正確なアップロードデータ。GPU の読み戻しからは再構築しない。
     array<vector<uint32_t>, LodCount - 1> CpuLodIndices{};
     array<vector<StaticModelVertex>, kToonOutlineModeCount> CpuTeoVerticesByMode{};

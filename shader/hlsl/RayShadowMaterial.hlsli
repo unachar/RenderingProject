@@ -121,8 +121,7 @@ bool RayShadowEvaluateCandidate(uint instance, uint geometryIndex, uint primitiv
 
     const uint4 layout = RSM_MESHES[instance].Layout;
     const uint4 flags = RSM_MESHES[instance].Flags;
-    primitive = ResolveClusterPrimitive(RSM_INDICES[NonUniformResourceIndex(instance)], layout.w + flags.z * 12u,
-                                        geometryIndex, primitive);
+    primitive = ResolveClusterPrimitive(RSM_INDICES[NonUniformResourceIndex(instance)], geometryIndex, primitive);
     if (primitive >= flags.z || layout.x < 12)
     {
         return false;

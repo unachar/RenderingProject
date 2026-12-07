@@ -4,6 +4,8 @@
 //   OutIndices   : 32bit インデックス（クラスターの頂点を連結した通し番号）
 //   OutPositions : 三角形順に展開した位置（float3 × 3 / 三角形）。クラスター BLAS（CLAS）の構築入力
 // 1 グループ = 1 クラスター。CPU 版（AppendVirtualGeometryCluster + WriteExpandedClusterInputs）と同じ結果になる。
+// 出力はアリーナ（raytracing.cpp の StreamedRayArena）で、変わったクラスターのジョブだけを流す（差分更新）。
+// OutIndices の書き込み先は索引部分の先頭（ルート UAV のアドレス = 変換表の後ろ）からの位置。
 #include "VGGeometryDecode.hlsli"
 
 struct RayAssembleJob
@@ -11,7 +13,7 @@ struct RayAssembleJob
     uint Slot;           // ページのプールスロット（GeometryPages の番号）
     uint VertexOffset;   // ページ内の頂点（符号化クラスターはクラスターヘッダー）の位置
     uint TriangleOffset; // ページ内の三角形（非符号化クラスターのみ）の位置
-    uint Flags;          // 0x10000 = 符号化（VGC1）
+    uint Flags;          // 0x10000 = 符号化（VGC1）、0x2 = 消去（外れたクラスターの三角形を縮退させる）
     uint VertexCount;
     uint TriangleCount;
     uint OutputVertex;   // 出力の先頭頂点
@@ -31,6 +33,7 @@ RWByteAddressBuffer OutIndices : register(u1);
 RWByteAddressBuffer OutPositions : register(u2);
 
 #define VG_ENCODED_CLUSTER 0x10000u
+#define VG_CLEAR_JOB 0x2u
 #define VG_VERTEX_STRIDE 48u
 
 float3 AssemblePosition(ByteAddressBuffer page, RayAssembleJob job, uint vertex)
@@ -59,6 +62,16 @@ uint3 AssembleTriangle(ByteAddressBuffer page, RayAssembleJob job, uint triangle
         return;
     }
     RayAssembleJob job = Jobs[group.x];
+    if ((job.Flags & VG_CLEAR_JOB) != 0)
+    {
+        // 差分更新でメッシュから外れたクラスター：三角形を縮退（0, 0, 0）にして当たらなくする。
+        // 頂点と展開位置はそのまま（クラスター BLAS は生きているクラスターしか参照しない）。
+        for (uint cleared = thread; cleared < job.TriangleCount; cleared += 64u)
+        {
+            OutIndices.Store3((job.OutputTriangle + cleared) * 12u, uint3(0, 0, 0));
+        }
+        return;
+    }
     ByteAddressBuffer page = GeometryPages[NonUniformResourceIndex(job.Slot)];
 
     for (uint vertex = thread; vertex < job.VertexCount; vertex += 64u)
