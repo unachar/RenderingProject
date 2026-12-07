@@ -821,15 +821,19 @@ XMFLOAT4 g_PreviousShadowDistances{};
                    : D3D12_RTAS_OPERATION_FLAG_FAST_TRACE;
     }
 
-    // クラスター ID の符号化（RayReflectionsCS.hlsl の ResolveReflectionPrimitive と一致させる）。
-    // 先頭三角形番号を直接持つ形式。~0u（通常 BLAS）とは重ならない。
-    UINT DirectClusterId(UINT triangleStart)
-    {
-        return 0x80000000u | triangleStart;
-    }
-    // CLAS キャッシュ用：VG クラスター番号と 64 三角形ごとの分割番号（0/1）。メッシュに依存しないので
-    // 使い回す CLAS に焼き込める。三角形番号への変換表は BuildStreamedRayMesh がインデックスバッファ末尾に置く。
-    UINT CachedClusterId(uint32_t cluster, uint32_t part)
+    // クラスター BLAS の PrimitiveIndex はクラスター内の番号になる。元の三角形番号に戻せるよう、クラスターの
+    // GeometryIndex（24bit、どの SM の RayQuery でも CommittedGeometryIndex / CandidateGeometryIndex で読める）に
+    // 戻し方を入れる。ClusterPrimitive.hlsli の ResolveClusterPrimitive と一致させる。
+    //   0..0x7FFFFF          : クラスターの先頭三角形番号（通常 BLAS は GeometryIndex = 0 なのでそのまま一致）
+    //   0x800000 | slot      : CLAS キャッシュ。slot = VG クラスター番号 × 2 + 分割番号（メッシュに依存しないので
+    //                          使い回す CLAS に焼き込める）。slot → 先頭三角形番号の表は BuildStreamedRayMesh が
+    //                          インデックスバッファ末尾（三角形数 × 12 バイトの後ろ）に置く。
+    constexpr UINT kClusterGeometryTableBit = 0x800000u;
+    constexpr UINT kClusterGeometryValueMask = 0x7FFFFFu;
+    constexpr UINT kClusterGeometryFlags =
+        static_cast<UINT>(D3D12_RTAS_CLUSTERED_GEOMETRY_FLAG_OPAQUE) |
+        static_cast<UINT>(D3D12_RTAS_CLUSTERED_GEOMETRY_FLAG_NO_DUPLICATE_ANYHIT_INVOCATION);
+    UINT CachedClusterSlot(uint32_t cluster, uint32_t part)
     {
         return cluster * 2u + part;
     }
@@ -1058,7 +1062,7 @@ XMFLOAT4 g_PreviousShadowDistances{};
 
         D3D12_RTAS_CLUSTER_TRIANGLES_INPUTS_DESC trianglesDesc{};
         trianglesDesc.ClusterLimits.MaxArgCount = count;
-        trianglesDesc.ClusterLimits.MaxGeometryIndexValue = 0;
+        trianglesDesc.ClusterLimits.MaxGeometryIndexValue = totalTriangles;
         trianglesDesc.ClusterLimits.MaxUniqueGeometryIndexAndFlagsCountPerCluster = 1;
         trianglesDesc.ClusterLimits.MaxTriangleCountPerCluster = trianglesPerCluster;
         trianglesDesc.ClusterLimits.MaxUniqueVertexIndexCountPerCluster = verticesPerCluster;
@@ -1135,11 +1139,11 @@ XMFLOAT4 g_PreviousShadowDistances{};
         for (UINT i = 0; i < count; ++i)
         {
             TriangleArgs args{};
-            args.ClusterID = DirectClusterId(start / 3);
+            args.ClusterID = i;
             args.ClusterFlags = 0;
             args.TriangleCount = static_cast<UINT16>(clusterTriangles[i]);
             args.UniqueVertexIndexCount = static_cast<UINT16>(clusterTriangles[i] * 3);
-            args.BaseGeometryIndexAndFlags = D3D12_RTAS_CLUSTERED_GEOMETRY_FLAG_OPAQUE;
+            args.BaseGeometryIndexAndFlags = kClusterGeometryFlags | (start / 3); // 先頭三角形番号
             args.VertexBufferStride = sizeof(XMFLOAT3);
             args.IndexBufferStride = sizeof(uint16_t);
             args.VertexBuffer = inputAddress + positionOffset + start * sizeof(XMFLOAT3);
@@ -1331,6 +1335,7 @@ XMFLOAT4 g_PreviousShadowDistances{};
                                             UINT triangles, D3D12_RTAS_OPERATION_MODE mode) {
             desc = {};
             desc.ClusterLimits.MaxArgCount = args;
+            desc.ClusterLimits.MaxGeometryIndexValue = kClusterGeometryTableBit | kClusterGeometryValueMask;
             desc.ClusterLimits.MaxUniqueGeometryIndexAndFlagsCountPerCluster = 1;
             desc.ClusterLimits.MaxTriangleCountPerCluster = trianglesPerCluster;
             desc.ClusterLimits.MaxUniqueVertexIndexCountPerCluster = verticesPerCluster;
@@ -1370,7 +1375,7 @@ XMFLOAT4 g_PreviousShadowDistances{};
             UINT64 Address = 0;
             UINT TriangleStart = 0;
             UINT Triangles = 0;
-            UINT ClusterId = 0;
+            UINT GeometryIndex = 0;
         };
         vector<ClasCache::Key> used;
         vector<UINT64> clasAddresses;
@@ -1407,7 +1412,7 @@ XMFLOAT4 g_PreviousShadowDistances{};
                     it->second.Slot = slot;
                     it->second.Address = g_ClasCache.SlotAddress(slot);
                     pending.push_back({key, it->second.Address, triangleStart, triangles,
-                                       CachedClusterId(clusterKeys[i].second, part)});
+                                       kClusterGeometryTableBit | CachedClusterSlot(clusterKeys[i].second, part)});
                 }
                 it->second.LastUsed = g_Serial;
                 used.push_back(key);
@@ -1505,10 +1510,10 @@ XMFLOAT4 g_PreviousShadowDistances{};
                 positions[written + v] = mesh.CpuVertices[index].Position;
             }
             TriangleArgs args{};
-            args.ClusterID = item.ClusterId;
+            args.ClusterID = i;
             args.TriangleCount = static_cast<UINT16>(item.Triangles);
             args.UniqueVertexIndexCount = static_cast<UINT16>(item.Triangles * 3);
-            args.BaseGeometryIndexAndFlags = D3D12_RTAS_CLUSTERED_GEOMETRY_FLAG_OPAQUE;
+            args.BaseGeometryIndexAndFlags = kClusterGeometryFlags | item.GeometryIndex;
             args.VertexBufferStride = sizeof(XMFLOAT3);
             args.IndexBufferStride = sizeof(uint16_t);
             args.VertexBuffer = inputAddress + positionOffset + UINT64(written) * sizeof(XMFLOAT3);
@@ -2005,11 +2010,11 @@ XMFLOAT4 g_PreviousShadowDistances{};
         }
         const UINT vertexBytes = static_cast<UINT>(mesh.CpuVertices.size() * sizeof(StaticModelVertex));
         const UINT indexBytes = static_cast<UINT>(mesh.CpuIndices.size() * sizeof(uint32_t));
-        // CLAS キャッシュのクラスター ID（CachedClusterId）→ 先頭三角形番号の表をインデックスの後ろに置く。
-        // 反射 / GI が ClusterID から三角形番号を戻すのに使う（ResolveReflectionPrimitive）。
+        // CLAS キャッシュのスロット（CachedClusterSlot）→ 先頭三角形番号の表をインデックスの後ろに置く。
+        // 反射 / GI / ガラス / マテリアル影が GeometryIndex から三角形番号を戻すのに使う（ResolveClusterPrimitive）。
         // IndexCount / IndexBufferView は索引部分だけを指すので BLAS 構築とラスターには影響しない。
         vector<uint32_t> uploadIndices = mesh.CpuIndices;
-        // CachedClusterId は 1 クラスター 2 分割（128 三角形）までを前提にする。
+        // CachedClusterSlot は 1 クラスター 2 分割（128 三角形）までを前提にする。
         if (any_of(mesh.VirtualGeometryRootTriangleCounts.begin(), mesh.VirtualGeometryRootTriangleCounts.end(),
                    [](uint32_t triangles) { return triangles > 128; }))
         {
@@ -2018,7 +2023,7 @@ XMFLOAT4 g_PreviousShadowDistances{};
         if (!mesh.VirtualGeometryRayClusterKeys.empty())
         {
             const uint32_t maxId = *max_element(clusters.begin(), clusters.end());
-            if (maxId >= (UINT_MAX - uploadIndices.size()) / 2 - 1)
+            if (maxId >= kClusterGeometryValueMask / 2 || maxId >= (UINT_MAX - uploadIndices.size()) / 2 - 1)
             {
                 mesh.VirtualGeometryRayClusterKeys.clear();
             }
@@ -2032,7 +2037,7 @@ XMFLOAT4 g_PreviousShadowDistances{};
                     const uint32_t triangles = mesh.VirtualGeometryRootTriangleCounts[i];
                     for (uint32_t part = 0; part * 64 < triangles; ++part)
                     {
-                        uploadIndices[tableOffset + CachedClusterId(clusters[i], part)] = triangleStart + part * 64;
+                        uploadIndices[tableOffset + CachedClusterSlot(clusters[i], part)] = triangleStart + part * 64;
                     }
                     triangleStart += triangles;
                 }
@@ -2128,24 +2133,23 @@ XMFLOAT4 g_PreviousShadowDistances{};
             ResolveStreamedRayGeometry(entry);
         }
         std::erase_if(g_StreamedGeometry, [](const auto& item) { return item.second.LastSeen != g_Serial; });
-        // 反射 / GI は三角形番号（PrimitiveIndex）から頂点を読む。クラスター BLAS の PrimitiveIndex はクラスター内の
-        // 番号なので、反射 / GI があるときは D3D12 標準 RT Clusters かつ全パイプラインが SM 6.10
-        // （CommittedClusterID で元の番号に戻せる）の場合だけクラスター BLAS を使う。NVAPI 版は影・AO 専用。
-        const bool radiance = Raytracing::RadianceRequested();
-        const bool useClusters = g_Settings.MegaGeometry &&
-                                 (radiance ? UseStandardClusters() && RayReflections::SupportsClusteredHits()
-                                           : (g_ClusterApi.Execute || UseStandardClusters())) &&
-                                 none_of(geometry.begin(), geometry.end(), [](const auto& entry) {
-                                     return entry.Transmission > 0.001f;
-                                 });
+        // クラスター BLAS の PrimitiveIndex はクラスター内の番号になる。D3D12 標準版は GeometryIndex に元の番号への
+        // 戻し方を入れる（kClusterGeometryTableBit）ので、反射 / GI / ガラス / マテリアル影でもそのまま使える。
+        // NVAPI 版はこの符号化をしていないので、三角形番号を読むパス（反射 / GI / ガラス / マテリアル影）が無いときだけ使う。
+        const bool standardClusters = UseStandardClusters();
         const bool materialShadows = Raytracing::UsesMaterialRayShadows();
-        // マテリアル対応の影キャスターか（アルファテスト / 透過率）。影レイが三角形番号から UV を読むので、
-        // 三角形の並びが元のインデックスバッファと一致する通常の BLAS を使う（クラスター BLAS にしない）。
+        const bool useClusters =
+            g_Settings.MegaGeometry &&
+            (standardClusters ||
+             (g_ClusterApi.Execute && !Raytracing::RadianceRequested() &&
+              none_of(geometry.begin(), geometry.end(), [](const auto& entry) { return entry.Transmission > 0.001f; })));
+        // マテリアル対応の影キャスター（アルファテスト / 透過率）。NVAPI 版では通常の BLAS を使う。
         const auto materialShadowCaster = [materialShadows](const RaytracingGeometry& entry) {
             return materialShadows && (entry.ShadowMode == 2u || entry.ShadowMode == 3u);
         };
-        const auto geometryKey = [useClusters, materialShadowCaster](const RaytracingGeometry& entry) {
-            const bool clustered = useClusters && entry.ClusterSource && !materialShadowCaster(entry) &&
+        const auto geometryKey = [useClusters, standardClusters, materialShadowCaster](const RaytracingGeometry& entry) {
+            const bool clustered = useClusters && entry.ClusterSource &&
+                                   (standardClusters || !materialShadowCaster(entry)) &&
                                    (entry.ClusterSource->VirtualGeometryRootFallback || entry.IndexCount >= 3072) &&
                                    entry.ClusterSource->CpuIndices.size() == entry.IndexCount;
             return GeometryKey(entry.VertexView.BufferLocation, entry.IndexView.BufferLocation,

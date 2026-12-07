@@ -2,6 +2,7 @@
 #define SHADER_3D
 #define SHADER_RAYTRACING
 #define SKY_COMPUTE
+#include "ClusterPrimitive.hlsli"
 #include "common.hlsl"
 // 大気 LUT の物理的な空（ルート引数 13、space6、クランプサンプラー s1）。
 #define SKY_LUT 1
@@ -447,33 +448,17 @@ float3 SampleVisibleGgx(float3 view, float3 normal, float roughness, float2 rand
     return normalize(tangent * localHalf.x + bitangent * localHalf.y + normal * localHalf.z);
 }
 
-// RT Clusters（クラスター BLAS）の PrimitiveIndex はクラスター内の番号になる。ClusterID から元の三角形番号に戻す。
-//   ~0u                  : 通常の BLAS（そのまま）
-//   0x80000000 | start   : クラスターの先頭三角形番号を直接持つ（キャッシュなしの構築）
-//   それ以外             : インデックスバッファ末尾の表（三角形数 × 12 バイトの後ろ）の要素番号（CLAS キャッシュ）
-uint ResolveReflectionPrimitive(uint instance, uint clusterId, uint primitive)
+// RT Clusters（クラスター BLAS）のヒットを元の三角形番号に戻す（ClusterPrimitive.hlsli）。
+// 変換表はインデックスの後ろ（索引オフセット + 三角形数 × 12 バイト）にある。
+uint ResolveReflectionPrimitive(uint instance, uint geometryIndex, uint primitive)
 {
-    if (clusterId == 0xffffffffu)
-    {
-        return primitive;
-    }
-    if ((clusterId & 0x80000000u) != 0)
-    {
-        return (clusterId & 0x7fffffffu) + primitive;
-    }
     ReflectionGeometry mesh = ReflectionMeshes[instance];
-    uint tableOffset = mesh.Layout.w + mesh.Surface.x * 12u;
-    return SceneIndices[NonUniformResourceIndex(instance)].Load(tableOffset + clusterId * 4u) + primitive;
+    return ResolveClusterPrimitive(SceneIndices[NonUniformResourceIndex(instance)], mesh.Layout.w + mesh.Surface.x * 12u,
+                                   geometryIndex, primitive);
 }
 
-// クラスター ID は SM 6.10 の RayQuery でだけ取れる。SM 6.10 未満のパイプラインはクラスター BLAS と併用しない
-// （CPU 側で RayReflections::SupportsClusteredHits() が false になる）。
-#if defined(USE_SM610_RT_POSITIONS) && (USE_SM610_RT_POSITIONS != 0)
 #define REFLECTION_COMMITTED_PRIMITIVE(query) \
-    ResolveReflectionPrimitive((query).CommittedInstanceID(), (query).CommittedClusterID(), (query).CommittedPrimitiveIndex())
-#else
-#define REFLECTION_COMMITTED_PRIMITIVE(query) (query).CommittedPrimitiveIndex()
-#endif
+    ResolveReflectionPrimitive((query).CommittedInstanceID(), (query).CommittedGeometryIndex(), (query).CommittedPrimitiveIndex())
 
 uint LoadReflectionIndex(uint instance, uint index, ReflectionGeometry mesh)
 {
