@@ -1367,7 +1367,9 @@ float3 SampleEmissiveIrradiance(float3 position, float3 normal, uint seed, uint2
     return SampleEmission(instance, uv) * (cosine * solidAngle * emitterCount);
 }
 
-[numthreads(8, 8, 1)] void TraceDiffuse(uint3 id : SV_DispatchThreadID) {
+// 拡散 GI トレースの本体。コンピュート版（TraceDiffuse）と DXR パイプライン版（GiRayGen、SER）で共有する。
+void TraceDiffusePixel(uint3 id)
+{
     // NRD のチェッカーボード入力は詰めた配置を使い、横並びの各組の追跡ピクセルを
     // (x >> 1, y)、つまりテクスチャの左半分へ格納する。全解像度の位置へ書くと、
     // NRD が画面を横に引き伸ばした像と過去フレームの古いテクセルを読み取り、
@@ -1485,19 +1487,42 @@ float3 SampleEmissiveIrradiance(float3 position, float3 normal, uint seed, uint2
     float hitDistance = ray.TMax;
     float3 incoming = 0;
     float3 secondaryNormal = -direction;
-    if (query.CommittedStatus() != COMMITTED_NOTHING)
+    // シェーディングに必要なヒット情報を先に取り出す（SER の並べ替えで RayQuery を持ち越さない）。
+    const bool giHit = query.CommittedStatus() != COMMITTED_NOTHING;
+    uint giInstance = 0;
+    uint giPrimitive = 0;
+    float2 giBarycentrics = 0;
+#if defined(USE_SM610_RT_POSITIONS) && (USE_SM610_RT_POSITIONS != 0)
+    BuiltInTrianglePositions giPositions = (BuiltInTrianglePositions)0;
+#endif
+    if (giHit)
     {
         hitDistance = query.CommittedRayT();
+        giInstance = query.CommittedInstanceID();
+        giPrimitive = REFLECTION_COMMITTED_PRIMITIVE(query);
+        giBarycentrics = query.CommittedTriangleBarycentrics();
+#if defined(USE_SM610_RT_POSITIONS) && (USE_SM610_RT_POSITIONS != 0)
+        giPositions = query.CommittedTriangleObjectPositions();
+#endif
+    }
+#if REFLECTION_SER
+    {
+        // 拡散バウンスはヒット先がウェーブ内でばらばらになりやすい。インスタンスごとに並べ替えてからシェーディングする
+        dx::HitObject hitObject = dx::HitObject::FromRayQuery(query);
+        const uint coherenceHint = giHit ? 1u + (giInstance % ((1u << REFLECTION_SER_HINT_BITS) - 1u)) : 0u;
+        dx::MaybeReorderThread(hitObject, coherenceHint, REFLECTION_SER_HINT_BITS);
+    }
+#endif
+    if (giHit)
+    {
         // 二重加算を避けるため、発光は面積サンプリングで別に推定する。
         float3 hitPosition = ray.Origin + direction * hitDistance;
         float3 hitDiffuse, hitNormal;
 #if defined(USE_SM610_RT_POSITIONS) && (USE_SM610_RT_POSITIONS != 0)
-        incoming = ShadeReflectionHit(query.CommittedInstanceID(), REFLECTION_COMMITTED_PRIMITIVE(query),
-                                      query.CommittedTriangleBarycentrics(), hitPosition, direction, true, seed,
-                                      query.CommittedTriangleObjectPositions(), hitDiffuse, hitNormal);
+        incoming = ShadeReflectionHit(giInstance, giPrimitive, giBarycentrics, hitPosition, direction, true, seed,
+                                      giPositions, hitDiffuse, hitNormal);
 #else
-        incoming = ShadeReflectionHit(query.CommittedInstanceID(), REFLECTION_COMMITTED_PRIMITIVE(query),
-                                      query.CommittedTriangleBarycentrics(), hitPosition, direction, true, seed,
+        incoming = ShadeReflectionHit(giInstance, giPrimitive, giBarycentrics, hitPosition, direction, true, seed,
                                       hitDiffuse, hitNormal);
 #endif
         secondaryNormal = hitNormal;
@@ -1521,7 +1546,7 @@ float3 SampleEmissiveIrradiance(float3 position, float3 normal, uint seed, uint2
     {
         // 初期候補：元の PDF = cos / pi、目標値 = importance(L) * cos。
         GiReservoir reservoir;
-        bool hit = query.CommittedStatus() != COMMITTED_NOTHING;
+        bool hit = giHit;
         reservoir.Position = hit ? ray.Origin + direction * hitDistance : position + direction * 10000.0f;
         reservoir.Normal = secondaryNormal; // 空間再利用のヤコビアンに必要
         reservoir.Radiance = min(max(incoming, 0.0f), 65504.0f);
@@ -1544,7 +1569,20 @@ float3 SampleEmissiveIrradiance(float3 position, float3 normal, uint seed, uint2
 #endif
 }
 
-    [numthreads(8, 8, 1)] void FilterDiffuse(uint3 id : SV_DispatchThreadID)
+[numthreads(8, 8, 1)] void TraceDiffuse(uint3 id : SV_DispatchThreadID)
+{
+    TraceDiffusePixel(id);
+}
+
+#if REFLECTION_SER
+// GI の DXR パイプライン版の入口（ReflectionRayGen と同じライブラリ）。ディスパッチはトレースする幅 × 高さ。
+[shader("raygeneration")] void GiRayGen()
+{
+    TraceDiffusePixel(uint3(DispatchRaysIndex().xy, 0));
+}
+#endif
+
+[numthreads(8, 8, 1)] void FilterDiffuse(uint3 id : SV_DispatchThreadID)
 {
     uint2 pixel = id.xy;
     if (any(pixel >= ReflectionExtent.xy))

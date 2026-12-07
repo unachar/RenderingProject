@@ -170,6 +170,8 @@ namespace
     // そのレコード 1 件のシェーダーテーブル。作れなければ従来のコンピュート版（g_Trace）を使う。
     ComPtr<ID3D12StateObject> g_SerTrace;
     ComPtr<ID3D12Resource> g_SerRayGenTable;
+    // g_SerRayGenTable 内の GI 用レイ生成レコードの位置（レコードの開始は 64 バイト境界）。
+    constexpr UINT64 kSerGiRecordOffset = D3D12_RAYTRACING_SHADER_TABLE_BYTE_ALIGNMENT;
     ComPtr<ID3D12PipelineState> g_NeuralGiTrace[2], g_NeuralGiClear;
     ComPtr<ID3D12Resource> g_NeuralGiCells;
     bool g_NeuralGiTried[2]{};
@@ -568,6 +570,7 @@ namespace
             return false;
         }
         static constexpr wchar_t kRayGen[] = L"ReflectionRayGen";
+        static constexpr wchar_t kGiRayGen[] = L"GiRayGen";
         auto tryCreate = [&](bool sm610) -> bool {
             const D3D_SHADER_MACRO defines[] = {{"USE_NRD", NrdDenoiser::IsCompiled() ? "1" : "0"},
                                                 {"ENABLE_RAY_TELEMETRY", "0"},
@@ -593,6 +596,7 @@ namespace
             const D3D12_SHADER_BYTECODE bytecode = CD3DX12_SHADER_BYTECODE(blob.Get());
             library->SetDXILLibrary(&bytecode);
             library->DefineExport(kRayGen);
+            library->DefineExport(kGiRayGen);
             // TraceRay を呼ばないので、ペイロードと再帰は最小値でよい。
             auto* shaderConfig = desc.CreateSubobject<CD3DX12_RAYTRACING_SHADER_CONFIG_SUBOBJECT>();
             shaderConfig->Config(4, D3D12_RAYTRACING_MAX_ATTRIBUTE_SIZE_IN_BYTES);
@@ -608,16 +612,27 @@ namespace
                 return false;
             }
             ComPtr<ID3D12StateObjectProperties> properties;
-            const void* identifier = SUCCEEDED(state.As(&properties)) ? properties->GetShaderIdentifier(kRayGen) : nullptr;
-            if (!identifier ||
-                !EnsureUpload(g_SerRayGenTable, D3D12_RAYTRACING_SHADER_TABLE_BYTE_ALIGNMENT) ||
-                !Upload(g_SerRayGenTable.Get(), identifier, D3D12_SHADER_IDENTIFIER_SIZE_IN_BYTES))
+            const bool hasProperties = SUCCEEDED(state.As(&properties));
+            const void* identifier = hasProperties ? properties->GetShaderIdentifier(kRayGen) : nullptr;
+            const void* giIdentifier = hasProperties ? properties->GetShaderIdentifier(kGiRayGen) : nullptr;
+            // レコード表：[0] 反射（ReflectionRayGen）、[kSerGiRecordOffset] GI（GiRayGen）
+            BYTE records[2 * D3D12_RAYTRACING_SHADER_TABLE_BYTE_ALIGNMENT]{};
+            if (identifier)
+            {
+                memcpy(records, identifier, D3D12_SHADER_IDENTIFIER_SIZE_IN_BYTES);
+            }
+            if (giIdentifier)
+            {
+                memcpy(records + kSerGiRecordOffset, giIdentifier, D3D12_SHADER_IDENTIFIER_SIZE_IN_BYTES);
+            }
+            if (!identifier || !giIdentifier || !EnsureUpload(g_SerRayGenTable, sizeof(records)) ||
+                !Upload(g_SerRayGenTable.Get(), records, sizeof(records)))
             {
                 g_SerRayGenTable.Reset();
                 return false;
             }
             g_SerTrace = state;
-            WriteGraphicsLog("DXR reflections SER: enabled (%s)\n", sm610 ? "lib_6_10" : "lib_6_9");
+            WriteGraphicsLog("DXR reflections/GI SER: enabled (%s)\n", sm610 ? "lib_6_10" : "lib_6_9");
             return true;
         };
         return (caps.ShaderModel610 && tryCreate(true)) || tryCreate(false);
@@ -1824,7 +1839,25 @@ bool RayReflections::Execute(ID3D12GraphicsCommandList* commands, ID3D12Resource
         {
             traceWidth = (traceWidth + 1) / 2;
         }
-        commands->Dispatch((traceWidth + 7) / 8, (frame.Height + 7) / 8, 1);
+        ComPtr<ID3D12GraphicsCommandList4> giRayCommands;
+        if (giTrace == g_GiTrace.Get() && g_SerTrace &&
+            SUCCEEDED(commands->QueryInterface(IID_PPV_ARGS(&giRayCommands))))
+        {
+            // SER 版（通常の GI トレースと同じ定義でコンパイル。SHaRC / ニューラル GI / 計測版はコンピュートのまま）。
+            // ルート引数は bind() と上の SetComputeRoot* で設定済み（DXR のグローバルルートシグネチャ = g_Root）。
+            D3D12_DISPATCH_RAYS_DESC rays{};
+            rays.RayGenerationShaderRecord.StartAddress = g_SerRayGenTable->GetGPUVirtualAddress() + kSerGiRecordOffset;
+            rays.RayGenerationShaderRecord.SizeInBytes = D3D12_SHADER_IDENTIFIER_SIZE_IN_BYTES;
+            rays.Width = traceWidth;
+            rays.Height = frame.Height;
+            rays.Depth = 1;
+            giRayCommands->SetPipelineState1(g_SerTrace.Get());
+            giRayCommands->DispatchRays(&rays);
+        }
+        else
+        {
+            commands->Dispatch((traceWidth + 7) / 8, (frame.Height + 7) / 8, 1);
+        }
         if (neuralGi)
         {
             const auto barrier = CD3DX12_RESOURCE_BARRIER::UAV(g_NeuralGiCells.Get());
