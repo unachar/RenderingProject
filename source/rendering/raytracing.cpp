@@ -812,6 +812,28 @@ XMFLOAT4 g_PreviousShadowDistances{};
         return ready;
     }
 
+    // D3D12 標準 RT Clusters の構築フラグ。SM 6.10 では反射 / GI が CommittedTriangleObjectPositions で
+    // ヒット三角形の頂点を読むので ALLOW_DATA_ACCESS を付ける（CLAS スロットの大きさもこのフラグで決まる）。
+    D3D12_RTAS_OPERATION_FLAGS StandardClusterFlags()
+    {
+        return GraphicsDevice::GetFeatureCapabilities().ShaderModel610
+                   ? D3D12_RTAS_OPERATION_FLAG_FAST_TRACE | D3D12_RTAS_OPERATION_FLAG_ALLOW_DATA_ACCESS
+                   : D3D12_RTAS_OPERATION_FLAG_FAST_TRACE;
+    }
+
+    // クラスター ID の符号化（RayReflectionsCS.hlsl の ResolveReflectionPrimitive と一致させる）。
+    // 先頭三角形番号を直接持つ形式。~0u（通常 BLAS）とは重ならない。
+    UINT DirectClusterId(UINT triangleStart)
+    {
+        return 0x80000000u | triangleStart;
+    }
+    // CLAS キャッシュ用：VG クラスター番号と 64 三角形ごとの分割番号（0/1）。メッシュに依存しないので
+    // 使い回す CLAS に焼き込める。三角形番号への変換表は BuildStreamedRayMesh がインデックスバッファ末尾に置く。
+    UINT CachedClusterId(uint32_t cluster, uint32_t part)
+    {
+        return cluster * 2u + part;
+    }
+
     // クラスター BLAS の分割：1 クラスター最大 64 三角形。VG のルートフォールバックはページ階層の
     // クラスター境界を保つ。NVAPI 版と D3D12 標準版で共通。
     bool PartitionClusterTriangles(const StaticMeshData& mesh, vector<UINT>& clusterTriangles)
@@ -1043,7 +1065,7 @@ XMFLOAT4 g_PreviousShadowDistances{};
         trianglesDesc.ClusterLimits.MaxTotalTriangleCount = totalTriangles;
         trianglesDesc.ClusterLimits.MaxSumOfUniqueVertexIndexCounts = static_cast<UINT>(indices.size());
         trianglesDesc.ClusterLimits.MaxOpacityMicromapIndicesPerCluster = 0;
-        trianglesDesc.Flags = D3D12_RTAS_OPERATION_FLAG_FAST_TRACE;
+        trianglesDesc.Flags = StandardClusterFlags();
         trianglesDesc.Mode = D3D12_RTAS_OPERATION_MODE_IMPLICIT_DESTINATIONS;
         trianglesDesc.VertexFormat = D3D12_VERTEX_FORMAT_FLOAT32_3;
         trianglesDesc.IndexFormat = D3D12_INDEX_FORMAT_UINT16;
@@ -1055,7 +1077,7 @@ XMFLOAT4 g_PreviousShadowDistances{};
         trianglesInputs.pClusterTrianglesDesc = &trianglesDesc;
 
         D3D12_RTAS_CLAS_INPUTS_DESC blasDesc{};
-        blasDesc.Flags = D3D12_RTAS_OPERATION_FLAG_FAST_TRACE;
+        blasDesc.Flags = StandardClusterFlags();
         blasDesc.MaxArgCount = 1;
         blasDesc.Mode = D3D12_RTAS_OPERATION_MODE_EXPLICIT_DESTINATIONS;
         blasDesc.MaxTotalClasCount = count;
@@ -1113,7 +1135,7 @@ XMFLOAT4 g_PreviousShadowDistances{};
         for (UINT i = 0; i < count; ++i)
         {
             TriangleArgs args{};
-            args.ClusterID = i;
+            args.ClusterID = DirectClusterId(start / 3);
             args.ClusterFlags = 0;
             args.TriangleCount = static_cast<UINT16>(clusterTriangles[i]);
             args.UniqueVertexIndexCount = static_cast<UINT16>(clusterTriangles[i] * 3);
@@ -1314,7 +1336,7 @@ XMFLOAT4 g_PreviousShadowDistances{};
             desc.ClusterLimits.MaxUniqueVertexIndexCountPerCluster = verticesPerCluster;
             desc.ClusterLimits.MaxTotalTriangleCount = triangles;
             desc.ClusterLimits.MaxSumOfUniqueVertexIndexCounts = triangles * 3;
-            desc.Flags = D3D12_RTAS_OPERATION_FLAG_FAST_TRACE;
+            desc.Flags = StandardClusterFlags();
             desc.Mode = mode;
             desc.VertexFormat = D3D12_VERTEX_FORMAT_FLOAT32_3;
             desc.IndexFormat = D3D12_INDEX_FORMAT_UINT16;
@@ -1348,6 +1370,7 @@ XMFLOAT4 g_PreviousShadowDistances{};
             UINT64 Address = 0;
             UINT TriangleStart = 0;
             UINT Triangles = 0;
+            UINT ClusterId = 0;
         };
         vector<ClasCache::Key> used;
         vector<UINT64> clasAddresses;
@@ -1383,7 +1406,8 @@ XMFLOAT4 g_PreviousShadowDistances{};
                     }
                     it->second.Slot = slot;
                     it->second.Address = g_ClasCache.SlotAddress(slot);
-                    pending.push_back({key, it->second.Address, triangleStart, triangles});
+                    pending.push_back({key, it->second.Address, triangleStart, triangles,
+                                       CachedClusterId(clusterKeys[i].second, part)});
                 }
                 it->second.LastUsed = g_Serial;
                 used.push_back(key);
@@ -1409,7 +1433,7 @@ XMFLOAT4 g_PreviousShadowDistances{};
         const auto trianglesInputs = trianglesInputsFor(trianglesDesc, (max)(newCount, 1u), (max)(newTriangles, 1u),
                                                         D3D12_RTAS_OPERATION_MODE_EXPLICIT_DESTINATIONS);
         D3D12_RTAS_CLAS_INPUTS_DESC blasDesc{};
-        blasDesc.Flags = D3D12_RTAS_OPERATION_FLAG_FAST_TRACE;
+        blasDesc.Flags = StandardClusterFlags();
         blasDesc.MaxArgCount = 1;
         blasDesc.Mode = D3D12_RTAS_OPERATION_MODE_EXPLICIT_DESTINATIONS;
         blasDesc.MaxTotalClasCount = totalCount;
@@ -1481,7 +1505,7 @@ XMFLOAT4 g_PreviousShadowDistances{};
                 positions[written + v] = mesh.CpuVertices[index].Position;
             }
             TriangleArgs args{};
-            args.ClusterID = i;
+            args.ClusterID = item.ClusterId;
             args.TriangleCount = static_cast<UINT16>(item.Triangles);
             args.UniqueVertexIndexCount = static_cast<UINT16>(item.Triangles * 3);
             args.BaseGeometryIndexAndFlags = D3D12_RTAS_CLUSTERED_GEOMETRY_FLAG_OPAQUE;
@@ -1981,8 +2005,46 @@ XMFLOAT4 g_PreviousShadowDistances{};
         }
         const UINT vertexBytes = static_cast<UINT>(mesh.CpuVertices.size() * sizeof(StaticModelVertex));
         const UINT indexBytes = static_cast<UINT>(mesh.CpuIndices.size() * sizeof(uint32_t));
+        // CLAS キャッシュのクラスター ID（CachedClusterId）→ 先頭三角形番号の表をインデックスの後ろに置く。
+        // 反射 / GI が ClusterID から三角形番号を戻すのに使う（ResolveReflectionPrimitive）。
+        // IndexCount / IndexBufferView は索引部分だけを指すので BLAS 構築とラスターには影響しない。
+        vector<uint32_t> uploadIndices = mesh.CpuIndices;
+        // CachedClusterId は 1 クラスター 2 分割（128 三角形）までを前提にする。
+        if (any_of(mesh.VirtualGeometryRootTriangleCounts.begin(), mesh.VirtualGeometryRootTriangleCounts.end(),
+                   [](uint32_t triangles) { return triangles > 128; }))
+        {
+            mesh.VirtualGeometryRayClusterKeys.clear();
+        }
+        if (!mesh.VirtualGeometryRayClusterKeys.empty())
+        {
+            const uint32_t maxId = *max_element(clusters.begin(), clusters.end());
+            if (maxId >= (UINT_MAX - uploadIndices.size()) / 2 - 1)
+            {
+                mesh.VirtualGeometryRayClusterKeys.clear();
+            }
+            else
+            {
+                const size_t tableOffset = uploadIndices.size();
+                uploadIndices.resize(tableOffset + (size_t(maxId) + 1) * 2, 0u);
+                uint32_t triangleStart = 0;
+                for (size_t i = 0; i < clusters.size(); ++i)
+                {
+                    const uint32_t triangles = mesh.VirtualGeometryRootTriangleCounts[i];
+                    for (uint32_t part = 0; part * 64 < triangles; ++part)
+                    {
+                        uploadIndices[tableOffset + CachedClusterId(clusters[i], part)] = triangleStart + part * 64;
+                    }
+                    triangleStart += triangles;
+                }
+            }
+        }
+        if (uploadIndices.size() > UINT_MAX / sizeof(uint32_t))
+        {
+            return false;
+        }
+        const UINT uploadIndexBytes = static_cast<UINT>(uploadIndices.size() * sizeof(uint32_t));
         if (!UploadStreamedRayBuffer(mesh.VertexBuffer, mesh.CpuVertices.data(), vertexBytes, L"VG ray vertices") ||
-            !UploadStreamedRayBuffer(mesh.IndexBuffer, mesh.CpuIndices.data(), indexBytes, L"VG ray indices"))
+            !UploadStreamedRayBuffer(mesh.IndexBuffer, uploadIndices.data(), uploadIndexBytes, L"VG ray indices"))
         {
             return false;
         }
@@ -2066,10 +2128,13 @@ XMFLOAT4 g_PreviousShadowDistances{};
             ResolveStreamedRayGeometry(entry);
         }
         std::erase_if(g_StreamedGeometry, [](const auto& item) { return item.second.LastSeen != g_Serial; });
-        // 反射 / GI は三角形番号（PrimitiveIndex）から頂点を読むため、クラスター BLAS は影・AO だけで使う
-        // （クラスター BLAS の PrimitiveIndex はクラスター内の番号になる）。
-        const bool useClusters = g_Settings.MegaGeometry && (g_ClusterApi.Execute || UseStandardClusters()) &&
-                                 !Raytracing::RadianceRequested() &&
+        // 反射 / GI は三角形番号（PrimitiveIndex）から頂点を読む。クラスター BLAS の PrimitiveIndex はクラスター内の
+        // 番号なので、反射 / GI があるときは D3D12 標準 RT Clusters かつ全パイプラインが SM 6.10
+        // （CommittedClusterID で元の番号に戻せる）の場合だけクラスター BLAS を使う。NVAPI 版は影・AO 専用。
+        const bool radiance = Raytracing::RadianceRequested();
+        const bool useClusters = g_Settings.MegaGeometry &&
+                                 (radiance ? UseStandardClusters() && RayReflections::SupportsClusteredHits()
+                                           : (g_ClusterApi.Execute || UseStandardClusters())) &&
                                  none_of(geometry.begin(), geometry.end(), [](const auto& entry) {
                                      return entry.Transmission > 0.001f;
                                  });

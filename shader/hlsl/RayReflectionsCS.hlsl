@@ -447,6 +447,34 @@ float3 SampleVisibleGgx(float3 view, float3 normal, float roughness, float2 rand
     return normalize(tangent * localHalf.x + bitangent * localHalf.y + normal * localHalf.z);
 }
 
+// RT Clusters（クラスター BLAS）の PrimitiveIndex はクラスター内の番号になる。ClusterID から元の三角形番号に戻す。
+//   ~0u                  : 通常の BLAS（そのまま）
+//   0x80000000 | start   : クラスターの先頭三角形番号を直接持つ（キャッシュなしの構築）
+//   それ以外             : インデックスバッファ末尾の表（三角形数 × 12 バイトの後ろ）の要素番号（CLAS キャッシュ）
+uint ResolveReflectionPrimitive(uint instance, uint clusterId, uint primitive)
+{
+    if (clusterId == 0xffffffffu)
+    {
+        return primitive;
+    }
+    if ((clusterId & 0x80000000u) != 0)
+    {
+        return (clusterId & 0x7fffffffu) + primitive;
+    }
+    ReflectionGeometry mesh = ReflectionMeshes[instance];
+    uint tableOffset = mesh.Layout.w + mesh.Surface.x * 12u;
+    return SceneIndices[NonUniformResourceIndex(instance)].Load(tableOffset + clusterId * 4u) + primitive;
+}
+
+// クラスター ID は SM 6.10 の RayQuery でだけ取れる。SM 6.10 未満のパイプラインはクラスター BLAS と併用しない
+// （CPU 側で RayReflections::SupportsClusteredHits() が false になる）。
+#if defined(USE_SM610_RT_POSITIONS) && (USE_SM610_RT_POSITIONS != 0)
+#define REFLECTION_COMMITTED_PRIMITIVE(query) \
+    ResolveReflectionPrimitive((query).CommittedInstanceID(), (query).CommittedClusterID(), (query).CommittedPrimitiveIndex())
+#else
+#define REFLECTION_COMMITTED_PRIMITIVE(query) (query).CommittedPrimitiveIndex()
+#endif
+
 uint LoadReflectionIndex(uint instance, uint index, ReflectionGeometry mesh)
 {
     if (mesh.Layout.y == 0)
@@ -1161,7 +1189,7 @@ void TraceReflectionPixel(uint3 id)
         if (sampleHit)
         {
             hitInstance = query.CommittedInstanceID();
-            hitPrimitive = query.CommittedPrimitiveIndex();
+            hitPrimitive = REFLECTION_COMMITTED_PRIMITIVE(query);
             hitBarycentrics = query.CommittedTriangleBarycentrics();
 #if defined(USE_SM610_RT_POSITIONS) && (USE_SM610_RT_POSITIONS != 0)
             hitObjectPositions = query.CommittedTriangleObjectPositions();
@@ -1479,11 +1507,11 @@ float3 SampleEmissiveIrradiance(float3 position, float3 normal, uint seed, uint2
         float3 hitPosition = ray.Origin + direction * hitDistance;
         float3 hitDiffuse, hitNormal;
 #if defined(USE_SM610_RT_POSITIONS) && (USE_SM610_RT_POSITIONS != 0)
-        incoming = ShadeReflectionHit(query.CommittedInstanceID(), query.CommittedPrimitiveIndex(),
+        incoming = ShadeReflectionHit(query.CommittedInstanceID(), REFLECTION_COMMITTED_PRIMITIVE(query),
                                       query.CommittedTriangleBarycentrics(), hitPosition, direction, true, seed,
                                       query.CommittedTriangleObjectPositions(), hitDiffuse, hitNormal);
 #else
-        incoming = ShadeReflectionHit(query.CommittedInstanceID(), query.CommittedPrimitiveIndex(),
+        incoming = ShadeReflectionHit(query.CommittedInstanceID(), REFLECTION_COMMITTED_PRIMITIVE(query),
                                       query.CommittedTriangleBarycentrics(), hitPosition, direction, true, seed,
                                       hitDiffuse, hitNormal);
 #endif

@@ -169,6 +169,9 @@ namespace
     // SER（DXR 1.2）版の反射トレース：raygeneration シェーダー 1 つだけの DXR パイプラインと、
     // そのレコード 1 件のシェーダーテーブル。作れなければ従来のコンピュート版（g_Trace）を使う。
     ComPtr<ID3D12StateObject> g_SerTrace;
+    // SM 6.10 未満で作ったレイ放射パイプラインがあるか。あると CommittedClusterID が使えないので、
+    // クラスター BLAS（RT Clusters）を反射 / GI と併用できない（SupportsClusteredHits）。
+    bool g_Pre610Radiance = false;
     ComPtr<ID3D12Resource> g_SerRayGenTable;
     ComPtr<ID3D12PipelineState> g_NeuralGiTrace[2], g_NeuralGiClear;
     ComPtr<ID3D12Resource> g_NeuralGiCells;
@@ -544,7 +547,9 @@ namespace
         {
             return true;
         }
-        return tryCompile(false);
+        const bool compiled = tryCompile(false);
+        g_Pre610Radiance |= compiled;
+        return compiled;
     }
 
     // 反射トレース（TraceReflectionPixel）を lib_6_9 / lib_6_10 の raygeneration シェーダーとしてコンパイルし、
@@ -620,7 +625,13 @@ namespace
             WriteGraphicsLog("DXR reflections SER: enabled (%s)\n", sm610 ? "lib_6_10" : "lib_6_9");
             return true;
         };
-        return (caps.ShaderModel610 && tryCreate(true)) || tryCreate(false);
+        if (caps.ShaderModel610 && tryCreate(true))
+        {
+            return true;
+        }
+        const bool created = tryCreate(false);
+        g_Pre610Radiance |= created;
+        return created;
     }
 
     bool EnsureNeuralGiVisibility(bool telemetry)
@@ -2038,6 +2049,11 @@ ID3D12Resource* RayReflections::GetResultResource()
 ID3D12Resource* RayReflections::GetNoisyResource()
 {
     return g_Frames[g_LastFrame].Noisy.Get();
+}
+
+bool RayReflections::SupportsClusteredHits()
+{
+    return GraphicsDevice::GetFeatureCapabilities().ShaderModel610 && !g_Pre610Radiance;
 }
 
 bool RayReflections::IsGiActive()

@@ -17,6 +17,8 @@ class RayReflections
 
     static SamplingLayout GetReflectionSamplingLayout();
     static bool IsGiActive();
+    // 反射 / GI のシェーダーがクラスター BLAS のヒット（ClusterID → 三角形番号）を解決できるか（全パイプラインが SM 6.10）。
+    static bool SupportsClusteredHits();
     static bool IsOptixGiActive();
     static bool IsOptixReflectionActive();
     static D3D12_GPU_DESCRIPTOR_HANDLE GetGiSrv(UINT frameIndex);
