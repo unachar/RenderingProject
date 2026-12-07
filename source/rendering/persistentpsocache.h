@@ -127,11 +127,26 @@ class PersistentPsoCache final
     using PsdbSubobject =
         StreamSubobject<D3D12_SHADER_CACHE_SESSION_SUBOBJECT_DESC, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PSDB>;
 
+    using FlagsSubobject = StreamSubobject<D3D12_PIPELINE_STATE_FLAGS, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_FLAGS>;
+
+    // メッシュシェーダーのストリームはフラグのサブオブジェクトを持たないため、ここで足す（s_ExtraFlags 用）。
     template <class Stream> struct MeshPsdbStream
     {
         Stream Base;
+        FlagsSubobject Flags;
         PsdbSubobject Psdb;
     };
+
+    template <class Stream> struct MeshFlagsStream
+    {
+        Stream Base;
+        FlagsSubobject Flags;
+    };
+
+    // 全 PSO に付けるフラグ。クラスター化ジオメトリ（RT Clusters）を含む TLAS を SM 6.9 未満の
+    // RayQuery でトレースするには、PSO に RAYQUERY_ALLOW_CLUSTERED_GEOMETRY_ON_PRE_SM69_SHADERS が要る。
+    // どの PSO がトレースするかを個別に管理せず、有効時は一律に付ける（PSO 生成前に設定すること）。
+    static inline D3D12_PIPELINE_STATE_FLAGS s_ExtraFlags = D3D12_PIPELINE_STATE_FLAG_NONE;
 
     struct GraphicsPsdbStream
     {
@@ -220,6 +235,18 @@ class PersistentPsoCache final
     }
 
   public:
+    // RT Clusters（D3D12 標準のクラスター化ジオメトリ）を使う場合に、PSO 生成より前に呼ぶ。
+    static void SetAllowClusteredRayQuery(bool allow)
+    {
+        s_ExtraFlags = allow ? D3D12_PIPELINE_STATE_FLAG_RAYQUERY_ALLOW_CLUSTERED_GEOMETRY_ON_PRE_SM69_SHADERS
+                             : D3D12_PIPELINE_STATE_FLAG_NONE;
+    }
+
+    static bool AllowsClusteredRayQuery()
+    {
+        return (s_ExtraFlags & D3D12_PIPELINE_STATE_FLAG_RAYQUERY_ALLOW_CLUSTERED_GEOMETRY_ON_PRE_SM69_SHADERS) != 0;
+    }
+
     // ID3D12Device::CreateRootSignature と同じ引数で作成し、内容ハッシュを private data として付ける。
     // PSO キャッシュのキーにルートシグネチャを含め、同じシェーダーで別のルートシグネチャを使う PSO が
     // 互いのキャッシュを読んで拒否される（毎回の再生成になる）のを防ぐ。
@@ -322,11 +349,13 @@ class PersistentPsoCache final
         {
             return E_POINTER;
         }
+        static_assert(!requires { stream.Flags; }, "Mesh stream already has a flags subobject");
         if (GetSharedPsdbSession(device))
         {
             MeshPsdbStream<Stream> psdbStream{};
             psdbStream.Base = stream;
             psdbStream.Base.CachedPso.Value = D3D12_CACHED_PIPELINE_STATE{};
+            psdbStream.Flags.Value = s_ExtraFlags;
             psdbStream.Psdb.Value = BuildPsdbSubobject();
             const D3D12_PIPELINE_STATE_STREAM_DESC description{sizeof(psdbStream), &psdbStream};
             const HRESULT psdbHr =
@@ -338,6 +367,7 @@ class PersistentPsoCache final
         }
         Key key;
         key.Text("mesh-v2");
+        key.Add(s_ExtraFlags);
         if constexpr (requires { stream.RootSignature.Value; })
         {
             key.Root(stream.RootSignature.Value);
@@ -361,17 +391,20 @@ class PersistentPsoCache final
         key.Add(stream.DepthFormat.Value);
         key.Add(stream.SampleDescription.Value);
         return Create(device, key, pso, [&](const void* bytes, size_t size) {
-            stream.CachedPso.Value = D3D12_CACHED_PIPELINE_STATE{bytes, size};
-            const D3D12_PIPELINE_STATE_STREAM_DESC description{sizeof(stream), &stream};
-            const HRESULT result = device->CreatePipelineState(&description, IID_PPV_ARGS(pso.ReleaseAndGetAddressOf()));
-            stream.CachedPso.Value = D3D12_CACHED_PIPELINE_STATE{};
-            return result;
+            MeshFlagsStream<Stream> flagged{};
+            flagged.Base = stream;
+            flagged.Base.CachedPso.Value = D3D12_CACHED_PIPELINE_STATE{bytes, size};
+            flagged.Flags.Value = s_ExtraFlags;
+            const D3D12_PIPELINE_STATE_STREAM_DESC description{sizeof(flagged), &flagged};
+            return device->CreatePipelineState(&description, IID_PPV_ARGS(pso.ReleaseAndGetAddressOf()));
         });
     }
 
-    static HRESULT Graphics(ID3D12Device* device, const D3D12_GRAPHICS_PIPELINE_STATE_DESC& source,
+    static HRESULT Graphics(ID3D12Device* device, const D3D12_GRAPHICS_PIPELINE_STATE_DESC& original,
                             ComPtr<ID3D12PipelineState>& pso)
     {
+        auto source = original;
+        source.Flags |= s_ExtraFlags;
         if (!device)
         {
             return E_POINTER;
@@ -463,9 +496,11 @@ class PersistentPsoCache final
         });
     }
 
-    static HRESULT Compute(ID3D12Device* device, const D3D12_COMPUTE_PIPELINE_STATE_DESC& source,
+    static HRESULT Compute(ID3D12Device* device, const D3D12_COMPUTE_PIPELINE_STATE_DESC& original,
                            ComPtr<ID3D12PipelineState>& pso)
     {
+        auto source = original;
+        source.Flags |= s_ExtraFlags;
         if (!device)
         {
             return E_POINTER;

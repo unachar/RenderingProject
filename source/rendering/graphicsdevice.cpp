@@ -265,6 +265,18 @@ bool GraphicsDevice::Init(HWND hwnd)
     {
         g_FeatureCapabilities.RaytracingClusters = rt2Options.ClustersAndPTLASSupported != FALSE;
     }
+    // RT Clusters（D3D12 標準の CLAS / BLAS from CLAS）は DX12_RT_CLUSTERS=1 のときだけ使う。
+    // クラスター化 BLAS を含む TLAS を SM 6.9 未満の RayQuery で読むため、全 PSO にフラグを付ける。
+    // PSO の生成より前に決める必要があるので、ここ（機能検出の直後）で設定する。
+    {
+        char clusterFlag[8]{};
+        const bool requested =
+            GetEnvironmentVariableA("DX12_RT_CLUSTERS", clusterFlag, sizeof(clusterFlag)) > 0 && atoi(clusterFlag) != 0;
+        PersistentPsoCache::SetAllowClusteredRayQuery(requested && g_FeatureCapabilities.RaytracingClusters);
+        WriteGraphicsLog("RT Clusters (D3D12): supported=%u requested=%u\n",
+                         static_cast<unsigned>(g_FeatureCapabilities.RaytracingClusters),
+                         static_cast<unsigned>(requested));
+    }
     const bool psdbReady = PersistentPsoCache::InitializePsdb(m_Device.Get());
     WriteGraphicsLog(
         "SM6.10 capabilities: sm610=%u explicit_psdb=%u (active=%u) uav_depth=%u gsm_cs=%u gsm_as=%u gsm_ms=%u "

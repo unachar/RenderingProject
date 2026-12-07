@@ -147,7 +147,12 @@ namespace
             {pixelShader ? pixelShader->GetBufferPointer() : nullptr, pixelShader ? pixelShader->GetBufferSize() : 0},
             0,
             nullptr};
-        const D3D12_STATE_OBJECT_CONFIG config{D3D12_STATE_OBJECT_FLAG_WORK_GRAPHS_USE_GRAPHICS_STATE_FOR_GLOBAL_ROOT_SIGNATURE};
+        // RT Clusters 有効時は、SM 6.9 未満のピクセルシェーダーの RayQuery にクラスター化ジオメトリを許可する。
+        const D3D12_STATE_OBJECT_CONFIG config{
+            D3D12_STATE_OBJECT_FLAG_WORK_GRAPHS_USE_GRAPHICS_STATE_FOR_GLOBAL_ROOT_SIGNATURE |
+            (PersistentPsoCache::AllowsClusteredRayQuery()
+                 ? D3D12_STATE_OBJECT_FLAG_RAYQUERY_ALLOW_CLUSTERED_GEOMETRY_ON_PRE_SM69_SHADERS
+                 : D3D12_STATE_OBJECT_FLAG_NONE)};
         const D3D12_GLOBAL_ROOT_SIGNATURE globalRoot{g_RootSignature.Get()};
         const D3D12_PRIMITIVE_TOPOLOGY_TYPE topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
         D3D12_RT_FORMAT_ARRAY renderTargets{};

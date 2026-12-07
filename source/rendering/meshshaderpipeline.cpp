@@ -149,8 +149,8 @@ static bool InitializePlaneBatches(ID3D12Device2* device, const D3D12_ROOT_SIGNA
     }
     stream.RootSignature = g_PlaneDrawRoot.Get();
     stream.CachedPso = D3D12_CACHED_PIPELINE_STATE{};
-    const D3D12_PIPELINE_STATE_STREAM_DESC drawPipeline{sizeof(stream), &stream};
-    if (FAILED(device->CreatePipelineState(&drawPipeline, IID_PPV_ARGS(&g_PlaneDrawPso))))
+    // キャッシュ経由（PSDB / CachedPSO と、RT Clusters 用の PSO フラグを共通に扱う）
+    if (FAILED(PersistentPsoCache::Mesh(device, stream, g_PlaneDrawPso, stream.AmplificationShader.Value)))
     {
         return false;
     }
