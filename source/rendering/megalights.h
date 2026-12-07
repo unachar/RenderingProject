@@ -30,6 +30,8 @@
 #include "raytracing.h"
 #include "nrddenoiser.h"
 #include "psomanager.h"
+#include "graphicsdevice.h"
+#include "persistentpsocache.h"
 #include <memory>
 #include "camera.h"
 #include <cmath>
@@ -1567,22 +1569,22 @@ class MegaLights final
 
     static bool CompileEntries(ID3D12Device* device, const wchar_t* file, ID3D12RootSignature* root,
                                std::initializer_list<pair<const char*, ComPtr<ID3D12PipelineState>*>> entries,
-                               const D3D_SHADER_MACRO* defines = nullptr)
+                               const D3D_SHADER_MACRO* defines = nullptr, const char* targetProfile = "cs_6_5")
     {
         for (const auto& entry : entries)
         {
             ComPtr<ID3DBlob> blob, errors;
-            if (FAILED(D3DCompileFromFile(file, defines, D3D_COMPILE_STANDARD_FILE_INCLUDE, entry.first, "cs_6_5",
+            if (FAILED(D3DCompileFromFile(file, defines, D3D_COMPILE_STANDARD_FILE_INCLUDE, entry.first, targetProfile,
                                           D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &blob, &errors)))
             {
-                WriteGraphicsLog("MegaLights: %s compile failed: %s\n", entry.first,
+                WriteGraphicsLog("MegaLights: %s (%s) compile failed: %s\n", entry.first, targetProfile,
                                  errors ? static_cast<const char*>(errors->GetBufferPointer()) : "");
                 return false;
             }
             D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
             desc.pRootSignature = root;
             desc.CS = CD3DX12_SHADER_BYTECODE(blob.Get());
-            if (FAILED(device->CreateComputePipelineState(&desc, IID_PPV_ARGS(entry.second->ReleaseAndGetAddressOf()))))
+            if (FAILED(PersistentPsoCache::Compute(device, desc, *entry.second)))
             {
                 WriteGraphicsLog("MegaLights: %s pipeline failed\n", entry.first);
                 return false;
@@ -1623,8 +1625,26 @@ class MegaLights final
             !CompileEntries(device, L"shader/hlsl/MegaLightsGridCS.hlsl", s_Root.Get(),
                             {{"ClearCounters", &s_ClearCounters},
                              {"TileSliceMask", &s_TileSliceMask},
-                             {"CoarseCull", &s_CoarseCull},
-                             {"FineCull", &s_FineCull}}))
+                             {"CoarseCull", &s_CoarseCull}}))
+        {
+            ShutdownPipelines();
+            return false;
+        }
+        // SM 6.10 可変グループ共有メモリ（48KB 以上）対応時は FineCull を ML_FINE_CHUNK=2048 で構築する。
+        bool fineReady = false;
+        const auto& caps = GraphicsDevice::GetFeatureCapabilities();
+        if (caps.ShaderModel610 && caps.MaxGroupSharedMemoryCS >= 49152u)
+        {
+            const D3D_SHADER_MACRO largeGsmDefines[] = {{"USE_SM610_LARGE_GSM", "1"}, {nullptr, nullptr}};
+            fineReady = CompileEntries(device, L"shader/hlsl/MegaLightsGridCS.hlsl", s_Root.Get(),
+                                       {{"FineCull", &s_FineCull}}, largeGsmDefines, "cs_6_10");
+            if (fineReady)
+            {
+                WriteGraphicsLog("MegaLights: FineCull upgraded to SM 6.10 Variable GroupShared Memory (48KB, chunk=2048)\n");
+            }
+        }
+        if (!fineReady &&
+            !CompileEntries(device, L"shader/hlsl/MegaLightsGridCS.hlsl", s_Root.Get(), {{"FineCull", &s_FineCull}}))
         {
             ShutdownPipelines();
             return false;

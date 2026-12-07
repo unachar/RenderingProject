@@ -11,6 +11,38 @@ static const uint2 kTransmittanceLutSize = uint2(256, 64);
 static const uint2 kMultiScatterLutSize = uint2(32, 32);
 static const uint2 kSkyViewLutSize = uint2(192, 108);
 
+// 地球大気の物理定数（Hillaire 2020 / Bruneton 2017 準拠）
+static const float kRayleighScaleHeight = 8000.0f;
+static const float kMieScaleHeight = 1200.0f;
+static const float kOzoneCenterAltitude = 25000.0f;
+static const float kOzoneHalfWidth = 15000.0f;
+static const float3 kBaseBetaRayleigh = float3(5.8e-6f, 13.5e-6f, 33.1e-6f);
+static const float kBaseBetaMie = 21.0e-6f;
+// エアロゾルの単一散乱アルベド（約 0.9）に対応する消散倍率。
+static const float kMieExtinctionScale = 1.11f;
+// オゾン層（シャピュイ吸収帯）による波長別吸収係数 [1/m]。夕焼け・薄明の深い青と茜色を再現する。
+static const float3 kBaseBetaOzone = float3(0.650e-6f, 1.881e-6f, 0.085e-6f);
+
+float3 AtmosphereDensityAtAltitude(float altitude)
+{
+    float clampedAltitude = max(altitude, 0.0f);
+    float rayleigh = exp(-clampedAltitude / kRayleighScaleHeight);
+    float mie = exp(-clampedAltitude / kMieScaleHeight);
+    float ozone = max(0.0f, 1.0f - abs(clampedAltitude - kOzoneCenterAltitude) / kOzoneHalfWidth);
+    return float3(rayleigh, mie, ozone);
+}
+
+// Cornette-Shanks 位相関数：Henyey-Greenstein より物理的に自然で、g -> 0 で Rayleigh へ滑らかに帰着する。
+float CornetteShanksMiePhase(float cosine, float g)
+{
+    float gClamped = clamp(g, -0.95f, 0.95f);
+    float g2 = gClamped * gClamped;
+    float numerator = 3.0f * (1.0f - g2) * (1.0f + cosine * cosine);
+    float denomBase = max(1.0f + g2 - 2.0f * gClamped * cosine, 0.0001f);
+    float denominator = 8.0f * kLutPi * (2.0f + g2) * denomBase * sqrt(denomBase);
+    return numerator / denominator;
+}
+
 // --- 透過率（光学的厚さ）LUT：Bruneton の (r, mu) マッピング ---
 float2 TransmittanceLutUv(float radius, float mu)
 {

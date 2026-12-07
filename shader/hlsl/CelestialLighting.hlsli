@@ -1,5 +1,6 @@
 #ifndef CELESTIAL_LIGHTING
 #define CELESTIAL_LIGHTING
+#include "AtmosphereLutCommon.hlsli"
 
 // 月はワールドの +Z 方向、仰角 35 度に固定する。全パスで共有する。
 float3 VirtualMoonDirection()
@@ -33,17 +34,18 @@ float3 CelestialAtmosphereTransmission(float altitude, float3 direction)
         return 0;
     }
     float distance = -projection + sqrt(max(projection * projection - dot(origin, origin) + 6460000.0 * 6460000.0, 0));
-    float2 depth = 0;
+    float3 depth = 0.0f;
     [unroll] for (uint i = 0; i < 8; ++i)
     {
-        float a = float(i) / 8.0;
-        float b = float(i + 1) / 8.0;
-        float height = max(length(origin + direction * (0.5 * (a * a + b * b) * distance)) - radius, 0);
-        depth += exp(-height / float2(8000, 1200)) * ((b * b - a * a) * distance);
+        float a = float(i) / 8.0f;
+        float b = float(i + 1) / 8.0f;
+        float height = max(length(origin + direction * (0.5f * (a * a + b * b) * distance)) - radius, 0.0f);
+        depth += AtmosphereDensityAtAltitude(height) * ((b * b - a * a) * distance);
     }
-    float scale = max(AtmosphereParams0.w, 0) / 0.36;
-    float3 rayleigh = float3(5.8e-6, 13.5e-6, 33.1e-6) * max(AtmosphereParams0.y, 0) / 0.42 * scale;
-    float mie = 21e-6 * max(AtmosphereParams0.z, 0) / 0.075 * scale;
-    return exp(-rayleigh * depth.x - mie * depth.y);
+    float scale = max(AtmosphereParams0.w, 0.0f) / 0.36f;
+    float3 rayleigh = kBaseBetaRayleigh * max(AtmosphereParams0.y, 0.0f) / 0.42f * scale;
+    float mieExtinction = kBaseBetaMie * kMieExtinctionScale * max(AtmosphereParams0.z, 0.0f) / 0.075f * scale;
+    float3 ozone = kBaseBetaOzone * scale;
+    return exp(-rayleigh * depth.x - mieExtinction * depth.y - ozone * depth.z);
 }
 #endif

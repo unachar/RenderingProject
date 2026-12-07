@@ -257,6 +257,19 @@ void LumenWorldInsert(float3 position, float3 normal, float3 radiance)
     CacheAccumulation.InterlockedAdd(address + 12, 1u, ignored);
 }
 
+#if defined(USE_SM610_RT_POSITIONS) && (USE_SM610_RT_POSITIONS != 0)
+// SM 6.10: CommittedTriangleObjectPositions() によりインデックス/頂点バッファへの
+// NonUniformResourceIndex 参照 6 回を完全に省いて幾何法線を算出する。
+float3 LumenHitNormalFromPositions(uint instance, BuiltInTrianglePositions triPos, float3 direction)
+{
+    ReflectionGeometry mesh = ReflectionMeshes[instance];
+    float3 normal = cross(triPos.p1 - triPos.p0, triPos.p2 - triPos.p0);
+    normal = mul(float4(normal, 0.0f), mesh.NormalToWorld).xyz;
+    normal *= rsqrt(max(dot(normal, normal), 1e-20f));
+    return dot(normal, direction) > 0.0f ? -normal : normal;
+}
+#endif
+
 // ヒットした三角形の幾何法線（位置のみから算出）をレイの始点へ向ける。
 float3 LumenHitNormal(uint instance, uint primitive, float3 direction)
 {
@@ -300,9 +313,16 @@ float3 LumenIncoming(float3 position, float3 normal, uint seed, out float hitDis
     // 近距離ヒットでは完全なシェーディングを行う。レイより大きいセルは接触部の照明をぼかし、光漏れを起こす。
     bool useWorld = CacheParameters.x > 0.5f && hitDistance > LumenWorldCellSize(hitPosition) * 2;
     float3 hitNormal = 0;
+#if defined(USE_SM610_RT_POSITIONS) && (USE_SM610_RT_POSITIONS != 0)
+    BuiltInTrianglePositions hitObjectPositions = query.CommittedTriangleObjectPositions();
+#endif
     if (useWorld)
     {
+#if defined(USE_SM610_RT_POSITIONS) && (USE_SM610_RT_POSITIONS != 0)
+        hitNormal = LumenHitNormalFromPositions(instance, hitObjectPositions, direction);
+#else
         hitNormal = LumenHitNormal(instance, primitive, direction);
+#endif
         float3 cached;
         bool refresh = (ReflectionHash(seed ^ 0x27d4eb2du) % LUMEN_WORLD_REFRESH) == 0;
         if (!refresh && LumenWorldLookup(hitPosition, hitNormal, cached))
@@ -310,8 +330,13 @@ float3 LumenIncoming(float3 position, float3 normal, uint seed, out float hitDis
             return cached;
         }
     }
+#if defined(USE_SM610_RT_POSITIONS) && (USE_SM610_RT_POSITIONS != 0)
+    float3 radiance = ShadeReflectionHit(instance, primitive, query.CommittedTriangleBarycentrics(), hitPosition,
+                                         direction, true, seed, hitObjectPositions);
+#else
     float3 radiance = ShadeReflectionHit(instance, primitive, query.CommittedTriangleBarycentrics(), hitPosition,
                                          direction, true, seed);
+#endif
     if (useWorld)
     {
         LumenWorldInsert(hitPosition, hitNormal, radiance);

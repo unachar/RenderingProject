@@ -38,7 +38,8 @@ float2 OctEncode(float3 n)
     float2 oct = n.xy;
     if (n.z < 0.0f)
     {
-        oct = (1.0f - abs(oct.yx)) * (oct >= 0.0f ? 1.0f : -1.0f);
+        float2 signOct = float2(oct.x >= 0.0f ? 1.0f : -1.0f, oct.y >= 0.0f ? 1.0f : -1.0f);
+        oct = (1.0f - abs(oct.yx)) * signOct;
     }
     return oct * 0.5f + 0.5f;
 }
@@ -90,6 +91,48 @@ float2 OctEncode(float3 n)
     LocalBins[lane] = bin;
     GroupMemoryBarrierWithGroupSync();
 
+#if defined(USE_SM610)
+    // SM 6.10: 先頭ウェーブ（GetGroupWaveIndex() == 0）の WavePrefixSum / WaveActiveSum で
+    // 16 ビンの累積オフセットと総数を 1 ステップで計算する（WaveSize < 16 時は汎用パスへ退避）。
+    if (GetGroupWaveIndex() == 0u && WaveGetLaneCount() >= 16u)
+    {
+        uint laneCountVal = lane < 16u ? BinCounts[lane] : 0u;
+        uint prefix = WavePrefixSum(laneCountVal);
+        uint total = WaveActiveSum(laneCountVal);
+        if (lane < 16u)
+        {
+            BinOffsets[lane] = prefix;
+        }
+        if (lane == 0u)
+        {
+            ValidCount = total;
+        }
+    }
+    else if (WaveGetLaneCount() < 16u)
+    {
+        if (lane < 16u)
+        {
+            uint prefix = 0u;
+            [unroll] for (uint i = 0u; i < 16u; ++i)
+            {
+                if (i < lane)
+                {
+                    prefix += BinCounts[i];
+                }
+            }
+            BinOffsets[lane] = prefix;
+        }
+        if (lane == 0u)
+        {
+            uint total = 0u;
+            [unroll] for (uint i = 0u; i < 16u; ++i)
+            {
+                total += BinCounts[i];
+            }
+            ValidCount = total;
+        }
+    }
+#else
     if (lane < 16u)
     {
         uint prefix = 0u;
@@ -111,6 +154,7 @@ float2 OctEncode(float3 n)
         }
         ValidCount = total;
     }
+#endif
     GroupMemoryBarrierWithGroupSync();
 
     uint destination;

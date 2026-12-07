@@ -5,6 +5,6 @@ class PostProcessPass : protected RenderTargets
 {
   public:
     static void UpdateCameraConstants();
-    static void ApplyPostProcess(const PostProcessComponent& config);
+    static void ApplyPostProcess(const PostProcessComponent& config, bool postProcessEnabled = true);
     static void ApplyAntiAliasing();
 };

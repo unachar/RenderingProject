@@ -21,6 +21,14 @@ namespace RenderFeature
         // 判定のみで、Requirements / Evaluate の対象には含めない。
         bool WorkGraphs = false;
         bool MeshNodes = false;
+        // Shader Model 6.10 および Agility SDK 1.722+ の拡張機能。各パスが対応有無で自動切り替え・フォールバックする。
+        bool ShaderModel610 = false;
+        bool ExplicitPsdbs = false;
+        bool UavOfDepthStencil = false;
+        uint32_t MaxGroupSharedMemoryCS = 32768;
+        uint32_t MaxGroupSharedMemoryAS = 32768;
+        uint32_t MaxGroupSharedMemoryMS = 28672;
+        bool RaytracingClusters = false;
     };
 
     struct Requirements

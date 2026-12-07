@@ -170,8 +170,11 @@ CloudOutput MarchCloud(float2 uv, float2 pixel)
             sunLight *= 1.0 / 1.75;
             moonLight *= 1.0 / 1.75;
             float powder = 1 + CloudLighting.z * (1 - exp(-2 * density)); // 従来と同じパウダー効果
-            // 環境光：雲の上部ほど空に開けていて明るい
-            float3 ambientSample = ambient * lerp(0.45, 1.25, heightFraction);
+            // 環境光：雲の上部ほど空に開けて明るく、雲底は周囲の雲による遮蔽と地面反射でやや冷たく沈む。
+            float heightOcclusion = lerp(0.42, 1.25, pow(heightFraction, 0.85));
+            float selfShadowAmbient = lerp(0.72, 1.0, exp(-sunDepth * extinction * 0.12));
+            float3 ambientTint = lerp(float3(0.84, 0.90, 1.02), float3(1.04, 1.01, 0.98), heightFraction);
+            float3 ambientSample = ambient * heightOcclusion * selfShadowAmbient * ambientTint;
             [branch] if (CloudUsesSimulation() && CloudSimulationVertical.w > 0)
             {
                 // 雲解像モデル：高さで一様に変えるのではなく、真上の雲による遮りで塔ごとに陰影をつける

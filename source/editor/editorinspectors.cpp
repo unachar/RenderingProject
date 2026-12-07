@@ -3027,92 +3027,20 @@ void ImGuiManager::DrawComponentInspector(EntityID entity)
         }
         changed |= EditorProps::DragFloat3("追従オフセット", &camera.LockOnOffset.x, 0.01f);
         changed |= EditorProps::Checkbox("ポストプロセス有効", &camera.EnablePostProcess);
+        ImGui::SetItemTooltip("オフにすると、カラーフィルター・ポストマテリアル・トーンマッピング・ブルーム・\n"
+                              "レンズフレア・ビネット・色収差・フィルムグレイン・自動露出・モーションブラー・\n"
+                              "被写界深度を含むすべてのポストプロセスエフェクトを無効化します。");
 
-        if (ComponentManager::HasComponent<PostProcessComponent>(entity))
+        const bool hasPostProcess = ComponentManager::HasComponent<PostProcessComponent>(entity);
+        PostProcessComponent* postProcess = nullptr;
+        if (hasPostProcess)
         {
-            auto& post = ComponentManager::GetComponentUnchecked<PostProcessComponent>(entity);
-            const char* postNames[] = {"なし", "ブラー", "セピア", "グレースケール", "反転", "ブルーム"};
-            int type = static_cast<int>(post.Type);
-            if (ImGui::Combo(EditorProps::RowLabel("ポストプロセス").c_str(), &type, postNames, IM_ARRAYSIZE(postNames)))
-            {
-                post.Type = static_cast<PostProcessType>(clamp(type, 0, static_cast<int>(PostProcessType::COUNT) - 1));
-                changed = true;
-            }
-            // ポストプロセスマテリアル（UE の Post Process Materials。Material Domain = Post Process のマテリアル）
-            {
-                const filesystem::path shownMaterial = post.Material.empty()
-                                                           ? PostProcessMaterial::BuiltInMaterial(post.Type)
-                                                           : filesystem::u8path(post.Material);
-                const string label = post.Material.empty()
-                                         ? "（組み込み）" + shownMaterial.filename().string()
-                                         : shownMaterial.filename().string();
-                ImGui::Button((label + "##PostMaterial").c_str(),
-                              ImVec2(ImGui::GetContentRegionAvail().x * 0.55f, 0.0f));
-                ImGui::SetItemTooltip("Material Domain = Post Process のマテリアル（*.material）をドロップします。\n"
-                                      "空のときはポストプロセスの種類に対応する asset/PostEffect のマテリアルで描きます。\n"
-                                      "グラフを保存すると画面に反映されます。");
-                if (ImGui::BeginDragDropTarget())
-                {
-                    if (const auto* payload = ImGui::AcceptDragDropPayload("ASSET_PATH"))
-                    {
-                        if (payload->Data && payload->DataSize > 0)
-                        {
-                            const string dropped(static_cast<const char*>(payload->Data),
-                                                 strnlen_s(static_cast<const char*>(payload->Data), payload->DataSize));
-                            filesystem::path path = filesystem::u8path(dropped);
-                            error_code relativeError;
-                            const auto relative = filesystem::relative(path, filesystem::current_path(), relativeError);
-                            if (!relativeError && !relative.empty() && relative.native()[0] != L'.')
-                            {
-                                path = relative;
-                            }
-                            if (path.extension() == ".material")
-                            {
-                                post.Material = path.generic_string();
-                                changed = true;
-                            }
-                        }
-                    }
-                    ImGui::EndDragDropTarget();
-                }
-                ImGui::SameLine();
-                ImGui::TextUnformatted("ポストマテリアル");
-                if (!post.Material.empty())
-                {
-                    ImGui::SameLine();
-                    if (ImGui::SmallButton("解除##PostMaterial"))
-                    {
-                        post.Material.clear();
-                        changed = true;
-                    }
-                }
-                const string status = PostProcessMaterial::Status(shownMaterial);
-                if (!status.empty())
-                {
-                    const string firstLine = status.substr(0, status.find('\n'));
-                    ImGui::TextDisabled("%s", firstLine.c_str());
-                    ImGui::SetItemTooltip("%s", status.c_str());
-                }
-            }
-            float maxPostProcessIntensity;
-            if (post.Type == PostProcessType::BLOOM)
-            {
-                maxPostProcessIntensity = 5.0f;
-            }
-            else
-            {
-                maxPostProcessIntensity = 1.0f;
-            }
-            changed |= EditorProps::SliderFloat("エフェクト強度", &post.Intensity, 0.0f, maxPostProcessIntensity);
-            if (post.Type == PostProcessType::BLOOM)
-            {
-                changed |= EditorProps::SliderFloat("Bloom しきい値", &post.BloomThreshold, 0.0f, 16.0f);
-                changed |= EditorProps::SliderFloat("Bloom Soft Knee", &post.BloomSoftKnee, 0.0f, 1.0f);
-                changed |= EditorProps::SliderFloat("Bloom 半径", &post.BloomRadius, 0.25f, 4.0f);
-            }
+            postProcess = &ComponentManager::GetComponentUnchecked<PostProcessComponent>(entity);
         }
 
-        DrawGlobalPostProcessSettings();
+        ImGui::BeginDisabled(!camera.EnablePostProcess);
+        DrawGlobalPostProcessSettings(hasPostProcess, postProcess, changed);
+        ImGui::EndDisabled();
 
         if (ComponentManager::HasComponent<MoveComponent>(entity))
         {

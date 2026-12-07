@@ -4,6 +4,9 @@
 #include "renderersettings.h"
 #include "camera.h"
 #include "renderprofiler.h"
+#include "graphicsdevice.h"
+#include "dxccompiler.h"
+#include "persistentpsocache.h"
 
 constexpr D3D12_RESOURCE_STATES kShaderReadState =
     D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
@@ -196,8 +199,29 @@ bool ScreenSpaceEffects::Initialize(ID3D12Device* device, ID3D12DescriptorHeap* 
         return false;
     }
 
+    bool rayBinningReady = false;
+    if (GraphicsDevice::GetFeatureCapabilities().ShaderModel610)
+    {
+        ComPtr<ID3DBlob> sm610Blob, sm610Errors;
+        const D3D_SHADER_MACRO defines[] = {{"USE_SM610", "1"}, {nullptr, nullptr}};
+        if (SUCCEEDED(DxcCompileFromFileCompat(L"shader/hlsl/RayBinningCS.hlsl", defines,
+                                               D3D_COMPILE_STANDARD_FILE_INCLUDE, "main", "cs_6_10",
+                                               D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &sm610Blob, &sm610Errors)) &&
+            sm610Blob)
+        {
+            D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
+            desc.pRootSignature = g_RootSignature.Get();
+            desc.CS = {sm610Blob->GetBufferPointer(), sm610Blob->GetBufferSize()};
+            rayBinningReady = SUCCEEDED(PersistentPsoCache::Compute(device, desc, g_RayBinningPso));
+        }
+    }
+    if (!rayBinningReady)
+    {
+        rayBinningReady = LoadPipeline(L"shader/hlsl/build/RayBinningCS.cso", g_RayBinningPso);
+    }
+
     const bool pipelinesReady = LoadPipeline(L"shader/hlsl/build/ScreenSpaceDeinterleaveCS.cso", g_DeinterleavePso) &&
-                                LoadPipeline(L"shader/hlsl/build/RayBinningCS.cso", g_RayBinningPso) &&
+                                rayBinningReady &&
                                 LoadPipeline(L"shader/hlsl/build/SsgiDeinterleavedCS.cso", g_SsgiPso) &&
                                 LoadPipeline(L"shader/hlsl/build/SsgiResolveCS.cso", g_ResolvePso) &&
                                 LoadPipeline(L"shader/hlsl/build/SsaoVisibilityBitmaskCS.cso", g_SsaoPso);

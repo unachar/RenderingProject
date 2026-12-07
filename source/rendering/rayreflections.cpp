@@ -491,41 +491,56 @@ namespace
     {
         WriteGraphicsLog("Step: radiance shader %s (telemetry=%u sharc=%u)\n", entry,
                          static_cast<UINT>(telemetry), static_cast<UINT>(sharc));
-        const D3D_SHADER_MACRO defines[] = {{"USE_NRD", NrdDenoiser::IsCompiled() ? "1" : "0"},
-                                            {"ENABLE_RAY_TELEMETRY", telemetry ? "1" : "0"},
-                                            {"RTXGI_SHARC", sharc ? "1" : "0"},
-                                            {"NEURAL_GI_VISIBILITY", neuralGi ? "1" : "0"},
-                                            {}};
-        ComPtr<ID3DBlob> blob, errors;
-        HRESULT compiled = E_FAIL;
-        if (sharc)
-        {
-            compiled = Shader16Bit::CompileNative(L"shader/hlsl/RayReflectionsCS.hlsl", defines, entry, "cs_6_5",
-                                                  D3DCOMPILE_OPTIMIZATION_LEVEL3, &blob, &errors);
-        }
-        else
-        {
-            compiled =
-                D3DCompileFromFile(L"shader/hlsl/RayReflectionsCS.hlsl", defines, D3D_COMPILE_STANDARD_FILE_INCLUDE,
-                                   entry, "cs_6_5", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &blob, &errors);
-        }
-        if (FAILED(compiled))
-        {
-            g_LastShaderError = string(entry) + ": " +
-                                (errors ? static_cast<const char*>(errors->GetBufferPointer()) : "compile failed");
-            WriteGraphicsLog("DXR reflection shader failed (telemetry=%u): %s\n", static_cast<UINT>(telemetry),
-                             g_LastShaderError.c_str());
+        auto tryCompile = [&](bool sm610) -> bool {
+            const D3D_SHADER_MACRO defines[] = {{"USE_NRD", NrdDenoiser::IsCompiled() ? "1" : "0"},
+                                                {"ENABLE_RAY_TELEMETRY", telemetry ? "1" : "0"},
+                                                {"RTXGI_SHARC", sharc ? "1" : "0"},
+                                                {"NEURAL_GI_VISIBILITY", neuralGi ? "1" : "0"},
+                                                {"USE_SM610_RT_POSITIONS", sm610 ? "1" : "0"},
+                                                {}};
+            const char* target = sm610 ? "cs_6_10" : "cs_6_5";
+            ComPtr<ID3DBlob> blob, errors;
+            HRESULT compiled = E_FAIL;
+            if (sharc)
+            {
+                compiled = Shader16Bit::CompileNative(L"shader/hlsl/RayReflectionsCS.hlsl", defines, entry, target,
+                                                      D3DCOMPILE_OPTIMIZATION_LEVEL3, &blob, &errors);
+            }
+            else
+            {
+                compiled =
+                    D3DCompileFromFile(L"shader/hlsl/RayReflectionsCS.hlsl", defines, D3D_COMPILE_STANDARD_FILE_INCLUDE,
+                                       entry, target, D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &blob, &errors);
+            }
+            if (FAILED(compiled) || !blob)
+            {
+                if (!sm610)
+                {
+                    g_LastShaderError = string(entry) + ": " +
+                                        (errors ? static_cast<const char*>(errors->GetBufferPointer()) : "compile failed");
+                    WriteGraphicsLog("DXR reflection shader failed (telemetry=%u): %s\n", static_cast<UINT>(telemetry),
+                                     g_LastShaderError.c_str());
+                }
+                return false;
+            }
+            D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
+            desc.pRootSignature = g_Root.Get();
+            desc.CS = CD3DX12_SHADER_BYTECODE(blob.Get());
+            if (SUCCEEDED(PersistentPsoCache::Compute(g_Device.Get(), desc, pipeline)))
+            {
+                return true;
+            }
+            if (!sm610)
+            {
+                g_LastShaderError = string(entry) + ": CreateComputePipelineState failed";
+            }
             return false;
-        }
-        D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
-        desc.pRootSignature = g_Root.Get();
-        desc.CS = CD3DX12_SHADER_BYTECODE(blob.Get());
-        if (SUCCEEDED(PersistentPsoCache::Compute(g_Device.Get(), desc, pipeline)))
+        };
+        if (GraphicsDevice::GetFeatureCapabilities().ShaderModel610 && tryCompile(true))
         {
             return true;
         }
-        g_LastShaderError = string(entry) + ": CreateComputePipelineState failed";
-        return false;
+        return tryCompile(false);
     }
 
     bool EnsureNeuralGiVisibility(bool telemetry)

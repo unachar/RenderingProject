@@ -29,6 +29,7 @@
 #include "componentmanager.h"
 #include "imguimanager.h"
 #include "psomanager.h"
+#include "persistentpsocache.h"
 #include "spatialupscaler.h"
 #include "visibilitybuffer.h"
 #include "screenspaceeffects.h"
@@ -224,6 +225,8 @@ bool GraphicsDevice::Init(HWND hwnd)
     D3D12_FEATURE_DATA_SHADER_MODEL linAlgShaderModel{D3D_SHADER_MODEL_6_10};
     const HRESULT shaderModelResult = m_Device->CheckFeatureSupport(
         D3D12_FEATURE_SHADER_MODEL, &linAlgShaderModel, sizeof(linAlgShaderModel));
+    g_FeatureCapabilities.ShaderModel610 =
+        SUCCEEDED(shaderModelResult) && linAlgShaderModel.HighestShaderModel >= D3D_SHADER_MODEL_6_10;
     D3D12_FEATURE_DATA_LINEAR_ALGEBRA_SUPPORT linAlg{};
     const HRESULT linAlgResult = m_Device->CheckFeatureSupport(
         D3D12_FEATURE_LINEAR_ALGEBRA_SUPPORT, &linAlg, sizeof(linAlg));
@@ -232,6 +235,45 @@ bool GraphicsDevice::Init(HWND hwnd)
                      SUCCEEDED(shaderModelResult) ? static_cast<unsigned>(linAlgShaderModel.HighestShaderModel) : 0u,
                      static_cast<unsigned>(shaderModelResult), g_FeatureCapabilities.LinearAlgebraTier,
                      static_cast<unsigned>(linAlgResult));
+
+    D3D12_FEATURE_DATA_D3D12_OPTIONS_PREVIEW previewOptions{};
+    if (SUCCEEDED(m_Device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS_PREVIEW, &previewOptions,
+                                                sizeof(previewOptions))))
+    {
+        g_FeatureCapabilities.UavOfDepthStencil = previewOptions.UAVOfDepthStencilSupported != FALSE;
+        if (previewOptions.MaxGroupSharedMemoryPerGroupCS > 0)
+        {
+            g_FeatureCapabilities.MaxGroupSharedMemoryCS = previewOptions.MaxGroupSharedMemoryPerGroupCS;
+        }
+        if (previewOptions.MaxGroupSharedMemoryPerGroupAS > 0)
+        {
+            g_FeatureCapabilities.MaxGroupSharedMemoryAS = previewOptions.MaxGroupSharedMemoryPerGroupAS;
+        }
+        if (previewOptions.MaxGroupSharedMemoryPerGroupMS > 0)
+        {
+            g_FeatureCapabilities.MaxGroupSharedMemoryMS = previewOptions.MaxGroupSharedMemoryPerGroupMS;
+        }
+    }
+    D3D12_FEATURE_DATA_EXPLICIT_PSDBS explicitPsdbs{};
+    if (SUCCEEDED(m_Device->CheckFeatureSupport(D3D12_FEATURE_EXPLICIT_PSDBS, &explicitPsdbs, sizeof(explicitPsdbs))))
+    {
+        g_FeatureCapabilities.ExplicitPsdbs = explicitPsdbs.ExplicitPsdbsSupported != FALSE;
+    }
+    D3D12_FEATURE_DATA_D3D12_OPTIONS_RAYTRACING2 rt2Options{};
+    if (SUCCEEDED(m_Device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS_RAYTRACING2, &rt2Options,
+                                                sizeof(rt2Options))))
+    {
+        g_FeatureCapabilities.RaytracingClusters = rt2Options.ClustersAndPTLASSupported != FALSE;
+    }
+    const bool psdbReady = PersistentPsoCache::InitializePsdb(m_Device.Get());
+    WriteGraphicsLog(
+        "SM6.10 capabilities: sm610=%u explicit_psdb=%u (active=%u) uav_depth=%u gsm_cs=%u gsm_as=%u gsm_ms=%u "
+        "rt_clusters=%u\n",
+        static_cast<unsigned>(g_FeatureCapabilities.ShaderModel610),
+        static_cast<unsigned>(g_FeatureCapabilities.ExplicitPsdbs), static_cast<unsigned>(psdbReady),
+        static_cast<unsigned>(g_FeatureCapabilities.UavOfDepthStencil), g_FeatureCapabilities.MaxGroupSharedMemoryCS,
+        g_FeatureCapabilities.MaxGroupSharedMemoryAS, g_FeatureCapabilities.MaxGroupSharedMemoryMS,
+        static_cast<unsigned>(g_FeatureCapabilities.RaytracingClusters));
 
     D3D12_FEATURE_DATA_D3D12_OPTIONS options{};
     if (SUCCEEDED(m_Device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &options, sizeof(options))))
@@ -829,6 +871,7 @@ void GraphicsDevice::Uninit()
     m_CommandQueue.Reset();
     m_Factory.Reset();
     WriteGraphicsLog("Shutdown: release D3D12 device\n");
+    PersistentPsoCache::ShutdownPsdb();
     m_Device.Reset();
     g_FeatureCapabilities = {};
     g_BindlessShaderSettings = {};

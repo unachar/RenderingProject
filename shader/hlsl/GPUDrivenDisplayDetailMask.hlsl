@@ -22,18 +22,8 @@ static const float kDepthSlack = 0.02f;
 // 逆 Z の一番手前。GREATER の深度テストをどの三角形も通らない
 static const float kRejectAllDepth = 1.0f;
 
-float4 FullscreenVS(uint vertex : SV_VertexID) : SV_Position
+float ComputeDisplayMaskDepth(uint2 pixel, uint2 displayExtent, uint2 internalExtent)
 {
-    const float2 corner = float2((vertex << 1) & 2u, vertex & 2u);
-    return float4(corner * float2(2.0f, -2.0f) + float2(-1.0f, 1.0f), 0.0f, 1.0f);
-}
-
-float MaskPS(float4 position : SV_Position) : SV_Depth
-{
-    uint2 displayExtent, internalExtent;
-    TsrHistory.GetDimensions(displayExtent.x, displayExtent.y);
-    InternalDepth.GetDimensions(internalExtent.x, internalExtent.y);
-    const uint2 pixel = uint2(position.xy);
     const float historyAlpha = TsrHistory[pixel].a;
     const bool animated = IsCurrentFrameMaterial(historyAlpha) ||
                           (DisplayDetailHasAnimatedGraph() && DisplayDetailWeight(historyAlpha) > 0.0f);
@@ -51,4 +41,34 @@ float MaskPS(float4 position : SV_Position) : SV_Depth
         farthest = min(farthest, InternalDepth[samplePixel]);
     }
     return farthest * (1.0f - kDepthSlack);
+}
+
+float4 FullscreenVS(uint vertex : SV_VertexID) : SV_Position
+{
+    const float2 corner = float2((vertex << 1) & 2u, vertex & 2u);
+    return float4(corner * float2(2.0f, -2.0f) + float2(-1.0f, 1.0f), 0.0f, 1.0f);
+}
+
+float MaskPS(float4 position : SV_Position) : SV_Depth
+{
+    uint2 displayExtent, internalExtent;
+    TsrHistory.GetDimensions(displayExtent.x, displayExtent.y);
+    InternalDepth.GetDimensions(internalExtent.x, internalExtent.y);
+    return ComputeDisplayMaskDepth(uint2(position.xy), displayExtent, internalExtent);
+}
+
+// SM 6.10 UAVs of Depth: 全画面グラフィックスパスと SV_Depth 出力を省き、深度バッファの UAV へ直接書き込む。
+[numthreads(8, 8, 1)]
+void MaskCS(uint3 id : SV_DispatchThreadID)
+{
+    uint2 displayExtent, internalExtent;
+    TsrHistory.GetDimensions(displayExtent.x, displayExtent.y);
+    if (any(id.xy >= displayExtent))
+    {
+        return;
+    }
+    InternalDepth.GetDimensions(internalExtent.x, internalExtent.y);
+    // CPU 側で g_kDISPLAY_DETAIL_DEPTH_UAV_OFFSET (= DisplayDetailInputIndex() + 4) に R32_FLOAT UAV を配置する。
+    RWTexture2D<float> displayDepth = ResourceDescriptorHeap[DisplayDetailInputIndex() + 4u];
+    displayDepth[id.xy] = ComputeDisplayMaskDepth(id.xy, displayExtent, internalExtent);
 }

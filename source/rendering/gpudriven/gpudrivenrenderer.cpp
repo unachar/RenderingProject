@@ -91,11 +91,12 @@ namespace
         // 表示解像度のマテリアル再評価（ResolveDisplayMaterialDetail）。初回の使用時にコンパイルする。
         ComPtr<ID3D12PipelineState> DisplayDetailPSO;
         bool DisplayDetailCompileAttempted = false;
-        // ラスター版：深度マスク（全画面）と、描き直した三角形 ID を読む合成。三角形 ID は VisibilityPSO で描く
-        ComPtr<ID3D12PipelineState> DisplayDetailMaskPSO, DisplayDetailRasterPSO;
+        // ラスター版：深度マスク（全画面 / SM 6.10 深度 UAV コンピュート）と、描き直した三角形 ID を読む合成。三角形 ID は VisibilityPSO で描く
+        ComPtr<ID3D12PipelineState> DisplayDetailMaskPSO, DisplayDetailMaskComputePSO, DisplayDetailRasterPSO;
         bool DisplayDetailRasterCompileAttempted = false;
         // ラスター版の描き先（表示解像度）。大きさが変わったら作り直し、古いものは GPU が使い終わってから捨てる
         ComPtr<ID3D12Resource> DisplayIds, DisplayDepth;
+        bool DisplayDepthHasUav = false;
         D3D12_RESOURCE_STATES DisplayIdsState = D3D12_RESOURCE_STATE_RENDER_TARGET;
         ComPtr<ID3D12DescriptorHeap> DisplayIdsRtvHeap, DisplayDepthDsvHeap;
         vector<pair<uint64_t, ComPtr<ID3D12Resource>>> RetiredDisplayTargets;
@@ -2017,6 +2018,30 @@ namespace
             WriteGraphicsLog("Display material detail (raster): mask PSO creation failed\n");
             return false;
         }
+        // SM 6.10 UAVs of Depth 対応時は深度バッファへ直接書き込むコンピュート版マスクも構築する。
+        const auto& caps = GraphicsDevice::GetFeatureCapabilities();
+        if (caps.UavOfDepthStencil)
+        {
+            ComPtr<ID3DBlob> maskComputeShader;
+            const char* computeTarget = caps.ShaderModel610 ? "cs_6_10" : "cs_6_6";
+            if (CompileDisplayDetailShader(kDisplayDetailMaskShader, "MaskCS", computeTarget, nullptr,
+                                           maskComputeShader) &&
+                maskComputeShader)
+            {
+                D3D12_COMPUTE_PIPELINE_STATE_DESC computeMask{};
+                computeMask.pRootSignature = data.OpaqueRoot.Get();
+                computeMask.CS = {maskComputeShader->GetBufferPointer(), maskComputeShader->GetBufferSize()};
+                if (SUCCEEDED(PersistentPsoCache::Compute(device, computeMask, data.DisplayDetailMaskComputePSO)) &&
+                    data.DisplayDetailMaskComputePSO)
+                {
+                    WriteGraphicsLog("Display material detail: UAV of Depth compute mask ready (%s)\n", computeTarget);
+                }
+                else
+                {
+                    data.DisplayDetailMaskComputePSO.Reset();
+                }
+            }
+        }
         // 時間で動くマテリアルごとの専用版（MaterialGraphSpecialization がグラフを固定してコンパイルする）。
         // 合成の費用の大半はマテリアルグラフのインタープリターなので、専用版があるマテリアルはそちらで評価する
         ComPtr<ID3D12RootSignature> root = data.OpaqueRoot;
@@ -2078,27 +2103,53 @@ namespace
                                                          D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
         D3D12_CLEAR_VALUE idClear{};
         idClear.Format = idFormat;
-        const auto depthDesc = CD3DX12_RESOURCE_DESC::Tex2D(
-            DXGI_FORMAT_D32_FLOAT, width, height, 1, 1, 1, 0,
-            D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE);
         const CD3DX12_CLEAR_VALUE depthClear(DXGI_FORMAT_D32_FLOAT, 0.0f, 0);
         if (FAILED(device->CreateCommittedResource(&heapProperties, D3D12_HEAP_FLAG_NONE, &idDesc,
                                                    D3D12_RESOURCE_STATE_RENDER_TARGET, &idClear,
-                                                   IID_PPV_ARGS(&data.DisplayIds))) ||
-            FAILED(device->CreateCommittedResource(&heapProperties, D3D12_HEAP_FLAG_NONE, &depthDesc,
-                                                   D3D12_RESOURCE_STATE_DEPTH_WRITE, &depthClear,
-                                                   IID_PPV_ARGS(&data.DisplayDepth))))
+                                                   IID_PPV_ARGS(&data.DisplayIds))))
         {
             data.DisplayIds.Reset();
             data.DisplayDepth.Reset();
             return false;
+        }
+        data.DisplayDepthHasUav = false;
+        const bool wantUavDepth =
+            GraphicsDevice::GetFeatureCapabilities().UavOfDepthStencil && data.DisplayDetailMaskComputePSO != nullptr;
+        if (wantUavDepth)
+        {
+            const auto uavDepthDesc = CD3DX12_RESOURCE_DESC::Tex2D(
+                DXGI_FORMAT_R32_TYPELESS, width, height, 1, 1, 1, 0,
+                D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+            if (SUCCEEDED(device->CreateCommittedResource(&heapProperties, D3D12_HEAP_FLAG_NONE, &uavDepthDesc,
+                                                          D3D12_RESOURCE_STATE_DEPTH_WRITE, &depthClear,
+                                                          IID_PPV_ARGS(&data.DisplayDepth))))
+            {
+                data.DisplayDepthHasUav = true;
+            }
+        }
+        if (!data.DisplayDepth)
+        {
+            const auto depthDesc = CD3DX12_RESOURCE_DESC::Tex2D(
+                DXGI_FORMAT_D32_FLOAT, width, height, 1, 1, 1, 0,
+                D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE);
+            if (FAILED(device->CreateCommittedResource(&heapProperties, D3D12_HEAP_FLAG_NONE, &depthDesc,
+                                                       D3D12_RESOURCE_STATE_DEPTH_WRITE, &depthClear,
+                                                       IID_PPV_ARGS(&data.DisplayDepth))))
+            {
+                data.DisplayIds.Reset();
+                data.DisplayDepth.Reset();
+                return false;
+            }
         }
         data.DisplayIds->SetName(L"Display Material Detail Triangle IDs");
         data.DisplayDepth->SetName(L"Display Material Detail Mask Depth");
         data.DisplayIdsState = D3D12_RESOURCE_STATE_RENDER_TARGET;
         device->CreateRenderTargetView(data.DisplayIds.Get(), nullptr,
                                        data.DisplayIdsRtvHeap->GetCPUDescriptorHandleForHeapStart());
-        device->CreateDepthStencilView(data.DisplayDepth.Get(), nullptr,
+        D3D12_DEPTH_STENCIL_VIEW_DESC dsvDesc{};
+        dsvDesc.Format = DXGI_FORMAT_D32_FLOAT;
+        dsvDesc.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
+        device->CreateDepthStencilView(data.DisplayDepth.Get(), &dsvDesc,
                                        data.DisplayDepthDsvHeap->GetCPUDescriptorHandleForHeapStart());
         return true;
     }
@@ -2224,6 +2275,15 @@ namespace
         device->CreateShaderResourceView(
             data.DisplayIds.Get(), &idView,
             CD3DX12_CPU_DESCRIPTOR_HANDLE(cpuFirst, RendererState::g_kDISPLAY_DETAIL_ID_SRV_OFFSET, increment));
+        if (data.DisplayDepthHasUav && data.DisplayDepth)
+        {
+            D3D12_UNORDERED_ACCESS_VIEW_DESC depthUav{};
+            depthUav.Format = DXGI_FORMAT_R32_FLOAT;
+            depthUav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+            device->CreateUnorderedAccessView(
+                data.DisplayDepth.Get(), nullptr, &depthUav,
+                CD3DX12_CPU_DESCRIPTOR_HANDLE(cpuFirst, RendererState::g_kDISPLAY_DETAIL_DEPTH_UAV_OFFSET, increment));
+        }
 
         // ジッターなしのカメラ：TSR の出力と同じ表示画素の中心で描き、評価する
         DisplayDetailConstants constants{};
@@ -2302,10 +2362,31 @@ namespace
             commands->RSSetScissorRects(1, &scissor);
             BindGraphicsMaterialRoot(commands, data, constantsHandle, gpuFirst);
             commands->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-            // 1. 深度マスク
-            commands->OMSetRenderTargets(0, nullptr, FALSE, &dsv);
-            commands->SetPipelineState(data.DisplayDetailMaskPSO.Get());
-            commands->DrawInstanced(3, 1, 0, 0);
+            // 1. 深度マスク（SM 6.10 UAVs of Depth 対応時はコンピュートで直接深度へ書き込む）
+            if (data.DisplayDepthHasUav && data.DisplayDetailMaskComputePSO)
+            {
+                const auto toUav = CD3DX12_RESOURCE_BARRIER::Transition(
+                    data.DisplayDepth.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                commands->ResourceBarrier(1, &toUav);
+                ID3D12DescriptorHeap* heap = FrameConstants::GetCbvHeap();
+                commands->SetDescriptorHeaps(1, &heap);
+                commands->SetComputeRootSignature(data.OpaqueRoot.Get());
+                commands->SetPipelineState(data.DisplayDetailMaskComputePSO.Get());
+                commands->SetComputeRootDescriptorTable(1, constantsHandle);
+                commands->SetComputeRootDescriptorTable(11, gpuFirst);
+                commands->Dispatch((width + 7) / 8, (height + 7) / 8, 1);
+                const auto toDepth = CD3DX12_RESOURCE_BARRIER::Transition(
+                    data.DisplayDepth.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+                commands->ResourceBarrier(1, &toDepth);
+                // 後続の三角形 ID 描画に向けてグラフィックスのルート状態を再バインドする。
+                BindGraphicsMaterialRoot(commands, data, constantsHandle, gpuFirst);
+            }
+            else
+            {
+                commands->OMSetRenderTargets(0, nullptr, FALSE, &dsv);
+                commands->SetPipelineState(data.DisplayDetailMaskPSO.Get());
+                commands->DrawInstanced(3, 1, 0, 0);
+            }
             // 2. 三角形 ID（マスクで残った画素だけピクセルシェーダーが走る）
             commands->OMSetRenderTargets(1, &rtv, FALSE, &dsv);
             commands->SetPipelineState(data.VisibilityPSO.Get());

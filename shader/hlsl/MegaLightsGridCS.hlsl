@@ -14,7 +14,13 @@
 #include "MegaLightsCommon.hlsli"
 
 #define ML_MAX_LIGHTS 4096u
+#if defined(USE_SM610_LARGE_GSM)
+// SM 6.10 Variable GroupShared Memory: [GroupSharedLimit(49152)] により 32KB 上限を超えて
+// 最大 2048 ライトの球・ID をグループ共有メモリに常駐させ、2 周目の VRAM 再読み込みとバリアを省く。
+#define ML_FINE_CHUNK 2048u
+#else
 #define ML_FINE_CHUNK 256u
+#endif
 
 Texture2D<float> SceneDepth : register(t0);
 StructuredBuffer<MegaLightData> Lights : register(t1);
@@ -200,6 +206,9 @@ groupshared float4 gs_Spheres[ML_FINE_CHUNK];
 groupshared uint gs_Ids[ML_FINE_CHUNK];
 groupshared uint gs_Visible[ML_MAX_LIGHTS / 32u];
 
+#if defined(USE_SM610_LARGE_GSM)
+[GroupSharedLimit(49152)]
+#endif
 [numthreads(64, 1, 1)] void FineCull(uint3 coarse : SV_GroupID, uint groupIndex : SV_GroupIndex) {
     const uint2 coarseCell = CoarseCells[CoarseCellIndex(coarse)];
     const uint2 tile = coarse.xy * ML_COARSE_TILES +
@@ -272,20 +281,14 @@ groupshared uint gs_Visible[ML_MAX_LIGHTS / 32u];
     }
 
     // 2 周目：書く（粗リストの順 = インデックス昇順）
+    // 粗セル全体が 1 チャンク（SM 6.10 では最大 2048 ライト）に収まっていれば、1 周目で共有メモリに
+    // ロード済みの gs_Spheres / gs_Ids をそのまま再利用し、VRAM 再読み込みとバリアを完全に省く。
     uint written = 0u;
-    for (uint base2 = 0u; base2 < coarseCell.y; base2 += ML_FINE_CHUNK)
+    if (coarseCell.y <= ML_FINE_CHUNK)
     {
-        const uint chunk = min(ML_FINE_CHUNK, coarseCell.y - base2);
-        for (uint load = groupIndex; load < chunk; load += 64u)
+        if (occupied && stored > 0u)
         {
-            const uint id = CoarseIndices[coarseCell.x + base2 + load];
-            gs_Ids[load] = id;
-            gs_Spheres[load] = MLLightViewSphere(Lights[id]);
-        }
-        GroupMemoryBarrierWithGroupSync();
-        if (occupied)
-        {
-            for (uint k = 0u; k < chunk && written < stored; ++k)
+            for (uint k = 0u; k < coarseCell.y && written < stored; ++k)
             {
                 if (MLSphereIntersectsAabb(gs_Spheres[k], boundsMin, boundsMax))
                 {
@@ -294,7 +297,32 @@ groupshared uint gs_Visible[ML_MAX_LIGHTS / 32u];
                 }
             }
         }
-        GroupMemoryBarrierWithGroupSync();
+    }
+    else
+    {
+        for (uint base2 = 0u; base2 < coarseCell.y; base2 += ML_FINE_CHUNK)
+        {
+            const uint chunk = min(ML_FINE_CHUNK, coarseCell.y - base2);
+            for (uint load = groupIndex; load < chunk; load += 64u)
+            {
+                const uint id = CoarseIndices[coarseCell.x + base2 + load];
+                gs_Ids[load] = id;
+                gs_Spheres[load] = MLLightViewSphere(Lights[id]);
+            }
+            GroupMemoryBarrierWithGroupSync();
+            if (occupied)
+            {
+                for (uint k = 0u; k < chunk && written < stored; ++k)
+                {
+                    if (MLSphereIntersectsAabb(gs_Spheres[k], boundsMin, boundsMax))
+                    {
+                        FineIndices[offset + written] = gs_Ids[k];
+                        ++written;
+                    }
+                }
+            }
+            GroupMemoryBarrierWithGroupSync();
+        }
     }
 
     if (valid)

@@ -80,6 +80,48 @@ uint MaterialBin(uint material)
 // 1 グループ 1024 スレッドの並列スキャン（オフセットとアクティブ数の 2 回）に変更。結果（順序・値）は同じ。
 //   クランプ：「クランプ済みの累積」= min(生の累積, Capacity) なので、生の累積から直接求められる
 #define PREFIX_THREADS 1024
+#if defined(USE_SM610)
+// SM 6.10: GetGroupWaveIndex() / GetGroupWaveCount() を使い、ウェーブサイズに依存せず
+// 20 回のグループ同期バリアを 3 回へ、共有メモリを 4KB から 1KB へ削減する。
+groupshared uint gs_WaveTotals[256];
+
+uint ExclusiveScan(uint value, uint thread)
+{
+    uint wavePrefix = WavePrefixSum(value);
+    uint waveSum = WaveActiveSum(value);
+    uint waveIndex = GetGroupWaveIndex();
+    uint waveCount = GetGroupWaveCount();
+    if (WaveIsFirstLane())
+    {
+        gs_WaveTotals[waveIndex] = waveSum;
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    if (waveIndex == 0u)
+    {
+        uint lane = WaveGetLaneIndex();
+        uint laneCount = WaveGetLaneCount();
+        uint carry = 0u;
+        for (uint base = 0u; base < waveCount; base += laneCount)
+        {
+            uint idx = base + lane;
+            uint waveVal = idx < waveCount ? gs_WaveTotals[idx] : 0u;
+            uint localPrefix = WavePrefixSum(waveVal);
+            if (idx < waveCount)
+            {
+                gs_WaveTotals[idx] = carry + localPrefix;
+            }
+            carry += WaveActiveSum(waveVal);
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    uint exclusive = gs_WaveTotals[waveIndex] + wavePrefix;
+    // 次のスキャンが共有メモリを再利用する前に、全レーンが読み取りを終える必要がある。
+    GroupMemoryBarrierWithGroupSync();
+    return exclusive;
+}
+#else
 groupshared uint gs_Scan[PREFIX_THREADS];
 
 uint ExclusiveScan(uint value, uint thread)
@@ -111,6 +153,7 @@ uint ExclusiveScan(uint value, uint thread)
     GroupMemoryBarrierWithGroupSync();
     return inclusive - value;
 }
+#endif
 
 [numthreads(PREFIX_THREADS, 1, 1)] void Prefix(uint thread : SV_GroupIndex) {
     const uint binCount = ExactMaterialBins + 1;

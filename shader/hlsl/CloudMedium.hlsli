@@ -26,6 +26,7 @@ cbuffer CloudParameters : register(b9)
     float4 CloudSimulation;         // 雲解像モデル：領域原点 X, Z、1 / 領域幅、モード（0 無効、1 敷き詰め、2 単一領域）
     float4 CloudSimulationVertical; // 領域の下端 Y、1 / 領域の高さ、輪郭のぼけ幅、空の光の遮りの強さ
     float4 CloudSimulationSampling; // 敷き詰めのずらし振幅（領域幅比）、1 / ずらし周期（領域幅単位）、補間（0 線形、1 3 次）、輪郭の消散係数
+    float4 CloudEvolution;          // 風に伴う形状変化：x = ベース対流位相、yz = 正規化風向き、w = 細部対流位相
 };
 
 bool CloudUsesSimulation()
@@ -271,14 +272,39 @@ float CloudLayerDensityLod(float3 worldPosition, CloudLayerParameters layer, uin
     {
         return 0;
     }
-    float gradient = smoothstep(0, 0.15, height) * (1 - smoothstep(0.7, 1, height));
+    // 現実の積雲に近い鉛直プロファイル：凝結高度の雲底は平らめに立ち上がり、上部は丸くすぼまる。
+    float gradient = smoothstep(0.0, 0.11, height) * (1.0 - smoothstep(0.65, 1.0, height));
     // スロットごとの固定オフセットで、ノイズボリュームを増やさずレイヤー間の相関を除く。
     float3 noiseOffset = float3(0.173, 0.367, 0.619) * index;
+    float basePhase = CloudEvolution.x;
+    float detailPhase = CloudEvolution.w;
+    float2 windDir = CloudEvolution.yz;
+
+    // 高度に応じた風速シアー（上層ほど風下側へ傾く）と、ゆっくり上昇する対流位相を与える。
+    float shearFactor = height * height * 0.085;
     float3 baseUv = worldPosition * layer.Shape.x + noiseOffset;
-    baseUv.xz -= layer.Wind.xy;
-    float baseNoise = CloudBaseNoise.SampleLevel(CloudWrap, baseUv, 0);
+    baseUv.xz -= layer.Wind.xy + windDir * shearFactor;
+    baseUv.y -= basePhase * 0.65;
+
+    // 32^3 の詳細ノイズを低周波かつ別速度・別方向でサンプルし、3D ドメインワープと生成・消滅サイクルを作る。
+    // キャッシュに常駐する小容量テクスチャ 2 参照で、雲が移動しながらちぎれ・合体・膨張する動きを表す。
+    float3 warpUvA = baseUv * 0.58 + float3(basePhase * 0.31, -basePhase * 0.95, -basePhase * 0.23);
+    float3 warpUvB = baseUv * 0.43 + float3(-basePhase * 0.27, -basePhase * 0.55, basePhase * 0.39) + float3(0.37, 0.71, 0.53);
+    float warpA = CloudDetailNoise.SampleLevel(CloudWrap, warpUvA, 0);
+    float warpB = CloudDetailNoise.SampleLevel(CloudWrap, warpUvB, 0);
+    float3 warpVector = float3(warpA - 0.5, (warpA - warpB) * 0.65, warpB - 0.5);
+    float warpStrength = lerp(0.035, 0.095, height);
+    float3 advectedBaseUv = baseUv + warpVector * warpStrength;
+
+    float baseNoise = CloudBaseNoise.SampleLevel(CloudWrap, advectedBaseUv, 0);
     baseNoise = saturate((baseNoise - 0.2) / 0.6);
-    float shape = saturate((baseNoise - (1 - layer.Layer.z)) / max(layer.Layer.z, 0.00001));
+
+    // 緩やかな凝結・蒸発による被覆率ゆらぎ（0 や 1 付近では破綻しないよう両端を減衰させる）。
+    float lifecycleEdge = saturate(min(layer.Layer.z, 1.0 - layer.Layer.z) * 4.0);
+    float lifecycleMod = ((warpA + warpB) * 0.5 - 0.5) * 0.22 * lifecycleEdge;
+    float effectiveCoverage = saturate(layer.Layer.z + lifecycleMod);
+
+    float shape = saturate((baseNoise - (1.0 - effectiveCoverage)) / max(effectiveCoverage, 0.00001));
     if (shape * gradient < 0.00001)
     {
         return 0;
@@ -289,12 +315,15 @@ float CloudLayerDensityLod(float3 worldPosition, CloudLayerParameters layer, uin
     {
         return saturate(coverageShape) * layer.Layer.w;
     }
+    // 細部ノイズは上向きの対流とワープによる渦を伴い、輪郭が沸き立つように変化する。
     float3 detailUv = worldPosition * layer.Shape.y + noiseOffset;
-    detailUv.xz -= layer.Wind.zw;
+    detailUv.xz -= layer.Wind.zw + windDir * (height * 0.18);
+    detailUv.y -= detailPhase * 0.85;
+    detailUv += warpVector * 0.14;
     float detailNoise = CloudDetailNoise.SampleLevel(CloudWrap, detailUv, 0);
     // 下側は細かく（ちぎれた雲底）、上側はふくらんだ（反転した）詳細で浸食する
-    float detailModifier = lerp(detailNoise, 1 - detailNoise, saturate(height * 4.0));
-    return saturate(coverageShape - detailModifier * layer.Shape.z * (1 - coverageShape)) * layer.Layer.w;
+    float detailModifier = lerp(detailNoise, 1.0 - detailNoise, saturate(height * 3.5));
+    return saturate(coverageShape - detailModifier * layer.Shape.z * (1.0 - coverageShape)) * layer.Layer.w;
 }
 
 float CloudLayerDensity(float3 worldPosition, CloudLayerParameters layer, uint index)

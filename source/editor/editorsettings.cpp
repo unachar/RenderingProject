@@ -49,6 +49,8 @@
 #include "virtualgeometry/virtualgeometrydebug.h"
 #include "meshshader/meshshaderrenderer.h"
 #include "terraindetailsettings.h"
+#include "postprocessmaterial.h"
+#include "editorqol.h"
 #include "visibility/gpuvisibility.h"
 #include "gpudriven/gpudrivenrenderer.h"
 #include "materialgraphshader.h"
@@ -71,14 +73,16 @@ namespace
 #endif
 }
 
-void ImGuiManager::DrawGlobalPostProcessSettings()
+void ImGuiManager::DrawGlobalPostProcessSettings(bool hasPostProcessComponent, PostProcessComponent* postProcess,
+                                                 bool& changed)
 {
     auto& rq = RenderQuality::Get();
     auto& advanced = AdvancedEffects::GetSettings();
     static int selectedEffect = 0;
     const char* effectNames[] = {
+        "カラーフィルター / ポストマテリアル",
         "トーンマッピング / カラーグレーディング",
-        "デュアルフィルタ ブルーム",
+        "デュアルフィルタ ブルーム / ディフュージョン",
         "レンズフレア",
         "ビネット",
         "色収差",
@@ -88,12 +92,106 @@ void ImGuiManager::DrawGlobalPostProcessSettings()
         "被写界深度",
     };
 
-    ImGui::TextDisabled("以下の設定は全カメラ共通です");
-    ImGui::Combo("共通ポストプロセス", &selectedEffect, effectNames, IM_ARRAYSIZE(effectNames));
+    ImGui::Combo("ポストプロセスエフェクト", &selectedEffect, effectNames, IM_ARRAYSIZE(effectNames));
+    if (selectedEffect > 0)
+    {
+        ImGui::TextDisabled("※ この項目のパラメーターは全カメラ共通です");
+    }
 
     switch (selectedEffect)
     {
         case 0:
+        {
+            if (!hasPostProcessComponent || postProcess == nullptr)
+            {
+                ImGui::TextDisabled("このカメラには PostProcess コンポーネントがありません");
+                break;
+            }
+            PostProcessComponent& post = *postProcess;
+            const char* postNames[] = {"なし", "ブラー", "セピア", "グレースケール", "反転", "ブルーム"};
+            int type = static_cast<int>(post.Type);
+            if (ImGui::Combo(EditorProps::RowLabel("フィルター種類").c_str(), &type, postNames, IM_ARRAYSIZE(postNames)))
+            {
+                post.Type = static_cast<PostProcessType>(clamp(type, 0, static_cast<int>(PostProcessType::COUNT) - 1));
+                changed = true;
+            }
+            // ポストプロセスマテリアル（UE の Post Process Materials。Material Domain = Post Process のマテリアル）
+            {
+                filesystem::path shownMaterial;
+                string label;
+                if (post.Material.empty())
+                {
+                    shownMaterial = PostProcessMaterial::BuiltInMaterial(post.Type);
+                    label = "（組み込み）" + shownMaterial.filename().string();
+                }
+                else
+                {
+                    shownMaterial = filesystem::u8path(post.Material);
+                    label = shownMaterial.filename().string();
+                }
+                ImGui::Button((label + "##PostMaterial").c_str(),
+                              ImVec2(ImGui::GetContentRegionAvail().x * 0.55f, 0.0f));
+                ImGui::SetItemTooltip("Material Domain = Post Process のマテリアル（*.material）をドロップします。\n"
+                                      "空のときはフィルター種類に対応する asset/PostEffect のマテリアルで描きます。\n"
+                                      "グラフを保存すると画面に反映されます。");
+                if (ImGui::BeginDragDropTarget())
+                {
+                    if (const auto* payload = ImGui::AcceptDragDropPayload("ASSET_PATH"))
+                    {
+                        if (payload->Data && payload->DataSize > 0)
+                        {
+                            const string dropped(static_cast<const char*>(payload->Data),
+                                                 strnlen_s(static_cast<const char*>(payload->Data), payload->DataSize));
+                            filesystem::path path = filesystem::u8path(dropped);
+                            error_code relativeError;
+                            const auto relative = filesystem::relative(path, filesystem::current_path(), relativeError);
+                            if (!relativeError && !relative.empty() && relative.native()[0] != L'.')
+                            {
+                                path = relative;
+                            }
+                            if (path.extension() == ".material")
+                            {
+                                post.Material = path.generic_string();
+                                changed = true;
+                            }
+                        }
+                    }
+                    ImGui::EndDragDropTarget();
+                }
+                ImGui::SameLine();
+                ImGui::TextUnformatted("ポストマテリアル");
+                if (!post.Material.empty())
+                {
+                    ImGui::SameLine();
+                    if (ImGui::SmallButton("解除##PostMaterial"))
+                    {
+                        post.Material.clear();
+                        changed = true;
+                    }
+                }
+                const string status = PostProcessMaterial::Status(shownMaterial);
+                if (!status.empty())
+                {
+                    const string firstLine = status.substr(0, status.find('\n'));
+                    ImGui::TextDisabled("%s", firstLine.c_str());
+                    ImGui::SetItemTooltip("%s", status.c_str());
+                }
+            }
+            float maxPostProcessIntensity = 1.0f;
+            if (post.Type == PostProcessType::BLOOM)
+            {
+                maxPostProcessIntensity = 5.0f;
+            }
+            changed |= EditorProps::SliderFloat("エフェクト強度", &post.Intensity, 0.0f, maxPostProcessIntensity);
+            if (post.Type == PostProcessType::BLOOM)
+            {
+                changed |= EditorProps::SliderFloat("Bloom しきい値", &post.BloomThreshold, 0.0f, 16.0f);
+                changed |= EditorProps::SliderFloat("Bloom Soft Knee", &post.BloomSoftKnee, 0.0f, 1.0f);
+                changed |= EditorProps::SliderFloat("Bloom 半径", &post.BloomRadius, 0.25f, 4.0f);
+            }
+            break;
+        }
+        case 1:
         {
             int toneMapper = static_cast<int>(rq.Tonemapper);
             if (ImGui::Combo("トーンマッパー", &toneMapper,
@@ -122,15 +220,18 @@ void ImGuiManager::DrawGlobalPostProcessSettings()
             ImGui::DragFloat3("Gain", &rq.Gain.x, 0.005f, 0.0f, 3.0f, "%.3f");
             if (ImGui::Button("グレーディングをリセット"))
             {
-                rq.Contrast = rq.Saturation = 1.0f;
-                rq.Vibrance = rq.Temperature = rq.Tint = 0.0f;
+                rq.Contrast = 1.0f;
+                rq.Saturation = 1.0f;
+                rq.Vibrance = 0.0f;
+                rq.Temperature = 0.0f;
+                rq.Tint = 0.0f;
                 rq.Lift = {0, 0, 0};
                 rq.Gamma = {1, 1, 1};
                 rq.Gain = {1, 1, 1};
             }
             break;
         }
-        case 1:
+        case 2:
         {
             ImGui::BeginDisabled(!AdvancedEffects::IsAvailable());
             ImGui::Checkbox("デュアルフィルタ ブルーム", &rq.DualBloom);
@@ -149,7 +250,7 @@ void ImGuiManager::DrawGlobalPostProcessSettings()
             ImGui::EndDisabled();
             break;
         }
-        case 2:
+        case 3:
         {
             ImGui::BeginDisabled(!AdvancedEffects::IsAvailable());
             ImGui::Checkbox("レンズフレア", &rq.LensFlare);
@@ -160,23 +261,23 @@ void ImGuiManager::DrawGlobalPostProcessSettings()
             ImGui::EndDisabled();
             break;
         }
-        case 3:
+        case 4:
         {
             ImGui::SliderFloat("ビネット", &rq.Vignette, 0.0f, 1.0f, "%.2f");
             ImGui::SliderFloat("ビネットの柔らかさ", &rq.VignetteSmoothness, 0.01f, 1.0f, "%.2f");
             break;
         }
-        case 4:
+        case 5:
         {
             ImGui::SliderFloat("色収差 (px)", &rq.ChromaticAberration, 0.0f, 8.0f, "%.1f");
             break;
         }
-        case 5:
+        case 6:
         {
             ImGui::SliderFloat("フィルムグレイン", &rq.FilmGrain, 0.0f, 1.0f, "%.2f");
             break;
         }
-        case 6:
+        case 7:
         {
             ImGui::Checkbox("自動露出 (ヒストグラム)", &advanced.AutoExposure);
             ImGui::BeginDisabled(!advanced.AutoExposure);
@@ -188,7 +289,7 @@ void ImGuiManager::DrawGlobalPostProcessSettings()
             ImGui::EndDisabled();
             break;
         }
-        case 7:
+        case 8:
         {
             ImGui::Checkbox("MB / DOF 半解像度", &advanced.HalfResolutionLens);
             ImGui::Checkbox("モーションブラー", &advanced.MotionBlur);
@@ -199,7 +300,7 @@ void ImGuiManager::DrawGlobalPostProcessSettings()
             ImGui::EndDisabled();
             break;
         }
-        case 8:
+        case 9:
         {
             ImGui::Checkbox("MB / DOF 半解像度", &advanced.HalfResolutionLens);
             ImGui::Checkbox("被写界深度", &advanced.DepthOfField);

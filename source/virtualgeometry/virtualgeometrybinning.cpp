@@ -6,6 +6,7 @@
 #include "renderprofiler.h"
 #include "shaderpipelines.h"
 #include "dxccompiler.h"
+#include "persistentpsocache.h"
 #include "materialgraphshader.h"
 #include <algorithm>
 
@@ -97,30 +98,65 @@ namespace VirtualGeometryBinning
                 D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
                 desc.pRootSignature = state.Root.Get();
                 desc.CS = {shader->GetBufferPointer(), shader->GetBufferSize()};
-                Check(device->CreateComputePipelineState(&desc, IID_PPV_ARGS(&output)));
+                Check(PersistentPsoCache::Compute(device, desc, output));
             };
             pipeline("shader/hlsl/build/VirtualGeometryBinsResetCS.cso", state.Reset);
             pipeline("shader/hlsl/build/VirtualGeometryBinsCountCS.cso", state.Count);
             pipeline("shader/hlsl/build/VirtualGeometryBinsPrefixCS.cso", state.Prefix);
             pipeline("shader/hlsl/build/VirtualGeometryBinsScatterCS.cso", state.Scatter);
+            const bool useSm610 = GraphicsDevice::GetFeatureCapabilities().ShaderModel610;
+            if (useSm610)
             {
-                ComPtr<ID3DBlob> shader, errors;
-                const D3D_SHADER_MACRO defines[] = {{"VG_SPECIALIZED_BINNING", "1"}, {nullptr, nullptr}};
-                const HRESULT compiled = DxcCompileFromFileCompat(
-                    L"shader/hlsl/VirtualGeometryBinningCS.hlsl", defines, D3D_COMPILE_STANDARD_FILE_INCLUDE, "Prefix",
-                    "cs_6_5", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &shader, &errors);
-                D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
-                desc.pRootSignature = state.Root.Get();
-                if (SUCCEEDED(compiled) && shader)
+                ComPtr<ID3DBlob> sm610Shader, sm610Errors;
+                const D3D_SHADER_MACRO sm610Defines[] = {{"USE_SM610", "1"}, {nullptr, nullptr}};
+                const HRESULT sm610Compiled = DxcCompileFromFileCompat(
+                    L"shader/hlsl/VirtualGeometryBinningCS.hlsl", sm610Defines, D3D_COMPILE_STANDARD_FILE_INCLUDE,
+                    "Prefix", "cs_6_10", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &sm610Shader, &sm610Errors);
+                if (SUCCEEDED(sm610Compiled) && sm610Shader)
                 {
-                    desc.CS = {shader->GetBufferPointer(), shader->GetBufferSize()};
+                    D3D12_COMPUTE_PIPELINE_STATE_DESC sm610Desc{};
+                    sm610Desc.pRootSignature = state.Root.Get();
+                    sm610Desc.CS = {sm610Shader->GetBufferPointer(), sm610Shader->GetBufferSize()};
+                    ComPtr<ID3D12PipelineState> sm610Prefix;
+                    if (SUCCEEDED(PersistentPsoCache::Compute(device, sm610Desc, sm610Prefix)))
+                    {
+                        state.Prefix = std::move(sm610Prefix);
+                        WriteGraphicsLog("Native material bins: Prefix upgraded to SM 6.10 Group Wave Index scan\n");
+                    }
                 }
-                if (FAILED(compiled) || !shader ||
-                    FAILED(device->CreateComputePipelineState(&desc, IID_PPV_ARGS(&state.SpecializedPrefix))))
+            }
+            {
+                auto compileSpecialized = [&](bool sm610) -> bool {
+                    ComPtr<ID3DBlob> shader, errors;
+                    const D3D_SHADER_MACRO defines610[] = {
+                        {"VG_SPECIALIZED_BINNING", "1"}, {"USE_SM610", "1"}, {nullptr, nullptr}};
+                    const D3D_SHADER_MACRO defines65[] = {{"VG_SPECIALIZED_BINNING", "1"}, {nullptr, nullptr}};
+                    const HRESULT compiled = DxcCompileFromFileCompat(
+                        L"shader/hlsl/VirtualGeometryBinningCS.hlsl", sm610 ? defines610 : defines65,
+                        D3D_COMPILE_STANDARD_FILE_INCLUDE, "Prefix", sm610 ? "cs_6_10" : "cs_6_5",
+                        D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &shader, &errors);
+                    if (FAILED(compiled) || !shader)
+                    {
+                        if (!sm610)
+                        {
+                            WriteGraphicsLog("Native material bins: specialized prefix unavailable: %s\n",
+                                             errors ? static_cast<const char*>(errors->GetBufferPointer()) : "");
+                        }
+                        return false;
+                    }
+                    D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
+                    desc.pRootSignature = state.Root.Get();
+                    desc.CS = {shader->GetBufferPointer(), shader->GetBufferSize()};
+                    if (FAILED(PersistentPsoCache::Compute(device, desc, state.SpecializedPrefix)))
+                    {
+                        state.SpecializedPrefix.Reset();
+                        return false;
+                    }
+                    return true;
+                };
+                if (!useSm610 || !compileSpecialized(true))
                 {
-                    state.SpecializedPrefix.Reset();
-                    WriteGraphicsLog("Native material bins: specialized prefix unavailable: %s\n",
-                                     errors ? static_cast<const char*>(errors->GetBufferPointer()) : "");
+                    compileSpecialized(false);
                 }
             }
         }

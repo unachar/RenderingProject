@@ -342,16 +342,16 @@ class AdvancedEffects final
     // シーンは線形 HDR。開始時と終了時の状態は PIXEL_SHADER_RESOURCE。
     // 深度と速度は GBuffer のターゲット。開始時と終了時は PIXEL_SHADER_RESOURCE。
     static void Execute(ID3D12GraphicsCommandList* commands, ID3D12Resource* scene, ID3D12Resource* depth,
-                        ID3D12Resource* velocity, UINT frameIndex)
+                        ID3D12Resource* velocity, UINT frameIndex, bool postProcessEnabled = true)
     {
         const Settings& settings = s_Settings;
         // The froxel pass also runs for the NaturalScience gas field alone; the atmosphere and local fog then
         // contribute nothing, so the per-pixel atmosphere pass keeps drawing the sky as before.
         const bool gasOnly = !settings.FroxelFog && GasVolumeTexture::Wanted();
         const bool fog = settings.FroxelFog || gasOnly;
-        const bool exposure = settings.AutoExposure;
-        const bool motionBlur = settings.MotionBlur && velocity;
-        const bool dof = settings.DepthOfField;
+        const bool exposure = postProcessEnabled && settings.AutoExposure;
+        const bool motionBlur = postProcessEnabled && settings.MotionBlur && velocity;
+        const bool dof = postProcessEnabled && settings.DepthOfField;
         if (!fog)
         {
             s_FogHistoryValid = false;
@@ -362,11 +362,13 @@ class AdvancedEffects final
         }
         const auto& quality = RenderQuality::Get();
         const bool weather = quality.WeatherEnabled;
-        const bool dualBloom = quality.DualBloom && s_BloomRequested;
-        const bool bloomPass =
-            s_BloomAvailable && (dualBloom || quality.LensFlare || quality.SunFlare ||
-                                 (quality.Diffusion && quality.DiffusionAmount > 0.001f) ||
-                                 (weather && (quality.RainIntensity > 0.001f || quality.SnowFall > 0.001f)));
+        const bool dualBloom = postProcessEnabled && quality.DualBloom && s_BloomRequested;
+        const bool lensEffectsActive =
+            postProcessEnabled &&
+            (dualBloom || quality.LensFlare || quality.SunFlare ||
+             (quality.Diffusion && quality.DiffusionAmount > 0.001f));
+        const bool weatherOverlayActive = weather && (quality.RainIntensity > 0.001f || quality.SnowFall > 0.001f);
+        const bool bloomPass = s_BloomAvailable && (lensEffectsActive || weatherOverlayActive);
         if (!s_Available || !commands || !scene || !depth || !(fog || exposure || motionBlur || dof || bloomPass))
         {
             return;
@@ -511,7 +513,7 @@ class AdvancedEffects final
 
         if (bloomPass && EnsureBloomTargets())
         {
-            result = ExecuteBloom(commands, slot, result, depth, dualBloom);
+            result = ExecuteBloom(commands, slot, result, depth, dualBloom, postProcessEnabled);
         }
 
         // シーンターゲットには UAV フラグがないため、結果をコピーして戻す。
@@ -953,7 +955,7 @@ class AdvancedEffects final
     // ミップチェーンのブルーム、レンズフレア、雨雪を合成し、結果のテクスチャを返す。
     // 結果は入力に使わなかった Post テクスチャに置き、全テクスチャをシェーダー読み取り状態にする。
     static ID3D12Resource* ExecuteBloom(ID3D12GraphicsCommandList* commands, UINT slot, ID3D12Resource* input,
-                                        ID3D12Resource* depth, bool dualBloom)
+                                        ID3D12Resource* depth, bool dualBloom, bool postProcessEnabled)
     {
         constexpr D3D12_RESOURCE_STATES kRead =
             D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
@@ -1043,14 +1045,15 @@ class AdvancedEffects final
         }
         // 合成。
         const bool weather = quality.WeatherEnabled;
+        const bool lensFlareEnabled = postProcessEnabled && quality.LensFlare;
         constants.DestinationWidth = s_Width;
         constants.DestinationHeight = s_Height;
         constants.SourceWidth = s_BloomWidth;
         constants.SourceHeight = s_BloomHeight;
         constants.Intensity = dualBloom ? std::clamp(quality.BloomIntensity, 0.0f, 1.0f) : 0.0f;
         constants.Normalization = 1.0f / normalization;
-        constants.FlareIntensity = (std::max)(0.0f, quality.LensFlareIntensity);
-        constants.FlareHalo = (std::max)(0.0f, quality.LensFlareHalo);
+        constants.FlareIntensity = lensFlareEnabled ? (std::max)(0.0f, quality.LensFlareIntensity) : 0.0f;
+        constants.FlareHalo = lensFlareEnabled ? (std::max)(0.0f, quality.LensFlareHalo) : 0.0f;
         constants.RainIntensity = weather ? std::clamp(quality.RainIntensity, 0.0f, 1.0f) : 0.0f;
         constants.SnowIntensity = weather ? std::clamp(quality.SnowFall, 0.0f, 1.0f) : 0.0f;
         static float s_Time = 0.0f;
@@ -1058,17 +1061,24 @@ class AdvancedEffects final
         constants.Time = s_Time;
         constants.WindX = quality.WindX;
         constants.FirstLevel = 0;
-        const FlareSourceConstants sunFlare = ComputeSunFlare(quality);
-        const FlareSourceConstants moonFlare = ComputeMoonFlare(quality);
+        FlareSourceConstants sunFlare{};
+        FlareSourceConstants moonFlare{};
+        if (postProcessEnabled)
+        {
+            sunFlare = ComputeSunFlare(quality);
+            moonFlare = ComputeMoonFlare(quality);
+        }
         // 雲の遮蔽：このフレームに描いた雲の透過率（A）を、太陽・月の円盤上でサンプリングする
-        ID3D12Resource* cloud = (sunFlare.Visible > 0.0f || moonFlare.Visible > 0.0f)
-                                    ? CloudRenderer::GetRenderedCloudResource(slot)
-                                    : nullptr;
-        const bool diffusion = quality.Diffusion && quality.DiffusionAmount > 0.001f;
+        ID3D12Resource* cloud = nullptr;
+        if (sunFlare.Visible > 0.0f || moonFlare.Visible > 0.0f)
+        {
+            cloud = CloudRenderer::GetRenderedCloudResource(slot);
+        }
+        const bool diffusion = postProcessEnabled && quality.Diffusion && quality.DiffusionAmount > 0.001f;
         constants.DiffusionAmount = diffusion ? std::clamp(quality.DiffusionAmount, 0.0f, 1.0f) : 0.0f;
         // 1080p 換算の半径を出力解像度に合わせる（解像度が変わってもにじみの見た目が同じ）
         constants.DiffusionRadius = std::clamp(quality.DiffusionRadius, 1.0f, 24.0f) * static_cast<float>(s_Height) / 1080.0f;
-        constants.Flags = (dualBloom ? 1u : 0u) | (quality.LensFlare ? 2u : 0u) |
+        constants.Flags = (dualBloom ? 1u : 0u) | (lensFlareEnabled ? 2u : 0u) |
                           (constants.RainIntensity > 0.001f ? 4u : 0u) | (constants.SnowIntensity > 0.001f ? 8u : 0u) |
                           (sunFlare.Visible > 0.0f ? 16u : 0u) | (diffusion ? 32u : 0u) |
                           (moonFlare.Visible > 0.0f ? 64u : 0u) | (cloud ? 128u : 0u);

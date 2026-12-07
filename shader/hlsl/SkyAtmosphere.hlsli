@@ -13,10 +13,10 @@ float2 SkySphereIntersection(float3 origin, float3 direction, float radius)
     return float2(-projected - root, -projected + root);
 }
 
-float2 SkyDensity(float3 position)
+float3 SkyDensity(float3 position)
 {
-    float altitude = max(length(position) - 6360000.0f, 0.0f);
-    return exp(-altitude / float2(8000.0f, 1200.0f));
+    float altitude = max(length(position) - kLutGroundRadius, 0.0f);
+    return AtmosphereDensityAtAltitude(altitude);
 }
 
 uint CelestialHash(uint value)
@@ -95,39 +95,54 @@ float3 EvaluateCelestialSky(float3 direction, float angularFootprint)
 void MarchPhysicalSky(float3 direction, float3 origin, float3 sun, float endDistance, int viewSteps, int sunSteps,
                       out float3 sky, out float3 viewTransmission)
 {
-    const float groundRadius = 6360000.0f;
-    const float atmosphereRadius = 6460000.0f;
+    const float groundRadius = kLutGroundRadius;
+    const float atmosphereRadius = kLutAtmosphereRadius;
     float densityScale = max(AtmosphereParams0.w, 0.0f) / 0.36f;
-    float3 betaRayleigh = float3(5.8e-6f, 13.5e-6f, 33.1e-6f) * max(AtmosphereParams0.y, 0.0f) / 0.42f * densityScale;
-    float3 betaMie = 21e-6f * max(AtmosphereParams0.z, 0.0f) / 0.075f * densityScale;
-    float stepDistance = endDistance / (float)viewSteps;
-    float2 viewOpticalDepth = 0;
-    float3 rayleigh = 0;
-    float3 mie = 0;
+    float3 betaRayleigh = kBaseBetaRayleigh * max(AtmosphereParams0.y, 0.0f) / 0.42f * densityScale;
+    float3 betaMieScatter = kBaseBetaMie * max(AtmosphereParams0.z, 0.0f) / 0.075f * densityScale;
+    float3 betaMieExtinction = betaMieScatter * kMieExtinctionScale;
+    float3 betaOzone = kBaseBetaOzone * densityScale;
+
+    float cosine = dot(direction, sun);
+    float rayleighPhase = 3.0f / (16.0f * kLutPi) * (1.0f + cosine * cosine);
+    float miePhase = CornetteShanksMiePhase(cosine, AtmosphereParams1.z);
+
+    float3 throughput = 1.0f;
+    float3 scatter = 0.0f;
     [loop] for (int stepIndex = 0; stepIndex < viewSteps; ++stepIndex)
     {
-        float3 position = origin + direction * ((stepIndex + 0.5f) * stepDistance);
-        float2 localDepth = SkyDensity(position) * stepDistance;
-        viewOpticalDepth += localDepth * 0.5f;
+        float t0 = (float)stepIndex / (float)viewSteps;
+        float t1 = (float)(stepIndex + 1) / (float)viewSteps;
+        float d0 = t0 * t0 * endDistance;
+        float d1 = t1 * t1 * endDistance;
+        float stepDistance = d1 - d0;
+        float3 position = origin + direction * (0.5f * (d0 + d1));
+        float3 density = SkyDensity(position);
+        float3 rayleighScatter = betaRayleigh * density.x;
+        float3 mieScatter = betaMieScatter * density.y;
+        float3 extinction = max(rayleighScatter + betaMieExtinction * density.y + betaOzone * density.z, 1e-9f);
+        float3 stepTransmittance = exp(-extinction * stepDistance);
         if (SkySphereIntersection(position, sun, groundRadius).x <= 0.0f)
         {
-            float sunStep = max(SkySphereIntersection(position, sun, atmosphereRadius).y, 0.0f) / (float)sunSteps;
-            float2 sunOpticalDepth = 0;
+            float sunDistance = max(SkySphereIntersection(position, sun, atmosphereRadius).y, 0.0f);
+            float3 sunOpticalDepth = 0.0f;
             for (int sample = 0; sample < sunSteps; ++sample)
             {
-                sunOpticalDepth += SkyDensity(position + sun * ((sample + 0.5f) * sunStep)) * sunStep;
+                float s0 = (float)sample / (float)sunSteps;
+                float s1 = (float)(sample + 1) / (float)sunSteps;
+                float sd0 = s0 * s0 * sunDistance;
+                float sd1 = s1 * s1 * sunDistance;
+                sunOpticalDepth += SkyDensity(position + sun * (0.5f * (sd0 + sd1))) * (sd1 - sd0);
             }
-            float2 totalDepth = viewOpticalDepth + sunOpticalDepth;
-            float3 transmission = exp(-betaRayleigh * totalDepth.x - betaMie * totalDepth.y);
-            rayleigh += localDepth.x * transmission;
-            mie += localDepth.y * transmission;
+            float3 sunTransmission = exp(-betaRayleigh * sunOpticalDepth.x - betaMieExtinction * sunOpticalDepth.y -
+                                         betaOzone * sunOpticalDepth.z);
+            float3 inScatter = (rayleighScatter * rayleighPhase + mieScatter * miePhase) * sunTransmission;
+            scatter += throughput * (inScatter - inScatter * stepTransmittance) / extinction;
         }
-        viewOpticalDepth += localDepth * 0.5f;
+        throughput *= stepTransmittance;
     }
-    float cosine = dot(direction, sun);
-    float rayleighPhase = 3.0f / (16.0f * 3.14159265f) * (1.0f + cosine * cosine);
-    sky = rayleigh * betaRayleigh * rayleighPhase + mie * betaMie * HenyeyGreensteinCommon(cosine, AtmosphereParams1.z);
-    viewTransmission = exp(-betaRayleigh * viewOpticalDepth.x - betaMie * viewOpticalDepth.y);
+    sky = scatter;
+    viewTransmission = throughput;
 }
 
 #ifdef SKY_LUT
@@ -184,7 +199,15 @@ float3 EvaluatePhysicalSkySteps(float3 direction, float angularFootprint, bool i
     float cosine = dot(direction, sun);
     if (includeDiscs && !hitsGround && sun.y > -0.01f)
     {
-        sky += smoothstep(cos(0.0052f), cos(0.0042f), cosine) * viewTransmission * max(SkyParameters.z, 0.0f) * 4.0f;
+        // 太陽円盤の周縁減光（エディントン近似）と滑らかなアンチエイリアスで現実的な太陽を描く。
+        const float sunAngularRadius = 0.00465f;
+        float angle = acos(clamp(cosine, -1.0f, 1.0f));
+        float edgeWidth = max(angularFootprint * 0.75f, 0.00025f);
+        float discMask = 1.0f - smoothstep(sunAngularRadius - edgeWidth, sunAngularRadius + edgeWidth, angle);
+        float radialNorm = saturate(angle / sunAngularRadius);
+        float muDisc = sqrt(max(1.0f - radialNorm * radialNorm, 0.0f));
+        float limbDarkening = 0.35f + 0.65f * pow(muDisc, 0.55f);
+        sky += discMask * limbDarkening * viewTransmission * max(SkyParameters.z, 0.0f) * 4.5f;
     }
     if (hitsGround)
     {

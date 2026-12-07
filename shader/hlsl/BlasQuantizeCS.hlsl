@@ -22,8 +22,15 @@ RWByteAddressBuffer PackedVertices : register(u0);
 static const uint kThreads = 256;
 static const uint kPositionOffset = 64;
 
+#if defined(USE_SM610)
+// SM 6.10: GetGroupWaveIndex() / GetGroupWaveCount() + WaveActiveMin/Max により
+// 9 回のグループ同期バリアを 2 回へ、共有メモリを 6KB から 1.5KB へ削減する。
+groupshared float3 s_WaveMin[64];
+groupshared float3 s_WaveMax[64];
+#else
 groupshared float3 s_Min[kThreads];
 groupshared float3 s_Max[kThreads];
+#endif
 
 bool IsFinitePosition(float3 p)
 {
@@ -48,6 +55,44 @@ int Snorm16(float value)
             hi = max(hi, p);
         }
     }
+#if defined(USE_SM610)
+    lo = WaveActiveMin(lo);
+    hi = WaveActiveMax(hi);
+    const uint waveIndex = GetGroupWaveIndex();
+    const uint waveCount = GetGroupWaveCount();
+    if (WaveIsFirstLane())
+    {
+        s_WaveMin[waveIndex] = lo;
+        s_WaveMax[waveIndex] = hi;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (waveIndex == 0u)
+    {
+        const uint lane = WaveGetLaneIndex();
+        const uint laneCount = WaveGetLaneCount();
+        float3 groupLo = 3.0e38f;
+        float3 groupHi = -3.0e38f;
+        for (uint base = 0u; base < waveCount; base += laneCount)
+        {
+            uint idx = base + lane;
+            if (idx < waveCount)
+            {
+                groupLo = min(groupLo, s_WaveMin[idx]);
+                groupHi = max(groupHi, s_WaveMax[idx]);
+            }
+        }
+        groupLo = WaveActiveMin(groupLo);
+        groupHi = WaveActiveMax(groupHi);
+        if (WaveIsFirstLane())
+        {
+            s_WaveMin[0] = groupLo;
+            s_WaveMax[0] = groupHi;
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+    lo = s_WaveMin[0];
+    hi = s_WaveMax[0];
+#else
     s_Min[groupIndex] = lo;
     s_Max[groupIndex] = hi;
     GroupMemoryBarrierWithGroupSync();
@@ -62,6 +107,7 @@ int Snorm16(float value)
     }
     lo = s_Min[0];
     hi = s_Max[0];
+#endif
     if (any(lo > hi))
     {
         lo = 0.0f;

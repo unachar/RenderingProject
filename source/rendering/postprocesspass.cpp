@@ -116,7 +116,7 @@ void PostProcessPass::UpdateCameraConstants()
     memcpy(m_pPostProcessCbvDataBegin + GetPostProcessFrameOffset(), &constants, sizeof(constants));
 }
 
-void PostProcessPass::ApplyPostProcess(const PostProcessComponent& config)
+void PostProcessPass::ApplyPostProcess(const PostProcessComponent& config, bool postProcessEnabled)
 {
     // OCIO is initialized explicitly by consumers of its CPU/GPU transforms.
     // The editor output does not use those transforms yet; exposure is already
@@ -139,7 +139,7 @@ void PostProcessPass::ApplyPostProcess(const PostProcessComponent& config)
                                   D3D12_GPU_DESCRIPTOR_HANDLE rimStyleHandle = D3D12_GPU_DESCRIPTOR_HANDLE{},
                                   D3D12_GPU_DESCRIPTOR_HANDLE rimLightHandle = D3D12_GPU_DESCRIPTOR_HANDLE{},
                                   D3D12_GPU_DESCRIPTOR_HANDLE bloomHandle = D3D12_GPU_DESCRIPTOR_HANDLE{},
-                                  float bloomPass = 0.0f) {
+                                  float bloomPass = 0.0f, bool bypassPostProcess = false) {
         if (!pso || !m_PostProcessRootSignature || nextConstantSlot >= g_kPP_CB_SLOTS_PER_FRAME)
         {
             return;
@@ -178,9 +178,20 @@ void PostProcessPass::ApplyPostProcess(const PostProcessComponent& config)
             memcpy(&params, m_pPostProcessCbvDataBegin + GetPostProcessFrameOffset(), sizeof(params));
             params.Flags = XMFLOAT4(ImGuiManager::GetExposure(), intensity, renderModeFlag, m_ResolutionScale);
             params.HdrFlags = XMFLOAT4(
-                static_cast<float>(ImGuiManager::IsHdrEnabled()), static_cast<float>(ImGuiManager::IsToneMapEnabled()),
+                static_cast<float>(ImGuiManager::IsHdrEnabled()),
+                bypassPostProcess ? 0.0f : static_cast<float>(ImGuiManager::IsToneMapEnabled()),
                 static_cast<float>(RendererSettings::GetSsaoEnabled()),
                 (Raytracing::IsGiActive() ? 2.0f : static_cast<float>(RendererSettings::GetSsgiEnabled())));
+            if (bypassPostProcess)
+            {
+                // ポストプロセス無効時は、カラーグレーディング・トーンマップ・ビネット・色収差・グレインをすべて中立化する。
+                params.Quality[0] = {0.0f, 1.0f, 1.0f, 0.0f};
+                params.Quality[1] = {0.0f, 0.0f, 0.0f, 1.33f};
+                params.Quality[2] = {0.0f, 0.0f, 0.0f, 0.0f};
+                params.Quality[3] = {1.0f, 1.0f, 1.0f, 0.0f};
+                params.Quality[4] = {1.0f, 1.0f, 1.0f, 0.0f};
+                params.Quality[5] = {0.0f, 0.45f, 0.0f, 0.0f};
+            }
             params.BloomParams = XMFLOAT4(bloomPass, config.BloomThreshold, config.BloomSoftKnee, config.BloomRadius);
             params.RaytracingFlags = XMFLOAT4(static_cast<float>(Raytracing::IsActive()),
                                               static_cast<float>(Raytracing::UsesRaytracedAmbientOcclusion()),
@@ -281,12 +292,17 @@ void PostProcessPass::ApplyPostProcess(const PostProcessComponent& config)
     }
 
     // AdvancedEffects のデュアルフィルターブルームが HDR に加算済みなので、二重適用を避ける。
-    const bool dualBloomReplacesLegacy = config.Type == PostProcessType::BLOOM && AdvancedEffects::IsDualBloomActive();
-    const PostProcessType postProcessType = dualBloomReplacesLegacy ? PostProcessType::NONE : config.Type;
+    const bool dualBloomReplacesLegacy =
+        postProcessEnabled && config.Type == PostProcessType::BLOOM && AdvancedEffects::IsDualBloomActive();
+    PostProcessType postProcessType = PostProcessType::NONE;
+    if (postProcessEnabled && !dualBloomReplacesLegacy)
+    {
+        postProcessType = config.Type;
+    }
     ID3D12PipelineState* postProcessPso = PsoManager::GetPostProcessPso(postProcessType);
     // 最終のポストプロセスはマテリアルグラフ（Material Domain = Post Process）で描く。
-    // カメラに指定が無ければ、PostProcessType に対応する組み込みのマテリアル（asset/PostEffect）を使う。
-    // グラフのコンパイル中 / 失敗時は、従来のシェーダー（postProcess*PS.hlsl）で描く
+    // ポストプロセス無効時は組み込みの PostProcessType::NONE（バイパス）をそのまま使う。
+    if (postProcessEnabled)
     {
         const std::filesystem::path material = config.Material.empty()
                                                    ? PostProcessMaterial::BuiltInMaterial(postProcessType)
@@ -433,10 +449,11 @@ void PostProcessPass::ApplyPostProcess(const PostProcessComponent& config)
         ScreenSpaceEffects::CaptureHistory(m_CommandList.Get(), GetRenderTarget(RenderTargetType::Scene).Get());
         // 線形 HDR シーンにフロクセルフォグ、自動露出、モーションブラー、DOF、ブルーム、
         // レンズフレア、雨雪をトーンマッピング前に適用する。
-        AdvancedEffects::SetBloomRequested(config.Type == PostProcessType::BLOOM);
+        AdvancedEffects::SetBloomRequested(postProcessEnabled && config.Type == PostProcessType::BLOOM);
         AdvancedEffects::Execute(m_CommandList.Get(), GetRenderTarget(RenderTargetType::Scene).Get(),
                                  m_GBufferTargets[static_cast<UINT>(GBufferType::DEPTH)].Get(),
-                                 m_GBufferTargets[static_cast<UINT>(GBufferType::VELOCITY)].Get(), m_FrameIndex);
+                                 m_GBufferTargets[static_cast<UINT>(GBufferType::VELOCITY)].Get(), m_FrameIndex,
+                                 postProcessEnabled);
         RenderFrame::SetDescriptorHeap();
     }
 
@@ -457,8 +474,9 @@ void PostProcessPass::ApplyPostProcess(const PostProcessComponent& config)
     }
 
     const UINT bloomIndex = static_cast<UINT>(GBufferType::BLOOM);
-    const bool useBloomBuffer = config.Type == PostProcessType::BLOOM && !dualBloomReplacesLegacy &&
-                                m_RenderMode == RenderMode::DEFERRED && m_GBufferTargets[bloomIndex];
+    const bool useBloomBuffer = postProcessEnabled && config.Type == PostProcessType::BLOOM &&
+                                !dualBloomReplacesLegacy && m_RenderMode == RenderMode::DEFERRED &&
+                                m_GBufferTargets[bloomIndex];
     if (useBloomBuffer)
     {
         D3D12_RESOURCE_BARRIER bloomToRt = CD3DX12_RESOURCE_BARRIER::Transition(
@@ -522,7 +540,7 @@ void PostProcessPass::ApplyPostProcess(const PostProcessComponent& config)
         DrawFullscreenPass(postProcessPso, GetRenderTargetRtvHandle(RenderTargetType::PostProcess),
                            GetRenderTargetSrvHandle(RenderTargetType::Scene), config.Intensity, 0.0f, 0.0f,
                            D3D12_GPU_DESCRIPTOR_HANDLE{}, D3D12_GPU_DESCRIPTOR_HANDLE{}, D3D12_GPU_DESCRIPTOR_HANDLE{},
-                           bloomSourceHandleValue, shaderValue);
+                           bloomSourceHandleValue, shaderValue, !postProcessEnabled);
     }
     D3D12_RESOURCE_BARRIER postToSrv = CD3DX12_RESOURCE_BARRIER::Transition(
         GetRenderTarget(RenderTargetType::PostProcess).Get(), D3D12_RESOURCE_STATE_RENDER_TARGET,

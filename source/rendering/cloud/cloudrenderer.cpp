@@ -52,10 +52,13 @@ namespace
         // 敷き詰めのずらし振幅（領域幅に対する割合）、1 / ずらしの周期（領域幅単位）、補間（0 線形、1 3 次）、
         // 細部を効かせる輪郭の消散係数 [1/m]
         XMFLOAT4 SimulationSampling;
+        // 風に伴う雲の形状変化：x = ベース対流位相、yz = 正規化風向き（高度シアー用）、w = 細部対流位相
+        XMFLOAT4 Evolution;
     };
 
-    static_assert(sizeof(Constants) == 320 && offsetof(Constants, Quality) == 64 && offsetof(Constants, Trace) == 96);
+    static_assert(sizeof(Constants) == 336 && offsetof(Constants, Quality) == 64 && offsetof(Constants, Trace) == 96);
     static_assert(offsetof(Constants, AdditionalLayers) == 112 && offsetof(Constants, Optics) == 256);
+    static_assert(offsetof(Constants, Evolution) == 320);
     constexpr UINT kConstantStride = (sizeof(Constants) + 255) & ~255u;
 
     struct FrameResources
@@ -172,6 +175,7 @@ namespace
     // 長時間動作してもフレーム単位の増分が失われないよう、オフセットを倍精度で保持する。
     double g_WindX = 0;
     double g_WindZ = 0;
+    double g_WindTravel = 0;
     constexpr UINT kBaseExtent = 128;
     // ユーザー指定のベースノイズ（Procedural Studio / テクスチャ駆動）。CPU 側に保持し、
     // デバイスリセットや雲の有効化による組み込みノイズ再生成の後に、再アップロードできるようにする。
@@ -764,7 +768,9 @@ void CloudRenderer::Shutdown()
     g_RtvStart = {};
     g_NoiseDirty = true;
     g_GenerationCount = 0;
-    g_WindX = g_WindZ = 0;
+    g_WindX = 0;
+    g_WindZ = 0;
+    g_WindTravel = 0;
 }
 
 void CloudRenderer::Resize(D3D12_CPU_DESCRIPTOR_HANDLE start, UINT increment)
@@ -871,11 +877,17 @@ void CloudRenderer::PrepareLighting(ID3D12GraphicsCommandList* commands, UINT fr
     const double length = sqrt(static_cast<double>(g_Settings.WindX) * g_Settings.WindX +
                                static_cast<double>(g_Settings.WindZ) * g_Settings.WindZ);
     const double delta = isfinite(deltaTime) ? clamp(deltaTime, 0.0f, 1.0f) : 0;
+    float windDirX = 0.0f;
+    float windDirZ = 0.0f;
     if (length > 0.000001)
     {
-        g_WindX += g_Settings.WindX / length * g_Settings.WindSpeed * delta;
-        g_WindZ += g_Settings.WindZ / length * g_Settings.WindSpeed * delta;
+        windDirX = static_cast<float>(g_Settings.WindX / length);
+        windDirZ = static_cast<float>(g_Settings.WindZ / length);
+        g_WindX += static_cast<double>(windDirX) * g_Settings.WindSpeed * delta;
+        g_WindZ += static_cast<double>(windDirZ) * g_Settings.WindSpeed * delta;
     }
+    // 風で流れる距離に連動して対流・変形位相を進め、移動しながら雲の形が連続的に変化するようにする。
+    g_WindTravel += fabs(static_cast<double>(g_Settings.WindSpeed)) * delta;
     Constants constants{};
     constants.Layer = ResolveLayerForRendering(g_Settings);
     constants.Shape = {g_Settings.BaseScale, g_Settings.DetailScale, g_Settings.DetailStrength, g_Settings.Extinction};
@@ -906,6 +918,8 @@ void CloudRenderer::PrepareLighting(ID3D12GraphicsCommandList* commands, UINT fr
                         static_cast<float>(cloudHeight)};
     constants.Trace = {g_Settings.MaxTraceDistance, g_Settings.NoiseSlice, static_cast<float>(cloudsEnabled),
                        static_cast<float>(g_Settings.CastShadows)};
+    constants.Evolution = {wrapped(g_WindTravel * g_Settings.BaseScale * 0.85), windDirX, windDirZ,
+                           wrapped(g_WindTravel * g_Settings.DetailScale * 0.45)};
     if (g_SimulationBound)
     {
         constants.Lighting.z = 0; // パウダー効果は経験的な補正なので、物理モードでは使わない

@@ -24,10 +24,12 @@ void PostProcessSystem::Draw(RenderPass renderPass, bool receivingPostProcessOnl
     auto& postProcess = ComponentManager::GetComponent<PostProcessComponent>(cameraEntity);
 
     PostProcessComponent effectivePostProcess = postProcess;
-    if (!camera.EnablePostProcess)
+    const bool postProcessEnabled = camera.EnablePostProcess;
+    if (!postProcessEnabled)
     {
         effectivePostProcess.Type = PostProcessType::NONE;
+        effectivePostProcess.Material.clear();
     }
 
-    PostProcessPass::ApplyPostProcess(effectivePostProcess);
+    PostProcessPass::ApplyPostProcess(effectivePostProcess, postProcessEnabled);
 }

@@ -75,6 +75,67 @@ class PersistentPsoCache final
         }
     };
 
+    static inline ComPtr<ID3D12ShaderCacheSession1> s_PsdbSession;
+    static inline ID3D12Device* s_PsdbDevice = nullptr;
+
+    template <typename T, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE SubobjectType>
+    struct alignas(void*) StreamSubobject
+    {
+        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE Type = SubobjectType;
+        T Value{};
+    };
+
+    static D3D12_SHADER_CACHE_SESSION_SUBOBJECT_DESC BuildPsdbSubobject()
+    {
+        D3D12_SHADER_CACHE_SESSION_SUBOBJECT_DESC desc{};
+        desc.pSession = s_PsdbSession.Get();
+        desc.Flags = D3D12_SHADER_CACHE_SESSION_SUBOBJECT_FLAG_NONE;
+        return desc;
+    }
+
+    using PsdbSubobject =
+        StreamSubobject<D3D12_SHADER_CACHE_SESSION_SUBOBJECT_DESC, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PSDB>;
+
+    template <class Stream> struct MeshPsdbStream
+    {
+        Stream Base;
+        PsdbSubobject Psdb;
+    };
+
+    struct GraphicsPsdbStream
+    {
+        StreamSubobject<ID3D12RootSignature*, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE> RootSignature;
+        StreamSubobject<D3D12_SHADER_BYTECODE, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS> VS;
+        StreamSubobject<D3D12_SHADER_BYTECODE, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS> PS;
+        StreamSubobject<D3D12_SHADER_BYTECODE, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DS> DS;
+        StreamSubobject<D3D12_SHADER_BYTECODE, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_HS> HS;
+        StreamSubobject<D3D12_SHADER_BYTECODE, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS> GS;
+        StreamSubobject<D3D12_STREAM_OUTPUT_DESC, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_STREAM_OUTPUT> StreamOutput;
+        StreamSubobject<D3D12_BLEND_DESC, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND> Blend;
+        StreamSubobject<UINT, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK> SampleMask;
+        StreamSubobject<D3D12_RASTERIZER_DESC, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER> Rasterizer;
+        StreamSubobject<D3D12_DEPTH_STENCIL_DESC, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL> DepthStencil;
+        StreamSubobject<D3D12_INPUT_LAYOUT_DESC, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT> InputLayout;
+        StreamSubobject<D3D12_INDEX_BUFFER_STRIP_CUT_VALUE, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_IB_STRIP_CUT_VALUE>
+            IbStripCutValue;
+        StreamSubobject<D3D12_PRIMITIVE_TOPOLOGY_TYPE, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY> Topology;
+        StreamSubobject<D3D12_RT_FORMAT_ARRAY, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS> RenderTargets;
+        StreamSubobject<DXGI_FORMAT, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT> DepthFormat;
+        StreamSubobject<DXGI_SAMPLE_DESC, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC> SampleDesc;
+        StreamSubobject<UINT, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_NODE_MASK> NodeMask;
+        StreamSubobject<D3D12_PIPELINE_STATE_FLAGS, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_FLAGS> Flags;
+        PsdbSubobject Psdb;
+    };
+
+    struct ComputePsdbStream
+    {
+        StreamSubobject<ID3D12RootSignature*, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE> RootSignature;
+        StreamSubobject<D3D12_SHADER_BYTECODE, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS> CS;
+        StreamSubobject<UINT, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_NODE_MASK> NodeMask;
+        StreamSubobject<D3D12_PIPELINE_STATE_FLAGS, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_FLAGS> Flags;
+        PsdbSubobject Psdb;
+    };
+
     template <class Fn> static HRESULT Create(ID3D12Device* device, Key key, ComPtr<ID3D12PipelineState>& pso, Fn fn)
     {
         static std::mutex mutex;
@@ -128,6 +189,72 @@ class PersistentPsoCache final
     }
 
   public:
+    // デバイス共通の Explicit PSDB セッションを初期化する（対応環境では全パイプライン生成で自動共有）。
+    static bool InitializePsdb(ID3D12Device* device)
+    {
+        ShutdownPsdb();
+        if (!device)
+        {
+            return false;
+        }
+        D3D12_FEATURE_DATA_EXPLICIT_PSDBS explicitPsdbs{};
+        if (FAILED(device->CheckFeatureSupport(D3D12_FEATURE_EXPLICIT_PSDBS, &explicitPsdbs, sizeof(explicitPsdbs))) ||
+            !explicitPsdbs.ExplicitPsdbsSupported)
+        {
+            return false;
+        }
+        ComPtr<ID3D12Device16> device16;
+        if (FAILED(device->QueryInterface(IID_PPV_ARGS(&device16))) || !device16)
+        {
+            return false;
+        }
+        const auto cacheDir = CachePaths::Directory("Psdb");
+        std::error_code dirError;
+        std::filesystem::create_directories(cacheDir, dirError);
+        const std::wstring cacheDirWide = cacheDir.wstring();
+
+        // アプリ固有の固定 GUID でディスク上の PSDB データベースを識別する。
+        static constexpr GUID kDefaultPsdbGuid = {
+            0x6a9d2f41, 0x8e7c, 0x4b32, {0x9d, 0x15, 0x73, 0x4a, 0xc2, 0x1b, 0xe8, 0x09}};
+        D3D12_SHADER_CACHE_SESSION_DESC1 desc{};
+        desc.Mode = D3D12_SHADER_CACHE_MODE_DISK;
+        desc.Disk.Identifier = kDefaultPsdbGuid;
+        desc.Disk.Flags = D3D12_SHADER_CACHE_FLAG_DRIVER_VERSIONED | D3D12_SHADER_CACHE_FLAG_TRIM_WHEN_FULL;
+        desc.Disk.pDirectory = cacheDirWide.c_str();
+        desc.Disk.MaximumInMemoryCacheSizeBytes = 64u * 1024u * 1024u;
+        desc.Disk.MaximumInMemoryCacheEntries = 4096u;
+        desc.Disk.MaximumValueFileSizeBytes = 256ull * 1024ull * 1024ull;
+        desc.Disk.Version = 1;
+
+        ComPtr<ID3D12ShaderCacheSession1> session;
+        if (FAILED(device16->CreateShaderCacheSession1(&desc, IID_PPV_ARGS(&session))) || !session)
+        {
+            return false;
+        }
+        s_PsdbSession = std::move(session);
+        s_PsdbDevice = device;
+        return true;
+    }
+
+    static void ShutdownPsdb()
+    {
+        s_PsdbSession.Reset();
+        s_PsdbDevice = nullptr;
+    }
+
+    static ID3D12ShaderCacheSession1* GetSharedPsdbSession(ID3D12Device* device = nullptr)
+    {
+        if (!s_PsdbSession)
+        {
+            return nullptr;
+        }
+        if (device && s_PsdbDevice && device != s_PsdbDevice)
+        {
+            return nullptr;
+        }
+        return s_PsdbSession.Get();
+    }
+
     // Mesh streams contain shader/root-signature pointers, so hash the shader
     // bytes and fixed state rather than the addresses in the stream itself.
     template <class Stream>
@@ -137,6 +264,20 @@ class PersistentPsoCache final
         if (!device)
         {
             return E_POINTER;
+        }
+        if (GetSharedPsdbSession(device))
+        {
+            MeshPsdbStream<Stream> psdbStream{};
+            psdbStream.Base = stream;
+            psdbStream.Base.CachedPso.Value = D3D12_CACHED_PIPELINE_STATE{};
+            psdbStream.Psdb.Value = BuildPsdbSubobject();
+            const D3D12_PIPELINE_STATE_STREAM_DESC description{sizeof(psdbStream), &psdbStream};
+            const HRESULT psdbHr =
+                device->CreatePipelineState(&description, IID_PPV_ARGS(pso.ReleaseAndGetAddressOf()));
+            if (SUCCEEDED(psdbHr))
+            {
+                return psdbHr;
+            }
         }
         Key key;
         key.Text("mesh-v1");
@@ -169,6 +310,42 @@ class PersistentPsoCache final
         if (!device)
         {
             return E_POINTER;
+        }
+        if (GetSharedPsdbSession(device))
+        {
+            ComPtr<ID3D12Device2> device2;
+            if (SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(&device2))) && device2)
+            {
+                GraphicsPsdbStream psdbStream{};
+                psdbStream.RootSignature.Value = source.pRootSignature;
+                psdbStream.VS.Value = source.VS;
+                psdbStream.PS.Value = source.PS;
+                psdbStream.DS.Value = source.DS;
+                psdbStream.HS.Value = source.HS;
+                psdbStream.GS.Value = source.GS;
+                psdbStream.StreamOutput.Value = source.StreamOutput;
+                psdbStream.Blend.Value = source.BlendState;
+                psdbStream.SampleMask.Value = source.SampleMask;
+                psdbStream.Rasterizer.Value = source.RasterizerState;
+                psdbStream.DepthStencil.Value = source.DepthStencilState;
+                psdbStream.InputLayout.Value = source.InputLayout;
+                psdbStream.IbStripCutValue.Value = source.IBStripCutValue;
+                psdbStream.Topology.Value = source.PrimitiveTopologyType;
+                psdbStream.RenderTargets.Value.NumRenderTargets = source.NumRenderTargets;
+                memcpy(psdbStream.RenderTargets.Value.RTFormats, source.RTVFormats, sizeof(source.RTVFormats));
+                psdbStream.DepthFormat.Value = source.DSVFormat;
+                psdbStream.SampleDesc.Value = source.SampleDesc;
+                psdbStream.NodeMask.Value = source.NodeMask;
+                psdbStream.Flags.Value = source.Flags;
+                psdbStream.Psdb.Value = BuildPsdbSubobject();
+                const D3D12_PIPELINE_STATE_STREAM_DESC description{sizeof(psdbStream), &psdbStream};
+                const HRESULT psdbHr =
+                    device2->CreatePipelineState(&description, IID_PPV_ARGS(pso.ReleaseAndGetAddressOf()));
+                if (SUCCEEDED(psdbHr))
+                {
+                    return psdbHr;
+                }
+            }
         }
         Key key;
         key.Text("graphics-v3");
@@ -226,6 +403,26 @@ class PersistentPsoCache final
         if (!device)
         {
             return E_POINTER;
+        }
+        if (GetSharedPsdbSession(device))
+        {
+            ComPtr<ID3D12Device2> device2;
+            if (SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(&device2))) && device2)
+            {
+                ComputePsdbStream psdbStream{};
+                psdbStream.RootSignature.Value = source.pRootSignature;
+                psdbStream.CS.Value = source.CS;
+                psdbStream.NodeMask.Value = source.NodeMask;
+                psdbStream.Flags.Value = source.Flags;
+                psdbStream.Psdb.Value = BuildPsdbSubobject();
+                const D3D12_PIPELINE_STATE_STREAM_DESC description{sizeof(psdbStream), &psdbStream};
+                const HRESULT psdbHr =
+                    device2->CreatePipelineState(&description, IID_PPV_ARGS(pso.ReleaseAndGetAddressOf()));
+                if (SUCCEEDED(psdbHr))
+                {
+                    return psdbHr;
+                }
+            }
         }
         Key key;
         key.Text("compute-v2");

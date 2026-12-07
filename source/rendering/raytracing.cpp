@@ -540,22 +540,43 @@ XMFLOAT4 g_PreviousShadowDistances{};
             WriteGraphicsLog("DXR: BLAS quantize root signature failed; 32bit BLAS vertices are used\n");
             return false;
         }
-        ComPtr<ID3DBlob> shader;
-        errors.Reset();
-        if (FAILED(D3DCompileFromFile(L"shader/hlsl/BlasQuantizeCS.hlsl", nullptr, D3D_COMPILE_STANDARD_FILE_INCLUDE,
-                                      "main", "cs_6_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &shader, &errors)))
+        auto compileQuantize = [&](bool sm610) -> bool {
+            ComPtr<ID3DBlob> shader, compileErrors;
+            const D3D_SHADER_MACRO defines610[] = {{"USE_SM610", "1"}, {nullptr, nullptr}};
+            const HRESULT hr = D3DCompileFromFile(
+                L"shader/hlsl/BlasQuantizeCS.hlsl", sm610 ? defines610 : nullptr, D3D_COMPILE_STANDARD_FILE_INCLUDE,
+                "main", sm610 ? "cs_6_10" : "cs_6_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &shader, &compileErrors);
+            if (FAILED(hr) || !shader)
+            {
+                if (!sm610)
+                {
+                    WriteGraphicsLog("DXR: BlasQuantizeCS compile failed: %s\n",
+                                     compileErrors ? static_cast<const char*>(compileErrors->GetBufferPointer()) : "");
+                }
+                return false;
+            }
+            D3D12_COMPUTE_PIPELINE_STATE_DESC description{};
+            description.pRootSignature = g_QuantizeRoot.Get();
+            description.CS = CD3DX12_SHADER_BYTECODE(shader.Get());
+            if (FAILED(PersistentPsoCache::Compute(g_Device.Get(), description, g_QuantizePipeline)))
+            {
+                if (!sm610)
+                {
+                    WriteGraphicsLog("DXR: BlasQuantizeCS pipeline creation failed\n");
+                }
+                g_QuantizePipeline.Reset();
+                return false;
+            }
+            return true;
+        };
+        const bool useSm610 = GraphicsDevice::GetFeatureCapabilities().ShaderModel610;
+        const bool sm610Ready = useSm610 && compileQuantize(true);
+        if (sm610Ready)
         {
-            WriteGraphicsLog("DXR: BlasQuantizeCS compile failed: %s\n",
-                             errors ? static_cast<const char*>(errors->GetBufferPointer()) : "");
-            g_QuantizeRoot.Reset();
-            return false;
+            WriteGraphicsLog("DXR: BlasQuantizeCS upgraded to SM 6.10 Group Wave Index reduction\n");
         }
-        D3D12_COMPUTE_PIPELINE_STATE_DESC description{};
-        description.pRootSignature = g_QuantizeRoot.Get();
-        description.CS = CD3DX12_SHADER_BYTECODE(shader.Get());
-        if (FAILED(g_Device->CreateComputePipelineState(&description, IID_PPV_ARGS(&g_QuantizePipeline))))
+        else if (!compileQuantize(false))
         {
-            WriteGraphicsLog("DXR: BlasQuantizeCS pipeline creation failed\n");
             g_QuantizeRoot.Reset();
             return false;
         }
@@ -1030,6 +1051,11 @@ XMFLOAT4 g_PreviousShadowDistances{};
         {
             inputs.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE |
                            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD;
+        }
+        // SM 6.10: シェーダーから CommittedTriangleObjectPositions() で直接頂点座標を取得できるよう許可する。
+        if (GraphicsDevice::GetFeatureCapabilities().ShaderModel610)
+        {
+            inputs.Flags |= D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_DATA_ACCESS;
         }
         D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO sizes{};
         g_Device->GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &sizes);

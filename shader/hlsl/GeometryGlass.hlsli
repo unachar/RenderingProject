@@ -67,6 +67,12 @@ bool TraceGlassBoundary(float3 origin, float3 direction, float coneAngle, float 
     float2 bary = query.CommittedTriangleBarycentrics();
     float3 weights = float3(1 - bary.x - bary.y, bary);
     float3 positions[3];
+#if defined(USE_SM610_RT_POSITIONS) && (USE_SM610_RT_POSITIONS != 0)
+    BuiltInTrianglePositions triPos = query.CommittedTriangleObjectPositions();
+    positions[0] = mul(float4(triPos.p0, 1.0f), mesh.World).xyz;
+    positions[1] = mul(float4(triPos.p1, 1.0f), mesh.World).xyz;
+    positions[2] = mul(float4(triPos.p2, 1.0f), mesh.World).xyz;
+#endif
     float2 triangleUV[3];
     float3 smoothNormal = 0;
     float2 uv = 0;
@@ -75,8 +81,10 @@ bool TraceGlassBoundary(float3 origin, float3 direction, float coneAngle, float 
     {
         uint index = GlassIndex(instance, primitive * 3 + corner, mesh);
         uint offset = mesh.Layout.z + index * mesh.Layout.x;
+#if !defined(USE_SM610_RT_POSITIONS) || (USE_SM610_RT_POSITIONS == 0)
         float3 p = asfloat(GlassVertices[NonUniformResourceIndex(instance)].Load3(offset));
         positions[corner] = mul(float4(p, 1), mesh.World).xyz;
+#endif
         if (mesh.Layout.x >= 24)
         {
             smoothNormal +=

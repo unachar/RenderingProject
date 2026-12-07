@@ -17,11 +17,11 @@ cbuffer AtmosphereLutConstants : register(b0)
     float4 Parameters;   // x = カメラ高度（m）、y = 多重散乱の強度、z = 地表のアルベド
 };
 
-Texture2D<float2> TransmittanceLut : register(t0);
+Texture2D<float4> TransmittanceLut : register(t0);
 Texture2D<float4> MultiScatterLut : register(t1);
 RWTexture2D<float4> Output0 : register(u0);
 RWTexture2D<float4> Output1 : register(u1);
-RWTexture2D<float2> OutputDepth : register(u2);
+RWTexture2D<float4> OutputDepth : register(u2);
 SamplerState LinearClamp : register(s0);
 
 float2 RaySphere(float3 origin, float3 direction, float radius)
@@ -36,28 +36,32 @@ float2 RaySphere(float3 origin, float3 direction, float radius)
     return float2(-projected - root, -projected + root);
 }
 
-float2 Density(float3 position)
+float3 Density(float3 position)
 {
     float altitude = max(length(position) - kLutGroundRadius, 0.0f);
-    return exp(-altitude / float2(8000.0f, 1200.0f));
+    return AtmosphereDensityAtAltitude(altitude);
 }
 
-void Betas(out float3 betaRayleigh, out float3 betaMie)
+void Betas(out float3 betaRayleigh, out float3 betaMieScatter, out float3 betaMieExtinction, out float3 betaOzone)
 {
     float densityScale = max(Coefficients.z, 0.0f) / 0.36f;
-    betaRayleigh = float3(5.8e-6f, 13.5e-6f, 33.1e-6f) * max(Coefficients.x, 0.0f) / 0.42f * densityScale;
-    betaMie = 21e-6f * max(Coefficients.y, 0.0f) / 0.075f * densityScale;
+    betaRayleigh = kBaseBetaRayleigh * max(Coefficients.x, 0.0f) / 0.42f * densityScale;
+    betaMieScatter = kBaseBetaMie * max(Coefficients.y, 0.0f) / 0.075f * densityScale;
+    betaMieExtinction = betaMieScatter * kMieExtinctionScale;
+    betaOzone = kBaseBetaOzone * densityScale;
 }
 
-float2 SunOpticalDepth(float3 position, float3 sun)
+float3 SunOpticalDepth(float3 position, float3 sun)
 {
     float radius = length(position);
     float mu = dot(position / radius, sun);
-    return TransmittanceLut.SampleLevel(LinearClamp, TransmittanceLutUv(radius, mu), 0);
+    return TransmittanceLut.SampleLevel(LinearClamp, TransmittanceLutUv(radius, mu), 0).xyz;
 }
 
 // ---------------------------------------------------------------------------------------------
-[numthreads(8, 8, 1)] void BuildTransmittance(uint3 id : SV_DispatchThreadID) {
+[numthreads(8, 8, 1)]
+void BuildTransmittance(uint3 id : SV_DispatchThreadID)
+{
     if (any(id.xy >= kTransmittanceLutSize))
     {
         return;
@@ -65,64 +69,77 @@ float2 SunOpticalDepth(float3 position, float3 sun)
     float radius, mu;
     TransmittanceLutParameters((id.xy + 0.5f) / float2(kTransmittanceLutSize), radius, mu);
     float3 origin = float3(0, radius, 0);
-    float3 direction = float3(sqrt(saturate(1 - mu * mu)), mu, 0);
+    float3 direction = float3(sqrt(saturate(1.0f - mu * mu)), mu, 0);
     float distance = max(RaySphere(origin, direction, kLutAtmosphereRadius).y, 0.0f);
-    const int steps = 64;
-    float stepLength = distance / steps;
-    float2 depth = 0;
+    // 2次分布で低高度の密な大気層を細かく積分する。
+    const int steps = 48;
+    float3 depth = 0.0f;
     [loop] for (int index = 0; index < steps; ++index)
     {
-        depth += Density(origin + direction * ((index + 0.5f) * stepLength)) * stepLength;
+        float t0 = (float)index / (float)steps;
+        float t1 = (float)(index + 1) / (float)steps;
+        float d0 = t0 * t0 * distance;
+        float d1 = t1 * t1 * distance;
+        float segmentLength = d1 - d0;
+        float midDistance = 0.5f * (d0 + d1);
+        depth += Density(origin + direction * midDistance) * segmentLength;
     }
-    OutputDepth[id.xy] = depth;
+    OutputDepth[id.xy] = float4(depth, 0.0f);
 }
 
-    // ---------------------------------------------------------------------------------------------
-    [numthreads(8, 8, 1)] void BuildMultiScatter(uint3 id : SV_DispatchThreadID)
+// ---------------------------------------------------------------------------------------------
+[numthreads(8, 8, 1)]
+void BuildMultiScatter(uint3 id : SV_DispatchThreadID)
 {
     if (any(id.xy >= kMultiScatterLutSize))
     {
         return;
     }
     float2 uv = id.xy / (float2(kMultiScatterLutSize) - 1.0f);
-    float sunCos = uv.x * 2 - 1;
+    float sunCos = uv.x * 2.0f - 1.0f;
     float radius = kLutGroundRadius + max(uv.y * (kLutAtmosphereRadius - kLutGroundRadius), 10.0f);
     float3 origin = float3(0, radius, 0);
-    float3 sun = float3(sqrt(saturate(1 - sunCos * sunCos)), sunCos, 0);
-    float3 betaRayleigh, betaMie;
-    Betas(betaRayleigh, betaMie);
+    float3 sun = float3(sqrt(saturate(1.0f - sunCos * sunCos)), sunCos, 0);
+    float3 betaRayleigh, betaMieScatter, betaMieExtinction, betaOzone;
+    Betas(betaRayleigh, betaMieScatter, betaMieExtinction, betaOzone);
     const float isotropicPhase = 1.0f / (4.0f * kLutPi);
-    const uint directionsPerAxis = 8;
-    const int steps = 20;
-    float3 secondOrder = 0;
-    float3 transfer = 0;
-    [loop] for (uint sample = 0; sample < directionsPerAxis * directionsPerAxis; ++sample)
+    const uint directionCount = 64;
+    const float goldenAngle = 2.39996323f;
+    const int steps = 16;
+    float3 secondOrder = 0.0f;
+    float3 transfer = 0.0f;
+    [loop] for (uint sample = 0; sample < directionCount; ++sample)
     {
-        // 球面方向を一様に層別サンプリングする。
-        float2 cell = (float2(sample % directionsPerAxis, sample / directionsPerAxis) + 0.5f) / directionsPerAxis;
-        float cosTheta = 1 - 2 * cell.y;
-        float sinTheta = sqrt(saturate(1 - cosTheta * cosTheta));
-        float phi = 2 * kLutPi * cell.x;
+        // フィボナッチ球面格子で極付近の偏りを防ぎ、等方的な多重散乱の精度を高める。
+        float cosTheta = 1.0f - 2.0f * ((sample + 0.5f) / (float)directionCount);
+        float sinTheta = sqrt(saturate(1.0f - cosTheta * cosTheta));
+        float phi = goldenAngle * (float)sample;
         float3 direction = float3(sinTheta * cos(phi), cosTheta, sinTheta * sin(phi));
         float groundDistance = RaySphere(origin, direction, kLutGroundRadius).x;
-        bool hitsGround = groundDistance > 0;
+        bool hitsGround = groundDistance > 0.0f;
         float distance = hitsGround ? groundDistance : max(RaySphere(origin, direction, kLutAtmosphereRadius).y, 0.0f);
-        float stepLength = distance / steps;
-        float3 throughput = 1;
-        float3 luminance = 0;
-        float3 multiScatterAsOne = 0;
+        float3 throughput = 1.0f;
+        float3 luminance = 0.0f;
+        float3 multiScatterAsOne = 0.0f;
         [loop] for (int index = 0; index < steps; ++index)
         {
-            float3 position = origin + direction * ((index + 0.5f) * stepLength);
-            float2 density = Density(position);
-            float3 scattering = betaRayleigh * density.x + betaMie * density.y;
-            float3 extinction = max(scattering, 1e-9f);
+            float t0 = (float)index / (float)steps;
+            float t1 = (float)(index + 1) / (float)steps;
+            float d0 = t0 * t0 * distance;
+            float d1 = t1 * t1 * distance;
+            float stepLength = d1 - d0;
+            float3 position = origin + direction * (0.5f * (d0 + d1));
+            float3 density = Density(position);
+            float3 scattering = betaRayleigh * density.x + betaMieScatter * density.y;
+            float3 extinction =
+                max(betaRayleigh * density.x + betaMieExtinction * density.y + betaOzone * density.z, 1e-9f);
             float3 stepTransmittance = exp(-extinction * stepLength);
-            float3 sunTransmittance = 0;
-            if (RaySphere(position, sun, kLutGroundRadius).x <= 0)
+            float3 sunTransmittance = 0.0f;
+            if (RaySphere(position, sun, kLutGroundRadius).x <= 0.0f)
             {
-                float2 sunDepth = SunOpticalDepth(position, sun);
-                sunTransmittance = exp(-betaRayleigh * sunDepth.x - betaMie * sunDepth.y);
+                float3 sunDepth = SunOpticalDepth(position, sun);
+                sunTransmittance =
+                    exp(-betaRayleigh * sunDepth.x - betaMieExtinction * sunDepth.y - betaOzone * sunDepth.z);
             }
             float3 source = sunTransmittance * scattering * isotropicPhase;
             float3 integrated = (source - source * stepTransmittance) / extinction;
@@ -134,22 +151,25 @@ float2 SunOpticalDepth(float3 position, float3 sun)
         {
             float3 groundPoint = origin + direction * groundDistance;
             float3 groundNormal = normalize(groundPoint);
-            float2 sunDepth = SunOpticalDepth(groundPoint, sun);
-            float3 sunTransmittance = exp(-betaRayleigh * sunDepth.x - betaMie * sunDepth.y);
+            float3 sunDepth = SunOpticalDepth(groundPoint, sun);
+            float3 sunTransmittance =
+                exp(-betaRayleigh * sunDepth.x - betaMieExtinction * sunDepth.y - betaOzone * sunDepth.z);
             luminance += throughput * sunTransmittance * saturate(dot(groundNormal, sun)) * Parameters.z / kLutPi;
         }
         secondOrder += luminance;
         transfer += multiScatterAsOne;
     }
-    const float sampleWeight = 4.0f * kLutPi / (directionsPerAxis * directionsPerAxis);
+    const float sampleWeight = 4.0f * kLutPi / (float)directionCount;
     float3 inScattered = secondOrder * sampleWeight * isotropicPhase;
     float3 multiScatterAs1 = transfer * sampleWeight * isotropicPhase;
     float3 psi = inScattered / max(1.0f - multiScatterAs1, 0.001f);
-    Output0[id.xy] = float4(psi, 1);
+    Output0[id.xy] = float4(psi, 1.0f);
 }
 
 // ---------------------------------------------------------------------------------------------
-[numthreads(8, 8, 1)] void BuildSkyView(uint3 id : SV_DispatchThreadID) {
+[numthreads(8, 8, 1)]
+void BuildSkyView(uint3 id : SV_DispatchThreadID)
+{
     if (any(id.xy >= kSkyViewLutSize))
     {
         return;
@@ -160,48 +180,55 @@ float2 SunOpticalDepth(float3 position, float3 sun)
     float3 direction = SkyViewLutDirection(float2(id.xy), sun, origin.y);
     float endDistance = max(RaySphere(origin, direction, kLutAtmosphereRadius).y, 0.0f);
     float groundDistance = RaySphere(origin, direction, kLutGroundRadius).x;
-    if (groundDistance > 0)
+    if (groundDistance > 0.0f)
     {
         endDistance = min(endDistance, groundDistance);
     }
-    float3 betaRayleigh, betaMie;
-    Betas(betaRayleigh, betaMie);
+    float3 betaRayleigh, betaMieScatter, betaMieExtinction, betaOzone;
+    Betas(betaRayleigh, betaMieScatter, betaMieExtinction, betaOzone);
 
-    const int steps = 32;
-    float stepDistance = endDistance / steps;
-    float2 viewDepth = 0;
-    float3 rayleigh = 0;
-    float3 mie = 0;
-    float3 multiple = 0;
-    [loop] for (int index = 0; index < steps; ++index)
-    {
-        float3 position = origin + direction * ((index + 0.5f) * stepDistance);
-        float2 localDepth = Density(position) * stepDistance;
-        viewDepth += localDepth * 0.5f;
-        float3 viewTransmission = exp(-betaRayleigh * viewDepth.x - betaMie * viewDepth.y);
-        float radius = length(position);
-        if (RaySphere(position, sun, kLutGroundRadius).x <= 0)
-        {
-            float2 sunDepth = SunOpticalDepth(position, sun);
-            float2 totalDepth = viewDepth + sunDepth;
-            float3 transmission = exp(-betaRayleigh * totalDepth.x - betaMie * totalDepth.y);
-            rayleigh += localDepth.x * transmission;
-            mie += localDepth.y * transmission;
-        }
-        // 多重散乱は全方向から到来するため、惑星による影を適用しない。
-        float3 psi =
-            MultiScatterLut.SampleLevel(LinearClamp, MultiScatterLutUv(radius, dot(position / radius, sun)), 0).rgb;
-        multiple += (betaRayleigh * localDepth.x + betaMie * localDepth.y) * psi * viewTransmission;
-        viewDepth += localDepth * 0.5f;
-    }
     float cosine = dot(direction, sun);
     float rayleighPhase = 3.0f / (16.0f * kLutPi) * (1.0f + cosine * cosine);
-    float g = clamp(Coefficients.w, -0.95f, 0.95f);
-    float g2 = g * g;
-    float denominator = max(1.0f + g2 - 2.0f * g * cosine, 0.0001f);
-    float miePhase = (1.0f - g2) / (4.0f * kLutPi * denominator * sqrt(denominator));
-    float3 scatter =
-        rayleigh * betaRayleigh * rayleighPhase + mie * betaMie * miePhase + multiple * max(Parameters.y, 0.0f);
-    Output0[id.xy] = float4(scatter, 1);
-    Output1[id.xy] = float4(exp(-betaRayleigh * viewDepth.x - betaMie * viewDepth.y), 1);
+    float miePhase = CornetteShanksMiePhase(cosine, Coefficients.w);
+    float multiScatterStrength = max(Parameters.y, 0.0f);
+
+    // 2次分布 24 ステップ + ステップ内解析積分により、従来の均等 32 ステップより低コストかつ地平線のバンディングを抑える。
+    const int steps = 24;
+    float3 throughput = 1.0f;
+    float3 scatter = 0.0f;
+    [loop] for (int index = 0; index < steps; ++index)
+    {
+        float t0 = (float)index / (float)steps;
+        float t1 = (float)(index + 1) / (float)steps;
+        float d0 = t0 * t0 * endDistance;
+        float d1 = t1 * t1 * endDistance;
+        float stepDistance = d1 - d0;
+        float3 position = origin + direction * (0.5f * (d0 + d1));
+        float3 density = Density(position);
+        float3 rayleighScatter = betaRayleigh * density.x;
+        float3 mieScatter = betaMieScatter * density.y;
+        float3 totalScatter = rayleighScatter + mieScatter;
+        float3 extinction = max(rayleighScatter + betaMieExtinction * density.y + betaOzone * density.z, 1e-9f);
+        float3 stepTransmittance = exp(-extinction * stepDistance);
+
+        float3 inScatter = 0.0f;
+        if (RaySphere(position, sun, kLutGroundRadius).x <= 0.0f)
+        {
+            float3 sunDepth = SunOpticalDepth(position, sun);
+            float3 sunTransmittance =
+                exp(-betaRayleigh * sunDepth.x - betaMieExtinction * sunDepth.y - betaOzone * sunDepth.z);
+            inScatter += (rayleighScatter * rayleighPhase + mieScatter * miePhase) * sunTransmittance;
+        }
+        // 多重散乱は全方向から到来するため、惑星による影を適用しない。
+        float radius = length(position);
+        float3 psi =
+            MultiScatterLut.SampleLevel(LinearClamp, MultiScatterLutUv(radius, dot(position / radius, sun)), 0).rgb;
+        inScatter += totalScatter * psi * multiScatterStrength;
+
+        float3 integrated = (inScatter - inScatter * stepTransmittance) / extinction;
+        scatter += throughput * integrated;
+        throughput *= stepTransmittance;
+    }
+    Output0[id.xy] = float4(scatter, 1.0f);
+    Output1[id.xy] = float4(throughput, 1.0f);
 }

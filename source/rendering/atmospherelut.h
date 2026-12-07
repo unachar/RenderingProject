@@ -115,7 +115,7 @@ class AtmosphereLut final
             }
         }
 
-        if (!CreateLut(s_TransmittanceLut, 256, 64, DXGI_FORMAT_R32G32_FLOAT, L"Atmosphere Transmittance LUT") ||
+        if (!CreateLut(s_TransmittanceLut, 256, 64, DXGI_FORMAT_R32G32B32A32_FLOAT, L"Atmosphere Transmittance LUT") ||
             !CreateLut(s_MultiScatterLut, 32, 32, DXGI_FORMAT_R16G16B16A16_FLOAT, L"Atmosphere MultiScattering LUT"))
         {
             return Fail("LUT textures");
@@ -168,7 +168,9 @@ class AtmosphereLut final
         WriteSrv(nullptr, EngineCpu(kFrames * 2));
         WriteSrv(nullptr, EngineCpu(kFrames * 2 + 1));
         s_TransmittanceBuilt = false;
+        s_HasValidSkySlot = false;
         s_LastSignature = 0;
+        s_LastSkySignature = 0;
         s_Available = true;
         WriteGraphicsLog(
             "AtmosphereLut: initialized (transmittance 256x64, multiple scattering 32x32, sky view 192x108)\n");
@@ -188,6 +190,8 @@ class AtmosphereLut final
         AsyncCompute::WaitIdle();
         s_Available = false;
         s_Valid = false;
+        s_HasValidSkySlot = false;
+        s_LastSkySignature = 0;
         s_Root.Reset();
         s_Transmittance.Reset();
         s_MultiScatter.Reset();
@@ -228,11 +232,44 @@ class AtmosphereLut final
         } constants{};
 
         const XMFLOAT3 sun = ResolveSkySunDirection();
+        // カメラ高度を 0.5m 単位へ量子化し、微小揺らぎによる不要な SkyView LUT 再構築を抑える。
+        const float quantizedAltitude = floorf((std::max)(CameraAltitude(), 2.0f) * 2.0f + 0.5f) * 0.5f;
         constants.SunDirection = {sun.x, sun.y, sun.z, 0.0f};
         constants.Coefficients = {(std::max)(0.0f, air.RayleighStrength), (std::max)(0.0f, air.MieStrength),
                                   (std::max)(0.0f, air.Density), std::clamp(air.MieG, -0.95f, 0.95f)};
-        constants.Parameters = {CameraAltitude(), (std::max)(0.0f, s_Settings.MultipleScattering),
+        constants.Parameters = {quantizedAltitude, (std::max)(0.0f, s_Settings.MultipleScattering),
                                 std::clamp(s_Settings.GroundAlbedo, 0.0f, 1.0f), 0.0f};
+
+        auto hashFloat = [](uint64_t hash, float value) {
+            uint32_t bits = 0;
+            memcpy(&bits, &value, sizeof(bits));
+            return (hash ^ bits) * 1099511628211ull;
+        };
+
+        // 多重散乱は大気係数と地表アルベドだけに依存する。
+        uint64_t signature = 1469598103934665603ull;
+        const float keys[] = {constants.Coefficients.x, constants.Coefficients.y, constants.Coefficients.z,
+                              constants.Parameters.z};
+        for (float key : keys)
+        {
+            signature = hashFloat(signature, key);
+        }
+        uint64_t skySignature = signature;
+        const float skyKeys[] = {constants.SunDirection.x, constants.SunDirection.y, constants.SunDirection.z,
+                                 constants.Coefficients.w, constants.Parameters.x,   constants.Parameters.y};
+        for (float key : skyKeys)
+        {
+            skySignature = hashFloat(skySignature, key);
+        }
+        const bool buildTransmittance = !s_TransmittanceBuilt;
+        const bool buildMultiScatter = buildTransmittance || signature != s_LastSignature;
+        // 太陽方向・カメラ高度・大気パラメーターが変わっていないフレームは既存の SkyView LUT を再利用する。
+        if (!buildTransmittance && !buildMultiScatter && s_HasValidSkySlot && skySignature == s_LastSkySignature)
+        {
+            s_Valid = true;
+            return;
+        }
+
         void* mapped = nullptr;
         const D3D12_RANGE noRead{0, 0};
         if (FAILED(s_Constants->Map(0, &noRead, &mapped)))
@@ -241,19 +278,6 @@ class AtmosphereLut final
         }
         memcpy(static_cast<BYTE*>(mapped) + slot * 256, &constants, sizeof(constants));
         s_Constants->Unmap(0, nullptr);
-
-        // 多重散乱は大気係数と地表アルベドだけに依存する。
-        uint64_t signature = 1469598103934665603ull;
-        const float keys[] = {constants.Coefficients.x, constants.Coefficients.y, constants.Coefficients.z,
-                              constants.Parameters.z};
-        for (float key : keys)
-        {
-            uint32_t bits;
-            memcpy(&bits, &key, 4);
-            signature = (signature ^ bits) * 1099511628211ull;
-        }
-        const bool buildTransmittance = !s_TransmittanceBuilt;
-        const bool buildMultiScatter = buildTransmittance || signature != s_LastSignature;
 
         auto recordLuts = [&](ID3D12GraphicsCommandList* list, bool async) {
             ID3D12DescriptorHeap* heaps[] = {s_Heap.Get()};
@@ -333,6 +357,8 @@ class AtmosphereLut final
             }
             s_TransmittanceBuilt = true;
             s_LastSignature = signature;
+            s_LastSkySignature = skySignature;
+            s_HasValidSkySlot = true;
             s_Slot = slot;
             s_Valid = true;
             s_LastAsync = true;
@@ -365,6 +391,8 @@ class AtmosphereLut final
         }
         s_TransmittanceBuilt = true;
         s_LastSignature = signature;
+        s_LastSkySignature = skySignature;
+        s_HasValidSkySlot = true;
         s_Slot = slot;
         s_Valid = true;
         s_LastAsync = async;
@@ -420,9 +448,11 @@ class AtmosphereLut final
     static constexpr UINT kRegionCount = 2 + kFrames;
 
     static inline Settings s_Settings{};
-    static inline bool s_Available = false, s_Valid = false, s_TransmittanceBuilt = false, s_LastAsync = false;
+    static inline bool s_Available = false, s_Valid = false, s_TransmittanceBuilt = false, s_LastAsync = false,
+                       s_HasValidSkySlot = false;
     static inline UINT s_Slot = 0, s_Increment = 0;
     static inline uint64_t s_LastSignature = 0;
+    static inline uint64_t s_LastSkySignature = 0;
     static inline ComPtr<ID3D12Device> s_Device;
     static inline ComPtr<ID3D12DescriptorHeap> s_EngineHeap, s_Heap;
     static inline ComPtr<ID3D12RootSignature> s_Root;
@@ -511,13 +541,13 @@ class AtmosphereLut final
         desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
         desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
         desc.Texture2D.MipLevels = 1;
-        desc.Format = DXGI_FORMAT_R32G32_FLOAT;
+        desc.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
         s_Device->CreateShaderResourceView(srv0, &desc, LocalCpu(base + 0));
         desc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
         s_Device->CreateShaderResourceView(srv1, &desc, LocalCpu(base + 1));
         WriteUav(uav0, DXGI_FORMAT_R16G16B16A16_FLOAT, LocalCpu(base + 2));
         WriteUav(uav1, DXGI_FORMAT_R16G16B16A16_FLOAT, LocalCpu(base + 3));
-        WriteUav(uavDepth, DXGI_FORMAT_R32G32_FLOAT, LocalCpu(base + 4));
+        WriteUav(uavDepth, DXGI_FORMAT_R32G32B32A32_FLOAT, LocalCpu(base + 4));
     }
 
     static void BindRegion(ID3D12GraphicsCommandList* list, UINT region)

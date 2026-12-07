@@ -619,8 +619,14 @@ void ApplyReflectionParallax(uint instance, ReflectionGeometry mesh, float3 p0, 
     normal = dot(mapped, mapped) > 1e-8f ? normalize(mapped) : normal;
 }
 
+#if defined(USE_SM610_RT_POSITIONS) && (USE_SM610_RT_POSITIONS != 0)
+float3 ShadeReflectionHit(uint instance, uint primitive, float2 barycentrics, float3 position, float3 incoming,
+                          bool diffuseOnly, uint randomSeed, BuiltInTrianglePositions objectPositions,
+                          out float3 surfaceDiffuse, out float3 surfaceNormal)
+#else
 float3 ShadeReflectionHit(uint instance, uint primitive, float2 barycentrics, float3 position, float3 incoming,
                           bool diffuseOnly, uint randomSeed, out float3 surfaceDiffuse, out float3 surfaceNormal)
+#endif
 {
     ReflectionGeometry mesh = ReflectionMeshes[instance];
     float3 weights = float3(1 - barycentrics.x - barycentrics.y, barycentrics);
@@ -649,11 +655,18 @@ float3 ShadeReflectionHit(uint instance, uint primitive, float2 barycentrics, fl
     [branch] if (mesh.Surface.z != 0u || mesh.Noise[1].Width != 0u || mesh.Noise[0].Width != 0u)
     {
         float3 corners[3];
+#if defined(USE_SM610_RT_POSITIONS) && (USE_SM610_RT_POSITIONS != 0)
+        // SM 6.10: BLAS から直接取得した三角形頂点を使い、頂点バッファからの位置ロード 3 回を省く。
+        corners[0] = mul(float4(objectPositions.p0, 1.0f), mesh.World).xyz;
+        corners[1] = mul(float4(objectPositions.p1, 1.0f), mesh.World).xyz;
+        corners[2] = mul(float4(objectPositions.p2, 1.0f), mesh.World).xyz;
+#else
         [unroll] for (uint c = 0; c < 3; ++c)
         {
             corners[c] = mul(float4(asfloat(SceneVertices[NonUniformResourceIndex(instance)].Load3(cornerOffset[c])), 1),
                              mesh.World).xyz;
         }
+#endif
         float hitDistance = length(position - ReflectionCamera.xyz);
         ApplyReflectionParallax(instance, mesh, corners[0], corners[1], corners[2], cornerUv[0], cornerUv[1],
                                 cornerUv[2], incoming, hitDistance, uv, normal, position, colorFootprint);
@@ -867,6 +880,15 @@ float3 ShadeReflectionHit(uint instance, uint primitive, float2 barycentrics, fl
     return radiance;
 }
 
+#if defined(USE_SM610_RT_POSITIONS) && (USE_SM610_RT_POSITIONS != 0)
+float3 ShadeReflectionHit(uint instance, uint primitive, float2 barycentrics, float3 position, float3 incoming,
+                          bool diffuseOnly, uint randomSeed, BuiltInTrianglePositions objectPositions)
+{
+    float3 surfaceDiffuse, surfaceNormal;
+    return ShadeReflectionHit(instance, primitive, barycentrics, position, incoming, diffuseOnly, randomSeed,
+                              objectPositions, surfaceDiffuse, surfaceNormal);
+}
+#else
 float3 ShadeReflectionHit(uint instance, uint primitive, float2 barycentrics, float3 position, float3 incoming,
                           bool diffuseOnly = false, uint randomSeed = 0)
 {
@@ -874,6 +896,7 @@ float3 ShadeReflectionHit(uint instance, uint primitive, float2 barycentrics, fl
     return ShadeReflectionHit(instance, primitive, barycentrics, position, incoming, diffuseOnly, randomSeed,
                               surfaceDiffuse, surfaceNormal);
 }
+#endif
 
 bool AdaptiveReflection(uint2 pixel, float depth, float3 position, float3 normal, float roughness,
                         bool checkerboard, out float4 signal)
@@ -1115,9 +1138,16 @@ bool AdaptiveReflection(uint2 pixel, float depth, float3 position, float3 normal
         float3 sampleRadiance;
         if (sampleHit)
         {
+#if defined(USE_SM610_RT_POSITIONS) && (USE_SM610_RT_POSITIONS != 0)
+            sampleRadiance = ShadeReflectionHit(
+                query.CommittedInstanceID(), query.CommittedPrimitiveIndex(), query.CommittedTriangleBarycentrics(),
+                ray.Origin + direction * sampleDistance, direction, false, seed * 7919u + 17u + sampleIndex * 104729u,
+                query.CommittedTriangleObjectPositions());
+#else
             sampleRadiance = ShadeReflectionHit(
                 query.CommittedInstanceID(), query.CommittedPrimitiveIndex(), query.CommittedTriangleBarycentrics(),
                 ray.Origin + direction * sampleDistance, direction, false, seed * 7919u + 17u + sampleIndex * 104729u);
+#endif
         }
         else
         {
@@ -1394,9 +1424,15 @@ float3 SampleEmissiveIrradiance(float3 position, float3 normal, uint seed, uint2
         // 二重加算を避けるため、発光は面積サンプリングで別に推定する。
         float3 hitPosition = ray.Origin + direction * hitDistance;
         float3 hitDiffuse, hitNormal;
+#if defined(USE_SM610_RT_POSITIONS) && (USE_SM610_RT_POSITIONS != 0)
+        incoming = ShadeReflectionHit(query.CommittedInstanceID(), query.CommittedPrimitiveIndex(),
+                                      query.CommittedTriangleBarycentrics(), hitPosition, direction, true, seed,
+                                      query.CommittedTriangleObjectPositions(), hitDiffuse, hitNormal);
+#else
         incoming = ShadeReflectionHit(query.CommittedInstanceID(), query.CommittedPrimitiveIndex(),
                                       query.CommittedTriangleBarycentrics(), hitPosition, direction, true, seed,
                                       hitDiffuse, hitNormal);
+#endif
         secondaryNormal = hitNormal;
         // 追加の反射：ヒット面でキャッシュした間接放射照度（radiance = albedo/pi * E）。
         float3 cachedIrradiance;
