@@ -954,6 +954,10 @@ namespace
         }
         const auto* displacement = displacementRuntime ? &displacementRuntime->Editing : nullptr;
         const int texture = displacementRuntime ? displacementRuntime->DisplacementTextureDescriptor : -1;
+        if (texture >= 0)
+        {
+            TextureManager::TouchTexture(texture);
+        }
         UINT residentMip = 0;
         UINT64 textureContentRevision = 0;
         auto heightMap = texture >= 0

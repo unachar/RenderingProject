@@ -982,16 +982,14 @@ namespace
             TrackSettingsEdit(document, before, changed);
         }
         {
-            const MaterialGraphSettings before = settings;
-            const bool changed = ImGui::Checkbox("超解像をリアルタイム計算", &settings.RealtimeDetail);
-            ImGui::SetItemTooltip("近づいてピクセルが高さマップのテクセルより細かくなったら、Displacement に繋いだ式を\n"
-                                  "ピクセルごとに評価して法線を作ります（合成の細部の代わりに、式の本物の起伏が出る）\n"
+            settings.RealtimeDetail = true;
+            ImGui::TextDisabled("超解像のリアルタイム計算: 常時有効");
+            ImGui::SetItemTooltip("ベイク解像度の粗さが目立ち始める中近景から、Displacement に繋いだ式を\n"
+                                  "ピクセルごとに評価して本物の起伏の法線を作ります（非チャンク Plane にも対応）\n"
                                   "・頂点の形とテクスチャベイクは今までどおり（高さマップの解像度で決まる）\n"
-                                  "・式は 1 ピクセルあたり 3〜9 回評価します（近景だけ。遠景では評価しない）\n"
                                   "・効き始める距離は Mesh Shader ウィンドウの Super resolution distance で調整できます\n"
-                                  "・チャンク Plane（GPU 駆動）のみ。このマテリアルは専用シェーダーを使いません");
-            TrackSettingsEdit(document, before, changed);
-            const auto* runtime = settings.RealtimeDetail ? MaterialManager::FindRuntime(material) : nullptr;
+                                  "・手続き式を Displacement に繋いだマテリアルは専用シェーダーを使いません");
+            const auto* runtime = MaterialManager::FindRuntime(material);
             if (runtime && !runtime->DetailProgramStatus.empty())
             {
                 ImGui::TextColored(ImVec4(1.0f, 0.7f, 0.3f, 1.0f), "%s", runtime->DetailProgramStatus.c_str());

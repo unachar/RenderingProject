@@ -874,6 +874,10 @@ void GpuScene::Execute(ID3D12GraphicsCommandList* commands)
                 TextureManager::TouchTexture(descriptor);
             }
         }
+        if (runtime.DisplacementTextureDescriptor >= 0)
+        {
+            TextureManager::TouchTexture(runtime.DisplacementTextureDescriptor);
+        }
         if (runtime.Revision != record.Revision)
         {
             scene.Materials[record.Index] = MaterialBindings::BuildGpuSceneMaterial(runtime.Binding);

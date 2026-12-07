@@ -405,8 +405,8 @@ struct MaterialGraphSettings
     // ソリッドテクスチャ / ノイズが UV に依存せず継ぎ目なく貼られる。対応外のノードがあるとベイクに戻る
     bool RuntimeEvaluation = true;
     // 超解像のリアルタイム計算：ピクセルがベイクした高さマップのテクセルより細かくなる帯域で、Displacement に繋いだ式を
-    // ピクセルごとに評価して法線を作る（合成の細部の代わりに本物の起伏）。チャンク Plane（GPU 駆動）のみ
-    bool RealtimeDetail = false;
+    // ピクセルごとに評価して法線を作る（合成の細部の代わりに本物の起伏）。静的な式が接続されていれば常時有効
+    bool RealtimeDetail = true;
     int SolidSpace = 0; // ソリッドテクスチャ / ノイズの既定の座標：0 オブジェクト空間 / 1 ワールド空間
     // ---- ポストプロセス（UE の Material Domain / Blendable Location）
     int Domain = 0;            // MaterialGraphDomain

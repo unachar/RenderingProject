@@ -1223,7 +1223,7 @@ void GPUDrivenRenderer::Draw(ID3D12GraphicsCommandList* commands)
             list->SetGraphicsRoot32BitConstants(5, 3, textureLimits, 0);
             {
                 uint32_t detail[TerrainDetailSettings::kConstantCount];
-                TerrainDetailSettings::Get().Pack(detail);
+                TerrainDetailSettings::Get().Pack(detail, RenderConfiguration::GetResolutionScale());
                 list->SetGraphicsRoot32BitConstants(5, TerrainDetailSettings::kConstantCount, detail, 4);
             }
             list->SetGraphicsRootConstantBufferView(12, LightingResources::GetCurrentLightConstantBufferAddress());
@@ -1795,7 +1795,7 @@ namespace
                                GPUVisibility::ShadingDebugMode(), rate ? 1u : 0u};
         commands->SetComputeRoot32BitConstants(5, 4, limits, 0);
         uint32_t detail[TerrainDetailSettings::kConstantCount];
-        TerrainDetailSettings::Get().Pack(detail);
+        TerrainDetailSettings::Get().Pack(detail, RenderConfiguration::GetResolutionScale());
         commands->SetComputeRoot32BitConstants(5, TerrainDetailSettings::kConstantCount, detail, 4);
         commands->SetComputeRootConstantBufferView(12, LightingResources::GetCurrentLightConstantBufferAddress());
     }
@@ -2191,7 +2191,7 @@ namespace
                                           GPUVisibility::ShadingDebugMode()};
         commands->SetGraphicsRoot32BitConstants(5, 3, textureLimits, 0);
         uint32_t detail[TerrainDetailSettings::kConstantCount];
-        TerrainDetailSettings::Get().Pack(detail);
+        TerrainDetailSettings::Get().Pack(detail, RenderConfiguration::GetResolutionScale());
         commands->SetGraphicsRoot32BitConstants(5, TerrainDetailSettings::kConstantCount, detail, 4);
         commands->SetGraphicsRootConstantBufferView(12, LightingResources::GetCurrentLightConstantBufferAddress());
         commands->SetGraphicsRootDescriptorTable(11, uavTable);

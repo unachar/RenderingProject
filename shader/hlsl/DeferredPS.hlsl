@@ -80,73 +80,117 @@ float3 ApplySceneDisplacementNormal(uint materialID, uint instanceID, float3 nor
     const float time = 0;
 #endif
     const GPUInstanceData sceneInstance = gSceneInstances[instanceID];
-    if (useTerrainDetail && (sceneInstance.Flags & GPU_INSTANCE_CHUNK_PLANE) != 0u)
+    const bool isChunkPlane = (sceneInstance.Flags & GPU_INSTANCE_CHUNK_PLANE) != 0u;
+    const bool isFlatPlane =
+        sceneInstance.LocalExtents.y <= 1e-4f && sceneInstance.LocalExtents.x > 0.0f && sceneInstance.LocalExtents.z > 0.0f;
+
+    // 実行時に調整できる値（TerrainDetailSettings。b5 のルート定数）
+    DisplacementDetailParams config;
+    config.Flags = DetailFlags | 1u;
+    config.Fbm = DetailFbm;
+    config.Gully = DetailGully;
+    config.Tiled = DetailTiled;
+    config.TiledScale = DetailTiledScale;
+    config.Cavity = DetailCavity;
+    config.ShadowSteps = DetailShadowSteps;
+    config.ShadowStrength = DetailShadowStrength;
+    config.DistanceScale = DetailDistanceScale;
+
+    if (useTerrainDetail && (isChunkPlane || isFlatPlane))
     {
-        // チャンク Plane：頂点（メッシュシェーダーのテッセレーション）で表せない細部をピクセルで足す。
-        // 六角タイリングのワールド連続な高さ勾配、近づいたときの Catmull-Rom と微細な起伏（DisplacementDetail.hlsli）
-        const float4 detail0 = float4(displacement.x, displacement.y,
-                                      frac(displacement.zw * time) + GpuInstanceChunkUvOffset(sceneInstance));
+        // チャンク / 非チャンク Plane 共用：頂点で表せない細部をピクセルの Catmull-Rom・超解像で補う。
+        float2 uvOffset = frac(displacement.zw * time);
+        if (isChunkPlane)
+        {
+            uvOffset += GpuInstanceChunkUvOffset(sceneInstance);
+        }
+        const float4 detail0 = float4(displacement.x, displacement.y, uvOffset);
         const float4 detail1 = float4(2.0f * sceneInstance.LocalExtents.x, 2.0f * sceneInstance.LocalExtents.z, 1.0f, 0.0f);
-        // 実行時に調整できる値（TerrainDetailSettings。b5 のルート定数）
-        DisplacementDetailParams config;
-        config.Flags = DetailFlags;
-        config.Fbm = DetailFbm;
-        config.Gully = DetailGully;
-        config.Tiled = DetailTiled;
-        config.TiledScale = DetailTiledScale;
-        config.Cavity = DetailCavity;
-        config.ShadowSteps = DetailShadowSteps;
-        config.ShadowStrength = DetailShadowStrength;
-        config.DistanceScale = DetailDistanceScale;
         // 超解像のリアルタイム計算に使う式のプログラム（テクスチャ表の番号 + 1、0 = なし）
         const uint realtimeProgram = LoadSceneRealtimeDetailProgram(gSceneMaterials, materialID);
         float2 occlusion = float2(1.0f, 1.0f);
 #ifdef POM_HAS_MAIN_LIGHT
         const float3 planeNormal = EvaluateDisplacementPlaneSurface(
             normal, uv, duvdx, duvdy, g_SamplerState, detail0, detail1, sceneInstance.World,
-            PomMainLightDirection(worldPos), true, config, realtimeProgram, occlusion);
+            PomMainLightDirection(worldPos), true, config, realtimeProgram, occlusion, isChunkPlane);
 #else
         const float3 planeNormal = EvaluateDisplacementPlaneSurface(
             normal, uv, duvdx, duvdy, g_SamplerState, detail0, detail1, sceneInstance.World,
-            float3(0.0f, 1.0f, 0.0f), false, config, realtimeProgram, occlusion);
+            float3(0.0f, 1.0f, 0.0f), false, config, realtimeProgram, occlusion, isChunkPlane);
 #endif
         g_DisplacementCavity = occlusion.x;
         g_DisplacementSelfShadow = occlusion.y;
+        float localBaseHeight = sceneInstance.LocalCenter.y;
+        if (isChunkPlane)
+        {
+            localBaseHeight = 0.0f;
+        }
         g_DisplacementRayLift = DisplacementPlaneRayLift(uv, duvdx, duvdy, g_SamplerState, detail0, detail1,
-                                                         sceneInstance.World, worldPos, cameraPos);
+                                                         sceneInstance.World, worldPos, cameraPos, isChunkPlane,
+                                                         localBaseHeight);
         return planeNormal;
     }
     uv += frac(displacement.zw * time);
-    const bool isFlatPlane =
-        sceneInstance.LocalExtents.y <= 1e-4f && sceneInstance.LocalExtents.x > 0.0f && sceneInstance.LocalExtents.z > 0.0f;
-    if (useTerrainDetail && isFlatPlane)
-    {
-        const float4 planeDetail0 = float4(displacement.x, displacement.y, 0.0f, 0.0f);
-        const float4 planeDetail1 =
-            float4(2.0f * sceneInstance.LocalExtents.x, 2.0f * sceneInstance.LocalExtents.z, 1.0f, 0.0f);
-        g_DisplacementRayLift = DisplacementPlaneRayLift(uv, duvdx, duvdy, g_SamplerState, planeDetail0, planeDetail1,
-                                                         sceneInstance.World, worldPos, cameraPos, false,
-                                                         sceneInstance.LocalCenter.y);
-    }
     Texture2D heightMap = LoadMaterialTexture((uint)displacement.x);
     uint width, height, mips;
     heightMap.GetDimensions(0, width, height, mips);
     const float2 size = float2(max(width, 1u), max(height, 1u));
+    const float maxLod = (float)max(mips, 1u) - 1.0f;
     const float2 footprintX = duvdx * size;
     const float2 footprintY = duvdy * size;
-    const float lod = clamp(0.5f * log2(max(max(dot(footprintX, footprintX), dot(footprintY, footprintY)), 1e-8f)),
-                            0.0f, (float)max(mips, 1u) - 1.0f);
+    float rawLod = 0.0f;
+    const float detailLod = ComputeDisplacementDetailLod(footprintX, footprintY, rawLod);
+    const float lod = clamp(rawLod, 0.0f, maxLod);
     const float2 texel = exp2(lod) / size;
-    const float hu0 = heightMap.SampleLevel(g_SamplerState, uv - float2(texel.x, 0), lod).r;
-    const float hu1 = heightMap.SampleLevel(g_SamplerState, uv + float2(texel.x, 0), lod).r;
-    const float hv0 = heightMap.SampleLevel(g_SamplerState, uv - float2(0, texel.y), lod).r;
-    const float hv1 = heightMap.SampleLevel(g_SamplerState, uv + float2(0, texel.y), lod).r;
+    float2 heightGradient = float2(0.0f, 0.0f);
+    if (useTerrainDetail)
+    {
+        const float bandLod = detailLod - log2(max(config.DistanceScale, 1.0f));
+        const bool cubic = bandLod < 1.0f;
+        float deltaScale = 1.0f;
+        if (cubic)
+        {
+            deltaScale = lerp(0.5f, 1.0f, saturate(lod));
+        }
+        const float2 fineDelta = texel * deltaScale;
+        const float2 mipSize = max(floor(size / exp2(floor(lod))), float2(1.0f, 1.0f));
+        heightGradient =
+            DisplacementHeightGradientSized(heightMap, g_SamplerState, uv, fineDelta, lod, false, 0.5f, cubic, mipSize);
+        float realtimeWeight = 0.0f;
+#ifdef DISPLACEMENT_REALTIME_DETAIL
+        const uint realtimeProgram = LoadSceneRealtimeDetailProgram(gSceneMaterials, materialID);
+        [branch] if (realtimeProgram != 0u)
+        {
+            realtimeWeight = DisplacementBandWeight(bandLod, 2.0f);
+            [branch] if (realtimeWeight > 0.0f)
+            {
+                const float pixelUv = max(0.5f * exp2(detailLod) / max(size.x, size.y), 1e-6f);
+                const DisplacementHexState unusedState = (DisplacementHexState)0;
+                const float2 realtimeGradient =
+                    DisplacementRealtimeGradient(realtimeProgram, uv, unusedState, pixelUv, g_SamplerState,
+                                                 (config.Flags & 8u) != 0u, false);
+                heightGradient = lerp(heightGradient, realtimeGradient, realtimeWeight);
+            }
+        }
+#endif
+        heightGradient += DisplacementSuperResolution(heightMap, g_SamplerState, uv, size, heightGradient, true, false,
+                                                      0.5f, rawLod, detailLod, 0.0f, maxLod, 0.0f, config) *
+                          (1.0f - realtimeWeight);
+    }
+    else
+    {
+        const float hu0 = heightMap.SampleLevel(g_SamplerState, uv - float2(texel.x, 0), lod).r;
+        const float hu1 = heightMap.SampleLevel(g_SamplerState, uv + float2(texel.x, 0), lod).r;
+        const float hv0 = heightMap.SampleLevel(g_SamplerState, uv - float2(0, texel.y), lod).r;
+        const float hv1 = heightMap.SampleLevel(g_SamplerState, uv + float2(0, texel.y), lod).r;
+        heightGradient = float2(hu1 - hu0, hv1 - hv0) / (2.0f * texel);
+    }
     // 高さはオブジェクト空間の長さ。ワールドの拡大率（体積の 3 乗根）で近似して合わせる
     const float3x3 world = (float3x3)gSceneInstances[instanceID].World;
     const float worldScale = pow(max(abs(determinant(world)), 1e-12f), 1.0f / 3.0f);
     const float scale = displacement.y * worldScale;
-    const float dhdu = (hu1 - hu0) / (2.0f * texel.x) * scale;
-    const float dhdv = (hv1 - hv0) / (2.0f * texel.y) * scale;
+    const float dhdu = heightGradient.x * scale;
+    const float dhdv = heightGradient.y * scale;
     const float dhdx = dhdu * duvdx.x + dhdv * duvdx.y;
     const float dhdy = dhdu * duvdy.x + dhdv * duvdy.y;
     const float3 n = SafeNormalizeCommon(normal, float3(0.0f, 1.0f, 0.0f));

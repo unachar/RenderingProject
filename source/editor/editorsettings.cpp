@@ -1976,9 +1976,11 @@ bool ImGuiManager::PersistentSettings(ostream* output, const string& key, const 
     field("mesh_shader.ConeAxes", mesh_shader.ConeAxes, 0, 1);
     field("mesh_shader.Bias", mesh_shader.Bias, -1000000, 1000000);
     field("mesh_shader.MaxMeshlets", mesh_shader.MaxMeshlets, 1, 10000000);
-    // チャンク Plane のピクセル側の細部（Mesh Shader ウィンドウの Terrain Pixel Detail）。範囲は UI のスライダーと同じ
+    // ディスプレイスメント地形 Plane のピクセル側の細部（Mesh Shader ウィンドウの Terrain Pixel Detail）。
+    // 超解像は常時有効とし、古い設定ファイルの 0 では無効化しない。
     auto& terrainDetail = TerrainDetailSettings::Get();
     field("terrain_detail.SuperResolution", terrainDetail.SuperResolution, 0, 1);
+    terrainDetail.SuperResolution = true;
     field("terrain_detail.NeuralGradient", terrainDetail.NeuralGradient, 0, 1);
     field("terrain_detail.FbmStrength", terrainDetail.FbmStrength, 0, 2);
     field("terrain_detail.GullyStrength", terrainDetail.GullyStrength, 0, 2);

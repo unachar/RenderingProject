@@ -129,11 +129,32 @@ namespace
         return true;
     }
 
+    bool HasProceduralDisplacement(const MaterialGraph& graph)
+    {
+        const size_t displacementPin = static_cast<size_t>(MaterialOutputPin::Displacement);
+        for (const auto& node : graph.Nodes)
+        {
+            if (node.Kind == MaterialNodeKind::Output && displacementPin < node.InputPins.size())
+            {
+                const MaterialGraphLink* link = graph.InputLink(node.InputPins[displacementPin]);
+                const MaterialGraphNode* expression = nullptr;
+                if (link != nullptr)
+                {
+                    expression = graph.FindPinNode(link->SourcePin);
+                }
+                return expression != nullptr && expression->Kind != MaterialNodeKind::DisplacementMapping;
+            }
+        }
+        return false;
+    }
+
     bool Eligible(const MaterialGraph& graph)
     {
-        if (!graph.Settings.RuntimeEvaluation || graph.Settings.RealtimeDetail || graph.NeedsExpansion() ||
+        if (!graph.Settings.RuntimeEvaluation || HasProceduralDisplacement(graph) || graph.NeedsExpansion() ||
             graph.UsesCustomHlsl())
+        {
             return false;
+        }
         MaterialGraphEval::Topology topology;
         MaterialGraphEval::BuildTopology(graph, topology);
         for (size_t i = 0; i < graph.Nodes.size(); ++i)

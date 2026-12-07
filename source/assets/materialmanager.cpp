@@ -528,16 +528,13 @@ namespace
 
     // 超解像のリアルタイム計算：Material Output の Displacement に繋いだ式だけを VM プログラムにする。
     // エディターのディスプレイスメントのベイク（PrepareHeightNode）と同じく、グラフのコピーに Convert To Texture を
-    // 足して式を繋ぎ、そのノードを対象にコンパイルする（焼いた高さマップと同じ値が出る）
+    // 足して式を繋ぎ、そのノードを対象にコンパイルする（焼いた高さマップと同じ値が出る）。
+    // 静的な手続き式が Displacement に接続されていれば、設定フラグに依らず常時有効にする。
     void UpdateDetailProgram(MaterialRuntime& runtime, const MaterialGraph& graph, uint64_t frame)
     {
         runtime.DetailProgramStatus.clear();
-        if (!graph.Settings.RealtimeDetail)
+        const auto fail = [&](const std::string& message)
         {
-            DisableDetailProgram(runtime);
-            return;
-        }
-        const auto fail = [&](const std::string& message) {
             runtime.DetailProgramStatus = message;
             DisableDetailProgram(runtime);
         };
@@ -566,7 +563,8 @@ namespace
         const auto* expression = link ? source->FindPinNode(link->SourcePin) : nullptr;
         if (!expression || expression->Kind == MaterialNodeKind::DisplacementMapping)
         {
-            fail("超解像のリアルタイム計算：Displacement に Noise などの式を接続してください（高さマップの直結は対象外）");
+            // Displacement に手続き式が繋がっていないマテリアルでは静かに無効のままにする。
+            DisableDetailProgram(runtime);
             return;
         }
         if (source->UsesCustomHlsl(expression->Id))
@@ -591,6 +589,12 @@ namespace
         if (!program.Success)
         {
             fail(program.Error);
+            return;
+        }
+        if (program.UsesTime && graph.Settings.LiveUpdate)
+        {
+            // ライブ更新で毎フレーム動く変位（水面など）はベイク時刻に固定しない。
+            DisableDetailProgram(runtime);
             return;
         }
         if (runtime.DetailProgramActive && runtime.DetailProgramHash == program.Hash)

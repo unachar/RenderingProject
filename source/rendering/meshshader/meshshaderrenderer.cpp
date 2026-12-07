@@ -1,6 +1,7 @@
 #include "pch.h"
 #include "noisecachebindings.h"
 #include "meshshaderrenderer.h"
+#include "renderconfiguration.h"
 #include "renderersettings.h"
 #include "meshlets/meshletmanager.h"
 #include "graphicsdevice.h"
@@ -1048,7 +1049,7 @@ namespace MeshShaderRenderer
                 commands->SetGraphicsRoot32BitConstants(5, 3, limits, 0);
                 {
                     uint32_t detail[TerrainDetailSettings::kConstantCount];
-                    TerrainDetailSettings::Get().Pack(detail);
+                    TerrainDetailSettings::Get().Pack(detail, RenderConfiguration::GetResolutionScale());
                     commands->SetGraphicsRoot32BitConstants(5, TerrainDetailSettings::kConstantCount, detail, 4);
                 }
                 ID3D12Resource* resources[] = {MeshletManager::MeshletBuffer().Resource(),
@@ -1359,25 +1360,24 @@ namespace MeshShaderRenderer
     {
         auto& s = Data();
         {
-            // チャンク Plane（ディスプレイスメント地形）のピクセル側の細部。変更はすぐ反映される
+            // ディスプレイスメント地形 Plane のピクセル側の細部。変更はすぐ反映される
             auto& detail = TerrainDetailSettings::Get();
-            if (ImGui::CollapsingHeader("Terrain Pixel Detail (chunk plane)"))
+            detail.SuperResolution = true;
+            if (ImGui::CollapsingHeader("Terrain Pixel Detail (displacement plane)"))
             {
-                ImGui::Checkbox("Super resolution##TerrainDetail", &detail.SuperResolution);
-                ImGui::BeginDisabled(!detail.SuperResolution);
+                ImGui::TextDisabled("Super resolution: Always On");
                 ImGui::SliderFloat("fBm strength", &detail.FbmStrength, 0.0f, 2.0f);
                 ImGui::SliderFloat("Gully (erosion) strength", &detail.GullyStrength, 0.0f, 2.0f);
                 ImGui::SliderFloat("Tiled detail strength", &detail.TiledStrength, 0.0f, 2.0f);
                 ImGui::SliderFloat("Tiled detail scale", &detail.TiledScale, 2.0f, 32.0f, "%.2f");
-                // 対数スライダー：1 = 解像できる距離から（既定）、2 = 2 倍遠くから …
+                // 対数スライダー：1 = ナイキスト距離、4 = 既定（中近景から自然に超解像へ移行）
                 ImGui::SliderFloat("Super resolution distance", &detail.SuperResolutionDistance, 1.0f, 64.0f, "x%.2f",
                                    ImGuiSliderFlags_Logarithmic);
                 if (ImGui::IsItemHovered())
                 {
-                    ImGui::SetTooltip("超解像が効き始める距離の倍率。1 はピクセルが細部を解像できる距離（物理的に正しい）。\n"
-                                      "大きくするほど遠くから細部が出るが、遠景でちらつくことがある");
+                    ImGui::SetTooltip("超解像が効き始める距離の倍率（表示解像度基準。既定 x4.00）。\n"
+                                      "大きくするほど遠くから細部が出るが、上げすぎると遠景でちらつくことがある");
                 }
-                ImGui::EndDisabled();
                 ImGui::Checkbox("Micro cavity AO##TerrainDetail", &detail.Cavity);
                 ImGui::BeginDisabled(!detail.Cavity);
                 ImGui::SliderFloat("Cavity strength", &detail.CavityStrength, 0.0f, 4.0f);
