@@ -59,6 +59,8 @@ namespace
         vector<uint32_t> Clusters;
         uint64_t Revision = 0;
         uint64_t LastSeen = 0;
+        // 組み立て時にクラスター BLAS 用の展開位置（RayClusterPositions）を作ったか。設定が変わったら作り直す。
+        bool ClusterInputs = false;
     };
 
     struct BottomLevel
@@ -2023,11 +2025,11 @@ XMFLOAT4 g_PreviousShadowDistances{};
             WriteGraphicsLog("DXR: VG ray mesh assembly on CPU (disabled=%u)\n", static_cast<unsigned>(disabled));
             return false;
         }
-        // [0] 定数（ジョブ数） [1] ジョブ（t0） [2..4] 出力（u0 頂点 / u1 索引 / u2 展開位置） [5] 常駐ページ（t0, space2）
+        // [0] 定数（ジョブ数, 展開位置を書くか） [1] ジョブ（t0） [2..4] 出力（u0 頂点 / u1 索引 / u2 展開位置） [5] 常駐ページ（t0, space2）
         CD3DX12_DESCRIPTOR_RANGE pages;
         pages.Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, VirtualGeometryStreaming::MaximumSlots, 0, 2);
         CD3DX12_ROOT_PARAMETER parameters[6];
-        parameters[0].InitAsConstants(1, 0);
+        parameters[0].InitAsConstants(2, 0);
         parameters[1].InitAsShaderResourceView(0);
         parameters[2].InitAsUnorderedAccessView(0);
         parameters[3].InitAsUnorderedAccessView(1);
@@ -2098,9 +2100,16 @@ XMFLOAT4 g_PreviousShadowDistances{};
     }
 
     // GPU 版：常駐ページ（GeometryPages）から直接、頂点・索引・展開位置を書く。CPU はクラスターの一覧だけを作る。
+    // クラスター BLAS（RT Clusters / Mega Geometry）を使う設定か。VG のレイ用メッシュはルートフォールバック扱いなので、
+    // 使うなら必ずクラスター BLAS になる（BuildScene の geometryKey）。そのときだけ展開位置を作る。
+    bool StreamedClusterInputsWanted()
+    {
+        return g_Settings.MegaGeometry && (g_ClusterApi.Execute || UseStandardClusters());
+    }
+
     bool AssembleStreamedRayMeshGpu(ID3D12GraphicsCommandList* commands, FrameResources& frame,
                                     const VirtualGeometryGPU::PackedAsset& geometry, uint32_t pageBase,
-                                    span<const uint32_t> clusters, StaticMeshData& mesh)
+                                    span<const uint32_t> clusters, StaticMeshData& mesh, bool clusterInputs)
     {
         if (!commands || !EnsureAssemblePipeline())
         {
@@ -2158,8 +2167,8 @@ XMFLOAT4 g_PreviousShadowDistances{};
                           L"VG ray vertices") ||
             !EnsureBuffer(indices, UINT64(indexBytes) + tableBytes, D3D12_HEAP_TYPE_DEFAULT, indexState,
                           L"VG ray indices") ||
-            !EnsureBuffer(positions, positionBytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                          L"VG ray cluster positions") ||
+            (clusterInputs && !EnsureBuffer(positions, positionBytes, D3D12_HEAP_TYPE_DEFAULT,
+                                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"VG ray cluster positions")) ||
             !EnsureBuffer(upload, jobBytes + tableBytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ,
                           L"VG ray assembly jobs"))
         {
@@ -2188,18 +2197,22 @@ XMFLOAT4 g_PreviousShadowDistances{};
             commands->ResourceBarrier(1, &toUav);
         }
         // 常駐ページの SRV はフレーム定数ヒープの末尾にある（VirtualGeometryStreaming::PageDescriptors）。
+        // このヒープは呼び出し元（PostProcessPass の RendererState::m_CbvHeap）と同じなので、Execute が途中で
+        // 戻っても呼び出し元のヒープのまま。この後の DXR の各パスは自分のヒープ（g_Heap）を設定し直す。
         // ページはコピーキューが書く COMMON のバッファで、読み取り状態へ暗黙に昇格する（メッシュシェーダーと同じ）。
-        // この後の DXR の各パスは自分のヒープ（g_Heap）を設定し直す。
         ID3D12DescriptorHeap* heaps[] = {FrameConstants::GetCbvHeap()};
         commands->SetDescriptorHeaps(1, heaps);
         commands->SetComputeRootSignature(g_AssembleRoot.Get());
         commands->SetPipelineState(g_AssemblePipeline.Get());
-        const UINT jobCount = static_cast<UINT>(jobs.size());
-        commands->SetComputeRoot32BitConstants(0, 1, &jobCount, 0);
+        const UINT constants[] = {static_cast<UINT>(jobs.size()), clusterInputs ? 1u : 0u};
+        const UINT jobCount = constants[0];
+        commands->SetComputeRoot32BitConstants(0, _countof(constants), constants, 0);
         commands->SetComputeRootShaderResourceView(1, upload->GetGPUVirtualAddress());
         commands->SetComputeRootUnorderedAccessView(2, vertices->GetGPUVirtualAddress());
         commands->SetComputeRootUnorderedAccessView(3, indices->GetGPUVirtualAddress());
-        commands->SetComputeRootUnorderedAccessView(4, positions->GetGPUVirtualAddress());
+        // 展開位置を作らないときは書き込まない（WritePositions = 0）。ルート UAV には頂点バッファを仮に置く。
+        commands->SetComputeRootUnorderedAccessView(
+            4, (clusterInputs ? positions : vertices)->GetGPUVirtualAddress());
         commands->SetComputeRootDescriptorTable(5, VirtualGeometryStreaming::PageDescriptors());
         commands->Dispatch(jobCount, 1, 1);
         const D3D12_RESOURCE_BARRIER toRead[] = {
@@ -2209,7 +2222,7 @@ XMFLOAT4 g_PreviousShadowDistances{};
                                                  D3D12_RESOURCE_STATE_GENERIC_READ),
             CD3DX12_RESOURCE_BARRIER::Transition(positions.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                                                  D3D12_RESOURCE_STATE_GENERIC_READ)};
-        commands->ResourceBarrier(_countof(toRead), toRead);
+        commands->ResourceBarrier(clusterInputs ? 3u : 2u, toRead);
 
         mesh.VertexBuffer = vertices;
         mesh.IndexBuffer = indices;
@@ -2226,7 +2239,8 @@ XMFLOAT4 g_PreviousShadowDistances{};
                               span<const uint32_t> clusters, StaticMeshData& mesh)
     {
         mesh.VirtualGeometryRootFallback = true;
-        return AssembleStreamedRayMeshGpu(commands, frame, geometry, pageBase, clusters, mesh);
+        return AssembleStreamedRayMeshGpu(commands, frame, geometry, pageBase, clusters, mesh,
+                                          StreamedClusterInputsWanted());
     }
 
     void ResolveStreamedRayGeometry(ID3D12GraphicsCommandList* commands, FrameResources& frame, RaytracingGeometry& entry)
@@ -2251,6 +2265,13 @@ XMFLOAT4 g_PreviousShadowDistances{};
         const uint32_t pageBase = VirtualGeometryResources::AssetTable()[asset].VertexOffset;
         const uint64_t revision = VirtualGeometryStreaming::RayPageRevision(pageBase);
         auto& cached = g_StreamedGeometry[asset];
+        const bool clusterInputs = StreamedClusterInputsWanted();
+        if (cached.Mesh.VertexBuffer && cached.ClusterInputs != clusterInputs)
+        {
+            // クラスター BLAS の設定が変わった：展開位置の有無を合わせるため、次で組み立て直す
+            cached.Clusters.clear();
+            cached.Revision = ~uint64_t{0};
+        }
         if (cached.LastSeen != g_Serial && cached.Revision != revision)
         {
             const auto& geometry = runtime->Pages->Metadata;
@@ -2270,6 +2291,7 @@ XMFLOAT4 g_PreviousShadowDistances{};
                     cached.Clusters = std::move(clusters);
                     cached.Revision = revision;
                     cached.Mesh = std::move(refined);
+                    cached.ClusterInputs = clusterInputs;
                 }
                 else
                 {

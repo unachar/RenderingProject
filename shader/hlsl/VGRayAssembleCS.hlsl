@@ -21,6 +21,7 @@ struct RayAssembleJob
 cbuffer Constants : register(b0)
 {
     uint JobCount;
+    uint WritePositions; // 0 = クラスター BLAS を使わない設定：展開位置（OutPositions）を書かない
 };
 
 StructuredBuffer<RayAssembleJob> Jobs : register(t0);
@@ -88,6 +89,10 @@ uint3 AssembleTriangle(ByteAddressBuffer page, RayAssembleJob job, uint triangle
         uint3 local = min(AssembleTriangle(page, job, triangleIndex), max(job.VertexCount, 1u) - 1u);
         uint outputTriangle = job.OutputTriangle + triangleIndex;
         OutIndices.Store3(outputTriangle * 12u, local + job.OutputVertex);
+        if (WritePositions == 0)
+        {
+            continue;
+        }
         [unroll] for (uint corner = 0; corner < 3; ++corner)
         {
             OutPositions.Store3((outputTriangle * 3u + corner) * 12u, asuint(AssemblePosition(page, job, local[corner])));
