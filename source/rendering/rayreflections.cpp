@@ -591,21 +591,41 @@ namespace
                                  errors ? static_cast<const char*>(errors->GetBufferPointer()) : "unknown");
                 return false;
             }
-            CD3DX12_STATE_OBJECT_DESC desc(D3D12_STATE_OBJECT_TYPE_RAYTRACING_PIPELINE);
-            auto* library = desc.CreateSubobject<CD3DX12_DXIL_LIBRARY_SUBOBJECT>();
-            const D3D12_SHADER_BYTECODE bytecode = CD3DX12_SHADER_BYTECODE(blob.Get());
-            library->SetDXILLibrary(&bytecode);
-            library->DefineExport(kRayGen);
-            library->DefineExport(kGiRayGen);
+            const D3D12_EXPORT_DESC exports[] = {
+                {kRayGen, nullptr, D3D12_EXPORT_FLAG_NONE},
+                {kGiRayGen, nullptr, D3D12_EXPORT_FLAG_NONE},
+            };
+
+            D3D12_DXIL_LIBRARY_DESC libraryDesc{};
+            libraryDesc.DXILLibrary = CD3DX12_SHADER_BYTECODE(blob.Get());
+            libraryDesc.NumExports = static_cast<UINT>(std::size(exports));
+            libraryDesc.pExports = exports;
+
             // TraceRay を呼ばないので、ペイロードと再帰は最小値でよい。
-            auto* shaderConfig = desc.CreateSubobject<CD3DX12_RAYTRACING_SHADER_CONFIG_SUBOBJECT>();
-            shaderConfig->Config(4, D3D12_RAYTRACING_MAX_ATTRIBUTE_SIZE_IN_BYTES);
-            auto* globalRoot = desc.CreateSubobject<CD3DX12_GLOBAL_ROOT_SIGNATURE_SUBOBJECT>();
-            globalRoot->SetRootSignature(g_Root.Get());
-            auto* pipelineConfig = desc.CreateSubobject<CD3DX12_RAYTRACING_PIPELINE_CONFIG_SUBOBJECT>();
-            pipelineConfig->Config(1);
+            D3D12_RAYTRACING_SHADER_CONFIG shaderConfig{};
+            shaderConfig.MaxPayloadSizeInBytes = 4;
+            shaderConfig.MaxAttributeSizeInBytes = D3D12_RAYTRACING_MAX_ATTRIBUTE_SIZE_IN_BYTES;
+
+            D3D12_GLOBAL_ROOT_SIGNATURE globalRoot{};
+            globalRoot.pGlobalRootSignature = g_Root.Get();
+
+            D3D12_RAYTRACING_PIPELINE_CONFIG pipelineConfig{};
+            pipelineConfig.MaxTraceRecursionDepth = 1;
+
+            const D3D12_STATE_SUBOBJECT subobjects[] = {
+                {D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY, &libraryDesc},
+                {D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_SHADER_CONFIG, &shaderConfig},
+                {D3D12_STATE_SUBOBJECT_TYPE_GLOBAL_ROOT_SIGNATURE, &globalRoot},
+                {D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_PIPELINE_CONFIG, &pipelineConfig},
+            };
+
+            D3D12_STATE_OBJECT_DESC desc{};
+            desc.Type = D3D12_STATE_OBJECT_TYPE_RAYTRACING_PIPELINE;
+            desc.NumSubobjects = static_cast<UINT>(std::size(subobjects));
+            desc.pSubobjects = subobjects;
+
             ComPtr<ID3D12StateObject> state;
-            if (FAILED(device5->CreateStateObject(desc, IID_PPV_ARGS(&state))))
+            if (FAILED(device5->CreateStateObject(&desc, IID_PPV_ARGS(&state))))
             {
                 WriteGraphicsLog("DXR reflections SER: CreateStateObject failed (sm610=%u)\n",
                                  static_cast<unsigned>(sm610));

@@ -988,7 +988,7 @@ namespace
                                   "ピクセルごとに評価して本物の起伏の法線を作ります（非チャンク Plane にも対応）\n"
                                   "・頂点の形とテクスチャベイクは今までどおり（高さマップの解像度で決まる）\n"
                                   "・効き始める距離は Mesh Shader ウィンドウの Super resolution distance で調整できます\n"
-                                  "・手続き式を Displacement に繋いだマテリアルは専用シェーダーを使いません");
+                                  "・手続き式を Displacement に繋いだマテリアルも自動で専用シェーダーへ最適化されます");
             const auto* runtime = MaterialManager::FindRuntime(material);
             if (runtime && !runtime->DetailProgramStatus.empty())
             {

@@ -413,7 +413,9 @@ float4 MGVM_HexSample(uint heap, float2 uv, SamplerState s, uint seed, float ran
 
 // ---------------------------------------------------------------------------- 本体（インタープリター）
 #if !defined(MG_SPECIALIZED_PROGRAM_FILE) || defined(MG_VM_PROGRAM_TEXTURE)
-MaterialGraphVmOutput EvaluateMaterialGraphVmInterpreter(uint programSlot, MaterialGraphVmInput input, SamplerState materialSampler)
+MaterialGraphVmOutput EvaluateMaterialGraphVmInterpreter(uint programSlot, MaterialGraphVmInput input,
+                                                         SamplerState materialSampler,
+                                                         float noiseFootprint = 0.0f)
 {
     MaterialGraphVmOutput output = (MaterialGraphVmOutput)0;
     output.Active = false;

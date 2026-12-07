@@ -524,6 +524,13 @@ namespace
         runtime.DetailProgramActive = false;
         runtime.DetailProgramPublished = false;
         runtime.DetailProgramHash = 0;
+        runtime.DetailSpecializationKey = 0;
+        runtime.DetailPendingSpecializationKey = 0;
+        runtime.DetailPendingSpecializationFrame = 0;
+        runtime.DetailValueKey = 0;
+        runtime.DetailValueChangedFrame = 0;
+        runtime.DetailInitialLoad = true;
+        runtime.DetailValuesStable = false;
     }
 
     // 超解像のリアルタイム計算：Material Output の Displacement に繋いだ式だけを VM プログラムにする。
@@ -613,10 +620,32 @@ namespace
         }
         // 時刻（header.x）はベイク時刻にする（焼いた高さマップと同じ値）
         auto texels = program.Texels;
+        MaterialGraphSpecialization::RegisterResult registered;
         if (!texels.empty())
         {
             texels[0][0] = graph.Settings.BakeTime;
+            const size_t baseTexelCount = texels.size();
             FitNeuralDisplacement(heightGraph, target, program, texels);
+            // ニューラル近似が付与されなかった手続き式（ノイズ地形など）は専用シェーダーへ登録し、
+            // VM インタープリターの実行オーバーヘッドとレジスタ圧迫を無くす。
+            if (texels.size() == baseTexelCount)
+            {
+                registered = MaterialGraphSpecialization::Register(texels, program.InstructionDims);
+            }
+        }
+        if (registered.Key == 0 || registered.Key != runtime.DetailSpecializationKey)
+        {
+            runtime.DetailSpecializationKey = 0;
+            runtime.DetailPendingSpecializationKey = registered.Key;
+            runtime.DetailPendingSpecializationFrame = frame;
+        }
+        const bool isInitialLoad = runtime.DetailProgramHash == 0ull;
+        if (registered.ValueKey != runtime.DetailValueKey)
+        {
+            runtime.DetailValueKey = registered.ValueKey;
+            runtime.DetailValueChangedFrame = frame;
+            runtime.DetailInitialLoad = isInitialLoad;
+            runtime.DetailValuesStable = false;
         }
         TextureManager::UpdateDataTexture(runtime.DetailProgramSrv, 0, std::move(texels));
         runtime.DetailProgramHash = program.Hash;
@@ -835,14 +864,10 @@ void MaterialManager::SetGraphProgram(AssetHandle handle, const MaterialGraph* g
     }
     // 専用シェーダー用の構造キーを登録し、照合用テクセルをプログラムの末尾に足してから書き込む
     // 新しいプログラムが GPU に届くまでは専用 PSO を使わない（届いた後で UpdateGraphPrograms が切り替える）。
-    // 超解像のリアルタイム計算を使うマテリアルは専用化しない（Key = 0 として扱う）
     MaterialGraphSpecialization::RegisterResult registered;
     if (!neuralHash)
-        registered = MaterialGraphSpecialization::Register(uploadTexels, program.InstructionDims);
-    if (runtime.DetailProgramActive)
     {
-        registered.Key = 0;
-        registered.ValueKey = 0;
+        registered = MaterialGraphSpecialization::Register(uploadTexels, program.InstructionDims);
     }
     if (registered.Key == 0 || registered.Key != runtime.GraphSpecializationKey)
     {
@@ -972,6 +997,17 @@ void MaterialManager::UpdateGraphPrograms()
             runtime.DetailProgramPublished = true;
             ++runtime.Revision;
         }
+        if (runtime.DetailProgramPublished && runtime.DetailPendingSpecializationKey != 0 &&
+            graphFrame > runtime.DetailPendingSpecializationFrame + 2)
+        {
+            runtime.DetailSpecializationKey = runtime.DetailPendingSpecializationKey;
+            runtime.DetailPendingSpecializationKey = 0;
+        }
+        // 初回ロードされた静的グラフは即座に 2 段目（定数展開版）を使い、
+        // 実行中の編集時だけ 60 フレーム待ってから 2 段目へ切り替える。
+        runtime.DetailValuesStable =
+            runtime.DetailValueKey != 0 && runtime.DetailSpecializationKey != 0 &&
+            (runtime.DetailInitialLoad || graphFrame > runtime.DetailValueChangedFrame + 60);
         if (!runtime.GraphActive || runtime.GraphProgramSrv < 0)
         {
             continue;
@@ -1056,19 +1092,56 @@ void MaterialManager::CollectSpecializedGraphs(std::vector<SpecializedGraph>& gr
     for (const auto& [handle, runtimePointer] : runtimes)
     {
         const auto& runtime = *runtimePointer;
-        if (!runtime.GraphActive || !runtime.GraphPublished || runtime.GraphSpecializationKey == 0 ||
-            runtime.GraphProgramSrv < static_cast<int>(FrameConstants::g_kTEXTURE_SRV_START_INDEX))
+        const bool surfaceReady =
+            runtime.GraphActive && runtime.GraphPublished && runtime.GraphSpecializationKey != 0 &&
+            runtime.GraphProgramSrv >= static_cast<int>(FrameConstants::g_kTEXTURE_SRV_START_INDEX);
+        const bool detailReady =
+            runtime.DetailProgramActive && runtime.DetailProgramPublished && runtime.DetailSpecializationKey != 0 &&
+            runtime.DetailProgramSrv >= static_cast<int>(FrameConstants::g_kTEXTURE_SRV_START_INDEX);
+        if (!surfaceReady && !detailReady)
         {
             continue;
         }
-        const uint32_t offset =
-            static_cast<uint32_t>(runtime.GraphProgramSrv) - FrameConstants::g_kTEXTURE_SRV_START_INDEX;
-        if (offset >= 512u)
+        uint32_t slot = 0u;
+        if (surfaceReady)
+        {
+            const uint32_t offset =
+                static_cast<uint32_t>(runtime.GraphProgramSrv) - FrameConstants::g_kTEXTURE_SRV_START_INDEX;
+            if (offset >= 512u)
+            {
+                if (!detailReady)
+                {
+                    continue;
+                }
+            }
+            else
+            {
+                slot = offset + 1u;
+            }
+        }
+        const uint64_t surfaceKey = slot != 0u ? runtime.GraphSpecializationKey : 0ull;
+        const uint64_t surfaceValueKey = slot != 0u ? runtime.GraphValueKey : 0ull;
+        const bool surfaceStable = slot != 0u && runtime.GraphValuesStable;
+        uint64_t detailKey = 0ull;
+        uint64_t detailValueKey = 0ull;
+        bool detailStable = false;
+        if (detailReady)
+        {
+            const uint32_t detailOffset =
+                static_cast<uint32_t>(runtime.DetailProgramSrv) - FrameConstants::g_kTEXTURE_SRV_START_INDEX;
+            if (detailOffset < 512u)
+            {
+                detailKey = runtime.DetailSpecializationKey;
+                detailValueKey = runtime.DetailValueKey;
+                detailStable = runtime.DetailValuesStable;
+            }
+        }
+        if (surfaceKey == 0ull && detailKey == 0ull)
         {
             continue;
         }
-        graphs.push_back({handle, offset + 1u, runtime.GraphSpecializationKey, runtime.GraphValueKey,
-                          runtime.GraphValuesStable, SpecializationFeatures(runtime), runtime.GraphUsesTime});
+        graphs.push_back({handle, slot, surfaceKey, surfaceValueKey, surfaceStable, detailKey, detailValueKey,
+                          detailStable, SpecializationFeatures(runtime), runtime.GraphUsesTime});
     }
 }
 

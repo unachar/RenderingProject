@@ -75,6 +75,13 @@ struct MaterialRuntime
     uint64_t DetailProgramHash = 0;       // 書き込んだプログラム
     uint64_t DetailProgramPendingFrame = 0;
     bool DetailProgramPublished = false;  // GPU に届き、マテリアルの GPU 記録に反映済み
+    uint64_t DetailSpecializationKey = 0;
+    uint64_t DetailPendingSpecializationKey = 0;
+    uint64_t DetailPendingSpecializationFrame = 0;
+    uint64_t DetailValueKey = 0;
+    uint64_t DetailValueChangedFrame = 0;
+    bool DetailInitialLoad = true;
+    bool DetailValuesStable = false;
     string DetailProgramStatus;           // 空 = 正常。リアルタイム計算できない理由
     bool HasRealtimeDetail() const
     {
@@ -153,10 +160,13 @@ class MaterialManager
     struct SpecializedGraph
     {
         AssetHandle Handle = 0;
-        uint32_t Slot = 0; // MaterialGraphVM のプログラム番号（テクスチャ番号 + 1）
-        uint64_t Key = 0;  // 構造キー
+        uint32_t Slot = 0; // MaterialGraphVM のプログラム番号（テクスチャ番号 + 1。表面グラフなしなら 0）
+        uint64_t Key = 0;  // 構造キー（表面グラフ。なしなら 0）
         uint64_t ValueKey = 0;     // 値キー（2 段目）
         bool ValuesStable = false; // 値の編集が止まっている（2 段目を使ってよい）
+        uint64_t DetailKey = 0;    // リアルタイム変位細部の構造キー（なしなら 0）
+        uint64_t DetailValueKey = 0;
+        bool DetailValuesStable = false;
         uint32_t Features = 0xffffffffu; // SpecializationFeatures
         bool UsesTime = false;           // 時間で動くグラフ
     };
