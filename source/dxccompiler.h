@@ -207,7 +207,10 @@ inline HRESULT WINAPI DxcCompileFromFileCompat(LPCWSTR fileName, const D3D_SHADE
 
     const wstring wideEntryPoint = ToWide(entryPoint);
     wstring wideTarget = PromoteLegacyProfile(target);
-    if (g_BindlessShaderSettings.Enabled)
+    // lib_6_x（DXR ライブラリ）：[shader] の付いた関数だけを書き出す。SER など 6.9 以上の機能を使うため、
+    // バインドレス時の _6_6 への読み替えも行わない（lib_6_9 以上は ResourceDescriptorHeap を使える）。
+    const bool library = wideTarget.rfind(L"lib_", 0) == 0;
+    if (g_BindlessShaderSettings.Enabled && !library)
     {
         wideTarget = wideTarget.substr(0, wideTarget.find(L'_')) + L"_6_6";
     }
@@ -215,8 +218,16 @@ inline HRESULT WINAPI DxcCompileFromFileCompat(LPCWSTR fileName, const D3D_SHADE
     vector<wstring> argumentStorage;
     argumentStorage.reserve(32);
     AddArgument(argumentStorage, fileName);
-    AddArgument(argumentStorage, L"-E");
-    AddArgument(argumentStorage, wideEntryPoint);
+    if (library)
+    {
+        AddArgument(argumentStorage, L"-default-linkage");
+        AddArgument(argumentStorage, L"internal");
+    }
+    else
+    {
+        AddArgument(argumentStorage, L"-E");
+        AddArgument(argumentStorage, wideEntryPoint);
+    }
     AddArgument(argumentStorage, L"-T");
     AddArgument(argumentStorage, wideTarget);
     AddArgument(argumentStorage, L"-HV");
