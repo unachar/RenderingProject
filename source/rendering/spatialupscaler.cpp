@@ -85,7 +85,7 @@ bool SpatialUpscaler::CreateRootSignature()
         }
         return false;
     }
-    return SUCCEEDED(g_Device->CreateRootSignature(0, serialized->GetBufferPointer(), serialized->GetBufferSize(),
+    return SUCCEEDED(PersistentPsoCache::CreateRootSignature(g_Device, 0, serialized->GetBufferPointer(), serialized->GetBufferSize(),
                                                    IID_PPV_ARGS(&g_RootSignature)));
 }
 

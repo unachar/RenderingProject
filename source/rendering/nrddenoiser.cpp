@@ -268,7 +268,7 @@ struct NrdDenoiser::Impl
                                                           samplers.data());
         ComPtr<ID3DBlob> serialized, errors;
         if (FAILED(D3D12SerializeRootSignature(&rootDescription, D3D_ROOT_SIGNATURE_VERSION_1, &serialized, &errors)) ||
-            FAILED(Device->CreateRootSignature(0, serialized->GetBufferPointer(), serialized->GetBufferSize(),
+            FAILED(PersistentPsoCache::CreateRootSignature(Device, 0, serialized->GetBufferPointer(), serialized->GetBufferSize(),
                                                IID_PPV_ARGS(&Root))))
         {
             return false;

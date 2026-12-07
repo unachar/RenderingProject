@@ -23,7 +23,7 @@ namespace ProcStudio
         HRESULT result = D3D12SerializeRootSignature(&description, D3D_ROOT_SIGNATURE_VERSION_1, &signature, &diagnostics);
         if (SUCCEEDED(result))
         {
-            result = device->CreateRootSignature(0, signature->GetBufferPointer(), signature->GetBufferSize(),
+            result = PersistentPsoCache::CreateRootSignature(device, 0, signature->GetBufferPointer(), signature->GetBufferSize(),
                                                   IID_PPV_ARGS(&m_Root));
         }
         if (SUCCEEDED(result))

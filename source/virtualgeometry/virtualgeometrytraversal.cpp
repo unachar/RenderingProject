@@ -156,7 +156,7 @@ namespace VirtualGeometryTraversal
             CD3DX12_ROOT_SIGNATURE_DESC description(29, parameters);
             ComPtr<ID3DBlob> blob, error;
             Check(D3D12SerializeRootSignature(&description, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &error));
-            Check(GraphicsDevice::GetDevice()->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(),
+            Check(PersistentPsoCache::CreateRootSignature(GraphicsDevice::GetDevice(), 0, blob->GetBufferPointer(), blob->GetBufferSize(),
                                                                    IID_PPV_ARGS(&state.Root)));
             auto pipeline = [&](const char* path, ComPtr<ID3D12PipelineState>& target) {
                 ComPtr<ID3DBlob> shader;

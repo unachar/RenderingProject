@@ -107,7 +107,7 @@ namespace GPUVisibility
             ComPtr<ID3DBlob> blob, errors;
             auto* device = GraphicsDevice::GetDevice();
             if (FAILED(D3D12SerializeRootSignature(&description, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &errors)) ||
-                FAILED(device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(),
+                FAILED(PersistentPsoCache::CreateRootSignature(device, 0, blob->GetBufferPointer(), blob->GetBufferSize(),
                                                    IID_PPV_ARGS(&state.Root))))
             {
                 throw runtime_error("GPU visibility root signature failed");

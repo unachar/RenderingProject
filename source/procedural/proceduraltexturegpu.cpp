@@ -93,7 +93,7 @@ namespace ProcStudio
         const CD3DX12_ROOT_SIGNATURE_DESC description(4, parameters);
         ComPtr<ID3DBlob> signature, diagnostics;
         if (FAILED(D3D12SerializeRootSignature(&description, D3D_ROOT_SIGNATURE_VERSION_1, &signature, &diagnostics)) ||
-            FAILED(device->CreateRootSignature(0, signature->GetBufferPointer(), signature->GetBufferSize(),
+            FAILED(PersistentPsoCache::CreateRootSignature(device, 0, signature->GetBufferPointer(), signature->GetBufferSize(),
                                                IID_PPV_ARGS(&impl.Root))))
         {
             error = "GPU texture root signature creation failed";

@@ -534,7 +534,7 @@ XMFLOAT4 g_PreviousShadowDistances{};
         CD3DX12_ROOT_SIGNATURE_DESC rootDescription(3, parameters, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE);
         ComPtr<ID3DBlob> serialized, errors;
         if (FAILED(D3D12SerializeRootSignature(&rootDescription, D3D_ROOT_SIGNATURE_VERSION_1, &serialized, &errors)) ||
-            FAILED(g_Device->CreateRootSignature(0, serialized->GetBufferPointer(), serialized->GetBufferSize(),
+            FAILED(PersistentPsoCache::CreateRootSignature(g_Device, 0, serialized->GetBufferPointer(), serialized->GetBufferSize(),
                                                  IID_PPV_ARGS(&g_QuantizeRoot))))
         {
             WriteGraphicsLog("DXR: BLAS quantize root signature failed; 32bit BLAS vertices are used\n");
@@ -1865,7 +1865,7 @@ bool Raytracing::Initialize(ID3D12Device* device, ID3D12DescriptorHeap* heap, UI
     ComPtr<ID3DBlob> serialized;
     ComPtr<ID3DBlob> errors;
     if (FAILED(D3D12SerializeRootSignature(&rootDescription, D3D_ROOT_SIGNATURE_VERSION_1, &serialized, &errors)) ||
-        FAILED(device->CreateRootSignature(0, serialized->GetBufferPointer(), serialized->GetBufferSize(),
+        FAILED(PersistentPsoCache::CreateRootSignature(device, 0, serialized->GetBufferPointer(), serialized->GetBufferSize(),
                                            IID_PPV_ARGS(&g_RootSignature))))
     {
         g_Status = "DXR root signature 作成失敗";

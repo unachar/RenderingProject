@@ -1,4 +1,5 @@
 #include "pch.h"
+#include "persistentpsocache.h"
 #include "meshnoderenderer.h"
 #include "dxccompiler.h"
 #include "meshnodecompiler.h"
@@ -99,7 +100,7 @@ namespace
         description.Flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
         ComPtr<ID3DBlob> bytes, errors;
         if (FAILED(D3D12SerializeRootSignature(&description, D3D_ROOT_SIGNATURE_VERSION_1, &bytes, &errors)) ||
-            FAILED(device->CreateRootSignature(0, bytes->GetBufferPointer(), bytes->GetBufferSize(),
+            FAILED(PersistentPsoCache::CreateRootSignature(device, 0, bytes->GetBufferPointer(), bytes->GetBufferSize(),
                                                IID_PPV_ARGS(&g_RootSignature))))
         {
             return Fail("ルートシグネチャの作成に失敗しました");

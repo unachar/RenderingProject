@@ -151,7 +151,7 @@ namespace Niagara
             ComPtr<ID3DBlob> serialized, errors;
             if (!Result(D3D12SerializeRootSignature(&description, D3D_ROOT_SIGNATURE_VERSION_1, &serialized, &errors),
                         "root serialization", diagnostic) ||
-                !Result(device->CreateRootSignature(0, serialized->GetBufferPointer(), serialized->GetBufferSize(),
+                !Result(PersistentPsoCache::CreateRootSignature(device, 0, serialized->GetBufferPointer(), serialized->GetBufferSize(),
                                                     IID_PPV_ARGS(&candidate->Root)),
                         "root signature", diagnostic))
             {

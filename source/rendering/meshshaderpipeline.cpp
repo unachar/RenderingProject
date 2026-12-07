@@ -140,7 +140,7 @@ static bool InitializePlaneBatches(ID3D12Device2* device, const D3D12_ROOT_SIGNA
     const auto createRoot = [&](const D3D12_ROOT_SIGNATURE_DESC& layout, ComPtr<ID3D12RootSignature>& root) {
         ComPtr<ID3DBlob> bytes, errors;
         return SUCCEEDED(D3D12SerializeRootSignature(&layout, D3D_ROOT_SIGNATURE_VERSION_1, &bytes, &errors)) &&
-               SUCCEEDED(device->CreateRootSignature(0, bytes->GetBufferPointer(), bytes->GetBufferSize(),
+               SUCCEEDED(PersistentPsoCache::CreateRootSignature(device, 0, bytes->GetBufferPointer(), bytes->GetBufferSize(),
                                                      IID_PPV_ARGS(&root)));
     };
     if (!createRoot(drawLayout, g_PlaneDrawRoot))

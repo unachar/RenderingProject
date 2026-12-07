@@ -538,7 +538,7 @@ bool InstancingSystem::CreateGpuCullingResources(ID3D12Device* device)
             }
             return false;
         }
-        return SUCCEEDED(device->CreateRootSignature(0, serialized->GetBufferPointer(), serialized->GetBufferSize(),
+        return SUCCEEDED(PersistentPsoCache::CreateRootSignature(device, 0, serialized->GetBufferPointer(), serialized->GetBufferSize(),
                                                      IID_PPV_ARGS(&rootSignature)));
     };
 

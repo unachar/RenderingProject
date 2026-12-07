@@ -234,7 +234,7 @@ namespace
             return false;
         }
         return SUCCEEDED(
-            g_Device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&root)));
+            PersistentPsoCache::CreateRootSignature(g_Device, 0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&root)));
     }
 
     bool LoadCompute(const wchar_t* path, ComPtr<ID3D12PipelineState>& pso)

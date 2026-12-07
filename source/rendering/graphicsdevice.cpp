@@ -581,7 +581,7 @@ bool GraphicsDevice::Init(HWND hwnd)
         return false;
     }
     WriteGraphicsLog("Step: CreateRootSignature\n");
-    hr = m_Device->CreateRootSignature(0, signature->GetBufferPointer(), signature->GetBufferSize(),
+    hr = PersistentPsoCache::CreateRootSignature(m_Device, 0, signature->GetBufferPointer(), signature->GetBufferSize(),
                                        IID_PPV_ARGS(&m_RootSignature));
     if (FAILED(hr))
     {

@@ -28,7 +28,7 @@ void GpuSceneCulling::Prepare(ID3D12Device* device, uint32_t slots, uint32_t fra
     {
         throw runtime_error("GPU scene culling root signature failed");
     }
-    if (FAILED(device->CreateRootSignature(0, serialized->GetBufferPointer(), serialized->GetBufferSize(),
+    if (FAILED(PersistentPsoCache::CreateRootSignature(device, 0, serialized->GetBufferPointer(), serialized->GetBufferSize(),
                                            IID_PPV_ARGS(&m_Root))))
     {
         throw runtime_error("GPU scene culling root creation failed");

@@ -10,6 +10,20 @@
 // CachedPSO はドライバーが検証するヒント。拒否されたらバイナリなしで再試行する。
 class PersistentPsoCache final
 {
+    // {6F1C4A52-3B7E-4D21-9A0C-5E8B2D7F1A93}：ルートシグネチャのシリアライズ済みバイト列の FNV-1a ハッシュ
+    static constexpr GUID kRootSignatureHashGuid = {
+        0x6f1c4a52, 0x3b7e, 0x4d21, {0x9a, 0x0c, 0x5e, 0x8b, 0x2d, 0x7f, 0x1a, 0x93}};
+
+    static ID3D12Device* AsDevice(ID3D12Device* device)
+    {
+        return device;
+    }
+
+    template <class T> static ID3D12Device* AsDevice(const ComPtr<T>& device)
+    {
+        return device.Get();
+    }
+
     struct Key
     {
         uint64_t Value = 1469598103934665603ull;
@@ -36,6 +50,23 @@ class PersistentPsoCache final
         void Text(const char* text)
         {
             Add(text, text ? strlen(text) : 0);
+        }
+
+        // ルートシグネチャはオブジェクトから中身を取り出せないため、作成時に付けた内容ハッシュ
+        // （CreateRootSignature 参照）を使う。タグのないものは区別できないので目印だけ混ぜる。
+        void Root(ID3D12RootSignature* root)
+        {
+            uint64_t hash = 0;
+            UINT size = sizeof(hash);
+            if (root && SUCCEEDED(root->GetPrivateData(kRootSignatureHashGuid, &size, &hash)) && size == sizeof(hash))
+            {
+                Text("root");
+                Add(hash);
+            }
+            else
+            {
+                Text(root ? "root-untagged" : "root-none");
+            }
         }
 
         void Blend(const D3D12_BLEND_DESC& state)
@@ -189,6 +220,32 @@ class PersistentPsoCache final
     }
 
   public:
+    // ID3D12Device::CreateRootSignature と同じ引数で作成し、内容ハッシュを private data として付ける。
+    // PSO キャッシュのキーにルートシグネチャを含め、同じシェーダーで別のルートシグネチャを使う PSO が
+    // 互いのキャッシュを読んで拒否される（毎回の再生成になる）のを防ぐ。
+    template <class DevicePtr>
+    static HRESULT CreateRootSignature(const DevicePtr& devicePtr, UINT nodeMask, const void* blob, SIZE_T size,
+                                       REFIID riid, void** output)
+    {
+        ID3D12Device* device = AsDevice(devicePtr);
+        if (!device || !output)
+        {
+            return E_POINTER;
+        }
+        const HRESULT hr = device->CreateRootSignature(nodeMask, blob, size, riid, output);
+        if (SUCCEEDED(hr) && *output)
+        {
+            ComPtr<ID3D12RootSignature> root;
+            if (SUCCEEDED(static_cast<IUnknown*>(*output)->QueryInterface(IID_PPV_ARGS(&root))))
+            {
+                Key hash;
+                hash.Add(blob, size);
+                root->SetPrivateData(kRootSignatureHashGuid, sizeof(hash.Value), &hash.Value);
+            }
+        }
+        return hr;
+    }
+
     // デバイス共通の Explicit PSDB セッションを初期化する（対応環境では全パイプライン生成で自動共有）。
     static bool InitializePsdb(ID3D12Device* device)
     {
@@ -280,7 +337,15 @@ class PersistentPsoCache final
             }
         }
         Key key;
-        key.Text("mesh-v1");
+        key.Text("mesh-v2");
+        if constexpr (requires { stream.RootSignature.Value; })
+        {
+            key.Root(stream.RootSignature.Value);
+        }
+        else if constexpr (requires { stream.Root.Value; })
+        {
+            key.Root(stream.Root.Value);
+        }
         for (auto shader : {amplificationShader, stream.MeshShader.Value, stream.PixelShader.Value})
         {
             key.Add(shader.pShaderBytecode, shader.BytecodeLength);
@@ -348,7 +413,8 @@ class PersistentPsoCache final
             }
         }
         Key key;
-        key.Text("graphics-v3");
+        key.Text("graphics-v4");
+        key.Root(source.pRootSignature);
         for (auto shader : {source.VS, source.PS, source.DS, source.HS, source.GS})
         {
             key.Add(shader.pShaderBytecode, shader.BytecodeLength);
@@ -425,7 +491,8 @@ class PersistentPsoCache final
             }
         }
         Key key;
-        key.Text("compute-v2");
+        key.Text("compute-v3");
+        key.Root(source.pRootSignature);
         key.Add(source.CS.pShaderBytecode, source.CS.BytecodeLength);
         key.Add(source.NodeMask);
         key.Add(source.Flags);

@@ -120,7 +120,7 @@ bool ScenePasses::PrepareStaticShadowCache()
         CD3DX12_ROOT_SIGNATURE_DESC root(2, parameters);
         ComPtr<ID3DBlob> serialized, errors, vs, ps;
         if (FAILED(D3D12SerializeRootSignature(&root, D3D_ROOT_SIGNATURE_VERSION_1, &serialized, &errors)) ||
-            FAILED(m_Device->CreateRootSignature(0, serialized->GetBufferPointer(), serialized->GetBufferSize(),
+            FAILED(PersistentPsoCache::CreateRootSignature(m_Device, 0, serialized->GetBufferPointer(), serialized->GetBufferSize(),
                                                  IID_PPV_ARGS(&g_ShadowCopyRoot))) ||
             FAILED(D3DReadFileToBlob(L"shader/hlsl/build/ShadowCacheCopyVS.cso", &vs)) ||
             FAILED(D3DReadFileToBlob(L"shader/hlsl/build/ShadowCacheCopyPS.cso", &ps)))

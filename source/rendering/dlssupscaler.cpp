@@ -86,7 +86,7 @@ namespace
         const CD3DX12_ROOT_SIGNATURE_DESC description(2, parameters);
         ComPtr<ID3DBlob> serialized;
         if (FAILED(D3D12SerializeRootSignature(&description, D3D_ROOT_SIGNATURE_VERSION_1, &serialized, nullptr)) ||
-            FAILED(g_Device->CreateRootSignature(0, serialized->GetBufferPointer(), serialized->GetBufferSize(),
+            FAILED(PersistentPsoCache::CreateRootSignature(g_Device, 0, serialized->GetBufferPointer(), serialized->GetBufferSize(),
                                                  IID_PPV_ARGS(&g_Root))))
         {
             return false;

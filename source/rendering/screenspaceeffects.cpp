@@ -193,7 +193,7 @@ bool ScreenSpaceEffects::Initialize(ID3D12Device* device, ID3D12DescriptorHeap* 
         }
         return false;
     }
-    if (FAILED(device->CreateRootSignature(0, serialized->GetBufferPointer(), serialized->GetBufferSize(),
+    if (FAILED(PersistentPsoCache::CreateRootSignature(device, 0, serialized->GetBufferPointer(), serialized->GetBufferSize(),
                                            IID_PPV_ARGS(&g_RootSignature))))
     {
         return false;

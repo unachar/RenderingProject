@@ -42,7 +42,7 @@ bool VisibilityBuffer::Initialize(ID3D12Device* device, ID3D12DescriptorHeap* de
         }
         return false;
     }
-    hr = device->CreateRootSignature(0, serialized->GetBufferPointer(), serialized->GetBufferSize(),
+    hr = PersistentPsoCache::CreateRootSignature(device, 0, serialized->GetBufferPointer(), serialized->GetBufferSize(),
                                      IID_PPV_ARGS(&g_VisibilityRootSignature));
     if (FAILED(hr))
     {

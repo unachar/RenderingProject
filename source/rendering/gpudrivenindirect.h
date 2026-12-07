@@ -192,7 +192,7 @@ class GpuDrivenIndirectDrawCache
             return false;
         }
 
-        result = device->CreateRootSignature(0, serialized->GetBufferPointer(), serialized->GetBufferSize(),
+        result = PersistentPsoCache::CreateRootSignature(device, 0, serialized->GetBufferPointer(), serialized->GetBufferSize(),
                                              IID_PPV_ARGS(&m_CullRootSignature));
         if (FAILED(result))
         {

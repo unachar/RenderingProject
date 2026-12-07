@@ -171,7 +171,7 @@ class AdvancedEffects final
         ComPtr<ID3DBlob> blob, errors;
         if (FAILED(D3D12SerializeRootSignature(&root, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &errors)) ||
             FAILED(
-                device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&s_Root))))
+                PersistentPsoCache::CreateRootSignature(device, 0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&s_Root))))
         {
             WriteGraphicsLog("AdvancedEffects: root signature failed\n");
             return false;
@@ -828,7 +828,7 @@ class AdvancedEffects final
         const CD3DX12_ROOT_SIGNATURE_DESC root(_countof(parameters), parameters, 1, &sampler);
         ComPtr<ID3DBlob> blob, errors;
         if (FAILED(D3D12SerializeRootSignature(&root, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &errors)) ||
-            FAILED(device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(),
+            FAILED(PersistentPsoCache::CreateRootSignature(device, 0, blob->GetBufferPointer(), blob->GetBufferSize(),
                                                IID_PPV_ARGS(&s_BloomRoot))))
         {
             return false;

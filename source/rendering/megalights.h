@@ -1599,7 +1599,7 @@ class MegaLights final
         ComPtr<ID3DBlob> blob, errors;
         if (FAILED(D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &errors)) ||
             FAILED(
-                device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&root))))
+                PersistentPsoCache::CreateRootSignature(device, 0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&root))))
         {
             WriteGraphicsLog("MegaLights: root signature failed %s\n",
                              errors ? static_cast<const char*>(errors->GetBufferPointer()) : "");

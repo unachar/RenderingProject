@@ -75,7 +75,7 @@ namespace Science
             desc.pParameters = parameters;
             ComPtr<ID3DBlob> blob, errors;
             if (FAILED(D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &errors)) ||
-                FAILED(device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(),
+                FAILED(PersistentPsoCache::CreateRootSignature(device, 0, blob->GetBufferPointer(), blob->GetBufferSize(),
                                                    IID_PPV_ARGS(&pipeline.Root))))
             {
                 return "ルートシグネチャを作れません";

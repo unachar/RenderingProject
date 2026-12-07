@@ -330,7 +330,7 @@ namespace MaterialGraphGpu
             const CD3DX12_ROOT_SIGNATURE_DESC description(5, parameters, 1, &sampler);
             ComPtr<ID3DBlob> signature, diagnostics;
             if (FAILED(D3D12SerializeRootSignature(&description, D3D_ROOT_SIGNATURE_VERSION_1, &signature, &diagnostics)) ||
-                FAILED(device->CreateRootSignature(0, signature->GetBufferPointer(), signature->GetBufferSize(),
+                FAILED(PersistentPsoCache::CreateRootSignature(device, 0, signature->GetBufferPointer(), signature->GetBufferSize(),
                                                    IID_PPV_ARGS(&s.Root))))
             {
                 return fail("ルートシグネチャを作れません");
@@ -2903,7 +2903,7 @@ namespace MaterialGraphSpecialization
             CD3DX12_ROOT_SIGNATURE_DESC description(7, parameters);
             ComPtr<ID3DBlob> blob, error;
             if (FAILED(D3D12SerializeRootSignature(&description, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &error)) ||
-                FAILED(device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(),
+                FAILED(PersistentPsoCache::CreateRootSignature(device, 0, blob->GetBufferPointer(), blob->GetBufferSize(),
                                                    IID_PPV_ARGS(&p.Root))))
             {
                 WriteGraphicsLog("MaterialGraphSpecialization: partition root signature failed\n");

@@ -1,4 +1,5 @@
 #include "pch.h"
+#include "persistentpsocache.h"
 #include "shaderpipelines.h"
 #include "graphicsdevice.h"
 #include "psomanager.h"
@@ -101,7 +102,7 @@ bool ShaderPipelines::CreateSkinningPipeline()
         }
         return false;
     }
-    hr = m_Device->CreateRootSignature(0, signature->GetBufferPointer(), signature->GetBufferSize(),
+    hr = PersistentPsoCache::CreateRootSignature(m_Device, 0, signature->GetBufferPointer(), signature->GetBufferSize(),
                                        IID_PPV_ARGS(&m_SkinningRootSignature));
     if (FAILED(hr))
     {
@@ -395,7 +396,7 @@ bool ShaderPipelines::CreatePostProcessPipeline()
         return false;
     }
     ShaderLogToFile("PP: create root sig\n");
-    hr = m_Device->CreateRootSignature(0, rsBlob->GetBufferPointer(), rsBlob->GetBufferSize(),
+    hr = PersistentPsoCache::CreateRootSignature(m_Device, 0, rsBlob->GetBufferPointer(), rsBlob->GetBufferSize(),
                                        IID_PPV_ARGS(&m_PostProcessRootSignature));
     if (FAILED(hr))
     {
@@ -468,7 +469,7 @@ bool ShaderPipelines::CreatePostProcessPipeline()
             }
             return false;
         }
-        hr = m_Device->CreateRootSignature(0, rsBlob->GetBufferPointer(), rsBlob->GetBufferSize(),
+        hr = PersistentPsoCache::CreateRootSignature(m_Device, 0, rsBlob->GetBufferPointer(), rsBlob->GetBufferSize(),
                                            IID_PPV_ARGS(&m_UpscaleRootSignature));
         if (FAILED(hr))
         {
@@ -511,7 +512,7 @@ bool ShaderPipelines::CreatePostProcessPipeline()
             }
             return false;
         }
-        hr = m_Device->CreateRootSignature(0, rsBlob->GetBufferPointer(), rsBlob->GetBufferSize(),
+        hr = PersistentPsoCache::CreateRootSignature(m_Device, 0, rsBlob->GetBufferPointer(), rsBlob->GetBufferSize(),
                                            IID_PPV_ARGS(&m_AaRootSignature));
         if (FAILED(hr))
         {

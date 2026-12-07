@@ -243,7 +243,7 @@ namespace
         ComPtr<ID3DBlob> diagnostics;
         ComPtr<ID3DBlob> shader;
         if (FAILED(D3D12SerializeRootSignature(&signature, D3D_ROOT_SIGNATURE_VERSION_1, &root, &diagnostics)) ||
-            FAILED(device->CreateRootSignature(0, root->GetBufferPointer(), root->GetBufferSize(),
+            FAILED(PersistentPsoCache::CreateRootSignature(device, 0, root->GetBufferPointer(), root->GetBufferSize(),
                                                IID_PPV_ARGS(&studio.Root))) ||
             FAILED(D3DReadFileToBlob(L"shader/slang/build/NeuralMaterialTrain.cso", &shader)))
             return false;
