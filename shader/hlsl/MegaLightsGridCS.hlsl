@@ -98,6 +98,9 @@ groupshared uint gs_GeometryMask;
 // --------------------------------------------------------------------------------------------
 groupshared uint gs_CoarseMask;
 groupshared uint gs_HitBits[2];
+#if defined(USE_SM610)
+groupshared uint gs_HitPair[2][2];
+#endif
 groupshared uint gs_ListCount;
 groupshared uint gs_ListOffset;
 groupshared uint gs_List[ML_MAX_LIGHTS];
@@ -142,26 +145,60 @@ groupshared uint gs_List[ML_MAX_LIGHTS];
     // レーン 0 の共有値更新と追加のバリアをなくす。
     uint listCount = 0u;
     const uint lightCount = min(MLCounts.x, ML_MAX_LIGHTS);
+    // ウェーブサイズはグループ内で一様。64 スレッドが 1 ウェーブに収まる GPU（wave64 以上）では、
+    // WaveActiveBallot だけで 64 ビットの命中マスクが得られるため、ループ内のバリアとアトミックが不要になる。
+    const uint laneCount = WaveGetLaneCount();
+#if defined(USE_SM610)
+    uint parity = 0u;
+#endif
     for (uint base = 0u; base < lightCount; base += 64u)
     {
-        if (groupIndex < 2u)
-        {
-            gs_HitBits[groupIndex] = 0u;
-        }
-        GroupMemoryBarrierWithGroupSync();
         const uint lightIndex = base + groupIndex;
         bool hit = false;
         if (lightIndex < lightCount)
         {
             hit = MLSphereIntersectsAabb(MLLightViewSphere(Lights[lightIndex]), boundsMin, boundsMax);
         }
-        if (hit)
+        uint low, high;
+        if (laneCount >= 64u)
         {
-            InterlockedOr(gs_HitBits[groupIndex >> 5u], 1u << (groupIndex & 31u));
+            const uint4 ballot = WaveActiveBallot(hit);
+            low = ballot.x;
+            high = ballot.y;
         }
-        GroupMemoryBarrierWithGroupSync();
-        const uint low = gs_HitBits[0];
-        const uint high = gs_HitBits[1];
+#if defined(USE_SM610)
+        else if (laneCount == 32u)
+        {
+            // SM 6.10: 2 ウェーブ（wave32）の投票結果を GetGroupWaveIndex() で共有メモリへ置く。
+            // 2 面バッファにして、クリア用と読み出し後用のバリアを省く（バリアは 3 回 → 1 回）。
+            const uint4 ballot = WaveActiveBallot(hit);
+            if (WaveIsFirstLane())
+            {
+                gs_HitPair[parity][GetGroupWaveIndex()] = ballot.x;
+            }
+            GroupMemoryBarrierWithGroupSync();
+            low = gs_HitPair[parity][0];
+            high = gs_HitPair[parity][1];
+            parity ^= 1u;
+        }
+#endif
+        else
+        {
+            if (groupIndex < 2u)
+            {
+                gs_HitBits[groupIndex] = 0u;
+            }
+            GroupMemoryBarrierWithGroupSync();
+            if (hit)
+            {
+                InterlockedOr(gs_HitBits[groupIndex >> 5u], 1u << (groupIndex & 31u));
+            }
+            GroupMemoryBarrierWithGroupSync();
+            low = gs_HitBits[0];
+            high = gs_HitBits[1];
+            // 後続の gs_List 書き込みと次周回の gs_HitBits クリアが競合しないよう、読み出し後に同期する。
+            GroupMemoryBarrierWithGroupSync();
+        }
         if (hit)
         {
             // インデックス昇順に詰める（アトミックの到着順に依存しない）
@@ -169,7 +206,6 @@ groupshared uint gs_List[ML_MAX_LIGHTS];
                                                : countbits(low) + countbits(high & ((1u << (groupIndex - 32u)) - 1u));
             gs_List[listCount + rank] = lightIndex;
         }
-        GroupMemoryBarrierWithGroupSync();
         listCount += countbits(low) + countbits(high);
     }
 
