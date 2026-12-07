@@ -24,6 +24,7 @@
 #include <cmath>
 #include <bit>
 #include <cfloat>
+#include "persistentpsocache.h"
 
 namespace
 {
@@ -561,7 +562,7 @@ namespace
         const CD3DX12_ROOT_SIGNATURE_DESC description(6, parameters, 1, &sampler);
         ComPtr<ID3DBlob> serialized, errors;
         if (FAILED(D3D12SerializeRootSignature(&description, D3D_ROOT_SIGNATURE_VERSION_1, &serialized, &errors)) ||
-            FAILED(device->CreateRootSignature(0, serialized->GetBufferPointer(), serialized->GetBufferSize(),
+            FAILED(PersistentPsoCache::CreateRootSignature(device, 0, serialized->GetBufferPointer(), serialized->GetBufferSize(),
                                                IID_PPV_ARGS(&g_Root))))
         {
             return false;
@@ -580,7 +581,7 @@ namespace
         D3D12_COMPUTE_PIPELINE_STATE_DESC pipeline{};
         pipeline.pRootSignature = g_Root.Get();
         pipeline.CS = CD3DX12_SHADER_BYTECODE(shader.Get());
-        if (FAILED(device->CreateComputePipelineState(&pipeline, IID_PPV_ARGS(&g_Pipeline))))
+        if (FAILED(PersistentPsoCache::Compute(device, pipeline, g_Pipeline)))
         {
             return false;
         }
@@ -591,7 +592,7 @@ namespace
                                        D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &shader, &errors)))
         {
             pipeline.CS = CD3DX12_SHADER_BYTECODE(shader.Get());
-            device->CreateComputePipelineState(&pipeline, IID_PPV_ARGS(&g_MeshletBoundsPipeline));
+            PersistentPsoCache::Compute(device, pipeline, g_MeshletBoundsPipeline);
         }
         CreateMeshletPartition(device);
         return true;

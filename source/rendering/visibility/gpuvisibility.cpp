@@ -12,6 +12,7 @@
 #include "shaderpipelines.h"
 #include "meshshader/meshshaderrenderer.h"
 #include "virtualgeometry/virtualgeometrytraversal.h"
+#include "persistentpsocache.h"
 
 namespace GPUVisibility
 {
@@ -106,7 +107,7 @@ namespace GPUVisibility
             ComPtr<ID3DBlob> blob, errors;
             auto* device = GraphicsDevice::GetDevice();
             if (FAILED(D3D12SerializeRootSignature(&description, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &errors)) ||
-                FAILED(device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(),
+                FAILED(PersistentPsoCache::CreateRootSignature(device, 0, blob->GetBufferPointer(), blob->GetBufferSize(),
                                                    IID_PPV_ARGS(&state.Root))))
             {
                 throw runtime_error("GPU visibility root signature failed");
@@ -123,7 +124,7 @@ namespace GPUVisibility
                 D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
                 desc.pRootSignature = state.Root.Get();
                 desc.CS = {shader->GetBufferPointer(), shader->GetBufferSize()};
-                if (FAILED(device->CreateComputePipelineState(&desc, IID_PPV_ARGS(&output))))
+                if (FAILED(PersistentPsoCache::Compute(device, desc, output)))
                 {
                     throw runtime_error("GPU visibility compute pipeline failed");
                 }

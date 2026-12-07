@@ -1,4 +1,5 @@
 #include "pch.h"
+#include "persistentpsocache.h"
 #include "editorvisibility.h"
 #include "noisecachebindings.h"
 #include "envflags.h"
@@ -343,13 +344,13 @@ namespace
         desc.RTVFormats[0] = format;
         desc.DSVFormat = DXGI_FORMAT_D32_FLOAT;
         desc.SampleDesc.Count = 1;
-        ID3D12PipelineState* pso = nullptr;
-        if (FAILED(GraphicsDevice::GetDevice()->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&pso))))
+        ComPtr<ID3D12PipelineState> pso;
+        if (FAILED(PersistentPsoCache::Graphics(GraphicsDevice::GetDevice(), desc, pso)))
         {
             Debug::Log("ERROR: Mekakure PSO creation failed (%s)\n", psPath);
             return nullptr;
         }
-        return pso;
+        return pso.Detach();
     }
 
     bool EnsureMekakureResources(UINT width, UINT height)

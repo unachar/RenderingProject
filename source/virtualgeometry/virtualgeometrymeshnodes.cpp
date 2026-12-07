@@ -1,4 +1,5 @@
 #include "pch.h"
+#include "persistentpsocache.h"
 #include "virtualgeometrymeshnodes.h"
 #include "graphicsdevice.h"
 #include "graphicslog.h"
@@ -188,8 +189,12 @@ namespace VirtualGeometryMeshNodes
             const uint32_t slots = static_cast<uint32_t>(pixels.size());
 
             // 固定機能（すべての区画で共通）
+            // RT Clusters 有効時は、SM 6.9 未満のピクセルシェーダーの RayQuery にクラスター化ジオメトリを許可する。
             const D3D12_STATE_OBJECT_CONFIG config{
-                D3D12_STATE_OBJECT_FLAG_WORK_GRAPHS_USE_GRAPHICS_STATE_FOR_GLOBAL_ROOT_SIGNATURE};
+                D3D12_STATE_OBJECT_FLAG_WORK_GRAPHS_USE_GRAPHICS_STATE_FOR_GLOBAL_ROOT_SIGNATURE |
+                (PersistentPsoCache::AllowsClusteredRayQuery()
+                 ? D3D12_STATE_OBJECT_FLAG_RAYQUERY_ALLOW_CLUSTERED_GEOMETRY_ON_PRE_SM69_SHADERS
+                 : D3D12_STATE_OBJECT_FLAG_NONE)};
             const D3D12_GLOBAL_ROOT_SIGNATURE globalRoot{desc.Root.Get()};
             const D3D12_DXIL_LIBRARY_DESC nodeLibrary{{library->GetBufferPointer(), library->GetBufferSize()}, 0, nullptr};
             const D3D12_PRIMITIVE_TOPOLOGY_TYPE topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;

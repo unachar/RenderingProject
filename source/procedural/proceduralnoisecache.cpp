@@ -1,5 +1,6 @@
 #include "pch.h"
 #include "proceduralnoisecache.h"
+#include "persistentpsocache.h"
 
 namespace ProcStudio
 {
@@ -22,7 +23,7 @@ namespace ProcStudio
         HRESULT result = D3D12SerializeRootSignature(&description, D3D_ROOT_SIGNATURE_VERSION_1, &signature, &diagnostics);
         if (SUCCEEDED(result))
         {
-            result = device->CreateRootSignature(0, signature->GetBufferPointer(), signature->GetBufferSize(),
+            result = PersistentPsoCache::CreateRootSignature(device, 0, signature->GetBufferPointer(), signature->GetBufferSize(),
                                                   IID_PPV_ARGS(&m_Root));
         }
         if (SUCCEEDED(result))
@@ -35,7 +36,7 @@ namespace ProcStudio
             D3D12_COMPUTE_PIPELINE_STATE_DESC pipeline{};
             pipeline.pRootSignature = m_Root.Get();
             pipeline.CS = {shader->GetBufferPointer(), shader->GetBufferSize()};
-            result = device->CreateComputePipelineState(&pipeline, IID_PPV_ARGS(&m_Pipeline));
+            result = PersistentPsoCache::Compute(device, pipeline, m_Pipeline);
         }
         const auto heap = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_DEFAULT);
         const auto allocate = [&](UINT64 bytes, ComPtr<ID3D12Resource>& resource) {

@@ -84,7 +84,7 @@ namespace VirtualGeometryBinning
             ComPtr<ID3DBlob> blob, error;
             Check(D3D12SerializeRootSignature(&description, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &error));
             auto* device = GraphicsDevice::GetDevice();
-            Check(device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(),
+            Check(PersistentPsoCache::CreateRootSignature(device, 0, blob->GetBufferPointer(), blob->GetBufferSize(),
                                               IID_PPV_ARGS(&state.Root)));
             auto pipeline = [&](const char* path, ComPtr<ID3D12PipelineState>& output) {
                 ComPtr<ID3DBlob> shader;

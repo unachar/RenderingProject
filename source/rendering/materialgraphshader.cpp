@@ -330,7 +330,7 @@ namespace MaterialGraphGpu
             const CD3DX12_ROOT_SIGNATURE_DESC description(5, parameters, 1, &sampler);
             ComPtr<ID3DBlob> signature, diagnostics;
             if (FAILED(D3D12SerializeRootSignature(&description, D3D_ROOT_SIGNATURE_VERSION_1, &signature, &diagnostics)) ||
-                FAILED(device->CreateRootSignature(0, signature->GetBufferPointer(), signature->GetBufferSize(),
+                FAILED(PersistentPsoCache::CreateRootSignature(device, 0, signature->GetBufferPointer(), signature->GetBufferSize(),
                                                    IID_PPV_ARGS(&s.Root))))
             {
                 return fail("ルートシグネチャを作れません");
@@ -1175,7 +1175,7 @@ namespace MaterialGraphSpecialization
         using Float4 = std::array<float, 4>;
         using Microsoft::WRL::ComPtr;
 
-        constexpr uint32_t kFormatVersion = 2;            // 生成コードの形式を変えたら上げる
+        constexpr uint32_t kFormatVersion = 3;            // 生成コードの形式を変えたら上げる
         constexpr uint32_t kRegisters = MaterialGraphVm::kMaxRegisters; // MG_VM_REGS
         constexpr uint32_t kMaxSteps = 512;               // MG_VM_MAX_STEPS
         constexpr uint32_t kMaxTexels = MaterialGraphVm::kMaxTexels;
@@ -1234,9 +1234,13 @@ namespace MaterialGraphSpecialization
         struct ProgramRecord
         {
             std::string Source;          // EvaluateMaterialGraphVmSpecialized を定義する HLSL（コンパイル時に生成）
-            std::vector<Float4> Texels;  // 登録時のプログラム（照合用テクセルを足す前）
+            std::vector<Float4> Texels;  // 登録時のプログラム（照合用テクセルを足す前。空 = 表面グラフなし）
             std::vector<uint8_t> Dims;   // 命令ごとの結果の成分数（空 = 不明）
             bool Baked = false;          // パラメーターの値も定数にした版（2 段目）
+            std::string DetailSource;    // EvaluateMaterialGraphDetailSpecialized を定義する HLSL
+            std::vector<Float4> DetailTexels; // リアルタイム変位細部プログラム（照合用テクセルを足す前）
+            std::vector<uint8_t> DetailDims;
+            bool DetailBaked = false;
             uint32_t Features = 0xffffffffu; // 使う機能（MG_SPEC_FEATURES。全ビット 1 = 機能では専用化しない）
             uint64_t LastUsed = 0;
             std::array<ShaderRecord, ShaderKindCount> Shaders;
@@ -1634,6 +1638,7 @@ namespace MaterialGraphSpecialization
             int Value = 0;
             std::string Condition;
             std::vector<int> Members; // 枠に入る値（index 順）
+            int ConditionValue = kZeroValue;
         };
 
         std::string ValueName(int value)
@@ -1641,14 +1646,36 @@ namespace MaterialGraphSpecialization
             return value == kZeroValue ? std::string("float4(0, 0, 0, 0)") : "v" + std::to_string(value);
         }
 
+        std::string GenerateEmptySurfaceStub()
+        {
+            return "// MaterialGraphSpecialization が生成（表面グラフなし・変位細部専用）。編集しないこと\n"
+                   "#ifndef MATERIAL_GRAPH_SPECIALIZED_INCLUDED\n"
+                   "#define MATERIAL_GRAPH_SPECIALIZED_INCLUDED\n"
+                   "bool MaterialGraphSpecializedMatches(Texture2D program)\n"
+                   "{\n"
+                   "    return false;\n"
+                   "}\n"
+                   "MaterialGraphVmOutput EvaluateMaterialGraphVmSpecialized(uint programSlot, MaterialGraphVmInput input,\n"
+                   "                                                         SamplerState materialSampler)\n"
+                   "{\n"
+                   "    MaterialGraphVmOutput output = (MaterialGraphVmOutput)0;\n"
+                   "    output.Out0 = int4(-1, -1, -1, -1);\n"
+                   "    output.Out1 = int4(-1, -1, -1, -1);\n"
+                   "    output.Out2 = int4(-1, -1, -1, -1);\n"
+                   "    return output;\n"
+                   "}\n"
+                   "#endif\n";
+        }
+
         std::string GenerateSource(const std::vector<Float4>& texels, const std::vector<Instruction>& code,
                                    uint32_t end, uint64_t key, uint64_t valueKey, bool baked,
                                    const std::string& opsPath, uint32_t features = 0xffffffffu,
-                                   const std::vector<uint8_t>& dims = {})
+                                   const std::vector<uint8_t>& dims = {}, bool detailMode = false)
         {
             const auto& header = texels[0];
             const bool worldSolid = (ToUint(header[3]) & 2u) != 0u;
             const bool noiseLod = features != 0xffffffffu && (features & 2048u) != 0u;
+            const bool useDerivativeNoiseLod = noiseLod && !detailMode;
             const Float4 keyTexel = KeyTexel(key);
             const Float4 valueTexel = KeyTexel(valueKey);
             const Float4 zero{0, 0, 0, 0};
@@ -1667,7 +1694,14 @@ namespace MaterialGraphSpecialization
             int liveOutputs[12];
             for (int i = 0; i < 12; ++i)
             {
-                liveOutputs[i] = consumed[i] ? outputs[i] : -1;
+                if (detailMode)
+                {
+                    liveOutputs[i] = i == 0 ? outputs[i] : -1;
+                }
+                else
+                {
+                    liveOutputs[i] = consumed[i] ? outputs[i] : -1;
+                }
             }
             const auto keep = LiveInstructions(texels, code, liveOutputs);
 
@@ -1789,18 +1823,25 @@ namespace MaterialGraphSpecialization
                 const std::string c = ValueName(node.Args[2]);
                 if (instruction.Op == 5 && texel(pc + 1 + instruction.ArgTexels)[0] == 4.0f) // ARITH lerp
                 {
-                    slots.push_back({root, node.Args[1], "any(" + c + " != 0)", {}});
+                    slots.push_back({root, node.Args[1], "any(" + c + " != 0)", {}, kZeroValue});
+                }
+                else if (instruction.Op == 5 && texel(pc + 1 + instruction.ArgTexels)[0] == 2.0f &&
+                         node.Args[0] != kZeroValue && node.Args[1] != kZeroValue && node.Args[0] != node.Args[1])
+                {
+                    // ARITH mul：片方が 0 なら、もう片方の重い部分グラフ（ノイズなど）の評価を丸ごと省く。
+                    slots.push_back({root, node.Args[1], "any(" + a + " != 0)", {}, node.Args[0]});
+                    slots.push_back({root, node.Args[0], "any(" + b + " != 0)", {}, node.Args[1]});
                 }
                 else if (instruction.Op == 26) // BLEND
                 {
-                    slots.push_back({root, node.Args[1], c + ".x != 0", {}});
+                    slots.push_back({root, node.Args[1], c + ".x != 0", {}, kZeroValue});
                 }
                 else if (instruction.Op == 19 && !node.Extra.empty()) // IF
                 {
-                    slots.push_back({root, node.Args[2], a + ".x > " + b + ".x", {}});
-                    slots.push_back({root, node.Args[3], a + ".x == " + b + ".x", {}});
+                    slots.push_back({root, node.Args[2], a + ".x > " + b + ".x", {}, kZeroValue});
+                    slots.push_back({root, node.Args[3], a + ".x == " + b + ".x", {}, kZeroValue});
                     slots.push_back({root, node.Extra[0].second,
-                                     "!(" + a + ".x > " + b + ".x) && !(" + a + ".x == " + b + ".x)", {}});
+                                     "!(" + a + ".x > " + b + ".x) && !(" + a + ".x == " + b + ".x)", {}, kZeroValue});
                 }
             }
             std::unordered_map<int, int> owner; // 値 → 枠（番号 + 1）
@@ -1831,15 +1872,16 @@ namespace MaterialGraphSpecialization
                             inside &= members.contains(user);
                         }
                     }
-                    inside = inside && op != static_cast<uint32_t>(kOpConst) && !UsesDerivatives(op, noiseLod) &&
-                             !owner.contains(value) && !pinned.contains(value) && !slotPinned.contains(value);
+                    inside = inside && op != static_cast<uint32_t>(kOpConst) &&
+                             !UsesDerivatives(op, useDerivativeNoiseLod) && !owner.contains(value) &&
+                             !pinned.contains(value) && !slotPinned.contains(value);
                     if (!inside)
                     {
                         continue;
                     }
                     members.insert(value);
                     heavy |= IsHeavy(op);
-                    if (op == 28 && noiseLod)
+                    if (op == 28 && useDerivativeNoiseLod)
                     {
                         slotPinned.insert(candidate.Args[0]); // 微分は分岐の外で求めるので、座標は外で計算する
                     }
@@ -1848,11 +1890,16 @@ namespace MaterialGraphSpecialization
                 {
                     continue;
                 }
-                // 座標を枠に入れてしまったノイズがあれば（座標が先に処理されることは無いが念のため）諦める
+                // 座標を枠に入れてしまったノイズや、条件値が枠自身・他枠へ入る構成は循環を防ぐため見送る。
                 bool valid = true;
                 for (const int value : slotPinned)
                 {
                     valid &= !members.contains(value);
+                }
+                if (slot.ConditionValue != kZeroValue &&
+                    (members.contains(slot.ConditionValue) || owner.contains(slot.ConditionValue)))
+                {
+                    valid = false;
                 }
                 if (!valid)
                 {
@@ -1878,7 +1925,7 @@ namespace MaterialGraphSpecialization
             const uint32_t surface = features != 0xffffffffu ? ((features >> 8u) & 3u) : 3u;
             int maskValue = kZeroValue;
             const char* maskSwizzle = ".x";
-            if (surface == 1u)
+            if (!detailMode && surface == 1u)
             {
                 if (outputs[6] >= 0)
                 {
@@ -1925,13 +1972,22 @@ namespace MaterialGraphSpecialization
             s.reserve(4096 + nodes.size() * 900);
             char line[512];
             s += "// MaterialGraphSpecialization が生成（キー " + KeyText(baked ? valueKey : key) +
-                 (baked ? "、値も定数" : "") + "）。編集しないこと\n";
-            s += "#ifndef MATERIAL_GRAPH_SPECIALIZED_INCLUDED\n#define MATERIAL_GRAPH_SPECIALIZED_INCLUDED\n";
+                 (baked ? "、値も定数" : "") + (detailMode ? "、変位細部" : "") + "）。編集しないこと\n";
+            if (detailMode)
+            {
+                s += "#ifndef MATERIAL_GRAPH_DETAIL_SPECIALIZED_INCLUDED\n#define MATERIAL_GRAPH_DETAIL_SPECIALIZED_INCLUDED\n";
+            }
+            else
+            {
+                s += "#ifndef MATERIAL_GRAPH_SPECIALIZED_INCLUDED\n#define MATERIAL_GRAPH_SPECIALIZED_INCLUDED\n";
+            }
             // 構造キー（[end]）。値を定数にした版は値キー（[end + 1]）も照合する
+            const char* matchFunction =
+                detailMode ? "MaterialGraphDetailSpecializedMatches" : "MaterialGraphSpecializedMatches";
             std::snprintf(line, sizeof(line),
-                          "bool MaterialGraphSpecializedMatches(Texture2D program)\n{\n"
+                          "bool %s(Texture2D program)\n{\n"
                           "    bool match = all(program.Load(int3(%u, MG_VM_ROW, 0)) == float4(%.1f, %.1f, %.1f, %.1f));\n",
-                          end, keyTexel[0], keyTexel[1], keyTexel[2], keyTexel[3]);
+                          matchFunction, end, keyTexel[0], keyTexel[1], keyTexel[2], keyTexel[3]);
             s += line;
             if (baked)
             {
@@ -1942,9 +1998,18 @@ namespace MaterialGraphSpecialization
                 s += line;
             }
             s += "    return match;\n}\n";
-            s += "MaterialGraphVmOutput EvaluateMaterialGraphVmSpecialized(uint programSlot, MaterialGraphVmInput input,\n"
-                 "                                                         SamplerState materialSampler)\n{\n"
-                 "    MaterialGraphVmOutput output = (MaterialGraphVmOutput)0;\n"
+            if (detailMode)
+            {
+                s += "MaterialGraphVmOutput EvaluateMaterialGraphDetailSpecialized(uint programSlot, MaterialGraphVmInput input,\n"
+                     "                                                             SamplerState materialSampler,\n"
+                     "                                                             float detailNoiseFootprint)\n{\n";
+            }
+            else
+            {
+                s += "MaterialGraphVmOutput EvaluateMaterialGraphVmSpecialized(uint programSlot, MaterialGraphVmInput input,\n"
+                     "                                                         SamplerState materialSampler)\n{\n";
+            }
+            s += "    MaterialGraphVmOutput output = (MaterialGraphVmOutput)0;\n"
                  "    Texture2D program = LoadMaterialTexture(programSlot - 1u);\n"
                  "    float time = MGVM_TIME(program.Load(int3(0, MG_VM_ROW, 0)).x);\n";
             s += std::string("    MGVM_DECLARE_CONTEXT(") + (worldSolid ? "true" : "false") + ")\n";
@@ -1952,6 +2017,10 @@ namespace MaterialGraphSpecialization
                  "#define MGVM_CASE(x) do {\n"
                  "#define MGVM_END_CASE } while (false);\n"
                  "#define MGVM_DEFAULT do {\n";
+            if (detailMode)
+            {
+                s += "#define MGVM_NOISE_FOOTPRINT detailNoiseFootprint\n";
+            }
 
             std::unordered_set<int> emitted;
             std::unordered_map<int, std::vector<size_t>> slotsOfRoot;
@@ -2038,7 +2107,7 @@ namespace MaterialGraphSpecialization
                     s += "#undef MGVM_ARGS1\n#define MGVM_ARGS1 " + RegisterLiteral(texel(pc + 2)) + "\n";
                     s += "#undef MGVM_ARGS2\n#define MGVM_ARGS2 " + RegisterLiteral(texel(pc + 3)) + "\n";
                     s += "#undef MGVM_IMM1\n#define MGVM_IMM1 " + FloatLiteral(texel(pc + 2 + argTexels)) + "\n";
-                    const bool footprint = instruction.Op == 28 && noiseLod && owner.contains(value);
+                    const bool footprint = instruction.Op == 28 && useDerivativeNoiseLod && owner.contains(value);
                     if (footprint)
                     {
                         s += "#define MGVM_NOISE_FOOTPRINT fp" + std::to_string(value) + "\n";
@@ -2074,7 +2143,7 @@ namespace MaterialGraphSpecialization
             // ノイズの LOD の微分：座標は枠の外で計算されている（pinned）ので、座標の直後に求める
             // （座標を計算した位置はどの枠の外でも良い。ここでは単純に、座標の値が出た直後に出す）
             std::unordered_map<int, std::vector<int>> footprintsAfter; // 座標の値 → ノイズの値
-            if (noiseLod)
+            if (useDerivativeNoiseLod)
             {
                 for (const auto& node : nodes)
                 {
@@ -2132,6 +2201,10 @@ namespace MaterialGraphSpecialization
                 s += "#endif\n";
             }
             emitScope(0, nullptr, "    ");
+            if (detailMode)
+            {
+                s += "#undef MGVM_NOISE_FOOTPRINT\n";
+            }
             s += "#undef MGVM_INTERPRETER\n#undef MGVM_OP\n#undef MGVM_CASE\n#undef MGVM_END_CASE\n#undef MGVM_DEFAULT\n"
                  "#undef MGVM_ARGS1\n#undef MGVM_ARGS2\n#undef MGVM_IMM1\n";
             // 出力（インタープリターと同じ既定値）
@@ -2249,6 +2322,10 @@ namespace MaterialGraphSpecialization
             std::string source;
             std::vector<Float4> texels;
             bool baked = false;
+            std::string detailSource;
+            std::vector<Float4> detailTexels;
+            std::vector<uint8_t> detailDims;
+            bool detailBaked = false;
             uint32_t features = 0xffffffffu;
             std::vector<uint8_t> dims;
             bool raytracing = false;
@@ -2277,6 +2354,10 @@ namespace MaterialGraphSpecialization
                         texels = found->second.Texels;
                         dims = found->second.Dims;
                         baked = found->second.Baked;
+                        detailSource = found->second.DetailSource;
+                        detailTexels = found->second.DetailTexels;
+                        detailDims = found->second.DetailDims;
+                        detailBaked = found->second.DetailBaked;
                         features = found->second.Features;
                         break;
                     }
@@ -2284,17 +2365,25 @@ namespace MaterialGraphSpecialization
                 }
                 raytracing = shared.Raytracing;
             }
+            static const std::string opsPath = Slashes("shader/hlsl/MaterialGraphVMOps.hlsli");
             if (source.empty())
             {
-                // HLSL は必要になったときに作る（値を変えるたびに登録される 2 段目の版は、多くがコンパイルされない）
-                std::vector<Instruction> code;
-                uint32_t end = 0;
-                if (Decode(texels, code, end) && !code.empty())
+                if (!texels.empty())
                 {
-                    static const std::string opsPath = Slashes("shader/hlsl/MaterialGraphVMOps.hlsli");
-                    const uint64_t structure = StructureKey(texels, code, dims);
-                    source = GenerateSource(texels, code, end, structure, ValueKey(structure, texels, code), baked,
-                                            opsPath, features, dims);
+                    // HLSL は必要になったときに作る（値を変えるたびに登録される 2 段目の版は、多くがコンパイルされない）
+                    std::vector<Instruction> code;
+                    uint32_t end = 0;
+                    if (Decode(texels, code, end) && !code.empty())
+                    {
+                        const uint64_t structure = StructureKey(texels, code, dims);
+                        source = GenerateSource(texels, code, end, structure, ValueKey(structure, texels, code), baked,
+                                                opsPath, features, dims, false);
+                    }
+                }
+                else if (!detailTexels.empty())
+                {
+                    // 変位細部のみを持つマテリアルでは空の表面スタブを出し、汎用 VM インタープリターを除外する。
+                    source = GenerateEmptySurfaceStub();
                 }
                 std::lock_guard lock(shared.Mutex);
                 if (auto found = shared.Programs.find(key); found != shared.Programs.end())
@@ -2302,13 +2391,36 @@ namespace MaterialGraphSpecialization
                     found->second.Source = source;
                 }
             }
+            if (detailSource.empty() && !detailTexels.empty())
+            {
+                std::vector<Instruction> detailCode;
+                uint32_t detailEnd = 0;
+                if (Decode(detailTexels, detailCode, detailEnd) && !detailCode.empty())
+                {
+                    const uint64_t detailStructure = StructureKey(detailTexels, detailCode, detailDims);
+                    detailSource = GenerateSource(detailTexels, detailCode, detailEnd, detailStructure,
+                                                  ValueKey(detailStructure, detailTexels, detailCode), detailBaked,
+                                                  opsPath, features, detailDims, true);
+                }
+                std::lock_guard lock(shared.Mutex);
+                if (auto found = shared.Programs.find(key); found != shared.Programs.end())
+                {
+                    found->second.DetailSource = detailSource;
+                }
+            }
             const auto start = std::chrono::steady_clock::now();
             const auto directory = OutputDirectory();
             const auto programFile = directory / (KeyText(key) + ".hlsli");
+            const auto detailProgramFile = directory / (KeyText(key) + "_detail.hlsli");
             const auto wrapperFile = directory / (KeyText(key) + "_" + ShaderName(kind) + ".hlsl");
+            const bool hasDetail = !detailSource.empty();
             std::string wrapper = "// MaterialGraphSpecialization が生成。編集しないこと\n";
             wrapper += "#define MG_SPECIALIZED_PROGRAM_FILE \"" + Slashes(programFile) + "\"\n";
-            if (baked)
+            if (hasDetail)
+            {
+                wrapper += "#define MG_SPECIALIZED_DETAIL_FILE \"" + Slashes(detailProgramFile) + "\"\n";
+            }
+            if (baked || detailBaked)
             {
                 // 値も定数の版：オクターブ数などが定数になるので、ノイズのループを展開させる
                 wrapper += "#define MG_NOISE_OCTAVE_LOOP\n";
@@ -2322,6 +2434,11 @@ namespace MaterialGraphSpecialization
                 {
                     wrapper += "#define MG_SPEC_NOISE_LOD 1\n"; // 画素に収まらないノイズのオクターブを省く
                 }
+                // POM（ビット 0）を使わない Nanite 専用 PS は深度出力を外し、Early-Z と VRS 2x2 を有効にする。
+                if (kind == ShaderNanite && (features & 1u) == 0u)
+                {
+                    wrapper += "#define VIRTUAL_GEOMETRY_NO_DEPTH_EXPORT 1\n";
+                }
             }
             const bool compute = kind == ShaderDisplayDetail;
             if (compute)
@@ -2332,14 +2449,18 @@ namespace MaterialGraphSpecialization
             wrapper += "#include \"" + Slashes(ShaderSource(kind)) + "\"\n";
             std::string error;
             ComPtr<ID3DBlob> blob;
-            if (!WriteText(programFile, source) || !WriteText(wrapperFile, wrapper))
+            const bool wroteDetail = !hasDetail || WriteText(detailProgramFile, detailSource);
+            if (source.empty() || !WriteText(programFile, source) || !wroteDetail || !WriteText(wrapperFile, wrapper))
             {
                 error = "cannot write " + Slashes(wrapperFile);
             }
             else
             {
-                // 合成はクアッド演算とコンピュートの微分を使うので SM 6.6。レイトレーシングの影は使わない
-                blob = CompileFile(wrapperFile, raytracing && !compute, false, compute ? "cs_6_6" : "ps_6_5", error);
+                // 合成はクアッド演算とコンピュートの微分を使うので SM 6.6。ピクセルシェーダーも SM 6.6 対応 GPU では
+                // IsHelperLane() を有効にするため ps_6_6 を使う（レイトレーシングの影は compute では使わない）。
+                const char* pixelProfile =
+                    GraphicsDevice::GetFeatureCapabilities().BindlessResources ? "ps_6_6" : "ps_6_5";
+                blob = CompileFile(wrapperFile, raytracing && !compute, false, compute ? "cs_6_6" : pixelProfile, error);
             }
             const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
             if (!blob)
@@ -2601,31 +2722,67 @@ namespace MaterialGraphSpecialization
 
     namespace
     {
-        // 機能による専用化の版のキー（呼び出し側が Mutex を持っていること）。元のプログラムの記録を写して作る
-        uint64_t VariantKey(Shared& shared, uint64_t key, uint32_t features)
+        // 機能・変位細部による専用化の版のキー（呼び出し側が Mutex を持っていること）。元のプログラムの記録を写して作る
+        uint64_t VariantKey(Shared& shared, uint64_t key, uint32_t features, uint64_t detailKey = 0)
         {
-            if (key == 0 || features == 0xffffffffu)
+            if (key == 0 && detailKey == 0)
+            {
+                return 0;
+            }
+            if (detailKey == 0 && features == 0xffffffffu)
             {
                 return key;
             }
-            auto base = shared.Programs.find(key);
-            if (base == shared.Programs.end())
+            auto surfaceBase = shared.Programs.end();
+            if (key != 0)
             {
-                return key;
+                surfaceBase = shared.Programs.find(key);
+                if (surfaceBase == shared.Programs.end())
+                {
+                    return 0;
+                }
+                surfaceBase->second.LastUsed = shared.Frame; // 版から作り直せるよう、元も使用中にしておく
             }
-            base->second.LastUsed = shared.Frame; // 版から作り直せるよう、元も使用中にしておく
+            auto detailBase = shared.Programs.end();
+            if (detailKey != 0)
+            {
+                detailBase = shared.Programs.find(detailKey);
+                if (detailBase == shared.Programs.end())
+                {
+                    return 0;
+                }
+                detailBase->second.LastUsed = shared.Frame;
+            }
             uint64_t variant = Fnv(14695981039346656037ull, &key, sizeof(key));
             variant = Fnv(variant, &features, sizeof(features));
+            if (detailKey != 0)
+            {
+                variant = Fnv(variant, &detailKey, sizeof(detailKey));
+                const char detailTag[] = "detail";
+                variant = Fnv(variant, detailTag, sizeof(detailTag));
+            }
             const char tag[] = "features";
             variant = Fnv(variant, tag, sizeof(tag));
-            variant = variant == 0 || variant == key ? variant + 3 : variant;
+            while (variant == 0 || variant == key || variant == detailKey)
+            {
+                variant += 3;
+            }
             auto found = shared.Programs.find(variant);
             if (found == shared.Programs.end())
             {
                 ProgramRecord record;
-                record.Texels = base->second.Texels;
-                record.Dims = base->second.Dims;
-                record.Baked = base->second.Baked;
+                if (surfaceBase != shared.Programs.end())
+                {
+                    record.Texels = surfaceBase->second.Texels;
+                    record.Dims = surfaceBase->second.Dims;
+                    record.Baked = surfaceBase->second.Baked;
+                }
+                if (detailBase != shared.Programs.end())
+                {
+                    record.DetailTexels = detailBase->second.Texels;
+                    record.DetailDims = detailBase->second.Dims;
+                    record.DetailBaked = detailBase->second.Baked;
+                }
                 record.Features = features;
                 record.LastUsed = shared.Frame;
                 shared.Programs.emplace(variant, std::move(record));
@@ -2639,23 +2796,59 @@ namespace MaterialGraphSpecialization
     } // namespace
 
     ID3D12PipelineState* SelectPipeline(uint64_t key, uint64_t valueKey, bool valuesStable, uint32_t features,
-                                        Pipeline pipeline)
+                                        Pipeline pipeline, uint64_t detailKey, uint64_t detailValueKey,
+                                        bool detailValuesStable)
     {
+        uint64_t stage1Key = 0;
+        uint64_t stage2Key = 0;
         {
             auto& shared = *SharedState();
             std::lock_guard lock(shared.Mutex);
-            key = VariantKey(shared, key, features);
-            valueKey = VariantKey(shared, valueKey, features);
+            stage1Key = VariantKey(shared, key, features, detailKey);
+            const bool surfaceCanBake = key == 0 || (valuesStable && valueKey != 0);
+            const bool detailCanBake = detailKey == 0 || (detailValuesStable && detailValueKey != 0);
+            const bool hasBakedPart = (key != 0 && valuesStable && valueKey != 0) ||
+                                      (detailKey != 0 && detailValuesStable && detailValueKey != 0);
+            if (surfaceCanBake && detailCanBake && hasBakedPart)
+            {
+                const uint64_t bakedSurface = key != 0 ? valueKey : 0;
+                const uint64_t bakedDetail = detailKey != 0 ? detailValueKey : 0;
+                stage2Key = VariantKey(shared, bakedSurface, features, bakedDetail);
+            }
         }
-        // 値の編集が止まっていれば 2 段目（値も定数）を作って使う。できるまでは 1 段目
-        if (valuesStable && valueKey != 0)
+        // 値の編集が止まっていれば 2 段目（値も定数）を作って使う。
+        // 1 段目が既に準備済みなら 2 段目の完成まで使い続け、未作成なら 2 段目だけコンパイルする。
+        if (stage2Key != 0)
         {
-            if (auto* pso = SpecializedPipeline(valueKey, pipeline))
+            if (auto* pso = SpecializedPipeline(stage2Key, pipeline))
             {
                 return pso;
             }
+            if (stage1Key != 0)
+            {
+                auto& shared = *SharedState();
+                std::lock_guard lock(shared.Mutex);
+                const size_t path = static_cast<size_t>(pipeline);
+                const uint64_t generation = shared.Generations[path];
+                auto foundStage1 = shared.Programs.find(stage1Key);
+                if (foundStage1 != shared.Programs.end())
+                {
+                    auto& stage1Record = foundStage1->second.Pipelines[path];
+                    if (stage1Record.Generation == generation && stage1Record.Status == Ready && stage1Record.Pso)
+                    {
+                        foundStage1->second.LastUsed = shared.Frame;
+                        return stage1Record.Pso.Get();
+                    }
+                }
+                auto foundStage2 = shared.Programs.find(stage2Key);
+                if (foundStage2 != shared.Programs.end() &&
+                    foundStage2->second.Pipelines[path].Status != Failed)
+                {
+                    return nullptr;
+                }
+            }
         }
-        return SpecializedPipeline(key, pipeline);
+        return SpecializedPipeline(stage1Key, pipeline);
     }
 
     ID3D12PipelineState* SpecializedPipeline(uint64_t key, Pipeline pipeline)
@@ -2829,6 +3022,9 @@ namespace MaterialGraphSpecialization
             uint64_t Key = 0;
             uint64_t ValueKey = 0;
             bool ValuesStable = false;
+            uint64_t DetailKey = 0;
+            uint64_t DetailValueKey = 0;
+            bool DetailValuesStable = false;
             uint32_t Features = 0xffffffffu;
             bool UsesTime = false;
         };
@@ -2855,8 +3051,8 @@ namespace MaterialGraphSpecialization
                 const uint32_t material = GpuScene::FindAssetMaterial(graph.Handle);
                 if (material < usage.size() && (usage[material] & usageBits) != 0)
                 {
-                    result.push_back(
-                        {material, graph.Key, graph.ValueKey, graph.ValuesStable, graph.Features, graph.UsesTime});
+                    result.push_back({material, graph.Key, graph.ValueKey, graph.ValuesStable, graph.DetailKey,
+                                      graph.DetailValueKey, graph.DetailValuesStable, graph.Features, graph.UsesTime});
                 }
             }
             return result;
@@ -2903,7 +3099,7 @@ namespace MaterialGraphSpecialization
             CD3DX12_ROOT_SIGNATURE_DESC description(7, parameters);
             ComPtr<ID3DBlob> blob, error;
             if (FAILED(D3D12SerializeRootSignature(&description, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &error)) ||
-                FAILED(device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(),
+                FAILED(PersistentPsoCache::CreateRootSignature(device, 0, blob->GetBufferPointer(), blob->GetBufferSize(),
                                                    IID_PPV_ARGS(&p.Root))))
             {
                 WriteGraphicsLog("MaterialGraphSpecialization: partition root signature failed\n");
@@ -3039,7 +3235,8 @@ namespace MaterialGraphSpecialization
         for (const auto& candidate : candidates)
         {
             auto* pso = SelectPipeline(candidate.Key, candidate.ValueKey, candidate.ValuesStable, candidate.Features,
-                                       pipeline);
+                                       pipeline, candidate.DetailKey, candidate.DetailValueKey,
+                                       candidate.DetailValuesStable);
             if (!pso)
             {
                 continue;
@@ -3146,7 +3343,8 @@ namespace MaterialGraphSpecialization
                 break;
             }
             if (auto* pso = SelectPipeline(candidate.Key, candidate.ValueKey, candidate.ValuesStable, candidate.Features,
-                                           Pipeline::Nanite))
+                                           Pipeline::Nanite, candidate.DetailKey, candidate.DetailValueKey,
+                                           candidate.DetailValuesStable))
             {
                 result.push_back({candidate.Material, pso});
             }
@@ -3165,7 +3363,8 @@ namespace MaterialGraphSpecialization
                 break;
             }
             if (auto* pso = SelectPipeline(candidate.Key, candidate.ValueKey, candidate.ValuesStable, candidate.Features,
-                                           Pipeline::Meshlet))
+                                           Pipeline::Meshlet, candidate.DetailKey, candidate.DetailValueKey,
+                                           candidate.DetailValuesStable))
             {
                 result.push_back({candidate.Material, pso});
             }
@@ -3184,7 +3383,8 @@ namespace MaterialGraphSpecialization
                 break;
             }
             if (auto* pso = SelectPipeline(candidate.Key, candidate.ValueKey, candidate.ValuesStable, candidate.Features,
-                                           Pipeline::GpuDriven))
+                                           Pipeline::GpuDriven, candidate.DetailKey, candidate.DetailValueKey,
+                                           candidate.DetailValuesStable))
             {
                 result.push_back({candidate.Material, pso});
             }
@@ -3207,7 +3407,8 @@ namespace MaterialGraphSpecialization
                 continue; // 再評価は時間で動くマテリアルの面が主な対象。それ以外は汎用版で足りる
             }
             if (auto* pso = SelectPipeline(candidate.Key, candidate.ValueKey, candidate.ValuesStable, candidate.Features,
-                                           Pipeline::DisplayDetail))
+                                           Pipeline::DisplayDetail, candidate.DetailKey, candidate.DetailValueKey,
+                                           candidate.DetailValuesStable))
             {
                 result.push_back({candidate.Material, pso});
             }

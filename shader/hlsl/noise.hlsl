@@ -156,6 +156,10 @@ namespace TextureNoise
         {
             return value;
         }
+        if ((uint) value < (uint) period)
+        {
+            return value;
+        }
         int remainder = value % period;
         return remainder < 0 ? remainder + period : remainder;
     }
@@ -263,20 +267,62 @@ namespace TextureNoise
     NOISE_DIFFERENTIABLE
     float InterpolateLatticeNoise(uint basis, float3 p, uint seed, int period)
     {
-        int3 cell = (int3) floor(p);
-        float3 local = p - cell;
-        float3 fade = LatticeFade(local);
-        float corners[8];
-        [unroll]
-        NOISE_DIFF_UNROLL
-        for (int index = 0; index < 8; ++index)
+        const int3 cell = (int3) floor(p);
+        const float3 local = p - cell;
+        const float3 fade = LatticeFade(local);
+
+        const int x0 = Wrap(cell.x, period);
+        const int y0 = Wrap(cell.y, period);
+        const int z0 = Wrap(cell.z, period);
+        int x1 = x0 + 1;
+        int y1 = y0 + 1;
+        int z1 = z0 + 1;
+        if (period > 0)
         {
-            int3 offset = int3(index & 1, (index >> 1) & 1, (index >> 2) & 1);
-            uint h = Hash3(WrapCell(cell + offset, period), seed);
-            corners[index] = LatticeCorner(basis, h, local - offset);
+            if (x1 >= period)
+            {
+                x1 = 0;
+            }
+            if (y1 >= period)
+            {
+                y1 = 0;
+            }
+            if (z1 >= period)
+            {
+                z1 = 0;
+            }
         }
-        float a = LatticeBilinear(float4(corners[0], corners[1], corners[2], corners[3]), fade.xy);
-        float b = LatticeBilinear(float4(corners[4], corners[5], corners[6], corners[7]), fade.xy);
+
+        const uint mx0 = (uint) x0 * NoiseHashConstants::CoordinateMultiplierX;
+        const uint mx1 = (uint) x1 * NoiseHashConstants::CoordinateMultiplierX;
+        const uint my0 = (uint) y0 * NoiseHashConstants::CoordinateMultiplierY;
+        const uint my1 = (uint) y1 * NoiseHashConstants::CoordinateMultiplierY;
+
+        const uint hz0 = Hash((uint) z0 * NoiseHashConstants::CoordinateMultiplierZ ^ seed);
+        const uint hy00 = Hash(my0 ^ hz0);
+        const uint hy10 = Hash(my1 ^ hz0);
+
+        const float c000 = LatticeCorner(basis, Hash(mx0 ^ hy00), local);
+        const float c100 = LatticeCorner(basis, Hash(mx1 ^ hy00), local - float3(1.0f, 0.0f, 0.0f));
+        const float c010 = LatticeCorner(basis, Hash(mx0 ^ hy10), local - float3(0.0f, 1.0f, 0.0f));
+        const float c110 = LatticeCorner(basis, Hash(mx1 ^ hy10), local - float3(1.0f, 1.0f, 0.0f));
+        const float a = LatticeBilinear(float4(c000, c100, c010, c110), fade.xy);
+
+        // UV 平面ノイズ（p.z == 0）など z が格子点上のときは z+1 面の寄与が 0 のため評価を省く。
+        if (fade.z == 0.0f)
+        {
+            return a;
+        }
+
+        const uint hz1 = Hash((uint) z1 * NoiseHashConstants::CoordinateMultiplierZ ^ seed);
+        const uint hy01 = Hash(my0 ^ hz1);
+        const uint hy11 = Hash(my1 ^ hz1);
+
+        const float c001 = LatticeCorner(basis, Hash(mx0 ^ hy01), local - float3(0.0f, 0.0f, 1.0f));
+        const float c101 = LatticeCorner(basis, Hash(mx1 ^ hy01), local - float3(1.0f, 0.0f, 1.0f));
+        const float c011 = LatticeCorner(basis, Hash(mx0 ^ hy11), local - float3(0.0f, 1.0f, 1.0f));
+        const float c111 = LatticeCorner(basis, Hash(mx1 ^ hy11), local - float3(1.0f, 1.0f, 1.0f));
+        const float b = LatticeBilinear(float4(c001, c101, c011, c111), fade.xy);
         return lerp(a, b, fade.z);
     }
 

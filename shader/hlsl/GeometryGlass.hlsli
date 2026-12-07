@@ -15,6 +15,7 @@ ByteAddressBuffer GlassVertices[16384] : register(t1, space12);
 ByteAddressBuffer GlassIndices[16384] : register(t0, space13);
 Texture2D<float4> GlassTextures[16384] : register(t0, space14);
 #include "GlassHitLighting.hlsli"
+#include "ClusterPrimitive.hlsli"
 
 uint GlassIndex(uint instance, uint index, GlassMeshData mesh)
 {
@@ -59,7 +60,9 @@ bool TraceGlassBoundary(float3 origin, float3 direction, float coneAngle, float 
         return false;
     }
     GlassMeshData mesh = GlassMeshes[instance];
-    uint primitive = query.CommittedPrimitiveIndex();
+    // RT Clusters のヒットは元の三角形番号に戻す（変換表はインデックスバッファのリソース先頭）
+    uint primitive = ResolveClusterPrimitive(GlassIndices[NonUniformResourceIndex(instance)],
+                                             query.CommittedGeometryIndex(), query.CommittedPrimitiveIndex());
     if (primitive >= mesh.Flags.z)
     {
         return false;

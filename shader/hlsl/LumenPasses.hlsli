@@ -94,7 +94,7 @@ groupshared float3 LumenMaximum[64];
     {
         return;
     }
-    uint primitive = query.CommittedPrimitiveIndex();
+    uint primitive = REFLECTION_COMMITTED_PRIMITIVE(query);
     float2 bary = query.CommittedTriangleBarycentrics();
     ReflectionGeometry mesh = ReflectionMeshes[work.x];
     float3 weights = float3(1 - bary.x - bary.y, bary);
@@ -308,7 +308,7 @@ float3 LumenIncoming(float3 position, float3 normal, uint seed, out float hitDis
     }
     hitDistance = query.CommittedRayT();
     uint instance = query.CommittedInstanceID();
-    uint primitive = query.CommittedPrimitiveIndex();
+    uint primitive = REFLECTION_COMMITTED_PRIMITIVE(query);
     float3 hitPosition = ray.Origin + direction * hitDistance;
     // 近距離ヒットでは完全なシェーディングを行う。レイより大きいセルは接触部の照明をぼかし、光漏れを起こす。
     bool useWorld = CacheParameters.x > 0.5f && hitDistance > LumenWorldCellSize(hitPosition) * 2;

@@ -348,6 +348,8 @@ MGVM_CASE(MG_OP_NOISE)
         const float noiseFootprint = max(length(ddx(p)), length(ddy(p)));
 #endif
         result = TextureNoise::Noise(p, (uint)imm.x, (uint)imm.y, MGVM_Seed(imm.z, imm.w), settings, noiseFootprint).xxxx;
+#elif MGVM_INTERPRETER
+        result = TextureNoise::Noise(p, (uint)imm.x, (uint)imm.y, MGVM_Seed(imm.z, imm.w), settings, noiseFootprint).xxxx;
 #else
         result = TextureNoise::Noise(p, (uint)imm.x, (uint)imm.y, MGVM_Seed(imm.z, imm.w), settings).xxxx;
 #endif

@@ -4,6 +4,7 @@
 #include <cstring>
 #include <chrono>
 #include <thread>
+#include "persistentpsocache.h"
 
 namespace ProcStudio
 {
@@ -92,7 +93,7 @@ namespace ProcStudio
         const CD3DX12_ROOT_SIGNATURE_DESC description(4, parameters);
         ComPtr<ID3DBlob> signature, diagnostics;
         if (FAILED(D3D12SerializeRootSignature(&description, D3D_ROOT_SIGNATURE_VERSION_1, &signature, &diagnostics)) ||
-            FAILED(device->CreateRootSignature(0, signature->GetBufferPointer(), signature->GetBufferSize(),
+            FAILED(PersistentPsoCache::CreateRootSignature(device, 0, signature->GetBufferPointer(), signature->GetBufferSize(),
                                                IID_PPV_ARGS(&impl.Root))))
         {
             error = "GPU texture root signature creation failed";
@@ -113,7 +114,7 @@ namespace ProcStudio
             D3D12_COMPUTE_PIPELINE_STATE_DESC pipelineDescription{};
             pipelineDescription.pRootSignature = impl.Root.Get();
             pipelineDescription.CS = CD3DX12_SHADER_BYTECODE(shader.Get());
-            if (FAILED(device->CreateComputePipelineState(&pipelineDescription, IID_PPV_ARGS(&pipeline))))
+            if (FAILED(PersistentPsoCache::Compute(device, pipelineDescription, pipeline)))
             {
                 error = "GPU texture pipeline creation failed";
                 return false;

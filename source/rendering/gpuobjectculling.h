@@ -30,6 +30,7 @@
 #include "shaderdescription.h"
 #include <cstring>
 #include <vector>
+#include "persistentpsocache.h"
 
 class GpuObjectCulling final
 {
@@ -309,7 +310,7 @@ class GpuObjectCulling final
         rootDescription.Init(_countof(parameters), parameters, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE);
         ComPtr<ID3DBlob> serialized;
         if (FAILED(D3D12SerializeRootSignature(&rootDescription, D3D_ROOT_SIGNATURE_VERSION_1, &serialized, &errors)) ||
-            FAILED(device->CreateRootSignature(0, serialized->GetBufferPointer(), serialized->GetBufferSize(),
+            FAILED(PersistentPsoCache::CreateRootSignature(device, 0, serialized->GetBufferPointer(), serialized->GetBufferSize(),
                                                IID_PPV_ARGS(&s.Root))))
         {
             return false;
@@ -325,7 +326,7 @@ class GpuObjectCulling final
         D3D12_COMPUTE_PIPELINE_STATE_DESC pipeline{};
         pipeline.pRootSignature = s.Root.Get();
         pipeline.CS = CD3DX12_SHADER_BYTECODE(shader.Get());
-        if (FAILED(device->CreateComputePipelineState(&pipeline, IID_PPV_ARGS(&s.Pipeline))))
+        if (FAILED(PersistentPsoCache::Compute(device, pipeline, s.Pipeline)))
         {
             return false;
         }

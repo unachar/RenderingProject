@@ -29,6 +29,8 @@ namespace RenderFeature
         uint32_t MaxGroupSharedMemoryAS = 32768;
         uint32_t MaxGroupSharedMemoryMS = 28672;
         bool RaytracingClusters = false;
+        // DXR 1.2（Raytracing Tier 1.2）+ SM 6.9：Shader Execution Reordering（MaybeReorderThread / HitObject）。
+        bool ShaderExecutionReordering = false;
     };
 
     struct Requirements

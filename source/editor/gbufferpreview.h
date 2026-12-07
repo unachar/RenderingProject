@@ -2,6 +2,7 @@
 
 #include "gbufferpreviewshader.h"
 #include "imguishadercompiler.h"
+#include "persistentpsocache.h"
 
 // An ImGui draw callback keeps data textures out of the regular alpha-blended image shader.
 namespace GBufferPreview
@@ -33,7 +34,7 @@ namespace GBufferPreview
         rootDesc.Init(3, parameters, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT);
         ComPtr<ID3DBlob> serialized, errors;
         if (FAILED(D3D12SerializeRootSignature(&rootDesc, D3D_ROOT_SIGNATURE_VERSION_1, &serialized, &errors)) ||
-            FAILED(device->CreateRootSignature(0, serialized->GetBufferPointer(), serialized->GetBufferSize(),
+            FAILED(PersistentPsoCache::CreateRootSignature(device, 0, serialized->GetBufferPointer(), serialized->GetBufferSize(),
                                                IID_PPV_ARGS(&RootSignature))))
         {
             return false;
@@ -70,7 +71,7 @@ namespace GBufferPreview
         desc.RTVFormats[0] = targetFormat;
         desc.DSVFormat = depthFormat;
         desc.SampleDesc.Count = 1;
-        if (FAILED(device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&Pipeline))))
+        if (FAILED(PersistentPsoCache::Graphics(device, desc, Pipeline)))
         {
             Shutdown();
             return false;

@@ -265,6 +265,18 @@ bool GraphicsDevice::Init(HWND hwnd)
     {
         g_FeatureCapabilities.RaytracingClusters = rt2Options.ClustersAndPTLASSupported != FALSE;
     }
+    // RT Clusters（D3D12 標準の CLAS / BLAS from CLAS）は DX12_RT_CLUSTERS=1 のときだけ使う。
+    // クラスター化 BLAS を含む TLAS を SM 6.9 未満の RayQuery で読むため、全 PSO にフラグを付ける。
+    // PSO の生成より前に決める必要があるので、ここ（機能検出の直後）で設定する。
+    {
+        char clusterFlag[8]{};
+        const bool requested =
+            GetEnvironmentVariableA("DX12_RT_CLUSTERS", clusterFlag, sizeof(clusterFlag)) > 0 && atoi(clusterFlag) != 0;
+        PersistentPsoCache::SetAllowClusteredRayQuery(requested && g_FeatureCapabilities.RaytracingClusters);
+        WriteGraphicsLog("RT Clusters (D3D12): supported=%u requested=%u\n",
+                         static_cast<unsigned>(g_FeatureCapabilities.RaytracingClusters),
+                         static_cast<unsigned>(requested));
+    }
     const bool psdbReady = PersistentPsoCache::InitializePsdb(m_Device.Get());
     WriteGraphicsLog(
         "SM6.10 capabilities: sm610=%u explicit_psdb=%u (active=%u) uav_depth=%u gsm_cs=%u gsm_as=%u gsm_ms=%u "
@@ -299,6 +311,14 @@ bool GraphicsDevice::Init(HWND hwnd)
     if (SUCCEEDED(m_Device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, &options5, sizeof(options5))))
     {
         g_FeatureCapabilities.Raytracing = options5.RaytracingTier >= D3D12_RAYTRACING_TIER_1_1;
+        // DXR 1.2（Tier 1.2 = 12）で SER が実際に並べ替えを行う。SM 6.9 未満ではライブラリをコンパイルできない。
+        // 値で比較するのは、古いヘッダーに D3D12_RAYTRACING_TIER_1_2 の定義がないため。
+        constexpr int kRaytracingTier12 = 12;
+        g_FeatureCapabilities.ShaderExecutionReordering =
+            static_cast<int>(options5.RaytracingTier) >= kRaytracingTier12 && SUCCEEDED(shaderModelResult) &&
+            linAlgShaderModel.HighestShaderModel >= D3D_SHADER_MODEL_6_9;
+        WriteGraphicsLog("DXR: tier=%d ser=%u\n", static_cast<int>(options5.RaytracingTier),
+                         static_cast<unsigned>(g_FeatureCapabilities.ShaderExecutionReordering));
     }
     D3D12_FEATURE_DATA_D3D12_OPTIONS7 options7{};
     if (SUCCEEDED(m_Device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS7, &options7, sizeof(options7))))
@@ -573,7 +593,7 @@ bool GraphicsDevice::Init(HWND hwnd)
         return false;
     }
     WriteGraphicsLog("Step: CreateRootSignature\n");
-    hr = m_Device->CreateRootSignature(0, signature->GetBufferPointer(), signature->GetBufferSize(),
+    hr = PersistentPsoCache::CreateRootSignature(m_Device, 0, signature->GetBufferPointer(), signature->GetBufferSize(),
                                        IID_PPV_ARGS(&m_RootSignature));
     if (FAILED(hr))
     {

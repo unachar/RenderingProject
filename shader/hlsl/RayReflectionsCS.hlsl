@@ -2,6 +2,7 @@
 #define SHADER_3D
 #define SHADER_RAYTRACING
 #define SKY_COMPUTE
+#include "ClusterPrimitive.hlsli"
 #include "common.hlsl"
 // 大気 LUT の物理的な空（ルート引数 13、space6、クランプサンプラー s1）。
 #define SKY_LUT 1
@@ -446,6 +447,16 @@ float3 SampleVisibleGgx(float3 view, float3 normal, float roughness, float2 rand
     float3 localHalf = normalize(float3(hemisphereNormal.xy * alpha, max(hemisphereNormal.z, 0)));
     return normalize(tangent * localHalf.x + bitangent * localHalf.y + normal * localHalf.z);
 }
+
+// RT Clusters（クラスター BLAS）のヒットを元の三角形番号に戻す（ClusterPrimitive.hlsli）。
+// 変換表はインデックスバッファのリソース先頭にある。
+uint ResolveReflectionPrimitive(uint instance, uint geometryIndex, uint primitive)
+{
+    return ResolveClusterPrimitive(SceneIndices[NonUniformResourceIndex(instance)], geometryIndex, primitive);
+}
+
+#define REFLECTION_COMMITTED_PRIMITIVE(query) \
+    ResolveReflectionPrimitive((query).CommittedInstanceID(), (query).CommittedGeometryIndex(), (query).CommittedPrimitiveIndex())
 
 uint LoadReflectionIndex(uint instance, uint index, ReflectionGeometry mesh)
 {
@@ -992,7 +1003,23 @@ bool AdaptiveReflection(uint2 pixel, float depth, float3 position, float3 normal
     }
     AdaptiveGuideOut[id.xy] =
         float4(normalize(ReflectionNormal.Load(int3(id.xy, 0)).xyz * 2 - 1), ReflectionDepth.Load(int3(id.xy, 0)));
-}[numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID)
+}
+
+#if !defined(REFLECTION_SER)
+#define REFLECTION_SER 0
+#endif
+
+#if REFLECTION_SER
+// SER（DXR 1.2 / SM 6.9）：インラインでトレースした結果を HitObject に変換し、ヒットしたインスタンス
+// （≒ メッシュ・マテリアル）ごとにスレッドを並べ替えてから ShadeReflectionHit を実行する。
+// 粗い面の反射はウェーブ内でヒット先がばらばらになり、テクスチャ読み出しと分岐が発散しやすい。
+// MaybeReorderThread は raygeneration シェーダーでのみ使えるため、DXR パイプライン版でだけ有効にする。
+// RayQuery の状態は並べ替えをまたいで保持せず、必要な値を先にローカルへ取り出す。
+#define REFLECTION_SER_HINT_BITS 16u
+#endif
+
+// 反射トレースの本体。コンピュート版（main）と DXR パイプライン版（ReflectionRayGen）で共有する。
+void TraceReflectionPixel(uint3 id)
 {
     // 負荷削減：NRD がある場合は半分のピクセル（チェッカーボード）だけトレースし、NRD が残りを復元する
     // （GI の TraceDiffuse と同じ詰め方：トレースしたピクセルを (x >> 1, y) に格納。NRD の CheckerboardMode::BLACK）
@@ -1135,18 +1162,42 @@ bool AdaptiveReflection(uint2 pixel, float depth, float3 position, float3 normal
         }
         bool sampleHit = query.CommittedStatus() != COMMITTED_NOTHING;
         float sampleDistance = sampleHit ? query.CommittedRayT() : 65504;
+        // シェーディングに必要なヒット情報を先に取り出す（SER の並べ替えで RayQuery を持ち越さない）。
+        uint hitInstance = 0;
+        uint hitPrimitive = 0;
+        float2 hitBarycentrics = 0;
+#if defined(USE_SM610_RT_POSITIONS) && (USE_SM610_RT_POSITIONS != 0)
+        BuiltInTrianglePositions hitObjectPositions = (BuiltInTrianglePositions)0;
+#endif
+        if (sampleHit)
+        {
+            hitInstance = query.CommittedInstanceID();
+            hitPrimitive = REFLECTION_COMMITTED_PRIMITIVE(query);
+            hitBarycentrics = query.CommittedTriangleBarycentrics();
+#if defined(USE_SM610_RT_POSITIONS) && (USE_SM610_RT_POSITIONS != 0)
+            hitObjectPositions = query.CommittedTriangleObjectPositions();
+#endif
+        }
+#if REFLECTION_SER
+        {
+            dx::HitObject hitObject = dx::HitObject::FromRayQuery(query);
+            // 0 はミス（空のシェーディング）。ヒットはインスタンス ID + 1 でまとめる。
+            const uint coherenceHint =
+                sampleHit ? 1u + (hitInstance % ((1u << REFLECTION_SER_HINT_BITS) - 1u)) : 0u;
+            dx::MaybeReorderThread(hitObject, coherenceHint, REFLECTION_SER_HINT_BITS);
+        }
+#endif
         float3 sampleRadiance;
         if (sampleHit)
         {
 #if defined(USE_SM610_RT_POSITIONS) && (USE_SM610_RT_POSITIONS != 0)
-            sampleRadiance = ShadeReflectionHit(
-                query.CommittedInstanceID(), query.CommittedPrimitiveIndex(), query.CommittedTriangleBarycentrics(),
-                ray.Origin + direction * sampleDistance, direction, false, seed * 7919u + 17u + sampleIndex * 104729u,
-                query.CommittedTriangleObjectPositions());
+            sampleRadiance = ShadeReflectionHit(hitInstance, hitPrimitive, hitBarycentrics,
+                                                ray.Origin + direction * sampleDistance, direction, false,
+                                                seed * 7919u + 17u + sampleIndex * 104729u, hitObjectPositions);
 #else
-            sampleRadiance = ShadeReflectionHit(
-                query.CommittedInstanceID(), query.CommittedPrimitiveIndex(), query.CommittedTriangleBarycentrics(),
-                ray.Origin + direction * sampleDistance, direction, false, seed * 7919u + 17u + sampleIndex * 104729u);
+            sampleRadiance = ShadeReflectionHit(hitInstance, hitPrimitive, hitBarycentrics,
+                                                ray.Origin + direction * sampleDistance, direction, false,
+                                                seed * 7919u + 17u + sampleIndex * 104729u);
 #endif
         }
         else
@@ -1192,6 +1243,20 @@ bool AdaptiveReflection(uint2 pixel, float depth, float3 position, float3 normal
     NoisyRadiance[storage] = float4(radiance, hitDistance);
 #endif
 }
+
+[numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID)
+{
+    TraceReflectionPixel(id);
+}
+
+#if REFLECTION_SER
+// DXR パイプライン版の入口（lib_6_9 以上でコンパイル）。ディスパッチの大きさはコンピュート版のスレッド数と同じ。
+// ヒットグループ・ミスシェーダーは使わない（トレースは RayQuery、並べ替えだけを SER で行う）。
+[shader("raygeneration")] void ReflectionRayGen()
+{
+    TraceReflectionPixel(uint3(DispatchRaysIndex().xy, 0));
+}
+#endif
 
 #if USE_NRD
 [numthreads(8, 8, 1)] void Compose(uint3 id : SV_DispatchThreadID) {
@@ -1300,7 +1365,9 @@ float3 SampleEmissiveIrradiance(float3 position, float3 normal, uint seed, uint2
     return SampleEmission(instance, uv) * (cosine * solidAngle * emitterCount);
 }
 
-[numthreads(8, 8, 1)] void TraceDiffuse(uint3 id : SV_DispatchThreadID) {
+// 拡散 GI トレースの本体。コンピュート版（TraceDiffuse）と DXR パイプライン版（GiRayGen、SER）で共有する。
+void TraceDiffusePixel(uint3 id)
+{
     // NRD のチェッカーボード入力は詰めた配置を使い、横並びの各組の追跡ピクセルを
     // (x >> 1, y)、つまりテクスチャの左半分へ格納する。全解像度の位置へ書くと、
     // NRD が画面を横に引き伸ばした像と過去フレームの古いテクセルを読み取り、
@@ -1418,19 +1485,42 @@ float3 SampleEmissiveIrradiance(float3 position, float3 normal, uint seed, uint2
     float hitDistance = ray.TMax;
     float3 incoming = 0;
     float3 secondaryNormal = -direction;
-    if (query.CommittedStatus() != COMMITTED_NOTHING)
+    // シェーディングに必要なヒット情報を先に取り出す（SER の並べ替えで RayQuery を持ち越さない）。
+    const bool giHit = query.CommittedStatus() != COMMITTED_NOTHING;
+    uint giInstance = 0;
+    uint giPrimitive = 0;
+    float2 giBarycentrics = 0;
+#if defined(USE_SM610_RT_POSITIONS) && (USE_SM610_RT_POSITIONS != 0)
+    BuiltInTrianglePositions giPositions = (BuiltInTrianglePositions)0;
+#endif
+    if (giHit)
     {
         hitDistance = query.CommittedRayT();
+        giInstance = query.CommittedInstanceID();
+        giPrimitive = REFLECTION_COMMITTED_PRIMITIVE(query);
+        giBarycentrics = query.CommittedTriangleBarycentrics();
+#if defined(USE_SM610_RT_POSITIONS) && (USE_SM610_RT_POSITIONS != 0)
+        giPositions = query.CommittedTriangleObjectPositions();
+#endif
+    }
+#if REFLECTION_SER
+    {
+        // 拡散バウンスはヒット先がウェーブ内でばらばらになりやすい。インスタンスごとに並べ替えてからシェーディングする
+        dx::HitObject hitObject = dx::HitObject::FromRayQuery(query);
+        const uint coherenceHint = giHit ? 1u + (giInstance % ((1u << REFLECTION_SER_HINT_BITS) - 1u)) : 0u;
+        dx::MaybeReorderThread(hitObject, coherenceHint, REFLECTION_SER_HINT_BITS);
+    }
+#endif
+    if (giHit)
+    {
         // 二重加算を避けるため、発光は面積サンプリングで別に推定する。
         float3 hitPosition = ray.Origin + direction * hitDistance;
         float3 hitDiffuse, hitNormal;
 #if defined(USE_SM610_RT_POSITIONS) && (USE_SM610_RT_POSITIONS != 0)
-        incoming = ShadeReflectionHit(query.CommittedInstanceID(), query.CommittedPrimitiveIndex(),
-                                      query.CommittedTriangleBarycentrics(), hitPosition, direction, true, seed,
-                                      query.CommittedTriangleObjectPositions(), hitDiffuse, hitNormal);
+        incoming = ShadeReflectionHit(giInstance, giPrimitive, giBarycentrics, hitPosition, direction, true, seed,
+                                      giPositions, hitDiffuse, hitNormal);
 #else
-        incoming = ShadeReflectionHit(query.CommittedInstanceID(), query.CommittedPrimitiveIndex(),
-                                      query.CommittedTriangleBarycentrics(), hitPosition, direction, true, seed,
+        incoming = ShadeReflectionHit(giInstance, giPrimitive, giBarycentrics, hitPosition, direction, true, seed,
                                       hitDiffuse, hitNormal);
 #endif
         secondaryNormal = hitNormal;
@@ -1454,7 +1544,7 @@ float3 SampleEmissiveIrradiance(float3 position, float3 normal, uint seed, uint2
     {
         // 初期候補：元の PDF = cos / pi、目標値 = importance(L) * cos。
         GiReservoir reservoir;
-        bool hit = query.CommittedStatus() != COMMITTED_NOTHING;
+        bool hit = giHit;
         reservoir.Position = hit ? ray.Origin + direction * hitDistance : position + direction * 10000.0f;
         reservoir.Normal = secondaryNormal; // 空間再利用のヤコビアンに必要
         reservoir.Radiance = min(max(incoming, 0.0f), 65504.0f);
@@ -1477,7 +1567,20 @@ float3 SampleEmissiveIrradiance(float3 position, float3 normal, uint seed, uint2
 #endif
 }
 
-    [numthreads(8, 8, 1)] void FilterDiffuse(uint3 id : SV_DispatchThreadID)
+[numthreads(8, 8, 1)] void TraceDiffuse(uint3 id : SV_DispatchThreadID)
+{
+    TraceDiffusePixel(id);
+}
+
+#if REFLECTION_SER
+// GI の DXR パイプライン版の入口（ReflectionRayGen と同じライブラリ）。ディスパッチはトレースする幅 × 高さ。
+[shader("raygeneration")] void GiRayGen()
+{
+    TraceDiffusePixel(uint3(DispatchRaysIndex().xy, 0));
+}
+#endif
+
+[numthreads(8, 8, 1)] void FilterDiffuse(uint3 id : SV_DispatchThreadID)
 {
     uint2 pixel = id.xy;
     if (any(pixel >= ReflectionExtent.xy))

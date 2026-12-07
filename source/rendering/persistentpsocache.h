@@ -10,6 +10,20 @@
 // CachedPSO はドライバーが検証するヒント。拒否されたらバイナリなしで再試行する。
 class PersistentPsoCache final
 {
+    // {6F1C4A52-3B7E-4D21-9A0C-5E8B2D7F1A93}：ルートシグネチャのシリアライズ済みバイト列の FNV-1a ハッシュ
+    static constexpr GUID kRootSignatureHashGuid = {
+        0x6f1c4a52, 0x3b7e, 0x4d21, {0x9a, 0x0c, 0x5e, 0x8b, 0x2d, 0x7f, 0x1a, 0x93}};
+
+    static ID3D12Device* AsDevice(ID3D12Device* device)
+    {
+        return device;
+    }
+
+    template <class T> static ID3D12Device* AsDevice(const ComPtr<T>& device)
+    {
+        return device.Get();
+    }
+
     struct Key
     {
         uint64_t Value = 1469598103934665603ull;
@@ -36,6 +50,23 @@ class PersistentPsoCache final
         void Text(const char* text)
         {
             Add(text, text ? strlen(text) : 0);
+        }
+
+        // ルートシグネチャはオブジェクトから中身を取り出せないため、作成時に付けた内容ハッシュ
+        // （CreateRootSignature 参照）を使う。タグのないものは区別できないので目印だけ混ぜる。
+        void Root(ID3D12RootSignature* root)
+        {
+            uint64_t hash = 0;
+            UINT size = sizeof(hash);
+            if (root && SUCCEEDED(root->GetPrivateData(kRootSignatureHashGuid, &size, &hash)) && size == sizeof(hash))
+            {
+                Text("root");
+                Add(hash);
+            }
+            else
+            {
+                Text(root ? "root-untagged" : "root-none");
+            }
         }
 
         void Blend(const D3D12_BLEND_DESC& state)
@@ -96,11 +127,26 @@ class PersistentPsoCache final
     using PsdbSubobject =
         StreamSubobject<D3D12_SHADER_CACHE_SESSION_SUBOBJECT_DESC, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PSDB>;
 
+    using FlagsSubobject = StreamSubobject<D3D12_PIPELINE_STATE_FLAGS, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_FLAGS>;
+
+    // メッシュシェーダーのストリームはフラグのサブオブジェクトを持たないため、ここで足す（s_ExtraFlags 用）。
     template <class Stream> struct MeshPsdbStream
     {
         Stream Base;
+        FlagsSubobject Flags;
         PsdbSubobject Psdb;
     };
+
+    template <class Stream> struct MeshFlagsStream
+    {
+        Stream Base;
+        FlagsSubobject Flags;
+    };
+
+    // 全 PSO に付けるフラグ。クラスター化ジオメトリ（RT Clusters）を含む TLAS を SM 6.9 未満の
+    // RayQuery でトレースするには、PSO に RAYQUERY_ALLOW_CLUSTERED_GEOMETRY_ON_PRE_SM69_SHADERS が要る。
+    // どの PSO がトレースするかを個別に管理せず、有効時は一律に付ける（PSO 生成前に設定すること）。
+    static inline D3D12_PIPELINE_STATE_FLAGS s_ExtraFlags = D3D12_PIPELINE_STATE_FLAG_NONE;
 
     struct GraphicsPsdbStream
     {
@@ -189,6 +235,44 @@ class PersistentPsoCache final
     }
 
   public:
+    // RT Clusters（D3D12 標準のクラスター化ジオメトリ）を使う場合に、PSO 生成より前に呼ぶ。
+    static void SetAllowClusteredRayQuery(bool allow)
+    {
+        s_ExtraFlags = allow ? D3D12_PIPELINE_STATE_FLAG_RAYQUERY_ALLOW_CLUSTERED_GEOMETRY_ON_PRE_SM69_SHADERS
+                             : D3D12_PIPELINE_STATE_FLAG_NONE;
+    }
+
+    static bool AllowsClusteredRayQuery()
+    {
+        return (s_ExtraFlags & D3D12_PIPELINE_STATE_FLAG_RAYQUERY_ALLOW_CLUSTERED_GEOMETRY_ON_PRE_SM69_SHADERS) != 0;
+    }
+
+    // ID3D12Device::CreateRootSignature と同じ引数で作成し、内容ハッシュを private data として付ける。
+    // PSO キャッシュのキーにルートシグネチャを含め、同じシェーダーで別のルートシグネチャを使う PSO が
+    // 互いのキャッシュを読んで拒否される（毎回の再生成になる）のを防ぐ。
+    template <class DevicePtr>
+    static HRESULT CreateRootSignature(const DevicePtr& devicePtr, UINT nodeMask, const void* blob, SIZE_T size,
+                                       REFIID riid, void** output)
+    {
+        ID3D12Device* device = AsDevice(devicePtr);
+        if (!device || !output)
+        {
+            return E_POINTER;
+        }
+        const HRESULT hr = device->CreateRootSignature(nodeMask, blob, size, riid, output);
+        if (SUCCEEDED(hr) && *output)
+        {
+            ComPtr<ID3D12RootSignature> root;
+            if (SUCCEEDED(static_cast<IUnknown*>(*output)->QueryInterface(IID_PPV_ARGS(&root))))
+            {
+                Key hash;
+                hash.Add(blob, size);
+                root->SetPrivateData(kRootSignatureHashGuid, sizeof(hash.Value), &hash.Value);
+            }
+        }
+        return hr;
+    }
+
     // デバイス共通の Explicit PSDB セッションを初期化する（対応環境では全パイプライン生成で自動共有）。
     static bool InitializePsdb(ID3D12Device* device)
     {
@@ -265,11 +349,13 @@ class PersistentPsoCache final
         {
             return E_POINTER;
         }
+        static_assert(!requires { stream.Flags; }, "Mesh stream already has a flags subobject");
         if (GetSharedPsdbSession(device))
         {
             MeshPsdbStream<Stream> psdbStream{};
             psdbStream.Base = stream;
             psdbStream.Base.CachedPso.Value = D3D12_CACHED_PIPELINE_STATE{};
+            psdbStream.Flags.Value = s_ExtraFlags;
             psdbStream.Psdb.Value = BuildPsdbSubobject();
             const D3D12_PIPELINE_STATE_STREAM_DESC description{sizeof(psdbStream), &psdbStream};
             const HRESULT psdbHr =
@@ -280,7 +366,16 @@ class PersistentPsoCache final
             }
         }
         Key key;
-        key.Text("mesh-v1");
+        key.Text("mesh-v2");
+        key.Add(s_ExtraFlags);
+        if constexpr (requires { stream.RootSignature.Value; })
+        {
+            key.Root(stream.RootSignature.Value);
+        }
+        else if constexpr (requires { stream.Root.Value; })
+        {
+            key.Root(stream.Root.Value);
+        }
         for (auto shader : {amplificationShader, stream.MeshShader.Value, stream.PixelShader.Value})
         {
             key.Add(shader.pShaderBytecode, shader.BytecodeLength);
@@ -296,17 +391,20 @@ class PersistentPsoCache final
         key.Add(stream.DepthFormat.Value);
         key.Add(stream.SampleDescription.Value);
         return Create(device, key, pso, [&](const void* bytes, size_t size) {
-            stream.CachedPso.Value = D3D12_CACHED_PIPELINE_STATE{bytes, size};
-            const D3D12_PIPELINE_STATE_STREAM_DESC description{sizeof(stream), &stream};
-            const HRESULT result = device->CreatePipelineState(&description, IID_PPV_ARGS(pso.ReleaseAndGetAddressOf()));
-            stream.CachedPso.Value = D3D12_CACHED_PIPELINE_STATE{};
-            return result;
+            MeshFlagsStream<Stream> flagged{};
+            flagged.Base = stream;
+            flagged.Base.CachedPso.Value = D3D12_CACHED_PIPELINE_STATE{bytes, size};
+            flagged.Flags.Value = s_ExtraFlags;
+            const D3D12_PIPELINE_STATE_STREAM_DESC description{sizeof(flagged), &flagged};
+            return device->CreatePipelineState(&description, IID_PPV_ARGS(pso.ReleaseAndGetAddressOf()));
         });
     }
 
-    static HRESULT Graphics(ID3D12Device* device, const D3D12_GRAPHICS_PIPELINE_STATE_DESC& source,
+    static HRESULT Graphics(ID3D12Device* device, const D3D12_GRAPHICS_PIPELINE_STATE_DESC& original,
                             ComPtr<ID3D12PipelineState>& pso)
     {
+        auto source = original;
+        source.Flags |= s_ExtraFlags;
         if (!device)
         {
             return E_POINTER;
@@ -348,7 +446,8 @@ class PersistentPsoCache final
             }
         }
         Key key;
-        key.Text("graphics-v3");
+        key.Text("graphics-v4");
+        key.Root(source.pRootSignature);
         for (auto shader : {source.VS, source.PS, source.DS, source.HS, source.GS})
         {
             key.Add(shader.pShaderBytecode, shader.BytecodeLength);
@@ -397,9 +496,11 @@ class PersistentPsoCache final
         });
     }
 
-    static HRESULT Compute(ID3D12Device* device, const D3D12_COMPUTE_PIPELINE_STATE_DESC& source,
+    static HRESULT Compute(ID3D12Device* device, const D3D12_COMPUTE_PIPELINE_STATE_DESC& original,
                            ComPtr<ID3D12PipelineState>& pso)
     {
+        auto source = original;
+        source.Flags |= s_ExtraFlags;
         if (!device)
         {
             return E_POINTER;
@@ -425,7 +526,8 @@ class PersistentPsoCache final
             }
         }
         Key key;
-        key.Text("compute-v2");
+        key.Text("compute-v3");
+        key.Root(source.pRootSignature);
         key.Add(source.CS.pShaderBytecode, source.CS.BytecodeLength);
         key.Add(source.NodeMask);
         key.Add(source.Flags);

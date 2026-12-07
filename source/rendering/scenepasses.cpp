@@ -22,6 +22,7 @@
 #include "graphicslog.h"
 #include "gpumemorybudget.h"
 #include "mekakure.h"
+#include "persistentpsocache.h"
 
 namespace
 {
@@ -119,7 +120,7 @@ bool ScenePasses::PrepareStaticShadowCache()
         CD3DX12_ROOT_SIGNATURE_DESC root(2, parameters);
         ComPtr<ID3DBlob> serialized, errors, vs, ps;
         if (FAILED(D3D12SerializeRootSignature(&root, D3D_ROOT_SIGNATURE_VERSION_1, &serialized, &errors)) ||
-            FAILED(m_Device->CreateRootSignature(0, serialized->GetBufferPointer(), serialized->GetBufferSize(),
+            FAILED(PersistentPsoCache::CreateRootSignature(m_Device, 0, serialized->GetBufferPointer(), serialized->GetBufferSize(),
                                                  IID_PPV_ARGS(&g_ShadowCopyRoot))) ||
             FAILED(D3DReadFileToBlob(L"shader/hlsl/build/ShadowCacheCopyVS.cso", &vs)) ||
             FAILED(D3DReadFileToBlob(L"shader/hlsl/build/ShadowCacheCopyPS.cso", &ps)))
@@ -139,7 +140,7 @@ bool ScenePasses::PrepareStaticShadowCache()
         pso.SampleMask = UINT_MAX;
         pso.SampleDesc.Count = 1;
         pso.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
-        return SUCCEEDED(m_Device->CreateGraphicsPipelineState(&pso, IID_PPV_ARGS(&g_ShadowCopyPso)));
+        return SUCCEEDED(PersistentPsoCache::Graphics(m_Device.Get(), pso, g_ShadowCopyPso));
     };
     if (!create())
     {

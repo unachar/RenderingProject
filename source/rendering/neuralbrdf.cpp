@@ -12,6 +12,7 @@
 #include <d3d12sdklayers.h>
 #include <filesystem>
 #include <json/json.h>
+#include "persistentpsocache.h"
 
 namespace
 {
@@ -148,7 +149,7 @@ namespace
         D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
         desc.pRootSignature = runtime.Root.Get();
         desc.CS = {shader->GetBufferPointer(), shader->GetBufferSize()};
-        const HRESULT result = device->CreateComputePipelineState(&desc, IID_PPV_ARGS(&output));
+        const HRESULT result = PersistentPsoCache::Compute(device, desc, output);
         return SUCCEEDED(result) || Fail(name, result);
     }
 
@@ -194,7 +195,7 @@ namespace
         HRESULT result = D3D12SerializeRootSignature(&rootDesc, D3D_ROOT_SIGNATURE_VERSION_1, &serialized, &errors);
         if (FAILED(result))
             return Fail("Serialize neural root signature", result);
-        result = device->CreateRootSignature(0, serialized->GetBufferPointer(), serialized->GetBufferSize(),
+        result = PersistentPsoCache::CreateRootSignature(device, 0, serialized->GetBufferPointer(), serialized->GetBufferSize(),
                                              IID_PPV_ARGS(&runtime.Root));
         if (FAILED(result))
             return Fail("Create neural root signature", result);

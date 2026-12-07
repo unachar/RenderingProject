@@ -11,6 +11,7 @@
 #include "editorvisibility.h"
 #include "world.h"
 #include "raytracing.h"
+#include "persistentpsocache.h"
 
 namespace
 {
@@ -255,7 +256,7 @@ bool TransmittanceShadows::CreateResources()
     pso.RTVFormats[0] = DXGI_FORMAT_R16G16B16A16_FLOAT;
     pso.DSVFormat = DXGI_FORMAT_D32_FLOAT;
     pso.SampleDesc.Count = 1;
-    return SUCCEEDED(device->CreateGraphicsPipelineState(&pso, IID_PPV_ARGS(&g_Pso)));
+    return SUCCEEDED(PersistentPsoCache::Graphics(device, pso, g_Pso));
 }
 
 bool TransmittanceShadows::BeginPass(UINT shadowIndex, UINT peel)

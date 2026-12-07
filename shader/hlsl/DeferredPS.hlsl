@@ -83,6 +83,7 @@ float3 ApplySceneDisplacementNormal(uint materialID, uint instanceID, float3 nor
     const bool isChunkPlane = (sceneInstance.Flags & GPU_INSTANCE_CHUNK_PLANE) != 0u;
     const bool isFlatPlane =
         sceneInstance.LocalExtents.y <= 1e-4f && sceneInstance.LocalExtents.x > 0.0f && sceneInstance.LocalExtents.z > 0.0f;
+    const bool isPlane = isChunkPlane || isFlatPlane;
 
     // 実行時に調整できる値（TerrainDetailSettings。b5 のルート定数）
     DisplacementDetailParams config;
@@ -96,41 +97,13 @@ float3 ApplySceneDisplacementNormal(uint materialID, uint instanceID, float3 nor
     config.ShadowStrength = DetailShadowStrength;
     config.DistanceScale = DetailDistanceScale;
 
-    if (useTerrainDetail && (isChunkPlane || isFlatPlane))
+    float2 uvOffset = frac(displacement.zw * time);
+    if (useTerrainDetail && isChunkPlane)
     {
-        // チャンク / 非チャンク Plane 共用：頂点で表せない細部をピクセルの Catmull-Rom・超解像で補う。
-        float2 uvOffset = frac(displacement.zw * time);
-        if (isChunkPlane)
-        {
-            uvOffset += GpuInstanceChunkUvOffset(sceneInstance);
-        }
-        const float4 detail0 = float4(displacement.x, displacement.y, uvOffset);
-        const float4 detail1 = float4(2.0f * sceneInstance.LocalExtents.x, 2.0f * sceneInstance.LocalExtents.z, 1.0f, 0.0f);
-        // 超解像のリアルタイム計算に使う式のプログラム（テクスチャ表の番号 + 1、0 = なし）
-        const uint realtimeProgram = LoadSceneRealtimeDetailProgram(gSceneMaterials, materialID);
-        float2 occlusion = float2(1.0f, 1.0f);
-#ifdef POM_HAS_MAIN_LIGHT
-        const float3 planeNormal = EvaluateDisplacementPlaneSurface(
-            normal, uv, duvdx, duvdy, g_SamplerState, detail0, detail1, sceneInstance.World,
-            PomMainLightDirection(worldPos), true, config, realtimeProgram, occlusion, isChunkPlane);
-#else
-        const float3 planeNormal = EvaluateDisplacementPlaneSurface(
-            normal, uv, duvdx, duvdy, g_SamplerState, detail0, detail1, sceneInstance.World,
-            float3(0.0f, 1.0f, 0.0f), false, config, realtimeProgram, occlusion, isChunkPlane);
-#endif
-        g_DisplacementCavity = occlusion.x;
-        g_DisplacementSelfShadow = occlusion.y;
-        float localBaseHeight = sceneInstance.LocalCenter.y;
-        if (isChunkPlane)
-        {
-            localBaseHeight = 0.0f;
-        }
-        g_DisplacementRayLift = DisplacementPlaneRayLift(uv, duvdx, duvdy, g_SamplerState, detail0, detail1,
-                                                         sceneInstance.World, worldPos, cameraPos, isChunkPlane,
-                                                         localBaseHeight);
-        return planeNormal;
+        uvOffset += GpuInstanceChunkUvOffset(sceneInstance);
     }
-    uv += frac(displacement.zw * time);
+    const float2 heightUv = uv + uvOffset;
+
     Texture2D heightMap = LoadMaterialTexture((uint)displacement.x);
     uint width, height, mips;
     heightMap.GetDimensions(0, width, height, mips);
@@ -140,49 +113,106 @@ float3 ApplySceneDisplacementNormal(uint materialID, uint instanceID, float3 nor
     const float2 footprintY = duvdy * size;
     float rawLod = 0.0f;
     const float detailLod = ComputeDisplacementDetailLod(footprintX, footprintY, rawLod);
-    const float lod = clamp(rawLod, 0.0f, maxLod);
-    const float2 texel = exp2(lod) / size;
+    const float displayDetailLod = DisplacementDisplayDetailLod(detailLod, config);
+    const float displayRawLod = DisplacementDisplayDetailLod(rawLod, config);
+    const float realtimeLod = DisplacementRealtimeLod(displayDetailLod, displayRawLod);
+    const float fineLod = clamp(rawLod, 0.0f, maxLod);
+
+    float mean = 0.5f;
+    DisplacementHexState centerState = (DisplacementHexState)0;
+    if (useTerrainDetail && isChunkPlane)
+    {
+        mean = heightMap.SampleLevel(g_SamplerState, float2(0.5f, 0.5f), maxLod).r;
+        centerState = DisplacementEvaluateHex(heightUv);
+    }
+
+    // 超解像のリアルタイム計算は Plane / 非 Plane 共用で 1 か所だけ評価し、
+    // VM インタープリターの多重展開によるシェーダー肥大化とレジスタ圧迫を防ぐ。
+    float realtimeWeight = 0.0f;
+    float2 realtimeGradient = float2(0.0f, 0.0f);
+#ifdef DISPLACEMENT_REALTIME_DETAIL
+    if (useTerrainDetail)
+    {
+        const uint realtimeProgram = LoadSceneRealtimeDetailProgram(gSceneMaterials, materialID);
+        realtimeWeight = DisplacementRealtimeWeight(realtimeLod, 0.0f, true, realtimeProgram);
+        [branch] if (realtimeWeight > 0.0f)
+        {
+            // 表示画素のフットプリント（急斜面での過剰縮小を長軸 -1 ミップまでに制限）で差分と帯域制限を行う。
+            const float pixelUv = max(0.5f * exp2(realtimeLod) / max(size.x, size.y), 1e-6f);
+            realtimeGradient = DisplacementRealtimeGradient(realtimeProgram, heightUv, centerState, pixelUv,
+                                                            g_SamplerState, (config.Flags & 8u) != 0u, isChunkPlane);
+        }
+    }
+#endif
+
+    if (useTerrainDetail && isPlane)
+    {
+        // チャンク / 非チャンク Plane 共用：頂点で表せない細部をピクセルの Catmull-Rom・超解像で補う。
+        const float4 detail0 = float4(displacement.x, displacement.y, uvOffset);
+        const float4 detail1 = float4(2.0f * sceneInstance.LocalExtents.x, 2.0f * sceneInstance.LocalExtents.z, 1.0f, 0.0f);
+        float2 occlusion = float2(1.0f, 1.0f);
+        float centerHeight = 0.0f;
+        bool hasCenterHeight = false;
+#ifdef POM_HAS_MAIN_LIGHT
+        const float3 planeNormal = EvaluateDisplacementPlaneSurfacePrepared(
+            heightMap, size, maxLod, rawLod, detailLod, displayDetailLod, fineLod, mean, centerState, normal, heightUv,
+            g_SamplerState, detail0, detail1, sceneInstance.World, PomMainLightDirection(worldPos), true, config,
+            realtimeWeight, realtimeGradient, occlusion, centerHeight, hasCenterHeight, isChunkPlane);
+#else
+        const float3 planeNormal = EvaluateDisplacementPlaneSurfacePrepared(
+            heightMap, size, maxLod, rawLod, detailLod, displayDetailLod, fineLod, mean, centerState, normal, heightUv,
+            g_SamplerState, detail0, detail1, sceneInstance.World, float3(0.0f, 1.0f, 0.0f), false, config,
+            realtimeWeight, realtimeGradient, occlusion, centerHeight, hasCenterHeight, isChunkPlane);
+#endif
+        g_DisplacementCavity = occlusion.x;
+        g_DisplacementSelfShadow = occlusion.y;
+        float localBaseHeight = sceneInstance.LocalCenter.y;
+        if (isChunkPlane)
+        {
+            localBaseHeight = 0.0f;
+        }
+        g_DisplacementRayLift = DisplacementPlaneRayLiftPrepared(
+            heightMap, fineLod, mean, centerState, heightUv, g_SamplerState, detail0, sceneInstance.World, worldPos,
+            cameraPos, centerHeight, hasCenterHeight, isChunkPlane, localBaseHeight);
+        return planeNormal;
+    }
+
+    const float2 texel = exp2(fineLod) / size;
     float2 heightGradient = float2(0.0f, 0.0f);
     if (useTerrainDetail)
     {
-        const float bandLod = detailLod - log2(max(config.DistanceScale, 1.0f));
-        const bool cubic = bandLod < 1.0f;
-        float deltaScale = 1.0f;
-        if (cubic)
+        if (realtimeWeight >= 1.0f)
         {
-            deltaScale = lerp(0.5f, 1.0f, saturate(lod));
+            heightGradient = realtimeGradient;
         }
-        const float2 fineDelta = texel * deltaScale;
-        const float2 mipSize = max(floor(size / exp2(floor(lod))), float2(1.0f, 1.0f));
-        heightGradient =
-            DisplacementHeightGradientSized(heightMap, g_SamplerState, uv, fineDelta, lod, false, 0.5f, cubic, mipSize);
-        float realtimeWeight = 0.0f;
-#ifdef DISPLACEMENT_REALTIME_DETAIL
-        const uint realtimeProgram = LoadSceneRealtimeDetailProgram(gSceneMaterials, materialID);
-        [branch] if (realtimeProgram != 0u)
+        else
         {
-            realtimeWeight = DisplacementBandWeight(bandLod, 2.0f);
-            [branch] if (realtimeWeight > 0.0f)
+            const bool cubic = realtimeLod < 0.5f;
+            float deltaScale = 1.0f;
+            if (cubic)
             {
-                const float pixelUv = max(0.5f * exp2(detailLod) / max(size.x, size.y), 1e-6f);
-                const DisplacementHexState unusedState = (DisplacementHexState)0;
-                const float2 realtimeGradient =
-                    DisplacementRealtimeGradient(realtimeProgram, uv, unusedState, pixelUv, g_SamplerState,
-                                                 (config.Flags & 8u) != 0u, false);
+                deltaScale = lerp(0.5f, 1.0f, saturate(fineLod));
+            }
+            const float2 fineDelta = texel * deltaScale;
+            const float2 mipSize = max(floor(size / exp2(floor(fineLod))), float2(1.0f, 1.0f));
+            heightGradient = DisplacementHeightGradientSized(heightMap, g_SamplerState, heightUv, fineDelta, fineLod,
+                                                             false, 0.5f, cubic, mipSize);
+            if (realtimeWeight > 0.0f)
+            {
                 heightGradient = lerp(heightGradient, realtimeGradient, realtimeWeight);
             }
+            heightGradient += DisplacementSuperResolution(heightMap, g_SamplerState, heightUv, size, heightGradient,
+                                                          true, false, 0.5f, rawLod, detailLod, 0.0f, maxLod, 0.0f,
+                                                          config) *
+                              (1.0f - realtimeWeight);
         }
-#endif
-        heightGradient += DisplacementSuperResolution(heightMap, g_SamplerState, uv, size, heightGradient, true, false,
-                                                      0.5f, rawLod, detailLod, 0.0f, maxLod, 0.0f, config) *
-                          (1.0f - realtimeWeight);
     }
     else
     {
-        const float hu0 = heightMap.SampleLevel(g_SamplerState, uv - float2(texel.x, 0), lod).r;
-        const float hu1 = heightMap.SampleLevel(g_SamplerState, uv + float2(texel.x, 0), lod).r;
-        const float hv0 = heightMap.SampleLevel(g_SamplerState, uv - float2(0, texel.y), lod).r;
-        const float hv1 = heightMap.SampleLevel(g_SamplerState, uv + float2(0, texel.y), lod).r;
+        const float hu0 = heightMap.SampleLevel(g_SamplerState, heightUv - float2(texel.x, 0), fineLod).r;
+        const float hu1 = heightMap.SampleLevel(g_SamplerState, heightUv + float2(texel.x, 0), fineLod).r;
+        const float hv0 = heightMap.SampleLevel(g_SamplerState, heightUv - float2(0, texel.y), fineLod).r;
+        const float hv1 = heightMap.SampleLevel(g_SamplerState, heightUv + float2(0, texel.y), fineLod).r;
         heightGradient = float2(hu1 - hu0, hv1 - hv0) / (2.0f * texel);
     }
     // 高さはオブジェクト空間の長さ。ワールドの拡大率（体積の 3 乗根）で近似して合わせる
@@ -346,7 +376,14 @@ GBufferOutput ShadeGBuffer(PSInput3D In, bool frontFace)
     [branch] if ((graphOwned & 16u) == 0u)
     {
 #if defined(SHADER_GPU_DRIVEN) && !defined(SHADER_VISIBILITY_RESOLVE)
-        if (MGSPEC_HAS(MGSPEC_DISPLACEMENT))
+        // ddx/ddy の微分は先頭で取得済みであり、後段の法線処理も暗黙微分に normal を使わない。
+        // 微小三角形のクアッド周辺にあるヘルパーレーンでは重い変位法線・超解像・セルフシャドウ評価を省く。
+#if __SHADER_TARGET_MAJOR > 6 || (__SHADER_TARGET_MAJOR == 6 && __SHADER_TARGET_MINOR >= 6)
+        const bool runDisplacementNormal = MGSPEC_HAS(MGSPEC_DISPLACEMENT) && !IsHelperLane();
+#else
+        const bool runDisplacementNormal = MGSPEC_HAS(MGSPEC_DISPLACEMENT);
+#endif
+        if (runDisplacementNormal)
         {
             normal = ApplySceneDisplacementNormal(materialID, In.InstanceID, normal, displacementDpdx, displacementDpdy,
                                                   In.TexCoord, displacementDuvdx, displacementDuvdy, In.WorldPos,

@@ -26,6 +26,7 @@
 #include "world.h"
 #include <cmath>
 #include <algorithm>
+#include "persistentpsocache.h"
 
 class AtmosphereLut final
 {
@@ -80,7 +81,7 @@ class AtmosphereLut final
         ComPtr<ID3DBlob> blob, errors;
         if (FAILED(D3D12SerializeRootSignature(&root, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &errors)) ||
             FAILED(
-                device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&s_Root))))
+                PersistentPsoCache::CreateRootSignature(device, 0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&s_Root))))
         {
             return Fail("root signature");
         }
@@ -109,7 +110,7 @@ class AtmosphereLut final
             desc.pRootSignature = s_Root.Get();
             desc.CS = CD3DX12_SHADER_BYTECODE(blob.Get());
             if (FAILED(
-                    device->CreateComputePipelineState(&desc, IID_PPV_ARGS(entry.Pipeline->ReleaseAndGetAddressOf()))))
+                    PersistentPsoCache::Compute(device, desc, *entry.Pipeline)))
             {
                 return Fail("pipeline");
             }

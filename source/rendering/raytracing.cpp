@@ -28,6 +28,10 @@
 #include "raytelemetry.h"
 #include "renderquality.h"
 #include "transmittanceshadows.h"
+#include "frameconstants.h"
+#include "envflags.h"
+#include "virtualgeometry/virtualgeometrycompression.h"
+#include "virtualgeometry/virtualgeometryresidency.h"
 #include "renderconfiguration.h"
 #include <map>
 #include <tuple>
@@ -47,14 +51,107 @@ namespace
     constexpr UINT kConstantStride = 256;
     constexpr UINT kMaximumInstances = RendererState::g_kGLASS_MAX_MESHES;
 
-    using GeometryKey = tuple<UINT64, UINT64, UINT, UINT, UINT, UINT, bool, UINT64>;
+    // 最後の要素は VG のレイ用メッシュの版（差分更新でバッファのアドレスが変わらなくても BLAS を作り直す）。
+    using GeometryKey = tuple<UINT64, UINT64, UINT, UINT, UINT, UINT, bool, UINT64, UINT64>;
+
+    // 要素範囲の割り当て（先頭から最初に入る空きを使い、解放時に隣の空きと結合する）。
+    struct RangeAllocator
+    {
+        UINT Capacity = 0;
+        map<UINT, UINT> Free; // 先頭 → 長さ
+
+        void Reset(UINT capacity)
+        {
+            Capacity = capacity;
+            Free.clear();
+            if (capacity)
+            {
+                Free[0] = capacity;
+            }
+        }
+
+        bool Allocate(UINT size, UINT& start)
+        {
+            for (auto it = Free.begin(); it != Free.end(); ++it)
+            {
+                if (it->second >= size)
+                {
+                    start = it->first;
+                    const UINT rest = it->second - size;
+                    Free.erase(it);
+                    if (rest)
+                    {
+                        Free[start + size] = rest;
+                    }
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        void Release(UINT start, UINT size)
+        {
+            if (size == 0)
+            {
+                return;
+            }
+            auto next = Free.lower_bound(start);
+            if (next != Free.end() && start + size == next->first)
+            {
+                size += next->second;
+                next = Free.erase(next);
+            }
+            if (next != Free.begin())
+            {
+                auto previous = std::prev(next);
+                if (previous->first + previous->second == start)
+                {
+                    previous->second += size;
+                    return;
+                }
+            }
+            Free[start] = size;
+        }
+
+        // 使用中の範囲の末尾（これより後ろは全部空き）
+        UINT HighWater() const
+        {
+            if (Free.empty())
+            {
+                return Capacity;
+            }
+            const auto last = std::prev(Free.end());
+            return last->first + last->second == Capacity ? last->first : Capacity;
+        }
+    };
+
+    // VG のレイ用メッシュを置くアリーナ（差分更新）。カットが変わったら、外れたクラスターの範囲を解放して三角形を
+    // 縮退させ、新しく入ったクラスターだけを GPU で組み立てる。入りきらない / 断片化したときは全体を作り直す。
+    //   Indices のリソース：[CLAS スロット → 先頭三角形番号の表（TableBytes）][索引（三角形 × 3）]
+    //   Positions：三角形順に展開した位置（クラスター BLAS を使う設定のときだけ）
+    struct StreamedRayArena
+    {
+        struct Placement
+        {
+            UINT VertexStart = 0, VertexCount = 0, TriangleStart = 0, TriangleCount = 0;
+        };
+        ComPtr<ID3D12Resource> Vertices, Indices, Positions;
+        RangeAllocator VertexRanges, TriangleRanges;
+        map<uint32_t, Placement> Clusters; // VG クラスター番号 → 配置
+        UINT TableEntries = 0;              // 0 = 表なし（CLAS キャッシュを使わない）
+        UINT TableBytes = 0;                // 索引部分の開始位置（256 バイト境界）
+        bool ClusterInputs = false;
+        uint64_t Version = 0; // 内容を変えるたびに増やす（BLAS のキーに入れて作り直させる）
+    };
 
     struct StreamedRayGeometry
     {
         StaticMeshData Mesh;
+        StreamedRayArena Arena;
         vector<uint32_t> Clusters;
         uint64_t Revision = 0;
         uint64_t LastSeen = 0;
+        bool Active = false; // false = ルートだけのカット（元のメッシュを使う）
     };
 
     struct BottomLevel
@@ -76,6 +173,8 @@ namespace
         bool Compacted = false;
         // R16G16B16A16_SNORM + Transform3x4 で構築したか。リフィットは同じ形式でのみ可能。
         bool Quantized = false;
+        // CLAS キャッシュの参照（RT Clusters）。破棄されると参照数を戻す（ClasCache::Release）。
+        std::shared_ptr<void> ClasReferences;
     };
 
     // NVAPI interface IDs from NVIDIA's nvapi_interface.h (SDK revision 51e5aae4).
@@ -265,6 +364,10 @@ XMFLOAT4 g_PreviousShadowDistances{};
     bool g_Active = false;
     bool g_ReflectionsActive = false;
     bool g_GiActive = false;
+    // VG のレイ用メッシュを GPU で組み立てる（VGRayAssembleCS.hlsl）。
+    ComPtr<ID3D12RootSignature> g_AssembleRoot;
+    ComPtr<ID3D12PipelineState> g_AssemblePipeline;
+    bool g_AssembleTried = false;
     ComPtr<ID3D12RootSignature> g_QuantizeRoot;
     ComPtr<ID3D12PipelineState> g_QuantizePipeline;
     bool g_QuantizeTried = false;
@@ -534,7 +637,7 @@ XMFLOAT4 g_PreviousShadowDistances{};
         CD3DX12_ROOT_SIGNATURE_DESC rootDescription(3, parameters, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE);
         ComPtr<ID3DBlob> serialized, errors;
         if (FAILED(D3D12SerializeRootSignature(&rootDescription, D3D_ROOT_SIGNATURE_VERSION_1, &serialized, &errors)) ||
-            FAILED(g_Device->CreateRootSignature(0, serialized->GetBufferPointer(), serialized->GetBufferSize(),
+            FAILED(PersistentPsoCache::CreateRootSignature(g_Device, 0, serialized->GetBufferPointer(), serialized->GetBufferSize(),
                                                  IID_PPV_ARGS(&g_QuantizeRoot))))
         {
             WriteGraphicsLog("DXR: BLAS quantize root signature failed; 32bit BLAS vertices are used\n");
@@ -810,6 +913,132 @@ XMFLOAT4 g_PreviousShadowDistances{};
         return ready;
     }
 
+    // D3D12 標準 RT Clusters の構築フラグ。SM 6.10 では反射 / GI が CommittedTriangleObjectPositions で
+    // ヒット三角形の頂点を読むので ALLOW_DATA_ACCESS を付ける（CLAS スロットの大きさもこのフラグで決まる）。
+    D3D12_RTAS_OPERATION_FLAGS StandardClusterFlags()
+    {
+        return GraphicsDevice::GetFeatureCapabilities().ShaderModel610
+                   ? D3D12_RTAS_OPERATION_FLAG_FAST_TRACE | D3D12_RTAS_OPERATION_FLAG_ALLOW_DATA_ACCESS
+                   : D3D12_RTAS_OPERATION_FLAG_FAST_TRACE;
+    }
+
+    // クラスター BLAS の PrimitiveIndex はクラスター内の番号になる。元の三角形番号に戻せるよう、クラスターの
+    // GeometryIndex（24bit、どの SM の RayQuery でも CommittedGeometryIndex / CandidateGeometryIndex で読める）に
+    // 戻し方を入れる。ClusterPrimitive.hlsli の ResolveClusterPrimitive と一致させる。
+    //   0..0x7FFFFF          : クラスターの先頭三角形番号（通常 BLAS は GeometryIndex = 0 なのでそのまま一致）
+    //   0x800000 | slot      : CLAS キャッシュ。slot = VG クラスター番号 × 2 + 分割番号（メッシュに依存しないので
+    //                          使い回す CLAS に焼き込める）。slot → 先頭三角形番号の表は VG のレイ用メッシュの
+    //                          アリーナ（StreamedRayArena）がインデックスバッファのリソース先頭に置く。
+    constexpr UINT kClusterGeometryTableBit = 0x800000u;
+    constexpr UINT kClusterGeometryValueMask = 0x7FFFFFu;
+    constexpr UINT kClusterGeometryFlags =
+        static_cast<UINT>(D3D12_RTAS_CLUSTERED_GEOMETRY_FLAG_OPAQUE) |
+        static_cast<UINT>(D3D12_RTAS_CLUSTERED_GEOMETRY_FLAG_NO_DUPLICATE_ANYHIT_INVOCATION);
+    UINT CachedClusterSlot(uint32_t cluster, uint32_t part)
+    {
+        return cluster * 2u + part;
+    }
+
+    // クラスター BLAS の分割：1 クラスター最大 64 三角形。VG のルートフォールバックはページ階層の
+    // クラスター境界を保つ。NVAPI 版と D3D12 標準版で共通。
+    // クラスター BLAS の入力の索引数。GPU で組み立てた VG のレイ用メッシュ（RayClusterPositions あり）は
+    // CPU 側に頂点・索引を持たないので IndexCount を使う。
+    UINT64 ClusterIndexCount(const StaticMeshData& mesh)
+    {
+        return mesh.RayClusterPositions ? UINT64(mesh.IndexCount) : UINT64(mesh.CpuIndices.size());
+    }
+
+    // 三角形順に展開した位置の GPU アドレス（GPU で組み立て済みのとき）。0 なら CPU で展開してアップロードする。
+    D3D12_GPU_VIRTUAL_ADDRESS GpuClusterPositions(const StaticMeshData& mesh)
+    {
+        return mesh.RayClusterPositions ? mesh.RayClusterPositions->GetGPUVirtualAddress() : 0;
+    }
+
+    // clusterStarts：各クラスターの先頭三角形番号（インデックスバッファ内）。VG のレイ用メッシュは差分更新の
+    // アリーナに置くので連続とは限らない（VirtualGeometryRayTriangleStarts。空き部分は縮退三角形）。
+    bool PartitionClusterTriangles(const StaticMeshData& mesh, vector<UINT>& clusterTriangles,
+                                   vector<UINT>& clusterStarts)
+    {
+        const UINT64 indexCount = ClusterIndexCount(mesh);
+        if (indexCount == 0 || indexCount % 3 || indexCount > 3'000'000)
+        {
+            return false;
+        }
+        clusterTriangles.clear();
+        clusterStarts.clear();
+        const UINT64 triangleCount = indexCount / 3;
+        const auto& counts = mesh.VirtualGeometryRootTriangleCounts;
+        const auto& starts = mesh.VirtualGeometryRayTriangleStarts;
+        if (mesh.VirtualGeometryRootFallback)
+        {
+            if (!starts.empty() && starts.size() != counts.size())
+            {
+                return false;
+            }
+            // Preserve the page hierarchy's root cluster boundaries. Expanded vertices
+            // keep local indexing independent of the compressed page representation.
+            UINT running = 0;
+            for (size_t i = 0; i < counts.size(); ++i)
+            {
+                UINT start = starts.empty() ? running : starts[i];
+                if (UINT64(start) + counts[i] > triangleCount)
+                {
+                    return false;
+                }
+                running += counts[i];
+                for (UINT remaining = counts[i]; remaining > 0;)
+                {
+                    const UINT triangles = (min)(remaining, 64u);
+                    clusterTriangles.push_back(triangles);
+                    clusterStarts.push_back(start);
+                    start += triangles;
+                    remaining -= triangles;
+                }
+            }
+            // 連続配置（starts なし）のときは索引をちょうど使い切ること
+            if (starts.empty() && UINT64(running) != triangleCount)
+            {
+                return false;
+            }
+        }
+        else
+        {
+            UINT start = 0;
+            for (UINT remaining = static_cast<UINT>(triangleCount); remaining > 0;)
+            {
+                const UINT triangles = (min)(remaining, 64u);
+                clusterTriangles.push_back(triangles);
+                clusterStarts.push_back(start);
+                start += triangles;
+                remaining -= triangles;
+            }
+        }
+        return !clusterTriangles.empty();
+    }
+
+    // 頂点を三角形順に展開した位置（クラスターごとに連続）と、0..191 のローカルインデックスを書く。
+    bool WriteExpandedClusterInputs(const StaticMeshData& mesh, BYTE* bytes, UINT64 positionOffset,
+                                    UINT64 indexOffset, UINT verticesPerCluster)
+    {
+        const auto& indices = mesh.CpuIndices;
+        auto* positions = reinterpret_cast<XMFLOAT3*>(bytes + positionOffset);
+        // GPU で組み立て済みなら位置は書かない（CpuIndices は空）
+        for (size_t i = 0; !mesh.RayClusterPositions && i < indices.size(); ++i)
+        {
+            if (indices[i] >= mesh.CpuVertices.size())
+            {
+                return false;
+            }
+            positions[i] = mesh.CpuVertices[indices[i]].Position;
+        }
+        auto* localIndices = reinterpret_cast<uint16_t*>(bytes + indexOffset);
+        for (UINT i = 0; i < verticesPerCluster; ++i)
+        {
+            localIndices[i] = static_cast<uint16_t>(i);
+        }
+        return true;
+    }
+
     bool BuildClusteredBottomLevel(ID3D12GraphicsCommandList4* commands, const StaticMeshData& mesh,
                                    BottomLevel& level, FrameResources& frame)
     {
@@ -817,37 +1046,10 @@ XMFLOAT4 g_PreviousShadowDistances{};
         using BlasArgs = NVAPI_D3D12_RAYTRACING_ACCELERATION_STRUCTURE_MULTI_INDIRECT_CLUSTER_ARGS;
         using Inputs = NVAPI_D3D12_RAYTRACING_MULTI_INDIRECT_CLUSTER_OPERATION_INPUTS;
         using Sizes = NVAPI_D3D12_RAYTRACING_MULTI_INDIRECT_CLUSTER_OPERATION_REQUIREMENTS_INFO;
-        const auto& indices = mesh.CpuIndices;
-        if (indices.empty() || indices.size() % 3 || indices.size() > 3'000'000)
-        {
-            return false;
-        }
-        vector<UINT> clusterTriangles;
-        if (mesh.VirtualGeometryRootFallback)
-        {
-            // Preserve the page hierarchy's root cluster boundaries. Expanded vertices
-            // keep local indexing independent of the compressed page representation.
-            for (UINT remaining : mesh.VirtualGeometryRootTriangleCounts)
-            {
-                while (remaining > 0)
-                {
-                    const UINT triangles = (min)(remaining, 64u);
-                    clusterTriangles.push_back(triangles);
-                    remaining -= triangles;
-                }
-            }
-        }
-        else
-        {
-            for (UINT remaining = static_cast<UINT>(indices.size() / 3); remaining > 0;)
-            {
-                const UINT triangles = (min)(remaining, 64u);
-                clusterTriangles.push_back(triangles);
-                remaining -= triangles;
-            }
-        }
-        if (clusterTriangles.empty() ||
-            std::accumulate(clusterTriangles.begin(), clusterTriangles.end(), UINT64{0}) * 3 != indices.size())
+        const UINT64 indexCount = ClusterIndexCount(mesh);
+        const D3D12_GPU_VIRTUAL_ADDRESS gpuPositions = GpuClusterPositions(mesh);
+        vector<UINT> clusterTriangles, clusterStarts;
+        if (!PartitionClusterTriangles(mesh, clusterTriangles, clusterStarts))
         {
             return false;
         }
@@ -858,8 +1060,10 @@ XMFLOAT4 g_PreviousShadowDistances{};
         triangles.maxArgCount = count;
         triangles.type = NVAPI_D3D12_RAYTRACING_MULTI_INDIRECT_CLUSTER_OPERATION_TYPE_BUILD_CLAS_FROM_TRIANGLES;
         triangles.flags = NVAPI_D3D12_RAYTRACING_MULTI_INDIRECT_CLUSTER_OPERATION_FLAG_FAST_TRACE;
-        triangles.trianglesDesc = {DXGI_FORMAT_R32G32B32_FLOAT, 0, 1, trianglesPerCluster, verticesPerCluster,
-                                   static_cast<UINT>(indices.size() / 3), static_cast<UINT>(indices.size()), 0};
+        // maxGeometryIndexValue：GeometryIndex にクラスターの先頭三角形番号を入れる（kClusterGeometryTableBit 参照）
+        triangles.trianglesDesc = {DXGI_FORMAT_R32G32B32_FLOAT, static_cast<UINT>(indexCount / 3), 1,
+                                   trianglesPerCluster, verticesPerCluster,
+                                   static_cast<UINT>(indexCount / 3), static_cast<UINT>(indexCount), 0};
         Inputs blas{};
         blas.maxArgCount = 1;
         blas.type = NVAPI_D3D12_RAYTRACING_MULTI_INDIRECT_CLUSTER_OPERATION_TYPE_BUILD_BLAS_FROM_CLAS;
@@ -878,7 +1082,7 @@ XMFLOAT4 g_PreviousShadowDistances{};
         }
         const UINT64 blasArgsOffset = sizeof(TriangleArgs) * count;
         const UINT64 positionOffset = blasArgsOffset + sizeof(BlasArgs);
-        const UINT64 indexOffset = positionOffset + sizeof(XMFLOAT3) * indices.size();
+        const UINT64 indexOffset = positionOffset + (gpuPositions ? 0 : sizeof(XMFLOAT3) * indexCount);
         const UINT64 blasAddressOffset = (indexOffset + verticesPerCluster * sizeof(uint16_t) + 7) & ~UINT64{7};
         ComPtr<ID3D12Resource> upload, addresses, blasAddress, blasSize, clusters, result, scratch;
         const auto allocate = [](auto& buffer, UINT64 bytes, D3D12_RESOURCE_STATES state, const wchar_t* name) {
@@ -905,36 +1109,29 @@ XMFLOAT4 g_PreviousShadowDistances{};
             return false;
         }
         auto* bytes = static_cast<BYTE*>(mapped);
-        auto* positions = reinterpret_cast<XMFLOAT3*>(bytes + positionOffset);
-        for (size_t i = 0; i < indices.size(); ++i)
+        if (!WriteExpandedClusterInputs(mesh, bytes, positionOffset, indexOffset, verticesPerCluster))
         {
-            if (indices[i] >= mesh.CpuVertices.size())
-            {
-                upload->Unmap(0, &noRead);
-                return false;
-            }
-            positions[i] = mesh.CpuVertices[indices[i]].Position;
-        }
-        auto* localIndices = reinterpret_cast<uint16_t*>(bytes + indexOffset);
-        for (UINT i = 0; i < verticesPerCluster; ++i)
-        {
-            localIndices[i] = static_cast<uint16_t>(i);
+            upload->Unmap(0, &noRead);
+            return false;
         }
         const auto inputAddress = upload->GetGPUVirtualAddress();
-        UINT start = 0;
         for (UINT i = 0; i < count; ++i)
         {
+            const UINT start = clusterStarts[i] * 3; // 展開位置の先頭（頂点単位）
             TriangleArgs args{};
             args.clusterId = i;
             args.triangleCount = clusterTriangles[i];
             args.vertexCount = args.triangleCount * 3;
             args.indexFormat = NVAPI_D3D12_RAYTRACING_MULTI_INDIRECT_CLUSTER_OPERATION_INDEX_FORMAT_16BIT;
+            // D3D12 標準版と同じ符号化：GeometryIndex = 先頭三角形番号（ClusterPrimitive.hlsli で元の番号に戻す）
             args.baseGeometryIndexAndFlags =
-                NVAPI_D3D12_RAYTRACING_MULTI_INDIRECT_CLUSTER_OPERATION_GEOMETRY_FLAG_OPAQUE;
+                static_cast<UINT>(NVAPI_D3D12_RAYTRACING_MULTI_INDIRECT_CLUSTER_OPERATION_GEOMETRY_FLAG_OPAQUE) |
+                static_cast<UINT>(
+                    NVAPI_D3D12_RAYTRACING_MULTI_INDIRECT_CLUSTER_OPERATION_GEOMETRY_FLAG_NO_DUPLICATE_ANYHIT_INVOCATION) |
+                (start / 3);
             args.indexBuffer = inputAddress + indexOffset;
-            args.vertexBuffer = inputAddress + positionOffset + start * sizeof(XMFLOAT3);
+            args.vertexBuffer = (gpuPositions ? gpuPositions : inputAddress + positionOffset) + start * sizeof(XMFLOAT3);
             memcpy(bytes + sizeof(TriangleArgs) * i, &args, sizeof(args));
-            start += args.vertexCount;
         }
         const BlasArgs blasArgs{count, 0, addresses->GetGPUVirtualAddress()};
         memcpy(bytes + blasArgsOffset, &blasArgs, sizeof(blasArgs));
@@ -979,7 +1176,580 @@ XMFLOAT4 g_PreviousShadowDistances{};
         {
             return false;
         }
+        level.ClasReferences.reset();
         level.Clusters = clusters;
+        level.Result = result;
+        level.LastBuilt = g_Serial;
+        return true;
+    }
+
+    // D3D12 標準の RT Clusters（Agility SDK 1.722+）版。NVAPI 版と同じ入力・同じ結果（CLAS → BLAS）を
+    // ID3D12CommandListRaytracing2::ExecuteIndirectRTASOperations で作る。DX12_RT_CLUSTERS=1 のときだけ使う
+    // （全 PSO に RAYQUERY_ALLOW_CLUSTERED_GEOMETRY_ON_PRE_SM69_SHADERS を付けてあるのが前提）。
+    bool BuildStandardClusteredBottomLevel(ID3D12GraphicsCommandList4* commands, const StaticMeshData& mesh,
+                                           BottomLevel& level, FrameResources& frame)
+    {
+        ComPtr<ID3D12DeviceRaytracing2> device;
+        ComPtr<ID3D12CommandListRaytracing2> clusterCommands;
+        if (FAILED(g_Device.As(&device)) || FAILED(commands->QueryInterface(IID_PPV_ARGS(&clusterCommands))))
+        {
+            return false;
+        }
+        using TriangleArgs = D3D12_RTAS_OPERATION_BUILD_CLAS_FROM_TRIANGLES_ARGS;
+        using BlasArgs = D3D12_RTAS_OPERATION_BUILD_BLAS_FROM_CLAS_ARGS;
+        const UINT64 indexCount = ClusterIndexCount(mesh);
+        const D3D12_GPU_VIRTUAL_ADDRESS gpuPositions = GpuClusterPositions(mesh);
+        vector<UINT> clusterTriangles, clusterStarts;
+        if (!PartitionClusterTriangles(mesh, clusterTriangles, clusterStarts))
+        {
+            return false;
+        }
+        constexpr UINT trianglesPerCluster = 64;
+        constexpr UINT verticesPerCluster = trianglesPerCluster * 3;
+        const UINT count = static_cast<UINT>(clusterTriangles.size());
+        const UINT totalTriangles = static_cast<UINT>(indexCount / 3);
+
+        D3D12_RTAS_CLUSTER_TRIANGLES_INPUTS_DESC trianglesDesc{};
+        trianglesDesc.ClusterLimits.MaxArgCount = count;
+        trianglesDesc.ClusterLimits.MaxGeometryIndexValue = totalTriangles;
+        trianglesDesc.ClusterLimits.MaxUniqueGeometryIndexAndFlagsCountPerCluster = 1;
+        trianglesDesc.ClusterLimits.MaxTriangleCountPerCluster = trianglesPerCluster;
+        trianglesDesc.ClusterLimits.MaxUniqueVertexIndexCountPerCluster = verticesPerCluster;
+        trianglesDesc.ClusterLimits.MaxTotalTriangleCount = totalTriangles;
+        trianglesDesc.ClusterLimits.MaxSumOfUniqueVertexIndexCounts = static_cast<UINT>(indexCount);
+        trianglesDesc.ClusterLimits.MaxOpacityMicromapIndicesPerCluster = 0;
+        trianglesDesc.Flags = StandardClusterFlags();
+        trianglesDesc.Mode = D3D12_RTAS_OPERATION_MODE_IMPLICIT_DESTINATIONS;
+        trianglesDesc.VertexFormat = D3D12_VERTEX_FORMAT_FLOAT32_3;
+        trianglesDesc.IndexFormat = D3D12_INDEX_FORMAT_UINT16;
+        trianglesDesc.GeometryIndexAndFlagsIndexFormat = D3D12_INDEX_FORMAT_NONE;
+        trianglesDesc.OpacityMicromapIndexFormat = D3D12_INDEX_FORMAT_NONE;
+        trianglesDesc.MinPositionTruncateBitCount = 0;
+        D3D12_RTAS_OPERATION_INPUTS trianglesInputs{};
+        trianglesInputs.Type = D3D12_RTAS_OPERATION_TYPE_BUILD_CLAS_FROM_TRIANGLES;
+        trianglesInputs.pClusterTrianglesDesc = &trianglesDesc;
+
+        D3D12_RTAS_CLAS_INPUTS_DESC blasDesc{};
+        blasDesc.Flags = StandardClusterFlags();
+        blasDesc.MaxArgCount = 1;
+        blasDesc.Mode = D3D12_RTAS_OPERATION_MODE_EXPLICIT_DESTINATIONS;
+        blasDesc.MaxTotalClasCount = count;
+        blasDesc.MaxClasCountPerArg = count;
+        D3D12_RTAS_OPERATION_INPUTS blasInputs{};
+        blasInputs.Type = D3D12_RTAS_OPERATION_TYPE_BUILD_BLAS_FROM_CLAS;
+        blasInputs.pClasDesc = &blasDesc;
+
+        D3D12_RTAS_OPERATION_PREBUILD_INFO clusterSizes{}, blasSizes{};
+        device->GetRTASOperationPrebuildInfo(&trianglesInputs, &clusterSizes);
+        device->GetRTASOperationPrebuildInfo(&blasInputs, &blasSizes);
+        if (clusterSizes.ResultDataMaxSizeInBytes == 0 || blasSizes.ResultDataMaxSizeInBytes == 0)
+        {
+            return false;
+        }
+
+        // アップロード領域：[CLAS 引数 × count][BLAS 引数][引数の個数 ×2][位置][ローカル索引][BLAS の書き込み先]
+        const UINT64 blasArgsOffset = sizeof(TriangleArgs) * count;
+        const UINT64 argCountOffset = (blasArgsOffset + sizeof(BlasArgs) + 7) & ~UINT64{7};
+        const UINT64 positionOffset = argCountOffset + 2 * sizeof(UINT);
+        const UINT64 indexOffset = positionOffset + (gpuPositions ? 0 : sizeof(XMFLOAT3) * indexCount);
+        const UINT64 blasAddressOffset = (indexOffset + verticesPerCluster * sizeof(uint16_t) + 7) & ~UINT64{7};
+        ComPtr<ID3D12Resource> upload, addresses, blasAddress, blasSize, clusters, result, scratch;
+        const auto allocate = [](auto& buffer, UINT64 bytes, D3D12_RESOURCE_STATES state, const wchar_t* name) {
+            return EnsureBuffer(buffer, bytes, D3D12_HEAP_TYPE_DEFAULT, state, name);
+        };
+        if (!EnsureBuffer(upload, blasAddressOffset + sizeof(UINT64), D3D12_HEAP_TYPE_UPLOAD,
+                          D3D12_RESOURCE_STATE_GENERIC_READ, L"RT Clusters Build Inputs") ||
+            !allocate(addresses, count * sizeof(UINT64), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"CLAS Addresses") ||
+            !allocate(blasAddress, sizeof(UINT64), D3D12_RESOURCE_STATE_COPY_DEST, L"Cluster BLAS Address") ||
+            !allocate(blasSize, sizeof(UINT), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"Cluster BLAS Size") ||
+            !allocate(clusters, clusterSizes.ResultDataMaxSizeInBytes,
+                      D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE, L"RT Clusters CLAS") ||
+            !allocate(result, blasSizes.ResultDataMaxSizeInBytes,
+                      D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE, L"RT Clusters BLAS") ||
+            !allocate(scratch, (max)({clusterSizes.ScratchDataSizeInBytes, blasSizes.ScratchDataSizeInBytes, UINT64{256}}),
+                      D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"RT Clusters Scratch"))
+        {
+            return false;
+        }
+        void* mapped = nullptr;
+        const CD3DX12_RANGE noRead(0, 0);
+        if (FAILED(upload->Map(0, &noRead, &mapped)))
+        {
+            return false;
+        }
+        auto* bytes = static_cast<BYTE*>(mapped);
+        if (!WriteExpandedClusterInputs(mesh, bytes, positionOffset, indexOffset, verticesPerCluster))
+        {
+            upload->Unmap(0, &noRead);
+            return false;
+        }
+        const auto inputAddress = upload->GetGPUVirtualAddress();
+        for (UINT i = 0; i < count; ++i)
+        {
+            const UINT start = clusterStarts[i] * 3; // 展開位置の先頭（頂点単位）
+            TriangleArgs args{};
+            args.ClusterID = i;
+            args.ClusterFlags = 0;
+            args.TriangleCount = static_cast<UINT16>(clusterTriangles[i]);
+            args.UniqueVertexIndexCount = static_cast<UINT16>(clusterTriangles[i] * 3);
+            args.BaseGeometryIndexAndFlags = kClusterGeometryFlags | (start / 3); // 先頭三角形番号
+            args.VertexBufferStride = sizeof(XMFLOAT3);
+            args.IndexBufferStride = sizeof(uint16_t);
+            args.VertexBuffer = (gpuPositions ? gpuPositions : inputAddress + positionOffset) + start * sizeof(XMFLOAT3);
+            args.IndexBuffer = inputAddress + indexOffset;
+            memcpy(bytes + sizeof(TriangleArgs) * i, &args, sizeof(args));
+        }
+        BlasArgs blasArgs{};
+        blasArgs.ClasAddressCount = count;
+        blasArgs.ClasAddressStride = sizeof(UINT64);
+        blasArgs.ClasAddressArray = addresses->GetGPUVirtualAddress();
+        memcpy(bytes + blasArgsOffset, &blasArgs, sizeof(blasArgs));
+        const UINT argCounts[2] = {count, 1u};
+        memcpy(bytes + argCountOffset, argCounts, sizeof(argCounts));
+        const UINT64 resultAddress = result->GetGPUVirtualAddress();
+        memcpy(bytes + blasAddressOffset, &resultAddress, sizeof(resultAddress));
+        upload->Unmap(0, nullptr);
+
+        const auto execute = [&](const D3D12_RTAS_OPERATION_INPUTS& inputs, bool explicitDestinations,
+                                 UINT64 destination, UINT64 arguments, UINT64 stride, UINT64 argCount,
+                                 UINT64 outputAddresses) {
+            D3D12_RTAS_BATCHED_OPERATION_DATA data{};
+            data.AddressResolutionFlags = D3D12_RTAS_OPERATION_ADDRESS_RESOLUTION_FLAG_NONE;
+            data.BatchResultData = destination;
+            data.BatchScratchData = scratch->GetGPUVirtualAddress();
+            // 暗黙の書き込み先：各 CLAS のアドレスを出力する。明示の書き込み先：BLAS の配置先を読む。
+            data.ResultAddressArray = {outputAddresses, sizeof(UINT64)};
+            if (explicitDestinations)
+            {
+                data.ResultSizeArray = {blasSize->GetGPUVirtualAddress(), sizeof(UINT)};
+            }
+            data.IndirectArgumentArray = {arguments, stride};
+            data.IndirectArgumentArraySize = argCount;
+            D3D12_RTAS_OPERATION_DESC desc{};
+            desc.Inputs = inputs;
+            desc.pBatchedOperationData = &data;
+            clusterCommands->ExecuteIndirectRTASOperations(1, &desc, D3D12_EXECUTE_INDIRECT_RTAS_OPERATIONS_FLAG_NONE);
+        };
+        frame.Retired.insert(frame.Retired.end(), {upload, addresses, blasAddress, blasSize, scratch, clusters, result});
+        RenderProfiler::ScopedEvent profile("RT Clusters CLAS / BLAS", commands);
+        commands->CopyBufferRegion(blasAddress.Get(), 0, upload.Get(), blasAddressOffset, sizeof(UINT64));
+        execute(trianglesInputs, false, clusters->GetGPUVirtualAddress(), inputAddress, sizeof(TriangleArgs),
+                inputAddress + argCountOffset, addresses->GetGPUVirtualAddress());
+        const D3D12_RESOURCE_BARRIER barriers[] = {
+            CD3DX12_RESOURCE_BARRIER::UAV(clusters.Get()),
+            CD3DX12_RESOURCE_BARRIER::UAV(scratch.Get()),
+            CD3DX12_RESOURCE_BARRIER::Transition(blasAddress.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
+                                                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+            CD3DX12_RESOURCE_BARRIER::Transition(addresses.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                                 D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)};
+        commands->ResourceBarrier(_countof(barriers), barriers);
+        execute(blasInputs, true, result->GetGPUVirtualAddress(), inputAddress + blasArgsOffset, sizeof(BlasArgs),
+                inputAddress + argCountOffset + sizeof(UINT), blasAddress->GetGPUVirtualAddress());
+        level.ClasReferences.reset();
+        level.Clusters = clusters;
+        level.Result = result;
+        level.LastBuilt = g_Serial;
+        return true;
+    }
+
+    bool UseStandardClusters()
+    {
+        return PersistentPsoCache::AllowsClusteredRayQuery();
+    }
+
+    // ----------------------------------------------------------------------------------------------
+    // CLAS キャッシュ（RT Clusters）
+    // VG のクラスターは（ページ世代, クラスター番号, 64 三角形ごとの分割番号）で内容が決まる。一度作った
+    // CLAS を固定サイズのスロットに置いて使い回し、ストリーミングで組み合わせが変わったときは
+    // 「新しく常駐したクラスターの CLAS」と「CLAS からの BLAS」だけを作る。
+    // CLAS は BLAS から参照されるので、生きている BLAS（BottomLevel::ClasReferences）が参照する間は解放しない。
+    // 参照が 0 になっても、GPU が使い終えるまで（kFrameCount + 1 フレーム）待ってから解放する。
+    struct ClasCache
+    {
+        using Key = tuple<uint64_t, uint32_t, uint32_t>;
+        struct Entry
+        {
+            UINT64 Address = 0;
+            UINT Slot = 0;
+            UINT References = 0;
+            UINT64 LastUsed = 0;
+        };
+        static constexpr UINT kSlotsPerChunk = 1024;
+        static constexpr UINT kMaximumChunks = 64;
+        vector<ComPtr<ID3D12Resource>> Chunks;
+        vector<UINT> FreeSlots;
+        map<Key, Entry> Entries;
+        UINT64 SlotSize = 0;
+        UINT64 Builds = 0;
+        UINT64 Hits = 0;
+
+        void Reset()
+        {
+            Entries.clear();
+            FreeSlots.clear();
+            Chunks.clear();
+            SlotSize = 0;
+        }
+
+        UINT64 SlotAddress(UINT slot) const
+        {
+            return Chunks[slot / kSlotsPerChunk]->GetGPUVirtualAddress() + UINT64(slot % kSlotsPerChunk) * SlotSize;
+        }
+
+        bool Allocate(UINT& slot)
+        {
+            if (FreeSlots.empty())
+            {
+                if (Chunks.size() >= kMaximumChunks)
+                {
+                    return false;
+                }
+                ComPtr<ID3D12Resource> chunk;
+                if (!EnsureBuffer(chunk, SlotSize * kSlotsPerChunk, D3D12_HEAP_TYPE_DEFAULT,
+                                  D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE, L"RT Clusters CLAS Pool"))
+                {
+                    return false;
+                }
+                const UINT base = static_cast<UINT>(Chunks.size()) * kSlotsPerChunk;
+                Chunks.push_back(move(chunk));
+                for (UINT i = kSlotsPerChunk; i-- > 0;)
+                {
+                    FreeSlots.push_back(base + i);
+                }
+            }
+            slot = FreeSlots.back();
+            FreeSlots.pop_back();
+            return true;
+        }
+
+        void Collect()
+        {
+            for (auto it = Entries.begin(); it != Entries.end();)
+            {
+                if (it->second.References == 0 && it->second.LastUsed + kFrameCount + 1 < g_Serial)
+                {
+                    FreeSlots.push_back(it->second.Slot);
+                    it = Entries.erase(it);
+                }
+                else
+                {
+                    ++it;
+                }
+            }
+        }
+
+        void Release(const vector<Key>& keys)
+        {
+            for (const auto& key : keys)
+            {
+                const auto it = Entries.find(key);
+                if (it != Entries.end() && it->second.References > 0)
+                {
+                    --it->second.References;
+                    it->second.LastUsed = g_Serial;
+                }
+            }
+        }
+    };
+
+    // BottomLevel の参照解放は終了時の静的破棄順に関係なく安全にする（weak_ptr で生存を確認）。
+    const std::shared_ptr<ClasCache> g_ClasCacheOwner = std::make_shared<ClasCache>();
+    ClasCache& g_ClasCache = *g_ClasCacheOwner;
+
+    // キャッシュ版：VG のストリーミングメッシュ（VirtualGeometryRayClusterKeys あり）専用。
+    // 失敗したら false（呼び出し側がキャッシュなしの構築へ退避する）。
+    bool BuildCachedClusteredBottomLevel(ID3D12GraphicsCommandList4* commands, const StaticMeshData& mesh,
+                                         BottomLevel& level, FrameResources& frame)
+    {
+        const auto& clusterKeys = mesh.VirtualGeometryRayClusterKeys;
+        const auto& triangleCounts = mesh.VirtualGeometryRootTriangleCounts;
+        const auto& indices = mesh.CpuIndices;
+        const UINT64 indexCount = ClusterIndexCount(mesh);
+        const D3D12_GPU_VIRTUAL_ADDRESS gpuPositions = GpuClusterPositions(mesh);
+        if (clusterKeys.empty() || clusterKeys.size() != triangleCounts.size() || indexCount == 0 ||
+            indexCount % 3)
+        {
+            return false;
+        }
+        ComPtr<ID3D12DeviceRaytracing2> device;
+        ComPtr<ID3D12CommandListRaytracing2> clusterCommands;
+        if (FAILED(g_Device.As(&device)) || FAILED(commands->QueryInterface(IID_PPV_ARGS(&clusterCommands))))
+        {
+            return false;
+        }
+        using TriangleArgs = D3D12_RTAS_OPERATION_BUILD_CLAS_FROM_TRIANGLES_ARGS;
+        using BlasArgs = D3D12_RTAS_OPERATION_BUILD_BLAS_FROM_CLAS_ARGS;
+        constexpr UINT trianglesPerCluster = 64;
+        constexpr UINT verticesPerCluster = trianglesPerCluster * 3;
+        const auto trianglesInputsFor = [&](D3D12_RTAS_CLUSTER_TRIANGLES_INPUTS_DESC& desc, UINT args,
+                                            UINT triangles, D3D12_RTAS_OPERATION_MODE mode) {
+            desc = {};
+            desc.ClusterLimits.MaxArgCount = args;
+            desc.ClusterLimits.MaxGeometryIndexValue = kClusterGeometryTableBit | kClusterGeometryValueMask;
+            desc.ClusterLimits.MaxUniqueGeometryIndexAndFlagsCountPerCluster = 1;
+            desc.ClusterLimits.MaxTriangleCountPerCluster = trianglesPerCluster;
+            desc.ClusterLimits.MaxUniqueVertexIndexCountPerCluster = verticesPerCluster;
+            desc.ClusterLimits.MaxTotalTriangleCount = triangles;
+            desc.ClusterLimits.MaxSumOfUniqueVertexIndexCounts = triangles * 3;
+            desc.Flags = StandardClusterFlags();
+            desc.Mode = mode;
+            desc.VertexFormat = D3D12_VERTEX_FORMAT_FLOAT32_3;
+            desc.IndexFormat = D3D12_INDEX_FORMAT_UINT16;
+            desc.GeometryIndexAndFlagsIndexFormat = D3D12_INDEX_FORMAT_NONE;
+            desc.OpacityMicromapIndexFormat = D3D12_INDEX_FORMAT_NONE;
+            D3D12_RTAS_OPERATION_INPUTS inputs{};
+            inputs.Type = D3D12_RTAS_OPERATION_TYPE_BUILD_CLAS_FROM_TRIANGLES;
+            inputs.pClusterTrianglesDesc = &desc;
+            return inputs;
+        };
+        if (g_ClasCache.SlotSize == 0)
+        {
+            // 1 クラスター（最大 64 三角形 / 192 頂点）の CLAS の最大サイズをスロットの大きさにする。
+            D3D12_RTAS_CLUSTER_TRIANGLES_INPUTS_DESC single{};
+            const auto inputs = trianglesInputsFor(single, 1, trianglesPerCluster, D3D12_RTAS_OPERATION_MODE_IMPLICIT_DESTINATIONS);
+            D3D12_RTAS_OPERATION_PREBUILD_INFO info{};
+            device->GetRTASOperationPrebuildInfo(&inputs, &info);
+            if (info.ResultDataMaxSizeInBytes == 0)
+            {
+                return false;
+            }
+            constexpr UINT64 alignment = D3D12_RAYTRACING_CLAS_BYTE_ALIGNMENT;
+            g_ClasCache.SlotSize = (info.ResultDataMaxSizeInBytes + alignment - 1) & ~(alignment - 1);
+        }
+        g_ClasCache.Collect();
+
+        // 使うクラスターを列挙し、キャッシュにないものはスロットを確保して構築待ちに積む。
+        struct Pending
+        {
+            ClasCache::Key Key;
+            UINT64 Address = 0;
+            UINT TriangleStart = 0;
+            UINT Triangles = 0;
+            UINT GeometryIndex = 0;
+        };
+        vector<ClasCache::Key> used;
+        vector<UINT64> clasAddresses;
+        vector<Pending> pending;
+        const auto rollback = [&] {
+            for (const auto& item : pending)
+            {
+                const auto it = g_ClasCache.Entries.find(item.Key);
+                if (it != g_ClasCache.Entries.end())
+                {
+                    g_ClasCache.FreeSlots.push_back(it->second.Slot);
+                    g_ClasCache.Entries.erase(it);
+                }
+            }
+        };
+        const auto& triangleStarts = mesh.VirtualGeometryRayTriangleStarts;
+        if (!triangleStarts.empty() && triangleStarts.size() != triangleCounts.size())
+        {
+            return false;
+        }
+        UINT running = 0;
+        for (size_t i = 0; i < clusterKeys.size(); ++i)
+        {
+            UINT triangleStart = triangleStarts.empty() ? running : triangleStarts[i];
+            if (UINT64(triangleStart) + triangleCounts[i] > indexCount / 3)
+            {
+                rollback();
+                return false;
+            }
+            running += triangleCounts[i];
+            UINT remaining = triangleCounts[i];
+            for (uint32_t part = 0; remaining > 0; ++part)
+            {
+                const UINT triangles = (min)(remaining, trianglesPerCluster);
+                const ClasCache::Key key{clusterKeys[i].first, clusterKeys[i].second, part};
+                auto [it, inserted] = g_ClasCache.Entries.try_emplace(key);
+                if (inserted)
+                {
+                    UINT slot = 0;
+                    if (!g_ClasCache.Allocate(slot))
+                    {
+                        g_ClasCache.Entries.erase(it);
+                        rollback();
+                        return false;
+                    }
+                    it->second.Slot = slot;
+                    it->second.Address = g_ClasCache.SlotAddress(slot);
+                    pending.push_back({key, it->second.Address, triangleStart, triangles,
+                                       kClusterGeometryTableBit | CachedClusterSlot(clusterKeys[i].second, part)});
+                }
+                it->second.LastUsed = g_Serial;
+                used.push_back(key);
+                clasAddresses.push_back(it->second.Address);
+                triangleStart += triangles;
+                remaining -= triangles;
+            }
+        }
+        if (triangleStarts.empty() && UINT64(running) * 3 != indexCount)
+        {
+            rollback();
+            return false;
+        }
+        const UINT newCount = static_cast<UINT>(pending.size());
+        const UINT totalCount = static_cast<UINT>(clasAddresses.size());
+        UINT newTriangles = 0;
+        for (const auto& item : pending)
+        {
+            newTriangles += item.Triangles;
+        }
+
+        D3D12_RTAS_CLUSTER_TRIANGLES_INPUTS_DESC trianglesDesc{};
+        const auto trianglesInputs = trianglesInputsFor(trianglesDesc, (max)(newCount, 1u), (max)(newTriangles, 1u),
+                                                        D3D12_RTAS_OPERATION_MODE_EXPLICIT_DESTINATIONS);
+        D3D12_RTAS_CLAS_INPUTS_DESC blasDesc{};
+        blasDesc.Flags = StandardClusterFlags();
+        blasDesc.MaxArgCount = 1;
+        blasDesc.Mode = D3D12_RTAS_OPERATION_MODE_EXPLICIT_DESTINATIONS;
+        blasDesc.MaxTotalClasCount = totalCount;
+        blasDesc.MaxClasCountPerArg = totalCount;
+        D3D12_RTAS_OPERATION_INPUTS blasInputs{};
+        blasInputs.Type = D3D12_RTAS_OPERATION_TYPE_BUILD_BLAS_FROM_CLAS;
+        blasInputs.pClasDesc = &blasDesc;
+        D3D12_RTAS_OPERATION_PREBUILD_INFO clusterSizes{}, blasSizes{};
+        if (newCount)
+        {
+            device->GetRTASOperationPrebuildInfo(&trianglesInputs, &clusterSizes);
+        }
+        device->GetRTASOperationPrebuildInfo(&blasInputs, &blasSizes);
+        if (blasSizes.ResultDataMaxSizeInBytes == 0)
+        {
+            rollback();
+            return false;
+        }
+
+        // アップロード領域：[CLAS 引数 × new][BLAS 引数][引数の個数 ×2][CLAS 書き込み先 × new]
+        //                   [BLAS が読む CLAS アドレス × total][位置][ローカル索引][BLAS の書き込み先]
+        const UINT64 blasArgsOffset = sizeof(TriangleArgs) * newCount;
+        const UINT64 argCountOffset = (blasArgsOffset + sizeof(BlasArgs) + 7) & ~UINT64{7};
+        const UINT64 destinationOffset = argCountOffset + 2 * sizeof(UINT);
+        const UINT64 clasAddressOffset = destinationOffset + sizeof(UINT64) * newCount;
+        const UINT64 positionOffset = clasAddressOffset + sizeof(UINT64) * totalCount;
+        const UINT64 indexOffset = positionOffset + (gpuPositions ? 0 : sizeof(XMFLOAT3) * newTriangles * 3);
+        const UINT64 blasAddressOffset = (indexOffset + verticesPerCluster * sizeof(uint16_t) + 7) & ~UINT64{7};
+        ComPtr<ID3D12Resource> upload, blasAddress, sizes, result, scratch;
+        const auto allocate = [](auto& buffer, UINT64 bytes, D3D12_RESOURCE_STATES state, const wchar_t* name) {
+            return EnsureBuffer(buffer, bytes, D3D12_HEAP_TYPE_DEFAULT, state, name);
+        };
+        if (!EnsureBuffer(upload, blasAddressOffset + sizeof(UINT64), D3D12_HEAP_TYPE_UPLOAD,
+                          D3D12_RESOURCE_STATE_GENERIC_READ, L"RT Clusters Cached Build Inputs") ||
+            !allocate(blasAddress, sizeof(UINT64), D3D12_RESOURCE_STATE_COPY_DEST, L"Cluster BLAS Address") ||
+            !allocate(sizes, sizeof(UINT) * (max)(newCount, 1u), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                      L"RT Clusters Result Sizes") ||
+            !allocate(result, blasSizes.ResultDataMaxSizeInBytes,
+                      D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE, L"RT Clusters BLAS") ||
+            !allocate(scratch, (max)({clusterSizes.ScratchDataSizeInBytes, blasSizes.ScratchDataSizeInBytes, UINT64{256}}),
+                      D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"RT Clusters Scratch"))
+        {
+            rollback();
+            return false;
+        }
+        void* mapped = nullptr;
+        const CD3DX12_RANGE noRead(0, 0);
+        if (FAILED(upload->Map(0, &noRead, &mapped)))
+        {
+            rollback();
+            return false;
+        }
+        auto* bytes = static_cast<BYTE*>(mapped);
+        const auto inputAddress = upload->GetGPUVirtualAddress();
+        auto* positions = reinterpret_cast<XMFLOAT3*>(bytes + positionOffset);
+        UINT written = 0;
+        for (UINT i = 0; i < newCount; ++i)
+        {
+            const auto& item = pending[i];
+            for (UINT v = 0; !gpuPositions && v < item.Triangles * 3; ++v)
+            {
+                const UINT index = indices[size_t(item.TriangleStart) * 3 + v];
+                if (index >= mesh.CpuVertices.size())
+                {
+                    upload->Unmap(0, &noRead);
+                    rollback();
+                    return false;
+                }
+                positions[written + v] = mesh.CpuVertices[index].Position;
+            }
+            TriangleArgs args{};
+            args.ClusterID = i;
+            args.TriangleCount = static_cast<UINT16>(item.Triangles);
+            args.UniqueVertexIndexCount = static_cast<UINT16>(item.Triangles * 3);
+            args.BaseGeometryIndexAndFlags = kClusterGeometryFlags | item.GeometryIndex;
+            args.VertexBufferStride = sizeof(XMFLOAT3);
+            args.IndexBufferStride = sizeof(uint16_t);
+            // GPU で組み立て済みなら、展開済み位置のこのクラスター部分を直接読む
+            args.VertexBuffer = gpuPositions ? gpuPositions + UINT64(item.TriangleStart) * 3 * sizeof(XMFLOAT3)
+                                             : inputAddress + positionOffset + UINT64(written) * sizeof(XMFLOAT3);
+            args.IndexBuffer = inputAddress + indexOffset;
+            memcpy(bytes + sizeof(TriangleArgs) * i, &args, sizeof(args));
+            memcpy(bytes + destinationOffset + sizeof(UINT64) * i, &item.Address, sizeof(UINT64));
+            written += item.Triangles * 3;
+        }
+        auto* localIndices = reinterpret_cast<uint16_t*>(bytes + indexOffset);
+        for (UINT i = 0; i < verticesPerCluster; ++i)
+        {
+            localIndices[i] = static_cast<uint16_t>(i);
+        }
+        memcpy(bytes + clasAddressOffset, clasAddresses.data(), sizeof(UINT64) * totalCount);
+        BlasArgs blasArgs{};
+        blasArgs.ClasAddressCount = totalCount;
+        blasArgs.ClasAddressStride = sizeof(UINT64);
+        blasArgs.ClasAddressArray = inputAddress + clasAddressOffset;
+        memcpy(bytes + blasArgsOffset, &blasArgs, sizeof(blasArgs));
+        const UINT argCounts[2] = {newCount, 1u};
+        memcpy(bytes + argCountOffset, argCounts, sizeof(argCounts));
+        const UINT64 resultAddress = result->GetGPUVirtualAddress();
+        memcpy(bytes + blasAddressOffset, &resultAddress, sizeof(resultAddress));
+        upload->Unmap(0, nullptr);
+
+        const auto execute = [&](const D3D12_RTAS_OPERATION_INPUTS& inputs, UINT64 arguments, UINT64 stride,
+                                 UINT64 argCount, UINT64 destinations, UINT64 resultSizes) {
+            D3D12_RTAS_BATCHED_OPERATION_DATA data{};
+            data.AddressResolutionFlags = D3D12_RTAS_OPERATION_ADDRESS_RESOLUTION_FLAG_NONE;
+            data.BatchScratchData = scratch->GetGPUVirtualAddress();
+            data.ResultAddressArray = {destinations, sizeof(UINT64)};
+            data.ResultSizeArray = {resultSizes, sizeof(UINT)};
+            data.IndirectArgumentArray = {arguments, stride};
+            data.IndirectArgumentArraySize = argCount;
+            D3D12_RTAS_OPERATION_DESC desc{};
+            desc.Inputs = inputs;
+            desc.pBatchedOperationData = &data;
+            clusterCommands->ExecuteIndirectRTASOperations(1, &desc, D3D12_EXECUTE_INDIRECT_RTAS_OPERATIONS_FLAG_NONE);
+        };
+        frame.Retired.insert(frame.Retired.end(), {upload, blasAddress, sizes, scratch, result});
+        RenderProfiler::ScopedEvent profile("RT Clusters CLAS (cached) / BLAS", commands);
+        commands->CopyBufferRegion(blasAddress.Get(), 0, upload.Get(), blasAddressOffset, sizeof(UINT64));
+        if (newCount)
+        {
+            execute(trianglesInputs, inputAddress, sizeof(TriangleArgs), inputAddress + argCountOffset,
+                    inputAddress + destinationOffset, sizes->GetGPUVirtualAddress());
+        }
+        // CLAS プールは複数のバッファにまたがるので、全体の UAV バリアで書き込み完了を待つ。
+        const D3D12_RESOURCE_BARRIER barriers[] = {
+            CD3DX12_RESOURCE_BARRIER::UAV(nullptr),
+            CD3DX12_RESOURCE_BARRIER::Transition(blasAddress.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
+                                                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS)};
+        commands->ResourceBarrier(_countof(barriers), barriers);
+        execute(blasInputs, inputAddress + blasArgsOffset, sizeof(BlasArgs), inputAddress + argCountOffset + sizeof(UINT),
+                blasAddress->GetGPUVirtualAddress(), sizes->GetGPUVirtualAddress());
+
+        // 新しい参照を先に数え、古い BLAS の参照はこの後の代入で戻す。
+        for (const auto& key : used)
+        {
+            ++g_ClasCache.Entries[key].References;
+        }
+        g_ClasCache.Builds += newCount;
+        g_ClasCache.Hits += totalCount - newCount;
+        auto references = make_shared<vector<ClasCache::Key>>(move(used));
+        level.ClasReferences = std::shared_ptr<void>(
+            nullptr, [references, cache = std::weak_ptr<ClasCache>(g_ClasCacheOwner)](void*) {
+                if (const auto alive = cache.lock())
+                {
+                    alive->Release(*references);
+                }
+            });
+        level.Clusters.Reset();
         level.Result = result;
         level.LastBuilt = g_Serial;
         return true;
@@ -998,7 +1768,11 @@ XMFLOAT4 g_PreviousShadowDistances{};
         {
             return true;
         }
-        if (std::get<6>(key) && BuildClusteredBottomLevel(commandList, *geometry.ClusterSource, level, frame))
+        if (std::get<6>(key) &&
+            (UseStandardClusters()
+                 ? (BuildCachedClusteredBottomLevel(commandList, *geometry.ClusterSource, level, frame) ||
+                    BuildStandardClusteredBottomLevel(commandList, *geometry.ClusterSource, level, frame))
+                 : BuildClusteredBottomLevel(commandList, *geometry.ClusterSource, level, frame)))
         {
             geometryReads.CompleteBuild(level.Result.Get());
             level.Vertices = geometry.Vertices;
@@ -1144,7 +1918,7 @@ XMFLOAT4 g_PreviousShadowDistances{};
                 D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
                 desc.pRootSignature = g_RootSignature.Get();
                 desc.CS = CD3DX12_SHADER_BYTECODE(shader.Get());
-                g_Device->CreateComputePipelineState(&desc, IID_PPV_ARGS(&g_TelemetryPipeline));
+                PersistentPsoCache::Compute(g_Device.Get(), desc, g_TelemetryPipeline);
             }
             if (!g_TelemetryPipeline)
             {
@@ -1316,7 +2090,7 @@ XMFLOAT4 g_PreviousShadowDistances{};
                 if (!all_of(parents.begin(), parents.end(), [&](uint32_t parent) { return active[parent]; }) ||
                     !all_of(children.begin(), children.end(), [&](uint32_t child) {
                         const uint32_t page = pageBase + geometry.Clusters[child].PageIndex;
-                        return !VirtualGeometryStreaming::ResidentRayPage(page).empty();
+                        return VirtualGeometryStreaming::ResidentRayPageGeneration(page) != 0;
                     }))
                 {
                     continue;
@@ -1352,58 +2126,358 @@ XMFLOAT4 g_PreviousShadowDistances{};
         return clusters;
     }
 
-    bool UploadStreamedRayBuffer(ComPtr<ID3D12Resource>& buffer, const void* data, UINT bytes, const wchar_t* name)
+    // VGRayAssembleCS.hlsl の RayAssembleJob と同じ並び。
+    struct RayAssembleJob
     {
-        if (!EnsureBuffer(buffer, bytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, name))
+        UINT Slot = 0;
+        UINT VertexOffset = 0;
+        UINT TriangleOffset = 0;
+        UINT Flags = 0;
+        UINT VertexCount = 0;
+        UINT TriangleCount = 0;
+        UINT OutputVertex = 0;
+        UINT OutputTriangle = 0;
+    };
+    static_assert(sizeof(RayAssembleJob) == 32);
+
+    bool EnsureAssemblePipeline()
+    {
+        if (g_AssembleTried)
         {
+            return g_AssemblePipeline != nullptr;
+        }
+        g_AssembleTried = true;
+        static const bool disabled = ReadEnvironmentFlagOnce("DX12_DISABLE_GPU_RAY_ASSEMBLY");
+        if (disabled || !VirtualGeometryStreaming::Supported())
+        {
+            WriteGraphicsLog("DXR: VG ray mesh assembly on CPU (disabled=%u)\n", static_cast<unsigned>(disabled));
             return false;
         }
-        const D3D12_RANGE noRead{0, 0};
-        void* mapped = nullptr;
-        if (FAILED(buffer->Map(0, &noRead, &mapped)))
+        // [0] 定数（ジョブ数, 展開位置を書くか） [1] ジョブ（t0） [2..4] 出力（u0 頂点 / u1 索引 / u2 展開位置） [5] 常駐ページ（t0, space2）
+        CD3DX12_DESCRIPTOR_RANGE pages;
+        pages.Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, VirtualGeometryStreaming::MaximumSlots, 0, 2);
+        CD3DX12_ROOT_PARAMETER parameters[6];
+        parameters[0].InitAsConstants(2, 0);
+        parameters[1].InitAsShaderResourceView(0);
+        parameters[2].InitAsUnorderedAccessView(0);
+        parameters[3].InitAsUnorderedAccessView(1);
+        parameters[4].InitAsUnorderedAccessView(2);
+        parameters[5].InitAsDescriptorTable(1, &pages);
+        CD3DX12_ROOT_SIGNATURE_DESC rootDescription(_countof(parameters), parameters, 0, nullptr,
+                                                    D3D12_ROOT_SIGNATURE_FLAG_NONE);
+        ComPtr<ID3DBlob> serialized, errors, shader;
+        if (FAILED(D3D12SerializeRootSignature(&rootDescription, D3D_ROOT_SIGNATURE_VERSION_1, &serialized, &errors)) ||
+            FAILED(PersistentPsoCache::CreateRootSignature(g_Device, 0, serialized->GetBufferPointer(),
+                                                           serialized->GetBufferSize(), IID_PPV_ARGS(&g_AssembleRoot))))
         {
+            WriteGraphicsLog("DXR: VG ray assembly root signature failed\n");
             return false;
         }
-        memcpy(mapped, data, bytes);
-        const D3D12_RANGE written{0, bytes};
-        buffer->Unmap(0, &written);
+        if (FAILED(D3DCompileFromFile(L"shader/hlsl/VGRayAssembleCS.hlsl", nullptr, D3D_COMPILE_STANDARD_FILE_INCLUDE,
+                                      "main", "cs_6_5", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &shader, &errors)) ||
+            !shader)
+        {
+            WriteGraphicsLog("DXR: VGRayAssembleCS compile failed: %s\n",
+                             errors ? static_cast<const char*>(errors->GetBufferPointer()) : "");
+            g_AssembleRoot.Reset();
+            return false;
+        }
+        D3D12_COMPUTE_PIPELINE_STATE_DESC description{};
+        description.pRootSignature = g_AssembleRoot.Get();
+        description.CS = CD3DX12_SHADER_BYTECODE(shader.Get());
+        if (FAILED(PersistentPsoCache::Compute(g_Device.Get(), description, g_AssemblePipeline)))
+        {
+            WriteGraphicsLog("DXR: VGRayAssembleCS pipeline creation failed\n");
+            g_AssemblePipeline.Reset();
+            g_AssembleRoot.Reset();
+            return false;
+        }
+        WriteGraphicsLog("DXR: VG ray mesh assembly on GPU\n");
         return true;
     }
 
-    bool BuildStreamedRayMesh(const VirtualGeometryGPU::PackedAsset& geometry, uint32_t pageBase,
-                             span<const uint32_t> clusters, StaticMeshData& mesh)
+    // クラスター BLAS（RT Clusters / Mega Geometry）を使う設定か。VG のレイ用メッシュはルートフォールバック扱いなので、
+    // 使うなら必ずクラスター BLAS になる（BuildScene の geometryKey）。そのときだけ展開位置を作る。
+    bool StreamedClusterInputsWanted()
     {
-        mesh.VirtualGeometryRootFallback = true;
+        return g_Settings.MegaGeometry && (g_ClusterApi.Execute || UseStandardClusters());
+    }
+
+    void RetireArena(FrameResources& frame, StreamedRayArena& arena)
+    {
+        frame.Retired.insert(frame.Retired.end(), {arena.Vertices, arena.Indices, arena.Positions});
+        const uint64_t version = arena.Version;
+        arena = {};
+        arena.Version = version + 1;
+    }
+
+    // アリーナを新しいカットに合わせ、変わったクラスターだけを GPU で組み立てる。mesh には現在の内容を書く。
+    bool UpdateStreamedRayArena(ID3D12GraphicsCommandList* commands, FrameResources& frame,
+                                const VirtualGeometryGPU::PackedAsset& geometry, uint32_t pageBase,
+                                span<const uint32_t> clusters, StreamedRayArena& arena, bool clusterInputs,
+                                StaticMeshData& mesh)
+    {
+        if (!commands || !EnsureAssemblePipeline() || clusters.empty())
+        {
+            return false;
+        }
+        // 新しいカットの各クラスターのページを確認する（常駐しているスロットから読む）。
+        UINT64 totalVertices = 0, totalTriangles = 0;
         for (uint32_t id : clusters)
         {
             const auto& cluster = geometry.Clusters[id];
-            const auto page = VirtualGeometryStreaming::ResidentRayPage(pageBase + cluster.PageIndex);
-            if (page.empty() || !AppendVirtualGeometryCluster(cluster, page, mesh.CpuVertices, mesh.CpuIndices))
+            if (cluster.TriangleCount == 0 || cluster.VertexCount == 0)
             {
                 return false;
             }
-            mesh.VirtualGeometryRootTriangleCounts.push_back(cluster.TriangleCount);
+            totalVertices += cluster.VertexCount;
+            totalTriangles += cluster.TriangleCount;
         }
-        if (mesh.CpuVertices.empty() || mesh.CpuIndices.empty() ||
-            mesh.CpuVertices.size() > UINT_MAX / sizeof(StaticModelVertex) ||
-            mesh.CpuIndices.size() > UINT_MAX / sizeof(uint32_t))
+        constexpr UINT64 kMaxTriangles = 1'000'000; // PartitionClusterTriangles の上限（索引 3,000,000）
+        if (totalTriangles > kMaxTriangles || totalVertices * 2 * sizeof(StaticModelVertex) > UINT_MAX)
         {
             return false;
         }
-        const UINT vertexBytes = static_cast<UINT>(mesh.CpuVertices.size() * sizeof(StaticModelVertex));
-        const UINT indexBytes = static_cast<UINT>(mesh.CpuIndices.size() * sizeof(uint32_t));
-        if (!UploadStreamedRayBuffer(mesh.VertexBuffer, mesh.CpuVertices.data(), vertexBytes, L"VG ray vertices") ||
-            !UploadStreamedRayBuffer(mesh.IndexBuffer, mesh.CpuIndices.data(), indexBytes, L"VG ray indices"))
+        const auto pageSlot = [&](const VirtualGeometryGPUCluster& cluster, UINT& slot) {
+            VirtualGeometryStreaming::PageInfo info{};
+            if (!VirtualGeometryStreaming::InspectPage(pageBase + cluster.PageIndex, info) ||
+                info.State != static_cast<uint32_t>(VirtualGeometryStreaming::PageState::Resident) ||
+                info.Slot >= VirtualGeometryStreaming::MaximumSlots)
+            {
+                return false;
+            }
+            slot = info.Slot;
+            return true;
+        };
+
+        vector<RayAssembleJob> jobs;
+        const auto addCluster = [&](uint32_t id) {
+            const auto& cluster = geometry.Clusters[id];
+            StreamedRayArena::Placement placement;
+            placement.VertexCount = cluster.VertexCount;
+            placement.TriangleCount = cluster.TriangleCount;
+            RayAssembleJob job;
+            if (!pageSlot(cluster, job.Slot) ||
+                !arena.VertexRanges.Allocate(placement.VertexCount, placement.VertexStart))
+            {
+                return false;
+            }
+            if (!arena.TriangleRanges.Allocate(placement.TriangleCount, placement.TriangleStart))
+            {
+                arena.VertexRanges.Release(placement.VertexStart, placement.VertexCount);
+                return false;
+            }
+            job.VertexOffset = cluster.VertexOffset;
+            job.TriangleOffset = cluster.TriangleOffset;
+            job.Flags = (cluster.Flags & VirtualGeometryCompression::ClusterFlag) ? 0x10000u : 0u;
+            job.VertexCount = cluster.VertexCount;
+            job.TriangleCount = cluster.TriangleCount;
+            job.OutputVertex = placement.VertexStart;
+            job.OutputTriangle = placement.TriangleStart;
+            jobs.push_back(job);
+            arena.Clusters[id] = placement;
+            return true;
+        };
+
+        // 差分：外れたクラスターは範囲を解放して三角形を縮退させ、新しいクラスターだけを組み立てる。
+        bool full = !arena.Vertices || !arena.Indices || arena.ClusterInputs != clusterInputs;
+        if (!full)
         {
+            vector<uint8_t> wanted;
+            const uint32_t maxId = *max_element(clusters.begin(), clusters.end());
+            wanted.assign(size_t(maxId) + 1, 0);
+            for (uint32_t id : clusters)
+            {
+                wanted[id] = 1;
+            }
+            for (auto it = arena.Clusters.begin(); it != arena.Clusters.end();)
+            {
+                if (it->first < wanted.size() && wanted[it->first])
+                {
+                    ++it;
+                    continue;
+                }
+                const auto& placement = it->second;
+                RayAssembleJob clear;
+                clear.Flags = 0x2u;
+                clear.TriangleCount = placement.TriangleCount;
+                clear.OutputTriangle = placement.TriangleStart;
+                jobs.push_back(clear);
+                arena.VertexRanges.Release(placement.VertexStart, placement.VertexCount);
+                arena.TriangleRanges.Release(placement.TriangleStart, placement.TriangleCount);
+                it = arena.Clusters.erase(it);
+            }
+            for (uint32_t id : clusters)
+            {
+                if (!arena.Clusters.contains(id) && !addCluster(id))
+                {
+                    full = true; // 入りきらない（または断片化）：全体を作り直して詰める
+                    break;
+                }
+            }
+        }
+        if (full)
+        {
+            // 少し余裕を持たせて確保し、以後の差分を同じバッファに入れる。
+            const UINT vertexCapacity = static_cast<UINT>(totalVertices + totalVertices / 2 + 1024);
+            const UINT triangleCapacity =
+                static_cast<UINT>((min)(totalTriangles + totalTriangles / 2 + 1024, kMaxTriangles));
+            RetireArena(frame, arena);
+            arena.ClusterInputs = clusterInputs;
+            arena.VertexRanges.Reset(vertexCapacity);
+            arena.TriangleRanges.Reset(triangleCapacity);
+            // CLAS キャッシュの表：VG クラスター番号 × 2 + 分割番号（CachedClusterSlot）
+            const UINT64 entries = UINT64(geometry.Clusters.size()) * 2;
+            arena.TableEntries = entries <= kClusterGeometryValueMask ? static_cast<UINT>(entries) : 0u;
+            arena.TableBytes = static_cast<UINT>((UINT64(arena.TableEntries) * sizeof(uint32_t) + 255) & ~UINT64{255});
+            jobs.clear();
+            for (uint32_t id : clusters)
+            {
+                if (!addCluster(id))
+                {
+                    RetireArena(frame, arena);
+                    return false;
+                }
+            }
+            if (!EnsureBuffer(arena.Vertices, UINT64(vertexCapacity) * sizeof(StaticModelVertex),
+                              D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"VG ray vertices") ||
+                !EnsureBuffer(arena.Indices, arena.TableBytes + UINT64(triangleCapacity) * 3 * sizeof(uint32_t),
+                              D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"VG ray indices") ||
+                (clusterInputs &&
+                 !EnsureBuffer(arena.Positions, UINT64(triangleCapacity) * 3 * sizeof(XMFLOAT3),
+                               D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                               L"VG ray cluster positions")))
+            {
+                RetireArena(frame, arena);
+                return false;
+            }
+        }
+
+        // 現在の配置を三角形の順に並べ、メッシュの記述（BLAS / CLAS の入力）と CLAS キャッシュの表を作る。
+        vector<pair<uint32_t, StreamedRayArena::Placement>> placed(arena.Clusters.begin(), arena.Clusters.end());
+        sort(placed.begin(), placed.end(),
+             [](const auto& a, const auto& b) { return a.second.TriangleStart < b.second.TriangleStart; });
+        mesh = {};
+        mesh.VirtualGeometryRootFallback = true;
+        bool cacheable = arena.TableEntries != 0;
+        vector<uint32_t> table(arena.TableEntries, 0u);
+        for (const auto& [id, placement] : placed)
+        {
+            const uint64_t generation =
+                VirtualGeometryStreaming::ResidentRayPageGeneration(pageBase + geometry.Clusters[id].PageIndex);
+            mesh.VirtualGeometryRootTriangleCounts.push_back(placement.TriangleCount);
+            mesh.VirtualGeometryRayTriangleStarts.push_back(placement.TriangleStart);
+            mesh.VirtualGeometryRayClusterKeys.emplace_back(generation, id);
+            // 世代の分からないページ / 128 三角形を超えるクラスターがあれば CLAS キャッシュを使わない
+            cacheable = cacheable && generation != 0 && placement.TriangleCount <= 128;
+            for (uint32_t part = 0; cacheable && part * 64 < placement.TriangleCount; ++part)
+            {
+                table[CachedClusterSlot(id, part)] = placement.TriangleStart + part * 64;
+            }
+        }
+        if (!cacheable)
+        {
+            mesh.VirtualGeometryRayClusterKeys.clear();
+        }
+        const UINT tableBytes = cacheable ? static_cast<UINT>(table.size() * sizeof(uint32_t)) : 0u;
+
+        const UINT64 jobBytes = jobs.size() * sizeof(RayAssembleJob);
+        ComPtr<ID3D12Resource> upload;
+        if ((jobBytes || tableBytes) &&
+            !EnsureBuffer(upload, (max)(jobBytes + tableBytes, UINT64{256}), D3D12_HEAP_TYPE_UPLOAD,
+                          D3D12_RESOURCE_STATE_GENERIC_READ, L"VG ray assembly jobs"))
+        {
+            RetireArena(frame, arena);
             return false;
         }
-        mesh.VertexBufferView = {mesh.VertexBuffer->GetGPUVirtualAddress(), vertexBytes, sizeof(StaticModelVertex)};
-        mesh.IndexBufferView = {mesh.IndexBuffer->GetGPUVirtualAddress(), indexBytes, DXGI_FORMAT_R32_UINT};
-        mesh.IndexCount = static_cast<UINT>(mesh.CpuIndices.size());
+        if (upload)
+        {
+            void* mapped = nullptr;
+            const D3D12_RANGE noRead{0, 0};
+            if (FAILED(upload->Map(0, &noRead, &mapped)))
+            {
+                RetireArena(frame, arena);
+                return false;
+            }
+            memcpy(mapped, jobs.data(), jobBytes);
+            memcpy(static_cast<BYTE*>(mapped) + jobBytes, table.data(), tableBytes);
+            upload->Unmap(0, nullptr);
+            frame.Retired.push_back(upload);
+        }
+
+        // ここからコマンドを記録する（以降は失敗しない）。
+        RenderProfiler::ScopedEvent profile("DXR VG Ray Mesh Assembly", commands);
+        const D3D12_RESOURCE_STATES before = full ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS : D3D12_RESOURCE_STATE_GENERIC_READ;
+        vector<D3D12_RESOURCE_BARRIER> barriers;
+        const auto transition = [&](ID3D12Resource* resource, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to) {
+            if (resource && from != to)
+            {
+                barriers.push_back(CD3DX12_RESOURCE_BARRIER::Transition(resource, from, to));
+            }
+        };
+        const auto flush = [&] {
+            if (!barriers.empty())
+            {
+                commands->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
+                barriers.clear();
+            }
+        };
+        if (tableBytes)
+        {
+            transition(arena.Indices.Get(), before, D3D12_RESOURCE_STATE_COPY_DEST);
+            flush();
+            commands->CopyBufferRegion(arena.Indices.Get(), 0, upload.Get(), jobBytes, tableBytes);
+            transition(arena.Indices.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        }
+        else
+        {
+            transition(arena.Indices.Get(), before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        }
+        transition(arena.Vertices.Get(), before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        transition(arena.Positions.Get(), before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        flush();
+        if (!jobs.empty())
+        {
+            // 常駐ページの SRV はフレーム定数ヒープの末尾にある（VirtualGeometryStreaming::PageDescriptors）。
+            // このヒープは呼び出し元（PostProcessPass の RendererState::m_CbvHeap）と同じなので、Execute が途中で
+            // 戻っても呼び出し元のヒープのまま。この後の DXR の各パスは自分のヒープ（g_Heap）を設定し直す。
+            // ページはコピーキューが書く COMMON のバッファで、読み取り状態へ暗黙に昇格する（メッシュシェーダーと同じ）。
+            ID3D12DescriptorHeap* heaps[] = {FrameConstants::GetCbvHeap()};
+            commands->SetDescriptorHeaps(1, heaps);
+            commands->SetComputeRootSignature(g_AssembleRoot.Get());
+            commands->SetPipelineState(g_AssemblePipeline.Get());
+            const UINT constants[] = {static_cast<UINT>(jobs.size()), clusterInputs ? 1u : 0u};
+            commands->SetComputeRoot32BitConstants(0, _countof(constants), constants, 0);
+            commands->SetComputeRootShaderResourceView(1, upload->GetGPUVirtualAddress());
+            commands->SetComputeRootUnorderedAccessView(2, arena.Vertices->GetGPUVirtualAddress());
+            commands->SetComputeRootUnorderedAccessView(3, arena.Indices->GetGPUVirtualAddress() + arena.TableBytes);
+            // 展開位置を作らないときは書き込まない（WritePositions = 0）。ルート UAV には頂点バッファを仮に置く。
+            commands->SetComputeRootUnorderedAccessView(
+                4, (clusterInputs ? arena.Positions : arena.Vertices)->GetGPUVirtualAddress());
+            commands->SetComputeRootDescriptorTable(5, VirtualGeometryStreaming::PageDescriptors());
+            commands->Dispatch(static_cast<UINT>(jobs.size()), 1, 1);
+        }
+        transition(arena.Vertices.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_GENERIC_READ);
+        transition(arena.Indices.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_GENERIC_READ);
+        transition(arena.Positions.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_GENERIC_READ);
+        flush();
+        ++arena.Version;
+
+        // 索引は使用中の範囲の末尾まで（途中の空きは縮退三角形）。頂点も同様。
+        const UINT vertexCount = (max)(arena.VertexRanges.HighWater(), 1u);
+        const UINT triangleCount = arena.TriangleRanges.HighWater();
+        mesh.VertexBuffer = arena.Vertices;
+        mesh.IndexBuffer = arena.Indices;
+        mesh.RayClusterPositions = arena.Positions;
+        mesh.VertexBufferView = {arena.Vertices->GetGPUVirtualAddress(), vertexCount * UINT(sizeof(StaticModelVertex)),
+                                 sizeof(StaticModelVertex)};
+        mesh.IndexBufferView = {arena.Indices->GetGPUVirtualAddress() + arena.TableBytes,
+                                triangleCount * 3 * UINT(sizeof(uint32_t)), DXGI_FORMAT_R32_UINT};
+        mesh.IndexCount = triangleCount * 3;
         return true;
     }
 
-    void ResolveStreamedRayGeometry(RaytracingGeometry& entry)
+    void ResolveStreamedRayGeometry(ID3D12GraphicsCommandList* commands, FrameResources& frame, RaytracingGeometry& entry)
     {
         const auto* mesh = entry.ClusterSource;
         if (!mesh || !mesh->VirtualGeometryRootFallback || !mesh->VirtualGeometrySettings.Enabled ||
@@ -1412,7 +2486,8 @@ XMFLOAT4 g_PreviousShadowDistances{};
             return;
         }
         const auto& runtime = mesh->VirtualGeometryLODs[0];
-        if (!runtime || !runtime->Pages)
+        // 詳細クラスターは GPU の常駐ページから組み立てる。組み立てられなければルートだけのメッシュのまま。
+        if (!runtime || !runtime->Pages || !EnsureAssemblePipeline())
         {
             return;
         }
@@ -1424,40 +2499,45 @@ XMFLOAT4 g_PreviousShadowDistances{};
         const uint32_t pageBase = VirtualGeometryResources::AssetTable()[asset].VertexOffset;
         const uint64_t revision = VirtualGeometryStreaming::RayPageRevision(pageBase);
         auto& cached = g_StreamedGeometry[asset];
-        if (cached.LastSeen != g_Serial && cached.Revision != revision)
+        const bool clusterInputs = StreamedClusterInputsWanted();
+        // クラスター BLAS の設定が変わったら、展開位置の有無を合わせるため作り直す
+        const bool settingsChanged = cached.Active && cached.Arena.ClusterInputs != clusterInputs;
+        if (cached.LastSeen != g_Serial && (cached.Revision != revision || settingsChanged))
         {
             const auto& geometry = runtime->Pages->Metadata;
             auto clusters = SelectResidentRayClusters(geometry, pageBase);
-            if (clusters != cached.Clusters)
+            if (clusters != cached.Clusters || settingsChanged)
             {
-                StaticMeshData refined;
                 const bool rootOnly = clusters.size() == geometry.Roots.size() &&
                     all_of(clusters.begin(), clusters.end(), [&](uint32_t id) {
                         return geometry.Clusters[id].GroupIndex == UINT32_MAX;
                     });
-                if (rootOnly || BuildStreamedRayMesh(geometry, pageBase, clusters, refined))
+                if (rootOnly)
                 {
+                    // ルートだけなら元のメッシュを使う。アリーナはそのまま残し、次の差分の起点にする
+                    cached.Active = false;
                     cached.Clusters = std::move(clusters);
-                    cached.Revision = revision;
-                    cached.Mesh = std::move(refined);
+                }
+                else if (UpdateStreamedRayArena(commands, frame, geometry, pageBase, clusters, cached.Arena,
+                                                clusterInputs, cached.Mesh))
+                {
+                    cached.Active = true;
+                    cached.Clusters = std::move(clusters);
                 }
                 else
                 {
-                    cached.Mesh = {};
+                    cached.Active = false;
                     cached.Clusters.clear();
                 }
             }
-            else
-            {
-                cached.Revision = revision;
-            }
+            cached.Revision = revision;
         }
         cached.LastSeen = g_Serial;
-        const auto& refined = cached.Mesh;
-        if (!refined.VertexBuffer)
+        if (!cached.Active)
         {
             return;
         }
+        const auto& refined = cached.Mesh;
         entry.Vertices = refined.VertexBuffer;
         entry.Indices = refined.IndexBuffer;
         entry.VertexView = refined.VertexBufferView;
@@ -1466,6 +2546,7 @@ XMFLOAT4 g_PreviousShadowDistances{};
         entry.VertexState = D3D12_RESOURCE_STATE_GENERIC_READ;
         entry.IndexState = D3D12_RESOURCE_STATE_GENERIC_READ;
         entry.ClusterSource = &refined;
+        entry.StreamedRevision = cached.Arena.Version;
     }
 
     bool BuildScene(ID3D12GraphicsCommandList4* commandList, FrameResources& frame)
@@ -1474,26 +2555,33 @@ XMFLOAT4 g_PreviousShadowDistances{};
         auto geometry = GatherRaytracingGeometry();
         for (auto& entry : geometry)
         {
-            ResolveStreamedRayGeometry(entry);
+            ResolveStreamedRayGeometry(commandList, frame, entry);
         }
-        std::erase_if(g_StreamedGeometry, [](const auto& item) { return item.second.LastSeen != g_Serial; });
-        const bool useClusters = g_Settings.MegaGeometry && g_ClusterApi.Execute && !Raytracing::RadianceRequested() &&
-                                 none_of(geometry.begin(), geometry.end(), [](const auto& entry) {
-                                     return entry.Transmission > 0.001f;
-                                 });
+        // 使われなくなったアセットのアリーナは、GPU が使い終えるまで保持してから解放する
+        std::erase_if(g_StreamedGeometry, [&frame](auto& item) {
+            if (item.second.LastSeen == g_Serial)
+            {
+                return false;
+            }
+            RetireArena(frame, item.second.Arena);
+            return true;
+        });
+        // クラスター BLAS の PrimitiveIndex はクラスター内の番号になる。D3D12 標準版・NVAPI 版とも GeometryIndex に
+        // 元の番号への戻し方を入れる（kClusterGeometryTableBit）ので、反射 / GI / ガラス / マテリアル影でもそのまま使える。
+        const bool useClusters = g_Settings.MegaGeometry && (g_ClusterApi.Execute || UseStandardClusters());
         const bool materialShadows = Raytracing::UsesMaterialRayShadows();
-        // マテリアル対応の影キャスターか（アルファテスト / 透過率）。影レイが三角形番号から UV を読むので、
-        // 三角形の並びが元のインデックスバッファと一致する通常の BLAS を使う（クラスター BLAS にしない）。
+        // マテリアル対応の影キャスター（アルファテスト / 透過率）。インスタンスを FORCE_NON_OPAQUE にして候補を評価する。
         const auto materialShadowCaster = [materialShadows](const RaytracingGeometry& entry) {
             return materialShadows && (entry.ShadowMode == 2u || entry.ShadowMode == 3u);
         };
-        const auto geometryKey = [useClusters, materialShadowCaster](const RaytracingGeometry& entry) {
-            const bool clustered = useClusters && entry.ClusterSource && !materialShadowCaster(entry) &&
+        const auto geometryKey = [useClusters](const RaytracingGeometry& entry) {
+            const bool clustered = useClusters && entry.ClusterSource &&
                                    (entry.ClusterSource->VirtualGeometryRootFallback || entry.IndexCount >= 3072) &&
-                                   entry.ClusterSource->CpuIndices.size() == entry.IndexCount;
+                                   ClusterIndexCount(*entry.ClusterSource) == entry.IndexCount;
             return GeometryKey(entry.VertexView.BufferLocation, entry.IndexView.BufferLocation,
                                entry.VertexView.SizeInBytes, entry.IndexCount, entry.VertexView.StrideInBytes,
-                               static_cast<UINT>(entry.IndexView.Format), clustered, entry.SharedGeometryGeneration);
+                               static_cast<UINT>(entry.IndexView.Format), clustered, entry.SharedGeometryGeneration,
+                               entry.StreamedRevision);
         };
         frame.GlassReady = false;
         frame.HasTransmittanceShadowCasters = false;
@@ -1865,7 +2953,7 @@ bool Raytracing::Initialize(ID3D12Device* device, ID3D12DescriptorHeap* heap, UI
     ComPtr<ID3DBlob> serialized;
     ComPtr<ID3DBlob> errors;
     if (FAILED(D3D12SerializeRootSignature(&rootDescription, D3D_ROOT_SIGNATURE_VERSION_1, &serialized, &errors)) ||
-        FAILED(device->CreateRootSignature(0, serialized->GetBufferPointer(), serialized->GetBufferSize(),
+        FAILED(PersistentPsoCache::CreateRootSignature(device, 0, serialized->GetBufferPointer(), serialized->GetBufferSize(),
                                            IID_PPV_ARGS(&g_RootSignature))))
     {
         g_Status = "DXR root signature 作成失敗";
@@ -1939,6 +3027,12 @@ bool Raytracing::Initialize(ID3D12Device* device, ID3D12DescriptorHeap* heap, UI
     {
         g_Settings.MegaGeometry = atoi(clusterMode) != 0;
     }
+    if (UseStandardClusters())
+    {
+        // DX12_RT_CLUSTERS=1：D3D12 標準の RT Clusters を NVAPI より優先し、クラスター BLAS を有効にする。
+        g_Settings.MegaGeometry = true;
+        WriteGraphicsLog("RT Clusters: D3D12 standard cluster operations enabled for shadow/AO\n");
+    }
     WriteGraphicsLog("RTX Mega Geometry: %s\n",
                      g_ClusterApi.Initialize(device) ? "NVAPI clusters ready for static shadow/AO"
                                                      : "unsupported; using conventional DXR");
@@ -1977,6 +3071,14 @@ void Raytracing::Shutdown()
     g_SharedBlas.clear();
     g_SharedBlasBuilds = g_SharedBlasReuses = 0;
     g_Frames = {};
+    if (g_ClasCache.Builds)
+    {
+        WriteGraphicsLog("RT Clusters CLAS cache: builds=%llu hits=%llu\n",
+                         static_cast<unsigned long long>(g_ClasCache.Builds),
+                         static_cast<unsigned long long>(g_ClasCache.Hits));
+    }
+    g_ClasCache.Reset();
+    g_ClasCache.Builds = g_ClasCache.Hits = 0;
     g_SharedGuides = {};
     g_Constants.Reset();
     g_LightingConstants.Reset();
@@ -2035,6 +3137,7 @@ void Raytracing::ReleaseInactiveResources()
         g_StreamedGeometry.clear();
         g_SharedBlas.clear();
         g_Frames = {};
+        g_ClasCache.Reset();
         g_SharedGuides = {};
         g_InstanceCount = 0;
         g_Active = g_ReflectionsActive = g_GiActive = false;
@@ -2395,7 +3498,7 @@ bool Raytracing::IsAvailable()
 
 bool Raytracing::IsMegaGeometrySupported()
 {
-    return g_ClusterApi.Execute != nullptr;
+    return g_ClusterApi.Execute != nullptr || UseStandardClusters();
 }
 
 bool Raytracing::ReflectionsRequested()

@@ -11,6 +11,7 @@
 #include "../../External/FidelityFX-FSR/ffx_a.h"
 #include "../../External/FidelityFX-FSR/ffx_fsr1.h"
 #include "../../External/NVIDIAImageScaling/NIS_Config.h"
+#include "persistentpsocache.h"
 
 static ComPtr<ID3D12Device> g_Device;
 static ComPtr<ID3D12DescriptorHeap> g_DescriptorHeap;
@@ -84,7 +85,7 @@ bool SpatialUpscaler::CreateRootSignature()
         }
         return false;
     }
-    return SUCCEEDED(g_Device->CreateRootSignature(0, serialized->GetBufferPointer(), serialized->GetBufferSize(),
+    return SUCCEEDED(PersistentPsoCache::CreateRootSignature(g_Device, 0, serialized->GetBufferPointer(), serialized->GetBufferSize(),
                                                    IID_PPV_ARGS(&g_RootSignature)));
 }
 
@@ -100,7 +101,7 @@ bool SpatialUpscaler::CreatePipeline(const wchar_t* path, ComPtr<ID3D12PipelineS
     D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
     desc.pRootSignature = g_RootSignature.Get();
     desc.CS = CD3DX12_SHADER_BYTECODE(shader.Get());
-    hr = g_Device->CreateComputePipelineState(&desc, IID_PPV_ARGS(&output));
+    hr = PersistentPsoCache::Compute(g_Device.Get(), desc, output);
     return SUCCEEDED(hr);
 }
 

@@ -1,5 +1,6 @@
 #pragma once
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 
@@ -60,10 +61,14 @@ struct TerrainDetailSettings
             flags |= 8u;
         }
 
-        // TSR / DLSS などで内部解像度が低いときも、表示画素基準で同じ距離感から超解像を効かせる。
+        // 上位 16 ビットへ内部解像度スケールを格納する。
+        // シェーダー側で「表示解像度基準のテクセル拡大率（Catmull-Rom・リアルタイム式評価）」と
+        // 「合成超解像の開始距離倍率（SuperResolutionDistance）」を分離して判定できるようにする。
         const float clampedResolutionScale = std::clamp(resolutionScale, 0.25f, 1.0f);
         const float clampedDistanceScale = std::clamp(SuperResolutionDistance, 1.0f, 64.0f);
-        const float effectiveDistanceScale = clampedDistanceScale / clampedResolutionScale;
+        const uint32_t packedResolutionScale =
+            static_cast<uint32_t>(std::lround(clampedResolutionScale * 65535.0f));
+        flags |= (packedResolutionScale & 0xffffu) << 16u;
 
         out[0] = flags;
         out[1] = bits(std::max(FbmStrength, 0.0f));
@@ -73,7 +78,7 @@ struct TerrainDetailSettings
         out[5] = bits(std::max(CavityStrength, 0.0f));
         out[6] = static_cast<uint32_t>(std::clamp(ShadowSteps, 1, 32));
         out[7] = bits(std::clamp(ShadowStrength, 0.0f, 1.0f));
-        out[8] = bits(effectiveDistanceScale);
+        out[8] = bits(clampedDistanceScale);
     }
 
     static TerrainDetailSettings& Get()

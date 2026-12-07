@@ -9,6 +9,7 @@
 #include "meshshaderpipeline.h"
 #include "proceduralscene.h"
 #include "virtualgeometry/virtualgeometrytraversal.h"
+#include "persistentpsocache.h"
 
 static ComPtr<ID3D12Device> g_Device;
 static ComPtr<ID3D12DescriptorHeap> g_Heap;
@@ -50,7 +51,7 @@ static bool LoadPipeline(const wchar_t* path, ComPtr<ID3D12PipelineState>& outpu
     D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
     desc.pRootSignature = g_RootSignature.Get();
     desc.CS = CD3DX12_SHADER_BYTECODE(shader.Get());
-    return SUCCEEDED(g_Device->CreateComputePipelineState(&desc, IID_PPV_ARGS(&output)));
+    return SUCCEEDED(PersistentPsoCache::Compute(g_Device.Get(), desc, output));
 }
 
 bool OcclusionCulling::Initialize(ID3D12Device* device, ID3D12DescriptorHeap* heap, UINT descriptorIncrement)
@@ -81,7 +82,7 @@ bool OcclusionCulling::Initialize(ID3D12Device* device, ID3D12DescriptorHeap* he
         }
         return false;
     }
-    if (FAILED(device->CreateRootSignature(0, serialized->GetBufferPointer(), serialized->GetBufferSize(),
+    if (FAILED(PersistentPsoCache::CreateRootSignature(device, 0, serialized->GetBufferPointer(), serialized->GetBufferSize(),
                                            IID_PPV_ARGS(&g_RootSignature))))
     {
         return false;

@@ -123,7 +123,7 @@ namespace MeshShaderRenderer
         {
             ComPtr<ID3DBlob> blob, error;
             Check(D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &error));
-            Check(GraphicsDevice::GetDevice()->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(),
+            Check(PersistentPsoCache::CreateRootSignature(GraphicsDevice::GetDevice(), 0, blob->GetBufferPointer(), blob->GetBufferSize(),
                                                                    IID_PPV_ARGS(&output)));
         }
 

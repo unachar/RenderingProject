@@ -140,7 +140,7 @@ static bool InitializePlaneBatches(ID3D12Device2* device, const D3D12_ROOT_SIGNA
     const auto createRoot = [&](const D3D12_ROOT_SIGNATURE_DESC& layout, ComPtr<ID3D12RootSignature>& root) {
         ComPtr<ID3DBlob> bytes, errors;
         return SUCCEEDED(D3D12SerializeRootSignature(&layout, D3D_ROOT_SIGNATURE_VERSION_1, &bytes, &errors)) &&
-               SUCCEEDED(device->CreateRootSignature(0, bytes->GetBufferPointer(), bytes->GetBufferSize(),
+               SUCCEEDED(PersistentPsoCache::CreateRootSignature(device, 0, bytes->GetBufferPointer(), bytes->GetBufferSize(),
                                                      IID_PPV_ARGS(&root)));
     };
     if (!createRoot(drawLayout, g_PlaneDrawRoot))
@@ -149,8 +149,8 @@ static bool InitializePlaneBatches(ID3D12Device2* device, const D3D12_ROOT_SIGNA
     }
     stream.RootSignature = g_PlaneDrawRoot.Get();
     stream.CachedPso = D3D12_CACHED_PIPELINE_STATE{};
-    const D3D12_PIPELINE_STATE_STREAM_DESC drawPipeline{sizeof(stream), &stream};
-    if (FAILED(device->CreatePipelineState(&drawPipeline, IID_PPV_ARGS(&g_PlaneDrawPso))))
+    // キャッシュ経由（PSDB / CachedPSO と、RT Clusters 用の PSO フラグを共通に扱う）
+    if (FAILED(PersistentPsoCache::Mesh(device, stream, g_PlaneDrawPso, stream.AmplificationShader.Value)))
     {
         return false;
     }
@@ -184,7 +184,7 @@ static bool InitializePlaneBatches(ID3D12Device2* device, const D3D12_ROOT_SIGNA
     D3D12_COMPUTE_PIPELINE_STATE_DESC cullPipeline{};
     cullPipeline.pRootSignature = g_PlaneCullRoot.Get();
     cullPipeline.CS = CD3DX12_SHADER_BYTECODE(compute.Get());
-    return SUCCEEDED(device->CreateComputePipelineState(&cullPipeline, IID_PPV_ARGS(&g_PlaneCullPso)));
+    return SUCCEEDED(PersistentPsoCache::Compute(device, cullPipeline, g_PlaneCullPso));
 }
 
 bool MeshShaderPipeline::Initialize(ID3D12Device* device, ID3D12RootSignature* rootSignature,

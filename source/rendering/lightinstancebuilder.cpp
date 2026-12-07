@@ -2,6 +2,7 @@
 #include "lightinstancebuilder.h"
 #include "rendererstate.h"
 #include "renderprofiler.h"
+#include "persistentpsocache.h"
 
 static ComPtr<ID3D12Device> g_Device;
 static ComPtr<ID3D12RootSignature> g_RootSignature;
@@ -40,7 +41,7 @@ bool LightInstanceBuilder::Initialize(ID3D12Device* device)
     ComPtr<ID3DBlob> serialized;
     ComPtr<ID3DBlob> errors;
     if (FAILED(D3D12SerializeRootSignature(&rootDesc, D3D_ROOT_SIGNATURE_VERSION_1, &serialized, &errors)) ||
-        FAILED(device->CreateRootSignature(0, serialized->GetBufferPointer(), serialized->GetBufferSize(),
+        FAILED(PersistentPsoCache::CreateRootSignature(device, 0, serialized->GetBufferPointer(), serialized->GetBufferSize(),
                                            IID_PPV_ARGS(&g_RootSignature))))
     {
         return false;
@@ -53,7 +54,7 @@ bool LightInstanceBuilder::Initialize(ID3D12Device* device)
     D3D12_COMPUTE_PIPELINE_STATE_DESC pso{};
     pso.pRootSignature = g_RootSignature.Get();
     pso.CS = CD3DX12_SHADER_BYTECODE(shader.Get());
-    if (FAILED(device->CreateComputePipelineState(&pso, IID_PPV_ARGS(&g_PipelineState))))
+    if (FAILED(PersistentPsoCache::Compute(device, pso, g_PipelineState)))
     {
         return false;
     }

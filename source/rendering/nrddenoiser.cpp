@@ -1,4 +1,5 @@
 #include "pch.h"
+#include "persistentpsocache.h"
 #include "nrddenoiser.h"
 #include "graphicslog.h"
 #include <map>
@@ -267,7 +268,7 @@ struct NrdDenoiser::Impl
                                                           samplers.data());
         ComPtr<ID3DBlob> serialized, errors;
         if (FAILED(D3D12SerializeRootSignature(&rootDescription, D3D_ROOT_SIGNATURE_VERSION_1, &serialized, &errors)) ||
-            FAILED(Device->CreateRootSignature(0, serialized->GetBufferPointer(), serialized->GetBufferSize(),
+            FAILED(PersistentPsoCache::CreateRootSignature(Device, 0, serialized->GetBufferPointer(), serialized->GetBufferSize(),
                                                IID_PPV_ARGS(&Root))))
         {
             return false;
@@ -291,7 +292,7 @@ struct NrdDenoiser::Impl
                 if (path && SUCCEEDED(D3DReadFileToBlob(path, &optimized)))
                 {
                     pipeline.CS = {optimized->GetBufferPointer(), optimized->GetBufferSize()};
-                    if (SUCCEEDED(Device->CreateComputePipelineState(&pipeline, IID_PPV_ARGS(&Pipelines[index]))))
+                    if (SUCCEEDED(PersistentPsoCache::Compute(Device.Get(), pipeline, Pipelines[index])))
                     {
                         WriteGraphicsLog("NRD: Slang SIGMA spatial shader active (%s)\n",
                                          pipelineDescription.shaderIdentifier);
@@ -300,7 +301,7 @@ struct NrdDenoiser::Impl
                 }
             }
             pipeline.CS = {shader.bytecode, static_cast<SIZE_T>(shader.size)};
-            if (FAILED(Device->CreateComputePipelineState(&pipeline, IID_PPV_ARGS(&Pipelines[index]))))
+            if (FAILED(PersistentPsoCache::Compute(Device.Get(), pipeline, Pipelines[index])))
             {
                 return false;
             }

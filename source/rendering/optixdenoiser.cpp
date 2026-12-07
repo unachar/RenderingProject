@@ -5,6 +5,7 @@
 #include "graphicslog.h"
 #include "rendererstate.h"
 #include "renderprofiler.h"
+#include "persistentpsocache.h"
 
 namespace
 {
@@ -90,7 +91,7 @@ bool OptixDenoiser::Initialize(ID3D12Device* device)
     const CD3DX12_ROOT_SIGNATURE_DESC root(3, params);
     ComPtr<ID3DBlob> blob, errors;
     if (FAILED(D3D12SerializeRootSignature(&root, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &errors)) ||
-        FAILED(device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&g_Root))))
+        FAILED(PersistentPsoCache::CreateRootSignature(device, 0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&g_Root))))
     {
         return false;
     }
@@ -107,7 +108,7 @@ bool OptixDenoiser::Initialize(ID3D12Device* device)
         D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
         desc.pRootSignature = g_Root.Get();
         desc.CS = CD3DX12_SHADER_BYTECODE(blob.Get());
-        return SUCCEEDED(device->CreateComputePipelineState(&desc, IID_PPV_ARGS(&pipeline)));
+        return SUCCEEDED(PersistentPsoCache::Compute(device, desc, pipeline));
     };
     return compile("Pack", g_Pack) && compile("Unpack", g_Unpack);
 }

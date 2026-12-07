@@ -5,6 +5,7 @@
 #include "camera.h"
 #include "renderprofiler.h"
 #include "visibility/gpuvisibility.h"
+#include "persistentpsocache.h"
 
 void GpuSceneCulling::Prepare(ID3D12Device* device, uint32_t slots, uint32_t frame)
 {
@@ -27,7 +28,7 @@ void GpuSceneCulling::Prepare(ID3D12Device* device, uint32_t slots, uint32_t fra
     {
         throw runtime_error("GPU scene culling root signature failed");
     }
-    if (FAILED(device->CreateRootSignature(0, serialized->GetBufferPointer(), serialized->GetBufferSize(),
+    if (FAILED(PersistentPsoCache::CreateRootSignature(device, 0, serialized->GetBufferPointer(), serialized->GetBufferSize(),
                                            IID_PPV_ARGS(&m_Root))))
     {
         throw runtime_error("GPU scene culling root creation failed");
@@ -43,7 +44,7 @@ void GpuSceneCulling::Prepare(ID3D12Device* device, uint32_t slots, uint32_t fra
     D3D12_COMPUTE_PIPELINE_STATE_DESC pipeline{};
     pipeline.pRootSignature = m_Root.Get();
     pipeline.CS = {shader->GetBufferPointer(), shader->GetBufferSize()};
-    if (FAILED(device->CreateComputePipelineState(&pipeline, IID_PPV_ARGS(&m_Pipeline))))
+    if (FAILED(PersistentPsoCache::Compute(device, pipeline, m_Pipeline)))
     {
         throw runtime_error("GPU scene culling pipeline failed");
     }

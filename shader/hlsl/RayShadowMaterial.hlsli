@@ -14,6 +14,7 @@
 // シェーダー（RaytracingCS）だけで有効。ラスター版のコンパイルでは何も宣言しない。
 #if defined(RP_RAY_SHADOW_MATERIALS) && (defined(SHADER_RAYTRACING) || defined(RSM_INSTANCE_COUNT))
 #include "PhysicalGlass.hlsli"
+#include "ClusterPrimitive.hlsli"
 
 #ifndef RSM_SCENE
 #define RSM_SCENE LightingScene
@@ -86,8 +87,9 @@ float4 RayShadowLoadTexture(uint instance, float2 uv)
 
 // 候補の三角形を評価する。true = 完全に遮る（コミットする）、false = 通す（transmittance に透過率を掛ける）
 // direction：影レイの方向（受光面 → ライト）
-bool RayShadowEvaluateCandidate(uint instance, uint primitive, float2 bary, float3 direction, uint modes,
-                                inout float3 transmittance)
+// geometryIndex：候補の GeometryIndex（RT Clusters のクラスター内番号を元の三角形番号に戻すのに使う）
+bool RayShadowEvaluateCandidate(uint instance, uint geometryIndex, uint primitive, float2 bary, float3 direction,
+                                uint modes, inout float3 transmittance)
 {
     if (instance >= RSM_INSTANCE_COUNT)
     {
@@ -119,6 +121,7 @@ bool RayShadowEvaluateCandidate(uint instance, uint primitive, float2 bary, floa
 
     const uint4 layout = RSM_MESHES[instance].Layout;
     const uint4 flags = RSM_MESHES[instance].Flags;
+    primitive = ResolveClusterPrimitive(RSM_INDICES[NonUniformResourceIndex(instance)], geometryIndex, primitive);
     if (primitive >= flags.z || layout.x < 12)
     {
         return false;
@@ -204,7 +207,8 @@ float3 RayShadowTraceMaterial(RayDesc ray, uint mask, uint modes, bool closest, 
         {
             continue;
         }
-        if (RayShadowEvaluateCandidate(query.CandidateInstanceID(), query.CandidatePrimitiveIndex(),
+        if (RayShadowEvaluateCandidate(query.CandidateInstanceID(), query.CandidateGeometryIndex(),
+                                       query.CandidatePrimitiveIndex(),
                                        query.CandidateTriangleBarycentrics(), ray.Direction, modes, transmittance))
         {
             query.CommitNonOpaqueTriangleHit();

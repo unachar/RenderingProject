@@ -11,6 +11,7 @@
 #include <cmath>
 #include <future>
 #include <utility>
+#include "persistentpsocache.h"
 
 namespace
 {
@@ -242,7 +243,7 @@ namespace
         ComPtr<ID3DBlob> diagnostics;
         ComPtr<ID3DBlob> shader;
         if (FAILED(D3D12SerializeRootSignature(&signature, D3D_ROOT_SIGNATURE_VERSION_1, &root, &diagnostics)) ||
-            FAILED(device->CreateRootSignature(0, root->GetBufferPointer(), root->GetBufferSize(),
+            FAILED(PersistentPsoCache::CreateRootSignature(device, 0, root->GetBufferPointer(), root->GetBufferSize(),
                                                IID_PPV_ARGS(&studio.Root))) ||
             FAILED(D3DReadFileToBlob(L"shader/slang/build/NeuralMaterialTrain.cso", &shader)))
             return false;
@@ -256,7 +257,7 @@ namespace
         D3D12_COMPUTE_PIPELINE_STATE_DESC pipeline{};
         pipeline.pRootSignature = studio.Root.Get();
         pipeline.CS = {shader->GetBufferPointer(), shader->GetBufferSize()};
-        return SUCCEEDED(device->CreateComputePipelineState(&pipeline, IID_PPV_ARGS(&studio.Pipeline)));
+        return SUCCEEDED(PersistentPsoCache::Compute(device, pipeline, studio.Pipeline));
     }
 
     Texel Predict(unsigned plane, unsigned x, unsigned y)

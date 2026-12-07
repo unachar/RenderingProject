@@ -16,6 +16,7 @@
 #include "graphicslog.h"
 #include "graphicsdevice.h"
 #include "raytracing.h"
+#include "persistentpsocache.h"
 
 class TransparencyEffects final
 {
@@ -46,7 +47,7 @@ class TransparencyEffects final
         ComPtr<ID3DBlob> blob, errors;
         if (FAILED(D3D12SerializeRootSignature(&root, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &errors)) ||
             FAILED(
-                device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&s_Root))))
+                PersistentPsoCache::CreateRootSignature(device, 0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&s_Root))))
         {
             return Fail("root signature");
         }
@@ -82,7 +83,7 @@ class TransparencyEffects final
         desc.NumRenderTargets = 1;
         desc.RTVFormats[0] = DXGI_FORMAT_R16G16B16A16_FLOAT;
         desc.SampleDesc.Count = 1;
-        if (FAILED(device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&s_CompositePso))))
+        if (FAILED(PersistentPsoCache::Graphics(device, desc, s_CompositePso)))
         {
             return Fail("composite PSO");
         }

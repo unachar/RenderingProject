@@ -7,6 +7,7 @@
 #include <cstring>
 #include <iomanip>
 #include <sstream>
+#include "persistentpsocache.h"
 
 namespace Niagara
 {
@@ -150,7 +151,7 @@ namespace Niagara
             ComPtr<ID3DBlob> serialized, errors;
             if (!Result(D3D12SerializeRootSignature(&description, D3D_ROOT_SIGNATURE_VERSION_1, &serialized, &errors),
                         "root serialization", diagnostic) ||
-                !Result(device->CreateRootSignature(0, serialized->GetBufferPointer(), serialized->GetBufferSize(),
+                !Result(PersistentPsoCache::CreateRootSignature(device, 0, serialized->GetBufferPointer(), serialized->GetBufferSize(),
                                                     IID_PPV_ARGS(&candidate->Root)),
                         "root signature", diagnostic))
             {
@@ -401,7 +402,7 @@ float t=saturate(p.PositionAge.w/max(p.VelocityLifetime.w,1.0/60.0));
             description.pRootSignature = gpu.Root.Get();
             description.CS = {bytecode->GetBufferPointer(), bytecode->GetBufferSize()};
             ComPtr<ID3D12PipelineState> created;
-            if (!Result(gpu.Device->CreateComputePipelineState(&description, IID_PPV_ARGS(&created)),
+            if (!Result(PersistentPsoCache::Compute(gpu.Device.Get(), description, created),
                         "compute pipeline", diagnostic))
             {
                 return false;

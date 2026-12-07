@@ -166,6 +166,12 @@ namespace
     ComPtr<ID3D12PipelineState> g_ReSTIRTemporal, g_ReSTIRSpatial;
     ComPtr<ID3D12PipelineState> g_TraceTelemetry, g_GiTraceTelemetry, g_ReSTIRSpatialTelemetry;
     bool g_TelemetryPipelinesTried = false;
+    // SER（DXR 1.2）版の反射トレース：raygeneration シェーダー 1 つだけの DXR パイプラインと、
+    // そのレコード 1 件のシェーダーテーブル。作れなければ従来のコンピュート版（g_Trace）を使う。
+    ComPtr<ID3D12StateObject> g_SerTrace;
+    ComPtr<ID3D12Resource> g_SerRayGenTable;
+    // g_SerRayGenTable 内の GI 用レイ生成レコードの位置（レコードの開始は 64 バイト境界）。
+    constexpr UINT64 kSerGiRecordOffset = D3D12_RAYTRACING_SHADER_TABLE_BYTE_ALIGNMENT;
     ComPtr<ID3D12PipelineState> g_NeuralGiTrace[2], g_NeuralGiClear;
     ComPtr<ID3D12Resource> g_NeuralGiCells;
     bool g_NeuralGiTried[2]{};
@@ -543,6 +549,115 @@ namespace
         return tryCompile(false);
     }
 
+    // 反射トレース（TraceReflectionPixel）を lib_6_9 / lib_6_10 の raygeneration シェーダーとしてコンパイルし、
+    // グローバルルートシグネチャ = g_Root の DXR パイプラインを作る。ヒットグループとミスシェーダーは持たない
+    // （トレースは RayQuery、SER は MaybeReorderThread による並べ替えだけに使う）。
+    bool CreateSerTracePipeline()
+    {
+        g_SerTrace.Reset();
+        g_SerRayGenTable.Reset();
+        const auto& caps = GraphicsDevice::GetFeatureCapabilities();
+        static const bool disabled = ReadEnvironmentFlagOnce("DX12_DISABLE_SER");
+        if (!caps.ShaderExecutionReordering || disabled)
+        {
+            WriteGraphicsLog("DXR reflections SER: off (supported=%u disabled=%u)\n",
+                             static_cast<unsigned>(caps.ShaderExecutionReordering), static_cast<unsigned>(disabled));
+            return false;
+        }
+        ComPtr<ID3D12Device5> device5;
+        if (FAILED(g_Device.As(&device5)))
+        {
+            return false;
+        }
+        static constexpr wchar_t kRayGen[] = L"ReflectionRayGen";
+        static constexpr wchar_t kGiRayGen[] = L"GiRayGen";
+        auto tryCreate = [&](bool sm610) -> bool {
+            const D3D_SHADER_MACRO defines[] = {{"USE_NRD", NrdDenoiser::IsCompiled() ? "1" : "0"},
+                                                {"ENABLE_RAY_TELEMETRY", "0"},
+                                                {"RTXGI_SHARC", "0"},
+                                                {"NEURAL_GI_VISIBILITY", "0"},
+                                                {"USE_SM610_RT_POSITIONS", sm610 ? "1" : "0"},
+                                                {"REFLECTION_SER", "1"},
+                                                {}};
+            ComPtr<ID3DBlob> blob, errors;
+            if (FAILED(D3DCompileFromFile(L"shader/hlsl/RayReflectionsCS.hlsl", defines,
+                                          D3D_COMPILE_STANDARD_FILE_INCLUDE, "ReflectionRayGen",
+                                          sm610 ? "lib_6_10" : "lib_6_9", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &blob,
+                                          &errors)) ||
+                !blob)
+            {
+                WriteGraphicsLog("DXR reflections SER: library compile failed (sm610=%u): %s\n",
+                                 static_cast<unsigned>(sm610),
+                                 errors ? static_cast<const char*>(errors->GetBufferPointer()) : "unknown");
+                return false;
+            }
+            const D3D12_EXPORT_DESC exports[] = {
+                {kRayGen, nullptr, D3D12_EXPORT_FLAG_NONE},
+                {kGiRayGen, nullptr, D3D12_EXPORT_FLAG_NONE},
+            };
+
+            D3D12_DXIL_LIBRARY_DESC libraryDesc{};
+            libraryDesc.DXILLibrary = CD3DX12_SHADER_BYTECODE(blob.Get());
+            libraryDesc.NumExports = static_cast<UINT>(std::size(exports));
+            libraryDesc.pExports = exports;
+
+            // TraceRay を呼ばないので、ペイロードと再帰は最小値でよい。
+            D3D12_RAYTRACING_SHADER_CONFIG shaderConfig{};
+            shaderConfig.MaxPayloadSizeInBytes = 4;
+            shaderConfig.MaxAttributeSizeInBytes = D3D12_RAYTRACING_MAX_ATTRIBUTE_SIZE_IN_BYTES;
+
+            D3D12_GLOBAL_ROOT_SIGNATURE globalRoot{};
+            globalRoot.pGlobalRootSignature = g_Root.Get();
+
+            D3D12_RAYTRACING_PIPELINE_CONFIG pipelineConfig{};
+            pipelineConfig.MaxTraceRecursionDepth = 1;
+
+            const D3D12_STATE_SUBOBJECT subobjects[] = {
+                {D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY, &libraryDesc},
+                {D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_SHADER_CONFIG, &shaderConfig},
+                {D3D12_STATE_SUBOBJECT_TYPE_GLOBAL_ROOT_SIGNATURE, &globalRoot},
+                {D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_PIPELINE_CONFIG, &pipelineConfig},
+            };
+
+            D3D12_STATE_OBJECT_DESC desc{};
+            desc.Type = D3D12_STATE_OBJECT_TYPE_RAYTRACING_PIPELINE;
+            desc.NumSubobjects = static_cast<UINT>(std::size(subobjects));
+            desc.pSubobjects = subobjects;
+
+            ComPtr<ID3D12StateObject> state;
+            if (FAILED(device5->CreateStateObject(&desc, IID_PPV_ARGS(&state))))
+            {
+                WriteGraphicsLog("DXR reflections SER: CreateStateObject failed (sm610=%u)\n",
+                                 static_cast<unsigned>(sm610));
+                return false;
+            }
+            ComPtr<ID3D12StateObjectProperties> properties;
+            const bool hasProperties = SUCCEEDED(state.As(&properties));
+            const void* identifier = hasProperties ? properties->GetShaderIdentifier(kRayGen) : nullptr;
+            const void* giIdentifier = hasProperties ? properties->GetShaderIdentifier(kGiRayGen) : nullptr;
+            // レコード表：[0] 反射（ReflectionRayGen）、[kSerGiRecordOffset] GI（GiRayGen）
+            BYTE records[2 * D3D12_RAYTRACING_SHADER_TABLE_BYTE_ALIGNMENT]{};
+            if (identifier)
+            {
+                memcpy(records, identifier, D3D12_SHADER_IDENTIFIER_SIZE_IN_BYTES);
+            }
+            if (giIdentifier)
+            {
+                memcpy(records + kSerGiRecordOffset, giIdentifier, D3D12_SHADER_IDENTIFIER_SIZE_IN_BYTES);
+            }
+            if (!identifier || !giIdentifier || !EnsureUpload(g_SerRayGenTable, sizeof(records)) ||
+                !Upload(g_SerRayGenTable.Get(), records, sizeof(records)))
+            {
+                g_SerRayGenTable.Reset();
+                return false;
+            }
+            g_SerTrace = state;
+            WriteGraphicsLog("DXR reflections/GI SER: enabled (%s)\n", sm610 ? "lib_6_10" : "lib_6_9");
+            return true;
+        };
+        return (caps.ShaderModel610 && tryCreate(true)) || tryCreate(false);
+    }
+
     bool EnsureNeuralGiVisibility(bool telemetry)
     {
         const size_t variant = telemetry ? 1 : 0;
@@ -681,7 +796,7 @@ bool RayReflections::Initialize(ID3D12Device* device, ID3D12DescriptorHeap* engi
     const CD3DX12_ROOT_SIGNATURE_DESC root(_countof(parameters), parameters, 2, samplers);
     ComPtr<ID3DBlob> blob, errors;
     if (FAILED(D3D12SerializeRootSignature(&root, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &errors)) ||
-        FAILED(device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&g_Root))))
+        FAILED(PersistentPsoCache::CreateRootSignature(device, 0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&g_Root))))
     {
         g_Status = "ルートシグネチャ作成失敗（反射 / Realtime GI 無効）";
         if (errors)
@@ -711,6 +826,8 @@ bool RayReflections::Initialize(ID3D12Device* device, ID3D12DescriptorHeap* engi
         g_Status = "RayReflectionsCS のコンパイル失敗（反射 / Realtime GI 無効）。ログを確認してください";
         return false;
     }
+    // 任意：失敗してもコンピュート版の g_Trace で続行する。
+    CreateSerTracePipeline();
     if (!compile("ResolveRadianceCache", g_CacheResolve) || !compile("ClearRadianceCache", g_CacheClear))
     {
         g_CacheResolve.Reset();
@@ -818,6 +935,8 @@ void RayReflections::Shutdown()
     g_Denoiser.reset();
     g_Frames = {};
     g_Shared = {};
+    g_SerTrace.Reset();
+    g_SerRayGenTable.Reset();
     g_Root.Reset();
     g_Trace.Reset();
     g_Compose.Reset();
@@ -1600,8 +1719,24 @@ bool RayReflections::Execute(ID3D12GraphicsCommandList* commands, ID3D12Resource
         Transition(commands, frame.Result.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         bind(instrumented ? g_TraceTelemetry.Get() : g_Trace.Get());
-        commands->Dispatch(((g_ReflectionCheckerboard ? (frame.Width + 1) / 2 : frame.Width) + 7) / 8,
-                           (frame.Height + 7) / 8, 1);
+        const UINT traceWidth = g_ReflectionCheckerboard ? (frame.Width + 1) / 2 : frame.Width;
+        ComPtr<ID3D12GraphicsCommandList4> rayCommands;
+        if (!instrumented && g_SerTrace && SUCCEEDED(commands->QueryInterface(IID_PPV_ARGS(&rayCommands))))
+        {
+            // SER 版：ルート引数は bind() で設定済み（DXR のグローバルルートシグネチャ = g_Root）。
+            D3D12_DISPATCH_RAYS_DESC rays{};
+            rays.RayGenerationShaderRecord.StartAddress = g_SerRayGenTable->GetGPUVirtualAddress();
+            rays.RayGenerationShaderRecord.SizeInBytes = D3D12_SHADER_IDENTIFIER_SIZE_IN_BYTES;
+            rays.Width = traceWidth;
+            rays.Height = frame.Height;
+            rays.Depth = 1;
+            rayCommands->SetPipelineState1(g_SerTrace.Get());
+            rayCommands->DispatchRays(&rays);
+        }
+        else
+        {
+            commands->Dispatch((traceWidth + 7) / 8, (frame.Height + 7) / 8, 1);
+        }
         Transition(commands, frame.Noisy.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
         Transition(commands, frame.Result.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
@@ -1724,7 +1859,25 @@ bool RayReflections::Execute(ID3D12GraphicsCommandList* commands, ID3D12Resource
         {
             traceWidth = (traceWidth + 1) / 2;
         }
-        commands->Dispatch((traceWidth + 7) / 8, (frame.Height + 7) / 8, 1);
+        ComPtr<ID3D12GraphicsCommandList4> giRayCommands;
+        if (giTrace == g_GiTrace.Get() && g_SerTrace &&
+            SUCCEEDED(commands->QueryInterface(IID_PPV_ARGS(&giRayCommands))))
+        {
+            // SER 版（通常の GI トレースと同じ定義でコンパイル。SHaRC / ニューラル GI / 計測版はコンピュートのまま）。
+            // ルート引数は bind() と上の SetComputeRoot* で設定済み（DXR のグローバルルートシグネチャ = g_Root）。
+            D3D12_DISPATCH_RAYS_DESC rays{};
+            rays.RayGenerationShaderRecord.StartAddress = g_SerRayGenTable->GetGPUVirtualAddress() + kSerGiRecordOffset;
+            rays.RayGenerationShaderRecord.SizeInBytes = D3D12_SHADER_IDENTIFIER_SIZE_IN_BYTES;
+            rays.Width = traceWidth;
+            rays.Height = frame.Height;
+            rays.Depth = 1;
+            giRayCommands->SetPipelineState1(g_SerTrace.Get());
+            giRayCommands->DispatchRays(&rays);
+        }
+        else
+        {
+            commands->Dispatch((traceWidth + 7) / 8, (frame.Height + 7) / 8, 1);
+        }
         if (neuralGi)
         {
             const auto barrier = CD3DX12_RESOURCE_BARRIER::UAV(g_NeuralGiCells.Get());

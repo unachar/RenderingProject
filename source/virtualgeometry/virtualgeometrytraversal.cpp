@@ -15,6 +15,7 @@
 #include "world.h"
 #include <numeric>
 #include <cmath>
+#include "persistentpsocache.h"
 
 namespace VirtualGeometryTraversal
 {
@@ -155,7 +156,7 @@ namespace VirtualGeometryTraversal
             CD3DX12_ROOT_SIGNATURE_DESC description(29, parameters);
             ComPtr<ID3DBlob> blob, error;
             Check(D3D12SerializeRootSignature(&description, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &error));
-            Check(GraphicsDevice::GetDevice()->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(),
+            Check(PersistentPsoCache::CreateRootSignature(GraphicsDevice::GetDevice(), 0, blob->GetBufferPointer(), blob->GetBufferSize(),
                                                                    IID_PPV_ARGS(&state.Root)));
             auto pipeline = [&](const char* path, ComPtr<ID3D12PipelineState>& target) {
                 ComPtr<ID3DBlob> shader;
@@ -169,7 +170,7 @@ namespace VirtualGeometryTraversal
                 D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
                 desc.pRootSignature = state.Root.Get();
                 desc.CS = {shader->GetBufferPointer(), shader->GetBufferSize()};
-                Check(GraphicsDevice::GetDevice()->CreateComputePipelineState(&desc, IID_PPV_ARGS(&target)));
+                Check(PersistentPsoCache::Compute(GraphicsDevice::GetDevice(), desc, target));
             };
             pipeline("shader/hlsl/build/VirtualGeometryResetCS.cso", state.ResetPSO);
             pipeline("shader/hlsl/build/VirtualGeometryTraversalCS.cso", state.TraversePSO);

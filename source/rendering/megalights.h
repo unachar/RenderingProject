@@ -1599,7 +1599,7 @@ class MegaLights final
         ComPtr<ID3DBlob> blob, errors;
         if (FAILED(D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &errors)) ||
             FAILED(
-                device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&root))))
+                PersistentPsoCache::CreateRootSignature(device, 0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&root))))
         {
             WriteGraphicsLog("MegaLights: root signature failed %s\n",
                              errors ? static_cast<const char*>(errors->GetBufferPointer()) : "");
@@ -1624,15 +1624,33 @@ class MegaLights final
                                  s_Root) ||
             !CompileEntries(device, L"shader/hlsl/MegaLightsGridCS.hlsl", s_Root.Get(),
                             {{"ClearCounters", &s_ClearCounters},
-                             {"TileSliceMask", &s_TileSliceMask},
-                             {"CoarseCull", &s_CoarseCull}}))
+                             {"TileSliceMask", &s_TileSliceMask}}))
+        {
+            ShutdownPipelines();
+            return false;
+        }
+        // SM 6.10 対応時は CoarseCull を wave32 の GetGroupWaveIndex() 投票で構築する（バリア 3 回 → 1 回）。
+        // wave64 以上の GPU は cs_6_5 版でも WaveActiveBallot 経路でバリアなしに動く。
+        bool coarseReady = false;
+        const auto& caps = GraphicsDevice::GetFeatureCapabilities();
+        if (caps.ShaderModel610)
+        {
+            const D3D_SHADER_MACRO sm610Defines[] = {{"USE_SM610", "1"}, {nullptr, nullptr}};
+            coarseReady = CompileEntries(device, L"shader/hlsl/MegaLightsGridCS.hlsl", s_Root.Get(),
+                                         {{"CoarseCull", &s_CoarseCull}}, sm610Defines, "cs_6_10");
+            if (coarseReady)
+            {
+                WriteGraphicsLog("MegaLights: CoarseCull upgraded to SM 6.10 wave ballot (GetGroupWaveIndex)\n");
+            }
+        }
+        if (!coarseReady && !CompileEntries(device, L"shader/hlsl/MegaLightsGridCS.hlsl", s_Root.Get(),
+                                            {{"CoarseCull", &s_CoarseCull}}))
         {
             ShutdownPipelines();
             return false;
         }
         // SM 6.10 可変グループ共有メモリ（48KB 以上）対応時は FineCull を ML_FINE_CHUNK=2048 で構築する。
         bool fineReady = false;
-        const auto& caps = GraphicsDevice::GetFeatureCapabilities();
         if (caps.ShaderModel610 && caps.MaxGroupSharedMemoryCS >= 49152u)
         {
             const D3D_SHADER_MACRO largeGsmDefines[] = {{"USE_SM610_LARGE_GSM", "1"}, {nullptr, nullptr}};

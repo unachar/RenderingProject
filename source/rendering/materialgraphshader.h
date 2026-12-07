@@ -203,7 +203,8 @@ namespace MaterialGraphSpecialization
     //  features：MaterialManager::SpecializationFeatures（使わない機能をコードごと消した版を作る。全ビット 1 = 消さない）
     inline constexpr uint32_t AllFeatures = 0xffffffffu;
     ID3D12PipelineState* SelectPipeline(uint64_t key, uint64_t valueKey, bool valuesStable, uint32_t features,
-                                        Pipeline pipeline);
+                                        Pipeline pipeline, uint64_t detailKey = 0, uint64_t detailValueKey = 0,
+                                        bool detailValuesStable = false);
     // 専用 PSO を使うフレームの汎用パス（専用シェーダーのあるマテリアルを除外する版）。Nanite は不要
     ID3D12PipelineState* GenericPipeline(Pipeline pipeline);
 
