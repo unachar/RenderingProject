@@ -80,10 +80,28 @@ cbuffer ReflectionConstants : register(b6)
 #include "../../source/rendering/stablesampling.h"
 #include "Stbn.hlsli"
 // Screen depth includes POM, but world/TLAS geometry remains on the original mesh.
+float3 ReflectionMeshPositionFromNormalAlpha(float3 position, float normalAlpha)
+{
+    float distance = max(-normalAlpha, 0.0f);
+    if (distance <= 0.0f)
+    {
+        return position;
+    }
+    return position + CameraViewDirection(position, ReflectionCamera.xyz, ReflectionInvViewProjection) * distance;
+}
+
 float3 ReflectionMeshPosition(float3 position, uint2 pixel)
 {
-    float distance = max(-ReflectionNormal.Load(int3(pixel, 0)).a, 0.0f);
-    return position + CameraViewDirection(position, ReflectionCamera.xyz, ReflectionInvViewProjection) * distance;
+    return ReflectionMeshPositionFromNormalAlpha(position, ReflectionNormal.Load(int3(pixel, 0)).a);
+}
+
+float FastPow32(float value)
+{
+    float x2 = value * value;
+    float x4 = x2 * x2;
+    float x8 = x4 * x4;
+    float x16 = x8 * x8;
+    return x16 * x16;
 }
 
 #include "../../source/rendering/giresampling.h"
@@ -269,11 +287,9 @@ uint2 ReSTIRStorageToPixel(uint2 storage)
     return pixel;
 }
 
-bool ReSTIRVisiblePoint(uint2 pixel, out float3 position, out float3 normal, out float viewDepth)
+bool ReSTIRVisiblePosition(uint2 pixel, out float3 position)
 {
     position = 0;
-    normal = float3(0, 1, 0);
-    viewDepth = 0;
     if (any(pixel >= ReflectionExtent.xy))
     {
         return false;
@@ -286,9 +302,31 @@ bool ReSTIRVisiblePoint(uint2 pixel, out float3 position, out float3 normal, out
     float2 uv = (pixel + 0.5f) / ReflectionExtent.xy;
     float4 world = mul(float4(uv.x * 2 - 1, 1 - uv.y * 2, depth, 1), ReflectionInvViewProjection);
     position = world.xyz / world.w;
-    normal = normalize(ReflectionNormal.Load(int3(pixel, 0)).xyz * 2 - 1);
+    return true;
+}
+
+bool ReSTIRVisiblePointWithAlpha(uint2 pixel, out float3 position, out float3 normal, out float normalAlpha,
+                                 out float viewDepth)
+{
+    position = 0;
+    normal = float3(0, 1, 0);
+    normalAlpha = 0.0f;
+    viewDepth = 0;
+    if (!ReSTIRVisiblePosition(pixel, position))
+    {
+        return false;
+    }
+    float4 normalSample = ReflectionNormal.Load(int3(pixel, 0));
+    normal = normalize(normalSample.xyz * 2 - 1);
+    normalAlpha = normalSample.a;
     viewDepth = abs(mul(float4(position, 1), ReflectionView).z);
     return true;
+}
+
+bool ReSTIRVisiblePoint(uint2 pixel, out float3 position, out float3 normal, out float viewDepth)
+{
+    float normalAlpha;
+    return ReSTIRVisiblePointWithAlpha(pixel, position, normal, normalAlpha, viewDepth);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -487,7 +525,7 @@ float TraceBounceVisibility(float3 position, float3 normal, float3 direction, fl
     ray.Direction = direction;
     ray.TMin = SceneRayParameters.y * 0.25f;
     ray.TMax = max(distance - SceneRayParameters.y, ray.TMin + 0.001f);
-    RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> query;
+    RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> query;
     CountTelemetryRay(RAY_TELEMETRY_RADIANCE_SHADOW);
     query.TraceRayInline(LightingScene, RAY_FLAG_NONE, 0x01, ray);
     while (query.Proceed())
@@ -508,7 +546,7 @@ float3 SampleVisibleReflectionSky(float3 position, float3 normal, float3 directi
     ray.Direction = direction;
     ray.TMin = SceneRayParameters.y * 0.25f;
     ray.TMax = SceneRayParameters.x;
-    RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> query;
+    RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> query;
     CountTelemetryRay(RAY_TELEMETRY_REFLECTION);
     query.TraceRayInline(LightingScene, RAY_FLAG_NONE, 0x03, ray);
     while (query.Proceed())
@@ -644,18 +682,26 @@ float3 ShadeReflectionHit(uint instance, uint primitive, float2 barycentrics, fl
     float3 normal = 0;
     float2 uv = 0;
     float3 albedo = 0;
-    // 頂点オフセットと UV は POM の接空間計算でも使うので、ここで読んだものを使い回す。
+    // 頂点オフセットは必要な属性ロードや POM 計算で使い回す。
+    // Lumen 拡散ヒットなど UV / 頂点色が不要な経路では頂点バッファ読み取りを省く。
     uint cornerOffset[3];
     float2 cornerUv[3];
+    bool hasParallaxOrNoise = mesh.Surface.z != 0u || mesh.Noise[1].Width != 0u || mesh.Noise[0].Width != 0u;
     [unroll] for (uint corner = 0; corner < 3; ++corner)
     {
         uint vertex = LoadReflectionIndex(instance, primitive * 3 + corner, mesh);
         uint offset = mesh.Layout.z + vertex * mesh.Layout.x;
         cornerOffset[corner] = offset;
-        cornerUv[corner] = asfloat(SceneVertices[NonUniformResourceIndex(instance)].Load2(offset + 24));
         normal += asfloat(SceneVertices[NonUniformResourceIndex(instance)].Load3(offset + 12)) * weights[corner];
-        uv += cornerUv[corner] * weights[corner];
-        albedo += asfloat(SceneVertices[NonUniformResourceIndex(instance)].Load3(offset + 32)) * weights[corner];
+        if (hasParallaxOrNoise)
+        {
+            cornerUv[corner] = asfloat(SceneVertices[NonUniformResourceIndex(instance)].Load2(offset + 24));
+            uv += cornerUv[corner] * weights[corner];
+        }
+        else
+        {
+            cornerUv[corner] = 0;
+        }
     }
     normal = normalize(mul(float4(normal, 0), mesh.NormalToWorld).xyz);
     if (dot(normal, incoming) > 0)
@@ -663,7 +709,7 @@ float3 ShadeReflectionHit(uint instance, uint primitive, float2 barycentrics, fl
         normal = -normal;
     }
     float2 colorFootprint = 0;
-    [branch] if (mesh.Surface.z != 0u || mesh.Noise[1].Width != 0u || mesh.Noise[0].Width != 0u)
+    [branch] if (hasParallaxOrNoise)
     {
         float3 corners[3];
 #if defined(USE_SM610_RT_POSITIONS) && (USE_SM610_RT_POSITIONS != 0)
@@ -682,9 +728,29 @@ float3 ShadeReflectionHit(uint instance, uint primitive, float2 barycentrics, fl
         ApplyReflectionParallax(instance, mesh, corners[0], corners[1], corners[2], cornerUv[0], cornerUv[1],
                                 cornerUv[2], incoming, hitDistance, uv, normal, position, colorFootprint);
     }
-    float3 lumenTotal, lumenIndirect, lumenAlbedo, lumenEmission;
-    bool lumenCached =
-        LumenLookupMaterial(instance, position, normal, lumenTotal, lumenIndirect, lumenAlbedo, lumenEmission);
+    float metallic = saturate(mesh.Material.y);
+    float3 lumenTotal = 0;
+    float3 lumenIndirect = 0;
+    float3 lumenAlbedo = 0;
+    float3 lumenEmission = 0;
+    bool lumenCached = false;
+    if (diffuseOnly)
+    {
+        // 拡散 GI のヒットは合計放射照度とアルベドだけを使うため、間接・発光アトラスの参照を省く。
+        lumenCached = LumenLookupDiffuse(instance, position, normal, lumenTotal, lumenAlbedo);
+        if (lumenCached)
+        {
+            float3 cachedDiffuse = max(lumenAlbedo, 0) * (1 - metallic) / 3.14159265f;
+            surfaceDiffuse = cachedDiffuse;
+            surfaceNormal = normal;
+            return cachedDiffuse * lumenTotal;
+        }
+    }
+    else
+    {
+        lumenCached =
+            LumenLookupMaterial(instance, position, normal, lumenTotal, lumenIndirect, lumenAlbedo, lumenEmission);
+    }
     // modelshaderPS と合わせ、共有マテリアルアセットは頂点 RGB を無視する。
     if (lumenCached)
     {
@@ -692,7 +758,26 @@ float3 ShadeReflectionHit(uint instance, uint primitive, float2 barycentrics, fl
     }
     else
     {
-        if ((mesh.Surface.w & 1u) != 0u)
+        bool needUv = !hasParallaxOrNoise && (mesh.Material.z > 0.5f || (!diffuseOnly && mesh.Surface.y != 0u));
+        bool loadVertexAlbedo = (mesh.Surface.w & 1u) == 0u;
+        if (needUv || loadVertexAlbedo)
+        {
+            [unroll] for (uint attrCorner = 0; attrCorner < 3; ++attrCorner)
+            {
+                uint offset = cornerOffset[attrCorner];
+                if (needUv)
+                {
+                    uv += asfloat(SceneVertices[NonUniformResourceIndex(instance)].Load2(offset + 24)) *
+                          weights[attrCorner];
+                }
+                if (loadVertexAlbedo)
+                {
+                    albedo += asfloat(SceneVertices[NonUniformResourceIndex(instance)].Load3(offset + 32)) *
+                              weights[attrCorner];
+                }
+            }
+        }
+        if (!loadVertexAlbedo)
         {
             albedo = 1.0f;
         }
@@ -701,25 +786,28 @@ float3 ShadeReflectionHit(uint instance, uint primitive, float2 barycentrics, fl
             albedo *= SceneTextures[NonUniformResourceIndex(instance)].SampleLevel(MaterialSampler, uv, 0).rgb;
         }
         if (mesh.Noise[0].Width != 0)
+        {
             albedo *= ProceduralTexture::CachedColorReadOnly(mesh.Noise[0], uv, colorFootprint);
+        }
         albedo *= mesh.BaseColor.rgb;
     }
-    float metallic = saturate(mesh.Material.y);
-    float roughness = clamp(mesh.Material.x, 0.02f, 1);
-    float3 f0 = lerp(0.04f, max(albedo, 0), metallic);
-    float3 view = -incoming;
-    float nDotV = max(dot(normal, view), 0.0001f);
-    float3 skyFresnel = f0 + (1 - f0) * pow(1 - saturate(nDotV), 5);
     float3 diffuse = max(albedo, 0) * (1 - metallic) / 3.14159265f;
     surfaceDiffuse = diffuse;
     surfaceNormal = normal;
-    if (diffuseOnly && lumenCached)
-    {
-        return diffuse * lumenTotal;
-    }
+    float roughness = 0.0f;
+    float3 f0 = 0.0f;
+    float3 view = 0.0f;
+    float nDotV = 0.0f;
     float3 radiance = 0;
     if (!diffuseOnly)
     {
+        roughness = clamp(mesh.Material.x, 0.02f, 1);
+        f0 = lerp(0.04f, max(albedo, 0), metallic);
+        view = -incoming;
+        nDotV = max(dot(normal, view), 0.0001f);
+        float oneMinusNdotV = 1.0f - saturate(nDotV);
+        float oneMinusNdotV2 = oneMinusNdotV * oneMinusNdotV;
+        float3 skyFresnel = f0 + (1.0f - f0) * (oneMinusNdotV2 * oneMinusNdotV2 * oneMinusNdotV);
         // 空が見える場所だけで、低コストの二次環境近似を維持する。
         // 太陽と月の円盤は直接光に属し、拡散環境光の近似には含めない。
         radiance =
@@ -764,11 +852,15 @@ float3 ShadeReflectionHit(uint instance, uint primitive, float2 barycentrics, fl
         {
             const uint lightIndex = (start + k * stride) % (uint)count;
             ReflectionLight light = ReflectionLights[lightIndex];
+            if (light.Color.a <= 0.0f)
+            {
+                continue;
+            }
             float3 direction;
             float attenuation, volume;
             ResolveSingleLightCommon(position, light.Direction, light.PositionType, light.Extras, direction,
                                      attenuation, volume);
-            float3 incident = light.Color.rgb * max(light.Color.a, 0) * saturate(dot(normal, direction)) * attenuation;
+            float3 incident = light.Color.rgb * light.Color.a * saturate(dot(normal, direction)) * attenuation;
             float weight = dot(incident, float3(0.2126f, 0.7152f, 0.0722f));
             if (weight <= 0.0000001f)
             {
@@ -1053,7 +1145,10 @@ void TraceReflectionPixel(uint3 id)
     float2 uv = (pixel + 0.5f) / ReflectionExtent.xy;
     float4 world = mul(float4(uv.x * 2 - 1, 1 - uv.y * 2, depth, 1), ReflectionInvViewProjection);
     float3 position = world.xyz / world.w;
-    float3 normal = normalize(ReflectionNormal.Load(int3(pixel, 0)).xyz * 2 - 1);
+    // 法線と POM のオフセット（a）は 1 回だけ読み、サンプルごとのレイ原点計算で使い回す。
+    const float4 normalSample = ReflectionNormal.Load(int3(pixel, 0));
+    float3 normal = normalize(normalSample.xyz * 2 - 1);
+    const float parallaxDistance = max(-normalSample.a, 0.0f);
     float3 view = CameraViewDirection(position, ReflectionCamera.xyz, ReflectionInvViewProjection);
     float roughness = clamp(ReflectionMaterial.Load(int3(pixel, 0)).y, 0.02f, 1);
     float4 adaptiveSignal;
@@ -1100,7 +1195,7 @@ void TraceReflectionPixel(uint3 id)
     }
     float alpha = roughness * roughness;
     RayDesc ray;
-    ray.Origin = ReflectionMeshPosition(position, pixel) + normal * SceneRayParameters.y;
+    ray.Origin = position; // サンプルごとにループ内で設定する
     ray.TMin = SceneRayParameters.y * 0.25f;
     ray.TMax = SceneRayParameters.x;
     bool hit = false;
@@ -1146,15 +1241,14 @@ void TraceReflectionPixel(uint3 id)
         }
         float3 halfVector = SampleVisibleGgx(sampleView, normal, roughness, sampleRandom);
         float3 direction = reflect(-sampleView, halfVector);
-        ray.Origin = samplePosition + sampleView * max(-ReflectionNormal.Load(int3(pixel, 0)).a, 0.0f) +
-                     normal * SceneRayParameters.y;
+        ray.Origin = samplePosition + sampleView * parallaxDistance + normal * SceneRayParameters.y;
         ray.Direction = direction;
         float nDotL = dot(normal, direction);
         if (nDotL <= 0)
         {
             continue;
         }
-        RayQuery<RAY_FLAG_FORCE_OPAQUE> query;
+        RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> query;
         CountTelemetryRay(RAY_TELEMETRY_REFLECTION);
         query.TraceRayInline(LightingScene, RAY_FLAG_NONE, 0x03, ray);
         while (query.Proceed())
@@ -1167,7 +1261,10 @@ void TraceReflectionPixel(uint3 id)
         uint hitPrimitive = 0;
         float2 hitBarycentrics = 0;
 #if defined(USE_SM610_RT_POSITIONS) && (USE_SM610_RT_POSITIONS != 0)
-        BuiltInTrianglePositions hitObjectPositions = (BuiltInTrianglePositions)0;
+        BuiltInTrianglePositions hitObjectPositions;
+        hitObjectPositions.p0 = 0.0f;
+        hitObjectPositions.p1 = 0.0f;
+        hitObjectPositions.p2 = 0.0f;
 #endif
         if (sampleHit)
         {
@@ -1346,7 +1443,7 @@ float3 SampleEmissiveIrradiance(float3 position, float3 normal, uint seed, uint2
     ray.Direction = normalize(biasedOffset);
     ray.TMin = SceneRayParameters.y * 0.25f;
     ray.TMax = max(length(biasedOffset) - SceneRayParameters.y, ray.TMin);
-    RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> query;
+    RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> query;
     CountTelemetryRay(RAY_TELEMETRY_RADIANCE_SHADOW);
     query.TraceRayInline(LightingScene, RAY_FLAG_NONE, 0x03, ray);
     while (query.Proceed())
@@ -1403,7 +1500,8 @@ void TraceDiffusePixel(uint3 id)
     float2 uv = (pixel + 0.5f) / ReflectionExtent.xy;
     float4 world = mul(float4(uv.x * 2 - 1, 1 - uv.y * 2, depth, 1), ReflectionInvViewProjection);
     float3 position = world.xyz / world.w;
-    float3 normal = normalize(ReflectionNormal.Load(int3(pixel, 0)).xyz * 2 - 1);
+    float4 normalSample = ReflectionNormal.Load(int3(pixel, 0));
+    float3 normal = normalize(normalSample.xyz * 2 - 1);
 #if !RTXGI_SHARC
     float3 lumenIrradiance;
     float lumenDistance;
@@ -1426,24 +1524,20 @@ void TraceDiffusePixel(uint3 id)
         float3 cached;
         float cachedDistance;
         bool stable = all(isfinite(motion)) && length(motion * ReflectionExtent.xy) < .25;
-        [unroll] for (uint i = 0; i < 4; ++i)
+        if (stable)
         {
-            int2 offset = int2(0, -1);
-            if (i == 0)
+            float depthTolerance = max(2e-5f, abs(depth) * .005f);
+            static const int2 neighborOffsets[4] = {int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1)};
+            [unroll] for (uint i = 0; i < 4; ++i)
             {
-                offset = int2(1, 0);
+                int2 p = clamp(int2(pixel) + neighborOffsets[i], 0, int2(ReflectionExtent.xy) - 1);
+                if (abs(ReflectionDepth.Load(int3(p, 0)) - depth) >= depthTolerance ||
+                    dot(normalize(ReflectionNormal.Load(int3(p, 0)).xyz * 2 - 1), normal) <= .995f)
+                {
+                    stable = false;
+                    break;
+                }
             }
-            else if (i == 1)
-            {
-                offset = int2(-1, 0);
-            }
-            else if (i == 2)
-            {
-                offset = int2(0, 1);
-            }
-            int2 p = clamp(int2(pixel) + offset, 0, int2(ReflectionExtent.xy) - 1);
-            stable = stable && abs(ReflectionDepth.Load(int3(p, 0)) - depth) < max(2e-5, abs(depth) * .005) &&
-                     dot(normalize(ReflectionNormal.Load(int3(p, 0)).xyz * 2 - 1), normal) > .995;
         }
         if (stable && CacheLookupSignal(position, normal, cached, cachedDistance))
         {
@@ -1471,12 +1565,13 @@ void TraceDiffusePixel(uint3 id)
     float3 tangent = normalize(cross(abs(normal.y) < 0.95f ? float3(0, 1, 0) : float3(1, 0, 0), normal));
     float3 direction =
         tangent * (radius * cos(angle)) + cross(normal, tangent) * (radius * sin(angle)) + normal * sqrt(1 - random.x);
+    float3 meshPosition = ReflectionMeshPositionFromNormalAlpha(position, normalSample.a);
     RayDesc ray;
-    ray.Origin = ReflectionMeshPosition(position, pixel) + normal * SceneRayParameters.y;
+    ray.Origin = meshPosition + normal * SceneRayParameters.y;
     ray.Direction = direction;
     ray.TMin = SceneRayParameters.y * 0.25f;
     ray.TMax = GiParameters.x;
-    RayQuery<RAY_FLAG_FORCE_OPAQUE> query;
+    RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> query;
     CountTelemetryRay(RAY_TELEMETRY_GI);
     query.TraceRayInline(LightingScene, RAY_FLAG_NONE, 0x03, ray);
     while (query.Proceed())
@@ -1491,7 +1586,10 @@ void TraceDiffusePixel(uint3 id)
     uint giPrimitive = 0;
     float2 giBarycentrics = 0;
 #if defined(USE_SM610_RT_POSITIONS) && (USE_SM610_RT_POSITIONS != 0)
-    BuiltInTrianglePositions giPositions = (BuiltInTrianglePositions)0;
+    BuiltInTrianglePositions giPositions;
+    giPositions.p0 = 0.0f;
+    giPositions.p1 = 0.0f;
+    giPositions.p2 = 0.0f;
 #endif
     if (giHit)
     {
@@ -1536,7 +1634,11 @@ void TraceDiffusePixel(uint3 id)
         // 太陽と月の円盤は除く。直接光ですでに扱っている（SkyAtmosphere.hlsli を参照）。
         incoming = EvaluatePhysicalSkyFast(direction, 0.01f, false);
     }
-    float3 emissiveIrradiance = SampleEmissiveIrradiance(ReflectionMeshPosition(position, pixel), normal, seed + 17, pixel, checkerboard);
+    float3 emissiveIrradiance = 0;
+    if (GiParameters.w > 0.5f)
+    {
+        emissiveIrradiance = SampleEmissiveIrradiance(meshPosition, normal, seed + 17, pixel, checkerboard);
+    }
     float3 irradiance = incoming * 3.14159265f + emissiveIrradiance;
     irradiance = min(max(irradiance, 0), 65504);
     CacheInsert(position, normal, irradiance, hitDistance);
@@ -1548,9 +1650,10 @@ void TraceDiffusePixel(uint3 id)
         reservoir.Position = hit ? ray.Origin + direction * hitDistance : position + direction * 10000.0f;
         reservoir.Normal = secondaryNormal; // 空間再利用のヤコビアンに必要
         reservoir.Radiance = min(max(incoming, 0.0f), 65504.0f);
-        float target = ReSTIRImportance(reservoir.Radiance) * saturate(dot(normal, direction));
+        float nDotD = saturate(dot(normal, direction));
+        float target = ReSTIRImportance(reservoir.Radiance) * nDotD;
         reservoir.M = 1.0f;
-        reservoir.W = target > 0.0f ? 3.14159265f / max(saturate(dot(normal, direction)), 0.0001f) : 0.0f;
+        reservoir.W = target > 0.0f ? 3.14159265f / max(nDotD, 0.0001f) : 0.0f;
         reservoir.VisibleDepth = abs(mul(float4(position, 1), ReflectionView).z);
         reservoir.VisibleNormal = normal;
         StoreReservoir(ReservoirCurrent, storage.y * ReSTIRState.y + storage.x, reservoir);
@@ -1580,47 +1683,100 @@ void TraceDiffusePixel(uint3 id)
 }
 #endif
 
-[numthreads(8, 8, 1)] void FilterDiffuse(uint3 id : SV_DispatchThreadID)
+// 8x8 スレッドグループで近傍 5x5 / 3x3 を共有メモリへキャッシュし、
+// GBuffer と放射輝度テクスチャの重複読み取りを大幅に削減する。
+groupshared float FilterTileDepth[12][12];
+groupshared float3 FilterTileNormal[12][12];
+groupshared float3 FilterTileIrradiance[12][12];
+
+[numthreads(8, 8, 1)] void FilterDiffuse(uint3 id : SV_DispatchThreadID, uint3 groupId : SV_GroupID,
+                                         uint3 groupThreadId : SV_GroupThreadID, uint groupIndex : SV_GroupIndex)
 {
+    int2 maxPixel = int2(ReflectionExtent.xy) - 1;
+    int2 tileOrigin = int2(groupId.xy * 8u) - 2;
+    bool checkerboard = GiParameters.z > 0.5f;
+    for (uint flatIndex = groupIndex; flatIndex < 144u; flatIndex += 64u)
+    {
+        uint tx = flatIndex % 12u;
+        uint ty = flatIndex / 12u;
+        int2 samplePixel = clamp(tileOrigin + int2(tx, ty), 0, maxPixel);
+        bool validSample = true;
+        int2 storage = samplePixel;
+        if (checkerboard)
+        {
+            if (((samplePixel.x + samplePixel.y + ReflectionExtent.z) & 1u) != 0u)
+            {
+                validSample = false;
+            }
+            else
+            {
+                storage.x >>= 1; // 詰めたチェッカーボード配置。TraceDiffuse を参照
+            }
+        }
+        float depth = ReflectionDepth.Load(int3(samplePixel, 0));
+        // 空（深度 0）も欠損として扱う。以前は空のセル（放射照度 0）が重みを持ち、
+        // 空に接する輪郭の GI が暗くにじんでいた。欠損セルでは法線と放射照度の読み取りも省く。
+        validSample = validSample && depth > 0.0f;
+        float3 normal = 0;
+        float3 sampleIrradiance = 0;
+        if (validSample)
+        {
+            normal = normalize(ReflectionNormal.Load(int3(samplePixel, 0)).xyz * 2 - 1);
+            float4 noisy = FilteredRadiance.Load(int3(storage, 0));
+#if USE_NRD
+            sampleIrradiance = REBLUR_BackEnd_UnpackRadianceAndNormHitDist(noisy).rgb;
+#else
+            sampleIrradiance = noisy.rgb;
+#endif
+        }
+        // 欠損セル（チェッカーボードの空き・空）は負の深度で印を付ける。
+        FilterTileDepth[ty][tx] = validSample ? depth : -1.0f;
+        FilterTileNormal[ty][tx] = normal;
+        FilterTileIrradiance[ty][tx] = sampleIrradiance;
+    }
+    GroupMemoryBarrierWithGroupSync();
+
     uint2 pixel = id.xy;
     if (any(pixel >= ReflectionExtent.xy))
     {
         return;
     }
-    float centerDepth = ReflectionDepth.Load(int3(pixel, 0));
+    uint2 centerTile = groupThreadId.xy + 2u;
+    float centerDepth = FilterTileDepth[centerTile.y][centerTile.x];
+    float3 centerNormal = FilterTileNormal[centerTile.y][centerTile.x];
+    if (checkerboard && centerDepth < 0.0f)
+    {
+        // チェッカーボードの欠損セルはタイルに法線を持たないので、中心だけ直接読む。
+        centerDepth = ReflectionDepth.Load(int3(pixel, 0));
+        if (centerDepth > 0.0f)
+        {
+            centerNormal = normalize(ReflectionNormal.Load(int3(pixel, 0)).xyz * 2 - 1);
+        }
+    }
     if (centerDepth <= 0.0f)
     {
         ReflectionRadiance[pixel] = 0;
         return;
     }
-    float3 centerNormal = normalize(ReflectionNormal.Load(int3(pixel, 0)).xyz * 2 - 1);
+    // 深度差は中心深度に対する相対値で測る（逆 Z の深度は距離に反比例するため、
+    // 絶対値の許容では近景で過剰に棄却し、遠景で物体をまたいでにじんでいた）。
+    const float invDepthTolerance = rcp(max(centerDepth * 0.02f, 1e-7f));
     float3 sum = 0;
     float weightSum = 0;
     [unroll] for (int y = -2; y <= 2; ++y)
     {
         [unroll] for (int x = -2; x <= 2; ++x)
         {
-            int2 samplePixel = clamp(int2(pixel) + int2(x, y), 0, int2(ReflectionExtent.xy) - 1);
-            int2 storage = samplePixel;
-            if (GiParameters.z > 0.5f)
+            uint2 tileCoord = uint2(int2(centerTile) + int2(x, y));
+            float depth = FilterTileDepth[tileCoord.y][tileCoord.x];
+            if (depth < 0.0f)
             {
-                if (((samplePixel.x + samplePixel.y + ReflectionExtent.z) & 1u) != 0)
-                {
-                    continue;
-                }
-                storage.x >>= 1; // 詰めたチェッカーボード配置。TraceDiffuse を参照
+                continue;
             }
-            float depth = ReflectionDepth.Load(int3(samplePixel, 0));
-            float3 normal = normalize(ReflectionNormal.Load(int3(samplePixel, 0)).xyz * 2 - 1);
-            float weight = exp2(-abs(depth - centerDepth) * 10000 - float(x * x + y * y) * 0.25f) *
-                           pow(saturate(dot(normal, centerNormal)), 32);
-            float4 noisy = FilteredRadiance.Load(int3(storage, 0));
-#if USE_NRD
-            float3 sampleIrradiance = REBLUR_BackEnd_UnpackRadianceAndNormHitDist(noisy).rgb;
-#else
-            float3 sampleIrradiance = noisy.rgb;
-#endif
-            sum += sampleIrradiance * weight;
+            float3 normal = FilterTileNormal[tileCoord.y][tileCoord.x];
+            float weight = exp2(-abs(depth - centerDepth) * invDepthTolerance - float(x * x + y * y) * 0.25f) *
+                           FastPow32(saturate(dot(normal, centerNormal)));
+            sum += FilterTileIrradiance[tileCoord.y][tileCoord.x] * weight;
             weightSum += weight;
         }
     }
@@ -1628,42 +1784,71 @@ void TraceDiffusePixel(uint3 id)
 }
 
 #if USE_NRD
-[numthreads(8, 8, 1)] void ComposeDiffuse(uint3 id : SV_DispatchThreadID) {
+groupshared float ComposeTileDepth[10][10];
+groupshared float3 ComposeTileNormal[10][10];
+groupshared float3 ComposeTileIrradiance[10][10];
+
+[numthreads(8, 8, 1)] void ComposeDiffuse(uint3 id : SV_DispatchThreadID, uint3 groupId : SV_GroupID,
+                                          uint3 groupThreadId : SV_GroupThreadID, uint groupIndex : SV_GroupIndex)
+{
+    int2 maxPixel = int2(ReflectionExtent.xy) - 1;
+    int2 tileOrigin = int2(groupId.xy * 8u) - 1;
+    for (uint flatIndex = groupIndex; flatIndex < 100u; flatIndex += 64u)
+    {
+        uint tx = flatIndex % 10u;
+        uint ty = flatIndex / 10u;
+        int2 samplePixel = clamp(tileOrigin + int2(tx, ty), 0, maxPixel);
+        float sampleDepth = ReflectionDepth.Load(int3(samplePixel, 0));
+        ComposeTileDepth[ty][tx] = sampleDepth;
+        if (sampleDepth > 0.0f)
+        {
+            ComposeTileNormal[ty][tx] = ReflectionNormal.Load(int3(samplePixel, 0)).xyz * 2 - 1;
+            ComposeTileIrradiance[ty][tx] =
+                REBLUR_BackEnd_UnpackRadianceAndNormHitDist(FilteredRadiance.Load(int3(samplePixel, 0))).rgb;
+        }
+        else
+        {
+            ComposeTileNormal[ty][tx] = 0;
+            ComposeTileIrradiance[ty][tx] = 0;
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+
     if (any(id.xy >= ReflectionExtent.xy))
     {
         return;
     }
-    float depth = ReflectionDepth.Load(int3(id.xy, 0));
+    uint2 centerTile = groupThreadId.xy + 1u;
+    float depth = ComposeTileDepth[centerTile.y][centerTile.x];
     float3 irradiance = 0;
     if (depth > 0.0f)
     {
-        float3 normal = ReflectionNormal.Load(int3(id.xy, 0)).xyz * 2 - 1;
-        float depthTolerance = max(0.00002f, depth * 0.02f);
+        float3 normal = ComposeTileNormal[centerTile.y][centerTile.x];
+        float invDepthTolerance = rcp(max(0.00002f, depth * 0.02f));
         float weightSum = 0;
         // NRD に正しく詰めたチェッカーボードを渡すため、軽い 3x3 のエッジを考慮した
         // 平滑化だけを残す（以前は回避策で 5x5）。幾何形状の重みで隣接する壁と
         // 輪郭を分け、物体をまたいだにじみを防ぐ。
-        float3 centerIrradiance =
-            REBLUR_BackEnd_UnpackRadianceAndNormHitDist(FilteredRadiance.Load(int3(id.xy, 0))).rgb;
+        float3 centerIrradiance = ComposeTileIrradiance[centerTile.y][centerTile.x];
         float centerLuma = dot(centerIrradiance, float3(0.2126f, 0.7152f, 0.0722f));
+        float invLumaScale = rcp(max(0.25f + centerLuma * 0.35f, 0.0001f));
         [unroll] for (int y = -1; y <= 1; ++y)
         {
             [unroll] for (int x = -1; x <= 1; ++x)
             {
-                int2 pixel = clamp(int2(id.xy) + int2(x, y), 0, int2(ReflectionExtent.xy) - 1);
-                float sampleDepth = ReflectionDepth.Load(int3(pixel, 0));
+                uint2 tileCoord = uint2(int2(centerTile) + int2(x, y));
+                float sampleDepth = ComposeTileDepth[tileCoord.y][tileCoord.x];
                 if (sampleDepth <= 0.0f)
                 {
                     continue;
                 }
-                float3 sampleNormal = ReflectionNormal.Load(int3(pixel, 0)).xyz * 2 - 1;
-                float geometryWeight = saturate(1 - abs(sampleDepth - depth) / depthTolerance) *
-                                       pow(saturate(dot(normal, sampleNormal)), 32);
+                float3 sampleNormal = ComposeTileNormal[tileCoord.y][tileCoord.x];
+                float geometryWeight = saturate(1.0f - abs(sampleDepth - depth) * invDepthTolerance) *
+                                       FastPow32(saturate(dot(normal, sampleNormal)));
                 float spatialWeight = exp2(-float(x * x + y * y) * 0.35f);
-                float3 sampleIrradiance =
-                    REBLUR_BackEnd_UnpackRadianceAndNormHitDist(FilteredRadiance.Load(int3(pixel, 0))).rgb;
+                float3 sampleIrradiance = ComposeTileIrradiance[tileCoord.y][tileCoord.x];
                 float sampleLuma = dot(sampleIrradiance, float3(0.2126f, 0.7152f, 0.0722f));
-                float lumaWeight = rcp(1.0f + abs(sampleLuma - centerLuma) / max(0.25f + centerLuma * 0.35f, 0.0001f));
+                float lumaWeight = rcp(1.0f + abs(sampleLuma - centerLuma) * invLumaScale);
                 float weight = geometryWeight * spatialWeight * lumaWeight;
                 irradiance += sampleIrradiance * weight;
                 weightSum += weight;
@@ -1735,28 +1920,27 @@ void TraceDiffusePixel(uint3 id)
 // ---------------------------------------------------------------------------------------------
 [numthreads(8, 8, 1)] void ReSTIRTemporal(uint3 id : SV_DispatchThreadID)
 {
+    // 履歴が無効なフレームではリザーバーの読み取りも可視点復元も不要。
+    if (ReSTIRState.x == 0u)
+    {
+        return;
+    }
     uint2 storage = id.xy;
     if (storage.x >= ReSTIRState.y || storage.y >= ReflectionExtent.y)
     {
         return;
     }
     uint2 pixel = ReSTIRStorageToPixel(storage);
-    float3 position, normal;
-    float viewDepth;
-    uint index = storage.y * ReSTIRState.y + storage.x;
-    if (!ReSTIRVisiblePoint(pixel, position, normal, viewDepth))
-    {
-        return;
-    }
-    GiReservoir current = LoadReservoir(ReservoirCurrent, index);
-    if (ReSTIRState.x == 0u)
-    {
-        return;
-    }
-    // GBuffer のモーション（現在 uv - 前 uv）で再投影する。
+    // GBuffer のモーション（現在 uv - 前 uv）で再投影する。画面外なら早期終了する。
     float2 uv = (pixel + 0.5f) / ReflectionExtent.xy;
     float2 previousUv = uv - GiVelocity.Load(int3(pixel, 0)).zw;
     if (any(previousUv < 0.0f) || any(previousUv >= 1.0f))
+    {
+        return;
+    }
+    float3 position, normal;
+    float viewDepth;
+    if (!ReSTIRVisiblePoint(pixel, position, normal, viewDepth))
     {
         return;
     }
@@ -1768,6 +1952,8 @@ void TraceDiffusePixel(uint3 id)
     {
         return;
     }
+    uint index = storage.y * ReSTIRState.y + storage.x;
+    GiReservoir current = LoadReservoir(ReservoirCurrent, index);
     history.M = min(history.M, ReSTIRParameters.y);
     uint state = ReflectionHash(index * 7919u + ReflectionExtent.z * 104729u);
     // 統合式：w_i = p_hat_q(y_i) * W_i * M_i
@@ -1832,8 +2018,9 @@ float ReSTIRJacobian(GiReservoir sample, float3 neighbourPosition, float3 positi
     }
     uint2 pixel = ReSTIRStorageToPixel(storage);
     float3 position, normal;
+    float normalAlpha;
     float viewDepth;
-    if (!ReSTIRVisiblePoint(pixel, position, normal, viewDepth))
+    if (!ReSTIRVisiblePointWithAlpha(pixel, position, normal, normalAlpha, viewDepth))
     {
         return;
     }
@@ -1843,6 +2030,7 @@ float ReSTIRJacobian(GiReservoir sample, float3 neighbourPosition, float3 positi
     float centerTarget = ReSTIRTarget(center, position, normal);
     GiReservoir result = center;
     float selectedTarget = centerTarget;
+    bool selectedFromNeighbor = false;
     float weightSum = centerTarget * center.W * center.M;
     float totalM = center.M;
     RTXDI_GIReservoir sdkReservoir = RTXDI_EmptyGIReservoir();
@@ -1857,7 +2045,9 @@ float ReSTIRJacobian(GiReservoir sample, float3 neighbourPosition, float3 positi
     {
         float angle = ReSTIRRandom(state) * 6.2831853f;
         float distance = sqrt(ReSTIRRandom(state)) * radius;
-        int2 offset = int2(round(float2(cos(angle) * distance * columnScale, sin(angle) * distance)));
+        float sinAngle, cosAngle;
+        sincos(angle, sinAngle, cosAngle);
+        int2 offset = int2(round(float2(cosAngle * distance * columnScale, sinAngle * distance)));
         if (all(offset == 0))
         {
             continue;
@@ -1875,10 +2065,9 @@ float ReSTIRJacobian(GiReservoir sample, float3 neighbourPosition, float3 positi
         {
             continue;
         }
-        float3 neighbourPosition, neighbourNormal;
-        float neighbourDepth;
-        if (!ReSTIRVisiblePoint(ReSTIRStorageToPixel(uint2(neighbourStorage)), neighbourPosition, neighbourNormal,
-                                neighbourDepth))
+        // ヤコビアンに必要なのは近傍のワールド位置だけなので、法線ロードとビュー深度変換を省く。
+        float3 neighbourPosition;
+        if (!ReSTIRVisiblePosition(ReSTIRStorageToPixel(uint2(neighbourStorage)), neighbourPosition))
         {
             continue;
         }
@@ -1916,6 +2105,7 @@ float ReSTIRJacobian(GiReservoir sample, float3 neighbourPosition, float3 positi
         {
             result = neighbour;
             selectedTarget = target;
+            selectedFromNeighbor = true;
         }
     }
     float W = selectedTarget > 0.0f ? weightSum / (totalM * selectedTarget) : 0.0f;
@@ -1928,15 +2118,18 @@ float ReSTIRJacobian(GiReservoir sample, float3 neighbourPosition, float3 positi
     float3 direction = result.Position - position;
     float sampleDistance = length(direction);
     direction /= max(sampleDistance, 0.0001f);
+    float nDotL = saturate(dot(normal, direction));
     // このピクセルから再利用サンプルへの可視性（壁越しの光漏れを除く）。
-    if (ReSTIRState.z != 0u && W > 0.0f && sampleDistance < 9000.0f)
+    // 寄与が 0 の方向や、履歴なしで自ピクセルの今フレームサンプルをそのまま選んだ場合はレイを省く。
+    if (ReSTIRState.z != 0u && W > 0.0f && nDotL > 0.0f && sampleDistance < 9000.0f &&
+        (selectedFromNeighbor || ReSTIRState.x != 0u))
     {
         RayDesc ray;
-        ray.Origin = ReflectionMeshPosition(position, pixel) + normal * SceneRayParameters.y;
+        ray.Origin = ReflectionMeshPositionFromNormalAlpha(position, normalAlpha) + normal * SceneRayParameters.y;
         ray.Direction = direction;
         ray.TMin = SceneRayParameters.y * 0.25f;
         ray.TMax = max(sampleDistance - SceneRayParameters.y * 2.0f, ray.TMin + 0.001f);
-        RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> query;
+        RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> query;
         CountTelemetryRay(RAY_TELEMETRY_RESTIR_VISIBILITY);
         query.TraceRayInline(LightingScene, RAY_FLAG_NONE, 0x03, ray);
         while (query.Proceed())
@@ -1947,13 +2140,13 @@ float ReSTIRJacobian(GiReservoir sample, float3 neighbourPosition, float3 positi
             W = 0.0f;
         }
     }
-    float3 irradiance = result.Radiance * saturate(dot(normal, direction)) * W;
+    float3 irradiance = result.Radiance * nDotL * W;
     float4 emissive = NoisyRadiance[storage]; // TraceDiffuse の（発光体の放射照度、主ヒット距離）
     irradiance = min(max(irradiance + emissive.rgb, 0.0f), 65504.0f);
     // コサイン BRDF の分布でリザーバーのガイドをフィルタリングする。RIS は明るい
     // サンプルを多く選ぶため、その距離をそのまま使うことはできない。
     // 除外したガイドは、新たな追跡なしで、ローブ内の新しい主レイへフォールバックする。
-    float guideAcceptance = GiGuideAcceptance(saturate(dot(normal, direction)), W);
+    float guideAcceptance = GiGuideAcceptance(nDotL, W);
     uint guideState = ReflectionHash(index * 60013u + ReflectionExtent.z * 196613u);
     float hitDistance = ReSTIRRandom(guideState) < guideAcceptance ? min(sampleDistance, GiParameters.x)
                                                                    : clamp(emissive.w, 0.0f, GiParameters.x);

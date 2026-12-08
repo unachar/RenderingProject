@@ -297,23 +297,47 @@ void ImGuiManager::DrawMaterialEditorWindow()
     {
         ImGui::Separator();
         // UE のマテリアルエディターと同じく、左にプレビュー、右にグラフ。境界はドラッグで幅を変更できる
+        // 左パネルは境界のダブルクリックでたたみ、グラフの最大化中は隠す
         static float previewWidth = 300.0f;
-        const float total = ImGui::GetContentRegionAvail().x;
-        previewWidth = clamp(previewWidth, 160.0f, (std::max)(160.0f, total - 240.0f));
-        ImGui::BeginChild("GraphPreviewPane", ImVec2(previewWidth, 0), ImGuiChildFlags_Borders);
-        MaterialGraphEditor::DrawPreviewPanel(openMaterial);
-        ImGui::EndChild();
-        ImGui::SameLine(0.0f, 0.0f);
-        ImGui::InvisibleButton("##GraphPreviewSplitter", ImVec2(6.0f, (std::max)(ImGui::GetContentRegionAvail().y, 1.0f)));
-        if (ImGui::IsItemHovered() || ImGui::IsItemActive())
+        static bool previewCollapsed = false;
+        const float paneHeight = (std::max)(ImGui::GetContentRegionAvail().y, 1.0f);
+        if (MaterialGraphEditor::IsGraphMaximized())
         {
-            ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
+            // グラフだけを表示する
         }
-        if (ImGui::IsItemActive())
+        else if (previewCollapsed)
         {
-            previewWidth += ImGui::GetIO().MouseDelta.x;
+            if (ImGui::Button("›##ExpandGraphPreview", ImVec2(ImGui::GetFrameHeight(), paneHeight)))
+            {
+                previewCollapsed = false;
+            }
+            ImGui::SetItemTooltip("プレビューパネルを開く");
+            ImGui::SameLine(0.0f, 2.0f);
         }
-        ImGui::SameLine(0.0f, 0.0f);
+        else
+        {
+            const float total = ImGui::GetContentRegionAvail().x;
+            previewWidth = clamp(previewWidth, 160.0f, (std::max)(160.0f, total - 240.0f));
+            ImGui::BeginChild("GraphPreviewPane", ImVec2(previewWidth, 0), ImGuiChildFlags_Borders);
+            MaterialGraphEditor::DrawPreviewPanel(openMaterial);
+            ImGui::EndChild();
+            ImGui::SameLine(0.0f, 0.0f);
+            ImGui::InvisibleButton("##GraphPreviewSplitter", ImVec2(6.0f, paneHeight));
+            if (ImGui::IsItemHovered() || ImGui::IsItemActive())
+            {
+                ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
+            }
+            ImGui::SetItemTooltip("ドラッグで幅を変更 / ダブルクリックでたたむ");
+            if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left))
+            {
+                previewCollapsed = true;
+            }
+            if (ImGui::IsItemActive())
+            {
+                previewWidth += ImGui::GetIO().MouseDelta.x;
+            }
+            ImGui::SameLine(0.0f, 0.0f);
+        }
         ImGui::BeginChild("GraphCanvasPane", ImVec2(0, 0));
         MaterialGraphEditor::Draw(openMaterial);
         ImGui::EndChild();

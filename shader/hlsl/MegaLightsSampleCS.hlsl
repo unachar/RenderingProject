@@ -150,8 +150,29 @@ bool MLLightIsZero(MegaLightData light, float3 worldPos)
     return false;
 }
 
+// ライト候補の走査ループ内で不変なピクセル属性を 1 回だけ事前計算する。
+struct MLTargetSurface
+{
+    float Diffuse;
+    float Shininess;
+    float SpecularScale;
+};
+
+MLTargetSurface MLPrepareTargetSurface(float3 albedo, float3 materialData)
+{
+    MLTargetSurface surface;
+    const float metallic = saturate(materialData.r);
+    const float roughness = clamp(materialData.g, 0.04f, 1.0f);
+    const float3 F0 = lerp(max(materialData.b, 0.04f).xxx, albedo, metallic);
+    surface.Diffuse = MLLuminance(albedo) * (1.0f - metallic) / ML_PI;
+    const float alpha = roughness * roughness;
+    surface.Shininess = min(2.0f / max(alpha * alpha, 1.0e-4f) - 2.0f, 2048.0f);
+    surface.SpecularScale = MLLuminance(F0) * (surface.Shininess + 2.0f) / (2.0f * ML_PI);
+    return surface;
+}
+
 // 影なしの寄与の安い見積もり（輝度）。外れても一様混合で確率 > 0 なので不偏性は保たれる
-float MLTargetWeight(MegaLightData light, float3 worldPos, float3 N, float3 V, float3 albedo, float3 materialData)
+float MLTargetWeight(MegaLightData light, float3 worldPos, float3 N, float3 V, MLTargetSurface surface)
 {
     const float3 toLight = light.PositionType.xyz - worldPos;
     const float distance = max(length(toLight), 1.0e-4f);
@@ -173,16 +194,10 @@ float MLTargetWeight(MegaLightData light, float3 worldPos, float3 N, float3 V, f
         geometry *= area * cosEmit / (distance * distance + area);
     }
     const float NdotL = saturate(dot(N, L));
-    const float metallic = saturate(materialData.r);
-    const float roughness = clamp(materialData.g, 0.04f, 1.0f);
-    const float3 F0 = lerp(max(materialData.b, 0.04f).xxx, albedo, metallic);
-    const float diffuse = MLLuminance(albedo) * (1.0f - metallic) / ML_PI;
     const float3 H = normalize(L + V);
-    const float alpha = roughness * roughness;
-    const float shininess = min(2.0f / max(alpha * alpha, 1.0e-4f) - 2.0f, 2048.0f);
-    const float specular =
-        min(MLLuminance(F0) * (shininess + 2.0f) / (2.0f * ML_PI) * pow(saturate(dot(N, H)), shininess), 64.0f);
-    return MLLuminance(max(light.Color.rgb, 0.0f)) * max(light.Color.a, 0.0f) * geometry * NdotL * (diffuse + specular);
+    const float specular = min(surface.SpecularScale * pow(saturate(dot(N, H)), surface.Shininess), 64.0f);
+    return MLLuminance(max(light.Color.rgb, 0.0f)) * max(light.Color.a, 0.0f) * geometry * NdotL *
+           (surface.Diffuse + specular);
 }
 
 // --------------------------------------------------------------------------------------------
@@ -227,6 +242,7 @@ float MLTargetWeight(MegaLightData light, float3 worldPos, float3 N, float3 V, f
     const float3 N = normalize(GBufferNormal.Load(int3(pixel, 0)).xyz * 2.0f - 1.0f);
     const float3 V = MLViewDirection(worldPos);
     const float3 albedo = GBufferBaseColor.Load(int3(pixel, 0)).rgb;
+    const MLTargetSurface targetSurface = MLPrepareTargetSurface(albedo, material.rgb);
     const uint seed = MLSeed(pixel, MLStochastic.z, 0x4d4cu);
     // M4：ガイド。前フレームのタイルのハッシュが空（何も見えていない / 初回）ならガイドしない
     uint4 previousHash;
@@ -266,7 +282,7 @@ float MLTargetWeight(MegaLightData light, float3 worldPos, float3 N, float3 V, f
         {
             continue;
         }
-        float w = max(MLTargetWeight(light, worldPos, N, V, albedo, material.rgb), 0.0f);
+        float w = max(MLTargetWeight(light, worldPos, N, V, targetSurface), 0.0f);
         if (guided && !MLHashContains(previousHash, MLHashBits(light)))
         {
             w *= guideMin;
@@ -363,7 +379,7 @@ bool MLTraceSegment(float3 position, float3 normal, float3 target, out float hit
     ray.Direction = segment / distance;
     ray.TMin = bias * 0.25f;
     ray.TMax = max(distance - bias, ray.TMin + 0.001f);
-    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_FORCE_OPAQUE> query;
+    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> query;
     query.TraceRayInline(Scene, RAY_FLAG_NONE, 0x01, ray);
     while (query.Proceed())
     {
@@ -457,11 +473,12 @@ bool MLScreenTraceOccluded(uint2 pixel, float3 worldPos, float3 normal, float3 t
         uint4 lightSample = Samples[sampleAddress];
         const float depth = GBufferDepth.Load(int3(pixel, 0));
         const float3 worldPos = MLWorldPositionFromDepth(pixel, depth);
-        const float3 N = normalize(GBufferNormal.Load(int3(pixel, 0)).xyz * 2.0f - 1.0f);
+        const float4 packedNormal = GBufferNormal.Load(int3(pixel, 0));
+        const float3 N = normalize(packedNormal.xyz * 2.0f - 1.0f);
         const MegaLightData light = Lights[lightSample.x & ML_SAMPLE_INDEX];
         const float3 target = MLLightSamplePoint(light, worldPos, MLUnpackUv(lightSample.z));
         float hitDistance;
-        float3 shadowPosition = worldPos + MLViewDirection(worldPos) * max(-GBufferNormal.Load(int3(pixel, 0)).a, 0.0f);
+        float3 shadowPosition = worldPos + MLViewDirection(worldPos) * max(-packedNormal.a, 0.0f);
         const bool sharedEndpoint = (MLStochastic.x & ML_FLAG_NEURAL_SAMPLING) != 0u && MLUsesFixedShadowEndpoint(light);
         const uint shadowStream = sharedEndpoint ? lightSample.x & ML_SAMPLE_INDEX : k;
         if (MLScreenTraceOccluded(pixel, shadowPosition, N, target,
@@ -497,11 +514,12 @@ bool MLScreenTraceOccluded(uint2 pixel, float3 worldPos, float3 normal, float3 t
     uint4 lightSample = Samples[sampleAddress];
     const float depth = GBufferDepth.Load(int3(pixel, 0));
     const float3 worldPos = MLWorldPositionFromDepth(pixel, depth);
-    const float3 N = normalize(GBufferNormal.Load(int3(pixel, 0)).xyz * 2.0f - 1.0f);
+    const float4 packedNormal = GBufferNormal.Load(int3(pixel, 0));
+    const float3 N = normalize(packedNormal.xyz * 2.0f - 1.0f);
     const MegaLightData light = Lights[lightSample.x & ML_SAMPLE_INDEX];
     const float3 target = MLLightSamplePoint(light, worldPos, MLUnpackUv(lightSample.z));
     float hitDistance;
-    float3 shadowPosition = worldPos + MLViewDirection(worldPos) * max(-GBufferNormal.Load(int3(pixel, 0)).a, 0.0f);
+    float3 shadowPosition = worldPos + MLViewDirection(worldPos) * max(-packedNormal.a, 0.0f);
     if (MLTraceSegment(shadowPosition, N, target, hitDistance))
     {
         lightSample.x |= ML_SAMPLE_VISIBLE;
@@ -530,6 +548,7 @@ groupshared uint gs_TileActive;
     const uint2 samplePixel = dispatch.xy;
     const bool inScreen = all(samplePixel < MLSampleGrid.xy);
     const uint2 pixel = MLSampleToScreen(min(samplePixel, MLSampleGrid.xy - 1u));
+    bool active = false;
     if (inScreen)
     {
         const float depth = GBufferDepth.Load(int3(pixel, 0));
@@ -537,8 +556,12 @@ groupshared uint gs_TileActive;
         if (cellIndex != ML_INVALID_CELL && MLIsPbrSurface(GBufferMaterial.Load(int3(pixel, 0)).a) &&
             Cells[cellIndex].y > 0u)
         {
-            InterlockedOr(gs_TileActive, 1u);
+            active = true;
         }
+    }
+    if (WaveActiveAnyTrue(active) && WaveIsFirstLane())
+    {
+        gs_TileActive = 1u;
     }
     GroupMemoryBarrierWithGroupSync();
     if (gs_TileActive == 0u)
@@ -638,12 +661,12 @@ groupshared uint gs_Hash[4];
     }
     GroupMemoryBarrierWithGroupSync();
 
+    uint4 bits = uint4(0u, 0u, 0u, 0u);
     const uint2 pixel = dispatch.xy;
     if (all(pixel < MLScreen.xy))
     {
         const uint sampleCount = min(MLStochastic.y, ML_MAX_SPP);
         const uint base = MLSampleBase(MLScreenToSample(pixel)); // 半解像度では 2x2 が同じサンプルを読む
-        uint4 bits = uint4(0u, 0u, 0u, 0u);
         for (uint k = 0u; k < sampleCount; ++k)
         {
             const uint4 lightSample = Samples[base + k];
@@ -653,13 +676,14 @@ groupshared uint gs_Hash[4];
             }
             bits |= MLHashBits(Lights[lightSample.x & ML_SAMPLE_INDEX]);
         }
-        if (any(bits != 0u))
-        {
-            InterlockedOr(gs_Hash[0], bits.x);
-            InterlockedOr(gs_Hash[1], bits.y);
-            InterlockedOr(gs_Hash[2], bits.z);
-            InterlockedOr(gs_Hash[3], bits.w);
-        }
+    }
+    const uint4 waveBits = WaveActiveBitOr(bits);
+    if (WaveIsFirstLane() && any(waveBits != 0u))
+    {
+        InterlockedOr(gs_Hash[0], waveBits.x);
+        InterlockedOr(gs_Hash[1], waveBits.y);
+        InterlockedOr(gs_Hash[2], waveBits.z);
+        InterlockedOr(gs_Hash[3], waveBits.w);
     }
     GroupMemoryBarrierWithGroupSync();
 

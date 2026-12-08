@@ -81,9 +81,18 @@ namespace
 
     uint64_t ShaderVersion()
     {
-        return ThumbnailRenderer::SourceRevision("shader/hlsl/build/modelshaderVS.cso") ^
-               ThumbnailRenderer::SourceRevision("shader/hlsl/build/modelshaderPS.cso") ^
-               ThumbnailRenderer::SourceRevision("shader/hlsl/ProceduralTexture.hlsli");
+        static uint64_t cachedVersion = 0;
+        static std::chrono::steady_clock::time_point nextCheckTime{};
+        const auto now = std::chrono::steady_clock::now();
+        if (cachedVersion != 0 && now < nextCheckTime)
+        {
+            return cachedVersion;
+        }
+        nextCheckTime = now + std::chrono::seconds(1);
+        cachedVersion = ThumbnailRenderer::SourceRevision("shader/hlsl/build/modelshaderVS.cso") ^
+                        ThumbnailRenderer::SourceRevision("shader/hlsl/build/modelshaderPS.cso") ^
+                        ThumbnailRenderer::SourceRevision("shader/hlsl/ProceduralTexture.hlsli");
+        return cachedVersion;
     }
 
     void Retire(std::shared_ptr<ThumbnailGpuImage>& image)
@@ -324,7 +333,8 @@ namespace
         {
             return;
         }
-        entry.NextCheckFrame = frame + 30;
+        // 複数のサムネイルが同じフレームで一斉に stat しないよう確認間隔を分散させる。
+        entry.NextCheckFrame = frame + 60 + (handle % 30);
         const auto path = MaterialManager::Registry().Resolve(handle);
         const auto source = SourceVersion(path);
         bool changed = source != entry.SourceRevision;
@@ -498,7 +508,8 @@ void AssetThumbnailManager::Remove(AssetHandle guid)
 
 uint64_t AssetThumbnailManager::MemoryBytes()
 {
-    std::unordered_set<const ThumbnailGpuImage*> counted;
+    static std::unordered_set<const ThumbnailGpuImage*> counted;
+    counted.clear();
     uint64_t bytes = ThumbnailRenderer::InFlightBytes();
     auto add = [&](const auto& image) {
         if (image && counted.insert(image.get()).second)
@@ -630,7 +641,8 @@ void AssetThumbnailManager::ProcessGenerationBudget()
         return;
     }
     // 最近要求された項目だけを確認し、ファイルシステムの確認は 1 フレーム最大 8 件に制限する。
-    std::vector<AssetHandle> checks;
+    static std::vector<AssetHandle> checks;
+    checks.clear();
     for (const auto& [handle, entry] : entries)
     {
         if (checks.size() == 8)

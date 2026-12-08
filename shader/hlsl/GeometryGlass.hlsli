@@ -45,7 +45,7 @@ bool TraceGlassBoundary(float3 origin, float3 direction, float coneAngle, float 
     ray.Direction = direction;
     ray.TMin = 0.00001f;
     ray.TMax = 2000.0f;
-    RayQuery<RAY_FLAG_FORCE_OPAQUE> query;
+    RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> query;
     query.TraceRayInline(LightingScene, RAY_FLAG_NONE, 0x06, ray);
     while (query.Proceed())
     {

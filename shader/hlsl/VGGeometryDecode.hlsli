@@ -9,8 +9,49 @@ uint VGLoadU8(ByteAddressBuffer buffer, uint address)
 
 uint VGLoadU16(ByteAddressBuffer buffer, uint address)
 {
-    // 半ワードが DWORD 境界をまたぐ場合にも動作する。
-    return VGLoadU8(buffer, address) | (VGLoadU8(buffer, address + 1u) << 8u);
+    // DWORD 内に収まる場合は 1 回のロードで取り出し、境界をまたぐ場合のみ Load2 を使う。
+    const uint aligned = address & ~3u;
+    const uint shift = (address & 3u) * 8u;
+    if (shift <= 16u)
+    {
+        return (buffer.Load(aligned) >> shift) & 65535u;
+    }
+    const uint2 words = buffer.Load2(aligned);
+    return ((words.x >> 24u) | (words.y << 8u)) & 65535u;
+}
+
+uint3 VGLoadU8x3(ByteAddressBuffer buffer, uint address)
+{
+    const uint aligned = address & ~3u;
+    const uint byteOffset = address & 3u;
+    if (byteOffset <= 1u)
+    {
+        const uint word = buffer.Load(aligned) >> (byteOffset * 8u);
+        return uint3(word & 255u, (word >> 8u) & 255u, (word >> 16u) & 255u);
+    }
+    const uint2 words = buffer.Load2(aligned);
+    if (byteOffset == 2u)
+    {
+        return uint3((words.x >> 16u) & 255u, words.x >> 24u, words.y & 255u);
+    }
+    return uint3(words.x >> 24u, words.y & 255u, (words.y >> 8u) & 255u);
+}
+
+uint3 VGLoadU16x3(ByteAddressBuffer buffer, uint address)
+{
+    const uint aligned = address & ~3u;
+    const uint byteOffset = address & 3u;
+    if (byteOffset == 0u)
+    {
+        const uint2 words = buffer.Load2(aligned);
+        return uint3(words.x & 65535u, words.x >> 16u, words.y & 65535u);
+    }
+    if (byteOffset == 2u)
+    {
+        const uint2 words = buffer.Load2(aligned);
+        return uint3(words.x >> 16u, words.y & 65535u, words.y >> 16u);
+    }
+    return uint3(VGLoadU16(buffer, address), VGLoadU16(buffer, address + 2u), VGLoadU16(buffer, address + 4u));
 }
 
 float VGSign(float value)
@@ -45,6 +86,118 @@ float3 VGOctDecode(uint packed)
     return VGNormalize(float3(xy, z));
 }
 
+// クラスター内で不変な VGC1 ストリーム記述子と量子化パラメータを 1 回だけ読み込んで共有するための構造体。
+struct VGClusterStreams
+{
+    uint3 PositionStream;
+    uint3 NormalStream;
+    uint3 Uv0Stream;
+    uint3 ColorStream;
+    float3 QuantizeOrigin;
+    float3 QuantizeScale;
+    uint TriangleWidth;
+    uint TriangleOffset;
+};
+
+VGClusterStreams VGLoadClusterStreams(ByteAddressBuffer buffer, uint base)
+{
+    VGClusterStreams streams;
+    streams.PositionStream = buffer.Load3(base + 60u);
+    streams.NormalStream = uint3(0xffffffffu, 0u, 0u);
+    streams.Uv0Stream = uint3(0xffffffffu, 0u, 0u);
+    streams.ColorStream = uint3(0xffffffffu, 0u, 0u);
+    streams.QuantizeOrigin = asfloat(buffer.Load3(base + 32u));
+    streams.QuantizeScale = asfloat(buffer.Load3(base + 44u));
+    streams.TriangleWidth = buffer.Load(base + 20u);
+    streams.TriangleOffset = buffer.Load(base + 24u);
+
+    const uint count = buffer.Load(base + 28u);
+    for (uint stream = 1u; stream < count; ++stream)
+    {
+        const uint4 descriptor = buffer.Load4(base + 56u + stream * 16u);
+        if (descriptor.x == 1u)
+        {
+            streams.NormalStream = descriptor.yzw;
+        }
+        else if (descriptor.x == 8u)
+        {
+            streams.Uv0Stream = descriptor.yzw;
+        }
+        else if (descriptor.x == 3u)
+        {
+            streams.ColorStream = descriptor.yzw;
+        }
+    }
+    return streams;
+}
+
+float3 VGDecodePositionCached(ByteAddressBuffer buffer, uint base, VGClusterStreams streams, uint vertex)
+{
+    const uint address = base + streams.PositionStream.y + vertex * streams.PositionStream.z;
+    if (streams.PositionStream.x == 0u)
+    {
+        return asfloat(buffer.Load3(address));
+    }
+    const uint3 quantized = VGLoadU16x3(buffer, address);
+    precise float3 delta = float3(quantized) * streams.QuantizeScale;
+    precise float3 position = streams.QuantizeOrigin + delta;
+    return position;
+}
+
+float3 VGDecodeNormalCached(ByteAddressBuffer buffer, uint base, VGClusterStreams streams, uint vertex)
+{
+    if (streams.NormalStream.x == 0xffffffffu)
+    {
+        return float3(0, 1, 0);
+    }
+    const uint address = base + streams.NormalStream.y + vertex * streams.NormalStream.z;
+    if (streams.NormalStream.x == 2u)
+    {
+        return VGOctDecode(buffer.Load(address));
+    }
+    return VGNormalize(asfloat(buffer.Load3(address)));
+}
+
+float2 VGDecodeTexcoord0Cached(ByteAddressBuffer buffer, uint base, VGClusterStreams streams, uint vertex)
+{
+    if (streams.Uv0Stream.x == 0xffffffffu)
+    {
+        return 0;
+    }
+    const uint address = base + streams.Uv0Stream.y + vertex * streams.Uv0Stream.z;
+    if (streams.Uv0Stream.x == 4u)
+    {
+        const uint packed = buffer.Load(address);
+        return float2(f16tof32(packed & 65535u), f16tof32(packed >> 16u));
+    }
+    return asfloat(buffer.Load2(address));
+}
+
+float4 VGDecodeColorCached(ByteAddressBuffer buffer, uint base, VGClusterStreams streams, uint vertex)
+{
+    if (streams.ColorStream.x == 0xffffffffu)
+    {
+        return 1;
+    }
+    const uint address = base + streams.ColorStream.y + vertex * streams.ColorStream.z;
+    if (streams.ColorStream.x == 5u)
+    {
+        const uint packed = buffer.Load(address);
+        return float4(packed & 255u, (packed >> 8u) & 255u, (packed >> 16u) & 255u, packed >> 24u) * (1.0f / 255.0f);
+    }
+    return asfloat(buffer.Load4(address));
+}
+
+uint3 VGLoadTriangleCached(ByteAddressBuffer buffer, uint base, VGClusterStreams streams, uint triangleIndex)
+{
+    const uint address = base + streams.TriangleOffset + triangleIndex * 3u * streams.TriangleWidth;
+    if (streams.TriangleWidth == 1u)
+    {
+        return VGLoadU8x3(buffer, address);
+    }
+    return VGLoadU16x3(buffer, address);
+}
+
 // コーデック、バイトオフセット、ストライドを返す。属性がない場合、コーデックは UINT_MAX。
 uint3 VGStream(ByteAddressBuffer buffer, uint base, uint semantic)
 {
@@ -69,8 +222,7 @@ float3 VGDecodePosition(ByteAddressBuffer buffer, uint base, uint vertex)
     {
         return asfloat(buffer.Load3(address));
     }
-    uint3 quantized =
-        uint3(VGLoadU16(buffer, address), VGLoadU16(buffer, address + 2u), VGLoadU16(buffer, address + 4u));
+    uint3 quantized = VGLoadU16x3(buffer, address);
     precise float3 delta = float3(quantized) * asfloat(buffer.Load3(base + 44u));
     precise float3 position = asfloat(buffer.Load3(base + 32u)) + delta;
     return position;
@@ -149,7 +301,7 @@ float4 VGDecodeColor(ByteAddressBuffer buffer, uint base, uint vertex)
     if (stream.x == 5)
     {
         uint packed = buffer.Load(address);
-        return float4(packed & 255u, (packed >> 8u) & 255u, (packed >> 16u) & 255u, packed >> 24u) / 255.0;
+        return float4(packed & 255u, (packed >> 8u) & 255u, (packed >> 16u) & 255u, packed >> 24u) * (1.0f / 255.0f);
     }
     return asfloat(buffer.Load4(address));
 }
@@ -160,9 +312,9 @@ uint3 VGLoadTriangle(ByteAddressBuffer buffer, uint base, uint triangleIndex)
     uint address = base + buffer.Load(base + 24u) + triangleIndex * 3u * width;
     if (width == 1u)
     {
-        return uint3(VGLoadU8(buffer, address), VGLoadU8(buffer, address + 1u), VGLoadU8(buffer, address + 2u));
+        return VGLoadU8x3(buffer, address);
     }
-    return uint3(VGLoadU16(buffer, address), VGLoadU16(buffer, address + 2u), VGLoadU16(buffer, address + 4u));
+    return VGLoadU16x3(buffer, address);
 }
 
 struct VGDecodedVertex

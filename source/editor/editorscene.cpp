@@ -952,9 +952,23 @@ void ImGuiManager::DrawHierarchyWindow()
     bool deleteRequested = false;
     bool duplicateRequested = false;
     ImGui::BeginChild("EntityList", ImVec2(0.0f, -ImGui::GetTextLineHeightWithSpacing()));
-    vector<EntityID> visible;
-    vector<EntityID> all;
-    unordered_map<EntityID, vector<EntityID>> children;
+    // 毎フレームのヒープ再確保を避けるため、アウトライナー用の作業コンテナを再利用する
+    static vector<EntityID> visible;
+    static vector<EntityID> all;
+    static unordered_map<EntityID, vector<EntityID>> children;
+    static unordered_set<EntityID> allSet;
+    static unordered_set<EntityID> selectedSet;
+    static set<string> folderSet;
+    static vector<string> outlinerFolders;
+    static unordered_set<EntityID> drawn;
+    visible.clear();
+    all.clear();
+    allSet.clear();
+    selectedSet.clear();
+    folderSet.clear();
+    outlinerFolders.clear();
+    drawn.clear();
+
     for (EntityID entity : SceneHierarchy::Entities())
     {
         if (IsEditableEntity(entity))
@@ -963,9 +977,29 @@ void ImGuiManager::DrawHierarchyWindow()
         }
     }
     totalCount = static_cast<int>(all.size());
+    visible.reserve(all.size());
+    if (children.size() > all.size() * 2 + 64)
+    {
+        children.clear();
+    }
+    else
+    {
+        for (auto& [parentKey, childList] : children)
+        {
+            childList.clear();
+        }
+    }
     // 最適化：親の存在確認を線形探索（O(n^2)）からハッシュ集合（O(n)）に変更
-    const unordered_set<EntityID> allSet(all.begin(), all.end());
-    const unordered_set<EntityID> selectedSet(m_SelectedEntities.begin(), m_SelectedEntities.end());
+    allSet.reserve(all.size());
+    for (EntityID entity : all)
+    {
+        allSet.insert(entity);
+    }
+    selectedSet.reserve(m_SelectedEntities.size());
+    for (EntityID entity : m_SelectedEntities)
+    {
+        selectedSet.insert(entity);
+    }
     children.reserve(all.size() + 1);
     for (EntityID entity : all)
     {
@@ -981,8 +1015,15 @@ void ImGuiManager::DrawHierarchyWindow()
     const float iconSlot = ImGui::CalcTextSize("◆").x + 6.0f * outlinerPreferences.UiScale;
     const float spaceWidth = (std::max)(ImGui::CalcTextSize(" ").x, 1.0f);
     const string iconPadding(static_cast<size_t>(ceilf(iconSlot / spaceWidth)), ' ');
+    const float iconPaddingWidth = ImGui::CalcTextSize(iconPadding.c_str()).x;
+    const float keepMarkWidth = ImGui::CalcTextSize("K").x;
+    const float textLineHeight = ImGui::GetTextLineHeight();
+    const float treeLabelSpacing = ImGui::GetTreeNodeToLabelSpacing();
+    const ImU32 textDisabledU32 = ImGui::GetColorU32(ImGuiCol_TextDisabled);
+    const ImU32 successU32 = ImGui::GetColorU32(EditorPreferences::Success());
+    const bool isPlaying = ProjectManager::IsPlaying();
     // #5 行の右端：表示（目）/ ロック（鍵）
-    const float rowIconSize = ImGui::GetTextLineHeight();
+    const float rowIconSize = textLineHeight;
     const float rowIconsWidth = rowIconSize * 2.0f + 10.0f * outlinerPreferences.UiScale;
     // 子孫も含めて切り替える（UE と同じ）
     std::function<void(EntityID, bool, bool)> applyRowState = [&](EntityID target, bool visibility, bool value) {
@@ -1004,7 +1045,6 @@ void ImGuiManager::DrawHierarchyWindow()
         }
     };
     // ---- フォルダー（UE のアウトライナーと同じくエディター専用。ルートのオブジェクトだけが入る）
-    set<string> folderSet;
     auto addFolderPath = [&](const string& path) {
         for (size_t slash = path.find('/'); slash != string::npos; slash = path.find('/', slash + 1))
         {
@@ -1026,7 +1066,7 @@ void ImGuiManager::DrawHierarchyWindow()
     {
         addFolderPath(empty);
     }
-    const vector<string> outlinerFolders(folderSet.begin(), folderSet.end());
+    outlinerFolders.assign(folderSet.begin(), folderSet.end());
     string folderMoveTarget;
     bool folderMoveRequested = false;
     EntityID clicked = g_kINVALID_ENTITY;
@@ -1034,20 +1074,27 @@ void ImGuiManager::DrawHierarchyWindow()
     static bool selectionDragged = false;
     EntityID dropParent = g_kINVALID_ENTITY;
     bool reparentRequested = false;
-    unordered_set<EntityID> drawn;
+    drawn.reserve(all.size());
     std::function<void(EntityID)> drawEntity = [&](EntityID entity) {
         if (!drawn.insert(entity).second)
         {
             return;
         }
-        const string displayName = GetEntityDisplayName(entity);
-        if (entityFilter.IsActive() && !entityFilter.PassFilter(displayName.c_str()) && m_RenamingEntity != entity)
+        const char* displayName = GetEntityDisplayName(entity);
+        if (entityFilter.IsActive() && !entityFilter.PassFilter(displayName) && m_RenamingEntity != entity)
         {
             return;
         }
-        if (typeFilterActive && strcmp(ClassifyOutlinerEntity(entity).Type, kOutlinerTypes[typeFilter]) != 0)
+        OutlinerTypeInfo cachedTypeInfo{};
+        bool hasTypeInfo = false;
+        if (typeFilterActive)
         {
-            return;
+            cachedTypeInfo = ClassifyOutlinerEntity(entity);
+            hasTypeInfo = true;
+            if (strcmp(cachedTypeInfo.Type, kOutlinerTypes[typeFilter]) != 0)
+            {
+                return;
+            }
         }
         visible.push_back(entity);
         ImGui::PushID(static_cast<int>(entity));
@@ -1067,51 +1114,64 @@ void ImGuiManager::DrawHierarchyWindow()
         const bool hiddenRow = EditorVisibility::IsHiddenFlag(entity);
         if (prefab || hiddenRow)
         {
-            ImVec4 color = prefab ? EditorPreferences::PrefabColor() : ImGui::GetStyleColorVec4(ImGuiCol_Text);
+            ImVec4 color = ImGui::GetStyleColorVec4(ImGuiCol_Text);
+            if (prefab)
+            {
+                color = EditorPreferences::PrefabColor();
+            }
             if (hiddenRow)
             {
                 color.w *= 0.45f; // 非表示の行は薄く
             }
             ImGui::PushStyleColor(ImGuiCol_Text, color);
         }
-        const bool open = ImGui::TreeNodeEx("Entity", flags, "%s%s", iconPadding.c_str(), displayName.c_str());
+        const bool open = ImGui::TreeNodeEx("Entity", flags, "%s%s", iconPadding.c_str(), displayName);
         if (prefab || hiddenRow)
         {
             ImGui::PopStyleColor();
         }
+        const ImVec2 rowMin = ImGui::GetItemRectMin();
+        const ImVec2 rowMax = ImGui::GetItemRectMax();
+        const bool rowVisible = ImGui::IsRectVisible(rowMin, rowMax);
+        if (rowVisible)
         {
-            const OutlinerTypeInfo info = ClassifyOutlinerEntity(entity);
-            const ImVec2 rowMin = ImGui::GetItemRectMin();
-            const ImVec2 rowMax = ImGui::GetItemRectMax();
-            const float textY = rowMin.y + (rowMax.y - rowMin.y - ImGui::GetTextLineHeight()) * 0.5f;
+            if (!hasTypeInfo)
+            {
+                cachedTypeInfo = ClassifyOutlinerEntity(entity);
+            }
+            const float textY = rowMin.y + (rowMax.y - rowMin.y - textLineHeight) * 0.5f;
             ImDrawList* rowDraw = ImGui::GetWindowDrawList();
-            rowDraw->AddText(ImVec2(rowMin.x + ImGui::GetTreeNodeToLabelSpacing(), textY), info.Color, info.Icon);
+            rowDraw->AddText(ImVec2(rowMin.x + treeLabelSpacing, textY), cachedTypeInfo.Color, cachedTypeInfo.Icon);
             // 独自 QOL：保存時から変えた（●）/ 追加した（＋）オブジェクトの印。再生中は「停止後も保持」の印
-            const float markX = rowMin.x + ImGui::GetTreeNodeToLabelSpacing() - 4.0f * outlinerPreferences.UiScale;
+            const float markX = rowMin.x + treeLabelSpacing - 4.0f * outlinerPreferences.UiScale;
             const float markY = (rowMin.y + rowMax.y) * 0.5f;
-            if (ProjectManager::IsPlaying())
+            if (isPlaying)
             {
                 if (EditorQol::IsKeptOnStop(entity))
                 {
-                    rowDraw->AddText(ImVec2(rowMax.x - rowIconsWidth - ImGui::CalcTextSize("K").x - 8.0f, textY),
-                                     ImGui::GetColorU32(EditorPreferences::Success()), "K");
+                    rowDraw->AddText(ImVec2(rowMax.x - rowIconsWidth - keepMarkWidth - 8.0f, textY),
+                                     successU32, "K");
                 }
             }
             else if (const auto change = GetEntityChangeState(entity); change != EntityChangeState::None)
             {
-                const ImU32 color = EditorPreferences::AccentU32(change == EntityChangeState::Added ? 0.6f : 1.0f);
+                float accentAlpha = 1.0f;
+                if (change == EntityChangeState::Added)
+                {
+                    accentAlpha = 0.6f;
+                }
+                const ImU32 color = EditorPreferences::AccentU32(accentAlpha);
                 rowDraw->AddCircleFilled(ImVec2(markX, markY), 2.5f * outlinerPreferences.UiScale, color);
             }
             if (outlinerPreferences.ShowOutlinerTypeColumn)
             {
-                const float typeWidth = ImGui::CalcTextSize(info.Type).x;
-                const float nameEnd = rowMin.x + ImGui::GetTreeNodeToLabelSpacing() +
-                                      ImGui::CalcTextSize(iconPadding.c_str()).x +
-                                      ImGui::CalcTextSize(displayName.c_str()).x;
+                const float typeWidth = ImGui::CalcTextSize(cachedTypeInfo.Type).x;
+                const float nameEnd = rowMin.x + treeLabelSpacing + iconPaddingWidth +
+                                      ImGui::CalcTextSize(displayName).x;
                 const float typeX = rowMax.x - typeWidth - 6.0f - rowIconsWidth;
                 if (typeX > nameEnd + 16.0f)
                 {
-                    rowDraw->AddText(ImVec2(typeX, textY), ImGui::GetColorU32(ImGuiCol_TextDisabled), info.Type);
+                    rowDraw->AddText(ImVec2(typeX, textY), textDisabledU32, cachedTypeInfo.Type);
                 }
             }
         }
@@ -1119,7 +1179,7 @@ void ImGuiManager::DrawHierarchyWindow()
         {
             clicked = entity;
         }
-        if (ImGui::BeginDragDropSource())
+        if (rowVisible && ImGui::BeginDragDropSource())
         {
             selectionDragged = true;
             if (!IsEntitySelected(entity))
@@ -1130,7 +1190,7 @@ void ImGuiManager::DrawHierarchyWindow()
             ImGui::Text("%zu 個のオブジェクト", m_SelectedEntities.size());
             ImGui::EndDragDropSource();
         }
-        if (ImGui::BeginDragDropTarget())
+        if (rowVisible && ImGui::BeginDragDropTarget())
         {
             if (ImGui::AcceptDragDropPayload("SCENE_ENTITIES"))
             {
@@ -1183,7 +1243,7 @@ void ImGuiManager::DrawHierarchyWindow()
                 }
                 ImGui::EndMenu();
             }
-            if (ProjectManager::IsPlaying())
+            if (isPlaying)
             {
                 if (ImGui::MenuItem("停止後も変更を保持", "K", EditorQol::IsKeptOnStop(entity)))
                 {
@@ -1201,13 +1261,12 @@ void ImGuiManager::DrawHierarchyWindow()
             }
             ImGui::EndPopup();
         }
-        // #5 表示 / ロックのトグル（行の右端に重ねる。ツリーノードは AllowOverlap）
+        // #5 表示 / ロックのトグル（行の右端に重ねる。可視行のみオーバーレイ操作を構築する）
+        if (rowVisible)
         {
-            const ImVec2 rowMin = ImGui::GetItemRectMin();
-            const ImVec2 rowMax = ImGui::GetItemRectMax();
             const float y = rowMin.y + (rowMax.y - rowMin.y - rowIconSize) * 0.5f;
             const ImVec2 restore = ImGui::GetCursorScreenPos();
-            const bool hidden = EditorVisibility::IsHiddenFlag(entity);
+            const bool hidden = hiddenRow;
             const bool locked = EditorVisibility::IsLocked(entity);
             const bool rowHovered = ImGui::IsMouseHoveringRect(rowMin, rowMax);
             ImDrawList* iconDraw = ImGui::GetWindowDrawList();
@@ -1220,8 +1279,13 @@ void ImGuiManager::DrawHierarchyWindow()
                 const bool show = active || rowHovered || hovered;
                 if (show)
                 {
-                    const char* icon = active ? activeIcon : inactiveIcon;
-                    ImVec4 color = ImGui::GetStyleColorVec4(active ? ImGuiCol_Text : ImGuiCol_TextDisabled);
+                    const char* icon = inactiveIcon;
+                    ImVec4 color = ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled);
+                    if (active)
+                    {
+                        icon = activeIcon;
+                        color = ImGui::GetStyleColorVec4(ImGuiCol_Text);
+                    }
                     if (hovered)
                     {
                         color = EditorPreferences::Accent();
@@ -1234,13 +1298,21 @@ void ImGuiManager::DrawHierarchyWindow()
             };
             const float lockX = rowMax.x - rowIconSize - 4.0f * outlinerPreferences.UiScale;
             const float eyeX = lockX - rowIconSize - 2.0f * outlinerPreferences.UiScale;
-            if (toggle("##Visible", eyeX, hidden, EditorIcons::Hidden(), EditorIcons::Visible(),
-                       hidden ? "表示する（子も含む）" : "エディター上で非表示（子も含む）"))
+            const char* visibleTooltip = "エディター上で非表示（子も含む）";
+            if (hidden)
+            {
+                visibleTooltip = "表示する（子も含む）";
+            }
+            if (toggle("##Visible", eyeX, hidden, EditorIcons::Hidden(), EditorIcons::Visible(), visibleTooltip))
             {
                 applyRowState(entity, true, !hidden);
             }
-            if (toggle("##Lock", lockX, locked, EditorIcons::Lock(), EditorIcons::Unlock(),
-                       locked ? "ロック解除" : "ロック（ビューポートで選択・移動できなくする）"))
+            const char* lockTooltip = "ロック（ビューポートで選択・移動できなくする）";
+            if (locked)
+            {
+                lockTooltip = "ロック解除";
+            }
+            if (toggle("##Lock", lockX, locked, EditorIcons::Lock(), EditorIcons::Unlock(), lockTooltip))
             {
                 applyRowState(entity, false, !locked);
             }
@@ -3346,24 +3418,52 @@ void ImGuiManager::UpdateSceneTracking()
         }
     }
 
-    // ウィンドウタイトル：「DirectX12Window - シーン名*」
-    string title = "DirectX12Window - " + GetSceneDisplayName() + (IsSceneDirty() ? "*" : "");
-    if (ProjectManager::IsPlaying())
+    // ウィンドウタイトル：「DirectX12Window - シーン名*」（状態が変わったときだけ UTF-16 変換と Win32 更新を行う）
+    static bool titleInitialized = false;
+    static filesystem::path lastTitlePath;
+    static bool lastTitleDirty = false;
+    static bool lastTitlePlaying = false;
+    const bool isDirty = IsSceneDirty();
+    const bool isPlaying = ProjectManager::IsPlaying();
+    if (!titleInitialized || m_ScenePath != lastTitlePath || isDirty != lastTitleDirty || isPlaying != lastTitlePlaying)
     {
-        title += "  [再生中]";
-    }
-    const wstring wideTitle = Utf8ToWide(title);
-    if (wideTitle != m_LastWindowTitle)
-    {
-        ImGuiViewport* viewport = ImGui::GetMainViewport();
-        HWND hwnd = viewport ? static_cast<HWND>(viewport->PlatformHandleRaw) : nullptr;
-        if (!hwnd && viewport)
+        string title = "DirectX12Window - " + GetSceneDisplayName();
+        if (isDirty)
         {
-            hwnd = static_cast<HWND>(viewport->PlatformHandle);
+            title += "*";
         }
-        if (hwnd && SetWindowTextW(hwnd, wideTitle.c_str()))
+        if (isPlaying)
         {
-            m_LastWindowTitle = wideTitle;
+            title += "  [再生中]";
+        }
+        const wstring wideTitle = Utf8ToWide(title);
+        if (wideTitle != m_LastWindowTitle)
+        {
+            ImGuiViewport* viewport = ImGui::GetMainViewport();
+            HWND hwnd = nullptr;
+            if (viewport != nullptr)
+            {
+                hwnd = static_cast<HWND>(viewport->PlatformHandleRaw);
+                if (hwnd == nullptr)
+                {
+                    hwnd = static_cast<HWND>(viewport->PlatformHandle);
+                }
+            }
+            if (hwnd != nullptr && SetWindowTextW(hwnd, wideTitle.c_str()))
+            {
+                m_LastWindowTitle = wideTitle;
+                lastTitlePath = m_ScenePath;
+                lastTitleDirty = isDirty;
+                lastTitlePlaying = isPlaying;
+                titleInitialized = true;
+            }
+        }
+        else
+        {
+            lastTitlePath = m_ScenePath;
+            lastTitleDirty = isDirty;
+            lastTitlePlaying = isPlaying;
+            titleInitialized = true;
         }
     }
 }
@@ -4186,49 +4286,44 @@ ImGuiManager::EntityChangeState ImGuiManager::GetEntityChangeState(EntityID enti
     return baseline->second != current->second ? EntityChangeState::Modified : EntityChangeState::None;
 }
 
-void ImGuiManager::CollectSceneChanges(vector<EntityID>& added, vector<EntityID>& modified, vector<string>& removed)
+namespace
 {
-    // ステータスバーから毎フレーム呼ぶため、判定の周回（0.25 秒ごと）で内容が変わったときだけ作り直す
-    static uint64_t cachedCurrent = 0;
-    static uint64_t cachedSaved = 0;
-    static size_t cachedBaseline = SIZE_MAX;
-    static bool cachedPlaying = false;
-    static vector<EntityID> cachedAdded;
-    static vector<EntityID> cachedModified;
-    static vector<string> cachedRemoved;
-    const bool playing = ProjectManager::IsPlaying();
-    if (cachedCurrent == m_SceneCurrentHash && cachedSaved == m_SceneSavedHash && cachedPlaying == playing &&
-        cachedBaseline == (g_BaselineValid ? g_BaselineHashes.size() : SIZE_MAX - 1))
+    struct SceneChangeSummaryCache
     {
-        added = cachedAdded;
-        modified = cachedModified;
-        removed = cachedRemoved;
-        erase_if(added, [](EntityID entity) { return !Registry::IsAlive(entity); });
-        erase_if(modified, [](EntityID entity) { return !Registry::IsAlive(entity); });
+        uint64_t CurrentHash = 0;
+        uint64_t SavedHash = 0;
+        size_t BaselineKey = SIZE_MAX;
+        bool Playing = false;
+        vector<EntityID> Added;
+        vector<EntityID> Modified;
+        vector<string> Removed;
+    };
+
+    SceneChangeSummaryCache g_SceneChangeCache;
+}
+
+void ImGuiManager::RefreshSceneChangeCache()
+{
+    const bool playing = ProjectManager::IsPlaying();
+    size_t baselineKey = SIZE_MAX - 1;
+    if (g_BaselineValid)
+    {
+        baselineKey = g_BaselineHashes.size();
+    }
+    if (g_SceneChangeCache.CurrentHash == m_SceneCurrentHash &&
+        g_SceneChangeCache.SavedHash == m_SceneSavedHash &&
+        g_SceneChangeCache.Playing == playing &&
+        g_SceneChangeCache.BaselineKey == baselineKey)
+    {
         return;
     }
-    cachedCurrent = m_SceneCurrentHash;
-    cachedSaved = m_SceneSavedHash;
-    cachedPlaying = playing;
-    cachedBaseline = g_BaselineValid ? g_BaselineHashes.size() : SIZE_MAX - 1;
-    struct Store
-    {
-        vector<EntityID>& Added;
-        vector<EntityID>& Modified;
-        vector<string>& Removed;
-        vector<EntityID>& OutAdded;
-        vector<EntityID>& OutModified;
-        vector<string>& OutRemoved;
-        ~Store()
-        {
-            Added = OutAdded;
-            Modified = OutModified;
-            Removed = OutRemoved;
-        }
-    } store{cachedAdded, cachedModified, cachedRemoved, added, modified, removed};
-    added.clear();
-    modified.clear();
-    removed.clear();
+    g_SceneChangeCache.CurrentHash = m_SceneCurrentHash;
+    g_SceneChangeCache.SavedHash = m_SceneSavedHash;
+    g_SceneChangeCache.Playing = playing;
+    g_SceneChangeCache.BaselineKey = baselineKey;
+    g_SceneChangeCache.Added.clear();
+    g_SceneChangeCache.Modified.clear();
+    g_SceneChangeCache.Removed.clear();
     if (!g_BaselineValid || !m_SceneTracking || playing || m_SceneSavedHash == m_SceneCurrentHash)
     {
         return;
@@ -4240,10 +4335,10 @@ void ImGuiManager::CollectSceneChanges(vector<EntityID>& added, vector<EntityID>
         switch (GetEntityChangeState(entity))
         {
             case EntityChangeState::Added:
-                added.push_back(entity);
+                g_SceneChangeCache.Added.push_back(entity);
                 break;
             case EntityChangeState::Modified:
-                modified.push_back(entity);
+                g_SceneChangeCache.Modified.push_back(entity);
                 break;
             default:
                 break;
@@ -4261,9 +4356,54 @@ void ImGuiManager::CollectSceneChanges(vector<EntityID>& added, vector<EntityID>
         {
             name = record["name"]["name"].asString();
         }
-        removed.push_back(name);
+        g_SceneChangeCache.Removed.push_back(std::move(name));
     }
-    sort(removed.begin(), removed.end());
+    sort(g_SceneChangeCache.Removed.begin(), g_SceneChangeCache.Removed.end());
+}
+
+size_t ImGuiManager::GetSceneChangeCount()
+{
+    RefreshSceneChangeCache();
+    size_t count = g_SceneChangeCache.Removed.size();
+    for (EntityID entity : g_SceneChangeCache.Added)
+    {
+        if (Registry::IsAlive(entity))
+        {
+            ++count;
+        }
+    }
+    for (EntityID entity : g_SceneChangeCache.Modified)
+    {
+        if (Registry::IsAlive(entity))
+        {
+            ++count;
+        }
+    }
+    return count;
+}
+
+void ImGuiManager::CollectSceneChanges(vector<EntityID>& added, vector<EntityID>& modified, vector<string>& removed)
+{
+    RefreshSceneChangeCache();
+    added.clear();
+    added.reserve(g_SceneChangeCache.Added.size());
+    for (EntityID entity : g_SceneChangeCache.Added)
+    {
+        if (Registry::IsAlive(entity))
+        {
+            added.push_back(entity);
+        }
+    }
+    modified.clear();
+    modified.reserve(g_SceneChangeCache.Modified.size());
+    for (EntityID entity : g_SceneChangeCache.Modified)
+    {
+        if (Registry::IsAlive(entity))
+        {
+            modified.push_back(entity);
+        }
+    }
+    removed = g_SceneChangeCache.Removed;
 }
 
 vector<string> ImGuiManager::GetModifiedComponents(EntityID entity)

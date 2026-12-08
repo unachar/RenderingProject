@@ -34,7 +34,7 @@ float3 TraceSceneShadowRayColor(RayDesc ray)
         return RayShadowTraceColor(ray, 3u);
     }
 #endif
-    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_FORCE_OPAQUE> query;
+    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> query;
     query.TraceRayInline(LightingScene, RAY_FLAG_NONE, 0x01, ray);
     while (query.Proceed())
     {
@@ -207,7 +207,7 @@ float TraceSceneSegment(float3 position, float3 normal, float3 target)
     ray.TMin = bias * 0.25f;
     ray.TMax = max(distance - bias, ray.TMin + 0.001f);
     // M2 の MegaLightsSampleCS（不透明のみ）と結果を揃えるため、ここも不透明のキャスターだけを判定する
-    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_FORCE_OPAQUE> query;
+    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> query;
     query.TraceRayInline(LightingScene, RAY_FLAG_NONE, 0x01, ray);
     while (query.Proceed())
     {

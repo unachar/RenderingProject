@@ -86,7 +86,8 @@ class RenderCulling final
         XMFLOAT4X4 p;
         XMStoreFloat4x4(&p, projection);
         const XMMATRIX inverseView = XMMatrixInverse(nullptr, view);
-        XMStoreFloat3(&s_CameraPosition, inverseView.r[3]);
+        s_CameraPositionVector = inverseView.r[3];
+        XMStoreFloat3(&s_CameraPosition, s_CameraPositionVector);
         ExtractPlanes(view * projection);
         // 投影半径（ピクセル）= radius * scale / distance
         const float height = static_cast<float>((std::max)(GraphicsDevice::GetSceneHeight(), 1u));
@@ -151,9 +152,9 @@ class RenderCulling final
         const XMVECTOR center = XMLoadFloat3(&position);
         if (s_Settings.LightFrustumCulling)
         {
-            for (const XMFLOAT4& plane : s_Planes)
+            for (int planeIndex = 0; planeIndex < 6; ++planeIndex)
             {
-                if (XMVectorGetX(XMPlaneDotCoord(XMLoadFloat4(&plane), center)) < -radius)
+                if (XMVectorGetX(XMPlaneDotCoord(s_PlaneVectors[planeIndex], center)) < -radius)
                 {
                     ++s_Stats.LightsFrustumCulled;
                     return 0.0f;
@@ -164,9 +165,10 @@ class RenderCulling final
         {
             return 1.0f;
         }
-        const float distance = XMVectorGetX(XMVector3Length(XMVectorSubtract(center, XMLoadFloat3(&s_CameraPosition))));
+        const float distance = XMVectorGetX(XMVector3Length(XMVectorSubtract(center, s_CameraPositionVector)));
         const float surface = (std::max)(distance - radius, 0.0f); // 影響範囲の表面までの距離
-        if (surface > 0.0f && radius * s_PixelScale / (std::max)(distance, 0.01f) < s_Settings.LightMinPixels)
+        const float clampedDistance = (std::max)(distance, 0.01f);
+        if (surface > 0.0f && radius * s_PixelScale < s_Settings.LightMinPixels * clampedDistance)
         {
             ++s_Stats.LightsDistanceCulled;
             return 0.0f;
@@ -182,7 +184,11 @@ class RenderCulling final
             return 0.0f;
         }
         const float fadeStart = maxDistance * 0.85f;
-        return surface <= fadeStart ? 1.0f : 1.0f - (surface - fadeStart) / (maxDistance - fadeStart);
+        if (surface <= fadeStart)
+        {
+            return 1.0f;
+        }
+        return 1.0f - (surface - fadeStart) / (maxDistance - fadeStart);
     }
 
     // LightingResources::BeginFrame ごとに増える。GpuObjectCulling のフレーム判定に使う。
@@ -210,7 +216,10 @@ class RenderCulling final
                                     {m._14 - m._13, m._24 - m._23, m._34 - m._33, m._44 - m._43}};
         for (int index = 0; index < 6; ++index)
         {
-            XMStoreFloat4(&s_Planes[index], SceneDepth::NormalizeFrustumPlane(XMLoadFloat4(&planes[index])));
+            const XMVECTOR normalizedPlane = SceneDepth::NormalizeFrustumPlane(XMLoadFloat4(&planes[index]));
+            s_PlaneVectors[index] = normalizedPlane;
+            s_PlaneAbsVectors[index] = XMVectorAbs(normalizedPlane);
+            XMStoreFloat4(&s_Planes[index], normalizedPlane);
         }
     }
 
@@ -220,19 +229,20 @@ class RenderCulling final
         // ローカル AABB → ワールド AABB（中心と |M| × extents）
         const XMMATRIX world = XMLoadFloat4x4(&worldMatrix);
         const XMVECTOR worldCenter = XMVector3TransformCoord(XMLoadFloat3(&center), world);
-        XMFLOAT4X4 m;
-        XMStoreFloat4x4(&m, world);
-        const XMFLOAT3 e = extents;
-        const XMFLOAT3 worldExtents = {fabsf(m._11) * e.x + fabsf(m._21) * e.y + fabsf(m._31) * e.z,
-                                       fabsf(m._12) * e.x + fabsf(m._22) * e.y + fabsf(m._32) * e.z,
-                                       fabsf(m._13) * e.x + fabsf(m._23) * e.y + fabsf(m._33) * e.z};
+        const float extentX = fabsf(worldMatrix._11) * extents.x + fabsf(worldMatrix._21) * extents.y +
+                              fabsf(worldMatrix._31) * extents.z;
+        const float extentY = fabsf(worldMatrix._12) * extents.x + fabsf(worldMatrix._22) * extents.y +
+                              fabsf(worldMatrix._32) * extents.z;
+        const float extentZ = fabsf(worldMatrix._13) * extents.x + fabsf(worldMatrix._23) * extents.y +
+                              fabsf(worldMatrix._33) * extents.z;
+        const XMVECTOR worldExtentsVector = XMVectorSet(extentX, extentY, extentZ, 0.0f);
+
         if (s_Settings.ObjectFrustumCulling)
         {
-            for (const XMFLOAT4& plane : s_Planes)
+            for (int planeIndex = 0; planeIndex < 6; ++planeIndex)
             {
-                const float distance = XMVectorGetX(XMPlaneDotCoord(XMLoadFloat4(&plane), worldCenter));
-                const float projected =
-                    fabsf(plane.x) * worldExtents.x + fabsf(plane.y) * worldExtents.y + fabsf(plane.z) * worldExtents.z;
+                const float distance = XMVectorGetX(XMPlaneDotCoord(s_PlaneVectors[planeIndex], worldCenter));
+                const float projected = XMVectorGetX(XMVector3Dot(s_PlaneAbsVectors[planeIndex], worldExtentsVector));
                 if (distance < -projected)
                 {
                     ++s_Stats.ObjectsFrustumCulled;
@@ -242,18 +252,19 @@ class RenderCulling final
         }
         if (s_Settings.ObjectSizeCulling || s_Settings.MaxDrawDistance > 0.0f)
         {
-            const float radius = sqrtf(worldExtents.x * worldExtents.x + worldExtents.y * worldExtents.y +
-                                       worldExtents.z * worldExtents.z);
-            const float distance =
-                XMVectorGetX(XMVector3Length(XMVectorSubtract(worldCenter, XMLoadFloat3(&s_CameraPosition))));
-            if (distance > radius)
+            const float radiusSq = extentX * extentX + extentY * extentY + extentZ * extentZ;
+            const XMVECTOR delta = XMVectorSubtract(worldCenter, s_CameraPositionVector);
+            const float distanceSq = XMVectorGetX(XMVector3LengthSq(delta));
+            if (distanceSq > radiusSq)
             {
+                const float radius = sqrtf(radiusSq);
+                const float distance = sqrtf(distanceSq);
                 if (s_Settings.MaxDrawDistance > 0.0f && distance - radius > s_Settings.MaxDrawDistance)
                 {
                     ++s_Stats.ObjectsSizeCulled;
                     return false;
                 }
-                if (s_Settings.ObjectSizeCulling && radius * s_PixelScale / distance < s_Settings.MinObjectPixels)
+                if (s_Settings.ObjectSizeCulling && radius * s_PixelScale < s_Settings.MinObjectPixels * distance)
                 {
                     ++s_Stats.ObjectsSizeCulled;
                     return false;
@@ -266,7 +277,10 @@ class RenderCulling final
     static inline Settings s_Settings{};
     static inline Stats s_Stats{}, s_LastStats{};
     static inline XMFLOAT4 s_Planes[6]{};
+    static inline XMVECTOR s_PlaneVectors[6]{};
+    static inline XMVECTOR s_PlaneAbsVectors[6]{};
     static inline XMFLOAT3 s_CameraPosition{};
+    static inline XMVECTOR s_CameraPositionVector = XMVectorZero();
     static inline float s_PixelScale = 500.0f;
     static inline uint32_t s_Stamp = 0;
     static inline uint64_t s_FrameSerial = 0;

@@ -32,9 +32,8 @@ struct MeshVertex
 #else
 #define MeshVertex PSInput3D
 #endif
-// 頂点のクリップ座標とビュー座標（三角形のカリングで使う。以前は三角形ごとに 3 頂点を読み直して変換していた）
+// 頂点のクリップ座標（背面・視錐台・微小三角形カリングをクリップ空間で統一し、共有メモリを節約する）
 groupshared float4 MeshletClip[64];
-groupshared float3 MeshletView[64];
 #ifdef MESHLET_MESH_NODE
 // Work Graph の mesh node 版（MeshletMeshNodes.hlsl）：1 レコード = 可視メッシュレット 1 個（固定グリッド 1）。
 // 件数の確認は振り分けノード側で済んでいる
@@ -94,23 +93,33 @@ void VGRasterNode(DispatchNodeInputRecord<MLRasterRecord> nodeInput, uint lane :
     }
 #endif
     SetMeshOutputCounts(meshlet.VertexCount, meshlet.PrimitiveCount);
-    const bool doubleSided = (Materials.Load(instance.MaterialIndex * GPU_SCENE_MATERIAL_STRIDE + 40) & 4u) != 0;
+    if (meshlet.VertexCount == 0u || meshlet.PrimitiveCount == 0u)
+    {
+        return;
+    }
+    const uint materialFlags = Materials.Load(instance.MaterialIndex * GPU_SCENE_MATERIAL_STRIDE + 40);
+    const bool doubleSided = (materialFlags & 4u) != 0u;
+    const float4x4 worldView = mul(instance.World, View);
+    const float4x4 worldViewProjection = mul(worldView, Projection);
+#ifdef MESHLET_VELOCITY
+    const float4x4 previousWorldViewProjection = mul(instance.PreviousWorld, PreviousViewProjection);
+#endif
     for (uint i = lane; i < meshlet.VertexCount; i += 64)
     {
         uint address = Remap[meshlet.VertexOffset + i] * 48;
         float3 position = asfloat(Vertices.Load3(address));
-        float3 normal = asfloat(Vertices.Load3(address + 12));
         MeshVertex vertex = (MeshVertex)0;
-        float4 world = mul(float4(position, 1), instance.World);
-        float4 view = mul(world, View);
-        vertex.Position = mul(view, Projection);
+        const float4 localPosition = float4(position, 1.0f);
+        vertex.Position = mul(localPosition, worldViewProjection);
         MeshletClip[i] = vertex.Position;
-        MeshletView[i] = view.xyz;
 #ifdef MESHLET_VELOCITY
         vertex.CurrentClip = vertex.Position;
-        vertex.MaterialFlags = Materials.Load(instance.MaterialIndex * GPU_SCENE_MATERIAL_STRIDE + 40);
-        vertex.PreviousClip = mul(mul(float4(position, 1), instance.PreviousWorld), PreviousViewProjection);
+        vertex.MaterialFlags = materialFlags;
+        vertex.PreviousClip = mul(localPosition, previousWorldViewProjection);
 #else
+        float3 normal = asfloat(Vertices.Load3(address + 12));
+        float4 world = mul(localPosition, instance.World);
+        float4 view = mul(localPosition, worldView);
         vertex.Normal = normalize(mul(normal, (float3x3)instance.World));
         vertex.TexCoord = asfloat(Vertices.Load2(address + 24));
         vertex.Diffuse = asfloat(Vertices.Load4(address + 32));
@@ -132,12 +141,7 @@ void VGRasterNode(DispatchNodeInputRecord<MLRasterRecord> nodeInput, uint lane :
         const uint3 corners3 = uint3(packed & 255, (packed >> 8) & 255, (packed >> 16) & 255);
         outputTriangles[p] = corners3;
         // 背面（片面マテリアルだけ）・視錐台・微小三角形（画素の中心を覆わない）
-        const float3 a = MeshletView[corners3.x];
-        const float3 b = MeshletView[corners3.y];
-        const float3 c = MeshletView[corners3.z];
-        primitiveOutput[p].Cull =
-            (!doubleSided && dot(cross(b - a, c - a), a) >= 0) ||
-            MeshNodeTriangleCulled(MeshletClip[corners3.x], MeshletClip[corners3.y], MeshletClip[corners3.z],
-                                   ViewportSize, false);
+        primitiveOutput[p].Cull = MeshNodeTriangleCulled(MeshletClip[corners3.x], MeshletClip[corners3.y],
+                                                         MeshletClip[corners3.z], ViewportSize, !doubleSided);
     }
 }

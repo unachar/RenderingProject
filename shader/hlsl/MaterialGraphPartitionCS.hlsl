@@ -39,7 +39,48 @@ uint SegmentOf(uint instance)
     return segment < Segments ? segment : 0u;
 }
 
-[numthreads(64, 1, 1)] void ClearCS(uint3 id : SV_DispatchThreadID)
+// Coalesce global atomic increments per unique material segment across active wave lanes.
+uint WaveReserveSegmentSlot(uint counterBaseOffset, uint segment)
+{
+    uint slot = 0u;
+    [loop] for (;;)
+    {
+        const uint activeSegment = WaveReadLaneFirst(segment);
+        if (segment == activeSegment)
+        {
+            const uint waveCount = WaveActiveCountBits(true);
+            const uint laneOffset = WavePrefixCountBits(true);
+            uint waveBase = 0u;
+            if (WaveIsFirstLane())
+            {
+                Counters.InterlockedAdd(counterBaseOffset + activeSegment * 4u, waveCount, waveBase);
+            }
+            slot = WaveReadLaneFirst(waveBase) + laneOffset;
+            break;
+        }
+    }
+    return slot;
+}
+
+void WaveAddSegmentCount(uint counterBaseOffset, uint segment)
+{
+    [loop] for (;;)
+    {
+        const uint activeSegment = WaveReadLaneFirst(segment);
+        if (segment == activeSegment)
+        {
+            const uint waveCount = WaveActiveCountBits(true);
+            if (WaveIsFirstLane())
+            {
+                Counters.InterlockedAdd(counterBaseOffset + activeSegment * 4u, waveCount);
+            }
+            break;
+        }
+    }
+}
+
+[numthreads(64, 1, 1)]
+void ClearCS(uint3 id : SV_DispatchThreadID)
 {
     if (id.x < 64u)
     {
@@ -48,19 +89,20 @@ uint SegmentOf(uint instance)
     }
 }
 
-[numthreads(64, 1, 1)] void CommandsCS(uint3 id : SV_DispatchThreadID)
+[numthreads(64, 1, 1)]
+void CommandsCS(uint3 id : SV_DispatchThreadID)
 {
     const uint count = min(InputCount.Load(CountOffset), Capacity);
     if (id.x >= count)
     {
         return;
     }
+
     const uint address = id.x * 24u;
     const uint3 first = Input.Load3(address);
     const uint3 second = Input.Load3(address + 12u);
     const uint segment = SegmentOf(first.x);
-    uint slot;
-    Counters.InterlockedAdd(PARTITION_COUNTS + segment * 4u, 1u, slot);
+    const uint slot = WaveReserveSegmentSlot(PARTITION_COUNTS, segment);
     if (slot < Capacity)
     {
         const uint target = (segment * Capacity + slot) * 24u;
@@ -69,42 +111,71 @@ uint SegmentOf(uint instance)
     }
 }
 
-[numthreads(64, 1, 1)] void MeshletCountCS(uint3 id : SV_DispatchThreadID)
+[numthreads(64, 1, 1)]
+void MeshletCountCS(uint3 id : SV_DispatchThreadID)
 {
     const uint count = min(InputCount.Load(CountOffset), Capacity);
     if (id.x >= count)
     {
         return;
     }
+
     const uint segment = SegmentOf(Input.Load(id.x * 8u));
-    Counters.InterlockedAdd(PARTITION_COUNTS + segment * 4u, 1u);
+    WaveAddSegmentCount(PARTITION_COUNTS, segment);
 }
 
-[numthreads(1, 1, 1)] void MeshletPrefixCS(uint3 id : SV_DispatchThreadID)
+groupshared uint s_PrefixCounts[64];
+
+[numthreads(64, 1, 1)]
+void MeshletPrefixCS(uint groupIndex : SV_GroupIndex)
 {
-    uint base = 0u;
-    for (uint segment = 0u; segment < Segments; ++segment)
+    uint count = 0u;
+    if (groupIndex < Segments)
     {
-        const uint count = Counters.Load(PARTITION_COUNTS + segment * 4u);
-        Counters.Store(PARTITION_CURSORS + segment * 4u, base);
-        Counters.Store4(PARTITION_RECORDS + segment * 16u, uint4(0u, count, base, 0u));
-        const uint x = min(count, 65535u);
-        Counters.Store3(PARTITION_ARGUMENTS + segment * 12u,
-                        count != 0u ? uint3(x, (count + x - 1u) / x, 1u) : uint3(0u, 0u, 0u));
-        base += count;
+        count = Counters.Load(PARTITION_COUNTS + groupIndex * 4u);
+    }
+    s_PrefixCounts[groupIndex] = count;
+    GroupMemoryBarrierWithGroupSync();
+
+    // Parallel inclusive scan over up to 64 segments (6 steps).
+    [unroll] for (uint stride = 1u; stride < 64u; stride <<= 1u)
+    {
+        uint addend = 0u;
+        if (groupIndex >= stride)
+        {
+            addend = s_PrefixCounts[groupIndex - stride];
+        }
+        GroupMemoryBarrierWithGroupSync();
+        s_PrefixCounts[groupIndex] += addend;
+        GroupMemoryBarrierWithGroupSync();
+    }
+
+    if (groupIndex < Segments)
+    {
+        const uint base = s_PrefixCounts[groupIndex] - count;
+        Counters.Store(PARTITION_CURSORS + groupIndex * 4u, base);
+        Counters.Store4(PARTITION_RECORDS + groupIndex * 16u, uint4(0u, count, base, 0u));
+        uint3 dispatchArgs = uint3(0u, 0u, 0u);
+        if (count != 0u)
+        {
+            const uint x = min(count, 65535u);
+            dispatchArgs = uint3(x, (count + x - 1u) / x, 1u);
+        }
+        Counters.Store3(PARTITION_ARGUMENTS + groupIndex * 12u, dispatchArgs);
     }
 }
 
-[numthreads(64, 1, 1)] void MeshletScatterCS(uint3 id : SV_DispatchThreadID)
+[numthreads(64, 1, 1)]
+void MeshletScatterCS(uint3 id : SV_DispatchThreadID)
 {
     const uint count = min(InputCount.Load(CountOffset), Capacity);
     if (id.x >= count)
     {
         return;
     }
+
     const uint2 item = Input.Load2(id.x * 8u);
     const uint segment = SegmentOf(item.x);
-    uint slot;
-    Counters.InterlockedAdd(PARTITION_CURSORS + segment * 4u, 1u, slot);
+    const uint slot = WaveReserveSegmentSlot(PARTITION_CURSORS, segment);
     Output.Store2(slot * 8u, item);
 }

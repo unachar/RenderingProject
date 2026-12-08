@@ -451,6 +451,43 @@ void Mekakure::Release()
     GetMekakureGpu() = MekakureGpu{};
 }
 
+bool Mekakure::HasActiveTargets()
+{
+    auto hasActiveOnView = [](const auto& view) {
+        for (EntityID entity : view)
+        {
+            if (EditorVisibility::IsHidden(entity))
+            {
+                continue;
+            }
+            if (!ComponentManager::HasComponent<MaterialComponent>(entity))
+            {
+                continue;
+            }
+            const auto& source = ComponentManager::GetComponentUnchecked<MaterialComponent>(entity);
+            if (!source.MekakureEnabled)
+            {
+                continue;
+            }
+            for (const auto& part : source.MekakureParts)
+            {
+                const float opacity = part.Initialized ? part.Opacity : source.MekakureOpacity;
+                if (opacity > 0.001f)
+                {
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
+
+    if (hasActiveOnView(World::GetView<AnimationModelComponent, TransformComponent>()))
+    {
+        return true;
+    }
+    return hasActiveOnView(World::GetView<StaticModelComponent, TransformComponent>());
+}
+
 void Mekakure::Render(ID3D12GraphicsCommandList* commandList, D3D12_CPU_DESCRIPTOR_HANDLE sceneRtv,
                       D3D12_CPU_DESCRIPTOR_HANDLE depthDsv, const D3D12_VIEWPORT& viewport, const D3D12_RECT& scissor)
 {
@@ -1126,7 +1163,7 @@ void ModelDrawBackend::Draw(RenderPass renderPass, bool receivingPostProcessOnly
         return;
     }
 
-    ScenePasses::BeginModelPass();
+    // 実際に描画するモデルがあるときだけ BeginModelPass を呼び、0 件時のルート引数バインドを避ける。
     UINT8* pCbvDataBegin = FrameConstants::GetConstantBufferPtr();
     UINT cbvIncrement = FrameConstants::GetCbvIncrementSize();
     auto heapStart = FrameConstants::GetCbvHeap()->GetGPUDescriptorHandleForHeapStart();
@@ -1273,13 +1310,15 @@ void ModelDrawBackend::Draw(RenderPass renderPass, bool receivingPostProcessOnly
                  return a.model < b.model;
              });
 
-        ID3D12PipelineState* lastPso = nullptr;
-        ID3D12PipelineState* outlinePso = PsoManager::GetOrCreateToonOutlinePso(drawTransparent);
+        if (!m_AnimDrawCalls.empty())
+        {
+            ID3D12PipelineState* lastPso = nullptr;
+            ID3D12PipelineState* outlinePso = PsoManager::GetOrCreateToonOutlinePso(drawTransparent);
 
-        vector<D3D12_RESOURCE_BARRIER> barriers;
-        barriers.reserve(128);
+            vector<D3D12_RESOURCE_BARRIER> barriers;
+            barriers.reserve(128);
 
-        for (const auto& dc : m_AnimDrawCalls)
+            for (const auto& dc : m_AnimDrawCalls)
         {
             TextureManager::TouchTexture(dc.srvIndex);
             TextureManager::TouchTexture(dc.normalSrvIndex);
@@ -1547,6 +1586,7 @@ void ModelDrawBackend::Draw(RenderPass renderPass, bool receivingPostProcessOnly
                 pCommandList->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
             }
         }
+        }
     }
 
     {
@@ -1693,6 +1733,12 @@ void ModelDrawBackend::Draw(RenderPass renderPass, bool receivingPostProcessOnly
                  }
                  return a.model < b.model;
              });
+
+        if (m_StaticDrawCalls.empty())
+        {
+            return;
+        }
+        ScenePasses::BeginModelPass();
 
         ID3D12PipelineState* lastPso = nullptr;
         ID3D12PipelineState* outlinePso = PsoManager::GetOrCreateToonOutlinePso(drawTransparent);

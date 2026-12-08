@@ -16,10 +16,13 @@ namespace Niagara
 
         std::string Number(float value)
         {
-            std::ostringstream text;
-            text.imbue(std::locale::classic());
-            text << std::scientific << std::setprecision(9) << value;
-            return text.str();
+            char buffer[48]{};
+            const int length = snprintf(buffer, sizeof(buffer), "%.9e", static_cast<double>(value));
+            if (length > 0 && length < static_cast<int>(sizeof(buffer)))
+            {
+                return std::string(buffer, static_cast<size_t>(length));
+            }
+            return "0.0";
         }
 
         struct Value
@@ -286,15 +289,19 @@ namespace Niagara
                         return "(" + x + "*" + y + ")";
                     case Kind::Divide:
                         return "(abs(" + y + ")>1e-8?" + x + "/" + y + ":0)";
-                    case Kind::InverseLerp:
-                        return "(abs(" + z + "-" + y + ")>1e-8?(" + x + "-" + y + ")/(" + z + "-" + y + "):0)";
+                    case Kind::InverseLerp: {
+                        const std::string denName = "ngDen" + std::to_string(m_Next++);
+                        m_Code += "float " + denName + "=" + z + "-" + y + ";\n";
+                        return "(abs(" + denName + ")>1e-8?(" + x + "-" + y + ")/" + denName + ":0)";
+                    }
                     case Kind::Lerp:
                         return "(" + x + "+(" + y + "-" + x + ")*" + z + ")";
                     case Kind::Clamp:
                         return "min(max(" + x + "," + y + ")," + z + ")";
                     case Kind::Smoothstep: {
-                        const auto fraction = "saturate((" + z + "-" + x + ")/max(" + y + "-" + x + ",1e-8))";
-                        return "(" + fraction + "*" + fraction + "*(3-2*" + fraction + "))";
+                        const std::string fracName = "ngSm" + std::to_string(m_Next++);
+                        m_Code += "float " + fracName + "=saturate((" + z + "-" + x + ")/max(" + y + "-" + x + ",1e-8));\n";
+                        return "(" + fracName + "*" + fracName + "*(3-2*" + fracName + "))";
                     }
                     default:
                         return x;
@@ -365,13 +372,16 @@ namespace Niagara
                 {
                     const auto incident = Input(node, 0, depth);
                     const auto normal = Input(node, 1, depth);
-                    const auto i = "float3(" + Component(incident, 0) + "," + Component(incident, 1) + "," +
-                                   Component(incident, 2) + ")";
-                    const auto n = "float3(" + Component(normal, 0) + "," + Component(normal, 1) + "," +
-                                   Component(normal, 2) + ")";
-                    const auto squared = "dot(" + n + "," + n + ")";
-                    result = {"float4((" + squared + ">1e-8?" + i + "-2*dot(" + i + "," + n + ")*" + n + "/" + squared +
-                                  ":" + i + "),0)",
+                    const std::string iName = "ngRi" + std::to_string(m_Next++);
+                    const std::string nName = "ngRn" + std::to_string(m_Next++);
+                    const std::string sqName = "ngRsq" + std::to_string(m_Next++);
+                    m_Code += "float3 " + iName + "=float3(" + Component(incident, 0) + "," + Component(incident, 1) +
+                              "," + Component(incident, 2) + ");\n";
+                    m_Code += "float3 " + nName + "=float3(" + Component(normal, 0) + "," + Component(normal, 1) + "," +
+                              Component(normal, 2) + ");\n";
+                    m_Code += "float " + sqName + "=dot(" + nName + "," + nName + ");\n";
+                    result = {"float4((" + sqName + ">1e-8?" + iName + "-2*dot(" + iName + "," + nName + ")*" + nName +
+                                  "*rcp(" + sqName + "):" + iName + "),0)",
                               3};
                 }
                 else
@@ -419,11 +429,14 @@ namespace Niagara
                     {
                         if (node.Kind == Kind::Normalize)
                         {
-                            const auto length = "sqrt(" + sum + ")";
+                            // Compute reciprocal length once instead of repeating sqrt/div per component.
+                            const std::string sumName = "ngLenSq" + std::to_string(m_Next++);
+                            const std::string invName = "ngInvLen" + std::to_string(m_Next++);
+                            m_Code += "float " + sumName + "=" + sum + ";\n";
+                            m_Code += "float " + invName + "=" + sumName + ">1e-16?rsqrt(" + sumName + "):0.0;\n";
                             for (int index = 0; index < count; ++index)
                             {
-                                components[index] =
-                                    "(" + length + ">1e-8?" + RawComponent(a, index) + "/" + length + ":0)";
+                                components[index] = "(" + RawComponent(a, index) + "*" + invName + ")";
                             }
                         }
                         result = {Pack(components), count};

@@ -193,37 +193,73 @@ namespace Niagara
             return module.Curve.back().Value;
         }
 
-        Vector ParticleInput(const std::string& name, const Particle& particle, float time)
+        enum class ParticleAttr : uint8_t
+        {
+            None = 0,
+            Position,
+            Velocity,
+            Color,
+            Age,
+            NormalizedAge,
+            Size,
+            Lifetime,
+            SystemTime,
+        };
+
+        ParticleAttr ResolveParticleAttr(const std::string& name)
         {
             if (name == "Particles.Position")
             {
-                return {particle.Position.x, particle.Position.y, particle.Position.z, 0};
+                return ParticleAttr::Position;
             }
             if (name == "Particles.Velocity")
             {
-                return {particle.Velocity.x, particle.Velocity.y, particle.Velocity.z, 0};
+                return ParticleAttr::Velocity;
             }
             if (name == "Particles.Color")
             {
-                return {particle.Color.x, particle.Color.y, particle.Color.z, particle.Color.w};
+                return ParticleAttr::Color;
             }
             if (name == "Particles.Age")
             {
-                return {particle.Age, 0, 0, 0};
+                return ParticleAttr::Age;
             }
             if (name == "Particles.NormalizedAge")
             {
-                return {particle.Age / particle.Lifetime, 0, 0, 0};
+                return ParticleAttr::NormalizedAge;
             }
             if (name == "Particles.Size")
             {
-                return {particle.Size, 0, 0, 0};
+                return ParticleAttr::Size;
             }
             if (name == "Particles.Lifetime")
             {
-                return {particle.Lifetime, 0, 0, 0};
+                return ParticleAttr::Lifetime;
             }
-            return {time, 0, 0, 0};
+            return ParticleAttr::SystemTime;
+        }
+
+        Vector ReadParticleAttr(ParticleAttr attr, const Particle& particle, float time)
+        {
+            switch (attr)
+            {
+                case ParticleAttr::Position:
+                    return {particle.Position.x, particle.Position.y, particle.Position.z, 0.0f};
+                case ParticleAttr::Velocity:
+                    return {particle.Velocity.x, particle.Velocity.y, particle.Velocity.z, 0.0f};
+                case ParticleAttr::Color:
+                    return {particle.Color.x, particle.Color.y, particle.Color.z, particle.Color.w};
+                case ParticleAttr::Age:
+                    return {particle.Age, 0.0f, 0.0f, 0.0f};
+                case ParticleAttr::NormalizedAge:
+                    return {particle.Age / particle.Lifetime, 0.0f, 0.0f, 0.0f};
+                case ParticleAttr::Size:
+                    return {particle.Size, 0.0f, 0.0f, 0.0f};
+                case ParticleAttr::Lifetime:
+                    return {particle.Lifetime, 0.0f, 0.0f, 0.0f};
+                default:
+                    return {time, 0.0f, 0.0f, 0.0f};
+            }
         }
 
         struct GraphValue
@@ -232,152 +268,290 @@ namespace Niagara
             int Count = 1;
         };
 
-        // Graph validation limits depth and rejects cycles before this dependency evaluation.
-        class GraphEvaluation
+        struct CompiledInput
         {
-          public:
-            GraphEvaluation(const Module& module, const System& system, const Particle& particle, float time,
-                            const std::vector<Parameter>* emitterParameters = nullptr)
-                : m_Graph(module.Graph), m_System(system), m_Particle(particle), m_Time(time),
-                  m_EmitterParameters(emitterParameters)
-            {
-            }
+            int16_t Reg = -1;
+            int8_t Component = -1;
+            GraphValue Constant{};
+        };
 
-            GraphValue Pin(uint64_t pin, size_t depth = 0)
-            {
-                const auto* node = m_Graph.FindPinNode(pin);
-                if (!node || depth > 128)
-                {
-                    return {};
-                }
-                GraphValue value = Node(*node, depth + 1);
-                const int component = m_Graph.OutputComponent(pin);
-                if (component >= 0)
-                {
-                    return {{value.Value[component], 0, 0, 0}, 1};
-                }
-                return value;
-            }
+        struct CompiledNode
+        {
+            Kind NodeKind = Kind::Constant;
+            int Count = 1;
+            Vector DefaultValue{};
+            int32_t ParameterIndex = -1;
+            bool EmitterScoped = false;
+            ParticleAttr BuiltinInput = ParticleAttr::None;
+            CompiledInput Inputs[4]{};
+            uint8_t InputCount = 0;
+        };
 
-          private:
-            GraphValue Input(const MaterialGraphNode& node, size_t input, size_t depth)
+        float GraphComponent(const GraphValue& value, int index)
+        {
+            if (value.Count == 1)
             {
-                if (input >= node.InputPins.size())
-                {
-                    return {};
-                }
-                if (const auto* link = m_Graph.InputLink(node.InputPins[input]))
-                {
-                    return Pin(link->SourcePin, depth);
-                }
-                const auto& definition = MaterialGraph::Definition(node.Kind);
-                return {MaterialGraph::UnconnectedInputValue(node, input),
-                        (std::max)(1, static_cast<int>(definition.Inputs[input].Type))};
+                return value.Value[0];
             }
+            return value.Value[(std::min)(index, value.Count - 1)];
+        }
 
-            static float Component(const GraphValue& value, int index)
+        int32_t FindParameterIndex(const System& system, const std::string& name)
+        {
+            for (size_t i = 0; i < system.Parameters.size(); ++i)
             {
-                return value.Value[value.Count == 1 ? 0 : (std::min)(index, value.Count - 1)];
+                if (system.Parameters[i].Name == name)
+                {
+                    return static_cast<int32_t>(i);
+                }
             }
+            return -1;
+        }
+    } // namespace
 
-            GraphValue Node(const MaterialGraphNode& node, size_t depth)
-            {
-                if (auto found = m_Cache.find(node.Id); found != m_Cache.end())
+    // Flattened topologically-sorted custom graph bytecode evaluated with zero heap allocations per particle.
+    struct Runtime::CompiledGraph
+    {
+        std::vector<CompiledNode> Nodes;
+        int16_t OutputReg = -1;
+        int8_t OutputComponent = -1;
+    };
+
+    namespace
+    {
+        std::shared_ptr<Runtime::CompiledGraph> BuildCompiledGraph(const Module& module, const System& system)
+        {
+            auto compiled = std::make_shared<Runtime::CompiledGraph>();
+            const auto& graph = module.Graph;
+            std::unordered_map<uint64_t, int16_t> nodeToReg;
+
+            std::function<int16_t(const MaterialGraphNode&, size_t)> visitNode =
+                [&](const MaterialGraphNode& node, size_t depth) -> int16_t {
+                if (depth > 128)
+                {
+                    return -1;
+                }
+                if (const auto found = nodeToReg.find(node.Id); found != nodeToReg.end())
                 {
                     return found->second;
                 }
-                GraphValue result{node.Value, (std::max)(1, static_cast<int>(m_Graph.ResolveOutputType(node.Id)))};
+                if (compiled->Nodes.size() >= 128)
+                {
+                    return -1;
+                }
+
+                CompiledNode instruction{};
+                instruction.NodeKind = node.Kind;
+                instruction.DefaultValue = node.Value;
+                instruction.Count = (std::max)(1, static_cast<int>(graph.ResolveOutputType(node.Id)));
+
+                auto resolveInput = [&](size_t inputIndex) -> CompiledInput {
+                    CompiledInput input{};
+                    if (inputIndex >= node.InputPins.size())
+                    {
+                        return input;
+                    }
+                    if (const auto* link = graph.InputLink(node.InputPins[inputIndex]))
+                    {
+                        if (const auto* sourceNode = graph.FindPinNode(link->SourcePin))
+                        {
+                            input.Reg = visitNode(*sourceNode, depth + 1);
+                            input.Component = static_cast<int8_t>(graph.OutputComponent(link->SourcePin));
+                            return input;
+                        }
+                    }
+                    const auto& definition = MaterialGraph::Definition(node.Kind);
+                    if (inputIndex < definition.Inputs.size())
+                    {
+                        input.Constant.Value = MaterialGraph::UnconnectedInputValue(node, inputIndex);
+                        input.Constant.Count = (std::max)(1, static_cast<int>(definition.Inputs[inputIndex].Type));
+                    }
+                    return input;
+                };
+
                 if (ParameterNode(node.Kind))
                 {
-                    if (const auto* parameter = FindParameter(m_System, node.Name))
+                    instruction.ParameterIndex = FindParameterIndex(system, node.Name);
+                    if (instruction.ParameterIndex >= 0)
                     {
-                        result.Value = parameter->Value;
-                        if (parameter->Scope == ParameterScope::Emitter && m_EmitterParameters)
-                        {
-                            for (const auto& scoped : *m_EmitterParameters)
-                            {
-                                if (scoped.Name == node.Name)
-                                {
-                                    result.Value = scoped.Value;
-                                    break;
-                                }
-                            }
-                        }
+                        instruction.EmitterScoped =
+                            system.Parameters[static_cast<size_t>(instruction.ParameterIndex)].Scope ==
+                            ParameterScope::Emitter;
                     }
                     else
                     {
-                        result.Value = ParticleInput(node.Name, m_Particle, m_Time);
+                        instruction.BuiltinInput = ResolveParticleAttr(node.Name);
                     }
                 }
                 else if (MaterialGraphMath::IsConstantNode(node.Kind))
                 {
-                    for (size_t i = 0; i < node.InputPins.size() && i < 4; ++i)
+                    const size_t pinCount = (std::min)(node.InputPins.size(), size_t(4));
+                    instruction.InputCount = static_cast<uint8_t>(pinCount);
+                    for (size_t i = 0; i < pinCount; ++i)
                     {
-                        if (const auto* link = m_Graph.InputLink(node.InputPins[i]))
+                        if (const auto* link = graph.InputLink(node.InputPins[i]))
                         {
-                            result.Value[i] = Pin(link->SourcePin, depth).Value[0];
+                            if (const auto* sourceNode = graph.FindPinNode(link->SourcePin))
+                            {
+                                instruction.Inputs[i].Reg = visitNode(*sourceNode, depth + 1);
+                                instruction.Inputs[i].Component =
+                                    static_cast<int8_t>(graph.OutputComponent(link->SourcePin));
+                            }
                         }
                     }
                 }
-                else if (node.Kind == Kind::Time)
+                else if (node.Kind == Kind::ReflectVector)
                 {
-                    result.Value = {m_Time, 0, 0, 0};
+                    instruction.InputCount = 2;
+                    instruction.Inputs[0] = resolveInput(0);
+                    instruction.Inputs[1] = resolveInput(1);
                 }
-                else if (node.Kind == Kind::WorldPosition)
+                else if (node.Kind != Kind::Time && node.Kind != Kind::WorldPosition &&
+                         node.Kind != Kind::PerInstanceRandom && node.Kind != Kind::Pi)
                 {
-                    result.Value = {m_Particle.Position.x, m_Particle.Position.y, m_Particle.Position.z, 0};
+                    instruction.InputCount = 3;
+                    instruction.Inputs[0] = resolveInput(0);
+                    instruction.Inputs[1] = resolveInput(1);
+                    instruction.Inputs[2] = resolveInput(2);
                 }
-                else if (node.Kind == Kind::PerInstanceRandom)
+
+                const auto reg = static_cast<int16_t>(compiled->Nodes.size());
+                compiled->Nodes.push_back(instruction);
+                nodeToReg.emplace(node.Id, reg);
+                return reg;
+            };
+
+            if (const auto* outputNode = graph.FindPinNode(module.OutputPin))
+            {
+                compiled->OutputReg = visitNode(*outputNode, 0);
+                compiled->OutputComponent = static_cast<int8_t>(graph.OutputComponent(module.OutputPin));
+            }
+            return compiled;
+        }
+
+        GraphValue EvaluateCompiledGraph(const Runtime::CompiledGraph& compiled, const System& system,
+                                         const Particle& particle, float time,
+                                         const std::vector<Parameter>* emitterParameters)
+        {
+            if (compiled.OutputReg < 0 || compiled.Nodes.empty())
+            {
+                return {};
+            }
+
+            GraphValue registers[128]{};
+            const auto readInput = [&](const CompiledInput& input) -> GraphValue {
+                if (input.Reg < 0)
                 {
-                    uint32_t hash = static_cast<uint32_t>(m_Particle.Id) ^ m_System.Seed;
+                    return input.Constant;
+                }
+                const GraphValue& source = registers[input.Reg];
+                if (input.Component >= 0)
+                {
+                    return {{source.Value[input.Component], 0.0f, 0.0f, 0.0f}, 1};
+                }
+                return source;
+            };
+
+            for (size_t nodeIndex = 0; nodeIndex < compiled.Nodes.size(); ++nodeIndex)
+            {
+                const CompiledNode& node = compiled.Nodes[nodeIndex];
+                GraphValue result{node.DefaultValue, node.Count};
+
+                if (ParameterNode(node.NodeKind))
+                {
+                    if (node.ParameterIndex >= 0)
+                    {
+                        const auto idx = static_cast<size_t>(node.ParameterIndex);
+                        if (node.EmitterScoped && emitterParameters && idx < emitterParameters->size())
+                        {
+                            result.Value = (*emitterParameters)[idx].Value;
+                        }
+                        else if (idx < system.Parameters.size())
+                        {
+                            result.Value = system.Parameters[idx].Value;
+                        }
+                    }
+                    else
+                    {
+                        result.Value = ReadParticleAttr(node.BuiltinInput, particle, time);
+                    }
+                }
+                else if (MaterialGraphMath::IsConstantNode(node.NodeKind))
+                {
+                    for (uint8_t i = 0; i < node.InputCount; ++i)
+                    {
+                        if (node.Inputs[i].Reg >= 0)
+                        {
+                            result.Value[i] = readInput(node.Inputs[i]).Value[0];
+                        }
+                    }
+                }
+                else if (node.NodeKind == Kind::Time)
+                {
+                    result.Value = {time, 0.0f, 0.0f, 0.0f};
+                }
+                else if (node.NodeKind == Kind::WorldPosition)
+                {
+                    result.Value = {particle.Position.x, particle.Position.y, particle.Position.z, 0.0f};
+                }
+                else if (node.NodeKind == Kind::PerInstanceRandom)
+                {
+                    uint32_t hash = static_cast<uint32_t>(particle.Id) ^ system.Seed;
                     hash ^= hash >> 16;
                     hash *= 0x7feb352du;
                     hash ^= hash >> 15;
                     hash *= 0x846ca68bu;
                     hash ^= hash >> 16;
-                    result.Value = {float(hash >> 8) / 16777216.0f, 0, 0, 0};
+                    result.Value = {float(hash >> 8) / 16777216.0f, 0.0f, 0.0f, 0.0f};
                 }
-                else if (node.Kind == Kind::Pi)
+                else if (node.NodeKind == Kind::Pi)
                 {
-                    result.Value = {3.14159265359f, 0, 0, 0};
+                    result.Value = {3.14159265359f, 0.0f, 0.0f, 0.0f};
                 }
-                else if (node.Kind == Kind::ReflectVector)
+                else if (node.NodeKind == Kind::ReflectVector)
                 {
-                    const auto incident = Input(node, 0, depth);
-                    const auto normal = Input(node, 1, depth);
-                    float dot = 0, normalSquared = 0;
+                    const GraphValue incident = readInput(node.Inputs[0]);
+                    const GraphValue normal = readInput(node.Inputs[1]);
+                    float dotProduct = 0.0f;
+                    float normalSquared = 0.0f;
                     for (int component = 0; component < 3; ++component)
                     {
-                        dot += Component(incident, component) * Component(normal, component);
-                        normalSquared += Component(normal, component) * Component(normal, component);
+                        const float n = GraphComponent(normal, component);
+                        dotProduct += GraphComponent(incident, component) * n;
+                        normalSquared += n * n;
                     }
-                    const float scale = normalSquared > 1e-8f ? 2.0f * dot / normalSquared : 0.0f;
+                    const float scale = normalSquared > 1e-8f ? 2.0f * dotProduct / normalSquared : 0.0f;
                     result.Count = 3;
                     for (int component = 0; component < 3; ++component)
                     {
-                        result.Value[component] = Component(incident, component) - scale * Component(normal, component);
+                        result.Value[component] =
+                            GraphComponent(incident, component) - scale * GraphComponent(normal, component);
                     }
                 }
                 else
                 {
-                    const auto a = Input(node, 0, depth), b = Input(node, 1, depth), c = Input(node, 2, depth);
+                    const GraphValue a = readInput(node.Inputs[0]);
+                    const GraphValue b = readInput(node.Inputs[1]);
+                    const GraphValue c = readInput(node.Inputs[2]);
                     result.Count = (std::max)({a.Count, b.Count, c.Count});
-                    float sum = 0;
+                    float sum = 0.0f;
                     for (int i = 0; i < result.Count; ++i)
                     {
-                        const float x = Component(a, i), y = Component(b, i), z = Component(c, i);
+                        const float x = GraphComponent(a, i);
+                        const float y = GraphComponent(b, i);
+                        const float z = GraphComponent(c, i);
                         float value = x;
-                        if (MaterialGraphMath::IsUnary(node.Kind))
+                        if (MaterialGraphMath::IsUnary(node.NodeKind))
                         {
-                            value = MaterialGraphMath::Unary(node.Kind, x);
+                            value = MaterialGraphMath::Unary(node.NodeKind, x);
                         }
-                        else if (MaterialGraphMath::IsBinary(node.Kind))
+                        else if (MaterialGraphMath::IsBinary(node.NodeKind))
                         {
-                            value = MaterialGraphMath::Binary(node.Kind, x, y);
+                            value = MaterialGraphMath::Binary(node.NodeKind, x, y);
                         }
                         else
                         {
-                            switch (node.Kind)
+                            switch (node.NodeKind)
                             {
                                 case Kind::Add:
                                     value = x + y;
@@ -389,10 +563,10 @@ namespace Niagara
                                     value = x * y;
                                     break;
                                 case Kind::Divide:
-                                    value = std::abs(y) > 1e-8f ? x / y : 0;
+                                    value = std::abs(y) > 1e-8f ? x / y : 0.0f;
                                     break;
                                 case Kind::InverseLerp:
-                                    value = std::abs(z - y) > 1e-8f ? (x - y) / (z - y) : 0;
+                                    value = std::abs(z - y) > 1e-8f ? (x - y) / (z - y) : 0.0f;
                                     break;
                                 case Kind::Lerp:
                                     value = x + (y - x) * z;
@@ -402,7 +576,7 @@ namespace Niagara
                                     break;
                                 case Kind::Smoothstep: {
                                     const float t = std::clamp((z - x) / (std::max)(y - x, 1e-8f), 0.0f, 1.0f);
-                                    value = t * t * (3 - 2 * t);
+                                    value = t * t * (3.0f - 2.0f * t);
                                     break;
                                 }
                                 default:
@@ -410,51 +584,165 @@ namespace Niagara
                             }
                         }
                         result.Value[i] = value;
-                        if (node.Kind == Kind::Dot)
+                        if (node.NodeKind == Kind::Dot)
                         {
                             sum += x * y;
                         }
-                        else if (node.Kind == Kind::Distance)
+                        else if (node.NodeKind == Kind::Distance)
                         {
-                            sum += (x - y) * (x - y);
+                            const float diff = x - y;
+                            sum += diff * diff;
                         }
                         else
                         {
                             sum += x * x;
                         }
                     }
-                    if (node.Kind == Kind::Dot || node.Kind == Kind::Length || node.Kind == Kind::Distance)
+                    if (node.NodeKind == Kind::Dot || node.NodeKind == Kind::Length || node.NodeKind == Kind::Distance)
                     {
-                        result = {{node.Kind == Kind::Dot ? sum : std::sqrt(sum), 0, 0, 0}, 1};
+                        const float scalar = node.NodeKind == Kind::Dot ? sum : std::sqrt(sum);
+                        result = {{scalar, 0.0f, 0.0f, 0.0f}, 1};
                     }
-                    else if (node.Kind == Kind::Normalize)
+                    else if (node.NodeKind == Kind::Normalize)
                     {
-                        const float length = std::sqrt(sum);
+                        const float invLength = sum > 1e-16f ? 1.0f / std::sqrt(sum) : 0.0f;
                         for (int i = 0; i < result.Count; ++i)
                         {
-                            result.Value[i] = length > 1e-8f ? a.Value[i] / length : 0;
+                            result.Value[i] = a.Value[i] * invLength;
                         }
                     }
-                    else if (node.Kind == Kind::CrossProduct)
+                    else if (node.NodeKind == Kind::CrossProduct)
                     {
                         result = {{a.Value[1] * b.Value[2] - a.Value[2] * b.Value[1],
                                    a.Value[2] * b.Value[0] - a.Value[0] * b.Value[2],
-                                   a.Value[0] * b.Value[1] - a.Value[1] * b.Value[0], 0},
+                                   a.Value[0] * b.Value[1] - a.Value[1] * b.Value[0], 0.0f},
                                   3};
                     }
                 }
-                m_Cache.emplace(node.Id, result);
-                return result;
+                registers[nodeIndex] = result;
             }
 
-            const MaterialGraph& m_Graph;
-            const System& m_System;
-            const Particle& m_Particle;
-            float m_Time;
-            std::unordered_map<uint64_t, GraphValue> m_Cache;
-            const std::vector<Parameter>* m_EmitterParameters;
-        };
-    }
+            const GraphValue& output = registers[compiled.OutputReg];
+            if (compiled.OutputComponent >= 0)
+            {
+                return {{output.Value[compiled.OutputComponent], 0.0f, 0.0f, 0.0f}, 1};
+            }
+            return output;
+        }
+
+        // Validate only modules bound to the updated parameter instead of cloning and re-validating the entire System.
+        bool ValidateParameterUpdate(const System& system, const std::string& parameterName, const Vector& value,
+                                     std::string& diagnostic)
+        {
+            const auto fail = [&](const std::string& message) {
+                diagnostic = message;
+                return false;
+            };
+            const auto checkModule = [&](const Module& module, const Emitter* owner) -> bool {
+                if (module.ParameterName != parameterName)
+                {
+                    return true;
+                }
+                const std::string ownerName = owner ? owner->Name : system.Name;
+                if ((module.Kind == ModuleKind::SpawnRate || module.Kind == ModuleKind::Burst ||
+                     module.Kind == ModuleKind::Drag || module.Kind == ModuleKind::ScaleOverLife ||
+                     module.Kind == ModuleKind::DeathEventSpawn) &&
+                    value[0] < 0.0f)
+                {
+                    return fail("Negative count, rate, drag or scale in " + ownerName);
+                }
+                if ((module.Kind == ModuleKind::Burst || module.Kind == ModuleKind::DeathEventSpawn) &&
+                    (value[0] > MaxParticleCount || std::trunc(value[0]) != value[0]))
+                {
+                    return fail("Spawn count must be an integer within capacity.");
+                }
+                if (module.Kind == ModuleKind::ImpactSplitBurst)
+                {
+                    for (size_t i = 0; i < 2; ++i)
+                    {
+                        if (value[i] < 0.0f || value[i] > MaxParticleCount || std::trunc(value[i]) != value[i])
+                        {
+                            return fail("Impact Split Burst needs valid emitter indices and integral spawn counts.");
+                        }
+                    }
+                    if (value[2] <= 0.0f || value[3] < 0.0f)
+                    {
+                        return fail("Impact Split Burst needs a positive impact threshold and nonnegative speed gain.");
+                    }
+                }
+                if (module.Kind == ModuleKind::SplineFlow && value[3] <= 0.0f)
+                {
+                    return fail("Spline Flow needs a positive travel time.");
+                }
+                if (module.Kind == ModuleKind::SurfaceSlide &&
+                    std::hypot(value[0], value[1], value[2]) < 1e-5f)
+                {
+                    return fail("Surface Slide needs a nonzero plane normal and nonnegative friction.");
+                }
+                if (module.Kind == ModuleKind::VFXDistanceBudget &&
+                    (value[0] < 0.0f || value[1] <= value[0] || value[2] < 0.0f || value[2] > 1.0f))
+                {
+                    return fail("VFX Distance Budget needs increasing distances and a far multiplier from 0 to 1.");
+                }
+                if (module.Kind == ModuleKind::SpawnPerUnit && (value[0] < 0.0f || value[0] > 10000.0f))
+                {
+                    return fail("Spawn Per Unit needs a rate from 0 to 10000 and a positive teleport distance.");
+                }
+                if (module.Kind == ModuleKind::SpawnRate && value[0] > 1000000.0f)
+                {
+                    return fail("Spawn rate exceeds 1000000 per second.");
+                }
+                if (module.Kind == ModuleKind::GroundCollision && (value[1] < 0.0f || value[1] > 1.0f))
+                {
+                    return fail("Ground restitution must be between 0 and 1.");
+                }
+                if (module.Kind == ModuleKind::Burst && owner &&
+                    (value[1] < 0.0f || value[1] > owner->End - owner->Start))
+                {
+                    return fail("Burst time is outside emitter interval.");
+                }
+                const float axisSquared = value[0] * value[0] + value[1] * value[1] + value[2] * value[2];
+                if ((module.Kind == ModuleKind::ConeVelocity || module.Kind == ModuleKind::VortexForce) &&
+                    axisSquared < 1e-8f)
+                {
+                    return fail("Cone and vortex axes must be nonzero in " + ownerName);
+                }
+                if (module.Kind == ModuleKind::ConeVelocity && value[3] < 0.0f)
+                {
+                    return fail("Cone needs nonnegative speed/spread and an angle within 0..180 degrees.");
+                }
+                if (module.Kind == ModuleKind::LimitVelocity && value[0] < 0.0f)
+                {
+                    return fail("Velocity limit must be nonnegative.");
+                }
+                if (module.Kind == ModuleKind::RenderSpeedColor &&
+                    (value[3] < 0.0f || module.Secondary[3] <= value[3]))
+                {
+                    return fail("Speed Color needs 0 <= minimum speed < maximum speed.");
+                }
+                return true;
+            };
+
+            for (const auto& module : system.Modules)
+            {
+                if (!checkModule(module, nullptr))
+                {
+                    return false;
+                }
+            }
+            for (const auto& emitter : system.Emitters)
+            {
+                for (const auto& module : emitter.Modules)
+                {
+                    if (!checkModule(module, &emitter))
+                    {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        }
+    } // namespace
 
     bool SupportsGraphNode(MaterialNodeKind kind)
     {
@@ -1015,10 +1303,37 @@ namespace Niagara
         return module.Value;
     }
 
+    void Runtime::CompileCustomGraphs()
+    {
+        m_CompiledGraphs.clear();
+        for (const auto& module : m_System.Modules)
+        {
+            if (module.Kind == ModuleKind::CustomGraph)
+            {
+                m_CompiledGraphs.emplace(module.Id, BuildCompiledGraph(module, m_System));
+            }
+        }
+        for (const auto& emitter : m_System.Emitters)
+        {
+            for (const auto& module : emitter.Modules)
+            {
+                if (module.Kind == ModuleKind::CustomGraph)
+                {
+                    m_CompiledGraphs.emplace(module.Id, BuildCompiledGraph(module, m_System));
+                }
+            }
+        }
+    }
+
     void Runtime::ApplyGraph(const Module& module, Particle& particle, size_t emitter)
     {
-        GraphEvaluation evaluation(module, m_System, particle, Time(), &m_EmitterParameters[emitter]);
-        const auto value = evaluation.Pin(module.OutputPin).Value;
+        const auto found = m_CompiledGraphs.find(module.Id);
+        if (found == m_CompiledGraphs.end() || !found->second)
+        {
+            return;
+        }
+        const auto value = EvaluateCompiledGraph(*found->second, m_System, particle, Time(),
+                                                 &m_EmitterParameters[emitter]).Value;
         if (!Finite(value))
         {
             m_Diagnostic = "Non-finite custom graph output; particle removed.";
@@ -1057,30 +1372,23 @@ namespace Niagara
         {
             return;
         }
+        const auto found = m_CompiledGraphs.find(module.Id);
+        if (found == m_CompiledGraphs.end() || !found->second)
+        {
+            return;
+        }
         const Particle context;
-        GraphEvaluation evaluation(module, m_System, context, Time(),
-                                   emitter < m_EmitterParameters.size() ? &m_EmitterParameters[emitter] : nullptr);
-        const auto value = evaluation.Pin(module.OutputPin).Value;
+        const auto* emitterParams = emitter < m_EmitterParameters.size() ? &m_EmitterParameters[emitter] : nullptr;
+        const auto value = EvaluateCompiledGraph(*found->second, m_System, context, Time(), emitterParams).Value;
         const auto* definition = RuntimeParameter(module.WriteParameter, emitter);
-        if (!definition || !Finite(value) || (definition->Type == ParameterType::Int && !Int32Value(value[0])))
+        if (!definition || !Finite(value) || (definition->Type == ParameterType::Int && !Int32Value(value[0])) ||
+            (definition->Type == ParameterType::Bool && value[0] != 0.0f && value[0] != 1.0f))
         {
             m_Diagnostic = "Lifecycle graph produced an invalid typed value for " + module.WriteParameter;
             m_Failed = true;
             return;
         }
-        System candidate = m_System;
-        for (auto& parameter : candidate.Parameters)
-        {
-            if (const auto* current = RuntimeParameter(parameter.Name, emitter))
-            {
-                parameter.Value = current->Value;
-            }
-            if (parameter.Name == module.WriteParameter)
-            {
-                parameter.Value = value;
-            }
-        }
-        if (!Validate(candidate, m_Diagnostic))
+        if (!ValidateParameterUpdate(m_System, module.WriteParameter, value, m_Diagnostic))
         {
             m_Failed = true;
             return;
@@ -1104,6 +1412,7 @@ namespace Niagara
         m_Accumulator = 0;
         m_Failed = false;
         m_Particles.clear();
+        m_CompiledGraphs.clear();
         if (!Validate(system, m_Diagnostic))
         {
             m_Failed = true;
@@ -1120,6 +1429,7 @@ namespace Niagara
         m_LiveCounts.assign(system.Emitters.size(), 0);
         m_EmitterParameters.assign(system.Emitters.size(), system.Parameters);
         m_EmitterSpawned.assign(system.Emitters.size(), false);
+        CompileCustomGraphs();
         for (const auto& module : m_System.Modules)
         {
             if (module.ExecutionStage == Stage::SystemSpawn)
@@ -1593,21 +1903,105 @@ namespace Niagara
                 }
             }
         }
+        // Pre-resolve emitter module values and step-invariant math once outside the particle loop.
+        struct PreparedModule
+        {
+            Vector Value{};
+            float DragDamping = 1.0f;
+            float SurfaceFriction = 1.0f;
+            XMFLOAT3 NormalizedAxis{};
+            bool ValidAxis = false;
+        };
+
+        struct PreparedEmitter
+        {
+            std::vector<PreparedModule> Modules;
+            bool Active = false;
+            bool HasPostIntegrateCollision = false;
+        };
+
+        std::vector<PreparedEmitter> preparedEmitters(m_System.Emitters.size());
+        for (size_t ei = 0; ei < m_System.Emitters.size(); ++ei)
+        {
+            const auto& emitter = m_System.Emitters[ei];
+            auto& prepared = preparedEmitters[ei];
+            prepared.Active = active(emitter);
+            if (!prepared.Active || emitter.Simulation != Backend::CPU)
+            {
+                continue;
+            }
+            prepared.Modules.resize(emitter.Modules.size());
+            for (size_t mi = 0; mi < emitter.Modules.size(); ++mi)
+            {
+                const auto& module = emitter.Modules[mi];
+                if (!module.Enabled)
+                {
+                    continue;
+                }
+                auto& entry = prepared.Modules[mi];
+                entry.Value = Values(module, ei);
+                if (module.Kind == ModuleKind::Drag)
+                {
+                    entry.DragDamping = std::exp(-entry.Value[0] * StepSeconds);
+                }
+                else if (module.Kind == ModuleKind::VortexForce)
+                {
+                    const auto axis = XMVector3Normalize(XMVectorSet(entry.Value[0], entry.Value[1], entry.Value[2], 0.0f));
+                    XMStoreFloat3(&entry.NormalizedAxis, axis);
+                    entry.ValidAxis = true;
+                }
+                else if (module.Kind == ModuleKind::SurfaceSlide)
+                {
+                    prepared.HasPostIntegrateCollision = true;
+                    const auto planeNormal = XMVectorSet(entry.Value[0], entry.Value[1], entry.Value[2], 0.0f);
+                    const float length = XMVectorGetX(XMVector3Length(planeNormal));
+                    if (length >= 1e-5f)
+                    {
+                        XMStoreFloat3(&entry.NormalizedAxis, XMVectorScale(planeNormal, 1.0f / length));
+                        entry.ValidAxis = true;
+                    }
+                    entry.SurfaceFriction = std::exp(-module.Secondary[0] * StepSeconds);
+                }
+                else if (module.Kind == ModuleKind::GroundCollision)
+                {
+                    prepared.HasPostIntegrateCollision = true;
+                }
+            }
+        }
+
+        const float currentTime = Time();
+        uint64_t cachedEmitterId = 0;
+        size_t cachedEmitterIndex = m_System.Emitters.size();
         std::vector<Event> events;
         // Spawning from events is deferred so vector reallocation cannot invalidate an updating particle.
         for (auto& particle : m_Particles)
         {
-            auto found = std::find_if(m_System.Emitters.begin(), m_System.Emitters.end(), [&](const Emitter& e) {
-                return e.Id == particle.EmitterId;
-            });
-            if (found == m_System.Emitters.end())
+            size_t emitterIndex = m_System.Emitters.size();
+            if (cachedEmitterIndex < m_System.Emitters.size() && cachedEmitterId == particle.EmitterId)
+            {
+                emitterIndex = cachedEmitterIndex;
+            }
+            else
+            {
+                for (size_t i = 0; i < m_System.Emitters.size(); ++i)
+                {
+                    if (m_System.Emitters[i].Id == particle.EmitterId)
+                    {
+                        emitterIndex = i;
+                        cachedEmitterId = particle.EmitterId;
+                        cachedEmitterIndex = i;
+                        break;
+                    }
+                }
+            }
+            if (emitterIndex >= m_System.Emitters.size())
             {
                 particle.Lifetime = 0;
                 continue;
             }
-            const auto& emitter = *found;
-            const size_t emitterIndex = static_cast<size_t>(found - m_System.Emitters.begin());
-            if (!active(emitter))
+            const auto& emitter = m_System.Emitters[emitterIndex];
+            const auto& prepared = preparedEmitters[emitterIndex];
+            if (!prepared.Active)
             {
                 particle.Lifetime = 0;
                 continue;
@@ -1615,24 +2009,29 @@ namespace Niagara
             if (emitter.Simulation == Backend::CPU)
             {
                 particle.Age += StepSeconds;
-                for (const auto& module : emitter.Modules)
+                const float normalizedAge =
+                    std::clamp(particle.Age / (std::max)(particle.Lifetime, StepSeconds), 0.0f, 1.0f);
+                for (size_t mi = 0; mi < emitter.Modules.size(); ++mi)
                 {
+                    const auto& module = emitter.Modules[mi];
                     if (!module.Enabled)
                     {
                         continue;
                     }
-                    const auto value = Values(module, emitterIndex);
-                    const float t = std::clamp(particle.Age / (std::max)(particle.Lifetime, StepSeconds), 0.0f, 1.0f);
+                    const auto& pre = prepared.Modules[mi];
+                    const auto& value = pre.Value;
+                    const float t = normalizedAge;
                     switch (module.Kind)
                     {
                         case ModuleKind::PointAttraction: {
-                            const auto offset = XMVectorSubtract(XMVectorSet(value[0], value[1], value[2], 0),
+                            const auto offset = XMVectorSubtract(XMVectorSet(value[0], value[1], value[2], 0.0f),
                                                                  XMLoadFloat3(&particle.Position));
-                            const float distance = XMVectorGetX(XMVector3Length(offset));
-                            if (distance > 1e-5f && distance < module.Secondary[0])
+                            const float distanceSq = XMVectorGetX(XMVector3LengthSq(offset));
+                            const float maxRadius = module.Secondary[0];
+                            if (distanceSq > 1e-10f && distanceSq < maxRadius * maxRadius)
                             {
-                                const float weight =
-                                    std::pow(1.0f - distance / module.Secondary[0], module.Secondary[1]);
+                                const float distance = std::sqrt(distanceSq);
+                                const float weight = std::pow(1.0f - distance / maxRadius, module.Secondary[1]);
                                 XMStoreFloat3(
                                     &particle.Velocity,
                                     XMVectorAdd(XMLoadFloat3(&particle.Velocity),
@@ -1641,16 +2040,18 @@ namespace Niagara
                             break;
                         }
                         case ModuleKind::VortexForce: {
-                            const auto axis = XMVector3Normalize(XMVectorSet(value[0], value[1], value[2], 0));
+                            const auto axis = XMLoadFloat3(&pre.NormalizedAxis);
                             const auto offset = XMVectorSubtract(
                                 XMLoadFloat3(&particle.Position),
-                                XMVectorSet(module.Secondary[0], module.Secondary[1], module.Secondary[2], 0));
+                                XMVectorSet(module.Secondary[0], module.Secondary[1], module.Secondary[2], 0.0f));
                             const auto radial =
                                 XMVectorSubtract(offset, XMVectorScale(axis, XMVectorGetX(XMVector3Dot(offset, axis))));
-                            const float distance = XMVectorGetX(XMVector3Length(radial));
-                            if (distance > 1e-5f && distance < module.Secondary[3])
+                            const float distanceSq = XMVectorGetX(XMVector3LengthSq(radial));
+                            const float maxRadius = module.Secondary[3];
+                            if (distanceSq > 1e-10f && distanceSq < maxRadius * maxRadius)
                             {
-                                const float force = value[3] * (1.0f - distance / module.Secondary[3]);
+                                const float distance = std::sqrt(distanceSq);
+                                const float force = value[3] * (1.0f - distance / maxRadius);
                                 XMStoreFloat3(&particle.Velocity,
                                               XMVectorAdd(XMLoadFloat3(&particle.Velocity),
                                                           XMVectorScale(XMVector3Cross(axis, radial),
@@ -1660,24 +2061,26 @@ namespace Niagara
                         }
                         case ModuleKind::LimitVelocity: {
                             const auto velocity = XMLoadFloat3(&particle.Velocity);
-                            const float speed = XMVectorGetX(XMVector3Length(velocity));
-                            if (speed > value[0] && speed > 1e-5f)
+                            const float speedSq = XMVectorGetX(XMVector3LengthSq(velocity));
+                            const float limit = value[0];
+                            if (speedSq > limit * limit && speedSq > 1e-10f)
                             {
-                                XMStoreFloat3(&particle.Velocity, XMVectorScale(velocity, value[0] / speed));
+                                XMStoreFloat3(&particle.Velocity, XMVectorScale(velocity, limit / std::sqrt(speedSq)));
                             }
                             break;
                         }
                         case ModuleKind::RenderRadialWave: {
                             const auto radial = XMVectorSubtract(XMLoadFloat3(&particle.Position),
-                                                                 XMVectorSet(value[0], value[1], value[2], 0));
-                            const float distance = XMVectorGetX(XMVector3Length(radial));
-                            if (distance > 1e-5f && distance < module.Secondary[3])
+                                                                 XMVectorSet(value[0], value[1], value[2], 0.0f));
+                            const float distanceSq = XMVectorGetX(XMVector3LengthSq(radial));
+                            const float maxRadius = module.Secondary[3];
+                            if (distanceSq > 1e-10f && distanceSq < maxRadius * maxRadius)
                             {
+                                const float distance = std::sqrt(distanceSq);
                                 const float phase =
-                                    (distance * module.Secondary[1] - Time() * module.Secondary[0]) * XM_2PI +
+                                    (distance * module.Secondary[1] - currentTime * module.Secondary[0]) * XM_2PI +
                                     module.Secondary[2];
-                                const float force =
-                                    std::sin(phase) * value[3] * (1.0f - distance / module.Secondary[3]);
+                                const float force = std::sin(phase) * value[3] * (1.0f - distance / maxRadius);
                                 XMStoreFloat3(&particle.Velocity,
                                               XMVectorAdd(XMLoadFloat3(&particle.Velocity),
                                                           XMVectorScale(radial, force * StepSeconds / distance)));
@@ -1702,34 +2105,36 @@ namespace Niagara
                             particle.Velocity.z += value[2] * StepSeconds;
                             break;
                         case ModuleKind::Drag: {
-                            const float damping = std::exp(-value[0] * StepSeconds);
-                            particle.Velocity.x *= damping;
-                            particle.Velocity.y *= damping;
-                            particle.Velocity.z *= damping;
+                            particle.Velocity.x *= pre.DragDamping;
+                            particle.Velocity.y *= pre.DragDamping;
+                            particle.Velocity.z *= pre.DragDamping;
                             break;
                         }
                         case ModuleKind::CurlNoiseForce: {
                             // Curl of a periodic vector potential, normalized by its spatial frequency.
                             const float frequency = module.Secondary[0];
-                            const float phase = static_cast<float>(Time()) * module.Secondary[1];
+                            const float phase = currentTime * module.Secondary[1];
                             const float x = particle.Position.x * frequency + phase;
                             const float y = particle.Position.y * frequency + phase * 1.31f;
                             const float z = particle.Position.z * frequency + phase * 0.79f;
+                            const float cosXY = std::cos(x + y);
+                            const float cosYZ = std::cos(y + z);
+                            const float cosZX = std::cos(z + x);
                             const float strength = value[0] * StepSeconds;
-                            particle.Velocity.x += (std::cos(x + y) - std::cos(z + x)) * strength;
-                            particle.Velocity.y += (std::cos(y + z) - std::cos(x + y)) * strength;
-                            particle.Velocity.z += (std::cos(z + x) - std::cos(y + z)) * strength;
+                            particle.Velocity.x += (cosXY - cosZX) * strength;
+                            particle.Velocity.y += (cosYZ - cosXY) * strength;
+                            particle.Velocity.z += (cosZX - cosYZ) * strength;
                             break;
                         }
                         case ModuleKind::Noise: {
-                            const float f = module.Secondary[0], time = Time();
+                            const float f = module.Secondary[0];
                             const float seed = float(particle.Id % 10000) * 0.61803399f;
                             particle.Velocity.x +=
-                                std::sin(particle.Position.y * f + time + seed) * value[0] * StepSeconds;
+                                std::sin(particle.Position.y * f + currentTime + seed) * value[0] * StepSeconds;
                             particle.Velocity.y +=
-                                std::sin(particle.Position.z * f + time * 1.13f + seed) * value[1] * StepSeconds;
+                                std::sin(particle.Position.z * f + currentTime * 1.13f + seed) * value[1] * StepSeconds;
                             particle.Velocity.z +=
-                                std::sin(particle.Position.x * f + time * 0.91f + seed) * value[2] * StepSeconds;
+                                std::sin(particle.Position.x * f + currentTime * 0.91f + seed) * value[2] * StepSeconds;
                             break;
                         }
                         case ModuleKind::ColorOverLife: {
@@ -1745,13 +2150,14 @@ namespace Niagara
                         }
                         case ModuleKind::SplineFlow: {
                             const float duration = (std::max)(value[3], StepSeconds);
-                            const float t = std::clamp(particle.Age / duration, 0.0f, 1.0f);
-                            const auto start = XMVectorSet(module.Secondary[0], module.Secondary[1], module.Secondary[2], 0);
-                            const auto end = XMVectorSet(value[0], value[1], value[2], 0);
-                            const auto up = XMVectorSet(0, module.Secondary[3], 0, 0);
-                            const auto position = XMVectorLerp(start, end, t) + up * (4 * t * (1 - t));
-                            const auto velocity = t < 1 ? (end - start + up * (4 * (1 - 2 * t))) / duration
-                                                        : XMVectorZero();
+                            const float progress = std::clamp(particle.Age / duration, 0.0f, 1.0f);
+                            const auto start = XMVectorSet(module.Secondary[0], module.Secondary[1], module.Secondary[2], 0.0f);
+                            const auto end = XMVectorSet(value[0], value[1], value[2], 0.0f);
+                            const auto up = XMVectorSet(0.0f, module.Secondary[3], 0.0f, 0.0f);
+                            const auto position = XMVectorLerp(start, end, progress) + up * (4.0f * progress * (1.0f - progress));
+                            const auto velocity = progress < 1.0f
+                                                      ? (end - start + up * (4.0f * (1.0f - 2.0f * progress))) / duration
+                                                      : XMVectorZero();
                             XMStoreFloat3(&particle.Position, position - velocity * StepSeconds);
                             XMStoreFloat3(&particle.Velocity, velocity);
                             break;
@@ -1765,22 +2171,22 @@ namespace Niagara
                             particle.Size =
                                 (std::max)(0.0f, particle.InitialSize *
                                                      CurveValue(module, t,
-                                                                {value[0] + (module.Secondary[0] - value[0]) * t, 0, 0,
-                                                                 0})[0]);
+                                                                {value[0] + (module.Secondary[0] - value[0]) * t, 0.0f,
+                                                                 0.0f, 0.0f})[0]);
                             break;
                         case ModuleKind::GroundCollision:
                             if (particle.Position.y < value[0])
                             {
                                 particle.Position.y = value[0];
-                                if (particle.Velocity.y < 0)
+                                if (particle.Velocity.y < 0.0f)
                                 {
                                     if (-particle.Velocity.y > particle.ImpactSpeed)
-                                {
-                                    particle.ImpactSpeed = -particle.Velocity.y;
-                                    particle.ImpactVelocity = particle.Velocity;
-                                    particle.ImpactNormal = {0, 1, 0};
-                                }
-                                particle.Velocity.y = -particle.Velocity.y * value[1];
+                                    {
+                                        particle.ImpactSpeed = -particle.Velocity.y;
+                                        particle.ImpactVelocity = particle.Velocity;
+                                        particle.ImpactNormal = {0.0f, 1.0f, 0.0f};
+                                    }
+                                    particle.Velocity.y = -particle.Velocity.y * value[1];
                                 }
                             }
                             break;
@@ -1797,51 +2203,58 @@ namespace Niagara
                 particle.Position.x += particle.Velocity.x * StepSeconds;
                 particle.Position.y += particle.Velocity.y * StepSeconds;
                 particle.Position.z += particle.Velocity.z * StepSeconds;
-                for (const auto& module : emitter.Modules)
+                if (prepared.HasPostIntegrateCollision)
                 {
-                    if (module.Enabled && module.Kind == ModuleKind::SurfaceSlide)
+                    for (size_t mi = 0; mi < emitter.Modules.size(); ++mi)
                     {
-                        const auto value = Values(module, emitterIndex);
-                        const auto planeNormal = XMVectorSet(value[0], value[1], value[2], 0);
-                        const float length = XMVectorGetX(XMVector3Length(planeNormal));
-                        if (length < 1e-5f)
+                        const auto& module = emitter.Modules[mi];
+                        if (!module.Enabled)
                         {
                             continue;
                         }
-                        const auto normal = XMVectorScale(planeNormal, 1.0f / length);
-                        const auto position = XMLoadFloat3(&particle.Position);
-                        const auto velocity = XMLoadFloat3(&particle.Velocity);
-                        const float distance = XMVectorGetX(XMVector3Dot(normal, position)) - value[3];
-                        const float normalSpeed = XMVectorGetX(XMVector3Dot(normal, velocity));
-                        if (distance <= 0 && normalSpeed <= 0)
+                        const auto& pre = prepared.Modules[mi];
+                        const auto& value = pre.Value;
+                        if (module.Kind == ModuleKind::SurfaceSlide)
                         {
-                            if (-normalSpeed > particle.ImpactSpeed)
+                            if (!pre.ValidAxis)
                             {
-                                particle.ImpactSpeed = -normalSpeed;
-                                particle.ImpactVelocity = particle.Velocity;
-                                XMStoreFloat3(&particle.ImpactNormal, normal);
+                                continue;
                             }
-                            const float friction = std::exp(-module.Secondary[0] * StepSeconds);
-                            XMStoreFloat3(&particle.Position, XMVectorSubtract(position, XMVectorScale(normal, distance)));
-                            XMStoreFloat3(&particle.Velocity, XMVectorScale(
-                                XMVectorSubtract(velocity, XMVectorScale(normal, normalSpeed)), friction));
-                        }
-                    }
-                    else if (module.Enabled && module.Kind == ModuleKind::GroundCollision)
-                    {
-                        const auto value = Values(module, emitterIndex);
-                        if (particle.Position.y < value[0])
-                        {
-                            particle.Position.y = value[0];
-                            if (particle.Velocity.y < 0)
+                            const auto normal = XMLoadFloat3(&pre.NormalizedAxis);
+                            const auto position = XMLoadFloat3(&particle.Position);
+                            const auto velocity = XMLoadFloat3(&particle.Velocity);
+                            const float distance = XMVectorGetX(XMVector3Dot(normal, position)) - value[3];
+                            const float normalSpeed = XMVectorGetX(XMVector3Dot(normal, velocity));
+                            if (distance <= 0.0f && normalSpeed <= 0.0f)
                             {
-                                if (-particle.Velocity.y > particle.ImpactSpeed)
+                                if (-normalSpeed > particle.ImpactSpeed)
                                 {
-                                    particle.ImpactSpeed = -particle.Velocity.y;
+                                    particle.ImpactSpeed = -normalSpeed;
                                     particle.ImpactVelocity = particle.Velocity;
-                                    particle.ImpactNormal = {0, 1, 0};
+                                    XMStoreFloat3(&particle.ImpactNormal, normal);
                                 }
-                                particle.Velocity.y = -particle.Velocity.y * value[1];
+                                XMStoreFloat3(&particle.Position,
+                                              XMVectorSubtract(position, XMVectorScale(normal, distance)));
+                                XMStoreFloat3(&particle.Velocity,
+                                              XMVectorScale(XMVectorSubtract(velocity, XMVectorScale(normal, normalSpeed)),
+                                                            pre.SurfaceFriction));
+                            }
+                        }
+                        else if (module.Kind == ModuleKind::GroundCollision)
+                        {
+                            if (particle.Position.y < value[0])
+                            {
+                                particle.Position.y = value[0];
+                                if (particle.Velocity.y < 0.0f)
+                                {
+                                    if (-particle.Velocity.y > particle.ImpactSpeed)
+                                    {
+                                        particle.ImpactSpeed = -particle.Velocity.y;
+                                        particle.ImpactVelocity = particle.Velocity;
+                                        particle.ImpactNormal = {0.0f, 1.0f, 0.0f};
+                                    }
+                                    particle.Velocity.y = -particle.Velocity.y * value[1];
+                                }
                             }
                         }
                     }

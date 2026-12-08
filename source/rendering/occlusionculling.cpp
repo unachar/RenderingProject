@@ -64,13 +64,19 @@ bool OcclusionCulling::Initialize(ID3D12Device* device, ID3D12DescriptorHeap* he
     g_Device = device;
     g_Heap = heap;
     g_Increment = descriptorIncrement;
-    CD3DX12_DESCRIPTOR_RANGE ranges[2];
+    CD3DX12_DESCRIPTOR_RANGE ranges[5];
     ranges[0].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0);
     ranges[1].Init(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0);
-    CD3DX12_ROOT_PARAMETER parameters[3];
+    ranges[2].Init(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 1);
+    ranges[3].Init(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 2);
+    ranges[4].Init(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 3);
+    CD3DX12_ROOT_PARAMETER parameters[6];
     parameters[0].InitAsDescriptorTable(1, &ranges[0]);
     parameters[1].InitAsDescriptorTable(1, &ranges[1]);
-    parameters[2].InitAsConstants(4, 0);
+    parameters[2].InitAsConstants(8, 0);
+    parameters[3].InitAsDescriptorTable(1, &ranges[2]);
+    parameters[4].InitAsDescriptorTable(1, &ranges[3]);
+    parameters[5].InitAsDescriptorTable(1, &ranges[4]);
     CD3DX12_ROOT_SIGNATURE_DESC desc(_countof(parameters), parameters, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE);
     ComPtr<ID3DBlob> serialized;
     ComPtr<ID3DBlob> errors;
@@ -271,86 +277,166 @@ void OcclusionCulling::BuildPyramid(ID3D12GraphicsCommandList* commands, ID3D12R
     {
         return;
     }
+
     RenderProfiler::ScopedEvent profile("Hi-Z Build", commands);
-    RenderGraph graph;
-    RenderGraph::ImportedResource input{};
-    input.Name = "Hi-Z Source Depth";
-    input.Resource = depth;
-    input.InitialState = input.FinalState = depthState;
-    input.HasFinalState = true;
-    const auto source = graph.ImportResource(input);
-    vector<RenderGraph::ResourceHandle> mips;
-    for (UINT mip = 0; mip < g_MipCount; ++mip)
+
+    ID3D12Resource* currentHiZ = g_HiZ[g_CurrentIndex].Get();
+    const UINT textureDescriptorOffset = g_CurrentIndex * RendererState::g_kHIZ_MAX_MIPS;
+    const UINT uavBase = RendererState::g_kHIZ_UAV_START_INDEX + textureDescriptorOffset;
+    const UINT mipSrvBase = RendererState::g_kHIZ_MIP_SRV_START_INDEX + textureDescriptorOffset;
+    const bool transitionDepth = depthState != D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+
+    auto mipWidth = [](UINT mip) -> UINT {
+        return max(g_Width >> mip, 1u);
+    };
+    auto mipHeight = [](UINT mip) -> UINT {
+        return max(g_Height >> mip, 1u);
+    };
+    auto isExactHalf = [&](UINT srcMip, UINT dstMip) -> bool {
+        return mipWidth(srcMip) == mipWidth(dstMip) * 2u && mipHeight(srcMip) == mipHeight(dstMip) * 2u;
+    };
+
+    // Track which Hi-Z subresources have already transitioned from UAV back to ReadState().
+    bool mipInReadState[RendererState::g_kHIZ_MAX_MIPS]{};
+
+    D3D12_RESOURCE_BARRIER startBarriers[2]{};
+    UINT startBarrierCount = 0;
+    if (transitionDepth)
     {
-        input.Name = "Hi-Z Mip";
-        input.Resource = g_HiZ[g_CurrentIndex].Get();
-        input.InitialState = input.FinalState = ReadState();
-        input.Subresource = mip;
-        mips.push_back(graph.ImportResource(input));
+        startBarriers[startBarrierCount++] = CD3DX12_RESOURCE_BARRIER::Transition(
+            depth, depthState, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     }
-    for (UINT mip = 0; mip < g_MipCount; ++mip)
+    startBarriers[startBarrierCount++] = CD3DX12_RESOURCE_BARRIER::Transition(
+        currentHiZ, ReadState(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES);
+    commands->ResourceBarrier(startBarrierCount, startBarriers);
+
+    ID3D12DescriptorHeap* heap = g_Heap.Get();
+    commands->SetDescriptorHeaps(1, &heap);
+    commands->SetComputeRootSignature(g_RootSignature.Get());
+
+    auto bindDestinationMips = [&](UINT firstMip) {
+        const UINT lastValidMip = g_MipCount - 1u;
+        commands->SetComputeRootDescriptorTable(1, Gpu(uavBase + min(firstMip, lastValidMip)));
+        commands->SetComputeRootDescriptorTable(3, Gpu(uavBase + min(firstMip + 1u, lastValidMip)));
+        commands->SetComputeRootDescriptorTable(4, Gpu(uavBase + min(firstMip + 2u, lastValidMip)));
+        commands->SetComputeRootDescriptorTable(5, Gpu(uavBase + min(firstMip + 3u, lastValidMip)));
+    };
+
+    // Pass 0: Copy source depth into mip 0 and fuse up to 3 exact 2x2 child mips in LDS.
+    UINT copyBatchMips = 1u;
+    while (copyBatchMips < 4u && copyBatchMips < g_MipCount &&
+           isExactHalf(copyBatchMips - 1u, copyBatchMips))
     {
-        const auto read = mip == 0 ? source : mips[mip - 1];
-        const auto write = mips[mip];
-        graph.AddPass(
-            "Hi-Z Mip Generation",
-            [=](RenderGraph::PassBuilder& builder) {
-                builder.Read(read, mip == 0 ? D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE : ReadState())
-                    .Write(write, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-            },
-            [=](ID3D12GraphicsCommandList* list) {
-                ID3D12DescriptorHeap* heap = g_Heap.Get();
-                list->SetDescriptorHeaps(1, &heap);
-                list->SetComputeRootSignature(g_RootSignature.Get());
-                list->SetPipelineState(mip == 0 ? g_CopyPso.Get() : g_ReducePso.Get());
-                list->SetComputeRootDescriptorTable(0, mip == 0 ? srv
-                                                                : Gpu(RendererState::g_kHIZ_MIP_SRV_START_INDEX +
-                                                                      g_CurrentIndex * RendererState::g_kHIZ_MAX_MIPS +
-                                                                      mip - 1));
-                list->SetComputeRootDescriptorTable(1, Gpu(RendererState::g_kHIZ_UAV_START_INDEX +
-                                                           g_CurrentIndex * RendererState::g_kHIZ_MAX_MIPS + mip));
-                const UINT width = max(g_Width >> mip, 1u), height = max(g_Height >> mip, 1u);
+        ++copyBatchMips;
+    }
+
+    commands->SetPipelineState(g_CopyPso.Get());
+    commands->SetComputeRootDescriptorTable(0, srv);
+    bindDestinationMips(0u);
 #ifdef _DEBUG
-                // Identify the exact reduction and descriptor pair if DRED reports a stalled dispatch.
-                char marker[160]{};
-                sprintf_s(marker, "Hi-Z mip %u/%u %ux%u texture=%u sourceMip=%u", mip, g_MipCount,
-                          width, height, g_CurrentIndex, mip == 0 ? 0 : mip - 1);
-                GpuMarkers::Write(list, marker);
+    char copyMarker[160]{};
+    sprintf_s(copyMarker, "Hi-Z copy+batch mips 0..%u/%u %ux%u texture=%u", copyBatchMips - 1u, g_MipCount,
+              g_Width, g_Height, g_CurrentIndex);
+    GpuMarkers::Write(commands, copyMarker);
 #endif
-                const UINT constants[4] = {width, height, 0, 0};
-                list->SetComputeRoot32BitConstants(2, 4, constants, 0);
-                list->Dispatch((width + 7) / 8, (height + 7) / 8, 1);
-            });
-    }
-    if (g_DebugEnabled && g_DebugTexture)
+    const UINT copyConstants[8] = {g_Width, g_Height, g_Width, g_Height, 0u, 1u, copyBatchMips, 0u};
+    commands->SetComputeRoot32BitConstants(2, 8, copyConstants, 0);
+    commands->Dispatch((g_Width + 15u) / 16u, (g_Height + 15u) / 16u, 1u);
+
+    // Remaining mips: use multi-mip 2x2 LDS reduction when consecutive mips halve evenly,
+    // and conservative rational reduction on odd-dimension transitions.
+    if (copyBatchMips < g_MipCount)
     {
-        input.Name = "Hi-Z Grayscale Preview";
-        input.Resource = g_DebugTexture.Get();
-        input.Subresource = 0;
-        input.InitialState = input.FinalState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-        const auto preview = graph.ImportResource(input);
-        const UINT mip = min(g_DebugMip, g_MipCount - 1);
-        graph.AddPass(
-            "Hi-Z Debug Preview",
-            [=](RenderGraph::PassBuilder& builder) {
-                builder.Read(mips[mip], ReadState()).Write(preview, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-            },
-            [=](ID3D12GraphicsCommandList* list) {
-                list->SetComputeRootSignature(g_RootSignature.Get());
-                list->SetPipelineState(g_DebugPso.Get());
-                list->SetComputeRootDescriptorTable(0, Gpu(RendererState::g_kHIZ_MIP_SRV_START_INDEX +
-                                                           g_CurrentIndex * RendererState::g_kHIZ_MAX_MIPS + mip));
-                list->SetComputeRootDescriptorTable(1, Gpu(RendererState::g_kHIZ_DEBUG_UAV_INDEX));
-                const UINT constants[4] = {320, 180, 0, 0};
-                list->SetComputeRoot32BitConstants(2, 4, constants, 0);
-                list->Dispatch(40, 23, 1);
-                g_DebugReady = true;
-            });
+        commands->SetPipelineState(g_ReducePso.Get());
     }
-    if (!graph.Compile() || !graph.Execute(commands))
+
+    UINT mip = copyBatchMips;
+    while (mip < g_MipCount)
     {
-        throw runtime_error(graph.GetLastError());
+        const UINT sourceMip = mip - 1u;
+        if (!mipInReadState[sourceMip])
+        {
+            const auto sourceToRead = CD3DX12_RESOURCE_BARRIER::Transition(
+                currentHiZ, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, ReadState(), sourceMip);
+            commands->ResourceBarrier(1, &sourceToRead);
+            mipInReadState[sourceMip] = true;
+        }
+
+        const UINT dstWidth = mipWidth(mip);
+        const UINT dstHeight = mipHeight(mip);
+        const UINT srcWidth = mipWidth(sourceMip);
+        const UINT srcHeight = mipHeight(sourceMip);
+        const bool exactFirstStep = isExactHalf(sourceMip, mip);
+
+        UINT batchMips = 1u;
+        UINT mode = 0u;
+        if (exactFirstStep)
+        {
+            mode = 1u;
+            while (batchMips < 4u && mip + batchMips < g_MipCount &&
+                   isExactHalf(mip + batchMips - 1u, mip + batchMips))
+            {
+                ++batchMips;
+            }
+        }
+
+        commands->SetComputeRootDescriptorTable(0, Gpu(mipSrvBase + sourceMip));
+        bindDestinationMips(mip);
+#ifdef _DEBUG
+        char reduceMarker[160]{};
+        sprintf_s(reduceMarker, "Hi-Z reduce mips %u..%u/%u %ux%u mode=%u texture=%u", mip, mip + batchMips - 1u,
+                  g_MipCount, dstWidth, dstHeight, mode, g_CurrentIndex);
+        GpuMarkers::Write(commands, reduceMarker);
+#endif
+        const UINT reduceConstants[8] = {dstWidth, dstHeight, srcWidth, srcHeight, 0u, mode, batchMips, 0u};
+        commands->SetComputeRoot32BitConstants(2, 8, reduceConstants, 0);
+        commands->Dispatch((dstWidth + 7u) / 8u, (dstHeight + 7u) / 8u, 1u);
+
+        mip += batchMips;
     }
+
+    // Batch all final transitions (depth restoration + remaining UAV mips + optional debug preview).
+    D3D12_RESOURCE_BARRIER endBarriers[RendererState::g_kHIZ_MAX_MIPS + 2]{};
+    UINT endBarrierCount = 0;
+    if (transitionDepth)
+    {
+        endBarriers[endBarrierCount++] = CD3DX12_RESOURCE_BARRIER::Transition(
+            depth, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, depthState);
+    }
+    for (UINT subresource = 0; subresource < g_MipCount; ++subresource)
+    {
+        if (!mipInReadState[subresource])
+        {
+            endBarriers[endBarrierCount++] = CD3DX12_RESOURCE_BARRIER::Transition(
+                currentHiZ, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, ReadState(), subresource);
+        }
+    }
+    const bool runDebugPreview = g_DebugEnabled && g_DebugTexture;
+    if (runDebugPreview)
+    {
+        endBarriers[endBarrierCount++] = CD3DX12_RESOURCE_BARRIER::Transition(
+            g_DebugTexture.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    }
+    if (endBarrierCount > 0)
+    {
+        commands->ResourceBarrier(endBarrierCount, endBarriers);
+    }
+
+    if (runDebugPreview)
+    {
+        const UINT previewMip = min(g_DebugMip, g_MipCount - 1u);
+        commands->SetPipelineState(g_DebugPso.Get());
+        commands->SetComputeRootDescriptorTable(0, Gpu(mipSrvBase + previewMip));
+        commands->SetComputeRootDescriptorTable(1, Gpu(RendererState::g_kHIZ_DEBUG_UAV_INDEX));
+        const UINT debugConstants[8] = {320u, 180u, mipWidth(previewMip), mipHeight(previewMip), 0u, 0u, 1u, 0u};
+        commands->SetComputeRoot32BitConstants(2, 8, debugConstants, 0);
+        commands->Dispatch(40u, 23u, 1u);
+        const auto debugToRead = CD3DX12_RESOURCE_BARRIER::Transition(
+            g_DebugTexture.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        commands->ResourceBarrier(1, &debugToRead);
+        g_DebugReady = true;
+    }
+
     g_CurrentValid = true;
 }
 

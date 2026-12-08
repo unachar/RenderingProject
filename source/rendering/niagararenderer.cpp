@@ -10,6 +10,7 @@
 #include "materialmanager.h"
 #include "materialgraphevaluator.h"
 #include "materialgraphtextures.h"
+#include <chrono>
 #include <cmath>
 #include <cstring>
 
@@ -52,6 +53,7 @@ namespace
         std::shared_ptr<EditorDescriptorLease> Descriptor;
         std::vector<Upload> Uploads;
         std::vector<Vertex> PreviewVertices;
+        std::vector<Vertex> SceneVertices;
         std::vector<Vertex> GridVertices;
         XMFLOAT4X4 PreviewViewProjection{};
         XMFLOAT4 Background{0.025f, 0.028f, 0.035f, 1};
@@ -74,9 +76,9 @@ namespace
         }
         ComPtr<ID3DBlob> diagnostic;
         if (FAILED(D3DCompileFromFile(L"shader/hlsl/niagaraparticles.hlsl", nullptr, D3D_COMPILE_STANDARD_FILE_INCLUDE,
-                                      "VSMain", "vs_5_0", 0, 0, &state.VS, &diagnostic)) ||
+                                      "VSMain", "vs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &state.VS, &diagnostic)) ||
             FAILED(D3DCompileFromFile(L"shader/hlsl/niagaraparticles.hlsl", nullptr, D3D_COMPILE_STANDARD_FILE_INCLUDE,
-                                      "PSMain", "ps_5_0", 0, 0, &state.PS, &diagnostic)))
+                                      "PSMain", "ps_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &state.PS, &diagnostic)))
         {
             state.Error = "Niagara particle shader compilation failed.";
             if (diagnostic)
@@ -230,16 +232,24 @@ namespace
 
     void Quad(std::vector<Vertex>& vertices, const std::array<XMVECTOR, 4>& points, const XMFLOAT4& color, float round)
     {
-        constexpr int indices[] = {0, 1, 2, 2, 1, 3};
-        constexpr XMFLOAT2 uv[] = {{0, 0}, {1, 0}, {0, 1}, {1, 1}};
-        for (int index : indices)
+        XMFLOAT3 positions[4];
+        XMStoreFloat3(&positions[0], points[0]);
+        XMStoreFloat3(&positions[1], points[1]);
+        XMStoreFloat3(&positions[2], points[2]);
+        XMStoreFloat3(&positions[3], points[3]);
+
+        constexpr int indices[6] = {0, 1, 2, 2, 1, 3};
+        constexpr XMFLOAT2 uv[4] = {{0.0f, 0.0f}, {1.0f, 0.0f}, {0.0f, 1.0f}, {1.0f, 1.0f}};
+        const size_t base = vertices.size();
+        vertices.resize(base + 6);
+        Vertex* out = vertices.data() + base;
+        for (int i = 0; i < 6; ++i)
         {
-            Vertex vertex{};
-            XMStoreFloat3(&vertex.Position, points[index]);
-            vertex.Color = color;
-            vertex.UV = uv[index];
-            vertex.Round = round;
-            vertices.push_back(vertex);
+            const int corner = indices[i];
+            out[i].Position = positions[corner];
+            out[i].Color = color;
+            out[i].UV = uv[corner];
+            out[i].Round = round;
         }
     }
 
@@ -275,15 +285,26 @@ namespace
     {
         std::filesystem::path Path;
         std::filesystem::file_time_type Modified{};
+        std::chrono::steady_clock::time_point LastChecked{};
         MaterialGraph Graph;
         MaterialGraphEval::Topology Topology;
         uint64_t Output = 0;
+        bool Valid = false;
     };
 
     std::unordered_map<AssetHandle, ParticleMaterial> particleMaterials;
 
     const ParticleMaterial* ResolveParticleMaterial(AssetHandle handle)
     {
+        const auto now = std::chrono::steady_clock::now();
+        if (auto cached = particleMaterials.find(handle); cached != particleMaterials.end())
+        {
+            // Avoid hitting the filesystem on every frame; poll for external graph edits at 2 Hz.
+            if (now - cached->second.LastChecked < std::chrono::milliseconds(500))
+            {
+                return cached->second.Valid && cached->second.Output ? &cached->second : nullptr;
+            }
+        }
         const auto& registry = MaterialManager::Registry();
         auto path = registry.Resolve(handle);
         if (path.empty() || registry.TypeOf(handle) != AssetType::Material)
@@ -295,15 +316,21 @@ namespace
         auto modified = std::filesystem::last_write_time(path, error);
         if (error)
         {
-            particleMaterials.erase(handle);
+            auto& entry = particleMaterials[handle];
+            entry.LastChecked = now;
+            entry.Valid = false;
+            entry.Output = 0;
             return nullptr;
         }
         auto& material = particleMaterials[handle];
-        if (material.Path != path || material.Modified != modified)
+        material.LastChecked = now;
+        if (!material.Valid || material.Path != path || material.Modified != modified)
         {
             material = {};
             material.Path = path;
             material.Modified = modified;
+            material.LastChecked = now;
+            material.Valid = true;
             std::string diagnostic;
             if (MaterialGraph::Load(path, material.Graph, diagnostic))
             {
@@ -319,9 +346,15 @@ namespace
         return material.Output ? &material : nullptr;
     }
 
-    std::vector<Vertex> BuildGeometry(const Niagara::System& system, const std::vector<Niagara::Particle>& particles,
-                                      FXMMATRIX world, CXMMATRIX view)
+    void BuildGeometry(const Niagara::System& system, const std::vector<Niagara::Particle>& particles,
+                       FXMMATRIX world, CXMMATRIX view, std::vector<Vertex>& vertices)
     {
+        vertices.clear();
+        if (particles.empty() || system.Emitters.empty())
+        {
+            return;
+        }
+
         struct Item
         {
             const Niagara::Particle* Particle;
@@ -333,72 +366,111 @@ namespace
         };
 
         using MaterialEvaluator = MaterialGraphEval::Evaluator;
-        struct MaterialBinding
+        struct EmitterSlot
         {
+            uint64_t Id = 0;
+            const Niagara::Emitter* Emitter = nullptr;
             std::unique_ptr<MaterialEvaluator> Evaluator;
             const MaterialGraphNode* Output = nullptr;
         };
-        std::unordered_map<uint64_t, MaterialBinding> materialBindings;
-        std::unordered_map<uint64_t, const Niagara::Emitter*> emitters;
+
+        std::vector<EmitterSlot> emitterSlots;
+        emitterSlots.reserve(system.Emitters.size());
         for (const auto& emitter : system.Emitters)
         {
-            emitters.emplace(emitter.Id, &emitter);
+            EmitterSlot slot;
+            slot.Id = emitter.Id;
+            slot.Emitter = &emitter;
             if (emitter.Material)
             {
                 if (const auto* material = ResolveParticleMaterial(emitter.Material))
                 {
-                    MaterialBinding binding;
-                    binding.Output = material->Graph.FindNode(material->Output);
-                    binding.Evaluator = std::make_unique<MaterialEvaluator>(material->Graph, material->Topology,
+                    slot.Output = material->Graph.FindNode(material->Output);
+                    slot.Evaluator = std::make_unique<MaterialEvaluator>(material->Graph, material->Topology,
                         [](AssetHandle texture, float u, float v, bool raw, float* out) {
                             return MaterialGraphTextures::Sample(texture, u, v, raw, out);
                         });
-                    materialBindings.emplace(emitter.Id, std::move(binding));
                 }
             }
+            emitterSlots.push_back(std::move(slot));
         }
+
+        XMFLOAT4X4 viewMatrix{};
+        XMStoreFloat4x4(&viewMatrix, view);
         const auto inverseView = XMMatrixInverse(nullptr, view);
         const auto right = XMVector3Normalize(inverseView.r[0]);
         const auto up = XMVector3Normalize(inverseView.r[1]);
         const float worldScale =
             (std::max)({XMVectorGetX(XMVector3Length(world.r[0])), XMVectorGetX(XMVector3Length(world.r[1])),
                         XMVectorGetX(XMVector3Length(world.r[2]))});
+        const float graphTime = MaterialManager::GraphTime();
+
         std::vector<Item> items;
         items.reserve(particles.size());
+        EmitterSlot* cachedSlot = nullptr;
         for (const auto& particle : particles)
         {
-            const auto found = emitters.find(particle.EmitterId);
-            if (found == emitters.end() || !std::isfinite(particle.Size) || particle.Size <= 0)
+            if (!std::isfinite(particle.Size) || particle.Size <= 0.0f)
             {
                 continue;
             }
+            EmitterSlot* slot = nullptr;
+            if (cachedSlot && cachedSlot->Id == particle.EmitterId)
+            {
+                slot = cachedSlot;
+            }
+            else
+            {
+                for (auto& candidate : emitterSlots)
+                {
+                    if (candidate.Id == particle.EmitterId)
+                    {
+                        slot = &candidate;
+                        cachedSlot = slot;
+                        break;
+                    }
+                }
+            }
+            if (!slot)
+            {
+                continue;
+            }
+
             auto position = XMLoadFloat3(&particle.Position);
-            float scale = 1;
-            if (found->second->LocalSpace)
+            float scale = 1.0f;
+            if (slot->Emitter->LocalSpace)
             {
                 position = XMVector3TransformCoord(position, world);
                 scale = worldScale;
             }
-            Item item{&particle, found->second, {}, particle.Color, XMVectorGetZ(XMVector3TransformCoord(position, view)), scale};
-            XMStoreFloat3(&item.Position, position);
-            if (auto material = materialBindings.find(particle.EmitterId); material != materialBindings.end())
+            XMFLOAT3 worldPosition{};
+            XMStoreFloat3(&worldPosition, position);
+            // Compute view-space Z with a single dot product instead of a full matrix transform + perspective divide.
+            const float depth = worldPosition.x * viewMatrix._13 + worldPosition.y * viewMatrix._23 +
+                                worldPosition.z * viewMatrix._33 + viewMatrix._43;
+            if (!std::isfinite(depth))
             {
-                auto& binding = material->second;
+                continue;
+            }
+
+            Item item{&particle, slot->Emitter, worldPosition, particle.Color, depth, scale};
+            if (slot->Evaluator && slot->Output)
+            {
                 MaterialGraphEval::Context context;
                 context.UV[0] = context.UV[1] = 0.5f;
                 context.Position[0] = item.Position.x;
                 context.Position[1] = item.Position.y;
                 context.Position[2] = item.Position.z;
-                context.Time = MaterialManager::GraphTime();
-                const auto velocity = found->second->LocalSpace
+                context.Time = graphTime;
+                const auto velocity = slot->Emitter->LocalSpace
                     ? XMVector3TransformNormal(XMLoadFloat3(&particle.Velocity), world)
                     : XMLoadFloat3(&particle.Velocity);
                 context.ParticleAttributes = {
                     std::clamp(particle.Age / (std::max)(particle.Lifetime, 1e-5f), 0.0f, 1.0f),
                     XMVectorGetX(XMVector3Length(velocity)), particle.Custom.x, particle.Custom.y};
-                binding.Evaluator->Reset(context);
+                slot->Evaluator->Reset(context);
                 const auto sample = [&](MaterialOutputPin pin) {
-                    return binding.Evaluator->Input(*binding.Output, static_cast<size_t>(pin), 0);
+                    return slot->Evaluator->Input(*slot->Output, static_cast<size_t>(pin), 0);
                 };
                 const auto color = sample(MaterialOutputPin::BaseColor);
                 item.Color.x *= color.V[0];
@@ -411,10 +483,7 @@ namespace
                     item.Color.w *= std::clamp(alpha * opacity, 0.0f, 1.0f);
                 }
             }
-            if (std::isfinite(item.Depth))
-            {
-                items.push_back(item);
-            }
+            items.push_back(item);
         }
         struct DrawPrimitive
         {
@@ -458,7 +527,6 @@ namespace
             return first.ParticleItem->Particle->Id < second.ParticleItem->Particle->Id;
         });
 
-        std::vector<Vertex> vertices;
         vertices.reserve((std::min)(primitives.size() * 6, maxVertices));
         for (const auto& primitive : primitives)
         {
@@ -532,7 +600,6 @@ namespace
                      item.Color, 1);
             }
         }
-        return vertices;
     }
 
     void DrawVertices(const std::vector<Vertex>& vertices, FXMMATRIX viewProjection, ID3D12PipelineState* pipeline)
@@ -630,7 +697,7 @@ void NiagaraRenderer::SetPreview(const Niagara::System& system, const std::vecto
     const auto view = XMMatrixLookAtLH(eye, target, XMVectorSet(0, 1, 0, 0));
     const auto projection = SceneDepth::InfiniteReverseZPerspectiveLH(XM_PIDIV4, 1, 0.05f);
     XMStoreFloat4x4(&state.PreviewViewProjection, view * projection);
-    state.PreviewVertices = BuildGeometry(system, particles, XMMatrixIdentity(), view);
+    BuildGeometry(system, particles, XMMatrixIdentity(), view, state.PreviewVertices);
     if (grid)
     {
         if (state.GridVertices.empty())
@@ -704,7 +771,8 @@ std::shared_ptr<ThumbnailGpuImage> NiagaraRenderer::RenderThumbnail(
         return {};
     }
     const auto view = XMMatrixLookAtLH(XMVectorSet(4, 3, -6, 1), XMVectorZero(), XMVectorSet(0, 1, 0, 0));
-    const auto vertices = BuildGeometry(frame.System, frame.Particles, XMMatrixIdentity(), view);
+    decltype(state.SceneVertices) vertices;
+    BuildGeometry(frame.System, frame.Particles, XMMatrixIdentity(), view, vertices);
     XMFLOAT3 minimum{FLT_MAX, FLT_MAX, FLT_MAX};
     XMFLOAT3 maximum{-FLT_MAX, -FLT_MAX, -FLT_MAX};
     for (const auto& vertex : vertices)
@@ -849,8 +917,8 @@ void NiagaraRenderer::DrawScene(const Niagara::System& system, const std::vector
     XMMATRIX view;
     XMMATRIX projection;
     Camera::GetCameraMatrices(Camera::GetCameraEntity(), view, projection);
-    const auto vertices = BuildGeometry(system, particles, world, view);
-    DrawVertices(vertices, view * projection, state.ScenePipeline.Get());
+    BuildGeometry(system, particles, world, view, state.SceneVertices);
+    DrawVertices(state.SceneVertices, view * projection, state.ScenePipeline.Get());
 }
 
 void NiagaraRenderer::Shutdown()

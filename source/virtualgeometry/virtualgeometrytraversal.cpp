@@ -77,6 +77,9 @@ namespace VirtualGeometryTraversal
             uint64_t SampleFence = 0;
             uint64_t SampleSerial = 0;
             bool SampleTwoPass = false;
+            uint32_t UploadedHistoryEpoch = 0;
+            uint32_t UploadedHistoryCount = 0;
+            ID3D12Resource* UploadedHistoryResource = nullptr;
         };
 
         struct State
@@ -92,8 +95,12 @@ namespace VirtualGeometryTraversal
             uint32_t PreviousScratch = 0;
             uint64_t Serial = 0;
             uint64_t LatestSample = 0;
+            std::array<D3D12_GPU_DESCRIPTOR_HANDLE, 3> PhaseConstantHandles{};
+            std::array<uint64_t, 3> PhaseConstantSerials{};
             GpuSceneBuffer History;
             std::vector<HistoryHeader> HistoryLayout;
+            std::vector<HistoryHeader> HistoryScratch;
+            std::vector<uint32_t> HistoryChanges;
             TemporalStatistics TemporalStats;
             ComPtr<ID3D12RootSignature> Root;
             ComPtr<ID3D12PipelineState> ResetPSO, TraversePSO, ArgumentsPSO;
@@ -226,18 +233,24 @@ namespace VirtualGeometryTraversal
             }
             list->SetComputeRootDescriptorTable(15, temporalPhase == 2 ? OcclusionCulling::GetCurrentSrv()
                                                                        : OcclusionCulling::GetPreviousSrv());
-            auto constants = state.Parameters;
-            constants.TemporalPhase = temporalPhase;
-            if (temporalPhase == 0 && constants.TwoPass)
+            const uint32_t phaseSlot = (std::min)(temporalPhase, 2u);
+            if (state.PhaseConstantSerials[phaseSlot] != state.Serial)
             {
-                constants.Occlusion = 0;
+                auto constants = state.Parameters;
+                constants.TemporalPhase = temporalPhase;
+                if (temporalPhase == 0 && constants.TwoPass)
+                {
+                    constants.Occlusion = 0;
+                }
+                if (temporalPhase == 2)
+                {
+                    constants.Occlusion = OcclusionCulling::HasCurrent();
+                }
+                state.PhaseConstantHandles[phaseSlot] =
+                    FrameConstants::AllocateTransientConstantBuffer(&constants, sizeof(constants));
+                state.PhaseConstantSerials[phaseSlot] = state.Serial;
             }
-            if (temporalPhase == 2)
-            {
-                constants.Occlusion = OcclusionCulling::HasCurrent();
-            }
-            list->SetComputeRootDescriptorTable(
-                16, FrameConstants::AllocateTransientConstantBuffer(&constants, sizeof(constants)));
+            list->SetComputeRootDescriptorTable(16, state.PhaseConstantHandles[phaseSlot]);
             list->SetComputeRootShaderResourceView(
                 17, VirtualGeometryStreaming::ResidencyBuffer().Resource()->GetGPUVirtualAddress());
             GpuSceneBuffer* feedback[] = {&VirtualGeometryStreaming::RequestBitsBuffer(),
@@ -304,7 +317,9 @@ namespace VirtualGeometryTraversal
             auto& state = Data();
             auto& frame = Current();
             const auto& assets = VirtualGeometryResources::AssetTable();
-            std::vector<HistoryHeader> headers(std::max(1u, GpuScene::Statistics().InstanceSlots));
+            const size_t headerCount = std::max(1u, GpuScene::Statistics().InstanceSlots);
+            auto& headers = state.HistoryScratch;
+            headers.assign(headerCount, HistoryHeader{});
             uint32_t used = 0;
             bool changed = state.HistoryDirty || GPUVisibility::CameraCut() ||
                            state.PreviousEnabled != state.Options.Enabled ||
@@ -332,12 +347,16 @@ namespace VirtualGeometryTraversal
             {
                 changed = true;
             }
-            for (size_t id = 0; id < headers.size() && id < state.HistoryLayout.size(); ++id)
+            if (!changed)
             {
-                // 後で割り当てるエポックを除き、識別情報とレイアウトだけを比較する。
-                if (std::memcmp(&headers[id], &state.HistoryLayout[id], offsetof(HistoryHeader, Epoch)) != 0)
+                for (size_t id = 0; id < headers.size(); ++id)
                 {
-                    changed = true;
+                    // 後で割り当てるエポックを除き、識別情報とレイアウトだけを比較する。
+                    if (std::memcmp(&headers[id], &state.HistoryLayout[id], offsetof(HistoryHeader, Epoch)) != 0)
+                    {
+                        changed = true;
+                        break;
+                    }
                 }
             }
             state.History.BeginFrame(state.FrameIndex);
@@ -351,7 +370,10 @@ namespace VirtualGeometryTraversal
             {
                 header.Epoch = state.HistoryEpoch;
             }
-            state.HistoryLayout = headers;
+            if (changed)
+            {
+                state.HistoryLayout = headers;
+            }
             state.HistoryDirty = false;
             state.PreviousEnabled = state.Options.Enabled;
             state.PreviousHysteresis = state.Options.HysteresisEnabled;
@@ -360,14 +382,29 @@ namespace VirtualGeometryTraversal
             state.Parameters.HistoryCapacity = used;
             state.Parameters.ResetHistory = changed;
             frame.HistoryHeaders.BeginFrame(state.FrameIndex);
-            frame.HistoryHeaders.Ensure(GraphicsDevice::GetDevice(), uint32_t(headers.size()) * 2, 16, state.FrameIndex,
-                                        L"Native LOD identities");
-            std::vector<uint32_t> changes(headers.size() * 2);
-            std::iota(changes.begin(), changes.end(), 0u);
-            uint64_t bytes = frame.HistoryHeaders.Stage(GraphicsDevice::GetDevice(), state.FrameIndex, headers.data(),
-                                                        uint32_t(changes.size()), changes);
+            const bool bufferRecreated = frame.HistoryHeaders.Ensure(
+                GraphicsDevice::GetDevice(), uint32_t(headers.size()) * 2, 16, state.FrameIndex, L"Native LOD identities");
             auto headerHandle = Import(graph, "Native LOD identities", frame.HistoryHeaders,
                                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            // このフレームスロットの GPU バッファに同じエポック・件数の履歴ヘッダーがすでにある場合は再アップロードを省く。
+            const bool needsUpload = bufferRecreated || frame.UploadedHistoryEpoch != state.HistoryEpoch ||
+                                     frame.UploadedHistoryCount != static_cast<uint32_t>(headers.size()) ||
+                                     frame.UploadedHistoryResource != frame.HistoryHeaders.Resource();
+            if (!needsUpload)
+            {
+                return 0;
+            }
+            const size_t elementCount = headers.size() * 2;
+            if (state.HistoryChanges.size() != elementCount)
+            {
+                state.HistoryChanges.resize(elementCount);
+                std::iota(state.HistoryChanges.begin(), state.HistoryChanges.end(), 0u);
+            }
+            uint64_t bytes = frame.HistoryHeaders.Stage(GraphicsDevice::GetDevice(), state.FrameIndex, headers.data(),
+                                                        uint32_t(elementCount), state.HistoryChanges);
+            frame.UploadedHistoryEpoch = state.HistoryEpoch;
+            frame.UploadedHistoryCount = static_cast<uint32_t>(headers.size());
+            frame.UploadedHistoryResource = frame.HistoryHeaders.Resource();
             if (bytes)
             {
                 graph.AddPass(

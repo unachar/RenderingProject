@@ -199,7 +199,7 @@ float3 RayShadowTraceMaterial(RayDesc ray, uint mask, uint modes, bool closest, 
 {
     hitDistance = 65504.0f;
     float3 transmittance = 1.0f;
-    RayQuery<RAY_FLAG_NONE> query;
+    RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> query;
     query.TraceRayInline(RSM_SCENE, closest ? RAY_FLAG_NONE : RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, mask, ray);
     while (query.Proceed())
     {

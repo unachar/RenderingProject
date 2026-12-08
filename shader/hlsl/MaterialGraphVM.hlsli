@@ -141,16 +141,17 @@ uint MaterialGraphProgramSlot(AssetMaterialParameters material)
 // オブジェクト空間の位置（world = local * M。M の行 0〜2 が軸、行 3 が平行移動）
 float3 MaterialGraphObjectPosition(float3 worldPos, float4x4 world)
 {
-    float3 r0 = world[0].xyz;
-    float3 r1 = world[1].xyz;
-    float3 r2 = world[2].xyz;
-    float3 delta = worldPos - world[3].xyz;
-    float determinant = dot(r0, cross(r1, r2));
+    const float3 r0 = world[0].xyz;
+    const float3 r1 = world[1].xyz;
+    const float3 r2 = world[2].xyz;
+    const float3 delta = worldPos - world[3].xyz;
+    const float3 cross12 = cross(r1, r2);
+    const float determinant = dot(r0, cross12);
     if (abs(determinant) < 1e-12f)
     {
         return worldPos;
     }
-    return float3(dot(delta, cross(r1, r2)), dot(delta, cross(r2, r0)), dot(delta, cross(r0, r1))) / determinant;
+    return float3(dot(delta, cross12), dot(delta, cross(r2, r0)), dot(delta, cross(r0, r1))) * rcp(determinant);
 }
 
 // ---------------------------------------------------------------------------- オブジェクト情報
@@ -201,28 +202,38 @@ float MGVM_ValueNoise(float3 x)
 
 float3 MGVM_Blend(int mode, float3 a, float3 b)
 {
-    float3 screen2 = 1 - 2 * (1 - a) * (1 - b);
-    float3 overlay = lerp(2 * a * b, screen2, step(0.5f, a));
-    float3 hard = lerp(2 * a * b, screen2, step(0.5f, b));
-    float3 soft = lerp(2 * a * b + a * a * (1 - 2 * b), sqrt(max(a, 0)) * (2 * b - 1) + 2 * a * (1 - b), step(0.5f, b));
-    float3 dodge = min(a / max(1 - b, 1e-5f), 1);
-    float3 burn = 1 - min((1 - a) / max(b, 1e-5f), 1);
+    // Evaluate only the active blend formula instead of computing expensive sqrt/div paths upfront.
     switch (mode)
     {
-        case 1: return a * b;
-        case 2: return 1 - (1 - a) * (1 - b);
-        case 3: return overlay;
-        case 4: return soft;
-        case 5: return hard;
-        case 6: return dodge;
-        case 7: return burn;
-        case 8: return a + b;
-        case 9: return a + b - 1;
-        case 10: return abs(a - b);
-        case 11: return min(a, b);
-        case 12: return max(a, b);
-        case 13: return a - b;
-        default: return b;
+        case 1:
+            return a * b;
+        case 2:
+            return 1.0f - (1.0f - a) * (1.0f - b);
+        case 3:
+            return lerp(2.0f * a * b, 1.0f - 2.0f * (1.0f - a) * (1.0f - b), step(0.5f, a));
+        case 4:
+            return lerp(2.0f * a * b + a * a * (1.0f - 2.0f * b),
+                        sqrt(max(a, 0.0f)) * (2.0f * b - 1.0f) + 2.0f * a * (1.0f - b), step(0.5f, b));
+        case 5:
+            return lerp(2.0f * a * b, 1.0f - 2.0f * (1.0f - a) * (1.0f - b), step(0.5f, b));
+        case 6:
+            return min(a * rcp(max(1.0f - b, 1e-5f)), 1.0f);
+        case 7:
+            return 1.0f - min((1.0f - a) * rcp(max(b, 1e-5f)), 1.0f);
+        case 8:
+            return a + b;
+        case 9:
+            return a + b - 1.0f;
+        case 10:
+            return abs(a - b);
+        case 11:
+            return min(a, b);
+        case 12:
+            return max(a, b);
+        case 13:
+            return a - b;
+        default:
+            return b;
     }
 }
 
@@ -330,9 +341,15 @@ float MGVM_ConvertHeight(float4 c, int channel, bool invert, float contrast, flo
     return saturate((v - 0.5f) * contrast + 0.5f + bias);
 }
 
+float MGVM_ConvertTapTexture(Texture2D source, float2 uv, SamplerState s, int channel, bool invert, float contrast,
+                             float bias)
+{
+    return MGVM_ConvertHeight(source.SampleLevel(s, uv, 0), channel, invert, contrast, bias);
+}
+
 float MGVM_ConvertTap(uint heap, float2 uv, SamplerState s, int channel, bool invert, float contrast, float bias)
 {
-    return MGVM_ConvertHeight(LoadMaterialTexture(heap).SampleLevel(s, uv, 0), channel, invert, contrast, bias);
+    return MGVM_ConvertTapTexture(LoadMaterialTexture(heap), uv, s, channel, invert, contrast, bias);
 }
 
 float4 MGVM_UnpackNormal(float4 v)
@@ -357,33 +374,31 @@ uint MGVM_TileHash(int2 v, uint seed)
 }
 
 // タイルごとにランダムな位置 / 回転でずらした 3 枚を混ぜる → 拡大しても同じ模様が並ばない
-float4 MGVM_HexSample(uint heap, float2 uv, SamplerState s, uint seed, float randomness)
+float4 MGVM_HexSampleGrad(Texture2D source, float2 uv, float2 dx, float2 dy, SamplerState s, uint seed, float randomness)
 {
-    float2 st = uv * 3.4641016f;
-    float2 k = float2(st.x, -0.57735027f * st.x + 1.15470054f * st.y);
-    int2 b = (int2)floor(k);
-    float3 f = float3(frac(k), 0);
-    f.z = 1 - f.x - f.y;
-    float sg = f.z < 0 ? 1.0f : 0.0f;
-    float s2 = 2 * sg - 1;
-    int i = (int)sg;
-    float3 w = pow(max(float3(-f.z * s2, sg - f.y * s2, sg - f.x * s2), 0.0f), 4.0f);
-    w /= max(dot(w, 1), 1e-6f);
-    int2 v[3] = {b + int2(i, i), b + int2(i, 1 - i), b + int2(1 - i, i)};
-    Texture2D source = LoadMaterialTexture(heap);
-#if !defined(SHADER_VISIBILITY_RESOLVE) && !defined(MG_VM_STANDALONE)
-    float2 dx = ddx(uv);
-    float2 dy = ddy(uv);
-#endif
-    float4 result = 0;
+    const float2 st = uv * 3.4641016f;
+    const float2 k = float2(st.x, -0.57735027f * st.x + 1.15470054f * st.y);
+    const int2 b = (int2)floor(k);
+    float3 f = float3(frac(k), 0.0f);
+    f.z = 1.0f - f.x - f.y;
+    const float sg = f.z < 0.0f ? 1.0f : 0.0f;
+    const float s2 = 2.0f * sg - 1.0f;
+    const int i = (int)sg;
+    float3 w = max(float3(-f.z * s2, sg - f.y * s2, sg - f.x * s2), 0.0f);
+    w *= w;
+    w *= w;
+    w *= rcp(max(dot(w, 1.0f), 1e-6f));
+    const int2 v[3] = {b + int2(i, i), b + int2(i, 1 - i), b + int2(1 - i, i)};
+    float4 result = 0.0f;
     [unroll] for (int n = 0; n < 3; ++n)
     {
-        uint h = MGVM_TileHash(v[n], seed);
-        float angle = TextureNoise::Unit(TextureNoise::Hash(h ^ 0x68bc21ebu)) * 6.28318531f * randomness;
-        float c = cos(angle);
-        float sn = sin(angle);
-        float2x2 m = float2x2(c, -sn, sn, c);
-        float2 q = mul(m, uv) + float2(TextureNoise::Unit(h), TextureNoise::Unit(TextureNoise::Hash(h)));
+        const uint h = MGVM_TileHash(v[n], seed);
+        const float angle = TextureNoise::Unit(TextureNoise::Hash(h ^ 0x68bc21ebu)) * 6.28318531f * randomness;
+        float sn = 0.0f;
+        float c = 1.0f;
+        sincos(angle, sn, c);
+        const float2x2 m = float2x2(c, -sn, sn, c);
+        const float2 q = mul(m, uv) + float2(TextureNoise::Unit(h), TextureNoise::Unit(TextureNoise::Hash(h)));
 #if defined(SHADER_VISIBILITY_RESOLVE) || defined(MG_VM_STANDALONE)
         result += source.SampleLevel(s, q, 0) * w[n];
 #else
@@ -391,6 +406,16 @@ float4 MGVM_HexSample(uint heap, float2 uv, SamplerState s, uint seed, float ran
 #endif
     }
     return result;
+}
+
+float4 MGVM_HexSample(uint heap, float2 uv, SamplerState s, uint seed, float randomness)
+{
+    Texture2D source = LoadMaterialTexture(heap);
+#if defined(SHADER_VISIBILITY_RESOLVE) || defined(MG_VM_STANDALONE)
+    return MGVM_HexSampleGrad(source, uv, float2(0.0f, 0.0f), float2(0.0f, 0.0f), s, seed, randomness);
+#else
+    return MGVM_HexSampleGrad(source, uv, ddx(uv), ddy(uv), s, seed, randomness);
+#endif
 }
 
 // ---------------------------------------------------------------------------- 共通の準備
@@ -472,7 +497,27 @@ MaterialGraphVmOutput EvaluateMaterialGraphVmInterpreter(uint programSlot, Mater
         return output;
     }
     float time = MGVM_TIME(header.x);
-    MGVM_DECLARE_CONTEXT((((uint)header.w) & 2u) != 0u)
+    const uint headerFlags = (uint)header.w;
+    const bool hasContextFlags = (headerFlags & 8u) != 0u;
+    const float3 normal = SafeNormalizeCommon(input.Normal, float3(0, 1, 0));
+    const float3 viewDirection = SurfaceViewDirectionCommon(input.WorldPos, input.CameraPos);
+    const bool worldSolid = (headerFlags & 2u) != 0u;
+    float3 localPos = float3(0, 0, 0);
+    [branch] if (!hasContextFlags || (headerFlags & 16u) != 0u)
+    {
+        localPos = MaterialGraphObjectPosition(input.WorldPos, input.ObjectToWorld);
+    }
+    float3 objectScale = float3(1, 1, 1);
+    [branch] if (!hasContextFlags || (headerFlags & 32u) != 0u)
+    {
+        objectScale = float3(length(input.ObjectToWorld[0].xyz), length(input.ObjectToWorld[1].xyz),
+                             length(input.ObjectToWorld[2].xyz));
+    }
+    float3 solidNormal = normal;
+    [branch] if (!worldSolid && (!hasContextFlags || (headerFlags & 64u) != 0u))
+    {
+        solidNormal = SafeNormalizeCommon(mul((float3x3)input.ObjectToWorld, normal), normal);
+    }
 
     float4 R[MG_VM_REGS];
 #ifdef MG_VM_FULL_REGISTER_INIT
@@ -484,7 +529,7 @@ MaterialGraphVmOutput EvaluateMaterialGraphVmInterpreter(uint programSlot, Mater
 #else
     // プログラムが使うレジスタだけを 0 にする（ヘッダー w の bit 8 以上 = 使うレジスタ数。命令は割り当てたレジスタしか読まない）。
     // 値が無い（0）場合は、従来どおり全レジスタを初期化する
-    uint registerCount = ((uint)header.w) >> 8u;
+    uint registerCount = headerFlags >> 8u;
     if (registerCount == 0u || registerCount > MG_VM_REGS)
     {
         registerCount = MG_VM_REGS;
@@ -502,18 +547,24 @@ MaterialGraphVmOutput EvaluateMaterialGraphVmInterpreter(uint programSlot, Mater
         uint dst = min((uint)max(head.y, 0.0f), MG_VM_REGS - 1u);
         uint instructionTexels = max((uint)head.z, 1u);
         uint argTexels = (uint)head.w;
-        uint4 i0 = argTexels > 0u ? (uint4)clamp(program.Load(int3((int)(pc + 1u), MG_VM_ROW, 0)), 0.0f, MG_VM_REGS - 1.0f)
-                                  : uint4(0, 0, 0, 0);
+        float4 a = float4(0, 0, 0, 0);
+        float4 b = float4(0, 0, 0, 0);
+        float4 c = float4(0, 0, 0, 0);
+        float4 d = float4(0, 0, 0, 0);
+        if (argTexels > 0u)
+        {
+            const uint4 i0 = (uint4)clamp(program.Load(int3((int)(pc + 1u), MG_VM_ROW, 0)), 0.0f, MG_VM_REGS - 1.0f);
+            a = R[i0.x];
+            b = R[i0.y];
+            c = R[i0.z];
+            d = R[i0.w];
+        }
         // 即値のテクセルが無い命令（長さ = 1 + 引数テクセル）では、次の命令の先頭を読んでしまうので読まない
         float4 imm = float4(0, 0, 0, 0);
         if (instructionTexels > 1u + argTexels)
         {
             imm = program.Load(int3((int)(pc + 1u + argTexels), MG_VM_ROW, 0));
         }
-        float4 a = R[i0.x];
-        float4 b = R[i0.y];
-        float4 c = R[i0.z];
-        float4 d = R[i0.w];
         float4 result = 0;
         switch (op)
         {

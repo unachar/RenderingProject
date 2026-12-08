@@ -284,6 +284,12 @@ class MegaLights final
             return false;
         }
         memset(s_MappedConstants, 0, kConstantStride * kFrames);
+        for (UINT frame = 0; frame < kFrames; ++frame)
+        {
+            // アップロードヒープへの全件 memset は初期化時だけ行い、毎フレームは直前に書いた Entity のみ戻す。
+            memset(s_MappedLights + frame * kLightStride + kLightDataBytes, 0xff, g_kMAX_ENTITIES * sizeof(UINT));
+            s_SlotEntityMapWritten[frame].clear();
+        }
 
         if (!CreateGridPipelines(device))
         {
@@ -349,9 +355,17 @@ class MegaLights final
         s_HasSerial = true;
         s_LastSerial = frameSerial;
         s_Slot = frameIndex % kFrames;
-        if (s_MappedLights)
+        if (s_MappedLights && !s_SlotEntityMapWritten[s_Slot].empty())
         {
-            memset(s_MappedLights + s_Slot * kLightStride + kLightDataBytes, 0xff, g_kMAX_ENTITIES * sizeof(UINT));
+            UINT* const entityMap = reinterpret_cast<UINT*>(s_MappedLights + s_Slot * kLightStride + kLightDataBytes);
+            for (EntityID writtenEntity : s_SlotEntityMapWritten[s_Slot])
+            {
+                if (writtenEntity < g_kMAX_ENTITIES)
+                {
+                    entityMap[writtenEntity] = 0xffffffffu;
+                }
+            }
+            s_SlotEntityMapWritten[s_Slot].clear();
         }
         ++s_FrameCounter;
         RetireTick();
@@ -411,6 +425,7 @@ class MegaLights final
         {
             memcpy(s_MappedLights + s_Slot * kLightStride + kLightDataBytes + entity * sizeof(UINT),
                    &s_LightCount, sizeof(s_LightCount));
+            s_SlotEntityMapWritten[s_Slot].push_back(entity);
         }
         HashBytes(s_LightHash, &light, sizeof(light)); // 累積のリセット判定用（アップロードヒープは読み戻さない）
         if (entity >= s_EntityInGrid.size())
@@ -442,6 +457,21 @@ class MegaLights final
         ID3D12Resource* depth = gbuffer ? gbuffer[2] : nullptr;
         if (!commands || !heap || !depth || !IsEnabled() || !s_HasSerial || s_SlotBuilt[s_Slot])
         {
+            return false;
+        }
+        // グリッド対象のローカルライトが 0 灯のときは、グリッド構築 CS・サンプリング・GBuffer バリア往復を省略する。
+        // （デバッグ表示や検証用累積が有効なフレームだけは従来通り実行する）
+        if (s_LightCount == 0 && s_Settings.DebugView == 0 && !s_Settings.Accumulate)
+        {
+            s_Stats.CoarseIndices = 0;
+            s_Stats.FineIndices = 0;
+            s_Stats.OverflowCells = 0;
+            s_Stats.MaxLightsPerCell = 0;
+            s_Stats.ActiveTiles = 0;
+            s_Stats.TraceRequests = 0;
+            s_Stats.ScreenHits = 0;
+            s_Stats.WorldTraces = 0;
+            s_Stats.Denoised = false;
             return false;
         }
         const D3D12_RESOURCE_DESC depthDesc = depth->GetDesc();
@@ -587,7 +617,9 @@ class MegaLights final
         const D3D12_RESOURCE_STATES bothRead =
             D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
         const bool sampling = mode == Mode::Stochastic;
-        vector<D3D12_RESOURCE_BARRIER> barriers;
+        static vector<D3D12_RESOURCE_BARRIER> barriers;
+        barriers.clear();
+        barriers.reserve(16);
         for (UINT index = 0; index < kBuildGBufferCount; ++index)
         {
             if (!gbuffer[index] || (!sampling && index != 2))
@@ -684,17 +716,20 @@ class MegaLights final
             // 残りをワールドトレース
             auto indirect = [&](ID3D12PipelineState* argsPso, UINT64 argsOffset, ID3D12PipelineState* pso,
                                 std::initializer_list<ID3D12Resource*> afterward) {
-                vector<D3D12_RESOURCE_BARRIER> list;
-                Transition(list, s_DispatchArgs.Get(), s_DispatchArgsState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-                if (!list.empty())
+                D3D12_RESOURCE_BARRIER argBarrier{};
+                if (s_DispatchArgs && s_DispatchArgsState != D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
                 {
-                    commands->ResourceBarrier(static_cast<UINT>(list.size()), list.data());
+                    argBarrier = CD3DX12_RESOURCE_BARRIER::Transition(s_DispatchArgs.Get(), s_DispatchArgsState,
+                                                                      D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                    s_DispatchArgsState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+                    commands->ResourceBarrier(1, &argBarrier);
                 }
                 commands->SetPipelineState(argsPso);
                 commands->Dispatch(1, 1, 1);
-                list.clear();
-                Transition(list, s_DispatchArgs.Get(), s_DispatchArgsState, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
-                commands->ResourceBarrier(static_cast<UINT>(list.size()), list.data());
+                argBarrier = CD3DX12_RESOURCE_BARRIER::Transition(s_DispatchArgs.Get(), s_DispatchArgsState,
+                                                                  D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+                s_DispatchArgsState = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
+                commands->ResourceBarrier(1, &argBarrier);
                 commands->SetPipelineState(pso);
                 commands->ExecuteIndirect(s_DispatchSignature.Get(), 1, s_DispatchArgs.Get(), argsOffset, nullptr, 0);
                 UavBarrier(commands, afterward);
@@ -731,34 +766,51 @@ class MegaLights final
                      {s_Samples.Get(), s_WorldList.Get(), s_TraceCounters.Get()});
             indirect(s_ArgsWorld.Get(), 24, s_WorldTrace.Get(), {s_Samples.Get()});
             {
-                vector<D3D12_RESOURCE_BARRIER> list;
-                Transition(list, s_TraceCounters.Get(), s_TraceCountersState, D3D12_RESOURCE_STATE_COPY_SOURCE);
-                commands->ResourceBarrier(static_cast<UINT>(list.size()), list.data());
+                D3D12_RESOURCE_BARRIER copyBarrier = CD3DX12_RESOURCE_BARRIER::Transition(
+                    s_TraceCounters.Get(), s_TraceCountersState, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                s_TraceCountersState = D3D12_RESOURCE_STATE_COPY_SOURCE;
+                commands->ResourceBarrier(1, &copyBarrier);
                 commands->CopyBufferRegion(s_TraceReadback.Get(), slot * 16, s_TraceCounters.Get(), 0, 16);
                 s_TraceReadbackPending[slot] = true;
                 s_TraceTotalTiles[slot] = sampleGroupsX * sampleGroupsY;
-                list.clear();
-                Transition(list, s_TraceCounters.Get(), s_TraceCountersState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-                commands->ResourceBarrier(static_cast<UINT>(list.size()), list.data());
+                copyBarrier = CD3DX12_RESOURCE_BARRIER::Transition(s_TraceCounters.Get(), s_TraceCountersState,
+                                                                   D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                s_TraceCountersState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+                commands->ResourceBarrier(1, &copyBarrier);
             }
             if (hashBuild)
             {
-                // ML7：影レイが通ったライトを 8x8 タイルのハッシュへ（前フレームの分は確率的に減衰させて引き継ぐ）
-                UavBarrier(commands, {s_Samples.Get()});
+                // WorldTrace 直後の indirect() がすでに s_Samples の UAV バリアを発行済みのため、追加バリアは不要。
                 commands->SetPipelineState(s_BuildHash.Get());
                 commands->Dispatch(groupsX, groupsY, 1);
-                barriers.clear();
-                Transition(barriers, s_Hash[hashCurrent].Get(), s_HashState[hashCurrent],
-                           D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-                commands->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
                 s_HashDisplay = s_Hash[hashCurrent].Get();
                 s_HashIndex = hashPrevious;
                 s_HashValid = true;
                 s_HashLastFrame = s_FrameCounter;
             }
+            // Hash・Samples の読み取り遷移と GBuffer の復元遷移をまとめて 1 回のバリアにする。
             barriers.clear();
+            if (hashBuild)
+            {
+                Transition(barriers, s_Hash[hashCurrent].Get(), s_HashState[hashCurrent],
+                           D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+            }
             Transition(barriers, s_Samples.Get(), s_SamplesState, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-            commands->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
+            if (!accumulate)
+            {
+                for (UINT index = 0; index < kBuildGBufferCount; ++index)
+                {
+                    if (!gbuffer[index])
+                    {
+                        continue;
+                    }
+                    barriers.push_back(CD3DX12_RESOURCE_BARRIER::Transition(gbuffer[index], bothRead, gbufferRead));
+                }
+            }
+            if (!barriers.empty())
+            {
+                commands->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
+            }
         }
 
         // ---- 検証：リファレンスの保存と誤差の計測（累積は前フレームまでの平均）
@@ -767,17 +819,23 @@ class MegaLights final
             RunVerification(commands, slot, scene, gbufferTable, width, height);
         }
 
-        // GBuffer を元の状態へ
-        barriers.clear();
-        for (UINT index = 0; index < kBuildGBufferCount; ++index)
+        // GBuffer を元の状態へ（sampling && !accumulate の場合は上のバッチで遷移済み）
+        if (!sampling || accumulate)
         {
-            if (!gbuffer[index] || (!sampling && index != 2))
+            barriers.clear();
+            for (UINT index = 0; index < kBuildGBufferCount; ++index)
             {
-                continue;
+                if (!gbuffer[index] || (!sampling && index != 2))
+                {
+                    continue;
+                }
+                barriers.push_back(CD3DX12_RESOURCE_BARRIER::Transition(gbuffer[index], bothRead, gbufferRead));
             }
-            barriers.push_back(CD3DX12_RESOURCE_BARRIER::Transition(gbuffer[index], bothRead, gbufferRead));
+            if (!barriers.empty())
+            {
+                commands->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
+            }
         }
-        commands->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
 
         s_SlotBuilt[slot] = true;
         s_SlotSampled[slot] = sampling;
@@ -1010,7 +1068,9 @@ class MegaLights final
 
     static void BeginShade(ID3D12GraphicsCommandList* commands)
     {
-        vector<D3D12_RESOURCE_BARRIER> barriers;
+        static vector<D3D12_RESOURCE_BARRIER> barriers;
+        barriers.clear();
+        barriers.reserve(16);
         Transition(barriers, s_Raw.Get(), s_RawState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         if (!barriers.empty())
         {
@@ -1064,7 +1124,9 @@ class MegaLights final
         }
         s_Stats.DenoiserUsed = "自前 (SVGF)";
 
-        vector<D3D12_RESOURCE_BARRIER> barriers;
+        static vector<D3D12_RESOURCE_BARRIER> barriers;
+        barriers.clear();
+        barriers.reserve(16);
         for (UINT index = 0; index < 3; ++index)
         {
             if (gbuffer[index])
@@ -1396,7 +1458,9 @@ class MegaLights final
         };
 
         // 1) Raw → NRD 入力
-        vector<D3D12_RESOURCE_BARRIER> barriers;
+        static vector<D3D12_RESOURCE_BARRIER> barriers;
+        barriers.clear();
+        barriers.reserve(16);
         Transition(barriers, s_Raw.Get(), s_RawState, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         Transition(barriers, s_NrdNoisy.Get(), s_NrdNoisyState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         barriers.push_back(CD3DX12_RESOURCE_BARRIER::Transition(guides[2], pixelRead, bothRead));
@@ -2168,7 +2232,9 @@ class MegaLights final
     static void RunVerification(ID3D12GraphicsCommandList* commands, UINT slot, D3D12_GPU_VIRTUAL_ADDRESS scene,
                                 D3D12_GPU_DESCRIPTOR_HANDLE gbufferTable, UINT width, UINT height)
     {
-        vector<D3D12_RESOURCE_BARRIER> barriers;
+        static vector<D3D12_RESOURCE_BARRIER> barriers;
+        barriers.clear();
+        barriers.reserve(16);
         const D3D12_RESOURCE_STATES bothRead =
             D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
         // 現在の累積をリファレンスとして保存（前フレームまでの平均）
@@ -2447,6 +2513,10 @@ class MegaLights final
         {
             lights.clear();
         }
+        for (auto& written : s_SlotEntityMapWritten)
+        {
+            written.clear();
+        }
         s_OccludedFrames.clear();
         s_OccludedCount = 0;
         s_Readback.Reset();
@@ -2505,6 +2575,7 @@ class MegaLights final
     static inline ComPtr<ID3D12Resource> s_LightVisible;
     static inline D3D12_RESOURCE_STATES s_LightVisibleState = D3D12_RESOURCE_STATE_COMMON;
     static inline vector<EntityID> s_SlotLights[kFrames];
+    static inline vector<EntityID> s_SlotEntityMapWritten[kFrames];
     static inline vector<uint8_t> s_OccludedFrames;
     static inline UINT s_OccludedCount = 0;
     static inline ComPtr<ID3D12Resource> s_Samples, s_Accumulation, s_Reference, s_Partials;

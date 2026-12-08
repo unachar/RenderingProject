@@ -169,32 +169,27 @@ class Registry
         return stamp;
     }
 
-    // 複数型のクエリ結果。
-    // ・関係する型が変わった時だけ作り直す（無関係なコンポーネントの追加・削除では作り直さない）
-    // ・結果はEntityIDの昇順。追加・削除の履歴（swap-remove）に依存しない決定論的な反復順になる
-    // ・二重バッファ：反復中に同じクエリが作り直されても、直前に返した配列は壊さない
-    static CachedEntityList GetCachedEntities(uint32_t requiredMask)
+  public:
+    struct QueryCacheEntry
     {
-        struct QueryCacheEntry
-        {
-            uint64_t Stamp = UINT64_MAX;
-            uint32_t Current = 0;
-            vector<EntityID> Buffers[2];
-        };
+        uint64_t Stamp = UINT64_MAX;
+        uint32_t Current = 0;
+        vector<EntityID> Buffers[2];
+    };
 
+  private:
+    static QueryCacheEntry& GetOrCreateQueryCacheEntry(uint32_t requiredMask)
+    {
         static unordered_map<uint32_t, QueryCacheEntry> queryCache;
         if (queryCache.empty())
         {
             queryCache.reserve(64);
         }
+        return queryCache[requiredMask];
+    }
 
-        QueryCacheEntry& entry = queryCache[requiredMask];
-        const uint64_t stamp = MaskStamp(requiredMask);
-        if (entry.Stamp == stamp)
-        {
-            return &entry.Buffers[entry.Current];
-        }
-
+    static CachedEntityList RebuildQueryCacheEntry(QueryCacheEntry& entry, uint32_t requiredMask, uint64_t stamp)
+    {
         // 最も要素数の少ない型の一覧を起点にする
         uint32_t baseType = g_kMAX_COMPONENTS;
         size_t baseSize = SIZE_MAX;
@@ -216,22 +211,65 @@ class Registry
         {
             const auto& activeList = m_ActiveEntities[baseType];
             result.reserve(activeList.size());
-            const ComponentMask required(requiredMask);
+            const EntityData* entitiesData = m_Entities.data();
             for (EntityID entity : activeList)
             {
-                const EntityData& data = m_Entities[entity];
-                if (data.IsAlive && (data.Mask & required) == required)
+                const EntityData& data = entitiesData[entity];
+                const uint32_t maskBits = static_cast<uint32_t>(data.Mask.to_ulong());
+                if (data.IsAlive && (maskBits & requiredMask) == requiredMask)
                 {
                     result.push_back(entity);
                 }
             }
-            sort(result.begin(), result.end());
+            if (result.size() > 1)
+            {
+                sort(result.begin(), result.end());
+            }
         }
         entry.Stamp = stamp;
         return &result;
     }
 
+    // 複数型のクエリ結果。
+    // ・関係する型が変わった時だけ作り直す（無関係なコンポーネントの追加・削除では作り直さない）
+    // ・結果はEntityIDの昇順。追加・削除の履歴（swap-remove）に依存しない決定論的な反復順になる
+    // ・二重バッファ：反復中に同じクエリが作り直されても、直前に返した配列は壊さない
+    static CachedEntityList GetCachedEntities(uint32_t requiredMask)
+    {
+        QueryCacheEntry& entry = GetOrCreateQueryCacheEntry(requiredMask);
+        const uint64_t stamp = MaskStamp(requiredMask);
+        if (entry.Stamp == stamp)
+        {
+            return &entry.Buffers[entry.Current];
+        }
+        return RebuildQueryCacheEntry(entry, requiredMask, stamp);
+    }
+
   public:
+    static uint64_t GetTypeVersion(ComponentTypeID type)
+    {
+        if (type >= g_kMAX_COMPONENTS)
+        {
+            return 0;
+        }
+        return m_TypeVersion[type];
+    }
+
+    // テンプレート引数で型が静的に決まる呼び出し元（World::GetView<T...>() 等）向けの高速パス。
+    // unordered_map のハッシュ検索とビット走査ループを初回のみに抑え、以降は定数時間（数命令）で返す。
+    static CachedEntityList GetCachedEntitiesDirect(QueryCacheEntry& entry, uint32_t requiredMask, uint64_t stamp)
+    {
+        if (entry.Stamp == stamp)
+        {
+            return &entry.Buffers[entry.Current];
+        }
+        return RebuildQueryCacheEntry(entry, requiredMask, stamp);
+    }
+
+    static QueryCacheEntry& AcquireQueryCacheEntry(uint32_t requiredMask)
+    {
+        return GetOrCreateQueryCacheEntry(requiredMask);
+    }
     static void Init();
 
     static bool IsAlive(EntityID entity)

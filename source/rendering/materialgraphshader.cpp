@@ -3190,11 +3190,10 @@ namespace MaterialGraphSpecialization
             buffers.State = state;
         }
 
-        void UavBarrier(ID3D12GraphicsCommandList* list, PartitionBuffers& buffers)
+        void CountersUavBarrier(ID3D12GraphicsCommandList* list, PartitionBuffers& buffers)
         {
-            const D3D12_RESOURCE_BARRIER barriers[] = {CD3DX12_RESOURCE_BARRIER::UAV(buffers.Items.Get()),
-                                                       CD3DX12_RESOURCE_BARRIER::UAV(buffers.Counters.Get())};
-            list->ResourceBarrier(2, barriers);
+            const auto barrier = CD3DX12_RESOURCE_BARRIER::UAV(buffers.Counters.Get());
+            list->ResourceBarrier(1, &barrier);
         }
 
         PartitionBuffers& BuffersFor(Pipeline pipeline)
@@ -3291,7 +3290,7 @@ namespace MaterialGraphSpecialization
         BindPartition(list, plan, commands, count, buffers, capacity, countOffset);
         list->SetPipelineState(p.Clear.Get());
         list->Dispatch(1, 1, 1);
-        UavBarrier(list, buffers);
+        CountersUavBarrier(list, buffers);
         list->SetPipelineState(p.Commands.Get());
         list->Dispatch((capacity + 63) / 64, 1, 1);
         Transition(list, buffers, kPartitionRead);
@@ -3317,14 +3316,14 @@ namespace MaterialGraphSpecialization
         BindPartition(list, plan, visible, counters, buffers, capacity, countOffset);
         list->SetPipelineState(p.Clear.Get());
         list->Dispatch(1, 1, 1);
-        UavBarrier(list, buffers);
+        CountersUavBarrier(list, buffers);
         const uint32_t groups = (std::min)((capacity + 63) / 64, 65535u);
         list->SetPipelineState(p.MeshletCount.Get());
         list->Dispatch(groups, 1, 1);
-        UavBarrier(list, buffers);
+        CountersUavBarrier(list, buffers);
         list->SetPipelineState(p.MeshletPrefix.Get());
         list->Dispatch(1, 1, 1);
-        UavBarrier(list, buffers);
+        CountersUavBarrier(list, buffers);
         list->SetPipelineState(p.MeshletScatter.Get());
         list->Dispatch(groups, 1, 1);
         Transition(list, buffers, kPartitionRead);

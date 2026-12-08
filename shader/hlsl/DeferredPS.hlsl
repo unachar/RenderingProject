@@ -27,6 +27,10 @@ SamplerState g_SamplerState : register(s0);
 #include "DisplacementHeight.hlsli"
 #include "DisplacementDetail.hlsli"
 #endif
+#if defined(SHADER_GPU_DRIVEN)
+// チャンク Plane の色を、高さと同じ六角ストキャスティック・タイリングで読むために使う（include ガード付き）
+#include "DisplacementHeight.hlsli"
+#endif
 #if GEOMETRIC_SPECULAR_AA
 #include "GeometricSpecularAA.hlsli"
 #endif
@@ -142,8 +146,12 @@ float3 ApplySceneDisplacementNormal(uint materialID, uint instanceID, float3 nor
         bool runRealtime = realtimeWeight > 0.0f;
         bool quadShared = false;
 #ifdef DISPLACEMENT_REALTIME_QUAD_SHARING
-        // クアッドの 4 レーン（ヘルパーレーンを含む）で揃って評価し、隣の画素の高さとの差分で勾配を求める
-        quadShared = true;
+        // クアッドの 4 レーン（ヘルパーレーンを含む）で揃って評価し、隣の画素の高さとの差分で勾配を求める。
+        // ただしアップスケール時（内部解像度 < 表示解像度）は使わない。差分の間隔が内部解像度の 1 画素になり、
+        // 勾配が 2x2 クアッド単位でほぼ一定になるため、表示上は（2 / 解像度倍率）画素角のブロック状のジャギーになる
+        // （倍率 0.25 なら 8 画素）。そのときはレーンごとに表示画素の幅で 3 タップ評価する。
+        // グラフの一部の演算はハードウェアの微分を使うため、評価するかどうかはどちらの場合もクアッドで揃える。
+        quadShared = DisplacementResolutionScale(config) >= 0.999f;
         runRealtime = DisplacementQuadAny(runRealtime);
 #endif
         [branch] if (runRealtime)
@@ -204,7 +212,8 @@ float3 ApplySceneDisplacementNormal(uint materialID, uint instanceID, float3 nor
         }
         else
         {
-            const bool cubic = realtimeLod < 0.5f;
+            // 急斜面などで短軸だけテクセルが拡大される場合も、バイリニアの段差が見えるので双三次にする。
+            const bool cubic = realtimeLod < 0.5f || DisplacementTexelMagnified(detailLod, fineLod);
             float deltaScale = 1.0f;
             if (cubic)
             {
@@ -252,6 +261,135 @@ float3 ApplySceneDisplacementNormal(uint materialID, uint instanceID, float3 nor
     const float3 result = n - gradient;
     return dot(result, result) > 1e-12f ? normalize(result) : n;
 }
+#endif
+
+// UV 1 点ぶんの表面の材質（マテリアルグラフ + ベースのテクスチャ + アセットのパラメーター）
+struct SurfaceMaterialSample
+{
+    MaterialGraphVmOutput Graph;
+    uint GraphOwned;
+    float4 BaseColor;
+    float Metallic;
+    float Roughness;
+    float4 EmissionAO;
+};
+
+SurfaceMaterialSample SampleSurfaceMaterial(PSInput3D In, bool frontFace, float3 graphGeometryNormal,
+                                            AssetMaterialParameters assetMaterial, float2 materialUv, bool useTexture,
+                                            uint baseColorTexture, float metallic, float roughness)
+{
+    SurfaceMaterialSample result;
+    // マテリアルグラフの描画時評価（3D 位置で評価。GPU 駆動 / Visibility 解決でも同じ）。
+    // 入力は UV / 位置 / 法線だけなので先に評価し、グラフが上書きする値はベース側で計算しない
+    result.Graph = (MaterialGraphVmOutput)0;
+    [branch] if (MaterialGraphProgramSlot(assetMaterial) != 0u)
+    {
+        MaterialGraphVmInput graphInput;
+        graphInput.FaceSign = frontFace ? 1.0f : -1.0f;
+        graphInput.DepthSeparation = 1e20f;
+        graphInput.WorldPos = In.WorldPos;
+        graphInput.PixelPos = In.Position.xy;
+#ifdef SHADER_GPU_DRIVEN
+        GPUInstanceData graphInstance = gSceneInstances[In.InstanceID];
+        MaterialGraphSetObject(graphInput, graphInstance.World, graphInstance.LocalCenter.xyz,
+                               graphInstance.LocalExtents.xyz, graphInstance.Entity, graphInstance.Entity != 0xFFFFFFFFu);
+        graphInput.MatterProperties = graphInstance.ScienceProperties;
+#else
+        MaterialGraphSetObject(graphInput, World, ObjectBoundsCenter.xyz,
+                               ObjectBoundsExtents.w > 0.5f ? ObjectBoundsExtents.xyz : float3(0, 0, 0),
+                               (uint)ObjectBoundsCenter.w, ObjectBoundsExtents.w > 0.5f || ObjectBoundsCenter.w > 0.5f);
+#endif
+        graphInput.Normal = graphGeometryNormal;
+        graphInput.CameraPos = In.CameraPos;
+        graphInput.UV = materialUv;
+        graphInput.VertexColor = In.Diffuse;
+#ifndef SHADER_VISIBILITY_RESOLVE
+        g_MaterialGraphClipThreshold = assetMaterial.Surface.w; // 専用シェーダーのマスクの早期切り抜き
+#endif
+        result.Graph = EvaluateMaterialGraphVm(MaterialGraphProgramSlot(assetMaterial), graphInput, g_SamplerState);
+    }
+    result.GraphOwned = MaterialGraphOwnedOutputs(result.Graph, assetMaterial);
+    float4 baseColor = float4(In.Diffuse.rgb, 1.0f);
+    if (assetMaterial.Surface.z > 0.5f)
+    {
+        baseColor = float4(1, 1, 1, 1);
+    }
+    // グラフが色を上書きする（不透明）ときは、ベースのテクスチャを読まない
+    if (useTexture && (result.GraphOwned & 1u) == 0u)
+    {
+#ifdef SHADER_GPU_DRIVEN
+#ifdef SHADER_VISIBILITY_RESOLVE
+        baseColor *= SampleMaterialGradCommon(LoadMaterialTexture(SceneTextureIndex(baseColorTexture)), g_SamplerState, materialUv, VisibilityUvDx, VisibilityUvDy);
+#else
+        baseColor *= SampleMaterialBiasCommon(LoadMaterialTexture(SceneTextureIndex(baseColorTexture)), g_SamplerState, materialUv);
+#endif
+#else
+        baseColor *= SampleMaterialBiasCommon(g_Texture, g_SamplerState, materialUv);
+#endif
+    }
+
+    result.Metallic = metallic;
+    result.Roughness = roughness;
+    ApplyAssetMaterial(assetMaterial, materialUv, g_SamplerState, baseColor, result.Metallic, result.Roughness,
+                       result.EmissionAO, result.GraphOwned);
+    ApplyMaterialGraphSurface(result.Graph, assetMaterial, baseColor, result.Metallic, result.Roughness,
+                              result.EmissionAO);
+    result.BaseColor = baseColor;
+    return result;
+}
+
+#ifdef SHADER_GPU_DRIVEN
+// チャンク Plane の材質を読む UV。高さ（DisplacementHeight.hlsli の六角ストキャスティック・タイリング）と同じセル・
+// 同じ変換・同じ重みで読む。タイルの UV（0〜1）のまま読むと、タイルごとに同じ模様が並び、地形の形ともずれる
+struct ChunkSurfaceCells
+{
+    bool Enabled;
+    uint Dominant;
+    float3 Weights;
+    float2 WorldUv;
+    int2 Cell[3];
+    float2 Uv[3];
+    float2 BasisU[3];
+    float2 BasisV[3];
+};
+
+ChunkSurfaceCells EvaluateChunkSurfaceCells(GPUInstanceData instance, float2 uv)
+{
+    ChunkSurfaceCells cells = (ChunkSurfaceCells)0;
+    cells.Enabled = (instance.Flags & GPU_INSTANCE_CHUNK_PLANE) != 0u;
+    if (!cells.Enabled)
+    {
+        return cells;
+    }
+    const float2 worldUv = uv + GpuInstanceChunkUvOffset(instance);
+    const DisplacementHexState state = DisplacementEvaluateHex(worldUv);
+    cells.Weights = state.SharpWeights;
+    cells.WorldUv = worldUv;
+    cells.Cell[0] = state.Cell1;
+    cells.Cell[1] = state.Cell2;
+    cells.Cell[2] = state.Cell3;
+    [unroll] for (uint c = 0; c < 3; ++c)
+    {
+        DisplacementCellBasis(worldUv, cells.Cell[c], cells.Uv[c], cells.BasisU[c], cells.BasisV[c]);
+    }
+    cells.Dominant = cells.Weights.x >= cells.Weights.y && cells.Weights.x >= cells.Weights.z ? 0u
+                     : (cells.Weights.y >= cells.Weights.z ? 1u : 2u);
+    return cells;
+}
+
+#if !defined(SHADER_VISIBILITY_RESOLVE)
+int2 ChunkCellMin(int2 a, int2 b)
+{
+    return (b.x < a.x || (b.x == a.x && b.y < a.y)) ? b : a;
+}
+
+// クアッドの 4 画素の候補セルのうち最小のもの（結果はクアッド内で揃う）
+int2 ChunkQuadMinCell(int2 cell)
+{
+    cell = ChunkCellMin(cell, QuadReadAcrossX(cell));
+    return ChunkCellMin(cell, QuadReadAcrossY(cell));
+}
+#endif
 #endif
 
 GBufferOutput ShadeGBuffer(PSInput3D In, bool frontFace)
@@ -327,62 +465,125 @@ GBufferOutput ShadeGBuffer(PSInput3D In, bool frontFace)
     // SNI ヘッドマスク: materialPartId + 100.0f でエンコードされている
     float headMask = step(100.0f, materialPartId);
     materialPartId = materialPartId - headMask * 100.0f;
-    // マテリアルグラフの描画時評価（3D 位置で評価。GPU 駆動 / Visibility 解決でも同じ）。
-    // 入力は UV / 位置 / 法線だけなので先に評価し、グラフが上書きする値はベース側で計算しない
     float3 graphGeometryNormal = In.Normal.xyz * ((FlipNormal != 0) ? -1.0f : 1.0f);
-    MaterialGraphVmOutput materialGraph = (MaterialGraphVmOutput)0;
-    [branch] if (MaterialGraphProgramSlot(assetMaterial) != 0u)
-    {
-        MaterialGraphVmInput graphInput;
-        graphInput.FaceSign = frontFace ? 1.0f : -1.0f;
-        graphInput.DepthSeparation = 1e20f;
-        graphInput.WorldPos = In.WorldPos;
-        graphInput.PixelPos = In.Position.xy;
 #ifdef SHADER_GPU_DRIVEN
-        GPUInstanceData graphInstance = gSceneInstances[In.InstanceID];
-        MaterialGraphSetObject(graphInput, graphInstance.World, graphInstance.LocalCenter.xyz,
-                               graphInstance.LocalExtents.xyz, graphInstance.Entity, graphInstance.Entity != 0xFFFFFFFFu);
-        graphInput.MatterProperties = graphInstance.ScienceProperties;
+    const uint baseColorTexture = metadata.x;
 #else
-        MaterialGraphSetObject(graphInput, World, ObjectBoundsCenter.xyz,
-                               ObjectBoundsExtents.w > 0.5f ? ObjectBoundsExtents.xyz : float3(0, 0, 0),
-                               (uint)ObjectBoundsCenter.w, ObjectBoundsExtents.w > 0.5f || ObjectBoundsCenter.w > 0.5f);
+    const uint baseColorTexture = 0u; // CPU 経路は g_Texture を読む
 #endif
-        graphInput.Normal = graphGeometryNormal;
-        graphInput.CameraPos = In.CameraPos;
-        graphInput.UV = materialUv;
-        graphInput.VertexColor = In.Diffuse;
-#ifndef SHADER_VISIBILITY_RESOLVE
-        g_MaterialGraphClipThreshold = assetMaterial.Surface.w; // 専用シェーダーのマスクの早期切り抜き
-#endif
-        materialGraph = EvaluateMaterialGraphVm(MaterialGraphProgramSlot(assetMaterial), graphInput, g_SamplerState);
-    }
-    const uint graphOwned = MaterialGraphOwnedOutputs(materialGraph, assetMaterial);
-    float4 baseColor = float4(In.Diffuse.rgb, 1.0f);
-    if (assetMaterial.Surface.z > 0.5f)
-    {
-        baseColor = float4(1, 1, 1, 1);
-    }
-    // グラフが色を上書きする（不透明）ときは、ベースのテクスチャを読まない
-    if (UseTexture != 0 && (graphOwned & 1u) == 0u)
-    {
+    SurfaceMaterialSample surfaceSample = (SurfaceMaterialSample)0;
 #ifdef SHADER_GPU_DRIVEN
+    const ChunkSurfaceCells chunkCells = EvaluateChunkSurfaceCells(gSceneInstances[In.InstanceID], materialUv);
+    [branch] if (chunkCells.Enabled)
+    {
+        // チャンク Plane：寄与のあるセルごとに材質を読み、高さと同じ重みで混ぜる（ほとんどの画素は 1 セルだけ）。
+        // 法線など混ぜられない出力は、いちばん重いセルのものを使う
 #ifdef SHADER_VISIBILITY_RESOLVE
-        baseColor *= SampleMaterialGradCommon(LoadMaterialTexture(SceneTextureIndex(metadata.x)), g_SamplerState, materialUv, VisibilityUvDx, VisibilityUvDy);
-#else
-        baseColor *= SampleMaterialBiasCommon(LoadMaterialTexture(SceneTextureIndex(metadata.x)), g_SamplerState, materialUv);
+        const float2 tileUvDx = VisibilityUvDx;
+        const float2 tileUvDy = VisibilityUvDy;
 #endif
+        float weightSum = 0.0f;
+#if !defined(SHADER_VISIBILITY_RESOLVE)
+        // ラスター：グラフとテクスチャは画面微分（2x2 クアッドの差分）を使うので、クアッドの 4 画素が同じセルを
+        // 同じ変換で評価する。セルの並び（Cell1〜3）は六角格子の三角形ごとに入れ替わるため、スロット番号で揃えると
+        // 三角形の境目で隣の画素が別のセルを指し、微分が跳ねて平均色の細い直線（継ぎ目）が出ていた。
+        // 1 回の評価で 1 セル：まだ評価していない寄与のあるセルの最小値をクアッドで選び、持っている画素だけが混ぜる
+        uint done = 0u; // 評価済みのスロット（ビット）
+        // [loop]：材質の評価（グラフ全体）を展開しない（シェーダーの肥大化とレジスタ圧迫を防ぐ）
+        [loop] for (uint pass = 0; pass < 6; ++pass)
+        {
+            bool hasCandidate = false;
+            int2 candidate = int2(0x7fffffff, 0x7fffffff);
+            [unroll] for (uint s = 0; s < 3; ++s)
+            {
+                if (!hasCandidate && (done & (1u << s)) == 0u && chunkCells.Weights[s] > 0.0f)
+                {
+                    candidate = chunkCells.Cell[s];
+                    hasCandidate = true;
+                }
+            }
+            if (!DisplacementQuadAny(hasCandidate))
+            {
+                break;
+            }
+            const int2 cell = ChunkQuadMinCell(candidate);
+            float weight = 0.0f;
+            bool dominant = false;
+            [unroll] for (uint m = 0; m < 3; ++m)
+            {
+                if ((done & (1u << m)) == 0u && all(chunkCells.Cell[m] == cell))
+                {
+                    weight += chunkCells.Weights[m];
+                    dominant = dominant || m == chunkCells.Dominant;
+                    done |= 1u << m;
+                }
+            }
+            const SurfaceMaterialSample cellSample = SampleSurfaceMaterial(
+                In, frontFace, graphGeometryNormal, assetMaterial, DisplacementCellSampleUv(chunkCells.WorldUv, cell),
+                UseTexture != 0, baseColorTexture, mMetallic, mRoughness);
+            surfaceSample.BaseColor += cellSample.BaseColor * weight;
+            surfaceSample.Metallic += cellSample.Metallic * weight;
+            surfaceSample.Roughness += cellSample.Roughness * weight;
+            surfaceSample.EmissionAO += cellSample.EmissionAO * weight;
+            weightSum += weight;
+            if (dominant)
+            {
+                surfaceSample.Graph = cellSample.Graph;
+                surfaceSample.GraphOwned = cellSample.GraphOwned;
+            }
+        }
 #else
-        baseColor *= SampleMaterialBiasCommon(g_Texture, g_SamplerState, materialUv);
+        // Visibility 解決（コンピュート）：微分は明示的に渡すので、画素ごとにセルを評価してよい
+        [loop] for (uint c = 0; c < 3; ++c)
+        {
+            const float weight = chunkCells.Weights[c];
+            [branch] if (weight > 0.0f)
+            {
+                // セルの UV はタイルの UV の 1 次変換なので、微分も同じ基底で変換する
+                VisibilityUvDx = chunkCells.BasisU[c] * tileUvDx.x + chunkCells.BasisV[c] * tileUvDx.y;
+                VisibilityUvDy = chunkCells.BasisU[c] * tileUvDy.x + chunkCells.BasisV[c] * tileUvDy.y;
+                const SurfaceMaterialSample cellSample = SampleSurfaceMaterial(
+                    In, frontFace, graphGeometryNormal, assetMaterial, chunkCells.Uv[c], UseTexture != 0,
+                    baseColorTexture, mMetallic, mRoughness);
+                surfaceSample.BaseColor += cellSample.BaseColor * weight;
+                surfaceSample.Metallic += cellSample.Metallic * weight;
+                surfaceSample.Roughness += cellSample.Roughness * weight;
+                surfaceSample.EmissionAO += cellSample.EmissionAO * weight;
+                weightSum += weight;
+                if (c == chunkCells.Dominant)
+                {
+                    surfaceSample.Graph = cellSample.Graph;
+                    surfaceSample.GraphOwned = cellSample.GraphOwned;
+                }
+            }
+        }
+#endif
+        // 重みの合計で割り戻す（評価の上限に達してセルを取りこぼしても暗くならない）
+        if (weightSum > 0.0f)
+        {
+            const float inverse = 1.0f / weightSum;
+            surfaceSample.BaseColor *= inverse;
+            surfaceSample.Metallic *= inverse;
+            surfaceSample.Roughness *= inverse;
+            surfaceSample.EmissionAO *= inverse;
+        }
+#ifdef SHADER_VISIBILITY_RESOLVE
+        VisibilityUvDx = tileUvDx;
+        VisibilityUvDy = tileUvDy;
 #endif
     }
-
-    float assetMetallic = mMetallic;
-    float assetRoughness = mRoughness;
-    float4 assetEmissionAO;
-    ApplyAssetMaterial(assetMaterial, materialUv, g_SamplerState, baseColor, assetMetallic, assetRoughness,
-                       assetEmissionAO, graphOwned);
-    ApplyMaterialGraphSurface(materialGraph, assetMaterial, baseColor, assetMetallic, assetRoughness, assetEmissionAO);
+    else
+#endif
+    {
+        surfaceSample = SampleSurfaceMaterial(In, frontFace, graphGeometryNormal, assetMaterial, materialUv, UseTexture != 0,
+                                        baseColorTexture, mMetallic, mRoughness);
+    }
+    const MaterialGraphVmOutput materialGraph = surfaceSample.Graph;
+    const uint graphOwned = surfaceSample.GraphOwned;
+    float4 baseColor = surfaceSample.BaseColor;
+    float assetMetallic = surfaceSample.Metallic;
+    float assetRoughness = surfaceSample.Roughness;
+    float4 assetEmissionAO = surfaceSample.EmissionAO;
 #if !defined(SHADER_VISIBILITY_RESOLVE) && !defined(SHADER_NATIVE_OPAQUE_NO_DISCARD)
     clip(baseColor.a - 0.01f);
 #endif

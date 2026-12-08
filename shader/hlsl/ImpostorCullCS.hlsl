@@ -22,16 +22,19 @@ cbuffer ImpostorCullConstants : register(b0)
     uint2 Padding;
 };
 
-[numthreads(64, 1, 1)] void main(uint3 id : SV_DispatchThreadID) {
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
     if (id.x >= CandidateCount)
     {
         return;
     }
-    uint4 candidate = Candidates[id.x];
+
+    const uint4 candidate = Candidates[id.x];
     uint replacedSlot = 0xffffffffu;
-    [loop] for (uint i = 0; i < candidate.y; ++i)
+    [loop] for (uint i = 0u; i < candidate.y; ++i)
     {
-        uint slot = CandidateSlots[candidate.x + i];
+        const uint slot = CandidateSlots[candidate.x + i];
         if (slot < SlotCount && VisibilityResult[slot].w == 4u)
         {
             replacedSlot = slot;
@@ -42,9 +45,28 @@ cbuffer ImpostorCullConstants : register(b0)
     {
         return; // 近距離（メッシュで描画）または視錐台・オクルージョンで不可視
     }
-    uint index = 0;
-    ImpostorArgs.InterlockedAdd(candidate.z * 16u + 4u, 1u, index);
-    if (index < GroupCapacity[candidate.z])
+
+    // Coalesce global atomic increments per unique impostor group across active wave lanes.
+    const uint groupId = candidate.z;
+    uint index = 0u;
+    [loop] for (;;)
+    {
+        const uint activeGroup = WaveReadLaneFirst(groupId);
+        if (groupId == activeGroup)
+        {
+            const uint waveCount = WaveActiveCountBits(true);
+            const uint laneOffset = WavePrefixCountBits(true);
+            uint waveBase = 0u;
+            if (WaveIsFirstLane())
+            {
+                ImpostorArgs.InterlockedAdd(activeGroup * 16u + 4u, waveCount, waveBase);
+            }
+            index = WaveReadLaneFirst(waveBase) + laneOffset;
+            break;
+        }
+    }
+
+    if (index < GroupCapacity[groupId])
     {
         ImpostorInstance instance;
         instance.World = SceneInstances[replacedSlot].World;

@@ -27,11 +27,7 @@ namespace SceneHierarchy
 
     inline std::vector<EntityID> Entities()
     {
-        std::vector<EntityID> entities;
-        ComponentManager::ForEachComponent<TransformComponent>([&](EntityID entity, TransformComponent&) {
-            entities.push_back(entity);
-        });
-        return entities;
+        return ComponentManager::GetDenseEntities<TransformComponent>();
     }
 
     inline void ResetParentFrame(EntityID entity)
@@ -60,8 +56,9 @@ namespace SceneHierarchy
 
     inline void Update()
     {
+        // DenseEntities を直接渡し、毎フレームの vector コピーを省く。
         EntityHierarchy::UpdateTransforms(
-            Entities(),
+            ComponentManager::GetDenseEntities<TransformComponent>(),
             [](EntityID entity) -> TransformComponent& {
                 return ComponentManager::GetComponentUnchecked<TransformComponent>(entity);
             },

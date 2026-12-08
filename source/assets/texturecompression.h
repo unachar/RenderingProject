@@ -65,6 +65,8 @@ namespace TextureCompression
     bool TryLoadCached(uint64_t cacheKey, DirectX::TexMetadata& metadata, DirectX::ScratchImage& image);
     // BC 圧縮の対象になる画像か（4 の倍数サイズの 2D・非 HDR・未圧縮）。
     bool IsCompressible(const DirectX::TexMetadata& metadata);
+    // 用途も考慮した判定。16bit 以上の SingleChannel（高さマップ）は精度を保つため圧縮しない。
+    bool IsCompressible(const DirectX::TexMetadata& metadata, TextureUsage usage);
     // ミップ生成済みの画像をその場で BC 圧縮し、キャッシュへ保存する。圧縮対象外なら false（画像は不変）。
     bool CompressAndCache(uint64_t cacheKey, TextureUsage usage, DirectX::TexMetadata& metadata,
                           DirectX::ScratchImage& image);

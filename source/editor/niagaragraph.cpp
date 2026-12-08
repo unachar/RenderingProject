@@ -1,6 +1,8 @@
 ﻿#include "pch.h"
 #include "niagaragraph.h"
 #include "graphvisuals.h"
+#include "graphui.h"
+#include <unordered_map>
 #include <unordered_set>
 #include "../../External/imgui-node-editor/imgui_node_editor.h"
 #include <imgui.h>
@@ -10,59 +12,67 @@ namespace NiagaraGraph
 {
     namespace Nodes = ax::NodeEditor;
 
-    bool Draw(Niagara::Module& module, Nodes::EditorContext* context, std::string& diagnostic)
+    const ImVec4 kOutputColor{0.95f, 0.72f, 0.32f, 1.0f}; // シミュレーション出力の色
+
+    bool Draw(Niagara::Module& module, Nodes::EditorContext* context, std::string& diagnostic, ViewState& view)
     {
         bool changed = false;
         Nodes::SetCurrentEditor(context);
-        if (ImGui::Button("ノードを追加"))
+        static char paletteSearch[64]{};
+        static ImVec2 addPosition{};
+        bool openPalette = false;
+        bool paletteAtCenter = false; // ツールバーから開いたときは画面の中央に置く
         {
-            ImGui::OpenPopup("NiagaraNodePalette");
-        }
-        if (ImGui::BeginPopup("NiagaraNodePalette"))
-        {
-            for (const auto& definition : MaterialGraph::Definitions())
+            GraphUI::ToolbarScope toolbar;
+            if (ImGui::Button("+ ノード"))
             {
-                if (!Niagara::SupportsGraphNode(definition.Kind))
+                openPalette = true;
+                paletteAtCenter = true;
+            }
+            ImGui::SetItemTooltip("ノードを追加（キャンバスの右クリック / Tab でも開きます）");
+            GraphUI::ContinueToolbar();
+            if (ImGui::Button("選択ノードを出力に"))
+            {
+                Nodes::NodeId selected;
+                if (Nodes::GetSelectedNodes(&selected, 1) == 1)
                 {
-                    continue;
-                }
-                if (ImGui::MenuItem(definition.Name))
-                {
-                    const auto id = module.Graph.AddNode(definition.Kind, 40.0f, 40.0f);
-                    Nodes::SetNodePosition(Nodes::NodeId(id), {40.0f, 40.0f});
-                    changed = true;
+                    if (const auto* node = module.Graph.FindNode(selected.Get()); node && node->OutputPin != 0)
+                    {
+                        module.OutputPin = node->OutputPin;
+                        changed = true;
+                    }
                 }
             }
-            ImGui::EndPopup();
+            ImGui::SetItemTooltip("選んだノードの出力を、このモジュールのシミュレーション出力にします");
+            ImGui::SameLine();
+            ImGui::AlignTextToFramePadding();
+            GraphUI::HelpMarker("使える入力:\n"
+                                "World Position: 粒子位置\n"
+                                "Time: システム時刻\n"
+                                "Particles.NormalizedAge: 寿命比率\n"
+                                "パラメーター: 名前で参照");
         }
-        ImGui::SameLine();
-        if (ImGui::Button("全体を表示"))
-        {
-            Nodes::NavigateToContent();
-        }
-        ImGui::SameLine();
-        if (ImGui::Button("選択ノードを出力に"))
-        {
-            Nodes::NodeId selected;
-            if (Nodes::GetSelectedNodes(&selected, 1) == 1)
-            {
-                if (const auto* node = module.Graph.FindNode(selected.Get()); node && node->OutputPin != 0)
-                {
-                    module.OutputPin = node->OutputPin;
-                    changed = true;
-                }
-            }
-        }
-        ImGui::TextDisabled(
-            "World Position: 粒子位置 / Time: システム時刻 / Particles.NormalizedAge: 寿命比率 / パラメーター: 名前で参照");
-        std::unordered_set<uint64_t> connected;
+        // 毎フレームのハッシュテーブル確保と線形リンク走査を避けるため、作業用マップを再利用する
+        static std::unordered_set<uint64_t> connected;
+        static std::unordered_map<uint64_t, const MaterialGraphLink*> inputLinkMap;
+        connected.clear();
+        inputLinkMap.clear();
         for (const auto& link : module.Graph.Links)
         {
             connected.insert(link.SourcePin);
             connected.insert(link.TargetPin);
+            inputLinkMap[link.TargetPin] = &link;
         }
         GraphVisuals::PushCanvasStyle();
-        Nodes::Begin("NiagaraModuleCanvas", {0, (std::max)(120.0f, ImGui::GetContentRegionAvail().y)});
+        const ImVec2 canvasScreenMin = ImGui::GetCursorScreenPos();
+        const ImVec2 canvasAvail = ImGui::GetContentRegionAvail();
+        const float canvasHeight = (std::max)(120.0f, canvasAvail.y);
+        const ImVec2 canvasScreenMax(canvasScreenMin.x + (std::max)(canvasAvail.x, 1.0f),
+                                     canvasScreenMin.y + canvasHeight);
+        Nodes::Begin("NiagaraModuleCanvas", {0, canvasHeight});
+        const bool canvasHovered = ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows);
+        const ImVec2 canvasVisibleMin = Nodes::ScreenToCanvas(canvasScreenMin);
+        const ImVec2 canvasVisibleMax = Nodes::ScreenToCanvas(canvasScreenMax);
         for (auto& node : module.Graph.Nodes)
         {
             if (node.Kind == MaterialNodeKind::Output)
@@ -70,6 +80,14 @@ namespace NiagaraGraph
                 continue;
             }
             const auto& definition = MaterialGraph::Definition(node.Kind);
+            const bool simulationOutput =
+                module.OutputPin == node.OutputPin ||
+                std::find(node.SplitPins.begin(), node.SplitPins.end(), module.OutputPin) != node.SplitPins.end();
+            if (simulationOutput)
+            {
+                Nodes::PushStyleColor(Nodes::StyleColor_NodeBorder, kOutputColor);
+                Nodes::PushStyleVar(Nodes::StyleVar_NodeBorderWidth, 2.0f);
+            }
             ImGui::PushID(static_cast<int>(node.Id));
             Nodes::BeginNode(Nodes::NodeId(node.Id));
             const ImVec2 start = ImGui::GetCursorScreenPos();
@@ -88,10 +106,18 @@ namespace NiagaraGraph
                 Nodes::EndPin();
             }
             ImGui::Dummy({width, 4});
-            if (module.OutputPin == node.OutputPin ||
-                std::find(node.SplitPins.begin(), node.SplitPins.end(), module.OutputPin) != node.SplitPins.end())
+            if (simulationOutput)
             {
-                ImGui::TextColored({0.95f, 0.72f, 0.32f, 1}, "シミュレーション出力");
+                // バッジ：出力の色の角丸の帯に文字
+                const ImVec2 badgeMin = ImGui::GetCursorScreenPos();
+                const char* badge = "● シミュレーション出力";
+                const ImVec2 textSize = ImGui::CalcTextSize(badge);
+                ImGui::GetWindowDrawList()->AddRectFilled(
+                    badgeMin, {badgeMin.x + textSize.x + 10, badgeMin.y + textSize.y + 2},
+                    ImGui::ColorConvertFloat4ToU32({kOutputColor.x, kOutputColor.y, kOutputColor.z, 0.22f}), 3.0f);
+                ImGui::SetCursorScreenPos({badgeMin.x + 5, badgeMin.y + 1});
+                ImGui::TextColored(kOutputColor, "%s", badge);
+                ImGui::Dummy({0, 2});
             }
             const bool parameter =
                 node.Kind == MaterialNodeKind::ScalarParameter || node.Kind == MaterialNodeKind::VectorParameter ||
@@ -120,7 +146,12 @@ namespace NiagaraGraph
                 if (index < node.InputPins.size())
                 {
                     const auto pin = node.InputPins[index];
-                    const auto* link = module.Graph.RawInputLink(pin);
+                    const MaterialGraphLink* link = nullptr;
+                    const auto linkIter = inputLinkMap.find(pin);
+                    if (linkIter != inputLinkMap.end())
+                    {
+                        link = linkIter->second;
+                    }
                     const bool component =
                         MaterialGraph::IsComponentConstant(node.Kind) && node.Kind != MaterialNodeKind::Constant;
                     const auto type =
@@ -177,8 +208,23 @@ namespace NiagaraGraph
             }
             ImGui::Dummy({width, 6});
             Nodes::EndNode();
-            GraphVisuals::DrawHeader(Nodes::NodeId(node.Id), headerBottom, GraphVisuals::Category(node.Kind).Color);
-            const auto position = Nodes::GetNodePosition(Nodes::NodeId(node.Id));
+            if (simulationOutput)
+            {
+                Nodes::PopStyleVar();
+                Nodes::PopStyleColor();
+            }
+            const Nodes::NodeId nodeId(node.Id);
+            const auto position = Nodes::GetNodePosition(nodeId);
+            const auto nodeSize = Nodes::GetNodeSize(nodeId);
+            const float cullMargin = 24.0f;
+            const bool nodeVisible = position.x + nodeSize.x + cullMargin >= canvasVisibleMin.x &&
+                                     position.x - cullMargin <= canvasVisibleMax.x &&
+                                     position.y + nodeSize.y + cullMargin >= canvasVisibleMin.y &&
+                                     position.y - cullMargin <= canvasVisibleMax.y;
+            if (nodeVisible)
+            {
+                GraphVisuals::DrawHeader(nodeId, headerBottom, GraphVisuals::Category(node.Kind).Color);
+            }
             if (position.x != node.Position[0] || position.y != node.Position[1])
             {
                 node.Position = {position.x, position.y};
@@ -186,12 +232,33 @@ namespace NiagaraGraph
             }
             ImGui::PopID();
         }
+        static std::unordered_set<uint64_t> selectedNodes;
+        selectedNodes.clear();
+        if (const int selectedCount = Nodes::GetSelectedObjectCount(); selectedCount > 0)
+        {
+            std::vector<Nodes::NodeId> selection(static_cast<size_t>(selectedCount));
+            const int nodes = Nodes::GetSelectedNodes(selection.data(), selectedCount);
+            for (int i = 0; i < nodes; ++i)
+            {
+                selectedNodes.insert(static_cast<uint64_t>(selection[i].Get()));
+            }
+        }
         for (const auto& link : module.Graph.Links)
         {
-            const auto color =
+            auto color =
                 ImGui::ColorConvertU32ToFloat4(GraphVisuals::TypeColor(module.Graph.PinOutputType(link.SourcePin)));
+            float thickness = 2.0f;
+            if (!selectedNodes.empty())
+            {
+                const auto* source = module.Graph.FindPinNode(link.SourcePin);
+                const auto* target = module.Graph.FindPinNode(link.TargetPin);
+                const bool adjacent = (source && selectedNodes.contains(source->Id)) ||
+                                      (target && selectedNodes.contains(target->Id));
+                color.w = adjacent ? 1.0f : 0.18f;
+                thickness = adjacent ? 3.0f : 1.75f;
+            }
             Nodes::Link(Nodes::LinkId(link.Id), Nodes::PinId(link.SourcePin), Nodes::PinId(link.TargetPin), color,
-                        2.0f);
+                        thickness);
         }
         if (Nodes::BeginCreate())
         {
@@ -250,7 +317,37 @@ namespace NiagaraGraph
         }
         Nodes::EndDelete();
         static Nodes::PinId contextPin;
+        if (Nodes::ShowBackgroundContextMenu())
+        {
+            openPalette = true;
+        }
+        const auto& io = ImGui::GetIO();
+        if (canvasHovered && !io.WantTextInput && !io.KeyCtrl && !io.KeyShift && !io.KeyAlt &&
+            ImGui::IsKeyPressed(ImGuiKey_Tab, false))
+        {
+            openPalette = true;
+        }
         Nodes::Suspend();
+        if (openPalette)
+        {
+            const ImVec2 center((canvasScreenMin.x + canvasScreenMax.x) * 0.5f, (canvasScreenMin.y + canvasScreenMax.y) * 0.5f);
+            addPosition = Nodes::ScreenToCanvas(paletteAtCenter ? center : ImGui::GetMousePos());
+            paletteSearch[0] = '\0';
+            ImGui::OpenPopup("NiagaraNodePalette");
+        }
+        if (ImGui::BeginPopup("NiagaraNodePalette"))
+        {
+            MaterialNodeKind kind{};
+            if (GraphUI::NodePalette(paletteSearch, sizeof(paletteSearch),
+                                     [](MaterialNodeKind candidate) { return Niagara::SupportsGraphNode(candidate); }, kind))
+            {
+                const auto id = module.Graph.AddNode(kind, addPosition.x, addPosition.y);
+                Nodes::SetNodePosition(Nodes::NodeId(id), addPosition);
+                changed = true;
+                ImGui::CloseCurrentPopup();
+            }
+            ImGui::EndPopup();
+        }
         if (Nodes::ShowPinContextMenu(&contextPin))
         {
             ImGui::OpenPopup("NiagaraPinMenu");
@@ -309,6 +406,28 @@ namespace NiagaraGraph
         }
         Nodes::Resume();
         Nodes::End();
+        // キャンバスの上に重ねる操作ボタンとミニマップ（ノードより前に出すため End の後に描く）
+        switch (GraphUI::CanvasOverlay(canvasScreenMin, canvasScreenMax, view.ShowMinimap, view.Maximized))
+        {
+            case GraphUI::OverlayAction::Frame:
+                Nodes::NavigateToContent();
+                break;
+            case GraphUI::OverlayAction::ToggleMinimap:
+                view.ShowMinimap = !view.ShowMinimap;
+                break;
+            case GraphUI::OverlayAction::ToggleMaximize:
+                view.Maximized = !view.Maximized;
+                break;
+            case GraphUI::OverlayAction::None:
+                break;
+        }
+        if (view.ShowMinimap)
+        {
+            GraphUI::Minimap(canvasScreenMin, canvasScreenMax, [&module](uint64_t id) {
+                const auto* node = module.Graph.FindNode(id);
+                return node ? GraphVisuals::Category(node->Kind).Color : 0u;
+            });
+        }
         Nodes::PopStyleColor(6);
         Nodes::SetCurrentEditor(nullptr);
         return changed;

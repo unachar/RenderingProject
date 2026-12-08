@@ -98,7 +98,8 @@ namespace MaterialGraphEval
         TextureSampler m_Sampler;
         Context m_Context;
         std::vector<Value> m_Memo;
-        std::vector<uint8_t> m_Done;
+        std::vector<uint32_t> m_Done;
+        uint32_t m_EvalStamp = 2;
         std::unique_ptr<Evaluator> m_Child; // 差分用（UV をずらした評価）。必要になったときだけ作る
         int m_Level = 0;
     };

@@ -46,12 +46,71 @@ namespace Science
         // 隣との高さの差が安息角の高さ差を超えた分を、超過の大きさに比例して低い隣へ配る。
         // 配る総量は「最も急な隣への超過 × ThermalRate」に抑え、1 回で逆転しないようにする。
         const double talus = std::tan(settings.TalusAngleDegrees * Units::Pi / 180.0) * m_CellMeters;
+        const size_t stride = static_cast<size_t>(m_Width);
+        const double* heights = m_Height.data();
+        double* deltas = m_Delta.data();
         std::fill(m_Delta.begin(), m_Delta.end(), 0.0);
         for (int y = 0; y < m_Depth; ++y)
         {
+            const bool interiorY = y > 0 && y + 1 < m_Depth;
+            const size_t rowBase = static_cast<size_t>(y) * stride;
             for (int x = 0; x < m_Width; ++x)
             {
-                const double h = m_Height[Index(x, y)];
+                const size_t center = rowBase + static_cast<size_t>(x);
+                const double h = heights[center];
+                if (interiorY && x > 0 && x + 1 < m_Width)
+                {
+                    const double dRight = h - heights[center + 1] - talus;
+                    const double dLeft = h - heights[center - 1] - talus;
+                    const double dDown = h - heights[center + stride] - talus;
+                    const double dUp = h - heights[center - stride] - talus;
+                    double total = 0.0;
+                    double largest = 0.0;
+                    if (dRight > 0.0)
+                    {
+                        total += dRight;
+                        largest = dRight;
+                    }
+                    if (dLeft > 0.0)
+                    {
+                        total += dLeft;
+                        largest = std::max(largest, dLeft);
+                    }
+                    if (dDown > 0.0)
+                    {
+                        total += dDown;
+                        largest = std::max(largest, dDown);
+                    }
+                    if (dUp > 0.0)
+                    {
+                        total += dUp;
+                        largest = std::max(largest, dUp);
+                    }
+                    if (total <= 0.0)
+                    {
+                        continue;
+                    }
+                    const double moved = settings.ThermalRate * largest;
+                    const double scale = moved / total;
+                    deltas[center] -= moved;
+                    if (dRight > 0.0)
+                    {
+                        deltas[center + 1] += scale * dRight;
+                    }
+                    if (dLeft > 0.0)
+                    {
+                        deltas[center - 1] += scale * dLeft;
+                    }
+                    if (dDown > 0.0)
+                    {
+                        deltas[center + stride] += scale * dDown;
+                    }
+                    if (dUp > 0.0)
+                    {
+                        deltas[center - stride] += scale * dUp;
+                    }
+                    continue;
+                }
                 double excess[4] = {};
                 double total = 0.0;
                 double largest = 0.0;
@@ -63,7 +122,7 @@ namespace Science
                     {
                         continue;
                     }
-                    const double difference = h - m_Height[Index(nx, ny)] - talus;
+                    const double difference = h - heights[Index(nx, ny)] - talus;
                     if (difference > 0.0)
                     {
                         excess[n] = difference;
@@ -76,19 +135,21 @@ namespace Science
                     continue;
                 }
                 const double moved = settings.ThermalRate * largest;
-                m_Delta[Index(x, y)] -= moved;
+                const double scale = moved / total;
+                deltas[center] -= moved;
                 for (int n = 0; n < 4; ++n)
                 {
                     if (excess[n] > 0.0)
                     {
-                        m_Delta[Index(x + NeighborX[n], y + NeighborY[n])] += moved * excess[n] / total;
+                        deltas[Index(x + NeighborX[n], y + NeighborY[n])] += scale * excess[n];
                     }
                 }
             }
         }
-        for (size_t index = 0; index < m_Height.size(); ++index)
+        const size_t cellCount = m_Height.size();
+        for (size_t index = 0; index < cellCount; ++index)
         {
-            m_Height[index] += m_Delta[index];
+            m_Height[index] += deltas[index];
         }
     }
 
@@ -104,17 +165,86 @@ namespace Science
         std::fill(m_WaterDelta.begin(), m_WaterDelta.end(), 0.0);
         std::fill(m_SedimentDelta.begin(), m_SedimentDelta.end(), 0.0);
         std::fill(m_Delta.begin(), m_Delta.end(), 0.0); // ここでは各セルの流出量（流量の目安）を入れる
+        const size_t stride = static_cast<size_t>(m_Width);
+        const double* heights = m_Height.data();
+        const double* waters = m_Water.data();
+        const double* sediments = m_Sediment.data();
+        double* waterDeltas = m_WaterDelta.data();
+        double* sedimentDeltas = m_SedimentDelta.data();
+        double* outflows = m_Delta.data();
         for (int y = 0; y < m_Depth; ++y)
         {
+            const bool interiorY = y > 0 && y + 1 < m_Depth;
+            const size_t rowBase = static_cast<size_t>(y) * stride;
             for (int x = 0; x < m_Width; ++x)
             {
-                const size_t center = Index(x, y);
-                const double water = m_Water[center];
+                const size_t center = rowBase + static_cast<size_t>(x);
+                const double water = waters[center];
                 if (water <= 0.0)
                 {
                     continue;
                 }
-                const double surface = m_Height[center] + water;
+                const double surface = heights[center] + water;
+                if (interiorY && x > 0 && x + 1 < m_Width)
+                {
+                    const size_t nRight = center + 1;
+                    const size_t nLeft = center - 1;
+                    const size_t nDown = center + stride;
+                    const size_t nUp = center - stride;
+                    const double dRight = surface - (heights[nRight] + waters[nRight]);
+                    const double dLeft = surface - (heights[nLeft] + waters[nLeft]);
+                    const double dDown = surface - (heights[nDown] + waters[nDown]);
+                    const double dUp = surface - (heights[nUp] + waters[nUp]);
+                    double total = 0.0;
+                    if (dRight > 0.0)
+                    {
+                        total += dRight;
+                    }
+                    if (dLeft > 0.0)
+                    {
+                        total += dLeft;
+                    }
+                    if (dDown > 0.0)
+                    {
+                        total += dDown;
+                    }
+                    if (dUp > 0.0)
+                    {
+                        total += dUp;
+                    }
+                    if (total <= 0.0)
+                    {
+                        continue;
+                    }
+                    const double outflow = std::min(water, 0.5 * total);
+                    const double carried = sediments[center] * (outflow / water);
+                    const double waterScale = outflow / total;
+                    const double sedimentScale = carried / total;
+                    waterDeltas[center] -= outflow;
+                    sedimentDeltas[center] -= carried;
+                    outflows[center] = outflow;
+                    if (dRight > 0.0)
+                    {
+                        waterDeltas[nRight] += waterScale * dRight;
+                        sedimentDeltas[nRight] += sedimentScale * dRight;
+                    }
+                    if (dLeft > 0.0)
+                    {
+                        waterDeltas[nLeft] += waterScale * dLeft;
+                        sedimentDeltas[nLeft] += sedimentScale * dLeft;
+                    }
+                    if (dDown > 0.0)
+                    {
+                        waterDeltas[nDown] += waterScale * dDown;
+                        sedimentDeltas[nDown] += sedimentScale * dDown;
+                    }
+                    if (dUp > 0.0)
+                    {
+                        waterDeltas[nUp] += waterScale * dUp;
+                        sedimentDeltas[nUp] += sedimentScale * dUp;
+                    }
+                    continue;
+                }
                 double drop[4] = {};
                 double total = 0.0;
                 for (int n = 0; n < 4; ++n)
@@ -126,7 +256,7 @@ namespace Science
                         continue;
                     }
                     const size_t neighbor = Index(nx, ny);
-                    const double difference = surface - (m_Height[neighbor] + m_Water[neighbor]);
+                    const double difference = surface - (heights[neighbor] + waters[neighbor]);
                     if (difference > 0.0)
                     {
                         drop[n] = difference;
@@ -138,49 +268,68 @@ namespace Science
                     continue;
                 }
                 const double outflow = std::min(water, 0.5 * total);
-                const double carried = m_Sediment[center] * outflow / water;
-                m_WaterDelta[center] -= outflow;
-                m_SedimentDelta[center] -= carried;
-                m_Delta[center] = outflow;
+                const double carried = sediments[center] * (outflow / water);
+                const double waterScale = outflow / total;
+                const double sedimentScale = carried / total;
+                waterDeltas[center] -= outflow;
+                sedimentDeltas[center] -= carried;
+                outflows[center] = outflow;
                 for (int n = 0; n < 4; ++n)
                 {
                     if (drop[n] > 0.0)
                     {
                         const size_t neighbor = Index(x + NeighborX[n], y + NeighborY[n]);
-                        m_WaterDelta[neighbor] += outflow * drop[n] / total;
-                        m_SedimentDelta[neighbor] += carried * drop[n] / total;
+                        waterDeltas[neighbor] += waterScale * drop[n];
+                        sedimentDeltas[neighbor] += sedimentScale * drop[n];
                     }
                 }
             }
         }
-        for (size_t index = 0; index < m_Water.size(); ++index)
+        const double evaporationKeep = 1.0 - settings.EvaporationFraction;
+        const size_t cellCount = m_Water.size();
+        for (size_t index = 0; index < cellCount; ++index)
         {
-            m_Water[index] = std::max(0.0, m_Water[index] + m_WaterDelta[index]);
-            m_Sediment[index] = std::max(0.0, m_Sediment[index] + m_SedimentDelta[index]);
+            m_Water[index] = std::max(0.0, m_Water[index] + waterDeltas[index]) * evaporationKeep;
+            m_Sediment[index] = std::max(0.0, m_Sediment[index] + sedimentDeltas[index]);
         }
         // 3. 侵食と堆積：運搬能力 C = K × 流出量 × 局所勾配。足りなければ地形を削り、超えれば積もらせる。
+        const double invCellMeters = 1.0 / m_CellMeters;
         for (int y = 0; y < m_Depth; ++y)
         {
+            const bool interiorY = y > 0 && y + 1 < m_Depth;
+            const size_t rowBase = static_cast<size_t>(y) * stride;
             for (int x = 0; x < m_Width; ++x)
             {
-                const size_t center = Index(x, y);
-                double steepest = 0.0;
-                for (int n = 0; n < 4; ++n)
+                const size_t center = rowBase + static_cast<size_t>(x);
+                const double h = m_Height[center];
+                double maxDrop = 0.0;
+                if (interiorY && x > 0 && x + 1 < m_Width)
                 {
-                    const int nx = x + NeighborX[n];
-                    const int ny = y + NeighborY[n];
-                    if (nx < 0 || ny < 0 || nx >= m_Width || ny >= m_Depth)
-                    {
-                        continue;
-                    }
-                    steepest = std::max(steepest, (m_Height[center] - m_Height[Index(nx, ny)]) / m_CellMeters);
+                    maxDrop = std::max(maxDrop, h - m_Height[center + 1]);
+                    maxDrop = std::max(maxDrop, h - m_Height[center - 1]);
+                    maxDrop = std::max(maxDrop, h - m_Height[center + stride]);
+                    maxDrop = std::max(maxDrop, h - m_Height[center - stride]);
                 }
-                const double capacity = settings.SedimentCapacity * m_Delta[center] * steepest;
+                else
+                {
+                    for (int n = 0; n < 4; ++n)
+                    {
+                        const int nx = x + NeighborX[n];
+                        const int ny = y + NeighborY[n];
+                        if (nx < 0 || ny < 0 || nx >= m_Width || ny >= m_Depth)
+                        {
+                            continue;
+                        }
+                        maxDrop = std::max(maxDrop, h - m_Height[Index(nx, ny)]);
+                    }
+                }
+                const double steepest = maxDrop * invCellMeters;
+                const double capacity = settings.SedimentCapacity * outflows[center] * steepest;
                 const double sediment = m_Sediment[center];
                 if (sediment < capacity)
                 {
                     // 削る量は下の隣との高さの差を超えない（穴を掘らない）
-                    const double eroded = std::min(settings.ErosionFraction * (capacity - sediment), steepest * m_CellMeters * 0.5);
+                    const double eroded = std::min(settings.ErosionFraction * (capacity - sediment), maxDrop * 0.5);
                     m_Height[center] -= eroded;
                     m_Sediment[center] += eroded;
                 }
@@ -191,11 +340,6 @@ namespace Science
                     m_Sediment[center] -= deposited;
                 }
             }
-        }
-        // 4. 蒸発（溶けている土砂は残る）
-        for (double& water : m_Water)
-        {
-            water *= 1.0 - settings.EvaporationFraction;
         }
     }
 

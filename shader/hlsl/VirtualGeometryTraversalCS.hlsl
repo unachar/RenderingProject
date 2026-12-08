@@ -59,41 +59,99 @@ void Stat(uint offset, uint value = 1)
     Statistics.InterlockedAdd(offset, value, unused);
 }
 
-float MaximumScale(GPUInstanceData instance)
+void StatWaveSum(uint offset, uint value)
 {
+    const uint waveTotal = WaveActiveSum(value);
+    if (WaveIsFirstLane() && waveTotal != 0u)
+    {
+        Stat(offset, waveTotal);
+    }
+}
+
+struct VGInstanceCullCache
+{
+    float MaxScale;
+    float DisplacementScale;
+    bool ConeCullAllowed;
+    bool OcclusionAllowed;
+};
+
+VGInstanceCullCache BuildVGInstanceCullCache(GPUInstanceData instance)
+{
+    VGInstanceCullCache cache;
+    cache.DisplacementScale = 0.0f;
+    if (instance.MaterialIndex < MaterialCount)
+    {
+        cache.DisplacementScale = LoadSceneDisplacement(Materials, instance.MaterialIndex).y;
+    }
+
     float3 a = instance.World[0].xyz;
     float3 b = instance.World[1].xyz;
     float3 c = instance.World[2].xyz;
+    const float dotAA = dot(a, a);
+    const float dotBB = dot(b, b);
+    const float dotCC = dot(c, c);
+    const float ab = abs(dot(a, b));
+    const float ac = abs(dot(a, c));
+    const float bc = abs(dot(b, c));
     // グラム行列の最大固有値に対する Gershgorin の上限。
-    float ab = abs(dot(a, b));
-    float ac = abs(dot(a, c));
-    float bc = abs(dot(b, c));
-    return sqrt(max(dot(a, a) + ab + ac, max(dot(b, b) + ab + bc, dot(c, c) + ac + bc)));
+    cache.MaxScale = sqrt(max(dotAA + ab + ac, max(dotBB + ab + bc, dotCC + ac + bc)));
+
+    cache.ConeCullAllowed = false;
+    if (EnableCone != 0u && cache.DisplacementScale == 0.0f)
+    {
+        const float3 sizes = sqrt(float3(dotAA, dotBB, dotCC));
+        const float minSize = min(sizes.x, min(sizes.y, sizes.z));
+        const float maxSize = max(sizes.x, max(sizes.y, sizes.z));
+        if (minSize >= 1e-6f && dot(cross(a, b), c) > 0.0f && (maxSize - minSize) <= sizes.x * 1e-4f)
+        {
+            const float invXY = rcp(sizes.x * sizes.y);
+            const float invXZ = rcp(sizes.x * sizes.z);
+            const float invYZ = rcp(sizes.y * sizes.z);
+            if (ab * invXY + ac * invXZ + bc * invYZ <= 1e-4f)
+            {
+                cache.ConeCullAllowed = true;
+            }
+        }
+    }
+
+    cache.OcclusionAllowed = false;
+    if (EnableOcclusion != 0u)
+    {
+        if (TemporalPhase == 2u)
+        {
+            cache.OcclusionAllowed = true;
+        }
+        else
+        {
+            cache.OcclusionAllowed =
+                all(instance.World[0] == instance.PreviousWorld[0]) &&
+                all(instance.World[1] == instance.PreviousWorld[1]) &&
+                all(instance.World[2] == instance.PreviousWorld[2]) &&
+                all(instance.World[3] == instance.PreviousWorld[3]);
+        }
+    }
+    return cache;
 }
 
-float4 WorldSphere(float4 bounds, GPUInstanceData instance)
+float4 WorldSphereCached(float4 bounds, GPUInstanceData instance, VGInstanceCullCache cache)
 {
-    float displacement = 0.0f;
-    if (instance.MaterialIndex < MaterialCount)
-    {
-        displacement = LoadSceneDisplacement(Materials, instance.MaterialIndex).y;
-    }
     float3 localCenter = bounds.xyz;
     float localRadius = bounds.w;
-    if (displacement != 0.0f)
+    if (cache.DisplacementScale != 0.0f)
     {
         if ((instance.Flags & GPU_INSTANCE_CHUNK_PLANE) != 0u)
         {
             // 六角ストキャスティック変位 [-0.85, +1.85] * scale の中心 (+0.5 * scale) と半径 (1.35 * |scale|) を反映する。
-            localCenter.y += 0.5f * displacement;
-            localRadius += 1.35f * abs(displacement);
+            localCenter.y += 0.5f * cache.DisplacementScale;
+            localRadius += 1.35f * abs(cache.DisplacementScale);
         }
         else
         {
-            localRadius += 1.15f * abs(displacement);
+            localRadius += 1.15f * abs(cache.DisplacementScale);
         }
     }
-    return float4(mul(float4(localCenter, 1.0f), instance.World).xyz, localRadius * MaximumScale(instance));
+    return float4(mul(float4(localCenter, 1.0f), instance.World).xyz, localRadius * cache.MaxScale);
 }
 
 bool FrustumCull(float4 sphere)
@@ -115,18 +173,11 @@ bool FrustumCull(float4 sphere)
     return false;
 }
 
-bool OcclusionCull(float4 sphere, GPUInstanceData instance)
+bool OcclusionCullCached(float4 sphere, VGInstanceCullCache cache)
 {
-    if (EnableOcclusion == 0)
+    if (!cache.OcclusionAllowed)
     {
         return false;
-    }
-    for (uint row = 0; row < 4 && TemporalPhase != 2; ++row)
-    {
-        if (!all(instance.World[row] == instance.PreviousWorld[row]))
-        {
-            return false;
-        }
     }
     const row_major float4x4 projectionMatrix = TemporalPhase == 2 ? VP : PreviousVP;
     const float4 clipCenter = mul(float4(sphere.xyz, 1.0f), projectionMatrix);
@@ -150,7 +201,7 @@ bool OcclusionCull(float4 sphere, GPUInstanceData instance)
     [unroll] for (uint corner = 0; corner < 8; ++corner)
     {
         const float4 clip = corners[corner];
-        if (!all(isfinite(clip)) || clip.w <= 1e-5 || clip.z <= 0.0f || clip.z >= clip.w)
+        if (!all(isfinite(clip)) || clip.w <= 1e-5f || clip.z <= 0.0f || clip.z >= clip.w)
         {
             return false;
         }
@@ -160,23 +211,32 @@ bool OcclusionCull(float4 sphere, GPUInstanceData instance)
         maximum = max(maximum, uv);
         nearest = max(nearest, ndc.z);
     }
-    minimum -= 1 / HiZSize;
-    maximum += 1 / HiZSize;
-    if (any(minimum < 0) || any(maximum >= 1) || any(maximum < minimum))
+    const float2 invHiZSize = rcp(HiZSize);
+    minimum -= invHiZSize;
+    maximum += invHiZSize;
+    if (any(minimum < 0.0f) || any(maximum >= 1.0f) || any(maximum < minimum))
     {
         return false;
     }
-    for (uint mip = 0; mip < HiZMips; ++mip)
+    // 投影矩形サイズから開始 mip を O(1) で推定し、GetDimensions の反復呼び出しを最小限に抑える。
+    const float2 rectPixels = (maximum - minimum) * HiZSize;
+    const float maxExtent = max(rectPixels.x, rectPixels.y);
+    uint startMip = maxExtent > 1.0f ? min((uint)ceil(log2(maxExtent)), max(HiZMips, 1u) - 1u) : 0u;
+    if (startMip > 0u)
+    {
+        --startMip;
+    }
+    for (uint mip = startMip; mip < HiZMips; ++mip)
     {
         uint width, height, mips;
         HiZ.GetDimensions(mip, width, height, mips);
-        uint2 first = min((uint2)floor(minimum * float2(width, height)), uint2(width - 1, height - 1));
-        uint2 last = min((uint2)floor(maximum * float2(width, height)), uint2(width - 1, height - 1));
-        if (any(last - first > 1))
+        uint2 first = min((uint2)floor(minimum * float2(width, height)), uint2(width - 1u, height - 1u));
+        uint2 last = min((uint2)floor(maximum * float2(width, height)), uint2(width - 1u, height - 1u));
+        if (any(last - first > 1u))
         {
             continue;
         }
-        float farthest = 1;
+        float farthest = 1.0f;
         for (uint y = first.y; y <= last.y; ++y)
         {
             for (uint x = first.x; x <= last.x; ++x)
@@ -189,43 +249,26 @@ bool OcclusionCull(float4 sphere, GPUInstanceData instance)
                 farthest = min(farthest, depth);
             }
         }
-        return nearest < farthest - max(Bias, 0);
+        return nearest < farthest - max(Bias, 0.0f);
     }
     return false;
 }
 
-bool ConeCull(VirtualGeometryGPUCluster cluster, GPUInstanceData instance)
+bool ConeCullCached(VirtualGeometryGPUCluster cluster, GPUInstanceData instance, VGInstanceCullCache cache)
 {
-    if (EnableCone == 0 || cluster.Cone.w >= 1 ||
-        (instance.MaterialIndex < MaterialCount && LoadSceneDisplacement(Materials, instance.MaterialIndex).y != 0))
+    if (!cache.ConeCullAllowed || cluster.Cone.w >= 1.0f)
     {
         return false;
     }
-    float3 a = instance.World[0].xyz;
-    float3 b = instance.World[1].xyz;
-    float3 c = instance.World[2].xyz;
-    float3 sizes = float3(length(a), length(b), length(c));
-    if (min(sizes.x, min(sizes.y, sizes.z)) < 1e-6 || dot(cross(a, b), c) <= 0)
-    {
-        return false;
-    }
-    a /= sizes.x;
-    b /= sizes.y;
-    c /= sizes.z;
-    if (max(sizes.x, max(sizes.y, sizes.z)) - min(sizes.x, min(sizes.y, sizes.z)) > sizes.x * 1e-4 ||
-        abs(dot(a, b)) + abs(dot(a, c)) + abs(dot(b, c)) > 1e-4)
-    {
-        return false;
-    }
-    float3 apex = mul(float4(cluster.ConeApex.xyz, 1), instance.World).xyz;
+    float3 apex = mul(float4(cluster.ConeApex.xyz, 1.0f), instance.World).xyz;
     float3 axis = normalize(mul(cluster.Cone.xyz, (float3x3)instance.World));
     float3 delta = apex - Camera.xyz;
     float distance = length(delta);
-    if (distance <= 1e-5)
+    if (distance <= 1e-5f)
     {
         return false;
     }
-    return dot(axis, delta / distance) >= cluster.Cone.w + 1e-5;
+    return dot(axis, delta) >= (cluster.Cone.w + 1e-5f) * distance;
 }
 
 bool Reserve(uint counter, uint amount, uint limit, out uint base)
@@ -339,8 +382,8 @@ void RequestPage(VirtualGeometryGPUAsset asset, VirtualGeometryGPUCluster cluste
     }
 }
 
-void ResidentCut(VirtualGeometryGPUAsset asset, GPUInstanceData instance, uint4 selected, uint assetId, uint object,
-                 uint lane)
+void ResidentCut(VirtualGeometryGPUAsset asset, GPUInstanceData instance, VGInstanceCullCache cullCache, uint4 selected,
+                 uint assetId, uint object, uint lane)
 {
     for (uint index = lane; index < asset.ClusterCount; index += 64)
     {
@@ -385,8 +428,8 @@ void ResidentCut(VirtualGeometryGPUAsset asset, GPUInstanceData instance, uint4 
             {
                 continue;
             }
-            float4 sphere = WorldSphere(node.Bounds, instance);
-            if ((EnableFrustum != 0 && FrustumCull(sphere)) || OcclusionCull(sphere, instance))
+            float4 sphere = WorldSphereCached(node.Bounds, instance, cullCache);
+            if ((EnableFrustum != 0 && FrustumCull(sphere)) || OcclusionCullCached(sphere, cullCache))
             {
                 continue;
             }
@@ -418,6 +461,7 @@ void ResidentCut(VirtualGeometryGPUAsset asset, GPUInstanceData instance, uint4 
         }
         AllMemoryBarrierWithGroupSync();
     }
+    uint localCulled = 0u;
     for (uint index = lane; index < asset.ClusterCount; index += 64)
     {
         if (TraversalQueue[QueueBase + index] == 0)
@@ -425,18 +469,19 @@ void ResidentCut(VirtualGeometryGPUAsset asset, GPUInstanceData instance, uint4 
             continue;
         }
         VirtualGeometryGPUCluster cluster = Clusters[asset.ClusterOffset + index];
-        float4 sphere = WorldSphere(cluster.Bounds, instance);
-        if ((EnableFrustum == 0 || !FrustumCull(sphere)) && !OcclusionCull(sphere, instance) &&
-            !ConeCull(cluster, instance))
+        float4 sphere = WorldSphereCached(cluster.Bounds, instance, cullCache);
+        if ((EnableFrustum == 0 || !FrustumCull(sphere)) && !OcclusionCullCached(sphere, cullCache) &&
+            !ConeCullCached(cluster, instance, cullCache))
         {
             TraversalQueue[QueueBase + index] = 2;
             InterlockedAdd(OutputCount, 1);
         }
         else
         {
-            Stat(20);
+            ++localCulled;
         }
     }
+    StatWaveSum(20, localCulled);
     AllMemoryBarrierWithGroupSync();
     if (lane == 0)
     {
@@ -457,6 +502,7 @@ void ResidentCut(VirtualGeometryGPUAsset asset, GPUInstanceData instance, uint4 
     {
         return;
     }
+    uint localTriangles = 0u;
     for (uint index = lane; index < asset.ClusterCount; index += 64)
     {
         if (TraversalQueue[QueueBase + index] != 2)
@@ -475,9 +521,10 @@ void ResidentCut(VirtualGeometryGPUAsset asset, GPUInstanceData instance, uint4 
         uint page = asset.VertexOffset + cluster.PageIndex;
         uint unused;
         PageUsage.InterlockedOr((page / 32) * 4, 1u << (page & 31u), unused);
-        Stat(24, cluster.TriangleCount);
+        localTriangles += cluster.TriangleCount;
         Stat(32 + cluster.Level * 4);
     }
+    StatWaveSum(24, localTriangles);
 }
 
 [numthreads(64, 1, 1)] void Traverse(uint3 group : SV_GroupID, uint lane : SV_GroupIndex) {
@@ -527,49 +574,62 @@ void ResidentCut(VirtualGeometryGPUAsset asset, GPUInstanceData instance, uint4 
         return;
     }
 
+    // グループ内で共通のインスタンス情報・履歴ヘッダー・予測カメラ位置をループ前に 1 回だけ準備する。
+    const VGInstanceCullCache cullCache = BuildVGInstanceCullCache(instance);
+    const float displacementError = abs(cullCache.DisplacementScale);
+    const float errorScale = cullCache.MaxScale * ProjectionPixels;
+    bool instanceHasHistory = false;
+    uint historyBase = 0u;
+    uint historyLimit = 0u;
+    uint historyEpoch = 0u;
+    if (HysteresisEnabled != 0u && selected.x < HistorySlots && ForceLevel < 0)
+    {
+        const uint4 identity = HistoryHeaders[selected.x * 2u];
+        const uint4 layout = HistoryHeaders[selected.x * 2u + 1u];
+        historyBase = identity.w;
+        historyLimit = layout.x;
+        historyEpoch = layout.y;
+        instanceHasHistory = identity.z == assetId && historyBase < HistoryCapacity;
+    }
+    const bool predictivePrefetch =
+        OrthographicProjection == 0u && StreamingPadding.y != 0u && (asset.Flags & 2u) != 0u;
+    float3 predictedCameraPos = Camera.xyz;
+    if (predictivePrefetch)
+    {
+        const uint packed = StreamingPadding.x;
+        const float3 direction =
+            normalize(float3(packed & 1023u, (packed >> 10) & 1023u, (packed >> 20) & 1023u) / 1023.0f * 2.0f - 1.0f);
+        predictedCameraPos = Camera.xyz + direction * Camera.w;
+    }
+
     // 走査前に、グループ内で整合したカットを確立する。詳細グループの要求は、
     // 分割された親集合も含め、参照する全ての祖先へ伝播する。
+    uint localTransitions = 0u;
     for (uint index = lane; index < asset.GroupCount; index += 64)
     {
         VirtualGeometryGPUGroup node = Groups[asset.GroupOffset + index];
-        float4 sphere = WorldSphere(node.Bounds, instance);
-        float distance = max(length(sphere.xyz - Camera.xyz) - sphere.w, 1e-6);
+        float4 sphere = WorldSphereCached(node.Bounds, instance, cullCache);
+        float distance = max(length(sphere.xyz - Camera.xyz) - sphere.w, 1e-6f);
         // ディスプレイスメントは平らな面でも起伏を作る。単純化の誤差だけで粗い階層を選ぶと、
         // テッセレーションの元になる三角形が大きすぎて高さマップの細部が出ないので、振幅を誤差に加える。
-        const float displacementError = instance.MaterialIndex < MaterialCount
-            ? abs(LoadSceneDisplacement(Materials, instance.MaterialIndex).y) : 0;
-        float projectedError = (node.MaxError + displacementError) * MaximumScale(instance) * ProjectionPixels;
-        float errorPixels = OrthographicProjection != 0 ? projectedError : projectedError / distance;
+        float projectedError = (node.MaxError + displacementError) * errorScale;
+        float errorPixels = OrthographicProjection != 0u ? projectedError : projectedError / distance;
         float threshold = TargetPixels;
-        uint historyBase = 0;
-        uint epoch = 0;
-        uint previous = 0;
-        bool hasHistory = false;
-        if (HysteresisEnabled != 0 && selected.x < HistorySlots && ForceLevel < 0)
+        uint previous = 0u;
+        bool hasHistory = instanceHasHistory && index < historyLimit && index < HistoryCapacity - historyBase;
+        if (hasHistory)
         {
-            uint4 identity = HistoryHeaders[selected.x * 2];
-            uint4 layout = HistoryHeaders[selected.x * 2 + 1];
-            historyBase = identity.w;
-            epoch = layout.y;
-            hasHistory = identity.z == assetId && index < layout.x && historyBase < HistoryCapacity &&
-                         index < HistoryCapacity - historyBase;
-            if (hasHistory)
+            previous = LodHistory[historyBase + index];
+            if ((previous >> 1) == historyEpoch && historyEpoch != 0u)
             {
-                previous = LodHistory[historyBase + index];
-                if ((previous >> 1) == epoch && epoch != 0)
-                {
-                    threshold *= (previous & 1u) != 0 ? 1 - HysteresisFraction : 1 + HysteresisFraction;
-                }
+                threshold *= (previous & 1u) != 0u ? (1.0f - HysteresisFraction) : (1.0f + HysteresisFraction);
             }
         }
         bool refine = ForceLevel >= 0 ? node.Level >= (uint)ForceLevel : errorPixels > threshold;
-        if (OrthographicProjection == 0 && StreamingPadding.y != 0 && !refine && (asset.Flags & 2u) != 0)
+        if (predictivePrefetch && !refine)
         {
-            uint packed = StreamingPadding.x;
-            float3 direction =
-                normalize(float3(packed & 1023u, (packed >> 10) & 1023u, (packed >> 20) & 1023u) / 1023.0 * 2 - 1);
-            float predictedDistance = max(length(sphere.xyz - (Camera.xyz + direction * Camera.w)) - sphere.w, 1e-6);
-            float predictedError = node.MaxError * MaximumScale(instance) * ProjectionPixels / predictedDistance;
+            float predictedDistance = max(length(sphere.xyz - predictedCameraPos) - sphere.w, 1e-6f);
+            float predictedError = node.MaxError * errorScale / predictedDistance;
             if (predictedError > threshold)
             {
                 for (uint child = 0; child < node.ChildCount; ++child)
@@ -583,14 +643,19 @@ void ResidentCut(VirtualGeometryGPUAsset asset, GPUInstanceData instance, uint4 
         }
         if (hasHistory)
         {
-            LodHistory[historyBase + index] = (epoch << 1) | (refine ? 1u : 0u);
-            if ((previous >> 1) == epoch && ((previous & 1u) != 0) != refine)
+            LodHistory[historyBase + index] = (historyEpoch << 1) | (refine ? 1u : 0u);
+            if ((previous >> 1) == historyEpoch && ((previous & 1u) != 0u) != refine)
             {
-                uint unused;
-                TemporalCounters.InterlockedAdd(16, 1, unused);
+                ++localTransitions;
             }
         }
         GroupStates[StateBase + index] = refine ? 1u : 0u;
+    }
+    const uint waveTransitions = WaveActiveSum(localTransitions);
+    if (WaveIsFirstLane() && waveTransitions != 0u)
+    {
+        uint unused;
+        TemporalCounters.InterlockedAdd(16, waveTransitions, unused);
     }
     AllMemoryBarrierWithGroupSync();
     uint hierarchyLevels = (asset.Flags >> 8) & 63u;
@@ -618,7 +683,7 @@ void ResidentCut(VirtualGeometryGPUAsset asset, GPUInstanceData instance, uint4 
     }
     if ((asset.Flags & 2u) != 0)
     {
-        ResidentCut(asset, instance, selected, assetId, object, lane);
+        ResidentCut(asset, instance, cullCache, selected, assetId, object, lane);
         return;
     }
     // bit 1 は展開済みの生成グループを示し、共有ルートが各子集合を
@@ -630,6 +695,7 @@ void ResidentCut(VirtualGeometryGPUAsset asset, GPUInstanceData instance, uint4 
         TraversalQueue[QueueBase + offset] = Roots[asset.RootOffset + root];
     }
     AllMemoryBarrierWithGroupSync();
+    uint localCulled = 0u;
     while (QueueCursor < QueueCount)
     {
         uint begin = QueueCursor;
@@ -662,9 +728,9 @@ void ResidentCut(VirtualGeometryGPUAsset asset, GPUInstanceData instance, uint4 
                 if ((old & 2u) == 0)
                 {
                     VirtualGeometryGPUGroup node = Groups[asset.GroupOffset + producer];
-                    float4 sphere = WorldSphere(node.Bounds, instance);
+                    float4 sphere = WorldSphereCached(node.Bounds, instance, cullCache);
                     // グループの境界は全子孫を覆い、部分木全体を除外できる。
-                    if ((EnableFrustum == 0 || !FrustumCull(sphere)) && !OcclusionCull(sphere, instance))
+                    if ((EnableFrustum == 0 || !FrustumCull(sphere)) && !OcclusionCullCached(sphere, cullCache))
                     {
                         uint offset;
                         InterlockedAdd(QueueCount, node.ChildCount, offset);
@@ -676,15 +742,15 @@ void ResidentCut(VirtualGeometryGPUAsset asset, GPUInstanceData instance, uint4 
                     }
                     else
                     {
-                        Stat(20);
+                        ++localCulled;
                     }
                 }
             }
             else
             {
-                float4 sphere = WorldSphere(cluster.Bounds, instance);
-                if ((EnableFrustum == 0 || !FrustumCull(sphere)) && !OcclusionCull(sphere, instance) &&
-                    !ConeCull(cluster, instance))
+                float4 sphere = WorldSphereCached(cluster.Bounds, instance, cullCache);
+                if ((EnableFrustum == 0 || !FrustumCull(sphere)) && !OcclusionCullCached(sphere, cullCache) &&
+                    !ConeCullCached(cluster, instance, cullCache))
                 {
                     // 読み取りカーソルの後方で、その場で詰め直す。この先頭領域をいずれかのレーンが
                     // 上書きする前に、キューのエントリーは共有メモリーへ保持する。
@@ -694,12 +760,13 @@ void ResidentCut(VirtualGeometryGPUAsset asset, GPUInstanceData instance, uint4 
                 }
                 else
                 {
-                    Stat(20);
+                    ++localCulled;
                 }
             }
         }
         AllMemoryBarrierWithGroupSync();
     }
+    StatWaveSum(20, localCulled);
     if (lane == 0)
     {
         Accepted = Reserve(4, OutputCount, Capacity, OutputBase);
@@ -718,6 +785,7 @@ void ResidentCut(VirtualGeometryGPUAsset asset, GPUInstanceData instance, uint4 
     {
         return;
     }
+    uint localTriangles = 0u;
     for (uint output = lane; output < OutputCount; output += 64)
     {
         uint index = TraversalQueue[QueueBase + output];
@@ -728,54 +796,97 @@ void ResidentCut(VirtualGeometryGPUAsset asset, GPUInstanceData instance, uint4 
         record.Flags = assetId;
         Visible[OutputBase + output] = record;
         VirtualGeometryGPUCluster cluster = Clusters[record.ClusterIndex];
-        Stat(24, cluster.TriangleCount);
+        localTriangles += cluster.TriangleCount;
         Stat(32 + cluster.Level * 4);
     }
+    StatWaveSum(24, localTriangles);
 }
 
-    // 完全な常駐カットは、ネイティブへの振り分けを公開する前に Capacity で制限済み。
-    // 各区画は Capacity 個のエントリーを持つため、分割してもあふれない。
-    [numthreads(64, 1, 1)] void Partition(uint3 id : SV_DispatchThreadID)
+// 完全な常駐カットは、ネイティブへの振り分けを公開する前に Capacity で制限済み。
+// 各区画は Capacity 個のエントリーを持つため、分割してもあふれない。
+[numthreads(64, 1, 1)] void Partition(uint3 id : SV_DispatchThreadID)
 {
-    if (id.x >= Statistics.Load(4))
+    const bool active = id.x < Statistics.Load(4);
+    VisibleVirtualCluster record = (VisibleVirtualCluster)0;
+    bool occluded = false;
+    if (active)
     {
-        return;
+        record = Visible[id.x];
+        const GPUInstanceData instance = Instances[record.InstanceIndex];
+        const VGInstanceCullCache cullCache = BuildVGInstanceCullCache(instance);
+        const float4 sphere = WorldSphereCached(Clusters[record.ClusterIndex].Bounds, instance, cullCache);
+        occluded = OcclusionCullCached(sphere, cullCache);
     }
-    VisibleVirtualCluster record = Visible[id.x];
-    GPUInstanceData instance = Instances[record.InstanceIndex];
-    float4 sphere = WorldSphere(Clusters[record.ClusterIndex].Bounds, instance);
-    uint offset;
-    if (OcclusionCull(sphere, instance))
+
+    const bool deferRecord = active && occluded;
+    const bool emitFirst = active && !occluded;
+    const uint waveDeferred = WaveActiveCountBits(deferRecord);
+    if (waveDeferred != 0u)
     {
-        TemporalCounters.InterlockedAdd(0, 1, offset);
-        Deferred[offset] = record;
+        uint deferredBase = 0u;
+        if (WaveIsFirstLane())
+        {
+            TemporalCounters.InterlockedAdd(0, waveDeferred, deferredBase);
+        }
+        deferredBase = WaveReadLaneFirst(deferredBase);
+        if (deferRecord)
+        {
+            Deferred[deferredBase + WavePrefixCountBits(deferRecord)] = record;
+        }
     }
-    else
+    const uint waveVisible = WaveActiveCountBits(emitFirst);
+    if (waveVisible != 0u)
     {
-        TemporalCounters.InterlockedAdd(4, 1, offset);
-        FirstVisible[offset] = record;
-        TemporalCounters.InterlockedAdd(516, 1, offset);
-        CombinedVisible[offset] = record;
+        uint firstBase = 0u;
+        uint combinedBase = 0u;
+        if (WaveIsFirstLane())
+        {
+            TemporalCounters.InterlockedAdd(4, waveVisible, firstBase);
+            TemporalCounters.InterlockedAdd(516, waveVisible, combinedBase);
+        }
+        firstBase = WaveReadLaneFirst(firstBase);
+        combinedBase = WaveReadLaneFirst(combinedBase);
+        if (emitFirst)
+        {
+            const uint laneOffset = WavePrefixCountBits(emitFirst);
+            FirstVisible[firstBase + laneOffset] = record;
+            CombinedVisible[combinedBase + laneOffset] = record;
+        }
     }
 }
 
-[numthreads(64, 1, 1)] void Retest(uint3 id : SV_DispatchThreadID) {
-    if (id.x >= TemporalCounters.Load(0))
+[numthreads(64, 1, 1)] void Retest(uint3 id : SV_DispatchThreadID)
+{
+    const bool active = id.x < TemporalCounters.Load(0);
+    VisibleVirtualCluster record = (VisibleVirtualCluster)0;
+    bool emitSecond = false;
+    if (active)
     {
-        return;
+        record = Deferred[id.x];
+        const GPUInstanceData instance = Instances[record.InstanceIndex];
+        const VGInstanceCullCache cullCache = BuildVGInstanceCullCache(instance);
+        const float4 sphere = WorldSphereCached(Clusters[record.ClusterIndex].Bounds, instance, cullCache);
+        emitSecond = !OcclusionCullCached(sphere, cullCache);
     }
-    VisibleVirtualCluster record = Deferred[id.x];
-    GPUInstanceData instance = Instances[record.InstanceIndex];
-    float4 sphere = WorldSphere(Clusters[record.ClusterIndex].Bounds, instance);
-    if (OcclusionCull(sphere, instance))
+    const uint waveVisible = WaveActiveCountBits(emitSecond);
+    if (waveVisible != 0u)
     {
-        return;
+        uint secondBase = 0u;
+        uint combinedBase = 0u;
+        if (WaveIsFirstLane())
+        {
+            TemporalCounters.InterlockedAdd(260, waveVisible, secondBase);
+            TemporalCounters.InterlockedAdd(516, waveVisible, combinedBase);
+        }
+        secondBase = WaveReadLaneFirst(secondBase);
+        combinedBase = WaveReadLaneFirst(combinedBase);
+        if (emitSecond)
+        {
+            const uint laneOffset = WavePrefixCountBits(emitSecond);
+            SecondVisible[secondBase + laneOffset] = record;
+            CombinedVisible[combinedBase + laneOffset] = record;
+        }
     }
-    uint offset;
-    TemporalCounters.InterlockedAdd(260, 1, offset);
-    SecondVisible[offset] = record;
-    TemporalCounters.InterlockedAdd(516, 1, offset);
-    CombinedVisible[offset] = record;
 }[numthreads(1, 1, 1)] void BuildTemporalArguments()
 {
     for (uint phase = 0; phase < 3; ++phase)

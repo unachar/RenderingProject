@@ -71,10 +71,13 @@ namespace
 
     std::string Float(float value)
     {
-        std::ostringstream stream;
-        stream.imbue(std::locale::classic());
-        stream << std::setprecision(9) << std::scientific << value << 'f';
-        return stream.str();
+        char buffer[48]{};
+        const int length = snprintf(buffer, sizeof(buffer), "%.9ef", static_cast<double>(value));
+        if (length > 0 && length < static_cast<int>(sizeof(buffer)))
+        {
+            return std::string(buffer, static_cast<size_t>(length));
+        }
+        return "0.0f";
     }
 
     std::string HlslType(Type type)
@@ -337,32 +340,32 @@ namespace
                     "float4 MG_HexSample(Texture2D<float4> t, SamplerState s, float2 uv, uint seed, float randomness) {\n"
                     "  float2 st = uv * 3.4641016; float2 k = float2(st.x, -0.57735027 * st.x + 1.15470054 * st.y); int2 b = (int2)floor(k);\n"
                     "  float3 f = float3(frac(k), 0); f.z = 1 - f.x - f.y; float sg = f.z < 0 ? 1 : 0; float s2 = 2 * sg - 1; int i = (int)sg;\n"
-                    "  float3 w = pow(max(float3(-f.z * s2, sg - f.y * s2, sg - f.x * s2), 0), 4); w /= max(dot(w, 1), 1e-6);\n"
+                    "  float3 w = max(float3(-f.z * s2, sg - f.y * s2, sg - f.x * s2), 0); w *= w; w *= w; w *= rcp(max(dot(w, 1), 1e-6));\n"
                     "  int2 v[3] = {b + int2(i, i), b + int2(i, 1 - i), b + int2(1 - i, i)}; float4 r = 0; float2 dx = ddx(uv), dy = ddy(uv);\n"
                     "  [unroll] for (int n = 0; n < 3; ++n) { uint h = MG_TileHash(v[n], seed);\n"
-                    "    float a = TextureNoise::Unit(TextureNoise::Hash(h ^ 0x68bc21ebu)) * 6.28318531 * randomness; float c = cos(a), sn = sin(a);\n"
+                    "    float a = TextureNoise::Unit(TextureNoise::Hash(h ^ 0x68bc21ebu)) * 6.28318531 * randomness; float sn, c; sincos(a, sn, c);\n"
                     "    float2x2 m = float2x2(c, -sn, sn, c); float2 q = mul(m, uv) + float2(TextureNoise::Unit(h), TextureNoise::Unit(TextureNoise::Hash(h)));\n"
                     "    r += t.SampleGrad(s, q, mul(m, dx), mul(m, dy)) * w[n]; }\n"
                     "  return r; }\n"
                     "float4 MG_SolidStochastic(Texture2D<float4> t, SamplerState s, float3 p, float3 n, float sharpness, float randomness, uint seed) {\n"
-                    "  float3 w = pow(abs(n) + 1e-5, max(sharpness, 0.01)); w /= dot(w, 1);\n"
+                    "  float3 w = pow(abs(n) + 1e-5, max(sharpness, 0.01)); w *= rcp(dot(w, 1));\n"
                     "  return MG_HexSample(t, s, p.yz, TextureNoise::Hash(seed), randomness) * w.x +\n"
                     "         MG_HexSample(t, s, p.xz, TextureNoise::Hash(seed + 0x9E3779B9u), randomness) * w.y +\n"
                     "         MG_HexSample(t, s, p.xy, TextureNoise::Hash(seed + 0x3C6EF372u), randomness) * w.z; }\n";
                 // Convert To Solid（ProcStudio::VolumeFromImage と同じ重ね方。勾配はループの外で求める）
                 header +=
-                    "float4 MG_Gray(float4 c) { float g = (c.r + c.g + c.b) / 3; return float4(g, g, g, c.a); }\n"
+                    "float4 MG_Gray(float4 c) { float g = (c.r + c.g + c.b) * (1.0 / 3.0); return float4(g, g, g, c.a); }\n"
                     "float4 MG_SolidVolume(Texture2D<float4> t, SamplerState s, float3 p, float octavesIn, float variation, uint seed) {\n"
                     "  int octaves = clamp((int)octavesIn, 1, 6); float2 dA = ddx(p.xz), eA = ddy(p.xz); float2 dB = ddx(p.zy), eB = ddy(p.zy);\n"
-                    "  float4 sum = 0; float norm = 0; float amplitude = 1;\n"
-                    "  [unroll] for (int o = 0; o < 6; ++o) { if (o >= octaves) break; float scale = (float)(1 << o);\n"
-                    "    uint h = TextureNoise::Hash(seed + (uint)o * 977u); float angle = p.y * 6.28318531;\n"
-                    "    float swing = round(variation * 2) * 0.5 / scale;\n"
-                    "    float ox = swing * cos(angle) + TextureNoise::Unit(h); float oz = swing * sin(angle) + TextureNoise::Unit(TextureNoise::Hash(h));\n"
+                    "  float sinAngle, cosAngle; sincos(p.y * 6.28318531, sinAngle, cosAngle); float baseSwing = round(variation * 2) * 0.5;\n"
+                    "  float4 sum = 0; float norm = 0; float amplitude = 1; float scale = 1;\n"
+                    "  [unroll] for (int o = 0; o < 6; ++o) { if (o >= octaves) break;\n"
+                    "    uint h = TextureNoise::Hash(seed + (uint)o * 977u); float swing = baseSwing * amplitude;\n"
+                    "    float ox = swing * cosAngle + TextureNoise::Unit(h); float oz = swing * sinAngle + TextureNoise::Unit(TextureNoise::Hash(h));\n"
                     "    float4 a = t.SampleGrad(s, float2(p.x * scale + ox, p.z * scale + oz), dA * scale, eA * scale);\n"
                     "    float4 b = t.SampleGrad(s, float2(p.z * scale - oz + 0.37, p.y * scale + ox), dB * scale, eB * scale);\n"
-                    "    sum += (a * 0.7 + b * 0.3) * amplitude; norm += amplitude; amplitude *= 0.5; }\n"
-                    "  return sum / norm; }\n";
+                    "    sum += (a * 0.7 + b * 0.3) * amplitude; norm += amplitude; amplitude *= 0.5; scale *= 2; }\n"
+                    "  return sum * rcp(norm); }\n";
                 // ソリッドテクスチャ（ProcStudio::TextureScalar / TextureColor の solid = true と同じ式）
                 header +=
                     "float MG_SolidScalar(float3 p, int kind, uint basis, uint fractal, uint seed, float frequency, float octaves,\n"
@@ -2720,6 +2723,28 @@ namespace MaterialGraphVm
                 program.UsesTime = m_UsesTime;
                 program.UsesView = m_UsesView;
                 program.WorldSolidSpace = m_Graph.Settings.SolidSpace == 1;
+                program.NeedsLocalPos = false;
+                program.NeedsObjectScale = false;
+                program.NeedsSolidNormal = false;
+                for (const auto& instruction : m_Code)
+                {
+                    if (instruction.Code == 2 && !instruction.Imm.empty())
+                    {
+                        const int which = static_cast<int>(instruction.Imm[0]);
+                        if (which == 2 || which == 18 || (which == 3 && !program.WorldSolidSpace))
+                        {
+                            program.NeedsLocalPos = true;
+                        }
+                        else if (which == 11 || which == 13)
+                        {
+                            program.NeedsObjectScale = true;
+                        }
+                    }
+                    else if ((instruction.Code == 40 || instruction.Code == 49) && !program.WorldSolidSpace)
+                    {
+                        program.NeedsSolidNormal = true;
+                    }
+                }
                 program.Instructions = static_cast<int>(m_Code.size());
                 program.Registers = used;
                 program.Texels[0] = HeaderTexel(program, 0.0f);
@@ -3955,9 +3980,30 @@ namespace MaterialGraphVm
 
     std::array<float, 4> HeaderTexel(const Program& program, float time)
     {
+        uint32_t flags = 8u; // bit 3 = context usage flags (bits 4-6) are populated
+        if (program.UsesTime)
+        {
+            flags |= 1u;
+        }
+        if (program.WorldSolidSpace)
+        {
+            flags |= 2u;
+        }
+        if (program.NeedsLocalPos)
+        {
+            flags |= 16u;
+        }
+        if (program.NeedsObjectScale)
+        {
+            flags |= 32u;
+        }
+        if (program.NeedsSolidNormal)
+        {
+            flags |= 64u;
+        }
+        flags |= static_cast<uint32_t>(std::clamp(program.Registers, 0, kMaxRegisters)) << 8u;
         return {time, static_cast<float>(kHeaderTexels), static_cast<float>(program.Texels.size()),
-                static_cast<float>((program.UsesTime ? 1 : 0) | (program.WorldSolidSpace ? 2 : 0) |
-                                   (std::clamp(program.Registers, 0, kMaxRegisters) << 8))}; // bit 8 以上 = 使うレジスタ数
+                static_cast<float>(flags)}; // bit 8 以上 = 使うレジスタ数
     }
 
     Program Compile(const MaterialGraph& graph, const TextureResolver& resolveTexture)

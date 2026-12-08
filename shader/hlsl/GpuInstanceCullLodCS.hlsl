@@ -37,81 +37,121 @@ cbuffer CullLodConstants : register(b0)
     uint Padding0;
 };
 
-void CullInstance(uint3 dispatchThreadId)
+groupshared uint s_LodGroupCounts[3];
+groupshared uint s_LodGroupBases[3];
+
+[numthreads(64, 1, 1)]
+void main(uint3 dispatchThreadId : SV_DispatchThreadID, uint groupIndex : SV_GroupIndex)
 {
+    if (groupIndex < 3u)
+    {
+        s_LodGroupCounts[groupIndex] = 0u;
+        s_LodGroupBases[groupIndex] = 0u;
+    }
+    GroupMemoryBarrierWithGroupSync();
+
     const uint index = dispatchThreadId.x;
-    if (index >= CandidateCount)
-    {
-        return;
-    }
-
-    InstanceInput instance = CandidateInstances[index];
-    if (EnableFrustumCulling != 0 && instance.LodDistances.z >= 0.5f)
-    {
-        float3 worldCenter = mul(float4(instance.LocalCenter.xyz, 1.0f), instance.World).xyz;
-        float scaleX = length(instance.World[0].xyz);
-        float scaleY = length(instance.World[1].xyz);
-        float scaleZ = length(instance.World[2].xyz);
-        float worldRadius = length(instance.LocalExtents.xyz) * max(scaleX, max(scaleY, scaleZ));
-        [unroll] for (uint planeIndex = 0; planeIndex < 6; ++planeIndex)
-        {
-            float signedDistance = dot(float4(worldCenter, 1.0f), FrustumPlanes[planeIndex]);
-            if (signedDistance < -worldRadius)
-            {
-                return;
-            }
-        }
-    }
-
-    // インポスター置き換え（メイン視点のみ。影パスでは EnableImpostor = 0 で常に実メッシュ）。
-    if (EnableImpostor != 0 && instance.ImpostorInfo.w != 0 && instance.Impostor.w > 0.0f)
-    {
-        float3 toCamera = mul(float4(instance.Impostor.xyz, 1.0f), instance.World).xyz - CameraPosition.xyz;
-        if (dot(toCamera, toCamera) >= instance.Impostor.w * instance.Impostor.w)
-        {
-            uint slot = 0;
-            ImpostorArgs.InterlockedAdd(instance.ImpostorInfo.x * 16u + 4u, 1u, slot);
-            if (slot < instance.ImpostorInfo.z)
-            {
-                InstanceTransform impostor;
-                impostor.World = instance.World;
-                ImpostorInstances[instance.ImpostorInfo.y + slot] = impostor;
-            }
-            return;
-        }
-    }
-
-    float3 worldPosition = float3(instance.World[3][0], instance.World[3][1], instance.World[3][2]);
-    float distanceToCamera = length(worldPosition - CameraPosition.xyz);
-    uint lod = 0;
-    if (AvailableLodCount > 2 && distanceToCamera >= instance.LodDistances.y)
-    {
-        lod = 2;
-    }
-    else if (AvailableLodCount > 1 && distanceToCamera >= instance.LodDistances.x)
-    {
-        lod = 1;
-    }
-    lod = min(max(lod, MinimumLod), max(AvailableLodCount, 1u) - 1u);
-
-    uint destination = 0;
-    LodCounts.InterlockedAdd(CountOffset + lod * 4, 1, destination);
+    bool emitMesh = false;
+    uint selectedLod = 0u;
+    uint localOffset = 0u;
     InstanceTransform output;
-    output.World = instance.World;
-    if (lod == 0)
-    {
-        Lod0Instances[OutputBase + destination] = output;
-    }
-    else if (lod == 1)
-    {
-        Lod1Instances[OutputBase + destination] = output;
-    }
-    else
-    {
-        Lod2Instances[OutputBase + destination] = output;
-    }
-}
+    output.World = (row_major float4x4)0;
 
-[numthreads(64, 1, 1)] void main(uint3 dispatchThreadId : SV_DispatchThreadID) {
-    CullInstance(dispatchThreadId);
+    if (index < CandidateCount)
+    {
+        const InstanceInput instance = CandidateInstances[index];
+        bool culled = false;
+
+        if (EnableFrustumCulling != 0u && instance.LodDistances.z >= 0.5f)
+        {
+            const float3 worldCenter = mul(float4(instance.LocalCenter.xyz, 1.0f), instance.World).xyz;
+            const float scaleXSq = dot(instance.World[0].xyz, instance.World[0].xyz);
+            const float scaleYSq = dot(instance.World[1].xyz, instance.World[1].xyz);
+            const float scaleZSq = dot(instance.World[2].xyz, instance.World[2].xyz);
+            const float maxScaleSq = max(scaleXSq, max(scaleYSq, scaleZSq));
+            const float worldRadius = sqrt(dot(instance.LocalExtents.xyz, instance.LocalExtents.xyz) * maxScaleSq);
+            const float4 worldCenter4 = float4(worldCenter, 1.0f);
+            const float negativeRadius = -worldRadius;
+
+            [unroll] for (uint planeIndex = 0u; planeIndex < 6u; ++planeIndex)
+            {
+                if (dot(worldCenter4, FrustumPlanes[planeIndex]) < negativeRadius)
+                {
+                    culled = true;
+                    break;
+                }
+            }
+        }
+
+        if (!culled)
+        {
+            bool replacedByImpostor = false;
+            // インポスター置き換え（メイン視点のみ。影パスでは EnableImpostor = 0 で常に実メッシュ）。
+            if (EnableImpostor != 0u && instance.ImpostorInfo.w != 0u && instance.Impostor.w > 0.0f)
+            {
+                const float3 toCamera = mul(float4(instance.Impostor.xyz, 1.0f), instance.World).xyz - CameraPosition.xyz;
+                if (dot(toCamera, toCamera) >= instance.Impostor.w * instance.Impostor.w)
+                {
+                    uint slot = 0u;
+                    ImpostorArgs.InterlockedAdd(instance.ImpostorInfo.x * 16u + 4u, 1u, slot);
+                    if (slot < instance.ImpostorInfo.z)
+                    {
+                        InstanceTransform impostor;
+                        impostor.World = instance.World;
+                        ImpostorInstances[instance.ImpostorInfo.y + slot] = impostor;
+                    }
+                    replacedByImpostor = true;
+                }
+            }
+
+            if (!replacedByImpostor)
+            {
+                const float3 worldPosition = instance.World[3].xyz;
+                const float3 cameraDelta = worldPosition - CameraPosition.xyz;
+                const float distanceSq = dot(cameraDelta, cameraDelta);
+                uint lod = 0u;
+                if (AvailableLodCount > 2u &&
+                    (instance.LodDistances.y <= 0.0f || distanceSq >= instance.LodDistances.y * instance.LodDistances.y))
+                {
+                    lod = 2u;
+                }
+                else if (AvailableLodCount > 1u &&
+                         (instance.LodDistances.x <= 0.0f || distanceSq >= instance.LodDistances.x * instance.LodDistances.x))
+                {
+                    lod = 1u;
+                }
+                selectedLod = min(max(lod, MinimumLod), max(AvailableLodCount, 1u) - 1u);
+                output.World = instance.World;
+                emitMesh = true;
+                InterlockedAdd(s_LodGroupCounts[selectedLod], 1u, localOffset);
+            }
+        }
+    }
+
+    GroupMemoryBarrierWithGroupSync();
+
+    // Reserve one contiguous range per LOD per threadgroup to reduce global atomic traffic by up to 64x.
+    if (groupIndex < 3u && s_LodGroupCounts[groupIndex] > 0u)
+    {
+        LodCounts.InterlockedAdd(CountOffset + groupIndex * 4u, s_LodGroupCounts[groupIndex], s_LodGroupBases[groupIndex]);
+    }
+
+    GroupMemoryBarrierWithGroupSync();
+
+    if (emitMesh)
+    {
+        const uint destination = OutputBase + s_LodGroupBases[selectedLod] + localOffset;
+        if (selectedLod == 0u)
+        {
+            Lod0Instances[destination] = output;
+        }
+        else if (selectedLod == 1u)
+        {
+            Lod1Instances[destination] = output;
+        }
+        else
+        {
+            Lod2Instances[destination] = output;
+        }
+    }
 }

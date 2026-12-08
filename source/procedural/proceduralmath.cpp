@@ -6,6 +6,7 @@
 #include <ostream>
 #include <iomanip>
 #include <string>
+#include <thread>
 
 namespace Procedural
 {
@@ -30,15 +31,43 @@ namespace Procedural
         const int side = resolution + 1;
         const float size = std::clamp(settings.Size, 1.0f, 500.0f);
         const float height = std::clamp(settings.Height, 0.0f, 100.0f);
+        const float step = size / static_cast<float>(resolution);
+        const float origin = -0.5f * size;
         std::vector<float> heights(static_cast<size_t>(side) * side);
-        for (int row = 0; row < side; ++row)
-        {
-            for (int column = 0; column < side; ++column)
+        auto fillRows = [&](int rowStart, int rowEnd) {
+            for (int row = rowStart; row < rowEnd; ++row)
             {
-                const float x = size * (static_cast<float>(column) / resolution - 0.5f);
-                const float z = size * (static_cast<float>(row) / resolution - 0.5f);
-                heights[row * side + column] = settings.BaseHeight + SampleNoise(x, z, settings.Noise) * height;
+                const float z = origin + static_cast<float>(row) * step;
+                float* rowOut = heights.data() + static_cast<size_t>(row) * side;
+                for (int column = 0; column < side; ++column)
+                {
+                    const float x = origin + static_cast<float>(column) * step;
+                    rowOut[column] = settings.BaseHeight + SampleNoise(x, z, settings.Noise) * height;
+                }
             }
+        };
+        const int workerCount = std::clamp(static_cast<int>(std::thread::hardware_concurrency()), 1, 32);
+        if (side < 32 || workerCount == 1)
+        {
+            fillRows(0, side);
+            return heights;
+        }
+        const int activeWorkers = (std::min)(workerCount, side);
+        std::vector<std::thread> workers;
+        workers.reserve(static_cast<size_t>(activeWorkers - 1));
+        for (int workerIndex = 0; workerIndex < activeWorkers - 1; ++workerIndex)
+        {
+            const int rowStart = static_cast<int>((static_cast<int64_t>(side) * workerIndex) / activeWorkers);
+            const int rowEnd = static_cast<int>((static_cast<int64_t>(side) * (workerIndex + 1)) / activeWorkers);
+            workers.emplace_back([&, rowStart, rowEnd] {
+                fillRows(rowStart, rowEnd);
+            });
+        }
+        const int mainStart = static_cast<int>((static_cast<int64_t>(side) * (activeWorkers - 1)) / activeWorkers);
+        fillRows(mainStart, side);
+        for (auto& thread : workers)
+        {
+            thread.join();
         }
         return heights;
     }
@@ -50,23 +79,33 @@ namespace Procedural
             return {};
         }
         const double cycles = time * speed;
+        if (cycles == 0.0)
+        {
+            return {};
+        }
         const float phase = static_cast<float>(std::remainder(cycles, 1.0) * 2.0 * kPi);
         switch (method)
         {
-            case MotionMethod::Wave:
-                return {amplitude.X * std::sin(phase), amplitude.Y * std::sin(phase), amplitude.Z * std::sin(phase)};
-            case MotionMethod::Orbit:
-                return {amplitude.X * (std::cos(phase) - 1.0f), amplitude.Y * std::sin(phase),
-                        amplitude.Z * std::sin(phase)};
+            case MotionMethod::Wave: {
+                const float sine = std::sin(phase);
+                return {amplitude.X * sine, amplitude.Y * sine, amplitude.Z * sine};
+            }
+            case MotionMethod::Orbit: {
+                const float sine = std::sin(phase);
+                return {amplitude.X * (std::cos(phase) - 1.0f), amplitude.Y * sine, amplitude.Z * sine};
+            }
             case MotionMethod::Noise: {
-                NoiseSettings settings;
+                BasicNoiseSettings settings;
                 settings.Method = NoiseMethod::Perlin;
                 settings.Seed = seed;
                 settings.Frequency = 1.0f;
                 const float coordinate = static_cast<float>(std::remainder(cycles, 8192.0));
-                return {amplitude.X * (SampleNoise(coordinate, 11.2f, settings) - SampleNoise(0.0f, 11.2f, settings)),
-                        amplitude.Y * (SampleNoise(coordinate, 37.9f, settings) - SampleNoise(0.0f, 37.9f, settings)),
-                        amplitude.Z * (SampleNoise(coordinate, 93.1f, settings) - SampleNoise(0.0f, 93.1f, settings))};
+                return {amplitude.X *
+                            (SampleSingleNoise(coordinate, 11.2f, settings) - SampleSingleNoise(0.0f, 11.2f, settings)),
+                        amplitude.Y *
+                            (SampleSingleNoise(coordinate, 37.9f, settings) - SampleSingleNoise(0.0f, 37.9f, settings)),
+                        amplitude.Z *
+                            (SampleSingleNoise(coordinate, 93.1f, settings) - SampleSingleNoise(0.0f, 93.1f, settings))};
             }
             default:
                 return {};

@@ -206,7 +206,7 @@ float3 ComputeRefraction(SurfaceData surface, float3 position, float3 normal, fl
         ray.Direction = exitDirection;
         ray.TMin = 0.001f;
         ray.TMax = 200.0f;
-        RayQuery<RAY_FLAG_FORCE_OPAQUE> query;
+        RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> query;
         query.TraceRayInline(LightingScene, RAY_FLAG_NONE, 0x03, ray);
         while (query.Proceed())
         {
@@ -476,7 +476,7 @@ float4 ShadeForward(in PSInput3D In, bool frontFace = true)
             In.WorldPos, ddx(In.WorldPos), ddy(In.WorldPos), surfaceNormal, In.Position.xy,
             clamp((int)round(VirtualShadowGlobal.z), 0, 3), false, toonView, baseColor.rgb,
             material.rgb, shadowSoftness, directLight, toonDirection, toonColor,
-            attenuation, volume, range, visibility);
+            attenuation, volume, range, visibility, false);
         float3 irradiance = SampleEnvironmentLatLong(surfaceNormal, 1.0f);
         float3 color = directLight + EvaluateLiveToonAmbientStyled(baseColor.rgb, irradiance, shaderClass);
         [branch] if (!IsLiveToonEyeClass(shaderClass) && LiveToonStyle3.z > 0.0f && LiveToonStyle0.x > 0.0f)
@@ -569,7 +569,7 @@ float4 ShadeForward(in PSInput3D In, bool frontFace = true)
             ResolveSurfaceLightAggregateShadowed(In.WorldPos, worldPosDx, worldPosDy, surfaceNormal,
                                                  In.Position.xy, filterRadius, true, viewDir, surface.BaseColor,
                                                  material.rgb, shadowSoftness, directLight, lightDir, lightColor,
-                                                 lightAttenuation, volumeScatter, rangeBlend, visibility);
+                                                 lightAttenuation, volumeScatter, rangeBlend, visibility, false);
             // ガラスは直接光だけを受ける。基本ローブに環境照明、
             // 画面空間 GI、反射プローブの寄与を加えない。
             const bool glassMaterial = surface.Transmission > 0.0f;
@@ -617,7 +617,7 @@ float4 ShadeForward(in PSInput3D In, bool frontFace = true)
             ResolveSurfaceLightAggregateShadowed(In.WorldPos, worldPosDx, worldPosDy, N, In.Position.xy,
                                                  filterRadius, true, viewDir, 0.0f, float3(0.0f, surface.Roughness, f0),
                                                  shadowSoftness, specularDirect, glassLightDir, glassLightColor,
-                                                 glassAttenuation, glassVolume, glassRange, glassVisibility);
+                                                 glassAttenuation, glassVolume, glassRange, glassVisibility, false);
             float3 glassColor = specularDirect + T * background + surface.Emissive;
             if (glassWeight >= 0.999f)
             {

@@ -958,7 +958,7 @@ bool PrimitiveGeometry::UploadVertices(EntityID entity, const vector<Vertex>& ve
     return true;
 }
 
-bool PrimitiveGeometry::EnsureChunkPlaneMeshlets(EntityID owner)
+bool PrimitiveGeometry::EnsureChunkPlaneMeshlets(EntityID owner, std::shared_ptr<StaticMeshData>* replaced)
 {
     if (!Registry::IsAlive(owner) || !ComponentManager::HasComponent<MeshComponent>(owner))
     {
@@ -997,6 +997,10 @@ bool PrimitiveGeometry::EnsureChunkPlaneMeshlets(EntityID owner)
 
     chunkMesh->VertexBuffer = mesh.VertexBuffer;
     chunkMesh->VertexBufferView = mesh.VertexBufferView;
+    if (replaced != nullptr)
+    {
+        *replaced = mesh.NaniteMesh;
+    }
     mesh.NaniteMesh = move(chunkMesh);
     GpuSceneChanges::Notify(owner, GpuSceneDirtyFlags::Mesh | GpuSceneDirtyFlags::Bounds);
     return true;

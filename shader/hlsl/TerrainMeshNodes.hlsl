@@ -122,16 +122,19 @@ void VGClassify(DispatchNodeInputRecord<TNClassifyRecord> input, uint3 group : S
 {
     const uint local = input.Get().Base + group.x * TN_CLASSIFY_THREADS + threadIndex;
     const uint meshlet = MeshletBase + local;
+    const float4x4 localToClip = mul(mul(World, View), Projection);
+    const float4x4 previousLocalToClip = mul(PreviousWorld, PreviousViewProjection);
     bool visible = false;
     if (local < input.Get().End)
     {
         float3 low, high;
         TNMeshletBounds(meshlet, low, high);
-        visible = MeshBoundsVisible((low + high) * 0.5f, max((high - low) * 0.5f, 0.0001f));
+        visible = MeshBoundsVisibleWithMatrices((low + high) * 0.5f, max((high - low) * 0.5f, 0.0001f), localToClip,
+                                                previousLocalToClip);
     }
     // 見えるものをグループ内で詰め、グループ単位のレコード（動作実績のある形）でまとめて送る
     uint slot, total;
-    MeshNodeCompact(visible, threadIndex, slot, total);
+    MeshNodeCompactGroup(visible, threadIndex, TN_CLASSIFY_THREADS, slot, total);
     GroupNodeOutputRecords<TNRasterRecord> records = raster[0].GetGroupNodeOutputRecords(total);
     if (visible)
     {
@@ -147,7 +150,7 @@ float4 TNClipPosition(uint index, float4x4 localToClip)
 
 // 1 レコード = 見えるメッシュレット 1 個（頂点は三角形ごとに 3 つ。MeshVisibility.hlsl の MSMain と同じ出力）。
 // 視錐台・背面・微小三角形で捨てた三角形は出力しない（残りを三角形番号の順に詰める）。
-// MeshNodeCompact をまたぐ生レジスタを uint3 だけに抑えて占有率を保ちつつ、localToClip で行列積を減らす。
+// MeshNodeCompactGroup をまたぐ生レジスタを uint3 だけに抑えて占有率を保ちつつ、合成行列で乗算を減らす。
 [Shader("node")]
 [NodeLaunch("mesh")]
 [NodeDispatchGrid(1, 1, 1)]
@@ -164,24 +167,25 @@ void VGRasterNode(DispatchNodeInputRecord<TNRasterRecord> nodeInput, uint thread
     const uint remainingIndices = firstIndex < indexLimit ? indexLimit - firstIndex : 0u;
     const uint primitiveCount = min(remainingIndices / 3u, MeshletTriangleCount);
     const uint inputBase = firstIndex + threadIndex * 3u;
+    const float4x4 worldView = mul(World, View);
+    const float4x4 localToClip = mul(worldView, Projection);
     uint3 corners = uint3(0u, 0u, 0u);
     bool keep = false;
     if (threadIndex < primitiveCount)
     {
-        const float4x4 localToClip = mul(mul(World, View), Projection);
         corners = uint3(LoadMeshIndex(inputBase), LoadMeshIndex(inputBase + 1u), LoadMeshIndex(inputBase + 2u));
         keep = !MeshNodeTriangleCulled(TNClipPosition(corners.x, localToClip), TNClipPosition(corners.y, localToClip),
                                        TNClipPosition(corners.z, localToClip), ViewportSize, MESH_NODE_CULL_BACK != 0);
     }
     uint slot, total;
-    MeshNodeCompact(keep, threadIndex, slot, total);
+    MeshNodeCompactGroup(keep, threadIndex, 64u, slot, total);
     SetMeshOutputCounts(total * 3u, total);
     if (keep)
     {
         const uint outputBase = slot * 3u;
-        outputVertices[outputBase + 0u] = BuildMeshVertex(corners.x, meshletIndex);
-        outputVertices[outputBase + 1u] = BuildMeshVertex(corners.y, meshletIndex);
-        outputVertices[outputBase + 2u] = BuildMeshVertex(corners.z, meshletIndex);
+        outputVertices[outputBase + 0u] = BuildMeshVertexFast(corners.x, meshletIndex, worldView, localToClip);
+        outputVertices[outputBase + 1u] = BuildMeshVertexFast(corners.y, meshletIndex, worldView, localToClip);
+        outputVertices[outputBase + 2u] = BuildMeshVertexFast(corners.z, meshletIndex, worldView, localToClip);
         outputTriangles[slot] = uint3(outputBase, outputBase + 1u, outputBase + 2u);
     }
 }

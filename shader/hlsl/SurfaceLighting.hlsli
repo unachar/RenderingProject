@@ -605,42 +605,78 @@ float KajiyaKaySpecular(float3 T, float3 H, float exponent)
     return smoothstep(-1.0f, 0.0f, TdotH) * pow(sinTH, exponent);
 }
 
-float3 EvaluatePbrDirectLight(float3 N, float3 V, float3 L, float3 radiance, float3 albedo, float3 materialData,
-                              float shadowSoftness)
+struct PbrSurfacePrecomputed
+{
+    float3 Albedo;
+    float3 DiffuseAlbedoOverPi;
+    float3 F0;
+    float3 EnergyCompensation;
+    float2 Dfg;
+    float Metallic;
+    float Roughness;
+    float Alpha;
+    float Alpha2;
+    float NdotV;
+    float G_V;
+    float K;
+    float TerminatorWidth;
+    float InvOnePlusTerminator;
+    bool HasDfg;
+};
+
+PbrSurfacePrecomputed BuildPbrSurfacePrecomputed(float3 N, float3 V, float3 albedo, float3 materialData,
+                                                 float shadowSoftness)
+{
+    const float PI = 3.14159265359f;
+    PbrSurfacePrecomputed pbr = (PbrSurfacePrecomputed)0;
+    pbr.Albedo = albedo;
+    pbr.Metallic = saturate(materialData.r);
+    pbr.Roughness = clamp(materialData.g, 0.04f, 1.0f);
+    float specularF0 = saturate(materialData.b);
+    pbr.F0 = lerp(float3(specularF0, specularF0, specularF0), albedo, pbr.Metallic);
+    pbr.DiffuseAlbedoOverPi = (1.0f - pbr.Metallic) * albedo / PI;
+    pbr.Alpha = pbr.Roughness * pbr.Roughness;
+    pbr.Alpha2 = pbr.Alpha * pbr.Alpha;
+    pbr.NdotV = saturate(dot(N, V));
+    float r = pbr.Roughness + 1.0f;
+    pbr.K = (r * r) * 0.125f;
+    pbr.G_V = pbr.NdotV / max(pbr.NdotV * (1.0f - pbr.K) + pbr.K, 0.00001f);
+    pbr.TerminatorWidth = lerp(0.08f, 0.45f, saturate(shadowSoftness * 2.0f));
+    pbr.InvOnePlusTerminator = 1.0f / (1.0f + pbr.TerminatorWidth);
+    pbr.EnergyCompensation = float3(1.0f, 1.0f, 1.0f);
+    pbr.Dfg = float2(0.0f, 0.0f);
+    pbr.HasDfg = false;
+    if (QualityEnergyCompensation())
+    {
+        pbr.Dfg = SampleDfg(pbr.NdotV, pbr.Roughness);
+        float Ess = max(pbr.Dfg.x + pbr.Dfg.y, 0.05f);
+        pbr.EnergyCompensation = 1.0f + pbr.F0 * (1.0f / Ess - 1.0f);
+        pbr.HasDfg = true;
+    }
+    return pbr;
+}
+
+float3 EvaluatePbrDirectLightPrecomputed(float3 N, float3 V, float3 L, float3 radiance, PbrSurfacePrecomputed pbr)
 {
     const float PI = 3.14159265359f;
     float3 H = SafeNormalizeCommon(L + V, N);
 
     float rawNdotL = dot(N, L);
     float NdotLScalar = saturate(rawNdotL);
-    float NdotV = saturate(dot(N, V));
     float NdotH = saturate(dot(N, H));
     float VdotH = saturate(dot(V, H));
 
-    float metallic = saturate(materialData.r);
-    float roughness = clamp(materialData.g, 0.04f, 1.0f);
-    float specularF0 = saturate(materialData.b);
+    float d = NdotH * NdotH * (pbr.Alpha2 - 1.0f) + 1.0f;
+    float D = pbr.Alpha2 / max(PI * d * d, 0.00001f);
 
-    float3 F0 = lerp(float3(specularF0, specularF0, specularF0), albedo, metallic);
-
-    float a = roughness * roughness;
-    float a2 = a * a;
-
-    float d = NdotH * NdotH * (a2 - 1.0f) + 1.0f;
-    float D = a2 / max(PI * d * d, 0.00001f);
-
-    float r = roughness + 1.0f;
-    float k = (r * r) / 8.0f;
-
-    float G_L = NdotLScalar / max(NdotLScalar * (1.0f - k) + k, 0.00001f);
-    float G_V = NdotV / max(NdotV * (1.0f - k) + k, 0.00001f);
-    float G = G_L * G_V;
+    float G_L = NdotLScalar / max(NdotLScalar * (1.0f - pbr.K) + pbr.K, 0.00001f);
+    float G = G_L * pbr.G_V;
 
     float oneMinusVdotH = 1.0f - VdotH;
     float oneMinusVdotH2 = oneMinusVdotH * oneMinusVdotH;
     float oneMinusVdotH5 = oneMinusVdotH2 * oneMinusVdotH2 * oneMinusVdotH;
 
-    float3 F = F0 + (1.0f - F0) * oneMinusVdotH5;
+    float3 F = pbr.F0 + (1.0f - pbr.F0) * oneMinusVdotH5;
 
     const uint model = g_ShadingModel.Model;
     const float strength = g_ShadingModel.Strength;
@@ -650,8 +686,8 @@ float3 EvaluatePbrDirectLight(float3 N, float3 V, float3 L, float3 radiance, flo
         float3 T = SurfaceTangent(N);
         float3 B = cross(N, T);
         float aspect = sqrt(1.0f - 0.9f * strength);
-        float at = max(a / aspect, 0.002f);
-        float ab = max(a * aspect, 0.002f);
+        float at = max(pbr.Alpha / aspect, 0.002f);
+        float ab = max(pbr.Alpha * aspect, 0.002f);
         float TdotH = dot(T, H);
         float BdotH = dot(B, H);
         float denominator = TdotH * TdotH / (at * at) + BdotH * BdotH / (ab * ab) + NdotH * NdotH;
@@ -660,8 +696,8 @@ float3 EvaluatePbrDirectLight(float3 N, float3 V, float3 L, float3 radiance, flo
     if (model == kShadingSkin && strength > 0.0f)
     {
         // 2 ローブの皮膚の鏡面反射（Jimenez / d'Eon）：鋭い油膜層と広い表皮。
-        float roughA = max(roughness * 0.75f, 0.04f);
-        float roughB = min(roughness * 1.35f, 1.0f);
+        float roughA = max(pbr.Roughness * 0.75f, 0.04f);
+        float roughB = min(pbr.Roughness * 1.35f, 1.0f);
         float aA = roughA * roughA;
         float aB = roughB * roughB;
         float dA = NdotH * NdotH * (aA * aA - 1.0f) + 1.0f;
@@ -671,18 +707,12 @@ float3 EvaluatePbrDirectLight(float3 N, float3 V, float3 L, float3 radiance, flo
     }
 
     float3 specularBRDF = D * G * F;
-    specularBRDF /= max(4.0f * NdotLScalar * NdotV, 0.00001f);
-    specularBRDF *= SpecularEnergyCompensation(F0, NdotV, roughness);
+    specularBRDF /= max(4.0f * NdotLScalar * pbr.NdotV, 0.00001f);
+    specularBRDF *= pbr.EnergyCompensation;
 
-    float3 kS = F;
-    float3 kD = 1.0f - kS;
-    kD *= 1.0f - metallic;
+    float3 diffuseBRDF = (1.0f - F) * pbr.DiffuseAlbedoOverPi;
 
-    float3 diffuseBRDF = kD * albedo / PI;
-
-    float terminatorWidth = lerp(0.08f, 0.45f, saturate(shadowSoftness * 2.0f));
-    float wrappedNdotL = saturate((rawNdotL + terminatorWidth) / (1.0f + terminatorWidth));
-
+    float wrappedNdotL = saturate((rawNdotL + pbr.TerminatorWidth) * pbr.InvOnePlusTerminator);
     wrappedNdotL = wrappedNdotL * wrappedNdotL * (3.0f - 2.0f * wrappedNdotL);
 
     float3 diffuseTerm = diffuseBRDF * wrappedNdotL;
@@ -699,26 +729,26 @@ float3 EvaluatePbrDirectLight(float3 N, float3 V, float3 L, float3 radiance, flo
         // 耳や指などの薄い部分：裏から透過する光。
         float3 transmitDirection = SafeNormalizeCommon(L + N * 0.35f, L);
         float transmission = pow(saturate(dot(V, -transmitDirection)), 4.0f) * saturate(-rawNdotL + 0.3f);
-        extra += albedo * float3(1.0f, 0.35f, 0.22f) * transmission * strength * 0.35f;
+        extra += pbr.Albedo * float3(1.0f, 0.35f, 0.22f) * transmission * strength * 0.35f;
     }
     else if (model == kShadingHair && strength > 0.0f)
     {
         // ずらした 2 ローブの Kajiya-Kay（Scheuermann 2004）：白い一次成分と色付きの二次成分。
         float3 T = SurfaceTangent(N);
-        float exponent = clamp(2.0f / max(a * a, 0.0004f), 4.0f, 512.0f);
+        float exponent = clamp(2.0f / max(pbr.Alpha2, 0.0004f), 4.0f, 512.0f);
         float primary = KajiyaKaySpecular(SafeNormalizeCommon(T + N * -0.08f, T), H, exponent);
         float secondary = KajiyaKaySpecular(SafeNormalizeCommon(T + N * 0.12f, T), H, exponent * 0.25f);
-        float3 hairSpecular = (F * primary + albedo * secondary * 0.6f) * NdotLScalar * 0.25f;
+        float3 hairSpecular = (F * primary + pbr.Albedo * secondary * 0.6f) * NdotLScalar * 0.25f;
         specularTerm = lerp(specularTerm, hairSpecular, strength);
         // 毛束は明暗境界の周囲へ光を散乱する。
-        diffuseTerm = lerp(diffuseTerm, albedo / PI * saturate(rawNdotL * 0.75f + 0.25f) * (1.0f - metallic), strength);
+        diffuseTerm = lerp(diffuseTerm, pbr.DiffuseAlbedoOverPi * saturate(rawNdotL * 0.75f + 0.25f), strength);
     }
     else if (model == kShadingSheen && strength > 0.0f)
     {
         // 布のシーン反射：Charlie 分布と Neubelt の可視性項。
-        float sheenVisibility = 1.0f / max(4.0f * (NdotLScalar + NdotV - NdotLScalar * NdotV), 0.00001f);
-        float3 sheenColor = lerp(float3(1.0f, 1.0f, 1.0f), albedo, 0.5f) * strength;
-        extra += sheenColor * DistributionCharlie(NdotH, roughness) * sheenVisibility * NdotLScalar;
+        float sheenVisibility = 1.0f / max(4.0f * (NdotLScalar + pbr.NdotV - NdotLScalar * pbr.NdotV), 0.00001f);
+        float3 sheenColor = lerp(float3(1.0f, 1.0f, 1.0f), pbr.Albedo, 0.5f) * strength;
+        extra += sheenColor * DistributionCharlie(NdotH, pbr.Roughness) * sheenVisibility * NdotLScalar;
         diffuseTerm *= 1.0f - 0.25f * strength;
     }
     else if (model == kShadingClearCoat && strength > 0.0f)
@@ -735,6 +765,13 @@ float3 EvaluatePbrDirectLight(float3 N, float3 V, float3 L, float3 radiance, flo
     }
 
     return (diffuseTerm + specularTerm * g_LightSpecularScale + extra) * radiance;
+}
+
+float3 EvaluatePbrDirectLight(float3 N, float3 V, float3 L, float3 radiance, float3 albedo, float3 materialData,
+                              float shadowSoftness)
+{
+    PbrSurfacePrecomputed pbr = BuildPbrSurfacePrecomputed(N, V, albedo, materialData, shadowSoftness);
+    return EvaluatePbrDirectLightPrecomputed(N, V, L, radiance, pbr);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -931,7 +968,14 @@ float3 EvaluateRectLightLtcTinted(float3 N, float3 V, float3 P, float3 center, f
     float2 t2 = LtcAmplitudeLut.SampleLevel(PbrLutSampler, uv, 0);
     float3x3 minv = float3x3(t1.x, 0.0f, t1.y, 0.0f, 1.0f, 0.0f, t1.z, 0.0f, t1.w);
     float3 FssEss = F0 * (t2.x - t2.y) + t2.y;
-    specular = LtcEvaluateQuad(N, V, P, minv, corners) * FssEss * SpecularEnergyCompensation(F0, NdotV, roughness);
+    // t2.x がすでに分割和 Ess = A + B と一致するため、エネルギー補償のために LUT を再参照しない。
+    float3 energyCompensation = float3(1.0f, 1.0f, 1.0f);
+    if (QualityEnergyCompensation())
+    {
+        float Ess = max(t2.x, 0.05f);
+        energyCompensation = 1.0f + F0 * (1.0f / Ess - 1.0f);
+    }
+    specular = LtcEvaluateQuad(N, V, P, minv, corners) * FssEss * energyCompensation;
 #endif
     float3 kD = (1.0f - F0) * (1.0f - metallic);
     return albedo * kD * diffuse * diffuseTint + specular * specularTint;
@@ -1010,7 +1054,8 @@ void AccumulateSurfaceLight(int cbIndex, float4 lightDirection, float4 lightPosi
                             float visibilityOverride, float3 worldPos, float3 worldPosDx, float3 worldPosDy,
                             float3 normal, float2 pixelPosition, int shadowFilterRadius, bool evaluatePbr,
                             float3 viewDir, float3 albedo, float3 materialData, float shadowSoftness,
-                            float3 monitorColor, float4 iesProfile, inout SurfaceLightAccumulator acc)
+                            float3 monitorColor, float4 iesProfile, PbrSurfacePrecomputed pbrPrecomputed,
+                            bool accumulateLegacyAggregate, inout SurfaceLightAccumulator acc)
 {
     float3 singleDir;
     float singleAttenuation;
@@ -1195,8 +1240,8 @@ void AccumulateSurfaceLight(int cbIndex, float4 lightDirection, float4 lightPosi
         }
         else
         {
-            acc.PbrDirect += sampleWeight * EvaluatePbrDirectLight(normal, viewDir, singleDir, singleColor, albedo,
-                                                                   materialData, shadowSoftness);
+            acc.PbrDirect += sampleWeight * EvaluatePbrDirectLightPrecomputed(normal, viewDir, singleDir, singleColor,
+                                                                              pbrPrecomputed);
         }
     }
 
@@ -1215,16 +1260,19 @@ void AccumulateSurfaceLight(int cbIndex, float4 lightDirection, float4 lightPosi
             g_LiveToonClass, materialData.g, g_LiveToonShadow.x, shadowSoftness, g_LiveToonShadow.y);
     }
 
-    float weight = max(dot(authoredLightColor * lightIntensityValue, float3(0.299f, 0.587f, 0.114f)), 0.0001f) *
-                   singleAttenuation * sampleWeight;
-    acc.DirSum += singleDir * weight;
-    acc.ColorSum += singleColor * sampleWeight;
-    acc.WeightSum += weight;
-    acc.MaxAttenuation = max(acc.MaxAttenuation, singleAttenuation);
-    float visibilityLuminance = dot(shadowVisibility, float3(0.2126f, 0.7152f, 0.0722f));
-    acc.VolumeSum += singleVolume * lightIntensityValue * visibilityLuminance;
-    acc.RangeSum += saturate((max(lightDirection.w, 1.0f) - 1.0f) / 7.0f) * weight;
-    acc.ShadowSum += visibilityLuminance * weight;
+    if (accumulateLegacyAggregate)
+    {
+        float weight = max(dot(authoredLightColor * lightIntensityValue, float3(0.299f, 0.587f, 0.114f)), 0.0001f) *
+                       singleAttenuation * sampleWeight;
+        acc.DirSum += singleDir * weight;
+        acc.ColorSum += singleColor * sampleWeight;
+        acc.WeightSum += weight;
+        acc.MaxAttenuation = max(acc.MaxAttenuation, singleAttenuation);
+        float visibilityLuminance = dot(shadowVisibility, float3(0.2126f, 0.7152f, 0.0722f));
+        acc.VolumeSum += singleVolume * lightIntensityValue * visibilityLuminance;
+        acc.RangeSum += saturate((max(lightDirection.w, 1.0f) - 1.0f) / 7.0f) * weight;
+        acc.ShadowSum += visibilityLuminance * weight;
+    }
     g_LightSpecularScale = 1.0f;
 }
 
@@ -1235,7 +1283,8 @@ void AccumulateSurfaceLight(int cbIndex, float4 lightDirection, float4 lightPosi
 void MLAccumulateSampleSet(uint2 samplePixel, float weight, float3 worldPos, float3 worldPosDx, float3 worldPosDy,
                            float3 normal, float2 pixelPosition, int shadowFilterRadius, float3 viewDir, float3 albedo,
                            float3 materialData, float shadowSoftness, float3 monitorColor,
-                           inout SurfaceLightAccumulator acc)
+                           PbrSurfacePrecomputed pbrPrecomputed, bool accumulateLegacyAggregate,
+                           bool trackMinHitDistance, inout float minHitDistance, inout SurfaceLightAccumulator acc)
 {
     const uint sampleCount = MLStochastic.y;
     const uint sampleBase = MLSampleBase(samplePixel);
@@ -1248,11 +1297,16 @@ void MLAccumulateSampleSet(uint2 samplePixel, float weight, float3 worldPos, flo
             continue;
         }
         const MegaLightData sampledLight = MegaLightBuffer[lightSample.x & ML_SAMPLE_INDEX];
+        if (trackMinHitDistance)
+        {
+            minHitDistance = min(minHitDistance, length(sampledLight.PositionType.xyz - worldPos));
+        }
         const float visibility = (lightSample.x & ML_SAMPLE_VISIBLE) != 0u ? 1.0f : 0.0f;
         AccumulateSurfaceLight(-1, sampledLight.DirectionRange, sampledLight.PositionType, sampledLight.Extra,
                                sampledLight.Color, false, false, asfloat(lightSample.y) * scale, visibility, worldPos,
                                worldPosDx, worldPosDy, normal, pixelPosition, shadowFilterRadius, true, viewDir, albedo,
-                               materialData, shadowSoftness, monitorColor, sampledLight.IesProfile, acc);
+                               materialData, shadowSoftness, monitorColor, sampledLight.IesProfile, pbrPrecomputed,
+                               accumulateLegacyAggregate, acc);
     }
 }
 
@@ -1262,15 +1316,21 @@ void MLAccumulateSampleSet(uint2 samplePixel, float weight, float3 worldPos, flo
 void MLAccumulateStochasticSamples(float3 worldPos, float3 worldPosDx, float3 worldPosDy, float3 normal,
                                    float2 pixelPosition, int shadowFilterRadius, float3 viewDir, float3 albedo,
                                    float3 materialData, float shadowSoftness, float3 monitorColor,
-                                   inout SurfaceLightAccumulator acc)
+                                   PbrSurfacePrecomputed pbrPrecomputed, bool accumulateLegacyAggregate,
+                                   inout SurfaceLightAccumulator acc, out float outRepresentativeHitDistance,
+                                   bool trackRepresentativeHitDistance = false)
 {
+    outRepresentativeHitDistance = 1.0e4f;
     const uint2 pixel = uint2(pixelPosition);
     if (MLSampleScale() == 1u)
     {
         MLAccumulateSampleSet(pixel, 1.0f, worldPos, worldPosDx, worldPosDy, normal, pixelPosition, shadowFilterRadius,
-                              viewDir, albedo, materialData, shadowSoftness, monitorColor, acc);
+                              viewDir, albedo, materialData, shadowSoftness, monitorColor, pbrPrecomputed,
+                              accumulateLegacyAggregate, trackRepresentativeHitDistance, outRepresentativeHitDistance,
+                              acc);
         return;
     }
+    const uint2 representativeSample = MLScreenToSample(pixel);
     const float viewZ = mul(float4(worldPos, 1.0f), MLWorldToView).z;
     // サンプルの代表ピクセルを基準にした双線形の位置
     const uint2 offsets[4] = {uint2(0u, 0u), uint2(1u, 1u), uint2(1u, 0u), uint2(0u, 1u)};
@@ -1305,30 +1365,60 @@ void MLAccumulateStochasticSamples(float3 worldPos, float3 worldPosDx, float3 wo
     if (weightSum <= 1.0e-5f)
     {
         // 近いサンプルが無い（細い物体・境界）：このピクセルを含むサンプルだけを使う
-        MLAccumulateSampleSet(MLScreenToSample(pixel), 1.0f, worldPos, worldPosDx, worldPosDy, normal, pixelPosition,
-                              shadowFilterRadius, viewDir, albedo, materialData, shadowSoftness, monitorColor, acc);
+        MLAccumulateSampleSet(representativeSample, 1.0f, worldPos, worldPosDx, worldPosDy, normal, pixelPosition,
+                              shadowFilterRadius, viewDir, albedo, materialData, shadowSoftness, monitorColor,
+                              pbrPrecomputed, accumulateLegacyAggregate, trackRepresentativeHitDistance,
+                              outRepresentativeHitDistance, acc);
         return;
     }
+    bool trackedRepresentative = false;
     [loop] for (uint candidate = 0u; candidate < 4u; ++candidate)
     {
         if (weights[candidate] <= 0.0f)
         {
             continue;
         }
+        const bool isRepresentative =
+            trackRepresentativeHitDistance && all(candidates[candidate] == representativeSample);
+        if (isRepresentative)
+        {
+            trackedRepresentative = true;
+        }
         MLAccumulateSampleSet(candidates[candidate], weights[candidate] / weightSum, worldPos, worldPosDx, worldPosDy,
                               normal, pixelPosition, shadowFilterRadius, viewDir, albedo, materialData, shadowSoftness,
-                              monitorColor, acc);
+                              monitorColor, pbrPrecomputed, accumulateLegacyAggregate, isRepresentative,
+                              outRepresentativeHitDistance, acc);
+    }
+    if (trackRepresentativeHitDistance && !trackedRepresentative)
+    {
+        const uint sampleBase = MLSampleBase(representativeSample);
+        for (uint k = 0u; k < MLStochastic.y; ++k)
+        {
+            const uint4 lightSample = MegaLightSamples[sampleBase + k];
+            if ((lightSample.x & ML_SAMPLE_VALID) == 0u)
+            {
+                continue;
+            }
+            outRepresentativeHitDistance = min(
+                outRepresentativeHitDistance,
+                length(MegaLightBuffer[lightSample.x & ML_SAMPLE_INDEX].PositionType.xyz - worldPos));
+        }
     }
 }
 
 // デモジュレーション係数：拡散アルベド + 鏡面の方向アルベド（DFG の split sum）
 //   デノイズはこれで割った値（照明だけ）をぼかし、ディファードで掛け戻す → テクスチャの模様がぼけない
-float3 MLRemodulation(float3 N, float3 V, float3 albedo, float3 materialData)
+float3 MLRemodulation(float3 N, float3 V, float3 albedo, float3 materialData, bool hasCachedDfg = false,
+                      float2 cachedDfg = float2(0.0f, 0.0f))
 {
     const float metallic = saturate(materialData.r);
     const float roughness = clamp(materialData.g, 0.04f, 1.0f);
     const float3 F0 = lerp(saturate(materialData.b).xxx, albedo, metallic);
-    const float2 dfg = SampleDfg(saturate(dot(N, V)), roughness);
+    float2 dfg = cachedDfg;
+    if (!hasCachedDfg)
+    {
+        dfg = SampleDfg(saturate(dot(N, V)), roughness);
+    }
     const float3 reflectance = albedo * (1.0f - metallic) + F0 * dfg.x + dfg.y;
     return max(reflectance, 0.02f);
 }
@@ -1339,7 +1429,7 @@ void ResolveSurfaceLightAggregateShadowed(float3 worldPos, float3 worldPosDx, fl
                                           float3 viewDir, float3 albedo, float3 materialData, float shadowSoftness,
                                           out float3 pbrDirectLight, out float3 lightDir, out float3 lightColor,
                                           out float attenuation, out float volumeScatter, out float rangeBlend,
-                                          out float aggregateShadowVisibility)
+                                          out float aggregateShadowVisibility, bool accumulateLegacyAggregate = true)
 {
     pbrDirectLight = 0.0f;
     lightDir = SafeNormalizeCommon(LightDirection.xyz, float3(0.0f, 1.0f, 0.0f));
@@ -1351,6 +1441,11 @@ void ResolveSurfaceLightAggregateShadowed(float3 worldPos, float3 worldPosDx, fl
 
     int count = min((int)round(LightCount.x), MAX_SHADER_LIGHTS);
     SurfaceLightAccumulator acc = (SurfaceLightAccumulator)0;
+    PbrSurfacePrecomputed pbrPrecomputed = (PbrSurfacePrecomputed)0;
+    if (evaluatePbr)
+    {
+        pbrPrecomputed = BuildPbrSurfacePrecomputed(normal, viewDir, albedo, materialData, shadowSoftness);
+    }
 #ifdef MEGALIGHTS_GRID
 #ifdef MEGALIGHTS_FORWARD
     // M7：Forward / 半透明（グリッドが Forward 用に構築されたフレームだけ）
@@ -1363,11 +1458,9 @@ void ResolveSurfaceLightAggregateShadowed(float3 worldPos, float3 worldPosDx, fl
     bool useLightGrid = HasLightTileGridCommon();
     uint tileBase = useLightGrid ? LightTileBaseCommon(pixelPosition) : 0u;
     int iterationCount = useLightGrid ? min(MAX_LIGHTS_PER_TILE, max((int)round(LightCount.w), 1)) : count;
-    uint lightingWidth;
-    uint lightingHeight;
-    BaseColorTexture.GetDimensions(lightingWidth, lightingHeight);
-    const float2 monitorUv = pixelPosition / float2(max(lightingWidth, 1u), max(lightingHeight, 1u));
-    const float3 monitorColor = MonitorTexture.SampleLevel(TextureSampler, monitorUv, 0).rgb;
+    // デカールライトが存在しないタイルでは MonitorTexture をサンプリングしない。
+    bool monitorSampled = false;
+    float3 monitorColor = float3(1.0f, 1.0f, 1.0f);
     [loop] for (int iteration = 0; iteration < MAX_SHADER_LIGHTS; ++iteration)
     {
         if (iteration >= iterationCount)
@@ -1375,7 +1468,16 @@ void ResolveSurfaceLightAggregateShadowed(float3 worldPos, float3 worldPosDx, fl
             break;
         }
         uint lightIndex = useLightGrid ? LightTileIndices[tileBase + (uint)iteration] : (uint)iteration;
-        if (lightIndex == 0xffffffffu || lightIndex >= (uint)count || LightFlags[lightIndex].w >= 1.5f)
+        if (lightIndex == 0xffffffffu)
+        {
+            if (useLightGrid)
+            {
+                // LightInstanceBuilderCS は有効ライトを先頭へ連続配置し、空き先頭に番兵を書く。
+                break;
+            }
+            continue;
+        }
+        if (lightIndex >= (uint)count || LightFlags[lightIndex].w >= 1.5f)
         {
             continue;
         }
@@ -1401,11 +1503,23 @@ void ResolveSurfaceLightAggregateShadowed(float3 worldPos, float3 worldPosDx, fl
         }
 #endif
 
+        const bool isDecalLight = LightFlags[lightIndex].w >= 0.5f;
+        if (isDecalLight && !monitorSampled)
+        {
+            uint lightingWidth;
+            uint lightingHeight;
+            BaseColorTexture.GetDimensions(lightingWidth, lightingHeight);
+            const float2 monitorUv = pixelPosition / float2(max(lightingWidth, 1u), max(lightingHeight, 1u));
+            monitorColor = MonitorTexture.SampleLevel(TextureSampler, monitorUv, 0).rgb;
+            monitorSampled = true;
+        }
+
         AccumulateSurfaceLight((int)lightIndex, LightDirections[lightIndex], LightPositionTypes[lightIndex],
-                               LightExtras[lightIndex], LightColors[lightIndex], LightFlags[lightIndex].w >= 0.5f,
+                               LightExtras[lightIndex], LightColors[lightIndex], isDecalLight,
                                false, 1.0f, -1.0f, worldPos, worldPosDx, worldPosDy, normal, pixelPosition,
                                shadowFilterRadius, evaluatePbr, viewDir, albedo, materialData, shadowSoftness,
-                               monitorColor, LightIesProfiles[lightIndex], acc);
+                               monitorColor, LightIesProfiles[lightIndex], pbrPrecomputed, accumulateLegacyAggregate,
+                               acc);
     }
 
     uint gridLightCount = 0u;
@@ -1420,13 +1534,17 @@ void ResolveSurfaceLightAggregateShadowed(float3 worldPos, float3 worldPosDx, fl
             // MegaLights M3：ML6 の結果（デモジュレート済み）をデノイズしたものに、材質の反射率を掛け戻す
             const uint2 denoisePixel = min(uint2(pixelPosition), MLScreen.xy - 1u);
             const float4 denoised = MegaLightDenoised[denoisePixel.y * MLScreen.x + denoisePixel.x];
-            acc.PbrDirect += max(denoised.rgb, 0.0f) * MLRemodulation(normal, viewDir, albedo, materialData);
+            acc.PbrDirect +=
+                max(denoised.rgb, 0.0f) *
+                MLRemodulation(normal, viewDir, albedo, materialData, pbrPrecomputed.HasDfg, pbrPrecomputed.Dfg);
         }
         else if (evaluatePbr && MLStochasticActive())
         {
             // MegaLights M2（ML6）：ML3 で選んだ N 個のサンプルだけを 1/(N·p) の重みで評価する（不偏推定）
+            float unusedHitDistance = 0.0f;
             MLAccumulateStochasticSamples(worldPos, worldPosDx, worldPosDy, normal, pixelPosition, shadowFilterRadius,
-                                          viewDir, albedo, materialData, shadowSoftness, monitorColor, acc);
+                                          viewDir, albedo, materialData, shadowSoftness, monitorColor, pbrPrecomputed,
+                                          accumulateLegacyAggregate, acc, unusedHitDistance, false);
         }
         else
 #endif
@@ -1456,7 +1574,7 @@ void ResolveSurfaceLightAggregateShadowed(float3 worldPos, float3 worldPosDx, fl
                                        gridLight.Color, false, MLLightCastsShadow(gridLight), 1.0f, visibility,
                                        worldPos, worldPosDx, worldPosDy, normal, pixelPosition, shadowFilterRadius,
                                        evaluatePbr, viewDir, albedo, materialData, shadowSoftness, monitorColor,
-                                       gridLight.IesProfile, acc);
+                                       gridLight.IesProfile, pbrPrecomputed, accumulateLegacyAggregate, acc);
             }
         }
     }
@@ -1478,8 +1596,7 @@ void ResolveSurfaceLightAggregateShadowed(float3 worldPos, float3 worldPosDx, fl
         lightColor = ApplyAtmosphereToLightCommon(worldPos, lightDir, lightColor, legacyVolume);
         if (evaluatePbr)
         {
-            pbrDirectLight =
-                EvaluatePbrDirectLight(normal, viewDir, lightDir, lightColor, albedo, materialData, shadowSoftness);
+            pbrDirectLight = EvaluatePbrDirectLightPrecomputed(normal, viewDir, lightDir, lightColor, pbrPrecomputed);
         }
         if (IsLiveToonClass(g_LiveToonClass))
         {
@@ -1489,6 +1606,11 @@ void ResolveSurfaceLightAggregateShadowed(float3 worldPos, float3 worldPosDx, fl
         }
         volumeScatter = legacyVolume * max(LightColor.a, 0.0f);
         rangeBlend = saturate((max(LightDirection.w, 1.0f) - 1.0f) / 7.0f);
+        return;
+    }
+
+    if (!accumulateLegacyAggregate)
+    {
         return;
     }
 
@@ -1582,31 +1704,50 @@ float3 EvaluateSurfaceEnvironment(SurfaceData surface, float3 viewDir, float3 wo
     float3 albedo = surface.BaseColor;
     float3 F0 = lerp(float3(specularF0, specularF0, specularF0), albedo, metallic);
 
-    float3 R = reflect(-V, N);
-    R = normalize(R);
+    const uint model = g_ShadingModel.Model;
+    const float modelStrength = g_ShadingModel.Strength;
+    const float maxMip = 8.0f;
 
-    float2 reflectionUV;
-    reflectionUV.x = frac(atan2(R.z, R.x) / (2.0f * PI) + 0.5f);
-    reflectionUV.y = acos(clamp(R.y, -1.0f, 1.0f)) / PI;
-
-    float2 normalUV;
-    normalUV.x = frac(atan2(N.z, N.x) / (2.0f * PI) + 0.5f);
-    normalUV.y = acos(clamp(N.y, -1.0f, 1.0f)) / PI;
-
-    float maxMip = 8.0f;
-
-    float3 envSpecular = EnvironmentTexture.SampleLevel(TextureSampler, reflectionUV, roughness * maxMip).rgb;
+    float3 R = normalize(reflect(-V, N));
     bool hasDxrReflection = false;
+    bool useEnvSpecularMap = true;
 #ifdef SHADER_RAYTRACING
     hasDxrReflection = RaytracingFlags.w > 0.5f;
-    if (SceneRayFlags.x > 0.5f || RaytracingFlags.w > 0.5f)
+    useEnvSpecularMap = !(SceneRayFlags.x > 0.5f || hasDxrReflection);
+#endif
+    const bool needsCoatEnvironment = (model == kShadingClearCoat && modelStrength > 0.0f && !hasDxrReflection);
+
+    float2 reflectionUV = float2(0.0f, 0.0f);
+    if (useEnvSpecularMap || needsCoatEnvironment)
     {
-        envSpecular = RaytracingFlags.w > 0.5f ? RaytracedReflections.SampleLevel(TextureSampler, screenUv, 0).rgb : 0;
+        reflectionUV.x = frac(atan2(R.z, R.x) / (2.0f * PI) + 0.5f);
+        reflectionUV.y = acos(clamp(R.y, -1.0f, 1.0f)) / PI;
+    }
+
+    float3 envSpecular = float3(0.0f, 0.0f, 0.0f);
+    if (useEnvSpecularMap)
+    {
+        envSpecular = EnvironmentTexture.SampleLevel(TextureSampler, reflectionUV, roughness * maxMip).rgb;
+    }
+#ifdef SHADER_RAYTRACING
+    else if (hasDxrReflection)
+    {
+        envSpecular = RaytracedReflections.SampleLevel(TextureSampler, screenUv, 0).rgb;
     }
 #endif
     envSpecular = BlendLocalReflection(envSpecular, worldPosition, R, roughness, hasDxrReflection);
 
-    float3 irradiance = EnvironmentTexture.SampleLevel(TextureSampler, normalUV, maxMip).rgb;
+    // DXR GI 有効時は拡散環境光が 0 で置き換わるため、シェーン以外では環境マップの放射照度サンプルと三角関数を省略する。
+    const bool suppressAmbientDiffuse = (HdrFlags.w > 1.5f && Flags.w > 0.0f);
+    const bool needsIrradiance = !suppressAmbientDiffuse || (model == kShadingSheen && modelStrength > 0.0f);
+    float3 irradiance = float3(0.0f, 0.0f, 0.0f);
+    if (needsIrradiance)
+    {
+        float2 normalUV;
+        normalUV.x = frac(atan2(N.z, N.x) / (2.0f * PI) + 0.5f);
+        normalUV.y = acos(clamp(N.y, -1.0f, 1.0f)) / PI;
+        irradiance = EnvironmentTexture.SampleLevel(TextureSampler, normalUV, maxMip).rgb;
+    }
 
     float oneMinusNdotV = 1.0f - NdotV;
     float oneMinusNdotV2 = oneMinusNdotV * oneMinusNdotV;
@@ -1632,10 +1773,10 @@ float3 EvaluateSurfaceEnvironment(SurfaceData surface, float3 viewDir, float3 wo
     }
     ambientKD *= 1.0f - metallic;
 
-    float3 ambientDiffuse = ambientKD * albedo * irradiance / (0.5f * PI);
-    if (HdrFlags.w > 1.5f && Flags.w > 0)
+    float3 ambientDiffuse = float3(0.0f, 0.0f, 0.0f);
+    if (!suppressAmbientDiffuse)
     {
-        ambientDiffuse = 0;
+        ambientDiffuse = ambientKD * albedo * irradiance / (0.5f * PI);
     }
     // 鏡面反射のオクルージョン（Lagarde & de Rousiers 2014）：AO を一様に適用せず、
     // マテリアルの AO、粗さ、視線角から反射ローブの遮蔽を求める。
@@ -1644,18 +1785,14 @@ float3 EvaluateSurfaceEnvironment(SurfaceData surface, float3 viewDir, float3 wo
     float specularOcclusion =
         saturate(pow(max(NdotV + materialAo, 0.0f), exp2(-16.0f * roughness - 1.0f)) - 1.0f + materialAo);
     float3 ambientSpecular = envSpecular * specularWeight;
-    const uint model = g_ShadingModel.Model;
-    const float modelStrength = g_ShadingModel.Strength;
     if (model == kShadingClearCoat && modelStrength > 0.0f)
     {
         float coatF = (0.04f + 0.96f * oneMinusNdotV5) * modelStrength;
-        float3 coatEnvironment = EnvironmentTexture.SampleLevel(TextureSampler, reflectionUV, 0.06f * maxMip).rgb;
-#ifdef SHADER_RAYTRACING
-        if (RaytracingFlags.w > 0.5f)
+        float3 coatEnvironment = envSpecular;
+        if (needsCoatEnvironment)
         {
-            coatEnvironment = envSpecular;
+            coatEnvironment = EnvironmentTexture.SampleLevel(TextureSampler, reflectionUV, 0.06f * maxMip).rgb;
         }
-#endif
         ambientDiffuse *= 1.0f - coatF;
         ambientSpecular = ambientSpecular * (1.0f - coatF) + coatEnvironment * coatF;
     }
@@ -1672,26 +1809,29 @@ float3 EvaluateSurfaceEnvironment(SurfaceData surface, float3 viewDir, float3 wo
     {
         ambient *= lerp(0.025f, 1.0f, SkyParameters.y);
     }
-    float3 moonDirection = VirtualMoonDirection();
-    // 雲の透過率（3D ノイズのレイマーチ）は、月の光が実際にある時だけ計算する。
-    // 以前は昼間（月の放射照度 ≈ 0）でも PBR の全ピクセルで 4 本ずつ雲をマーチしていた。
-    float3 moonRadiance = VirtualMoonIrradiance() * CelestialAtmosphereTransmission(worldPosition.y, moonDirection);
-    [branch] if (any(moonRadiance > 1e-6))
+    // 昼間など月の放射照度が 0 のときは、月の方向や大気透過・雲レイマーチを一切評価しない。
+    float3 rawMoonIrradiance = VirtualMoonIrradiance();
+    [branch] if (any(rawMoonIrradiance > 1e-6f))
     {
-        if (CloudTrace.z > 0.5 && CloudTrace.w > 0.5)
+        float3 moonDirection = VirtualMoonDirection();
+        float3 moonRadiance = rawMoonIrradiance * CelestialAtmosphereTransmission(worldPosition.y, moonDirection);
+        [branch] if (any(moonRadiance > 1e-6f))
         {
-            moonRadiance *= CloudSurfaceTransmittance(worldPosition, moonDirection);
+            if (CloudTrace.z > 0.5 && CloudTrace.w > 0.5)
+            {
+                moonRadiance *= CloudSurfaceTransmittance(worldPosition, moonDirection);
+            }
+            moonRadiance *= VirtualMoonSurfaceVisibility(worldPosition, N, moonDirection);
+            pbrDirectLight +=
+                EvaluatePbrDirectLight(N, V, moonDirection, moonRadiance, albedo,
+                                       float3(surface.Metallic, surface.Roughness, surface.F0), shadowSoftness);
         }
-        moonRadiance *= VirtualMoonSurfaceVisibility(worldPosition, N, moonDirection);
-        pbrDirectLight +=
-            EvaluatePbrDirectLight(N, V, moonDirection, moonRadiance, albedo,
-                                   float3(surface.Metallic, surface.Roughness, surface.F0), shadowSoftness);
     }
     return pbrDirectLight + ambient + surface.Emissive;
 }
 
-float3 ApplySurfaceScreenEffects(float3 color, float3 emissive, float2 screenUv, float3 diffuseReflectance,
-                                 bool preserveEyeColor = false)
+float3 ApplySurfaceScreenEffectsWithAtmosphere(float3 color, float3 emissive, float2 screenUv, float3 diffuseReflectance,
+                                               float4 atmosphereMedia, bool preserveEyeColor = false)
 {
     // 独立したプレビューやフォワード専用のシーンには、画面空間の照明履歴がない。
     if (Flags.w <= 0.0f)
@@ -1700,7 +1840,6 @@ float3 ApplySurfaceScreenEffects(float3 color, float3 emissive, float2 screenUv,
     }
     if (preserveEyeColor)
     {
-        float4 atmosphereMedia = AtmosphereTexture.SampleLevel(TextureSampler, screenUv, 0);
         return (color + emissive) * saturate(atmosphereMedia.a) + atmosphereMedia.rgb;
     }
     float ambientVisibility = 1.0f;
@@ -1736,9 +1875,20 @@ float3 ApplySurfaceScreenEffects(float3 color, float3 emissive, float2 screenUv,
     }
 
     color += emissive;
-    float4 atmosphereMedia = AtmosphereTexture.SampleLevel(TextureSampler, screenUv, 0);
     color = color * saturate(atmosphereMedia.a) + atmosphereMedia.rgb;
     return color;
+}
+
+float3 ApplySurfaceScreenEffects(float3 color, float3 emissive, float2 screenUv, float3 diffuseReflectance,
+                                 bool preserveEyeColor = false)
+{
+    if (Flags.w <= 0.0f)
+    {
+        return color + emissive;
+    }
+    float4 atmosphereMedia = AtmosphereTexture.SampleLevel(TextureSampler, screenUv, 0);
+    return ApplySurfaceScreenEffectsWithAtmosphere(color, emissive, screenUv, diffuseReflectance, atmosphereMedia,
+                                                   preserveEyeColor);
 }
 #endif
 

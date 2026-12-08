@@ -17,31 +17,27 @@ namespace
                                                          nullptr, IID_PPV_ARGS(resource.ReleaseAndGetAddressOf())));
     }
 
-    bool Upload(ID3D12Resource* buffer, const void* source, size_t bytes)
-    {
-        void* mapped = nullptr;
-        D3D12_RANGE noRead{};
-        if (FAILED(buffer->Map(0, &noRead, &mapped)))
-        {
-            return false;
-        }
-        if (bytes != 0)
-        {
-            memcpy(mapped, source, bytes);
-        }
-        buffer->Unmap(0, nullptr);
-        return true;
-    }
-
     void Hash(uint64_t& hash, const void* data, size_t size)
     {
-        const auto* bytes = static_cast<const unsigned char*>(data);
-        for (size_t i = 0; i < size; ++i)
+        // 8 バイト単位でミキシングしてメッシュ改訂ハッシュの CPU 負荷を下げる。
+        const auto* bytes = static_cast<const uint8_t*>(data);
+        size_t offset = 0;
+        while (offset + sizeof(uint64_t) <= size)
         {
-            hash = (hash ^ bytes[i]) * 1099511628211ull;
+            uint64_t word = 0;
+            memcpy(&word, bytes + offset, sizeof(uint64_t));
+            hash ^= word;
+            hash *= 1099511628211ull;
+            offset += sizeof(uint64_t);
+        }
+        while (offset < size)
+        {
+            hash ^= bytes[offset];
+            hash *= 1099511628211ull;
+            ++offset;
         }
     }
-}
+} // 名前空間
 
 bool LumenSurfaceCache::Prepare(ID3D12Device* device, UINT frame, const vector<RaytracingGeometry>& geometry,
                                 const XMFLOAT3& camera, UINT width, UINT height, UINT spacing, UINT captureBudget,
@@ -91,8 +87,44 @@ bool LumenSurfaceCache::Prepare(ID3D12Device* device, UINT frame, const vector<R
         m_Probes->SetName(L"Lumen Screen Probe Radiance");
         m_ProbeGuides->SetName(L"Lumen Screen Probe Guides");
     }
-    vector<Lumen::Input> inputs;
-    inputs.reserve(geometry.size());
+
+    auto ensureMappedUpload = [&](MappedUpload& upload, UINT64 bytes) -> bool {
+        const UINT64 requiredBytes = (std::max)(bytes, 256ull);
+        if (upload.Resource && upload.Mapped != nullptr && upload.Capacity >= requiredBytes)
+        {
+            return true;
+        }
+        upload.Release();
+        if (!CreateBuffer(device, upload.Resource, requiredBytes, true))
+        {
+            return false;
+        }
+        D3D12_RANGE noRead{0, 0};
+        if (FAILED(upload.Resource->Map(0, &noRead, &upload.Mapped)))
+        {
+            upload.Release();
+            return false;
+        }
+        upload.Capacity = requiredBytes;
+        return true;
+    };
+
+    // スケジューラを更新する前にアップロードバッファを常時マップ状態で確保し、
+    // 失敗時にスケジューラのコピーやロールバックを不要にする。
+    auto& uploads = m_Frames[frame];
+    const UINT64 mapBytes = (std::max)(256ull, UINT64(geometry.size()) * sizeof(UINT));
+    if (!ensureMappedUpload(uploads.Map, mapBytes) ||
+        !ensureMappedUpload(uploads.Work, Capacity * 2ull * sizeof(XMUINT4)) ||
+        !ensureMappedUpload(uploads.Parameters, 256ull))
+    {
+        return false;
+    }
+
+    m_Inputs.clear();
+    if (m_Inputs.capacity() < geometry.size())
+    {
+        m_Inputs.reserve(geometry.size());
+    }
     for (const auto& mesh : geometry)
     {
         uint64_t revision = 14695981039346656037ull;
@@ -105,7 +137,8 @@ bool LumenSurfaceCache::Prepare(ID3D12Device* device, UINT frame, const vector<R
         Hash(revision, &mesh.Emission, sizeof(mesh.Emission));
         Hash(revision, &mesh.Metallic, sizeof(mesh.Metallic));
         Hash(revision, &mesh.UsesAssetMaterial, sizeof(mesh.UsesAssetMaterial));
-        const auto texture = mesh.Texture.Get(), emission = mesh.EmissionTexture.Get();
+        const auto texture = mesh.Texture.Get();
+        const auto emission = mesh.EmissionTexture.Get();
         Hash(revision, &texture, sizeof(texture));
         Hash(revision, &emission, sizeof(emission));
         Hash(revision, &mesh.TextureResidentMip, sizeof(mesh.TextureResidentMip));
@@ -114,13 +147,17 @@ bool LumenSurfaceCache::Prepare(ID3D12Device* device, UINT frame, const vector<R
         Hash(revision, &mesh.EmissionRevision, sizeof(mesh.EmissionRevision));
         const XMFLOAT3 offset{mesh.World._41 - camera.x, mesh.World._42 - camera.y, mesh.World._43 - camera.z};
         const float distance = offset.x * offset.x + offset.y * offset.y + offset.z * offset.z;
-        inputs.push_back({!mesh.Deforming && mesh.Transmission <= 0.001f ? mesh.SurfaceOwner : 0, revision, distance});
+        uint64_t owner = 0;
+        if (!mesh.Deforming && mesh.Transmission <= 0.001f)
+        {
+            owner = mesh.SurfaceOwner;
+        }
+        m_Inputs.push_back({owner, revision, distance});
     }
-    // アップロード成功後だけ所有関係を公開し、失敗したフレームは再試行時に再取得する。
-    auto scheduler = m_Scheduler;
-    m_Schedule = scheduler.Prepare(inputs, captureBudget, lightingBudget);
-    vector<UINT> lookupSlots = m_Schedule.Slots;
-    for (auto& slot : lookupSlots)
+
+    m_Scheduler.Prepare(m_Inputs, captureBudget, lightingBudget, m_Schedule);
+    m_LookupSlots.assign(m_Schedule.Slots.begin(), m_Schedule.Slots.end());
+    for (auto& slot : m_LookupSlots)
     {
         if (slot != Lumen::InvalidSlot &&
             !Lumen::CanReuseSurfaceLighting(sequence, m_LastUpdate[slot], m_LastSceneChange, changingScene))
@@ -132,34 +169,24 @@ bool LumenSurfaceCache::Prepare(ID3D12Device* device, UINT frame, const vector<R
     {
         m_LastUpdate[work.Slot] = sequence;
     }
-    auto& uploads = m_Frames[frame];
-    const UINT64 mapBytes = (std::max)(256ull, UINT64(inputs.size()) * 4);
-    if (!uploads.Map || uploads.Map->GetDesc().Width < mapBytes)
+
+    m_Work.clear();
+    const size_t totalWorkCount = m_Schedule.Captures.size() + m_Schedule.Updates.size();
+    if (m_Work.capacity() < totalWorkCount)
     {
-        if (!CreateBuffer(device, uploads.Map, mapBytes, true))
-        {
-            return false;
-        }
+        m_Work.reserve(totalWorkCount);
     }
-    if (!uploads.Work && !CreateBuffer(device, uploads.Work, Capacity * 2ull * 16, true))
-    {
-        return false;
-    }
-    if (!uploads.Parameters && !CreateBuffer(device, uploads.Parameters, 256, true))
-    {
-        return false;
-    }
-    vector<XMUINT4> work;
     const auto append = [&](const vector<Lumen::Work>& list) {
         for (const auto entry : list)
         {
             const auto& mesh = geometry[entry.Instance];
-            work.push_back({entry.Instance, entry.Slot,
-                            mesh.VertexView.SizeInBytes / (std::max)(mesh.VertexView.StrideInBytes, 1u), 0});
+            m_Work.push_back({entry.Instance, entry.Slot,
+                              mesh.VertexView.SizeInBytes / (std::max)(mesh.VertexView.StrideInBytes, 1u), 0});
         }
     };
     append(m_Schedule.Captures);
     append(m_Schedule.Updates);
+
     m_Clear = m_Clear || resetLighting;
     const bool gridStable = columns == m_ProbeColumns && rows == m_ProbeRows && spacing == m_ProbeSpacing;
     const bool probeHistory = m_ProbeHistory && gridStable && !resetLighting;
@@ -172,13 +199,17 @@ bool LumenSurfaceCache::Prepare(ID3D12Device* device, UINT frame, const vector<R
     static const bool rayVisibility = ReadEnvironmentFlagOnce("DX12_LUMEN_RAY_VISIBILITY");
     m_Constants.Settings = {changingScene ? 2.f : 16.f, static_cast<float>(debugView), rayVisibility ? 1.f : 0.f,
                             singleBounce ? 0.f : 1.f};
-    if (!Upload(uploads.Map.Get(), lookupSlots.data(), lookupSlots.size() * 4) ||
-        !Upload(uploads.Work.Get(), work.data(), work.size() * sizeof(XMUINT4)) ||
-        !Upload(uploads.Parameters.Get(), &m_Constants, sizeof(m_Constants)))
+
+    if (!m_LookupSlots.empty())
     {
-        return false;
+        memcpy(uploads.Map.Mapped, m_LookupSlots.data(), m_LookupSlots.size() * sizeof(UINT));
     }
-    m_Scheduler = std::move(scheduler);
+    if (!m_Work.empty())
+    {
+        memcpy(uploads.Work.Mapped, m_Work.data(), m_Work.size() * sizeof(XMUINT4));
+    }
+    memcpy(uploads.Parameters.Mapped, &m_Constants, sizeof(m_Constants));
+
     m_ProbeParity = parity;
     m_ProbeColumns = columns;
     m_ProbeRows = rows;
@@ -199,9 +230,10 @@ void LumenSurfaceCache::WriteDescriptors(ID3D12Device* device, UINT frame, D3D12
         desc.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
         desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
         desc.Buffer.StructureByteStride = i == 0 ? 4 : 16;
-        auto* resource = i == 0 ? m_Frames[frame].Map.Get() : m_Frames[frame].Work.Get();
+        const auto& upload = i == 0 ? m_Frames[frame].Map : m_Frames[frame].Work;
+        auto* resource = upload.Resource.Get();
         desc.Buffer.NumElements =
-            resource ? static_cast<UINT>(resource->GetDesc().Width / desc.Buffer.StructureByteStride) : 1;
+            resource ? static_cast<UINT>(upload.Capacity / desc.Buffer.StructureByteStride) : 1;
         device->CreateShaderResourceView(resource, &desc, target(i));
     }
     for (UINT i = 0; i < 11; ++i)
@@ -248,7 +280,7 @@ void LumenSurfaceCache::WriteDescriptors(ID3D12Device* device, UINT frame, D3D12
 
 D3D12_GPU_VIRTUAL_ADDRESS LumenSurfaceCache::ConstantsAddress(UINT frame) const
 {
-    return m_Frames[frame].Parameters->GetGPUVirtualAddress();
+    return m_Frames[frame].Parameters.Resource->GetGPUVirtualAddress();
 }
 
 void LumenSurfaceCache::Barrier(ID3D12GraphicsCommandList* commands) const
@@ -256,6 +288,42 @@ void LumenSurfaceCache::Barrier(ID3D12GraphicsCommandList* commands) const
     // 全キャッシュ段階はグラフィックスキューの UAV を使う。取得、照明、利用側の順序を保証する。
     const auto barrier = CD3DX12_RESOURCE_BARRIER::UAV(nullptr);
     commands->ResourceBarrier(1, &barrier);
+}
+
+void LumenSurfaceCache::ClearBarrier(ID3D12GraphicsCommandList* commands) const
+{
+    const D3D12_RESOURCE_BARRIER barriers[] = {
+        CD3DX12_RESOURCE_BARRIER::UAV(m_Atlases[4].Get()),
+        CD3DX12_RESOURCE_BARRIER::UAV(m_Atlases[5].Get()),
+        CD3DX12_RESOURCE_BARRIER::UAV(m_Atlases[6].Get()),
+        CD3DX12_RESOURCE_BARRIER::UAV(m_Atlases[7].Get()),
+    };
+    commands->ResourceBarrier(static_cast<UINT>(std::size(barriers)), barriers);
+}
+
+void LumenSurfaceCache::BoundsBarrier(ID3D12GraphicsCommandList* commands) const
+{
+    const auto barrier = CD3DX12_RESOURCE_BARRIER::UAV(m_Bounds.Get());
+    commands->ResourceBarrier(1, &barrier);
+}
+
+void LumenSurfaceCache::CaptureBarrier(ID3D12GraphicsCommandList* commands) const
+{
+    D3D12_RESOURCE_BARRIER barriers[8];
+    for (UINT i = 0; i < 8; ++i)
+    {
+        barriers[i] = CD3DX12_RESOURCE_BARRIER::UAV(m_Atlases[i].Get());
+    }
+    commands->ResourceBarrier(8, barriers);
+}
+
+void LumenSurfaceCache::ProbeBarrier(ID3D12GraphicsCommandList* commands) const
+{
+    const D3D12_RESOURCE_BARRIER barriers[] = {
+        CD3DX12_RESOURCE_BARRIER::UAV(m_Probes.Get()),
+        CD3DX12_RESOURCE_BARRIER::UAV(m_ProbeGuides.Get()),
+    };
+    commands->ResourceBarrier(static_cast<UINT>(std::size(barriers)), barriers);
 }
 
 void LumenSurfaceCache::BeginLighting(ID3D12GraphicsCommandList* commands)
@@ -277,21 +345,29 @@ void LumenSurfaceCache::BeginLighting(ID3D12GraphicsCommandList* commands)
     {
         return;
     }
-    vector<D3D12_RESOURCE_BARRIER> before, after;
+    D3D12_RESOURCE_BARRIER before[4];
+    D3D12_RESOURCE_BARRIER after[4];
+    UINT barrierIndex = 0;
     for (UINT base : {4u, 6u})
     {
         auto* source = m_Atlases[base + m_Read].Get();
         auto* destination = m_Atlases[base + (m_Read ^ 1u)].Get();
-        before.push_back(CD3DX12_RESOURCE_BARRIER::Transition(source, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                                                              D3D12_RESOURCE_STATE_COPY_SOURCE));
-        before.push_back(CD3DX12_RESOURCE_BARRIER::Transition(destination, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                                                              D3D12_RESOURCE_STATE_COPY_DEST));
-        after.push_back(CD3DX12_RESOURCE_BARRIER::Transition(source, D3D12_RESOURCE_STATE_COPY_SOURCE,
-                                                             D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
-        after.push_back(CD3DX12_RESOURCE_BARRIER::Transition(destination, D3D12_RESOURCE_STATE_COPY_DEST,
-                                                             D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+        before[barrierIndex] = CD3DX12_RESOURCE_BARRIER::Transition(source, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                                                    D3D12_RESOURCE_STATE_COPY_SOURCE);
+        after[barrierIndex] = CD3DX12_RESOURCE_BARRIER::Transition(source, D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                                                   D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        ++barrierIndex;
+        before[barrierIndex] = CD3DX12_RESOURCE_BARRIER::Transition(destination, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                                                    D3D12_RESOURCE_STATE_COPY_DEST);
+        after[barrierIndex] = CD3DX12_RESOURCE_BARRIER::Transition(destination, D3D12_RESOURCE_STATE_COPY_DEST,
+                                                                   D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        ++barrierIndex;
     }
-    commands->ResourceBarrier(static_cast<UINT>(before.size()), before.data());
+    commands->ResourceBarrier(4, before);
+    if (!full && m_DirtySlots.size() > 1)
+    {
+        std::sort(m_DirtySlots.begin(), m_DirtySlots.end());
+    }
     for (UINT base : {4u, 6u})
     {
         auto* source = m_Atlases[base + m_Read].Get();
@@ -301,27 +377,43 @@ void LumenSurfaceCache::BeginLighting(ID3D12GraphicsCommandList* commands)
             commands->CopyResource(destination, source);
             continue;
         }
-        const CD3DX12_TEXTURE_COPY_LOCATION dst(destination, 0), src(source, 0);
-        for (UINT slot : m_DirtySlots)
+        const CD3DX12_TEXTURE_COPY_LOCATION dst(destination, 0);
+        const CD3DX12_TEXTURE_COPY_LOCATION src(source, 0);
+        // 連続するスロット行を 1 回の CopyTextureRegion にまとめてコマンド数を削減する。
+        size_t index = 0;
+        while (index < m_DirtySlots.size())
         {
-            const D3D12_BOX box{0, slot * CardSize, 0, AtlasWidth, (slot + 1) * CardSize, 1};
-            commands->CopyTextureRegion(&dst, 0, slot * CardSize, 0, &src, &box);
+            const UINT rangeStart = m_DirtySlots[index];
+            UINT rangeEnd = rangeStart;
+            ++index;
+            while (index < m_DirtySlots.size() && m_DirtySlots[index] <= rangeEnd + 1)
+            {
+                rangeEnd = m_DirtySlots[index];
+                ++index;
+            }
+            const D3D12_BOX box{0, rangeStart * CardSize, 0, AtlasWidth, (rangeEnd + 1) * CardSize, 1};
+            commands->CopyTextureRegion(&dst, 0, rangeStart * CardSize, 0, &src, &box);
         }
     }
-    commands->ResourceBarrier(static_cast<UINT>(after.size()), after.data());
+    commands->ResourceBarrier(4, after);
     m_FullCopy = false;
 }
 
 void LumenSurfaceCache::EndLighting(ID3D12GraphicsCommandList* commands)
 {
-    Barrier(commands);
     m_Clear = false;
     if (m_Constants.Counts.z == 0)
     {
         return;
     }
+    const UINT writeIndex = m_Read ^ 1u;
+    const D3D12_RESOURCE_BARRIER barriers[] = {
+        CD3DX12_RESOURCE_BARRIER::UAV(m_Atlases[4 + writeIndex].Get()),
+        CD3DX12_RESOURCE_BARRIER::UAV(m_Atlases[6 + writeIndex].Get()),
+    };
+    commands->ResourceBarrier(static_cast<UINT>(std::size(barriers)), barriers);
     // 現在のフレームは前のアトラスを読み、次のフレームで更新済みの内容を使う。
-    m_Read ^= 1u;
+    m_Read = writeIndex;
     m_DirtySlots.clear();
     for (const auto work : m_Schedule.Updates)
     {

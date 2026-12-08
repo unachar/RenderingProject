@@ -33,15 +33,15 @@ namespace EditorWidgets
         if (ImGui::InputTextWithHint("##Search", hint, filter.InputBuf, IM_ARRAYSIZE(filter.InputBuf)))
         {
             filter.Build();
-        }
-        // ImGui は最初の肯定条件に一致した時点で返るため、除外条件を先に評価する。
-        // これにより "Light,-Spot" と "-Spot,Light" を同じ意味にする。
-        if (filter.Filters.Size > 1)
-        {
-            stable_partition(filter.Filters.begin(), filter.Filters.end(),
-                             [](const ImGuiTextFilter::ImGuiTextRange& range) {
-                                 return *range.b == '-';
-                             });
+            // ImGui は最初の肯定条件に一致した時点で返るため、除外条件を先に評価する。
+            // これにより "Light,-Spot" と "-Spot,Light" を同じ意味にする。
+            if (filter.Filters.Size > 1)
+            {
+                stable_partition(filter.Filters.begin(), filter.Filters.end(),
+                                 [](const ImGuiTextFilter::ImGuiTextRange& range) {
+                                     return *range.b == '-';
+                                 });
+            }
         }
         if (ImGui::IsItemHovered())
         {

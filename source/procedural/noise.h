@@ -102,25 +102,30 @@ namespace Procedural
             const int cellY = static_cast<int>(std::floor(y));
             const float localX = x - cellX;
             const float localY = y - cellY;
-            float corners[4]{};
-            for (int row = 0; row < 2; ++row)
+            const float fadeX = Fade(localX);
+            const float fadeY = Fade(localY);
+            float c00 = 0.0f;
+            float c10 = 0.0f;
+            float c01 = 0.0f;
+            float c11 = 0.0f;
+            if (useGradient)
             {
-                for (int column = 0; column < 2; ++column)
-                {
-                    if (useGradient)
-                    {
-                        corners[row * 2 + column] =
-                            Gradient(cellX + column, cellY + row, localX - column, localY - row, seed) * 1.41421356237f;
-                    }
-                    else
-                    {
-                        corners[row * 2 + column] = Random01(cellX + column, cellY + row, seed) * 2.0f - 1.0f;
-                    }
-                }
+                constexpr float kSqrt2 = 1.41421356237f;
+                c00 = Gradient(cellX, cellY, localX, localY, seed) * kSqrt2;
+                c10 = Gradient(cellX + 1, cellY, localX - 1.0f, localY, seed) * kSqrt2;
+                c01 = Gradient(cellX, cellY + 1, localX, localY - 1.0f, seed) * kSqrt2;
+                c11 = Gradient(cellX + 1, cellY + 1, localX - 1.0f, localY - 1.0f, seed) * kSqrt2;
             }
-            const float lower = Lerp(corners[0], corners[1], Fade(localX));
-            const float upper = Lerp(corners[2], corners[3], Fade(localX));
-            return Lerp(lower, upper, Fade(localY));
+            else
+            {
+                c00 = Random01(cellX, cellY, seed) * 2.0f - 1.0f;
+                c10 = Random01(cellX + 1, cellY, seed) * 2.0f - 1.0f;
+                c01 = Random01(cellX, cellY + 1, seed) * 2.0f - 1.0f;
+                c11 = Random01(cellX + 1, cellY + 1, seed) * 2.0f - 1.0f;
+            }
+            const float lower = Lerp(c00, c10, fadeX);
+            const float upper = Lerp(c01, c11, fadeX);
+            return Lerp(lower, upper, fadeY);
         }
 
         inline float CellularNoise(float x, float y, uint32_t seed)
@@ -130,14 +135,15 @@ namespace Procedural
             const float localX = x - cellX;
             const float localY = y - cellY;
             float nearestSquared = (std::numeric_limits<float>::max)();
+            const uint32_t seedY = seed ^ 0xa511e9b3u;
             for (int row = -1; row <= 1; ++row)
             {
+                const int sampleY = cellY + row;
                 for (int column = -1; column <= 1; ++column)
                 {
                     const int sampleX = cellX + column;
-                    const int sampleY = cellY + row;
                     const float deltaX = (column - localX) + Random01(sampleX, sampleY, seed);
-                    const float deltaY = (row - localY) + Random01(sampleX, sampleY, seed ^ 0xa511e9b3u);
+                    const float deltaY = (row - localY) + Random01(sampleX, sampleY, seedY);
                     nearestSquared = (std::min)(nearestSquared, deltaX * deltaX + deltaY * deltaY);
                 }
             }
@@ -150,6 +156,8 @@ namespace Procedural
             float amplitude = 1.0f;
             float amplitudeSum = 0.0f;
             const int octaves = std::clamp(settings.Octaves, 1, 8);
+            const float persistence = std::clamp(settings.Persistence, 0.0f, 1.0f);
+            const float lacunarity = std::clamp(settings.Lacunarity, 1.0f, 4.0f);
             for (int octave = 0; octave < octaves; ++octave)
             {
                 float sample = LatticeNoise(x, y, settings.Seed + static_cast<uint32_t>(octave) * 1013u, true);
@@ -160,9 +168,9 @@ namespace Procedural
                 }
                 total += sample * amplitude;
                 amplitudeSum += amplitude;
-                amplitude *= std::clamp(settings.Persistence, 0.0f, 1.0f);
-                x *= std::clamp(settings.Lacunarity, 1.0f, 4.0f);
-                y *= std::clamp(settings.Lacunarity, 1.0f, 4.0f);
+                amplitude *= persistence;
+                x *= lacunarity;
+                y *= lacunarity;
             }
             return total / amplitudeSum;
         }
@@ -345,8 +353,47 @@ namespace ProcStudio
             {
                 return value;
             }
-            const int m = value % period;
-            return m < 0 ? m + period : m;
+            if (static_cast<uint32_t>(value) < static_cast<uint32_t>(period))
+            {
+                return value;
+            }
+            const int remainder = value % period;
+            if (remainder < 0)
+            {
+                return remainder + period;
+            }
+            return remainder;
+        }
+
+        inline std::array<float, 3> GradientVector(uint32_t h)
+        {
+            switch (h % 12u)
+            {
+                case 0u:
+                    return {1.0f, 1.0f, 0.0f};
+                case 1u:
+                    return {-1.0f, 1.0f, 0.0f};
+                case 2u:
+                    return {1.0f, -1.0f, 0.0f};
+                case 3u:
+                    return {-1.0f, -1.0f, 0.0f};
+                case 4u:
+                    return {1.0f, 0.0f, 1.0f};
+                case 5u:
+                    return {-1.0f, 0.0f, 1.0f};
+                case 6u:
+                    return {1.0f, 0.0f, -1.0f};
+                case 7u:
+                    return {-1.0f, 0.0f, -1.0f};
+                case 8u:
+                    return {0.0f, 1.0f, 1.0f};
+                case 9u:
+                    return {0.0f, -1.0f, 1.0f};
+                case 10u:
+                    return {0.0f, 1.0f, -1.0f};
+                default:
+                    return {0.0f, -1.0f, -1.0f};
+            }
         }
 
         inline float GradientDot(uint32_t h, float x, float y, float z)
@@ -392,15 +439,60 @@ namespace ProcStudio
             const float u = Fade(fx);
             const float v = Fade(fy);
             const float w = Fade(fz);
-            auto corner = [&](int dx, int dy, int dz) {
-                const uint32_t h = Hash3(Wrap(ix + dx, period), Wrap(iy + dy, period), Wrap(iz + dz, period), seed);
-                return GradientDot(h, fx - dx, fy - dy, fz - dz);
-            };
-            const float x00 = Lerp(corner(0, 0, 0), corner(1, 0, 0), u);
-            const float x10 = Lerp(corner(0, 1, 0), corner(1, 1, 0), u);
-            const float x01 = Lerp(corner(0, 0, 1), corner(1, 0, 1), u);
-            const float x11 = Lerp(corner(0, 1, 1), corner(1, 1, 1), u);
-            return std::clamp(Lerp(Lerp(x00, x10, v), Lerp(x01, x11, v), w) * 0.95f, -1.0f, 1.0f);
+
+            const int x0 = Wrap(ix, period);
+            const int y0 = Wrap(iy, period);
+            const int z0 = Wrap(iz, period);
+            int x1 = x0 + 1;
+            int y1 = y0 + 1;
+            int z1 = z0 + 1;
+            if (period > 0)
+            {
+                if (x1 >= period)
+                {
+                    x1 = 0;
+                }
+                if (y1 >= period)
+                {
+                    y1 = 0;
+                }
+                if (z1 >= period)
+                {
+                    z1 = 0;
+                }
+            }
+
+            const uint32_t mx0 = static_cast<uint32_t>(x0) * 0x8da6b343u;
+            const uint32_t mx1 = static_cast<uint32_t>(x1) * 0x8da6b343u;
+            const uint32_t my0 = static_cast<uint32_t>(y0) * 0xd8163841u;
+            const uint32_t my1 = static_cast<uint32_t>(y1) * 0xd8163841u;
+
+            const uint32_t hz0 = Hash(static_cast<uint32_t>(z0) * 0xcb1ab31fu ^ seed);
+            const uint32_t hy00 = Hash(my0 ^ hz0);
+            const uint32_t hy10 = Hash(my1 ^ hz0);
+
+            const float c000 = GradientDot(Hash(mx0 ^ hy00), fx, fy, fz);
+            const float c100 = GradientDot(Hash(mx1 ^ hy00), fx - 1.0f, fy, fz);
+            const float c010 = GradientDot(Hash(mx0 ^ hy10), fx, fy - 1.0f, fz);
+            const float c110 = GradientDot(Hash(mx1 ^ hy10), fx - 1.0f, fy - 1.0f, fz);
+            const float slice0 = Lerp(Lerp(c000, c100, u), Lerp(c010, c110, u), v);
+            // 2D 評価（fz == 0）では z+1 面の重みが 0 のため計算を省く。
+            if (w == 0.0f)
+            {
+                return std::clamp(slice0 * 0.95f, -1.0f, 1.0f);
+            }
+
+            const uint32_t hz1 = Hash(static_cast<uint32_t>(z1) * 0xcb1ab31fu ^ seed);
+            const uint32_t hy01 = Hash(my0 ^ hz1);
+            const uint32_t hy11 = Hash(my1 ^ hz1);
+            const float fz1 = fz - 1.0f;
+
+            const float c001 = GradientDot(Hash(mx0 ^ hy01), fx, fy, fz1);
+            const float c101 = GradientDot(Hash(mx1 ^ hy01), fx - 1.0f, fy, fz1);
+            const float c011 = GradientDot(Hash(mx0 ^ hy11), fx, fy - 1.0f, fz1);
+            const float c111 = GradientDot(Hash(mx1 ^ hy11), fx - 1.0f, fy - 1.0f, fz1);
+            const float slice1 = Lerp(Lerp(c001, c101, u), Lerp(c011, c111, u), v);
+            return std::clamp(Lerp(slice0, slice1, w) * 0.95f, -1.0f, 1.0f);
         }
 
         inline float ValueNoise(float x, float y, float z, uint32_t seed, int period)
@@ -411,14 +503,58 @@ namespace ProcStudio
             const float u = Fade(x - ix);
             const float v = Fade(y - iy);
             const float w = Fade(z - iz);
-            auto corner = [&](int dx, int dy, int dz) {
-                return Unit(Hash3(Wrap(ix + dx, period), Wrap(iy + dy, period), Wrap(iz + dz, period), seed)) * 2 - 1;
-            };
-            const float x00 = Lerp(corner(0, 0, 0), corner(1, 0, 0), u);
-            const float x10 = Lerp(corner(0, 1, 0), corner(1, 1, 0), u);
-            const float x01 = Lerp(corner(0, 0, 1), corner(1, 0, 1), u);
-            const float x11 = Lerp(corner(0, 1, 1), corner(1, 1, 1), u);
-            return Lerp(Lerp(x00, x10, v), Lerp(x01, x11, v), w);
+
+            const int x0 = Wrap(ix, period);
+            const int y0 = Wrap(iy, period);
+            const int z0 = Wrap(iz, period);
+            int x1 = x0 + 1;
+            int y1 = y0 + 1;
+            int z1 = z0 + 1;
+            if (period > 0)
+            {
+                if (x1 >= period)
+                {
+                    x1 = 0;
+                }
+                if (y1 >= period)
+                {
+                    y1 = 0;
+                }
+                if (z1 >= period)
+                {
+                    z1 = 0;
+                }
+            }
+
+            const uint32_t mx0 = static_cast<uint32_t>(x0) * 0x8da6b343u;
+            const uint32_t mx1 = static_cast<uint32_t>(x1) * 0x8da6b343u;
+            const uint32_t my0 = static_cast<uint32_t>(y0) * 0xd8163841u;
+            const uint32_t my1 = static_cast<uint32_t>(y1) * 0xd8163841u;
+
+            const uint32_t hz0 = Hash(static_cast<uint32_t>(z0) * 0xcb1ab31fu ^ seed);
+            const uint32_t hy00 = Hash(my0 ^ hz0);
+            const uint32_t hy10 = Hash(my1 ^ hz0);
+
+            const float c000 = Unit(Hash(mx0 ^ hy00)) * 2.0f - 1.0f;
+            const float c100 = Unit(Hash(mx1 ^ hy00)) * 2.0f - 1.0f;
+            const float c010 = Unit(Hash(mx0 ^ hy10)) * 2.0f - 1.0f;
+            const float c110 = Unit(Hash(mx1 ^ hy10)) * 2.0f - 1.0f;
+            const float slice0 = Lerp(Lerp(c000, c100, u), Lerp(c010, c110, u), v);
+            if (w == 0.0f)
+            {
+                return slice0;
+            }
+
+            const uint32_t hz1 = Hash(static_cast<uint32_t>(z1) * 0xcb1ab31fu ^ seed);
+            const uint32_t hy01 = Hash(my0 ^ hz1);
+            const uint32_t hy11 = Hash(my1 ^ hz1);
+
+            const float c001 = Unit(Hash(mx0 ^ hy01)) * 2.0f - 1.0f;
+            const float c101 = Unit(Hash(mx1 ^ hy01)) * 2.0f - 1.0f;
+            const float c011 = Unit(Hash(mx0 ^ hy11)) * 2.0f - 1.0f;
+            const float c111 = Unit(Hash(mx1 ^ hy11)) * 2.0f - 1.0f;
+            const float slice1 = Lerp(Lerp(c001, c101, u), Lerp(c011, c111, u), v);
+            return Lerp(slice0, slice1, w);
         }
 
         inline void Worley(float x, float y, float z, uint32_t seed, int period, float& f1, float& f2)
@@ -429,15 +565,27 @@ namespace ProcStudio
             const float localX = x - ix;
             const float localY = y - iy;
             const float localZ = z - iz;
-            f1 = f2 = 1e9f;
+            const uint32_t mx[3] = {
+                static_cast<uint32_t>(Wrap(ix - 1, period)) * 0x8da6b343u,
+                static_cast<uint32_t>(Wrap(ix, period)) * 0x8da6b343u,
+                static_cast<uint32_t>(Wrap(ix + 1, period)) * 0x8da6b343u,
+            };
+            const uint32_t my[3] = {
+                static_cast<uint32_t>(Wrap(iy - 1, period)) * 0xd8163841u,
+                static_cast<uint32_t>(Wrap(iy, period)) * 0xd8163841u,
+                static_cast<uint32_t>(Wrap(iy + 1, period)) * 0xd8163841u,
+            };
+            f1 = 1e9f;
+            f2 = 1e9f;
             for (int dz = -1; dz <= 1; ++dz)
             {
+                const uint32_t hz = Hash(static_cast<uint32_t>(Wrap(iz + dz, period)) * 0xcb1ab31fu ^ seed);
                 for (int dy = -1; dy <= 1; ++dy)
                 {
+                    const uint32_t hyz = Hash(my[dy + 1] ^ hz);
                     for (int dx = -1; dx <= 1; ++dx)
                     {
-                        const uint32_t h =
-                            Hash3(Wrap(ix + dx, period), Wrap(iy + dy, period), Wrap(iz + dz, period), seed);
+                        const uint32_t h = Hash(mx[dx + 1] ^ hyz);
                         const float deltaX = (dx - localX) + Unit(h);
                         const float deltaY = (dy - localY) + Unit(Hash(h ^ 0x68bc21ebu));
                         const float deltaZ = (dz - localZ) + Unit(Hash(h ^ 0x02e5be93u));
@@ -500,16 +648,45 @@ namespace ProcStudio
             const float px = x - std::floor(x / period) * period;
             const float py = y - std::floor(y / period) * period;
             const float pz = z - std::floor(z / period) * period;
-            const float u = Fade(px / period), v = Fade(py / period), w = Fade(pz / period);
-            float sum = 0;
+            const float u = Fade(px / period);
+            const float v = Fade(py / period);
+            const float w = Fade(pz / period);
+            float sum = 0.0f;
             for (int dz = 0; dz < 2; ++dz)
             {
+                float wz = 1.0f - w;
+                if (dz != 0)
+                {
+                    wz = w;
+                }
+                if (wz == 0.0f)
+                {
+                    continue;
+                }
                 for (int dy = 0; dy < 2; ++dy)
                 {
+                    float wy = 1.0f - v;
+                    if (dy != 0)
+                    {
+                        wy = v;
+                    }
+                    if (wy == 0.0f)
+                    {
+                        continue;
+                    }
+                    const float wyz = wy * wz;
                     for (int dx = 0; dx < 2; ++dx)
                     {
-                        sum += SimplexRaw(px - dx * period, py - dy * period, pz - dz * period, seed) *
-                               (dx == 0 ? 1 - u : u) * (dy == 0 ? 1 - v : v) * (dz == 0 ? 1 - w : w);
+                        float wx = 1.0f - u;
+                        if (dx != 0)
+                        {
+                            wx = u;
+                        }
+                        if (wx == 0.0f)
+                        {
+                            continue;
+                        }
+                        sum += SimplexRaw(px - dx * period, py - dy * period, pz - dz * period, seed) * wx * wyz;
                     }
                 }
             }
@@ -518,97 +695,253 @@ namespace ProcStudio
 
         inline float VoronoiCell(float x, float y, float z, uint32_t seed, int period)
         {
-            const int ix = static_cast<int>(std::floor(x)), iy = static_cast<int>(std::floor(y));
+            const int ix = static_cast<int>(std::floor(x));
+            const int iy = static_cast<int>(std::floor(y));
             const int iz = static_cast<int>(std::floor(z));
             const float localX = x - ix;
             const float localY = y - iy;
             const float localZ = z - iz;
-            float nearest = 1e9f;
-            uint32_t nearestHash = 0;
-            // Radius two ensures the nearest feature is found even near cell corners.
+            uint32_t nearestHash = Hash3(Wrap(ix, period), Wrap(iy, period), Wrap(iz, period), seed);
+            const float centerX = Unit(nearestHash) - localX;
+            const float centerY = Unit(Hash(nearestHash ^ 0x68bc21ebu)) - localY;
+            const float centerZ = Unit(Hash(nearestHash ^ 0x02e5be93u)) - localZ;
+            float nearest = centerX * centerX + centerY * centerY + centerZ * centerZ;
+            int nearestOrder = 62;
+            const uint32_t mx[5] = {
+                static_cast<uint32_t>(Wrap(ix - 2, period)) * 0x8da6b343u,
+                static_cast<uint32_t>(Wrap(ix - 1, period)) * 0x8da6b343u,
+                static_cast<uint32_t>(Wrap(ix, period)) * 0x8da6b343u,
+                static_cast<uint32_t>(Wrap(ix + 1, period)) * 0x8da6b343u,
+                static_cast<uint32_t>(Wrap(ix + 2, period)) * 0x8da6b343u,
+            };
+            const uint32_t my[5] = {
+                static_cast<uint32_t>(Wrap(iy - 2, period)) * 0xd8163841u,
+                static_cast<uint32_t>(Wrap(iy - 1, period)) * 0xd8163841u,
+                static_cast<uint32_t>(Wrap(iy, period)) * 0xd8163841u,
+                static_cast<uint32_t>(Wrap(iy + 1, period)) * 0xd8163841u,
+                static_cast<uint32_t>(Wrap(iy + 2, period)) * 0xd8163841u,
+            };
+            // GPU 版と同じ境界箱の距離下界枝刈りで、5x5x5 探索の大部分のセルをスキップする。
             for (int dz = -2; dz <= 2; ++dz)
             {
+                const float lowerZ = (std::max)(0.0f, (std::max)(dz - localZ, localZ - (dz + 1)));
+                const float distanceZ = lowerZ * lowerZ;
+                if (distanceZ > nearest + 1e-6f)
+                {
+                    continue;
+                }
+                const uint32_t zHash = Hash(static_cast<uint32_t>(Wrap(iz + dz, period)) * 0xcb1ab31fu ^ seed);
                 for (int dy = -2; dy <= 2; ++dy)
                 {
+                    const float lowerY = (std::max)(0.0f, (std::max)(dy - localY, localY - (dy + 1)));
+                    const float distanceYZ = lowerY * lowerY + distanceZ;
+                    if (distanceYZ > nearest + 1e-6f)
+                    {
+                        continue;
+                    }
+                    const uint32_t yzHash = Hash(my[dy + 2] ^ zHash);
                     for (int dx = -2; dx <= 2; ++dx)
                     {
-                        const uint32_t h =
-                            Hash3(Wrap(ix + dx, period), Wrap(iy + dy, period), Wrap(iz + dz, period), seed);
+                        const float lowerX = (std::max)(0.0f, (std::max)(dx - localX, localX - (dx + 1)));
+                        if (lowerX * lowerX + distanceYZ > nearest + 1e-6f)
+                        {
+                            continue;
+                        }
+                        const uint32_t h = Hash(mx[dx + 2] ^ yzHash);
                         const float a = (dx - localX) + Unit(h);
                         const float b = (dy - localY) + Unit(Hash(h ^ 0x68bc21ebu));
                         const float c = (dz - localZ) + Unit(Hash(h ^ 0x02e5be93u));
                         const float d = a * a + b * b + c * c;
-                        if (d < nearest)
+                        const int order = (dz + 2) * 25 + (dy + 2) * 5 + dx + 2;
+                        if (d < nearest || (d == nearest && order < nearestOrder))
                         {
                             nearest = d;
                             nearestHash = h;
+                            nearestOrder = order;
                         }
                     }
                 }
             }
-            return Unit(Hash(nearestHash ^ 0xb5297a4du)) * 2 - 1;
+            return Unit(Hash(nearestHash ^ 0xb5297a4du)) * 2.0f - 1.0f;
         }
 
         inline float Flow(float x, float y, float z, uint32_t seed, int period, float phase)
         {
-            const int ix = static_cast<int>(std::floor(x)), iy = static_cast<int>(std::floor(y));
+            const int ix = static_cast<int>(std::floor(x));
+            const int iy = static_cast<int>(std::floor(y));
             const int iz = static_cast<int>(std::floor(z));
-            const float a = x - ix, b = y - iy, c = z - iz;
-            const float u = Fade(a), v = Fade(b), w = Fade(c);
-            const float co = std::cos(phase), si = std::sin(phase);
-            float sum = 0;
-            for (int dz = 0; dz < 2; ++dz)
+            const float a = x - ix;
+            const float b = y - iy;
+            const float c = z - iz;
+            const float u = Fade(a);
+            const float v = Fade(b);
+            const float w = Fade(c);
+            const float co = std::cos(phase);
+            const float si = std::sin(phase);
+
+            const int x0 = Wrap(ix, period);
+            const int y0 = Wrap(iy, period);
+            const int z0 = Wrap(iz, period);
+            int x1 = x0 + 1;
+            int y1 = y0 + 1;
+            int z1 = z0 + 1;
+            if (period > 0)
             {
-                for (int dy = 0; dy < 2; ++dy)
+                if (x1 >= period)
                 {
-                    for (int dx = 0; dx < 2; ++dx)
-                    {
-                        const uint32_t h =
-                            Hash3(Wrap(ix + dx, period), Wrap(iy + dy, period), Wrap(iz + dz, period), seed);
-                        // Rotate each lattice gradient, rather than translating the field.
-                        const float px = a - dx, py = b - dy, pz = c - dz;
-                        const float g = GradientDot(h, co * px + si * py, -si * px + co * py, pz);
-                        sum += g * (dx == 0 ? 1 - u : u) * (dy == 0 ? 1 - v : v) * (dz == 0 ? 1 - w : w);
-                    }
+                    x1 = 0;
+                }
+                if (y1 >= period)
+                {
+                    y1 = 0;
+                }
+                if (z1 >= period)
+                {
+                    z1 = 0;
                 }
             }
-            return std::clamp(sum * 0.95f, -1.0f, 1.0f);
+            const uint32_t mx0 = static_cast<uint32_t>(x0) * 0x8da6b343u;
+            const uint32_t mx1 = static_cast<uint32_t>(x1) * 0x8da6b343u;
+            const uint32_t my0 = static_cast<uint32_t>(y0) * 0xd8163841u;
+            const uint32_t my1 = static_cast<uint32_t>(y1) * 0xd8163841u;
+
+            const uint32_t hz0 = Hash(static_cast<uint32_t>(z0) * 0xcb1ab31fu ^ seed);
+            const uint32_t hy00 = Hash(my0 ^ hz0);
+            const uint32_t hy10 = Hash(my1 ^ hz0);
+
+            const float r00x = co * a + si * b;
+            const float r00y = -si * a + co * b;
+            const float r10x = co * (a - 1.0f) + si * b;
+            const float r10y = -si * (a - 1.0f) + co * b;
+            const float r01x = co * a + si * (b - 1.0f);
+            const float r01y = -si * a + co * (b - 1.0f);
+            const float r11x = co * (a - 1.0f) + si * (b - 1.0f);
+            const float r11y = -si * (a - 1.0f) + co * (b - 1.0f);
+
+            const float c000 = GradientDot(Hash(mx0 ^ hy00), r00x, r00y, c);
+            const float c100 = GradientDot(Hash(mx1 ^ hy00), r10x, r10y, c);
+            const float c010 = GradientDot(Hash(mx0 ^ hy10), r01x, r01y, c);
+            const float c110 = GradientDot(Hash(mx1 ^ hy10), r11x, r11y, c);
+            const float slice0 = Lerp(Lerp(c000, c100, u), Lerp(c010, c110, u), v);
+            if (w == 0.0f)
+            {
+                return std::clamp(slice0 * 0.95f, -1.0f, 1.0f);
+            }
+
+            const uint32_t hz1 = Hash(static_cast<uint32_t>(z1) * 0xcb1ab31fu ^ seed);
+            const uint32_t hy01 = Hash(my0 ^ hz1);
+            const uint32_t hy11 = Hash(my1 ^ hz1);
+            const float c1 = c - 1.0f;
+
+            const float c001 = GradientDot(Hash(mx0 ^ hy01), r00x, r00y, c1);
+            const float c101 = GradientDot(Hash(mx1 ^ hy01), r10x, r10y, c1);
+            const float c011 = GradientDot(Hash(mx0 ^ hy11), r01x, r01y, c1);
+            const float c111 = GradientDot(Hash(mx1 ^ hy11), r11x, r11y, c1);
+            const float slice1 = Lerp(Lerp(c001, c101, u), Lerp(c011, c111, u), v);
+            return std::clamp(Lerp(slice0, slice1, w) * 0.95f, -1.0f, 1.0f);
         }
 
         inline std::array<float, 3> PerlinDerivative(float x, float y, float z, uint32_t seed, int period)
         {
-            const std::array<int, 3> cell = {
-                static_cast<int>(std::floor(x)), static_cast<int>(std::floor(y)), static_cast<int>(std::floor(z))};
-            const std::array<float, 3> local = {x - cell[0], y - cell[1], z - cell[2]};
-            std::array<float, 3> fade{};
-            std::array<float, 3> slope{};
-            for (int axis = 0; axis < 3; ++axis)
+            const int ix = static_cast<int>(std::floor(x));
+            const int iy = static_cast<int>(std::floor(y));
+            const int iz = static_cast<int>(std::floor(z));
+            const float localX = x - ix;
+            const float localY = y - iy;
+            const float localZ = z - iz;
+            const float fadeX = Fade(localX);
+            const float fadeY = Fade(localY);
+            const float fadeZ = Fade(localZ);
+            const float edgeX = localX * (1.0f - localX);
+            const float edgeY = localY * (1.0f - localY);
+            const float edgeZ = localZ * (1.0f - localZ);
+            const float slopeX = 30.0f * edgeX * edgeX;
+            const float slopeY = 30.0f * edgeY * edgeY;
+            const float slopeZ = 30.0f * edgeZ * edgeZ;
+
+            const int x0 = Wrap(ix, period);
+            const int y0 = Wrap(iy, period);
+            const int z0 = Wrap(iz, period);
+            int x1 = x0 + 1;
+            int y1 = y0 + 1;
+            int z1 = z0 + 1;
+            if (period > 0)
             {
-                const float t = local[axis];
-                const float edge = t * (1.0f - t);
-                fade[axis] = Fade(t);
-                slope[axis] = 30.0f * edge * edge;
+                if (x1 >= period)
+                {
+                    x1 = 0;
+                }
+                if (y1 >= period)
+                {
+                    y1 = 0;
+                }
+                if (z1 >= period)
+                {
+                    z1 = 0;
+                }
             }
+            const uint32_t mx[2] = {
+                static_cast<uint32_t>(x0) * 0x8da6b343u,
+                static_cast<uint32_t>(x1) * 0x8da6b343u,
+            };
+            const uint32_t my[2] = {
+                static_cast<uint32_t>(y0) * 0xd8163841u,
+                static_cast<uint32_t>(y1) * 0xd8163841u,
+            };
+            const uint32_t mz[2] = {
+                static_cast<uint32_t>(z0) * 0xcb1ab31fu,
+                static_cast<uint32_t>(z1) * 0xcb1ab31fu,
+            };
 
             float value = 0.0f;
             std::array<float, 3> derivative{};
-            for (int index = 0; index < 8; ++index)
+            int zSliceCount = 2;
+            if (fadeZ == 0.0f && slopeZ == 0.0f)
             {
-                const int dx = index & 1;
-                const int dy = (index >> 1) & 1;
-                const int dz = (index >> 2) & 1;
-                const uint32_t h = Hash3(Wrap(cell[0] + dx, period), Wrap(cell[1] + dy, period),
-                                         Wrap(cell[2] + dz, period), seed);
-                const float g = GradientDot(h, local[0] - dx, local[1] - dy, local[2] - dz);
-                const float wx = dx ? fade[0] : 1.0f - fade[0];
-                const float wy = dy ? fade[1] : 1.0f - fade[1];
-                const float wz = dz ? fade[2] : 1.0f - fade[2];
-                const float weight = wx * wy * wz;
-                value += g * weight;
-                // Product rule: differentiate the corner gradient and its interpolation weight.
-                derivative[0] += GradientDot(h, 1.0f, 0.0f, 0.0f) * weight + g * (dx ? 1.0f : -1.0f) * slope[0] * wy * wz;
-                derivative[1] += GradientDot(h, 0.0f, 1.0f, 0.0f) * weight + g * (dy ? 1.0f : -1.0f) * slope[1] * wx * wz;
-                derivative[2] += GradientDot(h, 0.0f, 0.0f, 1.0f) * weight + g * (dz ? 1.0f : -1.0f) * slope[2] * wx * wy;
+                zSliceCount = 1;
+            }
+            for (int dz = 0; dz < zSliceCount; ++dz)
+            {
+                const uint32_t hz = Hash(mz[dz] ^ seed);
+                float wz = 1.0f - fadeZ;
+                float sz = -slopeZ;
+                if (dz != 0)
+                {
+                    wz = fadeZ;
+                    sz = slopeZ;
+                }
+                const float oz = localZ - dz;
+                for (int dy = 0; dy < 2; ++dy)
+                {
+                    const uint32_t hyz = Hash(my[dy] ^ hz);
+                    float wy = 1.0f - fadeY;
+                    float sy = -slopeY;
+                    if (dy != 0)
+                    {
+                        wy = fadeY;
+                        sy = slopeY;
+                    }
+                    const float oy = localY - dy;
+                    for (int dx = 0; dx < 2; ++dx)
+                    {
+                        const uint32_t h = Hash(mx[dx] ^ hyz);
+                        const auto gradient = GradientVector(h);
+                        const float ox = localX - dx;
+                        const float g = gradient[0] * ox + gradient[1] * oy + gradient[2] * oz;
+                        float wx = 1.0f - fadeX;
+                        float sx = -slopeX;
+                        if (dx != 0)
+                        {
+                            wx = fadeX;
+                            sx = slopeX;
+                        }
+                        const float weight = wx * wy * wz;
+                        value += g * weight;
+                        derivative[0] += gradient[0] * weight + g * sx * wy * wz;
+                        derivative[1] += gradient[1] * weight + g * sy * wx * wz;
+                        derivative[2] += gradient[2] * weight + g * sz * wx * wy;
+                    }
+                }
             }
 
             if (std::abs(value * 0.95f) >= 1.0f)
@@ -621,7 +954,8 @@ namespace ProcStudio
         inline std::array<float, 3> CurlVector(float x, float y, float z, uint32_t seed, int period)
         {
             // Curl of three independent scalar potentials.
-            const uint32_t sy = seed ^ 0x68bc21ebu, sz = seed ^ 0x02e5be93u;
+            const uint32_t sy = seed ^ 0x68bc21ebu;
+            const uint32_t sz = seed ^ 0x02e5be93u;
             const auto gradientX = PerlinDerivative(x, y, z, seed, period);
             const auto gradientY = PerlinDerivative(x, y, z, sy, period);
             const auto gradientZ = PerlinDerivative(x, y, z, sz, period);
@@ -631,31 +965,62 @@ namespace ProcStudio
         inline float Spectral(float x, float y, float z, uint32_t seed, int period, bool harmonic)
         {
             const float tau = 6.28318530718f;
-            float sum = 0, norm = 0;
+            float sum = 0.0f;
+            float norm = 0.0f;
             // No spatial lattice. Integer wavevectors for periodic synthesis, random
             // continuous wavevectors otherwise. Harmonic uses one fundamental + overtones.
-            const uint32_t fundamental = Hash(seed);
-            for (int wave = 0; wave < 16; ++wave)
+            if (harmonic)
             {
-                const uint32_t h = harmonic ? fundamental : Hash(seed + static_cast<uint32_t>(wave) * 1013u);
-                float a = Unit(h) * 2 - 1;
-                float b = Unit(Hash(h ^ 0x68bc21ebu)) * 2 - 1;
-                float c = Unit(Hash(h ^ 0x02e5be93u)) * 2 - 1;
+                const uint32_t fundamental = Hash(seed);
+                float a = Unit(fundamental) * 2.0f - 1.0f;
+                float b = Unit(Hash(fundamental ^ 0x68bc21ebu)) * 2.0f - 1.0f;
+                float c = Unit(Hash(fundamental ^ 0x02e5be93u)) * 2.0f - 1.0f;
                 if (period > 0)
                 {
-                    a = std::floor(a * period + 0.5f) / period;
-                    b = std::floor(b * period + 0.5f) / period;
-                    c = std::floor(c * period + 0.5f) / period;
-                    if (a == 0 && b == 0 && c == 0)
+                    const float invPeriod = 1.0f / static_cast<float>(period);
+                    a = std::floor(a * period + 0.5f) * invPeriod;
+                    b = std::floor(b * period + 0.5f) * invPeriod;
+                    c = std::floor(c * period + 0.5f) * invPeriod;
+                    if (a == 0.0f && b == 0.0f && c == 0.0f)
                     {
-                        a = 1.0f / period;
+                        a = invPeriod;
                     }
                 }
-                const float multiple = harmonic ? static_cast<float>(wave + 1) : 1.0f;
-                const float amplitude = harmonic ? 1.0f / (multiple * multiple) : 1.0f;
+                const float basePhase = tau * (a * x + b * y + c * z);
+                for (int wave = 0; wave < 16; ++wave)
+                {
+                    const float multiple = static_cast<float>(wave + 1);
+                    const float amplitude = 1.0f / (multiple * multiple);
+                    const float phase = tau * Unit(Hash(seed + static_cast<uint32_t>(wave) * 7919u));
+                    sum += std::sin(multiple * basePhase + phase) * amplitude;
+                    norm += amplitude;
+                }
+                return sum / norm;
+            }
+            float invPeriod = 0.0f;
+            if (period > 0)
+            {
+                invPeriod = 1.0f / static_cast<float>(period);
+            }
+            for (int wave = 0; wave < 16; ++wave)
+            {
+                const uint32_t h = Hash(seed + static_cast<uint32_t>(wave) * 1013u);
+                float a = Unit(h) * 2.0f - 1.0f;
+                float b = Unit(Hash(h ^ 0x68bc21ebu)) * 2.0f - 1.0f;
+                float c = Unit(Hash(h ^ 0x02e5be93u)) * 2.0f - 1.0f;
+                if (period > 0)
+                {
+                    a = std::floor(a * period + 0.5f) * invPeriod;
+                    b = std::floor(b * period + 0.5f) * invPeriod;
+                    c = std::floor(c * period + 0.5f) * invPeriod;
+                    if (a == 0.0f && b == 0.0f && c == 0.0f)
+                    {
+                        a = invPeriod;
+                    }
+                }
                 const float phase = tau * Unit(Hash(seed + static_cast<uint32_t>(wave) * 7919u));
-                sum += std::sin(tau * multiple * (a * x + b * y + c * z) + phase) * amplitude;
-                norm += amplitude;
+                sum += std::sin(tau * (a * x + b * y + c * z) + phase);
+                norm += 1.0f;
             }
             return sum / norm;
         }
@@ -672,22 +1037,51 @@ namespace ProcStudio
                                  float anisotropy, float kernelFrequency, float phase)
         {
             const float tau = 6.28318530718f;
-            const int ix = static_cast<int>(std::floor(x)), iy = static_cast<int>(std::floor(y));
+            const int ix = static_cast<int>(std::floor(x));
+            const int iy = static_cast<int>(std::floor(y));
             const int iz = static_cast<int>(std::floor(z));
             const float localX = x - ix;
             const float localY = y - iy;
             const float localZ = z - iz;
-            float real = 0, imaginary = 0, spots = 0;
+            float real = 0.0f;
+            float imaginary = 0.0f;
+            float spots = 0.0f;
             const float stretch = std::clamp(anisotropy, 1.0f, 8.0f);
             const float frequency = std::clamp(kernelFrequency, 0.25f, 8.0f);
-            for (int dz = -1; dz <= 1; ++dz)
+            const bool directed = basis == Basis::AnisotropicGabor || basis == Basis::Phasor;
+            float transverseStretch = 1.0f;
+            float dirSin = 0.0f;
+            float dirCos = 1.0f;
+            if (directed)
             {
+                transverseStretch = stretch;
+                dirSin = std::sin(direction);
+                dirCos = std::cos(direction);
+            }
+            const uint32_t mx[3] = {
+                static_cast<uint32_t>(Wrap(ix - 1, period)) * 0x8da6b343u,
+                static_cast<uint32_t>(Wrap(ix, period)) * 0x8da6b343u,
+                static_cast<uint32_t>(Wrap(ix + 1, period)) * 0x8da6b343u,
+            };
+            const uint32_t my[3] = {
+                static_cast<uint32_t>(Wrap(iy - 1, period)) * 0xd8163841u,
+                static_cast<uint32_t>(Wrap(iy, period)) * 0xd8163841u,
+                static_cast<uint32_t>(Wrap(iy + 1, period)) * 0xd8163841u,
+            };
+            int maxDz = 1;
+            if (localZ == 0.0f)
+            {
+                maxDz = 0;
+            }
+            for (int dz = -1; dz <= maxDz; ++dz)
+            {
+                const uint32_t hz = Hash(static_cast<uint32_t>(Wrap(iz + dz, period)) * 0xcb1ab31fu ^ seed);
                 for (int dy = -1; dy <= 1; ++dy)
                 {
+                    const uint32_t hyz = Hash(my[dy + 1] ^ hz);
                     for (int dx = -1; dx <= 1; ++dx)
                     {
-                        const uint32_t cellHash =
-                            Hash3(Wrap(ix + dx, period), Wrap(iy + dy, period), Wrap(iz + dz, period), seed);
+                        const uint32_t cellHash = Hash(mx[dx + 1] ^ hyz);
                         // Two stratified random impulses per cell: bounded work and no empty support holes.
                         for (int impulse = 0; impulse < 2; ++impulse)
                         {
@@ -700,8 +1094,8 @@ namespace ProcStudio
                             {
                                 continue;
                             }
-                            const float t = 1 - r2;
-                            const float weight = Unit(Hash(h ^ 0xb5297a4du)) * 2 - 1;
+                            const float t = 1.0f - r2;
+                            const float weight = Unit(Hash(h ^ 0xb5297a4du)) * 2.0f - 1.0f;
                             if (basis == Basis::Wavelet)
                             {
                                 real += weight * CompactWavelet(r2);
@@ -718,24 +1112,32 @@ namespace ProcStudio
                                 spots = (std::max)(spots, 1.0f - Smooth(radius * 0.6f, radius, std::sqrt(r2)));
                                 continue;
                             }
-                            const bool directed = basis == Basis::AnisotropicGabor || basis == Basis::Phasor;
-                            const float angle = directed ? direction : tau * Unit(Hash(h ^ 0x1b56c4e9u));
-                            const float along = a * std::cos(angle) + b * std::sin(angle);
-                            const float across = -a * std::sin(angle) + b * std::cos(angle);
+                            float sinAngle = dirSin;
+                            float cosAngle = dirCos;
+                            if (!directed)
+                            {
+                                const float angle = tau * Unit(Hash(h ^ 0x1b56c4e9u));
+                                sinAngle = std::sin(angle);
+                                cosAngle = std::cos(angle);
+                            }
+                            const float along = a * cosAngle + b * sinAngle;
+                            const float across = -a * sinAngle + b * cosAngle;
                             const float envelope =
-                                std::exp(-4.0f *
-                                         (along * along + across * across * (directed ? stretch : 1.0f) + c * c)) *
-                                t * t;
+                                std::exp(-4.0f * (along * along + across * across * transverseStretch + c * c)) * t * t;
                             const float theta = tau * frequency * along + phase + tau * Unit(Hash(h ^ 0x967a889bu));
                             if (basis == Basis::LocalRandom)
                             {
                                 // Local random-phase synthesis with multiple independent frequencies.
                                 real += envelope * (std::cos(theta) + 0.5f * std::cos(theta * 1.93f + h % 17u));
                             }
-                            else
+                            else if (basis == Basis::Phasor)
                             {
                                 real += envelope * std::cos(theta);
                                 imaginary += envelope * std::sin(theta);
+                            }
+                            else
+                            {
+                                real += envelope * std::cos(theta);
                             }
                         }
                     }
@@ -743,7 +1145,7 @@ namespace ProcStudio
             }
             if (basis == Basis::Spot)
             {
-                return spots * 2 - 1;
+                return spots * 2.0f - 1.0f;
             }
             if (basis == Basis::Phasor)
             {

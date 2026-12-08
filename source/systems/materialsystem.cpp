@@ -210,15 +210,12 @@ void MaterialSystem::Update()
         }
     };
 
-    // 3回に分けていたビューの走査を1回にまとめる。テクスチャ未解決（TextureID < 0）のときだけ、
+    // 密配列を直接走査し、テクスチャ未解決（TextureID < 0）のときだけ
     // 静的モデル → アニメーションモデル → エラーテクスチャの順に解決する（従来と同じ順序）。
-    auto materialEntities = World::GetView<MaterialComponent>();
-    for (EntityID i : materialEntities)
-    {
-        auto& mat = ComponentManager::GetComponentUnchecked<MaterialComponent>(i);
+    ComponentManager::ForEachComponent<MaterialComponent>([&](EntityID i, MaterialComponent& mat) {
         if (mat.TextureID >= 0)
         {
-            continue;
+            return;
         }
         if (ComponentManager::HasComponent<StaticModelComponent>(i))
         {
@@ -233,5 +230,5 @@ void MaterialSystem::Update()
             GpuSceneChanges::Notify(i, GpuSceneDirtyFlags::Material);
             mat.TextureID = TextureManager::GetErrorTextureIndex();
         }
-    }
+    });
 }

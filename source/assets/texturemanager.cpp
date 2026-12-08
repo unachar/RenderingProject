@@ -1203,7 +1203,7 @@ static HRESULT LoadCompressedOrSource(const filesystem::path& path, TextureUsage
         return hr;
     }
     EnsureMipChain(metadata, image);
-    if (TextureCompression::GetSettings().Enabled && TextureCompression::IsCompressible(metadata))
+    if (TextureCompression::GetSettings().Enabled && TextureCompression::IsCompressible(metadata, usage))
     {
         if (inlineCompress)
         {
@@ -1934,7 +1934,7 @@ void TextureManager::UpdateStreaming(ID3D12GraphicsCommandList* commandList)
                 texture.CommittedBytes.reset();
                 texture.CompressionCacheKey = 0;
                 texture.ContentRevision = 0;
-                if (TextureCompression::GetSettings().Enabled && TextureCompression::IsCompressible(metadata))
+                if (TextureCompression::GetSettings().Enabled && TextureCompression::IsCompressible(metadata, usage))
                 {
                     // 非圧縮で差し替え、BC 版はバックグラウンドで作って後から置き換える（既存の仕組み）
                     const uint64_t cacheKey = TextureCompression::FileCacheKey(path, usage);

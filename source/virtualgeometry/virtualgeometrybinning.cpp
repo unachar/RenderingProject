@@ -34,7 +34,7 @@ namespace VirtualGeometryBinning
             ComPtr<ID3D12PipelineState> Reset, Count, Prefix, Scatter;
             // 専用 PSO のビンを分ける Prefix（VG_SPECIALIZED_BINNING。実行時コンパイル、失敗時は分けない）
             ComPtr<ID3D12PipelineState> SpecializedPrefix;
-            std::vector<uint32_t> RequestedSpecialized, Specialized;
+            std::vector<uint32_t> RequestedSpecialized, Specialized, SpecializedTableScratch;
             // GPU マテリアル番号 → k + 1（0 = 対象外）。このフレームだけ有効な一時アップロード
             D3D12_GPU_VIRTUAL_ADDRESS SpecializedTable = 0;
             uint32_t FrameIndex = 0;
@@ -359,12 +359,12 @@ namespace VirtualGeometryBinning
                 }
                 if (!state.Specialized.empty())
                 {
-                    std::vector<uint32_t> table(state.ExactBins, 0u);
+                    state.SpecializedTableScratch.assign(state.ExactBins, 0u);
                     for (uint32_t index = 0; index < state.Specialized.size(); ++index)
                     {
-                        table[state.Specialized[index]] = index + 1u;
+                        state.SpecializedTableScratch[state.Specialized[index]] = index + 1u;
                     }
-                    state.SpecializedTable = MaterialGraphSpecialization::UploadTable(table);
+                    state.SpecializedTable = MaterialGraphSpecialization::UploadTable(state.SpecializedTableScratch);
                     if (state.SpecializedTable == 0)
                     {
                         state.Specialized.clear(); // 表を置けない：分けずに従来どおり

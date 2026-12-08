@@ -35,6 +35,13 @@ namespace MaterialGraphPreview
         constexpr float kPi = 3.14159265f;
         constexpr float kDefaultClip = 0.3333f; // UE の Opacity Mask Clip Value の既定値
 
+        // Material Output のプレビューは左上の大きなプレビューと同じ内容なので、既定でたたむ。
+        // そのため Output だけは保存値（PreviewCollapsed）を反転して「たたんでいるか」を判断する。
+        bool PreviewHidden(const MaterialGraphNode& node)
+        {
+            return node.Kind == Kind::Output ? !node.PreviewCollapsed : node.PreviewCollapsed;
+        }
+
         size_t PinIndex(Pin pin)
         {
             return static_cast<size_t>(pin);
@@ -600,7 +607,7 @@ namespace MaterialGraphPreview
                 {
                     const auto& node = graph.Nodes[i];
                     if (!HasPreview(node) || node.Kind == Kind::Output || (topology.Spatial[i] != 0) != sphere ||
-                        node.PreviewCollapsed || (timeOnly && !topology.TimeDependent[i]) ||
+                        PreviewHidden(node) || (timeOnly && !topology.TimeDependent[i]) ||
                         cache.Gpu.contains(node.Id))
                     {
                         continue;
@@ -681,7 +688,7 @@ namespace MaterialGraphPreview
             // 2) Material Output：球に簡易 PBR
             for (const auto& node : graph.Nodes)
             {
-                if (node.Kind != Kind::Output || node.PreviewCollapsed ||
+                if (node.Kind != Kind::Output || PreviewHidden(node) ||
                     (timeOnly && !topology.TimeDependent[topology.Index.at(node.Id)]) || cache.Gpu.contains(node.Id))
                 {
                     continue;
@@ -883,7 +890,7 @@ namespace MaterialGraphPreview
             for (size_t i = 0; i < graph.Nodes.size(); ++i)
             {
                 const auto& node = graph.Nodes[i];
-                if (!HasPreview(node) || node.Kind == Kind::DisplacementMapping || node.PreviewCollapsed)
+                if (!HasPreview(node) || node.Kind == Kind::DisplacementMapping || PreviewHidden(node))
                 {
                     continue;
                 }
@@ -1122,7 +1129,7 @@ namespace MaterialGraphPreview
     bool IsNodePreviewCollapsed(const MaterialGraph& graph, uint64_t node)
     {
         const auto* found = graph.FindNode(node);
-        return found && found->PreviewCollapsed;
+        return found && PreviewHidden(*found);
     }
 
     void ToggleNodePreview(MaterialGraph& graph, uint64_t node)

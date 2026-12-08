@@ -81,35 +81,58 @@ groupshared LightInstanceInput g_Instances[160];
         return;
     }
     uint2 tile = uint2(index % TileCountX, index / TileCountX);
+    const uint maxSlots = min(TileStride, 8u);
     uint slots[8];
-    [unroll] for (uint clear = 0u; clear < 8u; ++clear)
-    {
-        slots[clear] = 0xffffffffu;
-    }
+    uint written = 0u;
+    uint physicalCount = 0u;
+    uint decalCount = 0u;
+    // 物理ライトとデカールライトをそれぞれ予算上限まで先頭から連続配置し、空き先頭に番兵 0xffffffffu を書く。
+    // これによりシェーダー側は番兵で即 break でき、不要スロットへの VRAM 書き込みも省ける。
     [loop] for (uint light = 0u; light < lightCount; ++light)
     {
+        if (written >= maxSlots)
+        {
+            break;
+        }
         LightInstanceInput instance = g_Instances[light];
+        uint slotBegin = instance.Metadata.y;
+        uint slotEnd = min(instance.Metadata.z, maxSlots);
+        if (slotBegin >= slotEnd)
+        {
+            continue;
+        }
         if (any(tile < instance.TileBounds.xy) || any(tile > instance.TileBounds.zw))
         {
             continue;
         }
-        uint slotEnd = min(instance.Metadata.z, min(TileStride, 8u));
-        [loop] for (uint slot = instance.Metadata.y; slot < slotEnd; ++slot)
+        uint categoryBudget = slotEnd - slotBegin;
+        if (slotBegin == 0u)
         {
-            if (slots[slot] == 0xffffffffu)
+            if (physicalCount >= categoryBudget)
             {
-                slots[slot] = instance.Metadata.x;
-                break;
+                continue;
             }
+            ++physicalCount;
         }
+        else
+        {
+            if (decalCount >= categoryBudget)
+            {
+                continue;
+            }
+            ++decalCount;
+        }
+        slots[written] = instance.Metadata.x;
+        ++written;
     }
     uint tileBase = index * TileStride;
-    [unroll] for (uint write = 0u; write < 8u; ++write)
+    for (uint write = 0u; write < written; ++write)
     {
-        if (write < TileStride)
-        {
-            TileLightIndices[tileBase + write] = slots[write];
-        }
+        TileLightIndices[tileBase + write] = slots[write];
+    }
+    if (written < TileStride)
+    {
+        TileLightIndices[tileBase + written] = 0xffffffffu;
     }
 }
 

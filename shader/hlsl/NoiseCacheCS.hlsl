@@ -40,8 +40,13 @@ void main(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
         return;
     }
     // Rendering has completed and only this group can reset this bucket.
-    // Empty buckets avoid shared-memory synchronization.
-    if (ProceduralNoiseRequests.Load(requestAddress + NoiseCacheRequestStateOffset) == 0u)
+    // Wave 先頭レーンのみ読み込みブロードキャストすることで、空バケット時のグローバル読み込みを 32〜64 分の 1 に抑える。
+    uint requestState = 0u;
+    if (WaveIsFirstLane())
+    {
+        requestState = ProceduralNoiseRequests.Load(requestAddress + NoiseCacheRequestStateOffset);
+    }
+    if (WaveReadLaneFirst(requestState) == 0u)
     {
         return;
     }
@@ -72,15 +77,17 @@ void main(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
         }
     }
     GroupMemoryBarrierWithGroupSync();
-    int2 levels = int2(TileKey.Words.z & 255u, (TileKey.Words.z >> 8u) & 255u) - 128;
-    float2 step = exp2(float2(levels));
-    int2 tile = int2(asint(TileKey.Words.w), asint(TileKey.TileY));
-    [loop] for (uint sampleIndex = lane; sampleIndex < 256u; sampleIndex += 64u)
+    const int2 levels = int2(TileKey.Words.z & 255u, (TileKey.Words.z >> 8u) & 255u) - 128;
+    const float2 step = exp2(float2(levels));
+    const int2 tile = int2(asint(TileKey.Words.w), asint(TileKey.TileY));
+    const int2 tileBase = tile * int(NoiseCacheCellsPerSide);
+    [loop]
+    for (uint sampleIndex = lane; sampleIndex < 256u; sampleIndex += 64u)
     {
-        uint2 vertex = uint2(sampleIndex % NoiseCacheVerticesPerSide, sampleIndex / NoiseCacheVerticesPerSide);
-        float2 uv = float2(tile * int(NoiseCacheCellsPerSide) + int2(vertex)) * step;
-        float3 color = ProceduralTexture::Color(TileDefinition, ProceduralTexture::Scalar(TileDefinition, uv));
-        uint2 packed = uint2(f32tof16(color.x) | (f32tof16(color.y) << 16u), f32tof16(color.z));
+        const uint2 vertex = uint2(sampleIndex & (NoiseCacheVerticesPerSide - 1u), sampleIndex >> 4u);
+        const float2 uv = float2(tileBase + int2(vertex)) * step;
+        const float3 color = ProceduralTexture::Color(TileDefinition, ProceduralTexture::Scalar(TileDefinition, uv));
+        const uint2 packed = uint2(f32tof16(color.x) | (f32tof16(color.y) << 16u), f32tof16(color.z));
         Cache.Store2(NoiseCacheTexelAddress(DestinationPage, vertex), packed);
     }
     // Publish metadata after this group's texels. The frame-end UAV barrier

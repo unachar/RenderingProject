@@ -35,35 +35,80 @@ float3 DecodeNormal(float3 value)
     uint slice = (pixel.x & 3u) | ((pixel.y & 3u) << 2u);
     uint2 dePixel = pixel >> 2u;
     float centerDepth = DeinterleavedDepth.Load(int4(dePixel, slice, 0));
-    float3 normal = DecodeNormal(DeinterleavedNormal.Load(int4(dePixel, slice, 0)).xyz);
     if (centerDepth <= 0.0f)
     {
         OutIndirect[uint3(dePixel, slice)] = 0.0f;
         return;
     }
+    float3 normal = DecodeNormal(DeinterleavedNormal.Load(int4(dePixel, slice, 0)).xyz);
 
     float3 indirect = 0.0f;
     float weightSum = 0.0f;
+    int2 maxDePixel = int2(DeinterleavedExtent) - 1;
     float rotation = frac(dot(float2(pixel), float2(0.754877666f, 0.569840296f))) * 6.28318530718f;
+    float sinBase, cosBase;
+    sincos(rotation, sinBase, cosBase);
+    // 8 方向（45 度刻み）を 1 回の sincos から構築し、sin/cos の反復計算を省く。
+    const float invSqrt2 = 0.70710678118f;
+    float2 dir0 = float2(cosBase, sinBase);
+    float2 dir1 = float2(cosBase - sinBase, cosBase + sinBase) * invSqrt2;
+    float2 directions[8] = {
+        dir0,
+        dir1,
+        float2(-dir0.y, dir0.x),
+        float2(-dir1.y, dir1.x),
+        -dir0,
+        -dir1,
+        float2(dir0.y, -dir0.x),
+        float2(dir1.y, -dir1.x),
+    };
     [unroll] for (uint directionIndex = 0u; directionIndex < 8u; ++directionIndex)
     {
-        float angle = rotation + (float)directionIndex * 0.78539816339f;
-        float2 direction = float2(cos(angle), sin(angle));
+        float2 direction = directions[directionIndex];
         [unroll] for (uint stepIndex = 1u; stepIndex <= 5u; ++stepIndex)
         {
             int2 samplePixel = int2(dePixel) + int2(round(direction * (float)stepIndex));
-            samplePixel = clamp(samplePixel, int2(0, 0), int2(DeinterleavedExtent) - 1);
+            samplePixel = clamp(samplePixel, int2(0, 0), maxDePixel);
             float sampleDepth = DeinterleavedDepth.Load(int4(samplePixel, slice, 0));
-            float3 sampleNormal = DecodeNormal(DeinterleavedNormal.Load(int4(samplePixel, slice, 0)).xyz);
+            if (sampleDepth <= 0.0f)
+            {
+                continue;
+            }
             float depthDelta = sampleDepth - centerDepth;
-            float facing = saturate(dot(normal, normalize(float3(direction, max(depthDelta * 180.0f, 0.05f))))) *
-                           saturate(dot(sampleNormal, -normalize(float3(direction, min(depthDelta * 180.0f, -0.05f)))));
-            float proximity = exp2(-abs(depthDelta) * 320.0f) / (1.0f + (float)stepIndex);
+            float absDepthDelta = abs(depthDelta);
+            // 深度差が大きく exp2(-absDepthDelta * 320) が実質 0 のサンプルでは法線・輝度読み取りを省く。
+            if (absDepthDelta > 0.06f)
+            {
+                continue;
+            }
+            float zForward = max(depthDelta * 180.0f, 0.05f);
+            float3 toSample = float3(direction, zForward) * rsqrt(1.0f + zForward * zForward);
+            float centerFacing = saturate(dot(normal, toSample));
+            if (centerFacing <= 0.0f)
+            {
+                continue;
+            }
+            float3 sampleNormal = DecodeNormal(DeinterleavedNormal.Load(int4(samplePixel, slice, 0)).xyz);
+            float zBackward = min(depthDelta * 180.0f, -0.05f);
+            float3 fromSample = float3(direction, zBackward) * rsqrt(1.0f + zBackward * zBackward);
+            float facing = centerFacing * saturate(dot(sampleNormal, -fromSample));
+            if (facing <= 0.0f)
+            {
+                continue;
+            }
+            float proximity = exp2(-absDepthDelta * 320.0f) * rcp(1.0f + (float)stepIndex);
             float weight = facing * proximity;
             indirect += DeinterleavedLighting.Load(int4(samplePixel, slice, 0)).rgb * weight;
             weightSum += weight;
         }
     }
-    indirect = weightSum > 1.0e-4f ? indirect / weightSum : 0.0f;
+    if (weightSum > 1.0e-4f)
+    {
+        indirect /= weightSum;
+    }
+    else
+    {
+        indirect = 0.0f;
+    }
     OutIndirect[uint3(dePixel, slice)] = float4(max(indirect, 0.0f) * EffectParams.z, 1.0f);
 }

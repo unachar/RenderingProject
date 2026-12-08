@@ -196,6 +196,8 @@ namespace Niagara
             m_Transform = transform;
         }
 
+        struct CompiledGraph;
+
         bool UpdateSeek(size_t maxSteps = 240);
 
         float Time() const
@@ -236,9 +238,11 @@ namespace Niagara
         std::array<float, 4> Values(const Module& module, size_t emitter) const;
         void ApplyGraph(const Module& module, Particle& particle, size_t emitter);
         void ExecuteParameterModule(const Module& module, size_t emitter);
+        void CompileCustomGraphs();
         const Parameter* RuntimeParameter(const std::string& name, size_t emitter) const;
         System m_System;
         System m_Definition;
+        std::unordered_map<uint64_t, std::shared_ptr<CompiledGraph>> m_CompiledGraphs;
         std::vector<Particle> m_Particles;
         std::vector<double> m_SpawnRemainders;
         std::vector<uint32_t> m_LiveCounts;

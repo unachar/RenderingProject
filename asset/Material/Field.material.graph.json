@@ -1,5 +1,5 @@
 {
-  "editor" : "{\"nodes\":{\"node:1\":{\"location\":{\"x\":1900,\"y\":0}},\"node:103\":{\"location\":{\"x\":-120,\"y\":200}},\"node:109\":{\"location\":{\"x\":100,\"y\":200}},\"node:113\":{\"location\":{\"x\":320,\"y\":200}},\"node:119\":{\"group_size\":{\"x\":1300,\"y\":1300},\"location\":{\"x\":560,\"y\":300}},\"node:120\":{\"location\":{\"x\":-1350,\"y\":900}},\"node:130\":{\"location\":{\"x\":600,\"y\":360}},\"node:138\":{\"location\":{\"x\":820,\"y\":360}},\"node:144\":{\"location\":{\"x\":600,\"y\":560}},\"node:149\":{\"location\":{\"x\":600,\"y\":680}},\"node:154\":{\"location\":{\"x\":600,\"y\":800}},\"node:159\":{\"location\":{\"x\":600,\"y\":920}},\"node:164\":{\"location\":{\"x\":600,\"y\":1040}},\"node:169\":{\"location\":{\"x\":600,\"y\":1160}},\"node:174\":{\"location\":{\"x\":-1350,\"y\":1220}},\"node:184\":{\"location\":{\"x\":820,\"y\":920}},\"node:190\":{\"location\":{\"x\":1040,\"y\":860}},\"node:198\":{\"location\":{\"x\":1040,\"y\":420}},\"node:204\":{\"location\":{\"x\":1260,\"y\":560}},\"node:212\":{\"location\":{\"x\":1040,\"y\":540}},\"node:218\":{\"location\":{\"x\":1460,\"y\":680}},\"node:226\":{\"location\":{\"x\":1040,\"y\":1000}},\"node:232\":{\"location\":{\"x\":1040,\"y\":1120}},\"node:238\":{\"location\":{\"x\":1260,\"y\":1060}},\"node:244\":{\"location\":{\"x\":1460,\"y\":860}},\"node:252\":{\"location\":{\"x\":1260,\"y\":1200}},\"node:258\":{\"location\":{\"x\":1660,\"y\":1000}},\"node:26\":{\"group_size\":{\"x\":1900,\"y\":900},\"location\":{\"x\":-1400,\"y\":-120}},\"node:266\":{\"location\":{\"x\":1460,\"y\":1200}},\"node:27\":{\"location\":{\"x\":-1350,\"y\":-60}},\"node:274\":{\"location\":{\"x\":1700,\"y\":300}},\"node:281\":{\"location\":{\"x\":1700,\"y\":520}},\"node:37\":{\"location\":{\"x\":-1050,\"y\":-60}},\"node:45\":{\"location\":{\"x\":-800,\"y\":-60}},\"node:49\":{\"location\":{\"x\":-1350,\"y\":260}},\"node:59\":{\"location\":{\"x\":-1050,\"y\":260}},\"node:65\":{\"location\":{\"x\":-800,\"y\":140}},\"node:71\":{\"location\":{\"x\":-560,\"y\":220}},\"node:77\":{\"location\":{\"x\":-1350,\"y\":520}},\"node:87\":{\"location\":{\"x\":-560,\"y\":460}},\"node:93\":{\"location\":{\"x\":-340,\"y\":-60}},\"node:98\":{\"location\":{\"x\":-340,\"y\":460}}},\"selection\":null,\"view\":{\"scroll\":{\"x\":2068,\"y\":418},\"visible_rect\":{\"max\":{\"x\":2354.400390625,\"y\":754.400146484375},\"min\":{\"x\":1654.4002685546875,\"y\":334.400054931640625}},\"zoom\":1.2499997615814209}}",
+  "editor" : "{\"nodes\":{\"node:1\":{\"location\":{\"x\":2121,\"y\":579}},\"node:103\":{\"location\":{\"x\":-573,\"y\":627}},\"node:109\":{\"location\":{\"x\":-299,\"y\":438}},\"node:113\":{\"location\":{\"x\":-41,\"y\":523}},\"node:120\":{\"location\":{\"x\":-339,\"y\":553}},\"node:130\":{\"location\":{\"x\":-65,\"y\":661}},\"node:138\":{\"location\":{\"x\":233,\"y\":426}},\"node:144\":{\"location\":{\"x\":467,\"y\":125}},\"node:149\":{\"location\":{\"x\":467,\"y\":330}},\"node:154\":{\"location\":{\"x\":467,\"y\":696}},\"node:159\":{\"location\":{\"x\":467,\"y\":901}},\"node:164\":{\"location\":{\"x\":986,\"y\":605}},\"node:169\":{\"location\":{\"x\":1266,\"y\":754}},\"node:174\":{\"location\":{\"x\":193,\"y\":564}},\"node:184\":{\"location\":{\"x\":508,\"y\":1106}},\"node:190\":{\"location\":{\"x\":752,\"y\":454}},\"node:198\":{\"location\":{\"x\":508,\"y\":535}},\"node:204\":{\"location\":{\"x\":752,\"y\":293}},\"node:212\":{\"location\":{\"x\":747,\"y\":615}},\"node:218\":{\"location\":{\"x\":1032,\"y\":444}},\"node:226\":{\"location\":{\"x\":747,\"y\":776}},\"node:232\":{\"location\":{\"x\":747,\"y\":937}},\"node:238\":{\"location\":{\"x\":1032,\"y\":810}},\"node:244\":{\"location\":{\"x\":1312,\"y\":593}},\"node:252\":{\"location\":{\"x\":1307,\"y\":432}},\"node:258\":{\"location\":{\"x\":1569,\"y\":512}},\"node:266\":{\"location\":{\"x\":1546,\"y\":673}},\"node:27\":{\"location\":{\"x\":-2361,\"y\":495}},\"node:274\":{\"location\":{\"x\":1803,\"y\":546}},\"node:281\":{\"location\":{\"x\":1803,\"y\":684}},\"node:37\":{\"location\":{\"x\":-2087,\"y\":484}},\"node:45\":{\"location\":{\"x\":-1789,\"y\":438}},\"node:49\":{\"location\":{\"x\":-1829,\"y\":553}},\"node:59\":{\"location\":{\"x\":-1555,\"y\":535}},\"node:65\":{\"location\":{\"x\":-1555,\"y\":696}},\"node:71\":{\"location\":{\"x\":-1287,\"y\":928}},\"node:77\":{\"location\":{\"x\":-1315,\"y\":426}},\"node:87\":{\"location\":{\"x\":-1041,\"y\":627}},\"node:93\":{\"location\":{\"x\":-807,\"y\":558}},\"node:98\":{\"location\":{\"x\":-807,\"y\":696}}},\"selection\":null,\"view\":{\"scroll\":{\"x\":2385,\"y\":675.00006103515625},\"visible_rect\":{\"max\":{\"x\":2647.333740234375,\"y\":996.66680908203125},\"min\":{\"x\":1590.000244140625,\"y\":450.666717529296875}},\"zoom\":1.49999988079071045}}",
   "links" : 
   [
     {
@@ -242,6 +242,7 @@
   "nodes" : 
   [
     {
+      "height" : 283.66668701171875,
       "id" : 1,
       "inputs" : 
       [
@@ -275,13 +276,15 @@
       "output" : 0,
       "pinValues" : 
       {
-        "21" : 0.20800000429153442
+        "1" : 0.0,
+        "21" : 0.15199999511241913
       },
       "position" : 
       [
-        1900.0,
-        0.0
+        2121.0,
+        579.0
       ],
+      "preview_collapsed" : true,
       "size" : 
       [
         400.0,
@@ -294,32 +297,8 @@
         0.0,
         0.0,
         0.0
-      ]
-    },
-    {
-      "id" : 26,
-      "inputs" : [],
-      "kind" : "Comment Group",
-      "name" : "Height (Fractal Perlin)",
-      "output" : 0,
-      "position" : 
-      [
-        -1400.0,
-        -120.0
       ],
-      "size" : 
-      [
-        1900.0,
-        900.0
-      ],
-      "texture" : "guid:0000000000000000",
-      "value" : 
-      [
-        0.30000001192092896,
-        0.41999998688697815,
-        0.60000002384185791,
-        1.0
-      ]
+      "width" : 177.33349609375
     },
     {
       "comment" : "\u5927\u9678\u306e\u8d77\u4f0f\uff08fBm \u30d1\u30fc\u30ea\u30f3\uff09",
@@ -349,10 +328,9 @@
       },
       "position" : 
       [
-        -1350.0,
-        -60.0
+        -2361.0,
+        495.0
       ],
-      "preview_collapsed" : true,
       "size" : 
       [
         400.0,
@@ -389,8 +367,8 @@
       },
       "position" : 
       [
-        -1050.0,
-        -60.0
+        -2087.0,
+        484.0
       ],
       "preview_collapsed" : true,
       "size" : 
@@ -418,8 +396,8 @@
       "output" : 47,
       "position" : 
       [
-        -800.0,
-        -60.0
+        -1789.0,
+        438.0
       ],
       "preview_collapsed" : true,
       "size" : 
@@ -464,10 +442,9 @@
       },
       "position" : 
       [
-        -1350.0,
-        260.0
+        -1829.0,
+        553.0
       ],
-      "preview_collapsed" : true,
       "size" : 
       [
         400.0,
@@ -500,8 +477,8 @@
       },
       "position" : 
       [
-        -1050.0,
-        260.0
+        -1555.0,
+        535.0
       ],
       "preview_collapsed" : true,
       "size" : 
@@ -536,8 +513,8 @@
       },
       "position" : 
       [
-        -800.0,
-        140.0
+        -1555.0,
+        696.0
       ],
       "preview_collapsed" : true,
       "size" : 
@@ -566,8 +543,8 @@
       "output" : 74,
       "position" : 
       [
-        -560.0,
-        220.0
+        -1287.0,
+        928.0
       ],
       "preview_collapsed" : true,
       "size" : 
@@ -612,10 +589,9 @@
       },
       "position" : 
       [
-        -1350.0,
-        520.0
+        -1315.0,
+        426.0
       ],
-      "preview_collapsed" : true,
       "size" : 
       [
         400.0,
@@ -642,8 +618,8 @@
       "output" : 90,
       "position" : 
       [
-        -560.0,
-        460.0
+        -1041.0,
+        627.0
       ],
       "preview_collapsed" : true,
       "size" : 
@@ -676,8 +652,8 @@
       },
       "position" : 
       [
-        -340.0,
-        -60.0
+        -807.0,
+        558.0
       ],
       "preview_collapsed" : true,
       "size" : 
@@ -710,8 +686,8 @@
       },
       "position" : 
       [
-        -340.0,
-        460.0
+        -807.0,
+        696.0
       ],
       "preview_collapsed" : true,
       "size" : 
@@ -740,8 +716,8 @@
       "output" : 106,
       "position" : 
       [
-        -120.0,
-        200.0
+        -573.0,
+        627.0
       ],
       "preview_collapsed" : true,
       "size" : 
@@ -769,8 +745,8 @@
       "output" : 111,
       "position" : 
       [
-        100.0,
-        200.0
+        -299.0,
+        438.0
       ],
       "preview_collapsed" : true,
       "size" : 
@@ -804,8 +780,8 @@
       },
       "position" : 
       [
-        320.0,
-        200.0
+        -41.0,
+        523.0
       ],
       "preview_collapsed" : true,
       "size" : 
@@ -820,31 +796,6 @@
         0.0,
         0.0,
         0.0
-      ]
-    },
-    {
-      "id" : 119,
-      "inputs" : [],
-      "kind" : "Comment Group",
-      "name" : "Color by Height",
-      "output" : 0,
-      "position" : 
-      [
-        560.0,
-        300.0
-      ],
-      "size" : 
-      [
-        1300.0,
-        1300.0
-      ],
-      "texture" : "guid:0000000000000000",
-      "value" : 
-      [
-        0.34999999403953552,
-        0.55000001192092896,
-        0.30000001192092896,
-        1.0
       ]
     },
     {
@@ -875,10 +826,9 @@
       },
       "position" : 
       [
-        -1350.0,
-        900.0
+        -339.0,
+        553.0
       ],
-      "preview_collapsed" : true,
       "size" : 
       [
         400.0,
@@ -915,8 +865,8 @@
       },
       "position" : 
       [
-        600.0,
-        360.0
+        -65.0,
+        661.0
       ],
       "preview_collapsed" : true,
       "size" : 
@@ -945,8 +895,8 @@
       "output" : 141,
       "position" : 
       [
-        820.0,
-        360.0
+        233.0,
+        426.0
       ],
       "preview_collapsed" : true,
       "size" : 
@@ -976,8 +926,8 @@
       "output" : 148,
       "position" : 
       [
-        600.0,
-        560.0
+        467.0,
+        125.0
       ],
       "preview_collapsed" : true,
       "size" : 
@@ -1007,8 +957,8 @@
       "output" : 153,
       "position" : 
       [
-        600.0,
-        680.0
+        467.0,
+        330.0
       ],
       "preview_collapsed" : true,
       "size" : 
@@ -1038,8 +988,8 @@
       "output" : 158,
       "position" : 
       [
-        600.0,
-        800.0
+        467.0,
+        696.0
       ],
       "preview_collapsed" : true,
       "size" : 
@@ -1069,8 +1019,8 @@
       "output" : 163,
       "position" : 
       [
-        600.0,
-        920.0
+        467.0,
+        901.0
       ],
       "preview_collapsed" : true,
       "size" : 
@@ -1100,8 +1050,8 @@
       "output" : 168,
       "position" : 
       [
-        600.0,
-        1040.0
+        986.0,
+        605.0
       ],
       "preview_collapsed" : true,
       "size" : 
@@ -1131,8 +1081,8 @@
       "output" : 173,
       "position" : 
       [
-        600.0,
-        1160.0
+        1266.0,
+        754.0
       ],
       "preview_collapsed" : true,
       "size" : 
@@ -1177,10 +1127,9 @@
       },
       "position" : 
       [
-        -1350.0,
-        1220.0
+        193.0,
+        564.0
       ],
-      "preview_collapsed" : true,
       "size" : 
       [
         400.0,
@@ -1213,8 +1162,8 @@
       },
       "position" : 
       [
-        820.0,
-        920.0
+        508.0,
+        1106.0
       ],
       "preview_collapsed" : true,
       "size" : 
@@ -1244,8 +1193,8 @@
       "output" : 194,
       "position" : 
       [
-        1040.0,
-        860.0
+        752.0,
+        454.0
       ],
       "preview_collapsed" : true,
       "size" : 
@@ -1280,8 +1229,8 @@
       },
       "position" : 
       [
-        1040.0,
-        420.0
+        508.0,
+        535.0
       ],
       "preview_collapsed" : true,
       "size" : 
@@ -1311,8 +1260,8 @@
       "output" : 208,
       "position" : 
       [
-        1260.0,
-        560.0
+        752.0,
+        293.0
       ],
       "preview_collapsed" : true,
       "size" : 
@@ -1347,8 +1296,8 @@
       },
       "position" : 
       [
-        1040.0,
-        540.0
+        747.0,
+        615.0
       ],
       "preview_collapsed" : true,
       "size" : 
@@ -1378,8 +1327,8 @@
       "output" : 222,
       "position" : 
       [
-        1460.0,
-        680.0
+        1032.0,
+        444.0
       ],
       "preview_collapsed" : true,
       "size" : 
@@ -1414,8 +1363,8 @@
       },
       "position" : 
       [
-        1040.0,
-        1000.0
+        747.0,
+        776.0
       ],
       "preview_collapsed" : true,
       "size" : 
@@ -1451,8 +1400,8 @@
       },
       "position" : 
       [
-        1040.0,
-        1120.0
+        747.0,
+        937.0
       ],
       "preview_collapsed" : true,
       "size" : 
@@ -1481,8 +1430,8 @@
       "output" : 241,
       "position" : 
       [
-        1260.0,
-        1060.0
+        1032.0,
+        810.0
       ],
       "preview_collapsed" : true,
       "size" : 
@@ -1512,8 +1461,8 @@
       "output" : 248,
       "position" : 
       [
-        1460.0,
-        860.0
+        1312.0,
+        593.0
       ],
       "preview_collapsed" : true,
       "size" : 
@@ -1548,8 +1497,8 @@
       },
       "position" : 
       [
-        1260.0,
-        1200.0
+        1307.0,
+        432.0
       ],
       "preview_collapsed" : true,
       "size" : 
@@ -1579,8 +1528,8 @@
       "output" : 262,
       "position" : 
       [
-        1660.0,
-        1000.0
+        1569.0,
+        512.0
       ],
       "preview_collapsed" : true,
       "size" : 
@@ -1619,8 +1568,8 @@
       },
       "position" : 
       [
-        1460.0,
-        1200.0
+        1546.0,
+        673.0
       ],
       "preview_collapsed" : true,
       "size" : 
@@ -1649,8 +1598,8 @@
       "output" : 277,
       "position" : 
       [
-        1700.0,
-        300.0
+        1803.0,
+        546.0
       ],
       "preview_collapsed" : true,
       "size" : 
@@ -1685,8 +1634,8 @@
       },
       "position" : 
       [
-        1700.0,
-        520.0
+        1803.0,
+        684.0
       ],
       "preview_collapsed" : true,
       "size" : 
@@ -1719,7 +1668,7 @@
     "materialMode" : 0,
     "postLensEffects" : true,
     "realtimeDetail" : true,
-    "runtimeEvaluation" : false,
+    "runtimeEvaluation" : true,
     "shadingModel" : 0,
     "shadowMode" : 4,
     "solidSpace" : 0,

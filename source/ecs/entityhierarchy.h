@@ -11,16 +11,35 @@ namespace EntityHierarchy
 
     template <typename ParentLookup> bool IsDescendant(Entity entity, Entity ancestor, ParentLookup parent)
     {
-        std::unordered_set<Entity> visited;
-        for (Entity current = parent(entity); current != None; current = parent(current))
+        // Floyd の循環検出を使い、ヒープ確保なしで祖先探索と循環打ち切りを行う。
+        Entity slow = parent(entity);
+        Entity fast = slow;
+        while (slow != None)
         {
-            if (!visited.insert(current).second)
-            {
-                return false;
-            }
-            if (current == ancestor)
+            if (slow == ancestor)
             {
                 return true;
+            }
+            slow = parent(slow);
+            if (fast != None)
+            {
+                fast = parent(fast);
+                if (fast == ancestor)
+                {
+                    return true;
+                }
+                if (fast != None)
+                {
+                    fast = parent(fast);
+                    if (fast == ancestor)
+                    {
+                        return true;
+                    }
+                }
+                if (fast != None && fast == slow)
+                {
+                    return false;
+                }
             }
         }
         return false;
@@ -28,12 +47,34 @@ namespace EntityHierarchy
 
     template <typename ParentLookup> bool CanReparent(Entity entity, Entity candidate, ParentLookup parent)
     {
-        std::unordered_set<Entity> visited;
-        for (Entity current = candidate; current != None; current = parent(current))
+        Entity slow = candidate;
+        Entity fast = candidate;
+        while (slow != None)
         {
-            if (current == entity || !visited.insert(current).second)
+            if (slow == entity)
             {
                 return false;
+            }
+            slow = parent(slow);
+            if (fast != None)
+            {
+                fast = parent(fast);
+                if (fast == entity)
+                {
+                    return false;
+                }
+                if (fast != None)
+                {
+                    fast = parent(fast);
+                    if (fast == entity)
+                    {
+                        return false;
+                    }
+                }
+                if (fast != None && fast == slow)
+                {
+                    return false;
+                }
             }
         }
         return true;
@@ -43,18 +84,42 @@ namespace EntityHierarchy
     std::vector<Entity> SelectionRoots(const std::vector<Entity>& selected, ParentLookup parent)
     {
         std::vector<Entity> roots;
+        roots.reserve(selected.size());
         const std::unordered_set<Entity> selectedSet(selected.begin(), selected.end());
         for (Entity entity : selected)
         {
             bool ancestorSelected = false;
-            std::unordered_set<Entity> visited;
-            for (Entity ancestor = parent(entity); ancestor != None && visited.insert(ancestor).second;
-                 ancestor = parent(ancestor))
+            Entity slow = parent(entity);
+            Entity fast = slow;
+            while (slow != None)
             {
-                if (selectedSet.count(ancestor))
+                if (selectedSet.count(slow) != 0)
                 {
                     ancestorSelected = true;
                     break;
+                }
+                slow = parent(slow);
+                if (fast != None)
+                {
+                    fast = parent(fast);
+                    if (fast != None && selectedSet.count(fast) != 0)
+                    {
+                        ancestorSelected = true;
+                        break;
+                    }
+                    if (fast != None)
+                    {
+                        fast = parent(fast);
+                        if (fast != None && selectedSet.count(fast) != 0)
+                        {
+                            ancestorSelected = true;
+                            break;
+                        }
+                    }
+                    if (fast != None && fast == slow)
+                    {
+                        break;
+                    }
                 }
             }
             if (!ancestorSelected)
@@ -70,18 +135,51 @@ namespace EntityHierarchy
                                         ParentLookup parent)
     {
         std::vector<Entity> result;
+        if (selected.empty())
+        {
+            return result;
+        }
+        result.reserve(selected.size());
         const std::unordered_set<Entity> selectedSet(selected.begin(), selected.end());
         for (Entity entity : all)
         {
-            std::unordered_set<Entity> visited;
-            for (Entity ancestor = entity; ancestor != None && visited.insert(ancestor).second;
-                 ancestor = parent(ancestor))
+            bool matched = false;
+            Entity slow = entity;
+            Entity fast = entity;
+            while (slow != None)
             {
-                if (selectedSet.count(ancestor))
+                if (selectedSet.count(slow) != 0)
                 {
-                    result.push_back(entity);
+                    matched = true;
                     break;
                 }
+                slow = parent(slow);
+                if (fast != None)
+                {
+                    fast = parent(fast);
+                    if (fast != None && selectedSet.count(fast) != 0)
+                    {
+                        matched = true;
+                        break;
+                    }
+                    if (fast != None)
+                    {
+                        fast = parent(fast);
+                        if (fast != None && selectedSet.count(fast) != 0)
+                        {
+                            matched = true;
+                            break;
+                        }
+                    }
+                    if (fast != None && fast == slow)
+                    {
+                        break;
+                    }
+                }
+            }
+            if (matched)
+            {
+                result.push_back(entity);
             }
         }
         return result;

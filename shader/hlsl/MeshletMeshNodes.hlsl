@@ -93,10 +93,12 @@ void VGClassify(DispatchNodeInputRecord<MLClassifyRecord> input, uint3 group : S
 {
     const uint index = input.Get().Base + group.x * ML_CLASSIFY_THREADS + lane;
     bool active = index < input.Get().End;
+    uint materialIndex = 0u;
 #ifdef MESHLET_VELOCITY
     if (active)
     {
         const GPUInstanceData velocityInstance = Instances[Visible[index].x];
+        materialIndex = velocityInstance.MaterialIndex;
         bool moving = (velocityInstance.Flags & 8u) != 0u;
         [unroll] for (uint row = 0u; row < 4u; ++row)
         {
@@ -107,35 +109,49 @@ void VGClassify(DispatchNodeInputRecord<MLClassifyRecord> input, uint3 group : S
         }
         active = moving;
     }
+#elif VG_SLOT_COUNT > 0
+    if (active)
+    {
+        materialIndex = Instances[Visible[index].x].MaterialIndex;
+    }
 #endif
-    uint slot = 0;
+    uint slot = 0u;
 #if VG_SLOT_COUNT > 0
     if (active)
     {
-        slot = MLMaterialSlot(Instances[Visible[index].x].MaterialIndex);
+        slot = MLMaterialSlot(materialIndex);
     }
 #endif
     // 送るものをグループ内で詰め、グループ単位のレコード（動作実績のある形）でまとめて送る。
-    // 区画（専用 PSO）があるときは、区画ごとにグループ内で一様なループで送る
+    // 区画（専用 PSO）があるときは、このグループ内に実際に存在する区画だけをビットマスクで巡回する。
 #if VG_SLOT_COUNT > 0
-    for (uint target = 0; target <= VG_SLOT_COUNT; ++target)
+    uint3 activeMask;
+    MeshNodeGatherActiveSlots(active, slot, lane, activeMask);
+    [unroll] for (uint wordIndex = 0u; wordIndex < 3u; ++wordIndex)
     {
-        const bool mine = active && slot == target;
-        uint position, total;
-        MeshNodeCompact(mine, lane, position, total);
-        if (total != 0)
+        uint bits = activeMask[wordIndex];
+        while (bits != 0u)
         {
-            GroupNodeOutputRecords<MLRasterRecord> records = raster[target].GetGroupNodeOutputRecords(total);
-            if (mine)
+            const uint bitIndex = firstbitlow(bits);
+            bits &= bits - 1u;
+            const uint target = (wordIndex << 5u) + bitIndex;
+            const bool mine = active && slot == target;
+            uint position, total;
+            MeshNodeCompactGroup(mine, lane, ML_CLASSIFY_THREADS, position, total);
+            if (total != 0u)
             {
-                records.Get(position).VisibleIndex = index;
+                GroupNodeOutputRecords<MLRasterRecord> records = raster[target].GetGroupNodeOutputRecords(total);
+                if (mine)
+                {
+                    records.Get(position).VisibleIndex = index;
+                }
+                records.OutputComplete();
             }
-            records.OutputComplete();
         }
     }
 #else
     uint position, total;
-    MeshNodeCompact(active, lane, position, total);
+    MeshNodeCompactGroup(active, lane, ML_CLASSIFY_THREADS, position, total);
     GroupNodeOutputRecords<MLRasterRecord> records = raster[0].GetGroupNodeOutputRecords(total);
     if (active)
     {

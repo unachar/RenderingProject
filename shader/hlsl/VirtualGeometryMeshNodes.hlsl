@@ -90,14 +90,10 @@ void VGClassify(DispatchNodeInputRecord<VGClassifyRecord> input, uint3 group : S
     const uint count = Statistics.Load(4);
     const uint localIndex = input.Get().Base + group.x + group.y * input.Get().Grid.x;
     const bool active = localIndex < count;
-    if (lane == 0)
-    {
-        VGClassifyLevel = 0;
-    }
-    GroupMemoryBarrierWithGroupSync();
     VisibleVirtualCluster item = (VisibleVirtualCluster)0;
-    uint triangleCount = 0;
+    uint triangleCount = 0u;
     bool emitVelocity = true;
+    uint laneLevel = 0u;
     if (active)
     {
         item = Visible[localIndex];
@@ -113,15 +109,25 @@ void VGClassify(DispatchNodeInputRecord<VGClassifyRecord> input, uint3 group : S
 #endif
         if (emitVelocity)
         {
-            const uint laneLevel = NativeLaneSubdivision(item, cluster, lane, 32);
-            if (laneLevel != 0)
-            {
-                InterlockedMax(VGClassifyLevel, laneLevel);
-            }
+            laneLevel = NativeLaneSubdivision(item, cluster, lane, 32);
         }
     }
-    GroupMemoryBarrierWithGroupSync();
-    const uint level = VGClassifyLevel;
+    // 32 スレッド = 1 ウェーブ以上の環境では WaveActiveMax だけで完結させ、グループ同期と共有アトミックを省く。
+    uint level = WaveActiveMax(laneLevel);
+    if (WaveGetLaneCount() < 32u)
+    {
+        if (lane == 0u)
+        {
+            VGClassifyLevel = 0u;
+        }
+        GroupMemoryBarrierWithGroupSync();
+        if (WaveIsFirstLane() && level != 0u)
+        {
+            InterlockedMax(VGClassifyLevel, level);
+        }
+        GroupMemoryBarrierWithGroupSync();
+        level = VGClassifyLevel;
+    }
     const uint meshGroups = (active && emitVelocity) ? DisplacementMeshGroupCount(triangleCount, level) : 0u;
     // 区画・件数はグループ内で一様（クラスターが 1 個なので）
     const uint slot = active ? VGMaterialSlot(item.MaterialIndex) : 0u;

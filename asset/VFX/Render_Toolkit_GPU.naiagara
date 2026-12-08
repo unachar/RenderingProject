@@ -183,8 +183,8 @@
                 "output" : 13,
                 "position" : 
                 [
-                  250.0,
-                  180.0
+                  284.0,
+                  146.0
                 ],
                 "size" : 
                 [
@@ -212,8 +212,8 @@
                 "output" : 17,
                 "position" : 
                 [
-                  500.0,
-                  0.0
+                  552.0,
+                  -1.0
                 ],
                 "size" : 
                 [
@@ -250,7 +250,13 @@
                   36,
                   37,
                   38,
-                  39
+                  39,
+                  40,
+                  41,
+                  42,
+                  43,
+                  44,
+                  45
                 ],
                 "kind" : "Material Output",
                 "name" : "Material Output",
@@ -401,7 +407,7 @@
         },
         {
           "curve" : [],
-          "enabled" : true,
+          "enabled" : false,
           "id" : 10,
           "kind" : 15,
           "output" : 0,
@@ -506,7 +512,7 @@
         300.0,
         30.0
       ],
-      "renderer" : 0,
+      "renderer" : 2,
       "solo" : false,
       "start" : 0.0
     }

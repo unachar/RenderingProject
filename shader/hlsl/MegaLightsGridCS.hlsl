@@ -61,13 +61,15 @@ groupshared uint gs_GeometryMask;
     }
     GroupMemoryBarrierWithGroupSync();
     const bool volumetric = (MLGrid.w & ML_GRID_VOLUMETRIC) != 0u;
+    uint localTileMask = 0u;
+    uint localGeometryMask = 0u;
     if (all(pixel.xy < MLScreen.xy))
     {
         float depth = SceneDepth.Load(int3(pixel.xy, 0));
         if (volumetric && !MLIsGeometryDepth(depth))
         {
             // M6：空のピクセルはフォグが全スライスで見える
-            InterlockedOr(gs_TileMask, 0xffffffffu);
+            localTileMask = 0xffffffffu;
         }
         else if (MLIsGeometryDepth(depth))
         {
@@ -78,14 +80,34 @@ groupshared uint gs_GeometryMask;
             uint sliceHigh = MLSliceFromViewZ(viewZ * 1.001f);
             uint first = min(slice, sliceLow);
             uint last = max(slice, sliceHigh);
-            InterlockedOr(gs_GeometryMask, ((2u << (last - first)) - 1u) << first);
+            localGeometryMask = ((2u << (last - first)) - 1u) << first;
             // M6（フォグ用）：カメラから面までのスライスはすべてフォグとして見える
             if (volumetric)
             {
                 first = 0u;
             }
-            uint bits = last >= 31u && first == 0u ? 0xffffffffu : ((2u << (last - first)) - 1u) << first;
-            InterlockedOr(gs_TileMask, bits);
+            if (last >= 31u && first == 0u)
+            {
+                localTileMask = 0xffffffffu;
+            }
+            else
+            {
+                localTileMask = ((2u << (last - first)) - 1u) << first;
+            }
+        }
+    }
+    // 256 スレッド全員の共有メモリアトミック衝突を避けるため、ウェーブ内で集約してから代表レーンのみ OR する。
+    const uint waveTileMask = WaveActiveBitOr(localTileMask);
+    const uint waveGeometryMask = WaveActiveBitOr(localGeometryMask);
+    if (WaveIsFirstLane())
+    {
+        if (waveTileMask != 0u)
+        {
+            InterlockedOr(gs_TileMask, waveTileMask);
+        }
+        if (waveGeometryMask != 0u)
+        {
+            InterlockedOr(gs_GeometryMask, waveGeometryMask);
         }
     }
     GroupMemoryBarrierWithGroupSync();
@@ -271,7 +293,16 @@ groupshared uint gs_Visible[ML_MAX_LIGHTS / 32u];
         MLCellBounds(tile, tile, slice, slice, boundsMin, boundsMax);
     }
 
-    // 1 周目：数える
+    // 1 周目：数える（粗セルのライト数が 256 以下ならヒットマスクをレジスタに保持し、2 周目の交差判定を省く）
+    const bool cacheHitsInMask = coarseCell.y <= 256u;
+    uint hitMask[8];
+    if (cacheHitsInMask)
+    {
+        [unroll] for (uint clearMask = 0u; clearMask < 8u; ++clearMask)
+        {
+            hitMask[clearMask] = 0u;
+        }
+    }
     uint count = 0u;
     for (uint base = 0u; base < coarseCell.y; base += ML_FINE_CHUNK)
     {
@@ -283,44 +314,85 @@ groupshared uint gs_Visible[ML_MAX_LIGHTS / 32u];
             gs_Spheres[load] = MLLightViewSphere(Lights[id]);
         }
         GroupMemoryBarrierWithGroupSync();
-        if (occupied)
+        for (uint k = 0u; k < chunk; ++k)
         {
-            for (uint k = 0u; k < chunk; ++k)
+            bool hit = false;
+            if (occupied)
             {
-                if (!MLSphereIntersectsAabb(gs_Spheres[k], boundsMin, boundsMax))
+                hit = MLSphereIntersectsAabb(gs_Spheres[k], boundsMin, boundsMax);
+                if (hit)
                 {
-                    continue;
+                    ++count;
+                    if (cacheHitsInMask)
+                    {
+                        hitMask[k >> 5u] |= 1u << (k & 31u);
+                    }
                 }
-                ++count;
-                if (geometry)
-                {
-                    InterlockedOr(gs_Visible[gs_Ids[k] >> 5u], 1u << (gs_Ids[k] & 31u));
-                }
+            }
+            // ウェーブ全体で同じ k をロックステップ処理しているため、可視ビットの更新をウェーブあたり 1 回に集約する。
+            if (WaveActiveAnyTrue(hit && geometry) && WaveIsFirstLane())
+            {
+                const uint id = gs_Ids[k];
+                InterlockedOr(gs_Visible[id >> 5u], 1u << (id & 31u));
             }
         }
         GroupMemoryBarrierWithGroupSync();
     }
 
+    // グローバルカウンタの確保をウェーブ単位でまとめて発行し、アトミック競合を削減する。
+    const uint waveTotal = WaveActiveSum(count);
+    const uint waveMax = WaveActiveMax(count);
+    uint waveOffset = 0u;
+    if (waveTotal > 0u && WaveIsFirstLane())
+    {
+        Counters.InterlockedAdd(4, waveTotal, waveOffset);
+        uint ignoredMax;
+        Counters.InterlockedMax(12, waveMax, ignoredMax);
+    }
+    waveOffset = WaveReadLaneFirst(waveOffset);
+
     uint offset = 0u;
     uint stored = 0u;
+    bool overflowed = false;
     if (count > 0u)
     {
-        Counters.InterlockedAdd(4, count, offset);
+        offset = waveOffset + WavePrefixSum(count);
         const uint capacity = MLCounts.z;
-        stored = offset >= capacity ? 0u : min(count, capacity - offset);
-        uint ignored;
-        if (stored < count)
+        if (offset < capacity)
         {
-            Counters.InterlockedAdd(8, 1u, ignored);
+            stored = min(count, capacity - offset);
         }
-        Counters.InterlockedMax(12, count, ignored);
+        overflowed = stored < count;
+    }
+    const uint waveOverflows = WaveActiveCountBits(overflowed);
+    if (waveOverflows > 0u && WaveIsFirstLane())
+    {
+        uint ignoredOverflow;
+        Counters.InterlockedAdd(8, waveOverflows, ignoredOverflow);
     }
 
     // 2 周目：書く（粗リストの順 = インデックス昇順）
-    // 粗セル全体が 1 チャンク（SM 6.10 では最大 2048 ライト）に収まっていれば、1 周目で共有メモリに
-    // ロード済みの gs_Spheres / gs_Ids をそのまま再利用し、VRAM 再読み込みとバリアを完全に省く。
+    // 粗セル全体が 256 ライト以下なら 1 周目のヒットマスクから即座に書き出し、球×AABB 判定を再実行しない。
     uint written = 0u;
-    if (coarseCell.y <= ML_FINE_CHUNK)
+    if (cacheHitsInMask)
+    {
+        if (occupied && stored > 0u)
+        {
+            const uint maskWords = (coarseCell.y + 31u) >> 5u;
+            for (uint word = 0u; word < maskWords && written < stored; ++word)
+            {
+                uint bits = hitMask[word];
+                while (bits != 0u && written < stored)
+                {
+                    const uint bit = firstbitlow(bits);
+                    bits &= bits - 1u;
+                    FineIndices[offset + written] = gs_Ids[(word << 5u) + bit];
+                    ++written;
+                }
+            }
+        }
+    }
+    else if (coarseCell.y <= ML_FINE_CHUNK)
     {
         if (occupied && stored > 0u)
         {

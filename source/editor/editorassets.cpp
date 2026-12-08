@@ -344,10 +344,33 @@ namespace
         return string(u8.begin(), u8.end());
     }
 
+    const unordered_set<string>& CachedFavoriteAssetKeys()
+    {
+        static string cachedRawFavorites;
+        static unordered_set<string> cachedFavoriteSet;
+        const string& currentFavorites = EditorPreferences::Get().AssetFavorites;
+        if (cachedRawFavorites != currentFavorites)
+        {
+            cachedRawFavorites = currentFavorites;
+            cachedFavoriteSet.clear();
+            const auto favorites = EditorPreferences::SplitList(currentFavorites);
+            cachedFavoriteSet.reserve(favorites.size());
+            for (const string& key : favorites)
+            {
+                cachedFavoriteSet.insert(key);
+            }
+        }
+        return cachedFavoriteSet;
+    }
+
+    bool IsFavoriteAssetKey(const string& normalizedKey)
+    {
+        return CachedFavoriteAssetKeys().contains(normalizedKey);
+    }
+
     bool IsFavoriteAsset(const filesystem::path& path)
     {
-        const auto favorites = EditorPreferences::SplitList(EditorPreferences::Get().AssetFavorites);
-        return std::find(favorites.begin(), favorites.end(), AssetListKey(path)) != favorites.end();
+        return IsFavoriteAssetKey(AssetListKey(path));
     }
 
     void ToggleFavoriteAsset(const filesystem::path& path)
@@ -418,11 +441,60 @@ namespace
     {
         filesystem::path Path;
         string Name;
+        string Key;
         vector<FolderNode> Children;
     };
 
+    struct CachedShortcutEntry
+    {
+        string Key;
+        filesystem::path Path;
+        string DisplayName;
+        bool Exists = false;
+        bool IsDirectory = false;
+    };
+
+    struct CachedShortcutList
+    {
+        string RawList;
+        double NextRefreshTime = 0.0;
+        vector<CachedShortcutEntry> Items;
+    };
+
+    void RefreshShortcutListIfNeeded(CachedShortcutList& cache, const string& rawList, double currentTime, bool forceRefresh)
+    {
+        const bool listChanged = cache.RawList != rawList;
+        const bool expired = currentTime >= cache.NextRefreshTime;
+        if (!listChanged && !expired && !forceRefresh)
+        {
+            return;
+        }
+        cache.RawList = rawList;
+        cache.NextRefreshTime = currentTime + 2.0;
+        cache.Items.clear();
+        const auto keys = EditorPreferences::SplitList(rawList);
+        cache.Items.reserve(keys.size());
+        for (const string& key : keys)
+        {
+            CachedShortcutEntry entry;
+            entry.Key = key;
+            entry.Path = AssetListPath(key);
+            error_code statusError;
+            entry.Exists = filesystem::exists(entry.Path, statusError) && !statusError;
+            if (entry.Exists)
+            {
+                error_code dirError;
+                entry.IsDirectory = filesystem::is_directory(entry.Path, dirError) && !dirError;
+                const auto fileNameUtf8 = entry.Path.filename().u8string();
+                entry.DisplayName.assign(fileNameUtf8.begin(), fileNameUtf8.end());
+            }
+            cache.Items.push_back(std::move(entry));
+        }
+    }
+
     void BuildFolderTree(FolderNode& node, int depth)
     {
+        node.Key = AssetListKey(node.Path);
         node.Children.clear();
         if (depth > 12)
         {
@@ -448,7 +520,9 @@ namespace
             node.Children.push_back(std::move(child));
         }
         std::sort(node.Children.begin(), node.Children.end(),
-                  [](const FolderNode& a, const FolderNode& b) { return _stricmp(a.Name.c_str(), b.Name.c_str()) < 0; });
+                  [](const FolderNode& a, const FolderNode& b) {
+                      return _stricmp(a.Name.c_str(), b.Name.c_str()) < 0;
+                  });
     }
 }
 
@@ -738,80 +812,86 @@ void ImGuiManager::DrawAssetBrowserWindow()
     {
         static FolderNode root;
         static double nextTreeScan = 0.0;
-        if (ImGui::GetTime() >= nextTreeScan || m_AssetBrowserRescan || root.Path != m_AssetRoot)
+        static CachedShortcutList favoriteShortcutCache;
+        static CachedShortcutList recentShortcutCache;
+        const double currentTime = ImGui::GetTime();
+        const bool treeNeedsRefresh = currentTime >= nextTreeScan || m_AssetBrowserRescan || root.Path != m_AssetRoot;
+        if (treeNeedsRefresh)
         {
             root.Path = m_AssetRoot;
             root.Name = "asset";
             BuildFolderTree(root, 0);
-            nextTreeScan = ImGui::GetTime() + 2.0;
+            nextTreeScan = currentTime + 2.0;
         }
+        RefreshShortcutListIfNeeded(favoriteShortcutCache, browserPrefs.AssetFavorites, currentTime, m_AssetBrowserRescan);
+        RefreshShortcutListIfNeeded(recentShortcutCache, browserPrefs.AssetRecent, currentTime, m_AssetBrowserRescan);
         ImGui::BeginChild("AssetFolderTree", ImVec2(browserPrefs.AssetTreeWidth, 0.0f), true);
         filesystem::path navigate;
         filesystem::path selectInFolder;
-        const auto drawShortcutList = [&](const char* title, const std::string& list, bool favorites) {
-            const auto items = EditorPreferences::SplitList(list);
+        const auto drawShortcutList = [&](const char* title, const CachedShortcutList& shortcutCache, bool favorites) {
             ImGui::SetNextItemOpen(true, ImGuiCond_Once);
             if (!ImGui::TreeNodeEx(title, ImGuiTreeNodeFlags_SpanAvailWidth))
             {
                 return;
             }
-            if (items.empty())
+            if (shortcutCache.Items.empty())
             {
                 // ツリーは幅が狭いので、案内は切れずに折り返す
                 ImGui::PushTextWrapPos(0.0f);
                 ImGui::TextDisabled(favorites ? "アセットを右クリック →「お気に入りに追加」" : "まだありません");
                 ImGui::PopTextWrapPos();
             }
-            for (const auto& key : items)
+            const char* icon = EditorIcons::History();
+            if (favorites)
             {
-                const filesystem::path path = AssetListPath(key);
-                error_code exists;
-                if (!filesystem::exists(path, exists))
+                icon = EditorIcons::StarFill();
+            }
+            for (const CachedShortcutEntry& entry : shortcutCache.Items)
+            {
+                if (!entry.Exists)
                 {
                     continue;
                 }
-                const auto name = path.filename().u8string();
-                ImGui::PushID(key.c_str());
-                const std::string label =
-                    std::string(favorites ? EditorIcons::StarFill() : EditorIcons::History()) + " " +
-                    std::string(name.begin(), name.end());
-                if (ImGui::Selectable(label.c_str()))
+                ImGui::PushID(entry.Key.c_str());
+                char labelBuffer[512];
+                snprintf(labelBuffer, sizeof(labelBuffer), "%s %s", icon, entry.DisplayName.c_str());
+                if (ImGui::Selectable(labelBuffer))
                 {
-                    if (filesystem::is_directory(path, exists))
+                    if (entry.IsDirectory)
                     {
-                        navigate = path;
+                        navigate = entry.Path;
                     }
                     else
                     {
-                        navigate = path.parent_path();
-                        selectInFolder = path;
+                        navigate = entry.Path.parent_path();
+                        selectInFolder = entry.Path;
                     }
                 }
-                if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left) &&
-                    !filesystem::is_directory(path, exists))
+                if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left) && !entry.IsDirectory)
                 {
-                    OpenAssetItem(path);
+                    OpenAssetItem(entry.Path);
                 }
-                ImGui::SetItemTooltip("%s", key.c_str());
+                ImGui::SetItemTooltip("%s", entry.Key.c_str());
                 if (favorites && ImGui::BeginPopupContextItem("FavoriteContext"))
                 {
                     if (ImGui::MenuItem("お気に入りから外す"))
                     {
-                        ToggleFavoriteAsset(path);
+                        ToggleFavoriteAsset(entry.Path);
                     }
                     ImGui::EndPopup();
                 }
                 ImGui::PopID();
             }
-            if (!favorites && !items.empty() && ImGui::SmallButton("履歴を消去"))
+            if (!favorites && !shortcutCache.Items.empty() && ImGui::SmallButton("履歴を消去"))
             {
                 EditorPreferences::Get().AssetRecent.clear();
             }
             ImGui::TreePop();
         };
-        drawShortcutList("お気に入り", browserPrefs.AssetFavorites, true);
-        drawShortcutList("最近使ったもの", browserPrefs.AssetRecent, false);
+        drawShortcutList("お気に入り", favoriteShortcutCache, true);
+        drawShortcutList("最近使ったもの", recentShortcutCache, false);
         ImGui::Separator();
+        const string currentDirectoryKey = AssetListKey(m_CurrentAssetDirectory);
         std::function<void(const FolderNode&)> drawFolder = [&](const FolderNode& node) {
             ImGuiTreeNodeFlags flags = ImGuiTreeNodeFlags_OpenOnArrow | ImGuiTreeNodeFlags_OpenOnDoubleClick |
                                        ImGuiTreeNodeFlags_SpanAvailWidth;
@@ -819,20 +899,22 @@ void ImGuiManager::DrawAssetBrowserWindow()
             {
                 flags |= ImGuiTreeNodeFlags_Leaf;
             }
-            const bool current = node.Path.lexically_normal() == m_CurrentAssetDirectory.lexically_normal();
+            const bool current = node.Key == currentDirectoryKey;
             if (current)
             {
                 flags |= ImGuiTreeNodeFlags_Selected;
             }
-            // 今いるフォルダまでの親は開いておく
-            const auto relative = m_CurrentAssetDirectory.lexically_relative(node.Path);
-            if (!relative.empty() && *relative.begin() != ".." && !current)
+            // 今いるフォルダまでの親は開いておく（文字列プレフィックス比較で毎フレームのパス正規化を避ける）
+            const bool isAncestor = !current &&
+                                    currentDirectoryKey.size() > node.Key.size() &&
+                                    currentDirectoryKey.compare(0, node.Key.size(), node.Key) == 0 &&
+                                    currentDirectoryKey[node.Key.size()] == '/';
+            if (isAncestor)
             {
                 ImGui::SetNextItemOpen(true, ImGuiCond_Appearing);
             }
-            ImGui::PushID(AssetListKey(node.Path).c_str());
-            const std::string label = std::string(EditorIcons::Folder()) + " " + node.Name;
-            const bool open = ImGui::TreeNodeEx("##Folder", flags, "%s", label.c_str());
+            ImGui::PushID(node.Key.c_str());
+            const bool open = ImGui::TreeNodeEx("##Folder", flags, "%s %s", EditorIcons::Folder(), node.Name.c_str());
             if (ImGui::IsItemClicked() && !ImGui::IsItemToggledOpen())
             {
                 navigate = node.Path;
@@ -844,7 +926,12 @@ void ImGuiManager::DrawAssetBrowserWindow()
             }
             if (ImGui::BeginPopupContextItem("FolderTreeContext"))
             {
-                if (ImGui::MenuItem(IsFavoriteAsset(node.Path) ? "お気に入りから外す" : "お気に入りに追加"))
+                const char* favoriteActionLabel = "お気に入りに追加";
+                if (IsFavoriteAssetKey(node.Key))
+                {
+                    favoriteActionLabel = "お気に入りから外す";
+                }
+                if (ImGui::MenuItem(favoriteActionLabel))
                 {
                     ToggleFavoriteAsset(node.Path);
                 }
@@ -1030,10 +1117,17 @@ void ImGuiManager::DrawAssetBrowserWindow()
         ImGui::Dummy(ImVec2(0.0f, ImGui::GetTextLineHeight()));
         ImGui::Separator();
     }
-    static unordered_map<string, uintmax_t> listSizes; // 一覧表示のファイルサイズ（キー → バイト数）
+    struct CachedListMetadata
+    {
+        bool HasSize = false;
+        string SizeText;
+        filesystem::file_time_type MetadataTime{};
+        string TimeText;
+    };
+    static unordered_map<string, CachedListMetadata> listMetadata; // 一覧表示のサイズ・更新日テキストをキャッシュ
     if (directoryChanged || forceScan || listingChanged)
     {
-        listSizes.clear();
+        listMetadata.clear();
     }
     const float rowStride = rowHeight + ImGui::GetStyle().CellPadding.y * 2.0f;
 
@@ -1345,23 +1439,35 @@ void ImGuiManager::DrawAssetBrowserWindow()
                         const ImU32 dim = ImGui::GetColorU32(ImGuiCol_TextDisabled);
                         rowDraw->AddText(ImVec2(rowRight - listTimeWidth - listSizeWidth - listTypeWidth, labelPosition.y),
                                          dim, AssetTypeLabel(entries[i]));
+                        auto [metaIter, inserted] = listMetadata.try_emplace(itemId);
+                        CachedListMetadata& meta = metaIter->second;
                         if (!isDir)
                         {
-                            auto [size, inserted] = listSizes.try_emplace(itemId, 0);
-                            if (inserted)
+                            if (!meta.HasSize)
                             {
                                 error_code sizeError;
                                 const auto bytes = filesystem::file_size(path, sizeError);
-                                size->second = sizeError ? 0 : bytes;
+                                uintmax_t resolvedBytes = 0;
+                                if (!sizeError)
+                                {
+                                    resolvedBytes = bytes;
+                                }
+                                meta.SizeText = FormatFileSize(resolvedBytes);
+                                meta.HasSize = true;
                             }
                             rowDraw->AddText(ImVec2(rowRight - listTimeWidth - listSizeWidth, labelPosition.y), dim,
-                                             FormatFileSize(size->second).c_str());
+                                             meta.SizeText.c_str());
+                        }
+                        if (inserted || meta.MetadataTime != entries[i].MetadataTime)
+                        {
+                            meta.MetadataTime = entries[i].MetadataTime;
+                            meta.TimeText = FormatFileTime(entries[i].MetadataTime);
                         }
                         rowDraw->AddText(ImVec2(rowRight - listTimeWidth, labelPosition.y), dim,
-                                         FormatFileTime(entries[i].MetadataTime).c_str());
+                                         meta.TimeText.c_str());
                     }
                     // #9 お気に入りの印
-                    if (IsFavoriteAsset(path))
+                    if (!CachedFavoriteAssetKeys().empty() && IsFavoriteAsset(path))
                     {
                         const ImVec2 starPosition = listView ? ImVec2(nameRight - ImGui::GetTextLineHeight(), labelPosition.y)
                                                              : ImVec2(cellPosition.x + 2.0f, cellPosition.y + 2.0f);

@@ -1775,15 +1775,17 @@ bool InstancingSystem::CullBatchesOnGpu(const DrawContext& ctx, vector<InstanceB
             const auto& transform = ComponentManager::GetComponentUnchecked<TransformComponent>(entity);
             GpuInstanceInput input{};
             input.World = transform.WorldMatrix;
-            XMFLOAT3 center = batch.BoundsCenter, extents = batch.BoundsExtents;
-            if (ComponentManager::HasComponent<AABBComponent>(entity))
+            XMFLOAT3 center = batch.BoundsCenter;
+            XMFLOAT3 extents = batch.BoundsExtents;
+            const bool hasAabb = ComponentManager::HasComponent<AABBComponent>(entity);
+            if (hasAabb)
             {
                 const auto& bounds = ComponentManager::GetComponentUnchecked<AABBComponent>(entity);
                 center = bounds.Center;
                 extents = bounds.Extents;
             }
             float enableCull = 1.0f;
-            if (!batch.HasBounds && !ComponentManager::HasComponent<AABBComponent>(entity))
+            if (!batch.HasBounds && !hasAabb)
             {
                 enableCull = 0.0f; // 境界が無い物は以前どおり常に描く
             }

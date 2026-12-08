@@ -208,28 +208,72 @@ namespace TextureNoise
         }
     }
 
+    NOISE_LATTICE_DIFFERENTIABLE
+    float3 GradientVector(uint h)
+    {
+        switch (h % 12u)
+        {
+            case 0u:
+                return float3(1.0f, 1.0f, 0.0f);
+            case 1u:
+                return float3(-1.0f, 1.0f, 0.0f);
+            case 2u:
+                return float3(1.0f, -1.0f, 0.0f);
+            case 3u:
+                return float3(-1.0f, -1.0f, 0.0f);
+            case 4u:
+                return float3(1.0f, 0.0f, 1.0f);
+            case 5u:
+                return float3(-1.0f, 0.0f, 1.0f);
+            case 6u:
+                return float3(1.0f, 0.0f, -1.0f);
+            case 7u:
+                return float3(-1.0f, 0.0f, -1.0f);
+            case 8u:
+                return float3(0.0f, 1.0f, 1.0f);
+            case 9u:
+                return float3(0.0f, -1.0f, 1.0f);
+            case 10u:
+                return float3(0.0f, 1.0f, -1.0f);
+            default:
+                return float3(0.0f, -1.0f, -1.0f);
+        }
+    }
+
     NOISE_DIFFERENTIABLE
     float2 Worley(float3 p, uint seed, int period)
     {
-        int3 cell = (int3) floor(p);
-        float3 local = p - cell;
+        const int3 cell = (int3) floor(p);
+        const float3 local = p - cell;
+        // X 軸のラップと乗算をループ外で 1 回だけ計算し、Z/Y の中間ハッシュも外側ループへ括り出す。
+        const uint mx[3] = {
+            (uint) Wrap(cell.x - 1, period) * NoiseHashConstants::CoordinateMultiplierX,
+            (uint) Wrap(cell.x, period) * NoiseHashConstants::CoordinateMultiplierX,
+            (uint) Wrap(cell.x + 1, period) * NoiseHashConstants::CoordinateMultiplierX
+        };
+        const uint my[3] = {
+            (uint) Wrap(cell.y - 1, period) * NoiseHashConstants::CoordinateMultiplierY,
+            (uint) Wrap(cell.y, period) * NoiseHashConstants::CoordinateMultiplierY,
+            (uint) Wrap(cell.y + 1, period) * NoiseHashConstants::CoordinateMultiplierY
+        };
         float2 distances = 1e9;
         [loop]
         for (int z = -1; z <= 1; ++z)
         {
+            const uint hz = Hash((uint) Wrap(cell.z + z, period) * NoiseHashConstants::CoordinateMultiplierZ ^ seed);
             [loop]
             for (int y = -1; y <= 1; ++y)
             {
+                const uint hyz = Hash(my[y + 1] ^ hz);
                 [loop]
                 for (int x = -1; x <= 1; ++x)
                 {
-                    int3 offset = int3(x, y, z);
-                    int3 neighbor = cell + offset;
-                    uint h = Hash3(WrapCell(neighbor, period), seed);
-                    float3 jitter = float3(Unit(h), Unit(Hash(h ^ NoiseHashConstants::FeatureSeedY)),
-                                           Unit(Hash(h ^ NoiseHashConstants::FeatureSeedZ)));
-                    float3 delta = (offset - local) + jitter;
-                    float distance = dot(delta, delta);
+                    const int3 offset = int3(x, y, z);
+                    const uint h = Hash(mx[x + 1] ^ hyz);
+                    const float3 jitter = float3(Unit(h), Unit(Hash(h ^ NoiseHashConstants::FeatureSeedY)),
+                                                 Unit(Hash(h ^ NoiseHashConstants::FeatureSeedZ)));
+                    const float3 delta = (offset - local) + jitter;
+                    const float distance = dot(delta, delta);
                     if (distance < distances.x)
                     {
                         distances.y = distances.x;
@@ -408,19 +452,36 @@ namespace TextureNoise
         const float px = x - NOISE_NO_DIFF_VALUE(floor(x / period)) * period;
         const float py = y - NOISE_NO_DIFF_VALUE(floor(y / period)) * period;
         const float pz = z - NOISE_NO_DIFF_VALUE(floor(z / period)) * period;
-        const float u = Fade(px / period), v = Fade(py / period), w = Fade(pz / period);
-        float sum = 0;
+        const float u = Fade(px / period);
+        const float v = Fade(py / period);
+        const float w = Fade(pz / period);
+        float sum = 0.0f;
         [loop]
         for (int dz = 0; dz < 2; ++dz)
         {
+            const float wz = dz == 0 ? 1.0f - w : w;
+            if (wz == 0.0f)
+            {
+                continue;
+            }
             [loop]
             for (int dy = 0; dy < 2; ++dy)
             {
+                const float wy = dy == 0 ? 1.0f - v : v;
+                if (wy == 0.0f)
+                {
+                    continue;
+                }
+                const float wyz = wy * wz;
                 [loop]
                 for (int dx = 0; dx < 2; ++dx)
                 {
-                    sum += SimplexRaw(px - dx * period, py - dy * period, pz - dz * period, seed) *
-                           (dx == 0 ? 1 - u : u) * (dy == 0 ? 1 - v : v) * (dz == 0 ? 1 - w : w);
+                    const float wx = dx == 0 ? 1.0f - u : u;
+                    if (wx == 0.0f)
+                    {
+                        continue;
+                    }
+                    sum += SimplexRaw(px - dx * period, py - dy * period, pz - dz * period, seed) * wx * wyz;
                 }
             }
         }
@@ -499,30 +560,78 @@ namespace TextureNoise
     NOISE_DIFFERENTIABLE
     float Flow(float x, float y, float z, uint seed, int period, float phase)
     {
-        const int ix = int(floor(x)), iy = int(floor(y));
+        const int ix = int(floor(x));
+        const int iy = int(floor(y));
         const int iz = int(floor(z));
-        const float a = x - ix, b = y - iy, c = z - iz;
-        const float u = Fade(a), v = Fade(b), w = Fade(c);
-        const float co = cos(phase), si = sin(phase);
-        float sum = 0;
-        [loop]
-        for (int dz = 0; dz < 2; ++dz)
+        const float a = x - ix;
+        const float b = y - iy;
+        const float c = z - iz;
+        const float u = Fade(a);
+        const float v = Fade(b);
+        const float w = Fade(c);
+        float si = 0.0f;
+        float co = 1.0f;
+        sincos(phase, si, co);
+
+        const int x0 = Wrap(ix, period);
+        const int y0 = Wrap(iy, period);
+        const int z0 = Wrap(iz, period);
+        int x1 = x0 + 1;
+        int y1 = y0 + 1;
+        int z1 = z0 + 1;
+        if (period > 0)
         {
-            [loop]
-            for (int dy = 0; dy < 2; ++dy)
+            if (x1 >= period)
             {
-                [loop]
-                for (int dx = 0; dx < 2; ++dx)
-                {
-                    const uint h = HashXYZ(Wrap(ix + dx, period), Wrap(iy + dy, period), Wrap(iz + dz, period), seed);
-                    // Rotate each lattice gradient, rather than translating the field.
-                    const float px = a - dx, py = b - dy, pz = c - dz;
-                    const float g = GradientDot(h, float3(co * px + si * py, -si * px + co * py, pz));
-                    sum += g * (dx == 0 ? 1 - u : u) * (dy == 0 ? 1 - v : v) * (dz == 0 ? 1 - w : w);
-                }
+                x1 = 0;
+            }
+            if (y1 >= period)
+            {
+                y1 = 0;
+            }
+            if (z1 >= period)
+            {
+                z1 = 0;
             }
         }
-        return clamp(sum * 0.95f, -1.0f, 1.0f);
+        const uint mx0 = (uint) x0 * NoiseHashConstants::CoordinateMultiplierX;
+        const uint mx1 = (uint) x1 * NoiseHashConstants::CoordinateMultiplierX;
+        const uint my0 = (uint) y0 * NoiseHashConstants::CoordinateMultiplierY;
+        const uint my1 = (uint) y1 * NoiseHashConstants::CoordinateMultiplierY;
+
+        const uint hz0 = Hash((uint) z0 * NoiseHashConstants::CoordinateMultiplierZ ^ seed);
+        const uint hy00 = Hash(my0 ^ hz0);
+        const uint hy10 = Hash(my1 ^ hz0);
+
+        const float r00x = co * a + si * b;
+        const float r00y = -si * a + co * b;
+        const float r10x = co * (a - 1.0f) + si * b;
+        const float r10y = -si * (a - 1.0f) + co * b;
+        const float r01x = co * a + si * (b - 1.0f);
+        const float r01y = -si * a + co * (b - 1.0f);
+        const float r11x = co * (a - 1.0f) + si * (b - 1.0f);
+        const float r11y = -si * (a - 1.0f) + co * (b - 1.0f);
+
+        const float c000 = GradientDot(Hash(mx0 ^ hy00), float3(r00x, r00y, c));
+        const float c100 = GradientDot(Hash(mx1 ^ hy00), float3(r10x, r10y, c));
+        const float c010 = GradientDot(Hash(mx0 ^ hy10), float3(r01x, r01y, c));
+        const float c110 = GradientDot(Hash(mx1 ^ hy10), float3(r11x, r11y, c));
+        const float slice0 = LatticeBilinear(float4(c000, c100, c010, c110), float2(u, v));
+        if (w == 0.0f)
+        {
+            return clamp(slice0 * 0.95f, -1.0f, 1.0f);
+        }
+
+        const uint hz1 = Hash((uint) z1 * NoiseHashConstants::CoordinateMultiplierZ ^ seed);
+        const uint hy01 = Hash(my0 ^ hz1);
+        const uint hy11 = Hash(my1 ^ hz1);
+        const float c1 = c - 1.0f;
+        const float c001 = GradientDot(Hash(mx0 ^ hy01), float3(r00x, r00y, c1));
+        const float c101 = GradientDot(Hash(mx1 ^ hy01), float3(r10x, r10y, c1));
+        const float c011 = GradientDot(Hash(mx0 ^ hy11), float3(r01x, r01y, c1));
+        const float c111 = GradientDot(Hash(mx1 ^ hy11), float3(r11x, r11y, c1));
+        const float slice1 = LatticeBilinear(float4(c001, c101, c011, c111), float2(u, v));
+        return clamp(lerp(slice0, slice1, w) * 0.95f, -1.0f, 1.0f);
     }
 
     NOISE_DIFFERENTIABLE
@@ -530,25 +639,76 @@ namespace TextureNoise
     {
         const int3 cell = int3(floor(p));
         const float3 local = p - cell;
-        const float3 fade = float3(Fade(local.x), Fade(local.y), Fade(local.z));
+        const float3 fade = LatticeFade(local);
         const float3 edge = local * (1.0f - local);
         const float3 slope = 30.0f * edge * edge;
+
+        const int x0 = Wrap(cell.x, period);
+        const int y0 = Wrap(cell.y, period);
+        const int z0 = Wrap(cell.z, period);
+        int x1 = x0 + 1;
+        int y1 = y0 + 1;
+        int z1 = z0 + 1;
+        if (period > 0)
+        {
+            if (x1 >= period)
+            {
+                x1 = 0;
+            }
+            if (y1 >= period)
+            {
+                y1 = 0;
+            }
+            if (z1 >= period)
+            {
+                z1 = 0;
+            }
+        }
+        const uint mx[2] = {
+            (uint) x0 * NoiseHashConstants::CoordinateMultiplierX,
+            (uint) x1 * NoiseHashConstants::CoordinateMultiplierX
+        };
+        const uint my[2] = {
+            (uint) y0 * NoiseHashConstants::CoordinateMultiplierY,
+            (uint) y1 * NoiseHashConstants::CoordinateMultiplierY
+        };
+        const uint mz[2] = {
+            (uint) z0 * NoiseHashConstants::CoordinateMultiplierZ,
+            (uint) z1 * NoiseHashConstants::CoordinateMultiplierZ
+        };
+
         float value = 0.0f;
         float3 derivative = 0.0f;
+        const int zSliceCount = (fade.z == 0.0f && slope.z == 0.0f) ? 1 : 2;
         [loop]
-        for (int index = 0; index < 8; ++index)
+        NOISE_DIFF_MAX_ITERS(2)
+        for (int dz = 0; dz < zSliceCount; ++dz)
         {
-            const int3 corner = int3(index & 1, (index >> 1) & 1, (index >> 2) & 1);
-            const uint h = Hash3(WrapCell(cell + corner, period), seed);
-            const float g = GradientDot(h, local - corner);
-            const float3 gradient = float3(GradientDot(h, float3(1, 0, 0)), GradientDot(h, float3(0, 1, 0)),
-                                           GradientDot(h, float3(0, 0, 1)));
-            const float3 weights = lerp(1.0f - fade, fade, float3(corner));
-            const float weight = weights.x * weights.y * weights.z;
-            value += g * weight;
-            // Product rule: differentiate the corner gradient and its interpolation weight.
-            derivative += gradient * weight +
-                          g * (2.0f * corner - 1.0f) * slope * weights.yzx * weights.zxy;
+            const uint hz = Hash(mz[dz] ^ seed);
+            const float wz = dz == 0 ? 1.0f - fade.z : fade.z;
+            const float sz = (dz == 0 ? -1.0f : 1.0f) * slope.z;
+            const float oz = local.z - dz;
+            [loop]
+            for (int dy = 0; dy < 2; ++dy)
+            {
+                const uint hyz = Hash(my[dy] ^ hz);
+                const float wy = dy == 0 ? 1.0f - fade.y : fade.y;
+                const float sy = (dy == 0 ? -1.0f : 1.0f) * slope.y;
+                const float oy = local.y - dy;
+                [loop]
+                for (int dx = 0; dx < 2; ++dx)
+                {
+                    const uint h = Hash(mx[dx] ^ hyz);
+                    const float3 gradient = GradientVector(h);
+                    const float ox = local.x - dx;
+                    const float g = dot(gradient, float3(ox, oy, oz));
+                    const float wx = dx == 0 ? 1.0f - fade.x : fade.x;
+                    const float sx = (dx == 0 ? -1.0f : 1.0f) * slope.x;
+                    const float weight = wx * wy * wz;
+                    value += g * weight;
+                    derivative += gradient * weight + g * float3(sx * wy * wz, sy * wx * wz, sz * wx * wy);
+                }
+            }
         }
 
         if (abs(value * 0.95f) >= 1.0f)
@@ -574,32 +734,60 @@ namespace TextureNoise
     float Spectral(float x, float y, float z, uint seed, int period, bool harmonic)
     {
         const float tau = 6.28318530718f;
-        float sum = 0, norm = 0;
+        float sum = 0.0f;
+        float norm = 0.0f;
         // No spatial lattice. Integer wavevectors for periodic synthesis, random
         // continuous wavevectors otherwise. Harmonic uses one fundamental + overtones.
-        const uint fundamental = Hash(seed);
+        if (harmonic)
+        {
+            const uint fundamental = Hash(seed);
+            float a = Unit(fundamental) * 2.0f - 1.0f;
+            float b = Unit(Hash(fundamental ^ NoiseHashConstants::FeatureSeedY)) * 2.0f - 1.0f;
+            float c = Unit(Hash(fundamental ^ NoiseHashConstants::FeatureSeedZ)) * 2.0f - 1.0f;
+            if (period > 0)
+            {
+                const float invPeriod = 1.0f / period;
+                a = NOISE_NO_DIFF_VALUE(floor(a * period + 0.5f)) * invPeriod;
+                b = NOISE_NO_DIFF_VALUE(floor(b * period + 0.5f)) * invPeriod;
+                c = NOISE_NO_DIFF_VALUE(floor(c * period + 0.5f)) * invPeriod;
+                if (a == 0.0f && b == 0.0f && c == 0.0f)
+                {
+                    a = invPeriod;
+                }
+            }
+            const float basePhase = tau * (a * x + b * y + c * z);
+            [loop]
+            for (int wave = 0; wave < 16; ++wave)
+            {
+                const float multiple = float(wave + 1);
+                const float amplitude = 1.0f / (multiple * multiple);
+                const float phase = tau * Unit(Hash(seed + uint(wave) * NoiseHashConstants::SpectralPhaseStride));
+                sum += sin(multiple * basePhase + phase) * amplitude;
+                norm += amplitude;
+            }
+            return sum / norm;
+        }
+        const float invPeriod = period > 0 ? (1.0f / period) : 0.0f;
         [loop]
         for (int wave = 0; wave < 16; ++wave)
         {
-            const uint h = harmonic ? fundamental : Hash(seed + uint(wave) * NoiseHashConstants::SpectralWaveStride);
-            float a = Unit(h) * 2 - 1;
-            float b = Unit(Hash(h ^ NoiseHashConstants::FeatureSeedY)) * 2 - 1;
-            float c = Unit(Hash(h ^ NoiseHashConstants::FeatureSeedZ)) * 2 - 1;
+            const uint h = Hash(seed + uint(wave) * NoiseHashConstants::SpectralWaveStride);
+            float a = Unit(h) * 2.0f - 1.0f;
+            float b = Unit(Hash(h ^ NoiseHashConstants::FeatureSeedY)) * 2.0f - 1.0f;
+            float c = Unit(Hash(h ^ NoiseHashConstants::FeatureSeedZ)) * 2.0f - 1.0f;
             if (period > 0)
             {
-                a = NOISE_NO_DIFF_VALUE(floor(a * period + 0.5f)) / period;
-                b = NOISE_NO_DIFF_VALUE(floor(b * period + 0.5f)) / period;
-                c = NOISE_NO_DIFF_VALUE(floor(c * period + 0.5f)) / period;
-                if (a == 0 && b == 0 && c == 0)
+                a = NOISE_NO_DIFF_VALUE(floor(a * period + 0.5f)) * invPeriod;
+                b = NOISE_NO_DIFF_VALUE(floor(b * period + 0.5f)) * invPeriod;
+                c = NOISE_NO_DIFF_VALUE(floor(c * period + 0.5f)) * invPeriod;
+                if (a == 0.0f && b == 0.0f && c == 0.0f)
                 {
-                    a = 1.0f / period;
+                    a = invPeriod;
                 }
             }
-            const float multiple = harmonic ? float(wave + 1) : 1.0f;
-            const float amplitude = harmonic ? 1.0f / (multiple * multiple) : 1.0f;
             const float phase = tau * Unit(Hash(seed + uint(wave) * NoiseHashConstants::SpectralPhaseStride));
-            sum += sin(tau * multiple * (a * x + b * y + c * z) + phase) * amplitude;
-            norm += amplitude;
+            sum += sin(tau * (a * x + b * y + c * z) + phase);
+            norm += 1.0f;
         }
         return sum / norm;
     }
@@ -618,25 +806,50 @@ namespace TextureNoise
                       float kernelFrequency, float phase)
     {
         const float tau = 6.28318530718f;
-        const int ix = int(floor(x)), iy = int(floor(y));
+        const int ix = int(floor(x));
+        const int iy = int(floor(y));
         const int iz = int(floor(z));
         const float localX = x - ix;
         const float localY = y - iy;
         const float localZ = z - iz;
-        float real = 0, imaginary = 0, spots = 0;
+        float real = 0.0f;
+        float imaginary = 0.0f;
+        float spots = 0.0f;
         const float stretch = clamp(anisotropy, 1.0f, 8.0f);
         const float frequency = clamp(kernelFrequency, 0.25f, 8.0f);
-        [loop]
-        for (int dz = -1; dz <= 1; ++dz)
+        const bool directed = basis == BasisAnisotropicGabor || basis == BasisPhasor;
+        const float transverseStretch = directed ? stretch : 1.0f;
+        float dirSin = 0.0f;
+        float dirCos = 1.0f;
+        if (directed)
         {
+            sincos(direction, dirSin, dirCos);
+        }
+        const uint mx[3] = {
+            (uint) Wrap(ix - 1, period) * NoiseHashConstants::CoordinateMultiplierX,
+            (uint) Wrap(ix, period) * NoiseHashConstants::CoordinateMultiplierX,
+            (uint) Wrap(ix + 1, period) * NoiseHashConstants::CoordinateMultiplierX
+        };
+        const uint my[3] = {
+            (uint) Wrap(iy - 1, period) * NoiseHashConstants::CoordinateMultiplierY,
+            (uint) Wrap(iy, period) * NoiseHashConstants::CoordinateMultiplierY,
+            (uint) Wrap(iy + 1, period) * NoiseHashConstants::CoordinateMultiplierY
+        };
+        // localZ == 0 の 2D UV 評価では dz == +1 のインパルスは必ず |c| >= 1 となり r2 >= 1 で棄却される。
+        const int maxDz = (localZ == 0.0f) ? 0 : 1;
+        [loop]
+        NOISE_DIFF_MAX_ITERS(3)
+        for (int dz = -1; dz <= maxDz; ++dz)
+        {
+            const uint hz = Hash((uint) Wrap(iz + dz, period) * NoiseHashConstants::CoordinateMultiplierZ ^ seed);
             [loop]
             for (int dy = -1; dy <= 1; ++dy)
             {
+                const uint hyz = Hash(my[dy + 1] ^ hz);
                 [loop]
                 for (int dx = -1; dx <= 1; ++dx)
                 {
-                    const uint cellHash =
-                        HashXYZ(Wrap(ix + dx, period), Wrap(iy + dy, period), Wrap(iz + dz, period), seed);
+                    const uint cellHash = Hash(mx[dx + 1] ^ hyz);
                     // Two stratified random impulses per cell: bounded work and no empty support holes.
                     [loop]
                     for (int impulse = 0; impulse < 2; ++impulse)
@@ -650,8 +863,8 @@ namespace TextureNoise
                         {
                             continue;
                         }
-                        const float t = 1 - r2;
-                        const float weight = Unit(Hash(h ^ NoiseHashConstants::CellValueSeed)) * 2 - 1;
+                        const float t = 1.0f - r2;
+                        const float weight = Unit(Hash(h ^ NoiseHashConstants::CellValueSeed)) * 2.0f - 1.0f;
                         if (basis == BasisWavelet)
                         {
                             real += weight * CompactWavelet(r2);
@@ -668,23 +881,34 @@ namespace TextureNoise
                             spots = max(spots, 1.0f - Smooth(radius * 0.6f, radius, sqrt(r2)));
                             continue;
                         }
-                        const bool directed = basis == BasisAnisotropicGabor || basis == BasisPhasor;
-                        const float angle = directed ? direction : tau * Unit(Hash(h ^ NoiseHashConstants::FeatureRadiusSeed));
-                        const float along = a * cos(angle) + b * sin(angle);
-                        const float across = -a * sin(angle) + b * cos(angle);
+                        float sinAngle = dirSin;
+                        float cosAngle = dirCos;
+                        if (!directed)
+                        {
+                            const float angle = tau * Unit(Hash(h ^ NoiseHashConstants::FeatureRadiusSeed));
+                            sincos(angle, sinAngle, cosAngle);
+                        }
+                        const float along = a * cosAngle + b * sinAngle;
+                        const float across = -a * sinAngle + b * cosAngle;
                         const float envelope =
-                            exp(-4.0f * (along * along + across * across * (directed ? stretch : 1.0f) + c * c)) * t *
-                            t;
+                            exp(-4.0f * (along * along + across * across * transverseStretch + c * c)) * t * t;
                         const float theta = tau * frequency * along + phase + tau * Unit(Hash(h ^ NoiseHashConstants::FeaturePhaseSeed));
                         if (basis == BasisLocalRandom)
                         {
                             // Local random-phase synthesis with multiple independent frequencies.
                             real += envelope * (cos(theta) + 0.5f * cos(theta * 1.93f + h % 17u));
                         }
+                        else if (basis == BasisPhasor)
+                        {
+                            float sinTheta = 0.0f;
+                            float cosTheta = 1.0f;
+                            sincos(theta, sinTheta, cosTheta);
+                            real += envelope * cosTheta;
+                            imaginary += envelope * sinTheta;
+                        }
                         else
                         {
                             real += envelope * cos(theta);
-                            imaginary += envelope * sin(theta);
                         }
                     }
                 }
@@ -692,7 +916,7 @@ namespace TextureNoise
         }
         if (basis == BasisSpot)
         {
-            return spots * 2 - 1;
+            return spots * 2.0f - 1.0f;
         }
         if (basis == BasisPhasor)
         {
@@ -1019,21 +1243,34 @@ float PeriodicPerlin(float3 uv, int period, uint seed)
 
 float PeriodicWorley(float3 uv, int period, uint seed)
 {
-    float3 p = uv * period;
-    int3 cell = int3(floor(p));
-    float3 local = p - cell;
-    float nearest = 3;
+    const float3 p = uv * period;
+    const int3 cell = int3(floor(p));
+    const float3 local = p - cell;
+    const uint mask = uint(period - 1);
+    const uint mx[3] = {
+        (uint(cell.x - 1) & mask) * NoiseHashConstants::CloudMultiplierX,
+        (uint(cell.x) & mask) * NoiseHashConstants::CloudMultiplierX,
+        (uint(cell.x + 1) & mask) * NoiseHashConstants::CloudMultiplierX
+    };
+    const uint my[3] = {
+        (uint(cell.y - 1) & mask) * NoiseHashConstants::CloudMultiplierY,
+        (uint(cell.y) & mask) * NoiseHashConstants::CloudMultiplierY,
+        (uint(cell.y + 1) & mask) * NoiseHashConstants::CloudMultiplierY
+    };
+    float nearest = 3.0f;
     [loop]
     for (int z = -1; z <= 1; ++z)
     {
+        const uint zTerm = ((uint(cell.z + z) & mask) * NoiseHashConstants::CloudMultiplierZ) ^ seed;
         [loop]
         for (int y = -1; y <= 1; ++y)
         {
+            const uint yzTerm = my[y + 1] ^ zTerm;
             [loop]
             for (int x = -1; x <= 1; ++x)
             {
-                int3 offset = int3(x, y, z);
-                float3 delta = (offset - local) + HashVector(LatticeHash(cell + offset, period, seed));
+                const int3 offset = int3(x, y, z);
+                const float3 delta = (offset - local) + HashVector(CloudHash(mx[x + 1] ^ yzTerm));
                 nearest = min(nearest, dot(delta, delta));
             }
         }

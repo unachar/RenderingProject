@@ -74,7 +74,7 @@ float TraceHitDistance(float3 origin, float3 direction, float distance, bool clo
                                closest, hitDistance);
         return hitDistance;
     }
-    RayQuery<RAY_FLAG_FORCE_OPAQUE> query;
+    RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> query;
     query.TraceRayInline(Scene, closest ? RAY_FLAG_NONE : RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH,
                          visibilityMask & 0x03u, ray);
     while (query.Proceed())

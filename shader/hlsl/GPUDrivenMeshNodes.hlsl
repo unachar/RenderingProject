@@ -158,28 +158,37 @@ void VGClassify(DispatchNodeInputRecord<GDClassifyRecord> input, uint3 group : S
     output.BaseVertex = (int)mesh.z;
     output.TriangleCount = triangles;
     // 送るものをグループ内で詰め、グループ単位のレコード（動作実績のある形）でまとめて送る。
-    // 区画（専用 PSO）があるときは、区画ごとにグループ内で一様なループで送る
+    // 区画（専用 PSO）があるときは、このグループ内に実際に存在する区画だけをビットマスクで巡回する。
 #if VG_SLOT_COUNT > 0
-    for (uint target = 0; target <= VG_SLOT_COUNT; ++target)
+    uint3 activeMask;
+    MeshNodeGatherActiveSlots(groups != 0u, slot, lane, activeMask);
+    [unroll] for (uint wordIndex = 0u; wordIndex < 3u; ++wordIndex)
     {
-        const bool mine = groups != 0 && slot == target;
-        uint position, total;
-        MeshNodeCompact(mine, lane, position, total);
-        if (total != 0)
+        uint bits = activeMask[wordIndex];
+        while (bits != 0u)
         {
-            GroupNodeOutputRecords<GDRasterRecord> records = raster[target].GetGroupNodeOutputRecords(total);
-            if (mine)
+            const uint bitIndex = firstbitlow(bits);
+            bits &= bits - 1u;
+            const uint target = (wordIndex << 5u) + bitIndex;
+            const bool mine = groups != 0u && slot == target;
+            uint position, total;
+            MeshNodeCompactGroup(mine, lane, GD_CLASSIFY_THREADS, position, total);
+            if (total != 0u)
             {
-                records.Get(position) = output;
+                GroupNodeOutputRecords<GDRasterRecord> records = raster[target].GetGroupNodeOutputRecords(total);
+                if (mine)
+                {
+                    records.Get(position) = output;
+                }
+                records.OutputComplete();
             }
-            records.OutputComplete();
         }
     }
 #else
     uint position, total;
-    MeshNodeCompact(groups != 0, lane, position, total);
+    MeshNodeCompactGroup(groups != 0u, lane, GD_CLASSIFY_THREADS, position, total);
     GroupNodeOutputRecords<GDRasterRecord> records = raster[0].GetGroupNodeOutputRecords(total);
-    if (groups != 0)
+    if (groups != 0u)
     {
         records.Get(position) = output;
     }
@@ -203,6 +212,9 @@ void VGRasterNode(DispatchNodeInputRecord<GDRasterRecord> nodeInput, uint3 group
     const uint first = group.x * GD_TRIANGLES_PER_GROUP;
     const uint triangles = min(record.TriangleCount - first, (uint)GD_TRIANGLES_PER_GROUP);
     const GPUInstanceData instance = gSceneInstances[record.InstanceID];
+    // インスタンス変換はグループ内で一様なので、合成行列を先に作って頂点ごとの行列積を削減する。
+    const float4x4 worldView = mul(instance.World, View);
+    const float4x4 worldViewProjection = mul(worldView, Projection);
     uint addresses[3] = {0u, 0u, 0u};
     float3 positions[3] = {(float3)0, (float3)0, (float3)0};
     float4 clips[3] = {(float4)0, (float4)0, (float4)0};
@@ -214,33 +226,36 @@ void VGRasterNode(DispatchNodeInputRecord<GDRasterRecord> nodeInput, uint3 group
             const int vertexIndex = record.BaseVertex + (int)GDIndices[record.StartIndex + (first + lane) * 3u + k];
             addresses[k] = (uint)vertexIndex * 48u;
             positions[k] = asfloat(GDVertices.Load3(addresses[k]));
-            clips[k] = mul(mul(mul(float4(positions[k], 1), instance.World), View), Projection);
+            clips[k] = mul(float4(positions[k], 1.0f), worldViewProjection);
         }
         keep = !MeshNodeTriangleCulled(clips[0], clips[1], clips[2], ViewportSize, MESH_NODE_CULL_BACK != 0);
     }
     uint slot, total;
-    MeshNodeCompact(keep, lane, slot, total);
+    MeshNodeCompactGroup(keep, lane, 128u, slot, total);
     SetMeshOutputCounts(total * 3u, total);
     if (!keep)
     {
         return;
     }
-#ifndef GD_VELOCITY
+#ifdef GD_VELOCITY
+    const float4x4 previousWorldViewProjection = mul(instance.PreviousWorld, PreviousViewProjection);
+#else
     const float4 sniParams = LoadSceneMaterialVector(gSceneMaterials, instance.MaterialIndex, 192u);
-    const float sniRadius = max(sniParams.w, 0.0001f);
+    const float invSniRadius = rcp(max(sniParams.w, 0.0001f));
+    const float sniEnabled = step(0.0f, sniParams.w);
 #endif
     [unroll] for (uint k = 0; k < 3; ++k)
     {
 #ifdef GD_VELOCITY
         GDVertex output = (GDVertex)0;
         output.CurrentClip = clips[k];
-        output.PreviousClip = mul(mul(float4(positions[k], 1), instance.PreviousWorld), PreviousViewProjection);
+        output.PreviousClip = mul(float4(positions[k], 1.0f), previousWorldViewProjection);
         output.Position = output.CurrentClip;
 #else
         const float3 normal = asfloat(GDVertices.Load3(addresses[k] + 12));
         GDVertex output = (GDVertex)0;
-        const float4 world = mul(float4(positions[k], 1), instance.World);
-        const float4 view = mul(world, View);
+        const float4 world = mul(float4(positions[k], 1.0f), instance.World);
+        const float4 view = mul(float4(positions[k], 1.0f), worldView);
         output.Position = clips[k];
         output.Normal = normalize(mul(normal, (float3x3)instance.World));
         output.TexCoord = asfloat(GDVertices.Load2(addresses[k] + 24));
@@ -249,8 +264,7 @@ void VGRasterNode(DispatchNodeInputRecord<GDRasterRecord> nodeInput, uint3 group
         output.ViewPos = view.xyz;
         output.CameraPos = CameraPos;
         output.InstanceID = record.InstanceID;
-        const float3 toCenter = (world.xyz - sniParams.xyz) / sniRadius;
-        output.SniVector = toCenter * step(0.0f, sniParams.w);
+        output.SniVector = ((world.xyz - sniParams.xyz) * invSniRadius) * sniEnabled;
 #endif
         outputVertices[slot * 3u + k] = output;
     }

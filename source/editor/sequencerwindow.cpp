@@ -2420,9 +2420,9 @@ void SequencerWindow::DrawRows(TimelineComponent& timeline, ImVec2 size)
         {
             drawList->AddRectFilled(min, max, kRowHover);
         }
-        drawList->AddLine({min.x, max.y - 0.5f}, {max.x, max.y - 0.5f}, IM_COL32(0, 0, 0, 120));
+        drawList->AddRectFilled({min.x, max.y - 1.0f}, {max.x, max.y}, IM_COL32(0, 0, 0, 120));
     }
-    // 縦のグリッド（タイムライン側）
+    // 縦のグリッド（タイムライン側：1px 矩形で描いて AA ポリライン展開の頂点増加を抑える）
     drawList->PushClipRect({m_TimelineMin.x, visibleTop}, {m_TimelineMax.x, visibleBottom}, true);
     {
         float major = 1.0f;
@@ -2435,9 +2435,14 @@ void SequencerWindow::DrawRows(TimelineComponent& timeline, ImVec2 size)
         const float ratio = major / minor;
         for (long long index = first; index <= last && index - first < 4000; ++index)
         {
-            const float x = TimeToX(originTime + index * minor);
+            const float x = std::floor(TimeToX(originTime + index * minor));
             const bool isMajor = std::fabs(std::fmod(static_cast<float>(index), ratio)) < 0.01f;
-            drawList->AddLine({x, visibleTop}, {x, visibleBottom}, isMajor ? kGridMajor : kGridMinor);
+            ImU32 gridColor = kGridMinor;
+            if (isMajor)
+            {
+                gridColor = kGridMajor;
+            }
+            drawList->AddRectFilled({x, visibleTop}, {x + 1.0f, visibleBottom}, gridColor);
         }
     }
     drawList->PopClipRect();
@@ -3208,22 +3213,25 @@ void SequencerWindow::DrawAudioClip(TimelineComponent& timeline, ImDrawList* dra
     {
         const float center = (waveTop + waveBottom) * 0.5f;
         const float half = (waveBottom - waveTop) * 0.5f;
-        const float x0 = std::max(min.x, m_TimelineMin.x);
+        const float x0 = std::floor(std::max(min.x, m_TimelineMin.x));
         const float x1 = std::min(max.x, m_TimelineMax.x);
         const float gain = std::clamp(timeline.MusicVolume, 0.0f, 2.0f);
         const ImU32 waveColor = IM_COL32(170, 255, 220, 200);
+        const float timePerPixel = 1.0f / std::max(1.0f, m_Settings.PixelsPerSecond);
+        float fileTime0 = XToTime(x0) + timeline.MusicOffset;
+        // 1px 縦バーは AddRectFilled を使うことで AA ポリライン展開を避け頂点数を 1/3 に抑える
         for (float x = x0; x < x1; x += 1.0f)
         {
-            // タイムライン時刻 → ファイル時刻
-            const float fileTime0 = XToTime(x) + timeline.MusicOffset;
-            const float fileTime1 = XToTime(x + 1.0f) + timeline.MusicOffset;
+            const float fileTime1 = fileTime0 + timePerPixel;
             float low = 0.0f;
             float high = 0.0f;
             if (SequencerWaveform::Range(*peaks, fileTime0, fileTime1, low, high))
             {
-                drawList->AddLine({x + 0.5f, center - std::min(1.0f, high * gain) * half},
-                                  {x + 0.5f, center - std::max(-1.0f, low * gain) * half + 1.0f}, waveColor);
+                const float barTop = center - std::min(1.0f, high * gain) * half;
+                const float barBottom = center - std::max(-1.0f, low * gain) * half + 1.0f;
+                drawList->AddRectFilled({x, barTop}, {x + 1.0f, barBottom}, waveColor);
             }
+            fileTime0 = fileTime1;
         }
     }
     else if (state == SequencerWaveform::State::Loading)
@@ -3245,8 +3253,15 @@ void SequencerWindow::DrawAudioClip(TimelineComponent& timeline, ImDrawList* dra
         for (float t = timeline.BeatOffset + index * beat; t <= viewEnd; t += beat, ++index)
         {
             const bool bar = index % perBar == 0;
-            drawList->AddLine({TimeToX(t), bar ? min.y + 3.0f : waveBottom - 5.0f}, {TimeToX(t), waveBottom},
-                              IM_COL32(255, 255, 255, bar ? 70 : 40));
+            const float beatX = std::floor(TimeToX(t));
+            float beatTop = waveBottom - 5.0f;
+            ImU32 beatColor = IM_COL32(255, 255, 255, 40);
+            if (bar)
+            {
+                beatTop = min.y + 3.0f;
+                beatColor = IM_COL32(255, 255, 255, 70);
+            }
+            drawList->AddRectFilled({beatX, beatTop}, {beatX + 1.0f, waveBottom}, beatColor);
         }
     }
     if (m_Drag == Drag::Clips && !m_ClipOrigins.empty() && m_ClipOrigins.front().Ref.Kind == ClipRef::Type::Audio)

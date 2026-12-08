@@ -57,7 +57,30 @@ namespace
         map<ChunkCoordinate, TerrainChunk> Chunks;
         map<ChunkCoordinate, TerrainChunk> FarChunks;
         optional<ChunkCoordinate> FarAnchor;
+        // チャンク用メッシュレットに差し替える前の本体の NaniteMesh。チャンクをやめたら戻す。
+        // 戻さないと、本体の Nanite（8×8 格子）と DXR BLAS（元の三角形）の格子が合わず、黒い斑点になる。
+        shared_ptr<StaticMeshData> OriginalNaniteMesh;
+        weak_ptr<StaticMeshData> ChunkNaniteMesh; // 差し替えたメッシュ（その後に作り直されていないかの判定用）
     };
+
+    // 本体の NaniteMesh を、チャンク用に差し替える前のものへ戻す
+    void RestoreOwnerNaniteMesh(EntityID owner, TerrainStream& stream)
+    {
+        const auto chunkMesh = stream.ChunkNaniteMesh.lock();
+        if (chunkMesh && Registry::IsAlive(owner) && ComponentManager::HasComponent<MeshComponent>(owner))
+        {
+            auto& mesh = ComponentManager::GetComponentUnchecked<MeshComponent>(owner);
+            // 差し替えた後にメッシュが作り直されていれば、そちらが新しいので触らない
+            if (mesh.NaniteMesh == chunkMesh)
+            {
+                mesh.NaniteMesh = std::move(stream.OriginalNaniteMesh);
+                GpuSceneChanges::Notify(owner, GpuSceneDirtyFlags::Mesh | GpuSceneDirtyFlags::Bounds |
+                                                   GpuSceneDirtyFlags::Material);
+            }
+        }
+        stream.OriginalNaniteMesh.reset();
+        stream.ChunkNaniteMesh.reset();
+    }
 
     struct StreamTarget
     {
@@ -883,9 +906,18 @@ void ProceduralScene::UpdateTerrainChunks()
             ChunkCenter(owner, cameraPosition, mesh.LocalBoundsExtents.x * 2, mesh.LocalBoundsExtents.z * 2,
                         true, center, &cameraTile))
         {
-            PrimitiveGeometry::EnsureChunkPlaneMeshlets(owner);
-            const bool farTiles = chunks.FarTiles && VertexDeformation::CanTileDisplacedPlane(owner);
             auto& stream = g_TerrainStreams.try_emplace(owner).first->second;
+            shared_ptr<StaticMeshData> replaced;
+            if (PrimitiveGeometry::EnsureChunkPlaneMeshlets(owner, &replaced))
+            {
+                // 2 回目以降の差し替え（本体のメッシュが作り直された）では、作り直された方を元として持つ
+                if (replaced != stream.ChunkNaniteMesh.lock())
+                {
+                    stream.OriginalNaniteMesh = std::move(replaced);
+                }
+                stream.ChunkNaniteMesh = mesh.NaniteMesh;
+            }
+            const bool farTiles = chunks.FarTiles && VertexDeformation::CanTileDisplacedPlane(owner);
             if (farTiles)
             {
                 auto anchor = PlaneBlock(center);
@@ -944,6 +976,8 @@ void ProceduralScene::UpdateTerrainChunks()
             {
                 UnloadChunk(chunk);
             }
+            // コンポーネントの削除 / 無効化 / ソリッド化 / 非表示：本体を元の Nanite メッシュに戻す
+            RestoreOwnerNaniteMesh(owner, state);
             stream = g_TerrainStreams.erase(stream);
             continue;
         }
@@ -1172,7 +1206,7 @@ void ProceduralScene::ShutdownTerrainChunks()
     {
         WriteGraphicsLog("Terrain far tiles: loaded=%zu, span=%d\n", g_FarChunksLoaded, kFarSpan);
     }
-    for (const auto& [owner, stream] : g_TerrainStreams)
+    for (auto& [owner, stream] : g_TerrainStreams)
     {
         for (const auto& [coordinate, chunk] : stream.Chunks)
         {
@@ -1182,6 +1216,7 @@ void ProceduralScene::ShutdownTerrainChunks()
         {
             UnloadChunk(chunk);
         }
+        RestoreOwnerNaniteMesh(owner, stream);
     }
     g_TerrainStreams.clear();
     g_RetiredTerrainBuffers.clear();

@@ -71,16 +71,24 @@ namespace ProcStudio
                 }
                 return;
             }
+            const int activeWorkers = (std::min)(workers, count);
             std::vector<std::thread> threads;
-            threads.reserve(workers);
-            for (int w = 0; w < workers; ++w)
+            threads.reserve(static_cast<size_t>(activeWorkers - 1));
+            for (int w = 0; w < activeWorkers - 1; ++w)
             {
-                threads.emplace_back([&, w] {
-                    for (int i = w; i < count; i += workers)
+                const int start = static_cast<int>((static_cast<int64_t>(count) * w) / activeWorkers);
+                const int end = static_cast<int>((static_cast<int64_t>(count) * (w + 1)) / activeWorkers);
+                threads.emplace_back([&, start, end] {
+                    for (int i = start; i < end; ++i)
                     {
                         body(i);
                     }
                 });
+            }
+            const int mainStart = static_cast<int>((static_cast<int64_t>(count) * (activeWorkers - 1)) / activeWorkers);
+            for (int i = mainStart; i < count; ++i)
+            {
+                body(i);
             }
             for (auto& thread : threads)
             {
@@ -90,10 +98,18 @@ namespace ProcStudio
 
         inline int Index(int i, int n, bool wrap)
         {
+            if (static_cast<uint32_t>(i) < static_cast<uint32_t>(n))
+            {
+                return i;
+            }
             if (wrap)
             {
                 const int r = i % n;
-                return r < 0 ? r + n : r;
+                if (r < 0)
+                {
+                    return r + n;
+                }
+                return r;
             }
             return std::clamp(i, 0, n - 1);
         }
@@ -101,24 +117,74 @@ namespace ProcStudio
         inline float LinearToSrgb(float v)
         {
             v = std::clamp(v, 0.0f, 1.0f);
-            return v <= 0.0031308f ? v * 12.92f : 1.055f * std::pow(v, 1.0f / 2.4f) - 0.055f;
+            if (v <= 0.0031308f)
+            {
+                return v * 12.92f;
+            }
+            return 1.055f * std::pow(v, 1.0f / 2.4f) - 0.055f;
         }
 
-        // 1 方向の箱型ぼかし（累積和、O(n)）。stride で行・列を切り替える。
-        inline void BoxLine(const float* src, float* dst, int n, int stride, int radius, bool wrap)
+        // 水平 1 行の箱型ぼかし（O(n)）。内側区間は境界チェックと剰余計算を省く。
+        inline void BoxLineHorizontal(const float* src, float* dst, int n, int radius, bool wrap)
         {
             const float inv = 1.0f / static_cast<float>(radius * 2 + 1);
             float sum = 0.0f;
             for (int k = -radius; k <= radius; ++k)
             {
-                sum += src[static_cast<size_t>(Index(k, n, wrap)) * stride];
+                sum += src[Index(k, n, wrap)];
             }
-            for (int i = 0; i < n; ++i)
+            const int interiorStart = (std::min)(radius, n);
+            const int interiorEnd = (std::max)(interiorStart, n - radius - 1);
+            for (int i = 0; i < interiorStart; ++i)
             {
-                dst[static_cast<size_t>(i) * stride] = sum * inv;
-                sum += src[static_cast<size_t>(Index(i + radius + 1, n, wrap)) * stride];
-                sum -= src[static_cast<size_t>(Index(i - radius, n, wrap)) * stride];
+                dst[i] = sum * inv;
+                sum += src[Index(i + radius + 1, n, wrap)];
+                sum -= src[Index(i - radius, n, wrap)];
             }
+            for (int i = interiorStart; i < interiorEnd; ++i)
+            {
+                dst[i] = sum * inv;
+                sum += src[i + radius + 1] - src[i - radius];
+            }
+            for (int i = interiorEnd; i < n; ++i)
+            {
+                dst[i] = sum * inv;
+                sum += src[Index(i + radius + 1, n, wrap)];
+                sum -= src[Index(i - radius, n, wrap)];
+            }
+        }
+
+        // 垂直方向の箱型ぼかしを行走査（連続メモリアクセス）で実行し、列ストライドによるキャッシュミスを解消する。
+        inline void BoxPassVertical(const float* src, float* dst, int width, int height, int radius, bool wrap)
+        {
+            const float inv = 1.0f / static_cast<float>(radius * 2 + 1);
+            const int tileWidth = 128;
+            const int tileCount = (width + tileWidth - 1) / tileWidth;
+            ParallelRows(tileCount, [&](int tileIndex) {
+                const int xStart = tileIndex * tileWidth;
+                const int xEnd = (std::min)(width, xStart + tileWidth);
+                const int span = xEnd - xStart;
+                std::vector<float> columnSums(static_cast<size_t>(span), 0.0f);
+                for (int k = -radius; k <= radius; ++k)
+                {
+                    const float* row = src + static_cast<size_t>(Index(k, height, wrap)) * width + xStart;
+                    for (int localX = 0; localX < span; ++localX)
+                    {
+                        columnSums[localX] += row[localX];
+                    }
+                }
+                for (int y = 0; y < height; ++y)
+                {
+                    float* outRow = dst + static_cast<size_t>(y) * width + xStart;
+                    const float* addRow = src + static_cast<size_t>(Index(y + radius + 1, height, wrap)) * width + xStart;
+                    const float* subRow = src + static_cast<size_t>(Index(y - radius, height, wrap)) * width + xStart;
+                    for (int localX = 0; localX < span; ++localX)
+                    {
+                        outRow[localX] = columnSums[localX] * inv;
+                        columnSums[localX] += addRow[localX] - subRow[localX];
+                    }
+                }
+            });
         }
 
         // 3 回の箱型ぼかしでガウスぼかしを近似する。sigma はピクセル単位。
@@ -131,16 +197,16 @@ namespace ProcStudio
             // n 回の幅 w の箱: 分散 = n (w^2 - 1) / 12。n = 3 → w = sqrt(4σ^2 + 1)。
             const float boxWidth = std::sqrt(4.0f * sigma * sigma + 1.0f);
             const int radius = (std::max)(1, static_cast<int>(std::lround((boxWidth - 1.0f) * 0.5f)));
+            const int radiusX = (std::min)(radius, width);
+            const int radiusY = (std::min)(radius, height);
             std::vector<float> temp(h.size());
             for (int pass = 0; pass < 3; ++pass)
             {
                 ParallelRows(height, [&](int y) {
                     const size_t row = static_cast<size_t>(y) * width;
-                    BoxLine(h.data() + row, temp.data() + row, width, 1, (std::min)(radius, width), wrap);
+                    BoxLineHorizontal(h.data() + row, temp.data() + row, width, radiusX, wrap);
                 });
-                ParallelRows(width, [&](int x) {
-                    BoxLine(temp.data() + x, h.data() + x, height, width, (std::min)(radius, height), wrap);
-                });
+                BoxPassVertical(temp.data(), h.data(), width, height, radiusY, wrap);
             }
         }
 
@@ -244,10 +310,14 @@ namespace ProcStudio
         {
             std::vector<float> low = h;
             GaussianBlur(low, width, height, p.HighPassRadius * pixelScale, p.Tileable);
-            for (size_t i = 0; i < h.size(); ++i)
-            {
-                h[i] = h[i] - low[i] + 0.5f;
-            }
+            ParallelRows(height, [&](int y) {
+                float* rowH = h.data() + static_cast<size_t>(y) * width;
+                const float* rowLow = low.data() + static_cast<size_t>(y) * width;
+                for (int x = 0; x < width; ++x)
+                {
+                    rowH[x] = rowH[x] - rowLow[x] + 0.5f;
+                }
+            });
         }
         float lo = 0.0f;
         float hi = 1.0f;
@@ -262,12 +332,23 @@ namespace ProcStudio
         }
         const float range = 1.0f / (hi - lo);
         const float gamma = (std::max)(p.Gamma, 0.01f);
-        for (float& v : h)
-        {
-            float t = (v - lo) * range;
-            t = std::clamp((t - 0.5f) * p.Contrast + 0.5f + p.Bias, 0.0f, 1.0f);
-            v = gamma == 1.0f ? t : std::pow(t, gamma);
-        }
+        const bool applyGamma = gamma != 1.0f;
+        ParallelRows(height, [&](int y) {
+            float* rowH = h.data() + static_cast<size_t>(y) * width;
+            for (int x = 0; x < width; ++x)
+            {
+                float t = (rowH[x] - lo) * range;
+                t = std::clamp((t - 0.5f) * p.Contrast + 0.5f + p.Bias, 0.0f, 1.0f);
+                if (applyGamma)
+                {
+                    rowH[x] = std::pow(t, gamma);
+                }
+                else
+                {
+                    rowH[x] = t;
+                }
+            }
+        });
         return h;
     }
 
@@ -281,44 +362,65 @@ namespace ProcStudio
         out.Pixels.resize(h.size());
         // 縮小画像では隣接画素の差が 1/pixelScale 倍に大きくなるため、pixelScale を掛けて打ち消す。
         const float strength = p.NormalStrength * pixelScale;
+        const bool isCentral = p.Filter == NormalFilter::CentralDifference;
+        float side = 3.0f;
+        float center = 10.0f;
+        if (p.Filter == NormalFilter::Sobel)
+        {
+            side = 1.0f;
+            center = 2.0f;
+        }
+        const float norm = 1.0f / (side * 2.0f + center);
+        const int lastX = width - 1;
         ParallelRows(height, [&](int y) {
-            const auto at = [&](int px, int py) {
-                return h[static_cast<size_t>(Index(py, height, p.Tileable)) * width + Index(px, width, p.Tileable)];
-            };
+            const float* rowPrev = h.data() + static_cast<size_t>(Index(y - 1, height, p.Tileable)) * width;
+            const float* rowCurr = h.data() + static_cast<size_t>(y) * width;
+            const float* rowNext = h.data() + static_cast<size_t>(Index(y + 1, height, p.Tileable)) * width;
+            Float4* rowOut = out.Pixels.data() + static_cast<size_t>(y) * width;
             for (int x = 0; x < width; ++x)
             {
+                int xPrev = x - 1;
+                int xNext = x + 1;
+                if (x == 0)
+                {
+                    xPrev = Index(-1, width, p.Tileable);
+                }
+                if (x == lastX)
+                {
+                    xNext = Index(width, width, p.Tileable);
+                }
                 float dx = 0.0f;
                 float dy = 0.0f;
-                if (p.Filter == NormalFilter::CentralDifference)
+                if (isCentral)
                 {
-                    dx = at(x + 1, y) - at(x - 1, y);
-                    dy = at(x, y + 1) - at(x, y - 1);
+                    dx = rowCurr[xNext] - rowCurr[xPrev];
+                    dy = rowNext[x] - rowPrev[x];
                 }
                 else
                 {
                     // 中央差分と同じスケールになるよう重みの合計で割る。
-                    const float side = p.Filter == NormalFilter::Sobel ? 1.0f : 3.0f;
-                    const float center = p.Filter == NormalFilter::Sobel ? 2.0f : 10.0f;
-                    const float norm = 1.0f / (side * 2.0f + center);
-                    dx = ((at(x + 1, y - 1) - at(x - 1, y - 1)) * side + (at(x + 1, y) - at(x - 1, y)) * center +
-                          (at(x + 1, y + 1) - at(x - 1, y + 1)) * side) *
+                    dx = ((rowPrev[xNext] - rowPrev[xPrev]) * side + (rowCurr[xNext] - rowCurr[xPrev]) * center +
+                          (rowNext[xNext] - rowNext[xPrev]) * side) *
                          norm;
-                    dy = ((at(x - 1, y + 1) - at(x - 1, y - 1)) * side + (at(x, y + 1) - at(x, y - 1)) * center +
-                          (at(x + 1, y + 1) - at(x + 1, y - 1)) * side) *
+                    dy = ((rowNext[xPrev] - rowPrev[xPrev]) * side + (rowNext[x] - rowPrev[x]) * center +
+                          (rowNext[xNext] - rowPrev[xNext]) * side) *
                          norm;
                 }
                 dx *= strength;
                 dy *= strength;
                 // プロシージャルの法線出力（GenerateTexture）と同じ (-dx, dy, 1)。FlipY で DirectX 規約。
                 float nx = -dx;
-                float ny = p.FlipY ? -dy : dy;
+                float ny = dy;
+                if (p.FlipY)
+                {
+                    ny = -dy;
+                }
                 float nz = 1.0f;
                 const float inv = 1.0f / std::sqrt(nx * nx + ny * ny + nz * nz);
                 nx *= inv;
                 ny *= inv;
                 nz *= inv;
-                out.Pixels[static_cast<size_t>(y) * width + x] = {nx * 0.5f + 0.5f, ny * 0.5f + 0.5f,
-                                                                  nz * 0.5f + 0.5f, 1.0f};
+                rowOut[x] = {nx * 0.5f + 0.5f, ny * 0.5f + 0.5f, nz * 0.5f + 0.5f, 1.0f};
             }
         });
         return out;
@@ -335,10 +437,15 @@ namespace ProcStudio
         maps.Height.Width = source.Width;
         maps.Height.Height = source.Height;
         maps.Height.Pixels.resize(h.size());
-        for (size_t i = 0; i < h.size(); ++i)
-        {
-            maps.Height.Pixels[i] = {h[i], h[i], h[i], 1.0f};
-        }
+        ImageMapDetail::ParallelRows(source.Height, [&](int y) {
+            const float* rowH = h.data() + static_cast<size_t>(y) * source.Width;
+            Float4* rowOut = maps.Height.Pixels.data() + static_cast<size_t>(y) * source.Width;
+            for (int x = 0; x < source.Width; ++x)
+            {
+                const float heightValue = rowH[x];
+                rowOut[x] = {heightValue, heightValue, heightValue, 1.0f};
+            }
+        });
         maps.Normal = HeightToNormal(h, source.Width, source.Height, p, pixelScale);
         return maps;
     }

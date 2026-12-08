@@ -52,22 +52,28 @@ groupshared uint Accepted;
         return;
     }
     GPUInstanceData instance = Instances[selected.x];
+    // 1 グループ = 1 インスタンスのため、カリング用の不変属性をループ前に 1 回だけ計算する。
+    InstanceCullCache cullCache = BuildInstanceCullCache(instance);
+    uint testedClusters = 0u;
+    uint passedClusters = 0u;
+    uint passedMeshlets = 0u;
+    uint culledMeshlets = 0u;
     [loop] for (uint clusterIndex = lane; clusterIndex < range.w; clusterIndex += 64)
     {
         ClusterRecord cluster = Clusters[range.z + clusterIndex];
-        Stat(8);
-        float4 sphere = SphereWorld(cluster.Bounds, instance);
+        ++testedClusters;
+        float4 sphere = SphereWorldCached(cluster.Bounds, instance, cullCache);
         bool culled = EnableClusters != 0 && ((EnableFrustum != 0 && FrustumCull(sphere)) ||
-                                              (EnableCone != 0 && ConeCull(cluster.Bounds, sphere, instance)) ||
-                                              OcclusionCull(sphere, instance));
+                                              ConeCullCached(cluster.Bounds, sphere, instance, cullCache) ||
+                                              OcclusionCullCached(sphere, cullCache));
         if (!culled)
         {
-            Stat(12);
-            Stat(44, cluster.Count);
+            ++passedClusters;
+            passedMeshlets += cluster.Count;
         }
         else
         {
-            Stat(40, cluster.Count);
+            culledMeshlets += cluster.Count;
         }
         [loop] for (uint child = 0; child < cluster.Count; ++child)
         {
@@ -77,4 +83,8 @@ groupshared uint Accepted;
                 uint4(selected.x, meshlet, culled ? 2u : 0u, range.z + clusterIndex);
         }
     }
+    StatWaveSum(8, testedClusters);
+    StatWaveSum(12, passedClusters);
+    StatWaveSum(44, passedMeshlets);
+    StatWaveSum(40, culledMeshlets);
 }

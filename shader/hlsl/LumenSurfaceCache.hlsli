@@ -35,11 +35,10 @@ struct LumenProbe
 
 RWStructuredBuffer<LumenProbe> LumenProbeGuide : register(u10, space11);
 
-bool LumenLookupMaterial(uint instance, float3 position, float3 normal, out float3 total, out float3 indirect,
-                         out float3 albedo, out float3 emission)
+bool LumenFindSurfaceTexel(uint instance, float3 position, float3 normal, out uint2 texel, out float3 total)
 {
-    total = indirect = 0;
-    albedo = emission = 0;
+    texel = 0;
+    total = 0;
     if (LumenCounts.x == 0)
     {
         return false;
@@ -70,7 +69,7 @@ bool LumenLookupMaterial(uint instance, float3 position, float3 normal, out floa
     {
         return false;
     }
-    uint2 texel = min(uint2(uv * 16), 15u) + uint2(face * 16, slot * 16);
+    texel = min(uint2(uv * 16), 15u) + uint2(face * 16, slot * 16);
     float4 surface = LumenPosition[texel];
     if (surface.w == 0)
     {
@@ -78,9 +77,10 @@ bool LumenLookupMaterial(uint instance, float3 position, float3 normal, out floa
     }
     float3 cachedNormal = LumenNormal[texel].xyz;
     float3 delta = surface.xyz - position;
-    float plane = abs(dot(delta, normal));
-    float tangent = length(delta - normal * dot(delta, normal));
-    float texelSize = length(float2(extent[u], extent[v])) / 16;
+    float normalOffset = dot(delta, normal);
+    float plane = abs(normalOffset);
+    float tangent = length(delta - normal * normalOffset);
+    float texelSize = length(float2(extent[u], extent[v])) * (1.0f / 16.0f);
     if (!AcceptSurfaceSample(plane, tangent, dot(normal, cachedNormal), texelSize))
     {
         return false;
@@ -91,6 +91,32 @@ bool LumenLookupMaterial(uint instance, float3 position, float3 normal, out floa
         return false;
     }
     total = max(lighting.rgb, 0);
+    return true;
+}
+
+bool LumenLookupDiffuse(uint instance, float3 position, float3 normal, out float3 total, out float3 albedo)
+{
+    albedo = 0;
+    uint2 texel;
+    if (!LumenFindSurfaceTexel(instance, position, normal, texel, total))
+    {
+        return false;
+    }
+    albedo = LumenDiffuse[texel].rgb;
+    return true;
+}
+
+bool LumenLookupMaterial(uint instance, float3 position, float3 normal, out float3 total, out float3 indirect,
+                         out float3 albedo, out float3 emission)
+{
+    indirect = 0;
+    albedo = 0;
+    emission = 0;
+    uint2 texel;
+    if (!LumenFindSurfaceTexel(instance, position, normal, texel, total))
+    {
+        return false;
+    }
     indirect = max(LumenIndirectRead[texel].rgb, 0);
     albedo = LumenDiffuse[texel].rgb;
     emission = LumenEmission[texel].rgb;
@@ -99,8 +125,14 @@ bool LumenLookupMaterial(uint instance, float3 position, float3 normal, out floa
 
 bool LumenLookup(uint instance, float3 position, float3 normal, out float3 total, out float3 indirect)
 {
-    float3 albedo, emission;
-    return LumenLookupMaterial(instance, position, normal, total, indirect, albedo, emission);
+    indirect = 0;
+    uint2 texel;
+    if (!LumenFindSurfaceTexel(instance, position, normal, texel, total))
+    {
+        return false;
+    }
+    indirect = max(LumenIndirectRead[texel].rgb, 0);
+    return true;
 }
 
 bool LumenGatherIrradiance(float3 position, float3 normal, uint2 pixel, out float3 irradiance, out float distance);

@@ -3,6 +3,7 @@
 #include "../cachepaths.h"
 #include "../cachefile.h"
 #include "graphvisuals.h"
+#include "graphui.h"
 #include "backgroundtasks.h"
 #include <cstdarg>
 #include <imgui_internal.h>
@@ -116,6 +117,12 @@ namespace
         FrameInfo CanvasFrame;
         uint64_t CanvasSignature = ~0ull;
         const MaterialGraphNode* CanvasNodeStorage = nullptr;
+        // 選択ノードに連なる上流 / 下流リンクのキャッシュ（トポロジまたは選択が変わったときだけ再構築する）
+        uint64_t ChainLinksSignature = ~0ull;
+        std::unordered_set<uint64_t> ChainLinksSelected;
+        std::unordered_set<uint64_t> ChainLinks;
+        ImVec2 CanvasVisibleMin{-1e9f, -1e9f};
+        ImVec2 CanvasVisibleMax{1e9f, 1e9f};
         std::filesystem::path Path;
         std::filesystem::path RecoveryPath;
         Nodes::EditorContext* Context = nullptr;
@@ -256,6 +263,16 @@ namespace
     const Nodes::EditorContext* clipboardContext = nullptr;
     double nextRecoverySave = 0;
     bool showNodePreviews = true; // ノードプレビューの表示（ツールバーで切り替え）
+    bool showMinimap = true;      // キャンバス右下のミニマップ
+    bool graphMaximized = false;  // グラフ以外のパネル（左のプレビュー / 右の詳細 / 関数ライブラリ）を隠す
+    bool showDetailsPanel = true; // 右の詳細パネル（選択ノード / マテリアル設定）
+    bool showDiagnosticsList = false; // グラフの下の「エラー / 警告」一覧
+    bool showAllOutputPins = false;   // Material Output の、使っていない詳細ピンも表示する
+
+    bool IsDetailsPanelVisible()
+    {
+        return showDetailsPanel && !graphMaximized;
+    }
 
     void CreateCanvasContext(GraphDocument& document)
     {
@@ -281,14 +298,10 @@ namespace
         document.FramesUntilFit = document.Layout.empty() ? 2 : 0;
     }
 
-    void ContinueToolbar()
-    {
-        const float right = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x;
-        if (ImGui::GetItemRectMax().x + ImGui::GetStyle().ItemSpacing.x + 120.0f < right)
-        {
-            ImGui::SameLine();
-        }
-    }
+    // ツールバーの部品は Niagara と共有する（graphui.h）
+    using GraphUI::ContinueToolbar;
+    using GraphUI::ToolbarDivider;
+    using GraphUI::ToolbarToggle;
 
     void AppendHistory(GraphDocument& document, const MaterialGraph& before)
     {
@@ -531,21 +544,21 @@ namespace
     using GraphVisuals::ComponentName;
     using GraphVisuals::ComponentColor;
 
-    // 数字は読みやすい明度を保ち、背景と枠で成分を区別する。
+    // 成分（X / Y / Z / W）の入力欄：枠は他の欄と同じ落ち着いた色にし、左端の細い色の印だけで成分を示す。
+    // Push と Pop の間に欄を 1 つだけ置く（Pop で直前の欄に印を描く）
+    size_t g_ComponentField = 0;
+
     void PushComponentFieldStyle(size_t component)
     {
-        const ImVec4 color = ComponentColor(component);
-        ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(color.x * 0.18f, color.y * 0.18f, color.z * 0.18f, 1.0f));
-        ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, ImVec4(color.x * 0.30f, color.y * 0.30f, color.z * 0.30f, 1.0f));
-        ImGui::PushStyleColor(ImGuiCol_FrameBgActive, ImVec4(color.x * 0.42f, color.y * 0.42f, color.z * 0.42f, 1.0f));
-        ImGui::PushStyleColor(ImGuiCol_Border, color);
-        ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 1.0f);
+        g_ComponentField = component;
     }
 
     void PopComponentFieldStyle()
     {
-        ImGui::PopStyleVar();
-        ImGui::PopStyleColor(4);
+        const ImVec2 min = ImGui::GetItemRectMin();
+        const ImVec2 max = ImGui::GetItemRectMax();
+        ImGui::GetWindowDrawList()->AddRectFilled(ImVec2(min.x, min.y + 1.0f), ImVec2(min.x + 2.5f, max.y - 1.0f),
+                                                  ImGui::ColorConvertFloat4ToU32(ComponentColor(g_ComponentField)), 1.0f);
     }
 
     float NodeWidth(const MaterialGraphNode& node)
@@ -714,6 +727,7 @@ namespace
         return nullptr;
     }
 
+    // Material Domain / マテリアルモード / 両面 / シェーディングモデル / 影 / マスクのしきい値
     void DrawGraphSettings(GraphDocument& document, AssetHandle material)
     {
         auto& settings = document.Graph.Settings;
@@ -871,275 +885,286 @@ namespace
             TrackSettingsEdit(document, before, changed && useClip);
             ImGui::EndDisabled();
         }
-        // マテリアルの現在の値（ガラス / 半透明 / テクスチャなど）から、ちゃんとしたグラフを作り直す
-        // ---- 描画時評価（GPU）
-        ImGui::SeparatorText("描画時評価（GPU）");
+    }
+
+    // 描画時評価（GPU）/ テクスチャベイク / ライブ更新。左パネルで、セクションごとに開閉する
+    void DrawEvaluationSettings(GraphDocument& document, AssetHandle material)
+    {
+        auto& settings = document.Graph.Settings;
+        const float width = ImGui::GetContentRegionAvail().x * 0.55f;
+        if (EditorPreferences::SectionHeader("描画時評価（GPU）", ImGuiTreeNodeFlags_DefaultOpen))
         {
-            const MaterialGraphSettings before = settings;
-            bool changed = ImGui::Checkbox("描画時に評価する", &settings.RuntimeEvaluation);
-            ImGui::SetItemTooltip("グラフをエンジンのシェーダーで画素ごとに評価します（UE と同じ）。\n"
-                                  "3D 位置で計算するので、ソリッドテクスチャ / ノイズに UV の継ぎ目や伸びが出ません。\n"
-                                  "値を変えてもシェーダーの再コンパイルは不要です。\n"
-                                  "オフ、または対応外のノードがあるときは、ベイクしたテクスチャを使います。");
-            static const char* spaces[] = {"オブジェクト空間", "ワールド空間"};
-            int space = std::clamp(settings.SolidSpace, 0, 1);
-            ImGui::SetNextItemWidth(width);
-            if (ImGui::BeginCombo("ソリッドの座標", spaces[space]))
             {
-                for (int i = 0; i < 2; ++i)
+                const MaterialGraphSettings before = settings;
+                bool changed = ImGui::Checkbox("描画時に評価する", &settings.RuntimeEvaluation);
+                ImGui::SetItemTooltip("グラフをエンジンのシェーダーで画素ごとに評価します（UE と同じ）。\n"
+                                      "3D 位置で計算するので、ソリッドテクスチャ / ノイズに UV の継ぎ目や伸びが出ません。\n"
+                                      "値を変えてもシェーダーの再コンパイルは不要です。\n"
+                                      "オフ、または対応外のノードがあるときは、ベイクしたテクスチャを使います。");
+                static const char* spaces[] = {"オブジェクト空間", "ワールド空間"};
+                int space = std::clamp(settings.SolidSpace, 0, 1);
+                ImGui::SetNextItemWidth(width);
+                if (ImGui::BeginCombo("ソリッドの座標", spaces[space]))
                 {
-                    if (ImGui::Selectable(spaces[i], i == space) && i != space)
+                    for (int i = 0; i < 2; ++i)
                     {
-                        settings.SolidSpace = i;
-                        changed = true;
+                        if (ImGui::Selectable(spaces[i], i == space) && i != space)
+                        {
+                            settings.SolidSpace = i;
+                            changed = true;
+                        }
                     }
+                    ImGui::EndCombo();
                 }
-                ImGui::EndCombo();
+                ImGui::SetItemTooltip("Solid / Noise / Convert To Solid / Triplanar の Position が未接続のときの座標。\n"
+                                      "オブジェクト空間：動かしても模様が付いてくる（既定）\n"
+                                      "ワールド空間：複数のオブジェクトで模様がつながる（動かすと模様が流れる）");
+                TrackSettingsEdit(document, before, changed);
             }
-            ImGui::SetItemTooltip("Solid / Noise / Convert To Solid / Triplanar の Position が未接続のときの座標。\n"
-                                  "オブジェクト空間：動かしても模様が付いてくる（既定）\n"
-                                  "ワールド空間：複数のオブジェクトで模様がつながる（動かすと模様が流れる）");
-            TrackSettingsEdit(document, before, changed);
-        }
-        if (const auto* runtime = MaterialManager::FindRuntime(material))
-        {
-            if (runtime->GraphActive)
+            if (const auto* runtime = MaterialManager::FindRuntime(material))
             {
-                ImGui::TextColored(ImVec4(0.45f, 0.82f, 0.50f, 1.0f), "● GPU で評価中（命令 %d / レジスタ %d%s）",
-                                   runtime->GraphInstructions, runtime->GraphRegisters,
-                                   runtime->GraphUsesTime ? " / Time" : "");
-            }
-            else if (!runtime->GraphStatus.empty())
-            {
-                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.98f, 0.72f, 0.20f, 1.0f));
-                ImGui::TextWrapped("ベイクを使用：%s", runtime->GraphStatus.c_str());
-                ImGui::PopStyleColor();
-            }
-        }
-        if (ImGui::Button("マテリアルの値からグラフを再生成"))
-        {
-            ImGui::OpenPopup("RegenerateGraph");
-        }
-        ImGui::SetItemTooltip("マテリアルアセットの現在の値（色 / テクスチャ / POM / ガラスの屈折・透過 / モード）から\n"
-                              "グラフを作り直します（元に戻す: Ctrl+Z）");
-        if (ImGui::BeginPopup("RegenerateGraph"))
-        {
-            ImGui::TextUnformatted("今のグラフを、マテリアルの値から作り直しますか？");
-            if (ImGui::Button("再生成"))
-            {
-                const MaterialGraph before = document.Graph;
-                MaterialGraph regenerated = MaterialGraph::FromMaterial(MaterialManager::GetRuntime(material).Editing);
-                regenerated.Settings.BakeResolution = before.Settings.BakeResolution;
-                regenerated.Settings.BakeTime = before.Settings.BakeTime;
-                regenerated.Settings.AutoBake = before.Settings.AutoBake;
-                PushHistory(document, before);
-                document.Graph = std::move(regenerated);
-                ++document.Graph.Revision;
-                document.Dirty = true;
-                document.RecoveryDirty = true;
-                document.RestorePositions = true;
-                document.FramesUntilFit = 2;
-                document.Status = "マテリアルの値からグラフを再生成しました。";
-                ImGui::CloseCurrentPopup();
-            }
-            ImGui::SameLine();
-            if (ImGui::Button("キャンセル"))
-            {
-                ImGui::CloseCurrentPopup();
-            }
-            ImGui::EndPopup();
-        }
-        ImGui::SeparatorText("テクスチャベイク（エンジン反映）");
-        {
-            // 4096 はディスプレイスメント（地形）向け。16 ビットで 32MB + ミップ、ベイクにも時間がかかる
-            static const int resolutions[] = {128, 256, 512, 1024, 2048, 4096};
-            static const char* resolutionNames[] = {"128", "256", "512", "1024", "2048", "4096"};
-            int current = 2;
-            for (int i = 0; i < 6; ++i)
-            {
-                if (resolutions[i] == settings.BakeResolution)
+                if (runtime->GraphActive)
                 {
-                    current = i;
+                    ImGui::TextColored(ImVec4(0.45f, 0.82f, 0.50f, 1.0f), "● GPU で評価中（命令 %d / レジスタ %d%s）",
+                                       runtime->GraphInstructions, runtime->GraphRegisters,
+                                       runtime->GraphUsesTime ? " / Time" : "");
+                }
+                else if (!runtime->GraphStatus.empty())
+                {
+                    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.98f, 0.72f, 0.20f, 1.0f));
+                    ImGui::TextWrapped("ベイクを使用：%s", runtime->GraphStatus.c_str());
+                    ImGui::PopStyleColor();
                 }
             }
-            const MaterialGraphSettings before = settings;
-            ImGui::SetNextItemWidth(width);
-            bool changed = false;
-            if (ImGui::BeginCombo("解像度", resolutionNames[current]))
+            if (ImGui::Button("マテリアルの値からグラフを再生成"))
             {
+                ImGui::OpenPopup("RegenerateGraph");
+            }
+            ImGui::SetItemTooltip("マテリアルアセットの現在の値（色 / テクスチャ / POM / ガラスの屈折・透過 / モード）から\n"
+                                  "グラフを作り直します（元に戻す: Ctrl+Z）");
+            if (ImGui::BeginPopup("RegenerateGraph"))
+            {
+                ImGui::TextUnformatted("今のグラフを、マテリアルの値から作り直しますか？");
+                if (ImGui::Button("再生成"))
+                {
+                    const MaterialGraph before = document.Graph;
+                    MaterialGraph regenerated = MaterialGraph::FromMaterial(MaterialManager::GetRuntime(material).Editing);
+                    regenerated.Settings.BakeResolution = before.Settings.BakeResolution;
+                    regenerated.Settings.BakeTime = before.Settings.BakeTime;
+                    regenerated.Settings.AutoBake = before.Settings.AutoBake;
+                    PushHistory(document, before);
+                    document.Graph = std::move(regenerated);
+                    ++document.Graph.Revision;
+                    document.Dirty = true;
+                    document.RecoveryDirty = true;
+                    document.RestorePositions = true;
+                    document.FramesUntilFit = 2;
+                    document.Status = "マテリアルの値からグラフを再生成しました。";
+                    ImGui::CloseCurrentPopup();
+                }
+                ImGui::SameLine();
+                if (ImGui::Button("キャンセル"))
+                {
+                    ImGui::CloseCurrentPopup();
+                }
+                ImGui::EndPopup();
+            }
+        }
+        if (EditorPreferences::SectionHeader("テクスチャベイク（エンジン反映）"))
+        {
+            {
+                // 4096 はディスプレイスメント（地形）向け。16 ビットで 32MB + ミップ、ベイクにも時間がかかる
+                static const int resolutions[] = {128, 256, 512, 1024, 2048, 4096};
+                static const char* resolutionNames[] = {"128", "256", "512", "1024", "2048", "4096"};
+                int current = 2;
                 for (int i = 0; i < 6; ++i)
                 {
-                    if (ImGui::Selectable(resolutionNames[i], i == current))
+                    if (resolutions[i] == settings.BakeResolution)
                     {
-                        changed = i != current;
-                        settings.BakeResolution = resolutions[i];
+                        current = i;
                     }
                 }
-                ImGui::EndCombo();
+                const MaterialGraphSettings before = settings;
+                ImGui::SetNextItemWidth(width);
+                bool changed = false;
+                if (ImGui::BeginCombo("解像度", resolutionNames[current]))
+                {
+                    for (int i = 0; i < 6; ++i)
+                    {
+                        if (ImGui::Selectable(resolutionNames[i], i == current))
+                        {
+                            changed = i != current;
+                            settings.BakeResolution = resolutions[i];
+                        }
+                    }
+                    ImGui::EndCombo();
+                }
+                ImGui::SetItemTooltip("ピクセルごとの式（UV 演算 / Noise / Blend / Normal From Height など）を焼くテクスチャの解像度\n"
+                                      "ディスプレイスメント（地形）の細かさはこの解像度で決まります（4096 推奨）");
+                TrackSettingsEdit(document, before, changed);
             }
-            ImGui::SetItemTooltip("ピクセルごとの式（UV 演算 / Noise / Blend / Normal From Height など）を焼くテクスチャの解像度\n"
-                                  "ディスプレイスメント（地形）の細かさはこの解像度で決まります（4096 推奨）");
-            TrackSettingsEdit(document, before, changed);
-        }
-        {
-            settings.RealtimeDetail = true;
-            ImGui::TextDisabled("超解像のリアルタイム計算: 常時有効");
-            ImGui::SetItemTooltip("ベイク解像度の粗さが目立ち始める中近景から、Displacement に繋いだ式を\n"
-                                  "ピクセルごとに評価して本物の起伏の法線を作ります（非チャンク Plane にも対応）\n"
-                                  "・頂点の形とテクスチャベイクは今までどおり（高さマップの解像度で決まる）\n"
-                                  "・効き始める距離は Mesh Shader ウィンドウの Super resolution distance で調整できます\n"
-                                  "・手続き式を Displacement に繋いだマテリアルも自動で専用シェーダーへ最適化されます");
-            const auto* runtime = MaterialManager::FindRuntime(material);
-            if (runtime && !runtime->DetailProgramStatus.empty())
             {
-                ImGui::TextColored(ImVec4(1.0f, 0.7f, 0.3f, 1.0f), "%s", runtime->DetailProgramStatus.c_str());
+                settings.RealtimeDetail = true;
+                ImGui::TextDisabled("超解像のリアルタイム計算: 常時有効");
+                ImGui::SetItemTooltip("ベイク解像度の粗さが目立ち始める中近景から、Displacement に繋いだ式を\n"
+                                      "ピクセルごとに評価して本物の起伏の法線を作ります（非チャンク Plane にも対応）\n"
+                                      "・頂点の形とテクスチャベイクは今までどおり（高さマップの解像度で決まる）\n"
+                                      "・効き始める距離は Mesh Shader ウィンドウの Super resolution distance で調整できます\n"
+                                      "・手続き式を Displacement に繋いだマテリアルも自動で専用シェーダーへ最適化されます");
+                const auto* runtime = MaterialManager::FindRuntime(material);
+                if (runtime && !runtime->DetailProgramStatus.empty())
+                {
+                    ImGui::TextColored(ImVec4(1.0f, 0.7f, 0.3f, 1.0f), "%s", runtime->DetailProgramStatus.c_str());
+                }
             }
-        }
-        {
-            const MaterialGraphSettings before = settings;
-            ImGui::SetNextItemWidth(width);
-            const bool changed = ImGui::DragFloat("ベイク時刻 (秒)", &settings.BakeTime, 0.05f, 0.0f, 3600.0f, "%.2f");
-            ImGui::SetItemTooltip("Time / Panner / Rotator を含む式は、この時刻の値で焼かれます");
-            TrackSettingsEdit(document, before, changed);
-        }
-        {
-            const MaterialGraphSettings before = settings;
-            const bool changed = ImGui::Checkbox("自動ベイク", &settings.AutoBake);
-            ImGui::SetItemTooltip("グラフの変更が 0.5 秒落ち着いたら自動で焼き直します");
-            TrackSettingsEdit(document, before, changed);
-        }
-        ImGui::SameLine();
-        ImGui::BeginDisabled((document.PendingBakeMask == 0 && !document.PendingDisplacementBake) ||
-                             document.BakeJob.valid() || document.DisplacementJob.valid());
-        if (ImGui::Button("今すぐベイク"))
-        {
-            document.BakeRequested = true;
-        }
-        ImGui::EndDisabled();
-        if (document.PendingBakeMask != 0 || document.PendingDisplacementBake)
-        {
-            std::string targets = document.PendingBakeMask != 0 ? SlotList(document.PendingBakeMask) : std::string();
-            if (document.PendingDisplacementBake)
             {
-                targets += targets.empty() ? "Displacement" : ", Displacement";
+                const MaterialGraphSettings before = settings;
+                ImGui::SetNextItemWidth(width);
+                const bool changed = ImGui::DragFloat("ベイク時刻 (秒)", &settings.BakeTime, 0.05f, 0.0f, 3600.0f, "%.2f");
+                ImGui::SetItemTooltip("Time / Panner / Rotator を含む式は、この時刻の値で焼かれます");
+                TrackSettingsEdit(document, before, changed);
             }
-            ImGui::TextDisabled("対象: %s", targets.c_str());
-        }
-        else
-        {
-            ImGui::TextDisabled("ベイク不要（定数 / テクスチャを直接使用）");
-        }
-        if (!document.BakeStatus.empty() && document.PendingBakeMask != 0)
-        {
-            ImGui::TextWrapped("%s", document.BakeStatus.c_str());
-        }
-        if (!document.DisplacementStatus.empty() && document.PendingDisplacementBake)
-        {
-            ImGui::TextWrapped("%s", document.DisplacementStatus.c_str());
-        }
-        const bool hasCave = TerrainOutputLink(document.Graph, MaterialOutputPin::CaveVoid) != nullptr;
-        if ((hasCave || TerrainOutputLink(document.Graph, MaterialOutputPin::Displacement)) &&
-            EditorPreferences::SectionHeader("地形をソリッド化"))
-        {
-            if (hasCave)
             {
-                ImGui::TextWrapped("Cave Void で岩をくり抜きます。座標は地形の中央が X・Z の原点、Y が上方向です。");
+                const MaterialGraphSettings before = settings;
+                const bool changed = ImGui::Checkbox("自動ベイク", &settings.AutoBake);
+                ImGui::SetItemTooltip("グラフの変更が 0.5 秒落ち着いたら自動で焼き直します");
+                TrackSettingsEdit(document, before, changed);
+            }
+            ImGui::SameLine();
+            ImGui::BeginDisabled((document.PendingBakeMask == 0 && !document.PendingDisplacementBake) ||
+                                 document.BakeJob.valid() || document.DisplacementJob.valid());
+            if (ImGui::Button("今すぐベイク"))
+            {
+                document.BakeRequested = true;
+            }
+            ImGui::EndDisabled();
+            if (document.PendingBakeMask != 0 || document.PendingDisplacementBake)
+            {
+                std::string targets = document.PendingBakeMask != 0 ? SlotList(document.PendingBakeMask) : std::string();
+                if (document.PendingDisplacementBake)
+                {
+                    targets += targets.empty() ? "Displacement" : ", Displacement";
+                }
+                ImGui::TextDisabled("対象: %s", targets.c_str());
             }
             else
             {
-                ImGui::TextDisabled("Displacement Mapping の高さから側面・底面付きのソリッドを作成します");
+                ImGui::TextDisabled("ベイク不要（定数 / テクスチャを直接使用）");
             }
-            int resolution = std::min(document.SolidTerrainResolution, hasCave ? 128 : 512);
-            if (ImGui::SliderInt("メッシュ解像度", &resolution, 16, hasCave ? 128 : 512))
+            if (!document.BakeStatus.empty() && document.PendingBakeMask != 0)
             {
-                document.SolidTerrainResolution = resolution;
+                ImGui::TextWrapped("%s", document.BakeStatus.c_str());
             }
-            ImGui::DragFloat("幅・奥行き", &document.SolidTerrainSize, 0.1f, 0.01f, 10000.0f, "%.2f",
-                             ImGuiSliderFlags_AlwaysClamp);
-            ImGui::DragFloat("起伏の高さ", &document.SolidTerrainHeight, 0.1f, 0.0f, 10000.0f, "%.2f",
-                             ImGuiSliderFlags_AlwaysClamp);
-            ImGui::DragFloat("底面の深さ", &document.SolidTerrainBaseDepth, 0.01f, 0.01f, 10000.0f, "%.2f",
-                             ImGuiSliderFlags_AlwaysClamp);
-            if (ImGui::Button("ライブソリッドをシーンに追加"))
+            if (!document.DisplacementStatus.empty() && document.PendingDisplacementBake)
             {
-                PlaneChunkComponent chunks;
-                chunks.Solid = true;
-                chunks.SolidSize = document.SolidTerrainSize;
-                chunks.SolidHeight = document.SolidTerrainHeight;
-                chunks.SolidDepth = document.SolidTerrainBaseDepth;
-                chunks.SolidResolution = std::clamp(resolution, 16, 128);
-                document.SolidTerrainStatus = ProceduralScene::CreateSolid(material, chunks) != g_kINVALID_ENTITY
-                    ? "ライブソリッドをシーンに追加しました" : "ライブソリッドを追加できませんでした";
+                ImGui::TextWrapped("%s", document.DisplacementStatus.c_str());
             }
-            ImGui::SetItemTooltip("配置したソリッドはグラフ編集に追従します。ライブ解像度は最大128です。");
-            ImGui::BeginDisabled(document.SolidTerrainJob.valid() || document.SolidTerrainRequested);
-            if (ImGui::Button("ソリッド地形を書き出す"))
+            const bool hasCave = TerrainOutputLink(document.Graph, MaterialOutputPin::CaveVoid) != nullptr;
+            if ((hasCave || TerrainOutputLink(document.Graph, MaterialOutputPin::Displacement)) &&
+                EditorPreferences::SectionHeader("地形をソリッド化"))
             {
-                document.SolidTerrainRequested = true;
+                if (hasCave)
+                {
+                    ImGui::TextWrapped("Cave Void で岩をくり抜きます。座標は地形の中央が X・Z の原点、Y が上方向です。");
+                }
+                else
+                {
+                    ImGui::TextDisabled("Displacement Mapping の高さから側面・底面付きのソリッドを作成します");
+                }
+                int resolution = std::min(document.SolidTerrainResolution, hasCave ? 128 : 512);
+                if (ImGui::SliderInt("メッシュ解像度", &resolution, 16, hasCave ? 128 : 512))
+                {
+                    document.SolidTerrainResolution = resolution;
+                }
+                ImGui::DragFloat("幅・奥行き", &document.SolidTerrainSize, 0.1f, 0.01f, 10000.0f, "%.2f",
+                                 ImGuiSliderFlags_AlwaysClamp);
+                ImGui::DragFloat("起伏の高さ", &document.SolidTerrainHeight, 0.1f, 0.0f, 10000.0f, "%.2f",
+                                 ImGuiSliderFlags_AlwaysClamp);
+                ImGui::DragFloat("底面の深さ", &document.SolidTerrainBaseDepth, 0.01f, 0.01f, 10000.0f, "%.2f",
+                                 ImGuiSliderFlags_AlwaysClamp);
+                if (ImGui::Button("ライブソリッドをシーンに追加"))
+                {
+                    PlaneChunkComponent chunks;
+                    chunks.Solid = true;
+                    chunks.SolidSize = document.SolidTerrainSize;
+                    chunks.SolidHeight = document.SolidTerrainHeight;
+                    chunks.SolidDepth = document.SolidTerrainBaseDepth;
+                    chunks.SolidResolution = std::clamp(resolution, 16, 128);
+                    document.SolidTerrainStatus = ProceduralScene::CreateSolid(material, chunks) != g_kINVALID_ENTITY
+                        ? "ライブソリッドをシーンに追加しました" : "ライブソリッドを追加できませんでした";
+                }
+                ImGui::SetItemTooltip("配置したソリッドはグラフ編集に追従します。ライブ解像度は最大128です。");
+                ImGui::BeginDisabled(document.SolidTerrainJob.valid() || document.SolidTerrainRequested);
+                if (ImGui::Button("ソリッド地形を書き出す"))
+                {
+                    document.SolidTerrainRequested = true;
+                }
+                ImGui::EndDisabled();
             }
-            ImGui::EndDisabled();
-        }
-        if (!document.SolidTerrainStatus.empty())
-        {
-            ImGui::TextWrapped("%s", document.SolidTerrainStatus.c_str());
-        }
-        for (const auto& warning : document.BakeWarnings)
-        {
-            ImGui::TextColored(ImVec4(0.98f, 0.72f, 0.20f, 1.0f), "⚠ %s", warning.c_str());
+            if (!document.SolidTerrainStatus.empty())
+            {
+                ImGui::TextWrapped("%s", document.SolidTerrainStatus.c_str());
+            }
+            for (const auto& warning : document.BakeWarnings)
+            {
+                ImGui::TextColored(ImVec4(0.98f, 0.72f, 0.20f, 1.0f), "⚠ %s", warning.c_str());
+            }
         }
         // ---- ライブ更新（Time を使う式をマテリアル上で動かす）
-        ImGui::SeparatorText("ライブ更新（Time で動かす）");
+        if (EditorPreferences::SectionHeader("ライブ更新（Time で動かす）"))
         {
-            const MaterialGraphSettings before = settings;
-            bool changed = ImGui::Checkbox("ライブ更新", &settings.LiveUpdate);
-            ImGui::SetItemTooltip("Time を使う式を、実行中に焼いたテクスチャへ書き込み続けてマテリアルを動かします\n"
-                                  "（ワーカースレッドで評価。保存したベイク画像は「ベイク時刻」の値のまま）");
-            static const int resolutions[] = {64, 128, 256, 512, 1024};
-            static const char* resolutionNames[] = {"64", "128", "256", "512", "1024"};
-            int current = 2;
-            for (int i = 0; i < 5; ++i)
             {
-                current = resolutions[i] == settings.LiveResolution ? i : current;
-            }
-            ImGui::SetNextItemWidth(width);
-            if (ImGui::BeginCombo("ライブ解像度", resolutionNames[current]))
-            {
+                const MaterialGraphSettings before = settings;
+                bool changed = ImGui::Checkbox("ライブ更新", &settings.LiveUpdate);
+                ImGui::SetItemTooltip("Time を使う式を、実行中に焼いたテクスチャへ書き込み続けてマテリアルを動かします\n"
+                                      "（ワーカースレッドで評価。保存したベイク画像は「ベイク時刻」の値のまま）");
+                static const int resolutions[] = {64, 128, 256, 512, 1024};
+                static const char* resolutionNames[] = {"64", "128", "256", "512", "1024"};
+                int current = 2;
                 for (int i = 0; i < 5; ++i)
                 {
-                    if (ImGui::Selectable(resolutionNames[i], i == current) && i != current)
-                    {
-                        settings.LiveResolution = resolutions[i];
-                        changed = true;
-                    }
+                    current = resolutions[i] == settings.LiveResolution ? i : current;
                 }
-                ImGui::EndCombo();
+                ImGui::SetNextItemWidth(width);
+                if (ImGui::BeginCombo("ライブ解像度", resolutionNames[current]))
+                {
+                    for (int i = 0; i < 5; ++i)
+                    {
+                        if (ImGui::Selectable(resolutionNames[i], i == current) && i != current)
+                        {
+                            settings.LiveResolution = resolutions[i];
+                            changed = true;
+                        }
+                    }
+                    ImGui::EndCombo();
+                }
+                ImGui::SetItemTooltip("大きいほど細かいが CPU 負荷が増えます（ベイク解像度とは別）");
+                ImGui::SetNextItemWidth(width);
+                changed |= ImGui::SliderFloat("更新レート (回/秒)", &settings.LiveRate, 1.0f, 120.0f, "%.0f",
+                                              ImGuiSliderFlags_AlwaysClamp);
+                TrackSettingsEdit(document, before, changed);
             }
-            ImGui::SetItemTooltip("大きいほど細かいが CPU 負荷が増えます（ベイク解像度とは別）");
-            ImGui::SetNextItemWidth(width);
-            changed |= ImGui::SliderFloat("更新レート (回/秒)", &settings.LiveRate, 1.0f, 120.0f, "%.0f",
-                                          ImGuiSliderFlags_AlwaysClamp);
-            TrackSettingsEdit(document, before, changed);
-        }
-        const uint32_t liveSlots = MaterialGraphLive::ActiveSlots(material);
-        const bool liveDisplacement = MaterialGraphLive::DisplacementActive(material);
-        if (liveSlots != 0 || liveDisplacement)
-        {
-            std::string targets = SlotList(liveSlots);
-            if (liveDisplacement)
+            const uint32_t liveSlots = MaterialGraphLive::ActiveSlots(material);
+            const bool liveDisplacement = MaterialGraphLive::DisplacementActive(material);
+            if (liveSlots != 0 || liveDisplacement)
             {
-                targets += targets.empty() ? "Displacement" : ", Displacement";
+                std::string targets = SlotList(liveSlots);
+                if (liveDisplacement)
+                {
+                    targets += targets.empty() ? "Displacement" : ", Displacement";
+                }
+                ImGui::TextColored(ImVec4(0.45f, 0.82f, 0.50f, 1.0f), "● 更新中: %s（%.1f ms / 回）", targets.c_str(),
+                                   MaterialGraphLive::LastSeconds(material) * 1000.0);
             }
-            ImGui::TextColored(ImVec4(0.45f, 0.82f, 0.50f, 1.0f), "● 更新中: %s（%.1f ms / 回）", targets.c_str(),
-                               MaterialGraphLive::LastSeconds(material) * 1000.0);
-        }
-        else if (MaterialGraphBake::TimeDependentSlots(document.Graph, document.PendingAlpha) != 0 ||
-                 MaterialGraphBake::DisplacementTimeDependent(document.Graph))
-        {
-            ImGui::TextDisabled(settings.LiveUpdate ? "ベイクが終わると動き始めます" : "ライブ更新はオフです");
-        }
-        else
-        {
-            ImGui::TextDisabled("Time を使う式はありません");
+            else if (MaterialGraphBake::TimeDependentSlots(document.Graph, document.PendingAlpha) != 0 ||
+                     MaterialGraphBake::DisplacementTimeDependent(document.Graph))
+            {
+                ImGui::TextDisabled(settings.LiveUpdate ? "ベイクが終わると動き始めます" : "ライブ更新はオフです");
+            }
+            else
+            {
+                ImGui::TextDisabled("Time を使う式はありません");
+            }
         }
     }
 
@@ -1384,17 +1409,17 @@ namespace
     }
 
     // 入力ピン横の数値ボックス。ドラッグ / ダブルクリックで入力。既定に戻すのはピンの右クリックメニュー
-    void DrawPinValueBox(GraphDocument& document, MaterialGraphNode& node, size_t input)
+    // 未接続の入力ピンの値を編集する（ノード内のボックスと詳細パネルで共有）。既定値のままなら灰色で表示する
+    // 編集の開始で 1 回だけ履歴の元を取る（ドラッグ中の全フレームを Undo に積まない）
+    void EditPinValue(GraphDocument& document, MaterialGraphNode& node, size_t input, float width)
     {
         const auto& definition = MaterialGraph::Definition(node.Kind);
         const float defaultValue = definition.Inputs[input].Default[0];
         const bool overridden = MaterialGraph::HasPinValue(node, input);
         float value = overridden ? node.PinValues[input] : defaultValue;
         const float before = value;
-        ImGui::SameLine(0.0f, 6.0f);
         ImGui::PushID(static_cast<int>(input));
-        ImGui::SetNextItemWidth(ImGui::GetFontSize() * 3.6f);
-        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(4.0f, 0.0f));
+        ImGui::SetNextItemWidth(width);
         if (!overridden)
         {
             ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
@@ -1404,8 +1429,6 @@ namespace
         {
             ImGui::PopStyleColor();
         }
-        ImGui::PopStyleVar();
-        // 編集の開始で 1 回だけ履歴の元を取る（ドラッグ中の全フレームを Undo に積まない）
         if (ImGui::IsItemActivated())
         {
             FinishEdits(document);
@@ -1438,9 +1461,18 @@ namespace
         {
             FinishValueEdit(document);
         }
-        CanvasTooltip("%s: 未接続のときの値（既定 %.3g）\nドラッグ / ダブルクリックで入力。ピンの右クリックで既定に戻す",
-                      definition.Inputs[input].Name, defaultValue);
         ImGui::PopID();
+    }
+
+    void DrawPinValueBox(GraphDocument& document, MaterialGraphNode& node, size_t input)
+    {
+        ImGui::SameLine(0.0f, 6.0f);
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(4.0f, 0.0f));
+        EditPinValue(document, node, input, ImGui::GetFontSize() * 3.6f);
+        ImGui::PopStyleVar();
+        const auto& definition = MaterialGraph::Definition(node.Kind);
+        CanvasTooltip("%s: 未接続のときの値（既定 %.3g）\nドラッグ / ダブルクリックで入力。ピンの右クリックで既定に戻す",
+                      definition.Inputs[input].Name, definition.Inputs[input].Default[0]);
     }
 
     // ノード内の色ボタン。ノードの中で ColorEdit のピッカーを開くと、キャンバスの座標変換のせいで
@@ -2854,6 +2886,7 @@ namespace
 
         // ---- ヘッダー（UE：色帯にタイトル。改名したノードは下段に種類名。右端にプレビューの開閉）
         const bool hasPreview = showNodePreviews && MaterialGraphPreview::HasPreview(node);
+        // Material Output は既定でたたむ（反転の扱いは IsNodePreviewCollapsed 側でまとめて行う）
         const bool previewCollapsed = MaterialGraphPreview::IsNodePreviewCollapsed(document.Graph, node.Id);
         const auto* declaration = node.Kind == Kind::NamedRerouteUsage ? document.Graph.FindNode(node.Reference) : nullptr;
         const char* title = node.Kind == Kind::NamedRerouteUsage
@@ -2886,8 +2919,11 @@ namespace
         float headerBottom = ImGui::GetItemRectMax().y;
         if (node.Kind != Kind::NamedRerouteUsage && node.Name != definition.Name)
         {
+            // 改名したノードの種類名は、小さく薄く（主役は名前）
             ImGui::SetCursorScreenPos(ImVec2(start.x, headerBottom));
-            GraphVisuals::HeaderText(definition.Name, bypassed ? IM_COL32(120, 120, 120, 255) : IM_COL32(150, 178, 205, 255));
+            ImGui::PushFont(nullptr, ImGui::GetStyle().FontSizeBase * 0.82f);
+            GraphVisuals::HeaderText(definition.Name, bypassed ? IM_COL32(110, 110, 110, 255) : IM_COL32(150, 165, 182, 200));
+            ImGui::PopFont();
             headerBottom = ImGui::GetItemRectMax().y;
         }
         if (hasPreview)
@@ -2915,7 +2951,7 @@ namespace
             headerBottom = (std::max)(headerBottom, ImGui::GetItemRectMax().y - 2.0f);
         }
         ImGui::SetCursorScreenPos(ImVec2(start.x, headerBottom));
-        ImGui::Dummy(ImVec2(width, 9.0f)); // ヘッダーの下の余白（ノード幅もここで確定）
+        ImGui::Dummy(ImVec2(width, 6.0f)); // ヘッダーの下の余白（ノード幅もここで確定）
 
         // ---- ピンの行（UE：入力は左、出力は右。最初の出力は 1 行目の入力と同じ高さ）
         const bool functionCall = node.Kind == Kind::FunctionCall;
@@ -2926,9 +2962,23 @@ namespace
         const size_t inputRows = functionInput ? 0 : node.InputPins.size();
         const size_t outputRows = (mainOutput ? 1 : 0) + (functionInput ? 0 : node.SplitPins.size());
         const size_t rowCount = (std::max)(inputRows, outputRows);
+        // Material Output：AO より後ろの詳細ピンは、未接続なら「詳細ピン」にまとめる（使うときだけ開く）
+        const auto isFoldedOutputPin = [&](size_t input) {
+            if (node.Kind != Kind::Output || showAllOutputPins || input >= node.InputPins.size())
+            {
+                return false;
+            }
+            return input > static_cast<size_t>(MaterialOutputPin::AO) && !frame.ConnectedPins.contains(node.InputPins[input]);
+        };
+        size_t foldedPins = 0;
         ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(ImGui::GetStyle().ItemSpacing.x, 6.0f));
         for (size_t row = 0; row < rowCount; ++row)
         {
+            if (row >= outputRows && isFoldedOutputPin(row))
+            {
+                ++foldedPins;
+                continue;
+            }
             const float rowY = ImGui::GetCursorScreenPos().y;
             const bool hasInput = row < inputRows;
             if (hasInput)
@@ -3043,6 +3093,19 @@ namespace
                           document.Graph.CanSplitOutput(node.Id) ? "\n右クリック →「ピンを分割」で X / Y / Z / W に分けられます" : "");
         }
         ImGui::PopStyleVar();
+        if (foldedPins > 0 || (node.Kind == Kind::Output && showAllOutputPins))
+        {
+            char label[64];
+            snprintf(label, sizeof(label), foldedPins > 0 ? "▸ 詳細ピン (%zu)" : "▾ 詳細ピンをたたむ", foldedPins);
+            ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
+            if (ImGui::SmallButton(label))
+            {
+                showAllOutputPins = !showAllOutputPins;
+            }
+            ImGui::PopStyleColor(2);
+            CanvasTooltip("Height / POM / 透過 / ディスプレイスメントなど、使っていないピンの表示を切り替えます");
+        }
 
         if (rowCount > 0)
         {
@@ -3072,23 +3135,35 @@ namespace
             Nodes::PopStyleColor(2);
         }
 
-        // ---- ヘッダーの色帯（ノード背景の上、内容の下に描く）
+        // ---- ヘッダーの色帯（画面外のノードは影とヘッダー装飾の頂点生成を省略する）
         const ImVec2 position = Nodes::GetNodePosition(id);
         const ImVec2 size = Nodes::GetNodeSize(id);
-        if (size.x > 0.0f)
+        const float cullMargin = 24.0f;
+        const bool nodeVisible = position.x + size.x + cullMargin >= document.CanvasVisibleMin.x &&
+                                 position.x - cullMargin <= document.CanvasVisibleMax.x &&
+                                 position.y + size.y + cullMargin >= document.CanvasVisibleMin.y &&
+                                 position.y - cullMargin <= document.CanvasVisibleMax.y;
+        if (size.x > 0.0f && nodeVisible)
         {
             const auto& style = Nodes::GetStyle();
             ImDrawList* background = Nodes::GetNodeBackgroundDrawList(id);
             const float inset = style.NodeBorderWidth * 0.5f;
             const ImVec2 headerMin(position.x + inset, position.y + inset);
             const ImVec2 headerMax(position.x + size.x - inset, headerBottom + 4.0f);
-            const ImU32 color = bypassed ? IM_COL32(70, 70, 70, 255) : Category(node.Kind).Color;
+            ImU32 color = Category(node.Kind).Color;
+            if (bypassed)
+            {
+                color = IM_COL32(70, 70, 70, 255);
+            }
             GraphVisuals::DrawNodeShadow(background, position, ImVec2(position.x + size.x, position.y + size.y),
                                          style.NodeRounding);
             GraphVisuals::PaintHeader(background, headerMin, headerMax, color, style.NodeRounding);
         }
-        DrawNodeComment(node);
-        DrawNodeAnnotations(document, node, frame);
+        if (nodeVisible)
+        {
+            DrawNodeComment(node);
+            DrawNodeAnnotations(document, node, frame);
+        }
     }
 
     // ピンの右クリックメニュー（UE と同じ：出力は「ピンを分割 / 統合」、入力は「既定値に戻す」）
@@ -4763,7 +4838,46 @@ namespace
                 document.PendingArrange = static_cast<int>(ArrangeOp::CommentSelection);
             if (pressed(ImGuiKey_F2))
                 BeginRenameSelected(document);
+            if (pressed(ImGuiKey_Tab))
+            {
+                document.PendingConnectPin = 0; // Tab：検索つきの追加パレットをマウス位置に開く
+                document.OpenAddMenu = true;
+            }
         }
+    }
+
+    // キャンバス右上の操作ボタンと、右下のミニマップ（Nodes::End() の直後に描く）
+    void DrawCanvasControls(GraphDocument& document, ImVec2 canvasMin, ImVec2 canvasMax)
+    {
+        switch (GraphUI::CanvasOverlay(canvasMin, canvasMax, showMinimap, graphMaximized))
+        {
+            case GraphUI::OverlayAction::Frame:
+                Nodes::NavigateToContent();
+                break;
+            case GraphUI::OverlayAction::ToggleMinimap:
+                showMinimap = !showMinimap;
+                break;
+            case GraphUI::OverlayAction::ToggleMaximize:
+                graphMaximized = !graphMaximized;
+                break;
+            case GraphUI::OverlayAction::None:
+                break;
+        }
+        if (!showMinimap)
+        {
+            return;
+        }
+        // ノードの色はカテゴリの色。コメントは薄く
+        static std::unordered_map<uint64_t, ImU32> colors;
+        colors.clear();
+        for (const auto& node : document.Graph.Nodes)
+        {
+            colors[node.Id] = node.Kind == Kind::Group ? IM_COL32(80, 100, 130, 90) : Category(node.Kind).Color;
+        }
+        GraphUI::Minimap(canvasMin, canvasMax, [](uint64_t id) {
+            const auto found = colors.find(id);
+            return found != colors.end() ? found->second : 0u;
+        });
     }
 
     void DrawCanvas(GraphDocument& document)
@@ -4783,7 +4897,13 @@ namespace
         Nodes::PushStyleVar(Nodes::StyleVar_SelectedNodeBorderWidth, 2.0f);
         Nodes::PushStyleVar(Nodes::StyleVar_LinkStrength, 110.0f);
         Nodes::PushStyleVar(Nodes::StyleVar_FlowDuration, 1.2f);
+        const ImVec2 canvasScreenMin = ImGui::GetCursorScreenPos();
+        const ImVec2 canvasAvail = ImGui::GetContentRegionAvail();
+        const ImVec2 canvasScreenMax(canvasScreenMin.x + (std::max)(canvasAvail.x, 1.0f),
+                                     canvasScreenMin.y + (std::max)(canvasAvail.y, 1.0f));
         Nodes::Begin("MaterialGraphCanvas");
+        document.CanvasVisibleMin = Nodes::ScreenToCanvas(canvasScreenMin);
+        document.CanvasVisibleMax = Nodes::ScreenToCanvas(canvasScreenMax);
         const float canvasFontDensity = CanvasFontDensity();
         SetCanvasFontDensity(canvasFontDensity); // キャンバス内の文字（ノード名 / ピン名 / 数値）
         const bool canvasHovered = ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows);
@@ -4844,60 +4964,83 @@ namespace
 
         // ---- 接続線：出力の型で色分け、選択 / ホバー中のノードに繋がる線を太く強調し、流れを表示する
         const bool selectionChanged = Nodes::HasSelectionChanged();
-        // 選択ノードの上流（入力側）と下流（出力側）の線をすべて強調する
-        std::unordered_set<uint64_t> chainLinks;
-        if (!frame.Selected.empty())
+        // 選択ノードの上流（入力側）と下流（出力側）の線をキャッシュし、グラフまたは選択変化時のみ再探索する
+        if (document.ChainLinksSignature != document.CanvasSignature || document.ChainLinksSelected != frame.Selected)
         {
-            // 線をノードごとに引けるようにしておく（direction 0 = 入力側から、1 = 出力側から）
-            std::array<std::unordered_map<uint64_t, std::vector<const MaterialGraphLink*>>, 2> adjacency;
-            for (const auto& link : document.Graph.Links)
+            document.ChainLinksSignature = document.CanvasSignature;
+            document.ChainLinksSelected = frame.Selected;
+            document.ChainLinks.clear();
+            if (!frame.Selected.empty())
             {
-                const auto source = frame.PinOwner.find(link.SourcePin);
-                const auto target = frame.PinOwner.find(link.TargetPin);
-                if (source != frame.PinOwner.end() && target != frame.PinOwner.end())
+                // 線をノードごとに引けるようにしておく（direction 0 = 入力側から、1 = 出力側から）
+                static std::array<std::unordered_map<uint64_t, std::vector<const MaterialGraphLink*>>, 2> adjacency;
+                static std::unordered_set<uint64_t> visited;
+                static std::vector<uint64_t> pending;
+                adjacency[0].clear();
+                adjacency[1].clear();
+                for (const auto& link : document.Graph.Links)
                 {
-                    adjacency[0][target->second->Id].push_back(&link);
-                    adjacency[1][source->second->Id].push_back(&link);
-                }
-            }
-            for (int direction = 0; direction < 2; ++direction)
-            {
-                std::unordered_set<uint64_t> visited(frame.Selected.begin(), frame.Selected.end());
-                std::vector<uint64_t> pending(frame.Selected.begin(), frame.Selected.end());
-                while (!pending.empty())
-                {
-                    const uint64_t current = pending.back();
-                    pending.pop_back();
-                    const auto edges = adjacency[direction].find(current);
-                    for (const auto* link : edges != adjacency[direction].end() ? edges->second
-                                                                                 : std::vector<const MaterialGraphLink*>{})
+                    const auto source = frame.PinOwner.find(link.SourcePin);
+                    const auto target = frame.PinOwner.find(link.TargetPin);
+                    if (source != frame.PinOwner.end() && target != frame.PinOwner.end())
                     {
-                        const uint64_t to = direction == 0 ? frame.PinOwner.at(link->SourcePin)->Id
-                                                           : frame.PinOwner.at(link->TargetPin)->Id;
-                        chainLinks.insert(link->Id);
-                        // Named Reroute は Usage → 宣言へも辿る
-                        uint64_t next = to;
-                        if (const auto* usage = document.Graph.FindNode(to);
-                            direction == 0 && usage && usage->Kind == Kind::NamedRerouteUsage)
-                        {
-                            next = usage->Reference;
-                            visited.insert(to);
-                        }
-                        if (visited.insert(next).second)
-                        {
-                            pending.push_back(next);
-                        }
+                        adjacency[0][target->second->Id].push_back(&link);
+                        adjacency[1][source->second->Id].push_back(&link);
                     }
-                    if (direction == 1)
+                }
+                for (int direction = 0; direction < 2; ++direction)
+                {
+                    visited.clear();
+                    pending.clear();
+                    for (uint64_t selectedId : frame.Selected)
                     {
-                        if (const auto* declaration = document.Graph.FindNode(current);
-                            declaration && declaration->Kind == Kind::NamedRerouteDeclaration)
+                        visited.insert(selectedId);
+                        pending.push_back(selectedId);
+                    }
+                    while (!pending.empty())
+                    {
+                        const uint64_t current = pending.back();
+                        pending.pop_back();
+                        const auto edges = adjacency[direction].find(current);
+                        if (edges != adjacency[direction].end())
                         {
-                            for (const auto usage : document.Graph.NamedRerouteUsages(current))
+                            for (const auto* link : edges->second)
                             {
-                                if (visited.insert(usage).second)
+                                uint64_t to = 0;
+                                if (direction == 0)
                                 {
-                                    pending.push_back(usage);
+                                    to = frame.PinOwner.at(link->SourcePin)->Id;
+                                }
+                                else
+                                {
+                                    to = frame.PinOwner.at(link->TargetPin)->Id;
+                                }
+                                document.ChainLinks.insert(link->Id);
+                                // Named Reroute は Usage → 宣言へも辿る
+                                uint64_t next = to;
+                                if (const auto* usage = document.Graph.FindNode(to);
+                                    direction == 0 && usage && usage->Kind == Kind::NamedRerouteUsage)
+                                {
+                                    next = usage->Reference;
+                                    visited.insert(to);
+                                }
+                                if (visited.insert(next).second)
+                                {
+                                    pending.push_back(next);
+                                }
+                            }
+                        }
+                        if (direction == 1)
+                        {
+                            if (const auto* declaration = document.Graph.FindNode(current);
+                                declaration && declaration->Kind == Kind::NamedRerouteDeclaration)
+                            {
+                                for (const auto usage : document.Graph.NamedRerouteUsages(current))
+                                {
+                                    if (visited.insert(usage).second)
+                                    {
+                                        pending.push_back(usage);
+                                    }
                                 }
                             }
                         }
@@ -4905,6 +5048,7 @@ namespace
                 }
             }
         }
+        const auto& chainLinks = document.ChainLinks;
         for (const auto& link : document.Graph.Links)
         {
             const auto source = frame.PinOwner.find(link.SourcePin);
@@ -4928,7 +5072,8 @@ namespace
                     color = ComponentColor(static_cast<size_t>(component - components.begin()));
                 }
             }
-            color.w = dim ? 0.25f : (highlight ? 1.0f : 0.82f);
+            // 選択中は、関係する線（隣接 / 上流 / 下流）だけをはっきり見せ、ほかは大きく薄める
+            color.w = dim ? 0.16f : (highlight ? 1.0f : 0.78f);
             float thickness = adjacent ? 3.0f : (chained ? 2.5f : 1.75f); // UE のワイヤーは細め
             if (link.Id == document.InsertLinkHint)
             {
@@ -5380,6 +5525,9 @@ namespace
         Nodes::Resume();
         SetCanvasFontDensity(canvasFontDensity);
         Nodes::End();
+        // キャンバスの上に重ねる操作ボタンとミニマップ（ノードより前に出すため End の後に描く）
+        SetCanvasFontDensity(1.0f);
+        DrawCanvasControls(document, canvasScreenMin, canvasScreenMax);
         if (document.NavigateToNode)
         {
             if (document.Graph.FindNode(document.NavigateToNode))
@@ -6301,9 +6449,26 @@ namespace
         root.ActiveFunctionTab = nullptr;
         GraphDocument* canvas = nullptr;
         std::vector<uint64_t> openPath;
-        if (ImGui::BeginTabBar("MaterialGraphTabs", ImGuiTabBarFlags_AutoSelectNewTabs))
+        const bool hasFunctionTabs = std::any_of(root.FunctionTabs.begin(), root.FunctionTabs.end(), [&](const auto& tab) {
+            return tab->TabOpen && FindFunctionBody(root.Graph, tab->FunctionPath);
+        });
+        if (!hasFunctionTabs)
         {
-            if (ImGui::BeginTabItem("Material Graph"))
+            // 関数タブを開いていないときはタブの行を出さず、グラフを広く使う
+            if (previous)
+            {
+                FinishEdits(*previous);
+                CommitFunctionTab(root, *previous);
+            }
+            Nodes::SetCurrentEditor(root.Context);
+            DrawCanvas(root);
+            canvas = &root;
+        }
+        else if (ImGui::BeginTabBar("MaterialGraphTabs", ImGuiTabBarFlags_AutoSelectNewTabs))
+        {
+            const auto rootFlags = root.SelectTab ? ImGuiTabItemFlags_SetSelected : ImGuiTabItemFlags_None;
+            root.SelectTab = false;
+            if (ImGui::BeginTabItem("Material Graph", nullptr, rootFlags))
             {
                 if (previous)
                 {
@@ -6345,6 +6510,23 @@ namespace
                     {
                         SyncFunctionTab(root, *tab, *body);
                         root.ActiveFunctionTab = tab.get();
+                        // パンくずリスト：押した段（マテリアル本体 / 親の関数）へ移る
+                        std::vector<std::string> crumbs{"Material"};
+                        std::vector<uint64_t> crumbPath;
+                        for (const auto id : tab->FunctionPath)
+                        {
+                            crumbPath.push_back(id);
+                            const auto* crumb = FindFunctionBody(root.Graph, crumbPath);
+                            crumbs.push_back(crumb ? crumb->FunctionName : std::string("?"));
+                        }
+                        if (const int clicked = GraphUI::Breadcrumb(crumbs); clicked == 0)
+                        {
+                            root.SelectTab = true;
+                        }
+                        else if (clicked > 0)
+                        {
+                            openPath.assign(tab->FunctionPath.begin(), tab->FunctionPath.begin() + clicked);
+                        }
                         if (!tab->Error.empty())
                         {
                             ImGui::TextWrapped("%s", tab->Error.c_str());
@@ -6365,7 +6547,7 @@ namespace
             FinishEdits(*previous);
             CommitFunctionTab(root, *previous);
         }
-        if (canvas && canvas->OpenFunction)
+        if (canvas && canvas->OpenFunction && openPath.empty())
         {
             openPath = canvas->FunctionPath;
             openPath.push_back(canvas->OpenFunction);
@@ -6992,6 +7174,297 @@ namespace
     }
 }
 
+namespace
+{
+    // 詳細パネルの文字入力。選択が変わったときと、編集していないときだけ元の値を読み直す。
+    // 編集を終えたら（フォーカスを外す / Enter）true を返し、edited に入れる
+    bool DetailsTextField(const char* label, uint64_t owner, const std::string& current, std::string& edited,
+                          bool multiline)
+    {
+        struct FieldState
+        {
+            uint64_t Owner = 0;
+            bool Active = false;
+            char Buffer[512]{};
+        };
+        static std::unordered_map<std::string, FieldState> fields;
+        auto& field = fields[label];
+        if (field.Owner != owner || !field.Active)
+        {
+            field.Owner = owner;
+            snprintf(field.Buffer, sizeof(field.Buffer), "%s", current.c_str());
+        }
+        if (multiline)
+        {
+            ImGui::InputTextMultiline(label, field.Buffer, sizeof(field.Buffer),
+                                      ImVec2(-FLT_MIN, ImGui::GetTextLineHeight() * 3.5f));
+        }
+        else
+        {
+            ImGui::SetNextItemWidth(-FLT_MIN);
+            ImGui::InputText(label, field.Buffer, sizeof(field.Buffer));
+        }
+        field.Active = ImGui::IsItemActive();
+        if (ImGui::IsItemDeactivatedAfterEdit())
+        {
+            edited = field.Buffer;
+            return true;
+        }
+        return false;
+    }
+
+    bool IsParameterKind(Kind kind)
+    {
+        return kind == Kind::ScalarParameter || kind == Kind::Vector2Parameter || kind == Kind::VectorParameter ||
+               kind == Kind::ColorParameter;
+    }
+
+    // 定数 / パラメーターの値（成分の数は出力の型に合わせる）
+    void DrawNodeValueDetails(GraphDocument& canvas, MaterialGraphNode& node)
+    {
+        const auto& definition = MaterialGraph::Definition(node.Kind);
+        const std::array<float, 4> before = node.Value;
+        bool changed = false;
+        ImGui::SetNextItemWidth(-FLT_MIN);
+        if (node.Kind == Kind::ColorParameter)
+        {
+            changed = ImGui::ColorEdit4("##DetailsColor", node.Value.data(),
+                                        ImGuiColorEditFlags_Float | ImGuiColorEditFlags_HDR);
+        }
+        else
+        {
+            const int components = std::clamp(static_cast<int>(definition.OutputType), 1, 4);
+            changed = ImGui::DragScalarN("##DetailsValue", ImGuiDataType_Float, node.Value.data(), components, 0.01f,
+                                         nullptr, nullptr, "%.3f");
+        }
+        TrackValueEdit(canvas, node, before, changed);
+    }
+
+    // 入力ピンの一覧：接続元、または未接続のときの値
+    void DrawNodeInputDetails(GraphDocument& canvas, MaterialGraphNode& node)
+    {
+        const auto& frame = canvas.CanvasFrame;
+        if (!ImGui::BeginTable("DetailsInputs", 2, ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_RowBg))
+        {
+            return;
+        }
+        ImGui::TableSetupColumn("Name", ImGuiTableColumnFlags_WidthStretch, 0.45f);
+        ImGui::TableSetupColumn("Value", ImGuiTableColumnFlags_WidthStretch, 0.55f);
+        for (size_t i = 0; i < node.InputPins.size(); ++i)
+        {
+            const uint64_t pin = node.InputPins[i];
+            const char* inactiveReason =
+                node.Kind == Kind::Output && i < static_cast<size_t>(MaterialOutputPin::Count)
+                    ? MaterialGraph::OutputPinInactiveReason(static_cast<MaterialOutputPin>(i), canvas.Graph.Settings)
+                    : nullptr;
+            ImGui::TableNextRow();
+            ImGui::TableSetColumnIndex(0);
+            ImGui::AlignTextToFramePadding();
+            if (inactiveReason)
+            {
+                ImGui::TextDisabled("%s", InputName(node, i));
+                ImGui::SetItemTooltip("%s", inactiveReason);
+            }
+            else
+            {
+                ImGui::TextUnformatted(InputName(node, i));
+            }
+            ImGui::TableSetColumnIndex(1);
+            const auto source = frame.InputSource.find(pin);
+            if (source != frame.InputSource.end())
+            {
+                const auto owner = frame.PinOwner.find(source->second);
+                ImGui::TextDisabled("← %s", owner != frame.PinOwner.end() ? owner->second->Name.c_str() : "接続あり");
+            }
+            else if (!inactiveReason && MaterialGraph::IsPinValueEditable(node.Kind, i))
+            {
+                EditPinValue(canvas, node, i, -FLT_MIN);
+            }
+            else
+            {
+                ImGui::TextDisabled("未接続");
+            }
+        }
+        ImGui::EndTable();
+    }
+
+    // 右の詳細パネル：選択中のノード 1 つのプロパティ
+    void DrawNodeDetails(GraphDocument& canvas, MaterialGraphNode& node)
+    {
+        const auto& definition = MaterialGraph::Definition(node.Kind);
+        const auto category = Category(node.Kind);
+
+        // 見出し：カテゴリ色の細い帯、名前、種類
+        const ImVec2 min = ImGui::GetCursorScreenPos();
+        const float headerHeight = ImGui::GetTextLineHeightWithSpacing() * 2.0f;
+        ImGui::GetWindowDrawList()->AddRectFilled(min, ImVec2(min.x + 3.0f, min.y + headerHeight), category.Color, 1.0f);
+        ImGui::Indent(9.0f);
+        ImGui::TextUnformatted(node.Kind == Kind::Group ? "Comment" : node.Name.c_str());
+        ImGui::TextDisabled("%s · %s", definition.Name, category.Name);
+        ImGui::Unindent(9.0f);
+        ImGui::Spacing();
+
+        if (node.Kind != Kind::Output && node.Kind != Kind::NamedRerouteUsage)
+        {
+            ImGui::SeparatorText("名前");
+            std::string name;
+            if (DetailsTextField("##DetailsName", node.Id, node.Name, name, false))
+            {
+                RenameGraphNode(canvas, node.Id, name.c_str());
+                return; // 改名で関数の配列が変わることがあるので、このフレームはここまで
+            }
+        }
+        if (canvas.Graph.CanBypass(node.Id))
+        {
+            bool bypassed = node.Bypassed;
+            if (ImGui::Checkbox("バイパス（入力をそのまま通す）", &bypassed))
+            {
+                const uint64_t id = node.Id;
+                ToggleBypass(canvas, std::span<const uint64_t>(&id, 1));
+                return;
+            }
+        }
+        if (MaterialGraph::IsComponentConstant(node.Kind) || IsParameterKind(node.Kind))
+        {
+            ImGui::SeparatorText("値");
+            DrawNodeValueDetails(canvas, node);
+        }
+        if (!node.InputPins.empty() && node.Kind != Kind::FunctionInput)
+        {
+            ImGui::SeparatorText("入力");
+            DrawNodeInputDetails(canvas, node);
+        }
+        if (node.OutputPin != 0)
+        {
+            const auto type = canvas.CanvasFrame.OutputTypes.find(node.Id);
+            ImGui::SeparatorText("出力");
+            ImGui::TextDisabled("型: %s", TypeName(type != canvas.CanvasFrame.OutputTypes.end() ? type->second
+                                                                                              : MaterialGraphType::Numeric));
+        }
+        if (const auto cost = canvas.Costs.find(node.Id); cost != canvas.Costs.end() && cost->second.Instructions > 0)
+        {
+            ImGui::TextDisabled("負荷の目安: ~%d 命令 / テクスチャ %d 回", cost->second.Instructions, cost->second.Samples);
+        }
+        if (const auto found = canvas.Diagnostics.find(node.Id); found != canvas.Diagnostics.end())
+        {
+            ImGui::SeparatorText("問題");
+            for (const auto& diagnostic : found->second)
+            {
+                ImGui::PushStyleColor(ImGuiCol_Text, diagnostic.Error ? GraphUI::kErrorColor : GraphUI::kWarningColor);
+                ImGui::TextWrapped("%s %s", diagnostic.Error ? "✕" : "⚠", diagnostic.Message.c_str());
+                ImGui::PopStyleColor();
+            }
+        }
+        ImGui::SeparatorText("ノードコメント");
+        std::string comment;
+        if (DetailsTextField("##DetailsComment", node.Id, node.Comment, comment, true) && comment != node.Comment)
+        {
+            PushHistory(canvas, canvas.Graph);
+            node.Comment = comment;
+        }
+        if (node.Kind != Kind::Group)
+        {
+            ImGui::Spacing();
+            ImGui::TextDisabled("ほかの設定はノード上で編集します");
+        }
+    }
+
+    // 右の詳細パネル（UE の Details）：ノードを 1 つ選ぶとそのプロパティ、未選択ならマテリアル設定
+    void DrawDetailsPanel(GraphDocument& document, GraphDocument& canvas, AssetHandle material)
+    {
+        const auto& selected = canvas.CanvasFrame.Selected;
+        if (selected.size() == 1)
+        {
+            if (auto* node = canvas.Graph.FindNode(*selected.begin()))
+            {
+                DrawNodeDetails(canvas, *node);
+                return;
+            }
+        }
+        if (selected.size() > 1)
+        {
+            ImGui::TextDisabled("%zu 個のノードを選択中", selected.size());
+            ImGui::Spacing();
+        }
+        ImGui::SeparatorText("マテリアル設定");
+        DrawGraphSettings(document, material);
+        ImGui::Spacing();
+        ImGui::TextDisabled("ノードを選ぶと、そのプロパティを表示します");
+    }
+
+    // グラフの下の「エラー / 警告」一覧。行を押すとそのノードへ移動する
+    void DrawDiagnosticsList(GraphDocument& canvas)
+    {
+        std::vector<uint64_t> nodes;
+        nodes.reserve(canvas.Diagnostics.size());
+        for (const auto& entry : canvas.Diagnostics)
+        {
+            nodes.push_back(entry.first);
+        }
+        std::sort(nodes.begin(), nodes.end());
+        for (const auto id : nodes)
+        {
+            const auto* node = canvas.Graph.FindNode(id);
+            for (const auto& diagnostic : canvas.Diagnostics[id])
+            {
+                ImGui::PushID(&diagnostic);
+                ImGui::PushStyleColor(ImGuiCol_Text, diagnostic.Error ? GraphUI::kErrorColor : GraphUI::kWarningColor);
+                char label[640];
+                snprintf(label, sizeof(label), "%s  %s：%s", diagnostic.Error ? "✕" : "⚠",
+                         node ? node->Name.c_str() : "?", diagnostic.Message.c_str());
+                if (ImGui::Selectable(label))
+                {
+                    canvas.NavigateToNode = id;
+                }
+                ImGui::PopStyleColor();
+                ImGui::PopID();
+            }
+        }
+    }
+
+    GraphUI::StatusInfo BuildStatus(GraphDocument& document, GraphDocument& canvas, AssetHandle material)
+    {
+        GraphUI::StatusInfo status;
+        status.Dirty = document.Dirty;
+        status.Message = document.Status;
+        status.Error = document.Error;
+        if (document.LoadFailed)
+        {
+            return status;
+        }
+        status.NodeCount = static_cast<int>(canvas.Graph.Nodes.size());
+        status.LinkCount = static_cast<int>(canvas.Graph.Links.size());
+        if (document.Graph.InstanceParent)
+        {
+            return status;
+        }
+        RefreshDiagnostics(canvas);
+        status.Errors = canvas.DiagnosticErrors;
+        status.Warnings = canvas.DiagnosticWarnings;
+        char text[160];
+        snprintf(text, sizeof(text), "~%d 命令 · T%d", canvas.TotalCost.Instructions, canvas.TotalCost.Samples);
+        status.Cost = text;
+        snprintf(text, sizeof(text), "負荷の目安: ~%d 命令 / テクスチャ %d 回", canvas.TotalCost.Instructions,
+                 canvas.TotalCost.Samples);
+        status.CostTooltip = text;
+        const auto& runtime = MaterialManager::GetRuntime(material);
+        if (runtime.GraphActive)
+        {
+            snprintf(text, sizeof(text), " · VM %d/%d", runtime.GraphInstructions, runtime.GraphRegisters);
+            status.Cost += text;
+            snprintf(text, sizeof(text), "\n描画時評価 VM: %d 命令 / %d レジスタ", runtime.GraphInstructions,
+                     runtime.GraphRegisters);
+            status.CostTooltip += text;
+        }
+        return status;
+    }
+} // namespace
+
+bool MaterialGraphEditor::IsGraphMaximized()
+{
+    return graphMaximized;
+}
+
 void MaterialGraphEditor::Draw(AssetHandle material)
 {
     auto& document = Document(material);
@@ -7002,142 +7475,164 @@ void MaterialGraphEditor::Draw(AssetHandle material)
     {
         focusedMaterial = material;
     }
-    if (ImGui::Button("Save Graph"))
+
+    // ---- ツールバー（1 行にまとめ、グラフの表示領域を広く取る。状態は下のステータスバーへ）
+    bool openGeneratedHlsl = false;
     {
-        FlushFunctionEdits(document);
-        // グラフとマテリアル（反映済みの値）を両方保存する
-        ApplyGraphToMaterial(material, document, true);
-        if (Save(material))
-        {
-            MaterialManager::Save(material);
-        }
-    }
-    ImGui::SetItemTooltip("グラフ（.graph.json）とマテリアル（.material）を保存します");
-    ContinueToolbar();
-    ImGui::BeginDisabled(document.Undo.empty());
-    if (ImGui::Button("Undo"))
-    {
-        focusedMaterial = material;
-        Undo(false);
-    }
-    ImGui::EndDisabled();
-    ContinueToolbar();
-    ImGui::BeginDisabled(document.LoadFailed || document.ShaderJob.valid());
-    if (ImGui::Button("Compile Graph"))
-    {
-        FlushFunctionEdits(document);
-        Nodes::NodeId selection[2];
-        const auto* selected = Nodes::GetSelectedNodes(selection, 2) == 1
-            ? document.Graph.FindNode(static_cast<uint64_t>(selection[0].Get())) : nullptr;
-        const uint64_t target = selected && selected->Kind == Kind::CustomHLSL ? selected->Id : 0;
-        document.Program = MaterialGraphCompiler::Generate(document.Graph, target);
-        document.Error = document.Program.Error;
-        if (document.Program.Success)
-        {
-            document.CompilingRevision = document.Graph.Revision;
-            document.ShaderJob = std::async(std::launch::async, [program = document.Program] {
-                BackgroundTasks::Scope task("シェーダーのコンパイル");
-                return MaterialGraphShaderCompiler::Compile(program);
-            });
-            document.Status = "シェーダーをコンパイル中...";
-        }
-    }
-    ImGui::EndDisabled();
-    ContinueToolbar();
-    ImGui::BeginDisabled(document.Redo.empty());
-    if (ImGui::Button("Redo"))
-    {
-        focusedMaterial = material;
-        Undo(true);
-    }
-    ImGui::EndDisabled();
-    ContinueToolbar();
-    if (ImGui::Button("Frame All"))
-    {
-        Nodes::SetCurrentEditor(canvas.Context);
-        Nodes::NavigateToContent();
-        Nodes::SetCurrentEditor(document.Context);
-    }
-    ContinueToolbar();
-    if (ImGui::Button("整列 ▾"))
-    {
-        ImGui::OpenPopup("GraphArrangeMenu");
-    }
-    ImGui::SetItemTooltip("UE と同じノード整理（Shift+W/A/S/D、Q、C）");
-    if (ImGui::BeginPopup("GraphArrangeMenu"))
-    {
-        DrawArrangeMenuItems(canvas);
-        ImGui::EndPopup();
-    }
-    ContinueToolbar();
-    if (ImGui::Button("+ コメント"))
-    {
-        canvas.PendingArrange = static_cast<int>(ArrangeOp::CommentSelection);
-    }
-    ImGui::SetItemTooltip("選択ノードをコメントで囲む (C)");
-    ContinueToolbar();
-    ImGui::Checkbox("ノードプレビュー", &showNodePreviews);
-    ContinueToolbar();
-    ImGui::Checkbox("自動反映", &document.AutoApply);
-    ImGui::SetItemTooltip("グラフの変更をすぐにマテリアル（シーン上のオブジェクト）へ反映します");
-    if (!document.AutoApply)
-    {
-        ContinueToolbar();
-        if (ImGui::Button("マテリアルに反映"))
+        GraphUI::ToolbarScope toolbar;
+        if (GraphUI::AccentButton("Save", document.Dirty))
         {
             FlushFunctionEdits(document);
+            // グラフとマテリアル（反映済みの値）を両方保存する
             ApplyGraphToMaterial(material, document, true);
+            if (Save(material))
+            {
+                MaterialManager::Save(material);
+            }
         }
-    }
-    ContinueToolbar();
-    ImGui::Checkbox("関数ライブラリ", &showFunctionLibrary);
-    ContinueToolbar();
-    ImGui::Checkbox("負荷表示", &showNodeCosts);
-    ImGui::SetItemTooltip("ノードの右上に、命令数（~N）とテクスチャサンプル数（T）の目安を表示します");
-    if (!document.Graph.InstanceParent && !document.ActiveFunctionTab)
-    {
+        ImGui::SetItemTooltip("グラフ（.graph.json）とマテリアル（.material）を保存します (Ctrl+S)");
         ContinueToolbar();
-        if (ImGui::Button("インスタンスを作成"))
+        ImGui::BeginDisabled(document.LoadFailed || document.ShaderJob.valid());
+        if (ImGui::Button("Compile"))
         {
             FlushFunctionEdits(document);
-            CreateMaterialInstance(material, document);
+            Nodes::NodeId selection[2];
+            const auto* selected = Nodes::GetSelectedNodes(selection, 2) == 1
+                ? document.Graph.FindNode(static_cast<uint64_t>(selection[0].Get())) : nullptr;
+            const uint64_t target = selected && selected->Kind == Kind::CustomHLSL ? selected->Id : 0;
+            document.Program = MaterialGraphCompiler::Generate(document.Graph, target);
+            document.Error = document.Program.Error;
+            if (document.Program.Success)
+            {
+                document.CompilingRevision = document.Graph.Revision;
+                document.ShaderJob = std::async(std::launch::async, [program = document.Program] {
+                    BackgroundTasks::Scope task("シェーダーのコンパイル");
+                    return MaterialGraphShaderCompiler::Compile(program);
+                });
+                document.Status = "シェーダーをコンパイル中...";
+            }
         }
-        ImGui::SetItemTooltip("このマテリアルのパラメーターだけを差し替えた派生マテリアル（*_Inst）を作ります\n"
-                              "（保存済みのグラフが元になります）");
-    }
-    ContinueToolbar();
-    ImGui::TextUnformatted(document.Dirty ? "未保存" : "保存済み");
-    ContinueToolbar();
-    ImGui::BeginDisabled(document.LoadFailed);
-    if (ImGui::Button("Generate HLSL"))
-    {
-        FlushFunctionEdits(document);
-        document.Program = MaterialGraphCompiler::Generate(document.Graph, 0, true);
-        document.Error = document.Program.Error;
-        if (document.Program.Success)
+        ImGui::EndDisabled();
+        ImGui::SetItemTooltip("グラフをシェーダーへコンパイルします（Custom HLSL ノードを 1 つ選択中はそのノードだけ）");
+
+        ToolbarDivider();
+        ImGui::BeginDisabled(document.Undo.empty());
+        if (ImGui::Button("Undo"))
         {
-            auto path = document.RecoveryPath;
-            path.replace_extension("hlsl");
-            std::error_code error;
-            std::filesystem::create_directories(path.parent_path(), error);
-            if (error)
-            {
-                document.Error = error.message();
-            }
-            else if (WriteAssetFile(path, document.Program.Hlsl, document.Error))
-            {
-                document.Status = "HLSLを生成しました: " + path.generic_string();
-            }
+            focusedMaterial = material;
+            Undo(false);
         }
-    }
-    ImGui::EndDisabled();
-    if (!document.Program.Hlsl.empty())
-    {
+        ImGui::EndDisabled();
         ContinueToolbar();
-        if (ImGui::SmallButton("HLSL"))
+        ImGui::BeginDisabled(document.Redo.empty());
+        if (ImGui::Button("Redo"))
         {
-            ImGui::OpenPopup("Generated HLSL");
+            focusedMaterial = material;
+            Undo(true);
         }
+        ImGui::EndDisabled();
+
+        ToolbarDivider();
+        if (ImGui::Button("整列 ▾"))
+        {
+            ImGui::OpenPopup("GraphArrangeMenu");
+        }
+        ImGui::SetItemTooltip("UE と同じノード整理（Shift+W/A/S/D、Q、C）");
+        if (ImGui::BeginPopup("GraphArrangeMenu"))
+        {
+            DrawArrangeMenuItems(canvas);
+            ImGui::EndPopup();
+        }
+        ContinueToolbar();
+        if (ImGui::Button("+ コメント"))
+        {
+            canvas.PendingArrange = static_cast<int>(ArrangeOp::CommentSelection);
+        }
+        ImGui::SetItemTooltip("選択ノードをコメントで囲む (C)");
+        ContinueToolbar();
+        if (ImGui::Button("表示 ▾"))
+        {
+            ImGui::OpenPopup("GraphViewMenu");
+        }
+        ImGui::SetItemTooltip("ノードプレビュー / 負荷表示 / パネルの表示を切り替えます");
+        if (ImGui::BeginPopup("GraphViewMenu"))
+        {
+            ImGui::MenuItem("ノードプレビュー", nullptr, &showNodePreviews);
+            ImGui::MenuItem("負荷表示", nullptr, &showNodeCosts);
+            ImGui::SetItemTooltip("ノードの右上に、命令数（~N）とテクスチャサンプル数（T）の目安を表示します");
+            ImGui::MenuItem("Material Output の全ピン", nullptr, &showAllOutputPins);
+            ImGui::SetItemTooltip("オフのときは、使っていない詳細ピンを「詳細ピン」にまとめます");
+            ImGui::Separator();
+            ImGui::MenuItem("詳細パネル", nullptr, &showDetailsPanel);
+            ImGui::MenuItem("関数ライブラリ", nullptr, &showFunctionLibrary);
+            ImGui::MenuItem("ミニマップ", nullptr, &showMinimap);
+            ImGui::MenuItem("グラフを最大化", nullptr, &graphMaximized);
+            ImGui::EndPopup();
+        }
+
+        ToolbarDivider();
+        ToolbarToggle("自動反映", document.AutoApply);
+        ImGui::SetItemTooltip("オンのとき、グラフの変更をすぐにマテリアル（シーン上のオブジェクト）へ反映します");
+        if (!document.AutoApply)
+        {
+            ContinueToolbar();
+            if (ImGui::Button("反映"))
+            {
+                FlushFunctionEdits(document);
+                ApplyGraphToMaterial(material, document, true);
+            }
+            ImGui::SetItemTooltip("グラフの内容をマテリアルに反映します");
+        }
+        ContinueToolbar();
+        if (ImGui::Button("その他 ▾"))
+        {
+            ImGui::OpenPopup("GraphMoreMenu");
+        }
+        if (ImGui::BeginPopup("GraphMoreMenu"))
+        {
+            if (!document.Graph.InstanceParent && !document.ActiveFunctionTab)
+            {
+                if (ImGui::MenuItem("インスタンスを作成"))
+                {
+                    FlushFunctionEdits(document);
+                    CreateMaterialInstance(material, document);
+                }
+                ImGui::SetItemTooltip("このマテリアルのパラメーターだけを差し替えた派生マテリアル（*_Inst）を作ります\n"
+                                      "（保存済みのグラフが元になります）");
+                ImGui::Separator();
+            }
+            if (ImGui::MenuItem("HLSL を生成", nullptr, false, !document.LoadFailed))
+            {
+                FlushFunctionEdits(document);
+                document.Program = MaterialGraphCompiler::Generate(document.Graph, 0, true);
+                document.Error = document.Program.Error;
+                if (document.Program.Success)
+                {
+                    auto path = document.RecoveryPath;
+                    path.replace_extension("hlsl");
+                    std::error_code error;
+                    std::filesystem::create_directories(path.parent_path(), error);
+                    if (error)
+                    {
+                        document.Error = error.message();
+                    }
+                    else if (WriteAssetFile(path, document.Program.Hlsl, document.Error))
+                    {
+                        document.Status = "HLSLを生成しました: " + path.generic_string();
+                    }
+                }
+            }
+            if (ImGui::MenuItem("生成した HLSL を表示", nullptr, false, !document.Program.Hlsl.empty()))
+            {
+                openGeneratedHlsl = true;
+            }
+            ImGui::EndPopup();
+        }
+    }
+
+    if (openGeneratedHlsl)
+    {
+        ImGui::OpenPopup("Generated HLSL");
     }
     ImGui::SetNextWindowSize(ImVec2(800, 480), ImGuiCond_Appearing);
     if (ImGui::BeginPopupModal("Generated HLSL", nullptr))
@@ -7150,54 +7645,17 @@ void MaterialGraphEditor::Draw(AssetHandle material)
         }
         ImGui::EndPopup();
     }
-    if (!document.Error.empty())
-    {
-        ImGui::TextWrapped("%s", document.Error.c_str());
-    }
-    if (!document.Status.empty())
-    {
-        ImGui::TextWrapped("%s", document.Status.c_str());
-    }
-    if (!document.LoadFailed && !document.Graph.InstanceParent)
-    {
-        RefreshDiagnostics(canvas);
-        const auto& runtime = MaterialManager::GetRuntime(material);
-        ImGui::TextDisabled("負荷の目安: ~%d 命令 / テクスチャ %d 回", canvas.TotalCost.Instructions,
-                            canvas.TotalCost.Samples);
-        if (runtime.GraphActive)
-        {
-            ImGui::SameLine();
-            ImGui::TextDisabled("（描画時評価 VM: %d 命令 / %d レジスタ）", runtime.GraphInstructions,
-                                runtime.GraphRegisters);
-        }
-        if (canvas.DiagnosticErrors + canvas.DiagnosticWarnings > 0)
-        {
-            ImGui::SameLine();
-            char label[96];
-            snprintf(label, sizeof(label), "エラー %d / 警告 %d ▸", canvas.DiagnosticErrors, canvas.DiagnosticWarnings);
-            ImGui::PushStyleColor(ImGuiCol_Text, canvas.DiagnosticErrors ? ImVec4(1.0f, 0.42f, 0.36f, 1.0f)
-                                                                         : ImVec4(0.98f, 0.78f, 0.25f, 1.0f));
-            if (ImGui::SmallButton(label))
-            {
-                // 問題のあるノードへ順番に移動する
-                std::vector<uint64_t> nodes;
-                for (const auto& [id, list] : canvas.Diagnostics)
-                {
-                    nodes.push_back(id);
-                }
-                std::sort(nodes.begin(), nodes.end());
-                if (!nodes.empty())
-                {
-                    canvas.NavigateToNode = nodes[canvas.DiagnosticCursor++ % nodes.size()];
-                }
-            }
-            ImGui::PopStyleColor();
-            ImGui::SetItemTooltip("クリックで、問題のあるノードへ順番に移動します");
-        }
-    }
+
+    // ---- 本体（グラフ / 関数ライブラリ / 詳細）、問題の一覧、ステータスバー
+    const bool listDiagnostics = showDiagnosticsList && !document.LoadFailed && !document.Graph.InstanceParent &&
+                                 canvas.DiagnosticErrors + canvas.DiagnosticWarnings > 0;
+    const float diagnosticsHeight = listDiagnostics ? ImGui::GetTextLineHeightWithSpacing() * 5.0f + 8.0f : 0.0f;
+    const float bodyHeight = -(GraphUI::StatusBarHeight() + diagnosticsHeight);
     if (!document.LoadFailed && document.Graph.InstanceParent)
     {
+        ImGui::BeginChild("GraphBody", ImVec2(0.0f, bodyHeight));
         DrawInstancePanel(material, document);
+        ImGui::EndChild();
         if (document.AutoApply)
         {
             ApplyGraphToMaterial(material, document, false);
@@ -7205,20 +7663,31 @@ void MaterialGraphEditor::Draw(AssetHandle material)
     }
     else if (!document.LoadFailed)
     {
-        const bool library = showFunctionLibrary;
-        if (library)
-        {
-            const float panel = 260.0f;
-            ImGui::BeginChild("GraphArea", ImVec2((std::max)(ImGui::GetContentRegionAvail().x - panel - 6.0f, 100.0f), 0.0f));
-        }
+        const bool library = showFunctionLibrary && !graphMaximized;
+        const bool details = IsDetailsPanelVisible();
+        const float libraryWidth = library ? 260.0f : 0.0f;
+        const float detailsWidth = details ? 290.0f : 0.0f;
+        const float spacing = ImGui::GetStyle().ItemSpacing.x;
+        const float graphWidth = (std::max)(ImGui::GetContentRegionAvail().x - libraryWidth - detailsWidth -
+                                                (library ? spacing : 0.0f) - (details ? spacing : 0.0f),
+                                            100.0f);
+        ImGui::BeginChild("GraphArea", ImVec2(graphWidth, bodyHeight));
         DrawGraphTabs(document);
+        ImGui::EndChild();
+        // 本体を描いた後のタブ（関数タブの切り替えを反映）
+        auto& active = document.ActiveFunctionTab ? *document.ActiveFunctionTab : document;
         if (library)
         {
-            ImGui::EndChild();
             ImGui::SameLine();
-            ImGui::BeginChild("FunctionLibraryPanel", ImVec2(0.0f, 0.0f), ImGuiChildFlags_Borders);
-            auto& active = document.ActiveFunctionTab ? *document.ActiveFunctionTab : document;
+            ImGui::BeginChild("FunctionLibraryPanel", ImVec2(libraryWidth, bodyHeight), ImGuiChildFlags_Borders);
             DrawFunctionLibrary(active);
+            ImGui::EndChild();
+        }
+        if (details)
+        {
+            ImGui::SameLine();
+            ImGui::BeginChild("GraphDetailsPanel", ImVec2(detailsWidth, bodyHeight), ImGuiChildFlags_Borders);
+            DrawDetailsPanel(document, active, material);
             ImGui::EndChild();
         }
         PollSolidTerrainJob(document);
@@ -7235,8 +7704,21 @@ void MaterialGraphEditor::Draw(AssetHandle material)
     }
     else
     {
+        ImGui::BeginChild("GraphBody", ImVec2(0.0f, bodyHeight));
         ImGui::TextWrapped("グラフを読み込めませんでした。既存ファイルを保持しています: %s",
                            document.Path.string().c_str());
+        ImGui::EndChild();
+    }
+    auto& shown = document.ActiveFunctionTab ? *document.ActiveFunctionTab : document;
+    if (listDiagnostics)
+    {
+        ImGui::BeginChild("GraphDiagnostics", ImVec2(0.0f, diagnosticsHeight), ImGuiChildFlags_Borders);
+        DrawDiagnosticsList(shown);
+        ImGui::EndChild();
+    }
+    if (GraphUI::StatusBar(BuildStatus(document, shown, material)))
+    {
+        showDiagnosticsList = !showDiagnosticsList;
     }
     Nodes::SetCurrentEditor(nullptr);
     ImGui::PopID();
@@ -7257,37 +7739,38 @@ void MaterialGraphEditor::DrawPreviewPanel(AssetHandle material)
     MaterialPreview::DrawImage(material);
     ImGui::EndChild();
     MaterialPreview::DrawControls();
-    if (!document.LoadFailed)
-        NeuralMaterial::Draw(material, document.Graph);
 
-    ImGui::SeparatorText("グラフ");
-    size_t textures = 0;
-    for (const auto& node : document.Graph.Nodes)
+    // プレビューより下はスクロールする。各セクションは開閉でき、開閉状態はエディターを閉じるまで保たれる
+    ImGui::BeginChild("GraphPreviewDetails", ImVec2(0.0f, 0.0f));
+    if (!document.LoadFailed)
     {
-        textures += (node.Kind == Kind::TextureSample || node.Kind == Kind::FlowMap || IsConvertTextureNode(node.Kind)) ? 1 : 0;
+        NeuralMaterial::Draw(material, document.Graph);
     }
-    ImGui::TextDisabled("ノード %zu / 接続 %zu / テクスチャ %zu", document.Graph.Nodes.size(),
-                        document.Graph.Links.size(), textures);
     if (!document.LoadFailed && document.Graph.InstanceParent)
     {
         ImGui::TextDisabled("マテリアル設定は親マテリアルで変更します（インスタンス）");
     }
-    else if (!document.LoadFailed && EditorPreferences::SectionHeader("マテリアル設定（Details）", ImGuiTreeNodeFlags_DefaultOpen))
+    else if (!document.LoadFailed)
     {
-        DrawGraphSettings(document, material);
+        // 右の詳細パネルを隠しているときは、マテリアル設定をこちらに出す
+        if (!IsDetailsPanelVisible() &&
+            EditorPreferences::SectionHeader("マテリアル設定（Details）", ImGuiTreeNodeFlags_DefaultOpen))
+        {
+            DrawGraphSettings(document, material);
+        }
+        DrawEvaluationSettings(document, material);
     }
-    ImGui::SeparatorText("マテリアルへの反映");
-    if (document.ApplyNotes.empty())
+    if (!document.ApplyNotes.empty() &&
+        EditorPreferences::SectionHeader("マテリアルへの反映", ImGuiTreeNodeFlags_DefaultOpen))
     {
-        ImGui::TextColored(ImVec4(0.45f, 0.82f, 0.50f, 1.0f), document.AutoApply ? "✓ 自動反映中" : "手動反映");
+        for (const auto& note : document.ApplyNotes)
+        {
+            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.98f, 0.72f, 0.20f, 1.0f));
+            ImGui::TextWrapped("⚠ %s", note.c_str());
+            ImGui::PopStyleColor();
+        }
     }
-    for (const auto& note : document.ApplyNotes)
-    {
-        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.98f, 0.72f, 0.20f, 1.0f));
-        ImGui::TextWrapped("⚠ %s", note.c_str());
-        ImGui::PopStyleColor();
-    }
-    ImGui::TextDisabled("保存は「Save」または Ctrl+S（未保存の変更は * 表示）");
+    ImGui::EndChild();
     ImGui::PopID();
 }
 

@@ -54,35 +54,42 @@ namespace Procedural
             return std::clamp(settings.SpatialFrequency, 0.001f, 4.0f);
         }
 
-        Vector3 SampleSpatialOffset(const Vector3& position, const VertexMotionSettings& settings, double time)
+        Vector3 SampleSpatialDelta(const Vector3& position, const VertexMotionSettings& settings, double cycles)
         {
-            const double cycles = time * settings.Speed;
-            if (!std::isfinite(cycles))
-            {
-                return {};
-            }
-            const double phase = std::remainder(cycles, 1.0) * kTwoPi;
             const double frequency = SpatialFrequency(settings);
-            const double phaseX = (position.Y * 0.73 + position.Z) * frequency;
-            const double phaseY = (position.X + position.Z * 0.61) * frequency;
-            const double phaseZ = (position.X * 0.83 + position.Y) * frequency;
             switch (settings.Method)
             {
-                case MotionMethod::Wave:
-                    return {static_cast<float>(std::sin(phaseX + phase)), static_cast<float>(std::sin(phaseY + phase)),
-                            static_cast<float>(std::sin(phaseZ + phase))};
-                case MotionMethod::Orbit:
-                    return {static_cast<float>(std::cos(phaseY + phase)), static_cast<float>(std::sin(phaseX + phase)),
-                            static_cast<float>(std::sin(phaseZ + phase))};
+                case MotionMethod::Wave: {
+                    const double phase = std::remainder(cycles, 1.0) * kTwoPi;
+                    const double phaseX = (position.Y * 0.73 + position.Z) * frequency;
+                    const double phaseY = (position.X + position.Z * 0.61) * frequency;
+                    const double phaseZ = (position.X * 0.83 + position.Y) * frequency;
+                    return {static_cast<float>(std::sin(phaseX + phase)) - static_cast<float>(std::sin(phaseX)),
+                            static_cast<float>(std::sin(phaseY + phase)) - static_cast<float>(std::sin(phaseY)),
+                            static_cast<float>(std::sin(phaseZ + phase)) - static_cast<float>(std::sin(phaseZ))};
+                }
+                case MotionMethod::Orbit: {
+                    const double phase = std::remainder(cycles, 1.0) * kTwoPi;
+                    const double phaseX = (position.Y * 0.73 + position.Z) * frequency;
+                    const double phaseY = (position.X + position.Z * 0.61) * frequency;
+                    const double phaseZ = (position.X * 0.83 + position.Y) * frequency;
+                    return {static_cast<float>(std::cos(phaseY + phase)) - static_cast<float>(std::cos(phaseY)),
+                            static_cast<float>(std::sin(phaseX + phase)) - static_cast<float>(std::sin(phaseX)),
+                            static_cast<float>(std::sin(phaseZ + phase)) - static_cast<float>(std::sin(phaseZ))};
+                }
                 case MotionMethod::Noise: {
-                    NoiseSettings noise;
+                    BasicNoiseSettings noise;
                     noise.Method = NoiseMethod::Perlin;
                     noise.Seed = settings.Seed;
                     noise.Frequency = static_cast<float>(frequency);
                     const float coordinate = static_cast<float>(std::remainder(cycles, 8192.0));
-                    return {SampleNoise(position.Y + coordinate, position.Z + 11.2f, noise),
-                            SampleNoise(position.X + coordinate, position.Z + 37.9f, noise),
-                            SampleNoise(position.X + 93.1f, position.Y + coordinate, noise)};
+                    const float currentX = SampleSingleNoise(position.Y + coordinate, position.Z + 11.2f, noise);
+                    const float currentY = SampleSingleNoise(position.X + coordinate, position.Z + 37.9f, noise);
+                    const float currentZ = SampleSingleNoise(position.X + 93.1f, position.Y + coordinate, noise);
+                    const float restX = SampleSingleNoise(position.Y, position.Z + 11.2f, noise);
+                    const float restY = SampleSingleNoise(position.X, position.Z + 37.9f, noise);
+                    const float restZ = SampleSingleNoise(position.X + 93.1f, position.Y, noise);
+                    return {currentX - restX, currentY - restY, currentZ - restZ};
                 }
                 default:
                     return {};
@@ -96,12 +103,16 @@ namespace Procedural
         {
             return basePosition;
         }
+        const double cycles = time * settings.Speed;
+        if (!std::isfinite(cycles) || cycles == 0.0)
+        {
+            return basePosition;
+        }
         // 空間上の基準場を差し引き、時刻 0 ですべての元の頂点位置を正確に復元する。
-        const Vector3 currentOffset = SampleSpatialOffset(basePosition, settings, time);
-        const Vector3 restOffset = SampleSpatialOffset(basePosition, settings, 0.0);
-        return {basePosition.X + FiniteAmplitude(settings.Amplitude.X) * (currentOffset.X - restOffset.X),
-                basePosition.Y + FiniteAmplitude(settings.Amplitude.Y) * (currentOffset.Y - restOffset.Y),
-                basePosition.Z + FiniteAmplitude(settings.Amplitude.Z) * (currentOffset.Z - restOffset.Z)};
+        const Vector3 delta = SampleSpatialDelta(basePosition, settings, cycles);
+        return {basePosition.X + FiniteAmplitude(settings.Amplitude.X) * delta.X,
+                basePosition.Y + FiniteAmplitude(settings.Amplitude.Y) * delta.Y,
+                basePosition.Z + FiniteAmplitude(settings.Amplitude.Z) * delta.Z};
     }
 
     Vector3 DeformNormal(const Vector3& basePosition, const Vector3& baseNormal, const VertexMotionSettings& settings,

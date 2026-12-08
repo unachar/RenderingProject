@@ -7,6 +7,7 @@
 #endif
 #include "sequencerwaveform.h"
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
@@ -25,6 +26,7 @@ namespace SequencerWaveform
             std::shared_ptr<const Peaks> Result;
             std::filesystem::file_time_type WriteTime{};
             uintmax_t Size = 0;
+            std::chrono::steady_clock::time_point NextStatTime{};
         };
 
         // ワーカースレッドが終了処理と競合しないよう、意図的に破棄しない。
@@ -168,21 +170,40 @@ namespace SequencerWaveform
         {
             return State::None;
         }
+        const auto now = std::chrono::steady_clock::now();
+        {
+            std::lock_guard<std::mutex> lock(g_Mutex);
+            auto& entry = g_Cache[utf8Path];
+            if (entry.Status == State::Loading)
+            {
+                return State::Loading;
+            }
+            // 毎フレームのファイル stat とパス変換を避け、1 秒間隔で更新確認する。
+            if (entry.Status != State::None && now < entry.NextStatTime)
+            {
+                peaks = entry.Result;
+                return entry.Status;
+            }
+        }
         std::error_code error;
 #if defined(__cpp_char8_t)
         const std::filesystem::path path(reinterpret_cast<const char8_t*>(utf8Path.c_str()));
 #else
         const std::filesystem::path path = std::filesystem::u8path(utf8Path);
 #endif
+        const auto writeTime = std::filesystem::last_write_time(path, error);
+        uintmax_t size = 0;
+        if (!error)
+        {
+            size = std::filesystem::file_size(path, error);
+        }
         std::lock_guard<std::mutex> lock(g_Mutex);
         auto& entry = g_Cache[utf8Path];
         if (entry.Status == State::Loading)
         {
             return State::Loading;
         }
-        // 状態確認は数フレームに 1 回で十分だが、stat は安価なので毎回行う。
-        const auto writeTime = std::filesystem::last_write_time(path, error);
-        const uintmax_t size = error ? 0 : std::filesystem::file_size(path, error);
+        entry.NextStatTime = now + std::chrono::seconds(1);
         if (error)
         {
             entry.Status = State::Failed;
@@ -206,8 +227,17 @@ namespace SequencerWaveform
             {
                 return;
             }
-            found->second.Status = ok ? State::Ready : State::Failed;
-            found->second.Result = ok ? std::shared_ptr<const Peaks>(std::move(result)) : nullptr;
+            if (ok)
+            {
+                found->second.Status = State::Ready;
+                found->second.Result = std::shared_ptr<const Peaks>(std::move(result));
+            }
+            else
+            {
+                found->second.Status = State::Failed;
+                found->second.Result.reset();
+            }
+            found->second.NextStatTime = std::chrono::steady_clock::now() + std::chrono::seconds(1);
         }).detach();
         return State::Loading;
     }

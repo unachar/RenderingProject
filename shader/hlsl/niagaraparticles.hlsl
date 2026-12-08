@@ -34,8 +34,14 @@ float4 PSMain(PixelInput input) : SV_TARGET
     float alpha = input.Color.a;
     if (input.Round > 0.5)
     {
-        float radius = length(input.UV * 2 - 1);
-        alpha *= 1 - smoothstep(0.65, 1.0, radius);
+        // Reject quad corners using squared radius before taking sqrt or smoothstep.
+        const float2 centered = input.UV * 2.0 - 1.0;
+        const float radiusSq = dot(centered, centered);
+        clip(0.9999 - radiusSq);
+        if (radiusSq > 0.4225)
+        {
+            alpha *= 1.0 - smoothstep(0.65, 1.0, sqrt(radiusSq));
+        }
     }
     clip(alpha - 0.001);
     return float4(input.Color.rgb, alpha);

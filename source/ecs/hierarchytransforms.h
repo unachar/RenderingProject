@@ -5,12 +5,137 @@
 
 namespace EntityHierarchy
 {
+    namespace Detail
+    {
+        struct TransformUpdateScratch
+        {
+            static constexpr Entity kFastEntityLimit = 131072u;
+            std::vector<uint32_t> CompletedStamp;
+            std::vector<uint32_t> RefreshedStamp;
+            std::vector<uint32_t> VisitingStamp;
+            std::vector<Entity> Chain;
+            std::unordered_set<Entity> OverflowCompleted;
+            std::unordered_set<Entity> OverflowRefreshed;
+            std::unordered_set<Entity> OverflowVisiting;
+            uint32_t PassGeneration = 0;
+            uint32_t VisitGeneration = 0;
+
+            void BeginPass()
+            {
+                ++PassGeneration;
+                if (PassGeneration == 0)
+                {
+                    std::fill(CompletedStamp.begin(), CompletedStamp.end(), 0u);
+                    std::fill(RefreshedStamp.begin(), RefreshedStamp.end(), 0u);
+                    PassGeneration = 1;
+                }
+                OverflowCompleted.clear();
+                OverflowRefreshed.clear();
+            }
+
+            void BeginVisit()
+            {
+                ++VisitGeneration;
+                if (VisitGeneration == 0)
+                {
+                    std::fill(VisitingStamp.begin(), VisitingStamp.end(), 0u);
+                    VisitGeneration = 1;
+                }
+                OverflowVisiting.clear();
+            }
+
+            void EnsureCapacity(Entity entity)
+            {
+                if (entity < kFastEntityLimit && entity >= CompletedStamp.size())
+                {
+                    const size_t nextSize = (std::min)(static_cast<size_t>(kFastEntityLimit),
+                                                       (std::max)(static_cast<size_t>(entity) + 1,
+                                                                  CompletedStamp.size() * 2 + 256));
+                    CompletedStamp.resize(nextSize, 0u);
+                    RefreshedStamp.resize(nextSize, 0u);
+                    VisitingStamp.resize(nextSize, 0u);
+                }
+            }
+
+            bool IsCompleted(Entity entity) const
+            {
+                if (entity < CompletedStamp.size())
+                {
+                    return CompletedStamp[entity] == PassGeneration;
+                }
+                return OverflowCompleted.count(entity) != 0;
+            }
+
+            void MarkCompleted(Entity entity)
+            {
+                EnsureCapacity(entity);
+                if (entity < CompletedStamp.size())
+                {
+                    CompletedStamp[entity] = PassGeneration;
+                }
+                else
+                {
+                    OverflowCompleted.insert(entity);
+                }
+            }
+
+            bool IsRefreshed(Entity entity) const
+            {
+                if (entity < RefreshedStamp.size())
+                {
+                    return RefreshedStamp[entity] == PassGeneration;
+                }
+                return OverflowRefreshed.count(entity) != 0;
+            }
+
+            void MarkRefreshed(Entity entity)
+            {
+                EnsureCapacity(entity);
+                if (entity < RefreshedStamp.size())
+                {
+                    RefreshedStamp[entity] = PassGeneration;
+                }
+                else
+                {
+                    OverflowRefreshed.insert(entity);
+                }
+            }
+
+            bool MarkVisiting(Entity entity)
+            {
+                EnsureCapacity(entity);
+                if (entity < VisitingStamp.size())
+                {
+                    if (VisitingStamp[entity] == VisitGeneration)
+                    {
+                        return false;
+                    }
+                    VisitingStamp[entity] = VisitGeneration;
+                    return true;
+                }
+                return OverflowVisiting.insert(entity).second;
+            }
+        };
+
+        inline TransformUpdateScratch& GetTransformUpdateScratch()
+        {
+            static TransformUpdateScratch scratch;
+            return scratch;
+        }
+    }
+
     // Resolve parents before children regardless of component storage order.
     template <typename TransformLookup, typename ParentLookup, typename Notify>
     void UpdateTransforms(const std::vector<Entity>& entities, TransformLookup transformAt, ParentLookup parent,
                           Notify notify)
     {
         using namespace DirectX;
+        if (entities.empty())
+        {
+            return;
+        }
+        auto& scratch = Detail::GetTransformUpdateScratch();
+        scratch.BeginPass();
         const auto refreshWorld = [&](Entity entity, auto& transform) {
             if (transform.IsDirty)
             {
@@ -26,12 +151,12 @@ namespace EntityHierarchy
                 }
                 XMStoreFloat4x4(&transform.WorldMatrix, TransformMath::World(transform));
                 transform.IsDirty = false;
+                scratch.MarkRefreshed(entity);
                 notify(entity);
             }
         };
-        std::unordered_set<Entity> completed;
-        completed.reserve(entities.size());
-        // Most scene objects have no parent; avoid allocating a traversal chain for each root.
+        // Most scene objects have no parent; resolve roots in one pass and skip pass 2 when no child exists.
+        bool hasChild = false;
         for (Entity entity : entities)
         {
             if (parent(entity) == None)
@@ -40,29 +165,37 @@ namespace EntityHierarchy
                 transform.Parent = None;
                 transform.HasParentWorld = false;
                 refreshWorld(entity, transform);
-                completed.insert(entity);
+                scratch.MarkCompleted(entity);
             }
+            else
+            {
+                hasChild = true;
+            }
+        }
+        if (!hasChild)
+        {
+            return;
         }
         for (Entity entity : entities)
         {
-            if (completed.count(entity))
+            if (scratch.IsCompleted(entity))
             {
                 continue;
             }
-            std::vector<Entity> chain;
-            std::unordered_set<Entity> visiting;
-            for (Entity current = entity; current != None && !completed.count(current); current = parent(current))
+            scratch.Chain.clear();
+            scratch.BeginVisit();
+            for (Entity current = entity; current != None && !scratch.IsCompleted(current); current = parent(current))
             {
-                if (!visiting.insert(current).second)
+                if (!scratch.MarkVisiting(current))
                 {
                     auto& cyclic = transformAt(current);
                     cyclic.Parent = None;
                     cyclic.HasParentWorld = false;
                     break;
                 }
-                chain.push_back(current);
+                scratch.Chain.push_back(current);
             }
-            for (auto it = chain.rbegin(); it != chain.rend(); ++it)
+            for (auto it = scratch.Chain.rbegin(); it != scratch.Chain.rend(); ++it)
             {
                 auto& transform = transformAt(*it);
                 const Entity parentEntity = parent(*it);
@@ -70,7 +203,22 @@ namespace EntityHierarchy
                 {
                     const auto& parentTransform = transformAt(parentEntity);
                     XMFLOAT4X4 parentWorld;
-                    XMStoreFloat4x4(&parentWorld, TransformMath::World(parentTransform));
+                    bool canReuseParentMatrix = scratch.IsRefreshed(parentEntity);
+                    if constexpr (requires { parentTransform.HasPreviousWorld; })
+                    {
+                        if (parentTransform.HasPreviousWorld && !parentTransform.IsDirty)
+                        {
+                            canReuseParentMatrix = true;
+                        }
+                    }
+                    if (canReuseParentMatrix)
+                    {
+                        parentWorld = parentTransform.WorldMatrix;
+                    }
+                    else
+                    {
+                        XMStoreFloat4x4(&parentWorld, TransformMath::World(parentTransform));
+                    }
                     if (transform.HasParentWorld &&
                         std::memcmp(&parentWorld, &transform.ParentWorldMatrix, sizeof(parentWorld)) != 0)
                     {
@@ -86,7 +234,7 @@ namespace EntityHierarchy
                     transform.HasParentWorld = false;
                 }
                 refreshWorld(*it, transform);
-                completed.insert(*it);
+                scratch.MarkCompleted(*it);
             }
         }
     }

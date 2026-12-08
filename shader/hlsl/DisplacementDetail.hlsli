@@ -88,6 +88,15 @@ float DisplacementRealtimeLod(float displayDetailLod, float displayRawLod)
     return max(displayDetailLod, displayRawLod - 1.0f);
 }
 
+// 高さを読むミップ（fineLod。長軸基準）のテクセルが、短軸方向で画素より大きく引き伸ばされているか。
+// 急斜面や斜めから見た面では、長軸は縮小でも短軸は数倍に拡大される。バイリニアの勾配はテクセル内で一定なので、
+// 拡大された方向にテクセル単位のブロック状の段差（法線・陰影のジャギー）が見える。そのときは Catmull-Rom にする。
+// detailLod / fineLod はどちらも内部解像度基準なので、表示解像度の倍率に依らない。
+bool DisplacementTexelMagnified(float detailLod, float fineLod)
+{
+    return detailLod < fineLod - 0.5f;
+}
+
 // ベイク済み高さマップが既に表示画素以上の解像度を持つ中遠景（realtimeLod >= minLod）では
 // 式のリアルタイム再評価を行わず、表示画素がテクセル未満へ拡大する近景だけ滑らかに切り替える。
 float DisplacementRealtimeWeight(float realtimeLod, float minLod, bool superResolution, uint realtimeProgram)
@@ -660,7 +669,9 @@ float3 EvaluateDisplacementPlaneSurfacePrepared(Texture2D heightMap, float2 size
     const float displayRawLod = DisplacementDisplayDetailLod(rawLod, config);
     const float realtimeLod = DisplacementRealtimeLod(displayDetailLod, displayRawLod);
     // テクセル境界の段差が出始める近景かつベイク勾配を使うときだけ双三次補間（Catmull-Rom）を行う。
-    const bool cubic = needBakedGradient && realtimeLod < minLod + 0.5f;
+    // 急斜面などで短軸だけテクセルが拡大される場合も、バイリニアの段差が見えるので双三次にする。
+    const bool cubic =
+        needBakedGradient && (realtimeLod < minLod + 0.5f || DisplacementTexelMagnified(detailLod, fineLod));
     const float2 texelUv = exp2(fineLod) / size;
     float deltaScale = 1.0f;
     if (cubic)

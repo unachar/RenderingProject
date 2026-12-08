@@ -18,6 +18,9 @@ namespace TextureCompressionDetail
 {
     // エンコーダーや判定規則を変えたら上げる（古いキャッシュを自動的に無効化）。
     constexpr uint64_t kEncoderVersion = 1;
+    // SingleChannel（AO / 高さ）の判定規則の版。16bit ソースを非圧縮に変えたため 2。
+    // SingleChannel のキャッシュだけを無効化し、他の用途の BC キャッシュは再利用する。
+    constexpr uint64_t kSingleChannelRuleVersion = 2;
 
     TextureCompression::Settings g_Settings;
 
@@ -51,6 +54,16 @@ namespace TextureCompressionDetail
         {
             hash ^= bytes[index];
             hash *= 1099511628211ull;
+        }
+        return hash;
+    }
+
+    // 用途ごとの判定規則の版をキャッシュキーへ混ぜる（規則を変えた用途だけ古いキャッシュを捨てる）。
+    uint64_t HashUsageRule(TextureUsage usage, uint64_t hash)
+    {
+        if (usage == TextureUsage::SingleChannel)
+        {
+            return Fnv(&kSingleChannelRuleVersion, sizeof(kSingleChannelRuleVersion), hash);
         }
         return hash;
     }
@@ -277,6 +290,7 @@ namespace TextureCompression
         hash = Fnv(&size, sizeof(size), hash);
         hash = Fnv(&time, sizeof(time), hash);
         hash = Fnv(&usageValue, sizeof(usageValue), hash);
+        hash = HashUsageRule(usage, hash);
         return hash ? hash : 1;
     }
 
@@ -293,6 +307,7 @@ namespace TextureCompression
         hash = Fnv(data, size, hash);
         hash = Fnv(&size, sizeof(size), hash);
         hash = Fnv(&usageValue, sizeof(usageValue), hash);
+        hash = HashUsageRule(usage, hash);
         return hash ? hash : 1;
     }
 
@@ -324,13 +339,25 @@ namespace TextureCompression
                metadata.width >= 4 && metadata.height >= 4;
     }
 
+    bool KeepsSourcePrecision(TextureUsage usage, DXGI_FORMAT format)
+    {
+        // BC4 は 8bit 相当の精度しかない。16bit の高さマップを BC4 にすると高さが段々に量子化され、
+        // 高さから作る法線・AO・セルフシャドウに等高線状の段差が出るため、非圧縮（R16_UNORM など）のまま使う。
+        return usage == TextureUsage::SingleChannel && BitsPerColor(format) > 8;
+    }
+
+    bool IsCompressible(const TexMetadata& metadata, TextureUsage usage)
+    {
+        return IsCompressible(metadata) && !KeepsSourcePrecision(usage, metadata.format);
+    }
+
     bool CompressAndCache(uint64_t cacheKey, TextureUsage usage, TexMetadata& metadata, ScratchImage& image)
     {
         if (!g_Settings.Enabled)
         {
             return false;
         }
-        if (!IsCompressible(metadata))
+        if (!IsCompressible(metadata, usage))
         {
             ++GetCounters().Skipped;
             return false;

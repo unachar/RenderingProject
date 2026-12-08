@@ -6,6 +6,12 @@
 
 void MovementSystem::Update()
 {
+    auto moveView = World::GetView<InputComponent, MoveComponent, TransformComponent>();
+    if (moveView.empty())
+    {
+        return;
+    }
+
     float dt = World::GetDeltaTime();
     const float frameScale = dt * 60.0f;
 
@@ -123,7 +129,6 @@ void MovementSystem::Update()
         transform.IsDirty = true;
     };
 
-    auto moveView = World::GetView<InputComponent, MoveComponent, TransformComponent>();
     for (EntityID i : moveView)
     {
         applyMove(i, Registry::HasComponent(i, ComponentType::PHYSICS));

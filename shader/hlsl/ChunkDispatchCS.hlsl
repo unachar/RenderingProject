@@ -43,15 +43,26 @@ void main(uint group : SV_GroupID, uint lane : SV_GroupIndex)
         {
             visible = Predicates[candidate.Entity].x != 0u;
         }
+
+        // Aggregate LDS increments once per wave instead of per lane.
+        const uint waveVisibleCount = WaveActiveCountBits(visible);
+        const uint laneOffset = WavePrefixCountBits(visible);
+        uint waveBase = 0u;
+        if (waveVisibleCount > 0u && WaveIsFirstLane())
+        {
+            InterlockedAdd(VisibleCount, waveVisibleCount, waveBase);
+        }
+        waveBase = WaveReadLaneFirst(waveBase);
+
         if (visible)
         {
-            uint visibleIndex;
-            InterlockedAdd(VisibleCount, 1u, visibleIndex);
+            const uint visibleIndex = waveBase + laneOffset;
             // root CBV（8B）、MeshletBase の root 定数（4B）、D3D12_DISPATCH_MESH_ARGUMENTS（12B）
             const uint address = (batch.First + visibleIndex) * 24u;
-            Commands.Store2(address, candidate.ObjectConstants);
-            Commands.Store(address + 8u, candidate.MeshletBase);
-            Commands.Store3(address + 12u, uint3(batch.Meshlets, 1u, 1u));
+            Commands.Store4(
+                address,
+                uint4(candidate.ObjectConstants.x, candidate.ObjectConstants.y, candidate.MeshletBase, batch.Meshlets));
+            Commands.Store2(address + 16u, uint2(1u, 1u));
         }
     }
     GroupMemoryBarrierWithGroupSync();

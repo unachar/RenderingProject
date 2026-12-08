@@ -192,6 +192,39 @@ float3 LoadNormal(uint2 pixel)
             historyMoments += float2(asfloat(moments.x), asfloat(moments.y)) * bilinear[tap];
             weightSum += bilinear[tap];
         }
+
+        // バイリニアの 4 点がすべて棄却された（細い物体の輪郭やサブピクセルのずれ）場合は、
+        // 3x3 近傍から同じ面の履歴を探す（SVGF のフォールバック）。輪郭で履歴が毎フレーム
+        // 途切れて 1 サンプルのノイズが残るのを防ぐ。本当の遮蔽解除はここでも見つからない。
+        if (weightSum <= 1.0e-3f)
+        {
+            const int2 nearest = int2(floor(previousPixel + 0.5f));
+            [unroll] for (int fy = -1; fy <= 1; ++fy)
+            {
+                [unroll] for (int fx = -1; fx <= 1; ++fx)
+                {
+                    const int2 q = nearest + int2(fx, fy);
+                    if (!InScreen(q))
+                    {
+                        continue;
+                    }
+                    const uint qIndex = PixelIndex(uint2(q));
+                    const uint4 moments = PrevMoments[qIndex];
+                    const float previousZ = asfloat(moments.z);
+                    if (previousZ <= 0.0f ||
+                        abs(previousZ - expectedPreviousZ) > DepthTolerance * max(expectedPreviousZ, 1.0e-3f) ||
+                        dot(UnpackNormal(moments.w), normal) < NormalThreshold)
+                    {
+                        continue;
+                    }
+                    const float4 previous = PrevColor[qIndex];
+                    historyColor += previous.rgb;
+                    historyLength += previous.a;
+                    historyMoments += float2(asfloat(moments.x), asfloat(moments.y));
+                    weightSum += 1.0f;
+                }
+            }
+        }
     }
 
     float historyLen = 1.0f;

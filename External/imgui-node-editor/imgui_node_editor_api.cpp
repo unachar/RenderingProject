@@ -577,6 +577,11 @@ void ax::NodeEditor::NavigateToContent(float duration)
     CurrentEditor()->NavigateTo(CurrentEditor()->GetContentBounds(), true, duration);
 }
 
+void ax::NodeEditor::NavigateToCanvasPoint(const ImVec2& center, float duration)
+{
+    CurrentEditor()->NavigateTo(ImRect(center, ImVec2(center.x + 1.0f, center.y + 1.0f)), false, duration);
+}
+
 void ax::NodeEditor::NavigateToSelection(bool zoomIn, float duration)
 {
     CurrentEditor()->NavigateTo(CurrentEditor()->GetSelectionBounds(), zoomIn, duration);

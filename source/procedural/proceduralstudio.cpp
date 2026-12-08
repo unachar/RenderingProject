@@ -11,7 +11,7 @@ namespace ProcStudio
 {
     namespace
     {
-        // [0, count)をCPUスレッドへ分割する。生成処理は座標ごとに独立して実行する。
+        // [0, count) を連続ブロックで CPU スレッドへ分割する（キャッシュ局所性を保ち、呼び出し元スレッドも処理に参加する）。
         void ParallelFor(int count, const std::function<void(int)>& body)
         {
             const int workerCount = std::clamp(static_cast<int>(std::thread::hardware_concurrency()), 1, 32);
@@ -23,15 +23,24 @@ namespace ProcStudio
                 }
                 return;
             }
+            const int activeWorkers = (std::min)(workerCount, count);
             std::vector<std::thread> workerThreads;
-            for (int workerIndex = 0; workerIndex < workerCount; ++workerIndex)
+            workerThreads.reserve(static_cast<size_t>(activeWorkers - 1));
+            for (int workerIndex = 0; workerIndex < activeWorkers - 1; ++workerIndex)
             {
-                workerThreads.emplace_back([&, workerIndex] {
-                    for (int itemIndex = workerIndex; itemIndex < count; itemIndex += workerCount)
+                const int startIndex = static_cast<int>((static_cast<int64_t>(count) * workerIndex) / activeWorkers);
+                const int endIndex = static_cast<int>((static_cast<int64_t>(count) * (workerIndex + 1)) / activeWorkers);
+                workerThreads.emplace_back([&, startIndex, endIndex] {
+                    for (int itemIndex = startIndex; itemIndex < endIndex; ++itemIndex)
                     {
                         body(itemIndex);
                     }
                 });
+            }
+            const int mainStart = static_cast<int>((static_cast<int64_t>(count) * (activeWorkers - 1)) / activeWorkers);
+            for (int itemIndex = mainStart; itemIndex < count; ++itemIndex)
+            {
+                body(itemIndex);
             }
             for (auto& thread : workerThreads)
             {
@@ -192,30 +201,50 @@ namespace ProcStudio
         float Escape(const TextureParams& p, float u, float v, bool julia)
         {
             const float scale = 3.0f / (std::max)(p.Zoom, 1e-4f);
-            double zx = julia ? (u - 0.5) * scale : 0;
-            double zy = julia ? (v - 0.5) * scale : 0;
-            const double cx = julia ? p.JuliaX : p.CenterX + (u - 0.5) * scale;
-            const double cy = julia ? p.JuliaY : p.CenterY + (v - 0.5) * scale;
+            double zx = 0.0;
+            double zy = 0.0;
+            double cx = 0.0;
+            double cy = 0.0;
             if (julia)
             {
-                zx += p.CenterX + 0.5;
-                zy += p.CenterY;
+                zx = (u - 0.5) * scale + p.CenterX + 0.5;
+                zy = (v - 0.5) * scale + p.CenterY;
+                cx = p.JuliaX;
+                cy = p.JuliaY;
+            }
+            else
+            {
+                cx = p.CenterX + (u - 0.5) * scale;
+                cy = p.CenterY + (v - 0.5) * scale;
+                // マンデルブロ集合の主カージオイドと周期 2 の円盤内は必ず収束するため反復を省く。
+                const double cy2 = cy * cy;
+                const double q = (cx - 0.25) * (cx - 0.25) + cy2;
+                const bool inCardioid = q * (q + (cx - 0.25)) <= 0.25 * cy2;
+                const bool inPeriod2Bulb = (cx + 1.0) * (cx + 1.0) + cy2 <= 0.0625;
+                if (inCardioid || inPeriod2Bulb)
+                {
+                    return 0.0f;
+                }
             }
             const int limit = std::clamp(p.Iterations, 8, 4000);
+            double x2 = zx * zx;
+            double y2 = zy * zy;
             int i = 0;
-            for (; i < limit && zx * zx + zy * zy < 256.0; ++i)
+            while (i < limit && x2 + y2 < 256.0)
             {
-                const double t = zx * zx - zy * zy + cx;
-                zy = 2 * zx * zy + cy;
-                zx = t;
+                zy = 2.0 * zx * zy + cy;
+                zx = x2 - y2 + cx;
+                x2 = zx * zx;
+                y2 = zy * zy;
+                ++i;
             }
             if (i >= limit)
             {
-                return 0;
+                return 0.0f;
             }
             // 滑らかな反復回数。
-            const double log = std::log(std::log(std::sqrt(zx * zx + zy * zy)) / std::log(2.0)) / std::log(2.0);
-            return Saturate(static_cast<float>((i + 1 - log) / limit) * 4.0f);
+            const double logTerm = std::log2(0.5 * std::log2(x2 + y2));
+            return Saturate(static_cast<float>((i + 1.0 - logTerm) / limit) * 4.0f);
         }
 
         float WaterHeight(const TextureParams& p, float x, float y, float z, bool tileable)
@@ -380,45 +409,62 @@ namespace ProcStudio
         {
             heights.resize(image.Pixels.size());
         }
+        const float invWidth = 1.0f / static_cast<float>(image.Width);
+        const float invHeight = 1.0f / static_cast<float>(image.Height);
         ParallelFor(image.Height, [&](int y) {
+            const float v = (static_cast<float>(y) + 0.5f) * invHeight;
+            Float4* rowPixels = image.Pixels.data() + static_cast<size_t>(y) * image.Width;
+            float* rowHeights = nullptr;
+            if (!heights.empty())
+            {
+                rowHeights = heights.data() + static_cast<size_t>(y) * image.Width;
+            }
             for (int x = 0; x < image.Width; ++x)
             {
-                const float u = (x + 0.5f) / image.Width;
-                const float v = (y + 0.5f) / image.Height;
-                auto& out = image.Pixels[static_cast<size_t>(y) * image.Width + x];
+                const float u = (static_cast<float>(x) + 0.5f) * invWidth;
                 if (p.Output == TextureOutput::Color)
                 {
-                    const Float3 c = TextureColor(p, u, v, 0, false);
-                    out = {c.X, c.Y, c.Z, 1};
+                    const Float3 c = TextureColor(p, u, v, 0.0f, false);
+                    rowPixels[x] = {c.X, c.Y, c.Z, 1.0f};
                 }
                 else
                 {
-                    const float h = TextureScalar(p, u, v, 0, false);
-                    out = {h, h, h, 1};
-                    if (!heights.empty())
+                    const float h = TextureScalar(p, u, v, 0.0f, false);
+                    rowPixels[x] = {h, h, h, 1.0f};
+                    if (rowHeights != nullptr)
                     {
-                        heights[static_cast<size_t>(y) * image.Width + x] = h;
+                        rowHeights[x] = h;
                     }
                 }
             }
         });
         if (!heights.empty())
         {
-            // 折り返し付き中央差分から接空間法線マップを生成する（OpenGL の +Y 規約）。
-            for (int y = 0; y < image.Height; ++y)
-            {
+            // 折り返し付き中央差分から接空間法線マップを並列生成する（OpenGL の +Y 規約）。
+            ParallelFor(image.Height, [&](int y) {
+                const float* rowPrev = heights.data() + static_cast<size_t>(Wrap(y - 1, image.Height)) * image.Width;
+                const float* rowCurr = heights.data() + static_cast<size_t>(y) * image.Width;
+                const float* rowNext = heights.data() + static_cast<size_t>(Wrap(y + 1, image.Height)) * image.Width;
+                Float4* rowOut = image.Pixels.data() + static_cast<size_t>(y) * image.Width;
+                const int lastX = image.Width - 1;
                 for (int x = 0; x < image.Width; ++x)
                 {
-                    auto h = [&](int px, int py) {
-                        return heights[Wrap(py, image.Height) * image.Width + Wrap(px, image.Width)];
-                    };
-                    const float dx = (h(x + 1, y) - h(x - 1, y)) * p.NormalStrength;
-                    const float dy = (h(x, y + 1) - h(x, y - 1)) * p.NormalStrength;
-                    const Float3 n = Normalize({-dx, dy, 1});
-                    image.Pixels[static_cast<size_t>(y) * image.Width + x] = {n.X * 0.5f + 0.5f, n.Y * 0.5f + 0.5f,
-                                                                              n.Z * 0.5f + 0.5f, 1};
+                    int xPrev = x - 1;
+                    int xNext = x + 1;
+                    if (x == 0)
+                    {
+                        xPrev = lastX;
+                    }
+                    if (x == lastX)
+                    {
+                        xNext = 0;
+                    }
+                    const float dx = (rowCurr[xNext] - rowCurr[xPrev]) * p.NormalStrength;
+                    const float dy = (rowNext[x] - rowPrev[x]) * p.NormalStrength;
+                    const Float3 n = Normalize({-dx, dy, 1.0f});
+                    rowOut[x] = {n.X * 0.5f + 0.5f, n.Y * 0.5f + 0.5f, n.Z * 0.5f + 0.5f, 1.0f};
                 }
-            }
+            });
         }
         return image;
     }
@@ -431,17 +477,19 @@ namespace ProcStudio
         volume.Density.resize(n * n * n);
         TextureParams params = p;
         params.Tileable = true;
+        const float invExtent = 1.0f / static_cast<float>(n);
         ParallelFor(static_cast<int>(n), [&](int zi) {
             const size_t z = static_cast<size_t>(zi);
+            const float fz = (static_cast<float>(z) + 0.5f) * invExtent;
             for (size_t y = 0; y < n; ++y)
             {
+                const float fy = (static_cast<float>(y) + 0.5f) * invExtent;
+                float* rowDensity = volume.Density.data() + (z * n + y) * n;
                 for (size_t x = 0; x < n; ++x)
                 {
-                    const float fx = (x + 0.5f) / n;
-                    const float fy = (y + 0.5f) / n;
-                    const float fz = (z + 0.5f) / n;
+                    const float fx = (static_cast<float>(x) + 0.5f) * invExtent;
                     // 第 3 座標を格子軸として 2D スカラーを評価し、3 軸すべてでタイル化可能にする。
-                    volume.Density[(z * n + y) * n + x] = TextureScalar(params, fx, fy, fz, false);
+                    rowDensity[x] = TextureScalar(params, fx, fy, fz, false);
                 }
             }
         });

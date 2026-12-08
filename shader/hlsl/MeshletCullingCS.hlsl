@@ -1,48 +1,84 @@
 #include "MeshletCullingCommon.hlsli"
-[numthreads(64, 1, 1)] void main(uint3 id : SV_DispatchThreadID) {
-    uint index = id.x;
-    if (index >= min(Statistics.Load(0), Capacity))
+
+[numthreads(64, 1, 1)] void main(uint3 id : SV_DispatchThreadID)
+{
+    const uint index = id.x;
+    const uint candidateCount = min(Statistics.Load(0), Capacity);
+    uint4 item = uint4(0u, 0u, 0u, 0u);
+    bool active = index < candidateCount;
+    if (active)
     {
-        return;
+        item = Candidates[index];
+        if (item.z == 2u)
+        {
+            active = false;
+        }
     }
-    uint4 item = Candidates[index];
-    if (item.z == 2u)
+
+    uint frustumCulled = 0u;
+    uint coneCulled = 0u;
+    uint occlusionCulled = 0u;
+    bool visible = false;
+    uint vertexCount = 0u;
+    uint primitiveCount = 0u;
+    if (active)
     {
-        return;
+        const GPUInstanceData instance = Instances[item.x];
+        const InstanceCullCache cullCache = BuildInstanceCullCache(instance);
+        const MeshletBounds bounds = Bounds[item.y];
+        const float4 sphere = SphereWorldCached(bounds, instance, cullCache);
+        if (EnableFrustum != 0u && FrustumCull(sphere))
+        {
+            frustumCulled = 1u;
+            item.z = 3u;
+            Candidates[index] = item;
+        }
+        else if (ConeCullCached(bounds, sphere, instance, cullCache))
+        {
+            coneCulled = 1u;
+            item.z = 4u;
+            Candidates[index] = item;
+        }
+        else if (OcclusionCullCached(sphere, cullCache))
+        {
+            occlusionCulled = 1u;
+            item.z = 5u;
+            Candidates[index] = item;
+        }
+        else
+        {
+            visible = true;
+            item.z = 1u;
+            Candidates[index] = item;
+            const MeshletRecord meshlet = Meshlets[item.y];
+            vertexCount = meshlet.VertexCount;
+            primitiveCount = meshlet.PrimitiveCount;
+        }
     }
-    GPUInstanceData instance = Instances[item.x];
-    MeshletBounds bounds = Bounds[item.y];
-    float4 sphere = SphereWorld(bounds, instance);
-    if (EnableFrustum != 0 && FrustumCull(sphere))
+
+    // グローバル統計・可視リスト予約を Wave 単位で集約し、同一キャッシュラインへのアトミック競合を抑える。
+    StatWaveSum(16, frustumCulled);
+    StatWaveSum(20, coneCulled);
+    StatWaveSum(24, occlusionCulled);
+
+    const uint waveVisibleCount = WaveActiveCountBits(visible);
+    if (waveVisibleCount != 0u)
     {
-        Stat(16);
-        item.z = 3;
-        Candidates[index] = item;
-        return;
+        uint waveBase = 0u;
+        if (WaveIsFirstLane())
+        {
+            Statistics.InterlockedAdd(4, waveVisibleCount, waveBase);
+        }
+        waveBase = WaveReadLaneFirst(waveBase);
+        if (visible)
+        {
+            const uint target = waveBase + WavePrefixCountBits(visible);
+            if (target < Capacity)
+            {
+                Visible[target] = item.xy;
+            }
+        }
+        StatWaveSum(28, vertexCount);
+        StatWaveSum(32, primitiveCount);
     }
-    if (EnableCone != 0 && ConeCull(bounds, sphere, instance))
-    {
-        Stat(20);
-        item.z = 4;
-        Candidates[index] = item;
-        return;
-    }
-    if (OcclusionCull(sphere, instance))
-    {
-        Stat(24);
-        item.z = 5;
-        Candidates[index] = item;
-        return;
-    }
-    uint target;
-    Statistics.InterlockedAdd(4, 1, target);
-    if (target < Capacity)
-    {
-        Visible[target] = item.xy;
-    }
-    item.z = 1;
-    Candidates[index] = item;
-    MeshletRecord meshlet = Meshlets[item.y];
-    Stat(28, meshlet.VertexCount);
-    Stat(32, meshlet.PrimitiveCount);
 }

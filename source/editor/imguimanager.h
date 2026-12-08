@@ -385,6 +385,8 @@ class ImGuiManager
         Modified,
     };
     static EntityChangeState GetEntityChangeState(EntityID entity);
+    static void RefreshSceneChangeCache();
+    static size_t GetSceneChangeCount();
     static void CollectSceneChanges(vector<EntityID>& added, vector<EntityID>& modified, vector<string>& removed);
     static vector<string> GetModifiedComponents(EntityID entity);
     static bool RevertEntityToSaved(EntityID entity, const string& componentKey = {});

@@ -57,6 +57,7 @@ namespace GPUVisibility
             const char* Reason = "First frame";
             Visibility::Statistics Latest;
             bool HasSample = false;
+            D3D12_GPU_DESCRIPTOR_HANDLE FrameConstantsCbv{};
             vector<Visibility::VisibleInstanceData> DebugRecords;
         };
 
@@ -181,7 +182,7 @@ namespace GPUVisibility
             frame.Pending = false;
         }
 
-        void Bind(ID3D12GraphicsCommandList* list, ID3D12Resource* geometry)
+        void Bind(ID3D12GraphicsCommandList* list, ID3D12Resource* geometry, D3D12_GPU_DESCRIPTOR_HANDLE constantsCbv)
         {
             auto& data = Data();
             ID3D12DescriptorHeap* heap = FrameConstants::GetCbvHeap();
@@ -197,12 +198,7 @@ namespace GPUVisibility
             list->SetComputeRootUnorderedAccessView(6, Frame().Result.Resource()->GetGPUVirtualAddress());
             list->SetComputeRootUnorderedAccessView(7, data.History.Resource()->GetGPUVirtualAddress());
             list->SetComputeRootUnorderedAccessView(8, Frame().Counters.Resource()->GetGPUVirtualAddress());
-            const auto cbv = FrameConstants::AllocateTransientConstantBuffer(&data.Parameters, sizeof(data.Parameters));
-            if (!cbv.ptr)
-            {
-                throw runtime_error("GPU visibility transient constants exhausted");
-            }
-            list->SetComputeRootDescriptorTable(9, cbv);
+            list->SetComputeRootDescriptorTable(9, constantsCbv);
         }
     } // 名前空間
 
@@ -319,13 +315,16 @@ namespace GPUVisibility
         const bool viewChanged = memcmp(&state.PreviousView, &state.Parameters.View, sizeof(XMFLOAT4X4)) != 0;
         const bool projectionChanged =
             memcmp(&state.PreviousProjection, &state.Parameters.Projection, sizeof(XMFLOAT4X4)) != 0;
-        const XMMATRIX currentWorld = XMMatrixInverse(nullptr, view);
-        const XMMATRIX previousWorld = XMMatrixInverse(nullptr, XMLoadFloat4x4(&state.PreviousView));
-        const float translation =
-            state.HaveCamera ? XMVectorGetX(XMVector3Length(currentWorld.r[3] - previousWorld.r[3])) : 0;
-        const float direction =
-            state.HaveCamera ? XMVectorGetX(XMVector3Dot(currentWorld.r[2], previousWorld.r[2])) : 1;
-        state.Cut = !state.HaveCamera || state.PreviousCamera != camera || projectionChanged || translation > 10 ||
+        float translation = 0.0f;
+        float direction = 1.0f;
+        if (state.HaveCamera && viewChanged)
+        {
+            const XMMATRIX currentWorld = XMMatrixInverse(nullptr, view);
+            const XMMATRIX previousWorld = XMMatrixInverse(nullptr, XMLoadFloat4x4(&state.PreviousView));
+            translation = XMVectorGetX(XMVector3Length(currentWorld.r[3] - previousWorld.r[3]));
+            direction = XMVectorGetX(XMVector3Dot(currentWorld.r[2], previousWorld.r[2]));
+        }
+        state.Cut = !state.HaveCamera || state.PreviousCamera != camera || projectionChanged || translation > 10.0f ||
                     direction < 0.70710678f;
         if (state.Cut)
         {
@@ -413,6 +412,13 @@ namespace GPUVisibility
         state.Parameters.Width = float((max)(OcclusionCulling::GetWidth(), 1u));
         state.Parameters.Height = float((max)(OcclusionCulling::GetHeight(), 1u));
         state.Parameters.Mips = (max)(OcclusionCulling::GetMipCount(), 1u);
+        state.FrameConstantsCbv =
+            FrameConstants::AllocateTransientConstantBuffer(&state.Parameters, sizeof(state.Parameters));
+        if (!state.FrameConstantsCbv.ptr)
+        {
+            throw runtime_error("GPU visibility transient constants exhausted");
+        }
+        const D3D12_GPU_DESCRIPTOR_HANDLE constantsCbv = state.FrameConstantsCbv;
         graph.AddPass(
             "Visibility Counter Reset",
             [=](RenderGraph::PassBuilder& builder) {
@@ -448,9 +454,9 @@ namespace GPUVisibility
                     builder.Read(hierarchy, OcclusionCulling::ReadState());
                 }
             },
-            [geometryResource](ID3D12GraphicsCommandList* list) {
+            [geometryResource, constantsCbv](ID3D12GraphicsCommandList* list) {
                 RenderProfiler::ScopedEvent profile("Occlusion Culling", list);
-                Bind(list, geometryResource);
+                Bind(list, geometryResource, constantsCbv);
                 list->SetPipelineState(Data().OcclusionPSO.Get());
                 if (Data().Parameters.Slots)
                 {
@@ -468,9 +474,9 @@ namespace GPUVisibility
                     .ReadWrite(history, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
                     .ReadWrite(counters, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             },
-            [geometryResource](ID3D12GraphicsCommandList* list) {
+            [geometryResource, constantsCbv](ID3D12GraphicsCommandList* list) {
                 RenderProfiler::ScopedEvent profile("LOD Selection", list);
-                Bind(list, geometryResource);
+                Bind(list, geometryResource, constantsCbv);
                 list->SetPipelineState(Data().LODPSO.Get());
                 if (Data().Parameters.Slots)
                 {

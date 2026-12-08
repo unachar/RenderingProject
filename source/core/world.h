@@ -102,13 +102,37 @@ class World
 
     template <typename... T> static EntityView GetView()
     {
-        return Registry::GetEntitiesByType(ComponentTypeTraits<T>::value()...);
+        if constexpr (sizeof...(T) == 0)
+        {
+            return EntityView(nullptr);
+        }
+        else
+        {
+            static const uint32_t requiredMask = [] {
+                uint32_t mask = 0;
+                ((mask |= (ComponentTypeTraits<T>::value().Value < g_kMAX_COMPONENTS
+                               ? (1u << ComponentTypeTraits<T>::value().Value)
+                               : 0u)),
+                 ...);
+                return mask;
+            }();
+            if (requiredMask == 0)
+            {
+                return EntityView(nullptr);
+            }
+            static auto& cacheEntry = Registry::AcquireQueryCacheEntry(requiredMask);
+            uint64_t stamp = 0;
+            ((stamp = (std::max)(stamp, Registry::GetTypeVersion(ComponentTypeTraits<T>::value().Value))), ...);
+            return EntityView(Registry::GetCachedEntitiesDirect(cacheEntry, requiredMask, stamp));
+        }
     }
 
     // GetView<T...>() の結果が変わると値が変わる番号（結果から作ったものをキャッシュするときの鍵）
     template <typename... T> static uint64_t GetViewStamp()
     {
-        return Registry::GetQueryStamp(ComponentTypeTraits<T>::value()...);
+        uint64_t stamp = 0;
+        ((stamp = (std::max)(stamp, Registry::GetTypeVersion(ComponentTypeTraits<T>::value().Value))), ...);
+        return stamp;
     }
 
     static void Update();

@@ -25,6 +25,10 @@ class LumenSurfaceCache
     D3D12_GPU_VIRTUAL_ADDRESS ConstantsAddress(UINT frame) const;
     void BeginLighting(ID3D12GraphicsCommandList* commands);
     void Barrier(ID3D12GraphicsCommandList* commands) const;
+    void ClearBarrier(ID3D12GraphicsCommandList* commands) const;
+    void BoundsBarrier(ID3D12GraphicsCommandList* commands) const;
+    void CaptureBarrier(ID3D12GraphicsCommandList* commands) const;
+    void ProbeBarrier(ID3D12GraphicsCommandList* commands) const;
     void EndLighting(ID3D12GraphicsCommandList* commands);
 
     void NotifySceneChanged(UINT sequence)
@@ -53,13 +57,66 @@ class LumenSurfaceCache
     void Reset();
 
   private:
+    struct MappedUpload
+    {
+        ComPtr<ID3D12Resource> Resource;
+        void* Mapped = nullptr;
+        UINT64 Capacity = 0;
+
+        MappedUpload() = default;
+        MappedUpload(const MappedUpload&) = delete;
+        MappedUpload& operator=(const MappedUpload&) = delete;
+
+        MappedUpload(MappedUpload&& other) noexcept
+            : Resource(std::move(other.Resource)), Mapped(other.Mapped), Capacity(other.Capacity)
+        {
+            other.Mapped = nullptr;
+            other.Capacity = 0;
+        }
+
+        MappedUpload& operator=(MappedUpload&& other) noexcept
+        {
+            if (this != &other)
+            {
+                Release();
+                Resource = std::move(other.Resource);
+                Mapped = other.Mapped;
+                Capacity = other.Capacity;
+                other.Mapped = nullptr;
+                other.Capacity = 0;
+            }
+            return *this;
+        }
+
+        ~MappedUpload()
+        {
+            Release();
+        }
+
+        void Release()
+        {
+            if (Resource && Mapped != nullptr)
+            {
+                Resource->Unmap(0, nullptr);
+            }
+            Mapped = nullptr;
+            Capacity = 0;
+            Resource.Reset();
+        }
+    };
+
     struct Uploads
     {
-        ComPtr<ID3D12Resource> Map, Work, Parameters;
+        MappedUpload Map;
+        MappedUpload Work;
+        MappedUpload Parameters;
     };
 
     Lumen::Scheduler m_Scheduler{Capacity};
     Lumen::Schedule m_Schedule;
+    vector<Lumen::Input> m_Inputs;
+    vector<UINT> m_LookupSlots;
+    vector<XMUINT4> m_Work;
     array<Uploads, RendererState::g_kFRAME_COUNT> m_Frames;
     // 位置、法線、制限済みアルベド、発光、合計 E A/B、間接 E A/B
     array<ComPtr<ID3D12Resource>, 8> m_Atlases;

@@ -385,8 +385,8 @@ void RenderSystem::Draw(RenderPass renderPass, bool receivingPostProcessOnly)
         return;
     }
 
-    ScenePasses::BeginSpritePass();
-    // 内訳の計測：収集（マテリアル解決・PSO 検索・定数書き込み）と提出（コマンド記録）
+    // 実際に描画があるときだけ BeginSpritePass / BeginModelPass を呼び、
+    // 描画 0 件時のルート引数全バインドや GBuffer パス途中での Compute 割り込みを避ける。
     std::optional<RenderProfiler::ScopedEvent> collectProfile;
     collectProfile.emplace(drawDeferredOpaque ? "RenderSystem: Collect (opaque)" : "RenderSystem: Collect",
                            pCommandList);

@@ -1032,7 +1032,11 @@ void GPUDrivenRenderer::Prepare(RenderGraph& graph, RenderGraph::ResourceHandle 
         [bindCompute](ID3D12GraphicsCommandList* list) {
             RenderProfiler::ScopedEvent profile("Generate Indirect Commands", list);
             bindCompute(list, true);
-            list->Dispatch((Frame().Commands.Capacity() + 63) / 64, 1, 1);
+            const uint32_t maxPossibleCommands = (min)(Data().Slots, Frame().Commands.Capacity());
+            if (maxPossibleCommands > 0)
+            {
+                list->Dispatch((maxPossibleCommands + 63) / 64, 1, 1);
+            }
         });
     graph.AddPass(
         "GPU Driven overflow feedback",

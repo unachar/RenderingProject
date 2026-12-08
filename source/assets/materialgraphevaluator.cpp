@@ -253,6 +253,7 @@ namespace MaterialGraphEval
                 default:
                     break;
             }
+            const uint32_t inputBase = topology.InputOffset[index];
             for (size_t i = 0; i < node.InputPins.size(); ++i)
             {
                 // テクスチャに変換済みの Convert To Texture は入力（時間 / 位置）に依存しない
@@ -269,14 +270,12 @@ namespace MaterialGraphEval
                         continue;
                     }
                 }
-                const auto* link = graph.InputLink(node.InputPins[i]);
-                const auto* source = link ? graph.FindPinNode(link->SourcePin) : nullptr;
-                if (source)
+                const auto& inputSource = topology.Inputs[inputBase + i];
+                if (inputSource.Linked)
                 {
-                    const auto found = topology.Index.find(source->Id);
-                    if (found != topology.Index.end())
+                    if (inputSource.Node >= 0)
                     {
-                        value |= visit(found->second, depth + 1);
+                        value |= visit(static_cast<size_t>(inputSource.Node), depth + 1);
                     }
                 }
                 else
@@ -328,7 +327,16 @@ namespace MaterialGraphEval
     void Evaluator::Reset(const Context& context)
     {
         m_Context = context;
-        std::fill(m_Done.begin(), m_Done.end(), uint8_t{0});
+        // Advance a monotonic stamp instead of clearing m_Done for every evaluated pixel.
+        if (m_EvalStamp >= UINT32_MAX - 2u)
+        {
+            std::fill(m_Done.begin(), m_Done.end(), 0u);
+            m_EvalStamp = 2u;
+        }
+        else
+        {
+            m_EvalStamp += 2u;
+        }
     }
 
     Value Evaluator::Node(size_t index, int depth)
@@ -337,15 +345,17 @@ namespace MaterialGraphEval
         {
             return {};
         }
-        if (m_Done[index] == 1)
+        const uint32_t doneStamp = m_EvalStamp;
+        const uint32_t activeStamp = m_EvalStamp + 1u;
+        if (m_Done[index] == doneStamp)
         {
             return m_Memo[index];
         }
-        if (m_Done[index] == 2 || depth > 256)
+        if (m_Done[index] == activeStamp || depth > 256)
         {
             return {}; // 循環（通常は Connect で防がれる）
         }
-        m_Done[index] = 2;
+        m_Done[index] = activeStamp;
         Value result = Compute(m_Graph.Nodes[index], depth);
         for (float& v : result.V)
         {
@@ -355,7 +365,7 @@ namespace MaterialGraphEval
             }
         }
         m_Memo[index] = result;
-        m_Done[index] = 1;
+        m_Done[index] = doneStamp;
         return result;
     }
 

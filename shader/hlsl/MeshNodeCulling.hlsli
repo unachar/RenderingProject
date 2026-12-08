@@ -56,32 +56,81 @@ bool MeshNodeTriangleCulled(float4 a, float4 b, float4 c, float2 viewport, bool 
     return false;
 }
 
-// 三角形ごとに頂点を 3 つ持つ（共有しない）mesh node 用の詰め直し（1 スレッド = 三角形 1 枚、最大 128 スレッド）。
-// 残す三角形を三角形番号の順（決定的。描画順が変わらない）に詰め、出力の位置 slot と総数 total を返す。
-// 群内の全スレッドが一様な制御フローで呼ぶこと（内部でバリアを使う）。wave の並びには依存しない
-groupshared uint MeshNodeKeepMask[4];
+// 三角形または可視レコードの詰め直し（1 スレッド = 1 項目、最大 128 スレッド）。
+// 残す項目をスレッド番号の順（決定的。描画順が変わらない）に詰め、出力の位置 slot と総数 total を返す。
+// 群内の全スレッドが一様な制御フローで呼ぶこと。Wave 組み込み命令で共有メモリへのアトミック競合を排除する。
+groupshared uint MeshNodeWaveCounts[16];
+groupshared uint MeshNodeSlotMask[3];
+
+void MeshNodeCompactGroup(bool keep, uint lane, uint groupThreads, out uint slot, out uint total)
+{
+    const uint laneCount = WaveGetLaneCount();
+    const uint waveCount = (groupThreads + laneCount - 1u) / laneCount;
+    const uint localSlot = WavePrefixCountBits(keep);
+    const uint waveTotal = WaveActiveCountBits(keep);
+    if (waveCount <= 1u)
+    {
+        slot = localSlot;
+        total = waveTotal;
+        return;
+    }
+    const uint waveIndex = lane / laneCount;
+    if (WaveIsFirstLane())
+    {
+        MeshNodeWaveCounts[waveIndex] = waveTotal;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    uint prefix = 0u;
+    total = 0u;
+    for (uint wave = 0u; wave < waveCount; ++wave)
+    {
+        const uint count = MeshNodeWaveCounts[wave];
+        if (wave < waveIndex)
+        {
+            prefix += count;
+        }
+        total += count;
+    }
+    slot = prefix + localSlot;
+    // ループ内で連続呼び出しされても次回の書き込みが読み取りを追い越さないように同期する。
+    GroupMemoryBarrierWithGroupSync();
+}
 
 void MeshNodeCompact(bool keep, uint lane, out uint slot, out uint total)
 {
-    if (lane < 4)
+    MeshNodeCompactGroup(keep, lane, 128u, slot, total);
+}
+
+// グループ内で実際に存在するマテリアル区画（0..95）のビットマスクを収集する。
+// 専用 PSO が複数ある場合でも、存在する区画だけ詰め直しループを回せば済む。
+void MeshNodeGatherActiveSlots(bool active, uint slot, uint lane, out uint3 mask)
+{
+    if (lane < 3u)
     {
-        MeshNodeKeepMask[lane] = 0;
+        MeshNodeSlotMask[lane] = 0u;
     }
     GroupMemoryBarrierWithGroupSync();
-    if (keep)
+    const uint word = slot >> 5u;
+    const uint bit = active ? (1u << (slot & 31u)) : 0u;
+    const uint mask0 = WaveActiveBitOr(word == 0u ? bit : 0u);
+    const uint mask1 = WaveActiveBitOr(word == 1u ? bit : 0u);
+    const uint mask2 = WaveActiveBitOr(word == 2u ? bit : 0u);
+    if (WaveIsFirstLane())
     {
-        InterlockedOr(MeshNodeKeepMask[lane >> 5], 1u << (lane & 31u));
+        if (mask0 != 0u)
+        {
+            InterlockedOr(MeshNodeSlotMask[0], mask0);
+        }
+        if (mask1 != 0u)
+        {
+            InterlockedOr(MeshNodeSlotMask[1], mask1);
+        }
+        if (mask2 != 0u)
+        {
+            InterlockedOr(MeshNodeSlotMask[2], mask2);
+        }
     }
     GroupMemoryBarrierWithGroupSync();
-    const uint word = lane >> 5;
-    const uint below = (1u << (lane & 31u)) - 1u;
-    slot = countbits(MeshNodeKeepMask[word] & below);
-    total = 0;
-    [unroll] for (uint index = 0; index < 4; ++index)
-    {
-        const uint bits = countbits(MeshNodeKeepMask[index]);
-        slot += index < word ? bits : 0u;
-        total += bits;
-    }
+    mask = uint3(MeshNodeSlotMask[0], MeshNodeSlotMask[1], MeshNodeSlotMask[2]);
 }
 #endif

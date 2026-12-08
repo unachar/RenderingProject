@@ -519,7 +519,8 @@ bool MeshShaderPipeline::Draw(ID3D12GraphicsCommandList* commandList, const Geom
         return false;
     }
 
-    vector<D3D12_RESOURCE_BARRIER> barriers;
+    D3D12_RESOURCE_BARRIER barriers[2]{};
+    UINT barrierCount = 0;
     const auto addBarrier = [&](ID3D12Resource* resource, D3D12_RESOURCE_STATES state) {
         D3D12_HEAP_PROPERTIES heap{};
         if (resource && SUCCEEDED(resource->GetHeapProperties(&heap, nullptr)) && heap.Type == D3D12_HEAP_TYPE_UPLOAD)
@@ -529,15 +530,15 @@ bool MeshShaderPipeline::Draw(ID3D12GraphicsCommandList* commandList, const Geom
         if (resource && state != D3D12_RESOURCE_STATE_GENERIC_READ &&
             state != D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
         {
-            barriers.push_back(
-                CD3DX12_RESOURCE_BARRIER::Transition(resource, state, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE));
+            barriers[barrierCount++] =
+                CD3DX12_RESOURCE_BARRIER::Transition(resource, state, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         }
     };
     addBarrier(geometry.Vertices, geometry.VertexState);
     addBarrier(geometry.Indices, geometry.IndexState);
-    if (!barriers.empty())
+    if (barrierCount > 0)
     {
-        commandList->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
+        commandList->ResourceBarrier(barrierCount, barriers);
     }
     const bool visibilityPass = RendererSettings::GetComputeGBufferEnabled() && VisibilityBuffer::IsAvailable();
     commandList->SetPipelineState(visibilityPass ? g_PipelineState.Get() : g_GeometryPipelineState.Get());
@@ -585,13 +586,13 @@ bool MeshShaderPipeline::Draw(ID3D12GraphicsCommandList* commandList, const Geom
     {
         g_Statistics.CachedBoundsMeshlets += meshletCount;
     }
-    for (auto& barrier : barriers)
+    if (barrierCount > 0)
     {
-        swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
-    }
-    if (!barriers.empty())
-    {
-        commandList->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
+        for (UINT index = 0; index < barrierCount; ++index)
+        {
+            swap(barriers[index].Transition.StateBefore, barriers[index].Transition.StateAfter);
+        }
+        commandList->ResourceBarrier(barrierCount, barriers);
     }
     return true;
 }

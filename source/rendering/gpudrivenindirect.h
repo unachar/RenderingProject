@@ -501,10 +501,7 @@ class GpuDrivenIndirectDrawCache
         commandList->SetComputeRootShaderResourceView(6, GpuScene::InstanceBuffer()->GetGPUVirtualAddress());
         commandList->Dispatch((batch.CommandCount + 63) / 64, 1, 1);
 
-        D3D12_RESOURCE_BARRIER uavBarriers[2] = {CD3DX12_RESOURCE_BARRIER::UAV(batch.VisibleBuffer.Get()),
-                                                 CD3DX12_RESOURCE_BARRIER::UAV(batch.CountBuffer.Get())};
-        commandList->ResourceBarrier(_countof(uavBarriers), uavBarriers);
-
+        // Transitioning UAV -> INDIRECT_ARGUMENT already synchronizes prior UAV writes.
         D3D12_RESOURCE_BARRIER toIndirect[2] = {
             CD3DX12_RESOURCE_BARRIER::Transition(batch.VisibleBuffer.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                                                  D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT),

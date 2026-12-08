@@ -240,8 +240,9 @@ MGVM_END_CASE
 #if MGVM_WANT(MG_OP_ROTATE2)
 MGVM_CASE(MG_OP_ROTATE2)
     {
-        float s = sin(c.x);
-        float co = cos(c.x);
+        float s = 0.0f;
+        float co = 1.0f;
+        sincos(c.x, s, co);
         float2 delta = a.xy - b.xy;
         result = float4(b.xy + float2(delta.x * co - delta.y * s, delta.x * s + delta.y * co), 0, 0);
         break;
@@ -297,8 +298,11 @@ MGVM_END_CASE
 #endif
 #if MGVM_WANT(MG_OP_POSTERIZE)
 MGVM_CASE(MG_OP_POSTERIZE)
-        result = floor(a * max(b.x, 1)) / max(b.x, 1);
+    {
+        float steps = max(b.x, 1.0f);
+        result = floor(a * steps) * rcp(steps);
         break;
+    }
 MGVM_END_CASE
 #endif
 #if MGVM_WANT(MG_OP_HUESHIFT)
@@ -456,7 +460,10 @@ MGVM_CASE(MG_OP_ROTATEAXIS)
         float3 u = d.xyz - closest;
         float3 v = cross(axis, u);
         float angle = b.x * 6.28318531f;
-        result = float4(closest + u * cos(angle) + v * sin(angle) - d.xyz, 0);
+        float sinAngle = 0.0f;
+        float cosAngle = 1.0f;
+        sincos(angle, sinAngle, cosAngle);
+        result = float4(closest + u * cosAngle + v * sinAngle - d.xyz, 0);
         break;
     }
 MGVM_END_CASE
@@ -475,19 +482,23 @@ MGVM_CASE(MG_OP_PARALLAX_UV)
         int steps = (int)clamp(d.x, 8, 64);
         // 正面から見るほど（b.z = 接空間の視線の z 成分が 1 に近いほど）少ないステップで足りる。斜めでは指定のステップ数のまま
         steps = max(8, (int)lerp((float)steps, (float)steps * 0.25f, saturate(b.z)));
-        float2 delta = b.xy * clamp(c.x, 0, 0.2) / max(b.z, 0.1) / steps;
-        float previous = 0;
+        const float invSteps = rcp((float)steps);
+        const float2 delta = b.xy * clamp(c.x, 0.0f, 0.2f) * rcp(max(b.z, 0.1f)) * invSteps;
+        float previous = 0.0f;
+        float layerDepth = 0.0f;
+        float2 uv = a.xy;
         // 専用シェーダーで値が定数になっても展開しない（最大 65 回のサンプル + 早期終了。展開すると巨大になるだけ）
         [loop] for (int i = 0; i <= steps; ++i)
         {
-            float2 uv = a.xy - delta * i;
-            float difference = (float)i / steps - (1 - saturate(MGVM_Sample((uint)imm.x, uv, materialSampler).r));
-            if (difference >= 0)
+            const float difference = layerDepth - (1.0f - saturate(MGVM_Sample((uint)imm.x, uv, materialSampler).r));
+            if (difference >= 0.0f)
             {
-                result.xy = uv + delta * saturate(difference / max(difference - previous, 1e-5));
+                result.xy = uv + delta * saturate(difference * rcp(max(difference - previous, 1e-5f)));
                 break;
             }
             previous = difference;
+            layerDepth += invSteps;
+            uv -= delta;
         }
         break;
     }
@@ -548,7 +559,7 @@ MGVM_END_CASE
 MGVM_CASE(MG_OP_CONVERTNORMAL)
     {
         uint4 i1 = MGVM_ARGS1;
-        uint heap = (uint)imm.x;
+        Texture2D source = LoadMaterialTexture((uint)imm.x);
         int channel = (int)imm.y;
         bool invert = imm.z > 0.5f;
         float contrast = b.x;
@@ -556,22 +567,22 @@ MGVM_CASE(MG_OP_CONVERTNORMAL)
         float strength = d.x;
         float radius = max(R[i1.x].x, 1e-5f);
         float2 uv = a.xy;
-        float l = MGVM_ConvertTap(heap, uv + float2(-radius, 0), materialSampler, channel, invert, contrast, bias);
-        float rr = MGVM_ConvertTap(heap, uv + float2(radius, 0), materialSampler, channel, invert, contrast, bias);
-        float up = MGVM_ConvertTap(heap, uv + float2(0, -radius), materialSampler, channel, invert, contrast, bias);
-        float down = MGVM_ConvertTap(heap, uv + float2(0, radius), materialSampler, channel, invert, contrast, bias);
+        float l = MGVM_ConvertTapTexture(source, uv + float2(-radius, 0), materialSampler, channel, invert, contrast, bias);
+        float rr = MGVM_ConvertTapTexture(source, uv + float2(radius, 0), materialSampler, channel, invert, contrast, bias);
+        float up = MGVM_ConvertTapTexture(source, uv + float2(0, -radius), materialSampler, channel, invert, contrast, bias);
+        float down = MGVM_ConvertTapTexture(source, uv + float2(0, radius), materialSampler, channel, invert, contrast, bias);
         float dx = rr - l;
         float dy = down - up;
         if (imm.w > 0.5f)
         {
-            float lu = MGVM_ConvertTap(heap, uv + float2(-radius, -radius), materialSampler, channel, invert, contrast, bias);
-            float ru = MGVM_ConvertTap(heap, uv + float2(radius, -radius), materialSampler, channel, invert, contrast, bias);
-            float ld = MGVM_ConvertTap(heap, uv + float2(-radius, radius), materialSampler, channel, invert, contrast, bias);
-            float rd = MGVM_ConvertTap(heap, uv + float2(radius, radius), materialSampler, channel, invert, contrast, bias);
-            dx = ((ru - lu) + dx * 2 + (rd - ld)) * 0.25f;
-            dy = ((ld - lu) + dy * 2 + (rd - ru)) * 0.25f;
+            float lu = MGVM_ConvertTapTexture(source, uv + float2(-radius, -radius), materialSampler, channel, invert, contrast, bias);
+            float ru = MGVM_ConvertTapTexture(source, uv + float2(radius, -radius), materialSampler, channel, invert, contrast, bias);
+            float ld = MGVM_ConvertTapTexture(source, uv + float2(-radius, radius), materialSampler, channel, invert, contrast, bias);
+            float rd = MGVM_ConvertTapTexture(source, uv + float2(radius, radius), materialSampler, channel, invert, contrast, bias);
+            dx = ((ru - lu) + dx * 2.0f + (rd - ld)) * 0.25f;
+            dy = ((ld - lu) + dy * 2.0f + (rd - ru)) * 0.25f;
         }
-        result = float4(normalize(float3(-dx * strength, -dy * strength, 1)), 0);
+        result = float4(normalize(float3(-dx * strength, -dy * strength, 1.0f)), 0.0f);
         break;
     }
 MGVM_END_CASE
@@ -583,31 +594,44 @@ MGVM_CASE(MG_OP_SOLIDVOLUME)
         Texture2D source = LoadMaterialTexture((uint)imm.x);
         uint seed = MGVM_Seed(imm.y, imm.z);
         // 遠くでは細かいオクターブは寄与が小さく（振幅は 0.5^オクターブ）画素より細かくなるので、距離に応じて上限を下げる
-        float cameraDistance = length(input.WorldPos - input.CameraPos);
-        int octaveCap = cameraDistance > 60.0f ? 3 : (cameraDistance > 20.0f ? 4 : 6);
+        const float3 cameraDelta = input.WorldPos - input.CameraPos;
+        const float cameraDistanceSq = dot(cameraDelta, cameraDelta);
+        int octaveCap = 6;
+        if (cameraDistanceSq > 3600.0f)
+        {
+            octaveCap = 3;
+        }
+        else if (cameraDistanceSq > 400.0f)
+        {
+            octaveCap = 4;
+        }
         int octaves = clamp((int)b.x, 1, octaveCap);
         float3 p = a.xyz;
-        float4 sum = 0;
-        float norm = 0;
-        float amplitude = 1;
+        float sinAngle = 0.0f;
+        float cosAngle = 1.0f;
+        sincos(p.y * 6.28318531f, sinAngle, cosAngle);
+        const float baseSwing = round(c.x * 2.0f) * 0.5f;
+        float4 sum = 0.0f;
+        float norm = 0.0f;
+        float amplitude = 1.0f;
+        float scale = 1.0f;
         MGVM_LOOP for (int o = 0; o < octaves; ++o)
         {
-            float scale = (float)(1u << (uint)o);
             uint h = TextureNoise::Hash(seed + (uint)o * 977u);
-            float angle = p.y * 6.28318531f;
-            float swing = round(c.x * 2) * 0.5f / scale;
-            float ox = swing * cos(angle) + TextureNoise::Unit(h);
-            float oz = swing * sin(angle) + TextureNoise::Unit(TextureNoise::Hash(h));
+            float swing = baseSwing * amplitude;
+            float ox = swing * cosAngle + TextureNoise::Unit(h);
+            float oz = swing * sinAngle + TextureNoise::Unit(TextureNoise::Hash(h));
             float4 first = source.SampleLevel(materialSampler, float2(p.x * scale + ox, p.z * scale + oz), 0);
             float4 second = source.SampleLevel(materialSampler, float2(p.z * scale - oz + 0.37f, p.y * scale + ox), 0);
             sum += (first * 0.7f + second * 0.3f) * amplitude;
             norm += amplitude;
             amplitude *= 0.5f;
+            scale *= 2.0f;
         }
-        result = sum / max(norm, 1e-5f);
+        result = sum * rcp(max(norm, 1e-5f));
         if (imm.w > 0.5f)
         {
-            float gray = (result.r + result.g + result.b) / 3;
+            float gray = (result.r + result.g + result.b) * (1.0f / 3.0f);
             result = float4(gray, gray, gray, result.a);
         }
         break;
@@ -618,18 +642,57 @@ MGVM_END_CASE
 MGVM_CASE(MG_OP_SOLIDSTOCHASTIC)
     {
         // imm：テクスチャ, シード下位, シード上位, グレー
-        uint heap = (uint)imm.x;
+        Texture2D source = LoadMaterialTexture((uint)imm.x);
         uint seed = MGVM_Seed(imm.y, imm.z);
         float3 w = pow(abs(solidNormal) + 1e-5f, max(b.x, 0.01f));
-        w /= dot(w, 1);
+        w *= rcp(dot(w, 1.0f));
         float randomness = saturate(c.x);
         float3 p = a.xyz;
-        result = MGVM_HexSample(heap, p.yz, materialSampler, TextureNoise::Hash(seed), randomness) * w.x +
-                 MGVM_HexSample(heap, p.xz, materialSampler, TextureNoise::Hash(seed + 0x9E3779B9u), randomness) * w.y +
-                 MGVM_HexSample(heap, p.xy, materialSampler, TextureNoise::Hash(seed + 0x3C6EF372u), randomness) * w.z;
+#if defined(__SHADER_TARGET_STAGE) && defined(__SHADER_STAGE_PIXEL) && !defined(SHADER_VISIBILITY_RESOLVE) && \
+    !defined(MG_VM_STANDALONE)
+#if __SHADER_TARGET_STAGE == __SHADER_STAGE_PIXEL
+#define MGVM_STOCHASTIC_SKIP 1
+#endif
+#endif
+#ifdef MGVM_STOCHASTIC_SKIP
+        // Skip zero-weight projection axes uniformly across each 2x2 quad (up to 3x fewer hex taps).
+        const float3 quadWeight = max(max(w, QuadReadAcrossX(w)), max(QuadReadAcrossY(w), QuadReadAcrossDiagonal(w)));
+        const float2 dxYz = ddx(p.yz);
+        const float2 dyYz = ddy(p.yz);
+        const float2 dxXz = ddx(p.xz);
+        const float2 dyXz = ddy(p.xz);
+        const float2 dxXy = ddx(p.xy);
+        const float2 dyXy = ddy(p.xy);
+        float4 sampleX = 0.0f;
+        float4 sampleY = 0.0f;
+        float4 sampleZ = 0.0f;
+        [branch] if (quadWeight.x > 0.0f)
+        {
+            sampleX = MGVM_HexSampleGrad(source, p.yz, dxYz, dyYz, materialSampler, TextureNoise::Hash(seed), randomness);
+        }
+        [branch] if (quadWeight.y > 0.0f)
+        {
+            sampleY = MGVM_HexSampleGrad(source, p.xz, dxXz, dyXz, materialSampler,
+                                         TextureNoise::Hash(seed + 0x9E3779B9u), randomness);
+        }
+        [branch] if (quadWeight.z > 0.0f)
+        {
+            sampleZ = MGVM_HexSampleGrad(source, p.xy, dxXy, dyXy, materialSampler,
+                                         TextureNoise::Hash(seed + 0x3C6EF372u), randomness);
+        }
+        result = sampleX * w.x + sampleY * w.y + sampleZ * w.z;
+#undef MGVM_STOCHASTIC_SKIP
+#else
+        result = MGVM_HexSampleGrad(source, p.yz, float2(0.0f, 0.0f), float2(0.0f, 0.0f), materialSampler,
+                                    TextureNoise::Hash(seed), randomness) * w.x +
+                 MGVM_HexSampleGrad(source, p.xz, float2(0.0f, 0.0f), float2(0.0f, 0.0f), materialSampler,
+                                    TextureNoise::Hash(seed + 0x9E3779B9u), randomness) * w.y +
+                 MGVM_HexSampleGrad(source, p.xy, float2(0.0f, 0.0f), float2(0.0f, 0.0f), materialSampler,
+                                    TextureNoise::Hash(seed + 0x3C6EF372u), randomness) * w.z;
+#endif
         if (imm.w > 0.5f)
         {
-            float gray = (result.r + result.g + result.b) / 3;
+            float gray = (result.r + result.g + result.b) * (1.0f / 3.0f);
             result = float4(gray, gray, gray, result.a);
         }
         break;
@@ -640,8 +703,9 @@ MGVM_END_CASE
 MGVM_CASE(MG_OP_TRIPLANAR)
     {
         // imm：テクスチャ, グレー, サンプラー（1 = 法線）
+        Texture2D source = LoadMaterialTexture((uint)imm.x);
         float3 w = pow(abs(solidNormal) + 1e-5f, max(b.x, 0.01f));
-        w /= dot(w, 1);
+        w *= rcp(dot(w, 1.0f));
         float3 p = a.xyz;
 #if defined(__SHADER_TARGET_STAGE) && defined(__SHADER_STAGE_PIXEL) && !defined(SHADER_VISIBILITY_RESOLVE) && \
     !defined(MG_VM_STANDALONE)
@@ -661,15 +725,15 @@ MGVM_CASE(MG_OP_TRIPLANAR)
         float4 sampleX = 0, sampleY = 0, sampleZ = 0;
         [branch] if (quadWeight.x > 0)
         {
-            sampleX = SampleMaterialGradCommon(LoadMaterialTexture((uint)imm.x), materialSampler, p.yz, dxYz, dyYz);
+            sampleX = SampleMaterialGradCommon(source, materialSampler, p.yz, dxYz, dyYz);
         }
         [branch] if (quadWeight.y > 0)
         {
-            sampleY = SampleMaterialGradCommon(LoadMaterialTexture((uint)imm.x), materialSampler, p.xz, dxXz, dyXz);
+            sampleY = SampleMaterialGradCommon(source, materialSampler, p.xz, dxXz, dyXz);
         }
         [branch] if (quadWeight.z > 0)
         {
-            sampleZ = SampleMaterialGradCommon(LoadMaterialTexture((uint)imm.x), materialSampler, p.xy, dxXy, dyXy);
+            sampleZ = SampleMaterialGradCommon(source, materialSampler, p.xy, dxXy, dyXy);
         }
         result = sampleX * w.x + sampleY * w.y + sampleZ * w.z;
 #undef MGVM_TRIPLANAR_SKIP
@@ -680,7 +744,7 @@ MGVM_CASE(MG_OP_TRIPLANAR)
 #endif
         if (imm.y > 0.5f)
         {
-            float gray = (result.r + result.g + result.b) / 3;
+            float gray = (result.r + result.g + result.b) * (1.0f / 3.0f);
             result = float4(gray, gray, gray, result.a);
         }
         if ((uint)imm.z == 1u)

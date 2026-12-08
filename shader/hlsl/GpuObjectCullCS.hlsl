@@ -25,52 +25,74 @@ cbuffer ObjectCullConstants : register(b0)
     float2 Padding;
 };
 
-uint TestCamera(ObjectRecord record)
+uint TestCamera(uint objectIndex)
 {
-    uint flags = asuint(record.LocalCenter.w);
+    // Read flags first so unbounded objects skip loading the 64-byte World matrix.
+    const float4 localCenter = Objects[objectIndex].LocalCenter;
+    const uint flags = asuint(localCenter.w);
     if ((flags & 1u) == 0u)
     {
         return 1u; // 境界なし：常に描く（以前の CPU 判定と同じ）
     }
-    float3 center = mul(float4(record.LocalCenter.xyz, 1.0f), record.World).xyz;
-    float3 e = record.LocalExtents.xyz;
-    float3 extents = abs(record.World[0].xyz) * e.x + abs(record.World[1].xyz) * e.y + abs(record.World[2].xyz) * e.z;
+
+    const row_major float4x4 world = Objects[objectIndex].World;
+    const float4 localExtents = Objects[objectIndex].LocalExtents;
+    const float3 center = mul(float4(localCenter.xyz, 1.0f), world).xyz;
+    const float3 extents = abs(world[0].xyz) * localExtents.x +
+                           abs(world[1].xyz) * localExtents.y +
+                           abs(world[2].xyz) * localExtents.z;
+
     if ((Flags & 1u) != 0u)
     {
         [unroll] for (uint i = 0; i < 6; ++i)
         {
-            float distance = dot(Planes[i].xyz, center) + Planes[i].w;
-            float projected = dot(abs(Planes[i].xyz), extents);
+            const float distance = dot(Planes[i].xyz, center) + Planes[i].w;
+            const float projected = dot(abs(Planes[i].xyz), extents);
             if (distance < -projected)
             {
                 return 0u;
             }
         }
     }
-    const float objectDistance = record.LocalExtents.w;
+
+    const float objectDistance = localExtents.w;
     const bool hasObjectDistance = objectDistance > 0.0f && isfinite(objectDistance);
-    const float drawDistance = hasObjectDistance
-        ? (MaxDistance > 0.0f ? min(objectDistance, MaxDistance) : objectDistance)
-        : MaxDistance;
+    float drawDistance = MaxDistance;
     if (hasObjectDistance)
     {
-        const float3 offset = max(abs(center - CameraPositionPixelScale.xyz) - extents, 0.0f);
-        if (length(offset) > drawDistance)
+        if (MaxDistance > 0.0f)
+        {
+            drawDistance = min(objectDistance, MaxDistance);
+        }
+        else
+        {
+            drawDistance = objectDistance;
+        }
+    }
+
+    const float3 toCamera = center - CameraPositionPixelScale.xyz;
+    if (hasObjectDistance)
+    {
+        const float3 offset = max(abs(toCamera) - extents, 0.0f);
+        if (dot(offset, offset) > drawDistance * drawDistance)
         {
             return 0u;
         }
     }
+
     if ((Flags & 2u) != 0u || (!hasObjectDistance && drawDistance > 0.0f))
     {
-        float radius = length(extents);
-        float distance = length(center - CameraPositionPixelScale.xyz);
-        if (distance > radius)
+        const float radiusSq = dot(extents, extents);
+        const float distanceSq = dot(toCamera, toCamera);
+        if (distanceSq > radiusSq)
         {
+            const float radius = sqrt(radiusSq);
+            const float distance = sqrt(distanceSq);
             if (!hasObjectDistance && drawDistance > 0.0f && distance - radius > drawDistance)
             {
                 return 0u;
             }
-            if ((Flags & 2u) != 0u && radius * CameraPositionPixelScale.w / distance < MinPixels)
+            if ((Flags & 2u) != 0u && radius * CameraPositionPixelScale.w < MinPixels * distance)
             {
                 return 0u;
             }
@@ -79,17 +101,21 @@ uint TestCamera(ObjectRecord record)
     return 1u;
 }
 
-uint TestShadow(ObjectRecord record)
+uint TestShadow(uint objectIndex)
 {
-    uint flags = asuint(record.LocalCenter.w);
+    // Shadow culling only needs flags and the precomputed world-space bounding sphere.
+    const uint flags = asuint(Objects[objectIndex].LocalCenter.w);
     if ((flags & 2u) == 0u)
     {
         return 0u; // 影を落とさない物（以前の IsShadowCasterVisible と同じ）
     }
-    float4 center = float4(record.ShadowSphere.xyz, 1.0f);
+
+    const float4 shadowSphere = Objects[objectIndex].ShadowSphere;
+    const float4 center = float4(shadowSphere.xyz, 1.0f);
+    const float negativeRadius = -shadowSphere.w;
     [unroll] for (uint i = 0; i < 6; ++i)
     {
-        if (dot(Planes[i], center) < -record.ShadowSphere.w)
+        if (dot(Planes[i], center) < negativeRadius)
         {
             return 0u;
         }
@@ -97,12 +123,22 @@ uint TestShadow(ObjectRecord record)
     return 1u;
 }
 
-[numthreads(64, 1, 1)] void main(uint3 id : SV_DispatchThreadID) {
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
     if (id.x >= ObjectCount)
     {
         return;
     }
-    ObjectRecord record = Objects[id.x];
-    uint visible = Mode == 0u ? TestCamera(record) : TestShadow(record);
+
+    uint visible = 0u;
+    if (Mode == 0u)
+    {
+        visible = TestCamera(id.x);
+    }
+    else
+    {
+        visible = TestShadow(id.x);
+    }
     Predicates[OutputOffset + id.x] = uint2(visible, 0u);
 }

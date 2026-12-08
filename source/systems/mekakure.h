@@ -7,6 +7,7 @@
 //  2. 目の重ね描き：目・眉・まつ毛を深度だけ手前へずらして、マスク × 不透明度でシーンへ合成
 namespace Mekakure
 {
+    bool HasActiveTargets();
     void Render(ID3D12GraphicsCommandList* commandList, D3D12_CPU_DESCRIPTOR_HANDLE sceneRtv,
                 D3D12_CPU_DESCRIPTOR_HANDLE depthDsv, const D3D12_VIEWPORT& viewport, const D3D12_RECT& scissor);
     void Release();

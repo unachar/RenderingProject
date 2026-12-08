@@ -617,13 +617,28 @@ const char* EditorShell::Shortcut(const char* category, const char* label, const
     LoadKeymapOnce();
     if (!g_UserKeys.empty())
     {
-        const auto found = g_UserKeys.find(std::string(category) + "/" + label);
+        static std::string lookupKey;
+        lookupKey.clear();
+        if (category != nullptr)
+        {
+            lookupKey.append(category);
+        }
+        lookupKey.push_back('/');
+        if (label != nullptr)
+        {
+            lookupKey.append(label);
+        }
+        const auto found = g_UserKeys.find(lookupKey);
         if (found != g_UserKeys.end())
         {
             return found->second.c_str();
         }
     }
-    return fallback ? fallback : "";
+    if (fallback != nullptr)
+    {
+        return fallback;
+    }
+    return "";
 }
 
 void EditorShell::LoadKeymap()
@@ -1472,15 +1487,18 @@ void EditorShell::DrawToolbar()
     if (open)
     {
         ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(4.0f * scale, 4.0f * scale));
-        // ---- 左：保存 / 履歴 / 追加
-        if (ImGui::Button(EditorIcons::Label(EditorIcons::Save(), "保存").c_str()))
+        // ---- 左：保存 / 履歴 / 追加（毎フレームの std::string 確保を避けるためスタックバッファを使う）
+        char labelBuffer[96];
+        snprintf(labelBuffer, sizeof(labelBuffer), "%s  %s", EditorIcons::Save(), "保存");
+        if (ImGui::Button(labelBuffer))
         {
             SaveSceneAndReferences(false);
         }
         ImGui::SetItemTooltip("シーンを保存 (%s)", Shortcut("ファイル", "シーンを保存", "Ctrl+S"));
         ImGui::SameLine();
         ImGui::BeginDisabled(ImGuiManager::m_UndoStack.empty() && !ImGuiManager::m_HasPendingUndo);
-        if (ImGui::Button((std::string(EditorIcons::Undo()) + "##ToolbarUndo").c_str()))
+        snprintf(labelBuffer, sizeof(labelBuffer), "%s##ToolbarUndo", EditorIcons::Undo());
+        if (ImGui::Button(labelBuffer))
         {
             ImGuiManager::Undo();
         }
@@ -1488,7 +1506,8 @@ void EditorShell::DrawToolbar()
         ImGui::EndDisabled();
         ImGui::SameLine();
         ImGui::BeginDisabled(ImGuiManager::m_RedoStack.empty());
-        if (ImGui::Button((std::string(EditorIcons::Redo()) + "##ToolbarRedo").c_str()))
+        snprintf(labelBuffer, sizeof(labelBuffer), "%s##ToolbarRedo", EditorIcons::Redo());
+        if (ImGui::Button(labelBuffer))
         {
             ImGuiManager::Redo();
         }
@@ -1498,7 +1517,8 @@ void EditorShell::DrawToolbar()
         // 独自 QOL：選択履歴（戻る / 進む）
         EditorQol::DrawSelectionHistoryButtons();
         VerticalSeparator();
-        if (ImGui::Button((EditorIcons::Label(EditorIcons::Add(), "追加") + " ▾##ToolbarAdd").c_str()))
+        snprintf(labelBuffer, sizeof(labelBuffer), "%s  %s ▾##ToolbarAdd", EditorIcons::Add(), "追加");
+        if (ImGui::Button(labelBuffer))
         {
             ImGui::OpenPopup("##ToolbarAddMenu");
         }
@@ -1509,7 +1529,8 @@ void EditorShell::DrawToolbar()
             ImGui::EndPopup();
         }
         ImGui::SameLine();
-        if (ImGui::Button(EditorIcons::Label(EditorIcons::Search(), "コマンド").c_str()))
+        snprintf(labelBuffer, sizeof(labelBuffer), "%s  %s", EditorIcons::Search(), "コマンド");
+        if (ImGui::Button(labelBuffer))
         {
             OpenCommandPalette();
         }
@@ -1520,9 +1541,10 @@ void EditorShell::DrawToolbar()
         const bool paused = ProjectManager::IsPaused();
         const float buttonWidth = ImGui::GetFrameHeight() * 1.6f;
         // ▾ ボタンはアイコン幅＋左右パディングを確保して、グリフが見切れないようにする
-        const std::string optionsLabel = std::string(EditorIcons::ChevronDown()) + "##PlayOptions";
+        char optionsLabel[64];
+        snprintf(optionsLabel, sizeof(optionsLabel), "%s##PlayOptions", EditorIcons::ChevronDown());
         const float optionsWidth = (std::max)(ImGui::GetFrameHeight() * 1.1f,
-                                              ImGui::CalcTextSize(optionsLabel.c_str(), nullptr, true).x +
+                                              ImGui::CalcTextSize(optionsLabel, nullptr, true).x +
                                                   ImGui::GetStyle().FramePadding.x * 2.0f + 4.0f * scale);
         // 再生ボタン周りの余白（再生と▾は UE と同様に隣接、その後ろは広めに空ける）
         const float playGap = 10.0f * scale;    // ▾ と一時停止の間
@@ -1537,10 +1559,19 @@ void EditorShell::DrawToolbar()
         }
         {
             const ImVec4 green(0.20f, 0.62f, 0.32f, 1.0f);
-            ImGui::PushStyleColor(ImGuiCol_Text, playing && !paused ? ImVec4(1, 1, 1, 1) : green);
-            const std::string playLabel = std::string(EditorIcons::Play()) + "##ToolbarPlay";
-            if (ToggleButton(playLabel.c_str(), playing && !paused, playing ? "再開" : "再生 (Ctrl+P)",
-                             ImVec2(buttonWidth, 0.0f)))
+            ImVec4 playTextColor = green;
+            if (playing && !paused)
+            {
+                playTextColor = ImVec4(1, 1, 1, 1);
+            }
+            ImGui::PushStyleColor(ImGuiCol_Text, playTextColor);
+            snprintf(labelBuffer, sizeof(labelBuffer), "%s##ToolbarPlay", EditorIcons::Play());
+            const char* playTooltip = "再生 (Ctrl+P)";
+            if (playing)
+            {
+                playTooltip = "再開";
+            }
+            if (ToggleButton(labelBuffer, playing && !paused, playTooltip, ImVec2(buttonWidth, 0.0f)))
             {
                 if (!playing)
                 {
@@ -1555,7 +1586,7 @@ void EditorShell::DrawToolbar()
             // #12 再生オプション（UE の「︙」と同じ）
             ImGui::SameLine(0.0f, optionsGap);
             ImGui::BeginDisabled(playing);
-            if (ImGui::Button(optionsLabel.c_str(), ImVec2(optionsWidth, 0.0f)))
+            if (ImGui::Button(optionsLabel, ImVec2(optionsWidth, 0.0f)))
             {
                 ImGui::OpenPopup("##PlayOptionsPopup");
             }
@@ -1594,13 +1625,20 @@ void EditorShell::DrawToolbar()
             }
             ImGui::SameLine(0.0f, playGap);
             ImGui::BeginDisabled(!playing);
-            if (ToggleButton((std::string(EditorIcons::Pause()) + "##ToolbarPause").c_str(), paused, "一時停止 (Ctrl+Shift+P)", ImVec2(buttonWidth, 0.0f)))
+            snprintf(labelBuffer, sizeof(labelBuffer), "%s##ToolbarPause", EditorIcons::Pause());
+            if (ToggleButton(labelBuffer, paused, "一時停止 (Ctrl+Shift+P)", ImVec2(buttonWidth, 0.0f)))
             {
                 ProjectManager::TogglePause();
             }
             ImGui::SameLine(0.0f, buttonGap);
-            ImGui::PushStyleColor(ImGuiCol_Text, playing ? EditorPreferences::Error() : ImGui::GetStyleColorVec4(ImGuiCol_Text));
-            if (ImGui::Button((std::string(EditorIcons::Stop()) + "##ToolbarStop").c_str(), ImVec2(buttonWidth, 0.0f)))
+            ImVec4 stopTextColor = ImGui::GetStyleColorVec4(ImGuiCol_Text);
+            if (playing)
+            {
+                stopTextColor = EditorPreferences::Error();
+            }
+            ImGui::PushStyleColor(ImGuiCol_Text, stopTextColor);
+            snprintf(labelBuffer, sizeof(labelBuffer), "%s##ToolbarStop", EditorIcons::Stop());
+            if (ImGui::Button(labelBuffer, ImVec2(buttonWidth, 0.0f)))
             {
                 ProjectManager::Stop();
             }
@@ -1612,8 +1650,14 @@ void EditorShell::DrawToolbar()
             {
                 ImGui::SameLine(0.0f, buttonGap);
                 const bool ejected = ProjectManager::IsEjected();
-                if (ToggleButton(ejected ? "Possess##ToolbarEject" : "Eject##ToolbarEject", ejected,
-                                 ejected ? "プレイヤーのカメラに戻る (F8)" : "エディターカメラで自由に見回す (F8)"))
+                const char* ejectLabel = "Eject##ToolbarEject";
+                const char* ejectTooltip = "エディターカメラで自由に見回す (F8)";
+                if (ejected)
+                {
+                    ejectLabel = "Possess##ToolbarEject";
+                    ejectTooltip = "プレイヤーのカメラに戻る (F8)";
+                }
+                if (ToggleButton(ejectLabel, ejected, ejectTooltip))
                 {
                     ProjectManager::ToggleEject();
                 }
@@ -1627,10 +1671,10 @@ void EditorShell::DrawToolbar()
         }
 
         // ---- 右：表示切替 / 設定
-        const std::string lightText = EditorIcons::Label(EditorIcons::Sun(), "ライト");
-        const std::string prefsText = std::string(EditorIcons::Settings()) + "##ToolbarPrefs";
-        const char* lightLabel = lightText.c_str();
-        const char* prefsLabel = prefsText.c_str();
+        char lightLabel[64];
+        char prefsLabel[64];
+        snprintf(lightLabel, sizeof(lightLabel), "%s  %s", EditorIcons::Sun(), "ライト");
+        snprintf(prefsLabel, sizeof(prefsLabel), "%s##ToolbarPrefs", EditorIcons::Settings());
         const float rightWidth = ImGui::CalcTextSize(lightLabel).x + ImGui::CalcTextSize(prefsLabel, nullptr, true).x +
                                  ImGui::GetStyle().FramePadding.x * 4.0f + ImGui::GetStyle().ItemSpacing.x;
         const float rightX = ImGui::GetWindowWidth() - rightWidth - 8.0f * scale;
@@ -1732,19 +1776,22 @@ void EditorShell::DrawStatusBar()
                 ImGui::SetItemTooltip("%s", tooltip);
                 ImGui::SameLine(0.0f, 4.0f * scale);
             };
-            drawerButton((EditorIcons::Label(EditorIcons::Folder(), "コンテンツドロワー") + "##StatusDrawer").c_str(),
-                         "assets", "コンテンツブラウザーを下から一時表示 (Ctrl+Space)");
-            drawerButton((EditorIcons::Label(EditorIcons::ListView(), "出力ログ") + "##StatusLogDrawer").c_str(),
-                         "console", "出力ログを下から一時表示");
-            std::vector<EntityID> added;
-            std::vector<EntityID> modified;
-            std::vector<std::string> removed;
-            ImGuiManager::CollectSceneChanges(added, modified, removed);
-            const size_t changeCount = added.size() + modified.size() + removed.size();
+            char drawerLabel[96];
+            snprintf(drawerLabel, sizeof(drawerLabel), "%s  %s##StatusDrawer", EditorIcons::Folder(), "コンテンツドロワー");
+            drawerButton(drawerLabel, "assets", "コンテンツブラウザーを下から一時表示 (Ctrl+Space)");
+            snprintf(drawerLabel, sizeof(drawerLabel), "%s  %s##StatusLogDrawer", EditorIcons::ListView(), "出力ログ");
+            drawerButton(drawerLabel, "console", "出力ログを下から一時表示");
+            const size_t changeCount = ImGuiManager::GetSceneChangeCount();
             char changeLabel[64];
-            snprintf(changeLabel, sizeof(changeLabel), changeCount ? "● 変更 %zu##StatusChanges" : "変更なし##StatusChanges",
-                     changeCount);
-            if (changeCount)
+            if (changeCount > 0)
+            {
+                snprintf(changeLabel, sizeof(changeLabel), "● 変更 %zu##StatusChanges", changeCount);
+            }
+            else
+            {
+                snprintf(changeLabel, sizeof(changeLabel), "変更なし##StatusChanges");
+            }
+            if (changeCount > 0)
             {
                 ImGui::PushStyleColor(ImGuiCol_Text, EditorPreferences::Accent());
             }
@@ -1752,7 +1799,7 @@ void EditorShell::DrawStatusBar()
             {
                 EditorWorkspaceManager::Get().Registry().ShowEditorType("changes");
             }
-            if (changeCount)
+            if (changeCount > 0)
             {
                 ImGui::PopStyleColor();
             }
@@ -1787,7 +1834,7 @@ void EditorShell::DrawStatusBar()
         // #11 裏で動いている処理（シェーダーのコンパイル / ベイク / サムネイル生成など）
         BackgroundTasks::SetPolled("サムネイルの生成", AssetThumbnailManager::HasPendingVisibleAssets() ? 1 : 0);
         const auto tasks = BackgroundTasks::Snapshot();
-        std::string taskText;
+        char taskBuffer[160]{};
         if (!tasks.empty())
         {
             static const char* const kSpinner[] = {"◐", "◓", "◑", "◒"};
@@ -1797,33 +1844,62 @@ void EditorShell::DrawStatusBar()
             {
                 total += task.Count;
             }
-            taskText = std::string(kSpinner[frame]) + " " + tasks.front().Name;
             if (tasks.size() > 1 || total > 1)
             {
-                taskText += " ほか " + std::to_string(total - 1) + " 件";
+                snprintf(taskBuffer, sizeof(taskBuffer), "%s %s ほか %d 件", kSpinner[frame],
+                         tasks.front().Name.c_str(), total - 1);
+            }
+            else
+            {
+                snprintf(taskBuffer, sizeof(taskBuffer), "%s %s", kSpinner[frame], tasks.front().Name.c_str());
             }
         }
-        const float taskWidth = taskText.empty() ? 0.0f : ImGui::CalcTextSize(taskText.c_str()).x + 16.0f * scale;
+        float taskWidth = 0.0f;
+        if (taskBuffer[0] != '\0')
+        {
+            taskWidth = ImGui::CalcTextSize(taskBuffer).x + 16.0f * scale;
+        }
         const float statsWidth = ImGui::CalcTextSize(stats).x;
         const float fpsWidth = ImGui::CalcTextSize(fpsText).x;
         const float rightStart = ImGui::GetWindowWidth() - statsWidth - fpsWidth - taskWidth - 24.0f * scale;
 
-        // ---- 中央：最新ログ（クリックでコンソール）
-        std::string lastLog;
-        EditorShell::LogLevel lastLevel = EditorShell::LogLevel::Info;
-        uint32_t lastRepeat = 1;
+        // ---- 中央：最新ログ（リビジョンが変わったときだけ文字列を更新する）
+        static uint64_t cachedLogRevision = ~0ull;
+        static std::string cachedLogText;
+        static std::string cachedLogDisplayLine;
+        static EditorShell::LogLevel cachedLogLevel = EditorShell::LogLevel::Info;
         {
             std::lock_guard<std::recursive_mutex> lock(ImGuiManager::m_LogMutex);
-            if (!ImGuiManager::m_Logs.empty())
+            if (cachedLogRevision != ImGuiManager::m_LogRevision)
             {
-                lastLog = ImGuiManager::m_Logs.back().Text;
-                lastLevel = static_cast<EditorShell::LogLevel>(ImGuiManager::m_Logs.back().Level);
-                lastRepeat = ImGuiManager::m_Logs.back().Repeat;
+                cachedLogRevision = ImGuiManager::m_LogRevision;
+                if (ImGuiManager::m_Logs.empty())
+                {
+                    cachedLogText.clear();
+                    cachedLogDisplayLine.clear();
+                    cachedLogLevel = EditorShell::LogLevel::Info;
+                }
+                else
+                {
+                    const auto& latest = ImGuiManager::m_Logs.back();
+                    cachedLogText = latest.Text;
+                    cachedLogLevel = static_cast<EditorShell::LogLevel>(latest.Level);
+                    if (latest.Repeat > 1)
+                    {
+                        char repeatText[24];
+                        snprintf(repeatText, sizeof(repeatText), " (×%u)", latest.Repeat);
+                        cachedLogDisplayLine = cachedLogText + repeatText;
+                    }
+                    else
+                    {
+                        cachedLogDisplayLine = cachedLogText;
+                    }
+                }
             }
         }
         ImGui::SameLine(0.0f, 24.0f * scale);
         const float logWidth = rightStart - ImGui::GetCursorPosX() - 12.0f * scale;
-        if (!lastLog.empty() && logWidth > 80.0f * scale)
+        if (!cachedLogText.empty() && logWidth > 80.0f * scale)
         {
             const ImVec2 start = ImGui::GetCursorScreenPos();
             if (ImGui::InvisibleButton("##StatusLog", ImVec2(logWidth, ImGui::GetTextLineHeight())))
@@ -1832,21 +1908,22 @@ void EditorShell::DrawStatusBar()
                 EditorWindowRegistry::s_DrawerToggleClicked = true;
             }
             const bool hovered = ImGui::IsItemHovered();
-            ImGui::SetItemTooltip("%s\n(クリックで出力ログを開く)", lastLog.c_str());
+            ImGui::SetItemTooltip("%s\n(クリックで出力ログを開く)", cachedLogText.c_str());
             ImDrawList* draw = ImGui::GetWindowDrawList();
-            const ImVec4 color = EditorShell::LogLevelColor(lastLevel);
+            const ImVec4 color = EditorShell::LogLevelColor(cachedLogLevel);
             draw->PushClipRect(start, ImVec2(start.x + logWidth, start.y + ImGui::GetTextLineHeight()), true);
-            draw->AddText(start, ImGui::GetColorU32(color), EditorShell::LogLevelIcon(lastLevel));
-            char repeatText[24] = "";
-            if (lastRepeat > 1)
+            draw->AddText(start, ImGui::GetColorU32(color), EditorShell::LogLevelIcon(cachedLogLevel));
+            ImVec4 textColor = color;
+            if (hovered)
             {
-                snprintf(repeatText, sizeof(repeatText), " (×%u)", lastRepeat);
+                textColor = EditorPreferences::TextColor();
             }
-            const std::string line = lastLog + repeatText;
-            draw->AddText(ImVec2(start.x + 16.0f * scale, start.y),
-                          ImGui::GetColorU32(hovered ? EditorPreferences::TextColor()
-                                                     : (lastLevel == EditorShell::LogLevel::Info ? dim : color)),
-                          line.c_str());
+            else if (cachedLogLevel == EditorShell::LogLevel::Info)
+            {
+                textColor = dim;
+            }
+            draw->AddText(ImVec2(start.x + 16.0f * scale, start.y), ImGui::GetColorU32(textColor),
+                          cachedLogDisplayLine.c_str());
             draw->PopClipRect();
         }
 
@@ -1855,9 +1932,9 @@ void EditorShell::DrawStatusBar()
         {
             ImGui::SetCursorPosX(rightStart);
         }
-        if (!taskText.empty())
+        if (taskBuffer[0] != '\0')
         {
-            ImGui::TextColored(EditorPreferences::Accent(), "%s", taskText.c_str());
+            ImGui::TextColored(EditorPreferences::Accent(), "%s", taskBuffer);
             if (ImGui::IsItemHovered() && ImGui::BeginTooltip())
             {
                 ImGui::TextUnformatted("実行中の処理");

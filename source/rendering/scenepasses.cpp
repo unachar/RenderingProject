@@ -10,6 +10,11 @@
 #include "renderframe.h"
 #include "lightingresources.h"
 #include "materialbindings.h"
+#include "materialmanager.h"
+#include "materialsystem.h"
+#include "componentmanager.h"
+#include "editorvisibility.h"
+#include "world.h"
 #include "psomanager.h"
 #include "texturemanager.h"
 #include "renderersettings.h"
@@ -427,39 +432,113 @@ void ScenePasses::BeginEditorSceneOverlayPass()
 void ScenePasses::DrawForwardPlusTransparency()
 {
     RenderProfiler::ScopedEvent profile("Forward+ Transparency", m_CommandList.Get());
-    BeginHdrTransparentPass();
-    SystemManager::DrawSystem(RenderPass::TransparentScene, false);
-    EndHdrTransparentPass();
+
+    bool hasTransparentObjects = false;
+    bool hasRefractiveObjects = false;
+    for (EntityID entity : World::GetView<MaterialComponent>())
+    {
+        if (EditorVisibility::IsHidden(entity))
+        {
+            continue;
+        }
+        const bool hasModel = ComponentManager::HasComponent<StaticModelComponent>(entity) ||
+                              ComponentManager::HasComponent<AnimationModelComponent>(entity);
+        const bool hasMesh = ComponentManager::HasComponent<MeshComponent>(entity);
+        const bool has3DSprite = ComponentManager::HasComponent<SpriteComponent>(entity) &&
+                                 ComponentManager::GetComponentUnchecked<SpriteComponent>(entity).Is3D;
+        if (!hasModel && !hasMesh && !has3DSprite)
+        {
+            continue;
+        }
+        const auto& source = ComponentManager::GetComponentUnchecked<MaterialComponent>(entity);
+        const size_t slotCount = max(size_t(1), source.MaterialSlots.size());
+        for (size_t slot = 0; slot < slotCount; ++slot)
+        {
+            const MaterialComponent& resolved = MaterialManager::Resolve(source, slot);
+            if (!MaterialSystem::IsTransparentMaterial(resolved))
+            {
+                continue;
+            }
+            hasTransparentObjects = true;
+            if (resolved.Transmission > 0.001f)
+            {
+                hasRefractiveObjects = true;
+                break;
+            }
+        }
+        if (hasTransparentObjects && hasRefractiveObjects)
+        {
+            break;
+        }
+    }
+
+    const bool hasMekakureTargets = Mekakure::HasActiveTargets();
+    if (!hasTransparentObjects && !hasMekakureTargets)
+    {
+        // 半透明・メカクレのどちらも無いフレームは、不透明シーンのコピー・OIT クリア／合成・
+        // 深度バリア往復・各システム走査を丸ごとスキップする。
+        TransparencyEffects::MarkSkippedFrame();
+        return;
+    }
+
+    const bool needGlassRead = hasRefractiveObjects || hasMekakureTargets;
+    BeginHdrTransparentPass(hasTransparentObjects, hasRefractiveObjects, needGlassRead);
+    if (hasTransparentObjects)
+    {
+        SystemManager::DrawSystem(RenderPass::TransparentScene, false);
+    }
+    EndHdrTransparentPass(hasMekakureTargets, needGlassRead);
 }
 
-void ScenePasses::BeginHdrTransparentPass()
+void ScenePasses::BeginHdrTransparentPass(bool drawTransparentObjects, bool needRefractionCopy, bool needGlassRead)
 {
-    RenderTargets::ActivateTransparentCopy(m_CommandList.Get());
-    Raytracing::BeginGlassRead(m_CommandList.Get());
+    if (needRefractionCopy)
+    {
+        RenderTargets::ActivateTransparentCopy(m_CommandList.Get());
+    }
+    if (needGlassRead)
+    {
+        Raytracing::BeginGlassRead(m_CommandList.Get());
+    }
     m_UseLowResDepth = m_RenderMode == RenderMode::DEFERRED && m_LowResDepthBuffer != nullptr;
-    auto* depth = m_UseLowResDepth ? m_LowResDepthBuffer.Get() : m_DepthStencilBuffer.Get();
-    D3D12_RESOURCE_STATES depthState =
-        m_UseLowResDepth ? D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE : m_DepthStencilState;
-    auto depthBarrier = CD3DX12_RESOURCE_BARRIER::Transition(
-        depth, depthState,
-        static_cast<D3D12_RESOURCE_STATES>(D3D12_RESOURCE_STATE_DEPTH_READ |
-                                           D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE));
+    ID3D12Resource* depth = m_DepthStencilBuffer.Get();
+    D3D12_RESOURCE_STATES depthState = m_DepthStencilState;
+    if (m_UseLowResDepth)
+    {
+        depth = m_LowResDepthBuffer.Get();
+        depthState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    }
+    const D3D12_RESOURCE_STATES depthReadSrvState = static_cast<D3D12_RESOURCE_STATES>(
+        D3D12_RESOURCE_STATE_DEPTH_READ | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    auto depthBarrier = CD3DX12_RESOURCE_BARRIER::Transition(depth, depthState, depthReadSrvState);
     m_CommandList->ResourceBarrier(1, &depthBarrier);
     if (!m_UseLowResDepth)
     {
-        m_DepthStencilState = static_cast<D3D12_RESOURCE_STATES>(D3D12_RESOURCE_STATE_DEPTH_READ |
-                                                                 D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        m_DepthStencilState = depthReadSrvState;
     }
-    UINT depthIndex = m_UseLowResDepth ? g_kLOW_DEPTH_READ_DSV_INDEX : g_kFULL_DEPTH_READ_DSV_INDEX;
+    UINT depthIndex = g_kFULL_DEPTH_READ_DSV_INDEX;
+    if (m_UseLowResDepth)
+    {
+        depthIndex = g_kLOW_DEPTH_READ_DSV_INDEX;
+    }
     CD3DX12_CPU_DESCRIPTOR_HANDLE dsv(m_DsvHeap->GetCPUDescriptorHandleForHeapStart(), depthIndex,
                                       m_Device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV));
     m_IsDeferredGeometryPass = false;
     m_IsSceneColorForwardPass = true;
     // OIT はシーンの代わりに蓄積値と透過残率のターゲットをバインドし、
-    // レイトレース屈折用に不透明シーンもコピーする。
-    if (!TransparencyEffects::BeginTransparentPass(m_CommandList.Get(), GetRenderTarget(RenderTargetType::Scene).Get(),
-                                                   GetRenderTargetRtvHandle(RenderTargetType::Scene),
-                                                   m_TransparentSceneCopy.Get(), dsv))
+    // レイトレース屈折が必要なフレームだけ不透明シーンもコピーする。
+    bool oitBound = false;
+    if (drawTransparentObjects)
+    {
+        oitBound = TransparencyEffects::BeginTransparentPass(
+            m_CommandList.Get(), GetRenderTarget(RenderTargetType::Scene).Get(),
+            GetRenderTargetRtvHandle(RenderTargetType::Scene), m_TransparentSceneCopy.Get(), dsv, needRefractionCopy);
+    }
+    else
+    {
+        TransparencyEffects::MarkSkippedFrame();
+    }
+    if (!oitBound)
     {
         m_CommandList->OMSetRenderTargets(1, &GetRenderTargetRtvHandle(RenderTargetType::Scene), FALSE, &dsv);
     }
@@ -467,7 +546,7 @@ void ScenePasses::BeginHdrTransparentPass()
     m_CommandList->RSSetScissorRects(1, &m_ScissorRect);
 }
 
-void ScenePasses::EndHdrTransparentPass()
+void ScenePasses::EndHdrTransparentPass(bool runMekakure, bool glassReadActive)
 {
     if (TransparencyEffects::IsOitPassActive())
     {
@@ -476,16 +555,28 @@ void ScenePasses::EndHdrTransparentPass()
         RenderFrame::SetDescriptorHeap();
     }
     // メカクレ：半透明（OIT の合成を含む）の後、ガラス用のスキン頂点読み取りを終える前に重ねる。
+    if (runMekakure)
     {
         RenderProfiler::ScopedEvent profile("Mekakure", m_CommandList.Get());
-        const UINT depthIndex = m_UseLowResDepth ? g_kLOW_DEPTH_READ_DSV_INDEX : g_kFULL_DEPTH_READ_DSV_INDEX;
+        UINT depthIndex = g_kFULL_DEPTH_READ_DSV_INDEX;
+        if (m_UseLowResDepth)
+        {
+            depthIndex = g_kLOW_DEPTH_READ_DSV_INDEX;
+        }
         CD3DX12_CPU_DESCRIPTOR_HANDLE dsv(m_DsvHeap->GetCPUDescriptorHandleForHeapStart(), depthIndex,
                                           m_Device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV));
         Mekakure::Render(m_CommandList.Get(), GetRenderTargetRtvHandle(RenderTargetType::Scene), dsv, m_Viewport,
                          m_ScissorRect);
     }
-    Raytracing::EndGlassRead(m_CommandList.Get());
-    auto* depth = m_UseLowResDepth ? m_LowResDepthBuffer.Get() : m_DepthStencilBuffer.Get();
+    if (glassReadActive)
+    {
+        Raytracing::EndGlassRead(m_CommandList.Get());
+    }
+    ID3D12Resource* depth = m_DepthStencilBuffer.Get();
+    if (m_UseLowResDepth)
+    {
+        depth = m_LowResDepthBuffer.Get();
+    }
     auto barrier = CD3DX12_RESOURCE_BARRIER::Transition(
         depth,
         static_cast<D3D12_RESOURCE_STATES>(D3D12_RESOURCE_STATE_DEPTH_READ |
@@ -527,11 +618,12 @@ void ScenePasses::BeginScenePass()
     m_IsSceneColorForwardPass = true;
     m_UseLowResDepth = false;
 
+    D3D12_RESOURCE_BARRIER beginBarriers[g_kGEOMETRY_GBUFFER_COUNT + 2]{};
+    UINT beginBarrierCount = 0;
     if (m_DepthStencilState != D3D12_RESOURCE_STATE_DEPTH_WRITE)
     {
-        D3D12_RESOURCE_BARRIER depthBarrier = CD3DX12_RESOURCE_BARRIER::Transition(
+        beginBarriers[beginBarrierCount++] = CD3DX12_RESOURCE_BARRIER::Transition(
             m_DepthStencilBuffer.Get(), m_DepthStencilState, D3D12_RESOURCE_STATE_DEPTH_WRITE);
-        m_CommandList->ResourceBarrier(1, &depthBarrier);
         m_DepthStencilState = D3D12_RESOURCE_STATE_DEPTH_WRITE;
     }
 
@@ -546,20 +638,23 @@ void ScenePasses::BeginScenePass()
             const UINT visibilityIndex = static_cast<UINT>(GBufferType::VISIBILITY);
             if (!m_GBufferTargets[visibilityIndex])
             {
+                if (beginBarrierCount > 0)
+                {
+                    m_CommandList->ResourceBarrier(beginBarrierCount, beginBarriers);
+                }
                 m_IsDeferredGeometryPass = false;
                 return;
             }
-            D3D12_RESOURCE_BARRIER visibilityToRt = CD3DX12_RESOURCE_BARRIER::Transition(
+            beginBarriers[beginBarrierCount++] = CD3DX12_RESOURCE_BARRIER::Transition(
                 m_GBufferTargets[visibilityIndex].Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
                 D3D12_RESOURCE_STATE_RENDER_TARGET);
-            m_CommandList->ResourceBarrier(1, &visibilityToRt);
             if (m_UseLowResDepth)
             {
-                D3D12_RESOURCE_BARRIER depthBarrier = CD3DX12_RESOURCE_BARRIER::Transition(
+                beginBarriers[beginBarrierCount++] = CD3DX12_RESOURCE_BARRIER::Transition(
                     m_LowResDepthBuffer.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
                     D3D12_RESOURCE_STATE_DEPTH_WRITE);
-                m_CommandList->ResourceBarrier(1, &depthBarrier);
             }
+            m_CommandList->ResourceBarrier(beginBarrierCount, beginBarriers);
             const float clearVisibility[4] = {0.0f, 0.0f, 0.0f, 0.0f};
             m_CommandList->ClearRenderTargetView(m_GBufferRtvHandles[visibilityIndex], clearVisibility, 0, nullptr);
             CD3DX12_CPU_DESCRIPTOR_HANDLE dsvHandle;
@@ -580,28 +675,30 @@ void ScenePasses::BeginScenePass()
         {
             if (!m_GBufferTargets[i])
             {
+                if (beginBarrierCount > 0)
+                {
+                    m_CommandList->ResourceBarrier(beginBarrierCount, beginBarriers);
+                }
                 m_IsDeferredGeometryPass = false;
                 return;
             }
         }
 
-        D3D12_RESOURCE_BARRIER barriers[g_kGEOMETRY_GBUFFER_COUNT]{};
         for (UINT i = 0; i < g_kGEOMETRY_GBUFFER_COUNT; ++i)
         {
-            barriers[i] = CD3DX12_RESOURCE_BARRIER::Transition(m_GBufferTargets[i].Get(),
-                                                               D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-                                                               D3D12_RESOURCE_STATE_RENDER_TARGET);
+            beginBarriers[beginBarrierCount++] = CD3DX12_RESOURCE_BARRIER::Transition(
+                m_GBufferTargets[i].Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                D3D12_RESOURCE_STATE_RENDER_TARGET);
         }
 
         if (m_UseLowResDepth)
         {
-            D3D12_RESOURCE_BARRIER depthBarrier = CD3DX12_RESOURCE_BARRIER::Transition(
+            beginBarriers[beginBarrierCount++] = CD3DX12_RESOURCE_BARRIER::Transition(
                 m_LowResDepthBuffer.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
                 D3D12_RESOURCE_STATE_DEPTH_WRITE);
-            m_CommandList->ResourceBarrier(1, &depthBarrier);
         }
 
-        m_CommandList->ResourceBarrier(g_kGEOMETRY_GBUFFER_COUNT, barriers);
+        m_CommandList->ResourceBarrier(beginBarrierCount, beginBarriers);
 
         CD3DX12_CPU_DESCRIPTOR_HANDLE dsvHandle;
         if (m_UseLowResDepth)
@@ -631,10 +728,10 @@ void ScenePasses::BeginScenePass()
 
     m_IsDeferredGeometryPass = false;
 
-    D3D12_RESOURCE_BARRIER sceneBarrier = CD3DX12_RESOURCE_BARRIER::Transition(
+    beginBarriers[beginBarrierCount++] = CD3DX12_RESOURCE_BARRIER::Transition(
         GetRenderTarget(RenderTargetType::Scene).Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
         D3D12_RESOURCE_STATE_RENDER_TARGET);
-    m_CommandList->ResourceBarrier(1, &sceneBarrier);
+    m_CommandList->ResourceBarrier(beginBarrierCount, beginBarriers);
 
     CD3DX12_CPU_DESCRIPTOR_HANDLE dsvHandle(m_DsvHeap->GetCPUDescriptorHandleForHeapStart());
     m_CommandList->ClearRenderTargetView(GetRenderTargetRtvHandle(RenderTargetType::Scene), m_kSceneClearColor, 0,
@@ -901,13 +998,18 @@ void ScenePasses::EndVelocityBuffer()
     {
         return;
     }
+    D3D12_RESOURCE_BARRIER barriers[2]{};
+    UINT barrierCount = 0;
     if (g_VelocityDepthReadActive)
     {
         m_CommandList->OMSetRenderTargets(0, nullptr, FALSE, nullptr);
-        ID3D12Resource* depth = m_UseLowResDepth ? m_LowResDepthBuffer.Get() : m_DepthStencilBuffer.Get();
-        const auto restoreDepth = CD3DX12_RESOURCE_BARRIER::Transition(depth, D3D12_RESOURCE_STATE_DEPTH_READ,
-                                                                       D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-        m_CommandList->ResourceBarrier(1, &restoreDepth);
+        ID3D12Resource* depth = m_DepthStencilBuffer.Get();
+        if (m_UseLowResDepth)
+        {
+            depth = m_LowResDepthBuffer.Get();
+        }
+        barriers[barrierCount++] = CD3DX12_RESOURCE_BARRIER::Transition(depth, D3D12_RESOURCE_STATE_DEPTH_READ,
+                                                                        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
         if (!m_UseLowResDepth)
         {
             m_DepthStencilState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
@@ -915,13 +1017,15 @@ void ScenePasses::EndVelocityBuffer()
         g_VelocityDepthReadActive = false;
     }
     const UINT velocityIndex = static_cast<UINT>(GBufferType::VELOCITY);
-    if (!m_CommandList || !m_GBufferTargets[velocityIndex])
+    if (m_GBufferTargets[velocityIndex])
     {
-        return;
+        barriers[barrierCount++] = CD3DX12_RESOURCE_BARRIER::Transition(
+            m_GBufferTargets[velocityIndex].Get(), D3D12_RESOURCE_STATE_RENDER_TARGET,
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     }
-    D3D12_RESOURCE_BARRIER toVelocitySrv =
-        CD3DX12_RESOURCE_BARRIER::Transition(m_GBufferTargets[velocityIndex].Get(), D3D12_RESOURCE_STATE_RENDER_TARGET,
-                                             D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-    m_CommandList->ResourceBarrier(1, &toVelocitySrv);
+    if (barrierCount > 0)
+    {
+        m_CommandList->ResourceBarrier(barrierCount, barriers);
+    }
 }
 

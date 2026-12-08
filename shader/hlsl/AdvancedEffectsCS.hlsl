@@ -170,7 +170,7 @@ float TraceVisibility(float3 origin, float3 direction, float dist)
     ray.Direction = direction;
     ray.TMin = 0.02f;
     ray.TMax = max(dist, 0.03f);
-    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_FORCE_OPAQUE> query;
+    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> query;
     query.TraceRayInline(ShadowScene, RAY_FLAG_NONE, 0x01, ray);
     while (query.Proceed())
     {

@@ -27,5 +27,6 @@ class PrimitiveGeometry : protected RendererState
     static bool UploadVertices(EntityID entity, const vector<Vertex>& vertices,
                                std::shared_ptr<StaticMeshData> prebuiltMesh);
     // チャンク Plane 向けに空間分割されたメッシュレット / VG 階層（16×16 グリッド・64 リーフクラスター）を生成・共有する。
-    static bool EnsureChunkPlaneMeshlets(EntityID owner);
+    // 差し替えたときは true を返し、replaced に差し替える前の NaniteMesh を入れる（チャンクをやめたら戻すため）。
+    static bool EnsureChunkPlaneMeshlets(EntityID owner, std::shared_ptr<StaticMeshData>* replaced = nullptr);
 };

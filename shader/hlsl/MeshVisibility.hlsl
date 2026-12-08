@@ -122,10 +122,9 @@ bool ProjectMeshBoundsToHiZ(float3 center, float3 extents, float4x4 localToClip,
     return all(uvMinimum >= 0.0f) && all(uvMaximum < 1.0f) && all(uvMaximum >= uvMinimum);
 }
 
-bool MeshBoundsVisible(float3 center, float3 extents)
+bool MeshBoundsVisibleWithMatrices(float3 center, float3 extents, float4x4 localToClip, float4x4 previousLocalToClip)
 {
     const float frustumGuard = 1.02f;
-    const float4x4 localToClip = mul(mul(World, View), Projection);
     const float4 clipCenter = mul(float4(center, 1.0f), localToClip);
     const float4 clipAxisX = localToClip[0] * extents.x;
     const float4 clipAxisY = localToClip[1] * extents.y;
@@ -190,7 +189,6 @@ bool MeshBoundsVisible(float3 center, float3 extents)
     bool occludedByPrevious = false;
     if (PreviousHiZValid != 0u)
     {
-        const float4x4 previousLocalToClip = mul(PreviousWorld, PreviousViewProjection);
         if (ProjectMeshBoundsToHiZ(center, extents, previousLocalToClip, previousUvMin, previousUvMax, previousNearest))
         {
             occludedByPrevious = MeshObjectOccluded(PreviousHiZ, previousUvMin, previousUvMax, saturate(previousNearest));
@@ -235,6 +233,13 @@ bool MeshBoundsVisible(float3 center, float3 extents)
         return true;
     }
     return !MeshObjectOccluded(CurrentHiZ, currentUvMin, currentUvMax, saturate(currentNearest));
+}
+
+bool MeshBoundsVisible(float3 center, float3 extents)
+{
+    const float4x4 localToClip = mul(mul(World, View), Projection);
+    const float4x4 previousLocalToClip = mul(PreviousWorld, PreviousViewProjection);
+    return MeshBoundsVisibleWithMatrices(center, extents, localToClip, previousLocalToClip);
 }
 
 void CullMeshlet(uint meshlet, float3 low, float3 high)
@@ -294,13 +299,14 @@ float3 MeshletDebugColor(uint meshletIndex)
     return 0.18f + 0.82f * (float3(id & 255u, (id >> 8) & 255u, (id >> 16) & 255u) / 255.0f);
 }
 
-PSInput3D BuildMeshVertex(uint index, uint meshletIndex)
+PSInput3D BuildMeshVertexFast(uint index, uint meshletIndex, float4x4 worldView, float4x4 localToClip)
 {
     StaticVertex input = MeshVertices[index];
     PSInput3D output;
-    float4 worldPosition = mul(float4(input.Position, 1.0f), World);
-    float4 viewPosition = mul(worldPosition, View);
-    output.Position = mul(viewPosition, Projection);
+    const float4 localPosition = float4(input.Position, 1.0f);
+    const float4 worldPosition = mul(localPosition, World);
+    const float4 viewPosition = mul(localPosition, worldView);
+    output.Position = mul(localPosition, localToClip);
     output.Normal = normalize(mul(input.Normal, (float3x3)World));
     output.TexCoord = input.TexCoord;
     output.Diffuse = input.Diffuse;
@@ -313,6 +319,13 @@ PSInput3D BuildMeshVertex(uint index, uint meshletIndex)
     output.CameraPos = CameraPos;
     output.SniVector = (worldPosition.xyz - SniParams.xyz) / max(SniParams.w, 0.0001f) * step(0.0f, SniParams.w);
     return output;
+}
+
+PSInput3D BuildMeshVertex(uint index, uint meshletIndex)
+{
+    const float4x4 worldView = mul(World, View);
+    const float4x4 localToClip = mul(worldView, Projection);
+    return BuildMeshVertexFast(index, meshletIndex, worldView, localToClip);
 }
 
 #ifndef MESH_VISIBILITY_NODE
@@ -329,10 +342,15 @@ PSInput3D BuildMeshVertex(uint index, uint meshletIndex)
     {
         return;
     }
+    const float4x4 worldView = mul(World, View);
+    const float4x4 localToClip = mul(worldView, Projection);
     const uint outputBase = threadIndex * 3u;
-    outputVertices[outputBase + 0u] = BuildMeshVertex(LoadMeshIndex(firstIndex + outputBase + 0u), payload.MeshletIndex);
-    outputVertices[outputBase + 1u] = BuildMeshVertex(LoadMeshIndex(firstIndex + outputBase + 1u), payload.MeshletIndex);
-    outputVertices[outputBase + 2u] = BuildMeshVertex(LoadMeshIndex(firstIndex + outputBase + 2u), payload.MeshletIndex);
+    outputVertices[outputBase + 0u] =
+        BuildMeshVertexFast(LoadMeshIndex(firstIndex + outputBase + 0u), payload.MeshletIndex, worldView, localToClip);
+    outputVertices[outputBase + 1u] =
+        BuildMeshVertexFast(LoadMeshIndex(firstIndex + outputBase + 1u), payload.MeshletIndex, worldView, localToClip);
+    outputVertices[outputBase + 2u] =
+        BuildMeshVertexFast(LoadMeshIndex(firstIndex + outputBase + 2u), payload.MeshletIndex, worldView, localToClip);
     outputTriangles[threadIndex] = uint3(outputBase, outputBase + 1u, outputBase + 2u);
 }
 

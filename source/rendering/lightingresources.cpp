@@ -1971,7 +1971,8 @@ void LightingResources::UpdateLightConstantBuffer(float deferredLightStrength)
         {
             slotEnd = slotBegin;
         }
-        if (light.AffectsOpaque || light.AffectsForward || enableVolumetrics)
+        // タイル枠もボリューメトリックも使わないライトは LightInstanceBuilderCS の入力へ載せない。
+        if ((light.AffectsOpaque || light.AffectsForward) && slotEnd > slotBegin || enableVolumetrics)
         {
             LightInstanceBuilder::Input instance{};
             instance.TileBounds =

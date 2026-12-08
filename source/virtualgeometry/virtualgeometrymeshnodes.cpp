@@ -71,6 +71,7 @@ namespace VirtualGeometryMeshNodes
             UINT Entrypoint = UINT_MAX;
             ComPtr<ID3D12Resource> Backing;
             UINT64 BackingBytes = 0;
+            bool DispatchedOnce = false;
             std::vector<uint32_t> Materials;      // 区画 1.. のマテリアル（組み込めたもの）
             std::vector<ID3DBlob*> RequestedKey;  // 依頼した組（マテリアルと PS の対応）の識別
             std::vector<uint32_t> RequestedMaterials;
@@ -812,21 +813,50 @@ namespace VirtualGeometryMeshNodes
             stats.Reason = "Max selected clusters が振り分けノードの上限（4,194,240 = 131070 x 32 チャンク）を超えています（従来のマテリアルビンで描画）";
             return false;
         }
+        // 専用 PS の区画を組み込まない設定（既定）の mesh nodes は、すべてのマテリアルを汎用 PS で描くため、
+        // 描画時評価のグラフや超解像のリアルタイム計算を画素ごとに VM で解釈することになり、GPU 負荷が数倍になる
+        // （約 840 命令のグラフで GBuffer が 1.4 ms → 4.3 ms）。専用 PSO ができているマテリアルがあるフレームは、
+        // 専用 PSO で描ける従来のマテリアルビンに譲る（mesh nodes のステートオブジェクトの作り直しも起こさない）。
+        if (!state.Options.Specialization && !specialized.empty())
+        {
+            stats.Reason = "専用 PSO のマテリアルがあるため、従来のマテリアルビンで描画（Specialized pixel slots が無効）";
+            return false;
+        }
 
         // 不透明：専用 PSO の組が変わったら裏で作り直す（できるまでは今のグラフで描く。どの組でも結果は同じ）。
         // 起動直後は専用 PSO が次々にできるので、組が 30 フレーム変わらなくなってから作り直す
-        std::vector<SlotSource> slots = DesiredSlots(specialized);
-        std::vector<ID3DBlob*> desiredKey;
-        for (const auto& slot : slots)
-        {
-            desiredKey.push_back(slot.Pixel.Get());
-        }
-        state.StableFrames = desiredKey == state.DesiredKey ? state.StableFrames + 1 : 0;
-        state.DesiredKey = std::move(desiredKey);
         const auto& opaque = state.Graphs[Index(Variant::Opaque)];
-        if (!opaque || (!SameRequest(*opaque, slots) && state.StableFrames >= 30))
+        if (!state.Options.Specialization)
         {
-            RequestBuild(Variant::Opaque, std::move(slots));
+            if (!state.DesiredKey.empty())
+            {
+                state.DesiredKey.clear();
+                state.StableFrames = 0;
+            }
+            else
+            {
+                ++state.StableFrames;
+            }
+            if (!opaque || (!opaque->RequestedKey.empty() && state.StableFrames >= 30))
+            {
+                RequestBuild(Variant::Opaque, {});
+            }
+        }
+        else
+        {
+            std::vector<SlotSource> slots = DesiredSlots(specialized);
+            std::vector<ID3DBlob*> desiredKey;
+            desiredKey.reserve(slots.size());
+            for (const auto& slot : slots)
+            {
+                desiredKey.push_back(slot.Pixel.Get());
+            }
+            state.StableFrames = desiredKey == state.DesiredKey ? state.StableFrames + 1 : 0;
+            state.DesiredKey = std::move(desiredKey);
+            if (!opaque || (!SameRequest(*opaque, slots) && state.StableFrames >= 30))
+            {
+                RequestBuild(Variant::Opaque, std::move(slots));
+            }
         }
         if (!state.Graphs[Index(Variant::Velocity)])
         {
@@ -869,18 +899,38 @@ namespace VirtualGeometryMeshNodes
         // ここでは未作成・作り直しのメッシュレット用バリアントの作成だけを依頼する（裏でコンパイル）。
         // 専用 PSO の組が変わったら、VG と同じく組が 30 フレーム変わらなくなってから作り直す
         // （できるまでは今のグラフで描く。専用 PS を使わない汎用の区画でも結果は同じ）
-        std::vector<SlotSource> slots = DesiredSlots(specialized);
-        std::vector<ID3DBlob*> desiredKey;
-        for (const auto& slot : slots)
-        {
-            desiredKey.push_back(slot.Pixel.Get());
-        }
-        state.MeshletStableFrames = desiredKey == state.MeshletDesiredKey ? state.MeshletStableFrames + 1 : 0;
-        state.MeshletDesiredKey = std::move(desiredKey);
         const auto& opaque = state.Graphs[Index(Variant::MeshletOpaque)];
-        if (!opaque || (!SameRequest(*opaque, slots) && state.MeshletStableFrames >= 30))
+        if (!state.Options.Specialization)
         {
-            RequestBuild(Variant::MeshletOpaque, std::move(slots));
+            if (!state.MeshletDesiredKey.empty())
+            {
+                state.MeshletDesiredKey.clear();
+                state.MeshletStableFrames = 0;
+            }
+            else
+            {
+                ++state.MeshletStableFrames;
+            }
+            if (!opaque || (!opaque->RequestedKey.empty() && state.MeshletStableFrames >= 30))
+            {
+                RequestBuild(Variant::MeshletOpaque, {});
+            }
+        }
+        else
+        {
+            std::vector<SlotSource> slots = DesiredSlots(specialized);
+            std::vector<ID3DBlob*> desiredKey;
+            desiredKey.reserve(slots.size());
+            for (const auto& slot : slots)
+            {
+                desiredKey.push_back(slot.Pixel.Get());
+            }
+            state.MeshletStableFrames = desiredKey == state.MeshletDesiredKey ? state.MeshletStableFrames + 1 : 0;
+            state.MeshletDesiredKey = std::move(desiredKey);
+            if (!opaque || (!SameRequest(*opaque, slots) && state.MeshletStableFrames >= 30))
+            {
+                RequestBuild(Variant::MeshletOpaque, std::move(slots));
+            }
         }
         if (!state.Graphs[Index(Variant::MeshletVelocity)])
         {
@@ -977,15 +1027,33 @@ namespace VirtualGeometryMeshNodes
         }
         // 専用 PSO の組が変わったら、VG と同じく組が 30 フレーム変わらなくなってから作り直す
         // （できるまでは今のグラフで描く。専用 PS を使わない汎用の区画でも結果は同じ）
+        const auto& opaque = state.Graphs[Index(Variant::GpuDrivenOpaque)];
+        if (!state.Options.Specialization)
+        {
+            if (!state.GpuDrivenDesiredKey.empty())
+            {
+                state.GpuDrivenDesiredKey.clear();
+                state.GpuDrivenStableFrames = 0;
+            }
+            else
+            {
+                ++state.GpuDrivenStableFrames;
+            }
+            if (opaque && !opaque->RequestedKey.empty() && state.GpuDrivenStableFrames >= 30)
+            {
+                RequestBuild(Variant::GpuDrivenOpaque, {});
+            }
+            return;
+        }
         std::vector<SlotSource> slots = DesiredSlots(specialized);
         std::vector<ID3DBlob*> desiredKey;
+        desiredKey.reserve(slots.size());
         for (const auto& slot : slots)
         {
             desiredKey.push_back(slot.Pixel.Get());
         }
         state.GpuDrivenStableFrames = desiredKey == state.GpuDrivenDesiredKey ? state.GpuDrivenStableFrames + 1 : 0;
         state.GpuDrivenDesiredKey = std::move(desiredKey);
-        const auto& opaque = state.Graphs[Index(Variant::GpuDrivenOpaque)];
         if (opaque && !SameRequest(*opaque, slots) && state.GpuDrivenStableFrames >= 30)
         {
             RequestBuild(Variant::GpuDrivenOpaque, std::move(slots));
@@ -1025,12 +1093,13 @@ namespace VirtualGeometryMeshNodes
             return false;
         }
 
-        if (graph->Backing)
+        if (graph->Backing && graph->DispatchedOnce)
         {
             // 前の DispatchGraph が同じバッキングメモリを使い終えてから初期化する（続けて発行するときも同じ）
             const D3D12_RESOURCE_BARRIER barrier = CD3DX12_RESOURCE_BARRIER::UAV(graph->Backing.Get());
             graphList->ResourceBarrier(1, &barrier);
         }
+        graph->DispatchedOnce = true;
         if (initialize)
         {
             D3D12_SET_PROGRAM_DESC program{};

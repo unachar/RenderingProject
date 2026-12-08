@@ -26,6 +26,6 @@ class ScenePasses : protected RenderTargets
     static void EndVelocityBuffer();
 
   private:
-    static void BeginHdrTransparentPass();
-    static void EndHdrTransparentPass();
+    static void BeginHdrTransparentPass(bool drawTransparentObjects, bool needRefractionCopy, bool needGlassRead);
+    static void EndHdrTransparentPass(bool runMekakure, bool glassReadActive);
 };

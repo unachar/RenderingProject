@@ -40,25 +40,53 @@ class GpuObjectCulling final
     // メイン カメラのビュー。必ず PSO を設定する前に呼ぶ（初回はコンピュートを実行するため）。
     static int CameraView(ID3D12GraphicsCommandList* commandList)
     {
-        XMMATRIX view = XMMatrixIdentity(), projection = XMMatrixIdentity();
+        XMMATRIX view = XMMatrixIdentity();
+        XMMATRIX projection = XMMatrixIdentity();
         Camera::GetCameraMatrices(Camera::GetCameraEntity(), view, projection);
+        XMFLOAT4X4 viewMatrix{};
+        XMFLOAT4X4 projectionMatrix{};
+        XMStoreFloat4x4(&viewMatrix, view);
+        XMStoreFloat4x4(&projectionMatrix, projection);
+
+        const auto& settings = RenderCulling::GetSettings();
+        const uint32_t flags = (settings.ObjectFrustumCulling ? 1u : 0u) | (settings.ObjectSizeCulling ? 2u : 0u);
+        const uint32_t sceneHeight = (std::max)(GraphicsDevice::GetSceneHeight(), 1u);
+
+        auto& s = S();
+        if (s.ViewFrame == CurrentFrame() && s.CachedCameraView != kNoView &&
+            s.CachedCameraFlags == flags && s.CachedCameraMinPixels == settings.MinObjectPixels &&
+            s.CachedCameraMaxDistance == settings.MaxDrawDistance && s.CachedCameraHeight == sceneHeight &&
+            memcmp(&s.CachedCameraViewMatrix, &viewMatrix, sizeof(viewMatrix)) == 0 &&
+            memcmp(&s.CachedCameraProjectionMatrix, &projectionMatrix, sizeof(projectionMatrix)) == 0)
+        {
+            return s.CachedCameraView;
+        }
+
         const XMMATRIX viewProjection = view * projection;
-        XMFLOAT4X4 p;
-        XMStoreFloat4x4(&p, projection);
         XMFLOAT3 cameraPosition{};
         XMStoreFloat3(&cameraPosition, XMMatrixInverse(nullptr, view).r[3]);
-        const float height = static_cast<float>((std::max)(GraphicsDevice::GetSceneHeight(), 1u));
+        const float height = static_cast<float>(sceneHeight);
 
         ViewConstants constants{};
         ExtractPlanes(viewProjection, constants.Planes);
         constants.CameraPositionPixelScale = {cameraPosition.x, cameraPosition.y, cameraPosition.z,
-                                              0.5f * height * fabsf(p._22)};
+                                              0.5f * height * fabsf(projectionMatrix._22)};
         constants.Mode = 0;
-        const auto& settings = RenderCulling::GetSettings();
-        constants.Flags = (settings.ObjectFrustumCulling ? 1u : 0u) | (settings.ObjectSizeCulling ? 2u : 0u);
+        constants.Flags = flags;
         constants.MinPixels = settings.MinObjectPixels;
         constants.MaxDistance = settings.MaxDrawDistance;
-        return AcquireView(commandList, constants, true);
+        const int acquiredView = AcquireView(commandList, constants, true);
+        if (acquiredView != kNoView)
+        {
+            s.CachedCameraView = acquiredView;
+            s.CachedCameraViewMatrix = viewMatrix;
+            s.CachedCameraProjectionMatrix = projectionMatrix;
+            s.CachedCameraFlags = flags;
+            s.CachedCameraMinPixels = settings.MinObjectPixels;
+            s.CachedCameraMaxDistance = settings.MaxDrawDistance;
+            s.CachedCameraHeight = sceneHeight;
+        }
+        return acquiredView;
     }
 
     // 現在のシャドウパスのビュー（パス外・カリング不要なら kNoView）。PSO を設定する前に呼ぶ。
@@ -185,7 +213,10 @@ class GpuObjectCulling final
         s.Tried = false;
         s.Ready = false;
         s.Views.clear();
+        s.StagingRecords.clear();
         s.CpuVisible.clear();
+        s.CachedCameraView = kNoView;
+        s.LastReadbackPollFrame = UINT64_MAX;
     }
 
   private:
@@ -250,6 +281,15 @@ class GpuObjectCulling final
         UINT64 ActiveOffset = 0; // Begin で張った述語のバイトオフセット
         bool CameraReadbackQueued = false;
         UINT64 LatestReadbackFence = 0;
+        uint64_t LastReadbackPollFrame = UINT64_MAX;
+        int CachedCameraView = kNoView;
+        XMFLOAT4X4 CachedCameraViewMatrix{};
+        XMFLOAT4X4 CachedCameraProjectionMatrix{};
+        uint32_t CachedCameraFlags = 0;
+        float CachedCameraMinPixels = 0.0f;
+        float CachedCameraMaxDistance = 0.0f;
+        uint32_t CachedCameraHeight = 0;
+        vector<ObjectRecord> StagingRecords;
         vector<uint8_t> CpuVisible;
     };
 
@@ -413,29 +453,43 @@ class GpuObjectCulling final
         s.ViewFrame = frame;
         s.Views.clear();
         s.CameraReadbackQueued = false;
+        s.CachedCameraView = kNoView;
 
         FrameResources& resources = s.Frames[GraphicsDevice::GetFrameIndex() % RendererState::g_kFRAME_COUNT];
+        // Assemble ObjectRecords in cached system memory before streaming sequentially
+        // into write-combined upload memory to avoid scattered WC bus flushes.
+        if (!s.StagingRecords.empty())
+        {
+            memset(s.StagingRecords.data(), 0, sizeof(ObjectRecord) * s.StagingRecords.size());
+        }
         uint32_t count = 0;
         for (EntityID entity : World::GetView<TransformComponent>())
         {
-            count = (std::max)(count, static_cast<uint32_t>(entity) + 1u);
+            const uint32_t entityIndex = static_cast<uint32_t>(entity);
+            if (entityIndex >= kMaxEntities)
+            {
+                continue;
+            }
+            if (entityIndex >= s.StagingRecords.size())
+            {
+                const size_t grownSize = (std::min)(static_cast<size_t>(kMaxEntities),
+                                                    (std::max)(static_cast<size_t>(entityIndex) + 1u,
+                                                               s.StagingRecords.size() * 2u));
+                s.StagingRecords.resize(grownSize);
+            }
+            if (entityIndex + 1u > count)
+            {
+                count = entityIndex + 1u;
+            }
+            WriteRecord(entity, s.StagingRecords[entityIndex]);
         }
-        count = (std::min)(count, kMaxEntities);
         s.ObjectCount = count;
         s.Stride = (std::max)(count, 1u);
         if (count == 0)
         {
             return;
         }
-        memset(resources.Mapped, 0, sizeof(ObjectRecord) * count);
-        for (EntityID entity : World::GetView<TransformComponent>())
-        {
-            if (entity >= count)
-            {
-                continue;
-            }
-            WriteRecord(entity, resources.Mapped[entity]);
-        }
+        memcpy(resources.Mapped, s.StagingRecords.data(), sizeof(ObjectRecord) * count);
     }
 
     static void WriteRecord(EntityID entity, ObjectRecord& record)
@@ -593,6 +647,13 @@ class GpuObjectCulling final
         {
             return;
         }
+        const uint64_t currentFrame = CurrentFrame();
+        if (s.LastReadbackPollFrame == currentFrame)
+        {
+            return;
+        }
+        s.LastReadbackPollFrame = currentFrame;
+
         const UINT64 completed = GraphicsDevice::GetCompletedFence();
         FrameResources* newest = nullptr;
         for (auto& frame : s.Frames)
@@ -614,7 +675,7 @@ class GpuObjectCulling final
             return;
         }
         const auto* values = static_cast<const uint64_t*>(mapped);
-        s.CpuVisible.assign(newest->ReadbackCount, 1);
+        s.CpuVisible.resize(newest->ReadbackCount);
         for (uint32_t i = 0; i < newest->ReadbackCount; ++i)
         {
             s.CpuVisible[i] = values[i] != 0 ? 1 : 0;

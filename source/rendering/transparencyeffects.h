@@ -96,6 +96,7 @@ class TransparencyEffects final
     {
         s_Available = false;
         s_OitPass = false;
+        s_HasRevealageThisFrame = false;
         s_Accum.Reset();
         s_Reveal.Reset();
         s_RtvHeap.Reset();
@@ -123,9 +124,19 @@ class TransparencyEffects final
                RendererState::GetSceneColorFormat() == DXGI_FORMAT_R16G16B16A16_FLOAT;
     }
 
+    static void MarkSkippedFrame()
+    {
+        s_OitPass = false;
+        s_HasRevealageThisFrame = false;
+    }
+
     static ID3D12Resource* GetReactiveRevealage()
     {
-        return IsOitActive() ? s_Reveal.Get() : nullptr;
+        if (!IsOitActive() || !s_HasRevealageThisFrame)
+        {
+            return nullptr;
+        }
+        return s_Reveal.Get();
     }
 
     static bool IsRefractionActive()
@@ -137,15 +148,16 @@ class TransparencyEffects final
     // バインドした場合は true を返す（呼び出し側はシーンを再バインドしないこと）。
     static bool BeginTransparentPass(ID3D12GraphicsCommandList* commands, ID3D12Resource* scene,
                                      D3D12_CPU_DESCRIPTOR_HANDLE sceneRtv, ID3D12Resource* sceneCopy,
-                                     D3D12_CPU_DESCRIPTOR_HANDLE dsv)
+                                     D3D12_CPU_DESCRIPTOR_HANDLE dsv, bool needSceneCopy = true)
     {
         s_OitPass = false;
+        s_HasRevealageThisFrame = false;
         if (!commands || !scene)
         {
             return false;
         }
-        // 屈折用の不透明シーン（シーンターゲットと同じ大きさ・形式）。
-        if (IsRefractionActive() && sceneCopy && sceneCopy->GetDesc().Width == scene->GetDesc().Width &&
+        // 屈折用の不透明シーン（シーンターゲットと同じ大きさ・形式）。屈折対象が無いフレームはコピーを省く。
+        if (needSceneCopy && IsRefractionActive() && sceneCopy && sceneCopy->GetDesc().Width == scene->GetDesc().Width &&
             sceneCopy->GetDesc().Height == scene->GetDesc().Height &&
             sceneCopy->GetDesc().Format == scene->GetDesc().Format)
         {
@@ -181,6 +193,7 @@ class TransparencyEffects final
         // RT0 はシーン（OIT 以外のシェーダー）、RT1 は蓄積値、RT2 は透過残率。
         commands->OMSetRenderTargets(3, rtvs, FALSE, &dsv);
         s_OitPass = true;
+        s_HasRevealageThisFrame = true;
         return true;
     }
 
@@ -216,7 +229,9 @@ class TransparencyEffects final
   private:
     static constexpr UINT kSrvIndex = RendererState::g_kQUALITY_DESCRIPTOR_START + 3; // 蓄積値、透過残率
 
-    static inline bool s_Available = false, s_OitPass = false;
+    static inline bool s_Available = false;
+    static inline bool s_OitPass = false;
+    static inline bool s_HasRevealageThisFrame = false;
     static inline UINT s_Increment = 0, s_Width = 0, s_Height = 0;
     static inline ComPtr<ID3D12Device> s_Device;
     static inline ComPtr<ID3D12DescriptorHeap> s_EngineHeap, s_RtvHeap;

@@ -104,11 +104,60 @@ namespace
         bool Sharc = false;
     };
 
+    struct MappedUploadBuffer
+    {
+        ComPtr<ID3D12Resource> Resource;
+        void* Mapped = nullptr;
+        UINT64 Capacity = 0;
+
+        MappedUploadBuffer() = default;
+        MappedUploadBuffer(const MappedUploadBuffer&) = delete;
+        MappedUploadBuffer& operator=(const MappedUploadBuffer&) = delete;
+
+        MappedUploadBuffer(MappedUploadBuffer&& other) noexcept
+            : Resource(std::move(other.Resource)), Mapped(other.Mapped), Capacity(other.Capacity)
+        {
+            other.Mapped = nullptr;
+            other.Capacity = 0;
+        }
+
+        MappedUploadBuffer& operator=(MappedUploadBuffer&& other) noexcept
+        {
+            if (this != &other)
+            {
+                Release();
+                Resource = std::move(other.Resource);
+                Mapped = other.Mapped;
+                Capacity = other.Capacity;
+                other.Mapped = nullptr;
+                other.Capacity = 0;
+            }
+            return *this;
+        }
+
+        ~MappedUploadBuffer()
+        {
+            Release();
+        }
+
+        void Release()
+        {
+            if (Resource && Mapped != nullptr)
+            {
+                Resource->Unmap(0, nullptr);
+            }
+            Mapped = nullptr;
+            Capacity = 0;
+            Resource.Reset();
+        }
+    };
+
     struct FrameResources
     {
         ComPtr<ID3D12Resource> DisabledLumen;
         ComPtr<ID3D12DescriptorHeap> Heap;
-        ComPtr<ID3D12Resource> Meshes, Lights, Emitters, Constants, Noisy, Result, GiNoisy, GiResult;
+        MappedUploadBuffer Meshes, Lights, Emitters, Constants;
+        ComPtr<ID3D12Resource> Noisy, Result, GiNoisy, GiResult;
         // このフレームスロットのフェンスが完了するまで、参照するリソースを保持する。
         vector<RaytracingGeometry> Geometry;
 
@@ -125,6 +174,8 @@ namespace
 
         vector<DescriptorRecord> Descriptors;
         UINT Width = 0, Height = 0;
+        bool LumenDescriptorsInitialized = false;
+        bool LumenDescriptorsActive = false;
     };
 
     ComPtr<ID3D12Device> g_Device;
@@ -224,6 +275,40 @@ namespace
         return CD3DX12_GPU_DESCRIPTOR_HANDLE(heap->GetGPUDescriptorHandleForHeapStart(), index, g_Increment);
     }
 
+    bool EnsureMappedUpload(MappedUploadBuffer& buffer, UINT64 bytes)
+    {
+        const UINT64 requiredBytes = (std::max)(bytes, 256ull);
+        if (buffer.Resource && buffer.Mapped != nullptr && buffer.Capacity >= requiredBytes)
+        {
+            return true;
+        }
+        buffer.Release();
+        const auto heap = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_UPLOAD);
+        const auto desc = CD3DX12_RESOURCE_DESC::Buffer(requiredBytes);
+        if (FAILED(g_Device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+                                                     D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                                     IID_PPV_ARGS(&buffer.Resource))))
+        {
+            return false;
+        }
+        D3D12_RANGE noRead{0, 0};
+        if (FAILED(buffer.Resource->Map(0, &noRead, &buffer.Mapped)))
+        {
+            buffer.Release();
+            return false;
+        }
+        buffer.Capacity = requiredBytes;
+        return true;
+    }
+
+    void WriteMappedUpload(const MappedUploadBuffer& buffer, const void* data, size_t bytes)
+    {
+        if (bytes != 0)
+        {
+            memcpy(buffer.Mapped, data, bytes);
+        }
+    }
+
     bool EnsureUpload(ComPtr<ID3D12Resource>& resource, UINT64 bytes)
     {
         if (resource && resource->GetDesc().Width >= bytes)
@@ -252,11 +337,22 @@ namespace
 
     void HashEmission(uint64_t& signature, const void* data, size_t bytes)
     {
+        // 8 バイト単位でミキシングしてフレームごとのシーンハッシュ計算を高速化する。
         const auto* values = static_cast<const uint8_t*>(data);
-        for (size_t index = 0; index < bytes; ++index)
+        size_t offset = 0;
+        while (offset + sizeof(uint64_t) <= bytes)
         {
-            signature ^= values[index];
+            uint64_t word = 0;
+            memcpy(&word, values + offset, sizeof(uint64_t));
+            signature ^= word;
             signature *= 1099511628211ull;
+            offset += sizeof(uint64_t);
+        }
+        while (offset < bytes)
+        {
+            signature ^= values[offset];
+            signature *= 1099511628211ull;
+            ++offset;
         }
     }
 
@@ -312,8 +408,10 @@ namespace
                 return false;
             }
             frame.Descriptors.clear(); // 新しいヒープは中身が空
+            frame.LumenDescriptorsInitialized = false;
+            frame.LumenDescriptorsActive = false;
         }
-        if (!EnsureUpload(frame.Constants, 512))
+        if (!EnsureMappedUpload(frame.Constants, 512))
         {
             return false;
         }
@@ -739,6 +837,28 @@ namespace
         const auto barrier = CD3DX12_RESOURCE_BARRIER::Transition(resource, before, after);
         commands->ResourceBarrier(1, &barrier);
     }
+
+    void TransitionPair(ID3D12GraphicsCommandList* commands, ID3D12Resource* first, D3D12_RESOURCE_STATES firstBefore,
+                        D3D12_RESOURCE_STATES firstAfter, ID3D12Resource* second, D3D12_RESOURCE_STATES secondBefore,
+                        D3D12_RESOURCE_STATES secondAfter)
+    {
+        D3D12_RESOURCE_BARRIER barriers[2];
+        UINT count = 0;
+        if (first && firstBefore != firstAfter)
+        {
+            barriers[count] = CD3DX12_RESOURCE_BARRIER::Transition(first, firstBefore, firstAfter);
+            ++count;
+        }
+        if (second && secondBefore != secondAfter)
+        {
+            barriers[count] = CD3DX12_RESOURCE_BARRIER::Transition(second, secondBefore, secondAfter);
+            ++count;
+        }
+        if (count != 0)
+        {
+            commands->ResourceBarrier(count, barriers);
+        }
+    }
 } // 名前空間
 
 bool RayReflections::Initialize(ID3D12Device* device, ID3D12DescriptorHeap* engineHeap, UINT increment)
@@ -1094,22 +1214,33 @@ bool RayReflections::Execute(ID3D12GraphicsCommandList* commands, ID3D12Resource
     RayTelemetry::Data().RecordProvider(RayTelemetry::Radiance, instrumented);
     frame.Geometry = geometry;
     const UINT count = static_cast<UINT>((min)(geometry.size(), static_cast<size_t>(kMaximumMeshes)));
-    vector<MeshConstants> meshes(count);
-    vector<UINT> emitters;
-    unordered_map<ID3D12Resource*, D3D12_RESOURCE_STATES> sampledResources;
-    sampledResources.reserve(count / 2 + 16);
+    static vector<MeshConstants> meshes;
+    static vector<UINT> emitters;
+    static unordered_map<ID3D12Resource*, D3D12_RESOURCE_STATES> sampledResources;
+    static vector<D3D12_RESOURCE_BARRIER> enterBarriers;
+    static vector<D3D12_RESOURCE_BARRIER> exitBarriers;
+    meshes.resize(count);
+    emitters.clear();
+    sampledResources.clear();
+    if (sampledResources.bucket_count() < count / 2 + 16)
+    {
+        sampledResources.reserve(count / 2 + 16);
+    }
+    const auto trackSampledResource = [&](ID3D12Resource* resource, D3D12_RESOURCE_STATES state) {
+        if (resource && (state & D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE) == 0)
+        {
+            sampledResources.emplace(resource, state);
+        }
+    };
     if (frame.Descriptors.size() < count)
     {
         frame.Descriptors.resize(count);
     }
-    sampledResources.emplace(depth, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-    sampledResources.emplace(normal, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-    sampledResources.emplace(material, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    trackSampledResource(depth, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    trackSampledResource(normal, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    trackSampledResource(material, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     ID3D12Resource* velocity = RenderTargets::GetGBufferResource(GBufferType::VELOCITY);
-    if (velocity)
-    {
-        sampledResources.emplace(velocity, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-    }
+    trackSampledResource(velocity, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     for (UINT i = 0; i < count; ++i)
     {
         const auto& geometry = frame.Geometry[i];
@@ -1160,20 +1291,14 @@ bool RayReflections::Execute(ID3D12GraphicsCommandList* commands, ID3D12Resource
             TextureSrv(geometry.EmissionTexture.Get(), Cpu(frame.Heap.Get(), kEmissionDescriptors + i),
                        geometry.EmissionResidentMip);
         }
-        if (geometry.EmissionTexture)
-        {
-            sampledResources.emplace(geometry.EmissionTexture.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-        }
+        trackSampledResource(geometry.EmissionTexture.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
         const UINT heightMip = static_cast<UINT>(geometry.HeightResidentMip);
         if (!record.Valid || record.Height.Get() != geometry.HeightTexture.Get() || record.HeightMip != heightMip)
         {
             TextureSrv(geometry.HeightTexture.Get(), Cpu(frame.Heap.Get(), kHeightDescriptors + i),
                        geometry.HeightResidentMip);
         }
-        if (geometry.HeightTexture)
-        {
-            sampledResources.emplace(geometry.HeightTexture.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-        }
+        trackSampledResource(geometry.HeightTexture.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
         if (!record.Valid || record.Vertices.Get() != geometry.Vertices.Get())
         {
             BufferSrv(geometry.Vertices.Get(), Cpu(frame.Heap.Get(), kVertexDescriptors + i));
@@ -1194,10 +1319,7 @@ bool RayReflections::Execute(ID3D12GraphicsCommandList* commands, ID3D12Resource
                 TextureSrv(nullptr, Cpu(frame.Heap.Get(), kTextureDescriptors + i));
             }
         }
-        if (geometry.Texture)
-        {
-            sampledResources.emplace(geometry.Texture.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-        }
+        trackSampledResource(geometry.Texture.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
         record.Vertices = geometry.Vertices;
         record.Indices = geometry.Indices;
         record.Texture = geometry.Texture;
@@ -1207,25 +1329,26 @@ bool RayReflections::Execute(ID3D12GraphicsCommandList* commands, ID3D12Resource
         record.TextureMip = textureMip;
         record.EmissionMip = emissionMip;
         record.Valid = true;
-        sampledResources.emplace(geometry.Vertices.Get(), geometry.VertexState);
-        if (geometry.Indices)
-        {
-            sampledResources.emplace(geometry.Indices.Get(), geometry.IndexState);
-        }
+        trackSampledResource(geometry.Vertices.Get(), geometry.VertexState);
+        trackSampledResource(geometry.Indices.Get(), geometry.IndexState);
     }
-    if (!EnsureUpload(frame.Meshes, meshes.size() * sizeof(MeshConstants)) ||
-        !Upload(frame.Meshes.Get(), meshes.data(), meshes.size() * sizeof(MeshConstants)))
+    if (!EnsureMappedUpload(frame.Meshes, meshes.size() * sizeof(MeshConstants)))
     {
         return false;
     }
-    if (!EnsureUpload(frame.Emitters, (max)(size_t(4), emitters.size() * sizeof(UINT))) ||
-        (!emitters.empty() && !Upload(frame.Emitters.Get(), emitters.data(), emitters.size() * sizeof(UINT))))
+    WriteMappedUpload(frame.Meshes, meshes.data(), meshes.size() * sizeof(MeshConstants));
+    if (!EnsureMappedUpload(frame.Emitters, (max)(size_t(4), emitters.size() * sizeof(UINT))))
     {
         return false;
     }
+    WriteMappedUpload(frame.Emitters, emitters.data(), emitters.size() * sizeof(UINT));
     FrameConstants constants;
-    vector<ReflectionLight> lights;
-    lights.reserve(RendererState::g_kMAX_SHADER_LIGHTS);
+    static vector<ReflectionLight> lights;
+    lights.clear();
+    if (lights.capacity() < RendererState::g_kMAX_SHADER_LIGHTS)
+    {
+        lights.reserve(RendererState::g_kMAX_SHADER_LIGHTS);
+    }
     // 負荷削減：反射・GI のヒット点で評価するライトは上限 160 灯。以前は ECS の並び順で先頭から取っていたので、
     // ライトが多いシーンでは遠いライトが枠を使い切っていた。カメラから近い（影響範囲の表面までの距離が短い）順に選ぶ
     static vector<pair<float, EntityID>> reflectionCandidates;
@@ -1278,11 +1401,11 @@ bool RayReflections::Execute(ID3D12GraphicsCommandList* commands, ID3D12Resource
         entry.Flags.x = static_cast<UINT>(light.CastShadow && light.Type != LightType::Capsule);
         lights.push_back(entry);
     }
-    if (!EnsureUpload(frame.Lights, (max)(sizeof(ReflectionLight), lights.size() * sizeof(ReflectionLight))) ||
-        (!lights.empty() && !Upload(frame.Lights.Get(), lights.data(), lights.size() * sizeof(ReflectionLight))))
+    if (!EnsureMappedUpload(frame.Lights, (max)(sizeof(ReflectionLight), lights.size() * sizeof(ReflectionLight))))
     {
         return false;
     }
+    WriteMappedUpload(frame.Lights, lights.data(), lights.size() * sizeof(ReflectionLight));
     const XMMATRIX view = XMLoadFloat4x4(&nrdFrame.View);
     XMMATRIX projection = XMLoadFloat4x4(&nrdFrame.Projection);
     // このフレームの GBuffer が使ったジッターを復元する。
@@ -1500,7 +1623,12 @@ bool RayReflections::Execute(ID3D12GraphicsCommandList* commands, ID3D12Resource
             return false;
         }
     }
-    g_Lumen.WriteDescriptors(g_Device.Get(), slot, Cpu(frame.Heap.Get(), kLumenDescriptors), g_Increment);
+    if (lumen || !frame.LumenDescriptorsInitialized || frame.LumenDescriptorsActive)
+    {
+        g_Lumen.WriteDescriptors(g_Device.Get(), slot, Cpu(frame.Heap.Get(), kLumenDescriptors), g_Increment);
+        frame.LumenDescriptorsInitialized = true;
+        frame.LumenDescriptorsActive = lumen;
+    }
     const auto& raySettings = Raytracing::GetSettings();
     const bool neuralGiRequested = RendererSettings::GetGiMode() == GlobalIlluminationMode::Realtime &&
                                    Raytracing::NeuralGiVisibilityEnabled();
@@ -1573,16 +1701,24 @@ bool RayReflections::Execute(ID3D12GraphicsCommandList* commands, ID3D12Resource
     guide.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
     g_Device->CreateUnorderedAccessView(adaptive ? g_AdaptiveGuide.Get() : nullptr, nullptr, &guide,
                                         Cpu(frame.Heap.Get(), 23));
-    if (!Upload(frame.Constants.Get(), &constants, sizeof(constants)))
+    WriteMappedUpload(frame.Constants, &constants, sizeof(constants));
+    enterBarriers.clear();
+    exitBarriers.clear();
+    if (enterBarriers.capacity() < sampledResources.size())
     {
-        return false;
+        enterBarriers.reserve(sampledResources.size());
+        exitBarriers.reserve(sampledResources.size());
     }
     for (auto [resource, state] : sampledResources)
     {
-        if ((state & D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE) == 0)
-        {
-            Transition(commands, resource, state, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-        }
+        enterBarriers.push_back(
+            CD3DX12_RESOURCE_BARRIER::Transition(resource, state, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE));
+        exitBarriers.push_back(
+            CD3DX12_RESOURCE_BARRIER::Transition(resource, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, state));
+    }
+    if (!enterBarriers.empty())
+    {
+        commands->ResourceBarrier(static_cast<UINT>(enterBarriers.size()), enterBarriers.data());
     }
     for (UINT i = 0; i < 3; ++i)
     {
@@ -1627,44 +1763,60 @@ bool RayReflections::Execute(ID3D12GraphicsCommandList* commands, ID3D12Resource
     TextureSrv(velocity, Cpu(frame.Heap.Get(), 22));
     if (adaptive)
     {
-        Transition(commands, g_AdaptiveRadiance.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-                   D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-        Transition(commands, g_AdaptiveGuide.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-                   D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        TransitionPair(commands, g_AdaptiveRadiance.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                       D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, g_AdaptiveGuide.Get(),
+                       D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     }
-    auto bind = [&](ID3D12PipelineState* pipeline) {
-        ID3D12DescriptorHeap* heaps[] = {frame.Heap.Get()};
-        commands->SetDescriptorHeaps(1, heaps);
-        commands->SetComputeRootSignature(g_Root.Get());
-        Stbn::Bind(commands, 24);
-        NoiseCacheBindings::BindCompute(commands, NoiseCacheBindings::ReflectionRoot);
-        commands->SetPipelineState(pipeline);
-        commands->SetComputeRootShaderResourceView(0, scene->GetGPUVirtualAddress());
-        commands->SetComputeRootShaderResourceView(1, frame.Meshes->GetGPUVirtualAddress());
-        commands->SetComputeRootConstantBufferView(2, frame.Constants->GetGPUVirtualAddress());
-        commands->SetComputeRootConstantBufferView(3, LightingResources::GetCurrentLightConstantBufferAddress());
-        commands->SetComputeRootConstantBufferView(4, Raytracing::GetLightingConstantsAddress(slot));
-        commands->SetComputeRootDescriptorTable(5, Gpu(frame.Heap.Get(), 0));
-        commands->SetComputeRootDescriptorTable(6, Gpu(frame.Heap.Get(), 4));
-        commands->SetComputeRootDescriptorTable(7, Gpu(frame.Heap.Get(), kVertexDescriptors));
-        commands->SetComputeRootDescriptorTable(8, Gpu(frame.Heap.Get(), kIndexDescriptors));
-        commands->SetComputeRootDescriptorTable(9, Gpu(frame.Heap.Get(), kTextureDescriptors));
-        commands->SetComputeRootShaderResourceView(10, frame.Lights->GetGPUVirtualAddress());
-        commands->SetComputeRootDescriptorTable(11, Gpu(frame.Heap.Get(), kEmissionDescriptors));
-        commands->SetComputeRootDescriptorTable(21, Gpu(frame.Heap.Get(), kHeightDescriptors));
-        commands->SetComputeRootShaderResourceView(12, frame.Emitters->GetGPUVirtualAddress());
-        commands->SetComputeRootDescriptorTable(13, Gpu(frame.Heap.Get(), kSkyLutDescriptors));
-        commands->SetComputeRootDescriptorTable(14, Gpu(frame.Heap.Get(), kCacheDescriptors));
-        commands->SetComputeRootDescriptorTable(15, Gpu(frame.Heap.Get(), kReSTIRDescriptors));
-        commands->SetComputeRootDescriptorTable(17, Gpu(frame.Heap.Get(), 14));
-        commands->SetComputeRootDescriptorTable(18, Gpu(frame.Heap.Get(), 23));
-        commands->SetComputeRootDescriptorTable(19, Gpu(frame.Heap.Get(), kLumenDescriptors));
-        commands->SetComputeRootConstantBufferView(20, lumen ? g_Lumen.ConstantsAddress(slot)
-                                                             : frame.DisabledLumen->GetGPUVirtualAddress());
-        if (instrumented)
+    // 連続するコンピュートパス間で同一のルートシグネチャ・記述子テーブルを再設定しないよう追跡する。
+    bool commonBound = false;
+    bool giTablesBound = false;
+    auto bindCommon = [&](ID3D12PipelineState* pipeline, bool useGiTables) {
+        if (!commonBound)
         {
-            commands->SetComputeRootUnorderedAccessView(16, RayTelemetry::Data().Address());
+            ID3D12DescriptorHeap* heaps[] = {frame.Heap.Get()};
+            commands->SetDescriptorHeaps(1, heaps);
+            commands->SetComputeRootSignature(g_Root.Get());
+            Stbn::Bind(commands, 24);
+            NoiseCacheBindings::BindCompute(commands, NoiseCacheBindings::ReflectionRoot);
+            commands->SetComputeRootShaderResourceView(0, scene->GetGPUVirtualAddress());
+            commands->SetComputeRootShaderResourceView(1, frame.Meshes.Resource->GetGPUVirtualAddress());
+            commands->SetComputeRootConstantBufferView(2, frame.Constants.Resource->GetGPUVirtualAddress());
+            commands->SetComputeRootConstantBufferView(3, LightingResources::GetCurrentLightConstantBufferAddress());
+            commands->SetComputeRootConstantBufferView(4, Raytracing::GetLightingConstantsAddress(slot));
+            commands->SetComputeRootDescriptorTable(5, Gpu(frame.Heap.Get(), useGiTables ? 8 : 0));
+            commands->SetComputeRootDescriptorTable(6, Gpu(frame.Heap.Get(), useGiTables ? 6 : 4));
+            commands->SetComputeRootDescriptorTable(7, Gpu(frame.Heap.Get(), kVertexDescriptors));
+            commands->SetComputeRootDescriptorTable(8, Gpu(frame.Heap.Get(), kIndexDescriptors));
+            commands->SetComputeRootDescriptorTable(9, Gpu(frame.Heap.Get(), kTextureDescriptors));
+            commands->SetComputeRootShaderResourceView(10, frame.Lights.Resource->GetGPUVirtualAddress());
+            commands->SetComputeRootDescriptorTable(11, Gpu(frame.Heap.Get(), kEmissionDescriptors));
+            commands->SetComputeRootDescriptorTable(21, Gpu(frame.Heap.Get(), kHeightDescriptors));
+            commands->SetComputeRootShaderResourceView(12, frame.Emitters.Resource->GetGPUVirtualAddress());
+            commands->SetComputeRootDescriptorTable(13, Gpu(frame.Heap.Get(), kSkyLutDescriptors));
+            commands->SetComputeRootDescriptorTable(14, Gpu(frame.Heap.Get(), kCacheDescriptors));
+            commands->SetComputeRootDescriptorTable(15, Gpu(frame.Heap.Get(), kReSTIRDescriptors));
+            commands->SetComputeRootDescriptorTable(17, Gpu(frame.Heap.Get(), 14));
+            commands->SetComputeRootDescriptorTable(18, Gpu(frame.Heap.Get(), 23));
+            commands->SetComputeRootDescriptorTable(19, Gpu(frame.Heap.Get(), kLumenDescriptors));
+            commands->SetComputeRootConstantBufferView(20, lumen ? g_Lumen.ConstantsAddress(slot)
+                                                                 : frame.DisabledLumen->GetGPUVirtualAddress());
+            if (instrumented)
+            {
+                commands->SetComputeRootUnorderedAccessView(16, RayTelemetry::Data().Address());
+            }
+            commonBound = true;
+            giTablesBound = useGiTables;
         }
+        else if (giTablesBound != useGiTables)
+        {
+            commands->SetComputeRootDescriptorTable(5, Gpu(frame.Heap.Get(), useGiTables ? 8 : 0));
+            commands->SetComputeRootDescriptorTable(6, Gpu(frame.Heap.Get(), useGiTables ? 6 : 4));
+            giTablesBound = useGiTables;
+        }
+        commands->SetPipelineState(pipeline);
+    };
+    auto bind = [&](ID3D12PipelineState* pipeline) {
+        bindCommon(pipeline, false);
     };
     preparationProfile.Finish();
     if (lumen)
@@ -1682,7 +1834,7 @@ bool RayReflections::Execute(ID3D12GraphicsCommandList* commands, ID3D12Resource
         {
             bind(g_LumenClear.Get());
             commands->Dispatch(LumenSurfaceCache::AtlasWidth / 8, LumenSurfaceCache::AtlasHeight / 8, 1);
-            g_Lumen.Barrier(commands);
+            g_Lumen.ClearBarrier(commands);
         }
         const auto& parameters = g_Lumen.GetConstants();
         if (parameters.Counts.y != 0)
@@ -1690,10 +1842,10 @@ bool RayReflections::Execute(ID3D12GraphicsCommandList* commands, ID3D12Resource
             RenderProfiler::ScopedEvent captureProfile("Lumen Material Capture", commands);
             bind(g_LumenBounds.Get());
             commands->Dispatch(parameters.Counts.y, 1, 1);
-            g_Lumen.Barrier(commands);
+            g_Lumen.BoundsBarrier(commands);
             bind(instrumented ? g_LumenCaptureTelemetry.Get() : g_LumenCapture.Get());
             commands->Dispatch(2, 2, parameters.Counts.y * 6);
-            g_Lumen.Barrier(commands);
+            g_Lumen.CaptureBarrier(commands);
         }
         g_Lumen.BeginLighting(commands);
         if (parameters.Counts.z != 0)
@@ -1703,21 +1855,25 @@ bool RayReflections::Execute(ID3D12GraphicsCommandList* commands, ID3D12Resource
             commands->Dispatch(2, 2, parameters.Counts.z * 6);
         }
         g_Lumen.EndLighting(commands);
+        if (cacheEnabled && parameters.Counts.z != 0)
+        {
+            const auto cacheKeyBarrier = CD3DX12_RESOURCE_BARRIER::UAV(g_Cache.Keys.Get());
+            commands->ResourceBarrier(1, &cacheKeyBarrier);
+        }
         surfaceProfile.Finish();
         RenderProfiler::ScopedEvent probeProfile("Lumen Screen Probes", commands);
         bind(instrumented ? g_LumenGatherTelemetry.Get() : g_LumenGather.Get());
         // 64レーンのグループごとに8プローブ（LumenTraceProbes を参照）。
         commands->Dispatch((parameters.Grid.x * parameters.Grid.y + 7) / 8, 1, 1);
-        g_Lumen.Barrier(commands);
+        g_Lumen.ProbeBarrier(commands);
     }
     if (Raytracing::ReflectionsRequested())
     {
         RenderProfiler::ScopedEvent reflectionProfile("DXR Reflections", commands);
         RenderProfiler::ScopedEvent traceProfile("DXR Reflections Trace", commands);
-        Transition(commands, frame.Noisy.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-                   D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        Transition(commands, frame.Result.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-                   D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        TransitionPair(commands, frame.Noisy.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                       D3D12_RESOURCE_STATE_UNORDERED_ACCESS, frame.Result.Get(),
+                       D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         bind(instrumented ? g_TraceTelemetry.Get() : g_Trace.Get());
         const UINT traceWidth = g_ReflectionCheckerboard ? (frame.Width + 1) / 2 : frame.Width;
         ComPtr<ID3D12GraphicsCommandList4> rayCommands;
@@ -1732,15 +1888,15 @@ bool RayReflections::Execute(ID3D12GraphicsCommandList* commands, ID3D12Resource
             rays.Depth = 1;
             rayCommands->SetPipelineState1(g_SerTrace.Get());
             rayCommands->DispatchRays(&rays);
+            commonBound = false;
         }
         else
         {
             commands->Dispatch((traceWidth + 7) / 8, (frame.Height + 7) / 8, 1);
         }
-        Transition(commands, frame.Noisy.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                   D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-        Transition(commands, frame.Result.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                   D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        TransitionPair(commands, frame.Noisy.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                       D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, frame.Result.Get(),
+                       D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
         traceProfile.Finish();
         // NRD は独自ヒープを所有し、これら4入力の状態を復元する。
         if (useOptix)
@@ -1752,6 +1908,7 @@ bool RayReflections::Execute(ID3D12GraphicsCommandList* commands, ID3D12Resource
             g_OptixReflectionActive =
                 g_OptixReflections->Execute(commands, frame.Noisy.Get(), depth, normal, frame.Result.Get(), nrdFrame,
                                             NrdDenoiser::IsCompiled(), true, 1.0f);
+            commonBound = false;
             g_HistoryValid = false;
         }
         else if (denoise && NrdDenoiser::IsCompiled() && guides[0] && guides[1] && guides[2])
@@ -1783,21 +1940,21 @@ bool RayReflections::Execute(ID3D12GraphicsCommandList* commands, ID3D12Resource
                 RenderProfiler::ScopedEvent denoiseProfile("DXR Reflections Denoise", commands);
                 filtered = g_Denoiser && g_Width == frame.Width && g_Height == frame.Height &&
                            g_Denoiser->Execute(commands, inputs, temporalFrame);
+                commonBound = false;
             }
             if (filtered)
             {
                 RenderProfiler::ScopedEvent composeProfile("DXR Reflections Compose", commands);
                 TextureSrv(g_Denoiser->GetOutput(), Cpu(frame.Heap.Get(), 3));
-                Transition(commands, g_Denoiser->GetOutput(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-                           D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-                Transition(commands, frame.Result.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-                           D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                TransitionPair(commands, g_Denoiser->GetOutput(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                               D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, frame.Result.Get(),
+                               D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
                 bind(g_Compose.Get());
                 commands->Dispatch((frame.Width + 7) / 8, (frame.Height + 7) / 8, 1);
-                Transition(commands, frame.Result.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                           D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-                Transition(commands, g_Denoiser->GetOutput(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                           D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+                TransitionPair(commands, frame.Result.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                               D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, g_Denoiser->GetOutput(),
+                               D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                               D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
                 g_Dispatches = g_Denoiser->GetDispatchCount();
                 g_HistoryValid = true;
             }
@@ -1815,13 +1972,12 @@ bool RayReflections::Execute(ID3D12GraphicsCommandList* commands, ID3D12Resource
     {
         RenderProfiler::ScopedEvent profile(sharc ? "RTXGI SHaRC" : "Realtime GI", commands);
         RenderProfiler::ScopedEvent traceProfile("Realtime GI Trace", commands);
-        Transition(commands, frame.GiNoisy.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-                   D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        Transition(commands, frame.GiResult.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-                   D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        TransitionPair(commands, frame.GiNoisy.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                       D3D12_RESOURCE_STATE_UNORDERED_ACCESS, frame.GiResult.Get(),
+                       D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         if (cacheEnabled && g_Cache.NeedsClear)
         {
-            bind(sharc ? g_SharcClear.Get() : g_CacheClear.Get());
+            bindCommon(sharc ? g_SharcClear.Get() : g_CacheClear.Get(), true);
             commands->Dispatch(kCacheCapacity / 64, 1, 1);
             CacheBarrier(commands);
             g_Cache.NeedsClear = false;
@@ -1832,7 +1988,7 @@ bool RayReflections::Execute(ID3D12GraphicsCommandList* commands, ID3D12Resource
             giTrace = g_NeuralGiTrace[instrumented ? 1 : 0].Get();
             if (clearNeuralGi)
             {
-                bind(g_NeuralGiClear.Get());
+                bindCommon(g_NeuralGiClear.Get(), true);
                 commands->SetComputeRootUnorderedAccessView(kNeuralGiRootParameter, g_NeuralGiCells->GetGPUVirtualAddress());
                 commands->Dispatch(NEURAL_GI_CELL_COUNT / 64, 1, 1);
                 const auto barrier = CD3DX12_RESOURCE_BARRIER::UAV(g_NeuralGiCells.Get());
@@ -1847,13 +2003,11 @@ bool RayReflections::Execute(ID3D12GraphicsCommandList* commands, ID3D12Resource
         {
             giTrace = g_GiTraceTelemetry.Get();
         }
-        bind(giTrace);
+        bindCommon(giTrace, true);
         if (neuralGi)
         {
             commands->SetComputeRootUnorderedAccessView(kNeuralGiRootParameter, g_NeuralGiCells->GetGPUVirtualAddress());
         }
-        commands->SetComputeRootDescriptorTable(5, Gpu(frame.Heap.Get(), 8));
-        commands->SetComputeRootDescriptorTable(6, Gpu(frame.Heap.Get(), 6));
         UINT traceWidth = frame.Width;
         if (useGiDenoiser)
         {
@@ -1864,7 +2018,7 @@ bool RayReflections::Execute(ID3D12GraphicsCommandList* commands, ID3D12Resource
             SUCCEEDED(commands->QueryInterface(IID_PPV_ARGS(&giRayCommands))))
         {
             // SER 版（通常の GI トレースと同じ定義でコンパイル。SHaRC / ニューラル GI / 計測版はコンピュートのまま）。
-            // ルート引数は bind() と上の SetComputeRoot* で設定済み（DXR のグローバルルートシグネチャ = g_Root）。
+            // ルート引数は bindCommon() で設定済み（DXR のグローバルルートシグネチャ = g_Root）。
             D3D12_DISPATCH_RAYS_DESC rays{};
             rays.RayGenerationShaderRecord.StartAddress = g_SerRayGenTable->GetGPUVirtualAddress() + kSerGiRecordOffset;
             rays.RayGenerationShaderRecord.SizeInBytes = D3D12_SHADER_IDENTIFIER_SIZE_IN_BYTES;
@@ -1889,21 +2043,26 @@ bool RayReflections::Execute(ID3D12GraphicsCommandList* commands, ID3D12Resource
         if (restir)
         {
             // バウンスのサンプルを時間方向、次に空間方向へ再サンプリングする（ReSTIR GI）。
-            const D3D12_RESOURCE_BARRIER uav[] = {CD3DX12_RESOURCE_BARRIER::UAV(g_Reservoirs[g_ReservoirCurrent].Get()),
-                                                  CD3DX12_RESOURCE_BARRIER::UAV(frame.GiNoisy.Get())};
-            commands->ResourceBarrier(2, uav);
+            const D3D12_RESOURCE_BARRIER reservoirBarrier =
+                CD3DX12_RESOURCE_BARRIER::UAV(g_Reservoirs[g_ReservoirCurrent].Get());
+            const D3D12_RESOURCE_BARRIER initialBarriers[] = {
+                reservoirBarrier,
+                CD3DX12_RESOURCE_BARRIER::UAV(frame.GiNoisy.Get()),
+            };
+            commands->ResourceBarrier(2, initialBarriers);
             {
                 RenderProfiler::ScopedEvent temporalProfile(resamplingMode > 1.5f ? "RTXDI GI Temporal" : "ReSTIR GI Temporal", commands);
                 commands->SetPipelineState(g_ReSTIRTemporal.Get());
                 commands->Dispatch((reservoirWidth + 7) / 8, (frame.Height + 7) / 8, 1);
             }
-            commands->ResourceBarrier(2, uav);
+            // 時間パスが書き換えるのは現在のリザーバーのみ。GiNoisy への不要な同期を省く。
+            commands->ResourceBarrier(1, &reservoirBarrier);
             {
                 RenderProfiler::ScopedEvent spatialProfile(resamplingMode > 1.5f ? "RTXDI GI Spatial" : "ReSTIR GI Spatial", commands);
                 commands->SetPipelineState(instrumented ? g_ReSTIRSpatialTelemetry.Get() : g_ReSTIRSpatial.Get());
                 commands->Dispatch((reservoirWidth + 7) / 8, (frame.Height + 7) / 8, 1);
             }
-            commands->ResourceBarrier(2, uav);
+            // GiNoisy は直後の UAV->PSR 遷移で同期されるため、追加の UAV バリアは不要。
             // このフレームの時間リザーバーを次のフレームの履歴にする。
             g_ReservoirCurrent ^= 1u;
             g_ReSTIRHistoryValid = true;
@@ -1916,10 +2075,9 @@ bool RayReflections::Execute(ID3D12GraphicsCommandList* commands, ID3D12Resource
             commands->Dispatch(kCacheCapacity / 64, 1, 1);
             CacheBarrier(commands);
         }
-        Transition(commands, frame.GiNoisy.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                   D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-        Transition(commands, frame.GiResult.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                   D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        TransitionPair(commands, frame.GiNoisy.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                       D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, frame.GiResult.Get(),
+                       D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
         traceProfile.Finish();
         bool filtered = false;
         bool temporalFiltered = false;
@@ -1932,6 +2090,7 @@ bool RayReflections::Execute(ID3D12GraphicsCommandList* commands, ID3D12Resource
             g_OptixGiActive =
                 g_OptixGi->Execute(commands, frame.GiNoisy.Get(), depth, normal, frame.GiResult.Get(), nrdFrame,
                                    NrdDenoiser::IsCompiled(), false, RendererSettings::GetRealtimeGiIntensity());
+            commonBound = false;
             filtered = g_OptixGiActive;
         }
         if (useGiDenoiser)
@@ -1960,23 +2119,21 @@ bool RayReflections::Execute(ID3D12GraphicsCommandList* commands, ID3D12Resource
                 RenderProfiler::ScopedEvent denoiseProfile("Realtime GI Denoise", commands);
                 nrdFiltered = g_GiDenoiser && g_GiWidth == frame.Width && g_GiHeight == frame.Height &&
                               g_GiDenoiser->Execute(commands, inputs, temporalFrame);
+                commonBound = false;
             }
             if (nrdFiltered)
             {
                 RenderProfiler::ScopedEvent composeProfile("Realtime GI Compose", commands);
                 TextureSrv(g_GiDenoiser->GetOutput(), Cpu(frame.Heap.Get(), 11));
-                Transition(commands, g_GiDenoiser->GetOutput(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-                           D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-                Transition(commands, frame.GiResult.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-                           D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-                bind(g_GiCompose.Get());
-                commands->SetComputeRootDescriptorTable(5, Gpu(frame.Heap.Get(), 8));
-                commands->SetComputeRootDescriptorTable(6, Gpu(frame.Heap.Get(), 6));
+                TransitionPair(commands, g_GiDenoiser->GetOutput(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                               D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, frame.GiResult.Get(),
+                               D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                bindCommon(g_GiCompose.Get(), true);
                 commands->Dispatch((frame.Width + 7) / 8, (frame.Height + 7) / 8, 1);
-                Transition(commands, frame.GiResult.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                           D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-                Transition(commands, g_GiDenoiser->GetOutput(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                           D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+                TransitionPair(commands, frame.GiResult.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                               D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, g_GiDenoiser->GetOutput(),
+                               D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                               D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
                 g_Dispatches += g_GiDenoiser->GetDispatchCount();
                 filtered = true;
                 temporalFiltered = true;
@@ -1987,18 +2144,14 @@ bool RayReflections::Execute(ID3D12GraphicsCommandList* commands, ID3D12Resource
             // 空間フォールバックはフィルターと合成を1回のディスパッチで行う。
             RenderProfiler::ScopedEvent spatialProfile("Realtime GI Spatial Denoise / Compose", commands);
             TextureSrv(frame.GiNoisy.Get(), Cpu(frame.Heap.Get(), 11));
-            Transition(commands, frame.GiNoisy.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-                       D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-            Transition(commands, frame.GiResult.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-                       D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-            bind(g_GiFilter.Get());
-            commands->SetComputeRootDescriptorTable(5, Gpu(frame.Heap.Get(), 8));
-            commands->SetComputeRootDescriptorTable(6, Gpu(frame.Heap.Get(), 6));
+            TransitionPair(commands, frame.GiNoisy.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                           D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, frame.GiResult.Get(),
+                           D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            bindCommon(g_GiFilter.Get(), true);
             commands->Dispatch((frame.Width + 7) / 8, (frame.Height + 7) / 8, 1);
-            Transition(commands, frame.GiResult.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                       D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-            Transition(commands, frame.GiNoisy.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                       D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+            TransitionPair(commands, frame.GiResult.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                           D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, frame.GiNoisy.Get(),
+                           D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
         }
         g_GiHistoryValid = temporalFiltered;
         g_GiActive = true;
@@ -2034,15 +2187,13 @@ bool RayReflections::Execute(ID3D12GraphicsCommandList* commands, ID3D12Resource
         commands->Dispatch((frame.Width + 7) / 8, (frame.Height + 7) / 8, 1);
         Transition(commands, g_AdaptiveGuide.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-        Transition(commands, g_AdaptiveRadiance.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                   D3D12_RESOURCE_STATE_COPY_DEST);
-        Transition(commands, frame.Result.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-                   D3D12_RESOURCE_STATE_COPY_SOURCE);
+        TransitionPair(commands, g_AdaptiveRadiance.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                       D3D12_RESOURCE_STATE_COPY_DEST, frame.Result.Get(),
+                       D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE);
         commands->CopyResource(g_AdaptiveRadiance.Get(), frame.Result.Get());
-        Transition(commands, frame.Result.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE,
-                   D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-        Transition(commands, g_AdaptiveRadiance.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
-                   D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        TransitionPair(commands, frame.Result.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE,
+                       D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, g_AdaptiveRadiance.Get(),
+                       D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
         g_AdaptiveSignature = signature;
         g_AdaptiveSequence = nrdFrame.Sequence;
         g_AdaptiveValid = true;
@@ -2051,12 +2202,9 @@ bool RayReflections::Execute(ID3D12GraphicsCommandList* commands, ID3D12Resource
     {
         g_AdaptiveValid = false;
     }
-    for (auto [resource, state] : sampledResources)
+    if (!exitBarriers.empty())
     {
-        if ((state & D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE) == 0)
-        {
-            Transition(commands, resource, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, state);
-        }
+        commands->ResourceBarrier(static_cast<UINT>(exitBarriers.size()), exitBarriers.data());
     }
     ID3D12DescriptorHeap* engine[] = {g_EngineHeap.Get()};
     commands->SetDescriptorHeaps(1, engine);

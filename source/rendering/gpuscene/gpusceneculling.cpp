@@ -20,7 +20,7 @@ void GpuSceneCulling::Prepare(ID3D12Device* device, uint32_t slots, uint32_t fra
     parameters[1].InitAsShaderResourceView(1);
     parameters[2].InitAsShaderResourceView(2);
     parameters[3].InitAsUnorderedAccessView(0);
-    parameters[4].InitAsConstants(20, 0);
+    parameters[4].InitAsConstants(28, 0);
     CD3DX12_ROOT_SIGNATURE_DESC description;
     description.Init(_countof(parameters), parameters);
     ComPtr<ID3DBlob> serialized, errors;
@@ -61,24 +61,45 @@ void GpuSceneCulling::ExecuteCulling(ID3D12GraphicsCommandList* commands, ID3D12
 
     struct Constants
     {
-        XMFLOAT4X4 ViewProjection;
-        uint32_t Slots, Meshes, Materials, EnableFrustum;
+        XMFLOAT4 FrustumPlanes[6];
+        uint32_t Slots;
+        uint32_t Meshes;
+        uint32_t Materials;
+        uint32_t EnableFrustum;
     } constants{};
 
-    static_assert(sizeof(constants) == 80);
-    XMStoreFloat4x4(&constants.ViewProjection, XMMatrixIdentity());
+    static_assert(sizeof(constants) == 112);
+
+    XMFLOAT4X4 viewProjection{};
+    XMStoreFloat4x4(&viewProjection, XMMatrixIdentity());
     const EntityID camera = Camera::GetCameraEntity();
     if (camera != g_kINVALID_ENTITY && ComponentManager::HasComponent<CameraComponent>(camera))
     {
         const auto& data = ComponentManager::GetComponentUnchecked<CameraComponent>(camera);
-        XMStoreFloat4x4(&constants.ViewProjection,
+        XMStoreFloat4x4(&viewProjection,
                         XMLoadFloat4x4(&data.ViewMatrix) * XMLoadFloat4x4(&data.ProjectionMatrix));
         if (GPUVisibility::GetSettings().FreezeCamera)
         {
-            constants.ViewProjection = GPUVisibility::CullingViewProjection();
+            viewProjection = GPUVisibility::CullingViewProjection();
         }
-        constants.EnableFrustum = GPUVisibility::GetSettings().Frustum ? 1 : 0;
+        constants.EnableFrustum = GPUVisibility::GetSettings().Frustum ? 1u : 0u;
     }
+
+    // Precompute the 6 guarded clip-space half-space planes once on the CPU so
+    // GpuSceneCullCS can perform direct plane-AABB tests with early-out.
+    constexpr float kFrustumGuard = 1.02f;
+    const XMFLOAT4X4& m = viewProjection;
+    constants.FrustumPlanes[0] = {m._14 * kFrustumGuard + m._11, m._24 * kFrustumGuard + m._21,
+                                  m._34 * kFrustumGuard + m._31, m._44 * kFrustumGuard + m._41};
+    constants.FrustumPlanes[1] = {m._14 * kFrustumGuard - m._11, m._24 * kFrustumGuard - m._21,
+                                  m._34 * kFrustumGuard - m._31, m._44 * kFrustumGuard - m._41};
+    constants.FrustumPlanes[2] = {m._14 * kFrustumGuard + m._12, m._24 * kFrustumGuard + m._22,
+                                  m._34 * kFrustumGuard + m._32, m._44 * kFrustumGuard + m._42};
+    constants.FrustumPlanes[3] = {m._14 * kFrustumGuard - m._12, m._24 * kFrustumGuard - m._22,
+                                  m._34 * kFrustumGuard - m._32, m._44 * kFrustumGuard - m._42};
+    constants.FrustumPlanes[4] = {m._13, m._23, m._33, m._43};
+    constants.FrustumPlanes[5] = {m._14 - m._13, m._24 - m._23, m._34 - m._33, m._44 - m._43};
+
     constants.Slots = slots;
     constants.Meshes = meshCount;
     constants.Materials = materialCount;
@@ -89,6 +110,6 @@ void GpuSceneCulling::ExecuteCulling(ID3D12GraphicsCommandList* commands, ID3D12
     commands->SetComputeRootShaderResourceView(1, meshes->GetGPUVirtualAddress());
     commands->SetComputeRootShaderResourceView(2, materials->GetGPUVirtualAddress());
     commands->SetComputeRootUnorderedAccessView(3, Visibility.Resource()->GetGPUVirtualAddress());
-    commands->SetComputeRoot32BitConstants(4, 20, &constants, 0);
+    commands->SetComputeRoot32BitConstants(4, 28, &constants, 0);
     commands->Dispatch((slots + 63) / 64, 1, 1);
 }

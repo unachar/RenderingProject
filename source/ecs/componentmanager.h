@@ -15,6 +15,7 @@
 #include <array>
 #include <cstdlib>
 #include <limits>
+#include <tuple>
 #include <typeindex>
 #include <type_traits>
 #include <memory>
@@ -629,58 +630,72 @@ template <typename T> struct ComponentStorage
 {
     static constexpr uint32_t kInvalidIndex = numeric_limits<uint32_t>::max();
 
+    static constexpr array<uint32_t, g_kMAX_ENTITIES> MakeInvalidSparseIndices()
+    {
+        array<uint32_t, g_kMAX_ENTITIES> indices{};
+        indices.fill(kInvalidIndex);
+        return indices;
+    }
+
+    // 関数内 static のスレッドセーフ初期化ガードを毎回の参照で踏まないよう、inline static メンバーに保持する。
+    inline static vector<T> s_DenseData;
+    inline static vector<EntityID> s_DenseEntities;
+    inline static array<uint32_t, g_kMAX_ENTITIES> s_SparseIndices = MakeInvalidSparseIndices();
+
     static vector<T>& DenseData()
     {
-        static vector<T> data;
-        return data;
+        return s_DenseData;
     }
 
     static vector<EntityID>& DenseEntities()
     {
-        static vector<EntityID> entities;
-        return entities;
+        return s_DenseEntities;
     }
 
     static array<uint32_t, g_kMAX_ENTITIES>& SparseIndices()
     {
-        static array<uint32_t, g_kMAX_ENTITIES> indices = [] {
-            array<uint32_t, g_kMAX_ENTITIES> value{};
-            value.fill(kInvalidIndex);
-            return value;
-        }();
-        return indices;
+        return s_SparseIndices;
     }
 
     static void CreateEntity(EntityID entity)
     {
-        if (entity >= g_kMAX_ENTITIES || SparseIndices()[entity] != kInvalidIndex)
+        if (entity >= g_kMAX_ENTITIES || s_SparseIndices[entity] != kInvalidIndex)
         {
             return;
         }
 
-        auto& data = DenseData();
-        auto& entities = DenseEntities();
-        entities.push_back(entity);
+        s_DenseEntities.push_back(entity);
         try
         {
-            data.emplace_back();
+            s_DenseData.emplace_back();
         }
         catch (...)
         {
-            entities.pop_back();
+            s_DenseEntities.pop_back();
             throw;
         }
-        SparseIndices()[entity] = static_cast<uint32_t>(data.size() - 1);
+        s_SparseIndices[entity] = static_cast<uint32_t>(s_DenseData.size() - 1);
     }
 
     static bool Contains(EntityID entity)
     {
-        return entity < g_kMAX_ENTITIES && SparseIndices()[entity] != kInvalidIndex;
+        return entity < g_kMAX_ENTITIES && s_SparseIndices[entity] != kInvalidIndex;
     }
 
     static T& Get(EntityID entity)
     {
-        return DenseData()[SparseIndices()[entity]];
+        return s_DenseData[s_SparseIndices[entity]];
+    }
+
+    // entity < g_kMAX_ENTITIES が保証されているホットパス向けの 1 回参照ルックアップ。
+    static T* TryGetUnchecked(EntityID entity)
+    {
+        const uint32_t index = s_SparseIndices[entity];
+        if (index == kInvalidIndex)
+        {
+            return nullptr;
+        }
+        return &s_DenseData[index];
     }
 
     static void ClearEntity(EntityID entity)
@@ -690,28 +705,35 @@ template <typename T> struct ComponentStorage
             return;
         }
 
-        auto& data = DenseData();
-        auto& entities = DenseEntities();
-        auto& sparse = SparseIndices();
-        const uint32_t index = sparse[entity];
-        const uint32_t lastIndex = static_cast<uint32_t>(data.size() - 1);
+        const uint32_t index = s_SparseIndices[entity];
+        const uint32_t lastIndex = static_cast<uint32_t>(s_DenseData.size() - 1);
         if (index != lastIndex)
         {
-            data[index] = move(data[lastIndex]);
-            const EntityID movedEntity = entities[lastIndex];
-            entities[index] = movedEntity;
-            sparse[movedEntity] = index;
+            s_DenseData[index] = move(s_DenseData[lastIndex]);
+            const EntityID movedEntity = s_DenseEntities[lastIndex];
+            s_DenseEntities[index] = movedEntity;
+            s_SparseIndices[movedEntity] = index;
         }
-        data.pop_back();
-        entities.pop_back();
-        sparse[entity] = kInvalidIndex;
+        s_DenseData.pop_back();
+        s_DenseEntities.pop_back();
+        s_SparseIndices[entity] = kInvalidIndex;
     }
 
     static void Reset()
     {
-        DenseData().clear();
-        DenseEntities().clear();
-        SparseIndices().fill(kInvalidIndex);
+        if (s_DenseEntities.size() < g_kMAX_ENTITIES / 8)
+        {
+            for (EntityID entity : s_DenseEntities)
+            {
+                s_SparseIndices[entity] = kInvalidIndex;
+            }
+        }
+        else
+        {
+            s_SparseIndices.fill(kInvalidIndex);
+        }
+        s_DenseData.clear();
+        s_DenseEntities.clear();
     }
 };
 
@@ -737,11 +759,12 @@ template <typename T> inline ComponentType ComponentTypeRegistry::GetType()
 
 template <typename T> struct ComponentTypeTraits
 {
-    // 型ごとに1回だけ登録表を引き、以降はキャッシュ値を返す（HasComponent等で毎回ハッシュ検索しない）。
+    // 型ごとに起動時 1 回だけ登録表を引き、以降はガードなしで直接返す。
+    inline static const ComponentType Value = ComponentTypeRegistry::GetType<T>();
+
     static ComponentType value()
     {
-        static const ComponentType type = ComponentTypeRegistry::GetType<T>();
-        return type;
+        return Value;
     }
 };
 
@@ -838,15 +861,24 @@ class ComponentManager
 
     template <typename Primary, typename... Required, typename Function> static void ForEach(Function&& function)
     {
-        auto& primaryData = ComponentStorage<Primary>::DenseData();
-        const auto& entities = ComponentStorage<Primary>::DenseEntities();
+        auto& primaryData = ComponentStorage<Primary>::s_DenseData;
+        const auto& entities = ComponentStorage<Primary>::s_DenseEntities;
         const size_t count = primaryData.size();
         for (size_t i = 0; i < count; ++i)
         {
             const EntityID entity = entities[i];
-            if ((ComponentStorage<Required>::Contains(entity) && ...))
+            if constexpr (sizeof...(Required) == 0)
             {
-                function(entity, primaryData[i], ComponentStorage<Required>::Get(entity)...);
+                function(entity, primaryData[i]);
+            }
+            else
+            {
+                const tuple<Required*...> requiredPtrs = {ComponentStorage<Required>::TryGetUnchecked(entity)...};
+                const bool hasAllRequired = ((get<Required*>(requiredPtrs) != nullptr) && ...);
+                if (hasAllRequired)
+                {
+                    function(entity, primaryData[i], *get<Required*>(requiredPtrs)...);
+                }
             }
         }
     }

@@ -11,40 +11,90 @@ cbuffer Limits : register(b0)
     uint Capacity;
     uint MeshCount;
 }
-[numthreads(64, 1, 1)] void main(uint3 id : SV_DispatchThreadID) {
-    uint slot = id.x;
-    if (slot >= Slots)
+
+groupshared uint s_GroupVisibleCount;
+groupshared uint s_GroupBaseIndex;
+groupshared uint s_GroupAllowedCount;
+
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID, uint groupIndex : SV_GroupIndex)
+{
+    if (groupIndex == 0u)
     {
-        return;
+        s_GroupVisibleCount = 0u;
+        s_GroupBaseIndex = Capacity;
+        s_GroupAllowedCount = 0u;
     }
-    GPUInstanceData instance = gInstances[slot];
-    // bit 2 は対応する静的な不透明インスタンスでのみ設定する。
-    uint4 visible = gVisibility[slot];
-    if ((instance.Flags & 5u) != 5u || visible.w != 1 || visible.y >= MeshCount)
+    GroupMemoryBarrierWithGroupSync();
+
+    const uint slot = id.x;
+    bool isVisible = false;
+    uint4 visible = uint4(0u, 0u, 0u, 0u);
+    uint localOffset = 0u;
+
+    if (slot < Slots)
     {
-        return;
+        // Check lightweight visibility metadata before touching the large GPUInstanceData record.
+        visible = gVisibility[slot];
+        if (visible.w == 1u && visible.y < MeshCount)
+        {
+            // bit 2 は対応する静的な不透明インスタンスでのみ設定する。
+            const uint flags = gInstances[slot].Flags;
+            if ((flags & 5u) == 5u)
+            {
+                const uint4 mesh = gGeometry[visible.y];
+                if (mesh.w != 0u && mesh.y != 0u)
+                {
+                    isVisible = true;
+                    InterlockedAdd(s_GroupVisibleCount, 1u, localOffset);
+                }
+            }
+        }
     }
-    uint4 mesh = gGeometry[visible.y];
-    if (mesh.w == 0 || mesh.y == 0)
+
+    GroupMemoryBarrierWithGroupSync();
+
+    // Reserve one contiguous range per threadgroup so global CAS contention drops by up to 64x
+    // while keeping gCount[0] strictly clamped to Capacity.
+    if (groupIndex == 0u && s_GroupVisibleCount > 0u)
     {
-        return;
-    }
-    uint target = gCount.Load(0), observed;
-    for (;;)
-    {
-        if (target >= Capacity)
+        uint current = gCount.Load(0u);
+        uint baseIndex = Capacity;
+        uint reserved = 0u;
+        for (;;)
+        {
+            if (current >= Capacity)
+            {
+                baseIndex = Capacity;
+                reserved = 0u;
+                break;
+            }
+            const uint remaining = Capacity - current;
+            const uint attempt = min(s_GroupVisibleCount, remaining);
+            uint observed = 0u;
+            gCount.InterlockedCompareExchange(0u, current, current + attempt, observed);
+            if (observed == current)
+            {
+                baseIndex = current;
+                reserved = attempt;
+                break;
+            }
+            current = observed;
+        }
+        s_GroupBaseIndex = baseIndex;
+        s_GroupAllowedCount = reserved;
+        if (reserved < s_GroupVisibleCount)
         {
             uint unused;
-            gCount.InterlockedAdd(4, 1, unused);
-            return;
+            gCount.InterlockedAdd(4u, s_GroupVisibleCount - reserved, unused);
         }
-        gCount.InterlockedCompareExchange(0, target, target + 1, observed);
-        if (observed == target)
-        {
-            break;
-        }
-        target = observed;
     }
-    gVisible[target] = visible;
+
+    GroupMemoryBarrierWithGroupSync();
+
+    if (isVisible && localOffset < s_GroupAllowedCount)
+    {
+        gVisible[s_GroupBaseIndex + localOffset] = visible;
+    }
 }
 

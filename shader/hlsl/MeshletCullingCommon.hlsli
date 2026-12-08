@@ -34,6 +34,78 @@ void Stat(uint offset, uint value = 1)
     Statistics.InterlockedAdd(offset, value, unused);
 }
 
+void StatWaveSum(uint offset, uint value)
+{
+    const uint waveTotal = WaveActiveSum(value);
+    if (WaveIsFirstLane() && waveTotal != 0u)
+    {
+        Stat(offset, waveTotal);
+    }
+}
+
+struct InstanceCullCache
+{
+    float DisplacementScale;
+    float MaxScale;
+    bool ConeCullAllowed;
+    bool StaticForOcclusion;
+};
+
+InstanceCullCache BuildInstanceCullCache(GPUInstanceData instance)
+{
+    InstanceCullCache cache;
+    cache.DisplacementScale = 0.0f;
+    bool doubleSided = false;
+    if (instance.MaterialIndex < MaterialCount)
+    {
+        cache.DisplacementScale = LoadSceneDisplacement(Materials, instance.MaterialIndex).y;
+        doubleSided = (Materials.Load(instance.MaterialIndex * GPU_SCENE_MATERIAL_STRIDE + 40) & 4u) != 0u;
+    }
+
+    float3 a = instance.World[0].xyz;
+    float3 b = instance.World[1].xyz;
+    float3 c = instance.World[2].xyz;
+    const float dotAA = dot(a, a);
+    const float dotBB = dot(b, b);
+    const float dotCC = dot(c, c);
+    const float dotAB = dot(a, b);
+    const float dotAC = dot(a, c);
+    const float dotBC = dot(b, c);
+    const float ab = abs(dotAB);
+    const float ac = abs(dotAC);
+    const float bc = abs(dotBC);
+    cache.MaxScale = sqrt(max(dotAA + ab + ac, max(dotBB + ab + bc, dotCC + ac + bc)));
+
+    cache.ConeCullAllowed = false;
+    if (EnableCone != 0u && instance.MaterialIndex < MaterialCount && !doubleSided && cache.DisplacementScale == 0.0f)
+    {
+        const float3 lengths = sqrt(float3(dotAA, dotBB, dotCC));
+        const float minLen = min(lengths.x, min(lengths.y, lengths.z));
+        const float maxLen = max(lengths.x, max(lengths.y, lengths.z));
+        if (minLen >= 1e-6f && dot(cross(a, b), c) > 0.0f && (maxLen - minLen) <= 1e-4f * lengths.x)
+        {
+            const float invXY = rcp(lengths.x * lengths.y);
+            const float invXZ = rcp(lengths.x * lengths.z);
+            const float invYZ = rcp(lengths.y * lengths.z);
+            if (ab * invXY + ac * invXZ + bc * invYZ <= 1e-4f)
+            {
+                cache.ConeCullAllowed = true;
+            }
+        }
+    }
+
+    cache.StaticForOcclusion = false;
+    if (EnableOcclusion != 0u && (instance.Flags & 8u) == 0u)
+    {
+        cache.StaticForOcclusion =
+            all(instance.World[0] == instance.PreviousWorld[0]) &&
+            all(instance.World[1] == instance.PreviousWorld[1]) &&
+            all(instance.World[2] == instance.PreviousWorld[2]) &&
+            all(instance.World[3] == instance.PreviousWorld[3]);
+    }
+    return cache;
+}
+
 float MaximumInstanceScale(GPUInstanceData instance)
 {
     const float3 a = instance.World[0].xyz;
@@ -45,29 +117,29 @@ float MaximumInstanceScale(GPUInstanceData instance)
     return sqrt(max(dot(a, a) + ab + ac, max(dot(b, b) + ab + bc, dot(c, c) + ac + bc)));
 }
 
-float4 SphereWorld(MeshletBounds bounds, GPUInstanceData instance)
+float4 SphereWorldCached(MeshletBounds bounds, GPUInstanceData instance, InstanceCullCache cache)
 {
-    float displacement = 0.0f;
-    if (instance.MaterialIndex < MaterialCount)
-    {
-        displacement = LoadSceneDisplacement(Materials, instance.MaterialIndex).y;
-    }
     float3 localCenter = bounds.Center;
     float localRadius = bounds.Radius;
-    if (displacement != 0.0f)
+    if (cache.DisplacementScale != 0.0f)
     {
         if ((instance.Flags & GPU_INSTANCE_CHUNK_PLANE) != 0u)
         {
-            localCenter.y += 0.5f * displacement;
-            localRadius += 1.35f * abs(displacement);
+            localCenter.y += 0.5f * cache.DisplacementScale;
+            localRadius += 1.35f * abs(cache.DisplacementScale);
         }
         else
         {
-            localRadius += 1.15f * abs(displacement);
+            localRadius += 1.15f * abs(cache.DisplacementScale);
         }
     }
     const float3 center = mul(float4(localCenter, 1.0f), instance.World).xyz;
-    return float4(center, localRadius * MaximumInstanceScale(instance));
+    return float4(center, localRadius * cache.MaxScale);
+}
+
+float4 SphereWorld(MeshletBounds bounds, GPUInstanceData instance)
+{
+    return SphereWorldCached(bounds, instance, BuildInstanceCullCache(instance));
 }
 
 bool FrustumCull(float4 sphere)
@@ -89,49 +161,31 @@ bool FrustumCull(float4 sphere)
     return false;
 }
 
-bool ConeCull(MeshletBounds bounds, float4 sphere, GPUInstanceData instance)
+bool ConeCullCached(MeshletBounds bounds, float4 sphere, GPUInstanceData instance, InstanceCullCache cache)
 {
-    if (bounds.ConeCutoff >= 1 || instance.MaterialIndex >= MaterialCount ||
-        (Materials.Load(instance.MaterialIndex * GPU_SCENE_MATERIAL_STRIDE + 40) & 4u) != 0 ||
-        LoadSceneDisplacement(Materials, instance.MaterialIndex).y != 0.0f)
-    {
-        return false;
-    }
-    float3 a = instance.World[0].xyz;
-    float3 b = instance.World[1].xyz;
-    float3 c = instance.World[2].xyz;
-    float3 lengths = float3(length(a), length(b), length(c));
-    if (min(lengths.x, min(lengths.y, lengths.z)) < 1e-6 || dot(cross(a, b), c) <= 0)
-    {
-        return false;
-    }
-    a /= lengths.x;
-    b /= lengths.y;
-    c /= lengths.z;
-    if (max(lengths.x, max(lengths.y, lengths.z)) - min(lengths.x, min(lengths.y, lengths.z)) > 1e-4 * lengths.x ||
-        abs(dot(a, b)) + abs(dot(a, c)) + abs(dot(b, c)) > 1e-4)
+    if (!cache.ConeCullAllowed || bounds.ConeCutoff >= 1.0f)
     {
         return false;
     }
     float3 delta = sphere.xyz - Camera.xyz;
     float distance = length(delta);
-    if (distance <= sphere.w + 1e-5)
+    if (distance <= sphere.w + 1e-5f)
     {
         return false;
     }
     float3 axis = normalize(mul(bounds.ConeAxis, (float3x3)instance.World));
     // 境界球で、全三角形にわたる透視投影の変化を考慮する。
-    return dot(axis, delta / distance) > bounds.ConeCutoff + sphere.w / distance + 1e-5;
+    return dot(axis, delta) > bounds.ConeCutoff * distance + sphere.w + 1e-5f * distance;
 }
 
-bool OcclusionCull(float4 sphere, GPUInstanceData instance)
+bool ConeCull(MeshletBounds bounds, float4 sphere, GPUInstanceData instance)
 {
-    if (EnableOcclusion == 0 || (instance.Flags & 8u) != 0)
-    {
-        return false;
-    }
-    if (!all(instance.World[0] == instance.PreviousWorld[0]) || !all(instance.World[1] == instance.PreviousWorld[1]) ||
-        !all(instance.World[2] == instance.PreviousWorld[2]) || !all(instance.World[3] == instance.PreviousWorld[3]))
+    return ConeCullCached(bounds, sphere, instance, BuildInstanceCullCache(instance));
+}
+
+bool OcclusionCullCached(float4 sphere, InstanceCullCache cache)
+{
+    if (!cache.StaticForOcclusion)
     {
         return false;
     }
@@ -155,7 +209,7 @@ bool OcclusionCull(float4 sphere, GPUInstanceData instance)
     [unroll] for (uint i = 0; i < 8; ++i)
     {
         const float4 clip = corners[i];
-        if (!all(isfinite(clip)) || clip.w <= 1e-5 || clip.z <= 0.0f || clip.z >= clip.w)
+        if (!all(isfinite(clip)) || clip.w <= 1e-5f || clip.z <= 0.0f || clip.z >= clip.w)
         {
             return false;
         }
@@ -165,21 +219,33 @@ bool OcclusionCull(float4 sphere, GPUInstanceData instance)
         maximum = max(maximum, uv);
         nearest = max(nearest, ndc.z);
     }
-    minimum -= 1 / HiZSize;
-    maximum += 1 / HiZSize;
-    if (any(minimum < 0) || any(maximum >= 1) || any(maximum < minimum))
+    const float2 invHiZSize = rcp(HiZSize);
+    minimum -= invHiZSize;
+    maximum += invHiZSize;
+    if (any(minimum < 0.0f) || any(maximum >= 1.0f) || any(maximum < minimum))
     {
         return false;
     }
-    uint width, height, mips, mip;
-    uint2 first = 0;
-    uint2 last = 0;
-    [loop] for (mip = 0; mip < HiZMips; ++mip)
+    // 投影矩形サイズから開始 mip を O(1) で推定し、GetDimensions の反復呼び出しを最小限に抑える。
+    const float2 rectPixels = (maximum - minimum) * HiZSize;
+    const float maxExtent = max(rectPixels.x, rectPixels.y);
+    uint startMip = maxExtent > 1.0f ? min((uint)ceil(log2(maxExtent)), max(HiZMips, 1u) - 1u) : 0u;
+    if (startMip > 0u)
+    {
+        --startMip;
+    }
+    uint width = 0u;
+    uint height = 0u;
+    uint mips = 0u;
+    uint mip = startMip;
+    uint2 first = 0u;
+    uint2 last = 0u;
+    [loop] for (; mip < HiZMips; ++mip)
     {
         HiZ.GetDimensions(mip, width, height, mips);
-        first = min((uint2)floor(minimum * float2(width, height)), uint2(width - 1, height - 1));
-        last = min((uint2)floor(maximum * float2(width, height)), uint2(width - 1, height - 1));
-        if (all(last - first <= 1))
+        first = min((uint2)floor(minimum * float2(width, height)), uint2(width - 1u, height - 1u));
+        last = min((uint2)floor(maximum * float2(width, height)), uint2(width - 1u, height - 1u));
+        if (all(last - first <= 1u))
         {
             break;
         }
@@ -188,7 +254,7 @@ bool OcclusionCull(float4 sphere, GPUInstanceData instance)
     {
         return false;
     }
-    float farthest = 1;
+    float farthest = 1.0f;
     [loop] for (uint y = first.y; y <= last.y; ++y)
     {
         [loop] for (uint x = first.x; x <= last.x; ++x)
@@ -201,5 +267,10 @@ bool OcclusionCull(float4 sphere, GPUInstanceData instance)
             farthest = min(farthest, depth);
         }
     }
-    return nearest < farthest - max(Bias, 0);
+    return nearest < farthest - max(Bias, 0.0f);
+}
+
+bool OcclusionCull(float4 sphere, GPUInstanceData instance)
+{
+    return OcclusionCullCached(sphere, BuildInstanceCullCache(instance));
 }

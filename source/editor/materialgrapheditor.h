@@ -11,6 +11,8 @@ class MaterialGraphEditor
     static void Draw(AssetHandle material);
     // UE 風の左パネル：ライブプレビュー（グラフ）/ エンジン描画プレビュー、選択ノードのプレビュー
     static void DrawPreviewPanel(AssetHandle material);
+    // グラフを最大化中（左のプレビューパネルも隠す）
+    static bool IsGraphMaximized();
     static bool HasFocus();
     static bool HasUnsavedChanges(AssetHandle material);
     static bool Save(AssetHandle material);

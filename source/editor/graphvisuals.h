@@ -269,14 +269,15 @@ namespace GraphVisuals
         const float radius = lineHeight * 0.30f;
         const ImVec2 center(min.x + radius + 1.0f, min.y + lineHeight * 0.5f);
         ImDrawList* draw = ImGui::GetWindowDrawList();
+        constexpr int kPinCircleSegments = 12;
         if (connected)
         {
-            draw->AddCircleFilled(center, radius, color, 20);
+            draw->AddCircleFilled(center, radius, color, kPinCircleSegments);
         }
         else
         {
-            draw->AddCircleFilled(center, radius - 0.5f, IM_COL32(16, 16, 16, 255), 20);
-            draw->AddCircle(center, radius - 0.8f, color, 20, 1.6f);
+            draw->AddCircleFilled(center, radius - 0.5f, IM_COL32(16, 16, 16, 255), kPinCircleSegments);
+            draw->AddCircle(center, radius - 0.8f, color, kPinCircleSegments, 1.6f);
         }
         const float arrowX = center.x + radius + lineHeight * 0.12f;
         const float arrowHalf = radius * 0.72f;
@@ -287,17 +288,18 @@ namespace GraphVisuals
     // ノードの落ち影（UE のノードは背景から少し浮いて見える）。ノードの外側だけに描く
     inline void DrawNodeShadow(ImDrawList* draw, ImVec2 min, ImVec2 max, float rounding)
     {
-        constexpr int steps = 7;
-        for (int i = 1; i <= steps; ++i)
+        // 4 層の柔らかい減衰で見た目を保ちつつ頂点数を約 43% 削減する
+        constexpr float kOffsets[4] = {1.5f, 3.0f, 5.0f, 7.0f};
+        constexpr int kAlphas[4] = {62, 38, 18, 7};
+        for (int i = 0; i < 4; ++i)
         {
-            const float o = static_cast<float>(i);
-            const int alpha = static_cast<int>(85.0f * (1.0f - o / (steps + 1)) * (1.0f - o / (steps + 1)));
+            const float o = kOffsets[i];
             draw->AddRect(ImVec2(min.x - o * 0.8f, min.y - o * 0.5f), ImVec2(max.x + o * 1.1f, max.y + o * 1.5f),
-                          IM_COL32(0, 0, 0, alpha), rounding + o, 0, 1.2f);
+                          IM_COL32(0, 0, 0, kAlphas[i]), rounding + o, 0, 1.8f);
         }
     }
 
-    // UE のタイトルバー：左が鮮やかで右へ暗くなるグラデーション、上端のハイライト、下半分の陰
+    // タイトルバー：左がカテゴリ色で右へ暗くなるグラデーション。彩度と陰影は控えめにして、ノードの中身を主役にする
     inline void PaintHeader(ImDrawList* draw, ImVec2 min, ImVec2 max, ImU32 color, float rounding)
     {
         if (max.x <= min.x || max.y <= min.y)
@@ -307,16 +309,17 @@ namespace GraphVisuals
         const int first = draw->VtxBuffer.Size;
         draw->AddRectFilled(min, max, color, rounding, ImDrawFlags_RoundCornersTop);
         ImGui::ShadeVertsLinearColorGradientKeepAlpha(draw, first, draw->VtxBuffer.Size, min, ImVec2(max.x, min.y),
-                                                      ShadeColor(color, 1.12f), ShadeColor(color, 0.42f));
+                                                      ShadeColor(color, 0.92f), ShadeColor(color, 0.30f));
         const float middle = min.y + (max.y - min.y) * 0.45f;
         if (middle > min.y + rounding)
         {
             draw->AddRectFilledMultiColor(ImVec2(min.x, middle), max, IM_COL32(0, 0, 0, 0), IM_COL32(0, 0, 0, 0),
-                                          IM_COL32(0, 0, 0, 80), IM_COL32(0, 0, 0, 80));
+                                          IM_COL32(0, 0, 0, 50), IM_COL32(0, 0, 0, 50));
         }
-        draw->AddLine(ImVec2(min.x + rounding, min.y + 1.0f), ImVec2(max.x - rounding, min.y + 1.0f),
-                      IM_COL32(255, 255, 255, 46), 1.0f);
-        draw->AddLine(ImVec2(min.x, max.y), max, IM_COL32(0, 0, 0, 170), 1.0f);
+        // 水平線は 1px 矩形で描くと AA ポリライン展開を避けて頂点数を 1/3 に抑えられる
+        draw->AddRectFilled(ImVec2(min.x + rounding, min.y + 0.5f), ImVec2(max.x - rounding, min.y + 1.5f),
+                            IM_COL32(255, 255, 255, 30));
+        draw->AddRectFilled(ImVec2(min.x, max.y - 0.5f), ImVec2(max.x, max.y + 0.5f), IM_COL32(0, 0, 0, 170));
     }
 
     // ヘッダーの文字（UE と同じく 1px の影を付けて読みやすくする）
@@ -329,12 +332,12 @@ namespace GraphVisuals
         ImGui::PopStyleColor();
     }
 
-    // UE のグラフエディタの配色（灰色の方眼、黒い細枠のノード、オレンジの選択枠）
+    // グラフエディタの配色（暗めの背景に控えめな方眼、黒い細枠のノード、オレンジの選択枠）
     inline void PushCanvasStyle()
     {
         namespace Nodes = ax::NodeEditor;
-        Nodes::PushStyleColor(Nodes::StyleColor_Bg, {0.135f, 0.135f, 0.135f, 1.0f});
-        Nodes::PushStyleColor(Nodes::StyleColor_Grid, {0, 0, 0, 0.22f});
+        Nodes::PushStyleColor(Nodes::StyleColor_Bg, {0.112f, 0.112f, 0.116f, 1.0f});
+        Nodes::PushStyleColor(Nodes::StyleColor_Grid, {0, 0, 0, 0.13f});
         Nodes::PushStyleColor(Nodes::StyleColor_NodeBg, {0.075f, 0.075f, 0.075f, 0.94f});
         Nodes::PushStyleColor(Nodes::StyleColor_NodeBorder, {0, 0, 0, 1.0f});
         Nodes::PushStyleColor(Nodes::StyleColor_HovNodeBorder, {0.75f, 0.75f, 0.75f, 0.55f});

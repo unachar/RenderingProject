@@ -805,7 +805,7 @@ void ImGuiManager::DrawInspectorWindow()
     // 複数選択でも、最後に選んだオブジェクトのコンポーネントを表示する（UE と同じく共通の値をまとめて編集）
 
     if (ComponentManager::HasComponent<AABBComponent>(m_SelectedEntity) &&
-        EditorWidgets::InspectorSection("AABB", ImGuiTreeNodeFlags_DefaultOpen))
+        DrawRemovableComponentHeader(m_SelectedEntity, ComponentType::AABB, "AABB"))
     {
         auto& aabb = ComponentManager::GetComponentUnchecked<AABBComponent>(m_SelectedEntity);
         EntitySnapshot before = CaptureEntity(m_SelectedEntity);
@@ -2726,7 +2726,7 @@ void ImGuiManager::DrawLightInspector(EntityID entity)
     }
 
     if (ComponentManager::HasComponent<SunComponent>(entity) &&
-        EditorWidgets::InspectorSection("Sun", ImGuiTreeNodeFlags_DefaultOpen))
+        DrawRemovableComponentHeader(entity, ComponentType::SUN, "Sun"))
     {
         auto& sun = ComponentManager::GetComponentUnchecked<SunComponent>(entity);
         bool sunChanged = false;
@@ -2744,16 +2744,33 @@ void ImGuiManager::DrawLightInspector(EntityID entity)
 bool ImGuiManager::DrawRemovableComponentHeader(EntityID entity, ComponentType type, const char* label)
 {
     ImGui::PushID(label);
-    bool expanded = EditorWidgets::InspectorSection(label, ImGuiTreeNodeFlags_DefaultOpen);
-    if (ImGui::GetItemID() == ImGui::GetID(label) && ImGui::BeginPopupContextItem("##InspectorComponentMenu"))
+    // AllowOverlap：見出しの右端に重ねた削除ボタンを押せるようにする（押しても見出しは開閉しない）
+    bool expanded =
+        EditorWidgets::InspectorSection(label, ImGuiTreeNodeFlags_DefaultOpen | ImGuiTreeNodeFlags_AllowOverlap);
+    // 検索 / カテゴリで見出しが描かれなかったときは、ボタンもメニューも出さない
+    const bool headerDrawn = ImGui::GetItemID() == ImGui::GetID(label);
+    bool removeRequested = false;
+    if (headerDrawn)
     {
-        if (ImGui::MenuItem("Remove Component"))
+        if (ImGui::BeginPopupContextItem("##InspectorComponentMenu"))
         {
-            PushUndoSnapshot(CaptureEntity(entity));
-            ComponentManager::RemoveComponent(entity, type);
-            expanded = false;
+            removeRequested |= ImGui::MenuItem("Remove Component");
+            ImGui::EndPopup();
         }
-        ImGui::EndPopup();
+        const ImVec2 headerMin = ImGui::GetItemRectMin();
+        const ImVec2 headerMax = ImGui::GetItemRectMax();
+        const float buttonSize = headerMax.y - headerMin.y;
+        const ImVec2 cursorAfterHeader = ImGui::GetCursorScreenPos();
+        ImGui::SetCursorScreenPos(ImVec2(headerMax.x - buttonSize, headerMin.y));
+        removeRequested |= ImGui::Button("X##RemoveComponent", ImVec2(buttonSize, buttonSize));
+        ImGui::SetItemTooltip("コンポーネントを削除");
+        ImGui::SetCursorScreenPos(cursorAfterHeader);
+    }
+    if (removeRequested)
+    {
+        PushUndoSnapshot(CaptureEntity(entity));
+        ComponentManager::RemoveComponent(entity, type);
+        expanded = false;
     }
     ImGui::PopID();
     return expanded;
@@ -2762,7 +2779,7 @@ bool ImGuiManager::DrawRemovableComponentHeader(EntityID entity, ComponentType t
 void ImGuiManager::DrawComponentInspector(EntityID entity)
 {
     DrawNaturalScienceInspector(entity);
-    if (EditorWidgets::InspectorSection("コンポーネント"))
+    if (EditorWidgets::InspectorSection("詳細"))
     {
         ImGui::Text("エンティティID: %u", entity);
         const char* statusText3;
@@ -3746,7 +3763,7 @@ void ImGuiManager::DrawComponentInspector(EntityID entity)
     }
 
     if (ComponentManager::HasComponent<LODComponent>(entity) &&
-        EditorWidgets::InspectorSection("LOD", ImGuiTreeNodeFlags_DefaultOpen))
+        DrawRemovableComponentHeader(entity, ComponentType::LOD, "LOD"))
     {
         const EntitySnapshot before = CaptureEntity(entity);
         auto& lod = ComponentManager::GetComponentUnchecked<LODComponent>(entity);

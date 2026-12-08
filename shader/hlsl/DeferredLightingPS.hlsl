@@ -257,10 +257,11 @@ float4 ShadeDeferred(PSInputPostProcess input, float depth)
     {
         g_LiveToonScreenRim = FindLiveToonScreenRim(input.TexCoord, int2(input.Position.xy), depth, position);
     }
+    const bool needLegacyAggregate = shadow || lit || shadowDebugMode == 1;
     ResolveSurfaceLightAggregateShadowed(position, positionDx, positionDy, surfaceNormal, input.Position.xy,
                                          materialShadowFilterRadius, pbr, viewDir, baseColor.rgb, material.rgb,
                                          shadowSoftness, pbrDirectLight, lightDir, lightColor, lightAttenuation,
-                                         volumeScatter, rangeBlend, aggregateShadowVisibility);
+                                         volumeScatter, rangeBlend, aggregateShadowVisibility, needLegacyAggregate);
 
     if (shadowDebugMode == 1 && VirtualShadowGlobal.x > 0.5f)
     {
@@ -392,8 +393,9 @@ float4 ShadeDeferred(PSInputPostProcess input, float depth)
             EvaluateSurfaceEnvironment(surface, viewDir, position, input.TexCoord, shadowSoftness, pbrDirectLight);
     }
 
-    baseColor.rgb = ApplySurfaceScreenEffects(baseColor.rgb, authoredEmissionAO.rgb, input.TexCoord, giReflectance,
-                                              IsLiveToonEyeClass(shaderClass));
+    baseColor.rgb = ApplySurfaceScreenEffectsWithAtmosphere(baseColor.rgb, authoredEmissionAO.rgb, input.TexCoord,
+                                                            giReflectance, atmosphereMedia,
+                                                            IsLiveToonEyeClass(shaderClass));
     baseColor.a = 1.0f;
     return baseColor;
 }
@@ -615,23 +617,19 @@ float4 MegaLightsShadePS(PSInputPostProcess input) : SV_Target
         g_ShadingModel = DecodeShadingModel(shadowParams.a);
         ApplyWeatherToSurface(position, surfaceNormal, baseColor.rgb, material.rgb);
         const float3 viewDir = CameraViewDirection(position, PPCameraPos.xyz, PPInvViewProjection);
+        const float shadowSoftness = max(shadowParams.g, 0.0001f);
+        PbrSurfacePrecomputed pbrPrecomputed =
+            BuildPbrSurfacePrecomputed(surfaceNormal, viewDir, baseColor.rgb, material.rgb, shadowSoftness);
         SurfaceLightAccumulator acc = (SurfaceLightAccumulator)0;
-        MLAccumulateStochasticSamples(position, 0.0f, 0.0f, surfaceNormal, input.Position.xy, 1, viewDir, baseColor.rgb,
-                                      material.rgb, max(shadowParams.g, 0.0001f), float3(1.0f, 1.0f, 1.0f), acc);
-        const float3 lighting = acc.PbrDirect / MLRemodulation(surfaceNormal, viewDir, baseColor.rgb, material.rgb);
-        // a = 1 + ヒット距離（最も近いサンプルのライトまで）。M3 は a >= 0.5 を対象の印に、M6 の NRD は距離に使う
+        // a = 1 + ヒット距離（最も近いサンプルのライトまで）。サンプル走査と同時に集計して二重読み込みを避ける。
         float hitDistance = 1.0e4f;
-        const uint sampleBase = MLSampleBase(MLScreenToSample(pixel));
-        for (uint k = 0u; k < MLStochastic.y; ++k)
-        {
-            const uint4 lightSample = MegaLightSamples[sampleBase + k];
-            if ((lightSample.x & ML_SAMPLE_VALID) == 0u)
-            {
-                continue;
-            }
-            hitDistance =
-                min(hitDistance, length(MegaLightBuffer[lightSample.x & ML_SAMPLE_INDEX].PositionType.xyz - position));
-        }
+        MLAccumulateStochasticSamples(position, 0.0f, 0.0f, surfaceNormal, input.Position.xy, 1, viewDir, baseColor.rgb,
+                                      material.rgb, shadowSoftness, float3(1.0f, 1.0f, 1.0f), pbrPrecomputed, false,
+                                      acc, hitDistance, true);
+        const float3 lighting =
+            acc.PbrDirect /
+            MLRemodulation(surfaceNormal, viewDir, baseColor.rgb, material.rgb, pbrPrecomputed.HasDfg,
+                           pbrPrecomputed.Dfg);
         result = float4(all(isfinite(lighting)) ? lighting : 0.0f, 1.0f + hitDistance);
     }
     MegaLightRaw[linearIndex] = result;

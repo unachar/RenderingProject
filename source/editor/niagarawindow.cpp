@@ -5,6 +5,7 @@
 #include "editorworkspace.h"
 #include "niagaragraph.h"
 #include "graphvisuals.h"
+#include "graphui.h"
 #include "timelinewidgets.h"
 #include "niagararenderer.h"
 #include "../effects/niagarascene.h"
@@ -69,6 +70,23 @@ namespace
         ImGui::SetCursorScreenPos({min.x, min.y + height + 6});
     }
 
+    // 見出しの右端に小さなボタン（hideLabel）を置く。押されたら true（呼び出し側でパネルを隠す）
+    bool PanelTitle(const char* title, const char* hideLabel, const char* hideTooltip)
+    {
+        const auto min = ImGui::GetCursorScreenPos();
+        const float width = ImGui::GetContentRegionAvail().x;
+        PanelTitle(title);
+        const auto after = ImGui::GetCursorScreenPos();
+        const float size = ImGui::GetFrameHeight();
+        ImGui::SetCursorScreenPos({min.x + width - size, min.y});
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0, 0, 0, 0));
+        const bool pressed = ImGui::Button(hideLabel, {size, size});
+        ImGui::PopStyleColor();
+        ImGui::SetItemTooltip("%s", hideTooltip);
+        ImGui::SetCursorScreenPos(after);
+        return pressed;
+    }
+
     struct Document
     {
         System Data;
@@ -86,6 +104,9 @@ namespace
         bool Focused = false, PendingQuit = false;
         bool PendingClose = false, PendingNew = false, ConfirmSwitch = false;
         bool ShowGrid = true, Snap = true, RuntimeDirty = false, GraphView = false;
+        // レイアウト：左（プレビュー / パラメーター）、右（選択）、下段（タイムライン）の表示。最大化でグラフだけにする
+        bool ShowLeft = true, ShowRight = true, ShowBottom = true, Maximized = false, ShowMinimap = true;
+        bool SelectOverviewTab = false; // パンくずリストから「システム概要」へ戻る
         float Yaw = 0.5f, Pitch = 0.25f, Distance = 8.0f, Speed = 1.0f;
         DirectX::XMFLOAT3 Target{0, 1, 0};
         DirectX::XMFLOAT4 Background{0.025f, 0.028f, 0.035f, 1};
@@ -418,74 +439,94 @@ namespace
         document.Preview.Seek((std::clamp)(time, 0.0f, document.Data.Duration));
     }
 
+    void RequestNewDocument()
+    {
+        if (document.Dirty)
+        {
+            document.PendingNew = document.ConfirmSwitch = true;
+        }
+        else
+        {
+            NewDocument();
+        }
+    }
+
+    void RequestOpenDocument()
+    {
+        std::filesystem::path path;
+        if (ProceduralIO::OpenFileDialog(assetFilter, path))
+        {
+            NiagaraWindow::Open(path);
+        }
+    }
+
     void DrawToolbar()
     {
-        if (ImGui::Button("新規"))
         {
-            if (document.Dirty)
+            GraphUI::ToolbarScope toolbar;
+            if (!document.Loaded)
             {
-                document.PendingNew = document.ConfirmSwitch = true;
+                if (ImGui::Button("新規"))
+                {
+                    RequestNewDocument();
+                }
+                GraphUI::ContinueToolbar();
+                if (ImGui::Button("開く"))
+                {
+                    RequestOpenDocument();
+                }
+                return;
             }
-            else
+            if (GraphUI::AccentButton("保存", document.Dirty))
             {
-                NewDocument();
+                SaveDocument();
             }
-        }
-        ImGui::SameLine();
-        if (ImGui::Button("開く"))
-        {
-            std::filesystem::path path;
-            if (ProceduralIO::OpenFileDialog(assetFilter, path))
+            ImGui::SetItemTooltip("保存 (Ctrl+S)。新規 / 開く / 別名で保存は「ファイル」メニューにあります");
+            GraphUI::ToolbarDivider();
+            ImGui::BeginDisabled(document.Undo.empty() && !document.EditStart);
+            if (ImGui::Button("元に戻す"))
             {
-                NiagaraWindow::Open(path);
+                History(false);
             }
-        }
-        ImGui::BeginDisabled(!document.Loaded);
-        ImGui::SameLine();
-        if (ImGui::Button("保存"))
-        {
-            SaveDocument();
-        }
-        ImGui::SameLine();
-        if (ImGui::Button("別名で保存"))
-        {
-            SaveDocument(true);
-        }
-        ImGui::SameLine();
-        ImGui::BeginDisabled(document.Undo.empty() && !document.EditStart);
-        if (ImGui::Button("元に戻す"))
-        {
-            History(false);
-        }
-        ImGui::EndDisabled();
-        ImGui::SameLine();
-        ImGui::BeginDisabled(document.Redo.empty());
-        if (ImGui::Button("やり直す"))
-        {
-            History(true);
-        }
-        ImGui::EndDisabled();
-        ImGui::SameLine();
-        if (ImGui::Button("シーンへ配置"))
-        {
-            if ((!document.Dirty && !document.Path.empty()) || SaveDocument())
+            ImGui::EndDisabled();
+            ImGui::SetItemTooltip("Ctrl+Z");
+            GraphUI::ContinueToolbar();
+            ImGui::BeginDisabled(document.Redo.empty());
+            if (ImGui::Button("やり直す"))
             {
-                ImGuiManager::PlaceNiagaraAsset(document.Path);
+                History(true);
             }
+            ImGui::EndDisabled();
+            ImGui::SetItemTooltip("Ctrl+Y");
+            GraphUI::ToolbarDivider();
+            if (ImGui::Button("シーンへ配置"))
+            {
+                if ((!document.Dirty && !document.Path.empty()) || SaveDocument())
+                {
+                    ImGuiManager::PlaceNiagaraAsset(document.Path);
+                }
+            }
+            ImGui::SetItemTooltip("保存してから、このシステムをシーンに置きます");
         }
-        ImGui::EndDisabled();
-        if (document.Loaded)
+        // 右端：ファイル名（未保存なら *）
+        const auto filename = document.Path.empty() ? std::string("未保存のシステム")
+                                                    : ProceduralIO::ToUtf8(document.Path.filename());
+        const std::string label = filename + (document.Dirty ? " *" : "");
+        ImGui::SameLine();
+        const float right = ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x;
+        const float x = right - ImGui::CalcTextSize(label.c_str()).x - 6.0f;
+        if (x > ImGui::GetCursorPosX())
         {
-            const auto filename = document.Path.empty() ? std::string("未保存のシステム")
-                                                        : ProceduralIO::ToUtf8(document.Path.filename());
-            ImGui::Text("%s%s", filename.c_str(), document.Dirty ? " *" : "");
+            ImGui::SetCursorPosX(x);
         }
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextDisabled("%s", label.c_str());
     }
 
     bool DrawParameters()
     {
         bool changed = false;
-        PanelTitle("パラメーター / Parameters");
+        PanelTitle("パラメーター");
         document.ParameterFilter.Draw("検索", -1.0f);
         if (ImGui::Button("パラメーターを追加"))
         {
@@ -624,7 +665,10 @@ namespace
 
     void DrawPreview()
     {
-        PanelTitle("プレビュー / Preview");
+        if (PanelTitle("プレビュー", "‹##HideLeftPanels", "左のパネルをたたむ"))
+        {
+            document.ShowLeft = false;
+        }
         if (ImGui::Button("全体を表示"))
         {
             float radius = 1.0f;
@@ -637,6 +681,7 @@ namespace
         }
         ImGui::SameLine();
         ImGui::Checkbox("グリッド", &document.ShowGrid);
+        ImGui::SameLine();
         ImGui::ColorEdit3("背景", &document.Background.x, ImGuiColorEditFlags_NoInputs);
         const float width = (std::max)(64.0f, ImGui::GetContentRegionAvail().x);
         const ImVec2 origin = ImGui::GetCursorScreenPos();
@@ -746,38 +791,194 @@ namespace
         return IM_COL32(70, 70, 70, 255);
     }
 
+    // ドラッグ＆ドロップで並べ替える。ドロップした行の位置へ移す（同じ一覧の中だけ）
+    constexpr const char* kModulePayload = "NIAGARA_MODULE";
+
+    struct ModuleDrag
+    {
+        uint64_t Module = 0;
+        uint64_t Target = 0;
+    };
+
+    // insideCanvas：ノードエディターのキャンバス内では座標が変換されているので、ドラッグ中の小窓を出さない
+    void ModuleDragSource(const Module& module, bool insideCanvas)
+    {
+        const ImGuiDragDropFlags flags =
+            ImGuiDragDropFlags_SourceAllowNullID | (insideCanvas ? ImGuiDragDropFlags_SourceNoPreviewTooltip : 0);
+        if (ImGui::BeginDragDropSource(flags))
+        {
+            ImGui::SetDragDropPayload(kModulePayload, &module.Id, sizeof(module.Id));
+            ImGui::TextUnformatted(ModuleName(module.Kind));
+            ImGui::EndDragDropSource();
+        }
+    }
+
+    void ModuleDropTarget(const Module& module, ModuleDrag& drag)
+    {
+        if (!ImGui::BeginDragDropTarget())
+        {
+            return;
+        }
+        if (const auto* payload = ImGui::AcceptDragDropPayload(kModulePayload))
+        {
+            drag.Module = *static_cast<const uint64_t*>(payload->Data);
+            drag.Target = module.Id;
+        }
+        ImGui::EndDragDropTarget();
+    }
+
+    bool ApplyModuleDrag(std::vector<Module>& modules, const ModuleDrag& drag)
+    {
+        if (drag.Module == 0 || drag.Module == drag.Target)
+        {
+            return false;
+        }
+        const auto findIndex = [&](uint64_t id) {
+            return std::find_if(modules.begin(), modules.end(), [&](const auto& item) { return item.Id == id; }) -
+                   modules.begin();
+        };
+        const auto from = findIndex(drag.Module);
+        const auto to = findIndex(drag.Target);
+        if (from >= static_cast<std::ptrdiff_t>(modules.size()) || to >= static_cast<std::ptrdiff_t>(modules.size()))
+        {
+            return false; // 別の一覧（別のエミッター）からのドロップは受け付けない
+        }
+        Module moved = std::move(modules[from]);
+        modules.erase(modules.begin() + from);
+        modules.insert(modules.begin() + to, std::move(moved));
+        return true;
+    }
+
+    // 選択パネルのモジュール一覧（行をドラッグして並べ替え）
+    bool DrawModuleList(std::vector<Module>& modules)
+    {
+        ModuleDrag drag;
+        for (const auto& module : modules)
+        {
+            ImGui::PushID(static_cast<int>(module.Id));
+            if (ImGui::Selectable(ModuleName(module.Kind), document.SelectedModule == module.Id))
+            {
+                document.SelectedModule = module.Id;
+            }
+            ImGui::SetItemTooltip("ドラッグで並べ替え");
+            ModuleDragSource(module, false);
+            ModuleDropTarget(module, drag);
+            ImGui::PopID();
+        }
+        return ApplyModuleDrag(modules, drag);
+    }
+
+    constexpr float kCardWidth = 236.0f;
+
+    // カードの中の、実行段階（Spawn / Update）ごとの帯とモジュールの行
     bool DrawOverviewStack(std::vector<Module>& modules, uint64_t emitterId)
     {
         bool changed = false;
+        ModuleDrag drag;
         std::optional<Stage> previous;
+        auto* draw = ImGui::GetWindowDrawList();
+        const float rowHeight = ImGui::GetFrameHeight();
         for (auto& module : modules)
         {
             const auto stage = ModuleStage(module);
             if (previous != stage)
             {
-                ImGui::Separator();
+                // 段階の帯：カード幅いっぱいに、段階の色を薄く敷く
+                ImGui::Dummy({0, 2});
                 const auto min = ImGui::GetCursorScreenPos();
-                auto* draw = ImGui::GetWindowDrawList();
-                draw->AddRectFilled(min, {min.x + 222, min.y + ImGui::GetTextLineHeightWithSpacing()},
-                                    IM_COL32(47, 47, 47, 255));
-                draw->AddRectFilled(min, {min.x + 3, min.y + ImGui::GetTextLineHeightWithSpacing()}, StageColor(stage));
-                ImGui::Indent(8);
+                const float bandHeight = ImGui::GetTextLineHeightWithSpacing();
+                draw->AddRectFilled(min, {min.x + kCardWidth, min.y + bandHeight},
+                                    GraphVisuals::ShadeColor(StageColor(stage), 0.55f, 0.55f), 3.0f);
+                draw->AddRectFilled(min, {min.x + 3, min.y + bandHeight}, StageColor(stage), 1.0f);
+                ImGui::SetCursorScreenPos({min.x + 9, min.y + 1});
                 ImGui::TextUnformatted(StageName(stage));
-                ImGui::Unindent(8);
+                ImGui::SetCursorScreenPos({min.x, min.y + bandHeight + 2});
                 previous = stage;
             }
             ImGui::PushID(static_cast<int>(module.Id));
+            const auto rowMin = ImGui::GetCursorScreenPos();
+            // 行の左に段階の色の細い印、右端に有効 / 無効
+            draw->AddRectFilled({rowMin.x + 4, rowMin.y + 4}, {rowMin.x + 6, rowMin.y + rowHeight - 4},
+                                module.Enabled ? StageColor(stage) : IM_COL32(80, 80, 80, 255));
+            ImGui::SetCursorScreenPos({rowMin.x + 12, rowMin.y});
+            if (!module.Enabled)
+            {
+                ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+            }
             if (ImGui::Selectable(ModuleName(module.Kind), document.SelectedModule == module.Id, 0,
-                                  {190, ImGui::GetFrameHeight()}))
+                                  {kCardWidth - 12 - rowHeight - 4, rowHeight}))
             {
                 document.SelectedEmitter = emitterId;
                 document.SelectedModule = module.Id;
             }
-            ImGui::SameLine();
+            if (!module.Enabled)
+            {
+                ImGui::PopStyleColor();
+            }
+            ModuleDragSource(module, true);
+            ModuleDropTarget(module, drag);
+            ImGui::SameLine(0, 4);
+            ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, {3, 3});
             changed |= ImGui::Checkbox("##Enabled", &module.Enabled);
+            ImGui::PopStyleVar();
+            ImGui::SetItemTooltip("モジュールの有効 / 無効");
             ImGui::PopID();
         }
+        changed |= ApplyModuleDrag(modules, drag);
         return changed;
+    }
+
+    // エミッターカードの見出しに置く、小さなトグル（有効 / ソロ）
+    bool CardToggle(const char* label, bool& value, const char* tooltip)
+    {
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, {6, 1});
+        ImGui::PushStyleColor(ImGuiCol_Button, value ? ImGui::GetStyleColorVec4(ImGuiCol_ButtonActive) : ImVec4(0, 0, 0, 0.25f));
+        const bool pressed = ImGui::SmallButton(label);
+        ImGui::PopStyleColor();
+        ImGui::PopStyleVar();
+        ImGui::SetItemTooltip("%s", tooltip);
+        if (pressed)
+        {
+            value = !value;
+        }
+        return pressed;
+    }
+
+    const char* RendererName(RendererKind kind)
+    {
+        switch (kind)
+        {
+            case RendererKind::Sprite:
+                return "Sprite";
+            case RendererKind::Mesh:
+                return "Mesh";
+            case RendererKind::Ribbon:
+                return "Ribbon";
+        }
+        return "Unknown";
+    }
+
+    // キャンバス右上の操作ボタンと右下のミニマップ（Nodes::End() の直後に呼ぶ）
+    void DrawCanvasControls(ImVec2 canvasMin, ImVec2 canvasMax, const std::function<ImU32(uint64_t)>& nodeColor)
+    {
+        switch (GraphUI::CanvasOverlay(canvasMin, canvasMax, document.ShowMinimap, document.Maximized))
+        {
+            case GraphUI::OverlayAction::Frame:
+                Nodes::NavigateToContent();
+                break;
+            case GraphUI::OverlayAction::ToggleMinimap:
+                document.ShowMinimap = !document.ShowMinimap;
+                break;
+            case GraphUI::OverlayAction::ToggleMaximize:
+                document.Maximized = !document.Maximized;
+                break;
+            case GraphUI::OverlayAction::None:
+                break;
+        }
+        if (document.ShowMinimap)
+        {
+            GraphUI::Minimap(canvasMin, canvasMax, nodeColor);
+        }
     }
 
     bool DrawOverview()
@@ -800,16 +1001,6 @@ namespace
             document.RestoreOverview = true;
             changed = true;
         }
-        ImGui::SameLine();
-        if (ImGui::Button("全体を表示"))
-        {
-            Nodes::SetCurrentEditor(document.OverviewContext);
-            if (document.OverviewContext)
-            {
-                Nodes::NavigateToContent();
-            }
-            Nodes::SetCurrentEditor(nullptr);
-        }
         if (!document.OverviewContext)
         {
             Nodes::Config config;
@@ -830,9 +1021,12 @@ namespace
             document.RestoreOverview = false;
         }
         GraphVisuals::PushCanvasStyle();
-        Nodes::Begin("NiagaraSystemCanvas", {0, (std::max)(120.0f, ImGui::GetContentRegionAvail().y)});
+        const ImVec2 canvasMin = ImGui::GetCursorScreenPos();
+        const float canvasHeight = (std::max)(120.0f, ImGui::GetContentRegionAvail().y);
+        const ImVec2 canvasMax(canvasMin.x + ImGui::GetContentRegionAvail().x, canvasMin.y + canvasHeight);
+        Nodes::Begin("NiagaraSystemCanvas", {0, canvasHeight});
         Nodes::BeginNode(systemNode);
-        if (ImGui::Selectable(document.Data.Name.c_str(), document.SelectedEmitter == 0, 0, {210, 26}))
+        if (ImGui::Selectable(document.Data.Name.c_str(), document.SelectedEmitter == 0, 0, {kCardWidth, 26}))
         {
             document.SelectedEmitter = document.SelectedModule = 0;
         }
@@ -845,16 +1039,33 @@ namespace
         {
             ImGui::PushID(static_cast<int>(emitter.Id));
             Nodes::BeginNode(Nodes::NodeId(emitter.Id));
-            if (ImGui::Selectable(emitter.Name.c_str(), document.SelectedEmitter == emitter.Id, 0, {210, 26}))
+            if (ImGui::Selectable(emitter.Name.c_str(), document.SelectedEmitter == emitter.Id, 0, {kCardWidth, 26}))
             {
                 document.SelectedEmitter = emitter.Id;
                 document.SelectedModule = 0;
             }
             const float emitterHeader = ImGui::GetItemRectMax().y;
-            changed |= ImGui::Checkbox("有効", &emitter.Enabled);
+            changed |= CardToggle("有効", emitter.Enabled, "エミッターの有効 / 無効");
             ImGui::SameLine();
-            changed |= ImGui::Checkbox("ソロ", &emitter.Solo);
+            changed |= CardToggle("ソロ", emitter.Solo, "このエミッターだけを再生します");
+            ImGui::SameLine();
+            ImGui::TextDisabled("%u 粒子", emitter.MaxParticles);
             changed |= DrawOverviewStack(emitter.Modules, emitter.Id);
+            // Render の段：描画の種類とマテリアル
+            {
+                ImGui::Dummy({0, 2});
+                const auto min = ImGui::GetCursorScreenPos();
+                const float bandHeight = ImGui::GetTextLineHeightWithSpacing();
+                auto* draw = ImGui::GetWindowDrawList();
+                const ImU32 renderColor = IM_COL32(150, 70, 110, 255);
+                draw->AddRectFilled(min, {min.x + kCardWidth, min.y + bandHeight},
+                                    GraphVisuals::ShadeColor(renderColor, 0.55f, 0.55f), 3.0f);
+                draw->AddRectFilled(min, {min.x + 3, min.y + bandHeight}, renderColor, 1.0f);
+                ImGui::SetCursorScreenPos({min.x + 9, min.y + 1});
+                ImGui::Text("Render · %s%s", RendererName(emitter.Renderer), emitter.Material ? " · マテリアルあり" : "");
+                ImGui::SetCursorScreenPos({min.x, min.y + bandHeight + 4});
+                ImGui::Dummy({kCardWidth, 0});
+            }
             Nodes::EndNode();
             GraphVisuals::DrawHeader(Nodes::NodeId(emitter.Id), emitterHeader, StageColor(Stage::EmitterUpdate));
             const auto position = Nodes::GetNodePosition(Nodes::NodeId(emitter.Id));
@@ -870,6 +1081,10 @@ namespace
             Nodes::NavigateToContent(0.0f);
         }
         Nodes::End();
+        // キャンバスの上に重ねる操作ボタンとミニマップ（ノードより前に出すため End の後に描く）
+        DrawCanvasControls(canvasMin, canvasMax, [](uint64_t id) {
+            return id == ~uint64_t(0) ? StageColor(Stage::SystemUpdate) : StageColor(Stage::EmitterUpdate);
+        });
         Nodes::PopStyleColor(6);
         Nodes::SetCurrentEditor(nullptr);
         return changed;
@@ -1211,7 +1426,10 @@ namespace
     bool DrawSelection()
     {
         bool changed = false;
-        PanelTitle("選択 / Selection");
+        if (PanelTitle("選択", "›##HideRightPanel", "右のパネルをたたむ"))
+        {
+            document.ShowRight = false;
+        }
         auto* emitter = SelectedEmitter();
         if (!emitter)
         {
@@ -1364,15 +1582,7 @@ namespace
             }
             ImGui::EndPopup();
         }
-        for (const auto& module : modules)
-        {
-            ImGui::PushID(static_cast<int>(module.Id));
-            if (ImGui::Selectable(ModuleName(module.Kind), document.SelectedModule == module.Id))
-            {
-                document.SelectedModule = module.Id;
-            }
-            ImGui::PopID();
-        }
+        changed |= DrawModuleList(modules);
         if (auto* module = SelectedModule())
         {
             ImGui::SeparatorText(ModuleName(module->Kind));
@@ -1381,18 +1591,6 @@ namespace
                 return item.Id == module->Id;
             });
             const size_t index = static_cast<size_t>(iterator - modules.begin());
-            if (ImGui::Button("上へ") && index > 0)
-            {
-                std::swap(modules[index], modules[index - 1]);
-                changed = true;
-            }
-            ImGui::SameLine();
-            if (ImGui::Button("下へ") && index + 1 < modules.size())
-            {
-                std::swap(modules[index], modules[index + 1]);
-                changed = true;
-            }
-            ImGui::SameLine();
             if (ImGui::Button("モジュールを削除"))
             {
                 modules.erase(modules.begin() + index);
@@ -1554,6 +1752,279 @@ namespace
         ImGui::EndChild();
         return changed;
     }
+    // ---- レイアウト：左（プレビュー / パラメーター）、中央（概要 / グラフ + 下段）、右（選択）
+    // 再生バー（下段をたたんだときの 1 行）
+    void DrawPlayBar()
+    {
+        GraphUI::ToolbarScope toolbar;
+        if (ImGui::Button(document.Playing ? "一時停止" : "再生"))
+        {
+            document.Playing = !document.Playing;
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("先頭"))
+        {
+            Seek(0.0f);
+        }
+        ImGui::SameLine();
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextDisabled("%.2f / %.2f 秒", DisplayTime(), document.Data.Duration);
+    }
+
+    bool DrawBottomPanel()
+    {
+        bool changed = false;
+        if (!document.ShowBottom)
+        {
+            DrawPlayBar();
+            ImGui::SameLine();
+            const char* label = "▴ タイムライン";
+            const float x = ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x - ImGui::CalcTextSize(label).x -
+                            ImGui::GetStyle().FramePadding.x * 2.0f;
+            ImGui::SetCursorPosX((std::max)(x, ImGui::GetCursorPosX()));
+            if (ImGui::SmallButton(label))
+            {
+                document.ShowBottom = true;
+            }
+            ImGui::SetItemTooltip("タイムライン / カーブ / ログを開く");
+            return false;
+        }
+        if (ImGui::BeginTabBar("NiagaraBottomTabs"))
+        {
+            if (ImGui::BeginTabItem("タイムライン"))
+            {
+                changed |= DrawTimeline();
+                ImGui::EndTabItem();
+            }
+            if (ImGui::BeginTabItem("カーブ"))
+            {
+                auto* module = SelectedModule();
+                if (module && (module->Kind == ModuleKind::ColorOverLife || module->Kind == ModuleKind::ScaleOverLife))
+                {
+                    changed |= DrawCurve(*module);
+                }
+                else
+                {
+                    ImGui::TextDisabled("Color Over Life / Scale Over Lifeを選択してください。");
+                }
+                ImGui::EndTabItem();
+            }
+            if (ImGui::BeginTabItem("ログ"))
+            {
+                ImGui::TextWrapped("%s", document.Diagnostic.empty() ? "システム検証: エラーなし"
+                                                                     : document.Diagnostic.c_str());
+                if (!document.Preview.Diagnostic().empty())
+                {
+                    ImGui::TextWrapped("%s", document.Preview.Diagnostic().c_str());
+                }
+                if (!NiagaraRenderer::LastError().empty())
+                {
+                    ImGui::TextWrapped("%s", NiagaraRenderer::LastError().c_str());
+                }
+                if (!document.Status.empty())
+                {
+                    ImGui::TextWrapped("%s", document.Status.c_str());
+                }
+                ImGui::EndTabItem();
+            }
+            if (ImGui::TabItemButton("▾", ImGuiTabItemFlags_Trailing))
+            {
+                document.ShowBottom = false;
+            }
+            ImGui::SetItemTooltip("下段をたたむ（再生バーだけにする）");
+            ImGui::EndTabBar();
+        }
+        return changed;
+    }
+
+    // モジュールグラフ：パンくずリスト（システム › エミッター › モジュール）とキャンバス
+    bool DrawModuleGraph()
+    {
+        auto* module = SelectedModule();
+        const auto* emitter = SelectedEmitter();
+        std::vector<std::string> crumbs{document.Data.Name};
+        if (emitter)
+        {
+            crumbs.push_back(emitter->Name);
+        }
+        if (module)
+        {
+            crumbs.push_back(ModuleName(module->Kind));
+        }
+        if (const int clicked = GraphUI::Breadcrumb(crumbs); clicked == 0)
+        {
+            document.SelectedEmitter = document.SelectedModule = 0;
+            document.SelectOverviewTab = true;
+        }
+        else if (clicked == 1 && emitter)
+        {
+            document.SelectedModule = 0;
+            document.SelectOverviewTab = true;
+        }
+        if (!module || module->Kind != ModuleKind::CustomGraph)
+        {
+            ImGui::TextWrapped("Custom Graphモジュールを追加・選択すると、マテリアルと共通のノードで粒子処理を編集できます。");
+            return false;
+        }
+        if (!document.GraphContext || document.GraphModule != module->Id)
+        {
+            ClearGraphContext();
+            Nodes::Config config;
+            config.SettingsFile = nullptr;
+            document.GraphContext = Nodes::CreateEditor(&config);
+            document.GraphModule = module->Id;
+            Nodes::SetCurrentEditor(document.GraphContext);
+            for (const auto& node : module->Graph.Nodes)
+            {
+                Nodes::SetNodePosition(Nodes::NodeId(node.Id), {node.Position[0], node.Position[1]});
+            }
+            Nodes::SetCurrentEditor(nullptr);
+        }
+        NiagaraGraph::ViewState view{document.Maximized, document.ShowMinimap};
+        return NiagaraGraph::Draw(*module, document.GraphContext, document.Diagnostic, view);
+    }
+
+    bool DrawCenterPanel(float height)
+    {
+        bool changed = false;
+        const bool bottomVisible = !document.Maximized;
+        const float collapsedBottom = ImGui::GetFrameHeight() + ImGui::GetStyle().WindowPadding.y * 2.0f + 2.0f;
+        const float bottomHeight = !bottomVisible        ? 0.0f
+                                   : document.ShowBottom ? (std::clamp)(height * 0.28f, 165.0f, 260.0f)
+                                                         : collapsedBottom;
+        const float spacing = bottomVisible ? ImGui::GetStyle().ItemSpacing.y : 0.0f;
+        // パネルの開閉で外側のテーブル ID が変わっても、タブの選択状態を保つため ID の基点を固定する
+        ImGui::PushOverrideID(ImHashStr("NiagaraCenterPanel"));
+        ImGui::BeginChild("OverviewAndGraph", {0, (std::max)(100.0f, height - bottomHeight - spacing)},
+                          ImGuiChildFlags_Borders);
+        if (ImGui::BeginTabBar("NiagaraCenter"))
+        {
+            const auto overviewFlags = document.SelectOverviewTab ? ImGuiTabItemFlags_SetSelected : ImGuiTabItemFlags_None;
+            document.SelectOverviewTab = false;
+            if (ImGui::BeginTabItem("システム概要", nullptr, overviewFlags))
+            {
+                document.GraphView = false;
+                changed |= DrawOverview();
+                ImGui::EndTabItem();
+            }
+            if (ImGui::BeginTabItem("モジュールグラフ"))
+            {
+                document.GraphView = true;
+                changed |= DrawModuleGraph();
+                ImGui::EndTabItem();
+            }
+            ImGui::EndTabBar();
+        }
+        ImGui::EndChild();
+        if (bottomVisible)
+        {
+            ImGui::BeginChild("NiagaraBottomPanel", {0, bottomHeight}, ImGuiChildFlags_Borders,
+                              document.ShowBottom ? 0 : ImGuiWindowFlags_NoScrollbar);
+            changed |= DrawBottomPanel();
+            ImGui::EndChild();
+        }
+        ImGui::PopID();
+        return changed;
+    }
+
+    bool DrawLeftPanel(float height)
+    {
+        const float previewHeight = (std::max)(160.0f, height * 0.55f);
+        ImGui::BeginChild("NiagaraPreviewPanel", {0, previewHeight}, ImGuiChildFlags_Borders);
+        DrawPreview();
+        ImGui::EndChild();
+        ImGui::BeginChild("NiagaraParametersPanel",
+                          {0, (std::max)(80.0f, height - previewHeight - ImGui::GetStyle().ItemSpacing.y)},
+                          ImGuiChildFlags_Borders);
+        const bool changed = DrawParameters();
+        ImGui::EndChild();
+        return changed;
+    }
+
+    bool DrawWorkspace(float height)
+    {
+        bool changed = false;
+        const bool maximized = document.Maximized;
+        const bool showLeft = document.ShowLeft && !maximized;
+        const bool showRight = document.ShowRight && !maximized;
+        const float strip = ImGui::GetFrameHeight();
+        // たたんだパネルは細い帯になる（押すと開く）
+        if (!maximized && !document.ShowLeft)
+        {
+            if (GraphUI::CollapsedPanelStrip("##ShowLeftPanels", "›", height))
+            {
+                document.ShowLeft = true;
+            }
+            ImGui::SetItemTooltip("プレビュー / パラメーターを開く");
+            ImGui::SameLine(0, 2);
+        }
+        const float rightStrip = (!maximized && !document.ShowRight) ? strip + 2.0f : 0.0f;
+        const int columns = 1 + (showLeft ? 1 : 0) + (showRight ? 1 : 0);
+        char tableId[40];
+        snprintf(tableId, sizeof(tableId), "NiagaraLayout%d%d", showLeft ? 1 : 0, showRight ? 1 : 0);
+        const float width = (std::max)(200.0f, ImGui::GetContentRegionAvail().x - rightStrip);
+        if (ImGui::BeginTable(tableId, columns, ImGuiTableFlags_Resizable | ImGuiTableFlags_BordersInnerV, {width, height}))
+        {
+            if (showLeft)
+            {
+                ImGui::TableSetupColumn("Left", ImGuiTableColumnFlags_WidthStretch, 0.24f);
+            }
+            ImGui::TableSetupColumn("Center", ImGuiTableColumnFlags_WidthStretch, 0.52f);
+            if (showRight)
+            {
+                ImGui::TableSetupColumn("Right", ImGuiTableColumnFlags_WidthStretch, 0.24f);
+            }
+            ImGui::TableNextRow();
+            int column = 0;
+            if (showLeft)
+            {
+                ImGui::TableSetColumnIndex(column++);
+                changed |= DrawLeftPanel(height);
+            }
+            ImGui::TableSetColumnIndex(column++);
+            changed |= DrawCenterPanel(height);
+            if (showRight)
+            {
+                ImGui::TableSetColumnIndex(column++);
+                ImGui::BeginChild("NiagaraSelection", {0, height}, ImGuiChildFlags_Borders);
+                changed |= DrawSelection();
+                ImGui::EndChild();
+            }
+            ImGui::EndTable();
+        }
+        if (rightStrip > 0.0f)
+        {
+            ImGui::SameLine(0, 2);
+            if (GraphUI::CollapsedPanelStrip("##ShowRightPanel", "‹", height))
+            {
+                document.ShowRight = true;
+            }
+            ImGui::SetItemTooltip("選択パネルを開く");
+        }
+        return changed;
+    }
+
+    GraphUI::StatusInfo BuildStatus()
+    {
+        GraphUI::StatusInfo status;
+        status.Dirty = document.Dirty;
+        status.Message = document.Preview.Seeking() ? std::string("シーク位置を再計算中…") : document.Status;
+        status.Error = !document.Diagnostic.empty() ? document.Diagnostic : document.Preview.Diagnostic();
+        if (!document.Loaded)
+        {
+            return status;
+        }
+        if (const auto* module = SelectedModule(); document.GraphView && module && module->Kind == ModuleKind::CustomGraph)
+        {
+            status.NodeCount = static_cast<int>(module->Graph.Nodes.size());
+            status.LinkCount = static_cast<int>(module->Graph.Links.size());
+        }
+        char text[96];
+        snprintf(text, sizeof(text), "粒子 %zu · エミッター %zu", document.Preview.Particles().size(),
+                 document.Data.Emitters.size());
+        status.Cost = text;
+        return status;
+    }
 }
 
 void NiagaraWindow::Open(const std::filesystem::path& path)
@@ -1624,6 +2095,15 @@ void NiagaraWindow::Draw(bool* open)
     {
         if (ImGui::BeginMenu("ファイル"))
         {
+            if (ImGui::MenuItem("新規"))
+            {
+                RequestNewDocument();
+            }
+            if (ImGui::MenuItem("開く..."))
+            {
+                RequestOpenDocument();
+            }
+            ImGui::Separator();
             if (ImGui::MenuItem("保存", "Ctrl+S", false, document.Loaded))
             {
                 SaveDocument();
@@ -1649,6 +2129,12 @@ void NiagaraWindow::Draw(bool* open)
         if (ImGui::BeginMenu("表示"))
         {
             ImGui::MenuItem("プレビューのグリッド", nullptr, &document.ShowGrid);
+            ImGui::Separator();
+            ImGui::MenuItem("左のパネル（プレビュー / パラメーター）", nullptr, &document.ShowLeft);
+            ImGui::MenuItem("右のパネル（選択）", nullptr, &document.ShowRight);
+            ImGui::MenuItem("下段（タイムライン）", nullptr, &document.ShowBottom);
+            ImGui::MenuItem("ミニマップ", nullptr, &document.ShowMinimap);
+            ImGui::MenuItem("グラフを最大化", nullptr, &document.Maximized);
             ImGui::EndMenu();
         }
         ImGui::EndMenuBar();
@@ -1674,156 +2160,19 @@ void NiagaraWindow::Draw(bool* open)
         }
         const System before = document.Data;
         bool changed = false;
-        const float fullHeight = (std::max)(240.0f, ImGui::GetContentRegionAvail().y - 26.0f);
-        const float timelineHeight = (std::clamp)(fullHeight * 0.25f, 165.0f, 240.0f);
-        const float height = (std::max)(100.0f, fullHeight - timelineHeight - 8);
-        if (ImGui::BeginTable("NiagaraWorkspace", 2, ImGuiTableFlags_Resizable | ImGuiTableFlags_BordersInnerV,
-                              {0, fullHeight}))
+        if (document.Preview.Seeking())
         {
-            ImGui::TableSetupColumn("Workspace", ImGuiTableColumnFlags_WidthStretch, 0.76f);
-            ImGui::TableSetupColumn("Selection", ImGuiTableColumnFlags_WidthStretch, 0.24f);
-            ImGui::TableNextRow();
-            ImGui::TableSetColumnIndex(0);
-            ImGui::BeginChild("NiagaraWorkspaceBody", {0, fullHeight});
-            const bool graphView = document.GraphView;
-            if (ImGui::BeginTable("NiagaraPanels", 3, ImGuiTableFlags_Resizable | ImGuiTableFlags_BordersInnerV,
-                                  {0, height}))
+            // シーク中だけ 1 行使う（中断ボタン）
+            ImGui::TextDisabled("シーク位置を再計算中…");
+            ImGui::SameLine();
+            if (ImGui::SmallButton("シークを中断"))
             {
-                ImGui::TableSetupColumn("Preview", ImGuiTableColumnFlags_WidthStretch, 0.23f);
-                ImGui::TableSetupColumn("Parameters", ImGuiTableColumnFlags_WidthStretch, 0.25f);
-                ImGui::TableSetupColumn("Overview / Graph", ImGuiTableColumnFlags_WidthStretch, 0.52f);
-                ImGui::TableNextRow();
-                ImGui::TableSetColumnIndex(0);
-                ImGui::BeginChild("NiagaraPreviewPanel", {0, height}, ImGuiChildFlags_Borders);
-                DrawPreview();
-                ImGui::EndChild();
-                ImGui::TableSetColumnIndex(1);
-                ImGui::BeginChild("NiagaraScriptSidebar", {0, height});
-                if (graphView)
-                {
-                    ImGui::BeginChild("NiagaraScriptDetails", {0, height * 0.32f}, ImGuiChildFlags_Borders);
-                    PanelTitle("スクリプト詳細 / Script Details");
-                    auto* module = SelectedModule();
-                    if (module && module->Kind == ModuleKind::CustomGraph)
-                    {
-                        changed |= DrawModuleValues(*module);
-                    }
-                    else
-                    {
-                        ImGui::TextWrapped("Custom Graphモジュールを選択してください。");
-                    }
-                    ImGui::EndChild();
-                }
-                ImGui::BeginChild("NiagaraParametersPanel", {0, graphView ? height * 0.47f : 0},
-                                  ImGuiChildFlags_Borders);
-                changed |= DrawParameters();
-                ImGui::EndChild();
-                if (graphView)
-                {
-                    ImGui::BeginChild("NiagaraGraphStats", {0, 0}, ImGuiChildFlags_Borders);
-                    PanelTitle("統計 / Stats");
-                    if (const auto* module = SelectedModule(); module && module->Kind == ModuleKind::CustomGraph)
-                    {
-                        ImGui::Text("Nodes: %zu / Links: %zu", module->Graph.Nodes.size(), module->Graph.Links.size());
-                    }
-                    ImGui::EndChild();
-                }
-                ImGui::EndChild();
-                ImGui::TableSetColumnIndex(2);
-                ImGui::BeginChild("OverviewAndGraph", {0, height}, ImGuiChildFlags_Borders);
-                if (ImGui::BeginTabBar("NiagaraCenter"))
-                {
-                    if (ImGui::BeginTabItem("システム概要"))
-                    {
-                        document.GraphView = false;
-                        changed |= DrawOverview();
-                        ImGui::EndTabItem();
-                    }
-                    if (ImGui::BeginTabItem("モジュールグラフ"))
-                    {
-                        document.GraphView = true;
-                        auto* module = SelectedModule();
-                        if (module && module->Kind == ModuleKind::CustomGraph)
-                        {
-                            if (!document.GraphContext || document.GraphModule != module->Id)
-                            {
-                                ClearGraphContext();
-                                Nodes::Config config;
-                                config.SettingsFile = nullptr;
-                                document.GraphContext = Nodes::CreateEditor(&config);
-                                document.GraphModule = module->Id;
-                                Nodes::SetCurrentEditor(document.GraphContext);
-                                for (const auto& node : module->Graph.Nodes)
-                                {
-                                    Nodes::SetNodePosition(Nodes::NodeId(node.Id),
-                                                           {node.Position[0], node.Position[1]});
-                                }
-                                Nodes::SetCurrentEditor(nullptr);
-                            }
-                            changed |= NiagaraGraph::Draw(*module, document.GraphContext, document.Diagnostic);
-                        }
-                        else
-                        {
-                            ImGui::TextWrapped(
-                                "Custom Graphモジュールを追加・選択すると、マテリアルと共通のノードで粒子処理を編集できます。");
-                        }
-                        ImGui::EndTabItem();
-                    }
-                    ImGui::EndTabBar();
-                }
-                ImGui::EndChild();
-                ImGui::EndTable();
+                Seek(document.Preview.Time());
             }
-            ImGui::BeginChild("NiagaraBottomPanel", {0, 0}, ImGuiChildFlags_Borders);
-            if (ImGui::BeginTabBar("NiagaraBottomTabs"))
-            {
-                if (ImGui::BeginTabItem("タイムライン"))
-                {
-                    changed |= DrawTimeline();
-                    ImGui::EndTabItem();
-                }
-                if (ImGui::BeginTabItem("カーブ"))
-                {
-                    auto* module = SelectedModule();
-                    if (module &&
-                        (module->Kind == ModuleKind::ColorOverLife || module->Kind == ModuleKind::ScaleOverLife))
-                    {
-                        changed |= DrawCurve(*module);
-                    }
-                    else
-                    {
-                        ImGui::TextDisabled("Color Over Life / Scale Over Lifeを選択してください。");
-                    }
-                    ImGui::EndTabItem();
-                }
-                if (ImGui::BeginTabItem("Niagaraログ"))
-                {
-                    ImGui::TextWrapped("%s", document.Diagnostic.empty() ? "システム検証: エラーなし"
-                                                                         : document.Diagnostic.c_str());
-                    if (!document.Preview.Diagnostic().empty())
-                    {
-                        ImGui::TextWrapped("%s", document.Preview.Diagnostic().c_str());
-                    }
-                    if (!NiagaraRenderer::LastError().empty())
-                    {
-                        ImGui::TextWrapped("%s", NiagaraRenderer::LastError().c_str());
-                    }
-                    if (!document.Status.empty())
-                    {
-                        ImGui::TextWrapped("%s", document.Status.c_str());
-                    }
-                    ImGui::EndTabItem();
-                }
-                ImGui::EndTabBar();
-            }
-            ImGui::EndChild();
-            ImGui::EndChild();
-            ImGui::TableSetColumnIndex(1);
-            ImGui::BeginChild("NiagaraSelection", {0, fullHeight}, ImGuiChildFlags_Borders);
-            changed |= DrawSelection();
-            ImGui::EndChild();
-            ImGui::EndTable();
         }
+        const float fullHeight =
+            (std::max)(240.0f, ImGui::GetContentRegionAvail().y - GraphUI::StatusBarHeight() - 4.0f);
+        changed |= DrawWorkspace(fullHeight);
         if (changed)
         {
             if (!document.EditStart)
@@ -1856,19 +2205,6 @@ void NiagaraWindow::Draw(bool* open)
                 document.Preview.Advance((std::min)(ImGui::GetIO().DeltaTime, 0.1f) * document.Speed);
             }
         }
-        if (document.Preview.Seeking())
-        {
-            ImGui::TextUnformatted("シーク位置を再計算中…");
-            ImGui::SameLine();
-            if (ImGui::SmallButton("シークを中断"))
-            {
-                Seek(document.Preview.Time());
-            }
-        }
-        if (!document.Preview.Diagnostic().empty())
-        {
-            ImGui::TextWrapped("%s", document.Preview.Diagnostic().c_str());
-        }
     }
     else
     {
@@ -1876,14 +2212,13 @@ void NiagaraWindow::Draw(bool* open)
         ImGui::TextWrapped(
             "Niagaraシステムを新規作成するか、アセットブラウザーで.naiagaraファイルをダブルクリックしてください。");
     }
-    if (!document.Diagnostic.empty())
+    // ステータスバー（保存状態 / 粒子数 / メッセージ）。マテリアルグラフと同じ位置・書式
+    const float statusY = ImGui::GetWindowContentRegionMax().y - GraphUI::StatusBarHeight();
+    if (ImGui::GetCursorPosY() < statusY)
     {
-        ImGui::TextColored({1.0f, 0.55f, 0.35f, 1.0f}, "%s", document.Diagnostic.c_str());
+        ImGui::SetCursorPosY(statusY);
     }
-    if (!document.Status.empty())
-    {
-        ImGui::TextWrapped("%s", document.Status.c_str());
-    }
+    GraphUI::StatusBar(BuildStatus());
     ConfirmPending(open);
     ImGui::End();
 }

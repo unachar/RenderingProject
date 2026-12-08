@@ -32,6 +32,14 @@ namespace Niagara
         static_assert(offsetof(GPUReferenceParticle, SizeInitialSeed) == 48);
         static_assert(offsetof(GPUReferenceParticle, InitialColor) == 64);
 
+        struct GPUDispatch
+        {
+            std::vector<size_t> Indices;
+            size_t First = 0;
+            size_t UniformOffset = 0;
+            ID3D12PipelineState* Pipeline = nullptr;
+        };
+
         struct GPUState
         {
             ComPtr<ID3D12Device> Device;
@@ -41,13 +49,31 @@ namespace Niagara
             ComPtr<ID3D12Fence> Fence;
             ComPtr<ID3D12RootSignature> Root;
             ComPtr<ID3D12Resource> Upload, Buffer, Readback;
+            uint8_t* MappedUpload = nullptr;
+            uint8_t* MappedReadback = nullptr;
             std::unordered_map<std::string, ComPtr<ID3D12PipelineState>> Pipelines;
+            std::unordered_map<uint64_t, ID3D12PipelineState*> PipelinesByHash;
+            std::vector<GPUDispatch> ScratchDispatches;
+            std::vector<size_t> ScratchIndices;
+            std::vector<GPUReferenceParticle> ScratchPacked;
+            std::vector<std::array<float, 4>> ScratchUniforms;
             HANDLE Event = nullptr;
             uint64_t Submitted = 0;
             size_t Capacity = 0;
 
             ~GPUState()
             {
+                if (Upload && MappedUpload)
+                {
+                    Upload->Unmap(0, nullptr);
+                    MappedUpload = nullptr;
+                }
+                if (Readback && MappedReadback)
+                {
+                    const D3D12_RANGE noWrite{0, 0};
+                    Readback->Unmap(0, &noWrite);
+                    MappedReadback = nullptr;
+                }
                 if (Event)
                 {
                     CloseHandle(Event);
@@ -188,19 +214,132 @@ namespace Niagara
             {
                 return false;
             }
+            void* mappedUpload = nullptr;
+            void* mappedReadback = nullptr;
+            const D3D12_RANGE noRead{0, 0};
+            if (!Result(newUpload->Map(0, &noRead, &mappedUpload), "upload persistent map", diagnostic) ||
+                !Result(newReadback->Map(0, nullptr, &mappedReadback), "readback persistent map", diagnostic))
+            {
+                if (mappedUpload)
+                {
+                    newUpload->Unmap(0, nullptr);
+                }
+                return false;
+            }
+            if (gpu.Upload && gpu.MappedUpload)
+            {
+                gpu.Upload->Unmap(0, nullptr);
+            }
+            if (gpu.Readback && gpu.MappedReadback)
+            {
+                gpu.Readback->Unmap(0, &noRead);
+            }
             gpu.Upload = std::move(newUpload);
             gpu.Buffer = std::move(newBuffer);
             gpu.Readback = std::move(newReadback);
+            gpu.MappedUpload = static_cast<uint8_t*>(mappedUpload);
+            gpu.MappedReadback = static_cast<uint8_t*>(mappedReadback);
             gpu.Capacity = capacity;
             return true;
         }
 
         std::string Number(float value)
         {
-            std::ostringstream stream;
-            stream.imbue(std::locale::classic());
-            stream << std::scientific << std::setprecision(9) << value;
-            return stream.str();
+            char buffer[48]{};
+            const int length = snprintf(buffer, sizeof(buffer), "%.9e", static_cast<double>(value));
+            if (length > 0 && length < static_cast<int>(sizeof(buffer)))
+            {
+                return std::string(buffer, static_cast<size_t>(length));
+            }
+            return "0.0";
+        }
+
+        void MixHash(uint64_t& hash, const void* data, size_t bytes)
+        {
+            const auto* raw = static_cast<const unsigned char*>(data);
+            for (size_t i = 0; i < bytes; ++i)
+            {
+                hash = (hash ^ raw[i]) * 1099511628211ull;
+            }
+        }
+
+        void MixStringHash(uint64_t& hash, const std::string& text)
+        {
+            const uint64_t len = text.size();
+            MixHash(hash, &len, sizeof(len));
+            MixHash(hash, text.data(), text.size());
+        }
+
+        // Structural hash of the emitter shader inputs so unchanged emitters skip per-step HLSL codegen.
+        uint64_t HashEmitterShader(const System& system, const Emitter& emitter)
+        {
+            uint64_t hash = 14695981039346656037ull;
+            MixHash(hash, &system.Seed, sizeof(system.Seed));
+            const uint64_t paramCount = system.Parameters.size();
+            MixHash(hash, &paramCount, sizeof(paramCount));
+            for (const auto& parameter : system.Parameters)
+            {
+                MixStringHash(hash, parameter.Name);
+            }
+            const uint64_t moduleCount = emitter.Modules.size();
+            MixHash(hash, &moduleCount, sizeof(moduleCount));
+            for (const auto& module : emitter.Modules)
+            {
+                const uint8_t enabled = module.Enabled ? 1u : 0u;
+                MixHash(hash, &enabled, sizeof(enabled));
+                if (!module.Enabled)
+                {
+                    continue;
+                }
+                const int32_t kind = static_cast<int32_t>(module.Kind);
+                const int32_t stage = static_cast<int32_t>(module.ExecutionStage);
+                const int32_t target = static_cast<int32_t>(module.Target);
+                MixHash(hash, &kind, sizeof(kind));
+                MixHash(hash, &stage, sizeof(stage));
+                MixHash(hash, &target, sizeof(target));
+                const uint64_t curveCount = module.Curve.size();
+                MixHash(hash, &curveCount, sizeof(curveCount));
+                for (const auto& key : module.Curve)
+                {
+                    MixHash(hash, &key.Time, sizeof(key.Time));
+                    MixHash(hash, key.Value.data(), sizeof(key.Value));
+                }
+                if (module.Kind == ModuleKind::CustomGraph && module.ExecutionStage == Stage::ParticleUpdate)
+                {
+                    MixHash(hash, &module.OutputPin, sizeof(module.OutputPin));
+                    const uint64_t nodeCount = module.Graph.Nodes.size();
+                    MixHash(hash, &nodeCount, sizeof(nodeCount));
+                    for (const auto& node : module.Graph.Nodes)
+                    {
+                        MixHash(hash, &node.Id, sizeof(node.Id));
+                        const int32_t nodeKind = static_cast<int32_t>(node.Kind);
+                        MixHash(hash, &nodeKind, sizeof(nodeKind));
+                        MixStringHash(hash, node.Name);
+                        MixHash(hash, node.Value.data(), sizeof(node.Value));
+                        MixHash(hash, &node.OutputPin, sizeof(node.OutputPin));
+                        const uint64_t inCount = node.InputPins.size();
+                        MixHash(hash, &inCount, sizeof(inCount));
+                        if (!node.InputPins.empty())
+                        {
+                            MixHash(hash, node.InputPins.data(), node.InputPins.size() * sizeof(uint64_t));
+                        }
+                        const uint64_t splitCount = node.SplitPins.size();
+                        MixHash(hash, &splitCount, sizeof(splitCount));
+                        if (!node.SplitPins.empty())
+                        {
+                            MixHash(hash, node.SplitPins.data(), node.SplitPins.size() * sizeof(uint64_t));
+                        }
+                    }
+                    const uint64_t linkCount = module.Graph.Links.size();
+                    MixHash(hash, &linkCount, sizeof(linkCount));
+                    for (const auto& link : module.Graph.Links)
+                    {
+                        MixHash(hash, &link.SourcePin, sizeof(link.SourcePin));
+                        MixHash(hash, &link.TargetPin, sizeof(link.TargetPin));
+                    }
+                }
+            }
+            return hash;
         }
 
         std::string Vector(const std::array<float, 4>& value)
@@ -276,22 +415,24 @@ float t=saturate(p.PositionAge.w/max(p.VelocityLifetime.w,1.0/60.0));
                         }
                         break;
                     case ModuleKind::PointAttraction:
-                        shader += "float3 q=v.xyz-p.PositionAge.xyz;float r=length(q);"
-                                  "if(r>1e-5&&r<s.x)p.VelocityLifetime.xyz+=q*(v.w*pow(1-r/s.x,s.y)*Dt/r);";
+                        shader += "float3 q=v.xyz-p.PositionAge.xyz;float rSq=dot(q,q);"
+                                  "if(rSq>1e-10&&rSq<s.x*s.x){float r=sqrt(rSq);"
+                                  "p.VelocityLifetime.xyz+=q*(v.w*pow(1-r*rcp(s.x),s.y)*Dt*rcp(r));}";
                         break;
                     case ModuleKind::VortexForce:
                         shader += "float3 axis=normalize(v.xyz);float3 q=p.PositionAge.xyz-s.xyz;"
-                                  "q-=axis*dot(q,axis);float r=length(q);"
-                                  "if(r>1e-5&&r<s.w)p.VelocityLifetime.xyz+=cross(axis,q)*(v.w*(1-r/s.w)*Dt/r);";
+                                  "q-=axis*dot(q,axis);float rSq=dot(q,q);"
+                                  "if(rSq>1e-10&&rSq<s.w*s.w){float r=sqrt(rSq);"
+                                  "p.VelocityLifetime.xyz+=cross(axis,q)*(v.w*(1-r*rcp(s.w))*Dt*rcp(r));}";
                         break;
                     case ModuleKind::LimitVelocity:
-                        shader += "float speed=length(p.VelocityLifetime.xyz);"
-                                  "if(speed>v.x&&speed>1e-5)p.VelocityLifetime.xyz*=v.x/speed;";
+                        shader += "float speedSq=dot(p.VelocityLifetime.xyz,p.VelocityLifetime.xyz);"
+                                  "if(speedSq>v.x*v.x&&speedSq>1e-10)p.VelocityLifetime.xyz*=v.x*rsqrt(speedSq);";
                         break;
                     case ModuleKind::RenderRadialWave:
-                        shader += "float3 q=p.PositionAge.xyz-v.xyz;float r=length(q);"
-                                  "if(r>1e-5&&r<s.w){float phase=(r*s.y-Time*s.x)*6.283185307+s.z;"
-                                  "p.VelocityLifetime.xyz+=q*(sin(phase)*v.w*(1-r/s.w)*Dt/r);}";
+                        shader += "float3 q=p.PositionAge.xyz-v.xyz;float rSq=dot(q,q);"
+                                  "if(rSq>1e-10&&rSq<s.w*s.w){float r=sqrt(rSq);float phase=(r*s.y-Time*s.x)*6.283185307+s.z;"
+                                  "p.VelocityLifetime.xyz+=q*(sin(phase)*v.w*(1-r*rcp(s.w))*Dt*rcp(r));}";
                         break;
                     case ModuleKind::RenderSpeedColor:
                         shader += "float blend=saturate((length(p.VelocityLifetime.xyz)-v.w)/max(s.w-v.w,1e-5));"
@@ -411,6 +552,7 @@ float t=saturate(p.PositionAge.w/max(p.VelocityLifetime.w,1.0/60.0));
             if (gpu.Pipelines.size() >= 64)
             {
                 gpu.Pipelines.clear();
+                gpu.PipelinesByHash.clear();
             }
             pipeline = created.Get();
             gpu.Pipelines.emplace(shader, std::move(created));
@@ -449,35 +591,52 @@ float t=saturate(p.PositionAge.w/max(p.VelocityLifetime.w,1.0/60.0));
             return true;
         }
 
-        struct Dispatch
-        {
-            std::vector<size_t> Indices;
-            size_t First = 0, UniformOffset = 0;
-            ID3D12PipelineState* Pipeline = nullptr;
-        };
-        std::vector<Dispatch> dispatches(updates.size());
-        std::unordered_map<uint64_t, size_t> byEmitter;
-        for (size_t i = 0; i < updates.size(); ++i)
-        {
-            byEmitter.emplace(updates[i].Source->Id, i);
-        }
-        for (size_t i = 0; i < particles.size(); ++i)
-        {
-            const auto found = byEmitter.find(particles[i].EmitterId);
-            if (found != byEmitter.end())
-            {
-                dispatches[found->second].Indices.push_back(i);
-            }
-        }
         if (!Initialize(diagnostic))
         {
             return false;
         }
         auto& gpu = *state;
-        std::vector<size_t> indices;
-        std::vector<GPUReferenceParticle> packed;
+        auto& dispatches = gpu.ScratchDispatches;
+        dispatches.resize(updates.size());
+        for (auto& dispatch : dispatches)
+        {
+            dispatch.Indices.clear();
+            dispatch.First = 0;
+            dispatch.UniformOffset = 0;
+            dispatch.Pipeline = nullptr;
+        }
+
+        uint64_t cachedEmitterId = 0;
+        size_t cachedSlot = updates.size();
+        for (size_t i = 0; i < particles.size(); ++i)
+        {
+            const uint64_t emitterId = particles[i].EmitterId;
+            if (cachedSlot < updates.size() && cachedEmitterId == emitterId)
+            {
+                dispatches[cachedSlot].Indices.push_back(i);
+                continue;
+            }
+            for (size_t u = 0; u < updates.size(); ++u)
+            {
+                if (updates[u].Source->Id == emitterId)
+                {
+                    cachedEmitterId = emitterId;
+                    cachedSlot = u;
+                    dispatches[u].Indices.push_back(i);
+                    break;
+                }
+            }
+        }
+
+        auto& indices = gpu.ScratchIndices;
+        auto& packed = gpu.ScratchPacked;
         using Uniform = std::array<float, 4>;
-        std::vector<Uniform> uniforms;
+        auto& uniforms = gpu.ScratchUniforms;
+        indices.clear();
+        packed.clear();
+        uniforms.clear();
+        indices.reserve(particles.size());
+        packed.reserve(particles.size());
         for (size_t i = 0; i < updates.size(); ++i)
         {
             auto& dispatch = dispatches[i];
@@ -515,10 +674,20 @@ float t=saturate(p.PositionAge.w/max(p.VelocityLifetime.w,1.0/60.0));
             {
                 uniforms.emplace_back();
             }
-            const auto shader = Shader(resolved, emitter, diagnostic);
-            if (shader.empty() || !Pipeline(gpu, shader, dispatch.Pipeline, diagnostic))
+            const uint64_t emitterHash = HashEmitterShader(resolved, emitter);
+            if (const auto cachedPipeline = gpu.PipelinesByHash.find(emitterHash);
+                cachedPipeline != gpu.PipelinesByHash.end())
             {
-                return false;
+                dispatch.Pipeline = cachedPipeline->second;
+            }
+            else
+            {
+                const auto shader = Shader(resolved, emitter, diagnostic);
+                if (shader.empty() || !Pipeline(gpu, shader, dispatch.Pipeline, diagnostic))
+                {
+                    return false;
+                }
+                gpu.PipelinesByHash.emplace(emitterHash, dispatch.Pipeline);
             }
         }
         if (packed.empty())
@@ -533,18 +702,11 @@ float t=saturate(p.PositionAge.w/max(p.VelocityLifetime.w,1.0/60.0));
         {
             return false;
         }
-        void* mapped = nullptr;
-        const D3D12_RANGE empty{0, 0};
-        if (!Result(gpu.Upload->Map(0, &empty, &mapped), "upload map", diagnostic))
-        {
-            return false;
-        }
-        std::memcpy(mapped, packed.data(), bytes);
+        std::memcpy(gpu.MappedUpload, packed.data(), bytes);
         if (uniformBytes)
         {
-            std::memcpy(static_cast<uint8_t*>(mapped) + parameterOffset, uniforms.data(), uniformBytes);
+            std::memcpy(gpu.MappedUpload + parameterOffset, uniforms.data(), uniformBytes);
         }
-        gpu.Upload->Unmap(0, nullptr);
         if (!Result(gpu.Allocator->Reset(), "allocator reset", diagnostic) ||
             !Result(gpu.List->Reset(gpu.Allocator.Get(), nullptr), "list reset", diagnostic))
         {
@@ -596,17 +758,11 @@ float t=saturate(p.PositionAge.w/max(p.VelocityLifetime.w,1.0/60.0));
         {
             return false;
         }
-        const D3D12_RANGE readRange{0, bytes};
-        if (!Result(gpu.Readback->Map(0, &readRange, &mapped), "readback map", diagnostic))
-        {
-            return false;
-        }
-        std::memcpy(packed.data(), mapped, bytes);
-        gpu.Readback->Unmap(0, &empty);
+        const auto* results = reinterpret_cast<const GPUReferenceParticle*>(gpu.MappedReadback);
         for (size_t i = 0; i < packed.size(); ++i)
         {
             auto& particle = particles[indices[i]];
-            const auto& result = packed[i];
+            const auto& result = results[i];
             particle.Position = {result.PositionAge.x, result.PositionAge.y, result.PositionAge.z};
             particle.Age = result.PositionAge.w;
             particle.Velocity = {result.VelocityLifetime.x, result.VelocityLifetime.y, result.VelocityLifetime.z};

@@ -1,8 +1,9 @@
 // 常駐メッシュごとに軸に沿ったカードを 6 枚持ち、各カードは 16 x 16 テクセル。
-groupshared float3 LumenMinimum[64];
-groupshared float3 LumenMaximum[64];
+groupshared float3 LumenMinimum[8];
+groupshared float3 LumenMaximum[8];
 
-[numthreads(64, 1, 1)] void LumenBuildBounds(uint3 group : SV_GroupID, uint lane : SV_GroupIndex) {
+[numthreads(64, 1, 1)] void LumenBuildBounds(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
+{
     uint4 work = LumenWork[group.x];
     ReflectionGeometry mesh = ReflectionMeshes[work.x];
     float3 minimum = 1e30f;
@@ -15,23 +16,30 @@ groupshared float3 LumenMaximum[64];
         minimum = min(minimum, position);
         maximum = max(maximum, position);
     }
-    LumenMinimum[lane] = minimum;
-    LumenMaximum[lane] = maximum;
-    GroupMemoryBarrierWithGroupSync();
-    for (uint stride = 32; stride > 0; stride >>= 1)
+    // Wave 内の最小・最大を集約し、グループ同期を 6 回から 1 回へ削減する。
+    float3 waveMin = WaveActiveMin(minimum);
+    float3 waveMax = WaveActiveMax(maximum);
+    uint waveLaneCount = WaveGetLaneCount();
+    uint waveCount = (64u + waveLaneCount - 1u) / waveLaneCount;
+    uint waveId = lane / waveLaneCount;
+    if (WaveIsFirstLane())
     {
-        if (lane < stride)
-        {
-            LumenMinimum[lane] = min(LumenMinimum[lane], LumenMinimum[lane + stride]);
-            LumenMaximum[lane] = max(LumenMaximum[lane], LumenMaximum[lane + stride]);
-        }
-        GroupMemoryBarrierWithGroupSync();
+        LumenMinimum[waveId] = waveMin;
+        LumenMaximum[waveId] = waveMax;
     }
+    GroupMemoryBarrierWithGroupSync();
     if (lane == 0)
     {
+        float3 finalMinimum = LumenMinimum[0];
+        float3 finalMaximum = LumenMaximum[0];
+        for (uint waveIndex = 1; waveIndex < waveCount; ++waveIndex)
+        {
+            finalMinimum = min(finalMinimum, LumenMinimum[waveIndex]);
+            finalMaximum = max(finalMaximum, LumenMaximum[waveIndex]);
+        }
         LumenBounds bounds;
-        bounds.Minimum = float4(LumenMinimum[0] - 0.002f, 0);
-        bounds.Maximum = float4(LumenMaximum[0] + 0.002f, 0);
+        bounds.Minimum = float4(finalMinimum - 0.002f, 0);
+        bounds.Maximum = float4(finalMaximum + 0.002f, 0);
         LumenMeshBounds[work.y] = bounds;
     }
 }
@@ -80,7 +88,7 @@ groupshared float3 LumenMaximum[64];
     ray.TMin = 0;
     ray.TMax = extent[axis] + 0.02f;
     // マテリアルのキャプチャでは、周囲のメッシュを含め他のインスタンスを無視する。
-    RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> query;
+    RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> query;
     CountTelemetryRay(RAY_TELEMETRY_GI);
     query.TraceRayInline(LightingScene, RAY_FLAG_NONE, 0x03, ray);
     while (query.Proceed())
@@ -103,22 +111,36 @@ groupshared float3 LumenMaximum[64];
     float2 materialUv = 0;
     float3 trianglePosition[3];
     float2 triangleUv[3];
-    for (uint corner = 0; corner < 3; ++corner)
+    bool hasProceduralAlbedo = mesh.Noise[0].Width != 0;
+    bool loadVertexAlbedo = (mesh.Surface.w & 1u) == 0u;
+    [unroll] for (uint corner = 0; corner < 3; ++corner)
     {
         uint vertex = LoadReflectionIndex(work.x, primitive * 3 + corner, mesh);
         uint offset = mesh.Layout.z + vertex * mesh.Layout.x;
-        trianglePosition[corner] = mul(float4(asfloat(SceneVertices[NonUniformResourceIndex(work.x)].Load3(offset)), 1), mesh.World).xyz;
-        triangleUv[corner] = asfloat(SceneVertices[NonUniformResourceIndex(work.x)].Load2(offset + 24));
+        if (hasProceduralAlbedo)
+        {
+            trianglePosition[corner] =
+                mul(float4(asfloat(SceneVertices[NonUniformResourceIndex(work.x)].Load3(offset)), 1), mesh.World).xyz;
+        }
+        else
+        {
+            trianglePosition[corner] = 0;
+        }
+        float2 cornerUv = asfloat(SceneVertices[NonUniformResourceIndex(work.x)].Load2(offset + 24));
+        triangleUv[corner] = cornerUv;
         normal += asfloat(SceneVertices[NonUniformResourceIndex(work.x)].Load3(offset + 12)) * weights[corner];
-        materialUv += asfloat(SceneVertices[NonUniformResourceIndex(work.x)].Load2(offset + 24)) * weights[corner];
-        albedo += asfloat(SceneVertices[NonUniformResourceIndex(work.x)].Load3(offset + 32)) * weights[corner];
+        materialUv += cornerUv * weights[corner];
+        if (loadVertexAlbedo)
+        {
+            albedo += asfloat(SceneVertices[NonUniformResourceIndex(work.x)].Load3(offset + 32)) * weights[corner];
+        }
     }
     normal = normalize(mul(float4(normal, 0), mesh.NormalToWorld).xyz);
     if (dot(normal, direction) > 0)
     {
         normal = -normal;
     }
-    if ((mesh.Surface.w & 1) != 0)
+    if (!loadVertexAlbedo)
     {
         albedo = 1;
     }
@@ -287,15 +309,14 @@ float3 LumenHitNormal(uint instance, uint primitive, float3 direction)
     return dot(normal, direction) > 0 ? -normal : normal;
 }
 
-float3 LumenIncoming(float3 position, float3 normal, uint seed, out float hitDistance)
+float3 LumenIncomingDirection(float3 position, float3 normal, float3 direction, uint seed, out float hitDistance)
 {
-    float3 direction = LumenCosineDirection(normal, seed);
     RayDesc ray;
     ray.Origin = position + normal * SceneRayParameters.y;
     ray.Direction = direction;
     ray.TMin = SceneRayParameters.y * 0.25f;
     ray.TMax = GiParameters.x;
-    RayQuery<RAY_FLAG_FORCE_OPAQUE> query;
+    RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> query;
     CountTelemetryRay(RAY_TELEMETRY_GI);
     query.TraceRayInline(LightingScene, RAY_FLAG_NONE, 0x03, ray);
     while (query.Proceed())
@@ -344,6 +365,12 @@ float3 LumenIncoming(float3 position, float3 normal, uint seed, out float hitDis
     return radiance;
 }
 
+float3 LumenIncoming(float3 position, float3 normal, uint seed, out float hitDistance)
+{
+    float3 direction = LumenCosineDirection(normal, seed);
+    return LumenIncomingDirection(position, normal, direction, seed, hitDistance);
+}
+
 // 確率的なライト部分集合：各ライトを確率 M/N で候補へ加える（開始位置はランダム、
 // 間隔は固定）。その後、重み付きリザーバーサンプリングで 1 候補を選ぶ。
 // N/M 倍して不偏性を保ち、テクセルごとのコストをライト評価 32 回に制限する。
@@ -371,11 +398,15 @@ float3 LumenDirect(float3 position, float3 normal, uint seed)
     {
         uint i = (start + k * stride) % lightCount;
         ReflectionLight light = ReflectionLights[i];
+        if (light.Color.a <= 0.0f)
+        {
+            continue;
+        }
         float3 direction;
         float attenuation, volume;
         ResolveSingleLightCommon(position, light.Direction, light.PositionType, light.Extras, direction, attenuation,
                                  volume);
-        float3 contribution = light.Color.rgb * max(light.Color.a, 0) * saturate(dot(normal, direction)) * attenuation;
+        float3 contribution = light.Color.rgb * light.Color.a * saturate(dot(normal, direction)) * attenuation;
         float weight = dot(contribution, float3(0.2126f, 0.7152f, 0.0722f));
         if (weight <= 1e-7f)
         {
@@ -425,8 +456,11 @@ float3 LumenDirect(float3 position, float3 normal, uint seed)
     float3 indirect = 0;
     if (LumenSettings.w > 0.5f)
     {
-        indirect = LumenIncoming(surface.xyz, normal, seed, distance) * 3.14159265f +
-                   SampleEmissiveIrradiance(surface.xyz, normal, seed + 17, texel, false);
+        indirect = LumenIncoming(surface.xyz, normal, seed, distance) * 3.14159265f;
+        if (GiParameters.w > 0.5f)
+        {
+            indirect += SampleEmissiveIrradiance(surface.xyz, normal, seed + 17, texel, false);
+        }
     }
     float3 total = indirect + LumenDirect(surface.xyz, normal, seed ^ 0x5bd1e995u);
     float4 previous = LumenTotalRead[texel];
@@ -457,6 +491,9 @@ uint LumenProbeBase(bool previous)
 
 groupshared float4 LumenProbeSamples[64];
 groupshared float3 LumenProbeDirections[64];
+groupshared float4 LumenProbeSharedPosition[LUMEN_PROBES_PER_GROUP];
+groupshared float3 LumenProbeSharedNormal[LUMEN_PROBES_PER_GROUP];
+groupshared float3 LumenProbeSharedMeshPosition[LUMEN_PROBES_PER_GROUP];
 
 // プローブの面上の点を前フレームのグリッドへ再投影し、保存されたガイドと照合する。
 bool LumenFindHistory(float3 position, float3 normal, out uint previousIndex)
@@ -489,31 +526,52 @@ bool LumenFindHistory(float3 position, float3 normal, out uint previousIndex)
     return abs(dot(delta, normal)) < tolerance && length(delta) < tolerance * 4 + LumenGrid.z * guide.Normal.w * 0.002f;
 }
 
-[numthreads(64, 1, 1)] void LumenTraceProbes(uint3 group : SV_GroupID, uint threadIndex : SV_GroupIndex) {
+[numthreads(64, 1, 1)] void LumenTraceProbes(uint3 group : SV_GroupID, uint threadIndex : SV_GroupIndex)
+{
     uint lane = threadIndex & 7;
     uint local = threadIndex >> 3;
     uint index = group.x * LUMEN_PROBES_PER_GROUP + local;
     bool valid = index < LumenProbeCount();
     uint2 probe = valid ? uint2(index % LumenGrid.x, index / LumenGrid.x) : 0;
     uint2 pixel = min(probe * LumenGrid.z + LumenGrid.z / 2, ReflectionExtent.xy - 1);
-    float depth = valid ? ReflectionDepth.Load(int3(pixel, 0)) : 0;
-    float2 uv = (pixel + 0.5f) / ReflectionExtent.xy;
-    float4 world = mul(float4(uv.x * 2 - 1, 1 - uv.y * 2, depth, 1), ReflectionInvViewProjection);
-    float3 normal = normalize(ReflectionNormal.Load(int3(pixel, 0)).xyz * 2 - 1);
-    bool sky = depth <= 0.0f;
-    float3 position = ReflectionCamera.xyz;
-    if (!sky)
-    {
-        position = world.xyz / world.w;
-    }
     uint current = LumenProbeBase(false);
-    if (valid && lane == 0)
+
+    // プローブの GBuffer 読み取りとワールド座標復元は 8 レーン共通なので、lane 0 で 1 回だけ計算して共有する。
+    if (lane == 0)
     {
-        LumenProbe guide;
-        guide.Position = float4(position, sky ? 0 : 1);
-        guide.Normal = float4(normal, length(position - ReflectionCamera.xyz));
-        LumenProbeGuide[current + index] = guide;
+        float depth = valid ? ReflectionDepth.Load(int3(pixel, 0)) : 0.0f;
+        bool sky = !valid || depth <= 0.0f;
+        float3 position = ReflectionCamera.xyz;
+        float3 normal = float3(0, 1, 0);
+        float3 meshPosition = position;
+        if (!sky)
+        {
+            float2 uv = (pixel + 0.5f) / ReflectionExtent.xy;
+            float4 world = mul(float4(uv.x * 2 - 1, 1 - uv.y * 2, depth, 1), ReflectionInvViewProjection);
+            position = world.xyz / world.w;
+            float4 normalSample = ReflectionNormal.Load(int3(pixel, 0));
+            normal = normalize(normalSample.xyz * 2 - 1);
+            meshPosition = ReflectionMeshPositionFromNormalAlpha(position, normalSample.a);
+        }
+        LumenProbeSharedPosition[local] = float4(position, sky ? 0.0f : 1.0f);
+        LumenProbeSharedNormal[local] = normal;
+        LumenProbeSharedMeshPosition[local] = meshPosition;
+        if (valid)
+        {
+            LumenProbe guide;
+            guide.Position = float4(position, sky ? 0.0f : 1.0f);
+            guide.Normal = float4(normal, sky ? 0.0f : length(position - ReflectionCamera.xyz));
+            LumenProbeGuide[current + index] = guide;
+        }
     }
+    GroupMemoryBarrierWithGroupSync();
+
+    float4 sharedPos = LumenProbeSharedPosition[local];
+    bool sky = sharedPos.w == 0.0f;
+    float3 position = sharedPos.xyz;
+    float3 normal = LumenProbeSharedNormal[local];
+    float3 meshPosition = LumenProbeSharedMeshPosition[local];
+
     float4 signal = 0;
     float3 direction = normal;
     if (valid && !sky)
@@ -521,9 +579,11 @@ bool LumenFindHistory(float3 position, float3 normal, out uint previousIndex)
         uint seed = ReflectionHash(index * 8 + lane + ReflectionExtent.z * 104729u);
         float distance;
         direction = LumenCosineDirection(normal, seed);
-        float3 meshPosition = ReflectionMeshPosition(position, pixel);
-        float3 irradiance = LumenIncoming(meshPosition, normal, seed, distance) * 3.14159265f +
-                            SampleEmissiveIrradiance(meshPosition, normal, seed + 17, pixel + uint2(lane, 0), false);
+        float3 irradiance = LumenIncomingDirection(meshPosition, normal, direction, seed, distance) * 3.14159265f;
+        if (GiParameters.w > 0.5f)
+        {
+            irradiance += SampleEmissiveIrradiance(meshPosition, normal, seed + 17, pixel + uint2(lane, 0), false);
+        }
         signal = float4(min(max(irradiance, 0), 65504), distance);
     }
     // バリアは一様な制御フローに置く（全 64 レーンが到達する）。
@@ -586,25 +646,22 @@ bool LumenFindHistory(float3 position, float3 normal, out uint previousIndex)
     LumenProbeSignal[record + 3] = float4(gradient[2], 0);
 }
 
-float3 LumenEvaluateProbe(uint record, float3 normal, float3 probeNormal)
+float3 LumenEvaluateProbe(uint record, float3 base, float3 normal, float3 probeNormal)
 {
     float3 tilt = normal - probeNormal;
-    float3 base = LumenProbeSignal[record].rgb;
     float3 delta = float3(dot(LumenProbeSignal[record + 1].xyz, tilt), dot(LumenProbeSignal[record + 2].xyz, tilt),
                           dot(LumenProbeSignal[record + 3].xyz, tilt));
     return max(base + delta, base * 0.25f);
 }
 
 // 両端は可視の G-buffer サンプルなので、再接続する区間はピクセルごとの TLAS レイではなく
-// 深度バッファーで検査する。最大 4 レイ/ピクセルの代わりに、深度を 6 回読み取る。
-bool LumenProbeVisibleScreen(float3 position, float3 normal, float3 probePosition, float3 probeNormal)
+// 深度バッファーで検査する。クリップ空間の線形補間でループ内の行列乗算を 6 回から 1 回へ削減する。
+bool LumenProbeVisibleScreen(float4 clipOrigin, float3 target)
 {
-    float3 origin = position + normal * SceneRayParameters.y;
-    float3 target = probePosition + probeNormal * SceneRayParameters.y;
+    float4 clipTarget = mul(float4(target, 1.0f), ReflectionViewProjection);
     [unroll] for (uint marchStep = 1; marchStep <= 6; ++marchStep)
     {
-        float3 marchPoint = lerp(origin, target, marchStep / 7.0f);
-        float4 clip = mul(float4(marchPoint, 1), ReflectionViewProjection);
+        float4 clip = lerp(clipOrigin, clipTarget, marchStep * (1.0f / 7.0f));
         if (clip.w <= 1e-5f)
         {
             return false;
@@ -624,25 +681,27 @@ bool LumenProbeVisibleScreen(float3 position, float3 normal, float3 probePositio
     return true;
 }
 
-bool LumenProbeVisible(float3 position, float3 normal, float3 probePosition, float3 probeNormal)
+bool LumenProbeVisible(float3 origin, float4 clipOrigin, float3 probePosition, float3 probeNormal)
 {
-    float3 origin = position + normal * SceneRayParameters.y;
-    float3 delta = probePosition + probeNormal * SceneRayParameters.y - origin;
-    float length = sqrt(dot(delta, delta));
-    if (length <= SceneRayParameters.y * 2)
+    float3 target = probePosition + probeNormal * SceneRayParameters.y;
+    float3 delta = target - origin;
+    float distSq = dot(delta, delta);
+    float minDist = SceneRayParameters.y * 2.0f;
+    if (distSq <= minDist * minDist)
     {
         return true;
     }
     if (LumenSettings.z < 0.5f)
     {
-        return LumenProbeVisibleScreen(position, normal, probePosition, probeNormal);
+        return LumenProbeVisibleScreen(clipOrigin, target);
     }
+    float dist = sqrt(distSq);
     RayDesc ray;
     ray.Origin = origin;
-    ray.Direction = delta / length;
+    ray.Direction = delta / dist;
     ray.TMin = SceneRayParameters.y * 0.25f;
-    ray.TMax = length - SceneRayParameters.y * 0.5f;
-    RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> query;
+    ray.TMax = dist - SceneRayParameters.y * 0.5f;
+    RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> query;
     CountTelemetryRay(RAY_TELEMETRY_RADIANCE_SHADOW);
     query.TraceRayInline(LightingScene, RAY_FLAG_NONE, 0x03, ray);
     while (query.Proceed())
@@ -666,7 +725,7 @@ bool LumenGatherIrradiance(float3 position, float3 normal, uint2 pixel, out floa
         ray.Origin = ReflectionCamera.xyz;
         ray.TMin = 0;
         ray.TMax = length(position - ray.Origin) + 0.05f;
-        RayQuery<RAY_FLAG_FORCE_OPAQUE> query;
+        RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> query;
         query.TraceRayInline(LightingScene, RAY_FLAG_NONE, 0x03, ray);
         while (query.Proceed())
         {
@@ -677,23 +736,28 @@ bool LumenGatherIrradiance(float3 position, float3 normal, uint2 pixel, out floa
         irradiance = covered ? float3(0, 1, 0) : float3(1, 0, 1);
         return true;
     }
-    float2 gridPosition = (float2(pixel) + 0.5f - LumenGrid.z / 2) / LumenGrid.z;
+    float spacing = (float)LumenGrid.z;
+    float2 gridPosition = (float2(pixel) + 0.5f - spacing * 0.5f) / spacing;
     int2 base = int2(floor(gridPosition));
     int2 nearest = clamp(int2(floor(gridPosition + 0.5f)), int2(0, 0), int2(LumenGrid.xy) - 1);
-    float totalWeight = 0;
-    for (uint i = 0; i < 4; ++i)
+    bool singleProbe = LumenGrid.z >= 12u;
+    uint probeBase = LumenProbeBase(false);
+    float3 visibilityOrigin = position + normal * SceneRayParameters.y;
+    float4 clipOrigin = 0;
+    if (LumenSettings.z < 0.5f)
     {
-        int2 probe = base + int2(i & 1, i >> 1);
+        clipOrigin = mul(float4(visibilityOrigin, 1.0f), ReflectionViewProjection);
+    }
+    float totalWeight = 0;
+    uint probeIterations = singleProbe ? 1u : 4u;
+    for (uint i = 0; i < probeIterations; ++i)
+    {
+        int2 probe = singleProbe ? nearest : (base + int2(i & 1, i >> 1));
         if (any(probe < 0) || any(probe >= int2(LumenGrid.xy)))
         {
             continue;
         }
-        // 粗いプローブ設定では補間品質と引き換えに、接続数を 4 本から 1 本へ減らす。
-        if (LumenGrid.z >= 12 && any(probe != nearest))
-        {
-            continue;
-        }
-        uint index = LumenProbeBase(false) + probe.y * LumenGrid.x + probe.x;
+        uint index = probeBase + probe.y * LumenGrid.x + probe.x;
         LumenProbe guide = LumenProbeGuide[index];
         // 方向付きプローブで小さな法線変化を外挿し、曲面が完全な DXR GI 経路へ
         // フォールバックするのを防ぐ。重みは引き続き法線の一致を優先する。
@@ -716,13 +780,14 @@ bool LumenGatherIrradiance(float3 position, float3 normal, uint2 pixel, out floa
         {
             continue;
         }
-        if (!LumenProbeVisible(position, normal, guide.Position.xyz, guide.Normal.xyz))
+        if (!LumenProbeVisible(visibilityOrigin, clipOrigin, guide.Position.xyz, guide.Normal.xyz))
         {
             continue;
         }
         uint record = index * LUMEN_PROBE_STRIDE;
-        irradiance += LumenEvaluateProbe(record, normal, guide.Normal.xyz) * weight;
-        distance += LumenProbeSignal[record].w * weight;
+        float4 baseSignal = LumenProbeSignal[record];
+        irradiance += LumenEvaluateProbe(record, baseSignal.rgb, normal, guide.Normal.xyz) * weight;
+        distance += baseSignal.w * weight;
         totalWeight += weight;
     }
     if (totalWeight < 0.05f)

@@ -28,10 +28,12 @@ void AnimationSystem::Update()
         if (auto* model = ModelManager::GetAnimModel(animation.ModelId)) model->RestoreLookAtPose();
     });
     auto animEntities = World::GetView<AnimationModelComponent>();
-    unordered_set<int> updatedInstancedModels;
+    static unordered_set<int> updatedInstancedModels;
+    updatedInstancedModels.clear();
 
     static uint64_t s_AnimLodFrame = 0;
     ++s_AnimLodFrame;
+    const float deltaTime = World::GetDeltaTime();
 
     // カメラ位置を1回だけ取得 (距離LOD用)。
     bool hasCameraPosition = false;
@@ -39,10 +41,12 @@ void AnimationSystem::Update()
     const EntityID cameraEntity = Camera::GetCameraEntity();
     XMMATRIX cameraView = XMMatrixIdentity();
     XMMATRIX cameraProjection = XMMatrixIdentity();
+    float screenHeightFactor = 0.0f;
     if (ComponentManager::HasComponent<TransformComponent>(cameraEntity))
     {
         cameraPosition = ComponentManager::GetComponentUnchecked<TransformComponent>(cameraEntity).Position;
         Camera::GetCameraMatrices(cameraEntity, cameraView, cameraProjection);
+        screenHeightFactor = fabsf(XMVectorGetY(cameraProjection.r[1])) * GraphicsDevice::GetHeight();
         hasCameraPosition = true;
     }
 
@@ -70,7 +74,7 @@ void AnimationSystem::Update()
             continue;
         }
 
-        Animator::Update(animationComponent, World::GetDeltaTime());
+        Animator::Update(animationComponent, deltaTime);
 
         // 画面上で小さいモデルはポーズ評価の頻度を落とす。再生時刻は毎フレーム進める。
         if (hasCameraPosition && ComponentManager::HasComponent<TransformComponent>(i))
@@ -104,13 +108,30 @@ void AnimationSystem::Update()
                                      fabsf(XMVectorGetY(modelView.r[1])) * bounds.y +
                                      fabsf(XMVectorGetY(modelView.r[2])) * bounds.z;
             const float clipW = XMVectorGetW(clipCenter);
-            const float screenHeight = clipW > 0.0f
-                ? viewRadius * fabsf(XMVectorGetY(cameraProjection.r[1])) * GraphicsDevice::GetHeight() / clipW
-                : 0.0f;
-            unsigned interval = distanceSq > lodFarDistance * lodFarDistance ? 2u : 1u;
+            float screenHeight = 0.0f;
+            if (clipW > 0.0f)
+            {
+                screenHeight = viewRadius * screenHeightFactor / clipW;
+            }
+            unsigned interval = 1u;
+            if (distanceSq > lodFarDistance * lodFarDistance)
+            {
+                interval = 2u;
+            }
             if (screenHeight > 0.0f)
             {
-                interval = screenHeight < 24.0f ? 4u : screenHeight < 64.0f ? 2u : 1u;
+                if (screenHeight < 24.0f)
+                {
+                    interval = 4u;
+                }
+                else if (screenHeight < 64.0f)
+                {
+                    interval = 2u;
+                }
+                else
+                {
+                    interval = 1u;
+                }
             }
             if ((static_cast<uint64_t>(i) + s_AnimLodFrame) % interval != 0)
             {
@@ -158,7 +179,7 @@ void AnimationSystem::Update()
 
     // Camera playback is independent of model visibility and animation LOD.
     ComponentManager::ForEach<CameraComponent, TransformComponent>(
-        [](EntityID, CameraComponent& camera, TransformComponent& transform) {
-            Animator::Update(camera, transform, World::GetDeltaTime());
+        [deltaTime](EntityID, CameraComponent& camera, TransformComponent& transform) {
+            Animator::Update(camera, transform, deltaTime);
         });
 }

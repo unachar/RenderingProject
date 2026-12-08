@@ -92,6 +92,10 @@ namespace MeshShaderRenderer
             ComPtr<ID3D12CommandSignature> MaterialBinSignature;
             array<Frame, GpuSceneBuffer::FrameCount> Frames;
             uint32_t FrameIndex = 0, ObjectCapacity = 0;
+            uint32_t MaxMeshletsPerMesh = 0;
+            uint64_t ComputeSerial = 0;
+            uint64_t ComputeConstantsSerial = 0;
+            D3D12_GPU_DESCRIPTOR_HANDLE ComputeConstantsHandle{};
             ID3D12Resource *Objects = nullptr, *Count = nullptr, *Commands = nullptr;
             Constants Parameters;
             array<uint32_t, 16> Debug{};
@@ -602,8 +606,13 @@ namespace MeshShaderRenderer
                 list->SetComputeRootUnorderedAccessView(9 + i, outputs[i]->Resource()->GetGPUVirtualAddress());
             }
             list->SetComputeRootDescriptorTable(14, OcclusionCulling::GetPreviousSrv());
-            list->SetComputeRootDescriptorTable(
-                15, FrameConstants::AllocateTransientConstantBuffer(&s.Parameters, sizeof(s.Parameters)));
+            if (s.ComputeConstantsSerial != s.ComputeSerial)
+            {
+                s.ComputeConstantsHandle =
+                    FrameConstants::AllocateTransientConstantBuffer(&s.Parameters, sizeof(s.Parameters));
+                s.ComputeConstantsSerial = s.ComputeSerial;
+            }
+            list->SetComputeRootDescriptorTable(15, s.ComputeConstantsHandle);
             list->SetComputeRootShaderResourceView(
                 16, VirtualGeometryTraversal::SuccessBuffer().Resource()->GetGPUVirtualAddress());
         }
@@ -726,6 +735,7 @@ namespace MeshShaderRenderer
             return;
         }
         s.FrameIndex = GraphicsDevice::GetFrameIndex();
+        ++s.ComputeSerial;
         s.Objects = objectResource;
         s.Count = countResource;
         s.Commands = commandsResource;
@@ -744,6 +754,11 @@ namespace MeshShaderRenderer
             prepare(f.Arguments, 1, 12);
             prepare(f.Fallback, capacity, 24);
             MeshletManager::Prepare(graph, meshes);
+            s.MaxMeshletsPerMesh = 0;
+            for (const auto& range : MeshletManager::Ranges())
+            {
+                s.MaxMeshletsPerMesh = (max)(s.MaxMeshletsPerMesh, range.MeshletCount);
+            }
             VirtualGeometryTraversal::Prepare(graph,
                                               {instances, objects, count, objectResource, countResource, capacity});
             const bool overdraw =
@@ -1082,15 +1097,10 @@ namespace MeshShaderRenderer
                     bool meshletNodes = false;
                     if (VirtualGeometryMeshNodes::Ready(meshletVariant))
                     {
-                        // 登録済みメッシュレットの最大数 × アクティブインスタンス数で起動チャンク数を抑える
+                        // Prepare で集計済みの最大メッシュレット数 × アクティブインスタンス数で起動チャンク数を抑える
                         // （常に 200 万容量で 16 チャンクの空 Work Graph を起動するオーバーヘッドを省く）。
-                        uint32_t maxMeshletsPerMesh = 0;
-                        for (const auto& range : MeshletManager::Ranges())
-                        {
-                            maxMeshletsPerMesh = (max)(maxMeshletsPerMesh, range.MeshletCount);
-                        }
                         const uint64_t sceneUpperBound =
-                            uint64_t(GpuScene::Statistics().ActiveInstances) * uint64_t(maxMeshletsPerMesh);
+                            uint64_t(GpuScene::Statistics().ActiveInstances) * uint64_t(data.MaxMeshletsPerMesh);
                         const uint32_t dispatchCapacity = static_cast<uint32_t>(
                             (min)(uint64_t(Current().Visible.Capacity()), (max)(sceneUpperBound, uint64_t(1))));
                         RenderProfiler::ScopedEvent nodeProfile(
@@ -1169,7 +1179,12 @@ namespace MeshShaderRenderer
                     debugView = static_cast<uint32_t>(VirtualGeometryTraversal::DebugView::LOD);
                 }
                 const auto displacementTextures = MaterialManager::DisplacementTextures();
-                std::vector<D3D12_RESOURCE_BARRIER> displacementBarriers;
+                static std::vector<D3D12_RESOURCE_BARRIER> displacementBarriers;
+                displacementBarriers.clear();
+                if (displacementBarriers.capacity() < displacementTextures.size())
+                {
+                    displacementBarriers.reserve(displacementTextures.size());
+                }
                 for (auto* texture : displacementTextures)
                 {
                     displacementBarriers.push_back(CD3DX12_RESOURCE_BARRIER::Transition(
@@ -1287,13 +1302,15 @@ namespace MeshShaderRenderer
                     }
                 };
                 // mesh nodes：可視クラスターをチャンク単位で DispatchGraph 1 回にまとめて描く（件数は GPU が読む）。
-                // 記録できなかったとき（クラスター数の上限を超えたなど）は従来の ExecuteIndirect で描く
+                // 実際に確保された可視バッファ容量（シーン上限でクランプ済み）を渡し、空チャンク起動を最小化する。
+                const uint32_t nativeDispatchCapacity = (std::max)(
+                    1u, (std::min)(VirtualGeometryTraversal::GetSettings().MaxSelectedClusters,
+                                   VirtualGeometryTraversal::VisibleBuffer(phase).Capacity()));
                 const auto drawPass = [&](VirtualGeometryMeshNodes::Variant variant, ID3D12PipelineState* pipeline,
                                           bool drawSpecialized) {
                     const bool graphDispatched =
                         meshNodes &&
-                        VirtualGeometryMeshNodes::DispatchPipline(
-                            commands, variant, VirtualGeometryTraversal::GetSettings().MaxSelectedClusters);
+                        VirtualGeometryMeshNodes::DispatchPipline(commands, variant, nativeDispatchCapacity);
                     if (!graphDispatched)
                     {
                         drawIndirect(pipeline, drawSpecialized);
