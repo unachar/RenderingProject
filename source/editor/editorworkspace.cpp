@@ -3,6 +3,8 @@
 #include "materialasset.h"
 #include "editorpreferences.h"
 #include "niagarawindow.h"
+#include "editorshell.h"
+#include "editoricons.h"
 #include <imgui_internal.h>
 #include <json/json.h>
 #include <fstream>
@@ -12,11 +14,304 @@
 namespace
 {
     constexpr const char* WorkspacePath = "Save/editor_workspaces.json";
+    constexpr const char* LayoutLibraryPath = "Save/editor_layouts.json";
     constexpr size_t MaxWorkspaces = 64;
+    constexpr size_t MaxUserLayouts = 64;
+    constexpr size_t MaxLayoutNameBytes = 60;
+    // 既定の配置の改訂番号。上げると、"Layout" ワークスペースの配置を新しい既定へ移行する（旧配置はライブラリへ退避）
+    //  3: 既定を「スタジオ」（左アウトライナー / 右インスペクター / 下コンテンツ・ログ）に変更
+    constexpr int kDefaultLayoutRevision = 3;
+    constexpr const char* kPresetKeyPrefix = "preset:";
+    constexpr const char* kUserKeyPrefix = "user:";
+    constexpr const char* kLayoutPopupId = "##LayoutMenuPopup";
 
     bool Contains(const std::vector<std::string>& values, const std::string& value)
     {
         return std::find(values.begin(), values.end(), value) != values.end();
+    }
+
+    // ------------------------------------------------------------------ 組み込みレイアウト（プリセット）
+    // ドックの区画。左右の列は上下 2 段に分けられる。下段は中央列（ビューポートの下）だけに置き、左右の列は縦いっぱいに使う
+    enum class DockSlot
+    {
+        Center,
+        Left,
+        LeftBottom,
+        Right,
+        RightBottom,
+        Bottom
+    };
+
+    struct PresetWindow
+    {
+        const char* Id;
+        DockSlot Slot;
+    };
+
+    struct LayoutPreset
+    {
+        const char* Id;      // 保存キー（変更しない）
+        const char* Name;    // ボタン・一覧の表示名
+        const char* Summary; // 一覧の 2 行目
+        const char* Category;
+        float LeftWidth;     // 画面幅に対する左列の割合
+        float RightWidth;    // 画面幅に対する右列の割合
+        float BottomHeight;  // 中央列の高さに対する下段の割合
+        float LeftTopRatio;  // 左列を上下に分けるときの上段の割合
+        float RightTopRatio; // 右列を上下に分けるときの上段の割合
+        std::vector<PresetWindow> Windows; // 同じ区画のウィンドウはタブになり、先頭のタブを前面にする
+    };
+
+    constexpr const char* kGeneralCategory = "汎用";
+    constexpr const char* kPurposeCategory = "用途別";
+    constexpr const char* kDefaultPresetId = "studio";
+
+    const std::vector<LayoutPreset>& LayoutPresets()
+    {
+        using enum DockSlot;
+        static const std::vector<LayoutPreset> presets = {
+            {"studio", "スタジオ", "標準。左に一覧、右に詳細、下にコンテンツとログ", kGeneralCategory, 0.17f, 0.23f, 0.28f,
+             0.5f, 0.5f,
+             {{"scene", Center}, {"hierarchy", Left}, {"inspector", Right}, {"assets", Bottom}, {"console", Bottom}}},
+            {"focus", "フォーカス", "ビューポート最大。コンテンツは Ctrl+Space で呼ぶ", kGeneralCategory, 0.0f, 0.24f, 0.0f,
+             0.5f, 0.40f, {{"scene", Center}, {"hierarchy", Right}, {"inspector", RightBottom}}},
+            {"wide", "ワイド", "大画面向け。左右の列を上下 2 段に使う", kGeneralCategory, 0.18f, 0.24f, 0.22f, 0.55f, 0.62f,
+             {{"scene", Center},
+              {"hierarchy", Left},
+              {"assets", LeftBottom},
+              {"inspector", Right},
+              {"render_settings", RightBottom},
+              {"console", Bottom}}},
+            {"shading", "シェーディング", "マテリアルグラフとビューポートを並べる", kPurposeCategory, 0.32f, 0.22f, 0.26f,
+             0.5f, 0.5f,
+             {{"material", Center}, {"scene", Left}, {"inspector", Right}, {"assets", Bottom}, {"console", Bottom}}},
+            {"animation", "アニメーション", "プレビューとタイムラインを同時に見る", kPurposeCategory, 0.17f, 0.24f, 0.32f,
+             0.5f, 0.5f,
+             {{"scene", Center},
+              {"hierarchy", Left},
+              {"inspector", Right},
+              {"animation", RightBottom},
+              {"sequencer", Bottom}}},
+            {"sequencer", "シーケンサー", "カット編集向けの広いタイムライン", kPurposeCategory, 0.17f, 0.23f, 0.36f, 0.5f,
+             0.5f,
+             {{"scene", Center}, {"hierarchy", Left}, {"inspector", Right}, {"sequencer", Bottom}, {"assets", Bottom}}},
+            {"rendering", "レンダリング", "描画設定と計測を一画面に", kPurposeCategory, 0.20f, 0.26f, 0.26f, 0.5f, 0.5f,
+             {{"scene", Center},
+              {"render_debug", Left},
+              {"render_settings", Right},
+              {"performance", Bottom},
+              {"gbuffer", Bottom}}},
+            {"procedural", "プロシージャル", "生成グラフとパラメーター", kPurposeCategory, 0.20f, 0.26f, 0.24f, 0.5f, 0.5f,
+             {{"procedural_studio", Center}, {"textures", Left}, {"procedural", Right}, {"console", Bottom}}},
+        };
+        return presets;
+    }
+
+    const LayoutPreset* FindPreset(const std::string& id)
+    {
+        for (const auto& preset : LayoutPresets())
+        {
+            if (id == preset.Id)
+            {
+                return &preset;
+            }
+        }
+        return nullptr;
+    }
+
+    // ワークスペースの種類ごとの初期レイアウト
+    const char* DefaultPresetFor(const std::string& workspacePreset)
+    {
+        if (workspacePreset == "Shading")
+        {
+            return "shading";
+        }
+        if (workspacePreset == "Animation")
+        {
+            return "animation";
+        }
+        if (workspacePreset == "Sequencer")
+        {
+            return "sequencer";
+        }
+        if (workspacePreset == "Rendering")
+        {
+            return "rendering";
+        }
+        if (workspacePreset == "Procedural")
+        {
+            return "procedural";
+        }
+        return kDefaultPresetId;
+    }
+
+    bool PresetUsesSlot(const LayoutPreset& preset, DockSlot slot)
+    {
+        return std::any_of(preset.Windows.begin(), preset.Windows.end(), [&](const PresetWindow& window) {
+            return window.Slot == slot;
+        });
+    }
+
+    std::vector<std::string> PresetWindowIds(const LayoutPreset& preset)
+    {
+        std::vector<std::string> ids;
+        for (const auto& window : preset.Windows)
+        {
+            ids.emplace_back(window.Id);
+        }
+        return ids;
+    }
+
+    // 補助文字の色を薄めて塗りに使う
+    ImU32 DimColorU32(float alpha)
+    {
+        ImVec4 color = EditorPreferences::TextDim();
+        color.w *= alpha;
+        return ImGui::GetColorU32(color);
+    }
+
+    // 区画の矩形（サムネイル用）。ドックの組み立てと同じ規則で、プリセットの割合から計算する
+    struct SlotRects
+    {
+        ImRect Center, Left, LeftBottom, Right, RightBottom, Bottom;
+        bool HasLeft = false, HasLeftBottom = false, HasRight = false, HasRightBottom = false, HasBottom = false;
+    };
+
+    SlotRects ComputeSlotRects(const LayoutPreset& preset, const ImRect& area)
+    {
+        SlotRects rects;
+        const bool usesLeft = PresetUsesSlot(preset, DockSlot::Left);
+        const bool usesLeftBottom = PresetUsesSlot(preset, DockSlot::LeftBottom);
+        const bool usesRight = PresetUsesSlot(preset, DockSlot::Right);
+        const bool usesRightBottom = PresetUsesSlot(preset, DockSlot::RightBottom);
+        rects.HasLeft = preset.LeftWidth > 0.0f && (usesLeft || usesLeftBottom);
+        rects.HasRight = preset.RightWidth > 0.0f && (usesRight || usesRightBottom);
+        rects.HasBottom = preset.BottomHeight > 0.0f && PresetUsesSlot(preset, DockSlot::Bottom);
+        rects.HasLeftBottom = rects.HasLeft && usesLeft && usesLeftBottom;
+        rects.HasRightBottom = rects.HasRight && usesRight && usesRightBottom;
+
+        const float width = area.GetWidth();
+        const float height = area.GetHeight();
+        const float leftEdge = rects.HasLeft ? area.Min.x + width * preset.LeftWidth : area.Min.x;
+        const float rightEdge = rects.HasRight ? area.Max.x - width * preset.RightWidth : area.Max.x;
+        const float bottomEdge = rects.HasBottom ? area.Max.y - height * preset.BottomHeight : area.Max.y;
+        const float leftSplit = area.Min.y + height * preset.LeftTopRatio;
+        const float rightSplit = area.Min.y + height * preset.RightTopRatio;
+
+        rects.Left = ImRect(area.Min, ImVec2(leftEdge, rects.HasLeftBottom ? leftSplit : area.Max.y));
+        rects.LeftBottom = ImRect(ImVec2(area.Min.x, leftSplit), ImVec2(leftEdge, area.Max.y));
+        rects.Right = ImRect(ImVec2(rightEdge, area.Min.y), ImVec2(area.Max.x, rects.HasRightBottom ? rightSplit : area.Max.y));
+        rects.RightBottom = ImRect(ImVec2(rightEdge, rightSplit), area.Max);
+        rects.Center = ImRect(ImVec2(leftEdge, area.Min.y), ImVec2(rightEdge, bottomEdge));
+        rects.Bottom = ImRect(ImVec2(leftEdge, bottomEdge), ImVec2(rightEdge, area.Max.y));
+        return rects;
+    }
+
+    // 一覧の左に出す配置図。中央（主役のパネル）はアクセント色、それ以外は控えめに塗る
+    void DrawPresetThumbnail(ImDrawList* draw, const ImRect& area, const LayoutPreset& preset, bool current)
+    {
+        const float scale = EditorPreferences::Get().UiScale;
+        const float gap = (std::max)(1.0f, ImFloor(1.5f * scale));
+        const float rounding = 2.0f * scale;
+        const SlotRects rects = ComputeSlotRects(preset, area);
+        const ImU32 panelColor = DimColorU32(current ? 0.45f : 0.30f);
+        const ImU32 centerColor = EditorPreferences::AccentU32(current ? 0.95f : 0.60f);
+        auto fill = [&](const ImRect& rect, ImU32 color) {
+            const ImVec2 min(rect.Min.x + gap * 0.5f, rect.Min.y + gap * 0.5f);
+            const ImVec2 max(rect.Max.x - gap * 0.5f, rect.Max.y - gap * 0.5f);
+            if (max.x > min.x && max.y > min.y)
+            {
+                draw->AddRectFilled(min, max, color, rounding);
+            }
+        };
+        fill(rects.Center, centerColor);
+        if (rects.HasLeft)
+        {
+            fill(rects.Left, panelColor);
+            if (rects.HasLeftBottom)
+            {
+                fill(rects.LeftBottom, panelColor);
+            }
+        }
+        if (rects.HasRight)
+        {
+            fill(rects.Right, panelColor);
+            if (rects.HasRightBottom)
+            {
+                fill(rects.RightBottom, panelColor);
+            }
+        }
+        if (rects.HasBottom)
+        {
+            fill(rects.Bottom, panelColor);
+        }
+    }
+
+    // ユーザーが保存したレイアウトの印（配置は ini でしか持たないので、図ではなく記号で示す）
+    void DrawUserThumbnail(ImDrawList* draw, const ImRect& area, bool current)
+    {
+        const float scale = EditorPreferences::Get().UiScale;
+        draw->AddRect(area.Min, area.Max, DimColorU32(current ? 0.8f : 0.5f),
+                      2.0f * scale, 0, (std::max)(1.0f, scale));
+        const char* icon = EditorIcons::StarFill();
+        const ImVec2 iconSize = ImGui::CalcTextSize(icon);
+        draw->AddText(ImVec2(ImFloor(area.GetCenter().x - iconSize.x * 0.5f), ImFloor(area.GetCenter().y - iconSize.y * 0.5f)),
+                      current ? EditorPreferences::AccentU32() : ImGui::GetColorU32(EditorPreferences::TextDim()), icon);
+    }
+
+    // 一覧の 1 行（配置図 + 名前 + 説明）。行全体がクリック対象。戻り値はクリックされたか
+    bool DrawLayoutRow(const char* id, const char* name, const char* summary, bool current, bool allowOverlap,
+                       const std::function<void(ImDrawList*, const ImRect&)>& drawThumbnail)
+    {
+        const float scale = EditorPreferences::Get().UiScale;
+        const float lineHeight = ImGui::GetTextLineHeight();
+        const float rowHeight = lineHeight * 2.0f + 6.0f * scale;
+        const ImVec2 start = ImGui::GetCursorScreenPos();
+        const ImGuiSelectableFlags flags = allowOverlap ? ImGuiSelectableFlags_AllowOverlap : ImGuiSelectableFlags_None;
+        const bool clicked = ImGui::Selectable(id, current, flags, ImVec2(0.0f, rowHeight));
+        const ImRect row(ImGui::GetItemRectMin(), ImGui::GetItemRectMax());
+
+        ImDrawList* draw = ImGui::GetWindowDrawList();
+        const float thumbHeight = rowHeight - 10.0f * scale;
+        const float thumbWidth = ImFloor(thumbHeight * 1.6f);
+        const ImRect thumb(ImVec2(start.x + 6.0f * scale, row.Min.y + (rowHeight - thumbHeight) * 0.5f),
+                           ImVec2(start.x + 6.0f * scale + thumbWidth, row.Min.y + (rowHeight + thumbHeight) * 0.5f));
+        drawThumbnail(draw, thumb);
+
+        const float textX = thumb.Max.x + 10.0f * scale;
+        const float textTop = row.Min.y + (rowHeight - lineHeight * 2.0f) * 0.5f;
+        draw->AddText(ImVec2(textX, textTop), ImGui::GetColorU32(current ? EditorPreferences::Accent() : EditorPreferences::TextColor()),
+                      name);
+        if (summary && summary[0] != '\0')
+        {
+            // 説明は行幅で切る（右端のボタン分は空ける）
+            const float clipRight = row.Max.x - (allowOverlap ? ImGui::GetFrameHeight() + 6.0f * scale : 18.0f * scale);
+            ImGui::PushStyleColor(ImGuiCol_Text, EditorPreferences::TextDim());
+            ImGui::RenderTextEllipsis(draw, ImVec2(textX, textTop + lineHeight), ImVec2(clipRight, textTop + lineHeight * 2.0f),
+                                      clipRight, summary, nullptr, nullptr);
+            ImGui::PopStyleColor();
+        }
+        if (current && !allowOverlap)
+        {
+            const char* mark = "●";
+            const ImVec2 markSize = ImGui::CalcTextSize(mark);
+            draw->AddText(ImVec2(row.Max.x - markSize.x - 8.0f * scale, row.Min.y + (rowHeight - markSize.y) * 0.5f),
+                          EditorPreferences::AccentU32(), mark);
+        }
+        return clicked;
+    }
+
+    std::string TrimLayoutName(const char* text)
+    {
+        std::string name = text ? text : "";
+        const auto first = name.find_first_not_of(" \t\r\n");
+        if (first == std::string::npos)
+        {
+            return {};
+        }
+        const auto last = name.find_last_not_of(" \t\r\n");
+        name = name.substr(first, last - first + 1);
+        return name.size() > MaxLayoutNameBytes ? std::string{} : name;
     }
 
     // 最大化 / 元に戻すボタン。専用の行は作らず、既存のタブバー（ドッキング時）または
@@ -553,33 +848,25 @@ EditorWorkspaceManager::Workspace EditorWorkspaceManager::MakeWorkspace(const st
     }));
     workspace.Name = name;
     workspace.Preset = preset;
-    if (preset == "Shading")
-    {
-        workspace.VisibleWindows = {"scene", "material", "inspector", "assets", "console"};
-    }
-    else if (preset == "Animation")
-    {
-        workspace.VisibleWindows = {"scene", "hierarchy", "inspector", "animation", "sequencer"};
-    }
-    else if (preset == "Sequencer")
-    {
-        workspace.VisibleWindows = {"scene", "hierarchy", "inspector", "sequencer", "assets"};
-    }
-    else if (preset == "Rendering")
-    {
-        workspace.VisibleWindows = {"scene", "render_debug", "performance", "gbuffer", "render_settings"};
-    }
-    else if (preset == "Procedural")
-    {
-        workspace.VisibleWindows = {"procedural_studio", "procedural", "textures", "console"};
-    }
-    else
-    {
-        // UE のレベルエディターと同じ：ビューポート + 右列（アウトライナー / Details）。
-        // Content Browser と Output Log はドロワー（Ctrl+Space / ステータスバー）で開く
-        workspace.VisibleWindows = {"scene", "hierarchy", "inspector"};
-    }
+    // 表示するウィンドウと配置は、ワークスペースの種類に対応するレイアウトプリセットから決める
+    ResetWorkspaceLayout(workspace, DefaultPresetFor(preset));
     return workspace;
+}
+
+void EditorWorkspaceManager::ResetWorkspaceLayout(Workspace& workspace, const std::string& presetId)
+{
+    const LayoutPreset* preset = FindPreset(presetId);
+    if (!preset)
+    {
+        preset = FindPreset(kDefaultPresetId);
+    }
+    workspace.LayoutPreset = preset->Id;
+    workspace.LayoutName = preset->Name;
+    workspace.VisibleWindows = PresetWindowIds(*preset);
+    workspace.AreaTypes.clear();
+    workspace.Layout.clear();
+    workspace.SelectedTabs.clear();
+    workspace.MaximizedArea.clear();
 }
 
 void EditorWorkspaceManager::Initialize(bool persistent)
@@ -591,8 +878,13 @@ void EditorWorkspaceManager::Initialize(bool persistent)
     m_Initialized = true;
     m_Persistent = persistent;
     ImGui::GetIO().IniFilename = nullptr;
+    if (persistent)
+    {
+        LoadLayoutLibrary();
+    }
     if (persistent && Load())
     {
+        MigrateDefaultLayout();
         ApplyActive();
         return;
     }
@@ -600,9 +892,41 @@ void EditorWorkspaceManager::Initialize(bool persistent)
     {
         m_Workspaces.push_back(MakeWorkspace(preset, preset));
     }
+    m_LayoutRevision = kDefaultLayoutRevision;
 
     // レイアウト形式 2：UE に近い既定配置（旧形式の保存済み配置は引き継がない）
     ApplyActive();
+}
+
+void EditorWorkspaceManager::MigrateDefaultLayout()
+{
+    if (m_LayoutRevision >= kDefaultLayoutRevision)
+    {
+        return;
+    }
+    for (auto& workspace : m_Workspaces)
+    {
+        if (workspace.Preset != "Layout")
+        {
+            continue;
+        }
+        // 使っていた配置は消さずに「保存したレイアウト」へ退避する（右上のレイアウトメニューからいつでも戻せる）
+        if (!workspace.Layout.empty() && m_UserLayouts.size() < MaxUserLayouts)
+        {
+            const std::string baseName = "以前の配置 - " + workspace.Name;
+            std::string name = baseName;
+            for (int suffix = 2; FindUserLayout(name); ++suffix)
+            {
+                name = baseName + " (" + std::to_string(suffix) + ")";
+            }
+            m_UserLayouts.push_back({name, workspace.Layout, workspace.VisibleWindows, workspace.AreaTypes,
+                                     workspace.SelectedTabs});
+        }
+        ResetWorkspaceLayout(workspace, kDefaultPresetId);
+    }
+    m_LayoutRevision = kDefaultLayoutRevision;
+    m_ForceSave = true;
+    SaveLayoutLibrary();
 }
 
 std::vector<std::string> EditorWorkspaceManager::CaptureSelectedTabs() const
@@ -827,6 +1151,24 @@ void EditorWorkspaceManager::BeginFrame()
         m_ForceSave = true;
         return;
     }
+    if (m_Action == Action::ApplyLayout || m_Action == Action::SaveLayoutAs)
+    {
+        // CaptureActive 済みなので、アクティブなワークスペースには現在の配置が入っている
+        const Action action = m_Action;
+        const std::string argument = m_ActionId;
+        m_Action = Action::None;
+        m_ActionId.clear();
+        if (action == Action::ApplyLayout)
+        {
+            ApplyLayoutAction(argument);
+        }
+        else
+        {
+            SaveLayoutAsAction(argument);
+        }
+        Save();
+        return;
+    }
     const auto found = std::find_if(m_Workspaces.begin(), m_Workspaces.end(), [&](const auto& workspace) {
         return workspace.Id == m_ActionId;
     });
@@ -910,12 +1252,8 @@ void EditorWorkspaceManager::BeginFrame()
                 break;
             }
             case Action::Reset: {
-                const auto preset = MakeWorkspace(m_Workspaces[target].Name, m_Workspaces[target].Preset);
-                m_Workspaces[target].VisibleWindows = preset.VisibleWindows;
-                m_Workspaces[target].AreaTypes.clear();
-                m_Workspaces[target].Layout.clear();
-                m_Workspaces[target].SelectedTabs.clear();
-                m_Workspaces[target].MaximizedArea.clear();
+                auto& workspace = m_Workspaces[target];
+                ResetWorkspaceLayout(workspace, DefaultPresetFor(workspace.Preset));
                 apply = target == m_Active;
                 break;
             }
@@ -1148,49 +1486,126 @@ void EditorWorkspaceManager::DrawDockSpace()
         ImGui::DockBuilderRemoveNode(root);
         ImGui::DockBuilderAddNode(root, ImGuiDockNodeFlags_DockSpace);
         ImGui::DockBuilderSetNodeSize(root, ImGui::GetContentRegionAvail());
-        ImGuiID center = root;
-        const auto& preset = m_Workspaces[m_Active].Preset;
-        const bool levelEditor = preset == "Layout";
-        // UE 配置：右列を 24% にして上下（アウトライナー 40% / Details 60%）。下段・左列は使うときだけ
-        ImGuiID right = ImGui::DockBuilderSplitNode(center, ImGuiDir_Right, levelEditor ? 0.24f : 0.30f, nullptr, &center);
-        const ImGuiID bottom = ImGui::DockBuilderSplitNode(center, ImGuiDir_Down, 0.27f, nullptr, &center);
-        ImGuiID left = levelEditor ? 0 : ImGui::DockBuilderSplitNode(center, ImGuiDir_Left, 0.20f, nullptr, &center);
-        ImGuiID rightTop = right;
-        if (levelEditor)
+        const auto& workspace = m_Workspaces[m_Active];
+        const LayoutPreset* preset = FindPreset(workspace.LayoutPreset);
+        if (!preset)
         {
-            rightTop = ImGui::DockBuilderSplitNode(right, ImGuiDir_Up, 0.40f, nullptr, &right);
-            left = rightTop;
+            preset = FindPreset(DefaultPresetFor(workspace.Preset));
         }
-        for (const auto& window : m_Registry.Windows())
+        const auto isVisible = [&](const std::string& id) {
+            return std::any_of(m_Registry.Windows().begin(), m_Registry.Windows().end(), [&](const auto& window) {
+                return window.Id == id && *window.Visible;
+            });
+        };
+        const auto slotVisible = [&](DockSlot slot) {
+            return std::any_of(preset->Windows.begin(), preset->Windows.end(), [&](const PresetWindow& window) {
+                return window.Slot == slot && isVisible(window.Id);
+            });
+        };
+        // プリセットに無いウィンドウ（後から開いたもの）は右列にタブで置く。右列が無ければ中央
+        const bool hasUnassigned =
+            std::any_of(m_Registry.Windows().begin(), m_Registry.Windows().end(), [&](const auto& window) {
+                return *window.Visible && !window.DockTitle.empty() &&
+                       std::none_of(preset->Windows.begin(), preset->Windows.end(),
+                                    [&](const PresetWindow& slot) { return window.Id == slot.Id; });
+            });
+        const bool usesLeft = slotVisible(DockSlot::Left);
+        const bool usesLeftBottom = slotVisible(DockSlot::LeftBottom);
+        const bool usesRight = slotVisible(DockSlot::Right) || hasUnassigned;
+        const bool usesRightBottom = slotVisible(DockSlot::RightBottom);
+        const bool hasLeft = preset->LeftWidth > 0.0f && (usesLeft || usesLeftBottom);
+        const bool hasRight = preset->RightWidth > 0.0f && (usesRight || usesRightBottom);
+        const bool hasBottom = preset->BottomHeight > 0.0f && slotVisible(DockSlot::Bottom);
+
+        // 左右の列を先に切り出し、下段は中央列だけに置く（左右の列は縦いっぱいに使う）
+        ImGuiID center = root;
+        ImGuiID left = 0;
+        ImGuiID leftBottom = 0;
+        ImGuiID right = 0;
+        ImGuiID rightBottom = 0;
+        ImGuiID bottom = 0;
+        if (hasRight)
         {
-            if (!*window.Visible || window.DockTitle.empty())
+            right = ImGui::DockBuilderSplitNode(center, ImGuiDir_Right, preset->RightWidth, nullptr, &center);
+        }
+        if (hasLeft)
+        {
+            // 右列を切り出した残りに対する割合へ換算して、画面幅に対する割合を保つ
+            const float remaining = hasRight ? 1.0f - preset->RightWidth : 1.0f;
+            left = ImGui::DockBuilderSplitNode(center, ImGuiDir_Left, preset->LeftWidth / remaining, nullptr, &center);
+        }
+        if (hasBottom)
+        {
+            bottom = ImGui::DockBuilderSplitNode(center, ImGuiDir_Down, preset->BottomHeight, nullptr, &center);
+        }
+        if (hasLeft && usesLeft && usesLeftBottom)
+        {
+            leftBottom = ImGui::DockBuilderSplitNode(left, ImGuiDir_Down, 1.0f - preset->LeftTopRatio, nullptr, &left);
+        }
+        if (hasRight && usesRight && usesRightBottom)
+        {
+            rightBottom = ImGui::DockBuilderSplitNode(right, ImGuiDir_Down, 1.0f - preset->RightTopRatio, nullptr, &right);
+        }
+        const auto nodeFor = [&](DockSlot slot) -> ImGuiID {
+            ImGuiID node = 0;
+            switch (slot)
+            {
+                case DockSlot::Left:
+                    node = left;
+                    break;
+                case DockSlot::LeftBottom:
+                    node = leftBottom ? leftBottom : left;
+                    break;
+                case DockSlot::Right:
+                    node = right;
+                    break;
+                case DockSlot::RightBottom:
+                    node = rightBottom ? rightBottom : right;
+                    break;
+                case DockSlot::Bottom:
+                    node = bottom;
+                    break;
+                case DockSlot::Center:
+                    break;
+            }
+            return node ? node : center;
+        };
+        const auto stableTitle = [&](const EditorWindowDefinition& window) {
+            return window.Draw ? "###EditorArea_" + window.Id : window.DockTitle;
+        };
+
+        // プリセットの順にドッキングし、各区画の先頭のウィンドウを前面のタブにする
+        std::unordered_set<ImGuiID> nodesWithFront;
+        std::vector<std::string> frontTabs;
+        for (const auto& slot : preset->Windows)
+        {
+            const auto window = std::find_if(m_Registry.Windows().begin(), m_Registry.Windows().end(),
+                                             [&](const auto& candidate) { return candidate.Id == slot.Id; });
+            if (window == m_Registry.Windows().end() || !*window->Visible || window->DockTitle.empty())
             {
                 continue;
             }
-            ImGuiID node = right;
-            if (window.Id == "scene" || (preset == "Shading" && window.Id == "material") ||
-                (preset == "Procedural" && window.Id == "procedural_studio"))
+            const ImGuiID node = nodeFor(slot.Slot);
+            const auto title = window->Draw ? m_Registry.AreaTitle(*window) : window->DockTitle;
+            ImGui::DockBuilderDockWindow(title.c_str(), node);
+            if (nodesWithFront.insert(node).second)
             {
-                node = center;
+                frontTabs.push_back(stableTitle(*window));
             }
-            else if (window.Id == "hierarchy" || window.Id == "render_debug" || window.Id == "textures" ||
-                     window.Id == "changes")
+        }
+        for (const auto& window : m_Registry.Windows())
+        {
+            const bool inPreset = std::any_of(preset->Windows.begin(), preset->Windows.end(),
+                                              [&](const PresetWindow& slot) { return window.Id == slot.Id; });
+            if (inPreset || !*window.Visible || window.DockTitle.empty())
             {
-                node = left;
-            }
-            else if (window.Id == "assets" || window.Id == "console" || window.Id == "sequencer" ||
-                     window.Id == "performance")
-            {
-                node = bottom;
-            }
-            if (preset == "Shading" && window.Id == "scene")
-            {
-                node = left;
+                continue;
             }
             const auto title = window.Draw ? m_Registry.AreaTitle(window) : window.DockTitle;
-            ImGui::DockBuilderDockWindow(title.c_str(), node);
+            ImGui::DockBuilderDockWindow(title.c_str(), nodeFor(DockSlot::Right));
         }
         ImGui::DockBuilderFinish(root);
+        BeginTabRestore(frontTabs);
         m_BuildLayout = false;
     }
     if (m_RestoreDockTabs)
@@ -1278,6 +1693,15 @@ bool EditorWorkspaceManager::Load()
         {
             workspace.MaximizedArea = value["maximized"].asString();
         }
+        // 古いファイルには無い。空のままなら、ドックの組み立て時にワークスペースの種類から決める
+        if (value["layout_preset"].isString())
+        {
+            workspace.LayoutPreset = value["layout_preset"].asString();
+        }
+        if (value["layout_name"].isString())
+        {
+            workspace.LayoutName = value["layout_name"].asString();
+        }
         if (value["selected_tabs"].isArray())
         {
             for (const auto& name : value["selected_tabs"])
@@ -1340,6 +1764,7 @@ bool EditorWorkspaceManager::Load()
     {
         ++m_NextId;
     }
+    m_LayoutRevision = document["layout_revision"].isInt() ? document["layout_revision"].asInt() : 0;
     const auto active = document.get("active", "").asString();
     for (size_t i = 0; i < m_Workspaces.size(); ++i)
     {
@@ -1361,6 +1786,7 @@ void EditorWorkspaceManager::Save()
     constexpr int kLayoutVersion = 2;
     document["version"] = kLayoutVersion;
     document["active"] = m_Workspaces[m_Active].Id;
+    document["layout_revision"] = m_LayoutRevision;
     document["workspaces"] = Json::Value(Json::arrayValue);
     for (const auto& workspace : m_Workspaces)
     {
@@ -1370,6 +1796,8 @@ void EditorWorkspaceManager::Save()
         value["preset"] = workspace.Preset;
         value["layout"] = workspace.Layout;
         value["maximized"] = workspace.MaximizedArea;
+        value["layout_preset"] = workspace.LayoutPreset;
+        value["layout_name"] = workspace.LayoutName;
         value["selected_tabs"] = Json::Value(Json::arrayValue);
         for (const auto& name : workspace.SelectedTabs)
         {
@@ -1465,3 +1893,586 @@ void EditorWorkspaceManager::Shutdown()
     m_LastSaved.clear();
 }
 
+
+// ============================================================================ レイアウト（プリセット / 保存したレイアウト）
+namespace
+{
+    // UTF-8 の文字境界で切り、収まらなければ末尾を「…」にする
+    std::string FitTextToWidth(const std::string& text, float maxWidth)
+    {
+        if (ImGui::CalcTextSize(text.c_str()).x <= maxWidth)
+        {
+            return text;
+        }
+        const char* ellipsis = "…";
+        const float ellipsisWidth = ImGui::CalcTextSize(ellipsis).x;
+        size_t end = 0;
+        size_t fitted = 0;
+        while (end < text.size())
+        {
+            size_t next = end + 1;
+            while (next < text.size() && (static_cast<unsigned char>(text[next]) & 0xC0) == 0x80)
+            {
+                ++next;
+            }
+            if (ImGui::CalcTextSize(text.c_str(), text.c_str() + next).x + ellipsisWidth > maxWidth)
+            {
+                break;
+            }
+            fitted = next;
+            end = next;
+        }
+        return text.substr(0, fitted) + ellipsis;
+    }
+
+    std::string LayoutButtonLabel(const std::string& name)
+    {
+        const float scale = EditorPreferences::Get().UiScale;
+        return std::string(EditorIcons::GridView()) + "  " + FitTextToWidth(name, 140.0f * scale) + "  " +
+               EditorIcons::ChevronDown() + "###EditorLayoutButton";
+    }
+} // namespace
+
+EditorWorkspaceManager::UserLayout* EditorWorkspaceManager::FindUserLayout(const std::string& name)
+{
+    for (auto& layout : m_UserLayouts)
+    {
+        if (layout.Name == name)
+        {
+            return &layout;
+        }
+    }
+    return nullptr;
+}
+
+std::vector<EditorWorkspaceManager::LayoutEntry> EditorWorkspaceManager::LayoutEntries() const
+{
+    std::vector<LayoutEntry> entries;
+    for (const auto& preset : LayoutPresets())
+    {
+        entries.push_back({std::string(kPresetKeyPrefix) + preset.Id, preset.Name, true});
+    }
+    for (const auto& layout : m_UserLayouts)
+    {
+        entries.push_back({kUserKeyPrefix + layout.Name, layout.Name, false});
+    }
+    return entries;
+}
+
+void EditorWorkspaceManager::RequestApplyLayout(const std::string& key)
+{
+    if (m_Initialized && !m_Workspaces.empty())
+    {
+        Queue(Action::ApplyLayout, key);
+    }
+}
+
+void EditorWorkspaceManager::RequestSaveLayoutAs(const std::string& name)
+{
+    if (m_Initialized && !m_Workspaces.empty() && !name.empty())
+    {
+        Queue(Action::SaveLayoutAs, name);
+    }
+}
+
+void EditorWorkspaceManager::ApplyLayoutAction(const std::string& key)
+{
+    auto& workspace = m_Workspaces[m_Active];
+    if (key.starts_with(kPresetKeyPrefix))
+    {
+        const std::string id = key.substr(std::strlen(kPresetKeyPrefix));
+        if (!FindPreset(id))
+        {
+            return;
+        }
+        ResetWorkspaceLayout(workspace, id);
+    }
+    else if (key.starts_with(kUserKeyPrefix))
+    {
+        const UserLayout* layout = FindUserLayout(key.substr(std::strlen(kUserKeyPrefix)));
+        if (!layout || layout->Layout.empty())
+        {
+            EditorShell::PushToast(EditorShell::LogLevel::Warning, "レイアウトが見つかりません");
+            return;
+        }
+        workspace.Layout = layout->Layout;
+        workspace.VisibleWindows = layout->VisibleWindows;
+        workspace.AreaTypes = layout->AreaTypes;
+        workspace.SelectedTabs = layout->SelectedTabs;
+        workspace.MaximizedArea.clear();
+        workspace.LayoutName = layout->Name;
+    }
+    else
+    {
+        return;
+    }
+    ApplyActive();
+    m_ForceSave = true;
+}
+
+void EditorWorkspaceManager::SaveLayoutAsAction(const std::string& name)
+{
+    const auto& workspace = m_Workspaces[m_Active];
+    if (workspace.Layout.empty())
+    {
+        EditorShell::PushToast(EditorShell::LogLevel::Warning, "配置がまだ確定していないため保存できません。もう一度お試しください");
+        return;
+    }
+    UserLayout* layout = FindUserLayout(name);
+    const bool overwrite = layout != nullptr;
+    if (!layout)
+    {
+        if (m_UserLayouts.size() >= MaxUserLayouts)
+        {
+            EditorShell::PushToast(EditorShell::LogLevel::Warning, "保存できるレイアウトは 64 個までです。不要なものを削除してください");
+            return;
+        }
+        m_UserLayouts.push_back({});
+        layout = &m_UserLayouts.back();
+        layout->Name = name;
+    }
+    layout->Layout = workspace.Layout;
+    layout->VisibleWindows = workspace.VisibleWindows;
+    layout->AreaTypes = workspace.AreaTypes;
+    layout->SelectedTabs = workspace.SelectedTabs;
+    m_Workspaces[m_Active].LayoutName = name;
+    m_ForceSave = true;
+    SaveLayoutLibrary();
+    const std::string message = "レイアウト「" + name + (overwrite ? "」を上書き保存しました" : "」を保存しました");
+    EditorShell::PushToast(EditorShell::LogLevel::Success, message.c_str());
+}
+
+void EditorWorkspaceManager::LoadLayoutLibrary()
+{
+    m_UserLayouts.clear();
+    std::error_code error;
+    if (!std::filesystem::exists(LayoutLibraryPath, error) ||
+        std::filesystem::file_size(LayoutLibraryPath, error) > 32 * 1024 * 1024 || error)
+    {
+        return;
+    }
+    std::ifstream input(LayoutLibraryPath, std::ios::binary);
+    Json::Value document;
+    Json::CharReaderBuilder reader;
+    std::string parseError;
+    if (!input || !Json::parseFromStream(reader, input, &document, &parseError) || !document.isObject() ||
+        !document["layouts"].isArray())
+    {
+        m_LibraryError = "Save/editor_layouts.json を読み込めませんでした";
+        return;
+    }
+    const auto readStrings = [](const Json::Value& array) {
+        std::vector<std::string> values;
+        if (array.isArray())
+        {
+            for (const auto& value : array)
+            {
+                if (value.isString() && !value.asString().empty())
+                {
+                    values.push_back(value.asString());
+                }
+            }
+        }
+        return values;
+    };
+    for (const auto& value : document["layouts"])
+    {
+        if (m_UserLayouts.size() >= MaxUserLayouts)
+        {
+            break;
+        }
+        if (!value.isObject() || !value["name"].isString() || !value["layout"].isString())
+        {
+            continue;
+        }
+        UserLayout layout;
+        layout.Name = TrimLayoutName(value["name"].asCString());
+        layout.Layout = value["layout"].asString();
+        if (layout.Name.empty() || layout.Layout.empty() || FindUserLayout(layout.Name))
+        {
+            continue;
+        }
+        layout.VisibleWindows = readStrings(value["visible"]);
+        layout.SelectedTabs = readStrings(value["selected_tabs"]);
+        if (value["types"].isObject())
+        {
+            for (const auto& area : value["types"].getMemberNames())
+            {
+                if (value["types"][area].isString())
+                {
+                    layout.AreaTypes[area] = value["types"][area].asString();
+                }
+            }
+        }
+        m_UserLayouts.push_back(std::move(layout));
+    }
+}
+
+void EditorWorkspaceManager::SaveLayoutLibrary()
+{
+    if (!m_Persistent)
+    {
+        return;
+    }
+    Json::Value document(Json::objectValue);
+    document["version"] = 1;
+    document["layouts"] = Json::Value(Json::arrayValue);
+    for (const auto& layout : m_UserLayouts)
+    {
+        Json::Value value(Json::objectValue);
+        value["name"] = layout.Name;
+        value["layout"] = layout.Layout;
+        value["visible"] = Json::Value(Json::arrayValue);
+        for (const auto& id : layout.VisibleWindows)
+        {
+            value["visible"].append(id);
+        }
+        value["selected_tabs"] = Json::Value(Json::arrayValue);
+        for (const auto& name : layout.SelectedTabs)
+        {
+            value["selected_tabs"].append(name);
+        }
+        value["types"] = Json::Value(Json::objectValue);
+        for (const auto& [area, type] : layout.AreaTypes)
+        {
+            value["types"][area] = type;
+        }
+        document["layouts"].append(std::move(value));
+    }
+    Json::StreamWriterBuilder writer;
+    writer["indentation"] = "  ";
+    const std::string contents = Json::writeString(writer, document);
+    if (contents == m_LibraryLastSaved)
+    {
+        return;
+    }
+    std::error_code directoryError;
+    std::filesystem::create_directories("Save", directoryError);
+    if (directoryError)
+    {
+        m_LibraryError = directoryError.message();
+        return;
+    }
+    if (WriteAssetFile(LayoutLibraryPath, contents, m_LibraryError))
+    {
+        m_LibraryLastSaved = contents;
+        m_LibraryError.clear();
+    }
+}
+
+std::string EditorWorkspaceManager::DisplayedLayoutName() const
+{
+    if (m_Workspaces.empty())
+    {
+        return {};
+    }
+    const auto& workspace = m_Workspaces[m_Active];
+    if (!workspace.LayoutName.empty())
+    {
+        return workspace.LayoutName;
+    }
+    // 名前を持たない古い保存データ：配置があればユーザーが組んだもの、無ければ種類ごとの初期レイアウト
+    if (!workspace.Layout.empty())
+    {
+        return "カスタム配置";
+    }
+    const LayoutPreset* preset = FindPreset(DefaultPresetFor(workspace.Preset));
+    return preset ? preset->Name : "レイアウト";
+}
+
+float EditorWorkspaceManager::LayoutButtonWidth() const
+{
+    if (!m_Initialized || m_Workspaces.empty())
+    {
+        return 0.0f;
+    }
+    return ImGui::CalcTextSize(LayoutButtonLabel(DisplayedLayoutName()).c_str(), nullptr, true).x +
+           ImGui::GetStyle().FramePadding.x * 2.0f;
+}
+
+void EditorWorkspaceManager::DrawLayoutButton()
+{
+    if (!m_Initialized || m_Workspaces.empty())
+    {
+        return;
+    }
+    const float scale = EditorPreferences::Get().UiScale;
+    const bool popupOpen = ImGui::IsPopupOpen(kLayoutPopupId);
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 10.0f * scale);
+    // 開いている間はアクセント色の枠で「今このメニューを操作中」を示す
+    ImGui::PushStyleColor(ImGuiCol_Button, popupOpen ? ImGui::GetStyleColorVec4(ImGuiCol_ButtonActive)
+                                                     : ImGui::GetStyleColorVec4(ImGuiCol_FrameBg));
+    const bool clicked = ImGui::Button(LayoutButtonLabel(DisplayedLayoutName()).c_str());
+    ImGui::PopStyleColor();
+    ImGui::PopStyleVar();
+    const ImVec2 buttonMin = ImGui::GetItemRectMin();
+    const ImVec2 buttonMax = ImGui::GetItemRectMax();
+    if (popupOpen)
+    {
+        ImGui::GetWindowDrawList()->AddRect(buttonMin, buttonMax, EditorPreferences::AccentU32(), 10.0f * scale, 0,
+                                            (std::max)(1.0f, scale));
+    }
+    ImGui::SetItemTooltip("レイアウト: %s\nパネル配置の切り替え・保存", DisplayedLayoutName().c_str());
+    if (clicked)
+    {
+        ImGui::OpenPopup(kLayoutPopupId);
+        m_RenamingLayout.clear();
+        m_NewLayoutName[0] = '\0';
+    }
+
+    // ボタンの右端にそろえて下へ開く（画面の右上から外にはみ出さない）
+    const ImGuiViewport* viewport = ImGui::GetMainViewport();
+    ImGui::SetNextWindowPos(ImVec2(buttonMax.x, buttonMax.y + 6.0f * scale), ImGuiCond_Appearing, ImVec2(1.0f, 0.0f));
+    ImGui::SetNextWindowSizeConstraints(ImVec2(340.0f * scale, 0.0f),
+                                        ImVec2(400.0f * scale, (std::max)(200.0f, viewport->WorkSize.y * 0.85f)));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10.0f * scale, 10.0f * scale));
+    ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, 8.0f * scale);
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(6.0f * scale, 3.0f * scale));
+    const bool open = ImGui::BeginPopup(kLayoutPopupId);
+    ImGui::PopStyleVar(3);
+    if (open)
+    {
+        // 上端のアクセントの線：メニューとボタンの対応を示す
+        const ImVec2 windowMin = ImGui::GetWindowPos();
+        const float windowWidth = ImGui::GetWindowWidth();
+        ImGui::GetWindowDrawList()->AddRectFilled(
+            ImVec2(windowMin.x + 8.0f * scale, windowMin.y), ImVec2(windowMin.x + windowWidth - 8.0f * scale, windowMin.y + 2.0f * scale),
+            EditorPreferences::AccentU32());
+        DrawLayoutMenuContents();
+        ImGui::EndPopup();
+    }
+}
+
+void EditorWorkspaceManager::DrawLayoutMenuContents()
+{
+    if (!m_Initialized || m_Workspaces.empty())
+    {
+        return;
+    }
+    const float scale = EditorPreferences::Get().UiScale;
+    const auto& workspace = m_Workspaces[m_Active];
+    // 最後に反映したもの：保存したレイアウトの名前が優先。プリセットは名前まで一致したときだけ「反映中」とする
+    const bool userLayoutCurrent = FindUserLayout(workspace.LayoutName) != nullptr;
+
+    // ウィンドウメニューのサブメニュー（自動サイズ）でも一覧が詰まらないよう、最小幅を確保する
+    const float minWidth = 330.0f * scale;
+    ImGui::Dummy(ImVec2(minWidth, 0.0f));
+    ImGui::TextUnformatted("レイアウト");
+    ImGui::SameLine();
+    ImGui::TextDisabled("反映先: %s", workspace.Name.c_str());
+    ImGui::SetItemTooltip("選んだレイアウトは、今のワークスペースに反映されます");
+
+    // ---- プリセット
+    for (const char* category : {kGeneralCategory, kPurposeCategory})
+    {
+        ImGui::SeparatorText(category);
+        for (const auto& preset : LayoutPresets())
+        {
+            if (preset.Category != category)
+            {
+                continue;
+            }
+            const bool current = !userLayoutCurrent && workspace.LayoutPreset == preset.Id &&
+                                 workspace.LayoutName == preset.Name;
+            ImGui::PushID(preset.Id);
+            if (DrawLayoutRow("##PresetRow", preset.Name, preset.Summary, current, false,
+                              [&](ImDrawList* draw, const ImRect& rect) { DrawPresetThumbnail(draw, rect, preset, current); }))
+            {
+                RequestApplyLayout(std::string(kPresetKeyPrefix) + preset.Id);
+            }
+            ImGui::SetItemTooltip("%s\nクリックで反映（今の配置は「名前を付けて保存」で残せます）", preset.Summary);
+            ImGui::PopID();
+        }
+    }
+
+    // ---- 保存したレイアウト
+    ImGui::SeparatorText("保存したレイアウト");
+    std::string deleteName;
+    if (m_UserLayouts.empty())
+    {
+        ImGui::PushStyleColor(ImGuiCol_Text, EditorPreferences::TextDim());
+        ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + minWidth);
+        ImGui::TextUnformatted("まだありません。パネルを好きな配置にしてから、下の欄で名前を付けて保存します。");
+        ImGui::PopTextWrapPos();
+        ImGui::PopStyleColor();
+    }
+    for (auto& layout : m_UserLayouts)
+    {
+        ImGui::PushID(layout.Name.c_str());
+        const bool current = workspace.LayoutName == layout.Name;
+        if (m_RenamingLayout == layout.Name)
+        {
+            // 名前の変更：Enter で確定、Esc / 欄の外で取り消し
+            if (ImGui::IsWindowAppearing() || !ImGui::IsAnyItemActive())
+            {
+                ImGui::SetKeyboardFocusHere();
+            }
+            ImGui::SetNextItemWidth(-FLT_MIN);
+            const bool submitted = ImGui::InputText("##RenameLayout", m_RenameLayoutBuffer, sizeof(m_RenameLayoutBuffer),
+                                                    ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_AutoSelectAll);
+            const std::string newName = TrimLayoutName(m_RenameLayoutBuffer);
+            const bool duplicate = newName != layout.Name && FindUserLayout(newName);
+            if (submitted)
+            {
+                if (!newName.empty() && !duplicate)
+                {
+                    for (auto& other : m_Workspaces)
+                    {
+                        if (other.LayoutName == layout.Name)
+                        {
+                            other.LayoutName = newName;
+                        }
+                    }
+                    layout.Name = newName;
+                    SaveLayoutLibrary();
+                    m_ForceSave = true;
+                }
+                m_RenamingLayout.clear();
+            }
+            else if (ImGui::IsKeyPressed(ImGuiKey_Escape, false) || ImGui::IsItemDeactivated())
+            {
+                m_RenamingLayout.clear();
+            }
+            else if (duplicate)
+            {
+                ImGui::TextColored(EditorPreferences::Warning(), "同じ名前のレイアウトがあります");
+            }
+            ImGui::PopID();
+            continue;
+        }
+
+        const std::string summary = "パネル " + std::to_string(layout.VisibleWindows.size()) + " 枚";
+        const float rowTop = ImGui::GetCursorPosY();
+        const float rowLeft = ImGui::GetCursorPosX();
+        const float rowWidth = ImGui::GetContentRegionAvail().x;
+        if (DrawLayoutRow("##UserRow", layout.Name.c_str(), summary.c_str(), current, true,
+                          [&](ImDrawList* draw, const ImRect& rect) { DrawUserThumbnail(draw, rect, current); }))
+        {
+            RequestApplyLayout(kUserKeyPrefix + layout.Name);
+        }
+        ImGui::SetItemTooltip("クリックで反映\n右クリック / ⋯: 上書き・名前変更・削除");
+        const bool openMenuByRightClick = ImGui::IsItemClicked(ImGuiMouseButton_Right);
+        const float rowHeight = ImGui::GetItemRectSize().y;
+        const ImVec2 rowEnd = ImGui::GetCursorPos();
+
+        // 行の右端の「⋯」
+        const float buttonSize = ImGui::GetFrameHeight();
+        ImGui::SetCursorPos(ImVec2(rowLeft + rowWidth - buttonSize - 2.0f * scale, rowTop + (rowHeight - buttonSize) * 0.5f));
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0, 0, 0, 0));
+        const std::string moreLabel = std::string(EditorIcons::More()) + "##LayoutMore";
+        const bool moreClicked = ImGui::Button(moreLabel.c_str(), ImVec2(buttonSize, buttonSize));
+        ImGui::PopStyleColor();
+        ImGui::SetItemTooltip("その他の操作");
+        ImGui::SetCursorPos(rowEnd);
+        if (moreClicked || openMenuByRightClick)
+        {
+            ImGui::OpenPopup("##UserLayoutMenu");
+        }
+        if (ImGui::BeginPopup("##UserLayoutMenu"))
+        {
+            ImGui::TextDisabled("%s", layout.Name.c_str());
+            ImGui::Separator();
+            if (ImGui::MenuItem("反映"))
+            {
+                RequestApplyLayout(kUserKeyPrefix + layout.Name);
+                ImGui::CloseCurrentPopup();
+            }
+            if (ImGui::MenuItem("現在の配置で上書き保存"))
+            {
+                RequestSaveLayoutAs(layout.Name);
+            }
+            if (ImGui::MenuItem("名前を変更"))
+            {
+                m_RenamingLayout = layout.Name;
+                snprintf(m_RenameLayoutBuffer, sizeof(m_RenameLayoutBuffer), "%s", layout.Name.c_str());
+            }
+            ImGui::Separator();
+            // 削除は 2 段階（サブメニューで確認）にして、誤クリックで消えないようにする
+            ImGui::PushStyleColor(ImGuiCol_Text, EditorPreferences::Error());
+            if (ImGui::BeginMenu("削除"))
+            {
+                ImGui::PopStyleColor();
+                const std::string confirm = "「" + layout.Name + "」を削除（元に戻せません）";
+                ImGui::PushStyleColor(ImGuiCol_Text, EditorPreferences::Error());
+                if (ImGui::MenuItem(confirm.c_str()))
+                {
+                    deleteName = layout.Name;
+                }
+                ImGui::PopStyleColor();
+                ImGui::EndMenu();
+            }
+            else
+            {
+                ImGui::PopStyleColor();
+            }
+            ImGui::EndPopup();
+        }
+        ImGui::PopID();
+    }
+    if (!deleteName.empty())
+    {
+        std::erase_if(m_UserLayouts, [&](const UserLayout& layout) { return layout.Name == deleteName; });
+        for (auto& other : m_Workspaces)
+        {
+            if (other.LayoutName == deleteName)
+            {
+                other.LayoutName = "カスタム配置"; // 配置そのものはワークスペースに残っている
+            }
+        }
+        m_ForceSave = true;
+        SaveLayoutLibrary();
+        const std::string message = "レイアウト「" + deleteName + "」を削除しました";
+        EditorShell::PushToast(EditorShell::LogLevel::Info, message.c_str());
+    }
+
+    // ---- 名前を付けて保存
+    ImGui::SeparatorText("現在の配置を保存");
+    const std::string newName = TrimLayoutName(m_NewLayoutName);
+    const bool exists = !newName.empty() && FindUserLayout(newName);
+    const char* saveLabel = exists ? "上書き" : "保存";
+    const float saveWidth = ImGui::CalcTextSize("上書き").x + ImGui::GetStyle().FramePadding.x * 2.0f + 8.0f * scale;
+    ImGui::SetNextItemWidth((std::max)(60.0f * scale, ImGui::GetContentRegionAvail().x - saveWidth - ImGui::GetStyle().ItemSpacing.x));
+    const bool entered = ImGui::InputTextWithHint("##NewLayoutName", "レイアウト名（例: ライティング調整）", m_NewLayoutName,
+                                                  sizeof(m_NewLayoutName), ImGuiInputTextFlags_EnterReturnsTrue);
+    ImGui::SameLine();
+    ImGui::BeginDisabled(newName.empty() || (!exists && m_UserLayouts.size() >= MaxUserLayouts));
+    if (exists)
+    {
+        ImGui::PushStyleColor(ImGuiCol_Text, EditorPreferences::Warning());
+    }
+    const bool saveClicked = ImGui::Button(saveLabel, ImVec2(saveWidth, 0.0f));
+    if (exists)
+    {
+        ImGui::PopStyleColor();
+    }
+    ImGui::EndDisabled();
+    if ((saveClicked || entered) && !newName.empty())
+    {
+        RequestSaveLayoutAs(newName);
+        m_NewLayoutName[0] = '\0';
+        ImGui::CloseCurrentPopup();
+    }
+    if (exists)
+    {
+        ImGui::TextColored(EditorPreferences::Warning(), "同じ名前のレイアウトを上書きします");
+    }
+    else if (m_NewLayoutName[0] != '\0' && newName.empty())
+    {
+        ImGui::TextColored(EditorPreferences::Warning(), "名前が空か、長すぎます");
+    }
+    else
+    {
+        ImGui::TextDisabled("パネルの配置・表示中のパネル・エディタータイプを保存します");
+    }
+
+    ImGui::Separator();
+    if (ImGui::Selectable("このワークスペースを初期レイアウトに戻す"))
+    {
+        RequestReset();
+    }
+    if (!m_LibraryError.empty())
+    {
+        ImGui::TextColored(EditorPreferences::Error(), "レイアウトの保存エラー");
+        ImGui::SetItemTooltip("%s", m_LibraryError.c_str());
+    }
+}

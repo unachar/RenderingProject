@@ -946,6 +946,13 @@ void EditorShell::BuildCommandList(void* output)
     add("表示", "ゲームビュー 切り替え", "G", [] { EditorSceneNavigation::GameView() = !EditorSceneNavigation::GameView(); });
     add("表示", "このワークスペースのレイアウトを初期状態に戻す", "",
         [] { EditorWorkspaceManager::Get().RequestReset(); });
+    for (const auto& layout : EditorWorkspaceManager::Get().LayoutEntries())
+    {
+        const std::string key = layout.Key;
+        add("レイアウト", (layout.BuiltIn ? "反映: " : "反映（保存済み）: ") + layout.Name, "",
+            [key] { EditorWorkspaceManager::Get().RequestApplyLayout(key); });
+        out.back().SearchKey += " layout";
+    }
 
     for (int i = 0; i < static_cast<int>(EditorPreferences::ThemePreset::Count); ++i)
     {
@@ -1434,34 +1441,59 @@ void EditorShell::DrawMainMenuRightSide()
     const char* searchLabel = "⌕ 検索  F3";
     const float searchWidth = ImGui::CalcTextSize(searchLabel).x + ImGui::GetStyle().FramePadding.x * 2.0f;
     const float sceneWidth = ImGui::CalcTextSize(scene.c_str()).x + (dirty ? ImGui::CalcTextSize(" ●").x : 0.0f);
-    const float total = sceneWidth + searchWidth + 18.0f * scale;
-    const float x = ImGui::GetWindowWidth() - total - ImGui::GetStyle().WindowPadding.x;
-    if (x <= ImGui::GetCursorPosX() + 8.0f)
+    auto& workspaces = EditorWorkspaceManager::Get();
+    const float layoutWidth = workspaces.LayoutButtonWidth();
+    const float gap = 10.0f * scale;
+    // 右端から「レイアウト」「検索」「シーン名」の順に置く。幅が足りなければシーン名、検索の順に省き、レイアウトは残す
+    const float available = ImGui::GetWindowWidth() - ImGui::GetStyle().WindowPadding.x - ImGui::GetCursorPosX() - 8.0f;
+    bool showScene = true;
+    bool showSearch = true;
+    float total = sceneWidth + 14.0f * scale + searchWidth + gap + layoutWidth;
+    if (total > available)
+    {
+        showScene = false;
+        total = searchWidth + gap + layoutWidth;
+    }
+    if (total > available)
+    {
+        showSearch = false;
+        total = layoutWidth;
+    }
+    if (total > available)
     {
         return;
     }
-    ImGui::SetCursorPosX(x);
-    ImGui::TextDisabled("%s", scene.c_str());
-    if (ImGui::IsItemHovered())
+    ImGui::SetCursorPosX(ImGui::GetWindowWidth() - total - ImGui::GetStyle().WindowPadding.x);
+    if (showScene)
     {
-        const auto& path = ImGuiManager::GetScenePath();
-        ImGui::SetTooltip("%s", path.empty() ? "未保存のシーン（Ctrl+S で保存）" : path.generic_string().c_str());
+        ImGui::TextDisabled("%s", scene.c_str());
+        if (ImGui::IsItemHovered())
+        {
+            const auto& path = ImGuiManager::GetScenePath();
+            ImGui::SetTooltip("%s", path.empty() ? "未保存のシーン（Ctrl+S で保存）" : path.generic_string().c_str());
+        }
+        if (dirty)
+        {
+            ImGui::SameLine(0.0f, 0.0f);
+            ImGui::TextColored(EditorPreferences::Warning(), " ●");
+            ImGui::SetItemTooltip("未保存の変更があります");
+        }
+        ImGui::SameLine(0.0f, 14.0f * scale);
     }
-    if (dirty)
+    if (showSearch)
     {
-        ImGui::SameLine(0.0f, 0.0f);
-        ImGui::TextColored(EditorPreferences::Warning(), " ●");
-        ImGui::SetItemTooltip("未保存の変更があります");
+        ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 10.0f * scale);
+        ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(ImGuiCol_FrameBg));
+        if (ImGui::Button(searchLabel))
+        {
+            OpenCommandPalette();
+        }
+        ImGui::PopStyleColor();
+        ImGui::PopStyleVar();
+        ImGui::SameLine(0.0f, gap);
     }
-    ImGui::SameLine(0.0f, 14.0f * scale);
-    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 10.0f * scale);
-    ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(ImGuiCol_FrameBg));
-    if (ImGui::Button(searchLabel))
-    {
-        OpenCommandPalette();
-    }
-    ImGui::PopStyleColor();
-    ImGui::PopStyleVar();
+    // 右上：レイアウトの切り替え・保存
+    workspaces.DrawLayoutButton();
 }
 
 void EditorShell::DrawToolbar()

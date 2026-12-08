@@ -1567,6 +1567,8 @@ if exist "$(ProjectDir)External\NRD\dll\x64\*.dll" copy /Y "$(ProjectDir)Externa
     <None Include="shader\hlsl\ToonOutlineProjection.hlsli" />
     <None Include="shader\hlsl\CloudCommon.hlsli" />
     <None Include="shader\hlsl\CloudMedium.hlsli" />
+    <None Include="shader\hlsl\CloudMediaInFront.hlsli" />
+    <None Include="shader\hlsl\CloudPanorama.hlsli" />
     <None Include="shader\hlsl\noise.hlsl" />
     <ClInclude Include="source\procedural\noise.h" />
     <FxCompile Include="shader\hlsl\GenerateCloudBaseNoiseCS.hlsl">
@@ -1590,6 +1592,11 @@ if exist "$(ProjectDir)External\NRD\dll\x64\*.dll" copy /Y "$(ProjectDir)Externa
       <ObjectFileOutput>$(ProjectDir)shader\hlsl\build\%(Filename).cso</ObjectFileOutput>
     </FxCompile>
     <FxCompile Include="shader\hlsl\CloudCompositePS.hlsl">
+      <ShaderType>Pixel</ShaderType>
+      <ShaderModel>5.1</ShaderModel>
+      <ObjectFileOutput>$(ProjectDir)shader\hlsl\build\%(Filename).cso</ObjectFileOutput>
+    </FxCompile>
+    <FxCompile Include="shader\hlsl\CloudPanoramaPS.hlsl">
       <ShaderType>Pixel</ShaderType>
       <ShaderModel>5.1</ShaderModel>
       <ObjectFileOutput>$(ProjectDir)shader\hlsl\build\%(Filename).cso</ObjectFileOutput>

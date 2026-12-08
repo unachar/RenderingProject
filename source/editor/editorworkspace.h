@@ -142,12 +142,35 @@ class EditorWorkspaceManager
     void AutoSave();
     void Shutdown();
 
+    // ---- レイアウト（メニューバー右上のレイアウトボタン）
+    //  プリセット（組み込み）とユーザーが保存したレイアウトを、アクティブなワークスペースに反映する。
+    //  ユーザーのレイアウトはワークスペースをまたいで共有する（Save/editor_layouts.json）。
+    //  キーは "preset:<id>" または "user:<名前>"
+    struct LayoutEntry
+    {
+        std::string Key;
+        std::string Name;
+        bool BuiltIn = false;
+    };
+    std::vector<LayoutEntry> LayoutEntries() const;
+    void RequestApplyLayout(const std::string& key);
+    void RequestSaveLayoutAs(const std::string& name);
+    // ボタンとドロップダウン。メニューバーの右側で、検索ボタンの左に置く
+    void DrawLayoutButton();
+    float LayoutButtonWidth() const;
+    // ドロップダウンとウィンドウメニューで共通の中身
+    void DrawLayoutMenuContents();
+
   private:
     struct Workspace
     {
         std::string Id;
         std::string Name;
         std::string Preset;
+        // Layout が空のとき（初回 / リセット / プリセット適用）に組み立てるプリセットの id
+        std::string LayoutPreset;
+        // 最後に反映したレイアウトの表示名（ボタンに出す）
+        std::string LayoutName;
         std::string Layout;
         std::string MaximizedArea;
         std::vector<std::string> VisibleWindows;
@@ -171,8 +194,27 @@ class EditorWorkspaceManager
         Reset,
         Maximize,
         SaveLayout,
-        RestoreSaved
+        RestoreSaved,
+        ApplyLayout,
+        SaveLayoutAs
     };
+    struct UserLayout
+    {
+        std::string Name;
+        std::string Layout;
+        std::vector<std::string> VisibleWindows;
+        std::unordered_map<std::string, std::string> AreaTypes;
+        std::vector<std::string> SelectedTabs;
+    };
+    void ApplyLayoutAction(const std::string& key);
+    void SaveLayoutAsAction(const std::string& name);
+    void ResetWorkspaceLayout(Workspace& workspace, const std::string& presetId);
+    UserLayout* FindUserLayout(const std::string& name);
+    void LoadLayoutLibrary();
+    void SaveLayoutLibrary();
+    // レイアウト改訂（既定の配置を変えたとき）に、旧配置をライブラリへ退避してから新しい既定に置き換える
+    void MigrateDefaultLayout();
+    std::string DisplayedLayoutName() const;
     void CaptureActive();
     void ApplyActive();
     void Save();
@@ -214,6 +256,14 @@ class EditorWorkspaceManager
     ImVec2 m_AreaWorkPosition{};
     ImVec2 m_AreaWorkSize{};
     char m_Rename[128]{};
+
+    std::vector<UserLayout> m_UserLayouts;
+    std::string m_LibraryLastSaved;
+    std::string m_LibraryError;
+    int m_LayoutRevision = 0;           // 読み込んだワークスペースの既定配置の改訂番号
+    char m_NewLayoutName[64]{};
+    char m_RenameLayoutBuffer[64]{};
+    std::string m_RenamingLayout;       // 名前変更中のユーザーレイアウト（空 = なし）
 };
 
 

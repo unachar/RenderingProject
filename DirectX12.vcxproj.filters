@@ -1628,6 +1628,9 @@
     <FxCompile Include="shader\hlsl\CloudCompositePS.hlsl">
       <Filter>shader\hlsl\clouds</Filter>
     </FxCompile>
+    <FxCompile Include="shader\hlsl\CloudPanoramaPS.hlsl">
+      <Filter>shader\hlsl\clouds</Filter>
+    </FxCompile>
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="source\assets\thumbnailcache.cpp">
@@ -1802,6 +1805,12 @@
       <Filter>shader\hlsl\visibility</Filter>
     </ClInclude>
     <None Include="shader\hlsl\CloudMedium.hlsli">
+      <Filter>shader\hlsl\clouds</Filter>
+    </None>
+    <None Include="shader\hlsl\CloudMediaInFront.hlsli">
+      <Filter>shader\hlsl\clouds</Filter>
+    </None>
+    <None Include="shader\hlsl\CloudPanorama.hlsli">
       <Filter>shader\hlsl\clouds</Filter>
     </None>
     <ClCompile Include="source\assets\noiseasset.cpp">

@@ -37,5 +37,9 @@ class CloudRenderer
     // 描いていなければ nullptr。太陽・月のレンズフレアの遮蔽判定に使う。
     static ID3D12Resource* GetRenderedCloudResource(UINT frameIndex);
     static ID3D12Resource* GetBaseNoiseResource();
+    // 反射用の雲パノラマ（CloudPanorama.hlsli の八面体マップ）の SRV を destination に作る。
+    // 直近の Render で更新できていなければ null SRV（反射は空だけ）。状態は常に
+    // PIXEL_SHADER_RESOURCE | NON_PIXEL_SHADER_RESOURCE。次フレームの RT 反射が、雲の Render より前に読む。
+    static void WriteReflectionPanoramaSrv(ID3D12Device* device, D3D12_CPU_DESCRIPTOR_HANDLE destination);
     static UINT GetNoiseGenerationCount();
 };

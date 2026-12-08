@@ -623,6 +623,12 @@ void ImGuiManager::DrawEditorMainMenu()
             }
             ImGui::EndMenu();
         }
+        if (ImGui::BeginMenu("レイアウト"))
+        {
+            // 右上のレイアウトボタンと同じ中身
+            EditorWorkspaceManager::Get().DrawLayoutMenuContents();
+            ImGui::EndMenu();
+        }
         if (ImGui::MenuItem("このワークスペースのレイアウトを初期状態に戻す"))
         {
             EditorWorkspaceManager::Get().RequestReset();
@@ -648,6 +654,7 @@ void ImGuiManager::DrawEditorMainMenu()
         const string scene = GetSceneDisplayName();
         const float rightReserve = ImGui::CalcTextSize(scene.c_str()).x + ImGui::CalcTextSize(" ●").x +
                                    ImGui::CalcTextSize("⌕ 検索  F3").x + ImGui::GetStyle().FramePadding.x * 2.0f +
+                                   EditorWorkspaceManager::Get().LayoutButtonWidth() + 10.0f * scale +
                                    18.0f * scale + 24.0f * scale;
         ImGui::SameLine(0.0f, 16.0f * scale);
         EditorWorkspaceManager::Get().DrawTabs(rightReserve);

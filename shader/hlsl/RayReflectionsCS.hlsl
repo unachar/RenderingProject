@@ -10,6 +10,18 @@
 #define SKY_LUT_TRANSMISSION_REGISTER t1, space6
 #define SKY_LUT_SAMPLER_REGISTER s1
 #include "SkyAtmosphere.hlsli"
+#include "CloudPanorama.hlsli"
+// 雲のパノラマ（ルート引数 26、t2 space6）。前フレームの CloudRenderer::Render が作る。
+// 雲が無効の間は null SRV（0 = 雲なし）が入る。
+Texture2D<float4> CloudPanoramaTexture : register(t2, space6);
+
+// 物理的な空に、レイマーチの雲を重ねる（CloudPanorama.hlsli を参照）。
+// 太陽と月の円盤も雲の透過率で隠れるので、空の評価の後に掛ける。
+float3 AddReflectionClouds(float3 direction, float3 skyRadiance)
+{
+    const float4 cloud = CloudPanoramaTexture.SampleLevel(SkyLutSampler, CloudPanoramaUv(direction), 0);
+    return skyRadiance * saturate(1.0f - cloud.a) + max(cloud.rgb, 0.0f);
+}
 #if USE_NRD
 #include "../../External/NRD/sdk/Shaders/NRD.hlsli"
 #endif
@@ -559,6 +571,15 @@ float3 SampleVisibleReflectionSky(float3 position, float3 normal, float3 directi
     return EvaluatePhysicalSkyFast(direction, angularFootprint, includeDiscs);
 }
 
+// 鏡面方向の空。SampleVisibleReflectionSky に雲を重ねる。
+// 拡散の空の近似（法線方向の 1 点参照）には使わない。雲の輪郭が粗い面にまだらに出るため。
+float3 SampleVisibleReflectionSkyWithClouds(float3 position, float3 normal, float3 direction, float angularFootprint,
+                                            bool includeDiscs)
+{
+    return AddReflectionClouds(direction,
+                               SampleVisibleReflectionSky(position, normal, direction, angularFootprint, includeDiscs));
+}
+
 // 反射の二次ヒットでの POM。レイ上では画素微分が無いので、1 回の視差オフセット（Offset Limiting）と
 // 高さマップの中心差分による法線に絞る。ラスター側と同じく白 = 上面、黒 = 最深部。
 // noise は呼び出し側で読み込み済みのメッシュ情報から渡す（サンプルごとに構造化バッファを読み直さない）。
@@ -813,8 +834,8 @@ float3 ShadeReflectionHit(uint instance, uint primitive, float2 barycentrics, fl
         radiance =
             (lumenCached ? diffuse * lumenIndirect
                          : diffuse * SampleVisibleReflectionSky(position, normal, normal, 0.01f, false) * 0.12f) +
-            skyFresnel * SampleVisibleReflectionSky(position, normal, reflect(incoming, normal),
-                                                    max(0.001f, roughness * 0.02f), true) +
+            skyFresnel * SampleVisibleReflectionSkyWithClouds(position, normal, reflect(incoming, normal),
+                                                              max(0.001f, roughness * 0.02f), true) +
             (lumenCached ? lumenEmission : SampleEmission(instance, uv));
     }
     int count = (int)ReflectionExtent.w;
@@ -1181,8 +1202,8 @@ void TraceReflectionPixel(uint3 id)
     const float roughnessCutoff = (ReSTIRState.w & 0xffffu) / 1000.0f;
     if (roughnessCutoff < 0.999f && roughness > roughnessCutoff)
     {
-        float3 skyRadiance =
-            SampleVisibleReflectionSky(position, normal, reflect(-view, normal), max(0.001f, roughness * 0.02f), true);
+        float3 skyRadiance = SampleVisibleReflectionSkyWithClouds(position, normal, reflect(-view, normal),
+                                                                  max(0.001f, roughness * 0.02f), true);
         ReflectionRadiance[pixel] = float4(skyRadiance, 0);
 #if USE_NRD
         float viewZCut = abs(mul(float4(position, 1), ReflectionView).z);
@@ -1299,7 +1320,7 @@ void TraceReflectionPixel(uint3 id)
         }
         else
         {
-            sampleRadiance = EvaluatePhysicalSky(direction, max(0.001f, roughness * 0.02f));
+            sampleRadiance = AddReflectionClouds(direction, EvaluatePhysicalSky(direction, max(0.001f, roughness * 0.02f)));
         }
         // 最も近い実ヒットを履歴追跡に使い、空との距離平均で反射像を遠ざけない。
         if (sampleHit && sampleDistance < hitDistance)

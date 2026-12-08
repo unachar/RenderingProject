@@ -31,6 +31,10 @@ namespace
     constexpr D3D12_RESOURCE_STATES kRead = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
     constexpr D3D12_RESOURCE_STATES kNoiseRead =
         D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    // 反射用の雲パノラマ（八面体マップ）の 1 辺。CloudPanorama.hlsli の kCloudPanoramaSize と一致させる。
+    // 512 で上半球の 1 テクセルが約 0.4 度。1 フレームで 2×2 のうち 1 テクセルだけ更新する（CloudPanoramaPS）。
+    constexpr UINT kPanoramaSize = 512;
+    constexpr DXGI_FORMAT kPanoramaFormat = DXGI_FORMAT_R16G16B16A16_FLOAT;
 
     struct LayerConstants
     {
@@ -170,6 +174,7 @@ namespace
     ComPtr<ID3D12PipelineState> g_ResolvePso;
     ComPtr<ID3D12PipelineState> g_CompositeHdrPso;
     ComPtr<ID3D12PipelineState> g_CompositeLdrPso;
+    ComPtr<ID3D12PipelineState> g_PanoramaPso;
     ComPtr<ID3D12PipelineState> g_BasePso;
     ComPtr<ID3D12PipelineState> g_DetailPso;
     ComPtr<ID3D12Resource> g_BaseNoise;
@@ -179,6 +184,13 @@ namespace
     // このフレームの Render で雲を描いたか（レンズフレアの遮蔽判定用）。Render の冒頭で毎フレーム下ろす。
     bool g_RenderedValid = false;
     UINT g_RenderedIndex = 0;
+    // 反射用の雲パノラマ。Render が書き、次フレームの RayReflections が読む（同じキューで順に実行される）。
+    // 描画の間以外は kNoiseRead（ピクセル・非ピクセルの両シェーダーから読める状態）に置く。
+    ComPtr<ID3D12Resource> g_Panorama;
+    ComPtr<ID3D12DescriptorHeap> g_PanoramaRtvHeap;
+    bool g_PanoramaNeedsClear = false;
+    // 直近の Render でパノラマを更新したか。雲を描かなかったフレームの後は反射に古い雲を出さない。
+    bool g_PanoramaValid = false;
     // 時間方向の蓄積の状態。Render が History を書き終えたら g_HistoryReady を立て、次の PrepareLighting が使う。
     bool g_HistoryReady = false;
     UINT g_HistoryIndex = 0;
@@ -245,6 +257,7 @@ namespace
         Raymarch,  // 散乱・透過率と距離の 2 枚へ書く
         Resolve,   // 時間方向の蓄積：1 枚へ上書き
         Composite, // シーンへ透過率でブレンド
+        Panorama,  // 反射用の雲パノラマ：1 枚へ上書き（更新しないテクセルは discard）
     };
 
     void Transition(ID3D12GraphicsCommandList* commands, ID3D12Resource* resource, D3D12_RESOURCE_STATES before,
@@ -375,6 +388,40 @@ namespace
         srv.Texture2D.MipLevels = 1;
         g_Device->CreateShaderResourceView(resource.Get(), &srv, Cpu(srvIndex));
         g_Device->CreateRenderTargetView(resource.Get(), nullptr, rtv);
+        return true;
+    }
+
+    // 反射用の雲パノラマを作る。作り直した直後は中身が未定義なので、最初の描画の前に 0（雲なし）で消す。
+    bool EnsurePanorama()
+    {
+        if (g_Panorama && g_PanoramaRtvHeap)
+        {
+            return true;
+        }
+        g_Panorama.Reset();
+        g_PanoramaRtvHeap.Reset();
+        D3D12_DESCRIPTOR_HEAP_DESC rtvHeap{};
+        rtvHeap.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+        rtvHeap.NumDescriptors = 1;
+        if (FAILED(g_Device->CreateDescriptorHeap(&rtvHeap, IID_PPV_ARGS(&g_PanoramaRtvHeap))))
+        {
+            return false;
+        }
+        const auto heap = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_DEFAULT);
+        const auto desc = CD3DX12_RESOURCE_DESC::Tex2D(kPanoramaFormat, kPanoramaSize, kPanoramaSize, 1, 1, 1, 0,
+                                                       D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+        const D3D12_CLEAR_VALUE clear{kPanoramaFormat, {0.0f, 0.0f, 0.0f, 0.0f}};
+        if (FAILED(g_Device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, kNoiseRead, &clear,
+                                                     IID_PPV_ARGS(&g_Panorama))))
+        {
+            g_PanoramaRtvHeap.Reset();
+            return false;
+        }
+        g_Panorama->SetName(L"Cloud Reflection Panorama");
+        g_Device->CreateRenderTargetView(g_Panorama.Get(), nullptr,
+                                         g_PanoramaRtvHeap->GetCPUDescriptorHandleForHeapStart());
+        g_PanoramaNeedsClear = true;
+        g_PanoramaValid = false;
         return true;
     }
 
@@ -818,6 +865,12 @@ bool CloudRenderer::Initialize(ID3D12Device* device, ID3D12DescriptorHeap* heap,
         WriteGraphicsLog("Cloud: initialization failed; rendering disabled.\n");
         return false;
     }
+    // 反射の雲は任意機能。作れなくても画面の雲は描き、反射は空だけにする。
+    if (!LoadGraphics(L"shader/hlsl/build/CloudPanoramaPS.cso", kPanoramaFormat, CloudPass::Panorama, g_PanoramaPso))
+    {
+        g_PanoramaPso.Reset();
+        WriteGraphicsLog("Cloud: reflection panorama unavailable; reflections show the sky without clouds.\n");
+    }
     g_BaseNoise->SetName(L"Periodic Cloud Base Noise");
     g_DetailNoise->SetName(L"Periodic Cloud Detail Noise");
     g_Available = true;
@@ -852,6 +905,10 @@ void CloudRenderer::Shutdown()
     g_ResolvePso.Reset();
     g_CompositeHdrPso.Reset();
     g_CompositeLdrPso.Reset();
+    g_PanoramaPso.Reset();
+    g_Panorama.Reset();
+    g_PanoramaRtvHeap.Reset();
+    g_PanoramaValid = false;
     g_BasePso.Reset();
     g_DetailPso.Reset();
     g_DrawRoot.Reset();
@@ -1044,6 +1101,22 @@ D3D12_GPU_VIRTUAL_ADDRESS CloudRenderer::CopyFogResources(ID3D12Device* device, 
     return g_Constants ? g_Constants->GetGPUVirtualAddress() + (frameIndex % kFrames) * kConstantStride : 0;
 }
 
+void CloudRenderer::WriteReflectionPanoramaSrv(ID3D12Device* device, D3D12_CPU_DESCRIPTOR_HANDLE destination)
+{
+    if (!device)
+    {
+        return;
+    }
+    D3D12_SHADER_RESOURCE_VIEW_DESC view{};
+    view.Format = kPanoramaFormat;
+    view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    view.Texture2D.MipLevels = 1;
+    // 無効なら null SRV（読むと 0 = 不透明度 0）にして、反射は空だけになる。
+    ID3D12Resource* panorama = g_Available && g_PanoramaValid && CloudsEnabled() ? g_Panorama.Get() : nullptr;
+    device->CreateShaderResourceView(panorama, &view, destination);
+}
+
 void CloudRenderer::BindLighting(ID3D12GraphicsCommandList* commands, UINT frameIndex)
 {
     if (!commands || !g_Heap)
@@ -1077,6 +1150,7 @@ void CloudRenderer::Render(ID3D12GraphicsCommandList* commands, UINT frameIndex,
                            D3D12_CPU_DESCRIPTOR_HANDLE sceneRtv, DXGI_FORMAT sceneFormat)
 {
     g_RenderedValid = false;
+    g_PanoramaValid = false; // 下の描画で更新できたときだけ立て直す
     if (!g_Available || !CloudsEnabled() || !commands || !width || !height || !camera || !light || !g_RtvStart.ptr)
     {
         return;
@@ -1139,6 +1213,29 @@ void CloudRenderer::Render(ID3D12GraphicsCommandList* commands, UINT frameIndex,
         Transition(commands, frame.History.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, kRead);
         // 合成は蓄積した結果を読む（t33）
         commands->SetGraphicsRootDescriptorTable(3, Gpu(kHistorySrv + index));
+    }
+    if (g_PanoramaPso && EnsurePanorama())
+    {
+        // 反射用の雲パノラマ。シーンの深度・雲の画面バッファは読まず、ルート引数 6～8・10 の定数と LUT だけを使う。
+        // 合成の前に描き、合成が設定する出力先とビューポートを従来どおり最後に残す。
+        RenderProfiler::ScopedEvent profile("Cloud Reflection Panorama", commands);
+        Transition(commands, g_Panorama.Get(), kNoiseRead, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        const D3D12_CPU_DESCRIPTOR_HANDLE target = g_PanoramaRtvHeap->GetCPUDescriptorHandleForHeapStart();
+        if (g_PanoramaNeedsClear)
+        {
+            const float transparent[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            commands->ClearRenderTargetView(target, transparent, 0, nullptr);
+            g_PanoramaNeedsClear = false;
+        }
+        commands->OMSetRenderTargets(1, &target, FALSE, nullptr);
+        const CD3DX12_VIEWPORT viewport(0.0f, 0.0f, static_cast<float>(kPanoramaSize), static_cast<float>(kPanoramaSize));
+        const CD3DX12_RECT scissor(0, 0, kPanoramaSize, kPanoramaSize);
+        commands->RSSetViewports(1, &viewport);
+        commands->RSSetScissorRects(1, &scissor);
+        commands->SetPipelineState(g_PanoramaPso.Get());
+        commands->DrawInstanced(3, 1, 0, 0);
+        Transition(commands, g_Panorama.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, kNoiseRead);
+        g_PanoramaValid = true;
     }
     {
         RenderProfiler::ScopedEvent profile("Cloud Composite", commands);

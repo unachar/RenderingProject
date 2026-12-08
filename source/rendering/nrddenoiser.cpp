@@ -151,12 +151,22 @@ namespace
     {
         ApplyHitDistance(settings, kHitDistanceA, kHitDistanceB, kHitDistanceC);
         EnableAntiFirefly(settings);
+        // 残像（ゴースト）対策。静止時に収束する長い履歴はそのまま残し、動いたときの追従だけを速める。
+        //  - 長い履歴を短期履歴へ寄せる色の箱を狭める（NRD の既定 2.0。1.5 はノイズの多い信号でも安定する値）。
+        //    動きで古くなった反射像は短期履歴の範囲から外れて捨てられ、静止時は箱の中に収まるので品質は変わらない。
+        //  - 鏡に近い面（水面・磨いた床）は 1 本のレイでもほぼノイズが無いので、粗さに応じて履歴を短くする。
+        //    粗さ 0.02 で約 1 割、kResponsiveRoughness 以上は従来どおり。粗い面のノイズ除去には影響しない。
+        constexpr float kSpecularHistoryClampSigma = 1.5f;
+        constexpr float kResponsiveRoughness = 0.1f;
+        settings.fastHistoryClampingSigmaScale = kSpecularHistoryClampSigma;
+        settings.responsiveAccumulationSettings.roughnessThreshold = kResponsiveRoughness;
         if (stableProfile)
         {
             // 低解像度の鏡面では短い履歴に粒状ノイズが残る。
             // 空間ぼかしを広げず、変化への追従に使う短期履歴も維持する。
+            // 短期履歴は NRD の既定（6）に戻す。8 では動いたときのクランプが緩く、反射が尾を引いていた。
             settings.maxAccumulatedFrameNum = 63;
-            settings.maxFastAccumulatedFrameNum = 8;
+            settings.maxFastAccumulatedFrameNum = 6;
             settings.maxStabilizedFrameNum = 63;
         }
     }

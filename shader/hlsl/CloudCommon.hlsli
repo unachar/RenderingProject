@@ -47,10 +47,8 @@ float CloudHalton(uint index, uint base)
     return result;
 }
 
-// temporal = true は時間方向に蓄積するレイマーチ（CloudResolvePS が履歴と混ぜる）。
-// レイの向きをピクセル内で、ステップの開始位置をフレームごとに変え、蓄積で縞と段差を平均して消す。
-// temporal = false は蓄積されない合成時のフォールバック用で、フレーム間で変わらない値を使う。
-CloudOutput MarchCloud(float2 uv, float2 pixel, bool temporal)
+// デバッグ表示の既定値で初期化した出力（レイが雲の層に入らない場合もこの値を返す）。
+CloudOutput CloudEmptyOutput(float sceneDistance)
 {
     CloudOutput output;
     output.Color = float4(0, 0, 0, 1);
@@ -62,30 +60,22 @@ CloudOutput MarchCloud(float2 uv, float2 pixel, bool temporal)
     {
         output.Color.rgb = 1;
     }
-    float sceneDistance = SceneRayDistance(uv);
     output.Depth = float2(sceneDistance, CloudTrace.x);
-    if (CloudQuality.z >= 6)
-    {
-        float3 noiseUv = float3(uv, CloudTrace.y);
-        float noise = CloudQuality.z == 6 ? CloudBaseNoise.SampleLevel(CloudWrap, noiseUv, 0)
-                                          : CloudDetailNoise.SampleLevel(CloudWrap, noiseUv, 0);
-        output.Color = float4(noise.xxx, 0);
-        return output;
-    }
-    const bool animated = temporal && CloudTemporal.z > 0.5;
+    return output;
+}
+
+// 1 本の視線に沿って雲を積分する。画面のレイマーチ（MarchCloud）と、反射用の全方向パノラマ
+// （CloudPanoramaPS）で共有する。
+//   origin, ray     ：視線の始点と単位方向
+//   sceneDistance   ：不透明な物体までの距離（これより奥は積分しない）
+//   pixelSpread     ：1 ワールド単位の距離で 1 ピクセル（テクセル）が覆う幅。詳細ノイズのフィルターに使う
+//   pixel           ：ステップ開始位置のずらし（ディザー）に使う整数座標
+//   animated        ：ずらしをフレームごとに動かすか（時間方向に蓄積する場合だけ true）
+CloudOutput MarchCloudRay(float3 origin, float3 ray, float sceneDistance, float pixelSpread, float2 pixel,
+                          bool animated)
+{
+    CloudOutput output = CloudEmptyOutput(sceneDistance);
     const uint frame = (uint)CloudTemporal.x;
-    float2 marchUv = uv;
-    if (animated)
-    {
-        // 16 フレーム周期の Halton(2, 3) でピクセル内をずらす（スーパーサンプリングの代わり）。
-        float2 subPixel = float2(CloudHalton((frame & 15u) + 1u, 2u), CloudHalton((frame & 15u) + 1u, 3u)) - 0.5;
-        marchUv += subPixel * CloudLighting.w / CloudExtent.zw; // ジッターの強さで縮める
-    }
-    float3 ray = ReconstructPostProcessViewRayCommon(marchUv);
-    float3 origin = CameraRayOrigin(marchUv, PPCameraPos.xyz, PPInvViewProjection);
-    // 1 ワールド単位の距離で 1 ピクセルが覆う幅。距離を掛けると、そのサンプルのピクセル幅になる。
-    float3 neighborRay = ReconstructPostProcessViewRayCommon(marchUv + float2(1.0 / CloudExtent.z, 0));
-    const float pixelSpread = length(neighborRay - ray);
     float2 intervals[4];
     uint intervalCount = CloudIntervals(origin, ray, sceneDistance, intervals);
     if (intervalCount == 0)
@@ -265,5 +255,37 @@ CloudOutput MarchCloud(float2 uv, float2 pixel, bool temporal)
         output.Color = float4(saturate(float(steps) / (CloudQuality.x * intervalCount)).xxx, 0);
     }
     return output;
+}
+
+// temporal = true は時間方向に蓄積するレイマーチ（CloudResolvePS が履歴と混ぜる）。
+// レイの向きをピクセル内で、ステップの開始位置をフレームごとに変え、蓄積で縞と段差を平均して消す。
+// temporal = false は蓄積されない合成時のフォールバック用で、フレーム間で変わらない値を使う。
+CloudOutput MarchCloud(float2 uv, float2 pixel, bool temporal)
+{
+    float sceneDistance = SceneRayDistance(uv);
+    if (CloudQuality.z >= 6)
+    {
+        CloudOutput output = CloudEmptyOutput(sceneDistance);
+        float3 noiseUv = float3(uv, CloudTrace.y);
+        float noise = CloudQuality.z == 6 ? CloudBaseNoise.SampleLevel(CloudWrap, noiseUv, 0)
+                                          : CloudDetailNoise.SampleLevel(CloudWrap, noiseUv, 0);
+        output.Color = float4(noise.xxx, 0);
+        return output;
+    }
+    const bool animated = temporal && CloudTemporal.z > 0.5;
+    const uint frame = (uint)CloudTemporal.x;
+    float2 marchUv = uv;
+    if (animated)
+    {
+        // 16 フレーム周期の Halton(2, 3) でピクセル内をずらす（スーパーサンプリングの代わり）。
+        float2 subPixel = float2(CloudHalton((frame & 15u) + 1u, 2u), CloudHalton((frame & 15u) + 1u, 3u)) - 0.5;
+        marchUv += subPixel * CloudLighting.w / CloudExtent.zw; // ジッターの強さで縮める
+    }
+    float3 ray = ReconstructPostProcessViewRayCommon(marchUv);
+    float3 origin = CameraRayOrigin(marchUv, PPCameraPos.xyz, PPInvViewProjection);
+    // 1 ワールド単位の距離で 1 ピクセルが覆う幅。距離を掛けると、そのサンプルのピクセル幅になる。
+    float3 neighborRay = ReconstructPostProcessViewRayCommon(marchUv + float2(1.0 / CloudExtent.z, 0));
+    const float pixelSpread = length(neighborRay - ray);
+    return MarchCloudRay(origin, ray, sceneDistance, pixelSpread, pixel, animated);
 }
 #endif
