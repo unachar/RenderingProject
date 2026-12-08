@@ -477,10 +477,56 @@ float2 DisplacementRealtimeCellGradient(uint programSlot, float2 origin, float s
     return float2(hu - h0, hv - h0) / step;
 }
 
+#ifdef DISPLACEMENT_REALTIME_QUAD_SHARING
+// 2x2 クアッドのどれかのレーン（ヘルパーレーンを含む）で value が真か。結果はクアッド内で揃う
+bool DisplacementQuadAny(bool value)
+{
+    const uint flag = value ? 1u : 0u;
+    return (flag | QuadReadAcrossX(flag) | QuadReadAcrossY(flag) | QuadReadAcrossDiagonal(flag)) != 0u;
+}
+
+// 2x2 クアッドの 4 レーンが同じセルを指しているか。結果はクアッド内で揃う
+bool DisplacementQuadSameCell(int2 cell)
+{
+    return all(QuadReadAcrossX(cell) == cell) && all(QuadReadAcrossY(cell) == cell) &&
+           all(QuadReadAcrossDiagonal(cell) == cell);
+}
+
+// 1 セル分の勾配を、クアッドの各レーンが 1 回ずつ評価した高さの差分で求める（3 タップ → 1 タップ）。
+// 隣の画素（横・縦）とのサンプル座標の差と高さの差から 2x2 の連立方程式を解く。
+// クアッドの 4 レーンが揃って呼ぶこと（DisplacementQuadAny / DisplacementQuadSameCell で揃えた分岐の中）。
+// 差分の間隔は 1 画素なので、帯域制限も 1 画素（step の 2 倍）で行い、画素より細かいオクターブを評価しない
+float2 DisplacementRealtimeQuadCellGradient(uint programSlot, float2 origin, float step, SamplerState materialSampler)
+{
+    const float height = DisplacementRealtimeTap(programSlot, origin, 2.0f * step, materialSampler);
+
+    // origin は 0〜1 へ折り返してあるので、隣との差が折り返しをまたいだら 1 周分を戻す
+    float2 deltaX = QuadReadAcrossX(origin) - origin;
+    float2 deltaY = QuadReadAcrossY(origin) - origin;
+    deltaX -= round(deltaX);
+    deltaY -= round(deltaY);
+    const float heightDeltaX = QuadReadAcrossX(height) - height;
+    const float heightDeltaY = QuadReadAcrossY(height) - height;
+
+    // dot(deltaX, g) = heightDeltaX, dot(deltaY, g) = heightDeltaY をクラメルの公式で解く。
+    // 面を真横から見て 2 方向の差がほぼ平行なときは勾配を出さない
+    const float det = deltaX.x * deltaY.y - deltaX.y * deltaY.x;
+    const float lengthSq = max(dot(deltaX, deltaX), dot(deltaY, deltaY));
+    if (!(abs(det) > 1e-4f * lengthSq))
+    {
+        return float2(0.0f, 0.0f);
+    }
+    const float2 gradient = float2(heightDeltaX * deltaY.y - heightDeltaY * deltaX.y,
+                                   heightDeltaY * deltaX.x - heightDeltaX * deltaY.x) / det;
+    return all(isfinite(gradient)) ? gradient : float2(0.0f, 0.0f);
+}
+#endif
+
 // 高さの UV 勾配（dh/duv）。worldContinuous = true はチャンク Plane（六角タイリング）、
 // false は非チャンク Plane（UV 直接評価）。step は表示画素の大きさ（UV）で、差分が画素より細かい起伏を拾わない
 float2 DisplacementRealtimeGradient(uint programSlot, float2 uv, DisplacementHexState state, float step,
-                                    SamplerState materialSampler, bool neuralGradient, bool worldContinuous = true)
+                                    SamplerState materialSampler, bool neuralGradient, bool worldContinuous = true,
+                                    bool quadShared = false)
 {
     float4 weights[NEURAL_DISPLACEMENT_SIDE];
     bool useNetwork = false;
@@ -500,6 +546,13 @@ float2 DisplacementRealtimeGradient(uint programSlot, float2 uv, DisplacementHex
         }
     }
 
+#ifdef DISPLACEMENT_REALTIME_QUAD_SHARING
+    // ニューラル近似を使うレーンがあるクアッドは、従来どおりレーンごとに評価する
+    quadShared = quadShared && !DisplacementQuadAny(useNetwork);
+#else
+    quadShared = false;
+#endif
+
     uint cellCount = 1u;
     if (worldContinuous)
     {
@@ -513,10 +566,11 @@ float2 DisplacementRealtimeGradient(uint programSlot, float2 uv, DisplacementHex
         float2 origin = uv - floor(uv);
         float2 basisU = float2(1.0f, 0.0f);
         float2 basisV = float2(0.0f, 1.0f);
+        int2 cell = int2(0, 0);
 
         if (worldContinuous)
         {
-            int2 cell = state.Cell3;
+            cell = state.Cell3;
             weight = state.SharpWeights.z;
             if (index == 0u)
             {
@@ -528,7 +582,13 @@ float2 DisplacementRealtimeGradient(uint programSlot, float2 uv, DisplacementHex
                 weight = state.SharpWeights.y;
                 cell = state.Cell2;
             }
-            if (weight <= 0.0f)
+            // クアッド共有では、どれかのレーンが使うセルを 4 レーン揃って評価する
+            const bool cellUsed =
+#ifdef DISPLACEMENT_REALTIME_QUAD_SHARING
+                quadShared ? DisplacementQuadAny(weight > 0.0f) :
+#endif
+                           weight > 0.0f;
+            if (!cellUsed)
             {
                 continue;
             }
@@ -537,8 +597,19 @@ float2 DisplacementRealtimeGradient(uint programSlot, float2 uv, DisplacementHex
             origin -= floor(origin);
         }
 
-        const float2 sampleGradient =
-            DisplacementRealtimeCellGradient(programSlot, origin, step, materialSampler, weights, useNetwork);
+        float2 sampleGradient;
+#ifdef DISPLACEMENT_REALTIME_QUAD_SHARING
+        [branch] if (quadShared && DisplacementQuadSameCell(cell))
+        {
+            sampleGradient = DisplacementRealtimeQuadCellGradient(programSlot, origin, step, materialSampler);
+        }
+        else
+#endif
+        {
+            // 六角セルの境界をまたぐクアッドなど：レーンごとに 3 タップで評価する
+            sampleGradient =
+                DisplacementRealtimeCellGradient(programSlot, origin, step, materialSampler, weights, useNetwork);
+        }
         if (!worldContinuous)
         {
             return sampleGradient;

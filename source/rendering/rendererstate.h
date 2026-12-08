@@ -180,7 +180,7 @@ class RendererState
     static constexpr UINT g_kLIGHT_CB_FLOAT4_COUNT = 10 + g_kMAX_SHADER_LIGHTS * 10 + g_kMAX_VIRTUAL_SHADOW_LEVELS * 6 +
                                                      16 + 3 + g_kMAX_DISTANCE_FIELD_SHADOW_OBJECTS * 2 + 1 +
                                                      g_kMAX_LOCAL_HEIGHT_FOG_VOLUMES * 3 + 1 + 2 + g_kMAX_SHADER_LIGHTS +
-                                                     10 + 8 * 2 + 1; // LiveToonStyle(10)、+1：TextureSamplingParams（Mip LOD バイアス）
+                                                     10 + 8 * 2 + 1 + 5; // LiveToonStyle(10)、+1：TextureSamplingParams（Mip LOD バイアス）、+5：HeightFogParams0..4
     static constexpr UINT g_kLIGHT_CB_ALIGNED_SIZE = (sizeof(float) * 4 * g_kLIGHT_CB_FLOAT4_COUNT + 255) & ~255;
     static constexpr UINT g_kPBR_CB_ALIGNED_SIZE = (sizeof(float) * 784 + 511) & ~511;
     static constexpr UINT g_kPBR_CB_SLOT_COUNT = g_kMAX_ENTITIES + 1;
@@ -265,11 +265,11 @@ class RendererState
     static constexpr UINT g_kNOISE_CACHE_DESCRIPTOR_START = g_kENGINE_DESCRIPTOR_END - 3;
     // 既存エンジンヒープの DXR/NRD/反射バインドの後に予約する。
     static constexpr UINT g_kCLOUD_DESCRIPTOR_START = g_kHIZ_MIP_SRV_START_INDEX + 2 * g_kHIZ_MAX_MIPS + 48;
-    static_assert(g_kCLOUD_DESCRIPTOR_START + 4 + 2 * g_kFRAME_COUNT <= g_kENGINE_DESCRIPTOR_END);
-    // 大気 LUT：フレームスロットごとの（空の散乱、透過率）と1組の null ペア。
+    static_assert(g_kCLOUD_DESCRIPTOR_START + 4 + 3 * g_kFRAME_COUNT <= g_kENGINE_DESCRIPTOR_END);
+    // 大気 LUT：フレームスロットごとの（空の散乱、透過率、遠景のかすみ）と1組の null の組。
     static constexpr UINT g_kATMOSPHERE_LUT_DESCRIPTOR_START = g_kCLOUD_DESCRIPTOR_START + 16;
-    static constexpr UINT g_kATMOSPHERE_LUT_DESCRIPTOR_COUNT = 2 * g_kFRAME_COUNT + 2;
-    static_assert(g_kCLOUD_DESCRIPTOR_START + 4 + 2 * g_kFRAME_COUNT <= g_kATMOSPHERE_LUT_DESCRIPTOR_START);
+    static constexpr UINT g_kATMOSPHERE_LUT_DESCRIPTOR_COUNT = 3 * g_kFRAME_COUNT + 3;
+    static_assert(g_kCLOUD_DESCRIPTOR_START + 4 + 3 * g_kFRAME_COUNT <= g_kATMOSPHERE_LUT_DESCRIPTOR_START);
     static_assert(g_kATMOSPHERE_LUT_DESCRIPTOR_START + g_kATMOSPHERE_LUT_DESCRIPTOR_COUNT <=
                       g_kMATERIAL_PREVIEW_SRV_INDEX,
                   "Atmosphere LUT descriptors overlap the material preview range");

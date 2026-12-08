@@ -29,6 +29,7 @@
 #include "occlusionculling.h"
 #include "materialbindings.h"
 #include "advancedeffects.h"
+#include "heightfogconstants.h"
 #include "atmospherelut.h"
 #include "renderquality.h"
 #include "pbrluts.h"
@@ -346,7 +347,9 @@ void PostProcessPass::ApplyPostProcess(const PostProcessComponent& config, bool 
         m_CommandList->RSSetScissorRects(1, &atmosphereScissor);
         // フロクセルボリュームはピクセル単位の大気レイマーチを置き換える。クリア済みターゲットは
         // 入射散乱なし、透過率1を表す。実際の適用はライティング後に行う。
-        if (!AdvancedEffects::IsFroxelFogActive())
+        // フロクセルが有効でも、その先の高さフォグと遠景の大気のかすみは大気パスが描く
+        // （AtmosphereGBufferPS は HeightFogParams4.y でフロクセルの範囲を飛ばす）。
+        if (!AdvancedEffects::IsFroxelFogActive() || HeightFogShader::NeedsDistantMedia(Atmosphere::GetParameters()))
         {
             RenderProfiler::ScopedEvent profile("Atmosphere", m_CommandList.Get());
             DrawFullscreenPass(atmospherePso, m_GBufferRtvHandles[atmosphereIndex],

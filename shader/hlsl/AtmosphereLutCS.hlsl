@@ -22,6 +22,7 @@ Texture2D<float4> MultiScatterLut : register(t1);
 RWTexture2D<float4> Output0 : register(u0);
 RWTexture2D<float4> Output1 : register(u1);
 RWTexture2D<float4> OutputDepth : register(u2);
+RWTexture3D<float4> OutputAerial : register(u3);
 SamplerState LinearClamp : register(s0);
 
 float2 RaySphere(float3 origin, float3 direction, float radius)
@@ -231,4 +232,69 @@ void BuildSkyView(uint3 id : SV_DispatchThreadID)
     }
     Output0[id.xy] = float4(scatter, 1.0f);
     Output1[id.xy] = float4(throughput, 1.0f);
+}
+
+// ---------------------------------------------------------------------------------------------
+// 遠景の大気のかすみ（Hillaire 2020 の Aerial Perspective を方向 × 距離で持つ版）。
+// 1 スレッドが 1 方向を受け持ち、カメラから奥へ順に積分しながら各距離スライスへ書き出す。
+// 積分は SkyView と同じ（単一散乱 + 多重散乱 LUT、太陽への透過率 LUT、惑星の影）。
+[numthreads(8, 8, 1)]
+void BuildAerialPerspective(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id.xy >= kAerialLutSize.xy))
+    {
+        return;
+    }
+    float altitude = max(Parameters.x, 2.0f);
+    float3 origin = float3(0, kLutGroundRadius + altitude, 0);
+    float3 sun = normalize(SunDirection.xyz);
+    float2 uv = float2(id.xy) / (float2(kAerialLutSize.xy) - 1.0f);
+    float3 direction = AerialLutDirection(uv, sun);
+
+    float3 betaRayleigh, betaMieScatter, betaMieExtinction, betaOzone;
+    Betas(betaRayleigh, betaMieScatter, betaMieExtinction, betaOzone);
+    float cosine = dot(direction, sun);
+    float rayleighPhase = 3.0f / (16.0f * kLutPi) * (1.0f + cosine * cosine);
+    float miePhase = CornetteShanksMiePhase(cosine, Coefficients.w);
+    float multiScatterStrength = max(Parameters.y, 0.0f);
+
+    const int subSteps = 2;
+    float3 throughput = 1.0f;
+    float3 scatter = 0.0f;
+    float previousDistance = 0.0f;
+    [loop] for (uint slice = 0; slice < kAerialLutSize.z; ++slice)
+    {
+        float sliceDistance = AerialLutSliceDistance((float)slice);
+        float stepDistance = (sliceDistance - previousDistance) / (float)subSteps;
+        [unroll] for (int subStep = 0; subStep < subSteps; ++subStep)
+        {
+            float3 position = origin + direction * (previousDistance + ((float)subStep + 0.5f) * stepDistance);
+            // 下向きの視線が地表より下へ抜けても、地表の値で打ち切る（実際はその手前に地形がある）。
+            float radius = max(length(position), kLutGroundRadius + 1.0f);
+            position = normalize(position) * radius;
+
+            float3 density = Density(position);
+            float3 rayleighScatter = betaRayleigh * density.x;
+            float3 mieScatter = betaMieScatter * density.y;
+            float3 extinction = max(rayleighScatter + betaMieExtinction * density.y + betaOzone * density.z, 1e-9f);
+            float3 stepTransmittance = exp(-extinction * stepDistance);
+
+            float3 inScatter = 0.0f;
+            if (RaySphere(position, sun, kLutGroundRadius).x <= 0.0f)
+            {
+                float3 sunDepth = SunOpticalDepth(position, sun);
+                float3 sunTransmittance =
+                    exp(-betaRayleigh * sunDepth.x - betaMieExtinction * sunDepth.y - betaOzone * sunDepth.z);
+                inScatter += (rayleighScatter * rayleighPhase + mieScatter * miePhase) * sunTransmittance;
+            }
+            float3 psi =
+                MultiScatterLut.SampleLevel(LinearClamp, MultiScatterLutUv(radius, dot(position / radius, sun)), 0).rgb;
+            inScatter += (rayleighScatter + mieScatter) * psi * multiScatterStrength;
+
+            scatter += throughput * (inScatter - inScatter * stepTransmittance) / extinction;
+            throughput *= stepTransmittance;
+        }
+        previousDistance = sliceDistance;
+        OutputAerial[uint3(id.xy, slice)] = float4(scatter, 1.0f - dot(throughput, 1.0f / 3.0f));
+    }
 }

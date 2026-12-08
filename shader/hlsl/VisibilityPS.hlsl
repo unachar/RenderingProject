@@ -31,14 +31,29 @@ uint4 main(PSInput3D input) : SV_Target0
     }
     clip(baseColor.a - 0.01f);
 
-    // 球面法線補間 (SNI): ヘッドマスク (materialPartId + 100 でエンコード) を使用
-    float3 sniNormal = SafeNormalizeCommon(input.SniVector, normal);
-    normal = lerp(normal, sniNormal, headMask);
+    // 球面法線補間 (SNI): ヘッドマスク (materialPartId + 100 でエンコード) がある部位だけ補間する
+    if (headMask > 0.5f)
+    {
+        float3 sniNormal = SafeNormalizeCommon(input.SniVector, normal);
+        normal = lerp(normal, sniNormal, headMask);
+    }
 
-    MaterialPartShaderParams part = ResolveMaterialPartParams(materialPartId);
-    bool usePart = MaterialMode != 1;
-    return PackVisibilityPayload(baseColor.rgb, normal, saturate(input.Position.z), usePart ? part.Basic.x : mMetallic,
-                                 usePart ? part.Basic.y : mRoughness, usePart ? part.Basic.z : mFresnel, materialPartId,
-                                 usePart ? part.Shadow0.x : ShadowThreshold, usePart ? part.Shadow0.y : ShadowSoftness,
-                                 usePart ? part.Shadow0.z : ShadowStrength);
+    float outMetallic = mMetallic;
+    float outRoughness = mRoughness;
+    float outFresnel = mFresnel;
+    float outShadowThreshold = ShadowThreshold;
+    float outShadowSoftness = ShadowSoftness;
+    float outShadowStrength = ShadowStrength;
+    if (MaterialMode != 1)
+    {
+        MaterialPartShaderParams part = ResolveMaterialPartParams(materialPartId);
+        outMetallic = part.Basic.x;
+        outRoughness = part.Basic.y;
+        outFresnel = part.Basic.z;
+        outShadowThreshold = part.Shadow0.x;
+        outShadowSoftness = part.Shadow0.y;
+        outShadowStrength = part.Shadow0.z;
+    }
+    return PackVisibilityPayload(baseColor.rgb, normal, saturate(input.Position.z), outMetallic, outRoughness,
+                                 outFresnel, materialPartId, outShadowThreshold, outShadowSoftness, outShadowStrength);
 }

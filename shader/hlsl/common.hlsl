@@ -306,6 +306,13 @@ cbuffer LightParams : register(b1)
     float4 ReflectionProbeSettings[8];
     // x = テクスチャ Mip LOD バイアス（DLSS / TSR 時に log2(内部/表示)）、y = 2^x（source/rendering/texturemipbias.h）
     float4 TextureSamplingParams;
+    // 高さフォグ（source/rendering/heightfogconstants.h の HeightFogShader::Build）
+    float4 HeightFogParams0; // x: 有効, y: 基準高度の消散係数 [1/m], z: 基準高度 [m], w: スケールハイト [m]
+    float4 HeightFogParams1; // rgb: 単一散乱アルベド, w: 位相関数の g
+    float4 HeightFogParams2; // x: 光芒のレイマーチ距離 [m], y: 空の積分距離 [m],
+                             // z: 遠景の大気のかすみの距離スケール（ワールド → m、0 = 無効）, w: 空の光の倍率
+    float4 HeightFogParams3; // x: 密度のむら（0..1）, y: 1 / むらの大きさ [1/m], zw: 風で流したノイズのオフセット [格子]
+    float4 HeightFogParams4; // x: 多重散乱の強さ, y: フロクセルが積分した先の距離（物体）, z: 同（空）。0 = フロクセル無効
 };
 #define RP_HAS_TEXTURE_SAMPLING_PARAMS 1
 
@@ -891,83 +898,101 @@ void ResolveSingleLightCommon(float3 worldPos, float4 lightDirectionData, float4
     {
         float density = StageVolumeDensity(lightExtraData.z);
         volumeScatter = density * 0.025f;
+        return;
     }
 
     if (lightType == 1 || lightType == 2 || lightType == 3)
     {
         float3 toLight = lightPositionTypeData.xyz - worldPos;
-        float distanceToLight = length(toLight);
-        lightDir = SafeNormalizeCommon(toLight, lightDir);
+        float distanceSq = dot(toLight, toLight);
+        // Point / Spot は有効半径外で減衰・散乱ともに厳密に 0 のため、正規化と指数関数を省略する。
+        if (lightType != 3 && distanceSq >= lightRange * lightRange)
+        {
+            attenuation = 0.0f;
+            return;
+        }
+        float distanceToLight = sqrt(distanceSq);
+        if (distanceToLight > 0.000001f)
+        {
+            lightDir = toLight / distanceToLight;
+        }
         float rangeFade = saturate(1.0f - distanceToLight / lightRange);
         attenuation = StageRangeAttenuation(distanceToLight, lightRange, lightExtraData.z);
-        float3 fromLight = SafeNormalizeCommon(worldPos - lightPositionTypeData.xyz, float3(0.0f, -1.0f, 0.0f));
-        float3 spotForward = SafeNormalizeCommon(lightDirectionData.xyz, fromLight);
         float density = StageVolumeDensity(lightExtraData.z);
 
         if (lightType == 1)
         {
-            float radialGlow = pow(rangeFade, 2.2f);
-            volumeScatter = radialGlow * density * 0.16f;
+            if (density > 0.00001f)
+            {
+                float radialGlow = pow(rangeFade, 2.2f);
+                volumeScatter = radialGlow * density * 0.16f;
+            }
+            return;
         }
 
-        if (lightType == 2 || lightType == 3)
+        float3 fromLight = float3(0.0f, -1.0f, 0.0f);
+        if (distanceToLight > 0.000001f)
         {
-            float3 fromLightOffset = worldPos - lightPositionTypeData.xyz;
+            fromLight = -lightDir;
+        }
+        float3 spotForward = SafeNormalizeCommon(lightDirectionData.xyz, fromLight);
+
+        if (lightType == 2)
+        {
+            float spotCos = dot(fromLight, spotForward);
+            float spotMask = smoothstep(lightExtraData.y, lightExtraData.x, spotCos);
+            attenuation *= spotMask;
+            if (spotMask <= 0.0f || density <= 0.00001f)
+            {
+                return;
+            }
+            float3 fromLightOffset = -toLight;
             float axialDistance = max(dot(fromLightOffset, spotForward), 0.0f);
             float radialDistance = length(fromLightOffset - spotForward * axialDistance);
             float outerCos = clamp(lightExtraData.y, 0.001f, 0.999f);
             float outerSin = sqrt(saturate(1.0f - outerCos * outerCos));
             float outerTan = outerSin / outerCos;
             float coneRadius = max(axialDistance * outerTan, 0.001f);
-            float cylinderRadius = max(lightRange * outerTan * 0.35f, 0.001f);
-            float spotCos = dot(fromLight, spotForward);
-            float spotMask = smoothstep(lightExtraData.y, lightExtraData.x, spotCos);
-            attenuation *= spotMask;
-
             float coneRadialAlpha = saturate(radialDistance / coneRadius);
             float axialAlpha = saturate(axialDistance / lightRange);
             float coneBodyMask = exp(-coneRadialAlpha * coneRadialAlpha * 2.0f) * exp(-axialAlpha * 2.5f) * spotMask *
                                  step(0.0f, axialDistance);
-
-            if (lightType == 2)
-            {
-                volumeScatter = coneBodyMask * density * 0.32f;
-            }
+            volumeScatter = coneBodyMask * density * 0.32f;
+            return;
         }
 
-        if (lightType == 3)
-        {
-            float volumeShape = saturate(lightExtraData.w);
-            float3 fromLightOffset = worldPos - lightPositionTypeData.xyz;
-            float axialDistance = dot(fromLightOffset, spotForward);
-            float radialDistance = length(fromLightOffset - spotForward * axialDistance);
-            float outerCos = clamp(lightExtraData.y, 0.001f, 0.999f);
-            float outerSin = sqrt(saturate(1.0f - outerCos * outerCos));
-            float outerTan = outerSin / outerCos;
-            float coneEndRadius = max(lightRange * outerTan, 0.001f);
-            float coneRootRadius = max(coneEndRadius * 0.04f, 0.05f);
-            float coneRadiusSlope = max(coneEndRadius - coneRootRadius, 0.0f) / lightRange;
-            float coneRadius = max(coneRootRadius + axialDistance * coneRadiusSlope, coneRootRadius);
-            float cylinderRadius = max(coneEndRadius * 0.45f, 0.001f);
+        // lightType == 3（ボリュームライト）
+        float volumeShape = saturate(lightExtraData.w);
+        float3 fromLightOffset = -toLight;
+        float axialDistance = dot(fromLightOffset, spotForward);
+        float radialDistance = length(fromLightOffset - spotForward * axialDistance);
+        float outerCos = clamp(lightExtraData.y, 0.001f, 0.999f);
+        float outerSin = sqrt(saturate(1.0f - outerCos * outerCos));
+        float outerTan = outerSin / outerCos;
+        float coneEndRadius = max(lightRange * outerTan, 0.001f);
+        float coneRootRadius = max(coneEndRadius * 0.04f, 0.05f);
+        float coneRadiusSlope = max(coneEndRadius - coneRootRadius, 0.0f) / lightRange;
+        float coneRadius = max(coneRootRadius + axialDistance * coneRadiusSlope, coneRootRadius);
+        float cylinderRadius = max(coneEndRadius * 0.45f, 0.001f);
 
-            float insideAxial = step(0.0f, axialDistance) * step(axialDistance, lightRange);
-            float axialAlpha = saturate(axialDistance / lightRange);
-            float coneRadialAlpha = radialDistance / coneRadius;
-            float cylinderRadialAlpha = radialDistance / cylinderRadius;
+        float insideAxial = step(0.0f, axialDistance) * step(axialDistance, lightRange);
+        float axialAlpha = saturate(axialDistance / lightRange);
+        float coneRadialAlpha = radialDistance / coneRadius;
+        float cylinderRadialAlpha = radialDistance / cylinderRadius;
 
-            float coneEdge = 1.0f - smoothstep(0.78f, 1.0f, coneRadialAlpha);
-            float cylinderEdge = 1.0f - smoothstep(0.78f, 1.0f, cylinderRadialAlpha);
-            float endFade = 1.0f - smoothstep(0.72f, 1.0f, axialAlpha);
+        float coneEdge = 1.0f - smoothstep(0.78f, 1.0f, coneRadialAlpha);
+        float cylinderEdge = 1.0f - smoothstep(0.78f, 1.0f, cylinderRadialAlpha);
+        float endFade = 1.0f - smoothstep(0.72f, 1.0f, axialAlpha);
 
-            float coneMask = exp(-coneRadialAlpha * coneRadialAlpha * 1.35f) * coneEdge * endFade * insideAxial;
-            float cylinderMask =
-                exp(-cylinderRadialAlpha * cylinderRadialAlpha * 1.7f) * cylinderEdge * endFade * insideAxial;
+        float coneMask = exp(-coneRadialAlpha * coneRadialAlpha * 1.35f) * coneEdge * endFade * insideAxial;
+        float cylinderMask =
+            exp(-cylinderRadialAlpha * cylinderRadialAlpha * 1.7f) * cylinderEdge * endFade * insideAxial;
 
-            float shapeMask = lerp(coneMask, cylinderMask, volumeShape);
+        float shapeMask = lerp(coneMask, cylinderMask, volumeShape);
 
-            attenuation = StageRangeAttenuation(distanceToLight, lightRange, lightExtraData.z) * shapeMask;
-            volumeScatter = shapeMask * density * 0.55f;
-        }
+        attenuation *= shapeMask;
+        volumeScatter = shapeMask * density * 0.55f;
+        return;
     }
 
     if (lightType == 5)
@@ -978,6 +1003,7 @@ void ResolveSingleLightCommon(float3 worldPos, float4 lightDirectionData, float4
         float distanceToSource = max(length(toSource) - max(lightExtraData.y, 0.0f), 0.0f);
         lightDir = SafeNormalizeCommon(toSource, lightDir);
         attenuation = StageRangeAttenuation(distanceToSource, lightRange, lightExtraData.z);
+        return;
     }
 
     if (lightType == 4)
@@ -985,14 +1011,27 @@ void ResolveSingleLightCommon(float3 worldPos, float4 lightDirectionData, float4
         // 矩形面光源：非 PBR パス、影、GI、フォグでは中心点で近似する。
         // PBR の面では LTC で矩形全体を評価する（SurfaceLighting.hlsli）。
         float3 toLight = lightPositionTypeData.xyz - worldPos;
-        float distanceToLight = length(toLight);
-        lightDir = SafeNormalizeCommon(toLight, lightDir);
+        float distanceSq = dot(toLight, toLight);
+        if (distanceSq >= lightRange * lightRange)
+        {
+            attenuation = 0.0f;
+            return;
+        }
+        float distanceToLight = sqrt(distanceSq);
+        if (distanceToLight > 0.000001f)
+        {
+            lightDir = toLight / distanceToLight;
+        }
         float3 emitNormal = SafeNormalizeCommon(lightDirectionData.xyz, float3(0.0f, -1.0f, 0.0f));
         float emitterCosine = saturate(dot(-lightDir, emitNormal));
         float area = max(lightExtraData.x, 0.01f) * max(lightExtraData.y, 0.01f);
         // 小さな光源は、総出力が同じ点光源として振る舞う。
-        attenuation = StageRangeAttenuation(distanceToLight, lightRange, lightExtraData.z) * emitterCosine *
-                      (lightExtraData.z < 0.0f ? 1.0f : saturate(area));
+        float areaFactor = 1.0f;
+        if (lightExtraData.z >= 0.0f)
+        {
+            areaFactor = saturate(area);
+        }
+        attenuation = StageRangeAttenuation(distanceToLight, lightRange, lightExtraData.z) * emitterCosine * areaFactor;
         volumeScatter = 0.0f;
     }
 }
@@ -1031,8 +1070,16 @@ void ResolveLightAggregate(float3 worldPos, float2 pixelPosition, out float3 lig
         }
 
         uint lightIndex = useLightGrid ? LightTileIndices[tileBase + (uint)iteration] : (uint)iteration;
-        if (lightIndex == 0xffffffffu || lightIndex >= (uint)count || LightFlags[lightIndex].y < 0.5f ||
-            LightFlags[lightIndex].w >= 0.5f)
+        if (lightIndex == 0xffffffffu)
+        {
+            if (useLightGrid)
+            {
+                // LightInstanceBuilderCS は有効ライトを先頭へ連続配置し、空き先頭に番兵を書く。
+                break;
+            }
+            continue;
+        }
+        if (lightIndex >= (uint)count || LightFlags[lightIndex].y < 0.5f || LightFlags[lightIndex].w >= 0.5f)
         {
             continue;
         }
@@ -1049,9 +1096,14 @@ void ResolveLightAggregate(float3 worldPos, float2 pixelPosition, out float3 lig
         float singleVolume;
         ResolveSingleLightCommon(worldPos, LightDirections[i], LightPositionTypes[i], LightExtras[i], singleDir,
                                  singleAttenuation, singleVolume);
+        float lightIntensityValue = max(LightColors[i].a, 0.0f);
+        if (singleAttenuation <= 0.000001f || lightIntensityValue <= 0.000001f)
+        {
+            continue;
+        }
 
         float3 singleColor =
-            max(LightColors[i].rgb, float3(0.0f, 0.0f, 0.0f)) * max(LightColors[i].a, 0.0f) * singleAttenuation;
+            max(LightColors[i].rgb, float3(0.0f, 0.0f, 0.0f)) * lightIntensityValue * singleAttenuation;
         singleColor *= SceneShadowForLightCommon(lightIndex, worldPos, float3(0.0f, 0.0f, 0.0f), singleDir);
         singleColor = ApplyAtmosphereToLightCommon(worldPos, singleDir, singleColor, singleVolume);
         float weight = max(dot(singleColor, float3(0.299f, 0.587f, 0.114f)), 0.0001f) * singleAttenuation;
@@ -1059,7 +1111,7 @@ void ResolveLightAggregate(float3 worldPos, float2 pixelPosition, out float3 lig
         colorSum += singleColor;
         weightSum += weight;
         maxAttenuation = max(maxAttenuation, singleAttenuation);
-        volumeSum += singleVolume * max(LightColors[i].a, 0.0f);
+        volumeSum += singleVolume * lightIntensityValue;
         rangeSum += saturate((max(LightDirections[i].w, 1.0f) - 1.0f) / 7.0f) * weight;
     }
 

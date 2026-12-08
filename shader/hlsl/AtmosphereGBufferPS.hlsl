@@ -1,7 +1,14 @@
 #define SHADER_POSTPROCESS
 #define SHADER_3D
 #include "common.hlsl"
+// 大気 LUT の物理的な空（ルート引数 26、t40/t41、クランプサンプラー s4）。高さフォグの空の光に使う。
+#define SKY_LUT 1
+#define SKY_LUT_SCATTER_REGISTER t40
+#define SKY_LUT_TRANSMISSION_REGISTER t41
+#define SKY_LUT_SAMPLER_REGISTER s4
+#include "SkyAtmosphere.hlsli"
 #include "CloudMedium.hlsli"
+#include "HeightFogSky.hlsli"
 
 Texture2D<float4> BaseColorTexture : register(t0);
 Texture2D<float4> NormalTexture : register(t1);
@@ -443,13 +450,14 @@ float3 RayMarchAtmosphereViewFixed(float3 worldPos, Texture2DArray<float> shadow
                 float4 perLightShadowParams = float4(LightShadowData[lightIndex].y, LightShadowData[lightIndex].z,
                                                      LightShadowData[lightIndex].w, 1.0f);
 
-                cachedShadowVisibility[lightIndex] = ComputeAtmosphereShadow(
+                // キャッシュはボリュームライトの並び順（instanceIndex < 5）で持つ。ライト番号は 160 まであり得る。
+                cachedShadowVisibility[instanceIndex] = ComputeAtmosphereShadow(
                     samplePos, singleDir, LightPositionTypes[lightIndex], LightViewProjections[lightIndex],
                     perLightShadowParams, LightShadowData[lightIndex].x, hasShadow, directionalMultiLevel, shadowMap,
                     shadowSampler);
             }
 
-            float visibility = cachedShadowVisibility[lightIndex];
+            float visibility = cachedShadowVisibility[instanceIndex];
             if (lightIndex == CloudSunIndex())
             {
                 if (updateShadow)
@@ -608,6 +616,113 @@ LocalFogRayResult IntegrateLocalFogRay(float3 rayEnd)
     return result;
 }
 
+// =============================================================================================
+// 高さフォグ（大気シミュレーションと結合した参加媒質。照明は HeightFogSky.hlsli）
+//   カメラ側から「光芒の距離」まではレイマーチし、シャドウマップ / DXR の影、密度のむら（風で流れる）、
+//   霧の自己遮蔽、多重散乱の近似を評価する。その先は照明一定として解析的に積分する。
+//   startDistance より手前はフロクセルフォグが積分済み（無効なら 0）。
+// =============================================================================================
+struct HeightFogRayResult
+{
+    float3 Scattering;
+    float Transmittance;
+};
+
+HeightFogRayResult IntegrateHeightFogRay(float3 cameraPos, float3 viewDir, float startDistance, float endDistance,
+                                         float2 pixel, Texture2DArray<float> shadowMap,
+                                         SamplerComparisonState shadowSampler)
+{
+    HeightFogRayResult result;
+    result.Scattering = float3(0.0f, 0.0f, 0.0f);
+    result.Transmittance = 1.0f;
+    [branch] if (!HeightFogEnabled() || endDistance - startDistance <= 0.0001f)
+    {
+        return result;
+    }
+
+    float3 albedo = saturate(HeightFogParams1.rgb);
+    HeightFogRayLighting lighting = HeightFogPrepareRayLighting(cameraPos, viewDir);
+    int sunIndex = lighting.SunIndex;
+    bool sunHasShadow = false;
+    bool sunMultiLevel = false;
+    float4 sunShadowParams = float4(0.0f, 0.0f, 0.0f, 1.0f);
+    float sunShadowLayer = 0.0f;
+    if (sunIndex >= 0)
+    {
+        sunHasShadow = SceneLightCastsShadowCommon(sunIndex, LightShadowData[sunIndex].x >= -0.5f);
+        sunMultiLevel = LightShadowData[sunIndex].w < 0.0f;
+        sunShadowParams =
+            float4(LightShadowData[sunIndex].y, LightShadowData[sunIndex].z, LightShadowData[sunIndex].w, 1.0f);
+        sunShadowLayer = LightShadowData[sunIndex].x;
+    }
+
+    // --- 近距離：影付きのレイマーチ（光芒）---
+    // サンプルは区間の始まり付近を密にする（距離 ∝ t²）。ピクセルとフレームでずらし、TAA で縞を消す。
+    const int stepCount = 32;
+    float3 marchStart = cameraPos + viewDir * startDistance;
+    float marchDistance = clamp(max(HeightFogParams2.x, 1.0f) - startDistance, 0.0f, endDistance - startDistance);
+    float jitter = frac(52.9829189f * frac(dot(pixel, float2(0.06711056f, 0.00583715f))) + LensParams1.y * 0.618034f);
+    float transmittance = 1.0f;
+    float3 scattering = float3(0.0f, 0.0f, 0.0f);
+    float cloudVisibility = 1.0f;
+
+    [loop] for (int stepIndex = 0; stepIndex < stepCount && marchDistance > 0.0f; ++stepIndex)
+    {
+        float t0 = (float)stepIndex / (float)stepCount;
+        float t1 = (float)(stepIndex + 1) / (float)stepCount;
+        float stepLength = (t1 * t1 - t0 * t0) * marchDistance;
+        float sampleT = ((float)stepIndex + jitter) / (float)stepCount;
+        float3 samplePos = marchStart + viewDir * (sampleT * sampleT * marchDistance);
+
+        // 雲の影は 3D ノイズを数回評価するため、4 ステップごとに更新する。
+        if (lighting.SunLit && (stepIndex & 3) == 0)
+        {
+            cloudVisibility = CloudSunVisibility(samplePos);
+        }
+
+        float extinction = HeightFogLocalExtinction(samplePos);
+        float opticalDepth = extinction * stepLength;
+        if (opticalDepth <= 1e-6f)
+        {
+            continue; // 媒質がほぼ無い区間では影を引かない
+        }
+
+        float sunResponse = 0.0f;
+        if (lighting.SunLit)
+        {
+            float sceneVisibility =
+                ComputeAtmosphereShadow(samplePos, lighting.TowardSun, LightPositionTypes[sunIndex],
+                                        LightViewProjections[sunIndex], sunShadowParams, sunShadowLayer, sunHasShadow,
+                                        sunMultiLevel, shadowMap, shadowSampler) *
+                cloudVisibility;
+            // 霧の自己遮蔽：サンプルより太陽側にある霧が太陽光を弱める（濃い霧の中ほど暗く、光芒が柔らかくなる）。
+            sunResponse = HeightFogSunResponse(lighting.SunPhases,
+                                               HeightFogLightOpticalDepth(samplePos, lighting.TowardSun),
+                                               sceneVisibility);
+        }
+
+        // 区間内で入射光一定とした解析解（σs/σt = アルベド）。光学的に厚い区間でもエネルギーを保つ。
+        float stepTransmittance = exp(-opticalDepth);
+        scattering += transmittance * albedo *
+                      (lighting.SunIrradiance * sunResponse + lighting.UnshadowedRadiance) *
+                      (1.0f - stepTransmittance);
+        transmittance *= stepTransmittance;
+        if (transmittance <= 0.002f)
+        {
+            break;
+        }
+    }
+
+    // --- 遠距離：解析的な積分（シーンの影は追わず、雲の影だけを 1 点で近似）---
+    float remaining = endDistance - startDistance - marchDistance;
+    HeightFogIntegrateAnalytic(lighting, marchStart + viewDir * marchDistance, viewDir, remaining, scattering,
+                               transmittance);
+
+    result.Scattering = scattering;
+    result.Transmittance = transmittance;
+    return result;
+}
+
 float4 main(PSInputPostProcess input) : SV_Target
 {
     float depth = DepthTexture.SampleLevel(TextureSampler, input.TexCoord, 0);
@@ -619,11 +734,42 @@ float4 main(PSInputPostProcess input) : SV_Target
     float3 rayEnd = background ? CameraRayOrigin(input.TexCoord, PPCameraPos.xyz, PPInvViewProjection) + viewRay * 100.0f
                                : ReconstructPostProcessWorldPositionCommon(input.TexCoord, depth);
 
+    // 高さフォグはカメラ付近の 100 m に限らず、物体（空ならその先の積分距離）まで積分する。
+    float3 cameraPos = ReconstructPostProcessCameraOriginCommon(rayEnd, PPCameraPos.xyz);
+    float3 cameraToEnd = rayEnd - cameraPos;
+    float endDistance = length(cameraToEnd);
+    float3 fogDir = endDistance > 0.0001f ? cameraToEnd / endDistance : viewRay;
+    float fogDistance = background ? HeightFogParams2.y : endDistance;
+    // フロクセルフォグが有効なら、その積分範囲（手前）は高さフォグを重ねない。
+    bool froxelFog = HeightFogParams4.y > 0.0f;
+    float fogStart = min(background ? HeightFogParams4.z : HeightFogParams4.y, fogDistance);
+    HeightFogRayResult heightFog = IntegrateHeightFogRay(cameraPos, fogDir, fogStart, fogDistance, input.Position.xy,
+                                                         ShadowMapTexture, ShadowSampler);
+
+    // 物理的な空には大気の散乱と消散がすでに含まれるため、DeferredLightingPS は空のピクセルに
+    // 高さフォグだけを重ねる（従来の演出用の光芒・局所フォグは空に適用していなかった）。
+    [branch] if (background && SkyParameters.x > 0.5f)
+    {
+        return float4(heightFog.Scattering, heightFog.Transmittance);
+    }
+
+    // 地形・建物には遠景の大気のかすみも掛ける（空のピクセルは空の積分に含まれている）。
+    float4 aerial = background ? float4(0.0f, 0.0f, 0.0f, 1.0f) : SampleAerialPerspective(fogDir, endDistance);
+    float4 farMedia = CombineHeightFogAndAerial(heightFog.Scattering, heightFog.Transmittance, aerial);
+
+    // フロクセルフォグが演出用の光芒と局所フォグを受け持つ（合成はライティングの後）。
+    [branch] if (froxelFog)
+    {
+        return farMedia;
+    }
+
     float3 scatter =
         RayMarchAtmosphereViewFixed(rayEnd, ShadowMapTexture, ShadowSampler, LightViewProjection, ShadowMapParams);
 
     LocalFogRayResult localFog = IntegrateLocalFogRay(rayEnd);
 
-    float3 participatingMedia = scatter * localFog.Transmittance + localFog.Scattering;
-    return float4(participatingMedia, localFog.Transmittance);
+    // カメラ近傍の演出用の光芒と局所フォグを手前、地表付近の高さフォグを中、大気のかすみを最奥として合成する：
+    //   ((表面 · T大気 + S大気) · T高さ + S高さ) · T局所 + S近傍
+    float3 nearMedia = scatter * localFog.Transmittance + localFog.Scattering;
+    return float4(nearMedia + localFog.Transmittance * farMedia.rgb, localFog.Transmittance * farMedia.a);
 }

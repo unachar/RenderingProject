@@ -262,6 +262,7 @@ void CloudValidation::BeforeFrame(uint64_t frame)
     settings = CloudSettings{};
     settings.Enabled = true;
     settings.WindSpeed = 0;
+    settings.TemporalAccumulation = false; // フレーム間の完全一致を比べるので、毎フレーム同じ結果にする
     settings.Coverage = 0.55f;
     if (frame == 0)
     {
@@ -513,6 +514,7 @@ void CloudValidation::BeforeFrame(uint64_t frame)
         settings = CloudSettings{};
         settings.Enabled = true;
         settings.WindSpeed = 0;
+        settings.TemporalAccumulation = false; // フレーム間の完全一致を比べるので、毎フレーム同じ結果にする
         settings.CastShadows = frame < 360;
         settings.BottomHeight = 30;
         settings.TopHeight = 42;

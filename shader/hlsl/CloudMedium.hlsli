@@ -27,7 +27,21 @@ cbuffer CloudParameters : register(b9)
     float4 CloudSimulationVertical; // 領域の下端 Y、1 / 領域の高さ、輪郭のぼけ幅、空の光の遮りの強さ
     float4 CloudSimulationSampling; // 敷き詰めのずらし振幅（領域幅比）、1 / ずらし周期（領域幅単位）、補間（0 線形、1 3 次）、輪郭の消散係数
     float4 CloudEvolution;          // 風に伴う形状変化：x = ベース対流位相、yz = 正規化風向き、w = 細部対流位相
+    float4x4 CloudPreviousViewProjection; // 前フレームのビュー射影（転置済み。時間方向の蓄積の再投影用）
+    float4 CloudTemporal;                 // x = フレーム番号、y = 履歴の混合率（0 で履歴なし）、z = 時間方向のジッター有効、w 未使用
 };
+
+// 1 ピクセルがサンプル位置で覆う幅（ワールド単位）。0 はフィルターなし（影や光マーチ以外の呼び出し元）。
+// MarchCloud が視線のサンプルごとに設定し、ピクセルより細かい詳細ノイズを平均値へ寄せてエイリアスを防ぐ。
+static float CloudSampleFootprint = 0;
+
+// 周波数 frequency（1 / ワールド単位の周期）、1 周期 resolution テクセルのノイズが、今のピクセル幅で見えるかどうか（1 = 見える、0 = 細かすぎる）。
+// フットプリントが 1 テクセル以下ならそのまま使い、3 テクセルで完全に平均値へ置き換える。
+float CloudNoiseVisibility(float frequency, float resolution)
+{
+    float texelsPerPixel = CloudSampleFootprint * frequency * resolution;
+    return saturate(1.5 - 0.5 * texelsPerPixel);
+}
 
 bool CloudUsesSimulation()
 {
@@ -90,6 +104,9 @@ float CloudSimulationBillows(float3 worldPosition, CloudLayerParameters layer)
     uv.xz -= layer.Wind.zw;
     float large = CloudDetailNoise.SampleLevel(CloudWrap, uv, 0);
     float small = CloudDetailNoise.SampleLevel(CloudWrap, uv * 2.83 + float3(0.31, 0.57, 0.13), 0);
+    // ピクセルより細かいオクターブは平均値へ寄せ、遠景の縞とちらつきを防ぐ。
+    large = lerp(0.5, large, CloudNoiseVisibility(layer.Shape.y, 32.0));
+    small = lerp(0.5, small, CloudNoiseVisibility(layer.Shape.y * 2.83, 32.0));
     float distanceToFeature = large * 0.7 + small * 0.3;
     // 距離の分布は 0.1–0.7 程度に偏るので、0–1 へ広げてこぶの高低差をはっきりさせる。
     return saturate((0.75 - distanceToFeature) / 0.6);
@@ -321,6 +338,9 @@ float CloudLayerDensityLod(float3 worldPosition, CloudLayerParameters layer, uin
     detailUv.y -= detailPhase * 0.85;
     detailUv += warpVector * 0.14;
     float detailNoise = CloudDetailNoise.SampleLevel(CloudWrap, detailUv, 0);
+    // 遠景では詳細ノイズ（32^3）の 1 テクセルがピクセルより小さくなり、風で動くと縞やちらつきになる。
+    // ピクセルで解像できない分は平均値（0.5）へ寄せる（ミップの代わりの前置フィルター）。
+    detailNoise = lerp(0.5, detailNoise, CloudNoiseVisibility(layer.Shape.y, 32.0));
     // 下側は細かく（ちぎれた雲底）、上側はふくらんだ（反転した）詳細で浸食する
     float detailModifier = lerp(detailNoise, 1.0 - detailNoise, saturate(height * 3.5));
     return saturate(coverageShape - detailModifier * layer.Shape.z * (1.0 - coverageShape)) * layer.Layer.w;

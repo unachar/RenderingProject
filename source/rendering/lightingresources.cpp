@@ -18,6 +18,9 @@
 #include "light.h"
 #include "camera.h"
 #include "atmosphere.h"
+#include "atmospherelut.h"
+#include "heightfogconstants.h"
+#include "advancedeffects.h"
 #include "daynightcycle.h"
 #include "vertexdeformation.h"
 #include "raytracing.h"
@@ -151,6 +154,8 @@ namespace
         XMFLOAT4 ReflectionProbeSettings[8]{};
         // x = テクスチャ Mip LOD バイアス、y = 2^x（texturemipbias.h。HLSL: TextureSamplingParams）
         XMFLOAT4 TextureSamplingParams = {0.0f, 1.0f, 0.0f, 0.0f};
+        // 高さフォグ（HLSL: HeightFogParams0..4。内容は heightfogconstants.h の HeightFogShader::Build）
+        XMFLOAT4 HeightFogParams[HeightFogShader::kVectorCount]{};
     };
 
     float GetShadowSourceRadius(const LightComponent& light)
@@ -231,6 +236,10 @@ namespace
         const XMFLOAT3 cameraPosition = GetActiveCameraPosition();
         constants.AtmosphereCamera = XMFLOAT4(cameraPosition.x, cameraPosition.y, cameraPosition.z,
                                               max(0.0f, min(1.0f, atmosphere.LightShaftBlur)));
+
+        const HeightFogShader::Constants heightFog =
+            HeightFogShader::Build(atmosphere, AdvancedEffects::GetHeightFogCoverage());
+        std::copy(std::begin(heightFog.Params), std::end(heightFog.Params), std::begin(constants.HeightFogParams));
     }
 
     // 時刻で変わるマテリアルグラフ（Dissolve など）が影の形を決めるか。位置が動かなくても影は毎フレーム変わる。

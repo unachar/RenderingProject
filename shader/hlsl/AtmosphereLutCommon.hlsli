@@ -128,6 +128,46 @@ float3 SkyViewLutDirection(float2 texel, float3 sun, float viewHeight)
     return float3(sinZenith * cos(azimuth), cos(viewZenith), sinZenith * sin(azimuth));
 }
 
+// --- 遠景の大気のかすみ（Aerial Perspective）LUT：（太陽との相対方位、視線の天頂角、距離）---
+// 大気は水平方向に一様なので、カメラ高度と太陽方向が同じならカメラの向きによらず使い回せる。
+// 各テクセル：rgb = カメラからその距離までの入射散乱（空と同じく SkyParameters.z を掛ける前の値）、
+// a = 1 - 平均透過率（null 記述子の 0 がそのまま「かすみ無し」になるように不透明度で持つ）。
+static const uint3 kAerialLutSize = uint3(32, 64, 32);
+static const float kAerialMaxDistance = 50000.0f; // [m]
+
+// u = sqrt(太陽との相対方位 / π)、v = 0.5 + 0.5·sign(cosθ)·sqrt(|cosθ|)（地形が並ぶ地平線付近を密に）。
+float2 AerialLutDirectionUv(float3 direction, float3 sun)
+{
+    float2 view = direction.xz;
+    float2 light = sun.xz;
+    float viewLength = length(view);
+    float lightLength = length(light);
+    float cosAzimuth =
+        viewLength > 0.00001f && lightLength > 0.00001f ? dot(view / viewLength, light / lightLength) : 1.0f;
+    float u = sqrt(acos(clamp(cosAzimuth, -1.0f, 1.0f)) / kLutPi);
+    float cosZenith = clamp(direction.y, -1.0f, 1.0f);
+    float v = 0.5f + 0.5f * sign(cosZenith) * sqrt(abs(cosZenith));
+    return float2(u, v);
+}
+
+float3 AerialLutDirection(float2 uv, float3 sun)
+{
+    float signedRoot = uv.y * 2.0f - 1.0f;
+    float cosZenith = sign(signedRoot) * signedRoot * signedRoot;
+    float sinZenith = sqrt(saturate(1.0f - cosZenith * cosZenith));
+    float relativeAzimuth = uv.x * uv.x * kLutPi;
+    float sunAzimuth = length(sun.xz) > 0.00001f ? atan2(sun.z, sun.x) : 0.0f;
+    float azimuth = sunAzimuth + relativeAzimuth;
+    return float3(sinZenith * cos(azimuth), cosZenith, sinZenith * sin(azimuth));
+}
+
+// スライス i（0 始まり）が表す距離。距離 ∝ スライス² で近距離を細かくする。
+float AerialLutSliceDistance(float slice)
+{
+    float w = (slice + 1.0f) / (float)kAerialLutSize.z;
+    return kAerialMaxDistance * w * w;
+}
+
 // --- 多重散乱 LUT：（太陽天頂角の cos、高度）---
 float2 MultiScatterLutUv(float radius, float sunCosZenith)
 {

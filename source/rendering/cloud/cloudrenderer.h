@@ -6,7 +6,7 @@
 class CloudRenderer
 {
   public:
-    static constexpr UINT kRtvCount = 2 * 3;
+    static constexpr UINT kRtvCount = 3 * 3; // フレームごとに散乱・透過率、距離、時間方向の蓄積
     static bool Initialize(ID3D12Device* device, ID3D12DescriptorHeap* engineHeap, UINT increment);
     static void Shutdown();
     // リサイズ時に、描画側が実行中の全フレームを待ち終わってから呼ぶ。

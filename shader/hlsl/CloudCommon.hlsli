@@ -33,7 +33,24 @@ struct CloudOutput
     float2 Depth : SV_Target1; // シーンのレイ距離、不透明度で重み付けした雲のレイ距離。
 };
 
-CloudOutput MarchCloud(float2 uv, float2 pixel)
+// 低食い違い量列（Halton）の 1 次元。時間方向に蓄積するピクセル内のずらしに使う。
+float CloudHalton(uint index, uint base)
+{
+    float result = 0;
+    float fraction = 1;
+    [loop] while (index > 0)
+    {
+        fraction /= base;
+        result += fraction * (index % base);
+        index /= base;
+    }
+    return result;
+}
+
+// temporal = true は時間方向に蓄積するレイマーチ（CloudResolvePS が履歴と混ぜる）。
+// レイの向きをピクセル内で、ステップの開始位置をフレームごとに変え、蓄積で縞と段差を平均して消す。
+// temporal = false は蓄積されない合成時のフォールバック用で、フレーム間で変わらない値を使う。
+CloudOutput MarchCloud(float2 uv, float2 pixel, bool temporal)
 {
     CloudOutput output;
     output.Color = float4(0, 0, 0, 1);
@@ -55,8 +72,20 @@ CloudOutput MarchCloud(float2 uv, float2 pixel)
         output.Color = float4(noise.xxx, 0);
         return output;
     }
-    float3 ray = ReconstructPostProcessViewRayCommon(uv);
-    float3 origin = CameraRayOrigin(uv, PPCameraPos.xyz, PPInvViewProjection);
+    const bool animated = temporal && CloudTemporal.z > 0.5;
+    const uint frame = (uint)CloudTemporal.x;
+    float2 marchUv = uv;
+    if (animated)
+    {
+        // 16 フレーム周期の Halton(2, 3) でピクセル内をずらす（スーパーサンプリングの代わり）。
+        float2 subPixel = float2(CloudHalton((frame & 15u) + 1u, 2u), CloudHalton((frame & 15u) + 1u, 3u)) - 0.5;
+        marchUv += subPixel * CloudLighting.w / CloudExtent.zw; // ジッターの強さで縮める
+    }
+    float3 ray = ReconstructPostProcessViewRayCommon(marchUv);
+    float3 origin = CameraRayOrigin(marchUv, PPCameraPos.xyz, PPInvViewProjection);
+    // 1 ワールド単位の距離で 1 ピクセルが覆う幅。距離を掛けると、そのサンプルのピクセル幅になる。
+    float3 neighborRay = ReconstructPostProcessViewRayCommon(marchUv + float2(1.0 / CloudExtent.z, 0));
+    const float pixelSpread = length(neighborRay - ray);
     float2 intervals[4];
     uint intervalCount = CloudIntervals(origin, ray, sceneDistance, intervals);
     if (intervalCount == 0)
@@ -87,8 +116,15 @@ CloudOutput MarchCloud(float2 uv, float2 pixel)
     // 光マーチの長さ：雲の厚みに比例（数 km の全区間ではなく、自己遮蔽に効く範囲）
     const float layerThickness = max(heightBounds.y - heightBounds.x, 1.0);
     const float lightMarchLength = clamp(layerThickness * 0.6, 50.0, 3000.0);
-    // ピクセルごとに安定した IGN。時間方向の再投影がないため、フレームごとに乱数を変えない。
-    float jitter = frac(52.9829189 * frac(dot(pixel, float2(0.06711056, 0.00583715))));
+    // ステップの開始位置のずらし（Interleaved Gradient Noise）。
+    // 固定の IGN は斜めの縞模様がそのまま見えるので、蓄積時はフレームごとに模様を動かし（Jimenez 2014）、
+    // 黄金比の加算で各ピクセルの値も一様に巡らせる。
+    float2 ditherPixel = animated ? pixel + 5.588238 * float(frame & 63u) : pixel;
+    float jitter = frac(52.9829189 * frac(dot(ditherPixel, float2(0.06711056, 0.00583715))));
+    if (animated)
+    {
+        jitter = frac(jitter + 0.61803399 * float(frame & 255u));
+    }
     float offset = lerp(0.5, jitter, CloudLighting.w);
     float transmittance = 1;
     float3 scattering = 0;
@@ -115,6 +151,7 @@ CloudOutput MarchCloud(float2 uv, float2 pixel)
         [loop] for (uint iteration = 0; iteration < maxIterations && distance < intervals[interval].y; ++iteration)
         {
             float3 position = origin + ray * distance;
+            CloudSampleFootprint = pixelSpread * distance;
             if (!fine)
             {
                 // 粗い探索

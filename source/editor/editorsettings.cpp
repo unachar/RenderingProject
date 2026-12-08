@@ -1164,6 +1164,11 @@ void ImGuiManager::DrawProjectSettingsWindow()
         ImGui::BeginDisabled(!skyLut.Enabled);
         ImGui::SliderFloat("多重散乱", &skyLut.MultipleScattering, 0.0f, 2.0f, "%.2f");
         ImGui::SliderFloat("地表アルベド", &skyLut.GroundAlbedo, 0.0f, 1.0f, "%.2f");
+        ImGui::Checkbox("遠景の大気のかすみ", &skyLut.AerialPerspective);
+        ImGui::BeginDisabled(!skyLut.AerialPerspective);
+        ImGui::SliderFloat("かすみの距離スケール (m / ワールド単位)", &skyLut.AerialDistanceScale, 0.01f, 100.0f,
+                           "%.2f", ImGuiSliderFlags_Logarithmic);
+        ImGui::EndDisabled();
         ImGui::EndDisabled();
         ImGui::EndDisabled();
         ImGui::BeginDisabled(!AsyncCompute::IsAvailable());
@@ -1859,6 +1864,8 @@ bool ImGuiManager::PersistentSettings(ostream* output, const string& key, const 
     field("atmosphere_lut.Enabled", skyLut.Enabled, 0, 1);
     field("atmosphere_lut.MultipleScattering", skyLut.MultipleScattering, 0, 4);
     field("atmosphere_lut.GroundAlbedo", skyLut.GroundAlbedo, 0, 1);
+    field("atmosphere_lut.AerialPerspective", skyLut.AerialPerspective, 0, 1);
+    field("atmosphere_lut.AerialDistanceScale", skyLut.AerialDistanceScale, 0.01, 100);
     field("async_compute.Enabled", AsyncCompute::Enabled(), 0, 1);
     auto& advanced = AdvancedEffects::GetSettings();
     field("advanced.FroxelFog", advanced.FroxelFog, 0, 1);
@@ -1938,6 +1945,7 @@ bool ImGuiManager::PersistentSettings(ostream* output, const string& key, const 
     field("cloud.AmbientStrength", cloud.AmbientStrength, -1000000, 1000000);
     field("cloud.PowderStrength", cloud.PowderStrength, -1000000, 1000000);
     field("cloud.JitterStrength", cloud.JitterStrength, -1000000, 1000000);
+    field("cloud.TemporalAccumulation", cloud.TemporalAccumulation, 0, 1);
     field("cloud.WindX", cloud.WindX, -1000000, 1000000);
     field("cloud.WindZ", cloud.WindZ, -1000000, 1000000);
     field("cloud.WindSpeed", cloud.WindSpeed, -1000000, 1000000);

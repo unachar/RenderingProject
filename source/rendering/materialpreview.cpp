@@ -967,9 +967,11 @@ namespace
         lights[flagsOffset] = {1, 1, 0, 0};       // 不透明パスとフォワードパスで物理ライティングを有効にする。
         XMFLOAT4 toonStyle[LiveToonStyle::kVectorCount];
         LiveToonStyle::Write(toonStyle);
-        // 末尾から：TextureSamplingParams(1) → ReflectionProbe(8 * 2) → LiveToonStyle(10)。
+        // 末尾から：HeightFogParams(5) → TextureSamplingParams(1) → ReflectionProbe(8 * 2) → LiveToonStyle(10)。
         // プレビューはアップスケールしないので TextureSamplingParams は memset の 0（バイアス無し）のまま。
-        constexpr size_t toonStyleOffset = RendererState::g_kLIGHT_CB_FLOAT4_COUNT - 1 - 8 * 2 - LiveToonStyle::kVectorCount;
+        // 高さフォグも 0（無効）のまま。
+        constexpr size_t toonStyleOffset =
+            RendererState::g_kLIGHT_CB_FLOAT4_COUNT - 5 - 1 - 8 * 2 - LiveToonStyle::kVectorCount;
         std::copy(std::begin(toonStyle), std::end(toonStyle), lights + toonStyleOffset);
         commands->SetGraphicsRootConstantBufferView(2, preview.Lights->GetGPUVirtualAddress() +
                                                            GraphicsDevice::GetFrameIndex() * constantBytes);

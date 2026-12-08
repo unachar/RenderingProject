@@ -111,6 +111,9 @@ struct CloudSettings : CloudLayerSettings
     float AmbientStrength = 0.5f;
     float PowderStrength = 0.0f;
     float JitterStrength = 1.0f;
+    // 時間方向の蓄積：フレームごとにレイをずらして前フレームと混ぜ、縞・段差・遠景のちらつきを消す。
+    // 無効にすると従来どおり 1 フレームで完結する（毎フレーム同じ結果になる）。
+    bool TemporalAccumulation = true;
     float WindX = 1.0f;
     float WindZ = 0.25f;
     float WindSpeed = 1.0f;

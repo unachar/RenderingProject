@@ -3,6 +3,7 @@
 #ifndef SURFACE_LIGHTING_INCLUDED
 #define SURFACE_LIGHTING_INCLUDED
 #include "ToonLighting.hlsli"
+#include "HeightFog.hlsli"
 
 // Set only by character lighting callers; other surface users remain unchanged.
 static float g_LiveToonClass = 0.0f;
@@ -1106,7 +1107,8 @@ void AccumulateSurfaceLight(int cbIndex, float4 lightDirection, float4 lightPosi
         // ラスターと DXR の可視性の後に適用し、どちらの経路も雲の消散を上書きしないようにする。
         if (!decalLight && i == CloudSunIndex())
         {
-            shadowVisibility *= CloudSunVisibility(worldPos);
+            // 雲と高さフォグの層が太陽光を遮る（霧の底の地表は直射が弱まり、拡散光が主になる）。
+            shadowVisibility *= CloudSunVisibility(worldPos) * HeightFogLightTransmittance(worldPos, singleDir);
         }
         // POM の凹凸が自分に落とす影（ラスター／DXR どちらの可視性にも掛ける）。
         if (!decalLight && g_PomSelfShadow < 1.0f && dot(singleDir, g_PomSelfShadowLight) > 0.995f)

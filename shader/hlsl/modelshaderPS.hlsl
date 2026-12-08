@@ -400,9 +400,12 @@ float4 ShadeForward(in PSInput3D In, bool frontFace = true)
     }
     surfaceNormal = SafeNormalizeCommon(surfaceNormal, float3(0.0f, 1.0f, 0.0f));
 
-    // 球面法線補間 (SNI): ヘッドマスク (materialPartId + 100 でエンコード) を使用
-    float3 sniNormal = SafeNormalizeCommon(In.SniVector, surfaceNormal);
-    surfaceNormal = lerp(surfaceNormal, sniNormal, headMask);
+    // 球面法線補間 (SNI): ヘッドマスク (materialPartId + 100 でエンコード) がある部位だけ補間する
+    if (headMask > 0.5f)
+    {
+        float3 sniNormal = SafeNormalizeCommon(In.SniVector, surfaceNormal);
+        surfaceNormal = lerp(surfaceNormal, sniNormal, headMask);
+    }
 
     surfaceNormal = ApplyMaterialGraphNormal(materialGraph, assetMaterial, surfaceNormal, graphGeometryNormal, In.WorldPos,
                                              In.TexCoord);
@@ -410,13 +413,15 @@ float4 ShadeForward(in PSInput3D In, bool frontFace = true)
     surfaceNormal = g_ImpostorNormal;
 #endif
 
-    MaterialPartShaderParams partParams = ResolveMaterialPartParams(materialPartId);
     bool usePartParams = MaterialMode != 1;
-    float4 material =
-        float4(usePartParams ? partParams.Basic.x : assetMetallic, usePartParams ? partParams.Basic.y : assetRoughness,
-               usePartParams ? partParams.Basic.z : mFresnel, materialPartId);
-    float4 shadowParams = usePartParams ? float4(partParams.Shadow0.x, partParams.Shadow0.y, partParams.Shadow0.z, 0.0f)
-                                        : float4(ShadowThreshold, ShadowSoftness, ShadowStrength, 0.0f);
+    float4 material = float4(assetMetallic, assetRoughness, mFresnel, materialPartId);
+    float4 shadowParams = float4(ShadowThreshold, ShadowSoftness, ShadowStrength, 0.0f);
+    if (usePartParams)
+    {
+        MaterialPartShaderParams partParams = ResolveMaterialPartParams(materialPartId);
+        material = float4(partParams.Basic.x, partParams.Basic.y, partParams.Basic.z, materialPartId);
+        shadowParams = float4(partParams.Shadow0.x, partParams.Shadow0.y, partParams.Shadow0.z, 0.0f);
+    }
 
     float shaderClass = material.a;
     bool transparent = IsMaterialClassForward(shaderClass, 0.0f) || MaterialIsTransparent != 0;
@@ -431,7 +436,9 @@ float4 ShadeForward(in PSInput3D In, bool frontFace = true)
     float shadowSoftness = max(shadowParams.g, 0.0001f);
     float shadowStrength = saturate(shadowParams.b);
 #ifndef IMPOSTOR_FORWARD
-    // ライブトゥーンのマテリアルテクスチャ（Def / 顔陰影反転 / 質感ランプ）。Deferred と同じ処理。
+    // ライブトゥーンのマテリアルテクスチャ（Def / 顔陰影反転 / 質感ランプ）。非トゥーン面では評価を省く。
+    g_LiveToonExtra = LiveToonExtraDefault();
+    [branch] if (IsLiveToonClass(shaderClass) && !IsLiveToonEyeClass(shaderClass))
     {
         LiveToonMaterialSurface toonSurface;
         toonSurface.Albedo = baseColor.rgb;
@@ -492,79 +499,12 @@ float4 ShadeForward(in PSInput3D In, bool frontFace = true)
         return float4(color * baseColor.a, baseColor.a);
     }
 
-    float3 lightDir;
-    float3 lightColor;
-    float lightAttenuation;
-    float volumeScatter;
-    float rangeBlend;
-    ResolveLightAggregate(In.WorldPos, In.Position.xy, lightDir, lightColor, lightAttenuation, volumeScatter,
-                          rangeBlend);
-    float lightIntensity = LightColor.a;
+    float3 worldPosDx = ddx(In.WorldPos);
+    float3 worldPosDy = ddy(In.WorldPos);
 
-    float metallicParam = material.r;
-    float roughnessParam = material.g;
-    float f0 = material.b;
-    float3 NdotL = saturate(dot(surfaceNormal, lightDir));
-    float3 environmentColor = 0.0f;
-    if (Transparent0.y <= 0.0f)
-    {
-        environmentColor = EnvironmentTexture.SampleLevel(g_SamplerState, materialUv, roughnessParam * 10.0f).rgb;
-    }
-    NdotL += lightIntensity;
-
-    float3 diffuse = 0.0f;
-    {
-        float3 light = lightColor.rgb * saturate(dot(lightDir, surfaceNormal));
-        float2 iblTexcoord;
-        iblTexcoord.x = -atan2(surfaceNormal.x, surfaceNormal.z) / (PI * 2);
-        iblTexcoord.y = asin(surfaceNormal.y) / PI;
-        if (Transparent0.y <= 0.0f)
-        {
-            light += EnvironmentTexture.SampleLevel(g_SamplerState, iblTexcoord, roughnessParam * 10.0f).rgb * 6;
-        }
-        diffuse = light * baseColor.rgb / PI;
-    }
-
-    // 分類ごとにライトループ全体をインライン展開せず、従来の可視性クエリーを共有する。
-    float legacyShadowVisibility = 1.0f;
-    bool useLegacyBrdf = brdf && !(pbr || transparent || btdf || bsdf);
-    if (shadow || lit || useLegacyBrdf)
-    {
-        float3 shadowNormal = useLegacyBrdf ? normalize(surfaceNormal + 0.00001f) : surfaceNormal;
-        legacyShadowVisibility = SampleForwardDeferredShadowMap(In.WorldPos, shadowNormal, lightDir);
-    }
-
-    if (shadow)
-    {
-        float shadowVisibility = legacyShadowVisibility;
-        float castShadow = saturate(1.0f - shadowVisibility);
-        float lightLuminance = dot(lightColor.rgb, float3(0.299f, 0.587f, 0.114f));
-        float lightShadowPower = saturate(lightLuminance / (lightLuminance + 1.0f));
-        float shadowDensity = castShadow * shadowStrength * lerp(0.25f, 1.0f, lightShadowPower);
-        float3 lightTint = (lightLuminance > 0.0001f) ? lightColor.rgb / lightLuminance : float3(1.0f, 1.0f, 1.0f);
-        float3 shadowTint = saturate(float3(0.015f, 0.014f, 0.017f) + environmentColor * 0.16f + lightTint * 0.025f);
-        float3 litColor = baseColor.rgb * (0.12f + NdotL * (0.22f + lightColor.rgb * 0.72f));
-        baseColor.rgb = lerp(litColor, baseColor.rgb * shadowTint - 0.08f, shadowDensity);
-    }
-
-    if (lit)
-    {
-        float shadowVisibility = legacyShadowVisibility;
-        float castShadow = saturate(1.0f - shadowVisibility);
-        float lightLuminance = dot(lightColor.rgb, float3(0.299f, 0.587f, 0.114f));
-        float lightShadowPower = saturate(lightLuminance / (lightLuminance + 1.0f));
-        float shadowDensity = castShadow * shadowStrength * lerp(0.25f, 1.0f, lightShadowPower);
-        float selfShadowMask =
-            smoothstep(shadowThreshold - shadowSoftness, shadowThreshold + shadowSoftness, castShadow);
-        shadowDensity =
-            saturate(max(shadowDensity, selfShadowMask * shadowStrength * lerp(0.20f, 0.85f, lightShadowPower)));
-        float3 lightTint = (lightLuminance > 0.0001f) ? lightColor.rgb / lightLuminance : float3(1.0f, 1.0f, 1.0f);
-        float3 shadowTint = saturate(float3(0.018f, 0.016f, 0.020f) + environmentColor + lightTint * 0.025f);
-        float3 litColor = baseColor.rgb * (lightColor.rgb * 0.72f + NdotL);
-        baseColor.rgb = diffuse * lerp(litColor, litColor * shadowTint, shadowDensity);
-    }
-
-    if (pbr || transparent || btdf || bsdf)
+    // PBR / 半透明 / 透過マテリアルは専用の直接光・環境光パスで完結して即座に返るため、
+    // 従来の Forward 集約（ResolveLightAggregate や環境マップ二重サンプル）を先回り実行しない。
+    [branch] if (pbr || transparent || btdf || bsdf)
     {
         SurfaceData surface = BuildLightingSurface(baseColor, surfaceNormal, material.rgb, assetEmissionAO);
         surface.Transmission = saturate(Transparent0.y);
@@ -583,41 +523,14 @@ float4 ShadeForward(in PSInput3D In, bool frontFace = true)
             float3 previewColor = EvaluateMaterialOpticsPreview(surface, In.WorldPos, viewDir);
             return float4(previewColor * surface.Opacity, surface.Opacity);
         }
-        float3 directLight;
-        float visibility;
-        int filterRadius =
-            clamp((int)round(lerp(max(VirtualShadowGlobal.z, 1.0f), 3.0f, saturate(shadowSoftness * 2.0f))), 1, 3);
-        g_MLCellIndex = MLCellIndexFromWorld(In.WorldPos);
-        ResolveSurfaceLightAggregateShadowed(In.WorldPos, ddx(In.WorldPos), ddy(In.WorldPos), surfaceNormal,
-                                             In.Position.xy, filterRadius, true, viewDir, surface.BaseColor,
-                                             material.rgb, shadowSoftness, directLight, lightDir, lightColor,
-                                             lightAttenuation, volumeScatter, rangeBlend, visibility);
-        uint width;
-        uint height;
-        SceneColorTexture.GetDimensions(width, height);
-        float2 screenUv = In.Position.xy / float2(max(width, 1u), max(height, 1u));
-        // ガラスは直接光だけを受ける。基本ローブに環境照明、
-        // 画面空間 GI、反射プローブの寄与を加えない。
-        const bool glassMaterial = surface.Transmission > 0.0f;
-        float3 color;
-        if (glassMaterial)
-        {
-            color = directLight + surface.Emissive;
-        }
-        else
-        {
-            color = EvaluateSurfaceEnvironment(surface, viewDir, In.WorldPos, screenUv, shadowSoftness, directLight);
-            color = ApplySurfaceScreenEffects(color - surface.Emissive, surface.Emissive, screenUv,
-                                              surface.BaseColor * (1 - surface.Metallic));
-        }
-        float3 premultiplied = color * surface.Opacity;
-        float coverage = surface.Opacity;
+
         // 透過率は BSDF ローブの重みであり、(1-alpha) ではない。alpha は
         // 幾何的な被覆率なので、全面を覆うガラスでも alpha=1 を使える。
         float glassWeight = surface.Transmission * (1.0f - saturate(surface.Metallic));
-        if (glassWeight > 0.001f)
-        {
 #ifdef SHADER_RAYTRACING
+        // ジオメトリガラスの経路追跡が担当するピクセルは、後段の直接光ループを使わないため先に判定する。
+        [branch] if (glassWeight > 0.001f)
+        {
             float3 geometryRadiance;
             bool ownsPixel;
             if (TraceGeometryGlass(In.WorldPos, viewDir, glassRayDx, glassRayDy, glassOriginDx, glassOriginDy,
@@ -630,29 +543,174 @@ float4 ShadeForward(in PSInput3D In, bool frontFace = true)
                 }
                 return float4(geometryRadiance * surface.Opacity, surface.Opacity);
             }
+        }
 #endif
-            float3 N = dot(surfaceNormal, viewDir) >= 0 ? surfaceNormal : -surfaceNormal;
+
+        uint width;
+        uint height;
+        SceneColorTexture.GetDimensions(width, height);
+        float2 screenUv = In.Position.xy / float2(max(width, 1u), max(height, 1u));
+        int filterRadius =
+            clamp((int)round(lerp(max(VirtualShadowGlobal.z, 1.0f), 3.0f, saturate(shadowSoftness * 2.0f))), 1, 3);
+        g_MLCellIndex = MLCellIndexFromWorld(In.WorldPos);
+
+        // 純粋なガラス（glassWeight >= 0.999）では非ガラス側の color が lerp で完全に破棄されるため
+        // 二重の直接光ループを避ける。
+        float3 color = 0.0f;
+        [branch] if (glassWeight < 0.999f)
+        {
+            float3 directLight;
+            float3 lightDir;
+            float3 lightColor;
+            float lightAttenuation;
+            float volumeScatter;
+            float rangeBlend;
+            float visibility;
+            ResolveSurfaceLightAggregateShadowed(In.WorldPos, worldPosDx, worldPosDy, surfaceNormal,
+                                                 In.Position.xy, filterRadius, true, viewDir, surface.BaseColor,
+                                                 material.rgb, shadowSoftness, directLight, lightDir, lightColor,
+                                                 lightAttenuation, volumeScatter, rangeBlend, visibility);
+            // ガラスは直接光だけを受ける。基本ローブに環境照明、
+            // 画面空間 GI、反射プローブの寄与を加えない。
+            const bool glassMaterial = surface.Transmission > 0.0f;
+            if (glassMaterial)
+            {
+                color = directLight + surface.Emissive;
+            }
+            else
+            {
+                color = EvaluateSurfaceEnvironment(surface, viewDir, In.WorldPos, screenUv, shadowSoftness, directLight);
+                color = ApplySurfaceScreenEffects(color - surface.Emissive, surface.Emissive, screenUv,
+                                                  surface.BaseColor * (1.0f - surface.Metallic));
+            }
+        }
+
+        float3 premultiplied = color * surface.Opacity;
+        float coverage = surface.Opacity;
+        [branch] if (glassWeight > 0.001f)
+        {
+            float3 N = surfaceNormal;
+            if (dot(surfaceNormal, viewDir) < 0.0f)
+            {
+                N = -surfaceNormal;
+            }
             float pathLength;
             float3 background = ComputeRefraction(surface, In.WorldPos, N, viewDir, screenUv, pathLength);
             float F = GlassFresnel(dot(N, viewDir), 1.0f, surface.IOR);
             float3 beer = GlassBeer(surface.BaseColor, surface.AbsorptionColor, surface.Thickness, pathLength);
-            float3 R, T;
+            float3 R;
+            float3 T;
             GlassSlabWeights(F, beer, R, T);
             // フレネル項によって、透過光から反射分のエネルギーを引き続き除く。
             // ガラスの環境反射は意図的に無効にしている。
             // 既存のクラスター化された直接光の鏡面反射経路を、
             // 拡散アルベド 0 と IOR から導く誘電体の F0 で評価する。
-            float f0 = pow((surface.IOR - 1.0f) / (surface.IOR + 1.0f), 2.0f);
-            float3 specularDirect, glassLightDir, glassLightColor;
-            float glassAttenuation, glassVolume, glassRange, glassVisibility;
-            ResolveSurfaceLightAggregateShadowed(In.WorldPos, ddx(In.WorldPos), ddy(In.WorldPos), N, In.Position.xy,
+            float glassRatio = (surface.IOR - 1.0f) / (surface.IOR + 1.0f);
+            float f0 = glassRatio * glassRatio;
+            float3 specularDirect;
+            float3 glassLightDir;
+            float3 glassLightColor;
+            float glassAttenuation;
+            float glassVolume;
+            float glassRange;
+            float glassVisibility;
+            ResolveSurfaceLightAggregateShadowed(In.WorldPos, worldPosDx, worldPosDy, N, In.Position.xy,
                                                  filterRadius, true, viewDir, 0.0f, float3(0.0f, surface.Roughness, f0),
                                                  shadowSoftness, specularDirect, glassLightDir, glassLightColor,
                                                  glassAttenuation, glassVolume, glassRange, glassVisibility);
             float3 glassColor = specularDirect + T * background + surface.Emissive;
-            premultiplied = lerp(color, glassColor, glassWeight) * surface.Opacity;
+            if (glassWeight >= 0.999f)
+            {
+                premultiplied = glassColor * surface.Opacity;
+            }
+            else
+            {
+                premultiplied = lerp(color, glassColor, glassWeight) * surface.Opacity;
+            }
         }
         return float4(premultiplied, saturate(coverage));
+    }
+
+    // ここから下は従来マテリアル（shadow / lit / brdf / unlit）のみ到達する。
+    bool useLegacyBrdf = brdf;
+    bool needsLegacyLighting = shadow || lit || useLegacyBrdf;
+    float3 lightDir = float3(0.0f, 1.0f, 0.0f);
+    float3 lightColor = 0.0f;
+    float lightAttenuation = 1.0f;
+    float volumeScatter = 0.0f;
+    float rangeBlend = 0.0f;
+    float lightIntensity = LightColor.a;
+    float roughnessParam = material.g;
+    float3 NdotL = 0.0f;
+    float3 environmentColor = 0.0f;
+    float3 diffuse = 0.0f;
+    float legacyShadowVisibility = 1.0f;
+
+    [branch] if (needsLegacyLighting)
+    {
+        ResolveLightAggregate(In.WorldPos, In.Position.xy, lightDir, lightColor, lightAttenuation, volumeScatter,
+                              rangeBlend);
+        NdotL = saturate(dot(surfaceNormal, lightDir)) + lightIntensity;
+        if ((shadow || lit) && Transparent0.y <= 0.0f)
+        {
+            environmentColor = EnvironmentTexture.SampleLevel(g_SamplerState, materialUv, roughnessParam * 10.0f).rgb;
+        }
+        if (lit)
+        {
+            float3 light = lightColor.rgb * saturate(dot(lightDir, surfaceNormal));
+            float2 iblTexcoord;
+            iblTexcoord.x = -atan2(surfaceNormal.x, surfaceNormal.z) / (PI * 2.0f);
+            iblTexcoord.y = asin(surfaceNormal.y) / PI;
+            if (Transparent0.y <= 0.0f)
+            {
+                light += EnvironmentTexture.SampleLevel(g_SamplerState, iblTexcoord, roughnessParam * 10.0f).rgb * 6.0f;
+            }
+            diffuse = light * baseColor.rgb / PI;
+        }
+        float3 shadowNormal = surfaceNormal;
+        if (useLegacyBrdf)
+        {
+            shadowNormal = normalize(surfaceNormal + 0.00001f);
+        }
+        legacyShadowVisibility = SampleForwardDeferredShadowMap(In.WorldPos, shadowNormal, lightDir);
+    }
+
+    if (shadow)
+    {
+        float shadowVisibility = legacyShadowVisibility;
+        float castShadow = saturate(1.0f - shadowVisibility);
+        float lightLuminance = dot(lightColor.rgb, float3(0.299f, 0.587f, 0.114f));
+        float lightShadowPower = saturate(lightLuminance / (lightLuminance + 1.0f));
+        float shadowDensity = castShadow * shadowStrength * lerp(0.25f, 1.0f, lightShadowPower);
+        float3 lightTint = float3(1.0f, 1.0f, 1.0f);
+        if (lightLuminance > 0.0001f)
+        {
+            lightTint = lightColor.rgb / lightLuminance;
+        }
+        float3 shadowTint = saturate(float3(0.015f, 0.014f, 0.017f) + environmentColor * 0.16f + lightTint * 0.025f);
+        float3 litColor = baseColor.rgb * (0.12f + NdotL * (0.22f + lightColor.rgb * 0.72f));
+        baseColor.rgb = lerp(litColor, baseColor.rgb * shadowTint - 0.08f, shadowDensity);
+    }
+
+    if (lit)
+    {
+        float shadowVisibility = legacyShadowVisibility;
+        float castShadow = saturate(1.0f - shadowVisibility);
+        float lightLuminance = dot(lightColor.rgb, float3(0.299f, 0.587f, 0.114f));
+        float lightShadowPower = saturate(lightLuminance / (lightLuminance + 1.0f));
+        float shadowDensity = castShadow * shadowStrength * lerp(0.25f, 1.0f, lightShadowPower);
+        float selfShadowMask =
+            smoothstep(shadowThreshold - shadowSoftness, shadowThreshold + shadowSoftness, castShadow);
+        shadowDensity =
+            saturate(max(shadowDensity, selfShadowMask * shadowStrength * lerp(0.20f, 0.85f, lightShadowPower)));
+        float3 lightTint = float3(1.0f, 1.0f, 1.0f);
+        if (lightLuminance > 0.0001f)
+        {
+            lightTint = lightColor.rgb / lightLuminance;
+        }
+        float3 shadowTint = saturate(float3(0.018f, 0.016f, 0.020f) + environmentColor + lightTint * 0.025f);
+        float3 litColor = baseColor.rgb * (lightColor.rgb * 0.72f + NdotL);
+        baseColor.rgb = diffuse * lerp(litColor, litColor * shadowTint, shadowDensity);
     }
 
     if (brdf)

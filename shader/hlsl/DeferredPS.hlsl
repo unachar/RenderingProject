@@ -20,6 +20,10 @@ SamplerState g_SamplerState : register(s0);
 #include "ToonLighting.hlsli"
 #include "LiveToonMaterial.hlsli"
 #if !defined(SHADER_VISIBILITY_RESOLVE) || defined(SHADER_DISPLAY_MATERIAL_DETAIL)
+#if defined(SHADER_GPU_DRIVEN) && !defined(SHADER_VISIBILITY_RESOLVE)
+// ラスターの画素シェーダー：超解像のリアルタイム勾配を 2x2 クアッドで分担して評価する
+#define DISPLACEMENT_REALTIME_QUAD_SHARING 1
+#endif
 #include "DisplacementHeight.hlsli"
 #include "DisplacementDetail.hlsli"
 #endif
@@ -62,7 +66,7 @@ static float g_DisplacementRayLift = 0.0f;
 
 float3 ApplySceneDisplacementNormal(uint materialID, uint instanceID, float3 normal, float3 dpdx, float3 dpdy,
                                     float2 uv, float2 duvdx, float2 duvdy, float3 worldPos, float3 cameraPos,
-                                    bool useTerrainDetail = true)
+                                    bool useTerrainDetail = true, bool helperLane = false)
 {
     g_DisplacementCavity = 1.0f;
     g_DisplacementSelfShadow = 1.0f;
@@ -135,15 +139,28 @@ float3 ApplySceneDisplacementNormal(uint materialID, uint instanceID, float3 nor
     {
         const uint realtimeProgram = LoadSceneRealtimeDetailProgram(gSceneMaterials, materialID);
         realtimeWeight = DisplacementRealtimeWeight(realtimeLod, 0.0f, true, realtimeProgram);
-        [branch] if (realtimeWeight > 0.0f)
+        bool runRealtime = realtimeWeight > 0.0f;
+        bool quadShared = false;
+#ifdef DISPLACEMENT_REALTIME_QUAD_SHARING
+        // クアッドの 4 レーン（ヘルパーレーンを含む）で揃って評価し、隣の画素の高さとの差分で勾配を求める
+        quadShared = true;
+        runRealtime = DisplacementQuadAny(runRealtime);
+#endif
+        [branch] if (runRealtime)
         {
             // 表示画素のフットプリント（急斜面での過剰縮小を長軸 -1 ミップまでに制限）で差分と帯域制限を行う。
             const float pixelUv = max(0.5f * exp2(realtimeLod) / max(size.x, size.y), 1e-6f);
             realtimeGradient = DisplacementRealtimeGradient(realtimeProgram, heightUv, centerState, pixelUv,
-                                                            g_SamplerState, (config.Flags & 8u) != 0u, isChunkPlane);
+                                                            g_SamplerState, (config.Flags & 8u) != 0u, isChunkPlane,
+                                                            quadShared);
         }
     }
 #endif
+    // ヘルパーレーンはクアッドのリアルタイム勾配に高さを渡すためだけに来ている。残りの重い評価は省く
+    if (helperLane)
+    {
+        return normal;
+    }
 
     if (useTerrainDetail && isPlane)
     {
@@ -377,17 +394,18 @@ GBufferOutput ShadeGBuffer(PSInput3D In, bool frontFace)
     {
 #if defined(SHADER_GPU_DRIVEN) && !defined(SHADER_VISIBILITY_RESOLVE)
         // ddx/ddy の微分は先頭で取得済みであり、後段の法線処理も暗黙微分に normal を使わない。
-        // 微小三角形のクアッド周辺にあるヘルパーレーンでは重い変位法線・超解像・セルフシャドウ評価を省く。
+        // ヘルパーレーンは超解像のリアルタイム勾配（2x2 クアッドで分担して評価）までは付き合い、
+        // 重い変位法線・超解像・セルフシャドウ評価は関数の中で省く（法線はそのまま返る）。
 #if __SHADER_TARGET_MAJOR > 6 || (__SHADER_TARGET_MAJOR == 6 && __SHADER_TARGET_MINOR >= 6)
-        const bool runDisplacementNormal = MGSPEC_HAS(MGSPEC_DISPLACEMENT) && !IsHelperLane();
+        const bool helperLane = IsHelperLane();
 #else
-        const bool runDisplacementNormal = MGSPEC_HAS(MGSPEC_DISPLACEMENT);
+        const bool helperLane = false;
 #endif
-        if (runDisplacementNormal)
+        if (MGSPEC_HAS(MGSPEC_DISPLACEMENT))
         {
             normal = ApplySceneDisplacementNormal(materialID, In.InstanceID, normal, displacementDpdx, displacementDpdy,
                                                   In.TexCoord, displacementDuvdx, displacementDuvdy, In.WorldPos,
-                                                  In.CameraPos);
+                                                  In.CameraPos, true, helperLane);
         }
 #elif !defined(SHADER_VISIBILITY_RESOLVE)
         // CPU 経路（変位 CS で細分化した頂点）：頂点で表せない細部をピクセルで足す
@@ -433,9 +451,12 @@ GBufferOutput ShadeGBuffer(PSInput3D In, bool frontFace)
     }
     normal = ApplyMaterialGraphNormal(materialGraph, assetMaterial, normal, graphGeometryNormal, In.WorldPos, In.TexCoord);
 
-    // 球面法線補間 (SNI): ヘッドマスク (materialPartId + 100 でエンコード) を使用
-    float3 sniNormal = SafeNormalizeCommon(In.SniVector, normal);
-    normal = lerp(normal, sniNormal, headMask);
+    // 球面法線補間 (SNI): ヘッドマスク (materialPartId + 100 でエンコード) がある部位だけ補間する
+    if (headMask > 0.5f)
+    {
+        float3 sniNormal = SafeNormalizeCommon(In.SniVector, normal);
+        normal = lerp(normal, sniNormal, headMask);
+    }
 
     GBufferOutput output;
     output.EmissionAO = assetEmissionAO;
@@ -453,25 +474,35 @@ GBufferOutput ShadeGBuffer(PSInput3D In, bool frontFace)
     // ピクセル深度オフセット：GBuffer 深度（ライティング・影・SSAO・反射レイの始点）を凹凸の奥へ。
     output.Depth = AssetParallaxPixelDepth(pom, In.WorldPos, In.CameraPos, saturate(In.Position.z));
 
-#ifdef SHADER_GPU_DRIVEN
-    MaterialPartShaderParams partParams = LoadGpuDrivenPart(materialID, materialPartId);
-#else
-    MaterialPartShaderParams partParams = ResolveMaterialPartParams(materialPartId);
-#endif
     bool usePartParams = MaterialMode != 1;
-    output.Material.r = usePartParams ? partParams.Basic.x : assetMetallic;
-    output.Material.g = usePartParams ? partParams.Basic.y : assetRoughness;
-    output.Material.b = usePartParams ? partParams.Basic.z : mFresnel;
+    output.Material.r = assetMetallic;
+    output.Material.g = assetRoughness;
+    output.Material.b = mFresnel;
     output.Material.a = materialPartId;
+    output.Shadow.r = ShadowThreshold;
+    output.Shadow.g = ShadowSoftness;
+    output.Shadow.b = ShadowStrength;
+    output.Shadow.a = EncodeShadingModel(assetMaterial, 0.0f);
+    if (usePartParams)
+    {
+#ifdef SHADER_GPU_DRIVEN
+        MaterialPartShaderParams partParams = LoadGpuDrivenPart(materialID, materialPartId);
+#else
+        MaterialPartShaderParams partParams = ResolveMaterialPartParams(materialPartId);
+#endif
+        output.Material.r = partParams.Basic.x;
+        output.Material.g = partParams.Basic.y;
+        output.Material.b = partParams.Basic.z;
+        output.Shadow.r = partParams.Shadow0.x;
+        output.Shadow.g = partParams.Shadow0.y;
+        output.Shadow.b = partParams.Shadow0.z;
+    }
 #if GEOMETRIC_SPECULAR_AA
     output.Material.g = GeometricSpecularAA::FilterMaterialRoughness(
         output.Material.g, geometryGradientSquared, materialPartId);
 #endif
-    output.Shadow.r = usePartParams ? partParams.Shadow0.x : ShadowThreshold;
-    output.Shadow.g = usePartParams ? partParams.Shadow0.y : ShadowSoftness;
-    output.Shadow.b = usePartParams ? partParams.Shadow0.z : ShadowStrength;
-    output.Shadow.a = EncodeShadingModel(assetMaterial, 0.0f);
-    // ライブトゥーンのマテリアルテクスチャ（Def / 顔陰影反転 / 質感ランプ）
+    // ライブトゥーンのマテリアルテクスチャ（Def / 顔陰影反転 / 質感ランプ）。非トゥーン面ではロードと計算を省く。
+    [branch] if (IsLiveToonClass(materialPartId) && !IsLiveToonEyeClass(materialPartId))
     {
 #ifdef SHADER_GPU_DRIVEN
         uint4 liveToonTextures = asuint(LoadSceneMaterialVector(gSceneMaterials, materialID, 190u));

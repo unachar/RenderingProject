@@ -35,6 +35,7 @@
 #include <algorithm>
 #include <cmath>
 #include "persistentpsocache.h"
+#include "heightfogconstants.h"
 
 class AdvancedEffects final
 {
@@ -105,6 +106,25 @@ class AdvancedEffects final
         return s_Available && s_Settings.FroxelFog;
     }
 
+    // 高さフォグのうちフロクセルが積分する範囲（その先は大気パスが積分する）。
+    static HeightFogShader::FroxelCoverage GetHeightFogCoverage()
+    {
+        HeightFogShader::FroxelCoverage coverage;
+        coverage.Active = IsFroxelFogActive();
+        if (!coverage.Active)
+        {
+            return coverage;
+        }
+        coverage.GeometryStartDistance = FroxelFarDistance();
+        // 合成（Composite）が物理スカイの空のピクセルを飛ばすときは、空の高さフォグは大気パスが最初から積分する。
+        // 条件は UploadConstants のフォグのビット 2 と 4 と同じ。
+        const auto& air = Atmosphere::GetParameters();
+        const bool skipsPhysicalSky = air.Enabled && air.PhysicalSky && !GasVolumeTexture::Resource() &&
+                                      !(CloudRenderer::IsAvailable() && CloudRenderer::GetSettings().Enabled);
+        coverage.SkyStartDistance = skipsPhysicalSky ? 0.0f : coverage.GeometryStartDistance;
+        return coverage;
+    }
+
     // フロクセルのパスを動かすか（ユーザーのフォグ設定、または NaturalScience の気体場）。
     static bool FogPassNeeded()
     {
@@ -136,7 +156,7 @@ class AdvancedEffects final
             revision = 0;
         }
 
-        CD3DX12_DESCRIPTOR_RANGE ranges[6];
+        CD3DX12_DESCRIPTOR_RANGE ranges[7];
         ranges[0].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, kSrvCount, 0);
         ranges[1].Init(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, kUavCount, 0);
         // 5〜8：MegaLights（M6）のグリッド定数 / ライト / セル / セル内ライト（フロクセルのローカルライト）
@@ -144,7 +164,9 @@ class AdvancedEffects final
         ranges[3].Init(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 2, 0, 11);
         ranges[4].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, RendererState::g_kMAX_SRVS, 0, 5);
         ranges[5].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 2, 31);
-        CD3DX12_ROOT_PARAMETER parameters[15];
+        // 15：大気 LUT の空の表示（散乱・透過率）。高さフォグの空の光（t0、t1 space12）
+        ranges[6].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 2, 0, 12);
+        CD3DX12_ROOT_PARAMETER parameters[16];
         parameters[0].InitAsConstantBufferView(0);
         parameters[1].InitAsDescriptorTable(1, &ranges[0]);
         parameters[2].InitAsDescriptorTable(1, &ranges[1]);
@@ -160,6 +182,7 @@ class AdvancedEffects final
         parameters[12].InitAsDescriptorTable(1, &ranges[4]);
         parameters[13].InitAsDescriptorTable(1, &ranges[5]);
         parameters[14].InitAsConstantBufferView(9);
+        parameters[15].InitAsDescriptorTable(1, &ranges[6]);
         CD3DX12_STATIC_SAMPLER_DESC samplers[3] = {
             CD3DX12_STATIC_SAMPLER_DESC(0, D3D12_FILTER_MIN_MAG_MIP_LINEAR, D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
                                         D3D12_TEXTURE_ADDRESS_MODE_CLAMP, D3D12_TEXTURE_ADDRESS_MODE_CLAMP),
@@ -408,6 +431,9 @@ class AdvancedEffects final
         const auto cloudConstants = CloudRenderer::CopyFogResources(
             s_Device.Get(), Cpu(slot * kDescriptorsPerFrame + kCloudOffset), frameIndex);
         commands->SetComputeRootDescriptorTable(13, Gpu(slot * kDescriptorsPerFrame + kCloudOffset));
+        AtmosphereLut::WriteSrvs(s_Device.Get(), Cpu(slot * kDescriptorsPerFrame + kSkyLutOffset),
+                                 Cpu(slot * kDescriptorsPerFrame + kSkyLutOffset + 1));
+        commands->SetComputeRootDescriptorTable(15, Gpu(slot * kDescriptorsPerFrame + kSkyLutOffset));
         commands->SetComputeRootConstantBufferView(
             14, cloudConstants ? cloudConstants
                                : s_Constants->GetGPUVirtualAddress() + slot * kConstantStride + kDisabledCloudOffset);
@@ -549,7 +575,8 @@ class AdvancedEffects final
     static constexpr UINT kIesOffset = kHalfUavOffset + 2;
     inline static uint64_t s_IesDescriptorRevisions[kFrames]{};
     static constexpr UINT kCloudOffset = kIesOffset + RendererState::g_kMAX_SRVS;
-    static constexpr UINT kDescriptorsPerFrame = kCloudOffset + 2;
+    static constexpr UINT kSkyLutOffset = kCloudOffset + 2;
+    static constexpr UINT kDescriptorsPerFrame = kSkyLutOffset + 2;
     static constexpr UINT kMaxLights = 32;
     static constexpr UINT kMaxLocalFog = 16;
 
@@ -570,7 +597,19 @@ class AdvancedEffects final
         XMUINT4 MegaLightsFog; // x: MegaLights のグリッドを使う, y: フロクセルあたりのサンプル数
         XMFLOAT4 GasVolumeMin; // NaturalScience の気体場：xyz = 範囲の最小（ワールド）、w = 有効フラグ
         XMFLOAT4 GasVolumeMax; // xyz = 範囲の最大（ワールド）、w = 凝縮物の非対称因子 g
+        XMFLOAT4 HeightFogParams[HeightFogShader::kVectorCount]; // 大気パスと同じ高さフォグ
+        XMFLOAT4 HeightFogSky; // xyz = 大気 LUT の太陽方向、w = 空の明るさ
     };
+
+    static float FroxelNearDistance()
+    {
+        return (std::max)(0.05f, s_Settings.FogNear);
+    }
+
+    static float FroxelFarDistance()
+    {
+        return (std::max)(FroxelNearDistance() + 1.0f, s_Settings.FogFar);
+    }
 
     static constexpr UINT kDisabledCloudOffset = (sizeof(Constants) + 255u) & ~255u;
     static constexpr UINT kConstantStride = kDisabledCloudOffset + 256;
@@ -1494,8 +1533,8 @@ class AdvancedEffects final
         XMStoreFloat4x4(&s_PrevViewProjection, XMMatrixTranspose(viewProjection));
         s_PrevCamera = position;
 
-        const float nearDistance = (std::max)(0.05f, settings.FogNear);
-        const float farDistance = (std::max)(nearDistance + 1.0f, settings.FogFar);
+        const float nearDistance = FroxelNearDistance();
+        const float farDistance = FroxelFarDistance();
         const auto& air = Atmosphere::GetParameters();
         const auto& fogVolumes = LocalHeightFog::GetVolumes();
         const UINT fogCount =
@@ -1527,6 +1566,14 @@ class AdvancedEffects final
             constants.LocalFogColor[index] = {volume.Color.x, volume.Color.y, volume.Color.z, 0.0f};
         }
         constants.MegaLightsFog = {s_MegaLightsFog ? 1u : 0u, static_cast<UINT>(MegaLights::GetFogSamples()), 0u, 0u};
+        const HeightFogShader::Constants heightFog = HeightFogShader::Build(air, GetHeightFogCoverage());
+        std::copy(std::begin(heightFog.Params), std::end(heightFog.Params), std::begin(constants.HeightFogParams));
+        if (gasOnly)
+        {
+            constants.HeightFogParams[0].x = 0.0f; // 気体場だけを描くときは高さフォグも加えない
+        }
+        const XMFLOAT3 skySun = AtmosphereLut::ResolveSkySunDirection();
+        constants.HeightFogSky = {skySun.x, skySun.y, skySun.z, DayNightCycle::GetSettings().SkyIntensity};
         const bool gasVolume = fog && GasVolumeTexture::Resource();
         if (gasVolume)
         {

@@ -15,6 +15,7 @@
 #include "advancedeffects.h"
 #include "editorwidgets.h"
 #include "atmosphere.h"
+#include "heightfogconstants.h"
 #include "daynightcycle.h"
 #include "solarcycle.h"
 #include "graphicsdevice.h"
@@ -318,6 +319,51 @@ void ImGuiManager::DrawAtmosphereWindow()
     ImGui::SeparatorText("色");
     ImGui::ColorEdit3("Rayleigh色", &atmosphere.RayleighColor.x);
     ImGui::ColorEdit3("Mie色", &atmosphere.MieColor.x);
+
+    ImGui::SeparatorText("高さフォグ");
+    ImGui::Checkbox("高さフォグを有効化", &atmosphere.HeightFogEnabled);
+    ImGui::BeginDisabled(!atmosphere.HeightFogEnabled);
+    ImGui::BeginDisabled(atmosphere.HeightFogWeatherDriven);
+    ImGui::SliderFloat("視程", &atmosphere.HeightFogVisibility, 20.0f, 50000.0f, "%.0f m",
+                       ImGuiSliderFlags_Logarithmic);
+    ImGui::EndDisabled();
+    ImGui::SliderFloat("基準高度", &atmosphere.HeightFogBaseHeight, -500.0f, 2000.0f, "%.1f m");
+    ImGui::SliderFloat("スケールハイト", &atmosphere.HeightFogScaleHeight, 1.0f, 2000.0f, "%.1f m",
+                       ImGuiSliderFlags_Logarithmic);
+    ImGui::SliderFloat("前方散乱 g", &atmosphere.HeightFogAnisotropy, -0.9f, 0.95f, "%.2f");
+    ImGui::ColorEdit3("散乱アルベド", &atmosphere.HeightFogAlbedo.x);
+    ImGui::SliderFloat("空の光", &atmosphere.HeightFogSkyLight, 0.0f, 4.0f, "%.2f");
+    ImGui::SliderFloat("光芒の距離", &atmosphere.HeightFogShaftDistance, 10.0f, 2000.0f, "%.0f m",
+                       ImGuiSliderFlags_Logarithmic);
+    ImGui::SliderFloat("空の積分距離", &atmosphere.HeightFogMaxDistance, 500.0f, 100000.0f, "%.0f m",
+                       ImGuiSliderFlags_Logarithmic);
+    ImGui::SliderFloat("多重散乱", &atmosphere.HeightFogMultipleScattering, 0.0f, 1.0f, "%.2f");
+
+    ImGui::TextUnformatted("密度のむらと風");
+    ImGui::SliderFloat("むらの強さ", &atmosphere.HeightFogNoiseAmount, 0.0f, 1.0f, "%.2f");
+    ImGui::SliderFloat("むらの大きさ", &atmosphere.HeightFogNoiseScale, 2.0f, 2000.0f, "%.0f m",
+                       ImGuiSliderFlags_Logarithmic);
+    ImGui::BeginDisabled(atmosphere.HeightFogWeatherDriven);
+    ImGui::SliderFloat("風速", &atmosphere.HeightFogWindSpeed, 0.0f, 30.0f, "%.1f m/s");
+    ImGui::SliderFloat("風向き", &atmosphere.HeightFogWindDirection, 0.0f, 360.0f, "%.0f 度");
+    ImGui::EndDisabled();
+
+    ImGui::TextUnformatted("気象");
+    ImGui::Checkbox("気象から視程を決める", &atmosphere.HeightFogWeatherDriven);
+    ImGui::BeginDisabled(!atmosphere.HeightFogWeatherDriven);
+    ImGui::SliderFloat("気温の日較差", &atmosphere.HeightFogDiurnalRange, 0.0f, 25.0f, "%.1f K");
+    const HeightFogShader::WeatherState weather =
+        HeightFogShader::EvaluateWeather(atmosphere, DayNightCycle::GetSettings().Hours);
+    ImGui::Text("気温 %.1f ℃ / 露点 %.1f ℃ / 湿度 %.0f %%", weather.TemperatureCelsius, weather.DewPointCelsius,
+                weather.RelativeHumidityPercent);
+    ImGui::Text("霧の水 %.3f g/m^3 / 視程 %.0f m", weather.LiquidWaterGramsPerCubicMeter, weather.VisibilityMeters);
+    ImGui::EndDisabled();
+    ImGui::EndDisabled();
+    ImGui::TextWrapped("基準高度より下は密度一定、上はスケールハイトごとに 1/e で薄くなります。"
+                       "太陽の影（山や建物）と雲の影が霧に落ちて光芒になり、霧の陰は大気 LUT の空の色で照らされます。"
+                       "光芒の距離より先は影を追わずに積分します（密度のむらは光芒の距離までとフロクセルで評価）。"
+                       "気象モードでは Science の地表の気温・湿度・風と時刻から、夜明け前の放射霧や日中のもやの濃さを決めます。"
+                       "フロクセルフォグ有効時は、その遠距離までをフロクセルが、その先を大気パスが積分します。");
 
     ImGui::SeparatorText("Sun");
     EntityID firstSun = g_kINVALID_ENTITY;

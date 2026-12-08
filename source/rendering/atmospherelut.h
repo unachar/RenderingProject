@@ -36,7 +36,15 @@ class AtmosphereLut final
         bool Enabled = true;
         float MultipleScattering = 1.0f; // 0 = 従来と同じ単一散乱のみ
         float GroundAlbedo = 0.1f;       // 多重散乱で地表から返る光
+        bool AerialPerspective = true;   // 遠景の大気のかすみ（地形・建物に大気の散乱と消散を掛ける）
+        float AerialDistanceScale = 1.0f; // ワールド単位 → メートル
     };
+
+    // 遠景の大気のかすみをシェーダーで適用するか（LUT が今フレーム有効で、設定も有効）。
+    static bool IsAerialPerspectiveActive()
+    {
+        return s_Valid && s_Available && s_Settings.Enabled && s_Settings.AerialPerspective;
+    }
 
     static Settings& GetSettings()
     {
@@ -63,14 +71,13 @@ class AtmosphereLut final
         s_Device = device;
         s_EngineHeap = engineHeap;
         s_Increment = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-        // 遅延ライティングは常にこのテーブルをバインドするため、最初に null のペアを書き込む。
+        // 遅延ライティングは常にこのテーブルをバインドするため、最初に null の組を書き込む。
         // LUT を作成できない場合も、テーブルは有効でなければならない。
-        WriteSrv(nullptr, EngineCpu(kFrames * 2));
-        WriteSrv(nullptr, EngineCpu(kFrames * 2 + 1));
+        WriteNullSet(kFrames);
 
         CD3DX12_DESCRIPTOR_RANGE ranges[2];
         ranges[0].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 2, 0);
-        ranges[1].Init(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 3, 0);
+        ranges[1].Init(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 4, 0);
         CD3DX12_ROOT_PARAMETER parameters[3];
         parameters[0].InitAsConstantBufferView(0);
         parameters[1].InitAsDescriptorTable(1, &ranges[0]);
@@ -92,7 +99,8 @@ class AtmosphereLut final
             ComPtr<ID3D12PipelineState>* Pipeline;
         } entries[] = {{"BuildTransmittance", &s_Transmittance},
                        {"BuildMultiScatter", &s_MultiScatter},
-                       {"BuildSkyView", &s_SkyView}};
+                       {"BuildSkyView", &s_SkyView},
+                       {"BuildAerialPerspective", &s_AerialPerspective}};
 
         for (const auto& entry : entries)
         {
@@ -126,7 +134,9 @@ class AtmosphereLut final
             if (!CreateLut(s_SkyScatter[slot], 192, 108, DXGI_FORMAT_R16G16B16A16_FLOAT,
                            L"Atmosphere SkyView Scatter LUT") ||
                 !CreateLut(s_SkyTransmission[slot], 192, 108, DXGI_FORMAT_R16G16B16A16_FLOAT,
-                           L"Atmosphere SkyView Transmission LUT"))
+                           L"Atmosphere SkyView Transmission LUT") ||
+                !CreateVolume(s_AerialLut[slot], kAerialWidth, kAerialHeight, kAerialDepth,
+                              L"Atmosphere Aerial Perspective LUT"))
             {
                 return Fail("LUT textures");
             }
@@ -149,32 +159,33 @@ class AtmosphereLut final
             return Fail("constants");
         }
 
-        // 領域0は透過率生成、領域1は多重散乱生成、領域2+slot はスカイビュー。
-        WriteRegion(0, nullptr, nullptr, nullptr, nullptr, s_TransmittanceLut.Get());
-        WriteRegion(1, s_TransmittanceLut.Get(), nullptr, s_MultiScatterLut.Get(), nullptr, nullptr);
+        // 領域0は透過率生成、領域1は多重散乱生成、領域2+slot はスカイビューと遠景のかすみ。
+        WriteRegion(0, nullptr, nullptr, nullptr, nullptr, s_TransmittanceLut.Get(), nullptr);
+        WriteRegion(1, s_TransmittanceLut.Get(), nullptr, s_MultiScatterLut.Get(), nullptr, nullptr, nullptr);
         for (UINT slot = 0; slot < kFrames; ++slot)
         {
             WriteRegion(2 + slot, s_TransmittanceLut.Get(), s_MultiScatterLut.Get(), s_SkyScatter[slot].Get(),
-                        s_SkyTransmission[slot].Get(), nullptr);
+                        s_SkyTransmission[slot].Get(), nullptr, s_AerialLut[slot].Get());
         }
 
-        // エンジンヒープ：スロットごとに（散乱、透過率）を配置し、無効時用の null ペアを追加する。
+        // エンジンヒープ：スロットごとに（散乱、透過率、遠景のかすみ）を配置し、無効時用の null の組を追加する。
         // 作成直後のコミット済みテクスチャはゼロ（アルファ0）なので、初回の構築が終わるまで
-        // 利用側は解析的な空の計算へフォールバックする。
+        // 利用側は解析的な空の計算へフォールバックし、遠景のかすみは「無し」になる。
         for (UINT slot = 0; slot < kFrames; ++slot)
         {
-            WriteSrv(s_SkyScatter[slot].Get(), EngineCpu(slot * 2));
-            WriteSrv(s_SkyTransmission[slot].Get(), EngineCpu(slot * 2 + 1));
+            WriteSrv(s_SkyScatter[slot].Get(), EngineCpu(slot * kEngineSetSize));
+            WriteSrv(s_SkyTransmission[slot].Get(), EngineCpu(slot * kEngineSetSize + 1));
+            WriteVolumeSrv(s_AerialLut[slot].Get(), EngineCpu(slot * kEngineSetSize + 2));
         }
-        WriteSrv(nullptr, EngineCpu(kFrames * 2));
-        WriteSrv(nullptr, EngineCpu(kFrames * 2 + 1));
+        WriteNullSet(kFrames);
         s_TransmittanceBuilt = false;
         s_HasValidSkySlot = false;
         s_LastSignature = 0;
         s_LastSkySignature = 0;
         s_Available = true;
-        WriteGraphicsLog(
-            "AtmosphereLut: initialized (transmittance 256x64, multiple scattering 32x32, sky view 192x108)\n");
+        WriteGraphicsLog("AtmosphereLut: initialized (transmittance 256x64, multiple scattering 32x32, sky view 192x108, "
+                         "aerial perspective %ux%ux%u)\n",
+                         kAerialWidth, kAerialHeight, kAerialDepth);
         return true;
     }
 
@@ -197,9 +208,14 @@ class AtmosphereLut final
         s_Transmittance.Reset();
         s_MultiScatter.Reset();
         s_SkyView.Reset();
+        s_AerialPerspective.Reset();
         s_TransmittanceLut.Reset();
         s_MultiScatterLut.Reset();
         for (auto& texture : s_SkyScatter)
+        {
+            texture.Reset();
+        }
+        for (auto& texture : s_AerialLut)
         {
             texture.Reset();
         }
@@ -262,6 +278,9 @@ class AtmosphereLut final
         {
             skySignature = hashFloat(skySignature, key);
         }
+        // 遠景のかすみ LUT はスカイビューと同じスロットに作る（カメラ高度と太陽方向だけに依存）。
+        const bool buildAerial = s_Settings.AerialPerspective;
+        skySignature = hashFloat(skySignature, buildAerial ? 1.0f : 0.0f);
         const bool buildTransmittance = !s_TransmittanceBuilt;
         const bool buildMultiScatter = buildTransmittance || signature != s_LastSignature;
         // 太陽方向・カメラ高度・大気パラメーターが変わっていないフレームは既存の SkyView LUT を再利用する。
@@ -310,11 +329,19 @@ class AtmosphereLut final
                 CD3DX12_RESOURCE_BARRIER::Transition(s_SkyScatter[slot].Get(), D3D12_RESOURCE_STATE_COMMON,
                                                      D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
                 CD3DX12_RESOURCE_BARRIER::Transition(s_SkyTransmission[slot].Get(), D3D12_RESOURCE_STATE_COMMON,
+                                                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                CD3DX12_RESOURCE_BARRIER::Transition(s_AerialLut[slot].Get(), D3D12_RESOURCE_STATE_COMMON,
                                                      D3D12_RESOURCE_STATE_UNORDERED_ACCESS)};
-            list->ResourceBarrier(2, toWrite);
+            const UINT targetCount = buildAerial ? 3u : 2u;
+            list->ResourceBarrier(targetCount, toWrite);
             BindRegion(list, 2 + slot);
             list->SetPipelineState(s_SkyView.Get());
             list->Dispatch((192 + 7) / 8, (108 + 7) / 8, 1);
+            if (buildAerial)
+            {
+                list->SetPipelineState(s_AerialPerspective.Get());
+                list->Dispatch((kAerialWidth + 7) / 8, (kAerialHeight + 7) / 8, 1);
+            }
             // グラフィックスキューへのフォールバックでは、ここでピクセル・コンピュートシェーダーの読み取りを許可する。
             // コンピュートキューでは UAV のままにする。リスト完了時に COMMON へ減衰し、
             // グラフィックスキューでの最初の読み取り時に暗黙に昇格する。
@@ -326,8 +353,10 @@ class AtmosphereLut final
                     CD3DX12_RESOURCE_BARRIER::Transition(s_SkyScatter[slot].Get(),
                                                          D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kShaderRead),
                     CD3DX12_RESOURCE_BARRIER::Transition(s_SkyTransmission[slot].Get(),
+                                                         D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kShaderRead),
+                    CD3DX12_RESOURCE_BARRIER::Transition(s_AerialLut[slot].Get(),
                                                          D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kShaderRead)};
-                list->ResourceBarrier(2, toRead);
+                list->ResourceBarrier(targetCount, toRead);
             }
         };
         static const bool graphQueue = ReadEnvironmentFlagOnce("DX12_RENDERGRAPH_ASYNC");
@@ -399,14 +428,14 @@ class AtmosphereLut final
         s_LastAsync = async;
     }
 
-    // 後処理のルートシグネチャ用の記述子テーブル（t40/t41）。
+    // 後処理のルートシグネチャ用の記述子テーブル（t40/t41 と、遠景のかすみの t40 space1）。
     static D3D12_GPU_DESCRIPTOR_HANDLE GetGraphicsSrv()
     {
         if (!s_EngineHeap)
         {
             return D3D12_GPU_DESCRIPTOR_HANDLE{0};
         }
-        return EngineGpu(s_Valid ? s_Slot * 2 : kFrames * 2);
+        return EngineGpu((s_Valid ? s_Slot : kFrames) * kEngineSetSize);
     }
 
     // 現在のスカイビュー LUT（または null 記述子）を別のシェーダー可視ヒープへ書き込む。
@@ -445,8 +474,14 @@ class AtmosphereLut final
   private:
     static inline std::unique_ptr<RenderGraphQueueExecutor> s_GraphExecutor;
     static constexpr UINT kFrames = RendererState::g_kFRAME_COUNT;
-    static constexpr UINT kRegionSize = 5; // 読み取り元：t0、t1、書き込み先：u0、u1、u2
+    static constexpr UINT kRegionSize = 6; // 読み取り元：t0、t1、書き込み先：u0、u1、u2、u3（3D）
     static constexpr UINT kRegionCount = 2 + kFrames;
+    // エンジンヒープの 1 スロット分：スカイビュー散乱、スカイビュー透過率、遠景のかすみ（3D）。
+    static constexpr UINT kEngineSetSize = 3;
+    static_assert(kEngineSetSize * (kFrames + 1) == RendererState::g_kATMOSPHERE_LUT_DESCRIPTOR_COUNT,
+                  "Atmosphere LUT engine descriptors must match RendererState");
+    // AtmosphereLutCommon.hlsli の kAerialLutSize と同じ。
+    static constexpr UINT kAerialWidth = 32, kAerialHeight = 64, kAerialDepth = 32;
 
     static inline Settings s_Settings{};
     static inline bool s_Available = false, s_Valid = false, s_TransmittanceBuilt = false, s_LastAsync = false,
@@ -457,9 +492,9 @@ class AtmosphereLut final
     static inline ComPtr<ID3D12Device> s_Device;
     static inline ComPtr<ID3D12DescriptorHeap> s_EngineHeap, s_Heap;
     static inline ComPtr<ID3D12RootSignature> s_Root;
-    static inline ComPtr<ID3D12PipelineState> s_Transmittance, s_MultiScatter, s_SkyView;
+    static inline ComPtr<ID3D12PipelineState> s_Transmittance, s_MultiScatter, s_SkyView, s_AerialPerspective;
     static inline ComPtr<ID3D12Resource> s_TransmittanceLut, s_MultiScatterLut, s_Constants;
-    static inline ComPtr<ID3D12Resource> s_SkyScatter[kFrames], s_SkyTransmission[kFrames];
+    static inline ComPtr<ID3D12Resource> s_SkyScatter[kFrames], s_SkyTransmission[kFrames], s_AerialLut[kFrames];
 
     static bool Fail(const char* what)
     {
@@ -483,6 +518,22 @@ class AtmosphereLut final
     {
         const auto heap = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_DEFAULT);
         const auto desc = CD3DX12_RESOURCE_DESC::Tex2D(format, width, height, 1, 1, 1, 0,
+                                                       D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS |
+                                                           D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS);
+        if (FAILED(s_Device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON,
+                                                     nullptr, IID_PPV_ARGS(texture.ReleaseAndGetAddressOf()))))
+        {
+            return false;
+        }
+        texture->SetName(name);
+        return true;
+    }
+
+    static bool CreateVolume(ComPtr<ID3D12Resource>& texture, UINT width, UINT height, UINT depth, const wchar_t* name)
+    {
+        const auto heap = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_DEFAULT);
+        const auto desc = CD3DX12_RESOURCE_DESC::Tex3D(DXGI_FORMAT_R16G16B16A16_FLOAT, width, height,
+                                                       static_cast<UINT16>(depth), 1,
                                                        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS |
                                                            D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS);
         if (FAILED(s_Device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON,
@@ -526,6 +577,24 @@ class AtmosphereLut final
         (device ? device : s_Device.Get())->CreateShaderResourceView(resource, &desc, handle);
     }
 
+    static void WriteVolumeSrv(ID3D12Resource* resource, D3D12_CPU_DESCRIPTOR_HANDLE handle)
+    {
+        D3D12_SHADER_RESOURCE_VIEW_DESC desc{};
+        desc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
+        desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        desc.Texture3D.MipLevels = 1;
+        s_Device->CreateShaderResourceView(resource, &desc, handle);
+    }
+
+    // 無効時にバインドする null の組（空の LUT 2 枚 + 遠景のかすみ）。
+    static void WriteNullSet(UINT set)
+    {
+        WriteSrv(nullptr, EngineCpu(set * kEngineSetSize));
+        WriteSrv(nullptr, EngineCpu(set * kEngineSetSize + 1));
+        WriteVolumeSrv(nullptr, EngineCpu(set * kEngineSetSize + 2));
+    }
+
     static void WriteUav(ID3D12Resource* resource, DXGI_FORMAT nullFormat, D3D12_CPU_DESCRIPTOR_HANDLE handle)
     {
         D3D12_UNORDERED_ACCESS_VIEW_DESC desc{};
@@ -534,8 +603,17 @@ class AtmosphereLut final
         s_Device->CreateUnorderedAccessView(resource, nullptr, &desc, handle);
     }
 
+    static void WriteVolumeUav(ID3D12Resource* resource, D3D12_CPU_DESCRIPTOR_HANDLE handle)
+    {
+        D3D12_UNORDERED_ACCESS_VIEW_DESC desc{};
+        desc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        desc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE3D;
+        desc.Texture3D.WSize = resource ? static_cast<UINT>(resource->GetDesc().DepthOrArraySize) : 1u;
+        s_Device->CreateUnorderedAccessView(resource, nullptr, &desc, handle);
+    }
+
     static void WriteRegion(UINT region, ID3D12Resource* srv0, ID3D12Resource* srv1, ID3D12Resource* uav0,
-                            ID3D12Resource* uav1, ID3D12Resource* uavDepth)
+                            ID3D12Resource* uav1, ID3D12Resource* uavDepth, ID3D12Resource* uavAerial)
     {
         const UINT base = region * kRegionSize;
         D3D12_SHADER_RESOURCE_VIEW_DESC desc{};
@@ -549,6 +627,7 @@ class AtmosphereLut final
         WriteUav(uav0, DXGI_FORMAT_R16G16B16A16_FLOAT, LocalCpu(base + 2));
         WriteUav(uav1, DXGI_FORMAT_R16G16B16A16_FLOAT, LocalCpu(base + 3));
         WriteUav(uavDepth, DXGI_FORMAT_R32G32B32A32_FLOAT, LocalCpu(base + 4));
+        WriteVolumeUav(uavAerial, LocalCpu(base + 5));
     }
 
     static void BindRegion(ID3D12GraphicsCommandList* list, UINT region)

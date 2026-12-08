@@ -10,17 +10,24 @@
 #include <DirectXPackedVector.h>
 #include <cstddef>
 #include "persistentpsocache.h"
+#include "camera.h"
+#include "atmospherelut.h"
 
 namespace
 {
     constexpr UINT kFrames = RendererState::g_kFRAME_COUNT;
-    static_assert(kFrames * 2 == CloudRenderer::kRtvCount);
+    static_assert(kFrames * 3 == CloudRenderer::kRtvCount);
     constexpr UINT kDescriptorStart = RendererState::g_kCLOUD_DESCRIPTOR_START;
     constexpr UINT kBaseSrv = kDescriptorStart;
     constexpr UINT kBaseUav = kDescriptorStart + 1;
     constexpr UINT kDetailSrv = kDescriptorStart + 2;
     constexpr UINT kDetailUav = kDescriptorStart + 3;
     constexpr UINT kFrameSrv = kDescriptorStart + 4;
+    // 時間方向に蓄積した雲（フレームごと）。レイマーチの 2 枚の後ろに並べる。
+    constexpr UINT kHistorySrv = kFrameSrv + kFrames * 2;
+    static_assert(kHistorySrv + kFrames <= RendererState::g_kATMOSPHERE_LUT_DESCRIPTOR_START);
+    // 前フレームの蓄積結果を混ぜる割合。大きいほど滑らかだが、急な変化への追従が遅れる（近傍クリップで残像を抑える）。
+    constexpr float kHistoryBlend = 0.9f;
     constexpr D3D12_RESOURCE_STATES kRead = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
     constexpr D3D12_RESOURCE_STATES kNoiseRead =
         D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
@@ -55,17 +62,23 @@ namespace
         XMFLOAT4 SimulationSampling;
         // 風に伴う雲の形状変化：x = ベース対流位相、yz = 正規化風向き（高度シアー用）、w = 細部対流位相
         XMFLOAT4 Evolution;
+        // 前フレームのビュー射影（転置済み）。時間方向の蓄積で履歴を再投影する。
+        XMFLOAT4X4 PreviousViewProjection;
+        // x = フレーム番号、y = 履歴の混合率（0 で履歴なし）、z = 時間方向のジッター有効、w 未使用
+        XMFLOAT4 Temporal;
     };
 
-    static_assert(sizeof(Constants) == 336 && offsetof(Constants, Quality) == 64 && offsetof(Constants, Trace) == 96);
+    static_assert(sizeof(Constants) == 416 && offsetof(Constants, Quality) == 64 && offsetof(Constants, Trace) == 96);
     static_assert(offsetof(Constants, AdditionalLayers) == 112 && offsetof(Constants, Optics) == 256);
-    static_assert(offsetof(Constants, Evolution) == 320);
+    static_assert(offsetof(Constants, Evolution) == 320 && offsetof(Constants, PreviousViewProjection) == 336);
+    static_assert(offsetof(Constants, Temporal) == 400);
     constexpr UINT kConstantStride = (sizeof(Constants) + 255) & ~255u;
 
     struct FrameResources
     {
         ComPtr<ID3D12Resource> Color;
         ComPtr<ID3D12Resource> Depth;
+        ComPtr<ID3D12Resource> History; // 時間方向に蓄積した散乱・透過率（合成とレンズフレアが読む）
         UINT Width = 0;
         UINT Height = 0;
     };
@@ -154,6 +167,7 @@ namespace
     ComPtr<ID3D12RootSignature> g_DrawRoot;
     ComPtr<ID3D12RootSignature> g_NoiseRoot;
     ComPtr<ID3D12PipelineState> g_RaymarchPso;
+    ComPtr<ID3D12PipelineState> g_ResolvePso;
     ComPtr<ID3D12PipelineState> g_CompositeHdrPso;
     ComPtr<ID3D12PipelineState> g_CompositeLdrPso;
     ComPtr<ID3D12PipelineState> g_BasePso;
@@ -165,6 +179,12 @@ namespace
     // このフレームの Render で雲を描いたか（レンズフレアの遮蔽判定用）。Render の冒頭で毎フレーム下ろす。
     bool g_RenderedValid = false;
     UINT g_RenderedIndex = 0;
+    // 時間方向の蓄積の状態。Render が History を書き終えたら g_HistoryReady を立て、次の PrepareLighting が使う。
+    bool g_HistoryReady = false;
+    UINT g_HistoryIndex = 0;
+    bool g_UseHistory = false; // このフレームで前フレームの History を混ぜるか
+    UINT g_TemporalFrame = 0;
+    XMFLOAT4X4 g_PreviousViewProjection{};
     UINT8* g_Mapped = nullptr;
     UINT g_Increment = 0;
     UINT g_RtvIncrement = 0;
@@ -215,6 +235,18 @@ namespace
         return CD3DX12_CPU_DESCRIPTOR_HANDLE(g_RtvStart, frame * 2 + target, g_RtvIncrement);
     }
 
+    D3D12_CPU_DESCRIPTOR_HANDLE HistoryRtv(UINT frame)
+    {
+        return CD3DX12_CPU_DESCRIPTOR_HANDLE(g_RtvStart, kFrames * 2 + frame, g_RtvIncrement);
+    }
+
+    enum class CloudPass
+    {
+        Raymarch,  // 散乱・透過率と距離の 2 枚へ書く
+        Resolve,   // 時間方向の蓄積：1 枚へ上書き
+        Composite, // シーンへ透過率でブレンド
+    };
+
     void Transition(ID3D12GraphicsCommandList* commands, ID3D12Resource* resource, D3D12_RESOURCE_STATES before,
                     D3D12_RESOURCE_STATES after)
     {
@@ -250,7 +282,7 @@ namespace
         return SUCCEEDED(PersistentPsoCache::Compute(g_Device.Get(), desc, pso));
     }
 
-    bool LoadGraphics(const wchar_t* path, DXGI_FORMAT format, bool composite, ComPtr<ID3D12PipelineState>& pso)
+    bool LoadGraphics(const wchar_t* path, DXGI_FORMAT format, CloudPass pass, ComPtr<ID3D12PipelineState>& pso)
     {
         ComPtr<ID3DBlob> vertex, pixel;
         if (FAILED(D3DReadFileToBlob(L"shader/hlsl/build/postProcessVS.cso", &vertex)) ||
@@ -270,9 +302,10 @@ namespace
         desc.DepthStencilState.StencilEnable = FALSE;
         desc.SampleMask = UINT_MAX;
         desc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
-        desc.NumRenderTargets = composite ? 1 : 2;
+        const bool composite = pass == CloudPass::Composite;
+        desc.NumRenderTargets = pass == CloudPass::Raymarch ? 2 : 1;
         desc.RTVFormats[0] = format;
-        if (!composite)
+        if (pass == CloudPass::Raymarch)
         {
             desc.RTVFormats[1] = DXGI_FORMAT_R32G32_FLOAT;
         }
@@ -348,23 +381,31 @@ namespace
     bool EnsureFrame(UINT index, UINT width, UINT height)
     {
         auto& frame = g_Frames[index];
-        if (frame.Color && frame.Depth && frame.Width == width && frame.Height == height)
+        if (frame.Color && frame.Depth && frame.History && frame.Width == width && frame.Height == height)
         {
             return true;
+        }
+        if (g_HistoryIndex == index)
+        {
+            g_HistoryReady = false; // 作り直す History は前フレームの履歴として使えない
         }
         // 描画側はコマンドリストの記録前に、このフレームのフェンス完了を待っている。
         frame = {};
         if (!CreateTarget(width, height, DXGI_FORMAT_R16G16B16A16_FLOAT, kFrameSrv + index * 2, Rtv(index, 0),
                           frame.Color) ||
             !CreateTarget(width, height, DXGI_FORMAT_R32G32_FLOAT, kFrameSrv + index * 2 + 1, Rtv(index, 1),
-                          frame.Depth))
+                          frame.Depth) ||
+            !CreateTarget(width, height, DXGI_FORMAT_R16G16B16A16_FLOAT, kHistorySrv + index, HistoryRtv(index),
+                          frame.History))
         {
+            frame = {};
             return false;
         }
         frame.Width = width;
         frame.Height = height;
         frame.Color->SetName(L"Cloud Scattering / Transmittance");
         frame.Depth->SetName(L"Cloud Scene / Weighted Depth");
+        frame.History->SetName(L"Cloud Temporal History");
         return true;
     }
 
@@ -625,6 +666,35 @@ namespace
     }
 } // 名前空間
 
+namespace
+{
+    // 時間方向の蓄積：前フレームの History が今フレームでも使えるか判定し、再投影用の行列を渡す。
+    // デバッグ表示は 1 フレームの値をそのまま見たいので、ジッターも蓄積も使わない。
+    void FillTemporalConstants(Constants& constants, UINT index, UINT cloudWidth, UINT cloudHeight)
+    {
+        XMMATRIX view = XMMatrixIdentity();
+        XMMATRIX projection = XMMatrixIdentity();
+        Camera::GetCameraMatrices(Camera::GetCameraEntity(), view, projection);
+        XMFLOAT4X4 viewProjection{};
+        XMStoreFloat4x4(&viewProjection, XMMatrixTranspose(view * projection));
+
+        const bool temporal = g_Settings.TemporalAccumulation && g_Settings.Debug == CloudDebug::Normal;
+        const auto& history = g_Frames[g_HistoryIndex];
+        g_UseHistory = temporal && g_HistoryReady && g_HistoryIndex != index && history.History &&
+                       history.Width == cloudWidth && history.Height == cloudHeight;
+        // 消費した。今フレームの Render が書き終えたら立て直す（描かなかったフレームの後は履歴を捨てる）。
+        g_HistoryReady = false;
+
+        constants.PreviousViewProjection = g_UseHistory ? g_PreviousViewProjection : viewProjection;
+        // ジッターの強さ 0 は従来どおり決定的な（フレーム間で変わらない）レイマーチにする。検証もこれに頼る。
+        const bool animatedJitter = temporal && g_Settings.JitterStrength > 0.0f;
+        constants.Temporal = {static_cast<float>(g_TemporalFrame), g_UseHistory ? kHistoryBlend : 0.0f,
+                              animatedJitter ? 1.0f : 0.0f, 0.0f};
+        g_PreviousViewProjection = viewProjection;
+        g_TemporalFrame = (g_TemporalFrame + 1) & 1023u;
+    }
+}
+
 void CloudRenderer::SetCustomBaseNoise(const vector<float>& density, int extent, const string& label)
 {
     if (extent <= 0 || density.size() != size_t(extent) * extent * extent)
@@ -690,8 +760,8 @@ bool CloudRenderer::Initialize(ID3D12Device* device, ID3D12DescriptorHeap* heap,
     }
     memset(g_Mapped, 0, kConstantStride * kFrames);
 
-    CD3DX12_DESCRIPTOR_RANGE ranges[6];
-    CD3DX12_ROOT_PARAMETER params[9];
+    CD3DX12_DESCRIPTOR_RANGE ranges[9];
+    CD3DX12_ROOT_PARAMETER params[11];
     for (UINT i = 0; i < 6; ++i)
     {
         ranges[i].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 30 + i);
@@ -700,10 +770,25 @@ bool CloudRenderer::Initialize(ID3D12Device* device, ID3D12DescriptorHeap* heap,
     params[6].InitAsConstantBufferView(0, 0, D3D12_SHADER_VISIBILITY_PIXEL);
     params[7].InitAsConstantBufferView(1, 0, D3D12_SHADER_VISIBILITY_PIXEL);
     params[8].InitAsConstantBufferView(9, 0, D3D12_SHADER_VISIBILITY_PIXEL);
-    CD3DX12_STATIC_SAMPLER_DESC sampler(3, D3D12_FILTER_MIN_MAG_MIP_LINEAR, D3D12_TEXTURE_ADDRESS_MODE_WRAP,
-                                        D3D12_TEXTURE_ADDRESS_MODE_WRAP, D3D12_TEXTURE_ADDRESS_MODE_WRAP);
-    sampler.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
-    CD3DX12_ROOT_SIGNATURE_DESC drawDesc(9, params, 1, &sampler,
+    // t36：前フレームの蓄積結果（CloudResolvePS だけが読む）
+    ranges[6].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 36);
+    params[9].InitAsDescriptorTable(1, &ranges[6], D3D12_SHADER_VISIBILITY_PIXEL);
+    // 10：大気 LUT（t40/t41 と遠景のかすみの t40 space1。後処理のルート引数 26 と同じ並び）。
+    // CloudCompositePS が雲の手前の高さフォグと大気のかすみに使う。
+    ranges[7].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 2, 40);
+    ranges[8].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 40, 1);
+    params[10].InitAsDescriptorTable(2, &ranges[7], D3D12_SHADER_VISIBILITY_PIXEL);
+    CD3DX12_STATIC_SAMPLER_DESC samplers[2] = {
+        CD3DX12_STATIC_SAMPLER_DESC(3, D3D12_FILTER_MIN_MAG_MIP_LINEAR, D3D12_TEXTURE_ADDRESS_MODE_WRAP,
+                                    D3D12_TEXTURE_ADDRESS_MODE_WRAP, D3D12_TEXTURE_ADDRESS_MODE_WRAP),
+        // s4：履歴の再投影用（画面端で反対側を読まない）
+        CD3DX12_STATIC_SAMPLER_DESC(4, D3D12_FILTER_MIN_MAG_MIP_LINEAR, D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+                                    D3D12_TEXTURE_ADDRESS_MODE_CLAMP, D3D12_TEXTURE_ADDRESS_MODE_CLAMP)};
+    for (auto& sampler : samplers)
+    {
+        sampler.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+    }
+    CD3DX12_ROOT_SIGNATURE_DESC drawDesc(_countof(params), params, 2, samplers,
                                          D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT);
     if (!CreateRoot(drawDesc, g_DrawRoot))
     {
@@ -720,10 +805,14 @@ bool CloudRenderer::Initialize(ID3D12Device* device, ID3D12DescriptorHeap* heap,
     }
     if (!LoadCompute(L"shader/hlsl/build/GenerateCloudBaseNoiseCS.cso", g_BasePso) ||
         !LoadCompute(L"shader/hlsl/build/GenerateCloudDetailNoiseCS.cso", g_DetailPso) ||
-        !LoadGraphics(L"shader/hlsl/build/CloudRaymarchPS.cso", DXGI_FORMAT_R16G16B16A16_FLOAT, false, g_RaymarchPso) ||
-        !LoadGraphics(L"shader/hlsl/build/CloudCompositePS.cso", DXGI_FORMAT_R16G16B16A16_FLOAT, true,
+        !LoadGraphics(L"shader/hlsl/build/CloudRaymarchPS.cso", DXGI_FORMAT_R16G16B16A16_FLOAT, CloudPass::Raymarch,
+                      g_RaymarchPso) ||
+        !LoadGraphics(L"shader/hlsl/build/CloudResolvePS.cso", DXGI_FORMAT_R16G16B16A16_FLOAT, CloudPass::Resolve,
+                      g_ResolvePso) ||
+        !LoadGraphics(L"shader/hlsl/build/CloudCompositePS.cso", DXGI_FORMAT_R16G16B16A16_FLOAT, CloudPass::Composite,
                       g_CompositeHdrPso) ||
-        !LoadGraphics(L"shader/hlsl/build/CloudCompositePS.cso", DXGI_FORMAT_R8G8B8A8_UNORM, true, g_CompositeLdrPso) ||
+        !LoadGraphics(L"shader/hlsl/build/CloudCompositePS.cso", DXGI_FORMAT_R8G8B8A8_UNORM, CloudPass::Composite,
+                      g_CompositeLdrPso) ||
         !CreateNoise(128, kBaseSrv, kBaseUav, g_BaseNoise) || !CreateNoise(32, kDetailSrv, kDetailUav, g_DetailNoise))
     {
         WriteGraphicsLog("Cloud: initialization failed; rendering disabled.\n");
@@ -744,6 +833,8 @@ void CloudRenderer::Shutdown()
     }
     g_Mapped = nullptr;
     g_Frames = {};
+    g_HistoryReady = false;
+    g_UseHistory = false;
     g_CustomUploads = {};
     g_CustomPending = g_CustomActive; // 再初期化後に再アップロードする
     g_Constants.Reset();
@@ -758,6 +849,7 @@ void CloudRenderer::Shutdown()
     g_SimulationSnapshot.reset();
     g_SimulationBound = false;
     g_RaymarchPso.Reset();
+    g_ResolvePso.Reset();
     g_CompositeHdrPso.Reset();
     g_CompositeLdrPso.Reset();
     g_BasePso.Reset();
@@ -777,6 +869,8 @@ void CloudRenderer::Shutdown()
 void CloudRenderer::Resize(D3D12_CPU_DESCRIPTOR_HANDLE start, UINT increment)
 {
     g_Frames = {};
+    g_HistoryReady = false;
+    g_UseHistory = false;
     g_RtvStart = start;
     g_RtvIncrement = increment;
 }
@@ -813,7 +907,7 @@ ID3D12Resource* CloudRenderer::GetRenderedCloudResource(UINT frame)
     {
         return nullptr;
     }
-    return g_Frames[g_RenderedIndex].Color.Get();
+    return g_Frames[g_RenderedIndex].History.Get();
 }
 
 ID3D12Resource* CloudRenderer::GetBaseNoiseResource()
@@ -926,6 +1020,7 @@ void CloudRenderer::PrepareLighting(ID3D12GraphicsCommandList* commands, UINT fr
         constants.Lighting.z = 0; // パウダー効果は経験的な補正なので、物理モードでは使わない
         FillSimulationConstants(constants);
     }
+    FillTemporalConstants(constants, index, cloudWidth, cloudHeight);
     memcpy(g_Mapped + index * kConstantStride, &constants, sizeof(constants));
 }
 
@@ -1009,6 +1104,11 @@ void CloudRenderer::Render(ID3D12GraphicsCommandList* commands, UINT frameIndex,
     commands->SetGraphicsRootConstantBufferView(6, camera);
     commands->SetGraphicsRootConstantBufferView(7, light);
     commands->SetGraphicsRootConstantBufferView(8, g_Constants->GetGPUVirtualAddress() + index * kConstantStride);
+    const D3D12_GPU_DESCRIPTOR_HANDLE atmosphereLut = AtmosphereLut::GetGraphicsSrv();
+    if (atmosphereLut.ptr)
+    {
+        commands->SetGraphicsRootDescriptorTable(10, atmosphereLut);
+    }
     commands->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     {
         RenderProfiler::ScopedEvent profile("Cloud Raymarch", commands);
@@ -1026,6 +1126,21 @@ void CloudRenderer::Render(ID3D12GraphicsCommandList* commands, UINT frameIndex,
         Transition(commands, frame.Depth.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, kRead);
     }
     {
+        // 前フレームの蓄積結果へ再投影して混ぜる。履歴がないフレームは、使わないが有効な SRV を束ねる
+        // （シェーダーは CloudTemporal.y = 0 で履歴を読まない）。
+        RenderProfiler::ScopedEvent profile("Cloud Temporal Resolve", commands);
+        const UINT historySource = g_UseHistory ? kHistorySrv + g_HistoryIndex : kFrameSrv + index * 2;
+        commands->SetGraphicsRootDescriptorTable(9, Gpu(historySource));
+        Transition(commands, frame.History.Get(), kRead, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        const D3D12_CPU_DESCRIPTOR_HANDLE target = HistoryRtv(index);
+        commands->OMSetRenderTargets(1, &target, FALSE, nullptr);
+        commands->SetPipelineState(g_ResolvePso.Get());
+        commands->DrawInstanced(3, 1, 0, 0);
+        Transition(commands, frame.History.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, kRead);
+        // 合成は蓄積した結果を読む（t33）
+        commands->SetGraphicsRootDescriptorTable(3, Gpu(kHistorySrv + index));
+    }
+    {
         RenderProfiler::ScopedEvent profile("Cloud Composite", commands);
         commands->OMSetRenderTargets(1, &sceneRtv, FALSE, nullptr);
         const CD3DX12_VIEWPORT viewport(0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height));
@@ -1038,6 +1153,8 @@ void CloudRenderer::Render(ID3D12GraphicsCommandList* commands, UINT frameIndex,
     }
     g_RenderedValid = true;
     g_RenderedIndex = index;
+    g_HistoryReady = true;
+    g_HistoryIndex = index;
 }
 
 namespace
@@ -1420,6 +1537,7 @@ void CloudRenderer::DrawDebugUI()
         ImGui::DragFloat("Max Trace Distance", &g_Settings.MaxTraceDistance, 10, 0.1f, 100000);
         ImGui::SliderFloat("Resolution Scale", &g_Settings.ResolutionScale, 0.25f, 1);
         ImGui::SliderFloat("Jitter Strength", &g_Settings.JitterStrength, 0, 1);
+        ImGui::Checkbox("Temporal Accumulation", &g_Settings.TemporalAccumulation);
         ImGui::TreePop();
     }
     if (!simulation && ImGui::TreeNode("Noise"))

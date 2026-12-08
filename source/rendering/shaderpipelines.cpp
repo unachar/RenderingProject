@@ -307,6 +307,9 @@ bool ShaderPipelines::CreatePostProcessPipeline()
     ranges[16].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 36);
     ranges[17].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 2, 40); // 大気のスカイビュー LUT（散乱、透過率）
     ranges[18].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 2, 42); // LTC 行列、LTC 振幅 / DFG
+    // 26 の続き：遠景の大気のかすみ（3D LUT、t40 space1）。AtmosphereLut のエンジンヒープで 3 番目に並ぶ。
+    CD3DX12_DESCRIPTOR_RANGE atmosphereLutRanges[2] = {ranges[17], {}};
+    atmosphereLutRanges[1].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 40, 1);
     // 38：MegaLights M7 のライトのテクスチャ（エンジンのテクスチャ SRV 512 個、t0 space5）
     CD3DX12_DESCRIPTOR_RANGE megaLightTextures;
     megaLightTextures.Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 512, 0, 5);
@@ -345,7 +348,7 @@ bool ShaderPipelines::CreatePostProcessPipeline()
     params[23].InitAsDescriptorTable(1, &ranges[14], D3D12_SHADER_VISIBILITY_PIXEL);
     params[24].InitAsDescriptorTable(1, &ranges[15], D3D12_SHADER_VISIBILITY_PIXEL);
     params[25].InitAsDescriptorTable(1, &ranges[16], D3D12_SHADER_VISIBILITY_PIXEL);
-    params[26].InitAsDescriptorTable(1, &ranges[17], D3D12_SHADER_VISIBILITY_PIXEL);
+    params[26].InitAsDescriptorTable(_countof(atmosphereLutRanges), atmosphereLutRanges, D3D12_SHADER_VISIBILITY_PIXEL);
     params[27].InitAsDescriptorTable(1, &ranges[18], D3D12_SHADER_VISIBILITY_PIXEL);
     // 多数のライトの遅延描画（MegaLights、DeferredLightingPS）
     //   M1: ライトバッファ / セル / セル内ライト / グリッド定数

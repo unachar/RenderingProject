@@ -35,6 +35,14 @@ cbuffer AdvancedConstants : register(b0)
     uint4 MegaLightsFog; // x: MegaLights のグリッドを使う, y: フロクセルあたりのサンプル数
     float4 GasVolumeMin; // NaturalScience の気体場：xyz = 範囲の最小（ワールド）、w = 有効フラグ
     float4 GasVolumeMax; // xyz = 範囲の最大（ワールド）、w = 凝縮物の非対称因子 g
+    // 高さフォグ（大気パスと同じ値。source/rendering/heightfogconstants.h）。フロクセルの範囲は
+    // ここで積分し、その先を大気パス（AtmosphereGBufferPS）が受け持つ。
+    float4 HeightFogParams0;
+    float4 HeightFogParams1;
+    float4 HeightFogParams2;
+    float4 HeightFogParams3;
+    float4 HeightFogParams4;
+    float4 HeightFogSky; // xyz = 大気 LUT の太陽方向、w = 空の明るさ（SkyParameters.z）
 };
 
 struct FogLight
@@ -79,6 +87,32 @@ StructuredBuffer<uint> FogMegaLightIndices : register(t14);
 
 SamplerState LinearClamp : register(s0);
 SamplerState PointClamp : register(s1);
+
+#include "HeightFog.hlsli"
+#include "AtmosphereLutCommon.hlsli"
+// 大気 LUT の空の表示（AtmosphereLut::WriteSrvs）。高さフォグの空の光に使う。無効なら null 記述子（a = 0）。
+Texture2D<float4> HeightFogSkyViewLut : register(t0, space12);
+
+// 高さフォグが受ける空と地表の光（HeightFogSky.hlsli の HeightFogAmbientRadiance と同じ近似）。
+float3 HeightFogFroxelAmbient(float3 sunIrradiance)
+{
+    float viewHeight = kLutGroundRadius + max(CameraPosition.y, 2.0f);
+    float3 upper = 0;
+    bool valid = true;
+    [unroll] for (int sampleIndex = 0; sampleIndex < kHeightFogSkySampleCount; ++sampleIndex)
+    {
+        float2 uv = SkyViewLutUv(kHeightFogSkyDirections[sampleIndex], HeightFogSky.xyz, viewHeight);
+        float4 sky = HeightFogSkyViewLut.SampleLevel(LinearClamp, uv, 0);
+        upper += sky.rgb;
+        valid = valid && sky.a > 0.5f;
+    }
+    upper *= max(HeightFogSky.w, 0.0f) * max(HeightFogParams2.w, 0.0f) / (float)kHeightFogSkySampleCount;
+    if (!valid)
+    {
+        upper = FogAmbientColor.rgb * max(HeightFogParams2.w, 0.0f); // LUT が無いときの粗い代用
+    }
+    return HeightFogAmbientFromSky(upper, HeightFogSky.xyz, sunIrradiance);
+}
 
 static const float kPi = 3.14159265f;
 static const uint kHistogramBins = 64;
@@ -345,6 +379,12 @@ float3 MegaLightsFogScattering(uint3 id, float3 position, float3 viewToCamera, f
     float gas = GasExtinctionAt(position);
     extinction += gas;
     float3 gasScattering = 0;
+    // 高さフォグ：密度のむら込みの消散。散乱は太陽（影・自己遮蔽・多重散乱）と空の光で照らす。
+    float heightFogExtinction = HeightFogEnabled() ? HeightFogLocalExtinction(position) : 0.0f;
+    extinction += heightFogExtinction;
+    float3 heightFogAlbedo = saturate(HeightFogParams1.rgb);
+    float3 heightFogScattering = 0;
+    float3 heightFogSunIrradiance = 0;
 
     float3 scattering = localEmission;
     float3 viewToCamera = -rayDirection;
@@ -394,7 +434,9 @@ float3 MegaLightsFogScattering(uint3 id, float3 position, float3 viewToCamera, f
         float3 incident =
             light.Color.rgb * attenuation *
             SampleIesProfile(light.IesProfile, light.DirectionRange.xyz, position - light.PositionType.xyz);
-        if (all(response * incident < 0.0000001f) && gasResponse <= 0)
+        // 空と同じ太陽（選択された平行光源）だけが高さフォグを照らす（大気パスと同じ）。
+        bool heightFogSun = type == 0 && light.Extras.w > 0.5f && heightFogExtinction > 0.0f;
+        if (all(response * incident < 0.0000001f) && gasResponse <= 0 && !heightFogSun)
         {
             continue;
         }
@@ -410,6 +452,14 @@ float3 MegaLightsFogScattering(uint3 id, float3 position, float3 viewToCamera, f
             visibility *= toLight.y > 0 ? CloudLightTransmittance(position, toLight) : 0;
         }
         scattering += response * incident * visibility * FogMedium1.w;
+        if (heightFogSun)
+        {
+            // 霧は物理量なので、演出用の光芒の強さ（FogMedium1.w）を掛けない。
+            heightFogSunIrradiance = incident;
+            float sunResponse = HeightFogSunResponse(HeightFogSunPhases(cosine),
+                                                     HeightFogLightOpticalDepth(position, toLight), visibility);
+            heightFogScattering += heightFogExtinction * heightFogAlbedo * incident * sunResponse;
+        }
         if (gasResponse > 0)
         {
             // 気体場の凝縮物は物理量なので、演出用の光芒の強さ（FogMedium1.w）を掛けない。
@@ -423,6 +473,12 @@ float3 MegaLightsFogScattering(uint3 id, float3 position, float3 viewToCamera, f
     // 凝縮物の多重散乱と空からの光の近似：空の環境光を一様な入射光として等方的に散乱させる。
     gasScattering += FogAmbientColor.rgb * gas;
     scattering += gasScattering;
+    if (heightFogExtinction > 0.0f)
+    {
+        heightFogScattering +=
+            heightFogExtinction * heightFogAlbedo * HeightFogFroxelAmbient(heightFogSunIrradiance);
+    }
+    scattering += heightFogScattering;
 
     float4 current = float4(scattering, extinction);
     if (PrevCameraPosition.w > 0.5f)

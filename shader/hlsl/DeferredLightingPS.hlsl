@@ -166,8 +166,11 @@ float4 ShadeDeferred(PSInputPostProcess input, float depth)
 
     [branch] if (background && SkyParameters.x > 0.5f)
     {
-        // 空の積分値には大気の消散と散乱がすでに含まれる。
-        return float4(EvaluateSkyAtmosphere(ReconstructPostProcessViewRayCommon(input.TexCoord)), 1.0f);
+        // 空の積分値には大気の消散と散乱がすでに含まれる。大気パスは空のピクセルに高さフォグだけを
+        // 書く（無効時やフロクセルフォグ時は散乱 0・透過率 1 なので、空はそのまま）。
+        float4 skyFog = AtmosphereTexture.SampleLevel(TextureSampler, input.TexCoord, 0);
+        float3 sky = EvaluateSkyAtmosphere(ReconstructPostProcessViewRayCommon(input.TexCoord));
+        return float4(sky * saturate(skyFog.a) + skyFog.rgb, 1.0f);
     }
     float4 atmosphereMedia = AtmosphereTexture.SampleLevel(TextureSampler, input.TexCoord, 0);
     float fogTransmittance = saturate(atmosphereMedia.a);
