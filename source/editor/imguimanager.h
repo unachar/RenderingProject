@@ -75,6 +75,7 @@ class ImGuiManager
     inline static bool m_ShowProceduralWindow = false;
     inline static bool m_ShowProceduralStudioWindow = false;
     inline static bool m_ShowNiagaraWindow = false;
+    inline static bool m_ShowUnaCodeSpaceWindow = false;
     inline static bool m_ShowChemistryWindow = false;
     inline static bool m_ShowScienceSettingsWindow = false;
     inline static bool m_ShowScienceStudioWindow = false;
@@ -199,6 +200,8 @@ class ImGuiManager
         PhysicsComponent Physics{};
         bool HasNiagara = false;
         NiagaraComponent Niagara{};
+        bool HasScript = false;
+        ScriptComponent Script{};
         bool HasNaturalScience = false;
         Science::NaturalScienceComponent NaturalScience{};
         bool HasTimeline = false;
@@ -458,6 +461,8 @@ class ImGuiManager
   public:
     static void ShowNiagaraAsset(const filesystem::path& path);
     static EntityID PlaceNiagaraAsset(const filesystem::path& path);
+    static void ShowUnaScriptAsset(const filesystem::path& path);
+    static void OpenEntityInUnaCodeSpace(EntityID entity);
     // シーン操作（未保存なら「保存しますか？」を出してから実行する）
     static void RequestOpenScene(const filesystem::path& path)
     {

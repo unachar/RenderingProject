@@ -8,6 +8,8 @@
 #include "proceduralio.h"
 #include "proceduralscene.h"
 #include "effects/niagarascene.h"
+#include "unacodespacewindow.h"
+#include "systems/scriptsystem.h"
 #include "animationpreviewwindow.h"
 #include "imguimanager.h"
 #include "editorqol.h"
@@ -907,6 +909,7 @@ void ImGuiManager::DrawInspectorWindow()
         {"Procedural Motion / プロシージャルモーション", ComponentType::PROCEDURAL_MOTION},
         {"Sun / 太陽光", ComponentType::SUN},
         {"Timeline / タイムライン", ComponentType::TIMELINE},
+        {"UNA Script / スクリプト", ComponentType::SCRIPT},
     };
     ImGui::Spacing();
     ImGui::Separator();
@@ -973,6 +976,11 @@ void ImGuiManager::DrawInspectorWindow()
                 if (option.Type == ComponentType::CAMERA)
                 {
                     ComponentManager::GetComponentUnchecked<CameraComponent>(entity).IsGameCamera = true;
+                }
+                if (option.Type == ComponentType::SCRIPT)
+                {
+                    auto& script = ComponentManager::GetComponentUnchecked<ScriptComponent>(entity);
+                    ScriptSystem::EnsureCompiled(entity, script, true);
                 }
                 const bool needsMaterial =
                     option.Type == chunkType && !ComponentManager::HasComponent<MaterialComponent>(entity);
@@ -3078,6 +3086,347 @@ void ImGuiManager::DrawComponentInspector(EntityID entity)
         const auto before = CaptureEntity(entity);
         if (NiagaraScene::DrawInspector(entity))
         {
+            BeginUndoCapture(entity, before);
+        }
+    }
+
+    if (ComponentManager::HasComponent<ScriptComponent>(entity) &&
+        DrawRemovableComponentHeader(entity, ComponentType::SCRIPT, "UNA Script / スクリプト"))
+    {
+        const EntitySnapshot before = CaptureEntity(entity);
+        auto& script = ComponentManager::GetComponentUnchecked<ScriptComponent>(entity);
+        ScriptSystem::EnsureCompiled(entity, script, false);
+        bool changed = false;
+
+        changed |= EditorProps::Checkbox("有効", &script.Enabled);
+
+        if (ImGui::Button("UNA Code Space で開く", ImVec2(-1.0f, 30.0f)))
+        {
+            OpenEntityInUnaCodeSpace(entity);
+        }
+        ImGui::SetItemTooltip("シンタックスハイライト・エンジンAPI予測変換付きの専用コードエディターを開きます");
+
+        // Compile & runtime status summary
+        if (script.Runtime)
+        {
+            if (script.Runtime->HasCompileError)
+            {
+                ImGui::TextColored(ImVec4(0.95f, 0.42f, 0.44f, 1.0f), "状態: コンパイルエラー (%zu 件)",
+                                   script.Runtime->CompileDiagnostics.size());
+                if (!script.Runtime->CompileDiagnostics.empty())
+                {
+                    const auto& firstDiag = script.Runtime->CompileDiagnostics.front();
+                    ImGui::TextWrapped("行 %d: %s", firstDiag.Line, firstDiag.Message.c_str());
+                }
+            }
+            else if (script.Runtime->HasRuntimeError)
+            {
+                ImGui::TextColored(ImVec4(1.0f, 0.55f, 0.30f, 1.0f), "状態: 実行時エラー (行 %d)",
+                                   script.Runtime->RuntimeErrorLine);
+                ImGui::TextWrapped("%s", script.Runtime->RuntimeErrorMessage.c_str());
+            }
+            else if (script.Runtime->Program)
+            {
+                if (ProjectManager::IsPlaying())
+                {
+                    ImGui::TextColored(ImVec4(0.42f, 0.88f, 0.58f, 1.0f),
+                                       "状態: 実行中 (OnUpdate %.2f us / %zu 命令)",
+                                       script.Runtime->LastUpdateMicroseconds,
+                                       script.Runtime->Program->Instructions.size());
+                }
+                else
+                {
+                    ImGui::TextColored(ImVec4(0.42f, 0.88f, 0.58f, 1.0f),
+                                       "状態: コンパイル正常 (%.2f ms / %zu 命令)",
+                                       script.Runtime->LastCompileMilliseconds,
+                                       script.Runtime->Program->Instructions.size());
+                }
+            }
+        }
+
+        // .una Asset File link & drag-drop target
+        ImGui::SeparatorText("スクリプトファイル (.una)");
+        const string assetLabel =
+            script.AssetPath.empty() ? "インラインコード（シーン内に保存）" : script.AssetPath;
+        ImGui::TextWrapped("ソース: %s", assetLabel.c_str());
+
+        if (ImGui::Button(".una ファイルを選択...##UnaChoose"))
+        {
+            filesystem::path chosenPath;
+            if (ProceduralIO::OpenFileDialog(L"UNA Script (*.una)\0*.una\0", chosenPath))
+            {
+                string loadedCode;
+                string loadError;
+                if (ScriptSystem::LoadSourceFromFile(chosenPath, loadedCode, loadError))
+                {
+                    script.AssetPath = MakeRelativeAssetPath(chosenPath);
+                    script.SyncWithAsset = true;
+                    script.SourceCode = move(loadedCode);
+                    ScriptSystem::EnsureCompiled(entity, script, true);
+                    changed = true;
+                }
+                else
+                {
+                    AddLog("%s", loadError.c_str());
+                }
+            }
+        }
+        if (ImGui::BeginDragDropTarget())
+        {
+            if (const ImGuiPayload* payload = ImGui::AcceptDragDropPayload("ASSET_PATH"))
+            {
+                if (payload->Data && payload->DataSize > 0)
+                {
+                    const string droppedPath(static_cast<const char*>(payload->Data),
+                                             strnlen_s(static_cast<const char*>(payload->Data), payload->DataSize));
+                    const filesystem::path fsPath = filesystem::u8path(droppedPath);
+                    if (ScriptSystem::IsUnaScriptPath(fsPath))
+                    {
+                        string loadedCode;
+                        string loadError;
+                        if (ScriptSystem::LoadSourceFromFile(fsPath, loadedCode, loadError))
+                        {
+                            script.AssetPath = MakeRelativeAssetPath(fsPath);
+                            script.SyncWithAsset = true;
+                            script.SourceCode = move(loadedCode);
+                            ScriptSystem::EnsureCompiled(entity, script, true);
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            ImGui::EndDragDropTarget();
+        }
+
+        ImGui::SameLine();
+        if (ImGui::Button(".una へ書き出し...##UnaExport"))
+        {
+            filesystem::path savePath;
+            if (ProceduralIO::SaveFileDialog(L"UNA Script (*.una)\0*.una\0", L"una", L"NewScript.una", savePath))
+            {
+                string saveError;
+                if (ScriptSystem::SaveSourceToFile(savePath, script.SourceCode, saveError))
+                {
+                    script.AssetPath = MakeRelativeAssetPath(savePath);
+                    script.SyncWithAsset = true;
+                    changed = true;
+                }
+                else
+                {
+                    AddLog("%s", saveError.c_str());
+                }
+            }
+        }
+
+        if (!script.AssetPath.empty())
+        {
+            ImGui::SameLine();
+            if (ImGui::Button("リンク解除##UnaUnlink"))
+            {
+                script.AssetPath.clear();
+                script.SyncWithAsset = false;
+                changed = true;
+            }
+        }
+
+        if (ImGui::Button("テンプレートを選択...##UnaInspectorTemplates"))
+        {
+            ImGui::OpenPopup("UnaInspectorTemplatePopup");
+        }
+        if (ImGui::BeginPopup("UnaInspectorTemplatePopup"))
+        {
+            for (const auto& tmpl : Una::ApiCatalog::GetTemplates())
+            {
+                if (ImGui::MenuItem(tmpl.Title.c_str()))
+                {
+                    script.SourceCode = tmpl.Code;
+                    script.AssetPath.clear();
+                    script.SyncWithAsset = false;
+                    ScriptSystem::EnsureCompiled(entity, script, true);
+                    changed = true;
+                }
+            }
+            ImGui::EndPopup();
+        }
+
+        // Exposed @editable / public properties
+        if (script.Runtime && script.Runtime->Program && !script.Runtime->Program->EditableProperties.empty())
+        {
+            ImGui::SeparatorText("スクリプト公開プロパティ (@editable / public)");
+            const auto& editableProps = script.Runtime->Program->EditableProperties;
+            ScriptSystem::SyncEditablePropertyEntries(script, *script.Runtime->Program);
+
+            for (size_t propIdx = 0; propIdx < editableProps.size() && propIdx < script.Properties.size(); ++propIdx)
+            {
+                const auto& meta = editableProps[propIdx];
+                auto& val = script.Properties[propIdx];
+                bool propChanged = false;
+
+                ImGui::PushID(static_cast<int>(propIdx));
+                switch (meta.Type)
+                {
+                    case Una::ValueType::Bool:
+                        propChanged |= ImGui::Checkbox(EditorProps::RowLabel(meta.Name.c_str()).c_str(), &val.BoolValue);
+                        break;
+
+                    case Una::ValueType::Int:
+                    {
+                        int iv = val.IntValue;
+                        if (meta.HasRange)
+                        {
+                            if (ImGui::SliderInt(EditorProps::RowLabel(meta.Name.c_str()).c_str(), &iv,
+                                                 static_cast<int>(meta.MinValue), static_cast<int>(meta.MaxValue)))
+                            {
+                                val.IntValue = iv;
+                                propChanged = true;
+                            }
+                        }
+                        else if (ImGui::DragInt(EditorProps::RowLabel(meta.Name.c_str()).c_str(), &iv, 1.0f))
+                        {
+                            val.IntValue = iv;
+                            propChanged = true;
+                        }
+                        break;
+                    }
+
+                    case Una::ValueType::Float:
+                        if (meta.HasRange)
+                        {
+                            propChanged |= ImGui::SliderFloat(EditorProps::RowLabel(meta.Name.c_str()).c_str(),
+                                                              &val.VectorValue.x, meta.MinValue, meta.MaxValue, "%.3f");
+                        }
+                        else
+                        {
+                            propChanged |= ImGui::DragFloat(EditorProps::RowLabel(meta.Name.c_str()).c_str(),
+                                                            &val.VectorValue.x, 0.05f, 0.0f, 0.0f, "%.3f");
+                        }
+                        break;
+
+                    case Una::ValueType::Float2:
+                        propChanged |= ImGui::DragFloat2(EditorProps::RowLabel(meta.Name.c_str()).c_str(),
+                                                         &val.VectorValue.x, 0.05f);
+                        break;
+
+                    case Una::ValueType::Float3:
+                        if (meta.IsColor)
+                        {
+                            propChanged |= ImGui::ColorEdit3(EditorProps::RowLabel(meta.Name.c_str()).c_str(),
+                                                             &val.VectorValue.x);
+                        }
+                        else
+                        {
+                            propChanged |= ImGui::DragFloat3(EditorProps::RowLabel(meta.Name.c_str()).c_str(),
+                                                             &val.VectorValue.x, 0.05f);
+                        }
+                        break;
+
+                    case Una::ValueType::Float4:
+                        if (meta.IsColor)
+                        {
+                            propChanged |= ImGui::ColorEdit4(EditorProps::RowLabel(meta.Name.c_str()).c_str(),
+                                                             &val.VectorValue.x);
+                        }
+                        else
+                        {
+                            propChanged |= ImGui::DragFloat4(EditorProps::RowLabel(meta.Name.c_str()).c_str(),
+                                                             &val.VectorValue.x, 0.05f);
+                        }
+                        break;
+
+                    case Una::ValueType::String:
+                    {
+                        char textBuf[512]{};
+                        strncpy_s(textBuf, val.StringValue.c_str(), _TRUNCATE);
+                        if (ImGui::InputText(EditorProps::RowLabel(meta.Name.c_str()).c_str(), textBuf,
+                                             IM_ARRAYSIZE(textBuf)))
+                        {
+                            val.StringValue = textBuf;
+                            propChanged = true;
+                        }
+                        break;
+                    }
+
+                    case Una::ValueType::Entity:
+                    {
+                        string currentEntLabel = "なし (null)";
+                        if (val.EntityValue != g_kINVALID_ENTITY && Registry::IsAlive(val.EntityValue))
+                        {
+                            currentEntLabel = World::GetEntityName(val.EntityValue) + " (#" +
+                                              to_string(val.EntityValue) + ")";
+                        }
+                        if (ImGui::BeginCombo(EditorProps::RowLabel(meta.Name.c_str()).c_str(),
+                                              currentEntLabel.c_str()))
+                        {
+                            if (ImGui::Selectable("なし (null)", val.EntityValue == g_kINVALID_ENTITY))
+                            {
+                                val.EntityValue = g_kINVALID_ENTITY;
+                                propChanged = true;
+                            }
+                            const auto& allEntities = Registry::GetEntities();
+                            for (EntityID candidate = 0; candidate < static_cast<EntityID>(allEntities.size());
+                                 ++candidate)
+                            {
+                                if (!allEntities[candidate].IsAlive)
+                                {
+                                    continue;
+                                }
+                                const string cLabel =
+                                    World::GetEntityName(candidate) + " (#" + to_string(candidate) + ")";
+                                if (ImGui::Selectable(cLabel.c_str(), val.EntityValue == candidate))
+                                {
+                                    val.EntityValue = candidate;
+                                    propChanged = true;
+                                }
+                            }
+                            ImGui::EndCombo();
+                        }
+                        break;
+                    }
+
+                    default:
+                        break;
+                }
+                ImGui::PopID();
+
+                if (propChanged)
+                {
+                    Una::VirtualMachine::ApplyPropertyOverrides(*script.Runtime, script.Properties);
+                    changed = true;
+                }
+            }
+        }
+
+        // Inline quick code preview & edit
+        if (ImGui::TreeNode("クイックコード編集"))
+        {
+            if (script.SourceCode.capacity() < 2048)
+            {
+                script.SourceCode.reserve(2048);
+            }
+            const auto inlineResizeCallback = [](ImGuiInputTextCallbackData* cbData) -> int {
+                if (cbData->EventFlag == ImGuiInputTextFlags_CallbackResize)
+                {
+                    auto* str = static_cast<string*>(cbData->UserData);
+                    str->resize(static_cast<size_t>(cbData->BufTextLen));
+                    cbData->Buf = str->data();
+                }
+                return 0;
+            };
+            if (ImGui::InputTextMultiline("##UnaInlineQuickEdit", script.SourceCode.data(),
+                                          script.SourceCode.capacity() + 1, ImVec2(-1.0f, 180.0f),
+                                          ImGuiInputTextFlags_CallbackResize | ImGuiInputTextFlags_AllowTabInput,
+                                          inlineResizeCallback, &script.SourceCode))
+            {
+                ++script.Revision;
+                ScriptSystem::EnsureCompiled(entity, script, false);
+                changed = true;
+            }
+            ImGui::TreePop();
+        }
+
+        if (changed)
+        {
+            ++script.Revision;
             BeginUndoCapture(entity, before);
         }
     }

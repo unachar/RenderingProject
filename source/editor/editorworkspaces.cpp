@@ -1,5 +1,6 @@
 ﻿#include "pch.h"
 #include "niagarawindow.h"
+#include "unacodespacewindow.h"
 #include "imguimanager.h"
 #include "editorworkspace.h"
 #include "animationpreviewwindow.h"
@@ -46,6 +47,10 @@ void ImGuiManager::InitializeWorkspaces()
                                  "Animation Preview"});
         registry.RegisterWindow({"niagara", "Niagara（パーティクル）", "Niagara", &m_ShowNiagaraWindow,
                                  [] { NiagaraWindow::Draw(&m_ShowNiagaraWindow); }, kAuthoring, "Niagara Particles"});
+        registry.RegisterWindow({"una_codespace", "UNA Code Space（スクリプト）", "UNA Code Space",
+                                 &m_ShowUnaCodeSpaceWindow,
+                                 [] { UnaCodeSpaceWindow::Draw(&m_ShowUnaCodeSpaceWindow); }, kAuthoring,
+                                 "UNA Script Code Space Editor IntelliSense C++"});
         registry.RegisterWindow({"chemistry", "化学シミュレーション", "化学シミュレーション", &m_ShowChemistryWindow,
                                  DrawChemistryWindow, kAuthoring, "Science Chemistry Simulation NaCl Diffusion"});
         registry.RegisterWindow({"science_settings", "科学設定", "科学設定", &m_ShowScienceSettingsWindow,

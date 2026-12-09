@@ -82,6 +82,8 @@ class World
 
     static void RegisterName(EntityID entity, const string& name);
     static void UnregisterName(EntityID entity);
+    static EntityID FindEntityByName(const string& name);
+    static string GetEntityName(EntityID entity);
 
     static Entity CreateEntity()
     {

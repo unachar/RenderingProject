@@ -1,0 +1,32 @@
+// UNA Script Sample - Rotate & Float Behavior
+// コンポーネントにドラッグ＆ドロップ、またはダブルクリックで UNA Code Space で開けます。
+
+@editable(0.0f, 360.0f)
+float RotateSpeedDeg = 90.0f;
+
+@editable(0.0f, 5.0f)
+float BobAmplitude = 0.30f;
+
+@editable(0.1f, 10.0f)
+float BobFrequency = 2.0f;
+
+float3 m_StartPosition = float3(0.0f, 0.0f, 0.0f);
+
+void OnStart()
+{
+    if (auto tr = GetComponent<Transform>())
+    {
+        m_StartPosition = tr.Position;
+    }
+    Debug::Log("UNA Script started on: " + self.GetName());
+}
+
+void OnUpdate(float dt)
+{
+    if (auto tr = GetComponent<Transform>())
+    {
+        tr.RotateDegrees(float3(0.0f, RotateSpeedDeg * dt, 0.0f));
+        float offsetY = Math::Sin(World::GetTime() * BobFrequency) * BobAmplitude;
+        tr.Position = m_StartPosition + float3(0.0f, offsetY, 0.0f);
+    }
+}

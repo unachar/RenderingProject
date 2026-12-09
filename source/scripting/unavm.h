@@ -1,0 +1,96 @@
+#pragma once
+
+#include "unatypes.h"
+#include "unacompiler.h"
+#include "ecs.h"
+#include <cstdint>
+#include <deque>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace Una
+{
+    enum class ConsoleLogLevel : uint8_t
+    {
+        Info = 0,
+        Warning,
+        Error,
+    };
+
+    struct ConsoleLogEntry
+    {
+        ConsoleLogLevel Level = ConsoleLogLevel::Info;
+        float TimeSeconds = 0.0f;
+        uint32_t EntityId = UINT32_MAX;
+        std::string Message;
+    };
+
+    struct CallFrame
+    {
+        uint32_t ReturnIp = 0;
+        int32_t FunctionIndex = -1;
+        uint32_t FrameBase = 0;
+    };
+
+    struct ScriptRuntimeInstance
+    {
+        std::shared_ptr<CompiledProgram> Program;
+        uint64_t CompiledSourceHash = 0;
+        uint64_t PlaySession = 0;
+
+        std::vector<Value> Globals;
+        std::vector<std::string> StringPool;
+        std::vector<Value> Stack;
+        std::vector<CallFrame> CallFrames;
+
+        bool GlobalsInitialized = false;
+        bool Started = false;
+        bool HasCompileError = false;
+        bool HasRuntimeError = false;
+        int RuntimeErrorLine = 1;
+        std::string RuntimeErrorMessage;
+        std::vector<Diagnostic> CompileDiagnostics;
+
+        double LastCompileMilliseconds = 0.0;
+        double LastUpdateMicroseconds = 0.0;
+    };
+
+    class VirtualMachine
+    {
+      private:
+        inline static float s_PlayTimeSeconds = 0.0f;
+        inline static float s_CurrentDeltaTime = 1.0f / 60.0f;
+        inline static std::vector<EntityID> s_RuntimeSpawnedEntities;
+        inline static std::deque<ConsoleLogEntry> s_ConsoleLogs;
+
+      public:
+        static constexpr uint32_t kMaxInstructionsPerCall = 1000000;
+        static constexpr size_t kMaxCallDepth = 64;
+        static constexpr size_t kMaxConsoleLogs = 256;
+
+        static void ResetPlaySession();
+        static void AdvancePlayTime(float deltaTime);
+        static float GetPlayTimeSeconds();
+        static void DestroyRuntimeSpawnedEntities();
+
+        static void AppendConsoleLog(ConsoleLogLevel level, EntityID entity, const std::string& message);
+        static const std::deque<ConsoleLogEntry>& GetConsoleLogs();
+        static void ClearConsoleLogs();
+
+        static bool InitializeInstance(ScriptRuntimeInstance& instance, const std::shared_ptr<CompiledProgram>& program,
+                                       EntityID entity, const std::vector<SerializedPropertyValue>& propertyOverrides);
+
+        static void ApplyPropertyOverrides(ScriptRuntimeInstance& instance,
+                                           const std::vector<SerializedPropertyValue>& propertyOverrides);
+
+        static bool InvokeOnStart(ScriptRuntimeInstance& instance, EntityID entity);
+        static bool InvokeOnUpdate(ScriptRuntimeInstance& instance, EntityID entity, float deltaTime);
+        static bool InvokeOnDestroy(ScriptRuntimeInstance& instance, EntityID entity);
+
+        static bool ExecuteFunction(ScriptRuntimeInstance& instance, EntityID selfEntity, int32_t functionIndex,
+                                    const Value* args, size_t argCount, Value* outReturnValue = nullptr);
+
+        static std::string FormatValueToString(const ScriptRuntimeInstance& instance, const Value& value);
+    };
+}

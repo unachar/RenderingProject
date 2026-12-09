@@ -1,6 +1,8 @@
 #include "pch.h"
 #include "niagarawindow.h"
+#include "unacodespacewindow.h"
 #include "../effects/niagara.h"
+#include "../systems/scriptsystem.h"
 #include "editorpreferences.h"
 #include "editoricons.h"
 #include <chrono>
@@ -1945,6 +1947,20 @@ void ImGuiManager::CreateAssetFile(const filesystem::path& path)
         return;
     }
 
+    if (ScriptSystem::IsUnaScriptPath(path))
+    {
+        string error;
+        if (ScriptSystem::SaveSourceToFile(path, Una::ApiCatalog::MakeDefaultScriptCode(), error))
+        {
+            ShowUnaScriptAsset(path);
+        }
+        else
+        {
+            AddLog("UNAスクリプト作成失敗: %s", error.c_str());
+        }
+        return;
+    }
+
     if (AssetRegistry::Classify(path) == AssetType::Niagara)
     {
         string error;
@@ -2271,6 +2287,21 @@ void ImGuiManager::DrawAssetCreateMenuItems(const filesystem::path& directory)
         else
         {
             AddLog("Niagara作成失敗: %s", error.c_str());
+        }
+    }
+    if (ImGui::MenuItem("UNA スクリプト (.una)"))
+    {
+        const auto path = MakeUniqueAssetPath(directory, "NewScript", ".una");
+        string error;
+        if (ScriptSystem::SaveSourceToFile(path, Una::ApiCatalog::MakeDefaultScriptCode(), error))
+        {
+            m_SelectedAssetPath = path;
+            m_AssetBrowserRescan = true;
+            ShowUnaScriptAsset(path);
+        }
+        else
+        {
+            AddLog("UNAスクリプト作成失敗: %s", error.c_str());
         }
     }
     if (ImGui::MenuItem("シーン"))
@@ -2923,6 +2954,11 @@ void ImGuiManager::OpenAssetItem(const filesystem::path& path)
         RequestOpenScene(path); // 未保存なら確認ポップアップ
         return;
     }
+    if (ScriptSystem::IsUnaScriptPath(path))
+    {
+        ShowUnaScriptAsset(path);
+        return;
+    }
     if (AssetRegistry::Classify(path) == AssetType::Niagara)
     {
         ShowNiagaraAsset(path);
@@ -3127,5 +3163,17 @@ void ImGuiManager::ShowNiagaraAsset(const filesystem::path& path)
 {
     m_ShowNiagaraWindow = true;
     NiagaraWindow::Open(path);
+}
+
+void ImGuiManager::ShowUnaScriptAsset(const filesystem::path& path)
+{
+    m_ShowUnaCodeSpaceWindow = true;
+    UnaCodeSpaceWindow::OpenFile(path);
+}
+
+void ImGuiManager::OpenEntityInUnaCodeSpace(EntityID entity)
+{
+    m_ShowUnaCodeSpaceWindow = true;
+    UnaCodeSpaceWindow::OpenForEntity(entity);
 }
 

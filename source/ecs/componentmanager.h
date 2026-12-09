@@ -10,6 +10,7 @@
 #include "timelinecomponent.h"
 #include "proceduralcomponents.h"
 #include "effects/niagaracomponent.h"
+#include "scripting/scriptcomponent.h"
 #include "visibility/visibilitytypes.h"
 #include <cassert>
 #include <array>
@@ -793,6 +794,7 @@ inline const ComponentType ComponentType::PROCEDURAL_TERRAIN =
 inline const ComponentType ComponentType::PROCEDURAL_MOTION =
     ComponentTypeRegistry::GetType<ProceduralMotionComponent>();
 inline const ComponentType ComponentType::NIAGARA = ComponentTypeRegistry::GetType<NiagaraComponent>();
+inline const ComponentType ComponentType::SCRIPT = ComponentTypeRegistry::GetType<ScriptComponent>();
 
 class ComponentManager
 {

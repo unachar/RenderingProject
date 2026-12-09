@@ -315,6 +315,10 @@ namespace
         {
             return {"◷", "Timeline", IM_COL32(230, 140, 200, 255)};
         }
+        if (ComponentManager::HasComponent<ScriptComponent>(entity))
+        {
+            return {"<>", "UNA Script", IM_COL32(130, 220, 175, 255)};
+        }
         return {"○", "Empty", IM_COL32(150, 150, 150, 255)};
     }
 }
@@ -929,7 +933,8 @@ void ImGuiManager::DrawHierarchyWindow()
     // #5 種類で絞り込み（UE のアウトライナーのフィルター）
     static int typeFilter = 0;
     static const char* const kOutlinerTypes[] = {"すべて", "StaticMesh", "Skeletal", "Mesh",    "Light",
-                                                 "Sun",    "Camera",     "Terrain",  "Timeline", "Empty", "Niagara"};
+                                                 "Sun",    "Camera",     "Terrain",  "Timeline", "Empty",
+                                                 "Niagara", "UNA Script"};
     {
         const float comboWidth = 110.0f * EditorPreferences::Get().UiScale;
         ImGui::BeginChild("EntitySearchArea",
@@ -2376,6 +2381,7 @@ namespace
         VisitLiveComponent<PlaneChunkComponent>(archive, "planeChunks", entity);
         VisitLiveComponent<ProceduralMotionComponent>(archive, "motion", entity);
         VisitLiveComponent<NiagaraComponent>(archive, "niagara", entity);
+        VisitLiveComponent<ScriptComponent>(archive, "script", entity);
         VisitLiveComponent<Science::NaturalScienceComponent>(archive, "naturalScience", entity);
         VisitLiveComponent<MaterialComponent>(archive, "material", entity);
         VisitLiveComponent<AABBComponent>(archive, "aabb", entity);
@@ -2968,6 +2974,7 @@ void ImGuiManager::RestoreLoadedEntity(EntityID entity, Json::Value& record,
     SceneFile::Component(archive, "planeChunks", snapshot.HasPlaneChunk, snapshot.PlaneChunk);
     SceneFile::Component(archive, "motion", snapshot.HasProceduralMotion, snapshot.ProceduralMotion);
     SceneFile::Component(archive, "niagara", snapshot.HasNiagara, snapshot.Niagara);
+    SceneFile::Component(archive, "script", snapshot.HasScript, snapshot.Script);
     SceneFile::Component(archive, "naturalScience", snapshot.HasNaturalScience, snapshot.NaturalScience);
     SceneFile::Component(archive, "material", snapshot.HasMaterial, snapshot.Material);
     SceneFile::Component(archive, "aabb", snapshot.HasAabb, snapshot.Aabb);
@@ -4501,7 +4508,7 @@ const char* ImGuiManager::SceneComponentLabel(const string& key)
         {"name", "名前 / フォルダー"}, {"transform", "トランスフォーム"}, {"shader", "シェーダー"},
         {"staticModel", "スタティックモデル"}, {"animationModel", "アニメーションモデル"}, {"light", "ライト"},
         {"sun", "太陽光"}, {"terrain", "地形"}, {"planeChunks", "地形チャンク"}, {"motion", "プロシージャルモーション"},
-        {"niagara", "Niagara"}, {"naturalScience", "NaturalScience"}, {"material", "マテリアル"}, {"aabb", "AABB"}, {"sprite", "スプライト"},
+        {"niagara", "Niagara"}, {"script", "UNA スクリプト"}, {"naturalScience", "NaturalScience"}, {"material", "マテリアル"}, {"aabb", "AABB"}, {"sprite", "スプライト"},
         {"mesh", "メッシュ"}, {"meshVertices", "メッシュ頂点"}, {"camera", "カメラ"}, {"postProcess", "ポストプロセス"},
         {"input", "入力"}, {"move", "移動"}, {"physics", "物理"}, {"timeline", "タイムライン"}, {"obb", "OBB"},
         {"lod", "LOD"}, {"instancing", "インスタンシング"},

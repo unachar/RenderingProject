@@ -826,3 +826,61 @@ void PhysicsSystem::ResetSimulation()
     ClearRuntime();
     m_PlaySession = 0;
 }
+
+void PhysicsSystem::ApplyRuntimeVelocity(EntityID entity,
+                                         const DirectX::XMFLOAT3& linearVelocity,
+                                         const DirectX::XMFLOAT3& angularVelocity)
+{
+    if (!Registry::IsAlive(entity) || !ComponentManager::HasComponent<PhysicsComponent>(entity))
+    {
+        return;
+    }
+
+    auto& physics = ComponentManager::GetComponentUnchecked<PhysicsComponent>(entity);
+    physics.Velocity = linearVelocity;
+    physics.AngularVelocity = angularVelocity;
+
+    auto bodyIt = m_EntityBodies.find(entity);
+    if (bodyIt == m_EntityBodies.end())
+    {
+        return;
+    }
+
+    if (IPhysicsBackend* backend = GetBackend(bodyIt->second.Engine))
+    {
+        backend->SetBodyVelocity(bodyIt->second.Body, linearVelocity, angularVelocity);
+    }
+    if (ComponentManager::HasComponent<TransformComponent>(entity))
+    {
+        const auto& transform = ComponentManager::GetComponentUnchecked<TransformComponent>(entity);
+        bodyIt->second.SettingsHash = GetSettingsHash(physics, transform);
+    }
+}
+
+void PhysicsSystem::SyncRuntimeBodyTransform(EntityID entity)
+{
+    if (!Registry::IsAlive(entity) || !ComponentManager::HasComponent<PhysicsComponent>(entity) ||
+        !ComponentManager::HasComponent<TransformComponent>(entity))
+    {
+        return;
+    }
+
+    auto bodyIt = m_EntityBodies.find(entity);
+    if (bodyIt == m_EntityBodies.end())
+    {
+        return;
+    }
+
+    const auto& physics = ComponentManager::GetComponentUnchecked<PhysicsComponent>(entity);
+    const auto& transform = ComponentManager::GetComponentUnchecked<TransformComponent>(entity);
+    if (IPhysicsBackend* backend = GetBackend(bodyIt->second.Engine))
+    {
+        const XMMATRIX world = BuildEntityWorld(transform);
+        PhysicsTransform pose{};
+        XMStoreFloat3(&pose.Position, XMVector3Transform(XMLoadFloat3(&physics.ColliderCenter), world));
+        XMStoreFloat4(&pose.Rotation,
+                      XMQuaternionRotationRollPitchYaw(transform.Rotation.x, transform.Rotation.y, transform.Rotation.z));
+        backend->SetBodyTransform(bodyIt->second.Body, pose, true);
+    }
+    bodyIt->second.SettingsHash = GetSettingsHash(physics, transform);
+}

@@ -13,6 +13,9 @@
     <Filter Include="editor">
       <UniqueIdentifier>{7c0a9750-7900-4976-a5e5-0a3122e521e1}</UniqueIdentifier>
     </Filter>
+    <Filter Include="scripting">
+      <UniqueIdentifier>{b49c8174-3a1d-4e92-92ab-18c6f3e072a1}</UniqueIdentifier>
+    </Filter>
     <Filter Include="science">
       <UniqueIdentifier>{04bc3668-4010-49a8-95a2-868cec56765b}</UniqueIdentifier>
     </Filter>
@@ -2255,5 +2258,47 @@
     <ClInclude Include="shader\slang\NeuralModelLayout.h">
       <Filter>shader\slang</Filter>
     </ClInclude>
+    <ClInclude Include="source\scripting\unatypes.h">
+      <Filter>scripting</Filter>
+    </ClInclude>
+    <ClInclude Include="source\scripting\unaapi.h">
+      <Filter>scripting</Filter>
+    </ClInclude>
+    <ClInclude Include="source\scripting\unalexer.h">
+      <Filter>scripting</Filter>
+    </ClInclude>
+    <ClInclude Include="source\scripting\unacompiler.h">
+      <Filter>scripting</Filter>
+    </ClInclude>
+    <ClInclude Include="source\scripting\unavm.h">
+      <Filter>scripting</Filter>
+    </ClInclude>
+    <ClInclude Include="source\scripting\scriptcomponent.h">
+      <Filter>scripting</Filter>
+    </ClInclude>
+    <ClInclude Include="source\systems\scriptsystem.h">
+      <Filter>systems</Filter>
+    </ClInclude>
+    <ClInclude Include="source\editor\unacodespacewindow.h">
+      <Filter>editor</Filter>
+    </ClInclude>
+    <ClCompile Include="source\scripting\unaapi.cpp">
+      <Filter>scripting</Filter>
+    </ClCompile>
+    <ClCompile Include="source\scripting\unalexer.cpp">
+      <Filter>scripting</Filter>
+    </ClCompile>
+    <ClCompile Include="source\scripting\unacompiler.cpp">
+      <Filter>scripting</Filter>
+    </ClCompile>
+    <ClCompile Include="source\scripting\unavm.cpp">
+      <Filter>scripting</Filter>
+    </ClCompile>
+    <ClCompile Include="source\systems\scriptsystem.cpp">
+      <Filter>systems</Filter>
+    </ClCompile>
+    <ClCompile Include="source\editor\unacodespacewindow.cpp">
+      <Filter>editor</Filter>
+    </ClCompile>
   </ItemGroup>
 </Project>

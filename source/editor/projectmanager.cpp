@@ -5,6 +5,7 @@
 #include "animator.h"
 #include "camera.h"
 #include "timelinesystem.h"
+#include "scriptsystem.h"
 #include "gpuscene/gpuscenechanges.h"
 
 void ProjectManager::Init()
@@ -188,6 +189,7 @@ void ProjectManager::Play()
         s_PlaySession = 1;
     }
     s_State = ProjectPlayState::Playing;
+    ScriptSystem::OnBeginPlay();
     const EntityID gameCamera = Camera::GetGameCameraEntity();
     if (ComponentManager::HasComponent<CameraComponent>(gameCamera) &&
         ComponentManager::HasComponent<TransformComponent>(gameCamera))
@@ -208,6 +210,7 @@ void ProjectManager::Stop()
     {
         return;
     }
+    ScriptSystem::OnStopPlay();
     if (s_BeforeRestore)
     {
         s_BeforeRestore();

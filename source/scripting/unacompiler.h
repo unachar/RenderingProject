@@ -1,0 +1,190 @@
+#pragma once
+
+#include "unatypes.h"
+#include "unaapi.h"
+#include "unalexer.h"
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace Una
+{
+    enum class OpCode : uint8_t
+    {
+        Nop = 0,
+        PushConst,
+        Pop,
+        Dup,
+
+        LoadLocal,
+        StoreLocal,
+        LoadGlobal,
+        StoreGlobal,
+
+        PushSelf,
+        PushSelfTransform,
+
+        GetComponentSelf,
+        HasComponentSelf,
+        AddComponentSelf,
+
+        GetComponentEntity,
+        HasComponentEntity,
+        AddComponentEntity,
+
+        ConstructFloat2,
+        ConstructFloat3,
+        ConstructFloat4,
+
+        GetMemberField,
+        SetMemberField,
+        SetLocalVecElem,
+        SetGlobalVecElem,
+        SetCompVecElem,
+
+        IntToFloat,
+        FloatToInt,
+        ToBool,
+        ToString,
+
+        NegateInt,
+        NegateFloat,
+        NegateVector,
+        LogicalNot,
+
+        AddInt,
+        SubInt,
+        MulInt,
+        DivInt,
+        ModInt,
+
+        AddFloat,
+        SubFloat,
+        MulFloat,
+        DivFloat,
+        ModFloat,
+
+        AddVec,
+        SubVec,
+        MulVec,
+        DivVec,
+        MulVecScalar,
+        DivVecScalar,
+        MulScalarVec,
+
+        ConcatString,
+
+        EqInt,
+        NeqInt,
+        LtInt,
+        LeInt,
+        GtInt,
+        GeInt,
+
+        EqFloat,
+        NeqFloat,
+        LtFloat,
+        LeFloat,
+        GtFloat,
+        GeFloat,
+
+        EqBool,
+        NeqBool,
+        EqString,
+        NeqString,
+        EqHandle,
+        NeqHandle,
+        EqVec,
+        NeqVec,
+
+        Jump,
+        JumpIfFalse,
+        JumpIfTrue,
+        JumpIfFalsePeek,
+        JumpIfTruePeek,
+
+        CallUser,
+        CallBuiltinStatic,
+        CallBuiltinMethod,
+        Return,
+    };
+
+    struct Instruction
+    {
+        OpCode Op = OpCode::Nop;
+        uint8_t Flags = 0;
+        uint16_t OperandB = 0;
+        uint32_t OperandA = 0;
+        int32_t SourceLine = 1;
+    };
+
+    struct GlobalVariableInfo
+    {
+        std::string Name;
+        ValueType Type = ValueType::Float;
+        uint16_t Slot = 0;
+        bool IsConst = false;
+        bool IsEditable = false;
+    };
+
+    struct CompiledFunctionInfo
+    {
+        std::string Name;
+        ValueType ReturnType = ValueType::Void;
+        std::vector<ValueType> ParameterTypes;
+        std::vector<std::string> ParameterNames;
+        uint32_t EntryIp = 0;
+        uint16_t LocalSlotCount = 0;
+    };
+
+    struct CompiledProgram
+    {
+        std::vector<Instruction> Instructions;
+        std::vector<Value> Constants;
+        std::vector<std::string> StringLiterals;
+        std::vector<GlobalVariableInfo> Globals;
+        std::vector<EditablePropertyInfo> EditableProperties;
+        std::vector<CompiledFunctionInfo> Functions;
+
+        int32_t InitGlobalsFunctionIndex = -1;
+        int32_t OnStartFunctionIndex = -1;
+        int32_t OnUpdateFunctionIndex = -1;
+        bool OnUpdateTakesDeltaTime = false;
+        int32_t OnDestroyFunctionIndex = -1;
+
+        int32_t FindFunction(const std::string& name) const
+        {
+            for (size_t i = 0; i < Functions.size(); ++i)
+            {
+                if (Functions[i].Name == name)
+                {
+                    return static_cast<int32_t>(i);
+                }
+            }
+            return -1;
+        }
+    };
+
+    struct EditorSymbolInfo
+    {
+        std::string Name;
+        ValueType Type = ValueType::Void;
+        bool IsFunction = false;
+        std::string Signature;
+    };
+
+    class Compiler
+    {
+      public:
+        static bool Compile(const std::string& source, CompiledProgram& outProgram,
+                            std::vector<Diagnostic>& outDiagnostics);
+
+        // Editor IntelliSense helper: collects visible user variables/functions and resolves the
+        // ValueType of an expression immediately preceding a '.' at dotByteOffset.
+        static void CollectVisibleSymbols(const std::string& source, size_t cursorByteOffset,
+                                          std::vector<EditorSymbolInfo>& outSymbols);
+
+        static bool InferReceiverTypeBeforeDot(const std::string& source, size_t dotByteOffset,
+                                               ValueType& outReceiverType);
+    };
+}

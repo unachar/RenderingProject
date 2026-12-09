@@ -64,6 +64,7 @@ namespace
             MakeAccess<PhysicsComponent>("physics", "物理"),
             MakeAccess<ProceduralMotionComponent>("motion", "プロシージャルモーション"),
             MakeAccess<NiagaraComponent>("niagara", "Niagara"),
+            MakeAccess<ScriptComponent>("script", "UNA スクリプト"),
             MakeAccess<TimelineComponent>("timeline", "タイムライン"),
             MakeAccess<AABBComponent>("aabb", "AABB"),
             MakeAccess<PlaneChunkComponent>("planeChunks", "地形チャンク"),

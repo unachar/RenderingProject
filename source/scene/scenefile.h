@@ -1135,6 +1135,27 @@ namespace SceneFile
         }
     }
 
+    inline void Visit(Archive& a, ScriptComponent& c)
+    {
+        a("enabled", c.Enabled);
+        a("asset", c.AssetPath);
+        a("syncAsset", c.SyncWithAsset);
+        a("code", c.SourceCode);
+        a.Array("properties", c.Properties, [](Archive& s, Una::SerializedPropertyValue& prop) {
+            s("name", prop.Name);
+            s("type", prop.Type);
+            s("boolVal", prop.BoolValue);
+            s("intVal", prop.IntValue);
+            s.Entity("entityVal", prop.EntityValue);
+            s("vecVal", prop.VectorValue);
+            s("strVal", prop.StringValue);
+        });
+        if (a.Reading())
+        {
+            c.Runtime.reset();
+        }
+    }
+
     inline void VisitPart(Archive& a, MaterialPartParams& p)
     {
         a("metallic", p.Metallic);

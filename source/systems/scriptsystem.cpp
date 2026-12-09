@@ -1,0 +1,511 @@
+#include "pch.h"
+#include "scriptsystem.h"
+#include "componentmanager.h"
+#include "projectmanager.h"
+#include "world.h"
+#include <chrono>
+#include <cctype>
+#include <fstream>
+#include <sstream>
+
+namespace
+{
+    Una::SerializedPropertyValue MakeDefaultSerializedProperty(const Una::EditablePropertyInfo& info)
+    {
+        Una::SerializedPropertyValue entry{};
+        entry.Name = info.Name;
+        entry.Type = info.Type;
+        entry.BoolValue = info.DefaultValue.BoolValue;
+        entry.IntValue = info.DefaultValue.IntValue;
+        entry.EntityValue = info.DefaultValue.EntityValue;
+        entry.VectorValue = {info.DefaultValue.VectorValue[0], info.DefaultValue.VectorValue[1],
+                             info.DefaultValue.VectorValue[2], info.DefaultValue.VectorValue[3]};
+        entry.StringValue = info.DefaultString;
+        return entry;
+    }
+}
+
+void ScriptSystem::Init()
+{
+    m_LastPlaySession = 0;
+    m_WasPlaying = false;
+    Una::VirtualMachine::ResetPlaySession();
+}
+
+void ScriptSystem::Uninit()
+{
+    OnStopPlay();
+}
+
+void ScriptSystem::OnBeginPlay()
+{
+    Una::VirtualMachine::ResetPlaySession();
+    ComponentManager::ForEachComponent<ScriptComponent>([](EntityID, ScriptComponent& script) {
+        if (script.Runtime)
+        {
+            script.Runtime->Started = false;
+            script.Runtime->GlobalsInitialized = false;
+            script.Runtime->HasRuntimeError = false;
+            script.Runtime->RuntimeErrorMessage.clear();
+        }
+    });
+}
+
+void ScriptSystem::OnStopPlay()
+{
+    const std::vector<EntityID> scriptEntities = ComponentManager::GetDenseEntities<ScriptComponent>();
+    for (EntityID entity : scriptEntities)
+    {
+        if (!Registry::IsAlive(entity) || !ComponentManager::HasComponent<ScriptComponent>(entity))
+        {
+            continue;
+        }
+        auto& script = ComponentManager::GetComponentUnchecked<ScriptComponent>(entity);
+        if (script.Runtime && script.Runtime->Started)
+        {
+            Una::VirtualMachine::InvokeOnDestroy(*script.Runtime, entity);
+            script.Runtime->Started = false;
+            script.Runtime->GlobalsInitialized = false;
+            script.Runtime->HasRuntimeError = false;
+            script.Runtime->RuntimeErrorMessage.clear();
+        }
+    }
+    Una::VirtualMachine::DestroyRuntimeSpawnedEntities();
+    Una::VirtualMachine::ResetPlaySession();
+}
+
+uint64_t ScriptSystem::ComputeSourceHash(const std::string& code)
+{
+    uint64_t hash = 14695981039346656037ull;
+    for (unsigned char byte : code)
+    {
+        hash ^= static_cast<uint64_t>(byte);
+        hash *= 1099511628211ull;
+    }
+    if (hash == 0)
+    {
+        hash = 1;
+    }
+    return hash;
+}
+
+void ScriptSystem::SyncEditablePropertyEntries(ScriptComponent& component, const Una::CompiledProgram& program)
+{
+    std::vector<Una::SerializedPropertyValue> updated;
+    updated.reserve(program.EditableProperties.size());
+
+    for (const auto& prop : program.EditableProperties)
+    {
+        bool foundExisting = false;
+        for (const auto& existing : component.Properties)
+        {
+            if (existing.Name == prop.Name && existing.Type == prop.Type)
+            {
+                updated.push_back(existing);
+                foundExisting = true;
+                break;
+            }
+        }
+        if (!foundExisting)
+        {
+            updated.push_back(MakeDefaultSerializedProperty(prop));
+        }
+    }
+
+    component.Properties = std::move(updated);
+}
+
+bool ScriptSystem::EnsureCompiled(EntityID entity, ScriptComponent& component, bool forceRecompile)
+{
+    if (!component.Runtime)
+    {
+        component.Runtime = std::make_shared<Una::ScriptRuntimeInstance>();
+    }
+    Una::ScriptRuntimeInstance& runtime = *component.Runtime;
+
+    if (component.SyncWithAsset && !component.AssetPath.empty() && (forceRecompile || runtime.CompiledSourceHash == 0))
+    {
+        std::string loadedCode;
+        std::string loadError;
+        if (LoadSourceFromFile(std::filesystem::u8path(component.AssetPath), loadedCode, loadError))
+        {
+            component.SourceCode = std::move(loadedCode);
+        }
+    }
+
+    const uint64_t currentHash = ComputeSourceHash(component.SourceCode);
+    if (!forceRecompile && runtime.CompiledSourceHash == currentHash &&
+        (runtime.Program != nullptr || runtime.HasCompileError))
+    {
+        return !runtime.HasCompileError;
+    }
+
+    const auto compileBegin = std::chrono::steady_clock::now();
+    auto compiled = std::make_shared<Una::CompiledProgram>();
+    runtime.CompileDiagnostics.clear();
+    const bool success = Una::Compiler::Compile(component.SourceCode, *compiled, runtime.CompileDiagnostics);
+    const auto compileEnd = std::chrono::steady_clock::now();
+
+    runtime.LastCompileMilliseconds = std::chrono::duration<double, std::milli>(compileEnd - compileBegin).count();
+    runtime.CompiledSourceHash = currentHash;
+    runtime.HasCompileError = !success;
+    runtime.HasRuntimeError = false;
+    runtime.RuntimeErrorMessage.clear();
+    runtime.Started = false;
+    runtime.GlobalsInitialized = false;
+
+    if (!success)
+    {
+        runtime.Program.reset();
+        return false;
+    }
+
+    SyncEditablePropertyEntries(component, *compiled);
+    Una::VirtualMachine::InitializeInstance(runtime, compiled, entity, component.Properties);
+    return true;
+}
+
+void ScriptSystem::Update()
+{
+    const bool isPlaying = ProjectManager::IsPlaying();
+    if (!isPlaying)
+    {
+        if (m_WasPlaying)
+        {
+            OnStopPlay();
+            m_WasPlaying = false;
+        }
+        return;
+    }
+
+    const uint64_t currentSession = ProjectManager::GetPlaySession();
+    if (!m_WasPlaying || currentSession != m_LastPlaySession)
+    {
+        m_WasPlaying = true;
+        m_LastPlaySession = currentSession;
+        OnBeginPlay();
+    }
+
+    if (!ProjectManager::IsSimulationRunning())
+    {
+        // Paused state: keep runtime state intact without stepping OnUpdate
+        return;
+    }
+
+    const float deltaTime = World::GetDeltaTime();
+    Una::VirtualMachine::AdvancePlayTime(deltaTime);
+
+    // Copy entity list before iterating so scripts calling CreateEntity / DestroyEntity remain iterator-safe
+    const std::vector<EntityID> entities = ComponentManager::GetDenseEntities<ScriptComponent>();
+    for (EntityID entity : entities)
+    {
+        if (!Registry::IsAlive(entity) || !ComponentManager::HasComponent<ScriptComponent>(entity))
+        {
+            continue;
+        }
+
+        auto& script = ComponentManager::GetComponentUnchecked<ScriptComponent>(entity);
+        if (!script.Enabled)
+        {
+            continue;
+        }
+
+        if (!EnsureCompiled(entity, script, false))
+        {
+            continue;
+        }
+
+        Una::ScriptRuntimeInstance& runtime = *script.Runtime;
+        if (runtime.HasRuntimeError)
+        {
+            continue;
+        }
+
+        if (!runtime.GlobalsInitialized)
+        {
+            if (!Una::VirtualMachine::InitializeInstance(runtime, runtime.Program, entity, script.Properties))
+            {
+                continue;
+            }
+        }
+
+        if (!runtime.Started)
+        {
+            if (!Una::VirtualMachine::InvokeOnStart(runtime, entity))
+            {
+                continue;
+            }
+            if (!Registry::IsAlive(entity))
+            {
+                continue;
+            }
+        }
+
+        Una::VirtualMachine::InvokeOnUpdate(runtime, entity, deltaTime);
+    }
+}
+
+bool ScriptSystem::IsUnaScriptPath(const std::filesystem::path& path)
+{
+    std::string ext = path.extension().string();
+    for (char& ch : ext)
+    {
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    }
+    return ext == ".una";
+}
+
+bool ScriptSystem::LoadSourceFromFile(const std::filesystem::path& path, std::string& outCode, std::string& outError)
+{
+    outError.clear();
+    std::ifstream file(path, std::ios::binary);
+    if (!file.is_open())
+    {
+        outError = "UNA スクリプトファイルを開けません: " + path.generic_string();
+        return false;
+    }
+
+    std::ostringstream buffer;
+    buffer << file.rdbuf();
+    outCode = buffer.str();
+
+    // Strip UTF-8 BOM if present, and normalize CRLF -> LF for ImGui multiline editing
+    if (outCode.size() >= 3 && static_cast<unsigned char>(outCode[0]) == 0xEF &&
+        static_cast<unsigned char>(outCode[1]) == 0xBB && static_cast<unsigned char>(outCode[2]) == 0xBF)
+    {
+        outCode.erase(0, 3);
+    }
+
+    std::string normalized;
+    normalized.reserve(outCode.size());
+    for (size_t i = 0; i < outCode.size(); ++i)
+    {
+        if (outCode[i] == '\r')
+        {
+            continue;
+        }
+        normalized.push_back(outCode[i]);
+    }
+    outCode = std::move(normalized);
+    return true;
+}
+
+bool ScriptSystem::SaveSourceToFile(const std::filesystem::path& path, const std::string& code, std::string& outError)
+{
+    outError.clear();
+    std::error_code dirError;
+    if (path.has_parent_path())
+    {
+        std::filesystem::create_directories(path.parent_path(), dirError);
+    }
+
+    std::ofstream file(path, std::ios::binary | std::ios::trunc);
+    if (!file.is_open())
+    {
+        outError = "UNA スクリプトファイルを保存できません: " + path.generic_string();
+        return false;
+    }
+    file.write(code.data(), static_cast<std::streamsize>(code.size()));
+    if (!file.good())
+    {
+        outError = "UNA スクリプトファイルの書き込み中にエラーが発生しました";
+        return false;
+    }
+    return true;
+}
+
+bool ScriptSystem::RunSelfTests(std::string& outReport)
+{
+    std::ostringstream report;
+    bool allPassed = true;
+
+    auto check = [&](bool condition, const char* label) {
+        if (condition)
+        {
+            report << "[PASS] " << label << "\n";
+        }
+        else
+        {
+            report << "[FAIL] " << label << "\n";
+            allPassed = false;
+        }
+    };
+
+    // Test 1: C++ grammar, functions, loops, vectors, @editable extraction, and Verse-style GetComponent
+    const std::string testCode = "@editable(0.0f, 100.0f)\n"
+                                 "float Speed = 10.0f;\n"
+                                 "public float3 Offset = float3(1.0f, 2.0f, 3.0f);\n"
+                                 "int m_Counter = 0;\n"
+                                 "\n"
+                                 "float ComputeStep(float dt, int count)\n"
+                                 "{\n"
+                                 "    float sum = 0.0f;\n"
+                                 "    for (int i = 0; i < count; ++i)\n"
+                                 "    {\n"
+                                 "        sum += dt * float(i + 1);\n"
+                                 "    }\n"
+                                 "    return sum;\n"
+                                 "}\n"
+                                 "\n"
+                                 "void OnStart()\n"
+                                 "{\n"
+                                 "    m_Counter = 5;\n"
+                                 "    if (auto tr = GetComponent<Transform>())\n"
+                                 "    {\n"
+                                 "        tr.Position = Offset;\n"
+                                 "    }\n"
+                                 "    if (auto missingLight = GetComponent<Light>())\n"
+                                 "    {\n"
+                                 "        missingLight.Intensity = 99.0f;\n"
+                                 "    }\n"
+                                 "}\n"
+                                 "\n"
+                                 "void OnUpdate(float dt)\n"
+                                 "{\n"
+                                 "    float delta = ComputeStep(dt, 3);\n"
+                                 "    transform.Position.y += Speed * delta;\n"
+                                 "    m_Counter++;\n"
+                                 "}\n";
+
+    auto compiled = std::make_shared<Una::CompiledProgram>();
+    std::vector<Una::Diagnostic> diagnostics;
+    const bool compiledOk = Una::Compiler::Compile(testCode, *compiled, diagnostics);
+    check(compiledOk && diagnostics.empty(), "Compile C++ + Verse optional GetComponent + @editable");
+    check(compiled->EditableProperties.size() == 2, "Extract @editable and public properties");
+
+    if (compiledOk)
+    {
+        Entity testEntity = World::CreateEntity();
+        testEntity.Add<NameComponent>().Add<TransformComponent>();
+        testEntity.SetName("__UnaSelfTestEntity");
+
+        Una::ScriptRuntimeInstance instance{};
+        std::vector<Una::SerializedPropertyValue> overrides;
+        Una::SerializedPropertyValue speedOverride{};
+        speedOverride.Name = "Speed";
+        speedOverride.Type = Una::ValueType::Float;
+        speedOverride.VectorValue.x = 20.0f;
+        overrides.push_back(speedOverride);
+
+        const bool initOk = Una::VirtualMachine::InitializeInstance(instance, compiled, testEntity.GetID(), overrides);
+        check(initOk, "VM InitializeInstance & property override injection");
+
+        const bool startOk = Una::VirtualMachine::InvokeOnStart(instance, testEntity.GetID());
+        check(startOk && !instance.HasRuntimeError, "VM InvokeOnStart with optional missing component skipped safely");
+
+        const auto& trAfterStart = testEntity.Get<TransformComponent>();
+        check(std::fabs(trAfterStart.Position.x - 1.0f) < 0.001f &&
+                  std::fabs(trAfterStart.Position.y - 2.0f) < 0.001f &&
+                  std::fabs(trAfterStart.Position.z - 3.0f) < 0.001f,
+              "GetComponent<Transform>() position write");
+
+        const bool updateOk = Una::VirtualMachine::InvokeOnUpdate(instance, testEntity.GetID(), 0.5f);
+        // ComputeStep(0.5, 3) = 0.5*(1 + 2 + 3) = 3.0; Position.y = 2.0 + 20.0 * 3.0 = 62.0
+        const auto& trAfterUpdate = testEntity.Get<TransformComponent>();
+        check(updateOk && std::fabs(trAfterUpdate.Position.y - 62.0f) < 0.01f,
+              "VM InvokeOnUpdate direct component vector element += mutation");
+
+        // Test IntelliSense receiver inference
+        const std::string completionProbe = "void OnUpdate(float dt) { if (auto rb = GetComponent<Physics>()) { rb.";
+        Una::ValueType inferredType = Una::ValueType::Void;
+        const bool inferredOk =
+            Una::Compiler::InferReceiverTypeBeforeDot(completionProbe, completionProbe.size() - 1, inferredType);
+        check(inferredOk && inferredType == Una::ValueType::Physics,
+              "IntelliSense InferReceiverTypeBeforeDot for `auto rb = GetComponent<Physics>()`");
+
+        World::DestroyEntity(testEntity);
+    }
+
+    // Test 2: All built-in templates compile cleanly without errors
+    for (const auto& tmpl : Una::ApiCatalog::GetTemplates())
+    {
+        Una::CompiledProgram tmplProg{};
+        std::vector<Una::Diagnostic> tmplDiags;
+        const bool ok = Una::Compiler::Compile(tmpl.Code, tmplProg, tmplDiags);
+        check(ok && tmplDiags.empty(), ("Template compile: " + tmpl.Title).c_str());
+    }
+
+    // Test 3: C++ class wrapper, cross-entity FindEntity + Light GetComponent, Play/Update/Stop restoration
+    {
+        Entity targetLightEnt = World::CreateEntity();
+        targetLightEnt.Add<NameComponent>().Add<TransformComponent>().Add<LightComponent>();
+        targetLightEnt.SetName("__UnaTargetLight");
+        targetLightEnt.Get<LightComponent>().Intensity = 1.5f;
+
+        Entity actorEnt = World::CreateEntity();
+        actorEnt.Add<NameComponent>().Add<TransformComponent>().Add<ScriptComponent>();
+        actorEnt.SetName("__UnaActor");
+        actorEnt.Get<TransformComponent>().Position = {10.0f, 0.0f, 0.0f};
+
+        auto& scriptComp = actorEnt.Get<ScriptComponent>();
+        scriptComp.SourceCode = "class LampController\n"
+                                "{\n"
+                                "public:\n"
+                                "    float TargetIntensity = 8.0f;\n"
+                                "\n"
+                                "    void OnStart()\n"
+                                "    {\n"
+                                "        Entity spawned = World::CreateEntity(\"__UnaTempSpawned\");\n"
+                                "        Entity lamp = World::FindEntity(\"__UnaTargetLight\");\n"
+                                "        if (lamp.IsValid())\n"
+                                "        {\n"
+                                "            if (auto lt = lamp.GetComponent<Light>())\n"
+                                "            {\n"
+                                "                lt.Intensity = TargetIntensity;\n"
+                                "            }\n"
+                                "        }\n"
+                                "    }\n"
+                                "\n"
+                                "    void OnUpdate(float dt)\n"
+                                "    {\n"
+                                "        transform.Translate(float3(4.0f * dt, 0.0f, 0.0f));\n"
+                                "    }\n"
+                                "};\n";
+
+        ScriptSystem scriptSys{};
+        scriptSys.Init();
+
+        ProjectManager::Play();
+        scriptSys.Update(); // Frame 1: runs OnStart + OnUpdate
+
+        const EntityID spawnedDuringPlay = World::FindEntityByName("__UnaTempSpawned");
+        check(spawnedDuringPlay != g_kINVALID_ENTITY && Registry::IsAlive(spawnedDuringPlay),
+              "World::CreateEntity spawns entity during Play");
+        check(std::fabs(targetLightEnt.Get<LightComponent>().Intensity - 8.0f) < 0.01f,
+              "Cross-entity World::FindEntity + entity.GetComponent<Light>() mutation");
+        check(actorEnt.Get<TransformComponent>().Position.x > 10.0f,
+              "Play mode ScriptComponent moves attached entity Transform");
+
+        ProjectManager::Stop();
+        check(!Registry::IsAlive(spawnedDuringPlay), "ProjectManager::Stop cleans up runtime-spawned entities");
+        check(std::fabs(actorEnt.Get<TransformComponent>().Position.x - 10.0f) < 0.001f,
+              "ProjectManager::Stop restores pre-Play entity Transform");
+        check(std::fabs(targetLightEnt.Get<LightComponent>().Intensity - 1.5f) < 0.001f,
+              "ProjectManager::Stop restores pre-Play Light intensity");
+
+        World::DestroyEntity(actorEnt);
+        World::DestroyEntity(targetLightEnt);
+    }
+
+    // Test 4: Infinite loop protection halts script safely without freezing engine
+    {
+        Una::CompiledProgram infProg{};
+        std::vector<Una::Diagnostic> infDiags;
+        const bool infCompiled = Una::Compiler::Compile("void OnStart() { while (true) {} }", infProg, infDiags);
+        check(infCompiled, "Compile infinite loop guard test");
+        if (infCompiled)
+        {
+            Entity guardEnt = World::CreateEntity();
+            guardEnt.Add<NameComponent>().Add<TransformComponent>();
+            Una::ScriptRuntimeInstance guardInst{};
+            Una::VirtualMachine::InitializeInstance(guardInst, std::make_shared<Una::CompiledProgram>(infProg),
+                                                    guardEnt.GetID(), {});
+            const bool halted = !Una::VirtualMachine::InvokeOnStart(guardInst, guardEnt.GetID());
+            check(halted && guardInst.HasRuntimeError, "VM instruction budget safely halts infinite loop");
+            World::DestroyEntity(guardEnt);
+        }
+    }
+
+    outReport = report.str();
+    return allPassed;
+}

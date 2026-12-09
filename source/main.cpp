@@ -22,6 +22,9 @@
 #include "materialgraphshader.h"
 #include "assetthumbnailmanager.h"
 #include "startupsplash.h"
+#include "projectmanager.h"
+#include "world.h"
+#include "systems/scriptsystem.h"
 #include <chrono>
 
 extern "C"
@@ -208,6 +211,24 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow)
         SetCurrentDirectoryW(runtimeRoot.c_str());
     }
     filesystem::create_directories("Data/Logs");
+    {
+        char unaSmokeValue[8]{};
+        if (GetEnvironmentVariableA("DX12_UNA_SMOKE_TEST", unaSmokeValue, sizeof(unaSmokeValue)) > 0 &&
+            atoi(unaSmokeValue) != 0)
+        {
+            World::Init();
+            ProjectManager::Init();
+            World::Update();
+            std::string unaReport;
+            const bool unaPassed = ScriptSystem::RunSelfTests(unaReport);
+            std::ofstream logFile("Data/Logs/una_smoke_test.log", std::ios::binary | std::ios::trunc);
+            if (logFile.is_open())
+            {
+                logFile << (unaPassed ? "UNA_SMOKE_RESULT: PASS\n" : "UNA_SMOKE_RESULT: FAIL\n") << unaReport;
+            }
+            return unaPassed ? 0 : 1;
+        }
+    }
     CachePaths::Initialize();
     WriteGraphicsLog("Step: WinMain begin\n");
     StartupSplash splash(hInstance, !automatedRun);

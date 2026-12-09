@@ -124,4 +124,8 @@ class PhysicsSystem final : public SystemBase
     bool IsBackendAvailable(PhysicsEngine engine) const;
     const char* GetBackendName(PhysicsEngine engine) const;
     void ResetSimulation();
+    void ApplyRuntimeVelocity(EntityID entity,
+                              const DirectX::XMFLOAT3& linearVelocity,
+                              const DirectX::XMFLOAT3& angularVelocity);
+    void SyncRuntimeBodyTransform(EntityID entity);
 };

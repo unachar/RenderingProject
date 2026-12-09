@@ -8,6 +8,7 @@
 #include "world.h"
 
 #include "inputsystem.h"
+#include "scriptsystem.h"
 #include "transformsystem.h"
 #include "movementsystem.h"
 #include "timelinesystem.h"
@@ -37,6 +38,7 @@ bool SystemManager::Init()
     };
 
     addSystem(make_unique<InputSystem>());
+    addSystem(make_unique<ScriptSystem>());
     addSystem(make_unique<MovementSystem>());
     addSystem(make_unique<CameraControlSystem>());
     addSystem(make_unique<PostProcessInputSystem>());

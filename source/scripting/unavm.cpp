@@ -1,0 +1,2355 @@
+#include "pch.h"
+#include "unavm.h"
+#include "componentmanager.h"
+#include "world.h"
+#include "input.h"
+#include "systemmanager.h"
+#include "physicssystem.h"
+#include "imguimanager.h"
+#include "editorwidgets.h"
+#include "rendering/gpuscene/gpuscenechanges.h"
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+
+namespace Una
+{
+    namespace
+    {
+        constexpr float kRadToDegFactor = 57.295779513f;
+        constexpr float kDegToRadFactor = 0.0174532925f;
+
+        bool EntityHasUnaComponent(EntityID entity, ValueType componentType)
+        {
+            if (!Registry::IsAlive(entity))
+            {
+                return false;
+            }
+            switch (componentType)
+            {
+                case ValueType::Transform:
+                    return ComponentManager::HasComponent<TransformComponent>(entity);
+
+                case ValueType::Physics:
+                    return ComponentManager::HasComponent<PhysicsComponent>(entity);
+
+                case ValueType::Light:
+                    return ComponentManager::HasComponent<LightComponent>(entity);
+
+                case ValueType::Material:
+                    return ComponentManager::HasComponent<MaterialComponent>(entity);
+
+                case ValueType::Camera:
+                    return ComponentManager::HasComponent<CameraComponent>(entity);
+
+                case ValueType::Move:
+                    return ComponentManager::HasComponent<MoveComponent>(entity);
+
+                case ValueType::AnimationModel:
+                    return ComponentManager::HasComponent<AnimationModelComponent>(entity);
+
+                default:
+                    return false;
+            }
+        }
+
+        bool AddUnaComponentToEntity(EntityID entity, ValueType componentType)
+        {
+            if (!Registry::IsAlive(entity))
+            {
+                return false;
+            }
+            switch (componentType)
+            {
+                case ValueType::Transform:
+                    ComponentManager::AddComponent(entity, ComponentType::TRANSFORM);
+                    return true;
+
+                case ValueType::Physics:
+                    ComponentManager::AddComponent(entity, ComponentType::PHYSICS);
+                    ComponentManager::GetComponentUnchecked<PhysicsComponent>(entity).UsePhysics = true;
+                    return true;
+
+                case ValueType::Light:
+                    ComponentManager::AddComponent(entity, ComponentType::LIGHT);
+                    return true;
+
+                case ValueType::Material:
+                    ComponentManager::AddComponent(entity, ComponentType::MATERIAL);
+                    return true;
+
+                case ValueType::Camera:
+                    ComponentManager::AddComponent(entity, ComponentType::CAMERA);
+                    return true;
+
+                case ValueType::Move:
+                    ComponentManager::AddComponent(entity, ComponentType::MOVE);
+                    return true;
+
+                case ValueType::AnimationModel:
+                    ComponentManager::AddComponent(entity, ComponentType::ANIMATION_MODEL);
+                    return true;
+
+                default:
+                    return false;
+            }
+        }
+
+        bool IsValueTruthy(const Value& val)
+        {
+            switch (val.Type)
+            {
+                case ValueType::Bool:
+                    return val.BoolValue;
+
+                case ValueType::Int:
+                    return val.IntValue != 0;
+
+                case ValueType::Float:
+                    return val.VectorValue[0] != 0.0f;
+
+                case ValueType::Entity:
+                    return val.EntityValue != g_kINVALID_ENTITY && Registry::IsAlive(val.EntityValue);
+
+                default:
+                    if (IsComponentHandleType(val.Type))
+                    {
+                        return val.IntValue != 0 && val.EntityValue != g_kINVALID_ENTITY &&
+                               EntityHasUnaComponent(val.EntityValue, val.Type);
+                    }
+                    return false;
+            }
+        }
+
+        int32_t AllocateTransientString(ScriptRuntimeInstance& instance, std::string text)
+        {
+            const int32_t idx = static_cast<int32_t>(instance.StringPool.size());
+            instance.StringPool.push_back(std::move(text));
+            return idx;
+        }
+
+        const std::string& GetStringFromPool(const ScriptRuntimeInstance& instance, int32_t index)
+        {
+            static const std::string kEmpty;
+            if (index < 0 || static_cast<size_t>(index) >= instance.StringPool.size())
+            {
+                return kEmpty;
+            }
+            return instance.StringPool[static_cast<size_t>(index)];
+        }
+
+        void CompactTransientStringsIfNeeded(ScriptRuntimeInstance& instance)
+        {
+            if (!instance.Program)
+            {
+                return;
+            }
+            const size_t literalCount = instance.Program->StringLiterals.size();
+            if (instance.StringPool.size() <= literalCount + 128)
+            {
+                return;
+            }
+
+            std::vector<std::string> compacted(instance.Program->StringLiterals.begin(),
+                                               instance.Program->StringLiterals.end());
+            for (Value& globalVal : instance.Globals)
+            {
+                if (globalVal.Type == ValueType::String && globalVal.IntValue >= static_cast<int32_t>(literalCount))
+                {
+                    const std::string preserved = GetStringFromPool(instance, globalVal.IntValue);
+                    globalVal.IntValue = static_cast<int32_t>(compacted.size());
+                    compacted.push_back(preserved);
+                }
+            }
+            instance.StringPool = std::move(compacted);
+        }
+
+        void SyncTransformMutation(EntityID entity, TransformComponent& transform)
+        {
+            transform.IsDirty = true;
+            GpuSceneChanges::Notify(entity);
+            if (ComponentManager::HasComponent<PhysicsComponent>(entity))
+            {
+                if (PhysicsSystem* physicsSystem = SystemManager::GetSystem<PhysicsSystem>())
+                {
+                    physicsSystem->SyncRuntimeBodyTransform(entity);
+                }
+            }
+        }
+
+        bool ReadComponentField(ScriptRuntimeInstance& instance, const Value& owner, BuiltinFieldId fieldId,
+                                Value& outResult, std::string& outError)
+        {
+            if (IsVectorType(owner.Type))
+            {
+                switch (fieldId)
+                {
+                    case BuiltinFieldId::Vector_X:
+                        outResult = Value::MakeFloat(owner.VectorValue[0]);
+                        return true;
+
+                    case BuiltinFieldId::Vector_Y:
+                        outResult = Value::MakeFloat(owner.VectorValue[1]);
+                        return true;
+
+                    case BuiltinFieldId::Vector_Z:
+                        outResult = Value::MakeFloat(owner.VectorValue[2]);
+                        return true;
+
+                    case BuiltinFieldId::Vector_W:
+                        outResult = Value::MakeFloat(owner.VectorValue[3]);
+                        return true;
+
+                    default:
+                        break;
+                }
+            }
+
+            const EntityID entity = owner.EntityValue;
+            if (!IsComponentHandleType(owner.Type) || owner.IntValue == 0 || !EntityHasUnaComponent(entity, owner.Type))
+            {
+                outError = std::string(GetValueTypeName(owner.Type)) +
+                           " コンポーネントが存在しないオブジェクトにアクセスしました（if (auto c = GetComponent<" +
+                           GetValueTypeName(owner.Type) + ">()) で確認してください）";
+                return false;
+            }
+
+            switch (fieldId)
+            {
+                // Transform
+                case BuiltinFieldId::Transform_Position: {
+                    const auto& tr = ComponentManager::GetComponentUnchecked<TransformComponent>(entity);
+                    outResult = Value::MakeFloat3(tr.Position.x, tr.Position.y, tr.Position.z);
+                    return true;
+                }
+
+                case BuiltinFieldId::Transform_Rotation: {
+                    const auto& tr = ComponentManager::GetComponentUnchecked<TransformComponent>(entity);
+                    outResult = Value::MakeFloat3(tr.Rotation.x, tr.Rotation.y, tr.Rotation.z);
+                    return true;
+                }
+
+                case BuiltinFieldId::Transform_EulerDegrees: {
+                    const auto& tr = ComponentManager::GetComponentUnchecked<TransformComponent>(entity);
+                    outResult = Value::MakeFloat3(tr.Rotation.x * kRadToDegFactor, tr.Rotation.y * kRadToDegFactor,
+                                                  tr.Rotation.z * kRadToDegFactor);
+                    return true;
+                }
+
+                case BuiltinFieldId::Transform_Scale: {
+                    const auto& tr = ComponentManager::GetComponentUnchecked<TransformComponent>(entity);
+                    outResult = Value::MakeFloat3(tr.Scale.x, tr.Scale.y, tr.Scale.z);
+                    return true;
+                }
+
+                // Physics
+                case BuiltinFieldId::Physics_UsePhysics:
+                    outResult =
+                        Value::MakeBool(ComponentManager::GetComponentUnchecked<PhysicsComponent>(entity).UsePhysics);
+                    return true;
+
+                case BuiltinFieldId::Physics_Velocity: {
+                    const auto& ph = ComponentManager::GetComponentUnchecked<PhysicsComponent>(entity);
+                    outResult = Value::MakeFloat3(ph.Velocity.x, ph.Velocity.y, ph.Velocity.z);
+                    return true;
+                }
+
+                case BuiltinFieldId::Physics_AngularVelocity: {
+                    const auto& ph = ComponentManager::GetComponentUnchecked<PhysicsComponent>(entity);
+                    outResult = Value::MakeFloat3(ph.AngularVelocity.x, ph.AngularVelocity.y, ph.AngularVelocity.z);
+                    return true;
+                }
+
+                case BuiltinFieldId::Physics_Mass:
+                    outResult =
+                        Value::MakeFloat(ComponentManager::GetComponentUnchecked<PhysicsComponent>(entity).Mass);
+                    return true;
+
+                case BuiltinFieldId::Physics_Friction:
+                    outResult =
+                        Value::MakeFloat(ComponentManager::GetComponentUnchecked<PhysicsComponent>(entity).Friction);
+                    return true;
+
+                case BuiltinFieldId::Physics_Restitution:
+                    outResult =
+                        Value::MakeFloat(ComponentManager::GetComponentUnchecked<PhysicsComponent>(entity).Restitution);
+                    return true;
+
+                case BuiltinFieldId::Physics_UseGravity:
+                    outResult =
+                        Value::MakeBool(ComponentManager::GetComponentUnchecked<PhysicsComponent>(entity).UseGravity);
+                    return true;
+
+                case BuiltinFieldId::Physics_GravityFactor:
+                    outResult = Value::MakeFloat(
+                        ComponentManager::GetComponentUnchecked<PhysicsComponent>(entity).GravityFactor);
+                    return true;
+
+                // Light
+                case BuiltinFieldId::Light_Color: {
+                    const auto& lt = ComponentManager::GetComponentUnchecked<LightComponent>(entity);
+                    outResult = Value::MakeFloat4(lt.Color.x, lt.Color.y, lt.Color.z, lt.Color.w);
+                    return true;
+                }
+
+                case BuiltinFieldId::Light_Intensity:
+                    outResult =
+                        Value::MakeFloat(ComponentManager::GetComponentUnchecked<LightComponent>(entity).Intensity);
+                    return true;
+
+                case BuiltinFieldId::Light_Range:
+                    outResult = Value::MakeFloat(ComponentManager::GetComponentUnchecked<LightComponent>(entity).Range);
+                    return true;
+
+                case BuiltinFieldId::Light_Direction: {
+                    const auto& lt = ComponentManager::GetComponentUnchecked<LightComponent>(entity);
+                    outResult = Value::MakeFloat3(lt.Direction.x, lt.Direction.y, lt.Direction.z);
+                    return true;
+                }
+
+                case BuiltinFieldId::Light_IsActive:
+                    outResult =
+                        Value::MakeBool(ComponentManager::GetComponentUnchecked<LightComponent>(entity).IsActive);
+                    return true;
+
+                case BuiltinFieldId::Light_InnerAngle:
+                    outResult =
+                        Value::MakeFloat(ComponentManager::GetComponentUnchecked<LightComponent>(entity).InnerAngle);
+                    return true;
+
+                case BuiltinFieldId::Light_OuterAngle:
+                    outResult =
+                        Value::MakeFloat(ComponentManager::GetComponentUnchecked<LightComponent>(entity).OuterAngle);
+                    return true;
+
+                // Material
+                case BuiltinFieldId::Material_BaseColor: {
+                    const auto& mat = ComponentManager::GetComponentUnchecked<MaterialComponent>(entity);
+                    outResult = Value::MakeFloat4(mat.BaseColor.x, mat.BaseColor.y, mat.BaseColor.z, mat.BaseColor.w);
+                    return true;
+                }
+
+                case BuiltinFieldId::Material_EmissiveColor: {
+                    const auto& mat = ComponentManager::GetComponentUnchecked<MaterialComponent>(entity);
+                    outResult = Value::MakeFloat3(mat.EmissiveColor.x, mat.EmissiveColor.y, mat.EmissiveColor.z);
+                    return true;
+                }
+
+                case BuiltinFieldId::Material_EmissiveIntensity:
+                    outResult = Value::MakeFloat(
+                        ComponentManager::GetComponentUnchecked<MaterialComponent>(entity).EmissiveIntensity);
+                    return true;
+
+                case BuiltinFieldId::Material_Metallic:
+                    outResult =
+                        Value::MakeFloat(ComponentManager::GetComponentUnchecked<MaterialComponent>(entity).Metallic);
+                    return true;
+
+                case BuiltinFieldId::Material_Roughness:
+                    outResult =
+                        Value::MakeFloat(ComponentManager::GetComponentUnchecked<MaterialComponent>(entity).Roughness);
+                    return true;
+
+                case BuiltinFieldId::Material_Alpha:
+                    outResult =
+                        Value::MakeFloat(ComponentManager::GetComponentUnchecked<MaterialComponent>(entity).Alpha);
+                    return true;
+
+                case BuiltinFieldId::Material_ToonOutlineWidth:
+                    outResult = Value::MakeFloat(
+                        ComponentManager::GetComponentUnchecked<MaterialComponent>(entity).ToonOutlineWidth);
+                    return true;
+
+                case BuiltinFieldId::Material_ToonOutlineColor: {
+                    const auto& mat = ComponentManager::GetComponentUnchecked<MaterialComponent>(entity);
+                    outResult =
+                        Value::MakeFloat3(mat.ToonOutlineColor.x, mat.ToonOutlineColor.y, mat.ToonOutlineColor.z);
+                    return true;
+                }
+
+                // Camera
+                case BuiltinFieldId::Camera_Position: {
+                    const auto& cam = ComponentManager::GetComponentUnchecked<CameraComponent>(entity);
+                    outResult = Value::MakeFloat3(cam.Position.x, cam.Position.y, cam.Position.z);
+                    return true;
+                }
+
+                case BuiltinFieldId::Camera_Target: {
+                    const auto& cam = ComponentManager::GetComponentUnchecked<CameraComponent>(entity);
+                    outResult = Value::MakeFloat3(cam.Target.x, cam.Target.y, cam.Target.z);
+                    return true;
+                }
+
+                case BuiltinFieldId::Camera_Up: {
+                    const auto& cam = ComponentManager::GetComponentUnchecked<CameraComponent>(entity);
+                    outResult = Value::MakeFloat3(cam.Up.x, cam.Up.y, cam.Up.z);
+                    return true;
+                }
+
+                case BuiltinFieldId::Camera_Fov:
+                    outResult = Value::MakeFloat(ComponentManager::GetComponentUnchecked<CameraComponent>(entity).Fov);
+                    return true;
+
+                case BuiltinFieldId::Camera_NearClip:
+                    outResult =
+                        Value::MakeFloat(ComponentManager::GetComponentUnchecked<CameraComponent>(entity).NearClip);
+                    return true;
+
+                case BuiltinFieldId::Camera_FarClip:
+                    outResult =
+                        Value::MakeFloat(ComponentManager::GetComponentUnchecked<CameraComponent>(entity).FarClip);
+                    return true;
+
+                case BuiltinFieldId::Camera_Priority:
+                    outResult =
+                        Value::MakeInt(ComponentManager::GetComponentUnchecked<CameraComponent>(entity).Priority);
+                    return true;
+
+                // Move
+                case BuiltinFieldId::Move_Direction: {
+                    const auto& mv = ComponentManager::GetComponentUnchecked<MoveComponent>(entity);
+                    outResult = Value::MakeFloat3(mv.Direction.x, mv.Direction.y, mv.Direction.z);
+                    return true;
+                }
+
+                case BuiltinFieldId::Move_Speed:
+                    outResult = Value::MakeFloat(ComponentManager::GetComponentUnchecked<MoveComponent>(entity).Speed);
+                    return true;
+
+                case BuiltinFieldId::Move_RotationSpeed:
+                    outResult =
+                        Value::MakeFloat(ComponentManager::GetComponentUnchecked<MoveComponent>(entity).RotationSpeed);
+                    return true;
+
+                case BuiltinFieldId::Move_CanMove:
+                    outResult = Value::MakeBool(ComponentManager::GetComponentUnchecked<MoveComponent>(entity).CanMove);
+                    return true;
+
+                // AnimationModel
+                case BuiltinFieldId::Animation_Speed:
+                    outResult = Value::MakeFloat(
+                        ComponentManager::GetComponentUnchecked<AnimationModelComponent>(entity).Speed);
+                    return true;
+
+                case BuiltinFieldId::Animation_IsPlaying:
+                    outResult = Value::MakeBool(
+                        ComponentManager::GetComponentUnchecked<AnimationModelComponent>(entity).IsPlaying);
+                    return true;
+
+                case BuiltinFieldId::Animation_CurrentTime:
+                    outResult = Value::MakeFloat(
+                        ComponentManager::GetComponentUnchecked<AnimationModelComponent>(entity).CurrentTime);
+                    return true;
+
+                case BuiltinFieldId::Animation_BlendRate:
+                    outResult = Value::MakeFloat(
+                        ComponentManager::GetComponentUnchecked<AnimationModelComponent>(entity).BlendRate);
+                    return true;
+
+                case BuiltinFieldId::Animation_CurrentAnimation: {
+                    const auto& anim = ComponentManager::GetComponentUnchecked<AnimationModelComponent>(entity);
+                    const int32_t strIdx = AllocateTransientString(instance, anim.CurrentAnimation);
+                    outResult = Value::MakeStringIndex(strIdx);
+                    return true;
+                }
+
+                default:
+                    outError = "未対応のフィールド読み取りです";
+                    return false;
+            }
+        }
+
+        bool WriteComponentField(const ScriptRuntimeInstance& instance, const Value& owner, BuiltinFieldId fieldId,
+                                 const Value& rhs, std::string& outError)
+        {
+            const EntityID entity = owner.EntityValue;
+            if (!IsComponentHandleType(owner.Type) || owner.IntValue == 0 || !EntityHasUnaComponent(entity, owner.Type))
+            {
+                outError = std::string(GetValueTypeName(owner.Type)) +
+                           " コンポーネントが存在しないオブジェクトへ書き込もうとしました";
+                return false;
+            }
+
+            switch (fieldId)
+            {
+                // Transform
+                case BuiltinFieldId::Transform_Position: {
+                    auto& tr = ComponentManager::GetComponentUnchecked<TransformComponent>(entity);
+                    tr.Position = {rhs.VectorValue[0], rhs.VectorValue[1], rhs.VectorValue[2]};
+                    SyncTransformMutation(entity, tr);
+                    return true;
+                }
+
+                case BuiltinFieldId::Transform_Rotation: {
+                    auto& tr = ComponentManager::GetComponentUnchecked<TransformComponent>(entity);
+                    tr.Rotation = {rhs.VectorValue[0], rhs.VectorValue[1], rhs.VectorValue[2]};
+                    SyncTransformMutation(entity, tr);
+                    return true;
+                }
+
+                case BuiltinFieldId::Transform_EulerDegrees: {
+                    auto& tr = ComponentManager::GetComponentUnchecked<TransformComponent>(entity);
+                    tr.Rotation = {rhs.VectorValue[0] * kDegToRadFactor, rhs.VectorValue[1] * kDegToRadFactor,
+                                   rhs.VectorValue[2] * kDegToRadFactor};
+                    SyncTransformMutation(entity, tr);
+                    return true;
+                }
+
+                case BuiltinFieldId::Transform_Scale: {
+                    auto& tr = ComponentManager::GetComponentUnchecked<TransformComponent>(entity);
+                    tr.Scale = {rhs.VectorValue[0], rhs.VectorValue[1], rhs.VectorValue[2]};
+                    tr.IsDirty = true;
+                    GpuSceneChanges::Notify(entity);
+                    return true;
+                }
+
+                // Physics
+                case BuiltinFieldId::Physics_UsePhysics: {
+                    auto& ph = ComponentManager::GetComponentUnchecked<PhysicsComponent>(entity);
+                    ph.UsePhysics = rhs.BoolValue;
+                    ++ph.SettingsRevision;
+                    return true;
+                }
+
+                case BuiltinFieldId::Physics_Velocity: {
+                    auto& ph = ComponentManager::GetComponentUnchecked<PhysicsComponent>(entity);
+                    const XMFLOAT3 linear = {rhs.VectorValue[0], rhs.VectorValue[1], rhs.VectorValue[2]};
+                    if (PhysicsSystem* physicsSystem = SystemManager::GetSystem<PhysicsSystem>())
+                    {
+                        physicsSystem->ApplyRuntimeVelocity(entity, linear, ph.AngularVelocity);
+                    }
+                    else
+                    {
+                        ph.Velocity = linear;
+                    }
+                    return true;
+                }
+
+                case BuiltinFieldId::Physics_AngularVelocity: {
+                    auto& ph = ComponentManager::GetComponentUnchecked<PhysicsComponent>(entity);
+                    const XMFLOAT3 angular = {rhs.VectorValue[0], rhs.VectorValue[1], rhs.VectorValue[2]};
+                    if (PhysicsSystem* physicsSystem = SystemManager::GetSystem<PhysicsSystem>())
+                    {
+                        physicsSystem->ApplyRuntimeVelocity(entity, ph.Velocity, angular);
+                    }
+                    else
+                    {
+                        ph.AngularVelocity = angular;
+                    }
+                    return true;
+                }
+
+                case BuiltinFieldId::Physics_Mass: {
+                    auto& ph = ComponentManager::GetComponentUnchecked<PhysicsComponent>(entity);
+                    ph.Mass = (std::max)(rhs.VectorValue[0], 0.0001f);
+                    ++ph.SettingsRevision;
+                    return true;
+                }
+
+                case BuiltinFieldId::Physics_Friction: {
+                    auto& ph = ComponentManager::GetComponentUnchecked<PhysicsComponent>(entity);
+                    ph.Friction = (std::max)(rhs.VectorValue[0], 0.0f);
+                    ++ph.SettingsRevision;
+                    return true;
+                }
+
+                case BuiltinFieldId::Physics_Restitution: {
+                    auto& ph = ComponentManager::GetComponentUnchecked<PhysicsComponent>(entity);
+                    ph.Restitution = std::clamp(rhs.VectorValue[0], 0.0f, 1.0f);
+                    ++ph.SettingsRevision;
+                    return true;
+                }
+
+                case BuiltinFieldId::Physics_UseGravity: {
+                    auto& ph = ComponentManager::GetComponentUnchecked<PhysicsComponent>(entity);
+                    ph.UseGravity = rhs.BoolValue;
+                    ++ph.SettingsRevision;
+                    return true;
+                }
+
+                case BuiltinFieldId::Physics_GravityFactor: {
+                    auto& ph = ComponentManager::GetComponentUnchecked<PhysicsComponent>(entity);
+                    ph.GravityFactor = rhs.VectorValue[0];
+                    ++ph.SettingsRevision;
+                    return true;
+                }
+
+                // Light
+                case BuiltinFieldId::Light_Color: {
+                    auto& lt = ComponentManager::GetComponentUnchecked<LightComponent>(entity);
+                    lt.Color = {rhs.VectorValue[0], rhs.VectorValue[1], rhs.VectorValue[2], rhs.VectorValue[3]};
+                    EditorWidgets::ApplyLightEntityToRuntime(entity);
+                    return true;
+                }
+
+                case BuiltinFieldId::Light_Intensity: {
+                    auto& lt = ComponentManager::GetComponentUnchecked<LightComponent>(entity);
+                    lt.Intensity = (std::max)(rhs.VectorValue[0], 0.0f);
+                    EditorWidgets::ApplyLightEntityToRuntime(entity);
+                    return true;
+                }
+
+                case BuiltinFieldId::Light_Range: {
+                    auto& lt = ComponentManager::GetComponentUnchecked<LightComponent>(entity);
+                    lt.Range = (std::max)(rhs.VectorValue[0], 0.01f);
+                    EditorWidgets::ApplyLightEntityToRuntime(entity);
+                    return true;
+                }
+
+                case BuiltinFieldId::Light_Direction: {
+                    auto& lt = ComponentManager::GetComponentUnchecked<LightComponent>(entity);
+                    lt.Direction = {rhs.VectorValue[0], rhs.VectorValue[1], rhs.VectorValue[2]};
+                    EditorWidgets::ApplyLightEntityToRuntime(entity);
+                    return true;
+                }
+
+                case BuiltinFieldId::Light_IsActive: {
+                    auto& lt = ComponentManager::GetComponentUnchecked<LightComponent>(entity);
+                    lt.IsActive = rhs.BoolValue;
+                    EditorWidgets::ApplyLightEntityToRuntime(entity);
+                    return true;
+                }
+
+                case BuiltinFieldId::Light_InnerAngle: {
+                    auto& lt = ComponentManager::GetComponentUnchecked<LightComponent>(entity);
+                    lt.InnerAngle = rhs.VectorValue[0];
+                    EditorWidgets::ApplyLightEntityToRuntime(entity);
+                    return true;
+                }
+
+                case BuiltinFieldId::Light_OuterAngle: {
+                    auto& lt = ComponentManager::GetComponentUnchecked<LightComponent>(entity);
+                    lt.OuterAngle = rhs.VectorValue[0];
+                    EditorWidgets::ApplyLightEntityToRuntime(entity);
+                    return true;
+                }
+
+                // Material
+                case BuiltinFieldId::Material_BaseColor: {
+                    auto& mat = ComponentManager::GetComponentUnchecked<MaterialComponent>(entity);
+                    mat.BaseColor = {rhs.VectorValue[0], rhs.VectorValue[1], rhs.VectorValue[2], rhs.VectorValue[3]};
+                    mat.LiveSurfaceOverride = true;
+                    GpuSceneChanges::Notify(entity, GpuSceneDirtyFlags::Material);
+                    return true;
+                }
+
+                case BuiltinFieldId::Material_EmissiveColor: {
+                    auto& mat = ComponentManager::GetComponentUnchecked<MaterialComponent>(entity);
+                    mat.EmissiveColor = {rhs.VectorValue[0], rhs.VectorValue[1], rhs.VectorValue[2]};
+                    mat.LiveSurfaceOverride = true;
+                    GpuSceneChanges::Notify(entity, GpuSceneDirtyFlags::Material);
+                    return true;
+                }
+
+                case BuiltinFieldId::Material_EmissiveIntensity: {
+                    auto& mat = ComponentManager::GetComponentUnchecked<MaterialComponent>(entity);
+                    mat.EmissiveIntensity = (std::max)(rhs.VectorValue[0], 0.0f);
+                    mat.LiveSurfaceOverride = true;
+                    GpuSceneChanges::Notify(entity, GpuSceneDirtyFlags::Material);
+                    return true;
+                }
+
+                case BuiltinFieldId::Material_Metallic: {
+                    auto& mat = ComponentManager::GetComponentUnchecked<MaterialComponent>(entity);
+                    mat.Metallic = std::clamp(rhs.VectorValue[0], 0.0f, 1.0f);
+                    mat.LiveSurfaceOverride = true;
+                    GpuSceneChanges::Notify(entity, GpuSceneDirtyFlags::Material);
+                    return true;
+                }
+
+                case BuiltinFieldId::Material_Roughness: {
+                    auto& mat = ComponentManager::GetComponentUnchecked<MaterialComponent>(entity);
+                    mat.Roughness = std::clamp(rhs.VectorValue[0], 0.0f, 1.0f);
+                    mat.LiveSurfaceOverride = true;
+                    GpuSceneChanges::Notify(entity, GpuSceneDirtyFlags::Material);
+                    return true;
+                }
+
+                case BuiltinFieldId::Material_Alpha: {
+                    auto& mat = ComponentManager::GetComponentUnchecked<MaterialComponent>(entity);
+                    mat.Alpha = std::clamp(rhs.VectorValue[0], 0.0f, 1.0f);
+                    mat.LiveSurfaceOverride = true;
+                    GpuSceneChanges::Notify(entity, GpuSceneDirtyFlags::Material);
+                    return true;
+                }
+
+                case BuiltinFieldId::Material_ToonOutlineWidth: {
+                    auto& mat = ComponentManager::GetComponentUnchecked<MaterialComponent>(entity);
+                    mat.ToonOutlineWidth = (std::max)(rhs.VectorValue[0], 0.0f);
+                    GpuSceneChanges::Notify(entity, GpuSceneDirtyFlags::Material);
+                    return true;
+                }
+
+                case BuiltinFieldId::Material_ToonOutlineColor: {
+                    auto& mat = ComponentManager::GetComponentUnchecked<MaterialComponent>(entity);
+                    mat.ToonOutlineColor = {rhs.VectorValue[0], rhs.VectorValue[1], rhs.VectorValue[2]};
+                    GpuSceneChanges::Notify(entity, GpuSceneDirtyFlags::Material);
+                    return true;
+                }
+
+                // Camera
+                case BuiltinFieldId::Camera_Position: {
+                    auto& cam = ComponentManager::GetComponentUnchecked<CameraComponent>(entity);
+                    cam.Position = {rhs.VectorValue[0], rhs.VectorValue[1], rhs.VectorValue[2]};
+                    return true;
+                }
+
+                case BuiltinFieldId::Camera_Target: {
+                    auto& cam = ComponentManager::GetComponentUnchecked<CameraComponent>(entity);
+                    cam.Target = {rhs.VectorValue[0], rhs.VectorValue[1], rhs.VectorValue[2]};
+                    return true;
+                }
+
+                case BuiltinFieldId::Camera_Up: {
+                    auto& cam = ComponentManager::GetComponentUnchecked<CameraComponent>(entity);
+                    cam.Up = {rhs.VectorValue[0], rhs.VectorValue[1], rhs.VectorValue[2]};
+                    return true;
+                }
+
+                case BuiltinFieldId::Camera_Fov:
+                    ComponentManager::GetComponentUnchecked<CameraComponent>(entity).Fov =
+                        std::clamp(rhs.VectorValue[0], 0.05f, 3.05f);
+                    return true;
+
+                case BuiltinFieldId::Camera_NearClip:
+                    ComponentManager::GetComponentUnchecked<CameraComponent>(entity).NearClip =
+                        (std::max)(rhs.VectorValue[0], 0.001f);
+                    return true;
+
+                case BuiltinFieldId::Camera_FarClip:
+                    ComponentManager::GetComponentUnchecked<CameraComponent>(entity).FarClip =
+                        (std::max)(rhs.VectorValue[0], 0.01f);
+                    return true;
+
+                case BuiltinFieldId::Camera_Priority:
+                    ComponentManager::GetComponentUnchecked<CameraComponent>(entity).Priority = rhs.IntValue;
+                    return true;
+
+                // Move
+                case BuiltinFieldId::Move_Direction: {
+                    auto& mv = ComponentManager::GetComponentUnchecked<MoveComponent>(entity);
+                    mv.Direction = {rhs.VectorValue[0], rhs.VectorValue[1], rhs.VectorValue[2]};
+                    return true;
+                }
+
+                case BuiltinFieldId::Move_Speed:
+                    ComponentManager::GetComponentUnchecked<MoveComponent>(entity).Speed = rhs.VectorValue[0];
+                    return true;
+
+                case BuiltinFieldId::Move_RotationSpeed:
+                    ComponentManager::GetComponentUnchecked<MoveComponent>(entity).RotationSpeed = rhs.VectorValue[0];
+                    return true;
+
+                case BuiltinFieldId::Move_CanMove:
+                    ComponentManager::GetComponentUnchecked<MoveComponent>(entity).CanMove = rhs.BoolValue;
+                    return true;
+
+                // AnimationModel
+                case BuiltinFieldId::Animation_Speed:
+                    ComponentManager::GetComponentUnchecked<AnimationModelComponent>(entity).Speed = rhs.VectorValue[0];
+                    return true;
+
+                case BuiltinFieldId::Animation_IsPlaying:
+                    ComponentManager::GetComponentUnchecked<AnimationModelComponent>(entity).IsPlaying = rhs.BoolValue;
+                    return true;
+
+                case BuiltinFieldId::Animation_CurrentTime:
+                    ComponentManager::GetComponentUnchecked<AnimationModelComponent>(entity).CurrentTime =
+                        (std::max)(rhs.VectorValue[0], 0.0f);
+                    return true;
+
+                case BuiltinFieldId::Animation_BlendRate:
+                    ComponentManager::GetComponentUnchecked<AnimationModelComponent>(entity).BlendRate =
+                        std::clamp(rhs.VectorValue[0], 0.0f, 1.0f);
+                    return true;
+
+                case BuiltinFieldId::Animation_CurrentAnimation:
+                    ComponentManager::GetComponentUnchecked<AnimationModelComponent>(entity).CurrentAnimation =
+                        GetStringFromPool(instance, rhs.IntValue);
+                    return true;
+
+                default:
+                    outError = "未対応のフィールド書き込みです";
+                    return false;
+            }
+        }
+    }
+
+    void VirtualMachine::ResetPlaySession()
+    {
+        s_PlayTimeSeconds = 0.0f;
+        s_CurrentDeltaTime = 1.0f / 60.0f;
+    }
+
+    void VirtualMachine::AdvancePlayTime(float deltaTime)
+    {
+        s_CurrentDeltaTime = deltaTime;
+        s_PlayTimeSeconds += deltaTime;
+    }
+
+    float VirtualMachine::GetPlayTimeSeconds()
+    {
+        return s_PlayTimeSeconds;
+    }
+
+    void VirtualMachine::DestroyRuntimeSpawnedEntities()
+    {
+        for (EntityID entity : s_RuntimeSpawnedEntities)
+        {
+            if (Registry::IsAlive(entity))
+            {
+                World::DestroyEntity(Entity(entity));
+            }
+        }
+        s_RuntimeSpawnedEntities.clear();
+    }
+
+    void VirtualMachine::AppendConsoleLog(ConsoleLogLevel level, EntityID entity, const std::string& message)
+    {
+        if (s_ConsoleLogs.size() >= kMaxConsoleLogs)
+        {
+            s_ConsoleLogs.pop_front();
+        }
+        s_ConsoleLogs.push_back({level, s_PlayTimeSeconds, entity, message});
+
+        const char* prefix = "[UNA]";
+        if (level == ConsoleLogLevel::Warning)
+        {
+            prefix = "[UNA Warning]";
+        }
+        else if (level == ConsoleLogLevel::Error)
+        {
+            prefix = "[UNA Error]";
+        }
+        ImGuiManager::AddLog("%s %s", prefix, message.c_str());
+    }
+
+    const std::deque<ConsoleLogEntry>& VirtualMachine::GetConsoleLogs()
+    {
+        return s_ConsoleLogs;
+    }
+
+    void VirtualMachine::ClearConsoleLogs()
+    {
+        s_ConsoleLogs.clear();
+    }
+
+    std::string VirtualMachine::FormatValueToString(const ScriptRuntimeInstance& instance, const Value& value)
+    {
+        char buffer[128]{};
+        switch (value.Type)
+        {
+            case ValueType::Void:
+                return "void";
+
+            case ValueType::Bool:
+                if (value.BoolValue)
+                {
+                    return "true";
+                }
+                return "false";
+
+            case ValueType::Int:
+                std::snprintf(buffer, sizeof(buffer), "%d", value.IntValue);
+                return buffer;
+
+            case ValueType::Float:
+                std::snprintf(buffer, sizeof(buffer), "%.4g", value.VectorValue[0]);
+                return buffer;
+
+            case ValueType::Float2:
+                std::snprintf(buffer, sizeof(buffer), "(%.3f, %.3f)", value.VectorValue[0], value.VectorValue[1]);
+                return buffer;
+
+            case ValueType::Float3:
+                std::snprintf(buffer, sizeof(buffer), "(%.3f, %.3f, %.3f)", value.VectorValue[0], value.VectorValue[1],
+                              value.VectorValue[2]);
+                return buffer;
+
+            case ValueType::Float4:
+                std::snprintf(buffer, sizeof(buffer), "(%.3f, %.3f, %.3f, %.3f)", value.VectorValue[0],
+                              value.VectorValue[1], value.VectorValue[2], value.VectorValue[3]);
+                return buffer;
+
+            case ValueType::String:
+                return GetStringFromPool(instance, value.IntValue);
+
+            case ValueType::Entity:
+                if (value.EntityValue == g_kINVALID_ENTITY || !Registry::IsAlive(value.EntityValue))
+                {
+                    return "Entity(null)";
+                }
+                std::snprintf(buffer, sizeof(buffer), "Entity(#%u)", value.EntityValue);
+                return buffer;
+
+            default:
+                if (IsComponentHandleType(value.Type))
+                {
+                    if (value.IntValue == 0 || value.EntityValue == g_kINVALID_ENTITY)
+                    {
+                        return std::string(GetValueTypeName(value.Type)) + "(null)";
+                    }
+                    std::snprintf(buffer, sizeof(buffer), "%s(#%u)", GetValueTypeName(value.Type), value.EntityValue);
+                    return buffer;
+                }
+                return "";
+        }
+    }
+
+    void VirtualMachine::ApplyPropertyOverrides(ScriptRuntimeInstance& instance,
+                                                const std::vector<SerializedPropertyValue>& propertyOverrides)
+    {
+        if (!instance.Program)
+        {
+            return;
+        }
+
+        for (const auto& prop : instance.Program->EditableProperties)
+        {
+            if (prop.GlobalSlot >= instance.Globals.size())
+            {
+                continue;
+            }
+            for (const auto& saved : propertyOverrides)
+            {
+                if (saved.Name != prop.Name || saved.Type != prop.Type)
+                {
+                    continue;
+                }
+
+                Value& slotVal = instance.Globals[prop.GlobalSlot];
+                slotVal.Type = prop.Type;
+                switch (prop.Type)
+                {
+                    case ValueType::Bool:
+                        slotVal.BoolValue = saved.BoolValue;
+                        break;
+
+                    case ValueType::Int:
+                        slotVal.IntValue = saved.IntValue;
+                        break;
+
+                    case ValueType::Float:
+                        slotVal.VectorValue[0] = saved.VectorValue.x;
+                        break;
+
+                    case ValueType::Float2:
+                        slotVal.VectorValue[0] = saved.VectorValue.x;
+                        slotVal.VectorValue[1] = saved.VectorValue.y;
+                        break;
+
+                    case ValueType::Float3:
+                        slotVal.VectorValue[0] = saved.VectorValue.x;
+                        slotVal.VectorValue[1] = saved.VectorValue.y;
+                        slotVal.VectorValue[2] = saved.VectorValue.z;
+                        break;
+
+                    case ValueType::Float4:
+                        slotVal.VectorValue[0] = saved.VectorValue.x;
+                        slotVal.VectorValue[1] = saved.VectorValue.y;
+                        slotVal.VectorValue[2] = saved.VectorValue.z;
+                        slotVal.VectorValue[3] = saved.VectorValue.w;
+                        break;
+
+                    case ValueType::String:
+                        slotVal.IntValue = AllocateTransientString(instance, saved.StringValue);
+                        break;
+
+                    case ValueType::Entity:
+                        slotVal.EntityValue = saved.EntityValue;
+                        slotVal.IntValue = (saved.EntityValue != g_kINVALID_ENTITY) ? 1 : 0;
+                        break;
+
+                    default:
+                        break;
+                }
+                break;
+            }
+        }
+    }
+
+    bool VirtualMachine::InitializeInstance(ScriptRuntimeInstance& instance,
+                                            const std::shared_ptr<CompiledProgram>& program, EntityID entity,
+                                            const std::vector<SerializedPropertyValue>& propertyOverrides)
+    {
+        instance.Program = program;
+        instance.HasRuntimeError = false;
+        instance.RuntimeErrorMessage.clear();
+        instance.RuntimeErrorLine = 1;
+        instance.Started = false;
+        instance.GlobalsInitialized = false;
+
+        if (!program)
+        {
+            return false;
+        }
+
+        instance.StringPool = program->StringLiterals;
+        instance.Globals.assign(program->Globals.size(), Value::MakeVoid());
+        if (instance.Stack.size() < 512)
+        {
+            instance.Stack.resize(512);
+        }
+        instance.CallFrames.clear();
+        instance.CallFrames.reserve(kMaxCallDepth);
+
+        if (program->InitGlobalsFunctionIndex >= 0)
+        {
+            if (!ExecuteFunction(instance, entity, program->InitGlobalsFunctionIndex, nullptr, 0, nullptr))
+            {
+                return false;
+            }
+        }
+        instance.GlobalsInitialized = true;
+        ApplyPropertyOverrides(instance, propertyOverrides);
+        return true;
+    }
+
+    bool VirtualMachine::InvokeOnStart(ScriptRuntimeInstance& instance, EntityID entity)
+    {
+        if (!instance.Program || instance.HasCompileError || instance.HasRuntimeError)
+        {
+            return false;
+        }
+        instance.Started = true;
+        if (instance.Program->OnStartFunctionIndex < 0)
+        {
+            return true;
+        }
+        return ExecuteFunction(instance, entity, instance.Program->OnStartFunctionIndex, nullptr, 0, nullptr);
+    }
+
+    bool VirtualMachine::InvokeOnUpdate(ScriptRuntimeInstance& instance, EntityID entity, float deltaTime)
+    {
+        if (!instance.Program || instance.HasCompileError || instance.HasRuntimeError)
+        {
+            return false;
+        }
+        if (instance.Program->OnUpdateFunctionIndex < 0)
+        {
+            return true;
+        }
+
+        const auto beginTime = std::chrono::steady_clock::now();
+        bool ok = true;
+        if (instance.Program->OnUpdateTakesDeltaTime)
+        {
+            const Value dtArg = Value::MakeFloat(deltaTime);
+            ok = ExecuteFunction(instance, entity, instance.Program->OnUpdateFunctionIndex, &dtArg, 1, nullptr);
+        }
+        else
+        {
+            ok = ExecuteFunction(instance, entity, instance.Program->OnUpdateFunctionIndex, nullptr, 0, nullptr);
+        }
+        const auto endTime = std::chrono::steady_clock::now();
+        instance.LastUpdateMicroseconds = std::chrono::duration<double, std::micro>(endTime - beginTime).count();
+        return ok;
+    }
+
+    bool VirtualMachine::InvokeOnDestroy(ScriptRuntimeInstance& instance, EntityID entity)
+    {
+        if (!instance.Program || instance.HasCompileError || instance.HasRuntimeError)
+        {
+            return false;
+        }
+        if (instance.Program->OnDestroyFunctionIndex < 0)
+        {
+            return true;
+        }
+        return ExecuteFunction(instance, entity, instance.Program->OnDestroyFunctionIndex, nullptr, 0, nullptr);
+    }
+
+    bool VirtualMachine::ExecuteFunction(ScriptRuntimeInstance& instance, EntityID selfEntity, int32_t functionIndex,
+                                         const Value* args, size_t argCount, Value* outReturnValue)
+    {
+        if (!instance.Program || functionIndex < 0 ||
+            static_cast<size_t>(functionIndex) >= instance.Program->Functions.size())
+        {
+            return false;
+        }
+
+        CompactTransientStringsIfNeeded(instance);
+
+        const CompiledProgram& program = *instance.Program;
+        const CompiledFunctionInfo& entryFunction = program.Functions[static_cast<size_t>(functionIndex)];
+
+        if (instance.Stack.size() < 512)
+        {
+            instance.Stack.resize(512);
+        }
+        instance.CallFrames.clear();
+
+        uint32_t frameBase = 0;
+        uint32_t stackTop = static_cast<uint32_t>(entryFunction.LocalSlotCount);
+        if (stackTop > instance.Stack.size())
+        {
+            instance.Stack.resize(static_cast<size_t>(stackTop) + 256);
+        }
+
+        for (size_t i = 0; i < argCount; ++i)
+        {
+            instance.Stack[i] = args[i];
+        }
+
+        const Instruction* instructions = program.Instructions.data();
+        const size_t instructionCount = program.Instructions.size();
+        const Value* constants = program.Constants.data();
+        Value* globals = instance.Globals.data();
+
+        uint32_t ip = entryFunction.EntryIp;
+        uint32_t executedSteps = 0;
+
+        auto raiseRuntimeError = [&](int line, const std::string& message) -> bool {
+            instance.HasRuntimeError = true;
+            instance.RuntimeErrorLine = line;
+            instance.RuntimeErrorMessage = message;
+            char formatted[512]{};
+            std::snprintf(formatted, sizeof(formatted), "Entity #%u (行 %d): %s", selfEntity, line, message.c_str());
+            AppendConsoleLog(ConsoleLogLevel::Error, selfEntity, formatted);
+            return false;
+        };
+
+        auto ensureStackCapacity = [&](uint32_t neededTop) {
+            if (neededTop >= instance.Stack.size())
+            {
+                instance.Stack.resize(static_cast<size_t>(neededTop) + 256);
+            }
+        };
+
+        while (ip < instructionCount)
+        {
+            if (++executedSteps > kMaxInstructionsPerCall)
+            {
+                return raiseRuntimeError(instructions[ip].SourceLine,
+                                         "スクリプトの命令実行数が上限を超えました（無限ループの可能性があります）");
+            }
+
+            const Instruction& inst = instructions[ip++];
+            Value* stack = instance.Stack.data();
+
+            switch (inst.Op)
+            {
+                case OpCode::Nop:
+                    break;
+
+                case OpCode::PushConst:
+                    ensureStackCapacity(stackTop + 1);
+                    instance.Stack[stackTop++] = constants[inst.OperandA];
+                    break;
+
+                case OpCode::Pop:
+                    --stackTop;
+                    break;
+
+                case OpCode::Dup:
+                    ensureStackCapacity(stackTop + 1);
+                    instance.Stack[stackTop] = instance.Stack[stackTop - 1];
+                    ++stackTop;
+                    break;
+
+                case OpCode::LoadLocal:
+                    ensureStackCapacity(stackTop + 1);
+                    instance.Stack[stackTop++] = instance.Stack[frameBase + inst.OperandA];
+                    break;
+
+                case OpCode::StoreLocal:
+                    if (inst.OperandB != 0)
+                    {
+                        instance.Stack[frameBase + inst.OperandA] = instance.Stack[stackTop - 1];
+                    }
+                    else
+                    {
+                        instance.Stack[frameBase + inst.OperandA] = instance.Stack[--stackTop];
+                    }
+                    break;
+
+                case OpCode::LoadGlobal:
+                    ensureStackCapacity(stackTop + 1);
+                    instance.Stack[stackTop++] = globals[inst.OperandA];
+                    break;
+
+                case OpCode::StoreGlobal:
+                    if (inst.OperandB != 0)
+                    {
+                        globals[inst.OperandA] = instance.Stack[stackTop - 1];
+                    }
+                    else
+                    {
+                        globals[inst.OperandA] = instance.Stack[--stackTop];
+                    }
+                    break;
+
+                case OpCode::PushSelf:
+                    ensureStackCapacity(stackTop + 1);
+                    instance.Stack[stackTop++] = Value::MakeEntity(selfEntity);
+                    break;
+
+                case OpCode::PushSelfTransform:
+                    ensureStackCapacity(stackTop + 1);
+                    instance.Stack[stackTop++] = Value::MakeComponentHandle(
+                        ValueType::Transform, selfEntity, EntityHasUnaComponent(selfEntity, ValueType::Transform));
+                    break;
+
+                case OpCode::GetComponentSelf: {
+                    ensureStackCapacity(stackTop + 1);
+                    const ValueType compType = static_cast<ValueType>(inst.OperandA);
+                    const bool present = EntityHasUnaComponent(selfEntity, compType);
+                    instance.Stack[stackTop++] = Value::MakeComponentHandle(compType, selfEntity, present);
+                    break;
+                }
+
+                case OpCode::HasComponentSelf: {
+                    ensureStackCapacity(stackTop + 1);
+                    const ValueType compType = static_cast<ValueType>(inst.OperandA);
+                    instance.Stack[stackTop++] = Value::MakeBool(EntityHasUnaComponent(selfEntity, compType));
+                    break;
+                }
+
+                case OpCode::AddComponentSelf: {
+                    ensureStackCapacity(stackTop + 1);
+                    const ValueType compType = static_cast<ValueType>(inst.OperandA);
+                    const bool added = AddUnaComponentToEntity(selfEntity, compType);
+                    instance.Stack[stackTop++] = Value::MakeComponentHandle(compType, selfEntity, added);
+                    break;
+                }
+
+                case OpCode::GetComponentEntity: {
+                    const Value targetEnt = stack[stackTop - 1];
+                    const ValueType compType = static_cast<ValueType>(inst.OperandA);
+                    const bool present = EntityHasUnaComponent(targetEnt.EntityValue, compType);
+                    stack[stackTop - 1] = Value::MakeComponentHandle(compType, targetEnt.EntityValue, present);
+                    break;
+                }
+
+                case OpCode::HasComponentEntity: {
+                    const Value targetEnt = stack[stackTop - 1];
+                    const ValueType compType = static_cast<ValueType>(inst.OperandA);
+                    stack[stackTop - 1] = Value::MakeBool(EntityHasUnaComponent(targetEnt.EntityValue, compType));
+                    break;
+                }
+
+                case OpCode::AddComponentEntity: {
+                    const Value targetEnt = stack[stackTop - 1];
+                    const ValueType compType = static_cast<ValueType>(inst.OperandA);
+                    const bool added = AddUnaComponentToEntity(targetEnt.EntityValue, compType);
+                    stack[stackTop - 1] = Value::MakeComponentHandle(compType, targetEnt.EntityValue, added);
+                    break;
+                }
+
+                case OpCode::ConstructFloat2: {
+                    if (inst.OperandA == 1)
+                    {
+                        const float s = stack[stackTop - 1].VectorValue[0];
+                        stack[stackTop - 1] = Value::MakeFloat2(s, s);
+                    }
+                    else
+                    {
+                        const float y = stack[--stackTop].VectorValue[0];
+                        const float x = stack[stackTop - 1].VectorValue[0];
+                        stack[stackTop - 1] = Value::MakeFloat2(x, y);
+                    }
+                    break;
+                }
+
+                case OpCode::ConstructFloat3: {
+                    if (inst.OperandA == 1)
+                    {
+                        const float s = stack[stackTop - 1].VectorValue[0];
+                        stack[stackTop - 1] = Value::MakeFloat3(s, s, s);
+                    }
+                    else
+                    {
+                        const float z = stack[--stackTop].VectorValue[0];
+                        const float y = stack[--stackTop].VectorValue[0];
+                        const float x = stack[stackTop - 1].VectorValue[0];
+                        stack[stackTop - 1] = Value::MakeFloat3(x, y, z);
+                    }
+                    break;
+                }
+
+                case OpCode::ConstructFloat4: {
+                    if (inst.OperandA == 1)
+                    {
+                        const float s = stack[stackTop - 1].VectorValue[0];
+                        stack[stackTop - 1] = Value::MakeFloat4(s, s, s, s);
+                    }
+                    else if (inst.OperandA == 2)
+                    {
+                        const float w = stack[--stackTop].VectorValue[0];
+                        const Value xyz = stack[stackTop - 1];
+                        stack[stackTop - 1] =
+                            Value::MakeFloat4(xyz.VectorValue[0], xyz.VectorValue[1], xyz.VectorValue[2], w);
+                    }
+                    else
+                    {
+                        const float w = stack[--stackTop].VectorValue[0];
+                        const float z = stack[--stackTop].VectorValue[0];
+                        const float y = stack[--stackTop].VectorValue[0];
+                        const float x = stack[stackTop - 1].VectorValue[0];
+                        stack[stackTop - 1] = Value::MakeFloat4(x, y, z, w);
+                    }
+                    break;
+                }
+
+                case OpCode::GetMemberField: {
+                    const Value owner = stack[stackTop - 1];
+                    Value fieldVal{};
+                    std::string fieldErr;
+                    if (!ReadComponentField(instance, owner, static_cast<BuiltinFieldId>(inst.OperandA), fieldVal,
+                                            fieldErr))
+                    {
+                        return raiseRuntimeError(inst.SourceLine, fieldErr);
+                    }
+                    instance.Stack[stackTop - 1] = fieldVal;
+                    break;
+                }
+
+                case OpCode::SetMemberField: {
+                    const Value rhs = stack[--stackTop];
+                    const Value owner = stack[--stackTop];
+                    std::string fieldErr;
+                    if (!WriteComponentField(instance, owner, static_cast<BuiltinFieldId>(inst.OperandA), rhs,
+                                             fieldErr))
+                    {
+                        return raiseRuntimeError(inst.SourceLine, fieldErr);
+                    }
+                    if (inst.OperandB != 0)
+                    {
+                        instance.Stack[stackTop++] = rhs;
+                    }
+                    break;
+                }
+
+                case OpCode::SetLocalVecElem: {
+                    const float scalar = stack[--stackTop].VectorValue[0];
+                    stack[frameBase + inst.OperandA].VectorValue[inst.OperandB & 3u] = scalar;
+                    if (inst.Flags != 0)
+                    {
+                        stack[stackTop++] = Value::MakeFloat(scalar);
+                    }
+                    break;
+                }
+
+                case OpCode::SetGlobalVecElem: {
+                    const float scalar = stack[--stackTop].VectorValue[0];
+                    globals[inst.OperandA].VectorValue[inst.OperandB & 3u] = scalar;
+                    if (inst.Flags != 0)
+                    {
+                        stack[stackTop++] = Value::MakeFloat(scalar);
+                    }
+                    break;
+                }
+
+                case OpCode::SetCompVecElem: {
+                    const float scalar = stack[--stackTop].VectorValue[0];
+                    const Value owner = stack[--stackTop];
+                    Value currentVec{};
+                    std::string err;
+                    const BuiltinFieldId fieldId = static_cast<BuiltinFieldId>(inst.OperandA);
+                    if (!ReadComponentField(instance, owner, fieldId, currentVec, err))
+                    {
+                        return raiseRuntimeError(inst.SourceLine, err);
+                    }
+                    currentVec.VectorValue[inst.OperandB & 3u] = scalar;
+                    if (!WriteComponentField(instance, owner, fieldId, currentVec, err))
+                    {
+                        return raiseRuntimeError(inst.SourceLine, err);
+                    }
+                    if (inst.Flags != 0)
+                    {
+                        instance.Stack[stackTop++] = Value::MakeFloat(scalar);
+                    }
+                    break;
+                }
+
+                case OpCode::IntToFloat:
+                    stack[stackTop - 1] = Value::MakeFloat(static_cast<float>(stack[stackTop - 1].IntValue));
+                    break;
+
+                case OpCode::FloatToInt:
+                    stack[stackTop - 1] = Value::MakeInt(static_cast<int32_t>(stack[stackTop - 1].VectorValue[0]));
+                    break;
+
+                case OpCode::ToBool:
+                    stack[stackTop - 1] = Value::MakeBool(IsValueTruthy(stack[stackTop - 1]));
+                    break;
+
+                case OpCode::ToString: {
+                    const std::string formatted = FormatValueToString(instance, stack[stackTop - 1]);
+                    const int32_t strIdx = AllocateTransientString(instance, formatted);
+                    instance.Stack[stackTop - 1] = Value::MakeStringIndex(strIdx);
+                    break;
+                }
+
+                case OpCode::NegateInt:
+                    stack[stackTop - 1].IntValue = -stack[stackTop - 1].IntValue;
+                    break;
+
+                case OpCode::NegateFloat:
+                    stack[stackTop - 1].VectorValue[0] = -stack[stackTop - 1].VectorValue[0];
+                    break;
+
+                case OpCode::NegateVector:
+                    for (uint32_t k = 0; k < inst.OperandA; ++k)
+                    {
+                        stack[stackTop - 1].VectorValue[k] = -stack[stackTop - 1].VectorValue[k];
+                    }
+                    break;
+
+                case OpCode::LogicalNot:
+                    stack[stackTop - 1] = Value::MakeBool(!stack[stackTop - 1].BoolValue);
+                    break;
+
+                case OpCode::AddInt: {
+                    const int32_t b = stack[--stackTop].IntValue;
+                    stack[stackTop - 1].IntValue += b;
+                    break;
+                }
+
+                case OpCode::SubInt: {
+                    const int32_t b = stack[--stackTop].IntValue;
+                    stack[stackTop - 1].IntValue -= b;
+                    break;
+                }
+
+                case OpCode::MulInt: {
+                    const int32_t b = stack[--stackTop].IntValue;
+                    stack[stackTop - 1].IntValue *= b;
+                    break;
+                }
+
+                case OpCode::DivInt: {
+                    const int32_t b = stack[--stackTop].IntValue;
+                    if (b == 0)
+                    {
+                        return raiseRuntimeError(inst.SourceLine, "整数 0 による除算が発生しました");
+                    }
+                    stack[stackTop - 1].IntValue /= b;
+                    break;
+                }
+
+                case OpCode::ModInt: {
+                    const int32_t b = stack[--stackTop].IntValue;
+                    if (b == 0)
+                    {
+                        return raiseRuntimeError(inst.SourceLine, "整数 0 による剰余演算が発生しました");
+                    }
+                    stack[stackTop - 1].IntValue %= b;
+                    break;
+                }
+
+                case OpCode::AddFloat: {
+                    const float b = stack[--stackTop].VectorValue[0];
+                    stack[stackTop - 1].VectorValue[0] += b;
+                    break;
+                }
+
+                case OpCode::SubFloat: {
+                    const float b = stack[--stackTop].VectorValue[0];
+                    stack[stackTop - 1].VectorValue[0] -= b;
+                    break;
+                }
+
+                case OpCode::MulFloat: {
+                    const float b = stack[--stackTop].VectorValue[0];
+                    stack[stackTop - 1].VectorValue[0] *= b;
+                    break;
+                }
+
+                case OpCode::DivFloat: {
+                    const float b = stack[--stackTop].VectorValue[0];
+                    if (std::fabs(b) <= 1.0e-20f)
+                    {
+                        stack[stackTop - 1].VectorValue[0] = 0.0f;
+                    }
+                    else
+                    {
+                        stack[stackTop - 1].VectorValue[0] /= b;
+                    }
+                    break;
+                }
+
+                case OpCode::ModFloat: {
+                    const float b = stack[--stackTop].VectorValue[0];
+                    if (std::fabs(b) <= 1.0e-20f)
+                    {
+                        stack[stackTop - 1].VectorValue[0] = 0.0f;
+                    }
+                    else
+                    {
+                        stack[stackTop - 1].VectorValue[0] = std::fmod(stack[stackTop - 1].VectorValue[0], b);
+                    }
+                    break;
+                }
+
+                case OpCode::AddVec: {
+                    const Value b = stack[--stackTop];
+                    for (uint32_t k = 0; k < inst.OperandA; ++k)
+                    {
+                        stack[stackTop - 1].VectorValue[k] += b.VectorValue[k];
+                    }
+                    break;
+                }
+
+                case OpCode::SubVec: {
+                    const Value b = stack[--stackTop];
+                    for (uint32_t k = 0; k < inst.OperandA; ++k)
+                    {
+                        stack[stackTop - 1].VectorValue[k] -= b.VectorValue[k];
+                    }
+                    break;
+                }
+
+                case OpCode::MulVec: {
+                    const Value b = stack[--stackTop];
+                    for (uint32_t k = 0; k < inst.OperandA; ++k)
+                    {
+                        stack[stackTop - 1].VectorValue[k] *= b.VectorValue[k];
+                    }
+                    break;
+                }
+
+                case OpCode::DivVec: {
+                    const Value b = stack[--stackTop];
+                    for (uint32_t k = 0; k < inst.OperandA; ++k)
+                    {
+                        if (std::fabs(b.VectorValue[k]) > 1.0e-20f)
+                        {
+                            stack[stackTop - 1].VectorValue[k] /= b.VectorValue[k];
+                        }
+                        else
+                        {
+                            stack[stackTop - 1].VectorValue[k] = 0.0f;
+                        }
+                    }
+                    break;
+                }
+
+                case OpCode::MulVecScalar: {
+                    const float s = stack[--stackTop].VectorValue[0];
+                    for (uint32_t k = 0; k < inst.OperandA; ++k)
+                    {
+                        stack[stackTop - 1].VectorValue[k] *= s;
+                    }
+                    break;
+                }
+
+                case OpCode::DivVecScalar: {
+                    const float s = stack[--stackTop].VectorValue[0];
+                    const float inv = (std::fabs(s) > 1.0e-20f) ? (1.0f / s) : 0.0f;
+                    for (uint32_t k = 0; k < inst.OperandA; ++k)
+                    {
+                        stack[stackTop - 1].VectorValue[k] *= inv;
+                    }
+                    break;
+                }
+
+                case OpCode::MulScalarVec: {
+                    Value vec = stack[--stackTop];
+                    const float s = stack[stackTop - 1].VectorValue[0];
+                    for (uint32_t k = 0; k < inst.OperandA; ++k)
+                    {
+                        vec.VectorValue[k] *= s;
+                    }
+                    stack[stackTop - 1] = vec;
+                    break;
+                }
+
+                case OpCode::ConcatString: {
+                    const Value rightVal = stack[--stackTop];
+                    const Value leftVal = stack[stackTop - 1];
+                    std::string combined =
+                        GetStringFromPool(instance, leftVal.IntValue) + GetStringFromPool(instance, rightVal.IntValue);
+                    const int32_t newIdx = AllocateTransientString(instance, std::move(combined));
+                    instance.Stack[stackTop - 1] = Value::MakeStringIndex(newIdx);
+                    break;
+                }
+
+                case OpCode::EqInt: {
+                    const int32_t b = stack[--stackTop].IntValue;
+                    stack[stackTop - 1] = Value::MakeBool(stack[stackTop - 1].IntValue == b);
+                    break;
+                }
+
+                case OpCode::NeqInt: {
+                    const int32_t b = stack[--stackTop].IntValue;
+                    stack[stackTop - 1] = Value::MakeBool(stack[stackTop - 1].IntValue != b);
+                    break;
+                }
+
+                case OpCode::LtInt: {
+                    const int32_t b = stack[--stackTop].IntValue;
+                    stack[stackTop - 1] = Value::MakeBool(stack[stackTop - 1].IntValue < b);
+                    break;
+                }
+
+                case OpCode::LeInt: {
+                    const int32_t b = stack[--stackTop].IntValue;
+                    stack[stackTop - 1] = Value::MakeBool(stack[stackTop - 1].IntValue <= b);
+                    break;
+                }
+
+                case OpCode::GtInt: {
+                    const int32_t b = stack[--stackTop].IntValue;
+                    stack[stackTop - 1] = Value::MakeBool(stack[stackTop - 1].IntValue > b);
+                    break;
+                }
+
+                case OpCode::GeInt: {
+                    const int32_t b = stack[--stackTop].IntValue;
+                    stack[stackTop - 1] = Value::MakeBool(stack[stackTop - 1].IntValue >= b);
+                    break;
+                }
+
+                case OpCode::EqFloat: {
+                    const float b = stack[--stackTop].VectorValue[0];
+                    stack[stackTop - 1] = Value::MakeBool(stack[stackTop - 1].VectorValue[0] == b);
+                    break;
+                }
+
+                case OpCode::NeqFloat: {
+                    const float b = stack[--stackTop].VectorValue[0];
+                    stack[stackTop - 1] = Value::MakeBool(stack[stackTop - 1].VectorValue[0] != b);
+                    break;
+                }
+
+                case OpCode::LtFloat: {
+                    const float b = stack[--stackTop].VectorValue[0];
+                    stack[stackTop - 1] = Value::MakeBool(stack[stackTop - 1].VectorValue[0] < b);
+                    break;
+                }
+
+                case OpCode::LeFloat: {
+                    const float b = stack[--stackTop].VectorValue[0];
+                    stack[stackTop - 1] = Value::MakeBool(stack[stackTop - 1].VectorValue[0] <= b);
+                    break;
+                }
+
+                case OpCode::GtFloat: {
+                    const float b = stack[--stackTop].VectorValue[0];
+                    stack[stackTop - 1] = Value::MakeBool(stack[stackTop - 1].VectorValue[0] > b);
+                    break;
+                }
+
+                case OpCode::GeFloat: {
+                    const float b = stack[--stackTop].VectorValue[0];
+                    stack[stackTop - 1] = Value::MakeBool(stack[stackTop - 1].VectorValue[0] >= b);
+                    break;
+                }
+
+                case OpCode::EqBool: {
+                    const bool b = stack[--stackTop].BoolValue;
+                    stack[stackTop - 1] = Value::MakeBool(stack[stackTop - 1].BoolValue == b);
+                    break;
+                }
+
+                case OpCode::NeqBool: {
+                    const bool b = stack[--stackTop].BoolValue;
+                    stack[stackTop - 1] = Value::MakeBool(stack[stackTop - 1].BoolValue != b);
+                    break;
+                }
+
+                case OpCode::EqString: {
+                    const Value b = stack[--stackTop];
+                    const bool same = GetStringFromPool(instance, stack[stackTop - 1].IntValue) ==
+                                      GetStringFromPool(instance, b.IntValue);
+                    stack[stackTop - 1] = Value::MakeBool(same);
+                    break;
+                }
+
+                case OpCode::NeqString: {
+                    const Value b = stack[--stackTop];
+                    const bool diff = GetStringFromPool(instance, stack[stackTop - 1].IntValue) !=
+                                      GetStringFromPool(instance, b.IntValue);
+                    stack[stackTop - 1] = Value::MakeBool(diff);
+                    break;
+                }
+
+                case OpCode::EqHandle:
+                case OpCode::NeqHandle: {
+                    const Value b = stack[--stackTop];
+                    const Value a = stack[stackTop - 1];
+                    const bool aValid = IsValueTruthy(a);
+                    const bool bValid = IsValueTruthy(b);
+                    bool equal = false;
+                    if (!aValid && !bValid)
+                    {
+                        equal = true;
+                    }
+                    else if (aValid && bValid)
+                    {
+                        equal = (a.EntityValue == b.EntityValue) && (a.Type == b.Type);
+                    }
+                    if (inst.Op == OpCode::NeqHandle)
+                    {
+                        equal = !equal;
+                    }
+                    stack[stackTop - 1] = Value::MakeBool(equal);
+                    break;
+                }
+
+                case OpCode::EqVec:
+                case OpCode::NeqVec: {
+                    const Value b = stack[--stackTop];
+                    bool equal = true;
+                    for (uint32_t k = 0; k < inst.OperandA; ++k)
+                    {
+                        if (stack[stackTop - 1].VectorValue[k] != b.VectorValue[k])
+                        {
+                            equal = false;
+                            break;
+                        }
+                    }
+                    if (inst.Op == OpCode::NeqVec)
+                    {
+                        equal = !equal;
+                    }
+                    stack[stackTop - 1] = Value::MakeBool(equal);
+                    break;
+                }
+
+                case OpCode::Jump:
+                    ip = inst.OperandA;
+                    break;
+
+                case OpCode::JumpIfFalse:
+                    if (!stack[--stackTop].BoolValue)
+                    {
+                        ip = inst.OperandA;
+                    }
+                    break;
+
+                case OpCode::JumpIfTrue:
+                    if (stack[--stackTop].BoolValue)
+                    {
+                        ip = inst.OperandA;
+                    }
+                    break;
+
+                case OpCode::JumpIfFalsePeek:
+                    if (!stack[stackTop - 1].BoolValue)
+                    {
+                        ip = inst.OperandA;
+                    }
+                    else
+                    {
+                        --stackTop;
+                    }
+                    break;
+
+                case OpCode::JumpIfTruePeek:
+                    if (stack[stackTop - 1].BoolValue)
+                    {
+                        ip = inst.OperandA;
+                    }
+                    else
+                    {
+                        --stackTop;
+                    }
+                    break;
+
+                case OpCode::CallUser: {
+                    if (instance.CallFrames.size() >= kMaxCallDepth)
+                    {
+                        return raiseRuntimeError(inst.SourceLine,
+                                                 "関数呼び出しのネスト上限を超えました（無限再帰の可能性があります）");
+                    }
+                    const CompiledFunctionInfo& callee = program.Functions[inst.OperandA];
+                    instance.CallFrames.push_back({ip, functionIndex, frameBase});
+                    frameBase = stackTop - inst.OperandB;
+                    stackTop = frameBase + callee.LocalSlotCount;
+                    ensureStackCapacity(stackTop + 16);
+                    ip = callee.EntryIp;
+                    functionIndex = static_cast<int32_t>(inst.OperandA);
+                    break;
+                }
+
+                case OpCode::Return: {
+                    Value returnValue = Value::MakeVoid();
+                    if (inst.OperandA != 0)
+                    {
+                        returnValue = stack[--stackTop];
+                    }
+                    stackTop = frameBase;
+                    if (instance.CallFrames.empty())
+                    {
+                        if (outReturnValue)
+                        {
+                            *outReturnValue = returnValue;
+                        }
+                        return true;
+                    }
+                    const CallFrame caller = instance.CallFrames.back();
+                    instance.CallFrames.pop_back();
+                    ip = caller.ReturnIp;
+                    functionIndex = caller.FunctionIndex;
+                    frameBase = caller.FrameBase;
+                    if (inst.OperandA != 0)
+                    {
+                        instance.Stack[stackTop++] = returnValue;
+                    }
+                    break;
+                }
+
+                case OpCode::CallBuiltinStatic: {
+                    const BuiltinFunctionId fnId = static_cast<BuiltinFunctionId>(inst.OperandA);
+                    const uint32_t argBase = stackTop - inst.OperandB;
+                    Value ret = Value::MakeVoid();
+                    bool hasRet = true;
+
+                    switch (fnId)
+                    {
+                        // Input::
+                        case BuiltinFunctionId::Input_IsKeyHeld_Name: {
+                            const int vk = ApiCatalog::ResolveVirtualKeyFromName(
+                                GetStringFromPool(instance, stack[argBase].IntValue));
+                            ret = Value::MakeBool(vk != 0 && Input::IsKeyHeld(vk));
+                            break;
+                        }
+
+                        case BuiltinFunctionId::Input_IsKeyHeld_Code:
+                            ret = Value::MakeBool(Input::IsKeyHeld(stack[argBase].IntValue));
+                            break;
+
+                        case BuiltinFunctionId::Input_IsKeyPress_Name: {
+                            const int vk = ApiCatalog::ResolveVirtualKeyFromName(
+                                GetStringFromPool(instance, stack[argBase].IntValue));
+                            ret = Value::MakeBool(vk != 0 && Input::IsKeyPress(vk));
+                            break;
+                        }
+
+                        case BuiltinFunctionId::Input_IsKeyPress_Code:
+                            ret = Value::MakeBool(Input::IsKeyPress(stack[argBase].IntValue));
+                            break;
+
+                        case BuiltinFunctionId::Input_GetAxis: {
+                            const int negVk = ApiCatalog::ResolveVirtualKeyFromName(
+                                GetStringFromPool(instance, stack[argBase].IntValue));
+                            const int posVk = ApiCatalog::ResolveVirtualKeyFromName(
+                                GetStringFromPool(instance, stack[argBase + 1].IntValue));
+                            float axis = 0.0f;
+                            if (negVk != 0 && Input::IsKeyHeld(negVk))
+                            {
+                                axis -= 1.0f;
+                            }
+                            if (posVk != 0 && Input::IsKeyHeld(posVk))
+                            {
+                                axis += 1.0f;
+                            }
+                            ret = Value::MakeFloat(axis);
+                            break;
+                        }
+
+                        case BuiltinFunctionId::Input_GetMoveInput: {
+                            float mx = 0.0f;
+                            float my = 0.0f;
+                            if (Input::IsKeyHeld('A') || Input::IsKeyHeld(VK_LEFT))
+                            {
+                                mx -= 1.0f;
+                            }
+                            if (Input::IsKeyHeld('D') || Input::IsKeyHeld(VK_RIGHT))
+                            {
+                                mx += 1.0f;
+                            }
+                            if (Input::IsKeyHeld('S') || Input::IsKeyHeld(VK_DOWN))
+                            {
+                                my -= 1.0f;
+                            }
+                            if (Input::IsKeyHeld('W') || Input::IsKeyHeld(VK_UP))
+                            {
+                                my += 1.0f;
+                            }
+                            const float lenSq = mx * mx + my * my;
+                            if (lenSq > 1.0001f)
+                            {
+                                const float invLen = 1.0f / std::sqrt(lenSq);
+                                mx *= invLen;
+                                my *= invLen;
+                            }
+                            ret = Value::MakeFloat2(mx, my);
+                            break;
+                        }
+
+                        case BuiltinFunctionId::Input_GetMouseDelta: {
+                            const POINT delta = Input::GetMouseDelta();
+                            ret = Value::MakeFloat2(static_cast<float>(delta.x), static_cast<float>(delta.y));
+                            break;
+                        }
+
+                        // World::
+                        case BuiltinFunctionId::World_GetDeltaTime:
+                            ret = Value::MakeFloat(World::GetDeltaTime());
+                            break;
+
+                        case BuiltinFunctionId::World_GetRawDeltaTime:
+                            ret = Value::MakeFloat(World::GetRawDeltaTime());
+                            break;
+
+                        case BuiltinFunctionId::World_GetTime:
+                            ret = Value::MakeFloat(s_PlayTimeSeconds);
+                            break;
+
+                        case BuiltinFunctionId::World_GetFrameRate:
+                            ret = Value::MakeFloat(World::GetFrameRate());
+                            break;
+
+                        case BuiltinFunctionId::World_FindEntity: {
+                            const std::string& name = GetStringFromPool(instance, stack[argBase].IntValue);
+                            ret = Value::MakeEntity(World::FindEntityByName(name));
+                            break;
+                        }
+
+                        case BuiltinFunctionId::World_CreateEntity: {
+                            const std::string name = GetStringFromPool(instance, stack[argBase].IntValue);
+                            Entity created = World::CreateEntity();
+                            created.Add<NameComponent>().Add<TransformComponent>();
+                            if (!name.empty())
+                            {
+                                created.SetName(name);
+                            }
+                            s_RuntimeSpawnedEntities.push_back(created.GetID());
+                            ret = Value::MakeEntity(created.GetID());
+                            break;
+                        }
+
+                        case BuiltinFunctionId::World_DestroyEntity: {
+                            const EntityID target = stack[argBase].EntityValue;
+                            if (target != g_kINVALID_ENTITY && Registry::IsAlive(target))
+                            {
+                                World::DestroyEntity(Entity(target));
+                            }
+                            hasRet = false;
+                            break;
+                        }
+
+                        // Math::
+                        case BuiltinFunctionId::Math_Sin:
+                            ret = Value::MakeFloat(std::sin(stack[argBase].VectorValue[0]));
+                            break;
+
+                        case BuiltinFunctionId::Math_Cos:
+                            ret = Value::MakeFloat(std::cos(stack[argBase].VectorValue[0]));
+                            break;
+
+                        case BuiltinFunctionId::Math_Tan:
+                            ret = Value::MakeFloat(std::tan(stack[argBase].VectorValue[0]));
+                            break;
+
+                        case BuiltinFunctionId::Math_Asin:
+                            ret = Value::MakeFloat(std::asin(std::clamp(stack[argBase].VectorValue[0], -1.0f, 1.0f)));
+                            break;
+
+                        case BuiltinFunctionId::Math_Acos:
+                            ret = Value::MakeFloat(std::acos(std::clamp(stack[argBase].VectorValue[0], -1.0f, 1.0f)));
+                            break;
+
+                        case BuiltinFunctionId::Math_Atan2:
+                            ret = Value::MakeFloat(
+                                std::atan2(stack[argBase].VectorValue[0], stack[argBase + 1].VectorValue[0]));
+                            break;
+
+                        case BuiltinFunctionId::Math_Sqrt:
+                            ret = Value::MakeFloat(std::sqrt((std::max)(stack[argBase].VectorValue[0], 0.0f)));
+                            break;
+
+                        case BuiltinFunctionId::Math_Abs:
+                            ret = Value::MakeFloat(std::fabs(stack[argBase].VectorValue[0]));
+                            break;
+
+                        case BuiltinFunctionId::Math_Min:
+                            ret = Value::MakeFloat(
+                                (std::min)(stack[argBase].VectorValue[0], stack[argBase + 1].VectorValue[0]));
+                            break;
+
+                        case BuiltinFunctionId::Math_Max:
+                            ret = Value::MakeFloat(
+                                (std::max)(stack[argBase].VectorValue[0], stack[argBase + 1].VectorValue[0]));
+                            break;
+
+                        case BuiltinFunctionId::Math_Clamp:
+                            ret = Value::MakeFloat(std::clamp(stack[argBase].VectorValue[0],
+                                                              stack[argBase + 1].VectorValue[0],
+                                                              stack[argBase + 2].VectorValue[0]));
+                            break;
+
+                        case BuiltinFunctionId::Math_Lerp: {
+                            const float a = stack[argBase].VectorValue[0];
+                            const float b = stack[argBase + 1].VectorValue[0];
+                            const float t = stack[argBase + 2].VectorValue[0];
+                            ret = Value::MakeFloat(a + (b - a) * t);
+                            break;
+                        }
+
+                        case BuiltinFunctionId::Math_Lerp3: {
+                            const Value& a = stack[argBase];
+                            const Value& b = stack[argBase + 1];
+                            const float t = stack[argBase + 2].VectorValue[0];
+                            ret = Value::MakeFloat3(a.VectorValue[0] + (b.VectorValue[0] - a.VectorValue[0]) * t,
+                                                    a.VectorValue[1] + (b.VectorValue[1] - a.VectorValue[1]) * t,
+                                                    a.VectorValue[2] + (b.VectorValue[2] - a.VectorValue[2]) * t);
+                            break;
+                        }
+
+                        case BuiltinFunctionId::Math_SmoothStep: {
+                            const float e0 = stack[argBase].VectorValue[0];
+                            const float e1 = stack[argBase + 1].VectorValue[0];
+                            const float x = stack[argBase + 2].VectorValue[0];
+                            const float span = e1 - e0;
+                            float t = 0.0f;
+                            if (std::fabs(span) > 1.0e-8f)
+                            {
+                                t = std::clamp((x - e0) / span, 0.0f, 1.0f);
+                            }
+                            ret = Value::MakeFloat(t * t * (3.0f - 2.0f * t));
+                            break;
+                        }
+
+                        case BuiltinFunctionId::Math_Floor:
+                            ret = Value::MakeFloat(std::floor(stack[argBase].VectorValue[0]));
+                            break;
+
+                        case BuiltinFunctionId::Math_Ceil:
+                            ret = Value::MakeFloat(std::ceil(stack[argBase].VectorValue[0]));
+                            break;
+
+                        case BuiltinFunctionId::Math_Round:
+                            ret = Value::MakeFloat(std::round(stack[argBase].VectorValue[0]));
+                            break;
+
+                        case BuiltinFunctionId::Math_Pow:
+                            ret = Value::MakeFloat(
+                                std::pow(stack[argBase].VectorValue[0], stack[argBase + 1].VectorValue[0]));
+                            break;
+
+                        case BuiltinFunctionId::Math_Fmod: {
+                            const float denom = stack[argBase + 1].VectorValue[0];
+                            if (std::fabs(denom) <= 1.0e-20f)
+                            {
+                                ret = Value::MakeFloat(0.0f);
+                            }
+                            else
+                            {
+                                ret = Value::MakeFloat(std::fmod(stack[argBase].VectorValue[0], denom));
+                            }
+                            break;
+                        }
+
+                        case BuiltinFunctionId::Math_Dot: {
+                            const Value& a = stack[argBase];
+                            const Value& b = stack[argBase + 1];
+                            ret = Value::MakeFloat(a.VectorValue[0] * b.VectorValue[0] +
+                                                   a.VectorValue[1] * b.VectorValue[1] +
+                                                   a.VectorValue[2] * b.VectorValue[2]);
+                            break;
+                        }
+
+                        case BuiltinFunctionId::Math_Cross: {
+                            const Value& a = stack[argBase];
+                            const Value& b = stack[argBase + 1];
+                            ret = Value::MakeFloat3(
+                                a.VectorValue[1] * b.VectorValue[2] - a.VectorValue[2] * b.VectorValue[1],
+                                a.VectorValue[2] * b.VectorValue[0] - a.VectorValue[0] * b.VectorValue[2],
+                                a.VectorValue[0] * b.VectorValue[1] - a.VectorValue[1] * b.VectorValue[0]);
+                            break;
+                        }
+
+                        case BuiltinFunctionId::Math_Length: {
+                            const Value& v = stack[argBase];
+                            ret = Value::MakeFloat(std::sqrt(v.VectorValue[0] * v.VectorValue[0] +
+                                                             v.VectorValue[1] * v.VectorValue[1] +
+                                                             v.VectorValue[2] * v.VectorValue[2]));
+                            break;
+                        }
+
+                        case BuiltinFunctionId::Math_Distance: {
+                            const float dx = stack[argBase].VectorValue[0] - stack[argBase + 1].VectorValue[0];
+                            const float dy = stack[argBase].VectorValue[1] - stack[argBase + 1].VectorValue[1];
+                            const float dz = stack[argBase].VectorValue[2] - stack[argBase + 1].VectorValue[2];
+                            ret = Value::MakeFloat(std::sqrt(dx * dx + dy * dy + dz * dz));
+                            break;
+                        }
+
+                        case BuiltinFunctionId::Math_Normalize: {
+                            const Value& v = stack[argBase];
+                            const float lenSq = v.VectorValue[0] * v.VectorValue[0] +
+                                                v.VectorValue[1] * v.VectorValue[1] +
+                                                v.VectorValue[2] * v.VectorValue[2];
+                            if (lenSq > 1.0e-12f)
+                            {
+                                const float inv = 1.0f / std::sqrt(lenSq);
+                                ret = Value::MakeFloat3(v.VectorValue[0] * inv, v.VectorValue[1] * inv,
+                                                        v.VectorValue[2] * inv);
+                            }
+                            else
+                            {
+                                ret = Value::MakeFloat3(0.0f, 0.0f, 0.0f);
+                            }
+                            break;
+                        }
+
+                        // Debug::
+                        case BuiltinFunctionId::Debug_Log:
+                            AppendConsoleLog(ConsoleLogLevel::Info, selfEntity,
+                                             GetStringFromPool(instance, stack[argBase].IntValue));
+                            hasRet = false;
+                            break;
+
+                        case BuiltinFunctionId::Debug_Warning:
+                            AppendConsoleLog(ConsoleLogLevel::Warning, selfEntity,
+                                             GetStringFromPool(instance, stack[argBase].IntValue));
+                            hasRet = false;
+                            break;
+
+                        case BuiltinFunctionId::Debug_Error:
+                            AppendConsoleLog(ConsoleLogLevel::Error, selfEntity,
+                                             GetStringFromPool(instance, stack[argBase].IntValue));
+                            hasRet = false;
+                            break;
+
+                        default:
+                            hasRet = false;
+                            break;
+                    }
+
+                    stackTop = argBase;
+                    if (hasRet)
+                    {
+                        instance.Stack[stackTop++] = ret;
+                    }
+                    break;
+                }
+
+                case OpCode::CallBuiltinMethod: {
+                    const BuiltinMethodId methodId = static_cast<BuiltinMethodId>(inst.OperandA);
+                    const uint32_t argBase = stackTop - inst.OperandB;
+                    const uint32_t receiverSlot = argBase - 1;
+                    const Value receiver = stack[receiverSlot];
+                    Value ret = Value::MakeVoid();
+                    bool hasRet = false;
+
+                    switch (methodId)
+                    {
+                        case BuiltinMethodId::Vector_Length:
+                        case BuiltinMethodId::Vector_LengthSquared:
+                        case BuiltinMethodId::Vector_Normalized: {
+                            const int dim = GetVectorDimension(receiver.Type);
+                            float lenSq = 0.0f;
+                            for (int k = 0; k < dim; ++k)
+                            {
+                                lenSq += receiver.VectorValue[k] * receiver.VectorValue[k];
+                            }
+                            if (methodId == BuiltinMethodId::Vector_LengthSquared)
+                            {
+                                ret = Value::MakeFloat(lenSq);
+                            }
+                            else if (methodId == BuiltinMethodId::Vector_Length)
+                            {
+                                ret = Value::MakeFloat(std::sqrt(lenSq));
+                            }
+                            else
+                            {
+                                ret = receiver;
+                                if (lenSq > 1.0e-12f)
+                                {
+                                    const float inv = 1.0f / std::sqrt(lenSq);
+                                    for (int k = 0; k < dim; ++k)
+                                    {
+                                        ret.VectorValue[k] *= inv;
+                                    }
+                                }
+                            }
+                            hasRet = true;
+                            break;
+                        }
+
+                        case BuiltinMethodId::Entity_IsValid:
+                            ret = Value::MakeBool(receiver.EntityValue != g_kINVALID_ENTITY &&
+                                                  Registry::IsAlive(receiver.EntityValue));
+                            hasRet = true;
+                            break;
+
+                        case BuiltinMethodId::Entity_GetID:
+                            ret = Value::MakeInt(static_cast<int32_t>(receiver.EntityValue));
+                            hasRet = true;
+                            break;
+
+                        case BuiltinMethodId::Entity_GetName: {
+                            const std::string name = World::GetEntityName(receiver.EntityValue);
+                            const int32_t idx = AllocateTransientString(instance, name);
+                            ret = Value::MakeStringIndex(idx);
+                            hasRet = true;
+                            break;
+                        }
+
+                        case BuiltinMethodId::Entity_SetName: {
+                            if (receiver.EntityValue != g_kINVALID_ENTITY && Registry::IsAlive(receiver.EntityValue))
+                            {
+                                const std::string newName = GetStringFromPool(instance, stack[argBase].IntValue);
+                                Entity(receiver.EntityValue).SetName(newName);
+                            }
+                            break;
+                        }
+
+                        case BuiltinMethodId::Transform_Translate:
+                        case BuiltinMethodId::Transform_Rotate:
+                        case BuiltinMethodId::Transform_RotateDegrees:
+                        case BuiltinMethodId::Transform_LookAt:
+                        case BuiltinMethodId::Transform_Forward:
+                        case BuiltinMethodId::Transform_Right:
+                        case BuiltinMethodId::Transform_Up: {
+                            if (!EntityHasUnaComponent(receiver.EntityValue, ValueType::Transform))
+                            {
+                                return raiseRuntimeError(
+                                    inst.SourceLine,
+                                    "Transform コンポーネントが存在しないオブジェクトに対してメソッドを呼び出しました");
+                            }
+                            auto& tr =
+                                ComponentManager::GetComponentUnchecked<TransformComponent>(receiver.EntityValue);
+                            if (methodId == BuiltinMethodId::Transform_Translate)
+                            {
+                                tr.Position.x += stack[argBase].VectorValue[0];
+                                tr.Position.y += stack[argBase].VectorValue[1];
+                                tr.Position.z += stack[argBase].VectorValue[2];
+                                SyncTransformMutation(receiver.EntityValue, tr);
+                            }
+                            else if (methodId == BuiltinMethodId::Transform_Rotate)
+                            {
+                                tr.Rotation.x += stack[argBase].VectorValue[0];
+                                tr.Rotation.y += stack[argBase].VectorValue[1];
+                                tr.Rotation.z += stack[argBase].VectorValue[2];
+                                SyncTransformMutation(receiver.EntityValue, tr);
+                            }
+                            else if (methodId == BuiltinMethodId::Transform_RotateDegrees)
+                            {
+                                tr.Rotation.x += stack[argBase].VectorValue[0] * kDegToRadFactor;
+                                tr.Rotation.y += stack[argBase].VectorValue[1] * kDegToRadFactor;
+                                tr.Rotation.z += stack[argBase].VectorValue[2] * kDegToRadFactor;
+                                SyncTransformMutation(receiver.EntityValue, tr);
+                            }
+                            else if (methodId == BuiltinMethodId::Transform_LookAt)
+                            {
+                                const float dx = stack[argBase].VectorValue[0] - tr.Position.x;
+                                const float dy = stack[argBase].VectorValue[1] - tr.Position.y;
+                                const float dz = stack[argBase].VectorValue[2] - tr.Position.z;
+                                const float horiz = std::sqrt(dx * dx + dz * dz);
+                                if (horiz > 1.0e-6f || std::fabs(dy) > 1.0e-6f)
+                                {
+                                    tr.Rotation.y = std::atan2(dx, dz);
+                                    tr.Rotation.x = -std::atan2(dy, horiz);
+                                    tr.Rotation.z = 0.0f;
+                                    SyncTransformMutation(receiver.EntityValue, tr);
+                                }
+                            }
+                            else
+                            {
+                                const XMMATRIX rotMatrix =
+                                    XMMatrixRotationRollPitchYaw(tr.Rotation.x, tr.Rotation.y, tr.Rotation.z);
+                                XMVECTOR axis = XMVectorSet(0.0f, 0.0f, 1.0f, 0.0f);
+                                if (methodId == BuiltinMethodId::Transform_Right)
+                                {
+                                    axis = XMVectorSet(1.0f, 0.0f, 0.0f, 0.0f);
+                                }
+                                else if (methodId == BuiltinMethodId::Transform_Up)
+                                {
+                                    axis = XMVectorSet(0.0f, 1.0f, 0.0f, 0.0f);
+                                }
+                                XMFLOAT3 dir{};
+                                XMStoreFloat3(&dir, XMVector3Normalize(XMVector3TransformNormal(axis, rotMatrix)));
+                                ret = Value::MakeFloat3(dir.x, dir.y, dir.z);
+                                hasRet = true;
+                            }
+                            break;
+                        }
+
+                        case BuiltinMethodId::Physics_SetVelocity:
+                        case BuiltinMethodId::Physics_SetAngularVelocity:
+                        case BuiltinMethodId::Physics_AddImpulse:
+                        case BuiltinMethodId::Physics_AddForce: {
+                            if (!EntityHasUnaComponent(receiver.EntityValue, ValueType::Physics))
+                            {
+                                return raiseRuntimeError(
+                                    inst.SourceLine,
+                                    "Physics コンポーネントが存在しないオブジェクトに対して物理メソッドを呼び出しました");
+                            }
+                            auto& ph = ComponentManager::GetComponentUnchecked<PhysicsComponent>(receiver.EntityValue);
+                            XMFLOAT3 linear = ph.Velocity;
+                            XMFLOAT3 angular = ph.AngularVelocity;
+                            const Value& vecArg = stack[argBase];
+                            const float invMass = 1.0f / (std::max)(ph.Mass, 0.0001f);
+
+                            if (methodId == BuiltinMethodId::Physics_SetVelocity)
+                            {
+                                linear = {vecArg.VectorValue[0], vecArg.VectorValue[1], vecArg.VectorValue[2]};
+                            }
+                            else if (methodId == BuiltinMethodId::Physics_SetAngularVelocity)
+                            {
+                                angular = {vecArg.VectorValue[0], vecArg.VectorValue[1], vecArg.VectorValue[2]};
+                            }
+                            else if (methodId == BuiltinMethodId::Physics_AddImpulse)
+                            {
+                                linear.x += vecArg.VectorValue[0] * invMass;
+                                linear.y += vecArg.VectorValue[1] * invMass;
+                                linear.z += vecArg.VectorValue[2] * invMass;
+                            }
+                            else if (methodId == BuiltinMethodId::Physics_AddForce)
+                            {
+                                const float scale = invMass * s_CurrentDeltaTime;
+                                linear.x += vecArg.VectorValue[0] * scale;
+                                linear.y += vecArg.VectorValue[1] * scale;
+                                linear.z += vecArg.VectorValue[2] * scale;
+                            }
+
+                            if (PhysicsSystem* physicsSystem = SystemManager::GetSystem<PhysicsSystem>())
+                            {
+                                physicsSystem->ApplyRuntimeVelocity(receiver.EntityValue, linear, angular);
+                            }
+                            else
+                            {
+                                ph.Velocity = linear;
+                                ph.AngularVelocity = angular;
+                            }
+                            break;
+                        }
+
+                        case BuiltinMethodId::Animation_Play: {
+                            if (!EntityHasUnaComponent(receiver.EntityValue, ValueType::AnimationModel))
+                            {
+                                return raiseRuntimeError(inst.SourceLine,
+                                                         "AnimationModel コンポーネントが存在しないオブジェクトです");
+                            }
+                            auto& anim =
+                                ComponentManager::GetComponentUnchecked<AnimationModelComponent>(receiver.EntityValue);
+                            anim.CurrentAnimation = GetStringFromPool(instance, stack[argBase].IntValue);
+                            anim.CurrentTime = 0.0f;
+                            anim.IsPlaying = true;
+                            break;
+                        }
+
+                        case BuiltinMethodId::Animation_Stop: {
+                            if (!EntityHasUnaComponent(receiver.EntityValue, ValueType::AnimationModel))
+                            {
+                                return raiseRuntimeError(inst.SourceLine,
+                                                         "AnimationModel コンポーネントが存在しないオブジェクトです");
+                            }
+                            ComponentManager::GetComponentUnchecked<AnimationModelComponent>(receiver.EntityValue)
+                                .IsPlaying = false;
+                            break;
+                        }
+
+                        default:
+                            break;
+                    }
+
+                    stackTop = receiverSlot;
+                    if (hasRet)
+                    {
+                        instance.Stack[stackTop++] = ret;
+                    }
+                    break;
+                }
+            }
+        }
+
+        return true;
+    }
+}

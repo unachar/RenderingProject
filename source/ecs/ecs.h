@@ -52,6 +52,7 @@ struct ComponentType
     static const ComponentType PROCEDURAL_TERRAIN;
     static const ComponentType PROCEDURAL_MOTION;
     static const ComponentType NIAGARA;
+    static const ComponentType SCRIPT;
 
     ComponentTypeID Value = MAX;
 

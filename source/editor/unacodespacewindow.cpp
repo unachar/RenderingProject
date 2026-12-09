@@ -1,0 +1,1488 @@
+#include "pch.h"
+#include "unacodespacewindow.h"
+#include "imguimanager.h"
+#include "editorpreferences.h"
+#include "proceduralio.h"
+#include "projectmanager.h"
+#include "componentmanager.h"
+#include "world.h"
+#include "systems/scriptsystem.h"
+#include "scripting/unaapi.h"
+#include "scripting/unacompiler.h"
+#include "scripting/unalexer.h"
+#include "scripting/unavm.h"
+#include <imgui_internal.h>
+#include <algorithm>
+#include <cctype>
+#include <cstdio>
+
+namespace
+{
+    constexpr wchar_t kUnaFileFilter[] = L"UNA Script (*.una)\0*.una\0";
+
+    enum class CompletionContextMode : uint8_t
+    {
+        None = 0,
+        GeneralIdentifier,
+        Attribute,
+        ComponentTemplateArg,
+        NamespaceMember,
+        ObjectMember,
+    };
+
+    struct CodeSpaceState
+    {
+        EntityID BoundEntity = g_kINVALID_ENTITY;
+        std::filesystem::path StandaloneFilePath;
+        std::string Buffer;
+        bool BufferDirty = false;
+        bool WindowFocused = false;
+        bool ShowApiSidebar = true;
+
+        // Cursor & jump state
+        int CursorBytePos = 0;
+        int SelectionStart = 0;
+        int SelectionEnd = 0;
+        int CurrentLine = 1;
+        int CurrentColumn = 1;
+        int PendingJumpByteOffset = -1;
+        bool PendingFocusEditor = false;
+
+        // Live syntax highlight & diagnostics cache
+        uint64_t HighlightedHash = 0;
+        std::vector<Una::Token> HighlightTokens;
+        std::vector<size_t> LineStartOffsets;
+        std::vector<Una::Diagnostic> LiveDiagnostics;
+        double LastCompileMs = 0.0;
+        bool CompileOk = true;
+
+        // IntelliSense / Autocomplete popup state
+        bool CompletionOpen = false;
+        bool ForceOpenCompletion = false;
+        bool DismissedAtCurrentToken = false;
+        size_t DismissedTokenStart = SIZE_MAX;
+        CompletionContextMode ContextMode = CompletionContextMode::None;
+        size_t ReplaceStartOffset = 0;
+        size_t ReplaceLength = 0;
+        std::string FilterPrefix;
+        std::vector<Una::CompletionItem> FilteredCompletions;
+        int SelectedCompletionIndex = 0;
+        bool PendingAcceptCompletion = false;
+        std::string PendingInsertSnippet;
+        ImVec2 CaretScreenPos = {0.0f, 0.0f};
+        std::string StatusMessage;
+    };
+
+    CodeSpaceState s_State;
+
+    bool StartsWithCaseInsensitive(const std::string& text, const std::string& prefix)
+    {
+        if (prefix.empty())
+        {
+            return true;
+        }
+        if (prefix.size() > text.size())
+        {
+            return false;
+        }
+        for (size_t i = 0; i < prefix.size(); ++i)
+        {
+            const unsigned char a = static_cast<unsigned char>(text[i]);
+            const unsigned char b = static_cast<unsigned char>(prefix[i]);
+            if (std::tolower(a) != std::tolower(b))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    bool ContainsCaseInsensitive(const std::string& text, const std::string& needle)
+    {
+        if (needle.empty())
+        {
+            return true;
+        }
+        if (needle.size() > text.size())
+        {
+            return false;
+        }
+        for (size_t start = 0; start + needle.size() <= text.size(); ++start)
+        {
+            bool matched = true;
+            for (size_t j = 0; j < needle.size(); ++j)
+            {
+                const unsigned char a = static_cast<unsigned char>(text[start + j]);
+                const unsigned char b = static_cast<unsigned char>(needle[j]);
+                if (std::tolower(a) != std::tolower(b))
+                {
+                    matched = false;
+                    break;
+                }
+            }
+            if (matched)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool IsIdentChar(char ch)
+    {
+        const unsigned char u = static_cast<unsigned char>(ch);
+        return std::isalnum(u) != 0 || u == '_';
+    }
+
+    void RebuildLineOffsets(const std::string& text, std::vector<size_t>& outLineStarts)
+    {
+        outLineStarts.clear();
+        outLineStarts.push_back(0);
+        for (size_t i = 0; i < text.size(); ++i)
+        {
+            if (text[i] == '\n')
+            {
+                outLineStarts.push_back(i + 1);
+            }
+        }
+    }
+
+    void OffsetToLineColumn(const std::vector<size_t>& lineStarts, size_t byteOffset, int& outLine, int& outColumn)
+    {
+        if (lineStarts.empty())
+        {
+            outLine = 1;
+            outColumn = 1;
+            return;
+        }
+        auto upper = std::upper_bound(lineStarts.begin(), lineStarts.end(), byteOffset);
+        size_t lineIndex = 0;
+        if (upper != lineStarts.begin())
+        {
+            lineIndex = static_cast<size_t>((upper - lineStarts.begin()) - 1);
+        }
+        outLine = static_cast<int>(lineIndex + 1);
+        outColumn = static_cast<int>((byteOffset - lineStarts[lineIndex]) + 1);
+    }
+
+    size_t LineToByteOffset(const std::vector<size_t>& lineStarts, int oneBasedLine)
+    {
+        if (lineStarts.empty() || oneBasedLine <= 1)
+        {
+            return 0;
+        }
+        const size_t idx = static_cast<size_t>(oneBasedLine - 1);
+        if (idx >= lineStarts.size())
+        {
+            return lineStarts.back();
+        }
+        return lineStarts[idx];
+    }
+
+    void RefreshSyntaxAndCompileCache(bool forceCompile)
+    {
+        const uint64_t hash = ScriptSystem::ComputeSourceHash(s_State.Buffer);
+        if (!forceCompile && hash == s_State.HighlightedHash)
+        {
+            return;
+        }
+
+        s_State.HighlightedHash = hash;
+        RebuildLineOffsets(s_State.Buffer, s_State.LineStartOffsets);
+
+        std::vector<Una::Diagnostic> lexDiagnostics;
+        Una::Lexer::Tokenize(s_State.Buffer, s_State.HighlightTokens, lexDiagnostics, true);
+
+        if (s_State.BoundEntity != g_kINVALID_ENTITY && Registry::IsAlive(s_State.BoundEntity) &&
+            ComponentManager::HasComponent<ScriptComponent>(s_State.BoundEntity))
+        {
+            auto& script = ComponentManager::GetComponentUnchecked<ScriptComponent>(s_State.BoundEntity);
+            script.SourceCode = s_State.Buffer;
+            ++script.Revision;
+            s_State.CompileOk = ScriptSystem::EnsureCompiled(s_State.BoundEntity, script, forceCompile);
+            if (script.Runtime)
+            {
+                s_State.LiveDiagnostics = script.Runtime->CompileDiagnostics;
+                s_State.LastCompileMs = script.Runtime->LastCompileMilliseconds;
+            }
+        }
+        else
+        {
+            Una::CompiledProgram tempProgram{};
+            s_State.LiveDiagnostics.clear();
+            const auto start = std::chrono::steady_clock::now();
+            s_State.CompileOk = Una::Compiler::Compile(s_State.Buffer, tempProgram, s_State.LiveDiagnostics);
+            const auto finish = std::chrono::steady_clock::now();
+            s_State.LastCompileMs = std::chrono::duration<double, std::milli>(finish - start).count();
+        }
+    }
+
+    void SyncBufferFromBoundTarget()
+    {
+        if (s_State.BoundEntity != g_kINVALID_ENTITY && Registry::IsAlive(s_State.BoundEntity) &&
+            ComponentManager::HasComponent<ScriptComponent>(s_State.BoundEntity))
+        {
+            auto& script = ComponentManager::GetComponentUnchecked<ScriptComponent>(s_State.BoundEntity);
+            ScriptSystem::EnsureCompiled(s_State.BoundEntity, script, false);
+            s_State.Buffer = script.SourceCode;
+            s_State.HighlightedHash = 0;
+            s_State.BufferDirty = false;
+            RefreshSyntaxAndCompileCache(true);
+        }
+    }
+
+    bool IsControlFlowWord(const std::string& word)
+    {
+        return word == "if" || word == "else" || word == "for" || word == "while" || word == "switch" ||
+               word == "case" || word == "default" || word == "return" || word == "break" || word == "continue";
+    }
+
+    ImU32 ClassifyTokenColor(const std::vector<Una::Token>& tokens, size_t index)
+    {
+        const Una::Token& tok = tokens[index];
+        switch (tok.Kind)
+        {
+            case Una::TokenKind::Comment:
+                return IM_COL32(106, 153, 85, 255);
+
+            case Una::TokenKind::StringLiteral:
+                return IM_COL32(214, 157, 133, 255);
+
+            case Una::TokenKind::IntLiteral:
+            case Una::TokenKind::FloatLiteral:
+                return IM_COL32(181, 206, 168, 255);
+
+            case Una::TokenKind::At:
+                return IM_COL32(220, 190, 110, 255);
+
+            case Una::TokenKind::Identifier: {
+                if (index > 0 && tokens[index - 1].Kind == Una::TokenKind::At)
+                {
+                    return IM_COL32(220, 190, 110, 255);
+                }
+                if (IsControlFlowWord(tok.Text))
+                {
+                    return IM_COL32(216, 160, 223, 255);
+                }
+                if (Una::Lexer::IsKeyword(tok.Text))
+                {
+                    return IM_COL32(86, 156, 214, 255);
+                }
+                if (tok.Text == "void" || tok.Text == "bool" || tok.Text == "int" || tok.Text == "float" ||
+                    tok.Text == "string")
+                {
+                    return IM_COL32(86, 156, 214, 255);
+                }
+                if (Una::Lexer::IsTypeKeyword(tok.Text) || Una::ApiCatalog::IsKnownNamespace(tok.Text))
+                {
+                    return IM_COL32(78, 201, 176, 255);
+                }
+                if (tok.Text == "self" || tok.Text == "transform")
+                {
+                    return IM_COL32(156, 220, 254, 255);
+                }
+                if (tok.Text == "GetComponent" || tok.Text == "HasComponent" || tok.Text == "AddComponent")
+                {
+                    return IM_COL32(220, 220, 170, 255);
+                }
+                if (index + 1 < tokens.size() && tokens[index + 1].Kind == Una::TokenKind::LParen)
+                {
+                    return IM_COL32(220, 220, 170, 255);
+                }
+                if (index > 0 && tokens[index - 1].Kind == Una::TokenKind::Dot)
+                {
+                    return IM_COL32(156, 220, 254, 255);
+                }
+                return IM_COL32(222, 226, 234, 255);
+            }
+
+            default:
+                return IM_COL32(204, 208, 216, 255);
+        }
+    }
+
+    const char* GetCompletionKindBadge(Una::CompletionKind kind, ImU32& outBadgeColor)
+    {
+        switch (kind)
+        {
+            case Una::CompletionKind::Component:
+                outBadgeColor = IM_COL32(78, 201, 176, 255);
+                return "Comp";
+
+            case Una::CompletionKind::Type:
+                outBadgeColor = IM_COL32(86, 156, 214, 255);
+                return "Type";
+
+            case Una::CompletionKind::Namespace:
+                outBadgeColor = IM_COL32(78, 201, 176, 255);
+                return "NS";
+
+            case Una::CompletionKind::Function:
+            case Una::CompletionKind::Method:
+                outBadgeColor = IM_COL32(220, 220, 170, 255);
+                return "Fn";
+
+            case Una::CompletionKind::Field:
+            case Una::CompletionKind::Variable:
+                outBadgeColor = IM_COL32(156, 220, 254, 255);
+                return "Prop";
+
+            case Una::CompletionKind::Constant:
+                outBadgeColor = IM_COL32(181, 206, 168, 255);
+                return "Const";
+
+            case Una::CompletionKind::Attribute:
+                outBadgeColor = IM_COL32(220, 190, 110, 255);
+                return "Attr";
+
+            default:
+                outBadgeColor = IM_COL32(216, 160, 223, 255);
+                return "Key";
+        }
+    }
+
+    void UpdateCompletionCandidates()
+    {
+        const std::string& text = s_State.Buffer;
+        const size_t cursor = std::min(static_cast<size_t>(std::max(0, s_State.CursorBytePos)), text.size());
+
+        // Check if cursor is inside a comment or string literal on the current line
+        size_t lineBegin = cursor;
+        while (lineBegin > 0 && text[lineBegin - 1] != '\n')
+        {
+            --lineBegin;
+        }
+        bool inQuotes = false;
+        for (size_t i = lineBegin; i < cursor; ++i)
+        {
+            if (!inQuotes && i + 1 < cursor && text[i] == '/' && text[i + 1] == '/')
+            {
+                s_State.CompletionOpen = false;
+                return;
+            }
+            if (text[i] == '"' && (i == lineBegin || text[i - 1] != '\\'))
+            {
+                inQuotes = !inQuotes;
+            }
+        }
+        if (inQuotes && !s_State.ForceOpenCompletion)
+        {
+            s_State.CompletionOpen = false;
+            return;
+        }
+
+        // Find identifier prefix right before cursor
+        size_t wordStart = cursor;
+        while (wordStart > 0 && IsIdentChar(text[wordStart - 1]))
+        {
+            --wordStart;
+        }
+
+        if (s_State.DismissedAtCurrentToken && s_State.DismissedTokenStart == wordStart && !s_State.ForceOpenCompletion)
+        {
+            s_State.CompletionOpen = false;
+            return;
+        }
+        if (s_State.DismissedTokenStart != wordStart)
+        {
+            s_State.DismissedAtCurrentToken = false;
+        }
+
+        std::string prefix = text.substr(wordStart, cursor - wordStart);
+        CompletionContextMode mode = CompletionContextMode::None;
+        std::vector<Una::CompletionItem> sourcePool;
+
+        // 1. Attribute context: `@` right before wordStart
+        if (wordStart > 0 && text[wordStart - 1] == '@')
+        {
+            mode = CompletionContextMode::Attribute;
+            s_State.ReplaceStartOffset = wordStart - 1;
+            s_State.ReplaceLength = (cursor - wordStart) + 1;
+            prefix = "@" + prefix;
+            for (const auto& item : Una::ApiCatalog::GetGlobalCompletions())
+            {
+                if (item.Kind == Una::CompletionKind::Attribute)
+                {
+                    sourcePool.push_back(item);
+                }
+            }
+        }
+        // 2. Namespace member context: `Namespace::` right before wordStart
+        else if (wordStart >= 2 && text[wordStart - 1] == ':' && text[wordStart - 2] == ':')
+        {
+            size_t nsEnd = wordStart - 2;
+            size_t nsStart = nsEnd;
+            while (nsStart > 0 && IsIdentChar(text[nsStart - 1]))
+            {
+                --nsStart;
+            }
+            const std::string nsName = text.substr(nsStart, nsEnd - nsStart);
+            if (Una::ApiCatalog::IsKnownNamespace(nsName))
+            {
+                mode = CompletionContextMode::NamespaceMember;
+                s_State.ReplaceStartOffset = wordStart;
+                s_State.ReplaceLength = cursor - wordStart;
+                sourcePool = Una::ApiCatalog::GetNamespaceCompletions(nsName);
+            }
+        }
+        // 3. Component template argument context: `GetComponent<` / `HasComponent<` / `AddComponent<`
+        else if (wordStart > 0 && text[wordStart - 1] == '<')
+        {
+            size_t fnEnd = wordStart - 1;
+            size_t fnStart = fnEnd;
+            while (fnStart > 0 && IsIdentChar(text[fnStart - 1]))
+            {
+                --fnStart;
+            }
+            const std::string fnName = text.substr(fnStart, fnEnd - fnStart);
+            if (fnName == "GetComponent" || fnName == "HasComponent" || fnName == "AddComponent")
+            {
+                mode = CompletionContextMode::ComponentTemplateArg;
+                s_State.ReplaceStartOffset = wordStart;
+                s_State.ReplaceLength = cursor - wordStart;
+                for (auto comp : Una::ApiCatalog::GetComponentTypeCompletions())
+                {
+                    comp.InsertText = comp.Label + ">()";
+                    sourcePool.push_back(std::move(comp));
+                }
+            }
+        }
+        // 4. Member access context: `receiver.` right before wordStart
+        else if (wordStart > 0 && text[wordStart - 1] == '.')
+        {
+            Una::ValueType receiverType = Una::ValueType::Void;
+            if (Una::Compiler::InferReceiverTypeBeforeDot(text, wordStart - 1, receiverType))
+            {
+                mode = CompletionContextMode::ObjectMember;
+                s_State.ReplaceStartOffset = wordStart;
+                s_State.ReplaceLength = cursor - wordStart;
+                sourcePool = Una::ApiCatalog::GetMemberCompletions(receiverType);
+            }
+        }
+        // 5. General identifier / Ctrl+Space context
+        else if (prefix.size() >= 1 || s_State.ForceOpenCompletion)
+        {
+            mode = CompletionContextMode::GeneralIdentifier;
+            s_State.ReplaceStartOffset = wordStart;
+            s_State.ReplaceLength = cursor - wordStart;
+            sourcePool = Una::ApiCatalog::GetGlobalCompletions();
+
+            std::vector<Una::EditorSymbolInfo> userSymbols;
+            Una::Compiler::CollectVisibleSymbols(text, wordStart, userSymbols);
+            for (const auto& sym : userSymbols)
+            {
+                if (sym.Name == prefix && !s_State.ForceOpenCompletion)
+                {
+                    continue;
+                }
+                Una::CompletionItem item{};
+                item.Kind = sym.IsFunction ? Una::CompletionKind::Function : Una::CompletionKind::Variable;
+                item.Label = sym.Name;
+                item.InsertText = sym.IsFunction ? (sym.Name + "(") : sym.Name;
+                item.Detail = sym.Signature;
+                item.Description = sym.IsFunction ? "スクリプト内ユーザー定義関数" : "スクリプト内宣言済み変数";
+                sourcePool.push_back(std::move(item));
+            }
+        }
+
+        if (mode == CompletionContextMode::None)
+        {
+            s_State.CompletionOpen = false;
+            return;
+        }
+
+        // Filter and prioritize prefix matches first, then substring matches
+        std::vector<Una::CompletionItem> prefixMatches;
+        std::vector<Una::CompletionItem> substringMatches;
+        for (const auto& candidate : sourcePool)
+        {
+            if (StartsWithCaseInsensitive(candidate.Label, prefix))
+            {
+                if (mode == CompletionContextMode::GeneralIdentifier && !s_State.ForceOpenCompletion &&
+                    candidate.Label == prefix && candidate.InsertText == prefix)
+                {
+                    continue;
+                }
+                prefixMatches.push_back(candidate);
+            }
+            else if (!prefix.empty() && ContainsCaseInsensitive(candidate.Label, prefix))
+            {
+                substringMatches.push_back(candidate);
+            }
+        }
+
+        s_State.FilteredCompletions = std::move(prefixMatches);
+        s_State.FilteredCompletions.insert(s_State.FilteredCompletions.end(), substringMatches.begin(),
+                                           substringMatches.end());
+        s_State.ContextMode = mode;
+        s_State.FilterPrefix = prefix;
+
+        if (s_State.FilteredCompletions.empty())
+        {
+            s_State.CompletionOpen = false;
+            s_State.ForceOpenCompletion = false;
+            return;
+        }
+
+        s_State.CompletionOpen = true;
+        if (s_State.SelectedCompletionIndex >= static_cast<int>(s_State.FilteredCompletions.size()) ||
+            s_State.SelectedCompletionIndex < 0)
+        {
+            s_State.SelectedCompletionIndex = 0;
+        }
+    }
+
+    int EditorInputCallback(ImGuiInputTextCallbackData* data)
+    {
+        if (data->EventFlag == ImGuiInputTextFlags_CallbackResize)
+        {
+            s_State.Buffer.resize(static_cast<size_t>(data->BufTextLen));
+            data->Buf = s_State.Buffer.data();
+            return 0;
+        }
+
+        if (data->EventFlag == ImGuiInputTextFlags_CallbackCompletion)
+        {
+            if (!s_State.CompletionOpen)
+            {
+                data->InsertChars(data->CursorPos, "    ");
+            }
+            return 0;
+        }
+
+        if (data->EventFlag == ImGuiInputTextFlags_CallbackAlways)
+        {
+            if (s_State.PendingJumpByteOffset >= 0)
+            {
+                const int clamped = std::clamp(s_State.PendingJumpByteOffset, 0, data->BufTextLen);
+                data->CursorPos = clamped;
+                data->SelectionStart = clamped;
+                data->SelectionEnd = clamped;
+                s_State.PendingJumpByteOffset = -1;
+            }
+
+            if (!s_State.PendingInsertSnippet.empty())
+            {
+                const int pos = std::clamp(data->CursorPos, 0, data->BufTextLen);
+                data->InsertChars(pos, s_State.PendingInsertSnippet.c_str());
+                s_State.PendingInsertSnippet.clear();
+            }
+
+            if (s_State.PendingAcceptCompletion && s_State.CompletionOpen && s_State.SelectedCompletionIndex >= 0 &&
+                s_State.SelectedCompletionIndex < static_cast<int>(s_State.FilteredCompletions.size()))
+            {
+                const Una::CompletionItem chosen =
+                    s_State.FilteredCompletions[static_cast<size_t>(s_State.SelectedCompletionIndex)];
+                const int start = std::clamp(static_cast<int>(s_State.ReplaceStartOffset), 0, data->BufTextLen);
+                const int maxDel = data->BufTextLen - start;
+                const int delCount = std::clamp(static_cast<int>(s_State.ReplaceLength), 0, maxDel);
+                if (delCount > 0)
+                {
+                    data->DeleteChars(start, delCount);
+                }
+                data->InsertChars(start, chosen.InsertText.c_str());
+                s_State.PendingAcceptCompletion = false;
+                s_State.ForceOpenCompletion = false;
+
+                // Keep completion open immediately if the accepted item ended with `::`, `<`, or `.`
+                if (!chosen.InsertText.empty())
+                {
+                    const char lastChar = chosen.InsertText.back();
+                    if (lastChar != ':' && lastChar != '<' && lastChar != '.')
+                    {
+                        s_State.CompletionOpen = false;
+                    }
+                }
+            }
+
+            s_State.PendingAcceptCompletion = false;
+            s_State.CursorBytePos = data->CursorPos;
+            s_State.SelectionStart = data->SelectionStart;
+            s_State.SelectionEnd = data->SelectionEnd;
+        }
+        return 0;
+    }
+
+    void SaveCurrentCodeToFile(bool forceSaveAs)
+    {
+        std::filesystem::path targetPath = s_State.StandaloneFilePath;
+        if (targetPath.empty() && s_State.BoundEntity != g_kINVALID_ENTITY && Registry::IsAlive(s_State.BoundEntity) &&
+            ComponentManager::HasComponent<ScriptComponent>(s_State.BoundEntity))
+        {
+            const auto& comp = ComponentManager::GetComponentUnchecked<ScriptComponent>(s_State.BoundEntity);
+            if (!comp.AssetPath.empty())
+            {
+                targetPath = std::filesystem::u8path(comp.AssetPath);
+            }
+        }
+
+        if (forceSaveAs || targetPath.empty())
+        {
+            std::filesystem::path chosenPath;
+            if (!ProceduralIO::SaveFileDialog(kUnaFileFilter, L"una", L"NewScript.una", chosenPath))
+            {
+                return;
+            }
+            targetPath = chosenPath;
+        }
+
+        std::string saveError;
+        if (ScriptSystem::SaveSourceToFile(targetPath, s_State.Buffer, saveError))
+        {
+            std::error_code relErr;
+            const std::filesystem::path relative =
+                std::filesystem::relative(targetPath, std::filesystem::current_path(relErr), relErr);
+            const std::string displayPath =
+                (!relErr && !relative.empty()) ? relative.generic_string() : targetPath.generic_string();
+
+            if (s_State.BoundEntity != g_kINVALID_ENTITY && Registry::IsAlive(s_State.BoundEntity) &&
+                ComponentManager::HasComponent<ScriptComponent>(s_State.BoundEntity))
+            {
+                auto& comp = ComponentManager::GetComponentUnchecked<ScriptComponent>(s_State.BoundEntity);
+                comp.AssetPath = displayPath;
+                comp.SyncWithAsset = true;
+                comp.SourceCode = s_State.Buffer;
+                ScriptSystem::EnsureCompiled(s_State.BoundEntity, comp, true);
+            }
+            else
+            {
+                s_State.StandaloneFilePath = targetPath;
+            }
+            s_State.BufferDirty = false;
+            s_State.StatusMessage = "保存完了: " + displayPath;
+            ImGuiManager::AddLog("UNA Script 保存: %s", displayPath.c_str());
+        }
+        else
+        {
+            s_State.StatusMessage = saveError;
+            ImGuiManager::AddLog("UNA Script 保存失敗: %s", saveError.c_str());
+        }
+    }
+
+    void DrawToolbar()
+    {
+        // Target entity / file selector
+        std::string currentTargetLabel = "スタンドアロン編集";
+        if (s_State.BoundEntity != g_kINVALID_ENTITY && Registry::IsAlive(s_State.BoundEntity) &&
+            ComponentManager::HasComponent<ScriptComponent>(s_State.BoundEntity))
+        {
+            std::string entName = World::GetEntityName(s_State.BoundEntity);
+            if (entName.empty())
+            {
+                entName = "Entity";
+            }
+            currentTargetLabel = entName + " (#" + std::to_string(s_State.BoundEntity) + ")";
+        }
+        else if (!s_State.StandaloneFilePath.empty())
+        {
+            currentTargetLabel = s_State.StandaloneFilePath.filename().generic_string();
+        }
+
+        ImGui::SetNextItemWidth(210.0f);
+        if (ImGui::BeginCombo("##UnaTargetCombo", currentTargetLabel.c_str()))
+        {
+            const auto& entities = ComponentManager::GetDenseEntities<ScriptComponent>();
+            for (EntityID ent : entities)
+            {
+                if (!Registry::IsAlive(ent))
+                {
+                    continue;
+                }
+                std::string label = World::GetEntityName(ent);
+                if (label.empty())
+                {
+                    label = "Entity";
+                }
+                label += " (#" + std::to_string(ent) + ")";
+                const bool selected = (s_State.BoundEntity == ent);
+                if (ImGui::Selectable(label.c_str(), selected))
+                {
+                    UnaCodeSpaceWindow::OpenForEntity(ent);
+                }
+            }
+            ImGui::EndCombo();
+        }
+        ImGui::SetItemTooltip("編集対象の ScriptComponent オブジェクトを切り替えます");
+
+        ImGui::SameLine();
+        if (ImGui::Button("コンパイル (F7)"))
+        {
+            RefreshSyntaxAndCompileCache(true);
+            s_State.StatusMessage = s_State.CompileOk ? "ビルド成功" : "コンパイルエラーがあります";
+        }
+
+        ImGui::SameLine();
+        if (ImGui::Button("保存 (Ctrl+S)"))
+        {
+            SaveCurrentCodeToFile(false);
+        }
+
+        ImGui::SameLine();
+        if (ImGui::Button("別名保存..."))
+        {
+            SaveCurrentCodeToFile(true);
+        }
+
+        ImGui::SameLine();
+        if (ImGui::Button(".una を開く..."))
+        {
+            std::filesystem::path chosen;
+            if (ProceduralIO::OpenFileDialog(kUnaFileFilter, chosen))
+            {
+                std::string loaded;
+                std::string err;
+                if (ScriptSystem::LoadSourceFromFile(chosen, loaded, err))
+                {
+                    s_State.Buffer = std::move(loaded);
+                    s_State.HighlightedHash = 0;
+                    if (s_State.BoundEntity != g_kINVALID_ENTITY && Registry::IsAlive(s_State.BoundEntity) &&
+                        ComponentManager::HasComponent<ScriptComponent>(s_State.BoundEntity))
+                    {
+                        std::error_code relErr;
+                        const auto rel =
+                            std::filesystem::relative(chosen, std::filesystem::current_path(relErr), relErr);
+                        auto& comp = ComponentManager::GetComponentUnchecked<ScriptComponent>(s_State.BoundEntity);
+                        comp.AssetPath = (!relErr && !rel.empty()) ? rel.generic_string() : chosen.generic_string();
+                        comp.SyncWithAsset = true;
+                    }
+                    else
+                    {
+                        s_State.StandaloneFilePath = chosen;
+                    }
+                    RefreshSyntaxAndCompileCache(true);
+                }
+            }
+        }
+
+        ImGui::SameLine();
+        if (ImGui::Button("テンプレート..."))
+        {
+            ImGui::OpenPopup("UnaTemplatePopup");
+        }
+        if (ImGui::BeginPopup("UnaTemplatePopup"))
+        {
+            ImGui::TextDisabled("UNA サンプルテンプレート");
+            ImGui::Separator();
+            for (const auto& tmpl : Una::ApiCatalog::GetTemplates())
+            {
+                if (ImGui::MenuItem(tmpl.Title.c_str()))
+                {
+                    s_State.Buffer = tmpl.Code;
+                    s_State.HighlightedHash = 0;
+                    s_State.PendingJumpByteOffset = 0;
+                    RefreshSyntaxAndCompileCache(true);
+                }
+                if (ImGui::IsItemHovered())
+                {
+                    ImGui::SetTooltip("%s", tmpl.Description.c_str());
+                }
+            }
+            ImGui::EndPopup();
+        }
+
+        ImGui::SameLine();
+        const bool isPlaying = ProjectManager::IsPlaying();
+        if (ImGui::Button(isPlaying ? "■ 停止" : "▶ 再生テスト"))
+        {
+            RefreshSyntaxAndCompileCache(true);
+            ProjectManager::TogglePlay();
+        }
+
+        ImGui::SameLine();
+        ImGui::Checkbox("API 辞書", &s_State.ShowApiSidebar);
+
+        // Compile status badge on the right
+        ImGui::SameLine();
+        if (s_State.CompileOk)
+        {
+            ImGui::TextColored(ImVec4(0.40f, 0.88f, 0.56f, 1.0f), "● 正常 (%.2f ms)", s_State.LastCompileMs);
+        }
+        else
+        {
+            ImGui::TextColored(ImVec4(0.95f, 0.42f, 0.44f, 1.0f), "● エラー %zu 件", s_State.LiveDiagnostics.size());
+        }
+    }
+
+    void DrawCodeEditorPane(float editorHeight)
+    {
+        const float gutterWidth = 48.0f;
+        const ImVec2 avail = ImGui::GetContentRegionAvail();
+        const float totalWidth = (std::max)(avail.x, 120.0f);
+        const float codeWidth = (std::max)(totalWidth - gutterWidth, 80.0f);
+        const float fontSize = ImGui::GetFontSize();
+        const ImGuiStyle& style = ImGui::GetStyle();
+
+        ImGui::BeginGroup();
+
+        // Reserve left gutter rect
+        const ImVec2 gutterMin = ImGui::GetCursorScreenPos();
+        const ImVec2 gutterMax = ImVec2(gutterMin.x + gutterWidth, gutterMin.y + editorHeight);
+        ImGui::InvisibleButton("##UnaGutter", ImVec2(gutterWidth, editorHeight));
+        ImDrawList* parentDrawList = ImGui::GetWindowDrawList();
+        parentDrawList->AddRectFilled(gutterMin, gutterMax, IM_COL32(26, 29, 36, 255));
+        parentDrawList->AddLine(ImVec2(gutterMax.x - 1.0f, gutterMin.y), ImVec2(gutterMax.x - 1.0f, gutterMax.y),
+                                IM_COL32(52, 58, 70, 255));
+
+        ImGui::SameLine(0.0f, 0.0f);
+
+        const ImGuiID editorWidgetId = ImGui::GetID("##UnaCodeSourceInput");
+        const bool editorActive = (ImGui::GetActiveID() == editorWidgetId);
+        ImGuiIO& io = ImGui::GetIO();
+
+        // Intercept IntelliSense navigation keys BEFORE InputTextMultiline consumes them
+        if (editorActive)
+        {
+            if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_Space, false))
+            {
+                s_State.ForceOpenCompletion = true;
+                s_State.DismissedAtCurrentToken = false;
+            }
+            if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_S, false))
+            {
+                SaveCurrentCodeToFile(io.KeyShift);
+            }
+            if (ImGui::IsKeyPressed(ImGuiKey_F7, false))
+            {
+                RefreshSyntaxAndCompileCache(true);
+            }
+
+            if (s_State.CompletionOpen && !s_State.FilteredCompletions.empty())
+            {
+                const ImGuiID interceptOwner = ImGui::GetID("##UnaCompletionKeyInterceptor");
+                const int count = static_cast<int>(s_State.FilteredCompletions.size());
+
+                if (ImGui::IsKeyPressed(ImGuiKey_DownArrow, true))
+                {
+                    s_State.SelectedCompletionIndex = (s_State.SelectedCompletionIndex + 1) % count;
+                    ImGui::SetKeyOwner(ImGuiKey_DownArrow, interceptOwner, ImGuiInputFlags_LockThisFrame);
+                }
+                else if (ImGui::IsKeyPressed(ImGuiKey_UpArrow, true))
+                {
+                    s_State.SelectedCompletionIndex = (s_State.SelectedCompletionIndex - 1 + count) % count;
+                    ImGui::SetKeyOwner(ImGuiKey_UpArrow, interceptOwner, ImGuiInputFlags_LockThisFrame);
+                }
+                else if (ImGui::IsKeyPressed(ImGuiKey_Escape, false))
+                {
+                    s_State.CompletionOpen = false;
+                    s_State.ForceOpenCompletion = false;
+                    s_State.DismissedAtCurrentToken = true;
+                    s_State.DismissedTokenStart = s_State.ReplaceStartOffset;
+                    ImGui::SetKeyOwner(ImGuiKey_Escape, interceptOwner, ImGuiInputFlags_LockThisFrame);
+                }
+                else if (ImGui::IsKeyPressed(ImGuiKey_Tab, false) ||
+                         (!io.KeyShift && ImGui::IsKeyPressed(ImGuiKey_Enter, false)))
+                {
+                    s_State.PendingAcceptCompletion = true;
+                    ImGui::SetKeyOwner(ImGuiKey_Tab, interceptOwner, ImGuiInputFlags_LockThisFrame);
+                    ImGui::SetKeyOwner(ImGuiKey_Enter, interceptOwner, ImGuiInputFlags_LockThisFrame);
+                    for (int n = io.InputQueueCharacters.Size - 1; n >= 0; --n)
+                    {
+                        const ImWchar ch = io.InputQueueCharacters[n];
+                        if (ch == '\t' || ch == '\r' || ch == '\n')
+                        {
+                            io.InputQueueCharacters.erase(io.InputQueueCharacters.Data + n);
+                        }
+                    }
+                }
+            }
+        }
+        else if (!ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows))
+        {
+            s_State.CompletionOpen = false;
+        }
+
+        if (s_State.PendingFocusEditor)
+        {
+            ImGui::SetKeyboardFocusHere();
+            s_State.PendingFocusEditor = false;
+        }
+
+        if (s_State.Buffer.capacity() < 4096)
+        {
+            s_State.Buffer.reserve(4096);
+        }
+
+        // Push dark code background and transparent raw text so our colored syntax overlay draws crisply
+        ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(0.086f, 0.094f, 0.114f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
+        ImGui::PushStyleColor(ImGuiCol_TextSelectedBg, ImVec4(0.18f, 0.36f, 0.62f, 0.55f));
+
+        const ImGuiInputTextFlags inputFlags = ImGuiInputTextFlags_CallbackResize | ImGuiInputTextFlags_CallbackAlways |
+                                               ImGuiInputTextFlags_CallbackCompletion;
+        const bool textChanged =
+            ImGui::InputTextMultiline("##UnaCodeSourceInput", s_State.Buffer.data(), s_State.Buffer.capacity() + 1,
+                                      ImVec2(codeWidth, editorHeight), inputFlags, EditorInputCallback);
+
+        ImGui::PopStyleColor(3);
+
+        const ImVec2 editorMin = ImGui::GetItemRectMin();
+        const ImVec2 editorMax = ImGui::GetItemRectMax();
+
+        if (textChanged)
+        {
+            s_State.BufferDirty = true;
+            s_State.ForceOpenCompletion = false;
+            RefreshSyntaxAndCompileCache(false);
+        }
+        else if (s_State.HighlightedHash == 0)
+        {
+            RefreshSyntaxAndCompileCache(false);
+        }
+
+        OffsetToLineColumn(s_State.LineStartOffsets, static_cast<size_t>(std::max(0, s_State.CursorBytePos)),
+                           s_State.CurrentLine, s_State.CurrentColumn);
+
+        if (textChanged || s_State.ForceOpenCompletion)
+        {
+            UpdateCompletionCandidates();
+            s_State.ForceOpenCompletion = false;
+        }
+        else if (s_State.CompletionOpen)
+        {
+            UpdateCompletionCandidates();
+        }
+
+        // Read exact scroll offsets from ImGui's internal multiline child window & input state
+        float scrollX = 0.0f;
+        float scrollY = 0.0f;
+        ImVec2 scrollbarSizes = {0.0f, 0.0f};
+        ImDrawList* codeDrawList = parentDrawList;
+
+        if (ImGuiWindow* innerWindow = ImGui::FindWindowByID(editorWidgetId))
+        {
+            scrollY = innerWindow->Scroll.y;
+            scrollbarSizes = innerWindow->ScrollbarSizes;
+            codeDrawList = innerWindow->DrawList;
+        }
+        if (ImGuiInputTextState* inputState = ImGui::GetInputTextState(editorWidgetId))
+        {
+            scrollX = inputState->Scroll.x;
+        }
+
+        const float textOriginX = editorMin.x + style.FramePadding.x - scrollX;
+        const float textOriginY = editorMin.y + style.FramePadding.y - scrollY;
+        const ImVec2 clipMin = editorMin;
+        const ImVec2 clipMax = ImVec2(editorMax.x - scrollbarSizes.x, editorMax.y - scrollbarSizes.y);
+
+        const int totalLines = static_cast<int>(s_State.LineStartOffsets.size());
+        const int firstVisibleLine = std::max(1, static_cast<int>((scrollY - fontSize) / fontSize) + 1);
+        const int lastVisibleLine =
+            std::min(totalLines, static_cast<int>((scrollY + editorHeight + fontSize) / fontSize) + 1);
+
+        // 1. Draw current line highlight & diagnostic error line highlights + gutter line numbers
+        parentDrawList->PushClipRect(gutterMin, gutterMax, true);
+        codeDrawList->PushClipRect(clipMin, clipMax, true);
+
+        if (s_State.CurrentLine >= firstVisibleLine && s_State.CurrentLine <= lastVisibleLine)
+        {
+            const float lineY = textOriginY + static_cast<float>(s_State.CurrentLine - 1) * fontSize;
+            codeDrawList->AddRectFilled(ImVec2(clipMin.x, lineY), ImVec2(clipMax.x, lineY + fontSize),
+                                        IM_COL32(42, 50, 66, 110));
+        }
+
+        for (const auto& diag : s_State.LiveDiagnostics)
+        {
+            if (diag.Line >= firstVisibleLine && diag.Line <= lastVisibleLine)
+            {
+                const float errY = textOriginY + static_cast<float>(diag.Line - 1) * fontSize;
+                codeDrawList->AddRectFilled(ImVec2(clipMin.x, errY), ImVec2(clipMax.x, errY + fontSize),
+                                            IM_COL32(165, 40, 48, 75));
+                parentDrawList->AddCircleFilled(ImVec2(gutterMin.x + 8.0f, errY + fontSize * 0.5f), 3.5f,
+                                                IM_COL32(240, 82, 88, 255));
+            }
+        }
+
+        if (s_State.BoundEntity != g_kINVALID_ENTITY && Registry::IsAlive(s_State.BoundEntity) &&
+            ComponentManager::HasComponent<ScriptComponent>(s_State.BoundEntity))
+        {
+            const auto& comp = ComponentManager::GetComponentUnchecked<ScriptComponent>(s_State.BoundEntity);
+            if (comp.Runtime && comp.Runtime->HasRuntimeError)
+            {
+                const int rLine = comp.Runtime->RuntimeErrorLine;
+                if (rLine >= firstVisibleLine && rLine <= lastVisibleLine)
+                {
+                    const float errY = textOriginY + static_cast<float>(rLine - 1) * fontSize;
+                    codeDrawList->AddRectFilled(ImVec2(clipMin.x, errY), ImVec2(clipMax.x, errY + fontSize),
+                                                IM_COL32(180, 65, 30, 90));
+                    parentDrawList->AddCircleFilled(ImVec2(gutterMin.x + 8.0f, errY + fontSize * 0.5f), 3.5f,
+                                                    IM_COL32(255, 140, 60, 255));
+                }
+            }
+        }
+
+        for (int lineNum = firstVisibleLine; lineNum <= lastVisibleLine; ++lineNum)
+        {
+            const float y = textOriginY + static_cast<float>(lineNum - 1) * fontSize;
+            char numBuf[16]{};
+            std::snprintf(numBuf, sizeof(numBuf), "%d", lineNum);
+            const ImVec2 numSize = ImGui::CalcTextSize(numBuf);
+            const ImU32 lineCol =
+                (lineNum == s_State.CurrentLine) ? IM_COL32(215, 225, 245, 255) : IM_COL32(110, 118, 134, 255);
+            parentDrawList->AddText(ImVec2(gutterMax.x - 8.0f - numSize.x, y), lineCol, numBuf);
+        }
+
+        // 2. Draw syntax-highlighted tokens over visible lines
+        const char* rawBase = s_State.Buffer.c_str();
+        const size_t rawSize = s_State.Buffer.size();
+
+        for (size_t tokIdx = 0; tokIdx < s_State.HighlightTokens.size(); ++tokIdx)
+        {
+            const Una::Token& tok = s_State.HighlightTokens[tokIdx];
+            if (tok.Kind == Una::TokenKind::EndOfFile || tok.Length == 0 || tok.StartOffset >= rawSize)
+            {
+                continue;
+            }
+
+            // Multi-line block comments can span several lines; draw each line slice cleanly
+            const size_t endOffset = std::min(tok.StartOffset + tok.Length, rawSize);
+            const ImU32 color = ClassifyTokenColor(s_State.HighlightTokens, tokIdx);
+
+            int tokenLine = tok.Line;
+            size_t sliceStart = tok.StartOffset;
+            while (sliceStart < endOffset)
+            {
+                size_t sliceEnd = sliceStart;
+                while (sliceEnd < endOffset && rawBase[sliceEnd] != '\n')
+                {
+                    ++sliceEnd;
+                }
+
+                if (tokenLine >= firstVisibleLine && tokenLine <= lastVisibleLine && sliceEnd > sliceStart)
+                {
+                    const size_t lineByteStart = s_State.LineStartOffsets[static_cast<size_t>(tokenLine - 1)];
+                    const float xOffset = ImGui::CalcTextSize(rawBase + lineByteStart, rawBase + sliceStart).x;
+                    const float drawX = textOriginX + xOffset;
+                    const float drawY = textOriginY + static_cast<float>(tokenLine - 1) * fontSize;
+                    codeDrawList->AddText(ImVec2(drawX, drawY), color, rawBase + sliceStart, rawBase + sliceEnd);
+                }
+
+                sliceStart = sliceEnd + 1;
+                ++tokenLine;
+            }
+        }
+
+        // Compute screen position of blinking caret for IntelliSense popup placement
+        {
+            const int curLineIdx = std::clamp(s_State.CurrentLine - 1, 0, std::max(0, totalLines - 1));
+            const size_t lineStart = s_State.LineStartOffsets[static_cast<size_t>(curLineIdx)];
+            const size_t safeCursor =
+                std::clamp(static_cast<size_t>(std::max(0, s_State.CursorBytePos)), lineStart, rawSize);
+            const float caretX = textOriginX + ImGui::CalcTextSize(rawBase + lineStart, rawBase + safeCursor).x;
+            const float caretY = textOriginY + static_cast<float>(curLineIdx) * fontSize;
+            s_State.CaretScreenPos = ImVec2(std::clamp(caretX, clipMin.x, clipMax.x - 40.0f),
+                                            std::clamp(caretY + fontSize + 4.0f, clipMin.y, clipMax.y + 8.0f));
+        }
+
+        // Draw blinking visible caret on top of colored text when active (since transparent text hides default caret
+        // color!)
+        if (editorActive)
+        {
+            if (ImGuiInputTextState* inputState = ImGui::GetInputTextState(editorWidgetId))
+            {
+                const bool cursorVisible =
+                    (inputState->CursorAnim <= 0.0f) || (std::fmod(inputState->CursorAnim, 1.20f) <= 0.80f);
+                if (cursorVisible)
+                {
+                    const int curLineIdx = std::clamp(s_State.CurrentLine - 1, 0, std::max(0, totalLines - 1));
+                    const size_t lineStart = s_State.LineStartOffsets[static_cast<size_t>(curLineIdx)];
+                    const size_t safeCursor =
+                        std::clamp(static_cast<size_t>(std::max(0, s_State.CursorBytePos)), lineStart, rawSize);
+                    const float cx = textOriginX + ImGui::CalcTextSize(rawBase + lineStart, rawBase + safeCursor).x;
+                    const float cy = textOriginY + static_cast<float>(curLineIdx) * fontSize;
+                    codeDrawList->AddLine(ImVec2(cx, cy), ImVec2(cx, cy + fontSize), IM_COL32(235, 240, 255, 255),
+                                          1.5f);
+                }
+            }
+        }
+
+        codeDrawList->PopClipRect();
+        parentDrawList->PopClipRect();
+
+        ImGui::EndGroup();
+    }
+
+    void DrawIntelliSensePopup()
+    {
+        if (!s_State.CompletionOpen || s_State.FilteredCompletions.empty())
+        {
+            return;
+        }
+
+        ImGui::SetNextWindowPos(s_State.CaretScreenPos, ImGuiCond_Always);
+        ImGui::SetNextWindowSizeConstraints(ImVec2(360.0f, 80.0f), ImVec2(540.0f, 320.0f));
+        ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.11f, 0.12f, 0.15f, 0.98f));
+        ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.30f, 0.52f, 0.78f, 0.85f));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 1.0f);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8.0f, 6.0f));
+
+        const ImGuiWindowFlags popupFlags = ImGuiWindowFlags_Tooltip | ImGuiWindowFlags_NoFocusOnAppearing |
+                                            ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoSavedSettings |
+                                            ImGuiWindowFlags_AlwaysAutoResize;
+
+        if (ImGui::Begin("##UnaIntelliSensePopup", nullptr, popupFlags))
+        {
+            const size_t maxVisibleRows = 8;
+            const size_t itemCount = s_State.FilteredCompletions.size();
+            const float rowHeight = ImGui::GetTextLineHeightWithSpacing();
+            const float listHeight = static_cast<float>((std::min)(itemCount, maxVisibleRows)) * rowHeight + 6.0f;
+
+            ImGui::BeginChild("##UnaCompletionList", ImVec2(460.0f, listHeight), false);
+            for (size_t i = 0; i < itemCount; ++i)
+            {
+                const auto& item = s_State.FilteredCompletions[i];
+                const bool isSelected = (static_cast<int>(i) == s_State.SelectedCompletionIndex);
+
+                ImGui::PushID(static_cast<int>(i));
+                ImU32 badgeColor = 0;
+                const char* badgeText = GetCompletionKindBadge(item.Kind, badgeColor);
+
+                ImGui::PushStyleColor(ImGuiCol_Text, badgeColor);
+                ImGui::Text("[%s]", badgeText);
+                ImGui::PopStyleColor();
+                ImGui::SameLine(58.0f);
+
+                if (ImGui::Selectable(item.Label.c_str(), isSelected))
+                {
+                    s_State.SelectedCompletionIndex = static_cast<int>(i);
+                    s_State.PendingAcceptCompletion = true;
+                    s_State.PendingFocusEditor = true;
+                }
+                if (isSelected)
+                {
+                    ImGui::SetScrollHereY();
+                }
+                ImGui::PopID();
+            }
+            ImGui::EndChild();
+
+            if (s_State.SelectedCompletionIndex >= 0 && s_State.SelectedCompletionIndex < static_cast<int>(itemCount))
+            {
+                const auto& active = s_State.FilteredCompletions[static_cast<size_t>(s_State.SelectedCompletionIndex)];
+                ImGui::Separator();
+                ImGui::TextColored(ImVec4(0.55f, 0.82f, 0.98f, 1.0f), "%s", active.Detail.c_str());
+                ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + 455.0f);
+                ImGui::TextDisabled("%s", active.Description.c_str());
+                ImGui::PopTextWrapPos();
+                ImGui::TextDisabled("↑↓: 選択   Tab / Enter: 確定   Esc: 閉じる");
+            }
+        }
+        ImGui::End();
+
+        ImGui::PopStyleVar(2);
+        ImGui::PopStyleColor(2);
+    }
+
+    void DrawApiReferenceSidebar(float height)
+    {
+        ImGui::BeginChild("##UnaApiSidebar", ImVec2(250.0f, height), ImGuiChildFlags_Borders);
+        ImGui::TextUnformatted("UNA エンジン API 辞書");
+        ImGui::TextDisabled("クリックでカーソル位置へ挿入");
+        ImGui::Separator();
+
+        auto drawInsertableRow = [](const char* label, const char* insertCode, const char* desc) {
+            if (ImGui::Selectable(label))
+            {
+                s_State.PendingInsertSnippet = insertCode;
+                s_State.PendingFocusEditor = true;
+            }
+            if (ImGui::IsItemHovered() && desc && desc[0] != '\0')
+            {
+                ImGui::SetTooltip("%s", desc);
+            }
+        };
+
+        if (ImGui::CollapsingHeader("ライフサイクル & 変数公開", ImGuiTreeNodeFlags_DefaultOpen))
+        {
+            drawInsertableRow("@editable float", "@editable(0.0f, 10.0f)\nfloat Speed = 5.0f;\n",
+                              "インスペクターにスライダー付き変数を公開します");
+            drawInsertableRow("@color public float4", "@color\npublic float4 Tint = float4(1.0f, 1.0f, 1.0f, 1.0f);\n",
+                              "インスペクターにカラーピッカーを公開します");
+            drawInsertableRow("void OnStart()", "void OnStart()\n{\n    \n}\n", "再生開始時に1度だけ実行されます");
+            drawInsertableRow("void OnUpdate(float dt)", "void OnUpdate(float dt)\n{\n    \n}\n",
+                              "毎フレーム実行されます");
+            drawInsertableRow("void OnDestroy()", "void OnDestroy()\n{\n    \n}\n", "再生停止時に実行されます");
+        }
+
+        if (ImGui::CollapsingHeader("コンポーネント取得 (Verse/Unity風)", ImGuiTreeNodeFlags_DefaultOpen))
+        {
+            drawInsertableRow("if (auto tr = GetComponent<Transform>())",
+                              "if (auto tr = GetComponent<Transform>())\n{\n    \n}",
+                              "安全に Transform を取得して操作します");
+            drawInsertableRow(
+                "if (auto rb = GetComponent<Physics>())",
+                "if (auto rb = GetComponent<Physics>())\n{\n    rb.AddImpulse(float3(0.0f, 5.0f, 0.0f));\n}",
+                "安全に Physics を取得してインパルスを加えます");
+            drawInsertableRow("if (auto lt = GetComponent<Light>())",
+                              "if (auto lt = GetComponent<Light>())\n{\n    lt.Intensity = 5.0f;\n}",
+                              "安全に Light を取得して強度を変更します");
+            drawInsertableRow("if (auto mat = GetComponent<Material>())",
+                              "if (auto mat = GetComponent<Material>())\n{\n    mat.EmissiveIntensity = 2.0f;\n}",
+                              "安全に Material を取得して発光させます");
+            drawInsertableRow("HasComponent<T>()", "HasComponent<Physics>()", "コンポーネントの有無を真偽値で返します");
+            drawInsertableRow("AddComponent<T>()", "AddComponent<Physics>()", "実行時にコンポーネントを追加します");
+        }
+
+        if (ImGui::CollapsingHeader("Input / World / Math / Debug"))
+        {
+            for (const auto& fn : Una::ApiCatalog::GetStaticFunctions())
+            {
+                const std::string label = fn.NamespaceName + "::" + fn.FunctionName;
+                const std::string snippet =
+                    (fn.ParameterTypes.empty() && !fn.AcceptsAnySingleArgument) ? (label + "()") : (label + "(");
+                drawInsertableRow(fn.DisplaySignature.c_str(), snippet.c_str(), fn.Description.c_str());
+            }
+        }
+
+        ImGui::EndChild();
+    }
+
+    void DrawBottomDiagnosticsAndConsole(float bottomHeight)
+    {
+        ImGui::BeginChild("##UnaBottomPanel", ImVec2(0.0f, bottomHeight), ImGuiChildFlags_Borders);
+        if (ImGui::BeginTabBar("##UnaBottomTabs"))
+        {
+            char diagTabTitle[64]{};
+            std::snprintf(diagTabTitle, sizeof(diagTabTitle), "診断・エラー (%zu)###UnaDiagTab",
+                          s_State.LiveDiagnostics.size());
+            if (ImGui::BeginTabItem(diagTabTitle))
+            {
+                if (s_State.BoundEntity != g_kINVALID_ENTITY && Registry::IsAlive(s_State.BoundEntity) &&
+                    ComponentManager::HasComponent<ScriptComponent>(s_State.BoundEntity))
+                {
+                    const auto& comp = ComponentManager::GetComponentUnchecked<ScriptComponent>(s_State.BoundEntity);
+                    if (comp.Runtime && comp.Runtime->HasRuntimeError)
+                    {
+                        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.52f, 0.32f, 1.0f));
+                        char rtLabel[512]{};
+                        std::snprintf(rtLabel, sizeof(rtLabel), "[実行時エラー] 行 %d: %s",
+                                      comp.Runtime->RuntimeErrorLine, comp.Runtime->RuntimeErrorMessage.c_str());
+                        if (ImGui::Selectable(rtLabel))
+                        {
+                            s_State.PendingJumpByteOffset = static_cast<int>(
+                                LineToByteOffset(s_State.LineStartOffsets, comp.Runtime->RuntimeErrorLine));
+                            s_State.PendingFocusEditor = true;
+                        }
+                        ImGui::PopStyleColor();
+                    }
+                }
+
+                if (s_State.LiveDiagnostics.empty())
+                {
+                    ImGui::TextColored(
+                        ImVec4(0.45f, 0.85f, 0.58f, 1.0f),
+                        "コンパイルエラーはありません。Ctrl+Space または '.' / '::' / '<' で予測変換が開きます。");
+                }
+                else
+                {
+                    for (size_t i = 0; i < s_State.LiveDiagnostics.size(); ++i)
+                    {
+                        const auto& d = s_State.LiveDiagnostics[i];
+                        ImGui::PushID(static_cast<int>(i));
+                        char lineMsg[512]{};
+                        std::snprintf(lineMsg, sizeof(lineMsg), "行 %d, 列 %d: %s", d.Line, d.Column,
+                                      d.Message.c_str());
+                        ImGui::PushStyleColor(ImGuiCol_Text, d.IsWarning ? ImVec4(0.95f, 0.80f, 0.35f, 1.0f)
+                                                                         : ImVec4(0.96f, 0.44f, 0.46f, 1.0f));
+                        if (ImGui::Selectable(lineMsg))
+                        {
+                            s_State.PendingJumpByteOffset =
+                                static_cast<int>(LineToByteOffset(s_State.LineStartOffsets, d.Line) +
+                                                 static_cast<size_t>(std::max(0, d.Column - 1)));
+                            s_State.PendingFocusEditor = true;
+                        }
+                        ImGui::PopStyleColor();
+                        ImGui::PopID();
+                    }
+                }
+                ImGui::EndTabItem();
+            }
+
+            const auto& logs = Una::VirtualMachine::GetConsoleLogs();
+            char consoleTabTitle[64]{};
+            std::snprintf(consoleTabTitle, sizeof(consoleTabTitle), "UNA コンソール (%zu)###UnaConsoleTab",
+                          logs.size());
+            if (ImGui::BeginTabItem(consoleTabTitle))
+            {
+                if (ImGui::SmallButton("ログをクリア"))
+                {
+                    Una::VirtualMachine::ClearConsoleLogs();
+                }
+                ImGui::SameLine();
+                if (ImGui::SmallButton("UNA 言語セルフテスト実行"))
+                {
+                    std::string testReport;
+                    const bool passed = ScriptSystem::RunSelfTests(testReport);
+                    Una::VirtualMachine::AppendConsoleLog(
+                        passed ? Una::ConsoleLogLevel::Info : Una::ConsoleLogLevel::Error, g_kINVALID_ENTITY,
+                        std::string(passed ? "UNA Self-Test PASSED\n" : "UNA Self-Test FAILED\n") + testReport);
+                }
+                ImGui::Separator();
+
+                ImGui::BeginChild("##UnaConsoleScroll");
+                for (const auto& entry : logs)
+                {
+                    ImVec4 color = ImVec4(0.84f, 0.87f, 0.92f, 1.0f);
+                    if (entry.Level == Una::ConsoleLogLevel::Warning)
+                    {
+                        color = ImVec4(0.95f, 0.80f, 0.34f, 1.0f);
+                    }
+                    else if (entry.Level == Una::ConsoleLogLevel::Error)
+                    {
+                        color = ImVec4(0.96f, 0.44f, 0.46f, 1.0f);
+                    }
+                    ImGui::TextColored(color, "[%.2fs] %s", entry.TimeSeconds, entry.Message.c_str());
+                }
+                ImGui::EndChild();
+                ImGui::EndTabItem();
+            }
+            ImGui::EndTabBar();
+        }
+        ImGui::EndChild();
+    }
+}
+
+void UnaCodeSpaceWindow::OpenForEntity(EntityID entity)
+{
+    if (entity == g_kINVALID_ENTITY || !Registry::IsAlive(entity) ||
+        !ComponentManager::HasComponent<ScriptComponent>(entity))
+    {
+        return;
+    }
+
+    s_State.BoundEntity = entity;
+    s_State.StandaloneFilePath.clear();
+    s_State.CompletionOpen = false;
+    s_State.PendingFocusEditor = true;
+    SyncBufferFromBoundTarget();
+    ImGui::SetWindowFocus("UNA Code Space###UnaCodeSpaceWindow");
+}
+
+void UnaCodeSpaceWindow::OpenFile(const std::filesystem::path& path)
+{
+    std::string loaded;
+    std::string err;
+    if (!ScriptSystem::LoadSourceFromFile(path, loaded, err))
+    {
+        ImGuiManager::AddLog("%s", err.c_str());
+        return;
+    }
+
+    s_State.BoundEntity = g_kINVALID_ENTITY;
+    s_State.StandaloneFilePath = path;
+    s_State.Buffer = std::move(loaded);
+    s_State.HighlightedHash = 0;
+    s_State.CompletionOpen = false;
+    s_State.PendingFocusEditor = true;
+    RefreshSyntaxAndCompileCache(true);
+    ImGui::SetWindowFocus("UNA Code Space###UnaCodeSpaceWindow");
+}
+
+void UnaCodeSpaceWindow::Draw(bool* open)
+{
+    if (open && !*open)
+    {
+        s_State.WindowFocused = false;
+        s_State.CompletionOpen = false;
+        return;
+    }
+
+    // Auto-bind to selected entity if current bound entity was deleted or none is bound yet
+    if (s_State.BoundEntity != g_kINVALID_ENTITY &&
+        (!Registry::IsAlive(s_State.BoundEntity) ||
+         !ComponentManager::HasComponent<ScriptComponent>(s_State.BoundEntity)))
+    {
+        s_State.BoundEntity = g_kINVALID_ENTITY;
+    }
+
+    if (s_State.BoundEntity == g_kINVALID_ENTITY && s_State.StandaloneFilePath.empty())
+    {
+        const EntityID selected = ImGuiManager::GetSelectedEntity();
+        if (selected != g_kINVALID_ENTITY && Registry::IsAlive(selected) &&
+            ComponentManager::HasComponent<ScriptComponent>(selected))
+        {
+            s_State.BoundEntity = selected;
+            SyncBufferFromBoundTarget();
+        }
+        else if (s_State.Buffer.empty())
+        {
+            s_State.Buffer = Una::ApiCatalog::MakeDefaultScriptCode();
+            RefreshSyntaxAndCompileCache(true);
+        }
+    }
+
+    ImGui::SetNextWindowSize(ImVec2(980.0f, 680.0f), ImGuiCond_FirstUseEver);
+    bool visible = (open != nullptr) ? *open : true;
+    const bool expanded = ImGui::Begin("UNA Code Space###UnaCodeSpaceWindow", open ? &visible : nullptr);
+    if (open)
+    {
+        *open = visible;
+    }
+
+    s_State.WindowFocused = expanded && visible && ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows);
+
+    if (expanded && visible)
+    {
+        DrawToolbar();
+        ImGui::Separator();
+
+        const float statusBarHeight = ImGui::GetFrameHeight();
+        const float bottomHeight = 145.0f;
+        const float availY = ImGui::GetContentRegionAvail().y;
+        const float centerHeight = (std::max)(140.0f, availY - bottomHeight - statusBarHeight - 12.0f);
+
+        if (s_State.ShowApiSidebar)
+        {
+            const float totalX = ImGui::GetContentRegionAvail().x;
+            const float sidebarWidth = 250.0f;
+            const float editorPaneWidth = (std::max)(160.0f, totalX - sidebarWidth - ImGui::GetStyle().ItemSpacing.x);
+
+            ImGui::BeginChild("##UnaEditorMainArea", ImVec2(editorPaneWidth, centerHeight), false,
+                              ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+            DrawCodeEditorPane(centerHeight);
+            ImGui::EndChild();
+
+            ImGui::SameLine();
+            DrawApiReferenceSidebar(centerHeight);
+        }
+        else
+        {
+            DrawCodeEditorPane(centerHeight);
+        }
+
+        DrawBottomDiagnosticsAndConsole(bottomHeight);
+
+        // Status footer bar (Visual Studio style: Line, Col, Instruction count, Execution time)
+        ImGui::Text("行 %d, 列 %d   |   UNA Language (C++ / Verse / Unity Hybrid)", s_State.CurrentLine,
+                    s_State.CurrentColumn);
+        if (s_State.BoundEntity != g_kINVALID_ENTITY && Registry::IsAlive(s_State.BoundEntity) &&
+            ComponentManager::HasComponent<ScriptComponent>(s_State.BoundEntity))
+        {
+            const auto& comp = ComponentManager::GetComponentUnchecked<ScriptComponent>(s_State.BoundEntity);
+            if (comp.Runtime && comp.Runtime->Program)
+            {
+                ImGui::SameLine();
+                ImGui::TextDisabled("  |  命令数: %zu  |  OnUpdate: %.2f us",
+                                    comp.Runtime->Program->Instructions.size(), comp.Runtime->LastUpdateMicroseconds);
+            }
+        }
+        if (!s_State.StatusMessage.empty())
+        {
+            ImGui::SameLine();
+            ImGui::TextDisabled("  |  %s", s_State.StatusMessage.c_str());
+        }
+
+        DrawIntelliSensePopup();
+    }
+
+    ImGui::End();
+}
+
+bool UnaCodeSpaceWindow::HasFocus()
+{
+    return s_State.WindowFocused;
+}
+
+void UnaCodeSpaceWindow::Shutdown()
+{
+    s_State = CodeSpaceState{};
+}

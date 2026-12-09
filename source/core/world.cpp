@@ -53,6 +53,47 @@ void World::UnregisterName(EntityID entity)
     m_IdToNameMap.erase(it);
 }
 
+EntityID World::FindEntityByName(const string& name)
+{
+    if (name.empty())
+    {
+        return g_kINVALID_ENTITY;
+    }
+
+    auto found = m_NameMap.find(name);
+    if (found != m_NameMap.end() && Registry::IsAlive(found->second))
+    {
+        return found->second;
+    }
+
+    EntityID matchedEntity = g_kINVALID_ENTITY;
+    ComponentManager::ForEachComponent<NameComponent>([&](EntityID entity, const NameComponent& nameComp) {
+        if (matchedEntity == g_kINVALID_ENTITY && Registry::IsAlive(entity) && nameComp.Name == name)
+        {
+            matchedEntity = entity;
+        }
+    });
+    return matchedEntity;
+}
+
+string World::GetEntityName(EntityID entity)
+{
+    if (!Registry::IsAlive(entity))
+    {
+        return "";
+    }
+    if (ComponentManager::HasComponent<NameComponent>(entity))
+    {
+        return ComponentManager::GetComponentUnchecked<NameComponent>(entity).Name;
+    }
+    auto found = m_IdToNameMap.find(entity);
+    if (found != m_IdToNameMap.end())
+    {
+        return found->second;
+    }
+    return "";
+}
+
 void World::Update()
 {
     constexpr float kMaxDeltaTime = 0.1f;

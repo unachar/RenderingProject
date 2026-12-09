@@ -110,6 +110,11 @@ ImGuiManager::EntitySnapshot ImGuiManager::CaptureEntity(EntityID entity)
         snapshot.HasNiagara = true;
         snapshot.Niagara = ComponentManager::GetComponentUnchecked<NiagaraComponent>(entity);
     }
+    if (ComponentManager::HasComponent<ScriptComponent>(entity))
+    {
+        snapshot.HasScript = true;
+        snapshot.Script = ComponentManager::GetComponentUnchecked<ScriptComponent>(entity);
+    }
     if (ComponentManager::HasComponent<Science::NaturalScienceComponent>(entity))
     {
         snapshot.HasNaturalScience = true;
@@ -287,6 +292,14 @@ void ImGuiManager::ApplySnapshot(const EntitySnapshot& snapshot)
     else if (ComponentManager::HasComponent<NiagaraComponent>(snapshot.Entity))
     {
         ComponentManager::RemoveComponent(snapshot.Entity, ComponentType::NIAGARA);
+    }
+    if (snapshot.HasScript)
+    {
+        RestoreSnapshotComponent(snapshot.Entity, snapshot.Script);
+    }
+    else if (ComponentManager::HasComponent<ScriptComponent>(snapshot.Entity))
+    {
+        ComponentManager::RemoveComponent(snapshot.Entity, ComponentType::SCRIPT);
     }
     if (snapshot.HasNaturalScience)
     {

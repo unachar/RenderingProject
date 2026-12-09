@@ -1,0 +1,77 @@
+#pragma once
+
+#include "unatypes.h"
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace Una
+{
+    enum class TokenKind : uint8_t
+    {
+        EndOfFile = 0,
+        Identifier,
+        IntLiteral,
+        FloatLiteral,
+        StringLiteral,
+        Comment,
+
+        At,         // @
+        LParen,     // (
+        RParen,     // )
+        LBrace,     // {
+        RBrace,     // }
+        LBracket,   // [
+        RBracket,   // ]
+        Comma,      // ,
+        Semicolon,  // ;
+        Colon,      // :
+        ColonColon, // ::
+        Dot,        // .
+
+        Plus,       // +
+        Minus,      // -
+        Star,       // *
+        Slash,      // /
+        Percent,    // %
+        PlusPlus,   // ++
+        MinusMinus, // --
+        PlusEqual,  // +=
+        MinusEqual, // -=
+        StarEqual,  // *=
+        SlashEqual, // /=
+
+        Equal,        // =
+        EqualEqual,   // ==
+        Bang,         // !
+        BangEqual,    // !=
+        Less,         // <
+        LessEqual,    // <=
+        Greater,      // >
+        GreaterEqual, // >=
+        AmpAmp,       // &&
+        PipePipe,     // ||
+    };
+
+    struct Token
+    {
+        TokenKind Kind = TokenKind::EndOfFile;
+        int Line = 1;
+        int Column = 1;
+        size_t StartOffset = 0;
+        size_t Length = 0;
+        std::string Text;
+        int32_t IntValue = 0;
+        float FloatValue = 0.0f;
+    };
+
+    class Lexer
+    {
+      public:
+        static bool Tokenize(const std::string& source, std::vector<Token>& outTokens,
+                             std::vector<Diagnostic>& outDiagnostics, bool includeComments = false);
+
+        static bool IsKeyword(const std::string& identifier);
+        static bool IsTypeKeyword(const std::string& identifier);
+    };
+}
