@@ -36,14 +36,14 @@ class Enemy {
   state Patrol {
     on Update dt {
       position += forward * speed * dt
-      distance(target?.position, position) < sight => go Chase
+      position.distance(target?.position) < sight => go Chase
     }
   }
 
   state Chase {
     on Update dt {
       target? else go Patrol
-      let dir = (target.position - position) |> normalize
+      let dir = (target.position - position).normalize
       position += dir * speed * 2 * dt
       Weapon.ready? => Weapon.fire target
     }
@@ -53,8 +53,20 @@ class Enemy {
     send other Damage 5
   }
 
+  # . でつなぐ: 近くの仲間に助けを呼ぶ
   on Damage n {
     takeDamage n
+    Enemy.all
+      .within(sight)
+      .where(it.state == Patrol)
+      .each {
+        send it Help self
+      }
+  }
+
+  on Help from {
+    target = from.target
+    go Chase
   }
 
   on Draw {

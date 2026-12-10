@@ -27,7 +27,6 @@ namespace Una2
         Eq, Neq, Lt, Le, Gt, Ge,
         Plus, Minus, Star, Slash, Percent,
         AndAnd, OrOr, Bang,
-        Pipe,                                            // |>
         QDot,                                            // ?.
     };
 
@@ -46,7 +45,7 @@ namespace Una2
 
     // ------------------------------------------------------------------ AST
 
-    enum class ExprKind { Number, String, Bool, Ident, Member, Index, Call, Unary, Binary, Pipe, Vec, List, Test };
+    enum class ExprKind { Number, String, Bool, Ident, Member, Index, Call, Unary, Binary, Vec, List, Test };
 
     struct Expr
     {
@@ -59,10 +58,17 @@ namespace Una2
         bool Optional = false;  // Member: `?.` (null 安全アクセス)
         std::vector<std::unique_ptr<Expr>> Kids;
         // Member: Kids[0]=対象 Text=メンバ名 / Index: Kids[0],Kids[1]
-        // Call: Kids[0]=呼び先 Kids[1..]=引数 / Unary: Kids[0] / Binary,Pipe: Kids[0],Kids[1]
+        // Call: Kids[0]=呼び先 Kids[1..]=引数 / Unary: Kids[0] / Binary: Kids[0],Kids[1]
         // Vec,List: Kids=要素 / Test: Kids[0]  (`x?` 真偽テスト)
     };
     using ExprPtr = std::unique_ptr<Expr>;
+
+    // メソッドチェーン
+    //   x.f(a) は f(x, a) と同じ意味 (UFCS)。引数なしなら x.f でよい (例: v.normalize)
+    //   引数の中の it は各要素      : Enemy.all.where(it.hp < 10).first
+    //   行頭の . は前の行の続き     : Enemy.all
+    //                                   .where(it.hp < 10)
+    //   呼び出しの後の { } は無名ブロック (中で it が使える) : enemies.each { it.flee }
 
     // 汎用宣言: `キーワード 値... { 子宣言... }`  (例: `mesh body "enemy.obj"`)
     struct Decl
@@ -99,7 +105,7 @@ namespace Una2
         ExprPtr B;                      // 代入値 / let 値 / return 値 / tween 目標値
         ExprPtr C;                      // tween 時間
         std::vector<ExprPtr> Args;      // Command / Send の引数, Arm のパターン
-        std::vector<StmtPtr> Body;      // If/For/While/Arm 本体, Match の Arm 群
+        std::vector<StmtPtr> Body;      // If/For/While/Arm 本体, Match の Arm 群, Expr/Command の末尾ブロック
         std::vector<StmtPtr> Else;      // If の else
         StmtPtr Action;                 // Guard / GuardElse の動作
         std::vector<Decl> Props;        // Spawn/Object のプロパティブロック

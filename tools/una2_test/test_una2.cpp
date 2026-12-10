@@ -112,7 +112,7 @@ static void TestClassMembers()
     CHECK(m[3].Body[0]->Kind == Una2::StmtKind::Assign && m[3].Body[0]->Op == "-=");
 }
 
-static void TestGuardsPipeUnits()
+static void TestGuardsChainUnits()
 {
     Result r = Run(
         "class A\n"
@@ -120,7 +120,7 @@ static void TestGuardsPipeUnits()
         "    hero.alive? else return\n"
         "    input.jump? => hero.vel.y = 5\n"
         "    hp <= 0 => destroy self\n"
-        "    let d = (t.pos - pos) |> normalize\n"
+        "    let d = (t.pos - pos).normalize\n"
         "    cam.fov = 60deg\n"
         "    wait 0.5s\n");
     PrintDiags(r);
@@ -130,7 +130,7 @@ static void TestGuardsPipeUnits()
     CHECK(b[0]->Kind == Una2::StmtKind::GuardElse);
     CHECK(b[1]->Kind == Una2::StmtKind::Guard && b[1]->Action->Kind == Una2::StmtKind::Assign);
     CHECK(b[2]->Kind == Una2::StmtKind::Guard && b[2]->Action->Kind == Una2::StmtKind::Command);
-    CHECK(b[3]->Kind == Una2::StmtKind::Let && b[3]->B->Kind == Una2::ExprKind::Pipe);
+    CHECK(b[3]->Kind == Una2::StmtKind::Let && b[3]->B->Kind == Una2::ExprKind::Member && b[3]->B->Text == "normalize");
     CHECK(b[4]->B->Kind == Una2::ExprKind::Number && b[4]->B->Unit == "deg");
     CHECK(b[5]->Kind == Una2::StmtKind::Wait && b[5]->A->Unit == "s");
 }
@@ -217,6 +217,54 @@ static void TestErrors()
     CHECK(HasError(Run("class A\n  on Update\n    x = (1 + \n"), ""));
     CHECK(HasError(Run("class A\n  on Update\n    else\n      x = 1\n"), "else"));
     CHECK(HasError(Run("class A\n  fn f\n    1 = 2\n"), "代入先"));
+}
+
+// . でつなぐメソッドチェーン
+static void TestChain()
+{
+    Result r = RunRaw(
+        "class A {\n"
+        "  on Update dt {\n"
+        "    let weak = Enemy.all.where(it.hp < 10).first\n"
+        "    let near = Enemy.all\n"
+        "      .within(5m)\n"
+        "      // コメントを挟んでもよい\n"
+        "      .sortBy(it.distance)\n"
+        "      ?.first\n"
+        "    Enemy.all.each(it.flee)\n"
+        "    Enemy.all.where(it.hp <= 0).each {\n"
+        "      it.explode\n"
+        "      score += 10\n"
+        "    }\n"
+        "    after(1s).do(spawnWave)\n"
+        "    position += (target.position - position).normalize * speed * dt\n"
+        "  }\n"
+        "}\n");
+    PrintDiags(r);
+    CHECK(r.Diags.empty());
+    const auto& b = r.Mod.Types[0].Members[0].Body;
+    CHECK(b.size() == 6);
+    // weak = first( where( all(Enemy), it.hp < 10 ) )
+    CHECK(b[0]->B->Kind == Una2::ExprKind::Member && b[0]->B->Text == "first");
+    CHECK(b[0]->B->Kids[0]->Kind == Una2::ExprKind::Call);
+    // 改行チェーンは1つの式になる
+    CHECK(b[1]->Kind == Una2::StmtKind::Let && b[1]->B->Kind == Una2::ExprKind::Member && b[1]->B->Optional && b[1]->B->Text == "first");
+    CHECK(b[2]->Kind == Una2::StmtKind::Expr && b[2]->A->Kind == Una2::ExprKind::Call);
+    // 末尾ブロック
+    CHECK(b[3]->Kind == Una2::StmtKind::Expr && b[3]->Body.size() == 2);
+    CHECK(b[5]->Kind == Una2::StmtKind::Assign);
+
+    // |> は廃止
+    CHECK(HasError(Run("class A\n  on Update\n    let d = v |> normalize\n"), "|>"));
+    // it は引数・末尾ブロックの外では使えない
+    CHECK(HasError(Run("class A\n  on Update\n    it.hp = 1\n"), "it は"));
+    CHECK(HasError(Run("class A\n  on Update\n    let x = it\n"), "it は"));
+    CHECK(HasError(Run("class A\n  on Update\n    let it = 1\n"), "予約語"));
+    CHECK(HasError(Run("class A\n  fn f it\n    x = 1\n"), "予約語"));
+    // 行頭の . の前に式がない
+    CHECK(HasError(RunRaw("class A {\n  on Update {\n    .first\n  }\n}\n"), "行頭の ."));
+    // 普通の文の後に { } は書けない
+    CHECK(HasError(RunRaw("class A {\n  on Update {\n    x = 1 {\n    }\n  }\n}\n"), "{ } ブロックは書けません"));
 }
 
 // { ... } を直接書くテスト
@@ -518,7 +566,8 @@ int main(int argc, char** argv)
 
     TestUserExample();
     TestClassMembers();
-    TestGuardsPipeUnits();
+    TestGuardsChainUnits();
+    TestChain();
     TestPrecedenceAndCalls();
     TestIfForWhile();
     TestSpawnAndObjectProps();
