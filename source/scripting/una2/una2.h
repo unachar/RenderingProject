@@ -28,6 +28,16 @@ namespace Una2
         Plus, Minus, Star, Slash, Percent,
         AndAnd, OrOr, Bang,
         QDot,                                            // ?.
+        DotDot,                                          // ..  (範囲)
+        Colon,                                           // :   (名前付き引数)
+    };
+
+    // 文字列の部品: "HP: {hp}" → [文字 "HP: "] [式 "hp"]
+    struct StrPart
+    {
+        bool IsExpr = false;
+        std::string Text;
+        int Col = 0;            // 式の開始列
     };
 
     struct Token
@@ -39,13 +49,14 @@ namespace Una2
         int Line = 0;
         int Col = 0;
         bool SpaceBefore = false;
+        std::vector<StrPart> Parts; // String: 補間 {式} を含むときの部品
     };
 
     std::vector<Token> Lex(const std::string& source, std::vector<Diagnostic>& diags);
 
     // ------------------------------------------------------------------ AST
 
-    enum class ExprKind { Number, String, Bool, Ident, Member, Index, Call, Unary, Binary, Vec, List, Test };
+    enum class ExprKind { Number, String, Bool, Ident, Member, Index, Call, Unary, Binary, Vec, List, Test, Range, Interp, NamedArg };
 
     struct Expr
     {
@@ -60,6 +71,8 @@ namespace Una2
         // Member: Kids[0]=対象 Text=メンバ名 / Index: Kids[0],Kids[1]
         // Call: Kids[0]=呼び先 Kids[1..]=引数 / Unary: Kids[0] / Binary: Kids[0],Kids[1]
         // Vec,List: Kids=要素 / Test: Kids[0]  (`x?` 真偽テスト)
+        // Range: Kids[0]..Kids[1] / Interp: Kids=String と式の並び ("HP: {hp}")
+        // NamedArg: Text=名前 Kids[0]=値 (shoot(power: 20))
     };
     using ExprPtr = std::unique_ptr<Expr>;
 
@@ -70,6 +83,7 @@ namespace Una2
     //                                   .where(it.hp < 10)
     //   呼び出しの後の { } は無名ブロック (中で it が使える) : enemies.each { it.flee }
     //   送信とトゥイーンもメソッド: other.send(Damage, 5) / position.tween((0, 5, 0), 1s).ease(out)
+    //   時間: after(1s) { ... } / every(2s) { ... }
 
     // 汎用宣言: `キーワード 値... { 子宣言... }`  (例: `mesh body "enemy.obj"`)
     struct Decl
@@ -87,6 +101,7 @@ namespace Una2
         Go,         // go Name   (状態遷移)
         Match,      // match A  / Body = Arm の並び
         Arm,        // Args=パターン(`_` は既定) / Body=本体
+        Assert,     // assert A [, B=メッセージ]
     };
 
     struct Stmt;
@@ -116,7 +131,13 @@ namespace Una2
         std::vector<ExprPtr> Args;
     };
 
-    enum class MemberKind { Use, Prop, Fn, On, Decl, State };
+    enum class MemberKind
+    {
+        Use, Prop, Fn, On, Decl, State,
+        Tag,        // tag pickup coin      (Params=タグ名)
+        Watch,      // watch hp speed       (Params=prop 名。デバッグ表示)
+        Const,      // const Max = 20       (Name, Default=値)
+    };
 
     struct Member
     {
@@ -125,7 +146,8 @@ namespace Una2
         std::string Name;               // Use: 部品名 / Prop,Fn: 名前 / On: イベント名 / State: 状態名
         std::string TypeName;           // Prop の型注釈 (省略可: int float bool string vec2 vec3 vec4 color entity)
         std::vector<std::string> Params;
-        ExprPtr Default;                // Prop の初期値 (省略可)
+        std::vector<ExprPtr> ParamDefaults; // Fn: 引数の既定値 (fn shoot power = 10)。無い引数は nullptr
+        ExprPtr Default;                // Prop の初期値 (省略可) / Const の値
         Decl Decl_;                     // Use(引数と子)・Decl
         std::vector<StmtPtr> Body;      // Fn / On
         std::vector<Attribute> Attrs;   // 直前の行の <属性>
@@ -139,6 +161,43 @@ namespace Una2
         std::vector<std::string> Values;
     };
 
+    // data Item { name string, price int = 0 }
+    struct Field
+    {
+        int Line = 0;
+        std::string Name;
+        std::string TypeName;
+        ExprPtr Default;
+    };
+
+    struct DataDecl
+    {
+        int Line = 0;
+        std::string Name;
+        std::vector<Field> Fields;
+    };
+
+    struct ConstDecl
+    {
+        int Line = 0;
+        std::string Name;
+        ExprPtr Value;
+    };
+
+    struct ImportDecl
+    {
+        int Line = 0;
+        std::string Path;
+    };
+
+    // test "名前" { ... }
+    struct TestDecl
+    {
+        int Line = 0;
+        std::string Name;
+        std::vector<StmtPtr> Body;
+    };
+
     struct TypeDecl
     {
         std::string Kind;               // "class" | "scene"
@@ -149,8 +208,12 @@ namespace Una2
 
     struct Module
     {
+        std::vector<ImportDecl> Imports;
         std::vector<TypeDecl> Types;
         std::vector<EnumDecl> Enums;
+        std::vector<DataDecl> Datas;
+        std::vector<ConstDecl> Consts;
+        std::vector<TestDecl> Tests;
         std::vector<Decl> Decls;        // トップレベルの汎用宣言 (pipeline など)
     };
 
@@ -160,7 +223,8 @@ namespace Una2
     Module Parse(const std::string& source, std::vector<Diagnostic>& diags);
 
     // 意味検査: イベント名、フェーズ制限(Create のみ spawn/object、Draw は状態変更・wait・.tween・.send・go 不可、
-    // Destroy は wait 不可)、<open> 属性、prop の型、state/go、match の `_`、重複定義
+    // Destroy は wait 不可)、<open> 属性、prop の型、state/go、match の `_`、重複定義、
+    // 引数の既定値・名前付き引数、const への代入、data の型、on Change / watch の対象、import の位置
     void Validate(const Module& module, std::vector<Diagnostic>& diags);
 
     // デバッグ用ダンプ

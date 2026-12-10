@@ -1,9 +1,16 @@
 # UNA2 サンプル: 合成(use)中心のクラスとシーン
 # ブロックは { } で作る (インデントは見た目だけ)
 
+import "common/health.una2"
+
+const MaxEnemies = 20
+
 enum Mode Patrol Chase Dead
 
+data Drop { item string, chance float = 0.5 }
+
 class Enemy {
+  tag enemy
   use Health 100
   use Physics
   use Weapon "laser" damage 12
@@ -17,19 +24,29 @@ class Enemy {
 
   prop target entity self
 
+  # 実行中に画面へ値を表示する
+  watch speed sight
+
   mesh body "enemy.obj" {
     mat skin
     position (0, 0, 0)
   }
 
-  fn takeDamage n {
+  fn takeDamage n crit = false {
+    crit => n *= 2
     Health.hp -= n
+    log("{name} に {n} ダメージ (残り {Health.hp})")
     Health.hp <= 0 => destroy self
   }
 
   on Create {
     body.position = (0, 0, 0)
     body.scale.tween((1, 1, 1), 0.3s).ease(out)
+    every(5s) { sight = (sight + 1).clamp(1..50) }
+  }
+
+  on Change speed {
+    assert speed >= 0, "speed が負: {speed}"
   }
 
   # 状態ごとに on Update を分ける (if の入れ子を作らない)
@@ -55,7 +72,7 @@ class Enemy {
 
   # . でつなぐ: 近くの仲間に助けを呼ぶ
   on Damage n {
-    takeDamage n
+    takeDamage(n, crit: Weapon.lucky)
     Enemy.all
       .within(sight)
       .where(it.state == Patrol)
@@ -113,4 +130,10 @@ pipeline default {
   bloom 0.8
   tonemap
   present
+}
+
+test "ダメージで倒れる" {
+  spawn Enemy as e
+  e.takeDamage(100)
+  assert e.Health.hp <= 0, "HP が {e.Health.hp} 残っている"
 }

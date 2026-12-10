@@ -547,6 +547,211 @@ static void TestOptionalChain()
     CHECK(Run("class A\n  on Update\n    target? else return\n").Diags.empty());
 }
 
+// ---- 使いやすさのための機能
+
+static void TestInterpolation()
+{
+    Result r = RunRaw(
+        "class A {\n"
+        "  on Update {\n"
+        "    log(\"HP: {hp} / {maxHp}\")\n"
+        "    log(\"pos {position.x + 1}m\")\n"
+        "    log(\"no interp \\{x\\}\")\n"
+        "    log(\"{name}\")\n"
+        "  }\n"
+        "}\n");
+    PrintDiags(r);
+    CHECK(r.Diags.empty());
+    const auto& b = r.Mod.Types[0].Members[0].Body;
+    const auto& i0 = b[0]->A->Kids[1];
+    CHECK(i0->Kind == Una2::ExprKind::Interp && i0->Kids.size() == 4);
+    CHECK(i0->Kids[0]->Kind == Una2::ExprKind::String && i0->Kids[0]->Text == "HP: ");
+    CHECK(i0->Kids[1]->Kind == Una2::ExprKind::Ident && i0->Kids[1]->Text == "hp");
+    CHECK(i0->Kids[3]->Text == "maxHp");
+    const auto& i1 = b[1]->A->Kids[1];
+    CHECK(i1->Kind == Una2::ExprKind::Interp && i1->Kids[1]->Kind == Una2::ExprKind::Binary);
+    const auto& i2 = b[2]->A->Kids[1];
+    CHECK(i2->Kind == Una2::ExprKind::String && i2->Text == "no interp {x}");
+    CHECK(b[3]->A->Kids[1]->Kind == Una2::ExprKind::Interp && b[3]->A->Kids[1]->Kids.size() == 1);
+
+    CHECK(HasError(RunRaw("class A {\n  on Update {\n    log(\"a {hp\")\n  }\n}\n"), "閉じられていません"));
+    CHECK(HasError(RunRaw("class A {\n  on Update {\n    log(\"a {}\")\n  }\n}\n"), "式がありません"));
+    CHECK(HasError(RunRaw("class A {\n  on Update {\n    log(\"a {x y}\")\n  }\n}\n"), "式を1つだけ"));
+    // it の検査は補間の中にも効く
+    CHECK(HasError(RunRaw("class A {\n  on Update {\n    let s = \"{it}\"\n  }\n}\n"), "it は"));
+}
+
+static void TestRange()
+{
+    Result r = Run(
+        "class A\n"
+        "  on Update\n"
+        "    for i in 0..10\n"
+        "      x += i\n"
+        "    let n = random(1..5)\n"
+        "    hp = hp.clamp(0..maxHp - 1)\n");
+    PrintDiags(r);
+    CHECK(r.Diags.empty());
+    const auto& b = r.Mod.Types[0].Members[0].Body;
+    CHECK(b[0]->Kind == Una2::StmtKind::For && b[0]->A->Kind == Una2::ExprKind::Range);
+    CHECK(b[1]->B->Kids[1]->Kind == Una2::ExprKind::Range);
+    // 0..maxHp - 1 は 0..(maxHp - 1)
+    const auto& rg = b[2]->B->Kids[1];
+    CHECK(rg->Kind == Una2::ExprKind::Range && rg->Kids[1]->Kind == Una2::ExprKind::Binary && rg->Kids[1]->Text == "-");
+    CHECK(HasError(Run("class A\n  on Update\n    let x = 1..2..3\n"), "続けて"));
+}
+
+static void TestTimers()
+{
+    Result r = RunRaw(
+        "class A {\n"
+        "  on Create {\n"
+        "    after(1s) {\n"
+        "      spawnWave\n"
+        "    }\n"
+        "    every(0.5s) { hp += 1 }\n"
+        "  }\n"
+        "}\n");
+    PrintDiags(r);
+    CHECK(r.Diags.empty());
+    const auto& b = r.Mod.Types[0].Members[0].Body;
+    CHECK(b.size() == 2 && b[0]->Body.size() == 1 && b[1]->Body.size() == 1);
+    CHECK(HasError(Run("class A\n  on Update\n    after(1s)\n"), "{ } で処理"));
+    CHECK(HasError(RunRaw("class A {\n  on Update {\n    every() { x = 1 }\n  }\n}\n"), "時間を1つ"));
+    CHECK(HasError(RunRaw("class A {\n  on Draw {\n    after(1s) { x = 1 }\n  }\n}\n"), "Draw"));
+}
+
+static void TestOnChange()
+{
+    Result r = Run(
+        "class A\n"
+        "  prop hp 100\n"
+        "  prop speed 2\n"
+        "  on Change hp\n"
+        "    ui.hpBar = hp\n"
+        "  on Change speed\n"
+        "    log(\"{speed}\")\n"
+        "  on Key Space\n"
+        "    jump\n"
+        "  on Key Enter\n"
+        "    open\n");
+    PrintDiags(r);
+    CHECK(r.Diags.empty());
+    CHECK(HasError(Run("class A\n  on Change hp\n    x = 1\n"), "prop ではありません"));
+    CHECK(HasError(Run("class A\n  prop hp 1\n  on Change\n    x = 1\n"), "対象を1つ"));
+    CHECK(HasError(Run("class A\n  prop hp 1\n  on Change hp\n    x = 1\n  on Change hp\n    x = 2\n"), "重複"));
+    CHECK(HasError(Run("class A\n  on Key Space\n    x = 1\n  on Key Space\n    x = 2\n"), "重複"));
+}
+
+static void TestDefaultAndNamedArgs()
+{
+    Result r = Run(
+        "class A\n"
+        "  fn shoot target power = 10 spread = 0.1\n"
+        "    target.send(Hit, power)\n"
+        "  on Update\n"
+        "    shoot(enemy)\n"
+        "    shoot(enemy, 20)\n"
+        "    shoot(enemy, spread: 0.5)\n"
+        "    shoot(target: enemy, power: 5)\n"
+        "    shoot enemy 30\n");
+    PrintDiags(r);
+    CHECK(r.Diags.empty());
+    const auto& fn = r.Mod.Types[0].Members[0];
+    CHECK(fn.Params.size() == 3 && !fn.ParamDefaults[0] && fn.ParamDefaults[1] && fn.ParamDefaults[2]);
+    const auto& b = r.Mod.Types[0].Members[1].Body;
+    CHECK(b[2]->A->Kids[2]->Kind == Una2::ExprKind::NamedArg && b[2]->A->Kids[2]->Text == "spread");
+
+    const char* head = "class A\n  fn shoot target power = 10\n    x = 1\n  on Update\n";
+    CHECK(HasError(Run(std::string(head) + "    shoot()\n"), "'target' が渡されていません"));
+    CHECK(HasError(Run(std::string(head) + "    shoot(e, 1, 2)\n"), "多すぎ"));
+    CHECK(HasError(Run(std::string(head) + "    shoot(e, size: 2)\n"), "'size' はありません"));
+    CHECK(HasError(Run(std::string(head) + "    shoot(power: 2, e)\n"), "後ろに順番の引数"));
+    CHECK(HasError(Run(std::string(head) + "    shoot(e, target: e)\n"), "既に渡されて"));
+    CHECK(HasError(Run(std::string(head) + "    shoot(target: e, target: e)\n"), "重複"));
+    CHECK(HasError(Run("class A\n  fn f a = 1 b\n    x = 1\n"), "既定値が必要"));
+    CHECK(HasError(Run("class A\n  on Hit other = 1\n    x = 1\n"), "既定値は書けません"));
+}
+
+static void TestImportTagDataConst()
+{
+    Result r = Run(
+        "import \"common/health.una2\"\n"
+        "import \"common/ui.una2\"\n"
+        "const MaxEnemies = 20\n"
+        "data Item\n"
+        "  name string, price int = 0\n"
+        "  icon string\n"
+        "data Slot\n"
+        "  item Item\n"
+        "  count int = 1\n"
+        "class Coin\n"
+        "  tag pickup gold\n"
+        "  const Value = 10\n"
+        "  on Hit other\n"
+        "    other.is(player) => collect\n"
+        "    let n = Enemy.all.tagged(boss).count\n");
+    PrintDiags(r);
+    CHECK(r.Diags.empty());
+    CHECK(r.Mod.Imports.size() == 2 && r.Mod.Imports[0].Path == "common/health.una2");
+    CHECK(r.Mod.Consts.size() == 1 && r.Mod.Consts[0].Name == "MaxEnemies");
+    CHECK(r.Mod.Datas.size() == 2 && r.Mod.Datas[0].Fields.size() == 3 && r.Mod.Datas[0].Fields[1].Default);
+    CHECK(r.Mod.Datas[1].Fields[0].TypeName == "Item");
+    const auto& m = r.Mod.Types[0].Members;
+    CHECK(m[0].Kind == Una2::MemberKind::Tag && m[0].Params.size() == 2);
+    CHECK(m[1].Kind == Una2::MemberKind::Const && m[1].Name == "Value");
+
+    // data は1行でも書ける
+    CHECK(RunRaw("data P { x float, y float }\n").Mod.Datas[0].Fields.size() == 2);
+
+    CHECK(HasError(Run("class A\n  on Update\n    x = 1\nimport \"a.una2\"\n"), "先頭"));
+    CHECK(HasError(Run("import \"a.una2\"\nimport \"a.una2\"\n"), "既に import"));
+    CHECK(HasError(Run("import a\n"), "文字列"));
+    CHECK(HasError(Run("const Max = 1\nclass A\n  on Update\n    Max = 2\n"), "定数 'Max' には代入できません"));
+    CHECK(HasError(Run("class A\n  const Max = 1\n  on Update\n    Max += 2\n"), "代入できません"));
+    CHECK(Run("const Max = 1\nclass A\n  on Update\n    let Max = 3\n    Max = 2\n").Diags.empty());
+    CHECK(HasError(Run("const A = 1\nconst A = 2\n"), "重複"));
+    CHECK(HasError(Run("const A\n"), "'='"));
+    CHECK(HasError(Run("data D\n  x float\n  x int\n"), "フィールド 'x' が重複"));
+    CHECK(HasError(Run("data D\n  x Foo\n"), "未知の型 'Foo'"));
+    CHECK(HasError(Run("data D\n  x\n"), "フィールドの型"));
+    CHECK(HasError(Run("class A\n  tag a a\n"), "タグ 'a' が重複"));
+    CHECK(HasError(Run("class A\n  prop x 1\n  const x = 2\n"), "同じ名前の prop"));
+}
+
+static void TestWatchAssertTest()
+{
+    Result r = Run(
+        "class A\n"
+        "  prop hp 100\n"
+        "  prop speed 1\n"
+        "  watch hp speed\n"
+        "  on Update\n"
+        "    assert hp >= 0\n"
+        "    assert speed < 10, \"速すぎる\"\n"
+        "    debug.line(position, target.position, red)\n"
+        "test \"ダメージ計算\"\n"
+        "  spawn A as a\n"
+        "  a.takeDamage(30)\n"
+        "  assert a.hp == 70, \"HP は {a.hp}\"\n");
+    PrintDiags(r);
+    CHECK(r.Diags.empty());
+    const auto& m = r.Mod.Types[0].Members;
+    CHECK(m[2].Kind == Una2::MemberKind::Watch && m[2].Params.size() == 2);
+    const auto& b = m[3].Body;
+    CHECK(b[0]->Kind == Una2::StmtKind::Assert && !b[0]->B);
+    CHECK(b[1]->Kind == Una2::StmtKind::Assert && b[1]->B && b[1]->B->Text == "速すぎる");
+    CHECK(r.Mod.Tests.size() == 1 && r.Mod.Tests[0].Name == "ダメージ計算" && r.Mod.Tests[0].Body.size() == 3);
+    CHECK(r.Mod.Tests[0].Body[2]->B->Kind == Una2::ExprKind::Interp);
+
+    CHECK(HasError(Run("class A\n  watch hp\n"), "prop ではありません"));
+    CHECK(HasError(Run("class A\n  prop hp 1\n  watch hp hp\n"), "重複"));
+    CHECK(HasError(Run("class A\n  watch\n"), "prop 名が必要"));
+    CHECK(HasError(Run("test \"a\"\n  x = 1\ntest \"a\"\n  x = 2\n"), "重複"));
+    CHECK(HasError(Run("test a\n  x = 1\n"), "テスト名"));
+    CHECK(HasError(Run("class A\n  on Update\n    assert\n"), "式が必要"));
+}
+
 static void TestRecovery()
 {
     // 壊れた行があっても後続の宣言は解析される
@@ -596,6 +801,13 @@ int main(int argc, char** argv)
     TestStateAndGo();
     TestEnumMatch();
     TestOptionalChain();
+    TestInterpolation();
+    TestRange();
+    TestTimers();
+    TestOnChange();
+    TestDefaultAndNamedArgs();
+    TestImportTagDataConst();
+    TestWatchAssertTest();
     TestRecovery();
 
     if (g_fail == 0) std::cout << "OK: すべてのテストに成功\n";
