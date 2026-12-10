@@ -1,9 +1,9 @@
 # UNA2 サンプル: 合成(use)中心のクラスとシーン
-# ブロックは Awake で始めて end で閉じる (インデントは見た目だけ)
+# ブロックは { } で作る (インデントは見た目だけ)
 
 enum Mode Patrol Chase Dead
 
-class Enemy Awake
+class Enemy {
   use Health 100
   use Physics
   use Weapon "laser" damage 12
@@ -17,90 +17,90 @@ class Enemy Awake
 
   prop target entity self
 
-  mesh body "enemy.obj" Awake
+  mesh body "enemy.obj" {
     mat skin
     position (0, 0, 0)
-  end
+  }
 
-  fn takeDamage n Awake
+  fn takeDamage n {
     Health.hp -= n
     Health.hp <= 0 => destroy self
-  end
+  }
 
-  on Create Awake
+  on Create {
     body.position = (0, 0, 0)
     tween body.scale to (1, 1, 1) in 0.3s ease out
-  end
+  }
 
   # 状態ごとに on Update を分ける (if の入れ子を作らない)
-  state Patrol Awake
-    on Update dt Awake
+  state Patrol {
+    on Update dt {
       position += forward * speed * dt
       distance(target?.position, position) < sight => go Chase
-    end
-  end
+    }
+  }
 
-  state Chase Awake
-    on Update dt Awake
+  state Chase {
+    on Update dt {
       target? else go Patrol
       let dir = (target.position - position) |> normalize
       position += dir * speed * 2 * dt
       Weapon.ready? => Weapon.fire target
-    end
-  end
+    }
+  }
 
-  on Hit other Awake
+  on Hit other {
     send other Damage 5
-  end
+  }
 
-  on Damage n Awake
+  on Damage n {
     takeDamage n
-  end
+  }
 
-  on Draw Awake
+  on Draw {
     draw body
-  end
+  }
 
-  on Destroy Awake
+  on Destroy {
     play "explode.wav"
-  end
-end
+  }
+}
 
-scene main Awake
-  on Create Awake
-    object camera Awake
+scene main {
+  on Create {
+    object camera {
       position (0, 2, -5)
       look (0, 0, 0)
       fov 60deg
-    end
+    }
     spawn Enemy as e1 position (3, 0, 0)
     spawn Enemy as e2 position (-3, 0, 0)
-  end
+  }
 
-  on Update dt Awake
+  on Update dt {
     System.UpdateObjects camera
-  end
+  }
 
-  on Key Escape Awake
-    match game.mode Awake
+  on Key Escape {
+    match game.mode {
       Mode.Dead => restart
       _ => pause
-    end
-  end
+    }
+  }
 
-  on Draw Awake
+  on Draw {
     System.DrawObjects camera
-  end
+  }
 
-  on Destroy Awake
+  on Destroy {
     System.DestroyObjects camera
-  end
-end
+  }
+}
 
-pipeline default Awake
+pipeline default {
   shadow sun
   opaque
   bloom 0.8
   tonemap
   present
-end
+}

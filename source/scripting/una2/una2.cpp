@@ -14,12 +14,13 @@ namespace Una2
     {
         bool IsIdentStart(unsigned char c) { return std::isalpha(c) || c == '_' || c >= 0x80; }
         bool IsIdentChar(unsigned char c) { return std::isalnum(c) || c == '_' || c >= 0x80; }
+
     }
 
     std::vector<Token> Lex(const std::string& src, std::vector<Diagnostic>& diags)
     {
         std::vector<Token> out;
-        std::vector<std::pair<int, int>> opened; // 開いている Awake の位置 (行, 列)
+        std::vector<std::pair<int, int>> opened; // 開いているブロック { の位置 (行, 列)
         int paren = 0;
         int line = 0;
         size_t pos = 0;
@@ -38,7 +39,7 @@ namespace Una2
             return out.empty() || out.back().Type == Tok::Newline ||
                    out.back().Type == Tok::Indent || out.back().Type == Tok::Dedent;
         };
-        // 文の終わり。区切りの直後には入れない (Awake / end の前後で空行を作らない)
+        // 文の終わり。区切りの直後には入れない ({ / } の前後で空行を作らない)
         auto endLine = [&](int ln, int col)
         {
             if (!atBreak()) push(Tok::Newline, ln, col, false);
@@ -53,7 +54,7 @@ namespace Una2
             ++line;
             if (!L.empty() && L.back() == '\r') L.pop_back();
 
-            // インデントは見た目だけ (ブロックは Awake ... end で作る)
+            // インデントは見た目だけ (ブロックは { ... } で作る)
             size_t i = 0;
 
             bool sp = true;
@@ -85,30 +86,7 @@ namespace Una2
                 {
                     size_t s = i;
                     while (i < L.size() && IsIdentChar((unsigned char)L[i])) ++i;
-                    std::string word = L.substr(s, i - s);
-                    if (paren == 0 && word == "Awake")
-                    {
-                        endLine(line, col);             // ヘッダ行を閉じる
-                        push(Tok::Indent, line, col, sp, word);
-                        opened.push_back({ line, col });
-                    }
-                    else if (paren == 0 && word == "end")
-                    {
-                        if (opened.empty())
-                        {
-                            err(line, col, "対応する Awake のない end です");
-                        }
-                        else
-                        {
-                            endLine(line, col);         // 同じ行の直前の文を閉じる
-                            push(Tok::Dedent, line, col, sp, word);
-                            opened.pop_back();
-                        }
-                    }
-                    else
-                    {
-                        push(Tok::Ident, line, col, sp, word);
-                    }
+                    push(Tok::Ident, line, col, sp, L.substr(s, i - s));
                     sp = false;
                     continue;
                 }
@@ -131,6 +109,34 @@ namespace Una2
                     }
                     if (!closed) err(line, col, "文字列が閉じられていません");
                     push(Tok::String, line, col, sp, v);
+                    sp = false;
+                    continue;
+                }
+
+                // ブロック: { で開始、} で終了 (C++ と同じ)
+                if (c == '{' || c == '}')
+                {
+                    if (paren > 0)
+                    {
+                        err(line, col, "括弧 ( ) [ ] の中にブロック { } は書けません");
+                    }
+                    else if (c == '{')
+                    {
+                        endLine(line, col);             // ヘッダ行を閉じる
+                        push(Tok::Indent, line, col, sp, "{");
+                        opened.push_back({ line, col });
+                    }
+                    else if (opened.empty())
+                    {
+                        err(line, col, "対応する { のない } です");
+                    }
+                    else
+                    {
+                        endLine(line, col);             // 同じ行の直前の文を閉じる
+                        push(Tok::Dedent, line, col, sp, "}");
+                        opened.pop_back();
+                    }
+                    ++i;
                     sp = false;
                     continue;
                 }
@@ -190,7 +196,7 @@ namespace Una2
         endLine(line, 1);
         while (!opened.empty())
         {
-            err(opened.back().first, opened.back().second, "Awake に対応する end がありません");
+            err(opened.back().first, opened.back().second, "{ に対応する } がありません");
             opened.pop_back();
             push(Tok::Dedent, line + 1, 1, true);
         }
@@ -274,7 +280,7 @@ namespace Una2
                 return Advance().Text;
             }
 
-            // エラー位置から次の行(とそれに続く Awake ... end ブロック)まで読み飛ばす
+            // エラー位置から次の行(とそれに続く { ... } ブロック)まで読み飛ばす
             void Sync()
             {
                 while (!At(Tok::End) && !At(Tok::Newline) && !At(Tok::Dedent) && !At(Tok::Indent)) Advance();
@@ -538,7 +544,7 @@ namespace Una2
                 return v;
             }
 
-            // enum Mode Idle Run Jump  /  enum Mode Awake 値の行... end
+            // enum Mode Idle Run Jump  /  enum Mode { 値の行... }
             EnumDecl ParseEnum()
             {
                 EnumDecl e;
@@ -612,7 +618,7 @@ namespace Una2
                     m.Kind = MemberKind::State;
                     m.Name = ExpectIdent("状態名");
                     EndLine();
-                    if (!At(Tok::Indent)) Fail("state には Awake ... end で囲んだ on / fn が必要です");
+                    if (!At(Tok::Indent)) Fail("state には { ... } で囲んだ on / fn が必要です");
                     m.Members = ParseMemberBlock();
                 }
                 else if (AtIdent("use"))
@@ -663,7 +669,7 @@ namespace Una2
             std::vector<StmtPtr> ParseStmtBlock()
             {
                 std::vector<StmtPtr> v;
-                if (!At(Tok::Indent)) Fail("Awake ... end のブロックが必要です");
+                if (!At(Tok::Indent)) Fail("{ ... } のブロックが必要です");
                 Advance();
                 while (!At(Tok::Dedent) && !At(Tok::End))
                 {
@@ -687,7 +693,7 @@ namespace Una2
                 if (At(Tok::Indent))
                 {
                     if (s->Kind == StmtKind::Spawn || s->Kind == StmtKind::Object) s->Props = ParseDeclBlock();
-                    else Fail("この文の後に Awake ブロックは書けません");
+                    else Fail("この文の後に { } ブロックは書けません");
                 }
                 return s;
             }
@@ -742,7 +748,7 @@ namespace Una2
                 Advance();
                 s->A = ParseExpr();
                 EndLine();
-                if (!At(Tok::Indent)) Fail("match には Awake ... end で囲んだ分岐が必要です");
+                if (!At(Tok::Indent)) Fail("match には { ... } で囲んだ分岐が必要です");
                 Advance();
                 while (!At(Tok::Dedent) && !At(Tok::End))
                 {

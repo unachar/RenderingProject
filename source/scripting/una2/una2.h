@@ -1,6 +1,6 @@
 #pragma once
 
-// UNA2: Awake ... end でブロックを作る、宣言的・合成(use)中心の新構文。パーサのみ(既存の Una:: コンパイラとは独立)。
+// UNA2: { ... } でブロックを作る、宣言的・合成(use)中心の新構文。パーサのみ(既存の Una:: コンパイラとは独立)。
 
 #include <memory>
 #include <string>
@@ -19,7 +19,7 @@ namespace Una2
 
     enum class Tok
     {
-        End, Newline, Indent, Dedent,                                  // Indent=Awake, Dedent=end
+        End, Newline, Indent, Dedent,                                  // Indent=ブロック開始 {, Dedent=ブロック終了 }
         Ident, Number, String,
         LParen, RParen, LBracket, RBracket, Comma, Dot, Question,
         Arrow,                                           // =>
@@ -64,7 +64,7 @@ namespace Una2
     };
     using ExprPtr = std::unique_ptr<Expr>;
 
-    // 汎用宣言: `キーワード 値... [Awake 子宣言... end]`  (例: `mesh body "enemy.obj"`)
+    // 汎用宣言: `キーワード 値... { 子宣言... }`  (例: `mesh body "enemy.obj"`)
     struct Decl
     {
         int Line = 0;

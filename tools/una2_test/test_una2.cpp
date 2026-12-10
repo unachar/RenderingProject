@@ -26,8 +26,8 @@ static Result RunRaw(const std::string& src, bool validate = true)
     return r;
 }
 
-// テストを読みやすく保つため、インデントで書いたテスト用ソースを Awake ... end 形式に変換する。
-// (インデントが深くなる直前の行末に " Awake"、浅くなるところに "end" を入れる)
+// テストを読みやすく保つため、インデントで書いたテスト用ソースを { ... } 形式に変換する。
+// (インデントが深くなる直前の行末に " {"、浅くなるところに "}" を入れる)
 static std::string Blockify(const std::string& src)
 {
     std::vector<std::string> lines;
@@ -44,15 +44,15 @@ static std::string Blockify(const std::string& src)
         while (ind < stack.back())
         {
             stack.pop_back();
-            out += std::string(stack.back(), ' ') + "end\n";
+            out += std::string(stack.back(), ' ') + "}\n";
         }
         int next = -1;
         for (size_t j = i + 1; j < lines.size() && next < 0; ++j) next = indentOf(lines[j]);
         out += lines[i];
-        if (next > ind) { out += " Awake"; stack.push_back(next); }
+        if (next > ind) { out += " {"; stack.push_back(next); }
         out += "\n";
     }
-    while (stack.size() > 1) { stack.pop_back(); out += std::string(stack.back(), ' ') + "end\n"; }
+    while (stack.size() > 1) { stack.pop_back(); out += std::string(stack.back(), ' ') + "}\n"; }
     return out;
 }
 
@@ -219,91 +219,106 @@ static void TestErrors()
     CHECK(HasError(Run("class A\n  fn f\n    1 = 2\n"), "代入先"));
 }
 
-// Awake ... end を直接書くテスト
-static void TestAwakeEnd()
+// { ... } を直接書くテスト
+static void TestBraces()
 {
-    // ヘッダ行の末尾に Awake
+    // ヘッダ行の末尾に {
     Result a = RunRaw(
-        "class Enemy Awake\n"
+        "class Enemy {\n"
         "  prop hp 100\n"
-        "  on Update dt Awake\n"
+        "  on Update dt {\n"
         "    hp -= 1\n"
-        "  end\n"
-        "end\n");
+        "  }\n"
+        "}\n");
     PrintDiags(a);
     CHECK(a.Diags.empty());
     CHECK(a.Mod.Types.size() == 1 && a.Mod.Types[0].Members.size() == 2);
     CHECK(a.Mod.Types[0].Members[1].Body.size() == 1);
 
-    // C++ の { } のように Awake を次の行に置く
+    // { を次の行に置く (Allman スタイル)
     Result b = RunRaw(
         "class Enemy\n"
-        "Awake\n"
+        "{\n"
         "  on Update dt\n"
-        "  Awake\n"
+        "  {\n"
         "    hp -= 1\n"
-        "  end\n"
-        "end\n");
+        "  }\n"
+        "}\n");
     PrintDiags(b);
     CHECK(b.Diags.empty());
     CHECK(b.Mod.Types[0].Members.size() == 1 && b.Mod.Types[0].Members[0].Body.size() == 1);
 
     // インデントは自由 (意味を持たない)
     Result c = RunRaw(
-        "class Enemy Awake\n"
-        "on Update dt Awake\n"
+        "class Enemy {\n"
+        "on Update dt {\n"
         "hp -= 1\n"
         "        x = 2\n"
-        "end\n"
-        "end\n");
+        "}\n"
+        "}\n");
     PrintDiags(c);
     CHECK(c.Diags.empty());
     CHECK(c.Mod.Types[0].Members[0].Body.size() == 2);
 
     // 1行で書く
-    Result d = RunRaw("class A Awake on Draw Awake draw body end end\n");
+    Result d = RunRaw("class A { on Draw { draw body } }\n");
     PrintDiags(d);
     CHECK(d.Diags.empty());
     CHECK(d.Mod.Types[0].Members[0].Body.size() == 1);
 
-    // end else Awake / else if
+    // } else { / else if
     Result e = RunRaw(
-        "class A Awake\n"
-        "  on Update Awake\n"
-        "    if a > 1 Awake\n"
+        "class A {\n"
+        "  on Update {\n"
+        "    if a > 1 {\n"
         "      x = 1\n"
-        "    end else if a > 0 Awake\n"
+        "    } else if a > 0 {\n"
         "      x = 2\n"
-        "    end\n"
-        "    else Awake\n"
+        "    }\n"
+        "    else {\n"
         "      x = 3\n"
-        "    end\n"
-        "  end\n"
-        "end\n");
+        "    }\n"
+        "  }\n"
+        "}\n");
     PrintDiags(e);
     CHECK(e.Diags.empty());
     const auto& ib = e.Mod.Types[0].Members[0].Body;
     CHECK(ib.size() == 1 && ib[0]->Else.size() == 1 && ib[0]->Else[0]->Else.size() == 1);
 
     // 空のブロック
-    CHECK(RunRaw("class A Awake\n  on Create Awake\n  end\nend\n").Diags.empty());
+    CHECK(RunRaw("class A {\n  on Create {\n  }\n}\n").Diags.empty());
+    CHECK(RunRaw("class A { on Create {} }\n").Diags.empty());
+
+    // リスト・添字の [ ] と共存
+    Result g = RunRaw(
+        "class A {\n"
+        "  on Update {\n"
+        "    let a = [1, 2,\n"
+        "             3]\n"
+        "    a[0] = 5\n"
+        "    draw [1, 2]\n"
+        "  }\n"
+        "}\n");
+    PrintDiags(g);
+    CHECK(g.Diags.empty());
+    CHECK(g.Mod.Types[0].Members[0].Body.size() == 3);
 
     // spawn のプロパティ、match、enum
     Result f = RunRaw(
-        "enum Mode Awake\n  Idle Run\nend\n"
-        "scene s Awake\n"
-        "  on Create Awake\n"
-        "    spawn Enemy as e1 position (1, 0, 0) Awake\n"
+        "enum Mode {\n  Idle Run\n}\n"
+        "scene s {\n"
+        "  on Create {\n"
+        "    spawn Enemy as e1 position (1, 0, 0) {\n"
         "      hp 50\n"
-        "    end\n"
-        "    match mode Awake\n"
+        "    }\n"
+        "    match mode {\n"
         "      Mode.Idle => x = 0\n"
-        "      _ Awake\n"
+        "      _ {\n"
         "        x = 1\n"
-        "      end\n"
-        "    end\n"
-        "  end\n"
-        "end\n");
+        "      }\n"
+        "    }\n"
+        "  }\n"
+        "}\n");
     PrintDiags(f);
     CHECK(f.Diags.empty());
     CHECK(f.Mod.Enums.size() == 1 && f.Mod.Enums[0].Values.size() == 2);
@@ -311,13 +326,14 @@ static void TestAwakeEnd()
     CHECK(fb[0]->Props.size() == 1 && fb[1]->Body.size() == 2);
 
     // タブも使える
-    CHECK(RunRaw("class A Awake\n\ton Create Awake\n\t\tx = 1\n\tend\nend\n").Diags.empty());
+    CHECK(RunRaw("class A {\n\ton Create {\n\t\tx = 1\n\t}\n}\n").Diags.empty());
 
     // エラー
-    CHECK(HasError(RunRaw("class A Awake\n  on Create Awake\n    x = 1\n  end\n"), "end がありません"));
-    CHECK(HasError(RunRaw("class A Awake\nend\nend\n"), "Awake のない end"));
-    CHECK(HasError(RunRaw("class A Awake\n  on Create\n    x = 1\nend\n"), "Awake ... end のブロックが必要"));
-    CHECK(HasError(RunRaw("class A Awake\n  on Create Awake\n    x = 1 Awake\n    end\n  end\nend\n"), "Awake ブロックは書けません"));
+    CHECK(HasError(RunRaw("class A {\n  on Create {\n    x = 1\n  }\n"), "} がありません"));
+    CHECK(HasError(RunRaw("class A {\n}\n}\n"), "{ のない }"));
+    CHECK(HasError(RunRaw("class A {\n  on Create\n    x = 1\n}\n"), "{ ... } のブロックが必要"));
+    CHECK(HasError(RunRaw("class A {\n  on Create {\n    x = 1 {\n    }\n  }\n}\n"), "{ } ブロックは書けません"));
+    CHECK(HasError(RunRaw("class A {\n  on Create {\n    f({ x })\n  }\n}\n"), "括弧"));
 }
 
 static void TestOpenAttribute()
@@ -508,7 +524,7 @@ int main(int argc, char** argv)
     TestSpawnAndObjectProps();
     TestTopLevelDecl();
     TestErrors();
-    TestAwakeEnd();
+    TestBraces();
     TestOpenAttribute();
     TestTypes();
     TestWaitTween();
