@@ -18,13 +18,45 @@ struct Result
     std::vector<Una2::Diagnostic> Diags;
 };
 
-static Result Run(const std::string& src, bool validate = true)
+static Result RunRaw(const std::string& src, bool validate = true)
 {
     Result r;
     r.Mod = Una2::Parse(src, r.Diags);
     if (validate) Una2::Validate(r.Mod, r.Diags);
     return r;
 }
+
+// テストを読みやすく保つため、インデントで書いたテスト用ソースを Awake ... end 形式に変換する。
+// (インデントが深くなる直前の行末に " Awake"、浅くなるところに "end" を入れる)
+static std::string Blockify(const std::string& src)
+{
+    std::vector<std::string> lines;
+    std::stringstream ss(src);
+    for (std::string l; std::getline(ss, l);) lines.push_back(l);
+
+    auto indentOf = [](const std::string& l) { size_t n = l.find_first_not_of(' '); return n == std::string::npos ? -1 : (int)n; };
+    std::string out;
+    std::vector<int> stack{ 0 };
+    for (size_t i = 0; i < lines.size(); ++i)
+    {
+        int ind = indentOf(lines[i]);
+        if (ind < 0) continue;
+        while (ind < stack.back())
+        {
+            stack.pop_back();
+            out += std::string(stack.back(), ' ') + "end\n";
+        }
+        int next = -1;
+        for (size_t j = i + 1; j < lines.size() && next < 0; ++j) next = indentOf(lines[j]);
+        out += lines[i];
+        if (next > ind) { out += " Awake"; stack.push_back(next); }
+        out += "\n";
+    }
+    while (stack.size() > 1) { stack.pop_back(); out += std::string(stack.back(), ' ') + "end\n"; }
+    return out;
+}
+
+static Result Run(const std::string& src, bool validate = true) { return RunRaw(Blockify(src), validate); }
 
 static bool HasError(const Result& r, const std::string& needle)
 {
@@ -175,7 +207,6 @@ static void TestTopLevelDecl()
 
 static void TestErrors()
 {
-    CHECK(HasError(Run("class A\n\ton Create\n"), "タブ"));
     CHECK(HasError(Run("class A\n  on create\n    x = 1\n"), "'Create' のことですか"));
     CHECK(HasError(Run("class A\n  on damage n\n    x = 1\n"), "大文字"));
     CHECK(HasError(Run("class A\n  on Update\n    spawn E\n"), "on Create"));
@@ -183,10 +214,110 @@ static void TestErrors()
     CHECK(Run("class A\n  on Draw\n    let t = 1\n    t = 2\n").Diags.empty());
     CHECK(HasError(Run("class A\n  on Create\n    x = 1\n  on Create\n    x = 2\n"), "重複"));
     CHECK(HasError(Run("class A\n  prop x 1\n  prop x 2\n"), "重複"));
-    CHECK(HasError(Run("class A\n      on Create\n    x = 1\n"), "インデント"));
     CHECK(HasError(Run("class A\n  on Update\n    x = (1 + \n"), ""));
     CHECK(HasError(Run("class A\n  on Update\n    else\n      x = 1\n"), "else"));
     CHECK(HasError(Run("class A\n  fn f\n    1 = 2\n"), "代入先"));
+}
+
+// Awake ... end を直接書くテスト
+static void TestAwakeEnd()
+{
+    // ヘッダ行の末尾に Awake
+    Result a = RunRaw(
+        "class Enemy Awake\n"
+        "  prop hp 100\n"
+        "  on Update dt Awake\n"
+        "    hp -= 1\n"
+        "  end\n"
+        "end\n");
+    PrintDiags(a);
+    CHECK(a.Diags.empty());
+    CHECK(a.Mod.Types.size() == 1 && a.Mod.Types[0].Members.size() == 2);
+    CHECK(a.Mod.Types[0].Members[1].Body.size() == 1);
+
+    // C++ の { } のように Awake を次の行に置く
+    Result b = RunRaw(
+        "class Enemy\n"
+        "Awake\n"
+        "  on Update dt\n"
+        "  Awake\n"
+        "    hp -= 1\n"
+        "  end\n"
+        "end\n");
+    PrintDiags(b);
+    CHECK(b.Diags.empty());
+    CHECK(b.Mod.Types[0].Members.size() == 1 && b.Mod.Types[0].Members[0].Body.size() == 1);
+
+    // インデントは自由 (意味を持たない)
+    Result c = RunRaw(
+        "class Enemy Awake\n"
+        "on Update dt Awake\n"
+        "hp -= 1\n"
+        "        x = 2\n"
+        "end\n"
+        "end\n");
+    PrintDiags(c);
+    CHECK(c.Diags.empty());
+    CHECK(c.Mod.Types[0].Members[0].Body.size() == 2);
+
+    // 1行で書く
+    Result d = RunRaw("class A Awake on Draw Awake draw body end end\n");
+    PrintDiags(d);
+    CHECK(d.Diags.empty());
+    CHECK(d.Mod.Types[0].Members[0].Body.size() == 1);
+
+    // end else Awake / else if
+    Result e = RunRaw(
+        "class A Awake\n"
+        "  on Update Awake\n"
+        "    if a > 1 Awake\n"
+        "      x = 1\n"
+        "    end else if a > 0 Awake\n"
+        "      x = 2\n"
+        "    end\n"
+        "    else Awake\n"
+        "      x = 3\n"
+        "    end\n"
+        "  end\n"
+        "end\n");
+    PrintDiags(e);
+    CHECK(e.Diags.empty());
+    const auto& ib = e.Mod.Types[0].Members[0].Body;
+    CHECK(ib.size() == 1 && ib[0]->Else.size() == 1 && ib[0]->Else[0]->Else.size() == 1);
+
+    // 空のブロック
+    CHECK(RunRaw("class A Awake\n  on Create Awake\n  end\nend\n").Diags.empty());
+
+    // spawn のプロパティ、match、enum
+    Result f = RunRaw(
+        "enum Mode Awake\n  Idle Run\nend\n"
+        "scene s Awake\n"
+        "  on Create Awake\n"
+        "    spawn Enemy as e1 position (1, 0, 0) Awake\n"
+        "      hp 50\n"
+        "    end\n"
+        "    match mode Awake\n"
+        "      Mode.Idle => x = 0\n"
+        "      _ Awake\n"
+        "        x = 1\n"
+        "      end\n"
+        "    end\n"
+        "  end\n"
+        "end\n");
+    PrintDiags(f);
+    CHECK(f.Diags.empty());
+    CHECK(f.Mod.Enums.size() == 1 && f.Mod.Enums[0].Values.size() == 2);
+    const auto& fb = f.Mod.Types[0].Members[0].Body;
+    CHECK(fb[0]->Props.size() == 1 && fb[1]->Body.size() == 2);
+
+    // タブも使える
+    CHECK(RunRaw("class A Awake\n\ton Create Awake\n\t\tx = 1\n\tend\nend\n").Diags.empty());
+
+    // エラー
+    CHECK(HasError(RunRaw("class A Awake\n  on Create Awake\n    x = 1\n  end\n"), "end がありません"));
+    CHECK(HasError(RunRaw("class A Awake\nend\nend\n"), "Awake のない end"));
+    CHECK(HasError(RunRaw("class A Awake\n  on Create\n    x = 1\nend\n"), "Awake ... end のブロックが必要"));
+    CHECK(HasError(RunRaw("class A Awake\n  on Create Awake\n    x = 1 Awake\n    end\n  end\nend\n"), "Awake ブロックは書けません"));
 }
 
 static void TestOpenAttribute()
@@ -363,7 +494,7 @@ int main(int argc, char** argv)
         if (!f) { std::cerr << "ファイルを開けません: " << argv[1] << "\n"; return 2; }
         std::stringstream ss;
         ss << f.rdbuf();
-        Result r = Run(ss.str());
+        Result r = RunRaw(ss.str());
         std::cout << Una2::Dump(r.Mod);
         for (auto& d : r.Diags) std::cerr << argv[1] << ":" << d.Line << ":" << d.Col << ": error: " << d.Message << "\n";
         return r.Diags.empty() ? 0 : 1;
@@ -377,6 +508,7 @@ int main(int argc, char** argv)
     TestSpawnAndObjectProps();
     TestTopLevelDecl();
     TestErrors();
+    TestAwakeEnd();
     TestOpenAttribute();
     TestTypes();
     TestWaitTween();
