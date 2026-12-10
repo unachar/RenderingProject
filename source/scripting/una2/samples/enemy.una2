@@ -1,0 +1,57 @@
+# UNA2 サンプル: 合成(use)中心のクラスとシーン
+
+class Enemy
+  use Health 100
+  use Physics
+  use Weapon "laser" damage 12
+
+  prop speed 2.5
+  prop target self
+
+  mesh body "enemy.obj"
+    mat skin
+    at (0, 0, 0)
+
+  fn takeDamage n
+    Health.hp -= n
+    Health.hp <= 0 => destroy self
+
+  on Create
+    body.at = (0, 0, 0)
+
+  on Update dt
+    target? else return
+    let dir = (target.pos - pos) |> normalize
+    pos += dir * speed * dt
+    Weapon.ready? => Weapon.fire target
+
+  on Draw
+    draw body
+
+  on Destroy
+    play "explode.wav"
+
+scene main
+  on Create
+    object camera
+      at (0, 2, -5)
+      look (0, 0, 0)
+      fov 60deg
+    spawn Enemy as e1 at (3, 0, 0)
+    spawn Enemy as e2 at (-3, 0, 0)
+
+  on Update dt
+    System.UpdateObjects camera
+
+  on Draw
+    System.DrawObjects camera
+
+  on Destroy
+    System.DestroyObjects camera
+
+pipeline default
+  shadow sun
+  opaque
+  bloom 0.8
+  tonemap
+  present
