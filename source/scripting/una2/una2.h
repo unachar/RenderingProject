@@ -135,7 +135,7 @@ namespace Una2
     {
         Use, Prop, Fn, On, Decl, State,
         Tag,        // tag pickup coin      (Params=タグ名)
-        Watch,      // watch hp speed       (Params=prop 名。デバッグ表示)
+        Watch,      // watch hp speed       (Params=変数名。デバッグ表示)
         Const,      // const Max = 20       (Name, Default=値)
     };
 
@@ -144,7 +144,7 @@ namespace Una2
         MemberKind Kind = MemberKind::Decl;
         int Line = 0;
         std::string Name;               // Use: 部品名 / Prop,Fn: 名前 / On: イベント名 / State: 状態名
-        std::string TypeName;           // Prop の型注釈 (省略可: int float bool string vec2 vec3 vec4 color entity)
+        std::string TypeName;           // Prop の型 (int float bool string vec2 vec3 vec4 color entity)。int hp = 100 のように書く
         std::vector<std::string> Params;
         std::vector<ExprPtr> ParamDefaults; // Fn: 引数の既定値 (fn shoot power = 10)。無い引数は nullptr
         ExprPtr Default;                // Prop の初期値 (省略可) / Const の値
@@ -161,7 +161,7 @@ namespace Una2
         std::vector<std::string> Values;
     };
 
-    // data Item { name string, price int = 0 }
+    // data Item { string name, int price = 0 }
     struct Field
     {
         int Line = 0;

@@ -695,7 +695,7 @@ namespace Una2
                 return c;
             }
 
-            // data Item { name string, price int = 0 }
+            // data Item { string name, int price = 0 }
             DataDecl ParseData()
             {
                 DataDecl d;
@@ -713,8 +713,8 @@ namespace Una2
                         {
                             Field f;
                             f.Line = Cur().Line;
-                            f.Name = ExpectIdent("フィールド名");
                             f.TypeName = ExpectIdent("フィールドの型");
+                            f.Name = ExpectIdent("フィールド名");
                             if (At(Tok::Assign)) { Advance(); f.Default = ParseExpr(); }
                             d.Fields.push_back(std::move(f));
                             if (!At(Tok::Comma)) break;
@@ -802,14 +802,26 @@ namespace Una2
                     EndLine();
                     if (At(Tok::Indent)) m.Decl_.Children = ParseDeclBlock();
                 }
+                else if (At(Tok::Ident) && TypeNames().count(Cur().Text))
+                {
+                    // int hp = 100 / float speed = 2.5 / entity target
+                    m.Kind = MemberKind::Prop;
+                    m.TypeName = Advance().Text;
+                    m.Name = ExpectIdent("変数名");
+                    if (At(Tok::Assign))
+                    {
+                        Advance();
+                        m.Default = ParseExpr();
+                    }
+                    else if (!At(Tok::Newline))
+                    {
+                        Fail("初期値の前に '=' が必要です (例: " + m.TypeName + " " + m.Name + " = ...)");
+                    }
+                    EndLine();
+                }
                 else if (AtIdent("prop"))
                 {
-                    Advance();
-                    m.Kind = MemberKind::Prop;
-                    m.Name = ExpectIdent("プロパティ名");
-                    if (At(Tok::Ident) && TypeNames().count(Cur().Text)) m.TypeName = Advance().Text;
-                    if (!At(Tok::Newline)) m.Default = ParseExpr();
-                    EndLine();
+                    Fail("prop は使えません。型名で書いてください (例: int hp = 100, float speed = 2.5)");
                 }
                 else if (AtIdent("fn") || AtIdent("on"))
                 {
@@ -835,8 +847,8 @@ namespace Una2
                 {
                     m.Kind = AtIdent("tag") ? MemberKind::Tag : MemberKind::Watch;
                     Advance();
-                    if (At(Tok::Newline)) Fail(m.Kind == MemberKind::Tag ? "タグ名が必要です" : "watch する prop 名が必要です");
-                    while (!At(Tok::Newline)) m.Params.push_back(ExpectIdent(m.Kind == MemberKind::Tag ? "タグ名" : "prop 名"));
+                    if (At(Tok::Newline)) Fail(m.Kind == MemberKind::Tag ? "タグ名が必要です" : "watch する変数名が必要です");
+                    while (!At(Tok::Newline)) m.Params.push_back(ExpectIdent(m.Kind == MemberKind::Tag ? "タグ名" : "変数名"));
                     EndLine();
                 }
                 else if (AtIdent("const"))
@@ -1253,8 +1265,7 @@ namespace Una2
                 for (auto& c : mem.Decl_.Children) DumpDecl(o, c, ind + 2);
                 break;
             case MemberKind::Prop:
-                o << pad << "prop " << mem.Name;
-                if (!mem.TypeName.empty()) o << " : " << mem.TypeName;
+                o << pad << mem.TypeName << ' ' << mem.Name;
                 if (mem.Default) o << " = " << ExprStr(*mem.Default);
                 o << '\n';
                 break;
@@ -1306,7 +1317,7 @@ namespace Una2
             o << "data " << d.Name << '\n';
             for (auto& f : d.Fields)
             {
-                o << "  " << f.Name << " : " << f.TypeName;
+                o << "  " << f.TypeName << ' ' << f.Name;
                 if (f.Default) o << " = " << ExprStr(*f.Default);
                 o << '\n';
             }
@@ -1666,7 +1677,7 @@ namespace Una2
                     else if (t == "color")
                         bad = def->Kind != ExprKind::Ident && def->Kind != ExprKind::String &&
                               !(def->Kind == ExprKind::Vec && (def->Kids.size() == 3 || def->Kids.size() == 4));
-                    if (bad) Err(m.Line, "prop '" + m.Name + "' の初期値が型 " + t + " と合いません");
+                    if (bad) Err(m.Line, "変数 '" + m.Name + "' の初期値が型 " + t + " と合いません");
                 }
 
                 for (auto& a : m.Attrs)
@@ -1685,11 +1696,11 @@ namespace Una2
                     }
                     if (lo >= hi) Err(a.Line, "<open> の範囲は 最小 < 最大 にしてください");
                     if (!m.TypeName.empty() && m.TypeName != "int" && m.TypeName != "float")
-                        Err(a.Line, "スライダー <open>(min, max) は int / float の prop にだけ付けられます");
+                        Err(a.Line, "スライダー <open>(min, max) は int / float の変数にだけ付けられます");
                     else if (def && !defNum && def->Kind != ExprKind::Ident)
-                        Err(a.Line, "スライダー <open>(min, max) は数値の prop にだけ付けられます");
+                        Err(a.Line, "スライダー <open>(min, max) は数値の変数にだけ付けられます");
                     else if (defNum && lo < hi && (v < lo || v > hi))
-                        Err(m.Line, "prop '" + m.Name + "' の初期値が <open> の範囲外です");
+                        Err(m.Line, "変数 '" + m.Name + "' の初期値が <open> の範囲外です");
                 }
             }
 
@@ -1701,13 +1712,13 @@ namespace Una2
                     if (inState && mem.Kind != MemberKind::On && mem.Kind != MemberKind::Fn)
                         Err(mem.Line, "state の中には on と fn だけ書けます");
                     if (mem.Kind != MemberKind::Prop)
-                        for (auto& a : mem.Attrs) Err(a.Line, "属性 <" + a.Name + "> は prop にだけ付けられます");
+                        for (auto& a : mem.Attrs) Err(a.Line, "属性 <" + a.Name + "> は変数(int hp = 100 など)にだけ付けられます");
 
                     switch (mem.Kind)
                     {
                     case MemberKind::Prop:
                         CheckReservedName(mem.Line, mem.Name);
-                        if (!props.insert(mem.Name).second) Err(mem.Line, "prop '" + mem.Name + "' が重複しています");
+                        if (!props.insert(mem.Name).second) Err(mem.Line, "変数 '" + mem.Name + "' が重複しています");
                         CheckProp(mem);
                         break;
                     case MemberKind::Fn:
@@ -1736,7 +1747,7 @@ namespace Una2
                             {
                                 key += " " + mem.Params[0];
                                 if (mem.Name == "Change" && !info.Props.count(mem.Params[0]))
-                                    Err(mem.Line, "on Change の対象 '" + mem.Params[0] + "' は prop ではありません");
+                                    Err(mem.Line, "on Change の対象 '" + mem.Params[0] + "' は class の変数ではありません");
                             }
                         }
                         if (!evs.insert(key).second) Err(mem.Line, "on " + key + " が重複しています");
@@ -1753,13 +1764,13 @@ namespace Una2
                     case MemberKind::Watch:
                         for (auto& w : mem.Params)
                         {
-                            if (!info.Props.count(w)) Err(mem.Line, "watch の対象 '" + w + "' は prop ではありません");
+                            if (!info.Props.count(w)) Err(mem.Line, "watch の対象 '" + w + "' は class の変数ではありません");
                             if (!watches.insert(w).second) Err(mem.Line, "watch '" + w + "' が重複しています");
                         }
                         break;
                     case MemberKind::Const:
                         if (!consts.insert(mem.Name).second) Err(mem.Line, "定数 '" + mem.Name + "' が重複しています");
-                        if (info.Props.count(mem.Name)) Err(mem.Line, "定数 '" + mem.Name + "' と同じ名前の prop があります");
+                        if (info.Props.count(mem.Name)) Err(mem.Line, "定数 '" + mem.Name + "' と同じ名前の変数があります");
                         break;
                     default: break;
                     }

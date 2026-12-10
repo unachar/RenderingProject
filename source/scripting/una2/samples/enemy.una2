@@ -7,7 +7,7 @@ const MaxEnemies = 20
 
 enum Mode Patrol Chase Dead
 
-data Drop { item string, chance float = 0.5 }
+data Drop { string item, float chance = 0.5 }
 
 class Enemy {
   tag enemy
@@ -17,12 +17,12 @@ class Enemy {
 
   # エディタに 0〜10 のスライダーを出す
   <open>(0, 10)
-  prop speed float 2.5
+  float speed = 2.5
 
   <open>(1, 50)
-  prop sight 15
+  int sight = 15
 
-  prop target entity self
+  entity target = self
 
   # 実行中に画面へ値を表示する
   watch speed sight

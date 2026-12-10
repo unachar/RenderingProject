@@ -96,7 +96,7 @@ static void TestClassMembers()
         "class Boss\n"
         "  use Health 500\n"
         "  use Weapon \"laser\"\n"
-        "  prop speed 2.5\n"
+        "  float speed = 2.5\n"
         "  fn hit n\n"
         "    Health.hp -= n\n"
         "  on Update dt\n"
@@ -213,7 +213,7 @@ static void TestErrors()
     CHECK(HasError(Run("class A\n  on Draw\n    pos = 1\n"), "Draw"));
     CHECK(Run("class A\n  on Draw\n    let t = 1\n    t = 2\n").Diags.empty());
     CHECK(HasError(Run("class A\n  on Create\n    x = 1\n  on Create\n    x = 2\n"), "重複"));
-    CHECK(HasError(Run("class A\n  prop x 1\n  prop x 2\n"), "重複"));
+    CHECK(HasError(Run("class A\n  int x = 1\n  int x = 2\n"), "重複"));
     CHECK(HasError(Run("class A\n  on Update\n    x = (1 + \n"), ""));
     CHECK(HasError(Run("class A\n  on Update\n    else\n      x = 1\n"), "else"));
     CHECK(HasError(Run("class A\n  fn f\n    1 = 2\n"), "代入先"));
@@ -273,7 +273,7 @@ static void TestBraces()
     // ヘッダ行の末尾に {
     Result a = RunRaw(
         "class Enemy {\n"
-        "  prop hp 100\n"
+        "  int hp = 100\n"
         "  on Update dt {\n"
         "    hp -= 1\n"
         "  }\n"
@@ -389,11 +389,11 @@ static void TestOpenAttribute()
     Result r = Run(
         "class A\n"
         "  <open>(0, 10)\n"
-        "  prop speed 2.5\n"
-        "  <open>(-1, 1) prop tilt float 0\n"
+        "  float speed = 2.5\n"
+        "  <open>(-1, 1) float tilt = 0\n"
         "  <open>\n"
-        "  prop label \"hi\"\n"
-        "  prop plain 1\n");
+        "  string label = \"hi\"\n"
+        "  int plain = 1\n");
     PrintDiags(r);
     CHECK(r.Diags.empty());
     const auto& m = r.Mod.Types[0].Members;
@@ -403,22 +403,30 @@ static void TestOpenAttribute()
     CHECK(m[2].Attrs.size() == 1 && m[2].Attrs[0].Args.empty());
     CHECK(m[3].Attrs.empty());
 
-    CHECK(HasError(Run("class A\n  <open>(10, 0)\n  prop x 5\n"), "最小 < 最大"));
-    CHECK(HasError(Run("class A\n  <open>(0, 10)\n  prop x 50\n"), "範囲外"));
-    CHECK(HasError(Run("class A\n  <open>(0, 10)\n  prop x \"a\"\n"), "数値の prop"));
-    CHECK(HasError(Run("class A\n  <open>(0, 10)\n  prop x bool true\n"), "int / float"));
-    CHECK(HasError(Run("class A\n  <open>(0)\n  prop x 1\n"), "数値2つ"));
-    CHECK(HasError(Run("class A\n  <slider>(0, 1)\n  prop x 1\n"), "未知の属性"));
-    CHECK(HasError(Run("class A\n  <open>(0, 1)\n  fn f\n    x = 1\n"), "prop にだけ"));
-    CHECK(HasError(Run("class A\n  <open>(0, 1\n  prop x 1\n"), ""));
+    CHECK(HasError(Run("class A\n  <open>(10, 0)\n  int x = 5\n"), "最小 < 最大"));
+    CHECK(HasError(Run("class A\n  <open>(0, 10)\n  int x = 50\n"), "範囲外"));
+    CHECK(HasError(Run("class A\n  <open>(0, 10)\n  string x = \"a\"\n"), "int / float"));
+    CHECK(HasError(Run("class A\n  <open>(0, 10)\n  bool x = true\n"), "int / float"));
+    CHECK(HasError(Run("class A\n  <open>(0)\n  int x = 1\n"), "数値2つ"));
+    CHECK(HasError(Run("class A\n  <slider>(0, 1)\n  int x = 1\n"), "未知の属性"));
+    CHECK(HasError(Run("class A\n  <open>(0, 1)\n  fn f\n    x = 1\n"), "にだけ付けられます"));
+    CHECK(HasError(Run("class A\n  <open>(0, 1\n  int x = 1\n"), ""));
 }
 
 static void TestTypes()
 {
-    CHECK(Run("class A\n  prop hp int 100\n  prop name string \"a\"\n  prop v vec3 (1, 2, 3)\n  prop c color (1, 0, 0)\n").Diags.empty());
-    CHECK(HasError(Run("class A\n  prop hp int 1.5\n"), "型 int"));
-    CHECK(HasError(Run("class A\n  prop v vec2 (1, 2, 3)\n"), "型 vec2"));
-    CHECK(HasError(Run("class A\n  prop ok bool 1\n"), "型 bool"));
+    CHECK(Run("class A\n  int hp = 100\n  string name = \"a\"\n  vec3 v = (1, 2, 3)\n  color c = (1, 0, 0)\n").Diags.empty());
+    CHECK(HasError(Run("class A\n  int hp = 1.5\n"), "型 int"));
+    // 型名で宣言する
+    Result r = Run("class A\n  int hp\n  float speed = 2.5\n  entity target = self\n");
+    PrintDiags(r);
+    CHECK(r.Diags.empty());
+    CHECK(r.Mod.Types[0].Members.size() == 3 && r.Mod.Types[0].Members[0].TypeName == "int" && !r.Mod.Types[0].Members[0].Default);
+    CHECK(r.Mod.Types[0].Members[1].Name == "speed" && r.Mod.Types[0].Members[1].Default->Number == 2.5);
+    CHECK(HasError(Run("class A\n  int hp 100\n"), "'=' が必要"));
+    CHECK(HasError(Run("class A\n  prop hp 100\n"), "prop は使えません"));
+    CHECK(HasError(Run("class A\n  vec2 v = (1, 2, 3)\n"), "型 vec2"));
+    CHECK(HasError(Run("class A\n  bool ok = 1\n"), "型 bool"));
 }
 
 static void TestWaitTween()
@@ -484,7 +492,7 @@ static void TestStateAndGo()
 {
     Result r = Run(
         "class Enemy\n"
-        "  prop hp 100\n"
+        "  int hp = 100\n"
         "  state Idle\n"
         "    on Update dt\n"
         "      player.near? => go Chase\n"
@@ -503,7 +511,7 @@ static void TestStateAndGo()
 
     CHECK(HasError(Run("class A\n  state S\n    on Update\n      go Nope\n"), "'Nope' はありません"));
     CHECK(HasError(Run("class A\n  on Update\n    go S\n"), "state を持つ"));
-    CHECK(HasError(Run("class A\n  state S\n    prop x 1\n"), "on と fn だけ"));
+    CHECK(HasError(Run("class A\n  state S\n    int x = 1\n"), "on と fn だけ"));
     CHECK(HasError(Run("class A\n  state S\n    on Update\n      x = 1\n  state S\n    on Update\n      x = 1\n"), "重複"));
 }
 
@@ -625,8 +633,8 @@ static void TestOnChange()
 {
     Result r = Run(
         "class A\n"
-        "  prop hp 100\n"
-        "  prop speed 2\n"
+        "  int hp = 100\n"
+        "  int speed = 2\n"
         "  on Change hp\n"
         "    ui.hpBar = hp\n"
         "  on Change speed\n"
@@ -637,9 +645,9 @@ static void TestOnChange()
         "    open\n");
     PrintDiags(r);
     CHECK(r.Diags.empty());
-    CHECK(HasError(Run("class A\n  on Change hp\n    x = 1\n"), "prop ではありません"));
-    CHECK(HasError(Run("class A\n  prop hp 1\n  on Change\n    x = 1\n"), "対象を1つ"));
-    CHECK(HasError(Run("class A\n  prop hp 1\n  on Change hp\n    x = 1\n  on Change hp\n    x = 2\n"), "重複"));
+    CHECK(HasError(Run("class A\n  on Change hp\n    x = 1\n"), "class の変数ではありません"));
+    CHECK(HasError(Run("class A\n  int hp = 1\n  on Change\n    x = 1\n"), "対象を1つ"));
+    CHECK(HasError(Run("class A\n  int hp = 1\n  on Change hp\n    x = 1\n  on Change hp\n    x = 2\n"), "重複"));
     CHECK(HasError(Run("class A\n  on Key Space\n    x = 1\n  on Key Space\n    x = 2\n"), "重複"));
 }
 
@@ -680,11 +688,11 @@ static void TestImportTagDataConst()
         "import \"common/ui.una2\"\n"
         "const MaxEnemies = 20\n"
         "data Item\n"
-        "  name string, price int = 0\n"
-        "  icon string\n"
+        "  string name, int price = 0\n"
+        "  string icon\n"
         "data Slot\n"
-        "  item Item\n"
-        "  count int = 1\n"
+        "  Item item\n"
+        "  int count = 1\n"
         "class Coin\n"
         "  tag pickup gold\n"
         "  const Value = 10\n"
@@ -702,7 +710,7 @@ static void TestImportTagDataConst()
     CHECK(m[1].Kind == Una2::MemberKind::Const && m[1].Name == "Value");
 
     // data は1行でも書ける
-    CHECK(RunRaw("data P { x float, y float }\n").Mod.Datas[0].Fields.size() == 2);
+    CHECK(RunRaw("data P { float x, float y }\n").Mod.Datas[0].Fields.size() == 2);
 
     CHECK(HasError(Run("class A\n  on Update\n    x = 1\nimport \"a.una2\"\n"), "先頭"));
     CHECK(HasError(Run("import \"a.una2\"\nimport \"a.una2\"\n"), "既に import"));
@@ -712,19 +720,19 @@ static void TestImportTagDataConst()
     CHECK(Run("const Max = 1\nclass A\n  on Update\n    let Max = 3\n    Max = 2\n").Diags.empty());
     CHECK(HasError(Run("const A = 1\nconst A = 2\n"), "重複"));
     CHECK(HasError(Run("const A\n"), "'='"));
-    CHECK(HasError(Run("data D\n  x float\n  x int\n"), "フィールド 'x' が重複"));
-    CHECK(HasError(Run("data D\n  x Foo\n"), "未知の型 'Foo'"));
-    CHECK(HasError(Run("data D\n  x\n"), "フィールドの型"));
+    CHECK(HasError(Run("data D\n  float x\n  int x\n"), "フィールド 'x' が重複"));
+    CHECK(HasError(Run("data D\n  Foo x\n"), "未知の型 'Foo'"));
+    CHECK(HasError(Run("data D\n  Foo\n"), "フィールド名"));
     CHECK(HasError(Run("class A\n  tag a a\n"), "タグ 'a' が重複"));
-    CHECK(HasError(Run("class A\n  prop x 1\n  const x = 2\n"), "同じ名前の prop"));
+    CHECK(HasError(Run("class A\n  int x = 1\n  const x = 2\n"), "同じ名前の変数"));
 }
 
 static void TestWatchAssertTest()
 {
     Result r = Run(
         "class A\n"
-        "  prop hp 100\n"
-        "  prop speed 1\n"
+        "  int hp = 100\n"
+        "  int speed = 1\n"
         "  watch hp speed\n"
         "  on Update\n"
         "    assert hp >= 0\n"
@@ -744,9 +752,9 @@ static void TestWatchAssertTest()
     CHECK(r.Mod.Tests.size() == 1 && r.Mod.Tests[0].Name == "ダメージ計算" && r.Mod.Tests[0].Body.size() == 3);
     CHECK(r.Mod.Tests[0].Body[2]->B->Kind == Una2::ExprKind::Interp);
 
-    CHECK(HasError(Run("class A\n  watch hp\n"), "prop ではありません"));
-    CHECK(HasError(Run("class A\n  prop hp 1\n  watch hp hp\n"), "重複"));
-    CHECK(HasError(Run("class A\n  watch\n"), "prop 名が必要"));
+    CHECK(HasError(Run("class A\n  watch hp\n"), "class の変数ではありません"));
+    CHECK(HasError(Run("class A\n  int hp = 1\n  watch hp hp\n"), "重複"));
+    CHECK(HasError(Run("class A\n  watch\n"), "変数名が必要"));
     CHECK(HasError(Run("test \"a\"\n  x = 1\ntest \"a\"\n  x = 2\n"), "重複"));
     CHECK(HasError(Run("test a\n  x = 1\n"), "テスト名"));
     CHECK(HasError(Run("class A\n  on Update\n    assert\n"), "式が必要"));
