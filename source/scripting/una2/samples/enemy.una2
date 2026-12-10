@@ -59,9 +59,7 @@ class Enemy {
     Enemy.all
       .within(sight)
       .where(it.state == Patrol)
-      .each {
-        send it Help self
-      }
+      .send(Help, self)
   }
 
   on Help from {
