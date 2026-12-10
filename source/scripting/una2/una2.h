@@ -83,7 +83,7 @@ namespace Una2
         std::string Name;               // Let/For 変数名, Spawn の型名, Object 名
         std::string Alias;              // Spawn ... as <Alias>
         std::string Op;                 // Assign の演算子 (= += -= *= /=)
-        ExprPtr A;                      // 式 / 条件 / 代入先 / 呼び先 / spawn の at
+        ExprPtr A;                      // 式 / 条件 / 代入先 / 呼び先 / spawn の position
         ExprPtr B;                      // 代入値 / let 値 / return 値
         std::vector<ExprPtr> Args;      // Command の引数
         std::vector<StmtPtr> Body;      // If/For/While 本体

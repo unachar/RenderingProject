@@ -153,9 +153,9 @@ static void TestSpawnAndObjectProps()
         "scene s\n"
         "  on Create\n"
         "    object camera\n"
-        "      at (0, 2, -5)\n"
+        "      position (0, 2, -5)\n"
         "      fov 60deg\n"
-        "    spawn Enemy as e1 at (3, 0, 0)\n"
+        "    spawn Enemy as e1 position (3, 0, 0)\n"
         "      hp 50\n");
     PrintDiags(r);
     CHECK(r.Diags.empty());

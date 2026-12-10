@@ -10,19 +10,19 @@ class Enemy
 
   mesh body "enemy.obj"
     mat skin
-    at (0, 0, 0)
+    position (0, 0, 0)
 
   fn takeDamage n
     Health.hp -= n
     Health.hp <= 0 => destroy self
 
   on Create
-    body.at = (0, 0, 0)
+    body.position = (0, 0, 0)
 
   on Update dt
     target? else return
-    let dir = (target.pos - pos) |> normalize
-    pos += dir * speed * dt
+    let dir = (target.position - position) |> normalize
+    position += dir * speed * dt
     Weapon.ready? => Weapon.fire target
 
   on Draw
@@ -34,11 +34,11 @@ class Enemy
 scene main
   on Create
     object camera
-      at (0, 2, -5)
+      position (0, 2, -5)
       look (0, 0, 0)
       fov 60deg
-    spawn Enemy as e1 at (3, 0, 0)
-    spawn Enemy as e2 at (-3, 0, 0)
+    spawn Enemy as e1 position (3, 0, 0)
+    spawn Enemy as e2 position (-3, 0, 0)
 
   on Update dt
     System.UpdateObjects camera

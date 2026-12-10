@@ -669,7 +669,7 @@ namespace Una2
                     for (;;)
                     {
                         if (AtIdent("as")) { Advance(); s->Alias = ExpectIdent("別名"); }
-                        else if (AtIdent("at")) { Advance(); s->A = ParseExpr(); }
+                        else if (AtIdent("position")) { Advance(); s->A = ParseExpr(); }
                         else break;
                     }
                     return s;
@@ -818,7 +818,7 @@ namespace Una2
             case StmtKind::Spawn:
                 o << pad << "spawn " << s.Name;
                 if (!s.Alias.empty()) o << " as " << s.Alias;
-                if (s.A) o << " at " << ExprStr(*s.A);
+                if (s.A) o << " position " << ExprStr(*s.A);
                 o << '\n';
                 for (auto& d : s.Props) DumpDecl(o, d, ind + 2);
                 break;
