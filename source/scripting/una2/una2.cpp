@@ -820,36 +820,6 @@ namespace Una2
                     s->A = ParseExpr();
                     return s;
                 }
-                if (AtIdent("tween"))
-                {
-                    StmtPtr s = MakeStmt(StmtKind::Tween);
-                    Advance();
-                    s->A = ParsePostfix();
-                    if (!IsRef(*s->A)) Fail("tween の対象には変数・メンバを書いてください");
-                    if (!AtIdent("to")) Fail("'to' が必要です (例: tween position to (0, 5, 0) in 1s)");
-                    Advance();
-                    s->B = ParseExpr();
-                    if (!AtIdent("in")) Fail("'in' と時間が必要です (例: in 1s)");
-                    Advance();
-                    s->C = ParseExpr();
-                    if (AtIdent("ease"))
-                    {
-                        Advance();
-                        s->Ease = ExpectIdent("ease の種類");
-                        static const std::set<std::string> eases = { "in", "out", "inout", "linear" };
-                        if (!eases.count(s->Ease)) Fail("ease は in / out / inout / linear のどれかです");
-                    }
-                    return s;
-                }
-                if (AtIdent("send"))
-                {
-                    StmtPtr s = MakeStmt(StmtKind::Send);
-                    Advance();
-                    s->A = ParsePostfix();
-                    s->Name = ExpectIdent("メッセージ名");
-                    while (!At(Tok::Newline)) s->Args.push_back(ParseArg());
-                    return s;
-                }
                 if (AtIdent("go"))
                 {
                     StmtPtr s = MakeStmt(StmtKind::Go);
@@ -1028,16 +998,6 @@ namespace Una2
             case StmtKind::Wait:
                 o << pad << "wait " << (s.Name == "until" ? "until " : "") << ExprStr(*s.A) << '\n';
                 break;
-            case StmtKind::Tween:
-                o << pad << "tween " << ExprStr(*s.A) << " to " << ExprStr(*s.B) << " in " << ExprStr(*s.C);
-                if (!s.Ease.empty()) o << " ease " << s.Ease;
-                o << '\n';
-                break;
-            case StmtKind::Send:
-                o << pad << "send " << ExprStr(*s.A) << ' ' << s.Name;
-                for (auto& a : s.Args) o << ' ' << ExprStr(*a);
-                o << '\n';
-                break;
             case StmtKind::Go: o << pad << "go " << s.Name << '\n'; break;
             case StmtKind::Match:
                 o << pad << "match " << ExprStr(*s.A) << '\n';
@@ -1184,6 +1144,42 @@ namespace Una2
                 for (auto& k : e->Kids) CheckIt(k.get(), allowed);
             }
 
+            static const Expr* MethodCall(const Expr* e, const char* name)
+            {
+                if (e && e->Kind == ExprKind::Call && e->Kids[0]->Kind == ExprKind::Member && e->Kids[0]->Text == name)
+                    return e;
+                return nullptr;
+            }
+
+            // x.send(Msg, args...) / x.tween(目標, 時間).ease(out)
+            void CheckMethods(const Expr* e, const std::string& ev)
+            {
+                if (!e) return;
+                if (const Expr* c = MethodCall(e, "send"))
+                {
+                    if (ev == "Draw") D.push_back({ c->Line, c->Col, "on Draw の中では .tween / .send / go は使えません" });
+                    const Expr* msg = c->Kids.size() >= 2 ? c->Kids[1].get() : nullptr;
+                    if (!msg || msg->Kind != ExprKind::Ident || !std::isupper((unsigned char)msg->Text[0]))
+                        D.push_back({ c->Line, c->Col, ".send の最初の引数は大文字で始まるメッセージ名です (例: other.send(Damage, 5))" });
+                }
+                if (const Expr* c = MethodCall(e, "tween"))
+                {
+                    if (ev == "Draw") D.push_back({ c->Line, c->Col, "on Draw の中では .tween / .send / go は使えません" });
+                    if (c->Kids.size() != 3)
+                        D.push_back({ c->Line, c->Col, ".tween は (目標値, 時間) の2つの引数を取ります (例: position.tween((0, 5, 0), 1s))" });
+                }
+                if (const Expr* c = MethodCall(e, "ease"))
+                {
+                    static const std::set<std::string> eases = { "in", "out", "inout", "linear" };
+                    const Expr* recv = c->Kids[0]->Kids[0].get();
+                    if (!MethodCall(recv, "tween"))
+                        D.push_back({ c->Line, c->Col, ".ease は .tween(...) の直後にだけ書けます" });
+                    if (c->Kids.size() != 2 || c->Kids[1]->Kind != ExprKind::Ident || !eases.count(c->Kids[1]->Text))
+                        D.push_back({ c->Line, c->Col, ".ease は in / out / inout / linear のどれかです" });
+                }
+                for (auto& k : e->Kids) CheckMethods(k.get(), ev);
+            }
+
             void CheckReservedName(int line, const std::string& name)
             {
                 if (name == "it") Err(line, "it は予約語なので名前に使えません");
@@ -1202,9 +1198,17 @@ namespace Una2
                 const std::string& ev = c.Event;
                 CheckIt(s.A.get(), c.ItAllowed);
                 CheckIt(s.B.get(), c.ItAllowed);
-                CheckIt(s.C.get(), c.ItAllowed);
                 for (auto& a : s.Args) CheckIt(a.get(), c.ItAllowed);
-                if ((s.Kind == StmtKind::Expr || s.Kind == StmtKind::Command) && !s.Body.empty())
+                CheckMethods(s.A.get(), ev);
+                CheckMethods(s.B.get(), ev);
+                for (auto& a : s.Args) CheckMethods(a.get(), ev);
+                if (s.Kind == StmtKind::Command && s.A->Kind == ExprKind::Ident &&
+                    (s.A->Text == "send" || s.A->Text == "tween"))
+                {
+                    Err(s.Line, s.A->Text == "send"
+                        ? "send は . の形で書いてください (例: other.send(Damage, 5))"
+                        : "tween は . の形で書いてください (例: position.tween((0, 5, 0), 1s).ease(out))");
+                }                if ((s.Kind == StmtKind::Expr || s.Kind == StmtKind::Command) && !s.Body.empty())
                 {
                     bool saved = c.ItAllowed;
                     c.ItAllowed = true;
@@ -1234,12 +1238,8 @@ namespace Una2
                 case StmtKind::Wait:
                     if (ev == "Draw" || ev == "Destroy") Err(s.Line, "wait は on Draw / on Destroy では使えません");
                     break;
-                case StmtKind::Tween:
-                case StmtKind::Send:
-                    if (ev == "Draw") Err(s.Line, "on Draw の中では tween / send / go は使えません");
-                    break;
                 case StmtKind::Go:
-                    if (ev == "Draw") Err(s.Line, "on Draw の中では tween / send / go は使えません");
+                    if (ev == "Draw") Err(s.Line, "on Draw の中では .tween / .send / go は使えません");
                     if (!c.States || c.States->empty()) Err(s.Line, "go は state を持つ class の中でだけ使えます");
                     else if (!c.States->count(s.Name)) Err(s.Line, "状態 '" + s.Name + "' はありません");
                     break;

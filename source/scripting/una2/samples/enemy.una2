@@ -29,7 +29,7 @@ class Enemy {
 
   on Create {
     body.position = (0, 0, 0)
-    tween body.scale to (1, 1, 1) in 0.3s ease out
+    body.scale.tween((1, 1, 1), 0.3s).ease(out)
   }
 
   # 状態ごとに on Update を分ける (if の入れ子を作らない)
@@ -50,7 +50,7 @@ class Enemy {
   }
 
   on Hit other {
-    send other Damage 5
+    other.send(Damage, 5)
   }
 
   # . でつなぐ: 近くの仲間に助けを呼ぶ

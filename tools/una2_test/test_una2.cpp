@@ -428,20 +428,25 @@ static void TestWaitTween()
         "  on Create\n"
         "    wait 0.5s\n"
         "    wait until hp <= 0\n"
-        "    tween position to (0, 5, 0) in 1s ease out\n"
-        "    tween light.intensity to 0 in 2s\n");
+        "    position.tween((0, 5, 0), 1s).ease(out)\n"
+        "    light.intensity.tween(0, 2s)\n");
     PrintDiags(r);
     CHECK(r.Diags.empty());
     const auto& b = r.Mod.Types[0].Members[0].Body;
     CHECK(b[0]->Kind == Una2::StmtKind::Wait && b[0]->Name.empty());
     CHECK(b[1]->Kind == Una2::StmtKind::Wait && b[1]->Name == "until" && b[1]->A->Kind == Una2::ExprKind::Binary);
-    CHECK(b[2]->Kind == Una2::StmtKind::Tween && b[2]->B->Kind == Una2::ExprKind::Vec && b[2]->Ease == "out");
-    CHECK(b[3]->Kind == Una2::StmtKind::Tween && b[3]->Ease.empty());
+    // ease(tween(position, (0,5,0), 1s), out)
+    CHECK(b[2]->Kind == Una2::StmtKind::Expr && b[2]->A->Kind == Una2::ExprKind::Call);
+    CHECK(b[2]->A->Kids[0]->Text == "ease" && b[2]->A->Kids[0]->Kids[0]->Kids[0]->Text == "tween");
+    CHECK(b[3]->Kind == Una2::StmtKind::Expr && b[3]->A->Kids[0]->Text == "tween");
 
     CHECK(HasError(Run("class A\n  on Draw\n    wait 1s\n"), "wait"));
-    CHECK(HasError(Run("class A\n  on Draw\n    tween x to 1 in 1s\n"), "tween"));
-    CHECK(HasError(Run("class A\n  on Update\n    tween x to 1\n"), "'in'"));
-    CHECK(HasError(Run("class A\n  on Update\n    tween x to 1 in 1s ease fast\n"), "ease"));
+    CHECK(HasError(Run("class A\n  on Draw\n    x.tween(1, 1s)\n"), ".tween"));
+    CHECK(HasError(Run("class A\n  on Update\n    x.tween(1)\n"), "2つの引数"));
+    CHECK(HasError(Run("class A\n  on Update\n    x.tween(1, 1s).ease(fast)\n"), "in / out"));
+    CHECK(HasError(Run("class A\n  on Update\n    x.ease(out)\n"), "直後"));
+    // 旧書式は案内付きのエラー
+    CHECK(HasError(Run("class A\n  on Update\n    tween x to 1 in 1s\n"), "tween は . の形"));
 }
 
 static void TestEventsAndSend()
@@ -449,20 +454,30 @@ static void TestEventsAndSend()
     Result r = Run(
         "class Player\n"
         "  on Hit other\n"
-        "    send other Damage 10\n"
+        "    other.send(Damage, 10)\n"
         "  on Click\n"
         "    jump\n"
         "  on Key Space\n"
         "    jump\n"
         "  on Damage n\n"
-        "    hp -= n\n");
+        "    hp -= n\n"
+        "  on Update\n"
+        "    Enemy.all.within(5m).send(Alert, self)\n"
+        "    let ok = target?.send(Ping)\n");
     PrintDiags(r);
     CHECK(r.Diags.empty());
     const auto& m = r.Mod.Types[0].Members;
-    CHECK(m.size() == 4);
-    CHECK(m[0].Body[0]->Kind == Una2::StmtKind::Send && m[0].Body[0]->Name == "Damage" && m[0].Body[0]->Args.size() == 1);
+    CHECK(m.size() == 5);
+    const auto& sc = m[0].Body[0]->A;
+    CHECK(m[0].Body[0]->Kind == Una2::StmtKind::Expr && sc->Kind == Una2::ExprKind::Call && sc->Kids[0]->Text == "send");
+    CHECK(sc->Kids.size() == 3 && sc->Kids[1]->Text == "Damage");
     CHECK(m[2].Params.size() == 1 && m[2].Params[0] == "Space");
-    CHECK(HasError(Run("class A\n  on Draw\n    send x Hi\n"), "send"));
+
+    CHECK(HasError(Run("class A\n  on Draw\n    x.send(Hi)\n"), ".send"));
+    CHECK(HasError(Run("class A\n  on Update\n    x.send(hi)\n"), "メッセージ名"));
+    CHECK(HasError(Run("class A\n  on Update\n    x.send()\n"), ""));
+    // 旧書式は案内付きのエラー
+    CHECK(HasError(Run("class A\n  on Update\n    send x Hi\n"), "send は . の形"));
 }
 
 static void TestStateAndGo()

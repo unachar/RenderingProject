@@ -69,6 +69,7 @@ namespace Una2
     //   行頭の . は前の行の続き     : Enemy.all
     //                                   .where(it.hp < 10)
     //   呼び出しの後の { } は無名ブロック (中で it が使える) : enemies.each { it.flee }
+    //   送信とトゥイーンもメソッド: other.send(Damage, 5) / position.tween((0, 5, 0), 1s).ease(out)
 
     // 汎用宣言: `キーワード 値... { 子宣言... }`  (例: `mesh body "enemy.obj"`)
     struct Decl
@@ -83,8 +84,6 @@ namespace Una2
     {
         Expr, Command, Assign, Let, Return, Guard, GuardElse, If, For, While, Spawn, Object,
         Wait,       // wait 0.5s / wait until cond   (Name="until" のとき A=条件、それ以外 A=時間)
-        Tween,      // tween A to B in C [ease Ease]
-        Send,       // send A Name args...
         Go,         // go Name   (状態遷移)
         Match,      // match A  / Body = Arm の並び
         Arm,        // Args=パターン(`_` は既定) / Body=本体
@@ -97,14 +96,12 @@ namespace Una2
     {
         StmtKind Kind = StmtKind::Expr;
         int Line = 0;
-        std::string Name;               // Let/For 変数名, Spawn 型名, Object 名, Send メッセージ, Go 状態, Wait "until"
+        std::string Name;               // Let/For 変数名, Spawn 型名, Object 名, Go 状態, Wait "until"
         std::string Alias;              // Spawn ... as <Alias>
         std::string Op;                 // Assign の演算子 (= += -= *= /=)
-        std::string Ease;               // Tween の ease (in / out / inout / linear)
-        ExprPtr A;                      // 式 / 条件 / 代入先 / 呼び先 / spawn の position / tween 対象 / send 宛先
-        ExprPtr B;                      // 代入値 / let 値 / return 値 / tween 目標値
-        ExprPtr C;                      // tween 時間
-        std::vector<ExprPtr> Args;      // Command / Send の引数, Arm のパターン
+        ExprPtr A;                      // 式 / 条件 / 代入先 / 呼び先 / spawn の position
+        ExprPtr B;                      // 代入値 / let 値 / return 値
+        std::vector<ExprPtr> Args;      // Command の引数, Arm のパターン
         std::vector<StmtPtr> Body;      // If/For/While/Arm 本体, Match の Arm 群, Expr/Command の末尾ブロック
         std::vector<StmtPtr> Else;      // If の else
         StmtPtr Action;                 // Guard / GuardElse の動作
@@ -162,7 +159,7 @@ namespace Una2
     // 構文解析 (エラーがあっても可能な限り継続し、diags に集める)
     Module Parse(const std::string& source, std::vector<Diagnostic>& diags);
 
-    // 意味検査: イベント名、フェーズ制限(Create のみ spawn/object、Draw は状態変更・wait・tween・send・go 不可、
+    // 意味検査: イベント名、フェーズ制限(Create のみ spawn/object、Draw は状態変更・wait・.tween・.send・go 不可、
     // Destroy は wait 不可)、<open> 属性、prop の型、state/go、match の `_`、重複定義
     void Validate(const Module& module, std::vector<Diagnostic>& diags);
 
