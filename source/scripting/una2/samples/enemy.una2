@@ -1,12 +1,20 @@
 # UNA2 サンプル: 合成(use)中心のクラスとシーン
 
+enum Mode Patrol Chase Dead
+
 class Enemy
   use Health 100
   use Physics
   use Weapon "laser" damage 12
 
-  prop speed 2.5
-  prop target self
+  # エディタに 0〜10 のスライダーを出す
+  <open>(0, 10)
+  prop speed float 2.5
+
+  <open>(1, 50)
+  prop sight 15
+
+  prop target entity self
 
   mesh body "enemy.obj"
     mat skin
@@ -18,12 +26,26 @@ class Enemy
 
   on Create
     body.position = (0, 0, 0)
+    tween body.scale to (1, 1, 1) in 0.3s ease out
 
-  on Update dt
-    target? else return
-    let dir = (target.position - position) |> normalize
-    position += dir * speed * dt
-    Weapon.ready? => Weapon.fire target
+  # 状態ごとに on Update を分ける (if の入れ子を作らない)
+  state Patrol
+    on Update dt
+      position += forward * speed * dt
+      distance(target?.position, position) < sight => go Chase
+
+  state Chase
+    on Update dt
+      target? else go Patrol
+      let dir = (target.position - position) |> normalize
+      position += dir * speed * 2 * dt
+      Weapon.ready? => Weapon.fire target
+
+  on Hit other
+    send other Damage 5
+
+  on Damage n
+    takeDamage n
 
   on Draw
     draw body
@@ -42,6 +64,11 @@ scene main
 
   on Update dt
     System.UpdateObjects camera
+
+  on Key Escape
+    match game.mode
+      Mode.Dead => restart
+      _ => pause
 
   on Draw
     System.DrawObjects camera

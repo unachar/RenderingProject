@@ -28,6 +28,7 @@ namespace Una2
         Plus, Minus, Star, Slash, Percent,
         AndAnd, OrOr, Bang,
         Pipe,                                            // |>
+        QDot,                                            // ?.
     };
 
     struct Token
@@ -55,6 +56,7 @@ namespace Una2
         std::string Text;       // 名前 / 演算子 / 文字列値 / "true"|"false"
         double Number = 0.0;
         std::string Unit;
+        bool Optional = false;  // Member: `?.` (null 安全アクセス)
         std::vector<std::unique_ptr<Expr>> Kids;
         // Member: Kids[0]=対象 Text=メンバ名 / Index: Kids[0],Kids[1]
         // Call: Kids[0]=呼び先 Kids[1..]=引数 / Unary: Kids[0] / Binary,Pipe: Kids[0],Kids[1]
@@ -71,7 +73,16 @@ namespace Una2
         std::vector<Decl> Children;
     };
 
-    enum class StmtKind { Expr, Command, Assign, Let, Return, Guard, GuardElse, If, For, While, Spawn, Object };
+    enum class StmtKind
+    {
+        Expr, Command, Assign, Let, Return, Guard, GuardElse, If, For, While, Spawn, Object,
+        Wait,       // wait 0.5s / wait until cond   (Name="until" のとき A=条件、それ以外 A=時間)
+        Tween,      // tween A to B in C [ease Ease]
+        Send,       // send A Name args...
+        Go,         // go Name   (状態遷移)
+        Match,      // match A  / Body = Arm の並び
+        Arm,        // Args=パターン(`_` は既定) / Body=本体
+    };
 
     struct Stmt;
     using StmtPtr = std::unique_ptr<Stmt>;
@@ -80,29 +91,49 @@ namespace Una2
     {
         StmtKind Kind = StmtKind::Expr;
         int Line = 0;
-        std::string Name;               // Let/For 変数名, Spawn の型名, Object 名
+        std::string Name;               // Let/For 変数名, Spawn 型名, Object 名, Send メッセージ, Go 状態, Wait "until"
         std::string Alias;              // Spawn ... as <Alias>
         std::string Op;                 // Assign の演算子 (= += -= *= /=)
-        ExprPtr A;                      // 式 / 条件 / 代入先 / 呼び先 / spawn の position
-        ExprPtr B;                      // 代入値 / let 値 / return 値
-        std::vector<ExprPtr> Args;      // Command の引数
-        std::vector<StmtPtr> Body;      // If/For/While 本体
+        std::string Ease;               // Tween の ease (in / out / inout / linear)
+        ExprPtr A;                      // 式 / 条件 / 代入先 / 呼び先 / spawn の position / tween 対象 / send 宛先
+        ExprPtr B;                      // 代入値 / let 値 / return 値 / tween 目標値
+        ExprPtr C;                      // tween 時間
+        std::vector<ExprPtr> Args;      // Command / Send の引数, Arm のパターン
+        std::vector<StmtPtr> Body;      // If/For/While/Arm 本体, Match の Arm 群
         std::vector<StmtPtr> Else;      // If の else
         StmtPtr Action;                 // Guard / GuardElse の動作
         std::vector<Decl> Props;        // Spawn/Object のプロパティブロック
     };
 
-    enum class MemberKind { Use, Prop, Fn, On, Decl };
+    // `<open>(0, 10)` のようなエディタ属性
+    struct Attribute
+    {
+        int Line = 0;
+        std::string Name;
+        std::vector<ExprPtr> Args;
+    };
+
+    enum class MemberKind { Use, Prop, Fn, On, Decl, State };
 
     struct Member
     {
         MemberKind Kind = MemberKind::Decl;
         int Line = 0;
-        std::string Name;               // Use: 部品名 / Prop,Fn: 名前 / On: イベント名
+        std::string Name;               // Use: 部品名 / Prop,Fn: 名前 / On: イベント名 / State: 状態名
+        std::string TypeName;           // Prop の型注釈 (省略可: int float bool string vec2 vec3 vec4 color entity)
         std::vector<std::string> Params;
         ExprPtr Default;                // Prop の初期値 (省略可)
         Decl Decl_;                     // Use(引数と子)・Decl
         std::vector<StmtPtr> Body;      // Fn / On
+        std::vector<Attribute> Attrs;   // 直前の行の <属性>
+        std::vector<Member> Members;    // State の中身 (on / fn)
+    };
+
+    struct EnumDecl
+    {
+        int Line = 0;
+        std::string Name;
+        std::vector<std::string> Values;
     };
 
     struct TypeDecl
@@ -116,6 +147,7 @@ namespace Una2
     struct Module
     {
         std::vector<TypeDecl> Types;
+        std::vector<EnumDecl> Enums;
         std::vector<Decl> Decls;        // トップレベルの汎用宣言 (pipeline など)
     };
 
@@ -124,7 +156,8 @@ namespace Una2
     // 構文解析 (エラーがあっても可能な限り継続し、diags に集める)
     Module Parse(const std::string& source, std::vector<Diagnostic>& diags);
 
-    // 意味検査: イベント名、フェーズ制限(Create のみ spawn/object、Draw は状態変更不可)、重複定義
+    // 意味検査: イベント名、フェーズ制限(Create のみ spawn/object、Draw は状態変更・wait・tween・send・go 不可、
+    // Destroy は wait 不可)、<open> 属性、prop の型、state/go、match の `_`、重複定義
     void Validate(const Module& module, std::vector<Diagnostic>& diags);
 
     // デバッグ用ダンプ

@@ -100,7 +100,7 @@ static void TestGuardsPipeUnits()
     CHECK(b[2]->Kind == Una2::StmtKind::Guard && b[2]->Action->Kind == Una2::StmtKind::Command);
     CHECK(b[3]->Kind == Una2::StmtKind::Let && b[3]->B->Kind == Una2::ExprKind::Pipe);
     CHECK(b[4]->B->Kind == Una2::ExprKind::Number && b[4]->B->Unit == "deg");
-    CHECK(b[5]->Kind == Una2::StmtKind::Command && b[5]->Args[0]->Unit == "s");
+    CHECK(b[5]->Kind == Una2::StmtKind::Wait && b[5]->A->Unit == "s");
 }
 
 static void TestPrecedenceAndCalls()
@@ -176,7 +176,8 @@ static void TestTopLevelDecl()
 static void TestErrors()
 {
     CHECK(HasError(Run("class A\n\ton Create\n"), "タブ"));
-    CHECK(HasError(Run("class A\n  on Foo\n    x = 1\n"), "未知のイベント"));
+    CHECK(HasError(Run("class A\n  on create\n    x = 1\n"), "'Create' のことですか"));
+    CHECK(HasError(Run("class A\n  on damage n\n    x = 1\n"), "大文字"));
     CHECK(HasError(Run("class A\n  on Update\n    spawn E\n"), "on Create"));
     CHECK(HasError(Run("class A\n  on Draw\n    pos = 1\n"), "Draw"));
     CHECK(Run("class A\n  on Draw\n    let t = 1\n    t = 2\n").Diags.empty());
@@ -186,6 +187,154 @@ static void TestErrors()
     CHECK(HasError(Run("class A\n  on Update\n    x = (1 + \n"), ""));
     CHECK(HasError(Run("class A\n  on Update\n    else\n      x = 1\n"), "else"));
     CHECK(HasError(Run("class A\n  fn f\n    1 = 2\n"), "代入先"));
+}
+
+static void TestOpenAttribute()
+{
+    Result r = Run(
+        "class A\n"
+        "  <open>(0, 10)\n"
+        "  prop speed 2.5\n"
+        "  <open>(-1, 1) prop tilt float 0\n"
+        "  <open>\n"
+        "  prop label \"hi\"\n"
+        "  prop plain 1\n");
+    PrintDiags(r);
+    CHECK(r.Diags.empty());
+    const auto& m = r.Mod.Types[0].Members;
+    CHECK(m.size() == 4);
+    CHECK(m[0].Attrs.size() == 1 && m[0].Attrs[0].Name == "open" && m[0].Attrs[0].Args.size() == 2);
+    CHECK(m[1].Attrs.size() == 1 && m[1].TypeName == "float");
+    CHECK(m[2].Attrs.size() == 1 && m[2].Attrs[0].Args.empty());
+    CHECK(m[3].Attrs.empty());
+
+    CHECK(HasError(Run("class A\n  <open>(10, 0)\n  prop x 5\n"), "最小 < 最大"));
+    CHECK(HasError(Run("class A\n  <open>(0, 10)\n  prop x 50\n"), "範囲外"));
+    CHECK(HasError(Run("class A\n  <open>(0, 10)\n  prop x \"a\"\n"), "数値の prop"));
+    CHECK(HasError(Run("class A\n  <open>(0, 10)\n  prop x bool true\n"), "int / float"));
+    CHECK(HasError(Run("class A\n  <open>(0)\n  prop x 1\n"), "数値2つ"));
+    CHECK(HasError(Run("class A\n  <slider>(0, 1)\n  prop x 1\n"), "未知の属性"));
+    CHECK(HasError(Run("class A\n  <open>(0, 1)\n  fn f\n    x = 1\n"), "prop にだけ"));
+    CHECK(HasError(Run("class A\n  <open>(0, 1\n  prop x 1\n"), ""));
+}
+
+static void TestTypes()
+{
+    CHECK(Run("class A\n  prop hp int 100\n  prop name string \"a\"\n  prop v vec3 (1, 2, 3)\n  prop c color (1, 0, 0)\n").Diags.empty());
+    CHECK(HasError(Run("class A\n  prop hp int 1.5\n"), "型 int"));
+    CHECK(HasError(Run("class A\n  prop v vec2 (1, 2, 3)\n"), "型 vec2"));
+    CHECK(HasError(Run("class A\n  prop ok bool 1\n"), "型 bool"));
+}
+
+static void TestWaitTween()
+{
+    Result r = Run(
+        "class A\n"
+        "  on Create\n"
+        "    wait 0.5s\n"
+        "    wait until hp <= 0\n"
+        "    tween position to (0, 5, 0) in 1s ease out\n"
+        "    tween light.intensity to 0 in 2s\n");
+    PrintDiags(r);
+    CHECK(r.Diags.empty());
+    const auto& b = r.Mod.Types[0].Members[0].Body;
+    CHECK(b[0]->Kind == Una2::StmtKind::Wait && b[0]->Name.empty());
+    CHECK(b[1]->Kind == Una2::StmtKind::Wait && b[1]->Name == "until" && b[1]->A->Kind == Una2::ExprKind::Binary);
+    CHECK(b[2]->Kind == Una2::StmtKind::Tween && b[2]->B->Kind == Una2::ExprKind::Vec && b[2]->Ease == "out");
+    CHECK(b[3]->Kind == Una2::StmtKind::Tween && b[3]->Ease.empty());
+
+    CHECK(HasError(Run("class A\n  on Draw\n    wait 1s\n"), "wait"));
+    CHECK(HasError(Run("class A\n  on Draw\n    tween x to 1 in 1s\n"), "tween"));
+    CHECK(HasError(Run("class A\n  on Update\n    tween x to 1\n"), "'in'"));
+    CHECK(HasError(Run("class A\n  on Update\n    tween x to 1 in 1s ease fast\n"), "ease"));
+}
+
+static void TestEventsAndSend()
+{
+    Result r = Run(
+        "class Player\n"
+        "  on Hit other\n"
+        "    send other Damage 10\n"
+        "  on Click\n"
+        "    jump\n"
+        "  on Key Space\n"
+        "    jump\n"
+        "  on Damage n\n"
+        "    hp -= n\n");
+    PrintDiags(r);
+    CHECK(r.Diags.empty());
+    const auto& m = r.Mod.Types[0].Members;
+    CHECK(m.size() == 4);
+    CHECK(m[0].Body[0]->Kind == Una2::StmtKind::Send && m[0].Body[0]->Name == "Damage" && m[0].Body[0]->Args.size() == 1);
+    CHECK(m[2].Params.size() == 1 && m[2].Params[0] == "Space");
+    CHECK(HasError(Run("class A\n  on Draw\n    send x Hi\n"), "send"));
+}
+
+static void TestStateAndGo()
+{
+    Result r = Run(
+        "class Enemy\n"
+        "  prop hp 100\n"
+        "  state Idle\n"
+        "    on Update dt\n"
+        "      player.near? => go Chase\n"
+        "  state Chase\n"
+        "    on Update dt\n"
+        "      player.far? => go Idle\n"
+        "    fn speedUp\n"
+        "      speed *= 2\n");
+    PrintDiags(r);
+    CHECK(r.Diags.empty());
+    const auto& m = r.Mod.Types[0].Members;
+    CHECK(m.size() == 3);
+    CHECK(m[1].Kind == Una2::MemberKind::State && m[1].Name == "Idle" && m[1].Members.size() == 1);
+    CHECK(m[2].Members.size() == 2);
+    CHECK(m[1].Members[0].Body[0]->Action->Kind == Una2::StmtKind::Go);
+
+    CHECK(HasError(Run("class A\n  state S\n    on Update\n      go Nope\n"), "'Nope' はありません"));
+    CHECK(HasError(Run("class A\n  on Update\n    go S\n"), "state を持つ"));
+    CHECK(HasError(Run("class A\n  state S\n    prop x 1\n"), "on と fn だけ"));
+    CHECK(HasError(Run("class A\n  state S\n    on Update\n      x = 1\n  state S\n    on Update\n      x = 1\n"), "重複"));
+}
+
+static void TestEnumMatch()
+{
+    Result r = Run(
+        "enum Mode Idle Run\n"
+        "enum Weather\n"
+        "  Sunny Rainy\n"
+        "  Snowy\n"
+        "class A\n"
+        "  on Update\n"
+        "    match mode\n"
+        "      Mode.Idle => speed = 0\n"
+        "      Mode.Run, Mode.Jump\n"
+        "        speed = 5\n"
+        "        wait 1s\n"
+        "      _ => return\n");
+    PrintDiags(r);
+    CHECK(r.Diags.empty());
+    CHECK(r.Mod.Enums.size() == 2 && r.Mod.Enums[0].Values.size() == 2 && r.Mod.Enums[1].Values.size() == 3);
+    const auto& b = r.Mod.Types[0].Members[0].Body;
+    CHECK(b[0]->Kind == Una2::StmtKind::Match && b[0]->Body.size() == 3);
+    CHECK(b[0]->Body[1]->Args.size() == 2 && b[0]->Body[1]->Body.size() == 2);
+
+    CHECK(HasError(Run("enum E A A\n"), "重複"));
+    CHECK(HasError(Run("enum E\n"), "値がありません"));
+    CHECK(HasError(Run("class A\n  on Update\n    match m\n      _ => return\n      1 => return\n"), "_"));
+    CHECK(HasError(Run("class A\n  on Draw\n    match m\n      1 => x = 2\n"), "Draw"));
+}
+
+static void TestOptionalChain()
+{
+    Result r = Run("class A\n  on Update\n    let p = target?.position\n    target?.hp -= 1\n");
+    PrintDiags(r);
+    CHECK(r.Diags.empty());
+    const auto& b = r.Mod.Types[0].Members[0].Body;
+    CHECK(b[0]->B->Kind == Una2::ExprKind::Member && b[0]->B->Optional);
+    CHECK(b[1]->Kind == Una2::StmtKind::Assign && b[1]->A->Optional);
+    // `x? else` は引き続きガード
+    CHECK(Run("class A\n  on Update\n    target? else return\n").Diags.empty());
 }
 
 static void TestRecovery()
@@ -228,6 +377,13 @@ int main(int argc, char** argv)
     TestSpawnAndObjectProps();
     TestTopLevelDecl();
     TestErrors();
+    TestOpenAttribute();
+    TestTypes();
+    TestWaitTween();
+    TestEventsAndSend();
+    TestStateAndGo();
+    TestEnumMatch();
+    TestOptionalChain();
     TestRecovery();
 
     if (g_fail == 0) std::cout << "OK: すべてのテストに成功\n";

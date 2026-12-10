@@ -135,6 +135,7 @@ namespace Una2
                     { "*=", Tok::StarAssign }, { "/=", Tok::SlashAssign }, { "==", Tok::Eq },
                     { "!=", Tok::Neq }, { "<=", Tok::Le }, { ">=", Tok::Ge },
                     { "&&", Tok::AndAnd }, { "||", Tok::OrOr }, { "|>", Tok::Pipe },
+                    { "?.", Tok::QDot },
                 };
                 bool matched = false;
                 for (const Op2& o : ops2)
@@ -194,7 +195,13 @@ namespace Una2
 
         const std::set<std::string>& BlockKeywords()
         {
-            static const std::set<std::string> k = { "if", "for", "while" };
+            static const std::set<std::string> k = { "if", "for", "while", "match" };
+            return k;
+        }
+
+        const std::set<std::string>& TypeNames()
+        {
+            static const std::set<std::string> k = { "int", "float", "bool", "string", "vec2", "vec3", "vec4", "color", "entity" };
             return k;
         }
 
@@ -217,6 +224,7 @@ namespace Una2
                     try
                     {
                         if (AtIdent("class") || AtIdent("scene")) m.Types.push_back(ParseType());
+                        else if (AtIdent("enum")) m.Enums.push_back(ParseEnum());
                         else m.Decls.push_back(ParseDecl());
                     }
                     catch (ParseError& e)
@@ -345,10 +353,11 @@ namespace Una2
                 ExprPtr e = ParsePrimary();
                 for (;;)
                 {
-                    if (At(Tok::Dot))
+                    if (At(Tok::Dot) || At(Tok::QDot))
                     {
                         const Token& t = Advance();
                         auto m = Make(ExprKind::Member, t);
+                        m->Optional = (t.Type == Tok::QDot);
                         m->Text = ExpectIdent("メンバ名");
                         m->Kids.push_back(std::move(e));
                         e = std::move(m);
@@ -501,22 +510,101 @@ namespace Una2
                 td.Kind = Advance().Text;
                 td.Name = ExpectIdent("名前");
                 EndLine();
-                if (!At(Tok::Indent)) return td; // 空の型
-                Advance();
+                if (At(Tok::Indent)) td.Members = ParseMemberBlock(); // 無ければ空の型
+                return td;
+            }
+
+            std::vector<Member> ParseMemberBlock()
+            {
+                std::vector<Member> v;
+                Advance(); // Indent
                 while (!At(Tok::Dedent) && !At(Tok::End))
                 {
-                    try { td.Members.push_back(ParseMember()); }
+                    try { v.push_back(ParseMember()); }
                     catch (ParseError& e) { Diags.push_back(e.D); Sync(); }
                 }
                 if (At(Tok::Dedent)) Advance();
-                return td;
+                return v;
+            }
+
+            // enum Mode Idle Run Jump  /  enum Mode + インデントした値の行
+            EnumDecl ParseEnum()
+            {
+                EnumDecl e;
+                e.Line = Cur().Line;
+                Advance();
+                e.Name = ExpectIdent("列挙型の名前");
+                while (!At(Tok::Newline)) e.Values.push_back(ExpectIdent("列挙値"));
+                EndLine();
+                if (At(Tok::Indent))
+                {
+                    Advance();
+                    while (!At(Tok::Dedent) && !At(Tok::End))
+                    {
+                        try
+                        {
+                            while (!At(Tok::Newline)) e.Values.push_back(ExpectIdent("列挙値"));
+                            EndLine();
+                        }
+                        catch (ParseError& err) { Diags.push_back(err.D); Sync(); }
+                    }
+                    if (At(Tok::Dedent)) Advance();
+                }
+                if (e.Values.empty()) Diags.push_back({ e.Line, 0, "列挙型 '" + e.Name + "' に値がありません" });
+                return e;
+            }
+
+            // <open>(0, 10)
+            Attribute ParseAttribute()
+            {
+                Attribute a;
+                a.Line = Cur().Line;
+                Advance(); // <
+                a.Name = ExpectIdent("属性名");
+                if (!At(Tok::Gt)) Fail("属性は '>' で閉じてください (例: <open>(0, 10))");
+                Advance();
+                if (At(Tok::LParen))
+                {
+                    Advance();
+                    if (!At(Tok::RParen))
+                    {
+                        do { a.Args.push_back(ParseExpr()); } while (At(Tok::Comma) && (Advance(), true));
+                    }
+                    if (!At(Tok::RParen)) Fail("')' が必要です");
+                    Advance();
+                }
+                return a;
             }
 
             Member ParseMember()
             {
+                // 直前の行(または同じ行の先頭)の <属性> を次のメンバに付ける
+                if (At(Tok::Lt))
+                {
+                    std::vector<Attribute> attrs;
+                    while (At(Tok::Lt))
+                    {
+                        attrs.push_back(ParseAttribute());
+                        if (At(Tok::Newline)) Advance();
+                    }
+                    if (At(Tok::Dedent) || At(Tok::End)) Fail("属性の後にメンバがありません");
+                    Member m = ParseMember();
+                    m.Attrs = std::move(attrs);
+                    return m;
+                }
+
                 Member m;
                 m.Line = Cur().Line;
-                if (AtIdent("use"))
+                if (AtIdent("state"))
+                {
+                    Advance();
+                    m.Kind = MemberKind::State;
+                    m.Name = ExpectIdent("状態名");
+                    EndLine();
+                    if (!At(Tok::Indent)) Fail("state にはインデントされた on / fn が必要です");
+                    m.Members = ParseMemberBlock();
+                }
+                else if (AtIdent("use"))
                 {
                     Advance();
                     m.Kind = MemberKind::Use;
@@ -532,6 +620,7 @@ namespace Una2
                     Advance();
                     m.Kind = MemberKind::Prop;
                     m.Name = ExpectIdent("プロパティ名");
+                    if (At(Tok::Ident) && TypeNames().count(Cur().Text)) m.TypeName = Advance().Text;
                     if (!At(Tok::Newline)) m.Default = ParseExpr();
                     EndLine();
                 }
@@ -579,6 +668,7 @@ namespace Una2
                 if (AtIdent("if")) return ParseIf();
                 if (AtIdent("for")) return ParseFor();
                 if (AtIdent("while")) return ParseWhile();
+                if (AtIdent("match")) return ParseMatch();
                 if (AtIdent("else")) Fail("対応する if のない else です");
 
                 StmtPtr s = ParseSimple();
@@ -630,6 +720,44 @@ namespace Una2
                 return s;
             }
 
+            // match 式
+            //   Idle => go Chase          (1行)
+            //   Run, Jump                 (複数パターン + ブロック)
+            //     ...
+            //   _ => return               (既定)
+            StmtPtr ParseMatch()
+            {
+                StmtPtr s = MakeStmt(StmtKind::Match);
+                Advance();
+                s->A = ParseExpr();
+                EndLine();
+                if (!At(Tok::Indent)) Fail("match にはインデントされた分岐が必要です");
+                Advance();
+                while (!At(Tok::Dedent) && !At(Tok::End))
+                {
+                    try
+                    {
+                        StmtPtr arm = MakeStmt(StmtKind::Arm);
+                        do { arm->Args.push_back(ParseUnary()); } while (At(Tok::Comma) && (Advance(), true));
+                        if (At(Tok::Arrow))
+                        {
+                            Advance();
+                            arm->Body.push_back(ParseAction());
+                            EndLine();
+                        }
+                        else
+                        {
+                            EndLine();
+                            arm->Body = ParseStmtBlock();
+                        }
+                        s->Body.push_back(std::move(arm));
+                    }
+                    catch (ParseError& e) { Diags.push_back(e.D); Sync(); }
+                }
+                if (At(Tok::Dedent)) Advance();
+                return s;
+            }
+
             static bool IsAssignTok(Tok t)
             {
                 return t == Tok::Assign || t == Tok::PlusAssign || t == Tok::MinusAssign ||
@@ -659,6 +787,51 @@ namespace Una2
                     if (!At(Tok::Assign)) Fail("'=' が必要です");
                     Advance();
                     s->B = ParseExpr();
+                    return s;
+                }
+                if (AtIdent("wait"))
+                {
+                    StmtPtr s = MakeStmt(StmtKind::Wait);
+                    Advance();
+                    if (AtIdent("until")) { Advance(); s->Name = "until"; }
+                    s->A = ParseExpr();
+                    return s;
+                }
+                if (AtIdent("tween"))
+                {
+                    StmtPtr s = MakeStmt(StmtKind::Tween);
+                    Advance();
+                    s->A = ParsePostfix();
+                    if (!IsRef(*s->A)) Fail("tween の対象には変数・メンバを書いてください");
+                    if (!AtIdent("to")) Fail("'to' が必要です (例: tween position to (0, 5, 0) in 1s)");
+                    Advance();
+                    s->B = ParseExpr();
+                    if (!AtIdent("in")) Fail("'in' と時間が必要です (例: in 1s)");
+                    Advance();
+                    s->C = ParseExpr();
+                    if (AtIdent("ease"))
+                    {
+                        Advance();
+                        s->Ease = ExpectIdent("ease の種類");
+                        static const std::set<std::string> eases = { "in", "out", "inout", "linear" };
+                        if (!eases.count(s->Ease)) Fail("ease は in / out / inout / linear のどれかです");
+                    }
+                    return s;
+                }
+                if (AtIdent("send"))
+                {
+                    StmtPtr s = MakeStmt(StmtKind::Send);
+                    Advance();
+                    s->A = ParsePostfix();
+                    s->Name = ExpectIdent("メッセージ名");
+                    while (!At(Tok::Newline)) s->Args.push_back(ParseArg());
+                    return s;
+                }
+                if (AtIdent("go"))
+                {
+                    StmtPtr s = MakeStmt(StmtKind::Go);
+                    Advance();
+                    s->Name = ExpectIdent("遷移先の状態名");
                     return s;
                 }
                 if (AtIdent("spawn"))
@@ -745,7 +918,7 @@ namespace Una2
             case ExprKind::Number: o << e.Number << e.Unit; break;
             case ExprKind::String: o << '"' << e.Text << '"'; break;
             case ExprKind::Bool: case ExprKind::Ident: o << e.Text; break;
-            case ExprKind::Member: o << ExprStr(*e.Kids[0]) << '.' << e.Text; break;
+            case ExprKind::Member: o << ExprStr(*e.Kids[0]) << (e.Optional ? "?." : ".") << e.Text; break;
             case ExprKind::Index: o << ExprStr(*e.Kids[0]) << '[' << ExprStr(*e.Kids[1]) << ']'; break;
             case ExprKind::Call:
                 o << ExprStr(*e.Kids[0]) << '(';
@@ -826,12 +999,81 @@ namespace Una2
                 o << pad << "object " << s.Name << '\n';
                 for (auto& d : s.Props) DumpDecl(o, d, ind + 2);
                 break;
+            case StmtKind::Wait:
+                o << pad << "wait " << (s.Name == "until" ? "until " : "") << ExprStr(*s.A) << '\n';
+                break;
+            case StmtKind::Tween:
+                o << pad << "tween " << ExprStr(*s.A) << " to " << ExprStr(*s.B) << " in " << ExprStr(*s.C);
+                if (!s.Ease.empty()) o << " ease " << s.Ease;
+                o << '\n';
+                break;
+            case StmtKind::Send:
+                o << pad << "send " << ExprStr(*s.A) << ' ' << s.Name;
+                for (auto& a : s.Args) o << ' ' << ExprStr(*a);
+                o << '\n';
+                break;
+            case StmtKind::Go: o << pad << "go " << s.Name << '\n'; break;
+            case StmtKind::Match:
+                o << pad << "match " << ExprStr(*s.A) << '\n';
+                DumpStmts(o, s.Body, ind + 2);
+                break;
+            case StmtKind::Arm:
+                o << pad << "arm";
+                for (size_t i = 0; i < s.Args.size(); ++i) o << (i ? ", " : " ") << ExprStr(*s.Args[i]);
+                o << '\n';
+                DumpStmts(o, s.Body, ind + 2);
+                break;
             }
         }
 
         void DumpStmts(std::ostringstream& o, const std::vector<StmtPtr>& v, int ind)
         {
             for (auto& s : v) DumpStmt(o, *s, ind);
+        }
+
+        void DumpMember(std::ostringstream& o, const Member& mem, int ind)
+        {
+            std::string pad(ind, ' ');
+            for (auto& a : mem.Attrs)
+            {
+                o << pad << '<' << a.Name << '>';
+                if (!a.Args.empty())
+                {
+                    o << '(';
+                    for (size_t i = 0; i < a.Args.size(); ++i) o << (i ? ", " : "") << ExprStr(*a.Args[i]);
+                    o << ')';
+                }
+                o << '\n';
+            }
+            switch (mem.Kind)
+            {
+            case MemberKind::Use:
+                o << pad << "use " << mem.Name;
+                for (auto& a : mem.Decl_.Args) o << ' ' << ExprStr(*a);
+                o << '\n';
+                for (auto& c : mem.Decl_.Children) DumpDecl(o, c, ind + 2);
+                break;
+            case MemberKind::Prop:
+                o << pad << "prop " << mem.Name;
+                if (!mem.TypeName.empty()) o << " : " << mem.TypeName;
+                if (mem.Default) o << " = " << ExprStr(*mem.Default);
+                o << '\n';
+                break;
+            case MemberKind::Fn:
+            case MemberKind::On:
+                o << pad << (mem.Kind == MemberKind::Fn ? "fn " : "on ") << mem.Name;
+                for (auto& p : mem.Params) o << ' ' << p;
+                o << '\n';
+                DumpStmts(o, mem.Body, ind + 2);
+                break;
+            case MemberKind::Decl:
+                DumpDecl(o, mem.Decl_, ind);
+                break;
+            case MemberKind::State:
+                o << pad << "state " << mem.Name << '\n';
+                for (auto& m : mem.Members) DumpMember(o, m, ind + 2);
+                break;
+            }
         }
     }
 
@@ -845,36 +1087,16 @@ namespace Una2
     std::string Dump(const Module& m)
     {
         std::ostringstream o;
+        for (auto& e : m.Enums)
+        {
+            o << "enum " << e.Name;
+            for (auto& v : e.Values) o << ' ' << v;
+            o << '\n';
+        }
         for (auto& t : m.Types)
         {
             o << t.Kind << ' ' << t.Name << '\n';
-            for (auto& mem : t.Members)
-            {
-                switch (mem.Kind)
-                {
-                case MemberKind::Use:
-                    o << "  use " << mem.Name;
-                    for (auto& a : mem.Decl_.Args) o << ' ' << ExprStr(*a);
-                    o << '\n';
-                    for (auto& c : mem.Decl_.Children) DumpDecl(o, c, 4);
-                    break;
-                case MemberKind::Prop:
-                    o << "  prop " << mem.Name;
-                    if (mem.Default) o << " = " << ExprStr(*mem.Default);
-                    o << '\n';
-                    break;
-                case MemberKind::Fn:
-                case MemberKind::On:
-                    o << (mem.Kind == MemberKind::Fn ? "  fn " : "  on ") << mem.Name;
-                    for (auto& p : mem.Params) o << ' ' << p;
-                    o << '\n';
-                    DumpStmts(o, mem.Body, 4);
-                    break;
-                case MemberKind::Decl:
-                    DumpDecl(o, mem.Decl_, 2);
-                    break;
-                }
-            }
+            for (auto& mem : t.Members) DumpMember(o, mem, 2);
         }
         for (auto& d : m.Decls) DumpDecl(o, d, 0);
         return o.str();
@@ -884,10 +1106,38 @@ namespace Una2
 
     namespace
     {
+        const std::set<std::string>& BuiltinEvents()
+        {
+            static const std::set<std::string> k = { "Create", "Update", "Draw", "Destroy", "Hit", "Click", "Key" };
+            return k;
+        }
+
+        std::string Lower(std::string s)
+        {
+            for (char& c : s) c = (char)std::tolower((unsigned char)c);
+            return s;
+        }
+
+        // 数値リテラル(単項マイナス可)なら値を返す
+        bool NumberValue(const Expr* e, double& out)
+        {
+            if (!e) return false;
+            if (e->Kind == ExprKind::Number) { out = e->Number; return true; }
+            if (e->Kind == ExprKind::Unary && e->Text == "-" && NumberValue(e->Kids[0].get(), out)) { out = -out; return true; }
+            return false;
+        }
+
         struct Validator
         {
             std::vector<Diagnostic>& D;
             explicit Validator(std::vector<Diagnostic>& d) : D(d) {}
+
+            struct Ctx
+            {
+                std::string Event;              // on のイベント名 (fn なら空)
+                std::set<std::string> Locals;
+                const std::set<std::string>* States = nullptr;
+            };
 
             void Err(int line, const std::string& m) { D.push_back({ line, 0, m }); }
 
@@ -897,80 +1147,179 @@ namespace Una2
                 return e;
             }
 
-            void Walk(const std::vector<StmtPtr>& v, const std::string& event, std::set<std::string>& locals)
+            void Check(const Stmt& s, Ctx& c)
             {
-                for (auto& sp : v)
+                const std::string& ev = c.Event;
+                switch (s.Kind)
                 {
-                    const Stmt& s = *sp;
-                    switch (s.Kind)
+                case StmtKind::Spawn:
+                case StmtKind::Object:
+                    if (ev != "Create") Err(s.Line, "spawn / object は on Create の中でだけ書けます");
+                    break;
+                case StmtKind::Let:
+                case StmtKind::For:
+                    c.Locals.insert(s.Name);
+                    break;
+                case StmtKind::Assign:
+                    if (ev == "Draw")
                     {
-                    case StmtKind::Spawn:
-                    case StmtKind::Object:
-                        if (event != "Create")
-                            Err(s.Line, "spawn / object は on Create の中でだけ書けます");
-                        break;
-                    case StmtKind::Let: locals.insert(s.Name); break;
-                    case StmtKind::For: locals.insert(s.Name); break;
-                    case StmtKind::Assign:
-                        if (event == "Draw")
+                        const Expr* r = Root(s.A.get());
+                        if (!r || r->Kind != ExprKind::Ident || !c.Locals.count(r->Text))
+                            Err(s.Line, "on Draw の中では状態を変更できません(ローカル変数への代入のみ可)");
+                    }
+                    break;
+                case StmtKind::Wait:
+                    if (ev == "Draw" || ev == "Destroy") Err(s.Line, "wait は on Draw / on Destroy では使えません");
+                    break;
+                case StmtKind::Tween:
+                case StmtKind::Send:
+                    if (ev == "Draw") Err(s.Line, "on Draw の中では tween / send / go は使えません");
+                    break;
+                case StmtKind::Go:
+                    if (ev == "Draw") Err(s.Line, "on Draw の中では tween / send / go は使えません");
+                    if (!c.States || c.States->empty()) Err(s.Line, "go は state を持つ class の中でだけ使えます");
+                    else if (!c.States->count(s.Name)) Err(s.Line, "状態 '" + s.Name + "' はありません");
+                    break;
+                case StmtKind::Match:
+                    for (size_t i = 0; i < s.Body.size(); ++i)
+                    {
+                        const Stmt& arm = *s.Body[i];
+                        for (auto& p : arm.Args)
                         {
-                            const Expr* r = Root(s.A.get());
-                            if (!r || r->Kind != ExprKind::Ident || !locals.count(r->Text))
-                                Err(s.Line, "on Draw の中では状態を変更できません(ローカル変数への代入のみ可)");
+                            if (p->Kind == ExprKind::Ident && p->Text == "_" && (i + 1 != s.Body.size() || arm.Args.size() != 1))
+                                Err(arm.Line, "_ は最後の分岐に単独で書いてください");
                         }
+                    }
+                    break;
+                case StmtKind::Guard:
+                case StmtKind::GuardElse:
+                    if (s.Action) Check(*s.Action, c);
+                    break;
+                default: break;
+                }
+                for (auto& b : s.Body) Check(*b, c);
+                for (auto& e : s.Else) Check(*e, c);
+            }
+
+            void CheckEvent(const Member& m)
+            {
+                if (BuiltinEvents().count(m.Name)) return;
+                for (auto& b : BuiltinEvents())
+                {
+                    if (Lower(b) == Lower(m.Name))
+                    {
+                        Err(m.Line, "イベント '" + m.Name + "' は '" + b + "' のことですか");
+                        return;
+                    }
+                }
+                if (!std::isupper((unsigned char)m.Name[0]))
+                    Err(m.Line, "メッセージイベント名 '" + m.Name + "' は大文字で始めてください");
+            }
+
+            void CheckProp(const Member& m)
+            {
+                const Expr* def = m.Default.get();
+                double v = 0;
+                bool defNum = NumberValue(def, v);
+
+                if (!m.TypeName.empty() && def)
+                {
+                    const std::string& t = m.TypeName;
+                    bool bad = false;
+                    if (t == "int") bad = (def->Kind != ExprKind::Ident && !defNum) || (defNum && v != (double)(long long)v);
+                    else if (t == "float") bad = def->Kind != ExprKind::Ident && !defNum;
+                    else if (t == "bool") bad = def->Kind != ExprKind::Ident && def->Kind != ExprKind::Bool;
+                    else if (t == "string") bad = def->Kind != ExprKind::Ident && def->Kind != ExprKind::String;
+                    else if (t == "vec2" || t == "vec3" || t == "vec4")
+                        bad = def->Kind != ExprKind::Ident && !(def->Kind == ExprKind::Vec && def->Kids.size() == (size_t)(t[3] - '0'));
+                    else if (t == "color")
+                        bad = def->Kind != ExprKind::Ident && def->Kind != ExprKind::String &&
+                              !(def->Kind == ExprKind::Vec && (def->Kids.size() == 3 || def->Kids.size() == 4));
+                    if (bad) Err(m.Line, "prop '" + m.Name + "' の初期値が型 " + t + " と合いません");
+                }
+
+                for (auto& a : m.Attrs)
+                {
+                    if (a.Name != "open")
+                    {
+                        Err(a.Line, "未知の属性 <" + a.Name + "> (使えるのは <open>)");
+                        continue;
+                    }
+                    if (a.Args.empty()) continue; // 範囲なし: 通常の入力欄
+                    double lo = 0, hi = 0;
+                    if (a.Args.size() != 2 || !NumberValue(a.Args[0].get(), lo) || !NumberValue(a.Args[1].get(), hi))
+                    {
+                        Err(a.Line, "<open> の範囲は数値2つで書いてください (例: <open>(0, 10))");
+                        continue;
+                    }
+                    if (lo >= hi) Err(a.Line, "<open> の範囲は 最小 < 最大 にしてください");
+                    if (!m.TypeName.empty() && m.TypeName != "int" && m.TypeName != "float")
+                        Err(a.Line, "スライダー <open>(min, max) は int / float の prop にだけ付けられます");
+                    else if (def && !defNum && def->Kind != ExprKind::Ident)
+                        Err(a.Line, "スライダー <open>(min, max) は数値の prop にだけ付けられます");
+                    else if (defNum && lo < hi && (v < lo || v > hi))
+                        Err(m.Line, "prop '" + m.Name + "' の初期値が <open> の範囲外です");
+                }
+            }
+
+            void CheckMembers(const std::vector<Member>& members, const std::set<std::string>& states, bool inState)
+            {
+                std::set<std::string> props, fns, evs, stateSeen;
+                for (auto& mem : members)
+                {
+                    if (inState && mem.Kind != MemberKind::On && mem.Kind != MemberKind::Fn)
+                        Err(mem.Line, "state の中には on と fn だけ書けます");
+                    if (mem.Kind != MemberKind::Prop)
+                        for (auto& a : mem.Attrs) Err(a.Line, "属性 <" + a.Name + "> は prop にだけ付けられます");
+
+                    switch (mem.Kind)
+                    {
+                    case MemberKind::Prop:
+                        if (!props.insert(mem.Name).second) Err(mem.Line, "prop '" + mem.Name + "' が重複しています");
+                        CheckProp(mem);
                         break;
-                    case StmtKind::Guard:
-                    case StmtKind::GuardElse:
-                        if (s.Action)
-                        {
-                            // 1文だけなので浅く検査
-                            const Stmt& a = *s.Action;
-                            if (a.Kind == StmtKind::Spawn || a.Kind == StmtKind::Object)
-                            {
-                                if (event != "Create") Err(a.Line, "spawn / object は on Create の中でだけ書けます");
-                            }
-                            else if (a.Kind == StmtKind::Assign && event == "Draw")
-                            {
-                                const Expr* r = Root(a.A.get());
-                                if (!r || r->Kind != ExprKind::Ident || !locals.count(r->Text))
-                                    Err(a.Line, "on Draw の中では状態を変更できません(ローカル変数への代入のみ可)");
-                            }
-                        }
+                    case MemberKind::Fn:
+                        if (!fns.insert(mem.Name).second) Err(mem.Line, "fn '" + mem.Name + "' が重複しています");
+                        break;
+                    case MemberKind::On:
+                        CheckEvent(mem);
+                        if (!evs.insert(mem.Name).second) Err(mem.Line, "on " + mem.Name + " が重複しています");
+                        break;
+                    case MemberKind::State:
+                        if (!stateSeen.insert(mem.Name).second) Err(mem.Line, "state '" + mem.Name + "' が重複しています");
+                        CheckMembers(mem.Members, states, true);
                         break;
                     default: break;
                     }
-                    Walk(s.Body, event, locals);
-                    Walk(s.Else, event, locals);
+
+                    if (mem.Kind == MemberKind::On || mem.Kind == MemberKind::Fn)
+                    {
+                        Ctx c;
+                        c.Event = mem.Kind == MemberKind::On ? mem.Name : std::string();
+                        c.Locals.insert(mem.Params.begin(), mem.Params.end());
+                        c.States = &states;
+                        for (auto& s : mem.Body) Check(*s, c);
+                    }
                 }
             }
 
             void Run(const Module& m)
             {
-                static const std::set<std::string> events = { "Create", "Update", "Draw", "Destroy" };
                 std::set<std::string> typeNames;
+                for (auto& e : m.Enums)
+                {
+                    if (!typeNames.insert(e.Name).second) Err(e.Line, "型 '" + e.Name + "' が重複しています");
+                    std::set<std::string> vals;
+                    for (auto& v : e.Values)
+                        if (!vals.insert(v).second) Err(e.Line, "列挙値 '" + v + "' が重複しています");
+                }
                 for (auto& t : m.Types)
                 {
                     if (!typeNames.insert(t.Name).second) Err(t.Line, "型 '" + t.Name + "' が重複しています");
-                    std::set<std::string> props, fns, evs;
+                    std::set<std::string> states;
                     for (auto& mem : t.Members)
-                    {
-                        if (mem.Kind == MemberKind::Prop && !props.insert(mem.Name).second)
-                            Err(mem.Line, "prop '" + mem.Name + "' が重複しています");
-                        if (mem.Kind == MemberKind::Fn && !fns.insert(mem.Name).second)
-                            Err(mem.Line, "fn '" + mem.Name + "' が重複しています");
-                        if (mem.Kind == MemberKind::On)
-                        {
-                            if (!events.count(mem.Name))
-                                Err(mem.Line, "未知のイベント '" + mem.Name + "' (Create / Update / Draw / Destroy)");
-                            else if (!evs.insert(mem.Name).second)
-                                Err(mem.Line, "on " + mem.Name + " が重複しています");
-                        }
-                        if (mem.Kind == MemberKind::On || mem.Kind == MemberKind::Fn)
-                        {
-                            std::set<std::string> locals(mem.Params.begin(), mem.Params.end());
-                            Walk(mem.Body, mem.Kind == MemberKind::On ? mem.Name : std::string(), locals);
-                        }
-                    }
+                        if (mem.Kind == MemberKind::State) states.insert(mem.Name);
+                    CheckMembers(t.Members, states, false);
                 }
             }
         };
