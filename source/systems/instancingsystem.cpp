@@ -625,24 +625,6 @@ void InstancingSystem::Init()
         m_InstanceUpload.Reset();
         return;
     }
-    const auto directDesc = CD3DX12_RESOURCE_DESC::Buffer(count * sizeof(XMFLOAT4X4));
-    if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &directDesc,
-                                               D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
-                                               IID_PPV_ARGS(&m_DirectInstanceUpload))))
-    {
-        m_InstanceUpload->Unmap(0, nullptr);
-        m_MappedInstances = nullptr;
-        m_InstanceUpload.Reset();
-        return;
-    }
-    if (FAILED(m_DirectInstanceUpload->Map(0, &noRead, reinterpret_cast<void**>(&m_MappedDirectInstances))))
-    {
-        m_DirectInstanceUpload.Reset();
-        m_InstanceUpload->Unmap(0, nullptr);
-        m_MappedInstances = nullptr;
-        m_InstanceUpload.Reset();
-        return;
-    }
     s_Available = CreateGpuCullingResources(device);
     // 可視判定はすべて GPU（CPU の視錐台判定は行わない）。
     m_GpuCullingInitialized = s_Available;
@@ -659,12 +641,6 @@ void InstancingSystem::Uninit()
     }
     m_MappedInstances = nullptr;
     m_InstanceUpload.Reset();
-    if (m_DirectInstanceUpload && m_MappedDirectInstances)
-    {
-        m_DirectInstanceUpload->Unmap(0, nullptr);
-    }
-    m_MappedDirectInstances = nullptr;
-    m_DirectInstanceUpload.Reset();
     for (auto& resource : m_LodInstances)
     {
         resource.Reset();
@@ -743,7 +719,7 @@ bool InstancingSystem::SetupDrawContext(RenderPass renderPass, DrawContext& ctx)
     {
         return false;
     }
-    if (!s_Available || !m_MappedInstances || !m_MappedDirectInstances)
+    if (!s_Available || !m_MappedInstances)
     {
         return false;
     }
