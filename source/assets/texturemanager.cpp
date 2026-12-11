@@ -1802,6 +1802,17 @@ bool TextureManager::IsDataTextureReady(int srvIndex)
     return found != g_DataTextures.end() && found->second.Ready;
 }
 
+ComPtr<ID3D12Resource> TextureManager::GetDataTextureResource(int srvIndex)
+{
+    lock_guard<mutex> lock(g_DataTextureMutex);
+    const auto found = g_DataTextures.find(srvIndex);
+    if (found == g_DataTextures.end() || !found->second.Ready)
+    {
+        return {};
+    }
+    return found->second.Resource;
+}
+
 void TextureManager::UpdateDynamicPixels(const filesystem::path& path, int width, int height, int bytesPerChannel,
                                          bool srgbEncoded, vector<uint8_t> pixels)
 {

@@ -1,0 +1,4 @@
+# UNA 言語ツールのビルド成果物
+bin/
+Vsix/bin/
+Vsix/obj/

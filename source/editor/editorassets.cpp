@@ -1,10 +1,14 @@
 #include "pch.h"
 #include "niagarawindow.h"
 #include "unacodespacewindow.h"
+#include "unablueprintwindow.h"
 #include "../effects/niagara.h"
 #include "../systems/scriptsystem.h"
 #include "editorpreferences.h"
 #include "editoricons.h"
+#include "editorvectoricons.h"
+#include "editormenus.h"
+#include "proceduralio.h"
 #include <chrono>
 #include <ctime>
 #include <functional>
@@ -39,6 +43,9 @@
 
 using namespace EditorWidgets;
 
+// コンテンツブラウザーの右クリックメニューの大きさ（文字・アイコン・余白の倍率）
+static constexpr float kAssetMenuScale = 1.3f;
+
 namespace
 {
     AssetBrowserListing startupListing;
@@ -65,129 +72,42 @@ namespace
         return filesystem::path(wide);
     }
 
-    // ---- サムネイルの無いアセットのアイコン（cellSize 四方。サムネイル画像と同じ大きさ・同じ背景）
+    // ---- サムネイルの無いアセットのアイコン（cellSize 四方。サムネイル画像と同じ大きさ）
+    //  UE5 のコンテンツブラウザーと同じく、暗いタイルの中央に種類の色で単色アイコンを描く
     void DrawAssetIcon(ImDrawList* drawList, const ImVec2& origin, float size, const filesystem::path& path,
                        bool isDirectory)
     {
+        const VectorIcons::AssetVisual visual =
+            VectorIcons::ForExtension(path.extension().generic_string(), isDirectory);
         const ImVec2 maxCorner(origin.x + size, origin.y + size);
         const float rounding = (std::max)(2.0f, size * 0.04f);
-        // サムネイルの背景色に合わせたタイル
-        drawList->AddRectFilled(origin, maxCorner, IM_COL32(30, 33, 42, 255), rounding);
-
-        const float unit = size / 16.0f; // 16 分割のグリッドで形を決めて、サイズに比例させる
-        auto at = [&](float x, float y) {
-            return ImVec2(origin.x + x * unit, origin.y + y * unit);
-        };
-
-        string extension = path.extension().generic_string();
-        transform(extension.begin(), extension.end(), extension.begin(), [](unsigned char c) {
-            return static_cast<char>(tolower(c));
-        });
-
         if (isDirectory)
         {
-            const ImU32 back = IM_COL32(214, 160, 40, 255);
-            const ImU32 front = IM_COL32(255, 205, 70, 255);
-            // タブ + 奥の板 + 手前の板
-            drawList->AddRectFilled(at(2.0f, 3.5f), at(7.0f, 5.5f), back, unit * 0.8f, ImDrawFlags_RoundCornersTop);
-            drawList->AddRectFilled(at(2.0f, 4.5f), at(14.0f, 13.0f), back, unit * 0.8f);
-            drawList->AddRectFilled(at(2.0f, 6.0f), at(14.0f, 13.0f), front, unit * 0.8f);
-            drawList->AddLine(at(2.6f, 6.6f), at(13.4f, 6.6f), IM_COL32(255, 235, 160, 160),
-                              (std::max)(1.0f, unit * 0.35f));
+            // フォルダはタイルを敷かず、大きなフォルダの形だけ（UE5 と同じ）
+            const float unit = size / 16.0f;
+            const auto at = [&](float x, float y) { return ImVec2(origin.x + x * unit, origin.y + y * unit); };
+            const ImU32 back = VectorIcons::Shade(visual.Color, 0.78f);
+            const ImU32 front = visual.Color;
+            drawList->AddRectFilled(at(1.5f, 3.0f), at(6.8f, 5.2f), back, unit * 0.8f, ImDrawFlags_RoundCornersTop);
+            drawList->AddRectFilled(at(1.5f, 4.2f), at(14.5f, 13.2f), back, unit * 0.8f);
+            drawList->AddRectFilled(at(1.5f, 5.8f), at(14.5f, 13.2f), front, unit * 0.8f);
+            drawList->AddRectFilled(at(1.5f, 5.8f), at(14.5f, 6.3f), VectorIcons::Shade(front, 1.18f));
             return;
         }
-
-        if (extension == ".prefab")
-        {
-            // Unity-style blue cube for reusable prefab assets.
-            drawList->AddQuadFilled(at(8, 1.5f), at(14, 5), at(8, 8.5f), at(2, 5), IM_COL32(151, 218, 255, 255));
-            drawList->AddQuadFilled(at(2, 5), at(8, 8.5f), at(8, 15), at(2, 11.5f), IM_COL32(88, 176, 237, 255));
-            drawList->AddQuadFilled(at(8, 8.5f), at(14, 5), at(14, 11.5f), at(8, 15), IM_COL32(57, 137, 215, 255));
-            return;
-        }
-        if (extension == ".naiagara")
-        {
-            const ImU32 color = IM_COL32(184, 136, 246, 255);
-            drawList->AddCircle(at(8, 8), unit * 4.3f, color, 32, unit * 0.65f);
-            drawList->AddCircleFilled(at(4.0f, 5.0f), unit * 1.4f, IM_COL32(231, 214, 255, 255), 12);
-            drawList->AddCircleFilled(at(11.0f, 4.5f), unit * 1.0f, color, 12);
-            drawList->AddCircleFilled(at(10.0f, 12.0f), unit * 1.6f, color, 12);
-            drawList->AddCircleFilled(at(6.0f, 9.0f), unit * 0.9f, IM_COL32(231, 214, 255, 255), 12);
-            return;
-        }
-        if (extension == ".material")
-        {
-            // 球（マテリアルのプレビューと同じ見た目の簡易版）
-            const ImVec2 center = at(8.0f, 8.0f);
-            const float radius = unit * 5.6f;
-            drawList->AddCircleFilled(center, radius, IM_COL32(40, 170, 210, 255), 48);
-            drawList->AddCircleFilled(ImVec2(center.x + radius * 0.12f, center.y + radius * 0.12f), radius * 0.82f,
-                                      IM_COL32(60, 200, 240, 255), 48);
-            drawList->AddCircleFilled(ImVec2(center.x - radius * 0.38f, center.y - radius * 0.38f), radius * 0.22f,
-                                      IM_COL32(225, 248, 255, 230), 24);
-            return;
-        }
-
-        // ファイル：右上を折った紙 + 種類ごとの色帯 + 拡張子
-        ImU32 accent = IM_COL32(120, 170, 230, 255);
-        if (extension == ".png" || extension == ".jpg" || extension == ".jpeg" || extension == ".bmp" ||
-            extension == ".tga" || extension == ".dds" || extension == ".hdr" || extension == ".ktx2")
-        {
-            accent = IM_COL32(90, 200, 110, 255);
-        }
-        else if (extension == ".fbx" || extension == ".obj" || extension == ".gltf" || extension == ".glb" ||
-                 extension == ".vrm" || extension == ".pmx" || extension == ".vgmesh")
-        {
-            accent = IM_COL32(245, 150, 70, 255);
-        }
-        else if (extension == ".scene")
-        {
-            accent = IM_COL32(110, 140, 255, 255);
-        }
-        else if (extension == ".hlsl" || extension == ".hlsli" || extension == ".slang")
-        {
-            accent = IM_COL32(190, 110, 245, 255);
-        }
-        else if (extension == ".wav" || extension == ".ogg" || extension == ".mp3")
-        {
-            accent = IM_COL32(240, 200, 80, 255);
-        }
-
-        const ImU32 paper = IM_COL32(222, 226, 234, 255);
-        const float fold = 3.2f;
-        // 本体（折り返し部分を除いた多角形）
-        const ImVec2 points[5] = {at(3.5f, 1.5f), at(12.5f - fold, 1.5f), at(12.5f, 1.5f + fold), at(12.5f, 14.5f),
-                                  at(3.5f, 14.5f)};
-        drawList->AddConvexPolyFilled(points, 5, paper);
-        // 折り返し
-        drawList->AddTriangleFilled(at(12.5f - fold, 1.5f), at(12.5f - fold, 1.5f + fold), at(12.5f, 1.5f + fold),
-                                    IM_COL32(160, 166, 178, 255));
-        // 色帯
-        drawList->AddRectFilled(at(3.5f, 9.0f), at(12.5f, 12.6f), accent);
-        // 本文の線
-        const float lineWidth = (std::max)(1.0f, unit * 0.45f);
-        drawList->AddLine(at(5.0f, 5.0f), at(9.0f, 5.0f), IM_COL32(150, 156, 168, 255), lineWidth);
-        drawList->AddLine(at(5.0f, 7.0f), at(11.0f, 7.0f), IM_COL32(150, 156, 168, 255), lineWidth);
-
-        // 拡張子（帯に収まるときだけ）
-        string label = extension.size() > 1 ? extension.substr(1) : string("FILE");
-        transform(label.begin(), label.end(), label.begin(), [](unsigned char c) {
-            return static_cast<char>(toupper(c));
-        });
-        if (label.size() > 5)
-        {
-            label.resize(5);
-        }
-        const float bandWidth = unit * 9.0f;
-        const float bandHeight = unit * 3.6f;
-        const ImVec2 textSize = ImGui::CalcTextSize(label.c_str());
-        if (textSize.y <= bandHeight + 2.0f && textSize.x <= bandWidth - 2.0f)
-        {
-            const ImVec2 bandMin = at(3.5f, 9.0f);
-            drawList->AddText(
-                ImVec2(bandMin.x + (bandWidth - textSize.x) * 0.5f, bandMin.y + (bandHeight - textSize.y) * 0.5f),
-                IM_COL32(255, 255, 255, 255), label.c_str());
-        }
+        // 種類の色をほんのり混ぜた、上から下へ暗くなるタイル
+        const ImVec4 tint = ImGui::ColorConvertU32ToFloat4(visual.Color);
+        const ImU32 top = ImGui::ColorConvertFloat4ToU32(
+            ImVec4(0.13f + tint.x * 0.10f, 0.13f + tint.y * 0.10f, 0.14f + tint.z * 0.10f, 1.0f));
+        const ImU32 bottom = ImGui::ColorConvertFloat4ToU32(ImVec4(0.085f, 0.085f, 0.09f, 1.0f));
+        drawList->AddRectFilled(origin, maxCorner, bottom, rounding);
+        drawList->AddRectFilledMultiColor(ImVec2(origin.x, origin.y + rounding), ImVec2(maxCorner.x, maxCorner.y - rounding),
+                                          top, top, bottom, bottom);
+        drawList->AddRectFilled(origin, ImVec2(maxCorner.x, origin.y + rounding + 1.0f), top, rounding,
+                                ImDrawFlags_RoundCornersTop);
+        // 中央のアイコン（小さいセルでは大きめに見せる）
+        const float iconSize = size < 40.0f ? size * 0.78f : size * 0.46f;
+        const ImVec2 iconMin(origin.x + (size - iconSize) * 0.5f, origin.y + (size - iconSize) * 0.5f);
+        VectorIcons::Draw(drawList, iconMin, iconSize, visual.Glyph, VectorIcons::Shade(visual.Color, 1.12f));
     }
 
     string PathToUtf8(const filesystem::path& path)
@@ -316,27 +236,11 @@ namespace
 
     const char* AssetTypeLabel(const AssetBrowserItem& item)
     {
-        if (item.IsDirectory)
+        if (!item.IsDirectory && IsCompanionFile(item.Name))
         {
-            return "フォルダ";
+            return "付属ファイル";
         }
-        if (IsSceneAsset(item.Path))
-        {
-            return "シーン";
-        }
-        switch (AssetRegistry::Classify(item.Path))
-        {
-            case AssetType::Material:
-                return "マテリアル";
-            case AssetType::Texture:
-                return "テクスチャ";
-            case AssetType::Mesh:
-                return "メッシュ";
-            case AssetType::Noise:
-                return "ノイズ";
-            default:
-                return IsCompanionFile(item.Name) ? "付属ファイル" : "ファイル";
-        }
+        return VectorIcons::ForExtension(item.Path.extension().generic_string(), item.IsDirectory).TypeName;
     }
 
     // #9 お気に入り / 最近使ったもの（EditorPreferences に '|' 区切りの UTF-8 パスで保存）
@@ -926,7 +830,7 @@ void ImGuiManager::DrawAssetBrowserWindow()
                 AcceptAssetMoveDrop(node.Path); // アセット / フォルダをドロップして移動
                 ImGui::EndDragDropTarget();
             }
-            if (ImGui::BeginPopupContextItem("FolderTreeContext"))
+            if (EditorMenus::BeginLargePopupContextItem("FolderTreeContext", kAssetMenuScale))
             {
                 const char* favoriteActionLabel = "お気に入りに追加";
                 if (IsFavoriteAssetKey(node.Key))
@@ -937,12 +841,12 @@ void ImGuiManager::DrawAssetBrowserWindow()
                 {
                     ToggleFavoriteAsset(node.Path);
                 }
-                if (ImGui::BeginMenu("このフォルダに作成"))
+                if (EditorMenus::Menu(VectorIcons::Icon::Add, "このフォルダに作成"))
                 {
                     DrawAssetCreateMenuItems(node.Path);
                     ImGui::EndMenu();
                 }
-                ImGui::EndPopup();
+                EditorMenus::EndLargePopup();
             }
             if (open)
             {
@@ -987,8 +891,11 @@ void ImGuiManager::DrawAssetBrowserWindow()
     // #9 一覧表示：小さいアイコン + 名前 / 種類 / サイズ / 更新日の行
     const bool listView = browserPrefs.AssetListView;
     const float cellSize = listView ? ImGui::GetTextLineHeight() * 1.4f : static_cast<float>(thumbnailSize);
-    const float rowHeight =
-        listView ? cellSize + 4.0f : cellSize + ImGui::GetTextLineHeightWithSpacing() + 12.0f;
+    // タイル：サムネイル + 種類の色の帯 + 名前 + 種類名（UE のコンテンツブラウザーと同じ 2 行）
+    const float kTypeStripHeight = 3.0f;
+    const float smallLineHeight = ImGui::GetTextLineHeight() * 0.85f;
+    const float rowHeight = listView ? cellSize + 4.0f
+                                     : cellSize + kTypeStripHeight + ImGui::GetTextLineHeight() + smallLineHeight + 14.0f;
     // 矢印キーは自前で処理するため、このリストでは ImGui のキーボードナビゲーションを止める
     ImGui::BeginChild("AssetList", ImVec2(0, 0), true,
                       ImGuiWindowFlags_HorizontalScrollbar | ImGuiWindowFlags_NoNavInputs |
@@ -1377,6 +1284,15 @@ void ImGuiManager::DrawAssetBrowserWindow()
                     ImGui::PushID(itemId.c_str());
 
                     const ImVec2 cellPosition = ImGui::GetCursorScreenPos();
+                    const VectorIcons::AssetVisual visual =
+                        VectorIcons::ForExtension(path.extension().generic_string(), isDir);
+                    if (!listView && !isDir)
+                    {
+                        // UE のタイル：少し明るいカードの上にサムネイルと名前を載せる
+                        ImGui::GetWindowDrawList()->AddRectFilled(
+                            cellPosition, ImVec2(cellPosition.x + cellSize, cellPosition.y + rowHeight),
+                            ImGui::GetColorU32(ImGuiCol_FrameBg), 4.0f);
+                    }
                     const bool clicked = ImGui::Selectable(
                         "##AssetCell", selected, ImGuiSelectableFlags_AllowDoubleClick,
                         ImVec2(listView ? 0.0f : cellSize, rowHeight));
@@ -1431,10 +1347,32 @@ void ImGuiManager::DrawAssetBrowserWindow()
                     const ImVec2 labelPosition =
                         listView ? ImVec2(cellPosition.x + cellSize + 8.0f,
                                           cellPosition.y + (rowHeight - ImGui::GetTextLineHeight()) * 0.5f)
-                                 : ImVec2(cellPosition.x, cellPosition.y + cellSize + 4.0f);
+                                 : ImVec2(cellPosition.x + 5.0f, cellPosition.y + cellSize + kTypeStripHeight + 4.0f);
                     const float nameRight =
                         listView ? rowRight - listTimeWidth - listSizeWidth - listTypeWidth - 8.0f
-                                 : cellPosition.x + cellSize;
+                                 : cellPosition.x + cellSize - 4.0f;
+                    if (!listView && !isDir)
+                    {
+                        // サムネイルの下に種類の色の帯（UE と同じ）、名前の下に種類名
+                        ImDrawList* tileDraw = ImGui::GetWindowDrawList();
+                        tileDraw->AddRectFilled(ImVec2(cellPosition.x, cellPosition.y + cellSize),
+                                                ImVec2(cellPosition.x + cellSize, cellPosition.y + cellSize + kTypeStripHeight),
+                                                visual.Color);
+                        const char* typeName = AssetTypeLabel(entries[i]);
+                        tileDraw->PushClipRect(ImVec2(labelPosition.x, labelPosition.y),
+                                               ImVec2(nameRight, cellPosition.y + rowHeight), true);
+                        tileDraw->AddText(ImGui::GetFont(), ImGui::GetFontSize() * 0.85f,
+                                          ImVec2(labelPosition.x, labelPosition.y + ImGui::GetTextLineHeight() + 2.0f),
+                                          ImGui::GetColorU32(ImGuiCol_TextDisabled), typeName);
+                        tileDraw->PopClipRect();
+                    }
+                    else if (listView && !isDir)
+                    {
+                        // 一覧表示：アイコンの左端に種類の色の細い帯
+                        ImGui::GetWindowDrawList()->AddRectFilled(
+                            ImVec2(cellPosition.x, cellPosition.y + 2.0f),
+                            ImVec2(cellPosition.x + 2.0f, cellPosition.y + cellSize - 2.0f), visual.Color);
+                    }
                     if (listView)
                     {
                         ImDrawList* rowDraw = ImGui::GetWindowDrawList();
@@ -1476,6 +1414,12 @@ void ImGuiManager::DrawAssetBrowserWindow()
                         ImGui::GetWindowDrawList()->AddText(starPosition,
                                                             ImGui::GetColorU32(EditorPreferences::Favorite()),
                                                             EditorIcons::StarFill());
+                    }
+                    if (!listView && selected)
+                    {
+                        ImGui::GetWindowDrawList()->AddRect(
+                            cellPosition, ImVec2(cellPosition.x + cellSize, cellPosition.y + rowHeight),
+                            ImGui::GetColorU32(ImGuiCol_NavCursor), 4.0f, 0, 2.0f);
                     }
                     ImGui::GetWindowDrawList()->PushClipRect(
                         labelPosition, ImVec2(nameRight, labelPosition.y + ImGui::GetTextLineHeight()), true);
@@ -1529,7 +1473,7 @@ void ImGuiManager::DrawAssetBrowserWindow()
                         }
                     }
 
-                    if (ImGui::BeginPopupContextItem("AssetItemContext"))
+                    if (EditorMenus::BeginLargePopupContextItem("AssetItemContext", kAssetMenuScale))
                     {
                         const size_t selectionCount = m_SelectedAssetKeys.size();
                         if (selectionCount > 1)
@@ -1537,24 +1481,24 @@ void ImGuiManager::DrawAssetBrowserWindow()
                             // 複数選択時のメニュー
                             ImGui::Text("%d 個の項目を選択中", static_cast<int>(selectionCount));
                             ImGui::Separator();
-                            if (ImGui::MenuItem("切り取り", "Ctrl+X"))
+                            if (EditorMenus::Item(VectorIcons::Icon::Cut, "切り取り", "Ctrl+X"))
                             {
                                 CopyAssetsToClipboard(true);
                             }
-                            if (ImGui::MenuItem("コピー", "Ctrl+C"))
+                            if (EditorMenus::Item(VectorIcons::Icon::Copy, "コピー", "Ctrl+C"))
                             {
                                 CopyAssetsToClipboard(false);
                             }
                             if (isDir &&
-                                ImGui::MenuItem("このフォルダに貼り付け", "Ctrl+V", false, !m_AssetClipboard.empty()))
+                                EditorMenus::Item(VectorIcons::Icon::Paste, "このフォルダに貼り付け", "Ctrl+V", !m_AssetClipboard.empty()))
                             {
                                 PasteAssetClipboard(path);
                             }
-                            if (ImGui::MenuItem("複製", "Ctrl+D"))
+                            if (EditorMenus::Item(VectorIcons::Icon::Duplicate, "複製", "Ctrl+D"))
                             {
                                 DuplicateSelectedAssets();
                             }
-                            if (ImGui::MenuItem("お気に入りに追加"))
+                            if (EditorMenus::Item(VectorIcons::Icon::Star, "お気に入りに追加", nullptr, true, IM_COL32(240, 200, 60, 255)))
                             {
                                 for (const auto& selectedPath : GetSelectedAssetPaths())
                                 {
@@ -1565,58 +1509,60 @@ void ImGuiManager::DrawAssetBrowserWindow()
                                 }
                             }
                             ImGui::Separator();
-                            if (ImGui::MenuItem("削除", "Delete"))
+                            if (EditorMenus::Item(VectorIcons::Icon::Delete, "削除", "Delete"))
                             {
                                 pendingDeletePaths = GetSelectedAssetPaths();
                                 deleteRequested = !pendingDeletePaths.empty();
                             }
-                            ImGui::EndPopup();
+                            EditorMenus::EndLargePopup();
                         }
                         else
                         {
                             ImGui::TextUnformatted(PathToUtf8(path.filename()).c_str());
                             ImGui::Separator();
-                            if (ImGui::MenuItem("切り取り", "Ctrl+X"))
+                            if (EditorMenus::Item(VectorIcons::Icon::Cut, "切り取り", "Ctrl+X"))
                             {
                                 CopyAssetsToClipboard(true);
                             }
-                            if (ImGui::MenuItem("コピー", "Ctrl+C"))
+                            if (EditorMenus::Item(VectorIcons::Icon::Copy, "コピー", "Ctrl+C"))
                             {
                                 CopyAssetsToClipboard(false);
                             }
                             if (isDir &&
-                                ImGui::MenuItem("このフォルダに貼り付け", "Ctrl+V", false, !m_AssetClipboard.empty()))
+                                EditorMenus::Item(VectorIcons::Icon::Paste, "このフォルダに貼り付け", "Ctrl+V", !m_AssetClipboard.empty()))
                             {
                                 PasteAssetClipboard(path);
                             }
-                            if (ImGui::MenuItem("複製", "Ctrl+D"))
+                            if (EditorMenus::Item(VectorIcons::Icon::Duplicate, "複製", "Ctrl+D"))
                             {
                                 DuplicateSelectedAssets();
                             }
                             ImGui::Separator();
-                            if (ImGui::MenuItem("名前を変更", "F2"))
+                            if (EditorMenus::Item(VectorIcons::Icon::Rename, "名前を変更", "F2"))
                             {
                                 BeginAssetRename(path);
                             }
-                            if (ImGui::MenuItem(IsFavoriteAsset(path) ? "お気に入りから外す" : "お気に入りに追加"))
+                            if (EditorMenus::Item(VectorIcons::Icon::Star, IsFavoriteAsset(path) ? "お気に入りから外す" : "お気に入りに追加", nullptr, true,
+                                                  IM_COL32(240, 200, 60, 255)))
                             {
                                 ToggleFavoriteAsset(path);
                             }
-                            if (isDir && ImGui::MenuItem("開く"))
+                            if (isDir && EditorMenus::Item(VectorIcons::Icon::Open, "開く"))
                             {
                                 m_CurrentAssetDirectory = path;
                                 m_SelectedAssetPath.clear();
                             }
-                            if (isDir && ImGui::BeginMenu("このフォルダに作成"))
+                            if (isDir && EditorMenus::Menu(VectorIcons::Icon::Add, "このフォルダに作成"))
                             {
                                 DrawAssetCreateMenuItems(path);
                                 ImGui::EndMenu();
                             }
-                            if (!isDir && IsSceneFile(path) && ImGui::MenuItem("シーンを開く"))
+                            if (!isDir && IsSceneFile(path) && EditorMenus::Item(VectorIcons::Icon::Scene, "シーンを開く"))
                             {
                                 RequestOpenScene(path);
                             }
-                            if (!isDir && IsTextureFile(path) && ImGui::MenuItem("選択中にテクスチャ適用"))
+                            if (!isDir && IsTextureFile(path) &&
+                                EditorMenus::Item(VectorIcons::Icon::Texture, "選択中にテクスチャ適用"))
                             {
                                 const string relative = MakeRelativeAssetPath(path);
                                 if (m_SelectedEntity != g_kINVALID_ENTITY && Registry::IsAlive(m_SelectedEntity))
@@ -1630,11 +1576,11 @@ void ImGuiManager::DrawAssetBrowserWindow()
                                 string error;
                                 const auto handle =
                                     MaterialManager::Registry().Register(path, AssetType::Material, error);
-                                if (ImGui::MenuItem("マテリアルを編集"))
+                                if (EditorMenus::Item(VectorIcons::Icon::Material, "マテリアルを編集"))
                                 {
                                     OpenMaterialAsset(handle);
                                 }
-                                if (ImGui::MenuItem("Duplicate"))
+                                if (EditorMenus::Item(VectorIcons::Icon::Duplicate, "マテリアルを複製"))
                                 {
                                     auto copyPath = path.parent_path() / (path.stem().string() + "_Copy.material");
                                     unsigned int suffix = 1;
@@ -1648,7 +1594,7 @@ void ImGuiManager::DrawAssetBrowserWindow()
                                         AddLog("Duplicate failed: %s", error.c_str());
                                     }
                                 }
-                                if (ImGui::MenuItem("Rename / Move"))
+                                if (EditorMenus::Item(VectorIcons::Icon::Rename, "名前変更 / 移動"))
                                 {
                                     moveHandle = handle;
                                     strncpy_s(movePath, path.generic_string().c_str(), _TRUNCATE);
@@ -1657,7 +1603,7 @@ void ImGuiManager::DrawAssetBrowserWindow()
                             }
                             if (!isDir && AssetRegistry::Classify(path) != AssetType::Unknown &&
                                 AssetRegistry::Classify(path) != AssetType::Material &&
-                                ImGui::MenuItem("Rename / Move"))
+                                EditorMenus::Item(VectorIcons::Icon::Rename, "名前変更 / 移動"))
                             {
                                 string error;
                                 moveHandle =
@@ -1665,12 +1611,12 @@ void ImGuiManager::DrawAssetBrowserWindow()
                                 strncpy_s(movePath, path.generic_string().c_str(), _TRUNCATE);
                                 moveRequested = moveHandle != 0;
                             }
-                            if (ImGui::MenuItem("削除", "Delete"))
+                            if (EditorMenus::Item(VectorIcons::Icon::Delete, "削除", "Delete"))
                             {
                                 pendingDeletePaths = {path};
                                 deleteRequested = true;
                             }
-                            ImGui::EndPopup();
+                            EditorMenus::EndLargePopup();
                         }
                     }
 
@@ -1762,14 +1708,15 @@ void ImGuiManager::DrawAssetBrowserWindow()
     }
 
     // 背景の右クリック（アイテム上では開かない）。アイテムの後に呼ぶことで、ホバー判定がこのフレームの結果になる
-    if (ImGui::BeginPopupContextWindow("AssetBackgroundContext",
-                                       ImGuiPopupFlags_MouseButtonRight | ImGuiPopupFlags_NoOpenOverItems))
+    if (EditorMenus::BeginLargePopupContextWindow("AssetBackgroundContext",
+                                                  ImGuiPopupFlags_MouseButtonRight | ImGuiPopupFlags_NoOpenOverItems,
+                                                  kAssetMenuScale))
     {
-        if (ImGui::MenuItem("貼り付け", "Ctrl+V", false, !m_AssetClipboard.empty()))
+        if (EditorMenus::Item(VectorIcons::Icon::Paste, "貼り付け", "Ctrl+V", !m_AssetClipboard.empty()))
         {
             PasteAssetClipboard(m_CurrentAssetDirectory);
         }
-        if (ImGui::MenuItem("すべて選択", "Ctrl+A"))
+        if (EditorMenus::Item(VectorIcons::Icon::SelectAll, "すべて選択", "Ctrl+A"))
         {
             ClearAssetSelection();
             for (const auto& entry : entries)
@@ -1784,7 +1731,7 @@ void ImGuiManager::DrawAssetBrowserWindow()
         }
         ImGui::Separator();
         DrawAssetCreateMenuItems(m_CurrentAssetDirectory);
-        ImGui::EndPopup();
+        EditorMenus::EndLargePopup();
     }
     // 背景へのドロップ：表示中のフォルダへ移動（フォルダセルの上はセル側が優先）
     if (ImGuiWindow* listWindow = ImGui::GetCurrentWindow())
@@ -1900,7 +1847,7 @@ void ImGuiManager::ProcessDroppedFiles()
     }
 }
 
-void ImGuiManager::ImportAssetFile(const filesystem::path& sourcePath)
+void ImGuiManager::ImportAssetFile(const filesystem::path& sourcePath, const filesystem::path& destinationDirectory)
 {
     error_code ec;
     if (!filesystem::exists(sourcePath, ec))
@@ -1908,7 +1855,9 @@ void ImGuiManager::ImportAssetFile(const filesystem::path& sourcePath)
         return;
     }
 
-    filesystem::path destination = m_CurrentAssetDirectory / sourcePath.filename();
+    const filesystem::path& targetDirectory =
+        destinationDirectory.empty() ? m_CurrentAssetDirectory : destinationDirectory;
+    filesystem::path destination = targetDirectory / sourcePath.filename();
     if (filesystem::equivalent(sourcePath, destination, ec))
     {
         return;
@@ -1944,6 +1893,20 @@ void ImGuiManager::CreateAssetFile(const filesystem::path& path)
     if (filesystem::exists(path, ec))
     {
         AddLog("作成スキップ（既に存在）: %s", path.generic_string().c_str());
+        return;
+    }
+
+    if (ScriptSystem::IsUnaBlueprintPath(path))
+    {
+        string error;
+        if (UnaBlueprintWindow::CreateAsset(path, error))
+        {
+            UnaBlueprintWindow::OpenFile(path);
+        }
+        else
+        {
+            AddLog("UNAブループリント作成失敗: %s", error.c_str());
+        }
         return;
     }
 
@@ -2252,69 +2215,143 @@ filesystem::path ImGuiManager::MakeUniqueAssetPath(const filesystem::path& direc
 
 void ImGuiManager::DrawAssetCreateMenuItems(const filesystem::path& directory)
 {
-    error_code ec;
-    if (ImGui::MenuItem("フォルダ"))
+    using VectorIcons::Icon;
+    const auto typeColor = [](const char* extension) {
+        return VectorIcons::ForExtension(extension, false).Color;
+    };
+
+    EditorMenus::Section("フォルダ");
+    if (EditorMenus::Item(Icon::NewFolder, "新規フォルダ"))
     {
-        const filesystem::path path = MakeUniqueAssetPath(directory, "NewFolder", {});
-        if (filesystem::create_directories(path, ec) && !ec)
-        {
-            AddLog("フォルダ作成: %s", PathToUtf8(path).c_str());
-            m_SelectedAssetPath = path;
-        }
-        else
-        {
-            AddLog("フォルダ作成失敗: %s", PathToUtf8(path).c_str());
-        }
-        m_AssetBrowserRescan = true;
+        CreateFolderAsset(directory);
     }
-    ImGui::Separator();
-    if (ImGui::MenuItem("マテリアル"))
+
+    EditorMenus::Section("アセットをインポート");
+    const string importLabel = "インポート先: /" + PathToUtf8(directory.lexically_relative(m_AssetRoot.parent_path()));
+    if (EditorMenus::Item(Icon::Import, importLabel.c_str()))
     {
-        CreateMaterialAsset(directory);
-    }
-    if (ImGui::MenuItem("Niagaraシステム"))
-    {
-        const auto path = MakeUniqueAssetPath(directory, "NewNiagara", ".naiagara");
-        auto system = Niagara::MakeDefaultSystem();
-        string error;
-        if (Niagara::Save(path, system, error))
+        filesystem::path source;
+        if (ProceduralIO::OpenFileDialog(L"すべてのファイル (*.*)\0*.*\0", source))
         {
-            MaterialManager::Registry().Register(path, AssetType::Niagara, error);
-            m_SelectedAssetPath = path;
+            ImportAssetFile(source, directory);
             m_AssetBrowserRescan = true;
-            ShowNiagaraAsset(path);
-        }
-        else
-        {
-            AddLog("Niagara作成失敗: %s", error.c_str());
         }
     }
-    if (ImGui::MenuItem("UNA スクリプト (.una)"))
+
+    EditorMenus::Section("基本アセットを作成");
+    if (EditorMenus::LargeItem("CreateBlueprint", Icon::Blueprint, typeColor(".unabp"), "ブループリント",
+                               "ノードでロジックを組む UNA ブループリントを作成します。"))
     {
-        const auto path = MakeUniqueAssetPath(directory, "NewScript", ".una");
-        string error;
-        if (ScriptSystem::SaveSourceToFile(path, Una::ApiCatalog::MakeDefaultScriptCode(), error))
-        {
-            m_SelectedAssetPath = path;
-            m_AssetBrowserRescan = true;
-            ShowUnaScriptAsset(path);
-        }
-        else
-        {
-            AddLog("UNAスクリプト作成失敗: %s", error.c_str());
-        }
+        CreateBlueprintAsset(directory);
     }
-    if (ImGui::MenuItem("シーン"))
+    if (EditorMenus::LargeItem("CreateScene", Icon::Scene, typeColor(".scene"), "シーン",
+                               "カメラと太陽だけの空のシーンを作成します。"))
     {
         CreateSceneAsset(directory);
     }
-    ImGui::Separator();
-    if (ImGui::MenuItem("空ファイル"))
+    if (EditorMenus::LargeItem("CreateMaterial", Icon::Material, typeColor(".material"), "マテリアル",
+                               "表面の見た目を決めるマテリアルを作成し、マテリアルエディターで開きます。"))
     {
-        const filesystem::path path = MakeUniqueAssetPath(directory, "NewFile", ".txt");
-        CreateAssetFile(path);
+        CreateMaterialAsset(directory);
+    }
+
+    EditorMenus::Section("高度なアセットを作成");
+    if (EditorMenus::Menu(Icon::Niagara, "エフェクト", true, typeColor(".naiagara")))
+    {
+        if (EditorMenus::Item(Icon::Niagara, "Niagara システム", nullptr, true, typeColor(".naiagara")))
+        {
+            CreateNiagaraAsset(directory);
+        }
+        ImGui::EndMenu();
+    }
+    if (EditorMenus::Menu(Icon::Script, "スクリプト", true, typeColor(".una")))
+    {
+        if (EditorMenus::Item(Icon::Script, "UNA スクリプト (.una)", nullptr, true, typeColor(".una")))
+        {
+            CreateUnaScriptAsset(directory);
+        }
+        if (EditorMenus::Item(Icon::Blueprint, "UNA ブループリント (.unabp)", nullptr, true, typeColor(".unabp")))
+        {
+            CreateBlueprintAsset(directory);
+        }
+        ImGui::EndMenu();
+    }
+    if (EditorMenus::Menu(Icon::File, "その他"))
+    {
+        if (EditorMenus::Item(Icon::File, "空のテキストファイル"))
+        {
+            const filesystem::path path = MakeUniqueAssetPath(directory, "NewFile", ".txt");
+            CreateAssetFile(path);
+            m_SelectedAssetPath = path;
+            m_AssetBrowserRescan = true;
+        }
+        ImGui::EndMenu();
+    }
+}
+
+void ImGuiManager::CreateFolderAsset(const filesystem::path& directory)
+{
+    error_code ec;
+    const filesystem::path path = MakeUniqueAssetPath(directory, "NewFolder", {});
+    if (filesystem::create_directories(path, ec) && !ec)
+    {
+        AddLog("フォルダ作成: %s", PathToUtf8(path).c_str());
+        m_SelectedAssetPath = path;
+    }
+    else
+    {
+        AddLog("フォルダ作成失敗: %s", PathToUtf8(path).c_str());
+    }
+    m_AssetBrowserRescan = true;
+}
+
+void ImGuiManager::CreateNiagaraAsset(const filesystem::path& directory)
+{
+    const auto path = MakeUniqueAssetPath(directory, "NewNiagara", ".naiagara");
+    auto system = Niagara::MakeDefaultSystem();
+    string error;
+    if (Niagara::Save(path, system, error))
+    {
+        MaterialManager::Registry().Register(path, AssetType::Niagara, error);
         m_SelectedAssetPath = path;
         m_AssetBrowserRescan = true;
+        ShowNiagaraAsset(path);
+    }
+    else
+    {
+        AddLog("Niagara作成失敗: %s", error.c_str());
+    }
+}
+
+void ImGuiManager::CreateUnaScriptAsset(const filesystem::path& directory)
+{
+    const auto path = MakeUniqueAssetPath(directory, "NewScript", ".una");
+    string error;
+    if (ScriptSystem::SaveSourceToFile(path, Una::ApiCatalog::MakeDefaultScriptCode(), error))
+    {
+        m_SelectedAssetPath = path;
+        m_AssetBrowserRescan = true;
+        ShowUnaScriptAsset(path);
+    }
+    else
+    {
+        AddLog("UNAスクリプト作成失敗: %s", error.c_str());
+    }
+}
+
+void ImGuiManager::CreateBlueprintAsset(const filesystem::path& directory)
+{
+    const auto path = MakeUniqueAssetPath(directory, "NewBlueprint", ".unabp");
+    string error;
+    if (UnaBlueprintWindow::CreateAsset(path, error))
+    {
+        m_SelectedAssetPath = path;
+        m_AssetBrowserRescan = true;
+        UnaBlueprintWindow::OpenFile(path);
+    }
+    else
+    {
+        AddLog("UNAブループリント作成失敗: %s", error.c_str());
     }
 }
 
@@ -2959,6 +2996,11 @@ void ImGuiManager::OpenAssetItem(const filesystem::path& path)
         ShowUnaScriptAsset(path);
         return;
     }
+    if (ScriptSystem::IsUnaBlueprintPath(path))
+    {
+        UnaBlueprintWindow::OpenFile(path);
+        return;
+    }
     if (AssetRegistry::Classify(path) == AssetType::Niagara)
     {
         ShowNiagaraAsset(path);
@@ -3167,6 +3209,11 @@ void ImGuiManager::ShowNiagaraAsset(const filesystem::path& path)
 
 void ImGuiManager::ShowUnaScriptAsset(const filesystem::path& path)
 {
+    // Unity と同じく外部 IDE で開く設定なら Visual Studio 2026 を使う。起動できなければ Code Space で開く
+    if (EditorPreferences::Get().CodeEditor.OpenInVisualStudio && UnaCodeSpaceWindow::OpenInVisualStudio(path))
+    {
+        return;
+    }
     m_ShowUnaCodeSpaceWindow = true;
     UnaCodeSpaceWindow::OpenFile(path);
 }

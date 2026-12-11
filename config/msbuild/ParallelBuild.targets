@@ -93,6 +93,12 @@
       <AdditionalProperties>_RequestedShaderTarget=CompileVirtualGeometryShadersVirtualGeometryOpaqueNoDepthPS</AdditionalProperties>
     </_ParallelShaderProject>
     <_ParallelShaderProject Include="$(MSBuildProjectFullPath)">
+      <AdditionalProperties>_RequestedShaderTarget=CompileVirtualGeometryShadersVirtualGeometryPlainPS</AdditionalProperties>
+    </_ParallelShaderProject>
+    <_ParallelShaderProject Include="$(MSBuildProjectFullPath)">
+      <AdditionalProperties>_RequestedShaderTarget=CompileVirtualGeometryShadersVirtualGeometryPlainNoDepthPS</AdditionalProperties>
+    </_ParallelShaderProject>
+    <_ParallelShaderProject Include="$(MSBuildProjectFullPath)">
       <AdditionalProperties>_RequestedShaderTarget=CompileShadowCacheShaders</AdditionalProperties>
     </_ParallelShaderProject>
     <_ParallelShaderProject Include="$(MSBuildProjectFullPath)">

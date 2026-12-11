@@ -786,7 +786,17 @@ void MaterialManager::SetGraphProgram(AssetHandle handle, const MaterialGraph* g
     {
         compileOptions.PinMask |= pinBit(MaterialOutputPin::OpacityMask);
     }
-    const auto program = MaterialGraphVm::Compile(*source, &MaterialManager::ResolveGraphTexture, compileOptions);
+    // プログラムが読むテクスチャの番号を控える（DXR 反射のテクスチャ表に必要な分だけ並べるため）
+    std::vector<int> graphTextureSlots;
+    const auto resolveAndRecord = [&graphTextureSlots](AssetHandle texture, MaterialSamplerType sampler) {
+        const int slot = MaterialManager::ResolveGraphTexture(texture, sampler);
+        if (slot >= 0 && std::find(graphTextureSlots.begin(), graphTextureSlots.end(), slot) == graphTextureSlots.end())
+        {
+            graphTextureSlots.push_back(slot);
+        }
+        return slot;
+    };
+    const auto program = MaterialGraphVm::Compile(*source, resolveAndRecord, compileOptions);
     if (!program.Success)
     {
         runtime.GraphStatus = program.Error;
@@ -885,6 +895,7 @@ void MaterialManager::SetGraphProgram(AssetHandle handle, const MaterialGraph* g
     }
     TextureManager::UpdateDataTexture(runtime.GraphProgramSrv, 0, std::move(uploadTexels));
     runtime.GraphProgramHash = effectiveHash;
+    runtime.GraphTextureSlots = std::move(graphTextureSlots);
     runtime.GraphHeader = program.Texels[0];
     if (runtime.GraphUsesTime != program.UsesTime)
     {
@@ -925,6 +936,16 @@ bool MaterialManager::GetDynamicEmissionSource(AssetHandle handle, DynamicEmissi
     source.UsesTime = runtime->GraphEmissionUsesTime;
     source.UsesView = runtime->GraphEmissionUsesView;
     return true;
+}
+
+const std::vector<int>* MaterialManager::GetGraphTextureSlots(AssetHandle handle)
+{
+    const auto* runtime = FindRuntime(handle);
+    if (!runtime || !runtime->GraphActive || !runtime->GraphPublished)
+    {
+        return nullptr;
+    }
+    return &runtime->GraphTextureSlots;
 }
 
 bool MaterialManager::GetDynamicOpacitySource(AssetHandle handle, DynamicOpacitySource& source)

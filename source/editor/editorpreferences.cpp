@@ -186,6 +186,194 @@ namespace EditorPreferences
             }
         }
 
+        // ---- コードエディター（UNA Code Space）のフォントと色 ----------------------------
+
+        struct CodeFontSource
+        {
+            const char* Path = nullptr;
+            int FaceIndex = 0;
+            bool NeedsJapaneseFallback = false; // 欧文フォントには日本語フォントを結合する
+        };
+
+        CodeFontSource GetCodeFontSource(CodeFontChoice font)
+        {
+            switch (font)
+            {
+                case CodeFontChoice::Consolas:
+                    return {"C:\\Windows\\Fonts\\consola.ttf", 0, true};
+                case CodeFontChoice::CascadiaMono:
+                    return {"C:\\Windows\\Fonts\\CascadiaMono.ttf", 0, true};
+                case CodeFontChoice::BizUdGothic:
+                    return {"C:\\Windows\\Fonts\\BIZ-UDGothicR.ttc", 0, false}; // face 0 = 等幅の BIZ UDゴシック
+                case CodeFontChoice::MsGothic:
+                    return {"C:\\Windows\\Fonts\\msgothic.ttc", 0, false}; // face 0 = 等幅の MS ゴシック
+                default:
+                    return {};
+            }
+        }
+
+        constexpr int kCodeFontCount = static_cast<int>(CodeFontChoice::Count);
+        ImFont* g_CodeFonts[kCodeFontCount] = {};
+        bool g_CodeFontLoadAttempted[kCodeFontCount] = {};
+
+        // 選択中のコード用フォントを必要になったときに一度だけ読み込む。
+        // ImGui 1.92 の動的フォントアトラスなので、起動後でも NewFrame の前なら追加できる。
+        void EnsureCodeFontLoaded()
+        {
+            const int index = static_cast<int>(g_Settings.CodeEditor.Font);
+            if (index <= 0 || index >= kCodeFontCount || g_CodeFontLoadAttempted[index])
+            {
+                return;
+            }
+            g_CodeFontLoadAttempted[index] = true;
+
+            const CodeFontSource source = GetCodeFontSource(g_Settings.CodeEditor.Font);
+            std::error_code error;
+            if (!source.Path || !std::filesystem::exists(source.Path, error))
+            {
+                return;
+            }
+
+            ImGuiIO& io = ImGui::GetIO();
+            const float size = g_Settings.CodeEditor.FontSize; // 表示時に PushFont でサイズを指定する
+            ImFontConfig config;
+            config.FontNo = source.FaceIndex;
+            config.PixelSnapH = true;
+            ImFont* font = io.Fonts->AddFontFromFileTTF(source.Path, size, &config, io.Fonts->GetGlyphRangesJapanese());
+            if (!font)
+            {
+                return;
+            }
+
+            if (source.NeedsJapaneseFallback)
+            {
+                // コメントや文字列の日本語が「?」にならないよう、日本語フォントを結合する
+                for (FontChoice japanese : {FontChoice::YuGothic, FontChoice::Meiryo, FontChoice::MsGothic})
+                {
+                    int faceIndex = 0;
+                    const char* path = FontPath(japanese, faceIndex);
+                    if (!path || !std::filesystem::exists(path, error))
+                    {
+                        continue;
+                    }
+                    ImFontConfig merge;
+                    merge.FontNo = faceIndex;
+                    merge.MergeMode = true;
+                    merge.PixelSnapH = true;
+                    if (io.Fonts->AddFontFromFileTTF(path, size, &merge, io.Fonts->GetGlyphRangesJapanese()))
+                    {
+                        break;
+                    }
+                }
+            }
+            g_CodeFonts[index] = font;
+        }
+
+        // 設定ファイルのキー・表示名と、CodeEditorSettings の色メンバーの対応表
+        struct CodeColorEntry
+        {
+            const char* Key;
+            const char* Label;
+            ImVec4 CodeEditorSettings::*Member;
+            bool IsSyntaxColor; // シンタックスハイライトをオフにすると使われない色
+        };
+
+        constexpr CodeColorEntry kCodeColors[] = {
+            {"code_text", "文字（通常）", &CodeEditorSettings::Text, false},
+            {"code_background", "背景", &CodeEditorSettings::Background, false},
+            {"code_line_number", "行番号", &CodeEditorSettings::LineNumber, false},
+            {"code_current_line_number", "行番号（カーソル行）", &CodeEditorSettings::CurrentLineNumber, false},
+            {"code_keyword", "キーワード", &CodeEditorSettings::Keyword, true},
+            {"code_control_flow", "制御構文（if / for / return）", &CodeEditorSettings::ControlFlow, true},
+            {"code_type", "型・名前空間", &CodeEditorSettings::Type, true},
+            {"code_function", "関数呼び出し", &CodeEditorSettings::Function, true},
+            {"code_member", "メンバー（.xxx / self）", &CodeEditorSettings::Member, true},
+            {"code_number", "数値", &CodeEditorSettings::Number, true},
+            {"code_string", "文字列", &CodeEditorSettings::String, true},
+            {"code_comment", "コメント", &CodeEditorSettings::Comment, true},
+            {"code_attribute", "属性（@editable など）", &CodeEditorSettings::Attribute, true},
+        };
+
+        bool ParseColor(const std::string& value, ImVec4& outColor)
+        {
+            float r = 0.0f, g = 0.0f, b = 0.0f, a = 1.0f;
+            const int count = sscanf_s(value.c_str(), "%f,%f,%f,%f", &r, &g, &b, &a);
+            if (count < 3)
+            {
+                return false;
+            }
+            outColor = ImVec4(r, g, b, count >= 4 ? a : 1.0f);
+            return true;
+        }
+
+        // コードエディターのキーなら読み込んで true を返す
+        bool ParseCodeEditorKey(const std::string& key, const std::string& value)
+        {
+            auto& code = g_Settings.CodeEditor;
+            if (key == "code_font")
+            {
+                code.Font = static_cast<CodeFontChoice>(atoi(value.c_str()));
+                return true;
+            }
+            if (key == "code_font_size")
+            {
+                code.FontSize = strtof(value.c_str(), nullptr);
+                return true;
+            }
+            if (key == "code_syntax_highlight")
+            {
+                code.SyntaxHighlight = (value == "1" || value == "true");
+                return true;
+            }
+            if (key == "code_open_in_visual_studio")
+            {
+                code.OpenInVisualStudio = (value == "1" || value == "true");
+                return true;
+            }
+            for (const auto& entry : kCodeColors)
+            {
+                if (key == entry.Key)
+                {
+                    ParseColor(value, code.*entry.Member);
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        void SerializeCodeEditor(std::ostringstream& out)
+        {
+            const auto& code = g_Settings.CodeEditor;
+            out << "code_font=" << static_cast<int>(code.Font) << "\n";
+            out << "code_font_size=" << code.FontSize << "\n";
+            out << "code_syntax_highlight=" << (code.SyntaxHighlight ? 1 : 0) << "\n";
+            out << "code_open_in_visual_studio=" << (code.OpenInVisualStudio ? 1 : 0) << "\n";
+            for (const auto& entry : kCodeColors)
+            {
+                const ImVec4& color = code.*entry.Member;
+                out << entry.Key << "=" << color.x << "," << color.y << "," << color.z << "," << color.w << "\n";
+            }
+        }
+
+        void SanitizeCodeEditor()
+        {
+            auto& code = g_Settings.CodeEditor;
+            if (static_cast<int>(code.Font) < 0 || code.Font >= CodeFontChoice::Count)
+            {
+                code.Font = CodeFontChoice::EditorFont;
+            }
+            code.FontSize = std::isfinite(code.FontSize) ? std::clamp(code.FontSize, 10.0f, 40.0f) : 16.0f;
+            for (const auto& entry : kCodeColors)
+            {
+                ImVec4& color = code.*entry.Member;
+                for (float* channel : {&color.x, &color.y, &color.z})
+                {
+                    *channel = std::isfinite(*channel) ? std::clamp(*channel, 0.0f, 1.0f) : 1.0f;
+                }
+                color.w = 1.0f;
+            }
+        }
+
         std::string Serialize()
         {
             const auto& s = g_Settings;
@@ -225,6 +413,7 @@ namespace EditorPreferences
             out << "snap_t_step=" << s.Snap.TranslateStep << "\n";
             out << "snap_r_step=" << s.Snap.RotateStep << "\n";
             out << "snap_s_step=" << s.Snap.ScaleStep << "\n";
+            SerializeCodeEditor(out);
             return out.str();
         }
 
@@ -273,6 +462,7 @@ namespace EditorPreferences
                 *channel = std::clamp(*channel, 0.0f, 1.0f);
             }
             s.Accent.w = 1.0f;
+            SanitizeCodeEditor();
         }
 
         bool SnapStepCombo(const char* label, float& value, const float* steps, int count, const char* format)
@@ -339,6 +529,35 @@ namespace EditorPreferences
             default:
                 return "?";
         }
+    }
+
+    const char* CodeFontName(CodeFontChoice font)
+    {
+        switch (font)
+        {
+            case CodeFontChoice::EditorFont:
+                return "エディターと同じフォント";
+            case CodeFontChoice::Consolas:
+                return "Consolas（等幅・日本語は結合）";
+            case CodeFontChoice::CascadiaMono:
+                return "Cascadia Mono（等幅・日本語は結合）";
+            case CodeFontChoice::BizUdGothic:
+                return "BIZ UDゴシック（等幅）";
+            case CodeFontChoice::MsGothic:
+                return "MS ゴシック（等幅）";
+            default:
+                return "?";
+        }
+    }
+
+    ImFont* CodeEditorFont()
+    {
+        const int index = static_cast<int>(g_Settings.CodeEditor.Font);
+        if (index <= 0 || index >= kCodeFontCount)
+        {
+            return nullptr;
+        }
+        return g_CodeFonts[index];
     }
 
     void Load()
@@ -433,6 +652,8 @@ namespace EditorPreferences
                     s.Snap.RotateStep = ParseFloat(value, s.Snap.RotateStep);
                 else if (key == "snap_s_step")
                     s.Snap.ScaleStep = ParseFloat(value, s.Snap.ScaleStep);
+                else
+                    ParseCodeEditorKey(key, value);
             }
         }
         Sanitize();
@@ -540,6 +761,8 @@ namespace EditorPreferences
 
     void ApplyPending()
     {
+        // コード用フォントの切り替えは再起動せずに反映する（未読み込みのときだけ追加する）
+        EnsureCodeFontLoaded();
         if (g_StyleDirty)
         {
             ApplyNow();
@@ -1032,6 +1255,11 @@ namespace EditorPreferences
                 ImGui::Checkbox("コンテンツブラウザ: 付属ファイル（.graph.json など）を隠す", &s.AssetHideCompanions);
                 ImGui::EndTabItem();
             }
+            if (ImGui::BeginTabItem("コードエディター"))
+            {
+                DrawCodeEditorSettingsContent();
+                ImGui::EndTabItem();
+            }
             if (ImGui::BeginTabItem("編集"))
             {
                 ImGui::SetNextItemWidth(220.0f);
@@ -1074,6 +1302,70 @@ namespace EditorPreferences
         if (styleChanged)
         {
             MarkStyleDirty();
+        }
+    }
+
+    void DrawCodeEditorSettingsContent()
+    {
+        auto& code = g_Settings.CodeEditor;
+        const float itemWidth = 260.0f;
+
+        ImGui::SeparatorText("フォント");
+        ImGui::SetNextItemWidth(itemWidth);
+        if (ImGui::BeginCombo("フォント##CodeFont", CodeFontName(code.Font)))
+        {
+            for (int i = 0; i < kCodeFontCount; ++i)
+            {
+                const auto choice = static_cast<CodeFontChoice>(i);
+                if (ImGui::Selectable(CodeFontName(choice), code.Font == choice))
+                {
+                    code.Font = choice;
+                }
+            }
+            ImGui::EndCombo();
+        }
+        if (code.Font != CodeFontChoice::EditorFont && g_CodeFontLoadAttempted[static_cast<int>(code.Font)] &&
+            !CodeEditorFont())
+        {
+            ImGui::TextColored(Warning(), "このフォントが見つからないため、エディターのフォントで表示しています");
+        }
+        ImGui::SetNextItemWidth(itemWidth);
+        ImGui::SliderFloat("文字サイズ##CodeFontSize", &code.FontSize, 10.0f, 40.0f, "%.0f px",
+                           ImGuiSliderFlags_AlwaysClamp);
+
+        ImGui::SeparatorText("色");
+        const ImGuiColorEditFlags colorFlags = ImGuiColorEditFlags_NoInputs | ImGuiColorEditFlags_NoAlpha;
+        for (const auto& entry : kCodeColors)
+        {
+            if (entry.IsSyntaxColor)
+            {
+                continue;
+            }
+            ImGui::ColorEdit3(entry.Label, &(code.*entry.Member).x, colorFlags);
+        }
+
+        ImGui::SeparatorText("シンタックスハイライト");
+        ImGui::Checkbox("種類ごとに色分けする", &code.SyntaxHighlight);
+        ImGui::SetItemTooltip("オフにすると、すべての文字を「文字（通常）」の色で表示します");
+        ImGui::BeginDisabled(!code.SyntaxHighlight);
+        for (const auto& entry : kCodeColors)
+        {
+            if (entry.IsSyntaxColor)
+            {
+                ImGui::ColorEdit3(entry.Label, &(code.*entry.Member).x, colorFlags);
+            }
+        }
+        ImGui::EndDisabled();
+
+        ImGui::SeparatorText("外部エディター");
+        ImGui::Checkbox("UNA スクリプトを Visual Studio 2026 で開く", &code.OpenInVisualStudio);
+        ImGui::SetItemTooltip("コンテンツブラウザで .una をダブルクリックしたときに Visual Studio 2026 で開きます。\n"
+                              "Visual Studio が見つからないときは UNA Code Space で開きます");
+
+        ImGui::Spacing();
+        if (ImGui::Button("コードエディターの設定を既定に戻す"))
+        {
+            code = CodeEditorSettings{};
         }
     }
 } // namespace EditorPreferences

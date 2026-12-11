@@ -403,6 +403,16 @@ float2 DisplacementPlaneOcclusion(float2 uv, float2 duvdx, float2 duvdy, Sampler
 // （セルごとのアフィン変換と重み）を通すので、低い周波数では高さマップ・頂点の形と一致する。
 // 1 セルあたり 3 回（中心と u・v 方向の前進差分）評価する。重みが 0 のセルは評価しない。
 // VM インタープリターまたは変位細部専用シェーダー（MG_SPECIALIZED_DETAIL_FILE）が使えるときに有効。
+#ifdef DISPLACEMENT_REALTIME_QUAD_SHARING
+// 2x2 クアッドのどれかのレーン（ヘルパーレーンを含む）で value が真か。結果はクアッド内で揃う。
+// 式の評価が無い版（マテリアルの専用シェーダー）でも、チャンク Plane のセル選び（DeferredPS）が使うので下の #if の外に置く
+bool DisplacementQuadAny(bool value)
+{
+    const uint flag = value ? 1u : 0u;
+    return (flag | QuadReadAcrossX(flag) | QuadReadAcrossY(flag) | QuadReadAcrossDiagonal(flag)) != 0u;
+}
+#endif
+
 #if defined(MATERIAL_GRAPH_VM_INCLUDED) && \
     (!defined(MG_SPECIALIZED_PROGRAM_FILE) || defined(MG_SPECIALIZED_DETAIL_FILE)) && \
     !defined(MG_VM_STANDALONE)
@@ -487,13 +497,6 @@ float2 DisplacementRealtimeCellGradient(uint programSlot, float2 origin, float s
 }
 
 #ifdef DISPLACEMENT_REALTIME_QUAD_SHARING
-// 2x2 クアッドのどれかのレーン（ヘルパーレーンを含む）で value が真か。結果はクアッド内で揃う
-bool DisplacementQuadAny(bool value)
-{
-    const uint flag = value ? 1u : 0u;
-    return (flag | QuadReadAcrossX(flag) | QuadReadAcrossY(flag) | QuadReadAcrossDiagonal(flag)) != 0u;
-}
-
 // 2x2 クアッドの 4 レーンが同じセルを指しているか。結果はクアッド内で揃う
 bool DisplacementQuadSameCell(int2 cell)
 {

@@ -1,0 +1,95 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "UNA",
+  "scopeName": "source.una",
+  "fileTypes": [ "una" ],
+  "patterns": [
+    { "include": "#comments" },
+    { "include": "#strings" },
+    { "include": "#attributes" },
+    { "include": "#numbers" },
+    { "include": "#keywords" },
+    { "include": "#namespaces" },
+    { "include": "#types" },
+    { "include": "#builtins" },
+    { "include": "#functions" },
+    { "include": "#members" },
+    { "include": "#operators" }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        { "name": "comment.line.double-slash.una", "match": "//.*$" },
+        { "name": "comment.block.una", "begin": "/\\*", "end": "\\*/" }
+      ]
+    },
+    "strings": {
+      "name": "string.quoted.double.una",
+      "begin": "\"",
+      "end": "\"",
+      "patterns": [
+        { "name": "constant.character.escape.una", "match": "\\\\." }
+      ]
+    },
+    "attributes": {
+      "name": "entity.other.attribute-name.una",
+      "match": "@[A-Za-z_][A-Za-z0-9_]*"
+    },
+    "numbers": {
+      "name": "constant.numeric.una",
+      "match": "\\b(?:0[xX][0-9A-Fa-f]+|[0-9]+\\.?[0-9]*(?:[eE][+-]?[0-9]+)?[fF]?|\\.[0-9]+(?:[eE][+-]?[0-9]+)?[fF]?)\\b"
+    },
+    "keywords": {
+      "patterns": [
+        {
+          "name": "keyword.control.una",
+          "match": "\\b(?:if|else|for|while|switch|case|default|break|continue|return)\\b"
+        },
+        {
+          "name": "storage.modifier.una",
+          "match": "\\b(?:auto|const|public|private|class|struct)\\b"
+        },
+        {
+          "name": "constant.language.una",
+          "match": "\\b(?:true|false|null|nullptr)\\b"
+        }
+      ]
+    },
+    "types": {
+      "patterns": [
+        {
+          "name": "storage.type.una",
+          "match": "\\b(?:void|bool|int|float|float2|float3|float4|string|Entity)\\b"
+        },
+        {
+          "name": "entity.name.type.una",
+          "match": "\\b(?:Transform|Physics|Light|Material|Camera|Move|AnimationModel)\\b"
+        }
+      ]
+    },
+    "namespaces": {
+      "name": "entity.name.namespace.una",
+      "match": "\\b(?:Input|World|Math|Debug|Key|Time|Random|Physics|Audio)\\b(?=\\s*::)"
+    },
+    "builtins": {
+      "name": "variable.language.una",
+      "match": "\\b(?:self|transform)\\b"
+    },
+    "functions": {
+      "match": "\\b([A-Za-z_][A-Za-z0-9_]*)\\s*(?=\\(|<[A-Za-z_][A-Za-z0-9_]*>\\s*\\()",
+      "captures": {
+        "1": { "name": "entity.name.function.una" }
+      }
+    },
+    "members": {
+      "match": "\\.([A-Za-z_][A-Za-z0-9_]*)",
+      "captures": {
+        "1": { "name": "variable.other.member.una" }
+      }
+    },
+    "operators": {
+      "name": "keyword.operator.una",
+      "match": "::|\\+\\+|--|[+\\-*/%]=?|==|!=|<=|>=|&&|\\|\\||[=!<>]"
+    }
+  }
+}

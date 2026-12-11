@@ -1,5 +1,8 @@
 #pragma once
 #include "graphvisuals.h"
+#include "editorvectoricons.h"
+#include "editormenus.h"
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -16,6 +19,29 @@ namespace GraphUI
     inline const ImVec4 kWarningColor{0.98f, 0.78f, 0.25f, 1.0f};
     inline const ImVec4 kErrorColor{1.0f, 0.42f, 0.36f, 1.0f};
     inline const ImVec4 kSaveAccentColor{0.16f, 0.38f, 0.66f, 0.85f};
+
+    // ============================================================ ズームしても文字をくっきり描く
+    // ノードエディターはキャンバスを頂点の拡大で描くので、そのままでは等倍で作ったグリフを引き伸ばした
+    // ぼやけた文字になる。ImGui 1.92 の動的フォントで、拡大率に合わせた密度でグリフを作り直す。
+    // Nodes::Begin の後（と Resume の後）に SetCanvasFontDensity(CanvasFontDensity())、
+    // Suspend / End の後に SetCanvasFontDensity(1.0f) を呼ぶ（画面座標のポップアップは等倍に戻す）。
+    inline float CanvasFontDensity()
+    {
+        // GetCurrentZoom は「1 画面画素あたりのキャンバス単位」（1 未満 = 拡大表示）なので、拡大率はその逆数。
+        // 少しずつ変わるズームのたびにアトラスへ新しい大きさを焼かないよう、1/4 刻みに丸める
+        const float zoom = Nodes::GetCurrentZoom();
+        const float magnification = std::isfinite(zoom) && zoom > 1e-4f ? 1.0f / zoom : 1.0f;
+        return std::clamp(std::ceil(magnification * 4.0f) / 4.0f, 1.0f, 4.0f);
+    }
+
+    inline void SetCanvasFontDensity(float density)
+    {
+#if defined(IMGUI_VERSION_NUM) && IMGUI_VERSION_NUM >= 19200
+        ImGui::SetFontRasterizerDensity(density);
+#else
+        (void)density;
+#endif
+    }
 
     // ============================================================ ツールバー
     // フラットなボタン（ホバー時だけ背景を出す）と詰めた余白。スコープを抜けると元に戻る
@@ -72,6 +98,54 @@ namespace GraphUI
         if (accent)
         {
             ImGui::PopStyleColor();
+        }
+        return pressed;
+    }
+
+    // UE5 のアセットエディターと同じ「アイコン + 文字」のツールバーボタン。text が空ならアイコンだけの正方形
+    //  accent：背景を付けて目立たせる（未保存の保存など）
+    //  iconColor：0 なら文字と同じ色。badge：0 以外ならアイコン右下に状態の丸印（UE のコンパイル状態）
+    inline bool IconButton(const char* id, VectorIcons::Icon icon, const char* text, bool accent = false,
+                           ImU32 iconColor = 0, ImU32 badge = 0, const ImVec4& accentColor = kSaveAccentColor)
+    {
+        const ImGuiStyle& style = ImGui::GetStyle();
+        const float iconSize = ImGui::GetTextLineHeight();
+        const bool hasText = text && text[0] != '\0';
+        const float textWidth = hasText ? ImGui::CalcTextSize(text).x : 0.0f;
+        const float width = style.FramePadding.x * 2.0f + iconSize + (hasText ? 5.0f + textWidth : 0.0f);
+        const ImVec2 min = ImGui::GetCursorScreenPos();
+        if (accent)
+        {
+            ImGui::PushStyleColor(ImGuiCol_Button, accentColor);
+        }
+        ImGui::PushID(id);
+        const bool pressed = ImGui::Button("##IconButton", ImVec2(width, ImGui::GetFrameHeight()));
+        ImGui::PopID();
+        if (accent)
+        {
+            ImGui::PopStyleColor();
+        }
+        // 文字色は無効状態（BeginDisabled）の半透明も反映される
+        ImDrawList* draw = ImGui::GetWindowDrawList();
+        const ImU32 textColor = ImGui::GetColorU32(ImGuiCol_Text);
+        ImU32 resolvedIcon = textColor;
+        if (iconColor != 0)
+        {
+            ImVec4 tinted = ImGui::ColorConvertU32ToFloat4(iconColor);
+            tinted.w *= style.Alpha;
+            resolvedIcon = ImGui::ColorConvertFloat4ToU32(tinted);
+        }
+        const ImVec2 iconMin(min.x + style.FramePadding.x, min.y + style.FramePadding.y);
+        VectorIcons::Draw(draw, iconMin, iconSize, icon, resolvedIcon);
+        if (badge != 0)
+        {
+            const ImVec2 center(iconMin.x + iconSize - 1.0f, iconMin.y + iconSize - 1.0f);
+            draw->AddCircleFilled(center, iconSize * 0.24f, ImGui::GetColorU32(ImGuiCol_WindowBg), 12);
+            draw->AddCircleFilled(center, iconSize * 0.17f, badge, 12);
+        }
+        if (hasText)
+        {
+            draw->AddText(ImVec2(iconMin.x + iconSize + 5.0f, min.y + style.FramePadding.y), textColor, text);
         }
         return pressed;
     }
@@ -424,7 +498,9 @@ namespace GraphUI
                 {
                     continue;
                 }
-                const bool picked = ImGui::MenuItem(definition.Name, GraphVisuals::Category(definition.Kind).Name);
+                const auto& category = GraphVisuals::Category(definition.Kind);
+                const bool picked = EditorMenus::MenuItem(VectorIcons::Icon::Node, definition.Name, category.Name,
+                                                          false, true, category.Color);
                 if (picked || (enter && first))
                 {
                     chosen = definition.Kind;
@@ -452,16 +528,28 @@ namespace GraphUI
                 categories.push_back(name);
             }
         }
+        EditorMenus::Section("すべてのノード");
         for (const char* category : categories)
         {
-            if (!ImGui::BeginMenu(category))
+            // カテゴリの色（UE のノードの見出しの色）をアイコンに付ける
+            ImU32 categoryColor = 0;
+            for (const auto& definition : MaterialGraph::Definitions())
+            {
+                if (allowed(definition.Kind) && strcmp(GraphVisuals::Category(definition.Kind).Name, category) == 0)
+                {
+                    categoryColor = GraphVisuals::Category(definition.Kind).Color;
+                    break;
+                }
+            }
+            if (!EditorMenus::Menu(VectorIcons::Icon::Node, category, true, categoryColor))
             {
                 continue;
             }
             for (const auto& definition : MaterialGraph::Definitions())
             {
                 if (allowed(definition.Kind) && strcmp(GraphVisuals::Category(definition.Kind).Name, category) == 0 &&
-                    ImGui::MenuItem(definition.Name))
+                    EditorMenus::MenuItem(VectorIcons::Icon::Node, definition.Name, nullptr, false, true,
+                                          categoryColor))
                 {
                     chosen = definition.Kind;
                     ImGui::EndMenu();

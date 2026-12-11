@@ -32,8 +32,13 @@ namespace
     constexpr D3D12_RESOURCE_STATES kNoiseRead =
         D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
     // 反射用の雲パノラマ（八面体マップ）の 1 辺。CloudPanorama.hlsli の kCloudPanoramaSize と一致させる。
-    // 512 で上半球の 1 テクセルが約 0.4 度。1 フレームで 2×2 のうち 1 テクセルだけ更新する（CloudPanoramaPS）。
-    constexpr UINT kPanoramaSize = 512;
+    // 384 で上半球の 1 テクセルが約 0.5 度。毎フレーム全テクセルを作り直す（CloudPanoramaPS）。
+    // 以前は 512 を 2×2 のうち 1 テクセルずつ更新していたが、風で速く動く雲では隣のテクセルの時刻がずれ、
+    // 反射の雲の縁が櫛状の縞になっていた。
+    constexpr UINT kPanoramaSize = 384;
+    // パノラマの前フレームの値に新しい結果を混ぜる割合。ステップ開始位置のずらしをフレームごとに変えて
+    // ノイズを均す。0.5 なら古い値は数フレームで消えるので、速く動く雲でも尾を引かない。
+    constexpr float kPanoramaBlend = 0.5f;
     constexpr DXGI_FORMAT kPanoramaFormat = DXGI_FORMAT_R16G16B16A16_FLOAT;
 
     struct LayerConstants
@@ -187,6 +192,9 @@ namespace
     // 反射用の雲パノラマ。Render が書き、次フレームの RayReflections が読む（同じキューで順に実行される）。
     // 描画の間以外は kNoiseRead（ピクセル・非ピクセルの両シェーダーから読める状態）に置く。
     ComPtr<ID3D12Resource> g_Panorama;
+    // 反射のパノラマ参照の視差補正に使う雲の代表高度（最も低い有効な層。直近の定数から求める）
+    float g_ReflectionCloudHeight = 0.0f;
+    bool g_ReflectionCloudHeightValid = false;
     ComPtr<ID3D12DescriptorHeap> g_PanoramaRtvHeap;
     bool g_PanoramaNeedsClear = false;
     // 直近の Render でパノラマを更新したか。雲を描かなかったフレームの後は反射に古い雲を出さない。
@@ -316,6 +324,16 @@ namespace
         desc.SampleMask = UINT_MAX;
         desc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
         const bool composite = pass == CloudPass::Composite;
+        if (pass == CloudPass::Panorama)
+        {
+            // 結果 = 新しい値 × 係数 + 前の値 × (1 - 係数)。係数は描画時の OMSetBlendFactor で渡す
+            auto& blend = desc.BlendState.RenderTarget[0];
+            blend.BlendEnable = TRUE;
+            blend.SrcBlend = D3D12_BLEND_BLEND_FACTOR;
+            blend.DestBlend = D3D12_BLEND_INV_BLEND_FACTOR;
+            blend.SrcBlendAlpha = D3D12_BLEND_BLEND_FACTOR;
+            blend.DestBlendAlpha = D3D12_BLEND_INV_BLEND_FACTOR;
+        }
         desc.NumRenderTargets = pass == CloudPass::Raymarch ? 2 : 1;
         desc.RTVFormats[0] = format;
         if (pass == CloudPass::Raymarch)
@@ -1079,6 +1097,23 @@ void CloudRenderer::PrepareLighting(ID3D12GraphicsCommandList* commands, UINT fr
     }
     FillTemporalConstants(constants, index, cloudWidth, cloudHeight);
     memcpy(g_Mapped + index * kConstantStride, &constants, sizeof(constants));
+    // 反射から見える雲の輪郭は、主に最も低い層の下側。層の底から厚さの 1/4 を代表高度にする。
+    g_ReflectionCloudHeightValid = false;
+    float lowestBottom = 0.0f;
+    const UINT layerCount = (std::min)(constants.Quality.w, static_cast<UINT>(CloudSettings::MaxLayers));
+    for (UINT layerIndex = 0; layerIndex < (std::max)(layerCount, 1u); ++layerIndex)
+    {
+        const XMFLOAT4& layer = layerIndex == 0 ? constants.Layer : constants.AdditionalLayers[layerIndex - 1].Layer;
+        const bool enabled = layer.z > 0.0f && layer.w > 0.0f && layer.y > layer.x;
+        if (!enabled || (g_ReflectionCloudHeightValid && layer.x >= lowestBottom))
+        {
+            continue;
+        }
+        lowestBottom = layer.x;
+        g_ReflectionCloudHeight = layer.x + (layer.y - layer.x) * 0.25f;
+        g_ReflectionCloudHeightValid = true;
+    }
+    g_ReflectionCloudHeightValid = g_ReflectionCloudHeightValid && cloudsEnabled;
 }
 
 D3D12_GPU_VIRTUAL_ADDRESS CloudRenderer::CopyFogResources(ID3D12Device* device, D3D12_CPU_DESCRIPTOR_HANDLE destination,
@@ -1099,6 +1134,12 @@ D3D12_GPU_VIRTUAL_ADDRESS CloudRenderer::CopyFogResources(ID3D12Device* device, 
         destination.ptr += increment;
     }
     return g_Constants ? g_Constants->GetGPUVirtualAddress() + (frameIndex % kFrames) * kConstantStride : 0;
+}
+
+bool CloudRenderer::GetReflectionCloudHeight(float& height)
+{
+    height = g_ReflectionCloudHeight;
+    return g_ReflectionCloudHeightValid;
 }
 
 void CloudRenderer::WriteReflectionPanoramaSrv(ID3D12Device* device, D3D12_CPU_DESCRIPTOR_HANDLE destination)
@@ -1150,6 +1191,7 @@ void CloudRenderer::Render(ID3D12GraphicsCommandList* commands, UINT frameIndex,
                            D3D12_CPU_DESCRIPTOR_HANDLE sceneRtv, DXGI_FORMAT sceneFormat)
 {
     g_RenderedValid = false;
+    const bool panoramaHistory = g_PanoramaValid; // 前フレームのパノラマが今も使える値か
     g_PanoramaValid = false; // 下の描画で更新できたときだけ立て直す
     if (!g_Available || !CloudsEnabled() || !commands || !width || !height || !camera || !light || !g_RtvStart.ptr)
     {
@@ -1221,12 +1263,16 @@ void CloudRenderer::Render(ID3D12GraphicsCommandList* commands, UINT frameIndex,
         RenderProfiler::ScopedEvent profile("Cloud Reflection Panorama", commands);
         Transition(commands, g_Panorama.Get(), kNoiseRead, D3D12_RESOURCE_STATE_RENDER_TARGET);
         const D3D12_CPU_DESCRIPTOR_HANDLE target = g_PanoramaRtvHeap->GetCPUDescriptorHandleForHeapStart();
+        // 前の値が無い・古いときは混ぜずに上書きする
+        const float blend = panoramaHistory && !g_PanoramaNeedsClear ? kPanoramaBlend : 1.0f;
         if (g_PanoramaNeedsClear)
         {
             const float transparent[4] = {0.0f, 0.0f, 0.0f, 0.0f};
             commands->ClearRenderTargetView(target, transparent, 0, nullptr);
             g_PanoramaNeedsClear = false;
         }
+        const float blendFactor[4] = {blend, blend, blend, blend};
+        commands->OMSetBlendFactor(blendFactor);
         commands->OMSetRenderTargets(1, &target, FALSE, nullptr);
         const CD3DX12_VIEWPORT viewport(0.0f, 0.0f, static_cast<float>(kPanoramaSize), static_cast<float>(kPanoramaSize));
         const CD3DX12_RECT scissor(0, 0, kPanoramaSize, kPanoramaSize);
@@ -1234,6 +1280,8 @@ void CloudRenderer::Render(ID3D12GraphicsCommandList* commands, UINT frameIndex,
         commands->RSSetScissorRects(1, &scissor);
         commands->SetPipelineState(g_PanoramaPso.Get());
         commands->DrawInstanced(3, 1, 0, 0);
+        const float defaultBlendFactor[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+        commands->OMSetBlendFactor(defaultBlendFactor);
         Transition(commands, g_Panorama.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, kNoiseRead);
         g_PanoramaValid = true;
     }

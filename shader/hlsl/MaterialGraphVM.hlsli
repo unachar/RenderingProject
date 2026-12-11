@@ -23,6 +23,19 @@
 //  MG_VM_CAMERA_DISTANCE(input) … Camera Distance / Distance Fade の距離（既定は |WorldPos - CameraPos|）
 //  MG_VM_PIXEL_DEPTH(input)     … Pixel Depth（既定は View 行列での z）
 //  ※ 発光の動的ベイク（MaterialGraphGpuCS のモード 5）が、オブジェクトと実カメラの関係を渡すのに使う
+//  MG_VM_VIEW_MATRIX                          … ビュー行列（既定は common.hlsl の View）
+//  MG_VM_CLIP_POSITION(worldPos)              … クリップ座標（既定は View → Projection）
+//  MG_VM_VIEW_DIRECTION(worldPos, cameraPos)   … 視線方向（既定は SurfaceViewDirectionCommon）
+//  ※ 反射の二次ヒット（RayReflectionsCS）は b0 の定数を持たないので、反射用のカメラに差し替える
+#ifndef MG_VM_VIEW_MATRIX
+#define MG_VM_VIEW_MATRIX View
+#endif
+#ifndef MG_VM_CLIP_POSITION
+#define MG_VM_CLIP_POSITION(worldPos) mul(mul(float4((worldPos), 1), View), Projection)
+#endif
+#ifndef MG_VM_VIEW_DIRECTION
+#define MG_VM_VIEW_DIRECTION(worldPos, cameraPos) SurfaceViewDirectionCommon(worldPos, cameraPos)
+#endif
 #ifndef MG_VM_ROW
 #define MG_VM_ROW 0
 #endif
@@ -134,7 +147,11 @@ struct MaterialGraphVmOutput
 // マテリアルのテクスチャ表にあるプログラムの番号 + 1（0 = 描画時評価なし）。AssetTextures.w の bit 16-25
 uint MaterialGraphProgramSlot(AssetMaterialParameters material)
 {
+#ifdef MG_GRAPH_DISABLED
+    return 0u; // グラフの無いマテリアル専用の PS（VirtualGeometryPlainPS）：VM の評価をコンパイル時に消す
+#else
     return material.Surface.z > 0.5f ? ((material.Textures.w >> 16u) & 1023u) : 0u;
+#endif
 }
 #endif
 
@@ -428,7 +445,7 @@ float4 MGVM_HexSample(uint heap, float2 uv, SamplerState s, uint seed, float ran
 // ソリッド（3 方向投影）の向き：座標と同じ空間の法線を使う（オブジェクト空間なら回しても模様が付いてくる）。n_local ∝ n_world · Mᵀ
 #define MGVM_DECLARE_CONTEXT(WORLD_SOLID)                                                                     \
     float3 normal = SafeNormalizeCommon(input.Normal, float3(0, 1, 0));                                       \
-    float3 viewDirection = SurfaceViewDirectionCommon(input.WorldPos, input.CameraPos);                       \
+    float3 viewDirection = MG_VM_VIEW_DIRECTION(input.WorldPos, input.CameraPos);                            \
     float3 localPos = MaterialGraphObjectPosition(input.WorldPos, input.ObjectToWorld);                       \
     float3 objectScale = float3(length(input.ObjectToWorld[0].xyz), length(input.ObjectToWorld[1].xyz),       \
                                 length(input.ObjectToWorld[2].xyz));                                          \
@@ -500,7 +517,7 @@ MaterialGraphVmOutput EvaluateMaterialGraphVmInterpreter(uint programSlot, Mater
     const uint headerFlags = (uint)header.w;
     const bool hasContextFlags = (headerFlags & 8u) != 0u;
     const float3 normal = SafeNormalizeCommon(input.Normal, float3(0, 1, 0));
-    const float3 viewDirection = SurfaceViewDirectionCommon(input.WorldPos, input.CameraPos);
+    const float3 viewDirection = MG_VM_VIEW_DIRECTION(input.WorldPos, input.CameraPos);
     const bool worldSolid = (headerFlags & 2u) != 0u;
     float3 localPos = float3(0, 0, 0);
     [branch] if (!hasContextFlags || (headerFlags & 16u) != 0u)

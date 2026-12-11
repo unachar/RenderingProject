@@ -332,12 +332,12 @@ namespace GraphVisuals
         ImGui::PopStyleColor();
     }
 
-    // グラフエディタの配色（暗めの背景に控えめな方眼、黒い細枠のノード、オレンジの選択枠）
+    // グラフエディタの配色（UE5 と同じく、暗い背景に背景より少し明るい細い方眼、黒い細枠のノード、オレンジの選択枠）
     inline void PushCanvasStyle()
     {
         namespace Nodes = ax::NodeEditor;
-        Nodes::PushStyleColor(Nodes::StyleColor_Bg, {0.112f, 0.112f, 0.116f, 1.0f});
-        Nodes::PushStyleColor(Nodes::StyleColor_Grid, {0, 0, 0, 0.13f});
+        Nodes::PushStyleColor(Nodes::StyleColor_Bg, {0.088f, 0.088f, 0.092f, 1.0f});
+        Nodes::PushStyleColor(Nodes::StyleColor_Grid, {1.0f, 1.0f, 1.0f, 0.05f});
         Nodes::PushStyleColor(Nodes::StyleColor_NodeBg, {0.075f, 0.075f, 0.075f, 0.94f});
         Nodes::PushStyleColor(Nodes::StyleColor_NodeBorder, {0, 0, 0, 1.0f});
         Nodes::PushStyleColor(Nodes::StyleColor_HovNodeBorder, {0.75f, 0.75f, 0.75f, 0.55f});

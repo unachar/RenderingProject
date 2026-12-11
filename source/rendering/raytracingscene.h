@@ -53,6 +53,16 @@ struct RaytracingGeometry
     float ParallaxDepth = 0.0f;
     std::array<ProcStudio::TextureGpuParams, 3> Noise{};
     float NoiseNormalScale = 1.0f;
+    // マテリアルグラフの描画時評価（反射の二次ヒットで、ラスターと同じ VM を評価する）。
+    // GraphProgramID はプログラムのデータテクスチャの SRV 番号（-1 = なし）。
+    // 範囲と乱数の種はラスターの ObjectBoundsCenter / ObjectBoundsExtents と同じ値。
+    int GraphProgramID = -1;
+    uint64_t GraphMaterial = 0; // マテリアルアセットのハンドル（グラフが読むテクスチャの一覧を引く）
+    XMFLOAT3 GraphBoundsCenter{};
+    XMFLOAT3 GraphBoundsExtents{};
+    bool GraphHasBounds = false;
+    UINT GraphSeed = 0;
+    bool GraphHasSeed = false;
     float Roughness = 0.5f;
     float Metallic = 0.0f;
     UINT MediumID = 0;

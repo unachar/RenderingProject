@@ -35,6 +35,7 @@ class ImGuiManager
     friend class EditorShell;
     friend class EditorQol; // 独自 QOL（選択履歴 / ブックマーク / ピン留め / 変更点 / PIE の変更保持）
     friend class MaterialGraphEditor; // マテリアルインスタンスの作成 / 親を開く
+    friend class UnaBlueprintWindow;  // 選択中のエンティティへの割り当て（Undo 付き）
 
   private:
     inline static bool m_IsClosing = false;
@@ -76,6 +77,7 @@ class ImGuiManager
     inline static bool m_ShowProceduralStudioWindow = false;
     inline static bool m_ShowNiagaraWindow = false;
     inline static bool m_ShowUnaCodeSpaceWindow = false;
+    inline static bool m_ShowUnaBlueprintWindow = false;
     inline static bool m_ShowChemistryWindow = false;
     inline static bool m_ShowScienceSettingsWindow = false;
     inline static bool m_ShowScienceStudioWindow = false;
@@ -313,7 +315,9 @@ class ImGuiManager
     static string MakeDuplicateName(const string& sourceName);
     static EntityID CreateLightEntity(LightType type);
     static void ProcessDroppedFiles();
-    static void ImportAssetFile(const filesystem::path& sourcePath);
+    // destinationDirectory が空なら表示中のフォルダへ取り込む
+    static void ImportAssetFile(const filesystem::path& sourcePath,
+                                const filesystem::path& destinationDirectory = {});
     static void CreateAssetFile(const filesystem::path& path);
     static void DeleteAssetPath(const filesystem::path& path);
     // ---- アセットブラウザ：作成 / D&D移動
@@ -321,6 +325,10 @@ class ImGuiManager
                                                 const filesystem::path& extension);
     static void CreateMaterialAsset(const filesystem::path& directory);
     static void CreateSceneAsset(const filesystem::path& directory);
+    static void CreateFolderAsset(const filesystem::path& directory);
+    static void CreateNiagaraAsset(const filesystem::path& directory);
+    static void CreateUnaScriptAsset(const filesystem::path& directory);
+    static void CreateBlueprintAsset(const filesystem::path& directory);
     static bool IsInsideAssetRoot(const filesystem::path& path);
     static bool MoveAssetPath(const filesystem::path& source, const filesystem::path& destinationDirectory);
     static void AcceptAssetMoveDrop(const filesystem::path& destinationDirectory);

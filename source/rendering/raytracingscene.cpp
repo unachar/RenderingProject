@@ -131,6 +131,33 @@ namespace
         geometry.ShadowTexture = texture.Texture;
     }
 
+    // 反射の二次ヒットでマテリアルグラフをラスターと同じ VM で評価するための情報。
+    // 範囲と乱数の種は MaterialBindings::FillObjectConstants と同じ規則で作る。
+    void SetMaterialGraph(RaytracingGeometry& geometry, EntityID entity, const MaterialComponent& material)
+    {
+        geometry.GraphProgramID = material.GraphProgramID;
+        if (geometry.GraphProgramID < 0)
+        {
+            return;
+        }
+        geometry.GraphMaterial = material.RuntimeHandle;
+        // 反射にだけ映っているときも、プログラムの時刻（ヘッダー）を進め続ける
+        MaterialManager::MarkUsed(material.RuntimeHandle);
+        geometry.GraphSeed = static_cast<UINT>(entity & 0xFFFFFFu);
+        geometry.GraphHasBounds = false;
+        if (ComponentManager::HasComponent<AABBComponent>(entity))
+        {
+            const auto& bounds = ComponentManager::GetComponentUnchecked<AABBComponent>(entity);
+            if (bounds.Extents.x > 0.0f || bounds.Extents.y > 0.0f || bounds.Extents.z > 0.0f)
+            {
+                geometry.GraphBoundsCenter = bounds.Center;
+                geometry.GraphBoundsExtents = bounds.Extents;
+                geometry.GraphHasBounds = true;
+            }
+        }
+        geometry.GraphHasSeed = geometry.GraphHasBounds || geometry.GraphSeed != 0;
+    }
+
     void SetMaterial(RaytracingGeometry& geometry, EntityID entity, int modelTexture = -1, size_t slot = 0)
     {
         geometry.MediumID = static_cast<UINT>(entity);
@@ -178,6 +205,7 @@ namespace
             if (material.RuntimeHandle != 0)
             {
                 ApplyDynamicEmission(geometry, entity, slot);
+                SetMaterialGraph(geometry, entity, material);
             }
             // ラスタ描画は、マテリアルアセットではプリミティブ頂点色を、従来の頂点色描画では
             // AssetBaseColor を無視する。その規則を維持する。

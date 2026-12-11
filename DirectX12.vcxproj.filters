@@ -2273,6 +2273,9 @@
     <ClInclude Include="source\scripting\unavm.h">
       <Filter>scripting</Filter>
     </ClInclude>
+    <ClInclude Include="source\scripting\unagameservices.h">
+      <Filter>scripting</Filter>
+    </ClInclude>
     <ClInclude Include="source\scripting\scriptcomponent.h">
       <Filter>scripting</Filter>
     </ClInclude>
@@ -2281,6 +2284,15 @@
     </ClInclude>
     <ClInclude Include="source\editor\unacodespacewindow.h">
       <Filter>editor</Filter>
+    </ClInclude>
+    <ClInclude Include="source\editor\unablueprintwindow.h">
+      <Filter>editor</Filter>
+    </ClInclude>
+    <ClInclude Include="source\editor\editorvectoricons.h">
+      <Filter>editor</Filter>
+    </ClInclude>
+    <ClInclude Include="source\scripting\unablueprint.h">
+      <Filter>scripting</Filter>
     </ClInclude>
     <ClCompile Include="source\scripting\unaapi.cpp">
       <Filter>scripting</Filter>
@@ -2294,11 +2306,23 @@
     <ClCompile Include="source\scripting\unavm.cpp">
       <Filter>scripting</Filter>
     </ClCompile>
+    <ClCompile Include="source\scripting\unagameservices.cpp">
+      <Filter>scripting</Filter>
+    </ClCompile>
     <ClCompile Include="source\systems\scriptsystem.cpp">
       <Filter>systems</Filter>
     </ClCompile>
     <ClCompile Include="source\editor\unacodespacewindow.cpp">
       <Filter>editor</Filter>
+    </ClCompile>
+    <ClCompile Include="source\editor\unablueprintwindow.cpp">
+      <Filter>editor</Filter>
+    </ClCompile>
+    <ClCompile Include="source\scripting\unablueprint.cpp">
+      <Filter>scripting</Filter>
+    </ClCompile>
+    <ClCompile Include="source\scripting\unablueprintcodegen.cpp">
+      <Filter>scripting</Filter>
     </ClCompile>
   </ItemGroup>
 </Project>

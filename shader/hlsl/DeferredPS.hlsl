@@ -141,7 +141,11 @@ float3 ApplySceneDisplacementNormal(uint materialID, uint instanceID, float3 nor
 #ifdef DISPLACEMENT_REALTIME_DETAIL
     if (useTerrainDetail)
     {
+#ifdef MG_GRAPH_DISABLED
+        const uint realtimeProgram = 0u; // グラフの無いマテリアル専用の PS：式のリアルタイム評価（VM）も持たない
+#else
         const uint realtimeProgram = LoadSceneRealtimeDetailProgram(gSceneMaterials, materialID);
+#endif
         realtimeWeight = DisplacementRealtimeWeight(realtimeLod, 0.0f, true, realtimeProgram);
         bool runRealtime = realtimeWeight > 0.0f;
         bool quadShared = false;

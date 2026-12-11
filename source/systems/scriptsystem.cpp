@@ -3,6 +3,7 @@
 #include "componentmanager.h"
 #include "projectmanager.h"
 #include "world.h"
+#include "scripting/unablueprint.h"
 #include <chrono>
 #include <cctype>
 #include <fstream>
@@ -165,8 +166,80 @@ bool ScriptSystem::EnsureCompiled(EntityID entity, ScriptComponent& component, b
     return true;
 }
 
+void ScriptSystem::ReloadChangedScriptAssets()
+{
+    // ファイルの更新時刻の確認は 0.5 秒に 1 回で十分
+    const auto now = std::chrono::steady_clock::now();
+    if (now < m_NextScriptAssetPollTime)
+    {
+        return;
+    }
+    m_NextScriptAssetPollTime = now + std::chrono::milliseconds(500);
+
+    // 1. 前回から更新時刻が変わった .una を集める（同じファイルを複数のエンティティが使う場合があるため先にまとめる）
+    const std::vector<EntityID> entities = ComponentManager::GetDenseEntities<ScriptComponent>();
+    std::vector<std::string> changedPaths;
+    for (EntityID entity : entities)
+    {
+        if (!Registry::IsAlive(entity) || !ComponentManager::HasComponent<ScriptComponent>(entity))
+        {
+            continue;
+        }
+        const auto& script = ComponentManager::GetComponentUnchecked<ScriptComponent>(entity);
+        if (!script.SyncWithAsset || script.AssetPath.empty())
+        {
+            continue;
+        }
+
+        std::error_code error;
+        const auto writeTime = std::filesystem::last_write_time(std::filesystem::u8path(script.AssetPath), error);
+        if (error)
+        {
+            continue;
+        }
+        const auto [entry, firstSeen] = m_ScriptAssetWriteTimes.try_emplace(script.AssetPath, writeTime);
+        if (!firstSeen && entry->second != writeTime)
+        {
+            entry->second = writeTime;
+            changedPaths.push_back(script.AssetPath);
+        }
+    }
+    if (changedPaths.empty())
+    {
+        return;
+    }
+
+    // 2. そのファイルを使うスクリプトを読み直す。内容が同じ（エンジン内で保存した直後など）なら作り直さない
+    for (EntityID entity : entities)
+    {
+        if (!Registry::IsAlive(entity) || !ComponentManager::HasComponent<ScriptComponent>(entity))
+        {
+            continue;
+        }
+        auto& script = ComponentManager::GetComponentUnchecked<ScriptComponent>(entity);
+        if (std::find(changedPaths.begin(), changedPaths.end(), script.AssetPath) == changedPaths.end())
+        {
+            continue;
+        }
+
+        std::string loadedCode;
+        std::string loadError;
+        if (!LoadSourceFromFile(std::filesystem::u8path(script.AssetPath), loadedCode, loadError))
+        {
+            continue;
+        }
+        const bool alreadyCompiled = script.Runtime && script.Runtime->CompiledSourceHash == ComputeSourceHash(loadedCode);
+        if (!alreadyCompiled)
+        {
+            EnsureCompiled(entity, script, true);
+        }
+    }
+}
+
 void ScriptSystem::Update()
 {
+    ReloadChangedScriptAssets();
+
     const bool isPlaying = ProjectManager::IsPlaying();
     if (!isPlaying)
     {
@@ -255,9 +328,48 @@ bool ScriptSystem::IsUnaScriptPath(const std::filesystem::path& path)
     return ext == ".una";
 }
 
+bool ScriptSystem::IsUnaBlueprintPath(const std::filesystem::path& path)
+{
+    return Una::Blueprint::IsBlueprintPath(path);
+}
+
+bool ScriptSystem::IsScriptAssetPath(const std::filesystem::path& path)
+{
+    return IsUnaScriptPath(path) || IsUnaBlueprintPath(path);
+}
+
+// ブループリント（.unabp）は読み込むたびに UNA ソースへ変換する
+static bool LoadBlueprintSource(const std::filesystem::path& path, std::string& outCode, std::string& outError)
+{
+    Una::Blueprint::Asset asset;
+    if (!Una::Blueprint::LoadFromFile(path, asset, outError))
+    {
+        return false;
+    }
+    Una::Blueprint::GeneratedSource generated = Una::Blueprint::GenerateSource(asset);
+    if (generated.HasErrors())
+    {
+        for (const auto& diagnostic : generated.Diagnostics)
+        {
+            if (!diagnostic.IsWarning)
+            {
+                outError = "UNA Blueprint のエラー: " + diagnostic.Message;
+                break;
+            }
+        }
+        return false;
+    }
+    outCode = std::move(generated.Code);
+    return true;
+}
+
 bool ScriptSystem::LoadSourceFromFile(const std::filesystem::path& path, std::string& outCode, std::string& outError)
 {
     outError.clear();
+    if (IsUnaBlueprintPath(path))
+    {
+        return LoadBlueprintSource(path, outCode, outError);
+    }
     std::ifstream file(path, std::ios::binary);
     if (!file.is_open())
     {
@@ -293,6 +405,12 @@ bool ScriptSystem::LoadSourceFromFile(const std::filesystem::path& path, std::st
 bool ScriptSystem::SaveSourceToFile(const std::filesystem::path& path, const std::string& code, std::string& outError)
 {
     outError.clear();
+    if (IsUnaBlueprintPath(path))
+    {
+        // .unabp はブループリントエディターだけが書き込む（生成コードで上書きしない）
+        outError = "ブループリント (.unabp) はブループリントエディターで編集してください";
+        return false;
+    }
     std::error_code dirError;
     if (path.has_parent_path())
     {

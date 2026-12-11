@@ -9,6 +9,7 @@
 #include "proceduralscene.h"
 #include "effects/niagarascene.h"
 #include "unacodespacewindow.h"
+#include "unablueprintwindow.h"
 #include "systems/scriptsystem.h"
 #include "animationpreviewwindow.h"
 #include "imguimanager.h"
@@ -3100,11 +3101,32 @@ void ImGuiManager::DrawComponentInspector(EntityID entity)
 
         changed |= EditorProps::Checkbox("有効", &script.Enabled);
 
-        if (ImGui::Button("UNA Code Space で開く", ImVec2(-1.0f, 30.0f)))
+        const bool isBlueprint =
+            !script.AssetPath.empty() && ScriptSystem::IsUnaBlueprintPath(filesystem::u8path(script.AssetPath));
+        if (isBlueprint)
         {
-            OpenEntityInUnaCodeSpace(entity);
+            if (ImGui::Button("ブループリントエディターで開く", ImVec2(-1.0f, 30.0f)))
+            {
+                UnaBlueprintWindow::OpenFile(filesystem::u8path(script.AssetPath));
+            }
+            ImGui::SetItemTooltip("ノードで組み立てる UNA Blueprint エディターを開きます");
         }
-        ImGui::SetItemTooltip("シンタックスハイライト・エンジンAPI予測変換付きの専用コードエディターを開きます");
+        else
+        {
+            if (ImGui::Button("UNA Code Space で開く", ImVec2(-1.0f, 30.0f)))
+            {
+                OpenEntityInUnaCodeSpace(entity);
+            }
+            ImGui::SetItemTooltip("シンタックスハイライト・エンジンAPI予測変換付きの専用コードエディターを開きます");
+        }
+        if (!isBlueprint && script.SyncWithAsset && !script.AssetPath.empty())
+        {
+            if (ImGui::Button("Visual Studio で開く", ImVec2(-1.0f, 0.0f)))
+            {
+                UnaCodeSpaceWindow::OpenInVisualStudio(filesystem::u8path(script.AssetPath));
+            }
+            ImGui::SetItemTooltip("このスクリプトの .una を Visual Studio 2026 で開きます。保存すると自動で読み込み直します");
+        }
 
         // Compile & runtime status summary
         if (script.Runtime)
@@ -3145,15 +3167,15 @@ void ImGuiManager::DrawComponentInspector(EntityID entity)
         }
 
         // .una Asset File link & drag-drop target
-        ImGui::SeparatorText("スクリプトファイル (.una)");
+        ImGui::SeparatorText("スクリプトファイル (.una / .unabp)");
         const string assetLabel =
             script.AssetPath.empty() ? "インラインコード（シーン内に保存）" : script.AssetPath;
         ImGui::TextWrapped("ソース: %s", assetLabel.c_str());
 
-        if (ImGui::Button(".una ファイルを選択...##UnaChoose"))
+        if (ImGui::Button("ファイルを選択...##UnaChoose"))
         {
             filesystem::path chosenPath;
-            if (ProceduralIO::OpenFileDialog(L"UNA Script (*.una)\0*.una\0", chosenPath))
+            if (ProceduralIO::OpenFileDialog(L"UNA Script / Blueprint (*.una;*.unabp)\0*.una;*.unabp\0", chosenPath))
             {
                 string loadedCode;
                 string loadError;
@@ -3180,7 +3202,7 @@ void ImGuiManager::DrawComponentInspector(EntityID entity)
                     const string droppedPath(static_cast<const char*>(payload->Data),
                                              strnlen_s(static_cast<const char*>(payload->Data), payload->DataSize));
                     const filesystem::path fsPath = filesystem::u8path(droppedPath);
-                    if (ScriptSystem::IsUnaScriptPath(fsPath))
+                    if (ScriptSystem::IsScriptAssetPath(fsPath))
                     {
                         string loadedCode;
                         string loadError;

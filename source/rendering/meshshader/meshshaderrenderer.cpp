@@ -88,6 +88,9 @@ namespace MeshShaderRenderer
             ComPtr<ID3D12PipelineState> NativeOverdrawPSO, NativeBinnedOverdrawPSO;
             // 深度を出力しない PS の版（POM の無いマテリアル用。PS が深度を出力すると VRS が効かないため分ける）
             ComPtr<ID3D12PipelineState> NativeOpaqueNoDepthPSO, NativeBinnedOpaqueNoDepthPSO;
+            // マテリアルグラフを持たないマテリアルのビン用（VM を含まない PS。VirtualGeometryPlainPS）。
+            // 汎用 PS は VM を含むためレジスターが多く、グラフの無い画素まで遅くなるので分けて描く
+            ComPtr<ID3D12PipelineState> NativeBinnedPlainPSO, NativeBinnedPlainNoDepthPSO;
             ComPtr<ID3D12CommandSignature> MeshSignature, FallbackSignature;
             ComPtr<ID3D12CommandSignature> MaterialBinSignature;
             array<Frame, GpuSceneBuffer::FrameCount> Frames;
@@ -404,6 +407,28 @@ namespace MeshShaderRenderer
                 stream.MeshShader.Value = {binnedMS->GetBufferPointer(), binnedMS->GetBufferSize()};
                 Check(createNativePipeline(state.NativeBinnedOpaquePSO));
                 createNoDepthPipeline(state.NativeBinnedOpaqueNoDepthPSO);
+                // グラフの無いマテリアル用。作れなければ従来どおり汎用 PS で描く
+                const auto createPlainPipeline = [&](const char* path, ComPtr<ID3D12PipelineState>& output) {
+                    try
+                    {
+                        auto pixel = Shader(path);
+                        const auto original = stream.PixelShader.Value;
+                        stream.PixelShader.Value = {pixel->GetBufferPointer(), pixel->GetBufferSize()};
+                        if (FAILED(createNativePipeline(output)))
+                        {
+                            output.Reset();
+                        }
+                        stream.PixelShader.Value = original;
+                    }
+                    catch (const std::exception& error)
+                    {
+                        WriteGraphicsLog("Nanite plain pixel shader unavailable (%s): %s\n", path, error.what());
+                        output.Reset();
+                    }
+                };
+                createPlainPipeline("shader/hlsl/build/VirtualGeometryPlainPS.cso", state.NativeBinnedPlainPSO);
+                createPlainPipeline("shader/hlsl/build/VirtualGeometryPlainNoDepthPS.cso",
+                                    state.NativeBinnedPlainNoDepthPSO);
                 {
                     // マテリアルごとの専用 PSO（ネイティブ階層）：マテリアルビンの描画と同じ設定で、ピクセルシェーダーだけ専用版
                     const MeshStream base = stream;
@@ -774,6 +799,24 @@ namespace MeshShaderRenderer
                     {
                         specialized.push_back(item.Material);
                         s.NativeSpecialized.push_back(item);
+                    }
+                    // グラフの無いマテリアルも専用のビンに分け、VM を含まない PS で描く（残りの枠の分だけ）
+                    if (s.NativeBinnedPlainPSO)
+                    {
+                        static std::vector<GpuScene::PlainMaterial> plain;
+                        GpuScene::PlainNativeMaterials(plain);
+                        for (const auto& item : plain)
+                        {
+                            if (specialized.size() >= VirtualGeometryBinning::MaxSpecializedMaterials)
+                            {
+                                break;
+                            }
+                            ID3D12PipelineState* pipeline =
+                                !item.NeedsDepthExport && s.NativeBinnedPlainNoDepthPSO ? s.NativeBinnedPlainNoDepthPSO.Get()
+                                                                                         : s.NativeBinnedPlainPSO.Get();
+                            specialized.push_back(item.Material);
+                            s.NativeSpecialized.push_back({item.Material, pipeline});
+                        }
                     }
                 }
                 VirtualGeometryBinning::SetSpecializedMaterials(specialized);

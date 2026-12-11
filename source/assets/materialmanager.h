@@ -36,6 +36,8 @@ struct MaterialRuntime
     array<uint64_t, 3> UploadedRevision{};
     // ---- マテリアルグラフの描画時評価（MaterialGraphVM.hlsli）
     int GraphProgramSrv = -1;           // プログラムのデータテクスチャ（テクスチャ表の SRV）
+    // 描画時評価のプログラムが読むテクスチャ（テクスチャ表の番号 0〜511）。DXR 反射が同じ番号で表を作るのに使う
+    std::vector<int> GraphTextureSlots;
     uint64_t GraphProgramHash = 0;      // 書き込み済みのプログラム
     // 適用済みモデルの描画経路を、編集中のグラフから切り替えるために保持する。
     std::shared_ptr<const MaterialGraph> NeuralGraph;
@@ -154,6 +156,8 @@ class MaterialManager
         bool UsesTime = false;
     };
     static bool GetDynamicOpacitySource(AssetHandle handle, DynamicOpacitySource& source);
+    // 公開済みの描画時評価プログラムが読むテクスチャ（テクスチャ表の番号）。プログラムが無ければ null
+    static const std::vector<int>* GetGraphTextureSlots(AssetHandle handle);
     // グラフが参照するテクスチャを読み込み、マテリアルのテクスチャ表の番号（0〜511、失敗は -1）を返す
     static int ResolveGraphTexture(AssetHandle texture, MaterialSamplerType sampler);
     // マテリアルごとの専用シェーダーを使える（プログラムを公開済みの）グラフ

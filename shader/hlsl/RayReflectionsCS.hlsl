@@ -14,14 +14,6 @@
 // 雲のパノラマ（ルート引数 26、t2 space6）。前フレームの CloudRenderer::Render が作る。
 // 雲が無効の間は null SRV（0 = 雲なし）が入る。
 Texture2D<float4> CloudPanoramaTexture : register(t2, space6);
-
-// 物理的な空に、レイマーチの雲を重ねる（CloudPanorama.hlsli を参照）。
-// 太陽と月の円盤も雲の透過率で隠れるので、空の評価の後に掛ける。
-float3 AddReflectionClouds(float3 direction, float3 skyRadiance)
-{
-    const float4 cloud = CloudPanoramaTexture.SampleLevel(SkyLutSampler, CloudPanoramaUv(direction), 0);
-    return skyRadiance * saturate(1.0f - cloud.a) + max(cloud.rgb, 0.0f);
-}
 #if USE_NRD
 #include "../../External/NRD/sdk/Shaders/NRD.hlsli"
 #endif
@@ -60,6 +52,11 @@ struct ReflectionGeometry
     uint4 Surface; // 三角形数、発光テクスチャの有無、高さマップの有無、マテリアルアセット
     ProceduralTexture::Parameters Noise[3];
     float4 NoiseSurface;
+    // マテリアルグラフの描画時評価（ラスターと同じ VM をヒット点で評価する）。
+    // x = プログラムのテクスチャ表の番号 + 1（0 = なし）、y = オブジェクトの乱数の種、z = 種の有無
+    uint4 Graph;
+    float4 GraphBoundsCenter;  // ローカルの範囲の中心
+    float4 GraphBoundsExtents; // ローカルの範囲の半径（0 = 不明）
 };
 
 StructuredBuffer<ReflectionGeometry> ReflectionMeshes : register(t0);
@@ -87,7 +84,54 @@ cbuffer ReflectionConstants : register(b6)
     uint4 ReSTIRState; // history valid, reservoir width (traced columns), spatial visibility, 反射レイの粗さ上限 × 1000
     float4 ReflectionStability;
     float4 SharcPreviousCamera;
+    float4 ReflectionCloudParallax; // x = 雲の代表高度（ワールド）、y = 有効フラグ
 };
+
+// 雲のパノラマはカメラ位置から見た方向で作ってある。反射レイの始点（水面など）はカメラから離れているので、
+// 方向だけで引くと雲が実際と違う位置・形で映る。雲の代表高度でレイと交わる点を求め、
+// カメラからその点への方向で引き直す（パノラマの視差補正）。
+float3 CloudPanoramaLookupDirection(float3 origin, float3 direction)
+{
+    const float cloudHeight = ReflectionCloudParallax.x;
+    const bool upward = direction.y > 1e-4f;
+    const bool belowClouds = origin.y < cloudHeight && ReflectionCamera.y < cloudHeight;
+    if (ReflectionCloudParallax.y < 0.5f || !upward || !belowClouds)
+    {
+        return direction;
+    }
+    const float distanceToClouds = (cloudHeight - origin.y) / direction.y;
+    const float3 cloudPoint = origin + direction * distanceToClouds;
+    return normalize(cloudPoint - ReflectionCamera.xyz);
+}
+
+// 物理的な空に、レイマーチの雲を重ねる（CloudPanorama.hlsli を参照）。
+// 太陽と月の円盤も雲の透過率で隠れるので、空の評価の後に掛ける。
+float3 AddReflectionClouds(float3 origin, float3 direction, float3 skyRadiance)
+{
+    const float3 lookup = CloudPanoramaLookupDirection(origin, direction);
+    const float4 cloud = CloudPanoramaTexture.SampleLevel(SkyLutSampler, CloudPanoramaUv(lookup), 0);
+    return skyRadiance * saturate(1.0f - cloud.a) + max(cloud.rgb, 0.0f);
+}
+
+// ---- マテリアルグラフの描画時評価（ラスターの MaterialSurface と同じ VM）
+// 反射の二次ヒットでは、焼いた UV テクスチャではなくヒット点の 3D 位置・法線・時刻でグラフを評価する。
+// 焼いたテクスチャは平面（UV）上で評価した値なので、ソリッドテクスチャ / オブジェクト空間の模様や
+// 時間で動く模様が、実際の表面と違う形・速さで映っていた。
+// プログラムとグラフが読むテクスチャは、ラスターと同じ番号（テクスチャ表の番号）で space13 の表から読む。
+#define MATERIAL_TEXTURE_HEAP_INCLUDED
+#define REFLECTION_MATERIAL_TEXTURE_COUNT 512u
+Texture2D ReflectionMaterialTextures[REFLECTION_MATERIAL_TEXTURE_COUNT] : register(t0, space13);
+Texture2D LoadMaterialTexture(uint index)
+{
+    return ReflectionMaterialTextures[NonUniformResourceIndex(min(index, REFLECTION_MATERIAL_TEXTURE_COUNT - 1u))];
+}
+// 反射の二次ヒットは b0（View / Projection）を持たないので、主カメラの行列を使う。
+// 視線方向は呼び出し側が置く仮想カメラ（反射レイを逆にたどった位置）から求める。
+#define MG_VM_STANDALONE
+#define MG_VM_VIEW_MATRIX ReflectionView
+#define MG_VM_CLIP_POSITION(worldPos) mul(float4((worldPos), 1), ReflectionViewProjection)
+#define MG_VM_VIEW_DIRECTION(worldPos, cameraPos) normalize((cameraPos) - (worldPos) + 1e-20f)
+#include "MaterialGraphVM.hlsli"
 
 #include "../../source/rendering/stablesampling.h"
 #include "Stbn.hlsli"
@@ -576,7 +620,7 @@ float3 SampleVisibleReflectionSky(float3 position, float3 normal, float3 directi
 float3 SampleVisibleReflectionSkyWithClouds(float3 position, float3 normal, float3 direction, float angularFootprint,
                                             bool includeDiscs)
 {
-    return AddReflectionClouds(direction,
+    return AddReflectionClouds(position, direction,
                                SampleVisibleReflectionSky(position, normal, direction, angularFootprint, includeDiscs));
 }
 
@@ -689,6 +733,35 @@ void ApplyReflectionParallax(uint instance, ReflectionGeometry mesh, float3 p0, 
     normal = dot(mapped, mapped) > 1e-8f ? normalize(mapped) : normal;
 }
 
+float3 FiniteNonNegative(float3 value)
+{
+    return float3(isfinite(value.x) ? max(value.x, 0.0f) : 0.0f, isfinite(value.y) ? max(value.y, 0.0f) : 0.0f,
+                  isfinite(value.z) ? max(value.z, 0.0f) : 0.0f);
+}
+
+// 反射レイのヒット点で、ラスターの SampleSurfaceMaterial と同じ入力を作ってグラフを評価する。
+// 視点に関わる入力（Camera Position / 視線 / Camera Distance）は、反射レイを逆にたどった仮想カメラを使う。
+// 仮想カメラまでの距離は主カメラからヒット点までの直線距離で近似する（鏡面の経路長の下限）。
+MaterialGraphVmOutput EvaluateReflectionMaterialGraph(ReflectionGeometry mesh, float3 position, float3 geometryNormal,
+                                                      float faceSign, float2 uv, float3 incoming)
+{
+    const float cameraDistance = length(position - ReflectionCamera.xyz);
+    MaterialGraphVmInput input;
+    input.WorldPos = position;
+    input.Normal = geometryNormal;
+    input.CameraPos = position - incoming * cameraDistance;
+    input.UV = uv;
+    input.VertexColor = float4(1, 1, 1, 1); // マテリアルアセットは頂点色を使わない（ラスターと同じ）
+    input.FaceSign = faceSign;
+    input.DepthSeparation = 1e20f;
+    input.PixelPos = float2(0, 0);
+    const bool hasBounds = mesh.GraphBoundsExtents.w > 0.5f;
+    MaterialGraphSetObject(input, mesh.World, mesh.GraphBoundsCenter.xyz,
+                           hasBounds ? mesh.GraphBoundsExtents.xyz : float3(0, 0, 0), mesh.Graph.y,
+                           mesh.Graph.z != 0u);
+    return EvaluateMaterialGraphVm(mesh.Graph.x, input, MaterialSampler);
+}
+
 #if defined(USE_SM610_RT_POSITIONS) && (USE_SM610_RT_POSITIONS != 0)
 float3 ShadeReflectionHit(uint instance, uint primitive, float2 barycentrics, float3 position, float3 incoming,
                           bool diffuseOnly, uint randomSeed, BuiltInTrianglePositions objectPositions,
@@ -708,13 +781,16 @@ float3 ShadeReflectionHit(uint instance, uint primitive, float2 barycentrics, fl
     uint cornerOffset[3];
     float2 cornerUv[3];
     bool hasParallaxOrNoise = mesh.Surface.z != 0u || mesh.Noise[1].Width != 0u || mesh.Noise[0].Width != 0u;
+    // 鏡面反射のヒットだけ、マテリアルグラフをヒット点で評価する（拡散 GI は Lumen / ベイク値のまま）。
+    const bool evaluateGraph = !diffuseOnly && mesh.Graph.x != 0u;
+    const bool cornerUvLoaded = hasParallaxOrNoise || evaluateGraph;
     [unroll] for (uint corner = 0; corner < 3; ++corner)
     {
         uint vertex = LoadReflectionIndex(instance, primitive * 3 + corner, mesh);
         uint offset = mesh.Layout.z + vertex * mesh.Layout.x;
         cornerOffset[corner] = offset;
         normal += asfloat(SceneVertices[NonUniformResourceIndex(instance)].Load3(offset + 12)) * weights[corner];
-        if (hasParallaxOrNoise)
+        if (cornerUvLoaded)
         {
             cornerUv[corner] = asfloat(SceneVertices[NonUniformResourceIndex(instance)].Load2(offset + 24));
             uv += cornerUv[corner] * weights[corner];
@@ -725,9 +801,13 @@ float3 ShadeReflectionHit(uint instance, uint primitive, float2 barycentrics, fl
         }
     }
     normal = normalize(mul(float4(normal, 0), mesh.NormalToWorld).xyz);
+    // マテリアルグラフには、ラスターと同じく裏返す前のジオメトリ法線と面の向きを渡す。
+    const float3 graphGeometryNormal = normal;
+    float graphFaceSign = 1.0f;
     if (dot(normal, incoming) > 0)
     {
         normal = -normal;
+        graphFaceSign = -1.0f;
     }
     float2 colorFootprint = 0;
     [branch] if (hasParallaxOrNoise)
@@ -779,7 +859,7 @@ float3 ShadeReflectionHit(uint instance, uint primitive, float2 barycentrics, fl
     }
     else
     {
-        bool needUv = !hasParallaxOrNoise && (mesh.Material.z > 0.5f || (!diffuseOnly && mesh.Surface.y != 0u));
+        bool needUv = !cornerUvLoaded && (mesh.Material.z > 0.5f || (!diffuseOnly && mesh.Surface.y != 0u));
         bool loadVertexAlbedo = (mesh.Surface.w & 1u) == 0u;
         if (needUv || loadVertexAlbedo)
         {
@@ -812,6 +892,36 @@ float3 ShadeReflectionHit(uint instance, uint primitive, float2 barycentrics, fl
         }
         albedo *= mesh.BaseColor.rgb;
     }
+    // マテリアルグラフが出力する値は、ラスター（ApplyMaterialGraphSurface）と同じく置き換える。
+    // Lumen のサーフェスキャッシュや焼いたテクスチャより優先する（模様の形と時刻を画面の表面に揃える）。
+    float graphRoughness = -1.0f;
+    bool graphOwnsEmission = false;
+    float3 graphEmission = 0;
+    [branch] if (evaluateGraph)
+    {
+        const MaterialGraphVmOutput graph =
+            EvaluateReflectionMaterialGraph(mesh, position, graphGeometryNormal, graphFaceSign, uv, incoming);
+        if (graph.Active)
+        {
+            if (graph.Out0.x >= 0)
+            {
+                albedo = FiniteNonNegative(graph.BaseColor.rgb);
+            }
+            if (graph.Out0.y >= 0)
+            {
+                metallic = saturate(graph.Metallic);
+            }
+            if (graph.Out0.z >= 0)
+            {
+                graphRoughness = saturate(graph.Roughness);
+            }
+            if (graph.Out1.x >= 0)
+            {
+                graphOwnsEmission = true;
+                graphEmission = FiniteNonNegative(graph.Emissive);
+            }
+        }
+    }
     float3 diffuse = max(albedo, 0) * (1 - metallic) / 3.14159265f;
     surfaceDiffuse = diffuse;
     surfaceNormal = normal;
@@ -822,7 +932,7 @@ float3 ShadeReflectionHit(uint instance, uint primitive, float2 barycentrics, fl
     float3 radiance = 0;
     if (!diffuseOnly)
     {
-        roughness = clamp(mesh.Material.x, 0.02f, 1);
+        roughness = clamp(graphRoughness >= 0.0f ? graphRoughness : mesh.Material.x, 0.02f, 1);
         f0 = lerp(0.04f, max(albedo, 0), metallic);
         view = -incoming;
         nDotV = max(dot(normal, view), 0.0001f);
@@ -836,7 +946,7 @@ float3 ShadeReflectionHit(uint instance, uint primitive, float2 barycentrics, fl
                          : diffuse * SampleVisibleReflectionSky(position, normal, normal, 0.01f, false) * 0.12f) +
             skyFresnel * SampleVisibleReflectionSkyWithClouds(position, normal, reflect(incoming, normal),
                                                               max(0.001f, roughness * 0.02f), true) +
-            (lumenCached ? lumenEmission : SampleEmission(instance, uv));
+            (graphOwnsEmission ? graphEmission : (lumenCached ? lumenEmission : SampleEmission(instance, uv)));
     }
     int count = (int)ReflectionExtent.w;
     [branch] if (diffuseOnly)
@@ -1320,7 +1430,8 @@ void TraceReflectionPixel(uint3 id)
         }
         else
         {
-            sampleRadiance = AddReflectionClouds(direction, EvaluatePhysicalSky(direction, max(0.001f, roughness * 0.02f)));
+            sampleRadiance =
+                AddReflectionClouds(ray.Origin, direction, EvaluatePhysicalSky(direction, max(0.001f, roughness * 0.02f)));
         }
         // 最も近い実ヒットを履歴追跡に使い、空との距離平均で反射像を遠ざけない。
         if (sampleHit && sampleDistance < hitDistance)

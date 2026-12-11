@@ -92,6 +92,18 @@ bool Input::IsKeyPress(int key)
     return current && !old;
 }
 
+bool Input::IsKeyRelease(int key)
+{
+    if (key < 0 || key >= 256)
+    {
+        return false;
+    }
+
+    const bool current = (m_CurrentKeyState[key] & 0x80) != 0;
+    const bool old = (m_OldKeyState[key] & 0x80) != 0;
+    return !current && old;
+}
+
 POINT Input::GetMouseDelta()
 {
     return m_MouseDelta;

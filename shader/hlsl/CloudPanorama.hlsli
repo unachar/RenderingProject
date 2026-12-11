@@ -7,7 +7,7 @@
 // 書き込み側（CloudPanoramaPS）と読み出し側（RayReflectionsCS）で同じ写像を使う。資源の宣言は持たない。
 
 // CloudRenderer の kPanoramaSize と一致させる（八面体マップ 1 辺のテクセル数）。
-static const uint kCloudPanoramaSize = 512;
+static const uint kCloudPanoramaSize = 384;
 
 float2 CloudPanoramaOctSign(float2 value)
 {

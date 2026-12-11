@@ -821,6 +821,18 @@ size_t PhysicsSystem::GetBoneJointCount() const
     return count;
 }
 
+void PhysicsSystem::SetGravity(const XMFLOAT3& gravity)
+{
+    m_Settings.Gravity = gravity;
+    for (auto& backend : m_Backends)
+    {
+        if (backend && backend->IsAvailable())
+        {
+            backend->SetGravity(m_Settings.Gravity);
+        }
+    }
+}
+
 void PhysicsSystem::ResetSimulation()
 {
     ClearRuntime();

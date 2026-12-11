@@ -4,6 +4,7 @@
 #include "../cachefile.h"
 #include "graphvisuals.h"
 #include "graphui.h"
+#include "editormenus.h"
 #include "backgroundtasks.h"
 #include <cstdarg>
 #include <imgui_internal.h>
@@ -3219,14 +3220,15 @@ namespace
         const auto selection = SelectedNodeIds();
         if (node && document.Graph.CanBypass(node->Id))
         {
-            if (ImGui::MenuItem("バイパス", "Ctrl+B", node->Bypassed))
+            if (EditorMenus::MenuItem(VectorIcons::Icon::Hidden, "バイパス", "Ctrl+B", node->Bypassed))
             {
                 const std::vector<uint64_t> targets = selection.empty() ? std::vector<uint64_t>{node->Id} : selection;
                 ToggleBypass(document, targets);
             }
             ImGui::SetItemTooltip("入力 0 をそのまま出力へ通します（効果の有無を比べるとき用）");
         }
-        if (node && IsReplaceableKind(node->Kind) && node->Kind != Kind::CustomHLSL && ImGui::BeginMenu("別ノードに置き換え"))
+        if (node && IsReplaceableKind(node->Kind) && node->Kind != Kind::CustomHLSL &&
+            EditorMenus::Menu(VectorIcons::Icon::Refresh, "別ノードに置き換え", true))
         {
             if (ImGui::IsWindowAppearing())
             {
@@ -3255,7 +3257,9 @@ namespace
                     {
                         continue;
                     }
-                    if (ImGui::MenuItem(definition.Name, Category(definition.Kind).Name) || (enter && shown == 0))
+                    if (EditorMenus::MenuItem(VectorIcons::Icon::Node, definition.Name, Category(definition.Kind).Name,
+                                              false, true, Category(definition.Kind).Color) ||
+                        (enter && shown == 0))
                     {
                         chosenKind = definition.Kind;
                     }
@@ -3291,7 +3295,8 @@ namespace
         if (selection.size() > 1)
         {
             const auto boundary = document.Graph.BoundaryLinks(selection);
-            if (ImGui::MenuItem("選択範囲の外への線を Named Reroute に変換", nullptr, false, !boundary.empty()))
+            if (EditorMenus::MenuItem(VectorIcons::Icon::Reroute, "選択範囲の外への線を Named Reroute に変換", nullptr,
+                                      false, !boundary.empty()))
             {
                 const auto before = document.Graph;
                 const auto declarations = document.Graph.ConvertLinksToNamedReroute(boundary);
@@ -3438,15 +3443,15 @@ namespace
             case Kind::FunctionCall: {
                 const uint64_t function = contextNode->Reference;
                 const size_t uses = document.Graph.FunctionUseCount(function);
-                if (ImGui::BeginMenu("Material Function"))
+                if (EditorMenus::Menu(VectorIcons::Icon::Function, "Material Function", true))
                 {
-                    if (ImGui::MenuItem("関数をインライン展開", nullptr, false, function != 0))
+                    if (EditorMenus::MenuItem(VectorIcons::Icon::Graph, "関数をインライン展開", nullptr, false, function != 0))
                     {
                         FinishEdits(document);
                         const auto before = document.Graph;
                         apply(before, document.Graph.InlineFunctionCall(nodeId, document.Error));
                     }
-                    if (ImGui::MenuItem("この呼び出し専用に複製", nullptr, false, uses > 1))
+                    if (EditorMenus::MenuItem(VectorIcons::Icon::Duplicate, "この呼び出し専用に複製", nullptr, false, uses > 1))
                     {
                         const auto before = document.Graph;
                         const uint64_t copy = document.Graph.MakeFunctionCallUnique(nodeId);
@@ -3456,7 +3461,7 @@ namespace
                             document.OpenFunction = copy;
                         }
                     }
-                    if (ImGui::MenuItem("関数を複製して配置"))
+                    if (EditorMenus::MenuItem(VectorIcons::Icon::Duplicate, "関数を複製して配置"))
                     {
                         const auto before = document.Graph;
                         const uint64_t copy = document.Graph.DuplicateFunction(function);
@@ -3472,7 +3477,7 @@ namespace
                             }
                         }
                     }
-                    if (ImGui::MenuItem("ファイルへ書き出す (*.mfunc)..."))
+                    if (EditorMenus::MenuItem(VectorIcons::Icon::Save, "ファイルへ書き出す (*.mfunc)..."))
                     {
                         const auto* body = document.Graph.FindFunction(function);
                         std::filesystem::path path;
@@ -3488,7 +3493,7 @@ namespace
                         }
                     }
                     ImGui::Separator();
-                    if (ImGui::MenuItem("関数ライブラリに保存"))
+                    if (EditorMenus::MenuItem(VectorIcons::Icon::Save, "関数ライブラリに保存"))
                     {
                         SaveFunctionToLibrary(document, function);
                     }
@@ -3501,7 +3506,8 @@ namespace
                         std::error_code missing;
                         const bool available = !source.empty() && std::filesystem::exists(source, missing);
                         const std::string sourceText = body ? body->FunctionSource : std::string();
-                        if (ImGui::MenuItem("ライブラリの最新版で更新", nullptr, false, available))
+                        if (EditorMenus::MenuItem(VectorIcons::Icon::Refresh, "ライブラリの最新版で更新", nullptr,
+                                                  false, available))
                         {
                             const auto before = document.Graph;
                             const bool reloaded = document.Graph.ReloadFunctionFromFile(function, source, document.Error);
@@ -3517,7 +3523,7 @@ namespace
                     }
                     ImGui::Separator();
                     const std::string remove = "関数定義を削除（呼び出し " + std::to_string(uses) + " 個も削除）";
-                    if (ImGui::MenuItem(remove.c_str()))
+                    if (EditorMenus::MenuItem(VectorIcons::Icon::Delete, remove.c_str()))
                     {
                         const auto before = document.Graph;
                         apply(before, document.Graph.RemoveFunction(function));
@@ -3533,12 +3539,13 @@ namespace
                     break;
                 }
                 static const char* types[] = {"Scalar", "Vector2", "Vector3", "Vector4"};
-                if (ImGui::BeginMenu("ポートの型"))
+                if (EditorMenus::Menu(VectorIcons::Icon::Variable, "ポートの型", true))
                 {
                     for (int i = 0; i < 4; ++i)
                     {
                         const auto type = static_cast<MaterialGraphType>(i + 1);
-                        if (ImGui::MenuItem(types[i], nullptr, contextNode->PortType == type))
+                        if (EditorMenus::MenuItem(VectorIcons::Icon::Variable, types[i], nullptr,
+                                                  contextNode->PortType == type))
                         {
                             const auto before = document.Graph;
                             apply(before, document.Graph.SetFunctionPortType(nodeId, type));
@@ -3547,12 +3554,12 @@ namespace
                     }
                     ImGui::EndMenu();
                 }
-                if (ImGui::MenuItem("ピン順を上へ"))
+                if (EditorMenus::MenuItem(VectorIcons::Icon::ArrowUp, "ピン順を上へ"))
                 {
                     const auto before = document.Graph;
                     apply(before, document.Graph.MoveFunctionPort(nodeId, -1));
                 }
-                if (ImGui::MenuItem("ピン順を下へ"))
+                if (EditorMenus::MenuItem(VectorIcons::Icon::ArrowDown, "ピン順を下へ"))
                 {
                     const auto before = document.Graph;
                     apply(before, document.Graph.MoveFunctionPort(nodeId, 1));
@@ -3561,14 +3568,15 @@ namespace
             }
             case Kind::NamedRerouteDeclaration: {
                 const auto usages = document.Graph.NamedRerouteUsages(nodeId);
-                if (ImGui::BeginMenu("型を固定"))
+                if (EditorMenus::Menu(VectorIcons::Icon::Variable, "型を固定", true))
                 {
                     static const char* types[] = {"自動（入力に合わせる）", "Scalar", "Vector2", "Vector3", "Vector4"};
                     for (int i = 0; i < 5; ++i)
                     {
                         const auto type = static_cast<MaterialGraphType>(i);
                         const auto* declaration = document.Graph.FindNode(nodeId);
-                        if (declaration && ImGui::MenuItem(types[i], nullptr, declaration->PortType == type))
+                        if (declaration && EditorMenus::MenuItem(VectorIcons::Icon::Variable, types[i], nullptr,
+                                                                 declaration->PortType == type))
                         {
                             PushHistory(document, document.Graph);
                             document.Graph.FindNode(nodeId)->PortType = type;
@@ -3578,7 +3586,7 @@ namespace
                     ImGui::EndMenu();
                 }
                 ImGui::SetItemTooltip("固定した型と違う値が流れたら、ノードに警告を出します");
-                if (ImGui::MenuItem("Usage ノードを追加"))
+                if (EditorMenus::MenuItem(VectorIcons::Icon::Add, "Usage ノードを追加"))
                 {
                     const auto* declaration = document.Graph.FindNode(nodeId);
                     const ImVec2 at = declaration
@@ -3587,12 +3595,13 @@ namespace
                     AddNodeAt(document, Kind::NamedRerouteUsage, at, nodeId);
                 }
                 const std::string select = "Usage をすべて選択（" + std::to_string(usages.size()) + " 個）";
-                if (ImGui::MenuItem(select.c_str(), nullptr, false, !usages.empty()))
+                if (EditorMenus::MenuItem(VectorIcons::Icon::SelectAll, select.c_str(), nullptr, false,
+                                          !usages.empty()))
                 {
                     document.PendingSelection = usages;
                     document.PendingSelection.push_back(nodeId);
                 }
-                if (ImGui::MenuItem("通常の Reroute に戻す（線で接続）"))
+                if (EditorMenus::MenuItem(VectorIcons::Icon::Reroute, "通常の Reroute に戻す（線で接続）"))
                 {
                     const auto before = document.Graph;
                     apply(before, document.Graph.ConvertNamedToReroute(nodeId));
@@ -3600,7 +3609,7 @@ namespace
                 break;
             }
             case Kind::Reroute: {
-                if (ImGui::MenuItem("Named Reroute に変換"))
+                if (EditorMenus::MenuItem(VectorIcons::Icon::Reroute, "Named Reroute に変換"))
                 {
                     const auto before = document.Graph;
                     const std::string name = contextNode->Name == MaterialGraph::Definition(Kind::Reroute).Name
@@ -3625,11 +3634,12 @@ namespace
             return;
         }
         const uint64_t nodeId = pinNode->Id;
+        EditorMenus::Section("ピンの操作");
         if (!input)
         {
             const auto type = document.Graph.PinOutputType(document.ContextPin);
             if (type >= MaterialGraphType::Scalar && type <= MaterialGraphType::Vector4 &&
-                ImGui::MenuItem("Named Reroute の宣言を作成"))
+                EditorMenus::MenuItem(VectorIcons::Icon::Reroute, "Named Reroute の宣言を作成"))
             {
                 document.PendingConnectPin = document.ContextPin;
                 AddNodeAt(document, Kind::NamedRerouteDeclaration, document.AddPosition);
@@ -3640,8 +3650,8 @@ namespace
                 const int count = static_cast<int>(document.Graph.ResolveOutputType(nodeId));
                 static const char* labels[] = {"ピンを分割", "ピンを分割", "ピンを分割（X / Y）", "ピンを分割（X / Y / Z）",
                                                "ピンを分割（X / Y / Z / W）"};
-                if (ImGui::MenuItem(labels[std::clamp(count, 0, 4)], nullptr, false,
-                                    document.Graph.CanSplitOutput(nodeId)))
+                if (EditorMenus::MenuItem(VectorIcons::Icon::Unlink, labels[std::clamp(count, 0, 4)], nullptr, false,
+                                          document.Graph.CanSplitOutput(nodeId)))
                 {
                     const auto before = document.Graph;
                     if (document.Graph.SplitOutput(nodeId, document.Error))
@@ -3658,7 +3668,7 @@ namespace
             {
                 const bool fixedChannels = pinNode->Kind == Kind::BreakVector || pinNode->Kind == Kind::UnpackORM ||
                                            pinNode->Kind == Kind::FunctionCall;
-                if (ImGui::MenuItem("ピンを統合", nullptr, false, !fixedChannels))
+                if (EditorMenus::MenuItem(VectorIcons::Icon::Link, "ピンを統合", nullptr, false, !fixedChannels))
                 {
                     const auto before = document.Graph;
                     if (document.Graph.RecombineOutput(nodeId))
@@ -3673,9 +3683,9 @@ namespace
                                                       "（成分ピンの接続は外れます）");
             }
         }
-        else if (ImGui::MenuItem("既定値に戻す", nullptr, false,
-                                 MaterialGraph::HasPinValue(*pinNode, index) ||
-                                     MaterialGraph::HasPinVector(*pinNode, index)))
+        else if (EditorMenus::MenuItem(VectorIcons::Icon::Undo, "既定値に戻す", nullptr, false,
+                                       MaterialGraph::HasPinValue(*pinNode, index) ||
+                                           MaterialGraph::HasPinVector(*pinNode, index)))
         {
             PushHistory(document, document.Graph);
             if (auto* node = document.Graph.FindNode(nodeId))
@@ -3698,7 +3708,7 @@ namespace
         }
         // 入力ピンの今の値をパラメーターにする（UE の Promote to Parameter）
         if (input && !linked && pinNode->Kind != Kind::FunctionCall && pinNode->Kind != Kind::CustomHLSL &&
-            pinNode->Kind != Kind::Reroute && ImGui::MenuItem("パラメーターに変換"))
+            pinNode->Kind != Kind::Reroute && EditorMenus::MenuItem(VectorIcons::Icon::Variable, "パラメーターに変換"))
         {
             const auto before = document.Graph;
             const uint64_t parameter = document.Graph.PromoteInputToParameter(nodeId, index, "");
@@ -3713,7 +3723,7 @@ namespace
                 document.OpenRenamePopup = true;
             }
         }
-        if (linked && ImGui::MenuItem("線を Named Reroute に変換"))
+        if (linked && EditorMenus::MenuItem(VectorIcons::Icon::Reroute, "線を Named Reroute に変換"))
         {
             const auto before = document.Graph;
             const auto declarations = document.Graph.ConvertLinksToNamedReroute(pinLinks);
@@ -3724,7 +3734,7 @@ namespace
                 document.PendingSelection = declarations;
             }
         }
-        if (ImGui::MenuItem("接続を切る", nullptr, false, linked))
+        if (EditorMenus::MenuItem(VectorIcons::Icon::Unlink, "接続を切る", nullptr, false, linked))
         {
             const auto before = document.Graph;
             std::erase_if(document.Graph.Links, [&](const auto& link) {
@@ -4635,7 +4645,7 @@ namespace
         const auto drawReferences = [&] {
             if (!filter.IsActive())
             {
-                if (ImGui::MenuItem("新しい Material Function を作成"))
+                if (EditorMenus::MenuItem(VectorIcons::Icon::Add, "新しい Material Function を作成"))
                 {
                     const auto before = document.Graph;
                     const uint64_t function = document.Graph.CreateFunction("Material Function");
@@ -4651,7 +4661,7 @@ namespace
                     ImGui::CloseCurrentPopup();
                     return;
                 }
-                if (ImGui::MenuItem("Material Function を読み込む (*.mfunc)..."))
+                if (EditorMenus::MenuItem(VectorIcons::Icon::Import, "Material Function を読み込む (*.mfunc)..."))
                 {
                     std::filesystem::path path;
                     if (ProceduralIO::OpenFileDialog(L"Material Function (*.mfunc)\0*.mfunc\0", path))
@@ -4681,7 +4691,8 @@ namespace
                 if (filter.PassFilter(search.c_str()))
                 {
                     ImGui::PushID(std::to_string(function.FunctionId).c_str());
-                    const bool chosen = ImGui::MenuItem(function.FunctionName.c_str(), "Material Function");
+                    const bool chosen = EditorMenus::MenuItem(VectorIcons::Icon::Function,
+                                                              function.FunctionName.c_str(), "Material Function");
                     ImGui::PopID();
                     if (chosen || (enter && filter.IsActive()))
                     {
@@ -4701,7 +4712,8 @@ namespace
                 if (filter.PassFilter(search.c_str()))
                 {
                     ImGui::PushID(std::to_string(node.Id).c_str());
-                    const bool chosen = ImGui::MenuItem(node.Name.c_str(), "Named Reroute");
+                    const bool chosen =
+                        EditorMenus::MenuItem(VectorIcons::Icon::Reroute, node.Name.c_str(), "Named Reroute");
                     ImGui::PopID();
                     if (chosen || (enter && filter.IsActive()))
                     {
@@ -4728,7 +4740,9 @@ namespace
                 {
                     continue;
                 }
-                const bool chosen = ImGui::MenuItem(label(definition), Category(definition.Kind).Name);
+                const bool chosen =
+                    EditorMenus::MenuItem(VectorIcons::Icon::Node, label(definition), Category(definition.Kind).Name,
+                                          false, true, Category(definition.Kind).Color);
                 if (chosen || (enter && first))
                 {
                     AddNodeAt(document, definition.Kind, document.AddPosition);
@@ -4740,9 +4754,20 @@ namespace
             drawReferences();
             return;
         }
+        EditorMenus::Section("すべてのノード");
         for (const char* category : kCategoryOrder)
         {
-            if (!ImGui::BeginMenu(category))
+            // カテゴリの色（UE のノードの見出しの色）をアイコンに付ける
+            ImU32 categoryColor = 0;
+            for (const auto& definition : MaterialGraph::Definitions())
+            {
+                if (isPaletteNode(definition.Kind) && strcmp(Category(definition.Kind).Name, category) == 0)
+                {
+                    categoryColor = Category(definition.Kind).Color;
+                    break;
+                }
+            }
+            if (!EditorMenus::Menu(VectorIcons::Icon::Node, category, true, categoryColor))
             {
                 continue;
             }
@@ -4753,7 +4778,8 @@ namespace
                 {
                     continue;
                 }
-                if (ImGui::MenuItem(label(definition)))
+                if (EditorMenus::MenuItem(VectorIcons::Icon::Node, label(definition), nullptr, false, true,
+                                          Category(definition.Kind).Color))
                 {
                     AddNodeAt(document, definition.Kind, document.AddPosition);
                 }
@@ -5302,6 +5328,7 @@ namespace
         {
             auto* contextNode = document.Graph.FindNode(document.ContextNode);
             const bool isComment = contextNode && contextNode->Kind == Kind::Group;
+            EditorMenus::Section(isComment ? "コメント" : "ノードの操作");
             if (contextNode && contextNode->Kind != Kind::Output && contextNode->Kind != Kind::NamedRerouteUsage &&
                 ImGui::InputText(isComment ? "タイトル" : "名前", document.Rename, sizeof(document.Rename),
                                  ImGuiInputTextFlags_EnterReturnsTrue))
@@ -5311,24 +5338,26 @@ namespace
                 ImGui::CloseCurrentPopup();
             }
             if (contextNode && contextNode->Kind != Kind::Group && RenameTarget(document.Graph, contextNode->Id) &&
-                ImGui::MenuItem("名前を変更...", "F2"))
+                EditorMenus::MenuItem(VectorIcons::Icon::Rename, "名前を変更...", "F2"))
             {
                 const uint64_t target = RenameTarget(document.Graph, contextNode->Id);
                 document.RenamingNode = target;
                 snprintf(document.Rename, sizeof(document.Rename), "%s", document.Graph.FindNode(target)->Name.c_str());
                 document.OpenRenamePopup = true;
             }
-            if (contextNode && contextNode->Kind == Kind::FunctionCall && ImGui::MenuItem("関数を開く"))
+            if (contextNode && contextNode->Kind == Kind::FunctionCall &&
+                EditorMenus::MenuItem(VectorIcons::Icon::Function, "関数を開く"))
             {
                 document.OpenFunction = contextNode->Reference;
             }
             if (contextNode && contextNode->Kind == Kind::NamedRerouteUsage)
             {
-                if (ImGui::MenuItem("宣言元へ移動", nullptr, false, contextNode->Reference != 0))
+                if (EditorMenus::MenuItem(VectorIcons::Icon::Browse, "宣言元へ移動", nullptr, false,
+                                          contextNode->Reference != 0))
                 {
                     document.NavigateToNode = contextNode->Reference;
                 }
-                if (ImGui::BeginMenu("宣言元を選択"))
+                if (EditorMenus::Menu(VectorIcons::Icon::Reroute, "宣言元を選択", true))
                 {
                     for (const auto& declaration : document.Graph.Nodes)
                     {
@@ -5337,8 +5366,8 @@ namespace
                             continue;
                         }
                         ImGui::PushID(std::to_string(declaration.Id).c_str());
-                        const bool chosen = ImGui::MenuItem(declaration.Name.c_str(), nullptr,
-                                                            contextNode->Reference == declaration.Id);
+                        const bool chosen = EditorMenus::MenuItem(VectorIcons::Icon::Reroute, declaration.Name.c_str(),
+                                                                  nullptr, contextNode->Reference == declaration.Id);
                         ImGui::PopID();
                         if (chosen && contextNode->Reference != declaration.Id)
                         {
@@ -5389,32 +5418,34 @@ namespace
                     contextNode->Comment = document.CommentBuffer;
                     ImGui::CloseCurrentPopup();
                 }
-                if (!contextNode->Comment.empty() && ImGui::MenuItem("ノードコメントを削除"))
+                if (!contextNode->Comment.empty() && EditorMenus::MenuItem(VectorIcons::Icon::Delete, "ノードコメントを削除"))
                 {
                     PushHistory(document, document.Graph);
                     contextNode->Comment.clear();
                 }
                 if (MaterialGraphPreview::HasPreview(*contextNode) &&
-                    ImGui::MenuItem("プレビューの表示 / 非表示", nullptr,
-                                    !MaterialGraphPreview::IsNodePreviewCollapsed(document.Graph, contextNode->Id)))
+                    EditorMenus::MenuItem(
+                        VectorIcons::Icon::Visible, "プレビューの表示 / 非表示", nullptr,
+                        !MaterialGraphPreview::IsNodePreviewCollapsed(document.Graph, contextNode->Id)))
                 {
                     MaterialGraphPreview::ToggleNodePreview(document.Graph, contextNode->Id);
                     document.Dirty = true;
                     document.RecoveryDirty = true;
                 }
-                if ((contextNode->Width > 0.0f || contextNode->Height > 0.0f) && ImGui::MenuItem("サイズを既定に戻す"))
+                if ((contextNode->Width > 0.0f || contextNode->Height > 0.0f) &&
+                    EditorMenus::MenuItem(VectorIcons::Icon::Undo, "サイズを既定に戻す"))
                 {
                     PushHistory(document, document.Graph);
                     contextNode->Width = 0.0f;
                     contextNode->Height = 0.0f;
                 }
             }
-            ImGui::Separator();
+            EditorMenus::Section("整理");
             if (Nodes::GetSelectedObjectCount() > 1)
             {
                 std::vector<Nodes::NodeId> selection(static_cast<size_t>(Nodes::GetSelectedObjectCount()));
                 const int count = Nodes::GetSelectedNodes(selection.data(), static_cast<int>(selection.size()));
-                if (count > 1 && ImGui::MenuItem("選択ノードを関数に折りたたむ"))
+                if (count > 1 && EditorMenus::MenuItem(VectorIcons::Icon::Function, "選択ノードを関数に折りたたむ"))
                 {
                     document.FoldingSelection.clear();
                     for (int i = 0; i < count; ++i)
@@ -5425,16 +5456,17 @@ namespace
                     openFoldDialog = true;
                 }
             }
-            if (ImGui::BeginMenu("整列"))
+            if (EditorMenus::Menu(VectorIcons::Icon::Arrange, "整列", true))
             {
                 DrawArrangeMenuItems(document);
                 ImGui::EndMenu();
             }
-            if (ImGui::MenuItem("コピー", "Ctrl+C"))
+            EditorMenus::Section("編集");
+            if (EditorMenus::MenuItem(VectorIcons::Icon::Copy, "コピー", "Ctrl+C"))
             {
                 CopySelection(document);
             }
-            if (ImGui::MenuItem("複製", "Ctrl+D"))
+            if (EditorMenus::MenuItem(VectorIcons::Icon::Duplicate, "複製", "Ctrl+D"))
             {
                 CopySelection(document);
                 PasteSelection(document);
@@ -5442,7 +5474,7 @@ namespace
             const MaterialGraphNode* sourceNode = document.Graph.FindNode(document.ContextNode);
             if (sourceNode && sourceNode->Kind != Kind::FunctionOutput && sourceNode->OutputPin &&
                 (sourceNode->Kind == Kind::CustomHLSL || sourceNode->Kind == Kind::FunctionCall ||
-                 sourceNode->SplitPins.empty()) && ImGui::BeginMenu("出力の接続先"))
+                 sourceNode->SplitPins.empty()) && EditorMenus::Menu(VectorIcons::Icon::Link, "出力の接続先", true))
             {
                 const auto sourcePin = sourceNode->OutputPin;
                 for (const auto& target : document.Graph.Nodes)
@@ -5454,7 +5486,7 @@ namespace
                         const bool compatible = document.Graph.CanConnectActive(sourcePin, pin, error);
                         const auto label = target.Name + " / " + InputName(target, i);
                         ImGui::PushID(std::to_string(pin).c_str());
-                        if (ImGui::MenuItem(label.c_str(), nullptr, false, compatible))
+                        if (EditorMenus::MenuItem(VectorIcons::Icon::Link, label.c_str(), nullptr, false, compatible))
                         {
                             connection = std::make_pair(sourcePin, pin);
                         }
@@ -5465,7 +5497,8 @@ namespace
             }
             DrawQualityOfLifeNodeMenu(document);
             sourceNode = document.Graph.FindNode(document.ContextNode);
-            if (sourceNode && IsDeletableNode(document.Graph, *sourceNode) && ImGui::MenuItem("削除", "Delete"))
+            if (sourceNode && IsDeletableNode(document.Graph, *sourceNode) &&
+                EditorMenus::MenuItem(VectorIcons::Icon::Delete, "削除", "Delete"))
             {
                 const auto before = document.Graph;
                 if (DeleteGraphNode(document.Graph, document.ContextNode, document.Error))
@@ -7480,7 +7513,8 @@ void MaterialGraphEditor::Draw(AssetHandle material)
     bool openGeneratedHlsl = false;
     {
         GraphUI::ToolbarScope toolbar;
-        if (GraphUI::AccentButton("Save", document.Dirty))
+        using VectorIcons::Icon;
+        if (GraphUI::IconButton("Save", Icon::Save, "Save", document.Dirty))
         {
             FlushFunctionEdits(document);
             // グラフとマテリアル（反映済みの値）を両方保存する
@@ -7493,7 +7527,21 @@ void MaterialGraphEditor::Draw(AssetHandle material)
         ImGui::SetItemTooltip("グラフ（.graph.json）とマテリアル（.material）を保存します (Ctrl+S)");
         ContinueToolbar();
         ImGui::BeginDisabled(document.LoadFailed || document.ShaderJob.valid());
-        if (ImGui::Button("Compile"))
+        // UE と同じく、コンパイルボタンの右下に状態の丸印（緑：成功 / 黄：コンパイル中 / 赤：エラー）
+        ImU32 compileBadge = 0;
+        if (!document.Error.empty())
+        {
+            compileBadge = IM_COL32(235, 80, 70, 255);
+        }
+        else if (document.ShaderJob.valid())
+        {
+            compileBadge = IM_COL32(240, 190, 60, 255);
+        }
+        else if (document.Program.Success)
+        {
+            compileBadge = IM_COL32(90, 200, 100, 255);
+        }
+        if (GraphUI::IconButton("Compile", Icon::Compile, "Compile", false, 0, compileBadge))
         {
             FlushFunctionEdits(document);
             Nodes::NodeId selection[2];
@@ -7517,23 +7565,25 @@ void MaterialGraphEditor::Draw(AssetHandle material)
 
         ToolbarDivider();
         ImGui::BeginDisabled(document.Undo.empty());
-        if (ImGui::Button("Undo"))
+        if (GraphUI::IconButton("Undo", Icon::Undo, ""))
         {
             focusedMaterial = material;
             Undo(false);
         }
         ImGui::EndDisabled();
+        ImGui::SetItemTooltip("元に戻す (Ctrl+Z)");
         ContinueToolbar();
         ImGui::BeginDisabled(document.Redo.empty());
-        if (ImGui::Button("Redo"))
+        if (GraphUI::IconButton("Redo", Icon::Redo, ""))
         {
             focusedMaterial = material;
             Undo(true);
         }
         ImGui::EndDisabled();
+        ImGui::SetItemTooltip("やり直す (Ctrl+Y)");
 
         ToolbarDivider();
-        if (ImGui::Button("整列 ▾"))
+        if (GraphUI::IconButton("Arrange", Icon::Arrange, "整列 ▾"))
         {
             ImGui::OpenPopup("GraphArrangeMenu");
         }
@@ -7544,13 +7594,13 @@ void MaterialGraphEditor::Draw(AssetHandle material)
             ImGui::EndPopup();
         }
         ContinueToolbar();
-        if (ImGui::Button("+ コメント"))
+        if (GraphUI::IconButton("Comment", Icon::Comment, "コメント"))
         {
             canvas.PendingArrange = static_cast<int>(ArrangeOp::CommentSelection);
         }
         ImGui::SetItemTooltip("選択ノードをコメントで囲む (C)");
         ContinueToolbar();
-        if (ImGui::Button("表示 ▾"))
+        if (GraphUI::IconButton("View", Icon::Visible, "表示 ▾"))
         {
             ImGui::OpenPopup("GraphViewMenu");
         }
@@ -7576,7 +7626,7 @@ void MaterialGraphEditor::Draw(AssetHandle material)
         if (!document.AutoApply)
         {
             ContinueToolbar();
-            if (ImGui::Button("反映"))
+            if (GraphUI::IconButton("Apply", Icon::Check, "反映"))
             {
                 FlushFunctionEdits(document);
                 ApplyGraphToMaterial(material, document, true);
@@ -7584,7 +7634,7 @@ void MaterialGraphEditor::Draw(AssetHandle material)
             ImGui::SetItemTooltip("グラフの内容をマテリアルに反映します");
         }
         ContinueToolbar();
-        if (ImGui::Button("その他 ▾"))
+        if (GraphUI::IconButton("More", Icon::Settings, "その他 ▾"))
         {
             ImGui::OpenPopup("GraphMoreMenu");
         }

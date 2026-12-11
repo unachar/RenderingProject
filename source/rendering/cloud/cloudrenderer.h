@@ -41,5 +41,7 @@ class CloudRenderer
     // 直近の Render で更新できていなければ null SRV（反射は空だけ）。状態は常に
     // PIXEL_SHADER_RESOURCE | NON_PIXEL_SHADER_RESOURCE。次フレームの RT 反射が、雲の Render より前に読む。
     static void WriteReflectionPanoramaSrv(ID3D12Device* device, D3D12_CPU_DESCRIPTOR_HANDLE destination);
+    // 反射のパノラマ参照の視差補正に使う雲の代表高度（ワールド）。雲が無効なら false
+    static bool GetReflectionCloudHeight(float& height);
     static UINT GetNoiseGenerationCount();
 };

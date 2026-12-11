@@ -22,6 +22,14 @@ class GpuScene
     // GPU マテリアル番号ごとの使われ方（GPU 不透明描画のインスタンスのみ）：bit0 = 通常の形状（頂点 / メッシュレット）、
     // bit1 = ネイティブ階層（Nanite）。マテリアルごとの専用 PSO を、使われる経路の分だけ作るために使う
     static void MaterialPathUsage(std::vector<uint8_t>& usage);
+    // マテリアルグラフ（描画時評価・超解像のリアルタイム計算）を持たない、ネイティブ階層（Nanite）で描くマテリアル。
+    // VM を含まない PS（VirtualGeometryPlainPS）で描いてよいもの。判定はシェーダーの MaterialGraphProgramSlot と同じ
+    struct PlainMaterial
+    {
+        uint32_t Material = 0;
+        bool NeedsDepthExport = false; // POM で深度をずらす（深度を出力する PS で描く）
+    };
+    static void PlainNativeMaterials(std::vector<PlainMaterial>& materials);
     static uint64_t InstanceHistoryGeneration(GPUInstanceID id);
     static uint32_t ResolveEntity(GPUInstanceID id, uint64_t generation);
     static void DrawDebug();

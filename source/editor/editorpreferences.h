@@ -58,6 +58,44 @@ namespace EditorPreferences
         Count
     };
 
+    // UNA Code Space（スクリプトエディター）のコード表示に使うフォント。
+    // 日本語を含まない欧文フォントには日本語フォントを結合して読み込む。
+    enum class CodeFontChoice : int
+    {
+        EditorFont = 0, // エディター UI と同じフォント
+        Consolas,
+        CascadiaMono,
+        BizUdGothic,
+        MsGothic,
+        Count
+    };
+
+    // コードエディターの表示設定（文字色 / 背景色 / シンタックスハイライトの色 / フォント）
+    struct CodeEditorSettings
+    {
+        CodeFontChoice Font = CodeFontChoice::EditorFont;
+        float FontSize = 16.0f;
+        bool SyntaxHighlight = true; // オフにすると全文を Text の色で表示する
+        // .una をダブルクリックしたとき、UNA Code Space ではなく Visual Studio 2026 で開く
+        // （Visual Studio が見つからなければ UNA Code Space で開く）
+        bool OpenInVisualStudio = true;
+
+        ImVec4 Text{1.0f, 1.0f, 1.0f, 1.0f}; // 通常の文字（識別子・記号）
+        ImVec4 Background{0.086f, 0.094f, 0.114f, 1.0f};
+        ImVec4 LineNumber{0.431f, 0.463f, 0.525f, 1.0f};
+        ImVec4 CurrentLineNumber{0.843f, 0.882f, 0.961f, 1.0f};
+
+        ImVec4 Keyword{0.337f, 0.612f, 0.839f, 1.0f};     // class / void / float など
+        ImVec4 ControlFlow{0.847f, 0.627f, 0.875f, 1.0f}; // if / for / return など
+        ImVec4 Type{0.306f, 0.788f, 0.690f, 1.0f};        // float3 / Input などの型・名前空間
+        ImVec4 Function{0.863f, 0.863f, 0.667f, 1.0f};    // 関数呼び出し
+        ImVec4 Member{0.612f, 0.863f, 0.996f, 1.0f};      // .メンバー / self
+        ImVec4 Number{0.710f, 0.808f, 0.659f, 1.0f};
+        ImVec4 String{0.839f, 0.616f, 0.522f, 1.0f};
+        ImVec4 Comment{0.416f, 0.600f, 0.333f, 1.0f};
+        ImVec4 Attribute{0.863f, 0.745f, 0.431f, 1.0f};   // @editable など
+    };
+
     struct SnapSettings
     {
         bool Translate = false;
@@ -103,6 +141,7 @@ namespace EditorPreferences
 
         int UndoLimit = 30;
         SnapSettings Snap;
+        CodeEditorSettings CodeEditor;
     };
 
     Settings& Get();
@@ -113,6 +152,9 @@ namespace EditorPreferences
     std::vector<std::string> SplitList(const std::string& list);
     std::string JoinList(const std::vector<std::string>& items);
     const char* FontName(FontChoice font);
+    const char* CodeFontName(CodeFontChoice font);
+    // コードエディター用のフォント。未読み込み（ファイルが無いなど）のときは nullptr（現在のフォントを使う）
+    ImFont* CodeEditorFont();
 
     // Init（バックエンド初期化前）に一度だけ呼ぶ
     void Load();
@@ -155,5 +197,7 @@ namespace EditorPreferences
 
     // 設定ウィンドウの中身（BeginEditorWindow の内側から呼ぶ）
     void DrawPreferencesContent();
+    // コードエディターの表示設定（設定ウィンドウと UNA Code Space のポップアップで共用）
+    void DrawCodeEditorSettingsContent();
 } // namespace EditorPreferences
 

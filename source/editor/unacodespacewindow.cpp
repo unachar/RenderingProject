@@ -2,6 +2,7 @@
 #include "unacodespacewindow.h"
 #include "imguimanager.h"
 #include "editorpreferences.h"
+#include "editorworkspace.h"
 #include "proceduralio.h"
 #include "projectmanager.h"
 #include "componentmanager.h"
@@ -12,8 +13,10 @@
 #include "scripting/unalexer.h"
 #include "scripting/unavm.h"
 #include <imgui_internal.h>
+#include <shellapi.h>
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cstdio>
 
 namespace
@@ -47,6 +50,7 @@ namespace
         int CurrentColumn = 1;
         int PendingJumpByteOffset = -1;
         bool PendingFocusEditor = false;
+        bool PendingFocusWindow = false; // 次の Draw でウィンドウ（タブ）を前面に出す
 
         // Live syntax highlight & diagnostics cache
         uint64_t HighlightedHash = 0;
@@ -71,6 +75,11 @@ namespace
         std::string PendingInsertSnippet;
         ImVec2 CaretScreenPos = {0.0f, 0.0f};
         std::string StatusMessage;
+
+        // Visual Studio など外部エディターでの保存を検出して読み直すための監視状態
+        std::filesystem::path WatchedFilePath;
+        std::filesystem::file_time_type WatchedWriteTime{};
+        std::chrono::steady_clock::time_point NextFileWatchTime{};
     };
 
     CodeSpaceState s_State;
@@ -231,73 +240,253 @@ namespace
         }
     }
 
+    // ---- 外部エディター（Visual Studio 2026）連携 ------------------------------------
+
+    // コマンドを実行し、標準出力をそのまま返す（コンソール窓は出さない）
+    std::string RunProcessAndReadOutput(const std::wstring& commandLine)
+    {
+        SECURITY_ATTRIBUTES security{};
+        security.nLength = sizeof(security);
+        security.bInheritHandle = TRUE;
+
+        HANDLE readPipe = nullptr;
+        HANDLE writePipe = nullptr;
+        if (!CreatePipe(&readPipe, &writePipe, &security, 0))
+        {
+            return {};
+        }
+        SetHandleInformation(readPipe, HANDLE_FLAG_INHERIT, 0);
+
+        STARTUPINFOW startup{};
+        startup.cb = sizeof(startup);
+        startup.dwFlags = STARTF_USESTDHANDLES;
+        startup.hStdOutput = writePipe;
+        startup.hStdError = writePipe;
+
+        PROCESS_INFORMATION process{};
+        std::wstring mutableCommandLine = commandLine; // CreateProcessW は書き換え可能なバッファを要求する
+        const BOOL started = CreateProcessW(nullptr, mutableCommandLine.data(), nullptr, nullptr, TRUE,
+                                            CREATE_NO_WINDOW, nullptr, nullptr, &startup, &process);
+        CloseHandle(writePipe); // 子プロセス終了時に ReadFile が終わるよう、親側の書き込み口を閉じる
+
+        std::string output;
+        if (started)
+        {
+            char buffer[512];
+            DWORD bytesRead = 0;
+            while (ReadFile(readPipe, buffer, sizeof(buffer), &bytesRead, nullptr) && bytesRead > 0)
+            {
+                output.append(buffer, bytesRead);
+            }
+            WaitForSingleObject(process.hProcess, 5000);
+            CloseHandle(process.hThread);
+            CloseHandle(process.hProcess);
+        }
+        CloseHandle(readPipe);
+        return output;
+    }
+
+    // Visual Studio 2026（バージョン 18）の devenv.exe を vswhere で探す。結果は起動中ずっと使い回す
+    const std::filesystem::path& FindVisualStudio2026()
+    {
+        static bool s_Searched = false;
+        static std::filesystem::path s_DevenvPath;
+        if (s_Searched)
+        {
+            return s_DevenvPath;
+        }
+        s_Searched = true;
+
+        wchar_t programFilesX86[MAX_PATH]{};
+        if (GetEnvironmentVariableW(L"ProgramFiles(x86)", programFilesX86, MAX_PATH) == 0)
+        {
+            return s_DevenvPath;
+        }
+        const std::filesystem::path vswhere =
+            std::filesystem::path(programFilesX86) / L"Microsoft Visual Studio" / L"Installer" / L"vswhere.exe";
+        std::error_code error;
+        if (!std::filesystem::exists(vswhere, error))
+        {
+            return s_DevenvPath;
+        }
+
+        const std::wstring command =
+            L"\"" + vswhere.wstring() + L"\" -version [18.0,19.0) -products * -latest -utf8 -property productPath";
+        std::string output = RunProcessAndReadOutput(command);
+        while (!output.empty() && (output.back() == '\r' || output.back() == '\n' || output.back() == ' '))
+        {
+            output.pop_back();
+        }
+        const std::filesystem::path devenv = std::filesystem::u8path(output);
+        if (!output.empty() && std::filesystem::exists(devenv, error))
+        {
+            s_DevenvPath = devenv;
+        }
+        return s_DevenvPath;
+    }
+
+    // いま Code Space で編集している内容の元ファイル（無ければ空）
+    std::filesystem::path GetCurrentTargetFilePath()
+    {
+        if (!s_State.StandaloneFilePath.empty())
+        {
+            return s_State.StandaloneFilePath;
+        }
+        if (s_State.BoundEntity != g_kINVALID_ENTITY && Registry::IsAlive(s_State.BoundEntity) &&
+            ComponentManager::HasComponent<ScriptComponent>(s_State.BoundEntity))
+        {
+            const auto& script = ComponentManager::GetComponentUnchecked<ScriptComponent>(s_State.BoundEntity);
+            if (script.SyncWithAsset && !script.AssetPath.empty())
+            {
+                return std::filesystem::u8path(script.AssetPath);
+            }
+        }
+        return {};
+    }
+
+    // 自分で保存した直後などに、現在の更新時刻を「既知」として覚える（自分の保存で読み直さないため）
+    void RememberWatchedFileTime()
+    {
+        s_State.WatchedFilePath = GetCurrentTargetFilePath();
+        std::error_code error;
+        s_State.WatchedWriteTime = s_State.WatchedFilePath.empty()
+                                       ? std::filesystem::file_time_type{}
+                                       : std::filesystem::last_write_time(s_State.WatchedFilePath, error);
+    }
+
+    // Visual Studio などで .una が保存されたら、Code Space の表示とスクリプトを読み直す
+    void ReloadIfChangedOnDisk()
+    {
+        const auto now = std::chrono::steady_clock::now();
+        if (now < s_State.NextFileWatchTime)
+        {
+            return;
+        }
+        s_State.NextFileWatchTime = now + std::chrono::milliseconds(500);
+
+        const std::filesystem::path path = GetCurrentTargetFilePath();
+        if (path.empty())
+        {
+            return;
+        }
+        std::error_code error;
+        const auto writeTime = std::filesystem::last_write_time(path, error);
+        if (error)
+        {
+            return;
+        }
+        if (path != s_State.WatchedFilePath)
+        {
+            // 対象ファイルが変わった：最初の時刻を覚えるだけ
+            s_State.WatchedFilePath = path;
+            s_State.WatchedWriteTime = writeTime;
+            return;
+        }
+        if (writeTime == s_State.WatchedWriteTime)
+        {
+            return;
+        }
+        s_State.WatchedWriteTime = writeTime;
+
+        if (s_State.BufferDirty)
+        {
+            s_State.StatusMessage = "外部でファイルが変更されました（未保存の編集があるため読み込んでいません）";
+            return;
+        }
+
+        std::string loaded;
+        std::string loadError;
+        if (!ScriptSystem::LoadSourceFromFile(path, loaded, loadError) || loaded == s_State.Buffer)
+        {
+            return;
+        }
+        s_State.Buffer = std::move(loaded);
+        s_State.HighlightedHash = 0;
+        s_State.CompletionOpen = false;
+        // 強制コンパイルにしない：ScriptSystem 側が同じ内容をコンパイル済みなら作り直さない
+        RefreshSyntaxAndCompileCache(false);
+        s_State.StatusMessage = "外部エディターでの変更を読み込みました: " + path.filename().generic_string();
+    }
+
     bool IsControlFlowWord(const std::string& word)
     {
         return word == "if" || word == "else" || word == "for" || word == "while" || word == "switch" ||
                word == "case" || word == "default" || word == "return" || word == "break" || word == "continue";
     }
 
+    ImU32 ToColorU32(const ImVec4& color)
+    {
+        return ImGui::ColorConvertFloat4ToU32(color);
+    }
+
+    // トークンの種類からシンタックスハイライトの色を決める（色はエディター設定のコードエディター項目）
     ImU32 ClassifyTokenColor(const std::vector<Una::Token>& tokens, size_t index)
     {
+        const auto& colors = EditorPreferences::Get().CodeEditor;
+        if (!colors.SyntaxHighlight)
+        {
+            return ToColorU32(colors.Text);
+        }
+
         const Una::Token& tok = tokens[index];
         switch (tok.Kind)
         {
             case Una::TokenKind::Comment:
-                return IM_COL32(106, 153, 85, 255);
+                return ToColorU32(colors.Comment);
 
             case Una::TokenKind::StringLiteral:
-                return IM_COL32(214, 157, 133, 255);
+                return ToColorU32(colors.String);
 
             case Una::TokenKind::IntLiteral:
             case Una::TokenKind::FloatLiteral:
-                return IM_COL32(181, 206, 168, 255);
+                return ToColorU32(colors.Number);
 
             case Una::TokenKind::At:
-                return IM_COL32(220, 190, 110, 255);
+                return ToColorU32(colors.Attribute);
 
             case Una::TokenKind::Identifier: {
                 if (index > 0 && tokens[index - 1].Kind == Una::TokenKind::At)
                 {
-                    return IM_COL32(220, 190, 110, 255);
+                    return ToColorU32(colors.Attribute);
                 }
                 if (IsControlFlowWord(tok.Text))
                 {
-                    return IM_COL32(216, 160, 223, 255);
+                    return ToColorU32(colors.ControlFlow);
                 }
                 if (Una::Lexer::IsKeyword(tok.Text))
                 {
-                    return IM_COL32(86, 156, 214, 255);
+                    return ToColorU32(colors.Keyword);
                 }
                 if (tok.Text == "void" || tok.Text == "bool" || tok.Text == "int" || tok.Text == "float" ||
                     tok.Text == "string")
                 {
-                    return IM_COL32(86, 156, 214, 255);
+                    return ToColorU32(colors.Keyword);
                 }
                 if (Una::Lexer::IsTypeKeyword(tok.Text) || Una::ApiCatalog::IsKnownNamespace(tok.Text))
                 {
-                    return IM_COL32(78, 201, 176, 255);
+                    return ToColorU32(colors.Type);
                 }
                 if (tok.Text == "self" || tok.Text == "transform")
                 {
-                    return IM_COL32(156, 220, 254, 255);
+                    return ToColorU32(colors.Member);
                 }
                 if (tok.Text == "GetComponent" || tok.Text == "HasComponent" || tok.Text == "AddComponent")
                 {
-                    return IM_COL32(220, 220, 170, 255);
+                    return ToColorU32(colors.Function);
                 }
                 if (index + 1 < tokens.size() && tokens[index + 1].Kind == Una::TokenKind::LParen)
                 {
-                    return IM_COL32(220, 220, 170, 255);
+                    return ToColorU32(colors.Function);
                 }
                 if (index > 0 && tokens[index - 1].Kind == Una::TokenKind::Dot)
                 {
-                    return IM_COL32(156, 220, 254, 255);
+                    return ToColorU32(colors.Member);
                 }
-                return IM_COL32(222, 226, 234, 255);
+                return ToColorU32(colors.Text);
             }
 
             default:
-                return IM_COL32(204, 208, 216, 255);
+                return ToColorU32(colors.Text);
         }
     }
 
@@ -649,6 +838,7 @@ namespace
                 s_State.StandaloneFilePath = targetPath;
             }
             s_State.BufferDirty = false;
+            RememberWatchedFileTime();
             s_State.StatusMessage = "保存完了: " + displayPath;
             ImGuiManager::AddLog("UNA Script 保存: %s", displayPath.c_str());
         }
@@ -657,6 +847,24 @@ namespace
             s_State.StatusMessage = saveError;
             ImGuiManager::AddLog("UNA Script 保存失敗: %s", saveError.c_str());
         }
+    }
+
+    void OpenCurrentCodeInVisualStudio()
+    {
+        // Visual Studio はディスク上のファイルを開くので、未保存の編集があれば先に保存する
+        if (s_State.BufferDirty || GetCurrentTargetFilePath().empty())
+        {
+            SaveCurrentCodeToFile(false);
+        }
+        const std::filesystem::path path = GetCurrentTargetFilePath();
+        if (path.empty())
+        {
+            s_State.StatusMessage = ".una ファイルに保存してから開いてください";
+            return;
+        }
+        s_State.StatusMessage = UnaCodeSpaceWindow::OpenInVisualStudio(path)
+                                    ? "Visual Studio 2026 で開きました（保存すると自動で読み込み直します）"
+                                    : "Visual Studio 2026 を起動できませんでした";
     }
 
     void DrawToolbar()
@@ -724,6 +932,14 @@ namespace
         }
 
         ImGui::SameLine();
+        if (ImGui::Button("Visual Studio で開く"))
+        {
+            OpenCurrentCodeInVisualStudio();
+        }
+        ImGui::SetItemTooltip("Visual Studio 2026 で開きます。UNA 拡張（tools/UnaLanguage）を入れると補完・エラー表示が使えます。\n"
+                              "Visual Studio で保存すると、エンジン側が自動で読み込み直します");
+
+        ImGui::SameLine();
         if (ImGui::Button(".una を開く..."))
         {
             std::filesystem::path chosen;
@@ -789,6 +1005,19 @@ namespace
         }
 
         ImGui::SameLine();
+        if (ImGui::Button("表示設定..."))
+        {
+            ImGui::OpenPopup("UnaAppearancePopup");
+        }
+        ImGui::SetItemTooltip("コードの文字色・背景色・シンタックスハイライト・フォント・文字サイズを変更します");
+        if (ImGui::BeginPopup("UnaAppearancePopup"))
+        {
+            ImGui::TextDisabled("コードエディターの表示設定（エディター設定にも同じ項目があります）");
+            EditorPreferences::DrawCodeEditorSettingsContent();
+            ImGui::EndPopup();
+        }
+
+        ImGui::SameLine();
         ImGui::Checkbox("API 辞書", &s_State.ShowApiSidebar);
 
         // Compile status badge on the right
@@ -803,14 +1032,33 @@ namespace
         }
     }
 
+    // InputTextMultiline が内部で作る子ウィンドウを探す。
+    // 子ウィンドウの ID はウィジェット ID ではなく「親の名前/ラベル_ID」の名前から作られるため、名前で引く。
+    ImGuiWindow* FindMultilineInputChildWindow(const char* label, ImGuiID widgetId)
+    {
+        const ImGuiWindow* parent = ImGui::GetCurrentWindow();
+        char childName[512]{};
+        std::snprintf(childName, sizeof(childName), "%s/%s_%08X", parent->Name, label, widgetId);
+        return ImGui::FindWindowByName(childName);
+    }
+
     void DrawCodeEditorPane(float editorHeight)
     {
-        const float gutterWidth = 48.0f;
+        const auto& codeSettings = EditorPreferences::Get().CodeEditor;
+        // コード部分（行番号・本文・カーソル）だけ、設定したフォントとサイズで描く
+        ImGui::PushFont(EditorPreferences::CodeEditorFont(), codeSettings.FontSize);
+
+        const float fontSize = ImGui::GetFontSize();
+        const float gutterWidth = (std::max)(48.0f, ImGui::CalcTextSize("00000").x + 16.0f);
         const ImVec2 avail = ImGui::GetContentRegionAvail();
         const float totalWidth = (std::max)(avail.x, 120.0f);
         const float codeWidth = (std::max)(totalWidth - gutterWidth, 80.0f);
-        const float fontSize = ImGui::GetFontSize();
         const ImGuiStyle& style = ImGui::GetStyle();
+        const ImVec4 codeBackground = codeSettings.Background;
+        // 行番号の帯は本文の背景より少し明るくして境界を分かりやすくする
+        const ImVec4 gutterBackground(codeBackground.x + (1.0f - codeBackground.x) * 0.04f,
+                                      codeBackground.y + (1.0f - codeBackground.y) * 0.04f,
+                                      codeBackground.z + (1.0f - codeBackground.z) * 0.04f, 1.0f);
 
         ImGui::BeginGroup();
 
@@ -819,7 +1067,7 @@ namespace
         const ImVec2 gutterMax = ImVec2(gutterMin.x + gutterWidth, gutterMin.y + editorHeight);
         ImGui::InvisibleButton("##UnaGutter", ImVec2(gutterWidth, editorHeight));
         ImDrawList* parentDrawList = ImGui::GetWindowDrawList();
-        parentDrawList->AddRectFilled(gutterMin, gutterMax, IM_COL32(26, 29, 36, 255));
+        parentDrawList->AddRectFilled(gutterMin, gutterMax, ImGui::ColorConvertFloat4ToU32(gutterBackground));
         parentDrawList->AddLine(ImVec2(gutterMax.x - 1.0f, gutterMin.y), ImVec2(gutterMax.x - 1.0f, gutterMax.y),
                                 IM_COL32(52, 58, 70, 255));
 
@@ -903,7 +1151,7 @@ namespace
         }
 
         // Push dark code background and transparent raw text so our colored syntax overlay draws crisply
-        ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(0.086f, 0.094f, 0.114f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_FrameBg, codeBackground);
         ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
         ImGui::PushStyleColor(ImGuiCol_TextSelectedBg, ImVec4(0.18f, 0.36f, 0.62f, 0.55f));
 
@@ -948,7 +1196,7 @@ namespace
         ImVec2 scrollbarSizes = {0.0f, 0.0f};
         ImDrawList* codeDrawList = parentDrawList;
 
-        if (ImGuiWindow* innerWindow = ImGui::FindWindowByID(editorWidgetId))
+        if (ImGuiWindow* innerWindow = FindMultilineInputChildWindow("##UnaCodeSourceInput", editorWidgetId))
         {
             scrollY = innerWindow->Scroll.y;
             scrollbarSizes = innerWindow->ScrollbarSizes;
@@ -1016,8 +1264,8 @@ namespace
             char numBuf[16]{};
             std::snprintf(numBuf, sizeof(numBuf), "%d", lineNum);
             const ImVec2 numSize = ImGui::CalcTextSize(numBuf);
-            const ImU32 lineCol =
-                (lineNum == s_State.CurrentLine) ? IM_COL32(215, 225, 245, 255) : IM_COL32(110, 118, 134, 255);
+            const ImU32 lineCol = ImGui::ColorConvertFloat4ToU32(
+                (lineNum == s_State.CurrentLine) ? codeSettings.CurrentLineNumber : codeSettings.LineNumber);
             parentDrawList->AddText(ImVec2(gutterMax.x - 8.0f - numSize.x, y), lineCol, numBuf);
         }
 
@@ -1089,8 +1337,8 @@ namespace
                         std::clamp(static_cast<size_t>(std::max(0, s_State.CursorBytePos)), lineStart, rawSize);
                     const float cx = textOriginX + ImGui::CalcTextSize(rawBase + lineStart, rawBase + safeCursor).x;
                     const float cy = textOriginY + static_cast<float>(curLineIdx) * fontSize;
-                    codeDrawList->AddLine(ImVec2(cx, cy), ImVec2(cx, cy + fontSize), IM_COL32(235, 240, 255, 255),
-                                          1.5f);
+                    codeDrawList->AddLine(ImVec2(cx, cy), ImVec2(cx, cy + fontSize),
+                                          ImGui::ColorConvertFloat4ToU32(codeSettings.Text), 1.5f);
                 }
             }
         }
@@ -1099,6 +1347,7 @@ namespace
         parentDrawList->PopClipRect();
 
         ImGui::EndGroup();
+        ImGui::PopFont();
     }
 
     void DrawIntelliSensePopup()
@@ -1354,7 +1603,7 @@ void UnaCodeSpaceWindow::OpenForEntity(EntityID entity)
     s_State.CompletionOpen = false;
     s_State.PendingFocusEditor = true;
     SyncBufferFromBoundTarget();
-    ImGui::SetWindowFocus("UNA Code Space###UnaCodeSpaceWindow");
+    s_State.PendingFocusWindow = true;
 }
 
 void UnaCodeSpaceWindow::OpenFile(const std::filesystem::path& path)
@@ -1374,7 +1623,31 @@ void UnaCodeSpaceWindow::OpenFile(const std::filesystem::path& path)
     s_State.CompletionOpen = false;
     s_State.PendingFocusEditor = true;
     RefreshSyntaxAndCompileCache(true);
-    ImGui::SetWindowFocus("UNA Code Space###UnaCodeSpaceWindow");
+    s_State.PendingFocusWindow = true;
+}
+
+bool UnaCodeSpaceWindow::OpenInVisualStudio(const std::filesystem::path& path)
+{
+    const std::filesystem::path& devenv = FindVisualStudio2026();
+    if (devenv.empty())
+    {
+        ImGuiManager::AddLog("Visual Studio 2026 が見つかりません（vswhere で検出できませんでした）");
+        return false;
+    }
+
+    std::error_code error;
+    const std::filesystem::path absolutePath = std::filesystem::absolute(path, error);
+    // /edit：起動中の Visual Studio があればそのウィンドウで開き、無ければ新しく起動する
+    const std::wstring parameters = L"/edit \"" + (error ? path : absolutePath).wstring() + L"\"";
+    const HINSTANCE result =
+        ShellExecuteW(nullptr, L"open", devenv.c_str(), parameters.c_str(), nullptr, SW_SHOWNORMAL);
+    if (reinterpret_cast<INT_PTR>(result) <= 32)
+    {
+        ImGuiManager::AddLog("Visual Studio 2026 の起動に失敗しました: %s", path.generic_string().c_str());
+        return false;
+    }
+    ImGuiManager::AddLog("Visual Studio 2026 で開きました: %s", path.generic_string().c_str());
+    return true;
 }
 
 void UnaCodeSpaceWindow::Draw(bool* open)
@@ -1411,17 +1684,23 @@ void UnaCodeSpaceWindow::Draw(bool* open)
     }
 
     ImGui::SetNextWindowSize(ImVec2(980.0f, 680.0f), ImGuiCond_FirstUseEver);
-    bool visible = (open != nullptr) ? *open : true;
-    const bool expanded = ImGui::Begin("UNA Code Space###UnaCodeSpaceWindow", open ? &visible : nullptr);
-    if (open)
+    if (s_State.PendingFocusWindow)
     {
-        *open = visible;
+        ImGui::SetNextWindowFocus();
+        s_State.PendingFocusWindow = false;
     }
+    // BeginEditorWindow を使い、他のパネルと同じくタイトルバー / タブの最大化ボタン・Shift+Space・
+    // 右クリックメニューで最大化と元に戻すをできるようにする。
+    // 領域として描くときは BeginEditorWindow が領域の表示フラグ（= open と同じ変数）を直接 false にするので、
+    // ローカル変数にコピーして書き戻すと × で閉じた結果を上書きしてしまう。open をそのまま渡す。
+    const bool expanded = EditorWindowRegistry::BeginEditorWindow("UNA Code Space###UnaCodeSpaceWindow", open);
+    const bool visible = (open != nullptr) ? *open : true;
 
     s_State.WindowFocused = expanded && visible && ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows);
 
     if (expanded && visible)
     {
+        ReloadIfChangedOnDisk();
         DrawToolbar();
         ImGui::Separator();
 

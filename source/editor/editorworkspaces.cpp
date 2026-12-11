@@ -1,6 +1,7 @@
 ﻿#include "pch.h"
 #include "niagarawindow.h"
 #include "unacodespacewindow.h"
+#include "unablueprintwindow.h"
 #include "imguimanager.h"
 #include "editorworkspace.h"
 #include "animationpreviewwindow.h"
@@ -51,6 +52,10 @@ void ImGuiManager::InitializeWorkspaces()
                                  &m_ShowUnaCodeSpaceWindow,
                                  [] { UnaCodeSpaceWindow::Draw(&m_ShowUnaCodeSpaceWindow); }, kAuthoring,
                                  "UNA Script Code Space Editor IntelliSense C++"});
+        registry.RegisterWindow({"una_blueprint", "UNA Blueprint（ノードスクリプト）", "UNA Blueprint",
+                                 &m_ShowUnaBlueprintWindow,
+                                 [] { UnaBlueprintWindow::Draw(&m_ShowUnaBlueprintWindow); }, kAuthoring,
+                                 "UNA Blueprint Visual Scripting Node Graph Event"});
         registry.RegisterWindow({"chemistry", "化学シミュレーション", "化学シミュレーション", &m_ShowChemistryWindow,
                                  DrawChemistryWindow, kAuthoring, "Science Chemistry Simulation NaCl Diffusion"});
         registry.RegisterWindow({"science_settings", "科学設定", "科学設定", &m_ShowScienceSettingsWindow,

@@ -2,6 +2,7 @@
 #include "niagaragraph.h"
 #include "graphvisuals.h"
 #include "graphui.h"
+#include "editormenus.h"
 #include <unordered_map>
 #include <unordered_set>
 #include "../../External/imgui-node-editor/imgui_node_editor.h"
@@ -70,6 +71,8 @@ namespace NiagaraGraph
         const ImVec2 canvasScreenMax(canvasScreenMin.x + (std::max)(canvasAvail.x, 1.0f),
                                      canvasScreenMin.y + canvasHeight);
         Nodes::Begin("NiagaraModuleCanvas", {0, canvasHeight});
+        const float canvasFontDensity = GraphUI::CanvasFontDensity();
+        GraphUI::SetCanvasFontDensity(canvasFontDensity); // 拡大しても文字をくっきり
         const bool canvasHovered = ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows);
         const ImVec2 canvasVisibleMin = Nodes::ScreenToCanvas(canvasScreenMin);
         const ImVec2 canvasVisibleMax = Nodes::ScreenToCanvas(canvasScreenMax);
@@ -317,10 +320,12 @@ namespace NiagaraGraph
         }
         Nodes::EndDelete();
         static Nodes::PinId contextPin;
+        static Nodes::NodeId contextNode;
         if (Nodes::ShowBackgroundContextMenu())
         {
             openPalette = true;
         }
+        const bool nodeMenu = Nodes::ShowNodeContextMenu(&contextNode);
         const auto& io = ImGui::GetIO();
         if (canvasHovered && !io.WantTextInput && !io.KeyCtrl && !io.KeyShift && !io.KeyAlt &&
             ImGui::IsKeyPressed(ImGuiKey_Tab, false))
@@ -328,6 +333,35 @@ namespace NiagaraGraph
             openPalette = true;
         }
         Nodes::Suspend();
+        GraphUI::SetCanvasFontDensity(1.0f); // ポップアップは画面座標（等倍）
+        if (nodeMenu)
+        {
+            if (!Nodes::IsNodeSelected(contextNode))
+            {
+                Nodes::SelectNode(contextNode);
+            }
+            ImGui::OpenPopup("NiagaraNodeMenu");
+        }
+        if (ImGui::BeginPopup("NiagaraNodeMenu"))
+        {
+            // UE と同じく、ノードの右クリックは「ノードの操作」
+            if (const auto* node = module.Graph.FindNode(contextNode.Get()))
+            {
+                ImGui::TextDisabled("%s", MaterialGraph::Definition(node->Kind).Name);
+                EditorMenus::Section("ノードの操作");
+                if (EditorMenus::Item(VectorIcons::Icon::Check, "このノードを出力に", nullptr, node->OutputPin != 0,
+                                      0, module.OutputPin == node->OutputPin))
+                {
+                    module.OutputPin = node->OutputPin;
+                    changed = true;
+                }
+                if (EditorMenus::Item(VectorIcons::Icon::Delete, "削除", "Delete"))
+                {
+                    Nodes::DeleteNode(contextNode); // 次のフレームの BeginDelete で消す（Delete キーと同じ経路）
+                }
+            }
+            ImGui::EndPopup();
+        }
         if (openPalette)
         {
             const ImVec2 center((canvasScreenMin.x + canvasScreenMax.x) * 0.5f, (canvasScreenMin.y + canvasScreenMax.y) * 0.5f);
@@ -359,24 +393,26 @@ namespace NiagaraGraph
             const auto* node = module.Graph.FindPinNode(contextPin.Get(), &input, &inputIndex);
             if (node)
             {
-                if (input && inputIndex < node->PinValues.size() && ImGui::MenuItem("既定値に戻す"))
+                EditorMenus::Section("ピンの操作");
+                if (input && inputIndex < node->PinValues.size() &&
+                    EditorMenus::MenuItem(VectorIcons::Icon::Undo, "既定値に戻す"))
                 {
                     module.Graph.FindNode(node->Id)->PinValues[inputIndex] = std::nanf("");
                     changed = true;
                 }
                 if (!input)
                 {
-                    if (ImGui::MenuItem("このピンを出力に"))
+                    if (EditorMenus::MenuItem(VectorIcons::Icon::Check, "このピンを出力に"))
                     {
                         module.OutputPin = contextPin.Get();
                         changed = true;
                     }
                     if (node->SplitPins.empty() && module.Graph.CanSplitOutput(node->Id) &&
-                        ImGui::MenuItem("ピンを分割"))
+                        EditorMenus::MenuItem(VectorIcons::Icon::Unlink, "ピンを分割"))
                     {
                         changed |= module.Graph.SplitOutput(node->Id, diagnostic);
                     }
-                    if (!node->SplitPins.empty() && ImGui::MenuItem("ピンを統合"))
+                    if (!node->SplitPins.empty() && EditorMenus::MenuItem(VectorIcons::Icon::Link, "ピンを統合"))
                     {
                         if (std::find(node->SplitPins.begin(), node->SplitPins.end(), module.OutputPin) !=
                             node->SplitPins.end())
@@ -386,7 +422,7 @@ namespace NiagaraGraph
                         changed |= module.Graph.RecombineOutput(node->Id);
                     }
                 }
-                if (connected.contains(contextPin.Get()) && ImGui::MenuItem("接続を解除"))
+                if (connected.contains(contextPin.Get()) && EditorMenus::MenuItem(VectorIcons::Icon::Unlink, "接続を解除"))
                 {
                     std::vector<uint64_t> links;
                     for (const auto& link : module.Graph.Links)
@@ -405,7 +441,9 @@ namespace NiagaraGraph
             ImGui::EndPopup();
         }
         Nodes::Resume();
+        GraphUI::SetCanvasFontDensity(canvasFontDensity);
         Nodes::End();
+        GraphUI::SetCanvasFontDensity(1.0f);
         // キャンバスの上に重ねる操作ボタンとミニマップ（ノードより前に出すため End の後に描く）
         switch (GraphUI::CanvasOverlay(canvasScreenMin, canvasScreenMax, view.ShowMinimap, view.Maximized))
         {

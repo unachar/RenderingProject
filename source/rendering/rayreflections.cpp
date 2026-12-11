@@ -24,6 +24,8 @@
 #include "temporalhistory.h"
 #include "gpumemorybudget.h"
 #include "shader16bit.h"
+#include "materialmanager.h"
+#include "texturemanager.h"
 #include "../../shader/hlsl/NeuralGiVisibility.hlsli"
 #include <map>
 #include <algorithm>
@@ -53,6 +55,11 @@ namespace
     constexpr UINT kEmissionDescriptors = kTextureDescriptors + kMaximumMeshes;
     // POM の高さマップ（メッシュごと、t0 space12）。
     constexpr UINT kHeightDescriptors = kEmissionDescriptors + kMaximumMeshes;
+    // マテリアルグラフのプログラムと、グラフが読むテクスチャ（t0 space13）。エンジンのテクスチャ表
+    // （g_kTEXTURE_SRV_START_INDEX から g_kMAX_SRVS 個）と同じ番号で並べ、ラスターと同じ番号で読めるようにする。
+    constexpr UINT kMaterialTextureCount = RendererState::g_kMAX_SRVS;
+    constexpr UINT kMaterialTextureDescriptors = kHeightDescriptors + kMaximumMeshes;
+    constexpr UINT kMaterialTextureRootParameter = 27;
     constexpr UINT kGiSrv = RendererState::g_kHIZ_MIP_SRV_START_INDEX + 2 * RendererState::g_kHIZ_MAX_MIPS + 44;
     static_assert(kGiSrv + kFrames <= RendererState::g_kCLOUD_DESCRIPTOR_START);
     constexpr UINT kResultSrv = RendererState::g_kHIZ_MIP_SRV_START_INDEX + 2 * RendererState::g_kHIZ_MAX_MIPS + 40;
@@ -69,6 +76,10 @@ namespace
         XMUINT4 Surface{};
         std::array<ProcStudio::TextureGpuParams, 3> Noise{};
         XMFLOAT4 NoiseSurface{};
+        // x = プログラムのテクスチャ表の番号 + 1（0 = なし）、y = 乱数の種、z = 種の有無
+        XMUINT4 Graph{};
+        XMFLOAT4 GraphBoundsCenter{};
+        XMFLOAT4 GraphBoundsExtents{}; // w = 範囲の有無
     };
 
     struct FrameConstants
@@ -86,6 +97,7 @@ namespace
         XMUINT4 ReSTIRState{}; // 履歴有効、リザーバー幅、空間可視性、未使用
         XMFLOAT4 Stability{};
         XMFLOAT4 SharcPreviousCamera{};
+        XMFLOAT4 CloudParallax{}; // x = 雲の代表高度、y = 有効
     };
 
     struct ReflectionLight
@@ -95,7 +107,7 @@ namespace
     };
 
     static_assert(sizeof(ReflectionLight) == 80);
-    static_assert(sizeof(MeshConstants) == 848 && sizeof(FrameConstants) <= 512);
+    static_assert(sizeof(MeshConstants) == 896 && sizeof(FrameConstants) <= 512);
     ComPtr<ID3D12Resource> g_AdaptiveRadiance, g_AdaptiveGuide;
     ComPtr<ID3D12PipelineState> g_AdaptiveCapture;
     bool g_AdaptiveValid = false, g_BudgetValid = false;
@@ -178,6 +190,14 @@ namespace
         };
 
         vector<DescriptorRecord> Descriptors;
+        // マテリアルグラフ用のテクスチャ表（kMaterialTextureDescriptors から）。前回と同じなら SRV を作り直さない
+        struct MaterialTextureRecord
+        {
+            ComPtr<ID3D12Resource> Resource;
+            UINT Mip = 0;
+            bool Valid = false;
+        };
+        vector<MaterialTextureRecord> MaterialTextures;
         UINT Width = 0, Height = 0;
         bool LumenDescriptorsInitialized = false;
         bool LumenDescriptorsActive = false;
@@ -376,6 +396,84 @@ namespace
         g_Device->CreateShaderResourceView(resource, &desc, handle);
     }
 
+    // マテリアルグラフが読むテクスチャ表（t0 space13）を、エンジンのテクスチャ表と同じ番号で並べる。
+    // 反射に映るグラフのプログラムと、そのプログラムが参照するテクスチャだけを並べ、残りは null SRV にする
+    // （表の全 512 枚に毎フレーム状態遷移を掛けないため）。
+    template <typename TrackSampled>
+    void WriteMaterialTextureTable(FrameResources& frame, const vector<RaytracingGeometry>& geometry,
+                                   TrackSampled&& trackSampledResource)
+    {
+        static vector<uint8_t> wanted;
+        wanted.assign(kMaterialTextureCount, 0);
+        bool anyGraph = false;
+        for (const auto& entry : geometry)
+        {
+            const int program = entry.GraphProgramID - static_cast<int>(RendererState::g_kTEXTURE_SRV_START_INDEX);
+            if (entry.GraphProgramID < 0 || program < 0 || program >= static_cast<int>(kMaterialTextureCount))
+            {
+                continue;
+            }
+            anyGraph = true;
+            wanted[program] = 2; // プログラム（データテクスチャ）
+            if (const auto* slots = MaterialManager::GetGraphTextureSlots(entry.GraphMaterial))
+            {
+                for (const int slot : *slots)
+                {
+                    if (slot >= 0 && slot < static_cast<int>(kMaterialTextureCount) && wanted[slot] == 0)
+                    {
+                        wanted[slot] = 1; // グラフが読むテクスチャ
+                    }
+                }
+            }
+        }
+        if (!anyGraph && frame.MaterialTextures.empty())
+        {
+            return; // グラフを使うメッシュが一度も無い：表は使われない
+        }
+        if (frame.MaterialTextures.size() != kMaterialTextureCount)
+        {
+            frame.MaterialTextures.assign(kMaterialTextureCount, {});
+        }
+        for (UINT index = 0; index < kMaterialTextureCount; ++index)
+        {
+            const int srvIndex = static_cast<int>(RendererState::g_kTEXTURE_SRV_START_INDEX + index);
+            ComPtr<ID3D12Resource> resource;
+            UINT mip = 0;
+            if (wanted[index] == 2)
+            {
+                resource = TextureManager::GetDataTextureResource(srvIndex);
+            }
+            else if (wanted[index] == 1)
+            {
+                resource = TextureManager::GetTextureResource(srvIndex, &mip);
+            }
+            // 2D の単一テクスチャ以外（配列・キューブ・3D）は、Texture2D の SRV にできないので読まない
+            if (resource)
+            {
+                const auto desc = resource->GetDesc();
+                if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.DepthOrArraySize != 1)
+                {
+                    resource.Reset();
+                    mip = 0;
+                }
+            }
+            auto& record = frame.MaterialTextures[index];
+            if (!record.Valid || record.Resource.Get() != resource.Get() || record.Mip != mip)
+            {
+                TextureSrv(resource.Get(), Cpu(frame.Heap.Get(), kMaterialTextureDescriptors + index), mip);
+                record.Resource = resource;
+                record.Mip = mip;
+                record.Valid = true;
+            }
+            // データテクスチャは常に全ステージの読み取り状態。マテリアルのテクスチャは他のメッシュの
+            // テクスチャと同じく、ピクセルシェーダー読み取りからコンピュートでも読める状態へ一時的に移す。
+            if (wanted[index] == 1)
+            {
+                trackSampledResource(resource.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+            }
+        }
+    }
+
     void BufferSrv(ID3D12Resource* resource, D3D12_CPU_DESCRIPTOR_HANDLE handle)
     {
         D3D12_SHADER_RESOURCE_VIEW_DESC desc{};
@@ -407,12 +505,13 @@ namespace
             D3D12_DESCRIPTOR_HEAP_DESC desc{};
             desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
             desc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
-            desc.NumDescriptors = kHeightDescriptors + kMaximumMeshes;
+            desc.NumDescriptors = kMaterialTextureDescriptors + kMaterialTextureCount;
             if (FAILED(g_Device->CreateDescriptorHeap(&desc, IID_PPV_ARGS(&frame.Heap))))
             {
                 return false;
             }
             frame.Descriptors.clear(); // 新しいヒープは中身が空
+            frame.MaterialTextures.clear();
             frame.LumenDescriptorsInitialized = false;
             frame.LumenDescriptorsActive = false;
         }
@@ -871,7 +970,7 @@ bool RayReflections::Initialize(ID3D12Device* device, ID3D12DescriptorHeap* engi
     g_Device = device;
     g_EngineHeap = engineHeap;
     g_Increment = increment;
-    CD3DX12_DESCRIPTOR_RANGE ranges[16];
+    CD3DX12_DESCRIPTOR_RANGE ranges[17];
     ranges[0].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 4, 1);
     ranges[1].Init(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 2, 0);
     for (UINT i = 2; i < 6; ++i)
@@ -888,8 +987,10 @@ bool RayReflections::Initialize(ID3D12Device* device, ID3D12DescriptorHeap* engi
     ranges[13].Init(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 11, 0, 11, 3);
     ranges[14].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, kMaximumMeshes, 0, 12); // POM の高さマップ
     ranges[15].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 2, 6);                // 雲のパノラマ
+    ranges[16].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, kMaterialTextureCount, 0, 13); // マテリアルグラフのテクスチャ表
     static_assert(kCloudPanoramaRootParameter == kNeuralGiRootParameter + 1);
-    CD3DX12_ROOT_PARAMETER parameters[kCloudPanoramaRootParameter + 1];
+    static_assert(kMaterialTextureRootParameter == kCloudPanoramaRootParameter + 1);
+    CD3DX12_ROOT_PARAMETER parameters[kMaterialTextureRootParameter + 1];
     parameters[0].InitAsShaderResourceView(25);
     parameters[1].InitAsShaderResourceView(0);
     parameters[2].InitAsConstantBufferView(6);
@@ -916,6 +1017,7 @@ bool RayReflections::Initialize(ID3D12Device* device, ID3D12DescriptorHeap* engi
     parameters[24].InitAsShaderResourceView(0, 16);
     parameters[kNeuralGiRootParameter].InitAsUnorderedAccessView(0, 17);
     parameters[kCloudPanoramaRootParameter].InitAsDescriptorTable(1, &ranges[15]);
+    parameters[kMaterialTextureRootParameter].InitAsDescriptorTable(1, &ranges[16]);
     const CD3DX12_STATIC_SAMPLER_DESC samplers[2] = {
         CD3DX12_STATIC_SAMPLER_DESC(0, D3D12_FILTER_MIN_MAG_MIP_LINEAR, D3D12_TEXTURE_ADDRESS_MODE_WRAP,
                                     D3D12_TEXTURE_ADDRESS_MODE_WRAP, D3D12_TEXTURE_ADDRESS_MODE_WRAP),
@@ -1278,6 +1380,17 @@ bool RayReflections::Execute(ID3D12GraphicsCommandList* commands, ID3D12Resource
         mesh.NoiseSurface.x = geometry.NoiseNormalScale;
         mesh.BaseColor = geometry.BaseColor;
         mesh.Emission = geometry.Emission;
+        mesh.Graph = {};
+        const int graphProgram =
+            geometry.GraphProgramID - static_cast<int>(RendererState::g_kTEXTURE_SRV_START_INDEX);
+        if (geometry.GraphProgramID >= 0 && graphProgram >= 0 && graphProgram < static_cast<int>(kMaterialTextureCount))
+        {
+            mesh.Graph = {static_cast<UINT>(graphProgram) + 1u, geometry.GraphSeed, geometry.GraphHasSeed ? 1u : 0u, 0u};
+        }
+        mesh.GraphBoundsCenter = {geometry.GraphBoundsCenter.x, geometry.GraphBoundsCenter.y,
+                                  geometry.GraphBoundsCenter.z, 0.0f};
+        mesh.GraphBoundsExtents = {geometry.GraphBoundsExtents.x, geometry.GraphBoundsExtents.y,
+                                   geometry.GraphBoundsExtents.z, geometry.GraphHasBounds ? 1.0f : 0.0f};
         UINT triangleCount = geometry.IndexCount / 3;
         if (!geometry.Indices)
         {
@@ -1340,6 +1453,7 @@ bool RayReflections::Execute(ID3D12GraphicsCommandList* commands, ID3D12Resource
         trackSampledResource(geometry.Vertices.Get(), geometry.VertexState);
         trackSampledResource(geometry.Indices.Get(), geometry.IndexState);
     }
+    WriteMaterialTextureTable(frame, frame.Geometry, trackSampledResource);
     if (!EnsureMappedUpload(frame.Meshes, meshes.size() * sizeof(MeshConstants)))
     {
         return false;
@@ -1492,6 +1606,11 @@ bool RayReflections::Execute(ID3D12GraphicsCommandList* commands, ID3D12Resource
         constants.SharcPreviousCamera = constants.Camera;
     }
     g_SharcPreviousCamera = constants.Camera;
+    {
+        float cloudHeight = 0.0f;
+        const bool cloudParallax = CloudRenderer::GetReflectionCloudHeight(cloudHeight);
+        constants.CloudParallax = {cloudHeight, cloudParallax ? 1.0f : 0.0f, 0.0f, 0.0f};
+    }
     // Lumen のワールド空間放射輝度キャッシュは常にハッシュグリッドを使う（キー空間をソルトで分離）。
     const bool cacheEnabled = RendererSettings::GetRealtimeGiEnabled() &&
                               (sharc || lumenRequested || RendererSettings::GetGiRadianceCacheEnabled()) &&
@@ -1804,6 +1923,8 @@ bool RayReflections::Execute(ID3D12GraphicsCommandList* commands, ID3D12Resource
             commands->SetComputeRootDescriptorTable(13, Gpu(frame.Heap.Get(), kSkyLutDescriptors));
             commands->SetComputeRootDescriptorTable(kCloudPanoramaRootParameter,
                                                     Gpu(frame.Heap.Get(), kCloudPanoramaDescriptor));
+            commands->SetComputeRootDescriptorTable(kMaterialTextureRootParameter,
+                                                    Gpu(frame.Heap.Get(), kMaterialTextureDescriptors));
             commands->SetComputeRootDescriptorTable(14, Gpu(frame.Heap.Get(), kCacheDescriptors));
             commands->SetComputeRootDescriptorTable(15, Gpu(frame.Heap.Get(), kReSTIRDescriptors));
             commands->SetComputeRootDescriptorTable(17, Gpu(frame.Heap.Get(), 14));

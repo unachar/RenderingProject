@@ -86,6 +86,8 @@ class TextureManager
     static void UpdateDataTexture(int srvIndex, uint32_t firstTexel, vector<array<float, 4>> texels);
     // 一度でも書き込みが記録されたか（シェーダーから読んでよいか）
     static bool IsDataTextureReady(int srvIndex);
+    // 書き込み済みのデータテクスチャのリソース（未作成・未書き込みは null）。状態はシェーダー読み取り（全ステージ）
+    static ComPtr<ID3D12Resource> GetDataTextureResource(int srvIndex);
     static void UpdateDynamicPixels(const filesystem::path& path, int width, int height, int bytesPerChannel,
                                     bool srgbEncoded, vector<uint8_t> pixels);
     static void UpdateStreaming(ID3D12GraphicsCommandList* commandList);

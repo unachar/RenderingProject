@@ -1,6 +1,7 @@
 #include "pch.h"
 #include "editorshell.h"
 #include "editorpreferences.h"
+#include "editormenus.h"
 #include "imguimanager.h"
 #include "editorworkspace.h"
 #include "editorscenenavigation.h"
@@ -492,49 +493,50 @@ const char* EditorShell::LogLevelIcon(LogLevel level)
 // ============================================================================ 共通メニュー
 void EditorShell::DrawAddMenuItems()
 {
-    if (ImGui::MenuItem("空のオブジェクト"))
+    using VectorIcons::Icon;
+    if (EditorMenus::Item(Icon::Add, "空のオブジェクト"))
     {
         ImGuiManager::SelectEntity(ImGuiManager::CreateEmptyEntity());
     }
-    if (ImGui::BeginMenu("3D シェイプ"))
+    if (EditorMenus::Menu(Icon::Mesh, "3D シェイプ"))
     {
         for (const auto& primitive : kPrimitives)
         {
-            if (primitive.Is3D && ImGui::MenuItem(primitive.Label))
+            if (primitive.Is3D && EditorMenus::Item(Icon::Mesh, primitive.Label))
             {
                 ImGuiManager::CreatePrimitiveEntity(primitive.Name, primitive.Type);
             }
         }
         ImGui::EndMenu();
     }
-    if (ImGui::BeginMenu("2D シェイプ"))
+    if (EditorMenus::Menu(Icon::Shape2D, "2D シェイプ"))
     {
         for (const auto& primitive : kPrimitives)
         {
-            if (!primitive.Is3D && ImGui::MenuItem(primitive.Label))
+            if (!primitive.Is3D && EditorMenus::Item(Icon::Shape2D, primitive.Label))
             {
                 ImGuiManager::CreatePrimitiveEntity(primitive.Name, primitive.Type);
             }
         }
         ImGui::EndMenu();
     }
-    if (ImGui::BeginMenu("ライト"))
+    if (EditorMenus::Menu(Icon::Light, "ライト", true, IM_COL32(250, 210, 90, 255)))
     {
         for (const auto& light : kLights)
         {
-            if (ImGui::MenuItem(light.Label))
+            if (EditorMenus::Item(Icon::Light, light.Label, nullptr, true, IM_COL32(250, 210, 90, 255)))
             {
                 ImGuiManager::SelectEntity(ImGuiManager::CreateLightEntity(light.Type));
             }
         }
         ImGui::Separator();
-        if (ImGui::MenuItem("Sun"))
+        if (EditorMenus::Item(Icon::Light, "Sun", nullptr, true, IM_COL32(255, 170, 60, 255)))
         {
             ImGuiManager::SelectEntity(Sun::CreateDefault());
         }
         ImGui::EndMenu();
     }
-    if (ImGui::MenuItem("ゲームカメラ"))
+    if (EditorMenus::Item(Icon::Camera, "ゲームカメラ"))
     {
         ImGuiManager::SelectEntity(ImGuiManager::CreateGameCameraEntity());
     }

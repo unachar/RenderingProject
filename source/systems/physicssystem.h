@@ -124,6 +124,8 @@ class PhysicsSystem final : public SystemBase
     bool IsBackendAvailable(PhysicsEngine engine) const;
     const char* GetBackendName(PhysicsEngine engine) const;
     void ResetSimulation();
+    // 重力を変更し、初期化済みのすべてのバックエンドへ即座に反映する
+    void SetGravity(const DirectX::XMFLOAT3& gravity);
     void ApplyRuntimeVelocity(EntityID entity,
                               const DirectX::XMFLOAT3& linearVelocity,
                               const DirectX::XMFLOAT3& angularVelocity);

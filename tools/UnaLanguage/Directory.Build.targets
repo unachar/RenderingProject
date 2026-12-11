@@ -1,0 +1,3 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- リポジトリ直下の Directory.Build.targets（シェーダーのビルドなど）を、UNA 言語ツールに適用させないための空ファイル -->
+<Project />

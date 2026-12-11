@@ -209,15 +209,23 @@ if exist "$(ProjectDir)External\NRD\dll\x64\*.dll" copy /Y "$(ProjectDir)Externa
     <ClInclude Include="source\scripting\unalexer.h" />
     <ClInclude Include="source\scripting\unacompiler.h" />
     <ClInclude Include="source\scripting\unavm.h" />
+    <ClInclude Include="source\scripting\unagameservices.h" />
     <ClInclude Include="source\scripting\scriptcomponent.h" />
     <ClInclude Include="source\systems\scriptsystem.h" />
     <ClInclude Include="source\editor\unacodespacewindow.h" />
+    <ClInclude Include="source\editor\unablueprintwindow.h" />
+    <ClInclude Include="source\editor\editorvectoricons.h" />
+    <ClInclude Include="source\scripting\unablueprint.h" />
     <ClCompile Include="source\scripting\unaapi.cpp" />
     <ClCompile Include="source\scripting\unalexer.cpp" />
     <ClCompile Include="source\scripting\unacompiler.cpp" />
     <ClCompile Include="source\scripting\unavm.cpp" />
+    <ClCompile Include="source\scripting\unagameservices.cpp" />
     <ClCompile Include="source\systems\scriptsystem.cpp" />
     <ClCompile Include="source\editor\unacodespacewindow.cpp" />
+    <ClCompile Include="source\editor\unablueprintwindow.cpp" />
+    <ClCompile Include="source\scripting\unablueprint.cpp" />
+    <ClCompile Include="source\scripting\unablueprintcodegen.cpp" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="source\editor\niagarawindow.h" />

@@ -61,14 +61,14 @@ MGVM_CASE(MG_OP_INPUT)
 #ifdef MG_VM_PIXEL_DEPTH
         else if (which == 21u) result = MG_VM_PIXEL_DEPTH(input).xxxx;
 #else
-        else if (which == 21u) result = mul(float4(input.WorldPos, 1), View).z.xxxx;
+        else if (which == 21u) result = mul(float4(input.WorldPos, 1), MG_VM_VIEW_MATRIX).z.xxxx;
 #endif
         else if (which == 23u) result = input.FaceSign.xxxx;
         else if (which == 24u) result = input.DepthSeparation.xxxx;
         else if (which == 25u) result = input.MatterProperties;
         else
         {
-            float4 clip = mul(mul(float4(input.WorldPos, 1), View), Projection);
+            float4 clip = MG_VM_CLIP_POSITION(input.WorldPos);
             float2 ndc = clip.xy / (abs(clip.w) > 1e-6f ? clip.w : 1e-6f);
             result = float4(ndc * float2(0.5f, -0.5f) + 0.5f, 0, 0);
         }
@@ -797,8 +797,8 @@ MGVM_CASE(MG_OP_TRANSFORM)
             result = float4(MaterialGraphObjectPosition(a.xyz + input.ObjectToWorld[3].xyz, input.ObjectToWorld), 0);
         else if (mode == 2u) result = float4(mul(float4(a.xyz, 1), input.ObjectToWorld).xyz, 0);
         else if (mode == 3u) result = float4(MaterialGraphObjectPosition(a.xyz, input.ObjectToWorld), 0);
-        else if (mode == 4u) result = float4(mul(a.xyz, (float3x3)View), 0);
-        else result = float4(mul((float3x3)View, a.xyz), 0);
+        else if (mode == 4u) result = float4(mul(a.xyz, (float3x3)MG_VM_VIEW_MATRIX), 0);
+        else result = float4(mul((float3x3)MG_VM_VIEW_MATRIX, a.xyz), 0);
         break;
     }
 MGVM_END_CASE

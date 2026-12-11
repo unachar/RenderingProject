@@ -464,42 +464,43 @@ namespace
     {
         {
             GraphUI::ToolbarScope toolbar;
+            using VectorIcons::Icon;
             if (!document.Loaded)
             {
-                if (ImGui::Button("新規"))
+                if (GraphUI::IconButton("New", Icon::Add, "新規"))
                 {
                     RequestNewDocument();
                 }
                 GraphUI::ContinueToolbar();
-                if (ImGui::Button("開く"))
+                if (GraphUI::IconButton("Open", Icon::Browse, "開く"))
                 {
                     RequestOpenDocument();
                 }
                 return;
             }
-            if (GraphUI::AccentButton("保存", document.Dirty))
+            if (GraphUI::IconButton("Save", Icon::Save, "保存", document.Dirty))
             {
                 SaveDocument();
             }
             ImGui::SetItemTooltip("保存 (Ctrl+S)。新規 / 開く / 別名で保存は「ファイル」メニューにあります");
             GraphUI::ToolbarDivider();
             ImGui::BeginDisabled(document.Undo.empty() && !document.EditStart);
-            if (ImGui::Button("元に戻す"))
+            if (GraphUI::IconButton("Undo", Icon::Undo, ""))
             {
                 History(false);
             }
             ImGui::EndDisabled();
-            ImGui::SetItemTooltip("Ctrl+Z");
+            ImGui::SetItemTooltip("元に戻す (Ctrl+Z)");
             GraphUI::ContinueToolbar();
             ImGui::BeginDisabled(document.Redo.empty());
-            if (ImGui::Button("やり直す"))
+            if (GraphUI::IconButton("Redo", Icon::Redo, ""))
             {
                 History(true);
             }
             ImGui::EndDisabled();
-            ImGui::SetItemTooltip("Ctrl+Y");
+            ImGui::SetItemTooltip("やり直す (Ctrl+Y)");
             GraphUI::ToolbarDivider();
-            if (ImGui::Button("シーンへ配置"))
+            if (GraphUI::IconButton("Place", Icon::Niagara, "シーンへ配置", false, IM_COL32(236, 120, 40, 255)))
             {
                 if ((!document.Dirty && !document.Path.empty()) || SaveDocument())
                 {
@@ -981,24 +982,127 @@ namespace
         }
     }
 
+    // ---- エミッターの追加 / 複製 / 削除（詳細パネルのボタンと概要の右クリックで共通）
+    void AddEmitter()
+    {
+        auto prototype = MakeDefaultSystem().Emitters.front();
+        prototype.Id = NextId(document.Data);
+        uint64_t identity = prototype.Id + 1;
+        for (auto& module : prototype.Modules)
+        {
+            module.Id = identity++;
+        }
+        prototype.Name = "Emitter " + std::to_string(document.Data.Emitters.size() + 1);
+        prototype.Position = {280.0f + document.Data.Emitters.size() * 270.0f, 30.0f};
+        document.SelectedEmitter = prototype.Id;
+        document.SelectedModule = 0;
+        document.Data.Emitters.push_back(std::move(prototype));
+        document.RestoreOverview = true;
+    }
+
+    void DuplicateEmitter(const Emitter& source)
+    {
+        auto copy = source;
+        copy.Id = NextId(document.Data);
+        uint64_t id = copy.Id + 1;
+        for (auto& module : copy.Modules)
+        {
+            module.Id = id++;
+        }
+        copy.Name += " Copy";
+        copy.Position[0] += 270.0f;
+        document.RestoreOverview = true;
+        document.SelectedEmitter = copy.Id;
+        document.SelectedModule = 0;
+        document.Data.Emitters.push_back(std::move(copy));
+    }
+
+    void DeleteEmitter(uint64_t emitterId)
+    {
+        const auto found = std::find_if(document.Data.Emitters.begin(), document.Data.Emitters.end(),
+                                        [&](const auto& item) { return item.Id == emitterId; });
+        if (found == document.Data.Emitters.end())
+        {
+            return;
+        }
+        // Death Event Spawn は送り先のエミッターを番号で持つので、消した分だけ詰める
+        const auto removed = static_cast<size_t>(found - document.Data.Emitters.begin());
+        for (auto& other : document.Data.Emitters)
+        {
+            for (auto& module : other.Modules)
+            {
+                if (module.Kind != ModuleKind::DeathEventSpawn)
+                {
+                    continue;
+                }
+                const size_t target = static_cast<size_t>(module.Secondary[0]);
+                if (target == removed)
+                {
+                    module.Enabled = false;
+                    module.Secondary[0] = 0;
+                }
+                else if (target > removed)
+                {
+                    module.Secondary[0] -= 1.0f;
+                }
+            }
+        }
+        std::erase_if(document.Data.Emitters, [&](const auto& item) { return item.Id == emitterId; });
+        SelectFirst();
+    }
+
+    // 概要のノードの右クリック（UE の Niagara システムと同じく、エミッターの有効 / ソロ / 複製 / 削除）
+    bool DrawEmitterMenu(uint64_t nodeId)
+    {
+        using VectorIcons::Icon;
+        const auto found = std::find_if(document.Data.Emitters.begin(), document.Data.Emitters.end(),
+                                        [&](const auto& item) { return item.Id == nodeId; });
+        if (found == document.Data.Emitters.end())
+        {
+            // システムのノード
+            ImGui::TextDisabled("%s", document.Data.Name.c_str());
+            EditorMenus::Section("システム");
+            if (EditorMenus::Item(Icon::Add, "エミッターを追加"))
+            {
+                AddEmitter();
+                return true;
+            }
+            return false;
+        }
+        Emitter& emitter = *found;
+        bool changed = false;
+        ImGui::TextDisabled("%s", emitter.Name.c_str());
+        EditorMenus::Section("エミッター");
+        if (EditorMenus::Item(Icon::Check, "有効", nullptr, true, 0, emitter.Enabled))
+        {
+            emitter.Enabled = !emitter.Enabled;
+            changed = true;
+        }
+        if (EditorMenus::Item(Icon::Play, "ソロ", nullptr, true, 0, emitter.Solo))
+        {
+            emitter.Solo = !emitter.Solo;
+            changed = true;
+        }
+        EditorMenus::Section("編集");
+        if (EditorMenus::Item(Icon::Duplicate, "複製"))
+        {
+            DuplicateEmitter(emitter); // 配列が伸びて emitter の参照が無効になるので、すぐ戻る
+            return true;
+        }
+        if (EditorMenus::Item(Icon::Delete, "削除"))
+        {
+            DeleteEmitter(emitter.Id);
+            return true;
+        }
+        return changed;
+    }
+
     bool DrawOverview()
     {
         bool changed = false;
         if (ImGui::Button("エミッターを追加"))
         {
-            auto prototype = MakeDefaultSystem().Emitters.front();
-            prototype.Id = NextId(document.Data);
-            uint64_t identity = prototype.Id + 1;
-            for (auto& module : prototype.Modules)
-            {
-                module.Id = identity++;
-            }
-            prototype.Name = "Emitter " + std::to_string(document.Data.Emitters.size() + 1);
-            prototype.Position = {280.0f + document.Data.Emitters.size() * 270.0f, 30.0f};
-            document.SelectedEmitter = prototype.Id;
-            document.SelectedModule = 0;
-            document.Data.Emitters.push_back(std::move(prototype));
-            document.RestoreOverview = true;
+            AddEmitter();
             changed = true;
         }
         if (!document.OverviewContext)
@@ -1025,6 +1129,7 @@ namespace
         const float canvasHeight = (std::max)(120.0f, ImGui::GetContentRegionAvail().y);
         const ImVec2 canvasMax(canvasMin.x + ImGui::GetContentRegionAvail().x, canvasMin.y + canvasHeight);
         Nodes::Begin("NiagaraSystemCanvas", {0, canvasHeight});
+        GraphUI::SetCanvasFontDensity(GraphUI::CanvasFontDensity()); // 拡大しても文字をくっきり
         Nodes::BeginNode(systemNode);
         if (ImGui::Selectable(document.Data.Name.c_str(), document.SelectedEmitter == 0, 0, {kCardWidth, 26}))
         {
@@ -1080,7 +1185,44 @@ namespace
         {
             Nodes::NavigateToContent(0.0f);
         }
+        // 右クリックメニュー（ポップアップは画面座標で開く）
+        static Nodes::NodeId contextNode;
+        const bool nodeMenu = Nodes::ShowNodeContextMenu(&contextNode);
+        const bool backgroundMenu = Nodes::ShowBackgroundContextMenu();
+        Nodes::Suspend();
+        GraphUI::SetCanvasFontDensity(1.0f);
+        if (nodeMenu)
+        {
+            if (contextNode.Get() != systemNode.Get())
+            {
+                document.SelectedEmitter = contextNode.Get();
+                document.SelectedModule = 0;
+            }
+            ImGui::OpenPopup("NiagaraEmitterMenu");
+        }
+        if (backgroundMenu)
+        {
+            ImGui::OpenPopup("NiagaraOverviewMenu");
+        }
+        if (ImGui::BeginPopup("NiagaraEmitterMenu"))
+        {
+            changed |= DrawEmitterMenu(contextNode.Get());
+            ImGui::EndPopup();
+        }
+        if (ImGui::BeginPopup("NiagaraOverviewMenu"))
+        {
+            EditorMenus::Section("エミッター");
+            if (EditorMenus::Item(VectorIcons::Icon::Add, "エミッターを追加"))
+            {
+                AddEmitter();
+                changed = true;
+            }
+            ImGui::EndPopup();
+        }
+        Nodes::Resume();
+        GraphUI::SetCanvasFontDensity(GraphUI::CanvasFontDensity());
         Nodes::End();
+        GraphUI::SetCanvasFontDensity(1.0f);
         // キャンバスの上に重ねる操作ボタンとミニマップ（ノードより前に出すため End の後に描く）
         DrawCanvasControls(canvasMin, canvasMax, [](uint64_t id) {
             return id == ~uint64_t(0) ? StageColor(Stage::SystemUpdate) : StageColor(Stage::EmitterUpdate);
@@ -1508,49 +1650,13 @@ namespace
             }
             if (ImGui::Button("複製"))
             {
-                auto copy = *emitter;
-                copy.Id = NextId(document.Data);
-                uint64_t id = copy.Id + 1;
-                for (auto& module : copy.Modules)
-                {
-                    module.Id = id++;
-                }
-                copy.Name += " Copy";
-                copy.Position[0] += 270.0f;
-                document.RestoreOverview = true;
-                document.SelectedEmitter = copy.Id;
-                document.SelectedModule = 0;
-                document.Data.Emitters.push_back(std::move(copy));
+                DuplicateEmitter(*emitter);
                 return true;
             }
             ImGui::SameLine();
             if (ImGui::Button("エミッターを削除"))
             {
-                const auto removed = static_cast<size_t>(emitter - document.Data.Emitters.data());
-                for (auto& other : document.Data.Emitters)
-                {
-                    for (auto& module : other.Modules)
-                    {
-                        if (module.Kind != ModuleKind::DeathEventSpawn)
-                        {
-                            continue;
-                        }
-                        const size_t target = static_cast<size_t>(module.Secondary[0]);
-                        if (target == removed)
-                        {
-                            module.Enabled = false;
-                            module.Secondary[0] = 0;
-                        }
-                        else if (target > removed)
-                        {
-                            module.Secondary[0] -= 1.0f;
-                        }
-                    }
-                }
-                std::erase_if(document.Data.Emitters, [&](const auto& item) {
-                    return item.Id == document.SelectedEmitter;
-                });
-                SelectFirst();
+                DeleteEmitter(emitter->Id);
                 return true;
             }
         }
@@ -1757,12 +1863,14 @@ namespace
     void DrawPlayBar()
     {
         GraphUI::ToolbarScope toolbar;
-        if (ImGui::Button(document.Playing ? "一時停止" : "再生"))
+        using VectorIcons::Icon;
+        if (GraphUI::IconButton("PlayPause", document.Playing ? Icon::Pause : Icon::Play,
+                                document.Playing ? "一時停止" : "再生"))
         {
             document.Playing = !document.Playing;
         }
         ImGui::SameLine();
-        if (ImGui::Button("先頭"))
+        if (GraphUI::IconButton("Rewind", Icon::Rewind, "先頭"))
         {
             Seek(0.0f);
         }

@@ -1102,6 +1102,35 @@ void GpuScene::MaterialPathUsage(std::vector<uint8_t>& usage)
     }
 }
 
+void GpuScene::PlainNativeMaterials(std::vector<PlainMaterial>& materials)
+{
+    // LoadAssetMaterial（MaterialSurface.hlsli）が読む素材ベクトルの番号（ShadingParameters の添字）
+    constexpr size_t kAssetSurfaceVector = 147;  // z > 0.5 のときグラフのプログラムが有効
+    constexpr size_t kAssetTexturesVector = 149; // w の bit 16〜25 = グラフのプログラム番号 + 1
+    constexpr size_t kAssetParallaxVector = 150; // x = POM の深さ（> 0 なら深度を出力する）
+    materials.clear();
+    static std::vector<uint8_t> usage;
+    MaterialPathUsage(usage);
+    const auto& sceneMaterials = Scene().Materials;
+    for (uint32_t index = 0; index < usage.size() && index < sceneMaterials.size(); ++index)
+    {
+        constexpr uint8_t kNativeUsage = 2u;
+        if ((usage[index] & kNativeUsage) == 0)
+        {
+            continue;
+        }
+        const GPUMaterialData& material = sceneMaterials[index];
+        const bool graphEnabled = material.ShadingParameters[kAssetSurfaceVector].z > 0.5f;
+        const uint32_t textures = std::bit_cast<uint32_t>(material.ShadingParameters[kAssetTexturesVector].w);
+        const uint32_t graphProgram = graphEnabled ? ((textures >> 16u) & 1023u) : 0u;
+        if (graphProgram != 0 || material.RealtimeDetailProgram != 0)
+        {
+            continue;
+        }
+        materials.push_back({index, material.ShadingParameters[kAssetParallaxVector].x > 0.0f});
+    }
+}
+
 uint32_t GpuScene::FindAssetMaterial(uint64_t runtimeHandle)
 {
     const auto& materials = Scene().AssetMaterials;

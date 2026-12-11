@@ -17,6 +17,8 @@ class Input
 
     static bool IsKeyHeld(int key);
     static bool IsKeyPress(int key);
+    // 離された瞬間（前フレームは押下・今フレームは非押下）だけ true
+    static bool IsKeyRelease(int key);
     static POINT GetMouseDelta();
     // Raw Input（WM_INPUT）のマウス移動量を積む。WindowProc から呼ぶ
     //  ・カーソル位置の差分と違い、カーソルの固定（ClipCursor）・画面端・ポインター加速の影響を受けない

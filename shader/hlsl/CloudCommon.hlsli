@@ -71,6 +71,11 @@ CloudOutput CloudEmptyOutput(float sceneDistance)
 //   pixelSpread     ：1 ワールド単位の距離で 1 ピクセル（テクセル）が覆う幅。詳細ノイズのフィルターに使う
 //   pixel           ：ステップ開始位置のずらし（ディザー）に使う整数座標
 //   animated        ：ずらしをフレームごとに動かすか（時間方向に蓄積する場合だけ true）
+// 1 区間を細かく進むときのステップ数。粗くてよい用途（反射用パノラマ）は include の前に定義し直して減らす。
+#ifndef CLOUD_VIEW_STEPS
+#define CLOUD_VIEW_STEPS CloudQuality.x
+#endif
+
 CloudOutput MarchCloudRay(float3 origin, float3 ray, float sceneDistance, float pixelSpread, float2 pixel,
                           bool animated)
 {
@@ -132,12 +137,12 @@ CloudOutput MarchCloudRay(float3 origin, float3 ray, float sceneDistance, float 
         occupiedDistance += intervalLength;
         // 最適化：空白は 4 倍の粗いステップ（基本形状のみ）で進み、雲に当たったら 1 ステップ戻って細かく進む。
         // 細かいステップは従来と同じ長さ（区間 / ステップ数）なので、密な部分の品質は落ちない。
-        const float fineStep = intervalLength / max((float)CloudQuality.x, 1.0);
+        const float fineStep = intervalLength / max((float)(CLOUD_VIEW_STEPS), 1.0);
         const float coarseStep = fineStep * 4.0;
         float distance = intervalStart + offset * fineStep;
         bool fine = false;
         uint emptyRun = 0;
-        const uint maxIterations = CloudQuality.x * 3u + 8u;
+        const uint maxIterations = (CLOUD_VIEW_STEPS) * 3u + 8u;
         [loop] for (uint iteration = 0; iteration < maxIterations && distance < intervals[interval].y; ++iteration)
         {
             float3 position = origin + ray * distance;

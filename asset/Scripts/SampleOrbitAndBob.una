@@ -1,32 +1,27 @@
-// UNA Script Sample - Rotate & Float Behavior
-// コンポーネントにドラッグ＆ドロップ、またはダブルクリックで UNA Code Space で開けます。
-
+// UNA Script - High-Speed Modern C++ / Game Scripting
 @editable(0.0f, 360.0f)
 float RotateSpeedDeg = 90.0f;
 
 @editable(0.0f, 5.0f)
-float BobAmplitude = 0.30f;
+float BobAmplitude = 0.25f;
 
 @editable(0.1f, 10.0f)
 float BobFrequency = 2.0f;
 
-float3 m_StartPosition = float3(0.0f, 0.0f, 0.0f);
+float3 m_InitialPosition = float3(0.0f, 0.0f, 0.0f);
 
 void OnStart()
 {
-    if (auto tr = GetComponent<Transform>())
-    {
-        m_StartPosition = tr.Position;
-    }
-    Debug::Log("UNA Script started on: " + self.GetName());
+    Debug::Log("OnStart called");
+    m_InitialPosition = transform.Position;
 }
 
 void OnUpdate(float dt)
 {
-    if (auto tr = GetComponent<Transform>())
+    auto input = Input::GetMoveInput();
+    if(Input::IsKeyPress("A"))
     {
-        tr.RotateDegrees(float3(0.0f, RotateSpeedDeg * dt, 0.0f));
-        float offsetY = Math::Sin(World::GetTime() * BobFrequency) * BobAmplitude;
-        tr.Position = m_StartPosition + float3(0.0f, offsetY, 0.0f);
+        Debug::Log("Aが押されました");
+        transform.Position += float3(1.0,0.f,0.f);
     }
 }

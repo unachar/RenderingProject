@@ -1,0 +1,26 @@
+// UNA Script - High-Speed Modern C++ / Game Scripting
+@editable(0.0f, 360.0f)
+float RotateSpeedDeg = 90.0f;
+
+@editable(0.0f, 5.0f)
+float BobAmplitude = 0.25f;
+
+@editable(0.1f, 10.0f)
+float BobFrequency = 2.0f;
+
+float3 m_InitialPosition = float3(0.0f, 0.0f, 0.0f);
+float3 m_Offset = float3(3.0f, 0.0f, 0.0f);
+
+Transform m_CameraPos;
+
+void OnStart()
+{
+    m_CameraPos = World::FindEntity("MainCamera").GetComponent<Transform>();
+    m_InitialPosition = m_CameraPos.Position;
+}
+
+void OnUpdate(float dt)
+{
+    float t = World::GetTime();
+    m_InitialPosition = m_CameraPos.Position + m_Offset;
+}

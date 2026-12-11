@@ -5,6 +5,10 @@
 #include "input.h"
 #include "systemmanager.h"
 #include "physicssystem.h"
+#include "scenehierarchy.h"
+#include "camera.h"
+#include "transformmath.h"
+#include "unagameservices.h"
 #include "imguimanager.h"
 #include "editorwidgets.h"
 #include "rendering/gpuscene/gpuscenechanges.h"
@@ -18,6 +22,70 @@ namespace Una
     {
         constexpr float kRadToDegFactor = 57.295779513f;
         constexpr float kDegToRadFactor = 0.0174532925f;
+
+        XMFLOAT3 ToFloat3(const Value& value)
+        {
+            return {value.VectorValue[0], value.VectorValue[1], value.VectorValue[2]};
+        }
+
+        XMVECTOR LoadVector3(const Value& value)
+        {
+            return XMVectorSet(value.VectorValue[0], value.VectorValue[1], value.VectorValue[2], 0.0f);
+        }
+
+        Value MakeFloat3Value(const XMFLOAT3& v)
+        {
+            return Value::MakeFloat3(v.x, v.y, v.z);
+        }
+
+        Value MakeFloat3Value(FXMVECTOR v)
+        {
+            XMFLOAT3 stored{};
+            XMStoreFloat3(&stored, v);
+            return MakeFloat3Value(stored);
+        }
+
+        bool IsLiveEntity(EntityID entity)
+        {
+            return entity != g_kINVALID_ENTITY && Registry::IsAlive(entity);
+        }
+
+        // Unity の Mathf.Repeat：t を [0, length) に折り返す（負の t も正しく扱う）
+        float RepeatFloat(float t, float length)
+        {
+            if (length <= 0.0f)
+            {
+                return 0.0f;
+            }
+            return std::clamp(t - std::floor(t / length) * length, 0.0f, length);
+        }
+
+        // 2つの角度（度）の最短差分を [-180, 180] で返す
+        float DeltaAngleDegrees(float current, float target)
+        {
+            float delta = RepeatFloat(target - current, 360.0f);
+            if (delta > 180.0f)
+            {
+                delta -= 360.0f;
+            }
+            return delta;
+        }
+
+        // マウスボタン番号（0=左, 1=右, 2=中）を仮想キーコードへ変換する。範囲外は 0
+        int MouseButtonToVirtualKey(int32_t button)
+        {
+            switch (button)
+            {
+                case 0:
+                    return VK_LBUTTON;
+                case 1:
+                    return VK_RBUTTON;
+                case 2:
+                    return VK_MBUTTON;
+                default:
+                    return 0;
+            }
+        }
 
         bool EntityHasUnaComponent(EntityID entity, ValueType componentType)
         {
@@ -369,8 +437,8 @@ namespace Una
 
                 // Camera
                 case BuiltinFieldId::Camera_Position: {
-                    const auto& cam = ComponentManager::GetComponentUnchecked<CameraComponent>(entity);
-                    outResult = Value::MakeFloat3(cam.Position.x, cam.Position.y, cam.Position.z);
+                    const auto& transform = ComponentManager::GetComponentUnchecked<TransformComponent>(entity);
+                    outResult = Value::MakeFloat3(transform.Position.x, transform.Position.y, transform.Position.z);
                     return true;
                 }
 
@@ -689,8 +757,9 @@ namespace Una
 
                 // Camera
                 case BuiltinFieldId::Camera_Position: {
-                    auto& cam = ComponentManager::GetComponentUnchecked<CameraComponent>(entity);
-                    cam.Position = {rhs.VectorValue[0], rhs.VectorValue[1], rhs.VectorValue[2]};
+                    auto& transform = ComponentManager::GetComponentUnchecked<TransformComponent>(entity);
+                    transform.Position = {rhs.VectorValue[0], rhs.VectorValue[1], rhs.VectorValue[2]};
+                    SyncTransformMutation(entity, transform);
                     return true;
                 }
 
@@ -779,12 +848,14 @@ namespace Una
     {
         s_PlayTimeSeconds = 0.0f;
         s_CurrentDeltaTime = 1.0f / 60.0f;
+        GameServices::ResetPlaySession();
     }
 
     void VirtualMachine::AdvancePlayTime(float deltaTime)
     {
         s_CurrentDeltaTime = deltaTime;
         s_PlayTimeSeconds += deltaTime;
+        GameServices::AdvanceFrame(deltaTime);
     }
 
     float VirtualMachine::GetPlayTimeSeconds()
@@ -1912,6 +1983,14 @@ namespace Una
                             break;
                         }
 
+                        case BuiltinFunctionId::Camera_GetMainCamera: {
+                            const EntityID entity = Camera::GetCameraEntity();
+                            const bool valid = IsLiveEntity(entity) &&
+                                               ComponentManager::HasComponent<CameraComponent>(entity);
+                            ret = Value::MakeComponentHandle(ValueType::Camera, entity, valid);
+                            break;
+                        }
+
                         case BuiltinFunctionId::World_DestroyEntity: {
                             const EntityID target = stack[argBase].EntityValue;
                             if (target != g_kINVALID_ENTITY && Registry::IsAlive(target))
@@ -2087,6 +2166,340 @@ namespace Una
                             break;
                         }
 
+                        // Input::（追加）
+                        case BuiltinFunctionId::Input_IsKeyRelease_Name: {
+                            const int vk = ApiCatalog::ResolveVirtualKeyFromName(
+                                GetStringFromPool(instance, stack[argBase].IntValue));
+                            ret = Value::MakeBool(vk != 0 && Input::IsKeyRelease(vk));
+                            break;
+                        }
+
+                        case BuiltinFunctionId::Input_IsKeyRelease_Code:
+                            ret = Value::MakeBool(Input::IsKeyRelease(stack[argBase].IntValue));
+                            break;
+
+                        case BuiltinFunctionId::Input_IsMouseButtonHeld:
+                        case BuiltinFunctionId::Input_IsMouseButtonDown:
+                        case BuiltinFunctionId::Input_IsMouseButtonUp: {
+                            const int vk = MouseButtonToVirtualKey(stack[argBase].IntValue);
+                            bool state = false;
+                            if (vk != 0)
+                            {
+                                if (fnId == BuiltinFunctionId::Input_IsMouseButtonHeld)
+                                {
+                                    state = Input::IsKeyHeld(vk);
+                                }
+                                else if (fnId == BuiltinFunctionId::Input_IsMouseButtonDown)
+                                {
+                                    state = Input::IsKeyPress(vk);
+                                }
+                                else
+                                {
+                                    state = Input::IsKeyRelease(vk);
+                                }
+                            }
+                            ret = Value::MakeBool(state);
+                            break;
+                        }
+
+                        // World::（追加）
+                        case BuiltinFunctionId::World_DestroyEntityDelayed:
+                            GameServices::DestroyEntityAfter(stack[argBase].EntityValue,
+                                                             stack[argBase + 1].VectorValue[0]);
+                            hasRet = false;
+                            break;
+
+                        // Time::
+                        case BuiltinFunctionId::Time_GetDeltaTime:
+                            ret = Value::MakeFloat(World::GetDeltaTime());
+                            break;
+
+                        case BuiltinFunctionId::Time_GetUnscaledDeltaTime:
+                            ret = Value::MakeFloat(World::GetRawDeltaTime());
+                            break;
+
+                        case BuiltinFunctionId::Time_GetTime:
+                            ret = Value::MakeFloat(s_PlayTimeSeconds);
+                            break;
+
+                        case BuiltinFunctionId::Time_GetRealtimeSinceStartup:
+                            ret = Value::MakeFloat(GameServices::GetRealtimeSinceStartup());
+                            break;
+
+                        case BuiltinFunctionId::Time_GetFrameCount:
+                            ret = Value::MakeInt(GameServices::GetFrameCount());
+                            break;
+
+                        // Math::（追加）
+                        case BuiltinFunctionId::Math_Sign:
+                            ret = Value::MakeFloat(stack[argBase].VectorValue[0] >= 0.0f ? 1.0f : -1.0f);
+                            break;
+
+                        case BuiltinFunctionId::Math_InverseLerp: {
+                            const float a = stack[argBase].VectorValue[0];
+                            const float b = stack[argBase + 1].VectorValue[0];
+                            const float value = stack[argBase + 2].VectorValue[0];
+                            float t = 0.0f;
+                            if (std::fabs(b - a) > 1.0e-8f)
+                            {
+                                t = std::clamp((value - a) / (b - a), 0.0f, 1.0f);
+                            }
+                            ret = Value::MakeFloat(t);
+                            break;
+                        }
+
+                        case BuiltinFunctionId::Math_MoveTowards: {
+                            const float current = stack[argBase].VectorValue[0];
+                            const float target = stack[argBase + 1].VectorValue[0];
+                            const float maxDelta = stack[argBase + 2].VectorValue[0];
+                            const float diff = target - current;
+                            if (std::fabs(diff) <= maxDelta)
+                            {
+                                ret = Value::MakeFloat(target);
+                            }
+                            else
+                            {
+                                ret = Value::MakeFloat(current + (diff > 0.0f ? maxDelta : -maxDelta));
+                            }
+                            break;
+                        }
+
+                        case BuiltinFunctionId::Math_MoveTowards3: {
+                            const XMVECTOR current = LoadVector3(stack[argBase]);
+                            const XMVECTOR target = LoadVector3(stack[argBase + 1]);
+                            const float maxDistance = stack[argBase + 2].VectorValue[0];
+                            const XMVECTOR diff = target - current;
+                            const float distance = XMVectorGetX(XMVector3Length(diff));
+                            if (distance <= maxDistance || distance < 1.0e-8f)
+                            {
+                                ret = MakeFloat3Value(target);
+                            }
+                            else
+                            {
+                                ret = MakeFloat3Value(current + diff * (maxDistance / distance));
+                            }
+                            break;
+                        }
+
+                        case BuiltinFunctionId::Math_Repeat:
+                            ret = Value::MakeFloat(
+                                RepeatFloat(stack[argBase].VectorValue[0], stack[argBase + 1].VectorValue[0]));
+                            break;
+
+                        case BuiltinFunctionId::Math_PingPong: {
+                            const float length = stack[argBase + 1].VectorValue[0];
+                            const float t = RepeatFloat(stack[argBase].VectorValue[0], length * 2.0f);
+                            ret = Value::MakeFloat(length - std::fabs(t - length));
+                            break;
+                        }
+
+                        case BuiltinFunctionId::Math_Exp:
+                            ret = Value::MakeFloat(std::exp(stack[argBase].VectorValue[0]));
+                            break;
+
+                        case BuiltinFunctionId::Math_Log: {
+                            const float x = stack[argBase].VectorValue[0];
+                            ret = Value::MakeFloat(x > 0.0f ? std::log(x) : 0.0f);
+                            break;
+                        }
+
+                        case BuiltinFunctionId::Math_Atan:
+                            ret = Value::MakeFloat(std::atan(stack[argBase].VectorValue[0]));
+                            break;
+
+                        case BuiltinFunctionId::Math_DeltaAngle:
+                            ret = Value::MakeFloat(
+                                DeltaAngleDegrees(stack[argBase].VectorValue[0], stack[argBase + 1].VectorValue[0]));
+                            break;
+
+                        case BuiltinFunctionId::Math_LerpAngle: {
+                            const float a = stack[argBase].VectorValue[0];
+                            const float b = stack[argBase + 1].VectorValue[0];
+                            const float t = std::clamp(stack[argBase + 2].VectorValue[0], 0.0f, 1.0f);
+                            ret = Value::MakeFloat(a + DeltaAngleDegrees(a, b) * t);
+                            break;
+                        }
+
+                        case BuiltinFunctionId::Math_Reflect: {
+                            const XMVECTOR direction = LoadVector3(stack[argBase]);
+                            const XMVECTOR normal = LoadVector3(stack[argBase + 1]);
+                            ret = MakeFloat3Value(XMVector3Reflect(direction, normal));
+                            break;
+                        }
+
+                        case BuiltinFunctionId::Math_Angle: {
+                            const XMVECTOR from = LoadVector3(stack[argBase]);
+                            const XMVECTOR to = LoadVector3(stack[argBase + 1]);
+                            const float lengthProduct = std::sqrt(XMVectorGetX(XMVector3LengthSq(from)) *
+                                                                  XMVectorGetX(XMVector3LengthSq(to)));
+                            float degrees = 0.0f;
+                            if (lengthProduct > 1.0e-15f)
+                            {
+                                const float cosine =
+                                    std::clamp(XMVectorGetX(XMVector3Dot(from, to)) / lengthProduct, -1.0f, 1.0f);
+                                degrees = std::acos(cosine) * kRadToDegFactor;
+                            }
+                            ret = Value::MakeFloat(degrees);
+                            break;
+                        }
+
+                        case BuiltinFunctionId::Math_ClampMagnitude: {
+                            const XMVECTOR v = LoadVector3(stack[argBase]);
+                            const float maxLength = (std::max)(stack[argBase + 1].VectorValue[0], 0.0f);
+                            const float length = XMVectorGetX(XMVector3Length(v));
+                            ret = MakeFloat3Value(length > maxLength ? v * (maxLength / length) : v);
+                            break;
+                        }
+
+                        case BuiltinFunctionId::Math_ProjectOnPlane: {
+                            const XMVECTOR v = LoadVector3(stack[argBase]);
+                            const XMVECTOR normal = LoadVector3(stack[argBase + 1]);
+                            const float normalLenSq = XMVectorGetX(XMVector3LengthSq(normal));
+                            if (normalLenSq < 1.0e-12f)
+                            {
+                                ret = MakeFloat3Value(v);
+                            }
+                            else
+                            {
+                                const float along = XMVectorGetX(XMVector3Dot(v, normal)) / normalLenSq;
+                                ret = MakeFloat3Value(v - normal * along);
+                            }
+                            break;
+                        }
+
+                        // Random::
+                        case BuiltinFunctionId::Random_Value:
+                            ret = Value::MakeFloat(GameServices::RandomValue());
+                            break;
+
+                        case BuiltinFunctionId::Random_Range:
+                            ret = Value::MakeFloat(GameServices::RandomRange(stack[argBase].VectorValue[0],
+                                                                             stack[argBase + 1].VectorValue[0]));
+                            break;
+
+                        case BuiltinFunctionId::Random_RangeInt:
+                            ret = Value::MakeInt(
+                                GameServices::RandomRangeInt(stack[argBase].IntValue, stack[argBase + 1].IntValue));
+                            break;
+
+                        case BuiltinFunctionId::Random_InsideUnitSphere:
+                            ret = MakeFloat3Value(GameServices::RandomInsideUnitSphere());
+                            break;
+
+                        case BuiltinFunctionId::Random_OnUnitSphere:
+                            ret = MakeFloat3Value(GameServices::RandomOnUnitSphere());
+                            break;
+
+                        case BuiltinFunctionId::Random_InsideUnitCircle: {
+                            const XMFLOAT2 point = GameServices::RandomInsideUnitCircle();
+                            ret = Value::MakeFloat2(point.x, point.y);
+                            break;
+                        }
+
+                        case BuiltinFunctionId::Random_SetSeed:
+                            GameServices::SetRandomSeed(stack[argBase].IntValue);
+                            hasRet = false;
+                            break;
+
+                        // Physics::
+                        case BuiltinFunctionId::Physics_Raycast:
+                        case BuiltinFunctionId::Physics_RaycastMasked: {
+                            uint32_t layerMask = GameServices::kAllCollisionLayers;
+                            if (fnId == BuiltinFunctionId::Physics_RaycastMasked)
+                            {
+                                layerMask = static_cast<uint32_t>(stack[argBase + 3].IntValue);
+                            }
+                            GameServices::RaycastHit hit;
+                            GameServices::Raycast(ToFloat3(stack[argBase]), ToFloat3(stack[argBase + 1]),
+                                                  stack[argBase + 2].VectorValue[0], layerMask, selfEntity, hit);
+                            ret = Value::MakeEntity(hit.HitEntity);
+                            break;
+                        }
+
+                        case BuiltinFunctionId::Physics_GetHitPoint:
+                            ret = MakeFloat3Value(GameServices::GetLastRaycastHit().Point);
+                            break;
+
+                        case BuiltinFunctionId::Physics_GetHitNormal:
+                            ret = MakeFloat3Value(GameServices::GetLastRaycastHit().Normal);
+                            break;
+
+                        case BuiltinFunctionId::Physics_GetHitDistance:
+                            ret = Value::MakeFloat(GameServices::GetLastRaycastHit().Distance);
+                            break;
+
+                        case BuiltinFunctionId::Physics_GetHitEntity:
+                            ret = Value::MakeEntity(GameServices::GetLastRaycastHit().HitEntity);
+                            break;
+
+                        case BuiltinFunctionId::Physics_OverlapSphere:
+                            ret = Value::MakeEntity(GameServices::OverlapSphereNearest(
+                                ToFloat3(stack[argBase]), stack[argBase + 1].VectorValue[0],
+                                GameServices::kAllCollisionLayers, selfEntity));
+                            break;
+
+                        case BuiltinFunctionId::Physics_LayerMask: {
+                            const int32_t layer = stack[argBase].IntValue;
+                            const bool inRange = layer >= 0 && layer < 16;
+                            ret = Value::MakeInt(inRange ? (1 << layer) : 0);
+                            break;
+                        }
+
+                        case BuiltinFunctionId::Physics_GetGravity:
+                            ret = MakeFloat3Value(GameServices::GetGravity());
+                            break;
+
+                        case BuiltinFunctionId::Physics_SetGravity:
+                            GameServices::SetGravity(ToFloat3(stack[argBase]));
+                            hasRet = false;
+                            break;
+
+                        // Audio::
+                        case BuiltinFunctionId::Audio_PlayOneShot:
+                        case BuiltinFunctionId::Audio_PlayOneShotVolume: {
+                            const std::string& path = GetStringFromPool(instance, stack[argBase].IntValue);
+                            float volume = 1.0f;
+                            if (fnId == BuiltinFunctionId::Audio_PlayOneShotVolume)
+                            {
+                                volume = stack[argBase + 1].VectorValue[0];
+                            }
+                            const bool played = GameServices::PlayOneShot(path, volume);
+                            if (!played)
+                            {
+                                AppendConsoleLog(ConsoleLogLevel::Warning, selfEntity,
+                                                 "効果音を再生できません（WAV ファイルを確認してください）: " + path);
+                            }
+                            ret = Value::MakeBool(played);
+                            break;
+                        }
+
+                        case BuiltinFunctionId::Audio_PlayMusic: {
+                            const std::string& path = GetStringFromPool(instance, stack[argBase].IntValue);
+                            const bool played = GameServices::PlayMusic(path, stack[argBase + 1].BoolValue);
+                            if (!played)
+                            {
+                                AppendConsoleLog(ConsoleLogLevel::Warning, selfEntity,
+                                                 "BGM を再生できません（WAV ファイルを確認してください）: " + path);
+                            }
+                            ret = Value::MakeBool(played);
+                            break;
+                        }
+
+                        case BuiltinFunctionId::Audio_StopMusic:
+                            GameServices::StopMusic();
+                            hasRet = false;
+                            break;
+
+                        case BuiltinFunctionId::Audio_SetMusicVolume:
+                            GameServices::SetMusicVolume(stack[argBase].VectorValue[0]);
+                            hasRet = false;
+                            break;
+
+                        case BuiltinFunctionId::Audio_StopAll:
+                            GameServices::StopAllAudio();
+                            hasRet = false;
+                            break;
+
                         // Debug::
                         case BuiltinFunctionId::Debug_Log:
                             AppendConsoleLog(ConsoleLogLevel::Info, selfEntity,
@@ -2187,6 +2600,102 @@ namespace Una
                                 const std::string newName = GetStringFromPool(instance, stack[argBase].IntValue);
                                 Entity(receiver.EntityValue).SetName(newName);
                             }
+                            break;
+                        }
+
+                        case BuiltinMethodId::Entity_GetParent:
+                            ret = Value::MakeEntity(SceneHierarchy::Parent(receiver.EntityValue));
+                            hasRet = true;
+                            break;
+
+                        case BuiltinMethodId::Entity_SetParent: {
+                            const EntityID requestedParent = stack[argBase].EntityValue;
+                            const EntityID parent =
+                                IsLiveEntity(requestedParent) ? requestedParent : g_kINVALID_ENTITY;
+                            const bool changed = SceneHierarchy::SetParent(receiver.EntityValue, parent);
+                            if (changed)
+                            {
+                                GpuSceneChanges::Notify(receiver.EntityValue);
+                            }
+                            ret = Value::MakeBool(changed);
+                            hasRet = true;
+                            break;
+                        }
+
+                        case BuiltinMethodId::Entity_GetChildCount:
+                            ret = Value::MakeInt(
+                                static_cast<int32_t>(GameServices::GetChildren(receiver.EntityValue).size()));
+                            hasRet = true;
+                            break;
+
+                        case BuiltinMethodId::Entity_GetChild: {
+                            const std::vector<EntityID> children = GameServices::GetChildren(receiver.EntityValue);
+                            const int32_t index = stack[argBase].IntValue;
+                            EntityID child = g_kINVALID_ENTITY;
+                            if (index >= 0 && static_cast<size_t>(index) < children.size())
+                            {
+                                child = children[static_cast<size_t>(index)];
+                            }
+                            ret = Value::MakeEntity(child);
+                            hasRet = true;
+                            break;
+                        }
+
+                        case BuiltinMethodId::Entity_FindChild:
+                            ret = Value::MakeEntity(GameServices::FindChildByName(
+                                receiver.EntityValue, GetStringFromPool(instance, stack[argBase].IntValue)));
+                            hasRet = true;
+                            break;
+
+                        case BuiltinMethodId::Entity_Destroy:
+                            if (IsLiveEntity(receiver.EntityValue))
+                            {
+                                World::DestroyEntity(Entity(receiver.EntityValue));
+                            }
+                            break;
+
+                        case BuiltinMethodId::Entity_DestroyDelayed:
+                            GameServices::DestroyEntityAfter(receiver.EntityValue, stack[argBase].VectorValue[0]);
+                            break;
+
+                        case BuiltinMethodId::Transform_TransformPoint:
+                        case BuiltinMethodId::Transform_TransformDirection:
+                        case BuiltinMethodId::Transform_InverseTransformPoint:
+                        case BuiltinMethodId::Transform_InverseTransformDirection: {
+                            if (!EntityHasUnaComponent(receiver.EntityValue, ValueType::Transform))
+                            {
+                                return raiseRuntimeError(
+                                    inst.SourceLine,
+                                    "Transform コンポーネントが存在しないオブジェクトに対してメソッドを呼び出しました");
+                            }
+                            const auto& tr =
+                                ComponentManager::GetComponentUnchecked<TransformComponent>(receiver.EntityValue);
+                            const XMVECTOR input = LoadVector3(stack[argBase]);
+                            // 描画・物理と同じ行列（TransformMath）を使い、見た目と計算結果を一致させる
+                            const XMMATRIX world = TransformMath::World(tr);
+                            const XMMATRIX rotation = TransformMath::RotationXYZ(tr.Rotation);
+                            XMVECTOR result = input;
+                            if (methodId == BuiltinMethodId::Transform_TransformPoint)
+                            {
+                                result = XMVector3TransformCoord(input, world);
+                            }
+                            else if (methodId == BuiltinMethodId::Transform_TransformDirection)
+                            {
+                                result = XMVector3TransformNormal(input, rotation);
+                            }
+                            else if (methodId == BuiltinMethodId::Transform_InverseTransformPoint)
+                            {
+                                XMVECTOR determinant{};
+                                const XMMATRIX inverseWorld = XMMatrixInverse(&determinant, world);
+                                result = XMVector3TransformCoord(input, inverseWorld);
+                            }
+                            else
+                            {
+                                // 回転行列の逆行列は転置
+                                result = XMVector3TransformNormal(input, XMMatrixTranspose(rotation));
+                            }
+                            ret = MakeFloat3Value(result);
+                            hasRet = true;
                             break;
                         }
 

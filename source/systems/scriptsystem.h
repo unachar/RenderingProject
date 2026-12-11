@@ -4,14 +4,22 @@
 #include "ecs.h"
 #include "scripting/scriptcomponent.h"
 #include "scripting/unavm.h"
+#include <chrono>
 #include <filesystem>
 #include <string>
+#include <unordered_map>
 
 class ScriptSystem final : public SystemBase
 {
   private:
     uint64_t m_LastPlaySession = 0;
     bool m_WasPlaying = false;
+
+    // Visual Studio など外部エディターで .una が保存されたことを検出するための更新時刻（パスごと）
+    std::unordered_map<std::string, std::filesystem::file_time_type> m_ScriptAssetWriteTimes;
+    std::chrono::steady_clock::time_point m_NextScriptAssetPollTime{};
+
+    void ReloadChangedScriptAssets();
 
   public:
     void Init() override;
@@ -26,6 +34,9 @@ class ScriptSystem final : public SystemBase
     static void SyncEditablePropertyEntries(ScriptComponent& component, const Una::CompiledProgram& program);
 
     static bool IsUnaScriptPath(const std::filesystem::path& path);
+    static bool IsUnaBlueprintPath(const std::filesystem::path& path);
+    // .una と .unabp のどちらか（スクリプトコンポーネントに割り当てられるファイル）
+    static bool IsScriptAssetPath(const std::filesystem::path& path);
     static bool LoadSourceFromFile(const std::filesystem::path& path, std::string& outCode, std::string& outError);
     static bool SaveSourceToFile(const std::filesystem::path& path, const std::string& code, std::string& outError);
 

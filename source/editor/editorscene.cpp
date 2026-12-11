@@ -15,6 +15,7 @@
 #include "proceduralscene.h"
 #include "effects/niagarascene.h"
 #include "niagarawindow.h"
+#include "unablueprintwindow.h"
 #include "animator.h"
 #include "texturemanager.h"
 #include "modelmanager.h"
@@ -24,6 +25,7 @@
 #include "science/matter/mattersimulation.h"
 #include <tuple>
 #include "editorwidgets.h"
+#include "editormenus.h"
 #include "camera.h"
 #include "graphicsdevice.h"
 #include "light.h"
@@ -1210,23 +1212,29 @@ void ImGuiManager::DrawHierarchyWindow()
             {
                 SelectEntity(entity);
             }
-            if (ImGui::MenuItem("名前を変更", "F2", false, m_SelectedEntities.size() == 1))
+            EditorMenus::Section("編集");
+            if (EditorMenus::Item(VectorIcons::Icon::Rename, "名前を変更", "F2", m_SelectedEntities.size() == 1))
             {
                 BeginRename(entity);
             }
-            if (ImGui::MenuItem("複製", "Ctrl+D", false, m_SelectedEntities.size() == 1))
+            if (EditorMenus::Item(VectorIcons::Icon::Duplicate, "複製", "Ctrl+D", m_SelectedEntities.size() == 1))
             {
                 duplicateRequested = true;
             }
-            if (ImGui::MenuItem("親を解除"))
+            if (EditorMenus::Item(VectorIcons::Icon::Delete, "削除（子も含む）", "Delete"))
+            {
+                deleteRequested = true;
+            }
+            EditorMenus::Section("階層");
+            if (EditorMenus::Item(VectorIcons::Icon::Hierarchy, "親を解除"))
             {
                 reparentRequested = true;
             }
-            if (ImGui::BeginMenu("フォルダーへ移動"))
+            if (EditorMenus::Menu(VectorIcons::Icon::Folder, "フォルダーへ移動", true, IM_COL32(196, 168, 116, 255)))
             {
                 for (const string& folder : outlinerFolders)
                 {
-                    if (ImGui::MenuItem(folder.c_str()))
+                    if (EditorMenus::Item(VectorIcons::Icon::Folder, folder.c_str(), nullptr, true, IM_COL32(196, 168, 116, 255)))
                     {
                         folderMoveTarget = folder;
                         folderMoveRequested = true;
@@ -1236,33 +1244,33 @@ void ImGuiManager::DrawHierarchyWindow()
                 {
                     ImGui::Separator();
                 }
-                if (ImGui::MenuItem("新しいフォルダーを作って移動"))
+                if (EditorMenus::Item(VectorIcons::Icon::NewFolder, "新しいフォルダーを作って移動"))
                 {
                     folderMoveTarget = MakeUniqueFolderName(outlinerFolders, "");
                     folderMoveRequested = true;
                 }
-                if (ImGui::MenuItem("フォルダーから出す（ルートへ）"))
+                if (EditorMenus::Item(VectorIcons::Icon::Open, "フォルダーから出す（ルートへ）"))
                 {
                     folderMoveTarget.clear();
                     folderMoveRequested = true;
                 }
                 ImGui::EndMenu();
             }
+            const bool canRevert = !isPlaying && GetEntityChangeState(entity) == EntityChangeState::Modified;
+            if (isPlaying || canRevert)
+            {
+                EditorMenus::Section("状態");
+            }
             if (isPlaying)
             {
-                if (ImGui::MenuItem("停止後も変更を保持", "K", EditorQol::IsKeptOnStop(entity)))
+                if (EditorMenus::Item(VectorIcons::Icon::Check, "停止後も変更を保持", "K", true, 0, EditorQol::IsKeptOnStop(entity)))
                 {
                     EditorQol::ToggleKeepOnStop(entity);
                 }
             }
-            else if (GetEntityChangeState(entity) == EntityChangeState::Modified &&
-                     ImGui::MenuItem("保存時の状態に戻す"))
+            else if (canRevert && EditorMenus::Item(VectorIcons::Icon::Undo, "保存時の状態に戻す"))
             {
                 RevertEntityToSaved(entity);
-            }
-            if (ImGui::MenuItem("削除（子も含む）", "Delete"))
-            {
-                deleteRequested = true;
             }
             ImGui::EndPopup();
         }
@@ -1378,12 +1386,14 @@ void ImGuiManager::DrawHierarchyWindow()
             }
             if (ImGui::BeginPopupContextItem("FolderActions"))
             {
-                if (ImGui::MenuItem("選択をこのフォルダーへ移動", nullptr, false, !m_SelectedEntities.empty()))
+                EditorMenus::Section("フォルダー");
+                if (EditorMenus::Item(VectorIcons::Icon::Folder, "選択をこのフォルダーへ移動", nullptr, !m_SelectedEntities.empty(),
+                                      IM_COL32(196, 168, 116, 255)))
                 {
                     folderMoveTarget = folder;
                     folderMoveRequested = true;
                 }
-                if (ImGui::MenuItem("中のオブジェクトをすべて選択"))
+                if (EditorMenus::Item(VectorIcons::Icon::SelectAll, "中のオブジェクトをすべて選択"))
                 {
                     FinalizeUndoCaptureIfIdle(true);
                     m_SelectedEntities.clear();
@@ -1397,16 +1407,16 @@ void ImGuiManager::DrawHierarchyWindow()
                     }
                     m_SelectedEntity = m_SelectedEntities.empty() ? g_kINVALID_ENTITY : m_SelectedEntities.back();
                 }
-                if (ImGui::MenuItem("サブフォルダーを作成"))
+                if (EditorMenus::Item(VectorIcons::Icon::NewFolder, "サブフォルダーを作成"))
                 {
                     m_EmptyOutlinerFolders.push_back(MakeUniqueFolderName(outlinerFolders, folder));
                 }
-                if (ImGui::MenuItem("名前を変更"))
+                if (EditorMenus::Item(VectorIcons::Icon::Rename, "名前を変更"))
                 {
                     renamingFolder = folder;
                     snprintf(folderNameBuffer, sizeof(folderNameBuffer), "%s", leaf.c_str());
                 }
-                if (ImGui::MenuItem("フォルダーを削除（中身は上の階層へ）"))
+                if (EditorMenus::Item(VectorIcons::Icon::Delete, "フォルダーを削除（中身は上の階層へ）"))
                 {
                     DeleteOutlinerFolder(folder);
                 }
@@ -1566,23 +1576,26 @@ void ImGuiManager::DrawHierarchyWindow()
     if (ImGui::BeginPopupContextWindow("HierarchyBackgroundActions",
                                        ImGuiPopupFlags_MouseButtonRight | ImGuiPopupFlags_NoOpenOverItems))
     {
-        if (ImGui::BeginMenu("追加"))
+        EditorMenus::Section("作成");
+        if (EditorMenus::Menu(VectorIcons::Icon::Add, "追加"))
         {
             EditorShell::DrawAddMenuItems();
             ImGui::EndMenu();
         }
-        if (ImGui::MenuItem("選択を解除", nullptr, false, !m_SelectedEntities.empty()))
-        {
-            SelectEntity(g_kINVALID_ENTITY);
-        }
-        ImGui::Separator();
-        if (ImGui::MenuItem("新しいフォルダー"))
+        EditorMenus::Section("フォルダー");
+        if (EditorMenus::Item(VectorIcons::Icon::NewFolder, "新しいフォルダー"))
         {
             m_EmptyOutlinerFolders.push_back(MakeUniqueFolderName(outlinerFolders, ""));
         }
-        if (ImGui::MenuItem("選択を新しいフォルダーへ", nullptr, false, !m_SelectedEntities.empty()))
+        if (EditorMenus::Item(VectorIcons::Icon::Folder, "選択を新しいフォルダーへ", nullptr, !m_SelectedEntities.empty(),
+                              IM_COL32(196, 168, 116, 255)))
         {
             MoveSelectionToFolder(MakeUniqueFolderName(outlinerFolders, ""));
+        }
+        EditorMenus::Section("選択");
+        if (EditorMenus::Item(VectorIcons::Icon::SelectAll, "選択を解除", nullptr, !m_SelectedEntities.empty()))
+        {
+            SelectEntity(g_kINVALID_ENTITY);
         }
         ImGui::EndPopup();
     }
@@ -3503,6 +3516,10 @@ void ImGuiManager::RequestQuit()
     {
         m_ShowNiagaraWindow = true;
         return;
+    }
+    if (!UnaBlueprintWindow::CanQuit())
+    {
+        return; // 未保存の確認をブループリントエディターで出す
     }
     if (!IsSceneDirty())
     {
