@@ -1,0 +1,20 @@
+<PackageManifest Version="2.0.0" xmlns="http://schemas.microsoft.com/developer/vsx-schema/2011">
+  <Metadata>
+    <Identity Id="UnaLanguage.Vsix.7d3f2b9e-5c41-4a8e-b6f0-2e9a1c4d8b53" Version="1.0.0" Language="en-US" Publisher="UNA Engine" />
+    <DisplayName>UNA Language</DisplayName>
+    <Description xml:space="preserve">UNA スクリプト（.una）の色分け・補完・エラー表示・ホバー・引数ヒント・定義へ移動を提供します。</Description>
+    <Tags>UNA, script, language server</Tags>
+  </Metadata>
+  <Installation>
+    <InstallationTarget Id="Microsoft.VisualStudio.Community" Version="[17.0,19.0)">
+      <ProductArchitecture>amd64</ProductArchitecture>
+    </InstallationTarget>
+  </Installation>
+  <Prerequisites>
+    <Prerequisite Id="Microsoft.VisualStudio.Component.CoreEditor" Version="[17.0,19.0)" DisplayName="Visual Studio core editor" />
+  </Prerequisites>
+  <Assets>
+    <Asset Type="Microsoft.VisualStudio.MefComponent" Path="UnaLanguage.Vsix.dll" />
+    <Asset Type="Microsoft.VisualStudio.VsPackage" Path="una.pkgdef" />
+  </Assets>
+</PackageManifest>

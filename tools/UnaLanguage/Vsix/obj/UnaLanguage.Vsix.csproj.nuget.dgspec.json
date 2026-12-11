@@ -1,0 +1,75 @@
+{
+  "format": 1,
+  "restore": {
+    "C:\\Users\\songt\\Desktop\\Render\\tools\\UnaLanguage\\Vsix\\UnaLanguage.Vsix.csproj": {}
+  },
+  "projects": {
+    "C:\\Users\\songt\\Desktop\\Render\\tools\\UnaLanguage\\Vsix\\UnaLanguage.Vsix.csproj": {
+      "version": "1.0.0",
+      "restore": {
+        "projectUniqueName": "C:\\Users\\songt\\Desktop\\Render\\tools\\UnaLanguage\\Vsix\\UnaLanguage.Vsix.csproj",
+        "projectName": "UnaLanguage.Vsix",
+        "projectPath": "C:\\Users\\songt\\Desktop\\Render\\tools\\UnaLanguage\\Vsix\\UnaLanguage.Vsix.csproj",
+        "packagesPath": "C:\\Users\\songt\\.nuget\\packages\\",
+        "outputPath": "C:\\Users\\songt\\Desktop\\Render\\tools\\UnaLanguage\\Vsix\\obj\\",
+        "projectStyle": "PackageReference",
+        "fallbackFolders": [
+          "C:\\Program Files (x86)\\Microsoft Visual Studio\\Shared\\NuGetPackages"
+        ],
+        "configFilePaths": [
+          "C:\\Users\\songt\\AppData\\Roaming\\NuGet\\NuGet.Config",
+          "C:\\Program Files (x86)\\NuGet\\Config\\Microsoft.VisualStudio.FallbackLocation.config",
+          "C:\\Program Files (x86)\\NuGet\\Config\\Microsoft.VisualStudio.Offline.config"
+        ],
+        "originalTargetFrameworks": [
+          "net472"
+        ],
+        "sources": {
+          "C:\\Program Files (x86)\\Microsoft SDKs\\NuGetPackages\\": {},
+          "C:\\Program Files\\dotnet\\library-packs": {},
+          "https://api.nuget.org/v3/index.json": {}
+        },
+        "frameworks": {
+          "net472": {
+            "framework": "net472",
+            "targetAlias": "net472",
+            "projectReferences": {}
+          }
+        },
+        "warningProperties": {
+          "warnAsError": [
+            "NU1605"
+          ]
+        },
+        "restoreAuditProperties": {
+          "enableAudit": "true",
+          "auditLevel": "low",
+          "auditMode": "direct"
+        },
+        "SdkAnalysisLevel": "10.0.400"
+      },
+      "frameworks": {
+        "net472": {
+          "framework": "net472",
+          "targetAlias": "net472",
+          "dependencies": {
+            "Microsoft.VSSDK.BuildTools": {
+              "suppressParent": "All",
+              "target": "Package",
+              "version": "[18.11.1098, )"
+            },
+            "Microsoft.VisualStudio.CoreUtility": {
+              "target": "Package",
+              "version": "[17.14.249, )"
+            },
+            "Microsoft.VisualStudio.LanguageServer.Client": {
+              "target": "Package",
+              "version": "[17.14.60, )"
+            }
+          },
+          "runtimeIdentifierGraphPath": "C:\\Program Files\\dotnet\\sdk\\10.0.403\\RuntimeIdentifierGraph.json"
+        }
+      }
+    }
+  }
+}
