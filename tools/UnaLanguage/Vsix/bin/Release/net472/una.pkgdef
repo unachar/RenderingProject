@@ -1,0 +1,6 @@
+; .una の色分け用 TextMate 文法と、括弧・コメントの言語設定を Visual Studio に登録する
+[$RootKey$\TextMate\Repositories]
+"UNA"="$PackageFolder$\Grammars"
+
+[$RootKey$\TextMate\LanguageConfiguration\GrammarMapping]
+"source.una"="$PackageFolder$\language-configuration.json"
