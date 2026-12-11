@@ -138,6 +138,17 @@ class StaticModelResource
         m_AabbExtents = {0.5f, 0.5f, 0.5f};
     }
 
+    // LoadObj の解析とアップロード中だけ使う配列。以降はメッシュ側の CpuVertices / CpuIndices が持つ。
+    // clear() では容量が残るので、swap でメモリを解放する。
+    void ReleaseObjParseBuffers()
+    {
+        vector<XMFLOAT3>().swap(m_Positions);
+        vector<XMFLOAT3>().swap(m_Normals);
+        vector<XMFLOAT2>().swap(m_TexCoords);
+        vector<StaticModelVertex>().swap(m_Vertices);
+        vector<unsigned int>().swap(m_Indices);
+    }
+
     void Reserve()
     {
         m_Positions.reserve(1024);

@@ -345,10 +345,8 @@ class AnimationModelResource
         aiMatrix4x4 Offset;
     };
     vector<SkinningOffset> m_AdditionalSkinningOffsets;
-    vector<vector<DeformVertex>> m_DeformVertex{};
     vector<vector<GpuSkinVertex>> m_GpuSkinVertices{};
     vector<vector<GpuSkinVertex>> m_BaseGpuSkinVertices{};
-    vector<vector<GpuSkinVertex>> m_TeoGpuSkinVertices{};
     vector<array<vector<GpuSkinVertex>, kToonOutlineModeCount>> m_TeoGpuSkinVerticesByMode{};
 
     unordered_map<string, const aiScene*> m_Animation{};
