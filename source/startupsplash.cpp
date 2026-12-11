@@ -1,4 +1,5 @@
 #include "startupsplash.h"
+#include "resource.h"
 #include <gdiplus.h>
 #include <algorithm>
 #include <cwchar>
@@ -12,10 +13,12 @@ constexpr wchar_t WindowClass[] = L"DX12AI_StartupSplash";
 constexpr int Width = 440;
 constexpr int Height = 280;
 constexpr int ImageSize = 128;
+constexpr UINT_PTR RepaintTimer = 1;
 
 struct SplashView
 {
     const std::atomic<int>& percent;
+    HANDLE stopEvent = nullptr;
     ULONGLONG startedAt = GetTickCount64();
     Gdiplus::Bitmap frame{Width, Height, PixelFormat32bppPARGB};
     Gdiplus::Bitmap cat{ImageSize, ImageSize, PixelFormat32bppPARGB};
@@ -121,6 +124,23 @@ LRESULT CALLBACK SplashWindowProc(HWND window, UINT message, WPARAM wParam, LPAR
         EndPaint(window, &paint);
         return 0;
     }
+    case WM_NCHITTEST:
+        // 枠のないウィンドウなので、どこを掴んでもタイトルバー扱いにしてドラッグで動かせるようにする。
+        return HTCAPTION;
+    case WM_TIMER:
+    {
+        // 再描画はタイマーで行う。ドラッグ中は DefWindowProc の移動ループがメッセージを回すので、
+        // スレッド側のループが止まっていても進み具合の表示が止まらない。
+        InvalidateRect(window, nullptr, FALSE);
+        auto* view = reinterpret_cast<SplashView*>(GetWindowLongPtrW(window, GWLP_USERDATA));
+        const bool stopRequested = view->stopEvent && WaitForSingleObject(view->stopEvent, 0) == WAIT_OBJECT_0;
+        if (stopRequested)
+        {
+            // 起動が終わったのにドラッグ中なら、移動ループを抜けてスプラッシュを閉じられるようにする。
+            SendMessageW(window, WM_CANCELMODE, 0, 0);
+        }
+        return 0;
+    }
     case WM_CLOSE:
         return 0;
     }
@@ -133,22 +153,28 @@ void ShowSplash(HINSTANCE instance, HANDLE stopEvent, HANDLE readyEvent, const s
     windowClass.hInstance = instance;
     windowClass.lpfnWndProc = SplashWindowProc;
     windowClass.lpszClassName = WindowClass;
+    windowClass.hCursor = LoadCursorA(nullptr, IDC_ARROW);
+    windowClass.hIcon = LoadIconW(instance, MAKEINTRESOURCEW(IDI_APP_ICON));
     if (!RegisterClassW(&windowClass))
     {
         return;
     }
 
     SplashView view{percent};
+    view.stopEvent = stopEvent;
     view.LoadImage();
     RECT workArea{};
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &workArea, 0);
     const int x = workArea.left + (workArea.right - workArea.left - Width) / 2;
     const int y = workArea.top + (workArea.bottom - workArea.top - Height) / 2;
-    HWND window = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, WindowClass, L"Starting DirectX12",
-                                  WS_POPUP, x, y, Width, Height, nullptr, nullptr, instance, &view);
+    // 最前面には固定しない。他のウィンドウの後ろに隠れてもタスクバーから戻せるよう、タスクバーに出す。
+    HWND window = CreateWindowExW(WS_EX_APPWINDOW, WindowClass, L"Starting DirectX12", WS_POPUP, x, y, Width,
+                                  Height, nullptr, nullptr, instance, &view);
     if (window)
     {
-        SetWindowPos(window, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        // 表示時に他のアプリからフォーカスを奪わない。
+        ShowWindow(window, SW_SHOWNOACTIVATE);
+        SetTimer(window, RepaintTimer, 16, nullptr);
         UpdateWindow(window);
         SetEvent(readyEvent);
         // Pump messages independently while the renderer initializes on the main thread.
@@ -164,10 +190,6 @@ void ShowSplash(HINSTANCE instance, HANDLE stopEvent, HANDLE readyEvent, const s
             {
                 DispatchMessageW(&message);
             }
-            if (result == WAIT_TIMEOUT)
-            {
-                InvalidateRect(window, nullptr, FALSE);
-            }
         }
         if (percent.load() == 100)
         {
@@ -175,6 +197,7 @@ void ShowSplash(HINSTANCE instance, HANDLE stopEvent, HANDLE readyEvent, const s
             // Keep the final percentage visible briefly before showing the editor.
             Sleep(700);
         }
+        KillTimer(window, RepaintTimer);
         DestroyWindow(window);
     }
     UnregisterClassW(WindowClass, instance);

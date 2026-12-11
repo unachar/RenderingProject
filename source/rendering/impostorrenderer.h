@@ -1,4 +1,5 @@
 #pragma once
+#include "dxccompiler.h"
 // オクタヘドラル・インポスター（ヘッダーのみ。vcxproj への追加不要）。
 //
 // ・LODComponent::UseImpostor が有効な静的モデルを、切替距離より遠いときにカメラ正対の四角形1枚で描く。

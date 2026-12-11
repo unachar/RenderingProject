@@ -1,5 +1,7 @@
 #include "pch.h"
+#include "dxccompiler.h"
 #include "cachepaths.h"
+#include "dxcshaderwarmup.h"
 #include "input.h"
 #include "main.h"
 #include "resource.h"
@@ -17,6 +19,7 @@
 #include "materialmanager.h"
 #include "meshshader/meshshaderrenderer.h"
 #include "psomanager.h"
+#include "rayreflections.h"
 #include "vertexdeformation.h"
 #include "materialpreview.h"
 #include "materialgraphshader.h"
@@ -26,6 +29,7 @@
 #include "world.h"
 #include "systems/scriptsystem.h"
 #include <chrono>
+#include <thread>
 
 extern "C"
 {
@@ -41,6 +45,23 @@ static bool IsAutomatedBenchmark()
     char value[16]{};
     return GetEnvironmentVariableA("DX12_BENCHMARK_FRAMES", value, static_cast<DWORD>(size(value))) > 0 &&
            atoi(value) > 0;
+}
+
+// 起動直後に裏で走り、終わるまでエディターの操作が重くなったり描画が途中で変わったりする処理が残っているか。
+//  ・反射 / Realtime GI のパイプライン作成（終わるまで反射 / GI が無効で、終わった瞬間に絵が変わる）
+//  ・シェーダーの先行コンパイルと、裏のスレッドでの DXC コンパイル（CPU を使い切る）
+//  ・マテリアルグラフの専用シェーダーの作成待ち
+bool HasStartupBackgroundWork()
+{
+    if (RayReflections::ArePipelinesPending())
+    {
+        return true;
+    }
+    if (DxcShaderWarmup::HasPendingWork())
+    {
+        return true;
+    }
+    return MaterialGraphSpecialization::GetStatistics().PendingJobs > 0;
 }
 
 LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam)
@@ -152,7 +173,29 @@ static bool IsPhysicsSmokeTest()
            atoi(value) != 0;
 }
 
-int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow)
+// ビルド時のシェーダーのクック（DirectX12.exe --cook-shaders）。ウィンドウもデバイスも作らずに、
+// 前回の起動で記録したシェーダーをすべてディスクキャッシュへコンパイルして終了する。
+// ビルド（config/msbuild/ParallelBuild.targets）から呼ばれ、失敗してもビルドは止めない（常に 0 を返す）。
+int RunShaderCook()
+{
+    SetGraphicsLogFile("Data/Logs/shader_cook_log.txt");
+    // ビルド中は C++ のコンパイル（cl.exe が論理コア数だけ並ぶ）と並行するので、メモリを使い切らない数にする。
+    // 14 スレッドでは 16 GB の環境で空きメモリが 200 MB を切った。DX12_SHADER_COOK_THREADS で変えられる。
+    unsigned threadCount = (std::min)(8u, (std::max)(2u, std::thread::hardware_concurrency() / 2u));
+    char threadValue[8]{};
+    if (GetEnvironmentVariableA("DX12_SHADER_COOK_THREADS", threadValue, sizeof(threadValue)) > 0 &&
+        atoi(threadValue) > 0)
+    {
+        threadCount = static_cast<unsigned>(atoi(threadValue));
+    }
+    const auto startTime = chrono::steady_clock::now();
+    const size_t requestCount = DxcShaderWarmup::CookManifest(threadCount);
+    const double seconds = chrono::duration<double>(chrono::steady_clock::now() - startTime).count();
+    WriteGraphicsLog("Shader cook: %zu requests, %u threads, %.1f s\n", requestCount, threadCount, seconds);
+    return 0;
+}
+
+int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR commandLine, int nCmdShow)
 {
 #ifdef NDEBUG
     // Release defaults are process-local. An explicit launch option can still select a fallback.
@@ -230,7 +273,14 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow)
         }
     }
     CachePaths::Initialize();
+    const bool cookShaders = commandLine && strstr(commandLine, "--cook-shaders") != nullptr;
+    if (cookShaders)
+    {
+        return RunShaderCook();
+    }
     WriteGraphicsLog("Step: WinMain begin\n");
+    // 前回の起動で使ったシェーダーを、デバイス作成などと並行してワーカースレッドで先にコンパイルする。
+    DxcShaderWarmup::Start();
     StartupSplash splash(hInstance, !automatedRun);
 
     const char className[] = "DX12AI_WindowClass";
@@ -263,6 +313,16 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow)
     DragAcceptFiles(hwnd, TRUE);
     splash.SetProgress(5);
 
+    // 反射 / Realtime GI のパイプライン（コールドスタートで約 2 分かかる）は、対話的な起動とスモークテストでは
+    // ウィンドウ表示を待たせずバックグラウンドで作る。画像やフレームを比べる検証では、従来どおり同期で作る。
+    char validationModeValue[8]{};
+    GetEnvironmentVariableA("DX12_VALIDATION_MODE", validationModeValue, static_cast<DWORD>(size(validationModeValue)));
+    char syncPipelinesValue[8]{};
+    GetEnvironmentVariableA("DX12_SYNC_PIPELINES", syncPipelinesValue, static_cast<DWORD>(size(syncPipelinesValue)));
+    const bool comparesRenderedFrames = automatedBenchmark || renderingBenchmark || thumbnailValidation ||
+                                        RenderingValidation::IsEnabled() || atoi(validationModeValue) != 0;
+    const bool forceSyncPipelines = atoi(syncPipelinesValue) != 0;
+    RayReflections::SetAsyncPipelineCreation(!comparesRenderedFrames && !forceSyncPipelines);
     if (!GraphicsDevice::Init(hwnd))
     {
         splash.Close();
@@ -320,6 +380,11 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow)
         splash.SetProgress(90);
         const auto preparationStart = std::chrono::steady_clock::now();
         unsigned preparedFrames = 0;
+        // 裏の処理が途切れなく終わったと判断するまでの連続フレーム数。反射 / GI が有効になった直後の
+        // フレームで作られる追加のパイプライン（NRD など）も、ウィンドウ表示前に作り終えるため。
+        constexpr unsigned kQuietFramesBeforeShow = 3;
+        unsigned quietFrames = 0;
+        bool waitingForBackgroundWorkLogged = false;
         for (;;)
         {
             while (PeekMessage(&msg, nullptr, 0, 0, PM_REMOVE))
@@ -334,8 +399,24 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow)
             }
             Engine::Run();
             ++preparedFrames;
-            if (preparedFrames >= 3 && ImGuiManager::StartupAssetBrowserReady() &&
-                !AssetThumbnailManager::HasPendingVisibleAssets())
+            if (HasStartupBackgroundWork())
+            {
+                quietFrames = 0;
+            }
+            else
+            {
+                ++quietFrames;
+            }
+            const bool assetsReady = preparedFrames >= 3 && ImGuiManager::StartupAssetBrowserReady() &&
+                                     !AssetThumbnailManager::HasPendingVisibleAssets();
+            const bool backgroundWorkDone = quietFrames >= kQuietFramesBeforeShow;
+            if (assetsReady && !backgroundWorkDone && !waitingForBackgroundWorkLogged)
+            {
+                WriteGraphicsLog("Step: startup assets ready; waiting for background shader work\n");
+                splash.SetProgress(95);
+                waitingForBackgroundWorkLogged = true;
+            }
+            if (assetsReady && backgroundWorkDone)
             {
                 // A ready thumbnail may have completed after the UI was recorded.
                 // Compose it into the back buffer before exposing the window.
@@ -344,7 +425,8 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow)
                 WriteGraphicsLog("Step: startup assets ready\n");
                 break;
             }
-            if (std::chrono::steady_clock::now() - preparationStart > std::chrono::seconds(120))
+            // シェーダーをすべて作り直す初回起動でも、裏の処理を待つのは最大 5 分まで。
+            if (std::chrono::steady_clock::now() - preparationStart > std::chrono::seconds(300))
             {
                 // 初回起動などでシェーダーのコンパイルが長引いても終了せず、
                 // ウィンドウを表示して残りの準備はメインループ側で続ける。
@@ -373,8 +455,16 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow)
     WriteGraphicsLog("Step: initialization complete; entering main loop\n");
 
     UINT64 completedFrames = 0;
+    bool shaderWarmupFinished = false;
     while (msg.message != WM_QUIT)
     {
+        // 起動時のシェーダー要求の記録は、バックグラウンドのパイプライン作成が終わるまで続ける
+        // （その要求も次回の先行コンパイルの対象にするため）。
+        if (!shaderWarmupFinished && !RayReflections::ArePipelinesPending())
+        {
+            DxcShaderWarmup::FinishStartup();
+            shaderWarmupFinished = true;
+        }
         while (PeekMessage(&msg, nullptr, 0, 0, PM_REMOVE))
         {
             TranslateMessage(&msg);
@@ -493,6 +583,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow)
     {
         ShowWindow(hwnd, SW_HIDE);
     }
+    DxcShaderWarmup::Shutdown();
     const bool featuresPassed = renderingBenchmark ? RenderBenchmark::Finish() : RenderingValidation::Finish();
     // 対話的な終了は高速終了にする。
     // 以前は Engine::Uninit と、WinMain から戻った後の静的オブジェクトの破棄で、バックグラウンドの計算

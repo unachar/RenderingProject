@@ -42,7 +42,8 @@ namespace Una::Blueprint
                 "false", "null", "nullptr", "auto", "const", "public", "private", "class", "struct", "void", "bool",
                 "int", "float", "float2", "float3", "float4", "string", "Entity", "Transform", "Physics", "Light",
                 "Material", "Camera", "Move", "AnimationModel", "self", "transform", "OnStart", "OnUpdate",
-                "OnDestroy", "Math", "Input", "World", "Time", "Random", "Audio", "Debug", "GetComponent",
+                "OnDestroy", "OnFixedUpdate", "OnCollisionEnter", "OnCollisionStay", "OnCollisionExit",
+                "OnTriggerEnter", "OnTriggerStay", "OnTriggerExit", "Math", "Input", "World", "Time", "Random", "Audio", "Debug", "GetComponent",
                 "HasComponent", "AddComponent"};
             return names;
         }
@@ -1390,6 +1391,7 @@ namespace Una::Blueprint
                 const Node* beginPlay = nullptr;
                 const Node* tick = nullptr;
                 const Node* endPlay = nullptr;
+                std::map<NodeOp, const Node*> physicsEvents; // 物理イベント（それぞれ 1 つだけ）
                 std::vector<const Node*> customEvents;
                 std::vector<const Node*> pollers; // OnUpdate で毎フレーム調べるノード
                 for (const auto& node : graph.Nodes)
@@ -1420,6 +1422,15 @@ namespace Una::Blueprint
                             break;
                         case NodeOp::EventEndPlay:
                             single(endPlay);
+                            break;
+                        case NodeOp::EventPhysicsTick:
+                        case NodeOp::EventHit:
+                        case NodeOp::EventHitStay:
+                        case NodeOp::EventHitEnd:
+                        case NodeOp::EventBeginOverlap:
+                        case NodeOp::EventOverlapStay:
+                        case NodeOp::EventEndOverlap:
+                            single(physicsEvents[def->Op]);
                             break;
                         case NodeOp::CustomEvent:
                             customEvents.push_back(&node);
@@ -1497,6 +1508,13 @@ namespace Una::Blueprint
                     auto lines = eventBody(endPlay, "void OnDestroy()", nullptr);
                     EndFunction(lines);
                 }
+                for (const auto& [op, node] : physicsEvents)
+                {
+                    if (node)
+                    {
+                        GeneratePhysicsEvent(*node, op);
+                    }
+                }
                 for (const Node* node : customEvents)
                 {
                     if (!IsValidIdentifier(node->Name))
@@ -1506,6 +1524,70 @@ namespace Una::Blueprint
                     auto lines = eventBody(node, "void " + node->Name + "()", nullptr);
                     EndFunction(lines);
                 }
+            }
+
+            // 物理イベントを UNA のコールバックにする。引数は出力ピンの変数へ入れてから then へ進む
+            // （他のイベントの線からも、最後に起きたときの値を読めるように）
+            void GeneratePhysicsEvent(const Node& node, NodeOp op)
+            {
+                const char* signature = "";
+                bool hasContact = false; // Location / Normal を持つ（衝突系）
+                bool hasOther = true;
+                switch (op)
+                {
+                    case NodeOp::EventPhysicsTick:
+                        signature = "void OnFixedUpdate(float dt)";
+                        hasOther = false;
+                        break;
+                    case NodeOp::EventHit:
+                        signature = "void OnCollisionEnter(Entity other, float3 point, float3 normal)";
+                        hasContact = true;
+                        break;
+                    case NodeOp::EventHitStay:
+                        signature = "void OnCollisionStay(Entity other, float3 point, float3 normal)";
+                        hasContact = true;
+                        break;
+                    case NodeOp::EventHitEnd:
+                        signature = "void OnCollisionExit(Entity other, float3 point, float3 normal)";
+                        hasContact = true;
+                        break;
+                    case NodeOp::EventBeginOverlap:
+                        signature = "void OnTriggerEnter(Entity other)";
+                        break;
+                    case NodeOp::EventOverlapStay:
+                        signature = "void OnTriggerStay(Entity other)";
+                        break;
+                    case NodeOp::EventEndOverlap:
+                        signature = "void OnTriggerExit(Entity other)";
+                        break;
+                    default:
+                        return;
+                }
+
+                std::vector<Line> lines;
+                BeginFunction(lines, signature, node.Id);
+                const auto storeOutput = [&](const char* pinName, PinType type, const char* argument) {
+                    const std::string name = OutputVariableName(node.Id, pinName);
+                    DeclareGlobal(type, name);
+                    Emit(name + " = " + argument + ";");
+                };
+                if (op == NodeOp::EventPhysicsTick)
+                {
+                    storeOutput("DeltaSeconds", PinType::Float, "dt");
+                }
+                if (hasOther)
+                {
+                    storeOutput("Other", PinType::Entity, "other");
+                }
+                if (hasContact)
+                {
+                    storeOutput("Location", PinType::Float3, "point");
+                    storeOutput("Normal", PinType::Float3, "normal");
+                }
+                m_CurrentNode = node.Id;
+                CountExecution(node);
+                Then(node, "then");
+                EndFunction(lines);
             }
 
             void EmitPoller(const Node& node, NodeOp op)

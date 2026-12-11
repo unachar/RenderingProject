@@ -1,4 +1,5 @@
 #pragma once
+#include "dxccompiler.h"
 // =============================================================================================
 // 透明描画の効果（TransparencyEffects）
 //   ・Weighted Blended OIT（McGuire & Bavoil 2013）

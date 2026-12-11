@@ -1425,6 +1425,7 @@ namespace SceneFile
         a("useGravity", c.UseGravity);
         a("continuousCollision", c.EnableContinuousCollision);
         a("allowSleeping", c.AllowSleeping);
+        a("isTrigger", c.IsTrigger);
         a("pmxMassScale", c.PmxMassScale);
         a("pmxDampingScale", c.PmxDampingScale);
         a("pmxStiffnessScale", c.PmxStiffnessScale);

@@ -35,9 +35,21 @@ struct PhysicsBodyDesc
     float GravityFactor = 1.0f;
     bool ContinuousCollision = false;
     bool AllowSleeping = true;
+    // トリガー（Unity の Is Trigger）：押し返しはせず、重なりだけを接触として報告する
+    bool IsTrigger = false;
     uint16_t CollisionLayer = 0;
     uint16_t CollisionMask = 0xffff;
     uint64_t UserData = 0;
+};
+
+// いま接触（トリガーなら重なり）している 2 つのボディ。物理ステップ後にバックエンドが報告する。
+struct PhysicsContact
+{
+    uint64_t UserDataA = 0;
+    uint64_t UserDataB = 0;
+    DirectX::XMFLOAT3 Point = {0.0f, 0.0f, 0.0f};  // ワールド座標の代表接触点
+    DirectX::XMFLOAT3 Normal = {0.0f, 1.0f, 0.0f}; // B から A へ向かう単位法線（A を押し出す向き）
+    bool IsTrigger = false;                        // どちらかがトリガー
 };
 
 struct PhysicsJointDesc
@@ -73,6 +85,10 @@ class IPhysicsBackend
 
     virtual PhysicsJointHandle CreateJoint(const PhysicsJointDesc& desc) = 0;
     virtual void DestroyJoint(PhysicsJointHandle joint) = 0;
+
+    // 直前の Step の後で接触しているボディの組を outContacts の末尾へ追加する（1 組につき 1 件）。
+    // 眠っているボディ同士の接触も、離れるまでは報告し続ける。
+    virtual void GetActiveContacts(vector<PhysicsContact>& outContacts) const = 0;
 };
 
 unique_ptr<IPhysicsBackend> CreateBulletPhysicsBackend();

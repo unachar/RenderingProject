@@ -3,6 +3,8 @@
 #include "componentmanager.h"
 #include "projectmanager.h"
 #include "world.h"
+#include "physicssystem.h"
+#include "systemmanager.h"
 #include "scripting/unablueprint.h"
 #include <chrono>
 #include <cctype>
@@ -24,6 +26,41 @@ namespace
         entry.StringValue = info.DefaultString;
         return entry;
     }
+
+    // 物理のコールバックを受け取れる状態（再生中に OnStart 済みで、エラーで止まっていない）のスクリプトを返す
+    Una::ScriptRuntimeInstance* FindCallbackReadyRuntime(EntityID entity)
+    {
+        if (!Registry::IsAlive(entity) || !ComponentManager::HasComponent<ScriptComponent>(entity))
+        {
+            return nullptr;
+        }
+        auto& script = ComponentManager::GetComponentUnchecked<ScriptComponent>(entity);
+        if (!script.Enabled || !script.Runtime)
+        {
+            return nullptr;
+        }
+        Una::ScriptRuntimeInstance& runtime = *script.Runtime;
+        if (!runtime.Started || runtime.HasCompileError || runtime.HasRuntimeError)
+        {
+            return nullptr;
+        }
+        return &runtime;
+    }
+
+    Una::ContactCallback ToContactCallback(const PhysicsContactEvent& contactEvent)
+    {
+        switch (contactEvent.Phase)
+        {
+            case PhysicsContactPhase::Enter:
+                return contactEvent.IsTrigger ? Una::ContactCallback::TriggerEnter
+                                              : Una::ContactCallback::CollisionEnter;
+            case PhysicsContactPhase::Stay:
+                return contactEvent.IsTrigger ? Una::ContactCallback::TriggerStay : Una::ContactCallback::CollisionStay;
+            case PhysicsContactPhase::Exit:
+            default:
+                return contactEvent.IsTrigger ? Una::ContactCallback::TriggerExit : Una::ContactCallback::CollisionExit;
+        }
+    }
 }
 
 void ScriptSystem::Init()
@@ -31,11 +68,63 @@ void ScriptSystem::Init()
     m_LastPlaySession = 0;
     m_WasPlaying = false;
     Una::VirtualMachine::ResetPlaySession();
+    if (PhysicsSystem* physics = SystemManager::GetSystem<PhysicsSystem>())
+    {
+        physics->SetFixedUpdateListener(&ScriptSystem::InvokeFixedUpdate);
+    }
 }
 
 void ScriptSystem::Uninit()
 {
+    if (PhysicsSystem* physics = SystemManager::GetSystem<PhysicsSystem>())
+    {
+        physics->SetFixedUpdateListener(nullptr);
+    }
     OnStopPlay();
+}
+
+void ScriptSystem::InvokeFixedUpdate(float fixedDeltaTime)
+{
+    if (!ProjectManager::IsPlaying() || !ProjectManager::IsSimulationRunning())
+    {
+        return;
+    }
+    // スクリプトがエンティティを作る・消すこともあるので、一覧を写してから回す
+    const std::vector<EntityID> entities = ComponentManager::GetDenseEntities<ScriptComponent>();
+    for (EntityID entity : entities)
+    {
+        if (Una::ScriptRuntimeInstance* runtime = FindCallbackReadyRuntime(entity))
+        {
+            Una::VirtualMachine::InvokeOnFixedUpdate(*runtime, entity, fixedDeltaTime);
+        }
+    }
+}
+
+void ScriptSystem::DispatchContactEvents()
+{
+    PhysicsSystem* physics = SystemManager::GetSystem<PhysicsSystem>();
+    if (!physics)
+    {
+        return;
+    }
+    std::vector<PhysicsContactEvent> events;
+    physics->TakeContactEvents(events);
+    for (const PhysicsContactEvent& contactEvent : events)
+    {
+        const Una::ContactCallback callback = ToContactCallback(contactEvent);
+        // 法線は「B から A」なので、A にはそのまま、B には反転して渡す（どちらも自分を押し出す向き）
+        if (Una::ScriptRuntimeInstance* runtime = FindCallbackReadyRuntime(contactEvent.EntityA))
+        {
+            Una::VirtualMachine::InvokeContactCallback(*runtime, contactEvent.EntityA, callback, contactEvent.EntityB,
+                                                       contactEvent.Point, contactEvent.Normal);
+        }
+        if (Una::ScriptRuntimeInstance* runtime = FindCallbackReadyRuntime(contactEvent.EntityB))
+        {
+            const XMFLOAT3 flipped = {-contactEvent.Normal.x, -contactEvent.Normal.y, -contactEvent.Normal.z};
+            Una::VirtualMachine::InvokeContactCallback(*runtime, contactEvent.EntityB, callback, contactEvent.EntityA,
+                                                       contactEvent.Point, flipped);
+        }
+    }
 }
 
 void ScriptSystem::OnBeginPlay()
@@ -267,6 +356,9 @@ void ScriptSystem::Update()
 
     const float deltaTime = World::GetDeltaTime();
     Una::VirtualMachine::AdvancePlayTime(deltaTime);
+
+    // Unity と同じく、物理の接触コールバックを Update より先に呼ぶ（前フレームの物理ステップの結果）
+    DispatchContactEvents();
 
     // Copy entity list before iterating so scripts calling CreateEntity / DestroyEntity remain iterator-safe
     const std::vector<EntityID> entities = ComponentManager::GetDenseEntities<ScriptComponent>();

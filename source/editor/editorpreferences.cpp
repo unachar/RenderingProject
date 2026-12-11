@@ -341,6 +341,109 @@ namespace EditorPreferences
             return false;
         }
 
+        // ギズモの色：設定ファイルのキー・表示名と、GizmoSettings の色メンバーの対応表
+        struct GizmoColorEntry
+        {
+            const char* Key;
+            const char* Label;
+            ImVec4 GizmoSettings::*Member;
+        };
+
+        constexpr GizmoColorEntry kGizmoColors[] = {
+            {"gizmo_collider_color", "コライダー", &GizmoSettings::ColliderColor},
+            {"gizmo_trigger_color", "トリガー（Is Trigger）", &GizmoSettings::TriggerColor},
+            {"gizmo_contact_color", "接触点（再生中）", &GizmoSettings::ContactColor},
+        };
+
+        // ギズモのキーなら読み込んで true を返す
+        bool ParseGizmoKey(const std::string& key, const std::string& value)
+        {
+            auto& gizmos = g_Settings.Gizmos;
+            const bool flag = (value == "1" || value == "true");
+            if (key == "gizmo_enabled")
+            {
+                gizmos.Enabled = flag;
+                return true;
+            }
+            if (key == "gizmo_colliders")
+            {
+                gizmos.Colliders = static_cast<ColliderGizmoMode>(atoi(value.c_str()));
+                return true;
+            }
+            if (key == "gizmo_line_thickness")
+            {
+                gizmos.LineThickness = strtof(value.c_str(), nullptr);
+                return true;
+            }
+            if (key == "gizmo_unselected_opacity")
+            {
+                gizmos.UnselectedOpacity = strtof(value.c_str(), nullptr);
+                return true;
+            }
+            if (key == "gizmo_contacts")
+            {
+                gizmos.ShowContacts = flag;
+                return true;
+            }
+            if (key == "gizmo_play_mode")
+            {
+                gizmos.ShowInPlayMode = flag;
+                return true;
+            }
+            if (key == "gizmo_game_view")
+            {
+                gizmos.ShowInGameView = flag;
+                return true;
+            }
+            for (const auto& entry : kGizmoColors)
+            {
+                if (key == entry.Key)
+                {
+                    ParseColor(value, gizmos.*entry.Member);
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        void SerializeGizmos(std::ostringstream& out)
+        {
+            const auto& gizmos = g_Settings.Gizmos;
+            out << "gizmo_enabled=" << (gizmos.Enabled ? 1 : 0) << "\n";
+            out << "gizmo_colliders=" << static_cast<int>(gizmos.Colliders) << "\n";
+            out << "gizmo_line_thickness=" << gizmos.LineThickness << "\n";
+            out << "gizmo_unselected_opacity=" << gizmos.UnselectedOpacity << "\n";
+            out << "gizmo_contacts=" << (gizmos.ShowContacts ? 1 : 0) << "\n";
+            out << "gizmo_play_mode=" << (gizmos.ShowInPlayMode ? 1 : 0) << "\n";
+            out << "gizmo_game_view=" << (gizmos.ShowInGameView ? 1 : 0) << "\n";
+            for (const auto& entry : kGizmoColors)
+            {
+                const ImVec4& color = gizmos.*entry.Member;
+                out << entry.Key << "=" << color.x << "," << color.y << "," << color.z << "," << color.w << "\n";
+            }
+        }
+
+        void SanitizeGizmos()
+        {
+            auto& gizmos = g_Settings.Gizmos;
+            if (static_cast<int>(gizmos.Colliders) < 0 || gizmos.Colliders >= ColliderGizmoMode::Count)
+            {
+                gizmos.Colliders = ColliderGizmoMode::All;
+            }
+            gizmos.LineThickness =
+                std::isfinite(gizmos.LineThickness) ? std::clamp(gizmos.LineThickness, 0.5f, 6.0f) : 1.5f;
+            gizmos.UnselectedOpacity =
+                std::isfinite(gizmos.UnselectedOpacity) ? std::clamp(gizmos.UnselectedOpacity, 0.05f, 1.0f) : 0.45f;
+            for (const auto& entry : kGizmoColors)
+            {
+                ImVec4& color = gizmos.*entry.Member;
+                for (float* channel : {&color.x, &color.y, &color.z, &color.w})
+                {
+                    *channel = std::isfinite(*channel) ? std::clamp(*channel, 0.0f, 1.0f) : 1.0f;
+                }
+            }
+        }
+
         void SerializeCodeEditor(std::ostringstream& out)
         {
             const auto& code = g_Settings.CodeEditor;
@@ -414,6 +517,7 @@ namespace EditorPreferences
             out << "snap_r_step=" << s.Snap.RotateStep << "\n";
             out << "snap_s_step=" << s.Snap.ScaleStep << "\n";
             SerializeCodeEditor(out);
+            SerializeGizmos(out);
             return out.str();
         }
 
@@ -463,6 +567,7 @@ namespace EditorPreferences
             }
             s.Accent.w = 1.0f;
             SanitizeCodeEditor();
+            SanitizeGizmos();
         }
 
         bool SnapStepCombo(const char* label, float& value, const float* steps, int count, const char* format)
@@ -652,8 +757,8 @@ namespace EditorPreferences
                     s.Snap.RotateStep = ParseFloat(value, s.Snap.RotateStep);
                 else if (key == "snap_s_step")
                     s.Snap.ScaleStep = ParseFloat(value, s.Snap.ScaleStep);
-                else
-                    ParseCodeEditorKey(key, value);
+                else if (!ParseCodeEditorKey(key, value))
+                    ParseGizmoKey(key, value);
             }
         }
         Sanitize();
@@ -1260,6 +1365,11 @@ namespace EditorPreferences
                 DrawCodeEditorSettingsContent();
                 ImGui::EndTabItem();
             }
+            if (ImGui::BeginTabItem("ギズモ"))
+            {
+                DrawGizmoSettingsContent();
+                ImGui::EndTabItem();
+            }
             if (ImGui::BeginTabItem("編集"))
             {
                 ImGui::SetNextItemWidth(220.0f);
@@ -1302,6 +1412,75 @@ namespace EditorPreferences
         if (styleChanged)
         {
             MarkStyleDirty();
+        }
+    }
+
+    const char* ColliderGizmoModeName(ColliderGizmoMode mode)
+    {
+        switch (mode)
+        {
+            case ColliderGizmoMode::Off:
+                return "表示しない";
+            case ColliderGizmoMode::Selected:
+                return "選択中のみ";
+            case ColliderGizmoMode::All:
+            default:
+                return "すべて";
+        }
+    }
+
+    void DrawGizmoSettingsContent()
+    {
+        auto& gizmos = g_Settings.Gizmos;
+        const float itemWidth = 220.0f;
+        ImGui::Checkbox("ギズモを表示", &gizmos.Enabled);
+        ImGui::SetItemTooltip("シーンビューに重ねるコライダーや接触点の表示をまとめて切り替えます（表示メニューからも切り替え可）");
+
+        ImGui::BeginDisabled(!gizmos.Enabled);
+        ImGui::SeparatorText("コライダー（当たり判定）");
+        ImGui::SetNextItemWidth(itemWidth);
+        if (ImGui::BeginCombo("表示する対象", ColliderGizmoModeName(gizmos.Colliders)))
+        {
+            for (int i = 0; i < static_cast<int>(ColliderGizmoMode::Count); ++i)
+            {
+                const auto mode = static_cast<ColliderGizmoMode>(i);
+                if (ImGui::Selectable(ColliderGizmoModeName(mode), gizmos.Colliders == mode))
+                {
+                    gizmos.Colliders = mode;
+                }
+            }
+            ImGui::EndCombo();
+        }
+        ImGui::SetItemTooltip("「選択中のみ」は Unity の既定と同じです。「すべて」では選択していないコライダーを薄く描きます");
+        ImGui::BeginDisabled(gizmos.Colliders != ColliderGizmoMode::All);
+        ImGui::SetNextItemWidth(itemWidth);
+        ImGui::SliderFloat("選択していないコライダーの濃さ", &gizmos.UnselectedOpacity, 0.05f, 1.0f, "%.2f",
+                           ImGuiSliderFlags_AlwaysClamp);
+        ImGui::EndDisabled();
+        ImGui::SetNextItemWidth(itemWidth);
+        ImGui::SliderFloat("線の太さ", &gizmos.LineThickness, 0.5f, 6.0f, "%.1f px", ImGuiSliderFlags_AlwaysClamp);
+
+        ImGui::SeparatorText("再生中");
+        ImGui::Checkbox("再生中も表示する", &gizmos.ShowInPlayMode);
+        ImGui::BeginDisabled(!gizmos.ShowInPlayMode);
+        ImGui::Checkbox("接触点と法線を表示する", &gizmos.ShowContacts);
+        ImGui::SetItemTooltip("ぶつかっている（トリガーなら重なっている）点に印を付け、法線を線で描きます");
+        ImGui::EndDisabled();
+        ImGui::Checkbox("ゲームビューでも表示する", &gizmos.ShowInGameView);
+        ImGui::SetItemTooltip("Unity のゲームビューの Gizmos ボタンと同じです");
+
+        ImGui::SeparatorText("色");
+        for (const auto& entry : kGizmoColors)
+        {
+            ImGui::ColorEdit4(entry.Label, &(gizmos.*entry.Member).x,
+                              ImGuiColorEditFlags_NoInputs | ImGuiColorEditFlags_AlphaBar);
+        }
+        ImGui::EndDisabled();
+
+        ImGui::Spacing();
+        if (ImGui::Button("ギズモの設定を既定値に戻す"))
+        {
+            gizmos = GizmoSettings{};
         }
     }
 

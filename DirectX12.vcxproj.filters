@@ -935,6 +935,12 @@
     <ClInclude Include="source\dxccompiler.h">
       <Filter>utils</Filter>
     </ClInclude>
+    <ClInclude Include="source\dxcshaderwarmup.h">
+      <Filter>utils</Filter>
+    </ClInclude>
+    <ClCompile Include="source\dxcshaderwarmup.cpp">
+      <Filter>utils</Filter>
+    </ClCompile>
     <ClInclude Include="source\dxcshadercache.h">
       <Filter>utils</Filter>
     </ClInclude>

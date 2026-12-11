@@ -180,6 +180,13 @@ class BulletPhysicsBackend final : public IPhysicsBackend
         info.m_angularDamping = desc.AngularDamping;
         record.Body = make_unique<btRigidBody>(info);
         record.Body->setUserIndex2(static_cast<int>(desc.UserData & 0x7fffffff));
+        // UserIndex2 は 31 ビットしか持てないので、接触の報告には 64 ビットの UserData をポインター欄に入れて使う
+        record.Body->setUserPointer(reinterpret_cast<void*>(static_cast<uintptr_t>(desc.UserData)));
+        if (desc.IsTrigger)
+        {
+            record.Body->setCollisionFlags(record.Body->getCollisionFlags() |
+                                           btCollisionObject::CF_NO_CONTACT_RESPONSE);
+        }
         if (!desc.AllowSleeping)
         {
             record.Body->setActivationState(DISABLE_DEACTIVATION);
@@ -311,6 +318,50 @@ class BulletPhysicsBackend final : public IPhysicsBackend
             m_World->removeConstraint(it->second.get());
         }
         m_Joints.erase(it);
+    }
+
+    void GetActiveContacts(vector<PhysicsContact>& outContacts) const override
+    {
+        if (!m_Dispatcher)
+        {
+            return;
+        }
+        // Bullet は接触中の組ごとに接触マニフォールドを持ち、眠っている間も保持する
+        const btCollisionDispatcher& dispatcher = *m_Dispatcher;
+        const int manifoldCount = dispatcher.getNumManifolds();
+        for (int manifoldIndex = 0; manifoldIndex < manifoldCount; ++manifoldIndex)
+        {
+            const btPersistentManifold* manifold = dispatcher.getManifoldByIndexInternal(manifoldIndex);
+            if (!manifold || manifold->getNumContacts() == 0)
+            {
+                continue;
+            }
+
+            // 最も深くめり込んでいる点を代表点にする
+            int deepestIndex = 0;
+            for (int pointIndex = 1; pointIndex < manifold->getNumContacts(); ++pointIndex)
+            {
+                if (manifold->getContactPoint(pointIndex).getDistance() <
+                    manifold->getContactPoint(deepestIndex).getDistance())
+                {
+                    deepestIndex = pointIndex;
+                }
+            }
+            const btManifoldPoint& point = manifold->getContactPoint(deepestIndex);
+            const btCollisionObject* bodyA = manifold->getBody0();
+            const btCollisionObject* bodyB = manifold->getBody1();
+
+            PhysicsContact contact{};
+            contact.UserDataA = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(bodyA->getUserPointer()));
+            contact.UserDataB = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(bodyB->getUserPointer()));
+            const btVector3& position = point.getPositionWorldOnB();
+            contact.Point = {position.x(), position.y(), position.z()};
+            // m_normalWorldOnB は B の表面から A へ向かう向き
+            contact.Normal = {point.m_normalWorldOnB.x(), point.m_normalWorldOnB.y(), point.m_normalWorldOnB.z()};
+            contact.IsTrigger = ((bodyA->getCollisionFlags() | bodyB->getCollisionFlags()) &
+                                 btCollisionObject::CF_NO_CONTACT_RESPONSE) != 0;
+            outContacts.push_back(contact);
+        }
     }
 };
 

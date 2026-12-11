@@ -2,6 +2,7 @@
 #include "physicsbackend.h"
 
 #include <PxPhysicsAPI.h>
+#include <map>
 #include <thread>
 #include <unordered_map>
 
@@ -32,18 +33,139 @@ PxFilterFlags PhysicsFilterShader(PxFilterObjectAttributes attributes0, PxFilter
                                   PxFilterObjectAttributes attributes1, PxFilterData filterData1,
                                   PxPairFlags& pairFlags, const void*, PxU32)
 {
+    // トリガーにも Collision Layer / Mask を効かせる（Bullet / Jolt と同じ）
+    if ((filterData0.word0 & filterData1.word1) == 0 || (filterData1.word0 & filterData0.word1) == 0)
+    {
+        return PxFilterFlag::eSUPPRESS;
+    }
     if (PxFilterObjectIsTrigger(attributes0) || PxFilterObjectIsTrigger(attributes1))
     {
         pairFlags = PxPairFlag::eTRIGGER_DEFAULT;
         return PxFilterFlag::eDEFAULT;
     }
-    if ((filterData0.word0 & filterData1.word1) == 0 || (filterData1.word0 & filterData0.word1) == 0)
-    {
-        return PxFilterFlag::eSUPPRESS;
-    }
-    pairFlags = PxPairFlag::eCONTACT_DEFAULT | PxPairFlag::eDETECT_CCD_CONTACT;
+    // 接触の開始・継続・終了と接触点を、スクリプトの OnCollision 系へ渡すために通知させる
+    pairFlags = PxPairFlag::eCONTACT_DEFAULT | PxPairFlag::eDETECT_CCD_CONTACT | PxPairFlag::eNOTIFY_TOUCH_FOUND |
+                PxPairFlag::eNOTIFY_TOUCH_PERSISTS | PxPairFlag::eNOTIFY_TOUCH_LOST |
+                PxPairFlag::eNOTIFY_CONTACT_POINTS;
     return PxFilterFlag::eDEFAULT;
 }
+
+// PhysX の接触・トリガー通知から「いま接触している組」を覚えておく。
+// 通知は fetchResults を呼んだスレッドで届くので、ロックは要らない。
+class PhysXContactTracker final : public PxSimulationEventCallback
+{
+    using PairKey = pair<uint64_t, uint64_t>; // 2 つの UserData（小さい順）
+    map<PairKey, PhysicsContact> m_Contacts{};
+
+    static PairKey MakeKey(uint64_t first, uint64_t second)
+    {
+        return {min(first, second), max(first, second)};
+    }
+
+    static uint64_t UserDataOf(const PxActor* actor)
+    {
+        return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(actor->userData));
+    }
+
+  public:
+    void onContact(const PxContactPairHeader& header, const PxContactPair* pairs, PxU32 pairCount) override
+    {
+        // 削除済みのアクターには触れない（削除時に RemoveUserData で消している）
+        if (header.flags & (PxContactPairHeaderFlag::eREMOVED_ACTOR_0 | PxContactPairHeaderFlag::eREMOVED_ACTOR_1))
+        {
+            return;
+        }
+        const uint64_t userData0 = UserDataOf(header.actors[0]);
+        const uint64_t userData1 = UserDataOf(header.actors[1]);
+        const PairKey key = MakeKey(userData0, userData1);
+        for (PxU32 pairIndex = 0; pairIndex < pairCount; ++pairIndex)
+        {
+            const PxContactPair& pair = pairs[pairIndex];
+            if (pair.flags & (PxContactPairFlag::eREMOVED_SHAPE_0 | PxContactPairFlag::eREMOVED_SHAPE_1))
+            {
+                continue;
+            }
+            if (pair.events & PxPairFlag::eNOTIFY_TOUCH_LOST)
+            {
+                m_Contacts.erase(key);
+                continue;
+            }
+
+            PhysicsContact contact{};
+            contact.UserDataA = userData0;
+            contact.UserDataB = userData1;
+            PxContactPairPoint points[1];
+            if (pair.contactCount > 0 && pair.extractContacts(points, 1) > 0)
+            {
+                contact.Point = {points[0].position.x, points[0].position.y, points[0].position.z};
+                // PhysX の法線は 2 番目の形状から 1 番目へ向かう（= B→A）
+                contact.Normal = {points[0].normal.x, points[0].normal.y, points[0].normal.z};
+            }
+            m_Contacts[key] = contact;
+        }
+    }
+
+    void onTrigger(PxTriggerPair* pairs, PxU32 count) override
+    {
+        for (PxU32 index = 0; index < count; ++index)
+        {
+            const PxTriggerPair& pair = pairs[index];
+            if (pair.flags &
+                (PxTriggerPairFlag::eREMOVED_SHAPE_TRIGGER | PxTriggerPairFlag::eREMOVED_SHAPE_OTHER))
+            {
+                continue;
+            }
+            const uint64_t userData0 = UserDataOf(pair.triggerActor);
+            const uint64_t userData1 = UserDataOf(pair.otherActor);
+            const PairKey key = MakeKey(userData0, userData1);
+            if (pair.status == PxPairFlag::eNOTIFY_TOUCH_LOST)
+            {
+                m_Contacts.erase(key);
+                continue;
+            }
+            // トリガーは接触点を持たないので、2 つのアクターの中点と、相手からトリガーへの向きで代用する
+            const PxVec3 triggerPosition = pair.triggerActor->is<PxRigidActor>()->getGlobalPose().p;
+            const PxVec3 otherPosition = pair.otherActor->is<PxRigidActor>()->getGlobalPose().p;
+            const PxVec3 midpoint = (triggerPosition + otherPosition) * 0.5f;
+            PxVec3 normal = triggerPosition - otherPosition;
+            normal = normal.magnitudeSquared() > 1.0e-12f ? normal.getNormalized() : PxVec3(0.0f, 1.0f, 0.0f);
+
+            PhysicsContact contact{};
+            contact.UserDataA = userData0;
+            contact.UserDataB = userData1;
+            contact.Point = {midpoint.x, midpoint.y, midpoint.z};
+            contact.Normal = {normal.x, normal.y, normal.z};
+            contact.IsTrigger = true;
+            m_Contacts[key] = contact;
+        }
+    }
+
+    void onConstraintBreak(PxConstraintInfo*, PxU32) override {}
+    void onWake(PxActor**, PxU32) override {}
+    void onSleep(PxActor**, PxU32) override {}
+    void onAdvance(const PxRigidBody* const*, const PxTransform*, const PxU32) override {}
+
+    // 削除したボディの接触を消す
+    void RemoveUserData(uint64_t userData)
+    {
+        erase_if(m_Contacts, [userData](const auto& entry) {
+            return entry.second.UserDataA == userData || entry.second.UserDataB == userData;
+        });
+    }
+
+    void Clear()
+    {
+        m_Contacts.clear();
+    }
+
+    void CopyTo(vector<PhysicsContact>& outContacts) const
+    {
+        for (const auto& [key, contact] : m_Contacts)
+        {
+            outContacts.push_back(contact);
+        }
+    }
+};
 
 class PhysXPhysicsBackend final : public IPhysicsBackend
 {
@@ -53,6 +175,7 @@ class PhysXPhysicsBackend final : public IPhysicsBackend
         float GravityFactor = 1.0f;
     };
 
+    PhysXContactTracker m_ContactTracker{}; // シーンより先に作り、後に壊す（シーンが参照する）
     PxDefaultAllocator m_Allocator{};
     PxDefaultErrorCallback m_ErrorCallback{};
     PxFoundation* m_Foundation = nullptr;
@@ -92,6 +215,7 @@ class PhysXPhysicsBackend final : public IPhysicsBackend
         m_Dispatcher = PxDefaultCpuDispatcherCreate(max(1u, thread::hardware_concurrency() / 2u));
         sceneDesc.cpuDispatcher = m_Dispatcher;
         sceneDesc.filterShader = PhysicsFilterShader;
+        sceneDesc.simulationEventCallback = &m_ContactTracker;
         sceneDesc.flags |= PxSceneFlag::eENABLE_CCD;
         m_Scene = m_Physics->createScene(sceneDesc);
         m_DefaultMaterial = m_Physics->createMaterial(0.5f, 0.5f, 0.0f);
@@ -135,6 +259,7 @@ class PhysXPhysicsBackend final : public IPhysicsBackend
         {
             m_Foundation->release();
         }
+        m_ContactTracker.Clear();
         m_DefaultMaterial = nullptr;
         m_Scene = nullptr;
         m_Dispatcher = nullptr;
@@ -225,6 +350,12 @@ class PhysXPhysicsBackend final : public IPhysicsBackend
             shape->setLocalPose(PxTransform(PxQuat(PxHalfPi, PxVec3(0.0f, 0.0f, 1.0f))));
         }
         material->release();
+        if (desc.IsTrigger)
+        {
+            // トリガーは押し返しの計算から外し、重なりだけを onTrigger で受け取る
+            shape->setFlag(PxShapeFlag::eSIMULATION_SHAPE, false);
+            shape->setFlag(PxShapeFlag::eTRIGGER_SHAPE, true);
+        }
         shape->setContactOffset(max(0.02f, desc.Radius * 0.02f));
         PxFilterData filter{};
         filter.word0 = 1u << (desc.CollisionLayer & 15u);
@@ -270,7 +401,8 @@ class PhysXPhysicsBackend final : public IPhysicsBackend
         {
             if (desc.BodyType == PhysicsBodyType::Dynamic)
             {
-                PxRigidBodyExt::setMassAndUpdateInertia(*dynamic, max(desc.Mass, 0.0001f));
+                // トリガーの形状はシミュレーション用ではないので、慣性の計算に含めるよう明示する
+                PxRigidBodyExt::setMassAndUpdateInertia(*dynamic, max(desc.Mass, 0.0001f), nullptr, desc.IsTrigger);
             }
             if (desc.GravityFactor == 0.0f)
             {
@@ -290,6 +422,8 @@ class PhysXPhysicsBackend final : public IPhysicsBackend
         {
             return;
         }
+        m_ContactTracker.RemoveUserData(
+            static_cast<uint64_t>(reinterpret_cast<uintptr_t>(it->second.Actor->userData)));
         it->second.Actor->release();
         m_Bodies.erase(it);
     }
@@ -488,6 +622,11 @@ class PhysXPhysicsBackend final : public IPhysicsBackend
         }
         it->second->release();
         m_Joints.erase(it);
+    }
+
+    void GetActiveContacts(vector<PhysicsContact>& outContacts) const override
+    {
+        m_ContactTracker.CopyTo(outContacts);
     }
 };
 

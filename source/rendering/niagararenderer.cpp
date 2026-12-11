@@ -1,4 +1,5 @@
 #include "pch.h"
+#include "dxccompiler.h"
 #include "niagararenderer.h"
 #include "thumbnailrenderer.h"
 #include "camera.h"

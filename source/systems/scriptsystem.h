@@ -20,6 +20,10 @@ class ScriptSystem final : public SystemBase
     std::chrono::steady_clock::time_point m_NextScriptAssetPollTime{};
 
     void ReloadChangedScriptAssets();
+    // 物理の接触イベントを、両側のエンティティのスクリプト（OnCollisionEnter など）へ渡す
+    void DispatchContactEvents();
+    // 物理の固定ステップの直前に、全スクリプトの OnFixedUpdate を呼ぶ
+    static void InvokeFixedUpdate(float fixedDeltaTime);
 
   public:
     void Init() override;

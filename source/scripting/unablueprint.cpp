@@ -301,6 +301,58 @@ namespace Una::Blueprint
                 d.EventGraphOnly = true;
                 add(d);
             }
+
+            // ---- 物理イベント（UE の名前。生成する UNA は Unity と同じ OnCollision / OnTrigger 系）
+            const auto addPhysicsEvent = [&add](const char* key, const char* title, NodeOp op, const char* tooltip,
+                                                const char* keywords, std::vector<PinSpec> outputs) {
+                NodeDefinition d;
+                d.Key = key;
+                d.Title = title;
+                d.Category = "Events|Physics";
+                d.Tooltip = tooltip;
+                d.Keywords = keywords;
+                d.Op = op;
+                d.Style = NodeStyle::Event;
+                d.Outputs = {Exec("then")};
+                d.Outputs.insert(d.Outputs.end(), outputs.begin(), outputs.end());
+                d.EventGraphOnly = true;
+                add(d);
+            };
+            const auto otherActor = [] {
+                return Data("Other", PinType::Entity, {}, "Other Actor", "ぶつかった（重なった）相手のエンティティ");
+            };
+            const auto hitLocation = [] {
+                return Data("Location", PinType::Float3, {}, "Hit Location", "接触点（ワールド座標）");
+            };
+            const auto hitNormal = [] {
+                return Data("Normal", PinType::Float3, {}, "Hit Normal", "相手から自分へ向かう法線（自分が押し出される向き）");
+            };
+            addPhysicsEvent("Event.PhysicsTick", "Event Physics Tick", NodeOp::EventPhysicsTick,
+                            "物理の固定ステップごとに呼ばれます（UNA の OnFixedUpdate、Unity の FixedUpdate）。"
+                            "力を加える処理はここに置きます",
+                            "物理 固定 fixedupdate onfixedupdate physics tick イベント",
+                            {Data("DeltaSeconds", PinType::Float, {}, "Delta Seconds", "固定ステップの秒数")});
+            addPhysicsEvent("Event.Hit", "Event Hit", NodeOp::EventHit,
+                            "他のコライダーとぶつかり始めたときに呼ばれます（UNA の OnCollisionEnter）",
+                            "衝突 当たり判定 hit collision oncollisionenter ぶつかる イベント",
+                            {otherActor(), hitLocation(), hitNormal()});
+            addPhysicsEvent("Event.HitStay", "Event Hit Stay", NodeOp::EventHitStay,
+                            "ぶつかっている間、物理の固定ステップごとに呼ばれます（UNA の OnCollisionStay）",
+                            "衝突中 当たり判定 hit stay collision oncollisionstay イベント",
+                            {otherActor(), hitLocation(), hitNormal()});
+            addPhysicsEvent("Event.HitEnd", "Event Hit End", NodeOp::EventHitEnd,
+                            "ぶつかっていた相手と離れたときに呼ばれます（UNA の OnCollisionExit）。相手が消えたときも呼ばれます",
+                            "離れる 当たり判定 hit end collision oncollisionexit イベント",
+                            {otherActor(), hitLocation(), hitNormal()});
+            addPhysicsEvent("Event.BeginOverlap", "Event ActorBeginOverlap", NodeOp::EventBeginOverlap,
+                            "Is Trigger のコライダーと重なり始めたときに呼ばれます（UNA の OnTriggerEnter）",
+                            "重なり トリガー overlap trigger ontriggerenter イベント", {otherActor()});
+            addPhysicsEvent("Event.OverlapStay", "Event ActorOverlapStay", NodeOp::EventOverlapStay,
+                            "Is Trigger のコライダーと重なっている間、物理の固定ステップごとに呼ばれます（UNA の OnTriggerStay）",
+                            "重なり中 トリガー overlap stay trigger ontriggerstay イベント", {otherActor()});
+            addPhysicsEvent("Event.EndOverlap", "Event ActorEndOverlap", NodeOp::EventEndOverlap,
+                            "Is Trigger のコライダーとの重なりが終わったときに呼ばれます（UNA の OnTriggerExit）",
+                            "重なり終わり トリガー overlap end trigger ontriggerexit イベント", {otherActor()});
             {
                 NodeDefinition d;
                 d.Key = "Event.Custom";
@@ -1643,6 +1695,26 @@ namespace Una::Blueprint
         return def->Style;
     }
 
+    bool IsSingletonEvent(NodeOp op)
+    {
+        switch (op)
+        {
+            case NodeOp::EventBeginPlay:
+            case NodeOp::EventTick:
+            case NodeOp::EventEndPlay:
+            case NodeOp::EventPhysicsTick:
+            case NodeOp::EventHit:
+            case NodeOp::EventHitStay:
+            case NodeOp::EventHitEnd:
+            case NodeOp::EventBeginOverlap:
+            case NodeOp::EventOverlapStay:
+            case NodeOp::EventEndOverlap:
+                return true;
+            default:
+                return false;
+        }
+    }
+
     bool IsPureNode(const Node& node)
     {
         for (const auto* pins : {&node.Inputs, &node.Outputs})
@@ -2588,7 +2660,7 @@ namespace Una::Blueprint
             {
                 continue;
             }
-            if (def->Op == NodeOp::EventBeginPlay || def->Op == NodeOp::EventTick || def->Op == NodeOp::EventEndPlay)
+            if (IsSingletonEvent(def->Op))
             {
                 const bool exists = std::any_of(graph.Nodes.begin(), graph.Nodes.end(),
                                                 [&](const Node& n) { return n.Key == node.Key; });

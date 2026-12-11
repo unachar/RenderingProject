@@ -1,7 +1,9 @@
 #pragma once
 #include "../cachepaths.h"
 #include "../cachefile.h"
+#include "graphicslog.h"
 #include "pch.h"
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <mutex>
@@ -182,10 +184,22 @@ class PersistentPsoCache final
         PsdbSubobject Psdb;
     };
 
+    // 起動時間の記録（DX12_STARTUP_TIMING=1）用。ドライバーでのコンパイルが起動の待ち時間になりやすい。
+    static void LogTiming(const char* outcome, uint64_t key, std::chrono::steady_clock::time_point startTime)
+    {
+        if (IsStartupTimingEnabled())
+        {
+            const double milliseconds =
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - startTime).count();
+            WriteGraphicsLog("PSO %s %.1f ms %016llx\n", outcome, milliseconds, static_cast<unsigned long long>(key));
+        }
+    }
+
+    // 共有する状態はなく、キャッシュファイルの書き込みはスレッドごとの一時ファイル → 置換なので、
+    // 複数スレッドから同時に呼べる（ドライバーでのコンパイルを並列に進められるよう、全体のロックは取らない）。
     template <class Fn> static HRESULT Create(ID3D12Device* device, Key key, ComPtr<ID3D12PipelineState>& pso, Fn fn)
     {
-        static std::mutex mutex;
-        std::lock_guard<std::mutex> lock(mutex);
+        const auto startTime = std::chrono::steady_clock::now();
         key.Add(device->GetAdapterLuid());
         // ルートシグネチャ・固定機能の変更はシェーダーのバイト列から分からず、古いキャッシュが
         // CACHEDBLOBDESCMISMATCH を起こす。実行ファイルの更新時刻をキーに混ぜ、ビルドごとに作り直す
@@ -210,14 +224,17 @@ class PersistentPsoCache final
         {
             // A driver-accepted cache entry is already complete. Avoid exporting
             // and rewriting the same potentially large blob on every launch.
+            LogTiming("cache-hit", key.Value, startTime);
             return hr;
         }
-        if (FAILED(hr) && !data.empty())
+        const bool rejected = FAILED(hr) && !data.empty();
+        if (rejected)
         {
             hr = fn(nullptr, 0);
         }
         if (FAILED(hr))
         {
+            LogTiming("failed", key.Value, startTime);
             return hr;
         }
         try
@@ -230,6 +247,14 @@ class PersistentPsoCache final
         }
         catch (...)
         {
+        }
+        if (rejected)
+        {
+            LogTiming("rejected-compiled", key.Value, startTime);
+        }
+        else
+        {
+            LogTiming("compiled", key.Value, startTime);
         }
         return hr;
     }

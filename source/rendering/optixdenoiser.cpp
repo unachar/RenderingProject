@@ -1,4 +1,5 @@
 #include "pch.h"
+#include "dxccompiler.h"
 #include "optixdenoiser.h"
 #include "optixinterop.h"
 #include "graphicsdevice.h"

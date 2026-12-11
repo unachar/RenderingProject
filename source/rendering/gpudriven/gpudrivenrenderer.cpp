@@ -1,4 +1,5 @@
 #include "pch.h"
+#include "dxccompiler.h"
 #include "noisecachebindings.h"
 #include "materialmanager.h"
 #include "gpudrivenrenderer.h"

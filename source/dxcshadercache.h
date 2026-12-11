@@ -55,7 +55,8 @@ namespace DxcShaderCache
         {
             return {};
         }
-        static const std::wstring identity = CompilerIdentity();
+        // 先行コンパイルのワーカーが終了処理と並行して読むことがあるため、破棄しない。
+        static const std::wstring& identity = *new std::wstring(CompilerIdentity());
         if (identity.empty())
         {
             return {};

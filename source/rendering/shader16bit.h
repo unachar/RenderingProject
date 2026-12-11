@@ -1,4 +1,5 @@
 #pragma once
+#include "dxccompiler.h"
 
 // ネイティブ 16bit シェーダー演算（DXC -enable-16bit-types / SM6.2+）でのコンパイル。
 // - GPU が Native16BitShaderOps に対応し、DXC が利用できる場合だけ 16bit 型を有効にする。

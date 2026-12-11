@@ -24,6 +24,8 @@
 #include <Jolt/Physics/Collision/CollisionGroup.h>
 #include <Jolt/Physics/Collision/GroupFilter.h>
 #include <Jolt/Physics/Constraints/SixDOFConstraint.h>
+#include <Jolt/Physics/Collision/ContactListener.h>
+#include <mutex>
 #include <unordered_map>
 
 using namespace JPH;
@@ -206,8 +208,90 @@ PhysicsBodyHandle ToHandle(const BodyID& id)
     return static_cast<PhysicsBodyHandle>(id.GetIndexAndSequenceNumber()) + 1;
 }
 
+// Jolt の接触コールバックから「いま接触している組」を覚えておく。
+// コールバックはジョブスレッドから同時に呼ばれるので、表はミューテックスで守る。
+// 眠ったボディの接触は Removed が呼ばれないまま残るので、離れるまで接触中として扱える。
+class JoltContactTracker final : public ContactListener
+{
+    mutable mutex m_Mutex;
+    unordered_map<uint64_t, PhysicsContact> m_Contacts{}; // キー：2 つの BodyID の組
+
+    static uint64_t MakeKey(const BodyID& first, const BodyID& second)
+    {
+        const uint64_t a = first.GetIndexAndSequenceNumber();
+        const uint64_t b = second.GetIndexAndSequenceNumber();
+        return a < b ? ((a << 32) | b) : ((b << 32) | a);
+    }
+
+    void Record(const Body& body1, const Body& body2, const ContactManifold& manifold)
+    {
+        PhysicsContact contact{};
+        contact.UserDataA = body1.GetUserData();
+        contact.UserDataB = body2.GetUserData();
+        RVec3 point = manifold.mBaseOffset;
+        if (!manifold.mRelativeContactPointsOn1.empty())
+        {
+            point = manifold.GetWorldSpaceContactPointOn1(0);
+        }
+        contact.Point = {static_cast<float>(point.GetX()), static_cast<float>(point.GetY()),
+                         static_cast<float>(point.GetZ())};
+        // mWorldSpaceNormal は body1 から body2 へ向かう（body2 を押し出す向き）ので、B→A にするため反転する
+        const Vec3 normal = -manifold.mWorldSpaceNormal;
+        contact.Normal = {normal.GetX(), normal.GetY(), normal.GetZ()};
+        contact.IsTrigger = body1.IsSensor() || body2.IsSensor();
+
+        lock_guard lock(m_Mutex);
+        m_Contacts[MakeKey(body1.GetID(), body2.GetID())] = contact;
+    }
+
+  public:
+    void OnContactAdded(const Body& body1, const Body& body2, const ContactManifold& manifold,
+                        ContactSettings&) override
+    {
+        Record(body1, body2, manifold);
+    }
+
+    void OnContactPersisted(const Body& body1, const Body& body2, const ContactManifold& manifold,
+                            ContactSettings&) override
+    {
+        Record(body1, body2, manifold);
+    }
+
+    void OnContactRemoved(const SubShapeIDPair& pair) override
+    {
+        lock_guard lock(m_Mutex);
+        m_Contacts.erase(MakeKey(pair.GetBody1ID(), pair.GetBody2ID()));
+    }
+
+    // 削除したボディの接触を消す（削除時に Removed が届くとは限らないため）
+    void RemoveBody(const BodyID& id)
+    {
+        const uint64_t index = id.GetIndexAndSequenceNumber();
+        lock_guard lock(m_Mutex);
+        erase_if(m_Contacts, [index](const auto& entry) {
+            return (entry.first >> 32) == index || (entry.first & 0xffffffffull) == index;
+        });
+    }
+
+    void Clear()
+    {
+        lock_guard lock(m_Mutex);
+        m_Contacts.clear();
+    }
+
+    void CopyTo(vector<PhysicsContact>& outContacts) const
+    {
+        lock_guard lock(m_Mutex);
+        for (const auto& [key, contact] : m_Contacts)
+        {
+            outContacts.push_back(contact);
+        }
+    }
+};
+
 class JoltPhysicsBackend final : public IPhysicsBackend
 {
+    JoltContactTracker m_ContactTracker{};
     JoltBroadPhaseLayerInterface m_BroadPhaseLayerInterface{};
     JoltObjectVsBroadPhaseFilter m_ObjectVsBroadPhaseFilter{};
     JoltObjectLayerPairFilter m_ObjectLayerPairFilter{};
@@ -257,6 +341,7 @@ class JoltPhysicsBackend final : public IPhysicsBackend
         m_Physics->Init(65536, 0, 65536, 16384, m_BroadPhaseLayerInterface, m_ObjectVsBroadPhaseFilter,
                         m_ObjectLayerPairFilter);
         m_Physics->SetGravity(Vec3(0.0f, -9.81f, 0.0f));
+        m_Physics->SetContactListener(&m_ContactTracker);
         return true;
     }
 
@@ -271,6 +356,7 @@ class JoltPhysicsBackend final : public IPhysicsBackend
         }
         m_Joints.clear();
         m_Physics.reset();
+        m_ContactTracker.Clear();
         m_CollisionGroupFilter = nullptr;
         m_JobSystem.reset();
         m_TempAllocator.reset();
@@ -377,6 +463,7 @@ class JoltPhysicsBackend final : public IPhysicsBackend
         settings.mAngularDamping = max(desc.AngularDamping, 0.0f);
         settings.mGravityFactor = desc.GravityFactor;
         settings.mAllowSleeping = desc.AllowSleeping;
+        settings.mIsSensor = desc.IsTrigger;
         if (desc.ContinuousCollision)
         {
             settings.mMotionQuality = EMotionQuality::LinearCast;
@@ -420,6 +507,7 @@ class JoltPhysicsBackend final : public IPhysicsBackend
             bodyInterface.RemoveBody(id);
         }
         bodyInterface.DestroyBody(id);
+        m_ContactTracker.RemoveBody(id);
     }
 
     bool GetBodyTransform(PhysicsBodyHandle body, PhysicsTransform& transform) const override
@@ -539,6 +627,11 @@ class JoltPhysicsBackend final : public IPhysicsBackend
             m_Physics->RemoveConstraint(it->second);
         }
         m_Joints.erase(it);
+    }
+
+    void GetActiveContacts(vector<PhysicsContact>& outContacts) const override
+    {
+        m_ContactTracker.CopyTo(outContacts);
     }
 };
 

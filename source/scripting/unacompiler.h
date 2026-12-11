@@ -3,6 +3,7 @@
 #include "unatypes.h"
 #include "unaapi.h"
 #include "unalexer.h"
+#include <array>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -137,6 +138,27 @@ namespace Una
         uint16_t LocalSlotCount = 0;
     };
 
+    // 物理の接触で呼ばれるコールバック（Unity と同じ名前）
+    enum class ContactCallback : uint8_t
+    {
+        CollisionEnter = 0, // OnCollisionEnter
+        CollisionStay,      // OnCollisionStay
+        CollisionExit,      // OnCollisionExit
+        TriggerEnter,       // OnTriggerEnter
+        TriggerStay,        // OnTriggerStay
+        TriggerExit,        // OnTriggerExit
+        Count
+    };
+
+    const char* GetContactCallbackName(ContactCallback callback);
+
+    struct ContactCallbackEntry
+    {
+        int32_t FunctionIndex = -1; // 定義されていなければ -1
+        // 受け取る引数の数。0：()、1：(Entity other)、3：(Entity other, float3 point, float3 normal)
+        uint8_t ArgumentCount = 0;
+    };
+
     struct CompiledProgram
     {
         std::vector<Instruction> Instructions;
@@ -151,6 +173,15 @@ namespace Una
         int32_t OnUpdateFunctionIndex = -1;
         bool OnUpdateTakesDeltaTime = false;
         int32_t OnDestroyFunctionIndex = -1;
+        // 物理の固定ステップごとに呼ばれる（Unity の FixedUpdate）
+        int32_t OnFixedUpdateFunctionIndex = -1;
+        bool OnFixedUpdateTakesDeltaTime = false;
+        std::array<ContactCallbackEntry, static_cast<size_t>(ContactCallback::Count)> ContactCallbacks{};
+
+        const ContactCallbackEntry& GetContactCallback(ContactCallback callback) const
+        {
+            return ContactCallbacks[static_cast<size_t>(callback)];
+        }
 
         int32_t FindFunction(const std::string& name) const
         {

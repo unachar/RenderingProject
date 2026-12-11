@@ -50,11 +50,16 @@ class Debug
     }
 };
 
-#if defined(RENDERINGPROJECT_USE_DXC) && RENDERINGPROJECT_USE_DXC
-#include "dxccompiler.h"
-
-#define D3DCompileFromFile DxcCompileFromFileCompat
-#endif
+// dxccompiler.h（シェーダーのコンパイル）はここに入れない。使うのは一部のファイルだけなのに、PCH に入れると
+// それ（と依存先のキャッシュ・ログのヘッダー）を変えるたびに全ファイルが再コンパイルになるため。
+// 使うファイルは dxccompiler.h を直接インクルードする（D3DCompileFromFile の置き換えもそこで定義する）。
+// その代わり、それが持ち込んでいた変更されない標準ヘッダーはここで読んでおく。
+#include <chrono>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <cwchar>
+#include <filesystem>
 
 // Parse the shared ECS and renderer declarations once for the project sources.
 // Individual source files keep their includes so their dependencies stay explicit.

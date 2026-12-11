@@ -35,6 +35,11 @@ class RayReflections
     static ID3D12Resource* GetResultResource();
     static ID3D12Resource* GetNoisyResource();
     // 反射とリアルタイム GI パイプラインの状態を、人が読める形で表す（エディター診断）。
+    // true にすると、Initialize は重いパイプラインの作成をバックグラウンドで行い、すぐ戻る（対話的な起動用）。
+    // Initialize より前に呼ぶ。自動検証では画像を比べるため false のまま（同期で作る）。
+    static void SetAsyncPipelineCreation(bool enabled);
+    // バックグラウンドでのパイプライン作成がまだ終わっていなければ true。
+    static bool ArePipelinesPending();
     static const char* GetStatus();
     static const char* GetLastShaderError();
     static UINT GetLumenResidentMeshes();

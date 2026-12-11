@@ -1407,6 +1407,23 @@ namespace Una
              "再生中に毎フレーム呼ばれる更新関数（dt は経過秒数）"},
             {CompletionKind::Function, "OnDestroy", "void OnDestroy()\n{\n    \n}", "Lifecycle",
              "再生停止時またはエンティティ破棄時に呼ばれる終了関数"},
+            {CompletionKind::Function, "OnFixedUpdate", "void OnFixedUpdate(float dt)\n{\n    \n}", "Physics",
+             "物理の固定ステップごとに呼ばれる（Unity の FixedUpdate）。力を加える処理はここに書きます"},
+
+            // Physics contact callbacks（Unity と同じ名前。normal は相手から自分へ向かう向き）
+            {CompletionKind::Function, "OnCollisionEnter",
+             "void OnCollisionEnter(Entity other, float3 point, float3 normal)\n{\n    \n}", "Physics",
+             "他のコライダーとぶつかり始めたときに呼ばれます（引数は ()、(Entity other) も可）"},
+            {CompletionKind::Function, "OnCollisionStay", "void OnCollisionStay(Entity other)\n{\n    \n}", "Physics",
+             "ぶつかっている間、物理の固定ステップごとに呼ばれます"},
+            {CompletionKind::Function, "OnCollisionExit", "void OnCollisionExit(Entity other)\n{\n    \n}", "Physics",
+             "ぶつかっていたコライダーと離れたときに呼ばれます（相手が消えたときも）"},
+            {CompletionKind::Function, "OnTriggerEnter", "void OnTriggerEnter(Entity other)\n{\n    \n}", "Physics",
+             "Is Trigger のコライダーと重なり始めたときに呼ばれます"},
+            {CompletionKind::Function, "OnTriggerStay", "void OnTriggerStay(Entity other)\n{\n    \n}", "Physics",
+             "Is Trigger のコライダーと重なっている間、物理の固定ステップごとに呼ばれます"},
+            {CompletionKind::Function, "OnTriggerExit", "void OnTriggerExit(Entity other)\n{\n    \n}", "Physics",
+             "Is Trigger のコライダーとの重なりが終わったときに呼ばれます"},
 
             // Component manager queries
             {CompletionKind::Function, "GetComponent<T>", "GetComponent<", "T GetComponent<T>()",
@@ -1740,7 +1757,24 @@ namespace Una
         return 0;
     }
 
+    // 新規スクリプトの既定内容。Unity の新規 C# スクリプトと同じく、空の OnStart / OnUpdate だけを置く。
     std::string ApiCatalog::MakeDefaultScriptCode()
+    {
+        return "// UNA Script\n"
+               "\n"
+               "// 再生開始時に1度だけ呼ばれる\n"
+               "void OnStart()\n"
+               "{\n"
+               "}\n"
+               "\n"
+               "// 毎フレーム呼ばれる（dt: 前フレームからの経過秒）\n"
+               "void OnUpdate(float dt)\n"
+               "{\n"
+               "}\n";
+    }
+
+    // テンプレート「回転＆フローティング」の内容（以前の既定スクリプト）
+    static std::string MakeRotateAndBobScriptCode()
     {
         return "// UNA Script - High-Speed Modern C++ / Game Scripting\n"
                "@editable(0.0f, 360.0f)\n"
@@ -1777,8 +1811,10 @@ namespace Una
     const std::vector<ScriptTemplate>& ApiCatalog::GetTemplates()
     {
         static const std::vector<ScriptTemplate> templates = {
-            {"回転＆フローティング（既定）", "Y軸回転とサイン波による上下浮遊アニメーションを行います",
-             MakeDefaultScriptCode()},
+            {"空のスクリプト（既定）", "空の OnStart / OnUpdate だけを持つ最小構成です", MakeDefaultScriptCode()},
+
+            {"回転＆フローティング", "Y軸回転とサイン波による上下浮遊アニメーションを行います",
+             MakeRotateAndBobScriptCode()},
 
             {"WASD キャラクター移動＆ジャンプ", "キーボード入力（WASD / Space）で移動と物理ジャンプを行います",
              "// UNA WASD + Physics Controller\n"

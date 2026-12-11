@@ -62,6 +62,7 @@ uint64_t GetSettingsHash(const PhysicsComponent& physics, const TransformCompone
     HashCombine(hash, physics.UseGravity);
     HashCombine(hash, physics.EnableContinuousCollision);
     HashCombine(hash, physics.AllowSleeping);
+    HashCombine(hash, physics.IsTrigger);
     HashFloat(hash, physics.PmxMassScale);
     HashFloat(hash, physics.PmxDampingScale);
     HashFloat(hash, physics.PmxStiffnessScale);
@@ -121,6 +122,48 @@ XMFLOAT3 AbsoluteScale(const TransformComponent& transform)
 {
     return {max(fabsf(transform.Scale.x), 0.0001f), max(fabsf(transform.Scale.y), 0.0001f),
             max(fabsf(transform.Scale.z), 0.0001f)};
+}
+
+// PMX ボーン物理のボディは UserData の上位 32 ビットに持ち主のエンティティ、このビットに印を持つ。
+// 印が無ければ UserData はそのままエンティティ番号（通常の剛体）。
+constexpr uint64_t kBoneBodyUserDataFlag = 1ull << 31;
+
+EntityID EntityFromBodyUserData(uint64_t userData)
+{
+    if ((userData & kBoneBodyUserDataFlag) != 0)
+    {
+        return static_cast<EntityID>(userData >> 32);
+    }
+    return static_cast<EntityID>(userData);
+}
+
+PhysicsColliderGeometry ComputeColliderGeometry(const PhysicsComponent& physics, const TransformComponent& transform)
+{
+    PhysicsColliderGeometry geometry{};
+    geometry.Shape = physics.Shape;
+    geometry.Scale = AbsoluteScale(transform);
+    const XMFLOAT3& scale = geometry.Scale;
+
+    const XMMATRIX world = BuildEntityWorld(transform);
+    XMStoreFloat3(&geometry.Center, XMVector3Transform(XMLoadFloat3(&physics.ColliderCenter), world));
+    XMStoreFloat4(&geometry.Rotation,
+                  XMQuaternionRotationRollPitchYaw(transform.Rotation.x, transform.Rotation.y, transform.Rotation.z));
+
+    geometry.HalfExtent = {max(fabsf(physics.ColliderSize.x) * scale.x * 0.5f, 0.001f),
+                           max(fabsf(physics.ColliderSize.y) * scale.y * 0.5f, 0.001f),
+                           max(fabsf(physics.ColliderSize.z) * scale.z * 0.5f, 0.001f)};
+    float radius;
+    if (physics.Shape == PhysicsShape::Sphere)
+    {
+        radius = physics.SphereRadius;
+    }
+    else
+    {
+        radius = physics.CapsuleRadius;
+    }
+    geometry.Radius = max(radius * max(scale.x, scale.z), 0.001f);
+    geometry.Height = max(physics.CapsuleHeight * scale.y, 0.001f);
+    return geometry;
 }
 
 void SetEntityFromBodyTransform(TransformComponent& transform, const PhysicsComponent& physics,
@@ -216,6 +259,9 @@ void PhysicsSystem::ClearRuntime()
     m_Accumulator = 0.0;
     m_LastSubStepCount = 0;
     m_ActiveEngineMask = 0;
+    // 再生の終了・やり直しでは、接触していた組も捨てる（Exit は送らない）
+    m_TouchingPairs.clear();
+    m_PendingContactEvents.clear();
 }
 
 void PhysicsSystem::DestroyEntityBody(EntityID entity)
@@ -261,30 +307,16 @@ void PhysicsSystem::CreateEntityBody(EntityID entity)
         return;
     }
 
-    const XMFLOAT3 scale = AbsoluteScale(transform);
+    const PhysicsColliderGeometry geometry = ComputeColliderGeometry(physics, transform);
+    const XMFLOAT3& scale = geometry.Scale;
     PhysicsBodyDesc desc{};
     desc.BodyType = physics.BodyType;
     desc.Shape = physics.Shape;
-    const XMMATRIX world = BuildEntityWorld(transform);
-    XMVECTOR center = XMVector3Transform(XMLoadFloat3(&physics.ColliderCenter), world);
-    XMStoreFloat3(&desc.Transform.Position, center);
-    XMVECTOR rotation =
-        XMQuaternionRotationRollPitchYaw(transform.Rotation.x, transform.Rotation.y, transform.Rotation.z);
-    XMStoreFloat4(&desc.Transform.Rotation, rotation);
-    desc.HalfExtent = {max(fabsf(physics.ColliderSize.x) * scale.x * 0.5f, 0.001f),
-                       max(fabsf(physics.ColliderSize.y) * scale.y * 0.5f, 0.001f),
-                       max(fabsf(physics.ColliderSize.z) * scale.z * 0.5f, 0.001f)};
-    float radius;
-    if (physics.Shape == PhysicsShape::Sphere)
-    {
-        radius = physics.SphereRadius;
-    }
-    else
-    {
-        radius = physics.CapsuleRadius;
-    }
-    desc.Radius = max(radius * max(scale.x, scale.z), 0.001f);
-    desc.Height = max(physics.CapsuleHeight * scale.y, 0.001f);
+    desc.Transform.Position = geometry.Center;
+    desc.Transform.Rotation = geometry.Rotation;
+    desc.HalfExtent = geometry.HalfExtent;
+    desc.Radius = geometry.Radius;
+    desc.Height = geometry.Height;
     if (physics.Shape == PhysicsShape::Mesh && ComponentManager::HasComponent<StaticModelComponent>(entity))
     {
         const auto& modelComponent = ComponentManager::GetComponentUnchecked<StaticModelComponent>(entity);
@@ -318,6 +350,7 @@ void PhysicsSystem::CreateEntityBody(EntityID entity)
     }
     desc.ContinuousCollision = physics.EnableContinuousCollision;
     desc.AllowSleeping = physics.AllowSleeping;
+    desc.IsTrigger = physics.IsTrigger;
     desc.CollisionLayer = physics.CollisionLayer;
     desc.CollisionMask = physics.CollisionMask;
     desc.UserData = entity;
@@ -352,7 +385,7 @@ void PhysicsSystem::CreateBoneRig(EntityID entity)
     rig.Engine = physics.UsePhysicsEngine;
     rig.ModelId = animation.ModelId;
     rig.SettingsHash = GetSettingsHash(physics, transform);
-    rig.Rig.Build(*backend, *model, physics, transform, static_cast<uint64_t>(entity) << 32);
+    rig.Rig.Build(*backend, *model, physics, transform, (static_cast<uint64_t>(entity) << 32) | kBoneBodyUserDataFlag);
     m_BoneRigs[entity] = move(rig);
 }
 
@@ -570,7 +603,9 @@ void PhysicsSystem::SynchronizeKinematicBodies()
 {
     for (const auto& [entity, runtime] : m_EntityBodies)
     {
-        if (!Registry::IsAlive(entity))
+        // OnFixedUpdate（固定ステップの直前に動くスクリプト）がコンポーネントを外すこともあるので確かめる
+        if (!Registry::IsAlive(entity) || !ComponentManager::HasComponent<PhysicsComponent>(entity) ||
+            !ComponentManager::HasComponent<TransformComponent>(entity))
         {
             continue;
         }
@@ -593,7 +628,7 @@ void PhysicsSystem::SynchronizeKinematicBodies()
 
     for (const auto& [entity, rig] : m_BoneRigs)
     {
-        if (!Registry::IsAlive(entity))
+        if (!Registry::IsAlive(entity) || !ComponentManager::HasComponent<TransformComponent>(entity))
         {
             continue;
         }
@@ -651,7 +686,8 @@ void PhysicsSystem::ApplySimulationResults()
     ++m_PoseApplySerial;
     for (const auto& [entity, runtime] : m_EntityBodies)
     {
-        if (!Registry::IsAlive(entity))
+        if (!Registry::IsAlive(entity) || !ComponentManager::HasComponent<PhysicsComponent>(entity) ||
+            !ComponentManager::HasComponent<TransformComponent>(entity))
         {
             continue;
         }
@@ -671,7 +707,7 @@ void PhysicsSystem::ApplySimulationResults()
 
     for (const auto& [entity, rig] : m_BoneRigs)
     {
-        if (!Registry::IsAlive(entity))
+        if (!Registry::IsAlive(entity) || !ComponentManager::HasComponent<TransformComponent>(entity))
         {
             continue;
         }
@@ -725,6 +761,87 @@ void PhysicsSystem::StepFixed(float fixedDeltaTime)
             backend->Step(fixedDeltaTime);
         }
     }
+    CollectContactEvents();
+}
+
+void PhysicsSystem::CollectContactEvents()
+{
+    // 1) 各バックエンドが報告する「いま接触しているボディの組」を、エンティティの組へまとめる。
+    //    同じエンティティの組を複数のボディ（PMX ボーンなど）がつないでいても 1 組として扱う。
+    m_ContactScratch.clear();
+    for (size_t engineIndex = 0; engineIndex < m_Backends.size(); ++engineIndex)
+    {
+        const auto& backend = m_Backends[engineIndex];
+        const bool engineActive = (m_ActiveEngineMask & static_cast<uint8_t>(1u << engineIndex)) != 0;
+        if (engineActive && backend && backend->IsAvailable())
+        {
+            backend->GetActiveContacts(m_ContactScratch);
+        }
+    }
+
+    map<ContactPairKey, PhysicsContactEvent> touching;
+    for (const PhysicsContact& contact : m_ContactScratch)
+    {
+        const EntityID entityA = EntityFromBodyUserData(contact.UserDataA);
+        const EntityID entityB = EntityFromBodyUserData(contact.UserDataB);
+        if (entityA == entityB) // 同じモデルのボーン同士など、自分自身との接触は通知しない
+        {
+            continue;
+        }
+        PhysicsContactEvent snapshot{};
+        snapshot.IsTrigger = contact.IsTrigger;
+        snapshot.Point = contact.Point;
+        // キーは小さい番号を First に並べる。法線は「B から A」なので、入れ替えたら向きも反転する
+        if (entityA < entityB)
+        {
+            snapshot.EntityA = entityA;
+            snapshot.EntityB = entityB;
+            snapshot.Normal = contact.Normal;
+        }
+        else
+        {
+            snapshot.EntityA = entityB;
+            snapshot.EntityB = entityA;
+            snapshot.Normal = {-contact.Normal.x, -contact.Normal.y, -contact.Normal.z};
+        }
+        touching.try_emplace({snapshot.EntityA, snapshot.EntityB, snapshot.IsTrigger}, snapshot);
+    }
+
+    // 2) 前の固定ステップと比べて、Enter / Stay / Exit を決める
+    constexpr size_t kMaxPendingEvents = 65536; // 誰も受け取らないときに増え続けないための上限
+    auto pushEvent = [this](PhysicsContactEvent contactEvent, PhysicsContactPhase phase) {
+        if (m_PendingContactEvents.size() >= kMaxPendingEvents)
+        {
+            return;
+        }
+        contactEvent.Phase = phase;
+        m_PendingContactEvents.push_back(contactEvent);
+    };
+    for (const auto& [key, snapshot] : touching)
+    {
+        if (m_TouchingPairs.contains(key))
+        {
+            pushEvent(snapshot, PhysicsContactPhase::Stay);
+        }
+        else
+        {
+            pushEvent(snapshot, PhysicsContactPhase::Enter);
+        }
+    }
+    for (const auto& [key, previous] : m_TouchingPairs)
+    {
+        if (!touching.contains(key))
+        {
+            pushEvent(previous, PhysicsContactPhase::Exit);
+        }
+    }
+    m_TouchingPairs = move(touching);
+}
+
+void PhysicsSystem::TakeContactEvents(vector<PhysicsContactEvent>& outEvents)
+{
+    outEvents.clear();
+    outEvents.swap(m_PendingContactEvents);
 }
 
 void PhysicsSystem::Update()
@@ -766,6 +883,10 @@ void PhysicsSystem::Update()
     m_LastSubStepCount = 0;
     while (m_Accumulator + 1.0e-9 >= fixedDelta && m_LastSubStepCount < maxSubSteps)
     {
+        if (m_FixedUpdateListener)
+        {
+            m_FixedUpdateListener(fixedDelta);
+        }
         StepFixed(fixedDelta);
         m_Accumulator -= fixedDelta;
         ++m_LastSubStepCount;

@@ -96,6 +96,30 @@ namespace EditorPreferences
         ImVec4 Attribute{0.863f, 0.745f, 0.431f, 1.0f};   // @editable など
     };
 
+    // コライダーのギズモをどのオブジェクトに描くか
+    enum class ColliderGizmoMode : int
+    {
+        Off = 0,      // 描かない
+        Selected = 1, // 選択中のオブジェクトだけ（Unity の既定と同じ）
+        All = 2,      // すべて（選択中は濃く描く）
+        Count
+    };
+
+    // シーンビューのギズモ（Unity の Gizmos に当たる表示）
+    struct GizmoSettings
+    {
+        bool Enabled = true; // ギズモ全体の表示（オフにするとコライダーも接触点も描かない）
+        ColliderGizmoMode Colliders = ColliderGizmoMode::All;
+        ImVec4 ColliderColor{0.569f, 0.957f, 0.545f, 1.0f}; // Unity のコライダーと同じ緑
+        ImVec4 TriggerColor{0.420f, 0.800f, 1.000f, 1.0f};  // Is Trigger のコライダー
+        ImVec4 ContactColor{1.000f, 0.420f, 0.250f, 1.0f};  // 再生中の接触点と法線
+        float LineThickness = 1.5f;     // px（UI 倍率を掛ける）
+        float UnselectedOpacity = 0.45f; // 「すべて」のとき、選択していないコライダーの不透明度
+        bool ShowContacts = true;       // 再生中、接触している点と法線を描く
+        bool ShowInPlayMode = true;     // 再生中も描く
+        bool ShowInGameView = false;    // ゲームビュー（エディター表示を隠す）でも描く
+    };
+
     struct SnapSettings
     {
         bool Translate = false;
@@ -142,6 +166,7 @@ namespace EditorPreferences
         int UndoLimit = 30;
         SnapSettings Snap;
         CodeEditorSettings CodeEditor;
+        GizmoSettings Gizmos;
     };
 
     Settings& Get();
@@ -199,5 +224,8 @@ namespace EditorPreferences
     void DrawPreferencesContent();
     // コードエディターの表示設定（設定ウィンドウと UNA Code Space のポップアップで共用）
     void DrawCodeEditorSettingsContent();
+    // ギズモの表示設定（設定ウィンドウの「ギズモ」タブ）
+    void DrawGizmoSettingsContent();
+    const char* ColliderGizmoModeName(ColliderGizmoMode mode);
 } // namespace EditorPreferences
 

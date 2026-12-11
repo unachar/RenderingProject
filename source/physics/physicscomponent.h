@@ -59,6 +59,8 @@ struct PhysicsComponent
     bool UseGravity = true;
     bool EnableContinuousCollision = false;
     bool AllowSleeping = true;
+    // Unity の Is Trigger と同じ。押し返さず、重なりを OnTriggerEnter / Stay / Exit で通知する
+    bool IsTrigger = false;
 
     float PmxMassScale = 1.0f;
     float PmxDampingScale = 1.0f;

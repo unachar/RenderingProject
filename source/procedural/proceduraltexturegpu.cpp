@@ -1,4 +1,5 @@
 #include "pch.h"
+#include "dxccompiler.h"
 #include "proceduraltexturegpu.h"
 #include "proceduraltextureparams.h"
 #include <cstring>

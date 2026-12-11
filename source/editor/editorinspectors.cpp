@@ -4102,6 +4102,9 @@ void ImGuiManager::DrawComponentInspector(EntityID entity)
         ImGui::EndDisabled();
         changed |= EditorProps::Checkbox("Continuous Collision Detection", &physics.EnableContinuousCollision);
         changed |= EditorProps::Checkbox("Sleepを許可", &physics.AllowSleeping);
+        changed |= EditorProps::Checkbox("Is Trigger", &physics.IsTrigger);
+        ImGui::SetItemTooltip("押し返さずに重なりだけを検出します。スクリプトの OnTriggerEnter / Stay / Exit が呼ばれます\n"
+                              "（オフのときは OnCollisionEnter / Stay / Exit）。反応するのは、少なくとも片方が Dynamic の組です");
 
         if (hasAnimationModel)
         {

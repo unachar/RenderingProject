@@ -1,4 +1,5 @@
 #include "pch.h"
+#include "dxccompiler.h"
 #include "meshnodecompiler.h"
 #include "graphicslog.h"
 #include <mutex>

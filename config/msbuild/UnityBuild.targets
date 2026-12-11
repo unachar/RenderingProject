@@ -1,0 +1,77 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <!--
+    C++ の Unity ビルド（UE の Unity Build と同じ考え方）。MSVC 標準の EnableUnitySupport を使い、
+    最大 8 個の .cpp を 1 つの翻訳単位にまとめてコンパイルする（ヘッダーの解析が 1 回で済む）。
+    まとめると名前がぶつかる（ファイル内専用の同名の変数・関数、ファイル内の #define など）ファイルは
+    下の一覧で IncludeInUnityFile=false にして、従来どおり単独でコンパイルする。
+    有効・無効は EnableUnitySupport（Directory.Build.props）で切り替える。
+    VC のターゲットは評価中に EnableUnitySupport を一時的に false にするので、ここでは条件を付けない
+    （Unity ビルドが無効なときは、これらのメタデータは使われない）。
+  -->
+  <ItemDefinitionGroup>
+    <ClCompile>
+      <MaxFilesInUnityFile>8</MaxFilesInUnityFile>
+      <MinFilesInUnityFile>2</MinFilesInUnityFile>
+    </ClCompile>
+  </ItemDefinitionGroup>
+  <!--
+    単独でコンパイルする .cpp の一覧。この .targets は vcxproj の .cpp 項目より先に読み込まれるので、
+    評価時の ClCompile Update は効かない。Unity ファイルを作る直前のターゲットで IncludeInUnityFile を設定する。
+  -->
+  <ItemGroup>
+    <!-- UNITY_EXCLUSIONS_BEGIN -->
+    <UnityBuildExclusion Include="source\assets\materialscenereferences.cpp" />
+    <UnityBuildExclusion Include="source\assets\texturemanager.cpp" />
+    <UnityBuildExclusion Include="source\assets\thumbnailcache.cpp" />
+    <UnityBuildExclusion Include="source\core\celestialocclusionvalidation.cpp" />
+    <UnityBuildExclusion Include="source\core\geometricaavalidation.cpp" />
+    <UnityBuildExclusion Include="source\core\givalidation.cpp" />
+    <UnityBuildExclusion Include="source\core\renderbenchmark.cpp" />
+    <UnityBuildExclusion Include="source\core\temporallightingvalidation.cpp" />
+    <UnityBuildExclusion Include="source\core\thumbnailvalidation.cpp" />
+    <UnityBuildExclusion Include="source\core\tsrneuralcapture.cpp" />
+    <UnityBuildExclusion Include="source\editor\editorassets.cpp" />
+    <UnityBuildExclusion Include="source\editor\editorsciencestudio.cpp" />
+    <UnityBuildExclusion Include="source\editor\unablueprintwindow.cpp" />
+    <UnityBuildExclusion Include="source\effects\niagaragpu.cpp" />
+    <UnityBuildExclusion Include="source\effects\niagaragpugraph.cpp" />
+    <UnityBuildExclusion Include="source\models\vmdaclclip.cpp" />
+    <UnityBuildExclusion Include="source\models\vmdanimationimpoter.cpp" />
+    <UnityBuildExclusion Include="source\rendering\cloud\cloudvalidation.cpp" />
+    <UnityBuildExclusion Include="source\rendering\gpudriven\gpudrivenvalidation.cpp" />
+    <UnityBuildExclusion Include="source\rendering\lightinstancebuilder.cpp" />
+    <UnityBuildExclusion Include="source\rendering\materialpreview.cpp" />
+    <UnityBuildExclusion Include="source\rendering\meshshaderpipeline.cpp" />
+    <UnityBuildExclusion Include="source\rendering\neuralbrdf.cpp" />
+    <UnityBuildExclusion Include="source\rendering\nrddenoiser.cpp" />
+    <UnityBuildExclusion Include="source\rendering\occlusionculling.cpp" />
+    <UnityBuildExclusion Include="source\rendering\optixdenoiser.cpp" />
+    <UnityBuildExclusion Include="source\rendering\optixinterop.cpp" />
+    <UnityBuildExclusion Include="source\rendering\primitivegeometry.cpp" />
+    <UnityBuildExclusion Include="source\rendering\rayreflections.cpp" />
+    <UnityBuildExclusion Include="source\rendering\raytracing.cpp" />
+    <UnityBuildExclusion Include="source\rendering\screenspaceeffects.cpp" />
+    <UnityBuildExclusion Include="source\rendering\visibility\gpuvisibilityvalidation.cpp" />
+    <UnityBuildExclusion Include="source\science\chemistry\reactiondiffusion.cpp" />
+    <UnityBuildExclusion Include="source\science\matter\phasecurve.cpp" />
+    <UnityBuildExclusion Include="source\science\presentation\sciencescenedisplay.cpp" />
+    <UnityBuildExclusion Include="source\systems\instancingsystem.cpp" />
+    <UnityBuildExclusion Include="source\systems\rendersystem.cpp" />
+    <UnityBuildExclusion Include="source\virtualgeometry\virtualgeometrycompression.cpp" />
+    <UnityBuildExclusion Include="source\virtualgeometry\virtualgeometrypages.cpp" />
+    <!-- UNITY_EXCLUSIONS_END -->
+  </ItemGroup>
+  <Target Name="ExcludeFilesFromUnityBuild" BeforeTargets="CreateUnityFiles" Condition="'@(UnityBuildExclusion)' != ''">
+    <ItemGroup>
+      <_UnityBuildIncludedSource Include="@(ClCompile)" Exclude="@(UnityBuildExclusion)" />
+      <_UnityBuildExcludedSource Include="@(ClCompile)" Exclude="@(_UnityBuildIncludedSource)" />
+      <ClCompile Remove="@(_UnityBuildExcludedSource)" />
+      <ClCompile Include="@(_UnityBuildExcludedSource)">
+        <IncludeInUnityFile>false</IncludeInUnityFile>
+      </ClCompile>
+      <_UnityBuildIncludedSource Remove="@(_UnityBuildIncludedSource)" />
+      <_UnityBuildExcludedSource Remove="@(_UnityBuildExcludedSource)" />
+    </ItemGroup>
+  </Target>
+</Project>

@@ -260,6 +260,259 @@ namespace
         draw->PopClipRect();
     }
 
+    // ---- コライダーのギズモ（Unity の Collider Gizmo に当たる表示）
+    //  ・物理ボディと同じ計算（ComputeColliderGeometry）で、当たり判定の形をワイヤーフレームで重ねる
+    //  ・Is Trigger は別の色。「すべて」表示では、選択していないものを薄く描く
+    //  ・再生中は、接触している点に印を付け、法線を線で描く
+    struct GizmoViewport
+    {
+        ImDrawList* Draw = nullptr;
+        XMMATRIX ViewProjection{};
+        ImVec2 Origin{};
+        ImVec2 Size{};
+        XMVECTOR CameraPosition{};
+    };
+
+    void DrawGizmoLine(const GizmoViewport& viewport, FXMVECTOR start, FXMVECTOR end, ImU32 color, float thickness)
+    {
+        DrawWorldLine(viewport.Draw, XMVectorSetW(start, 1.0f), XMVectorSetW(end, 1.0f), viewport.ViewProjection,
+                      viewport.Origin, viewport.Size, color, thickness);
+    }
+
+    // center を中心に、axisU と axisV が張る平面へ半径 radius の円弧を描く（角度はラジアン）
+    void DrawGizmoArc(const GizmoViewport& viewport, FXMVECTOR center, FXMVECTOR axisU, FXMVECTOR axisV, float radius,
+                      float startAngle, float endAngle, ImU32 color, float thickness)
+    {
+        constexpr int kSegmentsPerCircle = 48;
+        const float span = endAngle - startAngle;
+        const int segments = (std::max)(4, static_cast<int>(kSegmentsPerCircle * fabsf(span) / XM_2PI + 0.5f));
+        auto pointAt = [&](float angle) {
+            return XMVectorAdd(center, XMVectorScale(XMVectorAdd(XMVectorScale(axisU, cosf(angle)),
+                                                                 XMVectorScale(axisV, sinf(angle))),
+                                                    radius));
+        };
+        XMVECTOR previous = pointAt(startAngle);
+        for (int i = 1; i <= segments; ++i)
+        {
+            const XMVECTOR next = pointAt(startAngle + span * static_cast<float>(i) / static_cast<float>(segments));
+            DrawGizmoLine(viewport, previous, next, color, thickness);
+            previous = next;
+        }
+    }
+
+    void DrawGizmoCircle(const GizmoViewport& viewport, FXMVECTOR center, FXMVECTOR axisU, FXMVECTOR axisV,
+                         float radius, ImU32 color, float thickness)
+    {
+        DrawGizmoArc(viewport, center, axisU, axisV, radius, 0.0f, XM_2PI, color, thickness);
+    }
+
+    // 箱：中心・回転・半分の大きさから 12 本の辺を描く
+    void DrawGizmoBox(const GizmoViewport& viewport, FXMVECTOR center, FXMMATRIX rotation, const XMFLOAT3& halfExtent,
+                      ImU32 color, float thickness)
+    {
+        XMVECTOR corners[8];
+        for (int i = 0; i < 8; ++i)
+        {
+            const XMVECTOR local = XMVectorSet((i & 1) ? halfExtent.x : -halfExtent.x,
+                                               (i & 2) ? halfExtent.y : -halfExtent.y,
+                                               (i & 4) ? halfExtent.z : -halfExtent.z, 0.0f);
+            corners[i] = XMVectorAdd(center, XMVector3TransformNormal(local, rotation));
+        }
+        // 1 ビットだけ違う角どうしが辺でつながる
+        for (int i = 0; i < 8; ++i)
+        {
+            for (int bit = 1; bit < 8; bit <<= 1)
+            {
+                if ((i & bit) == 0)
+                {
+                    DrawGizmoLine(viewport, corners[i], corners[i | bit], color, thickness);
+                }
+            }
+        }
+    }
+
+    // 球：Unity と同じく、3 つの軸の円と、カメラから見た輪郭の円を描く
+    void DrawGizmoSphere(const GizmoViewport& viewport, FXMVECTOR center, FXMMATRIX rotation, float radius,
+                         ImU32 color, float thickness)
+    {
+        const XMVECTOR axisX = rotation.r[0];
+        const XMVECTOR axisY = rotation.r[1];
+        const XMVECTOR axisZ = rotation.r[2];
+        DrawGizmoCircle(viewport, center, axisX, axisY, radius, color, thickness);
+        DrawGizmoCircle(viewport, center, axisY, axisZ, radius, color, thickness);
+        DrawGizmoCircle(viewport, center, axisZ, axisX, radius, color, thickness);
+
+        // 輪郭：カメラから球へ引いた接線が触れる円。中心はカメラ側へ r²/d ずれ、半径は r√(d²−r²)/d
+        const XMVECTOR toCamera = XMVectorSubtract(viewport.CameraPosition, center);
+        const float distance = XMVectorGetX(XMVector3Length(toCamera));
+        if (distance <= radius * 1.001f)
+        {
+            return; // カメラが球の中にある
+        }
+        const XMVECTOR viewAxis = XMVectorScale(toCamera, 1.0f / distance);
+        const XMVECTOR helper = fabsf(XMVectorGetY(viewAxis)) < 0.99f ? XMVectorSet(0, 1, 0, 0) : XMVectorSet(1, 0, 0, 0);
+        const XMVECTOR silhouetteU = XMVector3Normalize(XMVector3Cross(helper, viewAxis));
+        const XMVECTOR silhouetteV = XMVector3Cross(viewAxis, silhouetteU);
+        const XMVECTOR silhouetteCenter = XMVectorAdd(center, XMVectorScale(viewAxis, radius * radius / distance));
+        const float silhouetteRadius = radius * sqrtf(distance * distance - radius * radius) / distance;
+        DrawGizmoCircle(viewport, silhouetteCenter, silhouetteU, silhouetteV, silhouetteRadius, color, thickness);
+    }
+
+    // カプセル：Y 軸方向。円柱部分の長さが height、両端に半径 radius の半球が付く
+    void DrawGizmoCapsule(const GizmoViewport& viewport, FXMVECTOR center, FXMMATRIX rotation, float radius,
+                          float height, ImU32 color, float thickness)
+    {
+        const XMVECTOR axisX = rotation.r[0];
+        const XMVECTOR axisY = rotation.r[1];
+        const XMVECTOR axisZ = rotation.r[2];
+        const XMVECTOR top = XMVectorAdd(center, XMVectorScale(axisY, height * 0.5f));
+        const XMVECTOR bottom = XMVectorSubtract(center, XMVectorScale(axisY, height * 0.5f));
+
+        DrawGizmoCircle(viewport, top, axisX, axisZ, radius, color, thickness);
+        DrawGizmoCircle(viewport, bottom, axisX, axisZ, radius, color, thickness);
+        for (const XMVECTOR side : {axisX, XMVectorNegate(axisX), axisZ, XMVectorNegate(axisZ)})
+        {
+            const XMVECTOR offset = XMVectorScale(side, radius);
+            DrawGizmoLine(viewport, XMVectorAdd(top, offset), XMVectorAdd(bottom, offset), color, thickness);
+        }
+        // 半球は、X-Y と Z-Y の 2 つの面で半円を描く（上は +Y 側、下は −Y 側）
+        DrawGizmoArc(viewport, top, axisX, axisY, radius, 0.0f, XM_PI, color, thickness);
+        DrawGizmoArc(viewport, top, axisZ, axisY, radius, 0.0f, XM_PI, color, thickness);
+        DrawGizmoArc(viewport, bottom, axisX, axisY, radius, XM_PI, XM_2PI, color, thickness);
+        DrawGizmoArc(viewport, bottom, axisZ, axisY, radius, XM_PI, XM_2PI, color, thickness);
+    }
+
+    ImU32 GizmoColor(const ImVec4& color, float opacity)
+    {
+        return ImGui::ColorConvertFloat4ToU32(ImVec4(color.x, color.y, color.z, color.w * opacity));
+    }
+
+    void DrawEntityColliderGizmo(const GizmoViewport& viewport, EntityID entity, const PhysicsComponent& physics,
+                                 const TransformComponent& transform, ImU32 color, float thickness)
+    {
+        const PhysicsColliderGeometry geometry = ComputeColliderGeometry(physics, transform);
+        const XMVECTOR center = XMLoadFloat3(&geometry.Center);
+        const XMMATRIX rotation = XMMatrixRotationQuaternion(XMLoadFloat4(&geometry.Rotation));
+        switch (geometry.Shape)
+        {
+            case PhysicsShape::Sphere:
+                DrawGizmoSphere(viewport, center, rotation, geometry.Radius, color, thickness);
+                break;
+            case PhysicsShape::Capsule:
+                DrawGizmoCapsule(viewport, center, rotation, geometry.Radius, geometry.Height, color, thickness);
+                break;
+            case PhysicsShape::Mesh:
+            {
+                // 凸メッシュは頂点から作るので、モデルの AABB を囲む箱で示す（頂点が無ければ Collider Size の箱）
+                if (ComponentManager::HasComponent<StaticModelComponent>(entity))
+                {
+                    const auto& model = ComponentManager::GetComponentUnchecked<StaticModelComponent>(entity);
+                    if (const StaticModelResource* resource = ModelManager::GetStaticModel(model.ModelId))
+                    {
+                        const XMFLOAT3 aabbCenter = resource->GetAabbCenter();
+                        const XMFLOAT3 aabbExtents = resource->GetAabbExtents();
+                        // 物理側と同じく、頂点は Collider Center を引いて拡縮してから、ボディの位置に置かれる
+                        const XMVECTOR localCenter =
+                            XMVectorSet((aabbCenter.x - physics.ColliderCenter.x) * geometry.Scale.x,
+                                        (aabbCenter.y - physics.ColliderCenter.y) * geometry.Scale.y,
+                                        (aabbCenter.z - physics.ColliderCenter.z) * geometry.Scale.z, 0.0f);
+                        const XMFLOAT3 halfExtent = {aabbExtents.x * geometry.Scale.x,
+                                                     aabbExtents.y * geometry.Scale.y,
+                                                     aabbExtents.z * geometry.Scale.z};
+                        DrawGizmoBox(viewport, XMVectorAdd(center, XMVector3TransformNormal(localCenter, rotation)),
+                                     rotation, halfExtent, color, thickness);
+                        break;
+                    }
+                }
+                DrawGizmoBox(viewport, center, rotation, geometry.HalfExtent, color, thickness);
+                break;
+            }
+            case PhysicsShape::Box:
+            default:
+                DrawGizmoBox(viewport, center, rotation, geometry.HalfExtent, color, thickness);
+                break;
+        }
+    }
+
+    // 再生中の接触点：点に小さな菱形の印、点から法線の向きへ線を描く
+    void DrawContactGizmos(const GizmoViewport& viewport, ImU32 color, float thickness)
+    {
+        const PhysicsSystem* physics = SystemManager::GetSystem<PhysicsSystem>();
+        if (!physics)
+        {
+            return;
+        }
+        constexpr float kNormalLength = 0.3f; // m
+        const float markerRadius = 4.0f * EditorPreferences::Get().UiScale;
+        for (const auto& [key, contact] : physics->GetTouchingPairs())
+        {
+            const XMVECTOR point = XMLoadFloat3(&contact.Point);
+            DrawGizmoLine(viewport, point, XMVectorAdd(point, XMVectorScale(XMLoadFloat3(&contact.Normal), kNormalLength)),
+                          color, thickness);
+            const XMVECTOR clip = XMVector4Transform(XMVectorSetW(point, 1.0f), viewport.ViewProjection);
+            const float w = XMVectorGetW(clip);
+            if (w <= 1e-6f)
+            {
+                continue; // カメラの後ろ
+            }
+            const ImVec2 screen(viewport.Origin.x + (XMVectorGetX(clip) / w * 0.5f + 0.5f) * viewport.Size.x,
+                                viewport.Origin.y + (0.5f - XMVectorGetY(clip) / w * 0.5f) * viewport.Size.y);
+            viewport.Draw->AddQuadFilled(ImVec2(screen.x, screen.y - markerRadius), ImVec2(screen.x + markerRadius, screen.y),
+                                         ImVec2(screen.x, screen.y + markerRadius), ImVec2(screen.x - markerRadius, screen.y),
+                                         color);
+        }
+    }
+
+    void DrawPhysicsGizmos(ImDrawList* draw, ImVec2 origin, ImVec2 size, EntityID selected, bool gameView)
+    {
+        const auto& prefs = EditorPreferences::Get();
+        const auto& gizmos = prefs.Gizmos;
+        const bool playing = ProjectManager::IsPlaying();
+        if (!draw || size.x <= 0.0f || size.y <= 0.0f || !gizmos.Enabled || (gameView && !gizmos.ShowInGameView) ||
+            (playing && !gizmos.ShowInPlayMode))
+        {
+            return;
+        }
+
+        GizmoViewport viewport{};
+        viewport.Draw = draw;
+        viewport.Origin = origin;
+        viewport.Size = size;
+        XMMATRIX view, projection;
+        Camera::GetCameraMatrices(Camera::GetCameraEntity(), view, projection);
+        viewport.ViewProjection = view * projection;
+        XMVECTOR determinant{};
+        viewport.CameraPosition = XMMatrixInverse(&determinant, view).r[3];
+        const float thickness = gizmos.LineThickness * prefs.UiScale;
+
+        draw->PushClipRect(origin, {origin.x + size.x, origin.y + size.y}, true);
+        if (gizmos.Colliders != EditorPreferences::ColliderGizmoMode::Off)
+        {
+            ComponentManager::ForEach<PhysicsComponent, TransformComponent>(
+                [&](EntityID entity, PhysicsComponent& physics, TransformComponent& transform) {
+                    // コライダーが実際に作られるもの（物理を使い、PMX ボーン物理ではない）だけを描く
+                    if (!physics.UsePhysics || physics.UsePhysicsBone || EditorVisibility::IsHiddenByUser(entity))
+                    {
+                        return;
+                    }
+                    const bool isSelected = entity == selected;
+                    if (!isSelected && gizmos.Colliders == EditorPreferences::ColliderGizmoMode::Selected)
+                    {
+                        return;
+                    }
+                    const ImVec4& baseColor = physics.IsTrigger ? gizmos.TriggerColor : gizmos.ColliderColor;
+                    const float opacity = isSelected ? 1.0f : gizmos.UnselectedOpacity;
+                    DrawEntityColliderGizmo(viewport, entity, physics, transform, GizmoColor(baseColor, opacity),
+                                            thickness);
+                });
+        }
+        if (playing && gizmos.ShowContacts)
+        {
+            DrawContactGizmos(viewport, GizmoColor(gizmos.ContactColor, 1.0f), thickness);
+        }
+        draw->PopClipRect();
+    }
+
     struct PrimitiveCreationState
     {
         EntityID Entity = g_kINVALID_ENTITY;
@@ -472,6 +725,8 @@ void ImGuiManager::DrawSceneViewWindow()
         NiagaraScene::DrawBoundsGrid(drawList, cursor, imageSize, m_SelectedEntity);
         DrawGasVolumeBounds(drawList, cursor, imageSize, m_SelectedEntity);
     }
+    // コライダーと接触点のギズモ（ゲームビューでは設定でオンのときだけ）
+    DrawPhysicsGizmos(drawList, cursor, imageSize, m_SelectedEntity, gameView);
     ImGuizmo::SetID(static_cast<int>(ImGui::GetID("SceneTransformGizmo")));
     DrawTransformGizmo();
     // 修正：ホバー判定を Image に限定しない（ギズモの軸が画像の端からはみ出しても掴めるように）

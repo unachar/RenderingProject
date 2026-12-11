@@ -1,4 +1,5 @@
 #include "pch.h"
+#include "dxccompiler.h"
 #include "proceduralnoisecache.h"
 #include "persistentpsocache.h"
 

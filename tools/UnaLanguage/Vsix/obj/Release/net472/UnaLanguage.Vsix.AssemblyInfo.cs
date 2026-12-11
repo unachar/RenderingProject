@@ -14,7 +14,7 @@ using System.Reflection;
 [assembly: System.Reflection.AssemblyCompanyAttribute("UnaLanguage.Vsix")]
 [assembly: System.Reflection.AssemblyConfigurationAttribute("Release")]
 [assembly: System.Reflection.AssemblyFileVersionAttribute("1.0.0.0")]
-[assembly: System.Reflection.AssemblyInformationalVersionAttribute("1.0.0+5b98da5c5596df280d2d2eeec455d3ada756d07e")]
+[assembly: System.Reflection.AssemblyInformationalVersionAttribute("1.0.0+51c95580e72a0ae040c3b6878c56aa57ca524c10")]
 [assembly: System.Reflection.AssemblyProductAttribute("UnaLanguage.Vsix")]
 [assembly: System.Reflection.AssemblyTitleAttribute("UnaLanguage.Vsix")]
 [assembly: System.Reflection.AssemblyVersionAttribute("1.0.0.0")]

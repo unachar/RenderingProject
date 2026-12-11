@@ -562,6 +562,20 @@ void EditorShell::DrawViewMenuItems()
 {
     auto& prefs = EditorPreferences::Get();
     ImGui::MenuItem("ライト可視化", nullptr, &ImGuiManager::m_ShowLightDebug);
+    ImGui::MenuItem("ギズモ", nullptr, &prefs.Gizmos.Enabled);
+    ImGui::SetItemTooltip("コライダー（当たり判定）や再生中の接触点の表示。詳しい設定は エディター設定 →「ギズモ」");
+    if (ImGui::BeginMenu("コライダーの表示", prefs.Gizmos.Enabled))
+    {
+        for (int i = 0; i < static_cast<int>(EditorPreferences::ColliderGizmoMode::Count); ++i)
+        {
+            const auto mode = static_cast<EditorPreferences::ColliderGizmoMode>(i);
+            if (ImGui::MenuItem(EditorPreferences::ColliderGizmoModeName(mode), nullptr, prefs.Gizmos.Colliders == mode))
+            {
+                prefs.Gizmos.Colliders = mode;
+            }
+        }
+        ImGui::EndMenu();
+    }
     ImGui::MenuItem("ナビゲーションギズモ", nullptr, &prefs.ShowNavigationGizmo);
     ImGui::MenuItem("XYZ 軸（左下）", nullptr, &prefs.ShowViewportAxis);
     ImGui::MenuItem("カメラ速度ボタン", nullptr, &prefs.ShowViewportSpeed);

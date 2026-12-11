@@ -1,4 +1,5 @@
 #pragma once
+#include "dxccompiler.h"
 #include "pch.h"
 #include "graphicsdevice.h"
 #include "camera.h"

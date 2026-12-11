@@ -1,4 +1,5 @@
 #include "pch.h"
+#include "dxccompiler.h"
 #include "rendering/scenedepth.h"
 #include "materialpreview.h"
 #include "neuralbrdf.h"

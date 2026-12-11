@@ -1665,7 +1665,69 @@ namespace Una
                     }
                 }
 
+                m_Program.OnFixedUpdateFunctionIndex = m_Program.FindFunction("OnFixedUpdate");
+                if (m_Program.OnFixedUpdateFunctionIndex >= 0)
+                {
+                    const auto& fn = m_Program.Functions[m_Program.OnFixedUpdateFunctionIndex];
+                    if (fn.ParameterTypes.size() == 1 && fn.ParameterTypes[0] == ValueType::Float)
+                    {
+                        m_Program.OnFixedUpdateTakesDeltaTime = true;
+                    }
+                    else if (fn.ParameterTypes.empty())
+                    {
+                        m_Program.OnFixedUpdateTakesDeltaTime = false;
+                    }
+                    else
+                    {
+                        m_Diagnostics.push_back({1, 1, false,
+                                                 "OnFixedUpdate は OnFixedUpdate(float dt) または OnFixedUpdate() "
+                                                 "として定義してください"});
+                    }
+                }
+
+                for (size_t index = 0; index < m_Program.ContactCallbacks.size(); ++index)
+                {
+                    ResolveContactCallback(static_cast<ContactCallback>(index));
+                }
+
                 return !HasErrors();
+            }
+
+            // OnCollisionEnter などを探し、引数の形を確かめる。
+            // 衝突系は ()、(Entity other)、(Entity other, float3 point, float3 normal) を受け付ける。
+            // トリガー系は接触点を持たないので ()、(Entity other) だけ。
+            void ResolveContactCallback(ContactCallback callback)
+            {
+                const char* name = GetContactCallbackName(callback);
+                ContactCallbackEntry& entry = m_Program.ContactCallbacks[static_cast<size_t>(callback)];
+                entry = {};
+                const int32_t functionIndex = m_Program.FindFunction(name);
+                if (functionIndex < 0)
+                {
+                    return;
+                }
+
+                const bool isTrigger = callback == ContactCallback::TriggerEnter ||
+                                       callback == ContactCallback::TriggerStay ||
+                                       callback == ContactCallback::TriggerExit;
+                const auto& parameters = m_Program.Functions[static_cast<size_t>(functionIndex)].ParameterTypes;
+                const bool noArguments = parameters.empty();
+                const bool otherOnly = parameters.size() == 1 && parameters[0] == ValueType::Entity;
+                const bool withContact = !isTrigger && parameters.size() == 3 && parameters[0] == ValueType::Entity &&
+                                         parameters[1] == ValueType::Float3 && parameters[2] == ValueType::Float3;
+                if (!noArguments && !otherOnly && !withContact)
+                {
+                    std::string message = std::string(name) + " は " + name + "()、" + name + "(Entity other)";
+                    if (!isTrigger)
+                    {
+                        message += "、" + std::string(name) + "(Entity other, float3 point, float3 normal)";
+                    }
+                    message += " のいずれかで定義してください";
+                    m_Diagnostics.push_back({1, 1, false, message});
+                    return;
+                }
+                entry.FunctionIndex = functionIndex;
+                entry.ArgumentCount = static_cast<uint8_t>(parameters.size());
             }
 
           private:
@@ -2101,7 +2163,11 @@ namespace Una
                 }
                 if (fromType == ValueType::Entity && IsComponentHandleType(toType))
                 {
-                    // Allows assigning `null` (which defaults to Entity invalid handle) to a component handle variable
+                    // Entity（null を含む）をコンポーネント型として渡す・返す・代入するときは、
+                    // GetComponent<T>() と同じ変換で正しい型のハンドルにする。
+                    // 変換しないと実行時の値が Entity 型のままになり、フィールドへのアクセスが必ず失敗する。
+                    // null やコンポーネントを持たない Entity は無効なハンドルになる。
+                    Emit(OpCode::GetComponentEntity, static_cast<uint32_t>(toType), 0, 0, line);
                     return true;
                 }
                 ReportError(line, column,
@@ -3803,6 +3869,28 @@ namespace Una
                 }
             }
 
+            // idx が '(' を指していれば、対応する ')' の次まで進める
+            auto skipParenGroup = [&tokens](size_t& idx) {
+                if (idx >= tokens.size() || tokens[idx].Kind != TokenKind::LParen)
+                {
+                    return;
+                }
+                int parenDepth = 1;
+                ++idx;
+                while (idx < tokens.size() && parenDepth > 0)
+                {
+                    if (tokens[idx].Kind == TokenKind::LParen)
+                    {
+                        ++parenDepth;
+                    }
+                    else if (tokens[idx].Kind == TokenKind::RParen)
+                    {
+                        --parenDepth;
+                    }
+                    ++idx;
+                }
+            };
+
             // Lookup variable and optional member chain (`entity.GetComponent<Transform>()` or `tr.Position`)
             ValueType currentType = ValueType::Void;
             for (int i = static_cast<int>(activeSymbols.size()) - 1; i >= 0; --i)
@@ -3815,6 +3903,22 @@ namespace Una
             }
 
             size_t idx = startIdx + 1;
+
+            // ユーザー定義関数の呼び出し（`FindCamera().Position` など）は戻り値型から辿る
+            const bool isCall = idx < tokens.size() && tokens[idx].Kind == TokenKind::LParen;
+            if (currentType == ValueType::Void && isCall)
+            {
+                for (const auto& symbol : activeSymbols)
+                {
+                    if (symbol.Info.IsFunction && symbol.Info.Name == first.Text)
+                    {
+                        currentType = symbol.Info.Type;
+                        skipParenGroup(idx);
+                        break;
+                    }
+                }
+            }
+
             while (currentType != ValueType::Void && idx + 1 < tokens.size() && tokens[idx].Kind == TokenKind::Dot &&
                    tokens[idx + 1].Kind == TokenKind::Identifier)
             {
@@ -3839,23 +3943,7 @@ namespace Una
                 if (!methods.empty())
                 {
                     currentType = methods[0]->ReturnType;
-                    if (idx < tokens.size() && tokens[idx].Kind == TokenKind::LParen)
-                    {
-                        int parenDepth = 1;
-                        ++idx;
-                        while (idx < tokens.size() && parenDepth > 0)
-                        {
-                            if (tokens[idx].Kind == TokenKind::LParen)
-                            {
-                                ++parenDepth;
-                            }
-                            else if (tokens[idx].Kind == TokenKind::RParen)
-                            {
-                                --parenDepth;
-                            }
-                            ++idx;
-                        }
-                    }
+                    skipParenGroup(idx);
                     continue;
                 }
                 break;
@@ -3967,6 +4055,27 @@ namespace Una
                 outActive.push_back({std::move(varInfo), targetDepth});
                 ++i;
             }
+        }
+    }
+
+    const char* GetContactCallbackName(ContactCallback callback)
+    {
+        switch (callback)
+        {
+            case ContactCallback::CollisionEnter:
+                return "OnCollisionEnter";
+            case ContactCallback::CollisionStay:
+                return "OnCollisionStay";
+            case ContactCallback::CollisionExit:
+                return "OnCollisionExit";
+            case ContactCallback::TriggerEnter:
+                return "OnTriggerEnter";
+            case ContactCallback::TriggerStay:
+                return "OnTriggerStay";
+            case ContactCallback::TriggerExit:
+                return "OnTriggerExit";
+            default:
+                return "";
         }
     }
 

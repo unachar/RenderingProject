@@ -2,6 +2,8 @@
 <Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
   <PropertyGroup>
     <RenderRoot>$(MSBuildProjectDirectory)\</RenderRoot>
+    <!-- C++ の Unity ビルド（.cpp を最大 8 個ずつまとめる）。除外ファイルは config\msbuild\UnityBuild.targets。 -->
+    <EnableUnitySupport Condition="'$(EnableUnitySupport)' == ''">true</EnableUnitySupport>
     <DirectXShaderCompilerPackageVersion>1.10.2605.37-preview</DirectXShaderCompilerPackageVersion>
     <DirectXShaderCompilerPackageRoot>$(RenderRoot)packages\Microsoft.Direct3D.DXC.$(DirectXShaderCompilerPackageVersion)\</DirectXShaderCompilerPackageRoot>
     <SlangVersion>2026.23</SlangVersion>

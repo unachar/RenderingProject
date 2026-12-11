@@ -1452,6 +1452,25 @@ namespace
             drawInsertableRow("void OnDestroy()", "void OnDestroy()\n{\n    \n}\n", "再生停止時に実行されます");
         }
 
+        if (ImGui::CollapsingHeader("物理コールバック (Unity風)", ImGuiTreeNodeFlags_DefaultOpen))
+        {
+            drawInsertableRow("void OnFixedUpdate(float dt)", "void OnFixedUpdate(float dt)\n{\n    \n}\n",
+                              "物理の固定ステップごとに実行されます（Unity の FixedUpdate）");
+            drawInsertableRow("void OnCollisionEnter(...)",
+                              "void OnCollisionEnter(Entity other, float3 point, float3 normal)\n{\n    \n}\n",
+                              "ぶつかり始めたときに実行されます（normal は相手から自分へ向かう向き）");
+            drawInsertableRow("void OnCollisionStay(Entity other)",
+                              "void OnCollisionStay(Entity other)\n{\n    \n}\n", "ぶつかっている間、毎ステップ実行されます");
+            drawInsertableRow("void OnCollisionExit(Entity other)",
+                              "void OnCollisionExit(Entity other)\n{\n    \n}\n", "離れたときに実行されます");
+            drawInsertableRow("void OnTriggerEnter(Entity other)", "void OnTriggerEnter(Entity other)\n{\n    \n}\n",
+                              "Is Trigger のコライダーと重なり始めたときに実行されます");
+            drawInsertableRow("void OnTriggerStay(Entity other)", "void OnTriggerStay(Entity other)\n{\n    \n}\n",
+                              "Is Trigger のコライダーと重なっている間、毎ステップ実行されます");
+            drawInsertableRow("void OnTriggerExit(Entity other)", "void OnTriggerExit(Entity other)\n{\n    \n}\n",
+                              "Is Trigger のコライダーとの重なりが終わったときに実行されます");
+        }
+
         if (ImGui::CollapsingHeader("コンポーネント取得 (Verse/Unity風)", ImGuiTreeNodeFlags_DefaultOpen))
         {
             drawInsertableRow("if (auto tr = GetComponent<Transform>())",

@@ -75,6 +75,14 @@ namespace Una::Blueprint
         EventBeginPlay,
         EventTick,
         EventEndPlay,
+        // 物理イベント（UNA の OnFixedUpdate / OnCollision 系 / OnTrigger 系）
+        EventPhysicsTick,
+        EventHit,
+        EventHitStay,
+        EventHitEnd,
+        EventBeginOverlap,
+        EventOverlapStay,
+        EventEndOverlap,
         CustomEvent,
         CallCustomEvent,
         InputKeyEvent,
@@ -317,6 +325,8 @@ namespace Una::Blueprint
     std::string NodeTitle(const Asset& asset, const Node& node);
     NodeStyle GetNodeStyle(const Node& node);
     bool IsPureNode(const Node& node); // 実行ピンを持たない
+    // グラフに 1 つだけ置けるイベント（BeginPlay / Tick / EndPlay / 物理イベント）。UE と同じ
+    bool IsSingletonEvent(NodeOp op);
     // 2 つのピンをつなげるか。つなげない理由を outReason に返す
     bool CanConnect(const Graph& graph, uint32_t outputPin, uint32_t inputPin, std::string& outReason);
     // つなぐ（Exec 出力 / データ入力は 1 本だけなので、古いリンクは外す）。Wildcard はこのとき型が決まる

@@ -1,4 +1,5 @@
 #include "pch.h"
+#include "dxccompiler.h"
 #include "gpumemorybudget.h"
 #include "raytracing.h"
 #include "editorvisibility.h"

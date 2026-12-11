@@ -744,9 +744,7 @@ namespace
             {
                 continue;
             }
-            if ((def.Op == BP::NodeOp::EventBeginPlay || def.Op == BP::NodeOp::EventTick ||
-                 def.Op == BP::NodeOp::EventEndPlay) &&
-                hasNode(def.Key))
+            if (BP::IsSingletonEvent(def.Op) && hasNode(def.Key))
             {
                 continue; // UE と同じく、同じイベントは 1 つだけ
             }
@@ -2443,7 +2441,7 @@ namespace
                 const bool exists = std::any_of(graph.Nodes.begin(), graph.Nodes.end(),
                                                 [&](const BP::Node& n) { return n.Key == nodeKey; });
                 if (def && !(graph.Kind == BP::GraphKind::Function && def->EventGraphOnly) &&
-                    !(def->Op == BP::NodeOp::EventBeginPlay && exists))
+                    !(BP::IsSingletonEvent(def->Op) && exists))
                 {
                     AddNodeAt(graph, nodeKey, mouseCanvas);
                 }

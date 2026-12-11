@@ -2,7 +2,16 @@
 <Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
   <PropertyGroup Condition="'$(Platform)' == 'x64'">
     <EnableParallelShaderBuild Condition="'$(EnableParallelShaderBuild)' == ''">true</EnableParallelShaderBuild>
+    <!-- FXC はファイルごとに 1 スレッドしか使わないので、論理コア数まで並列にする（固定の 4 では 16 コアの 1/4 しか使えない）。 -->
+    <ParallelFxcJobs Condition="'$(ParallelFxcJobs)' == '' and '$(NUMBER_OF_PROCESSORS)' != ''">$(NUMBER_OF_PROCESSORS)</ParallelFxcJobs>
     <ParallelFxcJobs Condition="'$(ParallelFxcJobs)' == ''">4</ParallelFxcJobs>
+    <!-- C++ のコンパイルを、シェーダー（DXC / FXC）のコンパイルと同時に走らせる（false で従来どおり順番に実行）。 -->
+    <OverlapShaderAndCppBuild Condition="'$(OverlapShaderAndCppBuild)' == ''">true</OverlapShaderAndCppBuild>
+    <!-- 起動時に使うシェーダーをビルド中にコンパイルしておく（false で無効）。 -->
+    <CookRuntimeShaders Condition="'$(CookRuntimeShaders)' == ''">true</CookRuntimeShaders>
+    <_ShaderCookManifest>$(RenderRoot)Data\Cache\Shaders\startup-warmup.manifest</_ShaderCookManifest>
+    <!-- この exe がシェーダーのクック（cook-shaders 引数）に対応していることを示す印。対応前の exe を実行するとエディターが開いてビルドが止まるため。 -->
+    <_ShaderCookCapableMarker>$(OutDir)shader-cook.capable</_ShaderCookCapableMarker>
   </PropertyGroup>
   <Target Name="ConfigureParallelFxc" BeforeTargets="FxCompile"
           Condition="'$(Platform)' == 'x64' and '$(EnableParallelShaderBuild)' == 'true'">
@@ -164,4 +173,72 @@
   </Target>
   <Target Name="CompileRequestedProjectShader" DependsOnTargets="$(_RequestedShaderTarget)"
           Condition="'$(_RequestedShaderTarget)' != ''" />
+
+  <!--
+    シェーダーと C++ の同時ビルド。
+    以前はシェーダー（DXC 約 45 秒 + FXC 約 50 秒）がすべて ClCompile の前に順番に走り、その間 C++ は待っていた。
+    シェーダーの出力は .cso だけで C++ はそれに依存しないので、C++ のコンパイル（ClCompile）と FXC を
+    別のプロジェクトインスタンスに切り出し、DXC のシェーダーと一緒に BuildInParallel で同時に走らせる。
+    C++ / FXC のインスタンスには _SkipShaderBuild=true を渡し、ClCompile / FxCompile の前に付いている
+    シェーダーのターゲットを二重に走らせないようにする。
+    このインスタンス（本体）が後で FxCompile / ClCompile を通るときは、tlog と Inputs/Outputs により最新と判定されて何もしない。
+  -->
+  <ItemGroup Condition="'$(Platform)' == 'x64' and '$(_RequestedShaderTarget)' == ''">
+    <_OverlappedBuildPart Include="$(MSBuildProjectFullPath)">
+      <AdditionalProperties>_RequestedShaderTarget=CompileCppForOverlappedBuild;_SkipShaderBuild=true</AdditionalProperties>
+    </_OverlappedBuildPart>
+    <_OverlappedBuildPart Include="$(MSBuildProjectFullPath)">
+      <AdditionalProperties>_RequestedShaderTarget=FxCompile;_SkipShaderBuild=true</AdditionalProperties>
+    </_OverlappedBuildPart>
+  </ItemGroup>
+  <Target Name="CompileShadersAndCppInParallel"
+          DependsOnTargets="GenerateProceduralGradient;GenerateRayShadowDifferentials"
+          BeforeTargets="CompileMaterialShaders;FxCompile;CompileProjectShadersInParallel;ClCompile"
+          Condition="'$(Platform)' == 'x64' and '$(EnableParallelShaderBuild)' == 'true' and '$(OverlapShaderAndCppBuild)' == 'true' and '$(_RequestedShaderTarget)' == '' and '@(SelectedFiles)' == '' and $(MSBuildNodeCount) &gt; 1">
+    <PropertyGroup>
+      <_CookShadersBeforeLink Condition="'$(CookRuntimeShaders)' == 'true' and Exists('$(TargetPath)') and Exists('$(_ShaderCookCapableMarker)') and Exists('$(_ShaderCookManifest)')">true</_CookShadersBeforeLink>
+    </PropertyGroup>
+    <ItemGroup>
+      <!-- 前回ビルドした exe でシェーダーをクックする（C++ と同時に走らせる）。キャッシュのキーは C++ の変更に依存しない。 -->
+      <_ShaderCookPart Include="$(MSBuildProjectFullPath)" Condition="'$(_CookShadersBeforeLink)' == 'true'">
+        <AdditionalProperties>_RequestedShaderTarget=CookRuntimeShadersWithPreviousBuild;_SkipShaderBuild=true</AdditionalProperties>
+      </_ShaderCookPart>
+    </ItemGroup>
+    <!-- C++ を先頭に置き、最初に空いたノードで始まるようにする（最も長くかかるため）。 -->
+    <MSBuild Projects="@(_OverlappedBuildPart);@(_ShaderCookPart);@(_ParallelShaderProject)" Targets="CompileRequestedProjectShader" BuildInParallel="true" />
+  </Target>
+  <Target Name="CompileCppForOverlappedBuild" DependsOnTargets="PrepareForBuild;_ClCompile"
+          Condition="'$(_RequestedShaderTarget)' == 'CompileCppForOverlappedBuild'" />
+
+  <!--
+    起動時のシェーダーのクック（UE の Shader Cook と同じ考え方）。
+    前回の起動が記録したマニフェスト（Data/Cache/Shaders/startup-warmup.manifest）の要求を
+    DirectX12.exe（cook-shaders 引数）でディスクキャッシュへコンパイルしておき、シェーダーを変えた後の初回起動を速くする。
+    失敗してもビルドは止めない（キャッシュに無ければ起動時にコンパイルされるだけ）。ログは Data/Logs/shader_cook_log.txt。
+  -->
+  <Target Name="CookRuntimeShadersWithPreviousBuild"
+          Condition="'$(_RequestedShaderTarget)' == 'CookRuntimeShadersWithPreviousBuild'">
+    <Message Importance="high" Text="シェーダーのクック（前回の exe、C++ と並行）: $(TargetPath)" />
+    <!-- DirectX12.exe は GUI アプリなので、start /wait で終了を待つ（待たないとリンクが exe を上書きできない）。 -->
+    <Exec Command="start &quot;&quot; /wait &quot;$(TargetPath)&quot; --cook-shaders" ContinueOnError="true" />
+  </Target>
+  <!-- exe が無かった（クリーンビルド直後など）ためにビルド中にクックできなかったときは、リンク後に新しい exe でクックする。 -->
+  <Target Name="CookRuntimeShadersAfterLink" AfterTargets="Build"
+          Condition="'$(Platform)' == 'x64' and '$(CookRuntimeShaders)' == 'true' and '$(_RequestedShaderTarget)' == '' and '$(_CookShadersBeforeLink)' != 'true' and Exists('$(_ShaderCookManifest)')">
+    <Message Importance="high" Text="シェーダーのクック（リンク後）: $(TargetPath)" />
+    <!-- DirectX12.exe は GUI アプリなので、start /wait で終了を待つ（待たないとリンクが exe を上書きできない）。 -->
+    <Exec Command="start &quot;&quot; /wait &quot;$(TargetPath)&quot; --cook-shaders" ContinueOnError="true" />
+  </Target>
+  <!--
+    クックした exe はリンクの前に終了しているが、メモリが逼迫しているとプロセスの後始末に時間がかかり、
+    exe がまだ開かれたままで LNK1104 になることがあった。書き込めるようになるまで（最大 30 秒）待つ。
+  -->
+  <Target Name="WaitForShaderCookExit" BeforeTargets="Link"
+          Condition="'$(_CookShadersBeforeLink)' == 'true' and '$(_RequestedShaderTarget)' == '' and Exists('$(TargetPath)')">
+    <Exec Command="powershell -NoProfile -NonInteractive -Command &quot;for ($i = 0; $i -lt 60; $i++) { try { [IO.File]::Open('$(TargetPath)', 'Open', 'ReadWrite', 'None').Close(); exit 0 } catch { Start-Sleep -Milliseconds 500 } }; exit 0&quot;" />
+  </Target>
+  <Target Name="MarkShaderCookCapable" AfterTargets="Build"
+          Condition="'$(Platform)' == 'x64' and '$(_RequestedShaderTarget)' == '' and Exists('$(TargetPath)')">
+    <Touch Files="$(_ShaderCookCapableMarker)" AlwaysCreate="true" />
+  </Target>
 </Project>

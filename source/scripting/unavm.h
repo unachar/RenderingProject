@@ -3,6 +3,7 @@
 #include "unatypes.h"
 #include "unacompiler.h"
 #include "ecs.h"
+#include <DirectXMath.h>
 #include <cstdint>
 #include <deque>
 #include <memory>
@@ -87,6 +88,11 @@ namespace Una
         static bool InvokeOnStart(ScriptRuntimeInstance& instance, EntityID entity);
         static bool InvokeOnUpdate(ScriptRuntimeInstance& instance, EntityID entity, float deltaTime);
         static bool InvokeOnDestroy(ScriptRuntimeInstance& instance, EntityID entity);
+        static bool InvokeOnFixedUpdate(ScriptRuntimeInstance& instance, EntityID entity, float fixedDeltaTime);
+        // OnCollisionEnter などを呼ぶ。normal は相手から自分へ向かう（自分を押し出す向き）
+        static bool InvokeContactCallback(ScriptRuntimeInstance& instance, EntityID entity, ContactCallback callback,
+                                          EntityID other, const DirectX::XMFLOAT3& point,
+                                          const DirectX::XMFLOAT3& normal);
 
         static bool ExecuteFunction(ScriptRuntimeInstance& instance, EntityID selfEntity, int32_t functionIndex,
                                     const Value* args, size_t argCount, Value* outReturnValue = nullptr);

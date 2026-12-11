@@ -1130,6 +1130,44 @@ namespace Una
         return ExecuteFunction(instance, entity, instance.Program->OnDestroyFunctionIndex, nullptr, 0, nullptr);
     }
 
+    bool VirtualMachine::InvokeOnFixedUpdate(ScriptRuntimeInstance& instance, EntityID entity, float fixedDeltaTime)
+    {
+        if (!instance.Program || instance.HasCompileError || instance.HasRuntimeError)
+        {
+            return false;
+        }
+        if (instance.Program->OnFixedUpdateFunctionIndex < 0)
+        {
+            return true;
+        }
+        if (instance.Program->OnFixedUpdateTakesDeltaTime)
+        {
+            const Value dtArg = Value::MakeFloat(fixedDeltaTime);
+            return ExecuteFunction(instance, entity, instance.Program->OnFixedUpdateFunctionIndex, &dtArg, 1,
+                                   nullptr);
+        }
+        return ExecuteFunction(instance, entity, instance.Program->OnFixedUpdateFunctionIndex, nullptr, 0, nullptr);
+    }
+
+    bool VirtualMachine::InvokeContactCallback(ScriptRuntimeInstance& instance, EntityID entity,
+                                               ContactCallback callback, EntityID other, const XMFLOAT3& point,
+                                               const XMFLOAT3& normal)
+    {
+        if (!instance.Program || instance.HasCompileError || instance.HasRuntimeError)
+        {
+            return false;
+        }
+        const ContactCallbackEntry& entry = instance.Program->GetContactCallback(callback);
+        if (entry.FunctionIndex < 0)
+        {
+            return true;
+        }
+        // 引数は宣言された数だけ渡す：(other)、(other, point, normal)
+        const Value args[3] = {Value::MakeEntity(other), Value::MakeFloat3(point.x, point.y, point.z),
+                               Value::MakeFloat3(normal.x, normal.y, normal.z)};
+        return ExecuteFunction(instance, entity, entry.FunctionIndex, args, entry.ArgumentCount, nullptr);
+    }
+
     bool VirtualMachine::ExecuteFunction(ScriptRuntimeInstance& instance, EntityID selfEntity, int32_t functionIndex,
                                          const Value* args, size_t argCount, Value* outReturnValue)
     {

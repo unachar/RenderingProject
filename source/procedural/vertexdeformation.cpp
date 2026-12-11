@@ -1,4 +1,5 @@
 #include "pch.h"
+#include "dxccompiler.h"
 #include "vertexdeformation.h"
 #include "vertexdeformationmath.h"
 #include "componentmanager.h"

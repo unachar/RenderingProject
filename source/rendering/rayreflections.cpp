@@ -1,4 +1,5 @@
 #include "pch.h"
+#include "dxccompiler.h"
 #include "noisecachebindings.h"
 #include "stbn.h"
 #include "envflags.h"
@@ -27,7 +28,10 @@
 #include "materialmanager.h"
 #include "texturemanager.h"
 #include "../../shader/hlsl/NeuralGiVisibility.hlsli"
+#include <atomic>
+#include <chrono>
 #include <map>
+#include <thread>
 #include <algorithm>
 
 namespace
@@ -273,6 +277,16 @@ namespace
     // 反射とリアルタイム GI が動作しない理由を示す診断情報。
     const char* g_Status = "未初期化";
     string g_LastShaderError;
+    // 対話的な起動では、重い RayReflectionsCS のパイプライン（コンピュート 16 本 + SER）をバックグラウンドで作り、
+    // ウィンドウ表示を待たせない（UE の非同期シェーダーコンパイルと同じ考え方）。準備が済むまでの間、
+    // Execute は false を返し、反射 / Realtime GI はそのフレームだけ無効になる。
+    // 準備中はバックグラウンドのスレッドがパイプラインの各変数・g_Status・g_LastShaderError を書くので、
+    // メインスレッドは g_PipelinesReady が true になるまでそれらに触れない。
+    bool g_AsyncPipelineCreation = false;
+    std::atomic<bool> g_PipelinesReady{true};
+    std::thread g_PipelineBuilder;
+    constexpr const char* kPipelinesPreparingStatus = "シェーダーを準備中（準備でき次第、反射 / Realtime GI を有効化）";
+    bool CreateRadiancePipelines();
     array<FrameResources, kFrames> g_Frames;
     unique_ptr<NrdDenoiser> g_Denoiser, g_GiDenoiser;
     unique_ptr<OptixDenoiser> g_OptixGi, g_OptixReflections;
@@ -1036,59 +1050,113 @@ bool RayReflections::Initialize(ID3D12Device* device, ID3D12DescriptorHeap* engi
         WriteGraphicsLog("DXR reflection root signature failed: %s\n", g_LastShaderError.c_str());
         return false;
     }
-    auto compile = [&](const char* entry, ComPtr<ID3D12PipelineState>& pipeline) {
-        return CompileRadiancePipeline(entry, pipeline);
-    };
-    // 必須パイプラインを先に解決する。任意の放射輝度キャッシュと ReSTIR は失敗時に自身だけを無効化する。
-    // 以前はその失敗で Compose / ComposeDiffuse も省略され、TraceDiffuse が動いているのに
-    // NRD 経路に null パイプラインがバインドされたままになっていた。
-    compile("CaptureAdaptiveGuide", g_AdaptiveCapture);
-    const bool required =
-        compile("main", g_Trace) && compile("TraceDiffuse", g_GiTrace) && compile("FilterDiffuse", g_GiFilter) &&
-        (!NrdDenoiser::IsCompiled() || (compile("Compose", g_Compose) && compile("ComposeDiffuse", g_GiCompose)));
-    if (!required)
+    if (!g_AsyncPipelineCreation)
     {
-        g_Trace.Reset();
-        g_GiTrace.Reset();
-        g_GiFilter.Reset();
-        g_Compose.Reset();
-        g_GiCompose.Reset();
-        g_Status = "RayReflectionsCS のコンパイル失敗（反射 / Realtime GI 無効）。ログを確認してください";
-        return false;
+        return CreateRadiancePipelines();
     }
-    // 任意：失敗してもコンピュート版の g_Trace で続行する。
-    CreateSerTracePipeline();
-    if (!compile("ResolveRadianceCache", g_CacheResolve) || !compile("ClearRadianceCache", g_CacheClear))
+    // 前回の作成がまだ続いていれば終わるのを待つ（実行中の std::thread への代入は std::terminate になる）。
+    if (g_PipelineBuilder.joinable())
     {
-        g_CacheResolve.Reset();
-        g_CacheClear.Reset();
-        g_Cache = {};
-        WriteGraphicsLog("Realtime GI radiance cache unavailable; continuing without it\n");
+        g_PipelineBuilder.join();
     }
-    if (!compile("ReSTIRTemporal", g_ReSTIRTemporal) || !compile("ReSTIRSpatial", g_ReSTIRSpatial))
-    {
-        g_ReSTIRTemporal.Reset();
-        g_ReSTIRSpatial.Reset();
-        WriteGraphicsLog("ReSTIR GI unavailable; continuing without it\n");
-    }
-    if (!compile("LumenBuildBounds", g_LumenBounds) || !compile("LumenCapture", g_LumenCapture) ||
-        !compile("LumenClear", g_LumenClear) || !compile("LumenUpdateLighting", g_LumenLighting) ||
-        !compile("LumenTraceProbes", g_LumenGather))
-    {
-        g_LumenBounds.Reset();
-        WriteGraphicsLog("Lumen GI unavailable: %s\n", g_LastShaderError.c_str());
-    }
-    g_Status = "準備完了";
+    g_Status = kPipelinesPreparingStatus;
+    g_PipelinesReady.store(false, std::memory_order_release);
+    g_PipelineBuilder = std::thread([] {
+        const auto startTime = std::chrono::steady_clock::now();
+        const bool created = CreateRadiancePipelines();
+        const double seconds =
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - startTime).count();
+        if (created)
+        {
+            WriteGraphicsLog("DXR reflections/GI: background pipeline creation finished (%.1f s)\n", seconds);
+        }
+        else
+        {
+            WriteGraphicsLog("DXR reflections/GI: background pipeline creation failed (%.1f s)\n", seconds);
+        }
+        g_PipelinesReady.store(true, std::memory_order_release);
+    });
     return true;
+}
+
+namespace
+{
+    // RayReflectionsCS の全パイプラインを作る（Initialize から直接、またはバックグラウンドのスレッドで呼ぶ）。
+    // 必須のパイプラインが作れなければ false。
+    bool CreateRadiancePipelines()
+    {
+        auto compile = [&](const char* entry, ComPtr<ID3D12PipelineState>& pipeline) {
+            return CompileRadiancePipeline(entry, pipeline);
+        };
+        // 必須パイプラインを先に解決する。任意の放射輝度キャッシュと ReSTIR は失敗時に自身だけを無効化する。
+        // 以前はその失敗で Compose / ComposeDiffuse も省略され、TraceDiffuse が動いているのに
+        // NRD 経路に null パイプラインがバインドされたままになっていた。
+        compile("CaptureAdaptiveGuide", g_AdaptiveCapture);
+        const bool required =
+            compile("main", g_Trace) && compile("TraceDiffuse", g_GiTrace) && compile("FilterDiffuse", g_GiFilter) &&
+            (!NrdDenoiser::IsCompiled() || (compile("Compose", g_Compose) && compile("ComposeDiffuse", g_GiCompose)));
+        if (!required)
+        {
+            g_Trace.Reset();
+            g_GiTrace.Reset();
+            g_GiFilter.Reset();
+            g_Compose.Reset();
+            g_GiCompose.Reset();
+            g_Status = "RayReflectionsCS のコンパイル失敗（反射 / Realtime GI 無効）。ログを確認してください";
+            return false;
+        }
+        // 任意：失敗してもコンピュート版の g_Trace で続行する。
+        CreateSerTracePipeline();
+        if (!compile("ResolveRadianceCache", g_CacheResolve) || !compile("ClearRadianceCache", g_CacheClear))
+        {
+            g_CacheResolve.Reset();
+            g_CacheClear.Reset();
+            g_Cache = {};
+            WriteGraphicsLog("Realtime GI radiance cache unavailable; continuing without it\n");
+        }
+        if (!compile("ReSTIRTemporal", g_ReSTIRTemporal) || !compile("ReSTIRSpatial", g_ReSTIRSpatial))
+        {
+            g_ReSTIRTemporal.Reset();
+            g_ReSTIRSpatial.Reset();
+            WriteGraphicsLog("ReSTIR GI unavailable; continuing without it\n");
+        }
+        if (!compile("LumenBuildBounds", g_LumenBounds) || !compile("LumenCapture", g_LumenCapture) ||
+            !compile("LumenClear", g_LumenClear) || !compile("LumenUpdateLighting", g_LumenLighting) ||
+            !compile("LumenTraceProbes", g_LumenGather))
+        {
+            g_LumenBounds.Reset();
+            WriteGraphicsLog("Lumen GI unavailable: %s\n", g_LastShaderError.c_str());
+        }
+        g_Status = "準備完了";
+        return true;
+    }
+} // namespace
+
+void RayReflections::SetAsyncPipelineCreation(bool enabled)
+{
+    g_AsyncPipelineCreation = enabled;
+}
+
+bool RayReflections::ArePipelinesPending()
+{
+    return !g_PipelinesReady.load(std::memory_order_acquire);
 }
 
 const char* RayReflections::GetStatus()
 {
+    if (ArePipelinesPending())
+    {
+        return kPipelinesPreparingStatus;
+    }
     return g_Status;
 }
 
 const char* RayReflections::GetLastShaderError()
 {
+    if (ArePipelinesPending())
+    {
+        return "";
+    }
     return g_LastShaderError.c_str();
 }
 
@@ -1109,6 +1177,11 @@ ID3D12Resource* RayReflections::GetLumenLightingResource()
 
 void RayReflections::Shutdown()
 {
+    // バックグラウンドでのパイプライン作成中なら、終わるのを待ってから解放する（作成中の変数を解放しない）。
+    if (g_PipelineBuilder.joinable())
+    {
+        g_PipelineBuilder.join();
+    }
     g_Lumen.Reset();
     g_LumenBounds.Reset();
     g_LumenCapture.Reset();
@@ -1288,6 +1361,14 @@ bool RayReflections::Execute(ID3D12GraphicsCommandList* commands, ID3D12Resource
     g_Dispatches = 0;
     g_OptixGiActive = g_OptixReflectionActive = false;
     g_GiActive = false;
+    if (ArePipelinesPending())
+    {
+        return false; // バックグラウンドで作成中。g_Status もパイプラインもまだ読まない。
+    }
+    if (g_PipelineBuilder.joinable())
+    {
+        g_PipelineBuilder.join(); // 作成は終わっているので、すぐ戻る
+    }
     if (!g_Trace || !g_GiTrace || !g_GiFilter)
     {
         g_Status = "パイプライン未作成（反射 / Realtime GI 無効）";

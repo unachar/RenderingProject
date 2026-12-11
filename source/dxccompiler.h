@@ -5,12 +5,15 @@
 #include <dxcapi.h>
 #include <wrl.h>
 
+#include <chrono>
 #include <cstring>
 #include <filesystem>
 #include <string>
 #include <vector>
 #include "dxcshadercache.h"
 #include "dxccompilerpolicy.h"
+#include "dxcshaderwarmup.h"
+#include "rendering/graphicslog.h"
 
 #pragma comment(lib, "dxcompiler.lib")
 
@@ -152,6 +155,153 @@ inline bool DxcRuntimeCompilerIsAvailable()
     return SUCCEEDED(GetCompilerState().Status);
 }
 
+// 起動時間の記録（DX12_STARTUP_TIMING=1）用に、引数一式から "-E" と "-T" の値を取り出す。
+inline wstring DxcArgumentValue(const vector<wstring>& argumentStorage, const wchar_t* option)
+{
+    for (size_t i = 0; i + 1 < argumentStorage.size(); ++i)
+    {
+        if (argumentStorage[i] == option)
+        {
+            return argumentStorage[i + 1];
+        }
+    }
+    return {};
+}
+
+// argumentStorage[0] はソースファイル名。DXC ディスクキャッシュ（DxcShaderCache）を引き、
+// 無ければコンパイルして保存する。スレッドごとのコンパイラを使うので、どのスレッドからでも呼べる。
+inline HRESULT DxcCompileWithArguments(const vector<wstring>& argumentStorage, ID3DBlob** code,
+                                       ID3DBlob** errorMessages)
+{
+    // 起動時のローディング画面が「裏でコンパイル中か」を判定できるよう、実行中の数を数える。
+    struct CompileInFlightScope
+    {
+        CompileInFlightScope()
+        {
+            DxcShaderWarmup::BeginCompile();
+        }
+        ~CompileInFlightScope()
+        {
+            DxcShaderWarmup::EndCompile();
+        }
+    } inFlight;
+    if (code)
+    {
+        *code = nullptr;
+    }
+    if (errorMessages)
+    {
+        *errorMessages = nullptr;
+    }
+    if (argumentStorage.empty() || !code)
+    {
+        SetDiagnosticBlob("DXC: invalid compile arguments.\n", errorMessages);
+        return E_INVALIDARG;
+    }
+
+    CompilerState& state = GetCompilerState();
+    if (FAILED(state.Status) || !state.Utils || !state.Compiler || !state.IncludeHandler)
+    {
+        SetDiagnosticBlob("DXC: failed to initialize IDxcUtils/IDxcCompiler3.\n", errorMessages);
+        return FAILED(state.Status) ? state.Status : E_FAIL;
+    }
+
+    const auto startTime = chrono::steady_clock::now();
+    auto logTiming = [&](const char* outcome) {
+        if (IsStartupTimingEnabled())
+        {
+            const double milliseconds =
+                chrono::duration<double, milli>(chrono::steady_clock::now() - startTime).count();
+            WriteGraphicsLog("DXC %s %.1f ms %ls %ls %ls\n", outcome, milliseconds, argumentStorage.front().c_str(),
+                             DxcArgumentValue(argumentStorage, L"-E").c_str(),
+                             DxcArgumentValue(argumentStorage, L"-T").c_str());
+        }
+    };
+
+    ComPtr<IDxcBlobEncoding> source;
+    HRESULT result = state.Utils->LoadFile(argumentStorage.front().c_str(), nullptr, &source);
+    if (FAILED(result) || !source)
+    {
+        SetDiagnosticBlob("DXC: failed to load the HLSL source file.\n", errorMessages);
+        return FAILED(result) ? result : E_FAIL;
+    }
+
+    DxcBuffer sourceBuffer{};
+    sourceBuffer.Ptr = source->GetBufferPointer();
+    sourceBuffer.Size = source->GetBufferSize();
+    sourceBuffer.Encoding = DXC_CP_UTF8;
+
+    BOOL encodingKnown = FALSE;
+    UINT32 codePage = DXC_CP_UTF8;
+    if (SUCCEEDED(source->GetEncoding(&encodingKnown, &codePage)) && encodingKnown)
+    {
+        sourceBuffer.Encoding = codePage;
+    }
+
+    vector<LPCWSTR> arguments;
+    arguments.reserve(argumentStorage.size());
+    for (const wstring& argument : argumentStorage)
+    {
+        arguments.push_back(argument.c_str());
+    }
+
+    const auto cachePath =
+        DxcShaderCache::CachePath(state.Compiler.Get(), state.IncludeHandler.Get(), sourceBuffer, arguments);
+    vector<char> cachedObject;
+    string cachedDiagnostics;
+    if (DxcShaderCache::Load(cachePath, cachedObject, cachedDiagnostics))
+    {
+        SetDiagnosticBlob(cachedDiagnostics, errorMessages);
+        logTiming("cache-hit");
+        return CreateLegacyBlob(cachedObject.data(), cachedObject.size(), code);
+    }
+
+    ComPtr<IDxcResult> compileResult;
+    result = state.Compiler->Compile(&sourceBuffer, arguments.data(), static_cast<UINT32>(arguments.size()),
+                                     state.IncludeHandler.Get(), IID_PPV_ARGS(&compileResult));
+    if (FAILED(result) || !compileResult)
+    {
+        SetDiagnosticBlob("DXC: IDxcCompiler3::Compile failed.\n", errorMessages);
+        return FAILED(result) ? result : E_FAIL;
+    }
+
+    string diagnostics;
+    ComPtr<IDxcBlobUtf8> diagnosticsBlob;
+    if (SUCCEEDED(compileResult->GetOutput(DXC_OUT_ERRORS, IID_PPV_ARGS(&diagnosticsBlob), nullptr)) &&
+        diagnosticsBlob && diagnosticsBlob->GetStringLength() > 0)
+    {
+        diagnostics.assign(diagnosticsBlob->GetStringPointer(), diagnosticsBlob->GetStringLength());
+    }
+    SetDiagnosticBlob(diagnostics, errorMessages);
+
+    HRESULT compileStatus = E_FAIL;
+    result = compileResult->GetStatus(&compileStatus);
+    if (FAILED(result))
+    {
+        return result;
+    }
+    if (FAILED(compileStatus))
+    {
+        logTiming("failed");
+        return compileStatus;
+    }
+
+    ComPtr<IDxcBlob> object;
+    result = compileResult->GetOutput(DXC_OUT_OBJECT, IID_PPV_ARGS(&object), nullptr);
+    if (FAILED(result) || !object)
+    {
+        if (diagnostics.empty())
+        {
+            SetDiagnosticBlob("DXC: compilation succeeded but no DXIL object was produced.\n", errorMessages);
+        }
+        return FAILED(result) ? result : E_FAIL;
+    }
+
+    DxcShaderCache::Store(cachePath, object->GetBufferPointer(), object->GetBufferSize(), diagnostics);
+    logTiming("compiled");
+    return CreateLegacyBlob(object->GetBufferPointer(), object->GetBufferSize(), code);
+}
+
 inline HRESULT WINAPI DxcCompileFromFileCompat(LPCWSTR fileName, const D3D_SHADER_MACRO* defines,
                                                ID3DInclude* includeHandler, LPCSTR entryPoint, LPCSTR target,
                                                UINT flags1, UINT, ID3DBlob** code, ID3DBlob** errorMessages)
@@ -176,33 +326,6 @@ inline HRESULT WINAPI DxcCompileFromFileCompat(LPCWSTR fileName, const D3D_SHADE
         SetDiagnosticBlob("DXC: custom ID3DInclude handlers are not supported by the compatibility adapter.\n",
                           errorMessages);
         return E_NOTIMPL;
-    }
-
-    CompilerState& state = GetCompilerState();
-    if (FAILED(state.Status) || !state.Utils || !state.Compiler || !state.IncludeHandler)
-    {
-        SetDiagnosticBlob("DXC: failed to initialize IDxcUtils/IDxcCompiler3.\n", errorMessages);
-        return FAILED(state.Status) ? state.Status : E_FAIL;
-    }
-
-    ComPtr<IDxcBlobEncoding> source;
-    HRESULT result = state.Utils->LoadFile(fileName, nullptr, &source);
-    if (FAILED(result) || !source)
-    {
-        SetDiagnosticBlob("DXC: failed to load the HLSL source file.\n", errorMessages);
-        return FAILED(result) ? result : E_FAIL;
-    }
-
-    DxcBuffer sourceBuffer{};
-    sourceBuffer.Ptr = source->GetBufferPointer();
-    sourceBuffer.Size = source->GetBufferSize();
-    sourceBuffer.Encoding = DXC_CP_UTF8;
-
-    BOOL encodingKnown = FALSE;
-    UINT32 codePage = DXC_CP_UTF8;
-    if (SUCCEEDED(source->GetEncoding(&encodingKnown, &codePage)) && encodingKnown)
-    {
-        sourceBuffer.Encoding = codePage;
     }
 
     const wstring wideEntryPoint = ToWide(entryPoint);
@@ -323,63 +446,18 @@ inline HRESULT WINAPI DxcCompileFromFileCompat(LPCWSTR fileName, const D3D_SHADE
         }
     }
 
-    vector<LPCWSTR> arguments;
-    arguments.reserve(argumentStorage.size());
-    for (const wstring& argument : argumentStorage)
+    // 起動時の先行コンパイル（DxcShaderWarmup）が同じ要求を受け持っていれば、その結果を使う。
+    const uint64_t warmupKey = DxcShaderWarmup::RequestKey(argumentStorage);
+    DxcShaderWarmup::RecordRequest(warmupKey, argumentStorage);
+    HRESULT warmupResult = E_FAIL;
+    if (DxcShaderWarmup::TryTakeResult(warmupKey, code, errorMessages, warmupResult))
     {
-        arguments.push_back(argument.c_str());
+        return warmupResult;
     }
-
-    const auto cachePath =
-        DxcShaderCache::CachePath(state.Compiler.Get(), state.IncludeHandler.Get(), sourceBuffer, arguments);
-    vector<char> cachedObject;
-    string cachedDiagnostics;
-    if (DxcShaderCache::Load(cachePath, cachedObject, cachedDiagnostics))
-    {
-        SetDiagnosticBlob(cachedDiagnostics, errorMessages);
-        return CreateLegacyBlob(cachedObject.data(), cachedObject.size(), code);
-    }
-
-    ComPtr<IDxcResult> compileResult;
-    result = state.Compiler->Compile(&sourceBuffer, arguments.data(), static_cast<UINT32>(arguments.size()),
-                                     state.IncludeHandler.Get(), IID_PPV_ARGS(&compileResult));
-    if (FAILED(result) || !compileResult)
-    {
-        SetDiagnosticBlob("DXC: IDxcCompiler3::Compile failed.\n", errorMessages);
-        return FAILED(result) ? result : E_FAIL;
-    }
-
-    string diagnostics;
-    ComPtr<IDxcBlobUtf8> diagnosticsBlob;
-    if (SUCCEEDED(compileResult->GetOutput(DXC_OUT_ERRORS, IID_PPV_ARGS(&diagnosticsBlob), nullptr)) &&
-        diagnosticsBlob && diagnosticsBlob->GetStringLength() > 0)
-    {
-        diagnostics.assign(diagnosticsBlob->GetStringPointer(), diagnosticsBlob->GetStringLength());
-    }
-    SetDiagnosticBlob(diagnostics, errorMessages);
-
-    HRESULT compileStatus = E_FAIL;
-    result = compileResult->GetStatus(&compileStatus);
-    if (FAILED(result))
-    {
-        return result;
-    }
-    if (FAILED(compileStatus))
-    {
-        return compileStatus;
-    }
-
-    ComPtr<IDxcBlob> object;
-    result = compileResult->GetOutput(DXC_OUT_OBJECT, IID_PPV_ARGS(&object), nullptr);
-    if (FAILED(result) || !object)
-    {
-        if (diagnostics.empty())
-        {
-            SetDiagnosticBlob("DXC: compilation succeeded but no DXIL object was produced.\n", errorMessages);
-        }
-        return FAILED(result) ? result : E_FAIL;
-    }
-
-    DxcShaderCache::Store(cachePath, object->GetBufferPointer(), object->GetBufferSize(), diagnostics);
-    return CreateLegacyBlob(object->GetBufferPointer(), object->GetBufferSize(), code);
+    return DxcCompileWithArguments(argumentStorage, code, errorMessages);
 }
+
+// 既存のコードの D3DCompileFromFile を DXC 経由（キャッシュ・先行コンパイル付き）に置き換える。
+#if defined(RENDERINGPROJECT_USE_DXC) && RENDERINGPROJECT_USE_DXC
+#define D3DCompileFromFile DxcCompileFromFileCompat
+#endif

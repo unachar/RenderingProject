@@ -5,6 +5,8 @@
 #include "pmxphysicsdata.h"
 #include "ecs.h"
 #include <array>
+#include <functional>
+#include <map>
 #include <memory>
 #include <unordered_map>
 #include <vector>
@@ -20,6 +22,39 @@ struct PhysicsSettings
 
 class AnimationModelResource;
 struct TransformComponent;
+
+// エンティティのコライダーが、ワールドでどの位置・向き・大きさになるか。
+// 物理ボディの作成とエディターのギズモ描画が同じ計算を使うためのもの。
+struct PhysicsColliderGeometry
+{
+    PhysicsShape Shape = PhysicsShape::Box;
+    DirectX::XMFLOAT3 Center = {0.0f, 0.0f, 0.0f};        // ワールド座標（Collider Center を反映済み）
+    DirectX::XMFLOAT4 Rotation = {0.0f, 0.0f, 0.0f, 1.0f}; // ワールドの回転（クォータニオン）
+    DirectX::XMFLOAT3 HalfExtent = {0.5f, 0.5f, 0.5f};     // Box（Mesh のフォールバックも）
+    float Radius = 0.5f;                                   // Sphere / Capsule
+    float Height = 1.0f;                                   // Capsule の円柱部分の長さ（半球は含まない）
+    DirectX::XMFLOAT3 Scale = {1.0f, 1.0f, 1.0f};          // Transform の拡縮の絶対値（Mesh の頂点に掛ける）
+};
+
+PhysicsColliderGeometry ComputeColliderGeometry(const PhysicsComponent& physics, const TransformComponent& transform);
+
+// 接触イベント（Unity の OnCollisionEnter / Stay / Exit、OnTriggerEnter / Stay / Exit に対応）
+enum class PhysicsContactPhase : uint8_t
+{
+    Enter = 0, // この固定ステップで接触し始めた
+    Stay = 1,  // 前の固定ステップから接触し続けている
+    Exit = 2,  // この固定ステップで離れた（相手が消えた場合も含む）
+};
+
+struct PhysicsContactEvent
+{
+    PhysicsContactPhase Phase = PhysicsContactPhase::Enter;
+    bool IsTrigger = false;
+    EntityID EntityA = g_kINVALID_ENTITY;
+    EntityID EntityB = g_kINVALID_ENTITY;
+    DirectX::XMFLOAT3 Point = {0.0f, 0.0f, 0.0f};  // Exit では最後に接触していた点
+    DirectX::XMFLOAT3 Normal = {0.0f, 1.0f, 0.0f}; // B から A へ向かう（A を押し出す向き）
+};
 
 class PmxBoneRig
 {
@@ -63,9 +98,23 @@ class PhysicsSystem final : public SystemBase
         PmxBoneRig Rig;
     };
 
+    // 接触中のエンティティの組（小さい番号を先に並べる）と、トリガーかどうか
+    struct ContactPairKey
+    {
+        EntityID First = g_kINVALID_ENTITY;
+        EntityID Second = g_kINVALID_ENTITY;
+        bool IsTrigger = false;
+
+        auto operator<=>(const ContactPairKey&) const = default;
+    };
+
     array<unique_ptr<IPhysicsBackend>, 3> m_Backends{};
     unordered_map<EntityID, EntityBodyRuntime> m_EntityBodies{};
     unordered_map<EntityID, BoneRigRuntime> m_BoneRigs{};
+    map<ContactPairKey, PhysicsContactEvent> m_TouchingPairs{}; // 前の固定ステップで接触していた組
+    vector<PhysicsContactEvent> m_PendingContactEvents{};        // まだスクリプトへ渡していないイベント
+    vector<PhysicsContact> m_ContactScratch{};
+    function<void(float)> m_FixedUpdateListener{};
     PhysicsSettings m_Settings{};
     double m_Accumulator = 0.0;
     uint64_t m_PlaySession = 0;
@@ -83,6 +132,7 @@ class PhysicsSystem final : public SystemBase
     void SynchronizeKinematicBodies();
     void ApplySimulationResults();
     void StepFixed(float fixedDeltaTime);
+    void CollectContactEvents();
 
   public:
     void Init() override;
@@ -130,4 +180,19 @@ class PhysicsSystem final : public SystemBase
                               const DirectX::XMFLOAT3& linearVelocity,
                               const DirectX::XMFLOAT3& angularVelocity);
     void SyncRuntimeBodyTransform(EntityID entity);
+
+    // たまった接触イベントを outEvents へ移す（呼んだ後は空になる）。発生順に並ぶ。
+    void TakeContactEvents(vector<PhysicsContactEvent>& outEvents);
+
+    // 直前の固定ステップで接触しているエンティティの組（エディターの接触点ギズモ用）
+    const map<ContactPairKey, PhysicsContactEvent>& GetTouchingPairs() const
+    {
+        return m_TouchingPairs;
+    }
+
+    // 固定ステップ（物理の 1 ステップ）の直前に毎回呼ばれる関数を登録する。Unity の FixedUpdate に当たる。
+    void SetFixedUpdateListener(function<void(float)> listener)
+    {
+        m_FixedUpdateListener = move(listener);
+    }
 };

@@ -1,4 +1,5 @@
 #include "pch.h"
+#include "dxccompiler.h"
 #include "persistentpsocache.h"
 #include "shaderpipelines.h"
 #include "graphicsdevice.h"
