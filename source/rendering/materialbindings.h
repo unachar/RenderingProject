@@ -26,5 +26,14 @@ class MaterialBindings : protected RendererState
     static void BeginFrame();
     // PBR 定数バッファを作り直したときに呼ぶ（スロットごとの書き込み済みハッシュを捨てる）
     static void ResetPBRSlotCache();
+    // エンティティごとの PBR 定数バッファを初期スロット数で作る（既存のバッファは GPU 完了後に解放する）
+    static bool CreatePBRConstantBuffer();
+
+  private:
+    // 1 フレームあたり requiredSlots スロット以上になるよう PBR 定数バッファを広げる
+    static bool EnsurePBRSlotCapacity(UINT requiredSlots);
+    static bool AllocatePBRConstantBuffer(UINT slotCapacity, ComPtr<ID3D12Resource>& buffer, void*& mapped);
+    static void RetirePBRConstantBuffer();
+    static void ReleaseCompletedPBRConstantBuffers();
 };
 

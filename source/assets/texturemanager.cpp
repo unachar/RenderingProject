@@ -108,6 +108,21 @@ class TextureHeapLifetime final : public IUnknown
 static constexpr GUID g_TextureHeapLifetimeId = {
     0x7be881b2, 0x677d, 0x4c7a, {0x8d, 0xaf, 0x99, 0x57, 0x2c, 0xba, 0x1e, 0x31}};
 
+// Call before a texture's streaming state is replaced. The old resource is no longer streamed,
+// but borrowers of it keep the state alive through TextureHeapLifetime for the backing heaps.
+// Only streaming uploads read the CPU pixel copies, so they can be released immediately.
+static void ReleaseReplacedStreamingPixels(const shared_ptr<TextureStreamingState>& replacedState)
+{
+    if (!replacedState)
+    {
+        return;
+    }
+    for (TextureMipUploadData& mip : replacedState->Mips)
+    {
+        vector<uint8_t>().swap(mip.Pixels);
+    }
+}
+
 static ComPtr<ID3D12CommandAllocator> g_BatchCmdAlloc;
 static ComPtr<ID3D12GraphicsCommandList> g_BatchCmdList;
 static bool g_IsBatchLoading = false;
@@ -481,7 +496,13 @@ ComPtr<ID3D12Resource> LoadReservedTextureToDevice(ID3D12Device* device, const T
             continue;
         }
         auto& destination = streaming->Mips[mip];
-        destination.Pixels.assign(mipImage->pixels, mipImage->pixels + mipImage->slicePitch);
+        // Mips from TailFirstMip onward stay resident in TailHeap and are never evicted or
+        // re-uploaded, so only the streamable mips need a CPU copy of their pixels.
+        const bool streamable = mip < firstResidentMip;
+        if (streamable)
+        {
+            destination.Pixels.assign(mipImage->pixels, mipImage->pixels + mipImage->slicePitch);
+        }
         destination.RowPitch = static_cast<LONG_PTR>(mipImage->rowPitch);
         destination.SlicePitch = static_cast<LONG_PTR>(mipImage->slicePitch);
         if (mip < standardMipCount)
@@ -1940,6 +1961,7 @@ void TextureManager::UpdateStreaming(ID3D12GraphicsCommandList* commandList)
                     continue;
                 }
                 auto& texture = found->second;
+                ReleaseReplacedStreamingPixels(texture.Streaming);
                 texture.Resource = move(replacement);
                 texture.Streaming.reset();
                 texture.CommittedBytes.reset();
@@ -2072,6 +2094,7 @@ void TextureManager::UpdateStreaming(ID3D12GraphicsCommandList* commandList)
                         continue;
                     }
                     resource->SetName(L"MaterialGraphLive");
+                    ReleaseReplacedStreamingPixels(texture.Streaming);
                     texture.Resource = resource; // 古いリソースは GPU アイドル後なので即解放してよい
                     texture.Streaming.reset();
                     texture.CommittedBytes.reset();
@@ -2153,6 +2176,7 @@ void TextureManager::UpdateStreaming(ID3D12GraphicsCommandList* commandList)
                 break;
             }
             const uint64_t previous = allocationBytes(texture);
+            ReleaseReplacedStreamingPixels(texture.Streaming);
             texture.Resource = move(replacement);
             texture.Streaming = move(streaming);
             texture.CommittedBytes.reset();

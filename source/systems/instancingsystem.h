@@ -105,8 +105,6 @@ class InstancingSystem final : public SystemBase
 
     Microsoft::WRL::ComPtr<ID3D12Resource> m_InstanceUpload;
     GpuInstanceInput* m_MappedInstances = nullptr;
-    Microsoft::WRL::ComPtr<ID3D12Resource> m_DirectInstanceUpload;
-    XMFLOAT4X4* m_MappedDirectInstances = nullptr;
     array<vector<XMFLOAT4X4>, 3> m_DirectLodScratch;
     Microsoft::WRL::ComPtr<ID3D12Resource> m_LodInstances[3];
     Microsoft::WRL::ComPtr<ID3D12Resource> m_LodCounts;

@@ -90,6 +90,7 @@ ComPtr<ID3D12Resource> RendererState::m_PBRConstantBuffer;
 UINT8* RendererState::m_pPostProcessCbvDataBegin = nullptr;
 void* RendererState::m_pLightCbvDataBegin = nullptr;
 void* RendererState::m_pPBRCbvDataBegin = nullptr;
+UINT RendererState::m_PBRSlotCapacity = 0;
 RenderMode RendererState::m_RenderMode = RenderMode::DEFERRED;
 RenderMode RendererState::m_PendingRenderMode = RenderMode::DEFERRED;
 bool RendererState::m_HasPendingRenderMode = false;

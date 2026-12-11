@@ -122,6 +122,7 @@ class RendererState
     static UINT8* m_pPostProcessCbvDataBegin;
     static void* m_pLightCbvDataBegin;
     static void* m_pPBRCbvDataBegin;
+    static UINT m_PBRSlotCapacity; // m_PBRConstantBuffer の 1 フレームあたりのスロット数
     static RenderMode m_RenderMode;
     static RenderMode m_PendingRenderMode;
     static bool m_HasPendingRenderMode;
@@ -183,8 +184,11 @@ class RendererState
                                                      10 + 8 * 2 + 1 + 5; // LiveToonStyle(10)、+1：TextureSamplingParams（Mip LOD バイアス）、+5：HeightFogParams0..4
     static constexpr UINT g_kLIGHT_CB_ALIGNED_SIZE = (sizeof(float) * 4 * g_kLIGHT_CB_FLOAT4_COUNT + 255) & ~255;
     static constexpr UINT g_kPBR_CB_ALIGNED_SIZE = (sizeof(float) * 784 + 511) & ~511;
+    // スロット 0 はディファード照明のマテリアル、エンティティごとにスロット entity + 1 を使う。
+    // バッファは 1 フレームあたり g_kPBR_CB_INITIAL_SLOT_COUNT スロットで作り、必要に応じて g_kPBR_CB_SLOT_COUNT まで広げる。
+    // 小さいシーンで最大エンティティ数ぶん（アップロードヒープ約 168 MiB）を確保し続けないため。
     static constexpr UINT g_kPBR_CB_SLOT_COUNT = g_kMAX_ENTITIES + 1;
-    static constexpr UINT g_kPBR_CB_TOTAL_SLOT_COUNT = g_kPBR_CB_SLOT_COUNT * g_kFRAME_COUNT;
+    static constexpr UINT g_kPBR_CB_INITIAL_SLOT_COUNT = 256;
     static constexpr UINT g_kSHADOW_CB_ALIGNED_SIZE = (sizeof(XMMATRIX) + sizeof(float) * 8 + 255) & ~255;
     static constexpr UINT g_kSHADOW_CB_SLOT_COUNT = g_kFRAME_COUNT * g_kMAX_SHADOW_PASSES;
 

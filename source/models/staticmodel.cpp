@@ -1069,6 +1069,7 @@ bool StaticModelResource::LoadObj(const char* fileName, ID3D12Device* device)
     m_Meshes.push_back(move(meshData));
     ModelMapImport::AddMeshes(m_ResourceMap, m_Meshes);
 
+    ReleaseObjParseBuffers();
     return true;
 }
 

@@ -274,6 +274,15 @@ namespace
     std::vector<uint64_t> g_PBRSlotHashes;
     const void* g_PBRSlotHashBase = nullptr;
 
+    // 大きいバッファへ置き換えた PBR 定数バッファ。記録済みの描画が読む可能性があるので、
+    // 置き換え時点で未送信だったサブミットを GPU が完了するまで保持する。
+    struct RetiredPBRConstantBuffer
+    {
+        UINT64 Fence = 0;
+        ComPtr<ID3D12Resource> Buffer;
+    };
+    std::vector<RetiredPBRConstantBuffer> g_RetiredPBRConstantBuffers;
+
     void StorePBRConstants(const void* base, UINT frameSlot, UINT totalSlots, UINT8* dst, const PBRConstants& constants)
     {
         if (g_PBRSlotHashBase != base || g_PBRSlotHashes.size() != totalSlots)
@@ -448,7 +457,7 @@ D3D12_GPU_VIRTUAL_ADDRESS MaterialBindings::GetPBRConstantBufferAddress(UINT slo
         return 0;
     }
     UINT safeSlot;
-    if (slot < g_kPBR_CB_SLOT_COUNT)
+    if (slot < m_PBRSlotCapacity)
     {
         safeSlot = slot;
     }
@@ -456,8 +465,8 @@ D3D12_GPU_VIRTUAL_ADDRESS MaterialBindings::GetPBRConstantBufferAddress(UINT slo
     {
         safeSlot = 0;
     }
-    const UINT frameSlot = GraphicsDevice::GetFrameIndex() * g_kPBR_CB_SLOT_COUNT + safeSlot;
-    return m_PBRConstantBuffer->GetGPUVirtualAddress() + frameSlot * g_kPBR_CB_ALIGNED_SIZE;
+    const UINT frameSlot = GraphicsDevice::GetFrameIndex() * m_PBRSlotCapacity + safeSlot;
+    return m_PBRConstantBuffer->GetGPUVirtualAddress() + UINT64(frameSlot) * g_kPBR_CB_ALIGNED_SIZE;
 }
 
 void MaterialBindings::SetMaterial(const EntityID entityID, const MaterialComponent& material)
@@ -522,10 +531,14 @@ void MaterialBindings::SetMaterial(const EntityID entityID, const MaterialCompon
         return;
     }
 
+    if (!EnsurePBRSlotCapacity(slot + 1))
+    {
+        slot = 0; // スロット範囲外のエンティティと同じ代替
+    }
     const PBRConstants constants = BuildPBRConstantsFromMaterial(material);
-    const UINT frameSlot = GraphicsDevice::GetFrameIndex() * g_kPBR_CB_SLOT_COUNT + slot;
-    auto* dst = static_cast<UINT8*>(m_pPBRCbvDataBegin) + frameSlot * g_kPBR_CB_ALIGNED_SIZE;
-    StorePBRConstants(m_pPBRCbvDataBegin, frameSlot, g_kPBR_CB_TOTAL_SLOT_COUNT, dst, constants);
+    const UINT frameSlot = GraphicsDevice::GetFrameIndex() * m_PBRSlotCapacity + slot;
+    auto* dst = static_cast<UINT8*>(m_pPBRCbvDataBegin) + size_t(frameSlot) * g_kPBR_CB_ALIGNED_SIZE;
+    StorePBRConstants(m_pPBRCbvDataBegin, frameSlot, m_PBRSlotCapacity * g_kFRAME_COUNT, dst, constants);
     m_CommandList->SetGraphicsRootConstantBufferView(3, GetPBRConstantBufferAddress(slot));
 }
 
@@ -705,6 +718,7 @@ void MaterialBindings::BeginFrame()
 {
     // 一時定数のスロットがフレームの先頭で巻き戻るので、使い回しのキャッシュも捨てる。
     g_LastAssetSlotValid = false;
+    ReleaseCompletedPBRConstantBuffers();
 }
 
 void MaterialBindings::ResetPBRSlotCache()
@@ -713,14 +727,113 @@ void MaterialBindings::ResetPBRSlotCache()
     g_PBRSlotHashBase = nullptr;
 }
 
+bool MaterialBindings::AllocatePBRConstantBuffer(UINT slotCapacity, ComPtr<ID3D12Resource>& buffer, void*& mapped)
+{
+    const UINT64 bufferBytes = UINT64(g_kPBR_CB_ALIGNED_SIZE) * slotCapacity * g_kFRAME_COUNT;
+    const auto heap = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_UPLOAD);
+    const auto description = CD3DX12_RESOURCE_DESC::Buffer(bufferBytes);
+    if (FAILED(m_Device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &description,
+                                                 D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&buffer))))
+    {
+        return false;
+    }
+    if (FAILED(buffer->Map(0, nullptr, &mapped)))
+    {
+        buffer.Reset();
+        return false;
+    }
+    buffer->SetName(L"PBR Constants");
+    return true;
+}
+
+void MaterialBindings::RetirePBRConstantBuffer()
+{
+    if (!m_PBRConstantBuffer)
+    {
+        return;
+    }
+    g_RetiredPBRConstantBuffers.push_back({GraphicsDevice::GetPendingSubmissionFence(), m_PBRConstantBuffer});
+    m_PBRConstantBuffer.Reset();
+    m_pPBRCbvDataBegin = nullptr;
+    m_PBRSlotCapacity = 0;
+}
+
+void MaterialBindings::ReleaseCompletedPBRConstantBuffers()
+{
+    const UINT64 completedFence = GraphicsDevice::GetCompletedFence();
+    std::erase_if(g_RetiredPBRConstantBuffers, [completedFence](const RetiredPBRConstantBuffer& retired) {
+        return retired.Fence <= completedFence;
+    });
+}
+
+bool MaterialBindings::CreatePBRConstantBuffer()
+{
+    RetirePBRConstantBuffer();
+
+    ComPtr<ID3D12Resource> buffer;
+    void* mapped = nullptr;
+    if (!AllocatePBRConstantBuffer(g_kPBR_CB_INITIAL_SLOT_COUNT, buffer, mapped))
+    {
+        return false;
+    }
+    m_PBRConstantBuffer = std::move(buffer);
+    m_pPBRCbvDataBegin = mapped;
+    m_PBRSlotCapacity = g_kPBR_CB_INITIAL_SLOT_COUNT;
+    ResetPBRSlotCache(); // 新しいバッファは未書き込みなので、書き込み済みハッシュを捨てる
+    return true;
+}
+
+bool MaterialBindings::EnsurePBRSlotCapacity(UINT requiredSlots)
+{
+    if (requiredSlots <= m_PBRSlotCapacity)
+    {
+        return true;
+    }
+    if (!m_PBRConstantBuffer || requiredSlots > g_kPBR_CB_SLOT_COUNT)
+    {
+        return false;
+    }
+
+    UINT newCapacity = m_PBRSlotCapacity;
+    while (newCapacity < requiredSlots)
+    {
+        newCapacity *= 2;
+    }
+    newCapacity = (std::min)(newCapacity, g_kPBR_CB_SLOT_COUNT);
+
+    ComPtr<ID3D12Resource> newBuffer;
+    void* newMapped = nullptr;
+    if (!AllocatePBRConstantBuffer(newCapacity, newBuffer, newMapped))
+    {
+        return false;
+    }
+
+    // このフレームで書き込み済みのスロット（スロット 0 のディファード照明マテリアルなど）は、
+    // このフレームの後半に新しいバッファ経由で参照されることがあるので、現フレームの領域を引き継ぐ。
+    // 他のフレームの領域は、そのフレームを記録するときに書き直される。
+    const UINT frameIndex = GraphicsDevice::GetFrameIndex();
+    const size_t slotBytes = g_kPBR_CB_ALIGNED_SIZE;
+    const auto* oldFrameRegion =
+        static_cast<const UINT8*>(m_pPBRCbvDataBegin) + size_t(frameIndex) * m_PBRSlotCapacity * slotBytes;
+    auto* newFrameRegion = static_cast<UINT8*>(newMapped) + size_t(frameIndex) * newCapacity * slotBytes;
+    memcpy(newFrameRegion, oldFrameRegion, size_t(m_PBRSlotCapacity) * slotBytes);
+
+    RetirePBRConstantBuffer();
+    m_PBRConstantBuffer = std::move(newBuffer);
+    m_pPBRCbvDataBegin = newMapped;
+    m_PBRSlotCapacity = newCapacity;
+    ResetPBRSlotCache();
+    return true;
+}
+
 void MaterialBindings::UpdateDeferredLightingMaterial()
 {
     if (m_pPBRCbvDataBegin)
     {
         PBRConstants pbrConstants = BuildPBRConstantsFromMaterial(GetDeferredLightingMaterial());
-        const UINT frameSlot = GraphicsDevice::GetFrameIndex() * g_kPBR_CB_SLOT_COUNT;
-        auto* pbrDst = static_cast<UINT8*>(m_pPBRCbvDataBegin) + frameSlot * g_kPBR_CB_ALIGNED_SIZE;
-        StorePBRConstants(m_pPBRCbvDataBegin, frameSlot, g_kPBR_CB_TOTAL_SLOT_COUNT, pbrDst, pbrConstants);
+        const UINT frameSlot = GraphicsDevice::GetFrameIndex() * m_PBRSlotCapacity;
+        auto* pbrDst = static_cast<UINT8*>(m_pPBRCbvDataBegin) + size_t(frameSlot) * g_kPBR_CB_ALIGNED_SIZE;
+        StorePBRConstants(m_pPBRCbvDataBegin, frameSlot, m_PBRSlotCapacity * g_kFRAME_COUNT, pbrDst, pbrConstants);
     }
 }
 

@@ -433,10 +433,8 @@ bool AnimationModelResource::Load(const char* fileName, ID3D12Device* device, bo
     }
     m_MorphSourceMeshes = triangleMeshes;
     m_Meshes.resize(triangleMeshes.size());
-    m_DeformVertex.resize(triangleMeshes.size());
     m_GpuSkinVertices.resize(triangleMeshes.size());
     m_BaseGpuSkinVertices.resize(triangleMeshes.size());
-    m_TeoGpuSkinVertices.resize(triangleMeshes.size());
     m_TeoGpuSkinVerticesByMode.resize(triangleMeshes.size());
 
     CreateBone(m_AiScene->mRootNode);
@@ -543,10 +541,11 @@ bool AnimationModelResource::Load(const char* fileName, ID3D12Device* device, bo
             }
         }
 
-        m_DeformVertex[m].resize(mesh->mNumVertices);
+        // ボーン名と重みは、このメッシュの GPU スキン頂点を作る間だけ使う
+        vector<DeformVertex> deformVertices(mesh->mNumVertices);
         for (unsigned int v = 0; v < mesh->mNumVertices; v++)
         {
-            auto& deform = m_DeformVertex[m][v];
+            auto& deform = deformVertices[v];
             deform.Position = mesh->mVertices[v];
             if (mesh->HasNormals())
             {
@@ -759,16 +758,16 @@ bool AnimationModelResource::Load(const char* fileName, ID3D12Device* device, bo
             });
 
             const int influenceCount = min<int>(m_kMAX_BONE_INFLUENCES, static_cast<int>(influences.size()));
-            m_DeformVertex[m][v].BoneNum = influenceCount;
+            deformVertices[v].BoneNum = influenceCount;
             for (int i = 0; i < influenceCount; ++i)
             {
-                m_DeformVertex[m][v].BoneWeight[i] = influences[i].Weight;
-                m_DeformVertex[m][v].BoneName[i] = influences[i].BoneName;
+                deformVertices[v].BoneWeight[i] = influences[i].Weight;
+                deformVertices[v].BoneName[i] = influences[i].BoneName;
                 m_GpuSkinVertices[m][v].BoneIndices[i] = influences[i].BoneIndex;
                 m_GpuSkinVertices[m][v].BoneWeights[i] = influences[i].Weight;
             }
 
-            NormalizeBoneInfluences(m_GpuSkinVertices[m][v], m_DeformVertex[m][v]);
+            NormalizeBoneInfluences(m_GpuSkinVertices[m][v], deformVertices[v]);
         }
 
         {
@@ -1010,7 +1009,6 @@ bool AnimationModelResource::Load(const char* fileName, ID3D12Device* device, bo
 
                 if (mode == static_cast<int>(ToonOutlineMeshMode::Balanced))
                 {
-                    m_TeoGpuSkinVertices[m] = m_TeoGpuSkinVerticesByMode[m][mode];
                     m_Meshes[m].TeoIndexBuffer = m_Meshes[m].TeoIndexBuffers[mode];
                     m_Meshes[m].TeoIndexBufferView = m_Meshes[m].TeoIndexBufferViews[mode];
                     m_Meshes[m].TeoIndexCount = m_Meshes[m].TeoIndexCounts[mode];
@@ -1459,10 +1457,6 @@ bool AnimationModelResource::ApplyMeshShadingOverridePartIds(const vector<int>& 
                     success = false;
                 }
             }
-            if (mode == static_cast<int>(ToonOutlineMeshMode::Balanced))
-            {
-                m_TeoGpuSkinVertices[meshIndex] = teoVertices;
-            }
         }
     }
 
@@ -1495,7 +1489,6 @@ void AnimationModelResource::Uninit()
     m_IsPmxModel = false;
     m_VmdTranslationScale = 1.0f;
     m_Meshes.clear();
-    m_DeformVertex.clear();
     m_GpuSkinVertices.clear();
     m_BaseGpuSkinVertices.clear();
     m_Bone.clear();

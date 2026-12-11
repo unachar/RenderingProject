@@ -432,18 +432,13 @@ bool ShaderPipelines::CreatePostProcessPipeline()
     }
     m_LightConstantBuffer->Map(0, nullptr, &m_pLightCbvDataBegin);
 
-    auto pbrCbDesc = CD3DX12_RESOURCE_DESC::Buffer(g_kPBR_CB_ALIGNED_SIZE * g_kPBR_CB_TOTAL_SLOT_COUNT);
     ShaderLogToFile("PP: create PBR CB\n");
-    hr = m_Device->CreateCommittedResource(&cbHeapProps, D3D12_HEAP_FLAG_NONE, &pbrCbDesc,
-                                           D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
-                                           IID_PPV_ARGS(&m_PBRConstantBuffer));
-    if (FAILED(hr))
+    // エンティティごとのスロットは MaterialBindings::SetMaterial で必要に応じて広げる
+    if (!MaterialBindings::CreatePBRConstantBuffer())
     {
         ShaderLogToFile("PP: FAIL PBR CB\n");
         return false;
     }
-    m_PBRConstantBuffer->Map(0, nullptr, &m_pPBRCbvDataBegin);
-    MaterialBindings::ResetPBRSlotCache(); // 新しいバッファは未書き込みなので、書き込み済みハッシュを捨てる
 
     ShaderLogToFile("PP: create upscale root sig\n");
     {
