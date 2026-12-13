@@ -2,7 +2,9 @@
 #include "unalexer.h"
 #include "unaapi.h"
 #include <cctype>
+#include <charconv>
 #include <cstdlib>
+#include <system_error>
 
 namespace Una
 {
@@ -273,29 +275,37 @@ namespace Una
                         advanceChar();
                     }
                 }
+                const size_t numberEnd = cursor; // Keep the optional suffix in the token, not the numeric conversion.
                 if (peekChar(0) == 'f' || peekChar(0) == 'F')
                 {
                     isFloat = true;
                     advanceChar();
                 }
 
-                const std::string rawNumber = source.substr(startOffset, cursor - startOffset);
                 Token numberToken{};
                 numberToken.Line = startLine;
                 numberToken.Column = startColumn;
                 numberToken.StartOffset = startOffset;
                 numberToken.Length = cursor - startOffset;
-                numberToken.Text = rawNumber;
+                numberToken.Text = source.substr(startOffset, numberToken.Length);
 
                 if (isFloat)
                 {
                     numberToken.Kind = TokenKind::FloatLiteral;
-                    numberToken.FloatValue = std::strtof(rawNumber.c_str(), nullptr);
+                    const char* end = source.data() + numberEnd;
+                    const auto parsed = std::from_chars(source.data() + startOffset, end, numberToken.FloatValue);
+                    if (parsed.ptr != end || parsed.ec != std::errc{})
+                    {
+                        const char* message = parsed.ec == std::errc::result_out_of_range
+                                                  ? "浮動小数点リテラルが float の範囲外です"
+                                                  : "浮動小数点リテラルの指数には数字が必要です";
+                        outDiagnostics.push_back({startLine, startColumn, false, message});
+                    }
                 }
                 else
                 {
                     numberToken.Kind = TokenKind::IntLiteral;
-                    numberToken.IntValue = static_cast<int32_t>(std::strtol(rawNumber.c_str(), nullptr, 10));
+                    numberToken.IntValue = static_cast<int32_t>(std::strtol(numberToken.Text.c_str(), nullptr, 10));
                 }
                 outTokens.push_back(std::move(numberToken));
                 continue;
