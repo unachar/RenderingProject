@@ -45,6 +45,8 @@ namespace VirtualGeometryPageCache
                         std::span<const uint8_t> pinned, const PageGenerator& generate, std::string& error,
                         const VirtualGeometryCompression::Metrics& compression = {}, uint64_t sourceTriangles = 0,
                         uint64_t sourceVertices = 0);
-    bool Open(const std::filesystem::path& path, PageManifest& output, std::string& error);
+    // The optional worker budget is charged before allocating or reading declared metadata.
+    bool Open(const std::filesystem::path& path, PageManifest& output, std::string& error,
+              uint64_t* remainingMetadataBytes = nullptr);
     bool ReadPage(const PageManifest& manifest, uint32_t page, std::span<uint8_t> bytes, std::string& error);
 } // 名前空間 VirtualGeometryPageCache の終わり。

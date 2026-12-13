@@ -8,6 +8,7 @@ struct ThumbnailPreviewPart
     MaterialComponent Material;
     UINT FirstVertex = 0;
     UINT VertexCount = 0;
+    bool UseVertexColor = false;
 };
 
 class ThumbnailPreviewContext

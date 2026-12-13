@@ -924,7 +924,8 @@ namespace
     bool RenderPreview(PreviewState& preview, const MaterialComponent& material, UINT firstVertex = 0,
                        UINT vertexCount = 0, UINT partIndex = 0, UINT partCount = 1, const MeshData* mesh = nullptr,
                        const D3D12_VERTEX_BUFFER_VIEW* weights = nullptr, bool wireframe = false, bool showWeights = false,
-                       const XMFLOAT3& wireframeColor = {}, const D3D12_VERTEX_BUFFER_VIEW* previewVertices = nullptr)
+                       const XMFLOAT3& wireframeColor = {}, const D3D12_VERTEX_BUFFER_VIEW* previewVertices = nullptr,
+                       bool useVertexColor = false)
     {
         auto* pipeline = weights ? preview.DebugPipeline(wireframe) : preview.Pipeline(material);
         if (!pipeline)
@@ -1035,7 +1036,7 @@ namespace
         if (preview.PreviewConstants)
         {
             if (!MaterialBindings::SetPreviewMaterial(material, preview.PreviewConstants.Get(), preview.TextureBase,
-                                                      partIndex, partCount, preview.MappedPreviewConstants))
+                                                      partIndex, partCount, preview.MappedPreviewConstants, useVertexColor))
             {
                 const auto restore =
                     CD3DX12_RESOURCE_BARRIER::Transition(preview.Target.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET,
@@ -1509,7 +1510,8 @@ bool ThumbnailPreviewContext::Render(const MaterialComponent& material, const st
     for (UINT index = 0; index < count; ++index)
     {
         const auto& part = parts[index];
-        if (!RenderPreview(state, part.Material, part.FirstVertex, part.VertexCount, index, count))
+        if (!RenderPreview(state, part.Material, part.FirstVertex, part.VertexCount, index, count, nullptr, nullptr,
+                           false, false, {}, nullptr, part.UseVertexColor))
         {
             return false;
         }

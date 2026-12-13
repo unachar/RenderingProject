@@ -13,6 +13,7 @@
 #include "assets/texturecachestorage.h"
 #include "assets/thumbnailmanifest.h"
 #include "editor/prefabformat.h"
+#include "virtualgeometry/virtualgeometrypagecache.h"
 #include "scene/scenefile.h"
 #include "primitivegeometry.h"
 #include <cimport.h>
@@ -324,6 +325,126 @@ namespace
         }
     }
 
+    bool IsVirtualGeometryThumbnail(const std::filesystem::path& path)
+    {
+        auto extension = path.extension().string();
+        std::transform(extension.begin(), extension.end(), extension.begin(), [](unsigned char letter) {
+            return static_cast<char>(std::tolower(letter));
+        });
+        return extension == ".vgmesh" || extension == ".vgp2";
+    }
+
+    struct VirtualGeometryThumbnailBudget
+    {
+        uint64_t MetadataBytes = 16ull * 1024 * 1024;
+        size_t References = 64;
+        size_t RootPages = 64;
+        size_t Vertices = 600000;
+    };
+
+    void ReadVirtualGeometryThumbnail(ThumbnailPrepared& input, size_t limit, VirtualGeometryThumbnailBudget& budget)
+    {
+        if (!budget.References || !budget.RootPages || budget.Vertices < 3 || limit < 3)
+        {
+            input.Error = "Virtual geometry exceeds thumbnail budget";
+            return;
+        }
+        --budget.References;
+        limit = std::min(limit, budget.Vertices);
+
+        VirtualGeometryPageCache::PageManifest manifest;
+        if (!VirtualGeometryPageCache::Open(input.SourcePath, manifest, input.Error, &budget.MetadataBytes))
+        {
+            return;
+        }
+        auto& roots = manifest.Metadata.Roots;
+        const auto& clusters = manifest.Metadata.Clusters;
+        const auto byPage = [&](uint32_t a, uint32_t b) { return clusters[a].PageIndex < clusters[b].PageIndex; };
+        if (!std::is_sorted(roots.begin(), roots.end(), byPage))
+        {
+            std::stable_sort(roots.begin(), roots.end(), byPage);
+        }
+        size_t pageCount = 0, vertexCount = 0;
+        uint32_t lastPage = UINT32_MAX;
+        for (uint32_t root : roots)
+        {
+            const auto& cluster = clusters[root];
+            if (cluster.PageIndex != lastPage)
+            {
+                ++pageCount;
+                lastPage = cluster.PageIndex;
+            }
+            const size_t count = size_t(cluster.TriangleCount) * 3;
+            if (pageCount > budget.RootPages || count > limit - vertexCount)
+            {
+                input.Error = "Virtual geometry exceeds thumbnail root page or vertex budget";
+                return;
+            }
+            vertexCount += count;
+        }
+
+        std::vector<uint8_t> page(VirtualGeometryPages::PageBytes);
+        std::vector<StaticModelVertex> vertices;
+        std::vector<uint32_t> indices;
+        vertices.reserve(64);
+        indices.reserve(124 * 3);
+        std::vector<StaticModelVertex> geometry;
+        geometry.reserve(vertexCount);
+        lastPage = UINT32_MAX;
+        for (uint32_t root : roots)
+        {
+            const auto& cluster = clusters[root];
+            if (cluster.PageIndex != lastPage)
+            {
+                --budget.RootPages;
+                if (!VirtualGeometryPageCache::ReadPage(manifest, cluster.PageIndex, page, input.Error))
+                {
+                    return;
+                }
+                lastPage = cluster.PageIndex;
+            }
+            vertices.clear();
+            indices.clear();
+            budget.Vertices -= size_t(cluster.TriangleCount) * 3;
+            if (!AppendVirtualGeometryCluster(cluster, page, vertices, indices))
+            {
+                input.Error = "Invalid virtual geometry thumbnail index";
+                return;
+            }
+            for (const auto& vertex : vertices)
+            {
+                const auto finite = [](FXMVECTOR value) { return !XMVector4IsNaN(value) && !XMVector4IsInfinite(value); };
+                if (!finite(XMLoadFloat3(&vertex.Position)) || !finite(XMLoadFloat3(&vertex.Normal)) ||
+                    !finite(XMLoadFloat2(&vertex.TexCoord)) || !finite(XMLoadFloat4(&vertex.Diffuse)))
+                {
+                    input.Error = "Non-finite virtual geometry thumbnail vertex";
+                    return;
+                }
+            }
+            for (uint32_t index : indices)
+            {
+                geometry.push_back(vertices[index]);
+            }
+        }
+        // Like standalone VG import, the page container supplies geometry and vertex colors, not material textures.
+        input.Geometry = std::move(geometry);
+        auto& part = input.MeshParts.emplace_back();
+        part.VertexCount = static_cast<UINT>(vertexCount);
+        part.UseVertexColor = true;
+    }
+
+    void ReadThumbnailGeometry(ThumbnailPrepared& input, size_t limit, VirtualGeometryThumbnailBudget& budget)
+    {
+        if (IsVirtualGeometryThumbnail(input.SourcePath))
+        {
+            ReadVirtualGeometryThumbnail(input, limit, budget);
+        }
+        else
+        {
+            ImportThumbnailMesh(input, limit);
+        }
+    }
+
     std::filesystem::path PrefabMeshPath(ThumbnailPrepared& prefab, const std::string& reference)
     {
         if (reference.empty())
@@ -459,7 +580,7 @@ namespace
         }
     }
 
-    void ReadPrefabThumbnail(ThumbnailPrepared& input)
+    void ReadPrefabThumbnail(ThumbnailPrepared& input, VirtualGeometryThumbnailBudget& budget)
     {
         constexpr size_t maxFileBytes = 48 * 1024 * 1024;
         constexpr size_t maxVertices = 600000;
@@ -507,7 +628,7 @@ namespace
             {
                 part.AllowBorrow = false;
                 input.SourceDependencies.push_back({part.SourcePath, MeshDependencyRevision(part.SourcePath)});
-                ImportThumbnailMesh(part, limit);
+                ReadThumbnailGeometry(part, limit, budget);
                 for (auto& dependency : part.SourceDependencies)
                 {
                     input.SourceDependencies.push_back(std::move(dependency));
@@ -682,6 +803,16 @@ ThumbnailPrepared ThumbnailRenderer::Prepare(ThumbnailPrepared input)
     const auto manifestBaseKey = [type = input.Type, base = input.BaseKey](const auto& dependencies) {
         return type == AssetType::Prefab && !dependencies.empty() ? Combine(base, 0x5052454641420001ull) : base;
     };
+    // Older mixed-prefab manifests may list the source but still omit its VG geometry in the image.
+    const bool vgMesh = input.Type == AssetType::Mesh && IsVirtualGeometryThumbnail(input.SourcePath);
+    const auto geometryManifestBaseKey = [&](const auto& dependencies) {
+        const auto key = manifestBaseKey(dependencies);
+        const bool prefabWithVG = input.Type == AssetType::Prefab &&
+                                  std::any_of(dependencies.begin(), dependencies.end(), [](const auto& dependency) {
+                                      return IsVirtualGeometryThumbnail(dependency.first);
+                                  });
+        return vgMesh || prefabWithVG ? Combine(key, 0x5647503200000001ull) : key;
+    };
     const bool geometry = input.Type == AssetType::Mesh || input.Type == AssetType::Prefab;
     const auto loadCachedImage = [&]() {
         auto cached = std::make_unique<DirectX::ScratchImage>();
@@ -702,7 +833,7 @@ ThumbnailPrepared ThumbnailRenderer::Prepare(ThumbnailPrepared input)
         std::ifstream stream(cachePath.wstring() + L".key");
         ThumbnailManifest manifest;
         if (manifest.Read(stream) &&
-            manifest.Matches(manifestBaseKey(manifest.Dependencies), input.SourcePath, MeshDependencyRevision) &&
+            manifest.Matches(geometryManifestBaseKey(manifest.Dependencies), input.SourcePath, MeshDependencyRevision) &&
             loadCachedImage())
         {
             input.BaseKey = manifest.BaseKey;
@@ -712,13 +843,14 @@ ThumbnailPrepared ThumbnailRenderer::Prepare(ThumbnailPrepared input)
         }
     }
 
+    VirtualGeometryThumbnailBudget vgBudget;
     if (input.Type == AssetType::Mesh)
     {
-        ImportThumbnailMesh(input, static_cast<size_t>(-1));
+        ReadThumbnailGeometry(input, static_cast<size_t>(-1), vgBudget);
     }
     else if (input.Type == AssetType::Prefab)
     {
-        ReadPrefabThumbnail(input);
+        ReadPrefabThumbnail(input, vgBudget);
     }
     for (auto& part : input.MeshParts)
     {
@@ -730,7 +862,7 @@ ThumbnailPrepared ThumbnailRenderer::Prepare(ThumbnailPrepared input)
             }
         }
     }
-    input.BaseKey = manifestBaseKey(input.SourceDependencies);
+    input.BaseKey = geometryManifestBaseKey(input.SourceDependencies);
     auto key = input.BaseKey;
     for (auto& texture : input.Textures)
     {
@@ -823,7 +955,8 @@ ThumbnailPrepared ThumbnailRenderer::PreparePreview(ThumbnailPrepared input)
         for (const auto& part : input.MeshParts)
         {
             parts.push_back(
-                {MaterialManager::BuildPreviewBinding(part.Material, descriptors), part.FirstVertex, part.VertexCount});
+                {MaterialManager::BuildPreviewBinding(part.Material, descriptors), part.FirstVertex, part.VertexCount,
+                 part.UseVertexColor});
         }
         const auto material = MaterialManager::BuildPreviewBinding(input.Material, descriptors);
         if (!input.Preview->PreparePipelines(material, parts))
@@ -934,7 +1067,7 @@ std::shared_ptr<ThumbnailGpuImage> ThumbnailRenderer::Generate(ThumbnailPrepared
             textureDescriptors[slot] = static_cast<int>(texture->Descriptor->Index);
         }
         parts.push_back({MaterialManager::BuildPreviewBinding(part.Material, textureDescriptors), part.FirstVertex,
-                         part.VertexCount});
+                         part.VertexCount, part.UseVertexColor});
     }
     auto material = MaterialManager::BuildPreviewBinding(input.Material, descriptors);
     material.Noise = input.Noise;

@@ -543,7 +543,8 @@ void MaterialBindings::SetMaterial(const EntityID entityID, const MaterialCompon
 }
 
 bool MaterialBindings::SetPreviewMaterial(const MaterialComponent& material, ID3D12Resource* buffer, UINT textureBase,
-                                          UINT partIndex, UINT partsPerFrame, uint8_t* persistentMapping)
+                                          UINT partIndex, UINT partsPerFrame, uint8_t* persistentMapping,
+                                          bool useVertexColor)
 {
     if (!buffer)
     {
@@ -555,7 +556,7 @@ bool MaterialBindings::SetPreviewMaterial(const MaterialComponent& material, ID3
         textureBase = FrameConstants::g_kTEXTURE_SRV_START_INDEX;
     }
     auto constants = BuildPBRConstantsFromMaterial(material);
-    constants.AssetSurface.z = 1.0f;
+    constants.AssetSurface.z = useVertexColor ? 0.0f : 1.0f;
     auto offset = [textureBase](int descriptor) {
         return descriptor >= static_cast<int>(textureBase) ? static_cast<uint32_t>(descriptor) - textureBase
                                                            : UINT32_MAX;

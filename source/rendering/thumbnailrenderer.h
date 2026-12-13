@@ -40,6 +40,7 @@ struct ThumbnailPrepared
         std::array<ThumbnailSourceImage, static_cast<size_t>(MaterialTextureSlot::Count)> Textures;
         UINT FirstVertex = 0;
         UINT VertexCount = 0;
+        bool UseVertexColor = false;
     };
 
     std::vector<MeshPart> MeshParts;

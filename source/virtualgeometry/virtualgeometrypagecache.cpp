@@ -442,7 +442,8 @@ namespace VirtualGeometryPageCache
             error, asset.Compression, asset.SourceTriangles, asset.SourceVertices);
     }
 
-    bool Open(const std::filesystem::path& path, PageManifest& output, std::string& error)
+    bool Open(const std::filesystem::path& path, PageManifest& output, std::string& error,
+              uint64_t* remainingMetadataBytes)
     {
         output = {};
         std::error_code sizeError;
@@ -498,6 +499,14 @@ namespace VirtualGeometryPageCache
                 uint64_t(pageCount) * 24 > metadataBytes)
             {
                 throw std::runtime_error("Invalid Page cache size/directory");
+            }
+            if (remainingMetadataBytes)
+            {
+                if (metadataBytes > *remainingMetadataBytes)
+                {
+                    throw std::runtime_error("VGMesh metadata exceeds caller budget");
+                }
+                *remainingMetadataBytes -= metadataBytes;
             }
             std::vector<uint8_t> bytes(size_t(metadataBytes), 0);
             ReadExact(file, bytes);

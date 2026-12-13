@@ -10,7 +10,8 @@ class MaterialBindings : protected RendererState
     static void SetMaterial(const EntityID entityID, const MaterialComponent& material);
     // mapped：constants を常時マップしているときのポインター（nullptr なら、呼び出しごとに Map / Unmap する）
     static bool SetPreviewMaterial(const MaterialComponent& material, ID3D12Resource* constants, UINT textureBase,
-                                   UINT partIndex = 0, UINT partsPerFrame = 1, uint8_t* mapped = nullptr);
+                                   UINT partIndex = 0, UINT partsPerFrame = 1, uint8_t* mapped = nullptr,
+                                   bool useVertexColor = false);
     static void BindAssetSlot(EntityID entity, const MaterialComponent& material, int modelTexture = -1);
     static uint64_t GetMaterialBatchHash(const MaterialComponent& material);
     // マテリアルグラフ用のオブジェクト情報（ローカルの範囲 / 乱数の種）を定数へ入れる
