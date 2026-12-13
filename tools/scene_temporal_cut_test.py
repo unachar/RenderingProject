@@ -47,8 +47,10 @@ namespace EditorVisibility { void Clear() {} }
 namespace ProceduralScene { void ShutdownTerrainChunks() {} }
 namespace ProjectManager { bool IsPlaying() { return false; } void Stop() {} }
 namespace TimeLineSystem { void Clear() {} }
-using Entity = EntityID;
-namespace World { void DestroyEntity(Entity) {} }
+namespace Registry {
+    vector<EntityID> removed;
+    void DestroySceneEntities(vector<EntityID> ids) { removed.insert(removed.end(), ids.begin(), ids.end()); }
+}
 struct { bool Active; } g_TrackingHash;
 vector<int> g_RecordCache, m_LastPickCandidates, m_SelectedEntities, m_UndoStack, m_RedoStack, m_PendingUndo;
 EntityID m_SelectedEntity, m_EntitySelectionAnchor;
@@ -86,7 +88,10 @@ int main() {
         const bool switchScene = i == 10 || i == 20 || i == 21 || i == 80;
         GraphicsDevice::idle = i != 40;
         if (switchScene || i == 40) {
+            Registry::removed.clear();
             if (ImGuiManager::DestroySceneEntities() != GraphicsDevice::idle) ++failures;
+            const auto expected = GraphicsDevice::idle ? vector<EntityID>{7, 8} : vector<EntityID>{};
+            if (Registry::removed != expected) ++failures;
         }
         if (i == 20 || i == 21 || i == 60) Context::NotifySceneChanged(); // restored object or normal edit
         if (i == 90) Camera::NotifyCut(); // late bookmark jump

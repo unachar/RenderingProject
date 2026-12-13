@@ -159,6 +159,8 @@ class Registry
     static uint64_t m_StructureVersion;               // 単調増加カウンター
     static uint64_t m_TypeVersion[g_kMAX_COMPONENTS]; // 型ごとの最終変更番号
 
+    static void DestroyAfterLookAtInvalidation(EntityID entity);
+
     static void TouchType(ComponentTypeID type)
     {
         m_TypeVersion[type] = ++m_StructureVersion;
@@ -345,6 +347,8 @@ class Registry
     static EntityID CreateEntity();
     static bool RestoreEntity(EntityID entity);
     static void DestroyEntity(EntityID entity);
+    // Editor scene switch after Play has stopped. Own the ID snapshot: component removal changes dense lists.
+    static void DestroySceneEntities(vector<EntityID> entities);
 
     static const vector<EntityData>& GetEntities()
     {

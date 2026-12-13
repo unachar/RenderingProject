@@ -152,6 +152,95 @@ void Registry::DestroyEntity(EntityID entity)
         InvalidateLookAtTarget(animation.LookAt, entity);
     });
 
+    DestroyAfterLookAtInvalidation(entity);
+}
+
+namespace
+{
+    // Only plain editor model placements may share a gaze index. Keep this list in sync with
+    // PlaceStaticModelInScene / model switching; re-audit any new ownership or destruction hooks.
+    bool CanBatchSceneRemoval(EntityID entity)
+    {
+        if (!Registry::IsAlive(entity))
+        {
+            return true;
+        }
+        static_assert(std::is_trivially_destructible_v<TransformComponent> &&
+                      std::is_trivially_destructible_v<AABBComponent>);
+        static const ComponentMask model = [] {
+            ComponentMask mask;
+            for (auto type : {ComponentType::NAME, ComponentType::TRANSFORM, ComponentType::MESH, ComponentType::AABB,
+                              ComponentType::MATERIAL, ComponentType::STATIC_MODEL, ComponentType::ANIMATION_MODEL})
+            {
+                mask.set(type);
+            }
+            return mask;
+        }();
+        const auto* mesh = ComponentStorage<MeshComponent>::TryGetUnchecked(entity);
+        const auto* animation = ComponentStorage<AnimationModelComponent>::TryGetUnchecked(entity);
+        return (Registry::GetEntities()[entity].Mask & ~model).none() &&
+               (!mesh || (!mesh->VertexBuffer && mesh->NaniteMesh.use_count() == 0)) &&
+               (!animation || animation->PoseOwner.use_count() == 0);
+    }
+}
+
+void Registry::DestroySceneEntities(vector<EntityID> entities)
+{
+    // A component deleter can retarget another entity. Never keep the index across such a removal.
+    auto first = entities.begin();
+    while (first != entities.end())
+    {
+        // Don't build or preflight an index for small batches or sparsely animated scenes.
+        constexpr size_t minBatch = 128;
+        const size_t remaining = static_cast<size_t>(entities.end() - first);
+        const size_t animations = ComponentManager::GetDenseEntities<AnimationModelComponent>().size();
+        const bool batch = remaining >= minBatch && animations >= minBatch && animations * 8 >= remaining;
+        auto end = batch ? std::find_if_not(first, entities.end(), CanBatchSceneRemoval) : entities.end();
+        if (!batch || static_cast<size_t>(end - first) < minBatch)
+        {
+            if (end != entities.end())
+            {
+                ++end; // Include the first non-model or potentially reentrant removal.
+            }
+            for (; first != end; ++first)
+            {
+                World::DestroyEntity(Entity(*first));
+            }
+            continue;
+        }
+
+        // Only IDs survive a swap-pop. LookAt.Owner may still refer to the source of a copy.
+        vector<std::pair<EntityID, EntityID>> bindings;
+        ComponentManager::ForEachComponent<AnimationModelComponent>([&](EntityID id, const AnimationModelComponent& a) {
+            if (a.LookAt.Tracking && a.LookAt.Target < g_kMAX_ENTITIES)
+            {
+                bindings.emplace_back(a.LookAt.Target, id);
+            }
+        });
+        std::sort(bindings.begin(), bindings.end());
+        for (; first != end; ++first)
+        {
+            const EntityID entity = *first;
+            if (!IsAlive(entity))
+            {
+                continue;
+            }
+            World::UnregisterName(entity);
+            auto it = std::lower_bound(bindings.begin(), bindings.end(), std::pair{entity, EntityID{0}});
+            for (; it != bindings.end() && it->first == entity; ++it)
+            {
+                if (auto* animation = ComponentStorage<AnimationModelComponent>::TryGetUnchecked(it->second))
+                {
+                    InvalidateLookAtTarget(animation->LookAt, entity);
+                }
+            }
+            DestroyAfterLookAtInvalidation(entity);
+        }
+    }
+}
+
+void Registry::DestroyAfterLookAtInvalidation(EntityID entity)
+{
     // 立っているビットだけを1回走査し、一覧からの除去とストレージの解放を同時に行う
     unsigned long bits = m_Entities[entity].Mask.to_ulong();
     while (bits != 0)

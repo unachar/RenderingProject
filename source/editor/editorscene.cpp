@@ -3333,10 +3333,7 @@ bool ImGuiManager::DestroySceneEntities()
     primitiveCreation = {};
     // コードで作られたタイムライン（Director）は破棄するエンティティを参照しているため、一緒に破棄する
     TimeLineSystem::Clear();
-    for (EntityID entity : CollectSceneEntities())
-    {
-        World::DestroyEntity(Entity(entity));
-    }
+    Registry::DestroySceneEntities(CollectSceneEntities());
     return true;
 }
 
