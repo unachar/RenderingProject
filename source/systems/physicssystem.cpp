@@ -137,6 +137,20 @@ EntityID EntityFromBodyUserData(uint64_t userData)
     return static_cast<EntityID>(userData);
 }
 
+namespace
+{
+    PhysicsTransform BuildColliderPose(const PhysicsComponent& physics, const TransformComponent& transform)
+    {
+        const XMMATRIX world = BuildEntityWorld(transform);
+        PhysicsTransform pose{};
+        XMStoreFloat3(&pose.Position, XMVector3Transform(XMLoadFloat3(&physics.ColliderCenter), world));
+        // Use render X-Y-Z, not RollPitchYaw (Z-X-Y). Keep scale and shear out of the quaternion.
+        const XMVECTOR rotation = XMQuaternionRotationMatrix(BuildEntityRotation(transform));
+        XMStoreFloat4(&pose.Rotation, XMQuaternionNormalize(rotation));
+        return pose;
+    }
+}
+
 PhysicsColliderGeometry ComputeColliderGeometry(const PhysicsComponent& physics, const TransformComponent& transform)
 {
     PhysicsColliderGeometry geometry{};
@@ -144,10 +158,9 @@ PhysicsColliderGeometry ComputeColliderGeometry(const PhysicsComponent& physics,
     geometry.Scale = AbsoluteScale(transform);
     const XMFLOAT3& scale = geometry.Scale;
 
-    const XMMATRIX world = BuildEntityWorld(transform);
-    XMStoreFloat3(&geometry.Center, XMVector3Transform(XMLoadFloat3(&physics.ColliderCenter), world));
-    XMStoreFloat4(&geometry.Rotation,
-                  XMQuaternionRotationRollPitchYaw(transform.Rotation.x, transform.Rotation.y, transform.Rotation.z));
+    const PhysicsTransform pose = BuildColliderPose(physics, transform);
+    geometry.Center = pose.Position;
+    geometry.Rotation = pose.Rotation;
 
     geometry.HalfExtent = {max(fabsf(physics.ColliderSize.x) * scale.x * 0.5f, 0.001f),
                            max(fabsf(physics.ColliderSize.y) * scale.y * 0.5f, 0.001f),
@@ -180,13 +193,14 @@ void SetEntityFromBodyTransform(TransformComponent& transform, const PhysicsComp
 
     XMFLOAT4X4 r{};
     XMStoreFloat4x4(&r, rotationMatrix);
-    const float sy = clamp(-r._13, -1.0f, 1.0f);
-    transform.Rotation.y = asinf(sy);
-    const float cy = cosf(transform.Rotation.y);
-    if (fabsf(cy) > 0.00001f)
+    const float horizontal = std::hypot(r._11, r._12);
+    transform.Rotation.y = atan2f(-r._13, horizontal);
+    if (horizontal > 0.00001f)
     {
-        transform.Rotation.x = atan2f(r._23, r._33);
         transform.Rotation.z = atan2f(r._12, r._11);
+        // Project out Z using row 1: these terms are sin(X)*cos(Y) and cos(X)*cos(Y).
+        // Sharing Z's estimate preserves the combined angle even as Y approaches +/-90 degrees.
+        transform.Rotation.x = atan2f(r._31 * r._12 - r._32 * r._11, r._22 * r._11 - r._21 * r._12);
     }
     else
     {
@@ -705,11 +719,7 @@ void PhysicsSystem::SynchronizeKinematicBodies()
             continue;
         }
         const auto& transform = ComponentManager::GetComponentUnchecked<TransformComponent>(entity);
-        const XMMATRIX world = BuildEntityWorld(transform);
-        PhysicsTransform pose{};
-        XMStoreFloat3(&pose.Position, XMVector3Transform(XMLoadFloat3(&physics.ColliderCenter), world));
-        XMStoreFloat4(&pose.Rotation, XMQuaternionRotationRollPitchYaw(transform.Rotation.x, transform.Rotation.y,
-                                                                       transform.Rotation.z));
+        const PhysicsTransform pose = BuildColliderPose(physics, transform);
         if (IPhysicsBackend* backend = GetBackend(runtime.Engine))
         {
             backend->SetBodyTransform(runtime.Body, pose, false);
@@ -1106,11 +1116,7 @@ void PhysicsSystem::SyncRuntimeBodyTransform(EntityID entity)
     const auto& transform = ComponentManager::GetComponentUnchecked<TransformComponent>(entity);
     if (IPhysicsBackend* backend = GetBackend(bodyIt->second.Engine))
     {
-        const XMMATRIX world = BuildEntityWorld(transform);
-        PhysicsTransform pose{};
-        XMStoreFloat3(&pose.Position, XMVector3Transform(XMLoadFloat3(&physics.ColliderCenter), world));
-        XMStoreFloat4(&pose.Rotation,
-                      XMQuaternionRotationRollPitchYaw(transform.Rotation.x, transform.Rotation.y, transform.Rotation.z));
+        const PhysicsTransform pose = BuildColliderPose(physics, transform);
         backend->SetBodyTransform(bodyIt->second.Body, pose, true);
     }
     bodyIt->second.SettingsHash = GetSettingsHash(physics, transform);
