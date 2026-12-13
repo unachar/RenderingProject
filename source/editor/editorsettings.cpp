@@ -285,6 +285,11 @@ void ImGuiManager::DrawGlobalPostProcessSettings(bool hasPostProcessComponent, P
             ImGui::DragFloatRange2("EV 範囲", &advanced.ExposureMinEv, &advanced.ExposureMaxEv, 0.1f, -16.0f, 16.0f,
                                    "%.1f");
             ImGui::SliderFloat("順応速度", &advanced.ExposureSpeed, 0.1f, 10.0f, "%.2f");
+            ImGui::Checkbox("局所露出 (Local Exposure)", &advanced.LocalExposure);
+            ImGui::SetItemTooltip("明暗差の大きな場所で、暗部を持ち上げて明部を抑えます。最大 ±1 EV。");
+            ImGui::BeginDisabled(!advanced.LocalExposure);
+            ImGui::SliderFloat("局所露出の強度", &advanced.LocalExposureStrength, 0.0f, 1.0f, "%.2f");
+            ImGui::EndDisabled();
             ImGui::TextDisabled("手動の「露光」は自動露出に乗算されます");
             ImGui::EndDisabled();
             break;
@@ -1877,6 +1882,8 @@ bool ImGuiManager::PersistentSettings(ostream* output, const string& key, const 
     field("advanced.FogScattering", advanced.FogScattering, 0, 10);
     field("advanced.FogAmbient", advanced.FogAmbient, 0, 10);
     field("advanced.AutoExposure", advanced.AutoExposure, 0, 1);
+    field("advanced.LocalExposure", advanced.LocalExposure, 0, 1);
+    field("advanced.LocalExposureStrength", advanced.LocalExposureStrength, 0, 1);
     field("advanced.ExposureCompensation", advanced.ExposureCompensation, -10, 10);
     field("advanced.ExposureMinEv", advanced.ExposureMinEv, -16, 16);
     field("advanced.ExposureMaxEv", advanced.ExposureMaxEv, -16, 16);
@@ -1902,6 +1909,8 @@ bool ImGuiManager::PersistentSettings(ostream* output, const string& key, const 
     auto& cloud = CloudRenderer::GetSettings();
     field("cloud.Enabled", cloud.Enabled, 0, 1);
     field("cloud.CastShadows", cloud.CastShadows, 0, 1);
+    field("cloud.ShaftsFollowShadows", cloud.ShaftsFollowShadows, 0, 1);
+    field("cloud.ShaftContrast", cloud.ShaftContrast, 0, 4);
     field("cloud.ShapeSource", cloud.ShapeSource, 0, 1);
     field("cloud.TileSimulation", cloud.TileSimulation, 0, 1);
     field("cloud.SimulationFilter", cloud.SimulationFilter, 0, 1);

@@ -460,8 +460,7 @@ namespace MaterialGraphEval
         Value value;
         if (input < definition.Inputs.size())
         {
-            const auto& pin = definition.Inputs[input];
-            value.N = std::clamp(pin.Type == MaterialGraphType::Numeric ? 1 : static_cast<int>(pin.Type), 1, 4);
+            value.N = std::clamp(static_cast<int>(MaterialGraph::InputType(node, input)), 1, 4);
             const auto defaults = MaterialGraph::UnconnectedInputValue(node, input); // ピン横のボックスの値
             for (int i = 0; i < 4; ++i)
             {

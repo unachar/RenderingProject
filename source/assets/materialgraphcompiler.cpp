@@ -683,8 +683,7 @@ namespace
                 default:
                     break;
             }
-            const auto& input = MaterialGraph::Definition(node.Kind).Inputs[index];
-            return Literal(MaterialGraph::UnconnectedInputValue(node, index), input.Type); // ピン横のボックスの値
+            return Literal(MaterialGraph::UnconnectedInputValue(node, index), MaterialGraph::InputType(node, index)); // ピン横のボックスの値
         }
 
         // 分割した出力（X / Y / Z / W）の成分。無い成分は 0、スカラーは全成分同じ
@@ -2998,7 +2997,7 @@ namespace MaterialGraphVm
                 {
                     return Scalar(0.0f);
                 }
-                return Const(MaterialGraph::UnconnectedInputValue(node, index), definition.Inputs[index].Type);
+                return Const(MaterialGraph::UnconnectedInputValue(node, index), MaterialGraph::InputType(node, index));
             }
 
             Expr In(const MaterialGraphNode& node, size_t index, Type type)

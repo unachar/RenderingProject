@@ -175,6 +175,25 @@ void SceneFile::Visit(Archive& a, Science::NaturalScienceComponent& c)
 
 namespace
 {
+    // シーン描画の時間 AA 用ジッターは、最終画像に重ねるギズモとマウス判定には適用しない。
+    bool TryGetSceneOverlayMatrices(XMMATRIX& view, XMMATRIX& projection)
+    {
+        const EntityID camera = Camera::GetCameraEntity();
+        if (camera == g_kINVALID_ENTITY || !Registry::IsAlive(camera))
+        {
+            return false;
+        }
+        Camera::GetCameraMatrices(camera, view, projection);
+        XMFLOAT4X4 stableProjection{};
+        XMStoreFloat4x4(&stableProjection, projection);
+        SceneDepth::SetProjectionJitter(stableProjection, {});
+        projection = XMLoadFloat4x4(&stableProjection);
+
+        // シーン切り替え直後、初回のカメラ更新前はゼロ行列を逆変換しない。
+        const float determinant = XMVectorGetX(XMMatrixDeterminant(view * projection));
+        return std::isfinite(determinant) && determinant != 0.0f;
+    }
+
     // ---- NaturalScience の気体ボリューム：メッシュの代わりに、範囲をワイヤーフレームの箱で重ねる
     //  ・実線：Entity の範囲（気体を置いた場所）。選択中は太く明るく
     //  ・淡い線：Initial / Emitter が広がる範囲（範囲の倍率）。再生中は共有の計算領域も重ねる
@@ -231,7 +250,10 @@ namespace
             return;
         }
         XMMATRIX view, projection;
-        Camera::GetCameraMatrices(Camera::GetCameraEntity(), view, projection);
+        if (!TryGetSceneOverlayMatrices(view, projection))
+        {
+            return;
+        }
         const XMMATRIX viewProjection = view * projection;
         const float scale = EditorPreferences::Get().UiScale;
         draw->PushClipRect(origin, {origin.x + size.x, origin.y + size.y}, true);
@@ -406,23 +428,21 @@ namespace
     void DrawSelectedColliderSource(const GizmoViewport& viewport, EntityID entity,
                                     const TransformComponent& transform, float thickness)
     {
-        if (!ComponentManager::HasComponent<StaticModelComponent>(entity))
-            return;
-        const auto& model = ComponentManager::GetComponentUnchecked<StaticModelComponent>(entity);
-        const auto* resource = ModelManager::GetStaticModel(model.ModelId);
-        if (!resource)
+        const auto source = GetColliderMeshSource(entity);
+        if (source.Meshes.empty())
             return;
 
         auto& cache = selectedColliderSourceWire;
-        if (cache.ModelId != resource->GetColliderMeshId())
+        if (cache.ModelId != source.Id)
         {
             cache = {};
-            cache.ModelId = resource->GetColliderMeshId();
+            cache.ModelId = source.Id;
             // The source wire is an aid, not the collision surface. Avoid thousands of ImGui lines in All mode.
             size_t remainingEdges = 12000;
-            for (UINT i = 0; i < resource->GetMeshCount() && remainingEdges > 0; ++i)
+            for (const auto& mesh : source.Meshes)
             {
-                const auto& mesh = resource->GetMeshData(i);
+                if (remainingEdges == 0)
+                    break;
                 auto edges = ColliderWire::TriangleEdges(mesh.CpuIndices, mesh.CpuVertices.size(), remainingEdges);
                 remainingEdges -= edges.size();
                 cache.Edges.push_back(std::move(edges));
@@ -433,7 +453,7 @@ namespace
         constexpr ImU32 sourceColor = IM_COL32(80, 205, 255, 160);
         for (size_t i = 0; i < cache.Edges.size(); ++i)
         {
-            const auto& mesh = resource->GetMeshData(static_cast<UINT>(i));
+            const auto& mesh = source.Meshes[i];
             for (const auto& [a, b] : cache.Edges[i])
             {
                 const XMVECTOR start = XMVector3TransformCoord(XMLoadFloat3(&mesh.CpuVertices[a].Position), world);
@@ -545,7 +565,10 @@ namespace
         viewport.Origin = origin;
         viewport.Size = size;
         XMMATRIX view, projection;
-        Camera::GetCameraMatrices(Camera::GetCameraEntity(), view, projection);
+        if (!TryGetSceneOverlayMatrices(view, projection))
+        {
+            return;
+        }
         viewport.ViewProjection = view * projection;
         XMVECTOR determinant{};
         viewport.CameraPosition = XMMatrixInverse(&determinant, view).r[3];
@@ -946,22 +969,17 @@ void ImGuiManager::DrawTransformGizmo()
         return;
     }
 
-    EntityID cameraEntity = Camera::GetCameraEntity();
-    if (cameraEntity == g_kINVALID_ENTITY || !Registry::IsAlive(cameraEntity))
+    XMMATRIX view;
+    XMMATRIX proj;
+    if (!TryGetSceneOverlayMatrices(view, proj))
     {
         return;
     }
-
-    XMMATRIX view;
-    XMMATRIX proj;
-    Camera::GetCameraMatrices(cameraEntity, view, proj);
 
     XMFLOAT4X4 viewMatrix{};
     XMFLOAT4X4 projectionMatrix{};
     XMStoreFloat4x4(&viewMatrix, view);
     XMStoreFloat4x4(&projectionMatrix, proj);
-    // ギズモの描画とマウス判定は、時間 AA のサブピクセルジッターを除いた投影で行う。
-    SceneDepth::SetProjectionJitter(projectionMatrix, {0.0f, 0.0f});
 
     auto& transform = ComponentManager::GetComponentUnchecked<TransformComponent>(m_SelectedEntity);
     const TransformComponent beforeTransform = transform;
@@ -2103,19 +2121,16 @@ void ImGuiManager::ApplySelectionTransform(const TransformComponent& before, con
     }
     const XMMATRIX delta =
         XMMatrixInverse(nullptr, original) * TransformMath::World(after.Position, after.Rotation, after.Scale);
-    const auto roots = EntityHierarchy::SelectionRoots(m_SelectedEntities, SceneHierarchy::Parent);
-    // Capture every root before changing any of them, including their descendants.
-    for (EntityID entity : roots)
-    {
-        BeginUndoCapture(entity, CaptureEntity(entity));
-    }
-    for (EntityID entity : roots)
+    const auto batch = EntityHierarchy::BuildTransformSelection(
+        m_SelectedEntities, ComponentManager::GetDenseEntities<TransformComponent>(), SceneHierarchy::Parent);
+    BeginTransformUndoBatch(batch.Roots, batch.UndoOrder);
+    for (EntityID entity : batch.Roots)
     {
         auto& transform = ComponentManager::GetComponentUnchecked<TransformComponent>(entity);
         TransformMath::SetWorld(transform, TransformMath::World(transform) * delta);
     }
     SceneHierarchy::Update();
-    for (EntityID entity : EntityHierarchy::WithDescendants(roots, SceneHierarchy::Entities(), SceneHierarchy::Parent))
+    for (EntityID entity : batch.Affected)
     {
         if (ComponentManager::HasComponent<SunComponent>(entity))
         {
@@ -2344,15 +2359,12 @@ bool ImGuiManager::GetSceneViewRay(const ImVec2& sceneMouse, XMVECTOR& outOrigin
         return false;
     }
 
-    EntityID cameraEntity = Camera::GetCameraEntity();
-    if (cameraEntity == g_kINVALID_ENTITY || !Registry::IsAlive(cameraEntity))
+    XMMATRIX view;
+    XMMATRIX proj;
+    if (!TryGetSceneOverlayMatrices(view, proj))
     {
         return false;
     }
-
-    XMMATRIX view;
-    XMMATRIX proj;
-    Camera::GetCameraMatrices(cameraEntity, view, proj);
     outOrigin = XMVector3Unproject(XMVectorSet(sceneMouse.x, sceneMouse.y, 1.0f, 1.0f), 0.0f, 0.0f, m_SceneViewSize.x,
                                    m_SceneViewSize.y, 0.0f, 1.0f, proj, view, XMMatrixIdentity());
     XMVECTOR farPoint =
@@ -2393,21 +2405,12 @@ void ImGuiManager::PickEntityFromMouse()
         return;
     }
 
-    EntityID cameraEntity = Camera::GetCameraEntity();
-    if (cameraEntity == g_kINVALID_ENTITY || !Registry::IsAlive(cameraEntity))
+    XMVECTOR nearPoint;
+    XMVECTOR rayDir;
+    if (!GetSceneViewRay(mouse, nearPoint, rayDir))
     {
         return;
     }
-
-    XMMATRIX view;
-    XMMATRIX proj;
-    Camera::GetCameraMatrices(cameraEntity, view, proj);
-
-    XMVECTOR nearPoint = XMVector3Unproject(XMVectorSet(mouse.x, mouse.y, 1.0f, 1.0f), 0.0f, 0.0f, width, height, 0.0f,
-                                            1.0f, proj, view, XMMatrixIdentity());
-    XMVECTOR farPoint = XMVector3Unproject(XMVectorSet(mouse.x, mouse.y, 0.5f, 1.0f), 0.0f, 0.0f, width, height, 0.0f,
-                                           1.0f, proj, view, XMMatrixIdentity());
-    XMVECTOR rayDir = XMVector3Normalize(XMVectorSubtract(farPoint, nearPoint));
 
     struct PickHit
     {
@@ -3199,15 +3202,40 @@ void ImGuiManager::PollPendingSceneSave(bool wait)
     {
         return;
     }
-    const SaveResult result = g_PendingSave.get();
-    if (result.Success)
+    bool saved = false;
+    try
     {
-        AddLog("シーンを保存: %s（書き込み %.0f ms・バックグラウンド）", result.Path.c_str(), result.Milliseconds);
+        const SaveResult result = g_PendingSave.get();
+        saved = result.Success;
+        if (saved)
+        {
+            AddLog("シーンを保存: %s（書き込み %.0f ms・バックグラウンド）", result.Path.c_str(), result.Milliseconds);
+        }
+        else
+        {
+            AddLog("シーンの保存に失敗しました: %s", result.Path.c_str());
+        }
     }
-    else
+    catch (const std::exception& error)
     {
-        AddLog("シーンの保存に失敗しました: %s", result.Path.c_str());
-        m_SceneSavedHash = 0; // 未保存（*）に戻す
+        AddLog("シーンの保存に失敗しました: %s", error.what());
+    }
+
+    if (saved && m_EditRevision == g_SavedHashRevision)
+    {
+        return;
+    }
+
+    // 書き込み失敗や保存中の追加編集を、次の分割ハッシュや読込直後の安定待ちで消さない。
+    g_SavedHashPending = false;
+    m_SceneSettleUntil = 0.0;
+    m_SceneSavedHash = 0;
+    if (m_ExecuteSceneAction)
+    {
+        m_ExecuteSceneAction = false;
+        m_PendingSceneAction = SceneAction::None;
+        m_PendingScenePath.clear();
+        AddLog("未保存の変更があるため、シーンの切り替えまたは終了を中止しました");
     }
 }
 
@@ -3260,12 +3288,21 @@ bool ImGuiManager::SaveScene(const filesystem::path& path)
     return true;
 }
 
-void ImGuiManager::DestroySceneEntities()
+bool ImGuiManager::DestroySceneEntities()
 {
-    PollPendingSceneSave(true);    // 書き込み中の保存を終わらせてから
+    PollPendingSceneSave(true);
+    // 旧シーンの GPU リソースを解放する前に一度だけ待つ。失敗時は選択・履歴も残す。
+    if (!GraphicsDevice::WaitForGpuIdle())
+    {
+        AddLog("GPU の同期に失敗したため、シーンの切り替えを中止しました");
+        return false;
+    }
+    // Opening or creating a scene keeps the editor camera ID, even for an empty scene.
+    // Cut once after the old scene's fence succeeds, not on every restored object.
+    Camera::NotifyCut();
+    EditorVisibility::Clear();
     g_TrackingHash.Active = false; // 途中の変更判定は捨てる（エンティティが入れ替わるため）
     g_RecordCache.clear();         // 別のシーンの書き出し結果は使わない（ハッシュで弾かれるが、メモリを解放する）
-    GraphicsDevice::WaitForGpuIdle();
     ProceduralScene::ShutdownTerrainChunks();
     if (ProjectManager::IsPlaying())
     {
@@ -3287,10 +3324,11 @@ void ImGuiManager::DestroySceneEntities()
     {
         World::DestroyEntity(Entity(entity));
     }
+    return true;
 }
 
-void ImGuiManager::RestoreLoadedEntity(EntityID entity, Json::Value& record,
-                                       const unordered_map<EntityID, EntityID>& entityMap)
+void ImGuiManager::RestoreLoadedEntityAfterGpuIdle(EntityID entity, Json::Value& record,
+                                                   const unordered_map<EntityID, EntityID>& entityMap)
 {
     EntitySnapshot snapshot{};
     snapshot.Entity = entity;
@@ -3328,7 +3366,7 @@ void ImGuiManager::RestoreLoadedEntity(EntityID entity, Json::Value& record,
     }
     snapshot.Transform.IsDirty = true;
     snapshot.Transform.HasPreviousWorld = false;
-    ApplySnapshot(snapshot);
+    ApplySnapshotAfterGpuIdle(snapshot);
 
     bool hasInstancing = false;
     InstancingComponent instancing{};
@@ -3511,15 +3549,17 @@ void ImGuiManager::RebuildLoadedEntity(EntityID entity, const Json::Value& recor
 
 bool ImGuiManager::LoadScene(const filesystem::path& path)
 {
+    using Clock = std::chrono::steady_clock;
+    const auto begin = Clock::now();
     ifstream stream(path, ios::binary);
     if (!stream)
     {
         AddLog("シーンを開けません: %s", ToUtf8(path).c_str());
         return false;
     }
-    EditorVisibility::Clear(); // #5 表示 / ロックはシーンごと（エンティティ ID が別物になる）
     Json::Value root;
     Json::CharReaderBuilder reader;
+    reader["collectComments"] = false;
     string parseError;
     if (!Json::parseFromStream(reader, stream, &root, &parseError) || !root.isObject() ||
         root.get("format", "").asString() != "DX12Scene" || !root["entities"].isArray())
@@ -3531,8 +3571,10 @@ bool ImGuiManager::LoadScene(const filesystem::path& path)
     {
         AddLog("新しい形式のシーンです（version %d）。読める項目だけ読み込みます", root["version"].asInt());
     }
+    const auto parsed = Clock::now();
     const Json::Value& records = root["entities"];
-    if (records.size() + CollectSceneEntities().size() > g_kMAX_ENTITIES)
+    const auto recordCount = records.size();
+    if (recordCount + CollectSceneEntities().size() > g_kMAX_ENTITIES)
     {
         AddLog("シーンのエンティティ数が上限を超えています");
         return false;
@@ -3541,9 +3583,11 @@ bool ImGuiManager::LoadScene(const filesystem::path& path)
     // 現在のシーンを破棄する前にエンティティ表全体を検証する。ファイル ID が重複していたり
     // 不正だったりすると参照の再割り当てが曖昧になり、従来は ModelTest の
     // 実行時リソースが一部だけ再構築された状態で残ることがあった。
-    unordered_set<EntityID> fileIds;
-    fileIds.reserve(records.size());
-    for (Json::ArrayIndex i = 0; i < records.size(); ++i)
+    unordered_map<EntityID, EntityID> idMap;
+    idMap.reserve(recordCount);
+    vector<EntityID> fileIds;
+    fileIds.reserve(recordCount);
+    for (Json::ArrayIndex i = 0; i < recordCount; ++i)
     {
         if (!records[i].isObject())
         {
@@ -3557,11 +3601,12 @@ bool ImGuiManager::LoadScene(const filesystem::path& path)
             return false;
         }
         const EntityID fileId = id.isUInt() ? id.asUInt() : static_cast<EntityID>(i);
-        if (fileId == g_kINVALID_ENTITY || !fileIds.insert(fileId).second)
+        if (fileId == g_kINVALID_ENTITY || !idMap.emplace(fileId, g_kINVALID_ENTITY).second)
         {
             AddLog("シーンファイルが不正です: entity id %u が無効または重複しています", fileId);
             return false;
         }
+        fileIds.push_back(fileId);
     }
 
     // 静的モデルのベイクを並列に先読みする（エンティティの破棄・ID の確保と並行してファイルを読む）
@@ -3578,48 +3623,75 @@ bool ImGuiManager::LoadScene(const filesystem::path& path)
         ModelManager::PrefetchStaticModels(models);
     }
 
-    DestroySceneEntities();
+    const auto beforeRelease = Clock::now();
+    const auto firstIdleSignal = GraphicsDevice::GetIdleSignalCount();
+    if (!DestroySceneEntities())
+    {
+        ModelManager::EndStaticModelPrefetch();
+        return false;
+    }
+    // 旧シーンの破棄後は、復元が途中で失敗しても Ctrl+S で元のファイルを上書きしない。
+    m_ScenePath.clear();
+    const auto released = Clock::now();
 
     // 1回目：ID を確保（カメラの追従対象やタイムラインの参照を付け替えるため）
-    unordered_map<EntityID, EntityID> idMap;
-    vector<EntityID> created(records.size(), g_kINVALID_ENTITY);
-    for (Json::ArrayIndex i = 0; i < records.size(); ++i)
+    for (EntityID fileId : fileIds)
     {
-        const EntityID entity = World::CreateEntity().GetID();
-        created[i] = entity;
-        const EntityID fileId = records[i].get("id", i).asUInt();
-        idMap[fileId] = entity;
+        idMap.at(fileId) = World::CreateEntity().GetID();
     }
 
-    // 2回目：コンポーネントを復元 → 実行時リソースを作り直す
-    for (Json::ArrayIndex i = 0; i < records.size(); ++i)
+    // 旧シーンは同期・破棄済み。新規の空エンティティを一度ずつ復元するだけなので、
+    // すでに復元した別のエンティティのアップロードをここで直列化しない。
+    auto& mutableRecords = root["entities"]; // 読み込み用 Archive は非 const 参照を取る。JSON 木を複製しない。
+    Json::ArrayIndex restored = 0;
+    for (Json::ArrayIndex i = 0; i < recordCount; ++i)
     {
-        const EntityID entity = created[i];
+        const EntityID entity = idMap.at(fileIds[i]);
         if (entity == g_kINVALID_ENTITY)
         {
             continue;
         }
         try
         {
-            Json::Value record = records[i];
-            RestoreLoadedEntity(entity, record, idMap);
+            RestoreLoadedEntityAfterGpuIdle(entity, mutableRecords[i], idMap);
+            ++restored;
+            continue;
         }
         catch (const std::exception& error)
         {
             AddLog("シーン: entity #%u の復元を中止しました: %s", entity, error.what());
-            World::DestroyEntity(Entity(entity));
-            created[i] = g_kINVALID_ENTITY;
         }
         catch (...)
         {
             AddLog("シーン: entity #%u の復元中に不明な例外が発生しました", entity);
-            World::DestroyEntity(Entity(entity));
-            created[i] = g_kINVALID_ENTITY;
         }
+        // 部分的にアップロードしたリソースを破棄する場合は、改めて同期する。
+        if (!GraphicsDevice::WaitForGpuIdle())
+        {
+            // 復元途中のエンティティは GPU リソースを持ち得るので触らない。
+            // ID を確保しただけの後続エンティティだけを回収する。
+            for (Json::ArrayIndex j = i + 1; j < recordCount; ++j)
+            {
+                World::DestroyEntity(Entity(idMap.at(fileIds[j])));
+            }
+            ModelManager::EndStaticModelPrefetch();
+            g_BaselineValid = false;
+            g_BaselineBodies.clear();
+            g_SavedHashPending = false;
+            m_SceneSavedHash = 0;
+            m_SceneSettleUntil = 0.0;
+            m_SceneNextHashTime = 0.0;
+            EditorQol::OnSceneChanged();
+            AddLog("シーン復元中の GPU 同期に失敗しました。元のシーンは上書きしません");
+            return false;
+        }
+        World::DestroyEntity(Entity(entity));
+        idMap.at(fileIds[i]) = g_kINVALID_ENTITY;
     }
 
     ModelManager::EndStaticModelPrefetch(); // 使わなかった先読み（読み込みに失敗したモデルなど）を捨てる
 
+    const auto rebuilt = Clock::now();
     // アセットブラウザの「シーン作成」で作った空シーン：新規シーンと同じ既定のカメラと太陽を置く
     if (records.size() == 0 && root.get("createDefaults", false).asBool())
     {
@@ -3635,14 +3707,34 @@ bool ImGuiManager::LoadScene(const filesystem::path& path)
     m_ScenePath = RelativeToWorkingDirectory(path);
     BeginSceneBaseline(3.0);
     SaveProjectSettings();
-    AddLog("シーンを開きました: %s（%u エンティティ）", ToUtf8(m_ScenePath).c_str(), records.size());
+    root.clear();
+    const auto end = Clock::now();
+    const auto ms = [](Clock::time_point a, Clock::time_point b) {
+        return std::chrono::duration<double, std::milli>(b - a).count();
+    };
+    AddLog("シーンを開きました: %s（復元 %u/%u・合計 %.1f ms）", ToUtf8(m_ScenePath).c_str(), restored, recordCount,
+           ms(begin, end));
+    AddLog("シーン切替 (ms): 読込 %.1f・検証/先読み %.1f・同期/破棄 %.1f・復元 %.1f・後処理 %.1f・フェンス増分 %llu",
+           ms(begin, parsed), ms(parsed, beforeRelease), ms(beforeRelease, released), ms(released, rebuilt),
+           ms(rebuilt, end), GraphicsDevice::GetIdleSignalCount() - firstIdleSignal);
+    if (ms(begin, end) >= 50.0 || IsStartupTimingEnabled())
+    {
+        WriteGraphicsLog("Scene switch (%u/%u): parse %.2f ms, validate/prefetch %.2f ms, idle/release %.2f ms, "
+                         "restore %.2f ms, finalize %.2f ms, total %.2f ms, idle signals %llu\n",
+                         restored, recordCount, ms(begin, parsed), ms(parsed, beforeRelease),
+                         ms(beforeRelease, released), ms(released, rebuilt), ms(rebuilt, end), ms(begin, end),
+                         GraphicsDevice::GetIdleSignalCount() - firstIdleSignal);
+    }
     return true;
 }
 
 // 新規シーン：Unityと同じく「Main Camera」と平行光源（太陽）だけを置く
 void ImGuiManager::CreateNewScene()
 {
-    DestroySceneEntities();
+    if (!DestroySceneEntities())
+    {
+        return;
+    }
     Camera::CreateGameCamera("Main Camera", {0.0f, 1.0f, -10.0f}, {0.0f, 1.0f, 0.0f}, XM_PIDIV4, true);
     Sun::CreateDefault();
     if (auto* physics = SystemManager::GetSystem<PhysicsSystem>())
@@ -3811,7 +3903,7 @@ void ImGuiManager::UpdateSceneTracking()
 
 void ImGuiManager::RequestSceneAction(SceneAction action, const filesystem::path& path)
 {
-    if (m_PendingSceneAction != SceneAction::None && !m_ExecuteSceneAction)
+    if (m_PendingSceneAction != SceneAction::None)
     {
         return; // 確認中
     }
@@ -3842,7 +3934,7 @@ void ImGuiManager::RequestQuit()
     {
         return; // 未保存の確認をブループリントエディターで出す
     }
-    if (!IsSceneDirty())
+    if (!IsSceneDirty() && !g_PendingSave.valid())
     {
         PostQuitMessage(0);
         return;
@@ -3854,6 +3946,13 @@ void ImGuiManager::RequestQuit()
 void ImGuiManager::ProcessSceneAction()
 {
     if (!m_ExecuteSceneAction)
+    {
+        return;
+    }
+    // 同じファイルを開き直す場合も、保存先の置換が終わってから読む。
+    // 保存中は描画を続け、失敗や追加編集があれば PollPendingSceneSave が操作を取り消す。
+    PollPendingSceneSave(false);
+    if (!m_ExecuteSceneAction || g_PendingSave.valid())
     {
         return;
     }
@@ -4283,7 +4382,7 @@ EntityID ImGuiManager::LoadPrefabInstance(const filesystem::path& path, EntityID
         {
             const EntityID fileId = record["id"].asUInt();
             const EntityID entity = entityMap.at(fileId);
-            RestoreLoadedEntity(entity, record, entityMap);
+            RestoreLoadedEntityAfterGpuIdle(entity, record, entityMap);
             if (!ComponentManager::HasComponent<NameComponent>(entity))
             {
                 ComponentManager::AddComponent(entity, ComponentType::NAME);
@@ -4339,11 +4438,17 @@ EntityID ImGuiManager::LoadPrefabInstance(const filesystem::path& path, EntityID
     }
     catch (const std::exception& exception)
     {
+        // 再構築中に発行されたアップロードも、ロールバックによる解放の前に完了させる。
+        if (!GraphicsDevice::WaitForGpuIdle())
+        {
+            AddLog("プレハブの復元中に GPU 同期に失敗しました: %s", exception.what());
+            return g_kINVALID_ENTITY;
+        }
         for (EntityID entity : loaded)
         {
             World::DestroyEntity(Entity(entity));
         }
-        RestoreHistoryGroup(before);
+        RestoreHistoryGroupAfterGpuIdle(before);
         AddLog("プレハブ復元失敗: %s", exception.what());
         return g_kINVALID_ENTITY;
     }
@@ -4513,24 +4618,40 @@ void ImGuiManager::ValidateEditorObjects()
         check(SceneHierarchy::SetParent(childId, root), "parent assignment");
         check(!SceneHierarchy::SetParent(root, childId), "cycle rejection");
         SelectEntity(root);
+        SelectEntity(affineEntity.GetID(), true);
         SelectEntity(childId, true);
         const auto before = child.Get<TransformComponent>();
-        auto after = before;
-        after.Position.x += 5;
-        ApplySelectionTransform(before, after);
+        auto intermediate = before;
+        intermediate.Position.x += 2;
+        ApplySelectionTransform(before, intermediate);
+        auto after = intermediate;
+        after.Position.x += 3;
+        ApplySelectionTransform(intermediate, after);
+        check(m_PendingUndo.size() == 3 && m_PendingUndo.front().Entity == root,
+              "one snapshot per affected entity across repeated drag updates");
         FinalizeUndoCaptureIfIdle(true);
-        check(std::abs(position(root) - 6) < 0.0001f && std::abs(position(childId) - 8) < 0.0001f,
-              "parent and child selection transforms once");
+        check(std::abs(position(root) - 6) < 0.0001f && std::abs(position(childId) - 8) < 0.0001f &&
+                  std::abs(position(affineEntity.GetID()) - 8) < 0.0001f,
+              "parent and child selection transforms once alongside another root");
+        const auto undoFence = GraphicsDevice::GetIdleSignalCount();
         Undo();
-        check(std::abs(position(root) - 1) < 0.0001f && std::abs(position(childId) - 3) < 0.0001f, "group undo");
+        check(GraphicsDevice::GetIdleSignalCount() == undoFence + 1, "one GPU wait per undo group");
+        check(std::abs(position(root) - 1) < 0.0001f && std::abs(position(childId) - 3) < 0.0001f &&
+                  std::abs(position(affineEntity.GetID()) - 3) < 0.0001f,
+              "group undo");
+        const auto redoFence = GraphicsDevice::GetIdleSignalCount();
         Redo();
-        check(std::abs(position(childId) - 8) < 0.0001f, "group redo");
+        check(GraphicsDevice::GetIdleSignalCount() == redoFence + 1, "one GPU wait per redo group");
+        check(std::abs(position(childId) - 8) < 0.0001f && std::abs(position(affineEntity.GetID()) - 8) < 0.0001f,
+              "group redo");
         DrawInspectorWindow();
         DrawHierarchyWindow();
         SelectEntity(root);
         check(SavePrefabAsset(root, path), "prefab creation");
         const XMFLOAT3 dropPosition{20, 0, 0};
+        const auto prefabFence = GraphicsDevice::GetIdleSignalCount();
         const EntityID instance = LoadPrefabInstance(path, g_kINVALID_ENTITY, nullptr, &dropPosition);
+        check(GraphicsDevice::GetIdleSignalCount() == prefabFence + 1, "one GPU wait per transform-only prefab");
         check(instance != g_kINVALID_ENTITY, "prefab placement");
         EntityID instanceChild = g_kINVALID_ENTITY;
         for (EntityID entity : SceneHierarchy::Entities())
@@ -4831,9 +4952,13 @@ bool ImGuiManager::RevertEntityToSaved(EntityID entity, const string& componentK
             record.removeMember(componentKey);
         }
     }
+    if (!GraphicsDevice::WaitForGpuIdle())
+    {
+        return false;
+    }
     FinalizeUndoCaptureIfIdle(true);
     PushUndoSnapshot(CaptureEntity(entity));
-    RestoreLoadedEntity(entity, record, identity);
+    RestoreLoadedEntityAfterGpuIdle(entity, record, identity);
     GpuSceneChanges::Notify(entity);
     ++m_EditRevision;
     m_SceneNextHashTime = 0.0; // 次のフレームで判定し直す
@@ -4864,15 +4989,12 @@ const char* ImGuiManager::SceneComponentLabel(const string& key)
 // ============================================================================ UE 風の選択 / 配置操作
 void ImGuiManager::BoxSelectEntities(ImVec2 screenMin, ImVec2 screenMax, bool additive)
 {
-    const EntityID cameraEntity = Camera::GetCameraEntity();
-    if (cameraEntity == g_kINVALID_ENTITY || !Registry::IsAlive(cameraEntity) || m_SceneViewSize.x <= 0.0f ||
-        m_SceneViewSize.y <= 0.0f)
+    XMMATRIX view;
+    XMMATRIX projection;
+    if (m_SceneViewSize.x <= 0.0f || m_SceneViewSize.y <= 0.0f || !TryGetSceneOverlayMatrices(view, projection))
     {
         return;
     }
-    XMMATRIX view;
-    XMMATRIX projection;
-    Camera::GetCameraMatrices(cameraEntity, view, projection);
     const XMMATRIX viewProjection = view * projection;
     vector<EntityID> hits;
     for (EntityID entity : World::GetView<TransformComponent>())

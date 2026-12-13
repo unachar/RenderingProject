@@ -6,9 +6,9 @@
 
 Deferred Lightingで仮想太陽の直接照明だけに雲の透過率を掛ける。Raster/DXR/Contact/Distance Fieldの遮蔽を取得した後に適用するため、DXRで雲影を上書きしない。直接光のdiffuse/specularが同じ減衰を受け、環境光や他の光源は雲影で暗くしない。背景の太陽円盤は既存の `Scattering + Scene * Transmittance` 合成で雲に隠れる。
 
-Noise生成・Wind更新・定数UploadはDeferred Lightingの前に一度だけ実行し、雲描画でも同じ状態を使用する。フレーム別Uploadは112bytes/256bytes strideを維持。PostProcess root signatureへNoise SRV t31/t32、Cloud b9とWrap sampler s3を追加した。初期化失敗時には有効なnull volumeと無効定数をバインドする。
+Noise生成・Wind更新・定数UploadはDeferred Lightingの前に一度だけ実行し、雲描画でも同じ状態を使用する。雲定数は416バイトで、フレーム別のストライドは512バイト。フォグ用の無効定数も同じ範囲をゼロにする。PostProcess root signatureへNoise SRV t31/t32、Cloud b9とWrap sampler s3を追加した。初期化失敗時には有効なnull volumeと無効定数をバインドする。
 
-使用するにはDeferred Pipelineの **Procedural Cloud > Enable clouds** をONにする。**Cloud shadows** は既定ON。OFFにすると地表影だけ無効になり、雲内部の自己陰影と散乱は維持する。設定は従来どおり実行時のみ。
+使用するにはDeferred Pipelineの **Procedural Cloud > Enable clouds** をONにする。**Cloud shadows** は既定ON。OFFにしても雲内部の自己陰影と散乱は維持する。
 
 ## 雲の隙間からのライトシャフト
 
@@ -16,7 +16,14 @@ Noise生成・Wind更新・定数UploadはDeferred Lightingの前に一度だけ
 雲が遮る領域では散乱が減り、隙間を通る光が筋として残る。雲が有効な場合は物理空の背景にも
 フロクセルフォグを合成する。正の Mie g は太陽を向いた視線で前方散乱を強める。
 
-`Cloud shadows` を有効にし、大気の「ライトシャフト強度」とフロクセルフォグの散乱強度で明るさを調整する。
+**雲間の光芒を地表の雲影と連動** は既定ON。従来どおり `Cloud shadows` と一緒に切り替わる。
+地表を暗くせず光芒を出すには連動と `Cloud shadows` を両方OFFにし、**雲間の光芒のコントラスト** を 1～2 から調整する。
+コントラスト 0 では雲による遮光なし、1（既定）では通常の透過率 T、1 より大きい値 k（最大 4）では `T^k`。
+例えば 2 なら T=0.5 の雲の下では散乱に寄与する直射光が 0.25、晴れた隙間は 1 のまま。
+0～1 では遮光なしと通常値の間を線形補間する。建物の影、地表、気体の凝縮物、他の光源にはこの係数を掛けない。
+この2項目はエディター設定に保存される。フロクセルの積分と大気・高さフォグの双方で同じ係数を使う。
+
+大気の「ライトシャフト強度」とフロクセルフォグの散乱強度で明るさを調整する。
 高い雲まで光を見せる場合は大気の高度減衰を弱め、フォグの遠距離も対象の雲に合わせる。
 極端に高い Mie g は光を太陽付近へ集中させるため、広がる光芒の確認には 0.65～0.8 程度から調整する。
 
@@ -24,8 +31,9 @@ Noise生成・Wind更新・定数UploadはDeferred Lightingの前に一度だけ
 ノイズはピクセルとコンピュートの両方から読める状態に保つ。フォグの履歴を無効にした場合は
 深度サンプルと合成のディザーを固定し、時間方向のちらつきを抑える。
 
-`scripts/validate-clouds.ps1 -Configuration Debug` は364フレームを実行する。
-末尾で太陽・カメラ・風・フォグのサンプルを固定し、雲影のON/OFFによって物理空のHDR散乱が変化することを確認する。
+`tools/cloud_shaft_test.cpp` で連動の既定値、独立切り替え、範囲外の補正を検証できる。
+描画検証は `DX12_CLOUD_TEST=1`、`DX12_VALIDATION_MODE=1`、`DX12_STARTUP_SMOKE_FRAMES=364` を指定して実行する。
+末尾で太陽・カメラ・風・フォグのサンプルを固定し、地表の雲影と連動を両方OFFのまま、物理空のHDR散乱がコントラスト 0 のときより 1 のときに小さくなるか確認する。
 比較画像は `cloud-shafts-shadowed.png` と `cloud-shafts-unshadowed.png`。
 
 ## 近似と範囲

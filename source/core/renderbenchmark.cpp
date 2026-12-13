@@ -52,12 +52,12 @@ namespace
     std::unordered_map<uint64_t, Metadata> g_Metadata;
     std::filesystem::path g_Directory;
     std::ofstream g_Frames, g_Passes;
-    std::ofstream g_Streaming;
+    std::ofstream g_Streaming, g_Captures;
     bool g_FixedCamera = false;
     uint64_t g_PeakLocalUsage = 0;
     ComPtr<IDXGIAdapter3> g_Adapter;
-    uint32_t g_Warmup = 120;
-    uint32_t g_Measured = 600;
+    RenderBenchmark::CapturePlan g_Plan;
+    uint32_t g_SavedCaptures = 0;
     uint64_t g_FirstSerial = 0;
     uint64_t g_LastRecorded = 0;
     XMFLOAT3 g_CameraOrigin{}, g_CameraTarget{};
@@ -67,8 +67,6 @@ namespace
     bool g_DebugVgStats = false;
     bool g_Failed = false;
     bool g_SettingsCaptured = false;
-    bool g_NativeResolution = false;
-    bool g_LowResolution250p = false;
     std::string g_LightingWorkload = "saved";
     bool g_DynamicLights = false;
     struct MovingLight
@@ -138,29 +136,21 @@ namespace
         }
     }
 
-    float BenchmarkScale()
-    {
-        return g_LowResolution250p ? 0.35f : (g_NativeResolution ? 1.0f : 0.3f);
-    }
-    UINT BenchmarkWidth()
-    {
-        return g_LowResolution250p ? 448u : (g_NativeResolution ? 1280u : 384u);
-    }
-    UINT BenchmarkHeight()
-    {
-        return g_LowResolution250p ? 252u : (g_NativeResolution ? 720u : 216u);
-    }
-
-    uint32_t ReadCount(const char* name, uint32_t fallback, uint32_t minimum)
+    uint32_t ReadCount(const char* name, uint32_t fallback, uint32_t minimum, uint32_t maximum = 100000)
     {
         char value[32]{};
-        if (!GetEnvironmentVariableA(name, value, sizeof(value)))
+        const DWORD length = GetEnvironmentVariableA(name, value, sizeof(value));
+        if (!length)
         {
             return fallback;
         }
+        if (length >= sizeof(value) || value[0] == '-')
+        {
+            throw std::runtime_error(std::string("Invalid benchmark count: ") + name);
+        }
         char* end = nullptr;
         const unsigned long parsed = strtoul(value, &end, 10);
-        if (!end || *end || parsed < minimum || parsed > 100000)
+        if (!end || end == value || *end || parsed < minimum || parsed > maximum)
         {
             throw std::runtime_error(std::string("Invalid benchmark count: ") + name);
         }
@@ -242,13 +232,15 @@ namespace
         g_DynamicLights = GetEnvironmentVariableA("DX12_BENCHMARK_DYNAMIC_LIGHTS", dynamicLights, sizeof(dynamicLights)) && atoi(dynamicLights) != 0;
         ApplyLightingWorkload(0);
         char native[8]{};
-        g_NativeResolution = GetEnvironmentVariableA("DX12_RENDER_BENCHMARK_NATIVE", native, sizeof(native)) > 0 &&
-                             atoi(native) != 0;
+        g_Plan.Native = GetEnvironmentVariableA("DX12_RENDER_BENCHMARK_NATIVE", native, sizeof(native)) > 0 &&
+                        atoi(native) != 0;
         char lowResolution[8]{};
-        g_LowResolution250p = GetEnvironmentVariableA("DX12_RENDER_BENCHMARK_250P", lowResolution,
-                                                     sizeof(lowResolution)) > 0 && atoi(lowResolution) != 0;
-        g_Warmup = ReadCount("DX12_RENDER_BENCHMARK_WARMUP", 120, 2);
-        g_Measured = ReadCount("DX12_RENDER_BENCHMARK_SAMPLES", 600, 2);
+        g_Plan.Low250p = GetEnvironmentVariableA("DX12_RENDER_BENCHMARK_250P", lowResolution,
+                                                sizeof(lowResolution)) > 0 && atoi(lowResolution) != 0;
+        g_Plan.FullHd = ReadCount("DX12_RENDER_BENCHMARK_1080P", 0, 0, 1) != 0;
+        g_Plan.Warmup = ReadCount("DX12_RENDER_BENCHMARK_WARMUP", g_Plan.Warmup, 2);
+        g_Plan.Samples = ReadCount("DX12_RENDER_BENCHMARK_SAMPLES", g_Plan.Samples, 2);
+        g_Plan.Captures = ReadCount("DX12_RENDER_BENCHMARK_CAPTURE_FRAMES", 1, 1, 32);
         char label[128]{};
         GetEnvironmentVariableA("DX12_RENDER_BENCHMARK_RUN", label, sizeof(label));
         std::string name = label[0] ? label : "run-" + std::to_string(GetCurrentProcessId());
@@ -267,6 +259,15 @@ namespace
         g_Frames.open(g_Directory / "frames.csv");
         g_Passes.open(g_Directory / "passes.csv");
         g_Streaming.open(g_Directory / "streaming.csv");
+        if (g_Plan.Captures > 1)
+        {
+            g_Captures.open(g_Directory / "captures.csv");
+            g_Captures << "FrameIndex,SceneSignature,CameraTargetHash\n";
+            if (!g_Captures)
+            {
+                throw std::runtime_error("Cannot open benchmark capture list");
+            }
+        }
         g_Streaming << "Serial,ResidentPages,RequestedPages,LoadingPages,EvictedPages,IoErrors,DiskBytes,PoolBytes,"
                        "StagingBytes,IoMilliseconds,CopyMilliseconds,ClusteredBlas\n";
         g_FixedCamera = ReadCount("DX12_RENDER_BENCHMARK_FIXED_CAMERA", 0, 0) != 0;
@@ -304,12 +305,16 @@ namespace
             factory->EnumAdapterByLuid(GraphicsDevice::GetDevice()->GetAdapterLuid(), IID_PPV_ARGS(&g_Adapter));
         }
         std::ofstream metadata(g_Directory / "metadata.txt");
-        metadata << "scenario=startup-camera-path-v1\nfixed_step_seconds=0.016666666666666666\nwarmup=" << g_Warmup
-                 << "\nsamples=" << g_Measured << "\ndxr=" << Raytracing::IsAvailable()
+        metadata << "scenario=startup-camera-path-v1\nfixed_step_seconds=0.016666666666666666\nwarmup=" << g_Plan.Warmup
+                 << "\nsamples=" << g_Plan.Samples << "\ndxr=" << Raytracing::IsAvailable()
                  << "\nnrd=" << NrdDenoiser::IsCompiled() << '\n';
         metadata
-            << "requested_input_width=" << BenchmarkWidth() << "\nrequested_input_height=" << BenchmarkHeight()
-            << "\nrequested_output_width=1280\nrequested_output_height=720\n";
+            << "requested_input_width=" << g_Plan.InputWidth() << "\nrequested_input_height=" << g_Plan.InputHeight()
+            << "\nrequested_output_width=" << g_Plan.OutputWidth() << "\nrequested_output_height=" << g_Plan.OutputHeight() << '\n';
+        if (g_Plan.Captures > 1)
+        {
+            metadata << "capture_frames=" << g_Plan.Captures << '\n';
+        }
         metadata << "gpu_scope=direct-frame-commands\n";
         metadata << "direct_lighting=" << static_cast<int>(MegaLights::GetRequestedMode()) << '\n';
         metadata << "gi_resampling=" << RenderQuality::GetGiResamplingMode()
@@ -348,13 +353,13 @@ namespace
         auto& cycle = DayNightCycle::GetSettings();
         cycle.Running = false;
         cycle.PreviewInEditor = false;
-        RenderConfiguration::Resize(1280, 720);
-        RenderConfiguration::SetResolutionScale(BenchmarkScale());
+        RenderConfiguration::Resize(g_Plan.OutputWidth(), g_Plan.OutputHeight());
+        RenderConfiguration::SetResolutionScale(g_Plan.Scale());
         const auto camera = Camera::GetCameraEntity();
         g_CameraOrigin = ComponentManager::GetComponentUnchecked<TransformComponent>(camera).Position;
         g_CameraTarget = ComponentManager::GetComponentUnchecked<CameraComponent>(camera).Target;
         g_FirstSerial = RenderProfiler::GetFrameSerial() + 1;
-        g_Window = std::make_unique<RenderMeasurement::Window>(g_FirstSerial, g_Warmup, g_Measured);
+        g_Window = std::make_unique<RenderMeasurement::Window>(g_FirstSerial, g_Plan.Warmup, g_Plan.Samples);
     }
 
     void Record(const RenderProfiler::FrameSnapshot& snapshot)
@@ -462,7 +467,7 @@ void RenderBenchmark::BeforeFrame(uint64_t frame)
         World::SetFixedFrameRateEnabled(false);
         PerformanceGovernor::GetOptions().Enabled = false;
         RenderProfiler::SetEnabled(true);
-        RenderConfiguration::SetResolutionScale(BenchmarkScale());
+        RenderConfiguration::SetResolutionScale(g_Plan.Scale());
         auto& cycle = DayNightCycle::GetSettings();
         cycle.Running = false;
         cycle.PreviewInEditor = false;
@@ -484,7 +489,7 @@ void RenderBenchmark::BeforeFrame(uint64_t frame)
                 g_CameraTarget =
                     ComponentManager::GetComponentUnchecked<CameraComponent>(Camera::GetCameraEntity()).Target;
             }
-            RenderConfiguration::Resize(1280, 720);
+            RenderConfiguration::Resize(g_Plan.OutputWidth(), g_Plan.OutputHeight());
         }
         if (g_DebugMeshletColors)
         {
@@ -508,7 +513,7 @@ void RenderBenchmark::BeforeFrame(uint64_t frame)
         camera.Target = g_CameraTarget;
         camera.AllowUserControl = false;
         camera.LockOnTarget = g_kINVALID_ENTITY;
-        if (frame + 1 == g_Warmup)
+        if (frame + 1 == g_Plan.Warmup)
         {
             std::ofstream settings(g_Directory / "settings.cfg", std::ios::binary);
             settings << ImGuiManager::SerializeProjectSettings();
@@ -545,7 +550,8 @@ void RenderBenchmark::AfterFrame()
     metadata.LightSampleScale = lighting.SampleScale;
     metadata.GeometryStreaming = VirtualGeometryStreaming::GetStatistics();
     metadata.ClusteredBlas = Raytracing::GetBlasStatistics().ClusteredBottomLevels;
-    if (RenderProfiler::GetFrameSerial() >= g_FirstSerial + g_Warmup &&
+    const auto serial = RenderProfiler::GetFrameSerial();
+    if (serial >= g_FirstSerial + g_Plan.Warmup &&
         MegaLights::GetSettings().Enabled &&
         ((requestedLighting == MegaLights::Mode::Rtxdi && !lighting.RtxdiActive) ||
          (requestedLighting == MegaLights::Mode::Stochastic && lighting.ActiveMode != MegaLights::Mode::Stochastic)))
@@ -560,15 +566,17 @@ void RenderBenchmark::AfterFrame()
     metadata.InputHeight = GraphicsDevice::GetSceneHeight();
     metadata.OutputWidth = GraphicsDevice::GetWidth();
     metadata.OutputHeight = GraphicsDevice::GetHeight();
-    if (RenderProfiler::GetFrameSerial() >= g_FirstSerial + g_Warmup &&
-        (metadata.InputWidth != BenchmarkWidth() || metadata.InputHeight != BenchmarkHeight() || metadata.OutputWidth != 1280 ||
-         metadata.OutputHeight != 720))
+    if (serial >= g_FirstSerial + g_Plan.Warmup &&
+        (metadata.InputWidth != g_Plan.InputWidth() || metadata.InputHeight != g_Plan.InputHeight() ||
+         metadata.OutputWidth != g_Plan.OutputWidth() || metadata.OutputHeight != g_Plan.OutputHeight()))
     {
         g_Failed = true;
         WriteGraphicsLog("Render benchmark: resolution drift, input=%ux%u output=%ux%u\n", metadata.InputWidth,
                          metadata.InputHeight, metadata.OutputWidth, metadata.OutputHeight);
+        return;
     }
-    if (g_Adapter)
+    const uint64_t firstCapture = g_FirstSerial + g_Plan.FirstCapture();
+    if (g_Adapter && serial <= firstCapture)
     {
         DXGI_QUERY_VIDEO_MEMORY_INFO info{};
         metadata.MemoryValid = SUCCEEDED(g_Adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info));
@@ -579,19 +587,30 @@ void RenderBenchmark::AfterFrame()
             metadata.LocalBudget = info.Budget;
         }
     }
-    g_Metadata[RenderProfiler::GetFrameSerial()] = metadata;
+    g_Metadata[serial] = metadata;
     if (RenderProfiler::HasLatest())
     {
         Record(RenderProfiler::GetLatest());
     }
-    if (RenderProfiler::GetFrameSerial() == g_FirstSerial + g_Warmup + g_Measured - 1)
+    // The first readback follows the last timed frame. Window::Record rejects every later serial.
+    if (serial >= firstCapture && serial < g_FirstSerial + g_Plan.TotalFrames())
     {
-        const auto capture = g_Directory / "final.png";
-        if (!RenderCapture::SaveScenePng(capture.c_str()))
+        const auto index = serial - firstCapture;
+        const auto capture = g_Directory / (index == 0 ? "final.png" : "capture-" + std::to_string(index) + ".png");
+        if (index != g_SavedCaptures || !RenderCapture::SaveScenePng(capture.c_str()))
         {
             g_Failed = true;
-            WriteGraphicsLog("Render benchmark: final scene capture failed\n");
+            WriteGraphicsLog("Render benchmark: scene capture failed at serial %llu\n", serial);
+            return;
         }
+        if (g_Plan.Captures > 1)
+        {
+            uint64_t targetHash = 14695981039346656037ull;
+            const auto& target = ComponentManager::GetComponentUnchecked<CameraComponent>(Camera::GetCameraEntity()).Target;
+            Hash(targetHash, &target, sizeof(target));
+            g_Captures << serial - g_FirstSerial << ',' << metadata.SceneSignature << ',' << targetHash << '\n';
+        }
+        ++g_SavedCaptures;
     }
 }
 
@@ -607,9 +626,14 @@ bool RenderBenchmark::Finish()
     }
     RenderProfiler::DrainCompletedFrames(Record);
     const auto summary = RenderMeasurement::Summarize(g_Window->Samples());
+    if (g_Captures.is_open())
+    {
+        g_Captures.close();
+        g_Failed |= !g_Captures.good();
+    }
     const bool complete = !g_Failed && g_SettingsCaptured && g_Window->Complete() &&
-                          summary.FrameSamples == g_Measured && summary.CpuSamples == g_Measured &&
-                          summary.GpuSamples == g_Measured;
+                          g_SavedCaptures == g_Plan.Captures && summary.FrameSamples == g_Plan.Samples &&
+                          summary.CpuSamples == g_Plan.Samples && summary.GpuSamples == g_Plan.Samples;
     std::ofstream output(g_Directory / "summary.json");
     output << std::setprecision(17) << "{\"complete\":" << (complete ? "true" : "false")
            << ",\"frames\":" << summary.FrameSamples << ",\"gpuSamples\":" << summary.GpuSamples << ",\"frameMeanMs\":";
@@ -656,5 +680,5 @@ bool RenderBenchmark::Finish()
 
 bool RenderBenchmark::ShouldStop(uint64_t completedFrames)
 {
-    return IsEnabled() && (g_Failed || completedFrames >= static_cast<uint64_t>(g_Warmup) + g_Measured);
+    return IsEnabled() && (g_Failed || completedFrames >= g_Plan.TotalFrames());
 }

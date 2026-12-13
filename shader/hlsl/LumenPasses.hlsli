@@ -406,7 +406,13 @@ float3 LumenDirect(float3 position, float3 normal, uint seed)
         float attenuation, volume;
         ResolveSingleLightCommon(position, light.Direction, light.PositionType, light.Extras, direction, attenuation,
                                  volume);
-        float3 contribution = light.Color.rgb * light.Color.a * saturate(dot(normal, direction)) * attenuation;
+        float cosine = saturate(dot(normal, direction));
+        if (cosine <= 0.0f)
+        {
+            continue;
+        }
+        attenuation *= ReflectionLightTransmission(light.Flags.y, position, direction);
+        float3 contribution = light.Color.rgb * light.Color.a * cosine * attenuation;
         float weight = dot(contribution, float3(0.2126f, 0.7152f, 0.0722f));
         if (weight <= 1e-7f)
         {

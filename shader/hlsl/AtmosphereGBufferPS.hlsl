@@ -462,7 +462,7 @@ float3 RayMarchAtmosphereViewFixed(float3 worldPos, Texture2DArray<float> shadow
             {
                 if (updateShadow)
                 {
-                    cachedCloudVisibility = CloudSunVisibility(samplePos);
+                    cachedCloudVisibility = CloudShaftSunVisibility(samplePos);
                 }
                 visibility *= cachedCloudVisibility;
             }
@@ -677,7 +677,7 @@ HeightFogRayResult IntegrateHeightFogRay(float3 cameraPos, float3 viewDir, float
         // 雲の影は 3D ノイズを数回評価するため、4 ステップごとに更新する。
         if (lighting.SunLit && (stepIndex & 3) == 0)
         {
-            cloudVisibility = CloudSunVisibility(samplePos);
+            cloudVisibility = CloudShaftSunVisibility(samplePos);
         }
 
         float extinction = HeightFogLocalExtinction(samplePos);

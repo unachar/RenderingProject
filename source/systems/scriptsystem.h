@@ -4,6 +4,7 @@
 #include "ecs.h"
 #include "scripting/scriptcomponent.h"
 #include "scripting/unavm.h"
+#include "unascriptbatch.h"
 #include <chrono>
 #include <filesystem>
 #include <string>
@@ -16,10 +17,12 @@ class ScriptSystem final : public SystemBase
     bool m_WasPlaying = false;
 
     // Visual Studio など外部エディターで .una が保存されたことを検出するための更新時刻（パスごと）
-    std::unordered_map<std::string, std::filesystem::file_time_type> m_ScriptAssetWriteTimes;
+    Una::ScriptUpdateBatch::WriteTimes m_ScriptAssetWriteTimes;
     std::chrono::steady_clock::time_point m_NextScriptAssetPollTime{};
 
-    void ReloadChangedScriptAssets();
+    void ReloadChangedScriptAssets(Una::ScriptUpdateBatch& batch);
+    static bool EnsureCompiledInBatch(EntityID entity, ScriptComponent& component, Una::ScriptUpdateBatch& batch,
+                                      bool forceRecompile, const Una::ScriptUpdateBatch::Source* changed = nullptr);
     // 物理の接触イベントを、両側のエンティティのスクリプト（OnCollisionEnter など）へ渡す
     void DispatchContactEvents();
     // 物理の固定ステップの直前に、全スクリプトの OnFixedUpdate を呼ぶ

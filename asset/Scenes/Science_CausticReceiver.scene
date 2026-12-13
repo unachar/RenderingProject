@@ -1,0 +1,143 @@
+{
+  "format": "DX12Scene",
+  "version": 1,
+  "entities": [
+    {
+      "id": 0,
+      "name": {
+        "name": "Main Camera"
+      },
+      "transform": {
+        "position": [
+          -0.35,
+          1.25,
+          -1.7
+        ]
+      },
+      "camera": {
+        "position": [
+          -0.35,
+          1.25,
+          -1.7
+        ],
+        "target": [
+          0,
+          0,
+          0
+        ],
+        "up": [
+          0,
+          1,
+          0
+        ],
+        "gameCamera": true,
+        "mainGameCamera": true,
+        "fov": 0.79,
+        "near": 0.03,
+        "far": 200
+      }
+    },
+    {
+      "id": 1,
+      "name": {
+        "name": "Sun"
+      },
+      "transform": {
+        "position": [
+          2,
+          10,
+          1
+        ]
+      },
+      "light": {
+        "type": 0,
+        "renderMode": 0,
+        "active": true,
+        "direction": [
+          0.19518,
+          0.9759,
+          0.09759
+        ],
+        "position": [
+          2,
+          10,
+          1
+        ],
+        "intensity": 1
+      },
+      "sun": {
+        "target": [
+          0,
+          0,
+          0
+        ],
+        "visualRadius": 0.25,
+        "syncDirectionalLight": true
+      }
+    },
+    {
+      "id": 2,
+      "name": {
+        "name": "Water patch | NaturalScience"
+      },
+      "transform": {
+        "position": [
+          0,
+          0,
+          0
+        ]
+      },
+      "naturalScience": {
+        "enabled": true,
+        "atmosphere": {
+          "MetersPerWorldUnit": 1
+        },
+        "geometricOptics": {
+          "CausticMeshReceiver": true,
+          "CausticAmplitudeMillimeters": 12,
+          "CausticDepthMeters": 0.7,
+          "CausticCellMeters": 0.018,
+          "CausticWaterIndex": 1.333,
+          "CausticCells": 96,
+          "CausticPhotons": 2,
+          "CausticWaveSpeed": 1
+        }
+      }
+    },
+    {
+      "id": 3,
+      "name": {
+        "name": "Ramp and step | UV receiver"
+      },
+      "transform": {
+        "position": [
+          0,
+          0,
+          0
+        ]
+      },
+      "material": {
+        "texture": "asset/texture/Science/caustics.png",
+        "useTexture": true,
+        "shaderClassMode": 1,
+        "shaderClass": 10,
+        "assetCull": 1,
+        "doubleSided": true,
+        "baseColor": [
+          1,
+          1,
+          1,
+          1
+        ]
+      },
+      "mesh": {
+        "primitive": 0,
+        "environment": false
+      },
+      "meshVertices": {
+        "floatsPerVertex": 12,
+        "data": "ZmYmvwrXI75xPQq/eqaPvra3dT8AAAAACtcjPArXozwAAIA/AACAPwAAgD8AAIA/ZmYmvwrXI75xPQo/eqaPvra3dT8AAAAACtcjPEjhej8AAIA/AACAPwAAgD8AAIA/AAAAAI/C9TxxPQo/eqaPvra3dT8AAAAAZmbmPkjhej8AAIA/AACAPwAAgD8AAIA/ZmYmvwrXI75xPQq/eqaPvra3dT8AAAAACtcjPArXozwAAIA/AACAPwAAgD8AAIA/AAAAAI/C9TxxPQo/eqaPvra3dT8AAAAAZmbmPkjhej8AAIA/AACAPwAAgD8AAIA/AAAAAI/C9TxxPQq/eqaPvra3dT8AAAAAZmbmPgrXozwAAIA/AACAPwAAgD8AAIA/AAAAAI/C9TxxPQq/AACAvwAAAAAAAAAA16PwPgrXozwAAIA/AACAPwAAgD8AAIA/AAAAAI/C9TxxPQo/AACAvwAAAAAAAAAA16PwPkjhej8AAIA/AACAPwAAgD8AAIA/AAAAAOxROD5xPQo/AACAvwAAAAAAAAAAcT0KP0jhej8AAIA/AACAPwAAgD8AAIA/AAAAAI/C9TxxPQq/AACAvwAAAAAAAAAA16PwPgrXozwAAIA/AACAPwAAgD8AAIA/AAAAAOxROD5xPQo/AACAvwAAAAAAAAAAcT0KP0jhej8AAIA/AACAPwAAgD8AAIA/AAAAAOxROD5xPQq/AACAvwAAAAAAAAAAcT0KPwrXozwAAIA/AACAPwAAgD8AAIA/AAAAAOxROD5xPQq/AAAAAAAAgD8AAAAAKVwPPwrXozwAAIA/AACAPwAAgD8AAIA/AAAAAOxROD5xPQo/AAAAAAAAgD8AAAAAKVwPP0jhej8AAIA/AACAPwAAgD8AAIA/ZmYmP+xROD5xPQo/AAAAAAAAgD8AAAAApHB9P0jhej8AAIA/AACAPwAAgD8AAIA/AAAAAOxROD5xPQq/AAAAAAAAgD8AAAAAKVwPPwrXozwAAIA/AACAPwAAgD8AAIA/ZmYmP+xROD5xPQo/AAAAAAAAgD8AAAAApHB9P0jhej8AAIA/AACAPwAAgD8AAIA/ZmYmP+xROD5xPQq/AAAAAAAAgD8AAAAApHB9PwrXozwAAIA/AACAPwAAgD8AAIA/"
+      }
+    }
+  ]
+}

@@ -1229,8 +1229,8 @@ void EditorQol::DrawChangesWindow()
         ImGui::End();
         return;
     }
-    ImGui::Text("変更 %zu / 追加 %zu / 削除 %zu", modified.size(), added.size(), removed.size());
-    ImGui::SameLine();
+    ImGui::TextWrapped("変更 %zu / 追加 %zu / 削除 %zu", modified.size(), added.size(), removed.size());
+    EditorWidgets::NextButtonOnRow("保存 (Ctrl+S)");
     if (ImGui::SmallButton("保存 (Ctrl+S)"))
     {
         ImGuiManager::SaveCurrentScene(false);
@@ -1323,11 +1323,14 @@ namespace EditorProps
         }
         const ImGuiStyle& style = g.Style;
         const float scale = EditorPreferences::Get().UiScale;
-        const float labelWidth = EditorPreferences::PropertyLabelWidth(ImGui::GetContentRegionAvail().x);
+        const float available = ImGui::GetContentRegionAvail().x;
+        const float labelWidth = EditorPreferences::PropertyLabelWidth(available);
+        // 狭いドックではラベルを上に逃がす。入力欄の ID と次のウィジェットへの指定はそのまま。
+        const bool stacked = available - labelWidth - style.ItemSpacing.x < ImGui::GetFontSize() * 6.0f;
         const ImVec2 rowMin = window->DC.CursorPos;
         const float rowHeight = ImGui::GetFrameHeight();
         // ラベル列の右端は、既定値から変えた印（AfterProperty が値の左に描く点）のために空けておく
-        const float textMaxX = rowMin.x + labelWidth - 8.0f * scale;
+        const float textMaxX = rowMin.x + (std::max)(1.0f, stacked ? available : labelWidth - 8.0f * scale);
         const ImVec2 textSize = ImGui::CalcTextSize(label, visibleEnd);
         ImGui::RenderTextEllipsis(window->DrawList, ImVec2(rowMin.x, rowMin.y + style.FramePadding.y),
                                   ImVec2(textMaxX, rowMin.y + rowHeight), textMaxX, label, visibleEnd, &textSize);
@@ -1339,7 +1342,14 @@ namespace EditorProps
         }
         // ラベルは ImGui のアイテムにせず、カーソルだけ値の列へ進める。
         // こうすると呼び出し側の SetNextItemWidth などの指定が、そのままウィジェットに届く
-        ImGui::SetCursorScreenPos(ImVec2(rowMin.x + labelWidth + style.ItemSpacing.x, rowMin.y));
+        if (stacked)
+        {
+            ImGui::SetCursorScreenPos(ImVec2(rowMin.x, rowMin.y + rowHeight + style.ItemInnerSpacing.y));
+        }
+        else
+        {
+            ImGui::SetCursorScreenPos(ImVec2(rowMin.x + labelWidth + style.ItemSpacing.x, rowMin.y));
+        }
         if (!(g.NextItemData.HasFlags & ImGuiNextItemDataFlags_HasWidth))
         {
             ImGui::SetNextItemWidth(-FLT_MIN);

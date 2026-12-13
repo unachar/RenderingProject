@@ -215,47 +215,63 @@ float TraceHitDistance(float3 origin, float3 direction, float distance, bool clo
 }
 
 #if USE_NRD
-    [numthreads(8, 8, 1)] void ComposeAmbient(uint3 dispatchId : SV_DispatchThreadID)
+bool InDenoiseRange(uint2 pixel)
 {
-    uint2 pixel = dispatchId.xy;
     if (any(pixel >= ExtentSamples.xy))
     {
-        return;
+        return false;
     }
     const float depth = Depth.Load(int3(pixel, 0));
     if (depth <= 0.0f)
     {
-        return;
+        return false;
     }
-    float2 uv = (pixel + 0.5f) / ExtentSamples.xy;
-    float4 world = mul(float4(uv.x * 2 - 1, 1 - uv.y * 2, depth, 1), InvViewProjection);
-    float viewZ = abs(mul(float4(world.xyz / world.w, 1), WorldToView).z);
-    if (viewZ < asfloat(Features.w))
-    {
-        float2 visibility = Visibility[pixel];
-        visibility.y = saturate(DenoisedAmbient.Load(int3(pixel, 0)));
-        Visibility[pixel] = visibility;
-    }
+    const float2 uv = (pixel + 0.5f) / ExtentSamples.xy;
+    const float4 world = mul(float4(uv.x * 2 - 1, 1 - uv.y * 2, depth, 1), InvViewProjection);
+    const float viewZ = abs(mul(float4(world.xyz / world.w, 1), WorldToView).z);
+    return viewZ < asfloat(Features.w);
 }
-[numthreads(8, 8, 1)] void ComposeShadow(uint3 dispatchId : SV_DispatchThreadID) {
-    uint2 pixel = dispatchId.xy;
-    if (any(pixel >= ExtentSamples.xy))
+
+// Each entry point passes compile-time constants: DXC omits unused SRVs and,
+// for the combined path, the read of the original visibility UAV.
+void ComposeSignals(uint2 pixel, bool shadow, bool ambient)
+{
+    if (!InDenoiseRange(pixel))
     {
         return;
     }
-    const float depth = Depth.Load(int3(pixel, 0));
-    if (depth <= 0.0f)
+    float2 visibility = 0.0f;
+    if (!shadow || !ambient)
     {
-        return;
+        visibility = Visibility[pixel];
     }
-    float2 uv = (pixel + 0.5f) / ExtentSamples.xy;
-    float4 world = mul(float4(uv.x * 2 - 1, 1 - uv.y * 2, depth, 1), InvViewProjection);
-    float viewZ = abs(mul(float4(world.xyz / world.w, 1), WorldToView).z);
-    if (viewZ < asfloat(Features.w))
+    if (shadow)
     {
-        float2 visibility = Visibility[pixel];
-        visibility.x = SIGMA_BackEnd_UnpackShadow(DenoisedShadow.Load(int3(pixel, 0)));
-        Visibility[pixel] = visibility;
+        const float packed = DenoisedShadow.Load(int3(pixel, 0));
+        visibility.x = SIGMA_BackEnd_UnpackShadow(packed);
     }
+    if (ambient)
+    {
+        visibility.y = saturate(DenoisedAmbient.Load(int3(pixel, 0)));
+    }
+    Visibility[pixel] = visibility;
+}
+
+[numthreads(8, 8, 1)]
+void ComposeShadow(uint3 dispatchId : SV_DispatchThreadID)
+{
+    ComposeSignals(dispatchId.xy, true, false);
+}
+
+[numthreads(8, 8, 1)]
+void ComposeAmbient(uint3 dispatchId : SV_DispatchThreadID)
+{
+    ComposeSignals(dispatchId.xy, false, true);
+}
+
+[numthreads(8, 8, 1)]
+void ComposeVisibility(uint3 dispatchId : SV_DispatchThreadID)
+{
+    ComposeSignals(dispatchId.xy, true, true);
 }
 #endif

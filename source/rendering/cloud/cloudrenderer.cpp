@@ -73,7 +73,7 @@ namespace
         XMFLOAT4 Evolution;
         // 前フレームのビュー射影（転置済み）。時間方向の蓄積で履歴を再投影する。
         XMFLOAT4X4 PreviousViewProjection;
-        // x = フレーム番号、y = 履歴の混合率（0 で履歴なし）、z = 時間方向のジッター有効、w 未使用
+        // x = フレーム番号、y = 履歴の混合率（0 で履歴なし）、z = 時間方向のジッター有効、w = 雲間の光芒のコントラスト
         XMFLOAT4 Temporal;
     };
 
@@ -82,6 +82,7 @@ namespace
     static_assert(offsetof(Constants, Evolution) == 320 && offsetof(Constants, PreviousViewProjection) == 336);
     static_assert(offsetof(Constants, Temporal) == 400);
     constexpr UINT kConstantStride = (sizeof(Constants) + 255) & ~255u;
+    static_assert(kConstantStride == CloudRenderer::kParameterStride);
 
     struct FrameResources
     {
@@ -754,7 +755,7 @@ namespace
         // ジッターの強さ 0 は従来どおり決定的な（フレーム間で変わらない）レイマーチにする。検証もこれに頼る。
         const bool animatedJitter = temporal && g_Settings.JitterStrength > 0.0f;
         constants.Temporal = {static_cast<float>(g_TemporalFrame), g_UseHistory ? kHistoryBlend : 0.0f,
-                              animatedJitter ? 1.0f : 0.0f, 0.0f};
+                              animatedJitter ? 1.0f : 0.0f, g_Settings.EffectiveShaftContrast()};
         g_PreviousViewProjection = viewProjection;
         g_TemporalFrame = (g_TemporalFrame + 1) & 1023u;
     }
@@ -964,6 +965,11 @@ void CloudRenderer::GenerateNoise(uint32_t seed)
 bool CloudRenderer::IsAvailable()
 {
     return g_Available;
+}
+
+bool CloudRenderer::IsActive()
+{
+    return g_Available && CloudsEnabled();
 }
 
 UINT CloudRenderer::GetNoiseGenerationCount()
@@ -1193,7 +1199,7 @@ void CloudRenderer::Render(ID3D12GraphicsCommandList* commands, UINT frameIndex,
     g_RenderedValid = false;
     const bool panoramaHistory = g_PanoramaValid; // 前フレームのパノラマが今も使える値か
     g_PanoramaValid = false; // 下の描画で更新できたときだけ立て直す
-    if (!g_Available || !CloudsEnabled() || !commands || !width || !height || !camera || !light || !g_RtvStart.ptr)
+    if (!IsActive() || !commands || !width || !height || !camera || !light || !g_RtvStart.ptr)
     {
         return;
     }
@@ -1577,6 +1583,13 @@ void CloudRenderer::DrawDebugUI()
 {
     ImGui::Checkbox("Enable clouds", &g_Settings.Enabled);
     ImGui::Checkbox("Cloud shadows", &g_Settings.CastShadows);
+    ImGui::Checkbox("雲間の光芒を地表の雲影と連動", &g_Settings.ShaftsFollowShadows);
+    ImGui::SetItemTooltip("オフにすると、地表の雲影を切っても太陽光が雲の隙間から霧に差し込みます。");
+    ImGui::BeginDisabled(g_Settings.ShaftsFollowShadows && !g_Settings.CastShadows);
+    ImGui::SliderFloat("雲間の光芒のコントラスト", &g_Settings.ShaftContrast, 0, 4, "%.2f");
+    ImGui::SetItemTooltip("大気・フォグの太陽光だけに作用します。0 で雲の遮光なし、1 で通常の透過率、"
+                          "1 より大きいと雲の下を暗くして光の筋を際立たせます。");
+    ImGui::EndDisabled();
     if (!g_Available)
     {
         ImGui::TextUnformatted("Cloud pipelines unavailable");

@@ -49,8 +49,9 @@ namespace
     // 24～37は Lumen（SRV 3 + UAV 11）。38は反射に重ねる雲のパノラマ（t2 space6）。
     constexpr UINT kCloudPanoramaDescriptor = 38;
     constexpr UINT kCloudPanoramaRootParameter = 26;
-    constexpr UINT kVertexDescriptors = 40;
-    static_assert(kCloudPanoramaDescriptor < kVertexDescriptors);
+    // Append the two cloud volumes to the panorama table; no extra descriptor table per pass.
+    constexpr UINT kCloudNoiseDescriptors = kCloudPanoramaDescriptor + 1;
+    constexpr UINT kVertexDescriptors = kCloudNoiseDescriptors + 2;
     // 2^18 セル。既存経路はキー1 + 蓄積8 + 解決済み8 + 年齢1 = 18 MiB。
     // SHaRC はキー2 + 蓄積4 + 解決済み4 + ロック1 = 11 MiB。
     constexpr UINT kCacheCapacity = 1u << 18;
@@ -64,6 +65,7 @@ namespace
     constexpr UINT kMaterialTextureCount = RendererState::g_kMAX_SRVS;
     constexpr UINT kMaterialTextureDescriptors = kHeightDescriptors + kMaximumMeshes;
     constexpr UINT kMaterialTextureRootParameter = 27;
+    constexpr UINT kCloudConstantsRootParameter = kMaterialTextureRootParameter + 1;
     constexpr UINT kGiSrv = RendererState::g_kHIZ_MIP_SRV_START_INDEX + 2 * RendererState::g_kHIZ_MAX_MIPS + 44;
     static_assert(kGiSrv + kFrames <= RendererState::g_kCLOUD_DESCRIPTOR_START);
     constexpr UINT kResultSrv = RendererState::g_kHIZ_MIP_SRV_START_INDEX + 2 * RendererState::g_kHIZ_MAX_MIPS + 40;
@@ -175,7 +177,7 @@ namespace
 
     struct FrameResources
     {
-        ComPtr<ID3D12Resource> DisabledLumen;
+        ComPtr<ID3D12Resource> DisabledConstants;
         ComPtr<ID3D12DescriptorHeap> Heap;
         MappedUploadBuffer Meshes, Lights, Emitters, Constants;
         ComPtr<ID3D12Resource> Noisy, Result, GiNoisy, GiResult;
@@ -303,6 +305,7 @@ namespace
     UINT g_LastFrame = 0;
     bool g_HistoryValid = false;
     RayReflections::SamplingLayout g_ReflectionSampling;
+    UINT g_ReflectionRecoveryFrames = 0;
 
     D3D12_CPU_DESCRIPTOR_HANDLE Cpu(ID3D12DescriptorHeap* heap, UINT index)
     {
@@ -984,7 +987,7 @@ bool RayReflections::Initialize(ID3D12Device* device, ID3D12DescriptorHeap* engi
     g_Device = device;
     g_EngineHeap = engineHeap;
     g_Increment = increment;
-    CD3DX12_DESCRIPTOR_RANGE ranges[17];
+    CD3DX12_DESCRIPTOR_RANGE ranges[18];
     ranges[0].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 4, 1);
     ranges[1].Init(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 2, 0);
     for (UINT i = 2; i < 6; ++i)
@@ -1001,10 +1004,11 @@ bool RayReflections::Initialize(ID3D12Device* device, ID3D12DescriptorHeap* engi
     ranges[13].Init(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 11, 0, 11, 3);
     ranges[14].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, kMaximumMeshes, 0, 12); // POM の高さマップ
     ranges[15].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 2, 6);                // 雲のパノラマ
-    ranges[16].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, kMaterialTextureCount, 0, 13); // マテリアルグラフのテクスチャ表
+    ranges[16].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 2, 31); // CloudBaseNoise / CloudDetailNoise
+    ranges[17].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, kMaterialTextureCount, 0, 13); // マテリアルグラフのテクスチャ表
     static_assert(kCloudPanoramaRootParameter == kNeuralGiRootParameter + 1);
     static_assert(kMaterialTextureRootParameter == kCloudPanoramaRootParameter + 1);
-    CD3DX12_ROOT_PARAMETER parameters[kMaterialTextureRootParameter + 1];
+    CD3DX12_ROOT_PARAMETER parameters[kCloudConstantsRootParameter + 1];
     parameters[0].InitAsShaderResourceView(25);
     parameters[1].InitAsShaderResourceView(0);
     parameters[2].InitAsConstantBufferView(6);
@@ -1030,14 +1034,17 @@ bool RayReflections::Initialize(ID3D12Device* device, ID3D12DescriptorHeap* engi
     parameters[23].InitAsUnorderedAccessView(0, 15);
     parameters[24].InitAsShaderResourceView(0, 16);
     parameters[kNeuralGiRootParameter].InitAsUnorderedAccessView(0, 17);
-    parameters[kCloudPanoramaRootParameter].InitAsDescriptorTable(1, &ranges[15]);
-    parameters[kMaterialTextureRootParameter].InitAsDescriptorTable(1, &ranges[16]);
-    const CD3DX12_STATIC_SAMPLER_DESC samplers[2] = {
+    parameters[kCloudPanoramaRootParameter].InitAsDescriptorTable(2, &ranges[15]);
+    parameters[kMaterialTextureRootParameter].InitAsDescriptorTable(1, &ranges[17]);
+    parameters[kCloudConstantsRootParameter].InitAsConstantBufferView(9);
+    const CD3DX12_STATIC_SAMPLER_DESC samplers[] = {
+        CD3DX12_STATIC_SAMPLER_DESC(3, D3D12_FILTER_MIN_MAG_MIP_LINEAR, D3D12_TEXTURE_ADDRESS_MODE_WRAP,
+                                    D3D12_TEXTURE_ADDRESS_MODE_WRAP, D3D12_TEXTURE_ADDRESS_MODE_WRAP),
         CD3DX12_STATIC_SAMPLER_DESC(0, D3D12_FILTER_MIN_MAG_MIP_LINEAR, D3D12_TEXTURE_ADDRESS_MODE_WRAP,
                                     D3D12_TEXTURE_ADDRESS_MODE_WRAP, D3D12_TEXTURE_ADDRESS_MODE_WRAP),
         CD3DX12_STATIC_SAMPLER_DESC(1, D3D12_FILTER_MIN_MAG_MIP_LINEAR, D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
                                     D3D12_TEXTURE_ADDRESS_MODE_CLAMP, D3D12_TEXTURE_ADDRESS_MODE_CLAMP)};
-    const CD3DX12_ROOT_SIGNATURE_DESC root(_countof(parameters), parameters, 2, samplers);
+    const CD3DX12_ROOT_SIGNATURE_DESC root(_countof(parameters), parameters, _countof(samplers), samplers);
     ComPtr<ID3DBlob> blob, errors;
     if (FAILED(D3D12SerializeRootSignature(&root, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &errors)) ||
         FAILED(PersistentPsoCache::CreateRootSignature(device, 0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&g_Root))))
@@ -1458,7 +1465,7 @@ bool RayReflections::Execute(ID3D12GraphicsCommandList* commands, ID3D12Resource
         mesh.Material = {geometry.Roughness, geometry.Metallic, static_cast<float>(geometry.Texture != nullptr),
                          geometry.ParallaxDepth};
         mesh.Noise = geometry.Noise;
-        mesh.NoiseSurface.x = geometry.NoiseNormalScale;
+        mesh.NoiseSurface = {geometry.NoiseNormalScale, geometry.Fresnel, 0.0f, 0.0f};
         mesh.BaseColor = geometry.BaseColor;
         mesh.Emission = geometry.Emission;
         mesh.Graph = {};
@@ -1589,6 +1596,8 @@ bool RayReflections::Execute(ID3D12GraphicsCommandList* commands, ID3D12Resource
             reflectionCandidates.resize(hitLights);
         }
     }
+    // Match LightingResources: the hit list has its own order and may be truncated.
+    const auto suns = World::GetView<SunComponent, LightComponent>();
     for (const auto& [distanceKey, entity] : reflectionCandidates)
     {
         const auto& light = ComponentManager::GetComponentUnchecked<LightComponent>(entity);
@@ -1602,6 +1611,7 @@ bool RayReflections::Execute(ID3D12GraphicsCommandList* commands, ID3D12Resource
                               static_cast<float>(light.Type)};
         entry.Extras = PackLightExtra(light);
         entry.Flags.x = static_cast<UINT>(light.CastShadow && light.Type != LightType::Capsule);
+        entry.Flags.y = static_cast<UINT>(light.Type == LightType::Directional && !suns.empty() && entity == *suns.begin());
         lights.push_back(entry);
     }
     if (!EnsureMappedUpload(frame.Lights, (max)(sizeof(ReflectionLight), lights.size() * sizeof(ReflectionLight))))
@@ -1745,8 +1755,11 @@ bool RayReflections::Execute(ID3D12GraphicsCommandList* commands, ID3D12Resource
     static const bool budgetForced = ReadEnvironmentFlagOnce("DX12_GI_UPDATE_BUDGET");
     const bool budgetRequested = budgetForced || RendererSettings::GetGiUpdateBudgetEnabled();
     const bool neuralReflection = Raytracing::NeuralRaySamplingEnabled();
-    const bool adaptive = (adaptiveRequested || neuralReflection) && !lumenRequested && velocity && g_AdaptiveCapture &&
-                          Raytracing::ReflectionsRequested() && EnsureAdaptiveHistory(frame.Width, frame.Height);
+    // チェッカーボードでは直前フレームと追跡列が交互になり、静止面で1フレーム履歴を再利用できない。
+    // NRD の復元はそのままにし、適応サンプリング用の履歴確保・コピー・ガイド生成を省く。
+    const bool adaptive = (adaptiveRequested || neuralReflection) && !reflectionCheckerboard && !lumenRequested &&
+                          velocity && g_AdaptiveCapture && Raytracing::ReflectionsRequested() &&
+                          EnsureAdaptiveHistory(frame.Width, frame.Height);
     uint64_t signature = 1469598103934665603ull;
     for (const auto& entry : geometry)
     {
@@ -1755,6 +1768,7 @@ bool RayReflections::Execute(ID3D12GraphicsCommandList* commands, ID3D12Resource
         HashEmission(signature, &entry.Emission, sizeof(entry.Emission));
         HashEmission(signature, &entry.Roughness, sizeof(entry.Roughness));
         HashEmission(signature, &entry.Metallic, sizeof(entry.Metallic));
+        HashEmission(signature, &entry.Fresnel, sizeof(entry.Fresnel));
         HashEmission(signature, &entry.VertexView, sizeof(entry.VertexView));
         HashEmission(signature, &entry.IndexView, sizeof(entry.IndexView));
         const auto texture = entry.Texture.Get();
@@ -1784,6 +1798,21 @@ bool RayReflections::Execute(ID3D12GraphicsCommandList* commands, ID3D12Resource
     const auto& skySettings = AtmosphereLut::GetSettings();
     HashEmission(signature, &skySettings, sizeof(skySettings));
     const bool lumenChanged = signature != g_LumenSignature;
+    // Only recent changes to the reflected scene need miss recovery. A cold
+    // start, a cut, or a frame gap has no useful reflection history to correct.
+    if (!g_HistoryValid || nrdFrame.ResetHistory || nrdFrame.Sequence != g_LumenSequence + 1u)
+    {
+        g_ReflectionRecoveryFrames = 0;
+    }
+    else if (lumenChanged)
+    {
+        g_ReflectionRecoveryFrames = 8;
+    }
+    else if (g_ReflectionRecoveryFrames > 0)
+    {
+        --g_ReflectionRecoveryFrames;
+    }
+    constants.Stability.z = (std::min)(1.f, .25f * g_ReflectionRecoveryFrames);
     const bool lumenDiscreteChange = Lumen::LightingChangeRequiresReset(lumenChanged, g_LumenQuietFrames);
     g_LumenQuietFrames = lumenChanged ? 0 : (std::min)(g_LumenQuietFrames + 1, 8u);
     const UINT hardResetReasons = TemporalHistory::FirstFrame | TemporalHistory::FrameGap |
@@ -1823,10 +1852,14 @@ bool RayReflections::Execute(ID3D12GraphicsCommandList* commands, ID3D12Resource
     g_LumenWasEnabled = lumen;
     g_LumenSignature = signature;
     g_LumenSequence = nrdFrame.Sequence;
-    if (!frame.DisabledLumen)
+    if (!frame.DisabledConstants)
     {
-        const LumenSurfaceCache::Constants disabled{};
-        if (!EnsureUpload(frame.DisabledLumen, 256) || !Upload(frame.DisabledLumen.Get(), &disabled, sizeof(disabled)))
+        // Both optional subsystems use zero to disable work. Even a disabled b9
+        // needs room for the entire cloud parameter block, not just one CBV page.
+        const std::array<UINT8, CloudRenderer::kParameterStride> disabled{};
+        static_assert(sizeof(LumenSurfaceCache::Constants) <= sizeof(disabled));
+        if (!EnsureUpload(frame.DisabledConstants, sizeof(disabled)) ||
+            !Upload(frame.DisabledConstants.Get(), disabled.data(), sizeof(disabled)))
         {
             return false;
         }
@@ -1939,6 +1972,8 @@ bool RayReflections::Execute(ID3D12GraphicsCommandList* commands, ID3D12Resource
     AtmosphereLut::WriteSrvs(g_Device.Get(), Cpu(frame.Heap.Get(), kSkyLutDescriptors),
                              Cpu(frame.Heap.Get(), kSkyLutDescriptors + 1));
     CloudRenderer::WriteReflectionPanoramaSrv(g_Device.Get(), Cpu(frame.Heap.Get(), kCloudPanoramaDescriptor));
+    const auto cloudConstants =
+        CloudRenderer::CopyFogResources(g_Device.Get(), Cpu(frame.Heap.Get(), kCloudNoiseDescriptors), slot);
     WriteCacheDescriptors(frame.Heap.Get());
     if (restir)
     {
@@ -2004,6 +2039,9 @@ bool RayReflections::Execute(ID3D12GraphicsCommandList* commands, ID3D12Resource
             commands->SetComputeRootDescriptorTable(13, Gpu(frame.Heap.Get(), kSkyLutDescriptors));
             commands->SetComputeRootDescriptorTable(kCloudPanoramaRootParameter,
                                                     Gpu(frame.Heap.Get(), kCloudPanoramaDescriptor));
+            commands->SetComputeRootConstantBufferView(
+                kCloudConstantsRootParameter,
+                cloudConstants && CloudRenderer::IsAvailable() ? cloudConstants : frame.DisabledConstants->GetGPUVirtualAddress());
             commands->SetComputeRootDescriptorTable(kMaterialTextureRootParameter,
                                                     Gpu(frame.Heap.Get(), kMaterialTextureDescriptors));
             commands->SetComputeRootDescriptorTable(14, Gpu(frame.Heap.Get(), kCacheDescriptors));
@@ -2012,7 +2050,7 @@ bool RayReflections::Execute(ID3D12GraphicsCommandList* commands, ID3D12Resource
             commands->SetComputeRootDescriptorTable(18, Gpu(frame.Heap.Get(), 23));
             commands->SetComputeRootDescriptorTable(19, Gpu(frame.Heap.Get(), kLumenDescriptors));
             commands->SetComputeRootConstantBufferView(20, lumen ? g_Lumen.ConstantsAddress(slot)
-                                                                 : frame.DisabledLumen->GetGPUVirtualAddress());
+                                                                 : frame.DisabledConstants->GetGPUVirtualAddress());
             if (instrumented)
             {
                 commands->SetComputeRootUnorderedAccessView(16, RayTelemetry::Data().Address());
@@ -2109,8 +2147,19 @@ bool RayReflections::Execute(ID3D12GraphicsCommandList* commands, ID3D12Resource
         }
         TransitionPair(commands, frame.Noisy.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, frame.Result.Get(),
-                       D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+                       D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                       adaptive ? D3D12_RESOURCE_STATE_COPY_SOURCE : D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
         traceProfile.Finish();
+        if (adaptive)
+        {
+            // NRD / OptiX の出力を次のノイズ除去に再入力しない。生の RGB と符号付きヒット距離を一緒に保存。
+            Transition(commands, g_AdaptiveRadiance.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                       D3D12_RESOURCE_STATE_COPY_DEST);
+            commands->CopyResource(g_AdaptiveRadiance.Get(), frame.Result.Get());
+            TransitionPair(commands, frame.Result.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE,
+                           D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, g_AdaptiveRadiance.Get(),
+                           D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        }
         // NRD は独自ヒープを所有し、これら4入力の状態を復元する。
         if (useOptix)
         {
@@ -2400,13 +2449,6 @@ bool RayReflections::Execute(ID3D12GraphicsCommandList* commands, ID3D12Resource
         commands->Dispatch((frame.Width + 7) / 8, (frame.Height + 7) / 8, 1);
         Transition(commands, g_AdaptiveGuide.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-        TransitionPair(commands, g_AdaptiveRadiance.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                       D3D12_RESOURCE_STATE_COPY_DEST, frame.Result.Get(),
-                       D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE);
-        commands->CopyResource(g_AdaptiveRadiance.Get(), frame.Result.Get());
-        TransitionPair(commands, frame.Result.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE,
-                       D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, g_AdaptiveRadiance.Get(),
-                       D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
         g_AdaptiveSignature = signature;
         g_AdaptiveSequence = nrdFrame.Sequence;
         g_AdaptiveValid = true;

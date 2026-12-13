@@ -43,7 +43,7 @@ namespace Una::Blueprint
                 "int", "float", "float2", "float3", "float4", "string", "Entity", "Transform", "Physics", "Light",
                 "Material", "Camera", "Move", "AnimationModel", "self", "transform", "OnStart", "OnUpdate",
                 "OnDestroy", "OnFixedUpdate", "OnCollisionEnter", "OnCollisionStay", "OnCollisionExit",
-                "OnTriggerEnter", "OnTriggerStay", "OnTriggerExit", "Math", "Input", "World", "Time", "Random", "Audio", "Debug", "GetComponent",
+                "OnTriggerEnter", "OnTriggerStay", "OnTriggerExit", "Math", "Input", "World", "Time", "Random", "Audio", "Matter", "Debug", "GetComponent",
                 "HasComponent", "AddComponent"};
             return names;
         }
@@ -1242,6 +1242,22 @@ namespace Una::Blueprint
                         Emit(Out(node, "HitPoint") + " = Physics::GetHitPoint();");
                         Emit(Out(node, "HitNormal") + " = Physics::GetHitNormal();");
                         Emit(Out(node, "Distance") + " = Physics::GetHitDistance();");
+                        Then(node, "then");
+                        break;
+                    }
+                    case NodeOp::SampleMatter:
+                    {
+                        // 全出力が同じシミュレーション時刻を指すよう、1 回だけ取得する。
+                        const std::string sample = State(node, "Sample", PinType::Float4, "float4(0.0f, 0.0f, 0.0f, 0.0f)");
+                        const std::string valid = Out(node, "Valid");
+                        const std::string temperature = Out(node, "TemperatureK");
+                        Emit(sample + " = Matter::Sample(" + In(node, "Target") + ");");
+                        Emit(valid + " = " + sample + ".w > 0.0f;");
+                        Emit(temperature + " = " + sample + ".x;");
+                        Emit(Out(node, "LiquidFraction") + " = " + sample + ".y;");
+                        Emit(Out(node, "HeatFlowW") + " = " + sample + ".z;");
+                        Emit(Out(node, "AtOrAbove") + " = " + valid + " && " + temperature + " >= " +
+                             In(node, "ThresholdK") + ";");
                         Then(node, "then");
                         break;
                     }

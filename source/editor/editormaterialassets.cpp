@@ -442,16 +442,31 @@ void ImGuiManager::DrawMaterialEditorWindow()
     if (EditorPreferences::SectionHeader("Shading Model", ImGuiTreeNodeFlags_DefaultOpen))
     {
         int model = static_cast<int>(editing.ShadingModel);
-        if (ImGui::Combo("Model", &model, "Standard\0Clear Coat\0Sheen (Cloth)\0Skin\0Hair\0Anisotropic\0"))
+        if (ImGui::Combo("Model", &model, "Standard\0Clear Coat\0Sheen (Cloth)\0Skin\0Hair\0Anisotropic\0"
+                                         "Thin Film (IOR 1.33)\0Thin Film (IOR 2.00)\0"))
         {
             editing.ShadingModel = static_cast<uint32_t>(model);
             changed = true;
         }
-        ImGui::BeginDisabled(editing.ShadingModel == 0);
-        changed |= ImGui::SliderFloat("Model Strength", &editing.ShadingStrength, 0, 1);
-        ImGui::EndDisabled();
-        ImGui::TextDisabled(
-            "ClearCoat=塗装の層 / Sheen=布の光沢 / Skin=肌の散乱 / Hair=髪のハイライト / Anisotropic=ヘアライン金属");
+        if (editing.ShadingModel == MaterialAssetData::ThinFilmLowIor ||
+            editing.ShadingModel == MaterialAssetData::ThinFilmHighIor)
+        {
+            int steps = static_cast<int>(editing.ShadingStrength * 31.0f + 0.5f);
+            if (ImGui::SliderInt("Film Thickness", &steps, 0, 31, "%d x 25 nm", ImGuiSliderFlags_AlwaysClamp))
+            {
+                editing.ShadingStrength = steps / 31.0f;
+                changed = true;
+            }
+            ImGui::TextDisabled("膜厚: %d nm（0 で無効）。PBR の鏡面反射に適用。", steps * 25);
+        }
+        else
+        {
+            ImGui::BeginDisabled(editing.ShadingModel == 0);
+            changed |= ImGui::SliderFloat("Model Strength", &editing.ShadingStrength, 0, 1);
+            ImGui::EndDisabled();
+            ImGui::TextDisabled(
+                "ClearCoat=塗装の層 / Sheen=布の光沢 / Skin=肌の散乱 / Hair=髪のハイライト / Anisotropic=ヘアライン金属");
+        }
     }
     if (EditorPreferences::SectionHeader("Advanced"))
     {

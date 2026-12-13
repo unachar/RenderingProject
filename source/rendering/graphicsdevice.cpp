@@ -75,7 +75,6 @@ bool GraphicsDevice::Init(HWND hwnd)
     g_BindlessShaderSettings = {};
     g_GpuBasedValidationEnabled = false;
     m_FrameIndex = 0;
-    m_FenceEvent = nullptr;
     m_FrameLatencyWaitableObject = nullptr;
     for (UINT i = 0; i < g_kFRAME_COUNT; ++i)
     {
@@ -441,17 +440,11 @@ bool GraphicsDevice::Init(HWND hwnd)
     m_CommandList->SetName(L"Main Frame Command List");
 
     WriteGraphicsLog("Step: CreateFence\n");
-    hr = m_Device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&m_Fence));
+    hr = m_QueueTimeline.Initialize(m_Device.Get());
     if (FAILED(hr))
     {
-        WriteGraphicsLog("ERROR: CreateFence failed\n");
+        WriteGraphicsLog("ERROR: graphics queue fence initialization failed 0x%08X\n", hr);
         return false;
-    }
-    m_FenceEvent = CreateEvent(nullptr, FALSE, FALSE, nullptr);
-    m_CurrentFenceValue = 0;
-    for (UINT i = 0; i < g_kFRAME_COUNT; i++)
-    {
-        m_FenceValues[i] = 0;
     }
 
     CD3DX12_DESCRIPTOR_RANGE ranges[1];
@@ -876,7 +869,7 @@ void GraphicsDevice::Uninit()
     {
         m_CommandAllocator[n].Reset();
     }
-    m_Fence.Reset();
+    m_QueueTimeline.Reset();
     for (UINT n = 0; n < g_kFRAME_COUNT; n++)
     {
         m_RenderTargets[n].Reset();
@@ -896,11 +889,6 @@ void GraphicsDevice::Uninit()
     g_FeatureCapabilities = {};
     g_BindlessShaderSettings = {};
 
-    if (m_FenceEvent)
-    {
-        CloseHandle(m_FenceEvent);
-        m_FenceEvent = nullptr;
-    }
 }
 
 namespace
@@ -1187,26 +1175,12 @@ bool GraphicsDevice::CheckDeviceHealth(HRESULT operationResult, const char* oper
 
 bool GraphicsDevice::WaitForGpuIdle()
 {
-    if (!m_CommandQueue || !m_Fence || !m_FenceEvent)
+    if (!m_CommandQueue || !m_Device)
     {
         return false;
     }
-    const UINT64 fenceValue = ++m_CurrentFenceValue;
-    const HRESULT signalHr = m_CommandQueue->Signal(m_Fence.Get(), fenceValue);
-    if (!CheckDeviceHealth(signalHr, "GPU idle fence signal"))
-    {
-        return false;
-    }
-    if (m_Fence->GetCompletedValue() < fenceValue)
-    {
-        const HRESULT eventHr = m_Fence->SetEventOnCompletion(fenceValue, m_FenceEvent);
-        if (FAILED(eventHr))
-        {
-            return false;
-        }
-        WaitForSingleObject(m_FenceEvent, INFINITE);
-    }
-    return CheckDeviceHealth(S_OK, "GPU idle wait");
+    const HRESULT hr = m_QueueTimeline.Drain(m_Device.Get(), m_CommandQueue.Get());
+    return CheckDeviceHealth(hr, "GPU idle wait");
 }
 
 void GraphicsDevice::SubmitForExternalCompute()

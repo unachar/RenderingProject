@@ -491,7 +491,10 @@ bool DlssUpscaler::Execute(ID3D12GraphicsCommandList* commands, UINT frameIndex,
     evaluation.InMVScaleX = static_cast<float>(g_RenderWidth);
     evaluation.InMVScaleY = static_cast<float>(g_RenderHeight);
     evaluation.InRenderSubrectDimensions = {g_RenderWidth, g_RenderHeight};
-    evaluation.InReset = g_ResetHistory;
+    // Editor scene changes and bookmarks may cut after PrepareFrame has selected the jitter.
+    // Consume that cut in this evaluation without modifying the already rendered projection.
+    const auto cutGeneration = TemporalHistory::Context::Capture(g_Camera, 0, 0, 0).CameraCutGeneration;
+    evaluation.InReset = g_ResetHistory || g_CameraCutGeneration != cutGeneration;
     const auto result = NGX_D3D12_EVALUATE_DLSS_EXT(commands, g_Feature, g_Parameters, &evaluation);
     if (NVSDK_NGX_FAILED(result))
     {
@@ -502,6 +505,7 @@ bool DlssUpscaler::Execute(ID3D12GraphicsCommandList* commands, UINT frameIndex,
     }
     // NGX は記述子ヒープを変更する可能性がある（呼び出し側は RenderFrame::SetDescriptorHeap で復元する）。
     commands->SetDescriptorHeaps(1, heaps);
+    g_CameraCutGeneration = cutGeneration;
     g_ResetHistory = false;
     g_Active = true;
     if (!g_LoggedEvaluation)

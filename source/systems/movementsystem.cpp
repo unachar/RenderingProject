@@ -47,47 +47,39 @@ void MovementSystem::Update()
         }
     }
 
-    auto applyMove = [&](EntityID i, bool usePhysics) {
-        auto& input = ComponentManager::GetComponentUnchecked<InputComponent>(i);
+    for (EntityID i : moveView)
+    {
+        const auto& input = ComponentManager::GetComponentUnchecked<InputComponent>(i);
         if (!input.IsActive)
         {
-            return;
+            continue;
         }
 
-        auto& move = ComponentManager::GetComponentUnchecked<MoveComponent>(i);
-        if (!move.CanMove)
+        // Preserve the original priority when opposite keys are held: right, down, backward.
+        const int x = input.MoveRight ? 1 : -static_cast<int>(input.MoveLeft);
+        const int y = input.MoveDown ? -1 : static_cast<int>(input.MoveUp);
+        const int z = input.MoveBackward ? -1 : static_cast<int>(input.MoveForward);
+        if (x == 0 && y == 0 && z == 0)
         {
-            return;
+            // Leave existing dirty flags alone; an idle mover needs no extra hierarchy update.
+            continue;
+        }
+
+        const auto& move = ComponentManager::GetComponentUnchecked<MoveComponent>(i);
+        if (!move.CanMove || move.Speed == 0.0f)
+        {
+            continue;
+        }
+
+        // Velocity input is independent of frame time, unlike positional movement.
+        const bool usePhysics = Registry::HasComponent(i, ComponentType::PHYSICS);
+        if (!usePhysics && frameScale == 0.0f)
+        {
+            continue;
         }
 
         auto& transform = ComponentManager::GetComponentUnchecked<TransformComponent>(i);
-
-        XMFLOAT3 moveInput = {0.0f, 0.0f, 0.0f};
-        if (input.MoveLeft)
-        {
-            moveInput.x = -1.0f;
-        }
-        if (input.MoveRight)
-        {
-            moveInput.x = 1.0f;
-        }
-        if (input.MoveForward)
-        {
-            moveInput.z = 1.0f;
-        }
-        if (input.MoveBackward)
-        {
-            moveInput.z = -1.0f;
-        }
-        if (input.MoveUp)
-        {
-            moveInput.y = 1.0f;
-        }
-        if (input.MoveDown)
-        {
-            moveInput.y = -1.0f;
-        }
-
+        const XMFLOAT3 moveInput = {static_cast<float>(x), static_cast<float>(y), static_cast<float>(z)};
         XMFLOAT3 moveDir = moveInput;
         if (move.UseCameraRelativeMovement && hasCameraBasis)
         {
@@ -96,7 +88,7 @@ void MovementSystem::Update()
             moveDir.z = cameraRight.z * moveInput.x + cameraForward.z * moveInput.z;
         }
 
-        float speed = move.Speed;
+        const float speed = move.Speed;
 
         if (usePhysics)
         {
@@ -127,10 +119,5 @@ void MovementSystem::Update()
         }
 
         transform.IsDirty = true;
-    };
-
-    for (EntityID i : moveView)
-    {
-        applyMove(i, Registry::HasComponent(i, ComponentType::PHYSICS));
     }
 }

@@ -60,6 +60,8 @@ class AdvancedEffects final
         float ExposureSpeed = 2.5f;
         float ExposureLowPercent = 0.50f;
         float ExposureHighPercent = 0.95f;
+        bool LocalExposure = false;
+        float LocalExposureStrength = 0.65f;
         // モーションブラー
         bool MotionBlur = false;
         bool HalfResolutionLens = false;
@@ -121,7 +123,7 @@ class AdvancedEffects final
         // 条件は UploadConstants のフォグのビット 2 と 4 と同じ。
         const auto& air = Atmosphere::GetParameters();
         const bool skipsPhysicalSky = air.Enabled && air.PhysicalSky && !GasVolumeTexture::Resource() &&
-                                      !(CloudRenderer::IsAvailable() && CloudRenderer::GetSettings().Enabled);
+                                      !CloudRenderer::IsActive();
         coverage.SkyStartDistance = skipsPhysicalSky ? 0.0f : coverage.GeometryStartDistance;
         return coverage;
     }
@@ -246,7 +248,8 @@ class AdvancedEffects final
                           L"AdvancedEffects Constants") ||
             !CreateBuffer(s_Lights, kLightStride * kFrames, D3D12_HEAP_TYPE_UPLOAD, L"AdvancedEffects Fog Lights") ||
             !CreateBuffer(s_Histogram, 64 * sizeof(UINT), D3D12_HEAP_TYPE_DEFAULT, L"AdvancedEffects Histogram") ||
-            !CreateBuffer(s_Exposure, 4 * sizeof(float), D3D12_HEAP_TYPE_DEFAULT, L"AdvancedEffects Exposure"))
+            !CreateBuffer(s_Exposure, kExposureFloats * sizeof(float), D3D12_HEAP_TYPE_DEFAULT,
+                          L"AdvancedEffects Exposure"))
         {
             Shutdown();
             return false;
@@ -487,7 +490,7 @@ class AdvancedEffects final
             commands->Dispatch(1, 1, 1);
             UavBarrier(commands, s_Histogram.Get());
             commands->SetPipelineState(s_HistogramBuild.Get());
-            commands->Dispatch((s_Width / 2 + 15) / 16, (s_Height / 2 + 15) / 16, 1);
+            commands->Dispatch(HistogramGroups(s_Width), HistogramGroups(s_Height), 1);
             UavBarrier(commands, s_Histogram.Get());
             commands->SetPipelineState(s_ExposureAdapt.Get());
             commands->Dispatch(1, 1, 1);
@@ -570,6 +573,9 @@ class AdvancedEffects final
 
   private:
     static constexpr UINT kFrames = RendererState::g_kFRAME_COUNT;
+    // Keep the existing committed UAV within one 64 KiB resource alignment.
+    // The four global floats and a 32 px log-luma grid fit through 5120x2880.
+    static constexpr UINT kExposureFloats = 65536 / sizeof(float);
     static constexpr UINT kSrvCount = 10; // t0..t9（t8、t9 は予約済み）
     static constexpr UINT kUavCount = 6;  // 書き込み先レジスター：u0～u5
     static constexpr UINT kHalfSrvOffset = kSrvCount + kUavCount, kHalfUavOffset = kHalfSrvOffset + 2;
@@ -600,7 +606,13 @@ class AdvancedEffects final
         XMFLOAT4 GasVolumeMax; // xyz = 範囲の最大（ワールド）、w = 凝縮物の非対称因子 g
         XMFLOAT4 HeightFogParams[HeightFogShader::kVectorCount]; // 大気パスと同じ高さフォグ
         XMFLOAT4 HeightFogSky; // xyz = 大気 LUT の太陽方向、w = 空の明るさ
+        XMFLOAT4 LocalExposureParams;
     };
+
+    static constexpr UINT HistogramGroups(UINT extent)
+    {
+        return (extent / 2 + 15) / 16;
+    }
 
     static float FroxelNearDistance()
     {
@@ -613,7 +625,7 @@ class AdvancedEffects final
     }
 
     static constexpr UINT kDisabledCloudOffset = (sizeof(Constants) + 255u) & ~255u;
-    static constexpr UINT kConstantStride = kDisabledCloudOffset + 256;
+    static constexpr UINT kConstantStride = kDisabledCloudOffset + CloudRenderer::kParameterStride;
     static constexpr UINT kLightStride = (sizeof(FogLight) * kMaxLights + 255u) & ~255u;
 
     static inline Settings s_Settings{};
@@ -1045,10 +1057,10 @@ class AdvancedEffects final
         const auto lastToRead = CD3DX12_RESOURCE_BARRIER::Transition(
             s_BloomDown.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kRead, s_BloomLevels - 1);
         commands->ResourceBarrier(1, &lastToRead);
-        // 拡大ミップチェーン：up[i] = down[i] + tent(up[i + 1]) * radius（最粗ミップは down を使用）。
+        // Preserve the same geometric weights without storing an unbounded sum in FP16.
         commands->SetPipelineState(s_BloomUpPso.Get());
         Barrier(commands, s_BloomUp.Get(), kRead, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        float normalization = 1.0f, weight = 1.0f;
+        float coarseWeight = 1.0f;
         for (int level = static_cast<int>(s_BloomLevels) - 2; level >= 0; --level)
         {
             const bool coarsest = level == static_cast<int>(s_BloomLevels) - 2;
@@ -1062,6 +1074,9 @@ class AdvancedEffects final
             constants.DestinationHeight = mipSize(s_BloomHeight, level);
             constants.SourceWidth = mipSize(s_BloomWidth, level + 1);
             constants.SourceHeight = mipSize(s_BloomHeight, level + 1);
+            const float coarseContribution = constants.Radius * coarseWeight;
+            coarseWeight = 1.0f + coarseContribution;
+            constants.Normalization = coarseContribution / coarseWeight;
             commands->SetComputeRoot32BitConstants(0, sizeof(constants) / 4, &constants, 0);
             commands->SetComputeRootDescriptorTable(
                 1, WriteBloomTable(tableBase + kMaxBloomLevels + level,
@@ -1069,8 +1084,6 @@ class AdvancedEffects final
                                     {coarsest ? s_BloomDown.Get() : s_BloomUp.Get(), static_cast<UINT>(level + 1)}},
                                    s_BloomUp.Get(), level));
             commands->Dispatch((constants.DestinationWidth + 7) / 8, (constants.DestinationHeight + 7) / 8, 1);
-            weight *= constants.Radius;
-            normalization += weight;
         }
         // 未書き込みの最粗ミップ以外は読み取り状態になっているため、
         // リソース全体を再び読み取り可能な状態にそろえる。
@@ -1092,7 +1105,7 @@ class AdvancedEffects final
         constants.SourceWidth = s_BloomWidth;
         constants.SourceHeight = s_BloomHeight;
         constants.Intensity = dualBloom ? std::clamp(quality.BloomIntensity, 0.0f, 1.0f) : 0.0f;
-        constants.Normalization = 1.0f / normalization;
+        constants.Normalization = 1.0f; // The upsample pyramid already stores normalized colors.
         constants.FlareIntensity = lensFlareEnabled ? (std::max)(0.0f, quality.LensFlareIntensity) : 0.0f;
         constants.FlareHalo = lensFlareEnabled ? (std::max)(0.0f, quality.LensFlareHalo) : 0.0f;
         constants.RainIntensity = weather ? std::clamp(quality.RainIntensity, 0.0f, 1.0f) : 0.0f;
@@ -1461,7 +1474,7 @@ class AdvancedEffects final
         uavTexture(s_PostA.Get(), 2, false);
         uavTexture(s_PostB.Get(), 3, false);
         uavBuffer(s_Histogram.Get(), 4, 64);
-        uavBuffer(s_Exposure.Get(), 5, 4);
+        uavBuffer(s_Exposure.Get(), 5, kExposureFloats);
     }
 
     static UINT UploadLights(UINT slot)
@@ -1600,6 +1613,15 @@ class AdvancedEffects final
         constants.ExposureLimits = {exp2f(settings.ExposureMinEv),
                                     exp2f((std::max)(settings.ExposureMinEv, settings.ExposureMaxEv)), lowPercent,
                                     std::clamp(settings.ExposureHighPercent, lowPercent + 0.01f, 1.0f)};
+        // Match HistogramBuild's half-rate dispatch, including partial tiles.
+        // Oversized/empty grids safely fall back to the unchanged global exposure.
+        const UINT tilesX = HistogramGroups(s_Width);
+        const UINT tilesY = HistogramGroups(s_Height);
+        if (exposure && settings.LocalExposure && tilesX && tilesY && tilesX * tilesY <= kExposureFloats - 4)
+        {
+            constants.LocalExposureParams = {static_cast<float>(tilesX), static_cast<float>(tilesY),
+                                             std::clamp(settings.LocalExposureStrength, 0.0f, 1.0f), 0.0f};
+        }
         constants.MotionBlurParams = {
             std::clamp(settings.MotionBlurShutter, 0.0f, 2.0f), std::clamp(settings.MotionBlurMaxPixels, 1.0f, 128.0f),
             static_cast<float>(std::clamp(settings.MotionBlurSamples, 2, 32)), motionBlur ? 1.0f : 0.0f};
@@ -1627,7 +1649,7 @@ class AdvancedEffects final
             {
                 fogFlags |= 2u;
             }
-            if (CloudRenderer::IsAvailable() && CloudRenderer::GetSettings().Enabled)
+            if (CloudRenderer::IsActive())
             {
                 fogFlags |= 4u;
             }
@@ -1640,7 +1662,8 @@ class AdvancedEffects final
         if (SUCCEEDED(s_Constants->Map(0, &noRead, &mapped)))
         {
             memcpy(static_cast<BYTE*>(mapped) + slot * kConstantStride, &constants, sizeof(constants));
-            memset(static_cast<BYTE*>(mapped) + slot * kConstantStride + kDisabledCloudOffset, 0, 256);
+            memset(static_cast<BYTE*>(mapped) + slot * kConstantStride + kDisabledCloudOffset, 0,
+                   CloudRenderer::kParameterStride);
             s_Constants->Unmap(0, nullptr);
         }
     }

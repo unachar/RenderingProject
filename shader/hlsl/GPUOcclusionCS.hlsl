@@ -42,15 +42,10 @@ bool ProjectBounds(GPUInstanceData instance, out float2 minimum, out float2 maxi
         }
     }
 
-    if (!validProjection)
-    {
-        return false;
-    }
-
     const float2 invHiZSize = rcp(HiZSize);
     minimum -= invHiZSize;
     maximum += invHiZSize;
-    return all(minimum >= 0.0f) && all(maximum < 1.0f) && all(maximum >= minimum);
+    return validProjection && all(minimum >= 0.0f) && all(maximum < 1.0f) && all(maximum >= minimum);
 }
 
 bool Occluded(float2 minimum, float2 maximum, float nearest)
@@ -61,18 +56,17 @@ bool Occluded(float2 minimum, float2 maximum, float nearest)
     // Start near the target 2x2 mip level in O(1) while staying conservative for odd resolutions.
     uint mip = min((uint)max(0.0f, floor(log2(maxExtent)) - 1.0f), maxMip);
 
-    uint width = 1u;
-    uint height = 1u;
-    uint mipCount = 1u;
+    // The full-chain SRV starts at mip 0; HiZSize is the pyramid extent set by GPUVisibility.
+    const uint2 baseSize = (uint2)HiZSize;
     uint2 first = uint2(0u, 0u);
     uint2 last = uint2(0u, 0u);
 
     // 矩形が触れる全テクセルを読み取り、角のサンプル間に穴を残さない。
     [loop] for (; mip < HiZMips; ++mip)
     {
-        gHiZ.GetDimensions(mip, width, height, mipCount);
-        const float2 mipExtent = float2(width, height);
-        const uint2 maxCoord = uint2(width - 1u, height - 1u);
+        const uint2 dimensions = max(baseSize >> mip, 1u);
+        const float2 mipExtent = float2(dimensions);
+        const uint2 maxCoord = dimensions - 1u;
         first = min((uint2)floor(minimum * mipExtent), maxCoord);
         last = min((uint2)floor(maximum * mipExtent), maxCoord);
         if (all(last - first <= 1u))
@@ -126,19 +120,23 @@ void main(uint3 id : SV_DispatchThreadID, uint groupIndex : SV_GroupIndex)
 
     if (slot < Slots)
     {
-        GPUInstanceData instance = gInstances[slot];
+        // Keep transform and bounds fetches out of rejected slots and frames without Hi-Z history.
+        const uint meshIndex = gInstances[slot].MeshIndex;
+        const uint flags = gInstances[slot].Flags;
+        const uint entity = gInstances[slot].Entity;
+        const uint lodGroupIndex = gInstances[slot].LODGroupIndex;
         uint4 history = gHistory[slot];
-        if (ResetHistory != 0u || history.y != instance.Entity || history.z != instance.MeshIndex ||
-            history.w != instance.LODGroupIndex)
+        if (ResetHistory != 0u || history.y != entity || history.z != meshIndex ||
+            history.w != lodGroupIndex)
         {
-            gHistory[slot] = uint4(0xffffffffu, instance.Entity, instance.MeshIndex, instance.LODGroupIndex);
+            gHistory[slot] = uint4(0xffffffffu, entity, meshIndex, lodGroupIndex);
         }
 
-        uint4 result = uint4(slot, instance.MeshIndex, 0u, 0u);
-        bool validOpaque = (instance.Flags & 5u) == 5u && instance.MeshIndex < MeshCount;
+        uint4 result = uint4(slot, meshIndex, 0u, 0u);
+        bool validOpaque = (flags & 5u) == 5u && meshIndex < MeshCount;
         if (validOpaque)
         {
-            validOpaque = gGeometry[instance.MeshIndex].w != 0u;
+            validOpaque = gGeometry[meshIndex].w != 0u;
         }
 
         if (validOpaque)
@@ -152,12 +150,14 @@ void main(uint3 id : SV_DispatchThreadID, uint groupIndex : SV_GroupIndex)
             else
             {
                 bool replacedByImpostor = false;
-                if ((instance.Flags & GPU_INSTANCE_IMPOSTOR_READY) != 0u && instance.LodDistances.w > 0.0f)
+                [branch] if ((flags & GPU_INSTANCE_IMPOSTOR_READY) != 0u)
                 {
+                    const GPUInstanceData instance = gInstances[slot];
                     const float3 impostorViewPosition =
                         mul(float4(GpuInstanceImpostorCenter(instance), 1.0f), View).xyz;
                     const float impostorDistanceSq = dot(impostorViewPosition, impostorViewPosition);
-                    if (impostorDistanceSq >= instance.LodDistances.w * instance.LodDistances.w)
+                    if (instance.LodDistances.w > 0.0f &&
+                        impostorDistanceSq >= instance.LodDistances.w * instance.LodDistances.w)
                     {
                         // w = 4：視錐台内で、切替距離より遠い → メッシュは描かずインポスターで描く。
                         // 判定はここ1か所だけ。ImpostorCullCS はこの結果を読んでインポスターを追加する。
@@ -172,24 +172,29 @@ void main(uint3 id : SV_DispatchThreadID, uint groupIndex : SV_GroupIndex)
                     localFrustumVisible = 1u;
                     // ネイティブの走査が時間方向のオクルージョンと再検査候補を管理する。
                     // ここでインスタンスを取り除くと、可視状態へ復帰できなくなる。
-                    const bool native = NativeHierarchy != 0u && (instance.Flags & 16u) != 0u;
-                    if (!native && EnableOcclusion != 0u && (instance.Flags & 8u) == 0u)
+                    const bool native = NativeHierarchy != 0u && (flags & 16u) != 0u;
+                    if (!native && EnableOcclusion != 0u && (flags & 8u) == 0u)
                     {
                         // 動的な形状や移動する変換には古い深度を使わない。
+                        const GPUInstanceData instance = gInstances[slot];
                         const bool stationary = all(instance.World[0] == instance.PreviousWorld[0]) &&
                                                 all(instance.World[1] == instance.PreviousWorld[1]) &&
                                                 all(instance.World[2] == instance.PreviousWorld[2]) &&
                                                 all(instance.World[3] == instance.PreviousWorld[3]);
-                        float2 minimum;
-                        float2 maximum;
-                        float nearest;
-                        if (stationary && ProjectBounds(instance, minimum, maximum, nearest))
+                        // SM 5.1 evaluates both sides of &&; gate projection explicitly for moving objects.
+                        [branch] if (stationary)
                         {
-                            localTested = 1u;
-                            if (Occluded(minimum, maximum, nearest))
+                            float2 minimum;
+                            float2 maximum;
+                            float nearest;
+                            if (ProjectBounds(instance, minimum, maximum, nearest))
                             {
-                                result.w = 3u;
-                                localOccluded = 1u;
+                                localTested = 1u;
+                                if (Occluded(minimum, maximum, nearest))
+                                {
+                                    result.w = 3u;
+                                    localOccluded = 1u;
+                                }
                             }
                         }
                     }
@@ -224,9 +229,13 @@ void main(uint3 id : SV_DispatchThreadID, uint groupIndex : SV_GroupIndex)
 
     GroupMemoryBarrierWithGroupSync();
 
-    if (groupIndex < 5u && s_GroupStats[groupIndex] != 0u)
+    [branch] if (groupIndex < 5u)
     {
-        gStatistics.InterlockedAdd(groupIndex * 4u, s_GroupStats[groupIndex], unused);
+        const uint count = s_GroupStats[groupIndex];
+        if (count != 0u)
+        {
+            gStatistics.InterlockedAdd(groupIndex * 4u, count, unused);
+        }
     }
 }
 

@@ -14,6 +14,8 @@
 #include "gbufferpreview.h"
 #include "advancedeffects.h"
 #include "editorwidgets.h"
+#include "editorpreferences.h"
+#include "editorqol.h"
 #include "atmosphere.h"
 #include "heightfogconstants.h"
 #include "daynightcycle.h"
@@ -47,23 +49,33 @@ void ImGuiManager::DrawPerformanceWindow()
 
     ImGui::Text("FPS: %.1f", World::GetFrameRate());
     DrawFpsMeter();
-    ImGui::Text("Frame: %.2f ms", World::GetFrameTimeMs());
-    ImGui::Separator();
+    ImGui::Text("フレーム時間: %.2f ms", World::GetFrameTimeMs());
+    ImGui::SeparatorText("描画負荷");
+    // 自動サイズのフローティング表示では内容に合わせ、ドック内だけ長い計測値を折り返す。
+    const bool docked = ImGui::IsWindowDocked();
+    if (docked)
+    {
+        ImGui::PushTextWrapPos(0.0f);
+    }
     const LightingResources::LightGridStats& lightStats = LightingResources::GetLightGridStats();
-    ImGui::Text("Lights: authored %u / screen %u / GPU %u", lightStats.AuthoredLights, lightStats.OnScreenLights,
+    ImGui::Text("ライト: 配置 %u / 画面内 %u / GPU %u", lightStats.AuthoredLights, lightStats.OnScreenLights,
                 lightStats.GpuVisibleLights);
-    ImGui::Text("Physical %u / Decal %u", lightStats.GpuPhysicalLights, lightStats.GpuDecalLights);
-    ImGui::Text("Tiles: %ux%u / overlap %u of %u", lightStats.TileCountX, lightStats.TileCountY,
+    ImGui::Text("物理ライト %u / デカール %u", lightStats.GpuPhysicalLights, lightStats.GpuDecalLights);
+    ImGui::Text("タイル: %u×%u / 最大重複 %u / 上限 %u", lightStats.TileCountX, lightStats.TileCountY,
                 lightStats.MaxLightsPerTile,
                 RendererSettings::GetTileLightBudget() + RendererSettings::GetDecalTileLightBudget());
-    ImGui::Text("Geometry GBuffer: %u bit/pixel", RendererState::g_kGEOMETRY_GBUFFER_BITS_PER_PIXEL);
-    ImGui::Text("Volumetric %u / shadowed %u / overflow %u", lightStats.VolumetricLights, lightStats.ShadowedLights,
+    ImGui::Text("G バッファー: %u bit/pixel", RendererState::g_kGEOMETRY_GBUFFER_BITS_PER_PIXEL);
+    ImGui::Text("ボリューム %u / 影あり %u / 超過 %u", lightStats.VolumetricLights, lightStats.ShadowedLights,
                 lightStats.OverflowedTileAssignments);
     if (lightStats.OverflowedTileAssignments > 0)
     {
-        ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.20f, 1.0f), "ライト重複予算を超過しています");
+        ImGui::TextColored(EditorPreferences::Warning(), "ライト重複予算を超過しています");
     }
-    ImGui::Separator();
+    if (docked)
+    {
+        ImGui::PopTextWrapPos();
+    }
+    ImGui::SeparatorText("フレーム制御");
 
     bool vsyncEnabled = World::IsVSyncEnabled();
     if (ImGui::Checkbox("垂直同期", &vsyncEnabled))
@@ -72,15 +84,14 @@ void ImGuiManager::DrawPerformanceWindow()
     }
 
     bool fixedFrameRateEnabled = World::IsFixedFrameRateEnabled();
-    if (ImGui::Checkbox("FPS固定", &fixedFrameRateEnabled))
+    if (ImGui::Checkbox("FPS 固定", &fixedFrameRateEnabled))
     {
         World::SetFixedFrameRateEnabled(fixedFrameRateEnabled);
     }
 
     int targetFrameRate = World::GetTargetFrameRate();
     ImGui::BeginDisabled(!fixedFrameRateEnabled);
-    ImGui::SetNextItemWidth(120.0f);
-    if (ImGui::SliderInt("目標FPS", &targetFrameRate, 15, 360))
+    if (ImGui::SliderInt(EditorProps::RowLabel("目標 FPS").c_str(), &targetFrameRate, 15, 360))
     {
         World::SetTargetFrameRate(targetFrameRate);
     }
@@ -107,15 +118,17 @@ void ImGuiManager::DrawRenderDebuggerWindow()
     {
         statusText = "フォワード";
     }
-    ImGui::Text("描画モード: %s", statusText);
-    ImGui::Text("画面: %u x %u", GraphicsDevice::GetSceneWidth(), GraphicsDevice::GetSceneHeight());
+    ImGui::TextWrapped("描画モード: %s", statusText);
+    ImGui::TextWrapped("シーン解像度: %u × %u", GraphicsDevice::GetSceneWidth(), GraphicsDevice::GetSceneHeight());
     const auto& caps = GraphicsDevice::GetFeatureCapabilities();
-    ImGui::Separator();
-    ImGui::TextUnformatted("Hardware capabilities (runtime readiness is feature specific)");
-    ImGui::Text("Mesh shaders: %s", caps.MeshShader ? "supported" : "unavailable");
-    ImGui::Text("DXR 1.1: %s", caps.Raytracing ? "supported" : "unavailable");
-    ImGui::Text("Sampler feedback: %s", caps.SamplerFeedback ? "supported" : "unavailable");
-    ImGui::Text("Reserved texture tiles: %s", caps.ReservedResources ? "supported" : "unavailable");
+    ImGui::SeparatorText("ハードウェア対応");
+    ImGui::TextWrapped("Mesh Shader: %s", caps.MeshShader ? "対応" : "非対応");
+    ImGui::TextWrapped("DXR 1.1: %s", caps.Raytracing ? "対応" : "非対応");
+    ImGui::TextWrapped("Sampler Feedback: %s", caps.SamplerFeedback ? "対応" : "非対応");
+    ImGui::TextWrapped("Reserved Resources: %s", caps.ReservedResources ? "対応" : "非対応");
+    ImGui::PushTextWrapPos(0.0f);
+    ImGui::TextDisabled("実行時に利用できるかどうかは各機能の設定と初期化状態によります。");
+    ImGui::PopTextWrapPos();
     ImGui::End();
 }
 
@@ -145,8 +158,15 @@ void ImGuiManager::DrawRenderFeatureWindows()
         {
             continue;
         }
-        ImGui::SetNextWindowSize(ImVec2(520.0f, 560.0f), ImGuiCond_FirstUseEver);
-        if (ImGui::Begin(window.Title, window.IsOpen))
+        // 初回のみ画面に収める。長い統計行は横スクロールで読めるようにし、保存済みの名前と配置は変えない。
+        const float scale = EditorPreferences::Get().UiScale;
+        const ImVec2 work = ImGui::GetMainViewport()->WorkSize;
+        ImGui::SetNextWindowSize(ImVec2((std::min)(520.0f * scale, work.x), (std::min)(560.0f * scale, work.y)),
+                                 ImGuiCond_FirstUseEver);
+        // 仮想化したテクスチャ一覧は表示行ごとに最長パスが変わるため、ツールチップで補う。
+        const ImGuiWindowFlags flags = window.DrawContent == DrawTextureListContent ? ImGuiWindowFlags_None
+                                                                                   : ImGuiWindowFlags_HorizontalScrollbar;
+        if (ImGui::Begin(window.Title, window.IsOpen, flags))
         {
             window.DrawContent();
         }
@@ -157,6 +177,11 @@ void ImGuiManager::DrawRenderFeatureWindows()
 void ImGuiManager::DrawTextureListContent()
 {
     vector<TextureManager::TextureInfo> textures = TextureManager::GetLoadedTextureInfos();
+    if (textures.empty())
+    {
+        ImGui::TextWrapped("読み込み済みのテクスチャはありません。");
+        return;
+    }
     ImGuiListClipper clipper;
     clipper.Begin(static_cast<int>(textures.size()));
     while (clipper.Step())
@@ -165,6 +190,7 @@ void ImGuiManager::DrawTextureListContent()
         {
             const auto& tex = textures[i];
             ImGui::Text("#%d %ux%u %s", tex.SrvIndex, tex.Width, tex.Height, tex.Path.c_str());
+            ImGui::SetItemTooltip("%s", tex.Path.c_str());
         }
     }
 }
@@ -180,16 +206,17 @@ void ImGuiManager::DrawGBufferWindow()
 
     if (RenderMode::DEFERRED != RenderConfiguration::GetRenderMode())
     {
-        ImGui::TextUnformatted("ディファードモードのみ");
+        ImGui::TextWrapped("G バッファーを確認するには、描画モードをディファードに切り替えてください。");
         ImGui::End();
         return;
     }
 
     ImGui::BeginChild("GBufferPreview", ImVec2(0, 0), true);
 
-    const float cellSpacing = 12.0f;
-    const int columns = 2;
-    const float previewWidth = max(1.0f, (ImGui::GetContentRegionAvail().x - cellSpacing) / columns);
+    const float cellSpacing = ImGui::GetStyle().ItemSpacing.x * 2.0f;
+    const float available = ImGui::GetContentRegionAvail().x;
+    const int columns = available >= 24.0f * ImGui::GetFontSize() + cellSpacing ? 2 : 1;
+    const float previewWidth = max(1.0f, (available - cellSpacing * (columns - 1)) / columns);
     const float aspect =
         float(max(1u, GraphicsDevice::GetSceneHeight())) / float(max(1u, GraphicsDevice::GetSceneWidth()));
     const ImVec2 previewSize(previewWidth, previewWidth * aspect);
@@ -226,7 +253,7 @@ void ImGuiManager::DrawGBufferWindow()
             }
 
             ImGui::BeginGroup();
-            ImGui::TextUnformatted(cells[index].Label);
+            ImGui::TextWrapped("%s", cells[index].Label);
             const UINT previewType = cells[index].Alpha ? UINT(GBufferType::COUNT) : UINT(cells[index].Type);
             auto texture = RenderTargets::GetGBufferSrvHandle(cells[index].Type);
             if (cells[index].Type == GBufferType::BLOOM)
@@ -288,7 +315,7 @@ void ImGuiManager::DrawAtmosphereWindow()
     {
         if (preset > 0)
         {
-            ImGui::SameLine();
+            NextButtonOnRow(presets[preset]);
         }
         if (ImGui::Button(presets[preset]))
         {
@@ -457,7 +484,6 @@ void ImGuiManager::DrawLogWindow()
         }
         ++m_LogRevision;
     }
-    ImGui::SameLine();
     struct LevelToggle
     {
         EditorShell::LogLevel Level;
@@ -473,6 +499,7 @@ void ImGuiManager::DrawLogWindow()
         char label[64];
         snprintf(label, sizeof(label), "%s %s %u##LogLevel%d", EditorShell::LogLevelIcon(toggle.Level), toggle.Name,
                  m_LogCounts[index], index);
+        NextButtonOnRow(label);
         const ImVec4 color = EditorShell::LogLevelColor(toggle.Level);
         ImGui::PushStyleColor(ImGuiCol_Text, showLevel[index] ? color : ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
         ImGui::PushStyleColor(ImGuiCol_Button, showLevel[index] ? ImGui::GetStyleColorVec4(ImGuiCol_FrameBg)
@@ -482,10 +509,10 @@ void ImGuiManager::DrawLogWindow()
             showLevel[index] = !showLevel[index];
         }
         ImGui::PopStyleColor(2);
-        ImGui::SameLine();
     }
+    NextCheckboxOnRow("末尾を追従");
     ImGui::Checkbox("末尾を追従", &m_LogAutoScroll);
-    ImGui::SameLine();
+    NextButtonOnRow("コピー");
     const bool copyRequested = ImGui::SmallButton("コピー");
     ImGui::SetItemTooltip("表示中のログをクリップボードにコピー（各行は右クリックでコピー）");
     DrawSearchField("LogSearch", "ログを検索...", logFilter);
@@ -594,16 +621,16 @@ void ImGuiManager::DrawMeshOutlineWindow()
 
     if (m_SelectedEntity == g_kINVALID_ENTITY || !Registry::IsAlive(m_SelectedEntity))
     {
-        ImGui::TextUnformatted("オブジェクト未選択");
+        ImGui::TextWrapped("アウトライナーでメッシュ付きモデルを選択してください。");
         ImGui::End();
         return;
     }
 
-    ImGui::Text("選択中: %s", GetEntityDisplayName(m_SelectedEntity));
+    ImGui::TextWrapped("選択中: %s", GetEntityDisplayName(m_SelectedEntity));
     ImGui::Separator();
     if (!IsModelMaterialEntity(m_SelectedEntity))
     {
-        ImGui::TextUnformatted("メッシュ付きモデルを選択してください");
+        ImGui::TextWrapped("メッシュ付きモデルを選択してください。");
         ImGui::End();
         return;
     }
@@ -623,16 +650,16 @@ void ImGuiManager::DrawMeshShadingWindow()
 
     if (m_SelectedEntity == g_kINVALID_ENTITY || !Registry::IsAlive(m_SelectedEntity))
     {
-        ImGui::TextUnformatted("オブジェクト未選択");
+        ImGui::TextWrapped("アウトライナーでメッシュ付きモデルを選択してください。");
         ImGui::End();
         return;
     }
 
-    ImGui::Text("選択中: %s", GetEntityDisplayName(m_SelectedEntity));
+    ImGui::TextWrapped("選択中: %s", GetEntityDisplayName(m_SelectedEntity));
     ImGui::Separator();
     if (!IsModelMaterialEntity(m_SelectedEntity))
     {
-        ImGui::TextUnformatted("メッシュ付きモデルを選択してください");
+        ImGui::TextWrapped("メッシュ付きモデルを選択してください。");
         ImGui::End();
         return;
     }

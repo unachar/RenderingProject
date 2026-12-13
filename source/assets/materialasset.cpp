@@ -71,6 +71,11 @@ bool WriteAssetFile(const std::filesystem::path& path, const std::string& conten
 bool MaterialSerializer::Validate(const MaterialAssetData& material, std::string& error)
 {
     error.clear();
+    if (material.ShadingModel > MaterialAssetData::MaxShadingModel)
+    {
+        error = "Invalid shadingModel property";
+        return false;
+    }
     if (material.ToonShading > 4)
     {
         error = "Invalid toonShading property";
@@ -253,7 +258,7 @@ bool MaterialSerializer::Load(const std::filesystem::path& path, MaterialAssetDa
     }
     if (parameters.isMember("shadingModel"))
     {
-        if (!parameters["shadingModel"].isUInt() || parameters["shadingModel"].asUInt() > 5u)
+        if (!parameters["shadingModel"].isUInt() || parameters["shadingModel"].asUInt() > MaterialAssetData::MaxShadingModel)
         {
             error = "Invalid shadingModel property";
             return false;

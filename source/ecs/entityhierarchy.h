@@ -1,6 +1,7 @@
 ﻿#pragma once
 #include <algorithm>
 #include <cstdint>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -128,6 +129,72 @@ namespace EntityHierarchy
             }
         }
         return roots;
+    }
+
+    struct TransformSelection
+    {
+        std::vector<Entity> Roots;     // Apply the delta once per independent selection.
+        std::vector<Entity> Affected;  // Refresh lights in dense storage order.
+        std::vector<Entity> UndoOrder; // Keep the active root first and its descendants next.
+    };
+
+    // Batch all selected subtrees in one traversal. Do not retain this map across edits:
+    // reparenting changes ancestry without necessarily changing the ECS component stamp.
+    template <typename ParentLookup>
+    TransformSelection BuildTransformSelection(const std::vector<Entity>& selected, const std::vector<Entity>& all,
+                                               ParentLookup parent)
+    {
+        TransformSelection result;
+        std::unordered_map<Entity, size_t> groups;
+        for (Entity root : SelectionRoots(selected, parent))
+        {
+            if (groups.emplace(root, result.Roots.size()).second)
+                result.Roots.push_back(root);
+        }
+        if (result.Roots.empty())
+            return result;
+
+        const size_t unrelated = result.Roots.size();
+        std::vector<std::vector<Entity>> descendants(result.Roots.size());
+        std::vector<Entity> path;
+        for (Entity entity : all)
+        {
+            auto known = groups.find(entity);
+            size_t group = unrelated;
+            if (known != groups.end())
+                group = known->second;
+            else
+            {
+                path.clear();
+                for (Entity node = parent(entity); node != None; node = parent(node))
+                {
+                    // An in-progress entry also terminates a malformed cycle. Only
+                    // cache ancestors, not every leaf of a large, mostly flat scene.
+                    const auto [it, inserted] = groups.try_emplace(node, unrelated);
+                    if (!inserted)
+                    {
+                        group = it->second;
+                        break;
+                    }
+                    path.push_back(node);
+                }
+                for (Entity node : path)
+                    groups[node] = group;
+            }
+            if (group == unrelated)
+                continue;
+            result.Affected.push_back(entity);
+            if (entity != result.Roots[group])
+                descendants[group].push_back(entity);
+        }
+        result.UndoOrder.reserve(result.Affected.size());
+        for (size_t group = 0; group < result.Roots.size(); ++group)
+        {
+            result.UndoOrder.push_back(result.Roots[group]);
+            const auto& children = descendants[group];
+            result.UndoOrder.insert(result.UndoOrder.end(), children.begin(), children.end());
+        }
+        return result;
     }
 
     template <typename ParentLookup>

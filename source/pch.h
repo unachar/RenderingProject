@@ -64,6 +64,13 @@ class Debug
 // Parse the shared ECS and renderer declarations once for the project sources.
 // Individual source files keep their includes so their dependencies stay explicit.
 #if defined(RENDERINGPROJECT_BUILD_SHARED_PCH) && RENDERINGPROJECT_BUILD_SHARED_PCH
+// Avoid reparsing frequently used standard headers in each translation unit.
+#include <future>
+#include <map>
+#include <mutex>
+#include <random>
+#include <span>
+#include <thread>
 #include "world.h"
 #include "graphicsdevice.h"
 #endif

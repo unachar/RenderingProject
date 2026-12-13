@@ -49,6 +49,7 @@ namespace Una
     {
         std::shared_ptr<CompiledProgram> Program;
         uint64_t CompiledSourceHash = 0;
+        uint64_t CompiledRevision = 0; // Last checked ScriptComponent::Revision.
         std::string CompiledAssetPath;
         uint64_t PlaySession = 0;
 

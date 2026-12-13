@@ -368,16 +368,14 @@ void OcclusionCulling::BuildPyramid(ID3D12GraphicsCommandList* commands, ID3D12R
         const UINT srcHeight = mipHeight(sourceMip);
         const bool exactFirstStep = isExactHalf(sourceMip, mip);
 
+        // The first step reads from the SRV and can handle odd source dimensions.
+        // Only subsequent steps use aligned 2x2 tiles in groupshared memory.
+        const UINT mode = exactFirstStep ? 1u : 0u;
         UINT batchMips = 1u;
-        UINT mode = 0u;
-        if (exactFirstStep)
+        while (batchMips < 4u && mip + batchMips < g_MipCount &&
+               isExactHalf(mip + batchMips - 1u, mip + batchMips))
         {
-            mode = 1u;
-            while (batchMips < 4u && mip + batchMips < g_MipCount &&
-                   isExactHalf(mip + batchMips - 1u, mip + batchMips))
-            {
-                ++batchMips;
-            }
+            ++batchMips;
         }
 
         commands->SetComputeRootDescriptorTable(0, Gpu(mipSrvBase + sourceMip));

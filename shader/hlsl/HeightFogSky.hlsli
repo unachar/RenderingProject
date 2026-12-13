@@ -93,7 +93,7 @@ void HeightFogIntegrateAnalytic(HeightFogRayLighting lighting, float3 start, flo
     {
         sunResponse = HeightFogSunResponse(lighting.SunPhases,
                                            HeightFogLightOpticalDepth(representative, lighting.TowardSun),
-                                           CloudSunVisibility(representative));
+                                           CloudShaftSunVisibility(representative));
     }
     float3 albedo = saturate(HeightFogParams1.rgb);
     scattering += transmittance * albedo * (lighting.SunIrradiance * sunResponse + lighting.UnshadowedRadiance) *

@@ -4,6 +4,7 @@
 #define SKY_COMPUTE
 #include "ClusterPrimitive.hlsli"
 #include "common.hlsl"
+#include "PbrMicrofacet.hlsli"
 // 大気 LUT の物理的な空（ルート引数 13、space6、クランプサンプラー s1）。
 #define SKY_LUT 1
 #define SKY_LUT_SCATTER_REGISTER t0, space6
@@ -11,6 +12,8 @@
 #define SKY_LUT_SAMPLER_REGISTER s1
 #include "SkyAtmosphere.hlsli"
 #include "CloudPanorama.hlsli"
+#include "CloudMedium.hlsli"
+#include "HeightFog.hlsli"
 // 雲のパノラマ（ルート引数 26、t2 space6）。前フレームの CloudRenderer::Render が作る。
 // 雲が無効の間は null SRV（0 = 雲なし）が入る。
 Texture2D<float4> CloudPanoramaTexture : register(t2, space6);
@@ -51,7 +54,7 @@ struct ReflectionGeometry
     float4 Emission;
     uint4 Surface; // 三角形数、発光テクスチャの有無、高さマップの有無、マテリアルアセット
     ProceduralTexture::Parameters Noise[3];
-    float4 NoiseSurface;
+    float4 NoiseSurface; // x: normal scale, y: dielectric F0 (same as GBuffer material.b)
     // マテリアルグラフの描画時評価（ラスターと同じ VM をヒット点で評価する）。
     // x = プログラムのテクスチャ表の番号 + 1（0 = なし）、y = オブジェクトの乱数の種、z = 種の有無
     uint4 Graph;
@@ -64,8 +67,17 @@ StructuredBuffer<ReflectionGeometry> ReflectionMeshes : register(t0);
 struct ReflectionLight
 {
     float4 Direction, Color, PositionType, Extras;
-    uint4 Flags;
+    uint4 Flags; // x: casts geometry shadows, y: the scene Sun (not a light-list index)
 };
+
+// Match AccumulateSurfaceLight on the Sun-to-hit segment only. Geometry
+// visibility is sampled separately, and camera fog belongs to the primary path.
+float ReflectionLightTransmission(uint isSun, float3 position, float3 direction)
+{
+    [branch] if (isSun == 0u)
+        return 1.0f;
+    return CloudSunVisibility(position) * HeightFogLightTransmittance(position, direction);
+}
 
 StructuredBuffer<ReflectionLight> ReflectionLights : register(t5);
 
@@ -929,13 +941,19 @@ float3 ShadeReflectionHit(uint instance, uint primitive, float2 barycentrics, fl
     float3 f0 = 0.0f;
     float3 view = 0.0f;
     float nDotV = 0.0f;
+    float alphaSquared = 0.0f;
+    float smithView = 0.0f;
     float3 radiance = 0;
     if (!diffuseOnly)
     {
-        roughness = clamp(graphRoughness >= 0.0f ? graphRoughness : mesh.Material.x, 0.02f, 1);
-        f0 = lerp(0.04f, max(albedo, 0), metallic);
+        // Match the raster GGX lobe at the hit, evaluated from the reflected ray's viewpoint.
+        roughness = clamp(graphRoughness >= 0.0f ? graphRoughness : mesh.Material.x, 0.04f, 1.0f);
+        f0 = lerp(saturate(mesh.NoiseSurface.y), max(albedo, 0), metallic);
         view = -incoming;
-        nDotV = max(dot(normal, view), 0.0001f);
+        nDotV = saturate(dot(normal, view));
+        const float alpha = roughness * roughness;
+        alphaSquared = alpha * alpha;
+        smithView = PbrSmithRoot(nDotV, alphaSquared);
         float oneMinusNdotV = 1.0f - saturate(nDotV);
         float oneMinusNdotV2 = oneMinusNdotV * oneMinusNdotV;
         float3 skyFresnel = f0 + (1.0f - f0) * (oneMinusNdotV2 * oneMinusNdotV2 * oneMinusNdotV);
@@ -991,7 +1009,13 @@ float3 ShadeReflectionHit(uint instance, uint primitive, float2 barycentrics, fl
             float attenuation, volume;
             ResolveSingleLightCommon(position, light.Direction, light.PositionType, light.Extras, direction,
                                      attenuation, volume);
-            float3 incident = light.Color.rgb * light.Color.a * saturate(dot(normal, direction)) * attenuation;
+            float cosine = saturate(dot(normal, direction));
+            if (cosine <= 0.0f)
+            {
+                continue;
+            }
+            attenuation *= ReflectionLightTransmission(light.Flags.y, position, direction);
+            float3 incident = light.Color.rgb * light.Color.a * cosine * attenuation;
             float weight = dot(incident, float3(0.2126f, 0.7152f, 0.0722f));
             if (weight <= 0.0000001f)
             {
@@ -1060,16 +1084,15 @@ float3 ShadeReflectionHit(uint instance, uint primitive, float2 barycentrics, fl
         {
             continue;
         }
-        float3 halfVector = normalize(view + direction);
+        attenuation *= ReflectionLightTransmission(light.Flags.y, position, direction);
+        float3 halfVector = SafeNormalizeCommon(view + direction, normal);
         float nDotH = saturate(dot(normal, halfVector));
-        float vDotH = saturate(dot(view, halfVector));
-        float alphaSquared = max(pow(roughness, 4), 0.000001f);
-        float denominator = nDotH * nDotH * (alphaSquared - 1) + 1;
-        float distribution = alphaSquared / max(3.14159265f * denominator * denominator, 0.000001f);
-        float k = (roughness + 1) * (roughness + 1) / 8;
-        float geometry = (nDotV / (nDotV * (1 - k) + k)) * (cosine / (cosine * (1 - k) + k));
-        float3 fresnel = f0 + (1 - f0) * pow(1 - vDotH, 5);
-        float3 specular = distribution * geometry * fresnel / max(4 * nDotV * cosine, 0.00001f);
+        float oneMinusVdotH = 1.0f - saturate(dot(view, halfVector));
+        float oneMinusVdotH2 = oneMinusVdotH * oneMinusVdotH;
+        float distribution = PbrGgxDistribution(nDotH, alphaSquared);
+        float visibility = PbrSmithVisibility(nDotV, cosine, alphaSquared, smithView);
+        float3 fresnel = f0 + (1 - f0) * (oneMinusVdotH2 * oneMinusVdotH2 * oneMinusVdotH);
+        float3 specular = distribution * visibility * fresnel;
         float3 response = (1 - fresnel) * diffuse + specular;
         float3 contribution = response * light.Color.rgb * max(light.Color.a, 0) * cosine * attenuation;
         // 結果は同じだが、ピクセルを変えないライトにはシャドウレイを発行しない。
@@ -1219,9 +1242,20 @@ bool AdaptiveReflection(uint2 pixel, float depth, float3 position, float3 normal
     return all(isfinite(signal)) && all(signal.rgb >= 0);
 }
 
+uint ReflectionColumnParity(uint row)
+{
+    return (row + ReflectionExtent.z) & 1u;
+}
+
 [numthreads(8, 8, 1)] void CaptureAdaptiveGuide(uint3 id : SV_DispatchThreadID) {
     if (any(id.xy >= ReflectionExtent.xy))
     {
+        return;
+    }
+    // 未追跡の列には今回の生の RGB / ヒット距離がない。ゼロ法線なら再投影後の法線判定で必ず棄却される。
+    if ((ReSTIRState.w & 0x10000u) != 0u && (id.x & 1u) != ReflectionColumnParity(id.y))
+    {
+        AdaptiveGuideOut[id.xy] = 0;
         return;
     }
     AdaptiveGuideOut[id.xy] =
@@ -1245,13 +1279,13 @@ bool AdaptiveReflection(uint2 pixel, float depth, float3 position, float3 normal
 void TraceReflectionPixel(uint3 id)
 {
     // 負荷削減：NRD がある場合は半分のピクセル（チェッカーボード）だけトレースし、NRD が残りを復元する
-    // （GI の TraceDiffuse と同じ詰め方：トレースしたピクセルを (x >> 1, y) に格納。NRD の CheckerboardMode::BLACK）
+    // （GI と同じ列を (x >> 1, y) に格納。NRD 4.17.3 の SPECULAR は WHITE でパリティ 0）
     uint2 storage = id.xy;
     uint2 pixel = id.xy;
     const bool checkerboard = (ReSTIRState.w & 0x10000u) != 0u;
     if (checkerboard)
     {
-        pixel.x = 2 * pixel.x + ((pixel.y + ReflectionExtent.z) & 1u);
+        pixel.x = 2 * pixel.x + ReflectionColumnParity(pixel.y);
         if (storage.y >= ReflectionExtent.y || storage.x >= (ReflectionExtent.x + 1) / 2)
         {
             return;
@@ -1488,20 +1522,75 @@ void TraceReflectionPixel(uint3 id)
 #endif
 
 #if USE_NRD
-[numthreads(8, 8, 1)] void Compose(uint3 id : SV_DispatchThreadID) {
-    if (any(id.xy >= ReflectionExtent.xy))
+groupshared float4 ReflectionMissTile[8][8];
+groupshared float ReflectionMissLuma[8][8];
+
+// A moving object can leave a mirror without changing the receiver's motion.
+// Require a near-mirror quad with consistent depth, sky misses and a shorter
+// filtered distance. Never read another lane's UAV while composing.
+float3 ResolveReflectionMiss(uint2 pixel, float4 raw, float4 filtered, bool traced, float surfaceZ)
+{
+    bool miss = raw.w == 0 && (!traced || any(raw.rgb > 0));
+    bool priorHit = filtered.w > 0 && filtered.w < .9f;
+    // The compute quad layout isn't guaranteed until SM 6.6.
+    float4 sample = float4(raw.rgb, miss && priorHit ? surfaceZ : 0);
+    uint2 p = pixel & 7u;
+    float3 luma = float3(.25f, .5f, .25f);
+    float history = dot(filtered.rgb, luma);
+    ReflectionMissTile[p.y][p.x] = sample;
+    ReflectionMissLuma[p.y][p.x] = history;
+    GroupMemoryBarrierWithGroupSync();
+    float4 dx = ReflectionMissTile[p.y][p.x ^ 1u];
+    float4 dy = ReflectionMissTile[p.y ^ 1u][p.x];
+    float4 diag = ReflectionMissTile[p.y ^ 1u][p.x ^ 1u];
+    float nearest = min(min(sample.w, dx.w), min(dy.w, diag.w));
+    float farthest = max(max(sample.w, dx.w), max(dy.w, diag.w));
+    if (nearest <= 0 || farthest > nearest * 1.02f)
     {
-        return;
+        return filtered.rgb;
     }
-    float depth = ReflectionDepth.Load(int3(id.xy, 0));
+
+    // Reject thin diagonal features which may be entirely unsampled on this phase.
+    float axisA = history + ReflectionMissLuma[p.y ^ 1u][p.x ^ 1u];
+    float axisB = ReflectionMissLuma[p.y][p.x ^ 1u] + ReflectionMissLuma[p.y ^ 1u][p.x];
+    if (abs(axisA - axisB) > .18f * max(max(axisA, axisB), .01f))
+    {
+        return filtered.rgb;
+    }
+
+    // Opposite corners have the same parity. Untraced pixels get two real
+    // neighboring misses, never the old contents of a checkerboard hole.
+    float3 a = traced ? raw.rgb : dx.rgb;
+    float3 b = traced ? diag.rgb : dy.rgb;
+    float3 sky = traced ? a : (a + b) * .5f;
+    float3 delta = abs(a - b);
+    float current = dot(sky, luma);
+    float contrast = abs(current - history) / max(max(current, history), .01f);
+    float error = max(max(delta.r, delta.g), delta.b) / max(current, .01f);
+    float weight = ReflectionStability.z * (1 - smoothstep(.05f, .15f, error));
+    weight *= (1 - smoothstep(.45f, .9f, filtered.w)) * smoothstep(.35f, .75f, contrast);
+    return lerp(filtered.rgb, sky, weight);
+}
+
+[numthreads(8, 8, 1)] void Compose(uint3 id : SV_DispatchThreadID) {
+    // Even a partial tile must reach the shared-memory barrier as a group.
+    bool inside = all(id.xy < ReflectionExtent.xy);
+    bool traced = (ReSTIRState.w & 0x10000u) == 0u || (id.x & 1u) == ReflectionColumnParity(id.y);
+    float4 raw = inside && traced ? ReflectionRadiance[id.xy] : 0;
+    float depth = inside ? ReflectionDepth.Load(int3(id.xy, 0)) : 0;
     float2 uv = (id.xy + 0.5f) / ReflectionExtent.xy;
     float4 world = mul(float4(uv.x * 2 - 1, 1 - uv.y * 2, depth, 1), ReflectionInvViewProjection);
     float viewZ = abs(mul(float4(world.xyz / world.w, 1), ReflectionView).z);
-    if (depth > 0.0f && viewZ < ReflectionCamera.w)
+    bool valid = inside && depth > 0.0f && viewZ < ReflectionCamera.w;
+    float4 filtered = valid ? REBLUR_BackEnd_UnpackRadianceAndNormHitDist(FilteredRadiance.Load(int3(id.xy, 0))) : raw;
+    [branch] if (ReflectionStability.z > 0)
     {
-        ReflectionRadiance[id.xy] =
-            float4(REBLUR_BackEnd_UnpackRadianceAndNormHitDist(FilteredRadiance.Load(int3(id.xy, 0))).rgb,
-                   ReflectionRadiance[id.xy].w);
+        float roughness = valid ? ReflectionMaterial.Load(int3(id.xy, 0)).y : 1;
+        filtered.rgb = ResolveReflectionMiss(id.xy, raw, filtered, traced, valid && roughness <= .06f ? viewZ : 0);
+    }
+    if (inside && (valid || !traced))
+    {
+        ReflectionRadiance[id.xy] = float4(filtered.rgb, raw.w);
     }
 }
 #endif
@@ -1789,8 +1878,14 @@ void TraceDiffusePixel(uint3 id)
         reservoir.VisibleDepth = abs(mul(float4(position, 1), ReflectionView).z);
         reservoir.VisibleNormal = normal;
         StoreReservoir(ReservoirCurrent, storage.y * ReSTIRState.y + storage.x, reservoir);
-        // 発光体は別にサンプリングし、再サンプリングしない。空間パスのために保持する。
-        NoisyRadiance[storage] = float4(min(emissiveIrradiance, 65504.0f), hitDistance);
+        // Keep the fresh cosine-sampled first bounce independent of the resampled irradiance.
+        // Normalize before the FP16 UAV store, just like the non-resampled path below.
+#if USE_NRD
+        float guideDistance = REBLUR_FrontEnd_GetNormHitDist(hitDistance, reservoir.VisibleDepth, float3(3, 0.1f, 20), 1);
+#else
+        float guideDistance = hitDistance;
+#endif
+        NoisyRadiance[storage] = float4(min(emissiveIrradiance, 65504.0f), guideDistance);
         return;
     }
 #if USE_NRD
@@ -2273,19 +2368,16 @@ float ReSTIRJacobian(GiReservoir sample, float3 neighbourPosition, float3 positi
         }
     }
     float3 irradiance = result.Radiance * nDotL * W;
-    float4 emissive = NoisyRadiance[storage]; // TraceDiffuse の（発光体の放射照度、主ヒット距離）
+    float4 emissive = NoisyRadiance[storage]; // RGB: independent emissive estimate, A: fresh distance guide.
     irradiance = min(max(irradiance + emissive.rgb, 0.0f), 65504.0f);
-    // コサイン BRDF の分布でリザーバーのガイドをフィルタリングする。RIS は明るい
-    // サンプルを多く選ぶため、その距離をそのまま使うことはできない。
-    // 除外したガイドは、新たな追跡なしで、ローブ内の新しい主レイへフォールバックする。
+#if USE_NRD
+    // The selected reservoir may belong to a different frame or surface. Only reuse its light.
+    NoisyRadiance[storage] = REBLUR_FrontEnd_PackRadianceAndNormHitDist(irradiance, emissive.w, true);
+#else
     float guideAcceptance = GiGuideAcceptance(nDotL, W);
     uint guideState = ReflectionHash(index * 60013u + ReflectionExtent.z * 196613u);
     float hitDistance = ReSTIRRandom(guideState) < guideAcceptance ? min(sampleDistance, GiParameters.x)
                                                                    : clamp(emissive.w, 0.0f, GiParameters.x);
-#if USE_NRD
-    float normalizedDistance = REBLUR_FrontEnd_GetNormHitDist(hitDistance, viewDepth, float3(3, 0.1f, 20), 1);
-    NoisyRadiance[storage] = REBLUR_FrontEnd_PackRadianceAndNormHitDist(irradiance, normalizedDistance, true);
-#else
     NoisyRadiance[storage] = float4(irradiance, hitDistance);
 #endif
 }

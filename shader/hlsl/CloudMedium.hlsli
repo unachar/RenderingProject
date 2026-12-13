@@ -28,7 +28,7 @@ cbuffer CloudParameters : register(b9)
     float4 CloudSimulationSampling; // 敷き詰めのずらし振幅（領域幅比）、1 / ずらし周期（領域幅単位）、補間（0 線形、1 3 次）、輪郭の消散係数
     float4 CloudEvolution;          // 風に伴う形状変化：x = ベース対流位相、yz = 正規化風向き、w = 細部対流位相
     float4x4 CloudPreviousViewProjection; // 前フレームのビュー射影（転置済み。時間方向の蓄積の再投影用）
-    float4 CloudTemporal;                 // x = フレーム番号、y = 履歴の混合率（0 で履歴なし）、z = 時間方向のジッター有効、w 未使用
+    float4 CloudTemporal;                 // x = フレーム番号、y = 履歴の混合率（0 で履歴なし）、z = 時間方向のジッター有効、w = 雲間の光芒のコントラスト
 };
 
 // 1 ピクセルがサンプル位置で覆う幅（ワールド単位）。0 はフィルターなし（影や光マーチ以外の呼び出し元）。
@@ -534,12 +534,41 @@ float CloudSurfaceTransmittance(float3 position, float3 towardLight)
     return exp(-opticalDepth * CloudShape.w);
 }
 
+// 雲間の光芒だけに作用する。1 未満では遮光を徐々に外し、1 を超えたら光学的厚さを増す。
+// 晴れた隙間（透過率 1）は常に同じ明るさ。ジオメトリの影はこの外で掛ける。
+float CloudShaftTransmittance(float transmission)
+{
+    float contrast = CloudTemporal.w;
+    float result = transmission;
+    [branch] if (contrast > 1.0)
+    {
+        result = pow(max(transmission, 0.0), contrast);
+    }
+    else if (contrast < 1.0)
+    {
+        result = lerp(1.0, transmission, contrast);
+    }
+    return result;
+}
+
 #ifndef CLOUD_MEDIUM_NO_SCENE_LIGHTS
 // 空と同じ Sun エンティティについて、CPU が Index+1 を書き込む。
 int CloudSunIndex()
 {
     int index = (int)round(SkySunDirection.w) - 1;
     return index >= 0 && index < min((int)LightCount.x, 160) ? index : -1;
+}
+
+// フロクセル外の大気・高さフォグでは地表と同じ軽量な積分を使う。
+// 地表の雲影フラグ（CloudTrace.w）は CPU 側の連動設定でのみ参照する。
+float CloudShaftSunVisibility(float3 position)
+{
+    if (CloudTrace.z < 0.5 || CloudTemporal.w <= 0.0 || CloudSunIndex() < 0)
+    {
+        return 1.0;
+    }
+    float3 towardSun = SafeNormalizeCommon(SkySunDirection.xyz, float3(0, 1, 0));
+    return towardSun.y > 0 ? CloudShaftTransmittance(CloudSurfaceTransmittance(position, towardSun)) : 0.0;
 }
 
 float CloudSunVisibility(float3 position)

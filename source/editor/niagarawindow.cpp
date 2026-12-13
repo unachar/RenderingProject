@@ -761,7 +761,7 @@ namespace
         }
         if (module.Kind == ModuleKind::SpawnRate || module.Kind == ModuleKind::Burst ||
             module.Kind == ModuleKind::SpawnPerUnit || module.Kind == ModuleKind::BeatBurst ||
-            module.Kind == ModuleKind::VFXDistanceBudget)
+            module.Kind == ModuleKind::VFXDistanceBudget || module.Kind == ModuleKind::MatterSpawnRate)
         {
             return Stage::EmitterUpdate;
         }
@@ -1345,6 +1345,10 @@ namespace
                                             ImGuiSliderFlags_AlwaysClamp);
                 ImGui::TextWrapped("初期カラーのRGBへ乗算します。アルファは変更しません。");
                 break;
+            case ModuleKind::MatterSpawnRate:
+                changed |= ImGui::DragFloat("最大発生数 / 秒", &module.Value[0], 1.0f, 0.0f, 1000000.0f, "%.1f",
+                                            ImGuiSliderFlags_AlwaysClamp);
+                break;
             case ModuleKind::SpawnRate:
                 changed |= ImGui::DragFloat("発生数 / 秒", &module.Value[0], 1.0f, 0.0f, 100000.0f, "%.1f",
                                             ImGuiSliderFlags_AlwaysClamp);
@@ -1562,6 +1566,31 @@ namespace
                 break;
         }
         ImGui::EndDisabled();
+        if (module.Kind == ModuleKind::MatterSpawnRate)
+        {
+            // The parameter binding supplies the maximum rate, not the signal mapping.
+            auto& settings = module.Secondary;
+            constexpr const char* channels[] = {"温度 (K)", "正味熱流 (W)", "反応速度 (mol/s)", "液相質量比"};
+            static_assert(std::size(channels) == MatterSpawn::Defaults.size());
+            int channel = static_cast<int>(settings[0]);
+            if (ImGui::Combo("物質の入力", &channel, channels, IM_ARRAYSIZE(channels)))
+            {
+                settings = MatterSpawn::Defaults[channel];
+                changed = true;
+            }
+            const auto drawSignal = [&](const char* label, float& value) {
+                if (channel == 3)
+                    return ImGui::SliderFloat(label, &value, 0.0f, 1.0f, "%.3f", ImGuiSliderFlags_AlwaysClamp);
+                return ImGui::DragFloat(label, &value, channel == 2 ? 0.001f : 0.1f, 0, 0, "%.5g");
+            };
+            changed |= drawSignal("発生開始値", settings[1]);
+            changed |= drawSignal("最大発生時の値", settings[2]);
+            changed |= drawSignal("プレビュー入力", settings[3]);
+            if (settings[1] >= settings[2])
+                ImGui::TextWrapped("最大発生時の値は発生開始値より大きくしてください。");
+            ImGui::TextWrapped("シーンでは同じオブジェクトの NaturalScience を使用します。"
+                               "未接続時は毎秒0個です。他の Spawn Rate とは加算されます。");
+        }
         return changed;
     }
 
@@ -2307,6 +2336,7 @@ void NiagaraWindow::Draw(bool* open)
         if (document.LastUpdateFrame != ImGui::GetFrameCount())
         {
             document.LastUpdateFrame = ImGui::GetFrameCount();
+            document.Preview.SetMatterInput(Niagara::MatterSpawn::Preview());
             document.Preview.UpdateSeek(60);
             if (document.Playing && !document.Preview.Seeking())
             {

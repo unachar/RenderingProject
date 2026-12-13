@@ -112,6 +112,7 @@ namespace Una
         Debug_Log,
         Debug_Warning,
         Debug_Error,
+        Matter_Sample,
     };
 
     enum class BuiltinFieldId : uint16_t

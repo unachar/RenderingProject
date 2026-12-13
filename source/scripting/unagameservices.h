@@ -36,6 +36,7 @@ namespace Una::GameServices
     void SetRandomSeed(int32_t seed);
 
     // ---- Entity ----
+    // 予約時と同じ世代のみ破棄。ID の再利用・復元や Play 終了で予約は無効になる。
     void DestroyEntityAfter(EntityID entity, float delaySeconds);
     // 親が parent の Entity を ID 順で返す
     std::vector<EntityID> GetChildren(EntityID parent);

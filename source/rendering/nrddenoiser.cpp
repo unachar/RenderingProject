@@ -2,6 +2,7 @@
 #include "persistentpsocache.h"
 #include "nrddenoiser.h"
 #include "graphicslog.h"
+#include "envflags.h"
 #include <map>
 
 #if defined(RENDERINGPROJECT_USE_NRD)
@@ -206,8 +207,24 @@ struct NrdDenoiser::Impl
     UINT LastSequence = 0;
     bool RestartedHistory = false;
 
+    // Each signal owns its trace. Keep actual NRD restarts independent of disk logging.
+    UINT LoggedWidth = 0, LoggedReasons = 0, LoggedSequence = 0, RepeatedContracts = 0;
+    bool LoggedStable = false;
+
+    void FlushRepeatedContracts()
+    {
+        if (RepeatedContracts)
+        {
+            WriteGraphicsLog("NRD contract repeat: signal=%u reset=%u lastSequence=%u repeated=%u\n",
+                             static_cast<UINT>(Signal), LoggedReasons, LoggedSequence, RepeatedContracts);
+            RepeatedContracts = 0;
+        }
+        LoggedWidth = 0;
+    }
+
     ~Impl()
     {
+        FlushRepeatedContracts();
         if (Instance)
         {
             nrd::DestroyInstance(*Instance);
@@ -422,11 +439,30 @@ struct NrdDenoiser::Impl
                                       : nrd::AccumulationMode::CONTINUE;
         if (FirstFrame || frame.ResetHistory)
         {
-            WriteGraphicsLog(
-                "NRD contract: signal=%u extent=%ux%u noisyWidth=%llu checkerboard=%u stable=%u dtMs=%.6f reset=%u sequence=%u\n",
-                static_cast<UINT>(Signal), Width, Height,
-                static_cast<unsigned long long>(inputs.NoisySignal.Resource->GetDesc().Width), checkerboard,
-                frame.StableProfile, common.timeDeltaBetweenFrames, frame.HistoryResetReasons, frame.Sequence);
+            static const bool verbose = IsStartupTimingEnabled() || ReadEnvironmentFlagOnce("DX12_VALIDATION_MODE");
+            const auto noisyWidth = static_cast<UINT>(inputs.NoisySignal.Resource->GetDesc().Width);
+            if (!verbose && !FirstFrame && LoggedWidth == noisyWidth && LoggedStable == frame.StableProfile &&
+                LoggedReasons == frame.HistoryResetReasons && frame.Sequence - LoggedSequence == 1u)
+            {
+                ++RepeatedContracts;
+            }
+            else
+            {
+                FlushRepeatedContracts();
+                WriteGraphicsLog(
+                    "NRD contract: signal=%u extent=%ux%u noisyWidth=%llu checkerboard=%u stable=%u dtMs=%.6f reset=%u sequence=%u\n",
+                    static_cast<UINT>(Signal), Width, Height, static_cast<unsigned long long>(noisyWidth),
+                    checkerboard, frame.StableProfile,
+                    common.timeDeltaBetweenFrames, frame.HistoryResetReasons, frame.Sequence);
+                LoggedWidth = noisyWidth;
+                LoggedStable = frame.StableProfile;
+                LoggedReasons = frame.HistoryResetReasons;
+            }
+            LoggedSequence = frame.Sequence;
+        }
+        else if (LoggedWidth)
+        {
+            FlushRepeatedContracts();
         }
         if (nrd::SetCommonSettings(*Instance, common) != nrd::Result::SUCCESS)
         {
@@ -480,9 +516,10 @@ struct NrdDenoiser::Impl
         if (Signal == NrdSignal::SpecularCheckerboard)
         {
             // 反射の半分のピクセルだけをトレース（RayReflectionsCS main：(x >> 1, y) に詰めて格納）。
-            // パリティは frameIndex で NRD が交互に切り替えるので、モードは BLACK に固定する（GI と同じ）
+            // NRD 4.17.3 の Reblur.cpp は単独の SPECULAR でも DIFFUSE と逆の色を使う。
+            // WHITE で gSpecCheckerboard = 0 となり、(x ^ y ^ frameIndex) & 1 == 0 の列に一致。
             nrd::ReblurSettings settings;
-            settings.checkerboardMode = nrd::CheckerboardMode::BLACK;
+            settings.checkerboardMode = nrd::CheckerboardMode::WHITE;
             ConfigureStableSpecular(settings, frame.StableProfile);
             if (nrd::SetDenoiserSettings(*Instance, kIdentifier, &settings) != nrd::Result::SUCCESS)
             {

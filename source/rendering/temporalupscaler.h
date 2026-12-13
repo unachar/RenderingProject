@@ -4,6 +4,7 @@
 #include "graphicsdevice.h"
 #include "camera.h"
 #include "renderersettings.h"
+#include "spatialupscaler.h"
 #include "temporalhistorycontext.h"
 #include "persistentpsocache.h"
 #include "renderprofiler.h"
@@ -54,8 +55,11 @@ class TemporalUpscaler final
         {
             // 記録済みのコマンドが使う PSO を解放しないよう、GPU の完了を待つ。
             GraphicsDevice::WaitForGpuIdle();
-            s_NeuralPso = {};
-            s_NeuralCompileAttempted = {};
+            for (auto& pipelines : s_Pipelines)
+            {
+                pipelines.Neural = {};
+                pipelines.NeuralCompileAttempted = {};
+            }
             Invalidate();
         }
         s_NeuralCapture = enabled;
@@ -241,10 +245,7 @@ class TemporalUpscaler final
         }
         s_Constants.Reset();
         s_Root.Reset();
-        s_Pso.Reset();
-        s_StaticDepthPso.Reset();
-        s_NeuralPso = {};
-        s_NeuralCompileAttempted = {};
+        s_Pipelines = {};
         s_CaptureBuffer.Reset();
         s_CaptureWidth = s_CaptureHeight = 0;
         s_Width = s_Height = 0;
@@ -254,8 +255,12 @@ class TemporalUpscaler final
     static bool Execute(ID3D12GraphicsCommandList* list, UINT slot, ID3D12Resource* color, ID3D12Resource* depth,
                         ID3D12Resource* velocity, ID3D12Resource* reveal, ID3D12Resource* baseColor,
                         ID3D12Resource* output, double exposure,
-                        D3D12_RESOURCE_STATES outputState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)
+                        SpatialUpscaler::RcasBindings* sharpen = nullptr)
     {
+        if (sharpen)
+        {
+            *sharpen = {};
+        }
         if (!list || !color || !depth || !velocity || !output)
         {
             Invalidate();
@@ -269,11 +274,19 @@ class TemporalUpscaler final
             Invalidate();
             return false;
         }
+        // シャープン用 PSO が使えない場合も、通常の表示出力で TSR を続ける。
+        const bool historyOnly = sharpen && EnsurePipelines(device, true);
+        if (!historyOnly && !EnsurePipelines(device, false))
+        {
+            Invalidate();
+            return false;
+        }
+        auto& pipelines = s_Pipelines[historyOnly ? 1 : 0];
         RenderProfiler::ScopedEvent profile("Custom TSR", list);
         slot %= RendererState::g_kFRAME_COUNT;
         const UINT write = s_Write;
         const UINT history = write ^ 1u;
-        const UINT base = (slot * 2 + write) * (kSrvCount + kUavCount);
+        const UINT base = (slot * 2 + write) * kDescriptorCount;
         const UINT increment = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
         const auto cpuStart = s_Heap->GetCPUDescriptorHandleForHeapStart();
         const auto gpuStart = s_Heap->GetGPUDescriptorHandleForHeapStart();
@@ -311,9 +324,15 @@ class TemporalUpscaler final
             uav(0, s_Color[write].Get(), out.Format);
             uav(1, s_Depth[write].Get(), DXGI_FORMAT_R32_FLOAT);
             uav(2, s_Detail[write].Get(), DXGI_FORMAT_R16G16_FLOAT);
+            // RCAS は今回書く履歴を後続の dispatch で読む。TSR 自身の入力 t3 は反対側の履歴。
+            srv(kRcasInput, s_Color[write].Get(), out.Format);
             s_HistoryViewsReady[slot][write] = true;
         }
-        uav(3, output, out.Format);
+        uav(3, historyOnly ? nullptr : output, out.Format);
+        if (historyOnly)
+        {
+            uav(kRcasOutput - kSrvCount, output, out.Format);
+        }
         if (!BindNeuralCapture(device, cpu(kSrvCount + 4), UINT(out.Width), out.Height))
         {
             Invalidate();
@@ -361,22 +380,22 @@ class TemporalUpscaler final
         const bool sameDepthProjection = memcmp(&currentView, &previousView, sizeof(currentView)) == 0 &&
                                          XMVector4Equal(projectionColumns.r[2], previousProjectionColumns.r[2]) &&
                                          XMVector4Equal(projectionColumns.r[3], previousProjectionColumns.r[3]);
-        const bool staticDepth = sameDepthProjection && s_StaticDepthPso;
-        ID3D12PipelineState* pipeline = staticDepth ? s_StaticDepthPso.Get() : s_Pso.Get();
+        const bool staticDepth = sameDepthProjection && pipelines.StaticDepth;
+        ID3D12PipelineState* pipeline = staticDepth ? pipelines.StaticDepth.Get() : pipelines.Default.Get();
         if (s_NeuralAssist)
         {
             const size_t variant = staticDepth ? 1 : 0;
-            if (!s_NeuralCompileAttempted[variant])
+            if (!pipelines.NeuralCompileAttempted[variant])
             {
-                s_NeuralCompileAttempted[variant] = true;
-                if (!CreatePipeline(device, staticDepth, s_NeuralPso[variant], true))
+                pipelines.NeuralCompileAttempted[variant] = true;
+                if (!CreatePipeline(device, historyOnly, staticDepth, pipelines.Neural[variant], true))
                 {
                     WriteGraphicsLog("Custom TSR: neural PSO unavailable (static depth=%d)\n", staticDepth);
                 }
             }
-            if (s_NeuralPso[variant])
+            if (pipelines.Neural[variant])
             {
-                pipeline = s_NeuralPso[variant].Get();
+                pipeline = pipelines.Neural[variant].Get();
             }
         }
         XMStoreFloat4x4(&constants.InvCurrent, XMMatrixTranspose(XMMatrixInverse(nullptr, view * projection)));
@@ -405,7 +424,10 @@ class TemporalUpscaler final
         transition(s_Color[write].Get(), read, writeUav);
         transition(s_Depth[write].Get(), read, writeUav);
         transition(s_Detail[write].Get(), read, writeUav);
-        transition(output, outputState, writeUav);
+        if (!historyOnly)
+        {
+            transition(output, pixelRead, writeUav);
+        }
         list->ResourceBarrier(barrierCount, barriers);
         ID3D12DescriptorHeap* heaps[] = {s_Heap.Get()};
         list->SetDescriptorHeaps(1, heaps);
@@ -420,6 +442,11 @@ class TemporalUpscaler final
             std::swap(barriers[i].Transition.StateBefore, barriers[i].Transition.StateAfter);
         }
         list->ResourceBarrier(barrierCount, barriers);
+        if (historyOnly)
+        {
+            // UAV → NON_PIXEL_SHADER_RESOURCE の遷移後。表示先は呼び出し側で RCAS の前後だけ UAV にする。
+            *sharpen = {s_Heap.Get(), gpu(kRcasInput), gpu(kRcasOutput)};
+        }
         s_Write ^= 1;
         s_Valid = true;
         s_State = state;
@@ -431,6 +458,11 @@ class TemporalUpscaler final
   private:
     static constexpr UINT kSrvCount = 8;
     static constexpr UINT kUavCount = 5; // u4 は補助 MLP のデータ取得用。通常は null UAV。
+
+    // RCAS のビューは TSR のテーブル範囲外に置く。フレームスロットと履歴の表裏ごとに独立する。
+    static constexpr UINT kRcasInput = kSrvCount + kUavCount;
+    static constexpr UINT kRcasOutput = kRcasInput + 1;
+    static constexpr UINT kDescriptorCount = kRcasOutput + 1;
 
     // u4 に取得バッファ、取得しないときは null UAV を置く。
     static bool BindNeuralCapture(ID3D12Device* device, D3D12_CPU_DESCRIPTOR_HANDLE handle, UINT width, UINT height)
@@ -472,8 +504,8 @@ class TemporalUpscaler final
         return true;
     }
 
-    static bool CreatePipeline(ID3D12Device* device, bool staticDepth, ComPtr<ID3D12PipelineState>& pipeline,
-                               bool neural = false)
+    static bool CreatePipeline(ID3D12Device* device, bool historyOnly, bool staticDepth,
+                               ComPtr<ID3D12PipelineState>& pipeline, bool neural = false)
     {
         const bool capture = neural && s_NeuralCapture;
         const D3D_SHADER_MACRO defines[] = {
@@ -481,7 +513,9 @@ class TemporalUpscaler final
             {"TSR_NEURAL_ASSIST", neural ? "1" : "0"}, {"TSR_NEURAL_CAPTURE", capture ? "1" : "0"},
             {nullptr, nullptr}};
         ComPtr<ID3DBlob> shader, error;
-        if (FAILED(D3DCompileFromFile(L"shader/hlsl/TemporalUpscaleCS.hlsl", defines, D3D_COMPILE_STANDARD_FILE_INCLUDE,
+        // TSR_WRITE_DISPLAY は #ifdef で判定されるので、0 を定義せず先頭の定義ごと除く。
+        const auto* macros = defines + (historyOnly ? 1 : 0);
+        if (FAILED(D3DCompileFromFile(L"shader/hlsl/TemporalUpscaleCS.hlsl", macros, D3D_COMPILE_STANDARD_FILE_INCLUDE,
                                      "main", "cs_6_5", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &shader, &error)))
         {
             if (error)
@@ -496,9 +530,23 @@ class TemporalUpscaler final
         return SUCCEEDED(PersistentPsoCache::Compute(device, p, pipeline));
     }
 
+    static bool EnsurePipelines(ID3D12Device* device, bool historyOnly)
+    {
+        auto& pipelines = s_Pipelines[historyOnly ? 1 : 0];
+        if (!pipelines.CompileAttempted)
+        {
+            pipelines.CompileAttempted = true;
+            if (CreatePipeline(device, historyOnly, false, pipelines.Default))
+            {
+                CreatePipeline(device, historyOnly, true, pipelines.StaticDepth);
+            }
+        }
+        return pipelines.Default != nullptr;
+    }
+
     static bool Initialize(ID3D12Device* device)
     {
-        if (s_Pso && s_Heap && s_MappedConstants)
+        if (s_Root && s_Heap && s_MappedConstants)
         {
             return true;
         }
@@ -519,14 +567,9 @@ class TemporalUpscaler final
         {
             return false;
         }
-        if (!CreatePipeline(device, false, s_Pso))
-        {
-            return false;
-        }
-        CreatePipeline(device, true, s_StaticDepthPso);
         D3D12_DESCRIPTOR_HEAP_DESC heap{};
         heap.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-        heap.NumDescriptors = (kSrvCount + kUavCount) * 2 * RendererState::g_kFRAME_COUNT;
+        heap.NumDescriptors = kDescriptorCount * 2 * RendererState::g_kFRAME_COUNT;
         heap.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
         const auto upload = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_UPLOAD);
         const auto buffer = CD3DX12_RESOURCE_DESC::Buffer(256 * RendererState::g_kFRAME_COUNT);
@@ -590,10 +633,14 @@ class TemporalUpscaler final
     }
 
     static inline ComPtr<ID3D12RootSignature> s_Root;
-    static inline ComPtr<ID3D12PipelineState> s_Pso;
-    static inline ComPtr<ID3D12PipelineState> s_StaticDepthPso;
-    static inline std::array<ComPtr<ID3D12PipelineState>, 2> s_NeuralPso;
-    static inline std::array<bool, 2> s_NeuralCompileAttempted{};
+    struct Pipelines
+    {
+        ComPtr<ID3D12PipelineState> Default, StaticDepth;
+        std::array<ComPtr<ID3D12PipelineState>, 2> Neural;
+        std::array<bool, 2> NeuralCompileAttempted;
+        bool CompileAttempted;
+    };
+    static inline std::array<Pipelines, 2> s_Pipelines{}; // 通常表示 / 履歴から直接 RCAS（必要な方だけ作る）
     static inline ComPtr<ID3D12DescriptorHeap> s_Heap;
     static inline ComPtr<ID3D12Resource> s_Constants;
     static inline BYTE* s_MappedConstants = nullptr;

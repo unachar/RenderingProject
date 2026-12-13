@@ -1,0 +1,129 @@
+// Standalone: cl /std:c++20 /EHsc /W4 /WX tools/niagara_matter_test.cpp
+#ifdef NIAGARA_MATTER_RUNTIME_TEST
+// CPU integration: in a VS x64 developer command prompt, set ROOT to the repo and run in a temp directory.
+// set "JSON=%ROOT%\External\RTXNS\external\donut\thirdparty\jsoncpp"
+// cl /std:c++20 /EHsc /utf-8 /DNOMINMAX /DNIAGARA_MATTER_RUNTIME_TEST /I"%ROOT%\source" ^
+//   /I"%ROOT%\source\rendering" /I"%ROOT%\External\ImGUI" /I"%JSON%\include" ^
+//   "%ROOT%\tools\niagara_matter_test.cpp" "%ROOT%\source\effects\niagara.cpp" ^
+//   "%ROOT%\source\assets\materialgraph.cpp" "%ROOT%\source\assets\materialasset.cpp" ^
+//   "%JSON%\src\lib_json\json_*.cpp" && niagara_matter_test.exe
+#include "pch.h"
+#include <chrono>
+#include <cstdlib>
+#include "../source/effects/niagaragpu.h"
+#endif
+#undef NDEBUG
+#include "../source/effects/niagaramatter.h"
+#include <cassert>
+#include <limits>
+
+#ifdef NIAGARA_MATTER_RUNTIME_TEST
+namespace Niagara
+{
+    bool SupportsGPU(const Emitter&, std::string&) { std::abort(); }
+
+    bool UpdateGPU(const std::vector<GPUEmitterUpdate>&, std::vector<Particle>&, float, float, std::string&)
+    {
+        std::abort();
+    }
+}
+
+static void TestRuntime()
+{
+    using namespace Niagara;
+    auto system = MakeDefaultSystem();
+    auto& modules = system.Emitters.front().Modules;
+    auto& matter = modules.front();
+    matter = MakeModule(ModuleKind::MatterSpawnRate);
+    matter.Id = 2;
+    matter.Secondary = {0, 300, 400, 375};
+    std::string diagnostic;
+    assert(Validate(system, diagnostic));
+
+    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    const auto path = std::filesystem::temp_directory_path() / ("niagara-matter-" + std::to_string(stamp) + ".naiagara");
+    assert(!std::filesystem::exists(path));
+    assert(Save(path, system, diagnostic));
+    System restored;
+    assert(Load(path, restored, diagnostic));
+    const auto& saved = restored.Emitters.front().Modules.front();
+    assert(saved.Kind == matter.Kind && saved.Secondary == matter.Secondary && saved.Value == matter.Value);
+    assert(saved.ExecutionStage == Stage::EmitterUpdate);
+    std::filesystem::remove(path);
+
+    Runtime runtime;
+    runtime.Reset(restored);
+    auto advance = [&](int frames) {
+        for (int i = 0; i < frames; ++i)
+            runtime.Advance(1.0f / 60);
+        assert(!runtime.Failed());
+    };
+    advance(10);
+    assert(runtime.Particles().empty());
+    runtime.SetMatterInput(MatterSpawn::FromValues(350, 0, 0, 1, 0));
+    advance(10);
+    assert(runtime.Particles().size() == 5);
+    runtime.SetMatterInput({});
+    advance(10);
+    assert(runtime.Particles().size() == 5);
+    runtime.SetMatterInput(MatterSpawn::Preview());
+    advance(20);
+    assert(runtime.Particles().size() == 20);
+    matter.Secondary[2] = 300;
+    assert(!Validate(system, diagnostic));
+    matter.Secondary[2] = 400;
+    Parameter maximum;
+    maximum.Name = "MatterMax";
+    maximum.Value[0] = 120;
+    system.Parameters.push_back(maximum);
+    matter.ParameterName = maximum.Name;
+    runtime.Reset(system);
+    runtime.SetMatterInput(MatterSpawn::FromValues(350, 0, 0, 1, 0));
+    advance(10);
+    assert(runtime.Particles().size() == 10);
+    assert(runtime.SetUserFloat(maximum.Name, 0));
+    advance(10);
+    assert(runtime.Particles().size() == 10);
+    matter.ParameterName.clear();
+    auto base = MakeModule(ModuleKind::SpawnRate);
+    base.Id = NextId(system);
+    modules.push_back(base);
+    runtime.Reset(system);
+    runtime.SetMatterInput(MatterSpawn::FromValues(350, 0, 0, 1, 0));
+    advance(20);
+    assert(runtime.Particles().size() == 20);
+    modules.front().Enabled = false;
+    runtime.Reset(system);
+    runtime.SetMatterInput(MatterSpawn::Preview());
+    advance(20);
+    assert(runtime.Particles().size() == 10);
+}
+#endif
+
+int main()
+{
+#ifdef NIAGARA_MATTER_RUNTIME_TEST
+    TestRuntime();
+#endif
+    using namespace Niagara::MatterSpawn;
+    const auto hot = FromValues(350.0, -20.0, 0.25, 2.0, 0.5);
+    const Settings temperature{0, 300, 400, 375};
+    assert(Valid(60, temperature));
+    assert(Rate(60, temperature, hot) == 30);
+    assert(Rate(60, temperature, Preview()) == 45);
+    assert(Rate(60, temperature, Input{}) == 0);
+    assert(Rate(60, temperature, FromValues(250, 0, 0, 1, 0)) == 0);
+    assert(Rate(60, temperature, FromValues(500, 0, 0, 1, 0)) == 60);
+    assert(Rate(100, {1, -40, 0, 0}, hot) == 50);
+    assert(Rate(100, {2, 0, 1, 0}, hot) == 25);
+    assert(Rate(100, {3, 0, 1, 0}, hot) == 25);
+    assert(Rate(100, {3, 0, 1, 0}, FromValues(350, 0, 0, 0, 0.5)) == 0);
+    assert(Rate(60, temperature, FromValues(std::numeric_limits<double>::quiet_NaN(), 0, 0, 1, 0)) == 0);
+    assert(!Valid(-1, temperature) && !Valid(1000001, temperature));
+    assert(!Valid(60, {4, 0, 1, 0}) && !Valid(60, {0.5f, 0, 1, 0}));
+    assert(!Valid(60, {0, 400, 400, 350}) && !Valid(60, {0, 400, 300, 350}));
+    assert(!Valid(60, {3, 0, 1.5f, 0}) && !Valid(60, {3, 0, 1, -0.1f}));
+    assert(!Valid(60, {0, 0, 1, std::numeric_limits<float>::infinity()}));
+    assert(Rate(-10, temperature, hot) == 0);
+    assert(Rate(60, {0, 400, 400, 350}, hot) == 0);
+}

@@ -20,6 +20,7 @@ namespace Science
         float FilmIncidenceDegrees = 0.0f;
         int FilmPolarization = 0;
         float FilmDisplayGain = 3.0f;
+        bool CausticMeshReceiver = false;
         float CausticAmplitudeMillimeters = 3.0f;
         float CausticDepthMeters = 0.6f;
         float CausticCellMeters = 0.02f;

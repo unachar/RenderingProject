@@ -1,5 +1,33 @@
 # Build Performance
 
+## Shared C++ headers, 2026-12-13
+
+The x64 project PCH now also caches `<future>`, `<map>`, `<mutex>`, `<random>`,
+`<span>` and `<thread>`. The Release CL read log showed these headers in
+45, 31, 50, 33, 50 and 50 of 54 PCH-consuming translation units, respectively.
+The includes are guarded by `RENDERINGPROJECT_BUILD_SHARED_PCH` so standalone
+tools still get the lightweight header. Keep explicit includes in each source.
+
+**Partial compile benchmark**, not a full build or link. MSVC 14.52.37025,
+Release x64 flags including `/O2 /GL /Z7 /std:c++23`, isolated output directories.
+Each run built the PCH with `/Yc`, compiled `nrddenoiser.cpp` with `/Yu`, then
+compiled a ten-unit `/Yu /MP4` batch. Mean wall seconds in A/B/B/A order:
+
+| Step | Before | After |
+| --- | ---: | ---: |
+| Create PCH | 6.201 | 5.958 |
+| Compile one source | 0.386 | 0.340 |
+| Compile ten-unit batch | 7.113 | 6.565 |
+| Total (unrounded samples) | 13.699 | 12.862 |
+
+The batch included Niagara GPU graph, texture manager, instancing system,
+ray reflections, occlusion culling, editor assets and the four generated Unity
+units containing `unaapi.cpp`, `transmittanceshadows.cpp`, `animatorlookat.cpp`
+and `editorpreferences.cpp`. The PCH grew by 19.5 MiB. Separate warm single-file
+recompiles of `nrddenoiser.cpp` had medians of 381 vs 336 ms (four samples each;
+ranges 379-395 vs 327-578 ms). Treat small timing differences, particularly
+PCH creation, as load-sensitive. No shader, linker or optimizer flags changed.
+
 ## Further optimization, 2026-10-26
 
 Latest Release x64 measurements on the same machine, with four MSBuild nodes:

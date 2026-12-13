@@ -222,7 +222,10 @@ class ImpostorRenderer : protected RendererState
             s.SlotCursor = 0;
             s.GroupCursor = 0;
         }
-        if (!s.Config.Enabled || s.BakeFailed || RendererSettings::IsGeometryDebugActive())
+        // Both GPU-driven and instanced impostors require a static model and LOD.
+        // Keep the reset above, but avoid compiling a pass that cannot draw.
+        if (!s.Config.Enabled || s.BakeFailed || RendererSettings::IsGeometryDebugActive() ||
+            World::GetView<LODComponent, StaticModelComponent>().empty())
         {
             return;
         }

@@ -1,6 +1,8 @@
 #pragma once
 #include <iostream>
 #include <vector>
+#include <array>
+#include <bit>
 #include <bitset>
 #include <queue>
 #include <unordered_map>
@@ -146,6 +148,8 @@ class Registry
     static queue<EntityID> m_FreeList;
     static vector<uint8_t> m_IsFree; // 1 = FreeListに入っていて再利用可能（RestoreEntityでO(1)取り消し）
     static uint32_t m_NextEntityId;
+    // Init() でもリセットしない。シーン切り替え前に取得した参照と区別する。
+    static uint64_t m_EntityGeneration[g_kMAX_ENTITIES];
     static vector<EntityID> m_ActiveEntities[g_kMAX_COMPONENTS];
     static vector<int32_t> m_EntityToIndex[g_kMAX_COMPONENTS];
     static uint64_t m_StructureVersion;               // 単調増加カウンター
@@ -189,6 +193,37 @@ class Registry
         return queryCache[requiredMask];
     }
 
+    static void OrderQueryResult(vector<EntityID>& result)
+    {
+        // 生成順のままなら並べ替え不要。少数の一致には固定長ビットマップを使わない。
+        if (std::is_sorted(result.begin(), result.end()))
+        {
+            return;
+        }
+        constexpr size_t wordCount = (g_kMAX_ENTITIES + 63u) / 64u;
+        if (result.size() < wordCount)
+        {
+            std::sort(result.begin(), result.end());
+            return;
+        }
+
+        // 1 型の active list には各 ID が高々 1 件。ビットを下位から取り出せば
+        // swap-remove 後も昇順になり、作業領域は再構築中だけ 2 KiB で済む。
+        std::array<uint64_t, wordCount> present{};
+        for (EntityID id : result)
+        {
+            present[id / 64u] |= uint64_t{1} << (id % 64u);
+        }
+        auto out = result.begin();
+        for (uint32_t word = 0; word < wordCount; ++word)
+        {
+            for (uint64_t bits = present[word]; bits != 0; bits &= bits - 1)
+            {
+                *out++ = word * 64u + static_cast<EntityID>(std::countr_zero(bits));
+            }
+        }
+    }
+
     static CachedEntityList RebuildQueryCacheEntry(QueryCacheEntry& entry, uint32_t requiredMask, uint64_t stamp)
     {
         // 最も要素数の少ない型の一覧を起点にする
@@ -224,7 +259,7 @@ class Registry
             }
             if (result.size() > 1)
             {
-                sort(result.begin(), result.end());
+                OrderQueryResult(result);
             }
         }
         entry.Stamp = stamp;
@@ -280,6 +315,27 @@ class Registry
             return false;
         }
         return m_Entities[entity].IsAlive;
+    }
+
+    // フレームをまたぐ処理では、数値 ID とその世代を一緒に保持する。
+    struct EntityRef
+    {
+        EntityID Id = g_kINVALID_ENTITY;
+        uint64_t Generation = 0;
+    };
+
+    static EntityRef GetEntityRef(EntityID entity)
+    {
+        if (!IsAlive(entity))
+        {
+            return {};
+        }
+        return {entity, m_EntityGeneration[entity]};
+    }
+
+    static bool IsCurrent(const EntityRef& ref)
+    {
+        return IsAlive(ref.Id) && m_EntityGeneration[ref.Id] == ref.Generation;
     }
 
     static EntityID CreateEntity();

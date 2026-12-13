@@ -89,10 +89,17 @@ namespace VirtualGeometryStreaming
         }
 
       private:
+        struct SlotRecord
+        {
+            PageId Page = UINT32_MAX;
+            uint32_t Generation = 0;
+        };
+
         std::vector<PageRecord> m_Pages;
         std::vector<ResidencyEntry> m_Snapshot;
-        std::vector<PageId> m_Slots;
-        std::vector<uint64_t> m_Generations;
+        std::vector<SlotRecord> m_Slots;
+        // この位置より前に再利用可能なスロットはない。フェンス完了後にのみ巻き戻す。
+        uint32_t m_FirstSlotCandidate = 0;
         uint64_t m_Budget = 256ull * 1024 * 1024;
         uint64_t m_ReservedPages = 0;
         uint64_t m_PinnedPages = 0;

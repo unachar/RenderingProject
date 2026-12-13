@@ -48,6 +48,7 @@ namespace Science
     {
       public:
         static void Update(double frameSeconds, bool playing);
+        // Latest snapshot for the live entity; nullptr until this generation is sampled.
         static const MatterSample* Sample(EntityID entity);
         static const MatterBalance& LastBalance();
         // Saturation vapor pressure [Pa] the simulation uses for a substance preset. 0 without vapor data.

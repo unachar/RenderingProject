@@ -3,6 +3,7 @@
 #include "science/core/fieldslice.h"
 #include "science/core/validationreport.h"
 
+#include <array>
 #include <functional>
 #include <vector>
 
@@ -19,11 +20,29 @@ namespace Science
         int PhotonsPerCell = 4;   // 1 辺あたり（セルあたり PhotonsPerCell² 本）
     };
 
+    // Receiver coordinates in metres, relative to the water patch centre at the
+    // nominal floor. The calm water surface is Y = DepthMeters, with +Y up.
+    struct CausticVertex
+    {
+        double X, Y, Z, U, V;
+    };
+
+    struct CausticReceiver
+    {
+        static constexpr size_t MaxTriangles = 4096;
+        std::array<double, 3> ToSun{};
+        std::vector<std::array<CausticVertex, 3>> Triangles; // non-overlapping UV0 in [0, 1]
+    };
+
     class CausticTracer
     {
     public:
         // height(x, z) は静水面からの高さ [m]。照度は入射照度 E = 1 に対する比で返す。
         static FieldSlice Trace(const CausticSettings& settings, const std::function<double(double, double)>& height);
+        // Finite water patch; return relative irradiance in receiver UV space, not a periodic floor.
+        static FieldSlice TraceReceiver(const CausticSettings& settings,
+                                        const std::function<double(double, double)>& height,
+                                        const CausticReceiver& receiver);
         // 垂直入射の Fresnel 反射率（偏光平均）
         static double NormalReflectance(double index);
         // 1 次元の正弦波 h = a cos(k x) の下で、光線どうしが初めて交差する深さ（コースティクスができる深さ）を

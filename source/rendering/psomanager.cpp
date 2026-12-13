@@ -803,33 +803,47 @@ bool PsoManager::CreateSkinningPso()
     return true;
 }
 
+namespace
+{
+    // One slot per shader in one batch. Don't keep bytecode across reloads, and
+    // leave a failed slot empty so the next effect can retry.
+    struct PostProcessShader
+    {
+        const char* Path;
+        ComPtr<ID3DBlob> Blob{};
+
+        bool Load()
+        {
+            if (Blob)
+            {
+                return true;
+            }
+            ShaderDescription resource{};
+            resource.csoPath = Path;
+            resource.ppBlob = Blob.GetAddressOf();
+            if (!ShaderPipelines::LoadShaderBlob(resource))
+            {
+                Blob.Reset();
+                return false;
+            }
+            return true;
+        }
+    };
+}
+
 bool PsoManager::CreatePostProcessPipelines()
 {
-    auto CreatePPPSO = [&](const char* psPath, PostProcessType type, DXGI_FORMAT targetFormat = DXGI_FORMAT_UNKNOWN,
+    PostProcessShader vs{"shader\\hlsl\\build\\postProcessVS.cso"};
+    auto CreatePPPSO = [&](PostProcessShader& ps, PostProcessType type, DXGI_FORMAT targetFormat = DXGI_FORMAT_UNKNOWN,
                            ComPtr<ID3D12PipelineState>* output = nullptr) {
-        ShaderDescription resource{};
-        resource.vsPath = "shader\\hlsl\\build\\postProcessVS.cso";
-        resource.psPath = psPath;
-        ComPtr<ID3DBlob> vsBlob;
-        ComPtr<ID3DBlob> psBlob;
-        ShaderDescription vsResource = resource;
-        vsResource.csoPath = resource.vsPath;
-        vsResource.ppBlob = vsBlob.GetAddressOf();
-        if (!ShaderPipelines::LoadShaderBlob(vsResource))
-        {
-            return false;
-        }
-        ShaderDescription psResource = resource;
-        psResource.csoPath = resource.psPath;
-        psResource.ppBlob = psBlob.GetAddressOf();
-        if (!ShaderPipelines::LoadShaderBlob(psResource))
+        if (!vs.Load() || !ps.Load())
         {
             return false;
         }
 
         D3D12_GRAPHICS_PIPELINE_STATE_DESC psoDesc{};
-        psoDesc.VS = CD3DX12_SHADER_BYTECODE(vsBlob.Get());
-        psoDesc.PS = CD3DX12_SHADER_BYTECODE(psBlob.Get());
+        psoDesc.VS = CD3DX12_SHADER_BYTECODE(vs.Blob.Get());
+        psoDesc.PS = CD3DX12_SHADER_BYTECODE(ps.Blob.Get());
         psoDesc.pRootSignature = m_PostProcessRootSignature.Get();
         psoDesc.RasterizerState = CD3DX12_RASTERIZER_DESC(D3D12_DEFAULT);
         psoDesc.BlendState = CD3DX12_BLEND_DESC(D3D12_DEFAULT);
@@ -856,18 +870,26 @@ bool PsoManager::CreatePostProcessPipelines()
         return false;
     };
 
-    CreatePPPSO("shader\\hlsl\\build\\postProcessNonePS.cso", PostProcessType::NONE);
-    CreatePPPSO("shader\\hlsl\\build\\postProcessBlurPS.cso", PostProcessType::BLUR);
-    CreatePPPSO("shader\\hlsl\\build\\postProcessSepiaPS.cso", PostProcessType::SEPIA);
-    CreatePPPSO("shader\\hlsl\\build\\postProcessGrayPS.cso", PostProcessType::GRAYSCALE);
-    CreatePPPSO("shader\\hlsl\\build\\postProcessInvertPS.cso", PostProcessType::INVERT);
-    CreatePPPSO("shader\\hlsl\\build\\postProcessBloomPS.cso", PostProcessType::BLOOM);
-    if (!CreatePPPSO("shader\\hlsl\\build\\postProcessBloomPS.cso", PostProcessType::BLOOM,
-                     GetGBufferFormat(GBufferType::BLOOM), &m_BloomExtractPso))
+    const auto createEffect = [&](const char* path, PostProcessType type) {
+        PostProcessShader ps{path};
+        CreatePPPSO(ps, type);
+    };
+    createEffect("shader\\hlsl\\build\\postProcessNonePS.cso", PostProcessType::NONE);
+    createEffect("shader\\hlsl\\build\\postProcessBlurPS.cso", PostProcessType::BLUR);
+    createEffect("shader\\hlsl\\build\\postProcessSepiaPS.cso", PostProcessType::SEPIA);
+    createEffect("shader\\hlsl\\build\\postProcessGrayPS.cso", PostProcessType::GRAYSCALE);
+    createEffect("shader\\hlsl\\build\\postProcessInvertPS.cso", PostProcessType::INVERT);
+
+    PostProcessShader bloom{"shader\\hlsl\\build\\postProcessBloomPS.cso"};
+    const DXGI_FORMAT extractFormat = GetGBufferFormat(GBufferType::BLOOM);
+    // Only reuse a successful creation from this batch. An older map entry
+    // could have a different scene format or root signature.
+    if (CreatePPPSO(bloom, PostProcessType::BLOOM) && m_SceneColorFormat == extractFormat)
     {
-        return false;
+        m_BloomExtractPso = m_PostProcessPsoMap.at(PostProcessType::BLOOM);
+        return true;
     }
-    return true;
+    return CreatePPPSO(bloom, PostProcessType::BLOOM, extractFormat, &m_BloomExtractPso);
 }
 
 bool PsoManager::CreateDeferredLightingPipeline()
@@ -1133,29 +1155,17 @@ bool PsoManager::CreateVelocityGeometryPso()
 
 bool PsoManager::CreateAaPsos()
 {
+    PostProcessShader vs{"shader\\hlsl\\build\\postProcessVS.cso"};
     auto CreateAAPSO = [&](const char* psPath, ComPtr<ID3D12PipelineState>& outPso, const char* debugName) {
-        ShaderDescription resource{};
-        resource.vsPath = "shader\\hlsl\\build\\postProcessVS.cso";
-        resource.psPath = psPath;
-
-        ShaderDescription vsResource = resource;
-        vsResource.csoPath = resource.vsPath;
-        vsResource.ppBlob = resource.vsBlob.GetAddressOf();
-        if (!ShaderPipelines::LoadShaderBlob(vsResource))
-        {
-            return false;
-        }
-        ShaderDescription psResource = resource;
-        psResource.csoPath = resource.psPath;
-        psResource.ppBlob = resource.psBlob.GetAddressOf();
-        if (!ShaderPipelines::LoadShaderBlob(psResource))
+        PostProcessShader ps{psPath};
+        if (!vs.Load() || !ps.Load())
         {
             return false;
         }
 
         D3D12_GRAPHICS_PIPELINE_STATE_DESC psoDesc{};
-        psoDesc.VS = CD3DX12_SHADER_BYTECODE(resource.vsBlob.Get());
-        psoDesc.PS = CD3DX12_SHADER_BYTECODE(resource.psBlob.Get());
+        psoDesc.VS = CD3DX12_SHADER_BYTECODE(vs.Blob.Get());
+        psoDesc.PS = CD3DX12_SHADER_BYTECODE(ps.Blob.Get());
         psoDesc.pRootSignature = m_AaRootSignature.Get();
         psoDesc.RasterizerState = CD3DX12_RASTERIZER_DESC(D3D12_DEFAULT);
         psoDesc.BlendState = CD3DX12_BLEND_DESC(D3D12_DEFAULT);

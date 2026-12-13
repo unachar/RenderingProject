@@ -1,0 +1,98 @@
+"""Regression checks for reflection history capture. Run from a project checkout with DXC restored."""
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+import xml.etree.ElementTree as ET
+
+ROOT = Path(__file__).resolve().parents[1]
+SHADER = ROOT / 'shader/hlsl/RayReflectionsCS.hlsl'
+VERSION = ET.parse(ROOT / 'config/msbuild/Directory.Build.props').findtext('.//{*}DirectXShaderCompilerPackageVersion')
+DXC = ROOT / f'packages/Microsoft.Direct3D.DXC.{VERSION}/build/native/bin/x64/dxc.exe'
+
+
+def test_mode_policy():
+    # One-frame history has the opposite checkerboard parity. Choose NRD's
+    # checkerboard path as configured, but skip Adaptive allocation/reuse/capture.
+    source = (ROOT / 'source/rendering/rayreflections.cpp').read_text(encoding='utf-8')
+    mode = re.search(r'const bool adaptive = ([^;]+);', source)
+    assert mode, 'Missing Adaptive eligibility'
+    assert re.search(r'!reflectionCheckerboard\s*&&.*EnsureAdaptiveHistory', mode[1], re.DOTALL), mode[1]
+    assert re.search(r'const bool reuse = adaptive && g_AdaptiveValid', source)
+    assert re.search(r'if \(adaptive\)\s*\{[^{}]+CopyResource\(g_AdaptiveRadiance', source)
+    assert re.search(r'if \(adaptive\)\s*\{[^{}]+bind\(g_AdaptiveCapture', source)
+
+
+def test_raw_capture():
+    # Both dispatch paths must finish before capturing RGB and signed hit distance.
+    # OptiX and NRD overwrite the result with display radiance.
+    source = (ROOT / 'source/rendering/rayreflections.cpp').read_text(encoding='utf-8')
+    copy = 'commands->CopyResource(g_AdaptiveRadiance.Get(), frame.Result.Get());'
+    assert source.count(copy) == 1
+    capture = source.index(copy)
+    assert max(source.index('rayCommands->DispatchRays(&rays)'),
+               source.index('commands->Dispatch((traceWidth + 7)')) < capture
+    assert capture < min(source.index('g_OptixReflections->Execute'), source.index('bind(g_Compose.Get())'))
+    assert source.index('bind(g_AdaptiveCapture.Get())') < source.index('g_AdaptiveValid = true;')
+
+
+def test_guide_capture():
+    # A zero guide must be rejected before the paired history sample can be read.
+    code = SHADER.read_text(encoding='utf-8')
+    assert code.index('historyNormalAgreement >= .995') < code.index('signal = AdaptiveRadiance.Load')
+    with tempfile.TemporaryDirectory(prefix='reflection_history_') as tmp:
+        for nrd in (0, 1):
+            subprocess.run([DXC, '-T', 'cs_6_5', '-E', 'CaptureAdaptiveGuide', '-D', f'USE_NRD={nrd}',
+                            '-I', ROOT / 'External/RTXDI/Include', '-HV', '2021', '-O3',
+                            '-Fo', Path(tmp) / 'guide.cso', SHADER], check=True)
+            print(f'CaptureAdaptiveGuide USE_NRD={nrd} OK')
+
+
+def test_checkerboard_coverage():
+    # Constant-fold the production capture for a three-column viewport. Rows 0/1
+    # use phase 0, rows 2/3 phase 1 and rows 4/5 full-resolution sampling.
+    with tempfile.TemporaryDirectory(prefix='reflection_coverage_') as tmp:
+        _check_coverage(Path(tmp))
+
+
+def _check_coverage(tmp):
+    code = SHADER.read_text(encoding='utf-8')
+    assert 'pixel.x = 2 * pixel.x + ReflectionColumnParity(pixel.y);' in code
+    capture = code[code.index('uint ReflectionColumnParity'):code.index('#if !defined(REFLECTION_SER)')]
+    src = tmp / 'probe.hlsl'
+    src.write_text('''
+Texture2D<float4> ReflectionNormal;
+Texture2D<float> ReflectionDepth;
+RWTexture2D<float4> AdaptiveGuideOut;
+static uint4 ReflectionExtent, ReSTIRState;
+''' + capture + '''
+[numthreads(1,1,1)] void Probe() {
+    [unroll] for (uint y = 0; y < 6; ++y) {
+        ReflectionExtent = uint4(3, 6, (y / 2u) & 1u, 0);
+        ReSTIRState = uint4(0, 0, 0, (y < 4u ? 0x10000u : 0u) | 900u);
+        [unroll] for (uint x = 0; x < 3; ++x) {
+            CaptureAdaptiveGuide(uint3(x, y, 0));
+        }
+    }
+}
+''', encoding='utf-8')
+    asm = tmp / 'probe.ll'
+    subprocess.run([DXC, '-T', 'cs_6_5', '-E', 'Probe', '-HV', '2021', '-O3',
+                    '-Fo', tmp / 'probe.cso', '-Fc', asm, src], check=True)
+    writes = {}
+    for line in asm.read_text(encoding='utf-8').splitlines():
+        if 'call void @dx.op.textureStore' in line:
+            coords = re.search(r'i32 (\d+), i32 (\d+), i32 undef', line)
+            assert coords, line
+            xy = tuple(map(int, coords.groups()))
+            writes[xy] = len(re.findall(r'float 0\.0+e\+00', line)) == 4
+    expected = {(x, y): y < 4 and x % 2 != (y + y // 2) % 2 for y in range(6) for x in range(3)}
+    assert writes == expected, writes
+    print('Checkerboard coverage OK')
+
+
+if __name__ == '__main__':
+    test_mode_policy()
+    test_raw_capture()
+    test_guide_capture()
+    test_checkerboard_coverage()

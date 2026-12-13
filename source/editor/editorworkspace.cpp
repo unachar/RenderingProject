@@ -664,36 +664,48 @@ bool EditorWindowRegistry::BeginEditorWindow(const char* title, bool* open, ImGu
     const auto label = registry.AreaTitle(*area);
     // Area owns visibility. Changing editor type does not close its source editor's other areas.
     const bool expanded = ImGui::Begin(label.c_str(), area->Visible, flags);
-    // #1 UE と同じく、タブ（ドッキング時）/ タイトルバーの右クリックでエディタータイプの切り替えと最大化。
-    //  Begin 直後の「最後のアイテム」はドッキング中ならタブ、浮いていればタイトルバー
-    if (ImGui::BeginPopupContextItem("##AreaTabMenu"))
-    {
-        const auto selectedType = registry.m_AreaTypes.find(area->Id);
-        const auto& currentType = selectedType == registry.m_AreaTypes.end() ? area->Id : selectedType->second;
-        ImGui::TextDisabled("エディタータイプ");
+    // タブの右クリックと任意表示のヘッダーで、ウィンドウメニューと同じ順序・分類を使う。
+    const auto selected = registry.m_AreaTypes.find(area->Id);
+    const auto& typeId = selected == registry.m_AreaTypes.end() ? area->Id : selected->second;
+    auto drawEditorTypes = [&](bool combo) {
+        const std::string* group = nullptr;
         for (const auto& type : registry.m_Windows)
         {
             if (!type.Draw)
             {
                 continue;
             }
-            if (ImGui::MenuItem(type.Label.c_str(), nullptr, type.Id == currentType))
+            if (!group || *group != type.MenuGroup)
+            {
+                group = &type.MenuGroup;
+                ImGui::SeparatorText(group->empty() ? "その他" : group->c_str());
+            }
+            const bool current = type.Id == typeId;
+            if (combo ? ImGui::Selectable(type.Label.c_str(), current)
+                      : ImGui::MenuItem(type.Label.c_str(), nullptr, current))
             {
                 registry.m_PendingTypes[area->Id] = type.Id;
             }
+            if (combo && current)
+            {
+                ImGui::SetItemDefaultFocus();
+            }
         }
-        ImGui::Separator();
+    };
+    // 低い画面でも最大化・復元・閉じるが長いタイプ一覧の下に隠れないよう、領域操作を先頭に置く。
+    if (ImGui::BeginPopupContextItem("##AreaTabMenu"))
+    {
         const bool maximizedNow = workspaces.IsMaximized(area->Id);
         if (ImGui::MenuItem(maximizedNow ? "元の配置に戻す" : "この領域を最大化", "Shift+Space"))
         {
             workspaces.RequestMaximize(area->Id);
         }
         ImGui::MenuItem("パネルヘッダーを表示", nullptr, &EditorPreferences::Get().ShowAreaHeaders);
-        ImGui::Separator();
         if (ImGui::MenuItem("閉じる"))
         {
             *area->Visible = false;
         }
+        drawEditorTypes(false);
         ImGui::EndPopup();
     }
     if (!*area->Visible && workspaces.IsMaximized(area->Id))
@@ -741,26 +753,18 @@ bool EditorWindowRegistry::BeginEditorWindow(const char* title, bool* open, ImGu
     }
     // Blender のエリアヘッダーのように、1 行・小さめのフレームで表示する（エディタータイプ切替のみ）
     const float uiScale = EditorPreferences::Get().UiScale;
-    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(6.0f * uiScale, 1.0f * uiScale));
-    ImGui::SetNextItemWidth((std::max)(1.0f, (std::min)(200.0f * uiScale, ImGui::GetContentRegionAvail().x)));
-    const auto selected = registry.m_AreaTypes.find(area->Id);
-    const auto& typeId = selected == registry.m_AreaTypes.end() ? area->Id : selected->second;
-    if (ImGui::BeginCombo("##EditorType", label.substr(0, label.find("###")).c_str(), ImGuiComboFlags_HeightLarge))
+    const auto& style = ImGui::GetStyle();
+    const auto preview = label.substr(0, label.find("###"));
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(style.FramePadding.x, uiScale));
+    const float titleWidth = ImGui::CalcTextSize(preview.c_str()).x + style.FramePadding.x * 2 + ImGui::GetFrameHeight();
+    const float width = (std::min)(ImGui::GetContentRegionAvail().x, (std::max)(200.0f * uiScale, titleWidth));
+    ImGui::SetNextItemWidth((std::max)(1.0f, width));
+    if (ImGui::BeginCombo("##EditorType", preview.c_str(), ImGuiComboFlags_HeightLarge))
     {
-        for (const auto& type : registry.m_Windows)
-        {
-            if (!type.Draw)
-            {
-                continue;
-            }
-            if (ImGui::Selectable(type.Label.c_str(), type.Id == typeId))
-            {
-                registry.m_PendingTypes[area->Id] = type.Id;
-            }
-        }
+        drawEditorTypes(true);
         ImGui::EndCombo();
     }
-    ImGui::SetItemTooltip("エディタータイプ: 配置とサイズを維持して、この領域の機能を切り替えます");
+    ImGui::SetItemTooltip("%s\n配置とサイズを維持して、この領域の機能を切り替えます", preview.c_str());
     ImGui::PopStyleVar();
     ImGui::Separator();
     return true;

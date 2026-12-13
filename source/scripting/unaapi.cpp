@@ -876,6 +876,16 @@ namespace Una
              "void Physics::SetGravity(float3 gravity)",
              "重力加速度を変更します（再生停止で元に戻ります）"},
 
+            // Matter::
+            {BuiltinFunctionId::Matter_Sample,
+             "Matter",
+             "Sample",
+             ValueType::Float4,
+             {ValueType::Entity},
+             false,
+             "float4 Matter::Sample(Entity target)",
+             "直近の物質状態を (温度[K], 液相質量比[0–1], 熱流[W], 有効なら1) で返します。取得できない場合は全て0"},
+
             // Audio::
             {BuiltinFunctionId::Audio_PlayOneShot,
              "Audio",
@@ -1456,6 +1466,7 @@ namespace Una
             {CompletionKind::Namespace, "Random", "Random::", "Namespace", "乱数・ランダムな位置と方向 API"},
             {CompletionKind::Namespace, "Physics", "Physics::", "Namespace",
              "レイキャスト・重なり判定・重力 API（Unity の Physics）"},
+            {CompletionKind::Namespace, "Matter", "Matter::", "Namespace", "自然科学シミュレーションの物質状態"},
             {CompletionKind::Namespace, "Audio", "Audio::", "Namespace", "WAV の効果音・BGM 再生 API"},
 
             // Primitive & Vector types
@@ -1664,7 +1675,7 @@ namespace Una
     bool ApiCatalog::IsKnownNamespace(const std::string& name)
     {
         return name == "Input" || name == "World" || name == "Math" || name == "Debug" || name == "Key" ||
-               name == "Time" || name == "Random" || name == "Physics" || name == "Audio";
+               name == "Time" || name == "Random" || name == "Physics" || name == "Matter" || name == "Audio";
     }
 
     int ApiCatalog::ResolveVirtualKeyFromName(const std::string& keyName)

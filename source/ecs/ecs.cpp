@@ -8,6 +8,7 @@ vector<EntityID> Registry::m_ActiveEntities[g_kMAX_COMPONENTS];
 vector<int32_t> Registry::m_EntityToIndex[g_kMAX_COMPONENTS];
 queue<EntityID> Registry::m_FreeList;
 uint32_t Registry::m_NextEntityId = 0;
+uint64_t Registry::m_EntityGeneration[g_kMAX_ENTITIES]{};
 uint64_t Registry::m_StructureVersion = 1;
 uint64_t Registry::m_TypeVersion[g_kMAX_COMPONENTS]{};
 vector<uint8_t> Registry::m_IsFree;
@@ -118,6 +119,7 @@ EntityID Registry::CreateEntity()
     }
 
     // コンポーネントを持たないエンティティはどのクエリにも現れないため、キャッシュ無効化は不要
+    ++m_EntityGeneration[id];
     m_Entities[id].IsAlive = true;
     m_Entities[id].Mask.reset();
     return id;
@@ -132,6 +134,7 @@ bool Registry::RestoreEntity(EntityID entity)
 
     // 以前はFreeList全体を作り直していた（O(n)）。印を外すだけにする（O(1)）。
     m_IsFree[entity] = 0;
+    ++m_EntityGeneration[entity];
     m_Entities[entity].IsAlive = true;
     m_Entities[entity].Mask.reset();
     return true;

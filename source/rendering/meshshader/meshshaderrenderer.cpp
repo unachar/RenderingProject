@@ -992,30 +992,36 @@ namespace MeshShaderRenderer
                                                 : VirtualGeometryMeshNodes::Variant::Opaque;
         const bool meshNodes = !binning && VirtualGeometryMeshNodes::Ready(nodeVariant);
         VirtualGeometryBinning::Prepare(graph, phase);
-        auto vertex =
-            Import(graph, "Mesh Shader Global Vertices", vertices, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
-        auto visible = Import(graph, "Mesh Shader Visible List", Current().Visible,
-                              D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-        auto stats =
-            Import(graph, "Mesh Shader Count", Current().Counters, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-        auto args = Import(graph, "Mesh Shader Dispatch", Current().Arguments, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
-        auto fallback =
-            Import(graph, "Mesh Shader Fallback", Current().Fallback, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
-        auto count = External(graph, "Fallback Count", s.Count, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+        // 再判定パスはネイティブクラスターのみ。メッシュレットとフォールバック用のリソースは遷移させない。
+        const bool drawMeshlets = phase != VirtualGeometryTraversal::RasterPhase::Second;
+        RenderGraph::ResourceHandle vertex, visible, stats, args, fallback, count;
+        vector<RenderGraph::ResourceHandle> asset;
+        asset.reserve(drawMeshlets ? 10 : 7);
+        if (drawMeshlets)
+        {
+            vertex = Import(graph, "Mesh Shader Global Vertices", vertices,
+                            D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+            visible = Import(graph, "Mesh Shader Visible List", Current().Visible,
+                             D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            stats = Import(graph, "Mesh Shader Count", Current().Counters,
+                           D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            args = Import(graph, "Mesh Shader Dispatch", Current().Arguments, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+            fallback = Import(graph, "Mesh Shader Fallback", Current().Fallback, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+            count = External(graph, "Fallback Count", s.Count, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+            GpuSceneBuffer* sources[] = {&MeshletManager::MeshletBuffer(), &MeshletManager::VertexBuffer(),
+                                         &MeshletManager::PrimitiveBuffer()};
+            for (auto* source : sources)
+            {
+                asset.push_back(
+                    Import(graph, "Mesh Shader Asset", *source, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE));
+            }
+        }
         auto scene = External(graph, "Mesh Shader Instances", GpuScene::InstanceBuffer(),
                               D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         auto material = External(graph, "Mesh Shader Materials", GpuScene::MaterialBuffer(),
                                  D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         auto debug = External(graph, "Mesh Shader Visibility Debug", GPUVisibility::ResultBuffer(),
                               D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-        vector<RenderGraph::ResourceHandle> asset;
-        GpuSceneBuffer* sources[] = {&MeshletManager::MeshletBuffer(), &MeshletManager::VertexBuffer(),
-                                     &MeshletManager::PrimitiveBuffer()};
-        for (auto* source : sources)
-        {
-            asset.push_back(
-                Import(graph, "Mesh Shader Asset", *source, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE));
-        }
         GpuSceneBuffer* nativeSources[] = {&VirtualGeometryResources::ClusterBuffer(),
                                            &VirtualGeometryResources::AssetBuffer(),
                                            &VirtualGeometryResources::TriangleBuffer(),
@@ -1047,18 +1053,19 @@ namespace MeshShaderRenderer
         //   読み取り状態へ暗黙に昇格し、ExecuteCommandLists の終わりに COMMON へ戻るので、明示的な遷移は不要
         graph.AddPass(
             velocity ? "Mesh Shader Velocity" : "Mesh Shader Opaque",
-            [=](RenderGraph::PassBuilder& b) {
+            [=, &asset](RenderGraph::PassBuilder& b) {
                 auto read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-                b.Read(scene, read)
-                    .Read(material, read)
-                    .Read(debug, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)
-                    .Read(vertex, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER |
-                                      D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
-                    .Read(visible, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
-                    .Read(stats, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
-                    .Read(args, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT)
-                    .Read(fallback, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT)
-                    .Read(count, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+                b.Read(scene, read).Read(material, read).Read(debug, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+                if (drawMeshlets)
+                {
+                    b.Read(vertex, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER |
+                                       D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
+                        .Read(visible, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
+                        .Read(stats, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
+                        .Read(args, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT)
+                        .Read(fallback, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT)
+                        .Read(count, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+                }
                 b.Read(nativeArgs, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
                 if (binning)
                 {
@@ -1069,7 +1076,8 @@ namespace MeshShaderRenderer
                     b.Read(handle, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
                 }
             },
-            [&vertices, velocity, phase, binning, meshNodes, nodeVariant](ID3D12GraphicsCommandList* commands) {
+            [&vertices, velocity, phase, binning, meshNodes, nodeVariant, drawMeshlets](
+                ID3D12GraphicsCommandList* commands) {
                 auto& data = Data();
                 RenderProfiler::ScopedEvent profile(velocity ? "Mesh Shader Velocity" : "Mesh Shader Opaque", commands);
                 ID3D12DescriptorHeap* heap = FrameConstants::GetCbvHeap();
@@ -1078,12 +1086,12 @@ namespace MeshShaderRenderer
                 NoiseCacheBindings::BindGraphics(commands, NoiseCacheBindings::MeshRoot);
                 ConstantBuffer3D constants{};
                 XMMATRIX view, projection;
-                Camera::GetCameraMatrices(Camera::GetCameraEntity(), view, projection);
+                const auto cameraEntity = Camera::GetCameraEntity();
+                Camera::GetCameraMatrices(cameraEntity, view, projection);
                 constants.View = XMMatrixTranspose(view);
                 constants.Projection = XMMatrixTranspose(projection);
                 constants.ViewportSize = {static_cast<float>(GraphicsDevice::GetSceneWidth()),
                                           static_cast<float>(GraphicsDevice::GetSceneHeight())};
-                const auto cameraEntity = Camera::GetCameraEntity();
                 if (ComponentManager::HasComponent<TransformComponent>(cameraEntity))
                 {
                     constants.CameraPos =
@@ -1110,20 +1118,20 @@ namespace MeshShaderRenderer
                     TerrainDetailSettings::Get().Pack(detail, RenderConfiguration::GetResolutionScale());
                     commands->SetGraphicsRoot32BitConstants(5, TerrainDetailSettings::kConstantCount, detail, 4);
                 }
-                ID3D12Resource* resources[] = {MeshletManager::MeshletBuffer().Resource(),
-                                               MeshletManager::VertexBuffer().Resource(),
-                                               MeshletManager::PrimitiveBuffer().Resource(),
-                                               vertices.Resource(),
-                                               Current().Visible.Resource(),
-                                               Current().Counters.Resource()};
-                for (uint32_t i = 0; i < 6; ++i)
-                {
-                    commands->SetGraphicsRootShaderResourceView(7 + i, resources[i]->GetGPUVirtualAddress());
-                }
                 commands->SetGraphicsRootConstantBufferView(17,
                                                             LightingResources::GetCurrentLightConstantBufferAddress());
-                if (phase != VirtualGeometryTraversal::RasterPhase::Second)
+                if (drawMeshlets)
                 {
+                    ID3D12Resource* resources[] = {MeshletManager::MeshletBuffer().Resource(),
+                                                   MeshletManager::VertexBuffer().Resource(),
+                                                   MeshletManager::PrimitiveBuffer().Resource(),
+                                                   vertices.Resource(),
+                                                   Current().Visible.Resource(),
+                                                   Current().Counters.Resource()};
+                    for (uint32_t i = 0; i < _countof(resources); ++i)
+                    {
+                        commands->SetGraphicsRootShaderResourceView(7 + i, resources[i]->GetGPUVirtualAddress());
+                    }
                     commands->SetGraphicsRoot32BitConstant(13, 0, 0);
                     commands->SetPipelineState(velocity ? data.VelocityFallbackPSO.Get() : data.FallbackPSO.Get());
                     commands->ExecuteIndirect(data.FallbackSignature.Get(), data.ObjectCapacity,
@@ -1174,7 +1182,7 @@ namespace MeshShaderRenderer
                     }
                     else if (specialized)
                     {
-                        // t37（ルート 11）= 並べ替えた列、t38（ルート 12）= 区画のレコード。描き終えたら元に戻す
+                        // 次のネイティブ描画でルート 7～12 を上書きするため、区画の SRV を戻す必要はない。
                         commands->SetGraphicsRootShaderResourceView(11, partition.Items->GetGPUVirtualAddress());
                         for (uint32_t segment = 0; segment < plan.Segments(); ++segment)
                         {
@@ -1186,9 +1194,6 @@ namespace MeshShaderRenderer
                                                       MaterialGraphSpecialization::PartitionArguments + segment * 12,
                                                       nullptr, 0);
                         }
-                        commands->SetGraphicsRootShaderResourceView(11, Current().Visible.Resource()->GetGPUVirtualAddress());
-                        commands->SetGraphicsRootShaderResourceView(12,
-                                                                    Current().Counters.Resource()->GetGPUVirtualAddress());
                     }
                     else
                     {
@@ -1316,33 +1321,51 @@ namespace MeshShaderRenderer
                                               VirtualGeometryBinning::MaximumCommands(),
                                               VirtualGeometryBinning::ArgumentBuffer().Resource(), 0,
                                               VirtualGeometryBinning::CounterBuffer().Resource(), 0);
-                    if (!drawSpecialized)
+                    const auto& split = VirtualGeometryBinning::SpecializedMaterials();
+                    if (!drawSpecialized || split.empty())
                     {
                         return;
                     }
-                    // 専用 PSO に分けたマテリアルのビン（汎用のコマンド列には入っていない）。
-                    // Velocity はビンごとの PSO が要らないので、同じ Velocity PSO で描く。
-                    // 専用 PS は深度を出力するので、絞り込まずにすべて描く
-                    setDepthFilter(depthFilterAll);
-                    const auto& split = VirtualGeometryBinning::SpecializedMaterials();
-                    for (uint32_t index = 0; index < split.size(); ++index)
+                    if (splitByDepthExport)
                     {
-                        ID3D12PipelineState* specializedPipeline = nativePipeline;
-                        if (!velocity)
-                        {
-                            for (const auto& item : data.NativeSpecialized)
-                            {
-                                if (item.Material == split[index])
-                                {
-                                    specializedPipeline = item.Pso;
-                                }
-                            }
-                        }
-                        commands->SetPipelineState(specializedPipeline);
-                        commands->ExecuteIndirect(data.MaterialBinSignature.Get(), 1,
-                                                  VirtualGeometryBinning::ArgumentBuffer().Resource(),
-                                                  VirtualGeometryBinning::SpecializedCommandOffset(index), nullptr, 0);
+                        setDepthFilter(depthFilterAll);
                     }
+
+                    // Prefix は空のビンも含めて専用ビンのコマンドを連続して書く。
+                    // 順序と各コマンドのルート定数を保ち、同じ PSO が続く区間だけをまとめる。
+                    const auto drawBins = [&](uint32_t first, uint32_t end) {
+                        commands->ExecuteIndirect(data.MaterialBinSignature.Get(), end - first,
+                                                  VirtualGeometryBinning::ArgumentBuffer().Resource(),
+                                                  VirtualGeometryBinning::SpecializedCommandOffset(first), nullptr, 0);
+                    };
+                    const uint32_t specializedCount = static_cast<uint32_t>(split.size());
+                    if (velocity)
+                    {
+                        // Velocity は汎用ビンと専用ビンすべての PSO が共通。
+                        drawBins(0, specializedCount);
+                        return;
+                    }
+
+                    const auto& materials = data.NativeSpecialized;
+                    uint32_t first = 0;
+                    for (uint32_t index = 0; index < specializedCount; ++index)
+                    {
+                        const auto match = std::find_if(materials.rbegin(), materials.rend(),
+                                                        [&](const auto& item) { return item.Material == split[index]; });
+                        auto* next = match == materials.rend() ? nativePipeline : match->Pso;
+                        if (next == pipeline)
+                        {
+                            continue;
+                        }
+                        if (first != index)
+                        {
+                            drawBins(first, index);
+                        }
+                        first = index;
+                        pipeline = next;
+                        commands->SetPipelineState(pipeline);
+                    }
+                    drawBins(first, specializedCount);
                 };
                 // mesh nodes：可視クラスターをチャンク単位で DispatchGraph 1 回にまとめて描く（件数は GPU が読む）。
                 // 実際に確保された可視バッファ容量（シーン上限でクランプ済み）を渡し、空チャンク起動を最小化する。

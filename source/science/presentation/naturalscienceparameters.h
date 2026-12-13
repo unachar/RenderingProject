@@ -123,6 +123,7 @@ namespace Science
             field("FilmDisplayGain", "薄膜の表示輝度倍率", optics.FilmDisplayGain, 0.0f, 10.0f, "%.2f 倍");
         });
         group("geometricOptics", "集光・蜃気楼", [&](auto field) {
+            field("CausticMeshReceiver", "実メッシュに集光（caustics.png を使う静的メッシュ1個）", optics.CausticMeshReceiver);
             field("CausticAmplitudeMillimeters", "水面の波の振幅", optics.CausticAmplitudeMillimeters, 0.0f, 20.0f, "%.2f mm");
             field("CausticDepthMeters", "水深", optics.CausticDepthMeters, 0.05f, 3.0f, "%.2f m");
             field("CausticCellMeters", "水面のセル幅", optics.CausticCellMeters, 0.005f, 0.2f, "%.3f m");

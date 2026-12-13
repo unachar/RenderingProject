@@ -86,7 +86,7 @@ void main(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
     {
         const uint2 vertex = uint2(sampleIndex & (NoiseCacheVerticesPerSide - 1u), sampleIndex >> 4u);
         const float2 uv = float2(tileBase + int2(vertex)) * step;
-        const float3 color = ProceduralTexture::Color(TileDefinition, ProceduralTexture::Scalar(TileDefinition, uv));
+        const float3 color = ProceduralTexture::ColorAtStep(TileDefinition, uv, step);
         const uint2 packed = uint2(f32tof16(color.x) | (f32tof16(color.y) << 16u), f32tof16(color.z));
         Cache.Store2(NoiseCacheTexelAddress(DestinationPage, vertex), packed);
     }

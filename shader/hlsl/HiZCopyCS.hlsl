@@ -15,6 +15,8 @@ cbuffer HiZConstants : register(b0)
 };
 
 groupshared float s_DepthTile[16][16];
+// Ping-pong reductions: another wave may still be reading the source tile.
+groupshared float s_HalfTile[8][8];
 
 // Copies full-resolution depth into mip 0 and optionally generates up to 3 additional
 // exact 2x2-reduced mips in groupshared memory to avoid intermediate VRAM round-trips.
@@ -56,7 +58,7 @@ void main(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID, ui
         {
             Destination1[mip1Pixel] = reduced;
         }
-        s_DepthTile[localY][localX] = reduced;
+        s_HalfTile[localY][localX] = reduced;
     }
 
     if (BatchMips <= 2u)
@@ -70,10 +72,10 @@ void main(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID, ui
     {
         const uint childX = localX * 2u;
         const uint childY = localY * 2u;
-        const float d00 = s_DepthTile[childY][childX];
-        const float d10 = s_DepthTile[childY][childX + 1u];
-        const float d01 = s_DepthTile[childY + 1u][childX];
-        const float d11 = s_DepthTile[childY + 1u][childX + 1u];
+        const float d00 = s_HalfTile[childY][childX];
+        const float d10 = s_HalfTile[childY][childX + 1u];
+        const float d01 = s_HalfTile[childY + 1u][childX];
+        const float d11 = s_HalfTile[childY + 1u][childX + 1u];
         const float reduced = min(min(d00, d10), min(d01, d11));
         const uint2 mip2Pixel = groupId.xy * 4u + uint2(localX, localY);
         const uint2 mip2Extent = DestinationExtent >> 2u;

@@ -157,23 +157,23 @@ void RenderFrame::EndDraw()
         return;
     }
 
-    m_CurrentFenceValue++;
-    m_FenceValues[m_FrameIndex] = m_CurrentFenceValue;
-    const HRESULT signalHr = m_CommandQueue->Signal(m_Fence.Get(), m_CurrentFenceValue);
+    const HRESULT signalHr = m_QueueTimeline.SignalFrame(m_CommandQueue.Get(), m_FenceValues[m_FrameIndex]);
     if (!GraphicsDevice::CheckDeviceHealth(signalHr, "Frame fence signal"))
     {
         PostMessage(m_Hwnd, WM_CLOSE, 0, 0);
         return;
     }
 
-    TextureManager::OnFrameSubmitted(m_CurrentFenceValue);
+    TextureManager::OnFrameSubmitted(m_FenceValues[m_FrameIndex]);
     GPUDrivenRenderer::EndFrame();
     m_FrameIndex = m_SwapChain->GetCurrentBackBufferIndex();
 
-    if (m_Fence->GetCompletedValue() < m_FenceValues[m_FrameIndex])
+    const HRESULT waitHr = m_QueueTimeline.WaitForFrame(m_Device.Get(), m_FenceValues[m_FrameIndex]);
+    if (FAILED(waitHr))
     {
-        m_Fence->SetEventOnCompletion(m_FenceValues[m_FrameIndex], m_FenceEvent);
-        WaitForSingleObject(m_FenceEvent, INFINITE);
+        GraphicsDevice::CheckDeviceHealth(waitHr, "Frame slot wait");
+        PostMessage(m_Hwnd, WM_CLOSE, 0, 0);
+        return;
     }
 
     World::WaitForFrameLimit();

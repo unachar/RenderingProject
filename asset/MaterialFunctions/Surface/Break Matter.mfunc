@@ -1,0 +1,126 @@
+{
+  "version": 1,
+  "nodeNames": 2,
+  "functionId": 1,
+  "functionName": "Break Matter",
+  "nodes": [
+    {
+      "id": 2,
+      "kind": "Function Input",
+      "name": "Fallback",
+      "position": [0, 280],
+      "size": [400, 250],
+      "texture": "guid:0000000000000000",
+      "value": [0, 0, 0, 0],
+      "portType": 4,
+      "inputs": [3],
+      "output": 4
+    },
+    {
+      "id": 5,
+      "kind": "Matter Properties",
+      "name": "Matter Properties",
+      "position": [0, -100],
+      "size": [400, 250],
+      "texture": "guid:0000000000000000",
+      "value": [0, 0, 0, 0],
+      "inputs": [],
+      "output": 6
+    },
+    {
+      "id": 7,
+      "kind": "Length",
+      "name": "Length",
+      "position": [290, -180],
+      "size": [400, 250],
+      "texture": "guid:0000000000000000",
+      "value": [0, 0, 0, 0],
+      "inputs": [8],
+      "output": 9
+    },
+    {
+      "id": 11,
+      "kind": "If",
+      "name": "If",
+      "position": [590, -20],
+      "size": [400, 250],
+      "texture": "guid:0000000000000000",
+      "value": [0, 0, 0, 0],
+      "comment": "Use Fallback only when the entire Matter Properties vector is zero",
+      "inputs": [12, 13, 14, 15, 16],
+      "output": 17
+    },
+    {
+      "id": 22,
+      "kind": "Break Vector",
+      "name": "Break Vector",
+      "position": [905, -20],
+      "size": [400, 250],
+      "texture": "guid:0000000000000000",
+      "value": [0, 0, 0, 0],
+      "inputs": [23],
+      "output": 24,
+      "split": [25, 26, 27, 28]
+    },
+    {
+      "id": 30,
+      "kind": "Function Output",
+      "name": "Temperature K",
+      "position": [1220, -250],
+      "size": [400, 250],
+      "texture": "guid:0000000000000000",
+      "value": [0, 0, 0, 0],
+      "portType": 1,
+      "inputs": [31],
+      "output": 32
+    },
+    {
+      "id": 34,
+      "kind": "Function Output",
+      "name": "Iron Oxide",
+      "position": [1220, -50],
+      "size": [400, 250],
+      "texture": "guid:0000000000000000",
+      "value": [0, 0, 0, 0],
+      "portType": 1,
+      "inputs": [35],
+      "output": 36
+    },
+    {
+      "id": 38,
+      "kind": "Function Output",
+      "name": "Liquid",
+      "position": [1220, 150],
+      "size": [400, 250],
+      "texture": "guid:0000000000000000",
+      "value": [0, 0, 0, 0],
+      "portType": 1,
+      "inputs": [39],
+      "output": 40
+    },
+    {
+      "id": 42,
+      "kind": "Function Output",
+      "name": "Water",
+      "position": [1220, 350],
+      "size": [400, 250],
+      "texture": "guid:0000000000000000",
+      "value": [0, 0, 0, 0],
+      "portType": 1,
+      "inputs": [43],
+      "output": 44
+    }
+  ],
+  "links": [
+    { "id": 10, "source": 6, "target": 8 },
+    { "id": 18, "source": 9, "target": 12 },
+    { "id": 19, "source": 6, "target": 14 },
+    { "id": 20, "source": 4, "target": 15 },
+    { "id": 21, "source": 4, "target": 16 },
+    { "id": 29, "source": 17, "target": 23 },
+    { "id": 33, "source": 25, "target": 31 },
+    { "id": 37, "source": 26, "target": 35 },
+    { "id": 41, "source": 27, "target": 39 },
+    { "id": 45, "source": 28, "target": 43 }
+  ]
+}

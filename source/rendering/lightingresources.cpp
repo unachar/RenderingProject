@@ -37,6 +37,7 @@
 #include "materialbindings.h"
 #include "instancingsystem.h"
 #include "shadowpageregions.h"
+#include "shadowcasterfrustum.h"
 
 namespace
 {
@@ -184,8 +185,27 @@ namespace
         return GraphicsDevice::GetFrameIndex() * RendererState::g_kMAX_SHADOW_PASSES + safeShadowIndex;
     }
 
-    void BuildShadowViewProjection(const RuntimeLightState& runtimeLight, XMMATRIX& outLightViewProjection,
-                                   XMFLOAT4& outShadowMapParams);
+    // 負荷削減：キャスター判定（マテリアル解決・名前比較・頂点変形の検索）と境界球はフレームに 1 回だけ計算する。
+    // 以前は影のページ（最大 64）・シャドウパス・距離場など、呼ばれるたびにエンティティごとに計算していた
+    struct ShadowBoundsCache
+    {
+        uint64_t Serial = UINT64_MAX;
+        bool Caster = false;
+        XMFLOAT3 Center{};
+        float Radius = 0.0f;
+    };
+
+    const ShadowBoundsCache& GetShadowBounds(EntityID entity);
+
+    struct ShadowFocusBounds
+    {
+        XMVECTOR Center;
+        float Radius;
+    };
+
+    void BuildShadowFocusBounds(XMVECTOR& outCenter, float& outRadius);
+    void BuildShadowViewProjection(const RuntimeLightState& runtimeLight, const ShadowFocusBounds& focus,
+                                   XMMATRIX& outLightViewProjection, XMFLOAT4& outShadowMapParams);
     void BuildVirtualDirectionalShadowViewProjection(const RuntimeLightState& runtimeLight, UINT level,
                                                      XMMATRIX& outLightViewProjection, XMFLOAT4& outShadowMapParams);
     bool IsShadowBoundsEntity(EntityID entity);
@@ -344,6 +364,7 @@ namespace
             sort(orderedLights.begin(), orderedLights.end());
         }
         const bool needsRasterShadowMaps = Raytracing::NeedsRasterShadowMaps();
+        std::optional<ShadowFocusBounds> shadowFocus;
         for (const auto& ordered : orderedLights)
         {
             const EntityID entity = ordered.second;
@@ -431,7 +452,13 @@ namespace
                 else
                 {
                     g_ShadowLightEntities[g_ShadowLightCount] = entity;
-                    BuildShadowViewProjection(shadowLight, g_ShadowLightViewProjections[g_ShadowLightCount],
+                    // Scene-only bounds, shared by lights in this rebuild, not across scene/camera changes.
+                    if (!shadowFocus)
+                    {
+                        auto& focus = shadowFocus.emplace();
+                        BuildShadowFocusBounds(focus.Center, focus.Radius);
+                    }
+                    BuildShadowViewProjection(shadowLight, *shadowFocus, g_ShadowLightViewProjections[g_ShadowLightCount],
                                               g_ShadowMapParams[g_ShadowLightCount]);
                     ++g_ShadowLightCount;
                 }
@@ -483,7 +510,8 @@ namespace
         // キャスターごとのキー（ページのキャッシュ判定用）。DXR 影モードではページを描かないので作らない
         struct CasterKey
         {
-            EntityID Entity;
+            XMFLOAT3 Center;
+            float Radius;
             uint64_t Key;
             bool Moving;
         };
@@ -496,10 +524,13 @@ namespace
         {
             for (EntityID entity : World::GetView<TransformComponent>())
             {
-                if (!IsShadowBoundsEntity(entity))
+                const auto& bounds = GetShadowBounds(entity);
+                if (!bounds.Caster)
                 {
                     continue;
                 }
+                // Take a value snapshot: further entity lookups can grow the indexed bounds vector.
+                CasterKey caster{bounds.Center, bounds.Radius, 0, false};
                 const auto& transform = ComponentManager::GetComponentUnchecked<TransformComponent>(entity);
                 uint64_t entityKey = 1469598103934665603ull;
                 auto hashEntityValue = [&](const void* data, size_t size) {
@@ -556,7 +587,9 @@ namespace
                     hashEntityValue(&animation.CurrentTime, sizeof(animation.CurrentTime));
                     hashEntityValue(&animation.BlendRate, sizeof(animation.BlendRate));
                 }
-                casterKeys.push_back({entity, entityKey, movingCaster});
+                caster.Key = entityKey;
+                caster.Moving = movingCaster;
+                casterKeys.push_back(caster);
             }
         }
 
@@ -663,11 +696,13 @@ namespace
                     // 以前はページ（最大 64）×
                     // 全エンティティでワールド行列とマテリアルを毎回バイト単位でハッシュしており、
                     // 数千オブジェクトのシーンで 1 フレーム数十 ms かかっていた
-                    if (!skipCasterKeys)
+                    if (!casterKeys.empty())
                     {
+                        // No per-caster matrix comparisons or sparse entity lookups in the page loop.
+                        const ShadowPages::CasterFrustum frustum(pageViewProjection);
                         for (const CasterKey& caster : casterKeys)
                         {
-                            if (!IsShadowCasterVisible(caster.Entity, pageViewProjection))
+                            if (!frustum.Intersects(caster.Center, caster.Radius))
                             {
                                 continue;
                             }
@@ -866,16 +901,6 @@ namespace
         IncludeBoundsPoint(XMVectorAdd(center, extent), boundsMin, boundsMax, hasBounds);
     }
 
-    // 負荷削減：キャスター判定（マテリアル解決・名前比較・頂点変形の検索）と境界球はフレームに 1 回だけ計算する。
-    // 以前は影のページ（最大 64）・シャドウパス・距離場など、呼ばれるたびにエンティティごとに計算していた
-    struct ShadowBoundsCache
-    {
-        uint64_t Serial = UINT64_MAX;
-        bool Caster = false;
-        XMFLOAT3 Center{};
-        float Radius = 0.0f;
-    };
-
     vector<ShadowBoundsCache> g_ShadowBoundsCache;
 
     void ComputeCasterSphere(EntityID entity, XMFLOAT3& center, float& radius);
@@ -942,39 +967,15 @@ namespace
         {
             return false;
         }
-        const XMFLOAT3 center = bounds.Center;
-        const float radius = bounds.Radius;
-
-        // 視錐台の6平面と境界球の判定（以前は境界球の中心と3軸を射影していた：行列変換4回 → 内積6回）。
-        // 同じシャドウパス内では行列が変わらないので、平面は前回の結果を使い回す。
-        static XMMATRIX s_CachedMatrix = XMMatrixIdentity();
-        static XMVECTOR s_Planes[6]{};
-        static bool s_PlanesValid = false;
-        if (!s_PlanesValid || memcmp(&s_CachedMatrix, &transposedViewProjection, sizeof(XMMATRIX)) != 0)
+        // Single-entity callers can query the same pass repeatedly.
+        static XMMATRIX cachedMatrix = XMMatrixIdentity();
+        static ShadowPages::CasterFrustum cachedFrustum(cachedMatrix);
+        if (memcmp(&cachedMatrix, &transposedViewProjection, sizeof(XMMATRIX)) != 0)
         {
-            s_CachedMatrix = transposedViewProjection;
-            s_PlanesValid = true;
-            // transposedViewProjection の各行 = 元の行列の各列（clip = v * M）。
-            const XMVECTOR c0 = transposedViewProjection.r[0];
-            const XMVECTOR c1 = transposedViewProjection.r[1];
-            const XMVECTOR c2 = transposedViewProjection.r[2];
-            const XMVECTOR c3 = transposedViewProjection.r[3];
-            s_Planes[0] = XMPlaneNormalize(XMVectorAdd(c3, c0));      // 左
-            s_Planes[1] = XMPlaneNormalize(XMVectorSubtract(c3, c0)); // 右
-            s_Planes[2] = XMPlaneNormalize(XMVectorAdd(c3, c1));      // 下
-            s_Planes[3] = XMPlaneNormalize(XMVectorSubtract(c3, c1)); // 上
-            s_Planes[4] = XMPlaneNormalize(c2);                       // 近（D3Dのz=0）
-            s_Planes[5] = XMPlaneNormalize(XMVectorSubtract(c3, c2)); // 遠
+            cachedMatrix = transposedViewProjection;
+            cachedFrustum = ShadowPages::CasterFrustum(cachedMatrix);
         }
-        const XMVECTOR worldCenter = XMVectorSetW(XMLoadFloat3(&center), 1.0f);
-        for (const XMVECTOR& plane : s_Planes)
-        {
-            if (XMVectorGetX(XMVector4Dot(plane, worldCenter)) < -radius)
-            {
-                return false;
-            }
-        }
-        return true;
+        return cachedFrustum.Intersects(bounds.Center, bounds.Radius);
     }
 
     void BuildShadowFocusBounds(XMVECTOR& outCenter, float& outRadius)
@@ -1038,8 +1039,8 @@ namespace
         outRadius = clamp(outRadius, 6.0f, 80.0f);
     }
 
-    void BuildShadowViewProjection(const RuntimeLightState& runtimeLight, XMMATRIX& outLightViewProjection,
-                                   XMFLOAT4& outShadowMapParams)
+    void BuildShadowViewProjection(const RuntimeLightState& runtimeLight, const ShadowFocusBounds& focus,
+                                   XMMATRIX& outLightViewProjection, XMFLOAT4& outShadowMapParams)
     {
         XMFLOAT3 lightDirection;
         if (runtimeLight.HasLight)
@@ -1057,9 +1058,8 @@ namespace
         }
         dir = XMVector3Normalize(dir);
 
-        XMVECTOR target = XMVectorSet(0.0f, 1.0f, 0.0f, 1.0f);
-        float focusRadius = 12.0f;
-        BuildShadowFocusBounds(target, focusRadius);
+        XMVECTOR target = focus.Center;
+        const float focusRadius = focus.Radius;
 
         LightType lightType;
         if (runtimeLight.HasLight)

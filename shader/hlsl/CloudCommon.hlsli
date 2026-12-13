@@ -64,6 +64,21 @@ CloudOutput CloudEmptyOutput(float sceneDistance)
     return output;
 }
 
+// 多重散乱の 3 オクターブ（Wrenninge 2013）。位相関数は視線と光の角度だけで決まり、
+// 密度サンプルによらない。寄与の比 1 : 0.5 : 0.25 とその正規化もレイごとにまとめる。
+float3 CloudPhaseWeights(float cosine)
+{
+    return float3(CloudPhase(cosine, 1.0), CloudPhase(cosine, 0.5), CloudPhase(cosine, 0.25)) *
+           (float3(1.0, 0.5, 0.25) / 1.75);
+}
+
+// 区間内の消散を一定としたとき、区間 [0, 1] 内での吸収位置の重心。
+// ∫ x exp(-τx) dx / ∫ exp(-τx) dx = 1/τ - T/(1-T)。薄い区間での桁落ちは級数で避ける。
+float CloudSegmentCentroid(float tau, float transmission)
+{
+    return tau < 0.125 ? 0.5 - tau / 12.0 : rcp(max(tau, 0.125)) - transmission / max(1 - transmission, 0.1);
+}
+
 // 1 本の視線に沿って雲を積分する。画面のレイマーチ（MarchCloud）と、反射用の全方向パノラマ
 // （CloudPanoramaPS）で共有する。
 //   origin, ray     ：視線の始点と単位方向
@@ -97,12 +112,20 @@ CloudOutput MarchCloudRay(float3 origin, float3 ray, float sceneDistance, float 
     }
     float3 moonDirection = VirtualMoonDirection();
     float3 moonRadiance = VirtualMoonIrradiance() * CelestialAtmosphereTransmission(heightBounds.x, moonDirection);
-    const float sunCosine = dot(ray, sunDirection);
-    const float moonCosine = dot(ray, moonDirection);
     float3 solarBottom = sunRadiance * CelestialAtmosphereTransmission(heightBounds.x, sunDirection);
     float3 solarTop = sunRadiance * CelestialAtmosphereTransmission(heightBounds.y, sunDirection);
     const bool sunLit = any(solarTop > 0) && sunDirection.y > -0.02;
     const bool moonLit = any(moonRadiance > 0) && moonDirection.y > 0;
+    float3 sunPhase = 0;
+    float3 moonPhase = 0;
+    [branch] if (sunLit)
+    {
+        sunPhase = CloudPhaseWeights(dot(ray, sunDirection));
+    }
+    [branch] if (moonLit)
+    {
+        moonPhase = CloudPhaseWeights(dot(ray, moonDirection));
+    }
     float twilight = smoothstep(-0.12, 0.04, sunDirection.y) * (1 - smoothstep(0.04, 0.30, sunDirection.y));
     float3 ambientColor = lerp(float3(0.006, 0.009, 0.016),
                                max(AtmosphereColor0.rgb, 0) * max(SkyParameters.z, 0) * 0.05, SkyParameters.y);
@@ -137,14 +160,16 @@ CloudOutput MarchCloudRay(float3 origin, float3 ray, float sceneDistance, float 
         occupiedDistance += intervalLength;
         // 最適化：空白は 4 倍の粗いステップ（基本形状のみ）で進み、雲に当たったら 1 ステップ戻って細かく進む。
         // 細かいステップは従来と同じ長さ（区間 / ステップ数）なので、密な部分の品質は落ちない。
-        const float fineStep = intervalLength / max((float)(CLOUD_VIEW_STEPS), 1.0);
-        const float coarseStep = fineStep * 4.0;
-        float distance = intervalStart + offset * fineStep;
+        // 遠くの薄い雲でも距離の加算誤差でサンプル数が変わらないよう整数で区間をたどる。
+        const uint sampleCount = max(CLOUD_VIEW_STEPS, 1u);
+        const float fineStep = intervalLength / float(sampleCount);
+        uint sampleIndex = 0;
+        uint skipped = 0;
         bool fine = false;
         uint emptyRun = 0;
-        const uint maxIterations = (CLOUD_VIEW_STEPS) * 3u + 8u;
-        [loop] for (uint iteration = 0; iteration < maxIterations && distance < intervals[interval].y; ++iteration)
+        [loop] while (sampleIndex < sampleCount)
         {
+            float distance = intervalStart + (float(sampleIndex) + offset) * fineStep;
             float3 position = origin + ray * distance;
             CloudSampleFootprint = pixelSpread * distance;
             if (!fine)
@@ -153,14 +178,19 @@ CloudOutput MarchCloudRay(float3 origin, float3 ray, float sceneDistance, float 
                 ++steps;
                 if (CloudDensityLod(position, false) < 0.00001 && CloudQuality.z != 3)
                 {
-                    distance += coarseStep;
+                    sampleIndex += 4;
+                    skipped = 3;
                     continue;
                 }
-                // 雲に入った：1 粗ステップ分戻って細かいステップへ
+                // 実際に飛ばした 3 点だけを戻す。細かい探索から切り替えた直後は再評価しない。
                 fine = true;
                 emptyRun = 0;
-                distance = max(intervalStart + offset * fineStep, distance - coarseStep + fineStep);
-                continue;
+                if (skipped != 0)
+                {
+                    sampleIndex -= skipped;
+                    skipped = 0;
+                    continue;
+                }
             }
             ++steps;
             float density = CloudDensity(position);
@@ -171,36 +201,28 @@ CloudOutput MarchCloudRay(float3 origin, float3 ray, float sceneDistance, float 
                 {
                     fine = false;
                 }
-                distance += fineStep;
+                ++sampleIndex;
                 continue;
             }
             emptyRun = 0;
             float heightFraction = saturate((position.y - heightBounds.x) / layerThickness);
             float3 solarIncident = lerp(solarBottom, solarTop, heightFraction);
 
-            // ---- 光の透過（指数間隔の光マーチ）
-            float sunDepth = sunLit ? CloudMarchOpticalDepth(position, sunDirection, lightMarchLength) : 0;
-            float moonDepth = moonLit ? CloudMarchOpticalDepth(position, moonDirection, lightMarchLength) : 0;
-
-            // ---- 多重散乱の近似（Wrenninge 2013 のオクターブ法）
-            //  オクターブごとに消散 a^n、寄与 b^n、位相の異方性 c^n を下げる。
-            //  厚い雲の内部が真っ黒にならず、明るい縁と柔らかな陰影になる。
-            float3 sunLight = 0;
-            float3 moonLight = 0;
-            float contribution = 1;
-            float attenuation = 1;
-            float anisotropy = 1;
-            [unroll] for (uint octave = 0; octave < 3; ++octave)
+            // 光マーチと、位置によって変わる各オクターブの透過率だけをここで求める。
+            const float3 attenuation = -extinction * float3(1.0, 0.4, 0.16);
+            float sunDepth = 0;
+            float sunLight = 0;
+            float moonLight = 0;
+            [branch] if (sunLit)
             {
-                sunLight += contribution * exp(-sunDepth * extinction * attenuation) * CloudPhase(sunCosine, anisotropy);
-                moonLight += contribution * exp(-moonDepth * extinction * attenuation) * CloudPhase(moonCosine, anisotropy);
-                contribution *= 0.5;
-                attenuation *= 0.4;
-                anisotropy *= 0.5;
+                sunDepth = CloudMarchOpticalDepth(position, sunDirection, lightMarchLength);
+                sunLight = dot(sunPhase, exp(sunDepth * attenuation));
             }
-            // 3 オクターブの合計（1 + 0.5 + 0.25）で正規化し、薄い雲の明るさは従来と揃える
-            sunLight *= 1.0 / 1.75;
-            moonLight *= 1.0 / 1.75;
+            [branch] if (moonLit)
+            {
+                float moonDepth = CloudMarchOpticalDepth(position, moonDirection, lightMarchLength);
+                moonLight = dot(moonPhase, exp(moonDepth * attenuation));
+            }
             float powder = 1 + CloudLighting.z * (1 - exp(-2 * density)); // 従来と同じパウダー効果
             // 環境光：雲の上部ほど空に開けて明るく、雲底は周囲の雲による遮蔽と地面反射でやや冷たく沈む。
             float heightOcclusion = lerp(0.42, 1.25, pow(heightFraction, 0.85));
@@ -213,20 +235,21 @@ CloudOutput MarchCloudRay(float3 origin, float3 ray, float sceneDistance, float 
                 float skyVisibility = CloudSimulationSkyVisibility(position, lightMarchLength);
                 ambientSample = ambient * lerp(0.4, 1.3, skyVisibility) * lerp(0.8, 1.05, heightFraction);
             }
-            float3 lighting = (solarIncident * sunLight * (sunLit ? 1 : 0) + moonRadiance * moonLight * (moonLit ? 1 : 0)) *
-                                  powder +
-                              ambientSample;
+            float3 lighting = (solarIncident * sunLight + moonRadiance * moonLight) * powder + ambientSample;
 
             // ---- ステップ内の解析積分（散乱アルベド 1）：ステップ長が変わっても明るさが変わらない
-            float sampleT = exp(-density * extinction * fineStep);
+            float tau = density * extinction * fineStep;
+            float sampleT = exp(-tau);
             float weight = transmittance * (1 - sampleT);
             scattering += weight * lighting;
             debugLighting += lighting;
             densityIntegral += density * fineStep;
-            weightedDepth += distance * weight;
+            // 密度の評価位置はジッターさせても、再投影用の距離には区間の重心を使う。
+            float depthFraction = CloudSegmentCentroid(tau, sampleT);
+            weightedDepth += (intervalStart + (float(sampleIndex) + depthFraction) * fineStep) * weight;
             depthWeight += weight;
             transmittance *= sampleT;
-            distance += fineStep;
+            ++sampleIndex;
             if (transmittance < 0.01)
             {
                 break;

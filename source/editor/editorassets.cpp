@@ -17,6 +17,7 @@
 #include "materialgrapheditor.h"
 #include "assetthumbnailmanager.h"
 #include "assetbrowserlisting.h"
+#include "editorassets.h"
 #include "thumbnailvalidation.h"
 #include "imguimanager.h"
 #include "proceduralstudiowindow.h"
@@ -179,15 +180,11 @@ bool ImGuiManager::StartupAssetBrowserReady()
 
 namespace
 {
-    int g_AssetBrowserItemCount = 0; // 前のフレームの一覧の件数（ツールバーの行に表示）
+    using AssetFolders::AssetListKey;
+    using AssetFolders::FolderNode;
+    using AssetFolders::IsGraphBakeDirectory;
 
-    bool IsGraphBakeDirectory(const string& name)
-    {
-        constexpr char suffix[] = "_GraphBake";
-        constexpr size_t suffixLength = sizeof(suffix) - 1;
-        return name.size() >= suffixLength &&
-               _stricmp(name.c_str() + name.size() - suffixLength, suffix) == 0;
-    }
+    int g_AssetBrowserItemCount = 0; // 前のフレームの一覧の件数（ツールバーの行に表示）
 
     // #8 付属ファイル（元のアセットの横に自動で作られるもの）
     bool IsCompanionFile(const string& name)
@@ -244,12 +241,6 @@ namespace
     }
 
     // #9 お気に入り / 最近使ったもの（EditorPreferences に '|' 区切りの UTF-8 パスで保存）
-    string AssetListKey(const filesystem::path& path)
-    {
-        const auto u8 = path.lexically_normal().generic_u8string();
-        return string(u8.begin(), u8.end());
-    }
-
     const unordered_set<string>& CachedFavoriteAssetKeys()
     {
         static string cachedRawFavorites;
@@ -342,15 +333,6 @@ namespace
         return text;
     }
 
-    // #7 フォルダツリー（2 秒ごと / 再スキャンで作り直す。ファイルは見ない）
-    struct FolderNode
-    {
-        filesystem::path Path;
-        string Name;
-        string Key;
-        vector<FolderNode> Children;
-    };
-
     struct CachedShortcutEntry
     {
         string Key;
@@ -396,39 +378,6 @@ namespace
             }
             cache.Items.push_back(std::move(entry));
         }
-    }
-
-    void BuildFolderTree(FolderNode& node, int depth)
-    {
-        node.Key = AssetListKey(node.Path);
-        node.Children.clear();
-        if (depth > 12)
-        {
-            return;
-        }
-        error_code ec;
-        for (filesystem::directory_iterator it(node.Path, filesystem::directory_options::skip_permission_denied, ec), end;
-             !ec && it != end; it.increment(ec))
-        {
-            if (!it->is_directory(ec))
-            {
-                continue;
-            }
-            FolderNode child;
-            child.Path = it->path();
-            const auto u8 = child.Path.filename().u8string();
-            child.Name.assign(u8.begin(), u8.end());
-            if ((!child.Name.empty() && child.Name[0] == '.') || IsGraphBakeDirectory(child.Name))
-            {
-                continue;
-            }
-            BuildFolderTree(child, depth + 1);
-            node.Children.push_back(std::move(child));
-        }
-        std::sort(node.Children.begin(), node.Children.end(),
-                  [](const FolderNode& a, const FolderNode& b) {
-                      return _stricmp(a.Name.c_str(), b.Name.c_str()) < 0;
-                  });
     }
 }
 
@@ -716,19 +665,11 @@ void ImGuiManager::DrawAssetBrowserWindow()
     // ---- #7 左：フォルダツリー（お気に入り / 最近使ったもの / フォルダ）
     if (browserPrefs.AssetFolderTree)
     {
-        static FolderNode root;
-        static double nextTreeScan = 0.0;
+        static AssetFolders::FolderTreeCache folderTree;
         static CachedShortcutList favoriteShortcutCache;
         static CachedShortcutList recentShortcutCache;
         const double currentTime = ImGui::GetTime();
-        const bool treeNeedsRefresh = currentTime >= nextTreeScan || m_AssetBrowserRescan || root.Path != m_AssetRoot;
-        if (treeNeedsRefresh)
-        {
-            root.Path = m_AssetRoot;
-            root.Name = "asset";
-            BuildFolderTree(root, 0);
-            nextTreeScan = currentTime + 2.0;
-        }
+        const FolderNode* root = folderTree.Update(m_AssetRoot, m_AssetBrowserRescan, currentTime);
         RefreshShortcutListIfNeeded(favoriteShortcutCache, browserPrefs.AssetFavorites, currentTime, m_AssetBrowserRescan);
         RefreshShortcutListIfNeeded(recentShortcutCache, browserPrefs.AssetRecent, currentTime, m_AssetBrowserRescan);
         ImGui::BeginChild("AssetFolderTree", ImVec2(browserPrefs.AssetTreeWidth, 0.0f), true);
@@ -858,8 +799,15 @@ void ImGuiManager::DrawAssetBrowserWindow()
             }
             ImGui::PopID();
         };
-        ImGui::SetNextItemOpen(true, ImGuiCond_Once);
-        drawFolder(root);
+        if (root)
+        {
+            ImGui::SetNextItemOpen(true, ImGuiCond_Once);
+            drawFolder(*root);
+        }
+        else
+        {
+            ImGui::TextDisabled("フォルダを読み込み中...");
+        }
         ImGui::EndChild();
         if (!navigate.empty())
         {

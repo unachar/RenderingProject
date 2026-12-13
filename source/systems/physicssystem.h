@@ -8,6 +8,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <span>
 #include <unordered_map>
 #include <vector>
 
@@ -37,6 +38,17 @@ struct PhysicsColliderGeometry
 };
 
 PhysicsColliderGeometry ComputeColliderGeometry(const PhysicsComponent& physics, const TransformComponent& transform);
+
+struct StaticMeshData;
+
+// Borrowed CPU geometry for the current frame. Never retain the span in a gizmo or body cache.
+struct PhysicsMeshSource
+{
+    std::span<const StaticMeshData> Meshes;
+    uint64_t Id = 0;
+};
+
+PhysicsMeshSource GetColliderMeshSource(EntityID entity);
 
 // Editor-owned cache; a running body and the pre-play preview have different invalidation keys.
 struct PhysicsMeshDebugCache
@@ -102,6 +114,7 @@ class PhysicsSystem final : public SystemBase
         PhysicsEngine Engine = PhysicsEngine::Bullet;
         PhysicsBodyHandle Body = kInvalidPhysicsBody;
         uint64_t SettingsHash = 0;
+        uint64_t MeshSourceId = 0;
     };
 
     struct BoneRigRuntime

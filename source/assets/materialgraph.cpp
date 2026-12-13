@@ -762,7 +762,7 @@ MaterialGraph MaterialGraph::FromMaterial(const MaterialAssetData& material)
              pinOf(MaterialOutputPin::Absorption));
         y += 520.0f;
     }
-    // 拡張シェーディングモデル（クリアコート / 布 / 肌 / 髪 / 異方性）の強さ
+    // 拡張シェーディングモデルの強さ（薄膜は正規化した膜厚）
     if (material.ShadingModel != 0)
     {
         link(add(Kind::ScalarParameter, "Shading Strength", {material.ShadingStrength}, 40, y),
@@ -808,7 +808,9 @@ MaterialGraph MaterialGraph::FromMaterial(const MaterialAssetData& material)
     }
     graph.SetMode(mode);
     graph.Settings.Cull = static_cast<int>(material.Cull);
-    graph.Settings.ShadingModel = static_cast<int>((std::min)(material.ShadingModel, 5u));
+    graph.Settings.ShadingModel = material.ShadingModel <= MaterialAssetData::MaxShadingModel
+                                      ? static_cast<int>(material.ShadingModel)
+                                      : 0;
     graph.Settings.ShadowMode = static_cast<int>(material.ShadowMode);
     if (mode == MaterialGraphMode::Masked)
     {
@@ -4045,7 +4047,9 @@ bool MaterialGraph::ValidateGraph(std::string& error, int depth) const
     }
     for (const auto& node : Nodes)
     {
+        // Function calls have independently typed ports, already checked per link by CanConnect.
         if (Definition(node.Kind).OutputType != Type::Numeric || node.Kind == Kind::Output ||
+            node.Kind == Kind::FunctionCall ||
             node.Kind == Kind::AppendVector || node.Kind == Kind::ComponentMask || IsConvertTextureNode(node.Kind))
         {
             continue;
@@ -4626,7 +4630,12 @@ bool MaterialGraph::FromJson(const Json::Value& document, MaterialGraph& graph, 
         readInt("materialMode", loaded.Settings.Mode, -1, 3);
         readInt("surface", loaded.Settings.Surface, -1, 2);
         readInt("cull", loaded.Settings.Cull, -1, 2);
-        readInt("shadingModel", loaded.Settings.ShadingModel, -1, 5);
+        // Unknown future models must not silently enable the highest-index film.
+        readInt("shadingModel", loaded.Settings.ShadingModel, -1, (std::numeric_limits<int>::max)());
+        if (loaded.Settings.ShadingModel > static_cast<int>(MaterialAssetData::MaxShadingModel))
+        {
+            loaded.Settings.ShadingModel = 0;
+        }
         readInt("shadowMode", loaded.Settings.ShadowMode, -1, 4);
         readFloat("alphaCutoff", loaded.Settings.AlphaCutoff, -1.0f, 1.0f);
         readInt("bakeResolution", loaded.Settings.BakeResolution, 64, 4096);

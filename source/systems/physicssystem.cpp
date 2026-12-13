@@ -292,22 +292,51 @@ void PhysicsSystem::DestroyBoneRig(EntityID entity)
     m_BoneRigs.erase(it);
 }
 
-namespace
+PhysicsMeshSource GetColliderMeshSource(EntityID entity)
 {
-    const StaticModelResource* ColliderModel(EntityID entity)
+    if (ComponentManager::HasComponent<StaticModelComponent>(entity))
     {
-        if (!ComponentManager::HasComponent<StaticModelComponent>(entity))
-            return nullptr;
-        return ModelManager::GetStaticModel(ComponentManager::GetComponentUnchecked<StaticModelComponent>(entity).ModelId);
+        const auto& model = ComponentManager::GetComponentUnchecked<StaticModelComponent>(entity);
+        const auto* resource = ModelManager::GetStaticModel(model.ModelId);
+        if (resource && resource->GetMeshCount() != 0)
+        {
+            return {{&resource->GetMeshData(0), resource->GetMeshCount()}, resource->GetColliderMeshId()};
+        }
     }
 
-    void AppendMeshColliderVertices(const StaticModelResource& model, const XMFLOAT3& center, const XMFLOAT3& scale,
-                                   std::vector<XMFLOAT3>& vertices)
+    // Editor primitives keep their CPU triangle list on MeshComponent, not StaticModelComponent.
+    if (!ComponentManager::HasComponent<MeshComponent>(entity))
+        return {};
+    const auto& mesh = ComponentManager::GetComponentUnchecked<MeshComponent>(entity);
+    const auto* data = mesh.NaniteMesh.get();
+    if (!data || data->CpuVertices.empty())
+        return {};
+
+    // UploadVertices may reuse the allocation; key on its content, not the GPU buffer address.
+    uint64_t id = mesh.GeometryHash;
+    HashCombine(id, data->CpuVertices.size());
+    HashCombine(id, data->CpuIndices.size());
+    return {{data, 1}, id | (uint64_t{1} << 63)};
+}
+
+namespace
+{
+    PhysicsMeshSource CollisionSource(EntityID entity, const PhysicsComponent& physics)
     {
-        for (UINT meshIndex = 0; meshIndex < model.GetMeshCount(); ++meshIndex)
+        if (physics.Shape != PhysicsShape::Mesh || physics.UsePhysicsEngine == PhysicsEngine::PhysX)
+            return {};
+        return GetColliderMeshSource(entity);
+    }
+
+    void AppendMeshColliderVertices(PhysicsMeshSource source, const XMFLOAT3& center, const XMFLOAT3& scale,
+                                    std::vector<XMFLOAT3>& vertices)
+    {
+        size_t vertexCount = 0;
+        for (const auto& mesh : source.Meshes)
+            vertexCount += mesh.CpuVertices.size();
+        vertices.reserve(vertices.size() + vertexCount);
+        for (const auto& mesh : source.Meshes)
         {
-            const auto& mesh = model.GetMeshData(meshIndex);
-            vertices.reserve(vertices.size() + mesh.CpuVertices.size());
             for (const auto& vertex : mesh.CpuVertices)
             {
                 vertices.push_back({(vertex.Position.x - center.x) * scale.x,
@@ -348,10 +377,9 @@ void PhysicsSystem::UpdateMeshDebugWire(EntityID entity, const PhysicsComponent&
         cache = {};
         return;
     }
-    const auto* model = physics.UsePhysicsEngine == PhysicsEngine::PhysX ? nullptr : ColliderModel(entity);
-    const uint64_t sourceId = model ? model->GetColliderMeshId() : 0;
+    const auto source = CollisionSource(entity, physics);
     if (cache.Valid && cache.Body == kInvalidPhysicsBody && cache.Engine == physics.UsePhysicsEngine &&
-        cache.SourceId == sourceId && TransformMath::Same(cache.Scale, geometry.Scale) &&
+        cache.SourceId == source.Id && TransformMath::Same(cache.Scale, geometry.Scale) &&
         TransformMath::Same(cache.ColliderCenter, physics.ColliderCenter) &&
         TransformMath::Same(cache.HalfExtent, geometry.HalfExtent))
         return;
@@ -359,13 +387,12 @@ void PhysicsSystem::UpdateMeshDebugWire(EntityID entity, const PhysicsComponent&
     PhysicsBodyDesc desc;
     desc.Shape = PhysicsShape::Mesh;
     desc.HalfExtent = geometry.HalfExtent;
-    if (model)
-        AppendMeshColliderVertices(*model, physics.ColliderCenter, geometry.Scale, desc.MeshVertices);
+    AppendMeshColliderVertices(source, physics.ColliderCenter, geometry.Scale, desc.MeshVertices);
     cache.Wire = backend->BuildMeshDebugWire(desc);
     cache.Valid = true;
     cache.Engine = physics.UsePhysicsEngine;
     cache.Body = kInvalidPhysicsBody;
-    cache.SourceId = sourceId;
+    cache.SourceId = source.Id;
     cache.Scale = geometry.Scale;
     cache.ColliderCenter = physics.ColliderCenter;
     cache.HalfExtent = geometry.HalfExtent;
@@ -395,11 +422,8 @@ void PhysicsSystem::CreateEntityBody(EntityID entity)
     desc.HalfExtent = geometry.HalfExtent;
     desc.Radius = geometry.Radius;
     desc.Height = geometry.Height;
-    if (physics.Shape == PhysicsShape::Mesh)
-    {
-        if (const auto* model = ColliderModel(entity))
-            AppendMeshColliderVertices(*model, physics.ColliderCenter, geometry.Scale, desc.MeshVertices);
-    }
+    const auto source = CollisionSource(entity, physics);
+    AppendMeshColliderVertices(source, physics.ColliderCenter, geometry.Scale, desc.MeshVertices);
     desc.Mass = physics.Mass;
     desc.Friction = physics.Friction;
     desc.Restitution = physics.Restitution;
@@ -425,7 +449,7 @@ void PhysicsSystem::CreateEntityBody(EntityID entity)
         return;
     }
     backend->SetBodyVelocity(body, physics.Velocity, physics.AngularVelocity);
-    m_EntityBodies[entity] = {physics.UsePhysicsEngine, body, GetSettingsHash(physics, transform)};
+    m_EntityBodies[entity] = {physics.UsePhysicsEngine, body, GetSettingsHash(physics, transform), source.Id};
 }
 
 void PhysicsSystem::CreateBoneRig(EntityID entity)
@@ -600,7 +624,8 @@ void PhysicsSystem::SynchronizeRuntimeObjects()
         const auto& physics = ComponentManager::GetComponentUnchecked<PhysicsComponent>(entity);
         const auto& transform = ComponentManager::GetComponentUnchecked<TransformComponent>(entity);
         if (!physics.UsePhysics || physics.UsePhysicsBone || runtime.Engine != physics.UsePhysicsEngine ||
-            runtime.SettingsHash != GetSettingsHash(physics, transform))
+            runtime.SettingsHash != GetSettingsHash(physics, transform) ||
+            runtime.MeshSourceId != CollisionSource(entity, physics).Id)
         {
             staleBodies.push_back(entity);
         }

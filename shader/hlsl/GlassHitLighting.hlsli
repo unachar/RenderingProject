@@ -28,7 +28,7 @@ float3 GlassEvaluateWorldLight(float3 P, float3 N, float3 V, float3 color, float
     {
         float3 emitNormal = SafeNormalizeCommon(directionRange.xyz, float3(0, -1, 0));
         brdf = EvaluateRectLightLtcTinted(N, V, P, positionType.xyz, emitNormal, extra.x, extra.y, color,
-                                          float3(metallic, roughness, f0), saturate(diffuseWeight).xxx, 1.0f);
+                                          float3(metallic, roughness, f0), saturate(diffuseWeight).xxx, 1.0f, pbr.F0);
     }
     else
     {
@@ -53,7 +53,8 @@ float3 GlassEvaluateWorldDirect(float3 P, float3 N, float3 V, float3 color, floa
                                 float diffuseWeight)
 {
     float3 result = 0;
-    PbrSurfacePrecomputed pbr = BuildPbrSurfacePrecomputed(N, V, color, float3(metallic, roughness, f0), 0.0f);
+    // The primary raster surface's film is not a property of the secondary hit.
+    PbrSurfacePrecomputed pbr = BuildPbrSurfacePrecomputed(N, V, color, float3(metallic, roughness, f0), 0.0f, false);
     pbr.DiffuseAlbedoOverPi *= saturate(diffuseWeight);
     bool megaActive = MLForwardGridActive();
     uint count = (uint)clamp((int)round(LightCount.x), 0, MAX_SHADER_LIGHTS);

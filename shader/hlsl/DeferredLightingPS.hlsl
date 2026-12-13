@@ -145,25 +145,17 @@ float4 FindLiveToonScreenRim(float2 uv, int2 pixel, float depth, float3 position
     return float4(world, saturate(count / 2.0f));
 }
 
-float4 ShadeDeferred(PSInputPostProcess input, float depth)
+float4 ShadeDeferred(PSInputPostProcess input, uint2 pixel)
 {
 
     const float PI = 3.14159265358979323846f;
     // ライティングは GBuffer の解像度で行う。整数座標の読み取りでマテリアルの
     // 分類を保ち、ピクセルごとの属性のフィルタリングを省く。
-    const int3 gbufferPixel = int3(int2(input.Position.xy), 0);
+    const int3 gbufferPixel = int3(pixel, 0);
     float4 material = MaterialTexture.Load(gbufferPixel);
     float shaderClass = material.a;
     bool background = shaderClass < -0.5f;
-    bool transparent = IsMaterialClass(shaderClass, 0.0f);
-    float4 baseColor = BaseColorTexture.Load(gbufferPixel);
-    float3 giReflectance = baseColor.rgb * (1 - saturate(material.x));
-
-    if (transparent)
-    {
-        return baseColor;
-    }
-
+    // A physical sky replaces the GBuffer color; class zero still passes through below.
     [branch] if (background && SkyParameters.x > 0.5f)
     {
         // 空の積分値には大気の消散と散乱がすでに含まれる。大気パスは空のピクセルに高さフォグだけを
@@ -172,6 +164,12 @@ float4 ShadeDeferred(PSInputPostProcess input, float depth)
         float3 sky = EvaluateSkyAtmosphere(ReconstructPostProcessViewRayCommon(input.TexCoord));
         return float4(sky * saturate(skyFog.a) + skyFog.rgb, 1.0f);
     }
+    float4 baseColor = BaseColorTexture.Load(gbufferPixel);
+    if (IsMaterialClass(shaderClass, 0.0f))
+    {
+        return baseColor;
+    }
+
     float4 atmosphereMedia = AtmosphereTexture.SampleLevel(TextureSampler, input.TexCoord, 0);
     float fogTransmittance = saturate(atmosphereMedia.a);
     if (background)
@@ -189,7 +187,6 @@ float4 ShadeDeferred(PSInputPostProcess input, float depth)
         g_LiveToonExtra = UnpackLiveToonExtra(material.r, material.b);
         material.r = g_LiveToonExtra.Metallic;
         material.b = 0.04f;
-        giReflectance = baseColor.rgb * (1 - saturate(material.x));
     }
     bool shadow = IsMaterialClass(shaderClass, 5.0f);
     bool lit = IsMaterialClass(shaderClass, 8.0f);
@@ -203,6 +200,11 @@ float4 ShadeDeferred(PSInputPostProcess input, float depth)
         return baseColor;
     }
 
+    // No depth read or light-grid lookup on sky, passthrough or unlit pixels.
+    const float depth = DepthTexture.Load(gbufferPixel);
+    // グリッド構築（MegaLightsGridCS）・M2 のサンプリングと同じ深度・同じ式でセルを決める
+    g_MLCellIndex = MLCellIndexFromDepth(pixel, depth);
+    const float3 giReflectance = baseColor.rgb * (1 - saturate(material.x));
     float4 normal = NormalTexture.Load(gbufferPixel);
     float3 position = ReconstructPostProcessWorldPositionCommon(input.TexCoord, depth);
     float3 positionDx = ddx(position);
@@ -333,17 +335,6 @@ float4 ShadeDeferred(PSInputPostProcess input, float depth)
         float3 environmentColor = EnvironmentTexture.SampleLevel(TextureSampler, input.TexCoord, Roughness * 10.0f).rgb;
         NdotL += lightIntensity;
 
-        float3 diffuse = 0.0f;
-        {
-            float3 light = lightColor.rgb * saturate(dot(lightDir, surfaceNormal));
-
-            float2 iblTexcoord;
-            iblTexcoord.x = -atan2(surfaceNormal.x, surfaceNormal.z) / (PI * 2);
-            iblTexcoord.y = asin(surfaceNormal.y) / PI;
-            light += EnvironmentTexture.SampleLevel(TextureSampler, iblTexcoord, Roughness * 10.0f).rgb * 6;
-            diffuse = light * baseColor.rgb / PI;
-        }
-
         if (shadow)
         {
             float castShadow = saturate(1.0f - aggregateShadowVisibility);
@@ -357,8 +348,16 @@ float4 ShadeDeferred(PSInputPostProcess input, float depth)
             baseColor.rgb = lerp(litColor, baseColor.rgb * shadowTint - 0.08f, shadowDensity);
         }
 
-        if (lit)
+        [branch] if (lit)
         {
+            // Shadow-only materials never use the diffuse environment sample.
+            float3 light = lightColor.rgb * saturate(dot(lightDir, surfaceNormal));
+            float2 iblTexcoord;
+            iblTexcoord.x = -atan2(surfaceNormal.x, surfaceNormal.z) / (PI * 2);
+            iblTexcoord.y = asin(clamp(surfaceNormal.y, -1.0f, 1.0f)) / PI;
+            light += EnvironmentTexture.SampleLevel(TextureSampler, iblTexcoord, Roughness * 10.0f).rgb * 6;
+            const float3 diffuse = light * baseColor.rgb / PI;
+
             float castShadow = saturate(1.0f - aggregateShadowVisibility);
             float lightLuminance = dot(lightColor.rgb, float3(0.299f, 0.587f, 0.114f));
             float lightShadowPower = saturate(lightLuminance / (lightLuminance + 1.0f));
@@ -409,11 +408,16 @@ float MLDebugLuminance(float3 color)
 
 float4 main(PSInputPostProcess input) : SV_Target
 {
+    [branch] if (CloudSunIndex() >= 0)
+    {
+        // Use the camera ray alone: all four lanes have a valid direction,
+        // including across geometry silhouettes and invalid G-buffer depths.
+        const float3 viewDir = -ReconstructPostProcessViewRayCommon(input.TexCoord);
+        g_PbrSunViewDx = ddx(viewDir);
+        g_PbrSunViewDy = ddy(viewDir);
+    }
     const uint2 pixel = uint2(input.Position.xy);
-    const float depth = DepthTexture.Load(int3(pixel, 0));
-    // グリッド構築（MegaLightsGridCS）・M2 のサンプリングと同じ深度・同じ式でセルを決める
-    g_MLCellIndex = MLCellIndexFromDepth(pixel, depth);
-    float4 color = ShadeDeferred(input, depth);
+    float4 color = ShadeDeferred(input, pixel);
     [branch] if (!MLGridActive() || any(pixel >= MLScreen.xy))
     {
         return color;
@@ -439,6 +443,11 @@ float4 main(PSInputPostProcess input) : SV_Target
     bool overlay = true;
     if (debugView == 1u || debugView == 2u)
     {
+        // The grid overlays also cover valid depth on unlit and passthrough pixels.
+        if (g_MLCellIndex == ML_INVALID_CELL)
+        {
+            g_MLCellIndex = MLCellIndexFromDepth(pixel, DepthTexture.Load(int3(pixel, 0)));
+        }
         if (g_MLCellIndex == ML_INVALID_CELL)
         {
             return color;
@@ -604,10 +613,17 @@ float4 MegaLightsShadePS(PSInputPostProcess input) : SV_Target
     const uint linearIndex = pixel.y * MLScreen.x + pixel.x;
     const int3 gbufferPixel = int3(pixel, 0);
     float4 material = MaterialTexture.Load(gbufferPixel);
+    [branch] if (!IsMaterialClass(material.a, 11.0f))
+    {
+        // Always invalidate last frame's raw lighting, even when depth is skipped.
+        MegaLightRaw[linearIndex] = 0.0f;
+        return 0.0f;
+    }
     const float depth = DepthTexture.Load(gbufferPixel);
-    g_MLCellIndex = MLCellIndexFromDepth(pixel, depth);
     float4 result = 0.0f;
-    [branch] if (g_MLCellIndex != ML_INVALID_CELL && IsMaterialClass(material.a, 11.0f))
+    // MLStochasticActive already guarantees an active grid. ML6 consumes screen
+    // samples, not a cell index, so only the clear-depth check is needed here.
+    [branch] if (MLIsGeometryDepth(depth))
     {
         float4 baseColor = BaseColorTexture.Load(gbufferPixel);
         const float3 position = ReconstructPostProcessWorldPositionCommon(input.TexCoord, depth);
@@ -625,10 +641,7 @@ float4 MegaLightsShadePS(PSInputPostProcess input) : SV_Target
         MLAccumulateStochasticSamples(position, 0.0f, 0.0f, surfaceNormal, input.Position.xy, 1, viewDir, baseColor.rgb,
                                       material.rgb, shadowSoftness, float3(1.0f, 1.0f, 1.0f), pbrPrecomputed, false,
                                       acc, hitDistance, true);
-        const float3 lighting =
-            acc.PbrDirect /
-            MLRemodulation(surfaceNormal, viewDir, baseColor.rgb, material.rgb, pbrPrecomputed.HasDfg,
-                           pbrPrecomputed.Dfg);
+        const float3 lighting = acc.PbrDirect / MLRemodulation(pbrPrecomputed);
         result = float4(all(isfinite(lighting)) ? lighting : 0.0f, 1.0f + hitDistance);
     }
     MegaLightRaw[linearIndex] = result;

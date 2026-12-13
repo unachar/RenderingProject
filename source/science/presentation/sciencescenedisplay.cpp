@@ -3,6 +3,9 @@
 #include "naturalsciencecomponent.h"
 
 #include "componentmanager.h"
+#include "modelmanager.h"
+#include "transformmath.h"
+#include "world.h"
 #include "texturemanager.h"
 #include "science/core/scienceengine.h"
 #include "science/core/unitsystem.h"
@@ -175,7 +178,7 @@ namespace Science
 
         // テクスチャへ書き込む RGBA8 の画素。プレーンの UV は +U = −X、+V = +Z なので、見る人の向き
         // （左上が奥・左）に合わせて 180° 回して詰める。立方体・球の単色テクスチャは向きに関係しない。
-        std::vector<uint8_t> EncodePixels(const Image& image)
+        std::vector<uint8_t> EncodePixels(const Image& image, bool useMeshUv = false)
         {
             const SrgbEncoder& srgb = Srgb();
             std::vector<uint8_t> bytes(static_cast<size_t>(image.Width) * image.Height * 4);
@@ -184,7 +187,8 @@ namespace Science
                 for (int x = 0; x < image.Width; ++x)
                 {
                     const Rgb& pixel = image.Pixels[static_cast<size_t>(y) * image.Width + x];
-                    const size_t target = (static_cast<size_t>(image.Height - 1 - y) * image.Width + (image.Width - 1 - x)) * 4;
+                    const size_t target = useMeshUv ? (static_cast<size_t>(y) * image.Width + x) * 4 :
+                        (static_cast<size_t>(image.Height - 1 - y) * image.Width + (image.Width - 1 - x)) * 4;
                     for (int c = 0; c < 3; ++c)
                     {
                         bytes[target + c] = srgb.Encode(pixel[c]);
@@ -236,10 +240,13 @@ namespace Science
         // 物質のないセル（NaN）を塗る色
         constexpr Rgb EmptyCellColor{0.05, 0.05, 0.06};
 
+        enum class FieldGrid { Endpoints, TexelCenters };
+
         // FieldSlice を正方形の画像に双線形で引き伸ばす。FieldSlice は行 0 が画像の上になるよう格納されている。
         // colorOf はテンプレートで受け、画素ごとの std::function 呼び出しを避ける（インライン化させる）。
         template<class ColorOf>
-        Image FieldImage(const FieldSlice& slice, const ColorOf& colorOf, double minimum, double maximum)
+        Image FieldImage(const FieldSlice& slice, const ColorOf& colorOf, double minimum, double maximum,
+                         FieldGrid grid = FieldGrid::Endpoints)
         {
             Image image(FieldResolution, FieldResolution);
             if (slice.Width < 2 || slice.Height < 2 || slice.Values.empty())
@@ -247,14 +254,21 @@ namespace Science
                 return image;
             }
             const double span = maximum > minimum ? maximum - minimum : 1.0;
+            const auto sampleCoordinate = [grid](int index, int sourceSize) {
+                const double uv = (index + 0.5) / FieldResolution;
+                // The mesh caustics splat UV * size - 0.5, just like hardware texture filtering.
+                return grid == FieldGrid::TexelCenters
+                    ? std::clamp(uv * sourceSize - 0.5, 0.0, static_cast<double>(sourceSize - 1))
+                    : uv * (sourceSize - 1);
+            };
             for (int y = 0; y < FieldResolution; ++y)
             {
-                const double gy = (y + 0.5) / FieldResolution * (slice.Height - 1);
+                const double gy = sampleCoordinate(y, slice.Height);
                 const int y0 = std::min(static_cast<int>(gy), slice.Height - 2);
                 const double fy = gy - y0;
                 for (int x = 0; x < FieldResolution; ++x)
                 {
-                    const double gx = (x + 0.5) / FieldResolution * (slice.Width - 1);
+                    const double gx = sampleCoordinate(x, slice.Width);
                     const int x0 = std::min(static_cast<int>(gx), slice.Width - 2);
                     const double fx = gx - x0;
                     const double value = (1 - fy) * ((1 - fx) * slice.At(x0, y0) + fx * slice.At(x0 + 1, y0)) +
@@ -448,7 +462,7 @@ namespace Science
             return image;
         }
 
-        Image DrawCaustics(double time, const NaturalOpticsSettings& optics)
+        Image DrawCaustics(double time, const NaturalOpticsSettings& optics, const CausticReceiver& receiver = {})
         {
             CausticSettings settings;
             settings.SurfaceCells = optics.CausticCells;
@@ -460,11 +474,19 @@ namespace Science
             time *= optics.CausticWaveSpeed;
             const double size = settings.SurfaceCells * settings.CellMeters;
             constexpr double TwoPi = 2.0 * Units::Pi;
-            const FieldSlice slice = CausticTracer::Trace(settings, [&](double x, double z) {
+            const auto height = [&](double x, double z) {
                 return amplitudeScale * (0.003 * std::cos(TwoPi * 3.0 * x / size + 1.1 * time) +
                        0.0025 * std::sin(TwoPi * 2.0 * z / size - 0.8 * time) +
                        0.0015 * std::cos(TwoPi * (4.0 * x + 3.0 * z) / size + 1.7 * time));
-            });
+            };
+            if (optics.CausticMeshReceiver)
+            {
+                const FieldSlice projected = CausticTracer::TraceReceiver(settings, height, receiver);
+                return FieldImage(projected, [](double irradiance) {
+                    return Rgb{0.22 * irradiance, 0.32 * irradiance, 0.42 * irradiance};
+                }, 0.0, 1.0, FieldGrid::TexelCenters);
+            }
+            const FieldSlice slice = CausticTracer::Trace(settings, height);
             // 水底の砂の色に照度を掛ける（照度 1 = 平らな水面の下）
             return FieldImage(slice, [](double t) {
                 const double irradiance = t * 3.0;
@@ -765,6 +787,7 @@ namespace Science
             uint64_t OwnerStamp = 0;
             uint64_t OpticsRevision = 0;
             uint64_t CausticsRevision = 0;
+            EntityID Receiver = g_kINVALID_ENTITY;
             uint64_t TransportRevision = 0;
             uint64_t TransportJobRevision = 0;
         };
@@ -794,11 +817,12 @@ namespace Science
         }
 
         // シーンのマテリアルが使っている Science テクスチャを集める
-        std::unordered_map<int, int> ScanScene()
+        std::unordered_map<int, int> ScanScene(EntityID& receiver)
         {
+            receiver = g_kINVALID_ENTITY;
             std::unordered_map<int, int> present;
             const std::string_view folder = TextureFolder;
-            ComponentManager::ForEachComponent<MaterialComponent>([&](EntityID, MaterialComponent& material) {
+            ComponentManager::ForEachComponent<MaterialComponent>([&](EntityID entity, MaterialComponent& material) {
                 const std::string_view path = material.TexturePath;
                 if (!material.UseTexture || !IsSciencePath(path))
                 {
@@ -810,6 +834,9 @@ namespace Science
                     {
                         const int id = static_cast<int>(sample.Id);
                         auto [entry, inserted] = present.try_emplace(id, material.TextureID);
+                        // One generated texture means exactly one independent UV atlas.
+                        if (sample.Id == Sample::Caustics)
+                            receiver = inserted ? entity : g_kINVALID_ENTITY;
                         if (!inserted && entry->second < 0)
                         {
                             entry->second = material.TextureID;
@@ -828,6 +855,74 @@ namespace Science
                 }
             }
             return present;
+        }
+
+        // Snapshot on the scene thread: the worker must not retain model, ECS or GPU pointers.
+        // The controller defines the centre of the nominal floor. The patch above it stays
+        // horizontal even when the receiving mesh is rotated, scaled or parented.
+        CausticReceiver SnapshotReceiver(EntityID owner, EntityID entity, std::string_view path)
+        {
+            const auto suns = World::GetView<SunComponent, LightComponent>();
+            if (suns.empty() || entity == g_kINVALID_ENTITY || owner == g_kINVALID_ENTITY ||
+                !Registry::IsAlive(entity) || !Registry::IsAlive(owner) ||
+                !ComponentManager::HasComponent<MaterialComponent>(entity) ||
+                !ComponentManager::HasComponent<TransformComponent>(entity) ||
+                !ComponentManager::HasComponent<TransformComponent>(owner))
+                return {};
+            const auto& light = ComponentManager::GetComponentUnchecked<LightComponent>(*suns.begin());
+            const auto& material = ComponentManager::GetComponentUnchecked<MaterialComponent>(entity);
+            if (!light.IsActive || light.Type != LightType::Directional || light.RenderMode != LightRenderMode::Physical ||
+                !(light.Intensity > 0 && light.Direction.y > 0) || !material.UseTexture ||
+                !SamePathCharacters(material.TexturePath, path))
+                return {};
+
+            const auto& centre = ComponentManager::GetComponentUnchecked<TransformComponent>(owner).Position;
+            const auto world = TransformMath::World(ComponentManager::GetComponentUnchecked<TransformComponent>(entity));
+            const double metres = ScienceEngine::Atmosphere().MetersPerWorldUnit;
+            if (!(metres > 0 && std::isfinite(metres)))
+                return {};
+
+            CausticReceiver result;
+            result.ToSun = {light.Direction.x, light.Direction.y, light.Direction.z};
+            const auto append = [&](const StaticMeshData& mesh) {
+                const auto& indices = mesh.CpuIndices;
+                if (indices.empty() || indices.size() % 3 != 0 ||
+                    indices.size() / 3 > CausticReceiver::MaxTriangles - result.Triangles.size())
+                    return false;
+                for (size_t i = 0; i < indices.size(); i += 3)
+                {
+                    auto& triangle = result.Triangles.emplace_back();
+                    for (size_t corner = 0; corner < 3; ++corner)
+                    {
+                        const auto index = indices[i + corner];
+                        if (index >= mesh.CpuVertices.size())
+                            return false;
+                        const auto& v = mesh.CpuVertices[index];
+                        XMFLOAT3 p;
+                        XMStoreFloat3(&p, XMVector3TransformCoord(XMLoadFloat3(&v.Position), world));
+                        triangle[corner] = {(p.x - centre.x) * metres, (p.y - centre.y) * metres,
+                                            (p.z - centre.z) * metres, v.TexCoord.x, v.TexCoord.y};
+                    }
+                }
+                return true;
+            };
+            if (ComponentManager::HasComponent<StaticModelComponent>(entity))
+            {
+                const auto& model = ComponentManager::GetComponentUnchecked<StaticModelComponent>(entity);
+                const auto* resource = ModelManager::GetStaticModel(model.ModelId);
+                if (!resource)
+                    return {};
+                for (UINT i = 0; i < resource->GetMeshCount(); ++i)
+                    if (!append(resource->GetMeshData(i)))
+                        return {};
+            }
+            else if (ComponentManager::HasComponent<MeshComponent>(entity))
+            {
+                const auto& mesh = ComponentManager::GetComponentUnchecked<MeshComponent>(entity).NaniteMesh;
+                if (!mesh || !append(*mesh))
+                    return {};
+            }
+            return result;
         }
 
         std::optional<uint64_t> DisplayRevision(const SampleInfo& sample)
@@ -1029,8 +1124,10 @@ namespace Science
             }
             const double time = state.Time;
             state.CausticsRevision = state.OpticsRevision;
-            job = std::async(std::launch::async, [time, optics = state.Optics] {
-                return EncodePixels(DrawCaustics(time, optics));
+            auto receiver = state.Optics.CausticMeshReceiver
+                ? SnapshotReceiver(state.Owner, state.Receiver, path) : CausticReceiver{};
+            job = std::async(std::launch::async, [time, optics = state.Optics, receiver = std::move(receiver)] {
+                return EncodePixels(DrawCaustics(time, optics, receiver), optics.CausticMeshReceiver);
             });
             return uploaded;
         }
@@ -1195,7 +1292,10 @@ namespace Science
         if (state.SinceScan >= ScanIntervalSeconds)
         {
             state.SinceScan = 0.0;
-            state.Present = ScanScene();
+            const EntityID previousReceiver = state.Receiver;
+            state.Present = ScanScene(state.Receiver);
+            if (state.Optics.CausticMeshReceiver && previousReceiver != state.Receiver)
+                ++state.OpticsRevision;
             for (const SampleInfo& sample : kSamples)
             {
                 const int id = static_cast<int>(sample.Id);

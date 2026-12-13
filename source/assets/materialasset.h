@@ -90,6 +90,10 @@ struct MaterialAssetData
     float Thickness = 0.1f;
     std::array<float, 3> AbsorptionCoefficient{0, 0, 0};
     // 拡張シェーディングモデル: 0 標準、1 クリアコート、2 布の光沢、3 肌、4 髪、5 異方性。
+    // 薄膜は GBuffer の残り 2 モデルを使用し、ShadingStrength に膜厚 / 775 nm を格納する。
+    static constexpr uint32_t ThinFilmLowIor = 6;  // n = 1.33
+    static constexpr uint32_t ThinFilmHighIor = 7; // n = 2.00
+    static constexpr uint32_t MaxShadingModel = ThinFilmHighIor;
     uint32_t ShadingModel = 0;
     float ShadingStrength = 1.0f;
     bool operator==(const MaterialAssetData&) const = default;

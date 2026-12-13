@@ -18,6 +18,8 @@
 #include "rendererstate.h"
 #include "renderprofiler.h"
 #include "asynccompute.h"
+#include "atmospherelutqueuestate.h"
+#include "graphicsdevice.h"
 #include "graphicslog.h"
 #include "camera.h"
 #include "atmosphere.h"
@@ -205,6 +207,7 @@ class AtmosphereLut final
         s_Valid = false;
         s_HasValidSkySlot = false;
         s_LastSkySignature = 0;
+        s_QueueState = {};
         s_Root.Reset();
         s_Transmittance.Reset();
         s_MultiScatter.Reset();
@@ -284,9 +287,11 @@ class AtmosphereLut final
         skySignature = hashFloat(skySignature, buildAerial ? 1.0f : 0.0f);
         const bool buildTransmittance = !s_TransmittanceBuilt;
         const bool buildMultiScatter = buildTransmittance || signature != s_LastSignature;
+        const uint64_t submission = GraphicsDevice::GetPendingSubmissionFence();
         // 太陽方向・カメラ高度・大気パラメーターが変わっていないフレームは既存の SkyView LUT を再利用する。
         if (!buildTransmittance && !buildMultiScatter && s_HasValidSkySlot && skySignature == s_LastSkySignature)
         {
+            s_QueueState.RecordSkySample(s_Slot, submission);
             s_Valid = true;
             return;
         }
@@ -360,8 +365,13 @@ class AtmosphereLut final
                 list->ResourceBarrier(targetCount, toRead);
             }
         };
+        // The CPU only waited for this back-buffer slot, not for later frames
+        // that reused its sky. In that case use normal graphics queue ordering
+        // rather than allowing a compute write to race those reads.
+        const bool allowAsync = s_QueueState.CanBuildAsync(slot, buildMultiScatter,
+                                                          GraphicsDevice::GetCompletedFence());
         static const bool graphQueue = ReadEnvironmentFlagOnce("DX12_RENDERGRAPH_ASYNC");
-        if (graphQueue)
+        if (graphQueue && allowAsync)
         {
             if (!s_GraphExecutor)
             {
@@ -391,11 +401,12 @@ class AtmosphereLut final
             s_LastSkySignature = skySignature;
             s_HasValidSkySlot = true;
             s_Slot = slot;
+            s_QueueState.RecordSkySample(slot, submission);
             s_Valid = true;
             s_LastAsync = true;
             return;
         }
-        ID3D12GraphicsCommandList* list = AsyncCompute::Begin(slot);
+        ID3D12GraphicsCommandList* list = allowAsync ? AsyncCompute::Begin(slot) : nullptr;
         const bool async = list != nullptr;
         if (!async)
         {
@@ -425,6 +436,11 @@ class AtmosphereLut final
         s_LastSkySignature = skySignature;
         s_HasValidSkySlot = true;
         s_Slot = slot;
+        s_QueueState.RecordSkySample(slot, submission);
+        if (!async)
+        {
+            s_QueueState.RecordGraphicsBuild(buildMultiScatter, submission);
+        }
         s_Valid = true;
         s_LastAsync = async;
     }
@@ -488,6 +504,7 @@ class AtmosphereLut final
     static inline bool s_Available = false, s_Valid = false, s_TransmittanceBuilt = false, s_LastAsync = false,
                        s_HasValidSkySlot = false;
     static inline UINT s_Slot = 0, s_Increment = 0;
+    static inline AtmosphereLutQueueState<kFrames> s_QueueState;
     static inline uint64_t s_LastSignature = 0;
     static inline uint64_t s_LastSkySignature = 0;
     static inline ComPtr<ID3D12Device> s_Device;

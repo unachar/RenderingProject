@@ -474,11 +474,27 @@ D3D12_GPU_DESCRIPTOR_HANDLE SpatialUpscaler::GetSharpenScratchUav()
 bool SpatialUpscaler::ExecuteRcas(ID3D12GraphicsCommandList* commandList, D3D12_GPU_DESCRIPTOR_HANDLE outputUav,
                                   UINT outputWidth, UINT outputHeight, float sharpnessStops)
 {
-    if (!commandList || !g_FsrScratch || !g_FsrRcasPso || !g_RootSignature || outputUav.ptr == 0)
+    if (!g_FsrScratch || !g_DescriptorHeap)
     {
         return false;
     }
-    ID3D12DescriptorHeap* heaps[] = {g_DescriptorHeap.Get()};
+    const RcasBindings scratch{g_DescriptorHeap.Get(), GpuHandle(RendererState::g_kFSR_SCRATCH_SRV_INDEX), outputUav};
+    return ExecuteRcas(commandList, scratch, outputWidth, outputHeight, sharpnessStops);
+}
+
+bool SpatialUpscaler::IsRcasReady()
+{
+    return g_FsrRcasPso && g_RootSignature;
+}
+
+bool SpatialUpscaler::ExecuteRcas(ID3D12GraphicsCommandList* commandList, const RcasBindings& bindings,
+                                  UINT outputWidth, UINT outputHeight, float sharpnessStops)
+{
+    if (!commandList || !IsRcasReady() || !bindings.Heap || !bindings.InputSrv.ptr || !bindings.OutputUav.ptr)
+    {
+        return false;
+    }
+    ID3D12DescriptorHeap* heaps[] = {bindings.Heap};
     commandList->SetDescriptorHeaps(_countof(heaps), heaps);
     commandList->SetComputeRootSignature(g_RootSignature.Get());
     FsrConstants constants{};
@@ -486,8 +502,8 @@ bool SpatialUpscaler::ExecuteRcas(ID3D12GraphicsCommandList* commandList, D3D12_
     constants.DispatchInfo[0] = outputWidth;
     constants.DispatchInfo[1] = outputHeight;
     commandList->SetPipelineState(g_FsrRcasPso.Get());
-    commandList->SetComputeRootDescriptorTable(0, GpuHandle(RendererState::g_kFSR_SCRATCH_SRV_INDEX));
-    commandList->SetComputeRootDescriptorTable(1, outputUav);
+    commandList->SetComputeRootDescriptorTable(0, bindings.InputSrv);
+    commandList->SetComputeRootDescriptorTable(1, bindings.OutputUav);
     commandList->SetComputeRoot32BitConstants(4, 20, &constants, 0);
     commandList->Dispatch((outputWidth + 15u) / 16u, (outputHeight + 15u) / 16u, 1);
     return true;

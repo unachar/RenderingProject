@@ -1,6 +1,7 @@
 #include "pch.h"
 #include "../cachepaths.h"
 #include "materialgraphshader.h"
+#include "materialgraphpriority.h"
 #include "dxccompiler.h"
 #include "persistentpsocache.h"
 #include <atomic>
@@ -1242,6 +1243,7 @@ namespace MaterialGraphSpecialization
             std::vector<uint8_t> DetailDims;
             bool DetailBaked = false;
             uint32_t Features = 0xffffffffu; // 使う機能（MG_SPEC_FEATURES。全ビット 1 = 機能では専用化しない）
+            uint32_t InstructionCount = 0; // 登録した元プログラムの VM 命令数
             uint64_t LastUsed = 0;
             std::array<ShaderRecord, ShaderKindCount> Shaders;
             std::array<PipelineRecord, static_cast<size_t>(Pipeline::Count)> Pipelines;
@@ -2703,6 +2705,7 @@ namespace MaterialGraphSpecialization
             {
                 structure.Texels = texels;
                 structure.Dims = dims;
+                structure.InstructionCount = static_cast<uint32_t>(code.size());
             }
             structure.LastUsed = shared.Frame;
             auto& values = shared.Programs[result.ValueKey];
@@ -3016,24 +3019,14 @@ namespace MaterialGraphSpecialization
 
     namespace
     {
-        struct Candidate
-        {
-            uint32_t Material = 0;
-            uint64_t Key = 0;
-            uint64_t ValueKey = 0;
-            bool ValuesStable = false;
-            uint64_t DetailKey = 0;
-            uint64_t DetailValueKey = 0;
-            bool DetailValuesStable = false;
-            uint32_t Features = 0xffffffffu;
-            bool UsesTime = false;
-        };
+        using Priority::Candidate;
 
-        std::vector<Candidate> Candidates(uint8_t usageBits, size_t& materialCount)
+        std::vector<Candidate> Candidates(uint8_t usageBits, size_t& materialCount, size_t maximum,
+                                          bool animatedOnly = false)
         {
             std::vector<Candidate> result;
             materialCount = 0;
-            if (!SettingsData().Enabled)
+            if (!SettingsData().Enabled || maximum == 0)
             {
                 return result;
             }
@@ -3048,13 +3041,19 @@ namespace MaterialGraphSpecialization
             materialCount = usage.size();
             for (const auto& graph : graphs)
             {
+                if (animatedOnly && !graph.UsesTime)
+                {
+                    continue; // 表示解像度での再評価は時間で動くマテリアルのみ
+                }
                 const uint32_t material = GpuScene::FindAssetMaterial(graph.Handle);
                 if (material < usage.size() && (usage[material] & usageBits) != 0)
                 {
                     result.push_back({material, graph.Key, graph.ValueKey, graph.ValuesStable, graph.DetailKey,
-                                      graph.DetailValueKey, graph.DetailValuesStable, graph.Features, graph.UsesTime});
+                                      graph.DetailValueKey, graph.DetailValuesStable, graph.Features});
                 }
             }
+            auto& shared = *SharedState();
+            Priority::Order(result, maximum, shared.Mutex, shared.Programs);
             return result;
         }
 
@@ -3223,7 +3222,7 @@ namespace MaterialGraphSpecialization
     {
         DrawPlan plan;
         size_t materialCount = 0;
-        const auto candidates = Candidates(usageBits, materialCount);
+        const auto candidates = Candidates(usageBits, materialCount, MaxSegments - 1);
         if (candidates.empty() || pipeline == Pipeline::Nanite || !InitializePartition())
         {
             return plan;
@@ -3335,7 +3334,7 @@ namespace MaterialGraphSpecialization
     {
         std::vector<NativeMaterial> result;
         size_t materialCount = 0;
-        for (const auto& candidate : Candidates(2u, materialCount))
+        for (const auto& candidate : Candidates(2u, materialCount, maximum))
         {
             if (result.size() >= maximum)
             {
@@ -3355,7 +3354,7 @@ namespace MaterialGraphSpecialization
     {
         std::vector<NativeMaterial> result;
         size_t materialCount = 0;
-        for (const auto& candidate : Candidates(1u, materialCount))
+        for (const auto& candidate : Candidates(1u, materialCount, maximum))
         {
             if (result.size() >= maximum)
             {
@@ -3375,7 +3374,7 @@ namespace MaterialGraphSpecialization
     {
         std::vector<NativeMaterial> result;
         size_t materialCount = 0;
-        for (const auto& candidate : Candidates(3u, materialCount))
+        for (const auto& candidate : Candidates(3u, materialCount, maximum))
         {
             if (result.size() >= maximum)
             {
@@ -3395,15 +3394,11 @@ namespace MaterialGraphSpecialization
     {
         std::vector<NativeMaterial> result;
         size_t materialCount = 0;
-        for (const auto& candidate : Candidates(3u, materialCount))
+        for (const auto& candidate : Candidates(3u, materialCount, maximum, true))
         {
             if (result.size() >= maximum)
             {
                 break;
-            }
-            if (!candidate.UsesTime)
-            {
-                continue; // 再評価は時間で動くマテリアルの面が主な対象。それ以外は汎用版で足りる
             }
             if (auto* pso = SelectPipeline(candidate.Key, candidate.ValueKey, candidate.ValuesStable, candidate.Features,
                                            Pipeline::DisplayDetail, candidate.DetailKey, candidate.DetailValueKey,

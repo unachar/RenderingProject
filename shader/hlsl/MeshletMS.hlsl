@@ -100,7 +100,6 @@ void VGRasterNode(DispatchNodeInputRecord<MLRasterRecord> nodeInput, uint lane :
     const uint materialFlags = Materials.Load(instance.MaterialIndex * GPU_SCENE_MATERIAL_STRIDE + 40);
     const bool doubleSided = (materialFlags & 4u) != 0u;
     const float4x4 worldView = mul(instance.World, View);
-    const float4x4 worldViewProjection = mul(worldView, Projection);
 #ifdef MESHLET_VELOCITY
     const float4x4 previousWorldViewProjection = mul(instance.PreviousWorld, PreviousViewProjection);
 #endif
@@ -110,7 +109,10 @@ void VGRasterNode(DispatchNodeInputRecord<MLRasterRecord> nodeInput, uint lane :
         float3 position = asfloat(Vertices.Load3(address));
         MeshVertex vertex = (MeshVertex)0;
         const float4 localPosition = float4(position, 1.0f);
-        vertex.Position = mul(localPosition, worldViewProjection);
+        // 出力するビュー座標をそのまま投影し、レーンごとの 4x4 行列積を 1 回省く。
+        // 原点から離れた位置での精度を保つため、ワールドとビューの合成は残す。
+        const float4 view = mul(localPosition, worldView);
+        vertex.Position = mul(view, Projection);
         MeshletClip[i] = vertex.Position;
 #ifdef MESHLET_VELOCITY
         vertex.CurrentClip = vertex.Position;
@@ -119,7 +121,6 @@ void VGRasterNode(DispatchNodeInputRecord<MLRasterRecord> nodeInput, uint lane :
 #else
         float3 normal = asfloat(Vertices.Load3(address + 12));
         float4 world = mul(localPosition, instance.World);
-        float4 view = mul(localPosition, worldView);
         vertex.Normal = normalize(mul(normal, (float3x3)instance.World));
         vertex.TexCoord = asfloat(Vertices.Load2(address + 24));
         vertex.Diffuse = asfloat(Vertices.Load4(address + 32));

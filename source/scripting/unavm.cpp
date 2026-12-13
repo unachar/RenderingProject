@@ -9,6 +9,8 @@
 #include "camera.h"
 #include "transformmath.h"
 #include "unagameservices.h"
+#include "unamatter.h"
+#include "science/presentation/naturalsciencecomponent.h"
 #include "imguimanager.h"
 #include "editorwidgets.h"
 #include "rendering/gpuscene/gpuscenechanges.h"
@@ -2631,6 +2633,20 @@ namespace Una
                             GameServices::SetGravity(ToFloat3(stack[argBase]));
                             hasRet = false;
                             break;
+
+                        case BuiltinFunctionId::Matter_Sample: {
+                            const EntityID target = stack[argBase].EntityValue;
+                            const Science::MatterSample* sample = nullptr;
+                            if (IsLiveEntity(target) && ComponentManager::HasComponent<Science::NaturalScienceComponent>(target))
+                            {
+                                const auto& component =
+                                    ComponentManager::GetComponentUnchecked<Science::NaturalScienceComponent>(target);
+                                if (component.Enabled && !component.LaboratoryDisplay)
+                                    sample = Science::MatterSimulation::Sample(target);
+                            }
+                            ret = PackMatterSample(sample);
+                            break;
+                        }
 
                         // Audio::
                         case BuiltinFunctionId::Audio_PlayOneShot:

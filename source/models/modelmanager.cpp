@@ -20,6 +20,7 @@
 #include <cctype>
 #include <filesystem>
 #include <future>
+#include <string_view>
 #include <unordered_set>
 
 namespace
@@ -143,18 +144,23 @@ string MakeModelCacheKey(const char* fileName, bool isConvert)
 
 void ModelManager::PrefetchStaticModels(const vector<pair<string, bool>>& models)
 {
+    // 同一シーン内の重複はファイルシステムに問い合わせる前に除く。
+    // キーは呼び出し中だけ models を参照。変換の有無と最初に出現した順序を保つ。
+    std::unordered_set<std::string_view> seenRaw, seenConverted;
     vector<pair<string, bool>> wanted;
     for (const auto& [path, isConvert] : models)
     {
-        if (path.empty() || m_StaticModelCache.count(MakeModelCacheKey(path.c_str(), isConvert)) ||
+        auto& seen = isConvert ? seenConverted : seenRaw;
+        if (path.empty() || !seen.emplace(path).second ||
             !StaticMeshBake::IsSupportedSource(ModelPathFromUtf8(path.c_str())))
         {
-            continue; // 読み込み済み、またはベイクを使わない形式（.obj / .vgmesh など）
+            continue;
         }
-        if (find(wanted.begin(), wanted.end(), make_pair(path, isConvert)) == wanted.end())
+        if (!m_StaticModelCache.empty() && m_StaticModelCache.contains(MakeModelCacheKey(path.c_str(), isConvert)))
         {
-            wanted.push_back({path, isConvert});
+            continue;
         }
+        wanted.emplace_back(path, isConvert);
     }
     StaticMeshBake::Prefetch(wanted);
 }

@@ -175,6 +175,7 @@ void World::WaitForFrameLimit()
     static HANDLE s_Timer = nullptr;
     static bool s_TimerCreated = false;
     static long long s_NextDeadline = 0;
+    static long long s_PreviousPeriod = 0;
     if (!m_FixedFrameRateEnabled || m_TargetFrameRate <= 0 || m_Frequency == 0)
     {
         s_NextDeadline = 0;
@@ -196,14 +197,12 @@ void World::WaitForFrameLimit()
         static_cast<long long>(static_cast<double>(m_Frequency) / static_cast<double>(m_TargetFrameRate));
     LARGE_INTEGER now;
     QueryPerformanceCounter(&now);
-    if (s_NextDeadline == 0 || now.QuadPart - s_NextDeadline > period)
+    if (s_NextDeadline == 0 || period != s_PreviousPeriod || now.QuadPart - s_NextDeadline >= period)
     {
-        // 初回、または1フレーム以上遅れた場合は基準を取り直す。
-        s_NextDeadline = now.QuadPart + period;
-        if (m_LastTime > 0 && m_LastTime + period > now.QuadPart)
-        {
-            s_NextDeadline = m_LastTime + period;
-        }
+        // 初回・上限変更時・1周期以上の遅れは、フレーム開始からの残り時間だけ待つ。
+        // 既に予算を使い切った場合は、次のフレームの基準を現在時刻に戻す。
+        s_NextDeadline = (std::max)(now.QuadPart, m_LastTime + period);
+        s_PreviousPeriod = period;
     }
 
     const long long spinTicks = m_Frequency * 6 / 10000; // 処理時間の基準値：0.6ミリ秒

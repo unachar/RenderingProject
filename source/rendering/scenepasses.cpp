@@ -435,6 +435,15 @@ void ScenePasses::DrawForwardPlusTransparency()
 
     bool hasTransparentObjects = false;
     bool hasRefractiveObjects = false;
+    auto includeTransparent = [&](const MaterialComponent& material) {
+        hasTransparentObjects = true;
+        // A graph can supply transmission per pixel, even when the scalar is zero.
+        hasRefractiveObjects = material.Transmission > 0.001f || material.GraphProgramID >= 0;
+    };
+
+    // Resolve each shared asset once per scan when possible. Exact keys make collisions
+    // harmless, and no state survives edits, visibility changes or a new frame.
+    std::array<AssetHandle, 64> checkedAssets{};
     for (EntityID entity : World::GetView<MaterialComponent>())
     {
         if (EditorVisibility::IsHidden(entity))
@@ -443,30 +452,49 @@ void ScenePasses::DrawForwardPlusTransparency()
         }
         const bool hasModel = ComponentManager::HasComponent<StaticModelComponent>(entity) ||
                               ComponentManager::HasComponent<AnimationModelComponent>(entity);
-        const bool hasMesh = ComponentManager::HasComponent<MeshComponent>(entity);
-        const bool has3DSprite = ComponentManager::HasComponent<SpriteComponent>(entity) &&
-                                 ComponentManager::GetComponentUnchecked<SpriteComponent>(entity).Is3D;
-        if (!hasModel && !hasMesh && !has3DSprite)
+        if (!hasModel && !ComponentManager::HasComponent<MeshComponent>(entity) &&
+            !(ComponentManager::HasComponent<SpriteComponent>(entity) &&
+              ComponentManager::GetComponentUnchecked<SpriteComponent>(entity).Is3D))
         {
             continue;
         }
         const auto& source = ComponentManager::GetComponentUnchecked<MaterialComponent>(entity);
-        const size_t slotCount = max(size_t(1), source.MaterialSlots.size());
+        const auto& slots = source.MaterialSlots;
+        // Mesh and 3D sprite draws consume only the first binding.
+        const size_t slotCount = hasModel ? slots.size() : (std::min)(size_t(1), slots.size());
+        bool usesLegacy = slots.empty();
         for (size_t slot = 0; slot < slotCount; ++slot)
         {
-            const MaterialComponent& resolved = MaterialManager::Resolve(source, slot);
-            if (!MaterialSystem::IsTransparentMaterial(resolved))
+            const AssetHandle handle = slots[slot];
+            if (!handle)
+            {
+                usesLegacy = true;
+                continue;
+            }
+            auto& checked = checkedAssets[handle % checkedAssets.size()];
+            if (checked == handle)
             {
                 continue;
             }
-            hasTransparentObjects = true;
-            if (resolved.Transmission > 0.001f || resolved.GraphProgramID >= 0)
+            checked = handle;
+            const auto& resolved = MaterialManager::Resolve(source, slot);
+            if (MaterialSystem::IsTransparentMaterial(resolved))
             {
-                hasRefractiveObjects = true;
-                break;
+                includeTransparent(resolved);
+                if (hasRefractiveObjects)
+                {
+                    break;
+                }
             }
         }
-        if (hasTransparentObjects && hasRefractiveObjects)
+        // Zero handles and unassigned trailing submeshes resolve to the entity's
+        // own material, never to a shared asset. Only query the model when needed.
+        if (!hasRefractiveObjects && (usesLegacy || hasModel) && MaterialSystem::IsTransparentMaterial(source) &&
+            (usesLegacy || MaterialManager::SlotCount(entity) > slotCount))
+        {
+            includeTransparent(source);
+        }
+        if (hasRefractiveObjects)
         {
             break;
         }
@@ -512,8 +540,11 @@ void ScenePasses::BeginHdrTransparentPass(bool drawTransparentObjects, bool need
     }
     const D3D12_RESOURCE_STATES depthReadSrvState = static_cast<D3D12_RESOURCE_STATES>(
         D3D12_RESOURCE_STATE_DEPTH_READ | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-    auto depthBarrier = CD3DX12_RESOURCE_BARRIER::Transition(depth, depthState, depthReadSrvState);
-    m_CommandList->ResourceBarrier(1, &depthBarrier);
+    if (depthState != depthReadSrvState)
+    {
+        auto depthBarrier = CD3DX12_RESOURCE_BARRIER::Transition(depth, depthState, depthReadSrvState);
+        m_CommandList->ResourceBarrier(1, &depthBarrier);
+    }
     if (!m_UseLowResDepth)
     {
         m_DepthStencilState = depthReadSrvState;
@@ -527,19 +558,14 @@ void ScenePasses::BeginHdrTransparentPass(bool drawTransparentObjects, bool need
                                       m_Device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV));
     m_IsDeferredGeometryPass = false;
     m_IsSceneColorForwardPass = true;
-    // OIT はシーンの代わりに蓄積値と透過残率のターゲットをバインドし、
-    // レイトレース屈折が必要なフレームだけ不透明シーンもコピーする。
-    bool oitBound = false;
-    if (drawTransparentObjects)
-    {
-        oitBound = TransparencyEffects::BeginTransparentPass(
-            m_CommandList.Get(), GetRenderTarget(RenderTargetType::Scene).Get(),
-            GetRenderTargetRtvHandle(RenderTargetType::Scene), m_TransparentSceneCopy.Get(), dsv, needRefractionCopy);
-    }
-    else
-    {
-        TransparencyEffects::MarkSkippedFrame();
-    }
+    // Deferred leaves the scene bound as a render target. Forward ends the
+    // opaque pass as an SRV; transition only after finding work to submit.
+    const auto sceneState = m_RenderMode == RenderMode::DEFERRED ? D3D12_RESOURCE_STATE_RENDER_TARGET
+                                                                : D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    const bool oitBound = TransparencyEffects::BeginTransparentPass(
+        m_CommandList.Get(), GetRenderTarget(RenderTargetType::Scene).Get(),
+        GetRenderTargetRtvHandle(RenderTargetType::Scene), needRefractionCopy ? m_TransparentSceneCopy.Get() : nullptr,
+        dsv, sceneState, drawTransparentObjects);
     if (!oitBound)
     {
         m_CommandList->OMSetRenderTargets(1, &GetRenderTargetRtvHandle(RenderTargetType::Scene), FALSE, &dsv);
@@ -579,12 +605,20 @@ void ScenePasses::EndHdrTransparentPass(bool runMekakure, bool glassReadActive)
     {
         depth = m_LowResDepthBuffer.Get();
     }
-    auto barrier = CD3DX12_RESOURCE_BARRIER::Transition(
+    D3D12_RESOURCE_BARRIER barriers[2];
+    UINT count = 0;
+    barriers[count++] = CD3DX12_RESOURCE_BARRIER::Transition(
         depth,
         static_cast<D3D12_RESOURCE_STATES>(D3D12_RESOURCE_STATE_DEPTH_READ |
                                            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
         D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-    m_CommandList->ResourceBarrier(1, &barrier);
+    if (m_RenderMode != RenderMode::DEFERRED)
+    {
+        barriers[count++] = CD3DX12_RESOURCE_BARRIER::Transition(GetRenderTarget(RenderTargetType::Scene).Get(),
+                                                                 D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                                                 D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    }
+    m_CommandList->ResourceBarrier(count, barriers);
     if (!m_UseLowResDepth)
     {
         m_DepthStencilState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;

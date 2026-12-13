@@ -515,7 +515,10 @@ void CloudValidation::BeforeFrame(uint64_t frame)
         settings.Enabled = true;
         settings.WindSpeed = 0;
         settings.TemporalAccumulation = false; // フレーム間の完全一致を比べるので、毎フレーム同じ結果にする
-        settings.CastShadows = frame < 360;
+        // 地表の影を固定し、雲間の光芒だけで HDR の散乱光が変わることを検証する。
+        settings.CastShadows = false;
+        settings.ShaftsFollowShadows = false;
+        settings.ShaftContrast = frame < 360 ? 1.0f : 0.0f;
         settings.BottomHeight = 30;
         settings.TopHeight = 42;
         settings.BaseScale = 0.035f;
@@ -624,13 +627,18 @@ void CloudValidation::AfterFrame(uint64_t frame)
                     for (UINT channel = 0; channel < 3; ++channel)
                     {
                         const float actual = RenderCapture::HalfToFloat(pixels[x * 4 + channel]);
-                        finite &= std::isfinite(actual) && actual >= 0;
-                        skyDifference += fabs(actual - RenderCapture::HalfToFloat(reference[x * 4 + channel]));
+                        const float shadowed = RenderCapture::HalfToFloat(reference[x * 4 + channel]);
+                        finite &= std::isfinite(actual) && actual >= 0 && std::isfinite(shadowed) && shadowed >= 0;
+                        skyDifference += actual - shadowed;
                     }
                 }
             }
             Check(finite && skyPixels > 0 && skyDifference / (std::max)(skyPixels, 1u) > 0.00001,
-                  "cloud shadows modulate visible shafts against the physical sky");
+                  "cloud shafts attenuate HDR sky even without surface cloud shadows");
+        }
+        else
+        {
+            Check(false, "matching HDR sky reference for independent cloud shafts");
         }
         Check(RenderCapture::SaveScenePng(frame == 359 ? L"bin/validation/cloud-shafts-shadowed.png"
                                                        : L"bin/validation/cloud-shafts-unshadowed.png"),

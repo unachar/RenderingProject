@@ -78,12 +78,17 @@ class GraphicsDevice : protected RendererState
 
     static UINT64 GetPendingSubmissionFence()
     {
-        return m_CurrentFenceValue + 1;
+        return m_QueueTimeline.PendingSubmission();
     }
 
     static UINT64 GetCompletedFence()
     {
-        return m_Fence ? m_Fence->GetCompletedValue() : 0;
+        return m_QueueTimeline.CompletedSubmission();
+    }
+
+    static UINT64 GetIdleSignalCount()
+    {
+        return m_QueueTimeline.DrainCount();
     }
 
     static ID3D12Resource* GetBackBuffer(UINT index)

@@ -3922,7 +3922,7 @@ DiffPair_float_0 s_fwd_ProceduralTexture_GeometricMask_0(ProceduralTexture_Param
     return _S968;
 }
 
-DiffPair_float_0 s_fwd_ProceduralTexture_Scalar_0(ProceduralTexture_Parameters_0 params_2, DiffPair_vectorx3Cfloatx2C2x3E_0 dpuv_1, float derivativeFootprint_2)
+DiffPair_float_0 s_fwd_ProceduralTexture_EvaluateScalar_0(ProceduralTexture_Parameters_0 params_2, DiffPair_vectorx3Cfloatx2C2x3E_0 dpuv_1, float valueFootprint_0, float derivativeFootprint_2)
 {
     float3 p_1 = float3(dpuv_1.primal_0, 0.0f);
     float3 s_diff_p_0 = float3(dpuv_1.differential_0, 0.0f);
@@ -4091,7 +4091,7 @@ DiffPair_float_0 s_fwd_ProceduralTexture_Scalar_0(ProceduralTexture_Parameters_0
             s_diff_position_2 = s_diff_p_0;
         }
         DiffPair_vectorx3Cfloatx2C3x3E_0 _S984 = { position_6, s_diff_position_2 };
-        DiffPair_float_0 _S985 = s_fwd_TextureNoise_Noise_0(_S984, basis_12, fractal_2, seed_20, _S972, 0.0f, derivativeFootprint_2 * positionScale_0);
+        DiffPair_float_0 _S985 = s_fwd_TextureNoise_Noise_0(_S984, basis_12, fractal_2, seed_20, _S972, valueFootprint_0 * positionScale_0, derivativeFootprint_2 * positionScale_0);
         noiseValues_0[sampleIndex_2] = _S985.primal_0;
         s_diff_noiseValues_0[sampleIndex_2] = _S985.differential_0;
         sampleIndex_2 = sampleIndex_2 + int(1);
@@ -4291,44 +4291,52 @@ DiffPair_float_0 s_fwd_ProceduralTexture_Scalar_0(ProceduralTexture_Parameters_0
     return _S1061;
 }
 
-float3 ProceduralTextureValueGradient_0(ProceduralTexture_Parameters_0 params_3, float2 uv_1, float2 footprint_4)
+DiffPair_float_0 s_fwd_ProceduralTexture_Scalar_0(ProceduralTexture_Parameters_0 params_3, DiffPair_vectorx3Cfloatx2C2x3E_0 dpuv_2, float derivativeFootprint_3)
 {
-    bool _S1062;
-    if((params_3.Kind_0) == 0U)
+    DiffPair_vectorx3Cfloatx2C2x3E_0 _S1062 = { dpuv_2.primal_0, dpuv_2.differential_0 };
+    DiffPair_float_0 _S1063 = s_fwd_ProceduralTexture_EvaluateScalar_0(params_3, _S1062, 0.0f, derivativeFootprint_3);
+    DiffPair_float_0 _S1064 = { _S1063.primal_0, _S1063.differential_0 };
+    return _S1064;
+}
+
+float3 ProceduralTextureValueGradient_0(ProceduralTexture_Parameters_0 params_4, float2 uv_1, float2 footprint_4)
+{
+    bool _S1065;
+    if((params_4.Kind_0) == 0U)
     {
-        if((params_3.BasisType_0) == 0U)
+        if((params_4.BasisType_0) == 0U)
         {
-            _S1062 = true;
+            _S1065 = true;
         }
         else
         {
-            _S1062 = (params_3.BasisType_0) == 1U;
+            _S1065 = (params_4.BasisType_0) == 1U;
         }
     }
     else
     {
-        _S1062 = false;
+        _S1065 = false;
     }
-    if(_S1062)
+    if(_S1065)
     {
-        if((params_3.Fractal_0) == 6U)
+        if((params_4.Fractal_0) == 6U)
         {
-            _S1062 = true;
+            _S1065 = true;
         }
         else
         {
-            _S1062 = (params_3.Fractal_0) == 0U;
+            _S1065 = (params_4.Fractal_0) == 0U;
         }
     }
     else
     {
-        _S1062 = false;
+        _S1065 = false;
     }
     [branch]
-    if(_S1062)
+    if(_S1065)
     {
-        float3 _S1063 = LatticeTextureValueGradient_0(params_3, uv_1, footprint_4);
-        return _S1063;
+        float3 _S1066 = LatticeTextureValueGradient_0(params_4, uv_1, footprint_4);
+        return _S1066;
     }
     float3 result_1 = float3((int3)int(0));
     int axis_0 = int(0);
@@ -4342,9 +4350,9 @@ float3 ProceduralTextureValueGradient_0(ProceduralTexture_Parameters_0 params_3,
         {
             break;
         }
-        bool _S1064 = axis_0 == int(0);
+        bool _S1067 = axis_0 == int(0);
         float2 direction_0;
-        if(_S1064)
+        if(_S1067)
         {
             direction_0 = float2(1.0f, 0.0f);
         }
@@ -4353,7 +4361,7 @@ float3 ProceduralTextureValueGradient_0(ProceduralTexture_Parameters_0 params_3,
             direction_0 = float2(0.0f, 1.0f);
         }
         float halfStep_0;
-        if(_S1064)
+        if(_S1067)
         {
             halfStep_0 = footprint_4.x;
         }
@@ -4362,8 +4370,8 @@ float3 ProceduralTextureValueGradient_0(ProceduralTexture_Parameters_0 params_3,
             halfStep_0 = footprint_4.y;
         }
         NoiseSecantHalfStep_0 = halfStep_0;
-        DiffPair_vectorx3Cfloatx2C2x3E_0 _S1065 = { uv_1, direction_0 };
-        DiffPair_float_0 evaluated_0 = s_fwd_ProceduralTexture_Scalar_0(params_3, _S1065, halfStep_0);
+        DiffPair_vectorx3Cfloatx2C2x3E_0 _S1068 = { uv_1, direction_0 };
+        DiffPair_float_0 evaluated_0 = s_fwd_ProceduralTexture_Scalar_0(params_4, _S1068, halfStep_0);
         result_1[int(0)] = evaluated_0.primal_0;
         result_1[int(1) + axis_0] = evaluated_0.differential_0;
         axis_0 = axis_0 + int(1);

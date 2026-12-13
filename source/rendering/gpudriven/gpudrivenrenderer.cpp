@@ -39,6 +39,7 @@
 #include "cpuculling.h"
 #include "lightingresources.h"
 #include "materialgraphshader.h"
+#include <future>
 #include <unordered_set>
 #include <unordered_map>
 
@@ -51,6 +52,14 @@ namespace
         GpuSceneBuffer Visible, Count, Commands;
         ComPtr<ID3D12Resource> Feedback;
         uint64_t FeedbackFence = 0;
+    };
+
+    struct DisplayDetailBuild
+    {
+        ComPtr<ID3D12Device> Device;
+        ComPtr<ID3D12RootSignature> OpaqueRoot;
+        bool Raster = false;
+        ComPtr<ID3D12PipelineState> Main, Mask, ComputeMask;
     };
 
     struct State
@@ -73,7 +82,8 @@ namespace
         vector<StaticModelVertex> CpuVertices;
         vector<uint32_t> CpuIndices;
         vector<GPUDrivenGeometryData> CpuGeometry;
-        vector<uint32_t> NewVertices, NewIndices, NewGeometry;
+        GpuSceneUploadRanges NewVertices, NewIndices;
+        vector<uint32_t> NewGeometry;
         unordered_map<uint64_t, vector<uint32_t>> GeometryMeshIDs;
         unordered_map<uint32_t, vector<uint32_t>> EntityTextures;
         unordered_map<uint32_t, uint32_t> TextureUsers;
@@ -90,6 +100,9 @@ namespace
         GPUDrivenRenderer::OverflowStatistics Overflow;
         uint64_t LatestFeedbackFence = 0;
         // 表示解像度のマテリアル再評価（ResolveDisplayMaterialDetail）。初回の使用時にコンパイルする。
+        // Only one cold DXC/driver job at a time: the two variants can each
+        // need several GiB. Its lifetime is the device, not the current scene.
+        std::future<DisplayDetailBuild> PendingDisplayDetail;
         ComPtr<ID3D12PipelineState> DisplayDetailPSO;
         bool DisplayDetailCompileAttempted = false;
         // ラスター版：深度マスク（全画面 / SM 6.10 深度 UAV コンピュート）と、描き直した三角形 ID を読む合成。三角形 ID は VisibilityPSO で描く
@@ -446,14 +459,8 @@ void GPUDrivenRenderer::RegisterGeometry(uint32_t meshID, const StaticMeshData& 
     {
         state.CpuGeometry.resize(size_t(meshID) + 1);
     }
-    for (uint32_t i = 0; i < mesh.VertexCount; ++i)
-    {
-        state.NewVertices.push_back(static_cast<uint32_t>(state.CpuVertices.size()) + i);
-    }
-    for (uint32_t i = 0; i < mesh.IndexCount; ++i)
-    {
-        state.NewIndices.push_back(static_cast<uint32_t>(state.CpuIndices.size()) + i);
-    }
+    state.NewVertices.Add(static_cast<uint32_t>(geometry.BaseVertex), mesh.VertexCount);
+    state.NewIndices.Add(geometry.StartIndex, mesh.IndexCount);
     state.CpuVertices.insert(state.CpuVertices.end(), mesh.CpuVertices.begin(), mesh.CpuVertices.end());
     state.CpuIndices.insert(state.CpuIndices.end(), mesh.CpuIndices.begin(), mesh.CpuIndices.end());
     state.CpuGeometry[meshID] = geometry;
@@ -532,14 +539,8 @@ void GPUDrivenRenderer::RegisterPrimitiveGeometry(uint32_t meshID, const StaticM
         copy(mesh.CpuVertices.begin(), mesh.CpuVertices.end(), state.CpuVertices.begin() + range.FirstVertex);
     }
     copy(indices.begin(), indices.end(), state.CpuIndices.begin() + range.FirstIndex);
-    for (uint32_t i = 0; i < vertexCount; ++i)
-    {
-        state.NewVertices.push_back(range.FirstVertex + i);
-    }
-    for (uint32_t i = 0; i < indexCount; ++i)
-    {
-        state.NewIndices.push_back(range.FirstIndex + i);
-    }
+    state.NewVertices.Add(range.FirstVertex, vertexCount);
+    state.NewIndices.Add(range.FirstIndex, indexCount);
     if (state.CpuGeometry.size() <= meshID)
     {
         state.CpuGeometry.resize(size_t(meshID) + 1);
@@ -602,10 +603,7 @@ void GPUDrivenRenderer::RegisterLODGeometry(uint32_t meshID, uint32_t baseMeshID
         state.CpuGeometry.resize(size_t(meshID) + 1);
     }
     state.CpuGeometry[meshID] = {reservation.StartIndex, reservation.IndexCount, base.BaseVertex, 1};
-    for (uint32_t i = 0; i < indices.size(); ++i)
-    {
-        state.NewIndices.push_back(static_cast<uint32_t>(state.CpuIndices.size()) + i);
-    }
+    state.NewIndices.Add(reservation.StartIndex, reservation.IndexCount);
     state.CpuIndices.insert(state.CpuIndices.end(), indices.begin(), indices.end());
     state.NewGeometry.push_back(meshID);
     if (meshlets)
@@ -654,10 +652,7 @@ void GPUDrivenRenderer::UpdateGeometry(const StaticMeshData& mesh)
             throw runtime_error("GPU driven geometry update exceeds registered range");
         }
         copy(mesh.CpuVertices.begin(), mesh.CpuVertices.end(), state.CpuVertices.begin() + first);
-        for (uint32_t i = 0; i < mesh.CpuVertices.size(); ++i)
-        {
-            state.NewVertices.push_back(static_cast<uint32_t>(first) + i);
-        }
+        state.NewVertices.Add(static_cast<uint32_t>(first), static_cast<uint32_t>(mesh.CpuVertices.size()));
     }
 }
 
@@ -918,17 +913,15 @@ void GPUDrivenRenderer::Prepare(RenderGraph& graph, RenderGraph::ResourceHandle 
             return;
         }
     }
-    const uint64_t vertexBytes =
-        state.Vertices.Stage(device, frameIndex, state.CpuVertices.data(),
-                             static_cast<uint32_t>(state.CpuVertices.size()), state.NewVertices);
-    const uint64_t indexBytes = state.Indices.Stage(device, frameIndex, state.CpuIndices.data(),
-                                                    static_cast<uint32_t>(state.CpuIndices.size()), state.NewIndices);
+    const uint64_t vertexBytes = state.Vertices.StageRanges(
+        device, frameIndex, state.CpuVertices.data(), static_cast<uint32_t>(state.CpuVertices.size()),
+        state.NewVertices.View());
+    const uint64_t indexBytes = state.Indices.StageRanges(
+        device, frameIndex, state.CpuIndices.data(), static_cast<uint32_t>(state.CpuIndices.size()),
+        state.NewIndices.View());
     const uint64_t meshBytes =
         state.Geometry.Stage(device, frameIndex, state.CpuGeometry.data(), meshes, state.NewGeometry);
     state.LastGeometryUploadBytes = vertexBytes + indexBytes;
-    state.NewVertices.clear();
-    state.NewIndices.clear();
-    state.NewGeometry.clear();
     const auto vertices =
         Import(graph, "Global Static Vertices", state.Vertices, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
     const auto indices = Import(graph, "Global Static Indices", state.Indices, D3D12_RESOURCE_STATE_INDEX_BUFFER);
@@ -961,6 +954,10 @@ void GPUDrivenRenderer::Prepare(RenderGraph& graph, RenderGraph::ResourceHandle 
                 data.Vertices.Copy(list, frameIndex);
                 data.Indices.Copy(list, frameIndex);
                 data.Geometry.Copy(list, frameIndex);
+                // Keep pending changes if graph preparation or compilation fails before recording.
+                data.NewVertices.Clear();
+                data.NewIndices.Clear();
+                data.NewGeometry.clear();
             });
     }
     graph.AddPass(
@@ -1601,6 +1598,13 @@ void GPUDrivenRenderer::SetEnabled(bool enabled)
 
 void GPUDrivenRenderer::Shutdown()
 {
+    // Full device teardown only. Finish before the shared PSO cache and DXC
+    // settings are released. Scene changes and resizes never wait here.
+    auto& pending = Data().PendingDisplayDetail;
+    if (pending.valid())
+    {
+        pending.wait();
+    }
     MeshShaderRenderer::Shutdown();
     GPUVisibility::Shutdown();
     Data() = {};
@@ -1935,8 +1939,7 @@ namespace
     }
 
     // マテリアルグラフの微分（fwidth など）とクアッド演算をコンピュートで使うので SM 6.6
-    bool CreateDisplayDetailComputePso(State& data, const D3D_SHADER_MACRO* defines,
-                                       ComPtr<ID3D12PipelineState>& pipeline)
+    bool CreateDisplayDetailComputePso(DisplayDetailBuild& build, const D3D_SHADER_MACRO* defines)
     {
         ComPtr<ID3DBlob> code;
         if (!CompileDisplayDetailShader(kDisplayDetailComputeShader, "main", "cs_6_6", defines, code))
@@ -1944,66 +1947,39 @@ namespace
             return false;
         }
         D3D12_COMPUTE_PIPELINE_STATE_DESC description{};
-        description.pRootSignature = data.OpaqueRoot.Get();
+        description.pRootSignature = build.OpaqueRoot.Get();
         description.CS = {code->GetBufferPointer(), code->GetBufferSize()};
-        if (FAILED(PersistentPsoCache::Compute(GraphicsDevice::GetDevice(), description, pipeline)) || !pipeline)
+        if (FAILED(PersistentPsoCache::Compute(build.Device.Get(), description, build.Main)) || !build.Main)
         {
-            pipeline.Reset();
+            build.Main.Reset();
             return false;
         }
         return true;
     }
 
-    // Visibility 版（コンピュート G-buffer のフレーム）
-    bool EnsureDisplayDetailPipeline(State& data)
+    // No ECS, descriptors or command lists on this worker. The device,
+    // signature and feature bits stay fixed even if the scene is replaced.
+    DisplayDetailBuild BuildDisplayDetail(DisplayDetailBuild build, RenderFeature::Capabilities caps)
     {
-        if (data.DisplayDetailPSO || data.DisplayDetailCompileAttempted)
+        auto* device = build.Device.Get();
+        if (!build.Raster)
         {
-            return data.DisplayDetailPSO != nullptr;
-        }
-        data.DisplayDetailCompileAttempted = true;
-        auto* device = GraphicsDevice::GetDevice();
-        if (!device || !data.OpaqueRoot || !SupportsDisplayDetailLoads(device))
-        {
-            return false;
-        }
-        if (!CreateDisplayDetailComputePso(data, nullptr, data.DisplayDetailPSO))
-        {
-            WriteGraphicsLog("Display material detail: PSO creation failed\n");
-            return false;
-        }
-        WriteGraphicsLog("Display material detail: pipeline ready\n");
-        return true;
-    }
-
-    // ラスター版（ラスター G-buffer のフレーム）：深度マスクと合成。三角形 ID は既存の VisibilityPSO で描く
-    bool EnsureDisplayDetailRasterPipelines(State& data)
-    {
-        if (data.DisplayDetailRasterCompileAttempted)
-        {
-            return data.DisplayDetailRasterPSO && data.DisplayDetailMaskPSO;
-        }
-        data.DisplayDetailRasterCompileAttempted = true;
-        auto* device = GraphicsDevice::GetDevice();
-        if (!device || !data.OpaqueRoot || !data.VisibilityPSO || !data.Signature ||
-            !SupportsDisplayDetailLoads(device))
-        {
-            WriteGraphicsLog("Display material detail (raster): prerequisites unavailable; disabled\n");
-            return false;
+            CreateDisplayDetailComputePso(build, nullptr);
+            return build;
         }
         const D3D_SHADER_MACRO rasterDefines[] = {{"DISPLAY_DETAIL_RASTER_IDS", "1"}, {nullptr, nullptr}};
         ComPtr<ID3DBlob> vertexShader, pixelShader;
-        if (!CreateDisplayDetailComputePso(data, rasterDefines, data.DisplayDetailRasterPSO) ||
+        if (!CreateDisplayDetailComputePso(build, rasterDefines) ||
             !CompileDisplayDetailShader(kDisplayDetailMaskShader, "FullscreenVS", "vs_6_6", nullptr, vertexShader) ||
             !CompileDisplayDetailShader(kDisplayDetailMaskShader, "MaskPS", "ps_6_6", nullptr, pixelShader))
         {
-            data.DisplayDetailRasterPSO.Reset();
+            build.Main.Reset();
             WriteGraphicsLog("Display material detail (raster): PSO creation failed\n");
-            return false;
+            return build;
         }
         // 全画面三角形で深度だけを書く（色は書かない）。比較は常に通す
         D3D12_GRAPHICS_PIPELINE_STATE_DESC mask{};
-        mask.pRootSignature = data.OpaqueRoot.Get();
+        mask.pRootSignature = build.OpaqueRoot.Get();
         mask.VS = {vertexShader->GetBufferPointer(), vertexShader->GetBufferSize()};
         mask.PS = {pixelShader->GetBufferPointer(), pixelShader->GetBufferSize()};
         mask.RasterizerState = CD3DX12_RASTERIZER_DESC(D3D12_DEFAULT);
@@ -2016,15 +1992,14 @@ namespace
         mask.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
         mask.NumRenderTargets = 0;
         mask.DSVFormat = DXGI_FORMAT_D32_FLOAT;
-        if (FAILED(PersistentPsoCache::Graphics(device, mask, data.DisplayDetailMaskPSO)) || !data.DisplayDetailMaskPSO)
+        if (FAILED(PersistentPsoCache::Graphics(device, mask, build.Mask)) || !build.Mask)
         {
-            data.DisplayDetailRasterPSO.Reset();
-            data.DisplayDetailMaskPSO.Reset();
+            build.Main.Reset();
+            build.Mask.Reset();
             WriteGraphicsLog("Display material detail (raster): mask PSO creation failed\n");
-            return false;
+            return build;
         }
         // SM 6.10 UAVs of Depth 対応時は深度バッファへ直接書き込むコンピュート版マスクも構築する。
-        const auto& caps = GraphicsDevice::GetFeatureCapabilities();
         if (caps.UavOfDepthStencil)
         {
             ComPtr<ID3DBlob> maskComputeShader;
@@ -2034,19 +2009,24 @@ namespace
                 maskComputeShader)
             {
                 D3D12_COMPUTE_PIPELINE_STATE_DESC computeMask{};
-                computeMask.pRootSignature = data.OpaqueRoot.Get();
+                computeMask.pRootSignature = build.OpaqueRoot.Get();
                 computeMask.CS = {maskComputeShader->GetBufferPointer(), maskComputeShader->GetBufferSize()};
-                if (SUCCEEDED(PersistentPsoCache::Compute(device, computeMask, data.DisplayDetailMaskComputePSO)) &&
-                    data.DisplayDetailMaskComputePSO)
+                if (SUCCEEDED(PersistentPsoCache::Compute(device, computeMask, build.ComputeMask)) &&
+                    build.ComputeMask)
                 {
                     WriteGraphicsLog("Display material detail: UAV of Depth compute mask ready (%s)\n", computeTarget);
                 }
                 else
                 {
-                    data.DisplayDetailMaskComputePSO.Reset();
+                    build.ComputeMask.Reset();
                 }
             }
         }
+        return build;
+    }
+
+    void InstallDisplayDetailRasterFactory(State& data)
+    {
         // 時間で動くマテリアルごとの専用版（MaterialGraphSpecialization がグラフを固定してコンパイルする）。
         // 合成の費用の大半はマテリアルグラフのインタープリターなので、専用版があるマテリアルはそちらで評価する
         ComPtr<ID3D12RootSignature> root = data.OpaqueRoot;
@@ -2062,8 +2042,87 @@ namespace
                 description.CS = {compute->GetBufferPointer(), compute->GetBufferSize()};
                 return PersistentPsoCache::Compute(GraphicsDevice::GetDevice(), description, output);
             });
-        WriteGraphicsLog("Display material detail (raster): pipeline ready\n");
-        return true;
+    }
+
+    bool EnsureDisplayDetailPipeline(State& data, bool raster)
+    {
+        auto ready = [&]() {
+            return raster ? data.DisplayDetailRasterPSO && data.DisplayDetailMaskPSO : data.DisplayDetailPSO != nullptr;
+        };
+        if (ready())
+        {
+            return true;
+        }
+
+        auto& pending = data.PendingDisplayDetail;
+        if (pending.valid())
+        {
+            if (pending.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
+            {
+                return false; // The existing TSR output is already complete.
+            }
+            try
+            {
+                auto build = pending.get();
+                if (build.Device.Get() != GraphicsDevice::GetDevice() || build.OpaqueRoot.Get() != data.OpaqueRoot.Get())
+                {
+                    // Do not install a result built for an old device or layout.
+                    (build.Raster ? data.DisplayDetailRasterCompileAttempted : data.DisplayDetailCompileAttempted) = false;
+                }
+                else if (!build.Main || (build.Raster && !build.Mask))
+                {
+                    WriteGraphicsLog("Display material detail: build failed, using regular TSR\n");
+                }
+                else if (build.Raster)
+                {
+                    data.DisplayDetailRasterPSO = std::move(build.Main);
+                    data.DisplayDetailMaskPSO = std::move(build.Mask);
+                    data.DisplayDetailMaskComputePSO = std::move(build.ComputeMask);
+                    InstallDisplayDetailRasterFactory(data);
+                    WriteGraphicsLog("Display material detail (raster): pipeline ready\n");
+                }
+                else
+                {
+                    data.DisplayDetailPSO = std::move(build.Main);
+                    WriteGraphicsLog("Display material detail: pipeline ready\n");
+                }
+            }
+            catch (...)
+            {
+                WriteGraphicsLog("Display material detail: worker failed, using regular TSR\n");
+            }
+            if (ready())
+            {
+                return true;
+            }
+        }
+
+        bool& attempted = raster ? data.DisplayDetailRasterCompileAttempted : data.DisplayDetailCompileAttempted;
+        if (attempted)
+        {
+            return false;
+        }
+        attempted = true;
+        auto* device = GraphicsDevice::GetDevice();
+        if (!device || !data.OpaqueRoot || (raster && (!data.VisibilityPSO || !data.Signature)) ||
+            !SupportsDisplayDetailLoads(device))
+        {
+            return false;
+        }
+        try
+        {
+            DisplayDetailBuild build;
+            build.Device = device;
+            build.OpaqueRoot = data.OpaqueRoot;
+            build.Raster = raster;
+            pending = std::async(std::launch::async, BuildDisplayDetail, std::move(build),
+                                 GraphicsDevice::GetFeatureCapabilities());
+        }
+        catch (...)
+        {
+            WriteGraphicsLog("Display material detail: worker unavailable, using regular TSR\n");
+        }
+        return false;
     }
 
     // ラスター版の描き先（表示解像度の三角形 ID と深度）。大きさが変わったときだけ作り直す
@@ -2447,7 +2506,10 @@ bool GPUDrivenRenderer::ResolveDisplayMaterialDetail(ID3D12GraphicsCommandList* 
     // このフレームに Visibility 解決が走っていなければ、Visibility バッファの三角形 ID は古いので使わない。
     const bool resolvedThisFrame = data.VisibilityResolvedThisFrame;
     data.VisibilityResolvedThisFrame = false;
-    if (!commands || !data.Active || inputs.Strength <= 0.0f || !inputs.Output || !inputs.TsrHistory ||
+    // Slot capacity survives scene changes. With no live instances there are no
+    // triangle IDs for either detail path, so preserve the regular TSR output.
+    if (!commands || !data.Active || GpuScene::Statistics().ActiveInstances == 0 ||
+        inputs.Strength <= 0.0f || !inputs.Output || !inputs.TsrHistory ||
         !inputs.TsrDetailHistory || !inputs.TsrPreviousHistory || !inputs.InternalBaseColor || !inputs.InternalEmission ||
         !inputs.InternalNormal || !inputs.InternalMaterial || !inputs.SceneLighting || !inputs.InternalDisplayColor)
     {
@@ -2462,8 +2524,8 @@ bool GPUDrivenRenderer::ResolveDisplayMaterialDetail(ID3D12GraphicsCommandList* 
     {
         return false;
     }
-    if (resolvedThisFrame ? (!inputs.Visibility || !EnsureDisplayDetailPipeline(data))
-                          : (!inputs.InternalDepth || !EnsureDisplayDetailRasterPipelines(data)))
+    if ((resolvedThisFrame ? !inputs.Visibility : !inputs.InternalDepth) ||
+        !EnsureDisplayDetailPipeline(data, !resolvedThisFrame))
     {
         return false;
     }

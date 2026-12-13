@@ -1,5 +1,6 @@
 ﻿#pragma once
 #include "../assets/materialgraph.h"
+#include "niagaramatter.h"
 #include <DirectXMath.h>
 #include <array>
 #include <cstdint>
@@ -66,6 +67,7 @@ namespace Niagara
         SkeletalMeshLocation,
         ImpactSplitBurst,
         SceneDepthCollision,
+        MatterSpawnRate,
         Count
     };
     enum class Attribute
@@ -176,6 +178,7 @@ namespace Niagara
     {
       public:
         void Reset(const System& system);
+        void SetMatterInput(const MatterSpawn::Input& input) { m_MatterInput = input; }
         void SetSceneDepth(const SceneDepthSnapshot* depth) { m_SceneDepth = depth; }
         void SetStaticSpawnSurface(const std::vector<SpawnTriangle>* triangles) { m_StaticSpawnSurface = triangles; }
         void SetSkeletalSpawnPoints(const std::vector<DirectX::XMFLOAT3>* points) { m_SkeletalSpawnPoints = points; }
@@ -253,6 +256,7 @@ namespace Niagara
         double m_Accumulator = 0;
         std::string m_Diagnostic;
         bool m_Failed = false;
+        MatterSpawn::Input m_MatterInput{};
         const SceneDepthSnapshot* m_SceneDepth = nullptr;
         const std::vector<SpawnTriangle>* m_StaticSpawnSurface = nullptr;
         const std::vector<DirectX::XMFLOAT3>* m_SkeletalSpawnPoints = nullptr;

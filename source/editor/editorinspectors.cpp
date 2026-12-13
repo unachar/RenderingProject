@@ -40,8 +40,10 @@
 #include <unordered_map>
 #include <sstream>
 #include <iomanip>
+#include <string_view>
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <DirectXCollision.h>
 #include <ImGuizmo.h>
 #include "postprocessmaterial.h"
@@ -2785,6 +2787,47 @@ bool ImGuiManager::DrawRemovableComponentHeader(EntityID entity, ComponentType t
     return expanded;
 }
 
+// 幅が足りないときは 4 → 2 → 1 列。テーブルを使わず、既存のボタン ID と操作順を保つ。
+static int DrawInspectorButtonRow(const char* const* labels, int count)
+{
+    IM_ASSERT(count > 0);
+    const float available = ImGui::GetContentRegionAvail().x;
+    const auto& style = ImGui::GetStyle();
+    const float gap = style.ItemSpacing.x;
+    float required = 0.0f;
+    for (int i = 0; i < count; ++i)
+    {
+        const float textWidth = ImGui::CalcTextSize(labels[i], nullptr, true).x;
+        required = std::max(required, textWidth + style.FramePadding.x * 2.0f);
+    }
+    int columns = count;
+    while (columns > 1 && required * columns + gap * (columns - 1) > available)
+    {
+        columns /= 2;
+    }
+    const float width = std::floor((available - gap * (columns - 1)) / columns);
+    int pressed = -1;
+    for (int i = 0; i < count; ++i)
+    {
+        if (i % columns != 0)
+        {
+            ImGui::SameLine();
+        }
+        const bool last = i % columns == columns - 1;
+        if (ImGui::Button(labels[i], ImVec2(last ? -FLT_MIN : width, 0.0f)))
+        {
+            pressed = i;
+        }
+        if (required > available && ImGui::IsItemHovered())
+        {
+            const std::string_view label(labels[i]);
+            const auto visible = label.substr(0, label.find("##"));
+            ImGui::SetTooltip("%.*s", static_cast<int>(visible.size()), visible.data());
+        }
+    }
+    return pressed;
+}
+
 void ImGuiManager::DrawComponentInspector(EntityID entity)
 {
     DrawNaturalScienceInspector(entity);
@@ -2914,35 +2957,9 @@ void ImGuiManager::DrawComponentInspector(EntityID entity)
         bool changed = false;
         const bool isEditorCamera = entity == Camera::GetEditorCameraEntity();
         const bool isActive = entity == Camera::GetCameraEntity();
-        ImVec4 statusColor;
-        if (isActive)
-        {
-            statusColor = ImVec4(0.25f, 0.9f, 0.4f, 1.0f);
-        }
-        else
-        {
-            statusColor = ImVec4(0.65f, 0.65f, 0.65f, 1.0f);
-        }
-        const char* statusText6;
-        if (isActive)
-        {
-            statusText6 = "現在の描画カメラ";
-        }
-        else
-        {
-            statusText6 = "非アクティブ";
-        }
-        ImGui::TextColored(statusColor, statusText6);
-        const char* statusText7;
-        if (isEditorCamera)
-        {
-            statusText7 = "種類: EditorCamera";
-        }
-        else
-        {
-            statusText7 = "種類: GameCamera";
-        }
-        ImGui::TextUnformatted(statusText7);
+        ImGui::TextColored(isActive ? EditorPreferences::Success() : EditorPreferences::TextDim(), "%s",
+                           isActive ? "現在の描画カメラ" : "非アクティブ");
+        ImGui::TextUnformatted(isEditorCamera ? "種類: EditorCamera" : "種類: GameCamera");
 
         if (!isEditorCamera)
         {
@@ -2956,7 +2973,7 @@ void ImGuiManager::DrawComponentInspector(EntityID entity)
             }
             else
             {
-                ImGui::TextColored(ImVec4(0.25f, 0.9f, 0.4f, 1.0f), "Main GameCamera");
+                ImGui::TextColored(EditorPreferences::Success(), "Main GameCamera");
             }
             changed |= ImGui::InputInt(EditorProps::RowLabel("優先度").c_str(), &camera.Priority);
 
@@ -2970,8 +2987,13 @@ void ImGuiManager::DrawComponentInspector(EntityID entity)
                 camera.Animation.Error.clear();
                 changed = true;
             }
-            ImGui::SameLine();
-            if (ImGui::SmallButton("参照##CameraVmd"))
+            if (!camera.Animation.Path.empty() && !ImGui::IsItemActive())
+            {
+                ImGui::SetItemTooltip("%s", camera.Animation.Path.c_str());
+            }
+            const char* vmdActions[] = {"参照##CameraVmd", "解除##CameraVmd"};
+            const int vmdAction = DrawInspectorButtonRow(vmdActions, camera.Animation.Path.empty() ? 1 : 2);
+            if (vmdAction == 0)
             {
                 filesystem::path path;
                 if (ProceduralIO::OpenFileDialog(L"カメラモーション (*.vmd)\0*.vmd\0", path))
@@ -2981,15 +3003,11 @@ void ImGuiManager::DrawComponentInspector(EntityID entity)
                     changed = true;
                 }
             }
-            if (!camera.Animation.Path.empty())
+            if (vmdAction == 1)
             {
-                ImGui::SameLine();
-                if (ImGui::SmallButton("解除##CameraVmd"))
-                {
-                    camera.Animation.Path.clear();
-                    camera.Animation.Error.clear();
-                    changed = true;
-                }
+                camera.Animation.Path.clear();
+                camera.Animation.Error.clear();
+                changed = true;
             }
             changed |= EditorProps::Checkbox("再生開始時にVMDを再生", &camera.Animation.PlayOnStart);
             changed |= EditorProps::Checkbox("カメラVMDをループ", &camera.Animation.Loop);
@@ -2999,7 +3017,9 @@ void ImGuiManager::DrawComponentInspector(EntityID entity)
             camera.Animation.Speed = max(0.0f, camera.Animation.Speed);
             camera.Animation.Scale = max(0.001f, camera.Animation.Scale);
             ImGui::EndDisabled();
+            ImGui::PushTextWrapPos(0.0f);
             ImGui::TextDisabled("再生開始時のメインGameCameraに適用します。");
+            ImGui::PopTextWrapPos();
             if (!camera.Animation.Error.empty())
             {
                 ImGui::TextWrapped("%s", camera.Animation.Error.c_str());
@@ -3981,26 +4001,8 @@ void ImGuiManager::DrawComponentInspector(EntityID entity)
         if (PhysicsSystem* physicsSystem = SystemManager::GetSystem<PhysicsSystem>())
         {
             const bool available = physicsSystem->IsBackendAvailable(physics.UsePhysicsEngine);
-            ImGui::SameLine();
-            ImVec4 statusColorValue;
-            if (available)
-            {
-                statusColorValue = ImVec4(0.30f, 0.85f, 0.45f, 1.0f);
-            }
-            else
-            {
-                statusColorValue = ImVec4(0.95f, 0.35f, 0.30f, 1.0f);
-            }
-            const char* statusText9;
-            if (available)
-            {
-                statusText9 = "利用可能";
-            }
-            else
-            {
-                statusText9 = "初期化失敗";
-            }
-            ImGui::TextColored(statusColorValue, statusText9);
+            ImGui::TextColored(available ? EditorPreferences::Success() : EditorPreferences::Error(), "%s",
+                               available ? "利用可能" : "初期化失敗");
         }
 
         ImGui::SeparatorText("剛体");
@@ -4020,25 +4022,24 @@ void ImGuiManager::DrawComponentInspector(EntityID entity)
             }
             changed = true;
         };
-        if (ImGui::Button("床"))
+        const char* presets[] = {"床", "壁", "障害物", "Mesh障害物"};
+        const int preset = DrawInspectorButtonRow(presets, IM_ARRAYSIZE(presets));
+        if (preset == 0)
         {
             applyColliderPreset(PhysicsColliderRole::Floor);
             physics.Shape = PhysicsShape::Box;
         }
-        ImGui::SameLine();
-        if (ImGui::Button("壁"))
+        if (preset == 1)
         {
             applyColliderPreset(PhysicsColliderRole::Wall);
             physics.Shape = PhysicsShape::Box;
         }
-        ImGui::SameLine();
-        if (ImGui::Button("障害物"))
+        if (preset == 2)
         {
             applyColliderPreset(PhysicsColliderRole::Obstacle);
             physics.Shape = PhysicsShape::Box;
         }
-        ImGui::SameLine();
-        if (ImGui::Button("Mesh障害物"))
+        if (preset == 3)
         {
             applyColliderPreset(PhysicsColliderRole::Obstacle);
             physics.Shape = PhysicsShape::Mesh;
@@ -4066,20 +4067,21 @@ void ImGuiManager::DrawComponentInspector(EntityID entity)
         }
         if (physics.Shape == PhysicsShape::Mesh)
         {
-            const bool hasStaticGeometry = ComponentManager::HasComponent<StaticModelComponent>(entity);
-            const char* statusText10;
-            if (hasStaticGeometry)
+            const auto source = GetColliderMeshSource(entity);
+            if (physics.UsePhysicsEngine == PhysicsEngine::PhysX || source.Meshes.empty())
             {
-                statusText10 = "StaticModelの頂点から凸メッシュコライダーを生成します。";
+                ImGui::TextWrapped("現在の判定は Collider Size の Box です（PhysX または CPU メッシュなし）。");
             }
             else
             {
-                statusText10 = "CPUメッシュ頂点がないためCollider SizeのBoxにフォールバックします。";
+                ImGui::TextWrapped("メッシュ頂点から凸形状を生成します。選択中の水色の線は元のメッシュです。");
             }
-            ImGui::TextWrapped(statusText10);
-            if (physics.BodyType == PhysicsBodyType::Dynamic)
+            if (physics.BodyType == PhysicsBodyType::Dynamic && physics.UsePhysicsEngine != PhysicsEngine::PhysX &&
+                !source.Meshes.empty())
             {
-                ImGui::TextColored(ImVec4(0.95f, 0.75f, 0.25f, 1.0f), "動的Meshは凸形状として扱われます。");
+                ImGui::PushTextWrapPos(0.0f);
+                ImGui::TextColored(EditorPreferences::Warning(), "動的Meshは凸形状として扱われます。");
+                ImGui::PopTextWrapPos();
             }
         }
         changed |= EditorProps::DragFloat3("Collider Center", &physics.ColliderCenter.x, 0.01f);
@@ -4199,7 +4201,7 @@ void ImGuiManager::DrawComponentInspector(EntityID entity)
                 default:
                     break;
             }
-            ImGui::Text("状態: %s", stateText);
+            ImGui::TextWrapped("状態: %s", stateText);
             if (ImGui::Button("再ベイク"))
             {
                 if (StaticModelResource* impostorModel = ModelManager::GetStaticModel(
@@ -4217,10 +4219,10 @@ void ImGuiManager::DrawComponentInspector(EntityID entity)
                 EditorProps::SliderFloat("被覆率しきい値", &impostorSettings.AlphaCutoff, 0.05f, 0.95f, "%.2f");
                 EditorProps::SliderFloat("Mip バイアス", &impostorSettings.MipBias, -1.0f, 2.0f, "%.2f");
                 const auto stats = ImpostorRenderer::GetStatistics();
-                ImGui::Text("アトラス: %u 生成済み / %u 待ち / %u 失敗", stats.ReadyAtlases, stats.PendingAtlases,
-                            stats.FailedAtlases);
+                ImGui::TextWrapped("アトラス: %u 生成済み / %u 待ち / %u 失敗", stats.ReadyAtlases, stats.PendingAtlases,
+                                   stats.FailedAtlases);
                 ImGui::Text("VRAM: %.1f MB", static_cast<double>(stats.AtlasBytes) / (1024.0 * 1024.0));
-                ImGui::Text("描画: %u インスタンス / %u ドローコール", stats.DrawnInstances, stats.DrawCalls);
+                ImGui::TextWrapped("描画: %u インスタンス / %u ドローコール", stats.DrawnInstances, stats.DrawCalls);
                 if (ImGui::Button("全アトラスを再生成"))
                 {
                     ImpostorRenderer::InvalidateAll();
@@ -4228,6 +4230,7 @@ void ImGuiManager::DrawComponentInspector(EntityID entity)
                 ImGui::TreePop();
             }
         }
+        ImGui::SeparatorText("LOD メタデータ");
         changed |= EditorProps::Checkbox("Use asset LOD metadata", &lod.UseAssetSettings);
         StaticModelResource* lodModel =
             ComponentManager::HasComponent<StaticModelComponent>(entity)
@@ -4289,7 +4292,9 @@ void ImGuiManager::DrawComponentInspector(EntityID entity)
                     }
                 }
             };
-            if (ImGui::Button("Save LOD asset metadata") && Visibility::ValidLOD(lod.ScreenLOD))
+            const char* lodActions[] = {"Save LOD asset metadata", "Reload LOD asset metadata"};
+            const int lodAction = DrawInspectorButtonRow(lodActions, IM_ARRAYSIZE(lodActions));
+            if (lodAction == 0 && Visibility::ValidLOD(lod.ScreenLOD))
             {
                 ofstream file(lodModel->GetSourcePath() + ".lod");
                 if (Visibility::SaveLOD(file, lod.ScreenLOD))
@@ -4304,8 +4309,7 @@ void ImGuiManager::DrawComponentInspector(EntityID entity)
                     Debug::Log("LOD metadata save failed\n");
                 }
             }
-            ImGui::SameLine();
-            if (ImGui::Button("Reload LOD asset metadata"))
+            if (lodAction == 1)
             {
                 ifstream file(lodModel->GetSourcePath() + ".lod");
                 if (Visibility::LoadLOD(file, lod.ScreenLOD))
@@ -4316,7 +4320,9 @@ void ImGuiManager::DrawComponentInspector(EntityID entity)
                     notifyAssetUsers();
                 }
             }
+            ImGui::PushTextWrapPos(0.0f);
             ImGui::TextDisabled("Metadata: %s.lod", lodModel->GetSourcePath().c_str());
+            ImGui::PopTextWrapPos();
         }
         if (changed)
         {

@@ -87,8 +87,8 @@ namespace VirtualGeometryStreaming
                 return std::nullopt;
             }
         }
-        uint32_t slot = 0;
-        while (slot < m_Slots.size() && (m_Slots[slot] != UINT32_MAX || m_Generations[slot] >= UINT32_MAX))
+        uint32_t slot = m_FirstSlotCandidate;
+        while (slot < m_Slots.size() && (m_Slots[slot].Page != UINT32_MAX || m_Slots[slot].Generation == UINT32_MAX))
         {
             ++slot;
         }
@@ -98,18 +98,17 @@ namespace VirtualGeometryStreaming
             {
                 return std::nullopt;
             }
-            m_Slots.reserve(m_Slots.size() + 1);
-            m_Generations.reserve(m_Generations.size() + 1);
-            m_Slots.push_back(UINT32_MAX);
-            m_Generations.push_back(0);
+            m_Slots.emplace_back();
         }
+        m_FirstSlotCandidate = slot + 1;
+        auto& allocated = m_Slots[slot];
+        allocated.Page = page;
         auto& record = m_Pages[page];
         record.Slot = slot;
-        record.Generation = ++m_Generations[slot];
+        record.Generation = ++allocated.Generation;
         record.CopyFence = 0;
         record.GraphicsFence = 0;
         record.State = PageState::Loading;
-        m_Slots[slot] = page;
         ++m_ReservedPages;
         m_AllocatedPinnedPages += record.Pinned;
         return LoadTicket{page, slot, record.Generation};
@@ -200,7 +199,12 @@ namespace VirtualGeometryStreaming
         {
             if (record.Retiring && record.GraphicsFence <= completedGraphics && record.CopyFence <= completedCopy)
             {
-                m_Slots[record.Slot] = UINT32_MAX;
+                auto& released = m_Slots[record.Slot];
+                released.Page = UINT32_MAX;
+                if (released.Generation != UINT32_MAX)
+                {
+                    m_FirstSlotCandidate = std::min(m_FirstSlotCandidate, record.Slot);
+                }
                 --m_ReservedPages;
                 m_AllocatedPinnedPages -= record.Pinned;
                 record.Slot = UINT32_MAX;

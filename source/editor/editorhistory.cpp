@@ -12,6 +12,7 @@
 #include <sstream>
 #include <iomanip>
 #include <algorithm>
+#include <unordered_set>
 #include <cctype>
 #include <DirectXCollision.h>
 #include <ImGuizmo.h>
@@ -202,10 +203,14 @@ ImGuiManager::EntitySnapshot ImGuiManager::CaptureEntity(EntityID entity)
 
 void ImGuiManager::ApplySnapshot(const EntitySnapshot& snapshot)
 {
-    if (!GraphicsDevice::WaitForGpuIdle())
+    if (GraphicsDevice::WaitForGpuIdle())
     {
-        return;
+        ApplySnapshotAfterGpuIdle(snapshot);
     }
+}
+
+void ImGuiManager::ApplySnapshotAfterGpuIdle(const EntitySnapshot& snapshot)
+{
     PublishHistoryChange(snapshot.HasLight, snapshot.HasLod);
     if (snapshot.Entity == g_kINVALID_ENTITY)
     {
@@ -400,6 +405,33 @@ void ImGuiManager::BeginUndoCapture(EntityID entity, const EntitySnapshot& befor
     m_HasPendingUndo = true;
 }
 
+void ImGuiManager::BeginTransformUndoBatch(const vector<EntityID>& roots, const vector<EntityID>& undoOrder)
+{
+    if (roots.empty())
+        return;
+
+    // Keep the first snapshot of each object across all frames of the same drag.
+    // GPU notifications and edit revisions still apply to each changed root on every update.
+    std::unordered_set<EntityID> captured;
+    captured.reserve(m_PendingUndo.size());
+    for (const auto& snapshot : m_PendingUndo)
+        captured.insert(snapshot.Entity);
+    m_PendingUndo.reserve(undoOrder.size());
+    for (EntityID entity : undoOrder)
+    {
+        if (!captured.contains(entity))
+            m_PendingUndo.push_back(CaptureEntity(entity));
+    }
+    for (EntityID root : roots)
+    {
+        PublishHistoryChange(ComponentManager::HasComponent<LightComponent>(root),
+                             ComponentManager::HasComponent<LODComponent>(root));
+        GpuSceneChanges::Notify(root);
+        ++m_EditRevision;
+    }
+    m_HasPendingUndo = true;
+}
+
 void ImGuiManager::FinalizeUndoCaptureIfIdle(bool force)
 {
     if (!m_HasPendingUndo || (!force && (ImGui::IsAnyItemActive() || ImGuizmo::IsUsingAny())))
@@ -437,7 +469,7 @@ void ImGuiManager::PushUndoGroup(const vector<EntitySnapshot>& snapshots)
     m_RedoStack.clear();
 }
 
-void ImGuiManager::RestoreHistoryGroup(const vector<EntitySnapshot>& snapshots)
+void ImGuiManager::RestoreHistoryGroupAfterGpuIdle(const vector<EntitySnapshot>& snapshots)
 {
     for (const auto& snapshot : snapshots)
     {
@@ -534,7 +566,7 @@ void ImGuiManager::RestoreHistoryGroup(const vector<EntitySnapshot>& snapshots)
                 ComponentManager::RemoveComponent(snapshot.Entity, ComponentTypeTraits<LODComponent>::value());
             }
         }
-        ApplySnapshot(snapshot);
+        ApplySnapshotAfterGpuIdle(snapshot);
     }
     // Restoring both parent and child must not apply the parent's delta a second time.
     for (EntityID entity : SceneHierarchy::Entities())
@@ -561,37 +593,39 @@ void ImGuiManager::RestoreHistoryGroup(const vector<EntitySnapshot>& snapshots)
 void ImGuiManager::Undo()
 {
     FinalizeUndoCaptureIfIdle();
-    if (m_UndoStack.empty())
+    if (m_UndoStack.empty() || !GraphicsDevice::WaitForGpuIdle())
     {
         return;
     }
-    const auto snapshots = m_UndoStack.back();
+    auto snapshots = move(m_UndoStack.back());
     m_UndoStack.pop_back();
     vector<EntitySnapshot> inverse;
+    inverse.reserve(snapshots.size());
     for (const auto& snapshot : snapshots)
     {
         inverse.push_back(CaptureEntity(snapshot.Entity));
     }
     m_RedoStack.push_back(move(inverse));
     ++m_EditRevision;
-    RestoreHistoryGroup(snapshots);
+    RestoreHistoryGroupAfterGpuIdle(snapshots);
 }
 
 void ImGuiManager::Redo()
 {
     FinalizeUndoCaptureIfIdle();
-    if (m_RedoStack.empty())
+    if (m_RedoStack.empty() || !GraphicsDevice::WaitForGpuIdle())
     {
         return;
     }
-    const auto snapshots = m_RedoStack.back();
+    auto snapshots = move(m_RedoStack.back());
     m_RedoStack.pop_back();
     vector<EntitySnapshot> inverse;
+    inverse.reserve(snapshots.size());
     for (const auto& snapshot : snapshots)
     {
         inverse.push_back(CaptureEntity(snapshot.Entity));
     }
     m_UndoStack.push_back(move(inverse));
     ++m_EditRevision;
-    RestoreHistoryGroup(snapshots);
+    RestoreHistoryGroupAfterGpuIdle(snapshots);
 }

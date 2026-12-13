@@ -629,11 +629,15 @@ struct SunComponent
 
 template <typename T> struct ComponentStorage
 {
-    static constexpr uint32_t kInvalidIndex = numeric_limits<uint32_t>::max();
+    // Dense positions are in [0, g_kMAX_ENTITIES); reserve the largest value for missing entries.
+    using SparseIndex = std::conditional_t<(g_kMAX_ENTITIES <= UINT16_MAX), uint16_t, uint32_t>;
+    using SparseTable = array<SparseIndex, g_kMAX_ENTITIES>;
+    static constexpr SparseIndex kInvalidIndex = numeric_limits<SparseIndex>::max();
+    static_assert(g_kMAX_ENTITIES <= kInvalidIndex);
 
-    static constexpr array<uint32_t, g_kMAX_ENTITIES> MakeInvalidSparseIndices()
+    static constexpr SparseTable MakeInvalidSparseIndices()
     {
-        array<uint32_t, g_kMAX_ENTITIES> indices{};
+        SparseTable indices{};
         indices.fill(kInvalidIndex);
         return indices;
     }
@@ -641,7 +645,7 @@ template <typename T> struct ComponentStorage
     // 関数内 static のスレッドセーフ初期化ガードを毎回の参照で踏まないよう、inline static メンバーに保持する。
     inline static vector<T> s_DenseData;
     inline static vector<EntityID> s_DenseEntities;
-    inline static array<uint32_t, g_kMAX_ENTITIES> s_SparseIndices = MakeInvalidSparseIndices();
+    inline static SparseTable s_SparseIndices = MakeInvalidSparseIndices();
 
     static vector<T>& DenseData()
     {
@@ -653,7 +657,7 @@ template <typename T> struct ComponentStorage
         return s_DenseEntities;
     }
 
-    static array<uint32_t, g_kMAX_ENTITIES>& SparseIndices()
+    static SparseTable& SparseIndices()
     {
         return s_SparseIndices;
     }
@@ -675,7 +679,7 @@ template <typename T> struct ComponentStorage
             s_DenseEntities.pop_back();
             throw;
         }
-        s_SparseIndices[entity] = static_cast<uint32_t>(s_DenseData.size() - 1);
+        s_SparseIndices[entity] = static_cast<SparseIndex>(s_DenseData.size() - 1);
     }
 
     static bool Contains(EntityID entity)
@@ -691,7 +695,7 @@ template <typename T> struct ComponentStorage
     // entity < g_kMAX_ENTITIES が保証されているホットパス向けの 1 回参照ルックアップ。
     static T* TryGetUnchecked(EntityID entity)
     {
-        const uint32_t index = s_SparseIndices[entity];
+        const SparseIndex index = s_SparseIndices[entity];
         if (index == kInvalidIndex)
         {
             return nullptr;
@@ -706,8 +710,8 @@ template <typename T> struct ComponentStorage
             return;
         }
 
-        const uint32_t index = s_SparseIndices[entity];
-        const uint32_t lastIndex = static_cast<uint32_t>(s_DenseData.size() - 1);
+        const SparseIndex index = s_SparseIndices[entity];
+        const SparseIndex lastIndex = static_cast<SparseIndex>(s_DenseData.size() - 1);
         if (index != lastIndex)
         {
             s_DenseData[index] = move(s_DenseData[lastIndex]);

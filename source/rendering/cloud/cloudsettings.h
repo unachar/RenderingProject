@@ -89,6 +89,9 @@ struct CloudSettings : CloudLayerSettings
     CloudLayerSettings AdditionalLayers[MaxLayers - 1];
     bool Enabled = false;
     bool CastShadows = true;
+    // 旧設定では地表の雲影と雲間の光芒を一緒に切り替えていた。
+    bool ShaftsFollowShadows = true;
+    float ShaftContrast = 1.0f;
     CloudShapeSource ShapeSource = CloudShapeSource::Procedural;
     // シミュレーションの計算領域（水平は周期境界）を水平方向に敷き詰めて描くか。false なら領域の外は晴れ。
     bool TileSimulation = true;
@@ -124,6 +127,11 @@ struct CloudSettings : CloudLayerSettings
     int LightSteps = 6;
     uint32_t Seed = 1337;
     CloudDebug Debug = CloudDebug::Normal;
+
+    float EffectiveShaftContrast() const
+    {
+        return ShaftsFollowShadows && !CastShadows ? 0.0f : ShaftContrast;
+    }
 
     CloudLayerSettings& Layer(int index)
     {
@@ -199,6 +207,7 @@ struct CloudSettings : CloudLayerSettings
         auto bounded = [](float value, float fallback, float low, float high) {
             return std::clamp(std::isfinite(value) ? value : fallback, low, high);
         };
+        ShaftContrast = bounded(ShaftContrast, 1.0f, 0, 4);
         LayerCount = std::clamp(LayerCount, 1, MaxLayers);
         ValidateLayer();
         for (auto& layer : AdditionalLayers)

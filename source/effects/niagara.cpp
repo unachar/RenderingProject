@@ -688,6 +688,10 @@ namespace Niagara
                 {
                     return fail("Spawn Per Unit needs a rate from 0 to 10000 and a positive teleport distance.");
                 }
+                if (module.Kind == ModuleKind::MatterSpawnRate && !MatterSpawn::Valid(value[0], module.Secondary))
+                {
+                    return fail("Matter Spawn Rate needs a valid channel, increasing range and rate from 0 to 1000000.");
+                }
                 if (module.Kind == ModuleKind::SpawnRate && value[0] > 1000000.0f)
                 {
                     return fail("Spawn rate exceeds 1000000 per second.");
@@ -780,7 +784,9 @@ namespace Niagara
                                       "Static Mesh Location",
                                       "Skeletal Mesh Location",
                                       "Impact Split Burst",
-                                      "Scene Depth Collision"};
+                                      "Scene Depth Collision",
+                                      "Matter Spawn Rate"};
+        static_assert(std::size(names) == static_cast<size_t>(ModuleKind::Count));
         const auto index = static_cast<size_t>(kind);
         return index < std::size(names) ? names[index] : "Unknown";
     }
@@ -793,6 +799,11 @@ namespace Niagara
         {
             case ModuleKind::SpawnRate:
                 module.Value[0] = 30;
+                break;
+            case ModuleKind::MatterSpawnRate:
+                module.Value[0] = 60;
+                module.Secondary = MatterSpawn::Defaults[0];
+                module.ExecutionStage = Stage::EmitterUpdate;
                 break;
             case ModuleKind::BeatBurst:
                 module.Value[0] = 0;
@@ -1079,6 +1090,10 @@ namespace Niagara
                 (value[0] < 0 || value[0] > 10000 || module.Secondary[0] <= 0))
             {
                 return fail("Spawn Per Unit needs a rate from 0 to 10000 and a positive teleport distance.");
+            }
+            if (module.Kind == ModuleKind::MatterSpawnRate && !MatterSpawn::Valid(value[0], module.Secondary))
+            {
+                return fail("Matter Spawn Rate needs a valid channel, increasing range and rate from 0 to 1000000.");
             }
             if (module.Kind == ModuleKind::SpawnRate && value[0] > 1000000)
             {
@@ -1775,10 +1790,13 @@ namespace Niagara
                 }
                 const auto value = Values(module, ei);
                 uint32_t count = 0;
-                if (module.Kind == ModuleKind::SpawnRate && overlap > 0)
+                if ((module.Kind == ModuleKind::SpawnRate || module.Kind == ModuleKind::MatterSpawnRate) && overlap > 0)
                 {
+                    const double rate = module.Kind == ModuleKind::MatterSpawnRate
+                                            ? MatterSpawn::Rate(value[0], module.Secondary, m_MatterInput)
+                                            : value[0];
                     auto& remainder = m_SpawnRemainders[ei * MaxModules + mi];
-                    remainder += value[0] * overlap * spawnDensity;
+                    remainder += rate * overlap * spawnDensity;
                     count = static_cast<uint32_t>(std::floor(remainder + 1e-8));
                     remainder -= count;
                 }

@@ -855,7 +855,7 @@ namespace
         static const char* surfaces[] = {"マテリアルの設定", "Opaque", "Masked", "Translucent"};
         static const char* culls[] = {"マテリアルの設定", "片面（Back）", "両面（Two Sided）", "Front"};
         static const char* models[] = {"マテリアルの設定", "Default Lit", "Clear Coat", "Cloth", "Subsurface (Skin)", "Hair",
-                                       "Anisotropic"};
+                                       "Anisotropic", "Thin Film (IOR 1.33)", "Thin Film (IOR 2.00)"};
         static const char* shadows[] = {"マテリアルの設定", "None", "Opaque", "Alpha Test", "Transmittance", "Auto"};
         if (settings.Mode < 0)
         {
@@ -863,7 +863,9 @@ namespace
             combo("Blend Mode", settings.Surface, surfaces, 3, "Opacity / Opacity Mask を繋ぐと自動で Translucent / Masked になります");
         }
         combo("Two Sided", settings.Cull, culls, 3, nullptr);
-        combo("Shading Model", settings.ShadingModel, models, 6, nullptr);
+        combo("Shading Model", settings.ShadingModel, models, MaterialAssetData::MaxShadingModel + 1,
+              "Thin Film: Shading Model Strength に膜厚 / 775 nm を指定（25 nm 刻み、0 で無効）。\n"
+              "例: 0.516 = 400 nm。透過用の IOR / Thickness ピンとは別設定です。");
         combo("Shadow", settings.ShadowMode, shadows, 5, nullptr);
         {
             const MaterialGraphSettings before = settings;

@@ -24,12 +24,32 @@
 
 namespace EditorWidgets
 {
+    void SameLineIfFits(float nextWidth)
+    {
+        const float right = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x;
+        if (ImGui::GetItemRectMax().x + ImGui::GetStyle().ItemSpacing.x + nextWidth <= right)
+        {
+            ImGui::SameLine();
+        }
+    }
+
+    void NextButtonOnRow(const char* label)
+    {
+        SameLineIfFits(ImGui::CalcTextSize(label, nullptr, true).x + 2.0f * ImGui::GetStyle().FramePadding.x);
+    }
+
+    void NextCheckboxOnRow(const char* label)
+    {
+        SameLineIfFits(ImGui::GetFrameHeight() + ImGui::GetStyle().ItemInnerSpacing.x +
+                       ImGui::CalcTextSize(label, nullptr, true).x);
+    }
+
     void DrawSearchField(const char* id, const char* hint, ImGuiTextFilter& filter)
     {
         ImGui::PushID(id);
         const float clearWidth = ImGui::GetFrameHeight();
-        ImGui::SetNextItemWidth(
-            max(1.0f, ImGui::GetContentRegionAvail().x - clearWidth - ImGui::GetStyle().ItemSpacing.x));
+        const float fieldWidth = max(1.0f, ImGui::GetContentRegionAvail().x - clearWidth - ImGui::GetStyle().ItemSpacing.x);
+        ImGui::SetNextItemWidth(fieldWidth);
         if (ImGui::InputTextWithHint("##Search", hint, filter.InputBuf, IM_ARRAYSIZE(filter.InputBuf)))
         {
             filter.Build();
@@ -45,7 +65,7 @@ namespace EditorWidgets
         }
         if (ImGui::IsItemHovered())
         {
-            ImGui::SetTooltip("複数条件: カンマ区切り / 除外: -語句");
+            ImGui::SetTooltip("%s\n複数条件: カンマ区切り / 除外: -語句", hint);
         }
         ImGui::SameLine();
         ImGui::BeginDisabled(!filter.IsActive());
@@ -360,33 +380,44 @@ namespace EditorWidgets
         ImGui::PushID("InspectorFilterBar");
         static const char* const kNames[] = {"すべて", "トランスフォーム", "マテリアル", "レンダリング", "物理", "その他"};
         DrawSearchField("InspectorSearch", "プロパティのセクションを検索...", g_InspectorFilter);
-        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(6.0f, 2.0f));
-        for (int i = 0; i < static_cast<int>(InspectorCategory::Count); ++i)
+        // 1 個のボタンも読めなくなる幅なら、横にはみ出さないリストで全カテゴリにアクセスできるようにする。
+        const auto& style = ImGui::GetStyle();
+        const float available = ImGui::GetContentRegionAvail().x;
+        const bool compact = std::any_of(std::begin(kNames), std::end(kNames), [&](const char* name) {
+            return ImGui::CalcTextSize(name).x + 2.0f * style.FramePadding.x > available;
+        });
+        if (compact)
         {
-            if (i > 0)
+            ImGui::SetNextItemWidth(-FLT_MIN);
+            int category = static_cast<int>(g_InspectorCategory);
+            if (ImGui::Combo("##InspectorCategory", &category, kNames, IM_ARRAYSIZE(kNames)))
             {
-                ImGui::SameLine(0.0f, 2.0f);
-                if (ImGui::GetContentRegionAvail().x < ImGui::CalcTextSize(kNames[i]).x + 12.0f)
+                g_InspectorCategory = static_cast<InspectorCategory>(category);
+            }
+            ImGui::SetItemTooltip("カテゴリ: %s", kNames[category]);
+        }
+        else
+        {
+            for (int i = 0; i < IM_ARRAYSIZE(kNames); ++i)
+            {
+                if (i > 0)
                 {
-                    ImGui::NewLine();
+                    NextButtonOnRow(kNames[i]);
+                }
+                if (ImGui::Button(kNames[i]))
+                {
+                    g_InspectorCategory = static_cast<InspectorCategory>(i);
+                }
+                if (static_cast<int>(g_InspectorCategory) == i)
+                {
+                    // 任意のアクセント色の上に白文字を重ねず、タブと同じ印で選択中を示す。
+                    const ImVec2 p = ImGui::GetItemRectMin();
+                    const float thickness = (std::max)(1.0f, style.TabBarOverlineSize);
+                    ImGui::GetWindowDrawList()->AddRectFilled(
+                        p, ImVec2(ImGui::GetItemRectMax().x, p.y + thickness), EditorPreferences::AccentU32());
                 }
             }
-            const bool active = static_cast<int>(g_InspectorCategory) == i;
-            if (active)
-            {
-                ImGui::PushStyleColor(ImGuiCol_Button, EditorPreferences::Accent());
-                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1, 1, 1, 1));
-            }
-            if (ImGui::Button(kNames[i]))
-            {
-                g_InspectorCategory = static_cast<InspectorCategory>(i);
-            }
-            if (active)
-            {
-                ImGui::PopStyleColor(2);
-            }
         }
-        ImGui::PopStyleVar();
         ImGui::PopID();
     }
 
@@ -428,27 +459,41 @@ namespace EditorWidgets
             const float height = ImGui::GetFrameHeight();
             const float avail = ImGui::GetContentRegionAvail().x;
             const float resetWidth = defaults ? height : 0.0f;
-            const int gapCount = defaults ? 4 : 3;
             const float labelWidth = EditorPreferences::PropertyLabelWidth(avail);
-            const float fieldCell =
-                std::max(24.0f * scale, (avail - labelWidth - resetWidth - spacing * gapCount) / 3.0f);
-            const float dragWidth = std::max(8.0f, fieldCell - barWidth - barGap);
+            const float labelGap = ImGui::GetStyle().ItemInnerSpacing.x;
+            const float resetSpace = defaults ? resetWidth + spacing : 0.0f;
+            const float minCell = ImGui::GetFontSize() * 3.0f + barWidth + barGap;
+            const float rowWidth = avail - resetSpace - spacing * 2.0f;
+            // まず見出しを上へ。さらに狭ければ軸ごとに改行し、リセットを最終行の右に残す。
+            const bool stacked = rowWidth < labelWidth + labelGap + minCell * 3.0f;
+            const bool vertical = rowWidth < minCell * 3.0f;
+            const float fieldCell = vertical ? avail - resetSpace :
+                (rowWidth - (stacked ? 0.0f : labelWidth + labelGap)) / 3.0f;
+            const float dragWidth = (std::max)(1.0f, fieldCell - barWidth - barGap);
             const char* axisIds[3] = {"##X", "##Y", "##Z"};
             const char* axisNames[3] = {"X", "Y", "Z"};
 
-            ImGui::Dummy(ImVec2(labelWidth, height));
+            const float captionWidth = stacked ? (std::max)(1.0f, avail) : labelWidth;
+            ImGui::Dummy(ImVec2(captionWidth, height));
             {
                 const ImVec2 min = ImGui::GetItemRectMin();
                 const float textY = min.y + (height - ImGui::GetTextLineHeight()) * 0.5f;
                 ImDrawList* drawList = ImGui::GetWindowDrawList();
-                drawList->PushClipRect(min, ImVec2(min.x + labelWidth - 6.0f * scale, min.y + height), true);
+                drawList->PushClipRect(min, ImVec2(min.x + captionWidth, min.y + height), true);
                 drawList->AddText(ImVec2(min.x, textY), ImGui::GetColorU32(ImGuiCol_Text), label);
                 drawList->PopClipRect();
+                if (ImGui::IsItemHovered() && ImGui::CalcTextSize(label).x > captionWidth)
+                {
+                    ImGui::SetTooltip("%s", label);
+                }
             }
 
             for (int i = 0; i < 3; ++i)
             {
-                ImGui::SameLine(0.0f, i == 0 ? ImGui::GetStyle().ItemInnerSpacing.x : spacing);
+                if (i == 0 ? !stacked : !vertical)
+                {
+                    ImGui::SameLine(0.0f, i == 0 ? labelGap : spacing);
+                }
                 ImGui::Dummy(ImVec2(barWidth, height));
                 ImGui::GetWindowDrawList()->AddRectFilled(ImGui::GetItemRectMin(), ImGui::GetItemRectMax(),
                                                           EditorPreferences::AxisColor(i), 1.0f);
@@ -674,12 +719,17 @@ namespace EditorWidgets
         char overlay[32]{};
         snprintf(overlay, sizeof(overlay), "%.0f / %.0f FPS", fps, referenceFps);
         const float overlayWidth = ImGui::CalcTextSize(overlay).x;
-        const float barWidth = max(80.0f, ImGui::GetContentRegionAvail().x - overlayWidth - 10.0f);
-
-        ImGui::PushStyleColor(ImGuiCol_PlotHistogram, ImVec4(0.18f, 0.68f, 0.82f, 1.00f));
-        ImGui::ProgressBar(fraction, ImVec2(barWidth, 7.0f), "");
+        const float available = ImGui::GetContentRegionAvail().x;
+        const float inlineWidth = available - overlayWidth - ImGui::GetStyle().ItemSpacing.x;
+        const bool stacked = inlineWidth < 4.0f * ImGui::GetFontSize();
+        const float barWidth = (std::max)(1.0f, stacked ? available : inlineWidth);
+        ImGui::PushStyleColor(ImGuiCol_PlotHistogram, EditorPreferences::Accent());
+        ImGui::ProgressBar(fraction, ImVec2(barWidth, ImGui::GetFontSize() * 0.45f), "");
         ImGui::PopStyleColor();
-        ImGui::SameLine();
+        if (!stacked)
+        {
+            ImGui::SameLine();
+        }
         ImGui::TextDisabled("%s", overlay);
     }
 

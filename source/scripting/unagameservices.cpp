@@ -22,7 +22,7 @@ namespace Una::GameServices
         // ---- セッション状態 ----
         struct PendingDestroy
         {
-            EntityID Target = g_kINVALID_ENTITY;
+            Registry::EntityRef Target;
             float RemainingSeconds = 0.0f;
         };
 
@@ -418,25 +418,31 @@ namespace Una::GameServices
         ++s_FrameCount;
 
         // 期限の来た遅延破棄を実行する（破棄中に予約が増えても安全なように、先に取り出す）
-        std::vector<EntityID> expired;
-        for (auto it = s_PendingDestroys.begin(); it != s_PendingDestroys.end();)
+        std::vector<Registry::EntityRef> expired;
+        size_t pendingCount = 0;
+        for (auto& request : s_PendingDestroys)
         {
-            it->RemainingSeconds -= deltaTime;
-            if (it->RemainingSeconds <= 0.0f)
+            if (!Registry::IsCurrent(request.Target))
             {
-                expired.push_back(it->Target);
-                it = s_PendingDestroys.erase(it);
+                continue;
+            }
+            request.RemainingSeconds -= deltaTime;
+            if (request.RemainingSeconds <= 0.0f)
+            {
+                expired.push_back(request.Target);
             }
             else
             {
-                ++it;
+                s_PendingDestroys[pendingCount++] = request;
             }
         }
-        for (EntityID target : expired)
+        s_PendingDestroys.resize(pendingCount);
+        for (const auto& target : expired)
         {
-            if (Registry::IsAlive(target))
+            // 先行する破棄で ID が再利用されていても、新しい Entity には触れない。
+            if (Registry::IsCurrent(target))
             {
-                World::DestroyEntity(Entity(target));
+                World::DestroyEntity(Entity(target.Id));
             }
         }
 
@@ -522,11 +528,12 @@ namespace Una::GameServices
     // ============================================================================
     void DestroyEntityAfter(EntityID entity, float delaySeconds)
     {
-        if (entity == g_kINVALID_ENTITY || !Registry::IsAlive(entity))
+        const auto target = Registry::GetEntityRef(entity);
+        if (target.Id == g_kINVALID_ENTITY)
         {
             return;
         }
-        s_PendingDestroys.push_back({entity, (std::max)(delaySeconds, 0.0f)});
+        s_PendingDestroys.push_back({target, (std::max)(delaySeconds, 0.0f)});
     }
 
     std::vector<EntityID> GetChildren(EntityID parent)

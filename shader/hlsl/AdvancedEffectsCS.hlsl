@@ -43,6 +43,7 @@ cbuffer AdvancedConstants : register(b0)
     float4 HeightFogParams3;
     float4 HeightFogParams4;
     float4 HeightFogSky; // xyz = 大気 LUT の太陽方向、w = 空の明るさ（SkyParameters.z）
+    float4 LocalExposureParams; // タイル数 xy、局所露出の強度（0 で無効）、予約
 };
 
 struct FogLight
@@ -76,7 +77,7 @@ RWTexture3D<float4> IntegratedOut : register(u1);
 RWTexture2D<float4> PostAOut : register(u2);
 RWTexture2D<float4> PostBOut : register(u3);
 RWStructuredBuffer<uint> Histogram : register(u4);
-RWStructuredBuffer<float> ExposureState : register(u5); // 0 = 露出、1 = 平均輝度、2 = 初期化済み
+RWStructuredBuffer<float> ExposureState : register(u5); // 露出、平均輝度、初期化済み、基準 EV、局所露出タイル
 
 // ---- MegaLights M6：フロクセルのローカルライト（グリッドのセルから確率的に選ぶ）
 #define MEGALIGHTS_CB_REGISTER b1
@@ -447,9 +448,21 @@ float3 MegaLightsFogScattering(uint3 id, float3 position, float3 viewToCamera, f
             visibility = TraceVisibility(position, toLight, type == 0 ? 200.0f : lightDistance - 0.05f);
             shadowedLocal += type == 0 ? 0 : 1;
         }
-        if (light.Extras.w > 0.5f && CloudTrace.z > 0.5f && CloudTrace.w > 0.5f)
+        // 雲の中の積分は太陽につき一度だけ。気体の凝縮物には従来の物理的な雲影を残す。
+        float gasVisibility = visibility;
+        bool shaftShadow = CloudTemporal.w > 0.0f;
+        bool gasShadow = gasResponse > 0 && CloudTrace.w > 0.5f;
+        if (light.Extras.w > 0.5f && CloudTrace.z > 0.5f && visibility > 0 && (shaftShadow || gasShadow))
         {
-            visibility *= toLight.y > 0 ? CloudLightTransmittance(position, toLight) : 0;
+            float transmission = toLight.y > 0 ? CloudLightTransmittance(position, toLight) : 0;
+            if (shaftShadow)
+            {
+                visibility *= toLight.y > 0 ? CloudShaftTransmittance(transmission) : 0;
+            }
+            if (gasShadow)
+            {
+                gasVisibility *= transmission;
+            }
         }
         scattering += response * incident * visibility * FogMedium1.w;
         if (heightFogSun)
@@ -463,7 +476,7 @@ float3 MegaLightsFogScattering(uint3 id, float3 position, float3 viewToCamera, f
         if (gasResponse > 0)
         {
             // 気体場の凝縮物は物理量なので、演出用の光芒の強さ（FogMedium1.w）を掛けない。
-            gasScattering += gasResponse * incident * visibility * GasTransmittance(position, toLight);
+            gasScattering += gasResponse * incident * gasVisibility * GasTransmittance(position, toLight);
         }
     }
     scattering +=
@@ -574,6 +587,7 @@ float4 SampleIntegratedFog(float2 uv, float dist)
 // 4. 自動露出：対数輝度ヒストグラム → パーセンタイル平均 → 時間方向の順応。
 // ---------------------------------------------------------------------------------------------
 groupshared uint SharedHistogram[kHistogramBins];
+#include "LocalExposure.hlsli"
 
 [numthreads(64, 1, 1)] void HistogramClear(uint3 id : SV_DispatchThreadID) {
     if (id.x < kHistogramBins)
@@ -582,7 +596,8 @@ groupshared uint SharedHistogram[kHistogramBins];
     }
 }
 
-    [numthreads(16, 16, 1)] void HistogramBuild(uint3 id : SV_DispatchThreadID, uint index : SV_GroupIndex)
+[numthreads(16, 16, 1)]
+void HistogramBuild(uint3 id : SV_DispatchThreadID, uint index : SV_GroupIndex, uint3 group : SV_GroupID)
 {
     if (index < kHistogramBins)
     {
@@ -606,6 +621,10 @@ groupshared uint SharedHistogram[kHistogramBins];
     if (index < kHistogramBins && SharedHistogram[index] != 0)
     {
         InterlockedAdd(Histogram[index], SharedHistogram[index]);
+    }
+    if (index == 0 && LocalExposureParams.z > 0.0f)
+    {
+        StoreLocalExposureTile(group.xy);
     }
 }
 
@@ -650,11 +669,20 @@ groupshared uint SharedHistogram[kHistogramBins];
     ExposureState[0] = exposure;
     ExposureState[1] = averageLuminance;
     ExposureState[2] = 1;
+    if (LocalExposureParams.z > 0.0f)
+    {
+        // Use adapted EV near equilibrium, but keep the pivot close to the
+        // measured value for camera cuts, extreme exposure limits and flat fields.
+        float measured = log2(averageLuminance);
+        float adapted = log2(0.18f) + ExposureParams.z - log2(exposure);
+        ExposureState[3] = clamp(adapted, measured - 0.25f, measured + 0.25f);
+    }
 }
 
-float CurrentExposure()
+float CurrentExposure(uint2 pixel, float3 color)
 {
-    return Features.y != 0 ? max(ExposureState[0], 0.000001f) : 1;
+    float global = Features.y != 0 ? max(ExposureState[0], 0.000001f) : 1;
+    return global * LocalExposureGain(pixel, color);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -698,7 +726,7 @@ float4 ResolvePixel(uint3 id)
             color = sum / weightSum;
         }
     }
-    return float4(color * CurrentExposure(), center.a);
+    return float4(color * CurrentExposure(id.xy, color), center.a);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -824,7 +852,7 @@ float4 DepthOfFieldPixel(uint3 id)
         }
     }
     float4 full = PostA.Load(int3(id.xy, 0));
-    full.rgb *= CurrentExposure();
+    full.rgb *= CurrentExposure(id.xy, full.rgb);
     float motion = Features.z != 0 ? length(SceneVelocity[id.xy].zw * Extent.xy * MotionBlurParams.x) : 0;
     float coc = HalfHasDof != 0 ? CircleOfConfusion((id.xy + .5) / Extent.xy, depth) : 0;
     float blend = saturate(max(motion, coc) - .5);

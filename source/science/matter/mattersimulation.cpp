@@ -34,6 +34,7 @@ namespace Science
 
         struct MatterBody
         {
+            Registry::EntityRef Owner;
             uint64_t Instance = 0;
             MatterSettings Source; // Component settings, used to detect edits.
             MatterSettings Settings; // Settings the body was built from. Environments derive a gas mixture.
@@ -901,7 +902,7 @@ namespace Science
 
         struct GasVolumeEntry
         {
-            EntityID Entity;
+            Registry::EntityRef Owner;
             MatterSettings Settings;
             DirectX::BoundingBox Bounds;
 
@@ -910,9 +911,16 @@ namespace Science
                 const auto same = [](const DirectX::XMFLOAT3& a, const DirectX::XMFLOAT3& b) {
                     return a.x == b.x && a.y == b.y && a.z == b.z;
                 };
-                return Entity == other.Entity && Settings == other.Settings && same(Bounds.Center, other.Bounds.Center) &&
+                return Owner.Id == other.Owner.Id && Owner.Generation == other.Owner.Generation &&
+                    Settings == other.Settings && same(Bounds.Center, other.Bounds.Center) &&
                     same(Bounds.Extents, other.Bounds.Extents);
             }
+        };
+
+        struct CachedGasSample
+        {
+            Registry::EntityRef Owner;
+            MatterSample Sample;
         };
 
         struct SceneGas
@@ -922,7 +930,7 @@ namespace Science
             // Gas-only constituents for each field species. Bodies inside the field exchange with a copy of it.
             MatterBody Prototype;
             std::vector<std::size_t> PrototypeIndex; // Field species -> prototype constituent.
-            std::unordered_map<EntityID, MatterSample> Samples;
+            std::unordered_map<EntityID, CachedGasSample> Samples;
             double BudgetMilliseconds = 8.0;
             double FrameMilliseconds = 0.0; // Spent in the current frame.
         };
@@ -1368,7 +1376,8 @@ namespace Science
         if (stamp != topologyStamp)
         {
             std::erase_if(bodies, [&](const auto& item) {
-                return !ComponentManager::HasComponent<NaturalScienceComponent>(item.first);
+                return !Registry::IsCurrent(item.second.Owner) ||
+                    !ComponentManager::HasComponent<NaturalScienceComponent>(item.first);
             });
             topologyStamp = stamp;
         }
@@ -1394,10 +1403,11 @@ namespace Science
                 continue;
             }
             const auto bounds = hasTransform ? GetBounds(entity) : DirectX::BoundingBox{};
+            const auto owner = Registry::GetEntityRef(entity);
             if (settings.Role == MatterRole::Substance && MatterSimulation::UsesGasField(settings))
             {
                 bodies.erase(entity);
-                volumes.push_back({entity, settings, bounds});
+                volumes.push_back({owner, settings, bounds});
                 continue;
             }
             auto [entry, inserted] = bodies.try_emplace(entity);
@@ -1406,7 +1416,8 @@ namespace Science
             {
                 component.RuntimeInstance = ++nextInstance;
             }
-            if (inserted || body.Instance != component.RuntimeInstance || body.Source != settings)
+            if (inserted || !Registry::IsCurrent(body.Owner) ||
+                body.Instance != component.RuntimeInstance || body.Source != settings)
             {
                 const bool initialized = settings.Role == MatterRole::Substance ?
                     InitializeBody(body, settings, bounds) : InitializeEnvironment(body, settings, bounds, sceneEnvironment);
@@ -1415,6 +1426,7 @@ namespace Science
                     bodies.erase(entry);
                     continue;
                 }
+                body.Owner = owner;
                 body.Instance = component.RuntimeInstance;
                 body.Source = settings;
             }
@@ -1484,19 +1496,19 @@ namespace Science
             balance.DroppedSeconds += sceneGas.Field.Diagnostics().DroppedSeconds;
             for (const auto& volume : sceneGas.Volumes)
             {
-                sceneGas.Samples[volume.Entity] = GasVolumeSample(volume.Bounds);
+                sceneGas.Samples[volume.Owner.Id] = {volume.Owner, GasVolumeSample(volume.Bounds)};
             }
         }
     }
 
     const MatterSample* MatterSimulation::Sample(EntityID entity)
     {
-        if (const auto entry = bodies.find(entity); entry != bodies.end())
+        if (const auto entry = bodies.find(entity); entry != bodies.end() && Registry::IsCurrent(entry->second.Owner))
         {
             return &entry->second.Sample;
         }
         const auto gas = sceneGas.Samples.find(entity);
-        return gas == sceneGas.Samples.end() ? nullptr : &gas->second;
+        return gas != sceneGas.Samples.end() && Registry::IsCurrent(gas->second.Owner) ? &gas->second.Sample : nullptr;
     }
 
     const GasField* MatterSimulation::SceneGasField()
@@ -1521,7 +1533,7 @@ namespace Science
         {
             return false;
         }
-        const GasVolumeEntry entry{entity, settings, GetBounds(entity)};
+        const GasVolumeEntry entry{Registry::GetEntityRef(entity), settings, GetBounds(entity)};
         volume = entry.Bounds;
         domain = VolumeDomain(entry);
         return true;

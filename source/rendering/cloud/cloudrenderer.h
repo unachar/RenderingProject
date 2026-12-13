@@ -6,6 +6,8 @@
 class CloudRenderer
 {
   public:
+    // CloudParameters (b9) の 256 バイト境界に揃えたサイズ。フォグ側の無効時バッファと共有する。
+    static constexpr UINT kParameterStride = 512;
     static constexpr UINT kRtvCount = 3 * 3; // フレームごとに散乱・透過率、距離、時間方向の蓄積
     static bool Initialize(ID3D12Device* device, ID3D12DescriptorHeap* engineHeap, UINT increment);
     static void Shutdown();
@@ -32,6 +34,8 @@ class CloudRenderer
     static bool HasCustomBaseNoise();
     static void DrawDebugUI();
     static bool IsAvailable();
+    // エディターの有効フラグに加え、シーンの雲解像モデルによる有効化も反映する。
+    static bool IsActive();
     static ID3D12Resource* GetCloudResource(UINT frameIndex);
     // このフレームの Render で描いた雲（RGB = 散乱、A = 視線方向の透過率、状態は PIXEL_SHADER_RESOURCE）。
     // 描いていなければ nullptr。太陽・月のレンズフレアの遮蔽判定に使う。

@@ -2,6 +2,8 @@
 #include "niagarascene.h"
 #include "niagara.h"
 #include "niagararenderer.h"
+#include "science/matter/mattersettings.h"
+#include "science/matter/mattersimulation.h"
 #include "world.h"
 #include "projectmanager.h"
 #include "proceduralio.h"
@@ -595,6 +597,16 @@ void NiagaraScene::Update()
                 instance.Runtime.SetSceneDepth(nullptr);
             }
             RefreshSpawnLocations(entity, instance);
+            if (HasSpawnModule(instance.System, Niagara::ModuleKind::MatterSpawnRate))
+            {
+                const auto* sample = Science::MatterSimulation::Sample(entity);
+                constexpr auto liquid = static_cast<size_t>(Science::MatterState::Liquid);
+                instance.Runtime.SetMatterInput(
+                    sample ? Niagara::MatterSpawn::FromValues(sample->TemperatureK, sample->HeatFlowW,
+                                                              sample->ReactionRateMolPerS, sample->MassKg,
+                                                              sample->PhaseMassKg[liquid])
+                           : Niagara::MatterSpawn::Input{});
+            }
             if (instance.Runtime.Seeking())
             {
                 instance.Runtime.UpdateSeek();
@@ -748,6 +760,11 @@ bool NiagaraScene::DrawInspector(EntityID entity)
     if (ImGui::Button("Reload##NiagaraInstance"))
     {
         instance.ReloadRequested = true;
+    }
+    if (instance.Loaded && HasSpawnModule(instance.System, Niagara::ModuleKind::MatterSpawnRate) &&
+        !Science::MatterSimulation::Sample(entity))
+    {
+        ImGui::TextWrapped("Matter Spawn Rate: no NaturalScience sample on this object. Emitting 0/s.");
     }
     ImGui::Text("Time: %.2f s | Particles: %zu", instance.Runtime.Time(), instance.Runtime.Particles().size());
     if (!instance.Error.empty())

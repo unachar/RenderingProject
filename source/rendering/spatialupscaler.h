@@ -29,6 +29,17 @@ class SpatialUpscaler
     static bool ExecuteRcas(ID3D12GraphicsCommandList* commandList, D3D12_GPU_DESCRIPTOR_HANDLE outputUav,
                             UINT outputWidth, UINT outputHeight, float sharpnessStops);
 
+    // TSR は自前の同一ヒープから履歴の SRV と表示先の UAV を渡す。履歴の RGB だけを読み、上書きしない。
+    struct RcasBindings
+    {
+        ID3D12DescriptorHeap* Heap = nullptr;
+        D3D12_GPU_DESCRIPTOR_HANDLE InputSrv{};
+        D3D12_GPU_DESCRIPTOR_HANDLE OutputUav{};
+    };
+    static bool IsRcasReady();
+    static bool ExecuteRcas(ID3D12GraphicsCommandList* commandList, const RcasBindings& bindings,
+                            UINT outputWidth, UINT outputHeight, float sharpnessStops);
+
     // NIS の段数（1 段は最大 2 倍まで）
     static UINT NisPassCount(UINT inputWidth, UINT inputHeight, UINT outputWidth, UINT outputHeight);
 

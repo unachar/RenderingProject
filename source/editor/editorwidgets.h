@@ -28,6 +28,10 @@ namespace EditorWidgets
     bool ResetButton(const char* id, bool modified, const char* tooltip = "既定値に戻す");
     inline constexpr float kRadToDeg = 180.0f / XM_PI;
     inline constexpr float kDegToRad = XM_PI / 180.0f;
+    // 前のアイテムから続けて配置し、右端に収まらなければ次の行に送る。
+    void SameLineIfFits(float nextWidth);
+    void NextButtonOnRow(const char* label);
+    void NextCheckboxOnRow(const char* label);
     void DrawSearchField(const char* id, const char* hint, ImGuiTextFilter& filter);
     void DrawUpscaleControls();
     XMMATRIX BuildWorldMatrix(const TransformComponent& transform);

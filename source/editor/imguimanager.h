@@ -309,7 +309,7 @@ class ImGuiManager
 
     static void ApplySelectionTransform(const TransformComponent& before, const TransformComponent& after);
     static void PushUndoGroup(const vector<EntitySnapshot>& snapshots);
-    static void RestoreHistoryGroup(const vector<EntitySnapshot>& snapshots);
+    static void RestoreHistoryGroupAfterGpuIdle(const vector<EntitySnapshot>& snapshots);
     static void DeleteSelectedEntity();
     static EntityID DuplicateSelectedEntity();
     static string MakeDuplicateName(const string& sourceName);
@@ -409,7 +409,10 @@ class ImGuiManager
     static bool DrawRenameInput(EntityID entity);
     static EntitySnapshot CaptureEntity(EntityID entity);
     static void ApplySnapshot(const EntitySnapshot& snapshot);
+    // Batch callers fence before the first component release, not between independent snapshots.
+    static void ApplySnapshotAfterGpuIdle(const EntitySnapshot& snapshot);
     static void BeginUndoCapture(EntityID entity, const EntitySnapshot& before);
+    static void BeginTransformUndoBatch(const vector<EntityID>& roots, const vector<EntityID>& undoOrder);
     static void FinalizeUndoCaptureIfIdle(bool force = false);
     static void PushUndoSnapshot(const EntitySnapshot& snapshot);
     static void Undo();
@@ -451,10 +454,10 @@ class ImGuiManager
     static bool SaveScene(const filesystem::path& path);
     static void PollPendingSceneSave(bool wait);
     static bool LoadScene(const filesystem::path& path);
-    static void DestroySceneEntities();
+    static bool DestroySceneEntities();
     static void CreateNewScene();
-    static void RestoreLoadedEntity(EntityID entity, Json::Value& record,
-                                    const unordered_map<EntityID, EntityID>& entityMap);
+    static void RestoreLoadedEntityAfterGpuIdle(EntityID entity, Json::Value& record,
+                                                const unordered_map<EntityID, EntityID>& entityMap);
     static void RebuildLoadedEntity(EntityID entity, const Json::Value& record);
     static void BeginSceneBaseline(double settleSeconds);
     static void UpdateSceneTracking();

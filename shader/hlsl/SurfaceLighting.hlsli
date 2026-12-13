@@ -3,6 +3,7 @@
 #ifndef SURFACE_LIGHTING_INCLUDED
 #define SURFACE_LIGHTING_INCLUDED
 #include "PbrMicrofacet.hlsli"
+#include "ThinFilm.hlsli"
 #include "ToonLighting.hlsli"
 #include "HeightFog.hlsli"
 
@@ -536,6 +537,9 @@ static float3 g_PomSelfShadowLight = float3(0.0f, 0.0f, 0.0f);
 static float3 g_PomShadowOffset = 0.0f;
 static float3 g_PomShadowOffsetDx = 0.0f;
 static float3 g_PomShadowOffsetDy = 0.0f;
+// Pixel view-ray footprint, captured before per-light divergent shading.
+static float3 g_PbrSunViewDx = 0.0f;
+static float3 g_PbrSunViewDy = 0.0f;
 
 ShadingModelData DecodeShadingModel(float encoded)
 {
@@ -623,7 +627,7 @@ struct PbrSurfacePrecomputed
 };
 
 PbrSurfacePrecomputed BuildPbrSurfacePrecomputed(float3 N, float3 V, float3 albedo, float3 materialData,
-                                                 float shadowSoftness)
+                                                 float shadowSoftness, bool primarySurface = true)
 {
     const float PI = 3.14159265359f;
     PbrSurfacePrecomputed pbr = (PbrSurfacePrecomputed)0;
@@ -636,6 +640,10 @@ PbrSurfacePrecomputed BuildPbrSurfacePrecomputed(float3 N, float3 V, float3 albe
     pbr.Alpha = pbr.Roughness * pbr.Roughness;
     pbr.Alpha2 = pbr.Alpha * pbr.Alpha;
     pbr.NdotV = saturate(dot(N, V));
+    if (primarySurface)
+    {
+        pbr.F0 = ThinFilmEffectiveF0(pbr.F0, pbr.NdotV, g_ShadingModel.Model, g_ShadingModel.Strength);
+    }
     pbr.SmithView = PbrSmithRoot(pbr.NdotV, pbr.Alpha2);
     pbr.EnergyCompensation = float3(1.0f, 1.0f, 1.0f);
     pbr.Dfg = float2(0.0f, 0.0f);
@@ -650,7 +658,8 @@ PbrSurfacePrecomputed BuildPbrSurfacePrecomputed(float3 N, float3 V, float3 albe
     return pbr;
 }
 
-float3 EvaluatePbrLobes(float3 N, float3 V, float3 L, PbrSurfacePrecomputed pbr, ShadingModelData shading)
+float3 EvaluatePbrLobes(float3 N, float3 V, float3 L, PbrSurfacePrecomputed pbr, ShadingModelData shading,
+                        bool finiteSun = false)
 {
     const float PI = 3.14159265359f;
     float3 H = SafeNormalizeCommon(L + V, N);
@@ -662,6 +671,12 @@ float3 EvaluatePbrLobes(float3 N, float3 V, float3 L, PbrSurfacePrecomputed pbr,
 
     // GGX 分布と高さ相関 Smith 可視性。滑らかな誘電体のピークを固定の分母で切らない。
     float D = PbrGgxDistribution(NdotH, pbr.Alpha2);
+    [branch] if (finiteSun && shading.Model == kShadingStandard)
+    {
+        // Physical solar disc radius, as used by SkyAtmosphere. Only this
+        // specular D term changes; the diffuse response and visibility stay intact.
+        D = PbrSunSpecularDistribution(N, H, L, NdotH, pbr.Alpha2, g_PbrSunViewDx, g_PbrSunViewDy, .00465f);
+    }
     float visibility = PbrSmithVisibility(pbr.NdotV, NdotLScalar, pbr.Alpha2, pbr.SmithView);
 
     float oneMinusVdotH = 1.0f - VdotH;
@@ -755,9 +770,10 @@ float3 EvaluatePbrLobes(float3 N, float3 V, float3 L, PbrSurfacePrecomputed pbr,
     return diffuseTerm + specularTerm * g_LightSpecularScale + extra;
 }
 
-float3 EvaluatePbrDirectLightPrecomputed(float3 N, float3 V, float3 L, float3 radiance, PbrSurfacePrecomputed pbr)
+float3 EvaluatePbrDirectLightPrecomputed(float3 N, float3 V, float3 L, float3 radiance, PbrSurfacePrecomputed pbr,
+                                        bool finiteSun = false)
 {
-    return EvaluatePbrLobes(N, V, L, pbr, g_ShadingModel) * radiance;
+    return EvaluatePbrLobes(N, V, L, pbr, g_ShadingModel, finiteSun) * radiance;
 }
 
 float3 EvaluatePbrDirectLight(float3 N, float3 V, float3 L, float3 radiance, float3 albedo, float3 materialData,
@@ -937,7 +953,7 @@ float LtcEvaluateQuad(float3 N, float3 V, float3 P, float3x3 minv, float3 corner
 // 発光体の放射輝度 1 に対する出射放射輝度を返す（拡散と鏡面反射、標準 GGX）。
 float3 EvaluateRectLightLtcTinted(float3 N, float3 V, float3 P, float3 center, float3 emitNormal, float width,
                                   float height, float3 albedo, float3 materialData, float3 diffuseTint,
-                                  float3 specularTint)
+                                  float3 specularTint, float3 F0)
 {
     if (dot(P - center, emitNormal) <= 0.0f)
     {
@@ -950,8 +966,6 @@ float3 EvaluateRectLightLtcTinted(float3 N, float3 V, float3 P, float3 center, f
     float3 corners[4] = {center + right + up, center + right - up, center - right - up, center - right + up};
     float metallic = saturate(materialData.r);
     float roughness = clamp(materialData.g, 0.04f, 1.0f);
-    float specularF0 = saturate(materialData.b);
-    float3 F0 = lerp(specularF0.xxx, albedo, metallic);
     float NdotV = saturate(dot(N, V));
     float diffuse = LtcEvaluateQuad(N, V, P, float3x3(1, 0, 0, 0, 1, 0, 0, 0, 1), corners);
     float3 specular = 0.0f;
@@ -977,7 +991,8 @@ float3 EvaluateRectLightLtcTinted(float3 N, float3 V, float3 P, float3 center, f
 float3 EvaluateRectLightLtc(float3 N, float3 V, float3 P, float3 center, float3 emitNormal, float width, float height,
                             float3 albedo, float3 materialData)
 {
-    return EvaluateRectLightLtcTinted(N, V, P, center, emitNormal, width, height, albedo, materialData, 1.0f, 1.0f);
+    PbrSurfacePrecomputed pbr = BuildPbrSurfacePrecomputed(N, V, albedo, materialData, 0.0f);
+    return EvaluateRectLightLtcTinted(N, V, P, center, emitNormal, width, height, albedo, materialData, 1.0f, 1.0f, pbr.F0);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1228,13 +1243,14 @@ void AccumulateSurfaceLight(int cbIndex, float4 lightDirection, float4 lightPosi
                 sampleWeight *
                 EvaluateRectLightLtcTinted(normal, viewDir, worldPos, lightPositionType.xyz, emitNormal, lightExtra.x,
                                            lightExtra.y, albedo, materialData, diffuseTint,
-                                           specularTint * g_LightSpecularScale) *
+                                           specularTint * g_LightSpecularScale, pbrPrecomputed.F0) *
                 emitterRadiance;
         }
         else
         {
+            const bool finiteSun = cbIndex >= 0 && !decalLight && cbIndex == CloudSunIndex();
             acc.PbrDirect += sampleWeight * EvaluatePbrDirectLightPrecomputed(normal, viewDir, singleDir, singleColor,
-                                                                              pbrPrecomputed);
+                                                                              pbrPrecomputed, finiteSun);
         }
     }
 
@@ -1401,18 +1417,14 @@ void MLAccumulateStochasticSamples(float3 worldPos, float3 worldPosDx, float3 wo
 
 // デモジュレーション係数：拡散アルベド + 鏡面の方向アルベド（DFG の split sum）
 //   デノイズはこれで割った値（照明だけ）をぼかし、ディファードで掛け戻す → テクスチャの模様がぼけない
-float3 MLRemodulation(float3 N, float3 V, float3 albedo, float3 materialData, bool hasCachedDfg = false,
-                      float2 cachedDfg = float2(0.0f, 0.0f))
+float3 MLRemodulation(PbrSurfacePrecomputed pbr)
 {
-    const float metallic = saturate(materialData.r);
-    const float roughness = clamp(materialData.g, 0.04f, 1.0f);
-    const float3 F0 = lerp(saturate(materialData.b).xxx, albedo, metallic);
-    float2 dfg = cachedDfg;
-    if (!hasCachedDfg)
+    float2 dfg = pbr.Dfg;
+    if (!pbr.HasDfg)
     {
-        dfg = SampleDfg(saturate(dot(N, V)), roughness);
+        dfg = SampleDfg(pbr.NdotV, pbr.Roughness);
     }
-    const float3 reflectance = albedo * (1.0f - metallic) + F0 * dfg.x + dfg.y;
+    const float3 reflectance = pbr.Albedo * (1.0f - pbr.Metallic) + pbr.F0 * dfg.x + dfg.y;
     return max(reflectance, 0.02f);
 }
 #endif // MEGALIGHTS_GRID && !MEGALIGHTS_FORWARD
@@ -1527,9 +1539,7 @@ void ResolveSurfaceLightAggregateShadowed(float3 worldPos, float3 worldPosDx, fl
             // MegaLights M3：ML6 の結果（デモジュレート済み）をデノイズしたものに、材質の反射率を掛け戻す
             const uint2 denoisePixel = min(uint2(pixelPosition), MLScreen.xy - 1u);
             const float4 denoised = MegaLightDenoised[denoisePixel.y * MLScreen.x + denoisePixel.x];
-            acc.PbrDirect +=
-                max(denoised.rgb, 0.0f) *
-                MLRemodulation(normal, viewDir, albedo, materialData, pbrPrecomputed.HasDfg, pbrPrecomputed.Dfg);
+            acc.PbrDirect += max(denoised.rgb, 0.0f) * MLRemodulation(pbrPrecomputed);
         }
         else if (evaluatePbr && MLStochasticActive())
         {
@@ -1700,6 +1710,7 @@ float3 EvaluateSurfaceEnvironment(SurfaceData surface, float3 viewDir, float3 wo
 
     const uint model = g_ShadingModel.Model;
     const float modelStrength = g_ShadingModel.Strength;
+    F0 = ThinFilmEffectiveF0(F0, NdotV, model, modelStrength);
     const float maxMip = 8.0f;
 
     float3 R = normalize(reflect(-V, N));

@@ -15,7 +15,7 @@ cbuffer BloomConstants : register(b0)
     float Threshold;     // 0 = しきい値なし
     float Radius;        // アップサンプリングの散布量
     float Intensity;     // 最終的な合成量
-    float Normalization; // 1 / (1 + r + r^2 + ...)
+    float Normalization; // Coarse fraction during upsample; final bloom scale during combine
     float FlareIntensity;
     float FlareHalo;
     float RainIntensity;
@@ -67,19 +67,29 @@ Texture2D<float4> CloudScatteringTransmittance : register(t4); // RGB = 雲の�
 RWTexture2D<float4> Destination : register(u0);
 SamplerState LinearClamp : register(s0);
 
-#include "Half16.hlsli"
+
+// HDR render targets may contain a saturated highlight or an invalid upstream
+// sample. Do not let it contaminate the whole mip chain or diffusion image.
+static const float kBloomHalfLimit = 65504.0f;
+float BloomFiniteChannel(float value)
+{
+    return (asuint(value) & 0x7fffffffu) >= 0x7f800000u ? 0.0f
+                                                        : clamp(value, -kBloomHalfLimit, kBloomHalfLimit);
+}
+float3 BloomFiniteHdr(float3 color)
+{
+    return float3(BloomFiniteChannel(color.r), BloomFiniteChannel(color.g), BloomFiniteChannel(color.b));
+}
 
 static const float3 kLuma = float3(0.2126f, 0.7152f, 0.0722f);
 
-// ダウン/アップサンプルのフィルター演算は 16bit（対応 GPU）で行う。加算は重み付きで逐次行い、
-// 中間値が入力の最大値を超えないようにして FP16 のオーバーフローを避ける。
-// 明るい画素の重みは FP16 の非正規化数域（< 6.1e-5）に入るため、重みと正規化は float で行う。
-float KarisWeight(hfloat3 color)
+// Keep the filter arithmetic in FP32. The mip surfaces remain FP16.
+float KarisWeight(float3 color)
 {
-    return 1.0f / (1.0f + dot((float3)color, kLuma));
+    return 1.0f / (1.0f + max(dot(color, kLuma), 0.0f));
 }
 
-hfloat3 SoftThreshold(hfloat3 color)
+float3 SoftThreshold(float3 color)
 {
     if (Threshold <= 0.0f)
     {
@@ -91,23 +101,23 @@ hfloat3 SoftThreshold(hfloat3 color)
     float soft = clamp(brightness - Threshold + knee, 0.0f, 2.0f * knee);
     soft = soft * soft / (4.0f * knee + 0.00001f);
     float contribution = max(soft, brightness - Threshold) / max(brightness, 0.00001f);
-    return color * (hfloat)contribution;
+    return color * contribution;
 }
 
-hfloat3 SampleSource0(float2 uv)
+float3 SampleSource0(float2 uv)
 {
-    return ToHalf3(Source0.SampleLevel(LinearClamp, uv, 0).rgb);
+    return BloomFiniteHdr(Source0.SampleLevel(LinearClamp, uv, 0).rgb);
 }
 
-hfloat3 SampleSource1(float2 uv)
+float3 SampleSource1(float2 uv)
 {
-    return ToHalf3(Source1.SampleLevel(LinearClamp, uv, 0).rgb);
+    return BloomFiniteHdr(Source1.SampleLevel(LinearClamp, uv, 0).rgb);
 }
 
 // 4 値の平均（逐次加算でオーバーフローしない）
-hfloat3 Average4(hfloat3 a, hfloat3 b, hfloat3 c, hfloat3 d)
+float3 Average4(float3 a, float3 b, float3 c, float3 d)
 {
-    const hfloat quarter = (hfloat)0.25f;
+    const float quarter = 0.25f;
     return a * quarter + b * quarter + c * quarter + d * quarter;
 }
 
@@ -118,50 +128,52 @@ hfloat3 Average4(hfloat3 a, hfloat3 b, hfloat3 c, hfloat3 d)
     }
     float2 uv = (id.xy + 0.5f) / DestinationSize;
     float2 t = 1.0f / SourceSize;
-    hfloat3 a = SampleSource0(uv + t * float2(-2, -2));
-    hfloat3 b = SampleSource0(uv + t * float2(0, -2));
-    hfloat3 c = SampleSource0(uv + t * float2(2, -2));
-    hfloat3 d = SampleSource0(uv + t * float2(-2, 0));
-    hfloat3 e = SampleSource0(uv);
-    hfloat3 f = SampleSource0(uv + t * float2(2, 0));
-    hfloat3 g = SampleSource0(uv + t * float2(-2, 2));
-    hfloat3 h = SampleSource0(uv + t * float2(0, 2));
-    hfloat3 i = SampleSource0(uv + t * float2(2, 2));
-    hfloat3 j = SampleSource0(uv + t * float2(-1, -1));
-    hfloat3 k = SampleSource0(uv + t * float2(1, -1));
-    hfloat3 l = SampleSource0(uv + t * float2(-1, 1));
-    hfloat3 m = SampleSource0(uv + t * float2(1, 1));
-    hfloat3 result;
+    float3 a = SampleSource0(uv + t * float2(-2, -2));
+    float3 b = SampleSource0(uv + t * float2(0, -2));
+    float3 c = SampleSource0(uv + t * float2(2, -2));
+    float3 d = SampleSource0(uv + t * float2(-2, 0));
+    float3 e = SampleSource0(uv);
+    float3 f = SampleSource0(uv + t * float2(2, 0));
+    float3 g = SampleSource0(uv + t * float2(-2, 2));
+    float3 h = SampleSource0(uv + t * float2(0, 2));
+    float3 i = SampleSource0(uv + t * float2(2, 2));
+    float3 j = SampleSource0(uv + t * float2(-1, -1));
+    float3 k = SampleSource0(uv + t * float2(1, -1));
+    float3 l = SampleSource0(uv + t * float2(-1, 1));
+    float3 m = SampleSource0(uv + t * float2(1, 1));
+    float3 result;
     if (FirstLevel != 0)
     {
         // 2x2 グループごとの Karis 平均で、チェーン全体から単独ピクセルの輝点ノイズを除く。
-        hfloat3 g0 = Average4(j, k, l, m);
-        hfloat3 g1 = Average4(a, b, d, e);
-        hfloat3 g2 = Average4(b, c, e, f);
-        hfloat3 g3 = Average4(d, e, g, h);
-        hfloat3 g4 = Average4(e, f, h, i);
+        float3 g0 = Average4(j, k, l, m);
+        float3 g1 = Average4(a, b, d, e);
+        float3 g2 = Average4(b, c, e, f);
+        float3 g3 = Average4(d, e, g, h);
+        float3 g4 = Average4(e, f, h, i);
         float w0 = KarisWeight(g0) * 0.5f;
         float w1 = KarisWeight(g1) * 0.125f;
         float w2 = KarisWeight(g2) * 0.125f;
         float w3 = KarisWeight(g3) * 0.125f;
         float w4 = KarisWeight(g4) * 0.125f;
-        float3 weighted = (float3)g0 * w0 + (float3)g1 * w1 + (float3)g2 * w2 + (float3)g3 * w3 + (float3)g4 * w4;
-        result = ToHalf3(weighted / max(w0 + w1 + w2 + w3 + w4, 0.0001f));
+        float3 weighted = g0 * w0 + g1 * w1 + g2 * w2 + g3 * w3 + g4 * w4;
+        // All sanitized inputs are representable in FP16, so the sum
+        // of these positive weights is at least 1 / (1 + 65504).
+        result = weighted / (w0 + w1 + w2 + w3 + w4);
         result = SoftThreshold(result);
     }
     else
     {
         // 重みの総和は 1。逐次加算で中間値が最大値を超えない。
-        const hfloat corner = (hfloat)0.03125f, edge = (hfloat)0.0625f, inner = (hfloat)0.125f;
+        const float corner = 0.03125f, edge = 0.0625f, inner = 0.125f;
         result = e * inner;
         result += a * corner + c * corner + g * corner + i * corner;
         result += b * edge + d * edge + f * edge + h * edge;
         result += j * inner + k * inner + l * inner + m * inner;
     }
-    Destination[id.xy] = float4(max((float3)result, 0.0f), 1.0f);
+    Destination[id.xy] = float4(BloomFiniteHdr(max(result, 0.0f)), 1.0f);
 }
 
-    [numthreads(8, 8, 1)] void BloomUpsample(uint3 id : SV_DispatchThreadID)
+[numthreads(8, 8, 1)] void BloomUpsample(uint3 id : SV_DispatchThreadID)
 {
     if (any(id.xy >= DestinationSize))
     {
@@ -170,16 +182,18 @@ hfloat3 Average4(hfloat3 a, hfloat3 b, hfloat3 c, hfloat3 d)
     float2 uv = (id.xy + 0.5f) / DestinationSize;
     float2 t = 1.0f / SourceSize; // 下位の粗いレベルのサイズ
     // 3x3 テント（重み 4/16, 2/16, 1/16）。重みを先に掛けて加算する。
-    const hfloat centerWeight = (hfloat)0.25f, edgeWeight = (hfloat)0.125f, cornerWeight = (hfloat)0.0625f;
-    hfloat3 tent = SampleSource1(uv) * centerWeight;
+    const float centerWeight = 0.25f, edgeWeight = 0.125f, cornerWeight = 0.0625f;
+    float3 tent = SampleSource1(uv) * centerWeight;
     tent += SampleSource1(uv + t * float2(-1, 0)) * edgeWeight + SampleSource1(uv + t * float2(1, 0)) * edgeWeight +
             SampleSource1(uv + t * float2(0, -1)) * edgeWeight + SampleSource1(uv + t * float2(0, 1)) * edgeWeight;
     tent += SampleSource1(uv + t * float2(-1, -1)) * cornerWeight +
             SampleSource1(uv + t * float2(1, -1)) * cornerWeight +
             SampleSource1(uv + t * float2(-1, 1)) * cornerWeight + SampleSource1(uv + t * float2(1, 1)) * cornerWeight;
-    // 最後の合成は float（current + tent * Radius は FP16 の範囲を超え得る）。
-    float3 current = Source0.SampleLevel(LinearClamp, uv, 0).rgb;
-    Destination[id.xy] = float4(current + (float3)tent * Radius, 1.0f);
+    const float3 current = SampleSource0(uv);
+    // A normalized mip is a weighted average, never a sum stored into FP16.
+    // Older executables pass zero here; keep their legacy scaling bounded.
+    const float3 result = Normalization > 0.0f ? lerp(current, tent, Normalization) : current + tent * Radius;
+    Destination[id.xy] = float4(BloomFiniteHdr(result), 1.0f);
 }
 
 
@@ -448,22 +462,22 @@ float3 SourceLensFlare(float2 uv, FlareSource source, float visibility)
         return;
     }
     float2 uv = (id.xy + 0.5f) / DestinationSize;
-    float3 color = Source0[id.xy].rgb;
+    float3 color = BloomFiniteHdr(Source0[id.xy].rgb);
     if ((Flags & 32u) != 0)
     {
         // ディフュージョン（ソフトフォーカス）：黄金角スパイラル 16 タップでにじませ、「比較（明）」で重ねる。
         // 暗部は持ち上げず、明るい部分の周りだけがふわっと広がる（肌・衣装をやわらかく見せる撮影用フィルター風）。
         const float2 texel = 1.0f / (float2)DestinationSize;
-        float weightSum = 1.0f / (1.0f + dot(color, kLuma));
+        float weightSum = 1.0f / (1.0f + max(dot(color, kLuma), 0.0f));
         float3 blurred = color * weightSum;
         [unroll] for (uint tap = 1u; tap < 16u; ++tap)
         {
             float radius = sqrt((float)tap / 15.0f) * DiffusionRadius;
             float angle = (float)tap * 2.39996323f;
             float2 offset = float2(cos(angle), sin(angle)) * radius * texel;
-            float3 sampleColor = Source0.SampleLevel(LinearClamp, uv + offset, 0).rgb;
+            float3 sampleColor = BloomFiniteHdr(Source0.SampleLevel(LinearClamp, uv + offset, 0).rgb);
             // 輝点 1 つで全体が白むのを抑える（Karis 平均と同じ考え方）
-            float weight = 1.0f / (1.0f + dot(sampleColor, kLuma));
+            float weight = 1.0f / (1.0f + max(dot(sampleColor, kLuma), 0.0f));
             blurred += sampleColor * weight;
             weightSum += weight;
         }
@@ -473,7 +487,7 @@ float3 SourceLensFlare(float2 uv, FlareSource source, float visibility)
     float3 bloom = 0.0f;
     if ((Flags & 1u) != 0)
     {
-        bloom = Source1.SampleLevel(LinearClamp, uv, 0).rgb * Normalization;
+        bloom = BloomFiniteHdr(Source1.SampleLevel(LinearClamp, uv, 0).rgb) * Normalization;
         // エネルギー保存：ブルームは光を追加せず、再分配する。
         color = lerp(color, bloom, Intensity);
     }
@@ -506,7 +520,7 @@ float3 SourceLensFlare(float2 uv, FlareSource source, float visibility)
                      SnowLayer(uv, 8.0f, 0.04f, 9.0f, aspect) * 1.2f;
         color = lerp(color, max(color, (0.35f + ambient * 2.0f).xxx), saturate(snow * SnowIntensity));
     }
-    Destination[id.xy] = float4(color, 1.0f);
+    Destination[id.xy] = float4(BloomFiniteHdr(color), 1.0f);
 }
 
 

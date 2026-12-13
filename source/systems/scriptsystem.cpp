@@ -65,6 +65,8 @@ namespace
 
 void ScriptSystem::Init()
 {
+    m_ScriptAssetWriteTimes.clear();
+    m_NextScriptAssetPollTime = {};
     m_LastPlaySession = 0;
     m_WasPlaying = false;
     Una::VirtualMachine::ResetPlaySession();
@@ -166,17 +168,25 @@ void ScriptSystem::OnStopPlay()
 
 uint64_t ScriptSystem::ComputeSourceHash(const std::string& code)
 {
-    uint64_t hash = 14695981039346656037ull;
-    for (unsigned char byte : code)
+    return Una::ScriptUpdateBatch::HashSource(code);
+}
+
+namespace
+{
+    bool LoadSynchronizedSource(const std::string& path, std::string& code)
     {
-        hash ^= static_cast<uint64_t>(byte);
-        hash *= 1099511628211ull;
+        std::string error;
+        return ScriptSystem::LoadSourceFromFile(std::filesystem::u8path(path), code, error);
     }
-    if (hash == 0)
+
+    // Editor entry points can write generated code without bumping Revision, so only the game
+    // update loop uses this shortcut. Explicit EnsureCompiled calls still verify the actual bytes.
+    bool IsCurrentForUpdate(const ScriptComponent& script)
     {
-        hash = 1;
+        const auto& runtime = script.Runtime;
+        return runtime && runtime->CompiledRevision == script.Revision &&
+               runtime->CompiledAssetPath == script.AssetPath && (runtime->Program || runtime->HasCompileError);
     }
-    return hash;
 }
 
 void ScriptSystem::SyncEditablePropertyEntries(ScriptComponent& component, const Una::CompiledProgram& program)
@@ -207,33 +217,35 @@ void ScriptSystem::SyncEditablePropertyEntries(ScriptComponent& component, const
 
 bool ScriptSystem::EnsureCompiled(EntityID entity, ScriptComponent& component, bool forceRecompile)
 {
+    Una::ScriptUpdateBatch batch;
+    return EnsureCompiledInBatch(entity, component, batch, forceRecompile);
+}
+
+bool ScriptSystem::EnsureCompiledInBatch(EntityID entity, ScriptComponent& component, Una::ScriptUpdateBatch& batch,
+                                         bool forceRecompile, const Una::ScriptUpdateBatch::Source* changed)
+{
     if (!component.Runtime)
-    {
         component.Runtime = std::make_shared<Una::ScriptRuntimeInstance>();
-    }
     Una::ScriptRuntimeInstance& runtime = *component.Runtime;
 
-    if (component.SyncWithAsset && !component.AssetPath.empty() && (forceRecompile || runtime.CompiledSourceHash == 0))
-    {
-        std::string loadedCode;
-        std::string loadError;
-        if (LoadSourceFromFile(std::filesystem::u8path(component.AssetPath), loadedCode, loadError))
-        {
-            component.SourceCode = std::move(loadedCode);
-        }
-    }
+    if (!changed && component.SyncWithAsset && !component.AssetPath.empty() &&
+        (forceRecompile || runtime.CompiledSourceHash == 0))
+        changed = batch.ReadOnce(component.AssetPath, LoadSynchronizedSource);
 
-    const uint64_t currentHash = ComputeSourceHash(component.SourceCode);
+    const uint64_t currentHash = changed ? changed->Hash : ComputeSourceHash(component.SourceCode);
+    runtime.CompiledRevision = component.Revision;
     if (!forceRecompile && runtime.CompiledSourceHash == currentHash && runtime.CompiledAssetPath == component.AssetPath &&
         (runtime.Program != nullptr || runtime.HasCompileError))
-    {
         return !runtime.HasCompileError;
-    }
+
+    if (changed)
+        component.SourceCode = changed->Code;
 
     const auto compileBegin = std::chrono::steady_clock::now();
-    auto compiled = std::make_shared<Una::CompiledProgram>();
-    runtime.CompileDiagnostics.clear();
-    const bool success = Una::Compiler::Compile(component.SourceCode, *compiled, runtime.CompileDiagnostics);
+    const auto& result = batch.CompileOnce(component.SourceCode, currentHash);
+    const auto compiled = result.Program;
+    runtime.CompileDiagnostics = result.Diagnostics;
+    const bool success = compiled != nullptr;
     const auto compileEnd = std::chrono::steady_clock::now();
 
     runtime.LastCompileMilliseconds = std::chrono::duration<double, std::milli>(compileEnd - compileBegin).count();
@@ -302,79 +314,47 @@ bool ScriptSystem::EnsureCompiled(EntityID entity, ScriptComponent& component, b
     return true;
 }
 
-void ScriptSystem::ReloadChangedScriptAssets()
+void ScriptSystem::ReloadChangedScriptAssets(Una::ScriptUpdateBatch& batch)
 {
-    // ファイルの更新時刻の確認は 0.5 秒に 1 回で十分
     const auto now = std::chrono::steady_clock::now();
     if (now < m_NextScriptAssetPollTime)
-    {
         return;
-    }
     m_NextScriptAssetPollTime = now + std::chrono::milliseconds(500);
 
-    // 1. 前回から更新時刻が変わった .una を集める（同じファイルを複数のエンティティが使う場合があるため先にまとめる）
+    // Snapshot each changed file once, then distribute the same bytes and bytecode to all users.
+    const auto probe = [](const std::string& path, std::error_code& error) {
+        return std::filesystem::last_write_time(std::filesystem::u8path(path), error);
+    };
     const std::vector<EntityID> entities = ComponentManager::GetDenseEntities<ScriptComponent>();
-    std::vector<std::string> changedPaths;
+    bool changed = false;
     for (EntityID entity : entities)
     {
         if (!Registry::IsAlive(entity) || !ComponentManager::HasComponent<ScriptComponent>(entity))
-        {
             continue;
-        }
         const auto& script = ComponentManager::GetComponentUnchecked<ScriptComponent>(entity);
-        if (!script.SyncWithAsset || script.AssetPath.empty())
-        {
-            continue;
-        }
-
-        std::error_code error;
-        const auto writeTime = std::filesystem::last_write_time(std::filesystem::u8path(script.AssetPath), error);
-        if (error)
-        {
-            continue;
-        }
-        const auto [entry, firstSeen] = m_ScriptAssetWriteTimes.try_emplace(script.AssetPath, writeTime);
-        if (!firstSeen && entry->second != writeTime)
-        {
-            entry->second = writeTime;
-            changedPaths.push_back(script.AssetPath);
-        }
+        if (script.SyncWithAsset && !script.AssetPath.empty() &&
+            batch.Poll(script.AssetPath, m_ScriptAssetWriteTimes, probe, LoadSynchronizedSource))
+            changed = true;
     }
-    if (changedPaths.empty())
-    {
+
+    if (!changed)
         return;
-    }
-
-    // 2. そのファイルを使うスクリプトを読み直す。内容が同じ（エンジン内で保存した直後など）なら作り直さない
     for (EntityID entity : entities)
     {
         if (!Registry::IsAlive(entity) || !ComponentManager::HasComponent<ScriptComponent>(entity))
-        {
             continue;
-        }
         auto& script = ComponentManager::GetComponentUnchecked<ScriptComponent>(entity);
-        if (std::find(changedPaths.begin(), changedPaths.end(), script.AssetPath) == changedPaths.end())
-        {
+        if (!script.SyncWithAsset || script.AssetPath.empty())
             continue;
-        }
-
-        std::string loadedCode;
-        std::string loadError;
-        if (!LoadSourceFromFile(std::filesystem::u8path(script.AssetPath), loadedCode, loadError))
-        {
-            continue;
-        }
-        const bool alreadyCompiled = script.Runtime && script.Runtime->CompiledSourceHash == ComputeSourceHash(loadedCode);
-        if (!alreadyCompiled)
-        {
-            EnsureCompiled(entity, script, true);
-        }
+        if (const auto* source = batch.FindLoaded(script.AssetPath))
+            EnsureCompiledInBatch(entity, script, batch, false, source);
     }
 }
 
 void ScriptSystem::Update()
 {
-    ReloadChangedScriptAssets();
+    Una::ScriptUpdateBatch batch;
+    ReloadChangedScriptAssets(batch);
 
     const bool isPlaying = ProjectManager::IsPlaying();
     if (!isPlaying)
@@ -422,7 +402,8 @@ void ScriptSystem::Update()
             continue;
         }
 
-        if (!EnsureCompiled(entity, script, false))
+        if (IsCurrentForUpdate(script) ? script.Runtime->HasCompileError
+                                       : !EnsureCompiledInBatch(entity, script, batch, false))
         {
             continue;
         }
@@ -761,6 +742,36 @@ bool ScriptSystem::RunSelfTests(std::string& outReport)
             check(halted && guardInst.HasRuntimeError, "VM instruction budget safely halts infinite loop");
             World::DestroyEntity(guardEnt);
         }
+    }
+
+    // Test 5: identical instances share immutable bytecode, never mutable globals or error state.
+    {
+        Entity entity = World::CreateEntity();
+        ScriptComponent first, second;
+        first.SourceCode = second.SourceCode = "int Health = 10; void OnStart() { Health = 5; }";
+        Una::ScriptUpdateBatch batch;
+        const bool ready = EnsureCompiledInBatch(entity.GetID(), first, batch, false) &&
+                           EnsureCompiledInBatch(entity.GetID(), second, batch, false);
+        check(ready && first.Runtime != second.Runtime && first.Runtime->Program == second.Runtime->Program,
+              "Shared script program, separate runtime instances");
+        if (ready && !first.Runtime->Globals.empty() && !second.Runtime->Globals.empty())
+        {
+            Una::VirtualMachine::InvokeOnStart(*first.Runtime, entity.GetID());
+            check(first.Runtime->Globals.front().IntValue == 5 && second.Runtime->Globals.front().IntValue == 10,
+                  "One script's state cannot leak to another");
+            ++first.Revision;
+            check(!IsCurrentForUpdate(first) && IsCurrentForUpdate(second), "Source revision invalidates only its owner");
+            first.SourceCode = "void OnStart( {";
+            check(!EnsureCompiledInBatch(entity.GetID(), first, batch, false) && first.Runtime->HasCompileError &&
+                      !second.Runtime->HasCompileError && second.Runtime->Program,
+                  "A compile failure is isolated to the invalid script");
+            first.SourceCode = "int Health = 20;";
+            check(EnsureCompiled(entity.GetID(), first, false) && !first.Runtime->HasCompileError,
+                  "Explicit editor recompile handles same-revision edits");
+        }
+        else
+            check(false, "Script global initialization for program sharing test");
+        World::DestroyEntity(entity);
     }
 
     outReport = report.str();

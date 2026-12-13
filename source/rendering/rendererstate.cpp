@@ -9,14 +9,13 @@ ComPtr<ID3D12Resource> RendererState::m_RenderTargets[RendererState::g_kFRAME_CO
 ComPtr<ID3D12CommandAllocator> RendererState::m_CommandAllocator[RendererState::g_kFRAME_COUNT];
 ComPtr<ID3D12GraphicsCommandList> RendererState::m_CommandList;
 ComPtr<IDXGIFactory4> RendererState::m_Factory;
-ComPtr<ID3D12Fence> RendererState::m_Fence;
+GraphicsQueueTimeline RendererState::m_QueueTimeline;
 ComPtr<ID3D12RootSignature> RendererState::m_RootSignature;
 ComPtr<ID3D12PipelineState> RendererState::m_PipelineState;
 unordered_map<string, ComPtr<ID3D12PipelineState>> RendererState::m_PsoCache;
 ComPtr<ID3D12DescriptorHeap> RendererState::m_CbvHeap;
 ComPtr<ID3D12Resource> RendererState::m_ConstantBuffer;
 UINT8* RendererState::m_pCbvDataBegin = nullptr;
-HANDLE RendererState::m_FenceEvent = nullptr;
 HANDLE RendererState::m_FrameLatencyWaitableObject = nullptr;
 
 CD3DX12_VIEWPORT RendererState::m_Viewport;
@@ -24,7 +23,6 @@ CD3DX12_VIEWPORT RendererState::m_FullViewport;
 CD3DX12_RECT RendererState::m_FullScissorRect;
 CD3DX12_RECT RendererState::m_ScissorRect;
 UINT64 RendererState::m_FenceValues[g_kFRAME_COUNT] = {0, 0, 0};
-UINT64 RendererState::m_CurrentFenceValue = 0;
 UINT RendererState::m_FrameIndex = 0;
 UINT RendererState::m_Width = 0;
 UINT RendererState::m_Height = 0;

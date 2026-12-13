@@ -342,6 +342,7 @@ namespace
     bool g_TelemetryPipelineTried = false;
     ComPtr<ID3D12PipelineState> g_ComposeShadow;
     ComPtr<ID3D12PipelineState> g_ComposeAmbient;
+    ComPtr<ID3D12PipelineState> g_ComposeVisibility;
     unique_ptr<NrdDenoiser> g_NrdSun;
     unique_ptr<NrdDenoiser> g_NrdAmbient;
     UINT g_NrdWidth = 0, g_NrdHeight = 0, g_NrdDispatchCount = 0;
@@ -2001,25 +2002,41 @@ XMFLOAT4 g_PreviousShadowDistances{};
                        g.Indices ? g.IndexCount / 3 : g.VertexView.SizeInBytes / g.VertexView.StrideInBytes / 3,
                        static_cast<UINT>(g.UsesAssetMaterial)};
             meshes[i] = m;
+            // Shading data can change independently of the resources. Skip only descriptor work.
+            auto& cached = frame.GlassDescriptors[i];
+            const bool vertexChanged = !cached.Valid || cached.Vertices.Get() != g.Vertices.Get();
+            const bool indexChanged = !cached.Valid || cached.Indices.Get() != g.Indices.Get();
+            const bool textureChanged = !cached.Valid || cached.Texture.Get() != surfaceTexture.Get() ||
+                                        cached.ResidentMip != surfaceResidentMip;
+            if (!vertexChanged && !indexChanged && !textureChanged)
+            {
+                continue;
+            }
             D3D12_SHADER_RESOURCE_VIEW_DESC raw{};
             raw.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
             raw.Format = DXGI_FORMAT_R32_TYPELESS;
             raw.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
             raw.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
-            raw.Buffer.NumElements = static_cast<UINT>(g.Vertices->GetDesc().Width / 4);
-            auto& cached = frame.GlassDescriptors[i];
-            if (!cached.Valid || cached.Vertices.Get() != g.Vertices.Get())
+            if (vertexChanged)
             {
+                raw.Buffer.NumElements = static_cast<UINT>(g.Vertices->GetDesc().Width / 4);
                 g_Device->CreateShaderResourceView(g.Vertices.Get(), &raw, Cpu(start + 1 + i));
+                cached.Vertices = g.Vertices;
             }
-            raw.Buffer.NumElements = g.Indices ? static_cast<UINT>(g.Indices->GetDesc().Width / 4) : 1;
-            if (!cached.Valid || cached.Indices.Get() != g.Indices.Get())
+            if (indexChanged)
             {
+                raw.Buffer.NumElements = g.Indices ? static_cast<UINT>(g.Indices->GetDesc().Width / 4) : 1;
                 g_Device->CreateShaderResourceView(g.Indices.Get(), &raw, Cpu(start + 1 + kMaximumInstances + i));
+                cached.Indices = g.Indices;
             }
+            if (!textureChanged)
+            {
+                continue;
+            }
+            const auto textureDesc = surfaceTexture ? surfaceTexture->GetDesc() : D3D12_RESOURCE_DESC{};
             D3D12_SHADER_RESOURCE_VIEW_DESC tex{};
             tex.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-            tex.Format = surfaceTexture ? surfaceTexture->GetDesc().Format : DXGI_FORMAT_R8G8B8A8_UNORM;
+            tex.Format = surfaceTexture ? textureDesc.Format : DXGI_FORMAT_R8G8B8A8_UNORM;
             tex.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
             switch (tex.Format)
             {
@@ -2047,14 +2064,9 @@ XMFLOAT4 g_PreviousShadowDistances{};
                 default:
                     break;
             }
-            tex.Texture2D.MipLevels = surfaceTexture ? surfaceTexture->GetDesc().MipLevels : 1;
+            tex.Texture2D.MipLevels = surfaceTexture ? textureDesc.MipLevels : 1;
             tex.Texture2D.ResourceMinLODClamp = static_cast<float>(surfaceResidentMip);
-            if (!cached.Valid || cached.Texture.Get() != surfaceTexture.Get() || cached.ResidentMip != surfaceResidentMip)
-            {
-                g_Device->CreateShaderResourceView(surfaceTexture.Get(), &tex, Cpu(start + 1 + 2 * kMaximumInstances + i));
-            }
-            cached.Vertices = g.Vertices;
-            cached.Indices = g.Indices;
+            g_Device->CreateShaderResourceView(surfaceTexture.Get(), &tex, Cpu(start + 1 + 2 * kMaximumInstances + i));
             cached.Texture = surfaceTexture;
             cached.ResidentMip = surfaceResidentMip;
             cached.Valid = true;
@@ -2635,10 +2647,18 @@ XMFLOAT4 g_PreviousShadowDistances{};
         geometryReads.Begin();
         // 頂点ソースの読み取り遷移後に 16bit 量子化をまとめて実行する。
         const auto quantizedSources = QuantizeVertexSources(commandList, frame, quantizeSources);
+        // The gathered records already have TLAS order when nothing was filtered. Transfer their
+        // storage instead of copying every material and COM reference. Never pin an oversized gather.
+        const bool keepGathered = accepted == geometry.size() && geometry.capacity() <= kMaximumInstances &&
+                                  geometry.capacity() <= accepted * 2;
+        if (!keepGathered)
+        {
+            frame.SceneGeometry.reserve(accepted);
+        }
         UINT rebuildBudget = static_cast<UINT>((std::max)(g_Settings.DeformingBlasRebuildsPerFrame, 0));
         for (size_t index = 0; index < geometry.size(); ++index)
         {
-            const auto& entry = geometry[index];
+            auto& entry = geometry[index];
             if (instances.size() >= kMaximumInstances || entry.VertexView.StrideInBytes < sizeof(XMFLOAT3))
             {
                 continue;
@@ -2701,8 +2721,15 @@ XMFLOAT4 g_PreviousShadowDistances{};
             }
             instance.AccelerationStructure = bottom.Result->GetGPUVirtualAddress();
             instances.push_back(instance);
-            frame.SceneGeometry.push_back(entry);
-            frame.SceneGeometry.back().ClusterSource = nullptr;
+            entry.ClusterSource = nullptr;
+            if (!keepGathered)
+            {
+                frame.SceneGeometry.push_back(std::move(entry));
+            }
+        }
+        if (keepGathered)
+        {
+            frame.SceneGeometry = std::move(geometry);
         }
         BuildGlassMetadata(frame);
         // TLAS 構築とレイ判定の前に、すべての BLAS 書き込みを可視化する。
@@ -2790,27 +2817,32 @@ XMFLOAT4 g_PreviousShadowDistances{};
         {
             return false;
         }
-        // Reuse only this fence-completed slot. Compare every transform, mask, ID, flag and BLAS address.
-        if (frame.TopLevel && frame.BuiltBlasRevision == g_BlasRevision &&
-            frame.BuiltInstances.size() == instances.size() &&
-            std::memcmp(frame.BuiltInstances.data(), instances.data(), instances.size() * sizeof(instances.front())) == 0)
+        // The slot's upload survives BLAS refits. Check every transform, mask, ID, flag and address;
+        // a BLAS revision change still requires a new TLAS even if all instance bytes match.
+        const size_t instanceBytes = instances.size() * sizeof(instances.front());
+        const bool sameInstances = frame.Instances && frame.BuiltInstances.size() == instances.size() &&
+                                   std::memcmp(frame.BuiltInstances.data(), instances.data(), instanceBytes) == 0;
+        if (sameInstances && frame.TopLevel && frame.BuiltBlasRevision == g_BlasRevision)
         {
             return true;
         }
-        frame.BuiltInstances.clear();
-        if (!EnsureBuffer(frame.Instances, instances.size() * sizeof(instances.front()), D3D12_HEAP_TYPE_UPLOAD,
-                          D3D12_RESOURCE_STATE_GENERIC_READ, L"TLAS Instance Descriptions"))
+        if (!sameInstances)
         {
-            return false;
+            frame.BuiltInstances.clear();
+            if (!EnsureBuffer(frame.Instances, instanceBytes, D3D12_HEAP_TYPE_UPLOAD,
+                              D3D12_RESOURCE_STATE_GENERIC_READ, L"TLAS Instance Descriptions"))
+            {
+                return false;
+            }
+            void* mapped = nullptr;
+            const CD3DX12_RANGE noRead(0, 0);
+            if (FAILED(frame.Instances->Map(0, &noRead, &mapped)))
+            {
+                return false;
+            }
+            memcpy(mapped, instances.data(), instanceBytes);
+            frame.Instances->Unmap(0, nullptr);
         }
-        void* mapped = nullptr;
-        const CD3DX12_RANGE noRead(0, 0);
-        if (FAILED(frame.Instances->Map(0, &noRead, &mapped)))
-        {
-            return false;
-        }
-        memcpy(mapped, instances.data(), instances.size() * sizeof(instances.front()));
-        frame.Instances->Unmap(0, nullptr);
         D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS inputs{};
         inputs.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
         inputs.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
@@ -3021,6 +3053,21 @@ bool Raytracing::Initialize(ID3D12Device* device, ID3D12DescriptorHeap* heap, UI
         {
             return false;
         }
+        // Keep the two existing single-signal pipelines usable with older shader bundles.
+        shader.Reset();
+        g_ComposeVisibility.Reset();
+        if (SUCCEEDED(D3DReadFileToBlob(L"shader/hlsl/build/NrdComposeVisibilityCS.cso", &shader)))
+        {
+            pipeline.CS = CD3DX12_SHADER_BYTECODE(shader.Get());
+            if (FAILED(PersistentPsoCache::Compute(device, pipeline, g_ComposeVisibility)))
+            {
+                g_ComposeVisibility.Reset();
+            }
+        }
+        if (!g_ComposeVisibility)
+        {
+            WriteGraphicsLog("NRD: combined shadow / AO shader unavailable, composing separately\n");
+        }
     }
     g_Status = "DXR Tier 1.1 対応";
     void* lightingData = nullptr;
@@ -3078,6 +3125,7 @@ void Raytracing::Shutdown()
     g_NrdCamera = g_kINVALID_ENTITY;
     g_ComposeShadow.Reset();
     g_ComposeAmbient.Reset();
+    g_ComposeVisibility.Reset();
     g_NrdAmbient.reset();
     WriteGraphicsLog("DXR shutdown: release acceleration structures\n");
     if (g_SharedBlasBuilds)
@@ -3406,6 +3454,9 @@ void Raytracing::Execute(ID3D12GraphicsCommandList* commandList, ID3D12Resource*
                    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
         Transition(commandList, material, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        // Use only successful outputs from this frame, never a previous frame's denoised textures.
+        ID3D12Resource* shadowOutput = nullptr;
+        ID3D12Resource* ambientOutput = nullptr;
         const bool denoise = g_Settings.Denoise && UsesRaytracedShadows() && g_SunDirection.w > 0.5f;
         if (denoise &&
             g_NrdSun->Execute(
@@ -3416,29 +3467,7 @@ void Raytracing::Execute(ID3D12GraphicsCommandList* commandList, ID3D12Resource*
             g_NrdDispatchCount = g_NrdSun->GetDispatchCount();
             g_ShadowHistoryValid = true;
             g_PreviousShadowDistances = constants.Distances;
-            D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
-            srv.Format = DXGI_FORMAT_R8_UNORM;
-            srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-            srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-            srv.Texture2D.MipLevels = 1;
-            g_Device->CreateShaderResourceView(g_NrdSun->GetOutput(), &srv, Cpu(kNrdShadowSrvStart + g_FrameIndex));
-            commandList->SetDescriptorHeaps(1, heaps);
-            commandList->SetComputeRootSignature(g_RootSignature.Get());
-            commandList->SetPipelineState(g_ComposeShadow.Get());
-            commandList->SetComputeRootDescriptorTable(1, depthSrv);
-            commandList->SetComputeRootDescriptorTable(3, Gpu(kUavStart + g_FrameIndex));
-            commandList->SetComputeRootConstantBufferView(4, g_Constants->GetGPUVirtualAddress() +
-                                                                 g_FrameIndex * kConstantStride);
-            commandList->SetComputeRootDescriptorTable(8, Gpu(kNrdShadowSrvStart + g_FrameIndex));
-            Transition(commandList, g_NrdSun->GetOutput(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-                       D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-            Transition(commandList, frame.Result.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-                       D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-            commandList->Dispatch((frame.Width + 7) / 8, (frame.Height + 7) / 8, 1);
-            Transition(commandList, frame.Result.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                       D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-            Transition(commandList, g_NrdSun->GetOutput(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                       D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+            shadowOutput = g_NrdSun->GetOutput();
             if (g_Serial == 1)
             {
                 WriteGraphicsLog("NRD: SIGMA GPU dispatches=%u\n", g_NrdDispatchCount);
@@ -3453,32 +3482,74 @@ void Raytracing::Execute(ID3D12GraphicsCommandList* commandList, ID3D12Resource*
             g_AmbientDispatchCount = g_NrdAmbient->GetDispatchCount();
             g_AmbientHistoryValid = true;
             g_NrdDispatchCount += g_AmbientDispatchCount;
-            D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
-            srv.Format = DXGI_FORMAT_R16_UNORM;
-            srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-            srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-            srv.Texture2D.MipLevels = 1;
-            g_Device->CreateShaderResourceView(g_NrdAmbient->GetOutput(), &srv,
-                                               Cpu(kNrdAmbientSrvStart + g_FrameIndex));
-            commandList->SetDescriptorHeaps(1, heaps);
+            ambientOutput = g_NrdAmbient->GetOutput();
+        }
+
+        // NRD sets its own heap and root signature. Restore the engine heap even on failure.
+        commandList->SetDescriptorHeaps(1, heaps);
+        if (shadowOutput || ambientOutput)
+        {
+            RenderProfiler::ScopedEvent composeProfile("DXR Shadow / AO Compose", commandList);
             commandList->SetComputeRootSignature(g_RootSignature.Get());
-            commandList->SetPipelineState(g_ComposeAmbient.Get());
             commandList->SetComputeRootDescriptorTable(1, depthSrv);
             commandList->SetComputeRootDescriptorTable(3, Gpu(kUavStart + g_FrameIndex));
             commandList->SetComputeRootConstantBufferView(4, g_Constants->GetGPUVirtualAddress() +
                                                                  g_FrameIndex * kConstantStride);
-            commandList->SetComputeRootDescriptorTable(9, Gpu(kNrdAmbientSrvStart + g_FrameIndex));
-            Transition(commandList, g_NrdAmbient->GetOutput(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-                       D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            const auto bindOutput = [&](ID3D12Resource* output, DXGI_FORMAT format, UINT slot, UINT rootIndex) {
+                if (!output)
+                {
+                    return;
+                }
+                D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+                srv.Format = format;
+                srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+                srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                srv.Texture2D.MipLevels = 1;
+                g_Device->CreateShaderResourceView(output, &srv, Cpu(slot));
+                commandList->SetComputeRootDescriptorTable(rootIndex, Gpu(slot));
+                Transition(commandList, output, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                           D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            };
+            bindOutput(shadowOutput, DXGI_FORMAT_R8_UNORM, kNrdShadowSrvStart + g_FrameIndex, 8);
+            bindOutput(ambientOutput, DXGI_FORMAT_R16_UNORM, kNrdAmbientSrvStart + g_FrameIndex, 9);
             Transition(commandList, frame.Result.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-            commandList->Dispatch((frame.Width + 7) / 8, (frame.Height + 7) / 8, 1);
+            const auto compose = [&](ID3D12PipelineState* pipeline) {
+                commandList->SetPipelineState(pipeline);
+                commandList->Dispatch((frame.Width + 7) / 8, (frame.Height + 7) / 8, 1);
+            };
+            if (shadowOutput && ambientOutput && g_ComposeVisibility)
+            {
+                compose(g_ComposeVisibility.Get());
+            }
+            else
+            {
+                if (shadowOutput)
+                {
+                    compose(g_ComposeShadow.Get());
+                }
+                if (ambientOutput)
+                {
+                    if (shadowOutput)
+                    {
+                        // Legacy two-pass fallback: AO reads the shadow written by the first pass.
+                        const auto barrier = CD3DX12_RESOURCE_BARRIER::UAV(frame.Result.Get());
+                        commandList->ResourceBarrier(1, &barrier);
+                    }
+                    compose(g_ComposeAmbient.Get());
+                }
+            }
             Transition(commandList, frame.Result.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-            Transition(commandList, g_NrdAmbient->GetOutput(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                       D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+            for (ID3D12Resource* output : {shadowOutput, ambientOutput})
+            {
+                if (output)
+                {
+                    Transition(commandList, output, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                               D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+                }
+            }
         }
-        commandList->SetDescriptorHeaps(1, heaps);
     }
     Transition(commandList, depth, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);

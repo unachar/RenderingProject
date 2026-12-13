@@ -166,6 +166,7 @@ namespace Una::Blueprint
         SpawnEntityAt,
         LookAtEntity,
         Countdown,
+        SampleMatter,
     };
 
     struct PinSpec

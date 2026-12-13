@@ -145,47 +145,70 @@ class TransparencyEffects final
         return RenderQuality::Get().RaytracedRefraction;
     }
 
-    // シーンターゲットを RENDER_TARGET としてバインドした状態で呼ぶ。OIT ターゲットを
-    // バインドした場合は true を返す（呼び出し側はシーンを再バインドしないこと）。
+    // Transition the incoming sceneState to RENDER_TARGET. A non-null sceneCopy requests refraction.
+    // Only OIT binds the targets itself; otherwise the caller binds the scene and read-only depth.
     static bool BeginTransparentPass(ID3D12GraphicsCommandList* commands, ID3D12Resource* scene,
                                      D3D12_CPU_DESCRIPTOR_HANDLE sceneRtv, ID3D12Resource* sceneCopy,
-                                     D3D12_CPU_DESCRIPTOR_HANDLE dsv, bool needSceneCopy = true)
+                                     D3D12_CPU_DESCRIPTOR_HANDLE dsv, D3D12_RESOURCE_STATES sceneState,
+                                     bool drawTransparentObjects)
     {
-        s_OitPass = false;
-        s_HasRevealageThisFrame = false;
+        MarkSkippedFrame();
         if (!commands || !scene)
         {
             return false;
         }
-        // 屈折用の不透明シーン（シーンターゲットと同じ大きさ・形式）。屈折対象が無いフレームはコピーを省く。
-        if (needSceneCopy && IsRefractionActive() && sceneCopy && sceneCopy->GetDesc().Width == scene->GetDesc().Width &&
-            sceneCopy->GetDesc().Height == scene->GetDesc().Height &&
-            sceneCopy->GetDesc().Format == scene->GetDesc().Format)
+
+        // QualityFlags.w gates the ray query, not ComputeRefraction's screen-space
+        // fallback. Both paths sample t3 and require a copy from this frame.
+        bool copyScene = sceneCopy != nullptr;
+        bool useOit = drawTransparentObjects && IsOitActive();
+        if (copyScene || useOit)
+        {
+            const auto desc = scene->GetDesc();
+            if (copyScene)
+            {
+                const auto copyDesc = sceneCopy->GetDesc();
+                copyScene = copyDesc.Width == desc.Width && copyDesc.Height == desc.Height &&
+                            copyDesc.Format == desc.Format;
+            }
+            useOit = useOit && EnsureTargets(static_cast<UINT>(desc.Width), desc.Height);
+        }
+
+        D3D12_RESOURCE_BARRIER beforeDraw[4];
+        UINT count = 0;
+        if (copyScene)
         {
             D3D12_RESOURCE_BARRIER toCopy[] = {
-                CD3DX12_RESOURCE_BARRIER::Transition(scene, D3D12_RESOURCE_STATE_RENDER_TARGET,
-                                                     D3D12_RESOURCE_STATE_COPY_SOURCE),
+                CD3DX12_RESOURCE_BARRIER::Transition(scene, sceneState, D3D12_RESOURCE_STATE_COPY_SOURCE),
                 CD3DX12_RESOURCE_BARRIER::Transition(sceneCopy, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
                                                      D3D12_RESOURCE_STATE_COPY_DEST)};
             commands->ResourceBarrier(2, toCopy);
             commands->CopyResource(sceneCopy, scene);
-            D3D12_RESOURCE_BARRIER back[] = {
-                CD3DX12_RESOURCE_BARRIER::Transition(scene, D3D12_RESOURCE_STATE_COPY_SOURCE,
-                                                     D3D12_RESOURCE_STATE_RENDER_TARGET),
-                CD3DX12_RESOURCE_BARRIER::Transition(sceneCopy, D3D12_RESOURCE_STATE_COPY_DEST,
-                                                     D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)};
-            commands->ResourceBarrier(2, back);
+            beforeDraw[count++] = CD3DX12_RESOURCE_BARRIER::Transition(
+                scene, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+            beforeDraw[count++] = CD3DX12_RESOURCE_BARRIER::Transition(
+                sceneCopy, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
         }
-        if (!IsOitActive() || !EnsureTargets(static_cast<UINT>(scene->GetDesc().Width), scene->GetDesc().Height))
+        else if (sceneState != D3D12_RESOURCE_STATE_RENDER_TARGET)
+        {
+            beforeDraw[count++] = CD3DX12_RESOURCE_BARRIER::Transition(
+                scene, sceneState, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        }
+        if (useOit)
+        {
+            beforeDraw[count++] = CD3DX12_RESOURCE_BARRIER::Transition(
+                s_Accum.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+            beforeDraw[count++] = CD3DX12_RESOURCE_BARRIER::Transition(
+                s_Reveal.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        }
+        if (count)
+        {
+            commands->ResourceBarrier(count, beforeDraw);
+        }
+        if (!useOit)
         {
             return false;
         }
-        D3D12_RESOURCE_BARRIER toTarget[] = {
-            CD3DX12_RESOURCE_BARRIER::Transition(s_Accum.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-                                                 D3D12_RESOURCE_STATE_RENDER_TARGET),
-            CD3DX12_RESOURCE_BARRIER::Transition(s_Reveal.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-                                                 D3D12_RESOURCE_STATE_RENDER_TARGET)};
-        commands->ResourceBarrier(2, toTarget);
         const float accumClear[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         const float revealClear[4] = {1.0f, 1.0f, 1.0f, 1.0f};
         const D3D12_CPU_DESCRIPTOR_HANDLE rtvs[3] = {sceneRtv, Rtv(0), Rtv(1)};

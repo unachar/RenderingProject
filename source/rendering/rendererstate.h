@@ -1,5 +1,6 @@
 #pragma once
 #include "rendertypes.h"
+#include "graphicsqueuetimeline.h"
 
 class RendererState
 {
@@ -41,14 +42,13 @@ class RendererState
     static ComPtr<ID3D12CommandAllocator> m_CommandAllocator[g_kFRAME_COUNT];
     static ComPtr<ID3D12GraphicsCommandList> m_CommandList;
     static ComPtr<IDXGIFactory4> m_Factory;
-    static ComPtr<ID3D12Fence> m_Fence;
+    static GraphicsQueueTimeline m_QueueTimeline;
     static ComPtr<ID3D12RootSignature> m_RootSignature;
     static ComPtr<ID3D12PipelineState> m_PipelineState;
     static unordered_map<string, ComPtr<ID3D12PipelineState>> m_PsoCache;
     static ComPtr<ID3D12DescriptorHeap> m_CbvHeap;
     static ComPtr<ID3D12Resource> m_ConstantBuffer;
     static UINT8* m_pCbvDataBegin;
-    static HANDLE m_FenceEvent;
     static HANDLE m_FrameLatencyWaitableObject;
 
     static CD3DX12_VIEWPORT m_Viewport; 
@@ -56,7 +56,6 @@ class RendererState
     static CD3DX12_RECT m_FullScissorRect;
     static CD3DX12_RECT m_ScissorRect;
     static UINT64 m_FenceValues[g_kFRAME_COUNT];
-    static UINT64 m_CurrentFenceValue;
     static UINT m_FrameIndex;
     static UINT m_Width;
     static UINT m_Height;

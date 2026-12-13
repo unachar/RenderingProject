@@ -82,7 +82,8 @@ float GeometricMask(Parameters params, float2 uv)
 
 // derivativeFootprint：勾配版（ProceduralTextureGradient.hlsli）だけが使う、uv 方向の中心差分の半ステップ。値には影響しない
 NOISE_DIFFERENTIABLE
-float Scalar(Parameters params, float2 uv, NOISE_NO_DIFF float derivativeFootprint = 0.0f)
+float EvaluateScalar(Parameters params, float2 uv, NOISE_NO_DIFF float valueFootprint,
+                     NOISE_NO_DIFF float derivativeFootprint)
 {
     float3 p = float3(uv, 0);
     float2 noiseValues = 0;
@@ -140,7 +141,8 @@ float Scalar(Parameters params, float2 uv, NOISE_NO_DIFF float derivativeFootpri
             }
         }
         noiseValues[sampleIndex] =
-            TextureNoise::Noise(position, basis, fractal, seed, noiseSettings, 0.0f, derivativeFootprint * positionScale);
+            TextureNoise::Noise(position, basis, fractal, seed, noiseSettings, valueFootprint * positionScale,
+                                derivativeFootprint * positionScale);
     }
     float value = 0;
     switch (params.Kind)
@@ -208,6 +210,13 @@ float Scalar(Parameters params, float2 uv, NOISE_NO_DIFF float derivativeFootpri
                                 0.5 * abs(params.Contrast) + abs(params.Bias) > 0.5);
 }
 
+// Export, height/POM and the Slang derivative entry point must keep point sampling.
+NOISE_DIFFERENTIABLE
+float Scalar(Parameters params, float2 uv, NOISE_NO_DIFF float derivativeFootprint = 0.0f)
+{
+    return EvaluateScalar(params, uv, 0.0f, derivativeFootprint);
+}
+
 float3 Color(Parameters params, float value)
 {
     switch (params.Kind)
@@ -228,16 +237,28 @@ float3 Color(Parameters params, float value)
     }
 }
 
+// Filter only zero-centred fBm. Replacing a Worley/ridged octave by zero would shift
+// its mean; filtering a warped sample would require the post-warp footprint.
+float3 ColorAtStep(Parameters params, float2 uv, float2 step)
+{
+    const uint basis = params.BasisType;
+    const bool zeroMean = basis == TextureNoise::BasisPerlin || basis == TextureNoise::BasisValue ||
+                          basis == TextureNoise::BasisSimplex || basis == TextureNoise::BasisValueGradient;
+    const bool filter = params.Kind == TextureFractalNoise && params.Fractal == TextureNoise::FractalFBm && zeroMean;
+    const float width = filter ? max(step.x, step.y) : 0.0f;
+    return Color(params, EvaluateScalar(params, uv, width, 0.0f));
+}
+
 // Rendering reads completed pages only. Each miss bucket has one request owner;
 // frame-end barriers make the entire definition available to the merge dispatch.
 bool CacheCoordinates(Parameters params, float2 uv, float2 footprint,
-                      out NoiseCacheKey key, out uint2 vertex, out float2 blend)
+                      out NoiseCacheKey key, out uint2 vertex, out float2 blend, out float2 step)
 {
     key = (NoiseCacheKey)0;
     vertex = 0;
     blend = 0;
-    if (!any(uint2(params.Padding1, params.Padding2) != 0u) ||
-        !all(isfinite(uv)) || !all(isfinite(footprint)) || any(abs(footprint) == 0))
+    step = 0;
+    if (!all(isfinite(uv)) || !all(isfinite(footprint)) || any(abs(footprint) == 0))
     {
         return false;
     }
@@ -246,7 +267,14 @@ bool CacheCoordinates(Parameters params, float2 uv, float2 footprint,
     {
         return false;
     }
-    float2 scaled = uv / exp2(levels);
+    // Use exactly the width reconstructed by NoiseCacheCS, even on a miss or
+    // with caching disabled. Width must be a function of the key, not the first requester.
+    step = exp2(levels);
+    if (!any(uint2(params.Padding1, params.Padding2) != 0u))
+    {
+        return false;
+    }
+    float2 scaled = uv / step;
     // Keep integer lattice arithmetic exact and leave room for the border vertex.
     // Beyond this range float UVs cannot describe every neighboring grid vertex.
     if (!all(isfinite(scaled)) || any(abs(scaled) > 8388590.0))
@@ -264,8 +292,8 @@ bool CacheCoordinates(Parameters params, float2 uv, float2 footprint,
         return false;
     }
     float2 firstVertex = float2(tile) * float(NoiseCacheCellsPerSide);
-    if (!all(isfinite(firstVertex * exp2(levels))) ||
-        !all(isfinite((firstVertex + float(NoiseCacheCellsPerSide)) * exp2(levels))))
+    if (!all(isfinite(firstVertex * step)) ||
+        !all(isfinite((firstVertex + float(NoiseCacheCellsPerSide)) * step)))
     {
         return false;
     }
@@ -276,6 +304,13 @@ bool CacheCoordinates(Parameters params, float2 uv, float2 footprint,
                       packedLevels.x | (packedLevels.y << 8u), asuint(tile.x));
     key.TileY = asuint(tile.y);
     return true;
+}
+
+bool CacheCoordinates(Parameters params, float2 uv, float2 footprint,
+                      out NoiseCacheKey key, out uint2 vertex, out float2 blend)
+{
+    float2 step;
+    return CacheCoordinates(params, uv, footprint, key, vertex, blend, step);
 }
 
 bool FindCachePage(NoiseCacheKey key, uint2 vertex, float2 blend, out float3 color)
@@ -304,17 +339,23 @@ bool FindCachePage(NoiseCacheKey key, uint2 vertex, float2 blend, out float3 col
     return false;
 }
 
-bool FindCachedColor(Parameters params, float2 uv, float2 footprint, out float3 color)
+bool FindCachedColor(Parameters params, float2 uv, float2 footprint, out float3 color, out float2 step)
 {
     NoiseCacheKey key;
     uint2 vertex;
     float2 blend;
     color = 0;
-    if (!CacheCoordinates(params, uv, footprint, key, vertex, blend))
+    if (!CacheCoordinates(params, uv, footprint, key, vertex, blend, step))
     {
         return false;
     }
     return FindCachePage(key, vertex, blend, color);
+}
+
+bool FindCachedColor(Parameters params, float2 uv, float2 footprint, out float3 color)
+{
+    float2 step;
+    return FindCachedColor(params, uv, footprint, color, step);
 }
 
 float3 CachedColor(Parameters params, float2 uv, float2 footprint)
@@ -322,7 +363,8 @@ float3 CachedColor(Parameters params, float2 uv, float2 footprint)
     NoiseCacheKey key;
     uint2 vertex;
     float2 blend;
-    bool cacheable = CacheCoordinates(params, uv, footprint, key, vertex, blend) &&
+    float2 step;
+    bool cacheable = CacheCoordinates(params, uv, footprint, key, vertex, blend, step) &&
                      ProceduralNoiseSamples.Load(0u) != 0u;
     float3 color;
     if (cacheable)
@@ -332,7 +374,7 @@ float3 CachedColor(Parameters params, float2 uv, float2 footprint)
             return color;
         }
     }
-    color = Color(params, Scalar(params, uv));
+    color = ColorAtStep(params, uv, step);
     if (cacheable)
     {
         uint address = NoiseCacheHash(key) * NoiseCacheRequestBytes;
@@ -367,11 +409,12 @@ float3 CachedColor(Parameters params, float2 uv, float2 footprint)
 float3 CachedColorReadOnly(Parameters params, float2 uv, float2 footprint)
 {
     float3 color;
-    [branch] if (FindCachedColor(params, uv, footprint, color))
+    float2 step;
+    [branch] if (FindCachedColor(params, uv, footprint, color, step))
     {
         return color;
     }
-    return Color(params, Scalar(params, uv));
+    return ColorAtStep(params, uv, step);
 }
 
 // Callers without a reliable footprint retain the exact analytical result.

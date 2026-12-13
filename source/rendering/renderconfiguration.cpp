@@ -29,25 +29,10 @@ void RenderConfiguration::Resize(UINT width, UINT height)
         return;
     }
 
-    if (m_CommandQueue && m_Fence && m_FenceEvent)
+    if (m_CommandQueue && !GraphicsDevice::WaitForGpuIdle())
     {
-        m_CurrentFenceValue++;
-        const HRESULT signalHr = m_CommandQueue->Signal(m_Fence.Get(), m_CurrentFenceValue);
-        if (!GraphicsDevice::CheckDeviceHealth(signalHr, "Resize fence signal"))
-        {
-            PostMessage(m_Hwnd, WM_CLOSE, 0, 0);
-            return;
-        }
-        if (m_Fence->GetCompletedValue() < m_CurrentFenceValue)
-        {
-            m_Fence->SetEventOnCompletion(m_CurrentFenceValue, m_FenceEvent);
-            WaitForSingleObject(m_FenceEvent, INFINITE);
-        }
-
-        for (UINT i = 0; i < g_kFRAME_COUNT; ++i)
-        {
-            m_FenceValues[i] = m_CurrentFenceValue;
-        }
+        PostMessage(m_Hwnd, WM_CLOSE, 0, 0);
+        return;
     }
 
     for (UINT n = 0; n < g_kFRAME_COUNT; n++)
@@ -160,20 +145,10 @@ void RenderConfiguration::ApplyPendingRenderMode()
         return;
     }
 
-    if (m_CommandQueue && m_Fence && m_FenceEvent)
+    if (m_CommandQueue && !GraphicsDevice::WaitForGpuIdle())
     {
-        m_CurrentFenceValue++;
-        m_CommandQueue->Signal(m_Fence.Get(), m_CurrentFenceValue);
-        if (m_Fence->GetCompletedValue() < m_CurrentFenceValue)
-        {
-            m_Fence->SetEventOnCompletion(m_CurrentFenceValue, m_FenceEvent);
-            WaitForSingleObject(m_FenceEvent, INFINITE);
-        }
-
-        for (UINT i = 0; i < g_kFRAME_COUNT; ++i)
-        {
-            m_FenceValues[i] = m_CurrentFenceValue;
-        }
+        PostMessage(m_Hwnd, WM_CLOSE, 0, 0);
+        return;
     }
 
     m_RenderMode = m_PendingRenderMode;
@@ -268,19 +243,10 @@ void RenderConfiguration::ApplyPendingResolutionScale()
         return;
     }
 
-    if (m_CommandQueue && m_Fence && m_FenceEvent)
+    if (m_CommandQueue && !GraphicsDevice::WaitForGpuIdle())
     {
-        m_CurrentFenceValue++;
-        m_CommandQueue->Signal(m_Fence.Get(), m_CurrentFenceValue);
-        if (m_Fence->GetCompletedValue() < m_CurrentFenceValue)
-        {
-            m_Fence->SetEventOnCompletion(m_CurrentFenceValue, m_FenceEvent);
-            WaitForSingleObject(m_FenceEvent, INFINITE);
-        }
-        for (UINT i = 0; i < g_kFRAME_COUNT; ++i)
-        {
-            m_FenceValues[i] = m_CurrentFenceValue;
-        }
+        PostMessage(m_Hwnd, WM_CLOSE, 0, 0);
+        return;
     }
 
     m_ResolutionScale = m_PendingResolutionScale;
@@ -305,20 +271,10 @@ void RenderConfiguration::ApplyPendingHdr()
         return;
     }
 
-    if (m_CommandQueue && m_Fence && m_FenceEvent)
+    if (m_CommandQueue && !GraphicsDevice::WaitForGpuIdle())
     {
-        m_CurrentFenceValue++;
-        m_CommandQueue->Signal(m_Fence.Get(), m_CurrentFenceValue);
-        if (m_Fence->GetCompletedValue() < m_CurrentFenceValue)
-        {
-            m_Fence->SetEventOnCompletion(m_CurrentFenceValue, m_FenceEvent);
-            WaitForSingleObject(m_FenceEvent, INFINITE);
-        }
-
-        for (UINT i = 0; i < g_kFRAME_COUNT; ++i)
-        {
-            m_FenceValues[i] = m_CurrentFenceValue;
-        }
+        PostMessage(m_Hwnd, WM_CLOSE, 0, 0);
+        return;
     }
 
     if (m_PendingHdr)

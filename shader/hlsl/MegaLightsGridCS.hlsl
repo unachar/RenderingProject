@@ -273,19 +273,29 @@ groupshared uint gs_Visible[ML_MAX_LIGHTS / 32u];
                        uint2(groupIndex % ML_COARSE_TILES, (groupIndex / ML_COARSE_TILES) % ML_COARSE_TILES);
     const uint slice = coarse.z * ML_COARSE_SLICES + groupIndex / (ML_COARSE_TILES * ML_COARSE_TILES);
     const bool valid = all(tile < MLGrid.xy) && slice < MLGrid.z;
+    // 親セルはグループ全体で共通。空でも前フレームの子セルは必ず無効化する。
+    if (coarseCell.y == 0u)
+    {
+        if (valid)
+        {
+            FineCells[MLCellIndex(tile, slice)] = uint2(0u, 0u);
+        }
+        return;
+    }
+
+    // 非空なら必ず 1 回はチャンクをロードするので、その同期で初期化も確定する。
     for (uint clearWord = groupIndex; clearWord < ML_MAX_LIGHTS / 32u; clearWord += 64u)
     {
         gs_Visible[clearWord] = 0u;
     }
     bool occupied = false;
     bool geometry = false;
-    if (valid && coarseCell.y > 0u)
+    if (valid)
     {
         const uint2 masks = TileSliceMasks[tile.y * MLGrid.x + tile.x];
         occupied = ((masks.x >> slice) & 1u) != 0u;
         geometry = ((masks.y >> slice) & 1u) != 0u;
     }
-    GroupMemoryBarrierWithGroupSync();
     float3 boundsMin = 0.0f;
     float3 boundsMax = 0.0f;
     if (occupied)
@@ -295,14 +305,8 @@ groupshared uint gs_Visible[ML_MAX_LIGHTS / 32u];
 
     // 1 周目：数える（粗セルのライト数が 256 以下ならヒットマスクをレジスタに保持し、2 周目の交差判定を省く）
     const bool cacheHitsInMask = coarseCell.y <= 256u;
+    // キャッシュ時は必ず 1 チャンク。参照される語は下のループで全ビットを代入する。
     uint hitMask[8];
-    if (cacheHitsInMask)
-    {
-        [unroll] for (uint clearMask = 0u; clearMask < 8u; ++clearMask)
-        {
-            hitMask[clearMask] = 0u;
-        }
-    }
     uint count = 0u;
     for (uint base = 0u; base < coarseCell.y; base += ML_FINE_CHUNK)
     {
@@ -314,26 +318,36 @@ groupshared uint gs_Visible[ML_MAX_LIGHTS / 32u];
             gs_Spheres[load] = MLLightViewSphere(Lights[id]);
         }
         GroupMemoryBarrierWithGroupSync();
-        for (uint k = 0u; k < chunk; ++k)
+        // 32 ライトごとにヒットを 1 語にまとめる。ビットの位置はライト ID ではなくチャンク内の順序。
+        for (uint word = 0u; word * 32u < chunk; ++word)
         {
-            bool hit = false;
+            const uint first = word * 32u;
+            const uint tests = min(32u, chunk - first);
+            uint hits = 0u;
             if (occupied)
             {
-                hit = MLSphereIntersectsAabb(gs_Spheres[k], boundsMin, boundsMax);
-                if (hit)
+                for (uint bit = 0u; bit < tests; ++bit)
                 {
-                    ++count;
-                    if (cacheHitsInMask)
-                    {
-                        hitMask[k >> 5u] |= 1u << (k & 31u);
-                    }
+                    hits |= MLSphereIntersectsAabb(gs_Spheres[first + bit], boundsMin, boundsMax) ? (1u << bit) : 0u;
                 }
             }
-            // ウェーブ全体で同じ k をロックステップ処理しているため、可視ビットの更新をウェーブあたり 1 回に集約する。
-            if (WaveActiveAnyTrue(hit && geometry) && WaveIsFirstLane())
+            count += countbits(hits);
+            if (cacheHitsInMask)
             {
-                const uint id = gs_Ids[k];
-                InterlockedOr(gs_Visible[id >> 5u], 1u << (id & 31u));
+                hitMask[word] = hits;
+            }
+            // 霧専用セルは候補に残すが、可視ライトの集約には不透明面だけを使う。
+            const uint visible = WaveActiveBitOr(geometry ? hits : 0u);
+            if (WaveIsFirstLane())
+            {
+                uint bits = visible;
+                while (bits != 0u)
+                {
+                    const uint bit = firstbitlow(bits);
+                    bits &= bits - 1u;
+                    const uint id = gs_Ids[first + bit];
+                    InterlockedOr(gs_Visible[id >> 5u], 1u << (id & 31u));
+                }
             }
         }
         GroupMemoryBarrierWithGroupSync();
@@ -438,7 +452,7 @@ groupshared uint gs_Visible[ML_MAX_LIGHTS / 32u];
         FineCells[MLCellIndex(tile, slice)] = uint2(offset, stored);
     }
     // このグループで見えたライトをまとめて書き出す（アトミックは語ごとに 1 回）
-    GroupMemoryBarrierWithGroupSync();
+    // gs_Visible への全書き込みは 1 回目の最終チャンク末尾で同期済み。
     for (uint word = groupIndex; word < ML_MAX_LIGHTS / 32u; word += 64u)
     {
         const uint bits = gs_Visible[word];

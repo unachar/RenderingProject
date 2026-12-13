@@ -921,6 +921,16 @@ namespace Una::Blueprint
                          {Data("Hit", PinType::Bool, {}, "Hit"), Data("HitEntity", PinType::Entity, {}, "Hit Entity"),
                           Data("HitPoint", PinType::Float3, {}, "Hit Point"),
                           Data("HitNormal", PinType::Float3, {}, "Hit Normal"), Data("Distance", PinType::Float)}));
+            add(original("Original.SampleMatter", "Sample Matter",
+                         "直近の温度・液相質量比・熱流を取得します。温度が Threshold 以上なら At or Above が true。"
+                         "未計算・対象外なら数値は 0、Valid と At or Above は false です",
+                         "matter sample science temperature threshold 物質 温度 熱流 液相 閾値 自然科学", NodeOp::SampleMatter, true,
+                         {Data("Target", PinType::Entity, {}, "Target", "未接続なら self"),
+                          Data("ThresholdK", PinType::Float, "373.15", "Threshold (K)")},
+                         {Data("Valid", PinType::Bool), Data("TemperatureK", PinType::Float, {}, "Temperature (K)"),
+                          Data("LiquidFraction", PinType::Float, {}, "Liquid Fraction", "全質量に占める液体の割合（0～1）"),
+                          Data("HeatFlowW", PinType::Float, {}, "Heat Flow (W)"),
+                          Data("AtOrAbove", PinType::Bool, {}, "At or Above")}));
             add(original("Original.IsGrounded", "Is Grounded",
                          "Target の真下にレイを飛ばし、Distance 以内に地面があるか調べます", "grounded 接地 地面 ジャンプ",
                          NodeOp::IsGrounded, true, {selfTransform, Data("Distance", PinType::Float, "1.1")},
@@ -962,6 +972,9 @@ namespace Una::Blueprint
             const auto& functions = ApiCatalog::GetStaticFunctions();
             for (const auto& function : functions)
             {
+                // 物質状態は float4 の各成分を型付きピンで返す専用ノードのみを表示する。
+                if (function.Id == BuiltinFunctionId::Matter_Sample)
+                    continue;
                 NodeDefinition d;
                 std::string types;
                 for (ValueType parameter : function.ParameterTypes)

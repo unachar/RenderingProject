@@ -391,7 +391,7 @@ struct MaterialGraphSettings
     int Mode = -1;             // MaterialGraphMode（-1 = 旧グラフ：すべてのピンを使える）
     int Surface = -1;          // 0 Opaque / 1 Masked / 2 Transparent
     int Cull = -1;             // 0 Back / 1 None（両面）/ 2 Front
-    int ShadingModel = -1;     // 0 標準 / 1 クリアコート / 2 布 / 3 肌 / 4 髪 / 5 異方性
+    int ShadingModel = -1;     // 0 標準 / 1 クリアコート / 2 布 / 3 肌 / 4 髪 / 5 異方性 / 6・7 薄膜
     int ShadowMode = -1;       // 0 None / 1 Opaque / 2 AlphaTest / 3 Transmittance / 4 Auto
     float AlphaCutoff = -1.0f; // Opacity Mask Clip Value（負値 = UE 既定 0.3333）
     int BakeResolution = 512;  // ピクセルごとの式をテクスチャへ焼くときの解像度

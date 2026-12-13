@@ -126,6 +126,12 @@ float4 CatmullRomWeights(float fraction)
                   -.5 * square + .5 * cube);
 }
 
+bool UseStaticAccumulation()
+{
+    // 静止面のサンプル蓄積は 2 倍から使う。勾配の計算を伴う方向性カーネルは従来どおり 4 倍から。
+    return Parameters.z > .5 && Parameters.w > .5 && Reconstruction.x > .5 && all(Extent.xy <= Extent.zw * .5);
+}
+
 float4 Reconstruct(float2 uv, out float highFrequency)
 {
     float2 position = uv * Extent.xy - .5;
@@ -137,7 +143,9 @@ float4 Reconstruct(float2 uv, out float highFrequency)
     float4 color = 0;
     float4 supportMin = 1e20;
     float4 supportMax = -1e20;
-    bool veryLowResolution = any(Extent.xy < Extent.zw * .2);
+    // 長く保持する最初の色に負のサイドローブによる明暗の縁を残さない。
+    // 5 倍を超える場合は引き続き全フレームで制限する。
+    bool limitRinging = any(Extent.xy < Extent.zw * .2) || (Parameters.x < .5 && UseStaticAccumulation());
     float4 rowLuma[4];
     [unroll] for (int y = 0; y < 4; ++y)
     {
@@ -148,7 +156,7 @@ float4 Reconstruct(float2 uv, out float highFrequency)
             float4 sampleColor = LoadCurrentColor(pixel);
             rowLuma[y][x] = dot(sampleColor.rgb, float3(.2126, .7152, .0722));
             row += sampleColor * weightsX[x];
-            if (x >= 1 && x <= 2 && y >= 1 && y <= 2 && veryLowResolution)
+            if (x >= 1 && x <= 2 && y >= 1 && y <= 2 && limitRinging)
             {
                 supportMin = min(supportMin, sampleColor);
                 supportMax = max(supportMax, sampleColor);
@@ -165,8 +173,7 @@ float4 Reconstruct(float2 uv, out float highFrequency)
         highFrequency = max(highFrequency, abs(dot(rowLuma[tap], float4(-1, 3, -3, 1))));
         highFrequency = max(highFrequency, abs(dot(column, float4(-1, 3, -3, 1))));
     }
-    // At more than 5x magnification the side lobes span several display pixels.
-    if (veryLowResolution)
+    if (limitRinging)
     {
         color = clamp(color, supportMin, supportMax);
     }
@@ -803,7 +810,7 @@ float4 Resolve(float2 uv, out float outputDepth, out float2 outputDetail, out fl
     }
     bool planarDepthMatches = subpixelAA && footprintTolerance > 0 &&
                               DepthMatches(oldDepth, expected, max(2e-7, expected * .01));
-    [branch] if (directionalSupport && Parameters.w > .5 && planarDepthMatches && !differentSurfaceMotion &&
+    [branch] if (UseStaticAccumulation() && planarDepthMatches && !differentSurfaceMotion &&
                  !thinDepthRidge && motionPixels < .01 && reactive == 0 && animation < .05)
     {
         // Read the two 4-bit counters at the matched pixel. The display output retains its own alpha.
@@ -842,10 +849,11 @@ float4 Resolve(float2 uv, out float outputDepth, out float2 outputDetail, out fl
             uint observations = historyState >> 4;
             float2 sampleOffset = ((float2(pixel) + .5) / Extent.xy - source) * Extent.zw;
             float confidence = exp2(-4.2 * dot(sampleOffset, sampleOffset));
-            // Build the output detail from the first nearby samples, then reduce jitter-driven variation.
+            // 遠いサンプルも距離に応じて混ぜるが、収束を進めるのは約 0.64 出力画素以内の観測だけ。
+            // 初期の単一位相による上書きを抑え、近い観測が揃ったら更新量をさらに落とす。
             float convergence = saturate((float(observations) - 5) / 4.0);
-            float update = lerp(.70, .08, convergence) * confidence;
-            observations = min(observations + (confidence > .1 ? 1u : 0u), 9u);
+            float update = lerp(.40, .05, convergence) * confidence;
+            observations = min(observations + (confidence > .30 ? 1u : 0u), 9u);
             outputHistoryState = ((observations << 4) | (quietFrames + 1u)) / 255.0;
             return float4(lerp(history.rgb, centerColor, update), current.a);
         }

@@ -803,11 +803,16 @@ void ImGuiManager::DrawAdjustmentPanel()
                 fpsColor = EditorPreferences::Warning();
             }
             ImGui::TextColored(fpsColor, "%.1f FPS", fps);
-            ImGui::SameLine();
-            ImGui::TextDisabled("DirectX 12 · Deferred");
-            ImGui::TextDisabled("%u x %u  |  internal %u x %u  |  %.2f ms", GraphicsDevice::GetWidth(),
+            const char* pipeline = RenderConfiguration::GetRenderMode() == RenderMode::DEFERRED
+                                       ? "DirectX 12 · ディファード"
+                                       : "DirectX 12 · フォワード";
+            SameLineIfFits(ImGui::CalcTextSize(pipeline).x);
+            ImGui::PushTextWrapPos(0.0f);
+            ImGui::TextDisabled("%s", pipeline);
+            ImGui::TextDisabled("出力 %u × %u  |  内部 %u × %u  |  %.2f ms", GraphicsDevice::GetWidth(),
                                 GraphicsDevice::GetHeight(), GraphicsDevice::GetSceneWidth(),
                                 GraphicsDevice::GetSceneHeight(), World::GetFrameTimeMs());
+            ImGui::PopTextWrapPos();
 
             ImGui::Spacing();
             ImGui::SeparatorText("映像パイプライン");
@@ -840,7 +845,7 @@ void ImGuiManager::DrawAdjustmentPanel()
             {
                 RenderConfiguration::SetHdr(m_HdrEnabled);
             }
-            ImGui::SameLine();
+            NextCheckboxOnRow("ACES");
             ImGui::Checkbox("ACES", &m_ToneMapEnabled);
             ImGui::SliderFloat(EditorProps::RowLabel("露光").c_str(), &m_Exposure, 0.01f, 10.0f, "%.2f", ImGuiSliderFlags_Logarithmic);
 
@@ -888,7 +893,7 @@ void ImGuiManager::DrawAdjustmentPanel()
             {
                 World::SetVSyncEnabled(vsyncEnabled);
             }
-            ImGui::SameLine();
+            NextCheckboxOnRow("FPS 固定");
             bool fixedFrameRateEnabled = World::IsFixedFrameRateEnabled();
             if (ImGui::Checkbox("FPS 固定", &fixedFrameRateEnabled))
             {

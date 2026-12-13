@@ -126,12 +126,10 @@ static void ReleaseReplacedStreamingPixels(const shared_ptr<TextureStreamingStat
 static ComPtr<ID3D12CommandAllocator> g_BatchCmdAlloc;
 static ComPtr<ID3D12GraphicsCommandList> g_BatchCmdList;
 static bool g_IsBatchLoading = false;
-static ComPtr<ID3D12Fence> g_BatchFence;
-static HANDLE g_BatchFenceEvent = nullptr;
-static UINT64 g_BatchFenceValue = 0;
-static ComPtr<ID3D12Fence> g_SingleFence;
-static HANDLE g_SingleFenceEvent = nullptr;
-static UINT64 g_SingleFenceValue = 0;
+// A batch may record only transitions (e.g. DirectStorage), with no decoded
+// textures or staging buffers. A borrowed list is therefore treated as used.
+static bool g_BatchListUsed = false;
+static bool g_BatchSubmissionFailed = false;
 static mutex g_TextureMutex;
 static mutex g_UploadMutex;
 
@@ -633,6 +631,11 @@ bool TextureManager::IsBatchLoading()
 
 ID3D12GraphicsCommandList* TextureManager::GetBatchCommandList()
 {
+    if (!g_IsBatchLoading)
+    {
+        return nullptr;
+    }
+    g_BatchListUsed = true;
     return g_BatchCmdList.Get();
 }
 
@@ -708,81 +711,27 @@ bool TextureManager::ExecuteCommandListAndSync(ID3D12GraphicsCommandList* cmdLis
         }
     }
 
+    // A cache-only batch must still close the list for its next Reset, but it
+    // need not submit or wait behind unrelated frames already in the queue.
+    if (cmdList == g_BatchCmdList.Get() && !g_BatchListUsed)
+    {
+        return true;
+    }
     ID3D12CommandQueue* queue = GraphicsDevice::GetCommandQueue();
-    ID3D12CommandList* ppCmdLists[] = {cmdList};
-    queue->ExecuteCommandLists(1, ppCmdLists);
-
-    ID3D12Device* device = GraphicsDevice::GetDevice();
-    ComPtr<ID3D12Fence> fence;
-    UINT64 fenceValue;
-    HANDLE waitEvent;
-
-    if (cmdList == g_BatchCmdList.Get())
+    if (!queue || GraphicsDevice::IsDeviceRemoved())
     {
-        if (!g_BatchFence)
-        {
-            if (FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&g_BatchFence))))
-            {
-                Debug::Log("ERROR: CreateFence for batch failed\n");
-                return false;
-            }
-        }
-        if (!g_BatchFenceEvent)
-        {
-            g_BatchFenceEvent = CreateEvent(nullptr, FALSE, FALSE, nullptr);
-            if (!g_BatchFenceEvent)
-            {
-                Debug::Log("ERROR: CreateEvent for batch failed\n");
-                return false;
-            }
-        }
-        fence = g_BatchFence;
-        g_BatchFenceValue++;
-        fenceValue = g_BatchFenceValue;
-        waitEvent = g_BatchFenceEvent;
+        return false;
     }
-    else
-    {
-        if (!g_SingleFence)
-        {
-            if (FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&g_SingleFence))))
-            {
-                Debug::Log("ERROR: CreateFence failed\n");
-                return false;
-            }
-        }
-        if (!g_SingleFenceEvent)
-        {
-            g_SingleFenceEvent = CreateEvent(nullptr, FALSE, FALSE, nullptr);
-            if (!g_SingleFenceEvent)
-            {
-                Debug::Log("ERROR: CreateEvent failed\n");
-                return false;
-            }
-        }
-        fence = g_SingleFence;
-        g_SingleFenceValue++;
-        fenceValue = g_SingleFenceValue;
-        waitEvent = g_SingleFenceEvent;
-    }
-
-    queue->Signal(fence.Get(), fenceValue);
-    if (fence->GetCompletedValue() < fenceValue)
-    {
-        if (FAILED(fence->SetEventOnCompletion(fenceValue, waitEvent)))
-        {
-            Debug::Log("ERROR: SetEventOnCompletion failed\n");
-            return false;
-        }
-        WaitForSingleObject(waitEvent, INFINITE);
-    }
-
-    return true;
+    ID3D12CommandList* lists[] = {cmdList};
+    queue->ExecuteCommandLists(1, lists);
+    // The shared drain checks Signal, event registration, and device loss.
+    // It does not consume the reserved fence for the in-progress frame.
+    return GraphicsDevice::WaitForGpuIdle();
 }
 
 void TextureManager::BeginTextureLoading()
 {
-    if (g_IsBatchLoading)
+    if (g_IsBatchLoading || g_BatchSubmissionFailed)
     {
         return;
     }
@@ -827,6 +776,7 @@ void TextureManager::BeginTextureLoading()
         }
     }
 
+    g_BatchListUsed = false;
     g_IsBatchLoading = true;
 }
 
@@ -934,7 +884,12 @@ void TextureManager::EndTextureLoading()
 
     if (!TextureManager::ExecuteCommandListAndSync(g_BatchCmdList.Get()))
     {
+        // Completion is unknown. Keep both the staging buffers and allocator
+        // alive, and never reuse them before teardown.
+        g_BatchSubmissionFailed = true;
+        g_IsBatchLoading = false;
         Debug::Log("ERROR: Batch command list execution failed\n");
+        return;
     }
 
     vector<UploadPoolEntry> completedUploads;
@@ -1008,7 +963,7 @@ ComPtr<ID3D12Resource> TextureManager::CreateSolidColorTexture(ID3D12Device* dev
     const bool batchMode = g_IsBatchLoading;
     if (batchMode)
     {
-        cmdList = g_BatchCmdList;
+        cmdList = GetBatchCommandList();
         if (!cmdList)
         {
             Debug::Log("ERROR: Batch command list is not initialized (solid color)\n");
@@ -1136,18 +1091,11 @@ void TextureManager::Uninit()
     g_DeferredUploadReturns.clear();
     g_ReservedResourcesSupported = false;
     g_StreamingFrame = 1;
-    g_SingleFence.Reset();
-    g_BatchFence.Reset();
-    if (g_SingleFenceEvent)
-    {
-        CloseHandle(g_SingleFenceEvent);
-        g_SingleFenceEvent = nullptr;
-    }
-    if (g_BatchFenceEvent)
-    {
-        CloseHandle(g_BatchFenceEvent);
-        g_BatchFenceEvent = nullptr;
-    }
+    g_BatchCmdList.Reset();
+    g_BatchCmdAlloc.Reset();
+    g_BatchListUsed = false;
+    g_BatchSubmissionFailed = false;
+    g_IsBatchLoading = false;
 }
 
 bool TextureManager::CreateShaderResourceView(ID3D12Resource* pResource, const D3D12_RESOURCE_DESC& desc, int srvIndex,

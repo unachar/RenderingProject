@@ -2300,7 +2300,8 @@ namespace MaterialGraphPreview
         }
         if (settings.ShadingModel >= 0)
         {
-            result.Data.ShadingModel = static_cast<uint32_t>(std::clamp(settings.ShadingModel, 0, 5));
+            const auto model = static_cast<uint32_t>(settings.ShadingModel);
+            result.Data.ShadingModel = model <= MaterialAssetData::MaxShadingModel ? model : 0u;
         }
         if (settings.ShadowMode >= 0)
         {
