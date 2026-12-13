@@ -346,7 +346,12 @@ namespace DxcShaderWarmup
             request.State = RequestState::Claimed;
             return false;
         }
-        state.RequestCompleted.wait(lock, [&] { return request.State == RequestState::Done; });
+        // 起床してロックを取り直す前に、別の待機スレッドや FinishStartup が結果を回収することがある。
+        state.RequestCompleted.wait(lock, [&] { return request.State != RequestState::Running; });
+        if (request.State != RequestState::Done)
+        {
+            return false; // 回収済みなら呼び出し側で通常のキャッシュを引く。
+        }
         result = request.Result;
         if (code)
         {
