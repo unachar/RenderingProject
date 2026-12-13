@@ -1626,6 +1626,7 @@ void LightingResources::UpdateLightConstantBuffer(float deferredLightStrength)
         LightRenderMode RenderMode = LightRenderMode::Physical;
         bool Directional = false;
         bool AffectsVolumetrics = false;
+        bool AffectsForward = false;
     };
     static_assert(std::is_trivially_copyable_v<VisibleLightCandidate>);
 
@@ -1792,6 +1793,7 @@ void LightingResources::UpdateLightConstantBuffer(float deferredLightStrength)
         candidate.Intensity = light.Intensity * cullWeight;
         candidate.RenderMode = light.RenderMode;
         candidate.AffectsVolumetrics = light.AffectsVolumetrics;
+        candidate.AffectsForward = light.AffectsForward;
         candidate.Position = transform.Position;
         candidate.Directional = light.Type == LightType::Directional;
         if (!calculateTileBounds(light, transform.Position, candidate.MinTileX, candidate.MinTileY, candidate.MaxTileX,
@@ -1929,14 +1931,23 @@ void LightingResources::UpdateLightConstantBuffer(float deferredLightStrength)
     UINT selectedPhysicalLights = 0;
     UINT selectedDecalLights = 0;
     UINT occludedSkipped = 0;
+    const bool forwardGrid = MegaLights::GetSettings().Translucency;
+    // GPU の可視ビットは不透明面だけ。M7 が無効なら、半透明に届く可能性のあるライトを
+    // 2D タイルの補欠として残す。candidates は選択中に変更しない。
+    std::array<const VisibleLightCandidate*, g_kMAX_SHADER_LIGHTS> forwardFallback;
+    UINT fallbackCount = 0;
     for (const VisibleLightCandidate& candidate : candidates)
     {
-        // 負荷削減：グリッドに載っていて、見えている面に届かない（GPU 判定）ライトは定数バッファの枠を使わない
-        // （グリッドは毎フレーム全ライトで作り直すので、見えるようになれば次の読み戻しで戻る）
+        // 不透明面に届かないライトは通常の定数枠から外す。グリッドは毎フレーム再構築して再判定する。
         if (RenderCulling::GetSettings().LightOcclusionCulling && !candidate.AffectsVolumetrics &&
             candidate.Entity < g_kMAX_ENTITIES && megaLightEntities[candidate.Entity] != 0 &&
             MegaLights::IsLightOccluded(candidate.Entity))
         {
+            if (!forwardGrid && candidate.AffectsForward &&
+                selectedPhysicalLights + fallbackCount < screenLightBudget)
+            {
+                forwardFallback[fallbackCount++] = &candidate;
+            }
             ++occludedSkipped;
             continue;
         }
@@ -1957,6 +1968,13 @@ void LightingResources::UpdateLightConstantBuffer(float deferredLightStrength)
             ++selectedDecalLights;
         }
         selectedCandidates.push_back(candidate);
+    }
+    // 既存の定数・タイル枠を奪わないよう、通常の選択後に物理ライトの空き枠だけを埋める。
+    for (UINT i = 0; i < fallbackCount && selectedPhysicalLights < screenLightBudget; ++i)
+    {
+        selectedCandidates.push_back(*forwardFallback[i]);
+        ++selectedPhysicalLights;
+        --occludedSkipped;
     }
     RenderCulling::MutableStats().LightsOccluded = occludedSkipped;
     const UINT lightCount = static_cast<UINT>(selectedCandidates.size());
@@ -2022,7 +2040,7 @@ void LightingResources::UpdateLightConstantBuffer(float deferredLightStrength)
         // グリッドが不透明面を受け持ち、Forward にも影響しないライトはタイルの枠を使わない（他のライトに枠を譲る）
         // M7 で半透明 / Forward もグリッドで評価するなら、グリッドのライトは 2D タイルに入れない
         // （以前は Forward に影響する全ライトをタイルへ詰めており、2000 灯でタイル構築が GPU 約 1.7ms）
-        if (inMegaLightGrid && (!light.AffectsForward || MegaLights::GetSettings().Translucency))
+        if (inMegaLightGrid && (!light.AffectsForward || forwardGrid))
         {
             slotEnd = slotBegin;
         }

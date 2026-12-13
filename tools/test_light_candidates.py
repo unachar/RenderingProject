@@ -18,12 +18,17 @@ def fixture():
         return text[first:text.index(stop, first)]
 
     lights = read("rendering/lightingresources.cpp")
+    mega = read("rendering/megalights.h")
     body = lights[lights.index("    struct VisibleLightCandidate"):]
     code = HARNESS
     for key, value in {
         "@ENUMS@": section(read("scene/light.h"), "enum class LightType", "class Light\n"),
         "@LIGHT@": section(read("ecs/componentmanager.h"), "struct LightComponent\n", "struct SunComponent"),
-        "@GPU@": section(read("rendering/megalights.h"), "    struct GpuLight", "    static_assert(sizeof(GpuLight)"),
+        "@GPU@": section(mega, "    struct GpuLight", "    static_assert(sizeof(GpuLight)"),
+        "@THRESHOLD@": section(mega, "    static constexpr uint8_t kOcclusionFrames =", ";"),
+        "@OCCLUDED@": section(mega, "    static bool IsLightOccluded(", "    static UINT GetOccludedLightCount("),
+        "@SELECT@": section(body, "    static vector<VisibleLightCandidate> selectedCandidates;",
+                            "    const UINT lightCount = static_cast<UINT>(selectedCandidates.size());"),
         "@CANDIDATE@": section(body, "    struct VisibleLightCandidate", "    g_LightGridStats = {};"),
         "@COLLECT@": section(body, "        VisibleLightCandidate candidate{};", '    profileStep.emplace("Lights: MegaLights'),
         "@UPLOAD@": section(body, "            for (const VisibleLightCandidate& candidate : candidates)",
@@ -54,7 +59,20 @@ struct XMFLOAT3 { float x, y, z; };
 struct XMFLOAT4 { float x, y, z, w; };
 @ENUMS@
 @LIGHT@
-namespace MegaLights { @GPU@ }
+namespace MegaLights {
+    @GPU@
+    @THRESHOLD@;
+    array<uint8_t, 7> s_OccludedFrames{};
+    @OCCLUDED@
+    struct { bool Translucency; } settings;
+    auto& GetSettings() { return settings; }
+}
+namespace RenderCulling {
+    struct { bool LightOcclusionCulling; } settings;
+    struct { UINT LightsOccluded; } stats;
+    auto& GetSettings() { return settings; }
+    auto& MutableStats() { return stats; }
+}
 namespace FrameConstants { constexpr int g_kTEXTURE_SRV_START_INDEX = 1, g_kMAX_SRVS = 512; }
 namespace TextureManager { int LoadTexture(const char*) { return 8; } }
 namespace ComponentManager {
@@ -81,6 +99,7 @@ int main()
     lights[4].AffectsVolumetrics = true;
     lights[4].AreaTexturePath = "asset/lighting/area_texture.dds";
     lights[5].RenderMode = LightRenderMode::Decal;
+    lights[6].AffectsForward = false;
     for (EntityID entity : {6u, 5u, 4u, 3u, 2u, 1u, 0u})
     {
         auto& light = lights.at(entity);
@@ -112,6 +131,33 @@ int main()
         assert(constants.LightColors[lightIndex].w == deferredLightStrength * authored[id] * weights[id]);
         assert(lights[id].Intensity == authored[id]);
     }
+    // The GPU feedback is opaque-only. IDs 0 and 6 are hidden, but only 0 affects Forward.
+    // ID 4 remains eligible for volumetrics. ID 1 ranks below 0 but is visible.
+    array<bool, 7> megaLightEntities{};
+    for (auto id : uploaded)
+    {
+        megaLightEntities[id] = true;
+        if (id != 1)
+            MegaLights::s_OccludedFrames[id] = MegaLights::kOcclusionFrames;
+    }
+    auto selectLights = [&](UINT screenLightBudget, bool m7, bool cull) {
+        constexpr UINT decalLightBudget = 1, g_kMAX_SHADER_LIGHTS = 160;
+        MegaLights::settings.Translucency = m7;
+        RenderCulling::settings.LightOcclusionCulling = cull;
+        @SELECT@
+        vector<EntityID> ids;
+        for (const auto& candidate : selectedCandidates)
+            ids.push_back(candidate.Entity);
+        return ids;
+    };
+    const vector<EntityID> visible{2, 4, 1, 3, 5};
+    assert(selectLights(6, true, true) == visible);
+    assert(RenderCulling::stats.LightsOccluded == 2);
+    assert(selectLights(4, false, true) == visible);  // full: never evict a visible light
+    assert((selectLights(6, false, true) == vector<EntityID>{2, 4, 1, 3, 5, 0}));
+    assert(RenderCulling::stats.LightsOccluded == 1);
+    assert(selectLights(6, false, false) == order);
+
     // An owning component (three string paths) would reintroduce per-frame copies.
     return is_trivially_copyable_v<VisibleLightCandidate> ? 0 : 1;
 }
