@@ -108,6 +108,50 @@ int main()
         CheckFrame(XMMatrixRotationQuaternion(XMLoadFloat4(&pose.Rotation)), TransformMath::RotationXYZ(transform.Rotation),
                    "live backend rotation differs from the render frame");
     };
+    // UNA writes pose and velocity directly, but scale and settings wait for the next physics update.
+    auto checkRuntimeEdits = [&] {
+        auto update = [&] {
+            system.Update();
+            refresh();
+        };
+        auto checkHeight = [&](float expected) {
+            float height = cache.Wire.BoxHalfExtent ? cache.Wire.BoxHalfExtent->y : 0.0f;
+            for (const auto& point : cache.Wire.Positions)
+                height = (std::max)(height, point.y);
+            CheckCollider(std::abs(height - expected) < 0.05f, "runtime collider used a stale scale");
+        };
+
+        const auto initial = cache.Body;
+        const auto original = transform;
+        transform.Position.x += 2.0f;
+        transform.Rotation.y += 0.25f;
+        system.SyncRuntimeBodyTransform(id);
+        update();
+        checkLiveRotation();
+        CheckCollider(cache.Body == initial, "pose write rebuilt the body");
+
+        const XMFLOAT3 linear{1, 2, 3}, angular{0.25f, 0.5f, -0.5f};
+        system.ApplyRuntimeVelocity(id, linear, angular);
+        update();
+        XMFLOAT3 v{}, w{};
+        CheckCollider(cache.Body == initial && system.GetRuntimeVelocity(id, v, w) &&
+                          TransformMath::Same(linear, v) && TransformMath::Same(angular, w),
+                      "velocity write rebuilt the body or lost motion");
+
+        transform = original;
+        transform.Scale.y = 2.0f;
+        system.SyncRuntimeBodyTransform(id);
+        update();
+        CheckCollider(cache.Body != initial, "pose write masked a pending scale change");
+        checkHeight(2.0f);
+
+        const auto scaled = cache.Body;
+        transform.Scale = original.Scale;
+        system.ApplyRuntimeVelocity(id, {}, {});
+        update();
+        CheckCollider(cache.Body != scaled, "velocity write masked a pending scale change");
+        checkHeight(1.0f);
+    };
     for (auto engine : {PhysicsEngine::Bullet, PhysicsEngine::Jolt})
     {
         physics.UsePhysicsEngine = engine;
@@ -126,6 +170,7 @@ int main()
         CheckCollider(cache.Body != kInvalidPhysicsBody && !wire.BoxHalfExtent && wire.Edges == preview,
                       "live backend and preview must agree");
         checkLiveRotation();
+        checkRuntimeEdits();
         const auto oldBody = cache.Body;
         system.Update();
         refresh();
@@ -159,6 +204,7 @@ int main()
         CheckCollider(cache.Body != kInvalidPhysicsBody && cache.Wire.BoxHalfExtent && cache.Wire.Edges.empty(),
                       "PhysX runtime lost box fallback");
         checkLiveRotation();
+        checkRuntimeEdits();
         ProjectManager::Stop();
         system.Update();
         std::puts("PhysX preview / runtime fallback: PASS");

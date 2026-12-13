@@ -1078,10 +1078,15 @@ void PhysicsSystem::ApplyRuntimeVelocity(EntityID entity,
     }
 
     auto& physics = ComponentManager::GetComponentUnchecked<PhysicsComponent>(entity);
+    const auto bodyIt = m_EntityBodies.find(entity);
+    const auto* transform = bodyIt != m_EntityBodies.end() && ComponentManager::HasComponent<TransformComponent>(entity)
+                                ? &ComponentManager::GetComponentUnchecked<TransformComponent>(entity)
+                                : nullptr;
+    // A live velocity write must not acknowledge pending scale or other body settings.
+    const bool settingsCurrent = transform && bodyIt->second.SettingsHash == GetSettingsHash(physics, *transform);
     physics.Velocity = linearVelocity;
     physics.AngularVelocity = angularVelocity;
 
-    auto bodyIt = m_EntityBodies.find(entity);
     if (bodyIt == m_EntityBodies.end())
     {
         return;
@@ -1090,11 +1095,10 @@ void PhysicsSystem::ApplyRuntimeVelocity(EntityID entity,
     if (IPhysicsBackend* backend = GetBackend(bodyIt->second.Engine))
     {
         backend->SetBodyVelocity(bodyIt->second.Body, linearVelocity, angularVelocity);
-    }
-    if (ComponentManager::HasComponent<TransformComponent>(entity))
-    {
-        const auto& transform = ComponentManager::GetComponentUnchecked<TransformComponent>(entity);
-        bodyIt->second.SettingsHash = GetSettingsHash(physics, transform);
+        if (settingsCurrent)
+        {
+            bodyIt->second.SettingsHash = GetSettingsHash(physics, *transform);
+        }
     }
 }
 
@@ -1119,5 +1123,4 @@ void PhysicsSystem::SyncRuntimeBodyTransform(EntityID entity)
         const PhysicsTransform pose = BuildColliderPose(physics, transform);
         backend->SetBodyTransform(bodyIt->second.Body, pose, true);
     }
-    bodyIt->second.SettingsHash = GetSettingsHash(physics, transform);
 }
