@@ -270,5 +270,57 @@ int main()
         Check(shader.Success && shader.Hlsl.find("(--a)") != std::string::npos, "Custom decrement was rewritten");
     }
 
-    std::cout << "PASS: Swizzle, bypass, implicit inputs, mixed graphs, ramp colors and signed literals (CPU / VM / HLSL)\n";
+    {
+        const auto resolve = [](AssetHandle, MaterialSamplerType) { return 1; };
+        Check(MaterialGraph::IsPinVectorEditable(Kind::Output, size_t(Pin::DisplacementScroll)) &&
+              !MaterialGraph::IsPinVectorEditable(Kind::Output, size_t(Pin::POM)), "Wrong output XY pin");
+        struct XYInput
+        {
+            Kind kind;
+            size_t pin;
+        };
+        for (const auto [kind, pin] : {XYInput{Kind::Panner, 2}, XYInput{Kind::Rotator, 3},
+                                       XYInput{Kind::RadialGradient, 1}, XYInput{Kind::RenderFlowUV, 1},
+                                       XYInput{Kind::FlowMap, 1}})
+        {
+            Fixture f;
+            const auto id = f.Add(kind);
+            auto* node = f.graph.FindNode(id);
+            if (kind == Kind::FlowMap)
+                node->Texture = 1;
+            for (size_t i = 0; i <= node->InputPins.size(); ++i)
+                Check(MaterialGraph::IsPinVectorEditable(kind, i) == (i == pin), "Wrong XY input");
+            const std::array<float, 4> xy = {-.25f, 1.5f, 0, 0};
+            std::array<float, 4> unset;
+            unset.fill(std::numeric_limits<float>::quiet_NaN());
+            node->PinVectors.resize(pin + 1, unset);
+            node->PinVectors[pin] = xy;
+            MaterialGraph saved;
+            Check(MaterialGraph::Deserialize(f.graph.Serialize(), saved, f.error), f.error);
+            Eval::Topology topology;
+            Eval::BuildTopology(saved, topology);
+            Eval::Evaluator eval(saved, topology, {});
+            eval.Reset({});
+            const auto value = eval.Input(*saved.FindNode(id), pin);
+            Check(value.N == 2 && value.V[0] == xy[0] && value.V[1] == xy[1], "Lost signed XY input");
+
+            // The same values wired as a constant must take precedence over the stored override.
+            const auto source = f.Add(Kind::Constant2Vector);
+            f.graph.FindNode(source)->Value = xy;
+            f.graph.FindNode(id)->PinVectors[pin] = {};
+            f.Link(source, id, pin);
+            Vm::Options options;
+            options.TargetNode = id;
+            const auto vm = Vm::Compile(saved, resolve, options);
+            const auto linked = Vm::Compile(f.graph, resolve, options);
+            const auto shader = MaterialGraphCompiler::GenerateGpu(saved, resolve, id);
+            const auto linkedShader = MaterialGraphCompiler::GenerateGpu(f.graph, resolve, id);
+            Check(vm.Success && linked.Success && vm.Texels == linked.Texels && vm.InstructionDims == linked.InstructionDims,
+                  "Inline XY changed VM code");
+            Check(shader.Success && linkedShader.Success && shader.Hlsl == linkedShader.Hlsl,
+                  "Inline XY changed GPU expressions");
+        }
+    }
+
+    std::cout << "PASS: Swizzle, bypass, implicit inputs, mixed graphs, ramp colors, signed literals and inline XY (CPU / VM / HLSL)\n";
 }

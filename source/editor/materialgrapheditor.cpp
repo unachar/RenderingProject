@@ -1583,7 +1583,7 @@ namespace
         ImGui::PopID();
     }
 
-    // ---- ベクトルピンの直値（色 / 法線 / 洞窟の座標）
+    // ---- ベクトルピンの直値（色 / 法線 / UV の速度・中心 / 洞窟の座標）
     // ポップアップを開いてから閉じるまでの編集は Undo 1 回にまとめる
     void DrawPinVectorBox(GraphDocument& document, MaterialGraphNode& node, size_t input)
     {
@@ -1591,8 +1591,9 @@ namespace
         const bool overridden = MaterialGraph::HasPinVector(node, input);
         const auto current = MaterialGraph::UnconnectedInputValue(node, input);
         const bool normal = node.Kind == Kind::Output && input == static_cast<size_t>(MaterialOutputPin::Normal);
+        const bool xy = definition.Inputs[input].Type == MaterialGraphType::Vector2;
         const bool coordinate =
-            node.Kind == Kind::CaveTunnel || node.Kind == Kind::CaveChamber || node.Kind == Kind::WorldBoxMask;
+            xy || node.Kind == Kind::CaveTunnel || node.Kind == Kind::CaveChamber || node.Kind == Kind::WorldBoxMask;
         const bool alpha = definition.Inputs[input].Type == MaterialGraphType::Vector4;
         ImVec4 swatch(current[0], current[1], current[2], alpha ? current[3] : 1.0f);
         if (normal)
@@ -1609,13 +1610,23 @@ namespace
         ImGuiColorEditFlags flags = ImGuiColorEditFlags_NoTooltip | ImGuiColorEditFlags_NoDragDrop;
         flags |= alpha || !overridden ? ImGuiColorEditFlags_AlphaPreviewHalf : ImGuiColorEditFlags_NoAlpha;
         const float height = ImGui::GetFrameHeight();
-        const bool clicked = coordinate ? ImGui::SmallButton("XYZ##PinVector")
-                                        : ImGui::ColorButton("##PinVector", swatch, flags, ImVec2(height * 1.8f, height * 0.8f));
-        CanvasTooltip(normal || coordinate
-                          ? "%s: 未接続のときの値%s\nX %.3f  Y %.3f  Z %.3f\nクリックで編集。ピンの右クリックで既定に戻す"
-                          : "%s: 未接続のときの値%s\nR %.3f  G %.3f  B %.3f\nクリックで編集。ピンの右クリックで既定に戻す",
-                      definition.Inputs[input].Name, overridden ? "" : "（未設定 = 既定値）", current[0], current[1],
-                      current[2]);
+        const bool clicked = coordinate
+            ? ImGui::SmallButton(xy ? "XY##PinVector" : "XYZ##PinVector")
+            : ImGui::ColorButton("##PinVector", swatch, flags, ImVec2(height * 1.8f, height * 0.8f));
+        const char* pinName = definition.Inputs[input].Name;
+        const char* suffix = overridden ? "" : "（未設定 = 既定値）";
+        if (xy)
+        {
+            CanvasTooltip("%s: 未接続のときの値%s\nX %.3f  Y %.3f\nクリックで編集。ピンの右クリックで既定に戻す",
+                          pinName, suffix, current[0], current[1]);
+        }
+        else
+        {
+            CanvasTooltip(normal || coordinate
+                              ? "%s: 未接続のときの値%s\nX %.3f  Y %.3f  Z %.3f\nクリックで編集。ピンの右クリックで既定に戻す"
+                              : "%s: 未接続のときの値%s\nR %.3f  G %.3f  B %.3f\nクリックで編集。ピンの右クリックで既定に戻す",
+                          pinName, suffix, current[0], current[1], current[2]);
+        }
         ImGui::PopID();
         if (!clicked)
         {
@@ -1634,7 +1645,8 @@ namespace
         g_CanvasPopup.MaxHeight = FLT_MAX;
         g_CanvasPopup.AnchorHeight = max.y - min.y + 4.0f;
         const auto original = current;
-        g_CanvasPopup.Body = [input, normal, alpha, coordinate, original](GraphDocument& target, MaterialGraphNode& edited) {
+        g_CanvasPopup.Body = [input, normal, alpha, coordinate, xy, original](GraphDocument& target,
+                                                                             MaterialGraphNode& edited) {
             const auto& pin = MaterialGraph::Definition(edited.Kind).Inputs[input];
             ImGui::TextUnformatted(pin.Name);
             ImGui::Separator();
@@ -1642,14 +1654,15 @@ namespace
             bool changed = false;
             if (normal || coordinate)
             {
-                for (size_t component = 0; component < 3; ++component)
+                const float speed = (normal || xy) ? 0.005f : 0.05f;
+                for (size_t component = 0; component < (xy ? 2u : 3u); ++component)
                 {
                     ImGui::PushID(static_cast<int>(component));
                     ImGui::TextColored(ComponentColor(component), "%s", ComponentName(component));
                     ImGui::SameLine();
                     ImGui::SetNextItemWidth(ImGui::GetFontSize() * 8.0f);
                     PushComponentFieldStyle(component);
-                    changed |= ImGui::DragFloat("##VectorComponent", &value[component], normal ? 0.005f : 0.05f,
+                    changed |= ImGui::DragFloat("##VectorComponent", &value[component], speed,
                                                 normal ? -1.0f : 0.0f, normal ? 1.0f : 0.0f, "%.3f");
                     PopComponentFieldStyle();
                     ImGui::PopID();

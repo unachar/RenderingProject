@@ -3666,6 +3666,14 @@ bool MaterialGraph::HasConnectedComponent(const MaterialGraphNode& node) const
 
 bool MaterialGraph::IsPinVectorEditable(MaterialNodeKind kind, size_t input)
 {
+    // UV / Time は自動入力のまま、速度・中心・流れだけを XY で指定できるようにする。
+    if (kind == Kind::Panner || kind == Kind::Rotator || kind == Kind::RadialGradient ||
+        kind == Kind::RenderFlowUV || kind == Kind::FlowMap)
+    {
+        const auto& pins = Definition(kind).Inputs;
+        return input < pins.size() && pins[input].Type == Type::Vector2 &&
+               MaterialGraphMath::DefaultInput(kind, input) == MaterialGraphMath::SpecialInput::None;
+    }
     if (kind == Kind::CaveTunnel || kind == Kind::CaveChamber || kind == Kind::WorldBoxMask)
     {
         return input == 1 || input == 2;
