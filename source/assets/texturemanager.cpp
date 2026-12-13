@@ -857,6 +857,9 @@ void TextureManager::EndTextureLoading()
         {
             resource = LoadTextureToDevice(device, d.Metadata, *d.Image);
         }
+        // UpdateSubresources copies to staging, and streamable mips own their pixels.
+        // Release the decoded image now; staging stays alive through the batch fence.
+        d.Image.reset();
         if (!resource)
         {
             ok = false;
