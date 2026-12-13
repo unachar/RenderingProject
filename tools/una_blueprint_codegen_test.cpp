@@ -279,6 +279,48 @@ static void CheckIntegerReroutes()
     }
 }
 
+static void CheckWildcardFanOut()
+{
+    for (bool scalar : {true, false})
+    {
+        auto asset = MakeDefaultAsset();
+        auto& graph = asset.Graphs.front();
+        const auto type = scalar ? PinType::Float : PinType::Float3;
+        asset.Variables.push_back({"First", type});
+        asset.Variables.push_back({"Second", scalar ? PinType::Int : PinType::Float2});
+        graph.Nodes.reserve(graph.Nodes.size() + 3);
+        auto& source = AddNode(asset, graph, scalar ? "Math.Add" : "Math.MakeVector", 0, 0, {}, type);
+        source.Inputs.at(0).Default = "2.25";
+        source.Inputs.at(1).Default = "1.5";
+        if (!scalar)
+            source.Inputs.at(2).Default = "9";
+        auto& first = AddNode(asset, graph, "Variable.Set", 0, 0, "First");
+        auto& second = AddNode(asset, graph, "Variable.Set", 0, 0, "Second");
+        const auto out = source.Outputs.front().Id;
+        const auto dest = second.Inputs.at(1).Id;
+        std::string error;
+        Check(Connect(asset, graph, graph.Nodes.front().Outputs.front().Id, first.Inputs.front().Id, error) &&
+              Connect(asset, graph, first.Outputs.front().Id, second.Inputs.front().Id, error) &&
+              Connect(asset, graph, out, first.Inputs.at(1).Id, error), "Cannot create typed source");
+        const auto before = Serialize(asset);
+        Check(CanConnect(graph, out, dest, error) == scalar && !error.empty(), "Wrong fan-out preview");
+        Check(Connect(asset, graph, out, dest, error) == scalar, "Wrong fan-out result");
+        Check(source.ValueType == type && graph.IsPinLinked(first.Inputs.at(1).Id), "First consumer lost its type");
+        if (!scalar)
+            Check(Serialize(asset) == before, "Rejected connection changed vector pins or links");
+
+        Asset loaded;
+        Check(Deserialize(Serialize(asset), loaded, error), "Cannot reload fan-out");
+        auto code = GenerateSource(loaded);
+        SameSource(GenerateSource(asset), code);
+        Check(CompileAndMap(code), "Cannot compile fan-out");
+        Check(scalar ? code.Code.find("First = (2.25f + 1.5f);") != std::string::npos &&
+                           code.Code.find("Second = int((2.25f + 1.5f));") != std::string::npos
+                     : code.Code.find("First = float3(2.25f, 1.5f, 9.0f);") != std::string::npos,
+              "Adding a consumer changed the original values");
+    }
+}
+
 static void CheckTraversalAllocations()
 {
     auto asset = MakeDefaultAsset();
@@ -349,6 +391,7 @@ int main()
     CheckEdges();
     CheckCameraTarget();
     CheckIntegerReroutes();
+    CheckWildcardFanOut();
     for (int pairs : {2, 32, 128, 384})
     {
         const auto joins = MakeJoins(pairs);

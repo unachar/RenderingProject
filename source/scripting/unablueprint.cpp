@@ -1844,7 +1844,10 @@ namespace Una::Blueprint
             }
             for (const auto& pin : node.Outputs)
             {
-                if (pin.Id != exceptPin && isWildPin(pin, false) && graph.IsPinLinked(pin.Id))
+                // データ出力は分岐できる。入力の差し替えと違い、同じ出力の既存リンクも型を固定する。
+                // 実行ピンも扱う中継点は従来の型解決を維持する。
+                if ((pin.Id != exceptPin || def.Op != NodeOp::Reroute) && isWildPin(pin, false) &&
+                    graph.IsPinLinked(pin.Id))
                 {
                     return true;
                 }
