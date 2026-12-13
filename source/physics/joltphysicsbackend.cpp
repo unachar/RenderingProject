@@ -544,6 +544,16 @@ class JoltPhysicsBackend final : public IPhysicsBackend
                                                              ToJolt(transform.Rotation), activationValue);
     }
 
+    bool GetBodyVelocity(PhysicsBodyHandle body, XMFLOAT3& linear, XMFLOAT3& angular) const override
+    {
+        if (!m_Physics || body == kInvalidPhysicsBody) return false;
+        JPH::Vec3 v, w;
+        m_Physics->GetBodyInterface().GetLinearAndAngularVelocity(ToBodyId(body), v, w);
+        linear = {v.GetX(), v.GetY(), v.GetZ()};
+        angular = {w.GetX(), w.GetY(), w.GetZ()};
+        return true;
+    }
+
     void SetBodyVelocity(PhysicsBodyHandle body, const XMFLOAT3& linearVelocity,
                          const XMFLOAT3& angularVelocity) override
     {

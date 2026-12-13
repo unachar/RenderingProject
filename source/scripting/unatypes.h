@@ -143,6 +143,7 @@ namespace Una
 
     struct EditablePropertyInfo
     {
+        std::string Header;
         std::string Name;
         ValueType Type = ValueType::Float;
         uint16_t GlobalSlot = 0;

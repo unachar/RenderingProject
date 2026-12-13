@@ -176,6 +176,7 @@ class PhysicsSystem final : public SystemBase
     void ResetSimulation();
     // 重力を変更し、初期化済みのすべてのバックエンドへ即座に反映する
     void SetGravity(const DirectX::XMFLOAT3& gravity);
+    bool GetRuntimeVelocity(EntityID entity, DirectX::XMFLOAT3& linear, DirectX::XMFLOAT3& angular) const;
     void ApplyRuntimeVelocity(EntityID entity,
                               const DirectX::XMFLOAT3& linearVelocity,
                               const DirectX::XMFLOAT3& angularVelocity);

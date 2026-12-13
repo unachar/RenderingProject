@@ -122,6 +122,8 @@ class RenderGraph
 
     struct ResourceRecord
     {
+        uint32_t LastPass = UINT_MAX;
+        uint32_t LastUsage = 0;
         bool Transient = false;
         D3D12_RESOURCE_DESC Desc{};
         UINT ArenaIndex = UINT_MAX;
@@ -139,7 +141,6 @@ class RenderGraph
         Queue QueueType = Queue::Graphics;
         string Name;
         vector<Usage> Usages;
-        vector<uint32_t> Dependencies;
         ExecuteCallback Execute;
     };
 

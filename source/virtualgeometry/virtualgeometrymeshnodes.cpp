@@ -77,19 +77,34 @@ namespace VirtualGeometryMeshNodes
             std::vector<uint32_t> RequestedMaterials;
         };
 
-        // ワーカースレッドの結果（DXIL のコンパイルだけ。ステートオブジェクトはメインスレッドで作る）
+        struct BuildInput
+        {
+            PipelineDesc Desc;
+            std::wstring PixelEntry;
+            ComPtr<ID3DBlob> Generic;
+            ComPtr<ID3D12Device5> Device;
+            DXGI_FORMAT VisibilityFormat = DXGI_FORMAT_UNKNOWN;
+            bool ClusteredRayQuery = false;
+        };
+
+        struct BuildResult
+        {
+            std::shared_ptr<Graph> Value;
+            std::string Note, Error;
+            double Milliseconds = 0.0;
+        };
+
         struct CompileResult
         {
             ComPtr<IDxcBlob> SlotLibrary;    // 専用区画の表を埋め込んだ版（区画があるときだけ）
             ComPtr<IDxcBlob> GenericLibrary; // 汎用 1 区画の版
             std::string Error;
-            double Milliseconds = 0.0;
         };
 
         struct Pending
         {
-            std::future<CompileResult> Future;
-            std::vector<SlotSource> Slots;
+            std::future<BuildResult> Future;
+            bool Stale = false;
             std::vector<ID3DBlob*> Key;
             std::vector<uint32_t> Materials;
         };
@@ -177,12 +192,14 @@ namespace VirtualGeometryMeshNodes
             }
         };
 
-        // ---------------------------------------------------------------- ステートオブジェクトの作成（メインスレッド）
+        // Serialize driver builds and the crash marker without blocking the render thread.
+        std::mutex g_GraphCreationMutex;
         HRESULT CreateGraph(Variant variant, IDxcBlob* library, const std::vector<ID3DBlob*>& pixels, bool renamePixels,
-                            const PipelineDesc& desc, Graph& graph, std::string& error)
+                            const BuildInput& input, Graph& graph, std::string& error)
         {
-            ComPtr<ID3D12Device5> device;
-            if (FAILED(GraphicsDevice::GetDevice()->QueryInterface(IID_PPV_ARGS(&device))))
+            const auto& desc = input.Desc;
+            auto* device = input.Device.Get();
+            if (!device)
             {
                 error = "ID3D12Device5 を取得できません";
                 return E_NOINTERFACE;
@@ -193,7 +210,7 @@ namespace VirtualGeometryMeshNodes
             // RT Clusters 有効時は、SM 6.9 未満のピクセルシェーダーの RayQuery にクラスター化ジオメトリを許可する。
             const D3D12_STATE_OBJECT_CONFIG config{
                 D3D12_STATE_OBJECT_FLAG_WORK_GRAPHS_USE_GRAPHICS_STATE_FOR_GLOBAL_ROOT_SIGNATURE |
-                (PersistentPsoCache::AllowsClusteredRayQuery()
+                (input.ClusteredRayQuery
                  ? D3D12_STATE_OBJECT_FLAG_RAYQUERY_ALLOW_CLUSTERED_GEOMETRY_ON_PRE_SM69_SHADERS
                  : D3D12_STATE_OBJECT_FLAG_NONE)};
             const D3D12_GLOBAL_ROOT_SIGNATURE globalRoot{desc.Root.Get()};
@@ -205,7 +222,7 @@ namespace VirtualGeometryMeshNodes
                 // ビジビリティバッファ：レンダーターゲットは 1 つ（VISIBILITY）
                 targets = {};
                 targets.NumRenderTargets = 1;
-                targets.RTFormats[0] = Data().GpuDrivenVisibilityFormat;
+                targets.RTFormats[0] = input.VisibilityFormat;
             }
             const DXGI_FORMAT depthFormat = desc.DepthFormat;
             D3D12_RASTERIZER_DESC rasterizer = desc.Rasterizer;
@@ -376,7 +393,7 @@ namespace VirtualGeometryMeshNodes
             return S_OK;
         }
 
-        bool CompileLibrary(Variant variant, const std::vector<uint32_t>& materials, ComPtr<IDxcBlob>& library,
+        bool CompileLibrary(Variant variant, const PipelineDesc& desc, const std::vector<uint32_t>& materials, ComPtr<IDxcBlob>& library,
                             std::string& error)
         {
             std::vector<MeshNodeCompiler::Define> defines;
@@ -399,8 +416,7 @@ namespace VirtualGeometryMeshNodes
             // 三角形を詰め直す mesh node（GPU 駆動・地形）は、固定機能が背面を捨てる PSO のときだけ
             // シェーダーでも先に背面を捨てる（CreateGraph の固定機能と同じ判定。表は時計回り）
             {
-                const D3D12_RASTERIZER_DESC& rasterizer =
-                    IsTerrain(variant) ? Data().Terrain.Rasterizer : Data().Desc.Rasterizer;
+                const auto& rasterizer = desc.Rasterizer;
                 const bool cullBack = (variant == Variant::GpuDrivenOccluder ||
                                        rasterizer.CullMode == D3D12_CULL_MODE_BACK) &&
                                       !rasterizer.FrontCounterClockwise;
@@ -423,23 +439,20 @@ namespace VirtualGeometryMeshNodes
             return MeshNodeCompiler::Compile(path, L"lib_6_9", nullptr, true, defines, library, error);
         }
 
-        CompileResult Compile(Variant variant, std::vector<uint32_t> materials)
+        CompileResult Compile(Variant variant, const PipelineDesc& desc, const std::vector<uint32_t>& materials)
         {
-            const auto begin = std::chrono::steady_clock::now();
             CompileResult output;
-            if (!materials.empty() && !CompileLibrary(variant, materials, output.SlotLibrary, output.Error))
+            if (!materials.empty() && !CompileLibrary(variant, desc, materials, output.SlotLibrary, output.Error))
             {
                 // 専用区画の版が作れなくても、汎用の版で続ける
                 WriteGraphicsLog("VG mesh nodes: slot library compile failed: %s\n", output.Error.c_str());
                 output.SlotLibrary.Reset();
                 output.Error.clear();
             }
-            if (!CompileLibrary(variant, {}, output.GenericLibrary, output.Error))
+            if (!CompileLibrary(variant, desc, {}, output.GenericLibrary, output.Error))
             {
                 output.GenericLibrary.Reset();
             }
-            output.Milliseconds =
-                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count();
             return output;
         }
 
@@ -461,12 +474,14 @@ namespace VirtualGeometryMeshNodes
                           retired.end());
         }
 
-        // コンパイル済みの DXIL からステートオブジェクトを作る（メインスレッド。描画と並行して作らない）
-        std::shared_ptr<Graph> CreateFromCompiled(Variant variant, const CompileResult& compiled,
-                                                  const std::vector<SlotSource>& slots, std::string& note,
-                                                  std::string& error)
+        BuildInput CaptureInput(Variant variant)
         {
-            auto desc = Data().Desc; // GPU 駆動はルートシグネチャだけ差し替える
+            BuildInput input;
+            GraphicsDevice::GetDevice()->QueryInterface(IID_PPV_ARGS(&input.Device));
+            input.ClusteredRayQuery = PersistentPsoCache::AllowsClusteredRayQuery();
+            input.VisibilityFormat = Data().GpuDrivenVisibilityFormat;
+            auto& desc = input.Desc;
+            desc = Data().Desc;
             if (IsGpuDriven(variant))
             {
                 desc.Root = Data().GpuDrivenRoot;
@@ -495,7 +510,17 @@ namespace VirtualGeometryMeshNodes
                                 : variant == Variant::MeshletVelocity ? desc.MeshletVelocityPixel.Get()
                                 : variant == Variant::OpaqueNoDepth   ? desc.OpaqueNoDepthPixel.Get()
                                                                       : desc.OpaquePixel.Get();
-            if (!desc.Root || !generic)
+            input.Generic = generic;
+            input.PixelEntry = desc.PixelEntry;
+            return input;
+        }
+
+        std::shared_ptr<Graph> CreateFromCompiled(Variant variant, const CompileResult& compiled,
+                                                  const BuildInput& input, const std::vector<SlotSource>& slots,
+                                                  std::string& note, std::string& error)
+        {
+            auto* generic = input.Generic.Get();
+            if (!input.Desc.Root || !generic)
             {
                 error = "パイプラインの設定が登録されていません";
                 return nullptr;
@@ -510,7 +535,7 @@ namespace VirtualGeometryMeshNodes
                     materials.push_back(slot.Material);
                 }
                 auto graph = std::make_shared<Graph>();
-                if (SUCCEEDED(CreateGraph(variant, compiled.SlotLibrary.Get(), pixels, true, desc, *graph, error)))
+                if (SUCCEEDED(CreateGraph(variant, compiled.SlotLibrary.Get(), pixels, true, input, *graph, error)))
                 {
                     graph->Materials = std::move(materials);
                     return graph;
@@ -527,7 +552,7 @@ namespace VirtualGeometryMeshNodes
                 return nullptr;
             }
             auto graph = std::make_shared<Graph>();
-            if (FAILED(CreateGraph(variant, compiled.GenericLibrary.Get(), {generic}, false, desc, *graph, error)))
+            if (FAILED(CreateGraph(variant, compiled.GenericLibrary.Get(), {generic}, false, input, *graph, error)))
             {
                 return nullptr;
             }
@@ -545,25 +570,24 @@ namespace VirtualGeometryMeshNodes
                 {
                     continue;
                 }
-                const CompileResult compiled = pending.Future.get();
+                auto result = pending.Future.get();
                 auto& stats = state.Stats.Variants[index];
                 stats.Building = false;
+                if (pending.Stale)
+                {
+                    continue;
+                }
                 ++stats.Builds;
-                stats.Note.clear();
-                const auto begin = std::chrono::steady_clock::now();
-                std::string error;
-                std::shared_ptr<Graph> graph =
-                    CreateFromCompiled(static_cast<Variant>(index), compiled, pending.Slots, stats.Note, error);
-                stats.BuildMilliseconds =
-                    compiled.Milliseconds +
-                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count();
-                pending.Slots.clear();
+                stats.Note = std::move(result.Note);
+                stats.BuildMilliseconds = result.Milliseconds;
+                auto graph = std::move(result.Value);
+                const auto& error = result.Error;
                 if (!graph)
                 {
                     stats.Error = error;
                     state.Failed[index] = true;
                     WriteGraphicsLog("VG mesh nodes: variant %u unavailable: %s\n", index, error.c_str());
-                    break; // 1 フレームに作るのは 1 つまで
+                    break;
                 }
                 stats.Error.clear();
                 graph->RequestedKey = pending.Key;
@@ -575,7 +599,7 @@ namespace VirtualGeometryMeshNodes
                 stats.BackingBytes = state.Graphs[index]->BackingBytes;
                 WriteGraphicsLog("VG mesh nodes: variant %u ready (slots %u, backing %llu bytes, %.1f ms)\n", index,
                                  stats.Slots, stats.BackingBytes, stats.BuildMilliseconds);
-                break; // 1 フレームに作るのは 1 つまで（作成は重く、残りは次のフレーム）
+                break; // 1 回のポーリングで 1 つだけ入れ替える
             }
         }
 
@@ -595,9 +619,22 @@ namespace VirtualGeometryMeshNodes
                 pending.Key.push_back(slot.Pixel.Get());
                 pending.Materials.push_back(slot.Material);
             }
-            pending.Slots = std::move(slots);
+            pending.Stale = false;
             state.Stats.Variants[index].Building = true;
-            pending.Future = std::async(std::launch::async, Compile, variant, pending.Materials);
+            pending.Future = std::async(std::launch::async,
+                [variant, slots = std::move(slots), materials = pending.Materials, input = CaptureInput(variant)]() mutable {
+                    const auto start = std::chrono::steady_clock::now();
+                    input.Desc.PixelEntry = input.PixelEntry.c_str();
+                    const auto compiled = Compile(variant, input.Desc, materials);
+                    BuildResult result;
+                    {
+                        std::lock_guard lock(g_GraphCreationMutex);
+                        result.Value = CreateFromCompiled(variant, compiled, input, slots, result.Note, result.Error);
+                    }
+                    result.Milliseconds = std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - start).count();
+                    return result;
+                });
         }
 
         // 登録済みの PS のうち、MaterialGraphSpecialization が破棄した PSO（参照が自分だけ）を捨てる
@@ -741,6 +778,7 @@ namespace VirtualGeometryMeshNodes
         for (uint32_t index = 0; index < kVariantCount; ++index)
         {
             Retire(std::move(state.Graphs[index]));
+            state.Builds[index].Stale = true;
             state.Failed[index] = false;
             state.Stats.Variants[index].Ready = false;
         }
@@ -952,6 +990,7 @@ namespace VirtualGeometryMeshNodes
                                       Variant::GpuDrivenOccluder})
         {
             Retire(std::move(state.Graphs[Index(variant)]));
+            state.Builds[Index(variant)].Stale = true;
             state.Failed[Index(variant)] = false;
             state.Stats.Variants[Index(variant)].Ready = false;
         }
@@ -994,6 +1033,7 @@ namespace VirtualGeometryMeshNodes
         for (const Variant variant : {Variant::TerrainGeometry, Variant::TerrainVisibility})
         {
             Retire(std::move(state.Graphs[Index(variant)]));
+            state.Builds[Index(variant)].Stale = true;
             state.Failed[Index(variant)] = false;
             state.Stats.Variants[Index(variant)].Ready = false;
         }
@@ -1007,7 +1047,7 @@ namespace VirtualGeometryMeshNodes
         {
             return;
         }
-        // 作成は 1 フレームに 1 つ（裏でコンパイル）。できるまで・失敗したときは従来の AS/MS で描く
+        // バックグラウンドでの作成中と失敗時は従来の AS/MS で描く
         for (const Variant variant : {Variant::TerrainGeometry, Variant::TerrainVisibility})
         {
             if (!state.Graphs[Index(variant)])

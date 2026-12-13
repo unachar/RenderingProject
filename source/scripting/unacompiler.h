@@ -107,6 +107,8 @@ namespace Una
         CallUser,
         CallBuiltinStatic,
         CallBuiltinMethod,
+        Schedule,
+        Wait,
         Return,
     };
 
@@ -130,6 +132,7 @@ namespace Una
 
     struct CompiledFunctionInfo
     {
+        bool IsCoroutine = false;
         std::string Name;
         ValueType ReturnType = ValueType::Void;
         std::vector<ValueType> ParameterTypes;

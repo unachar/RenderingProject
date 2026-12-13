@@ -3281,6 +3281,10 @@ void ImGuiManager::DrawComponentInspector(EntityID entity)
             for (size_t propIdx = 0; propIdx < editableProps.size() && propIdx < script.Properties.size(); ++propIdx)
             {
                 const auto& meta = editableProps[propIdx];
+                if (!meta.Header.empty())
+                {
+                    ImGui::SeparatorText(meta.Header.c_str());
+                }
                 auto& val = script.Properties[propIdx];
                 bool propChanged = false;
 

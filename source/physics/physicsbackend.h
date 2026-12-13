@@ -80,6 +80,8 @@ class IPhysicsBackend
     virtual void DestroyBody(PhysicsBodyHandle body) = 0;
     virtual bool GetBodyTransform(PhysicsBodyHandle body, PhysicsTransform& transform) const = 0;
     virtual void SetBodyTransform(PhysicsBodyHandle body, const PhysicsTransform& transform, bool activate) = 0;
+    virtual bool GetBodyVelocity(PhysicsBodyHandle body, DirectX::XMFLOAT3& linear,
+                                 DirectX::XMFLOAT3& angular) const = 0;
     virtual void SetBodyVelocity(PhysicsBodyHandle body, const DirectX::XMFLOAT3& linearVelocity,
                                  const DirectX::XMFLOAT3& angularVelocity) = 0;
 

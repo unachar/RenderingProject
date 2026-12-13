@@ -280,6 +280,9 @@ namespace
         vector<GeometryKey> CompactionPending;
         bool CompactionReadbackValid = false;
         ComPtr<ID3D12Resource> TopLevel;
+        vector<D3D12_RAYTRACING_INSTANCE_DESC> PendingInstances;
+        vector<D3D12_RAYTRACING_INSTANCE_DESC> BuiltInstances;
+        UINT64 BuiltBlasRevision = 0;
         ComPtr<ID3D12Resource> Scratch;
         ComPtr<ID3D12Resource> Instances;
         ComPtr<ID3D12Resource> Result;
@@ -362,6 +365,8 @@ XMFLOAT4 g_PreviousShadowDistances{};
     UINT g_FrameIndex = 0;
     UINT g_InstanceCount = 0;
     UINT64 g_Serial = 0;
+    // Includes in-place updates where the BLAS address alone cannot identify a change.
+    UINT64 g_BlasRevision = 1;
     bool g_Active = false;
     bool g_ReflectionsActive = false;
     bool g_GiActive = false;
@@ -600,6 +605,7 @@ XMFLOAT4 g_PreviousShadowDistances{};
 
         void CompleteBuild(ID3D12Resource* result)
         {
+            ++g_BlasRevision;
             m_FinishBarriers.push_back(CD3DX12_RESOURCE_BARRIER::UAV(result));
         }
 
@@ -788,6 +794,7 @@ XMFLOAT4 g_PreviousShadowDistances{};
             {
                 continue;
             }
+            ++g_BlasRevision;
             commandList->CopyRaytracingAccelerationStructure(compacted->GetGPUVirtualAddress(),
                                                              level.Result->GetGPUVirtualAddress(),
                                                              D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT);
@@ -2587,7 +2594,8 @@ XMFLOAT4 g_PreviousShadowDistances{};
         frame.GlassReady = false;
         frame.HasTransmittanceShadowCasters = false;
         frame.SceneGeometry.clear();
-        vector<D3D12_RAYTRACING_INSTANCE_DESC> instances;
+        auto& instances = frame.PendingInstances;
+        instances.clear();
         instances.reserve((min)(geometry.size(), static_cast<size_t>(kMaximumInstances)));
         g_BlasStats = {};
         // 前回このスロットで照会したコンパクションサイズを反映する（BLAS のアドレスが変わるので TLAS 構築前）。
@@ -2782,6 +2790,14 @@ XMFLOAT4 g_PreviousShadowDistances{};
         {
             return false;
         }
+        // Reuse only this fence-completed slot. Compare every transform, mask, ID, flag and BLAS address.
+        if (frame.TopLevel && frame.BuiltBlasRevision == g_BlasRevision &&
+            frame.BuiltInstances.size() == instances.size() &&
+            std::memcmp(frame.BuiltInstances.data(), instances.data(), instances.size() * sizeof(instances.front())) == 0)
+        {
+            return true;
+        }
+        frame.BuiltInstances.clear();
         if (!EnsureBuffer(frame.Instances, instances.size() * sizeof(instances.front()), D3D12_HEAP_TYPE_UPLOAD,
                           D3D12_RESOURCE_STATE_GENERIC_READ, L"TLAS Instance Descriptions"))
         {
@@ -2802,7 +2818,6 @@ XMFLOAT4 g_PreviousShadowDistances{};
         inputs.InstanceDescs = frame.Instances->GetGPUVirtualAddress();
         inputs.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE;
         // 最適化：ドライバーへのサイズ照会は、インスタンス数かフラグが変わったときだけ行う。
-        // TLAS 自体は従来どおり毎フレーム構築する（構築内容・タイミングは変更なし）。
         if (frame.PrebuildCount != g_InstanceCount || frame.PrebuildFlags != inputs.Flags)
         {
             frame.PrebuildSizes = {};
@@ -2830,6 +2845,8 @@ XMFLOAT4 g_PreviousShadowDistances{};
         commandList->BuildRaytracingAccelerationStructure(&build, 0, nullptr);
         const auto barrier = CD3DX12_RESOURCE_BARRIER::UAV(frame.TopLevel.Get());
         commandList->ResourceBarrier(1, &barrier);
+        frame.BuiltInstances.swap(instances);
+        frame.BuiltBlasRevision = g_BlasRevision;
         return true;
     }
 

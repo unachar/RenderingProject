@@ -1,0 +1,57 @@
+// UNA Script
+Physics m_Physics;
+bool grounded = false;
+
+@header("移動設定")
+@editable(0.0f, 20.0f)
+float MoveSpeed = 5.0f;
+
+@editable(0.0f, 20.0f)
+float JumpSpeed = 6.5f;
+
+void OnStart()
+{
+    m_Physics = AddComponent<Physics>();
+    m_Physics.UseGravity = true;
+    m_Physics.SetVelocity(float3(0.0f, 0.0f, 0.0f));
+}
+
+void OnUpdate(float dt)
+{
+    float x = 0.0f;
+    float z = 0.0f;
+    if (Input::IsKeyHeld(Key::W)) z -= 1.0f;
+    if (Input::IsKeyHeld(Key::S)) z += 1.0f;
+    if (Input::IsKeyHeld(Key::A)) x -= 1.0f;
+    if (Input::IsKeyHeld(Key::D)) x += 1.0f;
+
+    float speed = MoveSpeed;
+    if (x != 0.0f && z != 0.0f) speed *= 0.70710678f;
+
+    // 水平方向の入力では重力やジャンプによる上下速度を変えない。
+    float y = m_Physics.Velocity.y;
+    if (Input::IsKeyPress(Key::Space) && grounded)
+    {
+        y = JumpSpeed;
+        grounded = false;
+    }
+    m_Physics.SetVelocity(float3(x * speed, y, z * speed));
+}
+
+void OnCollisionEnter(Entity other, float3 point, float3 normal)
+{
+    if (normal.y > 0.5f && other.GetName() == "Ground" && m_Physics.Velocity.y <= 0.1f)
+    {
+        grounded = true;
+    }
+}
+
+void OnCollisionStay(Entity other, float3 point, float3 normal)
+{
+    OnCollisionEnter(other, point, normal);
+}
+
+void OnCollisionExit(Entity other)
+{
+    if (other.GetName() == "Ground") grounded = false;
+}

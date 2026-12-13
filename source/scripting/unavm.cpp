@@ -220,14 +220,22 @@ namespace Una
 
             std::vector<std::string> compacted(instance.Program->StringLiterals.begin(),
                                                instance.Program->StringLiterals.end());
-            for (Value& globalVal : instance.Globals)
-            {
-                if (globalVal.Type == ValueType::String && globalVal.IntValue >= static_cast<int32_t>(literalCount))
+            auto preserve = [&](std::vector<Value>& values) {
+                for (Value& value : values)
                 {
-                    const std::string preserved = GetStringFromPool(instance, globalVal.IntValue);
-                    globalVal.IntValue = static_cast<int32_t>(compacted.size());
-                    compacted.push_back(preserved);
+                    if (value.Type == ValueType::String && value.IntValue >= static_cast<int32_t>(literalCount))
+                    {
+                        const auto index = value.IntValue;
+                        value.IntValue = static_cast<int32_t>(compacted.size());
+                        compacted.push_back(GetStringFromPool(instance, index));
+                    }
                 }
+            };
+            preserve(instance.Globals);
+            preserve(instance.DebugFrame.Values);
+            for (auto& task : instance.Tasks)
+            {
+                preserve(task.Values);
             }
             instance.StringPool = std::move(compacted);
         }
@@ -243,6 +251,18 @@ namespace Una
                     physicsSystem->SyncRuntimeBodyTransform(entity);
                 }
             }
+        }
+
+        // The component stores the last requested velocity. Gravity and contacts change the live body.
+        PhysicsSystem* ReadVelocity(EntityID entity, const PhysicsComponent& ph, XMFLOAT3& linear, XMFLOAT3& angular)
+        {
+            auto* system = SystemManager::GetSystem<PhysicsSystem>();
+            if (!system || !system->GetRuntimeVelocity(entity, linear, angular))
+            {
+                linear = ph.Velocity;
+                angular = ph.AngularVelocity;
+            }
+            return system;
         }
 
         bool ReadComponentField(ScriptRuntimeInstance& instance, const Value& owner, BuiltinFieldId fieldId,
@@ -316,15 +336,12 @@ namespace Una
                         Value::MakeBool(ComponentManager::GetComponentUnchecked<PhysicsComponent>(entity).UsePhysics);
                     return true;
 
-                case BuiltinFieldId::Physics_Velocity: {
-                    const auto& ph = ComponentManager::GetComponentUnchecked<PhysicsComponent>(entity);
-                    outResult = Value::MakeFloat3(ph.Velocity.x, ph.Velocity.y, ph.Velocity.z);
-                    return true;
-                }
-
+                case BuiltinFieldId::Physics_Velocity:
                 case BuiltinFieldId::Physics_AngularVelocity: {
                     const auto& ph = ComponentManager::GetComponentUnchecked<PhysicsComponent>(entity);
-                    outResult = Value::MakeFloat3(ph.AngularVelocity.x, ph.AngularVelocity.y, ph.AngularVelocity.z);
+                    XMFLOAT3 linear, angular;
+                    ReadVelocity(entity, ph, linear, angular);
+                    outResult = MakeFloat3Value(fieldId == BuiltinFieldId::Physics_Velocity ? linear : angular);
                     return true;
                 }
 
@@ -579,29 +596,20 @@ namespace Una
                     return true;
                 }
 
-                case BuiltinFieldId::Physics_Velocity: {
+                case BuiltinFieldId::Physics_Velocity:
+                case BuiltinFieldId::Physics_AngularVelocity: {
                     auto& ph = ComponentManager::GetComponentUnchecked<PhysicsComponent>(entity);
-                    const XMFLOAT3 linear = {rhs.VectorValue[0], rhs.VectorValue[1], rhs.VectorValue[2]};
-                    if (PhysicsSystem* physicsSystem = SystemManager::GetSystem<PhysicsSystem>())
+                    XMFLOAT3 linear, angular;
+                    auto* system = ReadVelocity(entity, ph, linear, angular);
+                    auto& target = fieldId == BuiltinFieldId::Physics_Velocity ? linear : angular;
+                    target = {rhs.VectorValue[0], rhs.VectorValue[1], rhs.VectorValue[2]};
+                    if (system)
                     {
-                        physicsSystem->ApplyRuntimeVelocity(entity, linear, ph.AngularVelocity);
+                        system->ApplyRuntimeVelocity(entity, linear, angular);
                     }
                     else
                     {
                         ph.Velocity = linear;
-                    }
-                    return true;
-                }
-
-                case BuiltinFieldId::Physics_AngularVelocity: {
-                    auto& ph = ComponentManager::GetComponentUnchecked<PhysicsComponent>(entity);
-                    const XMFLOAT3 angular = {rhs.VectorValue[0], rhs.VectorValue[1], rhs.VectorValue[2]};
-                    if (PhysicsSystem* physicsSystem = SystemManager::GetSystem<PhysicsSystem>())
-                    {
-                        physicsSystem->ApplyRuntimeVelocity(entity, ph.Velocity, angular);
-                    }
-                    else
-                    {
                         ph.AngularVelocity = angular;
                     }
                     return true;
@@ -1056,6 +1064,23 @@ namespace Una
         }
 
         instance.StringPool = program->StringLiterals;
+        instance.FloatKernels.clear();
+        char enableJit[2]{};
+        if (GetEnvironmentVariableA("DX12_UNA_FLOAT_JIT", enableJit, sizeof(enableJit)) == 1 && enableJit[0] == '1')
+        {
+            instance.FloatKernels.resize(program->Functions.size());
+            size_t compiledCount = 0;
+            for (size_t i = 0; i < program->Functions.size() && compiledCount < 32; ++i)
+            {
+                auto& kernel = instance.FloatKernels[i];
+                kernel = FloatKernel::Compile(*program, program->Functions[i]);
+                if (kernel.Code) ++compiledCount;
+            }
+        }
+        instance.Tasks.clear();
+        instance.DebugFrame = {};
+        instance.Step = instance.Resume = false;
+        instance.LastUpdateSteps = 0;
         instance.Globals.assign(program->Globals.size(), Value::MakeVoid());
         if (instance.Stack.size() < 512)
         {
@@ -1096,21 +1121,42 @@ namespace Una
         {
             return false;
         }
-        if (instance.Program->OnUpdateFunctionIndex < 0)
+        if (instance.DebugFrame.Function >= 0 && !instance.Resume && !instance.Step)
         {
             return true;
         }
 
         const auto beginTime = std::chrono::steady_clock::now();
+        instance.LastUpdateSteps = 0;
+        if (instance.Program->OnUpdateFunctionIndex < 0 || instance.DebugFrame.Function >= 0)
+        {
+            CompactTransientStringsIfNeeded(instance);
+        }
         bool ok = true;
-        if (instance.Program->OnUpdateTakesDeltaTime)
+        if (instance.DebugFrame.Function >= 0)
+        {
+            ok = ExecuteFunction(instance, entity, instance.DebugFrame.Function, nullptr, 0, nullptr,
+                                 &instance.DebugFrame, true);
+        }
+        else if (instance.Program->OnUpdateFunctionIndex >= 0)
         {
             const Value dtArg = Value::MakeFloat(deltaTime);
-            ok = ExecuteFunction(instance, entity, instance.Program->OnUpdateFunctionIndex, &dtArg, 1, nullptr);
+            ok = ExecuteFunction(instance, entity, instance.Program->OnUpdateFunctionIndex, &dtArg,
+                                 instance.Program->OnUpdateTakesDeltaTime ? 1 : 0, nullptr, nullptr, true);
         }
-        else
+        // Only run each queued coroutine once per update, including wait(0).
+        const size_t count = instance.Tasks.size();
+        for (size_t i = 0; ok && instance.DebugFrame.Function < 0 && i < count; ++i)
         {
-            ok = ExecuteFunction(instance, entity, instance.Program->OnUpdateFunctionIndex, nullptr, 0, nullptr);
+            auto task = std::move(instance.Tasks.front());
+            instance.Tasks.pop_front();
+            task.Delay -= deltaTime;
+            if (task.Delay > 0)
+            {
+                instance.Tasks.push_back(std::move(task));
+                continue;
+            }
+            ok = ExecuteFunction(instance, entity, task.Function, nullptr, 0, nullptr, &task);
         }
         const auto endTime = std::chrono::steady_clock::now();
         instance.LastUpdateMicroseconds = std::chrono::duration<double, std::micro>(endTime - beginTime).count();
@@ -1169,7 +1215,8 @@ namespace Una
     }
 
     bool VirtualMachine::ExecuteFunction(ScriptRuntimeInstance& instance, EntityID selfEntity, int32_t functionIndex,
-                                         const Value* args, size_t argCount, Value* outReturnValue)
+                                         const Value* args, size_t argCount, Value* outReturnValue,
+                                         SuspendedExecution* continuation, bool debugUpdate)
     {
         if (!instance.Program || functionIndex < 0 ||
             static_cast<size_t>(functionIndex) >= instance.Program->Functions.size())
@@ -1177,7 +1224,10 @@ namespace Una
             return false;
         }
 
-        CompactTransientStringsIfNeeded(instance);
+        if (!continuation)
+        {
+            CompactTransientStringsIfNeeded(instance);
+        }
 
         const CompiledProgram& program = *instance.Program;
         const CompiledFunctionInfo& entryFunction = program.Functions[static_cast<size_t>(functionIndex)];
@@ -1206,6 +1256,33 @@ namespace Una
         Value* globals = instance.Globals.data();
 
         uint32_t ip = entryFunction.EntryIp;
+        int previousLine = -1;
+        const bool stepping = debugUpdate && instance.Step;
+        if (continuation)
+        {
+            ip = continuation->Ip;
+            frameBase = continuation->Base;
+            stackTop = static_cast<uint32_t>(continuation->Values.size());
+            if (instance.Stack.size() < stackTop)
+            {
+                instance.Stack.resize(stackTop);
+            }
+            std::copy(continuation->Values.begin(), continuation->Values.end(), instance.Stack.begin());
+            instance.CallFrames = std::move(continuation->Frames);
+            *continuation = {};
+            if (debugUpdate)
+            {
+                previousLine = instructions[ip].SourceLine;
+                instance.Step = instance.Resume = false;
+            }
+        }
+        auto suspend = [&](SuspendedExecution& frame) {
+            frame.Function = functionIndex;
+            frame.Ip = ip;
+            frame.Base = frameBase;
+            frame.Values.assign(instance.Stack.begin(), instance.Stack.begin() + stackTop);
+            frame.Frames = std::move(instance.CallFrames);
+        };
         uint32_t executedSteps = 0;
 
         auto raiseRuntimeError = [&](int line, const std::string& message) -> bool {
@@ -1227,7 +1304,22 @@ namespace Una
 
         while (ip < instructionCount)
         {
-            if (++executedSteps > kMaxInstructionsPerCall)
+            if (debugUpdate && (instance.BreakLine > 0 || stepping))
+            {
+                const int line = instructions[ip].SourceLine;
+                if (line != previousLine && (stepping || line == instance.BreakLine))
+                {
+                    suspend(instance.DebugFrame);
+                    return true;
+                }
+                previousLine = line;
+            }
+            if (debugUpdate || continuation)
+            {
+                ++instance.LastUpdateSteps;
+            }
+            if (++executedSteps > kMaxInstructionsPerCall || ((debugUpdate || continuation) &&
+                instance.LastUpdateSteps > kMaxInstructionsPerCall))
             {
                 return raiseRuntimeError(instructions[ip].SourceLine,
                                          "スクリプトの命令実行数が上限を超えました（無限ループの可能性があります）");
@@ -1476,6 +1568,11 @@ namespace Una
                     break;
 
                 case OpCode::FloatToInt:
+                    if (!(stack[stackTop - 1].VectorValue[0] >= -2147483648.0f &&
+                          stack[stackTop - 1].VectorValue[0] < 2147483648.0f))
+                    {
+                        return raiseRuntimeError(inst.SourceLine, "int に変換できない値です");
+                    }
                     stack[stackTop - 1] = Value::MakeInt(static_cast<int32_t>(stack[stackTop - 1].VectorValue[0]));
                     break;
 
@@ -1491,6 +1588,10 @@ namespace Una
                 }
 
                 case OpCode::NegateInt:
+                    if (stack[stackTop - 1].IntValue == INT32_MIN)
+                    {
+                        return raiseRuntimeError(inst.SourceLine, "整数の符号反転でオーバーフローしました");
+                    }
                     stack[stackTop - 1].IntValue = -stack[stackTop - 1].IntValue;
                     break;
 
@@ -1509,41 +1610,38 @@ namespace Una
                     stack[stackTop - 1] = Value::MakeBool(!stack[stackTop - 1].BoolValue);
                     break;
 
-                case OpCode::AddInt: {
-                    const int32_t b = stack[--stackTop].IntValue;
-                    stack[stackTop - 1].IntValue += b;
-                    break;
-                }
-
-                case OpCode::SubInt: {
-                    const int32_t b = stack[--stackTop].IntValue;
-                    stack[stackTop - 1].IntValue -= b;
-                    break;
-                }
-
-                case OpCode::MulInt: {
-                    const int32_t b = stack[--stackTop].IntValue;
-                    stack[stackTop - 1].IntValue *= b;
-                    break;
-                }
-
-                case OpCode::DivInt: {
-                    const int32_t b = stack[--stackTop].IntValue;
-                    if (b == 0)
-                    {
-                        return raiseRuntimeError(inst.SourceLine, "整数 0 による除算が発生しました");
-                    }
-                    stack[stackTop - 1].IntValue /= b;
-                    break;
-                }
-
+                case OpCode::AddInt:
+                case OpCode::SubInt:
+                case OpCode::MulInt:
+                case OpCode::DivInt:
                 case OpCode::ModInt: {
-                    const int32_t b = stack[--stackTop].IntValue;
-                    if (b == 0)
+                    const int64_t b = stack[--stackTop].IntValue;
+                    const int64_t a = stack[stackTop - 1].IntValue;
+                    if (inst.Op == OpCode::DivInt || inst.Op == OpCode::ModInt)
                     {
-                        return raiseRuntimeError(inst.SourceLine, "整数 0 による剰余演算が発生しました");
+                        if (b == 0)
+                        {
+                            return raiseRuntimeError(inst.SourceLine, "整数 0 による除算または剰余演算が発生しました");
+                        }
+                        if (a == INT32_MIN && b == -1)
+                        {
+                            return raiseRuntimeError(inst.SourceLine, "整数の除算でオーバーフローしました");
+                        }
                     }
-                    stack[stackTop - 1].IntValue %= b;
+                    int64_t result = 0;
+                    switch (inst.Op)
+                    {
+                        case OpCode::AddInt: result = a + b; break;
+                        case OpCode::SubInt: result = a - b; break;
+                        case OpCode::MulInt: result = a * b; break;
+                        case OpCode::DivInt: result = a / b; break;
+                        default: result = a % b; break;
+                    }
+                    if (result < INT32_MIN || result > INT32_MAX)
+                    {
+                        return raiseRuntimeError(inst.SourceLine, "整数演算でオーバーフローしました");
+                    }
+                    stack[stackTop - 1].IntValue = static_cast<int32_t>(result);
                     break;
                 }
 
@@ -1857,6 +1955,31 @@ namespace Una
                     }
                     break;
 
+                case OpCode::Schedule: {
+                    if (instance.Tasks.size() >= 128)
+                    {
+                        return raiseRuntimeError(inst.SourceLine, "同時実行できる coroutine は128個までです");
+                    }
+                    const auto& fn = program.Functions[inst.OperandA];
+                    auto& task = instance.Tasks.emplace_back();
+                    task.Function = static_cast<int32_t>(inst.OperandA);
+                    task.Ip = fn.EntryIp;
+                    stackTop -= inst.OperandB;
+                    task.Values.assign(stack + stackTop, stack + stackTop + inst.OperandB);
+                    task.Values.resize(fn.LocalSlotCount);
+                    break;
+                }
+                case OpCode::Wait: {
+                    const float seconds = stack[--stackTop].VectorValue[0];
+                    if (!std::isfinite(seconds) || seconds < 0 || instance.Tasks.size() >= 128)
+                    {
+                        return raiseRuntimeError(inst.SourceLine, "wait の時間が無効か、coroutine が上限に達しました");
+                    }
+                    auto& task = instance.Tasks.emplace_back();
+                    task.Delay = seconds;
+                    suspend(task);
+                    return true;
+                }
                 case OpCode::CallUser: {
                     if (instance.CallFrames.size() >= kMaxCallDepth)
                     {
@@ -1864,6 +1987,23 @@ namespace Una
                                                  "関数呼び出しのネスト上限を超えました（無限再帰の可能性があります）");
                     }
                     const CompiledFunctionInfo& callee = program.Functions[inst.OperandA];
+                    if (!instance.FloatKernels.empty() && !stepping && instance.BreakLine <= 0)
+                    {
+                        const auto& kernel = instance.FloatKernels[inst.OperandA];
+                        if (kernel.Code && executedSteps + kernel.Cost <= kMaxInstructionsPerCall &&
+                            instance.LastUpdateSteps + kernel.Cost <= kMaxInstructionsPerCall)
+                        {
+                            const uint32_t base = stackTop - inst.OperandB;
+                            const auto run = reinterpret_cast<FloatKernel::Entry>(kernel.Code.get());
+                            const float result = run(stack + base, constants);
+                            ensureStackCapacity(base + 1);
+                            instance.Stack[base] = Value::MakeFloat(result);
+                            stackTop = base + 1;
+                            executedSteps += kernel.Cost;
+                            if (debugUpdate || continuation) instance.LastUpdateSteps += kernel.Cost;
+                            break;
+                        }
+                    }
                     instance.CallFrames.push_back({ip, functionIndex, frameBase});
                     frameBase = stackTop - inst.OperandB;
                     stackTop = frameBase + callee.LocalSlotCount;
@@ -2819,8 +2959,8 @@ namespace Una
                                     "Physics コンポーネントが存在しないオブジェクトに対して物理メソッドを呼び出しました");
                             }
                             auto& ph = ComponentManager::GetComponentUnchecked<PhysicsComponent>(receiver.EntityValue);
-                            XMFLOAT3 linear = ph.Velocity;
-                            XMFLOAT3 angular = ph.AngularVelocity;
+                            XMFLOAT3 linear, angular;
+                            auto* physicsSystem = ReadVelocity(receiver.EntityValue, ph, linear, angular);
                             const Value& vecArg = stack[argBase];
                             const float invMass = 1.0f / (std::max)(ph.Mass, 0.0001f);
 
@@ -2846,7 +2986,7 @@ namespace Una
                                 linear.z += vecArg.VectorValue[2] * scale;
                             }
 
-                            if (PhysicsSystem* physicsSystem = SystemManager::GetSystem<PhysicsSystem>())
+                            if (physicsSystem)
                             {
                                 physicsSystem->ApplyRuntimeVelocity(receiver.EntityValue, linear, angular);
                             }

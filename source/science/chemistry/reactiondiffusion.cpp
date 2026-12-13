@@ -3,6 +3,9 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#if defined(_M_X64)
+#include <emmintrin.h>
+#endif
 
 namespace Science
 {
@@ -96,6 +99,15 @@ namespace Science
         const double flowSpeedX = std::fabs(p.FlowX);
         const double flowSpeedY = std::fabs(p.FlowY);
         const int lastX = m_Width - 1;
+#if defined(_M_X64)
+        // Two independent interior cells per lane pair. Keep the scalar operation order and precision.
+        __m128d peak = _mm_setzero_pd();
+        const auto dt = _mm_set1_pd(timeStep);
+        const auto feed = _mm_set1_pd(p.Feed);
+        const auto loss = _mm_set1_pd(p.Feed + p.Kill);
+        const auto diffU = _mm_set1_pd(p.DiffusionU);
+        const auto diffV = _mm_set1_pd(p.DiffusionV);
+#endif
         for (int y = 0; y < m_Height; ++y)
         {
             int up = y - 1;
@@ -142,12 +154,57 @@ namespace Science
             };
             // 左端・内側・右端に分け、内側のループから折り返しの分岐をなくす
             updateCell(0, lastX, 1);
-            for (int x = 1; x < lastX; ++x)
+            int x = 1;
+#if defined(_M_X64)
+            for (; x + 1 < lastX; x += 2)
+            {
+                const auto u = _mm_loadu_pd(rowU + x);
+                const auto v = _mm_loadu_pd(rowV + x);
+                const auto laplacian = [x](const double* row, const double* above, const double* below, __m128d center) {
+                    auto sum = _mm_add_pd(_mm_loadu_pd(row + x - 1), _mm_loadu_pd(row + x + 1));
+                    sum = _mm_add_pd(sum, _mm_loadu_pd(above + x));
+                    sum = _mm_add_pd(sum, _mm_loadu_pd(below + x));
+                    return _mm_sub_pd(sum, _mm_mul_pd(_mm_set1_pd(4.0), center));
+                };
+                const auto reaction = _mm_mul_pd(_mm_mul_pd(u, v), v);
+                auto rateU = _mm_sub_pd(_mm_mul_pd(diffU, laplacian(rowU, upU, downU, u)), reaction);
+                rateU = _mm_add_pd(rateU, _mm_mul_pd(feed, _mm_sub_pd(_mm_set1_pd(1.0), u)));
+                auto rateV = _mm_add_pd(_mm_mul_pd(diffV, laplacian(rowV, upV, downV, v)), reaction);
+                rateV = _mm_sub_pd(rateV, _mm_mul_pd(loss, v));
+                if constexpr (Advect)
+                {
+                    const int upstreamX = p.FlowX >= 0.0 ? x - 1 : x + 1;
+                    const auto flow = [&](const double* row, const double* upstream, __m128d center) {
+                        const auto dx = _mm_sub_pd(_mm_loadu_pd(row + upstreamX), center);
+                        const auto dy = _mm_sub_pd(_mm_loadu_pd(upstream + x), center);
+                        return _mm_add_pd(_mm_mul_pd(_mm_set1_pd(flowSpeedX), dx),
+                                          _mm_mul_pd(_mm_set1_pd(flowSpeedY), dy));
+                    };
+                    rateU = _mm_add_pd(rateU, flow(rowU, upstreamRowU, u));
+                    rateV = _mm_add_pd(rateV, flow(rowV, upstreamRowV, v));
+                }
+                const auto newU = _mm_add_pd(u, _mm_mul_pd(dt, rateU));
+                const auto newV = _mm_add_pd(v, _mm_mul_pd(dt, rateV));
+                _mm_storeu_pd(nextU + x, newU);
+                _mm_storeu_pd(nextV + x, newV);
+                const auto absU = _mm_andnot_pd(_mm_set1_pd(-0.0), newU);
+                const auto absV = _mm_andnot_pd(_mm_set1_pd(-0.0), newV);
+                const auto stiffness = _mm_add_pd(_mm_mul_pd(absV, absV),
+                    _mm_mul_pd(_mm_mul_pd(_mm_set1_pd(2.0), absU), absV));
+                peak = _mm_max_pd(stiffness, peak);
+            }
+#endif
+            for (; x < lastX; ++x)
             {
                 updateCell(x, x - 1, x + 1);
             }
             updateCell(lastX, lastX - 1, 0);
         }
+#if defined(_M_X64)
+        double maxima[2];
+        _mm_storeu_pd(maxima, peak);
+        largestStiffness = std::max(largestStiffness, std::max(maxima[0], maxima[1]));
+#endif
         m_U.swap(m_NextU);
         m_V.swap(m_NextV);
         return largestStiffness;

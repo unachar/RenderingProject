@@ -456,6 +456,19 @@ class PhysXPhysicsBackend final : public IPhysicsBackend
         }
     }
 
+    bool GetBodyVelocity(PhysicsBodyHandle body, XMFLOAT3& linear, XMFLOAT3& angular) const override
+    {
+        const auto it = m_Bodies.find(body);
+        if (it == m_Bodies.end()) return false;
+        const auto* actor = it->second.Actor->is<PxRigidDynamic>();
+        if (!actor) return false;
+        const auto v = actor->getLinearVelocity();
+        const auto w = actor->getAngularVelocity();
+        linear = {v.x, v.y, v.z};
+        angular = {w.x, w.y, w.z};
+        return true;
+    }
+
     void SetBodyVelocity(PhysicsBodyHandle body, const XMFLOAT3& linearVelocity,
                          const XMFLOAT3& angularVelocity) override
     {

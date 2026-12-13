@@ -224,7 +224,7 @@ bool ScriptSystem::EnsureCompiled(EntityID entity, ScriptComponent& component, b
     }
 
     const uint64_t currentHash = ComputeSourceHash(component.SourceCode);
-    if (!forceRecompile && runtime.CompiledSourceHash == currentHash &&
+    if (!forceRecompile && runtime.CompiledSourceHash == currentHash && runtime.CompiledAssetPath == component.AssetPath &&
         (runtime.Program != nullptr || runtime.HasCompileError))
     {
         return !runtime.HasCompileError;
@@ -237,8 +237,16 @@ bool ScriptSystem::EnsureCompiled(EntityID entity, ScriptComponent& component, b
     const auto compileEnd = std::chrono::steady_clock::now();
 
     runtime.LastCompileMilliseconds = std::chrono::duration<double, std::milli>(compileEnd - compileBegin).count();
+    const bool preserve = ProjectManager::IsPlaying() && runtime.Started && runtime.Program &&
+                          runtime.GlobalsInitialized && runtime.CompiledAssetPath == component.AssetPath;
     runtime.CompiledSourceHash = currentHash;
+    runtime.CompiledAssetPath = component.AssetPath;
     runtime.HasCompileError = !success;
+    if (!success && preserve)
+    {
+        // Keep the last valid values for the next successful edit. Execution stays disabled.
+        return false;
+    }
     runtime.HasRuntimeError = false;
     runtime.RuntimeErrorMessage.clear();
     runtime.Started = false;
@@ -251,7 +259,46 @@ bool ScriptSystem::EnsureCompiled(EntityID entity, ScriptComponent& component, b
     }
 
     SyncEditablePropertyEntries(component, *compiled);
-    Una::VirtualMachine::InitializeInstance(runtime, compiled, entity, component.Properties);
+    if (!preserve)
+    {
+        return Una::VirtualMachine::InitializeInstance(runtime, compiled, entity, component.Properties);
+    }
+
+    const auto previous = runtime.Program;
+    const auto values = std::move(runtime.Globals);
+    const auto strings = std::move(runtime.StringPool);
+    if (!Una::VirtualMachine::InitializeInstance(runtime, compiled, entity, component.Properties))
+    {
+        return false;
+    }
+    for (const auto& dest : compiled->Globals)
+    {
+        if (dest.IsConst || dest.IsEditable)
+        {
+            continue;
+        }
+        for (const auto& src : previous->Globals)
+        {
+            if (src.Name != dest.Name || src.Type != dest.Type || src.IsConst || src.IsEditable)
+            {
+                continue;
+            }
+            auto value = values[src.Slot];
+            if (value.Type == Una::ValueType::String)
+            {
+                const size_t index = static_cast<size_t>(value.IntValue);
+                if (index >= strings.size())
+                {
+                    break;
+                }
+                value.IntValue = static_cast<int32_t>(runtime.StringPool.size());
+                runtime.StringPool.push_back(strings[index]);
+            }
+            runtime.Globals[dest.Slot] = value;
+            break;
+        }
+    }
+    runtime.Started = true;
     return true;
 }
 

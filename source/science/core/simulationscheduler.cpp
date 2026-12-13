@@ -84,13 +84,24 @@ namespace Science
 
     void SimulationScheduler::UpdateLod()
     {
-        std::vector<SimulationLod::Load> loads;
-        loads.reserve(m_Entries.size());
-        for (const Entry& entry : m_Entries)
+        bool changed = m_PreviousBudget != m_BudgetMillisecondsPerSecond || m_Loads.size() != m_Entries.size();
+        m_Loads.resize(m_Entries.size());
+        for (size_t i = 0; i < m_Entries.size(); ++i)
         {
-            loads.push_back({entry.System->UpdateRateHz(), entry.AverageCostMilliseconds, entry.System->Importance()});
+            const auto& entry = m_Entries[i];
+            const SimulationLod::Load load{entry.System->UpdateRateHz(), entry.AverageCostMilliseconds,
+                                           entry.System->Importance()};
+            auto& previous = m_Loads[i];
+            changed |= previous.TargetRateHz != load.TargetRateHz || previous.CostMilliseconds != load.CostMilliseconds ||
+                       previous.Importance != load.Importance;
+            previous = load;
         }
-        const std::vector<double> scales = SimulationLod::RateScales(loads, m_BudgetMillisecondsPerSecond);
+        if (!changed)
+        {
+            return;
+        }
+        const auto scales = SimulationLod::RateScales(m_Loads, m_BudgetMillisecondsPerSecond);
+        m_PreviousBudget = m_BudgetMillisecondsPerSecond;
         for (size_t index = 0; index < m_Entries.size(); ++index)
         {
             m_Entries[index].RateScale = scales[index];

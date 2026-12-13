@@ -1393,6 +1393,12 @@ namespace Una
     {
         static const std::vector<CompletionItem> items = {
             // Attributes & Visibility
+            {CompletionKind::Attribute, "@header", "@header(\"設定\")", "Attribute",
+             "公開変数の上に見出しを表示します"},
+            {CompletionKind::Keyword, "coroutine", "coroutine Action()\n{\n    wait(0.5f);\n}", "Coroutine",
+             "関数のように呼ぶと、OnUpdate の後に実行を開始します。再コンパイル時に終了します"},
+            {CompletionKind::Function, "wait", "wait(0.5f);", "Coroutine",
+             "coroutine を指定秒数だけ中断します。0 なら次の更新まで待ちます"},
             {CompletionKind::Attribute, "@editable", "@editable", "Attribute",
              "変数をインスペクターGUIに公開します（@editable(min, max) でスライダー範囲指定も可）"},
             {CompletionKind::Attribute, "@color", "@color", "Attribute",

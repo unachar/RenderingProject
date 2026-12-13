@@ -1,5 +1,6 @@
 #include "pch.h"
 #include "unacompiler.h"
+#include "unacontrolflow.h"
 #include <cmath>
 #include <memory>
 #include <unordered_map>
@@ -112,6 +113,7 @@ namespace Una
 
         struct ParsedGlobalDecl
         {
+            std::string Header;
             int Line = 1;
             int Column = 1;
             std::string Name;
@@ -128,6 +130,7 @@ namespace Una
 
         struct ParsedFunctionDecl
         {
+            bool IsCoroutine = false;
             int Line = 1;
             int Column = 1;
             std::string Name;
@@ -435,6 +438,7 @@ namespace Una
                                      std::vector<ParsedFunctionDecl>& outFunctions, bool defaultPublic)
             {
                 bool isEditable = defaultPublic;
+                std::string header;
                 bool hasRange = false;
                 float minVal = 0.0f;
                 float maxVal = 1.0f;
@@ -470,6 +474,16 @@ namespace Una
                                 ReportError(Peek(), "@editable(min, max) には数値定数を2つ指定してください");
                             }
                             Consume(TokenKind::RParen, "@editable の ')' が必要です");
+                        }
+                    }
+                    else if (attrName.Text == "header")
+                    {
+                        if (Consume(TokenKind::LParen, "@header の後に '(' が必要です") &&
+                            Consume(TokenKind::StringLiteral, "見出しを文字列で指定してください"))
+                        {
+                            header = Previous().Text;
+                            isEditable = true;
+                            Consume(TokenKind::RParen, "@header の ')' が必要です");
                         }
                     }
                     else if (attrName.Text == "color")
@@ -521,7 +535,7 @@ namespace Una
                 {
                     isAuto = true;
                 }
-                else if (!TryParseValueType(typeToken.Text, parsedType))
+                else if (typeToken.Text != "coroutine" && !TryParseValueType(typeToken.Text, parsedType))
                 {
                     ReportError(typeToken, "未知の型名 '" + typeToken.Text + "' です");
                     SynchronizeTopLevel();
@@ -544,6 +558,7 @@ namespace Una
                         ReportError(typeToken, "関数の戻り値型には具体的な型（void, float など）を指定してください");
                     }
                     ParsedFunctionDecl func{};
+                    func.IsCoroutine = typeToken.Text == "coroutine";
                     func.Line = nameToken.Line;
                     func.Column = nameToken.Column;
                     func.Name = nameToken.Text;
@@ -609,6 +624,7 @@ namespace Una
                 global.MinValue = minVal;
                 global.MaxValue = maxVal;
                 global.IsColor = isColor;
+                global.Header = std::move(header);
 
                 if (Match(TokenKind::Equal))
                 {
@@ -1454,6 +1470,7 @@ namespace Una
             uint16_t m_NextLocalSlot = 0;
             uint16_t m_MaxLocalSlots = 0;
             ValueType m_CurrentReturnType = ValueType::Void;
+            bool m_InCoroutine = false;
             std::vector<LoopContext> m_LoopStack;
 
           public:
@@ -1474,6 +1491,13 @@ namespace Una
                         continue;
                     }
                     CompiledFunctionInfo info{};
+                    info.IsCoroutine = fn.IsCoroutine;
+                    if (fn.IsCoroutine && (fn.Name == "OnStart" || fn.Name == "OnUpdate" ||
+                        fn.Name == "OnDestroy" || fn.Name == "OnFixedUpdate" ||
+                        fn.Name.starts_with("OnCollision") || fn.Name.starts_with("OnTrigger")))
+                    {
+                        ReportError(fn.Line, fn.Column, "イベント関数は void で宣言してください");
+                    }
                     info.Name = fn.Name;
                     info.ReturnType = fn.ReturnType;
                     info.ParameterTypes = fn.ParamTypes;
@@ -1534,6 +1558,7 @@ namespace Una
                         prop.MinValue = g.MinValue;
                         prop.MaxValue = g.MaxValue;
                         prop.IsColor = g.IsColor;
+                        prop.Header = g.Header;
 
                         if (g.Initializer)
                         {
@@ -1592,6 +1617,7 @@ namespace Una
                     }
 
                     ResetFunctionState(parsedFn.ReturnType);
+                    m_InCoroutine = parsedFn.IsCoroutine;
                     const uint32_t entryIp = CurrentIp();
 
                     // Bind parameters to slots 0..N-1
@@ -1612,9 +1638,11 @@ namespace Una
 
                     if (parsedFn.ReturnType != ValueType::Void)
                     {
-                        const uint32_t zeroConst = AddConstant(MakeDefaultValueForType(parsedFn.ReturnType));
-                        Emit(OpCode::PushConst, zeroConst, 0, 0, parsedFn.Line);
-                        Emit(OpCode::Return, 1, 0, 0, parsedFn.Line);
+                        if (ControlFlow::CanReachFunctionEnd(m_Program.Instructions, entryIp))
+                        {
+                            ReportError(parsedFn.Line, parsedFn.Column,
+                                        "関数 '" + parsedFn.Name + "' に値を返さず終了する経路があります");
+                        }
                     }
                     else
                     {
@@ -1827,6 +1855,17 @@ namespace Una
                     return &m_Program.Globals[it->second];
                 }
                 return nullptr;
+            }
+
+            uint32_t EmitFalseBranch(ExprNode& condition, int line)
+            {
+                if (condition.Kind == ExprKind::BoolLiteral)
+                {
+                    // Keep the patch site and source line even for unconditional branches.
+                    return Emit(condition.BoolVal ? OpCode::Nop : OpCode::Jump, 0, 0, 0, line);
+                }
+                EmitConditionAsBool(condition);
+                return Emit(OpCode::JumpIfFalse, 0, 0, 0, line);
             }
 
             uint32_t CurrentIp() const
@@ -2271,8 +2310,7 @@ namespace Una
                         }
                         else
                         {
-                            EmitConditionAsBool(*stmt.Condition);
-                            const uint32_t jumpToElse = Emit(OpCode::JumpIfFalse, 0, 0, 0, stmt.Line);
+                            const uint32_t jumpToElse = EmitFalseBranch(*stmt.Condition, stmt.Line);
                             if (stmt.ThenBranch)
                             {
                                 EmitStatement(*stmt.ThenBranch);
@@ -2296,8 +2334,7 @@ namespace Una
                         const uint32_t loopStartIp = CurrentIp();
                         m_LoopStack.push_back({{}, {}, loopStartIp, true});
 
-                        EmitConditionAsBool(*stmt.Condition);
-                        const uint32_t exitJump = Emit(OpCode::JumpIfFalse, 0, 0, 0, stmt.Line);
+                        const uint32_t exitJump = EmitFalseBranch(*stmt.Condition, stmt.Line);
 
                         if (stmt.ThenBranch)
                         {
@@ -2332,8 +2369,7 @@ namespace Una
                         uint32_t exitJump = UINT32_MAX;
                         if (stmt.Condition)
                         {
-                            EmitConditionAsBool(*stmt.Condition);
-                            exitJump = Emit(OpCode::JumpIfFalse, 0, 0, 0, stmt.Line);
+                            exitJump = EmitFalseBranch(*stmt.Condition, stmt.Line);
                         }
 
                         if (stmt.ThenBranch)
@@ -2658,8 +2694,14 @@ namespace Una
                 return OpCode::Nop;
             }
 
-            ValueType EmitAssignment(ExprNode& expr, bool keepValue)
+            ValueType EmitAssignment(ExprNode& expr, bool keepValue, int savedValueSlot = -1)
             {
+                auto savePreviousValue = [&]() {
+                    if (savedValueSlot >= 0)
+                    {
+                        Emit(OpCode::StoreLocal, savedValueSlot, 1, 0, expr.Line);
+                    }
+                };
                 const uint16_t keepFlag = keepValue ? 1u : 0u;
                 ExprNode& lhs = *expr.Left;
                 ExprNode& rhs = *expr.Right;
@@ -2771,6 +2813,7 @@ namespace Una
                                 }
                                 Emit(OpCode::GetMemberField, static_cast<uint32_t>(ElementIndexToBuiltinField(elemIdx)),
                                      0, 0, expr.Line);
+                                savePreviousValue();
                                 ValueType rhsType = EmitExpression(rhs, true);
                                 uint32_t opA = 0;
                                 const OpCode arithOp = ResolveCompoundNumericOrVecOp(
@@ -2825,6 +2868,7 @@ namespace Una
                                     Emit(OpCode::GetMemberField, static_cast<uint32_t>(compField->Id), 0, 0, expr.Line);
                                     Emit(OpCode::GetMemberField,
                                          static_cast<uint32_t>(ElementIndexToBuiltinField(elemIdx)), 0, 0, expr.Line);
+                                    savePreviousValue();
                                     ValueType rhsType = EmitExpression(rhs, true);
                                     uint32_t opA = 0;
                                     const OpCode arithOp = ResolveCompoundNumericOrVecOp(
@@ -2872,6 +2916,7 @@ namespace Una
                     {
                         Emit(OpCode::Dup, 0, 0, 0, expr.Line);
                         Emit(OpCode::GetMemberField, static_cast<uint32_t>(fieldSig->Id), 0, 0, expr.Line);
+                        savePreviousValue();
                         ValueType rhsType = EmitExpression(rhs, true);
                         uint32_t opA = 0;
                         const OpCode arithOp = ResolveCompoundNumericOrVecOp(expr.Operator, fieldSig->FieldType,
@@ -2901,8 +2946,9 @@ namespace Una
                     return ValueType::Void;
                 }
 
-                // If prefix (`++x`) or value isn't needed (`x++;` statement), desugar directly to `x += 1` / `x -= 1`
-                if (expr.IsPrefix || !keepValue)
+                // Save the value during the compound assignment so the receiver is evaluated once.
+                const bool saveMember = !expr.IsPrefix && keepValue && expr.Left->Kind != ExprKind::Identifier;
+                if (expr.IsPrefix || !keepValue || saveMember)
                 {
                     ExprNode syntheticAssign{};
                     syntheticAssign.Kind = ExprKind::Assign;
@@ -2934,6 +2980,16 @@ namespace Una
                     }
                     syntheticAssign.Right = std::move(oneNode);
 
+                    if (saveMember)
+                    {
+                        const uint16_t slot = m_NextLocalSlot++;
+                        m_MaxLocalSlots = (std::max)(m_MaxLocalSlots, m_NextLocalSlot);
+                        EmitAssignment(syntheticAssign, false, slot);
+                        Emit(OpCode::LoadLocal, slot, 0, 0, expr.Line);
+                        --m_NextLocalSlot;
+                        expr.Left = std::move(syntheticAssign.Left);
+                        return targetType;
+                    }
                     const ValueType res = EmitAssignment(syntheticAssign, keepValue);
                     expr.Left = std::move(syntheticAssign.Left);
                     return res;
@@ -2985,9 +3041,8 @@ namespace Una
                     }
                 }
 
-                // Fallback for postfix on complex member expression
-                expr.IsPrefix = true;
-                return EmitIncDec(expr, keepValue);
+                ReportError(expr.Line, expr.Column, "変更できない変数です");
+                return ValueType::Void;
             }
 
             ValueType EmitBinary(ExprNode& expr)
@@ -3610,6 +3665,18 @@ namespace Una
 
                     case ExprKind::UserCall: {
                         const int32_t fnIdx = m_Program.FindFunction(expr.TextA);
+                        if (fnIdx < 0 && expr.TextA == "wait")
+                        {
+                            if (!m_InCoroutine || keepValue || expr.Arguments.size() != 1)
+                            {
+                                ReportError(expr.Line, expr.Column, "wait(秒数); は coroutine 内で単独で使ってください");
+                                return ValueType::Void;
+                            }
+                            const auto seconds = EmitExpression(*expr.Arguments.front(), true);
+                            EmitImplicitConversion(seconds, ValueType::Float, expr.Line, expr.Column, "wait");
+                            Emit(OpCode::Wait, 0, 0, 0, expr.Line);
+                            return ValueType::Void;
+                        }
                         if (fnIdx < 0)
                         {
                             ReportError(expr.Line, expr.Column, "未定義の関数 '" + expr.TextA + "' です");
@@ -3646,7 +3713,12 @@ namespace Una
                                 Emit(OpCode::PushConst, defIdx, 0, 0, expr.Line);
                             }
                         }
-                        Emit(OpCode::CallUser, static_cast<uint32_t>(fnIdx), static_cast<uint16_t>(emitCount), 0,
+                        const bool schedule = m_Program.Functions[fnIdx].IsCoroutine;
+                        if (schedule && keepValue)
+                        {
+                            ReportError(expr.Line, expr.Column, "coroutine は値を返しません");
+                        }
+                        Emit(schedule ? OpCode::Schedule : OpCode::CallUser, static_cast<uint32_t>(fnIdx), static_cast<uint16_t>(emitCount), 0,
                              expr.Line);
                         resultType = fnReturnType;
                         break;

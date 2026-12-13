@@ -12,15 +12,25 @@ float3 m_InitialPosition = float3(0.0f, 0.0f, 0.0f);
 float3 m_Offset = float3(3.0f, 0.0f, 0.0f);
 
 Transform m_CameraPos;
+Physics m_Physics;
 
 void OnStart()
 {
-    m_CameraPos = World::FindEntity("MainCamera").GetComponent<Transform>();
-    m_InitialPosition = m_CameraPos.Position;
+    m_Physics = AddComponent<Physics>();
+    m_Physics.UseGravity = false;
+    
 }
 
 void OnUpdate(float dt)
 {
-    float t = World::GetTime();
-    m_InitialPosition = m_CameraPos.Position + m_Offset;
+    if(Input::IsKeyPress("A"))
+    {
+        m_Physics.AddForce((float3(0.0f, 0.0f, 10.0f)));
+        Debug::Log("Applying force to the right");
+    }
+}
+
+void OnCollisionEnter(Entity other, float3 point, float3 normal)
+{
+    Debug::Log("Collision detected with entity: " + other.GetName());
 }

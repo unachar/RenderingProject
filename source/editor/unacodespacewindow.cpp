@@ -1761,6 +1761,50 @@ void UnaCodeSpaceWindow::Draw(bool* open)
                 ImGui::SameLine();
                 ImGui::TextDisabled("  |  命令数: %zu  |  OnUpdate: %.2f us",
                                     comp.Runtime->Program->Instructions.size(), comp.Runtime->LastUpdateMicroseconds);
+                ImGui::SameLine();
+                auto& runtime = *comp.Runtime;
+                if (ImGui::SmallButton(runtime.DebugFrame.Function >= 0 ? "停止中 / 再開" : "デバッグ"))
+                {
+                    ImGui::OpenPopup("UNA Watch");
+                }
+                if (ImGui::BeginPopup("UNA Watch"))
+                {
+                    ImGui::Text("OnUpdate   %u 命令   coroutine %zu", runtime.LastUpdateSteps, runtime.Tasks.size());
+                    ImGui::InputInt("停止行 (0 で解除)", &runtime.BreakLine);
+                    if (ImGui::Button("カーソル行に設定"))
+                    {
+                        runtime.BreakLine = s_State.CurrentLine;
+                    }
+                    const auto& frame = runtime.DebugFrame;
+                    if (frame.Function >= 0)
+                    {
+                        const auto& fn = runtime.Program->Functions[frame.Function];
+                        ImGui::Text("%s   行 %d", fn.Name.c_str(), runtime.Program->Instructions[frame.Ip].SourceLine);
+                        if (ImGui::Button("再開")) runtime.Resume = true;
+                        ImGui::SameLine();
+                        if (ImGui::Button("次の行")) runtime.Step = true;
+                        for (auto it = frame.Frames.rbegin(); it != frame.Frames.rend(); ++it)
+                        {
+                            ImGui::Text("  %s   行 %d", runtime.Program->Functions[it->FunctionIndex].Name.c_str(),
+                                        runtime.Program->Instructions[it->ReturnIp - 1].SourceLine);
+                        }
+                        for (size_t i = 0; i < fn.LocalSlotCount && frame.Base + i < frame.Values.size(); ++i)
+                        {
+                            const auto value = Una::VirtualMachine::FormatValueToString(runtime, frame.Values[frame.Base + i]);
+                            ImGui::Text("local[%zu] = %s", i, value.c_str());
+                        }
+                    }
+                    ImGui::Separator();
+                    for (const auto& global : runtime.Program->Globals)
+                    {
+                        if (global.Slot < runtime.Globals.size())
+                        {
+                            const auto value = Una::VirtualMachine::FormatValueToString(runtime, runtime.Globals[global.Slot]);
+                            ImGui::Text("%s %s = %s", Una::GetValueTypeName(global.Type), global.Name.c_str(), value.c_str());
+                        }
+                    }
+                    ImGui::EndPopup();
+                }
             }
         }
         if (!s_State.StatusMessage.empty())

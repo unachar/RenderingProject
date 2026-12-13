@@ -33,6 +33,8 @@ namespace
         GpuSceneSlots Instances;
         vector<GPUMeshData> Meshes;
         vector<GPUMaterialData> Materials;
+        vector<uint8_t> MaterialUsage;
+        bool MaterialUsageValid = false;
         vector<uint32_t> NewMeshes, NewMaterials;
         vector<ComPtr<ID3D12Resource>> GeometryOwners;
         unordered_map<uint32_t, ComPtr<ID3D12Resource>> PrimitiveOwners;
@@ -857,6 +859,10 @@ void GpuScene::Execute(ID3D12GraphicsCommandList* commands)
     ImpostorRenderer::UpdateGpuInstances();
     scene.Stats.EntitiesProcessed = static_cast<uint32_t>(changed.size());
     scene.Stats.DirtyInstances = static_cast<uint32_t>(scene.Instances.Updates().size());
+    if (scene.Stats.DirtyInstances || pending.ResetScene || !pending.Destroyed.empty() || !changed.empty())
+    {
+        scene.MaterialUsageValid = false;
+    }
     scene.Stats.InstanceSlots = static_cast<uint32_t>(scene.Instances.Data().size());
     scene.Stats.ActiveInstances = scene.Instances.ActiveCount();
     scene.Stats.Meshes = static_cast<uint32_t>(scene.Meshes.size());
@@ -1085,6 +1091,11 @@ const GpuSceneStatistics& GpuScene::Statistics()
 void GpuScene::MaterialPathUsage(std::vector<uint8_t>& usage)
 {
     auto& scene = Scene();
+    if (scene.MaterialUsageValid && scene.MaterialUsage.size() == scene.Materials.size())
+    {
+        usage = scene.MaterialUsage;
+        return;
+    }
     usage.assign(scene.Materials.size(), 0);
     const auto& instances = scene.Instances.Data();
     for (GPUInstanceID id = 0; id < static_cast<GPUInstanceID>(instances.size()); ++id)
@@ -1100,6 +1111,8 @@ void GpuScene::MaterialPathUsage(std::vector<uint8_t>& usage)
         }
         usage[instance.MaterialIndex] |= (instance.Flags & 16u) != 0 ? 2u : 1u;
     }
+    scene.MaterialUsage = usage;
+    scene.MaterialUsageValid = true;
 }
 
 void GpuScene::PlainNativeMaterials(std::vector<PlainMaterial>& materials)

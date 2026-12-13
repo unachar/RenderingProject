@@ -22,6 +22,7 @@ namespace Una
     bool Lexer::IsKeyword(const std::string& identifier)
     {
         static const char* const keywords[] = {
+            "coroutine", "wait",
             "if",   "else",  "for",  "while",   "switch", "case",  "default", "break",   "continue", "return",
             "true", "false", "null", "nullptr", "auto",   "const", "public",  "private", "class",    "struct",
         };

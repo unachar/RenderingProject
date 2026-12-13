@@ -43,7 +43,7 @@
       "patterns": [
         {
           "name": "keyword.control.una",
-          "match": "\\b(?:if|else|for|while|switch|case|default|break|continue|return)\\b"
+          "match": "\\b(?:if|else|for|while|switch|case|default|break|continue|return|coroutine|wait)\\b"
         },
         {
           "name": "storage.modifier.una",

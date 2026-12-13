@@ -1,8 +1,7 @@
 #include "pch.h"
 #include "rendergraph.h"
 
-#include <limits>
-#include <queue>
+#include <numeric>
 
 namespace
 {
@@ -18,14 +17,6 @@ namespace
             return left;
         }
         return RenderGraph::Access::ReadWrite;
-    }
-
-    void AddUniqueDependency(vector<uint32_t>& dependencies, uint32_t dependency)
-    {
-        if (find(dependencies.begin(), dependencies.end(), dependency) == dependencies.end())
-        {
-            dependencies.push_back(dependency);
-        }
     }
 } // 名前空間
 
@@ -138,10 +129,26 @@ void RenderGraph::AddUsage(uint32_t passIndex, ResourceHandle resource, D3D12_RE
     }
 
     auto& usages = m_Passes[passIndex].Usages;
-    auto existing = find_if(usages.begin(), usages.end(), [resource](const Usage& usage) {
-        return usage.Resource.Index == resource.Index;
-    });
-    if (existing != usages.end())
+    auto& record = m_Resources[resource.Index];
+    // The common case is a single setup callback declaring each input once.
+    // A retained builder can still revisit an older pass after a nested AddPass.
+    Usage* existing = nullptr;
+    if (record.LastPass == passIndex)
+    {
+        existing = &usages[record.LastUsage];
+    }
+    else if (record.LastPass != UINT_MAX && record.LastPass > passIndex)
+    {
+        for (auto& usage : usages)
+        {
+            if (usage.Resource.Index == resource.Index)
+            {
+                existing = &usage;
+                break;
+            }
+        }
+    }
+    if (existing)
     {
         if (existing->State != state)
         {
@@ -153,6 +160,11 @@ void RenderGraph::AddUsage(uint32_t passIndex, ResourceHandle resource, D3D12_RE
         return;
     }
 
+    if (record.LastPass == UINT_MAX || record.LastPass < passIndex)
+    {
+        record.LastPass = passIndex;
+        record.LastUsage = static_cast<uint32_t>(usages.size());
+    }
     usages.push_back({resource, state, access});
 }
 
@@ -166,91 +178,17 @@ bool RenderGraph::Compile()
     m_ExecutionOrder.clear();
     for (auto& pass : m_Passes)
     {
-        pass.Dependencies.clear();
         if (!pass.Execute)
         {
             return Fail("RenderGraph pass '" + pass.Name + "' has no execute callback.");
         }
     }
 
-    const uint32_t invalidPass = numeric_limits<uint32_t>::max();
-    vector<uint32_t> lastWriter(m_Resources.size(), invalidPass);
-    vector<vector<uint32_t>> readers(m_Resources.size());
-
-    for (uint32_t passIndex = 0; passIndex < m_Passes.size(); ++passIndex)
-    {
-        auto& pass = m_Passes[passIndex];
-        for (const Usage& usage : pass.Usages)
-        {
-            const uint32_t resourceIndex = usage.Resource.Index;
-            if (resourceIndex >= m_Resources.size())
-            {
-                return Fail("RenderGraph contains an invalid resource handle.");
-            }
-
-            if (lastWriter[resourceIndex] != invalidPass)
-            {
-                AddUniqueDependency(pass.Dependencies, lastWriter[resourceIndex]);
-            }
-
-            if (IsWriteAccess(usage.AccessMode))
-            {
-                for (const uint32_t reader : readers[resourceIndex])
-                {
-                    AddUniqueDependency(pass.Dependencies, reader);
-                }
-                readers[resourceIndex].clear();
-                lastWriter[resourceIndex] = passIndex;
-            }
-            else
-            {
-                readers[resourceIndex].push_back(passIndex);
-            }
-        }
-    }
-
-    vector<uint32_t> indegree(m_Passes.size(), 0);
-    vector<vector<uint32_t>> outgoing(m_Passes.size());
-    for (uint32_t passIndex = 0; passIndex < m_Passes.size(); ++passIndex)
-    {
-        indegree[passIndex] = static_cast<uint32_t>(m_Passes[passIndex].Dependencies.size());
-        for (const uint32_t dependency : m_Passes[passIndex].Dependencies)
-        {
-            if (dependency >= m_Passes.size() || dependency == passIndex)
-            {
-                return Fail("RenderGraph generated an invalid pass dependency.");
-            }
-            outgoing[dependency].push_back(passIndex);
-        }
-    }
-
-    priority_queue<uint32_t, vector<uint32_t>, greater<uint32_t>> ready;
-    for (uint32_t passIndex = 0; passIndex < m_Passes.size(); ++passIndex)
-    {
-        if (indegree[passIndex] == 0)
-        {
-            ready.push(passIndex);
-        }
-    }
-
-    while (!ready.empty())
-    {
-        const uint32_t passIndex = ready.top();
-        ready.pop();
-        m_ExecutionOrder.push_back(passIndex);
-        for (const uint32_t dependent : outgoing[passIndex])
-        {
-            if (--indegree[dependent] == 0)
-            {
-                ready.push(dependent);
-            }
-        }
-    }
-
-    if (m_ExecutionOrder.size() != m_Passes.size())
-    {
-        return Fail("RenderGraph contains a dependency cycle.");
-    }
+    // AddUsage validates handles and merges duplicate uses within a pass.
+    // All RAW, WAR and WAW edges point from an earlier registration to a later one.
+    // The stable lowest-index-first order is therefore always registration order.
+    m_ExecutionOrder.resize(m_Passes.size());
+    std::iota(m_ExecutionOrder.begin(), m_ExecutionOrder.end(), 0u);
 
     m_IsCompiled = true;
     return true;
@@ -273,14 +211,19 @@ bool RenderGraph::Execute(ID3D12GraphicsCommandList* commandList)
         return Fail("RenderGraph automatic barriers require a command list.");
     }
 
-    vector<D3D12_RESOURCE_STATES> states;
-    states.reserve(m_Resources.size());
-    for (const ResourceRecord& resource : m_Resources)
+    struct ResourceState
     {
-        states.push_back(resource.InitialState);
+        D3D12_RESOURCE_STATES State;
+        bool PreviousUav = false;
+        bool PreviousWrite = false;
+    };
+    vector<ResourceState> states;
+    states.reserve(m_Resources.size());
+    for (const auto& resource : m_Resources)
+    {
+        states.push_back({resource.InitialState});
     }
-    vector<bool> previousUavAccess(m_Resources.size(), false);
-    vector<bool> previousUavWrite(m_Resources.size(), false);
+    vector<D3D12_RESOURCE_BARRIER> barriers;
 
     for (const uint32_t passIndex : m_ExecutionOrder)
     {
@@ -296,7 +239,7 @@ bool RenderGraph::Execute(ID3D12GraphicsCommandList* commandList)
                 }
             }
         }
-        vector<D3D12_RESOURCE_BARRIER> barriers;
+        barriers.clear();
         barriers.reserve(pass.Usages.size());
 
         for (const Usage& usage : pass.Usages)
@@ -308,22 +251,19 @@ bool RenderGraph::Execute(ID3D12GraphicsCommandList* commandList)
                 continue;
             }
 
-            if (states[resourceIndex] != usage.State)
+            auto& previous = states[resourceIndex];
+            const bool uav = (usage.State & D3D12_RESOURCE_STATE_UNORDERED_ACCESS) != 0;
+            const bool write = uav && IsWriteAccess(usage.AccessMode);
+            if (previous.State != usage.State)
             {
-                barriers.push_back(CD3DX12_RESOURCE_BARRIER::Transition(resource.Resource, states[resourceIndex],
+                barriers.push_back(CD3DX12_RESOURCE_BARRIER::Transition(resource.Resource, previous.State,
                                                                         usage.State, resource.Subresource));
-                states[resourceIndex] = usage.State;
-                previousUavAccess[resourceIndex] = false;
-                previousUavWrite[resourceIndex] = false;
             }
-            else if (previousUavAccess[resourceIndex] &&
-                     (previousUavWrite[resourceIndex] || IsWriteAccess(usage.AccessMode)) &&
-                     (usage.State & D3D12_RESOURCE_STATE_UNORDERED_ACCESS) != 0)
+            else if (uav && previous.PreviousUav && (previous.PreviousWrite || write))
             {
                 barriers.push_back(CD3DX12_RESOURCE_BARRIER::UAV(resource.Resource));
-                previousUavAccess[resourceIndex] = false;
-                previousUavWrite[resourceIndex] = false;
             }
+            previous = {usage.State, uav, write};
         }
 
         if (!barriers.empty())
@@ -332,36 +272,23 @@ bool RenderGraph::Execute(ID3D12GraphicsCommandList* commandList)
         }
 
         pass.Execute(commandList);
-
-        for (const Usage& usage : pass.Usages)
-        {
-            const uint32_t resourceIndex = usage.Resource.Index;
-            const ResourceRecord& resource = m_Resources[resourceIndex];
-            if (!resource.Resource || !resource.AutomaticBarriers)
-            {
-                continue;
-            }
-            previousUavAccess[resourceIndex] = (usage.State & D3D12_RESOURCE_STATE_UNORDERED_ACCESS) != 0;
-            previousUavWrite[resourceIndex] = previousUavAccess[resourceIndex] && IsWriteAccess(usage.AccessMode);
-        }
     }
 
-    vector<D3D12_RESOURCE_BARRIER> finalBarriers;
-    finalBarriers.reserve(m_Resources.size());
+    barriers.clear();
     for (uint32_t resourceIndex = 0; resourceIndex < m_Resources.size(); ++resourceIndex)
     {
         const ResourceRecord& resource = m_Resources[resourceIndex];
         if (!resource.Resource || !resource.AutomaticBarriers || !resource.HasFinalState ||
-            states[resourceIndex] == resource.FinalState)
+            states[resourceIndex].State == resource.FinalState)
         {
             continue;
         }
-        finalBarriers.push_back(CD3DX12_RESOURCE_BARRIER::Transition(resource.Resource, states[resourceIndex],
-                                                                     resource.FinalState, resource.Subresource));
+        barriers.push_back(CD3DX12_RESOURCE_BARRIER::Transition(resource.Resource, states[resourceIndex].State,
+                                                               resource.FinalState, resource.Subresource));
     }
-    if (!finalBarriers.empty())
+    if (!barriers.empty())
     {
-        commandList->ResourceBarrier(static_cast<UINT>(finalBarriers.size()), finalBarriers.data());
+        commandList->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
     }
 
     return true;

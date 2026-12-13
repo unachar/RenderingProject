@@ -960,6 +960,14 @@ void PhysicsSystem::ResetSimulation()
     m_PlaySession = 0;
 }
 
+bool PhysicsSystem::GetRuntimeVelocity(EntityID entity, XMFLOAT3& linear, XMFLOAT3& angular) const
+{
+    const auto it = m_EntityBodies.find(entity);
+    if (it == m_EntityBodies.end()) return false;
+    const auto* backend = GetBackend(it->second.Engine);
+    return backend && backend->GetBodyVelocity(it->second.Body, linear, angular);
+}
+
 void PhysicsSystem::ApplyRuntimeVelocity(EntityID entity,
                                          const DirectX::XMFLOAT3& linearVelocity,
                                          const DirectX::XMFLOAT3& angularVelocity)

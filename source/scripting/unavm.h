@@ -2,6 +2,7 @@
 
 #include "unatypes.h"
 #include "unacompiler.h"
+#include "unafloatjit.h"
 #include "ecs.h"
 #include <DirectXMath.h>
 #include <cstdint>
@@ -34,16 +35,34 @@ namespace Una
         uint32_t FrameBase = 0;
     };
 
+    struct SuspendedExecution
+    {
+        int32_t Function = -1;
+        uint32_t Ip = 0;
+        uint32_t Base = 0;
+        float Delay = 0;
+        std::vector<Value> Values;
+        std::vector<CallFrame> Frames;
+    };
+
     struct ScriptRuntimeInstance
     {
         std::shared_ptr<CompiledProgram> Program;
         uint64_t CompiledSourceHash = 0;
+        std::string CompiledAssetPath;
         uint64_t PlaySession = 0;
 
         std::vector<Value> Globals;
         std::vector<std::string> StringPool;
         std::vector<Value> Stack;
         std::vector<CallFrame> CallFrames;
+        std::deque<SuspendedExecution> Tasks;
+        SuspendedExecution DebugFrame;
+        int BreakLine = 0;
+        bool Resume = false;
+        bool Step = false;
+        uint32_t LastUpdateSteps = 0;
+        std::vector<FloatKernel> FloatKernels;
 
         bool GlobalsInitialized = false;
         bool Started = false;
@@ -95,7 +114,8 @@ namespace Una
                                           const DirectX::XMFLOAT3& normal);
 
         static bool ExecuteFunction(ScriptRuntimeInstance& instance, EntityID selfEntity, int32_t functionIndex,
-                                    const Value* args, size_t argCount, Value* outReturnValue = nullptr);
+                                    const Value* args, size_t argCount, Value* outReturnValue = nullptr,
+                                    SuspendedExecution* continuation = nullptr, bool debugUpdate = false);
 
         static std::string FormatValueToString(const ScriptRuntimeInstance& instance, const Value& value);
     };

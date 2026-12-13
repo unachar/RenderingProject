@@ -1,6 +1,7 @@
 #pragma once
 
 #include "simulationgraph.h"
+#include "science/gpu/simulationlod.h"
 
 #include <algorithm>
 #include <cmath>
@@ -112,6 +113,8 @@ namespace Science
         void RebuildOrder();
 
         std::vector<Entry> m_Entries;
+        std::vector<SimulationLod::Load> m_Loads;
+        double m_PreviousBudget = -1.0;
         std::vector<size_t> m_Order;
         std::string m_GraphError;
         double m_TimeScale = 1.0;

@@ -208,6 +208,8 @@ if exist "$(ProjectDir)External\NRD\dll\x64\*.dll" copy /Y "$(ProjectDir)Externa
     <ClInclude Include="source\scripting\unaapi.h" />
     <ClInclude Include="source\scripting\unalexer.h" />
     <ClInclude Include="source\scripting\unacompiler.h" />
+    <ClInclude Include="source\scripting\unacontrolflow.h" />
+    <ClInclude Include="source\scripting\unafloatjit.h" />
     <ClInclude Include="source\scripting\unavm.h" />
     <ClInclude Include="source\scripting\unagameservices.h" />
     <ClInclude Include="source\scripting\scriptcomponent.h" />
