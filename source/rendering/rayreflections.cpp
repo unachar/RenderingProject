@@ -29,6 +29,7 @@
 #include "texturemanager.h"
 #include "../../shader/hlsl/NeuralGiVisibility.hlsli"
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <map>
 #include <thread>
@@ -1612,6 +1613,7 @@ bool RayReflections::Execute(ID3D12GraphicsCommandList* commands, ID3D12Resource
         entry.Extras = PackLightExtra(light);
         entry.Flags.x = static_cast<UINT>(light.CastShadow && light.Type != LightType::Capsule);
         entry.Flags.y = static_cast<UINT>(light.Type == LightType::Directional && !suns.empty() && entity == *suns.begin());
+        entry.Flags.z = std::bit_cast<UINT>(PackLightChannelsAndSpecular(light));
         lights.push_back(entry);
     }
     if (!EnsureMappedUpload(frame.Lights, (max)(sizeof(ReflectionLight), lights.size() * sizeof(ReflectionLight))))

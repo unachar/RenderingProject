@@ -5,6 +5,7 @@
 #include "ClusterPrimitive.hlsli"
 #include "common.hlsl"
 #include "PbrMicrofacet.hlsli"
+#include "ToonLighting.hlsli"
 // 大気 LUT の物理的な空（ルート引数 13、space6、クランプサンプラー s1）。
 #define SKY_LUT 1
 #define SKY_LUT_SCATTER_REGISTER t0, space6
@@ -67,7 +68,7 @@ StructuredBuffer<ReflectionGeometry> ReflectionMeshes : register(t0);
 struct ReflectionLight
 {
     float4 Direction, Color, PositionType, Extras;
-    uint4 Flags; // x: casts geometry shadows, y: the scene Sun (not a light-list index)
+    uint4 Flags; // x: casts geometry shadows, y: scene Sun, z: asuint(packed channels/specular)
 };
 
 // Match AccumulateSurfaceLight on the Sun-to-hit segment only. Geometry
@@ -1106,10 +1107,17 @@ float3 ShadeReflectionHit(uint instance, uint primitive, float2 barycentrics, fl
         float oneMinusVdotH = 1.0f - saturate(dot(view, halfVector));
         float oneMinusVdotH2 = oneMinusVdotH * oneMinusVdotH;
         float distribution = PbrGgxDistribution(nDotH, alphaSquared);
+        [branch] if (light.Flags.y != 0u)
+        {
+            // Use the same finite solar disc as standard direct lighting. A secondary
+            // hit has no raster pixel derivatives, so only the disc widens the lobe.
+            distribution = PbrSunSpecularDistribution(normal, halfVector, direction, nDotH, alphaSquared,
+                                                      0.0f, 0.0f, .00465f);
+        }
         float visibility = PbrSmithVisibility(nDotV, cosine, alphaSquared, smithView);
         float3 fresnel = f0 + (1 - f0) * (oneMinusVdotH2 * oneMinusVdotH2 * oneMinusVdotH);
         float3 specular = distribution * visibility * fresnel;
-        float3 response = (1 - fresnel) * diffuse + specular;
+        float3 response = (1 - fresnel) * diffuse + specular * LightSpecularScaleCommon(asfloat(light.Flags.z));
         float3 contribution = response * light.Color.rgb * max(light.Color.a, 0) * cosine * attenuation;
         // 結果は同じだが、ピクセルを変えないライトにはシャドウレイを発行しない。
         if (all(contribution < 0.000001f))
