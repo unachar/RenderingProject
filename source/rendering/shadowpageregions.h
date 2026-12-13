@@ -31,8 +31,39 @@ namespace ShadowPages
 
     inline std::vector<Region> Merge(const std::vector<Tile>& tiles)
     {
+        // One level currently updates a 4x4 resident window, including when it wraps in the atlas.
+        // Keep both lookup and used flags on the stack for that case, without imposing a size limit.
+        constexpr unsigned side = 4;
+        constexpr unsigned capacity = side * side;
+        unsigned char localUsed[capacity]{};
+        std::vector<unsigned char> overflow;
+        auto* used = localUsed;
+        if (tiles.size() > capacity)
+        {
+            overflow.resize(tiles.size());
+            used = overflow.data();
+        }
+
+        // Modulo four gives one slot per resident page. Collisions (including duplicate input)
+        // fall back to first-unused search, as do tiny batches that cost less to scan.
+        const auto slot = [](unsigned x, unsigned y) { return x % side + (y % side) * side; };
+        unsigned char slots[capacity]{};
+        bool indexed = tiles.size() > side && tiles.size() <= capacity;
+        if (indexed)
+        {
+            for (std::size_t i = 0; i < tiles.size(); ++i)
+            {
+                auto& value = slots[slot(tiles[i].X, tiles[i].Y)];
+                if (value != 0)
+                {
+                    indexed = false;
+                    break;
+                }
+                value = static_cast<unsigned char>(i + 1); // Zero denotes an empty slot.
+            }
+        }
+
         std::vector<Region> regions;
-        std::vector<bool> used(tiles.size(), false);
         for (std::size_t i = 0; i < tiles.size(); ++i)
         {
             if (used[i])
@@ -41,10 +72,21 @@ namespace ShadowPages
             }
             const auto& first = tiles[i];
             auto find = [&](unsigned x, unsigned y) {
-                for (std::size_t j = 0; j < tiles.size(); ++j)
+                // A slot is only a candidate. Never merge across a physical or logical seam.
+                const auto matches = [&](std::size_t j) {
+                    return !used[j] && tiles[j].X == first.X + x && tiles[j].Y == first.Y + y &&
+                           tiles[j].LogicalX == std::int64_t(first.LogicalX) + x &&
+                           tiles[j].LogicalY == std::int64_t(first.LogicalY) + y;
+                };
+                if (indexed)
                 {
-                    if (!used[j] && tiles[j].X == first.X + x && tiles[j].Y == first.Y + y &&
-                        tiles[j].LogicalX == first.LogicalX + int(x) && tiles[j].LogicalY == first.LogicalY + int(y))
+                    const auto value = slots[slot(first.X + x, first.Y + y)];
+                    return value && matches(value - 1) ? std::size_t(value - 1) : tiles.size();
+                }
+                // All entries before the current seed have already been consumed.
+                for (std::size_t j = i; j < tiles.size(); ++j)
+                {
+                    if (matches(j))
                     {
                         return j;
                     }
