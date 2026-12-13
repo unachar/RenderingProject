@@ -34,6 +34,8 @@ class LightingResources : protected RendererState
     };
 
     static void UpdateLightConstantBuffer(float deferredLightStrength);
+    // Entity backing SkySunDirection.w in this frame, or invalid when no sun made the screen light budget.
+    static EntityID GetCurrentSkySunEntity();
     static XMFLOAT4 GetIesProfileParameters(const LightComponent& light);
     static void UpdateShadowConstantBuffer();
     static UINT GetShadowLightCount();

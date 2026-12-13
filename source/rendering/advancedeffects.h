@@ -1515,29 +1515,22 @@ class AdvancedEffects final
     static UINT UploadLights(UINT slot)
     {
         FogLight lights[kMaxLights]{};
-        const auto suns = World::GetView<SunComponent, LightComponent>();
-        UINT count = 0;
+        const EntityID sun = LightingResources::GetCurrentSkySunEntity();
         const EntityID shotCamera = Camera::GetCameraEntity();
-        for (EntityID entity : World::GetView<LightComponent, TransformComponent>())
-        {
-            if (count >= kMaxLights)
-            {
-                break;
-            }
+        const auto tryPack = [&](EntityID entity, FogLight& entry) {
             const auto& light = ComponentManager::GetComponentUnchecked<LightComponent>(entity);
             if (!light.IsActiveForCamera(shotCamera) || light.Type == LightType::Capsule ||
                 light.RenderMode != LightRenderMode::Physical || light.Intensity <= 0.0f)
             {
-                continue;
+                return false;
             }
             if (s_MegaLightsFog && MegaLights::IsEntityInGrid(entity))
             {
-                continue; // M6：MegaLights 側で評価
+                return false; // M6：MegaLights 側で評価
             }
             const auto& transform = ComponentManager::GetComponentUnchecked<TransformComponent>(entity);
             XMFLOAT3 direction;
             XMStoreFloat3(&direction, XMVector3Normalize(XMLoadFloat3(&light.Direction)));
-            FogLight& entry = lights[count++];
             entry.PositionType = {transform.Position.x, transform.Position.y, transform.Position.z,
                                   static_cast<float>(light.Type)};
             entry.DirectionRange = {direction.x, direction.y, direction.z, light.Range};
@@ -1545,9 +1538,43 @@ class AdvancedEffects final
                            light.Color.z * light.Intensity, PackLightExtra(light).z};
             entry.Extras = {cosf(XMConvertToRadians(light.InnerAngle)), cosf(XMConvertToRadians(light.OuterAngle)),
                             static_cast<float>(light.CastShadow),
-                            !suns.empty() && entity == *suns.begin() && light.Type == LightType::Directional ? 1.0f
-                                                                                                             : 0.0f};
+                            entity == sun && light.Type == LightType::Directional ? 1.0f : 0.0f};
             entry.IesProfile = LightingResources::GetIesProfileParameters(light);
+            return true;
+        };
+
+        UINT count = 0;
+        bool sunPacked = false;
+        for (EntityID entity : World::GetView<LightComponent, TransformComponent>())
+        {
+            if (!tryPack(entity, lights[count]))
+            {
+                continue;
+            }
+            sunPacked |= entity == sun;
+            if (++count == kMaxLights)
+            {
+                break;
+            }
+        }
+        // Keep order unless the selected sun missed the fog budget. Replace the last
+        // local light (last slot if all directional), never scan the rest of the scene.
+        // tryPack rejects before writing, e.g. when the sun has zero intensity.
+        if (count == kMaxLights && !sunPacked && sun != g_kINVALID_ENTITY &&
+            ComponentManager::HasComponent<SunComponent>(sun) && ComponentManager::HasComponent<LightComponent>(sun) &&
+            ComponentManager::HasComponent<TransformComponent>(sun) &&
+            ComponentManager::GetComponentUnchecked<LightComponent>(sun).Type == LightType::Directional)
+        {
+            UINT slotToReplace = kMaxLights - 1;
+            for (UINT i = kMaxLights; i > 0; --i)
+            {
+                if (lights[i - 1].PositionType.w != static_cast<float>(LightType::Directional))
+                {
+                    slotToReplace = i - 1;
+                    break;
+                }
+            }
+            tryPack(sun, lights[slotToReplace]);
         }
         void* mapped = nullptr;
         const D3D12_RANGE noRead{0, 0};

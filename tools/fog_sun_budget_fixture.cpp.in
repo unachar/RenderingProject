@@ -1,0 +1,186 @@
+// CPU-only. The deferred candidate list is supplied after the screen budget; no native renderer is required.
+#include <algorithm>
+#include <cassert>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <type_traits>
+#include <vector>
+using namespace std;
+using EntityID = uint32_t;
+using UINT = uint32_t;
+using BYTE = uint8_t;
+constexpr EntityID g_kINVALID_ENTITY = UINT32_MAX;
+constexpr float XM_PI = 3.14159265f;
+struct XMFLOAT3 { float x, y, z; };
+struct XMFLOAT4 { float x, y, z, w; };
+float XMConvertToRadians(float d) { return d * XM_PI / 180.0f; }
+XMFLOAT3 XMLoadFloat3(const XMFLOAT3* p) { return *p; }
+XMFLOAT3 XMVector3Normalize(XMFLOAT3 p)
+{
+    const float n = sqrtf(p.x * p.x + p.y * p.y + p.z * p.z);
+    return {p.x / n, p.y / n, p.z / n};
+}
+void XMStoreFloat3(XMFLOAT3* out, XMFLOAT3 p) { *out = p; }
+@TYPES@
+@LIGHT@
+struct TransformComponent { XMFLOAT3 Position; };
+struct Camera { static EntityID GetCameraEntity() { return 7; } };
+struct World
+{
+    static inline vector<EntityID> suns, lights;
+    template<class A, class B> static const vector<EntityID>& GetView()
+    {
+        return is_same_v<A, SunComponent> ? suns : lights;
+    }
+};
+LightComponent dataById[128];
+TransformComponent transforms[128];
+struct ComponentManager
+{
+    template<class T> static const T& GetComponentUnchecked(EntityID id)
+    {
+        assert(id < 128);
+        if constexpr (is_same_v<T, LightComponent>) return dataById[id];
+        else return transforms[id];
+    }
+    template<class T> static bool HasComponent(EntityID id)
+    {
+        const auto& ids = is_same_v<T, SunComponent> ? World::suns : World::lights;
+        return find(ids.begin(), ids.end(), id) != ids.end();
+    }
+};
+struct MegaLights { static bool IsEntityInGrid(EntityID id) { return id == 2; } };
+struct LightingResources
+{
+    static EntityID GetCurrentSkySunEntity();
+    static XMFLOAT4 GetIesProfileParameters(const LightComponent& light) { return {light.IesRotationDegrees, 0, 0, 0}; }
+};
+@SERIALS@
+@GETTER@
+void publish(initializer_list<EntityID> selected, UINT indexPlusOne)
+{
+    struct { XMFLOAT4 SkySunDirection{}; } constants;
+    @RESET@
+    UINT lightIndex = 0;
+    for (EntityID id : selected)
+    {
+        struct { EntityID Entity; } candidate{id};
+        const auto& light = dataById[id];
+        const auto direction = light.Direction;
+        @PUBLISH@
+        ++lightIndex;
+    }
+    g_LightConstantsSerial = g_FrameSerial;
+    assert(constants.SkySunDirection.w == float(indexPlusOne));
+}
+struct D3D12_RANGE { size_t Begin, End; };
+bool SUCCEEDED(int hr) { return hr == 0; }
+struct MockHeap
+{
+    BYTE bytes[8192];
+    int Map(UINT, const D3D12_RANGE*, void** dst) { *dst = bytes; return 0; }
+    void Unmap(UINT, void*) {}
+} heap;
+struct Effects
+{
+    static inline MockHeap* s_Lights = &heap;
+    static inline bool s_MegaLightsFog = false;
+    @FOG@
+    @STRIDE@
+    @UPLOAD@
+};
+
+void scene(UINT n, initializer_list<EntityID> suns)
+{
+    ++g_FrameSerial;
+    World::suns = suns;
+    World::lights.clear();
+    Effects::s_MegaLightsFog = false;
+    for (UINT i = 0; i < n; ++i)
+    {
+        World::lights.push_back(i);
+        auto& l = dataById[i];
+        l = {};
+        l.Type = ComponentManager::HasComponent<SunComponent>(i) ? LightType::Directional : LightType::Point;
+        l.Direction = {0, 3, 4};
+        l.Color = {1, 2, 3, 1};
+        l.Intensity = 2;
+        l.CastShadow = i % 2 == 0;
+        l.IesRotationDegrees = float(i + 1);
+        transforms[i].Position = {float(i), 0, 0};
+    }
+}
+
+void check(EntityID expectedSun = g_kINVALID_ENTITY, UINT replaceSlot = 32, vector<EntityID> expected = {})
+{
+    static_assert(Effects::kMaxLights == 32 && sizeof(Effects::FogLight) == 80);
+    constexpr UINT stride = Effects::kLightStride;
+    memset(heap.bytes, 0xca, sizeof(heap.bytes));
+    const UINT count = Effects::UploadLights(1);
+    Effects::FogLight lights[32];
+    memcpy(lights, heap.bytes + stride, sizeof(lights));
+    assert(heap.bytes[stride - 1] == 0xca && heap.bytes[2 * stride] == 0xca);
+    assert(count == (expected.empty() ? 32u : expected.size()));
+    for (UINT i = 0; i < count; ++i)
+    {
+        const auto& l = lights[i];
+        const EntityID id = expected.empty() ? (i == replaceSlot ? expectedSun : i) : expected[i];
+        assert(l.PositionType.x == float(id) && l.PositionType.w == float(dataById[id].Type));
+        assert(l.Extras.w == float(id == expectedSun) && l.Extras.z == float(dataById[id].CastShadow));
+        assert(l.IesProfile.x == float(id + 1) && l.Color.z == 6);
+        assert(fabsf(l.DirectionRange.y - 0.6f) < 1e-6f && fabsf(l.DirectionRange.z - 0.8f) < 1e-6f);
+    }
+}
+
+int main()
+{
+    assert(LightingResources::GetCurrentSkySunEntity() == g_kINVALID_ENTITY); // both serials initially zero
+    scene(33, {32}); publish({32}, 1); check(32, 31);
+    for (UINT n : {32u, 96u}) // Exact cap, and overflow with the sun already in any slot.
+        for (UINT sun = 0; sun < 32; ++sun)
+        {
+            scene(n, {sun}); publish({sun}, 1); check(sun);
+        }
+    scene(96, {}); publish({}, 0); check();
+    scene(96, {91, 92}); // The first SunComponent, not the first directional or the deferred slot number.
+    dataById[30].Type = dataById[31].Type = LightType::Directional;
+    publish({31, 92, 91}, 3); check(91, 29);
+    for (auto id : World::lights) dataById[id].Type = LightType::Directional;
+    publish({91}, 1); check(91, 31);
+    publish({31, 92}, 0); check(); // same-frame rebuild: designated sun excluded by screen budget
+    scene(45, {8, 42}); publish({42}, 0); check(); // unselected sun inside fog budget must not be tagged
+    scene(45, {42}); publish({42}, 1); check(42, 31);
+    ++g_FrameSerial;
+    assert(LightingResources::GetCurrentSkySunEntity() == g_kINVALID_ENTITY);
+    check(); // no light upload in this frame
+    for (int mode = 0; mode < 7; ++mode)
+    {
+        scene(48, {40, 41});
+        auto& l = dataById[40];
+        if (mode == 0) l.IsActive = false;
+        if (mode == 1) l.ShotCamera = 9;
+        if (mode == 2) l.Intensity = 0;
+        if (mode == 3) l.RenderMode = LightRenderMode::Decal;
+        if (mode == 4) l.Type = LightType::Point;
+        if (mode == 5) l.Type = LightType::Capsule;
+        if (mode == 6) l.RenderMode = LightRenderMode::EmissionOnly;
+        // Also test rejection after publication in case the selected light changes before the upload.
+        publish({40, 41}, mode == 3 || mode == 4 || mode == 5 || mode == 6 ? 0 : 1);
+        check();
+    }
+    scene(48, {44}); publish({44}, 1);
+    World::lights.erase(World::lights.begin() + 44); // transform removed after the light upload
+    check();
+    scene(8, {7});
+    dataById[0].IsActive = false;
+    dataById[1].ShotCamera = 2;
+    dataById[3].Intensity = 0;
+    dataById[5].Type = LightType::Capsule;
+    dataById[7].ShotCamera = Camera::GetCameraEntity();
+    Effects::s_MegaLightsFog = true;
+    publish({7}, 1); check(7, 32, {4, 6, 7});
+    puts("Fog sun selection, camera filters, order, cap and upload stride passed");
+}

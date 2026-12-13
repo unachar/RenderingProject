@@ -107,6 +107,7 @@ namespace
     bool g_LightCacheValid = false;
     uint64_t g_FrameSerial = 0;
     uint64_t g_LightConstantsSerial = 0;
+    EntityID g_CurrentSkySunEntity = g_kINVALID_ENTITY;
     uint64_t g_ShadowConstantsSerial = 0;
     UINT g_ShadowConstantsPassIndex = UINT_MAX;
     bool g_ShadowConstantsTransmissionEnabled = false;
@@ -1452,6 +1453,11 @@ const LightingResources::LightGridStats& LightingResources::GetLightGridStats()
     return g_LightGridStats;
 }
 
+EntityID LightingResources::GetCurrentSkySunEntity()
+{
+    return g_LightConstantsSerial == g_FrameSerial ? g_CurrentSkySunEntity : g_kINVALID_ENTITY;
+}
+
 void LightingResources::UpdateLightConstantBuffer(float deferredLightStrength)
 {
     if (!m_pLightCbvDataBegin)
@@ -1950,6 +1956,7 @@ void LightingResources::UpdateLightConstantBuffer(float deferredLightStrength)
     g_LightGridStats.GpuVisibleLights = lightCount;
     g_LightGridStats.GpuPhysicalLights = selectedPhysicalLights;
     g_LightGridStats.GpuDecalLights = selectedDecalLights;
+    g_CurrentSkySunEntity = g_kINVALID_ENTITY;
     const auto suns = World::GetView<SunComponent, LightComponent>();
     UINT enabledVolumetricLights = 0;
     static vector<LightInstanceBuilder::Input> lightInstances;
@@ -1968,6 +1975,7 @@ void LightingResources::UpdateLightConstantBuffer(float deferredLightStrength)
         if (!suns.empty() && candidate.Entity == *suns.begin() && light.Type == LightType::Directional &&
             light.RenderMode == LightRenderMode::Physical)
         {
+            g_CurrentSkySunEntity = candidate.Entity;
             constants.SkySunDirection = {direction.x, direction.y, direction.z, static_cast<float>(lightIndex + 1)};
         }
 
