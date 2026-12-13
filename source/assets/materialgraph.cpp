@@ -3670,6 +3670,10 @@ bool MaterialGraph::IsPinVectorEditable(MaterialNodeKind kind, size_t input)
     {
         return input == 1 || input == 2;
     }
+    if (kind == Kind::ThreeColorRamp)
+    {
+        return input >= 1 && input <= 3;
+    }
     if (kind == Kind::HeightColorRamp)
     {
         return input >= 3 && input <= 5;

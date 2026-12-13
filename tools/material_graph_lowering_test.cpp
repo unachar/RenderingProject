@@ -3,8 +3,10 @@
 #include "../source/assets/materialgraphcompiler.h"
 #include "../source/assets/materialgraphevaluator.h"
 #include <algorithm>
+#include <array>
 #include <initializer_list>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 
 namespace
@@ -178,5 +180,54 @@ int main()
         f.graph.FindNode(uv)->Bypassed = true;
         Check(!f.graph.NeedsExpansion() && !f.graph.Validate(f.error), "Invalid pin shape considered bypassable");
     }
-    std::cout << "PASS: Swizzle, bypass, implicit inputs and mixed graphs (CPU / VM / HLSL)\n";
+    {
+        Fixture f;
+        const auto ramp = f.Add(Kind::ThreeColorRamp);
+        f.Link(ramp, f.output, size_t(Pin::Emissive));
+        Check(MaterialGraph::IsPinValueEditable(Kind::ThreeColorRamp, 0) &&
+              !MaterialGraph::IsPinVectorEditable(Kind::ThreeColorRamp, 0) &&
+              !MaterialGraph::IsPinVectorEditable(Kind::ThreeColorRamp, 4), "Unexpected ramp color pin");
+        const std::array<float, 4> colors[] = {{2, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, .5f, 0}};
+        auto& vectors = f.graph.FindNode(ramp)->PinVectors;
+        vectors.resize(4);
+        vectors[0].fill(std::numeric_limits<float>::quiet_NaN());
+        for (size_t i = 1; i <= 3; ++i)
+        {
+            Check(MaterialGraph::IsPinVectorEditable(Kind::ThreeColorRamp, i), "Missing ramp color picker");
+            vectors[i] = colors[i - 1];
+        }
+
+        MaterialGraph saved;
+        Check(MaterialGraph::Deserialize(f.graph.Serialize(), saved, f.error), f.error);
+        for (size_t i = 1; i <= 3; ++i)
+        {
+            saved.FindNode(ramp)->PinValues = {float(i - 1) * .5f};
+            Eval::Topology topology;
+            Eval::BuildTopology(saved, topology);
+            Eval::Evaluator evaluate(saved, topology, {});
+            evaluate.Reset({});
+            const auto value = evaluate.Node(topology.Index.at(ramp));
+            const auto& color = colors[i - 1];
+            Check(value.N == 3 && std::equal(color.begin(), color.begin() + 3, value.V), "Wrong ramp stop");
+        }
+
+        // Inline colors must compile like explicit, connected Constant3Vector nodes.
+        const auto resolve = [](AssetHandle, MaterialSamplerType) { return -1; };
+        const auto vm = Vm::Compile(f.graph, {});
+        const auto shader = MaterialGraphCompiler::GenerateGpu(f.graph, resolve);
+        for (size_t i = 1; i <= 3; ++i)
+        {
+            const auto id = f.Add(Kind::Constant3Vector);
+            f.graph.FindNode(id)->Value = colors[i - 1];
+            f.graph.FindNode(ramp)->PinVectors[i] = {}; // Ignored while connected.
+            f.Link(id, ramp, i);
+        }
+        const auto linked = Vm::Compile(f.graph, {});
+        const auto linkedShader = MaterialGraphCompiler::GenerateGpu(f.graph, resolve);
+        Check(vm.Success && linked.Success && vm.Texels == linked.Texels && vm.InstructionDims == linked.InstructionDims,
+              "Inline ramp colors changed VM code");
+        Check(shader.Success && linkedShader.Success && shader.Hlsl == linkedShader.Hlsl,
+              "Inline ramp colors changed GPU expressions");
+    }
+    std::cout << "PASS: Swizzle, bypass, implicit inputs, mixed graphs and ramp colors (CPU / VM / HLSL)\n";
 }
