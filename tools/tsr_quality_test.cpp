@@ -158,7 +158,7 @@ static float halton(int phase, int base)
 struct Metrics
 {
     double error = 0, flicker = 0, mean = 0, count = 0;
-    float overshoot = 0, exposed = 0, stale = 0;
+    float overshoot = 0, exposed = 0, stale = 0, maxDepthError = 0;
 };
 
 enum Pattern
@@ -166,7 +166,8 @@ enum Pattern
     Edge,
     Line,
     Moving,
-    Checker
+    Checker,
+    TiltedPlane
 };
 
 enum class TestWindow
@@ -242,9 +243,12 @@ static Metrics measure(Warp& gpu, UINT scale, Pattern kind, TestWindow window = 
                                                          : 2 * phaseCount;
     const int end = window == TestWindow::OddStartup ? 2 * phaseCount : warmup + 32;
     constexpr float lo = .1f, hi = .9f;
+    // Reverse-Z depth is affine over a triangle. Both slopes are below the plane-fit threshold.
+    const auto planeDepth = [](float x, float y) { return .01f + .00085f * x + .00068f * y; };
     // After the measured sequence remove the line. The top half changes depth immediately;
     // the bottom half keeps the same plane to catch stale color on a static surface.
-    for (int frame = 0; frame <= end + 16; ++frame)
+    const int lastFrame = kind == TiltedPlane ? end - 1 : end + 16;
+    for (int frame = 0; frame <= lastFrame; ++frame)
     {
         const int phase = frame % phaseCount + 1;
         c.jitter = {halton(phase, 2) / iw, halton(phase, 3) / ih, c.jitter.r, c.jitter.g};
@@ -274,6 +278,11 @@ static Metrics measure(Warp& gpu, UINT scale, Pattern kind, TestWindow window = 
                 reinterpret_cast<Pixel*>(data + y * stride)[x] = {color, color, color, 1};
                 reinterpret_cast<float*>(data + slice + y * stride)[x] =
                     frame >= end && y < ih / 2 ? .05f : (hit && kind == Moving ? .7f : .3f);
+                if (kind == TiltedPlane)
+                {
+                    reinterpret_cast<float*>(data + slice + y * stride)[x] =
+                        planeDepth(x + .5f - c.jitter.r * iw, y + .5f - c.jitter.g * ih);
+                }
                 reinterpret_cast<Pixel*>(data + slice * 2 + y * stride)[x] = {
                     0, 0, c.jitter.r - c.jitter.b + (hit ? speed / w : 0.f), c.jitter.g - c.jitter.a};
             }
@@ -313,12 +322,13 @@ static Metrics measure(Warp& gpu, UINT scale, Pattern kind, TestWindow window = 
             gpu.submit();
             continue;
         }
-        D3D12_TEXTURE_COPY_LOCATION src{output[0].Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+        const auto& result = output[kind == TiltedPlane ? 1 : 0];
+        D3D12_TEXTURE_COPY_LOCATION src{result.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
         D3D12_TEXTURE_COPY_LOCATION dst{read.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
-        dst.PlacedFootprint = {0, {rgb, w, h, 1, stride}};
-        gpu.barrier(output[0], srv, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        dst.PlacedFootprint = {0, {kind == TiltedPlane ? z : rgb, w, h, 1, stride}};
+        gpu.barrier(result, srv, D3D12_RESOURCE_STATE_COPY_SOURCE);
         list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
-        gpu.barrier(output[0], D3D12_RESOURCE_STATE_COPY_SOURCE, srv);
+        gpu.barrier(result, D3D12_RESOURCE_STATE_COPY_SOURCE, srv);
         gpu.submit();
 
         CHECK(read->Map(0, nullptr, (void**)&data));
@@ -326,6 +336,19 @@ static Metrics measure(Warp& gpu, UINT scale, Pattern kind, TestWindow window = 
         {
             for (UINT x = 0; x < w; ++x)
             {
+                if (kind == TiltedPlane)
+                {
+                    // Include all four borders, where jitter can move the address outside the input.
+                    const float actual = reinterpret_cast<float*>(data + y * stride)[x];
+                    if (!std::isfinite(actual))
+                    {
+                        std::exit(5);
+                    }
+                    const float expected = planeDepth((x + .5f) / sx, (y + .5f) / sy);
+                    m.maxDepthError = std::max(m.maxDepthError, std::abs(actual - expected));
+                    m.count++;
+                    continue;
+                }
                 float value = (reinterpret_cast<Pixel*>(data + y * stride)[x].r - lo) / (hi - lo);
                 if (!std::isfinite(value))
                 {
@@ -427,5 +450,8 @@ int main(int argc, char** argv)
         pass &= settled.flicker < (kind == Line ? .006 : .007);
         pass &= (kind == Line ? settled.error < .09 && settled.mean > .17 && settled.mean < .23 : settled.error < .2);
     }
+    const Metrics plane = measure(gpu, 2, TiltedPlane);
+    printf("x2 tilted plane max depth error %.9g\n", plane.maxDepthError);
+    pass &= plane.count > 0 && plane.maxDepthError < 2e-7f;
     return pass ? 0 : 1;
 }

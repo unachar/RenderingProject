@@ -676,7 +676,9 @@ float4 Resolve(float2 uv, out float outputDepth, out float2 outputDetail, out fl
         bool planar = all(curvature < planarityTolerance) && all(cardinalDepth > 0);
         if (planar && all(abs(gradient) < depth * .1))
         {
-            float2 offset = clamp(source * Extent.xy - (float2(pixel) + .5), -.5, .5);
+            // 端の表示画素はジッターで入力範囲の外を指し、最寄りの画素中心までの距離が
+            // 0.5 を超える。平面を確認した後は、端で打ち切らず表示画素の位置まで補正する。
+            float2 offset = source * Extent.xy - (float2(pixel) + .5);
             outputDepth = saturate(depth + dot(gradient, offset));
             footprintTolerance = abs(gradient.x) + abs(gradient.y) + planarityTolerance;
         }
