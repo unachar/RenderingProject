@@ -324,7 +324,7 @@ namespace
         }
     }
 
-    std::filesystem::path PrefabMeshPath(const std::filesystem::path& prefab, const std::string& reference)
+    std::filesystem::path PrefabMeshPath(ThumbnailPrepared& prefab, const std::string& reference)
     {
         if (reference.empty())
         {
@@ -334,14 +334,20 @@ namespace
         if (path.is_relative())
         {
             std::error_code error;
-            if (std::filesystem::is_regular_file(path, error))
+            if (!std::filesystem::is_regular_file(path, error))
             {
-                path = std::filesystem::absolute(path);
+                const auto fallback = (prefab.SourcePath.parent_path() / path).lexically_normal();
+                const auto preferred = std::filesystem::absolute(path, error);
+                if (!error && preferred.lexically_normal() != fallback)
+                {
+                    // A restored project-relative file wins over the fallback. Record its absence
+                    // even if it appears during preparation; a leftover .meta still contributes.
+                    prefab.SourceDependencies.emplace_back(
+                        preferred, ThumbnailRenderer::SourceRevision(preferred.wstring() + L".meta"));
+                }
+                return fallback;
             }
-            else
-            {
-                path = prefab.parent_path() / path;
-            }
+            path = std::filesystem::absolute(path);
         }
         return path.lexically_normal();
     }
@@ -384,8 +390,7 @@ namespace
         return TransformMath::World(transform);
     }
 
-    void ReadPrefabPrimitive(ThumbnailPrepared& part, Json::Value& record, size_t limit,
-                             const std::filesystem::path& prefabPath)
+    void ReadPrefabPrimitive(ThumbnailPrepared& part, Json::Value& record, size_t limit, ThumbnailPrepared& prefab)
     {
         if (!record["mesh"].isObject())
         {
@@ -448,8 +453,8 @@ namespace
                                               material.BaseColor.z, material.BaseColor.w};
                 surface.Material.Metallic = material.Metallic;
                 surface.Material.Roughness = material.Roughness;
-                surface.Textures[0].Path = PrefabMeshPath(prefabPath, material.TexturePath);
-                surface.Textures[1].Path = PrefabMeshPath(prefabPath, material.NormalMapPath);
+                surface.Textures[0].Path = PrefabMeshPath(prefab, material.TexturePath);
+                surface.Textures[1].Path = PrefabMeshPath(prefab, material.NormalMapPath);
             }
         }
     }
@@ -493,7 +498,7 @@ namespace
                 const auto& model = static_cast<const Json::Value&>(record)[component];
                 if (model.isObject() && model["path"].isString() && !model["path"].asString().empty())
                 {
-                    part.SourcePath = PrefabMeshPath(input.SourcePath, model["path"].asString());
+                    part.SourcePath = PrefabMeshPath(input, model["path"].asString());
                     break;
                 }
             }
@@ -510,7 +515,7 @@ namespace
             }
             else
             {
-                ReadPrefabPrimitive(part, record, limit, input.SourcePath);
+                ReadPrefabPrimitive(part, record, limit, input);
             }
             if (!part.Error.empty() || part.Geometry.empty() ||
                 !TransformPrefabVertices(part.Geometry, ReadPrefabThumbnailTransform(record) * center))
@@ -672,6 +677,11 @@ ThumbnailPrepared ThumbnailRenderer::Prepare(ThumbnailPrepared input)
         // Invalidate the former material-sphere cache for VFX assets only.
         input.BaseKey = Combine(input.BaseKey, 0x4e49414741524103ull);
     }
+    // Older manifests with external references may only list the fallback path.
+    // Keep existing cache hits for self-contained prefabs and non-prefab assets.
+    const auto manifestBaseKey = [type = input.Type, base = input.BaseKey](const auto& dependencies) {
+        return type == AssetType::Prefab && !dependencies.empty() ? Combine(base, 0x5052454641420001ull) : base;
+    };
     const bool geometry = input.Type == AssetType::Mesh || input.Type == AssetType::Prefab;
     const auto loadCachedImage = [&]() {
         auto cached = std::make_unique<DirectX::ScratchImage>();
@@ -692,10 +702,10 @@ ThumbnailPrepared ThumbnailRenderer::Prepare(ThumbnailPrepared input)
         std::ifstream stream(cachePath.wstring() + L".key");
         ThumbnailManifest manifest;
         if (manifest.Read(stream) &&
-            manifest.Matches(input.BaseKey, input.SourcePath,
-                             MeshDependencyRevision) &&
+            manifest.Matches(manifestBaseKey(manifest.Dependencies), input.SourcePath, MeshDependencyRevision) &&
             loadCachedImage())
         {
+            input.BaseKey = manifest.BaseKey;
             input.Key = manifest.Key;
             input.SourceDependencies = std::move(manifest.Dependencies);
             return input;
@@ -720,6 +730,7 @@ ThumbnailPrepared ThumbnailRenderer::Prepare(ThumbnailPrepared input)
             }
         }
     }
+    input.BaseKey = manifestBaseKey(input.SourceDependencies);
     auto key = input.BaseKey;
     for (auto& texture : input.Textures)
     {
