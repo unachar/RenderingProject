@@ -3833,7 +3833,22 @@ void ImGuiManager::UpdateSceneTracking()
     {
         const double now = ImGui::GetTime();
         auto& tracking = g_TrackingHash;
-        if (!tracking.Active && now >= m_SceneNextHashTime)
+        // シーン切替の集計が終わった後も、分割ハッシュと基準の取り直しはメインスレッドで動く。
+        // DX12_SCENE_TRACE=1 で初回・安定待ち中の進捗、以降の遅いハッシュと基準取得を記録する。
+        static const bool trace = [] {
+            char flag[2]{};
+            return GetEnvironmentVariableA("DX12_SCENE_TRACE", flag, sizeof(flag)) == 1 && flag[0] == '1';
+        }();
+        using Clock = std::chrono::steady_clock;
+        const bool starting = !tracking.Active && now >= m_SceneNextHashTime;
+        const bool measure = trace && (tracking.Active || starting);
+        const bool progress = measure && (m_SceneNextHashTime == 0.0 || now < m_SceneSettleUntil);
+        if (progress)
+        {
+            WriteGraphicsLog("Scene tracking hash begin: next %zu\n", starting ? size_t{0} : tracking.Next);
+        }
+        const auto hashStart = measure ? Clock::now() : Clock::time_point{};
+        if (starting)
         {
             // 新しい周回を始める（ComputeSceneHash と同じ順序・同じ内容）
             tracking.Entities = CollectSceneEntities();
@@ -3877,6 +3892,15 @@ void ImGuiManager::UpdateSceneTracking()
                 m_SceneNextHashTime = now + 0.25;
             }
         }
+        if (measure)
+        {
+            const double ms = std::chrono::duration<double, std::milli>(Clock::now() - hashStart).count();
+            if (progress || ms >= 50.0)
+            {
+                WriteGraphicsLog("Scene tracking hash end: next %zu/%zu, %.2f ms\n", tracking.Next,
+                                 tracking.Entities.size(), ms);
+            }
+        }
         if (completed)
         {
             m_SceneCurrentHash = tracking.Hash;
@@ -3901,8 +3925,19 @@ void ImGuiManager::UpdateSceneTracking()
             if (g_BaselineStale && m_SceneSavedHash == m_SceneCurrentHash &&
                 (now >= m_SceneSettleUntil || now - lastBaselineCapture >= 1.0 || !g_BaselineValid))
             {
+                if (trace)
+                {
+                    WriteGraphicsLog("Scene tracking baseline begin: %zu entities\n", tracking.Entities.size());
+                }
+                const auto baselineStart = trace ? Clock::now() : Clock::time_point{};
                 CaptureChangeBaseline(tracking.Entities);
                 lastBaselineCapture = now;
+                if (trace)
+                {
+                    const double ms = std::chrono::duration<double, std::milli>(Clock::now() - baselineStart).count();
+                    WriteGraphicsLog("Scene tracking baseline end: %zu entities, %.2f ms\n",
+                                     tracking.Entities.size(), ms);
+                }
             }
         }
     }
