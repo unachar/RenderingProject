@@ -217,10 +217,10 @@ bool MeshShaderPipeline::Initialize(ID3D12Device* device, ID3D12RootSignature* r
 
     ComPtr<ID3DBlob> amplificationShader;
     ComPtr<ID3DBlob> meshShader;
-    ComPtr<ID3DBlob> pixelShader;
+    ComPtr<ID3DBlob> visibilityPixel;
     if (!CompileShader(L"shader/hlsl/MeshVisibility.hlsl", "ASMain", "as_6_5", amplificationShader) ||
         !CompileShader(L"shader/hlsl/MeshVisibility.hlsl", "MSMain", "ms_6_5", meshShader) ||
-        !CompileShader(L"shader/hlsl/MeshVisibilityPS.hlsl", "PSMain", "ps_6_0", pixelShader))
+        !CompileShader(L"shader/hlsl/MeshVisibilityPS.hlsl", "PSMain", "ps_6_0", visibilityPixel))
     {
         g_FeatureSupported = false;
         WriteGraphicsLog("Mesh shaders: shader compilation failed\n");
@@ -235,7 +235,8 @@ bool MeshShaderPipeline::Initialize(ID3D12Device* device, ID3D12RootSignature* r
     stream.AmplificationShader =
         D3D12_SHADER_BYTECODE{amplificationShader->GetBufferPointer(), amplificationShader->GetBufferSize()};
     stream.MeshShader = D3D12_SHADER_BYTECODE{meshShader->GetBufferPointer(), meshShader->GetBufferSize()};
-    stream.PixelShader = D3D12_SHADER_BYTECODE{pixelShader->GetBufferPointer(), pixelShader->GetBufferSize()};
+    stream.PixelShader =
+        D3D12_SHADER_BYTECODE{visibilityPixel->GetBufferPointer(), visibilityPixel->GetBufferSize()};
     stream.Blend = CD3DX12_BLEND_DESC(D3D12_DEFAULT);
     stream.SampleMask = UINT_MAX;
     stream.Rasterizer = CD3DX12_RASTERIZER_DESC(D3D12_DEFAULT);
@@ -254,11 +255,13 @@ bool MeshShaderPipeline::Initialize(ID3D12Device* device, ID3D12RootSignature* r
         WriteGraphicsLog("Mesh shaders: visibility pipeline creation failed\n");
         return false;
     }
-    if (!CompileShader(L"shader/hlsl/GeometryPS.hlsl", "main", "ps_6_0", pixelShader))
+    ComPtr<ID3DBlob> geometryPixel;
+    if (!CompileShader(L"shader/hlsl/GeometryPS.hlsl", "main", "ps_6_0", geometryPixel))
     {
         return false;
     }
-    stream.PixelShader = D3D12_SHADER_BYTECODE{pixelShader->GetBufferPointer(), pixelShader->GetBufferSize()};
+    stream.PixelShader =
+        D3D12_SHADER_BYTECODE{geometryPixel->GetBufferPointer(), geometryPixel->GetBufferSize()};
     renderTargets.NumRenderTargets = RendererState::g_kGEOMETRY_GBUFFER_COUNT;
     for (UINT index = 0; index < renderTargets.NumRenderTargets; ++index)
     {
@@ -273,10 +276,11 @@ bool MeshShaderPipeline::Initialize(ID3D12Device* device, ID3D12RootSignature* r
     WriteGraphicsLog("Mesh shaders: visibility and MRT pipelines ready\n");
     {
         // チャンク地形の mesh nodes（TerrainMeshNodes.hlsl）：上の AS/MS の PSO と同じルート・固定機能・ピクセルシェーダー
-        // （ここでは geometry 用の stream が最後の状態。visibility 用は作り直す）
+        // 同じ初期化で取得した両方の PS を渡し、Visibility 用の再コンパイルや再度のキャッシュ照会を避ける。
         VirtualGeometryMeshNodes::TerrainDesc terrain;
         terrain.Root = rootSignature;
-        terrain.GeometryPixel = pixelShader;
+        terrain.GeometryPixel = geometryPixel;
+        terrain.VisibilityPixel = visibilityPixel;
         terrain.Blend = stream.Blend.Value;
         terrain.Rasterizer = stream.Rasterizer.Value;
         terrain.Depth = stream.DepthStencil.Value;
@@ -284,12 +288,7 @@ bool MeshShaderPipeline::Initialize(ID3D12Device* device, ID3D12RootSignature* r
         terrain.VisibilityTargets.NumRenderTargets = 1;
         terrain.VisibilityTargets.RTFormats[0] = DXGI_FORMAT_R32G32B32A32_UINT;
         terrain.DepthFormat = stream.DepthFormat.Value;
-        ComPtr<ID3DBlob> visibilityPixel;
-        if (CompileShader(L"shader/hlsl/MeshVisibilityPS.hlsl", "PSMain", "ps_6_0", visibilityPixel))
-        {
-            terrain.VisibilityPixel = visibilityPixel;
-            VirtualGeometryMeshNodes::ConfigureTerrain(terrain);
-        }
+        VirtualGeometryMeshNodes::ConfigureTerrain(terrain);
     }
     WriteGraphicsLog("Plane chunk indirect batches: %s\n",
                      InitializePlaneBatches(device2.Get(), modelLayout, stream) ? "ready" : "direct draw fallback");
