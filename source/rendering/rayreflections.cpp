@@ -1674,9 +1674,9 @@ bool RayReflections::Execute(ID3D12GraphicsCommandList* commands, ID3D12Resource
     }
     const bool useOptix = denoise && Raytracing::GetSettings().RadianceDenoiser == Raytracing::DenoiserType::Optix &&
                           OptixDenoiser::IsAvailable();
-    const bool useGiDenoiser = denoise && !useOptix && NrdDenoiser::IsCompiled() && guides[0] && guides[1] && guides[2];
+    const bool useNrdRadiance = denoise && !useOptix && NrdDenoiser::IsCompiled() && guides[0] && guides[1] && guides[2];
     constants.GiParameters = {RendererSettings::GetGiDistance(), RendererSettings::GetRealtimeGiIntensity(),
-                              static_cast<float>(useGiDenoiser), static_cast<float>(emitters.size())};
+                              static_cast<float>(useNrdRadiance), static_cast<float>(emitters.size())};
     const bool lumenRequested = RendererSettings::GetLumenEnabled();
     bool sharc = RendererSettings::GetRtxgiEnabled() && EnsureSharcPipelines();
     if (sharc && RayTelemetry::Requested() && !g_SharcTraceTelemetry)
@@ -1727,7 +1727,7 @@ bool RayReflections::Execute(ID3D12GraphicsCommandList* commands, ID3D12Resource
     }
     g_CacheWasEnabled = cacheEnabled;
     const auto& quality = RenderQuality::Get();
-    const UINT reservoirWidth = useGiDenoiser ? (frame.Width + 1) / 2 : frame.Width;
+    const UINT reservoirWidth = useNrdRadiance ? (frame.Width + 1) / 2 : frame.Width;
     const bool restir = RendererSettings::GetRealtimeGiEnabled() && !lumenRequested && RenderQuality::GetGiResamplingMode() != 0 && velocity &&
                         g_ReSTIRTemporal && g_ReSTIRSpatial && EnsureReservoirs(reservoirWidth, frame.Height);
     if (!restir || nrdFrame.ResetHistory)
@@ -1744,8 +1744,7 @@ bool RayReflections::Execute(ID3D12GraphicsCommandList* commands, ID3D12Resource
                                   static_cast<float>(std::clamp(quality.ReSTIRSpatialSamples, 0, 16)),
                                   std::clamp(quality.ReSTIRSpatialRadius, 1.0f, 64.0f)};
     // 反射の半解像度（チェッカーボード）：NRD で復元できるときだけ
-    const bool reflectionCheckerboard = RenderCulling::GetSettings().ReflectionCheckerboard && !useOptix && denoise &&
-                                        NrdDenoiser::IsCompiled() && guides[0] && guides[1] && guides[2];
+    const bool reflectionCheckerboard = RenderCulling::GetSettings().ReflectionCheckerboard && useNrdRadiance;
     g_ReflectionCheckerboard = reflectionCheckerboard;
     g_ReflectionSampling = {frame.Width, frame.Height, nrdFrame.Sequence, reflectionCheckerboard};
     constants.ReSTIRState = {
@@ -1948,6 +1947,9 @@ bool RayReflections::Execute(ID3D12GraphicsCommandList* commands, ID3D12Resource
     }
     constants.AdaptiveSampling = {adaptive ? (neuralReflection ? 2.f : 1.f) : 0.f,
                                   reuse ? 1.f : 0.f, neuralReflection ? .38f : .2f, budget ? 4.f : 1.f};
+    // Adaptive history stores the same raw RGBA for an inward sample and a black sky miss.
+    // Keep that path consistent with replay, even on frames that refresh the sample.
+    constants.Stability.w = useNrdRadiance && !adaptive ? 1.f : 0.f;
     g_BudgetSignature = signature;
     g_BudgetSequence = nrdFrame.Sequence;
     g_BudgetValid = budgetRequested && cacheEnabled && !restir;
@@ -2197,7 +2199,7 @@ bool RayReflections::Execute(ID3D12GraphicsCommandList* commands, ID3D12Resource
             commonBound = false;
             g_HistoryValid = false;
         }
-        else if (denoise && NrdDenoiser::IsCompiled() && guides[0] && guides[1] && guides[2])
+        else if (useNrdRadiance)
         {
             // Allocation can fail while the old denoiser is still live. Its
             // extent alone cannot distinguish packed from full-width input.
@@ -2301,7 +2303,7 @@ bool RayReflections::Execute(ID3D12GraphicsCommandList* commands, ID3D12Resource
             commands->SetComputeRootUnorderedAccessView(kNeuralGiRootParameter, g_NeuralGiCells->GetGPUVirtualAddress());
         }
         UINT traceWidth = frame.Width;
-        if (useGiDenoiser)
+        if (useNrdRadiance)
         {
             traceWidth = (traceWidth + 1) / 2;
         }
@@ -2385,7 +2387,7 @@ bool RayReflections::Execute(ID3D12GraphicsCommandList* commands, ID3D12Resource
             commonBound = false;
             filtered = g_OptixGiActive;
         }
-        if (useGiDenoiser)
+        if (useNrdRadiance)
         {
             if (!g_GiDenoiser || g_GiWidth != frame.Width || g_GiHeight != frame.Height)
             {

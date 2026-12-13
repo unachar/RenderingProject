@@ -95,7 +95,7 @@ cbuffer ReflectionConstants : register(b6)
     float4x4 AdaptivePreviousViewProjection;
     float4 AdaptiveSampling;
     uint4 ReSTIRState; // history valid, reservoir width (traced columns), spatial visibility, 反射レイの粗さ上限 × 1000
-    float4 ReflectionStability;
+    float4 ReflectionStability; // w: NRD specular guide without adaptive replay
     float4 SharcPreviousCamera;
     float4 ReflectionCloudParallax; // x = 雲の代表高度（ワールド）、y = 有効フラグ
 };
@@ -1387,6 +1387,9 @@ void TraceReflectionPixel(uint3 id)
     ray.Origin = position; // サンプルごとにループ内で設定する
     ray.TMin = SceneRayParameters.y * 0.25f;
     ray.TMax = SceneRayParameters.x;
+    // Only direct NRD starts at zero. Any outgoing direction, even a black
+    // sky miss, restores the normal distance for this entire sample group.
+    float guideScale = 1.0f - ReflectionStability.w;
     bool hit = false;
     float hitDistance = 65504;
     float3 radiance = 0;
@@ -1438,6 +1441,7 @@ void TraceReflectionPixel(uint3 id)
             continue;
         }
         RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> query;
+        guideScale = 1.0f;
         CountTelemetryRay(RAY_TELEMETRY_REFLECTION);
         query.TraceRayInline(LightingScene, RAY_FLAG_NONE, 0x03, ray);
         while (query.Proceed())
@@ -1524,7 +1528,9 @@ void TraceReflectionPixel(uint3 id)
     ReflectionRadiance[pixel] = float4(radiance, signedHitDistance);
 #if USE_NRD
     float viewZ = abs(mul(float4(position, 1), ReflectionView).z);
-    float normalizedDistance = REBLUR_FrontEnd_GetNormHitDist(hitDistance, viewZ, float3(3, 0.1f, 20), roughness);
+    // Normalize zero to NRD_EPS, not a sky miss (1) or absent data (0).
+    const float guideDistance = hitDistance * guideScale;
+    float normalizedDistance = REBLUR_FrontEnd_GetNormHitDist(guideDistance, viewZ, float3(3, 0.1f, 20), roughness);
     NoisyRadiance[storage] = REBLUR_FrontEnd_PackRadianceAndNormHitDist(radiance, normalizedDistance, true);
 #else
     NoisyRadiance[storage] = float4(radiance, hitDistance);
