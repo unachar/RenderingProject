@@ -211,7 +211,7 @@ namespace UnaLanguage
         bool IsDeclarationTypeName(const std::string& name)
         {
             Una::ValueType ignored = Una::ValueType::Void;
-            return name == "auto" || name == "void" || Una::TryParseValueType(name, ignored);
+            return name == "auto" || name == "void" || name == "coroutine" || Una::TryParseValueType(name, ignored);
         }
 
         std::string JoinTokenTexts(const std::vector<Una::Token>& tokens, size_t begin, size_t end)
@@ -289,9 +289,28 @@ namespace UnaLanguage
             return joined;
         }
 
-        std::vector<Declaration> CollectDeclarations(const std::string& text)
+        std::vector<Declaration> CollectDeclarations(const std::string& text, const WordSpan* lookup = nullptr)
         {
             const std::vector<Una::Token> tokens = Tokenize(text, false);
+            bool lookupCall = false;
+            if (lookup)
+            {
+                // 同名の関数と変数は別物。空白やコメントを挟んだ呼び出しも字句で判定する。
+                const auto use = std::ranges::lower_bound(tokens, lookup->Start, {}, &Una::Token::StartOffset);
+                if (use == tokens.end() || use->StartOffset != lookup->Start || use->Kind != Una::TokenKind::Identifier)
+                {
+                    return {}; // 文字列・コメント内の単語は参照ではない
+                }
+                const auto prev = use == tokens.begin() ? Una::TokenKind::EndOfFile : (use - 1)->Kind;
+                const auto next = use + 1 == tokens.end() ? Una::TokenKind::EndOfFile : (use + 1)->Kind;
+                if (prev == Una::TokenKind::Dot || prev == Una::TokenKind::ColonColon ||
+                    prev == Una::TokenKind::At || next == Una::TokenKind::ColonColon)
+                {
+                    return {};
+                }
+                lookupCall = next == Una::TokenKind::LParen;
+            }
+
             std::vector<Declaration> declarations;
             int braceDepth = 0;
             int parenDepth = 0;
@@ -300,22 +319,52 @@ namespace UnaLanguage
             for (size_t i = 0; i < tokens.size(); ++i)
             {
                 const Una::Token& token = tokens[i];
+                // ParseProgram と同じく class / struct は任意の外枠。メンバーはファイル全体で見える。
+                if (braceDepth == 0 && parenDepth == 0 && token.Kind == Una::TokenKind::Identifier &&
+                    (token.Text == "class" || token.Text == "struct"))
+                {
+                    size_t open = i + 1;
+                    if (open < tokens.size() && tokens[open].Kind == Una::TokenKind::Identifier)
+                    {
+                        ++open;
+                    }
+                    if (open < tokens.size() && tokens[open].Kind == Una::TokenKind::Colon)
+                    {
+                        while (open < tokens.size() && tokens[open].Kind != Una::TokenKind::LBrace &&
+                               tokens[open].Kind != Una::TokenKind::RBrace && tokens[open].Kind != Una::TokenKind::Semicolon)
+                        {
+                            ++open;
+                        }
+                    }
+                    if (open < tokens.size() && tokens[open].Kind == Una::TokenKind::LBrace)
+                    {
+                        if (lookup && token.StartOffset <= lookup->Start && lookup->Start < tokens[open].StartOffset)
+                        {
+                            return {}; // クラス名・継承節は同名の変数を参照しない
+                        }
+                        i = open;
+                        continue;
+                    }
+                }
                 switch (token.Kind)
                 {
                     case Una::TokenKind::LBrace:
                         ++braceDepth;
                         continue;
                     case Una::TokenKind::RBrace:
+                        if (braceDepth == 0)
+                        {
+                            continue; // class / struct の終端
+                        }
                         // この括弧で閉じるスコープの宣言は、ここまで見える
                         for (auto& declaration : declarations)
                         {
-                            if (declaration.BraceDepth == braceDepth && declaration.ScopeEnd == kNoOffset &&
-                                braceDepth > 0)
+                            if (declaration.BraceDepth == braceDepth && declaration.ScopeEnd == kNoOffset)
                             {
                                 declaration.ScopeEnd = token.StartOffset;
                             }
                         }
-                        braceDepth = (std::max)(0, braceDepth - 1);
+                        --braceDepth;
                         if (braceDepth == 0 && currentFunction >= 0)
                         {
                             declarations[static_cast<size_t>(currentFunction)].BodyEnd = token.StartOffset + 1;
@@ -348,13 +397,20 @@ namespace UnaLanguage
                 const bool hasNext = i + 2 < tokens.size();
                 const Una::TokenKind nextKind = hasNext ? tokens[i + 2].Kind : Una::TokenKind::EndOfFile;
 
+                const bool isFunction = nextKind == Una::TokenKind::LParen && braceDepth == 0 && parenDepth == 0;
+                if (lookup && (nameToken.Text != lookup->Text || isFunction != lookupCall))
+                {
+                    ++i;
+                    continue;
+                }
+
                 Declaration declaration{};
                 declaration.Name = nameToken.Text;
                 declaration.DeclarationStart = token.StartOffset;
                 declaration.NameStart = nameToken.StartOffset;
                 declaration.NameEnd = nameToken.StartOffset + nameToken.Length;
 
-                if (nextKind == Una::TokenKind::LParen && braceDepth == 0 && parenDepth == 0)
+                if (isFunction)
                 {
                     const size_t closeParen = FindMatchingParen(tokens, i + 2);
                     declaration.IsFunction = true;
@@ -373,7 +429,7 @@ namespace UnaLanguage
                                                nextKind == Una::TokenKind::Semicolon ||
                                                nextKind == Una::TokenKind::Comma ||
                                                nextKind == Una::TokenKind::RParen || !hasNext;
-                if (!looksLikeVariable)
+                if (!looksLikeVariable || token.Text == "coroutine")
                 {
                     continue;
                 }
@@ -935,7 +991,7 @@ namespace UnaLanguage
         }
 
         // スクリプト内の変数・関数
-        const std::vector<Declaration> declarations = CollectDeclarations(text);
+        const std::vector<Declaration> declarations = CollectDeclarations(text, &word);
         if (const Declaration* declaration = FindVisibleDeclaration(declarations, word.Text, word.Start))
         {
             const char* description = declaration->IsFunction ? "スクリプト内ユーザー定義関数"
@@ -1060,7 +1116,7 @@ namespace UnaLanguage
             return Json::Value();
         }
 
-        const std::vector<Declaration> declarations = CollectDeclarations(text);
+        const std::vector<Declaration> declarations = CollectDeclarations(text, &word);
         const Declaration* declaration = FindVisibleDeclaration(declarations, word.Text, word.Start);
         if (declaration == nullptr)
         {
