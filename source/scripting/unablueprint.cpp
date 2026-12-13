@@ -1082,8 +1082,10 @@ namespace Una::Blueprint
                     d.Field = &field;
                     d.OwnerType = field.OwnerType;
                     d.Impure = true;
+                    // Camera.Target の注視点は、操作対象の Camera ピン（Target）と区別する。
+                    const std::string valueName = field.Id == BuiltinFieldId::Camera_Target ? "TargetPosition" : field.FieldName;
                     d.Inputs = {Exec("exec"), target,
-                                Data(field.FieldName, FromValueType(field.FieldType), {}, SplitCamelCase(field.FieldName))};
+                                Data(valueName, FromValueType(field.FieldType), {}, SplitCamelCase(valueName))};
                     d.Outputs = {Exec("then")};
                     defs.push_back(std::move(d));
                 }
@@ -1616,6 +1618,17 @@ namespace Una::Blueprint
         if (keepExisting)
         {
             return; // 参照先（変数や関数）が見つからない：リンクを残したまま、コンパイルでエラーにする
+        }
+
+        // 旧形式では Camera と float3 の両方が Target。名前で照合する前に注視点を分ける。
+        if (node.Key == "Field:Camera.Target.Set" && node.Inputs.size() == 3 && node.Inputs.back().Name == "Target")
+        {
+            Pin& position = node.Inputs.back();
+            position.Name = inputs.back().Name;
+            if (position.Id == node.Inputs[1].Id)
+            {
+                position.Id = asset.AllocateId(); // 旧エディターで再保存して ID が重なった場合
+            }
         }
 
         const auto rebuild = [&](std::vector<Pin>& pins, const std::vector<PinSpec>& specs, bool isInput) {
@@ -2726,7 +2739,8 @@ namespace Una::Blueprint
                 for (auto& pin : *pins)
                 {
                     const uint32_t newId = asset.AllocateId();
-                    remap[pin.Id] = newId;
+                    // 旧 Camera.Target の重複 ID は先頭の Camera ピンのリンクとして扱う。
+                    remap.try_emplace(pin.Id, newId);
                     pin.Id = newId;
                 }
             }

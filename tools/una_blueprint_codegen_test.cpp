@@ -156,6 +156,71 @@ static void CheckEdges()
     SameSource(small, GenerateSource(asset), true);
 }
 
+static void CheckCameraTarget()
+{
+    auto asset = MakeDefaultAsset();
+    auto& graph = asset.Graphs.front();
+    const auto start = graph.Nodes.front().Outputs.front().Id;
+    std::string error;
+    auto& entity = AddNode(asset, graph, "Static:World::FindEntity(string)", 0, 0);
+    entity.Inputs.front().Default = "Rig";
+    const auto rig = entity.Outputs.front().Id;
+    auto& camera = AddNode(asset, graph, "Component.Get", 0, 0, {}, PinType::Camera);
+    Check(Connect(asset, graph, rig, camera.Inputs.front().Id, error), "Cannot connect camera entity");
+    const auto receiver = camera.Outputs.front().Id;
+    auto& literal = AddNode(asset, graph, "Utility.Literal", 0, 0, {}, PinType::Float3);
+    literal.Inputs.front().Default = "7,8,9";
+    const auto position = literal.Outputs.front().Id;
+    auto& set = AddNode(asset, graph, "Field:Camera.Target.Set", 0, 0);
+    Check(Connect(asset, graph, start, set.Inputs.front().Id, error), "Cannot execute Set Target");
+    set.Inputs.at(2).Default = "4,5,6";
+    auto source = GenerateSource(asset);
+    Check(CompileAndMap(source) && source.Code.find(" = GetComponent<Camera>();") != std::string::npos &&
+          source.Code.find(".Target = float3(4.0f, 5.0f, 6.0f);") != std::string::npos, "Wrong camera or position default");
+
+    Check(Connect(asset, graph, receiver, set.Inputs.at(1).Id, error) &&
+          Connect(asset, graph, position, set.Inputs.at(2).Id, error), "Cannot wire Set Target");
+    const auto checkLinked = [](const Asset& input, const char* assignment) {
+        auto result = GenerateSource(input);
+        Check(CompileAndMap(result) &&
+              result.Code.find("World::FindEntity(\"Rig\").GetComponent<Camera>()") != std::string::npos &&
+              result.Code.find(assignment) != std::string::npos, "Wrong linked camera or position");
+    };
+    const char* linked = ".Target = float3(7.0f, 8.0f, 9.0f);";
+    checkLinked(asset, linked);
+
+    const auto canonical = Serialize(asset);
+    // v1 saved both the receiver and the float3 input as "Target".
+    set.Inputs.at(2).Name = "Target";
+    Asset loaded;
+    Check(Deserialize(Serialize(asset), loaded, error) && Serialize(loaded) == canonical, "Legacy camera pins or links lost");
+    ReconstructAll(loaded);
+    Check(Serialize(loaded) == canonical, "Camera pin reconstruction changed IDs or defaults");
+    checkLinked(loaded, linked);
+
+    const auto paste = [&] {
+        std::vector<uint32_t> ids;
+        for (const auto& node : graph.Nodes)
+            ids.push_back(node.Id);
+        Asset pasted;
+        pasted.NextId = asset.NextId;
+        auto& copy = pasted.Graphs.emplace_back();
+        Check(PasteNodes(pasted, copy, SerializeNodes(graph, ids), 0, 0).size() == ids.size(), "Camera paste failed");
+        return pasted;
+    };
+    checkLinked(paste(), linked);
+
+    // An older editor could already have overwritten the position ID with the receiver ID.
+    graph.RemoveLinksOfPin(set.Inputs.at(2).Id);
+    set.Inputs.at(2).Id = set.Inputs.at(1).Id;
+    Check(Deserialize(Serialize(asset), loaded, error), "Cannot recover old camera node");
+    const auto& pins = loaded.Graphs.front().Nodes.back().Inputs;
+    Check(pins.at(1).Id != pins.at(2).Id, "Collapsed camera pins not separated");
+    const char* fallback = ".Target = float3(4.0f, 5.0f, 6.0f);";
+    checkLinked(loaded, fallback);
+    checkLinked(paste(), fallback);
+}
+
 static void CheckTraversalAllocations()
 {
     auto asset = MakeDefaultAsset();
@@ -224,6 +289,7 @@ int main()
     const auto padded = Measure("SampleBlueprint + 512 disconnected nodes", sample);
     Check(padded.Calls == base.Calls && padded.Bytes == base.Bytes, "Unused nodes copied during generation");
     CheckEdges();
+    CheckCameraTarget();
     for (int pairs : {2, 32, 128, 384})
     {
         const auto joins = MakeJoins(pairs);

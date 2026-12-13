@@ -1088,7 +1088,8 @@ namespace Una::Blueprint
                             Emit(temporary + " = " + target + ";");
                             target = temporary;
                         }
-                        Emit(target + "." + def->Field->FieldName + " = " + In(node, def->Field->FieldName) + ";");
+                        const auto& value = def->Inputs.back();
+                        Emit(target + "." + def->Field->FieldName + " = " + In(node, value.Name) + ";");
                         return true;
                     }
                     case NodeOp::VariableSet:
