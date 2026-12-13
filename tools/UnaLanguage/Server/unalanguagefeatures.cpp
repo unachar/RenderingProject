@@ -704,9 +704,14 @@ namespace UnaLanguage
         std::vector<Una::Diagnostic> diagnostics;
         Una::Compiler::Compile(text, program, diagnostics);
 
-        const std::vector<Una::Token> tokens = Tokenize(text, false);
-
         Json::Value result = Json::Value::MakeArray();
+        if (diagnostics.empty())
+        {
+            // 再字句解析は不要。以前の診断を消すため、空配列はそのまま通知する。
+            return result;
+        }
+
+        const std::vector<Una::Token> tokens = Tokenize(text, false);
         for (const auto& diagnostic : diagnostics)
         {
             const size_t start = document.CompilerLocationToByteOffset(diagnostic.Line, diagnostic.Column);
@@ -714,13 +719,11 @@ namespace UnaLanguage
             // 診断位置のトークン全体に波線を引く。ファイル末尾なら直前のトークンに付ける
             size_t rangeStart = start;
             size_t rangeEnd = start;
-            for (const auto& token : tokens)
+            // トークンは出現順。字句エラーで抜けた位置では次のトークンを使わない。
+            const auto token = std::ranges::lower_bound(tokens, start, {}, &Una::Token::StartOffset);
+            if (token != tokens.end() && token->StartOffset == start)
             {
-                if (token.StartOffset == start)
-                {
-                    rangeEnd = start + token.Length;
-                    break;
-                }
+                rangeEnd = start + token->Length;
             }
             if (rangeEnd == rangeStart)
             {
