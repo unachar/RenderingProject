@@ -102,6 +102,7 @@ class MaterialManager
     static MaterialRuntime& GetRuntime(AssetHandle handle);
     static const MaterialRuntime* FindRuntime(AssetHandle handle);
     static std::vector<ID3D12Resource*> DisplacementTextures();
+    static bool MayBeSurfaceTexture(int descriptor);
     static MaterialComponent BuildPreviewBinding(
         const MaterialAssetData& material,
         const array<int, static_cast<size_t>(MaterialTextureSlot::Count)>& descriptors);

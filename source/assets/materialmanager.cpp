@@ -5,6 +5,7 @@
 #include "assetthumbnailmanager.h"
 #include "texturemanager.h"
 #include "noiseasset.h"
+#include <bitset>
 #include <cstring>
 #include "modelmanager.h"
 #include "world.h"
@@ -27,6 +28,8 @@ namespace
     AssetRegistry registry;
     bool sceneHasAssets = false;
     bool neuralMaterialsEnabled = true;
+    // タイムラインはアセットのバインドをコピーする。元の編集後もコピー先に AO・高さが残り得る。
+    std::bitset<FrameConstants::g_kMAX_SRVS> surfaceTextures;
 
     // 直前に引いたランタイムを覚えておく（同じマテリアルを続けて引くことが多い描画ループ向け）。
     // ランタイムは unique_ptr で保持され、Shutdown 以外では消えない。Shutdown で世代を進めて無効化する。
@@ -62,6 +65,7 @@ void MaterialManager::Init()
 void MaterialManager::Shutdown()
 {
     runtimes.clear();
+    surfaceTextures.reset();
     ++runtimeCacheGeneration;
     sceneHasAssets = false;
 }
@@ -233,6 +237,12 @@ MaterialComponent MaterialManager::BuildPreviewBinding(
     return binding;
 }
 
+bool MaterialManager::MayBeSurfaceTexture(int descriptor)
+{
+    const auto index = static_cast<UINT>(descriptor) - FrameConstants::g_kTEXTURE_SRV_START_INDEX;
+    return index >= surfaceTextures.size() || surfaceTextures[index];
+}
+
 std::vector<ID3D12Resource*> MaterialManager::DisplacementTextures()
 {
     std::vector<ID3D12Resource*> result;
@@ -348,6 +358,14 @@ void MaterialManager::UpdateBinding(MaterialRuntime& runtime, const MaterialAsse
         runtime.Binding = move(binding);
         runtime.BoundData = material;
         runtime.TextureDescriptors = descriptors;
+        for (const int descriptor : descriptors)
+        {
+            const auto index = static_cast<UINT>(descriptor) - FrameConstants::g_kTEXTURE_SRV_START_INDEX;
+            if (index < surfaceTextures.size())
+            {
+                surfaceTextures.set(index);
+            }
+        }
         ++runtime.Revision;
     }
 }

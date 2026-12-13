@@ -20,6 +20,7 @@
 #include "texturemanager.h"
 #include "graphicsdevice.h"
 #include "rendergraph.h"
+#include "renderconfiguration.h"
 #include "renderprofiler.h"
 #include "visibility/gpuvisibility.h"
 #include "virtualgeometry/virtualgeometryresources.h"
@@ -880,9 +881,13 @@ void GpuScene::Execute(ID3D12GraphicsCommandList* commands)
                 TextureManager::TouchTexture(descriptor);
             }
         }
-        if (runtime.DisplacementTextureDescriptor >= 0)
+        // 変位専用の R マップは未使用のキャッシュから更新しない。
+        const int displacement = runtime.DisplacementTextureDescriptor;
+        if (displacement >= 0 && (!record.Users.empty() ||
+                                  displacement == RenderConfiguration::GetMonitorTextureIndex() ||
+                                  MaterialManager::MayBeSurfaceTexture(displacement)))
         {
-            TextureManager::TouchTexture(runtime.DisplacementTextureDescriptor);
+            TextureManager::TouchTexture(displacement);
         }
         if (runtime.Revision != record.Revision)
         {
