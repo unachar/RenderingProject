@@ -4,6 +4,7 @@
 #include "unacodespacenavigation.h"
 #include "imguimanager.h"
 #include "editorpreferences.h"
+#include "editorwidgets.h"
 #include "editorworkspace.h"
 #include "proceduralio.h"
 #include "projectmanager.h"
@@ -17,6 +18,7 @@
 #include <imgui_internal.h>
 #include <shellapi.h>
 #include <algorithm>
+#include <cfloat>
 #include <chrono>
 #include <cstdio>
 #include <fstream>
@@ -884,7 +886,8 @@ namespace
             currentTargetLabel = s_State.StandaloneFilePath.filename().generic_string();
         }
 
-        ImGui::SetNextItemWidth(210.0f);
+        const float toolbarWidth = (std::max)(1.0f, ImGui::GetContentRegionAvail().x);
+        ImGui::SetNextItemWidth((std::min)(210.0f, toolbarWidth));
         if (ImGui::BeginCombo("##UnaTargetCombo", currentTargetLabel.c_str()))
         {
             const auto& entities = ComponentManager::GetDenseEntities<ScriptComponent>();
@@ -910,35 +913,43 @@ namespace
         }
         ImGui::SetItemTooltip("編集対象の ScriptComponent オブジェクトを切り替えます");
 
-        ImGui::SameLine();
-        if (ImGui::Button("コンパイル (F7)"))
+        // ボタンの実幅で改行する。単体でも収まらない場合は操作領域を残し、全文をホバーで補う。
+        const auto toolbarButton = [](const char* label)
+        {
+            const float width = ImGui::CalcTextSize(label).x + 2.0f * ImGui::GetStyle().FramePadding.x;
+            EditorWidgets::SameLineIfFits(width);
+            if (width <= ImGui::GetContentRegionAvail().x)
+            {
+                return ImGui::Button(label);
+            }
+            const bool pressed = ImGui::Button(label, ImVec2(-FLT_MIN, 0.0f));
+            ImGui::SetItemTooltip("%s", label);
+            return pressed;
+        };
+        if (toolbarButton("コンパイル (F7)"))
         {
             RefreshSyntaxAndCompileCache(true);
             s_State.StatusMessage = s_State.CompileOk ? "ビルド成功" : "コンパイルエラーがあります";
         }
 
-        ImGui::SameLine();
-        if (ImGui::Button("保存 (Ctrl+S)"))
+        if (toolbarButton("保存 (Ctrl+S)"))
         {
             SaveCurrentCodeToFile(false);
         }
 
-        ImGui::SameLine();
-        if (ImGui::Button("別名保存..."))
+        if (toolbarButton("別名保存..."))
         {
             SaveCurrentCodeToFile(true);
         }
 
-        ImGui::SameLine();
-        if (ImGui::Button("Visual Studio で開く"))
+        if (toolbarButton("Visual Studio で開く"))
         {
             OpenCurrentCodeInVisualStudio();
         }
         ImGui::SetItemTooltip("Visual Studio 2026 で開きます。UNA 拡張（tools/UnaLanguage）を入れると補完・エラー表示が使えます。\n"
                               "Visual Studio で保存すると、エンジン側が自動で読み込み直します");
 
-        ImGui::SameLine();
-        if (ImGui::Button(".una を開く..."))
+        if (toolbarButton(".una を開く..."))
         {
             std::filesystem::path chosen;
             if (ProceduralIO::OpenFileDialog(kUnaFileFilter, chosen))
@@ -976,8 +987,7 @@ namespace
             }
         }
 
-        ImGui::SameLine();
-        if (ImGui::Button("テンプレート..."))
+        if (toolbarButton("テンプレート..."))
         {
             ImGui::OpenPopup("UnaTemplatePopup");
         }
@@ -1002,16 +1012,14 @@ namespace
             ImGui::EndPopup();
         }
 
-        ImGui::SameLine();
         const bool isPlaying = ProjectManager::IsPlaying();
-        if (ImGui::Button(isPlaying ? "■ 停止" : "▶ 再生テスト"))
+        if (toolbarButton(isPlaying ? "■ 停止" : "▶ 再生テスト"))
         {
             RefreshSyntaxAndCompileCache(true);
             ProjectManager::TogglePlay();
         }
 
-        ImGui::SameLine();
-        if (ImGui::Button("表示設定..."))
+        if (toolbarButton("表示設定..."))
         {
             ImGui::OpenPopup("UnaAppearancePopup");
         }
@@ -1023,23 +1031,33 @@ namespace
             ImGui::EndPopup();
         }
 
-        ImGui::SameLine();
+        EditorWidgets::NextCheckboxOnRow("API 辞書");
         ImGui::Checkbox("API 辞書", &s_State.ShowApiSidebar);
+        if (ImGui::GetItemRectSize().x > toolbarWidth)
+        {
+            ImGui::SetItemTooltip("API 辞書");
+        }
 
-        // Compile status badge on the right
-        ImGui::SameLine();
+        char badge[96]{};
+        ImVec4 color = ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled);
         if (s_State.StandaloneCompileAfter > 0.0)
         {
-            ImGui::TextDisabled("診断待ち…");
+            std::snprintf(badge, sizeof(badge), "診断待ち…");
         }
         else if (s_State.CompileOk)
         {
-            ImGui::TextColored(ImVec4(0.40f, 0.88f, 0.56f, 1.0f), "● 正常 (%.2f ms)", s_State.LastCompileMs);
+            color = ImVec4(0.40f, 0.88f, 0.56f, 1.0f);
+            std::snprintf(badge, sizeof(badge), "● 正常 (%.2f ms)", s_State.LastCompileMs);
         }
         else
         {
-            ImGui::TextColored(ImVec4(0.95f, 0.42f, 0.44f, 1.0f), "● エラー %zu 件", s_State.LiveDiagnostics.size());
+            color = ImVec4(0.95f, 0.42f, 0.44f, 1.0f);
+            std::snprintf(badge, sizeof(badge), "● エラー %zu 件", s_State.LiveDiagnostics.size());
         }
+        EditorWidgets::SameLineIfFits(ImGui::CalcTextSize(badge).x);
+        ImGui::PushTextWrapPos(0.0f);
+        ImGui::TextColored(color, "%s", badge);
+        ImGui::PopTextWrapPos();
     }
 
     // InputTextMultiline が内部で作る子ウィンドウを探す。
