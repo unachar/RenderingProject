@@ -129,7 +129,10 @@ float4 CatmullRomWeights(float fraction)
 bool UseStaticAccumulation()
 {
     // 静止面のサンプル蓄積は 2 倍から使う。勾配の計算を伴う方向性カーネルは従来どおり 4 倍から。
-    return Parameters.z > .5 && Parameters.w > .5 && Reconstruction.x > .5 && all(Extent.xy <= Extent.zw * .5);
+    // 内部解像度は roundf(表示サイズ × 0.5)。奇数の軸は切り上げ、等倍の 1×1 は除外する。
+    const float2 halfExtent = ceil(Extent.zw * .5);
+    return Parameters.z > .5 && Parameters.w > .5 && Reconstruction.x > .5 &&
+           all(Extent.xy <= halfExtent) && any(Extent.xy < Extent.zw);
 }
 
 float4 Reconstruct(float2 uv, out float highFrequency)

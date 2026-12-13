@@ -165,13 +165,24 @@ enum Pattern
 {
     Edge,
     Line,
-    Moving
+    Moving,
+    Checker
 };
 
-static Metrics measure(Warp& gpu, UINT scale, Pattern kind)
+enum class TestWindow
+{
+    Standard,
+    OddStartup,
+    OddSettled
+};
+
+static Metrics measure(Warp& gpu, UINT scale, Pattern kind, TestWindow window = TestWindow::Standard)
 {
     constexpr UINT iw = 21, ih = 15; // Deliberately include partial dispatch groups.
-    const UINT w = iw * scale, h = ih * scale;
+    // At 50% the engine rounds a 41x29 display up to the same 21x15 inputs as 42x30.
+    const bool oddOutput = window != TestWindow::Standard;
+    const UINT w = iw * scale - UINT(oddOutput), h = ih * scale - UINT(oddOutput);
+    const float sx = float(w) / iw, sy = float(h) / ih;
     constexpr auto srv = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
     constexpr auto uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
     constexpr auto rgb = DXGI_FORMAT_R32G32B32A32_FLOAT;
@@ -223,14 +234,19 @@ static Metrics measure(Warp& gpu, UINT scale, Pattern kind)
     }
     std::vector<float> previous(w * h);
     Metrics m{};
-    const int warmup = 8 * scale * scale;
-    const int end = warmup + 32;
+    const float upscale = std::max(sx, sy);
+    const int phaseCount = int(8 * upscale * upscale);
+    // Include frames 1..2N-1 in the startup delta, not the first frame against a fictitious black image.
+    const int warmup = window == TestWindow::Standard     ? phaseCount
+                       : window == TestWindow::OddStartup ? 1
+                                                         : 2 * phaseCount;
+    const int end = window == TestWindow::OddStartup ? 2 * phaseCount : warmup + 32;
     constexpr float lo = .1f, hi = .9f;
     // After the measured sequence remove the line. The top half changes depth immediately;
     // the bottom half keeps the same plane to catch stale color on a static surface.
     for (int frame = 0; frame <= end + 16; ++frame)
     {
-        const int phase = frame % warmup + 1;
+        const int phase = frame % phaseCount + 1;
         c.jitter = {halton(phase, 2) / iw, halton(phase, 3) / ih, c.jitter.r, c.jitter.g};
         c.parameters = {frame > 0 ? 1.f : 0.f, 0, 1, 1};
         const float speed = kind == Moving ? .75f : 0.f;
@@ -238,7 +254,12 @@ static Metrics measure(Warp& gpu, UINT scale, Pattern kind)
         const auto distance = [&](float x, float y) {
             return (x - w * .5f - .61f * (y - h * .5f) - offset) * .8537f;
         };
-        const auto covered = [&](float d) {
+        const auto covered = [&](float x, float y) {
+            if (kind == Checker)
+            {
+                return ((int(std::floor(x / 3)) + int(std::floor(y / 3))) & 1) != 0;
+            }
+            const float d = distance(x, y);
             return kind == Edge ? d > 0 : std::abs(d) < .5f;
         };
         char* data;
@@ -247,8 +268,8 @@ static Metrics measure(Warp& gpu, UINT scale, Pattern kind)
         {
             for (UINT x = 0; x < iw; ++x)
             {
-                const bool hit = frame < end && covered(distance((x + .5f) * scale - c.jitter.r * w,
-                                                                 (y + .5f) * scale - c.jitter.g * h));
+                const bool hit = frame < end &&
+                                 covered((x + .5f) * sx - c.jitter.r * w, (y + .5f) * sy - c.jitter.g * h);
                 const float color = hit ? hi : lo;
                 reinterpret_cast<Pixel*>(data + y * stride)[x] = {color, color, color, 1};
                 reinterpret_cast<float*>(data + slice + y * stride)[x] =
@@ -323,7 +344,9 @@ static Metrics measure(Warp& gpu, UINT scale, Pattern kind)
                     continue;
                 }
                 auto& last = previous[y * w + x];
-                if (frame >= warmup && std::abs(distance(x + .5f, y + .5f)) <= 2.5f && y >= scale && y + scale < h)
+                const bool inPattern = kind == Checker ? x >= scale && x + scale < w
+                                                        : std::abs(distance(x + .5f, y + .5f)) <= 2.5f;
+                if (frame >= warmup && inPattern && y >= scale && y + scale < h)
                 {
                     // Reference coverage of one display pixel from a 16x16 supersampled grid.
                     float ref = 0;
@@ -331,7 +354,7 @@ static Metrics measure(Warp& gpu, UINT scale, Pattern kind)
                     {
                         for (int i = 0; i < 16; ++i)
                         {
-                            ref += covered(distance(x + (i + .5f) / 16, y + (j + .5f) / 16)) ? 1.f / 256 : 0;
+                            ref += covered(x + (i + .5f) / 16, y + (j + .5f) / 16) ? 1.f / 256 : 0;
                         }
                     }
                     m.error += (value - ref) * (value - ref);
@@ -388,6 +411,21 @@ int main(int argc, char** argv)
                         m.overshoot < .020;
             }
         }
+    }
+    for (auto kind : {Line, Checker})
+    {
+        const Metrics startup = measure(gpu, 2, kind, TestWindow::OddStartup);
+        const Metrics settled = measure(gpu, 2, kind, TestWindow::OddSettled);
+        printf("50%% odd %s startup RMSE %.6f delta %.6f settled RMSE %.6f delta %.6f mean %.6f "
+               "exposed %.6f stale %.6f\n",
+               kind == Line ? "line" : "checker", startup.error, startup.flicker, settled.error, settled.flicker,
+               settled.mean, settled.exposed, settled.stale);
+        // Convergence after a reset can move faster than the settled reconstruction. Bound both windows.
+        pass &= startup.count > 0 && startup.error < (kind == Line ? .14 : .23);
+        pass &= startup.flicker < (kind == Line ? .04 : .05);
+        pass &= settled.count > 0 && settled.exposed < .0001 && settled.stale < 1.0 / 255;
+        pass &= settled.flicker < (kind == Line ? .006 : .007);
+        pass &= (kind == Line ? settled.error < .09 && settled.mean > .17 && settled.mean < .23 : settled.error < .2);
     }
     return pass ? 0 : 1;
 }
