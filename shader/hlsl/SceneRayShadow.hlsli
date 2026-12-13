@@ -49,11 +49,16 @@ float SceneShadowScalar(float3 transmittance)
     return saturate(dot(transmittance, float3(0.2126f, 0.7152f, 0.0722f)));
 }
 
+float3 SceneShadowOrigin(float3 position, float3 normal, float3 lightDirection)
+{
+    const float3 offsetDirection = dot(normal, normal) > 0.01f ? normal : lightDirection;
+    return position + offsetDirection * SceneRayParameters.y;
+}
+
 RayDesc MakeSceneShadowRay(float3 position, float3 normal, float3 lightDirection, float maximumDistance)
 {
     RayDesc ray;
-    float3 offsetDirection = dot(normal, normal) > 0.01f ? normal : lightDirection;
-    ray.Origin = position + offsetDirection * SceneRayParameters.y;
+    ray.Origin = SceneShadowOrigin(position, normal, lightDirection);
     ray.Direction = lightDirection;
     ray.TMin = SceneRayParameters.y * 0.25f;
     ray.TMax = max(maximumDistance - SceneRayParameters.y, ray.TMin + 0.001f);
@@ -126,25 +131,52 @@ float TraceSceneDirectionalShadow(float3 position, float3 normal, float3 directi
 
 static const uint kLocalShadowTaps = 8;
 
-float3 TraceSceneLocalShadowTap(float3 position, float3 normal, float3 toLight, float3 tangent,
-                                float3 bitangent, float sourceRadius, uint tap)
+// 点光源と円盤上の各サンプルは有限の終点。法線バイアスを加えた始点から向きと長さを求め直す。
+float3 TraceSceneLocalShadowSegment(float3 origin, float3 segment)
+{
+    const float bias = SceneRayParameters.y;
+    const float distanceToSample = length(segment);
+    const float range = min(distanceToSample, SceneRayParameters.x);
+    if (range <= bias * 2.0f)
+    {
+        return 1.0f;
+    }
+    RayDesc ray;
+    ray.Origin = origin;
+    ray.Direction = segment / distanceToSample;
+    ray.TMin = bias * 0.25f;
+    ray.TMax = range - bias;
+    return TraceSceneShadowRayColor(ray);
+}
+
+float3 TraceSceneLocalShadowTap(float3 origin, float3 toCenter, float3 tangent, float3 bitangent,
+                                float sourceRadius, uint tap)
 {
     const float angle = tap * 2.39996323f;
     const float radius = sourceRadius * sqrt((tap + 0.5f) / kLocalShadowTaps);
-    const float3 ray = toLight + radius * (cos(angle) * tangent + sin(angle) * bitangent);
-    const float distanceToSample = length(ray);
-    return TraceSceneShadowColor(position, normal, ray / distanceToSample,
-                                 min(distanceToSample, SceneRayParameters.x));
+    return TraceSceneLocalShadowSegment(origin, toCenter + radius * (cos(angle) * tangent + sin(angle) * bitangent));
 }
 
 float3 TraceSceneLocalShadowColor(float3 position, float3 normal, float3 lightDirection, float3 lightPosition,
                                   float sourceRadius)
 {
+    if (SceneRayFlags.y < 0.5f || SceneRayFlags.z < 0.5f)
+    {
+        return 1.0f;
+    }
+    const float3 origin = SceneShadowOrigin(position, normal, lightDirection);
+    const float3 toCenter = lightPosition - origin;
+    if (sourceRadius <= 0.0f)
+    {
+        return TraceSceneLocalShadowSegment(origin, toCenter);
+    }
+
+    // 円盤の姿勢とサンプル選択は、従来どおりバイアスを加える前の受光点を使う。
     const float3 toLight = lightPosition - position;
     const float distanceToLight = length(toLight);
-    if (sourceRadius <= 0.0f || distanceToLight <= 0.0001f)
+    if (distanceToLight <= 0.0001f)
     {
-        return TraceSceneShadowColor(position, normal, lightDirection, min(distanceToLight, SceneRayParameters.x));
+        return 1.0f;
     }
 
     const float3 direction = toLight / distanceToLight;
@@ -161,7 +193,7 @@ float3 TraceSceneLocalShadowColor(float3 position, float3 normal, float3 lightDi
         // result always gets the full sample count.
         [loop] for (uint tap = 3; tap < kLocalShadowTaps; ++tap)
         {
-            visibility += TraceSceneLocalShadowTap(position, normal, toLight, tangent, bitangent, sourceRadius, tap);
+            visibility += TraceSceneLocalShadowTap(origin, toCenter, tangent, bitangent, sourceRadius, tap);
         }
         const bool allBlocked = all(visibility == 0.0f);
         const bool allVisible = all(visibility == 5.0f);
@@ -170,7 +202,7 @@ float3 TraceSceneLocalShadowColor(float3 position, float3 normal, float3 lightDi
         if ((allBlocked || allVisible) && PredictUniformShadowInterior(features))
         {
             // Verify the innermost tap too, where an enclosed blocker could be missed.
-            const float3 probe = TraceSceneLocalShadowTap(position, normal, toLight, tangent, bitangent, sourceRadius, 0);
+            const float3 probe = TraceSceneLocalShadowTap(origin, toCenter, tangent, bitangent, sourceRadius, 0);
             const float knownVisibility = allBlocked ? 0.0f : 1.0f;
             if (all(probe == knownVisibility))
             {
@@ -183,7 +215,7 @@ float3 TraceSceneLocalShadowColor(float3 position, float3 normal, float3 lightDi
     }
     [loop] for (uint tap = firstTap; tap < endTap; ++tap)
     {
-        visibility += TraceSceneLocalShadowTap(position, normal, toLight, tangent, bitangent, sourceRadius, tap);
+        visibility += TraceSceneLocalShadowTap(origin, toCenter, tangent, bitangent, sourceRadius, tap);
     }
     return visibility / kLocalShadowTaps;
 }
