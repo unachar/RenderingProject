@@ -11,6 +11,11 @@ namespace AssetPlacementPreview
 {
     inline constexpr size_t TriangleBudget = 2048;
 
+    inline bool IsVirtualGeometryExtension(std::string_view extension)
+    {
+        return extension == ".vgmesh" || extension == ".vgp2";
+    }
+
     inline std::string_view PathPayload(const void* data, int bytes)
     {
         if (!data || bytes < 2 || bytes > 32768)

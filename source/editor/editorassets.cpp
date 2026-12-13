@@ -2108,7 +2108,7 @@ namespace
                 return static_cast<char>(std::tolower(c));
             });
             StaticMeshBake::Model model;
-            if (ext == ".vgmesh")
+            if (AssetPlacementPreview::IsVirtualGeometryExtension(ext))
             {
                 VirtualGeometryPageCache::PageManifest manifest;
                 std::string error;
@@ -2600,7 +2600,7 @@ bool ImGuiManager::IsModelFile(const filesystem::path& path)
         return static_cast<char>(tolower(c));
     });
     return ext == ".fbx" || ext == ".obj" || ext == ".vrm" || ext == ".pmx" || ext == ".gltf" || ext == ".glb" ||
-           ext == ".vgmesh";
+           AssetPlacementPreview::IsVirtualGeometryExtension(ext);
 }
 
 string ImGuiManager::MakeRelativeAssetPath(const filesystem::path& path)

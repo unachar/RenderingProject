@@ -11,6 +11,12 @@ using namespace AssetPlacementPreview;
 
 int main()
 {
+    assert(IsVirtualGeometryExtension(".vgmesh"));
+    assert(IsVirtualGeometryExtension(".vgp2"));
+    assert(!IsVirtualGeometryExtension(".vgp20"));
+    assert(!IsVirtualGeometryExtension(".obj"));
+    assert(!IsVirtualGeometryExtension(".prefab"));
+
     const char path[] = "asset/test.obj";
     const char invalid[] = {'a', 0, 'b', 0};
     assert(PathPayload(path, sizeof(path)) == "asset/test.obj");
