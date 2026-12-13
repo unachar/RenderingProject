@@ -97,6 +97,9 @@ namespace MaterialGraphGpu
         uint32_t SlotMask = 0; // Bake：焼くスロット / BakeNode：bit4-6 成分数
     };
     std::shared_ptr<Job> Submit(BakeDesc desc);
+    // 破棄する所有者の未記録ジョブだけを取り消す。記録済みのフェンスや他のジョブには触れない。
+    void DiscardPending(const std::shared_ptr<Job>& job);
+    bool WasDiscarded(const std::shared_ptr<Job>& job);
     // 完了まで待ち、スロットごとの値（線形 RGBA）を返す。失敗 / タイムアウトは false（CPU 評価に戻す）
     bool Wait(const std::shared_ptr<Job>& job, double timeoutSeconds, std::array<Texels, 6>& slices);
 

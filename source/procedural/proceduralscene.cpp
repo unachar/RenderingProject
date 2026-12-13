@@ -138,6 +138,7 @@ namespace
     {
         optional<SolidShape> Requested;
         future<SolidBuild> Job;
+        weak_ptr<MaterialGraphGpu::Job> PendingGpu;
         TerrainStream Mounted;
         string Status;
     };
@@ -613,6 +614,7 @@ namespace
             if (MaterialGraphEditor::PrepareSolid(material, request, state.Status))
             {
                 state.Status = "ソリッドを更新中…";
+                state.PendingGpu = request.Gpu;
                 state.Job = std::async(std::launch::async, BuildSolid, std::move(request));
             }
         }
@@ -1193,6 +1195,10 @@ void ProceduralScene::UpdateTerrainChunks()
 
 void ProceduralScene::ShutdownTerrainChunks()
 {
+    // A scene switch runs before EndDraw. Joining a solid worker here would block
+    // the very Execute call that records its pending bake. Leave other jobs alone.
+    for (auto& [owner, solid] : g_Solids)
+        MaterialGraphGpu::DiscardPending(solid.PendingGpu.lock());
     // Scene destruction and engine shutdown already wait for GPU idle.
     g_TerrainBuild = {};
     for (auto& [owner, solid] : g_Solids)

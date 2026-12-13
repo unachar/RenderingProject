@@ -1042,6 +1042,11 @@ namespace MaterialGraphBake
                 gpuDone = true;
             }
         }
+        if (!gpuDone && MaterialGraphGpu::WasDiscarded(request.Gpu))
+        {
+            result.Error = "シーンの変更により変換を中止しました";
+            return result; // The owner is gone; do not bake the same terrain on the CPU.
+        }
         if (!gpuDone && MaterialGraphGpu::IsCancelled())
         {
             result.Error = "アプリの終了により変換を中止しました";

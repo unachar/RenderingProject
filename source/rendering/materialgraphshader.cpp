@@ -167,7 +167,8 @@ MaterialGraphShader MaterialGraphShaderCompiler::Compile(const MaterialGraphProg
 struct MaterialGraphGpu::Job
 {
     BakeDesc Desc;
-    std::atomic<int> State{0}; // 0 未記録, 1 記録済み（Fence 待ち）, 2 失敗
+    static constexpr int Discarded = 3; // 所有者の破棄（CPU フォールバック不要）
+    std::atomic<int> State{0}; // 0 未記録, 1 記録済み（Fence 待ち）, 2 失敗, 3 取り消し
     std::atomic<uint64_t> Fence{0};
     int Row = -1;
     ComPtr<ID3D12Resource> Output;
@@ -704,6 +705,29 @@ namespace MaterialGraphGpu
         return job;
     }
 
+    void DiscardPending(const std::shared_ptr<Job>& job)
+    {
+        if (!job)
+        {
+            return;
+        }
+        // Execute moves jobs out of Pending under this lock before recording.
+        // A timeout can still win the state transition on the worker.
+        std::lock_guard lock(g_Mutex);
+        auto& pending = g_State.Pending;
+        const auto it = std::find(pending.begin(), pending.end(), job);
+        int expected = 0;
+        if (it != pending.end() && job->State.compare_exchange_strong(expected, Job::Discarded))
+        {
+            pending.erase(it);
+        }
+    }
+
+    bool WasDiscarded(const std::shared_ptr<Job>& job)
+    {
+        return job && job->State.load() == Job::Discarded;
+    }
+
     bool Wait(const std::shared_ptr<Job>& job, double timeoutSeconds, std::array<Texels, 6>& slices)
     {
         if (!job)
@@ -714,7 +738,7 @@ namespace MaterialGraphGpu
         while (true)
         {
             const int state = job->State.load();
-            if (state == 2)
+            if (state == 2 || state == Job::Discarded)
             {
                 return false;
             }
