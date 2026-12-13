@@ -167,6 +167,18 @@ bool ConeCullCached(MeshletBounds bounds, float4 sphere, GPUInstanceData instanc
     {
         return false;
     }
+    // 正射影では位置によらず clip.w が一定。VP[3].w にはビューの平行移動も含まれる。
+    if (all(float3(VP[0].w, VP[1].w, VP[2].w) == 0.0f))
+    {
+        // 正射影の符号付き面積はローカル法線とクリップ X・Y 列の外積との内積に比例する。
+        // MeshNodeBackFacing と同じ向きで、視点の移動・ジッター・深度の向きには依存しない。
+        const float3x3 clip = mul((float3x3)instance.World, (float3x3)VP);
+        const float3 ray = cross(clip._m00_m10_m20, clip._m01_m11_m21);
+        const float scale = length(ray);
+        // 無効な投影・ほぼ潰れた軸では棄却しない。境界では法線コーンの丸め誤差に余裕を持たせる。
+        return VP[3].w == 1.0f && scale > 1e-15f && asuint(scale) < 0x7f800000u &&
+               dot(bounds.ConeAxis, ray) > (bounds.ConeCutoff + 1e-3f) * scale;
+    }
     float3 delta = sphere.xyz - Camera.xyz;
     float distance = length(delta);
     if (distance <= sphere.w + 1e-5f)

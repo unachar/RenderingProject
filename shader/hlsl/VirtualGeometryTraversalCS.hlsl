@@ -260,6 +260,17 @@ bool ConeCullCached(VirtualGeometryGPUCluster cluster, GPUInstanceData instance,
     {
         return false;
     }
+    if (OrthographicProjection != 0u)
+    {
+        // 正射影の符号付き面積はローカル法線とクリップ X・Y 列の外積との内積に比例する。
+        // MeshNodeBackFacing と同じ向きで、視点の移動・ジッター・深度の向きには依存しない。
+        const float3x3 clip = mul((float3x3)instance.World, (float3x3)VP);
+        const float3 ray = cross(clip._m00_m10_m20, clip._m01_m11_m21);
+        const float scale = length(ray);
+        // 無効な投影・ほぼ潰れた軸では棄却しない。境界では法線コーンの丸め誤差に余裕を持たせる。
+        return VP[3].w == 1.0f && scale > 1e-15f && asuint(scale) < 0x7f800000u &&
+               dot(cluster.Cone.xyz, ray) > (cluster.Cone.w + 1e-3f) * scale;
+    }
     float3 apex = mul(float4(cluster.ConeApex.xyz, 1.0f), instance.World).xyz;
     float3 axis = normalize(mul(cluster.Cone.xyz, (float3x3)instance.World));
     float3 delta = apex - Camera.xyz;
