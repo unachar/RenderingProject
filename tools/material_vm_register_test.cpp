@@ -63,14 +63,22 @@ struct Fixture
 static void Equal(const Vm::Program& a, const Vm::Program& b)
 {
     Check(a.Success == b.Success && a.Error == b.Error && a.Texels == b.Texels &&
-          a.InstructionDims == b.InstructionDims && a.Registers == b.Registers && a.Hash == b.Hash &&
-          a.UsesTime == b.UsesTime && a.UsesView == b.UsesView && a.TargetDims == b.TargetDims,
+          a.InstructionDims == b.InstructionDims && a.Instructions == b.Instructions && a.Registers == b.Registers &&
+          a.Hash == b.Hash && a.UsesTime == b.UsesTime && a.UsesView == b.UsesView && a.TargetDims == b.TargetDims &&
+          a.WorldSolidSpace == b.WorldSolidSpace && a.NeedsLocalPos == b.NeedsLocalPos &&
+          a.NeedsObjectScale == b.NeedsObjectScale && a.NeedsSolidNormal == b.NeedsSolidNormal,
           "Program metadata, bytecode or register placement changed");
 }
 
-static size_t Measure(const char* label, const MaterialGraph& graph, const Vm::Program& reference)
+struct Cost
 {
-    Vm::Options options;
+    size_t Calls;
+    size_t Bytes;
+};
+
+static Cost Measure(const char* label, const MaterialGraph& graph, const Vm::Program& reference,
+                    Vm::Options options = {})
+{
     options.AlreadyValidated = true;
     calls = bytes = 0;
     tracking = true;
@@ -91,7 +99,34 @@ static size_t Measure(const char* label, const MaterialGraph& graph, const Vm::P
     std::cout << label << ": " << reference.Instructions << " ops, " << reference.Registers << " registers, "
               << reference.Hash << " hash, " << calls.load() << " allocations, " << bytes.load()
               << " bytes, median " << times[times.size() / 2] << " us\n";
-    return calls.load();
+    return {calls.load(), bytes.load()};
+}
+
+static void CheckSparsePreview()
+{
+    Fixture f;
+    const auto source = f.Add(Kind::Time);
+    const auto target = f.Add(Kind::Abs, source);
+    constexpr uint64_t sparseId = (1ull << 53) - 1;
+    f.graph.FindNode(target)->Id = sparseId;
+    Vm::Options preview;
+    preview.TargetNode = sparseId;
+    const auto reference = Vm::Compile(f.graph, {}, preview);
+    Check(reference.Success && reference.Instructions == 2, "Missing sparse preview: " + reference.Error);
+    const auto small = Measure("Tiny preview", f.graph, reference, preview);
+    for (int i = 0; i < 1024; ++i)
+        f.Add(Kind::Constant);
+    std::reverse(f.graph.Nodes.begin(), f.graph.Nodes.end());
+    Equal(reference, Vm::Compile(f.graph, {}, preview));
+    const auto large = Measure("Same preview with 1024 unused nodes", f.graph, reference, preview);
+    Check(large.Bytes <= small.Bytes + 512, "Preview scratch scales with disconnected nodes");
+
+    // Bypass validation only to exercise the VM's own guard for re-entry during lowering.
+    f.graph.Links.front().SourcePin = f.graph.FindNode(sparseId)->OutputPin;
+    preview.AlreadyValidated = true;
+    const auto cyclic = Vm::Compile(f.graph, {}, preview);
+    Check(!cyclic.Success && cyclic.Error.find("循環") != std::string::npos && cyclic.Texels.empty(),
+          "Recursive visit was mistaken for a completed expression");
 }
 
 static void CheckPressure(int count)
@@ -115,6 +150,7 @@ static void CheckPressure(int count)
 
 int main()
 {
+    CheckSparsePreview();
     CheckPressure(Vm::kMaxRegisters);
     CheckPressure(Vm::kMaxRegisters + 1);
     Fixture f;
@@ -162,8 +198,8 @@ int main()
 #if defined(_MSC_VER) && _ITERATOR_DEBUG_LEVEL == 0
     // Release MSVC budget includes worker setup, graph traversal, lowering and packing.
     // The old hash-based lifetime pass used 763 calls for this 100-instruction graph.
-    Check(cost < 6u * full.Instructions, "Too many allocations for a prevalidated unary chain");
+    Check(cost.Calls < 6u * full.Instructions, "Too many allocations for a prevalidated unary chain");
 #endif
-    std::cout << "PASS: VM register reuse, pinned outputs, overflow, serialization, preview, mask\n";
+    std::cout << "PASS: VM register reuse, pinned outputs, overflow, serialization, sparse preview, cycle, mask\n";
 }
 

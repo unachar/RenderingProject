@@ -55,7 +55,7 @@ namespace
         return std::move(*context.Value);
     }
 
-    // 1 ノードあたりの再帰の上限（循環は別途 m_Active で検出する）
+    // 1 ノードあたりの再帰の上限（循環は訪問中のノードへの再入で検出する）
     constexpr int kMaxVisitDepth = 2048;
 
     using Type = MaterialGraphType;
@@ -2448,6 +2448,7 @@ namespace MaterialGraphVm
             InFaceSign = 23,
             InDepthSeparation = 24,
             InMatterProperties = 25,
+            InCount,
         };
 
         // OpArith の種類
@@ -2477,6 +2478,9 @@ namespace MaterialGraphVm
             std::vector<int> Args;
             std::vector<float> Imm;
             int Dims = 4; // 結果の成分数（スカラーはレジスタの全成分に同じ値が入る）
+
+            size_t ArgTexels() const { return (Args.size() + 3) / 4; }
+            size_t ImmTexels() const { return (Imm.size() + 3) / 4; }
         };
 
         int Dims(Type type)
@@ -2499,6 +2503,7 @@ namespace MaterialGraphVm
           public:
             Generator(const MaterialGraph& graph, const TextureResolver& resolve) : m_Graph(graph), m_Resolve(resolve)
             {
+                m_Inputs.fill(-1);
             }
 
             Program Run(const Options& options)
@@ -2615,10 +2620,13 @@ namespace MaterialGraphVm
                     size_t LastUse = SIZE_MAX; // No consumer.
                     int Physical = -1;
                 };
+                size_t texelCount = kHeaderTexels;
                 std::vector<Lifetime> slots(m_Code.size());
                 for (size_t i = 0; i < m_Code.size(); ++i)
                 {
-                    for (const int arg : m_Code[i].Args)
+                    const auto& instruction = m_Code[i];
+                    texelCount += 1 + instruction.ArgTexels() + instruction.ImmTexels();
+                    for (const int arg : instruction.Args)
                     {
                         slots.at(arg).LastUse = i;
                     }
@@ -2671,6 +2679,8 @@ namespace MaterialGraphVm
                 }
                 // ---- テクセルへ書き出す
                 auto& texels = program.Texels;
+                texels.reserve(texelCount);
+                program.InstructionDims.reserve(m_Code.size());
                 texels.assign(kHeaderTexels, Float4{-1, -1, -1, -1});
                 for (int i = 0; i < kOutputCount; ++i)
                 {
@@ -2679,8 +2689,8 @@ namespace MaterialGraphVm
                 }
                 for (const auto& instruction : m_Code)
                 {
-                    const int argTexels = static_cast<int>((instruction.Args.size() + 3) / 4);
-                    const int immTexels = static_cast<int>((instruction.Imm.size() + 3) / 4);
+                    const int argTexels = static_cast<int>(instruction.ArgTexels());
+                    const int immTexels = static_cast<int>(instruction.ImmTexels());
                     const int length = 1 + argTexels + immTexels;
                     texels.push_back({static_cast<float>(instruction.Code), static_cast<float>(instruction.Dst),
                                       static_cast<float>(length), static_cast<float>(argTexels)});
@@ -2803,12 +2813,11 @@ namespace MaterialGraphVm
                 return Const({value, value, value, value}, Type::Scalar);
             }
 
-            Expr Special(int which, Type type)
+            Expr Special(InputKind which, Type type)
             {
-                const auto found = m_Inputs.find(which);
-                if (found != m_Inputs.end())
+                if (const int reg = m_Inputs[which]; reg >= 0)
                 {
-                    return {found->second, type};
+                    return {reg, type};
                 }
                 if (which == InTime)
                 {
@@ -3023,7 +3032,9 @@ namespace MaterialGraphVm
 
             Expr Noise(Expr position, int basis, int fractal, uint32_t seed, const std::array<Expr, 10>& settings)
             {
-                std::vector<int> args = {position.Reg};
+                std::vector<int> args;
+                args.reserve(1 + settings.size());
+                args.push_back(position.Reg);
                 for (const auto& setting : settings)
                 {
                     args.push_back(setting.Reg);
@@ -3144,17 +3155,17 @@ namespace MaterialGraphVm
             {
                 if (const auto found = m_Memo.find(node.Id); found != m_Memo.end())
                 {
-                    return found->second;
+                    if (found->second.Reg >= 0)
+                    {
+                        return found->second;
+                    }
+                    // A default Expr (Reg == -1) marks an active node until VisitNode returns.
+                    Unsupported(node, "グラフが循環しています");
+                    return Scalar(0.0f);
                 }
-                // 循環したリンクは再帰が止まらずスタックを使い切るため、訪問中のノードへの再入を検出して打ち切る
                 if (!m_Error.empty())
                 {
                     return Scalar(0.0f); // エラー確定後は上流をたどらない（無駄な再帰と命令生成を止める）
-                }
-                if (m_Active.count(node.Id))
-                {
-                    Unsupported(node, "グラフが循環しています");
-                    return Scalar(0.0f);
                 }
                 if (++m_Depth > kMaxVisitDepth)
                 {
@@ -3162,15 +3173,15 @@ namespace MaterialGraphVm
                     --m_Depth;
                     return Scalar(0.0f);
                 }
-                m_Active.insert(node.Id);
+                // Only reachable nodes need storage. Mapped references survive recursive rehashes.
+                auto& memo = m_Memo[node.Id];
                 Expr e = VisitNode(node);
-                m_Active.erase(node.Id);
                 --m_Depth;
                 if (e.Reg < 0)
                 {
                     e = Scalar(0.0f);
                 }
-                m_Memo[node.Id] = e;
+                memo = e;
                 return e;
             }
 
@@ -3252,6 +3263,7 @@ namespace MaterialGraphVm
                     case Kind::Clamp:
                     case Kind::Smoothstep: {
                         std::vector<Expr> inputs;
+                        inputs.reserve(node.InputPins.size());
                         Type type = S;
                         for (size_t i = 0; i < node.InputPins.size(); ++i)
                         {
@@ -3259,6 +3271,7 @@ namespace MaterialGraphVm
                             type = MaxType({type, inputs.back().T});
                         }
                         std::vector<int> args;
+                        args.reserve(inputs.size());
                         for (auto& input : inputs)
                         {
                             args.push_back(Promote(input, type).Reg);
@@ -3304,6 +3317,7 @@ namespace MaterialGraphVm
                         const Expr a = Input(node, 0);
                         const int available = Dims(a.T);
                         std::vector<float> swizzle;
+                        swizzle.reserve(4);
                         for (int i = 0; i < 4; ++i)
                         {
                             if (node.Value[i] > 0.5f)
@@ -3324,7 +3338,7 @@ namespace MaterialGraphVm
                         {
                             swizzle.push_back(4.0f); // 4 = 0
                         }
-                        return Emit(OpSwizzle, static_cast<Type>(count), {a.Reg}, swizzle);
+                        return Emit(OpSwizzle, static_cast<Type>(count), {a.Reg}, std::move(swizzle));
                     }
                     case Kind::ReflectionVector:
                         return Special(InReflection, V3);
@@ -3795,7 +3809,7 @@ namespace MaterialGraphVm
                     case Kind::MatterProperties:
                         return Special(InMatterProperties, V4);
                     case Kind::ObjectBounds: {
-                        static const int inputs[] = {InBoundsSize, InBoundsCenter, InBoundsMin, InBoundsMax};
+                        static const InputKind inputs[] = {InBoundsSize, InBoundsCenter, InBoundsMin, InBoundsMax};
                         return Special(inputs[std::clamp(static_cast<int>(node.Value[0]), 0, 3)], V3);
                     }
                     case Kind::BoundingBoxUVW:
@@ -3938,9 +3952,8 @@ namespace MaterialGraphVm
             const TextureResolver& m_Resolve;
             std::vector<Instruction> m_Code;
             std::unordered_map<uint64_t, Expr> m_Memo;
-            std::unordered_set<uint64_t> m_Active;
             std::map<Float4, int> m_Constants;
-            std::unordered_map<int, int> m_Inputs;
+            std::array<int, InCount> m_Inputs;
             std::string m_Error;
             int m_Depth = 0;
             bool m_UsesTime = false;
