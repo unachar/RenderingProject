@@ -354,6 +354,123 @@ namespace Una::Blueprint
                 }
             }
 
+            // グラフごとのリンク索引。小規模・未到達のグラフでは直接走査する。
+            struct Endpoint
+            {
+                uint32_t Id;
+                const Link* Edge;
+                const Node* Owner = nullptr;
+                const Pin* Value = nullptr;
+            };
+            std::vector<Endpoint> m_Endpoints;
+            size_t m_PinQueries = 0;
+
+            void BeginGraph(const Graph& graph)
+            {
+                m_Graph = &graph;
+                m_Endpoints.clear();
+                m_PinQueries = 0;
+            }
+
+            void IndexLinks()
+            {
+                // 未接続ノード数や最大ピン ID ではなく、リンク数に比例する領域だけを使う。
+                m_Endpoints.reserve(m_Graph->Links.size() * 2);
+                for (const auto& link : m_Graph->Links)
+                {
+                    m_Endpoints.push_back({link.From, &link});
+                    if (link.From != link.To)
+                    {
+                        m_Endpoints.push_back({link.To, &link});
+                    }
+                }
+                // Edge は同じ Links 配列の要素。リンク ID ではなく元の配列順を保つ。
+                std::sort(m_Endpoints.begin(), m_Endpoints.end(), [](const Endpoint& a, const Endpoint& b) {
+                    return a.Id != b.Id ? a.Id < b.Id : a.Edge < b.Edge;
+                });
+                for (const auto& node : m_Graph->Nodes)
+                {
+                    for (const auto* pins : {&node.Inputs, &node.Outputs})
+                    {
+                        for (const auto& pin : *pins)
+                        {
+                            if (pin.Id < m_Endpoints.front().Id || pin.Id > m_Endpoints.back().Id)
+                            {
+                                continue;
+                            }
+                            auto first = std::ranges::lower_bound(m_Endpoints, pin.Id, {}, &Endpoint::Id);
+                            if (first != m_Endpoints.end() && first->Id == pin.Id && !first->Owner)
+                            {
+                                first->Owner = &node;
+                                first->Value = &pin;
+                            }
+                        }
+                    }
+                }
+            }
+
+            const Node* FindPinOwner(uint32_t id, const Pin** pin = nullptr)
+            {
+                // 到達する線が少ない場合は索引構築の方が高くつくため、必要になってから作る。
+                // 大規模なグラフでも、索引を作るまでの線形探索回数は一定以下に抑える。
+                constexpr size_t minLinks = 128;
+                const size_t minQueries = std::clamp<size_t>(m_Graph->Links.size() / 8, 16, 128);
+                if (m_Graph->Links.size() >= minLinks && ++m_PinQueries == minQueries)
+                {
+                    IndexLinks();
+                }
+                if (m_Endpoints.empty())
+                {
+                    return m_Graph->FindPinOwner(id, pin);
+                }
+                // 同一 ID が複数ある場合も、Graph::FindPinOwner と同じく最初のピンを使う。
+                const auto first = std::ranges::lower_bound(m_Endpoints, id, {}, &Endpoint::Id);
+                if (first == m_Endpoints.end() || first->Id != id)
+                {
+                    return m_Graph->FindPinOwner(id, pin);
+                }
+                if (pin)
+                {
+                    *pin = first->Value;
+                }
+                return first->Owner;
+            }
+
+            // データ入力は先頭、実行入力の合流判定は 2 本目で走査を打ち切れる。
+            template <typename Visitor>
+            void VisitLinks(uint32_t id, uint32_t Link::*side, Visitor visit) const
+            {
+                if (m_Endpoints.empty())
+                {
+                    for (const auto& link : m_Graph->Links)
+                    {
+                        if (link.*side == id && !visit(link))
+                        {
+                            return;
+                        }
+                    }
+                    return;
+                }
+                auto it = std::ranges::lower_bound(m_Endpoints, id, {}, &Endpoint::Id);
+                for (; it != m_Endpoints.end() && it->Id == id; ++it)
+                {
+                    if (it->Edge->*side == id && !visit(*it->Edge))
+                    {
+                        return;
+                    }
+                }
+            }
+
+            const Link* FindLinkTo(uint32_t id) const
+            {
+                const Link* found = nullptr;
+                VisitLinks(id, &Link::To, [&](const Link& link) {
+                    found = &link;
+                    return false;
+                });
+                return found;
+            }
+
             // ------------------------------------------------------------ ピンの評価
             const Pin* FindInput(const Node& node, const std::string& name) const
             {
@@ -382,7 +499,7 @@ namespace Una::Blueprint
             bool IsLinked(const Node& node, const std::string& inputName) const
             {
                 const Pin* pin = FindInput(node, inputName);
-                return pin && m_Graph->FindLinkTo(pin->Id) != nullptr;
+                return pin && FindLinkTo(pin->Id) != nullptr;
             }
 
             Expr Coerce(const Expr& expr, PinType to, uint32_t node)
@@ -437,13 +554,13 @@ namespace Una::Blueprint
                     return {LiteralFor(want, DefaultFor(want)), want};
                 }
                 const PinType target = want == PinType::Wildcard ? pin->Type : want;
-                const Link* link = m_Graph->FindLinkTo(pin->Id);
+                const Link* link = FindLinkTo(pin->Id);
                 if (!link)
                 {
                     return Coerce(Unconnected(*pin), target, node.Id);
                 }
                 const Pin* source = nullptr;
-                const Node* sourceNode = m_Graph->FindPinOwner(link->From, &source);
+                const Node* sourceNode = FindPinOwner(link->From, &source);
                 if (!sourceNode || !source)
                 {
                     return Coerce(Unconnected(*pin), target, node.Id);
@@ -725,17 +842,11 @@ namespace Una::Blueprint
             }
 
             // ------------------------------------------------------------ 実行の流れ
-            int IncomingExecCount(const Pin& pin) const
+            bool HasMultipleInputs(const Pin& pin) const
             {
                 int count = 0;
-                for (const auto& link : m_Graph->Links)
-                {
-                    if (link.To == pin.Id)
-                    {
-                        ++count;
-                    }
-                }
-                return count;
+                VisitLinks(pin.Id, &Link::To, [&](const Link&) { return ++count < 2; });
+                return count > 1;
             }
 
             // 実行出力ピンの先をすべて実行する
@@ -746,17 +857,17 @@ namespace Una::Blueprint
                 {
                     return;
                 }
-                for (const Link* link : m_Graph->FindLinksFrom(pin->Id))
-                {
+                VisitLinks(pin->Id, &Link::From, [&](const Link& link) {
                     const Pin* target = nullptr;
-                    const Node* targetNode = m_Graph->FindPinOwner(link->To, &target);
+                    const Node* targetNode = FindPinOwner(link.To, &target);
                     if (targetNode && target)
                     {
                         const uint32_t saved = m_CurrentNode;
                         ExecuteInput(*targetNode, *target);
                         m_CurrentNode = saved;
                     }
-                }
+                    return true;
+                });
             }
 
             void ExecuteInput(const Node& node, const Pin& pin)
@@ -771,7 +882,7 @@ namespace Una::Blueprint
                     Error(node.Id, "実行の線がループしています。繰り返しには For Loop / While Loop を使ってください");
                     return;
                 }
-                if (!m_InFunctionGraph && IncomingExecCount(pin) > 1)
+                if (!m_InFunctionGraph && HasMultipleInputs(pin))
                 {
                     const std::string helper = EnsureHelper(node, pin);
                     if (!helper.empty())
@@ -874,7 +985,7 @@ namespace Una::Blueprint
                 {
                     return "false";
                 }
-                if (m_Graph->FindLinkTo(pin->Id))
+                if (FindLinkTo(pin->Id))
                 {
                     Warning(node.Id, "「" + (pin->Label.empty() ? pin->Name : pin->Label) +
                                          "」は初期値として使うため、線ではなくピンの値を使います");
@@ -1004,8 +1115,8 @@ namespace Una::Blueprint
                     case NodeOp::DecrementInt:
                     {
                         const Pin* value = FindInput(node, "Value");
-                        const Link* link = value ? m_Graph->FindLinkTo(value->Id) : nullptr;
-                        const Node* source = link ? m_Graph->FindPinOwner(link->From) : nullptr;
+                        const Link* link = value ? FindLinkTo(value->Id) : nullptr;
+                        const Node* source = link ? FindPinOwner(link->From) : nullptr;
                         if (!source || source->Key != "Variable.Get" || !m_Asset.FindVariable(source->Name))
                         {
                             Error(node.Id, "Value には Integer 変数の Get ノードをつないでください");
@@ -1415,7 +1526,7 @@ namespace Una::Blueprint
                     return;
                 }
                 const Graph& graph = m_Asset.Graphs[0];
-                m_Graph = &graph;
+                BeginGraph(graph);
                 m_InFunctionGraph = false;
                 m_LineBudget = 0;
                 DeclareGlobal(PinType::Float, "__bp_dt", "0.0f");
@@ -1701,7 +1812,7 @@ namespace Una::Blueprint
             // ------------------------------------------------------------ 関数グラフ
             void GenerateFunctionGraph(const Graph& graph)
             {
-                m_Graph = &graph;
+                BeginGraph(graph);
                 m_InFunctionGraph = true;
                 const Node* entry = nullptr;
                 for (const auto& node : graph.Nodes)

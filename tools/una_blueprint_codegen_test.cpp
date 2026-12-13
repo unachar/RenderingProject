@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <iostream>
 #include <new>
+#include <sstream>
 
 using namespace Una::Blueprint;
 
@@ -44,9 +45,17 @@ static void Check(bool ok, const char* message)
     }
 }
 
-static void SameSource(const GeneratedSource& a, const GeneratedSource& b)
+static void SameSource(const GeneratedSource& a, const GeneratedSource& b, bool allowErrors = false)
 {
-    Check(!a.HasErrors() && !b.HasErrors() && a.Code == b.Code, "Generated UNA changed");
+    Check((allowErrors || (!a.HasErrors() && !b.HasErrors())) && a.Code == b.Code, "Generated UNA changed");
+    Check(a.Diagnostics.size() == b.Diagnostics.size(), "Diagnostic count changed");
+    for (size_t i = 0; i < a.Diagnostics.size(); ++i)
+    {
+        const auto& x = a.Diagnostics[i];
+        const auto& y = b.Diagnostics[i];
+        Check(x.NodeId == y.NodeId && x.GraphName == y.GraphName && x.Message == y.Message &&
+              x.IsWarning == y.IsWarning, "Diagnostic changed");
+    }
     Check(a.LineOrigins.size() == static_cast<size_t>(std::count(a.Code.begin(), a.Code.end(), '\n')), "Missing line origins");
     Check(a.LineOrigins.size() == b.LineOrigins.size(), "Line origin count changed");
     for (size_t i = 0; i < a.LineOrigins.size(); ++i)
@@ -56,7 +65,7 @@ static void SameSource(const GeneratedSource& a, const GeneratedSource& b)
     }
 }
 
-static Allocations Measure(const char* label, const Asset& asset)
+static Allocations Measure(const char* label, const Asset& asset, int repeats = 50)
 {
     const auto reference = GenerateSource(asset); // warm up static catalogs first
     Allocations stats;
@@ -70,7 +79,6 @@ static Allocations Measure(const char* label, const Asset& asset)
     using Clock = std::chrono::steady_clock;
     std::array<double, 9> times;
     size_t bytes = 0;
-    constexpr int repeats = 50;
     for (double& us : times)
     {
         auto start = Clock::now();
@@ -83,6 +91,87 @@ static Allocations Measure(const char* label, const Asset& asset)
     std::cout << label << ": " << stats.Calls << " new calls, " << stats.Bytes
               << " bytes requested, median " << times[times.size() / 2] << " us/generation\n";
     return stats;
+}
+
+static Asset MakeJoins(int pairs)
+{
+    // Wide rather than deep: each pair of custom events shares one execution target.
+    auto asset = MakeDefaultAsset();
+    auto& graph = asset.Graphs.front();
+    std::vector<Link> links;
+    for (int i = 0; i < pairs; ++i)
+    {
+        const auto suffix = std::to_string(i);
+        const auto a = AddNode(asset, graph, "Event.Custom", 0, 0, "Left" + suffix).Outputs.front().Id;
+        const auto b = AddNode(asset, graph, "Event.Custom", 0, 0, "Right" + suffix).Outputs.front().Id;
+        auto& print = AddNode(asset, graph, "Utility.PrintString", 0, 0);
+        print.Inputs[1].Default = "join " + suffix;
+        const auto target = print.Inputs.front().Id;
+        links.push_back({asset.AllocateId(), a, target});
+        links.push_back({asset.AllocateId(), b, target});
+    }
+    graph.Links = std::move(links);
+    return asset;
+}
+
+static void CheckEdges()
+{
+    auto asset = MakeDefaultAsset();
+    AddFunctionGraph(asset, "AfterEvents");
+    auto& fn = asset.Graphs.back();
+    fn.Links.push_back({asset.AllocateId(), fn.Nodes.front().Outputs.front().Id, fn.Nodes.back().Inputs.front().Id});
+    auto& graph = asset.Graphs.front();
+    const auto start = graph.Nodes.front().Outputs.front().Id;
+    const auto tick = graph.Nodes.at(1).Outputs.front().Id;
+    auto& first = AddNode(asset, graph, "Utility.PrintString", 0, 0);
+    first.Inputs[1].Default = "fallback";
+    const auto exec1 = first.Inputs.front().Id;
+    const auto text1 = first.Inputs[1].Id;
+    auto& second = AddNode(asset, graph, "Utility.PrintString", 0, 0);
+    const auto exec2 = second.Inputs.front().Id;
+    const auto text2 = second.Inputs[1].Id;
+    auto& literal = AddNode(asset, graph, "Utility.Literal", 0, 0, {}, PinType::String);
+    literal.Inputs.front().Default = "linked";
+    const auto value = literal.Outputs.front().Id;
+    auto& duplicate = AddNode(asset, graph, "Utility.Literal", 0, 0, {}, PinType::String);
+    duplicate.Outputs.front().Id = value;
+    duplicate.Inputs.front().Default = "wrong";
+    const auto& invalid = AddNode(asset, graph, "Utility.IncrementInt", 0, 0);
+
+    // Bypass Connect to exercise partially edited graphs. Link order, not ID, wins.
+    graph.Links = {{99, tick, exec2}, {98, tick, 0}, {97, tick, exec1},
+                   {96, 0, text1}, {95, value, text1}, {94, value, text2}, {93, 0, text2},
+                   {92, tick, invalid.Inputs.front().Id}};
+    const auto small = GenerateSource(asset);
+    const auto pos = small.Code.find("Debug::Log(\"fallback\")");
+    Check(pos != std::string::npos && small.Code.find("Debug::Log(\"linked\")") < pos, "Link order changed");
+    Check(small.Diagnostics.size() == 1 && small.Diagnostics.front().NodeId == invalid.Id && small.HasErrors(),
+          "Disconnected increment diagnostic changed");
+    Check(small.Code.find("void AfterEvents()\n{\n") != std::string::npos &&
+          small.Code.find("    return;") != std::string::npos, "Function graph links lost");
+    // Visit missing targets first, then traverse the same edges through the large-graph index.
+    graph.Links.insert(graph.Links.begin(), 128, Link{100, start, 0});
+    SameSource(small, GenerateSource(asset), true);
+    graph.Links.push_back({101, UINT32_MAX, 0});
+    SameSource(small, GenerateSource(asset), true);
+}
+
+static void CheckTraversalAllocations()
+{
+    auto asset = MakeDefaultAsset();
+    auto& graph = asset.Graphs.front();
+    const auto reference = GenerateSource(asset);
+    Allocations before, after;
+    tracking = &before;
+    const auto original = GenerateSource(asset);
+    tracking = nullptr;
+    graph.Links.push_back({asset.AllocateId(), graph.Nodes.front().Outputs.front().Id, 0});
+    tracking = &after;
+    const auto withMissingTarget = GenerateSource(asset);
+    tracking = nullptr;
+    SameSource(reference, original);
+    SameSource(original, withMissingTarget);
+    Check(before.Calls == after.Calls && before.Bytes == after.Bytes, "Temporary allocation following an output pin");
 }
 
 int main()
@@ -134,6 +223,35 @@ int main()
     SameSource(source, GenerateSource(sample));
     const auto padded = Measure("SampleBlueprint + 512 disconnected nodes", sample);
     Check(padded.Calls == base.Calls && padded.Bytes == base.Bytes, "Unused nodes copied during generation");
-    std::cout << "PASS: Blueprint input, source, mappings, diagnostics, typed compilation, allocation parity\n";
+    CheckEdges();
+    for (int pairs : {2, 32, 128, 384})
+    {
+        const auto joins = MakeJoins(pairs);
+        const auto code = GenerateSource(joins);
+        std::istringstream lines(code.Code);
+        std::string line;
+        size_t row = 0;
+        int seen = 0;
+        while (std::getline(lines, line))
+        {
+            if (line.find("Debug::Log(") != std::string::npos)
+            {
+                const auto& origin = code.LineOrigins.at(row);
+                const auto& graph = joins.Graphs.front();
+                const auto* node = graph.FindNode(origin.NodeId);
+                const auto text = "join " + std::to_string(seen++);
+                Check(line == "    Debug::Log(\"" + text + "\");" && origin.GraphName == graph.Name &&
+                      node && node->Key == "Utility.PrintString" && node->Inputs.at(1).Default == text,
+                      "Join order or helper mapping changed");
+            }
+            ++row;
+        }
+        Check(seen == pairs, "Expected one PrintString body per pair");
+        const auto label = std::to_string(pairs) + " pairs sharing PrintString";
+        Measure(label.c_str(), joins, std::clamp(256 / pairs, 1, 50));
+    }
+    CheckTraversalAllocations();
+    std::cout << "PASS: Blueprint source, mappings, diagnostics, typed compilation, links and allocations\n";
+    return 0;
 }
 
