@@ -214,6 +214,7 @@ class GpuObjectCulling final
         s.Ready = false;
         s.Views.clear();
         s.StagingRecords.clear();
+        s.StagingTransformStamp = UINT64_MAX;
         s.CpuVisible.clear();
         s.CachedCameraView = kNoView;
         s.LastReadbackPollFrame = UINT64_MAX;
@@ -290,6 +291,7 @@ class GpuObjectCulling final
         float CachedCameraMaxDistance = 0.0f;
         uint32_t CachedCameraHeight = 0;
         vector<ObjectRecord> StagingRecords;
+        uint64_t StagingTransformStamp = UINT64_MAX;
         vector<uint8_t> CpuVisible;
     };
 
@@ -455,40 +457,42 @@ class GpuObjectCulling final
         s.CameraReadbackQueued = false;
         s.CachedCameraView = kNoView;
 
-        FrameResources& resources = s.Frames[GraphicsDevice::GetFrameIndex() % RendererState::g_kFRAME_COUNT];
-        // Assemble ObjectRecords in cached system memory before streaming sequentially
-        // into write-combined upload memory to avoid scattered WC bus flushes.
-        if (!s.StagingRecords.empty())
+        // World views are sorted by unique EntityID. Size the dense upload once, ignoring invalid IDs.
+        const auto transforms = World::GetView<TransformComponent>();
+        auto validEnd = transforms.end();
+        while (validEnd != transforms.begin() && validEnd[-1] >= kMaxEntities)
         {
-            memset(s.StagingRecords.data(), 0, sizeof(ObjectRecord) * s.StagingRecords.size());
+            --validEnd;
         }
-        uint32_t count = 0;
-        for (EntityID entity : World::GetView<TransformComponent>())
-        {
-            const uint32_t entityIndex = static_cast<uint32_t>(entity);
-            if (entityIndex >= kMaxEntities)
-            {
-                continue;
-            }
-            if (entityIndex >= s.StagingRecords.size())
-            {
-                const size_t grownSize = (std::min)(static_cast<size_t>(kMaxEntities),
-                                                    (std::max)(static_cast<size_t>(entityIndex) + 1u,
-                                                               s.StagingRecords.size() * 2u));
-                s.StagingRecords.resize(grownSize);
-            }
-            if (entityIndex + 1u > count)
-            {
-                count = entityIndex + 1u;
-            }
-            WriteRecord(entity, s.StagingRecords[entityIndex]);
-        }
+        const uint32_t count = validEnd == transforms.begin() ? 0u : validEnd[-1] + 1u;
         s.ObjectCount = count;
         s.Stride = (std::max)(count, 1u);
         if (count == 0)
         {
             return;
         }
+        if (count > s.StagingRecords.size())
+        {
+            const size_t grownSize = (std::min)(static_cast<size_t>(kMaxEntities),
+                                                (std::max)(static_cast<size_t>(count), s.StagingRecords.size() * 2u));
+            // Nothing in the old buffer needs to survive growth. Avoid copying it or overgrowing the cap.
+            s.StagingRecords = vector<ObjectRecord>(grownSize);
+        }
+
+        // Only holes stay zero between membership changes. Always rewrite every field of active records.
+        const uint64_t stamp = World::GetViewStamp<TransformComponent>();
+        if (stamp != s.StagingTransformStamp && count > static_cast<size_t>(validEnd - transforms.begin()))
+        {
+            memset(s.StagingRecords.data(), 0, sizeof(ObjectRecord) * count);
+        }
+        s.StagingTransformStamp = stamp;
+        for (auto it = transforms.begin(); it != validEnd; ++it)
+        {
+            WriteRecord(*it, s.StagingRecords[*it]);
+        }
+
+        // Stream sequentially from cached memory into the write-combined upload heap.
+        FrameResources& resources = s.Frames[GraphicsDevice::GetFrameIndex() % RendererState::g_kFRAME_COUNT];
         memcpy(resources.Mapped, s.StagingRecords.data(), sizeof(ObjectRecord) * count);
     }
 
@@ -569,11 +573,20 @@ class GpuObjectCulling final
                 record.LocalExtents.w = chunks->CullDistance;
             }
         }
+        else
+        {
+            record.LocalCenter = {};
+            record.LocalExtents = {};
+        }
         XMFLOAT4 sphere{};
         if (LightingResources::GetShadowCasterSphere(entity, sphere))
         {
             flags |= 2u;
             record.ShadowSphere = sphere;
+        }
+        else
+        {
+            record.ShadowSphere = {};
         }
         memcpy(&record.LocalCenter.w, &flags, sizeof(flags));
     }

@@ -1,0 +1,205 @@
+// Run via test_object_culling_staging.py. Use production ECS queries and culling code; no graphics device.
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <bitset>
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <limits>
+#include <queue>
+#include <typeindex>
+#include <unordered_map>
+#include <vector>
+#ifdef _MSC_VER
+#include <intrin.h>
+#else
+void _BitScanForward(unsigned long* index, unsigned long mask) { *index = std::countr_zero(mask); }
+#endif
+using namespace std;
+namespace Debug { void Log(const char*) {} }
+namespace GpuSceneChanges { void Reset() {} void Notify(uint32_t) {} void Destroy(uint32_t) {} }
+@ECS@
+
+struct XMFLOAT3 { float x, y, z; };
+struct XMFLOAT4 { float x, y, z, w; };
+struct XMFLOAT4X4 { float m[4][4]; };
+struct TransformComponent { XMFLOAT4X4 WorldMatrix; };
+struct InstancingComponent { bool EnableFrustumCulling; };
+struct MeshComponent { bool HasLocalBounds; XMFLOAT3 LocalBoundsCenter, LocalBoundsExtents; };
+struct AABBComponent { XMFLOAT3 Center, Extents; };
+struct SpriteComponent : MeshComponent { bool Is3D; };
+struct StaticModelComponent { int ModelId; };
+struct AnimationModelComponent { int ModelId, LookAt; };
+struct StaticModelResource { XMFLOAT3 GetAabbCenter() { return {}; } XMFLOAT3 GetAabbExtents() { return {}; } };
+using AnimationModelResource = StaticModelResource;
+namespace ModelManager {
+    StaticModelResource* GetStaticModel(int) { return nullptr; }
+    AnimationModelResource* GetAnimModel(int) { return nullptr; }
+}
+void InvalidateLookAtTarget(int&, EntityID) {}
+@STORAGE@
+struct ComponentManager
+{
+    static void Init() {}
+    @ACCESS@
+};
+struct World
+{
+    static void UnregisterName(EntityID) {}
+    @VIEWS@
+};
+@REGISTRY@
+
+namespace VertexDeformation { bool TryGetLocalBounds(EntityID, XMFLOAT3&, XMFLOAT3&) { return false; } }
+namespace ProceduralScene {
+    struct Chunk { float CullDistance; } chunk{27.f};
+    const Chunk* GetActivePlaneChunks(EntityID) { return &chunk; }
+}
+namespace LightingResources {
+    bool caster = false;
+    bool GetShadowCasterSphere(EntityID, XMFLOAT4& value) { value = {3, 4, 5, 6}; return caster; }
+}
+
+uint64_t serial = 0;
+namespace RendererState { constexpr unsigned g_kFRAME_COUNT = 3; }
+namespace GraphicsDevice { unsigned GetFrameIndex() { return serial % 3; } }
+struct Culling
+{
+    static constexpr int kNoView = -1;
+    static constexpr uint32_t kMaxEntities = g_kMAX_ENTITIES;
+    @RECORD@
+    struct FrameResources { ObjectRecord* Mapped; };
+    struct State
+    {
+        @STAGING@
+        FrameResources Frames[3]{};
+        uint64_t ViewFrame = UINT64_MAX;
+        uint32_t ObjectCount = 0, Stride = 0;
+        vector<int> Views;
+        int CachedCameraView = kNoView;
+        bool CameraReadbackQueued = false;
+    };
+    static State& S() { static State s; return s; }
+    static void Reset() { auto& s = S(); @RESET@ }
+    static uint64_t CurrentFrame() { return serial; }
+    static inline size_t cleared = 0;
+    static void memset(void* dest, int c, size_t n) { cleared += n; std::memset(dest, c, n); }
+    @BUILD@
+};
+
+using Record = Culling::ObjectRecord;
+Record uploads[3][g_kMAX_ENTITIES + 1];
+void CheckFrame(const vector<EntityID>& expected)
+{
+    ++serial;
+    auto* dst = uploads[GraphicsDevice::GetFrameIndex()];
+    std::memset(dst, 0xaa, sizeof(uploads[0]));
+    uint32_t count = 0;
+    // Independently assemble the expected bytes for these mesh and bare-transform cases.
+    vector<Record> reference(g_kMAX_ENTITIES);
+    const auto view = World::GetView<TransformComponent>();
+    assert(std::equal(view.begin(), view.end(), expected.begin(), expected.end()));
+    for (auto id : expected)
+    {
+        count = std::max(count, id + 1u);
+        auto& world = ComponentStorage<TransformComponent>::Get(id).WorldMatrix;
+        world.m[3][0] = float(id + serial);
+        auto& record = reference[id];
+        record.World = world;
+        uint32_t flags = 0;
+        if (ComponentManager::HasComponent<MeshComponent>(id) && ComponentStorage<MeshComponent>::Get(id).HasLocalBounds)
+        {
+            record.LocalCenter = {1, 2, 3, 0};
+            record.LocalExtents = {4, 5, 6, 27};
+            flags |= 1u;
+        }
+        if (LightingResources::caster)
+        {
+            record.ShadowSphere = {3, 4, 5, 6};
+            flags |= 2u;
+        }
+        std::memcpy(&record.LocalCenter.w, &flags, sizeof(flags));
+    }
+    Culling::cleared = 0;
+    Culling::BeginFrameIfNeeded();
+    auto& state = Culling::S();
+    assert(state.ObjectCount == count && state.Stride == std::max(count, 1u));
+    assert(state.StagingRecords.size() >= count && state.StagingRecords.size() <= g_kMAX_ENTITIES);
+    assert(!std::memcmp(dst, reference.data(), count * sizeof(Record)));
+    assert(*reinterpret_cast<unsigned char*>(dst + count) == 0xaa);
+    if (!expected.empty()) ComponentStorage<TransformComponent>::Get(expected.front()).WorldMatrix.m[3][0] += 1;
+    state.Views.push_back(7);
+    Culling::BeginFrameIfNeeded();
+    assert(state.Views.size() == 1 && state.Views[0] == 7);
+    assert(!std::memcmp(dst, reference.data(), count * sizeof(Record)));
+}
+
+int main()
+{
+    for (unsigned i = 0; i < 3; ++i) Culling::S().Frames[i].Mapped = uploads[i];
+    constexpr EntityID high = g_kMAX_ENTITIES - 1;
+    const auto transform = ComponentTypeTraits<TransformComponent>::value();
+    Registry::Init();
+    CheckFrame({});
+    for (EntityID id = 0; id <= high; ++id)
+    {
+        const auto created = Registry::CreateEntity();
+        assert(created == id);
+    }
+    for (EntityID id : {2u, 0u, 1u, 2u, g_kMAX_ENTITIES, UINT32_MAX})
+    {
+        Registry::AddComponent(id, transform); // Duplicate and out-of-range IDs must not reach the upload.
+    }
+    CheckFrame({0, 1, 2});
+    const auto stamp = World::GetViewStamp<TransformComponent>();
+    Registry::AddComponent(2, ComponentTypeTraits<MeshComponent>::value());
+    auto& mesh = ComponentStorage<MeshComponent>::Get(2);
+    mesh = {true, {1, 2, 3}, {4, 5, 6}};
+    LightingResources::caster = true;
+    CheckFrame({0, 1, 2});
+    mesh.HasLocalBounds = false;
+    CheckFrame({0, 1, 2});
+    LightingResources::caster = false;
+    CheckFrame({0, 1, 2});
+    assert(stamp == World::GetViewStamp<TransformComponent>());
+
+    Registry::RemoveComponent(1, transform);
+    Registry::AddComponent(high, transform);
+    CheckFrame({0, 2, high});
+    CheckFrame({0, 2, high});
+    assert(Culling::cleared == 0); // Don't clear the whole sparse array again.
+    Registry::DestroyEntity(2);
+    CheckFrame({0, high});
+    Registry::RemoveComponent(0, transform);
+    Registry::AddComponent(1, transform);
+    CheckFrame({1, high}); // Same count and view length but different holes.
+    const auto reused = Registry::CreateEntity();
+    assert(reused == 2);
+    Registry::AddComponent(reused, transform);
+    CheckFrame({1, 2, high});
+    Registry::DestroyEntity(high);
+    CheckFrame({1, 2});
+    const bool restored = Registry::RestoreEntity(high);
+    assert(restored);
+    Registry::AddComponent(high, transform);
+    CheckFrame({1, 2, high});
+    Registry::Init();
+    CheckFrame({});
+    const bool alive = Registry::RestoreEntity(high);
+    assert(alive);
+    Registry::AddComponent(high, transform);
+    CheckFrame({high});
+    Culling::Reset();
+    CheckFrame({high});
+    Registry::Init();
+    Culling::Reset();
+    vector<EntityID> dense;
+    for (EntityID id = 0; id <= high; ++id) dense.push_back(Registry::CreateEntity());
+    for (auto it = dense.rbegin(); it != dense.rend(); ++it) Registry::AddComponent(*it, transform);
+    CheckFrame(dense);
+    CheckFrame(dense);
+    assert(Culling::cleared == 0);
+    std::puts("PASS: ECS order, object staging bytes, holes, frame reuse and bounds changes");
+}
