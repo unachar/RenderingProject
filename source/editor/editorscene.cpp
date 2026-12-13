@@ -4462,13 +4462,7 @@ EntityID ImGuiManager::LoadPrefabInstance(const filesystem::path& path, EntityID
             name.IsPrefabRoot = fileId == rootFileId;
         }
         const EntityID root = entityMap.at(rootFileId);
-        if (position)
-        {
-            desired = ComponentManager::GetComponentUnchecked<TransformComponent>(root);
-            desired.Position = *position;
-            keepPlacement = true;
-        }
-        if (keepPlacement)
+        if (position || keepPlacement)
         {
             const auto original = ComponentManager::GetComponentUnchecked<TransformComponent>(root);
             const XMMATRIX originalWorld = TransformMath::World(original);
@@ -4476,16 +4470,31 @@ EntityID ImGuiManager::LoadPrefabInstance(const filesystem::path& path, EntityID
             {
                 throw std::runtime_error("プレハブのルートのスケールが 0 です");
             }
-            const XMMATRIX delta = XMMatrixInverse(nullptr, originalWorld) * TransformMath::World(desired);
+            const XMMATRIX delta = position ? XMMatrixIdentity()
+                                            : XMMatrixInverse(nullptr, originalWorld) * TransformMath::World(desired);
             for (EntityID entity : loaded)
             {
                 auto& transform = ComponentManager::GetComponentUnchecked<TransformComponent>(entity);
-                if (!TransformMath::SetWorld(transform, TransformMath::World(transform) * delta))
+                XMMATRIX world = TransformMath::World(transform);
+                if (position)
+                {
+                    // ドロップは平行移動のみ。TRS に戻すと親から継承したせん断が失われ、子の位置までずれる。
+                    const auto offset = XMVectorSubtract(world.r[3], originalWorld.r[3]);
+                    world.r[3] = XMVectorSetW(XMVectorAdd(offset, XMLoadFloat3(position)), 1.0f);
+                }
+                else
+                {
+                    world *= delta;
+                }
+                if (!TransformMath::SetWorld(transform, world))
                 {
                     throw std::runtime_error("プレハブの変形を復元できません");
                 }
             }
-            SceneHierarchy::SetParent(root, desired.Parent);
+            if (!position)
+            {
+                SceneHierarchy::SetParent(root, desired.Parent);
+            }
         }
         for (EntityID entity : loaded)
         {
@@ -4712,12 +4721,22 @@ void ImGuiManager::ValidateEditorObjects()
         DrawInspectorWindow();
         DrawHierarchyWindow();
         SelectEntity(root);
+        // A rotated child of a non-uniformly scaled parent can be saved as an affine prefab root.
+        auto& prefabTransform = ComponentManager::GetComponentUnchecked<TransformComponent>(root);
+        check(TransformMath::SetWorld(prefabTransform, sheared * XMMatrixTranslation(position(root), 0, 0)),
+              "affine prefab root");
+        SceneHierarchy::ResetParentFrame(childId);
         check(SavePrefabAsset(root, path), "prefab creation");
         const XMFLOAT3 dropPosition{20, 0, 0};
         const auto prefabFence = GraphicsDevice::GetIdleSignalCount();
         const EntityID instance = LoadPrefabInstance(path, g_kINVALID_ENTITY, nullptr, &dropPosition);
         check(GraphicsDevice::GetIdleSignalCount() == prefabFence + 1, "one GPU wait per transform-only prefab");
         check(instance != g_kINVALID_ENTITY, "prefab placement");
+        const auto& placedRoot = ComponentManager::GetComponentUnchecked<TransformComponent>(instance);
+        check(TransformMath::Same(placedRoot.Position, dropPosition) &&
+                  std::abs(placedRoot.WorldMatrix._21 - expectedMatrix._21) < 0.0001f &&
+                  std::abs(placedRoot.WorldMatrix._22 - expectedMatrix._22) < 0.0001f,
+              "prefab drop moves the exact affine basis without changing shape");
         EntityID instanceChild = g_kINVALID_ENTITY;
         for (EntityID entity : SceneHierarchy::Entities())
         {
