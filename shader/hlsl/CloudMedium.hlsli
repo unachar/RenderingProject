@@ -136,12 +136,14 @@ float CloudSimulationExtinction(float3 worldPosition, CloudLayerParameters layer
     {
         return 0;
     }
-    float2 horizontal = (worldPosition.xz - CloudSimulation.xy) * CloudSimulation.z;
-    if (CloudSimulation.w > 1.5 && (any(horizontal < 0) || any(horizontal > 1)))
+    // FillSimulationConstants の計算領域は XZ 原点が中心。レイ区間と同じワールド座標で判定する。
+    if (CloudSimulation.w > 1.5 && (any(worldPosition.xz < CloudSimulation.xy) ||
+                                  any(worldPosition.xz > -CloudSimulation.xy)))
     {
         return 0; // 単一領域モードでは、計算領域の外は晴れ
     }
     // 水平は周期境界なので、ラップ付きサンプラーで一般風による流れと敷き詰めをそのまま表せる。
+    float2 horizontal = (worldPosition.xz - CloudSimulation.xy) * CloudSimulation.z;
     float2 warp = CloudSimulationWarp(horizontal);
     float3 uv = float3(horizontal.x - layer.Wind.x + warp.x,
                        (worldPosition.y - CloudSimulationVertical.x) * CloudSimulationVertical.y,
@@ -215,6 +217,20 @@ void SortCloudIntervalPair(inout float2 nearInterval, inout float2 farInterval)
     }
 }
 
+// 単一領域の面と平行なレイでは 0 で割らない。CloudSimulationExtinction と同じく
+// 水平の端は領域内、雲底と雲頂の面は領域外として扱う。
+float2 ClipCloudSimulationAxis(float2 span, float origin, float direction, float2 bounds, bool vertical)
+{
+    if (direction == 0)
+    {
+        bool inside = vertical ? (origin > bounds.x && origin < bounds.y)
+                               : (origin >= bounds.x && origin <= bounds.y);
+        return inside ? span : float2(0, 0);
+    }
+    float2 slab = (bounds - origin) / direction;
+    return float2(max(span.x, min(slab.x, slab.y)), min(span.y, max(slab.x, slab.y)));
+}
+
 // 占有区間をソートして結合し、空の隙間を飛ばして重複部分は一度だけ積分する。
 uint CloudIntervals(float3 origin, float3 direction, float limit, out float2 intervals[4])
 {
@@ -223,6 +239,28 @@ uint CloudIntervals(float3 origin, float3 direction, float limit, out float2 int
     {
         // 空の区間は、開始位置が limit より小さい全占有区間の後に並べる。
         intervals[clearIndex] = float2(limit, limit);
+    }
+    // 敷き詰めない雲解像モデルは 1 層だけ。高度だけで区切ると、低い角度では
+    // 有限の計算領域を丸ごと飛び越えたり、領域外の距離まで雲として積分してしまう。
+    [branch] if (CloudSimulation.w > 1.5)
+    {
+        if (CloudQuality.w == 0 || CloudLayer.z <= 0 || CloudLayer.w <= 0 || CloudLayer.y <= CloudLayer.x ||
+            CloudSimulation.z <= 0)
+        {
+            return 0;
+        }
+        // 原点中心の両端 ±幅/2 を直接使う。UV に変換してから 1 を引くと、ほぼ平行な
+        // レイで端までのわずかな距離が丸められ、交点が大きくずれる。
+        float2 lower = CloudSimulation.xy;
+        float2 span = ClipCloudSimulationAxis(float2(0, limit), origin.y, direction.y, CloudLayer.xy, true);
+        span = ClipCloudSimulationAxis(span, origin.x, direction.x, float2(lower.x, -lower.x), false);
+        span = ClipCloudSimulationAxis(span, origin.z, direction.z, float2(lower.y, -lower.y), false);
+        if (span.y > span.x)
+        {
+            intervals[0] = span;
+            return 1;
+        }
+        return 0;
     }
     [loop] for (uint index = 0; index < CloudQuality.w; ++index)
     {
