@@ -14,41 +14,46 @@ bool AnimationModelResource::CreateGpuSkinningBuffers(ID3D12Device* device)
 {
     UINT numMeshes = (UINT)m_Meshes.size();
 
+    // Bone indices are assigned during Load, before base and outline buffers are uploaded.
+    // Keep the legacy span for models with offsets at the end of the palette.
+    size_t skeletonExtent = 0;
+    for (const auto& bone : m_BoneIndexMap)
     {
-        UINT boneBufferSize = sizeof(XMFLOAT4X4) * m_kMAX_BONES;
-        auto heapProps = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_UPLOAD);
-        auto resDesc = CD3DX12_RESOURCE_DESC::Buffer(boneBufferSize);
+        const size_t index = (std::min<size_t>)(bone.second, m_kMAX_BONES - 1);
+        skeletonExtent = (std::max)(skeletonExtent, index + 1);
+    }
+    const UINT boneCount =
+        AnimationSkinning::UploadMatrixCount(skeletonExtent, !m_AdditionalSkinningOffsets.empty(), m_kMAX_BONES);
 
-        vector<XMFLOAT4X4> identityBones(m_kMAX_BONES);
+    // No descriptors or pose writers refer to a partially allocated palette.
+    decltype(m_BoneBuffers) buffers{};
+    decltype(m_pBoneBufferMapped) mapped{};
+    {
+        const size_t boneBufferSize = sizeof(XMFLOAT4X4) * boneCount;
+        const auto heapProps = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_UPLOAD);
+        const auto resDesc = CD3DX12_RESOURCE_DESC::Buffer(boneBufferSize);
+
         XMFLOAT4X4 identity;
         XMStoreFloat4x4(&identity, XMMatrixIdentity());
-        for (auto& mtx : identityBones)
-        {
-            mtx = identity;
-        }
+        const vector<XMFLOAT4X4> identityBones(boneCount, identity);
 
         for (UINT frame = 0; frame < RendererState::g_kFRAME_COUNT; ++frame)
         {
             HRESULT hr = device->CreateCommittedResource(&heapProps, D3D12_HEAP_FLAG_NONE, &resDesc,
                                                          D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
-                                                         IID_PPV_ARGS(&m_BoneBuffers[frame]));
+                                                         IID_PPV_ARGS(&buffers[frame]));
             if (FAILED(hr))
             {
                 return false;
             }
             CD3DX12_RANGE readRange(0, 0);
-            hr = m_BoneBuffers[frame]->Map(0, &readRange, &m_pBoneBufferMapped[frame]);
-            if (FAILED(hr))
+            hr = buffers[frame]->Map(0, &readRange, &mapped[frame]);
+            if (FAILED(hr) || !mapped[frame])
             {
                 Debug::Log("ERROR: Failed to map bone buffer\n");
-                m_pBoneBufferMapped[frame] = nullptr;
                 return false;
             }
-
-            if (m_pBoneBufferMapped[frame])
-            {
-                memcpy(m_pBoneBufferMapped[frame], identityBones.data(), sizeof(XMFLOAT4X4) * m_kMAX_BONES);
-            }
+            memcpy(mapped[frame], identityBones.data(), boneBufferSize);
         }
     }
 
@@ -111,12 +116,12 @@ bool AnimationModelResource::CreateGpuSkinningBuffers(ID3D12Device* device)
             D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc{};
             srvDesc.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
             srvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-            srvDesc.Buffer.NumElements = m_kMAX_BONES;
+            srvDesc.Buffer.NumElements = boneCount;
             srvDesc.Buffer.StructureByteStride = sizeof(XMFLOAT4X4);
             srvDesc.Format = DXGI_FORMAT_UNKNOWN;
             CD3DX12_CPU_DESCRIPTOR_HANDLE srvHandle(m_SkinningDescHeap->GetCPUDescriptorHandleForHeapStart(),
                                                     descriptorBase + m_kBONE_SRV_OFFSET + frame, descSize);
-            device->CreateShaderResourceView(m_BoneBuffers[frame].Get(), &srvDesc, srvHandle);
+            device->CreateShaderResourceView(buffers[frame].Get(), &srvDesc, srvHandle);
         }
 
         {
@@ -240,6 +245,9 @@ bool AnimationModelResource::CreateGpuSkinningBuffers(ID3D12Device* device)
             }
         }
     }
+    m_BoneBuffers = std::move(buffers);
+    m_pBoneBufferMapped = mapped;
+    m_SkinningMatrixCount = boneCount;
     return true;
 }
 
@@ -252,7 +260,8 @@ void AnimationModelResource::DispatchGpuSkinning(ID3D12GraphicsCommandList* pCom
     const bool settleHistory = !skinBase && !m_SkinningHistorySettled && frame != m_LastBaseSkinningFrame;
     const uint32_t skinModes =
         PlanOutlineSkinningModes(m_SkinningVersion, m_DispatchedOutlineSkinningVersions, outlineModes);
-    if (!pCommandList || !m_SkinningDescHeap || !ShaderPipelines::GetSkinningRootSignature() ||
+    if (!pCommandList || m_SkinningMatrixCount == 0 || !m_SkinningDescHeap ||
+        !ShaderPipelines::GetSkinningRootSignature() ||
         !PsoManager::GetSkinningPso() || (!skinBase && skinModes == 0 && !settleHistory))
     {
         return;
@@ -260,7 +269,8 @@ void AnimationModelResource::DispatchGpuSkinning(ID3D12GraphicsCommandList* pCom
     // 姿勢が変わらなくても、後続フレームでマテリアルの輪郭線が有効になる場合がある。
     // 輪郭線だけを生成する前に、キャッシュした姿勢を現在のフレームスロットへアップロードする。
     const UINT boneFrame = GraphicsDevice::GetFrameIndex() % RendererState::g_kFRAME_COUNT;
-    if (!skinBase && skinModes != 0 && m_pBoneBufferMapped[boneFrame] && !m_BoneMatricesScratch.empty())
+    if (!skinBase && skinModes != 0 && m_pBoneBufferMapped[boneFrame] &&
+        m_BoneMatricesScratch.size() == m_SkinningMatrixCount)
     {
         memcpy(m_pBoneBufferMapped[boneFrame], m_BoneMatricesScratch.data(),
                m_BoneMatricesScratch.size() * sizeof(XMFLOAT4X4));

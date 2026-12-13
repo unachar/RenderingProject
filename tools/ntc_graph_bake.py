@@ -71,7 +71,7 @@ def check_dds(path, width, height, dxgi):
     return {"file": f"dds/{path.name}", "bytes": length, "mips": mips, "dxgi": dxgi}
 
 
-def convert(base, output, cli, bpp, backend):
+def convert(base, output, cli, bpp, backend, *, no_coop_vec=False):
     base, output, cli = base.resolve(), output.absolute(), cli.resolve(strict=True)
     if not cli.is_file() or (os.name == "nt" and cli.suffix.lower() != ".exe"):
         raise ValueError("Pass the NVIDIA ntc-cli executable, not a shell script")
@@ -95,8 +95,11 @@ def convert(base, output, cli, bpp, backend):
         ntc_bytes = package.stat().st_size
         if not ntc_bytes:
             raise ValueError("ntc-cli returned an empty package")
-        subprocess.run([str(cli), f"--{backend}", "--loadCompressed", str(package),
-                        "--saveImages", str(dds), "--saveMips", "--bcFormat", "auto"], check=True)
+        restore = [str(cli), f"--{backend}", "--loadCompressed", str(package),
+                   "--saveImages", str(dds), "--saveMips", "--bcFormat", "auto"]
+        if no_coop_vec:
+            restore.append("--no-coopVec")
+        subprocess.run(restore, check=True)
         formats = {slot: dxgi for slot, _, _, _, dxgi in SLOTS}
         files = {}
         for tex in data["textures"]:
@@ -123,6 +126,8 @@ def main():
     parser.add_argument("--output", type=Path, help="New staging/export directory on the input drive")
     parser.add_argument("--bpp", type=float, default=5.0)
     parser.add_argument("--backend", choices=["vk", "dx12"], default="vk", help="GPU API for BCn export")
+    parser.add_argument("--no-coopVec", dest="no_coop_vec", action="store_true",
+                        help="Disable Cooperative Vector for BCn export only (DP4a fallback)")
     args = parser.parse_args()
     try:
         if args.plan:
@@ -130,7 +135,8 @@ def main():
         else:
             if not args.cli or not args.output:
                 parser.error("set --cli and --output, or use --plan to inspect inputs")
-            result = convert(args.base, args.output, args.cli, args.bpp, args.backend)
+            result = convert(args.base, args.output, args.cli, args.bpp, args.backend,
+                             no_coop_vec=args.no_coop_vec)
         print(json.dumps(result, indent=2))
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         parser.exit(1, f"NTC conversion failed: {error}\n")

@@ -270,7 +270,7 @@ class ImGuiManager
     static void DrawGlobalPostProcessSettings(bool hasPostProcessComponent, PostProcessComponent* postProcess,
                                               bool& changed);
     static void DrawPhysicsSettingsWindow();
-    static void LoadProjectSettings();
+    static bool LoadProjectSettings();
     static bool PersistentSettings(std::ostream* output, const string& key = {}, const string& value = {});
     inline static string m_LastSavedProjectSettings;
     static void DrawMaterialInspector(EntityID entity);
@@ -290,7 +290,9 @@ class ImGuiManager
     static void DrawParentSelector();
     static bool IsPrefabFile(const filesystem::path& path);
     static EntityID GetPrefabRoot(EntityID entity);
-    static bool SavePrefabAsset(EntityID root, const filesystem::path& path);
+    static bool SavePrefabAsset(EntityID root, const filesystem::path& path, bool createOnly = false);
+    static Registry::EntityRef CapturePrefabDragRoot();
+    static filesystem::path CreatePrefabFromDrop(const Registry::EntityRef& root, const filesystem::path& directory);
     static EntityID LoadPrefabInstance(const filesystem::path& path, EntityID existing = g_kINVALID_ENTITY,
                                        const TransformComponent* placement = nullptr,
                                        const XMFLOAT3* position = nullptr, vector<EntitySnapshot>* history = nullptr);
@@ -331,7 +333,7 @@ class ImGuiManager
     static void CreateBlueprintAsset(const filesystem::path& directory);
     static bool IsInsideAssetRoot(const filesystem::path& path);
     static bool MoveAssetPath(const filesystem::path& source, const filesystem::path& destinationDirectory);
-    static void AcceptAssetMoveDrop(const filesystem::path& destinationDirectory);
+    static filesystem::path AcceptAssetMoveDrop(const filesystem::path& destinationDirectory);
     static void BeginAssetDragSource(const filesystem::path& path, bool isDirectory);
     static void DrawAssetCreateMenuItems(const filesystem::path& directory);
     inline static bool m_AssetBrowserRescan = false;
@@ -371,6 +373,13 @@ class ImGuiManager
                               filesystem::path* outTarget);
     static void OpenAssetItem(const filesystem::path& path);
     static void PlaceAssetInScene(const filesystem::path& path, const ImVec2& sceneMouse);
+    static bool GetAssetPlacementPosition(const ImVec2& sceneMouse, XMFLOAT3& position);
+    static EntityID PlaceStaticModelInScene(const filesystem::path& path, const string& relative,
+                                           const TransformComponent& transform, bool convert);
+    static void BeginSceneAssetDragFrame();
+    static void AcceptSceneAssetDrop(const XMMATRIX* viewProjection);
+    static EntityID UpdateSceneModelDrag(const ImVec2& mouse, bool delivery, const XMMATRIX* viewProjection);
+    static void ValidateSceneModelDrag(const XMMATRIX& viewProjection);
     static bool GetSceneViewRay(const ImVec2& sceneMouse, XMVECTOR& outOrigin, XMVECTOR& outDirection);
     static bool IsTextureFile(const filesystem::path& path);
     static bool IsModelFile(const filesystem::path& path);
@@ -453,6 +462,9 @@ class ImGuiManager
     static string SerializeScene();
     static bool SaveScene(const filesystem::path& path);
     static void PollPendingSceneSave(bool wait);
+    // Rejected leaves the prior scene intact; Partial replaces it but stays unnamed/unsaved.
+    enum class SceneLoadResult { Rejected, Partial, Complete };
+    static SceneLoadResult LoadSceneWithOutcome(const filesystem::path& path);
     static bool LoadScene(const filesystem::path& path);
     static bool DestroySceneEntities();
     static void CreateNewScene();

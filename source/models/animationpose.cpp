@@ -152,35 +152,10 @@ void AnimationModelResource::UpdateBindPoseBoneMatrix(aiNode* node, aiMatrix4x4 
 
 void AnimationModelResource::WriteBoneMatricesToBuffer()
 {
-    bool hasMappedBoneBuffer = false;
-    for (void* mapped : m_pBoneBufferMapped)
-    {
-        hasMappedBoneBuffer |= (mapped != nullptr);
-    }
-    if (!hasMappedBoneBuffer)
+    const uint32_t matrixCount = m_SkinningMatrixCount;
+    if (matrixCount == 0)
     {
         return;
-    }
-
-    // Perf: 実使用ボーン数のみ転送する (バッファは生成時に identity 初期化済み)。
-    if (m_SkinningMatrixCount == 0)
-    {
-        uint32_t maxIndex = 0;
-        for (const auto& kv : m_BoneIndexMap)
-        {
-            maxIndex = max(maxIndex, kv.second);
-        }
-        m_SkinningMatrixCount = m_AdditionalSkinningOffsets.empty() ? min<uint32_t>(m_kMAX_BONES, maxIndex + 1)
-                                                                  : m_kMAX_BONES;
-    }
-    uint32_t matrixCount;
-    if ((m_SkinningMatrixCount != 0))
-    {
-        matrixCount = m_SkinningMatrixCount;
-    }
-    else
-    {
-        matrixCount = m_kMAX_BONES;
     }
 
     if (m_BoneMatricesScratch.size() != matrixCount)
@@ -234,7 +209,7 @@ void AnimationModelResource::WriteBoneMatricesToBuffer()
     void* mapped = m_pBoneBufferMapped[frameIndex];
     if (mapped)
     {
-        const UINT copySize = sizeof(XMFLOAT4X4) * matrixCount;
+        const size_t copySize = sizeof(XMFLOAT4X4) * matrixCount;
         memcpy(mapped, m_BoneMatricesScratch.data(), copySize);
     }
 

@@ -34,6 +34,7 @@
 #include "sun.h"
 #include "world.h"
 #include "scenehierarchy.h"
+#include "outlinerfolderindex.h"
 #include "prefabformat.h"
 #include "graphicslog.h"
 #include "primitivegeometry.h"
@@ -791,20 +792,23 @@ void ImGuiManager::DrawSceneViewWindow()
     const bool gameView = EditorSceneNavigation::GameView();
     // ドロップ先はどちらも Image（直前のアイテム）。後続の InvisibleButton より前に処理する
     DrawMaterialDropTarget();
-    if (ImGui::BeginDragDropTarget())
+    static const bool validateDrag = [] {
+        char active[8]{};
+        return GetEnvironmentVariableA("DX12_EDITOR_ASSET_DRAG_TEST", active, sizeof(active)) && atoi(active) == 1;
+    }();
+    XMMATRIX dragView, dragProjection;
+    if ((ImGui::GetDragDropPayload() || validateDrag) && TryGetSceneOverlayMatrices(dragView, dragProjection))
     {
-        if (const ImGuiPayload* payload = ImGui::AcceptDragDropPayload("ASSET_PATH"))
+        const auto viewProjection = dragView * dragProjection;
+        AcceptSceneAssetDrop(&viewProjection);
+        if (validateDrag && !ImGui::GetDragDropPayload())
         {
-            const char* path = static_cast<const char*>(payload->Data);
-            if (path)
-            {
-                ImVec2 sceneMouse = ImGui::GetIO().MousePos;
-                sceneMouse.x -= m_SceneViewPos.x;
-                sceneMouse.y -= m_SceneViewPos.y;
-                PlaceAssetInScene(filesystem::u8path(path), sceneMouse); // ペイロードは UTF-8。
-            }
+            ValidateSceneModelDrag(viewProjection);
         }
-        ImGui::EndDragDropTarget();
+    }
+    else
+    {
+        AcceptSceneAssetDrop(nullptr);
     }
 
     ImDrawList* drawList = ImGui::GetWindowDrawList();
@@ -1421,6 +1425,7 @@ void ImGuiManager::DrawHierarchyWindow()
     EntityID dropParent = g_kINVALID_ENTITY;
     bool reparentRequested = false;
     drawn.reserve(all.size());
+    OutlinerFolderIndex folderIndex;
     std::function<void(EntityID)> drawEntity = [&](EntityID entity) {
         if (!drawn.insert(entity).second)
         {
@@ -1532,7 +1537,10 @@ void ImGuiManager::DrawHierarchyWindow()
             {
                 SelectEntity(entity);
             }
-            ImGui::SetDragDropPayload("SCENE_ENTITIES", &entity, sizeof(entity));
+            // Keep the original hierarchy root even if selection changes while dragging.
+            const auto prefabRoot = ImGui::GetDragDropPayload() ? Registry::EntityRef{} : CapturePrefabDragRoot();
+            ImGui::SetDragDropPayload("SCENE_ENTITIES", &prefabRoot, sizeof(prefabRoot), ImGuiCond_Once);
+            ImGui::TextDisabled("アセットフォルダーへドロップ: プレハブを作成");
             ImGui::Text("%zu 個のオブジェクト", m_SelectedEntities.size());
             ImGui::EndDragDropSource();
         }
@@ -1609,6 +1617,7 @@ void ImGuiManager::DrawHierarchyWindow()
             }
             else if (canRevert && EditorMenus::Item(VectorIcons::Icon::Undo, "保存時の状態に戻す"))
             {
+                folderIndex.InvalidateRoots();
                 RevertEntityToSaved(entity);
             }
             ImGui::EndPopup();
@@ -1757,6 +1766,7 @@ void ImGuiManager::DrawHierarchyWindow()
                 }
                 if (EditorMenus::Item(VectorIcons::Icon::Delete, "フォルダーを削除（中身は上の階層へ）"))
                 {
+                    folderIndex.InvalidateRoots();
                     DeleteOutlinerFolder(folder);
                 }
                 ImGui::EndPopup();
@@ -1776,6 +1786,7 @@ void ImGuiManager::DrawHierarchyWindow()
                     if (!name.empty())
                     {
                         const string parent = slash == string::npos ? string() : folder.substr(0, slash + 1);
+                        folderIndex.InvalidateRoots();
                         RenameOutlinerFolder(folder, parent + name);
                     }
                     renamingFolder.clear();
@@ -1788,21 +1799,8 @@ void ImGuiManager::DrawHierarchyWindow()
             }
             if (open)
             {
-                for (const string& sub : outlinerFolders)
-                {
-                    if (sub.size() > folder.size() + 1 && sub.starts_with(folder + "/") &&
-                        sub.find('/', folder.size() + 1) == string::npos)
-                    {
-                        drawFolder(sub);
-                    }
-                }
-                for (EntityID entity : children[g_kINVALID_ENTITY])
-                {
-                    if (folderOf(entity) == folder)
-                    {
-                        drawEntity(entity);
-                    }
-                }
+                folderIndex.VisitChildFolders(outlinerFolders, folder, drawFolder);
+                folderIndex.VisitRoots(children[g_kINVALID_ENTITY], folder, folderOf, drawEntity);
                 ImGui::TreePop();
             }
             ImGui::PopID();
@@ -1814,13 +1812,7 @@ void ImGuiManager::DrawHierarchyWindow()
                 drawFolder(folder);
             }
         }
-        for (EntityID entity : children[g_kINVALID_ENTITY])
-        {
-            if (folderOf(entity).empty())
-            {
-                drawEntity(entity);
-            }
-        }
+        folderIndex.VisitRoots(children[g_kINVALID_ENTITY], {}, folderOf, drawEntity, false);
     }
     visibleCount = static_cast<int>(visible.size());
     if (clicked != g_kINVALID_ENTITY)
@@ -3144,7 +3136,7 @@ namespace
     uint64_t g_SavedHashRevision = 0;
     constexpr size_t kHashEntitiesPerFrame = 768;
 
-    SaveResult WriteSceneFile(string contents, filesystem::path path, string displayPath)
+    SaveResult WriteSceneFile(string contents, filesystem::path path, string displayPath, bool replaceExisting = true)
     {
         const auto begin = std::chrono::steady_clock::now();
         SaveResult result;
@@ -3152,18 +3144,39 @@ namespace
         std::lock_guard<std::mutex> lock(g_SaveFileMutex);
         error_code error;
         filesystem::path temporary = path;
-        temporary += L".tmp";
+        if (replaceExisting)
+        {
+            temporary += L".tmp";
+        }
+        else
+        {
+            // All calls are under g_SaveFileMutex; don't reuse a stale sibling staging file.
+            static uint64_t nextPrefabSave = 0;
+            temporary = path.parent_path() / (L".prefab-create-" + to_wstring(GetCurrentProcessId()) + L"-" +
+                                               to_wstring(++nextPrefabSave) + L".tmp");
+            if (filesystem::exists(temporary, error) || error)
+            {
+                return result;
+            }
+        }
         {
             ofstream file(temporary, ios::binary | ios::trunc);
-            file.write(contents.data(), static_cast<streamsize>(contents.size()));
             if (!file)
             {
+                return result;
+            }
+            file.write(contents.data(), static_cast<streamsize>(contents.size()));
+            file.close();
+            if (!file)
+            {
+                filesystem::remove(temporary, error);
                 return result;
             }
         }
         // 置き換えは原子的（途中で落ちても古いファイルか新しいファイルのどちらかが残る）。
         // WRITE_THROUGH（ディスクへの物理書き出し待ち）は数百 ms〜秒かかるので使わない
-        if (!MoveFileExW(temporary.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING))
+        const DWORD flags = replaceExisting ? MOVEFILE_REPLACE_EXISTING : 0;
+        if (!MoveFileExW(temporary.c_str(), path.c_str(), flags))
         {
             filesystem::remove(temporary, error);
             return result;
@@ -3273,7 +3286,7 @@ bool ImGuiManager::SaveScene(const filesystem::path& path)
                contents.size());
     }
     m_ScenePath = RelativeToWorkingDirectory(path);
-    g_PendingSave = std::async(std::launch::async, WriteSceneFile, std::move(contents), path, ToUtf8(m_ScenePath));
+    g_PendingSave = std::async(std::launch::async, WriteSceneFile, std::move(contents), path, ToUtf8(m_ScenePath), true);
     // 変更判定の基準は、保存直後から始める分割ハッシュの結果を使う（ここで全エンティティをハッシュしない）。
     // 結果が出るまでは「保存済み」と表示し、その間に編集されたら基準を更新しない（= 未保存 * に戻る）
     g_SavedHashPending = true;
@@ -3549,13 +3562,18 @@ void ImGuiManager::RebuildLoadedEntity(EntityID entity, const Json::Value& recor
 
 bool ImGuiManager::LoadScene(const filesystem::path& path)
 {
+    return LoadSceneWithOutcome(path) == SceneLoadResult::Complete;
+}
+
+ImGuiManager::SceneLoadResult ImGuiManager::LoadSceneWithOutcome(const filesystem::path& path)
+{
     using Clock = std::chrono::steady_clock;
     const auto begin = Clock::now();
     ifstream stream(path, ios::binary);
     if (!stream)
     {
         AddLog("シーンを開けません: %s", ToUtf8(path).c_str());
-        return false;
+        return SceneLoadResult::Rejected;
     }
     Json::Value root;
     Json::CharReaderBuilder reader;
@@ -3565,7 +3583,7 @@ bool ImGuiManager::LoadScene(const filesystem::path& path)
         root.get("format", "").asString() != "DX12Scene" || !root["entities"].isArray())
     {
         AddLog("シーンファイルが不正です: %s %s", ToUtf8(path).c_str(), parseError.c_str());
-        return false;
+        return SceneLoadResult::Rejected;
     }
     if (root.get("version", 0).asInt() > SceneFile::kVersion)
     {
@@ -3577,7 +3595,7 @@ bool ImGuiManager::LoadScene(const filesystem::path& path)
     if (recordCount + CollectSceneEntities().size() > g_kMAX_ENTITIES)
     {
         AddLog("シーンのエンティティ数が上限を超えています");
-        return false;
+        return SceneLoadResult::Rejected;
     }
 
     // 現在のシーンを破棄する前にエンティティ表全体を検証する。ファイル ID が重複していたり
@@ -3592,19 +3610,19 @@ bool ImGuiManager::LoadScene(const filesystem::path& path)
         if (!records[i].isObject())
         {
             AddLog("シーンファイルが不正です: entities[%u] がオブジェクトではありません", i);
-            return false;
+            return SceneLoadResult::Rejected;
         }
         const Json::Value& id = records[i]["id"];
         if (!id.isNull() && !id.isUInt())
         {
             AddLog("シーンファイルが不正です: entities[%u].id が不正です", i);
-            return false;
+            return SceneLoadResult::Rejected;
         }
         const EntityID fileId = id.isUInt() ? id.asUInt() : static_cast<EntityID>(i);
         if (fileId == g_kINVALID_ENTITY || !idMap.emplace(fileId, g_kINVALID_ENTITY).second)
         {
             AddLog("シーンファイルが不正です: entity id %u が無効または重複しています", fileId);
-            return false;
+            return SceneLoadResult::Rejected;
         }
         fileIds.push_back(fileId);
     }
@@ -3628,11 +3646,29 @@ bool ImGuiManager::LoadScene(const filesystem::path& path)
     if (!DestroySceneEntities())
     {
         ModelManager::EndStaticModelPrefetch();
-        return false;
+        return SceneLoadResult::Rejected;
     }
     // 旧シーンの破棄後は、復元が途中で失敗しても Ctrl+S で元のファイルを上書きしない。
     m_ScenePath.clear();
     const auto released = Clock::now();
+    const auto markPartialSceneUnsaved = [] {
+        m_SceneTracking = SceneTrackingAllowed();
+        g_BaselineValid = false;
+        g_BaselineStale = false;
+        g_EntityHashes.clear();
+        g_BaselineHashes.clear();
+        g_BaselineBodies.clear();
+        g_SavedHashPending = false;
+        m_SceneSavedHash = 0;
+        // Mark unsaved immediately, even before the first incremental hash of the session.
+        if (m_SceneCurrentHash == 0)
+        {
+            m_SceneCurrentHash = 1;
+        }
+        m_SceneSettleUntil = 0.0;
+        m_SceneNextHashTime = 0.0;
+        EditorQol::OnSceneChanged();
+    };
 
     // 1回目：ID を確保（カメラの追従対象やタイムラインの参照を付け替えるため）
     for (EntityID fileId : fileIds)
@@ -3675,15 +3711,10 @@ bool ImGuiManager::LoadScene(const filesystem::path& path)
                 World::DestroyEntity(Entity(idMap.at(fileIds[j])));
             }
             ModelManager::EndStaticModelPrefetch();
-            g_BaselineValid = false;
-            g_BaselineBodies.clear();
-            g_SavedHashPending = false;
-            m_SceneSavedHash = 0;
-            m_SceneSettleUntil = 0.0;
-            m_SceneNextHashTime = 0.0;
-            EditorQol::OnSceneChanged();
-            AddLog("シーン復元中の GPU 同期に失敗しました。元のシーンは上書きしません");
-            return false;
+            markPartialSceneUnsaved();
+            AddLog("シーン復元中の GPU 同期に失敗しました（復元 %u/%u）。保存する場合は別名で保存してください",
+                   restored, recordCount);
+            return SceneLoadResult::Partial;
         }
         World::DestroyEntity(Entity(entity));
         idMap.at(fileIds[i]) = g_kINVALID_ENTITY;
@@ -3704,16 +3735,32 @@ bool ImGuiManager::LoadScene(const filesystem::path& path)
         physics->ResetSimulation();
     }
     MaterialManager::NotifyAssignmentsChanged();
-    m_ScenePath = RelativeToWorkingDirectory(path);
-    BeginSceneBaseline(3.0);
-    SaveProjectSettings();
+    const bool complete = restored == recordCount;
+    if (complete)
+    {
+        m_ScenePath = RelativeToWorkingDirectory(path);
+        BeginSceneBaseline(3.0);
+        SaveProjectSettings();
+    }
+    else
+    {
+        markPartialSceneUnsaved();
+    }
     root.clear();
     const auto end = Clock::now();
     const auto ms = [](Clock::time_point a, Clock::time_point b) {
         return std::chrono::duration<double, std::milli>(b - a).count();
     };
-    AddLog("シーンを開きました: %s（復元 %u/%u・合計 %.1f ms）", ToUtf8(m_ScenePath).c_str(), restored, recordCount,
-           ms(begin, end));
+    if (complete)
+    {
+        AddLog("シーンを開きました: %s（復元 %u/%u・合計 %.1f ms）", ToUtf8(m_ScenePath).c_str(), restored,
+               recordCount, ms(begin, end));
+    }
+    else
+    {
+        AddLog("シーンを一部だけ復元しました: %s（%u/%u）。保存する場合は別名で保存してください",
+               ToUtf8(path).c_str(), restored, recordCount);
+    }
     AddLog("シーン切替 (ms): 読込 %.1f・検証/先読み %.1f・同期/破棄 %.1f・復元 %.1f・後処理 %.1f・フェンス増分 %llu",
            ms(begin, parsed), ms(parsed, beforeRelease), ms(beforeRelease, released), ms(released, rebuilt),
            ms(rebuilt, end), GraphicsDevice::GetIdleSignalCount() - firstIdleSignal);
@@ -3725,7 +3772,7 @@ bool ImGuiManager::LoadScene(const filesystem::path& path)
                          ms(beforeRelease, released), ms(released, rebuilt), ms(rebuilt, end), ms(begin, end),
                          GraphicsDevice::GetIdleSignalCount() - firstIdleSignal);
     }
-    return true;
+    return complete ? SceneLoadResult::Complete : SceneLoadResult::Partial;
 }
 
 // 新規シーン：Unityと同じく「Main Camera」と平行光源（太陽）だけを置く
@@ -4190,7 +4237,7 @@ EntityID ImGuiManager::GetPrefabRoot(EntityID entity)
     return g_kINVALID_ENTITY;
 }
 
-bool ImGuiManager::SavePrefabAsset(EntityID root, const filesystem::path& path)
+bool ImGuiManager::SavePrefabAsset(EntityID root, const filesystem::path& path, bool createOnly)
 {
     if (!SceneHierarchy::HasTransform(root) || !IsInsideAssetRoot(path))
     {
@@ -4199,6 +4246,15 @@ bool ImGuiManager::SavePrefabAsset(EntityID root, const filesystem::path& path)
     FinalizeUndoCaptureIfIdle(true);
     SceneHierarchy::Update();
     const auto entities = EntityHierarchy::WithDescendants({root}, SceneHierarchy::Entities(), SceneHierarchy::Parent);
+    if (createOnly &&
+        (GetPrefabRoot(root) != g_kINVALID_ENTITY || std::any_of(entities.begin(), entities.end(), [](EntityID entity) {
+             return ComponentManager::HasComponent<NameComponent>(entity) &&
+                    !ComponentManager::GetComponentUnchecked<NameComponent>(entity).PrefabAssetPath.empty();
+         })))
+    {
+        AddLog("プレハブ作成中止: 既存のプレハブへのリンクは変更しません");
+        return false;
+    }
     const string source = MakeRelativeAssetPath(path);
     unordered_map<EntityID, EntityID> fileIds{{root, 0}};
     unordered_set<EntityID> used{0};
@@ -4252,7 +4308,7 @@ bool ImGuiManager::SavePrefabAsset(EntityID root, const filesystem::path& path)
     }
     Json::StreamWriterBuilder writer;
     writer["indentation"] = "  ";
-    const auto result = WriteSceneFile(Json::writeString(writer, prefab), path, source);
+    const auto result = WriteSceneFile(Json::writeString(writer, prefab), path, source, !createOnly);
     if (!result.Success)
     {
         AddLog("プレハブを書き込めません: %s", source.c_str());
@@ -4271,19 +4327,22 @@ bool ImGuiManager::SavePrefabAsset(EntityID root, const filesystem::path& path)
         name.PrefabLocalId = fileIds.at(entity);
         name.IsPrefabRoot = entity == root;
     }
-    // Apply to other linked instances while retaining their placement in the scene.
-    vector<EntityID> instances;
-    for (EntityID entity : SceneHierarchy::Entities())
+    if (!createOnly)
     {
-        if (entity != root && GetPrefabRoot(entity) == entity &&
-            ComponentManager::GetComponentUnchecked<NameComponent>(entity).PrefabAssetPath == source)
+        // Apply to other linked instances while retaining their placement in the scene.
+        vector<EntityID> instances;
+        for (EntityID entity : SceneHierarchy::Entities())
         {
-            instances.push_back(entity);
+            if (entity != root && GetPrefabRoot(entity) == entity &&
+                ComponentManager::GetComponentUnchecked<NameComponent>(entity).PrefabAssetPath == source)
+            {
+                instances.push_back(entity);
+            }
         }
-    }
-    for (EntityID instance : instances)
-    {
-        LoadPrefabInstance(path, instance, nullptr, nullptr, &before);
+        for (EntityID instance : instances)
+        {
+            LoadPrefabInstance(path, instance, nullptr, nullptr, &before);
+        }
     }
     PushUndoGroup(before);
     SelectEntity(root);
@@ -4494,6 +4553,12 @@ bool ImGuiManager::DrawPrefabInspector()
     }
     // 「選択からプレハブを作成」はインスペクター見出しの操作メニュー（⋯）へ移した
     return false;
+}
+
+Registry::EntityRef ImGuiManager::CapturePrefabDragRoot()
+{
+    const auto roots = EntityHierarchy::SelectionRoots(m_SelectedEntities, SceneHierarchy::Parent);
+    return roots.size() == 1 ? Registry::GetEntityRef(roots.front()) : Registry::EntityRef{};
 }
 
 bool ImGuiManager::CanCreatePrefabFromSelection()

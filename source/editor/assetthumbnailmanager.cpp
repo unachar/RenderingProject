@@ -3,6 +3,7 @@
 #include "materialmanager.h"
 #include "texturemanager.h"
 #include "graphicsdevice.h"
+#include "graphicslog.h"
 #include "frameconstants.h"
 #include <chrono>
 #include <unordered_set>
@@ -49,6 +50,7 @@ namespace
     std::future<ThumbnailPrepared> preparation;
     std::optional<ThumbnailTicket> active;
     std::optional<ThumbnailPrepared> prepared;
+    bool preparingGpuPreview = false;
     uint64_t frame = 0;
     UINT previousSize = 128;
     uint64_t cacheHits = 0;
@@ -344,7 +346,7 @@ namespace
             return;
         }
         const auto type = MaterialManager::Registry().TypeOf(handle);
-        if (type == AssetType::Mesh && path.parent_path() != entry.Path.parent_path())
+        if ((type == AssetType::Mesh || type == AssetType::Prefab) && path.parent_path() != entry.Path.parent_path())
         {
             changed = true;
         }
@@ -449,6 +451,29 @@ uint64_t AssetThumbnailManager::LastCacheKey(AssetHandle guid)
 {
     const auto found = entries.find(guid);
     return found == entries.end() ? 0 : found->second.CacheKey;
+}
+
+void AssetThumbnailManager::LogValidationState(AssetHandle guid)
+{
+    const auto& registry = MaterialManager::Registry();
+    const auto resolved = registry.Resolve(guid).filename().string();
+    const auto entry = entries.find(guid);
+    const auto* record = cache.Find(guid);
+    const auto activeGuid = active ? FormatAssetHandle(active->Handle) : "-";
+    const char* stageName = active ? preparingGpuPreview ? "gpu-preview" : "asset-data" : "none";
+    const char* worker = prepared ? "prepared"
+                         : !preparation.valid() ? "idle"
+                         : preparation.wait_for(std::chrono::seconds(0)) == std::future_status::ready ? "result"
+                                                                                                    : "running";
+    WriteGraphicsLog(
+        "Thumbnail validation queue: guid=%s type=%u source=%s state=%d priority=%d retry=%llu cacheKey=%llu "
+        "frame=%llu active=%s activeStage=%s worker=%s entries=%zu descriptors=%u generations=%u memory=%llu/%llu\n",
+        FormatAssetHandle(guid).c_str(), static_cast<unsigned>(registry.TypeOf(guid)),
+        resolved.empty() ? "<unresolved>" : resolved.c_str(),
+        record ? static_cast<int>(record->State) : -1, record ? static_cast<int>(record->Priority) : -1,
+        record ? record->NextAttemptFrame : 0ull, entry != entries.end() ? entry->second.CacheKey : 0ull, frame,
+        activeGuid.c_str(), stageName, worker, entries.size(), EditorDescriptors::Available(), settings.MaxGenerationsPerFrame,
+        MemoryBytes(), settings.MemoryBudget);
 }
 
 ThumbnailHandle AssetThumbnailManager::Request(AssetHandle guid, ThumbnailPriority priority)
@@ -731,6 +756,7 @@ void AssetThumbnailManager::ProcessGenerationBudget()
                     return;
                 }
                 // Descriptor allocation stays on the UI thread; driver preparation does not.
+                preparingGpuPreview = true;
                 preparation = std::async(std::launch::async, [input = std::move(*prepared)]() mutable {
                     return ThumbnailRenderer::PreparePreview(std::move(input));
                 });
@@ -794,6 +820,7 @@ void AssetThumbnailManager::ProcessGenerationBudget()
             return;
         }
         active = next;
+        preparingGpuPreview = false;
         auto input = MakeInput(next->Handle);
         preparation = std::async(std::launch::async, [input = std::move(input)]() mutable {
             return ThumbnailRenderer::Prepare(std::move(input));

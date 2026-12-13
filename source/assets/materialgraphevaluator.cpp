@@ -1411,6 +1411,7 @@ namespace MaterialGraphEval
                 const float frame = std::clamp(std::floor(Input(node, 3, depth).V[0]), 0.0f, columns * rows - 1);
                 result.V[0] = (uv.V[0] + std::fmod(frame, columns)) / columns;
                 result.V[1] = (uv.V[1] + std::floor(frame / columns)) / rows;
+                result.N = 2;
                 break;
             }
             case Kind::DissolveEdge: {
@@ -1418,6 +1419,7 @@ namespace MaterialGraphEval
                 const float width = (std::max)(Input(node, 2, depth).V[0], 1e-5f);
                 result.V[0] = delta >= 0 ? 1.0f : 0.0f;
                 result.V[1] = result.V[0] * (1 - std::clamp(delta / width, 0.0f, 1.0f));
+                result.N = 2;
                 break;
             }
             case Kind::AtlasFrameBlend: {
@@ -1428,6 +1430,7 @@ namespace MaterialGraphEval
                 result.V[0] = current;
                 result.V[1] = current + 1 < count ? current + 1 : 0;
                 result.V[2] = wrapped - current;
+                result.N = 3;
                 break;
             }
             case Kind::DisplacementMapping: {
@@ -1492,6 +1495,7 @@ namespace MaterialGraphEval
                 break;
             }
             case Kind::ParticleAttribute:
+                result.N = 4;
                 std::copy(m_Context.ParticleAttributes.begin(), m_Context.ParticleAttributes.end(), result.V);
                 break;
             case Kind::DepthFade:
@@ -1513,6 +1517,7 @@ namespace MaterialGraphEval
                 result.V[0] = xy.V[0];
                 result.V[1] = xy.V[1];
                 result.V[2] = std::sqrt((std::max)(0.0f, 1 - xy.V[0] * xy.V[0] - xy.V[1] * xy.V[1]));
+                result.N = 3;
                 break;
             }
             case Kind::PingPong: {
@@ -1973,7 +1978,8 @@ namespace MaterialGraphEval
                 return result;
             }
             default:
-                return result;
+                break;
         }
+        return result;
     }
 } // namespace MaterialGraphEval

@@ -20,11 +20,15 @@ namespace
     std::vector<AssetHandle> handles;
     MaterialAssetData material;
     AssetHandle surface = 0, texture = 0, mesh = 0, broken = 0;
+    AssetHandle prefab = 0, prefabModel = 0, emptyPrefab = 0;
+    uint64_t prefabRevision = 0, prefabHash = 0;
+    uint64_t prefabModelRevision = 0, prefabModelHash = 0;
     uint64_t materialRevision = 0;
     uint64_t colorHash = 0;
     uint64_t cacheHits = 0;
     unsigned int stage = 0, failures = 0;
     bool complete = false;
+    bool prefabTimedOut = false;
     size_t entityCount = 0;
     UINT renderedBuffer = 0;
     XMFLOAT2 surfaceCell{};
@@ -107,6 +111,85 @@ namespace
         return hash;
     }
 
+    bool MakePrefabFixture(const std::filesystem::path& path, int primitive = 0, bool imported = false)
+    {
+        std::ofstream stream(path, std::ios::binary | std::ios::trunc);
+        stream << R"({"format":"DX12Prefab","version":1,"root":0,"entities":[
+            {"id":0,"transform":{"parent":-1,"position":[100,0,0],"rotation":[0,0,0],"scale":[1,1,1]}},
+            {"id":1,"transform":{"parent":0,"position":[100,0,0],"rotation":[0,0,0],"scale":[1,1,1]}})";
+        if (primitive != 0 || imported)
+        {
+            stream << R"(,{"id":2,"transform":{"parent":1,"position":[102,1,0],"rotation":[0,0.45,0],"scale":[2,1,1]},)";
+            if (imported)
+            {
+                stream << R"("staticModel":{"path":"Offset.obj","convert":true}})";
+            }
+            else
+            {
+                stream << R"("mesh":{"primitive":)" << primitive
+                       << R"(,"primitiveColor":4,"primitiveWidth":2,"primitiveHeight":1.3,"primitiveDepth":0.8}})";
+            }
+        }
+        stream << "]}";
+        stream.close();
+        return !stream.fail();
+    }
+
+    bool HasPreviewGeometry(const ThumbnailHandle& thumbnail)
+    {
+        RenderCapture::TextureData pixels;
+        if (!thumbnail.Image || !RenderCapture::ReadTexture(thumbnail.Image->Resource.Get(), pixels))
+        {
+            return false;
+        }
+        const bool hdr = pixels.Format == DXGI_FORMAT_R16G16B16A16_FLOAT;
+        const UINT stride = hdr ? 8u : 4u;
+        if ((!hdr && pixels.Format != DXGI_FORMAT_R8G8B8A8_UNORM) || pixels.Bytes.size() < stride)
+        {
+            return false;
+        }
+        const auto* background = pixels.Bytes.data();
+        const auto channel = [hdr](const uint8_t* pixel, UINT i) {
+            if (!hdr)
+            {
+                return pixel[i] / 255.0f;
+            }
+            uint16_t half;
+            std::memcpy(&half, pixel + i * sizeof(half), sizeof(half));
+            return RenderCapture::HalfToFloat(half);
+        };
+        size_t changedPixels = 0;
+        for (UINT y = 0; y < pixels.Height; ++y)
+        {
+            const auto* row = pixels.Bytes.data() + y * pixels.RowPitch;
+            for (UINT x = 0; x < pixels.Width; ++x)
+            {
+                const auto* rgb = row + x * stride;
+                changedPixels += std::abs(channel(rgb, 0) - channel(background, 0)) +
+                                     std::abs(channel(rgb, 1) - channel(background, 1)) +
+                                     std::abs(channel(rgb, 2) - channel(background, 2)) > 0.09f;
+            }
+        }
+        return changedPixels > 64;
+    }
+
+    bool PrefabOnlyValidation()
+    {
+        char value[8]{};
+        return GetEnvironmentVariableA("DX12_THUMBNAIL_TEST", value, sizeof(value)) > 0 && atoi(value) == 2;
+    }
+
+    void SetupPrefabFixtures()
+    {
+        Check(MakePrefabFixture(root / "ChildPrimitive.prefab", static_cast<int>(ObjectType::CUBE)),
+              "write child-only primitive prefab");
+        prefab = Register(root / "ChildPrimitive.prefab");
+        Check(MakePrefabFixture(root / "ChildModel.prefab", 0, true), "write child-only imported mesh prefab");
+        prefabModel = Register(root / "ChildModel.prefab");
+        Check(MakePrefabFixture(root / "EmptyGroup.prefab"), "write meshless prefab");
+        emptyPrefab = Register(root / "EmptyGroup.prefab");
+    }
+
     void CaptureBrowser()
     {
         RenderCapture::TextureData pixels;
@@ -131,6 +214,85 @@ namespace
                                                L"build/thumbnail-tests/browser.png")),
               "capture browser grid");
     }
+
+    void CheckOnlyPrefabThumbnails(uint64_t frame)
+    {
+        using Clock = std::chrono::steady_clock;
+        const auto now = Clock::now();
+        static auto stageStart = now;
+        static auto nextTrace = now;
+        const auto primitive = AssetThumbnailManager::Request(prefab);
+        const auto model = AssetThumbnailManager::Request(prefabModel);
+        const auto empty = AssetThumbnailManager::Request(emptyPrefab);
+        // A hidden test can execute hundreds of frames before the driver finishes a cold PSO.
+        const double seconds = std::chrono::duration<double>(now - stageStart).count();
+        if (now >= nextTrace)
+        {
+            WriteGraphicsLog("Thumbnail validation prefab: stage=%u frame=%llu elapsed=%.2fs cells=%u "
+                             "primitive=%u/%llu model=%u/%llu empty=%u/%llu (state/revision)\n",
+                             stage, frame, seconds, visibleCells,
+                             static_cast<unsigned>(primitive.State), primitive.Revision,
+                             static_cast<unsigned>(model.State), model.Revision,
+                             static_cast<unsigned>(empty.State), empty.Revision);
+            for (const auto guid : {prefab, prefabModel, emptyPrefab})
+            {
+                AssetThumbnailManager::LogValidationState(guid);
+            }
+            nextTrace = now + std::chrono::seconds(5);
+        }
+        if (seconds > 120.0)
+        {
+            prefabTimedOut = true;
+            complete = true;
+            return;
+        }
+        const auto finished = [](const ThumbnailHandle& item) {
+            return item.State == ThumbnailState::Ready || item.State == ThumbnailState::Failed;
+        };
+        if (!finished(primitive) || !finished(model) || !finished(empty))
+        {
+            return;
+        }
+        if (stage == 0)
+        {
+            const bool visiblePrimitive = HasPreviewGeometry(primitive);
+            const bool visibleModel = HasPreviewGeometry(model);
+            Check(visiblePrimitive, "child-only prefab renders transformed primitive geometry");
+            Check(visibleModel, "child-only prefab renders referenced model geometry");
+            Check(empty.State == ThumbnailState::Failed, "meshless prefab uses icon fallback");
+            Check(Registry::GetEntities().size() == entityCount, "prefab previews create no world entities");
+            if (!visiblePrimitive || !visibleModel)
+            {
+                complete = true;
+                return;
+            }
+            Check(RenderCapture::SaveTexturePng(primitive.Image->Resource.Get(), L"build/thumbnail-tests/prefab.png"),
+                  "capture prefab thumbnail");
+            Check(RenderCapture::SaveTexturePng(model.Image->Resource.Get(), L"build/thumbnail-tests/prefab-model.png"),
+                  "capture prefab model thumbnail");
+            CaptureBrowser();
+            prefabHash = HashImage(primitive);
+            prefabRevision = primitive.Revision;
+            prefabModelHash = HashImage(model);
+            prefabModelRevision = model.Revision;
+            Check(MakePrefabFixture(root / "ChildPrimitive.prefab", static_cast<int>(ObjectType::SPHERE)),
+                  "edit saved prefab geometry");
+            std::ofstream(root / "Offset.obj", std::ios::trunc)
+                << "v 99 -1 0\nv 101 -1 0\nv 102 1 0\nv 99 1 0\nf 1 2 3\nf 1 3 4\nf 3 2 1\nf 4 3 1\n";
+            ++stage;
+            stageStart = Clock::now();
+            nextTrace = stageStart;
+            return;
+        }
+        if (primitive.Revision == prefabRevision || model.Revision == prefabModelRevision)
+        {
+            return;
+        }
+        Check(HashImage(primitive) != prefabHash && HasPreviewGeometry(primitive), "prefab file edit refreshes thumbnail");
+        Check(HashImage(model) != prefabModelHash && HasPreviewGeometry(model), "linked model edit refreshes prefab thumbnail");
+        Check(Registry::GetEntities().size() == entityCount, "refresh leaves the live scene untouched");
+        complete = true;
+    }
 }
 
 bool ThumbnailValidation::Enabled()
@@ -150,7 +312,7 @@ void ThumbnailValidation::BeforeFrame(uint64_t frame)
     renderedBuffer = GraphicsDevice::GetFrameIndex();
     if (frame != 0)
     {
-        if (stage == 0)
+        if (stage == 0 && !PrefabOnlyValidation())
         {
             // Keep the reuse fixture resident while asynchronous driver work is pending.
             TextureManager::TouchTexture(existingTextureIndex);
@@ -161,6 +323,16 @@ void ThumbnailValidation::BeforeFrame(uint64_t frame)
     std::filesystem::create_directories(root);
     std::filesystem::create_directories("build/thumbnail-tests");
     entityCount = Registry::GetEntities().size();
+    if (PrefabOnlyValidation())
+    {
+        files.push_back(root / "Offset.obj");
+        std::ofstream(root / "Offset.obj")
+            << "v 99 -1 0\nv 101 -1 0\nv 100 1 0\nv 100 0 2\nf 1 3 2\nf 1 2 4\nf 2 3 4\nf 3 1 4\n";
+        SetupPrefabFixtures();
+        RenderProfiler::SetWindowVisible(false);
+        ImGuiManager::SetAssetBrowserDirectory(root, true);
+        return;
+    }
     for (const auto& name : {"Wide.png", "Square.jpg", "Square.dds", "Tall.tga"})
     {
         const auto path = root / name;
@@ -192,6 +364,7 @@ void ThumbnailValidation::BeforeFrame(uint64_t frame)
     std::ofstream(root / "Shared.mtl") << "newmtl Red\nKd 0.9 0.1 0.1\nnewmtl Blue\nKd 0.1 0.1 0.9\n";
     files.push_back(root / "Shared.mtl");
     mesh = Register(root / "Offset.obj");
+    SetupPrefabFixtures();
     std::ofstream(root / "Broken.png") << "invalid image";
     broken = Register(root / "Broken.png");
     RenderProfiler::SetWindowVisible(false);
@@ -211,6 +384,11 @@ void ThumbnailValidation::AfterFrame(uint64_t frame)
     {
         return;
     }
+    if (PrefabOnlyValidation())
+    {
+        CheckOnlyPrefabThumbnails(frame);
+        return;
+    }
     const auto thumbnail = AssetThumbnailManager::Request(surface, ThumbnailPriority::Selected);
     if (stage == 0)
     {
@@ -226,7 +404,7 @@ void ThumbnailValidation::AfterFrame(uint64_t frame)
         for (auto handle : handles)
         {
             const auto item = AssetThumbnailManager::Request(handle);
-            if (handle == broken)
+            if (handle == broken || handle == emptyPrefab)
             {
                 ready = ready && item.State == ThumbnailState::Failed;
             }
@@ -252,6 +430,18 @@ void ThumbnailValidation::AfterFrame(uint64_t frame)
               "loaded texture resource and SRV reused");
         const auto meshThumbnail = AssetThumbnailManager::Request(mesh);
         Check(HashImage(meshThumbnail) != 0, "offset mesh renders with camera fit");
+        const auto prefabThumbnail = AssetThumbnailManager::Request(prefab);
+        const auto modelPrefabThumbnail = AssetThumbnailManager::Request(prefabModel);
+        Check(HasPreviewGeometry(prefabThumbnail), "child-only prefab renders transformed primitive geometry");
+        Check(HasPreviewGeometry(modelPrefabThumbnail), "child-only prefab renders referenced model geometry");
+        Check(AssetThumbnailManager::Request(emptyPrefab).State == ThumbnailState::Failed,
+              "meshless prefab uses icon fallback");
+        prefabHash = HashImage(prefabThumbnail);
+        prefabRevision = prefabThumbnail.Revision;
+        if (prefabThumbnail.Image)
+        {
+            RenderCapture::SaveTexturePng(prefabThumbnail.Image->Resource.Get(), L"build/thumbnail-tests/prefab.png");
+        }
         RenderCapture::SaveTexturePng(thumbnail.Image->Resource.Get(), L"build/thumbnail-tests/material.png");
         RenderCapture::SaveTexturePng(meshThumbnail.Image->Resource.Get(), L"build/thumbnail-tests/mesh.png");
         CaptureBrowser();
@@ -346,16 +536,22 @@ void ThumbnailValidation::AfterFrame(uint64_t frame)
         colorHash = HashImage(model);
         materialRevision = model.Revision;
         std::ofstream(root / "Shared.mtl") << "newmtl Red\nKd 0.1 0.9 0.1\nnewmtl Blue\nKd 0.9 0.8 0.1\n";
+        Check(MakePrefabFixture(root / "ChildPrimitive.prefab", static_cast<int>(ObjectType::SPHERE)),
+              "edit saved prefab geometry");
         ++stage;
     }
     else if (stage == 5)
     {
         const auto model = AssetThumbnailManager::Request(mesh);
-        if (model.State != ThumbnailState::Ready || model.Revision == materialRevision)
+        const auto changedPrefab = AssetThumbnailManager::Request(prefab);
+        if (model.State != ThumbnailState::Ready || model.Revision == materialRevision ||
+            changedPrefab.State != ThumbnailState::Ready || changedPrefab.Revision == prefabRevision)
         {
             return;
         }
         Check(HashImage(model) != colorHash, "actual external MTL change invalidates mesh");
+        Check(HashImage(changedPrefab) != prefabHash && HasPreviewGeometry(changedPrefab),
+              "prefab geometry edit invalidates thumbnail");
         ++stage;
     }
     else if (stage == 6 && inputStep >= 2 && surfaceSelected)
@@ -482,7 +678,11 @@ bool ThumbnailValidation::Finish()
                              static_cast<unsigned int>(thumbnail.State));
         }
     }
-    Check(complete, "all thumbnail stages completed");
+    if (prefabTimedOut)
+    {
+        Check(false, "prefab preview fixture timed out");
+    }
+    Check(complete && !prefabTimedOut, "all thumbnail stages completed");
     WriteGraphicsLog("Thumbnail validation failures = %u\n", failures);
     for (auto handle : handles)
     {

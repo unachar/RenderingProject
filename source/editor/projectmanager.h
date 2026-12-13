@@ -17,7 +17,7 @@ class ProjectManager final
 {
     struct RuntimeSnapshot
     {
-        EntityID Entity = g_kINVALID_ENTITY;
+        Registry::EntityRef Owner{};
         bool HasTransform = false;
         TransformComponent Transform{};
         bool HasAnimation = false;
@@ -41,7 +41,7 @@ class ProjectManager final
     inline static uint64_t s_PlaySession = 0;
     inline static DayNightCycle::Settings s_EditorDayNight{};
     inline static vector<LocalHeightFogVolume> s_EditorFog{};
-    inline static EntityID s_RestoreMainCamera = g_kINVALID_ENTITY; // PlayWithCamera の前のメインゲームカメラ
+    inline static Registry::EntityRef s_RestoreMainCamera{}; // PlayWithCamera の前のメインゲームカメラ
     inline static bool s_RestoreMainCameraPending = false;
     // UE の Simulate（ゲームカメラに切り替えず、エディターカメラのまま実行）
     inline static bool s_Simulating = false;

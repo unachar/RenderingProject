@@ -35,7 +35,7 @@ void ProjectManager::CaptureRuntimeState()
         }
 
         RuntimeSnapshot snapshot{};
-        snapshot.Entity = entity;
+        snapshot.Owner = Registry::GetEntityRef(entity);
         snapshot.HasTransform = ComponentManager::HasComponent<TransformComponent>(entity);
         if (snapshot.HasTransform)
         {
@@ -86,38 +86,40 @@ void ProjectManager::RestoreRuntimeState()
     LocalHeightFog::GetMutableVolumes() = s_EditorFog;
     for (const RuntimeSnapshot& snapshot : s_RuntimeSnapshots)
     {
-        if (!Registry::IsAlive(snapshot.Entity))
+        // A script can destroy an entity during Play, returning its ID to the free list.
+        if (!Registry::IsCurrent(snapshot.Owner))
         {
             continue;
         }
-        if (snapshot.HasTransform && ComponentManager::HasComponent<TransformComponent>(snapshot.Entity))
+        const EntityID entity = snapshot.Owner.Id;
+        if (snapshot.HasTransform && ComponentManager::HasComponent<TransformComponent>(entity))
         {
             auto restored = snapshot.Transform;
             restored.IsDirty = true;
-            ComponentManager::GetComponentUnchecked<TransformComponent>(snapshot.Entity) = restored;
+            ComponentManager::GetComponentUnchecked<TransformComponent>(entity) = restored;
         }
-        if (snapshot.HasProceduralMotion && ComponentManager::HasComponent<ProceduralMotionComponent>(snapshot.Entity))
+        if (snapshot.HasProceduralMotion && ComponentManager::HasComponent<ProceduralMotionComponent>(entity))
         {
-            ComponentManager::GetComponentUnchecked<ProceduralMotionComponent>(snapshot.Entity) =
+            ComponentManager::GetComponentUnchecked<ProceduralMotionComponent>(entity) =
                 snapshot.ProceduralMotion;
         }
         else if (!snapshot.HasProceduralMotion &&
-                 ComponentManager::HasComponent<ProceduralMotionComponent>(snapshot.Entity))
+                 ComponentManager::HasComponent<ProceduralMotionComponent>(entity))
         {
-            ComponentManager::RemoveComponent(snapshot.Entity, ComponentType::PROCEDURAL_MOTION);
+            ComponentManager::RemoveComponent(entity, ComponentType::PROCEDURAL_MOTION);
         }
-        if (snapshot.HasLight && ComponentManager::HasComponent<LightComponent>(snapshot.Entity))
+        if (snapshot.HasLight && ComponentManager::HasComponent<LightComponent>(entity))
         {
-            ComponentManager::GetComponentUnchecked<LightComponent>(snapshot.Entity) = snapshot.Light;
+            ComponentManager::GetComponentUnchecked<LightComponent>(entity) = snapshot.Light;
         }
-        if (snapshot.HasMaterial && ComponentManager::HasComponent<MaterialComponent>(snapshot.Entity))
+        if (snapshot.HasMaterial && ComponentManager::HasComponent<MaterialComponent>(entity))
         {
-            ComponentManager::GetComponentUnchecked<MaterialComponent>(snapshot.Entity) = snapshot.Material;
-            GpuSceneChanges::Notify(snapshot.Entity, GpuSceneDirtyFlags::Material);
+            ComponentManager::GetComponentUnchecked<MaterialComponent>(entity) = snapshot.Material;
+            GpuSceneChanges::Notify(entity, GpuSceneDirtyFlags::Material);
         }
-        if (snapshot.HasAnimation && ComponentManager::HasComponent<AnimationModelComponent>(snapshot.Entity))
+        if (snapshot.HasAnimation && ComponentManager::HasComponent<AnimationModelComponent>(entity))
         {
-            ComponentManager::GetComponentUnchecked<AnimationModelComponent>(snapshot.Entity) = snapshot.Animation;
+            ComponentManager::GetComponentUnchecked<AnimationModelComponent>(entity) = snapshot.Animation;
             AnimationModelResource* model = ModelManager::GetAnimModel(snapshot.Animation.ModelId);
             if (!model)
             {
@@ -158,17 +160,17 @@ void ProjectManager::RestoreRuntimeState()
                 model->ResetBoneMatricesToBindPose();
             }
         }
-        if (snapshot.HasCamera && ComponentManager::HasComponent<CameraComponent>(snapshot.Entity))
+        if (snapshot.HasCamera && ComponentManager::HasComponent<CameraComponent>(entity))
         {
-            ComponentManager::GetComponentUnchecked<CameraComponent>(snapshot.Entity) = snapshot.Camera;
+            ComponentManager::GetComponentUnchecked<CameraComponent>(entity) = snapshot.Camera;
         }
-        if (snapshot.HasPostProcess && ComponentManager::HasComponent<PostProcessComponent>(snapshot.Entity))
+        if (snapshot.HasPostProcess && ComponentManager::HasComponent<PostProcessComponent>(entity))
         {
-            ComponentManager::GetComponentUnchecked<PostProcessComponent>(snapshot.Entity) = snapshot.PostProcess;
+            ComponentManager::GetComponentUnchecked<PostProcessComponent>(entity) = snapshot.PostProcess;
         }
-        if (snapshot.HasTimeline && ComponentManager::HasComponent<TimelineComponent>(snapshot.Entity))
+        if (snapshot.HasTimeline && ComponentManager::HasComponent<TimelineComponent>(entity))
         {
-            ComponentManager::GetComponentUnchecked<TimelineComponent>(snapshot.Entity) = snapshot.Timeline;
+            ComponentManager::GetComponentUnchecked<TimelineComponent>(entity) = snapshot.Timeline;
         }
     }
     s_RuntimeSnapshots.clear();
@@ -220,11 +222,11 @@ void ProjectManager::Stop()
     {
         // PlayWithCamera で切り替えたメインゲームカメラを戻す（InputComponent の有効状態も戻る）
         s_RestoreMainCameraPending = false;
-        if (s_RestoreMainCamera != g_kINVALID_ENTITY && Registry::IsAlive(s_RestoreMainCamera))
+        if (Registry::IsCurrent(s_RestoreMainCamera))
         {
-            Camera::SetMainGameCamera(s_RestoreMainCamera);
+            Camera::SetMainGameCamera(s_RestoreMainCamera.Id);
         }
-        s_RestoreMainCamera = g_kINVALID_ENTITY;
+        s_RestoreMainCamera = {};
     }
     Camera::NotifyCut();
     s_State = ProjectPlayState::Edit;
@@ -298,7 +300,7 @@ void ProjectManager::PlayWithCamera(EntityID cameraEntity)
     {
         return;
     }
-    s_RestoreMainCamera = Camera::GetGameCameraEntity();
+    s_RestoreMainCamera = Registry::GetEntityRef(Camera::GetGameCameraEntity());
     s_RestoreMainCameraPending = true;
     Play(); // CameraComponent（IsGameCamera / IsMainGameCamera）はここで記録され、停止で戻る
     Camera::SetMainGameCamera(cameraEntity);

@@ -196,6 +196,7 @@ class StaticModelResource
     // CPU だけの読み込み（Assimp / PMX → 最適化・LOD・輪郭線・テクスチャ探索）。GPU とテクスチャマネージャーに触れない。
     // ワーカースレッドから呼べる（事前ベイク）
     static bool ImportCpu(const char* fileName, bool isConvert, StaticMeshBake::Model& model, std::string& error);
+    static bool ImportPlacementMesh(const char* fileName, bool isConvert, StaticMeshBake::Model& model);
     bool ApplyMeshShadingOverridePartIds(ID3D12Device* device, const vector<int>& overridePartIds);
     void Uninit();
 

@@ -6,6 +6,7 @@
 #include "physicssystem.h"
 #include "systemmanager.h"
 #include "scripting/unablueprint.h"
+#include <atomic>
 #include <chrono>
 #include <cctype>
 #include <fstream>
@@ -27,8 +28,23 @@ namespace
         return entry;
     }
 
+    // Script callbacks can remove the current component or move it to a different dense slot.
+    // Hold the runtime by value across VM calls; never use a borrowed component after a call.
+    std::shared_ptr<Una::ScriptRuntimeInstance> RetainRuntime(ScriptComponent& component)
+    {
+        if (!component.Runtime)
+            component.Runtime = std::make_shared<Una::ScriptRuntimeInstance>();
+        return component.Runtime;
+    }
+
+    bool StillAttached(const Registry::EntityRef& owner, const Una::ScriptRuntimeInstance& runtime)
+    {
+        return Registry::IsCurrent(owner) && ComponentManager::HasComponent<ScriptComponent>(owner.Id) &&
+               ComponentManager::GetComponentUnchecked<ScriptComponent>(owner.Id).Runtime.get() == &runtime;
+    }
+
     // 物理のコールバックを受け取れる状態（再生中に OnStart 済みで、エラーで止まっていない）のスクリプトを返す
-    Una::ScriptRuntimeInstance* FindCallbackReadyRuntime(EntityID entity)
+    std::shared_ptr<Una::ScriptRuntimeInstance> FindCallbackReadyRuntime(EntityID entity)
     {
         if (!Registry::IsAlive(entity) || !ComponentManager::HasComponent<ScriptComponent>(entity))
         {
@@ -44,7 +60,7 @@ namespace
         {
             return nullptr;
         }
-        return &runtime;
+        return script.Runtime;
     }
 
     Una::ContactCallback ToContactCallback(const PhysicsContactEvent& contactEvent)
@@ -95,7 +111,7 @@ void ScriptSystem::InvokeFixedUpdate(float fixedDeltaTime)
     const std::vector<EntityID> entities = ComponentManager::GetDenseEntities<ScriptComponent>();
     for (EntityID entity : entities)
     {
-        if (Una::ScriptRuntimeInstance* runtime = FindCallbackReadyRuntime(entity))
+        if (const auto runtime = FindCallbackReadyRuntime(entity))
         {
             Una::VirtualMachine::InvokeOnFixedUpdate(*runtime, entity, fixedDeltaTime);
         }
@@ -115,12 +131,12 @@ void ScriptSystem::DispatchContactEvents()
     {
         const Una::ContactCallback callback = ToContactCallback(contactEvent);
         // 法線は「B から A」なので、A にはそのまま、B には反転して渡す（どちらも自分を押し出す向き）
-        if (Una::ScriptRuntimeInstance* runtime = FindCallbackReadyRuntime(contactEvent.EntityA))
+        if (const auto runtime = FindCallbackReadyRuntime(contactEvent.EntityA))
         {
             Una::VirtualMachine::InvokeContactCallback(*runtime, contactEvent.EntityA, callback, contactEvent.EntityB,
                                                        contactEvent.Point, contactEvent.Normal);
         }
-        if (Una::ScriptRuntimeInstance* runtime = FindCallbackReadyRuntime(contactEvent.EntityB))
+        if (const auto runtime = FindCallbackReadyRuntime(contactEvent.EntityB))
         {
             const XMFLOAT3 flipped = {-contactEvent.Normal.x, -contactEvent.Normal.y, -contactEvent.Normal.z};
             Una::VirtualMachine::InvokeContactCallback(*runtime, contactEvent.EntityB, callback, contactEvent.EntityA,
@@ -152,14 +168,14 @@ void ScriptSystem::OnStopPlay()
         {
             continue;
         }
-        auto& script = ComponentManager::GetComponentUnchecked<ScriptComponent>(entity);
-        if (script.Runtime && script.Runtime->Started)
+        const auto runtime = ComponentManager::GetComponentUnchecked<ScriptComponent>(entity).Runtime;
+        if (runtime && runtime->Started)
         {
-            Una::VirtualMachine::InvokeOnDestroy(*script.Runtime, entity);
-            script.Runtime->Started = false;
-            script.Runtime->GlobalsInitialized = false;
-            script.Runtime->HasRuntimeError = false;
-            script.Runtime->RuntimeErrorMessage.clear();
+            Una::VirtualMachine::InvokeOnDestroy(*runtime, entity);
+            runtime->Started = false;
+            runtime->GlobalsInitialized = false;
+            runtime->HasRuntimeError = false;
+            runtime->RuntimeErrorMessage.clear();
         }
     }
     Una::VirtualMachine::DestroyRuntimeSpawnedEntities();
@@ -224,9 +240,8 @@ bool ScriptSystem::EnsureCompiled(EntityID entity, ScriptComponent& component, b
 bool ScriptSystem::EnsureCompiledInBatch(EntityID entity, ScriptComponent& component, Una::ScriptUpdateBatch& batch,
                                          bool forceRecompile, const Una::ScriptUpdateBatch::Source* changed)
 {
-    if (!component.Runtime)
-        component.Runtime = std::make_shared<Una::ScriptRuntimeInstance>();
-    Una::ScriptRuntimeInstance& runtime = *component.Runtime;
+    const auto retained = RetainRuntime(component);
+    Una::ScriptRuntimeInstance& runtime = *retained;
 
     if (!changed && component.SyncWithAsset && !component.AssetPath.empty() &&
         (forceRecompile || runtime.CompiledSourceHash == 0))
@@ -271,15 +286,17 @@ bool ScriptSystem::EnsureCompiledInBatch(EntityID entity, ScriptComponent& compo
     }
 
     SyncEditablePropertyEntries(component, *compiled);
+    // __init_globals executes before the VM reads overrides and may relocate the script.
+    const auto properties = component.Properties;
     if (!preserve)
     {
-        return Una::VirtualMachine::InitializeInstance(runtime, compiled, entity, component.Properties);
+        return Una::VirtualMachine::InitializeInstance(runtime, compiled, entity, properties);
     }
 
     const auto previous = runtime.Program;
     const auto values = std::move(runtime.Globals);
     const auto strings = std::move(runtime.StringPool);
-    if (!Una::VirtualMachine::InitializeInstance(runtime, compiled, entity, component.Properties))
+    if (!Una::VirtualMachine::InitializeInstance(runtime, compiled, entity, properties))
     {
         return false;
     }
@@ -391,7 +408,8 @@ void ScriptSystem::Update()
     const std::vector<EntityID> entities = ComponentManager::GetDenseEntities<ScriptComponent>();
     for (EntityID entity : entities)
     {
-        if (!Registry::IsAlive(entity) || !ComponentManager::HasComponent<ScriptComponent>(entity))
+        const auto owner = Registry::GetEntityRef(entity);
+        if (owner.Id == g_kINVALID_ENTITY || !ComponentManager::HasComponent<ScriptComponent>(entity))
         {
             continue;
         }
@@ -402,36 +420,32 @@ void ScriptSystem::Update()
             continue;
         }
 
-        if (IsCurrentForUpdate(script) ? script.Runtime->HasCompileError
-                                       : !EnsureCompiledInBatch(entity, script, batch, false))
+        const auto retained = RetainRuntime(script);
+        auto& runtime = *retained;
+        if (!IsCurrentForUpdate(script) &&
+            (!EnsureCompiledInBatch(entity, script, batch, false) || !StillAttached(owner, runtime)))
         {
             continue;
         }
-
-        Una::ScriptRuntimeInstance& runtime = *script.Runtime;
-        if (runtime.HasRuntimeError)
+        if (runtime.HasCompileError || runtime.HasRuntimeError)
         {
             continue;
         }
 
         if (!runtime.GlobalsInitialized)
         {
-            if (!Una::VirtualMachine::InitializeInstance(runtime, runtime.Program, entity, script.Properties))
+            const auto properties = ComponentManager::GetComponentUnchecked<ScriptComponent>(entity).Properties;
+            if (!Una::VirtualMachine::InitializeInstance(runtime, runtime.Program, entity, properties) ||
+                !StillAttached(owner, runtime))
             {
                 continue;
             }
         }
 
-        if (!runtime.Started)
+        if (!runtime.Started &&
+            (!Una::VirtualMachine::InvokeOnStart(runtime, entity) || !StillAttached(owner, runtime)))
         {
-            if (!Una::VirtualMachine::InvokeOnStart(runtime, entity))
-            {
-                continue;
-            }
-            if (!Registry::IsAlive(entity))
-            {
-                continue;
-            }
+            continue;
         }
 
         Una::VirtualMachine::InvokeOnUpdate(runtime, entity, deltaTime);
@@ -531,22 +545,71 @@ bool ScriptSystem::SaveSourceToFile(const std::filesystem::path& path, const std
         outError = "ブループリント (.unabp) はブループリントエディターで編集してください";
         return false;
     }
-    std::error_code dirError;
-    if (path.has_parent_path())
+    std::error_code pathError;
+    const auto target = std::filesystem::absolute(path, pathError);
+    if (pathError || target.filename().empty())
     {
-        std::filesystem::create_directories(path.parent_path(), dirError);
-    }
-
-    std::ofstream file(path, std::ios::binary | std::ios::trunc);
-    if (!file.is_open())
-    {
-        outError = "UNA スクリプトファイルを保存できません: " + path.generic_string();
+        outError = "UNA スクリプトの保存先が不正です";
         return false;
     }
-    file.write(code.data(), static_cast<std::streamsize>(code.size()));
-    if (!file.good())
+    const auto directory = target.parent_path();
+    std::filesystem::create_directories(directory, pathError);
+    if (pathError)
     {
-        outError = "UNA スクリプトファイルの書き込み中にエラーが発生しました";
+        outError = "UNA スクリプトの保存先フォルダを作成できません";
+        return false;
+    }
+
+    // Use a private staging file on the same volume. CREATE_NEW never truncates another writer's file.
+    static std::atomic<uint64_t> nextTemporary{0};
+    const auto prefix = L".una-save-" + std::to_wstring(GetCurrentProcessId()) + L"-";
+    std::filesystem::path temporary;
+    HANDLE file = INVALID_HANDLE_VALUE;
+    for (unsigned attempt = 0; attempt < 16; ++attempt)
+    {
+        temporary = directory / (prefix + std::to_wstring(nextTemporary.fetch_add(1, std::memory_order_relaxed)) +
+                                 L".tmp");
+        file = CreateFileW(temporary.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file != INVALID_HANDLE_VALUE)
+        {
+            break;
+        }
+        if (GetLastError() != ERROR_FILE_EXISTS)
+        {
+            break;
+        }
+    }
+    if (file == INVALID_HANDLE_VALUE)
+    {
+        outError = "UNA スクリプトの一時ファイルを作成できません";
+        return false;
+    }
+
+    bool written = true;
+    constexpr size_t chunkBytes = 1u << 20;
+    for (size_t offset = 0; offset < code.size();)
+    {
+        const auto count = static_cast<DWORD>((std::min)(chunkBytes, code.size() - offset));
+        DWORD bytesWritten = 0;
+        if (!WriteFile(file, code.data() + offset, count, &bytesWritten, nullptr) || bytesWritten != count)
+        {
+            written = false;
+            break;
+        }
+        offset += count;
+    }
+    const bool flushed = written && FlushFileBuffers(file);
+    const bool closed = CloseHandle(file);
+    if (!flushed || !closed)
+    {
+        DeleteFileW(temporary.c_str());
+        outError = "UNA スクリプトへの書き込みに失敗しました。元のファイルは置き換えていません";
+        return false;
+    }
+    if (!MoveFileExW(temporary.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+    {
+        DeleteFileW(temporary.c_str());
+        outError = "UNA スクリプトを保存できません。保存先が使用中か、書き込み権限がありません";
         return false;
     }
     return true;
@@ -684,6 +747,7 @@ bool ScriptSystem::RunSelfTests(std::string& outReport)
                                 "    void OnStart()\n"
                                 "    {\n"
                                 "        Entity spawned = World::CreateEntity(\"__UnaTempSpawned\");\n"
+                                "        Entity recycling = World::CreateEntity(\"__UnaRecycledSpawn\");\n"
                                 "        Entity lamp = World::FindEntity(\"__UnaTargetLight\");\n"
                                 "        if (lamp.IsValid())\n"
                                 "        {\n"
@@ -714,8 +778,17 @@ bool ScriptSystem::RunSelfTests(std::string& outReport)
         check(actorEnt.Get<TransformComponent>().Position.x > 10.0f,
               "Play mode ScriptComponent moves attached entity Transform");
 
+        // A restore can reuse the exact numeric ID without restoring the VM's ownership.
+        const EntityID recycled = World::FindEntityByName("__UnaRecycledSpawn");
+        World::DestroyEntity(Entity(recycled));
+        const bool restored = Registry::RestoreEntity(recycled);
+        const auto replacement = Registry::GetEntityRef(recycled);
+
         ProjectManager::Stop();
         check(!Registry::IsAlive(spawnedDuringPlay), "ProjectManager::Stop cleans up runtime-spawned entities");
+        check(restored && Registry::IsCurrent(replacement), "Stop preserves a restored spawn ID's new owner");
+        if (restored && Registry::IsCurrent(replacement))
+            World::DestroyEntity(Entity(recycled));
         check(std::fabs(actorEnt.Get<TransformComponent>().Position.x - 10.0f) < 0.001f,
               "ProjectManager::Stop restores pre-Play entity Transform");
         check(std::fabs(targetLightEnt.Get<LightComponent>().Intensity - 1.5f) < 0.001f,

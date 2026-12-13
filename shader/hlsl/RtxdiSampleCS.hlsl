@@ -77,8 +77,9 @@ float TargetAtSurface(uint lightIndex, RtxdiRecord surface)
 {
     // Full-support proposal avoids losing lights when a reservoir crosses a cluster boundary.
     // A positive floor also covers differences between the cheap target and the final LTC/BRDF.
+    const MLTargetSurface target = MLPrepareTargetSurface(surface.albedo.rgb, surface.material.rgb);
     return max(MLTargetWeight(Lights[lightIndex], surface.positionM.xyz, surface.normal.xyz,
-                             MLViewDirection(surface.positionM.xyz), surface.albedo.rgb, surface.material.rgb), 1.0e-8f);
+                             MLViewDirection(surface.positionM.xyz), target), 1.0e-8f);
 }
 
 bool CompatibleSurface(RtxdiRecord center, RtxdiRecord other)

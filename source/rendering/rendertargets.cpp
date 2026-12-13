@@ -149,17 +149,38 @@ bool RenderTargets::CreateShadowDepthBuffer(UINT layers, UINT resolution)
         Debug::Log("ERROR: CreateCommittedResource(ShadowDepth) failed\n");
         return false;
     }
-    m_ShadowDepthBuffer = move(replacement);
-    m_ShadowMapSize = resolution;
-    if (!m_DsvHeap)
+    auto dsvHeap = m_DsvHeap;
+    if (!dsvHeap)
     {
         D3D12_DESCRIPTOR_HEAP_DESC dsvHeapDesc{};
         dsvHeapDesc.NumDescriptors = g_kLOW_DEPTH_READ_DSV_INDEX + 1;
         dsvHeapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_DSV;
-        hr = m_Device->CreateDescriptorHeap(&dsvHeapDesc, IID_PPV_ARGS(&m_DsvHeap));
+        hr = m_Device->CreateDescriptorHeap(&dsvHeapDesc, IID_PPV_ARGS(&dsvHeap));
         if (FAILED(hr))
         {
             Debug::Log("ERROR: CreateDescriptorHeap(DSV) failed\n");
+            return false;
+        }
+    }
+    auto constants = m_ShadowConstantBuffer;
+    void* mappedConstants = m_pShadowCbvDataBegin;
+    if (!constants)
+    {
+        auto cbDesc = CD3DX12_RESOURCE_DESC::Buffer(RendererState::g_kSHADOW_CB_ALIGNED_SIZE *
+                                                    RendererState::g_kSHADOW_CB_SLOT_COUNT);
+        auto cbHeapProps = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_UPLOAD);
+        hr = m_Device->CreateCommittedResource(&cbHeapProps, D3D12_HEAP_FLAG_NONE, &cbDesc,
+                                               D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                               IID_PPV_ARGS(&constants));
+        if (FAILED(hr))
+        {
+            Debug::Log("ERROR: CreateCommittedResource(Shadow CB) failed\n");
+            return false;
+        }
+        CD3DX12_RANGE readRange(0, 0);
+        if (FAILED(constants->Map(0, &readRange, &mappedConstants)))
+        {
+            Debug::Log("ERROR: Map(Shadow CB) failed\n");
             return false;
         }
     }
@@ -172,9 +193,9 @@ bool RenderTargets::CreateShadowDepthBuffer(UINT layers, UINT resolution)
         dsvDesc.Texture2DArray.MipSlice = 0;
         dsvDesc.Texture2DArray.FirstArraySlice = i;
         dsvDesc.Texture2DArray.ArraySize = 1;
-        CD3DX12_CPU_DESCRIPTOR_HANDLE shadowDsvHandle(m_DsvHeap->GetCPUDescriptorHandleForHeapStart(), 1 + i,
+        CD3DX12_CPU_DESCRIPTOR_HANDLE shadowDsvHandle(dsvHeap->GetCPUDescriptorHandleForHeapStart(), 1 + i,
                                                       dsvIncrement);
-        m_Device->CreateDepthStencilView(m_ShadowDepthBuffer.Get(), &dsvDesc, shadowDsvHandle);
+        m_Device->CreateDepthStencilView(replacement.Get(), &dsvDesc, shadowDsvHandle);
     }
     D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc{};
     srvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
@@ -186,23 +207,13 @@ bool RenderTargets::CreateShadowDepthBuffer(UINT layers, UINT resolution)
     srvDesc.Texture2DArray.ArraySize = layers;
     CD3DX12_CPU_DESCRIPTOR_HANDLE srvCpuHandle(m_CbvHeap->GetCPUDescriptorHandleForHeapStart(),
                                                RendererState::g_kSHADOW_SRV_INDEX, m_CbvIncrementSize);
-    m_Device->CreateShaderResourceView(m_ShadowDepthBuffer.Get(), &srvDesc, srvCpuHandle);
-    if (!m_ShadowConstantBuffer)
-    {
-        auto cbDesc = CD3DX12_RESOURCE_DESC::Buffer(RendererState::g_kSHADOW_CB_ALIGNED_SIZE *
-                                                    RendererState::g_kSHADOW_CB_SLOT_COUNT);
-        auto cbHeapProps = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_UPLOAD);
-        hr = m_Device->CreateCommittedResource(&cbHeapProps, D3D12_HEAP_FLAG_NONE, &cbDesc,
-                                               D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
-                                               IID_PPV_ARGS(&m_ShadowConstantBuffer));
-        if (FAILED(hr))
-        {
-            Debug::Log("ERROR: CreateCommittedResource(Shadow CB) failed\n");
-            return false;
-        }
-        CD3DX12_RANGE readRange(0, 0);
-        m_ShadowConstantBuffer->Map(0, &readRange, reinterpret_cast<void**>(&m_pShadowCbvDataBegin));
-    }
+    m_Device->CreateShaderResourceView(replacement.Get(), &srvDesc, srvCpuHandle);
+    // Publish only after allocations, the constant-buffer map and all descriptor writes succeeded.
+    m_ShadowDepthBuffer = move(replacement);
+    m_DsvHeap = move(dsvHeap);
+    m_ShadowConstantBuffer = move(constants);
+    m_pShadowCbvDataBegin = mappedConstants;
+    m_ShadowMapSize = resolution;
     m_ShadowViewport = CD3DX12_VIEWPORT(0.0f, 0.0f, static_cast<float>(resolution), static_cast<float>(resolution));
     m_ShadowScissorRect = CD3DX12_RECT(0, 0, resolution, resolution);
     return true;

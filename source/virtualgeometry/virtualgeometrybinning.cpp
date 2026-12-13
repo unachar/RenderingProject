@@ -6,6 +6,7 @@
 #include "renderprofiler.h"
 #include "shaderpipelines.h"
 #include "dxccompiler.h"
+#include "envflags.h"
 #include "persistentpsocache.h"
 #include "materialgraphshader.h"
 #include <algorithm>
@@ -17,6 +18,9 @@ namespace VirtualGeometryBinning
         struct Frame
         {
             GpuSceneBuffer Bins, Visible, Arguments, Counters;
+            ComPtr<ID3D12Resource> DispatchArguments;
+            D3D12_RESOURCE_STATES DispatchState = D3D12_RESOURCE_STATE_COMMON;
+            bool TriedDispatchAllocation = false;
             ComPtr<ID3D12Resource> Readback;
             uint64_t Fence = 0;
             uint64_t Serial = 0;
@@ -32,6 +36,8 @@ namespace VirtualGeometryBinning
             std::array<uint64_t, 3> SampleSerial{};
             ComPtr<ID3D12RootSignature> Root;
             ComPtr<ID3D12PipelineState> Reset, Count, Prefix, Scatter;
+            ComPtr<ID3D12PipelineState> ResetIndirect;
+            ComPtr<ID3D12CommandSignature> DispatchSignature;
             // 専用 PSO のビンを分ける Prefix（VG_SPECIALIZED_BINNING。実行時コンパイル、失敗時は分けない）
             ComPtr<ID3D12PipelineState> SpecializedPrefix;
             std::vector<uint32_t> RequestedSpecialized, Specialized, SpecializedTableScratch;
@@ -62,6 +68,47 @@ namespace VirtualGeometryBinning
             {
                 throw std::runtime_error("Virtual Geometry material bin allocation/pipeline failed");
             }
+        }
+
+        void InitializeIndirect(ID3D12Device* device, State& state)
+        {
+            // Extra transitions/ExecuteIndirect cost can outweigh sparse
+            // dispatch savings. Keep the measured baseline as the default.
+            static const bool requested = ReadEnvironmentFlagOnce("DX12_VG_INDIRECT_BIN_DISPATCH");
+            if (!requested)
+            {
+                return;
+            }
+
+            const auto initialize = [&]() {
+                ComPtr<ID3DBlob> shader;
+                if (FAILED(D3DReadFileToBlob(L"shader/hlsl/build/VirtualGeometryBinsResetIndirectCS.cso", &shader)))
+                {
+                    return false;
+                }
+                D3D12_COMPUTE_PIPELINE_STATE_DESC pso{};
+                pso.pRootSignature = state.Root.Get();
+                pso.CS = {shader->GetBufferPointer(), shader->GetBufferSize()};
+                ComPtr<ID3D12PipelineState> reset;
+                if (FAILED(PersistentPsoCache::Compute(device, pso, reset)))
+                {
+                    return false;
+                }
+                D3D12_INDIRECT_ARGUMENT_DESC argument{};
+                argument.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH;
+                D3D12_COMMAND_SIGNATURE_DESC desc{};
+                desc.ByteStride = sizeof(D3D12_DISPATCH_ARGUMENTS);
+                desc.NumArgumentDescs = 1;
+                desc.pArgumentDescs = &argument;
+                if (FAILED(device->CreateCommandSignature(&desc, nullptr, IID_PPV_ARGS(&state.DispatchSignature))))
+                {
+                    return false;
+                }
+                state.ResetIndirect = std::move(reset);
+                return true;
+            };
+            WriteGraphicsLog(initialize() ? "Native material bins: indirect count/scatter available\n"
+                                          : "Native material bins: indirect reset/signature unavailable; using direct dispatch\n");
         }
 
         void Initialize()
@@ -104,6 +151,7 @@ namespace VirtualGeometryBinning
             pipeline("shader/hlsl/build/VirtualGeometryBinsCountCS.cso", state.Count);
             pipeline("shader/hlsl/build/VirtualGeometryBinsPrefixCS.cso", state.Prefix);
             pipeline("shader/hlsl/build/VirtualGeometryBinsScatterCS.cso", state.Scatter);
+            InitializeIndirect(device, state);
             const bool useSm610 = GraphicsDevice::GetFeatureCapabilities().ShaderModel610;
             if (useSm610)
             {
@@ -372,6 +420,23 @@ namespace VirtualGeometryBinning
                 }
             }
             ensure(frame.Counters, 8, 4);
+            if (state.ResetIndirect && state.DispatchSignature && !frame.TriedDispatchAllocation)
+            {
+                frame.TriedDispatchAllocation = true;
+                auto heap = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_DEFAULT);
+                auto desc = CD3DX12_RESOURCE_DESC::Buffer(sizeof(D3D12_DISPATCH_ARGUMENTS),
+                                                          D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+                if (FAILED(GraphicsDevice::GetDevice()->CreateCommittedResource(
+                        &heap, D3D12_HEAP_FLAG_NONE, &desc, frame.DispatchState, nullptr,
+                        IID_PPV_ARGS(&frame.DispatchArguments))))
+                {
+                    WriteGraphicsLog("Native material bins: arguments allocation failed; using direct dispatch\n");
+                }
+                else
+                {
+                    frame.DispatchArguments->SetName(L"Native material bin dispatch arguments");
+                }
+            }
             if (!frame.Readback)
             {
                 auto heap = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_READBACK);
@@ -386,7 +451,8 @@ namespace VirtualGeometryBinning
             {
                 state.Stats.BufferBytes += item.Bins.MemoryBytes() + item.Visible.MemoryBytes() +
                                            item.Arguments.MemoryBytes() + item.Counters.MemoryBytes() +
-                                           (item.Readback ? 96 : 0);
+                                           (item.Readback ? 96 : 0) +
+                                           (item.DispatchArguments ? sizeof(D3D12_DISPATCH_ARGUMENTS) : 0);
             }
             state.Reason.clear();
             state.Available = true;
@@ -432,15 +498,51 @@ namespace VirtualGeometryBinning
         auto args = Import(graph, "Native material commands", frame.Arguments, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
         auto stats =
             Import(graph, "Native material bin counters", frame.Counters, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+        auto* dispatchBuffer = frame.DispatchArguments.Get();
+        RenderGraph::ResourceHandle dispatchArgs;
+        if (dispatchBuffer)
+        {
+            RenderGraph::ImportedResource resource{};
+            resource.Name = "Native material bin dispatch arguments";
+            resource.Resource = dispatchBuffer;
+            resource.InitialState = frame.DispatchState;
+            resource.HasFinalState = true;
+            resource.FinalState = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
+            dispatchArgs = graph.ImportResource(resource);
+            frame.DispatchState = resource.FinalState;
+        }
+        auto dispatchClusters = [dispatchBuffer](ID3D12GraphicsCommandList* list) {
+            if (dispatchBuffer)
+            {
+                list->ExecuteIndirect(Data().DispatchSignature.Get(), 1, dispatchBuffer, 0, nullptr, 0);
+            }
+            else
+            {
+                list->Dispatch((Data().Capacity + 63) / 64, 1, 1);
+            }
+        };
         graph.AddPass(
             "Native material bin reset",
             [=](RenderGraph::PassBuilder& b) {
                 b.Write(bins, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
                     .Write(stats, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                if (dispatchBuffer)
+                {
+                    b.Read(count, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
+                        .Write(dispatchArgs, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                }
             },
             [=](ID3D12GraphicsCommandList* list) {
                 Bind(list, phase);
-                list->SetPipelineState(Data().Reset.Get());
+                if (dispatchBuffer)
+                {
+                    list->SetComputeRootUnorderedAccessView(4, dispatchBuffer->GetGPUVirtualAddress());
+                    list->SetPipelineState(Data().ResetIndirect.Get());
+                }
+                else
+                {
+                    list->SetPipelineState(Data().Reset.Get());
+                }
                 list->Dispatch((std::max(8u, Data().ExactBins + 1) + 63) / 64, 1, 1);
             });
         graph.AddPass(
@@ -450,12 +552,16 @@ namespace VirtualGeometryBinning
                     .Read(count, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
                     .ReadWrite(bins, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
                     .ReadWrite(stats, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                if (dispatchBuffer)
+                {
+                    b.Read(dispatchArgs, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+                }
             },
             [=](ID3D12GraphicsCommandList* list) {
                 RenderProfiler::ScopedEvent profile("Native material bin count", list);
                 Bind(list, phase);
                 list->SetPipelineState(Data().Count.Get());
-                list->Dispatch((Data().Capacity + 63) / 64, 1, 1);
+                dispatchClusters(list);
             });
         graph.AddPass(
             "Native material bin prefix and commands",
@@ -478,12 +584,16 @@ namespace VirtualGeometryBinning
                     .Read(count, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
                     .ReadWrite(bins, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
                     .Write(sorted, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                if (dispatchBuffer)
+                {
+                    b.Read(dispatchArgs, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+                }
             },
             [=](ID3D12GraphicsCommandList* list) {
                 RenderProfiler::ScopedEvent profile("Native material bin scatter", list);
                 Bind(list, phase);
                 list->SetPipelineState(Data().Scatter.Get());
-                list->Dispatch((Data().Capacity + 63) / 64, 1, 1);
+                dispatchClusters(list);
             });
         auto* target = &frame;
         uint32_t phaseIndex = uint32_t(phase);

@@ -127,6 +127,10 @@ AssetType AssetRegistry::Classify(const std::filesystem::path& path)
     {
         return AssetType::Niagara;
     }
+    if (extension == ".prefab")
+    {
+        return AssetType::Prefab;
+    }
     return AssetType::Unknown;
 }
 

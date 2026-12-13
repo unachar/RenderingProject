@@ -18,6 +18,7 @@ python -B tools/ntc_graph_bake.py $base --cli 'C:\RTXNTC\ntc-cli.exe' --output b
 ```
 
 - `--bpp` は全マップをまとめた目標レート（1～20、既定 5）。GPU メモリの少ない環境では最初に小さな画像を試してください。`--backend` は DDS 出力用で、既定は `vk`、別の選択肢は `dx12` です。
+- `--no-coopVec` を明示すると、DDS を書き出す復元段だけで Cooperative Vector を使わず、DP4a の互換経路を選びます。DX12 LinAlg のプレビュー要件を満たさない環境や、Vulkan の Cooperative Vector を使わずに比較するときに指定できます。未指定なら従来どおりです。圧縮段の CUDA 要件は変わらず、CLI・DLL の自動導入や失敗時の自動再試行も行いません。[NVIDIA の対応方式と既知の問題](https://github.com/NVIDIA-RTX/RTXNTC/blob/v0.10.1-beta/README.md#choosing-the-inference-interface)
 - 出力先は入力と同じドライブ上の**未作成のフォルダ**を指定します。変換中に CLI が失敗した場合や DDS の形式・寸法・ミップデータ長に問題がある場合は、結果フォルダを公開しません。
 - 入力は同じフォルダ、同じ接頭辞、同じ解像度の RGB/RGBA 8-bit PNG。BaseColor は必須で、他は存在するものだけを使います。サイズが違う場合は同じ解像度で再ベイクしてください。
 

@@ -12,7 +12,8 @@ enum class AssetType : uint32_t
     Texture,
     Mesh,
     Noise,
-    Niagara
+    Niagara,
+    Prefab
 };
 
 struct AssetDragPayload

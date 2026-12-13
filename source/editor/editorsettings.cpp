@@ -2418,7 +2418,7 @@ namespace
     }
 }
 
-void ImGuiManager::LoadProjectSettings()
+bool ImGuiManager::LoadProjectSettings()
 {
     string materialError;
     if (!MaterialManager::LoadSceneReferences("Save/scene_materials.json", materialError))
@@ -2440,7 +2440,7 @@ void ImGuiManager::LoadProjectSettings()
     {
         ApplyReleaseRenderingSettings();
         ApplyEnvironmentRenderingOverrides();
-        return;
+        return false;
     }
     LocalHeightFog::Clear();
     float resolutionScale = RenderConfiguration::GetResolutionScale();
@@ -2751,12 +2751,14 @@ void ImGuiManager::LoadProjectSettings()
     }
 
     // cfg の scene= から前回開いていたシーンを復元する
+    bool replacedScene = false;
     if (!m_StartupScenePath.empty())
     {
         error_code sceneError;
         if (filesystem::exists(m_StartupScenePath, sceneError))
         {
-            LoadScene(m_StartupScenePath);
+            // An incomplete restore is still a scene the user can recover with Save As.
+            replacedScene = LoadSceneWithOutcome(m_StartupScenePath) != SceneLoadResult::Rejected;
         }
         else
         {
@@ -2764,4 +2766,5 @@ void ImGuiManager::LoadProjectSettings()
         }
         m_StartupScenePath.clear();
     }
+    return replacedScene;
 }

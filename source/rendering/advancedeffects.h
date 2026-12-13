@@ -95,7 +95,7 @@ class AdvancedEffects final
 
     static ID3D12Resource* GetBloomPreviewResource()
     {
-        return IsDualBloomActive() && s_BloomRequested ? s_BloomUp.Get() : nullptr;
+        return IsDualBloomActive() && s_BloomRequested ? BloomResultResource() : nullptr;
     }
 
     // 従来のパスと同様、カメラの後処理選択（PostProcessType::BLOOM）に従う。
@@ -415,11 +415,21 @@ class AdvancedEffects final
         const UINT current = s_Frame & 1u;
         // M6：グリッドがフォグ用に構築されていれば、グリッドのライトはフォグでも MegaLights が受け持つ
         s_MegaLightsFog = settings.FroxelFog && MegaLights::IsVolumetricGridActive();
+        // With no fog, exposure or lens resolve, Composite and Resolve only copy scene color.
+        // PostA is independent of the histogram/PostB alias. Leave that alias untouched here.
+        const bool bloomOnly = bloomPass && !fog && !exposure && !motionBlur && !dof;
+        if (bloomOnly && EnsureBloomTargets())
+        {
+            BeginEffectRead(commands, scene, depth, nullptr);
+            auto* result = ExecuteBloom(commands, slot, scene, depth, dualBloom, postProcessEnabled);
+            CopyEffectResult(commands, scene, depth, nullptr, result);
+            return;
+        }
         if (fog)
         {
             GasVolumeTexture::Upload(s_Device.Get(), commands);
         }
-        const UINT lightCount = UploadLights(slot);
+        const UINT lightCount = fog ? UploadLights(slot) : 0u;
         UploadConstants(slot, lightCount, fog, gasOnly, exposure, motionBlur, dof);
         WriteDescriptors(slot, scene, depth, velocity ? velocity : depth, current);
 
@@ -449,18 +459,7 @@ class AdvancedEffects final
         MegaLights::BindFogCompute(commands, 5, 6, 7, 8, s_Constants->GetGPUVirtualAddress() + slot * kConstantStride,
                                    lights);
 
-        constexpr D3D12_RESOURCE_STATES kRead =
-            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-        vector<D3D12_RESOURCE_BARRIER> begin;
-        for (ID3D12Resource* input : {scene, depth, velocity})
-        {
-            if (input)
-            {
-                begin.push_back(
-                    CD3DX12_RESOURCE_BARRIER::Transition(input, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, kRead));
-            }
-        }
-        commands->ResourceBarrier(static_cast<UINT>(begin.size()), begin.data());
+        BeginEffectRead(commands, scene, depth, velocity);
 
         const UINT groupsX = (s_Width + 7) / 8, groupsY = (s_Height + 7) / 8;
         if (fog)
@@ -542,36 +541,63 @@ class AdvancedEffects final
             }
         }
 
-        if (bloomPass && EnsureBloomTargets())
+        // A failed direct allocation falls back to PostB without retrying or copying scene to itself.
+        if (bloomPass && !bloomOnly && EnsureBloomTargets())
         {
             result = ExecuteBloom(commands, slot, result, depth, dualBloom, postProcessEnabled);
         }
 
+        CopyEffectResult(commands, scene, depth, velocity, result);
+    }
+
+  private:
+    static constexpr D3D12_RESOURCE_STATES kRead =
+        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+
+    static void BeginEffectRead(ID3D12GraphicsCommandList* commands, ID3D12Resource* scene,
+                                ID3D12Resource* depth, ID3D12Resource* velocity)
+    {
+        D3D12_RESOURCE_BARRIER begin[3];
+        UINT count = 0;
+        for (ID3D12Resource* input : {scene, depth, velocity})
+        {
+            if (input)
+            {
+                begin[count++] = CD3DX12_RESOURCE_BARRIER::Transition(
+                    input, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, kRead);
+            }
+        }
+        commands->ResourceBarrier(count, begin);
+    }
+
+    static void CopyEffectResult(ID3D12GraphicsCommandList* commands, ID3D12Resource* scene,
+                                 ID3D12Resource* depth, ID3D12Resource* velocity, ID3D12Resource* result)
+    {
         // シーンターゲットには UAV フラグがないため、結果をコピーして戻す。
-        vector<D3D12_RESOURCE_BARRIER> copy = {
+        const D3D12_RESOURCE_BARRIER copy[] = {
             CD3DX12_RESOURCE_BARRIER::Transition(result, kRead, D3D12_RESOURCE_STATE_COPY_SOURCE),
             CD3DX12_RESOURCE_BARRIER::Transition(scene, kRead, D3D12_RESOURCE_STATE_COPY_DEST)};
-        commands->ResourceBarrier(2, copy.data());
+        commands->ResourceBarrier(2, copy);
         commands->CopyResource(scene, result);
-        vector<D3D12_RESOURCE_BARRIER> end = {
+        D3D12_RESOURCE_BARRIER end[4] = {
             CD3DX12_RESOURCE_BARRIER::Transition(result, D3D12_RESOURCE_STATE_COPY_SOURCE, kRead),
             CD3DX12_RESOURCE_BARRIER::Transition(scene, D3D12_RESOURCE_STATE_COPY_DEST,
                                                  D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)};
+        UINT count = 2;
         for (ID3D12Resource* input : {depth, velocity})
         {
             if (input)
             {
-                end.push_back(
-                    CD3DX12_RESOURCE_BARRIER::Transition(input, kRead, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE));
+                end[count++] = CD3DX12_RESOURCE_BARRIER::Transition(
+                    input, kRead, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
             }
         }
-        commands->ResourceBarrier(static_cast<UINT>(end.size()), end.data());
+        commands->ResourceBarrier(count, end);
 
         ID3D12DescriptorHeap* engine[] = {s_EngineHeap.Get()};
         commands->SetDescriptorHeaps(1, engine);
     }
 
-  private:
     static constexpr UINT kFrames = RendererState::g_kFRAME_COUNT;
     // Keep the existing committed UAV within one 64 KiB resource alignment.
     // The four global floats and a 32 px log-luma grid fit through 5120x2880.
@@ -611,7 +637,8 @@ class AdvancedEffects final
 
     static constexpr UINT HistogramGroups(UINT extent)
     {
-        return (extent / 2 + 15) / 16;
+        // HistogramBuild samples pixel = 2 * id, including the last even pixel on odd extents.
+        return extent / 32u + static_cast<UINT>(extent % 32u != 0u);
     }
 
     static float FroxelNearDistance()
@@ -956,6 +983,12 @@ class AdvancedEffects final
         return true;
     }
 
+    static ID3D12Resource* BloomResultResource()
+    {
+        // With one mip, no upsample pass runs; mip 0 is only written to Down.
+        return s_BloomLevels == 1 ? s_BloomDown.Get() : s_BloomUp.Get();
+    }
+
     static D3D12_CPU_DESCRIPTOR_HANDLE BloomCpu(UINT index)
     {
         return CD3DX12_CPU_DESCRIPTOR_HANDLE(s_BloomHeap->GetCPUDescriptorHandleForHeapStart(), index, s_Increment);
@@ -1010,8 +1043,6 @@ class AdvancedEffects final
     static ID3D12Resource* ExecuteBloom(ID3D12GraphicsCommandList* commands, UINT slot, ID3D12Resource* input,
                                         ID3D12Resource* depth, bool dualBloom, bool postProcessEnabled)
     {
-        constexpr D3D12_RESOURCE_STATES kRead =
-            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
         const auto& quality = RenderQuality::Get();
         ID3D12Resource* output = input == s_PostA.Get() ? s_PostB.Get() : s_PostA.Get();
         const UINT tableBase = slot * kBloomTablesPerFrame;
@@ -1143,7 +1174,11 @@ class AdvancedEffects final
         const UINT flareMip = (std::min)(2u, s_BloomLevels - 1);
         commands->SetComputeRootDescriptorTable(
             1, WriteBloomTable(tableBase + 2 * kMaxBloomLevels,
-                               {{input, 0u}, {s_BloomUp.Get(), 0u}, {s_BloomDown.Get(), flareMip}, {depth, 0u}, {cloud, 0u}},
+                               {{input, 0u},
+                                {BloomResultResource(), 0u},
+                                {s_BloomDown.Get(), flareMip},
+                                {depth, 0u},
+                                {cloud, 0u}},
                                output, 0));
         if (cloud)
         {

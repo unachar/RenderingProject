@@ -875,11 +875,11 @@ namespace Una
 
     void VirtualMachine::DestroyRuntimeSpawnedEntities()
     {
-        for (EntityID entity : s_RuntimeSpawnedEntities)
+        for (const auto& spawned : s_RuntimeSpawnedEntities)
         {
-            if (Registry::IsAlive(entity))
+            if (Registry::IsCurrent(spawned))
             {
-                World::DestroyEntity(Entity(entity));
+                World::DestroyEntity(Entity(spawned.Id));
             }
         }
         s_RuntimeSpawnedEntities.clear();
@@ -2158,7 +2158,12 @@ namespace Una
                             {
                                 created.SetName(name);
                             }
-                            s_RuntimeSpawnedEntities.push_back(created.GetID());
+                            // Stop must not delete an unrelated entity that reused this numeric ID.
+                            const auto spawned = Registry::GetEntityRef(created.GetID());
+                            if (spawned.Id != g_kINVALID_ENTITY)
+                            {
+                                s_RuntimeSpawnedEntities.push_back(spawned);
+                            }
                             ret = Value::MakeEntity(created.GetID());
                             break;
                         }

@@ -335,7 +335,13 @@ inline HRESULT WINAPI DxcCompileFromFileCompat(LPCWSTR fileName, const D3D_SHADE
     const bool library = wideTarget.rfind(L"lib_", 0) == 0;
     if (g_BindlessShaderSettings.Enabled && !library)
     {
-        wideTarget = wideTarget.substr(0, wideTarget.find(L'_')) + L"_6_6";
+        // Bindless needs at least SM 6.6. Only promote 6.0..6.5; never downgrade 6.10+.
+        const size_t model = wideTarget.find(L"_6_");
+        if (model != wstring::npos && wideTarget.size() == model + 4 &&
+            wideTarget.back() >= L'0' && wideTarget.back() < L'6')
+        {
+            wideTarget.back() = L'6';
+        }
     }
 
     vector<wstring> argumentStorage;

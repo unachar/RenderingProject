@@ -1,0 +1,169 @@
+// Standalone x64 /O2 /std:c++20 /EHsc /utf-8: link the same sources as
+// material_layer_test.cpp. The new counter includes the compiler's worker thread.
+#include "../source/assets/materialgraphcompiler.h"
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdlib>
+#include <iostream>
+#include <new>
+
+using Kind = MaterialNodeKind;
+using Pin = MaterialOutputPin;
+namespace Vm = MaterialGraphVm;
+
+static std::atomic<bool> tracking = false;
+static std::atomic<size_t> calls, bytes;
+
+void* operator new(size_t size)
+{
+    if (tracking.load(std::memory_order_relaxed))
+    {
+        calls.fetch_add(1, std::memory_order_relaxed);
+        bytes.fetch_add(size, std::memory_order_relaxed);
+    }
+    if (auto* p = std::malloc(size ? size : 1))
+        return p;
+    throw std::bad_alloc();
+}
+void operator delete(void* p) noexcept { std::free(p); }
+void operator delete(void* p, size_t) noexcept { std::free(p); }
+
+static void Check(bool ok, const std::string& message)
+{
+    if (!ok)
+    {
+        std::cerr << message << '\n';
+        std::exit(1);
+    }
+}
+
+struct Fixture
+{
+    MaterialGraph graph;
+    uint64_t output = graph.AddNode(Kind::Output, 0, 0);
+
+    void Connect(uint64_t from, uint64_t to, size_t pin)
+    {
+        std::string error;
+        Check(graph.Connect(graph.FindNode(from)->OutputPin, graph.FindNode(to)->InputPins.at(pin), error), error);
+    }
+
+    uint64_t Add(Kind kind, uint64_t a = 0, uint64_t b = 0)
+    {
+        auto id = graph.AddNode(kind, 0, 0);
+        if (a)
+            Connect(a, id, 0);
+        if (b)
+            Connect(b, id, 1);
+        return id;
+    }
+};
+
+static void Equal(const Vm::Program& a, const Vm::Program& b)
+{
+    Check(a.Success == b.Success && a.Error == b.Error && a.Texels == b.Texels &&
+          a.InstructionDims == b.InstructionDims && a.Registers == b.Registers && a.Hash == b.Hash &&
+          a.UsesTime == b.UsesTime && a.UsesView == b.UsesView && a.TargetDims == b.TargetDims,
+          "Program metadata, bytecode or register placement changed");
+}
+
+static size_t Measure(const char* label, const MaterialGraph& graph, const Vm::Program& reference)
+{
+    Vm::Options options;
+    options.AlreadyValidated = true;
+    calls = bytes = 0;
+    tracking = true;
+    auto program = Vm::Compile(graph, {}, options);
+    tracking = false;
+    Equal(reference, program);
+
+    using Clock = std::chrono::steady_clock;
+    std::array<double, 21> times;
+    for (auto& time : times)
+    {
+        const auto start = Clock::now();
+        auto sample = Vm::Compile(graph, {}, options);
+        time = std::chrono::duration<double, std::micro>(Clock::now() - start).count();
+        Equal(reference, sample);
+    }
+    std::sort(times.begin(), times.end());
+    std::cout << label << ": " << reference.Instructions << " ops, " << reference.Registers << " registers, "
+              << reference.Hash << " hash, " << calls.load() << " allocations, " << bytes.load()
+              << " bytes, median " << times[times.size() / 2] << " us\n";
+    return calls.load();
+}
+
+static void CheckPressure(int count)
+{
+    Fixture f;
+    auto current = f.Add(Kind::Time);
+    for (int i = 1; i < count; ++i)
+    {
+        const auto parameter = f.Add(Kind::ScalarParameter);
+        f.graph.FindNode(parameter)->Value[0] = static_cast<float>(i);
+        current = f.Add(Kind::Add, parameter, current);
+    }
+    f.Connect(current, f.output, static_cast<size_t>(Pin::Metallic));
+    const auto result = Vm::Compile(f.graph, {});
+    if (count <= Vm::kMaxRegisters)
+        Check(result.Success && result.Registers == count, "Last valid register rejected: " + result.Error);
+    else
+        Check(!result.Success && result.Error.find(std::to_string(count)) != std::string::npos,
+              "Missing overflow error for first invalid register");
+}
+
+int main()
+{
+    CheckPressure(Vm::kMaxRegisters);
+    CheckPressure(Vm::kMaxRegisters + 1);
+    Fixture f;
+    const auto t = f.Add(Kind::Time);
+    f.Connect(t, f.output, static_cast<size_t>(Pin::Metallic)); // output must stay live
+    auto current = t;
+    for (int i = 0; i < 96; ++i)
+        current = f.Add(Kind::Abs, current);
+    const auto doubled = f.Add(Kind::Add, current, current); // repeated last-use argument
+    current = f.Add(Kind::Multiply, doubled, f.Add(Kind::CameraDistance));
+    f.Connect(current, f.output, static_cast<size_t>(Pin::Roughness));
+    auto full = Vm::Compile(f.graph, {});
+    Check(full.Success && full.Registers == 3 && full.UsesTime && full.UsesView, "Register reuse: " + full.Error);
+    // Frozen FNV hashes cover the register layout and exact encoded instructions (excluding header 0).
+    Check(full.Hash == 188185812181189774ull, "VM layout changed for pinned/repeated inputs");
+    Check(full.Texels[1][1] == 0 && full.Texels[1][2] != full.Texels[1][1], "Pinned output overwritten");
+    MaterialGraph copy;
+    std::string error;
+    Check(MaterialGraph::Deserialize(f.graph.Serialize(), copy, error), error);
+    Equal(full, Vm::Compile(copy, {}));
+    auto cost = Measure("Pinned time + repeated operand", copy, full);
+
+    Vm::Options preview;
+    preview.TargetNode = doubled;
+    auto partial = Vm::Compile(copy, {}, preview);
+    Check(partial.Success && partial.Registers == 1 && !partial.UsesView && partial.TargetDims == 1,
+          "Preview retained an unused output");
+    Vm::Options mask;
+    mask.PinMask = 1u << static_cast<unsigned>(Pin::Metallic);
+    auto one = Vm::Compile(copy, {}, mask);
+    Check(one.Success && one.Instructions == 1 && one.Registers == 1 && one.UsesTime && !one.UsesView,
+          "Output mask did not restrict inputs");
+
+    Fixture inputs;
+    auto value = inputs.Add(Kind::Time);
+    for (const auto kind : {Kind::Time, Kind::CameraDistance, Kind::PixelDepth, Kind::ObjectRadius,
+                            Kind::PerInstanceRandom, Kind::PixelDepth})
+        value = inputs.Add(Kind::Add, value, inputs.Add(kind));
+    inputs.Connect(value, inputs.output, static_cast<size_t>(Pin::Roughness));
+    auto special = Vm::Compile(inputs.graph, {});
+    Check(special.Success && special.Instructions == 11 && special.UsesView && special.UsesTime,
+          "Duplicate built-in input or missing flags");
+    Check(special.Hash == 4627669513373648091ull, "VM layout changed for built-in inputs");
+    Measure("Shared special inputs", inputs.graph, special);
+#if defined(_MSC_VER) && _ITERATOR_DEBUG_LEVEL == 0
+    // Release MSVC budget includes worker setup, graph traversal, lowering and packing.
+    // The old hash-based lifetime pass used 763 calls for this 100-instruction graph.
+    Check(cost < 6u * full.Instructions, "Too many allocations for a prevalidated unary chain");
+#endif
+    std::cout << "PASS: VM register reuse, pinned outputs, overflow, serialization, preview, mask\n";
+}
+

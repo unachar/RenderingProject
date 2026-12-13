@@ -59,6 +59,7 @@ class NrdDenoiser
     UINT GetDispatchCount() const;
     bool DidRestartHistory() const;
     static bool IsCompiled();
+    static bool UseSpecularMaterialIds();
     static const char* GetVersion();
 
   private:

@@ -125,6 +125,7 @@ namespace EntityHierarchy
     }
 
     // Resolve parents before children regardless of component storage order.
+    // parent(id) validates transformAt(id).Parent; notify must not mutate the hierarchy.
     template <typename TransformLookup, typename ParentLookup, typename Notify>
     void UpdateTransforms(const std::vector<Entity>& entities, TransformLookup transformAt, ParentLookup parent,
                           Notify notify)
@@ -159,27 +160,78 @@ namespace EntityHierarchy
         bool hasChild = false;
         for (Entity entity : entities)
         {
-            if (parent(entity) == None)
+            auto& transform = transformAt(entity);
+            // A missing link needs no registry query. Still clear stale parent frames after a restore.
+            if (transform.Parent != None || transform.HasParentWorld)
             {
-                auto& transform = transformAt(entity);
+                if (parent(entity) != None)
+                {
+                    hasChild = true;
+                    continue;
+                }
                 transform.Parent = None;
                 transform.HasParentWorld = false;
-                refreshWorld(entity, transform);
-                scratch.MarkCompleted(entity);
             }
-            else
-            {
-                hasChild = true;
-            }
+            refreshWorld(entity, transform);
+            scratch.MarkCompleted(entity);
         }
         if (!hasChild)
         {
             return;
         }
+        const auto resolveChild = [&](Entity entity, Entity parentEntity) {
+            auto& transform = transformAt(entity);
+            if (parentEntity != None)
+            {
+                const auto& parentTransform = transformAt(parentEntity);
+                XMFLOAT4X4 parentWorld;
+                bool canReuseParentMatrix = scratch.IsRefreshed(parentEntity);
+                if constexpr (requires { parentTransform.HasPreviousWorld; })
+                {
+                    if (parentTransform.HasPreviousWorld && !parentTransform.IsDirty)
+                    {
+                        canReuseParentMatrix = true;
+                    }
+                }
+                if (canReuseParentMatrix)
+                {
+                    parentWorld = parentTransform.WorldMatrix;
+                }
+                else
+                {
+                    XMStoreFloat4x4(&parentWorld, TransformMath::World(parentTransform));
+                }
+                if (!transform.HasParentWorld)
+                {
+                    transform.ParentWorldMatrix = parentWorld;
+                    transform.HasParentWorld = true;
+                }
+                else if (std::memcmp(&parentWorld, &transform.ParentWorldMatrix, sizeof(parentWorld)) != 0)
+                {
+                    const XMMATRIX previous = XMLoadFloat4x4(&transform.ParentWorldMatrix);
+                    TransformMath::InheritParent(transform, previous, XMLoadFloat4x4(&parentWorld));
+                    transform.ParentWorldMatrix = parentWorld;
+                }
+            }
+            else
+            {
+                transform.Parent = None;
+                transform.HasParentWorld = false;
+            }
+            refreshWorld(entity, transform);
+            scratch.MarkCompleted(entity);
+        };
         for (Entity entity : entities)
         {
             if (scratch.IsCompleted(entity))
             {
+                continue;
+            }
+            // Pass 1 validated this link. A completed parent needs no chain walk or cycle detection.
+            const Entity parentEntity = transformAt(entity).Parent;
+            if (parentEntity != None && scratch.IsCompleted(parentEntity))
+            {
+                resolveChild(entity, parentEntity);
                 continue;
             }
             scratch.Chain.clear();
@@ -197,44 +249,7 @@ namespace EntityHierarchy
             }
             for (auto it = scratch.Chain.rbegin(); it != scratch.Chain.rend(); ++it)
             {
-                auto& transform = transformAt(*it);
-                const Entity parentEntity = parent(*it);
-                if (parentEntity != None)
-                {
-                    const auto& parentTransform = transformAt(parentEntity);
-                    XMFLOAT4X4 parentWorld;
-                    bool canReuseParentMatrix = scratch.IsRefreshed(parentEntity);
-                    if constexpr (requires { parentTransform.HasPreviousWorld; })
-                    {
-                        if (parentTransform.HasPreviousWorld && !parentTransform.IsDirty)
-                        {
-                            canReuseParentMatrix = true;
-                        }
-                    }
-                    if (canReuseParentMatrix)
-                    {
-                        parentWorld = parentTransform.WorldMatrix;
-                    }
-                    else
-                    {
-                        XMStoreFloat4x4(&parentWorld, TransformMath::World(parentTransform));
-                    }
-                    if (transform.HasParentWorld &&
-                        std::memcmp(&parentWorld, &transform.ParentWorldMatrix, sizeof(parentWorld)) != 0)
-                    {
-                        const XMMATRIX previous = XMLoadFloat4x4(&transform.ParentWorldMatrix);
-                        TransformMath::InheritParent(transform, previous, XMLoadFloat4x4(&parentWorld));
-                    }
-                    transform.ParentWorldMatrix = parentWorld;
-                    transform.HasParentWorld = true;
-                }
-                else
-                {
-                    transform.Parent = None;
-                    transform.HasParentWorld = false;
-                }
-                refreshWorld(*it, transform);
-                scratch.MarkCompleted(*it);
+                resolveChild(*it, parent(*it));
             }
         }
     }

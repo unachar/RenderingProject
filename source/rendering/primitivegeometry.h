@@ -21,6 +21,7 @@ class PrimitiveGeometry : protected RendererState
   public:
     static void CreateSpriteVertex(const VertexResource& vertexstruct);
     static void CreateObjectVertex(const VertexResource& vertexstruct, const PrimitiveSettings& settings = {});
+    static vector<Vertex> BuildPrimitiveVertices(ObjectType type, Color color, const PrimitiveSettings& settings = {});
     static std::shared_ptr<StaticMeshData> BuildStaticMeshData(const vector<Vertex>& vertices, bool buildLods = true,
                                                                const VGImportSettings* customSettings = nullptr);
     static bool UploadVertices(EntityID entity, const vector<Vertex>& vertices, bool buildMeshlets = true);

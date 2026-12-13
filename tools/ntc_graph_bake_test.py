@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 import struct
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -54,7 +55,7 @@ class GraphBakeTest(unittest.TestCase):
         else:
             self.assertEqual(Path(args[args.index("--loadCompressed") + 1]).read_bytes(), b"mock-ntc")
             self.assertIn("--saveMips", args)
-            self.assertIn("--vk", args)
+            self.assertIn(args[1], ("--vk", "--dx12"))
             self.assertEqual(args[args.index("--bcFormat") + 1], "auto")
             dest = Path(args[args.index("--saveImages") + 1])
             for name, fmt in {"BaseColor": 99, "Normal": 83, "MetallicRoughness": 83, "AO": 80}.items():
@@ -78,6 +79,54 @@ class GraphBakeTest(unittest.TestCase):
         self.assertEqual(self.base.read_bytes(), png_header(4))
         with self.assertRaises(FileExistsError):
             self.run_tool()
+
+    def test_restore_is_the_only_stage_affected_by_opt_in(self):
+        for backend in ("vk", "dx12"):
+            for disable_coop in (False, True):
+                with self.subTest(backend=backend, disable_coop=disable_coop):
+                    out = self.root / f"generated-{backend}-{disable_coop}"
+                    options = {"no_coop_vec": True} if disable_coop else {}
+                    with patch.object(subprocess, "run", side_effect=self.fake_run) as run:
+                        ntc.convert(self.base, out, self.cli, 5.0, backend, **options)
+                    self.assertEqual(run.call_count, 2)
+                    compress, restore = (call.args[0] for call in run.call_args_list)
+                    cli = str(self.cli.resolve())
+                    stage = Path(compress[-1]).parent
+                    self.assertEqual(compress, [
+                        cli, "--loadManifest", str(stage / "manifest.json"), "--generateMips",
+                        "--compress", "--bitsPerPixel", "5.0", "--saveCompressed", str(stage / "material.ntc"),
+                    ])
+                    want_restore = [
+                        cli, f"--{backend}", "--loadCompressed", str(stage / "material.ntc"),
+                        "--saveImages", str(stage / "dds"), "--saveMips", "--bcFormat", "auto",
+                    ]
+                    self.assertEqual(restore, want_restore + (["--no-coopVec"] if disable_coop else []))
+
+    def test_cli_accepts_opt_in_and_plan_remains_read_only(self):
+        argv = ["ntc_graph_bake.py", str(self.base), "--no-coopVec"]
+        with patch.object(subprocess, "run", side_effect=self.fake_run) as run, patch("builtins.print"):
+            with patch.object(sys, "argv", argv + ["--plan"]):
+                ntc.main()
+            run.assert_not_called()
+            self.assertFalse(self.out.exists())
+            with patch.object(sys, "argv", argv + ["--cli", str(self.cli), "--output", str(self.out)]):
+                ntc.main()
+            self.assertEqual(run.call_count, 2)
+            self.assertIn("--no-coopVec", run.call_args.args[0])
+
+    def test_failed_opt_in_does_not_publish_or_retry(self):
+        def fail_after_export(args, *, check):
+            self.fake_run(args, check=check)
+            if "--loadCompressed" in args:
+                self.assertIn("--no-coopVec", args)
+                raise subprocess.CalledProcessError(7, args)
+
+        with patch.object(subprocess, "run", side_effect=fail_after_export) as run:
+            with self.assertRaises(subprocess.CalledProcessError):
+                ntc.convert(self.base, self.out, self.cli, 5.0, "dx12", no_coop_vec=True)
+            self.assertEqual(run.call_count, 2)
+        self.assertFalse(self.out.exists())
+        self.assertFalse(any(path.is_dir() for path in self.root.glob("ntc-*")))
 
     def test_failure_never_publishes_an_incomplete_output(self):
         def fail_export(args, *, check):

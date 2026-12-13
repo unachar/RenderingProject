@@ -2609,58 +2609,58 @@ namespace MaterialGraphVm
                     }
                 }
                 // ---- レジスタ割り当て（生存区間が終わったレジスタを再利用する）
-                std::unordered_map<int, size_t> lastUse;
+                // Emit assigns one virtual register per instruction, in order.
+                struct Lifetime
+                {
+                    size_t LastUse = SIZE_MAX; // No consumer.
+                    int Physical = -1;
+                };
+                std::vector<Lifetime> slots(m_Code.size());
                 for (size_t i = 0; i < m_Code.size(); ++i)
                 {
                     for (const int arg : m_Code[i].Args)
                     {
-                        lastUse[arg] = i;
+                        slots.at(arg).LastUse = i;
                     }
                 }
                 for (const int reg : outputs)
                 {
                     if (reg >= 0)
                     {
-                        lastUse[reg] = SIZE_MAX;
+                        slots.at(reg).LastUse = m_Code.size(); // Pinned through the final instruction.
                     }
                 }
-                std::unordered_map<int, int> physical;
                 std::vector<int> freeList;
                 int used = 0;
                 for (size_t i = 0; i < m_Code.size(); ++i)
                 {
                     auto& instruction = m_Code[i];
-                    std::vector<int> released;
                     for (auto& arg : instruction.Args)
                     {
-                        const int virtualReg = arg;
-                        arg = physical.at(virtualReg);
-                        if (lastUse[virtualReg] == i &&
-                            std::find(released.begin(), released.end(), virtualReg) == released.end())
+                        auto& source = slots[arg];
+                        arg = source.Physical;
+                        if (source.LastUse == i)
                         {
-                            released.push_back(virtualReg);
+                            // Do not reuse until every operand has been read. Repeated
+                            // operands still read Physical, but release it only once.
+                            freeList.push_back(source.Physical);
+                            source.LastUse = SIZE_MAX;
                         }
                     }
-                    for (const int virtualReg : released)
+                    auto& destination = slots[i];
+                    if (freeList.empty())
                     {
-                        freeList.push_back(physical.at(virtualReg));
-                    }
-                    int reg;
-                    if (!freeList.empty())
-                    {
-                        reg = freeList.back();
-                        freeList.pop_back();
+                        destination.Physical = used++;
                     }
                     else
                     {
-                        reg = used++;
+                        destination.Physical = freeList.back();
+                        freeList.pop_back();
                     }
-                    const int virtualDst = instruction.Dst;
-                    physical[virtualDst] = reg;
-                    instruction.Dst = reg;
-                    if (!lastUse.contains(virtualDst))
+                    instruction.Dst = destination.Physical;
+                    if (destination.LastUse == SIZE_MAX)
                     {
-                        freeList.push_back(reg); // 使われない結果（通常は無い）
+                        freeList.push_back(destination.Physical);
                     }
                 }
                 if (used > kMaxRegisters)
@@ -2674,7 +2674,7 @@ namespace MaterialGraphVm
                 texels.assign(kHeaderTexels, Float4{-1, -1, -1, -1});
                 for (int i = 0; i < kOutputCount; ++i)
                 {
-                    const float reg = outputs[i] >= 0 ? static_cast<float>(physical.at(outputs[i])) : -1.0f;
+                    const float reg = outputs[i] >= 0 ? static_cast<float>(slots[outputs[i]].Physical) : -1.0f;
                     texels[1 + i / 4][i % 4] = reg;
                 }
                 for (const auto& instruction : m_Code)
@@ -2766,7 +2766,7 @@ namespace MaterialGraphVm
             {
                 Instruction instruction;
                 instruction.Code = code;
-                instruction.Dst = m_NextReg++;
+                instruction.Dst = static_cast<int>(m_Code.size());
                 instruction.Args = std::move(args);
                 instruction.Imm = std::move(imm);
                 instruction.Dims = (std::clamp)(Dims(type), 1, 4);
@@ -3947,7 +3947,6 @@ namespace MaterialGraphVm
             std::map<Float4, int> m_Constants;
             std::unordered_map<int, int> m_Inputs;
             std::string m_Error;
-            int m_NextReg = 0;
             int m_Depth = 0;
             bool m_UsesTime = false;
             bool m_UsesView = false;

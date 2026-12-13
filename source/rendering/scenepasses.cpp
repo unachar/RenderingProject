@@ -51,7 +51,8 @@ void ScenePasses::ReleaseStaticShadowCache()
 
 bool ScenePasses::PrepareStaticShadowCache()
 {
-    if (!m_Device || !m_ShadowDepthBuffer || IsShadowReferenceDrawEnabled() ||
+    if (!m_Device || !m_ShadowDepthBuffer || GetShadowMapSize() != g_kSHADOW_MAP_SIZE ||
+        IsShadowReferenceDrawEnabled() ||
         RendererSettings::GetShadowMapMethod() != ShadowMapMethod::VirtualShadowMap ||
         Raytracing::UsesRaytracedShadows())
     {
@@ -311,15 +312,18 @@ bool ScenePasses::BeginShadowPass(UINT shadowIndex, bool preserveDepth, bool sta
     {
         return false;
     }
+    if (shadowLayer >= m_ShadowDepthBuffer->GetDesc().DepthOrArraySize ||
+        (stationaryTarget &&
+         (!g_StationaryShadowDepth || !g_StationaryShadowDsv || g_StationaryShadowOwner.Get() != m_ShadowDepthBuffer.Get() ||
+          shadowLayer >= g_StationaryShadowDepth->GetDesc().DepthOrArraySize)))
+    {
+        return false;
+    }
     const UINT dsvIncrement = m_Device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV);
     CD3DX12_CPU_DESCRIPTOR_HANDLE shadowDsvHandle(m_DsvHeap->GetCPUDescriptorHandleForHeapStart(), 1 + shadowLayer,
                                                   dsvIncrement);
     if (stationaryTarget)
     {
-        if (!g_StationaryShadowDepth)
-        {
-            return false;
-        }
         auto barrier = CD3DX12_RESOURCE_BARRIER::Transition(g_StationaryShadowDepth.Get(),
                                                             D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
                                                             D3D12_RESOURCE_STATE_DEPTH_WRITE);

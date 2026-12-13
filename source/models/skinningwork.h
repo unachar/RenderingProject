@@ -32,3 +32,16 @@ inline uint32_t PlanOutlineSkinningModes(uint64_t pose, const std::array<uint64_
     }
     return work;
 }
+
+namespace AnimationSkinning
+{
+    inline constexpr unsigned UploadMatrixCount(std::size_t skeletonExtent, bool hasExtraOffsets, unsigned limit)
+    {
+        // Per-mesh offsets are indexed from the end of the original palette.
+        if (hasExtraOffsets || skeletonExtent == 0 || skeletonExtent >= limit)
+        {
+            return limit;
+        }
+        return static_cast<unsigned>(skeletonExtent);
+    }
+}

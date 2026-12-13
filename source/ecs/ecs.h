@@ -151,7 +151,11 @@ class Registry
     // Init() でもリセットしない。シーン切り替え前に取得した参照と区別する。
     static uint64_t m_EntityGeneration[g_kMAX_ENTITIES];
     static vector<EntityID> m_ActiveEntities[g_kMAX_COMPONENTS];
-    static vector<int32_t> m_EntityToIndex[g_kMAX_COMPONENTS];
+    // The positions are private dense indices, not the public EntityID values.
+    using ActiveIndex = uint16_t;
+    static constexpr ActiveIndex kInvalidActiveIndex = UINT16_MAX;
+    static_assert(g_kMAX_ENTITIES <= kInvalidActiveIndex);
+    static vector<ActiveIndex> m_EntityToIndex[g_kMAX_COMPONENTS];
     static uint64_t m_StructureVersion;               // 単調増加カウンター
     static uint64_t m_TypeVersion[g_kMAX_COMPONENTS]; // 型ごとの最終変更番号
 
@@ -379,7 +383,7 @@ class Registry
             ComponentTypeRegistry::CreateComponent(entity, type);
             m_Entities[entity].Mask.set(type);
             m_ActiveEntities[type].push_back(entity);
-            m_EntityToIndex[type][entity] = static_cast<int32_t>(m_ActiveEntities[type].size() - 1);
+            m_EntityToIndex[type][entity] = static_cast<ActiveIndex>(m_ActiveEntities[type].size() - 1);
             TouchType(type);
             GpuSceneChanges::Notify(entity);
         }
@@ -396,14 +400,14 @@ class Registry
         {
             ComponentTypeRegistry::ClearComponent(entity, type);
             m_Entities[entity].Mask.reset(type);
-            int32_t targetIdx = m_EntityToIndex[type][entity];
-            if (targetIdx != -1)
+            const ActiveIndex targetIdx = m_EntityToIndex[type][entity];
+            if (targetIdx != kInvalidActiveIndex)
             {
                 EntityID lastEntity = m_ActiveEntities[type].back();
                 m_ActiveEntities[type][targetIdx] = lastEntity;
                 m_EntityToIndex[type][lastEntity] = targetIdx;
                 m_ActiveEntities[type].pop_back();
-                m_EntityToIndex[type][entity] = -1;
+                m_EntityToIndex[type][entity] = kInvalidActiveIndex;
             }
             TouchType(type);
             GpuSceneChanges::Notify(entity);

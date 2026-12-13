@@ -249,8 +249,8 @@ void ImGuiManager::Update()
             atoi(loadSavedScene) != 0;
         if (SceneTrackingAllowed() || benchmarkLoadSavedScene)
         {
-            LoadProjectSettings();
-            if (m_ScenePath.empty())
+            const bool replacedScene = LoadProjectSettings();
+            if (!replacedScene && m_ScenePath.empty())
             {
                 CreateNewScene();
             }
@@ -442,6 +442,7 @@ void ImGuiManager::Update()
     m_AssetBrowserFocused = false;
     BeginMaterialEditorFrame();
     AnimationPreviewWindow::BeginFrame();
+    BeginSceneAssetDragFrame();
     EditorWorkspaceManager::Get().Registry().DrawVisibleWindows();
     // パイメニュー / Shift+A / テンキー視点 / 視点アニメーション（ピッキングより前に入力を確保する）
     EditorShell::UpdateViewportInteractions();

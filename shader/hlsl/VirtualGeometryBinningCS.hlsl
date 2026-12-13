@@ -38,14 +38,31 @@ uint MaterialBin(uint material)
     return material < ExactMaterialBins ? material : ExactMaterialBins;
 }
 
-[numthreads(64, 1, 1)] void Reset(uint3 id : SV_DispatchThreadID) {
-    if (id.x <= ExactMaterialBins)
+void ResetBins(uint index)
+{
+    if (index <= ExactMaterialBins)
     {
-        Bins[id.x] = 0;
+        Bins[index] = 0;
     }
-    if (id.x < 8)
+    if (index < 8)
     {
-        Counters.Store(id.x * 4, 0);
+        Counters.Store(index * 4, 0);
+    }
+}
+
+[numthreads(64, 1, 1)] void Reset(uint3 id : SV_DispatchThreadID)
+{
+    ResetBins(id.x);
+}
+
+[numthreads(64, 1, 1)] void ResetIndirect(uint3 id : SV_DispatchThreadID)
+{
+    ResetBins(id.x);
+    if (id.x == 0)
+    {
+        // For this PSO, u2 is dedicated compute dispatch arguments, not the
+        // raster command buffer. Capacity <= 4 million keeps X <= 65535.
+        Commands.Store3(0, uint3((InputCount() + 63u) / 64u, 1, 1));
     }
 }
 

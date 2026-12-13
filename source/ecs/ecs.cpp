@@ -5,7 +5,7 @@
 
 vector<EntityData> Registry::m_Entities;
 vector<EntityID> Registry::m_ActiveEntities[g_kMAX_COMPONENTS];
-vector<int32_t> Registry::m_EntityToIndex[g_kMAX_COMPONENTS];
+vector<Registry::ActiveIndex> Registry::m_EntityToIndex[g_kMAX_COMPONENTS];
 queue<EntityID> Registry::m_FreeList;
 uint32_t Registry::m_NextEntityId = 0;
 uint64_t Registry::m_EntityGeneration[g_kMAX_ENTITIES]{};
@@ -79,7 +79,7 @@ void Registry::Init()
     for (ComponentTypeID i = 0; i < g_kMAX_COMPONENTS; ++i)
     {
         m_ActiveEntities[i].clear();
-        m_EntityToIndex[i].assign(g_kMAX_ENTITIES, -1);
+        m_EntityToIndex[i].assign(g_kMAX_ENTITIES, kInvalidActiveIndex);
     }
 
     m_Entities.assign(g_kMAX_ENTITIES, EntityData{});
@@ -159,14 +159,14 @@ void Registry::DestroyEntity(EntityID entity)
         unsigned long type = 0;
         _BitScanForward(&type, bits);
         bits &= bits - 1;
-        const int32_t targetIdx = m_EntityToIndex[type][entity];
-        if (targetIdx != -1)
+        const ActiveIndex targetIdx = m_EntityToIndex[type][entity];
+        if (targetIdx != kInvalidActiveIndex)
         {
             const EntityID lastEntity = m_ActiveEntities[type].back();
             m_ActiveEntities[type][targetIdx] = lastEntity;
             m_EntityToIndex[type][lastEntity] = targetIdx;
             m_ActiveEntities[type].pop_back();
-            m_EntityToIndex[type][entity] = -1;
+            m_EntityToIndex[type][entity] = kInvalidActiveIndex;
         }
         ComponentTypeRegistry::ClearComponent(entity, ComponentType(static_cast<ComponentTypeID>(type)));
         TouchType(type);

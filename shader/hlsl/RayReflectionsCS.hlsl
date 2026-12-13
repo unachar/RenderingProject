@@ -295,6 +295,17 @@ void StoreReservoir(RWByteAddressBuffer buffer, uint index, GiReservoir r)
     buffer.Store4(index * 32u + 16u, b);
 }
 
+void InvalidateReSTIRReservoir(uint2 storage)
+{
+    // Only touch the bound reservoir, not dispatch padding. M is the upper
+    // half of the DWORD containing blue radiance; readers reject M == 0.
+    if (ReSTIRParameters.x > 0.5f && storage.x < ReSTIRState.y && storage.y < ReflectionExtent.y)
+    {
+        uint index = storage.y * ReSTIRState.y + storage.x;
+        ReservoirCurrent.Store(index * 32u + 20u, 0u);
+    }
+}
+
 GiReservoir LoadReservoir(RWByteAddressBuffer buffer, uint index)
 {
     uint4 a = buffer.Load4(index * 32u);
@@ -1705,6 +1716,7 @@ void TraceDiffusePixel(uint3 id)
         {
             // 幅が奇数の場合も末尾の詰めたテクセルを定義する。NRD はそこをデータとして読まない。
             NoisyRadiance[storage] = 0;
+            InvalidateReSTIRReservoir(storage);
             return;
         }
     }
@@ -1716,6 +1728,7 @@ void TraceDiffusePixel(uint3 id)
     NoisyRadiance[storage] = 0;
     if (depth <= 0.0f)
     {
+        InvalidateReSTIRReservoir(storage);
         return;
     }
     float2 uv = (pixel + 0.5f) / ReflectionExtent.xy;
@@ -2158,10 +2171,14 @@ groupshared float3 ComposeTileIrradiance[10][10];
         return;
     }
     uint2 pixel = ReSTIRStorageToPixel(storage);
+    if (any(pixel >= ReflectionExtent.xy))
+    {
+        return;
+    }
     // GBuffer のモーション（現在 uv - 前 uv）で再投影する。画面外なら早期終了する。
     float2 uv = (pixel + 0.5f) / ReflectionExtent.xy;
     float2 previousUv = uv - GiVelocity.Load(int3(pixel, 0)).zw;
-    if (any(previousUv < 0.0f) || any(previousUv >= 1.0f))
+    if (!all(isfinite(previousUv)) || any(previousUv < 0.0f) || any(previousUv >= 1.0f))
     {
         return;
     }

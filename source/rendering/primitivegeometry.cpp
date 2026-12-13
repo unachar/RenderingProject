@@ -543,73 +543,62 @@ void PrimitiveGeometry::CreateSpriteVertex(const VertexResource& vertexstruct)
     spriteComponent.HasLocalBounds = !vertices.empty();
 }
 
-void PrimitiveGeometry::CreateObjectVertex(const VertexResource& vertexstruct, const PrimitiveSettings& settings)
+vector<Vertex> PrimitiveGeometry::BuildPrimitiveVertices(ObjectType type, Color color,
+                                                         const PrimitiveSettings& settings)
 {
-    if (vertexstruct.entityid >= g_kMAX_ENTITIES)
-    {
-        return;
-    }
-
-    if (!ComponentManager::HasComponent(vertexstruct.entityid, ComponentType::MESH))
-    {
-        ComponentManager::ReportMissingComponentError(vertexstruct.entityid, "MeshComponent");
-        return;
-    }
-
     const int segments = std::clamp(settings.Segments, 3, 128);
     const int rings = std::clamp(settings.Rings, 2, 64);
 
     vector<Vertex> vertices;
-    switch (vertexstruct.objectType)
+    switch (type)
     {
         case ObjectType::CUBE:
-            vertices = CreateCubeVertices(vertexstruct.color);
+            vertices = CreateCubeVertices(color);
             break;
         case ObjectType::SPHERE:
-            vertices = CreateSphereVertices(vertexstruct.color, segments, rings);
+            vertices = CreateSphereVertices(color, segments, rings);
             break;
         case ObjectType::CAPSULE:
-            vertices = CreateCapsuleVertices(vertexstruct.color, segments, rings);
+            vertices = CreateCapsuleVertices(color, segments, rings);
             break;
         case ObjectType::CYLINDER:
-            vertices = CreateCylinderVertices(vertexstruct.color, segments);
+            vertices = CreateCylinderVertices(color, segments);
             break;
         case ObjectType::PLANE:
-            vertices = CreatePlaneVertices(vertexstruct.color);
+            vertices = CreatePlaneVertices(color);
             break;
         case ObjectType::QUAD:
-            vertices = CreateQuadVertices(vertexstruct.color);
+            vertices = CreateQuadVertices(color);
             break;
         case ObjectType::CIRCLE:
         case ObjectType::TRIANGLE:
             vertices = CreateShapeVertices(
-                vertexstruct.objectType == ObjectType::CIRCLE ? ShapeType::CIRCLE : ShapeType::TRIANGLE, 0.5f,
-                vertexstruct.color,
+                type == ObjectType::CIRCLE ? ShapeType::CIRCLE : ShapeType::TRIANGLE, 0.5f,
+                color,
                 [](XMFLOAT2 uv) {
                     return uv;
                 },
                 segments);
             break;
         case ObjectType::CONE:
-            vertices = CreatePyramidVertices(vertexstruct.color, segments);
+            vertices = CreatePyramidVertices(color, segments);
             break;
         case ObjectType::TETRAHEDRON:
-            vertices = CreatePyramidVertices(vertexstruct.color, 3);
+            vertices = CreatePyramidVertices(color, 3);
             break;
         case ObjectType::TRIANGULAR_PRISM:
-            vertices = CreateCylinderVertices(vertexstruct.color, 3, true, true);
+            vertices = CreateCylinderVertices(color, 3, true, true);
             break;
         case ObjectType::NONE:
         default:
-            Debug::Log("ERROR: Unsupported ObjectType in CreateObjectVertex\n");
-            return;
+            return {};
     }
 
     const int divisions = std::clamp(settings.FaceDivisions, 1, 16);
     if (divisions > 1 &&
-        (vertexstruct.objectType == ObjectType::CUBE || vertexstruct.objectType == ObjectType::QUAD ||
-         vertexstruct.objectType == ObjectType::PLANE || vertexstruct.objectType == ObjectType::TRIANGLE ||
-         vertexstruct.objectType == ObjectType::TETRAHEDRON || vertexstruct.objectType == ObjectType::TRIANGULAR_PRISM))
+        (type == ObjectType::CUBE || type == ObjectType::QUAD ||
+         type == ObjectType::PLANE || type == ObjectType::TRIANGLE ||
+         type == ObjectType::TETRAHEDRON || type == ObjectType::TRIANGULAR_PRISM))
     {
         vertices = SubdivideFaces(vertices, divisions);
     }
@@ -617,7 +606,7 @@ void PrimitiveGeometry::CreateObjectVertex(const VertexResource& vertexstruct, c
     const float radius = std::clamp(settings.Radius, 0.001f, 1000.0f);
     const float height = std::clamp(settings.Height, 0.001f, 1000.0f);
     XMFLOAT3 scale = {radius * 2.0f, height, radius * 2.0f};
-    switch (vertexstruct.objectType)
+    switch (type)
     {
         case ObjectType::CIRCLE:
         case ObjectType::TRIANGLE:
@@ -644,11 +633,33 @@ void PrimitiveGeometry::CreateObjectVertex(const VertexResource& vertexstruct, c
     for (auto& vertex : vertices)
     {
         vertex.Pos = {vertex.Pos.x * scale.x, vertex.Pos.y * scale.y, vertex.Pos.z * scale.z};
-        if (vertexstruct.objectType != ObjectType::CAPSULE)
+        if (type != ObjectType::CAPSULE)
         {
             vertex.Normal =
                 Normalize({vertex.Normal.x / scale.x, vertex.Normal.y / scale.y, vertex.Normal.z / scale.z});
         }
+    }
+    return vertices;
+}
+
+void PrimitiveGeometry::CreateObjectVertex(const VertexResource& vertexstruct, const PrimitiveSettings& settings)
+{
+    if (vertexstruct.entityid >= g_kMAX_ENTITIES)
+    {
+        return;
+    }
+
+    if (!ComponentManager::HasComponent(vertexstruct.entityid, ComponentType::MESH))
+    {
+        ComponentManager::ReportMissingComponentError(vertexstruct.entityid, "MeshComponent");
+        return;
+    }
+
+    auto vertices = BuildPrimitiveVertices(vertexstruct.objectType, vertexstruct.color, settings);
+    if (vertices.empty())
+    {
+        Debug::Log("ERROR: Unsupported ObjectType in CreateObjectVertex\n");
+        return;
     }
     if (UploadVertices(vertexstruct.entityid, vertices))
     {

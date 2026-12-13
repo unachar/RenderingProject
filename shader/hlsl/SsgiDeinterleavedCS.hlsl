@@ -2,7 +2,11 @@ Texture2DArray<float> DeinterleavedDepth : register(t0);
 Texture2DArray<float4> DeinterleavedNormal : register(t1);
 Texture2DArray<float4> DeinterleavedLighting : register(t2);
 StructuredBuffer<uint> RayOrder : register(t3);
+#if defined(RP_SSGI_DIRECT)
+RWTexture2D<float4> OutIndirect : register(u0);
+#else
 RWTexture2DArray<float4> OutIndirect : register(u0);
+#endif
 
 SamplerState LinearClampSampler : register(s0);
 
@@ -20,8 +24,24 @@ float3 DecodeNormal(float3 value)
     return normalize(value * 2.0f - 1.0f);
 }
 
-[numthreads(64, 1, 1)] void main(uint3 dispatchThreadId : SV_DispatchThreadID) {
-    uint linearIndex = RayOrder[dispatchThreadId.x];
+void StoreIndirect(uint2 pixel, uint2 dePixel, uint slice, float4 color)
+{
+#if defined(RP_SSGI_DIRECT)
+    // Match SsgiResolveCS, including opaque alpha on background pixels.
+    OutIndirect[pixel] = float4(color.rgb, 1.0f);
+#else
+    OutIndirect[uint3(dePixel, slice)] = color;
+#endif
+}
+
+#if defined(RP_TILED_DISPATCH)
+#define SSGI_ENTRY main2D
+#else
+#define SSGI_ENTRY main
+#endif
+[numthreads(64, 1, 1)] void SSGI_ENTRY(uint3 dispatchThreadId : SV_DispatchThreadID) {
+    uint tilesX = (FullExtent.x + 7u) / 8u;
+    uint linearIndex = RayOrder[dispatchThreadId.y * (tilesX * 64u) + dispatchThreadId.x];
     if (linearIndex == 0xffffffffu)
     {
         return;
@@ -37,7 +57,7 @@ float3 DecodeNormal(float3 value)
     float centerDepth = DeinterleavedDepth.Load(int4(dePixel, slice, 0));
     if (centerDepth <= 0.0f)
     {
-        OutIndirect[uint3(dePixel, slice)] = 0.0f;
+        StoreIndirect(pixel, dePixel, slice, 0.0f);
         return;
     }
     float3 normal = DecodeNormal(DeinterleavedNormal.Load(int4(dePixel, slice, 0)).xyz);
@@ -110,5 +130,5 @@ float3 DecodeNormal(float3 value)
     {
         indirect = 0.0f;
     }
-    OutIndirect[uint3(dePixel, slice)] = float4(max(indirect, 0.0f) * EffectParams.z, 1.0f);
+    StoreIndirect(pixel, dePixel, slice, float4(max(indirect, 0.0f) * EffectParams.z, 1.0f));
 }

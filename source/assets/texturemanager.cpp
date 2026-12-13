@@ -667,30 +667,41 @@ ComPtr<ID3D12Resource> TextureManager::AcquireUploadBuffer(ID3D12Device* device,
     return uploadBuffer;
 }
 
-void TextureManager::ReleaseUploadBuffer(ComPtr<ID3D12Resource> upload, UINT64 size, bool defer)
+void TextureManager::ReleaseUploadBuffer(ComPtr<ID3D12Resource> upload, UINT64 /*requestedSize*/, bool defer)
 {
     if (!upload)
     {
         return;
     }
+    // A first-fit checkout can return a larger buffer than the caller requested.
+    // The capacity, not the bytes copied, determines reuse and retained RAM.
+    const UINT64 capacity = upload->GetDesc().Width;
     lock_guard<mutex> lock(g_UploadMutex);
     if (defer)
     {
-        g_DeferredUploadReturns.push_back({upload, size});
+        g_DeferredUploadReturns.push_back({upload, capacity});
     }
     else
     {
         // Upload heaps are system memory on discrete GPUs. Bound the cache as well,
         // so a single large import does not remain allocated for the whole session.
         constexpr uint64_t poolLimit = 32ull * 1024 * 1024;
-        uint64_t pooled = 0;
+        uint64_t remaining = poolLimit;
+        if (capacity > remaining)
+        {
+            return;
+        }
         for (const auto& entry : g_UploadPool)
         {
-            pooled += entry.Size;
+            if (entry.Size > remaining)
+            {
+                return;
+            }
+            remaining -= entry.Size;
         }
-        if (size <= poolLimit && pooled + size <= poolLimit)
+        if (capacity <= remaining)
         {
-            g_UploadPool.push_back({upload, size});
+            g_UploadPool.push_back({upload, capacity});
         }
     }
 }

@@ -6978,6 +6978,70 @@ namespace
         return updated;
     }
 
+    enum class InstancePathState
+    {
+        Unused,
+        Occupied,
+        Error
+    };
+
+    InstancePathState ProbeInstancePath(const std::filesystem::path& path, std::string& error)
+    {
+        // Attributes describe the directory entry itself, including dangling reparse points.
+        if (GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES)
+        {
+            return InstancePathState::Occupied;
+        }
+        const DWORD reason = GetLastError();
+        if (reason == ERROR_FILE_NOT_FOUND)
+        {
+            return InstancePathState::Unused;
+        }
+        error = "インスタンスの保存先を確認できません: " + Utf8(path.filename()) +
+                " (" + std::to_string(reason) + ")";
+        return InstancePathState::Error;
+    }
+
+    std::filesystem::path FindInstancePath(const std::filesystem::path& parent, std::string& error)
+    {
+        const auto directory = parent.parent_path();
+        const auto base = parent.stem().wstring() + L"_Inst";
+        const auto extension = parent.extension().wstring();
+        // Include the temporary files used by WriteAssetFile as well as existing asset data.
+        constexpr std::array suffixes{L"", L".meta", L".graph.json", L".graph.json.meta", L".graph.recovery.json",
+                                      L".tmp", L".meta.tmp", L".graph.json.tmp"};
+        for (int index = 1; index < 1000; ++index)
+        {
+            const auto stem = base + (index == 1 ? std::wstring() : std::to_wstring(index));
+            const auto target = directory / (stem + extension);
+            auto state = InstancePathState::Unused;
+            for (const auto* suffix : suffixes)
+            {
+                auto path = target;
+                path += suffix;
+                state = ProbeInstancePath(path, error);
+                if (state != InstancePathState::Unused)
+                {
+                    break;
+                }
+            }
+            if (state == InstancePathState::Unused)
+            {
+                state = ProbeInstancePath(directory / (stem + L"_GraphBake"), error);
+            }
+            if (state == InstancePathState::Error)
+            {
+                return {};
+            }
+            if (state == InstancePathState::Unused)
+            {
+                return target;
+            }
+        }
+        error = "空いているインスタンス名がありません。別の名前の親マテリアルを使うか保存先を整理してください。";
+        return {};
+    }
+
     bool CreateMaterialInstance(AssetHandle parent, GraphDocument& parentDocument)
     {
         auto& registry = MaterialManager::Registry();
@@ -6992,22 +7056,10 @@ namespace
             parentDocument.Error = "先に親マテリアルのグラフを保存してください（インスタンスは保存済みの状態を使います）。";
             return false;
         }
-        std::filesystem::path target;
-        std::error_code error;
-        for (int index = 1; index < 1000; ++index)
+        const auto target = FindInstancePath(parentPath, parentDocument.Error);
+        if (target.empty())
         {
-            target = parentPath.parent_path() /
-                     std::filesystem::path(parentPath.stem().wstring() + L"_Inst" +
-                                           (index > 1 ? std::to_wstring(index) : std::wstring()) +
-                                           parentPath.extension().wstring());
-            if (!std::filesystem::exists(target, error))
-            {
-                break;
-            }
-        }
-        for (const wchar_t* suffix : {L".meta", L".graph.json", L".graph.json.meta", L".graph.recovery.json"})
-        {
-            std::filesystem::remove(std::filesystem::path(target.wstring() + suffix), error);
+            return false;
         }
         std::string message;
         if (!MaterialSerializer::Save(target, MaterialManager::GetRuntime(parent).Editing, message))

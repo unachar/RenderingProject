@@ -44,9 +44,15 @@ float2 OctEncode(float3 n)
     return oct * 0.5f + 0.5f;
 }
 
-[numthreads(64, 1, 1)] void main(uint3 groupId : SV_GroupID, uint lane : SV_GroupIndex) {
+// The runtime loader requests a distinct entry so old HLSL cannot masquerade as a tiled shader.
+#if defined(RP_TILED_DISPATCH)
+#define RAY_BINNING_ENTRY main2D
+#else
+#define RAY_BINNING_ENTRY main
+#endif
+[numthreads(64, 1, 1)] void RAY_BINNING_ENTRY(uint3 groupId : SV_GroupID, uint lane : SV_GroupIndex) {
     uint tilesX = (FullExtent.x + 7u) / 8u;
-    uint tileIndex = groupId.x;
+    uint tileIndex = groupId.y * tilesX + groupId.x;
     uint2 tile = uint2(tileIndex % tilesX, tileIndex / tilesX);
     uint2 local = uint2(lane & 7u, lane >> 3u);
     uint2 pixel = tile * 8u + local;

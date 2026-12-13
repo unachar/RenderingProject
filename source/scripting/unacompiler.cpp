@@ -1,5 +1,6 @@
 #include "pch.h"
 #include "unacompiler.h"
+#include "unacompilestack.h"
 #include "unacontrolflow.h"
 #include <cmath>
 #include <memory>
@@ -62,6 +63,17 @@ namespace Una
             std::unique_ptr<ExprNode> Left;
             std::unique_ptr<ExprNode> Right;
             std::vector<std::unique_ptr<ExprNode>> Arguments;
+
+            ~ExprNode()
+            {
+                // Parsing a + b + ... builds a long left spine without recursive calls.
+                // Unwind it iteratively even when emission aborted with a depth diagnostic.
+                while (Left && Left->Left)
+                {
+                    auto child = std::move(Left);
+                    Left = std::move(child->Left);
+                }
+            }
         };
 
         enum class StmtKind : uint8_t
@@ -219,9 +231,25 @@ namespace Una
             }
         }
 
+        struct CompilationDepthError
+        {
+            int Line;
+            int Column;
+        };
+
+        // Stop the entire compile rather than sending a partial AST to the next pass.
+        void CheckDepth(const CompileStack& stack, int line, int column)
+        {
+            if (!stack.HasRoom())
+            {
+                throw CompilationDepthError{line, column};
+            }
+        }
+
         class Parser
         {
           private:
+            const CompileStack m_Stack;
             const std::vector<Token>& m_Tokens;
             std::vector<Diagnostic>& m_Diagnostics;
             size_t m_Current = 0;
@@ -661,6 +689,7 @@ namespace Una
 
             std::unique_ptr<StmtNode> ParseStatement()
             {
+                CheckDepth(m_Stack, Peek().Line, Peek().Column);
                 if (Check(TokenKind::LBrace))
                 {
                     return ParseBlockStatement();
@@ -966,6 +995,7 @@ namespace Una
 
             std::unique_ptr<ExprNode> ParseAssignment()
             {
+                CheckDepth(m_Stack, Peek().Line, Peek().Column);
                 auto left = ParseLogicalOr();
                 if (Check(TokenKind::Equal) || Check(TokenKind::PlusEqual) || Check(TokenKind::MinusEqual) ||
                     Check(TokenKind::StarEqual) || Check(TokenKind::SlashEqual))
@@ -1104,6 +1134,7 @@ namespace Una
                 if (Match(TokenKind::PlusPlus) || Match(TokenKind::MinusMinus))
                 {
                     const Token op = Previous();
+                    CheckDepth(m_Stack, op.Line, op.Column);
                     auto operand = ParseUnary();
                     auto node = std::make_unique<ExprNode>();
                     node->Kind = ExprKind::IncDec;
@@ -1118,6 +1149,7 @@ namespace Una
                 if (Match(TokenKind::Minus) || Match(TokenKind::Bang) || Match(TokenKind::Plus))
                 {
                     const Token op = Previous();
+                    CheckDepth(m_Stack, op.Line, op.Column);
                     auto operand = ParseUnary();
                     if (op.Kind == TokenKind::Plus)
                     {
@@ -1444,6 +1476,7 @@ namespace Una
         class BytecodeEmitter
         {
           private:
+            const CompileStack m_Stack;
             struct LocalVar
             {
                 std::string Name;
@@ -2033,6 +2066,7 @@ namespace Una
 
             ValueType InferExprType(const ExprNode& expr) const
             {
+                CheckDepth(m_Stack, expr.Line, expr.Column);
                 switch (expr.Kind)
                 {
                     case ExprKind::BoolLiteral:
@@ -2233,6 +2267,7 @@ namespace Una
 
             void EmitStatement(StmtNode& stmt)
             {
+                CheckDepth(m_Stack, stmt.Line, stmt.Column);
                 switch (stmt.Kind)
                 {
                     case StmtKind::Block: {
@@ -3340,6 +3375,7 @@ namespace Una
 
             ValueType EmitExpression(ExprNode& expr, bool keepValue)
             {
+                CheckDepth(m_Stack, expr.Line, expr.Column);
                 ValueType resultType = ValueType::Void;
 
                 switch (expr.Kind)
@@ -4166,18 +4202,27 @@ namespace Una
         // Ensure string pool index 0 is always the empty string ""
         outProgram.StringLiterals.push_back("");
 
-        std::vector<ParsedGlobalDecl> globals;
-        std::vector<ParsedFunctionDecl> functions;
-        Parser parser(tokens, outDiagnostics);
-        parser.ParseProgram(globals, functions);
-
-        if (!outDiagnostics.empty())
+        try
         {
+            std::vector<ParsedGlobalDecl> globals;
+            std::vector<ParsedFunctionDecl> functions;
+            Parser parser(tokens, outDiagnostics);
+            parser.ParseProgram(globals, functions);
+
+            if (!outDiagnostics.empty())
+            {
+                return false;
+            }
+
+            BytecodeEmitter emitter(outProgram, outDiagnostics);
+            return emitter.CompileParsed(globals, functions);
+        }
+        catch (const CompilationDepthError& error)
+        {
+            outProgram = CompiledProgram{};
+            outDiagnostics.push_back({error.Line, error.Column, false, "式または文の入れ子が深すぎます。処理を分けてください。"});
             return false;
         }
-
-        BytecodeEmitter emitter(outProgram, outDiagnostics);
-        return emitter.CompileParsed(globals, functions);
     }
 
     void Compiler::CollectVisibleSymbols(const std::string& source, size_t cursorByteOffset,

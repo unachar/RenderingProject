@@ -63,6 +63,45 @@ namespace
         }
         return NewestShaderSourceTime() > csoTime;
     }
+
+    // VG compute passes share two HLSL files. Match their MSBuild entry points
+    // when a compiled blob is missing or older than the shader sources.
+    const char* ResolveRuntimeShaderEntry(const std::string& leaf, std::filesystem::path& source)
+    {
+        if (!leaf.starts_with("VirtualGeometry"))
+        {
+            return "main";
+        }
+        constexpr const char* traversal = "VirtualGeometryTraversalCS.hlsl";
+        constexpr const char* binning = "VirtualGeometryBinningCS.hlsl";
+        struct Variant
+        {
+            const char* Blob;
+            const char* Source;
+            const char* Entry;
+        };
+        static constexpr Variant variants[] = {
+            {"VirtualGeometryResetCS.cso", traversal, "Reset"},
+            {"VirtualGeometryTraversalCS.cso", traversal, "Traverse"},
+            {"VirtualGeometryArgumentsCS.cso", traversal, "BuildArguments"},
+            {"VirtualGeometryPartitionCS.cso", traversal, "Partition"},
+            {"VirtualGeometryRetestCS.cso", traversal, "Retest"},
+            {"VirtualGeometryTemporalArgumentsCS.cso", traversal, "BuildTemporalArguments"},
+            {"VirtualGeometryBinsResetCS.cso", binning, "Reset"},
+            {"VirtualGeometryBinsCountCS.cso", binning, "Count"},
+            {"VirtualGeometryBinsPrefixCS.cso", binning, "Prefix"},
+            {"VirtualGeometryBinsScatterCS.cso", binning, "Scatter"},
+        };
+        for (const auto& variant : variants)
+        {
+            if (leaf == variant.Blob)
+            {
+                source.replace_filename(variant.Source);
+                return variant.Entry;
+            }
+        }
+        return "main";
+    }
 } // namespace
 
 bool ShaderPipelines::CreateModelPipeline()
@@ -204,7 +243,9 @@ bool ShaderPipelines::LoadShaderBlob(const ShaderDescription& resource, bool all
         {
             source.erase(buildFolder, 6);
         }
-        source = filesystem::path(source).replace_extension(".hlsl").string();
+        filesystem::path sourcePath(source);
+        sourcePath.replace_extension(".hlsl");
+        const char* entry = ResolveRuntimeShaderEntry(leaf, sourcePath);
         const size_t psAt = leaf.rfind("PS");
         const size_t vsAt = leaf.rfind("VS");
         const size_t csAt = leaf.rfind("CS");
@@ -222,21 +263,20 @@ bool ShaderPipelines::LoadShaderBlob(const ShaderDescription& resource, bool all
         consider(csAt, "cs_6_5");
         consider(leaf.rfind("MS"), "ms_6_5"); // メッシュシェーダー（MeshletMS / VirtualGeometryMS）
         consider(leaf.rfind("AS"), "as_6_5");
-        if (target && filesystem::exists(source))
+        if (target && filesystem::exists(sourcePath))
         {
             ComPtr<ID3DBlob> errors;
-            hr = D3DCompileFromFile(filesystem::path(source).wstring().c_str(), nullptr,
-                                    D3D_COMPILE_STANDARD_FILE_INCLUDE, "main", target, D3DCOMPILE_OPTIMIZATION_LEVEL3,
-                                    0, ppBlob, &errors);
+            hr = D3DCompileFromFile(sourcePath.c_str(), nullptr, D3D_COMPILE_STANDARD_FILE_INCLUDE, entry, target,
+                                    D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, ppBlob, &errors);
             if (FAILED(hr))
             {
-                WriteGraphicsLog("Runtime shader compile failed: %s %s\n", source.c_str(),
+                WriteGraphicsLog("Runtime shader compile failed: %s [%s] %s\n", sourcePath.string().c_str(), entry,
                                  errors ? static_cast<const char*>(errors->GetBufferPointer()) : "");
             }
             else if (staleCso)
             {
                 WriteGraphicsLog("Shader: %s is older than shader sources; compiled %s at runtime\n", csoPath,
-                                 source.c_str());
+                                 sourcePath.string().c_str());
             }
         }
     }

@@ -1646,8 +1646,8 @@ bool StaticModelResource::LoadAssimpModel(const char* fileName, ID3D12Device* de
     return true;
 }
 
-bool StaticModelResource::ImportCpu(const char* fileName, bool isConvert, StaticMeshBake::Model& model,
-                                    std::string& error)
+static bool ImportStaticCpu(const char* fileName, bool isConvert, StaticMeshBake::Model& model, std::string& error,
+                            bool placementPreview)
 {
     const auto begin = chrono::steady_clock::now();
     model = {};
@@ -1707,8 +1707,11 @@ bool StaticModelResource::ImportCpu(const char* fileName, bool isConvert, Static
     }
     ModelResourceMap resourceMap;
     uint32_t nextBone = 0;
-    ModelMapImport::AddNodes(resourceMap, scene->mRootNode, nextBone);
-    ModelMapImport::AddMaterials(resourceMap, scene);
+    if (!placementPreview)
+    {
+        ModelMapImport::AddNodes(resourceMap, scene->mRootNode, nextBone);
+        ModelMapImport::AddMaterials(resourceMap, scene);
+    }
     const string dirPath = ModelPathToUtf8(modelPath.parent_path());
 
     XMFLOAT3 minPos = {FLT_MAX, FLT_MAX, FLT_MAX};
@@ -1825,6 +1828,14 @@ bool StaticModelResource::ImportCpu(const char* fileName, bool isConvert, Static
             continue;
         }
 
+        if (placementPreview)
+        {
+            auto& mesh = model.Meshes.emplace_back();
+            mesh.Vertices = std::move(vertices);
+            mesh.Indices = std::move(indices);
+            continue;
+        }
+
         // Perf: GPU頂点キャッシュ効率とオーバードロー削減のためインデックス順を最適化。
         // 頂点自体は並べ替えないので描画結果は不変。
         if (!vertices.empty())
@@ -1872,13 +1883,28 @@ bool StaticModelResource::ImportCpu(const char* fileName, bool isConvert, Static
     model.AabbCenter = {(minPos.x + maxPos.x) * 0.5f, (minPos.y + maxPos.y) * 0.5f, (minPos.z + maxPos.z) * 0.5f};
     model.AabbExtents = {(maxPos.x - minPos.x) * 0.5f, (maxPos.y - minPos.y) * 0.5f, (maxPos.z - minPos.z) * 0.5f};
     std::ostringstream map(std::ios::binary);
-    if (resourceMap.Write(map, 0))
+    if (!placementPreview && resourceMap.Write(map, 0))
     {
         model.ResourceMap = map.str();
     }
     releaseScene();
-    StaticMeshBake::AddImportTime(chrono::duration<double, milli>(chrono::steady_clock::now() - begin).count());
+    if (!placementPreview)
+    {
+        StaticMeshBake::AddImportTime(chrono::duration<double, milli>(chrono::steady_clock::now() - begin).count());
+    }
     return true;
+}
+
+bool StaticModelResource::ImportCpu(const char* fileName, bool isConvert, StaticMeshBake::Model& model,
+                                    std::string& error)
+{
+    return ImportStaticCpu(fileName, isConvert, model, error, false);
+}
+
+bool StaticModelResource::ImportPlacementMesh(const char* fileName, bool isConvert, StaticMeshBake::Model& model)
+{
+    std::string error;
+    return ImportStaticCpu(fileName, isConvert, model, error, true);
 }
 
 bool StaticModelResource::CreateFromBake(const char* fileName, ID3D12Device* device, StaticMeshBake::Model& model)

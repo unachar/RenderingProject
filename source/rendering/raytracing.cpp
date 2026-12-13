@@ -3369,6 +3369,11 @@ void Raytracing::Execute(ID3D12GraphicsCommandList* commandList, ID3D12Resource*
     constants.Stability.y = constants.Features.z != 0 && !sunFrame.ResetHistory ? 1.0f : 0.0f;
     constants.Stability.z = constants.Features.z != 0 && !ambientFrame.ResetHistory ? 1.0f : 0.0f;
     constants.Jitter = {nrdFrame.Jitter.x, nrdFrame.Jitter.y, nrdFrame.PreviousJitter.x, nrdFrame.PreviousJitter.y};
+    // Features.z: bit 0 enables denoising, bit 1 opts into material IDs in the existing guide.
+    if (constants.Features.z != 0u && NrdDenoiser::UseSpecularMaterialIds())
+    {
+        constants.Features.z |= 2u;
+    }
     memcpy(&constants.Features.w, &nrdFrame.Range, sizeof(float));
     void* mapped = nullptr;
     const CD3DX12_RANGE noRead(0, 0);

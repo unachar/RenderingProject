@@ -1,6 +1,7 @@
 #include "pch.h"
 #include "unablueprint.h"
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cmath>
 #include <cstdio>
@@ -2569,37 +2570,70 @@ namespace Una::Blueprint
 
     bool SaveToFile(const std::filesystem::path& path, const Asset& asset, std::string& outError)
     {
+        outError.clear();
         std::error_code error;
-        if (path.has_parent_path())
+        const auto target = std::filesystem::absolute(path, error);
+        if (path.empty() || error || target.filename().empty())
         {
-            std::filesystem::create_directories(path.parent_path(), error);
+            outError = "UNA ブループリントの保存先が不正です";
+            return false;
         }
-        // 書きかけのファイルを読まれないように、一時ファイルに書いてから置き換える
-        const std::filesystem::path temporary = path.string() + ".tmp";
-        {
-            std::ofstream file(temporary, std::ios::binary | std::ios::trunc);
-            if (!file.is_open())
-            {
-                outError = "UNA ブループリントを保存できません: " + path.generic_string();
-                return false;
-            }
-            file << Serialize(asset);
-            if (!file.good())
-            {
-                outError = "UNA ブループリントの書き込みに失敗しました: " + path.generic_string();
-                return false;
-            }
-        }
-        std::filesystem::rename(temporary, path, error);
+        const auto directory = target.parent_path();
+        std::filesystem::create_directories(directory, error);
         if (error)
         {
-            std::filesystem::remove(path, error);
-            std::filesystem::rename(temporary, path, error);
-            if (error)
+            outError = "UNA ブループリントの保存先フォルダを作成できません";
+            return false;
+        }
+        const std::string contents = Serialize(asset);
+
+        // Stage a complete save beside the target. Never truncate another writer's staging file.
+        static std::atomic<uint64_t> nextTemporary{0};
+        const auto prefix = L".unabp-save-" + std::to_wstring(GetCurrentProcessId()) + L"-";
+        std::filesystem::path temporary;
+        HANDLE file = INVALID_HANDLE_VALUE;
+        for (unsigned attempt = 0; attempt < 16; ++attempt)
+        {
+            const auto serial = nextTemporary.fetch_add(1, std::memory_order_relaxed);
+            temporary = directory / (prefix + std::to_wstring(serial) + L".tmp");
+            file = CreateFileW(temporary.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (file != INVALID_HANDLE_VALUE || GetLastError() != ERROR_FILE_EXISTS)
             {
-                outError = "UNA ブループリントの置き換えに失敗しました: " + error.message();
-                return false;
+                break;
             }
+        }
+        if (file == INVALID_HANDLE_VALUE)
+        {
+            outError = "UNA ブループリントの一時ファイルを作成できません";
+            return false;
+        }
+
+        size_t offset = 0;
+        constexpr size_t chunkBytes = 1u << 20;
+        while (offset < contents.size())
+        {
+            const auto count = static_cast<DWORD>((std::min)(chunkBytes, contents.size() - offset));
+            DWORD bytesWritten = 0;
+            if (!WriteFile(file, contents.data() + offset, count, &bytesWritten, nullptr) || bytesWritten != count)
+            {
+                break;
+            }
+            offset += count;
+        }
+        const bool flushed = offset == contents.size() && FlushFileBuffers(file);
+        const bool closed = CloseHandle(file);
+        if (!flushed || !closed)
+        {
+            DeleteFileW(temporary.c_str());
+            outError = "UNA ブループリントの書き込みに失敗しました。元のファイルは置き換えていません";
+            return false;
+        }
+        // Only replace the destination atomically. A failed rename must never remove it.
+        if (!MoveFileExW(temporary.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+        {
+            DeleteFileW(temporary.c_str());
+            outError = "UNA ブループリントを置き換えできません。保存先の種類、使用状況、書き込み権限を確認してください";
+            return false;
         }
         return true;
     }

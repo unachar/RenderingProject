@@ -1,0 +1,180 @@
+// Cases are driven with an open-list/submitted/completed graphics fence model.
+#include <algorithm>
+#include <array>
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <memory>
+#include <utility>
+
+@NEW@
+using UINT = unsigned;
+using UINT64 = uint64_t;
+using D3D12_GPU_VIRTUAL_ADDRESS = uint64_t;
+struct D3D12_GPU_DESCRIPTOR_HANDLE { size_t ptr{}; };
+struct D3D12_CPU_DESCRIPTOR_HANDLE { size_t ptr{}; };
+constexpr int D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV = 1, D3D12_SRV_DIMENSION_TEXTURE3D = 2,
+              D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING = 3, DXGI_FORMAT_R16_FLOAT = 4;
+struct D3D12_SHADER_RESOURCE_VIEW_DESC {
+    int Format{}, ViewDimension{}, Shader4ComponentMapping{};
+    struct { UINT MipLevels{}; } Texture3D;
+};
+struct ID3D12Resource {
+    int Id;
+    auto GetDesc() const { struct { int Format; } desc{DXGI_FORMAT_R16_FLOAT}; return desc; }
+    UINT64 GetGPUVirtualAddress() const { return 1000; }
+};
+template<class T> struct ComPtr {
+    std::shared_ptr<T> Value;
+    T* Get() const { return Value.get(); }
+    T* operator->() const { return Get(); }
+    explicit operator bool() const { return bool(Value); }
+    void Reset() { Value.reset(); }
+};
+
+namespace RendererState {
+constexpr UINT g_kCLOUD_DESCRIPTOR_START = 50, g_kATMOSPHERE_LUT_DESCRIPTOR_START = 66;
+}
+constexpr UINT kFrames = 3, kConstantStride = 512;
+@LAYOUT@
+namespace GraphicsDevice {
+UINT64 pending = 5, completed = 4;
+UINT64 GetPendingSubmissionFence() { return pending; }
+UINT64 GetCompletedFence() { return completed; }
+}
+int failures = 0, writes = 0;
+void check(bool value, const char* name) {
+    if (!value) { std::fprintf(stderr, "FAIL: %s\n", name); ++failures; }
+}
+struct Entry { int Id{}; UINT64 LastUse{}; };
+std::array<Entry, 120> heap;
+struct ID3D12Device {
+    UINT GetDescriptorHandleIncrementSize(int) const { return 1; }
+    void CreateShaderResourceView(ID3D12Resource* res, const D3D12_SHADER_RESOURCE_VIEW_DESC* view,
+                                  D3D12_CPU_DESCRIPTOR_HANDLE slot) {
+        check(view->ViewDimension == D3D12_SRV_DIMENSION_TEXTURE3D && view->Texture3D.MipLevels == 1,
+              "correct typed 3D SRV");
+        check(heap.at(slot.ptr).LastUse <= GraphicsDevice::completed, "rewrite of an in-flight descriptor");
+        heap.at(slot.ptr).Id = res ? res->Id : 0;
+        ++writes;
+    }
+} device, *g_Device = &device;
+struct ID3D12GraphicsCommandList {
+    std::array<UINT,32> Bound{};
+    void SetGraphicsRootConstantBufferView(UINT, UINT64) {}
+    void SetGraphicsRootDescriptorTable(UINT root, D3D12_GPU_DESCRIPTOR_HANDLE handle) {
+        Bound[root] = UINT(handle.ptr);
+        heap.at(handle.ptr).LastUse = GraphicsDevice::pending;
+    }
+};
+D3D12_CPU_DESCRIPTOR_HANDLE Cpu(UINT slot) { return {slot}; }
+D3D12_GPU_DESCRIPTOR_HANDLE Gpu(UINT slot) { return {slot}; }
+bool g_SimulationBound = false;
+bool g_Heap = true;
+auto volume(int id) { return ComPtr<ID3D12Resource>{std::make_shared<ID3D12Resource>(id)}; }
+auto g_BaseNoise = volume(1), g_DetailNoise = volume(2), g_Constants = volume(10);
+@RESOURCES@
+@SELECT@
+
+namespace CloudRenderer {
+D3D12_GPU_VIRTUAL_ADDRESS CopyFogResources(ID3D12Device*, D3D12_CPU_DESCRIPTOR_HANDLE, UINT);
+void BindLighting(ID3D12GraphicsCommandList*, UINT);
+void BindForwardLighting(ID3D12GraphicsCommandList*, UINT);
+}
+@LIGHT@
+@RAY@
+void Draw(ID3D12GraphicsCommandList* commands) {
+    @DRAW@
+}
+
+#ifdef VERSIONED_SIMULATION
+bool Commit(int id) {
+    const UINT slot = FindSimulationSrvSlot();
+    if (slot == kFrames) return false;
+    PublishSimulationVolume(slot, volume(id));
+    return true;
+}
+#else
+bool Commit(int id) {
+    g_SimulationVolume = volume(id);
+    if (g_SimulationBound) BindBaseVolume(g_SimulationVolume.Get());
+    return true;
+}
+#endif
+
+void VerifyBinds(int id, UINT skipForReflection = 0)
+{
+    ID3D12GraphicsCommandList cmd;
+    CloudRenderer::BindLighting(&cmd, 1);
+    CloudRenderer::BindForwardLighting(&cmd, 1);
+    Draw(&cmd);
+    const auto slot = cmd.Bound[20];
+    check(slot == cmd.Bound[24] && slot == cmd.Bound[1], "all three base root tables");
+    check(heap[slot].Id == id, "actual selected volume");
+    check(cmd.Bound[21] == kDetailSrv && cmd.Bound[25] == kDetailSrv && cmd.Bound[2] == kDetailSrv,
+          "fixed detail root tables");
+    if (!skipForReflection) {
+        const auto cbv = CloudRenderer::CopyFogResources(&device, Cpu(100), 1);
+        check(cbv == 1512 && heap[100].Id == id && heap[101].Id == 2, "RT heap base/detail pair");
+    }
+}
+int main()
+{
+    heap[kBaseSrv].Id = 1;
+    heap[kDetailSrv].Id = 2;
+    VerifyBinds(1);
+    SelectBaseVolume(true);
+    VerifyBinds(1);
+    check(Commit(20), "initial simulation slot");
+    const int writesAfterCommit = writes;
+    SelectBaseVolume(true);
+    VerifyBinds(20);
+    SelectBaseVolume(false);
+    VerifyBinds(1);
+    SelectBaseVolume(true);
+    VerifyBinds(20);
+    check(writes == writesAfterCommit + 6, "only the RT's two per-frame descriptors written, no mode writes");
+    check(heap[kBaseSrv].Id == 1, "procedural slot immutable");
+
+#ifdef VERSIONED_SIMULATION
+    const UINT first = g_SimulationSrvSlot;
+    auto oldIdentity = g_SimulationSrvs[first].Volume.Value;
+    std::weak_ptr<ID3D12Resource> oldRef = oldIdentity;
+    oldIdentity.reset();
+    check(Commit(21), "new size publishes to different slot while old commands still open");
+    const UINT second = g_SimulationSrvSlot;
+    check(first != second && heap[kSimulationSrv + first].Id == 20 && !oldRef.expired(),
+          "old resource and descriptor stay alive");
+    VerifyBinds(21);
+    check(Commit(22), "third slot still available");
+    VerifyBinds(22);
+    check(!Commit(23), "all slots in flight, defer replacement");
+    CollectSimulationSrvs(GraphicsDevice::completed);
+    check(!oldRef.expired(), "queue drain did not complete the open command list");
+    GraphicsDevice::completed = 5;
+    GraphicsDevice::pending = 6;
+    CollectSimulationSrvs(GraphicsDevice::completed);
+    check(oldRef.expired(), "completed old generation retired");
+    check(Commit(23), "reuse after submission fence completes");
+    VerifyBinds(23);
+    GraphicsDevice::completed = 6;
+    GraphicsDevice::pending = 7;
+    const auto usedByCopy = g_SimulationSrvSlot;
+    CloudRenderer::CopyFogResources(&device, Cpu(100), 2); // no graphics-table binding in fence 7
+    auto rtOnly = std::weak_ptr<ID3D12Resource>(g_SimulationSrvs[usedByCopy].Volume.Value);
+    check(Commit(24), "new volume after RT-only use");
+    CollectSimulationSrvs(GraphicsDevice::completed);
+    check(!rtOnly.expired(), "RT-only source pinned across replacement");
+    check(g_SimulationSrvs[g_SimulationSrvSlot].Fence == GraphicsDevice::pending,
+          "upload destination pinned before it is drawn");
+    GraphicsDevice::completed = 7;
+    CollectSimulationSrvs(GraphicsDevice::completed);
+    check(rtOnly.expired(), "RT copy retired on its submission fence");
+#endif
+
+    if (failures) {
+        std::fprintf(stderr, "%d failed SRV lifetime assertions\n", failures);
+        return 1;
+    }
+    std::puts("PASS: cloud base/detail tables, immutable procedural source, simulation descriptor and RT retire fences");
+}

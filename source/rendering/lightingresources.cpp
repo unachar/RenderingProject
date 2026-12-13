@@ -205,7 +205,7 @@ namespace
 
     void BuildShadowFocusBounds(XMVECTOR& outCenter, float& outRadius);
     void BuildShadowViewProjection(const RuntimeLightState& runtimeLight, const ShadowFocusBounds& focus,
-                                   XMMATRIX& outLightViewProjection, XMFLOAT4& outShadowMapParams);
+                                   bool virtualMode, XMMATRIX& outLightViewProjection, XMFLOAT4& outShadowMapParams);
     void BuildVirtualDirectionalShadowViewProjection(const RuntimeLightState& runtimeLight, UINT level,
                                                      XMMATRIX& outLightViewProjection, XMFLOAT4& outShadowMapParams);
     bool IsShadowBoundsEntity(EntityID entity);
@@ -302,7 +302,45 @@ namespace
                memcmp(&transform.WorldMatrix, &transform.PreviousWorldMatrix, sizeof(transform.WorldMatrix)) != 0;
     }
 
-    void RebuildLightCache()
+    void ConfigureShadowTargets(UINT requestedLayers)
+    {
+        const auto& memory = GpuMemoryBudget::Options;
+        // VSM page addressing retains its logical 2048 grid. Conventional maps can use 1024.
+        const UINT resolution = memory.Enabled && RendererSettings::GetShadowMapMethod() == ShadowMapMethod::ShadowMap
+                                    ? memory.ShadowResolution
+                                    : RendererState::g_kSHADOW_MAP_SIZE;
+        UINT layers = memory.Enabled ? max(requestedLayers, 1u) : RendererState::g_kMAX_SHADOW_LIGHTS;
+        auto* shadow = RenderTargets::GetShadowDepthResource();
+        static UINT shrinkFrames = 0;
+        if (shadow && layers < shadow->GetDesc().DepthOrArraySize && !GpuMemoryBudget::UnderPressure())
+        {
+            // Light visibility can fluctuate near the frustum edge. Shrink only after sustained spare capacity.
+            if (++shrinkFrames < 240)
+            {
+                layers = shadow->GetDesc().DepthOrArraySize;
+            }
+        }
+        else
+        {
+            shrinkFrames = 0;
+        }
+        if (RenderTargets::ConfigureShadowDepthBuffer(layers, resolution))
+        {
+            for (auto& level : g_VirtualShadowPageCache)
+            {
+                for (auto& row : level)
+                {
+                    for (auto& page : row)
+                    {
+                        page.Valid = false;
+                        page.StaticValid = false;
+                    }
+                }
+            }
+        }
+    }
+
+    void RebuildLightCache(bool configureTargets = false)
     {
         const bool referenceDraw = IsShadowReferenceDrawEnabled();
         g_CachedDirectionalLight = {};
@@ -315,20 +353,6 @@ namespace
         memset(g_VirtualShadowResidencyRows, 0, sizeof(g_VirtualShadowResidencyRows));
         g_DirectionalShadowMode = 0.0f;
         g_CurrentShadowPassIndex = 0;
-        for (UINT i = 0; i < RendererState::g_kMAX_SHADOW_LIGHTS; ++i)
-        {
-            g_ShadowLightEntities[i] = g_kINVALID_ENTITY;
-            g_ShadowLightViewProjections[i] = XMMatrixIdentity();
-            g_ShadowMapParams[i] =
-                XMFLOAT4(1.0f / static_cast<float>(RendererState::GetShadowMapSize()), 0.000008f, 0.00001f, 0.0f);
-        }
-        for (UINT i = 0; i < RendererState::g_kMAX_VIRTUAL_SHADOW_LEVELS; ++i)
-        {
-            g_VirtualShadowViewProjections[i] = XMMatrixIdentity();
-            g_VirtualShadowParams[i] = XMFLOAT4(-1.0f, 1.0f / RendererState::GetShadowMapSize(), 0.0f, 0.0f);
-            g_VirtualShadowPageOrigins[i] =
-                XMFLOAT4(0.0f, 0.0f, static_cast<float>(RendererState::g_kVIRTUAL_SHADOW_PAGES_PER_DIMENSION), 0.0f);
-        }
 
         // シャドウ付きライトの予算は先着順で消費されるため、
         // 「平行光源 → カメラに近いローカルライト」の順に並べ替えてから処理する。
@@ -364,7 +388,12 @@ namespace
             sort(orderedLights.begin(), orderedLights.end());
         }
         const bool needsRasterShadowMaps = Raytracing::NeedsRasterShadowMaps();
-        std::optional<ShadowFocusBounds> shadowFocus;
+        const bool requestedVirtual = RendererSettings::GetShadowMapMethod() == ShadowMapMethod::VirtualShadowMap;
+        const UINT requestedBudget =
+            min(static_cast<UINT>(RendererSettings::GetShadowLightBudget()), RendererState::g_kMAX_SHADOW_LIGHTS);
+        std::array<EntityID, RendererState::g_kMAX_SHADOW_LIGHTS> candidates{};
+        UINT candidateCount = 0;
+        bool hasDirectionalCandidate = false;
         for (const auto& ordered : orderedLights)
         {
             const EntityID entity = ordered.second;
@@ -383,8 +412,6 @@ namespace
                 g_CachedShadowLight.Position = transform.Position;
                 g_CachedShadowLight.HasLight = true;
             }
-            const UINT shadowLightBudget =
-                min(static_cast<UINT>(RendererSettings::GetShadowLightBudget()), RendererState::g_kMAX_SHADOW_LIGHTS);
             // ラスタの影が必要な場合も、寄与しないローカルライトのマップは省略する。
             bool skipShadowMap = false;
             if (needsRasterShadowMaps && light.CastShadow && light.Type != LightType::Directional)
@@ -395,73 +422,10 @@ namespace
                     ++RenderCulling::MutableStats().ShadowMapsSkipped;
                 }
             }
-            if (needsRasterShadowMaps && light.CastShadow && !skipShadowMap && g_ShadowLightCount < shadowLightBudget)
+            if (needsRasterShadowMaps && light.CastShadow && !skipShadowMap && candidateCount < requestedBudget)
             {
-                RuntimeLightState shadowLight{};
-                shadowLight.Component = light;
-                shadowLight.Position = transform.Position;
-                shadowLight.HasLight = true;
-                const bool useMultiLevelDirectional =
-                    light.Type == LightType::Directional && g_VirtualShadowLightEntity == g_kINVALID_ENTITY;
-                if (useMultiLevelDirectional)
-                {
-                    g_VirtualShadowLightEntity = entity;
-                    const bool virtualMode =
-                        RendererSettings::GetShadowMapMethod() == ShadowMapMethod::VirtualShadowMap;
-                    if (virtualMode)
-                    {
-                        g_DirectionalShadowMode = 1.0f;
-                    }
-                    else
-                    {
-                        g_DirectionalShadowMode = 2.0f;
-                    }
-                    UINT shadowLevelCount;
-                    if (virtualMode)
-                    {
-                        shadowLevelCount = RendererSettings::GetVirtualClipmapLevels();
-                    }
-                    else
-                    {
-                        shadowLevelCount = RendererSettings::GetShadowCascadeCount();
-                    }
-                    const UINT requestedLevels = static_cast<UINT>(shadowLevelCount);
-                    g_VirtualShadowLevelCount = min(requestedLevels, shadowLightBudget - g_ShadowLightCount);
-                    for (UINT level = 0; level < g_VirtualShadowLevelCount; ++level)
-                    {
-                        const UINT viewIndex = g_ShadowLightCount++;
-                        g_ShadowLightEntities[viewIndex] = entity;
-                        UINT shadowLevel;
-                        if (virtualMode)
-                        {
-                            shadowLevel = level;
-                        }
-                        else
-                        {
-                            shadowLevel = level + 4;
-                        }
-                        BuildVirtualDirectionalShadowViewProjection(shadowLight, shadowLevel,
-                                                                    g_ShadowLightViewProjections[viewIndex],
-                                                                    g_ShadowMapParams[viewIndex]);
-                        g_VirtualShadowViewProjections[level] = g_ShadowLightViewProjections[viewIndex];
-                        g_VirtualShadowParams[level] =
-                            XMFLOAT4(static_cast<float>(viewIndex), g_ShadowMapParams[viewIndex].x,
-                                     g_ShadowMapParams[viewIndex].y, g_ShadowMapParams[viewIndex].z);
-                    }
-                }
-                else
-                {
-                    g_ShadowLightEntities[g_ShadowLightCount] = entity;
-                    // Scene-only bounds, shared by lights in this rebuild, not across scene/camera changes.
-                    if (!shadowFocus)
-                    {
-                        auto& focus = shadowFocus.emplace();
-                        BuildShadowFocusBounds(focus.Center, focus.Radius);
-                    }
-                    BuildShadowViewProjection(shadowLight, *shadowFocus, g_ShadowLightViewProjections[g_ShadowLightCount],
-                                              g_ShadowMapParams[g_ShadowLightCount]);
-                    ++g_ShadowLightCount;
-                }
+                candidates[candidateCount++] = entity;
+                hasDirectionalCandidate = hasDirectionalCandidate || light.Type == LightType::Directional;
             }
             if (light.Type == LightType::Directional && !g_CachedDirectionalLight.HasLight)
             {
@@ -479,6 +443,81 @@ namespace
             else
             {
                 g_CachedShadowLight = g_CachedAnyLight;
+            }
+        }
+
+        // Reconfigure before assigning projection indices or marking any VSM pages valid.
+        if (configureTargets)
+        {
+            const UINT directionalLevels = requestedVirtual ? RendererSettings::GetVirtualClipmapLevels()
+                                                            : RendererSettings::GetShadowCascadeCount();
+            const UINT additionalLayers = hasDirectionalCandidate ? directionalLevels - 1u : 0u;
+            ConfigureShadowTargets(min(requestedBudget, candidateCount + additionalLayers));
+        }
+        auto* shadowResource = RenderTargets::GetShadowDepthResource();
+        const auto shadowDesc = shadowResource ? shadowResource->GetDesc() : D3D12_RESOURCE_DESC{};
+        const UINT shadowLightBudget = min(requestedBudget, static_cast<UINT>(shadowDesc.DepthOrArraySize));
+        // A failed upgrade can retain a 1024 conventional array. It cannot hold the 2048 VSM page grid.
+        const bool virtualMode = requestedVirtual && shadowDesc.Width == RendererState::g_kSHADOW_MAP_SIZE &&
+                                 shadowDesc.Height == RendererState::g_kSHADOW_MAP_SIZE;
+        for (UINT i = 0; i < RendererState::g_kMAX_SHADOW_LIGHTS; ++i)
+        {
+            g_ShadowLightEntities[i] = g_kINVALID_ENTITY;
+            g_ShadowLightViewProjections[i] = XMMatrixIdentity();
+            g_ShadowMapParams[i] =
+                XMFLOAT4(1.0f / static_cast<float>(RendererState::GetShadowMapSize()), 0.000008f, 0.00001f, 0.0f);
+        }
+        for (UINT i = 0; i < RendererState::g_kMAX_VIRTUAL_SHADOW_LEVELS; ++i)
+        {
+            g_VirtualShadowViewProjections[i] = XMMatrixIdentity();
+            g_VirtualShadowParams[i] = XMFLOAT4(-1.0f, 1.0f / RendererState::GetShadowMapSize(), 0.0f, 0.0f);
+            g_VirtualShadowPageOrigins[i] =
+                XMFLOAT4(0.0f, 0.0f, static_cast<float>(RendererState::g_kVIRTUAL_SHADOW_PAGES_PER_DIMENSION), 0.0f);
+        }
+
+        std::optional<ShadowFocusBounds> shadowFocus;
+        for (UINT i = 0; i < candidateCount && g_ShadowLightCount < shadowLightBudget; ++i)
+        {
+            const EntityID entity = candidates[i];
+            const auto& light = ComponentManager::GetComponentUnchecked<LightComponent>(entity);
+            const auto& transform = ComponentManager::GetComponentUnchecked<TransformComponent>(entity);
+            const RuntimeLightState shadowLight{light, transform.Position, true};
+            const bool useMultiLevelDirectional =
+                light.Type == LightType::Directional && g_VirtualShadowLightEntity == g_kINVALID_ENTITY;
+            if (useMultiLevelDirectional)
+            {
+                g_VirtualShadowLightEntity = entity;
+                g_DirectionalShadowMode = virtualMode ? 1.0f : 2.0f;
+                const UINT requestedLevels = virtualMode ? RendererSettings::GetVirtualClipmapLevels()
+                                                         : RendererSettings::GetShadowCascadeCount();
+                g_VirtualShadowLevelCount = min(requestedLevels, shadowLightBudget - g_ShadowLightCount);
+                for (UINT level = 0; level < g_VirtualShadowLevelCount; ++level)
+                {
+                    const UINT viewIndex = g_ShadowLightCount++;
+                    g_ShadowLightEntities[viewIndex] = entity;
+                    const UINT shadowLevel = virtualMode ? level : level + 4u;
+                    BuildVirtualDirectionalShadowViewProjection(shadowLight, shadowLevel,
+                                                                g_ShadowLightViewProjections[viewIndex],
+                                                                g_ShadowMapParams[viewIndex]);
+                    g_VirtualShadowViewProjections[level] = g_ShadowLightViewProjections[viewIndex];
+                    g_VirtualShadowParams[level] =
+                        XMFLOAT4(static_cast<float>(viewIndex), g_ShadowMapParams[viewIndex].x,
+                                 g_ShadowMapParams[viewIndex].y, g_ShadowMapParams[viewIndex].z);
+                }
+            }
+            else
+            {
+                g_ShadowLightEntities[g_ShadowLightCount] = entity;
+                // Scene-only bounds, shared by lights in this rebuild, not across scene/camera changes.
+                if (!shadowFocus)
+                {
+                    auto& focus = shadowFocus.emplace();
+                    BuildShadowFocusBounds(focus.Center, focus.Radius);
+                }
+                BuildShadowViewProjection(shadowLight, *shadowFocus, virtualMode,
+                                          g_ShadowLightViewProjections[g_ShadowLightCount],
+                                          g_ShadowMapParams[g_ShadowLightCount]);
+                ++g_ShadowLightCount;
             }
         }
 
@@ -1040,7 +1079,7 @@ namespace
     }
 
     void BuildShadowViewProjection(const RuntimeLightState& runtimeLight, const ShadowFocusBounds& focus,
-                                   XMMATRIX& outLightViewProjection, XMFLOAT4& outShadowMapParams)
+                                   bool virtualMode, XMMATRIX& outLightViewProjection, XMFLOAT4& outShadowMapParams)
     {
         XMFLOAT3 lightDirection;
         if (runtimeLight.HasLight)
@@ -1164,8 +1203,11 @@ namespace
             shadowSize = RendererState::GetShadowMapSize();
         }
         outLightViewProjection = XMMatrixTranspose(lightView * lightProjection);
-        outShadowMapParams = XMFLOAT4(1.0f / static_cast<float>(shadowSize), RendererSettings::GetShadowDepthBias(),
-                                      RendererSettings::GetShadowNormalBias(), 1.0f);
+        const float depthBias = virtualMode ? RendererSettings::GetShadowDepthBias()
+                                            : RendererSettings::GetConventionalShadowDepthBias();
+        const float normalBias = virtualMode ? RendererSettings::GetShadowNormalBias()
+                                             : RendererSettings::GetConventionalShadowNormalBias();
+        outShadowMapParams = XMFLOAT4(1.0f / static_cast<float>(shadowSize), depthBias, normalBias, 1.0f);
     }
 
     void BuildVirtualDirectionalShadowViewProjection(const RuntimeLightState& runtimeLight, UINT level,
@@ -1276,10 +1318,13 @@ namespace
         {
             virtualLevelBiasScale = static_cast<float>(1u << actualLevel);
         }
-        outShadowMapParams =
-            XMFLOAT4(1.0f / static_cast<float>(RendererState::GetShadowMapSize()),
-                     RendererSettings::GetShadowDepthBias() * biasScale * virtualLevelBiasScale,
-                     RendererSettings::GetShadowNormalBias() * biasScale * virtualLevelBiasScale, 1.0f);
+        const float depthBias = conventionalCascade ? RendererSettings::GetConventionalShadowDepthBias()
+                                                     : RendererSettings::GetShadowDepthBias();
+        const float normalBias = conventionalCascade ? RendererSettings::GetConventionalShadowNormalBias()
+                                                      : RendererSettings::GetShadowNormalBias();
+        outShadowMapParams = XMFLOAT4(1.0f / static_cast<float>(RendererState::GetShadowMapSize()),
+                                     depthBias * biasScale * virtualLevelBiasScale,
+                                     normalBias * biasScale * virtualLevelBiasScale, 1.0f);
     }
 
 } // 名前空間
@@ -1293,42 +1338,7 @@ void LightingResources::BeginFrame()
     m_TransientCbSlot = 0;
     MaterialBindings::BeginFrame(); // 一時定数の使い回しキャッシュを捨てる
     InstancingSystem::BeginFrame(); // "Sky" エンティティの一覧を作り直す
-    RebuildLightCache();
-    const auto& memory = GpuMemoryBudget::Options;
-    // VSM page addressing retains its logical 2048 grid. Conventional maps can use 1024.
-    const UINT resolution = memory.Enabled && RendererSettings::GetShadowMapMethod() == ShadowMapMethod::ShadowMap
-                                ? memory.ShadowResolution
-                                : RendererState::g_kSHADOW_MAP_SIZE;
-    UINT layers = memory.Enabled ? max(g_ShadowLightCount, 1u) : RendererState::g_kMAX_SHADOW_LIGHTS;
-    auto* shadow = RenderTargets::GetShadowDepthResource();
-    static UINT shrinkFrames = 0;
-    if (shadow && layers < shadow->GetDesc().DepthOrArraySize && !GpuMemoryBudget::UnderPressure())
-    {
-        // Light visibility can fluctuate near the frustum edge. Shrink only after sustained spare capacity.
-        if (++shrinkFrames < 240)
-        {
-            layers = shadow->GetDesc().DepthOrArraySize;
-        }
-    }
-    else
-    {
-        shrinkFrames = 0;
-    }
-    if (RenderTargets::ConfigureShadowDepthBuffer(layers, resolution))
-    {
-        for (auto& level : g_VirtualShadowPageCache)
-        {
-            for (auto& row : level)
-            {
-                for (auto& page : row)
-                {
-                    page.Valid = false;
-                    page.StaticValid = false;
-                }
-            }
-        }
-        RebuildLightCache();
-    }
+    RebuildLightCache(true);
 }
 
 UINT LightingResources::GetShadowLightCount()

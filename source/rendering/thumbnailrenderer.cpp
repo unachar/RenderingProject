@@ -12,6 +12,9 @@
 #include "assets/thumbnailcache.h"
 #include "assets/texturecachestorage.h"
 #include "assets/thumbnailmanifest.h"
+#include "editor/prefabformat.h"
+#include "scene/scenefile.h"
+#include "primitivegeometry.h"
 #include <cimport.h>
 #include <postprocess.h>
 #include <scene.h>
@@ -131,7 +134,7 @@ namespace
     }
 
     ThumbnailPrepared::MeshPart ReadMeshMaterial(const aiScene& scene, const aiMesh& mesh,
-                                                 const std::filesystem::path& modelPath)
+                                                 const std::filesystem::path& modelPath, bool allowBorrow)
     {
         ThumbnailPrepared::MeshPart part;
         if (mesh.mMaterialIndex >= scene.mNumMaterials)
@@ -218,7 +221,7 @@ namespace
             {
                 texture.Path =
                     (modelPath.parent_path() / std::filesystem::u8path(reference.C_Str())).lexically_normal();
-                texture.BorrowedDescriptor = TextureManager::FindLoadedTexture(texture.Path);
+                texture.BorrowedDescriptor = allowBorrow ? TextureManager::FindLoadedTexture(texture.Path) : -1;
                 if (texture.BorrowedDescriptor >= 0)
                 {
                     texture.Borrowed = TextureManager::GetTextureResource(texture.BorrowedDescriptor);
@@ -228,7 +231,8 @@ namespace
         return part;
     }
 
-    void ReadMeshNode(const aiScene& scene, const aiNode& node, const aiMatrix4x4& parent, ThumbnailPrepared& input)
+    bool ReadMeshNode(const aiScene& scene, const aiNode& node, const aiMatrix4x4& parent, ThumbnailPrepared& input,
+                      size_t limit)
     {
         auto& vertices = input.Geometry;
         const auto transform = parent * node.mTransformation;
@@ -237,7 +241,7 @@ namespace
         for (unsigned int index = 0; index < node.mNumMeshes; ++index)
         {
             const auto& mesh = *scene.mMeshes[node.mMeshes[index]];
-            auto part = ReadMeshMaterial(scene, mesh, input.SourcePath);
+            auto part = ReadMeshMaterial(scene, mesh, input.SourcePath, input.AllowBorrow);
             part.FirstVertex = static_cast<UINT>(vertices.size());
             aiColor4D color(1, 1, 1, 1);
             if (mesh.mMaterialIndex < scene.mNumMaterials)
@@ -250,6 +254,11 @@ namespace
                 if (face.mNumIndices != 3)
                 {
                     continue;
+                }
+                if (vertices.size() > limit || limit - vertices.size() < 3)
+                {
+                    input.Error = "Thumbnail mesh exceeds its vertex budget";
+                    return false;
                 }
                 for (unsigned int corner = 0; corner < 3; ++corner)
                 {
@@ -273,7 +282,251 @@ namespace
         }
         for (unsigned int child = 0; child < node.mNumChildren; ++child)
         {
-            ReadMeshNode(scene, *node.mChildren[child], transform, input);
+            if (!ReadMeshNode(scene, *node.mChildren[child], transform, input, limit))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    uint64_t MeshDependencyRevision(const std::filesystem::path& path)
+    {
+        return ThumbnailRenderer::SourceRevision(path) ^
+               ThumbnailRenderer::SourceRevision(path.wstring() + L".meta");
+    }
+
+    void ImportThumbnailMesh(ThumbnailPrepared& input, size_t limit)
+    {
+        std::vector<std::filesystem::path> importedFiles;
+        ThumbnailMeshIO io(importedFiles);
+        auto callbacks = io.Callbacks();
+        const auto utf8Path = input.SourcePath.generic_u8string();
+        const auto* scene = aiImportFileEx(std::string(utf8Path.begin(), utf8Path.end()).c_str(),
+                                           aiProcess_Triangulate | aiProcess_GenSmoothNormals |
+                                               aiProcess_ConvertToLeftHanded | aiProcess_ValidateDataStructure,
+                                           &callbacks);
+        const std::unique_ptr<const aiScene, decltype(&aiReleaseImport)> owner(scene, aiReleaseImport);
+        if (scene && scene->mRootNode)
+        {
+            ReadMeshNode(*scene, *scene->mRootNode, aiMatrix4x4(), input, limit);
+        }
+        if (input.Geometry.empty() && input.Error.empty())
+        {
+            input.Error = "Mesh contains no triangles";
+        }
+        for (const auto& file : importedFiles)
+        {
+            if (file != input.SourcePath)
+            {
+                input.SourceDependencies.push_back({file, MeshDependencyRevision(file)});
+            }
+        }
+    }
+
+    std::filesystem::path PrefabMeshPath(const std::filesystem::path& prefab, const std::string& reference)
+    {
+        if (reference.empty())
+        {
+            return {};
+        }
+        auto path = std::filesystem::u8path(reference);
+        if (path.is_relative())
+        {
+            std::error_code error;
+            if (std::filesystem::is_regular_file(path, error))
+            {
+                path = std::filesystem::absolute(path);
+            }
+            else
+            {
+                path = prefab.parent_path() / path;
+            }
+        }
+        return path.lexically_normal();
+    }
+
+    bool TransformPrefabVertices(std::vector<StaticModelVertex>& vertices, DirectX::FXMMATRIX matrix)
+    {
+        const float determinant = XMVectorGetX(XMMatrixDeterminant(matrix));
+        if (!std::isfinite(determinant) || determinant == 0.0f)
+        {
+            return false;
+        }
+        const auto normalMatrix = XMMatrixTranspose(XMMatrixInverse(nullptr, matrix));
+        for (auto& vertex : vertices)
+        {
+            const auto position = XMVector3TransformCoord(XMLoadFloat3(&vertex.Position), matrix);
+            const auto normal = XMVector3Normalize(XMVector3TransformNormal(XMLoadFloat3(&vertex.Normal), normalMatrix));
+            if (XMVector3IsNaN(position) || XMVector3IsInfinite(position) || XMVector3IsNaN(normal) ||
+                XMVector3IsInfinite(normal))
+            {
+                return false;
+            }
+            XMStoreFloat3(&vertex.Position, position);
+            XMStoreFloat3(&vertex.Normal, normal);
+        }
+        if (determinant < 0.0f)
+        {
+            for (size_t i = 0; i + 2 < vertices.size(); i += 3)
+            {
+                std::swap(vertices[i + 1], vertices[i + 2]);
+            }
+        }
+        return true;
+    }
+
+    XMMATRIX ReadPrefabThumbnailTransform(Json::Value& record)
+    {
+        TransformComponent transform{};
+        SceneFile::Archive archive(SceneFile::Mode::Read, record["transform"]);
+        SceneFile::Visit(archive, transform);
+        return TransformMath::World(transform);
+    }
+
+    void ReadPrefabPrimitive(ThumbnailPrepared& part, Json::Value& record, size_t limit,
+                             const std::filesystem::path& prefabPath)
+    {
+        if (!record["mesh"].isObject())
+        {
+            return;
+        }
+        MeshComponent mesh{};
+        SceneFile::Archive meshArchive(SceneFile::Mode::Read, record["mesh"]);
+        SceneFile::Visit(meshArchive, mesh);
+        if (mesh.IsEnvironment)
+        {
+            return; // Sky geometry should not dominate the preview bounds.
+        }
+        if (mesh.PrimitiveType != 0)
+        {
+            const PrimitiveSettings settings{mesh.PrimitiveRadius, mesh.PrimitiveHeight, mesh.PrimitiveWidth,
+                                             mesh.PrimitiveDepth, mesh.PrimitiveSegments, mesh.PrimitiveRings,
+                                             mesh.PrimitiveFaceDivisions};
+            auto vertices = PrimitiveGeometry::BuildPrimitiveVertices(static_cast<ObjectType>(mesh.PrimitiveType),
+                                                                       static_cast<Color>(mesh.PrimitiveColor), settings);
+            if (vertices.size() <= limit)
+            {
+                part.Geometry.reserve(vertices.size());
+                for (const auto& vertex : vertices)
+                {
+                    part.Geometry.push_back({vertex.Pos, vertex.Normal, vertex.Tex, vertex.Color});
+                }
+            }
+        }
+        else if (record["meshVertices"].isObject() && record["meshVertices"]["data"].isString())
+        {
+            const auto& payload = record["meshVertices"];
+            const auto encoded = payload["data"].asString();
+            constexpr size_t stride = 12 * sizeof(float);
+            std::vector<uint8_t> bytes;
+            if (payload.get("floatsPerVertex", 12).asInt() != 12 || encoded.size() > (limit * stride + 2) / 3 * 4 ||
+                !SceneFile::DecodeBase64(encoded, bytes) || bytes.size() % (3 * stride) != 0 ||
+                bytes.size() / stride > limit)
+            {
+                return;
+            }
+            part.Geometry.reserve(bytes.size() / stride);
+            for (size_t i = 0; i < bytes.size(); i += stride)
+            {
+                std::array<float, 12> f{};
+                std::memcpy(f.data(), bytes.data() + i, stride);
+                part.Geometry.push_back({{f[0], f[1], f[2]}, {f[3], f[4], f[5]}, {f[6], f[7]},
+                                         {f[8], f[9], f[10], f[11]}});
+            }
+        }
+        if (!part.Geometry.empty())
+        {
+            auto& surface = part.MeshParts.emplace_back();
+            surface.VertexCount = static_cast<UINT>(part.Geometry.size());
+            if (record["material"].isObject())
+            {
+                MaterialComponent material{};
+                SceneFile::Archive archive(SceneFile::Mode::Read, record["material"]);
+                SceneFile::Visit(archive, material);
+                surface.Material.BaseColor = {material.BaseColor.x, material.BaseColor.y,
+                                              material.BaseColor.z, material.BaseColor.w};
+                surface.Material.Metallic = material.Metallic;
+                surface.Material.Roughness = material.Roughness;
+                surface.Textures[0].Path = PrefabMeshPath(prefabPath, material.TexturePath);
+                surface.Textures[1].Path = PrefabMeshPath(prefabPath, material.NormalMapPath);
+            }
+        }
+    }
+
+    void ReadPrefabThumbnail(ThumbnailPrepared& input)
+    {
+        constexpr size_t maxFileBytes = 48 * 1024 * 1024;
+        constexpr size_t maxVertices = 600000;
+        std::error_code error;
+        if (std::filesystem::file_size(input.SourcePath, error) > maxFileBytes || error)
+        {
+            input.Error = "Unreadable prefab or prefab exceeds thumbnail file budget";
+            return;
+        }
+        Json::Value prefab;
+        Json::CharReaderBuilder reader;
+        std::ifstream stream(input.SourcePath, std::ios::binary);
+        if (!stream || !Json::parseFromStream(reader, stream, &prefab, &input.Error) ||
+            !PrefabFormat::Validate(prefab, input.Error))
+        {
+            if (input.Error.empty()) input.Error = "Unreadable prefab";
+            return;
+        }
+        const auto root = prefab["root"].asUInt();
+        XMMATRIX center = XMMatrixIdentity();
+        for (auto& record : prefab["entities"])
+        {
+            if (record["id"].asUInt() == root)
+            {
+                center = XMMatrixTranslationFromVector(XMVectorNegate(ReadPrefabThumbnailTransform(record).r[3]));
+                break;
+            }
+        }
+        // A prefab stores each entity's world transform, not parent-local TRS.
+        // Shift all records together, then use the usual mesh-preview camera fit.
+        for (auto& record : prefab["entities"])
+        {
+            ThumbnailPrepared part;
+            for (const char* component : {"staticModel", "animationModel"})
+            {
+                const auto& model = static_cast<const Json::Value&>(record)[component];
+                if (model.isObject() && model["path"].isString() && !model["path"].asString().empty())
+                {
+                    part.SourcePath = PrefabMeshPath(input.SourcePath, model["path"].asString());
+                    break;
+                }
+            }
+            const size_t limit = maxVertices - input.Geometry.size();
+            if (!part.SourcePath.empty())
+            {
+                part.AllowBorrow = false;
+                input.SourceDependencies.push_back({part.SourcePath, MeshDependencyRevision(part.SourcePath)});
+                ImportThumbnailMesh(part, limit);
+                for (auto& dependency : part.SourceDependencies)
+                {
+                    input.SourceDependencies.push_back(std::move(dependency));
+                }
+            }
+            else
+            {
+                ReadPrefabPrimitive(part, record, limit, input.SourcePath);
+            }
+            if (!part.Error.empty() || part.Geometry.empty() ||
+                !TransformPrefabVertices(part.Geometry, ReadPrefabThumbnailTransform(record) * center))
+            {
+                continue;
+            }
+            for (auto& surface : part.MeshParts)
+            {
+                surface.FirstVertex += static_cast<UINT>(input.Geometry.size());
+                input.MeshParts.push_back(std::move(surface));
+            }
+            input.Geometry.insert(input.Geometry.end(), part.Geometry.begin(), part.Geometry.end());
+        }
+        if (input.Geometry.empty())
+        {
+            input.Error = "Prefab contains no supported preview geometry";
         }
     }
 
@@ -419,6 +672,7 @@ ThumbnailPrepared ThumbnailRenderer::Prepare(ThumbnailPrepared input)
         // Invalidate the former material-sphere cache for VFX assets only.
         input.BaseKey = Combine(input.BaseKey, 0x4e49414741524103ull);
     }
+    const bool geometry = input.Type == AssetType::Mesh || input.Type == AssetType::Prefab;
     const auto loadCachedImage = [&]() {
         auto cached = std::make_unique<DirectX::ScratchImage>();
         DirectX::TexMetadata metadata;
@@ -433,15 +687,13 @@ ThumbnailPrepared ThumbnailRenderer::Prepare(ThumbnailPrepared input)
         }
         return false;
     };
-    if (input.Type == AssetType::Mesh && input.UseDiskCache && !input.BypassDiskCache)
+    if (geometry && input.UseDiskCache && !input.BypassDiskCache)
     {
         std::ifstream stream(cachePath.wstring() + L".key");
         ThumbnailManifest manifest;
         if (manifest.Read(stream) &&
             manifest.Matches(input.BaseKey, input.SourcePath,
-                             [](const auto& path) {
-                                 return SourceRevision(path) ^ SourceRevision(path.wstring() + L".meta");
-                             }) &&
+                             MeshDependencyRevision) &&
             loadCachedImage())
         {
             input.Key = manifest.Key;
@@ -452,35 +704,11 @@ ThumbnailPrepared ThumbnailRenderer::Prepare(ThumbnailPrepared input)
 
     if (input.Type == AssetType::Mesh)
     {
-        std::vector<std::filesystem::path> importedFiles;
-        ThumbnailMeshIO io(importedFiles);
-        auto callbacks = io.Callbacks();
-        const auto utf8Path = input.SourcePath.generic_u8string();
-        const auto* scene = aiImportFileEx(std::string(utf8Path.begin(), utf8Path.end()).c_str(),
-                                           aiProcess_Triangulate | aiProcess_GenSmoothNormals |
-                                               aiProcess_ConvertToLeftHanded | aiProcess_ValidateDataStructure,
-                                           &callbacks);
-        const std::unique_ptr<const aiScene, decltype(&aiReleaseImport)> owner(scene, aiReleaseImport);
-        if (!scene || !scene->mRootNode)
-        {
-            input.Error = aiGetErrorString();
-        }
-        else
-        {
-            ReadMeshNode(*scene, *scene->mRootNode, aiMatrix4x4(), input);
-        }
-        if (input.Geometry.empty())
-        {
-            input.Error = "Mesh contains no triangles";
-        }
-        for (const auto& file : importedFiles)
-        {
-            if (file != input.SourcePath)
-            {
-                input.SourceDependencies.push_back(
-                    {file, SourceRevision(file) ^ SourceRevision(file.wstring() + L".meta")});
-            }
-        }
+        ImportThumbnailMesh(input, static_cast<size_t>(-1));
+    }
+    else if (input.Type == AssetType::Prefab)
+    {
+        ReadPrefabThumbnail(input);
     }
     for (auto& part : input.MeshParts)
     {
@@ -488,8 +716,7 @@ ThumbnailPrepared ThumbnailRenderer::Prepare(ThumbnailPrepared input)
         {
             if (!texture.Path.empty())
             {
-                input.SourceDependencies.push_back(
-                    {texture.Path, SourceRevision(texture.Path) ^ SourceRevision(texture.Path.wstring() + L".meta")});
+                input.SourceDependencies.push_back({texture.Path, MeshDependencyRevision(texture.Path)});
             }
         }
     }
@@ -506,7 +733,7 @@ ThumbnailPrepared ThumbnailRenderer::Prepare(ThumbnailPrepared input)
     input.Key = key;
     uint64_t cachedKey = 0;
     std::ifstream manifest(cachePath.string() + ".key");
-    if (input.Type != AssetType::Mesh && input.UseDiskCache && !input.BypassDiskCache &&
+    if (!geometry && input.UseDiskCache && !input.BypassDiskCache &&
         !(input.Type == AssetType::Texture && input.Textures[0].Borrowed) && manifest >> cachedKey && cachedKey == key)
     {
         if (loadCachedImage())
@@ -546,7 +773,7 @@ ThumbnailPrepared ThumbnailRenderer::Prepare(ThumbnailPrepared input)
             input.Noise[channel] = ProcStudio::MakeTextureGpuParams(definition);
             input.Noise[channel].Width = 1;
         }
-        else if (input.Type != AssetType::Mesh &&
+        else if (!geometry &&
                  !Decode(texture, input.Type == AssetType::Texture ? input.Size : 256, input.Error))
         {
             return input;
@@ -746,7 +973,8 @@ std::future<void> ThumbnailRenderer::SaveCache(const ThumbnailPrepared& input,
     const auto key = input.Key;
     ThumbnailManifest manifest{input.BaseKey, input.Key, input.SourceDependencies, input.SourcePath};
     return std::async(
-        std::launch::async, [path, key, image, mesh = input.Type == AssetType::Mesh, manifest = std::move(manifest)] {
+        std::launch::async, [path, key, image, mesh = input.Type == AssetType::Mesh || input.Type == AssetType::Prefab,
+                             manifest = std::move(manifest)] {
             DirectX::ScratchImage pixels;
             if (FAILED(pixels.Initialize2D(image->Resource->GetDesc().Format, image->Width, image->Height, 1, 1)))
             {

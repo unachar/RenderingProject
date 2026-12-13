@@ -1,0 +1,142 @@
+// Host-side doubles for the real loader, allocation, and dispatch sections.
+#include <cassert>
+#include <cstdio>
+#include <cwchar>
+#include <utility>
+#include <vector>
+#include <d3d12.h>
+
+struct Ref {
+    int Id = 0;
+    explicit operator bool() const { return Id != 0; }
+    int Get() const { return Id; }
+    void Reset() { Id = 0; }
+};
+template<class T> using ComPtr = Ref;
+Ref g_SsgiDirectPso, g_SsgiPso, g_ResolvePso, g_DeGi, g_Gi{10};
+UINT g_DeWidth = 5, g_DeHeight = 3, g_Width = 17, g_Height = 9, frameIndex = 0;
+struct { UINT X, Y; } g_RayGroups{3, 2};
+bool directReady, traceReady, resolveReady;
+std::vector<int> loads;
+enum RendererState {
+    g_kSS_DEINTERLEAVED_GI_SRV_INDEX = 2,
+    g_kSS_DEINTERLEAVED_GI_UAV_INDEX = 3,
+    g_kSSGI_UAV_INDEX = 4
+};
+
+bool LoadPipeline(const wchar_t* name, Ref& out, bool optional = false) {
+    if (optional) {
+        assert(!wcscmp(name, L"shader/hlsl/build/SsgiDirectCS.2d.cso"));
+        loads.push_back(1);
+        if (directReady) out.Id = 1;
+        return directReady;
+    }
+    assert(!wcscmp(name, L"shader/hlsl/build/SsgiResolveCS.cso"));
+    loads.push_back(3);
+    if (resolveReady) out.Id = 3;
+    return resolveReady;
+}
+bool LoadRayOrderPipeline(const wchar_t* src, const wchar_t* tiled, const wchar_t* legacy, bool sm610, Ref& out) {
+    assert(!wcscmp(src, L"shader/hlsl/SsgiDeinterleavedCS.hlsl") && !sm610);
+    assert(!wcscmp(tiled, L"shader/hlsl/build/SsgiDeinterleavedCS.2d.cso"));
+    assert(!wcscmp(legacy, L"shader/hlsl/build/SsgiDeinterleavedCS.cso"));
+    loads.push_back(2);
+    if (traceReady) out.Id = 2;
+    return traceReady;
+}
+@LOAD@
+
+int Cpu(int index) { return index; }
+int Gpu(int index) { return index; }
+struct {
+    int Allocations = 0, NullSrvs = 0, NullUavs = 0;
+    DXGI_FORMAT Srv = DXGI_FORMAT_UNKNOWN, Uav = DXGI_FORMAT_UNKNOWN, Array = DXGI_FORMAT_UNKNOWN;
+} record;
+struct Device {
+    void CreateShaderResourceView(void* resource, D3D12_SHADER_RESOURCE_VIEW_DESC* desc, int slot) {
+        assert(!resource && slot == g_kSS_DEINTERLEAVED_GI_SRV_INDEX);
+        assert(desc->ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2DARRAY);
+        assert(desc->Texture2DArray.MipLevels == 1 && desc->Texture2DArray.ArraySize == 16);
+        ++record.NullSrvs;
+        record.Srv = desc->Format;
+    }
+    void CreateUnorderedAccessView(void* resource, void* counter, D3D12_UNORDERED_ACCESS_VIEW_DESC* desc, int slot) {
+        assert(!resource && !counter && slot == g_kSS_DEINTERLEAVED_GI_UAV_INDEX);
+        assert(desc->ViewDimension == D3D12_UAV_DIMENSION_TEXTURE2DARRAY && desc->Texture2DArray.ArraySize == 16);
+        ++record.NullUavs;
+        record.Uav = desc->Format;
+    }
+} device, *g_Device = &device;
+bool CreateTexture(UINT w, UINT h, UINT slices, DXGI_FORMAT format, Ref& resource, int srv, int uav) {
+    assert(w == 5 && h == 3 && slices == 16);
+    assert(srv == g_kSS_DEINTERLEAVED_GI_SRV_INDEX && uav == g_kSS_DEINTERLEAVED_GI_UAV_INDEX);
+    ++record.Allocations;
+    record.Array = format;
+    resource.Id = 11;
+    return true;
+}
+bool allocate(DXGI_FORMAT lightingFormat) {
+    @ALLOCATE@
+    return true;
+}
+
+constexpr auto kShaderReadState = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+struct Commands {
+    int State = 0, Output = 0;
+    std::vector<int> Dispatches, Outputs, Barriers;
+    void SetPipelineState(int pipeline) { State = pipeline; }
+    void Dispatch(UINT x, UINT y, UINT z) {
+        assert(x == 3 && y == 2 && z == 1);
+        Dispatches.push_back(State);
+        Outputs.push_back(Output);
+    }
+};
+void Transition(Commands* list, int resource, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to) {
+    assert((from == kShaderReadState && to == D3D12_RESOURCE_STATE_UNORDERED_ACCESS) ||
+           (to == kShaderReadState && from == D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+    list->Barriers.push_back(to == kShaderReadState ? -resource : resource);
+}
+void BindCommon(Commands* list, int t0, int, int, int t3, int u0, int, int, int u3, UINT) {
+    if (list->State == 1) assert(t0 == 5 && t3 == 8 && u0 == g_kSSGI_UAV_INDEX &&
+                                  u3 == g_kSS_DEINTERLEAVED_GI_UAV_INDEX);
+    if (list->State == 2) assert(t0 == 5 && t3 == 8 && u0 == g_kSS_DEINTERLEAVED_GI_UAV_INDEX);
+    if (list->State == 3) assert(t0 == g_kSS_DEINTERLEAVED_GI_SRV_INDEX && u0 == g_kSSGI_UAV_INDEX);
+    list->Output = u0;
+}
+Commands dispatch() {
+    Commands demo, *commandList = &demo;
+    const int deDepthSrv = 5, deNormalSrv = 6, deLightSrv = 7, raySrv = 8, deGiSrv = g_kSS_DEINTERLEAVED_GI_SRV_INDEX,
+              deGiUav = g_kSS_DEINTERLEAVED_GI_UAV_INDEX, deNormalUav = 9, deLightUav = 10, deDepthUav = 11;
+    @DISPATCH@
+    return demo;
+}
+
+int main() {
+    constexpr auto SDR = DXGI_FORMAT_R8G8B8A8_UNORM, HDR = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    directReady = true;
+    assert(LoadSsgiPipeline() && loads == std::vector<int>{1});
+    for (auto format : {SDR, HDR, SDR}) {
+        assert(allocate(format) && !g_DeGi);
+        assert(record.Srv == format && record.Uav == format);
+        auto result = dispatch();
+        assert(result.Dispatches == std::vector<int>{1} && result.Outputs == std::vector<int>{4});
+        assert((result.Barriers == std::vector<int>{10, -10}));
+    }
+    assert(record.NullSrvs == 3 && record.NullUavs == 3 && record.Allocations == 0);
+    // Reinitialize for a package missing the direct shader (or with a rejected PSO).
+    g_SsgiDirectPso.Reset();
+    directReady = false;
+    traceReady = resolveReady = true;
+    loads.clear();
+    assert((LoadSsgiPipeline() && loads == std::vector<int>{1, 2, 3} && !g_SsgiDirectPso));
+    for (auto format : {SDR, HDR, SDR}) {
+        assert(allocate(format) && g_DeGi && record.Array == format);
+        auto result = dispatch();
+        assert((result.Dispatches == std::vector<int>{2,3} && result.Outputs == std::vector<int>{3,4}));
+        assert((result.Barriers == std::vector<int>{11, -11, 10, -10}));
+    }
+    assert(record.NullSrvs == 3 && record.NullUavs == 3 && record.Allocations == 3);
+    resolveReady = false;
+    assert(!LoadSsgiPipeline());
+    std::puts("PASS: real CPU proxy paths: optional PSO, SDR/HDR/SDR views, legacy dispatch and barriers");
+}

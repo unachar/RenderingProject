@@ -159,6 +159,11 @@ namespace
         //    粗さ 0.02 で約 1 割、kResponsiveRoughness 以上は従来どおり。粗い面のノイズ除去には影響しない。
         constexpr float kSpecularHistoryClampSigma = 1.5f;
         constexpr float kResponsiveRoughness = 0.1f;
+        // Only specular REBLUR compares guide IDs; other denoisers retain their default thresholds.
+        if (NrdDenoiser::UseSpecularMaterialIds())
+        {
+            settings.minMaterialForSpecular = 0.0f;
+        }
         settings.fastHistoryClampingSigmaScale = kSpecularHistoryClampSigma;
         settings.responsiveAccumulationSettings.roughnessThreshold = kResponsiveRoughness;
         if (stableProfile)
@@ -768,6 +773,24 @@ bool NrdDenoiser::IsCompiled()
 {
 #if defined(RENDERINGPROJECT_USE_NRD)
     return true;
+#else
+    return false;
+#endif
+}
+
+bool NrdDenoiser::UseSpecularMaterialIds()
+{
+#if defined(RENDERINGPROJECT_USE_NRD)
+    // A startup-only experiment: prevents cross-material bleed but may increase noise on moving edges.
+    static const bool enabled = [] {
+        if (!ReadEnvironmentFlagOnce("DX12_NRD_SPECULAR_MATERIAL_IDS"))
+        {
+            return false;
+        }
+        const auto* library = nrd::GetLibraryDesc();
+        return library && library->normalEncoding == nrd::NormalEncoding::R10_G10_B10_A2_UNORM;
+    }();
+    return enabled;
 #else
     return false;
 #endif

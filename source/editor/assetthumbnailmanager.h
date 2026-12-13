@@ -38,4 +38,5 @@ class AssetThumbnailManager
     static uint64_t MemoryBytes();
     static uint64_t CacheHits();
     static uint64_t LastCacheKey(AssetHandle guid);
+    static void LogValidationState(AssetHandle guid);
 };

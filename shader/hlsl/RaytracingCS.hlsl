@@ -108,7 +108,7 @@ float TraceHitDistance(float3 origin, float3 direction, float distance, bool clo
     bool withinDenoiseRange = false;
 #if USE_NRD
     const float viewZ = abs(mul(float4(position, 1), WorldToView).z);
-    withinDenoiseRange = Features.z != 0 && viewZ < asfloat(Features.w);
+    withinDenoiseRange = (Features.z & 1u) != 0u && viewZ < asfloat(Features.w);
 #endif
     float4 normalSample = Normal.Load(int3(pixel, 0));
     float3 normal = normalize(normalSample.xyz * 2.0f - 1.0f);
@@ -205,8 +205,10 @@ float TraceHitDistance(float3 origin, float3 direction, float distance, bool clo
                                ambientSamples > 0 ? ambient / max(ambientSamples, 1u) : 1.0f);
 #if USE_NRD
     NrdMotion[pixel] = -Velocity.Load(int3(pixel, 0)).zw + (Jitter.zw - Jitter.xy) / ExtentSamples.xy;
-    NrdNormalRoughness[pixel] =
-        NRD_FrontEnd_PackNormalAndRoughness(normal, saturate(Material.Load(int3(pixel, 0)).y), 0);
+    // The receiver's material, not the reflected object. Only the guide's two alpha bits change.
+    const float4 material = Material.Load(int3(pixel, 0));
+    const float materialId = (Features.z & 3u) == 3u && material.x >= 0.5f ? 1.0f : 0.0f;
+    NrdNormalRoughness[pixel] = NRD_FrontEnd_PackNormalAndRoughness(normal, saturate(material.y), materialId);
     NrdViewZ[pixel] = viewZ;
     NrdPenumbra[pixel] = penumbra;
     NrdAmbient[pixel] =

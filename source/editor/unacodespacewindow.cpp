@@ -19,10 +19,18 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <fstream>
+#include <optional>
 
 namespace
 {
     constexpr wchar_t kUnaFileFilter[] = L"UNA Script (*.una)\0*.una\0";
+
+    struct CodeSpaceDiskSnapshot
+    {
+        std::filesystem::path Path;
+        std::string Bytes;
+    };
 
     struct CodeSpaceState
     {
@@ -66,6 +74,8 @@ namespace
         std::string StatusMessage;
 
         // Visual Studio など外部エディターでの保存を検出して読み直すための監視状態
+        // The exact accepted disk contents, independent of the polling timestamp.
+        std::optional<CodeSpaceDiskSnapshot> DiskSnapshot;
         std::filesystem::path WatchedFilePath;
         std::filesystem::file_time_type WatchedWriteTime{};
         std::chrono::steady_clock::time_point NextFileWatchTime{};
@@ -217,6 +227,11 @@ namespace
         }
     }
 
+    std::filesystem::path GetCurrentTargetFilePath();
+    void RememberWatchedFileTime();
+    bool ReadCodeSpaceSource(const std::filesystem::path& path, std::string& source, std::string& error,
+                             std::optional<CodeSpaceDiskSnapshot>& snapshot);
+
     void SyncBufferFromBoundTarget()
     {
         if (s_State.BoundEntity != g_kINVALID_ENTITY && Registry::IsAlive(s_State.BoundEntity) &&
@@ -227,6 +242,16 @@ namespace
             s_State.Buffer = script.SourceCode;
             s_State.HighlightedHash = 0;
             s_State.BufferDirty = false;
+            s_State.DiskSnapshot.reset();
+            const auto path = GetCurrentTargetFilePath();
+            std::optional<CodeSpaceDiskSnapshot> snapshot;
+            std::string loaded, error;
+            // An entity may already contain unsaved or stale source. Only certify disk bytes that match it.
+            if (!path.empty() && ReadCodeSpaceSource(path, loaded, error, snapshot) && loaded == s_State.Buffer)
+            {
+                s_State.DiskSnapshot = std::move(snapshot);
+            }
+            RememberWatchedFileTime();
             RefreshSyntaxAndCompileCache(true);
         }
     }
@@ -335,6 +360,128 @@ namespace
         return {};
     }
 
+    constexpr size_t kMaxCodeSpaceScriptBytes = 16 * 1024 * 1024;
+
+    std::string CodePathUtf8(const std::filesystem::path& path)
+    {
+        const auto text = path.generic_u8string();
+        return {text.begin(), text.end()};
+    }
+
+    bool ReadCodeSpaceSnapshot(const std::filesystem::path& path, CodeSpaceDiskSnapshot& snapshot)
+    {
+        std::error_code error;
+        auto absolute = std::filesystem::absolute(path, error);
+        if (error)
+        {
+            return false;
+        }
+        std::ifstream file(absolute, std::ios::binary | std::ios::ate);
+        const std::streamoff length = file.tellg();
+        if (length < 0 || length > static_cast<std::streamoff>(kMaxCodeSpaceScriptBytes))
+        {
+            return false;
+        }
+        std::string bytes(static_cast<size_t>(length), '\0');
+        if (!file.seekg(0) || !file.read(bytes.data(), length) || file.peek() != EOF || file.bad())
+        {
+            return false;
+        }
+        snapshot = {std::move(absolute), std::move(bytes)};
+        return true;
+    }
+
+    bool ReadCodeSpaceSource(const std::filesystem::path& path, std::string& source, std::string& error,
+                             std::optional<CodeSpaceDiskSnapshot>& snapshot)
+    {
+        if (ScriptSystem::IsUnaBlueprintPath(path))
+        {
+            snapshot.reset(); // Generated UNA is not the editable Blueprint on disk.
+            return ScriptSystem::LoadSourceFromFile(path, source, error);
+        }
+        CodeSpaceDiskSnapshot loaded;
+        if (!ReadCodeSpaceSnapshot(path, loaded))
+        {
+            error = "UNA スクリプトを読み込めません（サイズ上限は 16 MiB）: " + CodePathUtf8(path.filename());
+            return false;
+        }
+        if (loaded.Bytes.starts_with("\xef\xbb\xbf"))
+        {
+            source.assign(loaded.Bytes, 3, std::string::npos);
+        }
+        else
+        {
+            source = loaded.Bytes;
+        }
+        std::erase(source, '\r'); // Match the ScriptSystem's ImGui display normalization.
+        snapshot = std::move(loaded);
+        return true;
+    }
+
+    bool SameCodePathSpelling(const std::filesystem::path& a, const std::filesystem::path& b)
+    {
+        if (a.empty() || b.empty())
+        {
+            return false;
+        }
+        std::error_code firstError, secondError;
+        const auto aa = std::filesystem::absolute(a, firstError).lexically_normal();
+        const auto bb = std::filesystem::absolute(b, secondError).lexically_normal();
+        return !firstError && !secondError &&
+               CompareStringOrdinal(aa.c_str(), -1, bb.c_str(), -1, TRUE) == CSTR_EQUAL;
+    }
+
+    bool CanSaveCodeSpaceTarget(const std::filesystem::path& target, const std::filesystem::path& original,
+                                bool chosePath)
+    {
+        const auto& snapshot = s_State.DiskSnapshot;
+        bool same = (!chosePath && !original.empty()) || SameCodePathSpelling(original, target) ||
+                    (snapshot && SameCodePathSpelling(snapshot->Path, target));
+
+        if (!same && (!original.empty() || snapshot))
+        {
+            // A genuinely new name is always available for rescuing the dirty buffer.
+            if (GetFileAttributesW(target.c_str()) == INVALID_FILE_ATTRIBUTES)
+            {
+                const DWORD reason = GetLastError();
+                return reason == ERROR_FILE_NOT_FOUND || reason == ERROR_PATH_NOT_FOUND;
+            }
+            // Existing names may be aliases (hard links, junctions, or symlinks). Fail closed
+            // when an existing destination cannot be proved distinct from the original.
+            for (const auto* path : {&original, snapshot ? &snapshot->Path : nullptr})
+            {
+                if (path && !path->empty())
+                {
+                    std::error_code error;
+                    const bool equivalent = std::filesystem::equivalent(*path, target, error);
+                    if (error)
+                    {
+                        return false;
+                    }
+                    same |= equivalent;
+                }
+            }
+        }
+        if (!same)
+        {
+            return true;
+        }
+        if (!snapshot)
+        {
+            return false;
+        }
+        std::error_code error;
+        if (!SameCodePathSpelling(snapshot->Path, target) &&
+            !std::filesystem::equivalent(snapshot->Path, target, error))
+        {
+            return false;
+        }
+        // A writer could still change the destination after this check and before the rename;
+        // this protects observed edits, not an atomic compare-and-swap.
+        CodeSpaceDiskSnapshot current;
+        return ReadCodeSpaceSnapshot(target, current) && snapshot->Bytes == current.Bytes;
+    }
+
     // 自分で保存した直後などに、現在の更新時刻を「既知」として覚える（自分の保存で読み直さないため）
     void RememberWatchedFileTime()
     {
@@ -377,17 +524,23 @@ namespace
         {
             return;
         }
-        s_State.WatchedWriteTime = writeTime;
-
         if (s_State.BufferDirty)
         {
+            s_State.WatchedWriteTime = writeTime;
             s_State.StatusMessage = "外部でファイルが変更されました（未保存の編集があるため読み込んでいません）";
             return;
         }
 
         std::string loaded;
         std::string loadError;
-        if (!ScriptSystem::LoadSourceFromFile(path, loaded, loadError) || loaded == s_State.Buffer)
+        std::optional<CodeSpaceDiskSnapshot> snapshot;
+        if (!ReadCodeSpaceSource(path, loaded, loadError, snapshot))
+        {
+            return;
+        }
+        s_State.WatchedWriteTime = writeTime;
+        s_State.DiskSnapshot = std::move(snapshot);
+        if (loaded == s_State.Buffer)
         {
             return;
         }
@@ -396,7 +549,7 @@ namespace
         s_State.CompletionOpen = false;
         // 強制コンパイルにしない：ScriptSystem 側が同じ内容をコンパイル済みなら作り直さない
         RefreshSyntaxAndCompileCache(false);
-        s_State.StatusMessage = "外部エディターでの変更を読み込みました: " + path.filename().generic_string();
+        s_State.StatusMessage = "外部エディターでの変更を読み込みました: " + CodePathUtf8(path.filename());
     }
 
     bool IsControlFlowWord(const std::string& word)
@@ -609,7 +762,7 @@ namespace
         return 0;
     }
 
-    void SaveCurrentCodeToFile(bool forceSaveAs)
+    bool SaveCurrentCodeToFile(bool forceSaveAs)
     {
         std::filesystem::path targetPath = s_State.StandaloneFilePath;
         if (targetPath.empty() && s_State.BoundEntity != g_kINVALID_ENTITY && Registry::IsAlive(s_State.BoundEntity) &&
@@ -622,24 +775,46 @@ namespace
             }
         }
 
-        if (forceSaveAs || targetPath.empty())
+        const auto original = targetPath;
+        const bool chosePath = forceSaveAs || targetPath.empty();
+        if (chosePath)
         {
             std::filesystem::path chosenPath;
             if (!ProceduralIO::SaveFileDialog(kUnaFileFilter, L"una", L"NewScript.una", chosenPath))
             {
-                return;
+                return false;
             }
             targetPath = chosenPath;
         }
 
-        std::string saveError;
-        if (ScriptSystem::SaveSourceToFile(targetPath, s_State.Buffer, saveError))
+        if (!ScriptSystem::IsUnaBlueprintPath(targetPath) && !CanSaveCodeSpaceTarget(targetPath, original, chosePath))
         {
+            s_State.StatusMessage = "外部で変更されたか、ファイルを確認できないため保存しませんでした。別名保存で編集内容を残せます。";
+            ImGuiManager::AddLog("%s", s_State.StatusMessage.c_str());
+            return false;
+        }
+        if (s_State.Buffer.size() > kMaxCodeSpaceScriptBytes)
+        {
+            s_State.StatusMessage = "UNA スクリプトのサイズが 16 MiB を超えています";
+            return false;
+        }
+        std::error_code pathError;
+        const auto absolute = std::filesystem::absolute(targetPath, pathError);
+        if (pathError)
+        {
+            s_State.StatusMessage = "UNA スクリプトの保存先を確認できません";
+            return false;
+        }
+
+        std::string saveError;
+        if (ScriptSystem::SaveSourceToFile(absolute, s_State.Buffer, saveError))
+        {
+            s_State.DiskSnapshot = CodeSpaceDiskSnapshot{absolute, s_State.Buffer};
             std::error_code relErr;
             const std::filesystem::path relative =
-                std::filesystem::relative(targetPath, std::filesystem::current_path(relErr), relErr);
+                std::filesystem::relative(absolute, std::filesystem::current_path(relErr), relErr);
             const std::string displayPath =
-                (!relErr && !relative.empty()) ? relative.generic_string() : targetPath.generic_string();
+                CodePathUtf8(!relErr && !relative.empty() ? relative : absolute);
 
             if (s_State.BoundEntity != g_kINVALID_ENTITY && Registry::IsAlive(s_State.BoundEntity) &&
                 ComponentManager::HasComponent<ScriptComponent>(s_State.BoundEntity))
@@ -662,20 +837,22 @@ namespace
             RememberWatchedFileTime();
             s_State.StatusMessage = "保存完了: " + displayPath;
             ImGuiManager::AddLog("UNA Script 保存: %s", displayPath.c_str());
+            return true;
         }
         else
         {
             s_State.StatusMessage = saveError;
             ImGuiManager::AddLog("UNA Script 保存失敗: %s", saveError.c_str());
         }
+        return false;
     }
 
     void OpenCurrentCodeInVisualStudio()
     {
         // Visual Studio はディスク上のファイルを開くので、未保存の編集があれば先に保存する
-        if (s_State.BufferDirty || GetCurrentTargetFilePath().empty())
+        if ((s_State.BufferDirty || GetCurrentTargetFilePath().empty()) && !SaveCurrentCodeToFile(false))
         {
-            SaveCurrentCodeToFile(false);
+            return;
         }
         const std::filesystem::path path = GetCurrentTargetFilePath();
         if (path.empty())
@@ -768,9 +945,12 @@ namespace
             {
                 std::string loaded;
                 std::string err;
-                if (ScriptSystem::LoadSourceFromFile(chosen, loaded, err))
+                std::optional<CodeSpaceDiskSnapshot> snapshot;
+                if (ReadCodeSpaceSource(chosen, loaded, err, snapshot))
                 {
                     s_State.Buffer = std::move(loaded);
+                    s_State.DiskSnapshot = std::move(snapshot);
+                    s_State.BufferDirty = false;
                     s_State.HighlightedHash = 0;
                     if (s_State.BoundEntity != g_kINVALID_ENTITY && Registry::IsAlive(s_State.BoundEntity) &&
                         ComponentManager::HasComponent<ScriptComponent>(s_State.BoundEntity))
@@ -779,14 +959,19 @@ namespace
                         const auto rel =
                             std::filesystem::relative(chosen, std::filesystem::current_path(relErr), relErr);
                         auto& comp = ComponentManager::GetComponentUnchecked<ScriptComponent>(s_State.BoundEntity);
-                        comp.AssetPath = (!relErr && !rel.empty()) ? rel.generic_string() : chosen.generic_string();
+                        comp.AssetPath = CodePathUtf8(!relErr && !rel.empty() ? rel : chosen);
                         comp.SyncWithAsset = true;
                     }
                     else
                     {
                         s_State.StandaloneFilePath = chosen;
                     }
+                    RememberWatchedFileTime();
                     RefreshSyntaxAndCompileCache(true);
+                }
+                else
+                {
+                    s_State.StatusMessage = err;
                 }
             }
         }
@@ -1501,7 +1686,8 @@ void UnaCodeSpaceWindow::OpenFile(const std::filesystem::path& path)
 {
     std::string loaded;
     std::string err;
-    if (!ScriptSystem::LoadSourceFromFile(path, loaded, err))
+    std::optional<CodeSpaceDiskSnapshot> snapshot;
+    if (!ReadCodeSpaceSource(path, loaded, err, snapshot))
     {
         ImGuiManager::AddLog("%s", err.c_str());
         return;
@@ -1510,6 +1696,9 @@ void UnaCodeSpaceWindow::OpenFile(const std::filesystem::path& path)
     s_State.BoundEntity = g_kINVALID_ENTITY;
     s_State.StandaloneFilePath = path;
     s_State.Buffer = std::move(loaded);
+    s_State.DiskSnapshot = std::move(snapshot);
+    s_State.BufferDirty = false;
+    RememberWatchedFileTime();
     s_State.HighlightedHash = 0;
     s_State.CompletionOpen = false;
     s_State.PendingFocusEditor = true;

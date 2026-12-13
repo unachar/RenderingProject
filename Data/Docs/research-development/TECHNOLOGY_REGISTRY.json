@@ -1,0 +1,562 @@
+{
+  "schemaVersion": 1,
+  "baselineCommit": "66cfe894",
+  "baselineBranch": "dev_main",
+  "tasks": [
+    {
+      "id": "RP-001",
+      "area": "レンダリング基盤",
+      "task": "Virtual Geometry Traversalのランタイムコンパイルとフォールバックを検証",
+      "status": "verified"
+    },
+    {
+      "id": "RP-002",
+      "area": "ライティング",
+      "task": "MegaLightsのSM 6.10 CoarseCullとRTXDIコンパイルエラーを検証・修正",
+      "status": "verified"
+    },
+    {
+      "id": "RP-003",
+      "area": "ECS・シーン",
+      "task": "実測できるECS/シーン/アセットのホットパスを一件選定・改善",
+      "status": "verified"
+    },
+    {
+      "id": "RP-004",
+      "area": "UNA・ノード",
+      "task": "UNA/Blueprint/マテリアルのコンパイルまたは実行のボトルネックを一件改善",
+      "status": "verified"
+    },
+    {
+      "id": "RP-005",
+      "priority": "P0",
+      "task": "UNA VMのスタック境界と初期メモリ調整",
+      "notes": "上限とゼロ引数の通常API呼び出しで安全な境界を先に確保してから初期容量を削減。1/1,000/3,000体・Wait/再帰/デバッガ/ASan。",
+      "source": "https://www.lua.org/source/5.4/ldo.c.html",
+      "status": "queued"
+    },
+    {
+      "id": "RP-006",
+      "priority": "P1",
+      "task": "Blueprintのグラフ隣接索引",
+      "notes": "RP-004完了後。ピン・辺の索引、重複先勝ちと元の順序、診断・行マップを維持。",
+      "source": "https://www.boost.org/doc/libs/1_89_0/libs/graph/doc/adjacency_list.html",
+      "status": "queued"
+    },
+    {
+      "id": "RP-007",
+      "priority": "P1",
+      "task": "マテリアルVMコンパイラのレジスタ解析を密配列化",
+      "notes": "連番レジスタのlastUseとphysicalのハッシュ表を配列に変更、命令/出力ハッシュ、32〜2,000ノード、p50/p95と割当数。",
+      "source": "https://llvm.org/docs/ProgrammersManual.html",
+      "status": "verified"
+    },
+    {
+      "id": "RP-008",
+      "priority": "P2",
+      "task": "InputSystemの入力スナップショット",
+      "notes": "0/1/3,000体、押下/リリースとカメラ制限全フラグ同値。利益が薄ければ保留。",
+      "source": "https://llvm.org/docs/Passes.html#licm-loop-invariant-code-motion",
+      "status": "queued"
+    },
+    {
+      "id": "RP-009",
+      "priority": "P1",
+      "task": "RTXDI DIの履歴バッファ寿命再利用",
+      "notes": "RP-002と同一設定の実機検証を先に完了。歴史バッファを一つにできるかUAV順序を証明、理論960×540 1spp 142.38→94.92MiB。画質・GPU時間は未測定。",
+      "source": "https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ns-d3d12-d3d12_resource_barrier",
+      "status": "queued"
+    },
+    {
+      "id": "RP-010",
+      "priority": "P0",
+      "task": "SSGIの4Kディスパッチを2次元化",
+      "notes": "Windows D3D12 の Dispatch各軸65,535制限。合計タイル4Kで129,600、2048²で65,536。Ray Binning と SSGI を同条件で検証、原子操作削減は別件。",
+      "source": "https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12graphicscommandlist-dispatch",
+      "status": "verified"
+    },
+    {
+      "id": "RP-011",
+      "priority": "P0",
+      "task": "Blueprint生成の深い直列グラフでのクラッシュ防止",
+      "notes": "現行x64リリース相当の隔離テストで直列約128ノードにクラッシュ、閾値や原因は追試。既存の正当なグラフと診断を維持。",
+      "source": "",
+      "status": "verified"
+    },
+    {
+      "id": "RP-012",
+      "priority": "P1",
+      "task": "UNA補完の二重字句解析を省く",
+      "notes": "同じ入力prefixを1回だけ解析、未完式・UTF-8・スコープ隠蔽の候補一致。",
+      "source": "https://clang.llvm.org/doxygen/classclang_1_1Preprocessor.html",
+      "status": "queued"
+    },
+    {
+      "id": "RP-013",
+      "priority": "P1",
+      "task": "UNA BytecodeEmitterの名前検索を索引化",
+      "notes": "重複先勝ち、宣言順、文字列の空スロットを維持。生成物と診断を比較。",
+      "source": "https://clang.llvm.org/doxygen/classclang_1_1IdentifierTable.html",
+      "status": "queued"
+    },
+    {
+      "id": "RP-014",
+      "priority": "P2",
+      "task": "マテリアル関数ライブラリの走査を非同期化",
+      "notes": "現時点の追跡ファイル数が少なく、先に実機計測。大規模・遅いI/Oでは表示の応答性を測る。",
+      "source": "https://docs.godotengine.org/en/stable/classes/class_editorfilesystem.html",
+      "status": "queued"
+    },
+    {
+      "id": "RP-015",
+      "priority": "P2",
+      "task": "Unityビルドで頻繁に変更するファイルの分離",
+      "notes": "固定対象のみ試験。無変更・単体差分・フルビルド・PCH・リンクのA/B/B/A。",
+      "source": "https://dev.epicgames.com/documentation/en-us/unreal-engine/build-configuration-for-unreal-engine",
+      "status": "queued"
+    },
+    {
+      "id": "RP-016",
+      "priority": "P1",
+      "task": "ブルームのみのフレームで恒等コピーのディスパッチを省略",
+      "notes": "fog/露出/MB/DOFなしに限定し、自己コピーを避ける。1080p HDRの理論読み書き−63.28 MiB/フレーム。GPU時間は未測定。HDR暗転再現、雲や天候、通常フォールバックを検証。",
+      "source": "https://developer.nvidia.com/blog/advanced-api-performance-shaders/",
+      "status": "verified"
+    },
+    {
+      "id": "RP-017",
+      "priority": "P1",
+      "task": "SSGI出力を直接書き込み中間16層を省略",
+      "notes": "RP-010確認後。理論1080p HDR−15.82 MiB・1 dispatch。UAV型と過去キャッシュの互換、bin ON/OFF・alphaの画素同値を検証。",
+      "source": "https://developer.nvidia.com/blog/advanced-api-performance-shaders/",
+      "status": "verified"
+    },
+    {
+      "id": "RP-018",
+      "priority": "P0",
+      "task": "実行中のUNAスクリプトのライフタイムを保持",
+      "notes": "通常の自己・別エンティティ破棄処理で、処理終了まで実行中ランタイムを保持し、処理後は元参照を再取得・検証。根拠は静的確認段階。",
+      "source": "https://isocpp.github.io/CppCoreGuidelines/CppCoreGuidelines#Rr-smartptrget",
+      "status": "verified"
+    },
+    {
+      "id": "RP-019",
+      "priority": "P0",
+      "task": "UNAの生成エンティティ片付けに世代を導入",
+      "notes": "停止処理で再利用済みIDの別オブジェクトを削除しない。Registry EntityRef、既存復元テストを利用。",
+      "source": "https://docs.unity.cn/Packages/com.unity.entities@1.0/api/Unity.Entities.Entity.html",
+      "status": "verified"
+    },
+    {
+      "id": "RP-020",
+      "priority": "P1",
+      "task": "物理接触マップと配送バッファの再利用",
+      "notes": "順序、Enter/Stay/Exit、初回点、上限を維持。0/100/3,000ペアと入替率3種類で計測。",
+      "source": "https://box2d.org/documentation/group__events.html",
+      "status": "queued"
+    },
+    {
+      "id": "RP-021",
+      "priority": "P1",
+      "task": "接触イベントの遅延配送に世代確認",
+      "notes": "再利用IDに前フレームの接触を流さない。片側破棄時の有効な側のExitを維持。",
+      "source": "https://box2d.org/documentation/group__events.html",
+      "status": "queued"
+    },
+    {
+      "id": "RP-022",
+      "priority": "P1",
+      "task": "NRD鏡面反射の材質境界に2bit分類を試験",
+      "notes": "既存ガイドフォーマットを維持、opt-in A/Bで異材質間の漏れと静止ノイズを測る。同一材質内の流れには効果を期待しない。",
+      "source": "https://github.com/NVIDIA-RTX/NRD/blob/master/README.md#integration",
+      "status": "verified_opt_in"
+    },
+    {
+      "id": "RP-023",
+      "priority": "P0",
+      "task": "ReSTIR GIの無効画素から古いリザーバ履歴が復活する経路を防ぐ",
+      "notes": "深度無効・奇数末尾でMを無効化し、非有限UVを再投影前に拒否。正当な現在データと既存NRD/反射を維持。",
+      "source": "https://github.com/NVIDIA-RTX/RTXDI/blob/main/Doc/RestirGI.md",
+      "status": "verified"
+    },
+    {
+      "id": "RP-024",
+      "priority": "P1",
+      "task": "テクスチャ昇格の予算チェックを先行しフットプリントを再利用",
+      "notes": "退避・昇格順を同値にし、フェンス維持。VRAM枯渇/解消、BC差替えと冷却タイマでp95・呼出数を測る。",
+      "source": "https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12device-getcopyablefootprints",
+      "status": "queued"
+    },
+    {
+      "id": "RP-025",
+      "priority": "P2",
+      "task": "Sampler Feedbackは観測専用から段階導入",
+      "notes": "対応検出と提出完了フェンス。観測SRVと本描画SRVを分離し、従来経路へフォールバック。最初から強制退避はしない。",
+      "source": "https://microsoft.github.io/DirectX-Specs/d3d/SamplerFeedback.html",
+      "status": "queued"
+    },
+    {
+      "id": "RP-026",
+      "priority": "P1",
+      "task": "Registryの型ごとのエンティティ索引を狭い型へ",
+      "notes": "既存ComponentStorageとは別。最大容量と欠損値で範囲を検証。理論索引領域2→1MiB、RSS未測定。",
+      "source": "https://learn.microsoft.com/en-us/cpp/cpp/data-type-ranges?view=msvc-170",
+      "status": "verified"
+    },
+    {
+      "id": "RP-027",
+      "priority": "P1",
+      "task": "マテリアルのベイク時刻だけの変更も変位を再アップロード",
+      "notes": "時間を使うグラフのみ時刻を差分判定。PSO構造キーは維持し、ベイクと描画比較。",
+      "source": "https://bazel.build/remote/caching",
+      "status": "queued"
+    },
+    {
+      "id": "RP-028",
+      "priority": "P1",
+      "task": "マテリアルプレビューの展開・検証を同じスナップショットで再利用",
+      "notes": "失敗とCustom HLSLの経路維持。既存23グラフでcold・1葉編集・親編集を計測。",
+      "source": "https://llvm.org/docs/NewPassManager.html",
+      "status": "queued"
+    },
+    {
+      "id": "RP-029",
+      "priority": "P2",
+      "task": "マテリアルVMのプレビュー用コンパイルをバッチ化",
+      "notes": "各処理の長大な仮想スタックは物理消費と混同しない。順次バッチでエラーの順序を保持。",
+      "source": "https://learn.microsoft.com/en-us/windows/win32/procthread/thread-stack-size",
+      "status": "queued"
+    },
+    {
+      "id": "RP-030",
+      "priority": "P1",
+      "task": "UNAの一時文字列回収で共有参照を一度だけ移動",
+      "notes": "同じ文字列番号の重複コピー回避、生存量に応じた回収閾値、Wait/debug/再読込みの参照保持。",
+      "source": "https://www.lua.org/manual/5.4/manual.html#2.5.1",
+      "status": "queued"
+    },
+    {
+      "id": "RP-031",
+      "priority": "P1",
+      "task": "UNAインスタンス間で不変の文字列リテラルを共有",
+      "notes": "ホットリロード時の番号空間を保持。一時領域は個別、各インスタンスの上書きを混ぜない。",
+      "source": "https://www.lua.org/source/5.4/lobject.h.html",
+      "status": "queued"
+    },
+    {
+      "id": "RP-032",
+      "area": "VG / VRAM",
+      "status": "queued",
+      "task": "二段カリングのFirstとCombinedの可視データを共用",
+      "note": "理論最大約91.55 MiB削減、同じ可視ID・速度・PSOフォールバックを実機検証",
+      "source": "https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ns-d3d12-d3d12_resource_uav_barrier"
+    },
+    {
+      "id": "RP-033",
+      "area": "VG / GPU",
+      "status": "verified_opt_in",
+      "task": "可視クラスタ数からビニングを間接ディスパッチ",
+      "note": "0/境界/満杯、phase別比率、疎・密でGPU p95測定",
+      "source": "https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12graphicscommandlist-executeindirect"
+    },
+    {
+      "id": "RP-034",
+      "area": "DXR / CPU",
+      "status": "queued",
+      "task": "材質テクスチャの常駐状態取得とロックをまとめる",
+      "note": "既存の同時取得APIを優先、3,000材質のCPU時間と同値",
+      "source": "https://isocpp.github.io/CppCoreGuidelines/CppCoreGuidelines#Rconc-time"
+    },
+    {
+      "id": "RP-035",
+      "area": "RTXDI / 画質",
+      "status": "queued",
+      "task": "固定の隣接タップを層化低食い違い分布と比較",
+      "note": "既定は固定のまま、静止分散・動くライト・時間と画質を測る",
+      "source": "https://github.com/NVIDIA-RTX/RTXDI/blob/main/ChangeLog.md"
+    },
+    {
+      "id": "RP-036",
+      "area": "ReSTIR / 研究",
+      "status": "deferred",
+      "task": "LODをまたぐReSTIRの誤差測定",
+      "note": "UV対応と特許・利用条件を確認するまで移植なし",
+      "source": "https://research.nvidia.com/labs/rtr/publication/wang2026levelofdetail/"
+    },
+    {
+      "id": "RP-037",
+      "area": "UNA LSP",
+      "status": "queued",
+      "task": "診断なしの再トークン化を省き行探索を二分化",
+      "note": "UTF-16位置、多言語、空診断の通知を完全維持",
+      "source": "https://clangd.llvm.org/design/code"
+    },
+    {
+      "id": "RP-038",
+      "area": "UNA VM",
+      "status": "queued",
+      "task": "定数プールで型と値ビットが同じ定数を再利用",
+      "note": "型・±0・実行結果・診断順を維持。値のpaddingは比較しない",
+      "source": "https://www.lua.org/source/5.4/lcode.c.html"
+    },
+    {
+      "id": "RP-039",
+      "area": "シーン保全",
+      "status": "verified",
+      "task": "不完全な復元を正常ロード扱いにせず、元のシーンを保全",
+      "note": "部分復元で元ファイルへCtrl+Sしないことを一時ファイルで検証。収容容量の事前判定は別検証。",
+      "source": "https://doc.qt.io/qt-6/qsavefile.html#cancelWriting"
+    },
+    {
+      "id": "RP-040",
+      "area": "ReSTIR GI",
+      "status": "queued",
+      "task": "初回の中心サンプルに対する冗長な可視性レイを検証",
+      "note": "RP-023後、可視性レイ数と薄壁/深度差/POMの画素を同条件で確認",
+      "source": "https://github.com/NVIDIA-RTX/RTXDI/blob/main/Doc/RestirGI.md"
+    },
+    {
+      "notes": "奇数寸法の端が落ちるCPU dispatch数を32px切上げに合わせる。端の発光、1px、33px、1921pxを実GLSLでなく実HLSLで確認。",
+      "priority": "P1",
+      "source": "https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12graphicscommandlist-dispatch",
+      "id": "RP-041",
+      "task": "露出ヒストグラムの末尾サンプル欠落を補正",
+      "status": "verified"
+    },
+    {
+      "id": "RP-042",
+      "status": "verified",
+      "notes": "倍率を適用後にdoubleの位相をwrap。境界・負方向・無風・多層・影と反射の連続性を比較。実機未検証。",
+      "source": "https://learn.microsoft.com/en-us/windows/desktop/api/d3d12/ne-d3d12-d3d12_texture_address_mode",
+      "task": "雲の周期境界の跳びと無風時の移流を修正",
+      "priority": "P1"
+    },
+    {
+      "id": "RP-043",
+      "priority": "P1",
+      "status": "verified",
+      "task": "雲の履歴を設定の切替や風の移流に追従させる",
+      "notes": "診断から通常への復帰と実際のseed/カスタムボリューム切替で履歴を無効化。ソース回帰7失敗から0。移流補正と実GPU画質は別。",
+      "source": "https://github.com/Unity-Technologies/Graphics/blob/master/Packages/com.unity.render-pipelines.high-definition/Documentation~/volumetric-clouds-volume-override-reference.md"
+    },
+    {
+      "id": "RP-044",
+      "priority": "P2",
+      "status": "queued",
+      "task": "地表の雲影透過率を画面間で共用する実験",
+      "notes": "現行積分と比較。512² R16Fの太陽投影1枚、最下層より下で全層を横切る太陽光のみ。その他の照明や雲内は現行。RTX3050で画質・光のちらつき・GPU p95の純改善が必要。",
+      "source": "https://dev.epicgames.com/documentation/unreal-engine/volumetric-cloud-component-properties-in-unreal-engine?lang=en-US"
+    },
+    {
+      "id": "RP-045",
+      "priority": "P1",
+      "status": "queued",
+      "task": "Assimpアニメーションの長いトラックのキー検索を高速化",
+      "notes": "有限かつ単調性を読込時検証し、重複キーの後ろを維持。合成256キー・4096検索で534,257→32,768比較、速度は未測定。",
+      "source": "https://github.com/assimp/assimp/blob/master/include/assimp/anim.h"
+    },
+    {
+      "id": "RP-046",
+      "priority": "P1",
+      "status": "queued",
+      "task": "サムネイルをフェンス完了前に過剰退避しない",
+      "notes": "解放予定量と実際の予算空きは別。次フレームまで処理を待つだけにし、未送信・別所有・表示中は維持する。",
+      "source": "https://learn.microsoft.com/en-us/windows/win32/direct3d12/fence-based-resource-management"
+    },
+    {
+      "id": "RP-047",
+      "priority": "P1",
+      "status": "queued",
+      "task": "メモリ不足時のグラフデータテクスチャの公開を安全にする",
+      "notes": "upload/Map失敗時は旧ReadyとPendingを維持。コピー全件を準備後に公開し、先頭・途中・全失敗を注入。SRV差替の問題は別テスト。",
+      "source": "https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12resource-map"
+    },
+    {
+      "id": "RP-048",
+      "priority": "P1",
+      "status": "verified",
+      "task": "Blueprintデバッグ対象探しで同一パスのファイルI/Oを省く",
+      "notes": "従来の論理和を保ち文字列同一を先判定。不一致時はhardlink等のequivalent判定を維持。呼出単位で重複AssetPathの結果を再利用、API回数とp95を測定。",
+      "source": "https://eel.is/c++draft/fs.op.equivalent"
+    },
+    {
+      "id": "RP-049",
+      "priority": "P0",
+      "status": "verified",
+      "task": "マテリアルCPU評価器の未return経路を修正",
+      "notes": "C4715を実ケースで確認。期待する色/ベクトル型の戻り値とCPU/GPU整合を検証して、breakで値未定義になる経路を修正。",
+      "source": "https://learn.microsoft.com/en-us/cpp/error-messages/compiler-warnings/compiler-warning-level-1-c4715"
+    },
+    {
+      "id": "RP-050",
+      "priority": "P0",
+      "status": "verified",
+      "task": "UNAの保存失敗で原本を失わないようにする",
+      "notes": "原本の直接truncをやめ、同じフォルダの一時ファイルの書き込みを確認後に置換。失敗時の原本バイト、Unicodeパスと読み込みを一時ファイルで検証。",
+      "source": "https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-movefileexw"
+    },
+    {
+      "id": "RP-051",
+      "priority": "P0",
+      "status": "verified",
+      "task": "Blueprintの再置換失敗時に原本を残す",
+      "notes": ".unabpの置換や書込が失敗しても元バイトを維持。実Win32ロック・Unicode・短い書込・flush/close試験で12失敗から0。",
+      "source": "https://doc.qt.io/qt-6/qsavefile.html"
+    },
+    {
+      "id": "RP-052",
+      "priority": "P1",
+      "status": "queued",
+      "task": "未知の将来版Blueprintを意図せず旧版で上書きしない",
+      "notes": "version処理を明示して現行の互換性を保つ。未来版は失敗または読取専用、確実に原本を保護。",
+      "source": ""
+    },
+    {
+      "id": "RP-053",
+      "priority": "P0",
+      "status": "queued",
+      "task": "動的マテリアルテクスチャのリソース状態を正しく引き継ぐ",
+      "notes": "PS|NON_PSのライブ更新をPS単独として遷移する候補をDebug Layerで再現。静的/動的ごとの状態、高度/発光/反射をテスト。",
+      "source": "https://learn.microsoft.com/en-us/windows/win32/direct3d12/using-resource-barriers-to-synchronize-resource-states-in-direct3d-12"
+    },
+    {
+      "id": "RP-054",
+      "priority": "P2",
+      "status": "queued",
+      "task": "世代復元後に旧free FIFOの順序が復活する境界条件を確認",
+      "notes": "削除→別ID削除→復元→再削除時に古いチケットで順序を追い越さないかを隔離fixtureで確認。RP-026とは独立。",
+      "source": ""
+    },
+    {
+      "id": "RP-055",
+      "priority": "P2",
+      "status": "queued",
+      "task": "ReSTIR GIの空間候補を表面の適合度で選ぶ実験",
+      "notes": "既存の可視性・MISを維持し、位置・法線の適合度だけを前選択に使用。薄壁や遮蔽解除の誤差・GPU p95・レジスタspillを同一設定で検証。",
+      "source": "https://research.nvidia.com/labs/rtr/publication/junkins2026compatibility/"
+    },
+    {
+      "id": "RP-056",
+      "priority": "P2",
+      "status": "queued",
+      "task": "反射レイ配分のため遮蔽解除と時間変動を観測",
+      "notes": "まず計測のみ。安定タイルから動く輪郭への再配分が同一総レイ数で有効か。NRD hit距離・checkerboardは維持。",
+      "source": "https://advances.realtimerendering.com/s2026/index.html"
+    },
+    {
+      "id": "RP-057",
+      "priority": "P1",
+      "status": "verified",
+      "task": "極小のBloom画像で未書込の上位テクスチャを読まない",
+      "notes": "一段のときDownをプレビュー・最終合成に利用。2段以上と現行のHDR正規化を維持。",
+      "source": ""
+    },
+    {
+      "id": "RP-058",
+      "priority": "P0",
+      "status": "verified",
+      "task": "マテリアルインスタンス名の候補枯渇で別の既存資産を上書きしない",
+      "notes": "999候補が既存本体・孤児sidecar等で埋まれば中止。998から999への安全な作成と再読込が一時資産試験で成功。同時作成競合の原子性は未保証。",
+      "source": "https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-createfilew"
+    },
+    {
+      "id": "RP-059",
+      "priority": "P1",
+      "status": "queued",
+      "task": "OITの小さいアルファや強いHDR色の量子化誤差を検証",
+      "notes": "単層と複数レイヤをCPU基準・WARP/実機で比較。16bitで存続できる係数と色/重みを探索し、常時FP32は避ける。",
+      "source": "https://jcgt.org/published/0002/02/09/"
+    },
+    {
+      "id": "RP-060",
+      "priority": "P0",
+      "status": "verified",
+      "task": "起動時の部分復元を既定シーンで上書きしない",
+      "notes": "起動時は部分復元済みシーンを既定シーンで置き換えない。従来bool APIは完全復元のみtrueに保ち、TSRキャプチャの互換性を維持。部分復元・保存遷移・履歴切断の回帰を確認。",
+      "source": "https://docs.godotengine.org/en/stable/classes/class_scenetree.html"
+    },
+    {
+      "id": "RP-061",
+      "priority": "P1",
+      "status": "queued",
+      "task": "使用をやめたTSR履歴とOITターゲットを安全に解放する",
+      "notes": "明示OFFかつ猶予後、最終提出済みフェンス完了を条件に解放し再有効時の履歴初期化を検証。1080p等倍の理論上限約83.06MiB、実測前。",
+      "source": "https://learn.microsoft.com/en-us/windows/win32/direct3d12/fence-based-resource-management"
+    },
+    {
+      "id": "RP-062",
+      "status": "verified",
+      "task": "シャドウ深度レイヤー確保失敗時の旧バッファへの安全なフォールバック",
+      "notes": "シャドウ配列の確保に失敗したら有効レイヤー内に制限。VSM用2048確保失敗時は有効な1024カスケードを使用。WARP障害注入17失敗から0、警告なし。実GPU計測なし。",
+      "priority": "P0",
+      "source": "https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ns-d3d12-d3d12_tex2d_array_dsv"
+    },
+    {
+      "task": "素材削除失敗時に既存GUIDを失わないようにする",
+      "priority": "P0",
+      "id": "RP-063",
+      "status": "verified",
+      "source": "https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-deletefilew",
+      "notes": "削除に失敗した本体の.metaとGUIDを保持。実Win32ロックおよびAssetRegistryによる一時資産のテスト10失敗から0。部分フォルダ削除の各子GUIDまでは未保証。"
+    },
+    {
+      "id": "RP-064",
+      "priority": "P0",
+      "status": "verified",
+      "task": "雲の切替でGPUが使用中のSRVを書き換えない",
+      "notes": "描画中の雲SRVを書き換えず、3つの既存予約スロットをフェンス完了後に再利用。グラフィクス・RT、切替、全枠使用時の延期を模擬GPUで確認。実機未確認。",
+      "source": "https://learn.microsoft.com/en-us/windows/win32/direct3d12/advanced-use-of-descriptor-tables"
+    },
+    {
+      "id": "RP-065",
+      "priority": "P1",
+      "status": "verified",
+      "task": "アップロードプールの上限を実バッファ容量で計上する",
+      "notes": "32MiBのアップロード空きプールを要求ではなく実バッファWidthで計上。WARP障害・混在サイズ試験は旧8失敗から0。プロセスRAM・VRAMは未計測。",
+      "source": "https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ns-d3d12-d3d12_resource_desc"
+    },
+    {
+      "id": "RP-066",
+      "priority": "P0",
+      "status": "verified",
+      "task": "CodeSpaceで外部変更済みのUNAを黙って上書きしない",
+      "notes": "UNA CodeSpaceで保存直前に元内容をバイト照合。mtimeが同じ外部変更、排他ロック、BOM/CRLF、日本語名、別名退避を試験。同時変更の完全な原子性は未保証。",
+      "source": ""
+    },
+    {
+      "id": "RP-067",
+      "priority": "P0",
+      "status": "verified",
+      "task": "Play停止時は開始時から同じ世代のエンティティだけに状態を復元する",
+      "notes": "Play開始時と同じ世代のみ状態・旧メインカメラを復元。実ProjectManager＋Registry＋ComponentManager（GPU/VMはスタブ）の回帰で5失敗から0。停止フック順序維持。"
+    },
+    {
+      "id": "RP-068",
+      "priority": "P2",
+      "status": "verified",
+      "task": "スキニングのUPLOADバッファをモデルの有効ボーン数に合わせる",
+      "notes": "追加末尾オフセットのない84骨でWARPのD3D12確保見積り192→64KiB/フレーム枠、3枠で384KiB減。6レイアウト×3枠で実シェーダー出力同値。実GPU/実プレイ未確認。"
+    },
+    {
+      "id": "RP-069",
+      "priority": "P2",
+      "status": "candidate",
+      "task": "D3D12 Tight Alignment適用可否を確認する",
+      "notes": "対応オプションを照会し、実機で配置とメモリ使用量を検証してから検討。"
+    },
+    {
+      "id": "RP-070",
+      "priority": "P1",
+      "status": "verified",
+      "task": "エディターのアウトライナーで親フォルダ別に子を索引化する",
+      "notes": "495フォルダ・3,000体のCPU単体試験で中央値4.540→1.026ms、パス照会1,488,000→6,000。表示順、Shift、検索、開閉、同フレーム変更を検証。実UI/FPS未測定。"
+    },
+    {
+      "id": "RP-071",
+      "priority": "P2",
+      "status": "verified",
+      "task": "オフラインNTC変換のCooperative Vector無効オプションを検討する",
+      "notes": "明示 --no-coopVec 時だけ既存のRTXNTCツールで復元→BCnに渡す。模擬CLIテスト10/10、既定不変、失敗時は途中出力を公開しない。実機・SDK導入なし。"
+    }
+  ]
+}

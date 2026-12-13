@@ -1,6 +1,6 @@
 """Run in a VS x64 developer prompt: python tools/texture_batch_sync_test.py.
 
-Use the production batch and upload synchronization functions on D3D12 WARP.
+Use the production upload pool and synchronization functions on D3D12 WARP.
 The decode loop is omitted: a cache hit has no pending image. The barrier case
 models a DirectStorage upload with GPU transitions but no staging allocation.
 """
@@ -20,6 +20,7 @@ def function(signature):
 source = r"""
 #define NOMINMAX
 #include "graphicsqueuetimeline.h"
+#include "d3dx12.h"
 #include <dxgi1_6.h>
 #include <chrono>
 #include <thread>
@@ -44,6 +45,7 @@ namespace GraphicsDevice {
 }
 struct TextureManager {
     static ID3D12GraphicsCommandList* GetBatchCommandList();
+    static ComPtr<ID3D12Resource> AcquireUploadBuffer(ID3D12Device*, UINT64);
     static void ReleaseUploadBuffer(ComPtr<ID3D12Resource>, UINT64, bool = false);
     static bool ExecuteCommandListAndSync(ID3D12GraphicsCommandList*, bool = true);
     static void BeginTextureLoading();
@@ -52,6 +54,7 @@ struct TextureManager {
 """ + texture[texture.index("static ComPtr<ID3D12CommandAllocator> g_BatchCmdAlloc;"):
                texture.index("struct StreamingUploadEntry")] + "".join(function(fn) for fn in (
     "ID3D12GraphicsCommandList* TextureManager::GetBatchCommandList(",
+    "ComPtr<ID3D12Resource> TextureManager::AcquireUploadBuffer(",
     "void TextureManager::ReleaseUploadBuffer(",
     "bool TextureManager::ExecuteCommandListAndSync(",
     "void TextureManager::BeginTextureLoading(")) + """
@@ -69,6 +72,58 @@ int main() {
         FAILED(D3D12CreateDevice(warp.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device))) ||
         FAILED(device->CreateCommandQueue(&desc, IID_PPV_ARGS(&queue))) ||
         FAILED(timeline.Initialize(device.Get()))) return 2;
+
+    constexpr UINT64 mib = 1024 * 1024, budget = 32 * mib;
+    auto acquire = [&](UINT64 bytes) { return TextureManager::AcquireUploadBuffer(device.Get(), bytes); };
+    auto giveBack = [](ComPtr<ID3D12Resource> resource, UINT64 requested) {
+        TextureManager::ReleaseUploadBuffer(std::move(resource), requested);
+    };
+    auto poolBytes = [] {
+        UINT64 bytes = 0;
+        for (const auto& entry : g_UploadPool) bytes += entry.Resource->GetDesc().Width;
+        return bytes;
+    };
+    auto large = acquire(24 * mib);
+    if (!large) return 2;
+    giveBack(large, 24 * mib);
+    auto borrowed = acquire(4 * mib);
+    CHECK(borrowed.Get() == large.Get() && g_UploadPool.empty());
+    auto excess = acquire(12 * mib);
+    if (!borrowed || !excess) return 2;
+    giveBack(borrowed, 4 * mib);
+    giveBack(std::move(excess), 12 * mib);
+    CHECK(g_UploadPool.size() == 1 && g_UploadPool.front().Resource.Get() == large.Get());
+    CHECK(!g_UploadPool.empty() && g_UploadPool.front().Size == 24 * mib && poolBytes() == 24 * mib);
+    auto reused = acquire(18 * mib);
+    CHECK(reused.Get() == large.Get()); // The same allocation remains reusable at its original capacity.
+    g_UploadPool.clear();
+
+    auto fill = acquire(8 * mib);
+    if (!fill) return 2;
+    giveBack(large, 24 * mib);
+    giveBack(fill, 8 * mib);
+    CHECK(g_UploadPool.size() == 2 && poolBytes() == budget);
+    // First fit remains in insertion order: no best-fit scan or eviction.
+    CHECK(acquire(8 * mib).Get() == large.Get());
+    CHECK(acquire(8 * mib).Get() == fill.Get());
+    large.Reset(); borrowed.Reset(); reused.Reset(); fill.Reset();
+
+    auto oversize = acquire(budget + 1);
+    if (!oversize) return 2;
+    giveBack(std::move(oversize), 1);
+    CHECK(g_UploadPool.empty()); // No overflow of the actual retention budget.
+    g_UploadPool.clear();
+    auto tiny = acquire(512);
+    if (!tiny) return 2;
+    giveBack(tiny, UINT64_MAX);
+    CHECK(g_UploadPool.size() == 1 && poolBytes() == 512); // Request metadata is not capacity.
+    g_UploadPool.clear();
+    g_UploadPool.push_back({tiny, UINT64_MAX}); // Fault-inject overbudget metadata; no large allocation.
+    giveBack(tiny, 1);
+    CHECK(g_UploadPool.size() == 1 && g_UploadPool.front().Resource.Get() == tiny.Get());
+    g_UploadPool.clear();
+    giveBack(nullptr, 1);
+    CHECK(g_UploadPool.empty());
 
     ComPtr<ID3D12Fence> gate;
     if (FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&gate))) ||
@@ -119,7 +174,9 @@ int main() {
         *static_cast<int*>(data) = 123 + i;
         upload->Unmap(0, nullptr);
         commands->CopyBufferRegion(readback.Get(), 0, upload.Get(), 0, sizeof(int));
-        TextureManager::ReleaseUploadBuffer(upload, 512, true);
+        TextureManager::ReleaseUploadBuffer(upload, sizeof(int), true);
+        CHECK(g_DeferredUploadReturns.size() == 1 && g_DeferredUploadReturns.front().Size == 512);
+        CHECK(g_UploadPool.empty()); // Never rentable before confirmed batch completion.
         failDrain = i == 1;
         TextureManager::EndTextureLoading();
         if (!failDrain) {
@@ -129,6 +186,7 @@ int main() {
         }
         CHECK(g_DeferredUploadReturns.size() == i);
         CHECK(g_UploadPool.size() == (i == 0 ? 1 : 0));
+        CHECK(poolBytes() == (i == 0 ? 512 : 0));
         g_UploadPool.clear();
     }
     failDrain = false;
@@ -146,6 +204,7 @@ if __name__ == "__main__":
         folder = Path(tmp)
         (folder / "batch.cpp").write_text(source, encoding="utf-8")
         subprocess.run(["cl", "/nologo", "/std:c++20", "/utf-8", "/EHsc", "/O2",
-                        f"/I{root / 'source/rendering'}", "batch.cpp", "/link", "d3d12.lib", "dxgi.lib"],
+                        f"/I{root / 'source/rendering'}", f"/I{root / 'source'}", "batch.cpp", "/link",
+                        "d3d12.lib", "dxgi.lib"],
                        cwd=tmp, check=True)
         subprocess.run([str(folder / "batch.exe")], cwd=tmp, check=True, timeout=15)

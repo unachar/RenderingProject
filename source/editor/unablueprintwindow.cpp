@@ -22,6 +22,7 @@
 #include <cmath>
 #include <map>
 #include <set>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -498,25 +499,42 @@ namespace
             return false;
         }
         const std::filesystem::path other = std::filesystem::u8path(assetPath);
-        std::error_code error;
-        if (std::filesystem::exists(other, error) && std::filesystem::equivalent(other, s.Path, error))
+        if (other.native() == s.Path.native() ||
+            ToLower(PathToUtf8(other.lexically_normal())) == ToLower(PathToUtf8(s.Path.lexically_normal())))
         {
             return true;
         }
-        return ToLower(PathToUtf8(other.lexically_normal())) == ToLower(PathToUtf8(s.Path.lexically_normal()));
+        // Distinct spellings can still identify the same file (relative paths, hard links or junctions).
+        std::error_code error;
+        return std::filesystem::exists(other, error) && std::filesystem::equivalent(other, s.Path, error);
     }
 
     std::vector<EntityID> EntitiesUsingBlueprint()
     {
         std::vector<EntityID> result;
+        if (s.Path.empty())
+        {
+            return result;
+        }
+        // View keys borrow the script paths only during this read-only scan, never across a reload.
+        std::unordered_map<std::string_view, bool> matches;
         for (EntityID entity : ComponentManager::GetDenseEntities<ScriptComponent>())
         {
             if (!Registry::IsAlive(entity) || !ComponentManager::HasComponent<ScriptComponent>(entity))
             {
                 continue;
             }
-            const auto& script = ComponentManager::GetComponentUnchecked<ScriptComponent>(entity);
-            if (SamePath(script.AssetPath))
+            const auto& path = ComponentManager::GetComponentUnchecked<ScriptComponent>(entity).AssetPath;
+            if (path.empty())
+            {
+                continue;
+            }
+            const auto [entry, fresh] = matches.try_emplace(path, false);
+            if (fresh)
+            {
+                entry->second = SamePath(path);
+            }
+            if (entry->second)
             {
                 result.push_back(entity);
             }

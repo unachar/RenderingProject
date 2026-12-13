@@ -82,7 +82,7 @@ namespace Una
       private:
         inline static float s_PlayTimeSeconds = 0.0f;
         inline static float s_CurrentDeltaTime = 1.0f / 60.0f;
-        inline static std::vector<EntityID> s_RuntimeSpawnedEntities;
+        inline static std::vector<Registry::EntityRef> s_RuntimeSpawnedEntities;
         inline static std::deque<ConsoleLogEntry> s_ConsoleLogs;
 
       public:

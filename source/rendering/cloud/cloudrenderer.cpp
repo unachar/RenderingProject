@@ -1,5 +1,6 @@
 #include "pch.h"
 #include "cloudrenderer.h"
+#include "cloudwind.h"
 #include "rendererstate.h"
 #include "renderprofiler.h"
 #include "graphicslog.h"
@@ -25,7 +26,9 @@ namespace
     constexpr UINT kFrameSrv = kDescriptorStart + 4;
     // 時間方向に蓄積した雲（フレームごと）。レイマーチの 2 枚の後ろに並べる。
     constexpr UINT kHistorySrv = kFrameSrv + kFrames * 2;
-    static_assert(kHistorySrv + kFrames <= RendererState::g_kATMOSPHERE_LUT_DESCRIPTOR_START);
+    // One stable procedural SRV, plus independently retired simulation versions.
+    constexpr UINT kSimulationSrv = kHistorySrv + kFrames;
+    static_assert(kSimulationSrv + kFrames <= RendererState::g_kATMOSPHERE_LUT_DESCRIPTOR_START);
     // 前フレームの蓄積結果を混ぜる割合。大きいほど滑らかだが、急な変化への追従が遅れる（近傍クリップで残像を抑える）。
     constexpr float kHistoryBlend = 0.9f;
     constexpr D3D12_RESOURCE_STATES kRead = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
@@ -202,6 +205,19 @@ namespace
     bool g_PanoramaValid = false;
     // 時間方向の蓄積の状態。Render が History を書き終えたら g_HistoryReady を立て、次の PrepareLighting が使う。
     bool g_HistoryReady = false;
+    struct CloudHistoryIdentity
+    {
+        uint64_t VolumeRevision = 0;
+        uint32_t Seed = 0;
+        bool Simulation = false;
+        bool Normal = false;
+        bool operator==(const CloudHistoryIdentity&) const = default;
+    };
+    CloudHistoryIdentity g_PreparedCloudHistory;
+    CloudHistoryIdentity g_LastCloudHistory;
+    uint64_t g_CustomNoiseRequest = 0;
+    uint64_t g_AppliedCustomNoise = 0;
+    uint64_t g_SimulationHistoryRevision = 0;
     UINT g_HistoryIndex = 0;
     bool g_UseHistory = false; // このフレームで前フレームの History を混ぜるか
     UINT g_TemporalFrame = 0;
@@ -215,9 +231,7 @@ namespace
     uint32_t g_GeneratedSeed = 0;
     UINT g_GenerationCount = 0;
     // 長時間動作してもフレーム単位の増分が失われないよう、オフセットを倍精度で保持する。
-    double g_WindX = 0;
-    double g_WindZ = 0;
-    double g_WindTravel = 0;
+    CloudWind::Motion g_Wind;
     constexpr UINT kBaseExtent = 128;
     // ユーザー指定のベースノイズ（Procedural Studio / テクスチャ駆動）。CPU 側に保持し、
     // デバイスリセットや雲の有効化による組み込みノイズ再生成の後に、再アップロードできるようにする。
@@ -226,8 +240,14 @@ namespace
     bool g_CustomActive = false;
     bool g_CustomPending = false;
     array<ComPtr<ID3D12Resource>, kFrames> g_CustomUploads;
-    // 雲解像モデルの消散係数 σ_ext [1/m]。形状ソースが Simulation の間、kBaseSrv をこの場へ向ける。
-    ComPtr<ID3D12Resource> g_SimulationVolume;
+    // 雲解像モデルの消散係数 σ_ext [1/m]。使用済みスロットは送信フェンスまで保持する。
+    struct SimulationSrvSlot
+    {
+        ComPtr<ID3D12Resource> Volume;
+        UINT64 Fence = 0;
+    };
+    std::array<SimulationSrvSlot, kFrames> g_SimulationSrvs{};
+    UINT g_SimulationSrvSlot = kFrames;
     struct SimulationUpload
     {
         ComPtr<ID3D12Resource> Buffer;
@@ -534,31 +554,70 @@ namespace
         return copied;
     }
 
-    void BindBaseVolume(ID3D12Resource* resource)
+    ID3D12Resource* SimulationVolume()
+    {
+        return g_SimulationSrvSlot != kFrames ? g_SimulationSrvs[g_SimulationSrvSlot].Volume.Get() : nullptr;
+    }
+
+    void PinSimulationVolume()
+    {
+        if (g_SimulationSrvSlot != kFrames)
+        {
+            auto& fence = g_SimulationSrvs[g_SimulationSrvSlot].Fence;
+            fence = (std::max)(fence, GraphicsDevice::GetPendingSubmissionFence());
+        }
+    }
+
+    UINT ActiveBaseSrv()
+    {
+        if (g_SimulationBound && g_SimulationSrvSlot != kFrames)
+        {
+            PinSimulationVolume();
+            return kSimulationSrv + g_SimulationSrvSlot;
+        }
+        return kBaseSrv;
+    }
+
+    void CollectSimulationSrvs(UINT64 completedFence)
+    {
+        for (UINT i = 0; i < kFrames; ++i)
+        {
+            if (i != g_SimulationSrvSlot && g_SimulationSrvs[i].Fence <= completedFence)
+            {
+                g_SimulationSrvs[i] = {};
+            }
+        }
+    }
+
+    UINT FindSimulationSrvSlot()
+    {
+        const UINT64 completed = GraphicsDevice::GetCompletedFence();
+        for (UINT i = 0; i < kFrames; ++i)
+        {
+            if (i != g_SimulationSrvSlot && g_SimulationSrvs[i].Fence <= completed)
+            {
+                return i;
+            }
+        }
+        return kFrames;
+    }
+
+    void PublishSimulationVolume(UINT index, ComPtr<ID3D12Resource> volume)
     {
         D3D12_SHADER_RESOURCE_VIEW_DESC view{};
-        view.Format = resource->GetDesc().Format;
+        view.Format = volume->GetDesc().Format;
         view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
         view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
         view.Texture3D.MipLevels = 1;
-        g_Device->CreateShaderResourceView(resource, &view, Cpu(kBaseSrv));
+        g_Device->CreateShaderResourceView(volume.Get(), &view, Cpu(kSimulationSrv + index));
+        g_SimulationSrvs[index] = {std::move(volume), GraphicsDevice::GetPendingSubmissionFence()};
+        g_SimulationSrvSlot = index;
     }
 
-    // 形状ソースの切り替え時だけ SRV を書き換える。書き換え直後のフレームでは、実行中の前フレームが
-    // もう一方の（どちらも有効な）ボリュームを読む可能性があるため、両方のリソースを生存させておく。
+    // 切り替えは SRV の再作成をせず、描画ごとに使うスロットを選ぶだけにする。
     void SelectBaseVolume(bool simulation)
     {
-        if (simulation == g_SimulationBound)
-        {
-            return;
-        }
-        ID3D12Resource* resource = simulation ? g_SimulationVolume.Get() : g_BaseNoise.Get();
-        if (!resource)
-        {
-            return;
-        }
-        BindBaseVolume(resource);
-        g_SimulationBound = simulation;
+        g_SimulationBound = simulation && SimulationVolume();
     }
 
     bool BeginSimulationUpload(const std::shared_ptr<const Science::CloudFieldSnapshot>& snapshot)
@@ -636,10 +695,19 @@ namespace
         {
             return;
         }
-        if (!g_SimulationSnapshot || g_SimulationSnapshot->SizeX != upload.Snapshot->SizeX ||
-            g_SimulationSnapshot->SizeY != upload.Snapshot->SizeY || g_SimulationSnapshot->SizeZ != upload.Snapshot->SizeZ)
+        const bool replaced = !g_SimulationSnapshot || g_SimulationSnapshot->SizeX != upload.Snapshot->SizeX ||
+                              g_SimulationSnapshot->SizeY != upload.Snapshot->SizeY ||
+                              g_SimulationSnapshot->SizeZ != upload.Snapshot->SizeZ;
+        if (replaced)
         {
-            if (g_SimulationVolume && !GraphicsDevice::WaitForGpuIdle())
+            if (SimulationVolume() && !GraphicsDevice::WaitForGpuIdle())
+            {
+                return;
+            }
+            // An idle wait cannot complete an open command list's fence.
+            // Keep its descriptor and resource intact until submission.
+            const UINT slot = FindSimulationSrvSlot();
+            if (slot == kFrames)
             {
                 return;
             }
@@ -654,19 +722,25 @@ namespace
                 return;
             }
             volume->SetName(L"Cloud Resolving Model Extinction");
-            g_SimulationVolume = std::move(volume);
-            if (g_SimulationBound)
-            {
-                BindBaseVolume(g_SimulationVolume.Get());
-            }
+            PublishSimulationVolume(slot, std::move(volume));
         }
         RenderProfiler::ScopedEvent profile("Cloud Simulation Upload", commands);
-        Transition(commands, g_SimulationVolume.Get(), kNoiseRead, D3D12_RESOURCE_STATE_COPY_DEST);
-        const CD3DX12_TEXTURE_COPY_LOCATION target(g_SimulationVolume.Get(), 0);
+        auto* volume = SimulationVolume();
+        Transition(commands, volume, kNoiseRead, D3D12_RESOURCE_STATE_COPY_DEST);
+        const CD3DX12_TEXTURE_COPY_LOCATION target(volume, 0);
         const CD3DX12_TEXTURE_COPY_LOCATION staging(upload.Buffer.Get(), upload.Layout);
         commands->CopyTextureRegion(&target, 0, 0, 0, &staging, nullptr);
-        Transition(commands, g_SimulationVolume.Get(), D3D12_RESOURCE_STATE_COPY_DEST, kNoiseRead);
+        Transition(commands, volume, D3D12_RESOURCE_STATE_COPY_DEST, kNoiseRead);
+        PinSimulationVolume();
         upload.Fence = GraphicsDevice::GetPendingSubmissionFence();
+        // Regular simulation ticks are compatible with accumulated history.
+        // A replacement domain or rewind is not.
+        if (replaced || upload.Snapshot->DomainWidthMeters != g_SimulationSnapshot->DomainWidthMeters ||
+            upload.Snapshot->DomainHeightMeters != g_SimulationSnapshot->DomainHeightMeters ||
+            upload.Snapshot->SimulatedSeconds < g_SimulationSnapshot->SimulatedSeconds)
+        {
+            ++g_SimulationHistoryRevision;
+        }
         g_SimulationSnapshot = std::move(upload.Snapshot);
     }
 
@@ -712,13 +786,9 @@ namespace
         // 計算領域は一般風で流される（モデルは風と一緒に動く座標系で解いている）。
         const double direction = atmosphere.WindDirectionDegrees * (3.14159265358979323846 / 180.0);
         const double drift = atmosphere.WindSpeedMetersPerSecond * snapshot->SimulatedSeconds;
-        const auto wrapped = [](double offset) {
-            return static_cast<float>(offset - floor(offset));
-        };
-        constants.Wind = {wrapped(drift * cos(direction) / snapshot->DomainWidthMeters),
-                          wrapped(drift * sin(direction) / snapshot->DomainWidthMeters),
-                          wrapped(drift * cos(direction) / metersPerUnit * billowScale),
-                          wrapped(drift * sin(direction) / metersPerUnit * billowScale)};
+        const auto offsets = CloudWind::SimulationOffsets(drift * cos(direction), drift * sin(direction),
+                                                           snapshot->DomainWidthMeters, metersPerUnit, billowScale);
+        constants.Wind = XMFLOAT4(offsets.data());
         constants.Optics = MiePhaseParameters(snapshot->EffectiveDiameterMicrometers);
         constants.Simulation = {static_cast<float>(-0.5 * width), static_cast<float>(-0.5 * width),
                                 static_cast<float>(1.0 / width), g_Settings.TileSimulation ? 1.0f : 2.0f};
@@ -744,10 +814,14 @@ namespace
         XMFLOAT4X4 viewProjection{};
         XMStoreFloat4x4(&viewProjection, XMMatrixTranspose(view * projection));
 
-        const bool temporal = g_Settings.TemporalAccumulation && g_Settings.Debug == CloudDebug::Normal;
+        const bool normal = constants.Quality.z == static_cast<UINT>(CloudDebug::Normal);
+        g_PreparedCloudHistory = {g_SimulationBound ? g_SimulationHistoryRevision : g_AppliedCustomNoise,
+                                  g_SimulationBound ? 0u : g_GeneratedSeed, g_SimulationBound, normal};
+        const bool temporal = g_Settings.TemporalAccumulation && normal;
         const auto& history = g_Frames[g_HistoryIndex];
         g_UseHistory = temporal && g_HistoryReady && g_HistoryIndex != index && history.History &&
-                       history.Width == cloudWidth && history.Height == cloudHeight;
+                       history.Width == cloudWidth && history.Height == cloudHeight &&
+                       g_PreparedCloudHistory == g_LastCloudHistory;
         // 消費した。今フレームの Render が書き終えたら立て直す（描かなかったフレームの後は履歴を捨てる）。
         g_HistoryReady = false;
 
@@ -771,6 +845,7 @@ void CloudRenderer::SetCustomBaseNoise(const vector<float>& density, int extent,
     volume.Extent = extent;
     volume.Density = density;
     g_CustomNoise = ProceduralIO::Resample(volume, kBaseExtent).Density;
+    ++g_CustomNoiseRequest;
     g_CustomLabel = label;
     g_CustomActive = true;
     g_CustomPending = true;
@@ -810,6 +885,11 @@ bool CloudRenderer::Initialize(ID3D12Device* device, ID3D12DescriptorHeap* heap,
     nullVolume.Texture3D.MipLevels = 1;
     device->CreateShaderResourceView(nullptr, &nullVolume, Cpu(kBaseSrv));
     device->CreateShaderResourceView(nullptr, &nullVolume, Cpu(kDetailSrv));
+    nullVolume.Format = DXGI_FORMAT_R16_FLOAT;
+    for (UINT i = 0; i < kFrames; ++i)
+    {
+        device->CreateShaderResourceView(nullptr, &nullVolume, Cpu(kSimulationSrv + i));
+    }
 
     // 後続の雲パイプラインやノイズ確保に失敗しても、ゼロ埋めの CBV は有効なままにする。
     const auto upload = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_UPLOAD);
@@ -907,12 +987,17 @@ void CloudRenderer::Shutdown()
     g_Frames = {};
     g_HistoryReady = false;
     g_UseHistory = false;
+    g_PreparedCloudHistory = {};
+    g_LastCloudHistory = {};
+    g_AppliedCustomNoise = 0;
+    g_SimulationHistoryRevision = 0;
     g_CustomUploads = {};
     g_CustomPending = g_CustomActive; // 再初期化後に再アップロードする
     g_Constants.Reset();
     g_BaseNoise.Reset();
     g_DetailNoise.Reset();
-    g_SimulationVolume.Reset();
+    g_SimulationSrvs = {};
+    g_SimulationSrvSlot = kFrames;
     if (g_SimulationUpload.Buffer)
     {
         g_SimulationUpload.Buffer->Unmap(0, nullptr);
@@ -937,9 +1022,7 @@ void CloudRenderer::Shutdown()
     g_RtvStart = {};
     g_NoiseDirty = true;
     g_GenerationCount = 0;
-    g_WindX = 0;
-    g_WindZ = 0;
-    g_WindTravel = 0;
+    g_Wind = {};
 }
 
 void CloudRenderer::Resize(D3D12_CPU_DESCRIPTOR_HANDLE start, UINT increment)
@@ -1010,12 +1093,14 @@ void CloudRenderer::PrepareLighting(ID3D12GraphicsCommandList* commands, UINT fr
     ID3D12DescriptorHeap* heaps[] = {g_Heap.Get()};
     commands->SetDescriptorHeaps(1, heaps);
     const bool cloudsEnabled = CloudsEnabled();
+    CollectSimulationSrvs(GraphicsDevice::GetCompletedFence());
     if (cloudsEnabled && (g_NoiseDirty || g_GeneratedSeed != g_Settings.Seed))
     {
         RenderProfiler::ScopedEvent profile("Cloud Noise Generation", commands);
         DispatchNoise(commands, g_BaseNoise.Get(), g_BasePso.Get(), kBaseUav, 128);
         DispatchNoise(commands, g_DetailNoise.Get(), g_DetailPso.Get(), kDetailUav, 32);
         g_GeneratedSeed = g_Settings.Seed;
+        g_AppliedCustomNoise = 0; // Built-in volume is bound until a custom upload succeeds.
         g_NoiseDirty = false;
         ++g_GenerationCount;
         g_CustomPending = g_CustomActive; // 組み込みディスパッチが独自ボリュームを上書きした
@@ -1025,6 +1110,7 @@ void CloudRenderer::PrepareLighting(ID3D12GraphicsCommandList* commands, UINT fr
         RenderProfiler::ScopedEvent profile("Cloud Custom Noise Upload", commands);
         if (UploadCustomNoise(commands, index))
         {
+            g_AppliedCustomNoise = g_CustomNoiseRequest;
             g_CustomPending = false;
         }
     }
@@ -1049,32 +1135,17 @@ void CloudRenderer::PrepareLighting(ID3D12GraphicsCommandList* commands, UINT fr
     {
         g_SimulationUpload.Snapshot.reset();
     }
-    SelectBaseVolume(simulation && g_SimulationSnapshot && g_SimulationVolume);
-    const double length = sqrt(static_cast<double>(g_Settings.WindX) * g_Settings.WindX +
-                               static_cast<double>(g_Settings.WindZ) * g_Settings.WindZ);
-    const double delta = isfinite(deltaTime) ? clamp(deltaTime, 0.0f, 1.0f) : 0;
-    float windDirX = 0.0f;
-    float windDirZ = 0.0f;
-    if (length > 0.000001)
-    {
-        windDirX = static_cast<float>(g_Settings.WindX / length);
-        windDirZ = static_cast<float>(g_Settings.WindZ / length);
-        g_WindX += static_cast<double>(windDirX) * g_Settings.WindSpeed * delta;
-        g_WindZ += static_cast<double>(windDirZ) * g_Settings.WindSpeed * delta;
-    }
-    // 風で流れる距離に連動して対流・変形位相を進め、移動しながら雲の形が連続的に変化するようにする。
-    g_WindTravel += fabs(static_cast<double>(g_Settings.WindSpeed)) * delta;
+    SelectBaseVolume(simulation && g_SimulationSnapshot);
+    // Evolution driven by this procedural wind follows actual advection.
+    // The physical simulation's independent buoyancy and timestep are unaffected.
+    const auto windDirection = CloudWind::Advance(g_Wind, g_Settings.WindX, g_Settings.WindZ,
+                                                  g_Settings.WindSpeed, deltaTime);
     Constants constants{};
     constants.Layer = ResolveLayerForRendering(g_Settings);
     constants.Shape = {g_Settings.BaseScale, g_Settings.DetailScale, g_Settings.DetailStrength, g_Settings.Extinction};
     constants.Lighting = {g_Settings.PhaseG, g_Settings.AmbientStrength, g_Settings.PowderStrength,
                           g_Settings.JitterStrength};
-    auto wrapped = [](double offset) {
-        return static_cast<float>(offset - floor(offset));
-    };
-    constants.Wind = {wrapped(g_WindX * g_Settings.BaseScale), wrapped(g_WindZ * g_Settings.BaseScale),
-                      wrapped(g_WindX * g_Settings.DetailScale * 1.15),
-                      wrapped(g_WindZ * g_Settings.DetailScale * 1.15)};
+    constants.Wind = XMFLOAT4(CloudWind::ProceduralOffsets(g_Wind, g_Settings.BaseScale, g_Settings.DetailScale).data());
     for (int index = 1; index < g_Settings.LayerCount; ++index)
     {
         const auto& layer = g_Settings.Layer(index);
@@ -1085,8 +1156,7 @@ void CloudRenderer::PrepareLighting(ID3D12GraphicsCommandList* commands, UINT fr
         auto& target = constants.AdditionalLayers[index - 1];
         target.Layer = ResolveLayerForRendering(layer);
         target.Shape = {layer.BaseScale, layer.DetailScale, layer.DetailStrength, 0};
-        target.Wind = {wrapped(g_WindX * layer.BaseScale), wrapped(g_WindZ * layer.BaseScale),
-                       wrapped(g_WindX * layer.DetailScale * 1.15), wrapped(g_WindZ * layer.DetailScale * 1.15)};
+        target.Wind = XMFLOAT4(CloudWind::ProceduralOffsets(g_Wind, layer.BaseScale, layer.DetailScale).data());
     }
     constants.Quality = {static_cast<UINT>(g_Settings.ViewSteps), static_cast<UINT>(g_Settings.LightSteps),
                          static_cast<UINT>(g_Settings.Debug), static_cast<UINT>(g_Settings.LayerCount)};
@@ -1094,8 +1164,8 @@ void CloudRenderer::PrepareLighting(ID3D12GraphicsCommandList* commands, UINT fr
                         static_cast<float>(cloudHeight)};
     constants.Trace = {g_Settings.MaxTraceDistance, g_Settings.NoiseSlice, static_cast<float>(cloudsEnabled),
                        static_cast<float>(g_Settings.CastShadows)};
-    constants.Evolution = {wrapped(g_WindTravel * g_Settings.BaseScale * 0.85), windDirX, windDirZ,
-                           wrapped(g_WindTravel * g_Settings.DetailScale * 0.45)};
+    const auto evolution = CloudWind::Evolution(g_Wind, g_Settings.BaseScale, g_Settings.DetailScale);
+    constants.Evolution = {evolution[0], windDirection.X, windDirection.Z, evolution[1]};
     if (g_SimulationBound)
     {
         constants.Lighting.z = 0; // パウダー効果は経験的な補正なので、物理モードでは使わない
@@ -1126,9 +1196,13 @@ D3D12_GPU_VIRTUAL_ADDRESS CloudRenderer::CopyFogResources(ID3D12Device* device, 
                                                           UINT frameIndex)
 {
     const UINT increment = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    ID3D12Resource* baseVolume = g_SimulationBound ? SimulationVolume() : g_BaseNoise.Get();
+    if (g_SimulationBound)
+    {
+        PinSimulationVolume();
+    }
     for (UINT index = 0; index < 2; ++index)
     {
-        ID3D12Resource* baseVolume = g_SimulationBound ? g_SimulationVolume.Get() : g_BaseNoise.Get();
         ID3D12Resource* noise = index == 0 ? baseVolume : g_DetailNoise.Get();
         D3D12_SHADER_RESOURCE_VIEW_DESC view{};
         view.Format = noise ? noise->GetDesc().Format : DXGI_FORMAT_R16_FLOAT;
@@ -1170,7 +1244,7 @@ void CloudRenderer::BindLighting(ID3D12GraphicsCommandList* commands, UINT frame
     {
         return;
     }
-    commands->SetGraphicsRootDescriptorTable(20, Gpu(kBaseSrv));
+    commands->SetGraphicsRootDescriptorTable(20, Gpu(ActiveBaseSrv()));
     commands->SetGraphicsRootDescriptorTable(21, Gpu(kDetailSrv));
     if (g_Constants)
     {
@@ -1185,7 +1259,7 @@ void CloudRenderer::BindForwardLighting(ID3D12GraphicsCommandList* commands, UIN
     {
         return;
     }
-    commands->SetGraphicsRootDescriptorTable(24, Gpu(kBaseSrv));
+    commands->SetGraphicsRootDescriptorTable(24, Gpu(ActiveBaseSrv()));
     commands->SetGraphicsRootDescriptorTable(25, Gpu(kDetailSrv));
     commands->SetGraphicsRootConstantBufferView(27, g_Constants->GetGPUVirtualAddress() +
                                                         (frameIndex % kFrames) * kConstantStride);
@@ -1218,7 +1292,7 @@ void CloudRenderer::Render(ID3D12GraphicsCommandList* commands, UINT frameIndex,
     auto& frame = g_Frames[index];
     commands->SetGraphicsRootSignature(g_DrawRoot.Get());
     commands->SetGraphicsRootDescriptorTable(0, depth);
-    commands->SetGraphicsRootDescriptorTable(1, Gpu(kBaseSrv));
+    commands->SetGraphicsRootDescriptorTable(1, Gpu(ActiveBaseSrv()));
     commands->SetGraphicsRootDescriptorTable(2, Gpu(kDetailSrv));
     commands->SetGraphicsRootDescriptorTable(3, Gpu(kFrameSrv + index * 2));
     commands->SetGraphicsRootDescriptorTable(4, Gpu(kFrameSrv + index * 2 + 1));
@@ -1304,7 +1378,8 @@ void CloudRenderer::Render(ID3D12GraphicsCommandList* commands, UINT frameIndex,
     }
     g_RenderedValid = true;
     g_RenderedIndex = index;
-    g_HistoryReady = true;
+    g_LastCloudHistory = g_PreparedCloudHistory;
+    g_HistoryReady = g_LastCloudHistory.Normal;
     g_HistoryIndex = index;
 }
 

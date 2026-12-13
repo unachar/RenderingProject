@@ -1,0 +1,167 @@
+// Compile through test_cloud_history.py; resource and camera doubles, real host decision paths.
+#include <array>
+#include <cstdint>
+#include <cstdio>
+#include <memory>
+#include <string>
+#include <vector>
+using std::string;
+using std::vector;
+using UINT = unsigned;
+struct V4 { float x{}, y{}, z{}, w{}; };
+struct U4 { UINT x{}, y{}, z{}, w{}; };
+struct Matrix { unsigned Id{}; };
+using XMMATRIX = Matrix;
+using XMFLOAT4X4 = Matrix;
+XMMATRIX XMMatrixIdentity() { return {}; }
+XMMATRIX XMMatrixTranspose(XMMATRIX value) { return value; }
+XMMATRIX operator*(XMMATRIX a, XMMATRIX b) { return {a.Id + b.Id}; }
+void XMStoreFloat4x4(XMFLOAT4X4* ptr, XMMATRIX value) { *ptr = value; }
+namespace Camera {
+unsigned now = 0;
+int GetCameraEntity() { return 0; }
+void GetCameraMatrices(int, XMMATRIX& view, XMMATRIX&) { view = {++now}; }
+}
+enum class CloudDebug { Normal, Density, Transmittance };
+struct Constants { U4 Quality; XMFLOAT4X4 PreviousViewProjection; V4 Temporal; };
+struct Frame { UINT Width = 79, Height = 53; bool History = true; };
+std::array<Frame,3> g_Frames;
+struct Options {
+    bool TemporalAccumulation = true;
+    CloudDebug Debug = CloudDebug::Normal;
+    float JitterStrength = .25f;
+    unsigned Seed = 42;
+    float EffectiveShaftContrast() { return 1; }
+} g_Settings;
+constexpr float kHistoryBlend = .9f;
+bool g_NoiseDirty = false, g_CustomActive = false, g_CustomPending = false, g_SimulationBound = false;
+bool g_RenderedValid = false, uploadSucceeds = false;
+unsigned g_RenderedIndex = 0, g_GeneratedSeed = 42, g_GenerationCount = 0;
+unsigned kBaseUav = 0, kDetailUav = 0, kBaseExtent = 1;
+struct Ref { int Get() const { return 0; } } g_BaseNoise, g_DetailNoise, g_BasePso, g_DetailPso;
+vector<float> g_CustomNoise;
+string g_CustomLabel;
+namespace ProcStudio { struct Volume { int Extent; vector<float> Density; }; }
+namespace ProceduralIO { ProcStudio::Volume Resample(ProcStudio::Volume v, int target) { v.Extent = target; return v; } }
+namespace RenderProfiler { struct ScopedEvent { ScopedEvent(const char*, void*) {} }; }
+void DispatchNoise(void*, int, int, unsigned, unsigned) {}
+bool UploadCustomNoise(void*, unsigned) { return uploadSucceeds; }
+namespace CloudRenderer {
+void SetCustomBaseNoise(const vector<float>&, int, const string&);
+void ClearCustomBaseNoise();
+}
+
+@GLOBALS@
+@FILL@
+@CUSTOM@
+
+struct Snapshot
+{
+    unsigned SizeX = 16, SizeY = 16, SizeZ = 16;
+    double DomainWidthMeters = 2000, DomainHeightMeters = 3000, SimulatedSeconds = 0;
+};
+std::shared_ptr<Snapshot> g_SimulationSnapshot;
+void CommitSimulation(Snapshot snapshot)
+{
+    struct { std::shared_ptr<::Snapshot> Snapshot; } upload{std::make_shared<::Snapshot>(snapshot)};
+    @SIMULATION@
+}
+
+void Complete(UINT index)
+{
+    @WRITTEN@
+}
+void ApplyScheduledNoise(UINT index, bool cloudsEnabled = true)
+{
+    void* commands = nullptr;
+    @NOISE@
+}
+unsigned failures = 0;
+void Expect(const char* name, bool ok)
+{
+    if (!ok) {
+        std::fprintf(stderr, "FAIL: %s\n", name);
+        ++failures;
+    }
+}
+void Tick(const char* name, UINT index, bool blend, bool draw = true, UINT width = 79, UINT height = 53)
+{
+    ApplyScheduledNoise(index);
+    Constants c{};
+    c.Quality.z = static_cast<UINT>(g_Settings.Debug);
+    const unsigned previous = Camera::now;
+    FillTemporalConstants(c, index, width, height);
+    Expect(name, blend == g_UseHistory && c.Temporal.y == (blend ? kHistoryBlend : 0.0f));
+    Expect("previous camera chosen consistently with blend", c.PreviousViewProjection.Id ==
+           (blend ? previous : Camera::now));
+    if (draw) Complete(index);
+}
+int main()
+{
+    Tick("first normal frame", 0, false);
+    Tick("stable normal frame", 1, true);
+    g_Settings.Debug = CloudDebug::Transmittance;
+    Tick("diagnostic frame", 2, false);
+    g_Settings.Debug = CloudDebug::Normal;
+    Tick("normal must not read diagnostic history", 0, false);
+    Tick("normal history resumes", 1, true);
+    ++g_Settings.Seed;
+    Tick("seed applied, reject previous history", 2, false);
+    Tick("seed stable again", 0, true);
+    g_NoiseDirty = true;
+    Tick("rebuilding same seed keeps history", 1, true);
+
+    CloudRenderer::SetCustomBaseNoise({0.2f}, 1, "same label");
+    Tick("failed upload did not change actual content", 2, true);
+    Expect("failed upload still scheduled", g_CustomPending);
+    uploadSucceeds = true;
+    Tick("custom upload applied", 0, false);
+    Tick("stable custom content", 1, true);
+    g_NoiseDirty = true;
+    Tick("reuploading same custom noise for same detail seed", 2, true);
+    CloudRenderer::SetCustomBaseNoise({0.3f}, 1, "same label");
+    Tick("new custom content with same label/descriptor", 0, false);
+    Tick("stable second custom content", 1, true);
+    CloudRenderer::ClearCustomBaseNoise();
+    Tick("return to built-in", 2, false);
+    Tick("stable built-in", 0, true);
+
+    g_SimulationBound = true;
+    CommitSimulation({16,16,16,2000,3000,1});
+    Tick("simulation becomes bound", 1, false);
+    CommitSimulation({16,16,16,2000,3000,2});
+    Tick("simulation stable", 2, true);
+    ++g_Settings.Seed;
+    Tick("procedural seed invisible in simulation", 0, true);
+    g_SimulationBound = false;
+    Tick("procedural becomes bound", 1, false);
+
+#ifdef TEST_SIMULATION_REVISION
+    g_SimulationBound = true;
+    Tick("simulation restored", 2, false);
+    CommitSimulation({16,16,16,2000,3000,1});
+    Tick("simulation clock rewind", 0, false);
+    CommitSimulation({16,16,16,2000,3000,2});
+    Tick("normal simulation tick preserves accumulation", 1, true);
+    CommitSimulation({16,16,16,4000,3000,3});
+    Tick("simulation changed physical domain", 2, false);
+    CommitSimulation({32,16,16,4000,3000,4});
+    Tick("simulation replaced volume", 0, false);
+    g_SimulationBound = false;
+    Tick("procedural rebound after replaced volume", 1, false);
+#endif
+    Tick("resized history", 2, false, false, 80, 53);
+    Tick("skipped render prevented reuse", 0, false);
+    Tick("same slot is not reusable", 0, false);
+    g_Frames[0].History = false;
+    Tick("missing history resource", 1, false);
+    g_Settings.TemporalAccumulation = false;
+    Tick("temporal preference is respected", 2, false);
+    g_Settings.TemporalAccumulation = true;
+    Tick("previous normal output is still compatible", 0, true);
+    if (failures) {
+        std::fprintf(stderr, "%u failing history cases\n", failures);
+        return 1;
+    }
+    std::puts("PASS: cloud static, diagnostic recovery, seed/custom actual commit, sim source, slot and resize");
+}

@@ -18,6 +18,8 @@
 #include "assetthumbnailmanager.h"
 #include "assetbrowserlisting.h"
 #include "editorassets.h"
+#include "assetplacementpreview.h"
+#include "graphicslog.h"
 #include "thumbnailvalidation.h"
 #include "imguimanager.h"
 #include "proceduralstudiowindow.h"
@@ -25,6 +27,8 @@
 #include "editorwidgets.h"
 #include "materialsystem.h"
 #include "modelmanager.h"
+#include "staticmeshbake.h"
+#include "virtualgeometry/virtualgeometrypagecache.h"
 #include "virtualgeometry/virtualgeometrydebug.h"
 #include "texturemanager.h"
 #include "world.h"
@@ -41,6 +45,9 @@
 #include <ImGuizmo.h>
 #include <imgui_internal.h>
 #include <cstring>
+#include <future>
+#include "../../External/meshoptimizer/src/meshoptimizer.h"
+#include <string_view>
 
 using namespace EditorWidgets;
 
@@ -225,7 +232,7 @@ namespace
             case AssetFilter::Scene:
                 return IsSceneAsset(item.Path);
             case AssetFilter::Other:
-                return type == AssetType::Unknown && !IsSceneAsset(item.Path);
+                return type == AssetType::Prefab || (type == AssetType::Unknown && !IsSceneAsset(item.Path));
             default:
                 return false;
         }
@@ -401,6 +408,16 @@ void ImGuiManager::DrawAssetBrowserWindow()
     }
     m_AssetBrowserFocused |= ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows);
 
+    static filesystem::path revealedPrefab;
+    static bool scrollToPrefab = false;
+    filesystem::path createdPrefab;
+    const auto acceptFolderDrop = [&](const filesystem::path& directory) {
+        if (auto created = AcceptAssetMoveDrop(directory); !created.empty())
+        {
+            createdPrefab = std::move(created);
+        }
+    };
+
     error_code ec;
     static bool assetRootChecked = false;
     if (!assetRootChecked)
@@ -422,7 +439,7 @@ void ImGuiManager::DrawAssetBrowserWindow()
     ImGui::EndDisabled();
     if (m_CurrentAssetDirectory != m_AssetRoot && ImGui::BeginDragDropTarget())
     {
-        AcceptAssetMoveDrop(m_CurrentAssetDirectory.parent_path());
+        acceptFolderDrop(m_CurrentAssetDirectory.parent_path());
         ImGui::EndDragDropTarget();
     }
     ImGui::SameLine();
@@ -480,7 +497,7 @@ void ImGuiManager::DrawAssetBrowserWindow()
             }
             if (ImGui::BeginDragDropTarget())
             {
-                AcceptAssetMoveDrop(crumbs[index]);
+                acceptFolderDrop(crumbs[index]);
                 ImGui::EndDragDropTarget();
             }
             ImGui::PopID();
@@ -768,7 +785,7 @@ void ImGuiManager::DrawAssetBrowserWindow()
             }
             if (ImGui::BeginDragDropTarget())
             {
-                AcceptAssetMoveDrop(node.Path); // アセット / フォルダをドロップして移動
+                acceptFolderDrop(node.Path); // アセット / フォルダをドロップして移動
                 ImGui::EndDragDropTarget();
             }
             if (EditorMenus::BeginLargePopupContextItem("FolderTreeContext", kAssetMenuScale))
@@ -869,9 +886,15 @@ void ImGuiManager::DrawAssetBrowserWindow()
     static filesystem::path listedDirectory;
     static string listedFilter;
     // 検索文字列 + 種類フィルター + 付属ファイルの表示（どれかが変わったら作り直す）
+    if (!revealedPrefab.empty() &&
+        (m_SelectedAssetPath != revealedPrefab || m_CurrentAssetDirectory != revealedPrefab.parent_path()))
+    {
+        revealedPrefab.clear();
+        scrollToPrefab = false;
+    }
     const string currentFilter = string(assetFilter.InputBuf) + "\x1F" +
                                  std::to_string(static_cast<int>(browserPrefs.AssetTypeFilter)) +
-                                 (browserPrefs.AssetHideCompanions ? "h" : "s");
+                                 (browserPrefs.AssetHideCompanions ? "h" : "s") + "\x1F" + PathToUtf8(revealedPrefab);
     const bool directoryChanged = listedDirectory != m_CurrentAssetDirectory;
     const bool forceScan = m_AssetBrowserRescan;
     m_AssetBrowserRescan = false;
@@ -891,10 +914,11 @@ void ImGuiManager::DrawAssetBrowserWindow()
         listedFilter = currentFilter;
         for (const auto& entry : listing.Items())
         {
-            if ((entry.IsDirectory && IsGraphBakeDirectory(entry.Name)) ||
-                !assetFilter.PassFilter(entry.Name.c_str()) ||
-                !PassAssetTypeFilter(entry, browserPrefs.AssetTypeFilter) ||
-                (browserPrefs.AssetHideCompanions && !entry.IsDirectory && IsCompanionFile(entry.Name)))
+            const bool reveal = !revealedPrefab.empty() && entry.path() == revealedPrefab;
+            if (!reveal && ((entry.IsDirectory && IsGraphBakeDirectory(entry.Name)) ||
+                            !assetFilter.PassFilter(entry.Name.c_str()) ||
+                            !PassAssetTypeFilter(entry, browserPrefs.AssetTypeFilter) ||
+                            (browserPrefs.AssetHideCompanions && !entry.IsDirectory && IsCompanionFile(entry.Name))))
             {
                 continue;
             }
@@ -1027,6 +1051,11 @@ void ImGuiManager::DrawAssetBrowserWindow()
     // ---- キーボード（Windows エクスプローラーと同じ割り当て）
     const ImGuiIO& io = ImGui::GetIO();
     int keyboardFocusIndex = -1;
+    if (scrollToPrefab)
+    {
+        keyboardFocusIndex = indexOf(revealedPrefab);
+        scrollToPrefab = keyboardFocusIndex < 0;
+    }
     if (listFocused && !io.WantTextInput && !ImGui::IsAnyItemActive() && m_RenamingAssetPath.empty())
     {
         const bool ctrl = io.KeyCtrl, shift = io.KeyShift, alt = io.KeyAlt;
@@ -1254,7 +1283,7 @@ void ImGuiManager::DrawAssetBrowserWindow()
                     // フォルダはドロップ先：ファイル / フォルダをこの中へ移動
                     if (isDir && ImGui::BeginDragDropTarget())
                     {
-                        AcceptAssetMoveDrop(path);
+                        acceptFolderDrop(path);
                         ImGui::EndDragDropTarget();
                     }
                     ThumbnailValidation::CaptureAssetCell(fileName.c_str(), cellPosition.x, cellPosition.y, selected);
@@ -1686,7 +1715,7 @@ void ImGuiManager::DrawAssetBrowserWindow()
     {
         if (ImGui::BeginDragDropTargetCustom(listWindow->InnerRect, ImGui::GetID("AssetListBackgroundDrop")))
         {
-            AcceptAssetMoveDrop(m_CurrentAssetDirectory);
+            acceptFolderDrop(m_CurrentAssetDirectory);
             ImGui::EndDragDropTarget();
         }
     }
@@ -1743,16 +1772,8 @@ void ImGuiManager::DrawAssetBrowserWindow()
             for (const auto& target : pendingDeletePaths)
             {
                 DeleteAssetPath(target);
-                filesystem::remove(target.wstring() + L".meta", ec);
-                // 削除したものがクリップボードに残らないように
-                m_AssetClipboard.erase(remove_if(m_AssetClipboard.begin(), m_AssetClipboard.end(),
-                                                 [&](const filesystem::path& item) {
-                                                     return AssetSelectionKey(item) == AssetSelectionKey(target);
-                                                 }),
-                                       m_AssetClipboard.end());
             }
             MaterialManager::Refresh();
-            ClearAssetSelection();
             pendingDeletePaths.clear();
             m_AssetBrowserRescan = true;
             ImGui::CloseCurrentPopup();
@@ -1766,6 +1787,14 @@ void ImGuiManager::DrawAssetBrowserWindow()
         ImGui::EndPopup();
     }
     // 件数と操作ヒントはツールバーの行に出す（次のフレームで表示。一覧を最下部まで使う）
+    if (!createdPrefab.empty())
+    {
+        m_CurrentAssetDirectory = createdPrefab.parent_path();
+        SelectAssetOnly(createdPrefab);
+        revealedPrefab = std::move(createdPrefab);
+        scrollToPrefab = true;
+        m_AssetBrowserRescan = true;
+    }
     g_AssetBrowserItemCount = static_cast<int>(entries.size());
     ImGui::End();
 }
@@ -1937,45 +1966,508 @@ void ImGuiManager::CreateAssetFile(const filesystem::path& path)
 
 void ImGuiManager::DeleteAssetPath(const filesystem::path& path)
 {
+    if (path.empty())
+    {
+        return;
+    }
+
     error_code ec;
-    if (path.empty() || !filesystem::exists(path, ec))
+    const auto relative = filesystem::relative(path, m_AssetRoot, ec);
+    const auto label = PathToUtf8(path);
+    if (ec || relative.empty() || relative == "." || *relative.begin() == "..")
     {
+        AddLog("削除中止（asset外）: %s", label.c_str());
         return;
     }
 
-    filesystem::path relativeToRoot = filesystem::relative(path, m_AssetRoot, ec);
-    if (ec || relativeToRoot.empty() || relativeToRoot.generic_string().starts_with(".."))
+    const auto status = filesystem::symlink_status(path, ec);
+    if (ec || !filesystem::exists(status))
     {
-        AddLog("削除中止（asset外）: %s", path.generic_string().c_str());
+        AddLog("削除失敗: %s（対象を確認できません）", label.c_str());
         return;
     }
 
-    if (filesystem::is_directory(path, ec))
+    const bool isDirectory = filesystem::is_directory(status);
+    const bool removed = isDirectory ? filesystem::remove_all(path, ec) != 0 : filesystem::remove(path, ec);
+    if (ec || !removed)
     {
-        filesystem::remove_all(path, ec);
-    }
-    else
-    {
-        filesystem::remove(path, ec);
-        if (!ec)
+        // A failed delete must not replace the surviving asset's GUID on the next registry refresh.
+        if (ec)
         {
-            // #8 付属ファイル（マテリアルグラフ）も一緒に削除する
-            for (const wchar_t* suffix : {L".graph.json", L".graph.recovery.json"})
+            AddLog("削除失敗: %s（エラー %d）", label.c_str(), ec.value());
+        }
+        else
+        {
+            AddLog("削除中止: %s（対象は削除されませんでした）", label.c_str());
+        }
+        return;
+    }
+
+    const auto removeCompanion = [&](const wchar_t* suffix) {
+        auto companion = path;
+        companion += suffix;
+        filesystem::remove(companion, ec);
+        if (ec)
+        {
+            AddLog("付属ファイルの削除失敗: %s（エラー %d）", PathToUtf8(companion).c_str(), ec.value());
+        }
+    };
+    removeCompanion(L".meta");
+    if (!isDirectory)
+    {
+        removeCompanion(L".graph.json");
+        removeCompanion(L".graph.recovery.json");
+    }
+
+    const auto key = AssetSelectionKey(path);
+    std::erase_if(m_AssetClipboard, [&](const filesystem::path& item) {
+        return AssetSelectionKey(item) == key;
+    });
+    if (m_AssetClipboard.empty())
+    {
+        m_AssetClipboardCut = false;
+    }
+    RemoveAssetFromSelection(path);
+    if (AssetSelectionKey(m_AssetSelectionAnchor) == key)
+    {
+        m_AssetSelectionAnchor.clear();
+    }
+    AddLog("削除: %s", label.c_str());
+}
+
+namespace
+{
+    using PlacementTriangles = std::vector<AssetPlacementPreview::Triangle>;
+
+    struct SceneModelPreview
+    {
+        ImGuiID Source = 0;
+        uint64_t Revision = 0, JobRevision = 0;
+        std::string Payload, Relative;
+        std::filesystem::path Path;
+        TransformComponent Transform;
+        bool Model = false, Convert = false, FileExists = false, Finished = false;
+        bool Cancelled = false, Delivered = false;
+        PlacementTriangles Triangles;
+        std::future<PlacementTriangles> Job;
+
+        void Reset(ImGuiID source = 0)
+        {
+            Source = source;
+            ++Revision;
+            Payload.clear();
+            Relative.clear();
+            Path.clear();
+            Finished = Model = FileExists = Cancelled = Delivered = false;
+            Triangles.clear();
+            // Keep an in-flight CPU future until it is ready: destroying it here could block the editor.
+        }
+
+        void Poll()
+        {
+            if (!Job.valid() || Job.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
             {
-                error_code companionError;
-                filesystem::remove(filesystem::path(path.wstring() + suffix), companionError);
+                return;
             }
+            auto loaded = Job.get();
+            if (JobRevision == Revision && !Cancelled && !Delivered)
+            {
+                Triangles = std::move(loaded);
+                Finished = true;
+            }
+        }
+    } modelPreview;
+
+    TransformComponent ModelDropTransform(const filesystem::path& path, const string& relative, bool& convert)
+    {
+        const bool procedural = ProcStudio::IsProceduralObj(path);
+        const auto relativePath = filesystem::u8path(relative);
+        convert = !procedural && ShouldConvertModelByPath(relativePath);
+        TransformComponent result{};
+        result.Scale = procedural ? XMFLOAT3{1, 1, 1} : XMFLOAT3{0.03f, 0.03f, 0.03f};
+        result.Rotation = procedural ? XMFLOAT3{} : GetDefaultModelRotationByPath(relativePath, convert);
+        result.IsDirty = true;
+        return result;
+    }
+
+    PlacementTriangles LoadPlacementTriangles(const filesystem::path& path, const string& relative, bool convert)
+    {
+        try
+        {
+            auto ext = path.extension().string();
+            std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) {
+                return static_cast<char>(std::tolower(c));
+            });
+            StaticMeshBake::Model model;
+            if (ext == ".vgmesh")
+            {
+                VirtualGeometryPageCache::PageManifest manifest;
+                std::string error;
+                if (!VirtualGeometryPageCache::Open(path, manifest, error))
+                {
+                    return {};
+                }
+                auto& mesh = model.Meshes.emplace_back();
+                std::vector<uint8_t> page(VirtualGeometryPages::PageBytes);
+                uint32_t lastPage = UINT32_MAX;
+                for (auto root : manifest.Metadata.Roots)
+                {
+                    const auto& cluster = manifest.Metadata.Clusters.at(root);
+                    if (lastPage != cluster.PageIndex)
+                    {
+                        if (!VirtualGeometryPageCache::ReadPage(manifest, cluster.PageIndex, page, error))
+                        {
+                            return {};
+                        }
+                        lastPage = cluster.PageIndex;
+                    }
+                    if (!AppendVirtualGeometryCluster(cluster, page, mesh.Vertices, mesh.Indices))
+                    {
+                        return {};
+                    }
+                }
+            }
+            else if (!StaticModelResource::ImportPlacementMesh(relative.c_str(), ext != ".obj" && convert, model))
+            {
+                return {};
+            }
+            size_t total = 0;
+            for (const auto& mesh : model.Meshes)
+            {
+                total += mesh.Indices.size() / 3;
+            }
+            PlacementTriangles triangles;
+            triangles.reserve((std::min)(total, AssetPlacementPreview::TriangleBudget));
+            const auto light = XMVector3Normalize(XMVectorSet(0.35f, 1.0f, -0.7f, 0.0f));
+            for (const auto& mesh : model.Meshes)
+            {
+                if (mesh.Vertices.empty() || mesh.Indices.size() < 3 ||
+                    triangles.size() == AssetPlacementPreview::TriangleBudget)
+                {
+                    continue;
+                }
+                const size_t faces = mesh.Indices.size() / 3;
+                const size_t share = (std::max)(size_t(1), AssetPlacementPreview::TriangleBudget * faces / total);
+                const size_t count = (std::min)({faces, share, AssetPlacementPreview::TriangleBudget - triangles.size()});
+                std::vector<uint32_t> reduced;
+                std::span<const uint32_t> indices(mesh.Indices);
+                if (count < faces)
+                {
+                    reduced.resize(indices.size());
+                    const size_t indexCount = meshopt_simplifySloppy(
+                        reduced.data(), indices.data(), indices.size(), &mesh.Vertices.front().Position.x,
+                        mesh.Vertices.size(), sizeof(StaticModelVertex), count * 3, 1.0f);
+                    if (indexCount >= 3)
+                    {
+                        indices = std::span<const uint32_t>(reduced.data(), indexCount);
+                    }
+                }
+                const size_t samples = (std::min)(count, indices.size() / 3);
+                for (size_t i = 0; i < samples; ++i)
+                {
+                    const size_t base = i * (indices.size() / 3) / samples * 3;
+                    const auto a = indices[base], b = indices[base + 1], c = indices[base + 2];
+                    if ((std::max)({a, b, c}) >= mesh.Vertices.size())
+                    {
+                        continue;
+                    }
+                    const auto p0 = XMLoadFloat3(&mesh.Vertices[a].Position);
+                    const auto p1 = XMLoadFloat3(&mesh.Vertices[b].Position);
+                    const auto p2 = XMLoadFloat3(&mesh.Vertices[c].Position);
+                    const auto normal = XMVector3Normalize(XMVector3Cross(XMVectorSubtract(p1, p0), XMVectorSubtract(p2, p0)));
+                    const float shade = std::abs(XMVectorGetX(XMVector3Dot(normal, light)));
+                    triangles.push_back({{mesh.Vertices[a].Position, mesh.Vertices[b].Position, mesh.Vertices[c].Position},
+                                         std::isfinite(shade) ? shade : 0.0f});
+                }
+            }
+            return triangles;
+        }
+        catch (const std::exception&)
+        {
+            return {};
         }
     }
 
-    if (ec)
+    void DrawPlacementGhost(const PlacementTriangles& triangles, FXMMATRIX transform, const ImVec2& origin,
+                            const ImVec2& size)
     {
-        AddLog("削除失敗: %s", path.generic_string().c_str());
+        auto* draw = ImGui::GetWindowDrawList();
+        static std::vector<AssetPlacementPreview::ScreenFace> faces;
+        faces.clear();
+        faces.reserve(triangles.size());
+        for (const auto& triangle : triangles)
+        {
+            AssetPlacementPreview::ScreenFace face;
+            if (AssetPlacementPreview::Project(triangle, transform, {origin.x, origin.y}, {size.x, size.y}, face))
+            {
+                faces.push_back(face);
+            }
+        }
+        // Scene uses reversed Z, so smaller depth is farther away.
+        std::sort(faces.begin(), faces.end(), [](const auto& a, const auto& b) {
+            return a.Depth < b.Depth;
+        });
+        draw->PushClipRect(origin, ImVec2(origin.x + size.x, origin.y + size.y), true);
+        for (const auto& face : faces)
+        {
+            ImVec2 points[9];
+            for (unsigned i = 0; i < face.Count; ++i)
+            {
+                points[i] = ImVec2(face.Points[i].x, face.Points[i].y);
+            }
+            const int shade = static_cast<int>(face.Shade * 58.0f);
+            draw->AddConvexPolyFilled(points, static_cast<int>(face.Count), IM_COL32(45 + shade, 133 + shade, 205 + shade / 2, 124));
+        }
+        draw->PopClipRect();
     }
-    else
+}
+
+bool ImGuiManager::GetAssetPlacementPosition(const ImVec2& sceneMouse, XMFLOAT3& position)
+{
+    if (sceneMouse.x < 0 || sceneMouse.y < 0 || sceneMouse.x >= m_SceneViewSize.x ||
+        sceneMouse.y >= m_SceneViewSize.y)
     {
-        AddLog("削除: %s", path.generic_string().c_str());
+        return false;
     }
+    XMVECTOR origin, direction;
+    return GetSceneViewRay(sceneMouse, origin, direction) && AssetPlacementPreview::WorldPosition(origin, direction, position);
+}
+
+void ImGuiManager::BeginSceneAssetDragFrame()
+{
+    const auto* payload = ImGui::GetDragDropPayload();
+    const bool pathDrag = payload && payload->IsDataType("ASSET_PATH");
+    const ImGuiID source = pathDrag ? payload->SourceId : 0;
+    if (modelPreview.Source != source)
+    {
+        modelPreview.Reset(source);
+    }
+    if (pathDrag && ImGui::IsKeyPressed(ImGuiKey_Escape, false))
+    {
+        modelPreview.Cancelled = true;
+        modelPreview.Triangles.clear();
+    }
+    modelPreview.Poll();
+}
+
+EntityID ImGuiManager::UpdateSceneModelDrag(const ImVec2& mouse, bool delivery, const XMMATRIX* viewProjection)
+{
+    auto& state = modelPreview;
+    if (state.Cancelled || state.Delivered || !state.FileExists)
+    {
+        return g_kINVALID_ENTITY;
+    }
+    auto placement = state.Transform;
+    if (!GetAssetPlacementPosition(mouse, placement.Position))
+    {
+        return g_kINVALID_ENTITY;
+    }
+    if (delivery)
+    {
+        state.Delivered = true;
+        state.Triangles.clear();
+        return PlaceStaticModelInScene(state.Path, state.Relative, placement, state.Convert);
+    }
+    if (!state.Finished && !state.Job.valid())
+    {
+        try
+        {
+            state.Job = std::async(std::launch::async, LoadPlacementTriangles, state.Path, state.Relative, state.Convert);
+            state.JobRevision = state.Revision;
+        }
+        catch (const std::system_error&)
+        {
+            state.Finished = true;
+        }
+    }
+    if (viewProjection)
+    {
+        if (!state.Triangles.empty())
+        {
+            DrawPlacementGhost(state.Triangles, EditorWidgets::BuildWorldMatrix(placement) * *viewProjection,
+                               m_SceneViewPos, m_SceneViewSize);
+        }
+        else
+        {
+            const ImVec2 pointer(m_SceneViewPos.x + mouse.x, m_SceneViewPos.y + mouse.y);
+            auto* draw = ImGui::GetWindowDrawList();
+            draw->PushClipRect(m_SceneViewPos, {m_SceneViewPos.x + m_SceneViewSize.x, m_SceneViewPos.y + m_SceneViewSize.y}, true);
+            draw->AddCircle(pointer, 8.0f, IM_COL32(82, 188, 247, 235), 16, 2.0f);
+            draw->AddText({pointer.x + 12, pointer.y + 12}, IM_COL32(210, 232, 245, 255),
+                          state.Finished ? "モデルのプレビューなし" : "モデルを読み込み中…");
+            draw->PopClipRect();
+        }
+    }
+    return g_kINVALID_ENTITY;
+}
+
+void ImGuiManager::AcceptSceneAssetDrop(const XMMATRIX* viewProjection)
+{
+    if (!ImGui::BeginDragDropTarget())
+    {
+        return;
+    }
+    if (const auto* payload = ImGui::AcceptDragDropPayload("ASSET_PATH", ImGuiDragDropFlags_AcceptBeforeDelivery))
+    {
+        const auto key = AssetPlacementPreview::PathPayload(payload->Data, payload->DataSize);
+        auto& state = modelPreview;
+        if (state.Source != payload->SourceId)
+        {
+            state.Reset(payload->SourceId);
+        }
+        if (!key.empty() && !state.Cancelled)
+        {
+            if (state.Payload != key)
+            {
+                state.Reset(payload->SourceId);
+                state.Payload = key;
+                try
+                {
+                    state.Path = filesystem::u8path(key);
+                    state.Model = IsModelFile(state.Path);
+                    if (state.Model)
+                    {
+                        std::error_code error;
+                        state.FileExists = filesystem::is_regular_file(state.Path, error);
+                        if (state.FileExists)
+                        {
+                            state.Relative = MakeRelativeAssetPath(state.Path);
+                            state.Transform = ModelDropTransform(state.Path, state.Relative, state.Convert);
+                        }
+                    }
+                }
+                catch (const filesystem::filesystem_error&)
+                {
+                    state.Path.clear();
+                    state.FileExists = false;
+                }
+            }
+            const auto pointer = ImGui::GetIO().MousePos;
+            const ImVec2 mouse(pointer.x - m_SceneViewPos.x, pointer.y - m_SceneViewPos.y);
+            if (state.Model && (payload->IsDelivery() || ImGui::IsMouseDown(ImGuiMouseButton_Left)))
+            {
+                UpdateSceneModelDrag(mouse, payload->IsDelivery(), viewProjection);
+            }
+            else if (!state.Model && payload->IsDelivery() && !state.Path.empty())
+            {
+                PlaceAssetInScene(state.Path, mouse);
+            }
+        }
+    }
+    ImGui::EndDragDropTarget();
+}
+
+void ImGuiManager::ValidateSceneModelDrag(const XMMATRIX& viewProjection)
+{
+    static bool checked = false;
+    if (checked)
+    {
+        return;
+    }
+    const ImVec2 first(m_SceneViewSize.x * 0.48f, m_SceneViewSize.y * 0.55f);
+    const ImVec2 last(m_SceneViewSize.x * 0.53f, m_SceneViewSize.y * 0.59f);
+    XMFLOAT3 a{}, b{};
+    if (!GetAssetPlacementPosition(first, a) || !GetAssetPlacementPosition(last, b))
+    {
+        return;
+    }
+    checked = true;
+    const auto previousSelection = m_SelectedEntities;
+    const auto previousActive = m_SelectedEntity;
+    const auto previousAnchor = m_EntitySelectionAnchor;
+    const auto previousUndo = std::move(m_UndoStack);
+    const auto previousRedo = std::move(m_RedoStack);
+    const auto revision = m_EditRevision;
+    m_UndoStack.clear();
+    m_RedoStack.clear();
+    const size_t initialCount = SceneHierarchy::Entities().size();
+    const auto path = filesystem::path("build") /
+                      ("editor-drag-fixture-" + std::to_string(GetCurrentProcessId()) + "-" +
+                       std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".obj");
+    unsigned failures = 0;
+    auto check = [&](bool condition, const char* label) {
+        failures += !condition;
+        WriteGraphicsLog("Editor model drag validation: %s %s\n", label, condition ? "PASS" : "FAIL");
+    };
+    EntityID entity = g_kINVALID_ENTITY;
+    try
+    {
+        std::error_code ec;
+        filesystem::create_directories(path.parent_path(), ec);
+        {
+            std::ofstream fixture(path, std::ios::binary | std::ios::trunc);
+            fixture << "v -50 0 0\nv 50 0 0\nv 0 80 -30\nv 0 0 80\nf 1 2 3\nf 1 4 2\nf 2 4 3\nf 3 4 1\n";
+        }
+        auto& state = modelPreview;
+        state.Reset(ImGui::GetID("##AssetDragValidation"));
+        state.Model = true;
+        state.Path = path;
+        state.FileExists = filesystem::is_regular_file(path, ec);
+        state.Relative = MakeRelativeAssetPath(path);
+        state.Transform = ModelDropTransform(path, state.Relative, state.Convert);
+        const auto start = std::chrono::steady_clock::now();
+        UpdateSceneModelDrag(first, false, nullptr);
+        check(state.Job.valid(), "first hover queues preview worker");
+        if (state.Job.valid())
+        {
+            state.Job.wait();
+            state.Poll();
+        }
+        const double loadMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+        check(state.Finished && state.Triangles.size() == 4, "read-only OBJ builds actual mesh preview");
+        check(SceneHierarchy::Entities().size() == initialCount && m_UndoStack.empty() && m_SelectedEntity == previousActive,
+              "hover does not create, select or record undo");
+        auto* draw = ImGui::GetWindowDrawList();
+        const int before = draw->VtxBuffer.Size;
+        const auto drawStart = std::chrono::steady_clock::now();
+        UpdateSceneModelDrag(first, false, &viewProjection);
+        UpdateSceneModelDrag(last, false, &viewProjection);
+        const double drawMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - drawStart).count();
+        check(draw->VtxBuffer.Size > before && XMVectorGetX(XMVector3LengthSq(XMLoadFloat3(&a) - XMLoadFloat3(&b))) > 1e-6f,
+              "ghost geometry follows a moving pointer");
+        check(!state.Job.valid(), "pointer movement reuses geometry");
+        check(!filesystem::exists(filesystem::path(path.wstring() + L".meta")), "hover creates no asset metadata");
+        check(UpdateSceneModelDrag({-1, -1}, true, nullptr) == g_kINVALID_ENTITY && m_UndoStack.empty(),
+              "outside viewport cannot place");
+        state.Cancelled = true;
+        check(UpdateSceneModelDrag(last, true, nullptr) == g_kINVALID_ENTITY && m_UndoStack.empty(),
+              "cancelled drag cannot place");
+        state.Cancelled = false;
+        entity = UpdateSceneModelDrag(last, true, nullptr);
+        check(entity != g_kINVALID_ENTITY && SceneHierarchy::Entities().size() == initialCount + 1 &&
+                  m_UndoStack.size() == 1 && m_SelectedEntity == entity,
+              "delivery creates exactly one entity and undo entry");
+        if (entity != g_kINVALID_ENTITY)
+        {
+            const auto& placed = ComponentManager::GetComponentUnchecked<TransformComponent>(entity);
+            check(std::memcmp(&placed.Position, &b, sizeof(b)) == 0, "delivery matches the last preview position");
+            check(UpdateSceneModelDrag(last, true, nullptr) == g_kINVALID_ENTITY && m_UndoStack.size() == 1,
+                  "duplicate delivery cannot place twice");
+            Undo();
+            check(!Registry::IsAlive(entity) && SceneHierarchy::Entities().size() == initialCount, "one undo removes placement");
+        }
+        WriteGraphicsLog("Editor model drag validation: OBJ prep %.3f ms, two ghost draws %.3f ms\n", loadMs, drawMs);
+    }
+    catch (const std::exception& error)
+    {
+        ++failures;
+        WriteGraphicsLog("Editor model drag validation exception: %s\n", error.what());
+    }
+    if (entity != g_kINVALID_ENTITY && Registry::IsAlive(entity))
+    {
+        World::DestroyEntity(Entity(entity));
+    }
+    modelPreview.Reset();
+    m_SelectedEntities = previousSelection;
+    m_SelectedEntity = previousActive;
+    m_EntitySelectionAnchor = previousAnchor;
+    m_UndoStack = previousUndo;
+    m_RedoStack = previousRedo;
+    m_EditRevision = revision;
+    std::error_code ec;
+    filesystem::remove(path, ec);
+    filesystem::remove(filesystem::path(path.wstring() + L".meta"), ec);
+    WriteGraphicsLog("Editor model drag validation: complete, %u failures\n", failures);
 }
 
 void ImGuiManager::PlaceAssetInScene(const filesystem::path& path, const ImVec2& sceneMouse)
@@ -2000,32 +2492,11 @@ void ImGuiManager::PlaceAssetInScene(const filesystem::path& path, const ImVec2&
         return;
     }
 
-    XMVECTOR rayOrigin;
-    XMVECTOR rayDir;
-    if (!GetSceneViewRay(sceneMouse, rayOrigin, rayDir))
+    XMFLOAT3 pos{};
+    if (!GetAssetPlacementPosition(sceneMouse, pos))
     {
         return;
     }
-
-    float y = 0.0f;
-    float originY = XMVectorGetY(rayOrigin);
-    float dirY = XMVectorGetY(rayDir);
-    float t;
-    if (fabsf(dirY) > 0.0001f)
-    {
-        t = (y - originY) / dirY;
-    }
-    else
-    {
-        t = 5.0f;
-    }
-    if (t < 0.0f)
-    {
-        t = 5.0f;
-    }
-    XMVECTOR hit = XMVectorAdd(rayOrigin, XMVectorScale(rayDir, t));
-    XMFLOAT3 pos{};
-    XMStoreFloat3(&pos, hit);
 
     if (niagara)
     {
@@ -2041,6 +2512,26 @@ void ImGuiManager::PlaceAssetInScene(const filesystem::path& path, const ImVec2&
         LoadPrefabInstance(path, g_kINVALID_ENTITY, nullptr, &pos);
         return;
     }
+    bool convert = false;
+    auto placement = ModelDropTransform(path, relative, convert);
+    placement.Position = pos;
+    PlaceStaticModelInScene(path, relative, placement, convert);
+}
+
+EntityID ImGuiManager::PlaceStaticModelInScene(const filesystem::path& path, const string& relative,
+                                              const TransformComponent& transform, bool convert)
+{
+    std::error_code error;
+    if (!filesystem::is_regular_file(path, error))
+    {
+        return g_kINVALID_ENTITY;
+    }
+    const int modelId = ModelManager::LoadStaticModel(relative.c_str(), convert);
+    if (modelId < 0)
+    {
+        AddLog("モデル読み込み失敗: %s", relative.c_str());
+        return g_kINVALID_ENTITY;
+    }
     auto entity = World::CreateEntity()
                       .Add<NameComponent>()
                       .Add<TransformComponent>()
@@ -2053,29 +2544,11 @@ void ImGuiManager::PlaceAssetInScene(const filesystem::path& path, const ImVec2&
         const auto stem = path.stem().u8string(); // ImGui とシーンファイルは UTF-8。
         entity.SetName(string(stem.begin(), stem.end()));
     }
-    // Procedural Studio の OBJ は Y-up、メートル単位で作る。名前による推測で FBX 用の
-    // 0.03 倍と X 軸 +90 度回転を適用すると、横倒しで 3 % の大きさになってしまう。
-    const bool procedural = ProcStudio::IsProceduralObj(path);
-    // relative は UTF-8。暗黙の string → path 変換は ANSI を使うため、明示的に変換する。
-    const filesystem::path relativePath = filesystem::u8path(relative);
-    const bool isConvert = procedural ? false : ShouldConvertModelByPath(relativePath);
-    auto& transform = entity.Get<TransformComponent>();
-    transform.Position = pos;
-    transform.Scale = procedural ? XMFLOAT3{1.0f, 1.0f, 1.0f} : XMFLOAT3{0.03f, 0.03f, 0.03f};
-    transform.Rotation =
-        procedural ? XMFLOAT3{0.0f, 0.0f, 0.0f} : GetDefaultModelRotationByPath(relativePath, isConvert);
-    transform.IsDirty = true;
-
-    entity.Get<StaticModelComponent>().IsConvert = isConvert;
-    entity.Get<StaticModelComponent>().ModelPath = relative;
-    const int modelId = ModelManager::LoadStaticModel(relative.c_str(), isConvert);
-    if (modelId < 0)
-    {
-        AddLog("モデル読み込み失敗: %s", relative.c_str());
-        World::DestroyEntity(entity);
-        return;
-    }
-    entity.Get<StaticModelComponent>().ModelId = modelId;
+    entity.Get<TransformComponent>() = transform;
+    auto& modelComponent = entity.Get<StaticModelComponent>();
+    modelComponent.IsConvert = convert;
+    modelComponent.ModelPath = relative;
+    modelComponent.ModelId = modelId;
     if (auto* model = ModelManager::GetStaticModel(modelId))
     {
         entity.Get<AABBComponent>().Center = model->GetAabbCenter();
@@ -2092,8 +2565,13 @@ void ImGuiManager::PlaceAssetInScene(const filesystem::path& path, const ImVec2&
     material.UseTexture = true;
     material.ReceivingPostProcess = true;
 
-    m_SelectedEntity = entity.GetID();
+    EntitySnapshot missing{};
+    missing.Entity = entity.GetID();
+    PushUndoSnapshot(missing);
+    SelectEntity(entity.GetID());
+    const auto& pos = transform.Position;
     AddLog("モデル配置: %s at %.2f %.2f %.2f", relative.c_str(), pos.x, pos.y, pos.z);
+    return entity.GetID();
 }
 
 bool ImGuiManager::IsTextureFile(const filesystem::path& path)
@@ -2397,29 +2875,56 @@ void ImGuiManager::BeginAssetDragSource(const filesystem::path& path, bool isDir
     ImGui::EndDragDropSource();
 }
 
-void ImGuiManager::AcceptAssetMoveDrop(const filesystem::path& destinationDirectory)
+filesystem::path ImGuiManager::CreatePrefabFromDrop(const Registry::EntityRef& root,
+                                                    const filesystem::path& directory)
 {
-    if (ImGui::AcceptDragDropPayload("SCENE_ENTITIES"))
+    if (root.Id == g_kINVALID_ENTITY)
     {
-        const auto roots = EntityHierarchy::SelectionRoots(m_SelectedEntities, SceneHierarchy::Parent);
-        if (roots.size() == 1)
+        AddLog("プレハブ作成: 共通の親を選択してからドロップしてください");
+        return {};
+    }
+    if (!Registry::IsCurrent(root) || !IsEditableEntity(root.Id))
+    {
+        AddLog("プレハブ作成中止: ドラッグしたオブジェクトは現在のシーンにありません");
+        return {};
+    }
+
+    const auto destination = CanonicalOf(directory);
+    error_code error;
+    if (!filesystem::is_directory(destination, error) ||
+        (destination != CanonicalOf(m_AssetRoot) && !IsInsideAssetRoot(destination)))
+    {
+        AddLog("プレハブ作成中止（保存先が不正）: %s", PathToUtf8(directory).c_str());
+        return {};
+    }
+
+    string name = GetEntityDisplayName(root.Id);
+    for (char& character : name)
+    {
+        if (static_cast<unsigned char>(character) < 32 || std::string_view("<>:\"/\\|?*").find(character) != string::npos)
         {
-            string name = GetEntityDisplayName(roots.front());
-            for (char& character : name)
-            {
-                if (static_cast<unsigned char>(character) < 32 || string("<>:\"/\\|?*").find(character) != string::npos)
-                {
-                    character = '_';
-                }
-            }
-            SavePrefabAsset(roots.front(),
-                            MakeUniqueAssetPath(destinationDirectory, filesystem::u8path(name), ".prefab"));
+            character = '_';
         }
-        else
+    }
+    while (!name.empty() && (name.back() == ' ' || name.back() == '.'))
+    {
+        name.pop_back();
+    }
+    const auto target = MakeUniqueAssetPath(destination, filesystem::u8path(name.empty() ? "Prefab" : name), ".prefab");
+    return SavePrefabAsset(root.Id, target, true) ? target : filesystem::path{};
+}
+
+filesystem::path ImGuiManager::AcceptAssetMoveDrop(const filesystem::path& destinationDirectory)
+{
+    if (const auto* payload = ImGui::AcceptDragDropPayload("SCENE_ENTITIES"))
+    {
+        Registry::EntityRef root{};
+        if (!payload->Data || payload->DataSize != static_cast<int>(sizeof(root)))
         {
-            AddLog("プレハブ作成: 共通の親を選択してからドロップしてください");
+            return {};
         }
-        return;
+        memcpy(&root, payload->Data, sizeof(root));
+        return CreatePrefabFromDrop(root, destinationDirectory);
     }
 
     if (ImGui::AcceptDragDropPayload(kAssetMultiPayload))
@@ -2448,7 +2953,7 @@ void ImGuiManager::AcceptAssetMoveDrop(const filesystem::path& destinationDirect
                 m_AssetSelectionAnchor = moved.front();
             }
         }
-        return;
+        return {};
     }
     filesystem::path source;
     if (const ImGuiPayload* payload = ImGui::AcceptDragDropPayload(AssetPayloadType))
@@ -2480,6 +2985,7 @@ void ImGuiManager::AcceptAssetMoveDrop(const filesystem::path& destinationDirect
     {
         MoveAssetPath(source, destinationDirectory);
     }
+    return {};
 }
 
 bool ImGuiManager::MoveAssetPath(const filesystem::path& source, const filesystem::path& destinationDirectory)

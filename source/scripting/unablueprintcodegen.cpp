@@ -1,6 +1,7 @@
 #include "pch.h"
 #include "unablueprint.h"
 #include "unacompiler.h"
+#include "unacompilestack.h"
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -200,6 +201,7 @@ namespace Una::Blueprint
           private:
             const Asset& m_Asset;
             GeneratedSource m_Out;
+            const CompileStack m_Stack;
 
             // 出力先（関数本体ごとに切り替える）
             std::vector<Line>* m_Lines = nullptr;
@@ -230,6 +232,16 @@ namespace Una::Blueprint
                     return; // 同じノードのエラーは 1 つだけ
                 }
                 m_Out.Diagnostics.push_back({m_Graph ? m_Graph->Name : std::string(), node, false, message});
+            }
+
+            bool CanDescend(uint32_t node)
+            {
+                if (m_Stack.HasRoom())
+                {
+                    return true;
+                }
+                Error(node, "ブループリントの入れ子が深すぎます。処理を別の関数に分けてください。");
+                return false;
             }
 
             void Warning(uint32_t node, const std::string& message)
@@ -329,7 +341,11 @@ namespace Una::Blueprint
                         }
                     }
                 }
-                for (const auto& node : m_Asset.Graphs.empty() ? std::vector<Node>{} : m_Asset.Graphs[0].Nodes)
+                if (m_Asset.Graphs.empty())
+                {
+                    return;
+                }
+                for (const auto& node : m_Asset.Graphs.front().Nodes)
                 {
                     if (node.Key == "Event.Custom")
                     {
@@ -443,6 +459,10 @@ namespace Una::Blueprint
             // 出力ピンの値
             Expr Output(const Node& node, const Pin& pin)
             {
+                if (!CanDescend(node.Id))
+                {
+                    return {LiteralFor(pin.Type, DefaultFor(pin.Type)), pin.Type};
+                }
                 const NodeDefinition* def = FindDefinition(node.Key);
                 if (!def)
                 {
@@ -741,6 +761,10 @@ namespace Una::Blueprint
 
             void ExecuteInput(const Node& node, const Pin& pin)
             {
+                if (!CanDescend(node.Id))
+                {
+                    return;
+                }
                 const auto key = std::make_pair(node.Id, pin.Id);
                 if (std::find(m_ExecStack.begin(), m_ExecStack.end(), key) != m_ExecStack.end())
                 {
@@ -858,19 +882,29 @@ namespace Una::Blueprint
                 return LiteralFor(pin->Type, pin->Default);
             }
 
+            // Release the large instruction-emission frame before following a linear link.
             void ExecuteNode(const Node& node, const Pin& entry)
+            {
+                if (EmitNode(node, entry))
+                {
+                    Then(node, "then");
+                }
+            }
+
+            // True means the ordinary "then" pin is pending. Branches emit their own bodies.
+            bool EmitNode(const Node& node, const Pin& entry)
             {
                 m_CurrentNode = node.Id;
                 const NodeDefinition* def = FindDefinition(node.Key);
                 if (!def)
                 {
                     Error(node.Id, "不明なノードです: " + node.Key);
-                    return;
+                    return false;
                 }
                 if (m_InFunctionGraph && def->EventGraphOnly)
                 {
                     Error(node.Id, "「" + def->Title + "」は関数の中では使えません（イベントグラフで使ってください）");
-                    return;
+                    return false;
                 }
                 CountExecution(node);
                 const std::string& entryName = entry.Name;
@@ -890,8 +924,7 @@ namespace Una::Blueprint
                                 Emit(call + ";");
                             }
                         }
-                        Then(node, "then");
-                        break;
+                        return true;
                     }
                     case NodeOp::CallCustomEvent:
                     {
@@ -906,8 +939,7 @@ namespace Una::Blueprint
                         {
                             Emit(node.Name + "();");
                         }
-                        Then(node, "then");
-                        break;
+                        return true;
                     }
                     case NodeOp::CallStatic:
                     {
@@ -920,8 +952,7 @@ namespace Una::Blueprint
                         {
                             Emit(call + ";");
                         }
-                        Then(node, "then");
-                        break;
+                        return true;
                     }
                     case NodeOp::CallMethod:
                     {
@@ -934,8 +965,7 @@ namespace Una::Blueprint
                         {
                             Emit(call + ";");
                         }
-                        Then(node, "then");
-                        break;
+                        return true;
                     }
                     case NodeOp::SetField:
                     {
@@ -948,8 +978,7 @@ namespace Una::Blueprint
                             target = temporary;
                         }
                         Emit(target + "." + def->Field->FieldName + " = " + In(node, def->Field->FieldName) + ";");
-                        Then(node, "then");
-                        break;
+                        return true;
                     }
                     case NodeOp::VariableSet:
                         if (!m_Asset.FindVariable(node.Name))
@@ -960,19 +989,16 @@ namespace Una::Blueprint
                         {
                             Emit(node.Name + " = " + In(node, "Value") + ";");
                         }
-                        Then(node, "then");
-                        break;
+                        return true;
                     case NodeOp::AddComponent:
                         Emit(Out(node, "Component") + " = " + ComponentOn(node, "AddComponent") + ";");
-                        Then(node, "then");
-                        break;
+                        return true;
                     case NodeOp::PrintString:
                     {
                         static const char* kLevels[] = {"Log", "Warning", "Error"};
                         Emit(std::string("Debug::") + kLevels[std::clamp(node.Count, 0, 2)] + "(" +
                              In(node, "InString", PinType::String) + ");");
-                        Then(node, "then");
-                        break;
+                        return true;
                     }
                     case NodeOp::IncrementInt:
                     case NodeOp::DecrementInt:
@@ -989,8 +1015,7 @@ namespace Una::Blueprint
                             Emit(source->Name + (def->Op == NodeOp::IncrementInt ? " += 1;" : " -= 1;"));
                             Emit(Out(node, "Result") + " = " + source->Name + ";");
                         }
-                        Then(node, "then");
-                        break;
+                        return true;
                     }
                     case NodeOp::FunctionResult:
                         if (!m_InFunctionGraph)
@@ -1201,8 +1226,7 @@ namespace Una::Blueprint
                         }
                         Emit(remaining + " = Math::Max(" + In(node, "Seconds", PinType::Float) + ", 0.0f);");
                         Emit(shown + " = " + remaining + ";");
-                        Then(node, "then");
-                        break;
+                        return true;
                     }
                     case NodeOp::OrbitAround:
                     {
@@ -1213,8 +1237,7 @@ namespace Una::Blueprint
                              Postfix(In(node, "Radius")) + ", " + In(node, "Height") + ", Math::Sin(" + angle + ") * " +
                              Postfix(In(node, "Radius")) + ");");
                         Emit(Postfix(target) + ".Position = " + position + ";");
-                        Then(node, "then");
-                        break;
+                        return true;
                     }
                     case NodeOp::MoveTowardsTarget:
                     {
@@ -1225,14 +1248,12 @@ namespace Una::Blueprint
                              Postfix(In(node, "Speed")) + " * __bp_dt);");
                         Emit(Out(node, "Arrived") + " = Math::Distance(" + target + ".Position, " + destination +
                              ") <= 0.001f;");
-                        Then(node, "then");
-                        break;
+                        return true;
                     }
                     case NodeOp::RotateContinuously:
                         Emit(Postfix(In(node, "Target")) + ".RotateDegrees(" + Postfix(In(node, "DegreesPerSecond")) +
                              " * __bp_dt);");
-                        Then(node, "then");
-                        break;
+                        return true;
                     case NodeOp::RaycastHit:
                     {
                         const std::string entity = Out(node, "HitEntity");
@@ -1242,8 +1263,7 @@ namespace Una::Blueprint
                         Emit(Out(node, "HitPoint") + " = Physics::GetHitPoint();");
                         Emit(Out(node, "HitNormal") + " = Physics::GetHitNormal();");
                         Emit(Out(node, "Distance") + " = Physics::GetHitDistance();");
-                        Then(node, "then");
-                        break;
+                        return true;
                     }
                     case NodeOp::SampleMatter:
                     {
@@ -1258,8 +1278,7 @@ namespace Una::Blueprint
                         Emit(Out(node, "HeatFlowW") + " = " + sample + ".z;");
                         Emit(Out(node, "AtOrAbove") + " = " + valid + " && " + temperature + " >= " +
                              In(node, "ThresholdK") + ";");
-                        Then(node, "then");
-                        break;
+                        return true;
                     }
                     case NodeOp::IsGrounded:
                     {
@@ -1267,8 +1286,7 @@ namespace Una::Blueprint
                         Emit(ground + " = Physics::Raycast(" + Postfix(In(node, "Target")) +
                              ".Position, float3(0.0f, -1.0f, 0.0f), " + In(node, "Distance") + ");");
                         Emit(Out(node, "Grounded") + " = " + ground + " != null;");
-                        Then(node, "then");
-                        break;
+                        return true;
                     }
                     case NodeOp::SimpleMove:
                     {
@@ -1277,8 +1295,7 @@ namespace Una::Blueprint
                         Emit(input + " = Input::GetMoveInput();");
                         Emit(target + ".Position = " + target + ".Position + float3(" + input + ".x, 0.0f, " + input +
                              ".y) * (" + In(node, "Speed") + " * __bp_dt);");
-                        Then(node, "then");
-                        break;
+                        return true;
                     }
                     case NodeOp::SpawnEntityAt:
                     {
@@ -1292,8 +1309,7 @@ namespace Una::Blueprint
                         Emit(spawned + ".Destroy(" + life + ");");
                         Close();
                         Close();
-                        Then(node, "then");
-                        break;
+                        return true;
                     }
                     case NodeOp::LookAtEntity:
                     {
@@ -1302,13 +1318,13 @@ namespace Una::Blueprint
                         Open("if (" + look + " != null)");
                         Emit(Postfix(In(node, "Target")) + ".LookAt(" + look + ".GetComponent<Transform>().Position);");
                         Close();
-                        Then(node, "then");
-                        break;
+                        return true;
                     }
                     default:
                         Error(node.Id, "「" + def->Title + "」は実行ピンから使えません");
                         break;
                 }
+                return false;
             }
 
             void ExecuteMultiGate(const Node& node, const std::string& entryName)
