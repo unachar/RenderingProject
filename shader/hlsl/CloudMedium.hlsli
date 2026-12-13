@@ -146,8 +146,16 @@ float CloudSimulationExtinction(float3 worldPosition, CloudLayerParameters layer
     float3 uv = float3(horizontal.x - layer.Wind.x + warp.x,
                        (worldPosition.y - CloudSimulationVertical.x) * CloudSimulationVertical.y,
                        horizontal.y - layer.Wind.y + warp.y);
-    float sampled = CloudSimulationSampling.z > 0.5 ? CloudSampleTricubic(CloudBaseNoise, uv)
-                                                    : CloudBaseNoise.SampleLevel(CloudWrap, uv, 0);
+    // 補間方式は描画全体で共通。旧 HLSL の三項演算子で両方（8 + 1 回）を評価しないよう分岐する。
+    float sampled;
+    [branch] if (CloudSimulationSampling.z > 0.5)
+    {
+        sampled = CloudSampleTricubic(CloudBaseNoise, uv);
+    }
+    else
+    {
+        sampled = CloudBaseNoise.SampleLevel(CloudWrap, uv, 0);
+    }
     float extinction = max(sampled, 0);
     float erosion = layer.Shape.z;
     float edgeExtinction = CloudSimulationSampling.w;
