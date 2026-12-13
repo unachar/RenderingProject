@@ -1984,6 +1984,8 @@ void LightingResources::UpdateLightConstantBuffer(float deferredLightStrength)
     g_CurrentSkySunEntity = g_kINVALID_ENTITY;
     const auto suns = World::GetView<SunComponent, LightComponent>();
     UINT enabledVolumetricLights = 0;
+    UINT physicalTileInstances = 0;
+    UINT decalTileInstances = 0;
     static vector<LightInstanceBuilder::Input> lightInstances;
     lightInstances.clear();
     lightInstances.reserve(lightCount);
@@ -2052,6 +2054,11 @@ void LightingResources::UpdateLightConstantBuffer(float deferredLightStrength)
                 XMUINT4(candidate.MinTileX, candidate.MinTileY, candidate.MaxTileX, candidate.MaxTileY);
             instance.Metadata = XMUINT4(lightIndex, slotBegin, slotEnd, static_cast<UINT>(enableVolumetrics));
             lightInstances.push_back(instance);
+            if (slotBegin < slotEnd)
+            {
+                UINT& count = decal ? decalTileInstances : physicalTileInstances;
+                ++count;
+            }
         }
         float opaqueLightMode = 0.0f;
         if (light.AffectsOpaque)
@@ -2089,10 +2096,13 @@ void LightingResources::UpdateLightConstantBuffer(float deferredLightStrength)
     }
 
     const UINT slotsPerTile = physicalTileLightBudget + decalTileLightBudget;
+    // 各種別で実際にタイルへ書ける最大数。グリッド専用やボリューム専用の空き範囲は含めない。
+    const UINT tileWriteLimit =
+        min(physicalTileLightBudget, physicalTileInstances) + min(decalTileLightBudget, decalTileInstances);
     bool lightGridAvailable =
         tileCountX * tileCountY <= g_kMAX_LIGHT_TILE_COUNT && slotsPerTile > 0 &&
         LightInstanceBuilder::Build(GraphicsDevice::GetCommandList(), GraphicsDevice::GetFrameIndex(), lightInstances,
-                                    tileCountX, tileCountY, slotsPerTile);
+                                    tileCountX, tileCountY, tileWriteLimit);
     if (lightGridAvailable)
     {
         g_LightGridStats.MaxLightsPerTile = slotsPerTile;

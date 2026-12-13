@@ -82,6 +82,8 @@ groupshared LightInstanceInput g_Instances[160];
     }
     uint2 tile = uint2(index % TileCountX, index / TileCountX);
     const uint maxSlots = min(TileStride, 8u);
+    // CPU が求めた上限は探索の終了判定だけに使う。デカール枠の終端は物理枠の後ろにある。
+    const uint writeLimit = min(SlotsPerTile, maxSlots);
     uint slots[8];
     uint written = 0u;
     uint physicalCount = 0u;
@@ -90,7 +92,7 @@ groupshared LightInstanceInput g_Instances[160];
     // これによりシェーダー側は番兵で即 break でき、不要スロットへの VRAM 書き込みも省ける。
     [loop] for (uint light = 0u; light < lightCount; ++light)
     {
-        if (written >= maxSlots)
+        if (written >= writeLimit)
         {
             break;
         }
