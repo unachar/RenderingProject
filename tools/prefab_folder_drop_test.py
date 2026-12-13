@@ -1,7 +1,7 @@
 """MSVC x64 prompt: python tools/prefab_folder_drop_test.py.
 
-Uses the actual payload handler, hierarchy traversal, prefab validator and
-native file write, with a small ECS/draw fixture. No window or real assets.
+Uses the actual drop and inspector handlers, hierarchy traversal, prefab validator
+and native file write with a small ECS/draw fixture. No window or real assets.
 """
 from pathlib import Path
 import subprocess
@@ -136,6 +136,7 @@ struct ImGuiManager {
     static bool MoveAssetPath(const filesystem::path& source, const filesystem::path&) { moved.push_back(source); return true; }
 """ + (r"""
     static Registry::EntityRef CapturePrefabDragRoot();
+    static bool CreatePrefabFromSelection();
     static filesystem::path CreatePrefabFromDrop(const Registry::EntityRef&, const filesystem::path&);
     static filesystem::path AcceptAssetMoveDrop(const filesystem::path&);
     static bool SavePrefabAsset(EntityID, const filesystem::path&, bool createOnly = false);
@@ -149,7 +150,7 @@ struct ImGuiManager {
     "ImGuiManager::MakeUniqueAssetPath(", "ImGuiManager::AcceptAssetMoveDrop("
 )) + "".join(block(scene, name) for name in ("ImGuiManager::GetPrefabRoot(", "ImGuiManager::SavePrefabAsset(")) + (
     block(scene, "ImGuiManager::CapturePrefabDragRoot(") + block(assets, "ImGuiManager::CreatePrefabFromDrop(")
-    if modern else ""
+    + block(scene, "ImGuiManager::CreatePrefabFromSelection(") if modern else ""
 ) + ("#define HAS_PREFAB_DRAG_ROOT\n" if modern else "") + r"""
 using E = ImGuiManager;
 string Read(const filesystem::path& p) {
@@ -221,6 +222,49 @@ int main() {
 #ifdef HAS_PREFAB_DRAG_ROOT
     CHECK(!E::SavePrefabAsset(2, occupied, true) && Read(occupied) == "original bytes");
     CHECK(entities[2].Name.PrefabAssetPath.empty());
+
+    // The inspector's "save as prefab" is creation, not Apply. It must not rebind
+    // a linked root, its child or an unlinked parent containing another instance.
+    E::m_CurrentAssetDirectory = "asset/inspector";
+    filesystem::create_directories(E::m_CurrentAssetDirectory);
+    E::m_AssetBrowserRescan = false;
+    undo.clear();
+    const auto original = entities;
+    for (EntityID id : {0u, 1u, 3u}) {
+        E::m_SelectedEntities = {id};
+        CHECK(!E::CreatePrefabFromSelection());
+        CHECK(E::m_SelectedEntities == vector<EntityID>{id});
+    }
+    for (size_t i = 0; i < entities.size(); ++i) {
+        CHECK(entities[i].Name.PrefabAssetPath == original[i].Name.PrefabAssetPath);
+        CHECK(entities[i].Name.PrefabLocalId == original[i].Name.PrefabLocalId);
+        CHECK(entities[i].Name.IsPrefabRoot == original[i].Name.IsPrefabRoot);
+    }
+    CHECK(filesystem::is_empty(E::m_CurrentAssetDirectory) && undo.empty() && !E::m_AssetBrowserRescan);
+
+    // A missing asset root must not report a selection change.
+    entities[4].Parent = g_kINVALID_ENTITY;
+    entities[3].Parent = 2;
+    E::m_SelectedEntities = {2, 3};
+    const auto selected = E::m_SelectedEntities;
+    E::m_AssetRoot = "missing";
+    CHECK(!E::CreatePrefabFromSelection());
+    CHECK(!filesystem::exists("missing") && entities[2].Name.PrefabAssetPath.empty() && undo.empty());
+    CHECK(E::m_SelectedEntities == selected && !E::m_AssetBrowserRescan);
+    E::m_AssetRoot = "asset";
+
+    // Creation uses a unique staging file, not Apply's replaceable .prefab.tmp.
+    ofstream("asset/inspector/Other.prefab") << "occupied";
+    ofstream("asset/inspector/Other 1.prefab.tmp") << "unrelated";
+    CHECK(E::CreatePrefabFromSelection());
+    CHECK(Read("asset/inspector/Other.prefab") == "occupied");
+    CHECK(Read("asset/inspector/Other 1.prefab.tmp") == "unrelated");
+    CHECK(filesystem::is_regular_file("asset/inspector/Other 1.prefab"));
+    CHECK(entities[2].Name.IsPrefabRoot && entities[2].Name.PrefabAssetPath == "asset/inspector/Other 1.prefab");
+    CHECK(!entities[3].Name.IsPrefabRoot && entities[3].Name.PrefabAssetPath == entities[2].Name.PrefabAssetPath);
+    CHECK(E::m_SelectedEntities == vector<EntityID>{2});
+    CHECK(undo.size() == 2 && E::m_AssetBrowserRescan && otherUpdates == 0);
+    for (const auto& snapshot : undo) CHECK(snapshot.Name.PrefabAssetPath.empty());
 #endif
 
     ImGui::type = "ASSET_PATH";

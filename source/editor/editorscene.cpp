@@ -4261,7 +4261,8 @@ bool ImGuiManager::SavePrefabAsset(EntityID root, const filesystem::path& path, 
                     !ComponentManager::GetComponentUnchecked<NameComponent>(entity).PrefabAssetPath.empty();
          })))
     {
-        AddLog("プレハブ作成中止: 既存のプレハブへのリンクは変更しません");
+        AddLog("既存のプレハブを含むため新規作成できません。"
+               "元を更新する場合は対象を選び「プレハブに適用」を押してください。");
         return false;
     }
     const string source = MakeRelativeAssetPath(path);
@@ -4320,7 +4321,7 @@ bool ImGuiManager::SavePrefabAsset(EntityID root, const filesystem::path& path, 
     const auto result = WriteSceneFile(Json::writeString(writer, prefab), path, source, !createOnly);
     if (!result.Success)
     {
-        AddLog("プレハブを書き込めません: %s", source.c_str());
+        AddLog("プレハブの書き込みに失敗しました: %s", source.c_str());
         return false;
     }
     vector<EntitySnapshot> before;
@@ -4577,19 +4578,10 @@ bool ImGuiManager::CanCreatePrefabFromSelection()
 
 bool ImGuiManager::CreatePrefabFromSelection()
 {
-    const auto roots = EntityHierarchy::SelectionRoots(m_SelectedEntities, SceneHierarchy::Parent);
-    if (roots.size() != 1)
+    const auto root = CapturePrefabDragRoot();
+    if (root.Id == g_kINVALID_ENTITY)
     {
         return false;
-    }
-    // ファイル名に使えない文字は _ に置き換える
-    string name = GetEntityDisplayName(roots.front());
-    for (char& character : name)
-    {
-        if (static_cast<unsigned char>(character) < 32 || string("<>:\"/\\|?*").find(character) != string::npos)
-        {
-            character = '_';
-        }
     }
     auto directory = m_CurrentAssetDirectory;
     error_code error;
@@ -4597,9 +4589,8 @@ bool ImGuiManager::CreatePrefabFromSelection()
     {
         directory = m_AssetRoot;
     }
-    const auto target = MakeUniqueAssetPath(directory, filesystem::u8path(name), ".prefab");
-    SavePrefabAsset(roots.front(), target);
-    return true;
+    // ドロップと同じ新規作成処理を使い、既存のリンクやファイルは上書きしない。
+    return !CreatePrefabFromDrop(root, directory).empty();
 }
 
 const char* ImGuiManager::DrawEntityTypeIcon(EntityID entity)
