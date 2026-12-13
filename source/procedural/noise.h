@@ -557,7 +557,8 @@ namespace ProcStudio
             return Lerp(slice0, slice1, w);
         }
 
-        inline void Worley(float x, float y, float z, uint32_t seed, int period, float& f1, float& f2)
+        template <bool NeedSecond>
+        inline std::array<float, 2> WorleyDistances(float x, float y, float z, uint32_t seed, int period)
         {
             const int ix = static_cast<int>(std::floor(x));
             const int iy = static_cast<int>(std::floor(y));
@@ -575,10 +576,20 @@ namespace ProcStudio
                 static_cast<uint32_t>(Wrap(iy, period)) * 0xd8163841u,
                 static_cast<uint32_t>(Wrap(iy + 1, period)) * 0xd8163841u,
             };
-            f1 = 1e9f;
-            f2 = 1e9f;
+            float f1 = 1e9f;
+            float f2 = 1e9f;
             for (int dz = -1; dz <= 1; ++dz)
             {
+                if constexpr (!NeedSecond)
+                {
+                    // 周期化するのはハッシュだけ。最終面は deltaZ = (1 - localZ) + Unit(...) で、
+                    // Unit は非負。下限が現在の F1² と同じでも、先に見つけた点を優先できる。
+                    const float lowerZ = 1.0f - localZ;
+                    if (dz == 1 && f1 <= lowerZ * lowerZ)
+                    {
+                        break;
+                    }
+                }
                 const uint32_t hz = Hash(static_cast<uint32_t>(Wrap(iz + dz, period)) * 0xcb1ab31fu ^ seed);
                 for (int dy = -1; dy <= 1; ++dy)
                 {
@@ -590,7 +601,11 @@ namespace ProcStudio
                         const float deltaY = (dy - localY) + Unit(Hash(h ^ 0x68bc21ebu));
                         const float deltaZ = (dz - localZ) + Unit(Hash(h ^ 0x02e5be93u));
                         const float d = deltaX * deltaX + deltaY * deltaY + deltaZ * deltaZ;
-                        if (d < f1)
+                        if constexpr (!NeedSecond)
+                        {
+                            f1 = (std::min)(f1, d);
+                        }
+                        else if (d < f1)
                         {
                             f2 = f1;
                             f1 = d;
@@ -602,8 +617,18 @@ namespace ProcStudio
                     }
                 }
             }
-            f1 = std::sqrt(f1);
-            f2 = std::sqrt(f2);
+            if constexpr (NeedSecond)
+            {
+                return {std::sqrt(f1), std::sqrt(f2)};
+            }
+            return {std::sqrt(f1), 0.0f};
+        }
+
+        inline void Worley(float x, float y, float z, uint32_t seed, int period, float& f1, float& f2)
+        {
+            const auto distances = WorleyDistances<true>(x, y, z, seed, period);
+            f1 = distances[0];
+            f2 = distances[1];
         }
 
         // Compact kernels share a bounded neighborhood and wrapped *hashes*, not wrapped
@@ -1162,15 +1187,16 @@ namespace ProcStudio
         {
             case Basis::Value:
                 return NoiseDetail::ValueNoise(x, y, z, seed, period);
-            case Basis::Worley:
+            case Basis::Worley: {
+                const float f1 = NoiseDetail::WorleyDistances<false>(x, y, z, seed, period)[0];
+                return NoiseDetail::Saturate(f1 * 1.2f) * 2 - 1;
+            }
             case Basis::CellEdge: {
                 float f1;
                 float f2;
                 NoiseDetail::Worley(x, y, z, seed, period, f1, f2);
                 // 各ノイズ基底をフラクタル合成で同じように扱えるよう、[-1, 1] に変換する。
-                const float value =
-                    basis == Basis::Worley ? NoiseDetail::Saturate(f1 * 1.2f) : NoiseDetail::Saturate((f2 - f1) * 2.0f);
-                return value * 2 - 1;
+                return NoiseDetail::Saturate((f2 - f1) * 2.0f) * 2 - 1;
             }
             case Basis::White: {
                 const int ix = static_cast<int>(std::floor(x)), iy = static_cast<int>(std::floor(y));
