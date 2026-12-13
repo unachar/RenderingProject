@@ -79,11 +79,34 @@ float CloudSegmentCentroid(float tau, float transmission)
     return tau < 0.125 ? 0.5 - tau / 12.0 : rcp(max(tau, 0.125)) - transmission / max(1 - transmission, 0.1);
 }
 
+// 透視投影では隣のレイとの方向差、正投影では平行なレイの始点の間隔を使う。
+float2 CloudPixelSpread(float2 uv, float3 ray, float width, float4x4 inverseViewProjection)
+{
+    [branch] if (CameraProjectionIsOrthographic(inverseViewProjection))
+    {
+        // 行ベクトルの NDC の x だけを 2 / width 動かす。遠い座標同士の減算は桁落ちする。
+        float w = abs(inverseViewProjection[3][3]);
+        float span = 2.0 * length(inverseViewProjection[0].xyz);
+        if (!(w > 1e-6) || !(width > 0) || !isfinite(span))
+        {
+            return 0;
+        }
+        return float2(0, span / (w * width));
+    }
+    float3 neighborRay = CameraRayDirection(uv + float2(1.0 / width, 0), inverseViewProjection);
+    return float2(length(neighborRay - ray), 0);
+}
+
+float CloudFootprintAtDistance(float2 pixelSpread, float distance)
+{
+    return pixelSpread.x * distance + pixelSpread.y;
+}
+
 // 1 本の視線に沿って雲を積分する。画面のレイマーチ（MarchCloud）と、反射用の全方向パノラマ
 // （CloudPanoramaPS）で共有する。
 //   origin, ray     ：視線の始点と単位方向
 //   sceneDistance   ：不透明な物体までの距離（これより奥は積分しない）
-//   pixelSpread     ：1 ワールド単位の距離で 1 ピクセル（テクセル）が覆う幅。詳細ノイズのフィルターに使う
+//   pixelSpread     ：詳細ノイズのフィルター幅（x: 距離に比例する幅、y: 始点での幅）
 //   pixel           ：ステップ開始位置のずらし（ディザー）に使う整数座標
 //   animated        ：ずらしをフレームごとに動かすか（時間方向に蓄積する場合だけ true）
 // 1 区間を細かく進むときのステップ数。粗くてよい用途（反射用パノラマ）は include の前に定義し直して減らす。
@@ -91,7 +114,7 @@ float CloudSegmentCentroid(float tau, float transmission)
 #define CLOUD_VIEW_STEPS CloudQuality.x
 #endif
 
-CloudOutput MarchCloudRay(float3 origin, float3 ray, float sceneDistance, float pixelSpread, float2 pixel,
+CloudOutput MarchCloudRay(float3 origin, float3 ray, float sceneDistance, float2 pixelSpread, float2 pixel,
                           bool animated)
 {
     CloudOutput output = CloudEmptyOutput(sceneDistance);
@@ -171,7 +194,7 @@ CloudOutput MarchCloudRay(float3 origin, float3 ray, float sceneDistance, float 
         {
             float distance = intervalStart + (float(sampleIndex) + offset) * fineStep;
             float3 position = origin + ray * distance;
-            CloudSampleFootprint = pixelSpread * distance;
+            CloudSampleFootprint = CloudFootprintAtDistance(pixelSpread, distance);
             if (!fine)
             {
                 // 粗い探索
@@ -311,9 +334,8 @@ CloudOutput MarchCloud(float2 uv, float2 pixel, bool temporal)
     }
     float3 ray = ReconstructPostProcessViewRayCommon(marchUv);
     float3 origin = CameraRayOrigin(marchUv, PPCameraPos.xyz, PPInvViewProjection);
-    // 1 ワールド単位の距離で 1 ピクセルが覆う幅。距離を掛けると、そのサンプルのピクセル幅になる。
-    float3 neighborRay = ReconstructPostProcessViewRayCommon(marchUv + float2(1.0 / CloudExtent.z, 0));
-    const float pixelSpread = length(neighborRay - ray);
+    // 合成時のフォールバックも雲バッファの解像度に合わせる。
+    const float2 pixelSpread = CloudPixelSpread(marchUv, ray, CloudExtent.z, PPInvViewProjection);
     return MarchCloudRay(origin, ray, sceneDistance, pixelSpread, pixel, animated);
 }
 #endif

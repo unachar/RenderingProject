@@ -18,11 +18,11 @@ float4 main(PSInputPostProcess input) : SV_Target0
     const uint2 texel = uint2(input.Position.xy);
     const float2 uv = (float2(texel) + 0.5f) / kCloudPanoramaSize;
     const float3 ray = CloudPanoramaDirection(uv);
-    // 1 ワールド単位の距離で 1 テクセルが覆う幅（詳細ノイズのフィルター用。画面の pixelSpread と同じ意味）。
+    // 1 ワールド単位の距離で 1 テクセルが覆う幅（詳細ノイズのフィルター用。正投影のカメラでも始点は共通）。
     const float3 neighborRay = CloudPanoramaDirection(uv + float2(1.0f / kCloudPanoramaSize, 0.0f));
     const float texelSpread = length(neighborRay - ray);
     const float3 origin = PPCameraPos.xyz;
-    const CloudOutput cloud = MarchCloudRay(origin, ray, CloudTrace.x, texelSpread, float2(texel), true);
+    const CloudOutput cloud = MarchCloudRay(origin, ray, CloudTrace.x, float2(texelSpread, 0), float2(texel), true);
     const float4 withMedia = ApplyMediaInFrontOfCloudRay(cloud.Color, origin, ray, cloud.Depth.y);
     return float4(withMedia.rgb, 1.0f - withMedia.a);
 }
