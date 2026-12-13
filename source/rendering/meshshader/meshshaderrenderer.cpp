@@ -95,7 +95,7 @@ namespace MeshShaderRenderer
             ComPtr<ID3D12CommandSignature> MaterialBinSignature;
             array<Frame, GpuSceneBuffer::FrameCount> Frames;
             uint32_t FrameIndex = 0, ObjectCapacity = 0;
-            uint32_t MaxMeshletsPerMesh = 0;
+            uint32_t PeakMeshletsPerMesh = 0;
             uint64_t ComputeSerial = 0;
             uint64_t ComputeConstantsSerial = 0;
             D3D12_GPU_DESCRIPTOR_HANDLE ComputeConstantsHandle{};
@@ -773,17 +773,22 @@ namespace MeshShaderRenderer
         };
         try
         {
-            prepare(f.Candidates, s.Options.MaxMeshlets, 16);
-            prepare(f.Visible, s.Options.MaxMeshlets, 8);
+            MeshletManager::Prepare(graph, meshes);
+            // 全 LOD の準備済み範囲の最大値を Shutdown まで保持し、旧世代の範囲も過小評価しない。
+            for (const auto& range : MeshletManager::Ranges())
+            {
+                s.PeakMeshletsPerMesh = (max)(s.PeakMeshletsPerMesh, range.MeshletCount);
+            }
+            // GPUDrivenCompactCS は穴を含む各スロットから最大 1 件、ClusterCullingCS は 1 件につき
+            // 最大 1 範囲を予約する。バッファの丸め容量ではなく、この上限をカリングと描画で共有する。
+            const uint32_t slots = (min)(capacity, GpuScene::Statistics().InstanceSlots);
+            const uint64_t upperBound = uint64_t(slots) * s.PeakMeshletsPerMesh;
+            s.Parameters.Capacity = static_cast<uint32_t>(clamp<uint64_t>(upperBound, 1, s.Options.MaxMeshlets));
+            prepare(f.Candidates, s.Parameters.Capacity, 16);
+            prepare(f.Visible, s.Parameters.Capacity, 8);
             prepare(f.Counters, 16, 4);
             prepare(f.Arguments, 1, 12);
             prepare(f.Fallback, capacity, 24);
-            MeshletManager::Prepare(graph, meshes);
-            s.MaxMeshletsPerMesh = 0;
-            for (const auto& range : MeshletManager::Ranges())
-            {
-                s.MaxMeshletsPerMesh = (max)(s.MaxMeshletsPerMesh, range.MeshletCount);
-            }
             VirtualGeometryTraversal::Prepare(graph,
                                               {instances, objects, count, objectResource, countResource, capacity});
             const bool overdraw =
@@ -857,7 +862,6 @@ namespace MeshShaderRenderer
             p.VP = GPUVisibility::CullingViewProjection();
             // 現在のカメラとカリング用カメラが異なる間は、法線コーンを無効にする。
         }
-        p.Capacity = s.Options.MaxMeshlets;
         p.ObjectCapacity = capacity;
         p.Meshes = meshes;
         p.Materials = GpuScene::Statistics().Materials;
@@ -1148,16 +1152,12 @@ namespace MeshShaderRenderer
                     bool meshletNodes = false;
                     if (VirtualGeometryMeshNodes::Ready(meshletVariant))
                     {
-                        // Prepare で集計済みの最大メッシュレット数 × アクティブインスタンス数で起動チャンク数を抑える
-                        // （常に 200 万容量で 16 チャンクの空 Work Graph を起動するオーバーヘッドを省く）。
-                        const uint64_t sceneUpperBound =
-                            uint64_t(GpuScene::Statistics().ActiveInstances) * uint64_t(data.MaxMeshletsPerMesh);
-                        const uint32_t dispatchCapacity = static_cast<uint32_t>(
-                            (min)(uint64_t(Current().Visible.Capacity()), (max)(sceneUpperBound, uint64_t(1))));
+                        // Visible の丸め容量は 4,194,304 に達し、32 チャンクの上限 4,194,240 を超え得る。
+                        // 引数生成を省略する判定と同じ、カリングで保証された上限を渡す。
                         RenderProfiler::ScopedEvent nodeProfile(
                             velocity ? "Meshlet Velocity Mesh Nodes" : "Meshlet Mesh Nodes", commands);
                         meshletNodes =
-                            VirtualGeometryMeshNodes::DispatchPipline(commands, meshletVariant, dispatchCapacity);
+                            VirtualGeometryMeshNodes::DispatchPipline(commands, meshletVariant, data.Parameters.Capacity);
                     }
                     // マテリアルごとの専用 PSO：可視メッシュレットをマテリアルの区画に並べ替え、
                     // 区画ごとに自分の PSO で 1 回だけ描く（メッシュシェーダーの処理は重複しない）
