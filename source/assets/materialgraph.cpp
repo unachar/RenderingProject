@@ -1,5 +1,6 @@
 #include "pch.h"
 #include "materialgraph.h"
+#include "materialgraphmath.h"
 #include <json/json.h>
 #include <algorithm>
 #include <cmath>
@@ -1135,11 +1136,17 @@ uint64_t MaterialGraph::AddNamedRerouteUsage(uint64_t declaration, float x, floa
     return id;
 }
 
+namespace
+{
+    bool BypassableNode(const MaterialGraphNode& node);
+}
+
 bool MaterialGraph::NeedsExpansion() const
 {
     return std::any_of(Nodes.begin(), Nodes.end(), [](const auto& node) {
         return node.Kind == Kind::FunctionCall || node.Kind == Kind::NamedRerouteDeclaration ||
-               node.Kind == Kind::NamedRerouteUsage;
+               node.Kind == Kind::NamedRerouteUsage || node.Kind == Kind::Swizzle ||
+               (node.Bypassed && BypassableNode(node));
     });
 }
 
@@ -2126,7 +2133,9 @@ namespace
         {
             return false;
         }
-        return MaterialGraph::Definition(node.Kind).OutputType != Type::Shading;
+        const auto& definition = MaterialGraph::Definition(node.Kind);
+        return definition.Kind == node.Kind && definition.Inputs.size() == node.InputPins.size() &&
+               definition.OutputType != Type::Shading;
     }
 
     // Swizzle の出力成分（Value[i] = 0〜3、-1 で終わり）。最低 1 成分
@@ -2151,28 +2160,80 @@ namespace
                kind == Kind::FlowMap;
     }
 
+    // 入力 0 が未接続のまま Reroute / Break Vector に変えると、元の既定値や直値が 0 に変わってしまう。
+    // 元のノード ID と出力ピンを保ったまま、暗黙の入力を明示的な値に置き換える。
+    void LowerUnconnectedInput(MaterialGraphNode& node, uint64_t& nextId, bool swizzle, bool worldSolid)
+    {
+        using Special = MaterialGraphMath::SpecialInput;
+        switch (MaterialGraphMath::DefaultInput(node.Kind, 0))
+        {
+            case Special::UV:
+                node.Kind = Kind::UV;
+                break;
+            case Special::Time:
+                node.Kind = Kind::Time;
+                break;
+            case Special::WorldPosition:
+                node.Kind = !worldSolid && MaterialGraphMath::UsesSolidPosition(node.Kind)
+                                ? Kind::LocalPosition : Kind::WorldPosition;
+                break;
+            case Special::None: {
+                // Swizzle の未接続入力はスカラーなので、選んだどの成分も同じ値になる。
+                const int count = swizzle ? SwizzleCount(node)
+                                          : std::clamp(static_cast<int>(MaterialGraph::InputType(node, 0)), 1, 4);
+                node.Value = MaterialGraph::UnconnectedInputValue(node, 0);
+                if (swizzle)
+                {
+                    node.Value.fill(node.Value[0]);
+                }
+                constexpr Kind constants[] = {Kind::Constant, Kind::Constant2Vector, Kind::Constant3Vector,
+                                              Kind::Constant4Vector};
+                node.Kind = constants[count - 1];
+                break;
+            }
+        }
+        const size_t inputs = MaterialGraph::Definition(node.Kind).Inputs.size();
+        node.InputPins.resize((std::min)(inputs, node.InputPins.size()));
+        while (node.InputPins.size() < inputs)
+        {
+            node.InputPins.push_back(nextId++);
+        }
+        node.PinValues.clear();
+        node.PinVectors.clear();
+    }
+
     // Expand の後処理：バイパス → 中継、Swizzle → Break Vector + Append
     void LowerQualityOfLifeNodes(MaterialGraph& result, uint64_t& nextId)
     {
         const size_t count = result.Nodes.size();
         for (size_t i = 0; i < count; ++i)
         {
-            if (result.Nodes[i].Bypassed && BypassableNode(result.Nodes[i]))
+            auto& node = result.Nodes[i];
+            const bool bypass = node.Bypassed && BypassableNode(node);
+            if (!bypass && node.Kind != Kind::Swizzle)
             {
-                auto& node = result.Nodes[i];
+                continue;
+            }
+            if (bypass)
+            {
+                node.Bypassed = false;
                 std::unordered_set<uint64_t> dropped(node.InputPins.begin() + 1, node.InputPins.end());
+                std::erase_if(result.Links, [&](const auto& link) { return dropped.contains(link.TargetPin); });
+            }
+            if (!node.InputPins.empty() && !result.RawInputLink(node.InputPins[0]))
+            {
+                LowerUnconnectedInput(node, nextId, !bypass, result.Settings.SolidSpace == 1);
+                continue;
+            }
+            if (bypass)
+            {
                 node.Kind = Kind::Reroute;
                 node.InputPins.resize(1);
                 node.PinValues.clear();
                 node.PinVectors.clear();
-                std::erase_if(result.Links, [&](const auto& link) { return dropped.contains(link.TargetPin); });
                 continue;
             }
-            if (result.Nodes[i].Kind != Kind::Swizzle)
-            {
-                continue;
-            }
-            const MaterialGraphNode source = result.Nodes[i];
+            const MaterialGraphNode source = node;
             const int channels = SwizzleCount(source);
             MaterialGraphNode split;
             split.Id = nextId++;
@@ -2190,8 +2251,9 @@ namespace
             MaterialGraphNode last;
             if (channels == 1)
             {
-                last.Kind = Kind::Reroute;
-                last.Name = MaterialGraph::Definition(Kind::Reroute).Name;
+                // 分割後に 1 成分まで縮めた場合は、分割ピンを持てない Reroute にはしない。
+                last.Kind = source.SplitPins.empty() ? Kind::Reroute : Kind::BreakVector;
+                last.Name = MaterialGraph::Definition(last.Kind).Name;
                 last.InputPins = {nextId++};
                 result.Links.push_back({nextId++, previous, last.InputPins[0]});
             }
@@ -2222,9 +2284,9 @@ namespace
             last.SplitPins = source.SplitPins;
             last.Comment = source.Comment;
             result.Nodes[i] = std::move(last);
-            for (auto& node : added)
+            for (auto& extra : added)
             {
-                result.Nodes.push_back(std::move(node));
+                result.Nodes.push_back(std::move(extra));
             }
         }
     }

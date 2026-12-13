@@ -2957,12 +2957,6 @@ namespace MaterialGraphVm
                 return index;
             }
 
-            static bool UsesSolidPosition(Kind kind)
-            {
-                return kind == Kind::Noise || kind == Kind::SolidTexture || kind == Kind::SolidPattern ||
-                       kind == Kind::SolidCoordinate || kind == Kind::ConvertToSolid || kind == Kind::TriplanarTexture;
-            }
-
             Expr Input(const MaterialGraphNode& node, size_t index)
             {
                 if (index < node.InputPins.size())
@@ -2988,7 +2982,8 @@ namespace MaterialGraphVm
                     case MaterialGraphMath::SpecialInput::Time:
                         return Special(InTime, Type::Scalar);
                     case MaterialGraphMath::SpecialInput::WorldPosition:
-                        return Special(UsesSolidPosition(node.Kind) ? InSolidPosition : InWorldPosition, Type::Vector3);
+                        return Special(MaterialGraphMath::UsesSolidPosition(node.Kind) ? InSolidPosition : InWorldPosition,
+                                       Type::Vector3);
                     default:
                         break;
                 }

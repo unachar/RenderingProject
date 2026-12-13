@@ -51,6 +51,13 @@ namespace MaterialGraphMath
         WorldPosition
     };
 
+    // これらの Position 入力は WorldPosition ではなく、グラフの SolidSpace 設定に従う。
+    inline bool UsesSolidPosition(Kind kind)
+    {
+        return kind == Kind::Noise || kind == Kind::SolidTexture || kind == Kind::SolidPattern ||
+               kind == Kind::SolidCoordinate || kind == Kind::ConvertToSolid || kind == Kind::TriplanarTexture;
+    }
+
     // 未接続の入力が「定数」ではなく、ピクセル / 時間の値を使うピン（UE と同じ挙動）
     inline SpecialInput DefaultInput(Kind kind, size_t input)
     {

@@ -1,0 +1,182 @@
+// C++20: link materialgraph, materialgraphcompiler, materialgraphevaluator,
+// materialasset, proceduralstudio and JsonCpp (as for material_layer_test).
+#include "../source/assets/materialgraphcompiler.h"
+#include "../source/assets/materialgraphevaluator.h"
+#include <algorithm>
+#include <initializer_list>
+#include <iostream>
+#include <stdexcept>
+
+namespace
+{
+    using Kind = MaterialNodeKind;
+    using Pin = MaterialOutputPin;
+    namespace Eval = MaterialGraphEval;
+    namespace Vm = MaterialGraphVm;
+
+    void Check(bool ok, const std::string& what)
+    {
+        if (!ok)
+            throw std::runtime_error(what);
+    }
+
+    struct Fixture
+    {
+        MaterialGraph graph;
+        uint64_t output = Add(Kind::Output);
+        std::string error;
+
+        uint64_t Add(Kind kind) { return graph.AddNode(kind, 0, 0); }
+
+        void Link(uint64_t from, uint64_t to, size_t input = 0)
+        {
+            Check(graph.Connect(graph.FindNode(from)->OutputPin, graph.FindNode(to)->InputPins.at(input), error), error);
+        }
+
+        void Expect(uint64_t target, std::initializer_list<float> expected, bool timed = false)
+        {
+            const auto serialized = graph.Serialize();
+            MaterialGraph saved;
+            Check(MaterialGraph::Deserialize(serialized, saved, error), error);
+            Check(saved.NeedsExpansion(), "Editor-only node was not scheduled for lowering");
+            MaterialGraph lowered;
+            Check(saved.Expand(lowered, error) && lowered.Validate(error), error);
+            Check(!lowered.NeedsExpansion(), "Re-expanding a lowered graph would recurse");
+
+            Eval::Topology topology;
+            Eval::BuildTopology(saved, topology);
+            Eval::Evaluator evaluate(saved, topology, {});
+            Eval::Context context;
+            context.Time = 2;
+            context.UV[0] = .25f;
+            context.UV[1] = .75f;
+            context.Position[0] = -.5f;
+            evaluate.Reset(context);
+            const auto index = topology.Index.at(target);
+            const auto value = evaluate.Node(index);
+            Check(value.N == static_cast<int>(expected.size()) &&
+                  std::equal(expected.begin(), expected.end(), value.V), "Wrong CPU value or dimensions");
+            Check(bool(topology.TimeDependent.at(index)) == timed, "Stale CPU dependency");
+
+            Vm::Options preview;
+            preview.TargetNode = target;
+            const auto vm = Vm::Compile(saved, {}, preview);
+            const auto reference = Vm::Compile(lowered, {}, preview);
+            Check(vm.Success && reference.Success, vm.Error + reference.Error);
+            Check(vm.TargetDims == value.N && vm.UsesTime == timed && vm.Texels == reference.Texels &&
+                  vm.InstructionDims == reference.InstructionDims, "Wrong VM preview");
+            const auto shader = MaterialGraphCompiler::Generate(saved, target);
+            Check(shader.Success, shader.Error);
+            Check(shader.TargetDimensions == value.N && shader.Animated == timed &&
+                  shader.Hlsl == MaterialGraphCompiler::Generate(lowered, target).Hlsl, "Wrong HLSL preview");
+            Check(saved.Serialize() == serialized, "Evaluation modified the saved graph");
+        }
+    };
+}
+
+int main()
+{
+    {
+        Fixture f;
+        auto source = f.Add(Kind::Constant3Vector);
+        f.graph.FindNode(source)->Value = {.125f, .5f, .875f, 0};
+        auto id = f.Add(Kind::Swizzle);
+        f.graph.FindNode(id)->Value = {2, 0, 2, -1};
+        f.Link(source, id);
+        f.Link(id, f.output, size_t(Pin::BaseColor));
+        f.Expect(id, {.875f, .125f, .875f});
+        const auto vm = Vm::Compile(f.graph, {});
+        const auto shader = MaterialGraphCompiler::Generate(f.graph);
+        Check(vm.Success && shader.Success, vm.Error + shader.Error);
+    }
+    {
+        Fixture f;
+        auto source = f.Add(Kind::Constant3Vector);
+        f.graph.FindNode(source)->Value = {.125f, .5f, .875f, 0};
+        auto id = f.Add(Kind::Swizzle);
+        f.Link(source, id);
+        Check(f.graph.SplitOutput(id, f.error), f.error);
+        const auto split = f.graph.FindNode(id)->SplitPins.at(1);
+        const auto metallic = f.graph.FindNode(f.output)->InputPins.at(size_t(Pin::Metallic));
+        Check(f.graph.Connect(split, metallic, f.error), f.error);
+        f.graph.FindNode(id)->Value = {2, -1, -1, -1}; // Shorten an already split Swizzle.
+        f.Expect(id, {.875f});
+        Check(Vm::Compile(f.graph, {}).Success && MaterialGraphCompiler::Generate(f.graph).Success,
+              "Lost split links after changing the number of channels");
+    }
+    {
+        Fixture f;
+        auto id = f.Add(Kind::Multiply);
+        auto factor = f.Add(Kind::Constant);
+        f.graph.FindNode(factor)->Value[0] = 7;
+        f.Link(f.Add(Kind::Time), id);
+        f.Link(factor, id, 1);
+        f.Link(id, f.output, size_t(Pin::Metallic));
+        Check(f.graph.SetBypassed(id, true), "Bypass rejected");
+        f.Expect(id, {2}, true);
+        const auto vm = Vm::Compile(f.graph, {});
+        Check(vm.Success && vm.Instructions == 1 && vm.UsesTime, "Bypass still executes the multiply");
+        Check(f.graph.SetBypassed(id, false) && !f.graph.NeedsExpansion(), "Bypass did not turn off");
+        Check(Vm::Compile(f.graph, {}).Instructions == 3, "Original links were not restored");
+    }
+    {
+        Fixture f;
+        auto id = f.Add(Kind::Multiply);
+        f.Link(f.Add(Kind::Time), id, 1);
+        Check(f.graph.SetBypassed(id, true), "Bypass rejected");
+        f.Expect(id, {1}); // Multiply's first pin defaults to 1; the second no longer contributes time.
+        f.graph.FindNode(id)->PinValues = {.625f};
+        f.Expect(id, {.625f});
+    }
+    {
+        Fixture f;
+        auto id = f.Add(Kind::Swizzle);
+        f.graph.FindNode(id)->PinValues = {.25f};
+        f.Expect(id, {.25f, .25f, .25f});
+        Check(f.graph.SetBypassed(id, true), "Swizzle bypass rejected");
+        f.Expect(id, {.25f});
+    }
+    {
+        Fixture f;
+        auto uv = f.Add(Kind::Panner);
+        auto time = f.Add(Kind::SinePulse);
+        auto pos = f.Add(Kind::SolidCoordinate);
+        for (auto id : {uv, time, pos})
+            Check(f.graph.SetBypassed(id, true), "Default input bypass rejected");
+        f.Expect(uv, {.25f, .75f});
+        f.Expect(time, {2}, true);
+        f.Expect(pos, {-.5f, 0, 0});
+        Vm::Options preview;
+        preview.TargetNode = pos;
+        Check(Vm::Compile(f.graph, {}, preview).NeedsLocalPos, "Lost local solid coordinates");
+        f.graph.Settings.SolidSpace = 1;
+        Check(!Vm::Compile(f.graph, {}, preview).NeedsLocalPos, "Lost world solid coordinates");
+    }
+    {
+        Fixture f;
+        auto call = f.graph.AddFunctionCall(f.graph.CreateFunction("Pass"), 0, 0);
+        auto decl = f.Add(Kind::NamedRerouteDeclaration);
+        auto usage = f.graph.AddNamedRerouteUsage(decl, 0, 0);
+        auto id = f.Add(Kind::Swizzle);
+        f.graph.FindNode(id)->Value = {0, -1, -1, -1};
+        f.Link(f.Add(Kind::Time), call);
+        f.Link(call, decl);
+        f.Link(usage, id);
+        f.Link(id, f.output, size_t(Pin::Roughness));
+        f.Expect(id, {2}, true);
+    }
+    {
+        Fixture f;
+        for (auto id : {f.output, f.Add(Kind::Constant), f.Add(Kind::Reroute), f.Add(Kind::BreakVector)})
+        {
+            Check(!f.graph.SetBypassed(id, true), "Accepted an invalid bypass");
+            f.graph.FindNode(id)->Bypassed = true; // A stale flag in an imported document.
+        }
+        Check(!f.graph.NeedsExpansion() && !f.graph.UsesCustomHlsl(), "Invalid bypass triggered expansion");
+        auto uv = f.Add(Kind::UV);
+        f.graph.FindNode(uv)->InputPins.push_back(999); // Malformed before validation.
+        f.graph.FindNode(uv)->Bypassed = true;
+        Check(!f.graph.NeedsExpansion() && !f.graph.Validate(f.error), "Invalid pin shape considered bypassable");
+    }
+    std::cout << "PASS: Swizzle, bypass, implicit inputs and mixed graphs (CPU / VM / HLSL)\n";
+}
