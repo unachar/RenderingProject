@@ -1179,6 +1179,19 @@ float3 ShadeReflectionHit(uint instance, uint primitive, float2 barycentrics, fl
 }
 #endif
 
+bool ReflectionSkyOnly(float roughness)
+{
+    const float roughnessCutoff = (ReSTIRState.w & 0xffffu) / 1000.0f;
+    return roughnessCutoff < 0.999f && roughness > roughnessCutoff;
+}
+
+// 同じ法線・深度でも、空近似と物体ヒットの履歴は互換ではない。
+// 専用ガイドの深度の符号だけで区別する。読み戻しで正なら同じ方式、0 は背景。
+float AdaptiveSignedDepth(float depth, float roughness)
+{
+    return ReflectionSkyOnly(roughness) ? -depth : depth;
+}
+
 bool AdaptiveReflection(uint2 pixel, float depth, float3 position, float3 normal, float roughness,
                         bool checkerboard, out float4 signal)
 {
@@ -1245,9 +1258,10 @@ bool AdaptiveReflection(uint2 pixel, float depth, float3 position, float3 normal
     }
     uint2 old = min(uint2(uv * ReflectionExtent.xy), ReflectionExtent.xy - 1);
     float4 guide = AdaptiveGuide.Load(int3(old, 0));
-    const float historyDepthError = abs(guide.w - ndc.z);
+    const float previousDepth = AdaptiveSignedDepth(guide.w, roughness);
+    const float historyDepthError = abs(previousDepth - ndc.z);
     const float historyNormalAgreement = dot(guide.xyz, normal);
-    if (!(historyDepthError <= tolerance && historyNormalAgreement >= .995))
+    if (!(previousDepth > 0 && historyDepthError <= tolerance && historyNormalAgreement >= .995))
     {
         return false;
     }
@@ -1282,8 +1296,16 @@ uint ReflectionColumnParity(uint row)
         AdaptiveGuideOut[id.xy] = 0;
         return;
     }
+    const float depth = ReflectionDepth.Load(int3(id.xy, 0));
+    // 粗さ 1 でも空近似しない設定なら、全画素でマテリアルの読み出しを省ける。
+    float guideDepth = depth;
+    [branch] if (ReflectionSkyOnly(1.0f))
+    {
+        const float roughness = clamp(ReflectionMaterial.Load(int3(id.xy, 0)).y, 0.02f, 1);
+        guideDepth = AdaptiveSignedDepth(depth, roughness);
+    }
     AdaptiveGuideOut[id.xy] =
-        float4(normalize(ReflectionNormal.Load(int3(id.xy, 0)).xyz * 2 - 1), ReflectionDepth.Load(int3(id.xy, 0)));
+        float4(normalize(ReflectionNormal.Load(int3(id.xy, 0)).xyz * 2 - 1), guideDepth);
 }
 
 #if !defined(REFLECTION_SER)
@@ -1367,8 +1389,7 @@ void TraceReflectionPixel(uint3 id)
         random = float2(reflectionSample.x, reflectionSample.y);
     }
     // 粗い面ではヒットのシェーディングを省くが、空を使う前の可視性レイは必要。
-    const float roughnessCutoff = (ReSTIRState.w & 0xffffu) / 1000.0f;
-    if (roughnessCutoff < 0.999f && roughness > roughnessCutoff)
+    if (ReflectionSkyOnly(roughness))
     {
         float3 skyRadiance = SampleVisibleReflectionSkyWithClouds(position, normal, reflect(-view, normal),
                                                                   max(0.001f, roughness * 0.02f), true);

@@ -74,6 +74,54 @@ def test_guide_capture():
             print(f'CaptureAdaptiveGuide USE_NRD={nrd} OK')
 
 
+def test_roughness_boundary():
+    # Same plane, same normal. Reprojection across the roughness cutoff must
+    # reject both object -> sky and sky -> object, even within the depth tolerance.
+    code = SHADER.read_text(encoding='utf-8')
+    policy = code[code.index('bool ReflectionSkyOnly('):code.index('bool AdaptiveReflection(')]
+    accept = code[code.index('    const float previousDepth = AdaptiveSignedDepth('):
+                  code.index('    [branch] if (neural)', code.index('bool AdaptiveReflection('))]
+    capture = code[code.index('uint ReflectionColumnParity'):code.index('#if !defined(REFLECTION_SER)')]
+    capture = capture.replace('ReflectionMaterial.Load(int3(id.xy, 0))', 'material')
+    capture = capture.replace('ReflectionNormal.Load(int3(id.xy, 0))', 'float4(.5, .5, 1, 0)')
+    capture = capture.replace('ReflectionDepth.Load(int3(id.xy, 0))', 'sourceDepth')
+    capture = capture.replace('AdaptiveGuideOut[id.xy]', 'guide')
+    with tempfile.TemporaryDirectory(prefix='reflection_cutoff_') as tmp:
+        src = Path(tmp) / 'cutoff.hlsl'
+        src.write_text('''
+static uint4 ReflectionExtent = uint4(4, 4, 0, 0), ReSTIRState;
+static float4 material, guide;
+static float sourceDepth;
+''' + policy + capture + '''
+bool Reuse(float sourceR, float roughness, uint prevLimit, uint currLimit, float z) {
+    ReSTIRState.w = prevLimit;
+    material.y = sourceR;
+    sourceDepth = z;
+    CaptureAdaptiveGuide(uint3(0, 0, 0));
+    ReSTIRState.w = currLimit;
+    float3 ndc = float3(0, 0, z), normal = float3(0, 0, 1);
+    float tolerance = max(2e-5, abs(z) * .005);
+''' + accept + '''
+    return true;
+}
+RWTexture2D<uint> Errors;
+[numthreads(1,1,1)] void Probe() {
+    uint errors = Reuse(.25, .8, 500, 500, .1) + Reuse(.8, .25, 500, 500, .1);
+    errors += Reuse(.8, .8, 500, 800, 1e-5) + Reuse(.8, .8, 800, 500, 1e-5);
+    errors += !Reuse(.5, .5, 500, 500, .1) + !Reuse(.8, .8, 500, 500, .1);
+    errors += Reuse(.8, .8, 500, 500, 0) + !Reuse(1, 1, 999, 1000, .1);
+    errors += Reuse(1, 1, 998, 999, .1) + Reuse(1, 1, 999, 998, .1);
+    Errors[uint2(0, 0)] = errors;
+}
+''', encoding='utf-8')
+        asm = src.with_suffix('.ll')
+        subprocess.run([DXC, '-T', 'cs_6_5', '-E', 'Probe', '-HV', '2021', '-O3',
+                        '-Fo', src.with_suffix('.cso'), '-Fc', asm, src], check=True)
+        store, = [s for s in asm.read_text().splitlines() if 'call void @dx.op.textureStore' in s]
+        assert 'i32 undef, i32 0,' in store, store
+        print('Adaptive reflection roughness boundary OK')
+
+
 def test_checkerboard_coverage():
     # Constant-fold the production capture for a three-column viewport. Rows 0/1
     # use phase 0, rows 2/3 phase 1 and rows 4/5 full-resolution sampling.
@@ -84,14 +132,16 @@ def test_checkerboard_coverage():
 def _check_coverage(tmp):
     code = SHADER.read_text(encoding='utf-8')
     assert 'pixel.x = 2 * pixel.x + ReflectionColumnParity(pixel.y);' in code
+    policy = code[code.index('bool ReflectionSkyOnly('):code.index('bool AdaptiveReflection(')]
     capture = code[code.index('uint ReflectionColumnParity'):code.index('#if !defined(REFLECTION_SER)')]
     src = tmp / 'probe.hlsl'
     src.write_text('''
 Texture2D<float4> ReflectionNormal;
+Texture2D<float4> ReflectionMaterial;
 Texture2D<float> ReflectionDepth;
 RWTexture2D<float4> AdaptiveGuideOut;
 static uint4 ReflectionExtent, ReSTIRState;
-''' + capture + '''
+''' + policy + capture + '''
 [numthreads(1,1,1)] void Probe() {
     [unroll] for (uint y = 0; y < 6; ++y) {
         ReflectionExtent = uint4(3, 6, (y / 2u) & 1u, 0);
@@ -122,4 +172,5 @@ if __name__ == '__main__':
     test_result_coverage()
     test_raw_capture()
     test_guide_capture()
+    test_roughness_boundary()
     test_checkerboard_coverage()
