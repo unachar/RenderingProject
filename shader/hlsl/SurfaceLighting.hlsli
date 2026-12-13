@@ -1648,7 +1648,8 @@ float VirtualMoonSurfaceVisibility(float3 worldPosition, float3 normal, float3 d
     return 0;
 }
 
-float3 BlendLocalReflection(float3 fallback, float3 position, float3 direction, float roughness, bool hasDxr)
+float3 BlendLocalReflection(float3 fallback, float3 position, float3 direction, float roughness, bool hasDxr,
+                            float probeScale)
 {
     float bestWeight = 0.0f;
     int bestProbe = -1;
@@ -1691,7 +1692,7 @@ float3 BlendLocalReflection(float3 fallback, float3 position, float3 direction, 
     MegaLightTextures[textureIndex].GetDimensions(0, width, height, mipCount);
     const float3 radiance = MegaLightTextures[textureIndex].SampleLevel(
         TextureSampler, uv, roughness * max((float)mipCount - 1.0f, 0.0f)).rgb;
-    return lerp(fallback, radiance * settings.y, bestWeight);
+    return lerp(fallback, radiance * settings.y * probeScale, bestWeight);
 }
 
 float3 EvaluateSurfaceEnvironment(SurfaceData surface, float3 viewDir, float3 worldPosition, float2 screenUv,
@@ -1745,8 +1746,13 @@ float3 EvaluateSurfaceEnvironment(SurfaceData surface, float3 viewDir, float3 wo
         envSpecular = RaytracedReflections.SampleLevel(TextureSampler, screenUv, 0).rgb;
     }
 #endif
+    // The opaque DXR buffer already contains lit hits and time-dependent sky misses.
+    // Scale only its static environment inputs (the probe, diffuse and sheen).
+    const float environmentScale = SkyParameters.x > 0.5f ? lerp(0.025f, 1.0f, SkyParameters.y) : 1.0f;
+    const bool useTracedScene = hasDxrReflection && !hasSurfaceReflection;
+    const float staticIblScale = useTracedScene ? environmentScale : 1.0f;
     if (!hasSurfaceReflection)
-        envSpecular = BlendLocalReflection(envSpecular, worldPosition, R, roughness, hasDxrReflection);
+        envSpecular = BlendLocalReflection(envSpecular, worldPosition, R, roughness, hasDxrReflection, staticIblScale);
 
     // DXR GI 有効時は拡散環境光が 0 で置き換わるため、シェーン以外では環境マップの放射照度サンプルと三角関数を省略する。
     const bool suppressAmbientDiffuse = opaqueReceiver && HdrFlags.w > 1.5f && Flags.w > 0.0f;
@@ -1757,7 +1763,7 @@ float3 EvaluateSurfaceEnvironment(SurfaceData surface, float3 viewDir, float3 wo
         float2 normalUV;
         normalUV.x = frac(atan2(N.z, N.x) / (2.0f * PI) + 0.5f);
         normalUV.y = acos(clamp(N.y, -1.0f, 1.0f)) / PI;
-        irradiance = EnvironmentTexture.SampleLevel(TextureSampler, normalUV, maxMip).rgb;
+        irradiance = EnvironmentTexture.SampleLevel(TextureSampler, normalUV, maxMip).rgb * staticIblScale;
     }
 
     float oneMinusNdotV = 1.0f - NdotV;
@@ -1825,9 +1831,9 @@ float3 EvaluateSurfaceEnvironment(SurfaceData surface, float3 viewDir, float3 wo
     // 反射レイは既に遮蔽を評価している。環境マップにのみ鏡面 AO を適用する。
     float3 ambient = ambientDiffuse * materialAo + ambientSpecular * (hasDxrReflection ? 1.0f : specularOcclusion);
 
-    if (SkyParameters.x > 0.5f)
+    if (!useTracedScene)
     {
-        ambient *= lerp(0.025f, 1.0f, SkyParameters.y);
+        ambient *= environmentScale;
     }
     // 昼間など月の放射照度が 0 のときは、月の方向や大気透過・雲レイマーチを一切評価しない。
     float3 rawMoonIrradiance = VirtualMoonIrradiance();
