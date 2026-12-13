@@ -115,6 +115,9 @@ namespace
         float IntervalStart = 0.0f, IntervalEnd = 0.0f, IntervalMouse = 0.0f;
         int IntervalEdge = 0;
         ImGuiTextFilter ParameterFilter;
+        std::string ParameterNameBeforeEdit;
+        size_t ParameterNameIndex = 0;
+        ImGuiID ParameterNameInput = 0;
         std::string Diagnostic, Status;
     };
 
@@ -554,8 +557,11 @@ namespace
             for (size_t index = 0; index < document.Data.Parameters.size(); ++index)
             {
                 auto& parameter = document.Data.Parameters[index];
+                // 名前を編集中の行だけは、入力途中で検索条件に合わなくなっても表示し続ける。
+                const bool editingName = document.ParameterNameInput && document.ParameterNameIndex == index &&
+                                         ImGui::GetActiveID() == document.ParameterNameInput;
                 if (static_cast<int>(parameter.Scope) != group ||
-                    !document.ParameterFilter.PassFilter(parameter.Name.c_str()))
+                    (!editingName && !document.ParameterFilter.PassFilter(parameter.Name.c_str())))
                 {
                     continue;
                 }
@@ -569,39 +575,31 @@ namespace
                 ImGui::SameLine(0, 4);
                 if (ImGui::TreeNodeEx("Parameter", ImGuiTreeNodeFlags_DefaultOpen, "%s", parameter.Name.c_str()))
                 {
-                    char name[256]{};
+                    char name[257]{};
                     snprintf(name, sizeof(name), "%s", parameter.Name.c_str());
                     ImGui::SetNextItemWidth(-1);
-                    if (ImGui::InputText("##Name", name, sizeof(name)))
+                    const bool nameEdited = ImGui::InputText("##Name", name, sizeof(name));
+                    if (ImGui::IsItemActivated())
                     {
-                        const std::string oldName = parameter.Name;
-                        parameter.Name = name;
-                        auto rename = [&](std::vector<Module>& modules) {
-                            for (auto& module : modules)
-                            {
-                                if (module.ParameterName == oldName)
-                                {
-                                    module.ParameterName = name;
-                                }
-                                if (module.WriteParameter == oldName)
-                                {
-                                    module.WriteParameter = name;
-                                }
-                                for (auto& node : module.Graph.Nodes)
-                                {
-                                    if (node.Name == oldName)
-                                    {
-                                        node.Name = name;
-                                    }
-                                }
-                            }
-                        };
-                        rename(document.Data.Modules);
-                        for (auto& emitter : document.Data.Emitters)
+                        document.ParameterNameBeforeEdit = parameter.Name;
+                        document.ParameterNameIndex = index;
+                        document.ParameterNameInput = ImGui::GetItemID();
+                    }
+                    if (nameEdited && parameter.Name != name)
+                    {
+                        if (RenameParameter(document.Data, index, name))
                         {
-                            rename(emitter.Modules);
+                            changed = true;
                         }
-                        changed = true;
+                        else
+                        {
+                            // 重複名などを一文字ずつ入力しても、直前の接頭辞を名前として残さない。
+                            if (parameter.Name != document.ParameterNameBeforeEdit)
+                            {
+                                changed |= RenameParameter(document.Data, index, document.ParameterNameBeforeEdit);
+                            }
+                            ImGui::SetTooltip("空欄・重複名・予約名は使えません。現在の名前: %s", parameter.Name.c_str());
+                        }
                     }
                     int type = static_cast<int>(parameter.Type);
                     ImGui::SetNextItemWidth(-1);

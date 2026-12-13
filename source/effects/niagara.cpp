@@ -965,6 +965,65 @@ namespace Niagara
         return system;
     }
 
+    bool RenameParameter(System& system, size_t index, const std::string& name)
+    {
+        // 入力途中の空欄は未接続を表す。重複名・組み込み名も他の参照と区別できないので反映しない。
+        if (index >= system.Parameters.size() || name.empty() || name.size() > 256 ||
+            ParticleInputComponents(name) || FindParameter(system, name))
+        {
+            return false;
+        }
+        auto& oldName = system.Parameters[index].Name;
+        // すべての参照で使える名前か確認してから、一括で置き換える。
+        std::vector<std::string*> references;
+        const auto collect = [&](std::vector<Module>& modules) {
+            for (auto& module : modules)
+            {
+                if (module.ParameterName == oldName)
+                {
+                    references.push_back(&module.ParameterName);
+                }
+                if (module.WriteParameter == oldName)
+                {
+                    references.push_back(&module.WriteParameter);
+                }
+                for (auto& node : module.Graph.Nodes)
+                {
+                    if (ParameterNode(node.Kind) && node.Name == oldName)
+                    {
+                        if (module.Kind == ModuleKind::CustomGraph && module.ExecutionStage >= Stage::SystemSpawn &&
+                            name.starts_with("Particles."))
+                        {
+                            return false;
+                        }
+                        references.push_back(&node.Name);
+                    }
+                }
+            }
+            return true;
+        };
+        if (!oldName.empty())
+        {
+            if (!collect(system.Modules))
+            {
+                return false;
+            }
+            for (auto& emitter : system.Emitters)
+            {
+                if (!collect(emitter.Modules))
+                {
+                    return false;
+                }
+            }
+        }
+        for (auto* reference : references)
+        {
+            *reference = name;
+        }
+        oldName = name;
+        return true;
+    }
+
     bool Validate(const System& system, std::string& diagnostic)
     {
         diagnostic.clear();

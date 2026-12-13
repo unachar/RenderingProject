@@ -268,6 +268,7 @@ namespace Niagara
     };
 
     System MakeDefaultSystem();
+    bool RenameParameter(System& system, size_t index, const std::string& name);
     bool Validate(const System& system, std::string& diagnostic);
     bool Load(const std::filesystem::path& path, System& system, std::string& diagnostic);
     bool Save(const std::filesystem::path& path, const System& system, std::string& diagnostic);
