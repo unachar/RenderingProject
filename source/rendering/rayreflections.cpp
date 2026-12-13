@@ -1624,8 +1624,8 @@ bool RayReflections::Execute(ID3D12GraphicsCommandList* commands, ID3D12Resource
     // このフレームの GBuffer が使ったジッターを復元する。
     XMFLOAT4X4 jittered;
     XMStoreFloat4x4(&jittered, projection);
-    jittered._31 = -nrdFrame.Jitter.x * 2 / frame.Width;
-    jittered._32 = nrdFrame.Jitter.y * 2 / frame.Height;
+    SceneDepth::SetProjectionJitter(jittered,
+        {-nrdFrame.Jitter.x * 2 / frame.Width, nrdFrame.Jitter.y * 2 / frame.Height});
     projection = XMLoadFloat4x4(&jittered);
     XMStoreFloat4x4(&constants.InvViewProjection, XMMatrixTranspose(XMMatrixInverse(nullptr, view * projection)));
     XMStoreFloat4x4(&constants.View, XMMatrixTranspose(view));
