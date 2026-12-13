@@ -192,30 +192,43 @@ namespace
                     }
                 }
             }
+            const bool transparent = MaterialSystem::IsTransparentMaterial(material);
+            const MaterialShadowMode resolvedShadowMode = MaterialSystem::ResolveShadowMode(material);
             geometry.IOR = material.IOR;
-            geometry.Transmission = MaterialSystem::IsTransparentMaterial(material) ? material.Transmission : 0.0f;
+            geometry.Transmission = transparent ? material.Transmission : 0.0f;
             geometry.Absorption = material.AbsorptionCoefficient;
             geometry.Thickness = material.Thickness;
             geometry.TransmissionRoughness = material.TransmissionRoughness;
             geometry.Fresnel = material.Fresnel;
-            geometry.Emission = material.RuntimeHandle != 0
-                                    ? XMFLOAT4{material.EmissiveColor.x, material.EmissiveColor.y,
-                                               material.EmissiveColor.z, material.EmissiveIntensity}
-                                    : XMFLOAT4{0, 0, 0, 0};
-            if (material.RuntimeHandle != 0)
+            geometry.UsesAssetMaterial = material.RuntimeHandle != 0;
+            if (geometry.UsesAssetMaterial)
             {
                 ApplyDynamicEmission(geometry, entity, slot);
                 SetMaterialGraph(geometry, entity, material);
             }
-            // ラスタ描画は、マテリアルアセットではプリミティブ頂点色を、従来の頂点色描画では
-            // AssetBaseColor を無視する。その規則を維持する。
-            geometry.UsesAssetMaterial = material.RuntimeHandle != 0;
-            geometry.BaseColor = geometry.UsesAssetMaterial ? material.BaseColor : XMFLOAT4{1, 1, 1, 1};
+            else
+            {
+                geometry.BaseColor = {1, 1, 1, 1};
+                geometry.Emission = {};
+                // ApplyAssetMaterial と同じく、アセットなしの不透明面は頂点色・テクスチャに色を乗算する。
+                // アルファや透過影、動画モニターなどの動的な上書きは従来通り。
+                if (!material.LiveSurfaceOverride && !transparent && material.AssetSurface == MaterialSurface::Opaque &&
+                    material.BaseColor.w >= 0.999f &&
+                    (resolvedShadowMode == MaterialShadowMode::Opaque || resolvedShadowMode == MaterialShadowMode::None))
+                {
+                    geometry.BaseColor = {material.BaseColor.x, material.BaseColor.y, material.BaseColor.z, 1.0f};
+                    // GI の発光体と同じ条件。無効な発光で履歴やレイ用 LOD を変えない。
+                    const auto& color = material.EmissiveColor;
+                    if (material.EmissiveIntensity > 0.0f && (color.x > 0.0f || color.y > 0.0f || color.z > 0.0f))
+                    {
+                        geometry.Emission = {color.x, color.y, color.z, material.EmissiveIntensity};
+                    }
+                }
+            }
             geometry.BaseColor.w *= material.Alpha;
             geometry.Roughness = material.Roughness;
             geometry.Metallic = material.Metallic;
             const bool castsShadow = MaterialSystem::CastsShadow(material);
-            const MaterialShadowMode resolvedShadowMode = MaterialSystem::ResolveShadowMode(material);
             geometry.CastShadow = castsShadow &&
                 (!Raytracing::UsesRaytracedShadows() || resolvedShadowMode == MaterialShadowMode::Opaque);
             geometry.ShadowMode = castsShadow ? static_cast<UINT>(resolvedShadowMode) : 0u;
