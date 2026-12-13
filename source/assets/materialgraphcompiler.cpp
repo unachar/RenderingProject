@@ -105,6 +105,11 @@ namespace
         if (type == Type::Scalar)
         {
             expression.Code = Float(value[0]);
+            // Keep a unary minus separate from a preceding subtraction, even for -0.0f.
+            if (expression.Code.front() == '-')
+            {
+                expression.Code = "(" + expression.Code + ")";
+            }
             return expression;
         }
         expression.Code = HlslType(type) + "(";

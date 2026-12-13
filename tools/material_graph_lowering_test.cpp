@@ -229,5 +229,46 @@ int main()
         Check(shader.Success && linkedShader.Success && shader.Hlsl == linkedShader.Hlsl,
               "Inline ramp colors changed GPU expressions");
     }
-    std::cout << "PASS: Swizzle, bypass, implicit inputs, mixed graphs and ramp colors (CPU / VM / HLSL)\n";
+    {
+        // Subtracting a negative scalar must not form the HLSL decrement token.
+        const auto resolve = [](AssetHandle, MaterialSamplerType) { return -1; };
+        const auto checkSource = [&](const Fixture& f, uint64_t id) {
+            const std::string assignment = " node_" + std::to_string(id) + " = ";
+            for (const auto& shader : {MaterialGraphCompiler::Generate(f.graph),
+                                       MaterialGraphCompiler::GenerateGpu(f.graph, resolve),
+                                       MaterialGraphCompiler::GenerateRuntime(f.graph)})
+            {
+                Check(shader.Success, shader.Error);
+                const auto pos = shader.Hlsl.find(assignment);
+                Check(pos != std::string::npos && shader.Hlsl.find("--", pos) >= shader.Hlsl.find('\n', pos),
+                      "Negative literal merged with subtraction");
+            }
+        };
+
+        Fixture f;
+        const auto remap = f.Add(Kind::RemapValueRange);
+        f.Link(f.Add(Kind::Time), remap);
+        f.Link(remap, f.output, size_t(Pin::Roughness));
+        // Field.material.graph.json, node 130: map [0.3, 0.7] to [-0.03, 0.03].
+        f.graph.FindNode(remap)->PinValues = {0, .3f, .7f, -.03f, .03f};
+        checkSource(f, remap);
+
+        Fixture sub;
+        const auto subtract = sub.Add(Kind::Subtract);
+        sub.Link(sub.Add(Kind::Time), subtract);
+        sub.Link(subtract, sub.output, size_t(Pin::Roughness));
+        for (float rhs : {-.25f, -0.0f})
+        {
+            sub.graph.FindNode(subtract)->PinValues = {0, rhs};
+            checkSource(sub, subtract);
+        }
+
+        Fixture custom;
+        const auto code = custom.Add(Kind::CustomHLSL);
+        custom.graph.FindNode(code)->Custom.Code = "int a = 3; return (float)(--a);";
+        const auto shader = MaterialGraphCompiler::Generate(custom.graph, code);
+        Check(shader.Success && shader.Hlsl.find("(--a)") != std::string::npos, "Custom decrement was rewritten");
+    }
+
+    std::cout << "PASS: Swizzle, bypass, implicit inputs, mixed graphs, ramp colors and signed literals (CPU / VM / HLSL)\n";
 }
