@@ -566,9 +566,25 @@ namespace StaticMeshBake
                 for (size_t index = (*next)++; index < queue->size(); index = (*next)++)
                 {
                     auto& [path, entry] = (*queue)[index];
-                    auto bytes = std::make_shared<std::vector<uint8_t>>();
-                    const bool ok = !Data().Cancel && DirectStorageLoader::ReadWholeFile(path, *bytes, kMaxFileBytes);
-                    entry->Promise.set_value(ok ? bytes : nullptr);
+                    std::shared_ptr<std::vector<uint8_t>> bytes;
+                    try
+                    {
+                        if (!Data().Cancel)
+                        {
+                            bytes = std::make_shared<std::vector<uint8_t>>();
+                            if (!DirectStorageLoader::ReadWholeFile(path, *bytes, kMaxFileBytes))
+                            {
+                                bytes.reset();
+                            }
+                        }
+                    }
+                    catch (...)
+                    {
+                        // Load も Promise を所有するため、ワーカーが例外で抜けると待ち続ける。
+                        // 途中のデータは捨て、通常の先読み失敗と同じく同期読み込みに戻す。
+                        bytes.reset();
+                    }
+                    entry->Promise.set_value(std::move(bytes));
                 }
             }));
         }

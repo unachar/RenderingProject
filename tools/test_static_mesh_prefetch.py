@@ -1,0 +1,117 @@
+"""Run the static bake prefetch and load paths with a fault-injecting reader (C++20)."""
+import os
+from pathlib import Path
+import shutil
+import subprocess
+from tempfile import TemporaryDirectory
+
+
+models = Path(__file__).resolve().parents[1] / "source/models"
+bake = (models / "staticmeshbake.cpp").read_text(encoding="utf-8-sig")
+header = (models / "staticmeshbake.h").read_text(encoding="utf-8-sig")
+
+
+def section(source, start, end):
+    first = source.index(start)
+    return source[first:source.index(end, first)]
+
+
+test = r"""
+#include <algorithm>
+#include <atomic>
+#include <cassert>
+#include <chrono>
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <future>
+#include <memory>
+#include <mutex>
+#include <new>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+using namespace std;
+namespace DirectStorageLoader {
+    const auto caller = this_thread::get_id();
+    atomic<int> failures{4};
+    bool ReadWholeFile(const filesystem::path& path, vector<uint8_t>& bytes, uint64_t) {
+        if (this_thread::get_id() != caller && failures.fetch_sub(1) > 0) {
+            bytes = {255}; // partial bytes must never be published
+            throw bad_alloc();
+        }
+        char c;
+        if (!ifstream(path).get(c)) return false;
+        bytes = {static_cast<uint8_t>(c)};
+        return true;
+    }
+}
+namespace StaticMeshBake {
+    using CpuImporter = int;
+    using Model = uint8_t;
+    auto BakePath(const filesystem::path& source, bool) { return source; }
+    auto ModelPathFromUtf8(const char* p) { return filesystem::path(p); }
+    auto ModelPathToUtf8(const filesystem::path& p) { return p.string(); }
+    bool Deserialize(const vector<uint8_t>& bytes, const filesystem::path&, bool, Model& m) {
+        m = bytes.at(0);
+        return true;
+    }
+""" + section(header, "    struct Statistics", "    Statistics GetStatistics();") + \
+    section(bake, "        constexpr uint64_t kMaxFileBytes", "        constexpr uint64_t kStreamAlignment") + \
+    section(bake, "        struct PrefetchEntry", "        bool WriteBakeFile(") + \
+    section(bake, "    bool Load(const char*", "    void StoreAsync(") + \
+    section(bake, "    void Prefetch(const std::vector", "    void SetCpuImporter(") + \
+    section(bake, "    void Shutdown()", "} // namespace StaticMeshBake") + r"""
+}
+using namespace StaticMeshBake;
+int main() {
+    vector<pair<string, bool>> files;
+    for (int i = 0; i < 12; ++i) {
+        auto name = to_string(i) + ".smbake";
+        ofstream(name).put(char('A' + i));
+        files.emplace_back(name, true);
+    }
+    Prefetch(files); // The first four reads fail; all later jobs still need a worker.
+    for (auto& worker : Data().PrefetchWorkers) worker.wait();
+    assert(Data().Prefetched.size() == files.size());
+    for (const auto& [key, entry] : Data().Prefetched)
+        assert(entry->Future.wait_for(chrono::seconds(0)) == future_status::ready);
+    Model model{};
+    for (int i = 0; i < 12; ++i) {
+        assert(Load(files[i].first.c_str(), true, model));
+        assert(model == 'A' + i);
+    }
+    assert(Data().Stats.PrefetchHits == 8 && Data().Stats.Hits == 12 && Data().Prefetched.empty());
+
+    const auto first = files.front().first;
+    ofstream(first).put('X');
+    Prefetch({files.front()});
+    assert(Load(first.c_str(), true, model) && model == 'X' && Data().Stats.PrefetchHits == 9);
+    Data().Cancel = true;
+    Prefetch({files.front()});
+    assert(Load(first.c_str(), true, model) && model == 'X' && Data().Stats.PrefetchHits == 9);
+    Data().Cancel = false;
+    ofstream(first, ios::trunc).close();
+    Prefetch({files.front()});
+    assert(!Load(first.c_str(), true, model) && Data().Stats.Misses == 1);
+    Prefetch(files);
+    Shutdown();
+    assert(Data().Prefetched.empty() && Data().PrefetchWorkers.empty());
+}
+"""
+
+
+if __name__ == "__main__":
+    compiler = os.environ.get("CXX") or ("cl" if shutil.which("cl") else "c++")
+    with TemporaryDirectory() as tmp:
+        work = Path(tmp)
+        (work / "test.cpp").write_text(test, encoding="utf-8")
+        if Path(compiler).stem.lower() == "cl":
+            flags = ["/nologo", "/std:c++20", "/EHsc", "/utf-8", "/O2"]
+        else:
+            flags = ["-std=c++20", "-O2", "-pthread", "-o", "test.exe"]
+        subprocess.run([compiler, *flags, "test.cpp"], cwd=work, check=True)
+        subprocess.run([str(work / "test.exe")], cwd=work, check=True, timeout=10)
+        print("Static mesh prefetch: worker exceptions, retry, cancel, miss and shutdown passed.")
