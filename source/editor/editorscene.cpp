@@ -294,7 +294,8 @@ namespace
         XMMATRIX ViewProjection{};
         ImVec2 Origin{};
         ImVec2 Size{};
-        XMVECTOR CameraPosition{};
+        XMMATRIX CameraWorld{};
+        bool Orthographic = false;
     };
 
     void DrawGizmoLine(const GizmoViewport& viewport, FXMVECTOR start, FXMVECTOR end, ImU32 color, float thickness)
@@ -366,8 +367,16 @@ namespace
         DrawGizmoCircle(viewport, center, axisY, axisZ, radius, color, thickness);
         DrawGizmoCircle(viewport, center, axisZ, axisX, radius, color, thickness);
 
-        // 輪郭：カメラから球へ引いた接線が触れる円。中心はカメラ側へ r²/d ずれ、半径は r√(d²−r²)/d
-        const XMVECTOR toCamera = XMVectorSubtract(viewport.CameraPosition, center);
+        // 平行投影では視線がすべて平行なので、輪郭は球の中心を通る画面と平行な大円になる。
+        if (viewport.Orthographic)
+        {
+            DrawGizmoCircle(viewport, center, viewport.CameraWorld.r[0], viewport.CameraWorld.r[1], radius,
+                            color, thickness);
+            return;
+        }
+
+        // 透視投影：カメラから球へ引いた接線が触れる円。中心はカメラ側へ r²/d ずれ、半径は r√(d²−r²)/d
+        const XMVECTOR toCamera = XMVectorSubtract(viewport.CameraWorld.r[3], center);
         const float distance = XMVectorGetX(XMVector3Length(toCamera));
         if (distance <= radius * 1.001f)
         {
@@ -572,7 +581,10 @@ namespace
         }
         viewport.ViewProjection = view * projection;
         XMVECTOR determinant{};
-        viewport.CameraPosition = XMMatrixInverse(&determinant, view).r[3];
+        viewport.CameraWorld = XMMatrixInverse(&determinant, view);
+        XMFLOAT4X4 projectionMatrix{};
+        XMStoreFloat4x4(&projectionMatrix, projection);
+        viewport.Orthographic = SceneDepth::IsOrthographic(projectionMatrix);
         const float thickness = gizmos.LineThickness * prefs.UiScale;
 
         draw->PushClipRect(origin, {origin.x + size.x, origin.y + size.y}, true);
