@@ -673,24 +673,30 @@ void PhysicsSystem::SynchronizeRuntimeObjects()
         DestroyBoneRig(entity);
     }
 
-    ComponentManager::ForEach<PhysicsComponent, TransformComponent>(
-        [&](EntityID entity, PhysicsComponent& physics, TransformComponent&) {
-            if (!physics.UsePhysics)
-            {
-                return;
-            }
-            if (physics.UsePhysicsBone && ComponentManager::HasComponent<AnimationModelComponent>(entity))
-            {
-                if (!m_BoneRigs.contains(entity))
+    // With no removals, the validated bodies and rigs are disjoint (UsePhysicsBone)
+    // subsets of the dense physics list. Equal counts leave nothing to create.
+    if (!staleBodies.empty() || !staleRigs.empty() ||
+        m_EntityBodies.size() + m_BoneRigs.size() != ComponentManager::GetDenseEntities<PhysicsComponent>().size())
+    {
+        ComponentManager::ForEach<PhysicsComponent, TransformComponent>(
+            [&](EntityID entity, PhysicsComponent& physics, TransformComponent&) {
+                if (!physics.UsePhysics)
                 {
-                    CreateBoneRig(entity);
+                    return;
                 }
-            }
-            else if (!m_EntityBodies.contains(entity))
-            {
-                CreateEntityBody(entity);
-            }
-        });
+                if (physics.UsePhysicsBone && ComponentManager::HasComponent<AnimationModelComponent>(entity))
+                {
+                    if (!m_BoneRigs.contains(entity))
+                    {
+                        CreateBoneRig(entity);
+                    }
+                }
+                else if (!m_EntityBodies.contains(entity))
+                {
+                    CreateEntityBody(entity);
+                }
+            });
+    }
 
     m_ActiveEngineMask = 0;
     for (const auto& [entity, runtime] : m_EntityBodies)
