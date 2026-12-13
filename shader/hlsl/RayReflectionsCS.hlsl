@@ -616,7 +616,7 @@ float TraceBounceVisibility(float3 position, float3 normal, float3 direction, fl
 #include "NeuralGiVisibility.hlsli"
 
 float3 SampleVisibleReflectionSky(float3 position, float3 normal, float3 direction, float angularFootprint,
-                                  bool includeDiscs)
+                                  bool includeDiscs, bool includeClouds = false)
 {
     // 環境の参照はレイが何にもヒットしなかったことを表す。空を参照する前に、
     // 影の投影を無効に設定した物体も含め、全ての反射形状を検査する。
@@ -635,7 +635,13 @@ float3 SampleVisibleReflectionSky(float3 position, float3 normal, float3 directi
     {
         return 0;
     }
-    return EvaluatePhysicalSkyFast(direction, angularFootprint, includeDiscs);
+    // 雲の散乱光は加算項なので、空の色が 0 でも遮蔽とは限らない。ミス時だけ合成する。
+    float3 sky = EvaluatePhysicalSkyFast(direction, angularFootprint, includeDiscs);
+    if (includeClouds)
+    {
+        return AddReflectionClouds(position, direction, sky);
+    }
+    return sky;
 }
 
 // 鏡面方向の空。SampleVisibleReflectionSky に雲を重ねる。
@@ -643,8 +649,7 @@ float3 SampleVisibleReflectionSky(float3 position, float3 normal, float3 directi
 float3 SampleVisibleReflectionSkyWithClouds(float3 position, float3 normal, float3 direction, float angularFootprint,
                                             bool includeDiscs)
 {
-    return AddReflectionClouds(position, direction,
-                               SampleVisibleReflectionSky(position, normal, direction, angularFootprint, includeDiscs));
+    return SampleVisibleReflectionSky(position, normal, direction, angularFootprint, includeDiscs, true);
 }
 
 // 反射の二次ヒットでの POM。レイ上では画素微分が無いので、1 回の視差オフセット（Offset Limiting）と
