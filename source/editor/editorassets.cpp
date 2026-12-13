@@ -1121,23 +1121,28 @@ void ImGuiManager::DrawAssetBrowserWindow()
         {
             // 矢印 / Home / End：フォーカス移動。Shift で範囲拡張、Ctrl はフォーカスだけ動かす（Ctrl+Space で切り替え）
             const int count = static_cast<int>(entries.size());
-            const int current = indexOf(m_SelectedAssetPath);
+            // 選択位置の検索は一覧を走査するので、相対移動と Ctrl+Space の入力時だけ行う。
+            const auto stepFromFocus = [&](int delta) {
+                const int current = indexOf(m_SelectedAssetPath);
+                return current < 0 ? 0 : std::clamp(current + delta, 0, count - 1);
+            };
             int target = -1;
+            int toggleIndex = -1;
             if (ImGui::IsKeyPressed(ImGuiKey_RightArrow))
             {
-                target = current < 0 ? 0 : (min)(current + 1, count - 1);
+                target = stepFromFocus(1);
             }
             else if (ImGui::IsKeyPressed(ImGuiKey_LeftArrow))
             {
-                target = current < 0 ? 0 : (max)(current - 1, 0);
+                target = stepFromFocus(-1);
             }
             else if (ImGui::IsKeyPressed(ImGuiKey_DownArrow))
             {
-                target = current < 0 ? 0 : (min)(current + columnCount, count - 1);
+                target = stepFromFocus(columnCount);
             }
             else if (ImGui::IsKeyPressed(ImGuiKey_UpArrow))
             {
-                target = current < 0 ? 0 : (max)(current - columnCount, 0);
+                target = stepFromFocus(-columnCount);
             }
             else if (ImGui::IsKeyPressed(ImGuiKey_Home, false))
             {
@@ -1146,6 +1151,10 @@ void ImGuiManager::DrawAssetBrowserWindow()
             else if (ImGui::IsKeyPressed(ImGuiKey_End, false))
             {
                 target = count - 1;
+            }
+            else if (ctrl && ImGui::IsKeyPressed(ImGuiKey_Space, false))
+            {
+                toggleIndex = indexOf(m_SelectedAssetPath);
             }
             if (target >= 0)
             {
@@ -1166,10 +1175,10 @@ void ImGuiManager::DrawAssetBrowserWindow()
                 }
                 keyboardFocusIndex = target;
             }
-            else if (ctrl && ImGui::IsKeyPressed(ImGuiKey_Space, false) && current >= 0)
+            else if (toggleIndex >= 0)
             {
                 // Ctrl+Space：フォーカス項目の選択を切り替え
-                const filesystem::path focus = entries[current].path();
+                const filesystem::path focus = entries[toggleIndex].path();
                 if (IsAssetSelected(focus))
                 {
                     RemoveAssetFromSelection(focus);
