@@ -40,6 +40,7 @@
 #include "mekakure.h"
 #include "livetoonstyle.h"
 #include <type_traits>
+#include <string_view>
 
 static const MaterialComponent& DefaultMaterial()
 {
@@ -194,6 +195,8 @@ const char* GetModelVsPath(EntityID entity)
     return "shader/hlsl/build/modelshaderVS.cso";
 }
 
+static constexpr char kDefaultModelPixelShader[] = "shader/hlsl/build/modelshaderPS.cso";
+
 const char* GetModelPsPath(EntityID entity)
 {
     if (ComponentManager::HasComponent<ShaderComponent>(entity))
@@ -204,7 +207,36 @@ const char* GetModelPsPath(EntityID entity)
             return shader.PsPath.c_str();
         }
     }
-    return "shader/hlsl/build/modelshaderPS.cso";
+    return kDefaultModelPixelShader;
+}
+
+static ID3D12PipelineState* ResolveModelSectionPso(EntityID entity, const MaterialComponent& slotMaterial,
+                                                 bool drawTransparent)
+{
+    ShaderDescription section{};
+    section.vsPath = GetModelVsPath(entity);
+    const char* psPath = GetModelPsPath(entity);
+    // 描画時評価のグラフを持つ不透明マテリアルは、専用ピクセルシェーダー（準備できたら）で描く
+    section.psPath = drawTransparent
+                         ? psPath
+                         : MaterialGraphSpecialization::ResolveDeferredPixelShader(slotMaterial.RuntimeHandle, psPath);
+    section.isModel = true;
+    section.enableAlphaBlend = drawTransparent;
+    if (slotMaterial.AssetCull == MaterialCull::None)
+    {
+        section.cullMode = D3D12_CULL_MODE_NONE;
+    }
+    else if (slotMaterial.AssetCull == MaterialCull::Front)
+    {
+        section.cullMode = D3D12_CULL_MODE_FRONT;
+    }
+
+    // TransparentScene の標準 PS はブレンド時に深度書き込みが必ず無効になる。
+    // 背面カリングなら収集時と同じ既定のキーを使い、現在のシェーダーで再検索する。
+    const bool useBaseKey = drawTransparent && slotMaterial.AssetCull == MaterialCull::Back &&
+                            std::string_view(psPath) == kDefaultModelPixelShader;
+    section.depthWrite = useBaseKey || slotMaterial.AssetDepthWrite;
+    return PsoManager::GetOrCreateGraphicsPso(section);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1451,26 +1483,7 @@ void ModelDrawBackend::Draw(RenderPass renderPass, bool receivingPostProcessOnly
                 }
                 if (slotMaterial.RuntimeHandle != 0)
                 {
-                    ShaderDescription sectionDescription{};
-                    sectionDescription.vsPath = GetModelVsPath(dc.EntityID);
-                    // 描画時評価のグラフを持つ不透明マテリアルは、専用ピクセルシェーダー（準備できたら）で描く
-                    sectionDescription.psPath =
-                        drawTransparent ? GetModelPsPath(dc.EntityID)
-                                        : MaterialGraphSpecialization::ResolveDeferredPixelShader(
-                                              slotMaterial.RuntimeHandle, GetModelPsPath(dc.EntityID));
-                    sectionDescription.isModel = true;
-                    sectionDescription.enableAlphaBlend = drawTransparent;
-                    sectionDescription.cullMode = D3D12_CULL_MODE_BACK;
-                    if (slotMaterial.AssetCull == MaterialCull::None)
-                    {
-                        sectionDescription.cullMode = D3D12_CULL_MODE_NONE;
-                    }
-                    else if (slotMaterial.AssetCull == MaterialCull::Front)
-                    {
-                        sectionDescription.cullMode = D3D12_CULL_MODE_FRONT;
-                    }
-                    sectionDescription.depthWrite = slotMaterial.AssetDepthWrite;
-                    auto* assetPso = PsoManager::GetOrCreateGraphicsPso(sectionDescription);
+                    auto* assetPso = ResolveModelSectionPso(dc.EntityID, slotMaterial, drawTransparent);
                     if (assetPso)
                     {
                         sectionPso = assetPso;
@@ -1842,26 +1855,7 @@ void ModelDrawBackend::Draw(RenderPass renderPass, bool receivingPostProcessOnly
                 }
                 if (slotMaterial.RuntimeHandle != 0)
                 {
-                    ShaderDescription sectionDescription{};
-                    sectionDescription.vsPath = GetModelVsPath(dc.EntityID);
-                    // 描画時評価のグラフを持つ不透明マテリアルは、専用ピクセルシェーダー（準備できたら）で描く
-                    sectionDescription.psPath =
-                        drawTransparent ? GetModelPsPath(dc.EntityID)
-                                        : MaterialGraphSpecialization::ResolveDeferredPixelShader(
-                                              slotMaterial.RuntimeHandle, GetModelPsPath(dc.EntityID));
-                    sectionDescription.isModel = true;
-                    sectionDescription.enableAlphaBlend = drawTransparent;
-                    sectionDescription.cullMode = D3D12_CULL_MODE_BACK;
-                    if (slotMaterial.AssetCull == MaterialCull::None)
-                    {
-                        sectionDescription.cullMode = D3D12_CULL_MODE_NONE;
-                    }
-                    else if (slotMaterial.AssetCull == MaterialCull::Front)
-                    {
-                        sectionDescription.cullMode = D3D12_CULL_MODE_FRONT;
-                    }
-                    sectionDescription.depthWrite = slotMaterial.AssetDepthWrite;
-                    auto* assetPso = PsoManager::GetOrCreateGraphicsPso(sectionDescription);
+                    auto* assetPso = ResolveModelSectionPso(dc.EntityID, slotMaterial, drawTransparent);
                     if (assetPso)
                     {
                         sectionPso = assetPso;
