@@ -54,6 +54,17 @@ namespace SceneFile {
 using namespace SceneFile;
 
 int main() {
+    // Stream output also backs the change baseline and the deterministic scene writer.
+    std::string body;
+    Archive stream(body);
+    std::string value = "日本語\"\\\n\r\t";
+    value.push_back('\0');
+    value += std::string(8192, 'A');
+    std::string empty;
+    stream("k\"x", value);
+    stream("empty", empty);
+    assert(body == R"("k\"x":"日本語\"\\\n\r\t\u0000)" + std::string(8192, 'A') + R"(","empty":"")");
+
     Json::Value record;
     NameComponent name;
     name.Name = "部屋";

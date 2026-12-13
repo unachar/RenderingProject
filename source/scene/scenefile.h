@@ -443,9 +443,29 @@ namespace SceneFile
         {
             std::string& out = *m_Out;
             out.push_back('"');
+            // キーや UTF-8、Base64 など、エスケープ不要の区間はまとめてコピーする。
+            // 一度に長い文字列を追加すると、直後の引用符 1 文字で再確保する場合がある。
+            // 容量を超えるときも、従来の push_back と同じ単位で伸ばす。
+            auto appendRun = [&](const char* begin, size_t count) {
+                while (count)
+                {
+                    const size_t room = out.capacity() - out.size();
+                    const size_t chunk = count > room ? room + 1 : count;
+                    out.append(begin, chunk);
+                    begin += chunk;
+                    count -= chunk;
+                }
+            };
+            size_t first = 0;
             for (size_t i = 0; i < length; ++i)
             {
                 const unsigned char c = static_cast<unsigned char>(text[i]);
+                if (c >= 0x20 && c != '"' && c != '\\')
+                {
+                    continue;
+                }
+                appendRun(text + first, i - first);
+                first = i + 1;
                 switch (c)
                 {
                     case '"':
@@ -464,18 +484,14 @@ namespace SceneFile
                         out.append("\\t");
                         break;
                     default:
-                        if (c < 0x20)
-                        {
-                            char buffer[8];
-                            const int written = snprintf(buffer, sizeof(buffer), "\\u%04x", c);
-                            out.append(buffer, static_cast<size_t>(written));
-                        }
-                        else
-                        {
-                            out.push_back(static_cast<char>(c)); // UTF-8 はそのまま
-                        }
+                    {
+                        char buffer[8];
+                        const int written = snprintf(buffer, sizeof(buffer), "\\u%04x", c);
+                        out.append(buffer, static_cast<size_t>(written));
+                    }
                 }
             }
+            appendRun(text + first, length - first);
             out.push_back('"');
         }
 
