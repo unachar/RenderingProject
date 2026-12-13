@@ -68,7 +68,12 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID, uint groupIndex : SV_Gro
             const float scaleXSq = dot(instance.World[0].xyz, instance.World[0].xyz);
             const float scaleYSq = dot(instance.World[1].xyz, instance.World[1].xyz);
             const float scaleZSq = dot(instance.World[2].xyz, instance.World[2].xyz);
-            const float maxScaleSq = max(scaleXSq, max(scaleYSq, scaleZSq));
+            // 親の非一様スケールと子の回転で軸が直交しない場合、最大軸長だけでは球が小さくなる。
+            // Gram 行列の最大絶対行和で伸び率の二乗を上から抑える。直交時は従来の値と一致する。
+            const float xy = abs(dot(instance.World[0].xyz, instance.World[1].xyz));
+            const float xz = abs(dot(instance.World[0].xyz, instance.World[2].xyz));
+            const float yz = abs(dot(instance.World[1].xyz, instance.World[2].xyz));
+            const float maxScaleSq = max(scaleXSq + xy + xz, max(scaleYSq + xy + yz, scaleZSq + xz + yz));
             const float worldRadius = sqrt(dot(instance.LocalExtents.xyz, instance.LocalExtents.xyz) * maxScaleSq);
             const float4 worldCenter4 = float4(worldCenter, 1.0f);
             const float negativeRadius = -worldRadius;
