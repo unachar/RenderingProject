@@ -152,4 +152,5 @@ class RenderGraph
     vector<uint32_t> m_ExecutionOrder;
     string m_LastError;
     bool m_IsCompiled = false;
+    uint32_t m_MaxPassUsages = 0;
 };

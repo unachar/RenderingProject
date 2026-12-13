@@ -1,6 +1,8 @@
 #include "pch.h"
 #include "rendergraph.h"
 
+#include <algorithm>
+#include <memory>
 #include <numeric>
 
 namespace
@@ -176,12 +178,14 @@ bool RenderGraph::Compile()
     }
 
     m_ExecutionOrder.clear();
-    for (auto& pass : m_Passes)
+    m_MaxPassUsages = 0;
+    for (const auto& pass : m_Passes)
     {
         if (!pass.Execute)
         {
             return Fail("RenderGraph pass '" + pass.Name + "' has no execute callback.");
         }
+        m_MaxPassUsages = (std::max)(m_MaxPassUsages, static_cast<uint32_t>(pass.Usages.size()));
     }
 
     // AddUsage validates handles and merges duplicate uses within a pass.
@@ -201,29 +205,45 @@ bool RenderGraph::Execute(ID3D12GraphicsCommandList* commandList)
         return Fail("RenderGraph::Execute called before a successful Compile.");
     }
 
-    bool needsCommandList = false;
-    for (const ResourceRecord& resource : m_Resources)
+    if (!commandList)
     {
-        needsCommandList = needsCommandList || (resource.Resource != nullptr && resource.AutomaticBarriers);
-    }
-    if (needsCommandList && !commandList)
-    {
-        return Fail("RenderGraph automatic barriers require a command list.");
+        for (const ResourceRecord& resource : m_Resources)
+        {
+            if (resource.Resource && resource.AutomaticBarriers)
+            {
+                return Fail("RenderGraph automatic barriers require a command list.");
+            }
+        }
     }
 
     struct ResourceState
     {
         D3D12_RESOURCE_STATES State;
-        bool PreviousUav = false;
-        bool PreviousWrite = false;
+        bool PreviousUav;
+        bool PreviousWrite;
     };
-    vector<ResourceState> states;
-    states.reserve(m_Resources.size());
-    for (const auto& resource : m_Resources)
+
+    // Keep state local to each Execute, including reentrant calls. Spill only larger graphs.
+    constexpr size_t InlineResources = 16;
+    ResourceState localStates[InlineResources];
+    std::unique_ptr<ResourceState[]> extraStates;
+    if (m_Resources.size() > InlineResources)
     {
-        states.push_back({resource.InitialState});
+        extraStates = std::make_unique_for_overwrite<ResourceState[]>(m_Resources.size());
     }
+    auto* states = extraStates ? extraStates.get() : localStates;
+    uint32_t automaticCount = 0;
+    for (size_t i = 0; i < m_Resources.size(); ++i)
+    {
+        const auto& resource = m_Resources[i];
+        states[i] = {resource.InitialState, false, false};
+        automaticCount += resource.Resource != nullptr && resource.AutomaticBarriers;
+    }
+
+    // Merged uses generate at most one barrier per automatic resource in a pass.
+    // This is a reserve hint only: the final batch can span several passes.
     vector<D3D12_RESOURCE_BARRIER> barriers;
+    barriers.reserve((std::min)(automaticCount, m_MaxPassUsages));
 
     for (const uint32_t passIndex : m_ExecutionOrder)
     {
@@ -240,7 +260,6 @@ bool RenderGraph::Execute(ID3D12GraphicsCommandList* commandList)
             }
         }
         barriers.clear();
-        barriers.reserve(pass.Usages.size());
 
         for (const Usage& usage : pass.Usages)
         {
@@ -300,6 +319,7 @@ void RenderGraph::Reset()
     m_Resources.clear();
     m_Passes.clear();
     m_ExecutionOrder.clear();
+    m_MaxPassUsages = 0;
     m_LastError.clear();
     m_IsCompiled = false;
 }
