@@ -13,6 +13,7 @@ class RayReflections
         UINT Height = 0;
         UINT Sequence = 0;
         bool Checkerboard = false;
+        bool ResultReady = false; // All columns are defined: raw full resolution or a completed NRD compose.
     };
 
     static SamplingLayout GetReflectionSamplingLayout();

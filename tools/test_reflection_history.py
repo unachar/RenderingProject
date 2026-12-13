@@ -23,6 +23,32 @@ def test_mode_policy():
     assert re.search(r'if \(adaptive\)\s*\{[^{}]+bind\(g_AdaptiveCapture', source)
 
 
+def test_result_coverage():
+    # A full-width allocation can contain packed samples, so recreating the
+    # denoiser and accepting it for dispatch must use the same layout check.
+    source = (ROOT / 'source/rendering/rayreflections.cpp').read_text(encoding='utf-8')
+    caller = (ROOT / 'source/rendering/raytracing.cpp').read_text(encoding='utf-8')
+    setup = source.index('bool RayReflections::Execute(')
+    trace = source.index('traceProfile.Finish();', setup)
+    gi = source.index('if (RendererSettings::GetRealtimeGiEnabled())', trace)
+    resolve = source[trace:gi]
+    assert 'g_ReflectionSampling = {};' in source[setup:trace]
+    assert 'g_DenoiserCheckerboard == g_ReflectionCheckerboard' in resolve
+    assert 'if (!matchesLayout())' in resolve
+    assert 'filtered = matchesLayout() && g_Denoiser->Execute(' in resolve
+    assert 'g_Denoiser->GetDispatchCount() != 0' in resolve
+
+    # Raw full resolution is a usable fallback, but skipped columns must not
+    # reach either a deferred reader or capture until composition fills them.
+    raw = resolve.index('g_ReflectionSampling.ResultReady = !g_ReflectionCheckerboard;')
+    compose = resolve.index('bind(g_Compose.Get());')
+    assert raw < resolve.index('if (filtered)') < compose < resolve.index('g_ReflectionSampling.ResultReady = true;')
+    assert 'return g_ReflectionSampling.ResultReady ? g_Frames[g_LastFrame].Result.Get() : nullptr;' in source
+    assert re.search(r'g_ReflectionsActive = radianceReady && ReflectionsRequested\(\) &&\s*'
+                     r'RayReflections::GetReflectionSamplingLayout\(\).ResultReady;', caller)
+    assert 'g_GiActive = radianceReady && RendererSettings::GetRealtimeGiEnabled() && RayReflections::IsGiActive();' in caller
+
+
 def test_raw_capture():
     # Both dispatch paths must finish before capturing RGB and signed hit distance.
     # OptiX and NRD overwrite the result with display radiance.
@@ -93,6 +119,7 @@ static uint4 ReflectionExtent, ReSTIRState;
 
 if __name__ == '__main__':
     test_mode_policy()
+    test_result_coverage()
     test_raw_capture()
     test_guide_capture()
     test_checkerboard_coverage()

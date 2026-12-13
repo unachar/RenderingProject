@@ -1254,6 +1254,7 @@ void RayReflections::Shutdown()
     g_Device.Reset();
     g_EngineHeap.Reset();
     g_Width = g_Height = g_Dispatches = 0;
+    g_ReflectionSampling = {};
     g_HistoryValid = false;
 }
 
@@ -1291,6 +1292,7 @@ void RayReflections::ReleaseInactiveResources()
     {
         g_Shared.Noisy.Reset();
         g_Shared.Result.Reset();
+        g_ReflectionSampling = {};
         g_HistoryValid = false;
     }
     if (releaseGi)
@@ -1367,6 +1369,7 @@ bool RayReflections::Execute(ID3D12GraphicsCommandList* commands, ID3D12Resource
 {
     RenderProfiler::ScopedEvent preparationProfile("DXR Radiance Setup", commands);
     g_Dispatches = 0;
+    g_ReflectionSampling = {};
     g_OptixGiActive = g_OptixReflectionActive = false;
     g_GiActive = false;
     if (ArePipelinesPending())
@@ -2162,6 +2165,9 @@ bool RayReflections::Execute(ID3D12GraphicsCommandList* commands, ID3D12Resource
                            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, g_AdaptiveRadiance.Get(),
                            D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
         }
+        // A full trace is displayable even without denoising. A checkerboard
+        // trace leaves the other columns untouched in the shared result.
+        g_ReflectionSampling.ResultReady = !g_ReflectionCheckerboard;
         // NRD は独自ヒープを所有し、これら4入力の状態を復元する。
         if (useOptix)
         {
@@ -2177,8 +2183,13 @@ bool RayReflections::Execute(ID3D12GraphicsCommandList* commands, ID3D12Resource
         }
         else if (denoise && NrdDenoiser::IsCompiled() && guides[0] && guides[1] && guides[2])
         {
-            if (!g_Denoiser || g_Width != frame.Width || g_Height != frame.Height ||
-                g_DenoiserCheckerboard != g_ReflectionCheckerboard)
+            // Allocation can fail while the old denoiser is still live. Its
+            // extent alone cannot distinguish packed from full-width input.
+            const auto matchesLayout = [&frame] {
+                return g_Denoiser && g_Width == frame.Width && g_Height == frame.Height &&
+                       g_DenoiserCheckerboard == g_ReflectionCheckerboard;
+            };
+            if (!matchesLayout())
             {
                 if (GraphicsDevice::WaitForGpuIdle())
                 {
@@ -2202,8 +2213,8 @@ bool RayReflections::Execute(ID3D12GraphicsCommandList* commands, ID3D12Resource
             bool filtered = false;
             {
                 RenderProfiler::ScopedEvent denoiseProfile("DXR Reflections Denoise", commands);
-                filtered = g_Denoiser && g_Width == frame.Width && g_Height == frame.Height &&
-                           g_Denoiser->Execute(commands, inputs, temporalFrame);
+                filtered = matchesLayout() && g_Denoiser->Execute(commands, inputs, temporalFrame) &&
+                           g_Denoiser->GetDispatchCount() != 0;
                 commonBound = false;
             }
             if (filtered)
@@ -2220,6 +2231,7 @@ bool RayReflections::Execute(ID3D12GraphicsCommandList* commands, ID3D12Resource
                                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
                 g_Dispatches = g_Denoiser->GetDispatchCount();
+                g_ReflectionSampling.ResultReady = true;
                 g_HistoryValid = true;
             }
             else
@@ -2490,7 +2502,7 @@ bool RayReflections::DidRestartHistory()
 
 ID3D12Resource* RayReflections::GetResultResource()
 {
-    return g_Frames[g_LastFrame].Result.Get();
+    return g_ReflectionSampling.ResultReady ? g_Frames[g_LastFrame].Result.Get() : nullptr;
 }
 
 ID3D12Resource* RayReflections::GetNoisyResource()

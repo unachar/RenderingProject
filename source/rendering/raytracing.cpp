@@ -3567,7 +3567,8 @@ void Raytracing::Execute(ID3D12GraphicsCommandList* commandList, ID3D12Resource*
         RenderProfiler::ScopedEvent reflectionProfile("DXR Radiance (Reflections / GI)", commandList);
         const bool radianceReady = RayReflections::Execute(commandList, frame.TopLevel.Get(), frame.SceneGeometry,
                                                            nrdFrame, frame.Guides, g_Settings.Denoise);
-        g_ReflectionsActive = radianceReady && ReflectionsRequested();
+        g_ReflectionsActive = radianceReady && ReflectionsRequested() &&
+                              RayReflections::GetReflectionSamplingLayout().ResultReady;
         g_GiActive = radianceReady && RendererSettings::GetRealtimeGiEnabled() && RayReflections::IsGiActive();
     }
     if (g_ReflectionsActive || g_GiActive)
