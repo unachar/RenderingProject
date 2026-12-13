@@ -33,6 +33,7 @@
 #include <cmath>
 #include <optional>
 #include <limits>
+#include <type_traits>
 #include <climits>
 #include "frameconstants.h"
 #include "materialbindings.h"
@@ -1610,18 +1611,23 @@ void LightingResources::UpdateLightConstantBuffer(float deferredLightStrength)
 
     profileStep.emplace("Lights: Collect / Sort", profileList);
 
+    // この更新中は ECS のライト構成は変わらない。パス文字列を含む LightComponent 自体は
+    // コピー・ソートせず、転送時に Entity から参照する。距離フェードは候補の強度だけに適用する。
     struct VisibleLightCandidate
     {
         EntityID Entity = g_kINVALID_ENTITY;
-        LightComponent Light{};
         XMFLOAT3 Position{};
         UINT MinTileX = 0;
         UINT MinTileY = 0;
         UINT MaxTileX = 0;
         UINT MaxTileY = 0;
         float Score = 0.0f;
+        float Intensity = 0.0f;
+        LightRenderMode RenderMode = LightRenderMode::Physical;
         bool Directional = false;
+        bool AffectsVolumetrics = false;
     };
+    static_assert(std::is_trivially_copyable_v<VisibleLightCandidate>);
 
     g_LightGridStats = {};
     const UINT sceneWidth = max(m_SceneWidth, 1u);
@@ -1783,8 +1789,9 @@ void LightingResources::UpdateLightConstantBuffer(float deferredLightStrength)
         }
         VisibleLightCandidate candidate{};
         candidate.Entity = entity;
-        candidate.Light = light;
-        candidate.Light.Intensity *= cullWeight;
+        candidate.Intensity = light.Intensity * cullWeight;
+        candidate.RenderMode = light.RenderMode;
+        candidate.AffectsVolumetrics = light.AffectsVolumetrics;
         candidate.Position = transform.Position;
         candidate.Directional = light.Type == LightType::Directional;
         if (!calculateTileBounds(light, transform.Position, candidate.MinTileX, candidate.MinTileY, candidate.MaxTileX,
@@ -1811,17 +1818,17 @@ void LightingResources::UpdateLightConstantBuffer(float deferredLightStrength)
 
     // 比較の最後でEntityを使うため順序は一意。stable_sortは不要。
     sort(candidates.begin(), candidates.end(), [](const VisibleLightCandidate& lhs, const VisibleLightCandidate& rhs) {
-        if (lhs.Light.RenderMode != rhs.Light.RenderMode)
+        if (lhs.RenderMode != rhs.RenderMode)
         {
-            return lhs.Light.RenderMode == LightRenderMode::Physical;
+            return lhs.RenderMode == LightRenderMode::Physical;
         }
         if (lhs.Directional != rhs.Directional)
         {
             return lhs.Directional;
         }
-        if (lhs.Light.AffectsVolumetrics != rhs.Light.AffectsVolumetrics)
+        if (lhs.AffectsVolumetrics != rhs.AffectsVolumetrics)
         {
-            return lhs.Light.AffectsVolumetrics;
+            return lhs.AffectsVolumetrics;
         }
         if (fabsf(lhs.Score - rhs.Score) > 0.000001f)
         {
@@ -1848,12 +1855,12 @@ void LightingResources::UpdateLightConstantBuffer(float deferredLightStrength)
         {
             for (const VisibleLightCandidate& candidate : candidates)
             {
-                const LightComponent& light = candidate.Light;
+                const auto& light = ComponentManager::GetComponentUnchecked<LightComponent>(candidate.Entity);
                 const bool local =
                     light.Type == LightType::Point || light.Type == LightType::Spot || light.Type == LightType::Rect;
                 // チャンネル限定のライトはグリッド（チャンネル判定なし）に入れず、通常のライトループで評価する
                 if (!local || !light.AllowMegaLights || !light.AffectsOpaque || (light.LightingChannels & 3) != 3 ||
-                    light.RenderMode != LightRenderMode::Physical || light.Intensity <= 0.0f ||
+                    light.RenderMode != LightRenderMode::Physical || candidate.Intensity <= 0.0f ||
                     candidate.Entity >= g_kMAX_ENTITIES || FindShadowLightIndex(candidate.Entity) >= 0)
                 {
                     continue;
@@ -1865,7 +1872,7 @@ void LightingResources::UpdateLightConstantBuffer(float deferredLightStrength)
                                                  static_cast<float>(light.Type));
                 gpuLight.DirectionRange = XMFLOAT4(direction.x, direction.y, direction.z, light.Range);
                 gpuLight.Color =
-                    XMFLOAT4(light.Color.x, light.Color.y, light.Color.z, deferredLightStrength * light.Intensity);
+                    XMFLOAT4(light.Color.x, light.Color.y, light.Color.z, deferredLightStrength * candidate.Intensity);
                 gpuLight.Extra = PackLightExtra(light);
                 const float sourceRadius = GetShadowSourceRadius(light);
                 // x：bit0 影を落とす / bit1 Forward（半透明）に影響（M7）
@@ -1894,8 +1901,8 @@ void LightingResources::UpdateLightConstantBuffer(float deferredLightStrength)
                 }
                 const uint32_t entityKey = static_cast<uint32_t>(candidate.Entity);
                 memcpy(&gpuLight.Flags.z, &entityKey,
-                       sizeof(entityKey));                     // M4：可視ライトハッシュのキー（フレーム間で不変）
-                gpuLight.Flags.w = max(light.Intensity, 0.0f); // M6：フォグ用（ディファードの強度係数を掛けない強度）
+                       sizeof(entityKey));                         // M4：可視ライトハッシュのキー（フレーム間で不変）
+                gpuLight.Flags.w = max(candidate.Intensity, 0.0f); // M6：フォグ用（ディファードの強度係数を掛けない強度）
                 if (!MegaLights::AddLight(candidate.Entity, gpuLight))
                 {
                     continue;
@@ -1926,14 +1933,14 @@ void LightingResources::UpdateLightConstantBuffer(float deferredLightStrength)
     {
         // 負荷削減：グリッドに載っていて、見えている面に届かない（GPU 判定）ライトは定数バッファの枠を使わない
         // （グリッドは毎フレーム全ライトで作り直すので、見えるようになれば次の読み戻しで戻る）
-        if (RenderCulling::GetSettings().LightOcclusionCulling && !candidate.Light.AffectsVolumetrics &&
+        if (RenderCulling::GetSettings().LightOcclusionCulling && !candidate.AffectsVolumetrics &&
             candidate.Entity < g_kMAX_ENTITIES && megaLightEntities[candidate.Entity] != 0 &&
             MegaLights::IsLightOccluded(candidate.Entity))
         {
             ++occludedSkipped;
             continue;
         }
-        if (candidate.Light.RenderMode == LightRenderMode::Physical)
+        if (candidate.RenderMode == LightRenderMode::Physical)
         {
             if (selectedPhysicalLights >= screenLightBudget)
             {
@@ -1965,10 +1972,10 @@ void LightingResources::UpdateLightConstantBuffer(float deferredLightStrength)
     for (UINT lightIndex = 0; lightIndex < lightCount; ++lightIndex)
     {
         const VisibleLightCandidate& candidate = selectedCandidates[lightIndex];
-        const LightComponent& light = candidate.Light;
+        const auto& light = ComponentManager::GetComponentUnchecked<LightComponent>(candidate.Entity);
         const XMFLOAT3 direction = NormalizeFloat3(light.Direction, {0.0f, 1.0f, -1.0f});
         XMFLOAT4 color = light.Color;
-        color.w = deferredLightStrength * light.Intensity;
+        color.w = deferredLightStrength * candidate.Intensity;
 
         constants.LightDirections[lightIndex] = XMFLOAT4(direction.x, direction.y, direction.z, light.Range);
         constants.LightColors[lightIndex] = color;

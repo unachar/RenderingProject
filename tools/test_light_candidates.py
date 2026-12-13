@@ -1,0 +1,134 @@
+"""Exercise Forward+/Deferred candidate ranking and intensity packing without a graphics device.
+Run: python tools/test_light_candidates.py (VS x64 developer prompt or C++20 compiler on PATH).
+"""
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1] / "source"
+
+
+def fixture():
+    def read(name):
+        return (ROOT / name).read_text(encoding="utf-8-sig")
+
+    def section(text, start, stop):
+        first = text.index(start)
+        return text[first:text.index(stop, first)]
+
+    lights = read("rendering/lightingresources.cpp")
+    body = lights[lights.index("    struct VisibleLightCandidate"):]
+    code = HARNESS
+    for key, value in {
+        "@ENUMS@": section(read("scene/light.h"), "enum class LightType", "class Light\n"),
+        "@LIGHT@": section(read("ecs/componentmanager.h"), "struct LightComponent\n", "struct SunComponent"),
+        "@GPU@": section(read("rendering/megalights.h"), "    struct GpuLight", "    static_assert(sizeof(GpuLight)"),
+        "@CANDIDATE@": section(body, "    struct VisibleLightCandidate", "    g_LightGridStats = {};"),
+        "@COLLECT@": section(body, "        VisibleLightCandidate candidate{};", '    profileStep.emplace("Lights: MegaLights'),
+        "@UPLOAD@": section(body, "            for (const VisibleLightCandidate& candidate : candidates)",
+                            "                if (!MegaLights::AddLight("),
+        "@CB@": section(body, "    for (UINT lightIndex = 0;", "        if (!suns.empty()"),
+    }.items():
+        code = code.replace(key, value)
+    return code
+
+
+HARNESS = r"""
+#include <algorithm>
+#include <array>
+#include <cassert>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <string>
+#include <type_traits>
+#include <unordered_map>
+#include <vector>
+using namespace std;
+using UINT = unsigned;
+using EntityID = UINT;
+constexpr UINT g_kMAX_ENTITIES = 16384, g_kINVALID_ENTITY = ~0u;
+constexpr float XM_PI = 3.14159265f;
+struct XMFLOAT3 { float x, y, z; };
+struct XMFLOAT4 { float x, y, z, w; };
+@ENUMS@
+@LIGHT@
+namespace MegaLights { @GPU@ }
+namespace FrameConstants { constexpr int g_kTEXTURE_SRV_START_INDEX = 1, g_kMAX_SRVS = 512; }
+namespace TextureManager { int LoadTexture(const char*) { return 8; } }
+namespace ComponentManager {
+    array<LightComponent, 7> lights;
+    template<class T> const T& GetComponentUnchecked(EntityID entity) { return lights.at(entity); }
+}
+XMFLOAT3 NormalizeFloat3(XMFLOAT3 d, XMFLOAT3) { return d; }
+int FindShadowLightIndex(EntityID) { return -1; }
+float GetShadowSourceRadius(const LightComponent&) { return 0; }
+XMFLOAT4 GetIesProfileParameters(const LightComponent&) { return {}; }
+
+int main()
+{
+    @CANDIDATE@
+    constexpr UINT tileCountX = 1, tileCountY = 1;
+    constexpr float deferredLightStrength = 1.5f;
+    constexpr float authored[] = {8, 3, 1, 0, 2, 9, 8};
+    constexpr float weights[] = {.125f, 1, 1, 1, .5f, 1, .5f};
+    auto calculateTileBounds = [](auto&&...) { return true; };
+    struct { UINT OnScreenLights{}, VolumetricLights{}, ShadowedLights{}; } g_LightGridStats;
+    vector<VisibleLightCandidate> candidates;
+    auto& lights = ComponentManager::lights;
+    lights[2].Type = LightType::Directional;
+    lights[4].AffectsVolumetrics = true;
+    lights[4].AreaTexturePath = "asset/lighting/area_texture.dds";
+    lights[5].RenderMode = LightRenderMode::Decal;
+    for (EntityID entity : {6u, 5u, 4u, 3u, 2u, 1u, 0u})
+    {
+        auto& light = lights.at(entity);
+        if (entity != 2)
+            light.Type = entity == 4 ? LightType::Rect : LightType::Point;
+        light.Intensity = authored[entity];
+        light.IesProfilePath = "asset/lighting/photometric_profile.ies";
+        struct { XMFLOAT3 Position; } transform{{float(entity), 0, 4}};
+        const float cullWeight = weights[entity];
+        @COLLECT@
+    // Physical first, then directional, volume, authored score (not faded), entity tie breaker.
+    const vector<EntityID> order{2, 4, 0, 6, 1, 3, 5};
+    assert(candidates.size() == order.size());
+    vector<EntityID> uploaded;
+    @UPLOAD@
+        const EntityID id = candidate.Entity;
+        uploaded.push_back(id);
+        assert(gpuLight.PositionType.x == float(id));
+        assert(gpuLight.Color.w == deferredLightStrength * authored[id] * weights[id]);
+        assert(gpuLight.Flags.w == authored[id] * weights[id]);  // fog excludes deferred strength
+    }
+    assert((uploaded == vector<EntityID>{4, 0, 6, 1}));
+    const auto& selectedCandidates = candidates;
+    const UINT lightCount = static_cast<UINT>(selectedCandidates.size());
+    struct { XMFLOAT4 LightDirections[7], LightColors[7]; } constants;
+    @CB@
+        const EntityID id = order.at(lightIndex);
+        assert(candidate.Entity == id);
+        assert(constants.LightColors[lightIndex].w == deferredLightStrength * authored[id] * weights[id]);
+        assert(lights[id].Intensity == authored[id]);
+    }
+    // An owning component (three string paths) would reintroduce per-frame copies.
+    return is_trivially_copyable_v<VisibleLightCandidate> ? 0 : 1;
+}
+"""
+
+
+def test_light_candidates():
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        (root / "test.cpp").write_text(fixture(), encoding="utf-8")
+        if os.name == "nt":
+            command = ["cl", "/nologo", "/std:c++20", "/EHsc", "/utf-8", "test.cpp", "/Fetest.exe"]
+        else:
+            command = [os.environ.get("CXX", "c++"), "-std=c++20", "-O2", "test.cpp", "-o", "test.exe"]
+        subprocess.run(command, cwd=root, check=True)
+        subprocess.run([root / "test.exe"], cwd=root, check=True)
+
+
+if __name__ == "__main__":
+    test_light_candidates()
