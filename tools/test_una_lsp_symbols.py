@@ -137,6 +137,40 @@ void Check() { Debug::Log("Flash"); /* Flash */ Position = transform.Position; }
     checks.append((request("documentSymbol"), ("names",), ["OnStart", "Flash"]))
     close_source()
 
+    # A component type, namespace and user variable may all be named Physics.
+    source = """int Physics;
+int AddComponent;
+Physics body;
+void OnStart() {
+    /*移動🚀*/ body = AddComponent<Physics>();
+    float3 gravity = Physics::GetGravity();
+    Physics = AddComponent;
+}
+void OnCollisionEnter(Entity other) {
+    if (other.HasComponent<Physics>()) {
+        auto rb = other. /*衝突*/ GetComponent < PhysicsComponent > ();
+    }
+}
+""".replace("\n", "\r\n")
+    open_source()
+    for marker, name, signature in (
+        ("|Physics body", "Physics", "Component Type Physics"),
+        ("body = |AddComponent", "AddComponent", "Physics AddComponent<Physics>()"),
+        ("AddComponent<|Physics", "Physics", "Component Type Physics"),
+        ("other.|HasComponent", "HasComponent", "bool Entity::HasComponent<Physics>()"),
+        ("/*衝突*/ |GetComponent", "GetComponent", "Physics Entity::GetComponent<PhysicsComponent>()"),
+        ("< |PhysicsComponent", "PhysicsComponent", "Component Type Physics"),
+        ("|Physics::", "Physics", "Namespace Physics"),
+        ("Physics::|GetGravity", "GetGravity", "float3 Physics::GetGravity()"),
+    ):
+        definition(marker)
+        hover = request("hover", marker)
+        checks += [(hover, ("signature",), signature), (hover, ("range",), span(source, marker, name))]
+    definition("|Physics = AddComponent", "int |Physics", "Physics")
+    definition("= |AddComponent;", "int |AddComponent", "AddComponent")
+    checks.append((request("hover", "|Physics = AddComponent"), ("signature",), "int Physics"))
+    close_source()
+
     packets += [packet("shutdown", None, id="stop"), packet("exit", None)]
     stream = io.BytesIO(subprocess.check_output([server], input=b"".join(packets), timeout=30))
     results = {}
@@ -150,7 +184,7 @@ void Check() { Debug::Log("Flash"); /* Flash */ Position = transform.Position; }
             assert message["params"] == {"uri": URI, "diagnostics": []}, message
         else:
             results[message["id"]] = message["result"]
-    assert notifications == 7, notifications
+    assert notifications == 9, notifications
     for index, path, expected in checks:
         actual = results[index]
         if path == ("names",):

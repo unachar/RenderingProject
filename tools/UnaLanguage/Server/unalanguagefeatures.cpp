@@ -180,6 +180,61 @@ namespace UnaLanguage
             return false;
         }
 
+        bool IsComponentQuery(const std::string& name)
+        {
+            return name == "GetComponent" || name == "HasComponent" || name == "AddComponent";
+        }
+
+        // Physics は型名にも名前空間にもなる。宣言とコンポーネント照会は字句で見分け、
+        // 同名の変数にホバー・定義ジャンプしない。空白とコメント、型の別名にも対応する。
+        struct ComponentReference
+        {
+            Una::ValueType Type = Una::ValueType::Void;
+            std::string Argument; // 照会関数の場合だけ、ソースに書かれた型名を保持
+            bool IsMember = false;
+        };
+
+        ComponentReference FindComponentReference(const std::string& text, const WordSpan& word)
+        {
+            Una::ValueType type = Una::ValueType::Void;
+            const bool query = IsComponentQuery(word.Text);
+            if (!query && !Una::TryParseComponentType(word.Text, type))
+            {
+                return {};
+            }
+
+            const auto tokens = Tokenize(text, false);
+            const auto use = std::ranges::lower_bound(tokens, word.Start, {}, &Una::Token::StartOffset);
+            if (use == tokens.end() || use->StartOffset != word.Start || use->Kind != Una::TokenKind::Identifier)
+            {
+                return {};
+            }
+
+            using Kind = Una::TokenKind;
+            size_t i = static_cast<size_t>(use - tokens.begin());
+            if (!query)
+            {
+                if (i + 1 < tokens.size() && tokens[i + 1].Kind == Kind::Identifier)
+                {
+                    return {type, {}, false}; // 型名 変数名 / 関数名 / 引数名
+                }
+                if (i < 2 || tokens[i - 2].Kind != Kind::Identifier || !IsComponentQuery(tokens[i - 2].Text))
+                {
+                    return {};
+                }
+                i -= 2;
+            }
+
+            if (i + 4 >= tokens.size() || tokens[i + 1].Kind != Kind::Less ||
+                tokens[i + 2].Kind != Kind::Identifier || tokens[i + 3].Kind != Kind::Greater ||
+                tokens[i + 4].Kind != Kind::LParen || !Una::TryParseComponentType(tokens[i + 2].Text, type))
+            {
+                return {};
+            }
+            return {type, query ? tokens[i + 2].Text : std::string{},
+                    query && i > 0 && tokens[i - 1].Kind == Kind::Dot};
+        }
+
         std::string IdentifierBefore(const std::string& text, size_t endOffset)
         {
             size_t start = endOffset;
@@ -857,7 +912,7 @@ namespace UnaLanguage
         else if (wordStart > 0 && text[wordStart - 1] == '<')
         {
             const std::string functionName = IdentifierBefore(text, wordStart - 1);
-            if (functionName == "GetComponent" || functionName == "HasComponent" || functionName == "AddComponent")
+            if (IsComponentQuery(functionName))
             {
                 context = CompletionContext::ComponentTemplateArgument;
                 for (auto component : Una::ApiCatalog::GetComponentTypeCompletions())
@@ -931,6 +986,31 @@ namespace UnaLanguage
         if (!FindWordAt(text, cursor, word) || IsInsideCommentOrString(text, word.Start + 1))
         {
             return Json::Value();
+        }
+
+        const auto component = FindComponentReference(text, word);
+        if (component.Type != Una::ValueType::Void)
+        {
+            const std::string type = Una::GetValueTypeName(component.Type);
+            const bool query = !component.Argument.empty();
+            const std::string label = query ? word.Text + "<T>" : type;
+            static const auto methods = Una::ApiCatalog::GetMemberCompletions(Una::ValueType::Entity);
+            const auto& items = component.IsMember ? methods : Una::ApiCatalog::GetGlobalCompletions();
+            for (const auto& item : items)
+            {
+                if (item.Label != label || (!query && item.Kind != Una::CompletionKind::Component))
+                {
+                    continue;
+                }
+                if (!query)
+                {
+                    return MakeHover(document, word, item.Detail + " " + item.Label, item.Description);
+                }
+                const std::string result = word.Text == "HasComponent" ? "bool" : type;
+                const std::string owner = component.IsMember ? " Entity::" : " ";
+                return MakeHover(document, word, result + owner + word.Text + "<" + component.Argument + ">()",
+                                 item.Description);
+            }
         }
 
         // Namespace::Name
@@ -1111,7 +1191,8 @@ namespace UnaLanguage
             return Json::Value();
         }
         // メンバーや名前空間の関数はエンジン側の組み込みなので、移動先はない
-        if (word.Start >= 1 && (text[word.Start - 1] == '.' || text[word.Start - 1] == ':'))
+        if ((word.Start >= 1 && (text[word.Start - 1] == '.' || text[word.Start - 1] == ':')) ||
+            FindComponentReference(text, word).Type != Una::ValueType::Void)
         {
             return Json::Value();
         }
