@@ -2138,6 +2138,19 @@ void TextureManager::UpdateStreaming(ID3D12GraphicsCommandList* commandList)
                 break;
             }
             const uint64_t previous = allocationBytes(texture);
+            // Publishing a delayed BC cache is not a new request for an idle texture's high mips.
+            // Preserve normal warm-up if the old texture had detail or the new tail is coarser.
+            if (streaming && texture.Streaming &&
+                texture.Streaming->MostDetailedResidentMip == texture.Streaming->TailFirstMip &&
+                streaming->MostDetailedResidentMip <= texture.Streaming->TailFirstMip &&
+                g_StreamingFrame > texture.Streaming->LastTouchedFrame + options.IdleTextureFrames)
+            {
+                const auto oldDesc = texture.Resource->GetDesc();
+                if (oldDesc.Width == metadata.width && oldDesc.Height == metadata.height)
+                {
+                    streaming->LastTouchedFrame = texture.Streaming->LastTouchedFrame;
+                }
+            }
             ReleaseReplacedStreamingPixels(texture.Streaming);
             texture.Resource = move(replacement);
             texture.Streaming = move(streaming);
