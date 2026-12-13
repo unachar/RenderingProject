@@ -126,5 +126,72 @@ def test_probe_grid():
     print(f'{len(inputs)} Lumen probe grid and bilateral cases passed')
 
 
+def history_cases():
+    for spacing in range(4, 17):
+        # Fractional motion around an interior midpoint, plus the shortened
+        # final interval on both axes. Use binary-exact projections for ties.
+        split = spacing // 2 + .5 + spacing * .5
+        for bias in (-.25, 0, .25):
+            yield 64, 32, spacing, split + bias, split - bias, 1, 1
+        w, h = 2 * spacing + 1, 3 * spacing + 2
+        for x, y in ((0, 0), (w - .5, h - .5), (w - 1.25, h - .875)):
+            yield w, h, spacing, x, y, .25, 1
+        yield 1, 1, spacing, .5, .5, .25, 1
+        yield spacing - 1, 2, spacing, .125, 1.875, .5, 2
+        yield 64, 32, spacing, .125, .125, 2, 2
+    for offset in (-.25, 0, .25):
+        yield 32, 32, 10, 28.5 + offset, 28.5 - offset, .25, 1
+    for x, y, z, w in [(-1, 8, 1, 1), (8, -1, 1, 1), (16, 8, 1, 1), (8, 16, 1, 1),
+                       (8, 8, 1, 0), (8, 8, 1, -1), (8, 8, 1.1, 1), (8, 8, 0, 1), (8, 8, -.1, 1)]:
+        yield 16, 16, 8, x, y, z, w
+
+
+def test_probe_history():
+    shader = (ROOT / 'shader/hlsl/LumenPasses.hlsli').read_text(encoding='utf-8')
+    history = shader[shader.index('bool LumenFindHistory('):]
+    project = history[history.index('    float4 clip ='):history.index('    LumenProbe guide =')]
+
+    def nearest(p, size, spacing):
+        centers = [min(j + spacing // 2, size - 1) + .5 for j in range(0, size, spacing)]
+        return min(range(len(centers)), key=lambda j: (abs(centers[j] - p), -j))
+
+    # Fold the actual reprojection and row-major index, before reading the guide.
+    code = """
+bool Find(uint2 ReflectionExtent, uint spacing, float4 projected, out uint previousIndex) {
+    uint4 LumenGrid = uint4((ReflectionExtent + spacing - 1) / spacing, spacing, 0);
+    float3 position = 0;
+    float4x4 AdaptivePreviousViewProjection = float4x4(1,0,0,0, 0,1,0,0, 0,0,1,0, projected);
+    previousIndex = 0;
+""" + project + """
+    return true;
+}
+RWTexture2D<uint> Output;
+[numthreads(1, 1, 1)] void main() {
+    uint index;
+"""
+    expected = {}
+    for i, case in enumerate(history_cases()):
+        w, h, s, x, y, z, clip_w = case
+        a, b = (2 * x / w - 1) * clip_w, (1 - 2 * y / h) * clip_w
+        args = f'uint2({w},{h}), {s}, float4({a},{b},{z},{clip_w})'
+        code += f'Output[uint2({i},0)] = Find({args}, index) ? index + 1u : 0u;\n'
+        idx = 0
+        if 0 <= x < w and 0 <= y < h and 0 < z <= clip_w:
+            idx = 1 + nearest(x, w, s) + nearest(y, h, s) * math.ceil(w / s)
+        expected[i] = idx
+    with tempfile.TemporaryDirectory(prefix='lumen_history_') as tmp:
+        src, asm = Path(tmp) / 'history.hlsl', Path(tmp) / 'history.ll'
+        src.write_text(code + '}\n', encoding='utf-8')
+        subprocess.run([DXC, '-T', 'cs_6_5', '-E', 'main', '-HV', '2021', '-O3', '-Fo', Path(tmp) / 'history.cso',
+                        '-Fc', asm, src], check=True)
+        stores = re.findall(r'call void @dx.op.textureStore.i32\([^,]*,[^,]*, i32 (\d+), i32 0,[^,]*, i32 (\d+),',
+                            asm.read_text())
+        actual = {int(k): int(v) for k, v in stores}
+        assert actual == expected, [(c, expected[i], actual.get(i)) for i, c in enumerate(history_cases())
+                                    if expected[i] != actual.get(i)]
+    print(f'{len(expected)} Lumen probe history cases passed')
+
+
 if __name__ == '__main__':
     test_probe_grid()
+    test_probe_history()

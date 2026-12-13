@@ -510,7 +510,8 @@ bool LumenFindHistory(float3 position, float3 normal, out uint previousIndex)
         return false;
     }
     float4 clip = mul(float4(position, 1), AdaptivePreviousViewProjection);
-    if (clip.w <= 1e-5f)
+    // 逆 Z の深度 0 は LumenTraceProbes で空として扱う。前フレームのクリップ範囲外も除外する。
+    if (clip.w <= 1e-5f || clip.z <= 0.0f || clip.z > clip.w)
     {
         return false;
     }
@@ -520,7 +521,13 @@ bool LumenFindHistory(float3 position, float3 normal, out uint previousIndex)
     {
         return false;
     }
-    int2 probe = clamp(int2(floor(pixel / LumenGrid.z)), int2(0, 0), int2(LumenGrid.xy) - 1);
+    // 再投影先は小数ピクセル。最後の短い区間も含め、実際のサンプル中心同士の中点で切り替える。
+    float first = float(LumenGrid.z / 2u) + 0.5f;
+    float2 lower = floor((pixel - first) / LumenGrid.z);
+    float2 left = first + lower * LumenGrid.z;
+    float2 right = min(left + LumenGrid.z, float2(ReflectionExtent.xy) - 0.5f);
+    int2 nearest = int2(lower) + int2(pixel >= (left + right) * 0.5f);
+    int2 probe = clamp(nearest, int2(0, 0), int2(LumenGrid.xy) - 1);
     previousIndex = probe.y * LumenGrid.x + probe.x;
     LumenProbe guide = LumenProbeGuide[LumenProbeBase(true) + previousIndex];
     if (guide.Position.w == 0 || dot(guide.Normal.xyz, normal) < 0.95f)
