@@ -2215,16 +2215,25 @@ void TextureManager::UpdateStreaming(ID3D12GraphicsCommandList* commandList)
             }
         }
     }
+    // 退避後に予算を確認し、昇格できないミップの転送サイズ照会を省く。
+    if (options.Enabled && (stats.TextureBytes >= stats.TextureBudget || GpuMemoryBudget::UnderPressure()))
+    {
+        return;
+    }
     const uint64_t uploadLimit = uint64_t(std::clamp(options.UploadMiBPerFrame, 1u, 64u)) * 1024 * 1024;
     uint64_t uploadsInFlight = 0;
     for (const auto& upload : g_StreamingUploads)
     {
         uploadsInFlight += upload.Size;
     }
+    if (uploadsInFlight >= uploadLimit)
+    {
+        return;
+    }
     for (auto& pair : m_Textures)
     {
         auto& texture = pair.second;
-        auto state = texture.Streaming;
+        const auto& state = texture.Streaming;
         if (!state || state->MostDetailedResidentMip == 0 || g_StreamingFrame > state->LastTouchedFrame + 30 ||
             (state->LastChangedFrame != 0 && g_StreamingFrame < state->LastChangedFrame + 120))
         {
@@ -2233,10 +2242,13 @@ void TextureManager::UpdateStreaming(ID3D12GraphicsCommandList* commandList)
         const UINT mip = state->MostDetailedResidentMip - 1;
         const auto& mipData = state->Mips[mip];
         const uint64_t bytes = uint64_t(mipData.TileCount) * D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
-        const UINT64 uploadSize = GetRequiredIntermediateSize(texture.Resource.Get(), mip, 1);
         if (mipData.Pixels.empty() || bytes == 0 ||
-            (uploadsInFlight != 0 && uploadsInFlight + uploadSize > uploadLimit) ||
-            (options.Enabled && (stats.TextureBytes + bytes > stats.TextureBudget || GpuMemoryBudget::UnderPressure())))
+            (options.Enabled && stats.TextureBytes + bytes > stats.TextureBudget))
+        {
+            continue;
+        }
+        const UINT64 uploadSize = GetRequiredIntermediateSize(texture.Resource.Get(), mip, 1);
+        if (uploadsInFlight != 0 && uploadsInFlight + uploadSize > uploadLimit)
         {
             continue;
         }
