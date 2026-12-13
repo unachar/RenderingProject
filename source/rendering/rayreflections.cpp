@@ -32,6 +32,7 @@
 #include <bit>
 #include <chrono>
 #include <map>
+#include <numeric>
 #include <thread>
 #include <algorithm>
 
@@ -1794,7 +1795,22 @@ bool RayReflections::Execute(ID3D12GraphicsCommandList* commands, ID3D12Resource
     }
     if (!lights.empty())
     {
-        HashEmission(signature, lights.data(), lights.size() * sizeof(ReflectionLight));
+        // nth_element may reorder the same nearest lights as the camera moves.
+        // Canonicalize only the scene signature, not the upload: neural visibility
+        // keys and its separate signature below depend on the actual light slots.
+        std::array<UINT, RendererState::g_kMAX_SHADER_LIGHTS> order;
+        const auto end = order.begin() + lights.size();
+        std::iota(order.begin(), end, 0u);
+        std::sort(order.begin(), end, [](UINT a, UINT b) {
+            return reflectionCandidates[a].second < reflectionCandidates[b].second;
+        });
+        for (auto it = order.begin(); it != end; ++it)
+        {
+            // A zero-extended ID goes through the same 8-byte mixer as the payload.
+            const uint64_t entity = reflectionCandidates[*it].second;
+            HashEmission(signature, &entity, sizeof(entity));
+            HashEmission(signature, &lights[*it], sizeof(ReflectionLight));
+        }
     }
     HashEmission(signature, &nrdFrame.LightDirection, sizeof(nrdFrame.LightDirection));
     HashEmission(signature, &giDistance, sizeof(giDistance));
