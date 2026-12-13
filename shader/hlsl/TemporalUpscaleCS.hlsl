@@ -486,7 +486,7 @@ float JitterAliasingEvidence(float previousInstability)
     return saturate((instability - .15) / .5);
 }
 
-// 履歴色のアルファには、静止平面の高速経路が 2 つの 4 ビットカウンター（最大 0x9F）を保存する。
+// 履歴色のアルファには、静止平面の高速経路が 2 つの 4 ビットカウンターを保存する（0x9F はマテリアル用）。
 // 残りの 160..255 を、アニメーションを検出したことの記憶（減衰する 0..1）に使う。
 // シーン色が R8G8B8A8_UNORM の場合も表現できるよう、負の値は使わない。
 static const uint kAnimationStateBase = 160u;
@@ -500,6 +500,14 @@ uint DecodeHistoryState(float alpha)
 float DecodeAnimationMemory(uint historyState)
 {
     return historyState >= kAnimationStateBase ? float(historyState - kAnimationStateBase) / kAnimationStateRange : 0;
+}
+
+float UpdateAnimationMemory(uint historyState, float shadingChange)
+{
+    // 0.9 倍だけでは丸めで 163 や 164 が同じ値に戻る。過去の記憶だけを最低 1 段階減らす。
+    const float previous = DecodeAnimationMemory(historyState);
+    const float decayed = min(previous * .9, previous - 1.0 / kAnimationStateRange);
+    return max(shadingChange, decayed);
 }
 
 float EncodeAnimationMemory(float animation)
@@ -625,7 +633,7 @@ float4 Resolve(float2 uv, out float outputDepth, out float2 outputDetail, out fl
             shadingChange *= 1 - JitterAliasingEvidence(previousDetail.y);
         }
         // 一度検出した面はしばらく記憶し、変化が小さいフレームでも長い蓄積へ戻さない。
-        animation = max(shadingChange, DecodeAnimationMemory(previousHistoryState) * .9);
+        animation = UpdateAnimationMemory(previousHistoryState, shadingChange);
         reactive = max(reactive, shadingChange * .5);
     }
     bool thinDepthRidge =
