@@ -1,5 +1,6 @@
 #include "pch.h"
 #include "proceduralscene.h"
+#include "noise.h"
 #include "primitivegeometry.h"
 #include "graphicsdevice.h"
 #include "projectmanager.h"

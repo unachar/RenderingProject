@@ -1,4 +1,5 @@
 #include "vertexdeformationmath.h"
+#include "noise.h"
 #include <algorithm>
 #include <cmath>
 

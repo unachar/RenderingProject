@@ -1237,6 +1237,9 @@
     <ClInclude Include="source\procedural\noise.h">
       <Filter>procedural</Filter>
     </ClInclude>
+    <ClInclude Include="source\procedural\noisetypes.h">
+      <Filter>procedural</Filter>
+    </ClInclude>
     <ClInclude Include="source\procedural\proceduralmath.h">
       <Filter>procedural</Filter>
     </ClInclude>

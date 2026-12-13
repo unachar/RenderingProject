@@ -1,5 +1,6 @@
 #include "pch.h"
 #include "proceduralstudio.h"
+#include "noise.h"
 #include <algorithm>
 #include <charconv>
 #include <cmath>

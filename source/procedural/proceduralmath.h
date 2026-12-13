@@ -1,5 +1,5 @@
 #pragma once
-#include "noise.h"
+#include "noisetypes.h"
 
 #include <cstdint>
 #include <array>

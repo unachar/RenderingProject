@@ -1,4 +1,5 @@
 #include "proceduralmath.h"
+#include "noise.h"
 #include <algorithm>
 #include <cmath>
 #include <limits>

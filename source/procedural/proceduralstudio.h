@@ -1,5 +1,5 @@
 #pragma once
-#include "noise.h"
+#include "noisetypes.h"
 // Procedural Studio: フラクタル・プロシージャルテクスチャ、立体テクスチャ、ボリューム、
 // モデルの CPU 生成処理。D3D に依存しない C++ とし、単体テストやエディター・クラウドレンダラーで共有する。
 #include <array>
