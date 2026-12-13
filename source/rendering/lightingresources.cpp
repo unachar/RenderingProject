@@ -30,6 +30,7 @@
 #include "megalights.h"
 #include "cpuculling.h"
 #include "renderprofiler.h"
+#include <cmath>
 #include <optional>
 #include <limits>
 #include <climits>
@@ -1630,65 +1631,94 @@ void LightingResources::UpdateLightConstantBuffer(float deferredLightStrength)
     const float projectionX = fabsf(XMVectorGetX(cameraProjection.r[0]));
     const float projectionY = fabsf(XMVectorGetY(cameraProjection.r[1]));
     const bool orthographic = fabsf(XMVectorGetW(cameraProjection.r[3])) > 0.5f;
+    const float offsetX = XMVectorGetX(cameraProjection.r[orthographic ? 3 : 2]);
+    const float offsetY = XMVectorGetY(cameraProjection.r[orthographic ? 3 : 2]);
+
+    // LH 射影の手前のクリップ面は通常 Z で clip.z = 0、逆 Z で clip.z = clip.w（無限遠も同じ）。
+    const float depthScale = XMVectorGetZ(cameraProjection.r[2]);
+    const float depthBias = XMVectorGetZ(cameraProjection.r[3]);
+    const float nearScale = depthBias > 0.0f ? XMVectorGetW(cameraProjection.r[2]) - depthScale : depthScale;
+    const float nearOffset = depthBias > 0.0f ? depthBias - XMVectorGetW(cameraProjection.r[3]) : -depthBias;
+    const float nearClip = nearScale > 0.0f ? nearOffset / nearScale : -1.0f;
+    // 逆 Z の平行投影では far が大きいと depthBias ≈ 1。clip.z が 1 に丸まる領域を除外しない。
+    const float rejectBefore = orthographic && depthBias > 1.0f && nearScale > 0.0f
+                                   ? (std::nextafter(depthBias, 1.0f) - 1.0f) / nearScale
+                                   : nearClip;
 
     auto calculateTileBounds = [&](const LightComponent& light, const XMFLOAT3& position, UINT& minTileX,
                                    UINT& minTileY, UINT& maxTileX, UINT& maxTileY) -> bool {
-        if (light.Type == LightType::Directional)
-        {
+        const auto fullScreen = [&]() {
             minTileX = 0;
             minTileY = 0;
             maxTileX = tileCountX - 1;
             maxTileY = tileCountY - 1;
             return true;
+        };
+        if (light.Type == LightType::Directional || nearClip < 0.0f || !std::isfinite(nearClip))
+        {
+            return fullScreen();
         }
 
         XMFLOAT3 viewPosition{};
         XMStoreFloat3(&viewPosition, XMVector3TransformCoord(XMLoadFloat3(&position), cameraView));
         const float radius = LightInfluenceRadius(light);
-        if (viewPosition.z + radius <= 0.1f)
+        const double z = viewPosition.z;
+        if (z + radius < rejectBefore)
+        {
+            return false;
+        }
+        if (z - radius <= nearClip)
+        {
+            return fullScreen();
+        }
+
+        double minPixelX, minPixelY, maxPixelX, maxPixelY;
+        if (orthographic)
+        {
+            const float centerPixelX = ((viewPosition.x * projectionX + offsetX) * 0.5f + 0.5f) * sceneWidth;
+            const float centerPixelY = (-(viewPosition.y * projectionY + offsetY) * 0.5f + 0.5f) * sceneHeight;
+            const float radiusPixelX = radius * projectionX * 0.5f * sceneWidth;
+            const float radiusPixelY = radius * projectionY * 0.5f * sceneHeight;
+            minPixelX = centerPixelX - radiusPixelX;
+            minPixelY = centerPixelY - radiusPixelY;
+            maxPixelX = ceilf(centerPixelX + radiusPixelX);
+            maxPixelY = ceilf(centerPixelY + radiusPixelY);
+        }
+        else
+        {
+            // 透視投影した球は画面端で楕円になる。原点を通る接線 x = s*z は
+            // (x - s*z)^2 = r^2*(1+s^2) を満たす。根の中点と半幅を各軸で求める。
+            // z ≈ r での桁落ちを避けるため分母を因数分解し、倍精度で計算する。
+            const double x = viewPosition.x;
+            const double y = viewPosition.y;
+            const double d = (z - radius) * (z + radius);
+            const double inverse = 1.0 / d;
+            const double sx = projectionX * inverse * 0.5 * sceneWidth;
+            const double sy = projectionY * inverse * 0.5 * sceneHeight;
+            const double centerPixelX = (1.0 + offsetX) * 0.5 * sceneWidth + x * z * sx;
+            const double centerPixelY = (1.0 - offsetY) * 0.5 * sceneHeight - y * z * sy;
+            const double radiusPixelX = radius * std::sqrt(x * x + d) * sx;
+            const double radiusPixelY = radius * std::sqrt(y * y + d) * sy;
+            minPixelX = centerPixelX - radiusPixelX;
+            minPixelY = centerPixelY - radiusPixelY;
+            maxPixelX = std::ceil(centerPixelX + radiusPixelX);
+            maxPixelY = std::ceil(centerPixelY + radiusPixelY);
+        }
+        if (!std::isfinite(minPixelX) || !std::isfinite(minPixelY) || !std::isfinite(maxPixelX) ||
+            !std::isfinite(maxPixelY))
+        {
+            return fullScreen();
+        }
+        if (maxPixelX < 0 || maxPixelY < 0 || minPixelX >= sceneWidth || minPixelY >= sceneHeight)
         {
             return false;
         }
 
-        if (viewPosition.z <= radius + 0.1f)
-        {
-            minTileX = 0;
-            minTileY = 0;
-            maxTileX = tileCountX - 1;
-            maxTileY = tileCountY - 1;
-            return true;
-        }
-
-        const float reciprocalDepth = orthographic ? 1.0f : 1.0f / max(viewPosition.z, 0.1f);
-        const float radiusDepth = orthographic ? 1.0f : 1.0f / max(viewPosition.z - radius, 0.1f);
-        const float centerNdcX = viewPosition.x * projectionX * reciprocalDepth +
-                                 (orthographic ? XMVectorGetX(cameraProjection.r[3]) : 0.0f);
-        const float centerNdcY = viewPosition.y * projectionY * reciprocalDepth +
-                                 (orthographic ? XMVectorGetY(cameraProjection.r[3]) : 0.0f);
-        const float radiusNdcX = radius * projectionX * radiusDepth;
-        const float radiusNdcY = radius * projectionY * radiusDepth;
-        const float centerPixelX = (centerNdcX * 0.5f + 0.5f) * sceneWidth;
-        const float centerPixelY = (-centerNdcY * 0.5f + 0.5f) * sceneHeight;
-        const float radiusPixelX = radiusNdcX * 0.5f * sceneWidth;
-        const float radiusPixelY = radiusNdcY * 0.5f * sceneHeight;
-        const int minPixelX = static_cast<int>(floorf(centerPixelX - radiusPixelX));
-        const int minPixelY = static_cast<int>(floorf(centerPixelY - radiusPixelY));
-        const int maxPixelX = static_cast<int>(ceilf(centerPixelX + radiusPixelX));
-        const int maxPixelY = static_cast<int>(ceilf(centerPixelY + radiusPixelY));
-        if (maxPixelX < 0 || maxPixelY < 0 || minPixelX >= static_cast<int>(sceneWidth) ||
-            minPixelY >= static_cast<int>(sceneHeight))
-        {
-            return false;
-        }
-
-        const UINT clampedMinX = static_cast<UINT>(clamp(minPixelX, 0, static_cast<int>(sceneWidth) - 1));
-        const UINT clampedMinY = static_cast<UINT>(clamp(minPixelY, 0, static_cast<int>(sceneHeight) - 1));
-        const UINT clampedMaxX = static_cast<UINT>(clamp(maxPixelX, 0, static_cast<int>(sceneWidth) - 1));
-        const UINT clampedMaxY = static_cast<UINT>(clamp(maxPixelY, 0, static_cast<int>(sceneHeight) - 1));
-        minTileX = clampedMinX / g_kLIGHT_TILE_SIZE;
-        minTileY = clampedMinY / g_kLIGHT_TILE_SIZE;
-        maxTileX = clampedMaxX / g_kLIGHT_TILE_SIZE;
-        maxTileY = clampedMaxY / g_kLIGHT_TILE_SIZE;
+        // 大きな球の画面外座標は整数の範囲を超えるので、変換前にクリップする。非負の下限は変換で floor。
+        minTileX = static_cast<UINT>(max(minPixelX, 0.0)) / g_kLIGHT_TILE_SIZE;
+        minTileY = static_cast<UINT>(max(minPixelY, 0.0)) / g_kLIGHT_TILE_SIZE;
+        maxTileX = static_cast<UINT>(min(maxPixelX, static_cast<double>(sceneWidth - 1))) / g_kLIGHT_TILE_SIZE;
+        maxTileY = static_cast<UINT>(min(maxPixelY, static_cast<double>(sceneHeight - 1))) / g_kLIGHT_TILE_SIZE;
         return true;
     };
 
