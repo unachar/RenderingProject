@@ -28,6 +28,48 @@ namespace Niagara
     }
 }
 
+static void TestDeathEventCapacity()
+{
+    using namespace Niagara;
+    System system;
+    system.Emitters.resize(2);
+    auto& source = system.Emitters[0];
+    source.Id = 1;
+    source.MaxParticles = 2;
+    source.Modules = {MakeModule(ModuleKind::MatterSpawnRate), MakeModule(ModuleKind::Initialize),
+                      MakeModule(ModuleKind::DeathEventSpawn)};
+    source.Modules[0].Id = 2;
+    source.Modules[0].Value[0] = 120;
+    source.Modules[1].Id = 3;
+    source.Modules[1].Secondary[0] = 1.0f / 60;
+    source.Modules[2].Id = 4;
+    source.Modules[2].Secondary[0] = 1;
+    source.Modules[2].Value[0] = 2;
+    auto& target = system.Emitters[1];
+    target.Id = 5;
+    target.MaxParticles = 3;
+    target.Modules = {MakeModule(ModuleKind::SpawnRate), MakeModule(ModuleKind::Initialize)};
+    target.Modules[0].Id = 6;
+    target.Modules[0].Value[0] = 60;
+    target.Modules[1].Id = 7;
+    target.Modules[1].Secondary[0] = 2.0f / 60;
+
+    Runtime runtime;
+    runtime.Reset(system);
+    runtime.SetMatterInput(MatterSpawn::FromValues(400, 0, 0, 1, 0));
+    runtime.Advance(1.0f / 60);
+    const auto& particles = runtime.Particles();
+    // Both source particles die immediately. The target already has one particle and accepts two of four.
+    assert(!runtime.Failed() && particles.size() == 3 && runtime.Dropped() == 2);
+    assert(particles[0].Id == 3 && particles[1].Id == 4 && particles[2].Id == 5);
+
+    runtime.Advance(1.0f / 60);
+    // The regular spawn is blocked. Particle 3 then dies, leaving exactly one slot for the next event.
+    assert(!runtime.Failed() && particles.size() == 3 && runtime.Dropped() == 6);
+    assert(particles[0].Id == 4 && particles[1].Id == 5 && particles[2].Id == 8);
+    assert(particles[2].EmitterId == target.Id && particles[2].Age == 0);
+}
+
 static void TestRuntime()
 {
     using namespace Niagara;
@@ -104,6 +146,7 @@ int main()
 {
 #ifdef NIAGARA_MATTER_RUNTIME_TEST
     TestRuntime();
+    TestDeathEventCapacity();
 #endif
     using namespace Niagara::MatterSpawn;
     const auto hot = FromValues(350.0, -20.0, 0.25, 2.0, 0.5);

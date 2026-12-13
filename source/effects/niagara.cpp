@@ -1991,6 +1991,8 @@ namespace Niagara
         uint64_t cachedEmitterId = 0;
         size_t cachedEmitterIndex = m_System.Emitters.size();
         std::vector<Event> events;
+        // Reuse the resolved emitter index to count survivors before deferred events consume capacity.
+        std::fill(m_LiveCounts.begin(), m_LiveCounts.end(), 0);
         // Spawning from events is deferred so vector reallocation cannot invalidate an updating particle.
         for (auto& particle : m_Particles)
         {
@@ -2373,22 +2375,14 @@ namespace Niagara
                     }
                 }
             }
+            else
+            {
+                ++m_LiveCounts[emitterIndex];
+            }
         }
         std::erase_if(m_Particles, [](const Particle& p) {
             return p.Age >= p.Lifetime;
         });
-        std::fill(m_LiveCounts.begin(), m_LiveCounts.end(), 0);
-        for (const auto& particle : m_Particles)
-        {
-            for (size_t i = 0; i < m_System.Emitters.size(); ++i)
-            {
-                if (particle.EmitterId == m_System.Emitters[i].Id)
-                {
-                    ++m_LiveCounts[i];
-                    break;
-                }
-            }
-        }
         for (const auto& event : events)
         {
             Spawn(event.Emitter, event.Count, &event.Position, nullptr, &event.Velocity);
