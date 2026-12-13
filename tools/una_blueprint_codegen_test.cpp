@@ -221,6 +221,64 @@ static void CheckCameraTarget()
     checkLinked(paste(), fallback);
 }
 
+static void CheckIntegerReroutes()
+{
+    for (const char* key : {"Utility.IncrementInt", "Utility.DecrementInt"})
+    {
+        auto asset = MakeDefaultAsset();
+        auto& graph = asset.Graphs.front();
+        auto& count = asset.Variables.emplace_back();
+        count.Name = "Count";
+        count.Type = PinType::Int;
+        count.Default = "41";
+        const auto start = graph.Nodes.front().Outputs.front().Id;
+        const auto get = AddNode(asset, graph, "Variable.Get", 0, 0, "Count").Outputs.front().Id;
+        auto& step = AddNode(asset, graph, key, 0, 0);
+        const auto id = step.Id;
+        const auto value = step.Inputs.at(1).Id;
+        std::string error;
+        const auto wire = [&](uint32_t from, uint32_t to) {
+            Check(Connect(asset, graph, from, to, error), "Cannot wire integer counter");
+        };
+        wire(start, step.Inputs.front().Id);
+        const auto disconnected = GenerateSource(asset);
+        Check(disconnected.HasErrors() && disconnected.Diagnostics.front().NodeId == id, "Missing counter diagnostic");
+        wire(get, value);
+        auto direct = GenerateSource(asset);
+        Check(CompileAndMap(direct), "Direct integer counter failed");
+
+        // Match the editor's double-click on a wire. A reroute must not change code or line mappings.
+        uint32_t first = 0;
+        uint32_t from = get;
+        for (int i = 0; i < 2; ++i)
+        {
+            graph.RemoveLinksOfPin(value);
+            auto& reroute = AddNode(asset, graph, "Flow.Reroute", 0, 0);
+            const auto in = reroute.Inputs.front().Id;
+            const auto out = reroute.Outputs.front().Id;
+            if (i == 0)
+                first = in;
+            wire(from, in);
+            wire(out, value);
+            from = out;
+            SameSource(direct, GenerateSource(asset));
+        }
+        Asset loaded;
+        Check(Deserialize(Serialize(asset), loaded, error), "Counter reload failed");
+        SameSource(direct, GenerateSource(loaded));
+
+        const auto reject = [&] { SameSource(disconnected, GenerateSource(asset), true); };
+        graph.RemoveLinksOfPin(first);
+        reject();
+        auto& literal = AddNode(asset, graph, "Utility.Literal", 0, 0, {}, PinType::Int);
+        wire(get, literal.Inputs.front().Id);
+        wire(literal.Outputs.front().Id, first);
+        reject(); // The expression also emits "Count", but is not a variable reference.
+        wire(from, first);
+        reject(); // A cycle of reroutes must stop.
+    }
+}
+
 static void CheckTraversalAllocations()
 {
     auto asset = MakeDefaultAsset();
@@ -290,6 +348,7 @@ int main()
     Check(padded.Calls == base.Calls && padded.Bytes == base.Bytes, "Unused nodes copied during generation");
     CheckEdges();
     CheckCameraTarget();
+    CheckIntegerReroutes();
     for (int pairs : {2, 32, 128, 384})
     {
         const auto joins = MakeJoins(pairs);

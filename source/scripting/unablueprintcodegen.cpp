@@ -502,6 +502,12 @@ namespace Una::Blueprint
                 return pin && FindLinkTo(pin->Id) != nullptr;
             }
 
+            const Node* LinkedSource(const Pin* input, const Pin** output = nullptr)
+            {
+                const Link* link = input ? FindLinkTo(input->Id) : nullptr;
+                return link ? FindPinOwner(link->From, output) : nullptr;
+            }
+
             Expr Coerce(const Expr& expr, PinType to, uint32_t node)
             {
                 if (to == PinType::Wildcard || expr.Type == to)
@@ -554,13 +560,8 @@ namespace Una::Blueprint
                     return {LiteralFor(want, DefaultFor(want)), want};
                 }
                 const PinType target = want == PinType::Wildcard ? pin->Type : want;
-                const Link* link = FindLinkTo(pin->Id);
-                if (!link)
-                {
-                    return Coerce(Unconnected(*pin), target, node.Id);
-                }
                 const Pin* source = nullptr;
-                const Node* sourceNode = FindPinOwner(link->From, &source);
+                const Node* sourceNode = LinkedSource(pin, &source);
                 if (!sourceNode || !source)
                 {
                     return Coerce(Unconnected(*pin), target, node.Id);
@@ -1115,9 +1116,17 @@ namespace Una::Blueprint
                     case NodeOp::IncrementInt:
                     case NodeOp::DecrementInt:
                     {
-                        const Pin* value = FindInput(node, "Value");
-                        const Link* link = value ? FindLinkTo(value->Id) : nullptr;
-                        const Node* source = link ? FindPinOwner(link->From) : nullptr;
+                        // 書き込み先には式の文字列を使わず、型変換のない中継点だけをたどる。
+                        // 循環があってもグラフのノード数を上限に止める。
+                        const Node* source = LinkedSource(FindInput(node, "Value"));
+                        for (size_t left = m_Graph->Nodes.size(); left && source && source->Key == "Flow.Reroute"; --left)
+                        {
+                            if (source->ValueType != PinType::Int && source->ValueType != PinType::Wildcard)
+                            {
+                                break;
+                            }
+                            source = LinkedSource(FindInput(*source, "In"));
+                        }
                         if (!source || source->Key != "Variable.Get" || !m_Asset.FindVariable(source->Name))
                         {
                             Error(node.Id, "Value には Integer 変数の Get ノードをつないでください");
