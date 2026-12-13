@@ -1929,7 +1929,10 @@ namespace Niagara
             float SurfaceFriction = 1.0f;
             XMFLOAT3 NormalizedAxis{};
             bool ValidAxis = false;
+            uint16_t ModuleIndex = 0;
         };
+
+        static_assert(MaxModules <= (std::numeric_limits<uint16_t>::max)());
 
         struct PreparedEmitter
         {
@@ -1948,7 +1951,7 @@ namespace Niagara
             {
                 continue;
             }
-            prepared.Modules.resize(emitter.Modules.size());
+            prepared.Modules.reserve(emitter.Modules.size());
             for (size_t mi = 0; mi < emitter.Modules.size(); ++mi)
             {
                 const auto& module = emitter.Modules[mi];
@@ -1956,7 +1959,31 @@ namespace Niagara
                 {
                     continue;
                 }
-                auto& entry = prepared.Modules[mi];
+                // Skip work handled by spawning, events or scene depth. Keep update and collision modules
+                // in authored order, including any new kinds not explicitly excluded here.
+                switch (module.Kind)
+                {
+                    case ModuleKind::SpawnRate:
+                    case ModuleKind::MatterSpawnRate:
+                    case ModuleKind::Burst:
+                    case ModuleKind::BeatBurst:
+                    case ModuleKind::SpawnPerUnit:
+                    case ModuleKind::VFXDistanceBudget:
+                    case ModuleKind::Initialize:
+                    case ModuleKind::Velocity:
+                    case ModuleKind::ConeVelocity:
+                    case ModuleKind::BoxLocation:
+                    case ModuleKind::StaticMeshLocation:
+                    case ModuleKind::SkeletalMeshLocation:
+                    case ModuleKind::DeathEventSpawn:
+                    case ModuleKind::ImpactSplitBurst:
+                    case ModuleKind::SceneDepthCollision:
+                        continue;
+                    default:
+                        break;
+                }
+                auto& entry = prepared.Modules.emplace_back();
+                entry.ModuleIndex = static_cast<uint16_t>(mi);
                 entry.Value = Values(module, ei);
                 if (module.Kind == ModuleKind::Drag)
                 {
@@ -2031,14 +2058,9 @@ namespace Niagara
                 particle.Age += StepSeconds;
                 const float normalizedAge =
                     std::clamp(particle.Age / (std::max)(particle.Lifetime, StepSeconds), 0.0f, 1.0f);
-                for (size_t mi = 0; mi < emitter.Modules.size(); ++mi)
+                for (const auto& pre : prepared.Modules)
                 {
-                    const auto& module = emitter.Modules[mi];
-                    if (!module.Enabled)
-                    {
-                        continue;
-                    }
-                    const auto& pre = prepared.Modules[mi];
+                    const auto& module = emitter.Modules[pre.ModuleIndex];
                     const auto& value = pre.Value;
                     const float t = normalizedAge;
                     switch (module.Kind)
@@ -2225,14 +2247,9 @@ namespace Niagara
                 particle.Position.z += particle.Velocity.z * StepSeconds;
                 if (prepared.HasPostIntegrateCollision)
                 {
-                    for (size_t mi = 0; mi < emitter.Modules.size(); ++mi)
+                    for (const auto& pre : prepared.Modules)
                     {
-                        const auto& module = emitter.Modules[mi];
-                        if (!module.Enabled)
-                        {
-                            continue;
-                        }
-                        const auto& pre = prepared.Modules[mi];
+                        const auto& module = emitter.Modules[pre.ModuleIndex];
                         const auto& value = pre.Value;
                         if (module.Kind == ModuleKind::SurfaceSlide)
                         {
