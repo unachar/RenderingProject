@@ -202,6 +202,27 @@ namespace
                                    const XMFLOAT3& center, const XMFLOAT3& extents)
     {
         auto& scene = Scene();
+        GPUMeshData record{};
+        const auto address = vertices->GetGPUVirtualAddress();
+        record.VertexAddressLow = uint32_t(address);
+        record.VertexAddressHigh = uint32_t(address >> 32);
+        record.VertexCount = vertexCount;
+        record.BoundsCenter = XMFLOAT4(center.x, center.y, center.z, 1);
+        record.BoundsExtents = XMFLOAT4(extents.x, extents.y, extents.z, 0);
+        const auto key = Hash(&record, sizeof(record));
+        if (const auto existing = scene.MeshLookup.find(key); existing != scene.MeshLookup.end())
+        {
+            for (auto id : existing->second)
+            {
+                if (memcmp(&scene.Meshes[id], &record, sizeof(record)) == 0)
+                {
+                    return id;
+                }
+            }
+        }
+
+        // シーン復元の次フレームは Transform と Bounds が一斉に更新される。
+        // 同じメッシュを見つけた場合は、旧スロットを上書きしないので全インスタンスの参照数調査も不要。
         uint32_t reusable = UINT32_MAX;
         if (const auto previous = scene.Entities.find(entity);
             previous != scene.Entities.end() && !previous->second.empty())
@@ -221,24 +242,6 @@ namespace
             if (references == 1)
             {
                 reusable = old;
-            }
-        }
-        GPUMeshData record{};
-        const auto address = vertices->GetGPUVirtualAddress();
-        record.VertexAddressLow = uint32_t(address);
-        record.VertexAddressHigh = uint32_t(address >> 32);
-        record.VertexCount = vertexCount;
-        record.BoundsCenter = XMFLOAT4(center.x, center.y, center.z, 1);
-        record.BoundsExtents = XMFLOAT4(extents.x, extents.y, extents.z, 0);
-        const auto key = Hash(&record, sizeof(record));
-        if (const auto existing = scene.MeshLookup.find(key); existing != scene.MeshLookup.end())
-        {
-            for (auto id : existing->second)
-            {
-                if (memcmp(&scene.Meshes[id], &record, sizeof(record)) == 0)
-                {
-                    return id;
-                }
             }
         }
         if (reusable == UINT32_MAX && !scene.FreePrimitiveMeshes.empty())
