@@ -1025,25 +1025,29 @@ namespace
         {
             return;
         }
-        // Death Event Spawn は送り先のエミッターを番号で持つので、消した分だけ詰める
-        const auto removed = static_cast<size_t>(found - document.Data.Emitters.begin());
+        // イベントの送り先はエミッター番号。片方でも失われたら、誤発生を防ぐためモジュールを無効にする。
+        const auto removed = static_cast<float>(found - document.Data.Emitters.begin());
         for (auto& other : document.Data.Emitters)
         {
             for (auto& module : other.Modules)
             {
-                if (module.Kind != ModuleKind::DeathEventSpawn)
+                if (module.Kind != ModuleKind::DeathEventSpawn && module.Kind != ModuleKind::ImpactSplitBurst)
                 {
                     continue;
                 }
-                const size_t target = static_cast<size_t>(module.Secondary[0]);
-                if (target == removed)
+                const size_t targetCount = module.Kind == ModuleKind::ImpactSplitBurst ? 2 : 1;
+                for (size_t i = 0; i < targetCount; ++i)
                 {
-                    module.Enabled = false;
-                    module.Secondary[0] = 0;
-                }
-                else if (target > removed)
-                {
-                    module.Secondary[0] -= 1.0f;
+                    auto& target = module.Secondary[i];
+                    if (target == removed)
+                    {
+                        module.Enabled = false;
+                        target = 0;
+                    }
+                    else if (target > removed)
+                    {
+                        target -= 1.0f;
+                    }
                 }
             }
         }
