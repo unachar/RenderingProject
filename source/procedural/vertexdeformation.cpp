@@ -1377,7 +1377,6 @@ void VertexDeformation::PrepareFrame(ID3D12GraphicsCommandList* commandList, UIN
     }
     RenderProfiler::ScopedEvent profile("Procedural Vertices", commandList);
     set<GeometryKey> live;
-    set<EntityID> candidates;
     map<EntityID, unsigned> planeLods;
     map<EntityID, vector<EntityID>> planeTiles;
     bool hasDisplacedPlane = false;
@@ -1390,10 +1389,13 @@ void VertexDeformation::PrepareFrame(ID3D12GraphicsCommandList* commandList, UIN
             planeTiles[chunk.MeshSource].push_back(tile);
         }
     }
-    for (EntityID entity : World::GetView<ProceduralMotionComponent>())
-    {
-        candidates.insert(entity);
-    }
+    // Both ECS views are sorted by EntityID. Snapshot their union before dispatch; material
+    // bindings can change without a view stamp change, and motion also includes terrain tiles.
+    const auto motions = World::GetView<ProceduralMotionComponent>();
+    auto motionIt = motions.begin();
+    const auto motionEnd = motions.end();
+    vector<EntityID> candidates;
+    candidates.reserve(motions.size());
     for (EntityID entity : World::GetView<MaterialComponent>())
     {
         if (ComponentManager::HasComponent<TerrainChunkComponent>(entity))
@@ -1403,8 +1405,20 @@ void VertexDeformation::PrepareFrame(ID3D12GraphicsCommandList* commandList, UIN
         const auto& material = ComponentManager::GetComponentUnchecked<MaterialComponent>(entity);
         if (material.RuntimeHandle || !material.MaterialSlots.empty())
         {
-            candidates.insert(entity);
+            while (motionIt != motionEnd && *motionIt < entity)
+            {
+                candidates.push_back(*motionIt++);
+            }
+            if (motionIt != motionEnd && *motionIt == entity)
+            {
+                ++motionIt;
+            }
+            candidates.push_back(entity);
         }
+    }
+    if (motionIt != motionEnd)
+    {
+        candidates.insert(candidates.end(), motionIt, motionEnd);
     }
     for (EntityID entity : candidates)
     {
@@ -1647,21 +1661,20 @@ void VertexDeformation::PrepareFrame(ID3D12GraphicsCommandList* commandList, UIN
             GpuSceneChanges::Notify(entity, GpuSceneDirtyFlags::Material);
         }
     }
-    for (auto it = g_NativeDisplacement.begin(); it != g_NativeDisplacement.end();)
-    {
-        it = candidates.count(it->first) ? next(it) : g_NativeDisplacement.erase(it);
-    }
-    for (auto it = g_ReportedDisplacementLevels.begin(); it != g_ReportedDisplacementLevels.end();)
-    {
-        if (candidates.count(it->first))
+    // Each map and the snapshot use the same ascending EntityID order.
+    const auto pruneMissing = [&](auto& records) {
+        auto candidate = candidates.begin();
+        for (auto it = records.begin(); it != records.end();)
         {
-            ++it;
+            while (candidate != candidates.end() && *candidate < it->first)
+            {
+                ++candidate;
+            }
+            it = candidate != candidates.end() && *candidate == it->first ? next(it) : records.erase(it);
         }
-        else
-        {
-            it = g_ReportedDisplacementLevels.erase(it);
-        }
-    }
+    };
+    pruneMissing(g_NativeDisplacement);
+    pruneMissing(g_ReportedDisplacementLevels);
     if (hasDisplacedPlane != g_HasDisplacedPlane)
     {
         g_HasDisplacedPlane = hasDisplacedPlane;
