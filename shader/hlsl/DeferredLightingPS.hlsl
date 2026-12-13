@@ -387,10 +387,9 @@ float4 ShadeDeferred(PSInputPostProcess input, float depth)
     if (pbr)
     {
         SurfaceData surface = BuildLightingSurface(baseColor, surfaceNormal, material.rgb, authoredEmissionAO);
-        // 発光は、この後の画面空間エフェクトを適用した後で加える。
-        surface.Emissive = 0.0f;
-        baseColor.rgb =
+        const float3 radiance =
             EvaluateSurfaceEnvironment(surface, viewDir, position, input.TexCoord, shadowSoftness, pbrDirectLight);
+        return float4(radiance * fogTransmittance + atmosphereMedia.rgb, 1.0f);
     }
 
     baseColor.rgb = ApplySurfaceScreenEffectsWithAtmosphere(baseColor.rgb, authoredEmissionAO.rgb, input.TexCoord,

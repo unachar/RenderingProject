@@ -35,6 +35,7 @@ struct GlassHit
     float3 Position, Normal, Geometric;
     float2 UV;
     float3 Color;
+    float Opacity;
 };
 
 bool TraceGlassBoundary(float3 origin, float3 direction, float coneAngle, float traveled, out GlassHit hit)
@@ -116,6 +117,7 @@ bool TraceGlassBoundary(float3 origin, float3 direction, float coneAngle, float 
     hit.Geometric = geometric;
     hit.UV = uv;
     hit.Color = max(mesh.BaseColor.rgb, 0.0f);
+    hit.Opacity = saturate(mesh.BaseColor.a);
     if (mesh.NoiseBase.Width != 0)
     {
         float2 footprint = 0;
@@ -150,7 +152,9 @@ bool TraceGlassBoundary(float3 origin, float3 direction, float coneAngle, float 
         float footprint = max(coneAngle * (traveled + hit.Distance), 1e-6f);
         float lod =
             clamp(log2(max(footprint * uvDensity * max(width, height), 1.0f)), 0.0f, (float)max(levels, 1u) - 1.0f);
-        hit.Color *= GlassTextures[NonUniformResourceIndex(instance)].SampleLevel(g_SamplerState, uv, lod).rgb;
+        float4 texel = GlassTextures[NonUniformResourceIndex(instance)].SampleLevel(g_SamplerState, uv, lod);
+        hit.Color *= texel.rgb;
+        hit.Opacity *= saturate(texel.a);
     }
     return all(isfinite(hit.Position)) && all(isfinite(hit.Normal)) && all(isfinite(hit.Color));
 }
@@ -172,8 +176,74 @@ float GlassRayEpsilon(float3 p)
     return max(0.000005f, max(abs(p.x), max(abs(p.y), abs(p.z))) * 0.00000025f);
 }
 
+float3 TransparentRaySky(float3 direction, float roughness)
+{
+    // 太陽の鏡面ハイライトは直接光で積分済み。空の円盤を重複加算しない。
+    if (SkyParameters.x > 0.5f)
+        return EvaluatePhysicalSkyFast(direction, max(roughness * roughness, 0.001f), false);
+    return SampleEnvironmentLatLong(direction, roughness);
+}
+
+// 反射は一次反射まで。反射先の透過面は薄板として扱い、背後の物体まで追跡する。
+float3 TraceTransparentRadiance(float3 origin, float3 direction, float roughness, float cone)
+{
+    float3 radiance = 0;
+    float3 throughput = 1;
+    float traveled = 0;
+    [loop] for (uint layer = 0; layer < 4; ++layer)
+    {
+        GlassHit hit;
+        if (!TraceGlassBoundary(origin, direction, cone, traveled, hit))
+            return radiance + throughput * TransparentRaySky(direction, roughness);
+
+        GlassMeshData mesh = GlassMeshes[hit.Instance];
+        float transmission = saturate(mesh.Optical.y);
+        float3 normal = dot(hit.Normal, direction) < 0 ? hit.Normal : -hit.Normal;
+        float metallic = saturate(mesh.Optical.w);
+        float3 indirect = SampleEnvironmentLatLong(normal, 1.0f) * hit.Color * (1 - metallic);
+        float3 shaded = GlassHitRadiance(hit, direction) + indirect;
+        radiance += throughput * hit.Opacity * (1 - transmission) * shaded;
+        if (hit.Opacity >= 0.999f && transmission <= 0.001f)
+            return radiance;
+
+        throughput *= GlassShadowTransmission(hit.Color, hit.Opacity, dot(normal, direction), mesh.Optical.x,
+                                               transmission, metallic, mesh.Absorption.xyz, mesh.Absorption.w);
+        if (max(throughput.x, max(throughput.y, throughput.z)) < 0.001f)
+            return radiance;
+        traveled += hit.Distance;
+        origin = hit.Position + direction * max(GlassRayEpsilon(hit.Position), 0.0001f);
+    }
+    return radiance;
+}
+
+float3 TraceTransparentReflection(float3 position, float3 normal, float3 view, float roughness)
+{
+    float3 N = dot(normal, view) < 0 ? -normal : normal;
+    float3 R = normalize(reflect(-view, N));
+    float bias = max(GlassRayEpsilon(position), SceneRayParameters.y * 0.25f);
+    float3 origin = position + N * bias;
+    float alpha = roughness * roughness;
+    float cone = max(alpha * 0.5f, 1.0f / max(ViewportSize.y, 1.0f));
+    float3 tangent = normalize(cross(abs(R.y) < 0.99f ? float3(0,1,0) : float3(1,0,0), R));
+    float3 bitangent = cross(R, tangent);
+    // 光沢面（α < 0.1 ≒ roughness < 0.32）では 3 本のずれは高々 0.1 rad で、空は粗さでぼかした値を返し、
+    // 物体への命中も cone で広げて読むので 1 本でほぼ同じ見た目になる。波の法線でレイがばらけると
+    // 1 本ごとの追跡が重くなる（水面全体で約 3 倍の負荷）ため、ばらつきが見える粗い面だけ 3 本にする。
+    uint count = alpha < 0.1f ? 1u : 3u;
+    float3 sum = 0;
+    [loop] for (uint i = 0; i < count; ++i)
+    {
+        float angle = 2.0943951f * i;
+        float3 offset = tangent * cos(angle) + bitangent * sin(angle);
+        float3 rayDir = count == 1u ? R : normalize(R + alpha * offset);
+        if (dot(rayDir, N) <= 0) rayDir = R;
+        sum += TraceTransparentRadiance(origin, rayDir, roughness, cone);
+    }
+    return sum / count;
+}
+
 // 外向きに閉じたメッシュが必要。透過経路は決定的に計算する。
-// 環境照明や反射へのフォールバックは使わず、全反射は実際の形状をたどる。
+// 表面の反射はラスタ面で一度だけ評価し、全反射は実際の形状をたどる。
 // 透過ラフネスのローブ。透過方向を中心に、接平面上の lobe（単位円内）× spread だけ傾ける。
 // spread は GGX の α（= roughness²）に比例させる。裏側（入射側）へ出る場合は元の方向を使う。
 float3 GlassRoughTransmit(float3 transmitted, float3 Ng, float roughness, float2 lobe)
@@ -192,7 +262,7 @@ float3 GlassRoughTransmit(float3 transmitted, float3 Ng, float roughness, float2
 }
 
 bool IntegrateGeometryGlass(GlassHit hit, float3 origin, float3 direction, float coneAngle, float2 lobe,
-                            out float3 radiance)
+                            SurfaceData primary, bool useGraph, out float3 radiance)
 {
     radiance = 0;
     float traveled = 0;
@@ -211,6 +281,14 @@ bool IntegrateGeometryGlass(GlassHit hit, float3 origin, float3 direction, float
     [loop] for (uint boundary = 0; boundary < 24; ++boundary)
     {
         GlassMeshData mesh = GlassMeshes[hit.Instance];
+        // ラスタ面と一致した最初の境界だけにグラフの出力を適用。奥の別の物体には引き継がない。
+        if (boundary == 0 && useGraph)
+        {
+            mesh.Optical = float4(primary.IOR, primary.Transmission, primary.Roughness, primary.Metallic);
+            mesh.Emission = float4(primary.Emissive, 1.0f);
+            hit.Color = primary.BaseColor;
+            hit.Normal = dot(primary.NormalWS, hit.Geometric) < 0.0f ? -primary.NormalWS : primary.NormalWS;
+        }
         bool dielectric = mesh.Optical.y > 0.001f && mesh.Optical.w < 0.999f;
         bool entering = dot(direction, hit.Geometric) < 0;
         if (dielectric)
@@ -303,7 +381,7 @@ bool IntegrateGeometryGlass(GlassHit hit, float3 origin, float3 direction, float
         }
         else
         {
-            // 誘電体の境界では環境放射輝度を加えない。
+            // 透過経路には反射分を残さない。
             throughput *= 1 - F;
             if (entering)
             {
@@ -349,7 +427,7 @@ bool IntegrateGeometryGlass(GlassHit hit, float3 origin, float3 direction, float
         {
             if (count == 0)
             {
-                radiance += throughput * SampleGlassVisibleBackground(origin, direction, pathRoughness);
+                radiance += throughput * TransparentRaySky(direction, pathRoughness);
             }
             return true;
         }
@@ -360,7 +438,7 @@ bool IntegrateGeometryGlass(GlassHit hit, float3 origin, float3 direction, float
 // 固定のサブピクセルサンプルを使い、フレームごとのランダムなジッターや古い履歴は使わない。
 // 低い内部解像度では 4 経路、大きな描画先では 1 経路を維持する。
 bool TraceGeometryGlass(float3 rasterPosition, float3 viewDir, float3 rayDx, float3 rayDy,
-                        float3 originDx, float3 originDy, out float3 radiance,
+                        float3 originDx, float3 originDy, SurfaceData primary, bool useGraph, out float3 radiance,
                         out bool ownsPixel)
 {
     radiance = 0;
@@ -427,7 +505,7 @@ bool TraceGeometryGlass(float3 rasterPosition, float3 viewDir, float3 rayDx, flo
         }
         if (sampleIndex == 0)
         {
-            IntegrateGeometryGlass(center, origin, direction, coneAngle, lobe, centerRadiance);
+            IntegrateGeometryGlass(center, origin, direction, coneAngle, lobe, primary, useGraph, centerRadiance);
             radiance += centerRadiance;
             continue;
         }
@@ -446,7 +524,7 @@ bool TraceGeometryGlass(float3 rasterPosition, float3 viewDir, float3 rayDx, flo
         if (sameGlass)
         {
             // サブピクセルのずらしが無いサンプル（5 本目以降）は中心のヒットをローブだけ変えて再利用する
-            IntegrateGeometryGlass(sampleHit, sampleOrigin, sampleDirection, coneAngle, lobe, sampleRadiance);
+            IntegrateGeometryGlass(sampleHit, sampleOrigin, sampleDirection, coneAngle, lobe, primary, useGraph, sampleRadiance);
         }
         radiance += sampleRadiance;
     }

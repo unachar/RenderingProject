@@ -428,6 +428,21 @@ class PhysXPhysicsBackend final : public IPhysicsBackend
         m_Bodies.erase(it);
     }
 
+    PhysicsMeshDebugWire ReadMeshDebugWire(PhysicsBodyHandle body) const override
+    {
+        PhysicsMeshDebugWire wire;
+        const auto it = m_Bodies.find(body);
+        if (it == m_Bodies.end())
+            return wire;
+        PxShape* shape = nullptr;
+        if (it->second.Actor->getShapes(&shape, 1) == 1 && shape->getGeometry().getType() == PxGeometryType::eBOX)
+        {
+            const auto& box = static_cast<const PxBoxGeometry&>(shape->getGeometry());
+            wire.BoxHalfExtent = XMFLOAT3(box.halfExtents.x, box.halfExtents.y, box.halfExtents.z);
+        }
+        return wire;
+    }
+
     bool GetBodyTransform(PhysicsBodyHandle body, PhysicsTransform& transform) const override
     {
         auto it = m_Bodies.find(body);

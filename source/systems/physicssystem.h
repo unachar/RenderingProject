@@ -38,6 +38,20 @@ struct PhysicsColliderGeometry
 
 PhysicsColliderGeometry ComputeColliderGeometry(const PhysicsComponent& physics, const TransformComponent& transform);
 
+// Editor-owned cache; a running body and the pre-play preview have different invalidation keys.
+struct PhysicsMeshDebugCache
+{
+    bool Valid = false;
+    PhysicsEngine Engine = PhysicsEngine::Bullet;
+    PhysicsBodyHandle Body = kInvalidPhysicsBody;
+    uint64_t PlaySession = 0;
+    uint64_t SourceId = 0;
+    DirectX::XMFLOAT3 Scale{};
+    DirectX::XMFLOAT3 ColliderCenter{};
+    DirectX::XMFLOAT3 HalfExtent{};
+    PhysicsMeshDebugWire Wire;
+};
+
 // 接触イベント（Unity の OnCollisionEnter / Stay / Exit、OnTriggerEnter / Stay / Exit に対応）
 enum class PhysicsContactPhase : uint8_t
 {
@@ -181,6 +195,8 @@ class PhysicsSystem final : public SystemBase
                               const DirectX::XMFLOAT3& linearVelocity,
                               const DirectX::XMFLOAT3& angularVelocity);
     void SyncRuntimeBodyTransform(EntityID entity);
+    void UpdateMeshDebugWire(EntityID entity, const PhysicsComponent& physics, const PhysicsColliderGeometry& geometry,
+                             PhysicsMeshDebugCache& cache, PhysicsTransform& pose) const;
 
     // たまった接触イベントを outEvents へ移す（呼んだ後は空になる）。発生順に並ぶ。
     void TakeContactEvents(vector<PhysicsContactEvent>& outEvents);

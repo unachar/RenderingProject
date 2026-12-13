@@ -10,6 +10,7 @@
 #include "renderingvalidation.h"
 #include "projectmanager.h"
 #include "physicssystem.h"
+#include "transformmath.h"
 #include "systemmanager.h"
 #include "timelinesystem.h"
 #include "proceduralscene.h"
@@ -387,8 +388,92 @@ namespace
         return ImGui::ColorConvertFloat4ToU32(ImVec4(color.x, color.y, color.z, color.w * opacity));
     }
 
+    struct MeshColliderWireEntry
+    {
+        PhysicsMeshDebugCache Physics;
+        int LastVisibleFrame = 0;
+    };
+
+    std::unordered_map<EntityID, MeshColliderWireEntry> meshColliderWires;
+
+    struct ColliderSourceWire
+    {
+        uint64_t ModelId = 0;
+        std::vector<std::vector<ColliderWire::Edge>> Edges;
+    };
+    ColliderSourceWire selectedColliderSourceWire;
+
+    void DrawSelectedColliderSource(const GizmoViewport& viewport, EntityID entity,
+                                    const TransformComponent& transform, float thickness)
+    {
+        if (!ComponentManager::HasComponent<StaticModelComponent>(entity))
+            return;
+        const auto& model = ComponentManager::GetComponentUnchecked<StaticModelComponent>(entity);
+        const auto* resource = ModelManager::GetStaticModel(model.ModelId);
+        if (!resource)
+            return;
+
+        auto& cache = selectedColliderSourceWire;
+        if (cache.ModelId != resource->GetColliderMeshId())
+        {
+            cache = {};
+            cache.ModelId = resource->GetColliderMeshId();
+            // The source wire is an aid, not the collision surface. Avoid thousands of ImGui lines in All mode.
+            size_t remainingEdges = 12000;
+            for (UINT i = 0; i < resource->GetMeshCount() && remainingEdges > 0; ++i)
+            {
+                const auto& mesh = resource->GetMeshData(i);
+                auto edges = ColliderWire::TriangleEdges(mesh.CpuIndices, mesh.CpuVertices.size(), remainingEdges);
+                remainingEdges -= edges.size();
+                cache.Edges.push_back(std::move(edges));
+            }
+        }
+
+        const XMMATRIX world = TransformMath::World(transform);
+        constexpr ImU32 sourceColor = IM_COL32(80, 205, 255, 160);
+        for (size_t i = 0; i < cache.Edges.size(); ++i)
+        {
+            const auto& mesh = resource->GetMeshData(static_cast<UINT>(i));
+            for (const auto& [a, b] : cache.Edges[i])
+            {
+                const XMVECTOR start = XMVector3TransformCoord(XMLoadFloat3(&mesh.CpuVertices[a].Position), world);
+                const XMVECTOR end = XMVector3TransformCoord(XMLoadFloat3(&mesh.CpuVertices[b].Position), world);
+                DrawGizmoLine(viewport, start, end, sourceColor, thickness * 1.6f);
+            }
+        }
+    }
+
+    void DrawMeshColliderGizmo(const GizmoViewport& viewport, EntityID entity, const PhysicsComponent& physics,
+                               const TransformComponent& transform, const PhysicsColliderGeometry& geometry,
+                               bool selected, ImU32 color, float thickness)
+    {
+        if (selected)
+            DrawSelectedColliderSource(viewport, entity, transform, thickness);
+        const auto* physicsSystem = SystemManager::GetSystem<PhysicsSystem>();
+        if (!physicsSystem)
+            return;
+
+        auto& entry = meshColliderWires[entity];
+        entry.LastVisibleFrame = ImGui::GetFrameCount();
+        PhysicsTransform pose;
+        physicsSystem->UpdateMeshDebugWire(entity, physics, geometry, entry.Physics, pose);
+        const auto& wire = entry.Physics.Wire;
+        const XMVECTOR center = XMLoadFloat3(&pose.Position);
+        const XMMATRIX rotation = XMMatrixRotationQuaternion(XMLoadFloat4(&pose.Rotation));
+        if (wire.BoxHalfExtent)
+        {
+            DrawGizmoBox(viewport, center, rotation, *wire.BoxHalfExtent, color, thickness);
+            return;
+        }
+        auto toWorld = [&](uint32_t index) {
+            return XMVectorAdd(center, XMVector3TransformNormal(XMLoadFloat3(&wire.Positions[index]), rotation));
+        };
+        for (const auto& [a, b] : wire.Edges)
+            DrawGizmoLine(viewport, toWorld(a), toWorld(b), color, thickness);
+    }
+
     void DrawEntityColliderGizmo(const GizmoViewport& viewport, EntityID entity, const PhysicsComponent& physics,
-                                 const TransformComponent& transform, ImU32 color, float thickness)
+                                 const TransformComponent& transform, bool selected, ImU32 color, float thickness)
     {
         const PhysicsColliderGeometry geometry = ComputeColliderGeometry(physics, transform);
         const XMVECTOR center = XMLoadFloat3(&geometry.Center);
@@ -402,31 +487,8 @@ namespace
                 DrawGizmoCapsule(viewport, center, rotation, geometry.Radius, geometry.Height, color, thickness);
                 break;
             case PhysicsShape::Mesh:
-            {
-                // 凸メッシュは頂点から作るので、モデルの AABB を囲む箱で示す（頂点が無ければ Collider Size の箱）
-                if (ComponentManager::HasComponent<StaticModelComponent>(entity))
-                {
-                    const auto& model = ComponentManager::GetComponentUnchecked<StaticModelComponent>(entity);
-                    if (const StaticModelResource* resource = ModelManager::GetStaticModel(model.ModelId))
-                    {
-                        const XMFLOAT3 aabbCenter = resource->GetAabbCenter();
-                        const XMFLOAT3 aabbExtents = resource->GetAabbExtents();
-                        // 物理側と同じく、頂点は Collider Center を引いて拡縮してから、ボディの位置に置かれる
-                        const XMVECTOR localCenter =
-                            XMVectorSet((aabbCenter.x - physics.ColliderCenter.x) * geometry.Scale.x,
-                                        (aabbCenter.y - physics.ColliderCenter.y) * geometry.Scale.y,
-                                        (aabbCenter.z - physics.ColliderCenter.z) * geometry.Scale.z, 0.0f);
-                        const XMFLOAT3 halfExtent = {aabbExtents.x * geometry.Scale.x,
-                                                     aabbExtents.y * geometry.Scale.y,
-                                                     aabbExtents.z * geometry.Scale.z};
-                        DrawGizmoBox(viewport, XMVectorAdd(center, XMVector3TransformNormal(localCenter, rotation)),
-                                     rotation, halfExtent, color, thickness);
-                        break;
-                    }
-                }
-                DrawGizmoBox(viewport, center, rotation, geometry.HalfExtent, color, thickness);
+                DrawMeshColliderGizmo(viewport, entity, physics, transform, geometry, selected, color, thickness);
                 break;
-            }
             case PhysicsShape::Box:
             default:
                 DrawGizmoBox(viewport, center, rotation, geometry.HalfExtent, color, thickness);
@@ -468,6 +530,10 @@ namespace
         const auto& prefs = EditorPreferences::Get();
         const auto& gizmos = prefs.Gizmos;
         const bool playing = ProjectManager::IsPlaying();
+        const int frame = ImGui::GetFrameCount();
+        std::erase_if(meshColliderWires, [frame](const auto& item) {
+            return frame - item.second.LastVisibleFrame > 2;
+        });
         if (!draw || size.x <= 0.0f || size.y <= 0.0f || !gizmos.Enabled || (gameView && !gizmos.ShowInGameView) ||
             (playing && !gizmos.ShowInPlayMode))
         {
@@ -502,8 +568,8 @@ namespace
                     }
                     const ImVec4& baseColor = physics.IsTrigger ? gizmos.TriggerColor : gizmos.ColliderColor;
                     const float opacity = isSelected ? 1.0f : gizmos.UnselectedOpacity;
-                    DrawEntityColliderGizmo(viewport, entity, physics, transform, GizmoColor(baseColor, opacity),
-                                            thickness);
+                    DrawEntityColliderGizmo(viewport, entity, physics, transform, isSelected,
+                                            GizmoColor(baseColor, opacity), thickness);
                 });
         }
         if (playing && gizmos.ShowContacts)

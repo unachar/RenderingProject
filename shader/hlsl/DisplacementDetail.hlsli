@@ -637,6 +637,30 @@ float2 DisplacementRealtimeGradient(uint programSlot, float2 uv, DisplacementHex
 }
 #endif
 
+// 六角タイルでは UV と同じ回転を画素の微分にも適用する。
+float PlaneHeightGrad(Texture2D map, SamplerState samp, float2 uv, float2 dx, float2 dy,
+                      bool tiled, float mean)
+{
+    if (!tiled)
+        return map.SampleGrad(samp, uv, dx, dy).r;
+
+    const DisplacementHexState state = DisplacementEvaluateHex(uv);
+    const float3 weights = state.SharpWeights;
+    float offset = 0.0f;
+    [loop] for (uint i = 0; i < 3; ++i)
+    {
+        if (weights[i] <= 0.0f)
+            continue;
+        const int2 cell = i == 0 ? state.Cell1 : (i == 1 ? state.Cell2 : state.Cell3);
+        float2 origin, u, v;
+        DisplacementCellBasis(uv, cell, origin, u, v);
+        const float h = map.SampleGrad(samp, origin, u * dx.x + v * dx.y, u * dy.x + v * dy.y).r;
+        offset += weights[i] * (h - mean);
+    }
+    const float invNorm = rsqrt(max(dot(weights, weights), 0.36f));
+    return mean + offset * lerp(1.0f, min(invNorm, 1.25f), 0.60f);
+}
+
 // チャンク / 非チャンク Plane 共用：法線・マイクロキャビティ AO・高さセルフシャドウを 1 回のパスに統合する。
 // 呼び出し側で既に取得した高さマップ寸法・LOD・六角状態・リアルタイム勾配を受け取り、重複評価と VM 多重展開を防ぐ。
 // worldContinuous：true = チャンク Plane（六角タイリング）、false = 非チャンク Plane（UV 直接サンプル）
@@ -647,7 +671,7 @@ float3 EvaluateDisplacementPlaneSurfacePrepared(Texture2D heightMap, float2 size
                                                 float4x4 objectWorld, float3 lightDirection, bool hasLight,
                                                 DisplacementDetailParams config, float realtimeWeight,
                                                 float2 realtimeGradient, out float2 occlusion, out float centerHeight,
-                                                out bool hasCenterHeight, bool worldContinuous = true)
+                                                out bool hasCenterHeight, float2 uvDx, float2 uvDy, bool worldContinuous)
 {
     occlusion = float2(1.0f, 1.0f);
     centerHeight = 0.0f;
@@ -675,6 +699,7 @@ float3 EvaluateDisplacementPlaneSurfacePrepared(Texture2D heightMap, float2 size
     // 急斜面などで短軸だけテクセルが拡大される場合も、バイリニアの段差が見えるので双三次にする。
     const bool cubic =
         needBakedGradient && (realtimeLod < minLod + 0.5f || DisplacementTexelMagnified(detailLod, fineLod));
+    const bool anisotropic = rawLod > 0.0f && rawLod - detailLod > 0.5f;
     const float2 texelUv = exp2(fineLod) / size;
     float deltaScale = 1.0f;
     if (cubic)
@@ -693,8 +718,20 @@ float3 EvaluateDisplacementPlaneSurfacePrepared(Texture2D heightMap, float2 size
 
     if (sampledNeighbors)
     {
-        SampleDisplacementNeighborsSized(heightMap, heightSampler, heightUv, fineDelta, fineLod, worldContinuous, mean,
-                                         cubic, mipSize, centerState, worldContinuous, hu0, hu1, hv0, hv1);
+        [branch] if (anisotropic)
+        {
+            const float2 du = float2(fineDelta.x, 0);
+            const float2 dv = float2(0, fineDelta.y);
+            hu0 = PlaneHeightGrad(heightMap, heightSampler, heightUv - du, uvDx, uvDy, worldContinuous, mean);
+            hu1 = PlaneHeightGrad(heightMap, heightSampler, heightUv + du, uvDx, uvDy, worldContinuous, mean);
+            hv0 = PlaneHeightGrad(heightMap, heightSampler, heightUv - dv, uvDx, uvDy, worldContinuous, mean);
+            hv1 = PlaneHeightGrad(heightMap, heightSampler, heightUv + dv, uvDx, uvDy, worldContinuous, mean);
+        }
+        else
+        {
+            SampleDisplacementNeighborsSized(heightMap, heightSampler, heightUv, fineDelta, fineLod, worldContinuous, mean,
+                                             cubic, mipSize, centerState, worldContinuous, hu0, hu1, hv0, hv1);
+        }
         if (needBakedGradient)
         {
             gradient = float2(hu1 - hu0, hv1 - hv0) / (2.0f * fineDelta);
@@ -747,7 +784,11 @@ float3 EvaluateDisplacementPlaneSurfacePrepared(Texture2D heightMap, float2 size
             const float meanTexel = max(0.5f * (texelLocal.x + texelLocal.y), 1e-6f);
             const float scale = detail0.y;
             float h0 = 0.0f;
-            if (worldContinuous)
+            if (anisotropic)
+            {
+                h0 = PlaneHeightGrad(heightMap, heightSampler, heightUv, uvDx, uvDy, worldContinuous, mean);
+            }
+            else if (worldContinuous)
             {
                 h0 = SampleDisplacementHeightFromState(heightMap, heightSampler, heightUv, fineLod, mean, false,
                                                        mipSize, centerState);
@@ -833,7 +874,12 @@ float3 EvaluateDisplacementPlaneSurfacePrepared(Texture2D heightMap, float2 size
                                 break;
                             }
                             float sampleHeight;
-                            if (!worldContinuous)
+                            [branch] if (anisotropic)
+                            {
+                                sampleHeight = PlaneHeightGrad(heightMap, heightSampler, heightUv + rayUvStep * (float)index,
+                                                               uvDx, uvDy, worldContinuous, mean);
+                            }
+                            else if (!worldContinuous)
                             {
                                 sampleHeight = heightMap.SampleLevel(heightSampler,
                                                                      heightUv + rayUvStep * (float)index, fineLod)
@@ -853,7 +899,9 @@ float3 EvaluateDisplacementPlaneSurfacePrepared(Texture2D heightMap, float2 size
                             }
                             const float terrainRise = (sampleHeight - h0) * abs(scale);
                             const float fade = 1.0f - 0.6f * (float)index / (float)maxShadowSteps;
-                            shadow = max(shadow, saturate((terrainRise - rayRise - bias) / softness) * fade);
+                            // 探索距離の端で新しい遮蔽物が突然現れないよう、最後の一歩を連続的に加重する。
+                            const float coverage = saturate(maxShadowSteps * occlusionWeight - (float)(index - 1u));
+                            shadow = max(shadow, saturate((terrainRise - rayRise - bias) / softness) * fade * coverage);
                             if (shadow >= 1.0f - 0.6f * (float)(index + 1u) / (float)maxShadowSteps)
                             {
                                 break;
@@ -942,12 +990,12 @@ float DisplacementPlaneRayLiftPrepared(Texture2D heightMap, float fineLod, float
     const float rise = lift * dot(r1, axis);
     const float3 toCamera = normalize(cameraPos - worldPos);
     const float facing = dot(toCamera, axis) * sign(rise);
-    if (!(facing > 0.0f))
-    {
-        return 0.0f; // 裏側から見ている
-    }
-    // 視線が面とほぼ平行なときに距離が発散しないよう、POM（AssetParallaxRayDistance）と同じく 0.1 で抑える
-    return abs(rise) / max(facing, 0.1f);
+    // 水平付近で視線に沿って遠くまで移動すると、別の斜面からレイが出てしまう。
+    // 逆数を三次曲線で接続し、水平で距離・傾きともに 0、接続点で 1/facing と同じ値・傾きにする。
+    const float grazingLimit = 0.4f;
+    const float t = saturate(facing / grazingLimit);
+    const float weight = t * t * (4.0f - 3.0f * t);
+    return abs(rise) * weight / max(facing, grazingLimit);
 }
 
 float DisplacementPlaneRayLift(float2 uv, float2 duvdx, float2 duvdy, SamplerState heightSampler, float4 detail0,

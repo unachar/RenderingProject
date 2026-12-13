@@ -186,12 +186,12 @@ float3 ApplySceneDisplacementNormal(uint materialID, uint instanceID, float3 nor
         const float3 planeNormal = EvaluateDisplacementPlaneSurfacePrepared(
             heightMap, size, maxLod, rawLod, detailLod, displayDetailLod, fineLod, mean, centerState, normal, heightUv,
             g_SamplerState, detail0, detail1, sceneInstance.World, PomMainLightDirection(worldPos), true, config,
-            realtimeWeight, realtimeGradient, occlusion, centerHeight, hasCenterHeight, isChunkPlane);
+            realtimeWeight, realtimeGradient, occlusion, centerHeight, hasCenterHeight, duvdx, duvdy, isChunkPlane);
 #else
         const float3 planeNormal = EvaluateDisplacementPlaneSurfacePrepared(
             heightMap, size, maxLod, rawLod, detailLod, displayDetailLod, fineLod, mean, centerState, normal, heightUv,
             g_SamplerState, detail0, detail1, sceneInstance.World, float3(0.0f, 1.0f, 0.0f), false, config,
-            realtimeWeight, realtimeGradient, occlusion, centerHeight, hasCenterHeight, isChunkPlane);
+            realtimeWeight, realtimeGradient, occlusion, centerHeight, hasCenterHeight, duvdx, duvdy, isChunkPlane);
 #endif
         g_DisplacementCavity = occlusion.x;
         g_DisplacementSelfShadow = occlusion.y;

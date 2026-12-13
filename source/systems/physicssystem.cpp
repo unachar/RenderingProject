@@ -292,6 +292,85 @@ void PhysicsSystem::DestroyBoneRig(EntityID entity)
     m_BoneRigs.erase(it);
 }
 
+namespace
+{
+    const StaticModelResource* ColliderModel(EntityID entity)
+    {
+        if (!ComponentManager::HasComponent<StaticModelComponent>(entity))
+            return nullptr;
+        return ModelManager::GetStaticModel(ComponentManager::GetComponentUnchecked<StaticModelComponent>(entity).ModelId);
+    }
+
+    void AppendMeshColliderVertices(const StaticModelResource& model, const XMFLOAT3& center, const XMFLOAT3& scale,
+                                   std::vector<XMFLOAT3>& vertices)
+    {
+        for (UINT meshIndex = 0; meshIndex < model.GetMeshCount(); ++meshIndex)
+        {
+            const auto& mesh = model.GetMeshData(meshIndex);
+            vertices.reserve(vertices.size() + mesh.CpuVertices.size());
+            for (const auto& vertex : mesh.CpuVertices)
+            {
+                vertices.push_back({(vertex.Position.x - center.x) * scale.x,
+                                    (vertex.Position.y - center.y) * scale.y,
+                                    (vertex.Position.z - center.z) * scale.z});
+            }
+        }
+    }
+}
+
+void PhysicsSystem::UpdateMeshDebugWire(EntityID entity, const PhysicsComponent& physics,
+                                       const PhysicsColliderGeometry& geometry, PhysicsMeshDebugCache& cache,
+                                       PhysicsTransform& pose) const
+{
+    pose = {geometry.Center, geometry.Rotation};
+    const auto runtime = ProjectManager::IsPlaying() ? m_EntityBodies.find(entity) : m_EntityBodies.end();
+    if (runtime != m_EntityBodies.end())
+    {
+        const auto& body = runtime->second;
+        const auto* backend = GetBackend(body.Engine);
+        if (backend && backend->GetBodyTransform(body.Body, pose))
+        {
+            if (!cache.Valid || cache.Engine != body.Engine || cache.Body != body.Body || cache.PlaySession != m_PlaySession)
+            {
+                cache.Wire = backend->ReadMeshDebugWire(body.Body);
+                cache.Valid = true;
+                cache.Engine = body.Engine;
+                cache.Body = body.Body;
+                cache.PlaySession = m_PlaySession;
+            }
+            return;
+        }
+    }
+
+    const auto* backend = GetBackend(physics.UsePhysicsEngine);
+    if (!backend || !backend->IsAvailable())
+    {
+        cache = {};
+        return;
+    }
+    const auto* model = physics.UsePhysicsEngine == PhysicsEngine::PhysX ? nullptr : ColliderModel(entity);
+    const uint64_t sourceId = model ? model->GetColliderMeshId() : 0;
+    if (cache.Valid && cache.Body == kInvalidPhysicsBody && cache.Engine == physics.UsePhysicsEngine &&
+        cache.SourceId == sourceId && TransformMath::Same(cache.Scale, geometry.Scale) &&
+        TransformMath::Same(cache.ColliderCenter, physics.ColliderCenter) &&
+        TransformMath::Same(cache.HalfExtent, geometry.HalfExtent))
+        return;
+
+    PhysicsBodyDesc desc;
+    desc.Shape = PhysicsShape::Mesh;
+    desc.HalfExtent = geometry.HalfExtent;
+    if (model)
+        AppendMeshColliderVertices(*model, physics.ColliderCenter, geometry.Scale, desc.MeshVertices);
+    cache.Wire = backend->BuildMeshDebugWire(desc);
+    cache.Valid = true;
+    cache.Engine = physics.UsePhysicsEngine;
+    cache.Body = kInvalidPhysicsBody;
+    cache.SourceId = sourceId;
+    cache.Scale = geometry.Scale;
+    cache.ColliderCenter = physics.ColliderCenter;
+    cache.HalfExtent = geometry.HalfExtent;
+}
+
 void PhysicsSystem::CreateEntityBody(EntityID entity)
 {
     if (!ComponentManager::HasComponent<PhysicsComponent>(entity) ||
@@ -308,7 +387,6 @@ void PhysicsSystem::CreateEntityBody(EntityID entity)
     }
 
     const PhysicsColliderGeometry geometry = ComputeColliderGeometry(physics, transform);
-    const XMFLOAT3& scale = geometry.Scale;
     PhysicsBodyDesc desc{};
     desc.BodyType = physics.BodyType;
     desc.Shape = physics.Shape;
@@ -317,23 +395,10 @@ void PhysicsSystem::CreateEntityBody(EntityID entity)
     desc.HalfExtent = geometry.HalfExtent;
     desc.Radius = geometry.Radius;
     desc.Height = geometry.Height;
-    if (physics.Shape == PhysicsShape::Mesh && ComponentManager::HasComponent<StaticModelComponent>(entity))
+    if (physics.Shape == PhysicsShape::Mesh)
     {
-        const auto& modelComponent = ComponentManager::GetComponentUnchecked<StaticModelComponent>(entity);
-        if (StaticModelResource* model = ModelManager::GetStaticModel(modelComponent.ModelId))
-        {
-            for (UINT meshIndex = 0; meshIndex < model->GetMeshCount(); ++meshIndex)
-            {
-                const auto& mesh = model->GetMeshData(meshIndex);
-                desc.MeshVertices.reserve(desc.MeshVertices.size() + mesh.CpuVertices.size());
-                for (const auto& vertex : mesh.CpuVertices)
-                {
-                    desc.MeshVertices.push_back({(vertex.Position.x - physics.ColliderCenter.x) * scale.x,
-                                                 (vertex.Position.y - physics.ColliderCenter.y) * scale.y,
-                                                 (vertex.Position.z - physics.ColliderCenter.z) * scale.z});
-                }
-            }
-        }
+        if (const auto* model = ColliderModel(entity))
+            AppendMeshColliderVertices(*model, physics.ColliderCenter, geometry.Scale, desc.MeshVertices);
     }
     desc.Mass = physics.Mass;
     desc.Friction = physics.Friction;

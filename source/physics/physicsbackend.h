@@ -1,9 +1,11 @@
 #pragma once
 
 #include "physicscomponent.h"
+#include "colliderwire.h"
 #include <DirectXMath.h>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <vector>
 
 using PhysicsBodyHandle = uint64_t;
@@ -42,6 +44,14 @@ struct PhysicsBodyDesc
     uint64_t UserData = 0;
 };
 
+// Mesh collider debug geometry in body-local coordinates; the fallback box is explicit.
+struct PhysicsMeshDebugWire
+{
+    std::vector<DirectX::XMFLOAT3> Positions;
+    std::vector<ColliderWire::Edge> Edges;
+    std::optional<DirectX::XMFLOAT3> BoxHalfExtent;
+};
+
 // いま接触（トリガーなら重なり）している 2 つのボディ。物理ステップ後にバックエンドが報告する。
 struct PhysicsContact
 {
@@ -78,6 +88,13 @@ class IPhysicsBackend
 
     virtual PhysicsBodyHandle CreateBody(const PhysicsBodyDesc& desc) = 0;
     virtual void DestroyBody(PhysicsBodyHandle body) = 0;
+    virtual PhysicsMeshDebugWire BuildMeshDebugWire(const PhysicsBodyDesc& desc) const
+    {
+        PhysicsMeshDebugWire wire;
+        wire.BoxHalfExtent = desc.HalfExtent;
+        return wire;
+    }
+    virtual PhysicsMeshDebugWire ReadMeshDebugWire(PhysicsBodyHandle body) const = 0;
     virtual bool GetBodyTransform(PhysicsBodyHandle body, PhysicsTransform& transform) const = 0;
     virtual void SetBodyTransform(PhysicsBodyHandle body, const PhysicsTransform& transform, bool activate) = 0;
     virtual bool GetBodyVelocity(PhysicsBodyHandle body, DirectX::XMFLOAT3& linear,

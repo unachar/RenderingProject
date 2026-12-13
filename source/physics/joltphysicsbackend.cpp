@@ -289,6 +289,62 @@ class JoltContactTracker final : public ContactListener
     }
 };
 
+namespace
+{
+    ShapeRefC MakeJoltMeshShape(const PhysicsBodyDesc& desc)
+    {
+        if (desc.MeshVertices.size() >= 4)
+        {
+            Array<Vec3> points;
+            points.reserve(desc.MeshVertices.size());
+            for (const XMFLOAT3& vertex : desc.MeshVertices)
+                points.push_back(ToJoltVector(vertex));
+            ConvexHullShapeSettings hullSettings(points);
+            ShapeSettings::ShapeResult hullResult = hullSettings.Create();
+            if (!hullResult.HasError())
+                return hullResult.Get();
+        }
+        return new BoxShape(Vec3(max(desc.HalfExtent.x, 0.001f), max(desc.HalfExtent.y, 0.001f),
+                                 max(desc.HalfExtent.z, 0.001f)));
+    }
+
+    PhysicsMeshDebugWire ReadJoltShapeWire(const Shape* shape)
+    {
+        PhysicsMeshDebugWire wire;
+        if (!shape)
+            return wire;
+        if (shape->GetSubType() == EShapeSubType::Box)
+        {
+            const Vec3 half = static_cast<const BoxShape&>(*shape).GetHalfExtent();
+            wire.BoxHalfExtent = XMFLOAT3(half.GetX(), half.GetY(), half.GetZ());
+        }
+        if (shape->GetSubType() != EShapeSubType::ConvexHull)
+            return wire;
+
+        const auto& hull = static_cast<const ConvexHullShape&>(*shape);
+        const Vec3 centerOfMass = hull.GetCenterOfMass();
+        wire.Positions.reserve(hull.GetNumPoints());
+        for (uint i = 0; i < hull.GetNumPoints(); ++i)
+        {
+            const Vec3 p = hull.GetPoint(i) + centerOfMass;
+            wire.Positions.push_back({p.GetX(), p.GetY(), p.GetZ()});
+        }
+        ColliderWire::EdgeCollector collector(wire.Edges);
+        std::vector<uint> faceVertices;
+        for (uint face = 0; face < hull.GetNumFaces(); ++face)
+        {
+            const uint count = hull.GetNumVerticesInFace(face);
+            if (count < 2)
+                continue;
+            faceVertices.resize(count);
+            hull.GetFaceVertices(face, count, faceVertices.data());
+            for (uint i = 0; i < count; ++i)
+                collector.Add(faceVertices[i], faceVertices[(i + 1) % count]);
+        }
+        return wire;
+    }
+}
+
 class JoltPhysicsBackend final : public IPhysicsBackend
 {
     JoltContactTracker m_ContactTracker{};
@@ -402,26 +458,7 @@ class JoltPhysicsBackend final : public IPhysicsBackend
         switch (desc.Shape)
         {
             case PhysicsShape::Mesh:
-                if (desc.MeshVertices.size() >= 4)
-                {
-                    Array<Vec3> points;
-                    points.reserve(desc.MeshVertices.size());
-                    for (const XMFLOAT3& vertex : desc.MeshVertices)
-                    {
-                        points.push_back(ToJoltVector(vertex));
-                    }
-                    ConvexHullShapeSettings hullSettings(points);
-                    ShapeSettings::ShapeResult hullResult = hullSettings.Create();
-                    if (!hullResult.HasError())
-                    {
-                        shape = hullResult.Get();
-                    }
-                }
-                if (shape == nullptr)
-                {
-                    shape = new BoxShape(Vec3(max(desc.HalfExtent.x, 0.001f), max(desc.HalfExtent.y, 0.001f),
-                                              max(desc.HalfExtent.z, 0.001f)));
-                }
+                shape = MakeJoltMeshShape(desc);
                 break;
             case PhysicsShape::Sphere:
                 shape = new SphereShape(max(desc.Radius, 0.001f));
@@ -508,6 +545,22 @@ class JoltPhysicsBackend final : public IPhysicsBackend
         }
         bodyInterface.DestroyBody(id);
         m_ContactTracker.RemoveBody(id);
+    }
+
+    PhysicsMeshDebugWire BuildMeshDebugWire(const PhysicsBodyDesc& desc) const override
+    {
+        if (!m_Physics)
+            return {};
+        const ShapeRefC shape = MakeJoltMeshShape(desc);
+        return ReadJoltShapeWire(shape.GetPtr());
+    }
+
+    PhysicsMeshDebugWire ReadMeshDebugWire(PhysicsBodyHandle body) const override
+    {
+        if (!m_Physics || body == kInvalidPhysicsBody)
+            return {};
+        const ShapeRefC shape = m_Physics->GetBodyInterface().GetShape(ToBodyId(body));
+        return ReadJoltShapeWire(shape.GetPtr());
     }
 
     bool GetBodyTransform(PhysicsBodyHandle body, PhysicsTransform& transform) const override

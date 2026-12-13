@@ -3204,7 +3204,8 @@ void Raytracing::Execute(ID3D12GraphicsCommandList* commandList, ID3D12Resource*
                 rayShadows && sceneReady && current.GlassReady && Raytracing::UsesMaterialRayShadows();
             lighting.MaterialFlags = {materialShadows ? 1.0f : 0.0f,
                                       materialShadows && current.HasTransmittanceShadowCasters ? 1.0f : 0.0f,
-                                      NeuralRaySamplingEnabled() ? 1.0f : 0.0f, 0.0f};
+                                      NeuralRaySamplingEnabled() ? 1.0f : 0.0f,
+                                      sceneReady && current.GlassReady && ReflectionsRequested() ? 1.0f : 0.0f};
         }
         void* mapped = nullptr;
         D3D12_RANGE noRead{0, 0};

@@ -5,6 +5,7 @@
 #include <memory>
 #include <unordered_map>
 #include <array>
+#include <atomic>
 #include "toonoutlinebuilder.h"
 #include "modelresourcemap.h"
 #include "visibility/visibilitytypes.h"
@@ -114,6 +115,8 @@ class StaticModelResource
   private:
     ModelResourceMap m_ResourceMap;
     vector<StaticMeshData> m_Meshes{};
+    inline static std::atomic_uint64_t s_NextColliderMeshId{1};
+    uint64_t m_ColliderMeshId = s_NextColliderMeshId.fetch_add(1, std::memory_order_relaxed);
     string m_MaterialPath{};
     string m_SourcePath{};
     Visibility::LODMetadata m_LODMetadata{};
@@ -129,6 +132,7 @@ class StaticModelResource
 
     void Clear()
     {
+        m_ColliderMeshId = s_NextColliderMeshId.fetch_add(1, std::memory_order_relaxed);
         m_Positions.clear();
         m_Normals.clear();
         m_TexCoords.clear();
@@ -197,6 +201,9 @@ class StaticModelResource
 
     const ModelResourceMap& GetResourceMap() const { return m_ResourceMap; }
     void RefreshResourceMap(const char* fileName, bool isConvert);
+
+    // ModelId can stay unchanged when a hot reload replaces this resource.
+    uint64_t GetColliderMeshId() const { return m_ColliderMeshId; }
 
     UINT GetMeshCount() const
     {

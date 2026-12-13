@@ -175,20 +175,10 @@ bool RayShadowEvaluateCandidate(uint instance, uint geometryIndex, uint primitiv
             }
         }
     }
-    cosIncident = max(abs(cosIncident), 0.0001f);
-    const float4 optical = RSM_MESHES[instance].Optical;      // IOR, Transmission, Roughness, Metallic
-    const float4 absorption = RSM_MESHES[instance].Absorption; // 吸収係数 RGB, 厚み
-    const float eta = max(optical.x, 1.0f);
-    const float cosTransmitted = sqrt(max(0.0f, 1.0f - (1.0f - cosIncident * cosIncident) / (eta * eta)));
-    const float fresnel = GlassFresnel(cosIncident, 1.0f, eta);
-    const float pathLength = max(absorption.w, 0.0f) / max(cosTransmitted, 0.0001f);
-    const float3 tintDepth = -log(clamp(color.rgb, 1e-4f, 1.0f)) / max(cosTransmitted, 0.0001f);
-    const float3 absorptionDepth = max(absorption.xyz, 0.0f) * pathLength;
-    const float3 beer = exp(-min(tintDepth + absorptionDepth, 80.0f));
-    float3 reflected, slab;
-    GlassSlabWeights(fresnel, beer, reflected, slab);
-    const float3 transmission = saturate(optical.y) * (1.0f - saturate(optical.w)) * slab;
-    transmittance *= saturate(lerp(1.0f, transmission, opacity));
+    const float4 optical = RSM_MESHES[instance].Optical;
+    const float4 absorption = RSM_MESHES[instance].Absorption;
+    transmittance *= GlassShadowTransmission(color.rgb, opacity, cosIncident, optical.x, optical.y, optical.w,
+                                             absorption.xyz, absorption.w);
     return false;
 }
 

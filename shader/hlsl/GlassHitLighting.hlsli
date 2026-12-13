@@ -3,37 +3,10 @@
 
 // 二次ヒットの照明は、ラスタライズされたガラスのマテリアル、モニターやデカールのテクスチャ、
 // 主ピクセルのライトタイル、デノイズ済みの太陽光から意図的に独立させる。
-float3 GlassHitBRDF(float3 N, float3 V, float3 L, float3 color, float metallic, float roughness, float f0,
-                    float diffuseWeight)
-{
-    const float PI = 3.14159265359f;
-    float NoL = saturate(dot(N, L));
-    float NoV = max(saturate(dot(N, V)), 1e-4f);
-    if (NoL <= 0.0f)
-    {
-        return 0.0f;
-    }
-    float3 H = SafeNormalizeCommon(V + L, N);
-    float NoH = saturate(dot(N, H));
-    float VoH = saturate(dot(V, H));
-    float r = clamp(roughness, 0.04f, 1.0f);
-    float a = r * r;
-    float a2 = a * a;
-    float denominator = NoH * NoH * (a2 - 1.0f) + 1.0f;
-    float D = a2 / max(PI * denominator * denominator, 1e-7f);
-    float k = (r + 1.0f) * (r + 1.0f) * 0.125f;
-    float G = (NoL / max(NoL * (1 - k) + k, 1e-5f)) * (NoV / max(NoV * (1 - k) + k, 1e-5f));
-    float dielectricF0 = saturate(f0);
-    float3 F0 = lerp(float3(dielectricF0, dielectricF0, dielectricF0), color, saturate(metallic));
-    float3 F = F0 + (1 - F0) * pow(1 - VoH, 5);
-    float3 specular = D * G * F / max(4 * NoL * NoV, 1e-5f);
-    float3 diffuse = (1 - F) * (1 - saturate(metallic)) * color * saturate(diffuseWeight) / PI;
-    return (diffuse + specular) * NoL;
-}
 
 float3 GlassEvaluateWorldLight(float3 P, float3 N, float3 V, float3 color, float metallic, float roughness, float f0,
                                float diffuseWeight, float4 directionRange, float4 positionType, float4 extra,
-                               float4 lightColor, bool castsShadow)
+                               float4 lightColor, bool castsShadow, PbrSurfacePrecomputed pbr, float sourceRadius)
 {
     float3 L;
     float attenuation, volume;
@@ -59,18 +32,19 @@ float3 GlassEvaluateWorldLight(float3 P, float3 N, float3 V, float3 color, float
     }
     else
     {
-        brdf = GlassHitBRDF(N, V, L, color, metallic, roughness, f0, diffuseWeight);
+        brdf = EvaluatePbrLobes(N, V, L, pbr, (ShadingModelData)0);
     }
     if (max(brdf.x, max(brdf.y, brdf.z)) <= 1e-6f)
     {
         return 0.0f;
     }
     float3 visibility = 1;
-    if (castsShadow && SceneRayFlags.y > 0.5f && SceneRayFlags.z > 0.5f)
+    if (castsShadow && SceneRayFlags.x > 0.5f && SceneRayFlags.z > 0.5f)
     {
-        float range =
-            positionType.w < 0.5f ? SceneRayParameters.x : min(length(positionType.xyz - P), SceneRayParameters.x);
-        visibility = TraceSceneShadowColor(P, N, L, range);
+        if (positionType.w < 0.5f)
+            visibility = TraceSceneDirectionalShadowColor(P, N, L);
+        else
+            visibility = TraceSceneLocalShadowColor(P, N, L, positionType.xyz, sourceRadius);
     }
     return brdf * max(lightColor.rgb, 0) * max(lightColor.a, 0) * attenuation * visibility;
 }
@@ -79,6 +53,8 @@ float3 GlassEvaluateWorldDirect(float3 P, float3 N, float3 V, float3 color, floa
                                 float diffuseWeight)
 {
     float3 result = 0;
+    PbrSurfacePrecomputed pbr = BuildPbrSurfacePrecomputed(N, V, color, float3(metallic, roughness, f0), 0.0f);
+    pbr.DiffuseAlbedoOverPi *= saturate(diffuseWeight);
     bool megaActive = MLForwardGridActive();
     uint count = (uint)clamp((int)round(LightCount.x), 0, MAX_SHADER_LIGHTS);
     [loop] for (uint i = 0; i < count; ++i)
@@ -95,7 +71,7 @@ float3 GlassEvaluateWorldDirect(float3 P, float3 N, float3 V, float3 color, floa
         }
         bool shadow = SceneLightCastsShadowCommon(i, LightShadowData[i].x >= -0.5f);
         result += GlassEvaluateWorldLight(P, N, V, color, metallic, roughness, f0, diffuseWeight, LightDirections[i],
-                                          LightPositionTypes[i], LightExtras[i], LightColors[i], shadow);
+                                          LightPositionTypes[i], LightExtras[i], LightColors[i], shadow, pbr, LightIesProfiles[i].z);
     }
     if (megaActive)
     {
@@ -122,7 +98,8 @@ float3 GlassEvaluateWorldDirect(float3 P, float3 N, float3 V, float3 color, floa
             }
             result +=
                 GlassEvaluateWorldLight(P, N, V, color, metallic, roughness, f0, diffuseWeight, light.DirectionRange,
-                                        light.PositionType, light.Extra, light.Color, MLLightCastsShadow(light));
+                                        light.PositionType, light.Extra, light.Color, MLLightCastsShadow(light), pbr,
+                                        light.IesProfile.z);
         }
     }
     return max(result, 0.0f);

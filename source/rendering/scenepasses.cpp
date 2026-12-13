@@ -460,7 +460,7 @@ void ScenePasses::DrawForwardPlusTransparency()
                 continue;
             }
             hasTransparentObjects = true;
-            if (resolved.Transmission > 0.001f)
+            if (resolved.Transmission > 0.001f || resolved.GraphProgramID >= 0)
             {
                 hasRefractiveObjects = true;
                 break;
@@ -481,7 +481,9 @@ void ScenePasses::DrawForwardPlusTransparency()
         return;
     }
 
-    const bool needGlassRead = hasRefractiveObjects || hasMekakureTargets;
+    // 屈折しない半透明も、反射ヒットと透過影の評価に頂点・インデックスを読む。
+    const bool needGlassRead = hasRefractiveObjects || hasMekakureTargets ||
+        (hasTransparentObjects && (Raytracing::ReflectionsRequested() || Raytracing::UsesMaterialRayShadows()));
     BeginHdrTransparentPass(hasTransparentObjects, hasRefractiveObjects, needGlassRead);
     if (hasTransparentObjects)
     {

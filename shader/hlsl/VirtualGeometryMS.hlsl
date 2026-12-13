@@ -774,6 +774,13 @@ void PatchTriangleCorners(uint index, uint grid, out uint2 pa, out uint2 pb, out
 
 // 頂点のクリップ座標（三角形のカリングで使う。パッチは最大 45 頂点、パック時は最大 60 頂点、クラスターは最大 64 頂点）
 groupshared float4 NativeClip[64];
+// 吸着後の重心座標は合計 EdgeGrid (=128)。2 成分で頂点を一意に識別できる。
+groupshared uint NativePatchKey[64];
+
+uint PatchVertexKey(uint3 weight)
+{
+    return weight.x | (weight.y << 16u);
+}
 // クラスター頂点（mode 1 では最大 64 頂点を並列ロード、mode 2 では先頭 3 要素に対象三角形の 3 頂点を保持し VGPR を節約）
 groupshared NativeVertex NativeClusterVertices[64];
 // 0 = 通常クラスター, 1 = レベル 1〜2 の複数三角形パック, 2 = レベル 3 以上の単一パッチ, 3 = 空
@@ -1028,6 +1035,7 @@ void VGRasterNode(DispatchNodeInputRecord<VGRasterRecord> nodeInput, uint3 group
             const NativeVertex fc = NativeClusterVertices[indices.z];
             const uint3 weight = PatchWeight(PatchVertexCoordinates(localVertex, packedSubGrid), packedSubGrid,
                                              fullFirst, fullSecond, fullThird, PackedFaceEdgeLevels[localFace]);
+            NativePatchKey[lane] = PatchVertexKey(weight);
             sourceVertex = InterpolateNativeVertex(fa, fb, fc, weight);
         }
         else
@@ -1035,6 +1043,7 @@ void VGRasterNode(DispatchNodeInputRecord<VGRasterRecord> nodeInput, uint3 group
             const uint grid = NativeSingleGrid;
             const uint3 weight = PatchWeight(PatchVertexCoordinates(lane, grid), grid, singleFirst, singleSecond,
                                              singleThird, NativeSingleEdgeLevels);
+            NativePatchKey[lane] = PatchVertexKey(weight);
             sourceVertex = InterpolateNativeVertex(NativeClusterVertices[0], NativeClusterVertices[1],
                                                    NativeClusterVertices[2], weight);
         }
@@ -1059,29 +1068,21 @@ void VGRasterNode(DispatchNodeInputRecord<VGRasterRecord> nodeInput, uint3 group
             uint grid = NativeSingleGrid;
             uint localTri = primitiveIndex;
             uint vertexBase = 0u;
-            uint3 firstCorner = singleFirst;
-            uint3 secondCorner = singleSecond;
-            uint3 thirdCorner = singleThird;
-            uint3 edgeLevels = NativeSingleEdgeLevels;
             if (mode == 1u)
             {
                 const uint localFace = primitiveIndex / packedTrisPerFace;
                 localTri = primitiveIndex % packedTrisPerFace;
                 vertexBase = localFace * packedVertsPerFace;
                 grid = packedSubGrid;
-                firstCorner = fullFirst;
-                secondCorner = fullSecond;
-                thirdCorner = fullThird;
-                edgeLevels = PackedFaceEdgeLevels[localFace];
             }
             uint2 pa, pb, pc;
             PatchTriangleCorners(localTri, grid, pa, pb, pc);
             corners3 = vertexBase + uint3(PatchVertexIndex(pa, grid), PatchVertexIndex(pb, grid),
                                           PatchVertexIndex(pc, grid));
-            const uint3 weightA = PatchWeight(pa, grid, firstCorner, secondCorner, thirdCorner, edgeLevels);
-            const uint3 weightB = PatchWeight(pb, grid, firstCorner, secondCorner, thirdCorner, edgeLevels);
-            const uint3 weightC = PatchWeight(pc, grid, firstCorner, secondCorner, thirdCorner, edgeLevels);
-            degenerate = all(weightA == weightB) || all(weightB == weightC) || all(weightC == weightA);
+            const uint a = NativePatchKey[corners3.x];
+            const uint b = NativePatchKey[corners3.y];
+            const uint c = NativePatchKey[corners3.z];
+            degenerate = a == b || b == c || c == a;
         }
         outputTriangles[primitiveIndex] = corners3;
         primitiveOutput[primitiveIndex].Cull =

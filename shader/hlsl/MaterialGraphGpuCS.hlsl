@@ -173,7 +173,8 @@ float4 EncodeNode(float4 v)
     return float4(c, 1);
 }
 
-// ---- Material Output のプレビュー（CPU の ShadeOutput と同じ簡易 PBR。POM は省略）
+#include "PbrMicrofacet.hlsli"
+// ---- Material Output のプレビュー（シーンと共通の GGX / Smith。POM は省略）
 float4 ShadeOutput(MaterialGraphVmOutput graph, PreviewPoint pt, uint2 p)
 {
     float3 n = pt.Input.Normal;
@@ -193,23 +194,18 @@ float4 ShadeOutput(MaterialGraphVmOutput graph, PreviewPoint pt, uint2 p)
     {
         return float4(0, 0, 0, 0);
     }
-    if ((g_OutputPins & 4u) != 0u)
-    {
-        opacity *= 1 - 0.7f * saturate(graph.Transmission);
-    }
+    float transmission = (g_OutputPins & 4u) != 0u ? saturate(graph.Transmission) : 0.0f;
     float3 v = float3(0, 0, -1);
     float3 l = normalize(float3(-0.45f, 0.65f, -0.6f));
     float3 h = normalize(l + v);
     float nDotL = saturate(dot(n, l));
-    float nDotV = saturate(dot(n, v)) + 1e-4f;
+    float nDotV = saturate(dot(n, v));
     float nDotH = saturate(dot(n, h));
     float vDotH = saturate(dot(v, h));
     float a = roughness * roughness;
     float a2 = a * a;
-    float denom = nDotH * nDotH * (a2 - 1.0f) + 1.0f;
-    float d = a2 / (kPi * denom * denom + 1e-6f);
-    float k = (roughness + 1.0f) * (roughness + 1.0f) * 0.125f;
-    float g = (nDotL / (nDotL * (1.0f - k) + k)) * (nDotV / (nDotV * (1.0f - k) + k));
+    float d = PbrGgxDistribution(nDotH, a2);
+    float visibility = PbrSmithVisibility(nDotV, nDotL, a2, PbrSmithRoot(nDotV, a2));
     float oneMinusVdh = 1.0f - vDotH;
     float oneMinusVdh2 = oneMinusVdh * oneMinusVdh;
     float fresnelWeight = oneMinusVdh2 * oneMinusVdh2 * oneMinusVdh;
@@ -219,16 +215,19 @@ float4 ShadeOutput(MaterialGraphVmOutput graph, PreviewPoint pt, uint2 p)
     float sky = n.y * 0.5f + 0.5f;
     float3 f0 = lerp(0.04f.xxx, baseColor, metallic);
     float3 f = f0 + (1 - f0) * fresnelWeight;
-    float3 specular = d * f * g / (4 * nDotL * nDotV + 1e-4f);
-    float3 diffuse = baseColor * (1 - metallic) / kPi;
+    float3 specular = d * f * visibility;
+    float3 diffuse = (1 - f) * baseColor * (1 - metallic) * (1 - transmission) / kPi;
     float3 ambientColor = float3(0.22f, 0.22f, 0.30f) * sky + 0.06f * (1 - sky);
-    float3 ambient = ambientColor * ao * (baseColor * (1 - metallic) + (f0 + (1 - f0) * ambientWeight) * (1 - roughness * 0.7f));
+    float3 environmentF = f0 + (1 - f0) * ambientWeight;
+    float3 ambient = ambientColor * ao * (baseColor * (1 - metallic) * (1 - transmission) * (1 - environmentF)
+                                         + environmentF * (1 - roughness * 0.7f));
     float3 color = (diffuse + specular) * nDotL * 3 + ambient + max(graph.Emissive, 0.0f);
+    uint cell = max(g_Resolution / 8u, 1u);
+    float background = (((p.x / cell) + (p.y / cell)) & 1u) != 0u ? 0.18f : 0.06f;
+    color += background * baseColor * transmission * (1 - metallic) * (1 - environmentF);
     color = color / (1 + color);
     if (opacity < 0.999f)
     {
-        uint cell = max(g_Resolution / 8u, 1u);
-        float background = (((p.x / cell) + (p.y / cell)) & 1u) != 0u ? 0.18f : 0.06f;
         color = color * opacity + background * (1 - opacity);
     }
     return float4(LinearToSrgb(color), 1);

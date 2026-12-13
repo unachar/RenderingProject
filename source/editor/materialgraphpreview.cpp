@@ -510,15 +510,13 @@ namespace MaterialGraphPreview
             float opacity = Saturate(in(Pin::Opacity).V[0]);
             const float mask = in(Pin::OpacityMask).V[0];
             const float ao = Saturate(in(Pin::AO).V[0]);
-            const float transmission = Saturate(in(Pin::Transmission).V[0]);
+            const float transmission = info.Transmission ? Saturate(in(Pin::Transmission).V[0]) : 0.0f;
             if (info.OpacityMask && mask < ClipValue(graph))
             {
                 return 0; // Opacity Mask
             }
-            if (info.Transmission)
-            {
-                opacity *= 1.0f - 0.7f * transmission; // 透過の目安（背景が透けて見える）
-            }
+            const int cell = (std::max)(resolution / 8, 1);
+            const float background = (((x / cell) + (y / cell)) & 1) ? 0.18f : 0.06f;
 
             float n[3] = {c.Normal[0], c.Normal[1], c.Normal[2]};
             if (hasTangentNormal)
@@ -553,14 +551,16 @@ namespace MaterialGraphPreview
                 k /= hl;
             }
             const float nDotL = Saturate(Dot3(n, l));
-            const float nDotV = Saturate(Dot3(n, v)) + 1e-4f;
+            const float nDotV = Saturate(Dot3(n, v));
             const float nDotH = Saturate(Dot3(n, h));
             const float vDotH = Saturate(Dot3(v, h));
             const float a = roughness * roughness;
             const float a2 = a * a;
-            const float d = a2 / (kPi * powf(nDotH * nDotH * (a2 - 1.0f) + 1.0f, 2.0f) + 1e-6f);
-            const float k = (roughness + 1.0f) * (roughness + 1.0f) / 8.0f;
-            const float g = (nDotL / (nDotL * (1.0f - k) + k)) * (nDotV / (nDotV * (1.0f - k) + k));
+            const float denom = (1.0f - nDotH * nDotH) + a2 * nDotH * nDotH;
+            const float d = a2 / (kPi * denom * denom);
+            const float smithV = sqrtf(a2 + (1.0f - a2) * nDotV * nDotV);
+            const float smithL = sqrtf(a2 + (1.0f - a2) * nDotL * nDotL);
+            const float visibility = 0.5f / (std::max)(nDotL * smithV + nDotV * smithL, 1e-6f);
             const float fresnelWeight = powf(1.0f - vDotH, 5.0f);
             const float ambientWeight = powf(1.0f - nDotV, 5.0f);
             const float sky = n[1] * 0.5f + 0.5f;
@@ -571,19 +571,19 @@ namespace MaterialGraphPreview
             {
                 const float f0 = 0.04f + (baseColor[i] - 0.04f) * metallic;
                 const float f = f0 + (1.0f - f0) * fresnelWeight;
-                const float specular = d * f * g / (4.0f * nDotL * nDotV + 1e-4f);
-                const float diffuse = baseColor[i] * (1.0f - metallic) / kPi;
+                const float specular = d * f * visibility;
+                const float diffuse = (1.0f - f) * baseColor[i] * (1.0f - metallic) * (1.0f - transmission) / kPi;
                 const float ambientColor = (i == 2 ? 0.30f : 0.22f) * sky + 0.06f * (1.0f - sky);
+                const float environmentF = f0 + (1.0f - f0) * ambientWeight;
                 const float ambient = ambientColor * ao *
-                                      (baseColor[i] * (1.0f - metallic) +
-                                       (f0 + (1.0f - f0) * ambientWeight) * (1.0f - roughness * 0.7f));
+                                      (baseColor[i] * (1.0f - metallic) * (1.0f - transmission) * (1.0f - environmentF) +
+                                       environmentF * (1.0f - roughness * 0.7f));
                 color[i] = (diffuse + specular) * nDotL * light + ambient + (std::max)(emissive.V[i], 0.0f);
+                color[i] += background * baseColor[i] * transmission * (1.0f - metallic) * (1.0f - environmentF);
                 color[i] = color[i] / (1.0f + color[i]); // Reinhard
             }
             if (opacity < 0.999f)
             {
-                const int cell = (std::max)(resolution / 8, 1);
-                const float background = (((x / cell) + (y / cell)) & 1) ? 0.18f : 0.06f;
                 for (float& channel : color)
                 {
                     channel = channel * opacity + background * (1.0f - opacity);

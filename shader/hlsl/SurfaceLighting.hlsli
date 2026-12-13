@@ -2,6 +2,7 @@
 
 #ifndef SURFACE_LIGHTING_INCLUDED
 #define SURFACE_LIGHTING_INCLUDED
+#include "PbrMicrofacet.hlsli"
 #include "ToonLighting.hlsli"
 #include "HeightFog.hlsli"
 
@@ -617,10 +618,7 @@ struct PbrSurfacePrecomputed
     float Alpha;
     float Alpha2;
     float NdotV;
-    float G_V;
-    float K;
-    float TerminatorWidth;
-    float InvOnePlusTerminator;
+    float SmithView;
     bool HasDfg;
 };
 
@@ -638,11 +636,7 @@ PbrSurfacePrecomputed BuildPbrSurfacePrecomputed(float3 N, float3 V, float3 albe
     pbr.Alpha = pbr.Roughness * pbr.Roughness;
     pbr.Alpha2 = pbr.Alpha * pbr.Alpha;
     pbr.NdotV = saturate(dot(N, V));
-    float r = pbr.Roughness + 1.0f;
-    pbr.K = (r * r) * 0.125f;
-    pbr.G_V = pbr.NdotV / max(pbr.NdotV * (1.0f - pbr.K) + pbr.K, 0.00001f);
-    pbr.TerminatorWidth = lerp(0.08f, 0.45f, saturate(shadowSoftness * 2.0f));
-    pbr.InvOnePlusTerminator = 1.0f / (1.0f + pbr.TerminatorWidth);
+    pbr.SmithView = PbrSmithRoot(pbr.NdotV, pbr.Alpha2);
     pbr.EnergyCompensation = float3(1.0f, 1.0f, 1.0f);
     pbr.Dfg = float2(0.0f, 0.0f);
     pbr.HasDfg = false;
@@ -656,7 +650,7 @@ PbrSurfacePrecomputed BuildPbrSurfacePrecomputed(float3 N, float3 V, float3 albe
     return pbr;
 }
 
-float3 EvaluatePbrDirectLightPrecomputed(float3 N, float3 V, float3 L, float3 radiance, PbrSurfacePrecomputed pbr)
+float3 EvaluatePbrLobes(float3 N, float3 V, float3 L, PbrSurfacePrecomputed pbr, ShadingModelData shading)
 {
     const float PI = 3.14159265359f;
     float3 H = SafeNormalizeCommon(L + V, N);
@@ -666,11 +660,9 @@ float3 EvaluatePbrDirectLightPrecomputed(float3 N, float3 V, float3 L, float3 ra
     float NdotH = saturate(dot(N, H));
     float VdotH = saturate(dot(V, H));
 
-    float d = NdotH * NdotH * (pbr.Alpha2 - 1.0f) + 1.0f;
-    float D = pbr.Alpha2 / max(PI * d * d, 0.00001f);
-
-    float G_L = NdotLScalar / max(NdotLScalar * (1.0f - pbr.K) + pbr.K, 0.00001f);
-    float G = G_L * pbr.G_V;
+    // GGX 分布と高さ相関 Smith 可視性。滑らかな誘電体のピークを固定の分母で切らない。
+    float D = PbrGgxDistribution(NdotH, pbr.Alpha2);
+    float visibility = PbrSmithVisibility(pbr.NdotV, NdotLScalar, pbr.Alpha2, pbr.SmithView);
 
     float oneMinusVdotH = 1.0f - VdotH;
     float oneMinusVdotH2 = oneMinusVdotH * oneMinusVdotH;
@@ -678,8 +670,8 @@ float3 EvaluatePbrDirectLightPrecomputed(float3 N, float3 V, float3 L, float3 ra
 
     float3 F = pbr.F0 + (1.0f - pbr.F0) * oneMinusVdotH5;
 
-    const uint model = g_ShadingModel.Model;
-    const float strength = g_ShadingModel.Strength;
+    const uint model = shading.Model;
+    const float strength = shading.Strength;
     if (model == kShadingAnisotropic && strength > 0.0f)
     {
         // 面の接線方向の異方性 GGX（Burley 2012）。
@@ -706,16 +698,12 @@ float3 EvaluatePbrDirectLightPrecomputed(float3 N, float3 V, float3 L, float3 ra
         D = lerp(D, twoLobe, strength);
     }
 
-    float3 specularBRDF = D * G * F;
-    specularBRDF /= max(4.0f * NdotLScalar * pbr.NdotV, 0.00001f);
+    float3 specularBRDF = D * visibility * F;
     specularBRDF *= pbr.EnergyCompensation;
 
     float3 diffuseBRDF = (1.0f - F) * pbr.DiffuseAlbedoOverPi;
 
-    float wrappedNdotL = saturate((rawNdotL + pbr.TerminatorWidth) * pbr.InvOnePlusTerminator);
-    wrappedNdotL = wrappedNdotL * wrappedNdotL * (3.0f - 2.0f * wrappedNdotL);
-
-    float3 diffuseTerm = diffuseBRDF * wrappedNdotL;
+    float3 diffuseTerm = diffuseBRDF * NdotLScalar;
     float3 specularTerm = specularBRDF * NdotLScalar;
     float3 extra = 0.0f;
 
@@ -725,7 +713,7 @@ float3 EvaluatePbrDirectLightPrecomputed(float3 N, float3 V, float3 L, float3 ra
         // 明暗境界を柔らかい赤みへ変え、正規化して総エネルギーを保つ。
         float3 wrap = float3(0.55f, 0.22f, 0.16f) * strength;
         float3 scattered = saturate((rawNdotL + wrap) / (1.0f + wrap)) / (1.0f + wrap);
-        diffuseTerm = diffuseBRDF * lerp(wrappedNdotL.xxx, scattered, strength);
+        diffuseTerm = diffuseBRDF * lerp(NdotLScalar.xxx, scattered, strength);
         // 耳や指などの薄い部分：裏から透過する光。
         float3 transmitDirection = SafeNormalizeCommon(L + N * 0.35f, L);
         float transmission = pow(saturate(dot(V, -transmitDirection)), 4.0f) * saturate(-rawNdotL + 0.3f);
@@ -764,7 +752,12 @@ float3 EvaluatePbrDirectLightPrecomputed(float3 N, float3 V, float3 L, float3 ra
         extra += (coatD * coatV * coatF * NdotLScalar).xxx;
     }
 
-    return (diffuseTerm + specularTerm * g_LightSpecularScale + extra) * radiance;
+    return diffuseTerm + specularTerm * g_LightSpecularScale + extra;
+}
+
+float3 EvaluatePbrDirectLightPrecomputed(float3 N, float3 V, float3 L, float3 radiance, PbrSurfacePrecomputed pbr)
+{
+    return EvaluatePbrLobes(N, V, L, pbr, g_ShadingModel) * radiance;
 }
 
 float3 EvaluatePbrDirectLight(float3 N, float3 V, float3 L, float3 radiance, float3 albedo, float3 materialData,
@@ -1098,7 +1091,7 @@ void AccumulateSurfaceLight(int cbIndex, float4 lightDirection, float4 lightPosi
         if (!decalLight && useInlineShadow && !useRayShadow)
         {
             // マテリアル対応の影レイ（RP_RAY_SHADOW_MATERIALS）では、半透明キャスターの色付き透過率まで返る
-            if (directionalShadow && IsLiveToonClass(g_LiveToonClass))
+            if (directionalShadow && (evaluatePbr || IsLiveToonClass(g_LiveToonClass)))
             {
                 shadowVisibility = TraceSceneDirectionalShadowColor(worldPos + g_PomShadowOffset, normal, singleDir);
             }
@@ -1692,7 +1685,8 @@ float3 BlendLocalReflection(float3 fallback, float3 position, float3 direction, 
 }
 
 float3 EvaluateSurfaceEnvironment(SurfaceData surface, float3 viewDir, float3 worldPosition, float2 screenUv,
-                                  float shadowSoftness, float3 pbrDirectLight)
+                                  float shadowSoftness, float3 pbrDirectLight, bool opaqueReceiver = true,
+                                  bool hasSurfaceReflection = false, float3 surfaceReflection = float3(0, 0, 0))
 {
     const float PI = 3.14159265359f;
     float3 N = surface.NormalWS;
@@ -1712,8 +1706,9 @@ float3 EvaluateSurfaceEnvironment(SurfaceData surface, float3 viewDir, float3 wo
     bool hasDxrReflection = false;
     bool useEnvSpecularMap = true;
 #ifdef SHADER_RAYTRACING
-    hasDxrReflection = RaytracingFlags.w > 0.5f;
-    useEnvSpecularMap = !(SceneRayFlags.x > 0.5f || hasDxrReflection);
+    // 画面空間の反射と GI は不透明面の位置・法線で生成される。手前の水面には使わない。
+    hasDxrReflection = hasSurfaceReflection || (opaqueReceiver && RaytracingFlags.w > 0.5f);
+    useEnvSpecularMap = !hasDxrReflection && (!opaqueReceiver || SceneRayFlags.x <= 0.5f);
 #endif
     const bool needsCoatEnvironment = (model == kShadingClearCoat && modelStrength > 0.0f && !hasDxrReflection);
 
@@ -1730,15 +1725,20 @@ float3 EvaluateSurfaceEnvironment(SurfaceData surface, float3 viewDir, float3 wo
         envSpecular = EnvironmentTexture.SampleLevel(TextureSampler, reflectionUV, roughness * maxMip).rgb;
     }
 #ifdef SHADER_RAYTRACING
+    else if (hasSurfaceReflection)
+    {
+        envSpecular = surfaceReflection;
+    }
     else if (hasDxrReflection)
     {
         envSpecular = RaytracedReflections.SampleLevel(TextureSampler, screenUv, 0).rgb;
     }
 #endif
-    envSpecular = BlendLocalReflection(envSpecular, worldPosition, R, roughness, hasDxrReflection);
+    if (!hasSurfaceReflection)
+        envSpecular = BlendLocalReflection(envSpecular, worldPosition, R, roughness, hasDxrReflection);
 
     // DXR GI 有効時は拡散環境光が 0 で置き換わるため、シェーン以外では環境マップの放射照度サンプルと三角関数を省略する。
-    const bool suppressAmbientDiffuse = (HdrFlags.w > 1.5f && Flags.w > 0.0f);
+    const bool suppressAmbientDiffuse = opaqueReceiver && HdrFlags.w > 1.5f && Flags.w > 0.0f;
     const bool needsIrradiance = !suppressAmbientDiffuse || (model == kShadingSheen && modelStrength > 0.0f);
     float3 irradiance = float3(0.0f, 0.0f, 0.0f);
     if (needsIrradiance)
@@ -1782,6 +1782,14 @@ float3 EvaluateSurfaceEnvironment(SurfaceData surface, float3 viewDir, float3 wo
     // マテリアルの AO、粗さ、視線角から反射ローブの遮蔽を求める。
     // 粗い面では AO に収束し、滑らかな面の浅い視線角では反射を保つ。
     float materialAo = saturate(surface.AO);
+    // 同じ遮蔽物を複数の AO が検出しても重ね掛けしない。直接光は光源ごとの可視性で遮蔽済み。
+    if (opaqueReceiver && Flags.w > 0.0f)
+    {
+        if (HdrFlags.z > 0.5f)
+            materialAo = min(materialAo, saturate(VisibilityBitmaskAO.SampleLevel(TextureSampler, screenUv, 0).r));
+        if (RaytracingFlags.x > 0.5f && RaytracingFlags.y > 0.5f)
+            materialAo = min(materialAo, saturate(RaytracedVisibility.SampleLevel(TextureSampler, screenUv, 0).g));
+    }
     float specularOcclusion =
         saturate(pow(max(NdotV + materialAo, 0.0f), exp2(-16.0f * roughness - 1.0f)) - 1.0f + materialAo);
     float3 ambientSpecular = envSpecular * specularWeight;
@@ -1803,7 +1811,8 @@ float3 EvaluateSurfaceEnvironment(SurfaceData surface, float3 viewDir, float3 wo
         ambientSpecular += irradiance * lerp(1.0f, albedo, 0.5f) * sheenAlbedo * modelStrength;
     }
 
-    float3 ambient = ambientDiffuse * materialAo + ambientSpecular * specularOcclusion;
+    // 反射レイは既に遮蔽を評価している。環境マップにのみ鏡面 AO を適用する。
+    float3 ambient = ambientDiffuse * materialAo + ambientSpecular * (hasDxrReflection ? 1.0f : specularOcclusion);
 
     if (SkyParameters.x > 0.5f)
     {
@@ -1826,6 +1835,13 @@ float3 EvaluateSurfaceEnvironment(SurfaceData surface, float3 viewDir, float3 wo
                 EvaluatePbrDirectLight(N, V, moonDirection, moonRadiance, albedo,
                                        float3(surface.Metallic, surface.Roughness, surface.F0), shadowSoftness);
         }
+    }
+    if (opaqueReceiver && Flags.w > 0.0f && HdrFlags.w > 0.5f)
+    {
+        const float3 indirect = DeinterleavedSSGI.SampleLevel(TextureSampler, screenUv, 0).rgb;
+        // GI の可視性はトレース済み。拡散ローブにだけ入射光を加える。
+        // DXR は放射照度、SSGI は周辺の放射輝度の加重平均を返す。
+        ambient += indirect * ambientKD * albedo * (suppressAmbientDiffuse ? 1.0f / PI : 1.0f);
     }
     return pbrDirectLight + ambient + surface.Emissive;
 }

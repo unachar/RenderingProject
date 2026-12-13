@@ -11,6 +11,7 @@ cbuffer SceneRayGlobals : register(b5)
     // x = マテリアル対応の影レイが有効（アルファテスト / 透過率のキャスターを影レイで評価する）
     // y = 透過率のキャスターがある（太陽のデノイズ済み可視性に、色付きの透過率を掛ける）
     // z = ローカルライトの影でニューラルレイ選択を使う
+    // w = 半透明面からのインライン反射（反射設定が有効かつ TLAS とヒット表が準備済み）
     float4 SceneRayMaterialFlags;
 };
 #endif
@@ -73,26 +74,24 @@ float TraceSceneShadow(float3 position, float3 normal, float3 lightDirection, fl
     return SceneShadowScalar(TraceSceneShadowColor(position, normal, lightDirection, maximumDistance));
 }
 
-// 太陽：デノイズ済みの可視性（RaytracingCS：不透明 + アルファテスト）に掛ける、半透明キャスターの色付き透過率。
-// 透過率のキャスターだけ（マスク 0x08、modes = 透過率のみ）を太陽の中心方向へ 1 本で評価する。
-float3 TraceSceneSunTransmittance(float3 position, float3 normal, float3 lightDirection)
+float3 TraceDirectionalSample(float3 position, float3 normal, float3 direction, bool transmissionOnly)
 {
 #if defined(RP_RAY_SHADOW_MATERIALS)
-    [branch] if (SceneRayMaterialFlags.y > 0.5f && SceneRayFlags.z > 0.5f)
+    if (transmissionOnly)
     {
-        return RayShadowTraceColor(MakeSceneShadowRay(position, normal, lightDirection, SceneRayParameters.x), 2u);
+        return RayShadowTraceColor(MakeSceneShadowRay(position, normal, direction, SceneRayParameters.x), 2u);
     }
 #endif
-    return 1.0f;
+    return TraceSceneShadowColor(position, normal, direction, SceneRayParameters.x);
 }
 
-float3 TraceSceneDirectionalShadowColor(float3 position, float3 normal, float3 direction)
+float3 TraceSceneDirectionalShadowColor(float3 position, float3 normal, float3 direction, bool transmissionOnly = false)
 {
     const float radius = SceneRayParameters.z;
     const uint sampleCount = (uint)clamp(-SceneRayParameters.w, 1.0f, 8.0f);
     if (radius <= 0.0f || sampleCount == 1u)
     {
-        return TraceSceneShadowColor(position, normal, direction, SceneRayParameters.x);
+        return TraceDirectionalSample(position, normal, direction, transmissionOnly);
     }
 
     const float3 up = abs(direction.y) < 0.99f ? float3(0, 1, 0) : float3(1, 0, 0);
@@ -105,9 +104,19 @@ float3 TraceSceneDirectionalShadowColor(float3 position, float3 normal, float3 d
         const float distanceFromCenter = radius * sqrt((sample + 0.5f) / sampleCount);
         const float3 rayDirection = normalize(direction + distanceFromCenter *
             (cos(angle) * tangent + sin(angle) * bitangent));
-        visibility += TraceSceneShadowColor(position, normal, rayDirection, SceneRayParameters.x);
+        visibility += TraceDirectionalSample(position, normal, rayDirection, transmissionOnly);
     }
     return visibility / sampleCount;
+}
+
+// 不透明な遮蔽はデノイズ済み。半透明キャスターの透過率だけを同じ太陽円盤で積分する。
+float3 TraceSceneSunTransmittance(float3 position, float3 normal, float3 lightDirection)
+{
+#if defined(RP_RAY_SHADOW_MATERIALS)
+    [branch] if (SceneRayMaterialFlags.y > 0.5f && SceneRayFlags.z > 0.5f)
+        return TraceSceneDirectionalShadowColor(position, normal, lightDirection, true);
+#endif
+    return 1.0f;
 }
 
 float TraceSceneDirectionalShadow(float3 position, float3 normal, float3 direction)

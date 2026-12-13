@@ -507,7 +507,9 @@ float4 ShadeForward(in PSInput3D In, bool frontFace = true)
     [branch] if (pbr || transparent || btdf || bsdf)
     {
         SurfaceData surface = BuildLightingSurface(baseColor, surfaceNormal, material.rgb, assetEmissionAO);
-        surface.Transmission = saturate(Transparent0.y);
+        g_ShadingModel = DecodeShadingModel(EncodeShadingModel(assetMaterial, 0.0f));
+        surface.Transmission = saturate(materialGraph.Active && materialGraph.Out2.z >= 0
+                                        ? materialGraph.Transmission : Transparent0.y);
         surface.IOR = max(Transparent0.x, 1.0f);
         surface.Thickness = max(Transparent1.x, 0.0f);
         surface.AbsorptionColor = max(Transparent1.yzw, 0.0f);
@@ -527,20 +529,30 @@ float4 ShadeForward(in PSInput3D In, bool frontFace = true)
         // 透過率は BSDF ローブの重みであり、(1-alpha) ではない。alpha は
         // 幾何的な被覆率なので、全面を覆うガラスでも alpha=1 を使える。
         float glassWeight = surface.Transmission * (1.0f - saturate(surface.Metallic));
+        const bool transparentReceiver = transparent || glassWeight > 0.001f || surface.Opacity < 1.0f;
+        float3 reflectedScene = 0;
+        bool hasSurfaceReflection = false;
 #ifdef SHADER_RAYTRACING
+        hasSurfaceReflection = transparentReceiver && SceneRayMaterialFlags.w > 0.5f && SceneRayFlags.w > 0.5f;
+        [branch] if (hasSurfaceReflection)
+        {
+            reflectedScene = TraceTransparentReflection(In.WorldPos, surfaceNormal, viewDir, saturate(surface.Roughness));
+        }
         // ジオメトリガラスの経路追跡が担当するピクセルは、後段の直接光ループを使わないため先に判定する。
         [branch] if (glassWeight > 0.001f)
         {
             float3 geometryRadiance;
             bool ownsPixel;
             if (TraceGeometryGlass(In.WorldPos, viewDir, glassRayDx, glassRayDy, glassOriginDx, glassOriginDy,
-                                   geometryRadiance, ownsPixel))
+                                   surface, materialGraph.Active, geometryRadiance, ownsPixel))
             {
                 // 最も手前のラスターレイヤーだけが、追跡した経路全体を担当する。
                 if (!ownsPixel)
                 {
                     clip(-1.0f);
                 }
+                float reflection = GlassFresnel(abs(dot(surfaceNormal, viewDir)), 1.0f, surface.IOR);
+                geometryRadiance += reflectedScene * reflection;
                 return float4(geometryRadiance * surface.Opacity, surface.Opacity);
             }
         }
@@ -579,9 +591,13 @@ float4 ShadeForward(in PSInput3D In, bool frontFace = true)
             }
             else
             {
-                color = EvaluateSurfaceEnvironment(surface, viewDir, In.WorldPos, screenUv, shadowSoftness, directLight);
-                color = ApplySurfaceScreenEffects(color - surface.Emissive, surface.Emissive, screenUv,
-                                                  surface.BaseColor * (1.0f - surface.Metallic));
+                color = EvaluateSurfaceEnvironment(surface, viewDir, In.WorldPos, screenUv, shadowSoftness, directLight,
+                                                   !transparentReceiver, hasSurfaceReflection, reflectedScene);
+                if (Flags.w > 0.0f)
+                {
+                    const float4 media = AtmosphereTexture.SampleLevel(TextureSampler, screenUv, 0);
+                    color = color * saturate(media.a) + media.rgb;
+                }
             }
         }
 
@@ -618,7 +634,7 @@ float4 ShadeForward(in PSInput3D In, bool frontFace = true)
                                                  filterRadius, true, viewDir, 0.0f, float3(0.0f, surface.Roughness, f0),
                                                  shadowSoftness, specularDirect, glassLightDir, glassLightColor,
                                                  glassAttenuation, glassVolume, glassRange, glassVisibility, false);
-            float3 glassColor = specularDirect + T * background + surface.Emissive;
+            float3 glassColor = specularDirect + R * reflectedScene + T * background + surface.Emissive;
             if (glassWeight >= 0.999f)
             {
                 premultiplied = glassColor * surface.Opacity;

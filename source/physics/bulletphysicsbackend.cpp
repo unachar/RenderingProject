@@ -4,7 +4,37 @@
 #include <btBulletDynamicsCommon.h>
 #include <BulletDynamics/ConstraintSolver/btGeneric6DofSpring2Constraint.h>
 #include <BulletCollision/CollisionShapes/btConvexHullShape.h>
+#include <LinearMath/btConvexHullComputer.h>
 #include <unordered_map>
+
+namespace
+{
+    template<typename Scalar>
+    PhysicsMeshDebugWire BulletHullWire(const Scalar* points, int stride, int count)
+    {
+        PhysicsMeshDebugWire wire;
+        if (count < 2)
+            return wire;
+
+        btConvexHullComputer hull;
+        hull.compute(points, stride, count, 0.0f, 0.0f);
+        wire.Positions.reserve(hull.vertices.size());
+        for (int i = 0; i < hull.vertices.size(); ++i)
+        {
+            const btVector3& v = hull.vertices[i];
+            wire.Positions.push_back({static_cast<float>(v.x()), static_cast<float>(v.y()), static_cast<float>(v.z())});
+        }
+        // The hull returns each undirected edge twice. Keep only one direction.
+        for (int i = 0; i < hull.edges.size(); ++i)
+        {
+            const auto& edge = hull.edges[i];
+            if (edge.getSourceVertex() < edge.getTargetVertex())
+                wire.Edges.push_back({static_cast<uint32_t>(edge.getSourceVertex()),
+                                      static_cast<uint32_t>(edge.getTargetVertex())});
+        }
+        return wire;
+    }
+}
 
 btVector3 ToBt(const XMFLOAT3& value)
 {
@@ -223,6 +253,36 @@ class BulletPhysicsBackend final : public IPhysicsBackend
             m_World->removeRigidBody(it->second.Body.get());
         }
         m_Bodies.erase(it);
+    }
+
+    PhysicsMeshDebugWire BuildMeshDebugWire(const PhysicsBodyDesc& desc) const override
+    {
+        if (desc.MeshVertices.empty())
+            return IPhysicsBackend::BuildMeshDebugWire(desc);
+        return BulletHullWire(&desc.MeshVertices.front().x, sizeof(XMFLOAT3), static_cast<int>(desc.MeshVertices.size()));
+    }
+
+    PhysicsMeshDebugWire ReadMeshDebugWire(PhysicsBodyHandle body) const override
+    {
+        const auto it = m_Bodies.find(body);
+        if (it == m_Bodies.end())
+            return {};
+        const auto& shape = *it->second.Shape;
+        if (shape.getShapeType() == CONVEX_HULL_SHAPE_PROXYTYPE)
+        {
+            const auto& hull = static_cast<const btConvexHullShape&>(shape);
+            if (hull.getNumPoints() < 2)
+                return {};
+            return BulletHullWire(&hull.getUnscaledPoints()[0].getX(), sizeof(btVector3), hull.getNumPoints());
+        }
+        PhysicsMeshDebugWire wire;
+        if (shape.getShapeType() == BOX_SHAPE_PROXYTYPE)
+        {
+            const btVector3 half = static_cast<const btBoxShape&>(shape).getHalfExtentsWithMargin();
+            wire.BoxHalfExtent = XMFLOAT3(static_cast<float>(half.x()), static_cast<float>(half.y()),
+                                          static_cast<float>(half.z()));
+        }
+        return wire;
     }
 
     bool GetBodyTransform(PhysicsBodyHandle body, PhysicsTransform& transform) const override
