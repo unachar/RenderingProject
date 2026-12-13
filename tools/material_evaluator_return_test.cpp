@@ -85,6 +85,16 @@ struct Fixture
 
 int main()
 {
+    // The definition palette and the serialized node kinds do not have the same order.
+    const auto definitions = MaterialGraph::Definitions();
+    for (const auto& definition : definitions)
+    {
+        Check(&MaterialGraph::Definition(definition.Kind) == &definition, "Wrong definition for node kind");
+    }
+    for (const int unknown : {-1, std::numeric_limits<int>::max()})
+    {
+        Check(&MaterialGraph::Definition(static_cast<Kind>(unknown)) == &definitions.front(), "Unknown node fallback");
+    }
     {
         Fixture f(Kind::FlipbookUV);
         f.Context.UV[0] = .25f;

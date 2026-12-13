@@ -18,7 +18,7 @@ namespace
     constexpr size_t MaxNodes = 2048;
     constexpr size_t MaxLinks = 8192;
     constexpr uint64_t MaxIdentity = (uint64_t{1} << 53) - 1;
-    const std::vector<MaterialNodeDefinition> NodeDefinitions = {
+    const MaterialNodeDefinition NodeDefinitionTable[] = {
         // 定数：入力ピンは成分ごと（未接続 = ノード上の値 node.Value[i]。接続 = 入力の値）
         {Kind::Constant, "Constant", Type::Scalar, {{"Value", Type::Scalar}}},
         {Kind::ScalarParameter, "Scalar Parameter", Type::Scalar, {}},
@@ -548,6 +548,22 @@ namespace
         {Kind::ViewSize, "View Size", Type::Vector2, {}},
         {Kind::SceneTexelSize, "Scene Texel Size", Type::Vector2, {}}};
 
+    constexpr std::span<const MaterialNodeDefinition> NodeDefinitions{NodeDefinitionTable};
+
+    // 表示順は列挙値順とは限らない。画素・入力ピンごとに全定義を探さず、最初の一致を一度だけ記録する。
+    const auto DefinitionsByKind = [] {
+        std::array<const MaterialNodeDefinition*, NodeDefinitions.size()> index{};
+        for (const auto& definition : NodeDefinitions)
+        {
+            const auto key = static_cast<size_t>(definition.Kind);
+            if (key < index.size() && !index[key])
+            {
+                index[key] = &definition;
+            }
+        }
+        return index;
+    }();
+
     int Dimensions(Type type)
     {
         return type == Type::Numeric ? 1 : static_cast<int>(type);
@@ -578,6 +594,12 @@ std::span<const MaterialNodeDefinition> MaterialGraph::Definitions()
 
 const MaterialNodeDefinition& MaterialGraph::Definition(MaterialNodeKind kind)
 {
+    const auto key = static_cast<size_t>(kind);
+    if (key < DefinitionsByKind.size() && DefinitionsByKind[key])
+    {
+        return *DefinitionsByKind[key];
+    }
+    // 将来、列挙値に飛び番が入った場合も従来の検索と未知の種類の扱いを保つ。
     for (const auto& definition : NodeDefinitions)
     {
         if (definition.Kind == kind)
