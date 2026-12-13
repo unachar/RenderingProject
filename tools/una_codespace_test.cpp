@@ -69,6 +69,24 @@ int main()
     check(matches.ReplaceStart == 14 && matches.ReplaceEnd == 17, "attribute includes @ exactly once");
     expect("float moveSpeed; float3 moveDir; float3 next = ", "moveDir", true);
     expect("float moveSpeed; float3 moveDir; float3 next = mo", "moveDir");
+    // Incomplete edits may contain repeated declarations. Shadow in place without merging kinds.
+    const std::string shadow = "float zzMark; float zzMate; bool zzMark() {} int zzMark(int n) {} "
+                               "void Demo() { float3 zzMark; ";
+    expect(shadow + "zzM", "zzMark");
+    check(matches.size() == 3 && matches[0].Kind == Una::CompletionKind::Variable &&
+          matches[0].Detail == "float3 zzMark" && matches[1].Label == "zzMate" &&
+          matches[2].Kind == Una::CompletionKind::Function && matches[2].Detail == "int zzMark(...)",
+          "shadowing retains first slot and independent function signature");
+    expect(shadow + "} zzM", "zzMark");
+    check(matches.size() == 3 && matches[0].Detail == "float zzMark", "restore outer binding");
+    std::string many = "void OnUpdate(float dt) { ";
+    for (int i = 0; i < 4096; ++i)
+    {
+        many += "float zzItem" + std::to_string(i) + "; ";
+    }
+    expect(many + "{ float3 zzItem0; zzI", "zzItem0");
+    check(matches.size() == 4096 && matches[0].Detail == "float3 zzItem0" && matches[4095].Label == "zzItem4095",
+          "large visible set preserves declaration order and shadowing");
     auto completeAt = [&](const std::string& source, size_t cursor, const std::string& expected) {
         std::vector<Una::Diagnostic> diagnostics;
         std::vector<Una::Token> tokens;

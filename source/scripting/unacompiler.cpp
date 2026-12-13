@@ -4,6 +4,7 @@
 #include "unacontrolflow.h"
 #include <cmath>
 #include <memory>
+#include <string_view>
 #include <unordered_map>
 
 namespace Una
@@ -4231,21 +4232,21 @@ namespace Una
         outSymbols.clear();
         std::vector<ScopedEditorSymbol> scoped;
         ScanActiveScopedSymbols(source, cursorByteOffset, scoped);
+        // Keep first-declaration order (completion tie-breaker), but prefer the innermost binding.
+        // Views point into the finished, unchanged scoped array, never the growing output vector.
+        std::unordered_map<std::string_view, size_t> variables, functions;
+        outSymbols.reserve(scoped.size());
         for (const auto& entry : scoped)
         {
-            bool replaced = false;
-            for (auto& existing : outSymbols)
-            {
-                if (existing.Name == entry.Info.Name && existing.IsFunction == entry.Info.IsFunction)
-                {
-                    existing = entry.Info;
-                    replaced = true;
-                    break;
-                }
-            }
-            if (!replaced)
+            auto& index = entry.Info.IsFunction ? functions : variables;
+            const auto [position, inserted] = index.try_emplace(entry.Info.Name, outSymbols.size());
+            if (inserted)
             {
                 outSymbols.push_back(entry.Info);
+            }
+            else
+            {
+                outSymbols[position->second] = entry.Info;
             }
         }
     }
