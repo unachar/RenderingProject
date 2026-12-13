@@ -131,7 +131,6 @@ bool PsoManager::CreateComputePipelineState(const D3D12_COMPUTE_PIPELINE_STATE_D
 namespace
 {
     // 負荷削減：描画ごとの PSO 検索で毎回文字列キーを組み立てないための前段キャッシュ
-    // （入力と、結果を左右する状態だけからハッシュを作る。m_PsoCache が空になったら捨てる）
     struct FastPsoKey
     {
         uint64_t Vs = 0, Ps = 0;
@@ -173,6 +172,13 @@ namespace
     }
 } // 名前空間
 
+void PsoManager::ClearScenePipelineCache()
+{
+    // 前段キャッシュはポインターを借りているため、所有側の ComPtr を解放する前に破棄する。
+    FastPsoCache().clear();
+    m_PsoCache.clear();
+}
+
 bool PsoManager::IsDeferredMrtScenePass()
 {
     const bool requestDeferredScene = (m_RenderMode == RenderMode::DEFERRED && m_IsDeferredGeometryPass);
@@ -186,10 +192,6 @@ ID3D12PipelineState* PsoManager::GetOrCreateGraphicsPso(const ShaderDescription&
     const bool visibilityPass =
         requestDeferredScene && RendererSettings::GetComputeGBufferEnabled() && VisibilityBuffer::IsAvailable();
     auto& fastCache = FastPsoCache();
-    if (m_PsoCache.empty())
-    {
-        fastCache.clear();
-    }
     FastPsoKey fastKey;
     fastKey.Vs = HashPath(resource.vsPath);
     fastKey.Ps = HashPath(resource.psPath);

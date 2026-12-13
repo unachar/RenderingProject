@@ -158,7 +158,7 @@ void RenderConfiguration::ApplyPendingRenderMode()
     {
         ComponentManager::GetComponent<ShaderComponent>(entity).Pso.Reset();
     }
-    m_PsoCache.clear();
+    PsoManager::ClearScenePipelineCache();
 
     if (m_Device && m_SceneWidth > 0 && m_SceneHeight > 0)
     {
@@ -180,7 +180,7 @@ void RenderConfiguration::SetRenderMode(RenderMode mode)
 
 void RenderConfiguration::InvalidateScenePipelineCache()
 {
-    m_PsoCache.clear();
+    PsoManager::ClearScenePipelineCache();
     for (EntityID entity : World::GetView<ShaderComponent>())
     {
         ComponentManager::GetComponent<ShaderComponent>(entity).Pso.Reset();
@@ -287,7 +287,7 @@ void RenderConfiguration::ApplyPendingHdr()
     }
     m_HasPendingHdr = false;
 
-    m_PsoCache.clear();
+    PsoManager::ClearScenePipelineCache();
     m_PostProcessPsoMap.clear();
     PostProcessMaterial::Reset();
     m_DeferredLightingPso.Reset();

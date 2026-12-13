@@ -800,7 +800,7 @@ void GraphicsDevice::Uninit()
         m_pPostProcessCbvDataBegin = nullptr;
     }
 
-    m_PsoCache.clear();
+    PsoManager::ClearScenePipelineCache();
     m_PostProcessPsoMap.clear();
     PostProcessMaterial::Reset();
     m_BloomExtractPso.Reset();
