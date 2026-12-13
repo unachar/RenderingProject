@@ -132,7 +132,7 @@ namespace SceneFile
     {
       public:
         // Write/Read 用
-        Archive(Mode mode, Json::Value& node) : m_Mode(mode), m_Node(&node) {}
+        Archive(Mode mode, Json::Value& node) : m_Mode(mode), m_WriteNode(&node), m_ReadNode(&node) {}
 
         // Hash 用
         explicit Archive(uint64_t& hash) : m_Mode(Mode::Hash), m_Hash(&hash) {}
@@ -178,12 +178,15 @@ namespace SceneFile
             }
             if (m_Mode == Mode::Write)
             {
-                (*m_Node)[key] = ToJson(value);
+                (*m_WriteNode)[key] = ToJson(value);
                 return;
             }
-            if (m_Node->isObject() && m_Node->isMember(key))
+            if (m_ReadNode->isObject())
             {
-                FromJson((*m_Node)[key], value);
+                if (const auto* field = FindMember(key))
+                {
+                    FromJson(*field, value);
+                }
             }
         }
 
@@ -212,15 +215,16 @@ namespace SceneFile
                     }
                     return;
                 }
-                (*m_Node)[key] =
+                (*m_WriteNode)[key] =
                     mapped == g_kINVALID_ENTITY ? Json::Value(-1) : Json::Value(static_cast<Json::UInt>(mapped));
                 return;
             }
-            if (!m_Node->isMember(key))
+            const auto* field = FindMember(key);
+            if (!field)
             {
                 return;
             }
-            const Json::Value& v = (*m_Node)[key];
+            const Json::Value& v = *field;
             entity = (v.isInt() && v.asInt() < 0) || !v.isUInt() ? g_kINVALID_ENTITY
                                                                  : Map(static_cast<EntityID>(v.asUInt()));
         }
@@ -250,15 +254,15 @@ namespace SceneFile
                 Archive sub(Mode::Write, child);
                 sub.EntityMap = EntityMap;
                 function(sub);
-                (*m_Node)[key] = child;
+                (*m_WriteNode)[key] = child;
                 return;
             }
-            if (!m_Node->isMember(key) || !(*m_Node)[key].isObject())
+            const auto* child = FindMember(key);
+            if (!child || !child->isObject())
             {
                 return;
             }
-            Json::Value& child = (*m_Node)[key];
-            Archive sub(Mode::Read, child);
+            Archive sub(*child);
             sub.EntityMap = EntityMap;
             function(sub);
         }
@@ -292,23 +296,25 @@ namespace SceneFile
                     function(sub, item);
                     list.append(child);
                 }
-                (*m_Node)[key] = list;
+                (*m_WriteNode)[key] = list;
                 return;
             }
-            if (!m_Node->isMember(key) || !(*m_Node)[key].isArray())
+            const auto* list = FindMember(key);
+            if (!list || !list->isArray())
             {
                 return;
             }
-            Json::Value& list = (*m_Node)[key];
+            const auto count = list->size();
             items.clear();
-            items.resize(list.size());
-            for (Json::ArrayIndex i = 0; i < list.size(); ++i)
+            items.resize(count);
+            for (Json::ArrayIndex i = 0; i < count; ++i)
             {
-                if (!list[i].isObject())
+                const auto& child = (*list)[i];
+                if (!child.isObject())
                 {
                     continue;
                 }
-                Archive sub(Mode::Read, list[i]);
+                Archive sub(child);
                 sub.EntityMap = EntityMap;
                 function(sub, items[i]);
             }
@@ -341,21 +347,23 @@ namespace SceneFile
                     function(sub, item);
                     list.append(child);
                 }
-                (*m_Node)[key] = list;
+                (*m_WriteNode)[key] = list;
                 return;
             }
-            if (!m_Node->isMember(key) || !(*m_Node)[key].isArray())
+            const auto* list = FindMember(key);
+            if (!list || !list->isArray())
             {
                 return;
             }
-            Json::Value& list = (*m_Node)[key];
-            for (Json::ArrayIndex i = 0; i < list.size() && i < N; ++i)
+            const auto count = list->size();
+            for (Json::ArrayIndex i = 0; i < count && i < N; ++i)
             {
-                if (!list[i].isObject())
+                const auto& child = (*list)[i];
+                if (!child.isObject())
                 {
                     continue;
                 }
-                Archive sub(Mode::Read, list[i]);
+                Archive sub(child);
                 function(sub, items[i]);
             }
         }
@@ -380,8 +388,18 @@ namespace SceneFile
         }
 
       private:
+        // 読み込み中は元の JSON 木を参照し、同じキーを isMember と [] で二重に検索しない。
+        explicit Archive(const Json::Value& node) : m_Mode(Mode::Read), m_ReadNode(&node) {}
+
+        const Json::Value* FindMember(const char* key) const
+        {
+            // キーなし（nullptr）と明示的な null は Entity の復元時に区別する。
+            return m_ReadNode->find(key, key + std::strlen(key));
+        }
+
         Mode m_Mode;
-        Json::Value* m_Node = nullptr;
+        Json::Value* m_WriteNode = nullptr;
+        const Json::Value* m_ReadNode = nullptr;
         uint64_t* m_Hash = nullptr;
         std::string* m_Out = nullptr;
         bool m_HasField = false; // Stream：このオブジェクトに 1 つ以上書いたか（',' の要否）
@@ -778,14 +796,12 @@ namespace SceneFile
             }
             for (Json::ArrayIndex i = 0; i < count; ++i)
             {
-                if (!v[i].isNumeric())
+                const auto& element = v[i];
+                if (!element.isNumeric())
                 {
                     return false;
                 }
-            }
-            for (Json::ArrayIndex i = 0; i < count; ++i)
-            {
-                out[i] = v[i].asFloat();
+                out[i] = element.asFloat();
             }
             return true;
         }
