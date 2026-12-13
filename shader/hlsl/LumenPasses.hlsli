@@ -716,6 +716,22 @@ bool LumenProbeVisible(float3 origin, float4 clipOrigin, float3 probePosition, f
     return query.CommittedStatus() == COMMITTED_NOTHING;
 }
 
+// LumenTraceProbes と同じ整数ピクセル中心を使う。最後のプローブを画面端に
+// クランプした場合だけ、その直前の区間を実際のピクセル間隔で補間する。
+float2 LumenProbeGridPosition(uint2 pixel, uint2 extent, uint2 count, uint spacing, out int2 base)
+{
+    float2 first = min(spacing / 2u, extent - 1u);
+    float2 offset = float2(pixel) - first;
+    // 区間の判定だけを半ピクセル内側に寄せ、整数境界での除算の丸め誤差を避ける。
+    float2 lower = floor((offset + 0.5f) / spacing);
+    float2 origin = lower * spacing;
+    float2 remaining = float2(extent - 1u) - first - origin;
+    // 最終区間は lower == count - 2。両端の外側では通常の間隔で重みを減衰させる。
+    float2 span = select(lower + 2.0f == count, min(remaining, float(spacing)), float(spacing));
+    base = int2(lower);
+    return lower + (offset - origin) / span;
+}
+
 bool LumenGatherIrradiance(float3 position, float3 normal, uint2 pixel, out float3 irradiance, out float distance)
 {
     irradiance = 0;
@@ -742,9 +758,8 @@ bool LumenGatherIrradiance(float3 position, float3 normal, uint2 pixel, out floa
         irradiance = covered ? float3(0, 1, 0) : float3(1, 0, 1);
         return true;
     }
-    float spacing = (float)LumenGrid.z;
-    float2 gridPosition = (float2(pixel) + 0.5f - spacing * 0.5f) / spacing;
-    int2 base = int2(floor(gridPosition));
+    int2 base;
+    float2 gridPosition = LumenProbeGridPosition(pixel, ReflectionExtent.xy, LumenGrid.xy, LumenGrid.z, base);
     int2 nearest = clamp(int2(floor(gridPosition + 0.5f)), int2(0, 0), int2(LumenGrid.xy) - 1);
     bool singleProbe = LumenGrid.z >= 12u;
     uint probeBase = LumenProbeBase(false);
@@ -759,7 +774,10 @@ bool LumenGatherIrradiance(float3 position, float3 normal, uint2 pixel, out floa
     for (uint i = 0; i < probeIterations; ++i)
     {
         int2 probe = singleProbe ? nearest : (base + int2(i & 1, i >> 1));
-        if (any(probe < 0) || any(probe >= int2(LumenGrid.xy)))
+        // サンプル中心では重みがゼロの隣接ガイドを読まない。
+        float2 weight2 = saturate(1 - abs(gridPosition - probe));
+        float spatialWeight = weight2.x * weight2.y;
+        if (any(probe < 0) || any(probe >= int2(LumenGrid.xy)) || spatialWeight == 0.0f)
         {
             continue;
         }
@@ -780,8 +798,7 @@ bool LumenGatherIrradiance(float3 position, float3 normal, uint2 pixel, out floa
         {
             continue;
         }
-        float2 weight2 = saturate(1 - abs(gridPosition - probe));
-        float weight = weight2.x * weight2.y * saturate((normalAgreement - 0.9f) * 10);
+        float weight = spatialWeight * saturate((normalAgreement - 0.9f) * 10);
         if (weight < 1e-5f)
         {
             continue;
