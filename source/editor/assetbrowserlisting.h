@@ -37,6 +37,7 @@ class AssetBrowserListing
             m_Directory = directory;
             m_Items.clear();
             m_Error.clear();
+            m_HasSnapshot = false;
             m_Dirty = true;
             // 変更前に開始したスキャンで古い名前を再表示しない。
             m_DiscardPending = m_Pending.valid();
@@ -54,6 +55,7 @@ class AssetBrowserListing
                     changed = true;
                 }
                 m_Error = result.Error;
+                m_HasSnapshot = true;
                 m_NextScan = now + 0.5;
             }
             m_DiscardPending = false;
@@ -76,6 +78,13 @@ class AssetBrowserListing
     const std::error_code& Error() const
     {
         return m_Error;
+    }
+
+    // A periodic refresh keeps the published snapshot, including an empty directory
+    // or an error. Only changing directories or explicitly rescanning clears it.
+    bool HasSnapshot() const
+    {
+        return m_HasSnapshot;
     }
 
     bool Loading() const
@@ -174,6 +183,7 @@ class AssetBrowserListing
     std::error_code m_Error;
     std::future<Result> m_Pending;
     double m_NextScan = 0.0;
+    bool m_HasSnapshot = false;
     bool m_Dirty = false;
     bool m_DiscardPending = false;
 };

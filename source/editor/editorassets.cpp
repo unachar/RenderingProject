@@ -57,7 +57,7 @@ static constexpr float kAssetMenuScale = 1.3f;
 namespace
 {
     AssetBrowserListing startupListing;
-    bool assetBrowserSubmitted = false;
+    int assetBrowserSubmittedFrame = -1;
     // アセットブラウザ内でフォルダをドラッグするときのペイロード（wchar_t のパス、終端込み）
     constexpr const char* kAssetDirectoryPayload = "ASSET_DIR";
     // 複数選択をまとめてドラッグするときのペイロード（中身は件数。パスは m_DraggedAssetPaths）
@@ -182,7 +182,9 @@ namespace
 
 bool ImGuiManager::StartupAssetBrowserReady()
 {
-    return !assetBrowserSubmitted || !startupListing.Loading();
+    // 復元直後の寸法計測だけで描かれたタブは、その後一覧をポーリングしない。
+    // 表示中の一覧も、定期更新中に前の結果を描けるならもう待たなくてよい。
+    return assetBrowserSubmittedFrame != ImGui::GetFrameCount() || startupListing.HasSnapshot();
 }
 
 namespace
@@ -880,7 +882,7 @@ void ImGuiManager::DrawAssetBrowserWindow()
     SyncAssetSelection();
 
     auto& listing = startupListing;
-    assetBrowserSubmitted = true;
+    assetBrowserSubmittedFrame = ImGui::GetFrameCount();
     static vector<AssetBrowserItem> entries;
     static unordered_map<string, AssetHandle> browserHandles;
     static filesystem::path listedDirectory;

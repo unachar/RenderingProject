@@ -384,6 +384,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR commandLine, int nCmdSh
         // フレームで作られる追加のパイプライン（NRD など）も、ウィンドウ表示前に作り終えるため。
         constexpr unsigned kQuietFramesBeforeShow = 3;
         unsigned quietFrames = 0;
+        bool readyLastFrame = false;
         bool waitingForBackgroundWorkLogged = false;
         for (;;)
         {
@@ -416,15 +417,16 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR commandLine, int nCmdSh
                 splash.SetProgress(95);
                 waitingForBackgroundWorkLogged = true;
             }
-            if (assetsReady && backgroundWorkDone)
+            // Compose completed thumbnails once more before showing the window.
+            // Run that frame through the same checks: restoring a tab can start new work.
+            const bool ready = assetsReady && backgroundWorkDone;
+            if (ready && readyLastFrame)
             {
-                // A ready thumbnail may have completed after the UI was recorded.
-                // Compose it into the back buffer before exposing the window.
-                Engine::Run();
                 GraphicsDevice::WaitForGpuIdle();
                 WriteGraphicsLog("Step: startup assets ready\n");
                 break;
             }
+            readyLastFrame = ready;
             // シェーダーをすべて作り直す初回起動でも、裏の処理を待つのは最大 5 分まで。
             if (std::chrono::steady_clock::now() - preparationStart > std::chrono::seconds(300))
             {
