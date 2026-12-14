@@ -82,6 +82,7 @@ namespace Una::CodeSpace
                 ++ReplaceEnd;
             }
             const std::string_view query(text.data() + ReplaceStart, cursor - ReplaceStart);
+            bool needsSort = false;
             for (size_t i = 0; i < m_Items.size(); ++i)
             {
                 const auto& item = m_Items[i];
@@ -96,12 +97,21 @@ namespace Una::CodeSpace
                     const int context = i < m_SymbolTypes.size()
                         ? (m_Expected != ValueType::Void && m_SymbolTypes[i] == m_Expected ? 0 : 1)
                         : 2;
-                    m_Matches.push_back({i, rank * 3 + context});
+                    const int score = rank * 3 + context;
+                    // Ties already have increasing indices; only a drop in score can break order.
+                    if (!needsSort && !m_Matches.empty() && m_Matches.back().Rank > score)
+                    {
+                        needsSort = true;
+                    }
+                    m_Matches.push_back({i, score});
                 }
             }
-            std::sort(m_Matches.begin(), m_Matches.end(), [](const Match& a, const Match& b) {
-                return a.Rank != b.Rank ? a.Rank < b.Rank : a.Index < b.Index;
-            });
+            if (needsSort)
+            {
+                std::sort(m_Matches.begin(), m_Matches.end(), [](const Match& a, const Match& b) {
+                    return a.Rank != b.Rank ? a.Rank < b.Rank : a.Index < b.Index;
+                });
+            }
         }
 
       private:

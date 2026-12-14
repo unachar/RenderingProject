@@ -79,6 +79,21 @@ int main()
           "shadowing retains first slot and independent function signature");
     expect(shadow + "} zzM", "zzMark");
     check(matches.size() == 3 && matches[0].Detail == "float zzMark", "restore outer binding");
+    // A filtered-out exact match sits between the lower- and higher-priority accepted entries.
+    const std::string ranked = "float zzMon; float zzM; float3 zzMap; float3 zzMaker; float3 selected = ";
+    expect(ranked + "zzM", "zzMap");
+    check(matches.size() == 3 && matches[1].Label == "zzMaker" && matches[2].Label == "zzMon",
+          "rank expected types first without disturbing tied declarations");
+    expect(ranked + "zzM", "zzM", true);
+    check(matches.size() == 4 && matches[1].Label == "zzMap" && matches[3].Label == "zzMon",
+          "forced exact hit precedes the preferred type");
+    expect(ranked, "zzMap", true);
+    check(matches.size() >= 4 && matches[1].Label == "zzMaker" && matches[2].Label == "zzMon" &&
+          matches[3].Label == "zzM", "forced empty query keeps scope order within each type");
+    expect(ranked + "zzMak", "zzMaker");
+    check(matches.size() == 1, "single cached-context match");
+    expect(ranked + "zzMissing", "");
+    expect(ranked + "zzM", "zzMap");
     std::string many = "void OnUpdate(float dt) { ";
     for (int i = 0; i < 4096; ++i)
     {
@@ -87,6 +102,9 @@ int main()
     expect(many + "{ float3 zzItem0; zzI", "zzItem0");
     check(matches.size() == 4096 && matches[0].Detail == "float3 zzItem0" && matches[4095].Label == "zzItem4095",
           "large visible set preserves declaration order and shadowing");
+    expect(many + "float3 zzItemLast; float3 selected = zzI", "zzItemLast");
+    check(matches.size() == 4097 && matches[1].Label == "zzItem0" && matches[4096].Label == "zzItem4095",
+          "a single final rank inversion reorders even a large prefix");
     // Receiver inference must use the text before the dot, even during incomplete edits.
     auto receiver = [&](const std::string& prefix, Una::ValueType expected, const char* name) {
         const auto text = prefix + ".Position; } Transform later;";
