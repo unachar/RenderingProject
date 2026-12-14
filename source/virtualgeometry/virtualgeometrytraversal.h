@@ -58,6 +58,8 @@ namespace VirtualGeometryTraversal
         Combined
     };
     bool TwoPassActive();
+    // このフレームの全可視リストで共通の論理上限。以前のシーンで確保したバッファ容量とは異なる。
+    uint32_t SelectedCapacity();
     void InvalidateHistory();
     GpuSceneBuffer& VisibleBuffer(RasterPhase phase);
     GpuSceneBuffer& CounterBuffer(RasterPhase phase);

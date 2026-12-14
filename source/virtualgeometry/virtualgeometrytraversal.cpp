@@ -312,37 +312,60 @@ namespace VirtualGeometryTraversal
             }
         }
 
-        uint64_t PrepareHistory(RenderGraph& graph)
+        struct TraversalWork
+        {
+            uint64_t Clusters = 0;
+            uint64_t Groups = 0;
+            uint32_t HistoryGroups = 0;
+        };
+
+        TraversalWork GatherTraversalWork()
         {
             auto& state = Data();
-            auto& frame = Current();
             const auto& assets = VirtualGeometryResources::AssetTable();
             const size_t headerCount = std::max(1u, GpuScene::Statistics().InstanceSlots);
             auto& headers = state.HistoryScratch;
-            headers.assign(headerCount, HistoryHeader{});
-            uint32_t used = 0;
-            bool changed = state.HistoryDirty || GPUVisibility::CameraCut() ||
-                           state.PreviousEnabled != state.Options.Enabled ||
-                           state.PreviousHysteresis != state.Options.HysteresisEnabled ||
-                           state.PreviousScratch != state.Options.MaxGroupStates;
+            headers.resize(headerCount);
+            const auto historyLimit = state.Options.MaxGroupStates;
+            const auto epoch = state.HistoryEpoch;
+            TraversalWork work;
             for (uint32_t id = 0; id < headers.size(); ++id)
             {
+                // 再利用したスロットも必ず初期化する。エポックの再設定は履歴を破棄するフレームだけでよい。
+                auto& header = headers[id];
+                header = {};
+                header.Epoch = epoch;
                 const auto* instance = GpuScene::GetInstance(id);
                 if (!instance || instance->VirtualGeometryAssetIndex >= assets.size())
                 {
                     continue;
                 }
-                auto& header = headers[id];
                 header.Generation = GpuScene::InstanceHistoryGeneration(id);
                 header.Asset = instance->VirtualGeometryAssetIndex;
-                uint32_t groups = assets[header.Asset].GroupCount;
-                if (groups <= state.Options.MaxGroupStates - used)
+                // GPUDrivenCompactCS はスロットごとに最大 1 件。可視性や LOD は予測せず、
+                // 履歴の割り当てに失敗するインスタンスも含めて走査の上限を集計する。
+                const auto& asset = assets[header.Asset];
+                work.Clusters += asset.ClusterCount;
+                work.Groups += asset.GroupCount;
+                if (asset.GroupCount <= historyLimit - work.HistoryGroups)
                 {
-                    header.GroupBase = used;
-                    header.GroupCount = groups;
-                    used += groups;
+                    header.GroupBase = work.HistoryGroups;
+                    header.GroupCount = asset.GroupCount;
+                    work.HistoryGroups += asset.GroupCount;
                 }
             }
+            return work;
+        }
+
+        uint64_t PrepareHistory(RenderGraph& graph, uint32_t used)
+        {
+            auto& state = Data();
+            auto& frame = Current();
+            auto& headers = state.HistoryScratch;
+            bool changed = state.HistoryDirty || GPUVisibility::CameraCut() ||
+                           state.PreviousEnabled != state.Options.Enabled ||
+                           state.PreviousHysteresis != state.Options.HysteresisEnabled ||
+                           state.PreviousScratch != state.Options.MaxGroupStates;
             if (headers.size() != state.HistoryLayout.size())
             {
                 changed = true;
@@ -365,13 +388,10 @@ namespace VirtualGeometryTraversal
             if (changed)
             {
                 state.HistoryEpoch = state.HistoryEpoch == 0x7fffffffu ? 1 : state.HistoryEpoch + 1;
-            }
-            for (auto& header : headers)
-            {
-                header.Epoch = state.HistoryEpoch;
-            }
-            if (changed)
-            {
+                for (auto& header : headers)
+                {
+                    header.Epoch = state.HistoryEpoch;
+                }
                 state.HistoryLayout = headers;
             }
             state.HistoryDirty = false;
@@ -433,6 +453,11 @@ namespace VirtualGeometryTraversal
     bool TwoPassActive()
     {
         return Data().Active && Data().Parameters.TwoPass != 0;
+    }
+
+    uint32_t SelectedCapacity()
+    {
+        return Data().Parameters.Capacity;
     }
 
     void InvalidateHistory()
@@ -516,12 +541,6 @@ namespace VirtualGeometryTraversal
         state.FrameIndex = GraphicsDevice::GetFrameIndex();
         state.Inputs = inputs;
         auto& frame = Current();
-        uint64_t maximumClusters = 1;
-        for (const auto& asset : VirtualGeometryResources::AssetTable())
-        {
-            maximumClusters = std::max(maximumClusters, uint64_t(std::max(asset.ClusterCount, asset.GroupCount)));
-        }
-        uint64_t maximumWork = maximumClusters * inputs.ObjectCapacity;
         auto ensure = [&](GpuSceneBuffer& buffer, uint32_t count, uint32_t stride) {
             buffer.BeginFrame(state.FrameIndex);
             buffer.Ensure(GraphicsDevice::GetDevice(), count, stride, state.FrameIndex, L"Native VirtualGeometry frame",
@@ -533,10 +552,16 @@ namespace VirtualGeometryTraversal
         ensure(frame.Arguments, 1, 12);
         state.Options.MaxSelectedClusters = std::clamp(state.Options.MaxSelectedClusters, 1u, 4000000u);
         state.Options.MaxGroupStates = std::clamp(state.Options.MaxGroupStates, 1u, 4000000u);
-        uint32_t scratch =
-            state.Options.Enabled ? uint32_t(std::min(uint64_t(state.Options.MaxGroupStates), maximumWork)) : 1;
-        uint32_t selectedCapacity =
-            state.Options.Enabled ? uint32_t(std::min(uint64_t(state.Options.MaxSelectedClusters), maximumWork)) : 1;
+        // Prepare 内でアセットの登録が完了する場合がある。GPU に転送するものと同じ表から上限を求める。
+        VirtualGeometryResources::Prepare(graph);
+        const auto work = GatherTraversalWork();
+        const uint32_t scratch = state.Options.Enabled
+                                     ? uint32_t(std::clamp<uint64_t>(std::max(work.Groups, work.Clusters), 1u,
+                                                                     state.Options.MaxGroupStates))
+                                     : 1u;
+        // Traverse は各アセットの全クラスター分をキューに予約できたときだけ出力する。
+        const uint32_t selectedCapacity =
+            uint32_t(std::clamp<uint64_t>(work.Clusters, 1u, std::min(scratch, state.Options.MaxSelectedClusters)));
         ensure(frame.States, scratch, 4);
         ensure(frame.Queue, scratch, 4);
         ensure(frame.Visible, selectedCapacity, 16);
@@ -549,8 +574,7 @@ namespace VirtualGeometryTraversal
         }
         ensure(frame.TemporalCounters, 192, 4);
         ensure(frame.TemporalArguments, 3, 12);
-        VirtualGeometryResources::Prepare(graph);
-        PrepareHistory(graph);
+        PrepareHistory(graph, work.HistoryGroups);
         Initialize();
         auto& p = state.Parameters;
         XMMATRIX view, projection;

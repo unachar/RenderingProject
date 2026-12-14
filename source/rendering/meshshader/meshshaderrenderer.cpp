@@ -828,7 +828,7 @@ namespace MeshShaderRenderer
             }
             // mesh nodes（Work Graph）で描けるフレームは、マテリアルビンの 4 パスと並べ替えを丸ごと省く
             const bool meshNodes = VirtualGeometryMeshNodes::BeginFrame(
-                s.NativeSpecialized, overdraw, VirtualGeometryTraversal::GetSettings().MaxSelectedClusters);
+                s.NativeSpecialized, overdraw, VirtualGeometryTraversal::SelectedCapacity());
             VirtualGeometryBinning::BeginFrame(!meshNodes && s.NativeBinnedOpaquePSO.Get() &&
                                                    s.NativeBinnedVelocityPSO.Get() &&
                                                    (!overdraw || s.NativeBinnedOverdrawPSO.Get()),
@@ -1368,10 +1368,8 @@ namespace MeshShaderRenderer
                     drawBins(first, specializedCount);
                 };
                 // mesh nodes：可視クラスターをチャンク単位で DispatchGraph 1 回にまとめて描く（件数は GPU が読む）。
-                // 実際に確保された可視バッファ容量（シーン上限でクランプ済み）を渡し、空チャンク起動を最小化する。
-                const uint32_t nativeDispatchCapacity = (std::max)(
-                    1u, (std::min)(VirtualGeometryTraversal::GetSettings().MaxSelectedClusters,
-                                   VirtualGeometryTraversal::VisibleBuffer(phase).Capacity()));
+                // バッファ再利用時も現在のフレームの上限までしか空チャンクを起動しない。
+                const uint32_t nativeDispatchCapacity = VirtualGeometryTraversal::SelectedCapacity();
                 const auto drawPass = [&](VirtualGeometryMeshNodes::Variant variant, ID3D12PipelineState* pipeline,
                                           bool drawSpecialized) {
                     const bool graphDispatched =

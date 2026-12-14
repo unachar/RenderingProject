@@ -384,7 +384,7 @@ namespace VirtualGeometryBinning
             state.Materials = GpuScene::Statistics().Materials;
             state.ExactBins = std::min(std::max(1u, state.Materials), state.Options.MaxMaterialBins);
             // 各フェーズのカットは、事前に容量を確保した完全な常駐カットの部分集合になる。
-            state.Capacity = std::min(4000000u, VirtualGeometryTraversal::VisibleBuffer().Capacity());
+            state.Capacity = VirtualGeometryTraversal::SelectedCapacity();
             auto ensure = [&](GpuSceneBuffer& buffer, uint32_t count, uint32_t stride) {
                 buffer.BeginFrame(state.FrameIndex);
                 buffer.Ensure(GraphicsDevice::GetDevice(), count, stride, state.FrameIndex, L"Native material bins",
