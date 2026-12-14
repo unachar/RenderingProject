@@ -10,10 +10,22 @@ RWStructuredBuffer<float4> Samples : register(u0);
 void main(uint lane : SV_GroupIndex)
 {
     const bool distant = CloudLayer.x > 0;
-    const float3 origin = distant ? float3(0, 0, 0) : float3(0, 500, 0);
-    const float3 ray = distant ? float3(0, 1, 0) : float3(1, 0, 0);
+    float3 origin = distant ? float3(0, 0, 0) : float3(0, 500, 0);
+    float3 ray = distant ? float3(0, 1, 0) : float3(1, 0, 0);
     const float2 pixel = float2(lane + 0.5, 0.5);
+    // A nonzero test width requests horizontal rays at distinct heights in the same column.
+    const bool profile = CloudExtent.x > 0;
+    if (profile)
+    {
+        origin.y = lerp(CloudLayer.x, CloudLayer.y, pixel.x / CloudExtent.x);
+        ray = float3(1, 0, 0);
+    }
     CloudOutput actual = MarchCloudRay(origin, ray, CloudTrace.x, 0, pixel, false);
+    if (profile)
+    {
+        Samples[lane] = actual.Color;
+        return;
+    }
 
     // Independent pre-optimization octave sum for a uniform horizontal ray:
     // unit sun at zenith or virtual moon; no atmosphere, ambient or powder.
