@@ -53,6 +53,7 @@
 #include <sstream>
 #include <iomanip>
 #include <algorithm>
+#include <bitset>
 #include <cstddef>
 #include <span>
 #include <string_view>
@@ -1236,6 +1237,19 @@ static string MakeUniqueFolderName(const vector<string>& existing, const string&
     }
 }
 
+static std::bitset<g_kMAX_ENTITIES> OutlinerSelectionMask(const vector<EntityID>& selection)
+{
+    std::bitset<g_kMAX_ENTITIES> mask;
+    for (EntityID entity : selection)
+    {
+        if (entity < g_kMAX_ENTITIES)
+        {
+            mask.set(entity);
+        }
+    }
+    return mask;
+}
+
 void ImGuiManager::DrawHierarchyWindow()
 {
     SyncEntitySelection();
@@ -1322,24 +1336,25 @@ void ImGuiManager::DrawHierarchyWindow()
     static vector<EntityID> visible;
     static vector<EntityID> all;
     static unordered_map<EntityID, vector<EntityID>> children;
-    static unordered_set<EntityID> allSet;
-    static unordered_set<EntityID> selectedSet;
+    // ID は再利用されるため、所属と描画済みの印は毎回作り直す。
+    static std::bitset<g_kMAX_ENTITIES> allSet;
+    static std::bitset<g_kMAX_ENTITIES> drawn;
     static set<string> folderSet;
     static vector<string> outlinerFolders;
-    static unordered_set<EntityID> drawn;
     visible.clear();
     all.clear();
-    allSet.clear();
-    selectedSet.clear();
+    allSet.reset();
+    drawn.reset();
     folderSet.clear();
     outlinerFolders.clear();
-    drawn.clear();
 
-    for (EntityID entity : SceneHierarchy::Entities())
+    // 読み取り専用の絞り込み中だけ dense 配列を参照し、行操作は all のスナップショットで行う。
+    for (EntityID entity : ComponentManager::GetDenseEntities<TransformComponent>())
     {
         if (IsEditableEntity(entity))
         {
             all.push_back(entity);
+            allSet.set(entity);
         }
     }
     totalCount = static_cast<int>(all.size());
@@ -1355,22 +1370,12 @@ void ImGuiManager::DrawHierarchyWindow()
             childList.clear();
         }
     }
-    // 最適化：親の存在確認を線形探索（O(n^2)）からハッシュ集合（O(n)）に変更
-    allSet.reserve(all.size());
-    for (EntityID entity : all)
-    {
-        allSet.insert(entity);
-    }
-    selectedSet.reserve(m_SelectedEntities.size());
-    for (EntityID entity : m_SelectedEntities)
-    {
-        selectedSet.insert(entity);
-    }
+    const auto selectedSet = OutlinerSelectionMask(m_SelectedEntities);
     children.reserve(all.size() + 1);
     for (EntityID entity : all)
     {
         EntityID parent = SceneHierarchy::Parent(entity);
-        if (!allSet.contains(parent))
+        if (parent >= g_kMAX_ENTITIES || !allSet.test(parent))
         {
             parent = g_kINVALID_ENTITY;
         }
@@ -1440,13 +1445,13 @@ void ImGuiManager::DrawHierarchyWindow()
     static bool selectionDragged = false;
     EntityID dropParent = g_kINVALID_ENTITY;
     bool reparentRequested = false;
-    drawn.reserve(all.size());
     OutlinerFolderIndex folderIndex;
     std::function<void(EntityID)> drawEntity = [&](EntityID entity) {
-        if (!drawn.insert(entity).second)
+        if (drawn.test(entity))
         {
             return;
         }
+        drawn.set(entity);
         const char* displayName = GetEntityDisplayName(entity);
         if (entityFilter.IsActive() && !entityFilter.PassFilter(displayName) && m_RenamingEntity != entity)
         {
@@ -1467,7 +1472,7 @@ void ImGuiManager::DrawHierarchyWindow()
         ImGui::PushID(static_cast<int>(entity));
         ImGuiTreeNodeFlags flags =
             ImGuiTreeNodeFlags_OpenOnArrow | ImGuiTreeNodeFlags_SpanAvailWidth | ImGuiTreeNodeFlags_AllowOverlap;
-        if (selectedSet.contains(entity))
+        if (selectedSet.test(entity))
         {
             flags |= ImGuiTreeNodeFlags_Selected;
         }
@@ -2029,17 +2034,22 @@ void ImGuiManager::SelectEntityRange(EntityID entity, const vector<EntityID>& vi
         return;
     }
     FinalizeUndoCaptureIfIdle(true);
-    if (!ImGui::GetIO().KeyCtrl)
-    {
-        m_SelectedEntities.clear();
-    }
     const auto first = min(anchor, target);
     const auto last = max(anchor, target);
-    for (auto it = first; it != last + 1; ++it)
+    // drawn により visible の ID は一意。Ctrl 併用時だけ既存の選択との重複を除く。
+    if (!ImGui::GetIO().KeyCtrl)
     {
-        if (!IsEntitySelected(*it))
+        m_SelectedEntities.assign(first, last + 1);
+    }
+    else
+    {
+        const auto selectedSet = OutlinerSelectionMask(m_SelectedEntities);
+        for (auto it = first; it != last + 1; ++it)
         {
-            m_SelectedEntities.push_back(*it);
+            if (!selectedSet.test(*it))
+            {
+                m_SelectedEntities.push_back(*it);
+            }
         }
     }
     m_SelectedEntity = entity;
