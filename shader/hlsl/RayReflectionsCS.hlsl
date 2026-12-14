@@ -487,6 +487,23 @@ void CacheCell(float3 position, float3 normal, out uint key, out uint bucket)
     bucket = CacheHash(hash ^ 0x9e3779b9u) & ((uint)CacheParameters.z - 1u);
 }
 
+// CacheCell と LumenWorldCell の有効キーは必ず奇数。0 は未使用、2 は失効済み。
+// 失効スロットの先には同じバケットに属する有効キーが残ることがある。
+static const uint kCacheTombstone = 2u;
+
+// キーを削除する Resolve は全書き込みの後。空きの間に他のレーンが登録しても上書きしない。
+bool CacheClaimSlot(uint slot, uint key)
+{
+    uint previous;
+    CacheKeys.InterlockedCompareExchange(slot * 4, 0u, key, previous);
+    if (previous == kCacheTombstone)
+    {
+        CacheKeys.InterlockedCompareExchange(slot * 4, kCacheTombstone, key, previous);
+        return previous == kCacheTombstone || previous == key;
+    }
+    return previous == 0u || previous == key;
+}
+
 bool CacheLookupSignal(float3 position, float3 normal, out float3 irradiance, out float hitDistance)
 {
     irradiance = 0;
@@ -539,9 +556,7 @@ void CacheInsert(float3 position, float3 normal, float3 irradiance, float hitDis
     [loop] for (uint claim = 0; claim < kCacheProbes && found < 0; ++claim)
     {
         uint slot = (bucket + claim) & mask;
-        uint previous;
-        CacheKeys.InterlockedCompareExchange(slot * 4, 0u, key, previous);
-        if (previous == 0u || previous == key)
+        if (CacheClaimSlot(slot, key))
         {
             found = (int)slot;
         }
@@ -2182,7 +2197,7 @@ groupshared float3 ComposeTileIrradiance[10][10];
         return;
     }
     uint key = CacheKeys.Load(slot * 4);
-    if (key == 0u)
+    if (key == 0u || key == kCacheTombstone)
     {
         return;
     }
@@ -2204,7 +2219,7 @@ groupshared float3 ComposeTileIrradiance[10][10];
     uint age = CacheAges.Load(slot * 4) + 1u;
     if (age > kCacheMaxAge)
     {
-        CacheKeys.Store(slot * 4, 0u);
+        CacheKeys.Store(slot * 4, kCacheTombstone);
         CacheResolved[slot] = (CacheValue)0;
         age = 0u;
     }

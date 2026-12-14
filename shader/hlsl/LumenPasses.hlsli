@@ -217,55 +217,103 @@ float LumenWorldCellSize(float3 position)
     return CacheParameters.y * exp2(level);
 }
 
-bool LumenWorldLookup(float3 position, float3 normal, out float3 radiance)
+struct LumenWorldAddress
 {
-    radiance = 0;
-    if (CacheParameters.x < 0.5f)
-    {
-        return false;
-    }
-    uint key, bucket;
-    LumenWorldCell(position, normal, key, bucket);
-    uint mask = (uint)CacheParameters.z - 1u;
-    [loop] for (uint probe = 0; probe < kCacheProbes; ++probe)
-    {
-        uint slot = (bucket + probe) & mask;
-        uint stored = CacheKeys.Load(slot * 4);
-        if (stored == key)
-        {
-            float4 resolved = CacheResolved[slot].Signal;
-            radiance = resolved.rgb;
-            // 数フレームの蓄積を必要とし、ノイズの多い単独サンプルを再利用しない。
-            return resolved.w >= 2 && CacheAges.Load(slot * 4) <= 8u && all(isfinite(resolved));
-        }
-        if (stored == 0)
-        {
-            return false;
-        }
-    }
-    return false;
-}
+    uint Key;
+    uint Bucket;
+    uint FirstFreeProbe; // バケットからの相対位置。空きなしなら kCacheProbes
+    int Slot;            // 既存キーの絶対位置。未登録なら -1
+};
 
-void LumenWorldInsert(float3 position, float3 normal, float3 radiance)
+// ResolveRadianceCache はセルごとに失効させる。空きの先にも同じキーが残り得るため、
+// 再利用と強制更新のどちらでも、最初の空きを記録しつつ既存スロットを優先する。
+void LumenWorldFind(inout LumenWorldAddress address, bool refresh)
 {
-    if (CacheParameters.x < 0.5f || any(!isfinite(radiance)))
+    address.FirstFreeProbe = kCacheProbes;
+    address.Slot = -1;
+    if (CacheParameters.x < 0.5f)
     {
         return;
     }
-    uint key, bucket;
-    LumenWorldCell(position, normal, key, bucket);
     uint mask = (uint)CacheParameters.z - 1u;
-    int found = -1;
-    [loop] for (uint probe = 0; probe < kCacheProbes && found < 0; ++probe)
+    [loop] for (uint probe = 0; probe < kCacheProbes; ++probe)
     {
-        uint slot = (bucket + probe) & mask;
-        uint previous;
-        CacheKeys.InterlockedCompareExchange(slot * 4, 0u, key, previous);
-        if (previous == 0u || previous == key)
+        uint slot = (address.Bucket + probe) & mask;
+        uint stored;
+        // 強制更新はシェーディング後。先頭が未使用なら、従来どおり 1 回の CAS だけで確保する。
+        if (refresh && probe == 0u)
         {
-            found = (int)slot;
+            CacheKeys.InterlockedCompareExchange(slot * 4, 0u, address.Key, stored);
+            if (stored == 0u)
+            {
+                address.Slot = (int)slot;
+                return;
+            }
+        }
+        else
+        {
+            stored = CacheKeys.Load(slot * 4);
+        }
+        if (stored == address.Key)
+        {
+            address.Slot = (int)slot;
+            break;
+        }
+        if (stored == 0u || stored == kCacheTombstone)
+        {
+            address.FirstFreeProbe = min(address.FirstFreeProbe, probe);
+            if (stored == 0u)
+            {
+                break;
+            }
         }
     }
+}
+
+bool LumenWorldLookup(inout LumenWorldAddress address, out float3 radiance)
+{
+    LumenWorldFind(address, false);
+    radiance = 0;
+    if (address.Slot < 0)
+    {
+        return false;
+    }
+    float4 resolved = CacheResolved[address.Slot].Signal;
+    radiance = resolved.rgb;
+    // 数フレームの蓄積を必要とし、ノイズの多い単独サンプルを再利用しない。
+    return resolved.w >= 2 && CacheAges.Load(address.Slot * 4) <= 8u && all(isfinite(resolved));
+}
+
+int LumenWorldClaim(LumenWorldAddress location)
+{
+    // キーの削除は後続の Resolve のみ。既存キーは直接更新し、空きは他レーンと競合し得るので CAS で確保する。
+    if (location.Slot >= 0)
+    {
+        return location.Slot;
+    }
+    uint mask = (uint)CacheParameters.z - 1u;
+    [loop] for (uint probe = location.FirstFreeProbe; probe < kCacheProbes; ++probe)
+    {
+        uint slot = (location.Bucket + probe) & mask;
+        if (CacheClaimSlot(slot, location.Key))
+        {
+            return (int)slot;
+        }
+    }
+    return -1;
+}
+
+void LumenWorldInsert(LumenWorldAddress location, float3 radiance, bool refresh)
+{
+    if (any(!isfinite(radiance)))
+    {
+        return;
+    }
+    if (refresh)
+    {
+        LumenWorldFind(location, true);
+    }
+    int found = LumenWorldClaim(location);
     if (found < 0)
     {
         return;
@@ -333,20 +381,22 @@ float3 LumenIncomingDirection(float3 position, float3 normal, float3 direction, 
     float3 hitPosition = ray.Origin + direction * hitDistance;
     // 近距離ヒットでは完全なシェーディングを行う。レイより大きいセルは接触部の照明をぼかし、光漏れを起こす。
     bool useWorld = CacheParameters.x > 0.5f && hitDistance > LumenWorldCellSize(hitPosition) * 2;
-    float3 hitNormal = 0;
+    LumenWorldAddress address = (LumenWorldAddress)0;
+    bool refresh = false;
 #if defined(USE_SM610_RT_POSITIONS) && (USE_SM610_RT_POSITIONS != 0)
     BuiltInTrianglePositions hitObjectPositions = query.CommittedTriangleObjectPositions();
 #endif
     if (useWorld)
     {
 #if defined(USE_SM610_RT_POSITIONS) && (USE_SM610_RT_POSITIONS != 0)
-        hitNormal = LumenHitNormalFromPositions(instance, hitObjectPositions, direction);
+        float3 hitNormal = LumenHitNormalFromPositions(instance, hitObjectPositions, direction);
 #else
-        hitNormal = LumenHitNormal(instance, primitive, direction);
+        float3 hitNormal = LumenHitNormal(instance, primitive, direction);
 #endif
+        LumenWorldCell(hitPosition, hitNormal, address.Key, address.Bucket);
         float3 cached;
-        bool refresh = (ReflectionHash(seed ^ 0x27d4eb2du) % LUMEN_WORLD_REFRESH) == 0;
-        if (!refresh && LumenWorldLookup(hitPosition, hitNormal, cached))
+        refresh = (ReflectionHash(seed ^ 0x27d4eb2du) % LUMEN_WORLD_REFRESH) == 0;
+        if (!refresh && LumenWorldLookup(address, cached))
         {
             return cached;
         }
@@ -360,7 +410,7 @@ float3 LumenIncomingDirection(float3 position, float3 normal, float3 direction, 
 #endif
     if (useWorld)
     {
-        LumenWorldInsert(hitPosition, hitNormal, radiance);
+        LumenWorldInsert(address, radiance, refresh);
     }
     return radiance;
 }
