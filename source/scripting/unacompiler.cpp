@@ -1631,7 +1631,7 @@ namespace Una
                         {
                             const ValueType rhsType = EmitExpression(*g.Initializer, true);
                             EmitImplicitConversion(rhsType, targetType, g.Line, g.Column,
-                                                   "グローバル変数 '" + g.Name + "' の初期化");
+                                                   "グローバル変数 '", g.Name, "' の初期化");
                         }
                         else
                         {
@@ -2261,7 +2261,8 @@ namespace Una
             }
 
             bool EmitImplicitConversion(ValueType fromType, ValueType toType, int line, int column,
-                                        const std::string& contextLabel)
+                                        std::string_view contextPrefix, std::string_view name = "",
+                                        std::string_view contextSuffix = "")
             {
                 if (fromType == toType)
                 {
@@ -2281,6 +2282,9 @@ namespace Una
                     Emit(OpCode::GetComponentEntity, static_cast<uint32_t>(toType), 0, 0, line);
                     return true;
                 }
+                // Only a failed conversion needs an owned diagnostic label.
+                std::string contextLabel(contextPrefix);
+                contextLabel.append(name).append(contextSuffix);
                 ReportError(line, column,
                             contextLabel + " で型が一致しません（期待: " + GetValueTypeName(toType) +
                                 ", 実際: " + GetValueTypeName(fromType) + "）");
@@ -2346,7 +2350,7 @@ namespace Una
                             else
                             {
                                 EmitImplicitConversion(initType, varType, stmt.Line, stmt.Column,
-                                                       "if 条件内の変数 '" + stmt.DeclaredName + "'");
+                                                       "if 条件内の変数 '", stmt.DeclaredName, "'");
                             }
                             if (varType == ValueType::Void)
                             {
@@ -2633,7 +2637,7 @@ namespace Una
                     else
                     {
                         EmitImplicitConversion(rhsType, varType, stmt.Line, stmt.Column,
-                                               "変数 '" + stmt.DeclaredName + "' の初期化");
+                                               "変数 '", stmt.DeclaredName, "' の初期化");
                     }
                 }
                 else
@@ -2983,7 +2987,7 @@ namespace Una
                     {
                         const ValueType rhsType = EmitExpression(rhs, true);
                         EmitImplicitConversion(rhsType, fieldSig->FieldType, expr.Line, expr.Column,
-                                               fieldSig->FieldName + " への代入");
+                                               "", fieldSig->FieldName, " への代入");
                     }
                     else
                     {
@@ -3779,7 +3783,7 @@ namespace Una
                             {
                                 const ValueType argType = EmitExpression(*expr.Arguments[i], true);
                                 EmitImplicitConversion(argType, expectedParams[i], expr.Line, expr.Column,
-                                                       "関数 '" + fnName + "' の引数");
+                                                       "関数 '", fnName, "' の引数");
                             }
                             else
                             {

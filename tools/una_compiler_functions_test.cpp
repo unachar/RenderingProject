@@ -72,6 +72,17 @@ int ReadInitialValueForPlayer() { return 42; }
     }
 }
 
+static void CheckDiagnosticsMatch(const std::vector<Diagnostic>& actual, const std::vector<Diagnostic>& expected)
+{
+    Check(actual.size() == expected.size(), "diagnostic count");
+    for (size_t i = 0; i < actual.size(); ++i)
+    {
+        Check(actual[i].Line == expected[i].Line && actual[i].Column == expected[i].Column &&
+              actual[i].IsWarning == expected[i].IsWarning && actual[i].Message == expected[i].Message,
+              "diagnostic mismatch");
+    }
+}
+
 static void CheckDiagnostics()
 {
     // Padding follows the failure sites, so source positions must remain identical.
@@ -81,14 +92,8 @@ static void CheckDiagnostics()
     std::vector<Diagnostic> expected;
     std::vector<Diagnostic> actual;
     Check(!Compiler::Compile(invalid, program, expected) && !expected.empty(), "invalid declarations");
-    Check(!Compiler::Compile(invalid + Helpers(256), program, actual) && actual.size() == expected.size(),
-          "missing diagnostics");
-    for (size_t i = 0; i < actual.size(); ++i)
-    {
-        Check(actual[i].Line == expected[i].Line && actual[i].Column == expected[i].Column &&
-              actual[i].IsWarning == expected[i].IsWarning && actual[i].Message == expected[i].Message,
-              "diagnostic mismatch");
-    }
+    Check(!Compiler::Compile(invalid + Helpers(256), program, actual), "invalid padded declarations");
+    CheckDiagnosticsMatch(actual, expected);
     const auto shadow = "int __init_globals() { return 2; }\nauto x = __init_globals();\n"
                         "int Query() { return __init_globals(); }\n" + Helpers(256);
     Check(Compiler::Compile(shadow, program, actual) && actual.empty() && program.InitGlobalsFunctionIndex == 258 &&
@@ -96,6 +101,51 @@ static void CheckDiagnostics()
           program.Globals.at(0).Type == ValueType::Int, "user function must precede synthetic declaration");
     const auto& query = program.Instructions.at(program.Functions.at(1).EntryIp);
     Check(query.Op == OpCode::CallUser && query.OperandA == 0, "synthetic function must not replace user binding");
+}
+
+static void CheckConversions()
+{
+    CompiledProgram program;
+    std::vector<Diagnostic> actual;
+    Check(Compiler::Compile(R"(float score = 1;
+void ReceiveAmount(float amount) {}
+void Example() {
+    Transform handle = self;
+    transform.Position = float3(1.0f, 2, 3);
+    ReceiveAmount(1);
+}
+)", program, actual) && actual.empty(), "valid conversions");
+    const auto countOp = [&](OpCode op) {
+        return std::count_if(program.Instructions.begin(), program.Instructions.end(),
+                             [op](const Instruction& inst) { return inst.Op == op; });
+    };
+    Check(countOp(OpCode::IntToFloat) == 4 && countOp(OpCode::GetComponentEntity) == 1,
+          "implicit conversions must still emit bytecode");
+
+    const std::string invalid = R"(float invalidGlobal = "bad";
+void ReceiveAmount(float amount) {}
+void Example() {
+    int localValue = "bad";
+    if (int flagValue = "bad") {}
+    transform.Position = false;
+    ReceiveAmount("bad");
+    float3 wrong = float3("bad", 0, 0);
+    float3 wrongSingle = float3("bad");
+    float4 wrongPair = float4(float3(1), "bad");
+}
+)";
+    const std::vector<Diagnostic> expected = {
+        {1, 7, false, "グローバル変数 'invalidGlobal' の初期化 で型が一致しません（期待: float, 実際: string）"},
+        {4, 9, false, "変数 'localValue' の初期化 で型が一致しません（期待: int, 実際: string）"},
+        {5, 5, false, "if 条件内の変数 'flagValue' で型が一致しません（期待: int, 実際: string）"},
+        {6, 24, false, "Position への代入 で型が一致しません（期待: float3, 実際: bool）"},
+        {7, 5, false, "関数 'ReceiveAmount' の引数 で型が一致しません（期待: float, 実際: string）"},
+        {8, 20, false, "ベクトルコンストラクタ引数 で型が一致しません（期待: float, 実際: string）"},
+        {9, 26, false, "ベクトルコンストラクタ で型が一致しません（期待: float, 実際: string）"},
+        {10, 24, false, "float4(float3, float) で型が一致しません（期待: float, 実際: string）"},
+    };
+    Check(!Compiler::Compile(invalid, program, actual), "invalid conversions");
+    CheckDiagnosticsMatch(actual, expected);
 }
 
 static void Benchmark(int count)
@@ -126,7 +176,8 @@ int main(int argc, char** argv)
         CheckCalls(count);
     }
     CheckDiagnostics();
-    std::puts("PASS: UNA function calls, lifecycle, event signatures, duplicate and synthetic bindings");
+    CheckConversions();
+    std::puts("PASS: UNA function calls, lifecycle, event signatures, bindings and implicit conversions");
     if (argc > 1 && std::string_view(argv[1]) == "--bench")
     {
         for (int count : {2, 8, 16, 32, 64, 128, 256, 512, 1024, 2048})
