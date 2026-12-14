@@ -7,6 +7,7 @@
 #include <chrono>
 #include <fstream>
 #include <limits>
+#include <optional>
 #include <unordered_set>
 
 namespace Niagara
@@ -2085,6 +2086,35 @@ namespace Niagara
         uint64_t cachedEmitterId = 0;
         size_t cachedEmitterIndex = m_System.Emitters.size();
         std::vector<Event> events;
+
+        // Every event in a step shares the same transform. Resolve its inverse only if a
+        // world-space source targets a local emitter; cache singular results as well.
+        std::optional<XMMATRIX> eventInverse;
+        bool inverseChecked = false;
+        const auto eventTransform = [&](bool toLocal, XMMATRIX& transform) {
+            if (!toLocal)
+            {
+                transform = XMLoadFloat4x4(&m_Transform);
+                return true;
+            }
+            if (!inverseChecked)
+            {
+                const auto world = XMLoadFloat4x4(&m_Transform);
+                const float determinant = XMVectorGetX(XMMatrixDeterminant(world));
+                if (std::isfinite(determinant) && std::abs(determinant) >= 1e-8f)
+                {
+                    eventInverse = XMMatrixInverse(nullptr, world);
+                }
+                inverseChecked = true;
+            }
+            if (!eventInverse)
+            {
+                return false;
+            }
+            transform = *eventInverse;
+            return true;
+        };
+
         // Reuse the resolved emitter index to count survivors before deferred events consume capacity.
         std::fill(m_LiveCounts.begin(), m_LiveCounts.end(), 0);
         // Spawning from events is deferred so vector reallocation cannot invalidate an updating particle.
@@ -2400,15 +2430,10 @@ namespace Niagara
                                         (std::max)(0.0f, value[3]);
                         if (emitter.LocalSpace != destination.LocalSpace)
                         {
-                            auto transform = XMLoadFloat4x4(&m_Transform);
-                            if (destination.LocalSpace)
+                            XMMATRIX transform;
+                            if (!eventTransform(destination.LocalSpace, transform))
                             {
-                                const float determinant = XMVectorGetX(XMMatrixDeterminant(transform));
-                                if (!std::isfinite(determinant) || std::abs(determinant) < 1e-8f)
-                                {
-                                    continue;
-                                }
-                                transform = XMMatrixInverse(nullptr, transform);
+                                continue;
                             }
                             position = XMVector3TransformCoord(position, transform);
                             velocity = XMVector3TransformNormal(velocity, transform);
@@ -2434,28 +2459,18 @@ namespace Niagara
                         {
                             continue;
                         }
-                        DirectX::XMFLOAT3 worldPosition = particle.Position;
-                        const auto transform = DirectX::XMLoadFloat4x4(&m_Transform);
-                        if (emitter.LocalSpace && !targetEmitter.LocalSpace)
+                        XMFLOAT3 position = particle.Position;
+                        if (emitter.LocalSpace != targetEmitter.LocalSpace)
                         {
-                            DirectX::XMStoreFloat3(
-                                &worldPosition,
-                                DirectX::XMVector3TransformCoord(DirectX::XMLoadFloat3(&worldPosition), transform));
-                        }
-                        if (!emitter.LocalSpace && targetEmitter.LocalSpace)
-                        {
-                            const float determinant = DirectX::XMVectorGetX(DirectX::XMMatrixDeterminant(transform));
-                            if (!std::isfinite(determinant) || std::abs(determinant) < 1e-8f)
+                            XMMATRIX transform;
+                            if (!eventTransform(targetEmitter.LocalSpace, transform))
                             {
                                 m_Dropped += static_cast<uint32_t>(Values(module, emitterIndex)[0]);
                                 continue;
                             }
-                            DirectX::XMStoreFloat3(&worldPosition, DirectX::XMVector3TransformCoord(
-                                                                       DirectX::XMLoadFloat3(&worldPosition),
-                                                                       DirectX::XMMatrixInverse(nullptr, transform)));
+                            XMStoreFloat3(&position, XMVector3TransformCoord(XMLoadFloat3(&position), transform));
                         }
-                        events.push_back(
-                            {target, static_cast<uint32_t>(Values(module, emitterIndex)[0]), worldPosition});
+                        events.push_back({target, static_cast<uint32_t>(Values(module, emitterIndex)[0]), position});
                     }
                 }
             }

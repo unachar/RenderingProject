@@ -9,6 +9,7 @@
 //   "%JSON%\src\lib_json\json_*.cpp" && niagara_matter_test.exe
 #include "pch.h"
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include "../source/effects/niagaragpu.h"
 #endif
@@ -131,6 +132,74 @@ static void TestImpactAndDeathOrder()
     }
 }
 
+static void TestEventWorldToLocal()
+{
+    using namespace Niagara;
+    constexpr float dt = 1.0f / 60;
+    System system;
+    system.Emitters.resize(2);
+    auto& source = system.Emitters.front();
+    source.Id = 1;
+    source.LocalSpace = false;
+    uint64_t id = source.Id;
+    const auto add = [&](ModuleKind kind) -> Module& {
+        auto& module = source.Modules.emplace_back(MakeModule(kind));
+        module.Id = ++id;
+        return module;
+    };
+    add(ModuleKind::SpawnRate).Value[0] = 120;
+    add(ModuleKind::Initialize).Secondary = {dt, 1, 0, 0};
+    auto& velocity = add(ModuleKind::Velocity);
+    velocity.Value = {2, -2, 0, 0};
+    velocity.Secondary = {};
+    add(ModuleKind::GroundCollision);
+    auto& impact = add(ModuleKind::ImpactSplitBurst);
+    impact.Value = {1, 1, 0.5f, 1};
+    impact.Secondary = {1, 1, 0, 0};
+    add(ModuleKind::DeathEventSpawn).Secondary[0] = 1;
+
+    auto& target = system.Emitters.back();
+    target.Id = ++id;
+    target.LocalSpace = true;
+    auto& init = target.Modules.emplace_back(MakeModule(ModuleKind::Initialize));
+    init.Id = ++id;
+    init.Secondary[0] = dt;
+
+    Runtime runtime;
+    runtime.Reset(system);
+    const auto step = [&](float scaleX, float y) {
+        runtime.SetTransform({scaleX, 0, 0, 0, 0, 2, 0, 0, 0, 0, 1, 0, 0, y, 0, 1});
+        runtime.Advance(dt);
+        assert(!runtime.Failed());
+    };
+    const auto check = [&](float expectedY) {
+        const auto& particles = runtime.Particles();
+        assert(particles.size() == 6);
+        // Each world-space source emits two impacts followed by a death at the same local position.
+        for (size_t i = 0; i < particles.size(); ++i)
+        {
+            const auto& p = particles[i];
+            assert(p.EmitterId == target.Id && p.Age == 0);
+            assert(std::abs(p.Position.x - 2 * dt) < 1e-5f && std::abs(p.Position.y - expectedY) < 1e-5f);
+            assert(p.Velocity.x == (i % 3 == 2 ? 0 : 2) && p.Velocity.y == (i % 3 == 1 ? 2 : 0));
+        }
+    };
+    step(2, -2);
+    check(1 + dt);
+    // A singular transform skips impacts but charges both death spawns. The next step must retry.
+    step(0, -2);
+    assert(runtime.Particles().empty() && runtime.Dropped() == 2);
+    step(-2, -4);
+    check(2 + dt);
+    assert(runtime.Dropped() == 2);
+
+    // The determinant is 2 * scaleX. Equality at the existing cutoff must remain valid.
+    step(5e-9f, -2);
+    assert(runtime.Particles().size() == 6 && runtime.Dropped() == 2);
+    step(std::nextafter(5e-9f, 0.0f), -2);
+    assert(runtime.Particles().empty() && runtime.Dropped() == 4);
+}
+
 static void TestDelayedBurst()
 {
     using namespace Niagara;
@@ -238,6 +307,7 @@ int main()
     TestRuntime();
     TestDeathEventCapacity();
     TestImpactAndDeathOrder();
+    TestEventWorldToLocal();
     TestDelayedBurst();
 #endif
     using namespace Niagara::MatterSpawn;
