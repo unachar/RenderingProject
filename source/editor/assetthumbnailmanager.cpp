@@ -609,6 +609,9 @@ void AssetThumbnailManager::BeginFrame(uint64_t frameIndex)
     {
         ReleaseUploads(entry.Image, completed);
     }
+    // 予算待ちの候補ごとに全画像を数え直さない。ここから使用量が変わるのは
+    // リードバックに成功したときだけ（同時書き込みは最大 2 件）。
+    uint64_t memoryBytes = MemoryBytes();
     for (auto& [handle, entry] : entries)
     {
         if (writes.size() >= 2)
@@ -625,7 +628,7 @@ void AssetThumbnailManager::BeginFrame(uint64_t frameIndex)
         {
             continue;
         }
-        if (MemoryBytes() + entry.Image->Width * entry.Image->Height * 16ull + 65536 > settings.MemoryBudget)
+        if (memoryBytes + entry.Image->Width * entry.Image->Height * 16ull + 65536 > settings.MemoryBudget)
         {
             continue;
         }
@@ -642,6 +645,8 @@ void AssetThumbnailManager::BeginFrame(uint64_t frameIndex)
         metadata.SourcePath = entry.Path;
         writes.push_back({std::move(metadata), entry.Image, {}});
         entry.CacheNeeded = false;
+        // 画像は InFlightBytes にも含まれ得るため、見積もりの加算ではなく実測し直す。
+        memoryBytes = MemoryBytes();
     }
     settings.Size = std::clamp(settings.Size, 32u, 256u);
     if (previousSize != settings.Size)
@@ -650,11 +655,11 @@ void AssetThumbnailManager::BeginFrame(uint64_t frameIndex)
         previousSize = settings.Size;
     }
     // 前フレームで参照された項目は、クリップされた UI 描画も含めて LRU から除外する。
-    while (MemoryBytes() > settings.MemoryBudget)
+    if (memoryBytes > settings.MemoryBudget)
     {
-        if (!EvictOldest())
+        while (EvictOldest())
         {
-            break;
+            // entries から retired への移動だけなので、フェンス回収まで合計は変わらない。
         }
     }
 }
