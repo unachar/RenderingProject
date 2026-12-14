@@ -662,11 +662,25 @@ groupshared uint gs_Hash[4];
     GroupMemoryBarrierWithGroupSync();
 
     uint4 bits = uint4(0u, 0u, 0u, 0u);
-    const uint2 pixel = dispatch.xy;
-    if (all(pixel < MLScreen.xy))
+    // 半解像度では 2x2 ピクセルが同じサンプルを共有する。OR には 1 回で十分なので、
+    // 先頭 16 スレッドで 4x4 サンプルを読み、端のタイルは切り上げ済みのサイズで判定する。
+    const uint scale = MLSampleScale();
+    uint2 samplePixel = dispatch.xy;
+    bool inTile = all(dispatch.xy < MLScreen.xy);
+    if (scale == 2u)
+    {
+        const uint side = ML_HASH_TILE / 2u;
+        samplePixel = groupId.xy * side + uint2(groupIndex % side, groupIndex / side);
+        inTile = groupIndex < side * side && all(samplePixel < MLSampleGrid.xy);
+    }
+    else if (scale != 1u)
+    {
+        samplePixel = MLScreenToSample(dispatch.xy);
+    }
+    if (inTile)
     {
         const uint sampleCount = min(MLStochastic.y, ML_MAX_SPP);
-        const uint base = MLSampleBase(MLScreenToSample(pixel)); // 半解像度では 2x2 が同じサンプルを読む
+        const uint base = MLSampleBase(samplePixel);
         for (uint k = 0u; k < sampleCount; ++k)
         {
             const uint4 lightSample = Samples[base + k];
@@ -701,7 +715,8 @@ groupshared uint gs_Hash[4];
             [unroll] for (uint word = 0u; word < 4u; ++word)
             {
                 uint mask = 0u;
-                uint remaining = previous[word];
+                // 今フレームに立ったビットは減衰の結果によらず残る。乱数の種はビットごとに独立。
+                uint remaining = previous[word] & ~hash[word];
                 while (remaining != 0u)
                 {
                     const uint bit = firstbitlow(remaining);

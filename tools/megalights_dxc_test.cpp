@@ -30,6 +30,7 @@ int main()
 {
     SetEnvironmentVariableW(L"DX12_DISABLE_SHADER_CACHE", L"1");
     constexpr auto grid = L"shader/hlsl/MegaLightsGridCS.hlsl";
+    constexpr auto samples = L"shader/hlsl/MegaLightsSampleCS.hlsl";
     constexpr auto rtxdi = L"shader/hlsl/RtxdiSampleCS.hlsl";
     const D3D_SHADER_MACRO wave[] = {{"USE_SM610", "1"}, {nullptr, nullptr}};
     const D3D_SHADER_MACRO largeGsm[] = {{"USE_SM610_LARGE_GSM", "1"}, {nullptr, nullptr}};
@@ -57,6 +58,7 @@ int main()
         const auto baseline = bindless ? L"cs_6_6" : L"cs_6_5";
         check(grid, "CoarseCull", "cs_6_5", baseline);
         check(grid, "FineCull", "cs_6_5", baseline);
+        check(samples, "BuildHash", "cs_6_5", baseline);
         check(grid, "CoarseCull", "cs_6_10", L"cs_6_10", wave);
         check(grid, "FineCull", "cs_6_10", L"cs_6_10", largeGsm);
         check(grid, "ClearCounters", "cs_5_0", bindless ? L"cs_6_6" : L"cs_6_0");
