@@ -17,6 +17,7 @@
 #include "gpumemorybudget.h"
 #include "graphicslog.h"
 #include <atomic>
+#include <type_traits>
 
 TextureManager::TextureMap TextureManager::m_Textures;
 vector<TextureManager::TextureMap::value_type*> TextureManager::m_TexturesBySrv;
@@ -1823,17 +1824,40 @@ void TextureManager::UpdateStreaming(ID3D12GraphicsCommandList* commandList)
                                               return retired.Fence != 0 && retired.Fence <= completed;
                                           }),
                                 g_RetiredTextureHeaps.end());
-    for (auto it = g_StreamingUploads.begin(); it != g_StreamingUploads.end();)
+    static_assert(is_nothrow_move_assignable_v<StreamingUploadEntry>);
+    const auto uploadCompleted = [completed](const StreamingUploadEntry& upload) {
+        return upload.Fence != 0 && upload.Fence <= completed;
+    };
+    const auto uploadEnd = g_StreamingUploads.end();
+    auto nextPending = find_if(g_StreamingUploads.begin(), uploadEnd, uploadCompleted);
+    if (nextPending != uploadEnd)
     {
-        if (it->Fence != 0 && it->Fence <= completed)
+        for (auto upload = nextPending; upload != uploadEnd; ++upload)
         {
-            ReleaseUploadBuffer(it->Resource, it->Size, false);
-            it = g_StreamingUploads.erase(it);
+            if (!uploadCompleted(*upload))
+            {
+                if (nextPending != upload)
+                {
+                    *nextPending = move(*upload);
+                }
+                ++nextPending;
+                continue;
+            }
+
+            try
+            {
+                ReleaseUploadBuffer(upload->Resource, upload->Size, false);
+            }
+            catch (...)
+            {
+                // The gap owns nothing. Keep the failing and unexamined uploads in order.
+                g_StreamingUploads.erase(nextPending, upload);
+                throw;
+            }
+            // Release this reference before processing the next upload.
+            upload->Resource.Reset();
         }
-        else
-        {
-            ++it;
-        }
+        g_StreamingUploads.erase(nextPending, uploadEnd);
     }
     if (!commandList)
     {
