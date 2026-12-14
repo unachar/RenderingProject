@@ -598,10 +598,19 @@ void PostProcessPass::ApplyPostProcess(const PostProcessComponent& config, bool 
                     2, GetRenderTargetSrvHandle(RenderTargetType::PreUpscaleAaHistory));
                 m_CommandList->SetGraphicsRootDescriptorTable(
                     3, m_GBufferSrvHandles[static_cast<UINT>(GBufferType::DEPTH)]);
-                m_CommandList->SetGraphicsRootDescriptorTable(
-                    5, CD3DX12_GPU_DESCRIPTOR_HANDLE(m_CbvHeap->GetGPUDescriptorHandleForHeapStart(),
-                                                     RendererState::g_kVELOCITY_CALCULATION_SRV_INDEX,
-                                                     m_CbvIncrementSize));
+                if (m_RenderMode == RenderMode::DEFERRED)
+                {
+                    // This pass and the G-buffer velocity both use the internal scene extent.
+                    m_CommandList->SetGraphicsRootDescriptorTable(
+                        5, m_GBufferSrvHandles[static_cast<UINT>(GBufferType::VELOCITY)]);
+                }
+                else
+                {
+                    m_CommandList->SetGraphicsRootDescriptorTable(
+                        5, CD3DX12_GPU_DESCRIPTOR_HANDLE(m_CbvHeap->GetGPUDescriptorHandleForHeapStart(),
+                                                         RendererState::g_kVELOCITY_CALCULATION_SRV_INDEX,
+                                                         m_CbvIncrementSize));
+                }
                 m_CommandList->SetGraphicsRootDescriptorTable(
                     6, m_GBufferSrvHandles[static_cast<UINT>(GBufferType::BASE_COLOR)]);
 

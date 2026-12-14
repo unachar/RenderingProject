@@ -18,7 +18,7 @@ def test_taa_native_history():
     roots = (RENDER / "shaderpipelines.cpp").read_text(encoding="utf-8-sig")
     types = (RENDER / "rendertypes.h").read_text(encoding="utf-8-sig")
     state = (RENDER / "rendererstate.h").read_text(encoding="utf-8-sig")
-    # Use the production root layout, descriptor write, history gate, and draw/copy/barrier sequence.
+    # Use the production root layout, descriptor write, history gate, and both AA draw/copy/barrier sequences.
     # The harness supplies tiny textures, a camera, and frame inputs instead of starting the engine.
     with tempfile.TemporaryDirectory() as tmp:
         out = Path(tmp)
@@ -35,6 +35,11 @@ def test_taa_native_history():
             post, "const uint64_t historyConfiguration =", "UpdateCameraConstants();"), encoding="utf-8")
         (out / "aa_resolve.inl").write_text(section(
             post, "void PostProcessPass::ApplyAntiAliasing()", "\n}\n") + "\n}\n", encoding="utf-8")
+        (out / "aa_preupscale.inl").write_text(section(
+            post, "const bool needsUpscale =", "bool tsrRendered = false;"), encoding="utf-8")
+        (out / "aa_tsr_phase.inl").write_text(section(
+            post.split("bool tsrRendered = false;", 1)[1],
+            "++m_TaaFrameIndex;", "RenderFrame::SetDescriptorHeap();"), encoding="utf-8")
         subprocess.run(["cl", "/nologo", "/std:c++20", "/utf-8", "/EHsc", "/O2",
                         f"/I{ROOT / 'source'}", f"/I{out}", ROOT / "tools/taa_native_history_warp.cpp",
                         "d3d12.lib", "dxgi.lib", "d3dcompiler.lib"], check=True, cwd=out)

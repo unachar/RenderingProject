@@ -1,4 +1,4 @@
-// Run via test_taa_native_history.py. Exercise the actual native AA pass on D3D12 WARP.
+// Run via test_taa_native_history.py. Exercise both real TAA passes on D3D12 WARP.
 #define NOMINMAX
 #include <windows.h>
 #include <d3d12.h>
@@ -23,7 +23,7 @@ using Microsoft::WRL::ComPtr;
 
 // The engine descriptor slots are packed into a small test heap. Deliberately
 // keep the legacy AA-history view: the real descriptor code binds the AA RTV.
-enum class RenderTargetType : UINT { EditorScene, PreUpscaleAaHistory };
+enum class RenderTargetType : UINT { EditorScene, PreUpscaleAaHistory, PostProcess = 8, PreUpscaleAa = 9 };
 #include "aa_formats.inl"
 constexpr auto velocityFormat = m_kDeferredRtvFormats[UINT(GBufferType::VELOCITY)];
 static_assert(velocityFormat == DXGI_FORMAT_R16G16B16A16_FLOAT);
@@ -38,13 +38,13 @@ ComPtr<ID3D12Device> device;
 ComPtr<ID3D12GraphicsCommandList> m_CommandList;
 ComPtr<ID3D12DescriptorHeap> m_CbvHeap, rtvHeap;
 ComPtr<ID3D12Resource> m_AaRenderTarget, m_PostProcessConstantBuffer;
-ComPtr<ID3D12Resource> targets[2], depth, velocity, material, neutral, readback;
+ComPtr<ID3D12Resource> targets[10], depth, velocity, material, neutral, readback;
 ComPtr<ID3D12RootSignature> m_AaRootSignature;
 ComPtr<ID3D12PipelineState> taa, fxaa;
 CD3DX12_GPU_DESCRIPTOR_HANDLE m_GBufferSrvHandles[g_kGBUFFER_COUNT];
 CD3DX12_CPU_DESCRIPTOR_HANDLE m_AaRtvHandle;
-CD3DX12_VIEWPORT m_FullViewport;
-CD3DX12_RECT m_FullScissorRect;
+CD3DX12_VIEWPORT m_FullViewport, m_Viewport;
+CD3DX12_RECT m_FullScissorRect, m_ScissorRect;
 XMFLOAT4X4 m_PrevViewMatrix{}, m_PrevProjMatrix{};
 UINT m_Width, m_Height, m_SceneWidth, m_SceneHeight, m_CbvIncrementSize, rtvStep, m_TaaFrameIndex;
 DXGI_FORMAT m_SceneColorFormat;
@@ -53,11 +53,14 @@ AntiAliasingMode m_AntiAliasingMode = AntiAliasingMode::TAA;
 UpscaleMode upscale = UpscaleMode::Bilateral;
 TemporalHistory::State g_PreviousTaaState, g_CurrentTaaState;
 bool g_CanReuseTaaHistory = false, g_TaaHistoryValid = false;
+bool inputTaa = false;
+UINT preUpscaleActivations = 0;
+constexpr float m_kSceneClearColor[] = {.10f, .20f, .40f, 1.f};
 namespace Camera { UINT GetCameraEntity() { return 7; } }
 namespace ImGuiManager { float GetExposure() { return 1; } }
 namespace TemporalUpscaler
 {
-    bool IsInputTaaEnabled() { return false; }
+    bool IsInputTaaEnabled() { return inputTaa; }
     bool IsRequested() { return upscale == UpscaleMode::Tsr; }
 }
 namespace PsoManager
@@ -69,6 +72,9 @@ namespace RenderFrame
 {
     void SetDescriptorHeap() { m_CommandList->SetDescriptorHeaps(1, m_CbvHeap.GetAddressOf()); }
 }
+namespace RenderProfiler { struct ScopedEvent { ScopedEvent(const char*, ID3D12GraphicsCommandList*) {} }; }
+namespace RenderTargets { void ActivatePreUpscaleAa(ID3D12GraphicsCommandList*) { ++preUpscaleActivations; } }
+using std::max;
 UpscaleMode ResolveUpscaleMode(UINT, UINT, UINT, UINT) { return upscale; }
 UINT GetPostProcessFrameOffset() { return 0; }
 auto& GetRenderTarget(RenderTargetType type) { return targets[UINT(type)]; }
@@ -80,6 +86,24 @@ auto GetRenderTargetSrvHandle(RenderTargetType type) { return Srv(UINT(type)); }
 CD3DX12_CPU_DESCRIPTOR_HANDLE Rtv(UINT slot)
 {
     return CD3DX12_CPU_DESCRIPTOR_HANDLE(rtvHeap->GetCPUDescriptorHandleForHeapStart(), slot, rtvStep);
+}
+D3D12_CPU_DESCRIPTOR_HANDLE& GetRenderTargetRtvHandle(RenderTargetType type)
+{
+    static D3D12_CPU_DESCRIPTOR_HANDLE handles[10];
+    return handles[UINT(type)] = Rtv(UINT(type));
+}
+static bool ApplyPreUpscaleAa()
+{
+#include "aa_preupscale.inl"
+    const bool usedAa = upscaleSource == GetRenderTarget(RenderTargetType::PreUpscaleAa).Get();
+    const auto selected = usedAa ? RenderTargetType::PreUpscaleAa : RenderTargetType::PostProcess;
+    if (upscaleSource != GetRenderTarget(selected).Get() || upscaleSourceSrv.ptr != GetRenderTargetSrvHandle(selected).ptr)
+        std::exit(2);
+    return usedAa;
+}
+static void AdvanceTsrPhase()
+{
+#include "aa_tsr_phase.inl"
 }
 namespace PostProcessPass { void ApplyAntiAliasing(); }
 #include "aa_resolve.inl"
@@ -135,7 +159,7 @@ int main()
     HANDLE event = CreateEvent(nullptr, FALSE, FALSE, nullptr);
     if (!event) return 2;
     auto heap = [&](auto type, auto flags, auto& result) {
-        D3D12_DESCRIPTOR_HEAP_DESC desc{type, 8, flags};
+        D3D12_DESCRIPTOR_HEAP_DESC desc{type, 10, flags};
         CHECK(device->CreateDescriptorHeap(&desc, IID_PPV_ARGS(&result)));
         return device->GetDescriptorHandleIncrementSize(type);
     };
@@ -171,9 +195,10 @@ int main()
         d.RTVFormats[0] = format;
         CHECK(device->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&result)));
     };
-    // Generate one-pixel shifts in clip space. The production velocity PS must
+    // Generate one-internal-pixel shifts in clip space. The production velocity PS must
     // encode current UV - previous UV in BA, not the visualization stored in RG.
     constexpr char motionSource[] = R"(
+        cbuffer Extent : register(b0) { float2 InvRenderExtent; };
         struct V { float4 pos:SV_POSITION; float4 now:TEXCOORD0; float4 prev:TEXCOORD1; };
         V main(uint id:SV_VertexID, uint dir:SV_InstanceID)
         {
@@ -182,7 +207,7 @@ int main()
             shift *= (dir & 1) ? -1 : 1;
             V v;
             v.pos = v.now = float4(uv * float2(2, -2) + float2(-1, 1), .5, 1);
-            v.prev = v.now + float4(shift * float2(-2, 2) / 16, 0, 0);
+            v.prev = v.now + float4(shift * float2(-2, 2) * InvRenderExtent, 0, 0);
             return v;
         })";
     ComPtr<ID3DBlob> motionVs;
@@ -190,32 +215,55 @@ int main()
                      D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &motionVs, nullptr));
     auto motionPs = Compile(L"shader/hlsl/VelocityGeometryPS.hlsl", "ps_5_1");
     ComPtr<ID3D12PipelineState> motionPso;
+    // The real AA root has b0 visible only to the PS. This synthetic VS supplies clip positions.
+    CD3DX12_ROOT_PARAMETER motionParam;
+    motionParam.InitAsConstantBufferView(0, 0, D3D12_SHADER_VISIBILITY_VERTEX);
+    CD3DX12_ROOT_SIGNATURE_DESC motionDesc(1, &motionParam);
+    ComPtr<ID3DBlob> motionRootBlob;
+    ComPtr<ID3D12RootSignature> motionRoot;
+    CHECK(D3D12SerializeRootSignature(&motionDesc, D3D_ROOT_SIGNATURE_VERSION_1, &motionRootBlob, nullptr));
+    CHECK(device->CreateRootSignature(0, motionRootBlob->GetBufferPointer(), motionRootBlob->GetBufferSize(),
+                                      IID_PPV_ARGS(&motionRoot)));
+    auto aaRoot = m_AaRootSignature;
+    m_AaRootSignature = motionRoot;
     pipeline(motionPso, motionVs, motionPs, velocityFormat);
-    auto resize = [&](UINT w, UINT h, DXGI_FORMAT format) {
+    m_AaRootSignature = aaRoot;
+    auto resize = [&](UINT w, UINT h, DXGI_FORMAT format, UINT outputW = 0, UINT outputH = 0) {
         m_SceneWidth = m_Width = w;
         m_SceneHeight = m_Height = h;
+        if (outputW) m_Width = outputW;
+        if (outputH) m_Height = outputH;
         if (m_SceneColorFormat != format)
         {
             m_SceneColorFormat = format;
             pipeline(taa, vs, ps, format);
             pipeline(fxaa, vs, spatial, format);
         }
-        m_FullViewport = CD3DX12_VIEWPORT(0.f, 0.f, float(w), float(h));
-        m_FullScissorRect = CD3DX12_RECT(0, 0, w, h);
+        m_Viewport = CD3DX12_VIEWPORT(0.f, 0.f, float(w), float(h));
+        m_ScissorRect = CD3DX12_RECT(0, 0, w, h);
+        m_FullViewport = CD3DX12_VIEWPORT(0.f, 0.f, float(m_Width), float(m_Height));
+        m_FullScissorRect = CD3DX12_RECT(0, 0, m_Width, m_Height);
+        float* motionConstants = nullptr;
+        const D3D12_RANGE noRead{0, 0};
+        CHECK(m_PostProcessConstantBuffer->Map(0, &noRead, reinterpret_cast<void**>(&motionConstants)));
+        motionConstants[0] = 1.f / w;
+        motionConstants[1] = 1.f / h;
+        m_PostProcessConstantBuffer->Unmap(0, nullptr);
         const auto cbvHeapCpuStart = m_CbvHeap->GetCPUDescriptorHandleForHeapStart();
         const auto cbvIncrement = m_CbvIncrementSize;
-        auto texture = [&](auto& result, UINT slot, auto fmt) {
+        auto texture = [&](auto& result, UINT slot, auto fmt, bool full = false) {
             const auto props = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_DEFAULT);
-            const auto desc = CD3DX12_RESOURCE_DESC::Tex2D(fmt, w, h, 1, 1, 1, 0, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+            const auto desc = CD3DX12_RESOURCE_DESC::Tex2D(fmt, full ? m_Width : w, full ? m_Height : h,
+                                                           1, 1, 1, 0, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
             CHECK(device->CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc, psr, nullptr,
                                                   IID_PPV_ARGS(&result)));
             device->CreateRenderTargetView(result.Get(), nullptr, Rtv(slot));
             device->CreateShaderResourceView(result.Get(), nullptr,
                                               CD3DX12_CPU_DESCRIPTOR_HANDLE(cbvHeapCpuStart, slot, cbvIncrement));
         };
-        texture(targets[0], 0, format);
+        texture(targets[0], 0, format, true);
         texture(targets[1], 1, format);
-        texture(m_AaRenderTarget, 2, format);
+        texture(m_AaRenderTarget, 2, format, true);
         m_AaRtvHandle = Rtv(2);
         const auto aaSrvCpuHandle = CD3DX12_CPU_DESCRIPTOR_HANDLE(cbvHeapCpuStart, 2, cbvIncrement);
         auto& m_Device = device;
@@ -228,18 +276,24 @@ int main()
         texture(material, 6, DXGI_FORMAT_R8G8B8A8_UNORM);
         texture(velocity, 7, velocityFormat);
         m_GBufferSrvHandles[UINT(GBufferType::BASE_COLOR)] = Srv(6);
+        m_GBufferSrvHandles[UINT(GBufferType::DEPTH)] = Srv(5);
         m_GBufferSrvHandles[UINT(GBufferType::VELOCITY)] = Srv(7);
+        for (auto type : {RenderTargetType::PostProcess, RenderTargetType::PreUpscaleAa})
+            texture(GetRenderTarget(type), UINT(type), format);
     };
 
     using Color = std::array<float, 4>;
     constexpr Color white{1, 1, 1, 1}, black{0, 0, 0, 1}, still{.5f, .5f, 0, 0};
     UINT frames = 0, failures = 0;
-    auto frame = [&](const char* label, bool darkCenter, float expected, bool animated = false, int dir = -1) {
+    auto frame = [&](const char* label, bool darkCenter, float expected, bool animated = false, int dir = -1,
+                     bool beforeUpscale = false, bool expectPreAa = false) {
         CHECK(allocator->Reset());
         CHECK(m_CommandList->Reset(allocator.Get(), nullptr));
         Capture();
-        const UINT x = m_Width / 2, y = m_Height / 2;
+        const UINT x = m_SceneWidth / 2, y = m_SceneHeight / 2;
         const CD3DX12_RECT center(x, y, x + 1, y + 1);
+        const auto currentType = beforeUpscale ? RenderTargetType::PostProcess : RenderTargetType::EditorScene;
+        auto& current = GetRenderTarget(currentType);
         auto clear = [&](auto& resource, UINT slot, Color base, const Color* point = nullptr,
                          const D3D12_RECT* rect = nullptr) {
             Transition(resource.Get(), psr, D3D12_RESOURCE_STATE_RENDER_TARGET);
@@ -253,10 +307,10 @@ int main()
             const LONG px = LONG(x) + (dir == 0 ? -1 : dir == 1 ? 1 : 0);
             const LONG py = LONG(y) + (dir == 2 ? -1 : dir == 3 ? 1 : 0);
             const CD3DX12_RECT previous(px, py, px + 1, py + 1);
-            clear(targets[0], 0, black, &white, &previous);
+            clear(current, UINT(currentType), black, &white, &previous);
         }
         else
-            clear(targets[0], 0, white, darkCenter ? &black : nullptr);
+            clear(current, UINT(currentType), white, darkCenter ? &black : nullptr);
         clear(depth, 5, {.125f}, &white);
         clear(neutral, 4, still);
         clear(velocity, 7, still);
@@ -265,9 +319,10 @@ int main()
             Transition(velocity.Get(), psr, D3D12_RESOURCE_STATE_RENDER_TARGET);
             const auto rtv = Rtv(7);
             m_CommandList->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
-            m_CommandList->SetGraphicsRootSignature(m_AaRootSignature.Get());
+            m_CommandList->SetGraphicsRootSignature(motionRoot.Get());
             m_CommandList->SetPipelineState(motionPso.Get());
-            m_CommandList->RSSetViewports(1, &m_FullViewport);
+            m_CommandList->SetGraphicsRootConstantBufferView(0, m_PostProcessConstantBuffer->GetGPUVirtualAddress());
+            m_CommandList->RSSetViewports(1, &m_Viewport);
             m_CommandList->RSSetScissorRects(1, &center);
             m_CommandList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             // SV_InstanceID starts at zero; the last opaque instance supplies the requested shift.
@@ -281,14 +336,41 @@ int main()
             clear(targets[1], 1, white);
             clear(m_AaRenderTarget, 2, white);
         }
-        const bool resolve = m_AntiAliasingMode == AntiAliasingMode::TAA && !TemporalUpscaler::IsRequested();
         const auto index = m_TaaFrameIndex;
-        PostProcessPass::ApplyAntiAliasing();
-        if (m_TaaFrameIndex != index + UINT(resolve)) ++failures;
+        auto outputType = RenderTargetType::EditorScene;
+        bool resolve;
+        if (beforeUpscale)
+        {
+            constexpr Color marker{.25f, .25f, .25f, 1};
+            clear(GetRenderTarget(RenderTargetType::PreUpscaleAa), UINT(RenderTargetType::PreUpscaleAa), marker);
+            const auto activations = preUpscaleActivations;
+            const bool didAa = ApplyPreUpscaleAa();
+            resolve = expectPreAa && (m_AntiAliasingMode == AntiAliasingMode::TAA ||
+                                     (upscale == UpscaleMode::Tsr && inputTaa));
+            const bool isTsr = upscale == UpscaleMode::Tsr;
+            const bool preStepCorrect = m_TaaFrameIndex == index + UINT(resolve && !isTsr);
+            if (isTsr)
+                AdvanceTsrPhase();
+            if (didAa != expectPreAa || preUpscaleActivations != activations + UINT(expectPreAa) || !preStepCorrect ||
+                m_TaaFrameIndex != index + UINT(isTsr || resolve))
+            {
+                std::fprintf(stderr, "%s: pre-upscale AA=%d expected=%d, jitter delta=%u\n",
+                             label, didAa, expectPreAa, m_TaaFrameIndex - index);
+                ++failures;
+            }
+            outputType = expectPreAa ? RenderTargetType::PreUpscaleAa : currentType;
+        }
+        else
+        {
+            resolve = m_AntiAliasingMode == AntiAliasingMode::TAA && !TemporalUpscaler::IsRequested();
+            PostProcessPass::ApplyAntiAliasing();
+            if (m_TaaFrameIndex != index + UINT(resolve)) ++failures;
+        }
         const D3D12_BOX region{x, y, 0, x + 1, y + 1, 1};
         for (UINT i = 0; i < 3; ++i)
         {
-            auto* texture = i == 2 ? velocity.Get() : targets[i].Get();
+            const auto target = i == 0 ? outputType : RenderTargetType::PreUpscaleAaHistory;
+            auto* texture = i == 2 ? velocity.Get() : GetRenderTarget(target).Get();
             Transition(texture, psr, D3D12_RESOURCE_STATE_COPY_SOURCE);
             const auto format = i == 2 ? velocityFormat : m_SceneColorFormat;
             D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{512ull * i, {format, 1, 1, 1, 256}};
@@ -315,8 +397,9 @@ int main()
             const auto* v = reinterpret_cast<const unsigned short*>(data + 1024);
             const float u = PackedVector::XMConvertHalfToFloat(v[2]);
             const float vCoord = PackedVector::XMConvertHalfToFloat(v[3]);
-            const float shift = (dir & 1) ? -1.f / 16 : 1.f / 16;
-            if (u != (dir < 2 ? shift : 0.f) || vCoord != (dir < 2 ? 0.f : shift))
+            const float shift = ((dir & 1) ? -1.f : 1.f) / (dir < 2 ? m_SceneWidth : m_SceneHeight);
+            if (std::abs(u - (dir < 2 ? shift : 0.f)) > .00003f ||
+                std::abs(vCoord - (dir < 2 ? 0.f : shift)) > .00003f)
             {
                 std::fprintf(stderr, "dir=%d: unexpected BA velocity (%f, %f)\n", dir, u, vCoord);
                 ++failures;
@@ -325,7 +408,7 @@ int main()
         readback->Unmap(0, nullptr);
         if (!(std::abs(output - expected) < .005f && (!resolve || output == history)))
         {
-            std::fprintf(stderr, "%s: editor=%f history=%f expected=%f\n", label, output, history, expected);
+            std::fprintf(stderr, "%s: output=%f history=%f expected=%f\n", label, output, history, expected);
             ++failures;
         }
     };
@@ -372,6 +455,68 @@ int main()
         m_RenderMode = RenderMode::FORWARD;
         frame("forward guard", true, 0, false, 0);
         m_RenderMode = RenderMode::DEFERRED;
+
+        auto pre = [&](const char* label, bool dark, float expected, bool active, bool seed = false, int dir = -1) {
+            frame(label, dark, expected, seed, dir, true, active);
+        };
+        const auto motion = historyWeight / (2.f - historyWeight);
+        upscale = UpscaleMode::Fsr1;
+        resize(16, 16, format, 31, 23);
+        pre("FSR1 first history-off", true, 0, true, false, 0);
+        for (int dir : {0, 3})
+        {
+            pre("FSR1 seed", false, 0, true, true, dir);
+            pre("FSR1 motion", true, motion, true, false, dir);
+        }
+        pre("FSR1 seed before mode change", false, 0, true, true, 1);
+        upscale = UpscaleMode::Nis;
+        pre("NIS switch invalidates FSR1 history", true, 0, true, false, 1);
+
+        resize(32, 16, format, 47, 31);
+        pre("NIS new input extent", true, 0, true, false, 2);
+        for (int dir : {1, 2})
+        {
+            pre("NIS seed", false, 0, true, true, dir);
+            pre("NIS motion", true, motion, true, false, dir);
+        }
+        // Output-only resize also invalidates internal-size history.
+        resize(32, 16, format, 51, 29);
+        pre("NIS output-only resize", true, 0, true, false, 0);
+        pre("NIS seed before cut", false, 0, true, true, 0);
+        TemporalHistory::Context::NotifyCameraCut();
+        pre("NIS camera cut", true, 0, true, false, 0);
+
+        // TSR has an opt-in input TAA even with ordinary TAA disabled.
+        upscale = UpscaleMode::Tsr;
+        m_AntiAliasingMode = AntiAliasingMode::NONE;
+        resize(16, 32, format, 16, 47);
+        pre("TSR without input AA", false, 1, false);
+        inputTaa = true;
+        pre("TSR input enabled history-off", true, 0, true, false, 3);
+        pre("TSR input seed", false, 0, true, true, 3);
+        pre("TSR input motion", true, motion, true, false, 3);
+        inputTaa = false;
+        pre("TSR input disabled", false, 1, false);
+        inputTaa = true;
+        pre("TSR input reenabled history-off", true, 0, true, false, 3);
+        inputTaa = false;
+        m_AntiAliasingMode = AntiAliasingMode::FXAA;
+        upscale = UpscaleMode::Fsr1;
+        pre("FSR1 spatial AA still runs", false, 1, true);
+        m_AntiAliasingMode = AntiAliasingMode::TAA;
+        upscale = UpscaleMode::Bilateral;
+        pre("Bilateral bypass", false, 1, false);
+        upscale = UpscaleMode::Dlss;
+        pre("DLSS bypass", false, 1, false);
+        upscale = UpscaleMode::Nis;
+        resize(16, 16, format);
+        pre("NIS 1:1 bypass", false, 1, false);
+        resize(16, 16, format, 31, 23);
+        pre("Forward seed", false, 0, true, true, 2);
+        m_RenderMode = RenderMode::FORWARD;
+        pre("Forward pre-upscale guard", true, 0, true, false, 2);
+        m_RenderMode = RenderMode::DEFERRED;
+        upscale = UpscaleMode::Bilateral;
     }
     CloseHandle(event);
     UINT errors = 0;
@@ -385,6 +530,6 @@ int main()
         if (msg->Severity <= D3D12_MESSAGE_SEVERITY_ERROR && ++errors <= 4)
             std::fprintf(stderr, "D3D12 error %u: %s\n", UINT(msg->ID), msg->pDescription);
     }
-    std::printf("Native TAA: %u frames, %u failures, %u D3D12 errors\n", frames, failures, errors);
+    std::printf("Native/pre-upscale AA: %u frames, %u failures, %u D3D12 errors\n", frames, failures, errors);
     return errors != 0 || failures != 0;
 }
