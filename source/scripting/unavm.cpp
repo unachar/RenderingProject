@@ -25,6 +25,11 @@ namespace Una
         constexpr float kRadToDegFactor = 57.295779513f;
         constexpr float kDegToRadFactor = 0.0174532925f;
 
+        // Scratch storage belongs to each entity. Start small, keeping the high-water
+        // mark across calls; these are allocation hints, not script limits.
+        constexpr size_t kStackSlack = 32;
+        constexpr size_t kInitialCallFrames = 8;
+
         XMFLOAT3 ToFloat3(const Value& value)
         {
             return {value.VectorValue[0], value.VectorValue[1], value.VectorValue[2]};
@@ -1084,12 +1089,8 @@ namespace Una
         instance.Step = instance.Resume = false;
         instance.LastUpdateSteps = 0;
         instance.Globals.assign(program->Globals.size(), Value::MakeVoid());
-        if (instance.Stack.size() < 512)
-        {
-            instance.Stack.resize(512);
-        }
         instance.CallFrames.clear();
-        instance.CallFrames.reserve(kMaxCallDepth);
+        instance.CallFrames.reserve(kInitialCallFrames);
 
         if (program->InitGlobalsFunctionIndex >= 0)
         {
@@ -1234,17 +1235,14 @@ namespace Una
         const CompiledProgram& program = *instance.Program;
         const CompiledFunctionInfo& entryFunction = program.Functions[static_cast<size_t>(functionIndex)];
 
-        if (instance.Stack.size() < 512)
-        {
-            instance.Stack.resize(512);
-        }
         instance.CallFrames.clear();
 
         uint32_t frameBase = 0;
         uint32_t stackTop = static_cast<uint32_t>(entryFunction.LocalSlotCount);
-        if (stackTop > instance.Stack.size())
+        const size_t entrySlots = (std::max)(static_cast<size_t>(stackTop), argCount);
+        if (instance.Stack.empty() || entrySlots > instance.Stack.size())
         {
-            instance.Stack.resize(static_cast<size_t>(stackTop) + 256);
+            instance.Stack.resize(entrySlots + kStackSlack);
         }
 
         for (size_t i = 0; i < argCount; ++i)
@@ -1298,9 +1296,9 @@ namespace Una
         };
 
         auto ensureStackCapacity = [&](uint32_t neededTop) {
-            if (neededTop >= instance.Stack.size())
+            if (neededTop > instance.Stack.size())
             {
-                instance.Stack.resize(static_cast<size_t>(neededTop) + 256);
+                instance.Stack.resize(static_cast<size_t>(neededTop) + kStackSlack);
             }
         };
 
@@ -2726,6 +2724,8 @@ namespace Una
                     stackTop = argBase;
                     if (hasRet)
                     {
+                        // A zero-argument builtin has no argument slot to reuse.
+                        ensureStackCapacity(stackTop + 1);
                         instance.Stack[stackTop++] = ret;
                     }
                     break;
