@@ -90,11 +90,15 @@ void verify(bool baseline = false) {
     if (baseline) assert(g_BaselineValid && g_BaselineHashes.size() == ids.size());
 }
 
-void newScene() {
+size_t newScene() {
     g_TrackingHash.Active = false; // Teardown cancels an in-flight sweep.
     Editor::BeginSceneBaseline(0);
+    maxBodyMapBuckets = 0;
     sweep();
+    // The independent map built by verify() may choose more buckets than a reserved one.
+    const auto captureBuckets = maxBodyMapBuckets;
     verify(true);
+    return captureBuckets;
 }
 
 int main() {
@@ -162,10 +166,9 @@ int main() {
     ids.clear();
     newScene();
     ids = {0};
-    maxBodyMapBuckets = 0;
-    newScene();
+    const auto tinyBuckets = newScene();
     // Do not retain the large scene's identity buckets for a tiny restore baseline.
-    assert(maxBodyMapBuckets == MakeIdentityMap(ids).bucket_count());
+    assert(tinyBuckets == MakeIdentityMap(ids).bucket_count());
     printf("Unchanged 3000-entity sweep: %zu allocation(s)\n", unchanged);
 #if !defined(_ITERATOR_DEBUG_LEVEL) || _ITERATOR_DEBUG_LEVEL == 0
     // Only the snapshot vector copy is needed. Neither ID map should allocate nodes.

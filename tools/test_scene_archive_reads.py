@@ -22,6 +22,8 @@ source = r"""
 #include <cstdint>
 #include <type_traits>
 #include <string>
+#include <string_view>
+#include <stdexcept>
 #include <unordered_map>
 #include <vector>
 #include <array>
@@ -47,7 +49,7 @@ namespace TransformMath { bool Same(const XMFLOAT3& a, const XMFLOAT3& b) { retu
     section(components, "struct NameComponent\n", "struct MoveComponent\n") + \
     section(components, "struct StaticModelComponent\n", "enum class MaterialMode") + r"""
 namespace SceneFile {
-""" + section(scene, "    enum class Mode", "    inline void Visit(Archive& a, ShaderComponent") + \
+""" + section(scene, "    inline void AppendBase64(", "    inline void Visit(Archive& a, ShaderComponent") + \
     section(scene, "    inline void Visit(Archive& a, StaticModelComponent", "    inline void Visit(Archive& a, AnimationModelComponent") + \
     section(scene, "    template <typename T> inline void Component(", "} // ") + r"""
 }
@@ -135,7 +137,7 @@ int main() {
 """
 
 
-if __name__ == "__main__":
+def run_archive_test(program):
     compiler = os.environ.get("CXX") or ("cl" if shutil.which("cl") else "c++")
     msvc = Path(compiler).stem.lower() == "cl"
     flags = ["/nologo", "/std:c++20", "/EHsc", "/utf-8", "/O2"] if msvc else ["-std=c++20", "-O2", "-o", "test.exe"]
@@ -148,7 +150,11 @@ if __name__ == "__main__":
         files.append("jsoncpp.lib" if msvc else "-ljsoncpp")
     with TemporaryDirectory() as tmp:
         work = Path(tmp)
-        (work / "test.cpp").write_text(source, encoding="utf-8")
+        (work / "test.cpp").write_text(program, encoding="utf-8")
         subprocess.run([compiler, *flags, include + str(root / "source/assets"), *files], cwd=work, check=True)
         subprocess.run([str(work / "test.exe")], cwd=work, check=True, timeout=10)
-        print("Scene archive: component round-trip, sparse arrays, defaults and entity remaps passed.")
+
+
+if __name__ == "__main__":
+    run_archive_test(source)
+    print("Scene archive: component round-trip, sparse arrays, defaults and entity remaps passed.")

@@ -20,6 +20,7 @@
 #include <unordered_map>
 #include <string>
 #include <string_view>
+#include <stdexcept>
 #include <vector>
 #include <array>
 #include <cstring>
@@ -33,20 +34,32 @@ namespace SceneFile
     inline constexpr const char* kExtension = ".scene";
 
     // ---------------------------------------------------------------- Base64（メッシュ頂点の保存用）
-    inline std::string EncodeBase64(const void* data, size_t size)
+    // data は out とは別の領域。3 バイトを 4 文字にし、末尾の 1～2 バイトもパディング込みで 4 文字。
+    inline void AppendBase64(std::string& out, const void* data, size_t size, size_t trailingCapacity = 0)
     {
         static const char table[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
         const auto* bytes = static_cast<const uint8_t*>(data);
-        std::string out;
-        out.reserve((size + 2) / 3 * 4);
+        const size_t groups = size / 3 + (size % 3 != 0);
+        const size_t first = out.size();
+        if (groups > (out.max_size() - first) / 4)
+        {
+            throw std::length_error("Base64 output too large");
+        }
+        const size_t end = first + groups * 4;
+        if (trailingCapacity && trailingCapacity <= out.max_size() - end)
+        {
+            out.reserve(end + trailingCapacity);
+        }
+        out.resize(end);
+        char* dst = out.data() + first;
         size_t i = 0;
         for (; i + 2 < size; i += 3)
         {
             const uint32_t v = (bytes[i] << 16) | (bytes[i + 1] << 8) | bytes[i + 2];
-            out.push_back(table[(v >> 18) & 63]);
-            out.push_back(table[(v >> 12) & 63]);
-            out.push_back(table[(v >> 6) & 63]);
-            out.push_back(table[v & 63]);
+            *dst++ = table[(v >> 18) & 63];
+            *dst++ = table[(v >> 12) & 63];
+            *dst++ = table[(v >> 6) & 63];
+            *dst++ = table[v & 63];
         }
         if (i < size)
         {
@@ -55,11 +68,17 @@ namespace SceneFile
             {
                 v |= bytes[i + 1] << 8;
             }
-            out.push_back(table[(v >> 18) & 63]);
-            out.push_back(table[(v >> 12) & 63]);
-            out.push_back(i + 1 < size ? table[(v >> 6) & 63] : '=');
-            out.push_back('=');
+            *dst++ = table[(v >> 18) & 63];
+            *dst++ = table[(v >> 12) & 63];
+            *dst++ = i + 1 < size ? table[(v >> 6) & 63] : '=';
+            *dst++ = '=';
         }
+    }
+
+    inline std::string EncodeBase64(const void* data, size_t size)
+    {
+        std::string out;
+        AppendBase64(out, data, size);
         return out;
     }
 
@@ -188,6 +207,22 @@ namespace SceneFile
                 {
                     FromJson(*field, value);
                 }
+            }
+        }
+
+        // 書き込み専用。Base64 の文字には JSON のエスケープが不要なので、巨大な中間文字列を作らない。
+        void WriteBase64(const char* key, const void* data, size_t size)
+        {
+            if (m_Mode == Mode::Stream)
+            {
+                StreamKey(key);
+                m_Out->push_back('"');
+                AppendBase64(*m_Out, data, size, 2); // 閉じる引用符とオブジェクト末尾の } も確保
+                m_Out->push_back('"');
+            }
+            else if (m_Mode == Mode::Write)
+            {
+                (*m_WriteNode)[key] = EncodeBase64(data, size);
             }
         }
 

@@ -1,49 +1,38 @@
-"""Verify embedded scene vertex bytes and temporary allocations (x64 MSVC, C++20)."""
-from pathlib import Path
-import subprocess
-from tempfile import TemporaryDirectory
+"""Compare the editor's embedded mesh writer with packed vertices and the old JSON path (C++20)."""
+from test_scene_archive_reads import root, run_archive_test, scene as archive, section, source as fixture
 
 
-root = Path(__file__).resolve().parents[1] / "source"
-scene = (root / "editor/editorscene.cpp").read_text(encoding="utf-8-sig")
-archive = (root / "scene/scenefile.h").read_text(encoding="utf-8-sig")
-model = (root / "models/staticmodel.h").read_text(encoding="utf-8-sig")
-
-
-def section(text, start, end):
-    first = text.index(start)
-    return text[first:text.index(end, first)]
-
-
-# Exercise the writing branch directly, before the common JSON object wrapper.
-packing = section(scene, "else if (archive.Writing() && mesh.NaniteMesh", 'archive.Object("meshVertices"')
-helper = "    string EncodeSceneVertices("
-source = r"""
-#include <DirectXMath.h>
-#include <array>
+scene = (root / "source/editor/editorscene.cpp").read_text(encoding="utf-8-sig")
+model = (root / "source/models/staticmodel.h").read_text(encoding="utf-8-sig")
+writer = section(scene, "            if (mesh.PrimitiveType == 0)\n            {\n                if (archive.Hashing())",
+                 "\n        }\n    }")
+source = fixture.partition("struct XMFLOAT2")[0] + r"""
 #include <bit>
-#include <cassert>
 #include <cstddef>
-#include <cstdint>
-#include <cstdio>
 #include <cstdlib>
-#include <cstring>
 #include <new>
 #include <random>
 #include <span>
-#include <string>
-#include <type_traits>
-#include <vector>
-using namespace std;
+#if defined(_WIN32) || __has_include(<DirectXMath.h>)
+#include <DirectXMath.h>
 using namespace DirectX;
+#else
+""" + section(fixture, "struct XMFLOAT2", "struct XMFLOAT4X4") + r"""
+#endif
+using namespace std;
 """ + section(model, "struct StaticModelVertex\n", "struct VirtualGeometryGPUCluster;") + r"""
 namespace SceneFile {
-""" + section(archive, "    inline std::string EncodeBase64(", "    inline bool DecodeBase64(") + r"""
+""" + section(archive, "    inline void AppendBase64(", "    inline void Visit(Archive& a, NameComponent") + r"""
 }
-""" + (section(scene, helper, "\n    }") + "\n    }\n" if helper in scene else "") + r"""
-static size_t allocations, requested;
+""" + section(scene, "    std::span<const std::byte> SceneVertexBytes(", "    template <typename T> void VisitLiveComponent") + r"""
+static size_t largeAllocations, requested;
+static bool rejectLarge;
 void* operator new(size_t bytes) {
-    ++allocations;
+    // Catch a temporary packed-vertex array as well as any extra Base64 copies.
+    if (bytes >= 65536 * sizeof(StaticModelVertex)) {
+        if (rejectLarge) throw bad_alloc();
+        ++largeAllocations;
+    }
     requested += bytes;
     if (void* p = malloc(bytes ? bytes : 1)) return p;
     throw bad_alloc();
@@ -51,11 +40,10 @@ void* operator new(size_t bytes) {
 void operator delete(void* p) noexcept { free(p); }
 void operator delete(void* p, size_t) noexcept { free(p); }
 
-string actual(const vector<StaticModelVertex>& vertices) {
+void actual(SceneFile::Archive& archive, const vector<StaticModelVertex>& vertices) {
     struct Geometry { const vector<StaticModelVertex>& CpuVertices; } geometry{vertices};
-    struct Mesh { const Geometry* NaniteMesh; } mesh{&geometry};
-""" + packing.partition("{")[2] + r"""
-    return encoded;
+    struct Mesh { const Geometry* NaniteMesh; uint64_t GeometryHash; int PrimitiveType; } mesh{&geometry, 71, 0};
+""" + writer + r"""
 }
 
 string reference(const vector<StaticModelVertex>& vertices) {
@@ -70,29 +58,93 @@ string reference(const vector<StaticModelVertex>& vertices) {
     return SceneFile::EncodeBase64(packed.data(), packed.size() * sizeof(float));
 }
 
+void stream(string& body, const vector<StaticModelVertex>& vertices) {
+    body.clear();
+    SceneFile::Archive archive(body);
+    int id = 123;
+    archive("id", id);
+    actual(archive, vertices);
+}
+
 int main() {
+    // Non-vertex inputs also cover padding, escaped keys, following fields and empty data.
+    const uint8_t symbols[] = {0xfb, 0xff, 0xff};
+    assert(SceneFile::EncodeBase64(symbols, 1) == "+w==");
+    assert(SceneFile::EncodeBase64(symbols, 2) == "+/8=");
+    assert(SceneFile::EncodeBase64(symbols, 3) == "+///");
+    mt19937 rng(1214);
+    vector<uint8_t> bytes, decoded;
+    for (size_t n = 0; n <= 258; ++n) {
+        bytes.resize(n);
+        for (auto& b : bytes) b = static_cast<uint8_t>(rng());
+        const string encoded = SceneFile::EncodeBase64(bytes.data(), bytes.size());
+        assert(encoded.size() == (n + 2) / 3 * 4);
+        assert(SceneFile::DecodeBase64(encoded, decoded) && decoded == bytes);
+        string body;
+        SceneFile::Archive archive(body);
+        archive.WriteBase64("k\"x", bytes.data(), bytes.size());
+        int after = 7;
+        archive("after", after);
+        assert(body == R"("k\"x":")" + encoded + R"(","after":7)");
+    }
+    string prefix = "unchanged";
+    try {
+        SceneFile::AppendBase64(prefix, nullptr, SIZE_MAX);
+        return 1;
+    } catch (const length_error&) {}
+    assert(prefix == "unchanged");
+
     const array<uint32_t, 12> edges{
         0u, 0x80000000u, 1u, 0x807fffffu, 0x00800000u, 0x7f7fffffu, 0xff7fffffu,
         0x7f800000u, 0xff800000u, 0x7fc12345u, 0x7f800001u, 0xffc12345u
     };
-    mt19937 rng(1214);
-    for (size_t count : {0, 1, 2, 3, 18, 31, 256, 4097, 65536}) {
+    string reusable;
+    for (size_t count : {0, 1, 2, 3, 18, 31, 256, 4097, 65536, 65536, 17, 0}) {
         vector<StaticModelVertex> vertices(count);
         for (size_t i = 0; i < count; ++i) {
             auto bits = edges;
             if (i) for (auto& word : bits) word = rng();
             vertices[i] = bit_cast<StaticModelVertex>(bits);
         }
-        allocations = requested = 0;
         const string expected = reference(vertices);
-        const size_t referenceBytes = requested;
-        allocations = requested = 0;
-        const string result = actual(vertices);
-        assert(result == expected && result.size() == count * 64);
+        assert(expected.size() == count * 64);
+        Json::Value record;
+        SceneFile::Archive write(SceneFile::Mode::Write, record);
+        actual(write, vertices);
+        if (count) {
+            assert(record["meshVertices"]["floatsPerVertex"].asInt() == 12);
+            assert(record["meshVertices"]["data"].asString() == expected);
+        } else assert(record.isNull());
+
+        // Hashing must use the geometry hash, not the payload or its length.
+        uint64_t hash = 0, expectedHash = 0, geometryHash = 71;
+        SceneFile::Archive hashArchive(hash);
+        actual(hashArchive, vertices);
+        SceneFile::Archive(expectedHash).HashBytes(&geometryHash, sizeof(geometryHash));
+        assert(hash == expectedHash);
+
+        string body;
+        requested = largeAllocations = 0;
+        stream(body, vertices);
+        const auto total = requested, large = largeAllocations;
+        const string referenceBody = count ? R"("id":123,"meshVertices":{"floatsPerVertex":12,"data":")" + expected + R"("})"
+                                           : R"("id":123)";
+        assert(body == referenceBody);
+        const size_t previousCapacity = reusable.capacity();
+        largeAllocations = 0;
+        stream(reusable, vertices);
+        assert(reusable == body);
+        if (previousCapacity >= body.size()) assert(!largeAllocations);
         if (count == 65536) {
-            printf("65536 vertices: reference %zu B, writer %zu B, allocations=%zu\n",
-                   referenceBytes, requested, allocations);
-            if (requested + count * 48 > referenceBytes) return 1;
+            printf("65536 vertices: fresh stream %zu B, 3 MiB+ allocations=%zu\n", total, large);
+            if (large != 1) return 1;
+            string retry;
+            rejectLarge = true;
+            try { stream(retry, vertices); return 1; }
+            catch (const bad_alloc&) {}
+            rejectLarge = false;
+            stream(retry, vertices);
+            assert(retry == body);
         }
     }
 }
@@ -100,12 +152,7 @@ int main() {
 
 
 def test_scene_mesh_encoding():
-    with TemporaryDirectory() as tmp:
-        path = Path(tmp)
-        (path / "test.cpp").write_text(source, encoding="utf-8")
-        subprocess.run(["cl", "/nologo", "/std:c++20", "/utf-8", "/EHsc", "/O2", "test.cpp"],
-                       cwd=path, check=True, timeout=90)
-        subprocess.run([path / "test.exe"], cwd=path, check=True, timeout=15)
+    run_archive_test(source)
 
 
 if __name__ == "__main__":

@@ -2694,7 +2694,7 @@ const char* ImGuiManager::GetEntityDisplayName(EntityID entity)
 // ============================================================================
 namespace
 {
-    string EncodeSceneVertices(std::span<const StaticModelVertex> vertices)
+    std::span<const std::byte> SceneVertexBytes(std::span<const StaticModelVertex> vertices)
     {
         // .scene の頂点は位置・法線・UV・色の順に float 12 個。CPU 側の配置が変わった場合は
         // ファイル形式を変えず、ここで各要素を明示的に詰め直すこと。
@@ -2715,8 +2715,7 @@ namespace
         static_assert(sizeof(XMFLOAT4) == 4 * floatSize && offsetof(XMFLOAT4, x) == 0 &&
                       offsetof(XMFLOAT4, y) == floatSize && offsetof(XMFLOAT4, z) == 2 * floatSize &&
                       offsetof(XMFLOAT4, w) == 3 * floatSize);
-        const auto bytes = std::as_bytes(vertices);
-        return SceneFile::EncodeBase64(bytes.data(), bytes.size());
+        return std::as_bytes(vertices);
     }
 
     template <typename T> void VisitLiveComponent(SceneFile::Archive& archive, const char* key, EntityID entity)
@@ -2790,11 +2789,11 @@ namespace
                 }
                 else if (archive.Writing() && mesh.NaniteMesh && !mesh.NaniteMesh->CpuVertices.empty())
                 {
-                    string encoded = EncodeSceneVertices(mesh.NaniteMesh->CpuVertices);
+                    const auto bytes = SceneVertexBytes(mesh.NaniteMesh->CpuVertices);
                     archive.Object("meshVertices", [&](SceneFile::Archive& v) {
                         int floatsPerVertex = 12;
                         v("floatsPerVertex", floatsPerVertex);
-                        v("data", encoded);
+                        v.WriteBase64("data", bytes.data(), bytes.size());
                     });
                 }
             }
