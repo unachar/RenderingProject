@@ -124,8 +124,7 @@ class RenderGraph
     {
         uint32_t LastPass = UINT_MAX;
         uint32_t LastUsage = 0;
-        bool Transient = false;
-        D3D12_RESOURCE_DESC Desc{};
+        UINT TransientIndex = UINT_MAX; // Stable until Reset, unlike the compact arena index.
         UINT ArenaIndex = UINT_MAX;
         string Name;
         ID3D12Resource* Resource = nullptr;
@@ -134,6 +133,19 @@ class RenderGraph
         bool HasFinalState = false;
         bool AutomaticBarriers = true;
         UINT Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+
+        bool IsTransient() const
+        {
+            return TransientIndex != UINT_MAX;
+        }
+    };
+
+    // Imported and logical resources never need a creation descriptor.
+    struct TransientRecord
+    {
+        D3D12_RESOURCE_DESC Desc{};
+        UINT First = UINT_MAX;
+        UINT Last = 0;
     };
 
     struct PassRecord
@@ -148,6 +160,7 @@ class RenderGraph
     bool Fail(const string& message);
 
     vector<ResourceRecord> m_Resources;
+    vector<TransientRecord> m_Transients;
     vector<PassRecord> m_Passes;
     vector<uint32_t> m_ExecutionOrder;
     string m_LastError;

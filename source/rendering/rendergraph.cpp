@@ -253,7 +253,7 @@ bool RenderGraph::Execute(ID3D12GraphicsCommandList* commandList)
             for (const auto& usage : pass.Usages)
             {
                 const auto& resource = m_Resources[usage.Resource.Index];
-                if (resource.Transient)
+                if (resource.IsTransient())
                 {
                     m_Arena->Activate(resource.ArenaIndex, commandList);
                 }
@@ -317,6 +317,7 @@ void RenderGraph::Reset()
 {
     m_Arena = nullptr;
     m_Resources.clear();
+    m_Transients.clear();
     m_Passes.clear();
     m_ExecutionOrder.clear();
     m_MaxPassUsages = 0;
@@ -335,11 +336,21 @@ bool RenderGraph::Fail(const string& message)
 RenderGraph::ResourceHandle RenderGraph::CreateTransientResource(const char* name, const D3D12_RESOURCE_DESC& desc,
                                                                  D3D12_RESOURCE_STATES initial)
 {
-    auto handle = CreateLogicalResource(name);
+    const auto transientIndex = static_cast<UINT>(m_Transients.size());
+    m_Transients.push_back({desc});
+    ResourceHandle handle;
+    try
+    {
+        handle = CreateLogicalResource(name);
+    }
+    catch (...)
+    {
+        m_Transients.pop_back();
+        throw;
+    }
     auto& resource = m_Resources[handle.Index];
-    resource.Transient = true;
+    resource.TransientIndex = transientIndex;
     resource.AutomaticBarriers = true;
-    resource.Desc = desc;
     resource.InitialState = initial;
     return handle;
 }
@@ -355,40 +366,57 @@ bool RenderGraph::AllocateTransients(ID3D12Device* device, TransientArena& arena
     {
         resource.ArenaIndex = UINT_MAX;
     }
-    for (UINT resourceIndex = 0; resourceIndex < m_Resources.size(); ++resourceIndex)
+    if (!m_Transients.empty())
     {
-        auto& resource = m_Resources[resourceIndex];
-        if (!resource.Transient)
+        for (auto& transient : m_Transients)
         {
-            continue;
+            transient.First = UINT_MAX;
         }
-        UINT first = UINT_MAX, last = 0;
-        bool initialized = false;
+
+        // Walk merged usages once in execution order, not once per transient.
+        UINT readBeforeWrite = UINT_MAX;
         for (UINT order = 0; order < m_ExecutionOrder.size(); ++order)
         {
             for (const auto& usage : m_Passes[m_ExecutionOrder[order]].Usages)
             {
-                if (usage.Resource.Index == resourceIndex)
+                const auto& resource = m_Resources[usage.Resource.Index];
+                if (!resource.IsTransient())
                 {
-                    if (first == UINT_MAX)
-                    {
-                        first = order;
-                        initialized = usage.AccessMode != Access::Read;
-                    }
-                    last = order;
+                    continue;
                 }
+                auto& transient = m_Transients[resource.TransientIndex];
+                if (transient.First == UINT_MAX)
+                {
+                    transient.First = order;
+                    if (usage.AccessMode == Access::Read)
+                    {
+                        readBeforeWrite = (std::min)(readBeforeWrite, usage.Resource.Index);
+                    }
+                }
+                transient.Last = order;
             }
         }
-        if (first == UINT_MAX)
+        // Keep request appends, arena indices and error reporting in declaration order,
+        // including the intermediate index state if a request allocation throws.
+        for (UINT resourceIndex = 0; resourceIndex < m_Resources.size(); ++resourceIndex)
         {
-            continue;
+            auto& resource = m_Resources[resourceIndex];
+            if (!resource.IsTransient())
+            {
+                continue;
+            }
+            const auto& transient = m_Transients[resource.TransientIndex];
+            if (transient.First == UINT_MAX)
+            {
+                continue;
+            }
+            if (resourceIndex == readBeforeWrite)
+            {
+                return Fail("Transient resource must be written before reading: " + resource.Name);
+            }
+            resource.ArenaIndex = UINT(requests.size());
+            requests.push_back({transient.Desc, resource.InitialState, transient.First, transient.Last});
         }
-        if (!initialized)
-        {
-            return Fail("Transient resource must be written before reading: " + resource.Name);
-        }
-        resource.ArenaIndex = UINT(requests.size());
-        requests.push_back({resource.Desc, resource.InitialState, first, last});
     }
     if (!arena.Build(device, requests))
     {
@@ -396,7 +424,7 @@ bool RenderGraph::AllocateTransients(ID3D12Device* device, TransientArena& arena
     }
     for (auto& resource : m_Resources)
     {
-        if (resource.Transient && resource.ArenaIndex != UINT_MAX)
+        if (resource.IsTransient() && resource.ArenaIndex != UINT_MAX)
         {
             resource.Resource = arena.Get(resource.ArenaIndex);
         }

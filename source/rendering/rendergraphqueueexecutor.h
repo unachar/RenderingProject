@@ -158,7 +158,7 @@ class RenderGraphQueueExecutor final
                     for (const auto& usage : pass.Usages)
                     {
                         const auto& resource = graph.m_Resources[usage.Resource.Index];
-                        if (resource.Transient && graph.m_Arena)
+                        if (resource.IsTransient() && graph.m_Arena)
                         {
                             graph.m_Arena->Activate(resource.ArenaIndex, list);
                         }
