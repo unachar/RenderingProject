@@ -27,6 +27,7 @@ class RenderTargets : protected RendererState
     inline static TransientArena m_TransparentAaArena;
     inline static bool m_TransparentAaAliased = false;
     inline static bool m_AliasRequested = false;
+    inline static uint64_t m_SceneRenderTargetGeneration = 0;
     inline static RenderTargetResourceArray m_RenderTargetResources{};
     inline static RenderTargetCpuHandleArray m_RenderTargetRtvHandles{};
     inline static RenderTargetGpuHandleArray m_RenderTargetSrvHandles{};

@@ -43,6 +43,7 @@ namespace
     TemporalHistory::State g_CurrentTaaState;
     bool g_TaaHistoryValid = false;
     bool g_CanReuseTaaHistory = false;
+    uint64_t g_PreUpscaleTaaHistoryGeneration = 0;
 
     struct PostProcessConstants
     {
@@ -594,8 +595,12 @@ void PostProcessPass::ApplyPostProcess(const PostProcessComponent& config, bool 
             m_CommandList->SetGraphicsRootDescriptorTable(1, GetRenderTargetSrvHandle(RenderTargetType::PostProcess));
             if (useTaa)
             {
+                const bool historyValid = g_CanReuseTaaHistory &&
+                                          g_PreUpscaleTaaHistoryGeneration == m_SceneRenderTargetGeneration;
+                // The shader can sample history even with zero weight. Use initialized input on a reset.
                 m_CommandList->SetGraphicsRootDescriptorTable(
-                    2, GetRenderTargetSrvHandle(RenderTargetType::PreUpscaleAaHistory));
+                    2, GetRenderTargetSrvHandle(historyValid ? RenderTargetType::PreUpscaleAaHistory
+                                                            : RenderTargetType::PostProcess));
                 m_CommandList->SetGraphicsRootDescriptorTable(
                     3, m_GBufferSrvHandles[static_cast<UINT>(GBufferType::DEPTH)]);
                 if (m_RenderMode == RenderMode::DEFERRED)
@@ -622,7 +627,7 @@ void PostProcessPass::ApplyPostProcess(const PostProcessComponent& config, bool 
                 constants[16] = 0.90f;
                 constants[17] = 1.0f / max(static_cast<float>(m_SceneWidth), 1.0f);
                 constants[18] = 1.0f / max(static_cast<float>(m_SceneHeight), 1.0f);
-                constants[19] = static_cast<float>(g_CanReuseTaaHistory);
+                constants[19] = static_cast<float>(historyValid);
                 constants[20] = static_cast<float>(m_RenderMode == RenderMode::DEFERRED);
                 m_CommandList->SetGraphicsRoot32BitConstants(4, _countof(constants), constants, 0);
             }
@@ -669,6 +674,7 @@ void PostProcessPass::ApplyPostProcess(const PostProcessComponent& config, bool 
                     ++m_TaaFrameIndex;
                 }
                 g_PreviousTaaState = g_CurrentTaaState;
+                g_PreUpscaleTaaHistoryGeneration = m_SceneRenderTargetGeneration;
                 g_TaaHistoryValid = true;
             }
             else

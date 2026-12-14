@@ -15,9 +15,11 @@ def section(source, begin, end):
 def test_taa_native_history():
     post = (RENDER / "postprocesspass.cpp").read_text(encoding="utf-8-sig")
     targets = (RENDER / "rendertargets.cpp").read_text(encoding="utf-8-sig")
+    target_state = (RENDER / "rendertargets.h").read_text(encoding="utf-8-sig")
     roots = (RENDER / "shaderpipelines.cpp").read_text(encoding="utf-8-sig")
     types = (RENDER / "rendertypes.h").read_text(encoding="utf-8-sig")
     state = (RENDER / "rendererstate.h").read_text(encoding="utf-8-sig")
+    create_targets = targets.split("bool RenderTargets::CreateSceneRenderTarget()", 1)[1]
     # Use the production root layout, descriptor write, history gate, and both AA draw/copy/barrier sequences.
     # The harness supplies tiny textures, a camera, and frame inputs instead of starting the engine.
     with tempfile.TemporaryDirectory() as tmp:
@@ -33,6 +35,18 @@ def test_taa_native_history():
             targets, "D3D12_SHADER_RESOURCE_VIEW_DESC aaSrvDesc{}", "m_TaaFrameIndex = 0;"), encoding="utf-8")
         (out / "aa_capture.inl").write_text(section(
             post, "const uint64_t historyConfiguration =", "UpdateCameraConstants();"), encoding="utf-8")
+        (out / "aa_generations.inl").write_text(
+            "\n".join(line for line in (target_state + "\n" + post).splitlines()
+                      if line.lstrip().startswith(("inline static uint64_t m_SceneRenderTargetGeneration ",
+                                                  "uint64_t g_PreUpscaleTaaHistoryGeneration "))),
+            encoding="utf-8")
+        (out / "aa_recreate.inl").write_text(section(
+            create_targets, "if (m_SceneWidth == 0 || m_SceneHeight == 0)", "m_RenderTargetRtvHandles = {};"),
+            encoding="utf-8")
+        (out / "aa_allocate_targets.inl").write_text(section(
+            create_targets, "for (size_t i = 0; i < kRenderTargetCount; ++i)",
+            "GetRenderTarget(type)->SetName(kRenderTargetNames[i]);")
+            + "GetRenderTarget(type)->SetName(kRenderTargetNames[i]);\n}\n", encoding="utf-8")
         (out / "aa_resolve.inl").write_text(section(
             post, "void PostProcessPass::ApplyAntiAliasing()", "\n}\n") + "\n}\n", encoding="utf-8")
         (out / "aa_preupscale.inl").write_text(section(

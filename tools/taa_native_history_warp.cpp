@@ -15,6 +15,7 @@
 #include <cstdlib>
 #include <vector>
 #include "rendering/temporalhistorycontext.h"
+#include "d3d12bufferstate.h"
 
 using namespace DirectX;
 using Microsoft::WRL::ComPtr;
@@ -23,7 +24,8 @@ using Microsoft::WRL::ComPtr;
 
 // The engine descriptor slots are packed into a small test heap. Deliberately
 // keep the legacy AA-history view: the real descriptor code binds the AA RTV.
-enum class RenderTargetType : UINT { EditorScene, PreUpscaleAaHistory, PostProcess = 8, PreUpscaleAa = 9 };
+enum class RenderTargetType : UINT { EditorScene, PreUpscaleAaHistory, PostProcess = 8, PreUpscaleAa, Scene, Count };
+constexpr UINT kRenderTargetCount = UINT(RenderTargetType::Count);
 #include "aa_formats.inl"
 constexpr auto velocityFormat = m_kDeferredRtvFormats[UINT(GBufferType::VELOCITY)];
 static_assert(velocityFormat == DXGI_FORMAT_R16G16B16A16_FLOAT);
@@ -38,7 +40,7 @@ ComPtr<ID3D12Device> device;
 ComPtr<ID3D12GraphicsCommandList> m_CommandList;
 ComPtr<ID3D12DescriptorHeap> m_CbvHeap, rtvHeap;
 ComPtr<ID3D12Resource> m_AaRenderTarget, m_PostProcessConstantBuffer;
-ComPtr<ID3D12Resource> targets[10], depth, velocity, material, neutral, readback;
+ComPtr<ID3D12Resource> targets[kRenderTargetCount], depth, velocity, material, neutral, readback;
 ComPtr<ID3D12RootSignature> m_AaRootSignature;
 ComPtr<ID3D12PipelineState> taa, fxaa;
 CD3DX12_GPU_DESCRIPTOR_HANDLE m_GBufferSrvHandles[g_kGBUFFER_COUNT];
@@ -54,6 +56,8 @@ UpscaleMode upscale = UpscaleMode::Bilateral;
 TemporalHistory::State g_PreviousTaaState, g_CurrentTaaState;
 bool g_CanReuseTaaHistory = false, g_TaaHistoryValid = false;
 bool inputTaa = false;
+bool newlyAllocated = false;
+#include "aa_generations.inl"
 UINT preUpscaleActivations = 0;
 constexpr float m_kSceneClearColor[] = {.10f, .20f, .40f, 1.f};
 namespace Camera { UINT GetCameraEntity() { return 7; } }
@@ -125,6 +129,44 @@ static ComPtr<ID3DBlob> Compile(const wchar_t* path, const char* target)
 }
 
 constexpr auto psr = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+void ReleaseGBufferResources() {}
+static bool RecreateRenderTargets(bool failHistory)
+{
+    // Use the real resource release and allocation control flow. The stub
+    // injects OOM only at the history allocation; all other calls go to WARP.
+    auto& m_RenderTargetResources = targets;
+    const auto previousGeneration = m_SceneRenderTargetGeneration;
+#include "aa_recreate.inl"
+    if (m_SceneRenderTargetGeneration != previousGeneration + 1)
+        std::exit(2);
+    struct Allocation
+    {
+        bool FailHistory;
+        UINT Attempts = 0;
+        HRESULT CreateCommittedResource(const D3D12_HEAP_PROPERTIES* heapProps, D3D12_HEAP_FLAGS flags,
+                                        const D3D12_RESOURCE_DESC* desc, D3D12_RESOURCE_STATES state,
+                                        const D3D12_CLEAR_VALUE* clearValue, REFIID iid, void** out)
+        {
+            if (Attempts++ == UINT(RenderTargetType::PreUpscaleAaHistory) && FailHistory)
+                return E_OUTOFMEMORY;
+            return device->CreateCommittedResource(heapProps, flags, desc, state, clearValue, iid, out);
+        }
+    } alloc{failHistory};
+    auto* m_Device = &alloc;
+    const auto heapProps = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_DEFAULT);
+    const auto resDesc = CD3DX12_RESOURCE_DESC::Tex2D(m_SceneColorFormat, m_SceneWidth, m_SceneHeight, 1, 1, 1, 0,
+                                                      D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+    const auto fullResDesc = CD3DX12_RESOURCE_DESC::Tex2D(m_SceneColorFormat, m_Width, m_Height, 1, 1, 1, 0,
+                                                          D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+    D3D12_CLEAR_VALUE clearValue{};
+    clearValue.Format = m_SceneColorFormat;
+    constexpr bool m_TransparentAaAliased = false;
+    std::array<LPCWSTR, kRenderTargetCount> kRenderTargetNames{};
+    kRenderTargetNames.fill(L"TAA WARP fixture surface");
+#include "aa_allocate_targets.inl"
+    return true;
+}
+
 static void Transition(ID3D12Resource* texture, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to)
 {
     const auto barrier = CD3DX12_RESOURCE_BARRIER::Transition(texture, from, to);
@@ -239,6 +281,8 @@ int main()
             pipeline(taa, vs, ps, format);
             pipeline(fxaa, vs, spatial, format);
         }
+        if (!RecreateRenderTargets(false))
+            std::exit(2);
         m_Viewport = CD3DX12_VIEWPORT(0.f, 0.f, float(w), float(h));
         m_ScissorRect = CD3DX12_RECT(0, 0, w, h);
         m_FullViewport = CD3DX12_VIEWPORT(0.f, 0.f, float(m_Width), float(m_Height));
@@ -251,24 +295,28 @@ int main()
         m_PostProcessConstantBuffer->Unmap(0, nullptr);
         const auto cbvHeapCpuStart = m_CbvHeap->GetCPUDescriptorHandleForHeapStart();
         const auto cbvIncrement = m_CbvIncrementSize;
+        auto views = [&](const auto& resource, UINT slot) {
+            device->CreateRenderTargetView(resource.Get(), nullptr, Rtv(slot));
+            device->CreateShaderResourceView(resource.Get(), nullptr,
+                                              CD3DX12_CPU_DESCRIPTOR_HANDLE(cbvHeapCpuStart, slot, cbvIncrement));
+        };
         auto texture = [&](auto& result, UINT slot, auto fmt, bool full = false) {
             const auto props = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_DEFAULT);
             const auto desc = CD3DX12_RESOURCE_DESC::Tex2D(fmt, full ? m_Width : w, full ? m_Height : h,
                                                            1, 1, 1, 0, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
             CHECK(device->CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc, psr, nullptr,
                                                   IID_PPV_ARGS(&result)));
-            device->CreateRenderTargetView(result.Get(), nullptr, Rtv(slot));
-            device->CreateShaderResourceView(result.Get(), nullptr,
-                                              CD3DX12_CPU_DESCRIPTOR_HANDLE(cbvHeapCpuStart, slot, cbvIncrement));
+            views(result, slot);
         };
-        texture(targets[0], 0, format, true);
-        texture(targets[1], 1, format);
+        views(targets[0], 0);
+        views(targets[1], 1);
         texture(m_AaRenderTarget, 2, format, true);
         m_AaRtvHandle = Rtv(2);
         const auto aaSrvCpuHandle = CD3DX12_CPU_DESCRIPTOR_HANDLE(cbvHeapCpuStart, 2, cbvIncrement);
         auto& m_Device = device;
 #include "aa_descriptor.inl"
         m_TaaFrameIndex = 0;
+        newlyAllocated = true;
         // Fill the otherwise uninitialized legacy velocity slot with valid neutral data
         // to isolate history hazards instead of depending on undefined descriptors.
         texture(neutral, 4, DXGI_FORMAT_R16G16B16A16_FLOAT);
@@ -279,7 +327,7 @@ int main()
         m_GBufferSrvHandles[UINT(GBufferType::DEPTH)] = Srv(5);
         m_GBufferSrvHandles[UINT(GBufferType::VELOCITY)] = Srv(7);
         for (auto type : {RenderTargetType::PostProcess, RenderTargetType::PreUpscaleAa})
-            texture(GetRenderTarget(type), UINT(type), format);
+            views(GetRenderTarget(type), UINT(type));
     };
 
     using Color = std::array<float, 4>;
@@ -331,10 +379,11 @@ int main()
             Transition(velocity.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, psr);
         }
         clear(material, 6, {1, 1, 1, animated ? 0.f : 1.f});
-        if (m_TaaFrameIndex == 0)
+        if (newlyAllocated)
         {
             clear(targets[1], 1, white);
             clear(m_AaRenderTarget, 2, white);
+            newlyAllocated = false;
         }
         const auto index = m_TaaFrameIndex;
         auto outputType = RenderTargetType::EditorScene;
@@ -516,6 +565,42 @@ int main()
         m_RenderMode = RenderMode::FORWARD;
         pre("Forward pre-upscale guard", true, 0, true, false, 2);
         m_RenderMode = RenderMode::DEFERRED;
+
+        // Same viewport/mode/camera and a continuous frame serial. The new texture
+        // contains poison until the next write, even though the scene did not change.
+        upscale = UpscaleMode::Fsr1;
+        resize(16, 16, format, 31, 23);
+        pre("FSR1 seed before recreation", false, 1, true, true);
+        resize(16, 16, format, 31, 23);
+        pre("FSR1 same-size recreation", true, 0, true);
+        upscale = UpscaleMode::Tsr;
+        inputTaa = true;
+        resize(16, 32, format, 16, 47);
+        pre("TSR seed before recreation", false, 1, true, true);
+        resize(16, 32, format, 16, 47);
+        // Use a nonzero phase so a jitter-index-only guard cannot pass this test.
+        m_TaaFrameIndex = 3;
+        pre("TSR same-size recreation", true, 0, true);
+        pre("TSR seed before HDR recreation", false, 1, true, true);
+        const auto opposite = format == DXGI_FORMAT_R8G8B8A8_UNORM
+                                  ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_R8G8B8A8_UNORM;
+        resize(16, 32, opposite, 16, 47);
+        pre("TSR same-size HDR recreation", true, 0, true);
+        pre("TSR seed before allocation failure", false, 1, true, true);
+        const auto writtenGeneration = g_PreUpscaleTaaHistoryGeneration;
+        if (RecreateRenderTargets(true) || GetRenderTarget(RenderTargetType::PreUpscaleAaHistory) ||
+            writtenGeneration == m_SceneRenderTargetGeneration)
+            std::exit(2);
+        resize(16, 32, opposite, 16, 47);
+        if (g_PreUpscaleTaaHistoryGeneration != writtenGeneration)
+            std::exit(2);
+        pre("TSR same-size retry after allocation failure", true, 0, true);
+        if (g_PreUpscaleTaaHistoryGeneration != m_SceneRenderTargetGeneration)
+            std::exit(2);
+        pre("TSR seed after recreation", false, 1, true, true);
+        m_TaaFrameIndex = 0; // A phase reset alone must not discard valid texture history.
+        pre("TSR valid history at phase zero", true, .96f / 1.04f, true);
+        inputTaa = false;
         upscale = UpscaleMode::Bilateral;
     }
     CloseHandle(event);
