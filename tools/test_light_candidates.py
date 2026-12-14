@@ -33,6 +33,9 @@ def fixture():
         "@COLLECT@": section(body, "        VisibleLightCandidate candidate{};", '    profileStep.emplace("Lights: MegaLights'),
         "@UPLOAD@": section(body, "            for (const VisibleLightCandidate& candidate : candidates)",
                             "                if (!MegaLights::AddLight("),
+        "@INPUT@": section(read("rendering/lightinstancebuilder.h"), "    struct Input", "    static bool Initialize"),
+        "@PACK@": section(body, "        const bool enableVolumetrics =", "        float opaqueLightMode ="),
+        "@LIMIT@": section(body, "    const UINT tileWriteLimit =", "    bool lightGridAvailable ="),
         "@CB@": section(body, "    for (UINT lightIndex = 0;", "        if (!suns.empty()"),
     }.items():
         code = code.replace(key, value)
@@ -55,6 +58,10 @@ using UINT = unsigned;
 using EntityID = UINT;
 constexpr UINT g_kMAX_ENTITIES = 16384, g_kINVALID_ENTITY = ~0u;
 constexpr float XM_PI = 3.14159265f;
+struct XMUINT4 { UINT x, y, z, w; };
+namespace LightInstanceBuilder {
+    @INPUT@
+}
 struct XMFLOAT3 { float x, y, z; };
 struct XMFLOAT4 { float x, y, z, w; };
 @ENUMS@
@@ -157,6 +164,60 @@ int main()
     assert((selectLights(6, false, true) == vector<EntityID>{2, 4, 1, 3, 5, 0}));
     assert(RenderCulling::stats.LightsOccluded == 1);
     assert(selectLights(6, false, false) == order);
+
+    // A fog-only light sorts before ordinary points, but must not take their only surface slot.
+    // The builder treats a nonempty [y,z) as a tile candidate and w independently as a fog flag.
+    auto pack = [&](bool forwardGrid, UINT volumetricLightBudget, UINT expectedLimit) {
+        constexpr UINT physicalTileLightBudget = 1, decalTileLightBudget = 1;
+        UINT enabledVolumetricLights = 0, physicalTileInstances = 0, decalTileInstances = 0;
+        vector<LightInstanceBuilder::Input> lightInstances;
+        for (UINT lightIndex = 0; lightIndex < 3; ++lightIndex)
+        {
+            VisibleLightCandidate candidate{};
+            candidate.Entity = lightIndex;
+            const auto& light = lights[lightIndex];
+            @PACK@
+        }
+        @LIMIT@
+        assert(tileWriteLimit == expectedLimit);
+        return lightInstances;
+    };
+    lights[0].Type = LightType::Volume;
+    lights[0].AffectsOpaque = lights[0].AffectsForward = false;
+    lights[0].AffectsVolumetrics = true;
+    lights[0].VolumeDensity = .35f;
+    lights[2].Type = LightType::Point;
+    lights[2].RenderMode = LightRenderMode::Decal;
+    megaLightEntities.fill(false);
+    for (bool m7 : {false, true})
+    {
+        const auto instances = pack(m7, 1, 2);
+        assert(instances.size() == 3);
+        const auto fog = instances[0].Metadata, point = instances[1].Metadata, decal = instances[2].Metadata;
+        assert(fog.x == 0 && fog.y == fog.z && fog.w == 1);
+        assert(point.x == 1 && point.y == 0 && point.z == 1 && point.w == 0);
+        assert(decal.x == 2 && decal.y == 1 && decal.z == 2 && decal.w == 0);
+        assert(pack(m7, 0, 2).size() == 2);
+        megaLightEntities[1] = true; // M7 off: keep the point for Forward. M7 on: grid only.
+        assert(pack(m7, 1, m7 ? 1u : 2u).size() == (m7 ? 2u : 3u));
+        // Volume is also allowed to illuminate surfaces when explicitly enabled.
+        for (UINT mask : {1u, 2u, 3u})
+        {
+            lights[0].AffectsOpaque = (mask & 1u) != 0;
+            lights[0].AffectsForward = (mask & 2u) != 0;
+            const auto mixed = pack(m7, 1, 2);
+            assert(!mixed.empty());
+            const auto both = mixed.front().Metadata;
+            assert(both.x == 0 && both.y == 0 && both.z == 1 && both.w == 1);
+        }
+        lights[0].AffectsOpaque = lights[0].AffectsForward = false;
+        megaLightEntities[1] = false;
+    }
+    lights[1].AffectsOpaque = lights[1].AffectsForward = false;
+    lights[2].AffectsOpaque = lights[2].AffectsForward = false;
+    const auto fogOnly = pack(false, 1, 0);
+    assert(fogOnly.size() == 1 && fogOnly[0].Metadata.w == 1);
+    assert(pack(false, 0, 0).empty());
 
     // An owning component (three string paths) would reintroduce per-frame copies.
     return is_trivially_copyable_v<VisibleLightCandidate> ? 0 : 1;

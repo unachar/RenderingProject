@@ -2021,33 +2021,14 @@ void LightingResources::UpdateLightConstantBuffer(float deferredLightStrength)
         }
         const bool decal = light.RenderMode == LightRenderMode::Decal;
         const bool inMegaLightGrid = candidate.Entity < g_kMAX_ENTITIES && megaLightEntities[candidate.Entity] != 0;
-        UINT slotBegin;
-        if (decal)
-        {
-            slotBegin = physicalTileLightBudget;
-        }
-        else
-        {
-            slotBegin = 0u;
-        }
-        UINT slotEnd;
-        if (decal)
-        {
-            slotEnd = physicalTileLightBudget + decalTileLightBudget;
-        }
-        else
-        {
-            slotEnd = physicalTileLightBudget;
-        }
-        // グリッドが不透明面を受け持ち、Forward にも影響しないライトはタイルの枠を使わない（他のライトに枠を譲る）
-        // M7 で半透明 / Forward もグリッドで評価するなら、グリッドのライトは 2D タイルに入れない
-        // （以前は Forward に影響する全ライトをタイルへ詰めており、2000 灯でタイル構築が GPU 約 1.7ms）
-        if (inMegaLightGrid && (!light.AffectsForward || forwardGrid))
-        {
-            slotEnd = slotBegin;
-        }
-        // タイル枠もボリューメトリックも使わないライトは LightInstanceBuilderCS の入力へ載せない。
-        if ((light.AffectsOpaque || light.AffectsForward) && slotEnd > slotBegin || enableVolumetrics)
+        // 不透明面は MegaLights、半透明は M7 に任せられない場合だけ 2D タイルの枠を使う。
+        // 霧専用の入力は空の範囲にする。Metadata.w によるボリューム一覧の構築は独立している。
+        const bool opaqueTile = light.AffectsOpaque && !inMegaLightGrid;
+        const bool forwardTile = light.AffectsForward && !(inMegaLightGrid && forwardGrid);
+        const UINT slotBegin = decal ? physicalTileLightBudget : 0u;
+        const UINT slotBudget = decal ? decalTileLightBudget : physicalTileLightBudget;
+        const UINT slotEnd = slotBegin + (opaqueTile || forwardTile ? slotBudget : 0u);
+        if (slotBegin < slotEnd || enableVolumetrics)
         {
             LightInstanceBuilder::Input instance{};
             instance.TileBounds =
