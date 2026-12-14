@@ -223,10 +223,59 @@ class Registry
         auto out = result.begin();
         for (uint32_t word = 0; word < wordCount; ++word)
         {
+            if (present[word] == 0)
+            {
+                continue;
+            }
+            if (present[word] == UINT64_MAX)
+            {
+                // A populated range emits consecutive IDs without one bit scan per entity.
+                for (uint32_t bit = 0; bit < 64u; ++bit)
+                {
+                    *out++ = word * 64u + bit;
+                }
+                continue;
+            }
             for (uint64_t bits = present[word]; bits != 0; bits &= bits - 1)
             {
                 *out++ = word * 64u + static_cast<EntityID>(std::countr_zero(bits));
             }
+        }
+    }
+
+    static void FilterLargeQuery(vector<EntityID>& result, const vector<EntityID>& activeList,
+                                 uint32_t requiredMask, size_t previousCount)
+    {
+        const EntityData* entitiesData = m_Entities.data();
+        const auto matches = [entitiesData, requiredMask](EntityID entity) {
+            const EntityData& data = entitiesData[entity];
+            const auto maskBits = static_cast<uint32_t>(data.Mask.to_ulong());
+            const bool hasAll = (maskBits & requiredMask) == requiredMask;
+            return static_cast<uint32_t>(data.IsAlive) & static_cast<uint32_t>(hasAll);
+        };
+        auto it = std::find_if(activeList.begin(), activeList.end(), matches);
+        // For a previously sparse intersection, skip nonmatches instead of writing a slot for every candidate.
+        // Only a hint: switch to compaction after 1/8 of the candidates have matched, even on stale counts.
+        const size_t sparseLimit = activeList.size() / 8u;
+        if (previousCount != 0 && previousCount < sparseLimit)
+        {
+            while (it != activeList.end() && result.size() < sparseLimit)
+            {
+                result.push_back(*it);
+                it = std::find_if(it + 1, activeList.end(), matches);
+            }
+        }
+        if (it != activeList.end())
+        {
+            // Compact into the alternate buffer. A miss leaves its slot available for the next ID.
+            size_t count = result.size();
+            result.resize(count + static_cast<size_t>(activeList.end() - it));
+            for (; it != activeList.end(); ++it)
+            {
+                result[count] = *it;
+                count += matches(*it);
+            }
+            result.resize(count);
         }
     }
 
@@ -246,6 +295,7 @@ class Registry
             }
         }
 
+        const size_t previousCount = entry.Buffers[entry.Current].size();
         entry.Current ^= 1u;
         auto& result = entry.Buffers[entry.Current];
         result.clear();
@@ -253,15 +303,22 @@ class Registry
         {
             const auto& activeList = m_ActiveEntities[baseType];
             result.reserve(activeList.size());
-            const EntityData* entitiesData = m_Entities.data();
-            for (EntityID entity : activeList)
+            if (activeList.size() < 64u)
             {
-                const EntityData& data = entitiesData[entity];
-                const uint32_t maskBits = static_cast<uint32_t>(data.Mask.to_ulong());
-                if (data.IsAlive && (maskBits & requiredMask) == requiredMask)
+                const EntityData* entitiesData = m_Entities.data();
+                for (EntityID entity : activeList)
                 {
-                    result.push_back(entity);
+                    const EntityData& data = entitiesData[entity];
+                    const uint32_t maskBits = static_cast<uint32_t>(data.Mask.to_ulong());
+                    if (data.IsAlive && (maskBits & requiredMask) == requiredMask)
+                    {
+                        result.push_back(entity);
+                    }
                 }
+            }
+            else
+            {
+                FilterLargeQuery(result, activeList, requiredMask, previousCount);
             }
             if (result.size() > 1)
             {

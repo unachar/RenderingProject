@@ -95,6 +95,34 @@ namespace
         Verify();
     }
 
+    void TestChangingSelectivity()
+    {
+        Populate(512, 0, false);
+        // Move 128 to the end of the smaller active list. First match only the final candidate.
+        Registry::RemoveComponent(128, ComponentType::AABB);
+        Registry::AddComponent(128, ComponentType::AABB, ComponentType::OBB);
+        Verify();
+        const auto previous = World::GetView<AABBComponent, OBBComponent>();
+
+        // A stale sparse estimate must not truncate a dense result. Include entire 64-ID ranges,
+        // holes on both sides, a late match at 511 moved to slot 128, and a long run of initial misses.
+        for (EntityID id = 64; id < 320; ++id)
+        {
+            Registry::AddComponent(id, ComponentType::OBB);
+        }
+        Registry::AddComponent(511, ComponentType::OBB);
+        Verify();
+        Check(previous.size() == 1 && *previous.begin() == 128, "sparse snapshot changed");
+
+        for (EntityID id = 64; id < 320; ++id)
+        {
+            Registry::RemoveComponent(id, ComponentType::OBB);
+        }
+        Verify();
+        Registry::RemoveComponent(511, ComponentType::OBB);
+        Verify();
+    }
+
     void Benchmark(unsigned count, unsigned overlap, bool shuffled)
     {
         const uint32_t mask = (1u << ComponentType::AABB) | (1u << ComponentType::OBB);
@@ -124,6 +152,7 @@ namespace
 int main(int argc, char** argv)
 {
     TestMutations();
+    TestChangingSelectivity();
     const bool bench = argc == 2 && std::strcmp(argv[1], "--bench") == 0;
     auto run = [&](unsigned count, unsigned overlap, bool shuffled) {
         Populate(count, overlap, shuffled);
@@ -132,7 +161,7 @@ int main(int argc, char** argv)
             Benchmark(count, overlap, shuffled);
         }
     };
-    for (unsigned count : {32u, 128u, 256u, 512u, 4096u, g_kMAX_ENTITIES})
+    for (unsigned count : {32u, 63u, 64u, 65u, 128u, 256u, 512u, 4096u, g_kMAX_ENTITIES})
     {
         run(count, count, false);
         run(count, count, true);
