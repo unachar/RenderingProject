@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cctype>
 #include <string_view>
+#include <utility>
 
 namespace Una::CodeSpace
 {
@@ -255,7 +256,7 @@ namespace Una::CodeSpace
                     target = tokens[i - 2].Text;
                     declaring = i >= 3 && (tokens[i - 3].Text == "auto" || Lexer::IsTypeKeyword(tokens[i - 3].Text));
                 }
-                for (const auto& sym : symbols)
+                for (auto& sym : symbols)
                 {
                     if (!sym.IsFunction && sym.Name == target)
                     {
@@ -266,8 +267,10 @@ namespace Una::CodeSpace
                         }
                     }
                     m_SymbolTypes.push_back(sym.Type);
+                    // Build the insertion before transferring the local symbol's name to its label.
+                    auto insertion = sym.IsFunction ? sym.Name + "(" : sym.Name;
                     m_Items.push_back({sym.IsFunction ? CompletionKind::Function : CompletionKind::Variable,
-                                       sym.Name, sym.IsFunction ? sym.Name + "(" : sym.Name, sym.Signature,
+                                       std::move(sym.Name), std::move(insertion), sym.Signature,
                                        sym.IsFunction ? "スクリプト内ユーザー定義関数" : "スクリプト内宣言済み変数"});
                 }
                 const auto& globals = ApiCatalog::GetGlobalCompletions();

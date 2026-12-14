@@ -79,6 +79,24 @@ int main()
           "shadowing retains first slot and independent function signature");
     expect(shadow + "} zzM", "zzMark");
     check(matches.size() == 3 && matches[0].Detail == "float zzMark", "restore outer binding");
+    const std::string longName = "zzPlayerControllerVelocity";
+    const auto longShadow =
+        "AnimationModel " + longName + "; int " + longName + "(int n) {} void Edit() { float3 " + longName + "; ";
+    expect(longShadow + "int target = zzPlayer", longName);
+    check(matches.size() == 2 && matches[0].Kind == Una::CompletionKind::Function &&
+          matches[0].InsertText == longName + "(" && matches[0].Detail == "int " + longName + "(...)" &&
+          matches[1].Kind == Una::CompletionKind::Variable && matches[1].InsertText == longName &&
+          matches[1].Detail == "float3 " + longName,
+          "long function and variable retain independent insertions and details");
+    expect(longShadow + "float3 target = zzPlayer", longName);
+    check(matches.size() == 2 && matches[0].Kind == Una::CompletionKind::Variable &&
+          matches[1].InsertText == longName + "(", "expected type reorders long shadowed symbols");
+    expect(longShadow + longName, longName);
+    check(matches.size() == 1 && matches[0].Kind == Una::CompletionKind::Function,
+          "exact variable filtering keeps same-name function");
+    expect(longShadow + "} zzPlayer", longName);
+    check(matches.size() == 2 && matches[0].Detail == "AnimationModel " + longName && matches[0].InsertText == longName,
+          "outer long variable restored after shadow");
     // A filtered-out exact match sits between the lower- and higher-priority accepted entries.
     const std::string ranked = "float zzMon; float zzM; float3 zzMap; float3 zzMaker; float3 selected = ";
     expect(ranked + "zzM", "zzMap");
