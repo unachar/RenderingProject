@@ -11,6 +11,8 @@
 #include "visibilitybuffer.h"
 #include "shaderdescription.h"
 #include "raytracing.h"
+#include <string_view>
+#include <utility>
 
 bool PsoManager::CreateGraphicsPipelineState(const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc, const char* debugName,
                                              ComPtr<ID3D12PipelineState>& outPso)
@@ -234,6 +236,10 @@ bool PsoManager::PrepareOpaqueMeshPipeline()
 ID3D12PipelineState* PsoManager::GetOrCreateGraphicsPsoSlow(const ShaderDescription& resource,
                                                             bool requestDeferredScene, bool visibilityPass)
 {
+    if (!resource.vsPath || (!resource.psPath && !visibilityPass))
+    {
+        return nullptr;
+    }
     string resolvedPsPath;
     if (visibilityPass)
     {
@@ -255,16 +261,8 @@ ID3D12PipelineState* PsoManager::GetOrCreateGraphicsPsoSlow(const ShaderDescript
     }
     else
     {
-        string pixelShaderPath;
-        if (requestDeferredScene)
-        {
-            pixelShaderPath = ResolvePixelShaderPathForRenderMode(resource.psPath, RenderMode::DEFERRED);
-        }
-        else
-        {
-            pixelShaderPath = ResolvePixelShaderPathForRenderMode(resource.psPath, RenderMode::FORWARD);
-        }
-        resolvedPsPath = (pixelShaderPath);
+        resolvedPsPath = ResolvePixelShaderPathForRenderMode(
+            resource.psPath, requestDeferredScene ? RenderMode::DEFERRED : RenderMode::FORWARD);
     }
     const bool useDeferredMrt = requestDeferredScene || RendererPathEndsWith(resolvedPsPath, "_MRT.cso") ||
                                 RendererPathEndsWith(resolvedPsPath, "GeometryPS.cso");
@@ -319,9 +317,22 @@ ID3D12PipelineState* PsoManager::GetOrCreateGraphicsPsoSlow(const ShaderDescript
     {
         blendKind = "OPAQUE";
     }
-    string key = resource.vsPath + resolvedPsPath + "|" + (geometryKind) + "|" + (passKind) + "|" +
-                 to_string(forwardRtvFormatVal) + "|" + (windingKind) + "|" + (blendKind) + "|" +
-                 to_string(resource.cullMode) + "|" + to_string(resource.depthWrite);
+    // VS と PS の境界を残す。NUL はシェーダー名に含まれず、メモリ内の string キーでは有効。
+    string key;
+    key.reserve(std::strlen(resource.vsPath) + resolvedPsPath.size() + 48); // 通常の状態フィールド分も一度に確保
+    const auto append = [&](std::string_view text) {
+        key.append(text);
+        key += '\0';
+    };
+    append(resource.vsPath);
+    append(resolvedPsPath);
+    append(geometryKind);
+    append(passKind);
+    append(to_string(forwardRtvFormatVal));
+    append(windingKind);
+    append(blendKind);
+    append(to_string(resource.cullMode));
+    append(to_string(resource.depthWrite));
     // 重み付きブレンド OIT：半透明パスはシーンの代わりに蓄積値と透過残率をバインドする。
     const bool oitPass = TransparencyEffects::IsOitPassActive() && !useDeferredMrt && !visibilityPass;
     if (oitPass)
@@ -488,8 +499,7 @@ ID3D12PipelineState* PsoManager::GetOrCreateGraphicsPsoSlow(const ShaderDescript
         return nullptr;
     }
 
-    m_PsoCache[key] = newPso;
-    return newPso.Get();
+    return m_PsoCache.try_emplace(std::move(key), std::move(newPso)).first->second.Get();
 }
 
 ID3D12PipelineState* PsoManager::GetOrCreateToonOutlinePso(bool enableAlphaBlend)
