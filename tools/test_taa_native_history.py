@@ -1,0 +1,38 @@
+"""Run from a Windows x64 MSVC prompt: python tools/test_taa_native_history.py."""
+from pathlib import Path
+import subprocess
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+RENDER = ROOT / "source/rendering"
+
+
+def section(source, begin, end):
+    pos = source.index(begin)
+    return source[pos:source.index(end, pos)]
+
+
+def test_taa_native_history():
+    post = (RENDER / "postprocesspass.cpp").read_text(encoding="utf-8-sig")
+    targets = (RENDER / "rendertargets.cpp").read_text(encoding="utf-8-sig")
+    roots = (RENDER / "shaderpipelines.cpp").read_text(encoding="utf-8-sig")
+    # Use the production root layout, descriptor write, history gate, and draw/copy/barrier sequence.
+    # The harness supplies tiny textures, a camera, and frame inputs instead of starting the engine.
+    with tempfile.TemporaryDirectory() as tmp:
+        out = Path(tmp)
+        (out / "aa_root.inl").write_text(section(
+            roots, "CD3DX12_DESCRIPTOR_RANGE aaRange[", "ComPtr<ID3DBlob> rsBlob"), encoding="utf-8")
+        (out / "aa_descriptor.inl").write_text(section(
+            targets, "D3D12_SHADER_RESOURCE_VIEW_DESC aaSrvDesc{}", "m_TaaFrameIndex = 0;"), encoding="utf-8")
+        (out / "aa_capture.inl").write_text(section(
+            post, "const uint64_t historyConfiguration =", "UpdateCameraConstants();"), encoding="utf-8")
+        (out / "aa_resolve.inl").write_text(section(
+            post, "void PostProcessPass::ApplyAntiAliasing()", "\n}\n") + "\n}\n", encoding="utf-8")
+        subprocess.run(["cl", "/nologo", "/std:c++20", "/utf-8", "/EHsc", "/O2",
+                        f"/I{ROOT / 'source'}", f"/I{out}", ROOT / "tools/taa_native_history_warp.cpp",
+                        "d3d12.lib", "dxgi.lib", "d3dcompiler.lib"], check=True, cwd=out)
+        subprocess.run([out / "taa_native_history_warp.exe"], check=True, cwd=ROOT)
+
+
+if __name__ == "__main__":
+    test_taa_native_history()
