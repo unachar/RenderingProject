@@ -412,11 +412,14 @@ namespace UnaLanguage
                             continue; // class / struct の終端
                         }
                         // この括弧で閉じるスコープの宣言は、ここまで見える
-                        for (auto& declaration : declarations)
+                        if (lookup)
                         {
-                            if (declaration.BraceDepth == braceDepth && declaration.ScopeEnd == kNoOffset)
+                            for (auto& declaration : declarations)
                             {
-                                declaration.ScopeEnd = token.StartOffset;
+                                if (declaration.BraceDepth == braceDepth && declaration.ScopeEnd == kNoOffset)
+                                {
+                                    declaration.ScopeEnd = token.StartOffset;
+                                }
                             }
                         }
                         --braceDepth;
@@ -434,6 +437,13 @@ namespace UnaLanguage
                         continue;
                     default:
                         break;
+                }
+
+                // Outlines and signature help only consume top-level declarations. Keep tracking
+                // delimiters above for function ranges, but don't build local or parameter records.
+                if (!lookup && (braceDepth != 0 || parenDepth != 0))
+                {
+                    continue;
                 }
 
                 // 「型名 名前」の並びだけを宣言として扱う（Input::Foo や a.b は対象外）
