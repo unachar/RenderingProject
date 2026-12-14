@@ -183,13 +183,14 @@ float4 Reconstruct(float2 uv, out float highFrequency)
     return max(color, 0);
 }
 
-float4 ReconstructHistory(float2 uv)
+float4 ReconstructHistory(float2 uv, float4 historyTexel)
 {
     float2 position = uv * Extent.zw - .5;
     float2 nearest = round(position);
     [branch] if (all(abs(position - nearest) < .001))
     {
-        return max(History.Load(int3(clamp(int2(nearest), 0, int2(Extent.zw) - 1), 0)), 0);
+        // 画素中心付近では round(uv * size - .5) と履歴状態を読んだ int(uv * size) が一致する。
+        return max(historyTexel, 0);
     }
 
     float2 base = floor(position);
@@ -611,8 +612,8 @@ float4 Resolve(float2 uv, out float outputDepth, out float2 outputDetail, out fl
         }
     }
     int2 historyPixel = clamp(int2(oldUv * Extent.zw), 0, int2(Extent.zw) - 1);
-    const float previousHistoryAlpha = History.Load(int3(historyPixel, 0)).a;
-    if (IsCurrentFrameMaterial(previousHistoryAlpha))
+    const float4 historyTexel = History.Load(int3(historyPixel, 0));
+    if (IsCurrentFrameMaterial(historyTexel.a))
     {
         return current;
     }
@@ -626,7 +627,7 @@ float4 Resolve(float2 uv, out float outputDepth, out float2 outputDetail, out fl
     if (subpixelAA)
     {
         previousDetail = DetailHistory.SampleLevel(LinearClamp, oldUv, 0);
-        previousHistoryState = DecodeHistoryState(previousHistoryAlpha);
+        previousHistoryState = DecodeHistoryState(historyTexel.a);
         // YCoCg の範囲から Rec.709 輝度の幅の上限を求める（L = Y + .0702 Co + .2152 Cg）。
         const float3 rawRange = neighborhood.RawMaximumColor - neighborhood.RawMinimumColor;
         const float lumaRange = dot(rawRange, float3(1, .0702, .2152));
@@ -749,7 +750,7 @@ float4 Resolve(float2 uv, out float outputDepth, out float2 outputDetail, out fl
     {
         return current;
     }
-    float4 history = ReconstructHistory(oldUv);
+    float4 history = ReconstructHistory(oldUv, historyTexel);
     if (!all(isfinite(history)))
     {
         return current;
