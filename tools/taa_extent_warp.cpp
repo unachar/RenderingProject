@@ -58,6 +58,16 @@ int main()
                             nullptr, &ctx));
     auto vs = Compile(L"shader/hlsl/postProcessVS.hlsl", "vs_5_0");
     auto ps = Compile(L"shader/hlsl/TAA_BlendPS.hlsl", "ps_5_0");
+    // FXC counts SampleLevel here too: 9 color + 9 depth + motion + optional mask + 5 history.
+    ComPtr<ID3D11ShaderReflection> reflection;
+    Check(D3DReflect(ps->GetBufferPointer(), ps->GetBufferSize(), IID_PPV_ARGS(&reflection)));
+    D3D11_SHADER_DESC desc{};
+    Check(reflection->GetDesc(&desc));
+    if (desc.TextureLoadInstructions > 25)
+    {
+        std::fprintf(stderr, "TAA: %u texture loads, expected at most 25\n", desc.TextureLoadInstructions);
+        return 1;
+    }
     ComPtr<ID3D11VertexShader> vertex;
     ComPtr<ID3D11PixelShader> pixel;
     Check(device->CreateVertexShader(vs->GetBufferPointer(), vs->GetBufferSize(), nullptr, &vertex));
