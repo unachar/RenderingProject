@@ -1407,7 +1407,10 @@ void TraceReflectionPixel(uint3 id)
     // 粗い面ではヒットのシェーディングを省くが、空を使う前の可視性レイは必要。
     if (ReflectionSkyOnly(roughness))
     {
-        float3 skyRadiance = SampleVisibleReflectionSkyWithClouds(position, normal, reflect(-view, normal),
+        // POM で奥にずれた深度から直接撃つと、TLAS 上の元の面が空を遮ってしまう。
+        // 通常の反射レイと同じく、法線バイアスを加える前にメッシュ上へ戻す。
+        const float3 meshPosition = position + view * parallaxDistance;
+        float3 skyRadiance = SampleVisibleReflectionSkyWithClouds(meshPosition, normal, reflect(-view, normal),
                                                                   max(0.001f, roughness * 0.02f), true);
         ReflectionRadiance[pixel] = float4(skyRadiance, 0);
 #if USE_NRD
