@@ -23,18 +23,35 @@ code = r"""
 #include <cstdio>
 #include <cstring>
 #include <vector>
+#include <numeric>
+#include "../physics/colliderwire.h"
+#include "../ecs/transformmath.h"
 #include "scenedepth.h"
 using namespace DirectX;
 using EntityID = unsigned;
 constexpr EntityID g_kINVALID_ENTITY = ~0u;
 namespace Registry { bool IsAlive(EntityID e) { return e == 1; } }
 using ImU32 = unsigned;
+constexpr ImU32 IM_COL32(ImU32 r, ImU32 g, ImU32 b, ImU32 a) { return r | (g << 8) | (b << 16) | (a << 24); }
+struct TransformComponent { XMFLOAT3 Position{}, Rotation{}, Scale{1, 1, 1}; };
+struct StaticMeshData {
+    struct Vertex { XMFLOAT3 Position; };
+    std::vector<Vertex> CpuVertices;
+    std::vector<uint32_t> CpuIndices;
+};
+struct PhysicsMeshSource { std::span<const StaticMeshData> Meshes; uint64_t Id; };
+PhysicsMeshSource sourceMesh{};
+PhysicsMeshSource GetColliderMeshSource(EntityID) { return sourceMesh; }
 using ImVec2 = XMFLOAT2;
 struct ImDrawList {
     ImVec2 a{}, b{};
     int count = 0;
+    ImU32 color = 0;
+    float width = 0;
     std::vector<ImVec2> ends;
-    void AddLine(ImVec2 start, ImVec2 end, ImU32, float) { a = start; b = end; ++count; ends.push_back(end); }
+    void AddLine(ImVec2 start, ImVec2 end, ImU32 col, float thickness) {
+        a = start; b = end; ++count; ends.push_back(end); color = col; width = thickness;
+    }
 };
 namespace Camera {
     XMMATRIX View, Projection;
@@ -43,7 +60,8 @@ namespace Camera {
 }
 """ + section(system, "static float Halton(", "void CameraSystem::Update()") + \
     section(scene, "namespace\n{", "    void DrawWorldBox(") + "\n}\n" + \
-    section(scene, "    struct GizmoViewport", "    void DrawGizmoCapsule(") + r"""
+    section(scene, "    struct GizmoViewport", "    void DrawGizmoCapsule(") + \
+    section(scene, "    struct ColliderSourceWire", "    void DrawMeshColliderGizmo(") + r"""
 void Physics(ImDrawList* draw, ImVec2 origin, ImVec2 size, GizmoViewport& output) {
 """ + section(scene.split("void DrawPhysicsGizmos(", 1)[1], "GizmoViewport viewport", "const float thickness") + r"""
     output = viewport;
@@ -148,6 +166,50 @@ int main() {
     }
     printf("%d sphere silhouettes, max radius error %.6f px\n", spheres, maxRadiusError);
     if (maxRadiusError > .002f) return 13;
+
+    // An offscreen material used to use up every source edge before the visible part.
+    Camera::View = XMMatrixIdentity();
+    Camera::Projection = SceneDepth::InfiniteReverseZPerspectiveLH(XM_PIDIV4, 16.f/9, .1f);
+    std::vector<StaticMeshData> parts(4);
+    auto& dense = parts.front();
+    dense.CpuVertices.resize(24000, {{50, 0, 3}});
+    dense.CpuIndices.resize(dense.CpuVertices.size());
+    std::iota(dense.CpuIndices.begin(), dense.CpuIndices.end(), 0u);
+    parts[2].CpuVertices.resize(3);
+    parts[2].CpuIndices = {0, 1, 9, 2, 2, 0, 1}; // invalid, degenerate, incomplete
+    auto& visible = parts.back();
+    visible.CpuVertices = {{{-.5f, 0, 3}}, {{.5f, 0, 3}}, {{0, 1, 3}}};
+    visible.CpuIndices = {0, 99, 1, 0, 1, 2, 2};
+    auto drawSource = [&](std::span<const StaticMeshData> meshes, uint64_t id) {
+        sourceMesh = {meshes, id};
+        ImDrawList lines{};
+        GizmoViewport vp{};
+        Physics(&lines, origin, size, vp);
+        DrawSelectedColliderSource(vp, 1, TransformComponent{}, 1.f);
+        return lines;
+    };
+    auto mixed = drawSource(parts, 1);
+    const auto& wire = selectedColliderSourceWire.Edges;
+    if (mixed.count != 3 || mixed.color != IM_COL32(80,205,255,160) || mixed.width != 1.6f ||
+        wire.size() != 4 || !wire[1].empty() || !wire[2].empty() || wire[3].size() != 3 ||
+        wire[0].size() + wire[3].size() != 12000) return 14;
+    // Alternating triangles in a single stream must not always lose the same side.
+    for (size_t i = 1; i < 8000; i += 2)
+        std::copy_n(visible.CpuVertices.begin(), 3, dense.CpuVertices.begin() + 3 * i);
+    const auto half = drawSource({&dense, 1}, 2);
+    if (half.count < 5000 || half.count > 7000 || wire[0].size() != 12000) return 15;
+    const auto snapshot = wire;
+    drawSource({&dense, 1}, 3);
+    if (wire != snapshot) return 16;
+    // Even if raw triangle count exceeds the limit, retain all unique shared edges when they fit.
+    auto repeated = visible;
+    repeated.CpuIndices.clear();
+    for (int i = 0; i < 5000; ++i)
+        repeated.CpuIndices.insert(repeated.CpuIndices.end(), {0, 1, 2});
+    repeated.CpuVertices.push_back({{.7f, .3f, 3}});
+    repeated.CpuIndices.insert(repeated.CpuIndices.end(), {1, 3, 2});
+    if (drawSource({&repeated, 1}, 4).count != 5) return 17;
+    printf("Source wire: late part %d, alternating %d/12000, shared edges 5\n", mixed.count, half.count);
 
     // A newly created camera can have all-zero matrices until its first system update.
     Camera::Projection = XMMATRIX{};

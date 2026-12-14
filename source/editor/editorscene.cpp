@@ -437,6 +437,131 @@ namespace
     {
         uint64_t ModelId = 0;
         std::vector<std::vector<ColliderWire::Edge>> Edges;
+
+        // A prefix cut can hide the entire visible part (e.g. a later material or the lower cap
+        // of a dense capsule). Keep the same edge budget and cache a camera-independent sample.
+        void Rebuild(PhysicsMeshSource source)
+        {
+            constexpr size_t kEdgeBudget = 12000;
+            constexpr size_t kIntervals = kEdgeBudget / 3;
+            static_assert(kIntervals > 1 && kIntervals * 3 == kEdgeBudget);
+            ModelId = source.Id;
+            Edges.clear();
+            size_t parts = 0, triangles = 0, edgeBound = 0;
+            for (const auto& mesh : source.Meshes)
+            {
+                if (mesh.CpuVertices.size() >= 3 && mesh.CpuIndices.size() >= 3)
+                {
+                    ++parts;
+                    const size_t count = mesh.CpuIndices.size() / 3;
+                    triangles += count;
+                    // Even arbitrarily repeated triangles cannot exceed the distinct vertex pairs.
+                    const size_t vertices = (std::min)(mesh.CpuVertices.size(), kEdgeBudget);
+                    edgeBound += (std::min)(3 * count, vertices * (vertices - 1) / 2);
+                }
+            }
+            if (!parts)
+                return;
+            Edges.resize(source.Meshes.size());
+            if (edgeBound <= kEdgeBudget)
+            {
+                for (size_t i = 0; i < source.Meshes.size(); ++i)
+                {
+                    const auto& mesh = source.Meshes[i];
+                    if (mesh.CpuVertices.size() >= 3)
+                        Edges[i] = ColliderWire::TriangleEdges(mesh.CpuIndices, mesh.CpuVertices.size(), kEdgeBudget);
+                }
+                return;
+            }
+
+            // Give each part a triangle if possible. Apportion the rest by triangle count.
+            // Cumulative integer quotas keep the sum exact, including models with >4000 parts.
+            struct Interval
+            {
+                size_t Mesh, First, Count, Remaining;
+            };
+            std::vector<Interval> intervals;
+            intervals.reserve(kIntervals);
+            // A large index stream can overflow a 32-bit product even though the result fits.
+            auto share = [](size_t value, size_t numerator, size_t denominator) {
+                return static_cast<size_t>(static_cast<uint64_t>(value) * numerator / denominator);
+            };
+            size_t part = 0, extra = 0;
+            for (size_t i = 0; i < source.Meshes.size(); ++i)
+            {
+                const auto& mesh = source.Meshes[i];
+                const size_t count = mesh.CpuIndices.size() / 3;
+                if (mesh.CpuVertices.size() < 3 || count == 0)
+                    continue;
+                ++part;
+                extra += count - 1;
+                const size_t end = parts >= kIntervals
+                    ? 1 + share(kIntervals - 1, part - 1, parts - 1)
+                    : part + share(kIntervals - parts, extra, triangles - parts);
+                const size_t bins = end - intervals.size();
+                Edges[i].reserve(3 * bins);
+                for (size_t j = 0; j < bins; ++j)
+                {
+                    const size_t first = share(count, j, bins);
+                    const size_t length = share(count, j + 1, bins) - first;
+                    intervals.push_back({i, first, length, length});
+                }
+            }
+
+            // Avoid one hash allocation per edge on a selection change. Less than half full
+            // at the hard limit; compare both the part and the undirected edge after hashing.
+            struct Seen
+            {
+                size_t Part = SIZE_MAX;
+                ColliderWire::Edge Edge{};
+            };
+            constexpr size_t kSlots = 32768;
+            static_assert(kEdgeBudget * 2 <= kSlots);
+            std::vector<Seen> table(kSlots);
+            size_t remaining = kEdgeBudget;
+            auto addAndCheckFull = [&](size_t meshIndex, uint32_t a, uint32_t b) {
+                if (a > b)
+                    std::swap(a, b);
+                const ColliderWire::Edge edge{a, b};
+                const size_t hash = meshIndex * 0x9e3779b1u + size_t(a) * 0x85ebca77u + b;
+                size_t slot = (hash ^ (hash >> 16)) % kSlots;
+                while (table[slot].Part != SIZE_MAX)
+                {
+                    if (table[slot].Part == meshIndex && table[slot].Edge == edge)
+                        return false;
+                    slot = (slot + 1) % kSlots;
+                }
+                table[slot] = {meshIndex, edge};
+                Edges[meshIndex].push_back(edge);
+                return --remaining == 0;
+            };
+
+            // Take one valid triangle per interval, then fill gaps left by shared edges.
+            // Rotate the start within each interval so interleaved faces do not lose one side.
+            while (!intervals.empty())
+            {
+                for (auto& run : intervals)
+                {
+                    const auto& mesh = source.Meshes[run.Mesh];
+                    const auto& indices = mesh.CpuIndices;
+                    const size_t n = mesh.CpuVertices.size();
+                    while (run.Remaining)
+                    {
+                        --run.Remaining;
+                        const size_t offset = (run.First / run.Count + run.Remaining) % run.Count;
+                        const size_t i = 3 * (run.First + offset);
+                        const auto a = indices[i], b = indices[i + 1], c = indices[i + 2];
+                        if (a >= n || b >= n || c >= n || a == b || b == c || c == a)
+                            continue;
+                        if (addAndCheckFull(run.Mesh, a, b) || addAndCheckFull(run.Mesh, b, c) ||
+                            addAndCheckFull(run.Mesh, c, a))
+                            return;
+                        break;
+                    }
+                }
+                std::erase_if(intervals, [](const Interval& run) { return run.Remaining == 0; });
+            }
+        }
     };
     ColliderSourceWire selectedColliderSourceWire;
 
@@ -449,20 +574,7 @@ namespace
 
         auto& cache = selectedColliderSourceWire;
         if (cache.ModelId != source.Id)
-        {
-            cache = {};
-            cache.ModelId = source.Id;
-            // The source wire is an aid, not the collision surface. Avoid thousands of ImGui lines in All mode.
-            size_t remainingEdges = 12000;
-            for (const auto& mesh : source.Meshes)
-            {
-                if (remainingEdges == 0)
-                    break;
-                auto edges = ColliderWire::TriangleEdges(mesh.CpuIndices, mesh.CpuVertices.size(), remainingEdges);
-                remainingEdges -= edges.size();
-                cache.Edges.push_back(std::move(edges));
-            }
-        }
+            cache.Rebuild(source);
 
         const XMMATRIX world = TransformMath::World(transform);
         constexpr ImU32 sourceColor = IM_COL32(80, 205, 255, 160);
