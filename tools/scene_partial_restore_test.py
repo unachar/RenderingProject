@@ -50,7 +50,8 @@ filesystem::path lastSaved, configuredPath;
 vector<EntityID> discarded;
 vector<EntityID> live;
 bool prefetch, played, trackingAllowed = true, benchmarkEnvironment;
-unsigned newScenes;
+unsigned newScenes, prefetchCalls;
+string lastLog;
 unsigned GetEnvironmentVariableA(const char*, char* value, unsigned) {
     if (!benchmarkEnvironment) return 0;
     value[0] = '1';
@@ -77,7 +78,7 @@ namespace GraphicsDevice {
     auto GetIdleSignalCount() { return static_cast<unsigned long long>(waits); }
 }
 namespace ModelManager {
-    void PrefetchStaticModels(const vector<pair<string, bool>>&) { CHECK(!prefetch); prefetch = true; }
+    void PrefetchStaticModels(const vector<pair<string, bool>>&) { CHECK(!prefetch); prefetch = true; ++prefetchCalls; }
     void EndStaticModelPrefetch() { CHECK(prefetch); prefetch = false; }
 }
 namespace MaterialManager {
@@ -109,7 +110,7 @@ struct ImGuiManager {
     inline static bool m_ProjectSettingsLoaded;
     static void SaveCurrentScene(bool);
     static void BeginSceneBaseline(double);
-    static void AddLog(const char*, ...) {}
+    static void AddLog(const char* format, ...) { lastLog = format; }
     static void SaveProjectSettings() { ++projectWrites; configuredPath = m_ScenePath; }
 """ + function(header, "    static bool IsSceneDirty()", "    ") + r"""
 };
@@ -177,7 +178,8 @@ void Reset(const string& contents) {
     trackingAllowed = true;
     E::m_ProjectSettingsLoaded = false;
     E::m_StartupScenePath.clear();
-    newScenes = 0;
+    newScenes = prefetchCalls = 0;
+    lastLog.clear();
 }
 string OnDisk() {
     ifstream f(sourcePath, ios::binary);
@@ -190,6 +192,36 @@ void CheckPartial(const string& contents) {
     CHECK(projectWrites == 0 && configuredPath == "previous.scene");
     E::SaveCurrentScene(false); // Ctrl+S must open Save As, not write to the source or previous path.
     CHECK(E::m_RequestSaveAsPopup && lastSaved.empty() && OnDisk() == contents);
+}
+void CheckCreateDefaults() {
+    const string prefix = R"({"format":"DX12Scene","entities":[],"createDefaults":)";
+    for (const string invalid : {R"("true")", "[]", "{}"}) {
+        const string contents = prefix + invalid + "}";
+        Reset(contents);
+        try {
+            CHECK(E::LoadSceneWithOutcome(sourcePath) == LoadResult::Rejected);
+        } catch (const Json::Exception& error) {
+            fprintf(stderr, "createDefaults escaped loader: %s\n", error.what());
+            ++failures;
+        }
+        CHECK(lastLog.find("createDefaults") != string::npos);
+        CHECK(GraphicsDevice::waits == 0 && prefetchCalls == 0 && allocation == 0 && defaults == 0);
+        CHECK(E::m_ScenePath == "previous.scene" && live == vector<EntityID>{9});
+        CHECK(g_TrackingHash.Active && g_BaselineValid && g_SavedHashPending && sceneChanges == 0);
+        CHECK(configuredPath == "previous.scene" && projectWrites == 0 && OnDisk() == contents);
+
+        // A nonempty scene never consults this flag.
+        Reset(good.substr(0, good.size() - 1) + R"(,"createDefaults":)" + invalid + "}");
+        CHECK(E::LoadSceneWithOutcome(sourcePath) == LoadResult::Complete && restores == 3 && defaults == 0);
+    }
+    for (const string flag : {"false", "null", "0", "-0.0", "true", "-1", "0.5", "4294967296"}) {
+        Reset(prefix + flag + "}");
+        const bool enabled = flag == "true" || flag == "-1" || flag == "0.5" || flag == "4294967296";
+        CHECK(E::LoadSceneWithOutcome(sourcePath) == LoadResult::Complete && defaults == (enabled ? 2u : 0u));
+        CHECK(E::m_ScenePath == sourcePath && projectWrites == 1 && GraphicsDevice::waits == 1);
+    }
+    Reset(R"({"format":"DX12Scene","entities":[]})");
+    CHECK(E::LoadSceneWithOutcome(sourcePath) == LoadResult::Complete && defaults == 0);
 }
 void CheckStartup() {
     Reset(corrupt);
@@ -234,6 +266,7 @@ void CheckStartup() {
 }
 
 int main() {
+    CheckCreateDefaults();
     // The existing bool entry point is used by TSR capture; it must reject partial data.
     Reset(corrupt);
     CHECK(!E::LoadScene(sourcePath) && restores == 2);

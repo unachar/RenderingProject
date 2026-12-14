@@ -3657,6 +3657,19 @@ ImGuiManager::SceneLoadResult ImGuiManager::LoadSceneWithOutcome(const filesyste
         AddLog("シーンのエンティティ数が上限を超えています");
         return SceneLoadResult::Rejected;
     }
+    // Validate the empty-scene flag before tearing down the current scene.
+    bool createDefaults = false;
+    if (recordCount == 0)
+    {
+        const Json::Value& scene = root;
+        const auto& flag = scene["createDefaults"];
+        if (!flag.isConvertibleTo(Json::booleanValue))
+        {
+            AddLog("シーンファイルが不正です: createDefaults を真偽値に変換できません");
+            return SceneLoadResult::Rejected;
+        }
+        createDefaults = flag.asBool();
+    }
 
     // 現在のシーンを破棄する前にエンティティ表全体を検証する。ファイル ID が重複していたり
     // 不正だったりすると参照の再割り当てが曖昧になり、従来は ModelTest の
@@ -3788,7 +3801,7 @@ ImGuiManager::SceneLoadResult ImGuiManager::LoadSceneWithOutcome(const filesyste
 
     const auto rebuilt = Clock::now();
     // アセットブラウザの「シーン作成」で作った空シーン：新規シーンと同じ既定のカメラと太陽を置く
-    if (records.size() == 0 && root.get("createDefaults", false).asBool())
+    if (createDefaults)
     {
         Camera::CreateGameCamera("Main Camera", {0.0f, 1.0f, -10.0f}, {0.0f, 1.0f, 0.0f}, XM_PIDIV4, true);
         Sun::CreateDefault();
