@@ -1,7 +1,7 @@
-// Run at the repo root. Build separately (replaces operator new for this test only):
-// cl /O2 /std:c++20 /EHsc /utf-8 /Itools/UnaLanguage/Server /Isource /Isource/ecs
-//    tools/una_blueprint_codegen_test.cpp and source/scripting/{unaapi,unalexer,
-//    unacompiler,unablueprint,unablueprintcodegen}.cpp
+// Run at the repo root in an x64 Native Tools Command Prompt. This test replaces operator new.
+// cl /O2 /std:c++20 /EHsc /utf-8 /DWIN32_LEAN_AND_MEAN /Itools\UnaLanguage\Server /Isource /Isource\ecs ^
+//    tools\una_blueprint_codegen_test.cpp source\scripting\unaapi.cpp source\scripting\unalexer.cpp ^
+//    source\scripting\unacompiler.cpp source\scripting\unablueprint.cpp source\scripting\unablueprintcodegen.cpp
 #include "pch.h"
 #include "scripting/unablueprint.h"
 #include "scripting/unacompiler.h"
@@ -321,6 +321,41 @@ static void CheckWildcardFanOut()
     }
 }
 
+static void CheckAssemblyOrigins()
+{
+    // Event graph names occur in the line map, not the script. Switching away from a short
+    // name needs at most one additional allocation per mapped line, owned by the result.
+    auto asset = MakeJoins(32);
+    asset.Graphs.front().Name = "Graph";
+    asset.Description = std::string(65536, 'A') + " / 説明";
+    const auto generate = [&](Allocations& stats) {
+        tracking = &stats;
+        auto result = GenerateSource(asset);
+        tracking = nullptr;
+        return result;
+    };
+    Allocations before;
+    auto expected = generate(before);
+    const std::string longName(128, 'G');
+    asset.Graphs.front().Name = longName;
+    Allocations after;
+    const auto result = generate(after);
+    asset.Graphs.front().Name = "Renamed";
+
+    size_t mapped = 0;
+    for (auto& origin : expected.LineOrigins)
+    {
+        if (origin.GraphName == "Graph")
+        {
+            origin.GraphName = longName;
+            ++mapped;
+        }
+    }
+    SameSource(expected, result);
+    Check(result.Code.find(asset.Description) != std::string::npos, "Description truncated");
+    Check(mapped != 0 && after.Calls <= before.Calls + mapped, "Assembly copied graph names more than once");
+}
+
 static void CheckTraversalAllocations()
 {
     auto asset = MakeDefaultAsset();
@@ -418,6 +453,7 @@ int main()
         const auto label = std::to_string(pairs) + " pairs sharing PrintString";
         Measure(label.c_str(), joins, std::clamp(256 / pairs, 1, 50));
     }
+    CheckAssemblyOrigins();
     CheckTraversalAllocations();
     std::cout << "PASS: Blueprint source, mappings, diagnostics, typed compilation, links and allocations\n";
     return 0;
