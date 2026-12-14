@@ -148,6 +148,35 @@ void Example() {
     CheckDiagnosticsMatch(actual, expected);
 }
 
+static void CheckNestedSignatures()
+{
+    // The global initializer and the body both call forward, on opposite sides of __init_globals registration.
+    const std::string declarations =
+        "float ApplyScaleToTarget(float scale, Transform target) { return scale; }\n"
+        "coroutine ScheduleAfterDelay(float delay) { wait(delay); }\n";
+    const auto valid = "auto seed = ApplyScaleToTarget(ApplyScaleToTarget(1,self),self);\n"
+                       "void Invoke() { ScheduleAfterDelay(ApplyScaleToTarget(2,self)); }\n" + declarations;
+    CompiledProgram program;
+    std::vector<Diagnostic> diagnostics;
+    Check(Compiler::Compile(valid, program, diagnostics) && diagnostics.empty(), "nested calls");
+    const auto countCalls = [&](OpCode op, uint32_t target, uint16_t arity) {
+        return std::count_if(program.Instructions.begin(), program.Instructions.end(), [=](const Instruction& inst) {
+            return inst.Op == op && inst.OperandA == target && inst.OperandB == arity;
+        });
+    };
+    Check(program.Globals.at(0).Type == ValueType::Float && countCalls(OpCode::CallUser, 1, 2) == 3 &&
+          countCalls(OpCode::Schedule, 2, 1) == 1, "nested function and coroutine signatures");
+
+    const auto invalid = "void Invoke() { ApplyScaleToTarget(1); ApplyScaleToTarget(2,self,3); }\n" + declarations;
+    Check(!Compiler::Compile(invalid, program, diagnostics), "invalid call arity");
+    CheckDiagnosticsMatch(diagnostics, {
+        {1, 17, false, "関数 'ApplyScaleToTarget' の引数数が一致しません（期待: 2, 実際: 1）"},
+        {1, 40, false, "関数 'ApplyScaleToTarget' の引数数が一致しません（期待: 2, 実際: 3）"},
+    });
+    Check(countCalls(OpCode::CallUser, 1, 2) == 2 && program.Constants.size() == 3 &&
+          program.Constants.at(1).Type == ValueType::Transform, "default missing argument and ignore surplus");
+}
+
 static void Benchmark(int count)
 {
     const auto source = Helpers(count);
@@ -177,6 +206,7 @@ int main(int argc, char** argv)
     }
     CheckDiagnostics();
     CheckConversions();
+    CheckNestedSignatures();
     std::puts("PASS: UNA function calls, lifecycle, event signatures, bindings and implicit conversions");
     if (argc > 1 && std::string_view(argv[1]) == "--bench")
     {

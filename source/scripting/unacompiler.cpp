@@ -3766,8 +3766,10 @@ namespace Una
                             break;
                         }
                         const ValueType fnReturnType = m_Program.Functions[fnIdx].ReturnType;
-                        const std::vector<ValueType> expectedParams = m_Program.Functions[fnIdx].ParameterTypes;
-                        const std::string fnName = m_Program.Functions[fnIdx].Name;
+                        // Headers stay fixed during argument emission. __init_globals is appended
+                        // only after every global initializer expression has returned.
+                        const auto& expectedParams = m_Program.Functions[fnIdx].ParameterTypes;
+                        const auto& fnName = m_Program.Functions[fnIdx].Name;
 
                         if (expr.Arguments.size() != expectedParams.size())
                         {
