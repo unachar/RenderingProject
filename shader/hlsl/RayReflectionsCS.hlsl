@@ -1327,16 +1327,17 @@ uint ReflectionColumnParity(uint row)
         AdaptiveGuideOut[id.xy] = 0;
         return;
     }
-    const float depth = ReflectionDepth.Load(int3(id.xy, 0));
-    // 粗さ 1 でも空近似しない設定なら、全画素でマテリアルの読み出しを省ける。
-    float guideDepth = depth;
-    [branch] if (ReflectionSkyOnly(1.0f))
+    // 再利用先だけでなく、元の画素にも同じ粗さの下限を適用する。
+    // 同一平面上を移動するとき、鏡面の鋭い反射が隣の粗い面へ残るのを防ぐ。
+    const float roughness = clamp(ReflectionMaterial.Load(int3(id.xy, 0)).y, 0.02f, 1);
+    [branch] if (roughness < AdaptiveSampling.z)
     {
-        const float roughness = clamp(ReflectionMaterial.Load(int3(id.xy, 0)).y, 0.02f, 1);
-        guideDepth = AdaptiveSignedDepth(depth, roughness);
+        AdaptiveGuideOut[id.xy] = 0;
+        return;
     }
-    AdaptiveGuideOut[id.xy] =
-        float4(normalize(ReflectionNormal.Load(int3(id.xy, 0)).xyz * 2 - 1), guideDepth);
+    const float depth = ReflectionDepth.Load(int3(id.xy, 0));
+    AdaptiveGuideOut[id.xy] = float4(normalize(ReflectionNormal.Load(int3(id.xy, 0)).xyz * 2 - 1),
+                                     AdaptiveSignedDepth(depth, roughness));
 }
 
 #if !defined(REFLECTION_SER)

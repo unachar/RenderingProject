@@ -1,5 +1,6 @@
 """Regression checks for reflection history capture. Run from a project checkout with DXC restored."""
 from pathlib import Path
+import os
 import re
 import subprocess
 import tempfile
@@ -8,7 +9,7 @@ import xml.etree.ElementTree as ET
 ROOT = Path(__file__).resolve().parents[1]
 SHADER = ROOT / 'shader/hlsl/RayReflectionsCS.hlsl'
 VERSION = ET.parse(ROOT / 'config/msbuild/Directory.Build.props').findtext('.//{*}DirectXShaderCompilerPackageVersion')
-DXC = ROOT / f'packages/Microsoft.Direct3D.DXC.{VERSION}/build/native/bin/x64/dxc.exe'
+DXC = os.environ.get('DXC') or ROOT / f'packages/Microsoft.Direct3D.DXC.{VERSION}/build/native/bin/x64/dxc.exe'
 
 
 def test_mode_policy():
@@ -90,7 +91,7 @@ def test_roughness_boundary():
         src = Path(tmp) / 'cutoff.hlsl'
         src.write_text('''
 static uint4 ReflectionExtent = uint4(4, 4, 0, 0), ReSTIRState;
-static float4 material, guide;
+static float4 material, guide, AdaptiveSampling;
 static float sourceDepth;
 ''' + policy + capture + '''
 bool Reuse(float sourceR, float roughness, uint prevLimit, uint currLimit, float z) {
@@ -106,11 +107,19 @@ bool Reuse(float sourceR, float roughness, uint prevLimit, uint currLimit, float
 }
 RWTexture2D<uint> Errors;
 [numthreads(1,1,1)] void Probe() {
+    AdaptiveSampling.z = .2;
     uint errors = Reuse(.25, .8, 500, 500, .1) + Reuse(.8, .25, 500, 500, .1);
     errors += Reuse(.8, .8, 500, 800, 1e-5) + Reuse(.8, .8, 800, 500, 1e-5);
     errors += !Reuse(.5, .5, 500, 500, .1) + !Reuse(.8, .8, 500, 500, .1);
     errors += Reuse(.8, .8, 500, 500, 0) + !Reuse(1, 1, 999, 1000, .1);
     errors += Reuse(1, 1, 998, 999, .1) + Reuse(1, 1, 999, 998, .1);
+    // Reproject a polished stripe onto a rough one without changing the sky mode.
+    // Check both lower bounds, including when the sky approximation is disabled.
+    errors += Reuse(.02, .4921875, 500, 500, .1) + Reuse(.1875, .375, 1000, 1000, 1e-5);
+    errors += !Reuse(.2, .25, 500, 500, .1) + !Reuse(.375, .4921875, 500, 500, .1);
+    AdaptiveSampling.z = .38;
+    errors += Reuse(.375, .4921875, 500, 500, .1) + Reuse(.02, .75, 1000, 1000, .1);
+    errors += !Reuse(.38, .5, 500, 500, .1) + !Reuse(.75, .75, 1000, 1000, .1);
     Errors[uint2(0, 0)] = errors;
 }
 ''', encoding='utf-8')
@@ -134,13 +143,15 @@ def _check_coverage(tmp):
     assert 'pixel.x = 2 * pixel.x + ReflectionColumnParity(pixel.y);' in code
     policy = code[code.index('bool ReflectionSkyOnly('):code.index('bool AdaptiveReflection(')]
     capture = code[code.index('uint ReflectionColumnParity'):code.index('#if !defined(REFLECTION_SER)')]
+    # Traceable material: isolate the checkerboard mask from roughness rejection.
+    capture = capture.replace('ReflectionMaterial.Load(int3(id.xy, 0))', 'float4(0, .5, 0, 0)')
     src = tmp / 'probe.hlsl'
     src.write_text('''
 Texture2D<float4> ReflectionNormal;
-Texture2D<float4> ReflectionMaterial;
 Texture2D<float> ReflectionDepth;
 RWTexture2D<float4> AdaptiveGuideOut;
 static uint4 ReflectionExtent, ReSTIRState;
+static const float4 AdaptiveSampling = float4(1, 1, .2, 0);
 ''' + policy + capture + '''
 [numthreads(1,1,1)] void Probe() {
     [unroll] for (uint y = 0; y < 6; ++y) {
