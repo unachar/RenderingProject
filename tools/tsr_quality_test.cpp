@@ -159,6 +159,7 @@ struct Metrics
 {
     double error = 0, flicker = 0, mean = 0, count = 0;
     float overshoot = 0, exposed = 0, stale = 0, maxDepthError = 0;
+    std::array<float, 8> ridgeCoverage{};
 };
 
 enum Pattern
@@ -167,7 +168,8 @@ enum Pattern
     Line,
     Moving,
     Checker,
-    TiltedPlane
+    TiltedPlane,
+    ThinRidge
 };
 
 enum class TestWindow
@@ -247,11 +249,18 @@ static Metrics measure(Warp& gpu, UINT scale, Pattern kind, TestWindow window = 
     const auto planeDepth = [](float x, float y) { return .01f + .00085f * x + .00068f * y; };
     // After the measured sequence remove the line. The top half changes depth immediately;
     // the bottom half keeps the same plane to catch stale color on a static surface.
-    const int lastFrame = kind == TiltedPlane ? end - 1 : end + 16;
+    const int lastFrame = kind == ThinRidge ? int(m.ridgeCoverage.size()) - 1
+                          : kind == TiltedPlane ? end - 1
+                                                : end + 16;
     for (int frame = 0; frame <= lastFrame; ++frame)
     {
         const int phase = frame % phaseCount + 1;
         c.jitter = {halton(phase, 2) / iw, halton(phase, 3) / ih, c.jitter.r, c.jitter.g};
+        if (kind == ThinRidge)
+        {
+            // Isolate a single observation of a one-texel foreground ridge between missed samples.
+            c.jitter = {};
+        }
         c.parameters = {frame > 0 ? 1.f : 0.f, 0, 1, 1};
         const float speed = kind == Moving ? .75f : 0.f;
         const float offset = speed * (frame - warmup - 16);
@@ -259,6 +268,10 @@ static Metrics measure(Warp& gpu, UINT scale, Pattern kind, TestWindow window = 
             return (x - w * .5f - .61f * (y - h * .5f) - offset) * .8537f;
         };
         const auto covered = [&](float x, float y) {
+            if (kind == ThinRidge)
+            {
+                return frame == 1 && std::abs(x - w * .5f) < .5f;
+            }
             if (kind == Checker)
             {
                 return ((int(std::floor(x / 3)) + int(std::floor(y / 3))) & 1) != 0;
@@ -277,7 +290,7 @@ static Metrics measure(Warp& gpu, UINT scale, Pattern kind, TestWindow window = 
                 const float color = hit ? hi : lo;
                 reinterpret_cast<Pixel*>(data + y * stride)[x] = {color, color, color, 1};
                 reinterpret_cast<float*>(data + slice + y * stride)[x] =
-                    frame >= end && y < ih / 2 ? .05f : (hit && kind == Moving ? .7f : .3f);
+                    frame >= end && y < ih / 2 ? .05f : (hit && (kind == Moving || kind == ThinRidge) ? .7f : .3f);
                 if (kind == TiltedPlane)
                 {
                     reinterpret_cast<float*>(data + slice + y * stride)[x] =
@@ -317,7 +330,7 @@ static Metrics measure(Warp& gpu, UINT scale, Pattern kind, TestWindow window = 
         {
             gpu.barrier(t, uav, srv);
         }
-        if (frame < warmup - 1)
+        if (kind != ThinRidge && frame < warmup - 1)
         {
             gpu.submit();
             continue;
@@ -353,6 +366,15 @@ static Metrics measure(Warp& gpu, UINT scale, Pattern kind, TestWindow window = 
                 if (!std::isfinite(value))
                 {
                     std::exit(5);
+                }
+                if (kind == ThinRidge)
+                {
+                    if (x == w / 2 && y == h / 2)
+                    {
+                        m.ridgeCoverage[frame] = value;
+                        m.count++;
+                    }
+                    continue;
                 }
                 if (frame >= end)
                 {
@@ -453,5 +475,14 @@ int main(int argc, char** argv)
     const Metrics plane = measure(gpu, 2, TiltedPlane);
     printf("x2 tilted plane max depth error %.9g\n", plane.maxDepthError);
     pass &= plane.count > 0 && plane.maxDepthError < 2e-7f;
+    const auto ridge = measure(gpu, 2, ThinRidge).ridgeCoverage;
+    printf("x2 thin foreground observed %.6f retained %.6f expired %.6f\n", ridge[1], ridge[2], ridge.back());
+    // A new ridge blends over its old background. Misses retain 80% until the marker expires.
+    pass &= std::abs(ridge[0]) < .0001f && ridge[1] > .01f && ridge[1] < .5f;
+    for (std::size_t i = 2; i + 1 < ridge.size(); ++i)
+    {
+        pass &= std::abs(ridge[i] - .8f * ridge[i - 1]) < .0001f;
+    }
+    pass &= std::abs(ridge.back()) < 1.f / 255;
     return pass ? 0 : 1;
 }

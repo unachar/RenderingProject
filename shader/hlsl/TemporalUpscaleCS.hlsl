@@ -720,14 +720,15 @@ float4 Resolve(float2 uv, out float outputDepth, out float2 outputDetail, out fl
         float filteredDepth = HistoryDepth.SampleLevel(LinearClamp, oldUv, 0);
         depthMatches = DepthMatches(filteredDepth, expected, HistoryDepthTolerance(expected));
     }
-    if (canRetainThinGeometry)
+    // 細線が手前に残り得る画素だけ、補間前の保持フラグを読む。
+    [branch] if (canRetainThinGeometry && oldDepth > depth + separation && nearest <= oldDepth + separation)
     {
-        float2 previousDetail = DetailHistory.Load(int3(historyPixel, 0));
+        const float thinMarker = DetailHistory.Load(int3(historyPixel, 0)).y;
         // [-1,1] を超える値は、過去に観測した深度の稜線を示す。
         // 観測がないたびに小数部分の信頼度を減衰させ、速度が同じまま
         // 実際の細い物体が消えた場合に、保持期間を制限する。
-        float confidence = max(abs(previousDetail.y) - 1, 0);
-        if (confidence > .1 && oldDepth > depth + separation && nearest <= oldDepth + separation)
+        float confidence = max(abs(thinMarker) - 1, 0);
+        if (confidence > .1)
         {
             float4 retained = History.SampleLevel(LinearClamp, oldUv, 0);
             if (all(isfinite(retained)))
@@ -735,16 +736,16 @@ float4 Resolve(float2 uv, out float outputDepth, out float2 outputDetail, out fl
                 outputDepth = oldDepth;
                 float smallestScale = min(Extent.x / Extent.z, Extent.y / Extent.w);
                 float confidenceDecay = lerp(.72, .6, saturate((smallestScale - .15) / .05));
-                outputDetail.y = sign(previousDetail.y) * (1 + confidence * confidenceDecay);
+                outputDetail.y = sign(thinMarker) * (1 + confidence * confidenceDecay);
                 return float4(lerp(current.rgb, retained.rgb, .8), current.a);
             }
         }
-        // 新しく観測したサブピクセルの稜線は、最大の明るさで再開せず、
-        // 以前の背景の上へ被覆を蓄積する必要がある。
-        if (observedThinGeometry && oldDepth < depth - separation)
-        {
-            depthMatches = true;
-        }
+    }
+    // 新しく観測したサブピクセルの稜線は、最大の明るさで再開せず、
+    // 以前の背景の上へ被覆を蓄積する必要がある。
+    if (observedThinGeometry && oldDepth < depth - separation)
+    {
+        depthMatches = true;
     }
     if (!depthMatches)
     {
