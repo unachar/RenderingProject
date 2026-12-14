@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <span>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 enum class MaterialGraphType
@@ -550,6 +551,21 @@ struct MaterialGraphLink
     uint64_t TargetPin = 0;
 };
 
+// 描画前に一度構築する接続・型の索引。PinOwner は元の Nodes の要素を指す。
+// グラフの変更 / Undo / 読み直しを越えて使わない（ドキュメント自体には保持しない）。
+struct MaterialGraphPinIndex
+{
+    std::unordered_map<uint64_t, const MaterialGraphNode*> PinOwner;
+    std::unordered_map<uint64_t, uint64_t> InputSource;
+    std::unordered_map<uint64_t, MaterialGraphType> PinTypes;
+
+    MaterialGraphType PinType(uint64_t pin, MaterialGraphType fallback = MaterialGraphType::Numeric) const
+    {
+        const auto found = PinTypes.find(pin);
+        return found == PinTypes.end() ? fallback : found->second;
+    }
+};
+
 // This is the material document, independent of ImGui/node-editor and GPU resources.
 // The UI keeps undo snapshots of this value; shader jobs consume immutable copies.
 namespace Json { class Value; }
@@ -705,6 +721,7 @@ class MaterialGraph
     const MaterialGraphLink* RawInputLink(uint64_t pin) const;
     // ノード出力の型（Numeric の演算は入力から決まる。Append / Component Mask は成分数から決まる）
     MaterialGraphType ResolveOutputType(uint64_t node) const;
+    MaterialGraphPinIndex BuildPinIndex() const;
     // Shading is a material-level choice, evaluated independently of pixel expressions.
     void ApplyShading(MaterialAssetData& material) const;
     bool Validate(std::string& error) const;
@@ -717,7 +734,8 @@ class MaterialGraph
     uint64_t m_NextId = 1;
     bool Reaches(uint64_t startNode, uint64_t targetNode) const;
     MaterialGraphType OutputType(uint64_t node, std::vector<uint64_t>& visiting) const;
-    MaterialGraphType SourcePinType(uint64_t pin, std::vector<uint64_t>& visiting) const;
+    MaterialGraphType SourcePinType(uint64_t pin, std::vector<uint64_t>& visiting,
+                                    MaterialGraphType missing = MaterialGraphType::Numeric) const;
     bool ValidateGraph(std::string& error, int depth) const;
     Json::Value ToJson() const;
     static bool FromJson(const Json::Value& document, MaterialGraph& graph, std::string& error, int depth);

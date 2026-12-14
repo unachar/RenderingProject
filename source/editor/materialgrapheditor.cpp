@@ -94,13 +94,9 @@ namespace
         return MaterialGraph::Definition(node.Kind).Inputs[index].Name;
     }
 
-    struct FrameInfo
+    struct FrameInfo : MaterialGraphPinIndex
     {
-        std::unordered_map<uint64_t, const MaterialGraphNode*> PinOwner;
-        std::unordered_map<uint64_t, uint64_t> InputSource;
         std::unordered_set<uint64_t> ConnectedPins;
-        std::unordered_map<uint64_t, MaterialGraphType> OutputTypes;
-        std::unordered_map<uint64_t, MaterialGraphType> PinTypes;
         std::unordered_set<uint64_t> Selected;
         uint64_t Hovered = 0;
     };
@@ -585,31 +581,15 @@ namespace
     // 1 フレーム分の描画情報（接続状態・型・強調）
     FrameInfo BuildFrameInfo(const MaterialGraph& graph)
     {
-        FrameInfo info;
-        info.PinOwner.reserve(graph.Nodes.size() * 3);
-        for (const auto& node : graph.Nodes)
+        FrameInfo info{graph.BuildPinIndex(), {}, {}};
+        if (!graph.Links.empty())
         {
-            if (node.OutputPin)
-            {
-                info.PinOwner[node.OutputPin] = &node;
-                info.OutputTypes[node.Id] = graph.ResolveOutputType(node.Id);
-                info.PinTypes[node.OutputPin] = info.OutputTypes[node.Id];
-            }
-            for (const auto pin : node.SplitPins)
-            {
-                info.PinOwner[pin] = &node;
-                info.PinTypes[pin] = graph.PinOutputType(pin);
-            }
-            for (const auto pin : node.InputPins)
-            {
-                info.PinOwner[pin] = &node;
-            }
+            info.ConnectedPins.reserve(graph.Links.size() * 2);
         }
         for (const auto& link : graph.Links)
         {
             info.ConnectedPins.insert(link.SourcePin);
             info.ConnectedPins.insert(link.TargetPin);
-            info.InputSource[link.TargetPin] = link.SourcePin;
         }
         return info;
     }
@@ -2708,8 +2688,7 @@ namespace
     void DrawRerouteNode(GraphDocument& document, MaterialGraphNode& node, const FrameInfo& frame)
     {
         // 中継ノード（UE の Reroute）：ピンだけの小さなノード
-        const auto found = frame.OutputTypes.find(node.Id);
-        const ImU32 color = PinColor(found != frame.OutputTypes.end() ? found->second : MaterialGraphType::Numeric);
+        const ImU32 color = PinColor(frame.PinType(node.OutputPin));
         Nodes::PushStyleVar(Nodes::StyleVar_NodePadding, ImVec4(3, 2, 3, 2));
         Nodes::PushStyleVar(Nodes::StyleVar_NodeRounding, 8.0f);
         Nodes::BeginNode(Nodes::NodeId(node.Id));
@@ -3008,8 +2987,7 @@ namespace
                     const auto source = frame.InputSource.find(pin);
                     if (source != frame.InputSource.end())
                     {
-                        const auto found = frame.PinTypes.find(source->second);
-                        type = found != frame.PinTypes.end() ? found->second : type;
+                        type = frame.PinType(source->second, type);
                     }
                 }
                 // Material Output：マテリアルモードで使えないピンは灰色（接続も不可。既存の接続は無効になる）
@@ -3083,8 +3061,7 @@ namespace
                 DrawSplitOutputPin(document, node, row - (mainOutput ? 1 : 0), frame, start.x, width, rowY, hasInput);
                 continue;
             }
-            const auto typeFound = frame.OutputTypes.find(node.Id);
-            const auto type = typeFound != frame.OutputTypes.end() ? typeFound->second : MaterialGraphType::Numeric;
+            const auto type = frame.PinType(node.OutputPin);
             const char* outputName = functionCall ? node.FunctionOutputs[0].Name.c_str() : nullptr;
             const float outputLabelWidth = outputName ? ImGui::CalcTextSize(outputName).x + 4.0f : 0.0f;
             float x = start.x + width - PinIconWidth() - outputLabelWidth;
@@ -5096,8 +5073,7 @@ namespace
             const auto target = frame.PinOwner.find(link.TargetPin);
             const uint64_t sourceNode = source != frame.PinOwner.end() ? source->second->Id : 0;
             const uint64_t targetNode = target != frame.PinOwner.end() ? target->second->Id : 0;
-            const auto typeFound = frame.PinTypes.find(link.SourcePin);
-            const auto type = typeFound != frame.PinTypes.end() ? typeFound->second : MaterialGraphType::Numeric;
+            const auto type = frame.PinType(link.SourcePin);
             const bool adjacent = frame.Selected.contains(sourceNode) || frame.Selected.contains(targetNode) ||
                                   (frame.Hovered != 0 && (frame.Hovered == sourceNode || frame.Hovered == targetNode));
             const bool chained = chainLinks.contains(link.Id);
@@ -7436,10 +7412,8 @@ namespace
         }
         if (node.OutputPin != 0)
         {
-            const auto type = canvas.CanvasFrame.OutputTypes.find(node.Id);
             ImGui::SeparatorText("出力");
-            ImGui::TextDisabled("型: %s", TypeName(type != canvas.CanvasFrame.OutputTypes.end() ? type->second
-                                                                                              : MaterialGraphType::Numeric));
+            ImGui::TextDisabled("型: %s", TypeName(canvas.CanvasFrame.PinType(node.OutputPin)));
         }
         if (const auto cost = canvas.Costs.find(node.Id); cost != canvas.Costs.end() && cost->second.Instructions > 0)
         {

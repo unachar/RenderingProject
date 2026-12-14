@@ -3418,6 +3418,77 @@ MaterialGraphType MaterialGraph::InputType(const MaterialGraphNode& node, size_t
     return node.Kind == Kind::CustomHLSL ? Type::Numeric : Definition(node.Kind).Inputs[index].Type;
 }
 
+namespace
+{
+    // 単独の問い合わせとキャンバス一括解決で型の規則を共有する。
+    // Static Switch は選択中の入力だけ、固定型は入力を辿らずに決まる。
+    template <class Input, class Declaration>
+    Type InferNodeType(const MaterialGraphNode& node, Input input, Declaration declaration)
+    {
+        switch (node.Kind)
+        {
+            case Kind::CustomHLSL:
+                return node.Custom.OutputType;
+            case Kind::FunctionCall:
+                return node.FunctionOutputs.empty() ? Type::Scalar : node.FunctionOutputs[0].Type;
+            case Kind::FunctionInput:
+            case Kind::FunctionOutput:
+                return node.PortType;
+            case Kind::NamedRerouteUsage:
+                return declaration(node.Reference);
+            default:
+                break;
+        }
+        const auto type = MaterialGraph::Definition(node.Kind).OutputType;
+        if (type != Type::Numeric)
+        {
+            return type;
+        }
+        switch (node.Kind)
+        {
+            case Kind::ConvertToNormalHeight:
+                return node.Value[0] > 0.5f ? Type::Vector3 : Type::Scalar;
+            case Kind::StaticSwitch:
+                return input(node.Value[0] > 0.5f ? 0 : 1);
+            case Kind::AppendVector: {
+                const int count = Dimensions(input(0)) + Dimensions(input(1));
+                return static_cast<Type>(std::clamp(count, 1, 4));
+            }
+            case Kind::Swizzle:
+                return static_cast<Type>(SwizzleCount(node));
+            case Kind::ComponentMask: {
+                int count = 0;
+                for (float flag : node.Value)
+                {
+                    count += flag > 0.5f ? 1 : 0;
+                }
+                return static_cast<Type>(std::clamp(count, 1, 4));
+            }
+            default:
+                break;
+        }
+        Type result = Type::Scalar;
+        for (size_t i = 0; i < node.InputPins.size(); ++i)
+        {
+            result = (std::max)(result, input(i));
+        }
+        return result;
+    }
+
+    Type ExtraOutputType(const MaterialGraphNode& node, size_t split)
+    {
+        if (node.Kind == Kind::CustomHLSL)
+        {
+            return node.Custom.Outputs[split].Type;
+        }
+        if (node.Kind == Kind::FunctionCall)
+        {
+            return node.FunctionOutputs[split + 1].Type;
+        }
+        return Type::Scalar;
+    }
+}
+
 MaterialGraphType MaterialGraph::OutputType(uint64_t id, std::vector<uint64_t>& visiting) const
 {
     const auto* node = FindNode(id);
@@ -3425,83 +3496,135 @@ MaterialGraphType MaterialGraph::OutputType(uint64_t id, std::vector<uint64_t>& 
     {
         return Type::Numeric;
     }
-    if (node->Kind == Kind::CustomHLSL)
-    {
-        return node->Custom.OutputType;
-    }
-    if (node->Kind == Kind::FunctionCall)
-    {
-        return node->FunctionOutputs.empty() ? Type::Scalar : node->FunctionOutputs[0].Type;
-    }
-    if (node->Kind == Kind::FunctionInput || node->Kind == Kind::FunctionOutput)
-    {
-        return node->PortType;
-    }
-    if (node->Kind == Kind::NamedRerouteUsage)
-    {
+    const auto input = [&](size_t i) {
+        const auto* link = i < node->InputPins.size() ? InputLink(node->InputPins[i]) : nullptr;
+        if (!link)
+        {
+            return Type::Scalar;
+        }
         visiting.push_back(id);
-        const auto* declaration = FindNode(node->Reference);
-        const auto type = declaration && declaration->Kind == Kind::NamedRerouteDeclaration
-            ? OutputType(declaration->Id, visiting) : Type::Scalar;
+        const auto type = SourcePinType(link->SourcePin, visiting, Type::Scalar);
         visiting.pop_back();
         return type;
-    }
-    const auto& definition = Definition(node->Kind);
-    if (definition.OutputType != Type::Numeric)
-    {
-        return definition.OutputType;
-    }
-    auto linkedType = [&](size_t input, Type fallback) {
-        const auto* link = input < node->InputPins.size() ? InputLink(node->InputPins[input]) : nullptr;
-        const auto* source = link ? FindPinNode(link->SourcePin) : nullptr;
-        return source ? SourcePinType(link->SourcePin, visiting) : fallback;
     };
-    if (node->Kind == Kind::ConvertToNormalHeight)
-    {
-        return node->Value[0] > 0.5f ? Type::Vector3 : Type::Scalar;
-    }
-    if (node->Kind == Kind::StaticSwitch)
-    {
-        visiting.push_back(id);
-        const size_t selected = node->Value[0] > 0.5f ? 0 : 1;
-        const Type result = linkedType(selected, Type::Scalar);
-        visiting.pop_back();
-        return result;
-    }
-    if (node->Kind == Kind::AppendVector)
-    {
-        visiting.push_back(id);
-        const int count = Dimensions(linkedType(0, Type::Scalar)) + Dimensions(linkedType(1, Type::Scalar));
-        visiting.pop_back();
-        return static_cast<Type>(std::clamp(count, 1, 4));
-    }
-    if (node->Kind == Kind::Swizzle)
-    {
-        return static_cast<Type>(SwizzleCount(*node));
-    }
-    if (node->Kind == Kind::ComponentMask)
-    {
-        int count = 0;
-        for (float flag : node->Value)
+    const auto declaration = [&](uint64_t reference) {
+        const auto* source = FindNode(reference);
+        if (!source || source->Kind != Kind::NamedRerouteDeclaration)
         {
-            count += flag > 0.5f ? 1 : 0;
+            return Type::Scalar;
         }
-        return static_cast<Type>(std::clamp(count, 1, 4));
-    }
-    visiting.push_back(id);
-    Type result = Type::Scalar;
-    for (const auto pin : node->InputPins)
+        visiting.push_back(id);
+        const auto type = OutputType(source->Id, visiting);
+        visiting.pop_back();
+        return type;
+    };
+    return InferNodeType(*node, input, declaration);
+}
+
+MaterialGraphPinIndex MaterialGraph::BuildPinIndex() const
+{
+    MaterialGraphPinIndex index;
+    index.PinOwner.reserve(Nodes.size() * 3);
+    if (Nodes.size() > 1)
     {
-        const auto* link = InputLink(pin);
-        const auto* source = link ? FindPinNode(link->SourcePin) : nullptr;
-        if (source)
+        index.PinTypes.reserve(Nodes.size());
+    }
+    if (!Links.empty())
+    {
+        index.InputSource.reserve(Links.size());
+    }
+    std::unordered_map<uint64_t, uint64_t> declarations;
+    for (const auto& node : Nodes)
+    {
+        if (node.OutputPin)
         {
-            result = static_cast<Type>(
-                (std::max)(static_cast<int>(result), static_cast<int>(SourcePinType(link->SourcePin, visiting))));
+            index.PinOwner[node.OutputPin] = &node;
+        }
+        if (node.Kind == Kind::NamedRerouteDeclaration)
+        {
+            declarations[node.Id] = node.OutputPin;
+        }
+        for (size_t i = 0; i < node.SplitPins.size(); ++i)
+        {
+            index.PinOwner[node.SplitPins[i]] = &node;
+            index.PinTypes[node.SplitPins[i]] = ExtraOutputType(node, i);
+        }
+        for (const auto pin : node.InputPins)
+        {
+            index.PinOwner[pin] = &node;
         }
     }
-    visiting.pop_back();
-    return result;
+    bool fallback = false;
+    for (const auto& link : Links)
+    {
+        // 描画は最後のリンク、InputLink は最初のリンク。編集中の重複なら従来の単独解決へ。
+        if (!index.InputSource.insert_or_assign(link.TargetPin, link.SourcePin).second)
+        {
+            fallback = true;
+        }
+    }
+    // 未確定の入力を先に解決し、共有した上流も一度だけ確定する。
+    // ノードの並びはトポロジ順とは限らない。長い逆順の鎖でもコールスタックを増やさない。
+    std::vector<const MaterialGraphNode*> pending;
+    for (const auto& root : Nodes)
+    {
+        if (!root.OutputPin || index.PinTypes.contains(root.OutputPin))
+        {
+            continue;
+        }
+        const auto* node = &root;
+        for (;;)
+        {
+            const MaterialGraphNode* next = nullptr;
+            const auto linkedType = [&](const auto& sources, uint64_t id) {
+                const auto link = sources.find(id);
+                if (link == sources.end())
+                {
+                    return Type::Scalar;
+                }
+                const auto known = index.PinTypes.find(link->second);
+                if (known != index.PinTypes.end())
+                {
+                    return known->second;
+                }
+                const auto owner = index.PinOwner.find(link->second);
+                if (owner != index.PinOwner.end() && owner->second->OutputPin == link->second)
+                {
+                    next = owner->second;
+                }
+                return Type::Scalar; // 未確定なら結果を記録せず next を先に解決する
+            };
+            const auto input = [&](size_t i) {
+                return i < node->InputPins.size() ? linkedType(index.InputSource, node->InputPins[i]) : Type::Scalar;
+            };
+            const auto declaration = [&](uint64_t id) { return linkedType(declarations, id); };
+            const auto type = fallback ? ResolveOutputType(node->Id) : InferNodeType(*node, input, declaration);
+            if (next)
+            {
+                if (pending.size() + 1 >= Nodes.size())
+                {
+                    // 循環時の結果は探索の開始点に依存するため、従来の訪問判定に任せる。
+                    fallback = true;
+                    pending.clear();
+                    node = &root;
+                }
+                else
+                {
+                    pending.push_back(node);
+                    node = next;
+                }
+                continue;
+            }
+            index.PinTypes[node->OutputPin] = type;
+            if (pending.empty())
+            {
+                break;
+            }
+            node = pending.back();
+            pending.pop_back();
+        }
+    }
+    return index;
 }
 
 MaterialGraphType MaterialGraph::ResolveOutputType(uint64_t node) const
@@ -3510,27 +3633,15 @@ MaterialGraphType MaterialGraph::ResolveOutputType(uint64_t node) const
     return OutputType(node, visiting);
 }
 
-MaterialGraphType MaterialGraph::SourcePinType(uint64_t pin, std::vector<uint64_t>& visiting) const
+MaterialGraphType MaterialGraph::SourcePinType(uint64_t pin, std::vector<uint64_t>& visiting, Type missing) const
 {
     size_t index = 0;
     const auto* node = FindPinNode(pin, nullptr, &index);
     if (!node)
     {
-        return Type::Numeric;
+        return missing;
     }
-    if (index > 0 && node->Kind == Kind::CustomHLSL)
-    {
-        return node->Custom.Outputs[index - 1].Type;
-    }
-    if (index > 0 && node->Kind == Kind::FunctionCall)
-    {
-        return node->FunctionOutputs[index].Type;
-    }
-    if (index > 0)
-    {
-        return Type::Scalar; // 分割した成分
-    }
-    return OutputType(node->Id, visiting);
+    return index > 0 ? ExtraOutputType(*node, index - 1) : OutputType(node->Id, visiting);
 }
 
 int MaterialGraph::OutputComponent(uint64_t pin) const
