@@ -266,6 +266,8 @@ namespace
     ComPtr<ID3D12Resource> g_Reservoirs[2];
     UINT g_ReservoirWidth = 0, g_ReservoirHeight = 0, g_ReservoirCurrent = 0;
     bool g_ReSTIRHistoryValid = false;
+    UINT g_ReSTIRSequence = 0;
+    float g_ReSTIRTraceDistance = 0.0f;
     RadianceCache g_Cache;
     ComPtr<ID3D12PipelineState> g_SharcTrace, g_SharcTraceTelemetry, g_SharcResolve, g_SharcClear;
     bool g_SharcPipelinesTried = false;
@@ -1675,7 +1677,7 @@ bool RayReflections::Execute(ID3D12GraphicsCommandList* commands, ID3D12Resource
     const bool useOptix = denoise && Raytracing::GetSettings().RadianceDenoiser == Raytracing::DenoiserType::Optix &&
                           OptixDenoiser::IsAvailable();
     const bool useNrdRadiance = denoise && !useOptix && NrdDenoiser::IsCompiled() && guides[0] && guides[1] && guides[2];
-    constants.GiParameters = {RendererSettings::GetGiDistance(), RendererSettings::GetRealtimeGiIntensity(),
+    constants.GiParameters = {giDistance, RendererSettings::GetRealtimeGiIntensity(),
                               static_cast<float>(useNrdRadiance), static_cast<float>(emitters.size())};
     const bool lumenRequested = RendererSettings::GetLumenEnabled();
     bool sharc = RendererSettings::GetRtxgiEnabled() && EnsureSharcPipelines();
@@ -1730,9 +1732,12 @@ bool RayReflections::Execute(ID3D12GraphicsCommandList* commands, ID3D12Resource
     const UINT reservoirWidth = useNrdRadiance ? (frame.Width + 1) / 2 : frame.Width;
     const bool restir = RendererSettings::GetRealtimeGiEnabled() && !lumenRequested && RenderQuality::GetGiResamplingMode() != 0 && velocity &&
                         g_ReSTIRTemporal && g_ReSTIRSpatial && EnsureReservoirs(reservoirWidth, frame.Height);
-    if (!restir || nrdFrame.ResetHistory)
+    // カメラ履歴が進んでも GI の記録が失敗したフレームは再利用できない。
+    // 追跡距離が変わると、同じ方向でもヒットと空が入れ替わる。
+    if (!restir || nrdFrame.ResetHistory || nrdFrame.Sequence != g_ReSTIRSequence + 1u ||
+        giDistance != g_ReSTIRTraceDistance)
     {
-        g_ReSTIRHistoryValid = restir && g_ReSTIRHistoryValid && !nrdFrame.ResetHistory;
+        g_ReSTIRHistoryValid = false;
     }
     float resamplingMode = 0.0f;
     if (restir)
@@ -2344,13 +2349,16 @@ bool RayReflections::Execute(ID3D12GraphicsCommandList* commands, ID3D12Resource
                 CD3DX12_RESOURCE_BARRIER::UAV(frame.GiNoisy.Get()),
             };
             commands->ResourceBarrier(2, initialBarriers);
+            // 履歴がなければ Trace 直後の同期だけで Spatial を開始できる。
+            if (constants.ReSTIRState.x != 0u)
             {
                 RenderProfiler::ScopedEvent temporalProfile(resamplingMode > 1.5f ? "RTXDI GI Temporal" : "ReSTIR GI Temporal", commands);
                 commands->SetPipelineState(g_ReSTIRTemporal.Get());
                 commands->Dispatch((reservoirWidth + 7) / 8, (frame.Height + 7) / 8, 1);
+                temporalProfile.Finish();
+                // 時間パスが書き換えるのは現在のリザーバーのみ。
+                commands->ResourceBarrier(1, &reservoirBarrier);
             }
-            // 時間パスが書き換えるのは現在のリザーバーのみ。GiNoisy への不要な同期を省く。
-            commands->ResourceBarrier(1, &reservoirBarrier);
             {
                 RenderProfiler::ScopedEvent spatialProfile(resamplingMode > 1.5f ? "RTXDI GI Spatial" : "ReSTIR GI Spatial", commands);
                 commands->SetPipelineState(instrumented ? g_ReSTIRSpatialTelemetry.Get() : g_ReSTIRSpatial.Get());
@@ -2359,6 +2367,8 @@ bool RayReflections::Execute(ID3D12GraphicsCommandList* commands, ID3D12Resource
             // GiNoisy は直後の UAV->PSR 遷移で同期されるため、追加の UAV バリアは不要。
             // このフレームの時間リザーバーを次のフレームの履歴にする。
             g_ReservoirCurrent ^= 1u;
+            g_ReSTIRSequence = nrdFrame.Sequence;
+            g_ReSTIRTraceDistance = giDistance;
             g_ReSTIRHistoryValid = true;
         }
         if (cacheEnabled)
