@@ -70,6 +70,96 @@ static void TestDeathEventCapacity()
     assert(particles[2].EmitterId == target.Id && particles[2].Age == 0);
 }
 
+static void TestImpactAndDeathOrder()
+{
+    using namespace Niagara;
+    constexpr float dt = 1.0f / 60;
+    System system;
+    system.Emitters.resize(5);
+    auto& target = system.Emitters.back();
+    target.Id = 1;
+    auto& gravity = target.Modules.emplace_back(MakeModule(ModuleKind::Gravity));
+    gravity.Id = 2;
+    gravity.Value = {0, -3, 0, 0};
+    uint64_t id = gravity.Id;
+    for (size_t i = 0; i < 4; ++i)
+    {
+        auto& source = system.Emitters[i];
+        source.Id = ++id;
+        const auto add = [&](ModuleKind kind) -> Module& {
+            auto& module = source.Modules.emplace_back(MakeModule(kind));
+            module.Id = ++id;
+            return module;
+        };
+        add(ModuleKind::Burst).Value[0] = 1;
+        add(ModuleKind::Initialize).Secondary = {i % 2 == 0 ? dt : 2.0f, 0.1f, 0, 0};
+        auto& velocity = add(ModuleKind::Velocity);
+        velocity.Value = {float(i + 1), -2, 0, 0};
+        velocity.Secondary = {};
+        add(ModuleKind::GroundCollision);
+        auto& impact = add(ModuleKind::ImpactSplitBurst);
+        impact.Secondary = {4, 4, 0, 0};
+        impact.Value = {1, 0, 0.5f, 1};
+        add(ModuleKind::DeathEventSpawn).Secondary[0] = 4;
+    }
+
+    Runtime runtime;
+    runtime.Reset(system);
+    runtime.Advance(dt);
+    const auto& particles = runtime.Particles();
+    // All four hit the ground; 1 and 3 also expire. Survivors stay ahead of the deferred spawns.
+    assert(!runtime.Failed() && particles.size() == 8 && runtime.Dropped() == 0);
+    assert(particles[0].Id == 2 && particles[1].Id == 4);
+    assert(particles[0].ImpactSpeed == 2 && particles[1].ImpactSpeed == 2);
+    // Each impact inherits horizontal velocity, then any death event spawns with zero velocity.
+    constexpr float speeds[] = {1, 0, 2, 3, 0, 4};
+    for (size_t i = 0; i < 6; ++i)
+    {
+        const auto& spawned = particles[i + 2];
+        assert(spawned.Id == 5 + i && spawned.EmitterId == target.Id);
+        assert(spawned.Age == 0 && spawned.Velocity.x == speeds[i] && spawned.Velocity.y == 0);
+    }
+
+    runtime.Advance(dt);
+    // The survivors are moving up. A stale impact would fire again.
+    assert(!runtime.Failed() && particles.size() == 8 && runtime.Dropped() == 0);
+    assert(particles[0].ImpactSpeed == 0 && particles[1].ImpactSpeed == 0);
+    // The previously empty target must now prepare and run its update stack.
+    for (size_t i = 2; i < particles.size(); ++i)
+    {
+        assert(particles[i].Age == dt && particles[i].Velocity.y == -3.0f * dt);
+    }
+}
+
+static void TestDelayedBurst()
+{
+    using namespace Niagara;
+    constexpr float dt = 1.0f / 60;
+    System system;
+    auto& emitter = system.Emitters.emplace_back();
+    emitter.Id = 1;
+    emitter.Start = 3 * dt;
+    emitter.Modules = {MakeModule(ModuleKind::Burst), MakeModule(ModuleKind::Gravity)};
+    emitter.Modules[0].Id = 2;
+    emitter.Modules[0].Value[0] = 2;
+    emitter.Modules[1].Id = 3;
+    emitter.Modules[1].Value = {0, -3, 0, 0};
+
+    Runtime runtime;
+    runtime.Reset(system);
+    for (int step = 1; step <= 3; ++step)
+    {
+        runtime.Advance(dt);
+        assert(!runtime.Failed() && runtime.Particles().empty() && runtime.Time() == float(step) / 60);
+    }
+    runtime.Advance(dt);
+    assert(!runtime.Failed() && runtime.Dropped() == 0 && runtime.Particles().size() == 2);
+    for (const auto& particle : runtime.Particles())
+    {
+        assert(particle.Age == dt && particle.Velocity.y == -3.0f * dt);
+    }
+}
+
 static void TestRuntime()
 {
     using namespace Niagara;
@@ -147,6 +237,8 @@ int main()
 #ifdef NIAGARA_MATTER_RUNTIME_TEST
     TestRuntime();
     TestDeathEventCapacity();
+    TestImpactAndDeathOrder();
+    TestDelayedBurst();
 #endif
     using namespace Niagara::MatterSpawn;
     const auto hot = FromValues(350.0, -20.0, 0.25, 2.0, 0.5);

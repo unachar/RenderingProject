@@ -1912,6 +1912,13 @@ namespace Niagara
                 }
             }
         }
+        // Keep lifecycle graphs and spawning active, but skip simulation setup when there's nothing to update.
+        if (m_Particles.empty())
+        {
+            ++m_Step;
+            return;
+        }
+
         for (auto& particle : m_Particles)
         {
             particle.ImpactSpeed = 0;
@@ -2006,7 +2013,8 @@ namespace Niagara
             const auto& emitter = m_System.Emitters[ei];
             auto& prepared = preparedEmitters[ei];
             prepared.Active = active(emitter);
-            if (!prepared.Active || emitter.Simulation != Backend::CPU)
+            // Regular spawns have already updated the live counts for this step.
+            if (!prepared.Active || emitter.Simulation != Backend::CPU || m_LiveCounts[ei] == 0)
             {
                 continue;
             }
