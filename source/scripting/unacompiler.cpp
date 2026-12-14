@@ -4,6 +4,7 @@
 #include "unacontrolflow.h"
 #include <cmath>
 #include <memory>
+#include <optional>
 #include <string_view>
 #include <unordered_map>
 
@@ -1498,6 +1499,8 @@ namespace Una
             CompiledProgram& m_Program;
             std::vector<Diagnostic>& m_Diagnostics;
             std::unordered_map<std::string, uint16_t> m_GlobalLookup;
+            // Borrow names from the finished parse tree, not the growing bytecode table.
+            std::optional<std::unordered_map<std::string_view, int32_t>> m_FunctionLookup;
 
             std::vector<LocalVar> m_Locals;
             int m_ScopeDepth = 0;
@@ -1515,10 +1518,18 @@ namespace Una
 
             bool CompileParsed(std::vector<ParsedGlobalDecl>& globals, std::vector<ParsedFunctionDecl>& functions)
             {
+                // Blueprint graphs can generate hundreds of helpers. Keep small scripts allocation-free
+                // for lookups and discard the index when compilation ends.
+                m_Program.Functions.reserve(functions.size() + 1);
+                if (functions.size() >= 64)
+                {
+                    m_FunctionLookup.emplace().reserve(functions.size() + 1);
+                }
+
                 // 1. Register function headers first so functions and global initializers can reference any function
                 for (const auto& fn : functions)
                 {
-                    if (m_Program.FindFunction(fn.Name) >= 0)
+                    if (!RegisterFunctionName(fn.Name))
                     {
                         m_Diagnostics.push_back(
                             {fn.Line, fn.Column, false, "関数 '" + fn.Name + "' が重複して定義されています"});
@@ -1632,19 +1643,25 @@ namespace Una
                     Emit(OpCode::Return, 0, 0, 0, 1);
 
                     CompiledFunctionInfo initFn{};
-                    initFn.Name = "__init_globals";
+                    constexpr std::string_view initName = "__init_globals";
+                    initFn.Name = initName;
                     initFn.ReturnType = ValueType::Void;
                     initFn.EntryIp = initEntryIp;
                     initFn.LocalSlotCount = m_MaxLocalSlots;
                     m_Program.InitGlobalsFunctionIndex = static_cast<int32_t>(m_Program.Functions.size());
                     m_Program.Functions.push_back(std::move(initFn));
+                    if (m_FunctionLookup)
+                    {
+                        // The initializers above cannot see this function. A user declaration still wins.
+                        m_FunctionLookup->try_emplace(initName, m_Program.InitGlobalsFunctionIndex);
+                    }
                 }
 
                 // 4. Emit all user functions
                 for (size_t fnIdx = 0; fnIdx < functions.size(); ++fnIdx)
                 {
                     const auto& parsedFn = functions[fnIdx];
-                    const int32_t registeredIdx = m_Program.FindFunction(parsedFn.Name);
+                    const int32_t registeredIdx = FindFunction(parsedFn.Name);
                     if (registeredIdx < 0)
                     {
                         continue;
@@ -1688,7 +1705,7 @@ namespace Una
                 }
 
                 // 5. Cache lifecycle entry points
-                m_Program.OnStartFunctionIndex = m_Program.FindFunction("OnStart");
+                m_Program.OnStartFunctionIndex = FindFunction("OnStart");
                 if (m_Program.OnStartFunctionIndex >= 0)
                 {
                     const auto& fn = m_Program.Functions[m_Program.OnStartFunctionIndex];
@@ -1698,7 +1715,7 @@ namespace Una
                     }
                 }
 
-                m_Program.OnUpdateFunctionIndex = m_Program.FindFunction("OnUpdate");
+                m_Program.OnUpdateFunctionIndex = FindFunction("OnUpdate");
                 if (m_Program.OnUpdateFunctionIndex >= 0)
                 {
                     const auto& fn = m_Program.Functions[m_Program.OnUpdateFunctionIndex];
@@ -1717,7 +1734,7 @@ namespace Una
                     }
                 }
 
-                m_Program.OnDestroyFunctionIndex = m_Program.FindFunction("OnDestroy");
+                m_Program.OnDestroyFunctionIndex = FindFunction("OnDestroy");
                 if (m_Program.OnDestroyFunctionIndex >= 0)
                 {
                     const auto& fn = m_Program.Functions[m_Program.OnDestroyFunctionIndex];
@@ -1727,7 +1744,7 @@ namespace Una
                     }
                 }
 
-                m_Program.OnFixedUpdateFunctionIndex = m_Program.FindFunction("OnFixedUpdate");
+                m_Program.OnFixedUpdateFunctionIndex = FindFunction("OnFixedUpdate");
                 if (m_Program.OnFixedUpdateFunctionIndex >= 0)
                 {
                     const auto& fn = m_Program.Functions[m_Program.OnFixedUpdateFunctionIndex];
@@ -1763,7 +1780,7 @@ namespace Una
                 const char* name = GetContactCallbackName(callback);
                 ContactCallbackEntry& entry = m_Program.ContactCallbacks[static_cast<size_t>(callback)];
                 entry = {};
-                const int32_t functionIndex = m_Program.FindFunction(name);
+                const int32_t functionIndex = FindFunction(name);
                 if (functionIndex < 0)
                 {
                     return;
@@ -1793,6 +1810,26 @@ namespace Una
             }
 
           private:
+            bool RegisterFunctionName(const std::string& name)
+            {
+                if (!m_FunctionLookup)
+                {
+                    return m_Program.FindFunction(name) < 0;
+                }
+                const auto index = static_cast<int32_t>(m_Program.Functions.size());
+                return m_FunctionLookup->try_emplace(name, index).second;
+            }
+
+            int32_t FindFunction(const std::string& name) const
+            {
+                if (!m_FunctionLookup)
+                {
+                    return m_Program.FindFunction(name);
+                }
+                const auto it = m_FunctionLookup->find(name);
+                return it == m_FunctionLookup->end() ? -1 : it->second;
+            }
+
             bool HasErrors() const
             {
                 for (const auto& d : m_Diagnostics)
@@ -2120,7 +2157,7 @@ namespace Una
                     }
 
                     case ExprKind::UserCall: {
-                        const int32_t fnIdx = m_Program.FindFunction(expr.TextA);
+                        const int32_t fnIdx = FindFunction(expr.TextA);
                         if (fnIdx >= 0)
                         {
                             return m_Program.Functions[fnIdx].ReturnType;
@@ -3701,7 +3738,7 @@ namespace Una
                     }
 
                     case ExprKind::UserCall: {
-                        const int32_t fnIdx = m_Program.FindFunction(expr.TextA);
+                        const int32_t fnIdx = FindFunction(expr.TextA);
                         if (fnIdx < 0 && expr.TextA == "wait")
                         {
                             if (!m_InCoroutine || keepValue || expr.Arguments.size() != 1)
