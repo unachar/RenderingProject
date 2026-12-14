@@ -3665,14 +3665,17 @@ ImGuiManager::SceneLoadResult ImGuiManager::LoadSceneWithOutcome(const filesyste
     idMap.reserve(recordCount);
     vector<EntityID> fileIds;
     fileIds.reserve(recordCount);
-    for (Json::ArrayIndex i = 0; i < recordCount; ++i)
+    // JsonCpp stores array entries in a map. Walk it in order, rejecting gaps at the first missing index.
+    Json::ArrayIndex nextIndex = 0;
+    for (auto row = records.begin(), end = records.end(); row != end; ++row)
     {
-        if (!records[i].isObject())
+        const Json::ArrayIndex i = nextIndex++;
+        if (row.index() != i || !row->isObject())
         {
             AddLog("シーンファイルが不正です: entities[%u] がオブジェクトではありません", i);
             return SceneLoadResult::Rejected;
         }
-        const Json::Value& id = records[i]["id"];
+        const Json::Value& id = (*row)["id"];
         if (!id.isNull() && !id.isUInt())
         {
             AddLog("シーンファイルが不正です: entities[%u].id が不正です", i);
@@ -3690,9 +3693,9 @@ ImGuiManager::SceneLoadResult ImGuiManager::LoadSceneWithOutcome(const filesyste
     // 静的モデルのベイクを並列に先読みする（エンティティの破棄・ID の確保と並行してファイルを読む）
     {
         vector<pair<string, bool>> models;
-        for (Json::ArrayIndex i = 0; i < records.size(); ++i)
+        for (const auto& record : records)
         {
-            const Json::Value& model = records[i]["staticModel"];
+            const Json::Value& model = record["staticModel"];
             if (model.isObject() && model["path"].isString())
             {
                 models.push_back({model["path"].asString(), model.get("convert", true).asBool()});
@@ -3740,8 +3743,9 @@ ImGuiManager::SceneLoadResult ImGuiManager::LoadSceneWithOutcome(const filesyste
     // すでに復元した別のエンティティのアップロードをここで直列化しない。
     auto& mutableRecords = root["entities"]; // 読み込み用 Archive は非 const 参照を取る。JSON 木を複製しない。
     Json::ArrayIndex restored = 0;
-    for (Json::ArrayIndex i = 0; i < recordCount; ++i)
+    for (auto row = mutableRecords.begin(), end = mutableRecords.end(); row != end; ++row)
     {
+        const Json::ArrayIndex i = row.index();
         const EntityID entity = idMap.at(fileIds[i]);
         if (entity == g_kINVALID_ENTITY)
         {
@@ -3749,7 +3753,7 @@ ImGuiManager::SceneLoadResult ImGuiManager::LoadSceneWithOutcome(const filesyste
         }
         try
         {
-            RestoreLoadedEntityAfterGpuIdle(entity, mutableRecords[i], idMap);
+            RestoreLoadedEntityAfterGpuIdle(entity, *row, idMap);
             ++restored;
             continue;
         }
