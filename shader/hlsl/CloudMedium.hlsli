@@ -509,7 +509,7 @@ float CloudPhase(float cosine, float anisotropyScale)
     return CloudDualPhase(cosine, CloudLighting.x * anisotropyScale);
 }
 
-float CloudLightTransmittance(float3 position, float3 towardSun)
+float CloudLightTransmittance(float3 position, float3 towardSun, float angularDiameter = 0)
 {
     float2 intervals[4];
     uint count = CloudIntervals(position, towardSun, CloudTrace.x, intervals);
@@ -520,7 +520,11 @@ float CloudLightTransmittance(float3 position, float3 towardSun)
         [loop] for (uint sample = 0; sample < CloudQuality.y; ++sample)
         {
             float distance = intervals[interval].x + (sample + 0.5) * stepLength;
+            // 太陽円盤が雲層で覆う幅より細かい侵食ノイズを平均化する。
+            float previousFootprint = CloudSampleFootprint;
+            CloudSampleFootprint = max(previousFootprint, distance * angularDiameter);
             opticalDepth += CloudDensity(position + towardSun * distance) * stepLength;
+            CloudSampleFootprint = previousFootprint;
             if (opticalDepth * CloudShape.w > 9.21)
             {
                 return 0;
@@ -531,12 +535,12 @@ float CloudLightTransmittance(float3 position, float3 towardSun)
 }
 
 // 太陽円盤の等面積サンプル 4 個を平均する（角半径は約 0.266 度）。
-// 雲の内部と受光面で同じ入射光モデルを使う。
+static const float CloudSolarRadius = 0.00465;
 float CloudSolarTransmittance(float3 position, float3 towardSun)
 {
     float3 tangent = normalize(cross(abs(towardSun.y) < 0.99 ? float3(0, 1, 0) : float3(1, 0, 0), towardSun));
     float3 bitangent = cross(towardSun, tangent);
-    const float discOffset = 0.00465 * 0.5;
+    const float discOffset = CloudSolarRadius * 0.5;
     float transmission = 0;
     [unroll] for (uint sample = 0; sample < 4; ++sample)
     {
@@ -550,7 +554,7 @@ float CloudSolarTransmittance(float3 position, float3 towardSun)
     return transmission * 0.25;
 }
 
-// 地表（受光面）用の雲の透過率：太陽 / 月の中心方向へ 1 本だけ。
+// 月光と光芒用の簡易透過率。光源の中心方向へ 1 本だけ。
 // 円盤の 4 サンプル（角半径 0.27 度）は、雲の高さ（数 km）でも数十 m しかずれず、
 // 雲の密度の変化（数百 m 単位）に対して差が見えない。一方コストは 4 倍で、
 // ディファードライティングの全ピクセルで「4 本 × LightSteps 回」の 3D ノイズ評価になっていた。
@@ -628,7 +632,7 @@ float CloudSunVisibility(float3 position)
     {
         return 0; // 不透明な惑星が地平線より下からの太陽光を遮る。
     }
-    return CloudSurfaceTransmittance(position, towardSun);
+    return CloudLightTransmittance(position, towardSun, 2.0 * CloudSolarRadius);
 }
 #endif
 
