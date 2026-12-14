@@ -102,6 +102,58 @@ float CloudFootprintAtDistance(float2 pixelSpread, float distance)
     return pixelSpread.x * distance + pixelSpread.y;
 }
 
+// 地表のワールド Y と m / ワールド単位。手動の雲でも照明には同じ大気の座標系を使う。
+// 単位情報のない旧バッファは、消散係数を長さと取り違えず従来の照明で描く。
+bool CloudAtmosphereMapping(out float ground, out float metersPerUnit)
+{
+    ground = 0;
+    metersPerUnit = 1;
+    float2 mapping = 0;
+    if (CloudUsesSimulation())
+    {
+        if (!(CloudSimulation.z > 0 && CloudSimulationVertical.y > 0))
+        {
+            return false;
+        }
+        mapping = float2(CloudSimulationVertical.x, CloudShape.w);
+    }
+    else if (CloudSimulation.w == 0 && all(CloudOptics.zw == 0))
+    {
+        // ノイズ雲の CloudShape.w はワールド単位あたりの消散係数。上書きしない。
+        mapping = CloudOptics.xy;
+    }
+    if (!isfinite(mapping.x) || !(mapping.y >= 0.01 && mapping.y <= 1000))
+    {
+        return false;
+    }
+    ground = mapping.x;
+    metersPerUnit = mapping.y;
+    return true;
+}
+
+// Bruneton の GetTransmittanceToSun と同じく、局所地平線より上に出ている太陽円盤の面積を近似。
+// 半径 r = R+h を両辺に掛け、低空の sqrt(r² - R²) の桁落ちを避ける。
+float CloudSunDiscFraction(float altitude, float sunY)
+{
+    float h = max(altitude, 0);
+    float horizon = sqrt(h * (2 * kLutGroundRadius + h));
+    float halfWidth = 0.00465 * kLutGroundRadius;
+    float x = clamp((sunY * (kLutGroundRadius + h) + horizon) / halfWidth, -1, 1);
+    // 円弧の面積率 1/2 + (asin(x) + x sqrt(1-x²)) / π の近似。
+    // smoothstep に 5 次の補正を加え、両端の値と傾きを保ったまま最大誤差を 1% 未満にする。
+    float wing = 1 - x * x;
+    return saturate(0.5 + x * (0.5 + wing * (0.25 - 0.15 * wing)));
+}
+
+// 太陽中心の光線が地表に接する高度 R (1/cos - 1)。円盤の一部だけが見えるときも、
+// 大気の透過率は接線のすぐ上で評価し、惑星による遮蔽は円盤の面積で一度だけ掛ける。
+float CloudSolarTangentAltitude(float sunY)
+{
+    float down = max(-sunY, 0);
+    float horizontal = sqrt(max(1 - down * down, 1e-6));
+    return kLutGroundRadius * down * down / (horizontal * (1 + horizontal)) + 2.0;
+}
+
 // 1 本の視線に沿って雲を積分する。画面のレイマーチ（MarchCloud）と、反射用の全方向パノラマ
 // （CloudPanoramaPS）で共有する。
 //   origin, ray     ：視線の始点と単位方向
@@ -126,6 +178,14 @@ CloudOutput MarchCloudRay(float3 origin, float3 ray, float sceneDistance, float2
         return output;
     }
     float2 heightBounds = CloudHeightBounds();
+    float ground, metersPerUnit;
+    const bool physicalHeights = CloudAtmosphereMapping(ground, metersPerUnit);
+    float2 altitude = (heightBounds - ground) * metersPerUnit;
+    const float atmosphereHeight = kLutAtmosphereRadius - kLutGroundRadius;
+    if (physicalHeights)
+    {
+        altitude = clamp(altitude, 0, atmosphereHeight);
+    }
     float3 sunDirection = SafeNormalizeCommon(SkySunDirection.xyz, float3(0, 1, 0));
     float3 sunRadiance = 0;
     int sunIndex = CloudSunIndex();
@@ -133,12 +193,37 @@ CloudOutput MarchCloudRay(float3 origin, float3 ray, float sceneDistance, float2
     {
         sunRadiance = max(LightColors[sunIndex].rgb * LightColors[sunIndex].w, 0);
     }
+    // 大気積分はレイの両端でのみ行う。日中の月・地平線下に完全に沈んだ太陽は積分しない。
+    float2 solarAltitude = altitude;
+    const bool nearHorizon = physicalHeights && sunDirection.y < 0.00465;
+    bool sunVisible = physicalHeights || sunDirection.y > -0.02;
+    [branch] if (nearHorizon)
+    {
+        sunVisible = CloudSunDiscFraction(altitude.y, sunDirection.y) > 0;
+        solarAltitude = min(max(altitude, CloudSolarTangentAltitude(sunDirection.y)), atmosphereHeight);
+    }
+    float3 solarBottom = 0;
+    float3 solarTop = 0;
+    [branch] if (sunVisible && any(sunRadiance > 0))
+    {
+        solarBottom = sunRadiance * CelestialAtmosphereTransmission(solarAltitude.x, sunDirection);
+        solarTop = sunRadiance * CelestialAtmosphereTransmission(solarAltitude.y, sunDirection);
+    }
+    const bool sunLit = any(solarTop > 0);
     float3 moonDirection = VirtualMoonDirection();
-    float3 moonRadiance = VirtualMoonIrradiance() * CelestialAtmosphereTransmission(heightBounds.x, moonDirection);
-    float3 solarBottom = sunRadiance * CelestialAtmosphereTransmission(heightBounds.x, sunDirection);
-    float3 solarTop = sunRadiance * CelestialAtmosphereTransmission(heightBounds.y, sunDirection);
-    const bool sunLit = any(solarTop > 0) && sunDirection.y > -0.02;
-    const bool moonLit = any(moonRadiance > 0) && moonDirection.y > 0;
+    float3 moonIrradiance = VirtualMoonIrradiance();
+    float3 moonBottom = 0;
+    float3 moonTop = 0;
+    [branch] if (any(moonIrradiance > 0))
+    {
+        moonBottom = moonIrradiance * CelestialAtmosphereTransmission(altitude.x, moonDirection);
+        moonTop = moonBottom;
+        [branch] if (physicalHeights)
+        {
+            moonTop = moonIrradiance * CelestialAtmosphereTransmission(altitude.y, moonDirection);
+        }
+    }
+    const bool moonLit = any(moonTop > 0) && moonDirection.y > 0;
     float3 sunPhase = 0;
     float3 moonPhase = 0;
     [branch] if (sunLit)
@@ -155,8 +240,10 @@ CloudOutput MarchCloudRay(float3 origin, float3 ray, float sceneDistance, float2
     ambientColor = lerp(ambientColor, float3(0.12, 0.035, 0.018) * max(SkyParameters.z, 0) * 0.05, twilight);
     float3 ambient = ambientColor * CloudLighting.y;
     // 光マーチの長さ：雲の厚みに比例（数 km の全区間ではなく、自己遮蔽に効く範囲）
-    const float layerThickness = max(heightBounds.y - heightBounds.x, 1.0);
-    const float lightMarchLength = clamp(layerThickness * 0.6, 50.0, 3000.0);
+    const float unitsPerMeter = rcp(metersPerUnit);
+    const float layerThickness = max(heightBounds.y - heightBounds.x, unitsPerMeter);
+    const float lightMarchLength = clamp(layerThickness * 0.6, 50.0 * unitsPerMeter, 3000.0 * unitsPerMeter);
+    const float inverseSolarSpan = rcp(max(solarAltitude.y - solarAltitude.x, 1e-5));
     // ステップの開始位置のずらし（Interleaved Gradient Noise）。
     // 固定の IGN は斜めの縞模様がそのまま見えるので、蓄積時はフレームごとに模様を動かし（Jimenez 2014）、
     // 黄金比の加算で各ピクセルの値も一様に巡らせる。
@@ -229,7 +316,8 @@ CloudOutput MarchCloudRay(float3 origin, float3 ray, float sceneDistance, float2
             }
             emptyRun = 0;
             float heightFraction = saturate((position.y - heightBounds.x) / layerThickness);
-            float3 solarIncident = lerp(solarBottom, solarTop, heightFraction);
+            float3 solarIncident = 0;
+            float3 moonIncident = 0;
 
             // 光マーチと、位置によって変わる各オクターブの透過率だけをここで求める。
             const float3 attenuation = -extinction * float3(1.0, 0.4, 0.16);
@@ -238,11 +326,21 @@ CloudOutput MarchCloudRay(float3 origin, float3 ray, float sceneDistance, float2
             float moonLight = 0;
             [branch] if (sunLit)
             {
+                float solarFraction = heightFraction;
+                float visibleDisc = 1;
+                [branch] if (nearHorizon)
+                {
+                    float h = (position.y - ground) * metersPerUnit;
+                    solarFraction = saturate((h - solarAltitude.x) * inverseSolarSpan);
+                    visibleDisc = CloudSunDiscFraction(h, sunDirection.y);
+                }
+                solarIncident = lerp(solarBottom, solarTop, solarFraction) * visibleDisc;
                 sunDepth = CloudMarchOpticalDepth(position, sunDirection, lightMarchLength);
                 sunLight = dot(sunPhase, exp(sunDepth * attenuation));
             }
             [branch] if (moonLit)
             {
+                moonIncident = lerp(moonBottom, moonTop, heightFraction);
                 float moonDepth = CloudMarchOpticalDepth(position, moonDirection, lightMarchLength);
                 moonLight = dot(moonPhase, exp(moonDepth * attenuation));
             }
@@ -258,7 +356,7 @@ CloudOutput MarchCloudRay(float3 origin, float3 ray, float sceneDistance, float2
                 float skyVisibility = CloudSimulationSkyVisibility(position, lightMarchLength);
                 ambientSample = ambient * lerp(0.4, 1.3, skyVisibility) * lerp(0.8, 1.05, heightFraction);
             }
-            float3 lighting = (solarIncident * sunLight + moonRadiance * moonLight) * powder + ambientSample;
+            float3 lighting = (solarIncident * sunLight + moonIncident * moonLight) * powder + ambientSample;
 
             // ---- ステップ内の解析積分（散乱アルベド 1）：ステップ長が変わっても明るさが変わらない
             float tau = density * extinction * fineStep;

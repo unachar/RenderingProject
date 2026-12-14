@@ -19,6 +19,7 @@
 #include <type_traits>
 #include <unordered_map>
 #include <string>
+#include <string_view>
 #include <vector>
 #include <array>
 #include <cstring>
@@ -62,7 +63,7 @@ namespace SceneFile
         return out;
     }
 
-    inline bool DecodeBase64(const std::string& text, std::vector<uint8_t>& out)
+    inline bool DecodeBase64(std::string_view text, std::vector<uint8_t>& out)
     {
         auto value = [](char c) -> int {
             if (c >= 'A' && c <= 'Z')

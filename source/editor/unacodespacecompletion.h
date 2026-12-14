@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cctype>
 #include <string_view>
+#include <utility>
 
 namespace Una::CodeSpace
 {
@@ -82,6 +83,7 @@ namespace Una::CodeSpace
                 ++ReplaceEnd;
             }
             const std::string_view query(text.data() + ReplaceStart, cursor - ReplaceStart);
+            bool needsSort = false;
             for (size_t i = 0; i < m_Items.size(); ++i)
             {
                 const auto& item = m_Items[i];
@@ -96,12 +98,21 @@ namespace Una::CodeSpace
                     const int context = i < m_SymbolTypes.size()
                         ? (m_Expected != ValueType::Void && m_SymbolTypes[i] == m_Expected ? 0 : 1)
                         : 2;
-                    m_Matches.push_back({i, rank * 3 + context});
+                    const int score = rank * 3 + context;
+                    // Ties already have increasing indices; only a drop in score can break order.
+                    if (!needsSort && !m_Matches.empty() && m_Matches.back().Rank > score)
+                    {
+                        needsSort = true;
+                    }
+                    m_Matches.push_back({i, score});
                 }
             }
-            std::sort(m_Matches.begin(), m_Matches.end(), [](const Match& a, const Match& b) {
-                return a.Rank != b.Rank ? a.Rank < b.Rank : a.Index < b.Index;
-            });
+            if (needsSort)
+            {
+                std::sort(m_Matches.begin(), m_Matches.end(), [](const Match& a, const Match& b) {
+                    return a.Rank != b.Rank ? a.Rank < b.Rank : a.Index < b.Index;
+                });
+            }
         }
 
       private:
@@ -245,7 +256,7 @@ namespace Una::CodeSpace
                     target = tokens[i - 2].Text;
                     declaring = i >= 3 && (tokens[i - 3].Text == "auto" || Lexer::IsTypeKeyword(tokens[i - 3].Text));
                 }
-                for (const auto& sym : symbols)
+                for (auto& sym : symbols)
                 {
                     if (!sym.IsFunction && sym.Name == target)
                     {
@@ -256,8 +267,10 @@ namespace Una::CodeSpace
                         }
                     }
                     m_SymbolTypes.push_back(sym.Type);
+                    // Build the insertion before transferring the local symbol's name to its label.
+                    auto insertion = sym.IsFunction ? sym.Name + "(" : sym.Name;
                     m_Items.push_back({sym.IsFunction ? CompletionKind::Function : CompletionKind::Variable,
-                                       sym.Name, sym.IsFunction ? sym.Name + "(" : sym.Name, sym.Signature,
+                                       std::move(sym.Name), std::move(insertion), sym.Signature,
                                        sym.IsFunction ? "スクリプト内ユーザー定義関数" : "スクリプト内宣言済み変数"});
                 }
                 const auto& globals = ApiCatalog::GetGlobalCompletions();

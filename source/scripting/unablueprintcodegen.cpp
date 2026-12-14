@@ -9,6 +9,7 @@
 #include <map>
 #include <set>
 #include <sstream>
+#include <utility>
 
 // ============================================================================
 // ブループリント → UNA ソースの変換
@@ -1877,9 +1878,13 @@ namespace Una::Blueprint
             // ------------------------------------------------------------ 組み立て
             void Assemble()
             {
-                std::vector<Line> all;
-                const auto add = [&all](const std::string& text, const std::string& graph = {}, uint32_t node = 0) {
-                    all.push_back({text, graph, node});
+                // Only the header needs formatting now. Keep the existing globals and functions in place.
+                std::vector<std::string> header;
+                header.reserve(8 + m_Asset.Variables.size());
+                size_t headerBytes = 0;
+                const auto add = [&](std::string text) {
+                    headerBytes += text.size() + 1;
+                    header.push_back(std::move(text));
                 };
                 add("// ============================================================");
                 add("// UNA Blueprint から自動生成されたコードです。");
@@ -1919,26 +1924,46 @@ namespace Una::Blueprint
                 }
                 add("");
                 add("// ---- ブループリントの内部状態");
-                for (const auto& line : m_GlobalLines)
-                {
-                    all.push_back(line);
-                }
+
+                // Reserve one newline per line, including an unmapped separator before each function.
+                size_t originCount = header.size() + m_Functions.size();
+                size_t byteCount = headerBytes + m_Functions.size();
+                const auto measure = [&](const std::vector<Line>& lines) {
+                    originCount += lines.size();
+                    byteCount += lines.size();
+                    for (const auto& line : lines)
+                    {
+                        byteCount += line.Text.size();
+                    }
+                };
+                measure(m_GlobalLines);
                 for (const auto& function : m_Functions)
                 {
-                    add("");
-                    for (const auto& line : function)
-                    {
-                        all.push_back(line);
-                    }
+                    measure(function);
                 }
-                std::ostringstream code;
-                m_Out.LineOrigins.clear();
-                for (const auto& line : all)
+                m_Out.Code.reserve(byteCount);
+                m_Out.LineOrigins.reserve(originCount);
+
+                m_Out.LineOrigins.resize(header.size());
+                for (const auto& text : header)
                 {
-                    code << line.Text << "\n";
-                    m_Out.LineOrigins.push_back({line.Graph, line.Node});
+                    m_Out.Code.append(text).push_back('\n');
                 }
-                m_Out.Code = code.str();
+                // This is the last pass over generated lines. Transfer owned names to the final map.
+                const auto appendLines = [this](std::vector<Line>& lines) {
+                    for (auto& line : lines)
+                    {
+                        m_Out.Code.append(line.Text).push_back('\n');
+                        m_Out.LineOrigins.push_back({std::move(line.Graph), line.Node});
+                    }
+                };
+                appendLines(m_GlobalLines);
+                for (auto& function : m_Functions)
+                {
+                    m_Out.Code.push_back('\n');
+                    m_Out.LineOrigins.emplace_back();
+                    appendLines(function);
+                }
             }
         };
     }

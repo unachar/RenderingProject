@@ -1,7 +1,11 @@
 ﻿#pragma once
 #include "entityhierarchy.h"
 #include "transformmath.h"
+#include <array>
+#include <cstddef>
 #include <cstring>
+#include <span>
+#include <type_traits>
 
 namespace EntityHierarchy
 {
@@ -126,9 +130,11 @@ namespace EntityHierarchy
 
     // Resolve parents before children regardless of component storage order.
     // parent(id) validates transformAt(id).Parent; notify must not mutate the hierarchy.
-    template <typename TransformLookup, typename ParentLookup, typename Notify>
+    // Runtime can supply a dense lookup aligned with entities and validate the already-read parent ID.
+    template <typename TransformLookup, typename ParentLookup, typename Notify, typename DenseLookup = std::nullptr_t,
+              typename ValidateParent = std::nullptr_t>
     void UpdateTransforms(const std::vector<Entity>& entities, TransformLookup transformAt, ParentLookup parent,
-                          Notify notify)
+                          Notify notify, DenseLookup denseAt = nullptr, ValidateParent validateParent = nullptr)
     {
         using namespace DirectX;
         if (entities.empty())
@@ -156,23 +162,63 @@ namespace EntityHierarchy
                 notify(entity);
             }
         };
-        // Most scene objects have no parent; resolve roots in one pass and skip pass 2 when no child exists.
+        // Keep sparse hierarchies on the validated child list without allocating.
+        constexpr bool useDenseLookup = !std::is_same_v<DenseLookup, std::nullptr_t>;
+        std::array<Entity, useDenseLookup ? 128 : 0> children;
+        size_t childCount = 0;
         bool hasChild = false;
-        for (Entity entity : entities)
+        for (size_t index = 0; index < entities.size(); ++index)
         {
-            auto& transform = transformAt(entity);
+            const Entity entity = entities[index];
+            auto& transform = [&]() -> decltype(auto) {
+                if constexpr (useDenseLookup)
+                {
+                    return denseAt(index);
+                }
+                else
+                {
+                    return transformAt(entity);
+                }
+            }();
             // A missing link needs no registry query. Still clear stale parent frames after a restore.
             if (transform.Parent != None || transform.HasParentWorld)
             {
-                if (parent(entity) != None)
+                const bool validParent = [&]() {
+                    if constexpr (useDenseLookup)
+                    {
+                        return validateParent(transform.Parent);
+                    }
+                    else
+                    {
+                        return parent(entity) != None;
+                    }
+                }();
+                if (validParent)
                 {
                     hasChild = true;
+                    if constexpr (useDenseLookup)
+                    {
+                        if (childCount < children.size())
+                        {
+                            children[childCount] = entity;
+                            ++childCount;
+                        }
+                    }
                     continue;
                 }
                 transform.Parent = None;
                 transform.HasParentWorld = false;
             }
             refreshWorld(entity, transform);
+            if constexpr (useDenseLookup)
+            {
+                // Established storage needs only the stamp write; grow or use overflow on the original slow path.
+                if (entity < scratch.CompletedStamp.size())
+                {
+                    scratch.CompletedStamp[entity] = scratch.PassGeneration;
+                    continue;
+                }
+            }
             scratch.MarkCompleted(entity);
         }
         if (!hasChild)
@@ -221,7 +267,27 @@ namespace EntityHierarchy
             refreshWorld(entity, transform);
             scratch.MarkCompleted(entity);
         };
-        for (Entity entity : entities)
+        std::span<const Entity> worklist = entities;
+        if constexpr (useDenseLookup)
+        {
+            // If the bounded list filled, scan the original dense order.
+            if (childCount < children.size())
+            {
+                worklist = std::span(children).first(childCount);
+            }
+        }
+        const auto nextParent = [&](Entity child) {
+            if constexpr (useDenseLookup)
+            {
+                const Entity candidate = transformAt(child).Parent;
+                return validateParent(candidate) ? candidate : None;
+            }
+            else
+            {
+                return parent(child);
+            }
+        };
+        for (Entity entity : worklist)
         {
             if (scratch.IsCompleted(entity))
             {
@@ -236,7 +302,8 @@ namespace EntityHierarchy
             }
             scratch.Chain.clear();
             scratch.BeginVisit();
-            for (Entity current = entity; current != None && !scratch.IsCompleted(current); current = parent(current))
+            for (Entity current = entity; current != None && !scratch.IsCompleted(current);
+                 current = nextParent(current))
             {
                 if (!scratch.MarkVisiting(current))
                 {
@@ -249,7 +316,7 @@ namespace EntityHierarchy
             }
             for (auto it = scratch.Chain.rbegin(); it != scratch.Chain.rend(); ++it)
             {
-                resolveChild(*it, parent(*it));
+                resolveChild(*it, nextParent(*it));
             }
         }
     }

@@ -171,6 +171,36 @@ void OnCollisionEnter(Entity other) {
     checks.append((request("hover", "|Physics = AddComponent"), ("signature",), "int Physics"))
     close_source()
 
+    # Outlines and signatures need only global declarations. The same names still
+    # resolve to the local or parameter at each cursor, including after a nested block.
+    names = [f"Action{i}" for i in range(128)]
+    functions = [
+        f"void {name}(float value) {{ float local{i} = value; "
+        f"{{ int value = {i}; int nested{i} = value; int speed = value; int seen{i} = speed; }} "
+        f"float after{i} = value; }}"
+        for i, name in enumerate(names)
+    ]
+    source = "\r\n".join(["class Player {", "float speed;", *functions,
+                          "void OnStart() { Action127(speed); }", "};"])
+    open_source()
+    outline = request("documentSymbol")
+    checks += [(outline, ("names",), ["speed", *names, "OnStart"]),
+               (outline, (1, "range", "end"), position(source, "after0 = value; }|")),
+               (outline, (128, "range", "end"), position(source, "after127 = value; }|")),
+               (request("signatureHelp", "Action127(|speed)"), ("signatures", 0, "label"),
+                "void Action127(float value)"),
+               (request("hover", "nested127 = |value"), ("signature",), "int value"),
+               (request("hover", "after127 = |value"), ("signature",), "float value")]
+    definition("nested127 = |value", "int |value = 127;", "value")
+    definition("after127 = |value", "Action127(float |value)", "value")
+    # A global already has a fixed scope end, but must remain a lookup candidate
+    # after all 128 same-name locals have left their scopes.
+    definition("seen127 = |speed", "nested127 = value; int |speed = value;", "speed")
+    definition("Action127(|speed)", "float |speed;", "speed")
+    checks += [(request("hover", "seen127 = |speed"), ("signature",), "int speed"),
+               (request("hover", "Action127(|speed)"), ("signature",), "float speed")]
+    close_source()
+
     packets += [packet("shutdown", None, id="stop"), packet("exit", None)]
     stream = io.BytesIO(subprocess.check_output([server], input=b"".join(packets), timeout=30))
     results = {}
@@ -184,7 +214,7 @@ void OnCollisionEnter(Entity other) {
             assert message["params"] == {"uri": URI, "diagnostics": []}, message
         else:
             results[message["id"]] = message["result"]
-    assert notifications == 9, notifications
+    assert notifications == 11, notifications
     for index, path, expected in checks:
         actual = results[index]
         if path == ("names",):

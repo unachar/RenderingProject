@@ -63,7 +63,7 @@ namespace
         XMFLOAT4 Extent;
         XMFLOAT4 Trace;
         LayerConstants AdditionalLayers[CloudSettings::MaxLayers - 1];
-        // Mie 散乱の近似位相関数（Jendersie & d'Eon 2023）の係数：g_HG, g_D, α, w_D
+        // Simulation.w が 1/2：Mie 散乱の係数 g_HG, g_D, α, w_D。0：地表 Y、m / ワールド単位、0、0。
         XMFLOAT4 Optics;
         // 雲解像モデルの場：領域原点 X, Z（ワールド）、1 / 領域幅（ワールド）、モード（0 無効、1 敷き詰め、2 単一領域）
         XMFLOAT4 Simulation;
@@ -1170,6 +1170,13 @@ void CloudRenderer::PrepareLighting(ID3D12GraphicsCommandList* commands, UINT fr
     {
         constants.Lighting.z = 0; // パウダー効果は経験的な補正なので、物理モードでは使わない
         FillSimulationConstants(constants);
+    }
+    else if (!simulation)
+    {
+        // ノイズ雲は Mie 係数を使わない。雲の形状・消散は変えず、照明だけを大気の高度 [m] に合わせる。
+        // シミュレーションの最初の場が未到着なら従来のフォールバックを保つ。
+        const auto& atmosphere = Science::ScienceEngine::Atmosphere();
+        constants.Optics = {atmosphere.GroundWorldHeight, atmosphere.MetersPerWorldUnit, 0, 0};
     }
     FillTemporalConstants(constants, index, cloudWidth, cloudHeight);
     memcpy(g_Mapped + index * kConstantStride, &constants, sizeof(constants));

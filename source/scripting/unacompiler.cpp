@@ -2,8 +2,10 @@
 #include "unacompiler.h"
 #include "unacompilestack.h"
 #include "unacontrolflow.h"
+#include <algorithm>
 #include <cmath>
 #include <memory>
+#include <optional>
 #include <string_view>
 #include <unordered_map>
 
@@ -1498,6 +1500,9 @@ namespace Una
             CompiledProgram& m_Program;
             std::vector<Diagnostic>& m_Diagnostics;
             std::unordered_map<std::string, uint16_t> m_GlobalLookup;
+            // Borrow names from the finished parse tree, not the growing bytecode table.
+            std::optional<std::unordered_map<std::string_view, int32_t>> m_FunctionLookup;
+            std::optional<std::vector<uint32_t>> m_LiteralHashes;
 
             std::vector<LocalVar> m_Locals;
             int m_ScopeDepth = 0;
@@ -1515,10 +1520,18 @@ namespace Una
 
             bool CompileParsed(std::vector<ParsedGlobalDecl>& globals, std::vector<ParsedFunctionDecl>& functions)
             {
+                // Blueprint graphs can generate hundreds of helpers. Keep small scripts allocation-free
+                // for lookups and discard the index when compilation ends.
+                m_Program.Functions.reserve(functions.size() + 1);
+                if (functions.size() >= 64)
+                {
+                    m_FunctionLookup.emplace().reserve(functions.size() + 1);
+                }
+
                 // 1. Register function headers first so functions and global initializers can reference any function
                 for (const auto& fn : functions)
                 {
-                    if (m_Program.FindFunction(fn.Name) >= 0)
+                    if (!RegisterFunctionName(fn.Name))
                     {
                         m_Diagnostics.push_back(
                             {fn.Line, fn.Column, false, "関数 '" + fn.Name + "' が重複して定義されています"});
@@ -1620,7 +1633,7 @@ namespace Una
                         {
                             const ValueType rhsType = EmitExpression(*g.Initializer, true);
                             EmitImplicitConversion(rhsType, targetType, g.Line, g.Column,
-                                                   "グローバル変数 '" + g.Name + "' の初期化");
+                                                   "グローバル変数 '", g.Name, "' の初期化");
                         }
                         else
                         {
@@ -1632,19 +1645,25 @@ namespace Una
                     Emit(OpCode::Return, 0, 0, 0, 1);
 
                     CompiledFunctionInfo initFn{};
-                    initFn.Name = "__init_globals";
+                    constexpr std::string_view initName = "__init_globals";
+                    initFn.Name = initName;
                     initFn.ReturnType = ValueType::Void;
                     initFn.EntryIp = initEntryIp;
                     initFn.LocalSlotCount = m_MaxLocalSlots;
                     m_Program.InitGlobalsFunctionIndex = static_cast<int32_t>(m_Program.Functions.size());
                     m_Program.Functions.push_back(std::move(initFn));
+                    if (m_FunctionLookup)
+                    {
+                        // The initializers above cannot see this function. A user declaration still wins.
+                        m_FunctionLookup->try_emplace(initName, m_Program.InitGlobalsFunctionIndex);
+                    }
                 }
 
                 // 4. Emit all user functions
                 for (size_t fnIdx = 0; fnIdx < functions.size(); ++fnIdx)
                 {
                     const auto& parsedFn = functions[fnIdx];
-                    const int32_t registeredIdx = m_Program.FindFunction(parsedFn.Name);
+                    const int32_t registeredIdx = FindFunction(parsedFn.Name);
                     if (registeredIdx < 0)
                     {
                         continue;
@@ -1688,7 +1707,7 @@ namespace Una
                 }
 
                 // 5. Cache lifecycle entry points
-                m_Program.OnStartFunctionIndex = m_Program.FindFunction("OnStart");
+                m_Program.OnStartFunctionIndex = FindFunction("OnStart");
                 if (m_Program.OnStartFunctionIndex >= 0)
                 {
                     const auto& fn = m_Program.Functions[m_Program.OnStartFunctionIndex];
@@ -1698,7 +1717,7 @@ namespace Una
                     }
                 }
 
-                m_Program.OnUpdateFunctionIndex = m_Program.FindFunction("OnUpdate");
+                m_Program.OnUpdateFunctionIndex = FindFunction("OnUpdate");
                 if (m_Program.OnUpdateFunctionIndex >= 0)
                 {
                     const auto& fn = m_Program.Functions[m_Program.OnUpdateFunctionIndex];
@@ -1717,7 +1736,7 @@ namespace Una
                     }
                 }
 
-                m_Program.OnDestroyFunctionIndex = m_Program.FindFunction("OnDestroy");
+                m_Program.OnDestroyFunctionIndex = FindFunction("OnDestroy");
                 if (m_Program.OnDestroyFunctionIndex >= 0)
                 {
                     const auto& fn = m_Program.Functions[m_Program.OnDestroyFunctionIndex];
@@ -1727,7 +1746,7 @@ namespace Una
                     }
                 }
 
-                m_Program.OnFixedUpdateFunctionIndex = m_Program.FindFunction("OnFixedUpdate");
+                m_Program.OnFixedUpdateFunctionIndex = FindFunction("OnFixedUpdate");
                 if (m_Program.OnFixedUpdateFunctionIndex >= 0)
                 {
                     const auto& fn = m_Program.Functions[m_Program.OnFixedUpdateFunctionIndex];
@@ -1763,7 +1782,7 @@ namespace Una
                 const char* name = GetContactCallbackName(callback);
                 ContactCallbackEntry& entry = m_Program.ContactCallbacks[static_cast<size_t>(callback)];
                 entry = {};
-                const int32_t functionIndex = m_Program.FindFunction(name);
+                const int32_t functionIndex = FindFunction(name);
                 if (functionIndex < 0)
                 {
                     return;
@@ -1793,6 +1812,26 @@ namespace Una
             }
 
           private:
+            bool RegisterFunctionName(const std::string& name)
+            {
+                if (!m_FunctionLookup)
+                {
+                    return m_Program.FindFunction(name) < 0;
+                }
+                const auto index = static_cast<int32_t>(m_Program.Functions.size());
+                return m_FunctionLookup->try_emplace(name, index).second;
+            }
+
+            int32_t FindFunction(const std::string& name) const
+            {
+                if (!m_FunctionLookup)
+                {
+                    return m_Program.FindFunction(name);
+                }
+                const auto it = m_FunctionLookup->find(name);
+                return it == m_FunctionLookup->end() ? -1 : it->second;
+            }
+
             bool HasErrors() const
             {
                 for (const auto& d : m_Diagnostics)
@@ -1933,15 +1972,59 @@ namespace Una
 
             int32_t AddStringLiteral(const std::string& str)
             {
-                for (size_t i = 0; i < m_Program.StringLiterals.size(); ++i)
+                auto& literals = m_Program.StringLiterals;
+                constexpr size_t minPoolSize = 128;
+                constexpr size_t maxKeyBytes = 128;
+                const auto hash = [](const std::string& value) {
+                    return value.size() <= maxKeyBytes ? static_cast<uint32_t>(std::hash<std::string>{}(value)) : 0u;
+                };
+
+                // Avoid a separate allocation for small pools. For larger pools, compare compact keys first.
+                if (!m_LiteralHashes && literals.size() > minPoolSize && str.size() <= maxKeyBytes)
                 {
-                    if (m_Program.StringLiterals[i] == str)
+                    auto& hashes = m_LiteralHashes.emplace();
+                    hashes.reserve(2 * minPoolSize);
+                    for (const auto& literal : literals)
                     {
-                        return static_cast<int32_t>(i);
+                        hashes.push_back(hash(literal));
                     }
                 }
-                const int32_t index = static_cast<int32_t>(m_Program.StringLiterals.size());
-                m_Program.StringLiterals.push_back(str);
+
+                // A zero key (including long strings) uses the original scan.
+                const uint32_t key = m_LiteralHashes ? hash(str) : 0u;
+                if (key != 0)
+                {
+                    const auto begin = m_LiteralHashes->cbegin();
+                    const auto end = m_LiteralHashes->cend();
+                    auto it = begin;
+                    while ((it = std::find(it, end, key)) != end)
+                    {
+                        const auto index = static_cast<size_t>(it - begin);
+                        // The key is only a filter; collisions must never merge different strings.
+                        if (literals.at(index) == str)
+                        {
+                            return static_cast<int32_t>(index);
+                        }
+                        ++it;
+                    }
+                }
+                else
+                {
+                    for (size_t i = 0; i < literals.size(); ++i)
+                    {
+                        if (literals[i] == str)
+                        {
+                            return static_cast<int32_t>(i);
+                        }
+                    }
+                }
+                if (m_LiteralHashes)
+                {
+                    // Append even for unfiltered text so the indices always match the pool.
+                    m_LiteralHashes->push_back(key);
+                }
+                const int32_t index = static_cast<int32_t>(literals.size());
+                literals.push_back(str);
                 return index;
             }
 
@@ -2120,7 +2203,7 @@ namespace Una
                     }
 
                     case ExprKind::UserCall: {
-                        const int32_t fnIdx = m_Program.FindFunction(expr.TextA);
+                        const int32_t fnIdx = FindFunction(expr.TextA);
                         if (fnIdx >= 0)
                         {
                             return m_Program.Functions[fnIdx].ReturnType;
@@ -2224,7 +2307,8 @@ namespace Una
             }
 
             bool EmitImplicitConversion(ValueType fromType, ValueType toType, int line, int column,
-                                        const std::string& contextLabel)
+                                        std::string_view contextPrefix, std::string_view name = "",
+                                        std::string_view contextSuffix = "")
             {
                 if (fromType == toType)
                 {
@@ -2244,6 +2328,9 @@ namespace Una
                     Emit(OpCode::GetComponentEntity, static_cast<uint32_t>(toType), 0, 0, line);
                     return true;
                 }
+                // Only a failed conversion needs an owned diagnostic label.
+                std::string contextLabel(contextPrefix);
+                contextLabel.append(name).append(contextSuffix);
                 ReportError(line, column,
                             contextLabel + " で型が一致しません（期待: " + GetValueTypeName(toType) +
                                 ", 実際: " + GetValueTypeName(fromType) + "）");
@@ -2309,7 +2396,7 @@ namespace Una
                             else
                             {
                                 EmitImplicitConversion(initType, varType, stmt.Line, stmt.Column,
-                                                       "if 条件内の変数 '" + stmt.DeclaredName + "'");
+                                                       "if 条件内の変数 '", stmt.DeclaredName, "'");
                             }
                             if (varType == ValueType::Void)
                             {
@@ -2596,7 +2683,7 @@ namespace Una
                     else
                     {
                         EmitImplicitConversion(rhsType, varType, stmt.Line, stmt.Column,
-                                               "変数 '" + stmt.DeclaredName + "' の初期化");
+                                               "変数 '", stmt.DeclaredName, "' の初期化");
                     }
                 }
                 else
@@ -2946,7 +3033,7 @@ namespace Una
                     {
                         const ValueType rhsType = EmitExpression(rhs, true);
                         EmitImplicitConversion(rhsType, fieldSig->FieldType, expr.Line, expr.Column,
-                                               fieldSig->FieldName + " への代入");
+                                               "", fieldSig->FieldName, " への代入");
                     }
                     else
                     {
@@ -3701,7 +3788,7 @@ namespace Una
                     }
 
                     case ExprKind::UserCall: {
-                        const int32_t fnIdx = m_Program.FindFunction(expr.TextA);
+                        const int32_t fnIdx = FindFunction(expr.TextA);
                         if (fnIdx < 0 && expr.TextA == "wait")
                         {
                             if (!m_InCoroutine || keepValue || expr.Arguments.size() != 1)
@@ -3725,8 +3812,10 @@ namespace Una
                             break;
                         }
                         const ValueType fnReturnType = m_Program.Functions[fnIdx].ReturnType;
-                        const std::vector<ValueType> expectedParams = m_Program.Functions[fnIdx].ParameterTypes;
-                        const std::string fnName = m_Program.Functions[fnIdx].Name;
+                        // Headers stay fixed during argument emission. __init_globals is appended
+                        // only after every global initializer expression has returned.
+                        const auto& expectedParams = m_Program.Functions[fnIdx].ParameterTypes;
+                        const auto& fnName = m_Program.Functions[fnIdx].Name;
 
                         if (expr.Arguments.size() != expectedParams.size())
                         {
@@ -3742,7 +3831,7 @@ namespace Una
                             {
                                 const ValueType argType = EmitExpression(*expr.Arguments[i], true);
                                 EmitImplicitConversion(argType, expectedParams[i], expr.Line, expr.Column,
-                                                       "関数 '" + fnName + "' の引数");
+                                                       "関数 '", fnName, "' の引数");
                             }
                             else
                             {
@@ -4060,15 +4149,18 @@ namespace Una
             return currentType;
         }
 
-        void ScanActiveScopedSymbols(const std::string& source, size_t limitOffset,
-                                     std::vector<ScopedEditorSymbol>& outActive)
+        std::vector<Token> TokenizeEditorPrefix(const std::string& source, size_t limitOffset)
         {
-            outActive.clear();
             const size_t clampedOffset = (limitOffset < source.size()) ? limitOffset : source.size();
             std::vector<Token> tokens;
             std::vector<Diagnostic> ignoredDiagnostics;
             Lexer::Tokenize(source.substr(0, clampedOffset), tokens, ignoredDiagnostics, false);
+            return tokens;
+        }
 
+        void ScanActiveScopedSymbols(const std::vector<Token>& tokens, std::vector<ScopedEditorSymbol>& outActive)
+        {
+            outActive.clear();
             int braceDepth = 0;
             int parenDepth = 0;
             bool pendingHeaderScope = false;
@@ -4231,7 +4323,7 @@ namespace Una
     {
         outSymbols.clear();
         std::vector<ScopedEditorSymbol> scoped;
-        ScanActiveScopedSymbols(source, cursorByteOffset, scoped);
+        ScanActiveScopedSymbols(TokenizeEditorPrefix(source, cursorByteOffset), scoped);
         // Keep first-declaration order (completion tie-breaker), but prefer the innermost binding.
         // Views point into the finished, unchanged scoped array, never the growing output vector.
         std::unordered_map<std::string_view, size_t> variables, functions;
@@ -4260,16 +4352,14 @@ namespace Una
             return false;
         }
 
-        std::vector<ScopedEditorSymbol> scoped;
-        ScanActiveScopedSymbols(source, dotByteOffset, scoped);
-
-        std::vector<Token> tokens;
-        std::vector<Diagnostic> ignored;
-        Lexer::Tokenize(source.substr(0, dotByteOffset), tokens, ignored, false);
+        // Scope and receiver must use the same prefix, including partially typed tokens.
+        auto tokens = TokenizeEditorPrefix(source, dotByteOffset);
         if (tokens.size() < 2)
         {
             return false;
         }
+        std::vector<ScopedEditorSymbol> scoped;
+        ScanActiveScopedSymbols(tokens, scoped);
 
         // Remove trailing EOF token
         tokens.pop_back();

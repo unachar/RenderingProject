@@ -53,6 +53,10 @@
 #include <sstream>
 #include <iomanip>
 #include <algorithm>
+#include <cstddef>
+#include <span>
+#include <string_view>
+#include <type_traits>
 #include <cctype>
 #include <cmath>
 #include <unordered_set>
@@ -2680,6 +2684,31 @@ const char* ImGuiManager::GetEntityDisplayName(EntityID entity)
 // ============================================================================
 namespace
 {
+    string EncodeSceneVertices(std::span<const StaticModelVertex> vertices)
+    {
+        // .scene の頂点は位置・法線・UV・色の順に float 12 個。CPU 側の配置が変わった場合は
+        // ファイル形式を変えず、ここで各要素を明示的に詰め直すこと。
+        using V = StaticModelVertex;
+        constexpr size_t floatSize = sizeof(float);
+        static_assert(std::is_standard_layout_v<V> && std::is_trivially_copyable_v<V>);
+        static_assert(floatSize == 4 && sizeof(V) == 12 * floatSize);
+        static_assert(std::is_same_v<decltype(V::Position), XMFLOAT3> &&
+                      std::is_same_v<decltype(V::Normal), XMFLOAT3> &&
+                      std::is_same_v<decltype(V::TexCoord), XMFLOAT2> &&
+                      std::is_same_v<decltype(V::Diffuse), XMFLOAT4>);
+        static_assert(offsetof(V, Position) == 0 && offsetof(V, Normal) == 3 * floatSize &&
+                      offsetof(V, TexCoord) == 6 * floatSize && offsetof(V, Diffuse) == 8 * floatSize);
+        static_assert(sizeof(XMFLOAT2) == 2 * floatSize && offsetof(XMFLOAT2, x) == 0 &&
+                      offsetof(XMFLOAT2, y) == floatSize);
+        static_assert(sizeof(XMFLOAT3) == 3 * floatSize && offsetof(XMFLOAT3, x) == 0 &&
+                      offsetof(XMFLOAT3, y) == floatSize && offsetof(XMFLOAT3, z) == 2 * floatSize);
+        static_assert(sizeof(XMFLOAT4) == 4 * floatSize && offsetof(XMFLOAT4, x) == 0 &&
+                      offsetof(XMFLOAT4, y) == floatSize && offsetof(XMFLOAT4, z) == 2 * floatSize &&
+                      offsetof(XMFLOAT4, w) == 3 * floatSize);
+        const auto bytes = std::as_bytes(vertices);
+        return SceneFile::EncodeBase64(bytes.data(), bytes.size());
+    }
+
     template <typename T> void VisitLiveComponent(SceneFile::Archive& archive, const char* key, EntityID entity)
     {
         bool present = ComponentManager::HasComponent<T>(entity);
@@ -2751,18 +2780,7 @@ namespace
                 }
                 else if (archive.Writing() && mesh.NaniteMesh && !mesh.NaniteMesh->CpuVertices.empty())
                 {
-                    vector<float> packed;
-                    packed.reserve(mesh.NaniteMesh->CpuVertices.size() * 12);
-                    for (const auto& vertex : mesh.NaniteMesh->CpuVertices)
-                    {
-                        for (float value : {vertex.Position.x, vertex.Position.y, vertex.Position.z, vertex.Normal.x,
-                                            vertex.Normal.y, vertex.Normal.z, vertex.TexCoord.x, vertex.TexCoord.y,
-                                            vertex.Diffuse.x, vertex.Diffuse.y, vertex.Diffuse.z, vertex.Diffuse.w})
-                        {
-                            packed.push_back(value);
-                        }
-                    }
-                    string encoded = SceneFile::EncodeBase64(packed.data(), packed.size() * sizeof(float));
+                    string encoded = EncodeSceneVertices(mesh.NaniteMesh->CpuVertices);
                     archive.Object("meshVertices", [&](SceneFile::Archive& v) {
                         int floatsPerVertex = 12;
                         v("floatsPerVertex", floatsPerVertex);
@@ -3077,16 +3095,19 @@ namespace
     {
         vector<EntityID> Entities;
         unordered_map<EntityID, EntityID> FileIds;
+        unordered_map<EntityID, EntityID> Identity;
         uint64_t Hash = 0;
         size_t Next = 0;
         bool Active = false;
+        bool MapsValid = false;
+
+        void SetEntities(vector<EntityID> entities);
     };
 
     IncrementalSceneHash g_TrackingHash;
 
     // ---- 変更点の可視化（独自 QOL）：保存時点のエンティティごとの記録と、今のハッシュ
     //  参照先は EntityID のまま（恒等写像）で書き出すので、ほかのエンティティの追加・削除で差分が出ない
-    unordered_map<EntityID, EntityID> g_TrackingIdentity;
     unordered_map<EntityID, uint64_t> g_EntityHashes;   // 今の内容（変更判定の周回ごとに更新）
     unordered_map<EntityID, uint64_t> g_BaselineHashes; // 保存 / 読み込み時点
     unordered_map<EntityID, string> g_BaselineBodies;   // 保存 / 読み込み時点の記録（元に戻す / 差分の表示に使う）
@@ -3113,9 +3134,30 @@ namespace
         return identity;
     }
 
-    void CaptureChangeBaseline(const vector<EntityID>& entities)
+    void IncrementalSceneHash::SetEntities(vector<EntityID> entities)
     {
-        const auto identity = MakeIdentityMap(entities);
+        // ID の並びだけで両方の対応表が決まる。ID が再利用されても生存判定と内容の読み取りは毎回行う。
+        if (MapsValid && Entities == entities)
+        {
+            return;
+        }
+        // 再構築中にメモリ確保が失敗した場合、途中までの対応表は再利用しない。
+        MapsValid = false;
+        FileIds.clear();
+        FileIds.reserve(entities.size());
+        for (size_t i = 0; i < entities.size(); ++i)
+        {
+            FileIds[entities[i]] = static_cast<EntityID>(i);
+        }
+        Identity = MakeIdentityMap(entities);
+        Entities = std::move(entities);
+        MapsValid = true;
+    }
+
+    void CaptureChangeBaseline(const IncrementalSceneHash& tracking)
+    {
+        const auto& entities = tracking.Entities;
+        const auto& identity = tracking.Identity;
         g_BaselineHashes.clear();
         g_BaselineBodies.clear();
         g_BaselineHashes.reserve(entities.size());
@@ -3501,9 +3543,18 @@ void ImGuiManager::RebuildLoadedEntity(EntityID entity, const Json::Value& recor
         }
         else if (record.isMember("meshVertices") && record["meshVertices"]["data"].isString())
         {
+            const auto& payload = record["meshVertices"];
+            const int floatsPerVertex = payload.get("floatsPerVertex", 12).asInt();
+            // JSON が所有する文字列をこの場で復号する。途中の NUL も元の asString() と同じく長さに含める。
+            const char* first = nullptr;
+            const char* last = nullptr;
+            std::string_view encoded;
+            if (payload["data"].getString(&first, &last))
+            {
+                encoded = std::string_view(first, static_cast<size_t>(last - first));
+            }
             vector<uint8_t> bytes;
-            const int floatsPerVertex = record["meshVertices"].get("floatsPerVertex", 12).asInt();
-            if (floatsPerVertex == 12 && SceneFile::DecodeBase64(record["meshVertices"]["data"].asString(), bytes) &&
+            if (floatsPerVertex == 12 && SceneFile::DecodeBase64(encoded, bytes) &&
                 bytes.size() % (12 * sizeof(float)) == 0)
             {
                 vector<Vertex> vertices(bytes.size() / (12 * sizeof(float)));
@@ -3606,6 +3657,19 @@ ImGuiManager::SceneLoadResult ImGuiManager::LoadSceneWithOutcome(const filesyste
         AddLog("シーンのエンティティ数が上限を超えています");
         return SceneLoadResult::Rejected;
     }
+    // Validate the empty-scene flag before tearing down the current scene.
+    bool createDefaults = false;
+    if (recordCount == 0)
+    {
+        const Json::Value& scene = root;
+        const auto& flag = scene["createDefaults"];
+        if (!flag.isConvertibleTo(Json::booleanValue))
+        {
+            AddLog("シーンファイルが不正です: createDefaults を真偽値に変換できません");
+            return SceneLoadResult::Rejected;
+        }
+        createDefaults = flag.asBool();
+    }
 
     // 現在のシーンを破棄する前にエンティティ表全体を検証する。ファイル ID が重複していたり
     // 不正だったりすると参照の再割り当てが曖昧になり、従来は ModelTest の
@@ -3614,14 +3678,17 @@ ImGuiManager::SceneLoadResult ImGuiManager::LoadSceneWithOutcome(const filesyste
     idMap.reserve(recordCount);
     vector<EntityID> fileIds;
     fileIds.reserve(recordCount);
-    for (Json::ArrayIndex i = 0; i < recordCount; ++i)
+    // JsonCpp stores array entries in a map. Walk it in order, rejecting gaps at the first missing index.
+    Json::ArrayIndex nextIndex = 0;
+    for (auto row = records.begin(), end = records.end(); row != end; ++row)
     {
-        if (!records[i].isObject())
+        const Json::ArrayIndex i = nextIndex++;
+        if (row.index() != i || !row->isObject())
         {
             AddLog("シーンファイルが不正です: entities[%u] がオブジェクトではありません", i);
             return SceneLoadResult::Rejected;
         }
-        const Json::Value& id = records[i]["id"];
+        const Json::Value& id = (*row)["id"];
         if (!id.isNull() && !id.isUInt())
         {
             AddLog("シーンファイルが不正です: entities[%u].id が不正です", i);
@@ -3639,9 +3706,9 @@ ImGuiManager::SceneLoadResult ImGuiManager::LoadSceneWithOutcome(const filesyste
     // 静的モデルのベイクを並列に先読みする（エンティティの破棄・ID の確保と並行してファイルを読む）
     {
         vector<pair<string, bool>> models;
-        for (Json::ArrayIndex i = 0; i < records.size(); ++i)
+        for (const auto& record : records)
         {
-            const Json::Value& model = records[i]["staticModel"];
+            const Json::Value& model = record["staticModel"];
             if (model.isObject() && model["path"].isString())
             {
                 models.push_back({model["path"].asString(), model.get("convert", true).asBool()});
@@ -3689,8 +3756,9 @@ ImGuiManager::SceneLoadResult ImGuiManager::LoadSceneWithOutcome(const filesyste
     // すでに復元した別のエンティティのアップロードをここで直列化しない。
     auto& mutableRecords = root["entities"]; // 読み込み用 Archive は非 const 参照を取る。JSON 木を複製しない。
     Json::ArrayIndex restored = 0;
-    for (Json::ArrayIndex i = 0; i < recordCount; ++i)
+    for (auto row = mutableRecords.begin(), end = mutableRecords.end(); row != end; ++row)
     {
+        const Json::ArrayIndex i = row.index();
         const EntityID entity = idMap.at(fileIds[i]);
         if (entity == g_kINVALID_ENTITY)
         {
@@ -3698,7 +3766,7 @@ ImGuiManager::SceneLoadResult ImGuiManager::LoadSceneWithOutcome(const filesyste
         }
         try
         {
-            RestoreLoadedEntityAfterGpuIdle(entity, mutableRecords[i], idMap);
+            RestoreLoadedEntityAfterGpuIdle(entity, *row, idMap);
             ++restored;
             continue;
         }
@@ -3733,7 +3801,7 @@ ImGuiManager::SceneLoadResult ImGuiManager::LoadSceneWithOutcome(const filesyste
 
     const auto rebuilt = Clock::now();
     // アセットブラウザの「シーン作成」で作った空シーン：新規シーンと同じ既定のカメラと太陽を置く
-    if (records.size() == 0 && root.get("createDefaults", false).asBool())
+    if (createDefaults)
     {
         Camera::CreateGameCamera("Main Camera", {0.0f, 1.0f, -10.0f}, {0.0f, 1.0f, 0.0f}, XM_PIDIV4, true);
         Sun::CreateDefault();
@@ -3851,14 +3919,7 @@ void ImGuiManager::UpdateSceneTracking()
         if (starting)
         {
             // 新しい周回を始める（ComputeSceneHash と同じ順序・同じ内容）
-            tracking.Entities = CollectSceneEntities();
-            tracking.FileIds.clear();
-            tracking.FileIds.reserve(tracking.Entities.size());
-            for (size_t i = 0; i < tracking.Entities.size(); ++i)
-            {
-                tracking.FileIds[tracking.Entities[i]] = static_cast<EntityID>(i);
-            }
-            g_TrackingIdentity = MakeIdentityMap(tracking.Entities);
+            tracking.SetEntities(CollectSceneEntities());
             tracking.Hash = 1469598103934665603ull;
             SceneFile::Archive start(tracking.Hash);
             const uint64_t count = tracking.Entities.size();
@@ -3881,7 +3942,7 @@ void ImGuiManager::UpdateSceneTracking()
                     // 変更点の可視化：エンティティごとのハッシュ（基準が無い間は計算しない）
                     if (g_BaselineValid)
                     {
-                        g_EntityHashes[entity] = HashEntityStable(entity, g_TrackingIdentity);
+                        g_EntityHashes[entity] = HashEntityStable(entity, tracking.Identity);
                     }
                 }
             }
@@ -3930,7 +3991,7 @@ void ImGuiManager::UpdateSceneTracking()
                     WriteGraphicsLog("Scene tracking baseline begin: %zu entities\n", tracking.Entities.size());
                 }
                 const auto baselineStart = trace ? Clock::now() : Clock::time_point{};
-                CaptureChangeBaseline(tracking.Entities);
+                CaptureChangeBaseline(tracking);
                 lastBaselineCapture = now;
                 if (trace)
                 {
@@ -4330,13 +4391,17 @@ bool ImGuiManager::SavePrefabAsset(EntityID root, const filesystem::path& path, 
         }
     }
     Json::Value prefab;
-    Json::CharReaderBuilder reader;
     string error;
-    istringstream contents(StreamSceneJson(entities, fileIds, VisitLiveEntityThunk));
-    if (!Json::parseFromStream(reader, contents, &prefab, &error))
+    // Parse the generated bytes directly and release them before writing the prefab.
     {
-        AddLog("プレハブ作成失敗: %s", error.c_str());
-        return false;
+        Json::CharReaderBuilder builder;
+        const string contents = StreamSceneJson(entities, fileIds, VisitLiveEntityThunk);
+        std::unique_ptr<Json::CharReader> reader(builder.newCharReader());
+        if (!reader->parse(contents.data(), contents.data() + contents.size(), &prefab, &error))
+        {
+            AddLog("プレハブ作成失敗: %s", error.c_str());
+            return false;
+        }
     }
     prefab["format"] = "DX12Prefab";
     prefab["root"] = 0;

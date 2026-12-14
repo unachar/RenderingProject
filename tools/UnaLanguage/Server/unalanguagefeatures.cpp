@@ -7,6 +7,7 @@
 
 #include <cctype>
 #include <limits>
+#include <ranges>
 
 namespace UnaLanguage
 {
@@ -367,6 +368,7 @@ namespace UnaLanguage
             }
 
             std::vector<Declaration> declarations;
+            size_t resolvedPrefix = 0;
             int braceDepth = 0;
             int parenDepth = 0;
             int currentFunction = -1; // 本体を読んでいる最中の関数
@@ -412,11 +414,21 @@ namespace UnaLanguage
                             continue; // class / struct の終端
                         }
                         // この括弧で閉じるスコープの宣言は、ここまで見える
-                        for (auto& declaration : declarations)
+                        if (lookup)
                         {
-                            if (declaration.BraceDepth == braceDepth && declaration.ScopeEnd == kNoOffset)
+                            // Declarations are append-only and a resolved ScopeEnd never changes.
+                            // Skip only that prefix here; even a global in it still participates in lookup.
+                            while (resolvedPrefix < declarations.size() &&
+                                   declarations[resolvedPrefix].ScopeEnd != kNoOffset)
                             {
-                                declaration.ScopeEnd = token.StartOffset;
+                                ++resolvedPrefix;
+                            }
+                            for (auto& declaration : declarations | std::views::drop(resolvedPrefix))
+                            {
+                                if (declaration.BraceDepth == braceDepth && declaration.ScopeEnd == kNoOffset)
+                                {
+                                    declaration.ScopeEnd = token.StartOffset;
+                                }
                             }
                         }
                         --braceDepth;
@@ -434,6 +446,13 @@ namespace UnaLanguage
                         continue;
                     default:
                         break;
+                }
+
+                // Outlines and signature help only consume top-level declarations. Keep tracking
+                // delimiters above for function ranges, but don't build local or parameter records.
+                if (!lookup && (braceDepth != 0 || parenDepth != 0))
+                {
+                    continue;
                 }
 
                 // 「型名 名前」の並びだけを宣言として扱う（Input::Foo や a.b は対象外）

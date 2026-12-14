@@ -43,6 +43,7 @@ namespace
     TemporalHistory::State g_CurrentTaaState;
     bool g_TaaHistoryValid = false;
     bool g_CanReuseTaaHistory = false;
+    uint64_t g_PreUpscaleTaaHistoryGeneration = 0;
 
     struct PostProcessConstants
     {
@@ -594,14 +595,27 @@ void PostProcessPass::ApplyPostProcess(const PostProcessComponent& config, bool 
             m_CommandList->SetGraphicsRootDescriptorTable(1, GetRenderTargetSrvHandle(RenderTargetType::PostProcess));
             if (useTaa)
             {
+                const bool historyValid = g_CanReuseTaaHistory &&
+                                          g_PreUpscaleTaaHistoryGeneration == m_SceneRenderTargetGeneration;
+                // The shader can sample history even with zero weight. Use initialized input on a reset.
                 m_CommandList->SetGraphicsRootDescriptorTable(
-                    2, GetRenderTargetSrvHandle(RenderTargetType::PreUpscaleAaHistory));
+                    2, GetRenderTargetSrvHandle(historyValid ? RenderTargetType::PreUpscaleAaHistory
+                                                            : RenderTargetType::PostProcess));
                 m_CommandList->SetGraphicsRootDescriptorTable(
                     3, m_GBufferSrvHandles[static_cast<UINT>(GBufferType::DEPTH)]);
-                m_CommandList->SetGraphicsRootDescriptorTable(
-                    5, CD3DX12_GPU_DESCRIPTOR_HANDLE(m_CbvHeap->GetGPUDescriptorHandleForHeapStart(),
-                                                     RendererState::g_kVELOCITY_CALCULATION_SRV_INDEX,
-                                                     m_CbvIncrementSize));
+                if (m_RenderMode == RenderMode::DEFERRED)
+                {
+                    // This pass and the G-buffer velocity both use the internal scene extent.
+                    m_CommandList->SetGraphicsRootDescriptorTable(
+                        5, m_GBufferSrvHandles[static_cast<UINT>(GBufferType::VELOCITY)]);
+                }
+                else
+                {
+                    m_CommandList->SetGraphicsRootDescriptorTable(
+                        5, CD3DX12_GPU_DESCRIPTOR_HANDLE(m_CbvHeap->GetGPUDescriptorHandleForHeapStart(),
+                                                         RendererState::g_kVELOCITY_CALCULATION_SRV_INDEX,
+                                                         m_CbvIncrementSize));
+                }
                 m_CommandList->SetGraphicsRootDescriptorTable(
                     6, m_GBufferSrvHandles[static_cast<UINT>(GBufferType::BASE_COLOR)]);
 
@@ -613,7 +627,7 @@ void PostProcessPass::ApplyPostProcess(const PostProcessComponent& config, bool 
                 constants[16] = 0.90f;
                 constants[17] = 1.0f / max(static_cast<float>(m_SceneWidth), 1.0f);
                 constants[18] = 1.0f / max(static_cast<float>(m_SceneHeight), 1.0f);
-                constants[19] = static_cast<float>(g_CanReuseTaaHistory);
+                constants[19] = static_cast<float>(historyValid);
                 constants[20] = static_cast<float>(m_RenderMode == RenderMode::DEFERRED);
                 m_CommandList->SetGraphicsRoot32BitConstants(4, _countof(constants), constants, 0);
             }
@@ -660,6 +674,7 @@ void PostProcessPass::ApplyPostProcess(const PostProcessComponent& config, bool 
                     ++m_TaaFrameIndex;
                 }
                 g_PreviousTaaState = g_CurrentTaaState;
+                g_PreUpscaleTaaHistoryGeneration = m_SceneRenderTargetGeneration;
                 g_TaaHistoryValid = true;
             }
             else
@@ -938,8 +953,9 @@ void PostProcessPass::ApplyAntiAliasing()
     {
         return;
     }
+    const bool nativeResolution = m_SceneWidth == m_Width && m_SceneHeight == m_Height;
     const bool usesPreUpscaleAa =
-        (m_SceneWidth != m_Width || m_SceneHeight != m_Height) &&
+        !nativeResolution &&
         ResolveUpscaleMode(m_SceneWidth, m_SceneHeight, m_Width, m_Height) != UpscaleMode::Bilateral;
     if (usesPreUpscaleAa)
     {
@@ -961,7 +977,10 @@ void PostProcessPass::ApplyAntiAliasing()
         return;
     }
 
-    if (!pso)
+    // At 1:1 the pre-upscale pass never runs. Its history is a separate,
+    // same-format texture, unlike the legacy SRV of our active AA render target.
+    const bool nativeTaa = mode == AntiAliasingMode::TAA && nativeResolution;
+    if (!pso || (nativeTaa && !GetRenderTarget(RenderTargetType::PreUpscaleAaHistory)))
     {
         return;
     }
@@ -1001,17 +1020,36 @@ void PostProcessPass::ApplyAntiAliasing()
     }
     else if (mode == AntiAliasingMode::TAA)
     {
-        CD3DX12_GPU_DESCRIPTOR_HANDLE historySrv(m_CbvHeap->GetGPUDescriptorHandleForHeapStart(),
-                                                 RendererState::g_kAA_HISTORY_SRV_INDEX, m_CbvIncrementSize);
+        // Recreating the targets resets the jitter index even if dimensions and camera stay unchanged.
+        const bool historyValid = g_CanReuseTaaHistory && (!nativeTaa || m_TaaFrameIndex != 0);
+        D3D12_GPU_DESCRIPTOR_HANDLE historySrv;
+        if (nativeTaa)
+        {
+            historySrv = GetRenderTargetSrvHandle(historyValid ? RenderTargetType::PreUpscaleAaHistory
+                                                              : RenderTargetType::EditorScene);
+        }
+        else
+        {
+            historySrv = CD3DX12_GPU_DESCRIPTOR_HANDLE(m_CbvHeap->GetGPUDescriptorHandleForHeapStart(),
+                                                      RendererState::g_kAA_HISTORY_SRV_INDEX, m_CbvIncrementSize);
+        }
         m_CommandList->SetGraphicsRootDescriptorTable(2, historySrv);
 
         CD3DX12_GPU_DESCRIPTOR_HANDLE depthSrv(m_CbvHeap->GetGPUDescriptorHandleForHeapStart(),
                                                RendererState::g_kDEPTH_SRV_INDEX, m_CbvIncrementSize);
         m_CommandList->SetGraphicsRootDescriptorTable(3, depthSrv);
-        CD3DX12_GPU_DESCRIPTOR_HANDLE velocityCalculationSrv(m_CbvHeap->GetGPUDescriptorHandleForHeapStart(),
-                                                             RendererState::g_kVELOCITY_CALCULATION_SRV_INDEX,
-                                                             m_CbvIncrementSize);
-        m_CommandList->SetGraphicsRootDescriptorTable(5, velocityCalculationSrv);
+        if (nativeTaa && m_RenderMode == RenderMode::DEFERRED)
+        {
+            // The velocity pass writes current - previous UV in BA. At 1:1 its pixels match the depth taps.
+            m_CommandList->SetGraphicsRootDescriptorTable(
+                5, m_GBufferSrvHandles[static_cast<UINT>(GBufferType::VELOCITY)]);
+        }
+        else
+        {
+            m_CommandList->SetGraphicsRootDescriptorTable(
+                5, CD3DX12_GPU_DESCRIPTOR_HANDLE(m_CbvHeap->GetGPUDescriptorHandleForHeapStart(),
+                                                 RendererState::g_kVELOCITY_CALCULATION_SRV_INDEX, m_CbvIncrementSize));
+        }
         m_CommandList->SetGraphicsRootDescriptorTable(
             6, m_GBufferSrvHandles[static_cast<UINT>(GBufferType::BASE_COLOR)]);
 
@@ -1024,7 +1062,7 @@ void PostProcessPass::ApplyAntiAliasing()
         cbData[16] = 0.90f;
         cbData[17] = 1.0f / (float)m_Width;
         cbData[18] = 1.0f / (float)m_Height;
-        cbData[19] = static_cast<float>(g_CanReuseTaaHistory);
+        cbData[19] = static_cast<float>(historyValid);
         cbData[20] = static_cast<float>(m_RenderMode == RenderMode::DEFERRED);
         m_CommandList->SetGraphicsRoot32BitConstants(4, _countof(cbData), cbData, 0);
     }
@@ -1048,7 +1086,10 @@ void PostProcessPass::ApplyAntiAliasing()
         m_TaaFrameIndex++;
         g_PreviousTaaState = g_CurrentTaaState;
         g_TaaHistoryValid = true;
+    }
 
+    if (mode == AntiAliasingMode::TAA && !nativeResolution)
+    {
         D3D12_RESOURCE_BARRIER toHistoryCopyDest = CD3DX12_RESOURCE_BARRIER::Transition(
             m_AaRenderTarget.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
         m_CommandList->ResourceBarrier(1, &toHistoryCopyDest);
@@ -1071,6 +1112,16 @@ void PostProcessPass::ApplyAntiAliasing()
     }
     else
     {
+        if (nativeTaa)
+        {
+            auto* history = GetRenderTarget(RenderTargetType::PreUpscaleAaHistory).Get();
+            D3D12_RESOURCE_BARRIER copy = CD3DX12_RESOURCE_BARRIER::Transition(
+                history, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+            m_CommandList->ResourceBarrier(1, &copy);
+            m_CommandList->CopyResource(history, m_AaRenderTarget.Get());
+            std::swap(copy.Transition.StateBefore, copy.Transition.StateAfter);
+            m_CommandList->ResourceBarrier(1, &copy);
+        }
         D3D12_RESOURCE_BARRIER toAaFinalSrv = CD3DX12_RESOURCE_BARRIER::Transition(
             m_AaRenderTarget.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
         m_CommandList->ResourceBarrier(1, &toAaFinalSrv);

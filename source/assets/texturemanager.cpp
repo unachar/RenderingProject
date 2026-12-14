@@ -17,6 +17,7 @@
 #include "gpumemorybudget.h"
 #include "graphicslog.h"
 #include <atomic>
+#include <type_traits>
 
 TextureManager::TextureMap TextureManager::m_Textures;
 vector<TextureManager::TextureMap::value_type*> TextureManager::m_TexturesBySrv;
@@ -1823,17 +1824,40 @@ void TextureManager::UpdateStreaming(ID3D12GraphicsCommandList* commandList)
                                               return retired.Fence != 0 && retired.Fence <= completed;
                                           }),
                                 g_RetiredTextureHeaps.end());
-    for (auto it = g_StreamingUploads.begin(); it != g_StreamingUploads.end();)
+    static_assert(is_nothrow_move_assignable_v<StreamingUploadEntry>);
+    const auto uploadCompleted = [completed](const StreamingUploadEntry& upload) {
+        return upload.Fence != 0 && upload.Fence <= completed;
+    };
+    const auto uploadEnd = g_StreamingUploads.end();
+    auto nextPending = find_if(g_StreamingUploads.begin(), uploadEnd, uploadCompleted);
+    if (nextPending != uploadEnd)
     {
-        if (it->Fence != 0 && it->Fence <= completed)
+        for (auto upload = nextPending; upload != uploadEnd; ++upload)
         {
-            ReleaseUploadBuffer(it->Resource, it->Size, false);
-            it = g_StreamingUploads.erase(it);
+            if (!uploadCompleted(*upload))
+            {
+                if (nextPending != upload)
+                {
+                    *nextPending = move(*upload);
+                }
+                ++nextPending;
+                continue;
+            }
+
+            try
+            {
+                ReleaseUploadBuffer(upload->Resource, upload->Size, false);
+            }
+            catch (...)
+            {
+                // The gap owns nothing. Keep the failing and unexamined uploads in order.
+                g_StreamingUploads.erase(nextPending, upload);
+                throw;
+            }
+            // Release this reference before processing the next upload.
+            upload->Resource.Reset();
         }
-        else
-        {
-            ++it;
-        }
+        g_StreamingUploads.erase(nextPending, uploadEnd);
     }
     if (!commandList)
     {
@@ -2001,12 +2025,12 @@ void TextureManager::UpdateStreaming(ID3D12GraphicsCommandList* commandList)
         }
     }
     // マテリアルグラフのライブ更新：動的テクスチャへ最新のピクセルをコピーする（同じ SRV 番号のまま）
+    // Even an empty unordered_map allocates on MSVC. Only construct one for a pending batch.
+    if (unique_lock<mutex> pendingLock(g_DynamicMutex); !g_PendingDynamic.empty())
     {
         unordered_map<string, PendingDynamicPixels> updates;
-        {
-            lock_guard<mutex> dynamicLock(g_DynamicMutex);
-            updates.swap(g_PendingDynamic);
-        }
+        updates.swap(g_PendingDynamic);
+        pendingLock.unlock(); // Producers and failed-wait retries both enqueue here.
         for (auto& [baseKey, update] : updates)
         {
             for (const TextureUsage usage :
@@ -2170,10 +2194,18 @@ void TextureManager::UpdateStreaming(ID3D12GraphicsCommandList* commandList)
     }
     if (options.Enabled && g_StreamingFrame % 16 == 0)
     {
+        // Resident bytes can only decrease in this pass. A texture ineligible now cannot become
+        // eligible later, but each unmap can bring us back under budget, even midway through a texture.
+        const auto canEvict = [&](const TextureStreamingState& state) {
+            return state.MostDetailedResidentMip < state.TailFirstMip &&
+                   (stats.TextureBytes > stats.TextureBudget ||
+                    g_StreamingFrame > state.LastTouchedFrame + options.IdleTextureFrames);
+        };
         vector<TextureData*> candidates;
         for (auto& pair : m_Textures)
         {
-            if (pair.second.Streaming)
+            const auto& state = pair.second.Streaming;
+            if (state && canEvict(*state))
             {
                 candidates.push_back(&pair.second);
             }
@@ -2184,9 +2216,7 @@ void TextureManager::UpdateStreaming(ID3D12GraphicsCommandList* commandList)
         for (auto* texture : candidates)
         {
             auto& state = *texture->Streaming;
-            const bool unused = g_StreamingFrame > state.LastTouchedFrame + options.IdleTextureFrames;
-            while (state.MostDetailedResidentMip < state.TailFirstMip &&
-                   (unused || stats.TextureBytes > stats.TextureBudget))
+            while (canEvict(state))
             {
                 if (!ensureIdle())
                 {

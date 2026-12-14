@@ -96,7 +96,8 @@ float4 main(PSInputPostProcess input) : SV_TARGET
     const int2 pixel = int2(input.Position.xy);
     const float2 uv = input.TexCoord;
     const float2 textureSize = 1.0f / max(RcpFrame, 1.0e-6f);
-    const int2 maxPixel = int2(textureSize) - 1;
+    // 1 / (1 / 1920) can be 1919.99988f. Keep the last row/column in the color and depth taps.
+    const int2 maxPixel = int2(round(textureSize)) - 1;
 
     // ---- 近傍の統計（YCoCg・輝度重み付き）と、最も手前のピクセル
     const float3 currentRgb = CurrentColor.Load(int3(pixel, 0)).rgb;
@@ -121,7 +122,10 @@ float4 main(PSInputPostProcess input) : SV_TARGET
         [unroll] for (int x = -1; x <= 1; ++x)
         {
             const int2 neighbor = clamp(pixel + int2(x, y), int2(0, 0), maxPixel);
-            const float3 sampleColor = RgbToYCoCg(CurrentColor.Load(int3(neighbor, 0)).rgb);
+            // Unrolling folds this choice; preserve tap order and still test center depth.
+            const float3 sampleColor = (x == 0 && y == 0)
+                                           ? current
+                                           : RgbToYCoCg(CurrentColor.Load(int3(neighbor, 0)).rgb);
             moment1 += sampleColor;
             moment2 += sampleColor * sampleColor;
             const float depth = DepthBuffer.Load(int3(neighbor, 0));

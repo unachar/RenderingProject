@@ -7,6 +7,7 @@
 #include "modelmanager.h"
 #include "animationmodel.h"
 #include <bit>
+#include <optional>
 #include <unordered_set>
 
 size_t EngineIndex(PhysicsEngine engine)
@@ -885,63 +886,144 @@ void PhysicsSystem::CollectContactEvents()
         }
     }
 
-    map<ContactPairKey, PhysicsContactEvent> touching;
-    for (const PhysicsContact& contact : m_ContactScratch)
+    auto keyFor = [](const PhysicsContact& contact) {
+        const EntityID a = EntityFromBodyUserData(contact.UserDataA);
+        const EntityID b = EntityFromBodyUserData(contact.UserDataB);
+        return ContactPairKey{min(a, b), max(a, b), contact.IsTrigger};
+    };
+    auto snapshotFor = [](const PhysicsContact& contact, const ContactPairKey& key) {
+        PhysicsContactEvent snapshot{};
+        snapshot.EntityA = key.First;
+        snapshot.EntityB = key.Second;
+        snapshot.IsTrigger = key.IsTrigger;
+        snapshot.Point = contact.Point;
+        snapshot.Normal = contact.Normal;
+        // B -> A in canonical entity order, even if the backend reported the pair in reverse.
+        if (EntityFromBodyUserData(contact.UserDataA) != key.First)
+        {
+            snapshot.Normal = {-contact.Normal.x, -contact.Normal.y, -contact.Normal.z};
+        }
+        return snapshot;
+    };
+
+    // Prepare all allocations before changing the published pairs. Even an empty MSVC map allocates a
+    // sentinel, so create the staging map only when an actual new entity pair appears.
+    std::optional<decltype(m_TouchingPairs)> entering;
+    size_t incoming = 0;
+    bool hasStay = false;
+    for (const auto& contact : m_ContactScratch)
     {
-        const EntityID entityA = EntityFromBodyUserData(contact.UserDataA);
-        const EntityID entityB = EntityFromBodyUserData(contact.UserDataB);
-        if (entityA == entityB) // 同じモデルのボーン同士など、自分自身との接触は通知しない
+        const auto key = keyFor(contact);
+        if (key.First == key.Second)
         {
             continue;
         }
-        PhysicsContactEvent snapshot{};
-        snapshot.IsTrigger = contact.IsTrigger;
-        snapshot.Point = contact.Point;
-        // キーは小さい番号を First に並べる。法線は「B から A」なので、入れ替えたら向きも反転する
-        if (entityA < entityB)
-        {
-            snapshot.EntityA = entityA;
-            snapshot.EntityB = entityB;
-            snapshot.Normal = contact.Normal;
-        }
-        else
-        {
-            snapshot.EntityA = entityB;
-            snapshot.EntityB = entityA;
-            snapshot.Normal = {-contact.Normal.x, -contact.Normal.y, -contact.Normal.z};
-        }
-        touching.try_emplace({snapshot.EntityA, snapshot.EntityB, snapshot.IsTrigger}, snapshot);
-    }
-
-    // 2) 前の固定ステップと比べて、Enter / Stay / Exit を決める
-    constexpr size_t kMaxPendingEvents = 65536; // 誰も受け取らないときに増え続けないための上限
-    auto pushEvent = [this](PhysicsContactEvent contactEvent, PhysicsContactPhase phase) {
-        if (m_PendingContactEvents.size() >= kMaxPendingEvents)
-        {
-            return;
-        }
-        contactEvent.Phase = phase;
-        m_PendingContactEvents.push_back(contactEvent);
-    };
-    for (const auto& [key, snapshot] : touching)
-    {
         if (m_TouchingPairs.contains(key))
         {
-            pushEvent(snapshot, PhysicsContactPhase::Stay);
+            hasStay = true;
+            continue;
         }
-        else
+        if (!entering)
         {
-            pushEvent(snapshot, PhysicsContactPhase::Enter);
+            entering.emplace();
+        }
+        // Count distinct insertions here. MSVC /O2 can speculatively read size() from a disengaged optional.
+        if (entering->try_emplace(key, snapshotFor(contact, key)).second)
+        {
+            ++incoming;
         }
     }
-    for (const auto& [key, previous] : m_TouchingPairs)
+
+    // Exactly one event per key in the union, even for an Exit. Grow geometrically if nobody drains it.
+    constexpr size_t kMaxPendingEvents = 65536;
+    size_t exits = m_TouchingPairs.size();
+    const size_t required = min(kMaxPendingEvents, m_PendingContactEvents.size() + exits + incoming);
+    const size_t capacity = m_PendingContactEvents.capacity();
+    if (required > capacity)
     {
-        if (!touching.contains(key))
+        m_PendingContactEvents.reserve(min(kMaxPendingEvents, max(required, capacity + capacity / 2)));
+    }
+
+    // No callbacks or allocations below. Scripts expect sorted Enter/Stay first, then sorted Exit.
+    auto pushEvent = [this](const PhysicsContactEvent& event) {
+        if (m_PendingContactEvents.size() < kMaxPendingEvents)
         {
-            pushEvent(previous, PhysicsContactPhase::Exit);
+            m_PendingContactEvents.push_back(event);
+        }
+    };
+    if (!hasStay)
+    {
+        // Disjoint sets need neither a second lookup per sample nor a merge of two unrelated trees.
+        if (entering)
+        {
+            for (const auto& [key, snapshot] : *entering)
+            {
+                pushEvent(snapshot);
+            }
+        }
+        for (auto& [key, previous] : m_TouchingPairs)
+        {
+            previous.Phase = PhysicsContactPhase::Exit;
+            pushEvent(previous);
+        }
+        m_TouchingPairs.clear();
+        if (entering)
+        {
+            m_TouchingPairs.swap(*entering);
+        }
+        return;
+    }
+
+    // Old pairs that are not reported retain their last point for Exit.
+    for (auto& [key, snapshot] : m_TouchingPairs)
+    {
+        snapshot.Phase = PhysicsContactPhase::Exit;
+    }
+    for (const auto& contact : m_ContactScratch)
+    {
+        if (exits == 0)
+        {
+            break;
+        }
+        const auto key = keyFor(contact);
+        const auto it = m_TouchingPairs.find(key);
+        if (it != m_TouchingPairs.end() && it->second.Phase == PhysicsContactPhase::Exit)
+        {
+            // First sample wins, including contacts shared by multiple bones of the same entity.
+            it->second = snapshotFor(contact, key);
+            it->second.Phase = PhysicsContactPhase::Stay;
+            --exits;
         }
     }
-    m_TouchingPairs = move(touching);
+    if (entering)
+    {
+        // Same allocator and integral key comparator: merge only relinks existing nodes.
+        m_TouchingPairs.merge(*entering);
+    }
+
+    for (auto& [key, snapshot] : m_TouchingPairs)
+    {
+        if (snapshot.Phase != PhysicsContactPhase::Exit)
+        {
+            pushEvent(snapshot);
+            snapshot.Phase = PhysicsContactPhase::Enter; // Preserve GetTouchingPairs' unphased snapshots.
+        }
+    }
+    if (exits != 0)
+    {
+        for (auto it = m_TouchingPairs.begin(); it != m_TouchingPairs.end();)
+        {
+            if (it->second.Phase == PhysicsContactPhase::Exit)
+            {
+                pushEvent(it->second);
+                it = m_TouchingPairs.erase(it);
+            }
+            else
+            {
+                ++it;
+            }
+        }
+    }
 }
 
 void PhysicsSystem::TakeContactEvents(vector<PhysicsContactEvent>& outEvents)

@@ -251,6 +251,8 @@ bool RenderTargets::CreateSceneRenderTarget()
         return true;
     }
 
+    // Invalidate readers before releasing the old targets, including failed reallocations.
+    ++m_SceneRenderTargetGeneration;
     ReleaseGBufferResources();
     for (auto& resource : m_RenderTargetResources)
     {

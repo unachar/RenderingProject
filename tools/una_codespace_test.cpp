@@ -79,6 +79,39 @@ int main()
           "shadowing retains first slot and independent function signature");
     expect(shadow + "} zzM", "zzMark");
     check(matches.size() == 3 && matches[0].Detail == "float zzMark", "restore outer binding");
+    const std::string longName = "zzPlayerControllerVelocity";
+    const auto longShadow =
+        "AnimationModel " + longName + "; int " + longName + "(int n) {} void Edit() { float3 " + longName + "; ";
+    expect(longShadow + "int target = zzPlayer", longName);
+    check(matches.size() == 2 && matches[0].Kind == Una::CompletionKind::Function &&
+          matches[0].InsertText == longName + "(" && matches[0].Detail == "int " + longName + "(...)" &&
+          matches[1].Kind == Una::CompletionKind::Variable && matches[1].InsertText == longName &&
+          matches[1].Detail == "float3 " + longName,
+          "long function and variable retain independent insertions and details");
+    expect(longShadow + "float3 target = zzPlayer", longName);
+    check(matches.size() == 2 && matches[0].Kind == Una::CompletionKind::Variable &&
+          matches[1].InsertText == longName + "(", "expected type reorders long shadowed symbols");
+    expect(longShadow + longName, longName);
+    check(matches.size() == 1 && matches[0].Kind == Una::CompletionKind::Function,
+          "exact variable filtering keeps same-name function");
+    expect(longShadow + "} zzPlayer", longName);
+    check(matches.size() == 2 && matches[0].Detail == "AnimationModel " + longName && matches[0].InsertText == longName,
+          "outer long variable restored after shadow");
+    // A filtered-out exact match sits between the lower- and higher-priority accepted entries.
+    const std::string ranked = "float zzMon; float zzM; float3 zzMap; float3 zzMaker; float3 selected = ";
+    expect(ranked + "zzM", "zzMap");
+    check(matches.size() == 3 && matches[1].Label == "zzMaker" && matches[2].Label == "zzMon",
+          "rank expected types first without disturbing tied declarations");
+    expect(ranked + "zzM", "zzM", true);
+    check(matches.size() == 4 && matches[1].Label == "zzMap" && matches[3].Label == "zzMon",
+          "forced exact hit precedes the preferred type");
+    expect(ranked, "zzMap", true);
+    check(matches.size() >= 4 && matches[1].Label == "zzMaker" && matches[2].Label == "zzMon" &&
+          matches[3].Label == "zzM", "forced empty query keeps scope order within each type");
+    expect(ranked + "zzMak", "zzMaker");
+    check(matches.size() == 1, "single cached-context match");
+    expect(ranked + "zzMissing", "");
+    expect(ranked + "zzM", "zzMap");
     std::string many = "void OnUpdate(float dt) { ";
     for (int i = 0; i < 4096; ++i)
     {
@@ -87,6 +120,33 @@ int main()
     expect(many + "{ float3 zzItem0; zzI", "zzItem0");
     check(matches.size() == 4096 && matches[0].Detail == "float3 zzItem0" && matches[4095].Label == "zzItem4095",
           "large visible set preserves declaration order and shadowing");
+    expect(many + "float3 zzItemLast; float3 selected = zzI", "zzItemLast");
+    check(matches.size() == 4097 && matches[1].Label == "zzItem0" && matches[4096].Label == "zzItem4095",
+          "a single final rank inversion reorders even a large prefix");
+    // Receiver inference must use the text before the dot, even during incomplete edits.
+    auto receiver = [&](const std::string& prefix, Una::ValueType expected, const char* name) {
+        const auto text = prefix + ".Position; } Transform later;";
+        Una::ValueType actual = Una::ValueType::Light;
+        const bool found = Una::Compiler::InferReceiverTypeBeforeDot(text, prefix.size(), actual);
+        check(found == (expected != Una::ValueType::Void) && actual == expected, name);
+    };
+    receiver("Transform focus; { Camera focus; focus", Una::ValueType::Camera, "shadowed receiver");
+    receiver("Transform focus; { Camera focus; } focus", Una::ValueType::Transform, "restored receiver");
+    receiver("Entity other; other.GetComponent<Camera>()", Una::ValueType::Camera, "component query");
+    receiver("Transform Pick(int n) { return transform; } Pick(Math::Abs(-1))", Una::ValueType::Transform,
+             "user function with nested call");
+    receiver("int bad = 1e+; Transform hero; /* note */ hero", Una::ValueType::Transform, "earlier lexer error");
+    receiver("later", Una::ValueType::Void, "ignore declarations after cursor");
+    receiver("/* unfinished", Una::ValueType::Void, "unfinished comment");
+    receiver(many + "Transform hero; hero", Una::ValueType::Transform, "large prefix");
+    receiver(many + "/* unfinished", Una::ValueType::Void, "large incomplete prefix");
+    Una::ValueType actual = Una::ValueType::Light;
+    check(Una::Compiler::InferReceiverTypeBeforeDot(many + "self", many.size() + 4, actual) &&
+          actual == Una::ValueType::Entity, "cursor at end of text");
+    check(!Una::Compiler::InferReceiverTypeBeforeDot(many, 0, actual) && actual == Una::ValueType::Void,
+          "zero offset");
+    check(!Una::Compiler::InferReceiverTypeBeforeDot(many, std::string::npos, actual) && actual == Una::ValueType::Void,
+          "offset beyond text");
     auto completeAt = [&](const std::string& source, size_t cursor, const std::string& expected) {
         std::vector<Una::Diagnostic> diagnostics;
         std::vector<Una::Token> tokens;
