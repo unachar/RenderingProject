@@ -71,7 +71,14 @@ class RenderGraph
     ResourceHandle ImportResource(const ImportedResource& resource);
     ResourceHandle FindImportedResource(ID3D12Resource* resource) const;
 
-    void AddPass(const char* name, const SetupCallback& setup, const ExecuteCallback& execute);
+    // Capacity hints only: resources and usages are still registered in the same order.
+    void ReserveResources(size_t capacity)
+    {
+        m_Resources.reserve(capacity);
+    }
+
+    void AddPass(const char* name, const SetupCallback& setup, const ExecuteCallback& execute,
+                 size_t usageCapacity = 0);
 
     void SetLastPassQueue(Queue queue)
     {

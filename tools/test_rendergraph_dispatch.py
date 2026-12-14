@@ -16,6 +16,7 @@ MOCK = r"""
 #include <climits>
 #include <cstdlib>
 #include <new>
+#include <stdexcept>
 #include <vector>
 using namespace std;
 using UINT = unsigned;
@@ -66,8 +67,62 @@ void* operator new(size_t bytes) {
 void operator delete(void* p) noexcept { free(p); }
 void operator delete(void* p, size_t) noexcept { free(p); }
 
-int main() {
+static size_t RegisterWithHint(UINT width, size_t hint) {
+    ID3D12Resource resources[128]{};
     RenderGraph graph;
+    const auto start = allocations;
+    graph.ReserveResources(hint);
+    for (UINT i = 0; i < width; ++i) {
+        resources[i].id = i;
+        assert(graph.ImportResource({"input", &resources[i], 0, 64, true, true, i}).Index == i);
+    }
+    graph.AddPass("write", [&](auto& b) {
+        for (UINT i = 0; i < width; ++i) b.Read({i}, 8).Write({i}, 8);
+    }, [](auto* list) { assert(list->batches == 1); }, hint);
+    graph.AddPass("read", [&](auto& b) {
+        for (UINT i = 0; i < width; ++i) b.Read({i}, 8);
+    }, [](auto* list) { assert(list->batches == 2); }, hint);
+    const auto registrationAllocations = allocations - start;
+    ID3D12GraphicsCommandList list{width};
+    assert(graph.Compile() && graph.Execute(&list) && list.batches == 3);
+    return registrationAllocations;
+}
+
+int main() {
+    for (UINT width : {7u, 9u, 17u, 128u}) {
+        const auto unhinted = RegisterWithHint(width, 0);
+        const auto hinted = RegisterWithHint(width, width + 2);
+        RegisterWithHint(width, 1); // An underestimated hint does not cap the graph.
+        assert(hinted < unhinted);
+    }
+
+    // Capacity failures don't register a partial pass or invalidate an existing schedule.
+    RenderGraph graph;
+    bool executed = false;
+    graph.AddPass("old", nullptr, [&](auto*) { executed = true; });
+    assert(graph.Compile());
+    auto expectTooLarge = [&](auto reserve) {
+        bool threw = false;
+        try {
+            reserve();
+        } catch (const length_error&) {
+            threw = true;
+        }
+        executed = false;
+        assert(threw && graph.GetPassCount() == 1 && graph.GetLastError().empty());
+        assert(graph.Execute(nullptr) && executed);
+    };
+    expectTooLarge([&] { graph.ReserveResources(SIZE_MAX); });
+    expectTooLarge([&] {
+        graph.AddPass("new", [](auto&) { abort(); }, [](auto*) { abort(); }, SIZE_MAX);
+    });
+    graph.Reset();
+
+    graph.AddPass(nullptr, nullptr, nullptr, 9);
+    assert(!graph.Compile() && graph.GetLastError() == "RenderGraph pass 'Unnamed Pass' has no execute callback.");
+    graph.Reset();
+    graph.AddPass("invalid", [](auto& b) { b.Read({}); }, [](auto*) { abort(); }, 9);
+    assert(!graph.Compile() && graph.GetLastError() == "RenderGraph pass 'invalid' referenced an invalid resource.");
     ID3D12Resource resources[128]{};
     for (UINT width : {0u, 1u, 15u, 16u, 17u, 128u}) {
         graph.Reset();

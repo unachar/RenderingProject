@@ -46,6 +46,8 @@
 namespace
 {
     constexpr uint32_t OpaqueInstanceFlag = 4;
+    // These one-pass draw graphs use seven resources, plus two for Work Graphs.
+    constexpr size_t DrawGraphResourceCapacity = 9;
 
     struct FrameBuffers
     {
@@ -1090,6 +1092,7 @@ void GPUDrivenRenderer::Draw(ID3D12GraphicsCommandList* commands)
         return;
     }
     RenderGraph graph;
+    graph.ReserveResources(DrawGraphResourceCapacity);
     RenderGraph::ImportedResource input{};
     input.HasFinalState = true;
     input.InitialState = input.FinalState = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
@@ -1302,7 +1305,8 @@ void GPUDrivenRenderer::Draw(ID3D12GraphicsCommandList* commands)
                                       MaterialGraphSpecialization::PartitionCounts + segment * 4);
                 ++data.Calls;
             }
-        });
+        },
+        DrawGraphResourceCapacity);
     if (!graph.Compile() || !graph.Execute(commands))
     {
         throw runtime_error(graph.GetLastError());
@@ -1324,6 +1328,7 @@ void GPUDrivenRenderer::BuildHiZ(ID3D12GraphicsCommandList* commands)
         return;
     }
     RenderGraph graph;
+    graph.ReserveResources(DrawGraphResourceCapacity);
     const auto vertices =
         Import(graph, "Occluder Vertices", state.Vertices, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
     const auto indices = Import(graph, "Occluder Indices", state.Indices, D3D12_RESOURCE_STATE_INDEX_BUFFER);
@@ -1452,7 +1457,8 @@ void GPUDrivenRenderer::BuildHiZ(ID3D12GraphicsCommandList* commands)
             list->ExecuteIndirect(data.Signature.Get(), Frame().Commands.Capacity(), Frame().Commands.Resource(), 0,
                                   Frame().Count.Resource(), 0);
             list->OMSetRenderTargets(0, nullptr, FALSE, nullptr);
-        });
+        },
+        DrawGraphResourceCapacity);
     if (!graph.Compile() || !graph.Execute(commands))
     {
         throw runtime_error(graph.GetLastError());
