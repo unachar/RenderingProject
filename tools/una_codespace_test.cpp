@@ -87,6 +87,30 @@ int main()
     expect(many + "{ float3 zzItem0; zzI", "zzItem0");
     check(matches.size() == 4096 && matches[0].Detail == "float3 zzItem0" && matches[4095].Label == "zzItem4095",
           "large visible set preserves declaration order and shadowing");
+    // Receiver inference must use the text before the dot, even during incomplete edits.
+    auto receiver = [&](const std::string& prefix, Una::ValueType expected, const char* name) {
+        const auto text = prefix + ".Position; } Transform later;";
+        Una::ValueType actual = Una::ValueType::Light;
+        const bool found = Una::Compiler::InferReceiverTypeBeforeDot(text, prefix.size(), actual);
+        check(found == (expected != Una::ValueType::Void) && actual == expected, name);
+    };
+    receiver("Transform focus; { Camera focus; focus", Una::ValueType::Camera, "shadowed receiver");
+    receiver("Transform focus; { Camera focus; } focus", Una::ValueType::Transform, "restored receiver");
+    receiver("Entity other; other.GetComponent<Camera>()", Una::ValueType::Camera, "component query");
+    receiver("Transform Pick(int n) { return transform; } Pick(Math::Abs(-1))", Una::ValueType::Transform,
+             "user function with nested call");
+    receiver("int bad = 1e+; Transform hero; /* note */ hero", Una::ValueType::Transform, "earlier lexer error");
+    receiver("later", Una::ValueType::Void, "ignore declarations after cursor");
+    receiver("/* unfinished", Una::ValueType::Void, "unfinished comment");
+    receiver(many + "Transform hero; hero", Una::ValueType::Transform, "large prefix");
+    receiver(many + "/* unfinished", Una::ValueType::Void, "large incomplete prefix");
+    Una::ValueType actual = Una::ValueType::Light;
+    check(Una::Compiler::InferReceiverTypeBeforeDot(many + "self", many.size() + 4, actual) &&
+          actual == Una::ValueType::Entity, "cursor at end of text");
+    check(!Una::Compiler::InferReceiverTypeBeforeDot(many, 0, actual) && actual == Una::ValueType::Void,
+          "zero offset");
+    check(!Una::Compiler::InferReceiverTypeBeforeDot(many, std::string::npos, actual) && actual == Una::ValueType::Void,
+          "offset beyond text");
     auto completeAt = [&](const std::string& source, size_t cursor, const std::string& expected) {
         std::vector<Una::Diagnostic> diagnostics;
         std::vector<Una::Token> tokens;

@@ -4097,15 +4097,18 @@ namespace Una
             return currentType;
         }
 
-        void ScanActiveScopedSymbols(const std::string& source, size_t limitOffset,
-                                     std::vector<ScopedEditorSymbol>& outActive)
+        std::vector<Token> TokenizeEditorPrefix(const std::string& source, size_t limitOffset)
         {
-            outActive.clear();
             const size_t clampedOffset = (limitOffset < source.size()) ? limitOffset : source.size();
             std::vector<Token> tokens;
             std::vector<Diagnostic> ignoredDiagnostics;
             Lexer::Tokenize(source.substr(0, clampedOffset), tokens, ignoredDiagnostics, false);
+            return tokens;
+        }
 
+        void ScanActiveScopedSymbols(const std::vector<Token>& tokens, std::vector<ScopedEditorSymbol>& outActive)
+        {
+            outActive.clear();
             int braceDepth = 0;
             int parenDepth = 0;
             bool pendingHeaderScope = false;
@@ -4268,7 +4271,7 @@ namespace Una
     {
         outSymbols.clear();
         std::vector<ScopedEditorSymbol> scoped;
-        ScanActiveScopedSymbols(source, cursorByteOffset, scoped);
+        ScanActiveScopedSymbols(TokenizeEditorPrefix(source, cursorByteOffset), scoped);
         // Keep first-declaration order (completion tie-breaker), but prefer the innermost binding.
         // Views point into the finished, unchanged scoped array, never the growing output vector.
         std::unordered_map<std::string_view, size_t> variables, functions;
@@ -4297,16 +4300,14 @@ namespace Una
             return false;
         }
 
-        std::vector<ScopedEditorSymbol> scoped;
-        ScanActiveScopedSymbols(source, dotByteOffset, scoped);
-
-        std::vector<Token> tokens;
-        std::vector<Diagnostic> ignored;
-        Lexer::Tokenize(source.substr(0, dotByteOffset), tokens, ignored, false);
+        // Scope and receiver must use the same prefix, including partially typed tokens.
+        auto tokens = TokenizeEditorPrefix(source, dotByteOffset);
         if (tokens.size() < 2)
         {
             return false;
         }
+        std::vector<ScopedEditorSymbol> scoped;
+        ScanActiveScopedSymbols(tokens, scoped);
 
         // Remove trailing EOF token
         tokens.pop_back();
