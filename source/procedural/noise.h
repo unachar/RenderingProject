@@ -275,33 +275,13 @@ namespace ProcStudio
 
         inline std::array<float, 3> GradientVector(uint32_t h)
         {
-            switch (h % 12u)
-            {
-                case 0u:
-                    return {1.0f, 1.0f, 0.0f};
-                case 1u:
-                    return {-1.0f, 1.0f, 0.0f};
-                case 2u:
-                    return {1.0f, -1.0f, 0.0f};
-                case 3u:
-                    return {-1.0f, -1.0f, 0.0f};
-                case 4u:
-                    return {1.0f, 0.0f, 1.0f};
-                case 5u:
-                    return {-1.0f, 0.0f, 1.0f};
-                case 6u:
-                    return {1.0f, 0.0f, -1.0f};
-                case 7u:
-                    return {-1.0f, 0.0f, -1.0f};
-                case 8u:
-                    return {0.0f, 1.0f, 1.0f};
-                case 9u:
-                    return {0.0f, -1.0f, 1.0f};
-                case 10u:
-                    return {0.0f, 1.0f, -1.0f};
-                default:
-                    return {0.0f, -1.0f, -1.0f};
-            }
+            // GradientDot と同じ 12 方向。各格子点でハッシュによる分岐を避ける。
+            static constexpr std::array<float, 3> gradients[] = {
+                {1.0f, 1.0f, 0.0f}, {-1.0f, 1.0f, 0.0f}, {1.0f, -1.0f, 0.0f}, {-1.0f, -1.0f, 0.0f},
+                {1.0f, 0.0f, 1.0f}, {-1.0f, 0.0f, 1.0f}, {1.0f, 0.0f, -1.0f}, {-1.0f, 0.0f, -1.0f},
+                {0.0f, 1.0f, 1.0f}, {0.0f, -1.0f, 1.0f}, {0.0f, 1.0f, -1.0f}, {0.0f, -1.0f, -1.0f},
+            };
+            return gradients[h % 12u];
         }
 
         inline float GradientDot(uint32_t h, float x, float y, float z)
@@ -774,7 +754,15 @@ namespace ProcStudio
             return std::clamp(Lerp(slice0, slice1, w) * 0.95f, -1.0f, 1.0f);
         }
 
-        inline std::array<float, 3> PerlinDerivative(float x, float y, float z, uint32_t seed, int period)
+        enum class DerivativeOutput
+        {
+            XYZ,
+            X,
+            Y
+        };
+
+        template <DerivativeOutput Output>
+        inline auto EvaluatePerlinDerivative(float x, float y, float z, uint32_t seed, int period)
         {
             const int ix = static_cast<int>(std::floor(x));
             const int iy = static_cast<int>(std::floor(y));
@@ -870,18 +858,47 @@ namespace ProcStudio
                         }
                         const float weight = wx * wy * wz;
                         value += g * weight;
-                        derivative[0] += gradient[0] * weight + g * sx * wy * wz;
-                        derivative[1] += gradient[1] * weight + g * sy * wx * wz;
-                        derivative[2] += gradient[2] * weight + g * sz * wx * wy;
+                        if constexpr (Output != DerivativeOutput::Y)
+                        {
+                            derivative[0] += gradient[0] * weight + g * sx * wy * wz;
+                        }
+                        if constexpr (Output != DerivativeOutput::X)
+                        {
+                            derivative[1] += gradient[1] * weight + g * sy * wx * wz;
+                        }
+                        if constexpr (Output == DerivativeOutput::XYZ)
+                        {
+                            derivative[2] += gradient[2] * weight + g * sz * wx * wy;
+                        }
                     }
                 }
             }
 
-            if (std::abs(value * 0.95f) >= 1.0f)
+            // スカラー経路でも各ポテンシャルの飽和判定を維持する。
+            const bool clamped = std::abs(value * 0.95f) >= 1.0f;
+            if constexpr (Output == DerivativeOutput::XYZ)
             {
-                return {};
+                return clamped ? std::array<float, 3>{}
+                               : std::array<float, 3>{derivative[0] * 0.95f, derivative[1] * 0.95f, derivative[2] * 0.95f};
             }
-            return {derivative[0] * 0.95f, derivative[1] * 0.95f, derivative[2] * 0.95f};
+            else
+            {
+                constexpr int axis = Output == DerivativeOutput::X ? 0 : 1;
+                return clamped ? 0.0f : derivative[axis] * 0.95f;
+            }
+        }
+
+        inline std::array<float, 3> PerlinDerivative(float x, float y, float z, uint32_t seed, int period)
+        {
+            return EvaluatePerlinDerivative<DerivativeOutput::XYZ>(x, y, z, seed, period);
+        }
+
+        inline float CurlZ(float x, float y, float z, uint32_t seed, int period)
+        {
+            // スカラー基底は curl.z = ∂Ay/∂x − ∂Ax/∂y だけを使用。各ポテンシャルの飽和判定は残す。
+            const auto dAxDy = EvaluatePerlinDerivative<DerivativeOutput::Y>(x, y, z, seed, period);
+            const auto dAyDx = EvaluatePerlinDerivative<DerivativeOutput::X>(x, y, z, seed ^ 0x68bc21ebu, period);
+            return dAyDx - dAxDy;
         }
 
         inline std::array<float, 3> CurlVector(float x, float y, float z, uint32_t seed, int period)
@@ -1138,8 +1155,8 @@ namespace ProcStudio
                 return NoiseDetail::KernelNoise(basis, x, y, z, seed, period, direction, anisotropy, kernelFrequency,
                                                 phase);
             case Basis::Curl: {
-                const auto curl = NoiseDetail::CurlVector(x, y, z, seed, period);
-                return curl[2] / (1.0f + std::fabs(curl[2]));
+                const float curlZ = NoiseDetail::CurlZ(x, y, z, seed, period);
+                return curlZ / (1.0f + std::fabs(curlZ));
             }
             case Basis::ValueGradient:
                 return 0.5f *
