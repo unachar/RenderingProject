@@ -238,7 +238,7 @@ bool OcclusionCullCached(float4 sphere, InstanceCullCache cache)
     {
         return false;
     }
-    // 投影矩形サイズから開始 mip を O(1) で推定し、GetDimensions の反復呼び出しを最小限に抑える。
+    // 投影矩形から開始 mip を推定し、全体が 2x2 テクセルに収まるまで粗くする。
     const float2 rectPixels = (maximum - minimum) * HiZSize;
     const float maxExtent = max(rectPixels.x, rectPixels.y);
     uint startMip = maxExtent > 1.0f ? min((uint)ceil(log2(maxExtent)), max(HiZMips, 1u) - 1u) : 0u;
@@ -246,17 +246,18 @@ bool OcclusionCullCached(float4 sphere, InstanceCullCache cache)
     {
         --startMip;
     }
-    uint width = 0u;
-    uint height = 0u;
-    uint mips = 0u;
+    // t9 は mip 0 からの全段 SRV。OcclusionCulling::BuildPyramid と同じく、
+    // 奇数辺は切り捨て、先に 1 になった辺はそのまま維持する。
+    const uint2 baseSize = (uint2)HiZSize;
     uint mip = startMip;
     uint2 first = 0u;
     uint2 last = 0u;
     [loop] for (; mip < HiZMips; ++mip)
     {
-        HiZ.GetDimensions(mip, width, height, mips);
-        first = min((uint2)floor(minimum * float2(width, height)), uint2(width - 1u, height - 1u));
-        last = min((uint2)floor(maximum * float2(width, height)), uint2(width - 1u, height - 1u));
+        const uint2 size = max(baseSize >> mip, 1u);
+        // 画面内の非負 UV のみなので、整数変換の切り捨てが floor と一致する。
+        first = min((uint2)(minimum * float2(size)), size - 1u);
+        last = min((uint2)(maximum * float2(size)), size - 1u);
         if (all(last - first <= 1u))
         {
             break;
@@ -266,20 +267,22 @@ bool OcclusionCullCached(float4 sphere, InstanceCullCache cache)
     {
         return false;
     }
-    float farthest = 1.0f;
+    // reverse-Z: 1 テクセルでも手前を覆わないなら、残りの最小値を調べても棄却できない。
+    // 比較式は従来の min(1, 全深度) - bias のまま、境界で加算側の丸めに変えない。
+    const float bias = max(Bias, 0.0f);
     [loop] for (uint y = first.y; y <= last.y; ++y)
     {
         [loop] for (uint x = first.x; x <= last.x; ++x)
         {
-            float depth = HiZ.Load(int3(x, y, mip));
-            if (!isfinite(depth))
+            const float depth = HiZ.Load(int3(x, y, mip));
+            const bool occludes = nearest < min(depth, 1.0f) - bias;
+            if (!isfinite(depth) || !occludes)
             {
                 return false;
             }
-            farthest = min(farthest, depth);
         }
     }
-    return nearest < farthest - max(Bias, 0.0f);
+    return true;
 }
 
 bool OcclusionCull(float4 sphere, GPUInstanceData instance)
