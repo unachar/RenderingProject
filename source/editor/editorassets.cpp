@@ -947,8 +947,10 @@ void ImGuiManager::DrawAssetBrowserWindow()
         }
     }
 
-    const auto browserHandle = [&](const filesystem::path& path, AssetType type) {
-        auto [found, inserted] = browserHandles.try_emplace(PathToUtf8(path), 0);
+    const auto browserHandle = [&](const filesystem::path& path, AssetType type, const string* listedKey = nullptr) {
+        // 一覧のキーは Scan 済みの汎用 UTF-8 パス。選択パスの単独要求だけはその場で変換する。
+        auto [found, inserted] = listedKey ? browserHandles.try_emplace(*listedKey, 0)
+                                           : browserHandles.try_emplace(PathToUtf8(path), 0);
         if (inserted)
         {
             string error;
@@ -962,7 +964,7 @@ void ImGuiManager::DrawAssetBrowserWindow()
                     m_AssetBrowserRescan = true;
                     return AssetHandle{0};
                 }
-                AddLog("アセットの登録に失敗: %s (%s)", PathToUtf8(path).c_str(), error.c_str());
+                AddLog("アセットの登録に失敗: %s (%s)", found->first.c_str(), error.c_str());
             }
         }
         return found->second;
@@ -1254,16 +1256,8 @@ void ImGuiManager::DrawAssetBrowserWindow()
                     const filesystem::path& path = entries[i].path();
                     const bool isDir = entries[i].IsDirectory;
                     const string& fileName = entries[i].Name;
-                    string displayName;
-                    if (fileName.empty())
-                    {
-                        displayName = PathToUtf8(path);
-                    }
-                    else
-                    {
-                        displayName = fileName;
-                    }
                     const string& itemId = entries[i].Key;
+                    const string& displayName = fileName.empty() ? itemId : fileName;
 
                     const bool selected = IsAssetSelected(path);
 
@@ -1303,7 +1297,7 @@ void ImGuiManager::DrawAssetBrowserWindow()
                         const auto type = AssetRegistry::Classify(path);
                         if (type != AssetType::Unknown)
                         {
-                            const auto handle = browserHandle(path, type);
+                            const auto handle = browserHandle(path, type, &itemId);
                             thumbnail = AssetThumbnailManager::Request(handle, selected ? ThumbnailPriority::Selected
                                                                                         : ThumbnailPriority::Visible);
                         }
