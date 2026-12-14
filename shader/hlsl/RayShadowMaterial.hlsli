@@ -56,15 +56,23 @@ Texture2D<float4> RayShadowTextures[16384] : register(t0, space14);
 #define RSM_TEXTURES RayShadowTextures
 #endif
 
-uint RayShadowIndex(uint instance, uint index, uint4 layout)
+// 三角形ごとに一度だけ索引形式を判定する。16bit 索引は先頭が上位半ワードでも常に 2 ワードに収まる。
+uint3 RayShadowTriangleIndices(uint instance, uint primitive, uint4 layout)
 {
-    if (layout.y == 0)
+    const uint first = primitive * 3u;
+    if (layout.y == 0u)
     {
-        return index;
+        return first + uint3(0u, 1u, 2u);
     }
-    uint address = layout.w + index * (layout.y == 16 ? 2 : 4);
-    uint word = RSM_INDICES[NonUniformResourceIndex(instance)].Load(address & ~3u);
-    return layout.y == 16 ? ((word >> ((address & 2u) * 8u)) & 65535u) : word;
+    if (layout.y == 16u)
+    {
+        const uint address = layout.w + first * 2u;
+        const uint lo = RSM_INDICES[NonUniformResourceIndex(instance)].Load(address & ~3u);
+        const uint hi = RSM_INDICES[NonUniformResourceIndex(instance)].Load((address & ~3u) + 4u);
+        return (address & 2u) == 0u ? uint3(lo & 65535u, lo >> 16u, hi & 65535u)
+                                    : uint3(lo >> 16u, hi & 65535u, hi >> 16u);
+    }
+    return RSM_INDICES[NonUniformResourceIndex(instance)].Load3((layout.w + first * 4u) & ~3u);
 }
 
 // ベーステクスチャ（RGBA）。影はシャドウマップ相当の解像度で足りるので、1024 texel 程度の mip を点サンプルする
@@ -126,20 +134,30 @@ bool RayShadowEvaluateCandidate(uint instance, uint geometryIndex, uint primitiv
     {
         return false;
     }
-    const float3 weights = float3(1.0f - bary.x - bary.y, bary.x, bary.y);
+    // アルファテストには法線は不要。テクスチャがなければ UV も使わない。
+    const bool needNormal = mode == RAY_SHADOW_MODE_TRANSMITTANCE && layout.x >= 24;
+    const bool needUv = flags.y != 0u && layout.x >= 32;
     float2 uv = 0.0f;
     float3 objectNormal = 0.0f;
-    [unroll] for (uint corner = 0; corner < 3; ++corner)
+    [branch] if (needNormal || needUv)
     {
-        const uint index = RayShadowIndex(instance, primitive * 3 + corner, layout);
-        const uint offset = layout.z + index * layout.x;
-        if (layout.x >= 24)
+        const float3 weights = float3(1.0f - bary.x - bary.y, bary.x, bary.y);
+        const uint3 offsets = layout.z + RayShadowTriangleIndices(instance, primitive, layout) * layout.x;
+        if (needNormal)
         {
-            objectNormal += asfloat(RSM_VERTICES[NonUniformResourceIndex(instance)].Load3(offset + 12)) * weights[corner];
+            [unroll] for (uint corner = 0; corner < 3; ++corner)
+            {
+                objectNormal += asfloat(RSM_VERTICES[NonUniformResourceIndex(instance)].Load3(offsets[corner] + 12)) *
+                                weights[corner];
+            }
         }
-        if (layout.x >= 32)
+        if (needUv)
         {
-            uv += asfloat(RSM_VERTICES[NonUniformResourceIndex(instance)].Load2(offset + 24)) * weights[corner];
+            [unroll] for (uint corner = 0; corner < 3; ++corner)
+            {
+                uv += asfloat(RSM_VERTICES[NonUniformResourceIndex(instance)].Load2(offsets[corner] + 24)) *
+                      weights[corner];
+            }
         }
     }
 
