@@ -1607,9 +1607,72 @@ namespace Una::Blueprint
                     break;
             }
         }
+
+        // 読み込み・Undo では保存時のピンをそのまま使うことが多い。両端の型を一度だけ確認する。
+        // 欠損・型違いはここでは直さず、従来どおり各ノードの再構築順に判定する。
+        bool VerifyLinks(const Graph& graph)
+        {
+            // 小規模なら直接走査。大きなグラフでも最大 ID や未接続ノード数に比例する領域を使わない。
+            struct Endpoint
+            {
+                uint32_t Id;
+                const Pin* Value = nullptr;
+            };
+            std::vector<Endpoint> endpoints;
+            const auto endpoint = [&](uint32_t id) -> Endpoint* {
+                auto it = std::ranges::lower_bound(endpoints, id, {}, &Endpoint::Id);
+                return it != endpoints.end() && it->Id == id ? &*it : nullptr;
+            };
+            if (graph.Links.size() >= 32)
+            {
+                endpoints.reserve(2 * graph.Links.size());
+                for (const auto& link : graph.Links)
+                {
+                    endpoints.push_back({link.From});
+                    endpoints.push_back({link.To});
+                }
+                std::ranges::sort(endpoints, {}, &Endpoint::Id);
+                for (const auto& node : graph.Nodes)
+                {
+                    for (const auto* pins : {&node.Inputs, &node.Outputs})
+                    {
+                        for (const auto& pin : *pins)
+                        {
+                            if (pin.Id < endpoints.front().Id || pin.Id > endpoints.back().Id)
+                            {
+                                continue;
+                            }
+                            if (Endpoint* entry = endpoint(pin.Id); entry && !entry->Value)
+                            {
+                                entry->Value = &pin; // FindPinOwner と同じく、重複 ID は最初のピンを使う
+                            }
+                        }
+                    }
+                }
+            }
+            const auto findPin = [&](uint32_t id) {
+                if (const Endpoint* entry = endpoint(id))
+                {
+                    return entry->Value;
+                }
+                const Pin* pin = nullptr;
+                graph.FindPinOwner(id, &pin);
+                return pin;
+            };
+            for (const auto& link : graph.Links)
+            {
+                const Pin* from = findPin(link.From);
+                const Pin* to = findPin(link.To);
+                if (!from || !to || !CanConvert(from->Type, to->Type))
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
     }
 
-    void ReconstructNode(Asset& asset, Graph& graph, Node& node)
+    static void ReconstructNodeImpl(Asset& asset, Graph& graph, Node& node, bool& linksVerified)
     {
         std::vector<PinSpec> inputs;
         std::vector<PinSpec> outputs;
@@ -1628,6 +1691,7 @@ namespace Una::Blueprint
             if (position.Id == node.Inputs[1].Id)
             {
                 position.Id = asset.AllocateId(); // 旧エディターで再保存して ID が重なった場合
+                linksVerified = false;
             }
         }
 
@@ -1657,18 +1721,31 @@ namespace Una::Blueprint
                 }
                 rebuilt.push_back(std::move(pin));
             }
-            // なくなったピンのリンクを外す
-            for (const auto& old : pins)
+            // ピンの並び・ID・型が変わったら、このノード以降は通常のリンク検証に戻す。
+            if (linksVerified)
             {
-                if (std::none_of(rebuilt.begin(), rebuilt.end(), [&](const Pin& p) { return p.Id == old.Id; }))
+                linksVerified = std::equal(pins.begin(), pins.end(), rebuilt.begin(), rebuilt.end(),
+                                           [](const Pin& a, const Pin& b) { return a.Id == b.Id && a.Type == b.Type; });
+            }
+            if (!linksVerified)
+            {
+                // なくなったピンのリンクを外す
+                for (const auto& old : pins)
                 {
-                    graph.RemoveLinksOfPin(old.Id);
+                    if (std::none_of(rebuilt.begin(), rebuilt.end(), [&](const Pin& p) { return p.Id == old.Id; }))
+                    {
+                        graph.RemoveLinksOfPin(old.Id);
+                    }
                 }
             }
             pins = std::move(rebuilt);
         };
         rebuild(node.Inputs, inputs, true);
         rebuild(node.Outputs, outputs, false);
+        if (linksVerified)
+        {
+            return;
+        }
 
         // 型が合わなくなったリンクを外す
         std::vector<uint32_t> invalid;
@@ -1695,13 +1772,20 @@ namespace Una::Blueprint
                           graph.Links.end());
     }
 
+    void ReconstructNode(Asset& asset, Graph& graph, Node& node)
+    {
+        bool linksVerified = false;
+        ReconstructNodeImpl(asset, graph, node, linksVerified);
+    }
+
     void ReconstructAll(Asset& asset)
     {
         for (auto& graph : asset.Graphs)
         {
+            bool linksVerified = graph.Nodes.size() >= 8 && !graph.Links.empty() && VerifyLinks(graph);
             for (auto& node : graph.Nodes)
             {
-                ReconstructNode(asset, graph, node);
+                ReconstructNodeImpl(asset, graph, node, linksVerified);
             }
         }
     }

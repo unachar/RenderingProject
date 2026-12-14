@@ -114,6 +114,54 @@ static Asset MakeJoins(int pairs)
     return asset;
 }
 
+static void CheckSnapshotRebuild()
+{
+    // Loading and Undo/Redo must observe the same intermediate pin types as editing one node at a time.
+    const auto check = [](Asset expected) {
+        const auto snapshot = Serialize(expected);
+        for (auto& graph : expected.Graphs)
+            for (auto& node : graph.Nodes)
+                ReconstructNode(expected, graph, node);
+
+        Asset restored;
+        std::string error;
+        Check(Deserialize(snapshot, restored, error), "Cannot restore Blueprint snapshot");
+        Check(Serialize(expected) == Serialize(restored), "Restored links, pin defaults or IDs changed");
+        auto before = GenerateSource(expected);
+        auto after = GenerateSource(restored);
+        Check(CompileAndMap(before) == CompileAndMap(after), "Snapshot compilation result changed");
+        SameSource(before, after, true);
+        return restored.Graphs.front().Links.size();
+    };
+    check(MakeJoins(1));
+    check(MakeJoins(64));
+
+    auto asset = MakeJoins(8);
+    auto& graph = asset.Graphs.front();
+    asset.Variables.push_back({"Counter", PinType::Int});
+    const auto get = AddNode(asset, graph, "Variable.Get", 0, 0, "Counter").Outputs.front().Id;
+    auto& setter = AddNode(asset, graph, "Variable.Set", 0, 0, "Counter");
+    graph.Links.push_back({asset.AllocateId(), graph.Nodes.front().Outputs.front().Id, setter.Inputs.front().Id});
+    graph.Links.push_back({asset.AllocateId(), get, setter.Inputs.at(1).Id});
+    check(asset);
+    // Both endpoints ultimately become float3, but rebuilding Get first invalidates the int input.
+    asset.Variables.front().Type = PinType::Float3;
+    Check(check(asset) + 1 == graph.Links.size(), "Rebuild ignored a temporary type mismatch");
+    asset.Variables.clear();
+    Check(GenerateSource(asset).HasErrors(), "Missing variable fixture has no diagnostic");
+    check(asset); // Keep the old pins and report the unresolved variable.
+
+    auto edited = MakeJoins(16);
+    auto& g = edited.Graphs.front();
+    const auto text = g.Nodes.at(4).Inputs.at(1).Id;
+    g.Nodes.back().Outputs.front().Id = text;
+    g.Links.front().From = text; // First pin is string, later duplicate is exec. First match wins.
+    Check(check(edited) + 1 == g.Links.size(), "Duplicate pin ID ignored the first type");
+    g.Links.back().To = UINT32_MAX;
+    g.Links.back().Id = g.Links.at(3).Id; // A dangling endpoint invalidates all links with that ID.
+    Check(check(edited) + 3 == g.Links.size(), "Dangling link did not invalidate both copies");
+}
+
 static void CheckEdges()
 {
     auto asset = MakeDefaultAsset();
@@ -423,6 +471,7 @@ int main()
     SameSource(source, GenerateSource(sample));
     const auto padded = Measure("SampleBlueprint + 512 disconnected nodes", sample);
     Check(padded.Calls == base.Calls && padded.Bytes == base.Bytes, "Unused nodes copied during generation");
+    CheckSnapshotRebuild();
     CheckEdges();
     CheckCameraTarget();
     CheckIntegerReroutes();
