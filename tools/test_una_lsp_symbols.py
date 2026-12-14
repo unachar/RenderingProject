@@ -176,7 +176,8 @@ void OnCollisionEnter(Entity other) {
     names = [f"Action{i}" for i in range(128)]
     functions = [
         f"void {name}(float value) {{ float local{i} = value; "
-        f"{{ int value = {i}; int nested{i} = value; }} float after{i} = value; }}"
+        f"{{ int value = {i}; int nested{i} = value; int speed = value; int seen{i} = speed; }} "
+        f"float after{i} = value; }}"
         for i, name in enumerate(names)
     ]
     source = "\r\n".join(["class Player {", "float speed;", *functions,
@@ -192,6 +193,12 @@ void OnCollisionEnter(Entity other) {
                (request("hover", "after127 = |value"), ("signature",), "float value")]
     definition("nested127 = |value", "int |value = 127;", "value")
     definition("after127 = |value", "Action127(float |value)", "value")
+    # A global already has a fixed scope end, but must remain a lookup candidate
+    # after all 128 same-name locals have left their scopes.
+    definition("seen127 = |speed", "nested127 = value; int |speed = value;", "speed")
+    definition("Action127(|speed)", "float |speed;", "speed")
+    checks += [(request("hover", "seen127 = |speed"), ("signature",), "int speed"),
+               (request("hover", "Action127(|speed)"), ("signature",), "float speed")]
     close_source()
 
     packets += [packet("shutdown", None, id="stop"), packet("exit", None)]

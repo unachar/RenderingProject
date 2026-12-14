@@ -7,6 +7,7 @@
 
 #include <cctype>
 #include <limits>
+#include <ranges>
 
 namespace UnaLanguage
 {
@@ -367,6 +368,7 @@ namespace UnaLanguage
             }
 
             std::vector<Declaration> declarations;
+            size_t resolvedPrefix = 0;
             int braceDepth = 0;
             int parenDepth = 0;
             int currentFunction = -1; // 本体を読んでいる最中の関数
@@ -414,7 +416,14 @@ namespace UnaLanguage
                         // この括弧で閉じるスコープの宣言は、ここまで見える
                         if (lookup)
                         {
-                            for (auto& declaration : declarations)
+                            // Declarations are append-only and a resolved ScopeEnd never changes.
+                            // Skip only that prefix here; even a global in it still participates in lookup.
+                            while (resolvedPrefix < declarations.size() &&
+                                   declarations[resolvedPrefix].ScopeEnd != kNoOffset)
+                            {
+                                ++resolvedPrefix;
+                            }
+                            for (auto& declaration : declarations | std::views::drop(resolvedPrefix))
                             {
                                 if (declaration.BraceDepth == braceDepth && declaration.ScopeEnd == kNoOffset)
                                 {
