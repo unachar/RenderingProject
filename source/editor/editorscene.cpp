@@ -55,6 +55,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <span>
+#include <string_view>
 #include <type_traits>
 #include <cctype>
 #include <cmath>
@@ -3542,9 +3543,18 @@ void ImGuiManager::RebuildLoadedEntity(EntityID entity, const Json::Value& recor
         }
         else if (record.isMember("meshVertices") && record["meshVertices"]["data"].isString())
         {
+            const auto& payload = record["meshVertices"];
+            const int floatsPerVertex = payload.get("floatsPerVertex", 12).asInt();
+            // JSON が所有する文字列をこの場で復号する。途中の NUL も元の asString() と同じく長さに含める。
+            const char* first = nullptr;
+            const char* last = nullptr;
+            std::string_view encoded;
+            if (payload["data"].getString(&first, &last))
+            {
+                encoded = std::string_view(first, static_cast<size_t>(last - first));
+            }
             vector<uint8_t> bytes;
-            const int floatsPerVertex = record["meshVertices"].get("floatsPerVertex", 12).asInt();
-            if (floatsPerVertex == 12 && SceneFile::DecodeBase64(record["meshVertices"]["data"].asString(), bytes) &&
+            if (floatsPerVertex == 12 && SceneFile::DecodeBase64(encoded, bytes) &&
                 bytes.size() % (12 * sizeof(float)) == 0)
             {
                 vector<Vertex> vertices(bytes.size() / (12 * sizeof(float)));
