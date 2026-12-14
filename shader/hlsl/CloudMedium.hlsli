@@ -22,7 +22,7 @@ cbuffer CloudParameters : register(b9)
     float4 CloudExtent;   // 全体の幅と高さ、雲の幅と高さ
     float4 CloudTrace;    // 最大距離、ノイズスライス、有効フラグ、影の有効フラグ
     CloudLayerParameters CloudAdditionalLayers[3];
-    float4 CloudOptics;             // Mie 近似の係数：g_HG、g_D、α、w_D（Jendersie & d'Eon 2023）
+    float4 CloudOptics;             // 雲解像モデル：Mie 係数 g_HG、g_D、α、w_D。ノイズ雲：地表 Y、m / ワールド単位、0、0
     float4 CloudSimulation;         // 雲解像モデル：領域原点 X, Z、1 / 領域幅、モード（0 無効、1 敷き詰め、2 単一領域）
     float4 CloudSimulationVertical; // 領域の下端 Y、1 / 領域の高さ、輪郭のぼけ幅、空の光の遮りの強さ
     float4 CloudSimulationSampling; // 敷き詰めのずらし振幅（領域幅比）、1 / ずらし周期（領域幅単位）、補間（0 線形、1 3 次）、輪郭の消散係数

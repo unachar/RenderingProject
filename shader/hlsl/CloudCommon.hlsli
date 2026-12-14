@@ -102,22 +102,32 @@ float CloudFootprintAtDistance(float2 pixelSpread, float distance)
     return pixelSpread.x * distance + pixelSpread.y;
 }
 
-// FillSimulationConstants が渡した地表のワールド Y と m / ワールド単位。
+// 地表のワールド Y と m / ワールド単位。手動の雲でも照明には同じ大気の座標系を使う。
 // 単位情報のない旧バッファは、消散係数を長さと取り違えず従来の照明で描く。
 bool CloudAtmosphereMapping(out float ground, out float metersPerUnit)
 {
     ground = 0;
     metersPerUnit = 1;
-    if (!CloudUsesSimulation() || !(CloudSimulation.z > 0 && CloudSimulationVertical.y > 0))
+    float2 mapping = 0;
+    if (CloudUsesSimulation())
+    {
+        if (!(CloudSimulation.z > 0 && CloudSimulationVertical.y > 0))
+        {
+            return false;
+        }
+        mapping = float2(CloudSimulationVertical.x, CloudShape.w);
+    }
+    else if (CloudSimulation.w == 0 && all(CloudOptics.zw == 0))
+    {
+        // ノイズ雲の CloudShape.w はワールド単位あたりの消散係数。上書きしない。
+        mapping = CloudOptics.xy;
+    }
+    if (!isfinite(mapping.x) || !(mapping.y >= 0.01 && mapping.y <= 1000))
     {
         return false;
     }
-    if (!isfinite(CloudSimulationVertical.x) || !(CloudShape.w >= 0.01 && CloudShape.w <= 1000))
-    {
-        return false;
-    }
-    ground = CloudSimulationVertical.x;
-    metersPerUnit = CloudShape.w;
+    ground = mapping.x;
+    metersPerUnit = mapping.y;
     return true;
 }
 
