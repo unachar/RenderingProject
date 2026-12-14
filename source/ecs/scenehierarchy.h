@@ -2,6 +2,7 @@
 #include "componentmanager.h"
 #include "hierarchytransforms.h"
 #include "transformmath.h"
+#include <cassert>
 #include <cstring>
 
 namespace SceneHierarchy
@@ -54,6 +55,11 @@ namespace SceneHierarchy
         return true;
     }
 
+    inline void NotifyTransformChange(EntityID entity)
+    {
+        GpuSceneChanges::Notify(entity, GpuSceneDirtyFlags::Transform | GpuSceneDirtyFlags::Bounds);
+    }
+
     inline void Update()
     {
         // DenseEntities を直接渡し、毎フレームの vector コピーを省く。
@@ -62,9 +68,26 @@ namespace SceneHierarchy
             [](EntityID entity) -> TransformComponent& {
                 return ComponentManager::GetComponentUnchecked<TransformComponent>(entity);
             },
-            Parent,
-            [](EntityID entity) {
-                GpuSceneChanges::Notify(entity, GpuSceneDirtyFlags::Transform | GpuSceneDirtyFlags::Bounds);
-            });
+            Parent, NotifyTransformChange);
+    }
+
+    inline void UpdateRuntime()
+    {
+        const auto& entities = ComponentManager::GetDenseEntities<TransformComponent>();
+        auto& transforms = ComponentStorage<TransformComponent>::DenseData();
+        assert(transforms.size() == entities.size());
+        // ComponentStorage appends and swap-removes these arrays together; no update callback mutates storage.
+        EntityHierarchy::UpdateTransforms(
+            entities,
+            [](EntityID entity) -> TransformComponent& {
+                return ComponentManager::GetComponentUnchecked<TransformComponent>(entity);
+            },
+            Parent, NotifyTransformChange,
+            [&](size_t index) -> TransformComponent& {
+                assert(index < entities.size() && Registry::IsAlive(entities[index]));
+                assert(ComponentStorage<TransformComponent>::Contains(entities[index]));
+                return transforms[index];
+            },
+            HasTransform);
     }
 }

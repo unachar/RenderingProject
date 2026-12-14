@@ -7,5 +7,5 @@
 
 void TransformSystem::Update()
 {
-    SceneHierarchy::Update();
+    SceneHierarchy::UpdateRuntime();
 }
