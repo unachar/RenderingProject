@@ -2170,10 +2170,18 @@ void TextureManager::UpdateStreaming(ID3D12GraphicsCommandList* commandList)
     }
     if (options.Enabled && g_StreamingFrame % 16 == 0)
     {
+        // Resident bytes can only decrease in this pass. A texture ineligible now cannot become
+        // eligible later, but each unmap can bring us back under budget, even midway through a texture.
+        const auto canEvict = [&](const TextureStreamingState& state) {
+            return state.MostDetailedResidentMip < state.TailFirstMip &&
+                   (stats.TextureBytes > stats.TextureBudget ||
+                    g_StreamingFrame > state.LastTouchedFrame + options.IdleTextureFrames);
+        };
         vector<TextureData*> candidates;
         for (auto& pair : m_Textures)
         {
-            if (pair.second.Streaming)
+            const auto& state = pair.second.Streaming;
+            if (state && canEvict(*state))
             {
                 candidates.push_back(&pair.second);
             }
@@ -2184,9 +2192,7 @@ void TextureManager::UpdateStreaming(ID3D12GraphicsCommandList* commandList)
         for (auto* texture : candidates)
         {
             auto& state = *texture->Streaming;
-            const bool unused = g_StreamingFrame > state.LastTouchedFrame + options.IdleTextureFrames;
-            while (state.MostDetailedResidentMip < state.TailFirstMip &&
-                   (unused || stats.TextureBytes > stats.TextureBudget))
+            while (canEvict(state))
             {
                 if (!ensureIdle())
                 {
