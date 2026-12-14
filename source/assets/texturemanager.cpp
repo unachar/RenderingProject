@@ -805,33 +805,19 @@ void TextureManager::EndTextureLoading()
         pending.swap(g_PendingTextures);
     }
 
-    vector<future<void>> decodeFutures;
-    decodeFutures.reserve(pending.size());
+    // LoadTexture already started the workers. Wait for the whole batch before
+    // uploading; wait() (not get()) keeps failed decodes on the error-texture path.
     for (auto& p : pending)
     {
-        if (p->Future.valid())
+        auto decoded = move(p->Future);
+        if (decoded.valid())
         {
-            decodeFutures.push_back(async(launch::deferred, [f = move(p->Future)]() mutable {
-                f.wait();
-            }));
+            decoded.wait();
         }
-    }
-    for (auto& f : decodeFutures)
-    {
-        f.get();
     }
 
     ID3D12Device* device = GraphicsDevice::GetDevice();
     bool ok = true;
-
-    struct TextureUploadJob
-    {
-        shared_ptr<DecodedEntry> Entry;
-        ComPtr<ID3D12Resource> Resource;
-    };
-
-    vector<TextureUploadJob> jobs;
-    jobs.reserve(pending.size());
 
     for (auto& p : pending)
     {

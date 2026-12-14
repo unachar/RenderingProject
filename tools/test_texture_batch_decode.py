@@ -19,13 +19,29 @@ fixture = r"""
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <exception>
 #include <filesystem>
 #include <future>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <string>
 #include <vector>
 using namespace std;
+
+bool countWaitAllocations, readyFailures;
+size_t waitAllocations, waitBytes;
+void* operator new(size_t n) {
+    if (countWaitAllocations) {
+        ++waitAllocations;
+        waitBytes += n;
+    }
+    if (void* p = malloc(n ? n : 1)) return p;
+    throw bad_alloc();
+}
+void operator delete(void* p) noexcept { free(p); }
+void operator delete(void* p, size_t) noexcept { free(p); }
 
 constexpr size_t side = 512;
 constexpr size_t bytes = (4 * side * side - 1) / 3 * 4; // RGBA8, full mip chain
@@ -61,7 +77,7 @@ struct TextureData {
     ComPtr<ID3D12Resource> Resource;
     shared_ptr<TextureStreamingState> Streaming;
     int SrvIndex, CompressionCacheKey = 0;
-    int64_t SourceTime;
+    int64_t SourceTime = 0;
 };
 struct UploadPoolEntry { vector<uint8_t> Resource; size_t Size; };
 vector<UploadPoolEntry> g_DeferredUploadReturns;
@@ -86,11 +102,16 @@ ComPtr<ID3D12Resource> LoadTextureToDevice(ID3D12Device*, const TexMetadata&, co
 }
 struct TextureManager {
     static void CreateShaderResourceView(ID3D12Resource* p, int, int index, int mip = 0) {
+        countWaitAllocations = false; // Stop before the first publication.
         assert(index == published + 1 && mip == int(p == &reserved));
     }
     static void StoreTexture(const string& key, TextureData data) {
         int id = ++published;
         assert(key == to_string(id) && data.SrvIndex == id);
+        if (readyFailures) {
+            assert(data.Resource.Get() == &error);
+            return;
+        }
         if (mixed && id == 1) {
             assert(data.Resource.Get() == &reserved && data.Streaming);
             stream = data.Streaming;
@@ -121,8 +142,31 @@ struct TextureManager {
     static void EndTextureLoading();
 };
 """ + section("void TextureManager::EndTextureLoading()", "ComPtr<ID3D12Resource> TextureManager::CreateSolidColorTexture(") + r"""
-int main(int argc, char**) {
-    mixed = argc > 1;
+int main(int argc, char** argv) {
+    readyFailures = argc > 1 && string(argv[1]) == "ready";
+    mixed = argc > 1 && !readyFailures;
+    if (readyFailures) {
+        // Ready worker promises isolate the cost of the all-decodes barrier from image work.
+        requests = 1024;
+        for (int id = 1; id <= requests; ++id) {
+            auto entry = make_shared<DecodedEntry>();
+            entry->Key = to_string(id);
+            entry->SrvIndex = id;
+            if (id % 11) { // Some entries have no future.
+                entry->Future = entry->Promise.get_future();
+                if (id % 17) entry->Promise.set_value(false);
+                else entry->Promise.set_exception(make_exception_ptr(1));
+            }
+            g_PendingTextures.push_back(entry);
+        }
+        g_IsBatchLoading = countWaitAllocations = true;
+        TextureManager::EndTextureLoading();
+        assert(!g_IsBatchLoading && submitted && !g_BatchSubmissionFailed && g_PendingTextures.empty());
+        printf("Ready batch wait: %zu allocations, %zu bytes\n", waitAllocations, waitBytes);
+        fflush(stdout);
+        assert(!countWaitAllocations && !waitAllocations);
+        return 0;
+    }
     requests = mixed ? 5 : 8;
     g_IsBatchLoading = true;
     for (int id = 1; id <= requests; ++id) {
@@ -168,7 +212,7 @@ def test_texture_batch_decode():
         else:
             flags = ["-std=c++20", "-O2", "-pthread", "-o", "test.exe"]
         subprocess.run([compiler, *flags, "test.cpp"], cwd=work, check=True, timeout=60)
-        for args in ([], ["mixed"]):
+        for args in ([], ["mixed"], ["ready"]):
             subprocess.run([str(work / "test.exe"), *args], cwd=work, check=True, timeout=10)
 
 
