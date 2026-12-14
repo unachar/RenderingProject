@@ -2001,12 +2001,12 @@ void TextureManager::UpdateStreaming(ID3D12GraphicsCommandList* commandList)
         }
     }
     // マテリアルグラフのライブ更新：動的テクスチャへ最新のピクセルをコピーする（同じ SRV 番号のまま）
+    // Even an empty unordered_map allocates on MSVC. Only construct one for a pending batch.
+    if (unique_lock<mutex> pendingLock(g_DynamicMutex); !g_PendingDynamic.empty())
     {
         unordered_map<string, PendingDynamicPixels> updates;
-        {
-            lock_guard<mutex> dynamicLock(g_DynamicMutex);
-            updates.swap(g_PendingDynamic);
-        }
+        updates.swap(g_PendingDynamic);
+        pendingLock.unlock(); // Producers and failed-wait retries both enqueue here.
         for (auto& [baseKey, update] : updates)
         {
             for (const TextureUsage usage :
