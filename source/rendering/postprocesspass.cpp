@@ -1023,10 +1023,18 @@ void PostProcessPass::ApplyAntiAliasing()
         CD3DX12_GPU_DESCRIPTOR_HANDLE depthSrv(m_CbvHeap->GetGPUDescriptorHandleForHeapStart(),
                                                RendererState::g_kDEPTH_SRV_INDEX, m_CbvIncrementSize);
         m_CommandList->SetGraphicsRootDescriptorTable(3, depthSrv);
-        CD3DX12_GPU_DESCRIPTOR_HANDLE velocityCalculationSrv(m_CbvHeap->GetGPUDescriptorHandleForHeapStart(),
-                                                             RendererState::g_kVELOCITY_CALCULATION_SRV_INDEX,
-                                                             m_CbvIncrementSize);
-        m_CommandList->SetGraphicsRootDescriptorTable(5, velocityCalculationSrv);
+        if (nativeTaa && m_RenderMode == RenderMode::DEFERRED)
+        {
+            // The velocity pass writes current - previous UV in BA. At 1:1 its pixels match the depth taps.
+            m_CommandList->SetGraphicsRootDescriptorTable(
+                5, m_GBufferSrvHandles[static_cast<UINT>(GBufferType::VELOCITY)]);
+        }
+        else
+        {
+            m_CommandList->SetGraphicsRootDescriptorTable(
+                5, CD3DX12_GPU_DESCRIPTOR_HANDLE(m_CbvHeap->GetGPUDescriptorHandleForHeapStart(),
+                                                 RendererState::g_kVELOCITY_CALCULATION_SRV_INDEX, m_CbvIncrementSize));
+        }
         m_CommandList->SetGraphicsRootDescriptorTable(
             6, m_GBufferSrvHandles[static_cast<UINT>(GBufferType::BASE_COLOR)]);
 

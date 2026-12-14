@@ -24,10 +24,11 @@ using Microsoft::WRL::ComPtr;
 // The engine descriptor slots are packed into a small test heap. Deliberately
 // keep the legacy AA-history view: the real descriptor code binds the AA RTV.
 enum class RenderTargetType : UINT { EditorScene, PreUpscaleAaHistory };
-enum class GBufferType : UINT { BASE_COLOR, VELOCITY };
+#include "aa_formats.inl"
+constexpr auto velocityFormat = m_kDeferredRtvFormats[UINT(GBufferType::VELOCITY)];
+static_assert(velocityFormat == DXGI_FORMAT_R16G16B16A16_FLOAT);
 enum class AntiAliasingMode { NONE, FXAA, TAA };
 enum class UpscaleMode { Bilateral, Fsr1, Nis, Dlss, Tsr };
-enum class RenderMode { FORWARD, DEFERRED };
 namespace RendererState
 {
     constexpr UINT g_kAA_HISTORY_SRV_INDEX = 3, g_kVELOCITY_CALCULATION_SRV_INDEX = 4, g_kDEPTH_SRV_INDEX = 5;
@@ -40,7 +41,7 @@ ComPtr<ID3D12Resource> m_AaRenderTarget, m_PostProcessConstantBuffer;
 ComPtr<ID3D12Resource> targets[2], depth, velocity, material, neutral, readback;
 ComPtr<ID3D12RootSignature> m_AaRootSignature;
 ComPtr<ID3D12PipelineState> taa, fxaa;
-CD3DX12_GPU_DESCRIPTOR_HANDLE m_GBufferSrvHandles[2];
+CD3DX12_GPU_DESCRIPTOR_HANDLE m_GBufferSrvHandles[g_kGBUFFER_COUNT];
 CD3DX12_CPU_DESCRIPTOR_HANDLE m_AaRtvHandle;
 CD3DX12_VIEWPORT m_FullViewport;
 CD3DX12_RECT m_FullScissorRect;
@@ -143,7 +144,7 @@ int main()
     rtvStep = heap(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, rtvHeap);
     auto buffer = [&](auto& result, auto type, auto state) {
         const auto props = CD3DX12_HEAP_PROPERTIES(type);
-        const auto desc = CD3DX12_RESOURCE_DESC::Buffer(1024);
+        const auto desc = CD3DX12_RESOURCE_DESC::Buffer(1536);
         CHECK(device->CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc, state, nullptr,
                                               IID_PPV_ARGS(&result)));
     };
@@ -157,9 +158,9 @@ int main()
     auto vs = Compile(L"shader/hlsl/postProcessVS.hlsl", "vs_5_1");
     auto ps = Compile(L"shader/hlsl/TAA_BlendPS.hlsl", "ps_5_1");
     auto spatial = Compile(L"shader/hlsl/FXAA_PS.hlsl", "ps_5_1");
-    auto pipeline = [&](auto& result, auto& shader) {
+    auto pipeline = [&](auto& result, auto& vertex, auto& shader, DXGI_FORMAT format) {
         D3D12_GRAPHICS_PIPELINE_STATE_DESC d{};
-        d.VS = CD3DX12_SHADER_BYTECODE(vs.Get());
+        d.VS = CD3DX12_SHADER_BYTECODE(vertex.Get());
         d.PS = CD3DX12_SHADER_BYTECODE(shader.Get());
         d.pRootSignature = m_AaRootSignature.Get();
         d.RasterizerState = CD3DX12_RASTERIZER_DESC(D3D12_DEFAULT);
@@ -167,17 +168,37 @@ int main()
         d.SampleMask = UINT_MAX;
         d.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
         d.NumRenderTargets = d.SampleDesc.Count = 1;
-        d.RTVFormats[0] = m_SceneColorFormat;
+        d.RTVFormats[0] = format;
         CHECK(device->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&result)));
     };
+    // Generate one-pixel shifts in clip space. The production velocity PS must
+    // encode current UV - previous UV in BA, not the visualization stored in RG.
+    constexpr char motionSource[] = R"(
+        struct V { float4 pos:SV_POSITION; float4 now:TEXCOORD0; float4 prev:TEXCOORD1; };
+        V main(uint id:SV_VertexID, uint dir:SV_InstanceID)
+        {
+            float2 uv = float2((id << 1) & 2, id & 2);
+            float2 shift = dir < 2 ? float2(1, 0) : float2(0, 1);
+            shift *= (dir & 1) ? -1 : 1;
+            V v;
+            v.pos = v.now = float4(uv * float2(2, -2) + float2(-1, 1), .5, 1);
+            v.prev = v.now + float4(shift * float2(-2, 2) / 16, 0, 0);
+            return v;
+        })";
+    ComPtr<ID3DBlob> motionVs;
+    CHECK(D3DCompile(motionSource, sizeof(motionSource) - 1, nullptr, nullptr, nullptr, "main", "vs_5_1",
+                     D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &motionVs, nullptr));
+    auto motionPs = Compile(L"shader/hlsl/VelocityGeometryPS.hlsl", "ps_5_1");
+    ComPtr<ID3D12PipelineState> motionPso;
+    pipeline(motionPso, motionVs, motionPs, velocityFormat);
     auto resize = [&](UINT w, UINT h, DXGI_FORMAT format) {
         m_SceneWidth = m_Width = w;
         m_SceneHeight = m_Height = h;
         if (m_SceneColorFormat != format)
         {
             m_SceneColorFormat = format;
-            pipeline(taa, ps);
-            pipeline(fxaa, spatial);
+            pipeline(taa, vs, ps, format);
+            pipeline(fxaa, vs, spatial, format);
         }
         m_FullViewport = CD3DX12_VIEWPORT(0.f, 0.f, float(w), float(h));
         m_FullScissorRect = CD3DX12_RECT(0, 0, w, h);
@@ -205,30 +226,55 @@ int main()
         texture(neutral, 4, DXGI_FORMAT_R16G16B16A16_FLOAT);
         texture(depth, 5, DXGI_FORMAT_R32_FLOAT);
         texture(material, 6, DXGI_FORMAT_R8G8B8A8_UNORM);
-        texture(velocity, 7, DXGI_FORMAT_R16G16B16A16_FLOAT);
-        m_GBufferSrvHandles[0] = Srv(6);
-        m_GBufferSrvHandles[1] = Srv(7);
+        texture(velocity, 7, velocityFormat);
+        m_GBufferSrvHandles[UINT(GBufferType::BASE_COLOR)] = Srv(6);
+        m_GBufferSrvHandles[UINT(GBufferType::VELOCITY)] = Srv(7);
     };
 
     using Color = std::array<float, 4>;
     constexpr Color white{1, 1, 1, 1}, black{0, 0, 0, 1}, still{.5f, .5f, 0, 0};
     UINT frames = 0, failures = 0;
-    auto frame = [&](const char* label, bool darkCenter, float expected, bool animated = false) {
+    auto frame = [&](const char* label, bool darkCenter, float expected, bool animated = false, int dir = -1) {
         CHECK(allocator->Reset());
         CHECK(m_CommandList->Reset(allocator.Get(), nullptr));
         Capture();
         const UINT x = m_Width / 2, y = m_Height / 2;
         const CD3DX12_RECT center(x, y, x + 1, y + 1);
-        auto clear = [&](auto& resource, UINT slot, Color base, const Color* point = nullptr) {
+        auto clear = [&](auto& resource, UINT slot, Color base, const Color* point = nullptr,
+                         const D3D12_RECT* rect = nullptr) {
             Transition(resource.Get(), psr, D3D12_RESOURCE_STATE_RENDER_TARGET);
             m_CommandList->ClearRenderTargetView(Rtv(slot), base.data(), 0, nullptr);
-            if (point) m_CommandList->ClearRenderTargetView(Rtv(slot), point->data(), 1, &center);
+            if (point) m_CommandList->ClearRenderTargetView(Rtv(slot), point->data(), 1, rect ? rect : &center);
             Transition(resource.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, psr);
         };
-        clear(targets[0], 0, white, darkCenter ? &black : nullptr);
+        if (dir >= 0 && animated)
+        {
+            // One white texel at the previous position; all wrong signs/channels give black.
+            const LONG px = LONG(x) + (dir == 0 ? -1 : dir == 1 ? 1 : 0);
+            const LONG py = LONG(y) + (dir == 2 ? -1 : dir == 3 ? 1 : 0);
+            const CD3DX12_RECT previous(px, py, px + 1, py + 1);
+            clear(targets[0], 0, black, &white, &previous);
+        }
+        else
+            clear(targets[0], 0, white, darkCenter ? &black : nullptr);
         clear(depth, 5, {.125f}, &white);
         clear(neutral, 4, still);
         clear(velocity, 7, still);
+        if (dir >= 0 && !animated)
+        {
+            Transition(velocity.Get(), psr, D3D12_RESOURCE_STATE_RENDER_TARGET);
+            const auto rtv = Rtv(7);
+            m_CommandList->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+            m_CommandList->SetGraphicsRootSignature(m_AaRootSignature.Get());
+            m_CommandList->SetPipelineState(motionPso.Get());
+            m_CommandList->RSSetViewports(1, &m_FullViewport);
+            m_CommandList->RSSetScissorRects(1, &center);
+            m_CommandList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            // SV_InstanceID starts at zero; the last opaque instance supplies the requested shift.
+            m_CommandList->DrawInstanced(3, UINT(dir) + 1, 0, 0);
+            m_CommandList->OMSetRenderTargets(0, nullptr, FALSE, nullptr);
+            Transition(velocity.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, psr);
+        }
         clear(material, 6, {1, 1, 1, animated ? 0.f : 1.f});
         if (m_TaaFrameIndex == 0)
         {
@@ -240,11 +286,12 @@ int main()
         PostProcessPass::ApplyAntiAliasing();
         if (m_TaaFrameIndex != index + UINT(resolve)) ++failures;
         const D3D12_BOX region{x, y, 0, x + 1, y + 1, 1};
-        for (UINT i = 0; i < 2; ++i)
+        for (UINT i = 0; i < 3; ++i)
         {
-            auto* texture = targets[i].Get();
+            auto* texture = i == 2 ? velocity.Get() : targets[i].Get();
             Transition(texture, psr, D3D12_RESOURCE_STATE_COPY_SOURCE);
-            D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{512ull * i, {m_SceneColorFormat, 1, 1, 1, 256}};
+            const auto format = i == 2 ? velocityFormat : m_SceneColorFormat;
+            D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{512ull * i, {format, 1, 1, 1, 256}};
             CD3DX12_TEXTURE_COPY_LOCATION dst(readback.Get(), fp), src(texture, 0);
             m_CommandList->CopyTextureRegion(&dst, 0, 0, 0, &src, &region);
             Transition(texture, D3D12_RESOURCE_STATE_COPY_SOURCE, psr);
@@ -263,6 +310,18 @@ int main()
             return PackedVector::XMConvertHalfToFloat(*reinterpret_cast<const unsigned short*>(data + offset));
         };
         const float output = red(0), history = red(512);
+        if (dir >= 0 && !animated)
+        {
+            const auto* v = reinterpret_cast<const unsigned short*>(data + 1024);
+            const float u = PackedVector::XMConvertHalfToFloat(v[2]);
+            const float vCoord = PackedVector::XMConvertHalfToFloat(v[3]);
+            const float shift = (dir & 1) ? -1.f / 16 : 1.f / 16;
+            if (u != (dir < 2 ? shift : 0.f) || vCoord != (dir < 2 ? 0.f : shift))
+            {
+                std::fprintf(stderr, "dir=%d: unexpected BA velocity (%f, %f)\n", dir, u, vCoord);
+                ++failures;
+            }
+        }
         readback->Unmap(0, nullptr);
         if (!(std::abs(output - expected) < .005f && (!resolve || output == history)))
         {
@@ -301,6 +360,18 @@ int main()
         upscale = UpscaleMode::Nis;
         frame("upscaler changed", true, 0);
         upscale = UpscaleMode::Bilateral;
+        resize(16, 16, format);
+        constexpr float historyWeight = .93f * (31.f / 32.f);
+        for (int dir = 0; dir < 4; ++dir)
+        {
+            frame("motion seed", false, 0, true, dir);
+            frame("motion reproject", true, historyWeight / (2.f - historyWeight), false, dir);
+        }
+        // Simulate a stale GBuffer in forward mode; only deferred has a velocity producer.
+        frame("forward seed", false, 0, true, 0);
+        m_RenderMode = RenderMode::FORWARD;
+        frame("forward guard", true, 0, false, 0);
+        m_RenderMode = RenderMode::DEFERRED;
     }
     CloseHandle(event);
     UINT errors = 0;

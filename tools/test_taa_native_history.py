@@ -16,10 +16,17 @@ def test_taa_native_history():
     post = (RENDER / "postprocesspass.cpp").read_text(encoding="utf-8-sig")
     targets = (RENDER / "rendertargets.cpp").read_text(encoding="utf-8-sig")
     roots = (RENDER / "shaderpipelines.cpp").read_text(encoding="utf-8-sig")
+    types = (RENDER / "rendertypes.h").read_text(encoding="utf-8-sig")
+    state = (RENDER / "rendererstate.h").read_text(encoding="utf-8-sig")
     # Use the production root layout, descriptor write, history gate, and draw/copy/barrier sequence.
     # The harness supplies tiny textures, a camera, and frame inputs instead of starting the engine.
     with tempfile.TemporaryDirectory() as tmp:
         out = Path(tmp)
+        (out / "aa_formats.inl").write_text(
+            section(types, "enum class RenderMode", "inline constexpr LPCWSTR g_GBufferTargetNames")
+            + "constexpr UINT g_kGBUFFER_COUNT = UINT(GBufferType::COUNT);\n"
+            + section(state, "static constexpr DXGI_FORMAT m_kDeferredRtvFormats[", "};") + "};\n",
+            encoding="utf-8")
         (out / "aa_root.inl").write_text(section(
             roots, "CD3DX12_DESCRIPTOR_RANGE aaRange[", "ComPtr<ID3DBlob> rsBlob"), encoding="utf-8")
         (out / "aa_descriptor.inl").write_text(section(
