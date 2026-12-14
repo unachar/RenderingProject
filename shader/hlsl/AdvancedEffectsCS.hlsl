@@ -7,7 +7,10 @@
 // =============================================================================================
 
 #define CLOUD_MEDIUM_NO_SCENE_LIGHTS
+#define CLOUD_SUN_VOLUME_REGISTER t33
 #include "CloudMedium.hlsli"
+Texture2D<float4> ResolvedCloud : register(t34);
+Texture2D<float2> ResolvedCloudDepth : register(t35);
 #include "CameraProjection.hlsli"
 
 cbuffer AdvancedConstants : register(b0)
@@ -358,6 +361,34 @@ float3 MegaLightsFogScattering(uint3 id, float3 position, float3 viewToCamera, f
 // ---------------------------------------------------------------------------------------------
 // 1. フロクセルへの注入：媒質と照明をフロクセルごとに計算し、時間方向へ再投影する。
 // ---------------------------------------------------------------------------------------------
+// 透過率は非線形なので、フロクセルの中心にある雲影を奥行き全体に引き伸ばさず、
+// 実距離で層化した各点の透過率を平均する。格子外では中央の光線を直接積分する。
+float FroxelCloudVisibility(uint3 id, float3 position, float3 ray, float distance, float3 sun, float jitter)
+{
+    if (sun.y <= 0)
+        return 0;
+    float nearZ = id.z == 0 ? 0 : SliceToDistance(id.z);
+    float farZ = SliceToDistance(id.z + 1);
+    if (CloudSunGridMatches(sun))
+    {
+        float3 start = CloudSunGridCoord(position + ray * (nearZ - distance));
+        float3 end = CloudSunGridCoord(position + ray * (farZ - distance));
+        if (min(CloudSunGridWeight(start.xy), CloudSunGridWeight(end.xy)) >= 1)
+        {
+            uint count = clamp((uint)ceil(CloudSunSampling.z / FroxelExtent.z), 1u, 12u);
+            float transmission = 0;
+            [loop] for (uint i = 0; i < count; ++i)
+            {
+                float t = lerp(nearZ, farZ, (i + jitter) / count);
+                float3 coord = CloudSunGridCoord(position + ray * (t - distance));
+                transmission += exp(-CloudReadSunDepth(coord) * CloudSunDepthScale() * CloudTemporal.w);
+            }
+            return transmission / count;
+        }
+    }
+    return CloudShaftTransmittance(CloudLightTransmittance(position, sun, 2 * CloudSolarRadius));
+}
+
 [numthreads(8, 8, 1)] void FogInject(uint3 id : SV_DispatchThreadID) {
     if (any(id >= FroxelExtent.xyz))
     {
@@ -365,10 +396,11 @@ float3 MegaLightsFogScattering(uint3 id, float3 position, float3 viewToCamera, f
     }
     uint frame = Extent.z;
     // セル内でフロクセルごとにジッターを加え（深度方向は R2 列）、履歴で解消する。
-    float jitter = FogDepth.w > 0 ? frac(0.5f + frame * 0.618034f + Hash(id.x + id.y * 977u) * 0.25f) : 0.5f;
+    float spatial = Hash(id.x + id.y * 977u + id.z * 104729u);
+    float jitter = FogDepth.w > 0 ? frac(frame * 0.618034f + spatial) : 0.5f;
     float2 uv = (id.xy + 0.5f) / FroxelExtent.xy;
     float3 rayDirection = ViewRay(uv);
-    float dist = SliceToDistance(id.z + jitter);
+    float dist = lerp(id.z == 0 ? 0 : SliceToDistance(id.z), SliceToDistance(id.z + 1), jitter);
     float3 position = CameraRayOrigin(uv, CameraPosition.xyz, InvViewProjection) + rayDirection * dist;
 
     float globalDensity;
@@ -448,30 +480,31 @@ float3 MegaLightsFogScattering(uint3 id, float3 position, float3 viewToCamera, f
             visibility = TraceVisibility(position, toLight, type == 0 ? 200.0f : lightDistance - 0.05f);
             shadowedLocal += type == 0 ? 0 : 1;
         }
-        // 雲の中の積分は太陽につき一度だけ。気体の凝縮物には従来の物理的な雲影を残す。
+        // シーンの影と雲の透過率を分け、霧の多重散乱にも遮光済みの入射光を渡す。
         float gasVisibility = visibility;
+        float cloudVisibility = 1;
         bool shaftShadow = CloudTemporal.w > 0.0f;
         bool gasShadow = gasResponse > 0 && CloudTrace.w > 0.5f;
         if (light.Extras.w > 0.5f && CloudTrace.z > 0.5f && visibility > 0 && (shaftShadow || gasShadow))
         {
-            float transmission = toLight.y > 0 ? CloudLightTransmittance(position, toLight) : 0;
             if (shaftShadow)
             {
-                visibility *= toLight.y > 0 ? CloudShaftTransmittance(transmission) : 0;
+                float offset = FogDepth.w > 0 ? jitter : lerp(0.5, spatial, 0.7 * CloudLighting.w);
+                cloudVisibility = FroxelCloudVisibility(id, position, rayDirection, dist, toLight, offset);
             }
             if (gasShadow)
             {
-                gasVisibility *= transmission;
+                gasVisibility *= toLight.y > 0 ? CloudLightTransmittance(position, toLight, 2 * CloudSolarRadius) : 0;
             }
         }
-        scattering += response * incident * visibility * FogMedium1.w;
+        scattering += response * incident * visibility * cloudVisibility * FogMedium1.w;
         if (heightFogSun)
         {
             // 霧は物理量なので、演出用の光芒の強さ（FogMedium1.w）を掛けない。
-            heightFogSunIrradiance = incident;
+            heightFogSunIrradiance = incident * cloudVisibility;
             float sunResponse = HeightFogSunResponse(HeightFogSunPhases(cosine),
                                                      HeightFogLightOpticalDepth(position, toLight), visibility);
-            heightFogScattering += heightFogExtinction * heightFogAlbedo * incident * sunResponse;
+            heightFogScattering += heightFogExtinction * heightFogAlbedo * heightFogSunIrradiance * sunResponse;
         }
         if (gasResponse > 0)
         {
@@ -512,6 +545,8 @@ float3 MegaLightsFogScattering(uint3 id, float3 position, float3 viewToCamera, f
             if (all(previousUv > 0) && all(previousUv < 1))
             {
                 float4 history = FroxelHistory.SampleLevel(LinearClamp, float3(previousUv, previousSlice), 0);
+                if (CloudTrace.z > 0.5 && CloudTemporal.w > 0)
+                    history.rgb = min(history.rgb, current.rgb * 2 + 1e-5);
                 current = lerp(current, history, FogDepth.w);
             }
         }
@@ -539,7 +574,9 @@ float3 MegaLightsFogScattering(uint3 id, float3 position, float3 viewToCamera, f
         float4 medium = FroxelCurrent[uint3(id.xy, slice)];
         float extinction = max(medium.a, 0.0000001f);
         float sliceTransmittance = exp(-extinction * thickness);
-        accumulated += transmittance * medium.rgb * (1 - sliceTransmittance) / extinction;
+        float tau = extinction * thickness;
+        float integral = tau < 0.001 ? thickness * (1 - 0.5 * tau) : (1 - sliceTransmittance) / extinction;
+        accumulated += transmittance * medium.rgb * integral;
         transmittance *= sliceTransmittance;
         IntegratedOut[uint3(id.xy, slice)] = float4(accumulated, transmittance);
     }
@@ -553,7 +590,7 @@ float4 SampleIntegratedFog(float2 uv, float dist)
         FroxelIntegrated.SampleLevel(LinearClamp, float3(uv, saturate((coordinate - 0.5f) / FroxelExtent.z)), 0);
     if (coordinate < 1)
     {
-        fog = lerp(float4(0, 0, 0, 1), fog, saturate(coordinate));
+        fog = lerp(float4(0, 0, 0, 1), fog, saturate(dist / SliceToDistance(1)));
     }
     return fog;
 }
@@ -578,6 +615,20 @@ float4 SampleIntegratedFog(float2 uv, float dist)
         uint sampleFrame = FogDepth.w > 0 ? Extent.z : 0;
         float dither = (Hash(id.x + id.y * 4099u + sampleFrame * 7919u) - 0.5f) / Extent.x;
         float4 fog = SampleIntegratedFog(uv + dither, dist);
+        // 雲より遠い霧の散乱光は雲を通過した分だけ見える。雲の裏側の明るい
+        // フロクセルをそのまま手前に合成すると、厚い雲の下まで光が届いてしまう。
+        [branch] if ((Features.x & 4u) != 0 && CloudQuality.z == 0)
+        {
+            float2 distances = ResolvedCloudDepth.SampleLevel(LinearClamp, uv, 0);
+            if (distances.y > 0 && distances.y < dist)
+            {
+                float4 cloud = ResolvedCloud.SampleLevel(LinearClamp, uv, 0);
+                float4 front = SampleIntegratedFog(uv + dither, distances.y);
+                fog.rgb = lerp(front.rgb, fog.rgb, saturate(cloud.a));
+                // 雲自体の散乱光には手前の霧の減衰だけを適用する。
+                fog.rgb += max(front.a - fog.a, 0) * cloud.rgb;
+            }
+        }
         color.rgb = color.rgb * fog.a + fog.rgb;
     }
     PostAOut[id.xy] = color;

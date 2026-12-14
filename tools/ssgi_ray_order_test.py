@@ -41,20 +41,20 @@ def test_ssgi_ray_order():
 
         for name in ("RayBinningCS", "SsgiDeinterleavedCS"):
             shader = SHADERS / (name + ".hlsl")
-            item = next(item for item in project.findall(".//{*}FxCompile")
+            item = next(item for item in project.findall(".//{*}DxcShader")
                         if item.get("Include", "").endswith(shader.name))
-            outputs = item.findall("{*}ObjectFileOutput")
-            assert len(outputs) == 2 and all(o.text.endswith("%(Filename).2d.cso") for o in outputs)
+            assert item.findtext("{*}OutputName") == "%(Filename).2d"
             for path in (name + ".2d.cso", name + ".cso", name + ".hlsl"):
                 assert path in cpp
-            subprocess.run(["fxc", "/nologo", "/T", "cs_5_1", "/E", "main", "/Fo", name + ".2d.cso", shader],
+            # ビルド（config/msbuild/DxcProjectShaders.targets）と同じ設定。
+            subprocess.run([dxc, "-T", "cs_6_0", "-E", "main", "-HV", "2021", "-O3", "-Fo", name + ".2d.cso", shader],
                            cwd=work, check=True)
             profiles = ["cs_6_0", "cs_6_6"] + (["cs_6_10"] if name == "RayBinningCS" else [])
             for profile in profiles:
                 defines = ["-DUSE_SM610=1"] if profile == "cs_6_10" else []
                 subprocess.run([dxc, "-T", profile, "-E", "main2D", "-DRP_TILED_DISPATCH=1", *defines,
                                 "-HV", "2021", "-O3", "-Fo", name + profile + ".dxil", shader], cwd=work, check=True)
-        print("PASS: FXC 5.1 and DXC 6.0/6.6/6.10 (7 shader variants)")
+        print("PASS: DXC build 6.0 and runtime 6.0/6.6/6.10 (7 shader variants)")
 
 
 FIXTURE = r"""

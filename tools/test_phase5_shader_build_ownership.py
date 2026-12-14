@@ -52,8 +52,9 @@ def audit_ownership():
     for name in LEAVES:
         assert SIBLING_PROPERTIES.count("_RequestedShaderTarget=" + name) == 1
         assert target(BUILD, name).get("Condition") == "'$(Platform)' == 'x64'"
-    fxc_outputs = PROJECT.findall(f".//{NS}FxCompile/{NS}ObjectFileOutput")
-    assert not set(OUTPUTS.values()) & {PureWindowsPath(output.text).name for output in fxc_outputs}
+    dxc_outputs = {(item.findtext(NS + "OutputName") or PureWindowsPath(item.get("Include")).stem) + ".cso"
+                   for item in PROJECT.findall(f".//{NS}DxcShader")}
+    assert not set(OUTPUTS.values()) & dxc_outputs
 
 
 def build_fixture(folder):
@@ -117,13 +118,13 @@ def build_fixture(folder):
 
     add(graph, "Target", Name="PrepareForBuild")
     add(graph, "Target", Name="_ClCompile", DependsOnTargets="ClCompile")
-    trace(add(graph, "Target", Name="FxCompile", DependsOnTargets="PrepareForBuild"), "FXC")
+    trace(add(graph, "Target", Name="CompileDxcProjectShaders", DependsOnTargets="PrepareForBuild"), "DXC")
     cl = add(graph, "Target", Name="ClCompile", DependsOnTargets="PrepareForBuild")
     trace(cl, "CL")
     for name in GENERATORS:
         add(cl, "Error", Condition=f"'$(Platform)' == 'x64' and !Exists('$(MSBuildProjectDirectory)\\{name}.inc')",
             Text="C++ is missing generator output: " + name)
-    add(graph, "Target", Name="Build", DependsOnTargets="FxCompile;ClCompile")
+    add(graph, "Target", Name="Build", DependsOnTargets="CompileDxcProjectShaders;ClCompile")
     path = folder / "shader-ownership.proj"
     ET.ElementTree(graph).write(path, encoding="utf-8")
     return path
@@ -173,7 +174,7 @@ def test_phase5_shader_build_ownership():
             assert all(owner != CPP_REQUEST for _, owner in events)
             if mode == "overlap":
                 assert all(name == owner for name, owner in events)
-                assert "FXC|FxCompile" in log
+                assert "DXC|CompileDxcProjectShaders" in log
             if mode == "nrd_enabled":
                 assert "SIGMA|" in log
                 assert all(f"NRD|{name}|" in log for name in

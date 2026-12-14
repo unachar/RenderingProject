@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
-  <!-- The runtime uses DXC too. FXC stalls optimizing the dynamic material noise evaluator. -->
-  <Target Name="CompileMaterialShaders" BeforeTargets="FxCompile"
+  <!-- The runtime uses DXC too. -->
+  <Target Name="CompileMaterialShaders" BeforeTargets="ClCompile"
           DependsOnTargets="CompileMaterialShadowMapPS;CompileMaterialShadowTransmissionPS;CompileMaterialmodellightingPS;CompileMaterialDeferredLightingPS;CompileMaterialDeferredPS;CompileMaterialGeometryPS;CompileMaterialmodelshaderPS;CompileMaterialmodelshaderPS_MRT;CompileMaterialGPUDrivenOpaquePS"
           Condition="'$(Platform)' == 'x64' and '$(_SkipShaderBuild)' != 'true'" />
   <Target Name="CompileMaterialDeferredPS" DependsOnTargets="GenerateProceduralGradient"

@@ -15,6 +15,7 @@
 #include "CloudPanorama.hlsli"
 #include "CloudMedium.hlsli"
 #include "HeightFog.hlsli"
+#include "ReflectionMedia.hlsli"
 // 雲のパノラマ（ルート引数 26、t2 space6）。前フレームの CloudRenderer::Render が作る。
 // 雲が無効の間は null SRV（0 = 雲なし）が入る。
 Texture2D<float4> CloudPanoramaTexture : register(t2, space6);
@@ -124,6 +125,21 @@ float3 AddReflectionClouds(float3 origin, float3 direction, float3 skyRadiance)
     const float3 lookup = CloudPanoramaLookupDirection(origin, direction);
     const float4 cloud = CloudPanoramaTexture.SampleLevel(SkyLutSampler, CloudPanoramaUv(lookup), 0);
     return skyRadiance * saturate(1.0f - cloud.a) + max(cloud.rgb, 0.0f);
+}
+
+// 反射レイの霧（ReflectionMedia.hlsli）に渡す、シーンの Sun の照度（反射のライト一覧から探す）。
+float3 ReflectionSunIrradiance()
+{
+    int lightCount = (int)ReflectionExtent.w;
+    [loop] for (int i = 0; i < lightCount; ++i)
+    {
+        ReflectionLight light = ReflectionLights[i];
+        if (light.Flags.y != 0u)
+        {
+            return max(light.Color.rgb, 0.0f) * max(light.Color.a, 0.0f);
+        }
+    }
+    return 0.0f;
 }
 
 // ---- マテリアルグラフの描画時評価（ラスターの MaterialSurface と同じ VM）
@@ -1510,11 +1526,22 @@ void TraceReflectionPixel(uint3 id)
                                                 ray.Origin + direction * sampleDistance, direction, false,
                                                 seed * 7919u + 17u + sampleIndex * 104729u);
 #endif
+            // 水面からヒットした物体までの霧と大気の媒質。
+            sampleRadiance = ApplyReflectionMedia(ray.Origin, direction, sampleDistance,
+                                                  length(ray.Origin - ReflectionCamera.xyz), ReflectionSunIrradiance(),
+                                                  sampleRadiance);
         }
         else
         {
-            sampleRadiance =
-                AddReflectionClouds(ray.Origin, direction, EvaluatePhysicalSky(direction, max(0.001f, roughness * 0.02f)));
+            // 空は画面と同じ距離まで霧に隠れる。パノラマの雲は手前の高さフォグを含んで作ってあるので、
+            // 高さフォグは雲の奥の空にだけ、大気の媒質（画面ではフロクセルフォグ）は雲にも掛ける。
+            const float cameraDistance = length(ray.Origin - ReflectionCamera.xyz);
+            const float3 sunIrradiance = ReflectionSunIrradiance();
+            float3 sky = EvaluatePhysicalSky(direction, max(0.001f, roughness * 0.02f));
+            sky = ApplyReflectionHeightFog(ray.Origin, direction, HeightFogParams2.y, sunIrradiance, sky);
+            sampleRadiance = AddReflectionClouds(ray.Origin, direction, sky);
+            sampleRadiance = ApplyReflectionAtmosphereMedium(ray.Origin, direction, 1e30f, cameraDistance,
+                                                             sunIrradiance, sampleRadiance);
         }
         // 最も近い実ヒットを履歴追跡に使い、空との距離平均で反射像を遠ざけない。
         if (sampleHit && sampleDistance < hitDistance)

@@ -66,5 +66,8 @@ float4 main(PSInputPostProcess input) : SV_Target0
 
     float4 history = CloudHistory.SampleLevel(CloudClamp, previousUv, 0);
     history = clamp(history, low, high);
-    return lerp(current, history, CloudTemporal.y);
+    float4 resolved = lerp(current, history, CloudTemporal.y);
+    // 前フレームの晴れ間が遮光済みの太陽円盤・フレアを再び照らさないようにする。
+    resolved.a = lerp(current.a, resolved.a, smoothstep(0.001, 0.025, current.a));
+    return resolved;
 }

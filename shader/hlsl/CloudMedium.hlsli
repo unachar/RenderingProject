@@ -3,6 +3,9 @@
 Texture3D<float> CloudBaseNoise : register(t31);
 Texture3D<float> CloudDetailNoise : register(t32);
 SamplerState CloudWrap : register(s3);
+#ifdef CLOUD_SUN_VOLUME_REGISTER
+Texture3D<float> CloudSunVolume : register(CLOUD_SUN_VOLUME_REGISTER);
+#endif
 
 struct CloudLayerParameters
 {
@@ -29,6 +32,9 @@ cbuffer CloudParameters : register(b9)
     float4 CloudEvolution;          // 風に伴う形状変化：x = ベース対流位相、yz = 正規化風向き、w = 細部対流位相
     float4x4 CloudPreviousViewProjection; // 前フレームのビュー射影（転置済み。時間方向の蓄積の再投影用）
     float4 CloudTemporal;                 // x = フレーム番号、y = 履歴の混合率（0 で履歴なし）、z = 時間方向のジッター有効、w = 雲間の光芒のコントラスト
+    float4 CloudSunGrid;     // xy = 雲底での格子中心 XZ、zw = 雲底と雲頂
+    float4 CloudSunLight;    // xy = 太陽の XZ / Y、z = 格子の幅、w = 太陽光の光学的厚さの倍率
+    float4 CloudSunSampling; // x = 格子の一辺、y = 高度分割数、z = 光芒のステップ数、w = 多重散乱の比
 };
 
 // 1 ピクセルがサンプル位置で覆う幅（ワールド単位）。0 はフィルターなし（影や光マーチ以外の呼び出し元）。
@@ -318,8 +324,27 @@ uint CloudIntervals(float3 origin, float3 direction, float limit, out float2 int
     return mergedCount;
 }
 
-// detail = false は基本形状だけを返す（詳細ノイズの 3D サンプルを省く）。
-// 空白のスキップと、遠い光のサンプルで使う。浸食は輪郭を削るだけなので、基本形状は上限として安全。
+// 風に追従する連続した 3D 座標で形状を作る。各軸を混ぜ、各帯域の格子をずらす。
+// CloudWind の折り返しは水平 100、鉛直 1300 周期なので係数は 1/100 刻み。
+float CloudSolidNoise(float3 p)
+{
+    const float3x3 coarse = float3x3(0.41, -0.22, 0.34,
+                                   0.33,  0.46, -0.10,
+                                  -0.23,  0.27, 0.45);
+    const float3x3 medium = float3x3(0.77, 0.36, -0.47,
+                                   -0.51, 0.81, -0.22,
+                                    0.31, 0.42, 0.83);
+    const float3x3 fine = float3x3(-0.56, 0.81, 1.01,
+                                    1.24, 0.64, 0.17,
+                                   -0.36, 0.96, -0.96);
+    float a = CloudBaseNoise.SampleLevel(CloudWrap, mul(coarse, p), 0);
+    float b = CloudBaseNoise.SampleLevel(CloudWrap, mul(medium, p) + float3(0.29, 0.71, 0.13), 0);
+    float c = CloudBaseNoise.SampleLevel(CloudWrap, mul(fine, p) + float3(0.83, 0.17, 0.47), 0);
+    // 二乗和をほぼ 1 に保ち、合成で密度のコントラストが落ちるのを防ぐ。
+    return 0.49 + dot(float3(a, b, c) - 0.49, float3(0.60, 0.66, 0.45));
+}
+
+// detail = false は空白の探索に使う。浸食は輪郭を削るだけなので、基本形状は密度の上限になる。
 float CloudLayerDensityLod(float3 worldPosition, CloudLayerParameters layer, uint index, bool detail)
 {
     [branch] if (CloudUsesSimulation())
@@ -357,9 +382,11 @@ float CloudLayerDensityLod(float3 worldPosition, CloudLayerParameters layer, uin
     float warpB = CloudDetailNoise.SampleLevel(CloudWrap, warpUvB, 0);
     float3 warpVector = float3(warpA - 0.5, (warpA - warpB) * 0.65, warpB - 0.5);
     float warpStrength = lerp(0.035, 0.095, height);
-    float3 advectedBaseUv = baseUv + warpVector * warpStrength;
+    float3 broadUv = baseUv * 0.17 + baseUv.zxy * 0.07;
+    float broad = CloudDetailNoise.SampleLevel(CloudWrap, broadUv, 0) - 0.5;
+    float3 advectedBaseUv = baseUv + warpVector * warpStrength + broad * float3(0.31, -0.23, 0.37);
 
-    float baseNoise = CloudBaseNoise.SampleLevel(CloudWrap, advectedBaseUv, 0);
+    float baseNoise = CloudSolidNoise(advectedBaseUv);
     baseNoise = saturate((baseNoise - 0.2) / 0.6);
 
     // 緩やかな凝結・蒸発による被覆率ゆらぎ（0 や 1 付近では破綻しないよう両端を減衰させる）。
@@ -373,7 +400,9 @@ float CloudLayerDensityLod(float3 worldPosition, CloudLayerParameters layer, uin
         return 0;
     }
     // 上部ほど丸く（積雲のカリフラワー状）、下部ほど平らになる高さ依存の形状
-    float coverageShape = shape * gradient;
+    // 対流の強弱で雲頂の高さを変え、薄い縁ほど早く丸める。
+    float crown = smoothstep(0.48, 0.96, height) * saturate(0.95 - warpA);
+    float coverageShape = shape * gradient * (1.0 - crown * (1.0 - shape));
     if (!detail)
     {
         return saturate(coverageShape) * layer.Layer.w;
@@ -382,10 +411,18 @@ float CloudLayerDensityLod(float3 worldPosition, CloudLayerParameters layer, uin
     float3 detailUv = worldPosition * layer.Shape.y + noiseOffset;
     detailUv.xz -= layer.Wind.zw + windDir * (height * 0.18);
     detailUv.y -= detailPhase * 0.85;
-    detailUv += warpVector * 0.14;
+    detailUv += warpVector * 0.14 + broad * float3(-0.37, 0.21, 0.53);
     float detailNoise = CloudDetailNoise.SampleLevel(CloudWrap, detailUv, 0);
     // 遠景では詳細ノイズ（32^3）の 1 テクセルがピクセルより小さくなり、風で動くと縞やちらつきになる。
     // ピクセルで解像できない分は平均値（0.5）へ寄せる（ミップの代わりの前置フィルター）。
+    float fineVisibility = CloudNoiseVisibility(layer.Shape.y * 2.0, 32.0);
+    [branch] if (fineVisibility > 0 && layer.Shape.z > 0)
+    {
+        // 詳細座標は 1 周期で折り返すため、整数倍で連続性を保つ。
+        float3 fineUv = detailUv.zxy * 2.0 + warpVector.yzx * 0.23;
+        float fineNoise = CloudDetailNoise.SampleLevel(CloudWrap, fineUv, 0);
+        detailNoise = saturate(detailNoise + (fineNoise - 0.5) * 0.42 * fineVisibility);
+    }
     detailNoise = lerp(0.5, detailNoise, CloudNoiseVisibility(layer.Shape.y, 32.0));
     // 下側は細かく（ちぎれた雲底）、上側はふくらんだ（反転した）詳細で浸食する
     float detailModifier = lerp(detailNoise, 1.0 - detailNoise, saturate(height * 3.5));
@@ -425,45 +462,35 @@ float CloudDensityLod(float3 worldPosition, bool detail)
     return density;
 }
 
-// 空の光（環境光）がどれだけ届くか：真上の 2 点の雲による遮り（雲解像モデル用）。
-// 光は多重散乱で回り込むので、光学的厚さを 1/10 に弱めて使う（濃い雲の内部でも真っ暗にしない）。
-// 雲底や塔の間の谷間が暗く、雲頂が明るくなり、のっぺりした一様な明るさを崩す。
-float CloudSimulationSkyVisibility(float3 position, float distance)
+// 月光、低い太陽、光学的厚さの格子外の直接積分。雲層の隙間にはステップを使わず、
+// 離れた上層も積分する。重なる層は CloudIntervals がまとめ、密度を一度だけ足す。
+float CloudMarchOpticalDepth(float3 position, float3 towardLight, float nearDistance, float angularDiameter = 0)
 {
-    const float3 up = float3(0, 1, 0);
-    float opticalDepth = CloudDensityLod(position + up * (distance * 0.08), false) * (distance * 0.16) +
-                         CloudDensityLod(position + up * (distance * 0.30), false) * (distance * 0.28);
-    return exp(-0.1 * CloudSimulationVertical.w * opticalDepth * CloudShape.w);
-}
-
-// 雲の内部の照明用の光マーチ。地表の影用（CloudLightTransmittance）とは別。
-//  ・距離を指数的に伸ばす（近くは細かく、遠くは粗く）。全区間（数 km）を等分していた従来より、
-//    自己遮蔽の細部が出て、サンプル数も少なくて済む
-//  ・最初の 2 サンプル以外は基本形状のみ（詳細ノイズを省く）
-//  ・最後に長いサンプルを 1 つ追加して、遠くの雲の塊による遮蔽も拾う
-float CloudMarchOpticalDepth(float3 position, float3 towardLight, float maxDistance)
-{
-    const uint stepCount = clamp(CloudQuality.y, 2u, 16u);
+    const uint stepCount = clamp(CloudQuality.y, 1u, 32u);
+    float2 intervals[4];
+    uint count = CloudIntervals(position, towardLight, CloudTrace.x, intervals);
     float opticalDepth = 0;
-    float previous = 0;
-    // 1 + r + r^2 + ... = maxDistance になる公比 r = 1.6 の等比数列
-    const float ratio = 1.6;
-    float first = maxDistance * (ratio - 1) / (pow(ratio, (float)stepCount) - 1);
-    float segment = first;
-    [loop] for (uint i = 0; i < stepCount; ++i)
+    float footprint = CloudSampleFootprint;
+    [loop] for (uint interval = 0; interval < count; ++interval)
     {
-        float distance = previous + segment * 0.5;
-        float density = CloudDensityLod(position + towardLight * distance, i < 2);
-        opticalDepth += density * segment;
-        previous += segment;
-        segment *= ratio;
-        if (opticalDepth * CloudShape.w > 9.21)
+        float lengthInCloud = intervals[interval].y - intervals[interval].x;
+        // 長い斜光路は手前を細かくする。近距離の目安で積分自体を打ち切らない。
+        float bias = 0.65 * saturate(1 - nearDistance / max(lengthInCloud, 1e-5));
+        float previous = 0;
+        [loop] for (uint i = 0; i < stepCount; ++i)
         {
-            return opticalDepth;
+            float t = (float)(i + 1) / stepCount;
+            float next = lengthInCloud * lerp(t, t * t, bias);
+            float ds = next - previous;
+            float distance = intervals[interval].x + (previous + next) * 0.5;
+            previous = next;
+            CloudSampleFootprint = max(footprint, distance * angularDiameter);
+            opticalDepth += CloudDensity(position + towardLight * distance) * ds;
+            CloudSampleFootprint = footprint;
+            if (opticalDepth * CloudShape.w > 48.0)
+                return opticalDepth;
         }
     }
-    // 遠方の塊：光線方向に maxDistance の 3 倍先を 1 サンプル
-    opticalDepth += CloudDensityLod(position + towardLight * (maxDistance * 2.5), false) * maxDistance * 2.0;
     return opticalDepth;
 }
 
@@ -509,33 +536,109 @@ float CloudPhase(float cosine, float anisotropyScale)
     return CloudDualPhase(cosine, CloudLighting.x * anisotropyScale);
 }
 
+static const float CloudSolarRadius = 0.00465;
+
+float CloudSunDepthScale()
+{
+    return CloudSunLight.w > 0 ? CloudSunLight.w : 1.0;
+}
+
+#ifdef CLOUD_SUN_VOLUME_REGISTER
+bool CloudSunGridMatches(float3 sun)
+{
+    float3 axis = normalize(float3(CloudSunLight.x, 1, CloudSunLight.y));
+    return CloudSunSampling.x > 0 && dot(sun, axis) > 0.999999;
+}
+
+// 格子は太陽光線に沿って傾けてあるので、同じ光線上では uv が一定。
+// 透過率でなく光学的厚さを補間し、薄い隣接セルからの光漏れを抑える。
+float3 CloudSunGridCoord(float3 p)
+{
+    float2 base = p.xz + (CloudSunGrid.z - p.y) * CloudSunLight.xy;
+    // 中心ほど細かく、水平線に近づくほど粗くする。逆変換は CloudSunVolumeCS。
+    float2 offset = base - CloudSunGrid.xy;
+    return float3(offset / (CloudSunLight.z + 2 * abs(offset)) + 0.5,
+                  (CloudSunGrid.w - p.y) / (CloudSunGrid.w - CloudSunGrid.z));
+}
+
+float CloudSunGridWeight(float2 uv)
+{
+    float2 edge = min(uv, 1.0 - uv);
+    return smoothstep(0.5, 3.5, min(edge.x, edge.y) * CloudSunSampling.x);
+}
+
+float CloudReadSunDepth(float3 coord)
+{
+    uint w, h, d;
+    CloudSunVolume.GetDimensions(w, h, d);
+    float resolution = CloudSunSampling.x;
+    float2 xy = clamp(coord.xy * resolution, 0.5, resolution - 0.5);
+    float z = saturate(coord.z) * CloudSunSampling.y + 0.5;
+    return CloudSunVolume.SampleLevel(CloudWrap, float3(xy, z) / float3(w, h, d), 0);
+}
+#endif
+
+float CloudSunOpticalDepth(float3 position, float3 towardSun, float angularDiameter)
+{
+    float weight = 0;
+    float tau = 0;
+#ifdef CLOUD_SUN_VOLUME_REGISTER
+    [branch] if (CloudSunGridMatches(towardSun))
+    {
+        if (position.y >= CloudSunGrid.w)
+            return 0;
+        float3 coord = CloudSunGridCoord(position);
+        weight = CloudSunGridWeight(coord.xy);
+        tau = CloudReadSunDepth(coord);
+        [branch] if (weight >= 1)
+            return tau;
+    }
+#endif
+    float integral = CloudMarchOpticalDepth(position, towardSun, CloudTrace.x, angularDiameter);
+    return lerp(integral * CloudShape.w, tau, weight);
+}
+
+// 太陽方向の光学的厚さ。手前の区間 [0, nearDistance] は詳細ノイズ込みで細かく積分し、その先だけ格子を読む。
+// 格子は高度方向に粗く（1 分割が数百 m）、雲の表面で直接読むと分割ごとの折れ目が等高線状の縞になる。
+// 表面の明るさは手前の数百 m でほぼ決まるので、そこを正確に求めれば格子の誤差は見えなくなる。
+//   nearDepth：手前の区間だけの光学的厚さ（多重散乱が育つ深さの目安に使う）
+// 手前の区間のステップ数。粗くてよい用途（反射用パノラマ）は include の前に定義し直して減らす。
+#ifndef CLOUD_SUN_NEAR_STEPS
+#define CLOUD_SUN_NEAR_STEPS CloudQuality.y
+#endif
+float CloudSunOpticalDepthSplit(float3 position, float3 towardSun, float nearDistance, float angularDiameter,
+                                out float nearDepth)
+{
+    const uint stepCount = clamp(CLOUD_SUN_NEAR_STEPS, 1u, 32u);
+    const float footprint = CloudSampleFootprint;
+    float previous = 0;
+    float densityIntegral = 0;
+    [loop] for (uint i = 0; i < stepCount; ++i)
+    {
+        // 表面に近いほど細かい 2 次の刻み。
+        float t = (float)(i + 1) / stepCount;
+        float next = nearDistance * t * t;
+        float distance = (previous + next) * 0.5;
+        CloudSampleFootprint = max(footprint, distance * angularDiameter);
+        densityIntegral += CloudDensity(position + towardSun * distance) * (next - previous);
+        previous = next;
+    }
+    CloudSampleFootprint = footprint;
+    nearDepth = densityIntegral * CloudShape.w;
+    // 手前だけで光が届かないほど厚ければ、先を読む必要はない。
+    [branch] if (nearDepth > 48.0)
+    {
+        return nearDepth;
+    }
+    return nearDepth + CloudSunOpticalDepth(position + towardSun * nearDistance, towardSun, angularDiameter);
+}
+
 float CloudLightTransmittance(float3 position, float3 towardSun, float angularDiameter = 0)
 {
-    float2 intervals[4];
-    uint count = CloudIntervals(position, towardSun, CloudTrace.x, intervals);
-    float opticalDepth = 0;
-    [loop] for (uint interval = 0; interval < count; ++interval)
-    {
-        float stepLength = (intervals[interval].y - intervals[interval].x) / max(CloudQuality.y, 1u);
-        [loop] for (uint sample = 0; sample < CloudQuality.y; ++sample)
-        {
-            float distance = intervals[interval].x + (sample + 0.5) * stepLength;
-            // 太陽円盤が雲層で覆う幅より細かい侵食ノイズを平均化する。
-            float previousFootprint = CloudSampleFootprint;
-            CloudSampleFootprint = max(previousFootprint, distance * angularDiameter);
-            opticalDepth += CloudDensity(position + towardSun * distance) * stepLength;
-            CloudSampleFootprint = previousFootprint;
-            if (opticalDepth * CloudShape.w > 9.21)
-            {
-                return 0;
-            }
-        }
-    }
-    return exp(-opticalDepth * CloudShape.w);
+    return exp(-CloudSunOpticalDepth(position, towardSun, angularDiameter) * CloudSunDepthScale());
 }
 
 // 太陽円盤の等面積サンプル 4 個を平均する（角半径は約 0.266 度）。
-static const float CloudSolarRadius = 0.00465;
 float CloudSolarTransmittance(float3 position, float3 towardSun)
 {
     float3 tangent = normalize(cross(abs(towardSun.y) < 0.99 ? float3(0, 1, 0) : float3(1, 0, 0), towardSun));
@@ -554,7 +657,7 @@ float CloudSolarTransmittance(float3 position, float3 towardSun)
     return transmission * 0.25;
 }
 
-// 月光と光芒用の簡易透過率。光源の中心方向へ 1 本だけ。
+// 月光用の簡易透過率。光源の中心方向へ 1 本だけ。
 // 円盤の 4 サンプル（角半径 0.27 度）は、雲の高さ（数 km）でも数十 m しかずれず、
 // 雲の密度の変化（数百 m 単位）に対して差が見えない。一方コストは 4 倍で、
 // ディファードライティングの全ピクセルで「4 本 × LightSteps 回」の 3D ノイズ評価になっていた。
@@ -584,21 +687,14 @@ float CloudSurfaceTransmittance(float3 position, float3 towardLight)
     return exp(-opticalDepth * CloudShape.w);
 }
 
-// 雲間の光芒だけに作用する。1 未満では遮光を徐々に外し、1 を超えたら光学的厚さを増す。
+// 光学的厚さに倍率を掛ける。完全に遮光された場所に定数の光を加えない。
 // 晴れた隙間（透過率 1）は常に同じ明るさ。ジオメトリの影はこの外で掛ける。
 float CloudShaftTransmittance(float transmission)
 {
     float contrast = CloudTemporal.w;
-    float result = transmission;
-    [branch] if (contrast > 1.0)
-    {
-        result = pow(max(transmission, 0.0), contrast);
-    }
-    else if (contrast < 1.0)
-    {
-        result = lerp(1.0, transmission, contrast);
-    }
-    return result;
+    if (contrast <= 0)
+        return 1;
+    return contrast == 1 ? transmission : pow(saturate(transmission), contrast);
 }
 
 #ifndef CLOUD_MEDIUM_NO_SCENE_LIGHTS
@@ -609,7 +705,7 @@ int CloudSunIndex()
     return index >= 0 && index < min((int)LightCount.x, 160) ? index : -1;
 }
 
-// フロクセル外の大気・高さフォグでは地表と同じ軽量な積分を使う。
+// 光芒には侵食後の密度と太陽円盤の投影幅を使う。
 // 地表の雲影フラグ（CloudTrace.w）は CPU 側の連動設定でのみ参照する。
 float CloudShaftSunVisibility(float3 position)
 {
@@ -618,8 +714,55 @@ float CloudShaftSunVisibility(float3 position)
         return 1.0;
     }
     float3 towardSun = SafeNormalizeCommon(SkySunDirection.xyz, float3(0, 1, 0));
-    return towardSun.y > 0 ? CloudShaftTransmittance(CloudSurfaceTransmittance(position, towardSun)) : 0.0;
+    return towardSun.y > 0 ? CloudShaftTransmittance(CloudLightTransmittance(position, towardSun, 2 * CloudSolarRadius)) : 0.0;
 }
+
+#ifdef CLOUD_SUN_VOLUME_REGISTER
+// 光芒のレイマーチの各サンプル用。遮光格子の光学的厚さだけを読み、光マーチはしない。
+// gridWeight が 1 未満なら格子の外周か外側なので、呼び出し側で CloudShaftRayFallback の値と混ぜる。
+float CloudShaftGridVisibility(float3 position, bool gridMatches, out float gridWeight)
+{
+    bool aboveClouds = position.y >= CloudSunGrid.w; // 雲頂より上には雲の影が落ちない。
+    float3 coord = CloudSunGridCoord(position);
+    gridWeight = gridMatches ? (aboveClouds ? 1.0 : CloudSunGridWeight(coord.xy)) : 0.0;
+    float tau = gridMatches && !aboveClouds ? CloudReadSunDepth(coord) : 0.0;
+    return CloudShaftTransmittance(exp(-tau * CloudSunDepthScale()));
+}
+
+// 格子の外（低い太陽、格子の外周）で使う遮光を、レイの区間ごとに 1 回だけ光マーチで求める。
+// 区間の両端が格子の内側なら、格子は凸なので区間全体が格子内にあり光マーチしない。
+// 侵食込みの光マーチは重いので、光芒の各ステップでは格子だけを読む。
+float CloudShaftRayFallback(float3 start, float3 end)
+{
+    if (CloudTrace.z < 0.5 || CloudTemporal.w <= 0.0 || CloudSunIndex() < 0)
+    {
+        return 1.0;
+    }
+    float3 towardSun = SafeNormalizeCommon(SkySunDirection.xyz, float3(0, 1, 0));
+    bool gridMatches = CloudSunGridMatches(towardSun);
+    float startWeight, endWeight;
+    CloudShaftGridVisibility(start, gridMatches, startWeight);
+    CloudShaftGridVisibility(end, gridMatches, endWeight);
+    float fallback = 1.0;
+    [branch] if (min(startWeight, endWeight) < 1.0)
+    {
+        fallback = CloudShaftSunVisibility(0.5 * (start + end));
+    }
+    return fallback;
+}
+
+// 光芒のレイの各サンプルでの雲の遮光（CloudShaftSunVisibility の格子版）。
+float CloudShaftSampleVisibility(float3 position, float fallback)
+{
+    float3 towardSun = SafeNormalizeCommon(SkySunDirection.xyz, float3(0, 1, 0));
+    float enabled = CloudTrace.z > 0.5 && CloudTemporal.w > 0.0 && CloudSunIndex() >= 0 ? 1.0 : 0.0;
+    float gridWeight;
+    float visibility = CloudShaftGridVisibility(position, CloudSunGridMatches(towardSun), gridWeight);
+    // 地平線より下の太陽は惑星が遮る。
+    visibility = lerp(fallback, visibility, gridWeight) * (towardSun.y > 0 ? 1.0 : 0.0);
+    return lerp(1.0, visibility, enabled);
+}
+#endif
 
 float CloudSunVisibility(float3 position)
 {

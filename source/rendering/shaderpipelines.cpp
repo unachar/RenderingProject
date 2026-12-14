@@ -361,7 +361,7 @@ bool ShaderPipelines::CreatePostProcessPipeline()
     shadowMaterialRanges[1].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, g_kGLASS_MAX_MESHES, 1, 12);
     shadowMaterialRanges[2].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, g_kGLASS_MAX_MESHES, 0, 13);
     shadowMaterialRanges[3].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, g_kGLASS_MAX_MESHES, 0, 14);
-    CD3DX12_ROOT_PARAMETER params[40];
+    CD3DX12_ROOT_PARAMETER params[41];
     params[0].InitAsDescriptorTable(1, &ranges[0], D3D12_SHADER_VISIBILITY_PIXEL);
     params[1].InitAsConstantBufferView(0, 0, D3D12_SHADER_VISIBILITY_PIXEL);
     params[2].InitAsConstantBufferView(1, 0, D3D12_SHADER_VISIBILITY_PIXEL);
@@ -409,6 +409,8 @@ bool ShaderPipelines::CreatePostProcessPipeline()
     params[38].InitAsDescriptorTable(1, &megaLightTextures, D3D12_SHADER_VISIBILITY_PIXEL);
     params[39].InitAsDescriptorTable(_countof(shadowMaterialRanges), shadowMaterialRanges,
                                      D3D12_SHADER_VISIBILITY_PIXEL);
+    CD3DX12_DESCRIPTOR_RANGE cloudSun(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 37);
+    params[40].InitAsDescriptorTable(1, &cloudSun, D3D12_SHADER_VISIBILITY_PIXEL);
     CD3DX12_STATIC_SAMPLER_DESC samplers[4]{};
     // 画面空間のポスト処理は隣接画素を読むため、WRAP だと端で反対側の画素が混ざる。CLAMP にする。
     samplers[0] = CD3DX12_STATIC_SAMPLER_DESC(0, D3D12_FILTER_MIN_MAG_MIP_LINEAR, D3D12_TEXTURE_ADDRESS_MODE_CLAMP,

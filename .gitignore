@@ -93,6 +93,8 @@ vcpkg_installed/
 Testing/
 .cache/
 *.cso
+# DXC の依存ファイル（config/msbuild/DxcProjectShaders.targets）
+shader/hlsl/build/deps/
 init_log.txt
 Save/physics_smoke_progress.txt
 Save/physics_smoke_test.txt

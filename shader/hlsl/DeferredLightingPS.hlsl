@@ -11,6 +11,7 @@ Texture2D<float4> MaterialEmissionAO : register(t33);
 #define SKY_LUT_TRANSMISSION_REGISTER t41
 #define SKY_LUT_SAMPLER_REGISTER s4
 #include "SkyAtmosphere.hlsli"
+#define CLOUD_SUN_VOLUME_REGISTER t37
 #include "CloudMedium.hlsli"
 #pragma warning(disable : 4000)
 

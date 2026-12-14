@@ -1,5 +1,8 @@
-// 反射は画面より粗くてよいので、細かいステップを画面の半分にする（最低 32）。
-#define CLOUD_VIEW_STEPS max(CloudQuality.x / 2u, 32u)
+// 反射は水面で揺らいでぼけるので画面より粗くてよい。細かいステップは画面の半分（32〜48）、
+// 太陽方向の詳細込みの積分は 3 ステップにする（パノラマは画面の雲より画素数が多く、最も重い）。
+#define CLOUD_VIEW_STEPS clamp(CloudQuality.x / 2u, 32u, 48u)
+#define CLOUD_SUN_NEAR_STEPS min(CloudQuality.y, 3u)
+#define CLOUD_SUN_VOLUME_REGISTER t37
 #include "CloudCommon.hlsli"
 #include "CloudMediaInFront.hlsli"
 #include "CloudPanorama.hlsli"

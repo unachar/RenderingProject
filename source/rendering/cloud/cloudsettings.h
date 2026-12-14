@@ -7,7 +7,8 @@ enum class CloudQuality
 {
     Low,
     Medium,
-    High
+    High,
+    Ultra
 };
 enum class CloudPreset
 {
@@ -92,6 +93,13 @@ struct CloudSettings : CloudLayerSettings
     // 旧設定では地表の雲影と雲間の光芒を一緒に切り替えていた。
     bool ShaftsFollowShadows = true;
     float ShaftContrast = 1.0f;
+    static constexpr int MaxShadowResolution = 512;
+    static constexpr int MaxShadowSlices = 48;
+    int ShadowResolution = 256;
+    int ShadowSlices = 24;
+    int ShaftSteps = 64;
+    float SunOpticalDepthScale = 1.0f;
+    float MultipleScattering = 0.4f;
     CloudShapeSource ShapeSource = CloudShapeSource::Procedural;
     // シミュレーションの計算領域（水平は周期境界）を水平方向に敷き詰めて描くか。false なら領域の外は晴れ。
     bool TileSimulation = true;
@@ -111,7 +119,7 @@ struct CloudSettings : CloudLayerSettings
     float SimulationSkyOcclusion = 1.0f;
     float Extinction = 0.12f;
     float PhaseG = 0.65f;
-    float AmbientStrength = 0.5f;
+    float AmbientStrength = 1.0f; // 空と地表からの光の倍率。1 で大気 LUT の空の明るさそのまま
     float PowderStrength = 0.0f;
     float JitterStrength = 1.0f;
     // 時間方向の蓄積：フレームごとにレイをずらして前フレームと混ぜ、縞・段差・遠景のちらつきを消す。
@@ -180,14 +188,31 @@ struct CloudSettings : CloudLayerSettings
             case CloudQuality::Low:
                 ViewSteps = 40;
                 LightSteps = 4;
+                ShadowResolution = 192;
+                ShadowSlices = 16;
+                ShaftSteps = 32;
                 break;
             case CloudQuality::Medium:
                 ViewSteps = 64;
                 LightSteps = 6;
+                ShadowResolution = 256;
+                ShadowSlices = 24;
+                ShaftSteps = 64;
                 break;
+            case CloudQuality::Ultra:
+                ViewSteps = 144;
+                LightSteps = 16;
+                ShadowResolution = MaxShadowResolution;
+                ShadowSlices = MaxShadowSlices;
+                ShaftSteps = 128;
+                ResolutionScale = 0.75f;
+                return;
             default:
                 ViewSteps = 96;
-                LightSteps = 8;
+                LightSteps = 10;
+                ShadowResolution = 384;
+                ShadowSlices = 32;
+                ShaftSteps = 96;
                 break;
         }
         ResolutionScale = 0.5f;
@@ -208,6 +233,11 @@ struct CloudSettings : CloudLayerSettings
             return std::clamp(std::isfinite(value) ? value : fallback, low, high);
         };
         ShaftContrast = bounded(ShaftContrast, 1.0f, 0, 4);
+        ShadowResolution = std::clamp(ShadowResolution, 128, MaxShadowResolution);
+        ShadowSlices = std::clamp(ShadowSlices, 8, MaxShadowSlices);
+        ShaftSteps = std::clamp(ShaftSteps, 16, 192);
+        SunOpticalDepthScale = bounded(SunOpticalDepthScale, 1.0f, 0.25f, 4);
+        MultipleScattering = bounded(MultipleScattering, 0.4f, 0, 0.85f);
         LayerCount = std::clamp(LayerCount, 1, MaxLayers);
         ValidateLayer();
         for (auto& layer : AdditionalLayers)
@@ -225,7 +255,7 @@ struct CloudSettings : CloudLayerSettings
         SimulationSkyOcclusion = bounded(SimulationSkyOcclusion, 1.0f, 0, 4);
         Extinction = bounded(Extinction, 0.12f, 0, 10);
         PhaseG = bounded(PhaseG, 0.65f, -0.9f, 0.9f);
-        AmbientStrength = bounded(AmbientStrength, 0.5f, 0, 10);
+        AmbientStrength = bounded(AmbientStrength, 1.0f, 0, 10);
         PowderStrength = bounded(PowderStrength, 0, 0, 2);
         JitterStrength = bounded(JitterStrength, 1, 0, 1);
         WindX = bounded(WindX, 1, -1, 1);
@@ -234,8 +264,8 @@ struct CloudSettings : CloudLayerSettings
         MaxTraceDistance = bounded(MaxTraceDistance, 2000, 0.1f, 100000);
         ResolutionScale = bounded(ResolutionScale, 0.5f, 0.25f, 1);
         NoiseSlice = bounded(NoiseSlice, 0.5f, 0, 1);
-        ViewSteps = std::clamp(ViewSteps, 1, 192);
-        LightSteps = std::clamp(LightSteps, 1, 16);
+        ViewSteps = std::clamp(ViewSteps, 1, 256);
+        LightSteps = std::clamp(LightSteps, 1, 32);
         Debug = static_cast<CloudDebug>(std::clamp(static_cast<int>(Debug), 0, 7));
     }
 };

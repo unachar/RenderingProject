@@ -1911,6 +1911,11 @@ bool ImGuiManager::PersistentSettings(ostream* output, const string& key, const 
     field("cloud.CastShadows", cloud.CastShadows, 0, 1);
     field("cloud.ShaftsFollowShadows", cloud.ShaftsFollowShadows, 0, 1);
     field("cloud.ShaftContrast", cloud.ShaftContrast, 0, 4);
+    field("cloud.ShadowResolution", cloud.ShadowResolution, 128, CloudSettings::MaxShadowResolution);
+    field("cloud.ShadowSlices", cloud.ShadowSlices, 8, CloudSettings::MaxShadowSlices);
+    field("cloud.ShaftSteps", cloud.ShaftSteps, 16, 192);
+    field("cloud.SunOpticalDepthScale", cloud.SunOpticalDepthScale, 0.25f, 4);
+    field("cloud.MultipleScattering", cloud.MultipleScattering, 0, 0.85f);
     field("cloud.ShapeSource", cloud.ShapeSource, 0, 1);
     field("cloud.TileSimulation", cloud.TileSimulation, 0, 1);
     field("cloud.SimulationFilter", cloud.SimulationFilter, 0, 1);

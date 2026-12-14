@@ -166,7 +166,7 @@ class AdvancedEffects final
         ranges[2].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 2, 0, 11);
         ranges[3].Init(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 2, 0, 11);
         ranges[4].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, RendererState::g_kMAX_SRVS, 0, 5);
-        ranges[5].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 2, 31);
+        ranges[5].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 5, 31);
         // 15：大気 LUT の空の表示（散乱・透過率）。高さフォグの空の光（t0、t1 space12）
         ranges[6].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 2, 0, 12);
         CD3DX12_ROOT_PARAMETER parameters[16];
@@ -444,6 +444,21 @@ class AdvancedEffects final
         commands->SetComputeRootDescriptorTable(12, Gpu(slot * kDescriptorsPerFrame + kIesOffset));
         const auto cloudConstants = CloudRenderer::CopyFogResources(
             s_Device.Get(), Cpu(slot * kDescriptorsPerFrame + kCloudOffset), frameIndex);
+        ID3D12Resource* cloud = fog ? CloudRenderer::GetRenderedCloudResource(frameIndex) : nullptr;
+        ID3D12Resource* cloudDepth = fog ? CloudRenderer::GetRenderedCloudDepth(frameIndex) : nullptr;
+        D3D12_SHADER_RESOURCE_VIEW_DESC cloudView{};
+        cloudView.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        cloudView.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
+        cloudView.Format = DXGI_FORMAT_R16_FLOAT;
+        cloudView.Texture3D.MipLevels = 1;
+        const UINT cloudBase = slot * kDescriptorsPerFrame + kCloudOffset;
+        s_Device->CreateShaderResourceView(CloudRenderer::GetSunOpticalDepth(), &cloudView, Cpu(cloudBase + 2));
+        cloudView.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        cloudView.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        cloudView.Texture2D.MipLevels = 1;
+        s_Device->CreateShaderResourceView(cloud, &cloudView, Cpu(cloudBase + 3));
+        cloudView.Format = DXGI_FORMAT_R32G32_FLOAT;
+        s_Device->CreateShaderResourceView(cloudDepth, &cloudView, Cpu(cloudBase + 4));
         commands->SetComputeRootDescriptorTable(13, Gpu(slot * kDescriptorsPerFrame + kCloudOffset));
         AtmosphereLut::WriteSrvs(s_Device.Get(), Cpu(slot * kDescriptorsPerFrame + kSkyLutOffset),
                                  Cpu(slot * kDescriptorsPerFrame + kSkyLutOffset + 1));
@@ -476,8 +491,18 @@ class AdvancedEffects final
             s_FogHistoryValid = true;
         }
         Barrier(commands, s_PostA.Get(), kRead, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        if (cloud && cloudDepth)
+        {
+            Barrier(commands, cloud, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, kRead);
+            Barrier(commands, cloudDepth, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, kRead);
+        }
         commands->SetPipelineState(s_Composite.Get());
         commands->Dispatch(groupsX, groupsY, 1);
+        if (cloud && cloudDepth)
+        {
+            Barrier(commands, cloud, kRead, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+            Barrier(commands, cloudDepth, kRead, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        }
         Barrier(commands, s_PostA.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kRead);
         if (exposure)
         {
@@ -608,7 +633,7 @@ class AdvancedEffects final
     static constexpr UINT kIesOffset = kHalfUavOffset + 2;
     inline static uint64_t s_IesDescriptorRevisions[kFrames]{};
     static constexpr UINT kCloudOffset = kIesOffset + RendererState::g_kMAX_SRVS;
-    static constexpr UINT kSkyLutOffset = kCloudOffset + 2;
+    static constexpr UINT kSkyLutOffset = kCloudOffset + 5;
     static constexpr UINT kDescriptorsPerFrame = kSkyLutOffset + 2;
     static constexpr UINT kMaxLights = 32;
     static constexpr UINT kMaxLocalFog = 16;

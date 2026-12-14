@@ -76,7 +76,47 @@ HeightFogRayLighting HeightFogPrepareRayLighting(float3 cameraPos, float3 viewDi
     return lighting;
 }
 
-// 影を追わない区間の解析的な積分（平均密度、照明は区間の代表点 1 点で近似し、雲の影だけを見る）。
+// 雲の手前の霧に落ちる影。各区間の寄与は消散の解析積分で重み付けする。
+// 格子の端を越える場合だけ、外側の影を代表点からの光マーチで補う。
+float HeightFogCloudVisibility(float3 start, float3 ray, float lengthToEnd, float3 sun, float segmentT)
+{
+    if (CloudTrace.z < 0.5 || CloudTemporal.w <= 0)
+        return 1;
+    float3 representative = start + ray * (min(lengthToEnd, 2000.0) * 0.5);
+    const bool useGrid = CloudSunGridMatches(sun) && segmentT <= 0.99999;
+    // 格子を使えない場合は全区間を代表点の光マーチで近似する（outside = 1、正規化 1）。
+    float lit = 0;
+    float outside = 1;
+    float normalization = 1;
+    [branch] if (useGrid)
+    {
+        int count = max(8, (int)CloudSunSampling.z / 2);
+        float originHeight = start.y - HeightFogParams0.z;
+        float previous = 0;
+        float viewT = 1;
+        outside = 0;
+        normalization = max(1 - segmentT, 1e-5);
+        [loop] for (int i = 0; i < count; ++i)
+        {
+            float t = (float)(i + 1) / count;
+            float distance = lengthToEnd * t * t;
+            float nextT = exp(-HeightFogOpticalDepth(originHeight, originHeight + ray.y * distance, distance));
+            float3 coord = CloudSunGridCoord(start + ray * (0.5 * (previous + distance)));
+            float grid = CloudSunGridWeight(coord.xy);
+            float weight = max(viewT - nextT, 0);
+            outside += weight * (1 - grid);
+            lit += weight * grid * exp(-CloudReadSunDepth(coord) * CloudSunDepthScale() * CloudTemporal.w);
+            previous = distance;
+            viewT = nextT;
+        }
+    }
+    // 光マーチは重いので呼び出し箇所を 1 つにまとめる。
+    [branch] if (outside > 0)
+        lit += outside * CloudShaftSunVisibility(representative);
+    return saturate(lit / normalization);
+}
+
+// シーンの影を追わない区間でも、太陽方向の雲の厚さは区間全体で評価する。
 void HeightFogIntegrateAnalytic(HeightFogRayLighting lighting, float3 start, float3 viewDir, float segmentLength,
                                 inout float3 scattering, inout float transmittance)
 {
@@ -91,9 +131,10 @@ void HeightFogIntegrateAnalytic(HeightFogRayLighting lighting, float3 start, flo
     float sunResponse = 0.0f;
     if (lighting.SunLit)
     {
-        sunResponse = HeightFogSunResponse(lighting.SunPhases,
-                                           HeightFogLightOpticalDepth(representative, lighting.TowardSun),
-                                           CloudShaftSunVisibility(representative));
+        // 雲で遮られた直射光は、霧の高次散乱の近似で復活させない。
+        sunResponse = HeightFogCloudVisibility(start, viewDir, segmentLength, lighting.TowardSun, segmentTransmittance) *
+                      HeightFogSunResponse(lighting.SunPhases,
+                                           HeightFogLightOpticalDepth(representative, lighting.TowardSun), 1.0f);
     }
     float3 albedo = saturate(HeightFogParams1.rgb);
     scattering += transmittance * albedo * (lighting.SunIrradiance * sunResponse + lighting.UnshadowedRadiance) *

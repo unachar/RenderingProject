@@ -40,6 +40,8 @@ class CloudRenderer
     // このフレームの Render で描いた雲（RGB = 散乱、A = 視線方向の透過率、状態は PIXEL_SHADER_RESOURCE）。
     // 描いていなければ nullptr。太陽・月のレンズフレアの遮蔽判定に使う。
     static ID3D12Resource* GetRenderedCloudResource(UINT frameIndex);
+    static ID3D12Resource* GetRenderedCloudDepth(UINT frameIndex);
+    static ID3D12Resource* GetSunOpticalDepth();
     static ID3D12Resource* GetBaseNoiseResource();
     // 反射用の雲パノラマ（CloudPanorama.hlsli の八面体マップ）の SRV を destination に作る。
     // 直近の Render で更新できていなければ null SRV（反射は空だけ）。状態は常に

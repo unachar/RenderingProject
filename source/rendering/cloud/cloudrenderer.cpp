@@ -42,6 +42,9 @@ namespace
     // パノラマの前フレームの値に新しい結果を混ぜる割合。ステップ開始位置のずらしをフレームごとに変えて
     // ノイズを均す。0.5 なら古い値は数フレームで消えるので、速く動く雲でも尾を引かない。
     constexpr float kPanoramaBlend = 0.5f;
+    // パノラマは前フレームの値が使える間は 1 フレームおきに描く。数 km 先の雲が 2 フレームで動く距離は
+    // 反射のぼけより十分小さく、最も重い雲のパスを半分にできる。
+    constexpr UINT kPanoramaUpdateInterval = 2;
     constexpr DXGI_FORMAT kPanoramaFormat = DXGI_FORMAT_R16G16B16A16_FLOAT;
 
     struct LayerConstants
@@ -84,7 +87,20 @@ namespace
     static_assert(offsetof(Constants, AdditionalLayers) == 112 && offsetof(Constants, Optics) == 256);
     static_assert(offsetof(Constants, Evolution) == 320 && offsetof(Constants, PreviousViewProjection) == 336);
     static_assert(offsetof(Constants, Temporal) == 400);
-    constexpr UINT kConstantStride = (sizeof(Constants) + 255) & ~255u;
+    // b9 の既存フィールドのオフセットを維持し、同じ 512 バイトの枠に光輸送の設定を追加。
+    struct alignas(16) SunConstants
+    {
+        XMFLOAT4 Grid;     // 雲底に投影した格子中心 XZ、雲底 Y、雲頂 Y
+        XMFLOAT4 Light;    // 太陽方向 XZ / Y、格子幅、太陽光の光学的厚さの倍率
+        XMFLOAT4 Sampling; // 有効な幅と高さ、奥行きの分割数、光芒のステップ数、多重散乱の比
+    };
+    struct alignas(16) CloudBuffer
+    {
+        Constants Medium;
+        SunConstants Sun;
+    };
+    static_assert(offsetof(CloudBuffer, Sun) == 416 && sizeof(CloudBuffer) == 464);
+    constexpr UINT kConstantStride = (sizeof(CloudBuffer) + 255) & ~255u;
     static_assert(kConstantStride == CloudRenderer::kParameterStride);
 
     struct FrameResources
@@ -179,6 +195,30 @@ namespace
     ComPtr<ID3D12DescriptorHeap> g_Heap;
     ComPtr<ID3D12RootSignature> g_DrawRoot;
     ComPtr<ID3D12RootSignature> g_NoiseRoot;
+    ComPtr<ID3D12RootSignature> g_SunRoot;
+    ComPtr<ID3D12PipelineState> g_SunPso;
+    ComPtr<ID3D12Resource> g_SunVolume;
+    // 太陽光の格子は、配置（格子の位置・向き・雲の形の設定）が変わらない間は数フレームに分けて作り直す。
+    // 風で雲が 1 フレームに動く距離は格子の 1 テクセルよりずっと小さいので、数フレーム前の値で足りる。
+    constexpr UINT kSunVolumeUpdateFrames = 4;
+    // 格子の配置を決める値。風（Wind、Evolution）のように毎フレーム変わる値は含めない。
+    struct SunVolumeLayout
+    {
+        XMFLOAT4 Layer;
+        XMFLOAT4 Shape;
+        XMFLOAT4 AdditionalLayers[CloudSettings::MaxLayers - 1][2]; // Layer と Shape
+        XMFLOAT4 Optics;
+        XMFLOAT4 Simulation;
+        XMFLOAT4 SimulationVertical;
+        XMFLOAT4 SimulationSampling;
+        XMFLOAT4 Grid;
+        XMFLOAT4 Light;
+        XMFLOAT4 Sampling;
+        UINT LayerCount;
+    };
+    SunVolumeLayout g_SunVolumeLayout{};
+    bool g_SunVolumeComplete = false; // 今の配置で格子の全行が書かれているか
+    UINT g_SunVolumeUpdatePhase = 0;
     ComPtr<ID3D12PipelineState> g_RaymarchPso;
     ComPtr<ID3D12PipelineState> g_ResolvePso;
     ComPtr<ID3D12PipelineState> g_CompositeHdrPso;
@@ -203,6 +243,7 @@ namespace
     bool g_PanoramaNeedsClear = false;
     // 直近の Render でパノラマを更新したか。雲を描かなかったフレームの後は反射に古い雲を出さない。
     bool g_PanoramaValid = false;
+    UINT g_PanoramaFramesSinceUpdate = 0;
     // 時間方向の蓄積の状態。Render が History を書き終えたら g_HistoryReady を立て、次の PrepareLighting が使う。
     bool g_HistoryReady = false;
     struct CloudHistoryIdentity
@@ -311,7 +352,7 @@ namespace
             PersistentPsoCache::CreateRootSignature(g_Device, 0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&root)));
     }
 
-    bool LoadCompute(const wchar_t* path, ComPtr<ID3D12PipelineState>& pso)
+    bool LoadCompute(const wchar_t* path, ComPtr<ID3D12PipelineState>& pso, ID3D12RootSignature* root)
     {
         ComPtr<ID3DBlob> shader;
         if (FAILED(D3DReadFileToBlob(path, &shader)))
@@ -319,7 +360,7 @@ namespace
             return false;
         }
         D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
-        desc.pRootSignature = g_NoiseRoot.Get();
+        desc.pRootSignature = root;
         desc.CS = CD3DX12_SHADER_BYTECODE(shader.Get());
         return SUCCEEDED(PersistentPsoCache::Compute(g_Device.Get(), desc, pso));
     }
@@ -372,6 +413,44 @@ namespace
             blend.DestBlendAlpha = D3D12_BLEND_ONE;
         }
         return SUCCEEDED(PersistentPsoCache::Graphics(g_Device.Get(), desc, pso));
+    }
+
+    bool CreateSunVolume()
+    {
+        CD3DX12_DESCRIPTOR_RANGE ranges[3];
+        ranges[0].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 31);
+        ranges[1].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 32);
+        ranges[2].Init(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0);
+        CD3DX12_ROOT_PARAMETER parameters[5];
+        for (UINT i = 0; i < 3; ++i)
+        {
+            parameters[i].InitAsDescriptorTable(1, &ranges[i]);
+        }
+        parameters[3].InitAsConstantBufferView(9);
+        // b10：今回書く行の間隔と開始位置（CloudSunVolumeCS の CloudSunUpdate）
+        parameters[4].InitAsConstants(2, 10);
+        const CD3DX12_STATIC_SAMPLER_DESC wrap(3, D3D12_FILTER_MIN_MAG_MIP_LINEAR, D3D12_TEXTURE_ADDRESS_MODE_WRAP,
+                                               D3D12_TEXTURE_ADDRESS_MODE_WRAP, D3D12_TEXTURE_ADDRESS_MODE_WRAP);
+        const CD3DX12_ROOT_SIGNATURE_DESC root(5, parameters, 1, &wrap);
+        if (!CreateRoot(root, g_SunRoot) ||
+            !LoadCompute(L"shader/hlsl/build/CloudSunVolumeCS.cso", g_SunPso, g_SunRoot.Get()))
+        {
+            return false;
+        }
+        // 解像度変更時も in-flight の記述子を上書きしない。格子の有効範囲だけを描く。
+        const auto heap = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_DEFAULT);
+        const auto desc = CD3DX12_RESOURCE_DESC::Tex3D(DXGI_FORMAT_R16_FLOAT, CloudSettings::MaxShadowResolution,
+            CloudSettings::MaxShadowResolution, CloudSettings::MaxShadowSlices + 1, 1,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        if (FAILED(g_Device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+            D3D12FixBufferState(&heap, &desc, kNoiseRead), nullptr, IID_PPV_ARGS(&g_SunVolume))))
+        {
+            return false;
+        }
+        g_SunVolume->SetName(L"Cloud Sun Optical Depth");
+        g_Device->CreateShaderResourceView(g_SunVolume.Get(), nullptr, Cpu(RendererState::g_kCLOUD_SUN_SRV));
+        g_Device->CreateUnorderedAccessView(g_SunVolume.Get(), nullptr, nullptr, Cpu(RendererState::g_kCLOUD_SUN_UAV));
+        return true;
     }
 
     bool CreateNoise(UINT extent, UINT srvIndex, UINT uavIndex, ComPtr<ID3D12Resource>& resource)
@@ -757,6 +836,118 @@ namespace
                 static_cast<float>(weight)};
     }
 
+    // 雲底でカメラの影を中心にした太陽方向の格子。
+    SunConstants PrepareSunVolume(const Constants& medium)
+    {
+        SunConstants sun{};
+        sun.Light.w = g_Settings.SunOpticalDepthScale;
+        sun.Sampling.z = static_cast<float>(g_Settings.ShaftSteps);
+        sun.Sampling.w = g_Settings.MultipleScattering;
+        if (!g_SunVolume || medium.Trace.z < 0.5f || medium.Shape.w <= 0)
+        {
+            return sun;
+        }
+        const auto direction = AtmosphereLut::ResolveSkySunDirection();
+        if (direction.y < 0.025f)
+        {
+            return sun; // 地平線すれすれでは投影が発散するので雲層を直接積分する。
+        }
+        float bottom = FLT_MAX;
+        float top = -FLT_MAX;
+        for (UINT i = 0; i < medium.Quality.w; ++i)
+        {
+            const auto& layer = i == 0 ? medium.Layer : medium.AdditionalLayers[i - 1].Layer;
+            if (layer.z > 0 && layer.w > 0 && layer.y > layer.x)
+            {
+                bottom = (std::min)(bottom, layer.x);
+                top = (std::max)(top, layer.y);
+            }
+        }
+        if (top <= bottom)
+        {
+            return sun;
+        }
+        XMMATRIX view = XMMatrixIdentity(), projection = XMMatrixIdentity();
+        Camera::GetCameraMatrices(Camera::GetCameraEntity(), view, projection);
+        XMFLOAT3 eye;
+        XMStoreFloat3(&eye, XMMatrixInverse(nullptr, view).r[3]);
+        const float radius = (std::max)(top - bottom, std::abs(bottom - eye.y));
+        const float width = (std::max)(0.1f, (std::min)(6.0f * radius, 2.0f * medium.Trace.x));
+        const float resolution = static_cast<float>(g_Settings.ShadowResolution);
+        const float texel = width / resolution;
+        const float slopeX = direction.x / direction.y;
+        const float slopeZ = direction.z / direction.y;
+        // 光線に沿って雲底へ投影する。中心をテクセルに固定してカメラの微小移動で影が泳ぐのを防ぐ。
+        const float offset = bottom - (std::min)(eye.y, top);
+        sun.Grid = {std::round((eye.x + slopeX * offset) / texel) * texel,
+                    std::round((eye.z + slopeZ * offset) / texel) * texel, bottom, top};
+        sun.Light = {slopeX, slopeZ, width, g_Settings.SunOpticalDepthScale};
+        sun.Sampling.x = resolution;
+        sun.Sampling.y = static_cast<float>(g_Settings.ShadowSlices);
+        return sun;
+    }
+
+    SunVolumeLayout MakeSunVolumeLayout(const Constants& medium, const SunConstants& sun)
+    {
+        SunVolumeLayout layout{};
+        layout.Layer = medium.Layer;
+        layout.Shape = medium.Shape;
+        for (UINT i = 0; i < CloudSettings::MaxLayers - 1; ++i)
+        {
+            layout.AdditionalLayers[i][0] = medium.AdditionalLayers[i].Layer;
+            layout.AdditionalLayers[i][1] = medium.AdditionalLayers[i].Shape;
+        }
+        layout.Optics = medium.Optics;
+        layout.Simulation = medium.Simulation;
+        layout.SimulationVertical = medium.SimulationVertical;
+        layout.SimulationSampling = medium.SimulationSampling;
+        layout.Grid = sun.Grid;
+        layout.Light = sun.Light;
+        layout.Sampling = sun.Sampling;
+        layout.LayerCount = medium.Quality.w;
+        return layout;
+    }
+
+    void DispatchSunVolume(ID3D12GraphicsCommandList* commands, UINT index, const Constants& medium,
+                           const SunConstants& sun)
+    {
+        if (sun.Sampling.x == 0)
+        {
+            g_SunVolumeComplete = false;
+            return;
+        }
+        // 配置が変わったら全行を書き直す。同じ配置なら、行のブロックを数フレームに分けて書く。
+        const SunVolumeLayout layout = MakeSunVolumeLayout(medium, sun);
+        const bool sameLayout = memcmp(&layout, &g_SunVolumeLayout, sizeof(layout)) == 0;
+        UINT rowStride = 1;
+        UINT rowPhase = 0;
+        if (sameLayout && g_SunVolumeComplete)
+        {
+            g_SunVolumeUpdatePhase = (g_SunVolumeUpdatePhase + 1) % kSunVolumeUpdateFrames;
+            rowStride = kSunVolumeUpdateFrames;
+            rowPhase = g_SunVolumeUpdatePhase;
+        }
+        g_SunVolumeLayout = layout;
+        g_SunVolumeComplete = true;
+        RenderProfiler::ScopedEvent profile("Cloud Sun Optical Depth", commands);
+        Transition(commands, g_SunVolume.Get(), kNoiseRead, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        commands->SetComputeRootSignature(g_SunRoot.Get());
+        commands->SetPipelineState(g_SunPso.Get());
+        commands->SetComputeRootDescriptorTable(0, Gpu(ActiveBaseSrv()));
+        commands->SetComputeRootDescriptorTable(1, Gpu(kDetailSrv));
+        commands->SetComputeRootDescriptorTable(2, Gpu(RendererState::g_kCLOUD_SUN_UAV));
+        commands->SetComputeRootConstantBufferView(3, g_Constants->GetGPUVirtualAddress() + index * kConstantStride);
+        const UINT update[2] = {rowStride, rowPhase};
+        commands->SetComputeRoot32BitConstants(4, 2, update, 0);
+        const UINT groups = (static_cast<UINT>(sun.Sampling.x) + 7) / 8;
+        const UINT rowGroups = (groups + rowStride - 1 - rowPhase) / rowStride; // phase から stride おきの行ブロック数
+        if (rowGroups > 0)
+        {
+            commands->Dispatch(groups, rowGroups, 1);
+        }
+        Transition(commands, g_SunVolume.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kNoiseRead);
+    }
+
     // 形状ソースが Simulation のときの定数。モデルの SI 単位からワールド単位へ換算する。
     void FillSimulationConstants(Constants& constants)
     {
@@ -886,6 +1077,7 @@ bool CloudRenderer::Initialize(ID3D12Device* device, ID3D12DescriptorHeap* heap,
     device->CreateShaderResourceView(nullptr, &nullVolume, Cpu(kBaseSrv));
     device->CreateShaderResourceView(nullptr, &nullVolume, Cpu(kDetailSrv));
     nullVolume.Format = DXGI_FORMAT_R16_FLOAT;
+    device->CreateShaderResourceView(nullptr, &nullVolume, Cpu(RendererState::g_kCLOUD_SUN_SRV));
     for (UINT i = 0; i < kFrames; ++i)
     {
         device->CreateShaderResourceView(nullptr, &nullVolume, Cpu(kSimulationSrv + i));
@@ -906,8 +1098,8 @@ bool CloudRenderer::Initialize(ID3D12Device* device, ID3D12DescriptorHeap* heap,
     }
     memset(g_Mapped, 0, kConstantStride * kFrames);
 
-    CD3DX12_DESCRIPTOR_RANGE ranges[9];
-    CD3DX12_ROOT_PARAMETER params[11];
+    CD3DX12_DESCRIPTOR_RANGE ranges[10];
+    CD3DX12_ROOT_PARAMETER params[12];
     for (UINT i = 0; i < 6; ++i)
     {
         ranges[i].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 30 + i);
@@ -924,6 +1116,8 @@ bool CloudRenderer::Initialize(ID3D12Device* device, ID3D12DescriptorHeap* heap,
     ranges[7].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 2, 40);
     ranges[8].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 40, 1);
     params[10].InitAsDescriptorTable(2, &ranges[7], D3D12_SHADER_VISIBILITY_PIXEL);
+    ranges[9].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 37);
+    params[11].InitAsDescriptorTable(1, &ranges[9], D3D12_SHADER_VISIBILITY_PIXEL);
     CD3DX12_STATIC_SAMPLER_DESC samplers[2] = {
         CD3DX12_STATIC_SAMPLER_DESC(3, D3D12_FILTER_MIN_MAG_MIP_LINEAR, D3D12_TEXTURE_ADDRESS_MODE_WRAP,
                                     D3D12_TEXTURE_ADDRESS_MODE_WRAP, D3D12_TEXTURE_ADDRESS_MODE_WRAP),
@@ -949,8 +1143,8 @@ bool CloudRenderer::Initialize(ID3D12Device* device, ID3D12DescriptorHeap* heap,
     {
         return false;
     }
-    if (!LoadCompute(L"shader/hlsl/build/GenerateCloudBaseNoiseCS.cso", g_BasePso) ||
-        !LoadCompute(L"shader/hlsl/build/GenerateCloudDetailNoiseCS.cso", g_DetailPso) ||
+    if (!LoadCompute(L"shader/hlsl/build/GenerateCloudBaseNoiseCS.cso", g_BasePso, g_NoiseRoot.Get()) ||
+        !LoadCompute(L"shader/hlsl/build/GenerateCloudDetailNoiseCS.cso", g_DetailPso, g_NoiseRoot.Get()) ||
         !LoadGraphics(L"shader/hlsl/build/CloudRaymarchPS.cso", DXGI_FORMAT_R16G16B16A16_FLOAT, CloudPass::Raymarch,
                       g_RaymarchPso) ||
         !LoadGraphics(L"shader/hlsl/build/CloudResolvePS.cso", DXGI_FORMAT_R16G16B16A16_FLOAT, CloudPass::Resolve,
@@ -963,6 +1157,10 @@ bool CloudRenderer::Initialize(ID3D12Device* device, ID3D12DescriptorHeap* heap,
     {
         WriteGraphicsLog("Cloud: initialization failed; rendering disabled.\n");
         return false;
+    }
+    if (!CreateSunVolume())
+    {
+        WriteGraphicsLog("Cloud: sun volume unavailable, using light ray marching.\n");
     }
     // 反射の雲は任意機能。作れなくても画面の雲は描き、反射は空だけにする。
     if (!LoadGraphics(L"shader/hlsl/build/CloudPanoramaPS.cso", kPanoramaFormat, CloudPass::Panorama, g_PanoramaPso))
@@ -1017,6 +1215,10 @@ void CloudRenderer::Shutdown()
     g_DetailPso.Reset();
     g_DrawRoot.Reset();
     g_NoiseRoot.Reset();
+    g_SunVolume.Reset();
+    g_SunVolumeComplete = false;
+    g_SunPso.Reset();
+    g_SunRoot.Reset();
     g_Device.Reset();
     g_Heap.Reset();
     g_RtvStart = {};
@@ -1072,6 +1274,16 @@ ID3D12Resource* CloudRenderer::GetRenderedCloudResource(UINT frame)
         return nullptr;
     }
     return g_Frames[g_RenderedIndex].History.Get();
+}
+
+ID3D12Resource* CloudRenderer::GetRenderedCloudDepth(UINT frame)
+{
+    return GetRenderedCloudResource(frame) ? g_Frames[g_RenderedIndex].Depth.Get() : nullptr;
+}
+
+ID3D12Resource* CloudRenderer::GetSunOpticalDepth()
+{
+    return g_SunVolume.Get();
 }
 
 ID3D12Resource* CloudRenderer::GetBaseNoiseResource()
@@ -1140,7 +1352,8 @@ void CloudRenderer::PrepareLighting(ID3D12GraphicsCommandList* commands, UINT fr
     // The physical simulation's independent buoyancy and timestep are unaffected.
     const auto windDirection = CloudWind::Advance(g_Wind, g_Settings.WindX, g_Settings.WindZ,
                                                   g_Settings.WindSpeed, deltaTime);
-    Constants constants{};
+    CloudBuffer buffer{};
+    Constants& constants = buffer.Medium;
     constants.Layer = ResolveLayerForRendering(g_Settings);
     constants.Shape = {g_Settings.BaseScale, g_Settings.DetailScale, g_Settings.DetailStrength, g_Settings.Extinction};
     constants.Lighting = {g_Settings.PhaseG, g_Settings.AmbientStrength, g_Settings.PowderStrength,
@@ -1179,7 +1392,9 @@ void CloudRenderer::PrepareLighting(ID3D12GraphicsCommandList* commands, UINT fr
         constants.Optics = {atmosphere.GroundWorldHeight, atmosphere.MetersPerWorldUnit, 0, 0};
     }
     FillTemporalConstants(constants, index, cloudWidth, cloudHeight);
-    memcpy(g_Mapped + index * kConstantStride, &constants, sizeof(constants));
+    buffer.Sun = PrepareSunVolume(constants);
+    memcpy(g_Mapped + index * kConstantStride, &buffer, sizeof(buffer));
+    DispatchSunVolume(commands, index, buffer.Medium, buffer.Sun);
     // 反射から見える雲の輪郭は、主に最も低い層の下側。層の底から厚さの 1/4 を代表高度にする。
     g_ReflectionCloudHeightValid = false;
     float lowestBottom = 0.0f;
@@ -1298,6 +1513,7 @@ void CloudRenderer::Render(ID3D12GraphicsCommandList* commands, UINT frameIndex,
     RenderProfiler::ScopedEvent total("Cloud Total", commands);
     auto& frame = g_Frames[index];
     commands->SetGraphicsRootSignature(g_DrawRoot.Get());
+    commands->SetGraphicsRootDescriptorTable(11, Gpu(RendererState::g_kCLOUD_SUN_SRV));
     commands->SetGraphicsRootDescriptorTable(0, depth);
     commands->SetGraphicsRootDescriptorTable(1, Gpu(ActiveBaseSrv()));
     commands->SetGraphicsRootDescriptorTable(2, Gpu(kDetailSrv));
@@ -1343,7 +1559,14 @@ void CloudRenderer::Render(ID3D12GraphicsCommandList* commands, UINT frameIndex,
         // 合成は蓄積した結果を読む（t33）
         commands->SetGraphicsRootDescriptorTable(3, Gpu(kHistorySrv + index));
     }
-    if (g_PanoramaPso && EnsurePanorama())
+    const bool reusePanorama = panoramaHistory && !g_PanoramaNeedsClear &&
+                               g_PanoramaFramesSinceUpdate + 1 < kPanoramaUpdateInterval;
+    if (reusePanorama)
+    {
+        ++g_PanoramaFramesSinceUpdate;
+        g_PanoramaValid = true;
+    }
+    else if (g_PanoramaPso && EnsurePanorama())
     {
         // 反射用の雲パノラマ。シーンの深度・雲の画面バッファは読まず、ルート引数 6～8・10 の定数と LUT だけを使う。
         // 合成の前に描き、合成が設定する出力先とビューポートを従来どおり最後に残す。
@@ -1371,6 +1594,7 @@ void CloudRenderer::Render(ID3D12GraphicsCommandList* commands, UINT frameIndex,
         commands->OMSetBlendFactor(defaultBlendFactor);
         Transition(commands, g_Panorama.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, kNoiseRead);
         g_PanoramaValid = true;
+        g_PanoramaFramesSinceUpdate = 0;
     }
     {
         RenderProfiler::ScopedEvent profile("Cloud Composite", commands);
@@ -1653,10 +1877,12 @@ namespace
         ImGui::SeparatorText("光学");
         ImGui::TextWrapped("消散係数は雲水量と雲粒の数濃度から、位相関数は雲粒の直径から求めます（Mie 散乱の近似）。");
         ImGui::SliderFloat("空からの散乱光", &g_Settings.AmbientStrength, 0, 10);
+        ImGui::SetItemTooltip("空と地表の照り返しから雲が受ける光の倍率です。1 で画面の空（大気）の明るさそのまま。");
         ImGui::SliderFloat("上の雲による空の光の遮り", &g_Settings.SimulationSkyOcclusion, 0, 4, "%.2f");
         ImGui::SetItemTooltip("真上にある雲が空の光を遮る強さ。雲底や塔の間の谷間が暗くなり、立体感が出ます。0 で無効。");
         ImGui::SliderFloat("パウダー効果", &g_Settings.PowderStrength, 0, 2, "%.2f");
-        ImGui::SetItemTooltip("雲の縁の、光が入り込みきらない部分を明るくします（こぶの輪郭が際立ちます）。");
+        ImGui::SetItemTooltip("光の入口（太陽側の薄い縁）で多重散乱をさらに弱め、縁の陰影を強めます。\n"
+                              "0 で物理的な近似どおり。1 より大きい値は 1 と同じです。");
         ImGui::TextDisabled("大気・風・地表のフラックスは「科学設定」で変更します。");
     }
 }
@@ -1665,12 +1891,20 @@ void CloudRenderer::DrawDebugUI()
 {
     ImGui::Checkbox("Enable clouds", &g_Settings.Enabled);
     ImGui::Checkbox("Cloud shadows", &g_Settings.CastShadows);
+    ImGui::SliderFloat("太陽光の減衰倍率", &g_Settings.SunOpticalDepthScale, 0.25f, 4, "%.2f");
+    ImGui::SetItemTooltip("太陽方向の光学的厚さに掛ける倍率です。1 で雲の消散係数をそのまま使います。\n"
+                          "雲の裏側や地表に直射光が届きすぎる場合は、少しずつ上げてください。");
+    ImGui::SliderFloat("雲の多重散乱", &g_Settings.MultipleScattering, 0, 0.85f, "%.2f");
+    ImGui::SetItemTooltip("雲の中で何度も散乱して回り込む光の強さです。0.4 で物理的な近似どおり、0 で単一散乱のみ。\n"
+                          "厚い雲の陰を深くするには下げます。");
     ImGui::Checkbox("雲間の光芒を地表の雲影と連動", &g_Settings.ShaftsFollowShadows);
     ImGui::SetItemTooltip("オフにすると、地表の雲影を切っても太陽光が雲の隙間から霧に差し込みます。");
     ImGui::BeginDisabled(g_Settings.ShaftsFollowShadows && !g_Settings.CastShadows);
     ImGui::SliderFloat("雲間の光芒のコントラスト", &g_Settings.ShaftContrast, 0, 4, "%.2f");
     ImGui::SetItemTooltip("大気・フォグの太陽光だけに作用します。0 で雲の遮光なし、1 で通常の透過率、"
                           "1 より大きいと雲の下を暗くして光の筋を際立たせます。");
+    ImGui::SliderInt("光芒のステップ数", &g_Settings.ShaftSteps, 16, 192);
+    ImGui::SetItemTooltip("雲の手前で光の筋に段差が見える場合は増やします。フロクセルでは奥行き分割数に応じてセル内を細分します。");
     ImGui::EndDisabled();
     if (!g_Available)
     {
@@ -1753,7 +1987,9 @@ void CloudRenderer::DrawDebugUI()
         ImGui::DragFloat("Extinction", &g_Settings.Extinction, 0.001f, 0, 10, "%.4f");
         ImGui::SliderFloat("Phase G", &g_Settings.PhaseG, -0.9f, 0.9f);
         ImGui::SliderFloat("Ambient Strength", &g_Settings.AmbientStrength, 0, 10);
+        ImGui::SetItemTooltip("1 = sky radiance from the atmosphere LUT");
         ImGui::SliderFloat("Powder Strength", &g_Settings.PowderStrength, 0, 2);
+        ImGui::SetItemTooltip("Extra darkening of multiple scattering at the sunlit entry edge (0 = physical). Values above 1 act as 1.");
         ImGui::TreePop();
     }
     if (ImGui::TreeNode("Quality"))
@@ -1772,8 +2008,19 @@ void CloudRenderer::DrawDebugUI()
         {
             g_Settings.ApplyQuality(CloudQuality::High);
         }
-        ImGui::SliderInt("View Steps", &g_Settings.ViewSteps, 1, 192);
-        ImGui::SliderInt("Light Steps", &g_Settings.LightSteps, 1, 16);
+        ImGui::SameLine();
+        if (ImGui::Button("Ultra"))
+        {
+            g_Settings.ApplyQuality(CloudQuality::Ultra);
+        }
+        ImGui::SetItemTooltip("高負荷。雲を画面の 75% の幅と高さで描き、光芒を 128 ステップで積分します。");
+        ImGui::SliderInt("View Steps", &g_Settings.ViewSteps, 1, 256);
+        ImGui::SliderInt("Light Steps", &g_Settings.LightSteps, 1, 32);
+        ImGui::SetItemTooltip("月光や、太陽の遮光マップの範囲外で使う光線のサンプル数です。");
+        ImGui::SliderInt("雲影の解像度", &g_Settings.ShadowResolution, 128, CloudSettings::MaxShadowResolution);
+        ImGui::SetItemTooltip("太陽方向から雲を見る格子の一辺です。細い光の筋や雲影の輪郭を細かくします。");
+        ImGui::SliderInt("雲影の高度分割数", &g_Settings.ShadowSlices, 8, CloudSettings::MaxShadowSlices);
+        ImGui::SetItemTooltip("雲頂から雲底までの消散を積分する回数です。薄い雲の見落としや雲内の段差を抑えます。");
         ImGui::DragFloat("Max Trace Distance", &g_Settings.MaxTraceDistance, 10, 0.1f, 100000);
         ImGui::SliderFloat("Resolution Scale", &g_Settings.ResolutionScale, 0.25f, 1);
         ImGui::SliderFloat("Jitter Strength", &g_Settings.JitterStrength, 0, 1);
@@ -1817,7 +2064,8 @@ void CloudRenderer::DrawDebugUI()
     {
         for (const auto& pass : timing.Passes)
         {
-            if (pass.Name == "Cloud Raymarch" || pass.Name == "Cloud Composite" || pass.Name == "Cloud Total")
+            if (pass.Name == "Cloud Sun Optical Depth" || pass.Name == "Cloud Raymarch" ||
+                pass.Name == "Cloud Composite" || pass.Name == "Cloud Total")
             {
                 ImGui::Text("%s: %.3f ms", pass.Name.c_str(), pass.GpuMs);
             }

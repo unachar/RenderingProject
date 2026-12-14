@@ -1018,195 +1018,195 @@
     </ClInclude>
   </ItemGroup>
   <ItemGroup>
-    <FxCompile Include="shader\hlsl\colorshader3dPS.hlsl">
+    <DxcShader Include="shader\hlsl\colorshader3dPS.hlsl">
       <Filter>shader\hlsl</Filter>
-    </FxCompile>
-    <FxCompile Include="shader\hlsl\colorshader3dPS_MRT.hlsl">
+    </DxcShader>
+    <DxcShader Include="shader\hlsl\colorshader3dPS_MRT.hlsl">
       <Filter>shader\hlsl</Filter>
-    </FxCompile>
-    <FxCompile Include="shader\hlsl\colorshader3dVS.hlsl">
+    </DxcShader>
+    <DxcShader Include="shader\hlsl\colorshader3dVS.hlsl">
       <Filter>shader\hlsl</Filter>
-    </FxCompile>
-    <FxCompile Include="shader\hlsl\colorshaderPS.hlsl">
+    </DxcShader>
+    <DxcShader Include="shader\hlsl\colorshaderPS.hlsl">
       <Filter>shader\hlsl</Filter>
-    </FxCompile>
-    <FxCompile Include="shader\hlsl\colorshaderVS.hlsl">
+    </DxcShader>
+    <DxcShader Include="shader\hlsl\colorshaderVS.hlsl">
       <Filter>shader\hlsl</Filter>
-    </FxCompile>
-    <FxCompile Include="shader\hlsl\colorshaderPS_MRT.hlsl">
+    </DxcShader>
+    <DxcShader Include="shader\hlsl\colorshaderPS_MRT.hlsl">
       <Filter>shader\hlsl</Filter>
-    </FxCompile>
-    <FxCompile Include="shader\hlsl\common.hlsl">
+    </DxcShader>
+    <None Include="shader\hlsl\common.hlsl">
       <Filter>shader\hlsl</Filter>
-    </FxCompile>
-    <FxCompile Include="shader\hlsl\debugLinePS.hlsl">
+    </None>
+    <DxcShader Include="shader\hlsl\debugLinePS.hlsl">
       <Filter>shader\hlsl</Filter>
-    </FxCompile>
-    <FxCompile Include="shader\hlsl\debugLinePS_MRT.hlsl">
+    </DxcShader>
+    <DxcShader Include="shader\hlsl\debugLinePS_MRT.hlsl">
       <Filter>shader\hlsl</Filter>
-    </FxCompile>
-    <FxCompile Include="shader\hlsl\debugLineVS.hlsl">
+    </DxcShader>
+    <DxcShader Include="shader\hlsl\debugLineVS.hlsl">
       <Filter>shader\hlsl</Filter>
-    </FxCompile>
-    <FxCompile Include="shader\hlsl\DeferredPS.hlsl">
+    </DxcShader>
+    <None Include="shader\hlsl\DeferredPS.hlsl">
       <Filter>shader\hlsl</Filter>
-    </FxCompile>
-    <FxCompile Include="shader\hlsl\DeferredLightingPS.hlsl">
+    </None>
+    <None Include="shader\hlsl\DeferredLightingPS.hlsl">
       <Filter>shader\hlsl</Filter>
-    </FxCompile>
-    <FxCompile Include="shader\hlsl\AtmosphereGBufferPS.hlsl">
+    </None>
+    <DxcShader Include="shader\hlsl\AtmosphereGBufferPS.hlsl">
       <Filter>shader\hlsl</Filter>
-    </FxCompile>
-    <FxCompile Include="shader\hlsl\GeometryPS.hlsl">
+    </DxcShader>
+    <None Include="shader\hlsl\GeometryPS.hlsl">
       <Filter>shader\hlsl</Filter>
-    </FxCompile>
-    <FxCompile Include="shader\hlsl\colorshader3dInstancedVS.hlsl">
+    </None>
+    <DxcShader Include="shader\hlsl\colorshader3dInstancedVS.hlsl">
       <Filter>shader\hlsl</Filter>
-    </FxCompile>
-    <FxCompile Include="shader\hlsl\modelshaderInstancedVS.hlsl">
+    </DxcShader>
+    <DxcShader Include="shader\hlsl\modelshaderInstancedVS.hlsl">
       <Filter>shader\hlsl</Filter>
-    </FxCompile>
-    <FxCompile Include="shader\hlsl\GpuDrivenCullCS.hlsl">
+    </DxcShader>
+    <DxcShader Include="shader\hlsl\GpuDrivenCullCS.hlsl">
       <Filter>shader\hlsl\gpudriven</Filter>
-    </FxCompile>
-    <FxCompile Include="shader\hlsl\modellighingspeculerPS.hlsl">
+    </DxcShader>
+    <DxcShader Include="shader\hlsl\modellighingspeculerPS.hlsl">
       <Filter>shader\hlsl</Filter>
-    </FxCompile>
-    <FxCompile Include="shader\hlsl\modellightingPS.hlsl">
+    </DxcShader>
+    <None Include="shader\hlsl\modellightingPS.hlsl">
       <Filter>shader\hlsl</Filter>
-    </FxCompile>
-    <FxCompile Include="shader\hlsl\modellightingspeculerVS.hlsl">
+    </None>
+    <DxcShader Include="shader\hlsl\modellightingspeculerVS.hlsl">
       <Filter>shader\hlsl</Filter>
-    </FxCompile>
-    <FxCompile Include="shader\hlsl\modellightingVS.hlsl">
+    </DxcShader>
+    <DxcShader Include="shader\hlsl\modellightingVS.hlsl">
       <Filter>shader\hlsl</Filter>
-    </FxCompile>
-    <FxCompile Include="shader\hlsl\ShadowMapVS.hlsl">
+    </DxcShader>
+    <DxcShader Include="shader\hlsl\ShadowMapVS.hlsl">
       <Filter>shader\hlsl</Filter>
-    </FxCompile>
-    <FxCompile Include="shader\hlsl\ScienceTransportCS.hlsl">
+    </DxcShader>
+    <DxcShader Include="shader\hlsl\ScienceTransportCS.hlsl">
       <Filter>shader\hlsl</Filter>
-    </FxCompile>
-    <FxCompile Include="shader\hlsl\ScienceElectromagneticsCS.hlsl">
+    </DxcShader>
+    <DxcShader Include="shader\hlsl\ScienceElectromagneticsCS.hlsl">
       <Filter>shader\hlsl</Filter>
-    </FxCompile>
-    <FxCompile Include="shader\hlsl\GpuInstanceCullLodCS.hlsl">
+    </DxcShader>
+    <DxcShader Include="shader\hlsl\GpuInstanceCullLodCS.hlsl">
       <Filter>shader\hlsl</Filter>
-    </FxCompile>
-    <FxCompile Include="shader\hlsl\GpuInstanceArgsCS.hlsl">
+    </DxcShader>
+    <DxcShader Include="shader\hlsl\GpuInstanceArgsCS.hlsl">
       <Filter>shader\hlsl</Filter>
-    </FxCompile>
-    <FxCompile Include="shader\hlsl\ShadowMapInstancedVS.hlsl">
+    </DxcShader>
+    <DxcShader Include="shader\hlsl\ShadowMapInstancedVS.hlsl">
       <Filter>shader\hlsl</Filter>
-    </FxCompile>
-    <FxCompile Include="shader\hlsl\modelshaderPS.hlsl">
+    </DxcShader>
+    <None Include="shader\hlsl\modelshaderPS.hlsl">
       <Filter>shader\hlsl</Filter>
-    </FxCompile>
-    <FxCompile Include="shader\hlsl\modelshaderPS_MRT.hlsl">
+    </None>
+    <None Include="shader\hlsl\modelshaderPS_MRT.hlsl">
       <Filter>shader\hlsl</Filter>
-    </FxCompile>
-    <FxCompile Include="shader\hlsl\modelshaderVS.hlsl">
+    </None>
+    <DxcShader Include="shader\hlsl\modelshaderVS.hlsl">
       <Filter>shader\hlsl</Filter>
-    </FxCompile>
-    <FxCompile Include="shader\hlsl\toonOutlinePS.hlsl">
+    </DxcShader>
+    <DxcShader Include="shader\hlsl\toonOutlinePS.hlsl">
       <Filter>shader\hlsl</Filter>
-    </FxCompile>
-    <FxCompile Include="shader\hlsl\toonOutlinePS_MRT.hlsl">
+    </DxcShader>
+    <DxcShader Include="shader\hlsl\toonOutlinePS_MRT.hlsl">
       <Filter>shader\hlsl</Filter>
-    </FxCompile>
-    <FxCompile Include="shader\hlsl\toonOutlineVS.hlsl">
+    </DxcShader>
+    <DxcShader Include="shader\hlsl\toonOutlineVS.hlsl">
       <Filter>shader\hlsl</Filter>
-    </FxCompile>
-    <FxCompile Include="shader\hlsl\postProcessBlurPS.hlsl">
+    </DxcShader>
+    <DxcShader Include="shader\hlsl\postProcessBlurPS.hlsl">
       <Filter>shader\hlsl</Filter>
-    </FxCompile>
-    <FxCompile Include="shader\hlsl\postProcessBloomPS.hlsl">
+    </DxcShader>
+    <DxcShader Include="shader\hlsl\postProcessBloomPS.hlsl">
       <Filter>shader\hlsl</Filter>
-    </FxCompile>
-    <FxCompile Include="shader\hlsl\postProcessNonePS.hlsl">
+    </DxcShader>
+    <DxcShader Include="shader\hlsl\postProcessNonePS.hlsl">
       <Filter>shader\hlsl</Filter>
-    </FxCompile>
-    <FxCompile Include="shader\hlsl\postProcessGrayPS.hlsl">
+    </DxcShader>
+    <DxcShader Include="shader\hlsl\postProcessGrayPS.hlsl">
       <Filter>shader\hlsl</Filter>
-    </FxCompile>
-    <FxCompile Include="shader\hlsl\postProcessInvertPS.hlsl">
+    </DxcShader>
+    <DxcShader Include="shader\hlsl\postProcessInvertPS.hlsl">
       <Filter>shader\hlsl</Filter>
-    </FxCompile>
-    <FxCompile Include="shader\hlsl\postProcessSepiaPS.hlsl">
+    </DxcShader>
+    <DxcShader Include="shader\hlsl\postProcessSepiaPS.hlsl">
       <Filter>shader\hlsl</Filter>
-    </FxCompile>
-    <FxCompile Include="shader\hlsl\UpscaleBilateralPS.hlsl">
+    </DxcShader>
+    <DxcShader Include="shader\hlsl\UpscaleBilateralPS.hlsl">
       <Filter>shader\hlsl</Filter>
-    </FxCompile>
-    <FxCompile Include="shader\hlsl\FsrEasuCS.hlsl">
+    </DxcShader>
+    <DxcShader Include="shader\hlsl\FsrEasuCS.hlsl">
       <Filter>shader\hlsl</Filter>
-    </FxCompile>
-    <FxCompile Include="shader\hlsl\FsrRcasCS.hlsl">
+    </DxcShader>
+    <DxcShader Include="shader\hlsl\FsrRcasCS.hlsl">
       <Filter>shader\hlsl</Filter>
-    </FxCompile>
-    <FxCompile Include="shader\hlsl\VisibilityPS.hlsl">
+    </DxcShader>
+    <DxcShader Include="shader\hlsl\VisibilityPS.hlsl">
       <Filter>shader\hlsl</Filter>
-    </FxCompile>
-    <FxCompile Include="shader\hlsl\Visibility2DPS.hlsl">
+    </DxcShader>
+    <DxcShader Include="shader\hlsl\Visibility2DPS.hlsl">
       <Filter>shader\hlsl</Filter>
-    </FxCompile>
-    <FxCompile Include="shader\hlsl\VisibilityOutlinePS.hlsl">
+    </DxcShader>
+    <DxcShader Include="shader\hlsl\VisibilityOutlinePS.hlsl">
       <Filter>shader\hlsl</Filter>
-    </FxCompile>
-    <FxCompile Include="shader\hlsl\GBufferFromVisibilityCS.hlsl">
+    </DxcShader>
+    <DxcShader Include="shader\hlsl\GBufferFromVisibilityCS.hlsl">
       <Filter>shader\hlsl</Filter>
-    </FxCompile>
-    <FxCompile Include="shader\hlsl\ScreenSpaceDeinterleaveCS.hlsl">
+    </DxcShader>
+    <DxcShader Include="shader\hlsl\ScreenSpaceDeinterleaveCS.hlsl">
       <Filter>shader\hlsl</Filter>
-    </FxCompile>
-    <FxCompile Include="shader\hlsl\RayBinningCS.hlsl">
+    </DxcShader>
+    <DxcShader Include="shader\hlsl\RayBinningCS.hlsl">
       <Filter>shader\hlsl</Filter>
-    </FxCompile>
-    <FxCompile Include="shader\hlsl\SsgiDeinterleavedCS.hlsl">
+    </DxcShader>
+    <DxcShader Include="shader\hlsl\SsgiDeinterleavedCS.hlsl">
       <Filter>shader\hlsl</Filter>
-    </FxCompile>
-    <FxCompile Include="shader\hlsl\SsgiResolveCS.hlsl">
+    </DxcShader>
+    <DxcShader Include="shader\hlsl\SsgiResolveCS.hlsl">
       <Filter>shader\hlsl</Filter>
-    </FxCompile>
-    <FxCompile Include="shader\hlsl\SsaoVisibilityBitmaskCS.hlsl">
+    </DxcShader>
+    <DxcShader Include="shader\hlsl\SsaoVisibilityBitmaskCS.hlsl">
       <Filter>shader\hlsl</Filter>
-    </FxCompile>
-    <FxCompile Include="shader\hlsl\LightInstanceBuilderCS.hlsl">
+    </DxcShader>
+    <DxcShader Include="shader\hlsl\LightInstanceBuilderCS.hlsl">
       <Filter>shader\hlsl</Filter>
-    </FxCompile>
-    <FxCompile Include="shader\hlsl\HiZCopyCS.hlsl">
+    </DxcShader>
+    <DxcShader Include="shader\hlsl\HiZCopyCS.hlsl">
       <Filter>shader\hlsl\visibility</Filter>
-    </FxCompile>
-    <FxCompile Include="shader\hlsl\HiZReduceCS.hlsl">
+    </DxcShader>
+    <DxcShader Include="shader\hlsl\HiZReduceCS.hlsl">
       <Filter>shader\hlsl\visibility</Filter>
-    </FxCompile>
-    <FxCompile Include="External\NVIDIAImageScaling\NIS_Main.hlsl">
+    </DxcShader>
+    <DxcShader Include="External\NVIDIAImageScaling\NIS_Main.hlsl">
       <Filter>External\NVIDIAImageScaling</Filter>
-    </FxCompile>
-    <FxCompile Include="shader\hlsl\UpscaleDepthPS.hlsl">
+    </DxcShader>
+    <DxcShader Include="shader\hlsl\UpscaleDepthPS.hlsl">
       <Filter>shader\hlsl</Filter>
-    </FxCompile>
-    <FxCompile Include="shader\hlsl\VelocityPS.hlsl">
+    </DxcShader>
+    <DxcShader Include="shader\hlsl\VelocityPS.hlsl">
       <Filter>shader\hlsl</Filter>
-    </FxCompile>
-    <FxCompile Include="shader\hlsl\VelocityGeometryVS.hlsl">
+    </DxcShader>
+    <DxcShader Include="shader\hlsl\VelocityGeometryVS.hlsl">
       <Filter>shader\hlsl</Filter>
-    </FxCompile>
-    <FxCompile Include="shader\hlsl\VelocityGeometryPS.hlsl">
+    </DxcShader>
+    <DxcShader Include="shader\hlsl\VelocityGeometryPS.hlsl">
       <Filter>shader\hlsl</Filter>
-    </FxCompile>
-    <FxCompile Include="shader\hlsl\FXAA_PS.hlsl">
+    </DxcShader>
+    <DxcShader Include="shader\hlsl\FXAA_PS.hlsl">
       <Filter>shader\hlsl</Filter>
-    </FxCompile>
-    <FxCompile Include="shader\hlsl\TAA_BlendPS.hlsl">
+    </DxcShader>
+    <DxcShader Include="shader\hlsl\TAA_BlendPS.hlsl">
       <Filter>shader\hlsl</Filter>
-    </FxCompile>
-    <FxCompile Include="shader\hlsl\postProcessVS.hlsl">
+    </DxcShader>
+    <DxcShader Include="shader\hlsl\postProcessVS.hlsl">
       <Filter>shader\hlsl</Filter>
-    </FxCompile>
-    <FxCompile Include="shader\hlsl\skinning_cs.hlsl">
+    </DxcShader>
+    <DxcShader Include="shader\hlsl\skinning_cs.hlsl">
       <Filter>shader\hlsl</Filter>
-    </FxCompile>
+    </DxcShader>
   </ItemGroup>
   <ItemGroup>
     <None Include="packages.config">
@@ -1468,9 +1468,9 @@
     <ClInclude Include="shader\hlsl\GpuSceneCommon.hlsli">
       <Filter>shader\hlsl\gpuscene</Filter>
     </ClInclude>
-    <FxCompile Include="shader\hlsl\GpuSceneCullCS.hlsl">
+    <DxcShader Include="shader\hlsl\GpuSceneCullCS.hlsl">
       <Filter>shader\hlsl\gpuscene</Filter>
-    </FxCompile>
+    </DxcShader>
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="source\rendering\gpuscene\gpusceneculling.h">
@@ -1507,21 +1507,21 @@
     <ClInclude Include="shader\hlsl\GPUDrivenOpaque.hlsli">
       <Filter>shader\hlsl\gpudriven</Filter>
     </ClInclude>
-    <FxCompile Include="shader\hlsl\GPUDrivenResetCS.hlsl">
+    <DxcShader Include="shader\hlsl\GPUDrivenResetCS.hlsl">
       <Filter>shader\hlsl\gpudriven</Filter>
-    </FxCompile>
-    <FxCompile Include="shader\hlsl\GPUDrivenCompactCS.hlsl">
+    </DxcShader>
+    <DxcShader Include="shader\hlsl\GPUDrivenCompactCS.hlsl">
       <Filter>shader\hlsl\gpudriven</Filter>
-    </FxCompile>
-    <FxCompile Include="shader\hlsl\GenerateIndirectCommandsCS.hlsl">
+    </DxcShader>
+    <DxcShader Include="shader\hlsl\GenerateIndirectCommandsCS.hlsl">
       <Filter>shader\hlsl\gpudriven</Filter>
-    </FxCompile>
-    <FxCompile Include="shader\hlsl\GPUDrivenOpaqueVS.hlsl">
+    </DxcShader>
+    <DxcShader Include="shader\hlsl\GPUDrivenOpaqueVS.hlsl">
       <Filter>shader\hlsl\gpudriven</Filter>
-    </FxCompile>
-    <FxCompile Include="shader\hlsl\GPUDrivenOpaquePS.hlsl">
+    </DxcShader>
+    <None Include="shader\hlsl\GPUDrivenOpaquePS.hlsl">
       <Filter>shader\hlsl\gpudriven</Filter>
-    </FxCompile>
+    </None>
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="source\virtualgeometry\virtualgeometryruntime.h">
@@ -1625,24 +1625,24 @@
     <None Include="shader\hlsl\noise.hlsl">
       <Filter>shader\hlsl</Filter>
     </None>
-    <FxCompile Include="shader\hlsl\GenerateCloudBaseNoiseCS.hlsl">
+    <DxcShader Include="shader\hlsl\GenerateCloudBaseNoiseCS.hlsl">
       <Filter>shader\hlsl\clouds</Filter>
-    </FxCompile>
-    <FxCompile Include="shader\hlsl\GenerateCloudDetailNoiseCS.hlsl">
+    </DxcShader>
+    <DxcShader Include="shader\hlsl\GenerateCloudDetailNoiseCS.hlsl">
       <Filter>shader\hlsl\clouds</Filter>
-    </FxCompile>
-    <FxCompile Include="shader\hlsl\CloudRaymarchPS.hlsl">
+    </DxcShader>
+    <DxcShader Include="shader\hlsl\CloudRaymarchPS.hlsl">
       <Filter>shader\hlsl\clouds</Filter>
-    </FxCompile>
-    <FxCompile Include="shader\hlsl\CloudResolvePS.hlsl">
+    </DxcShader>
+    <DxcShader Include="shader\hlsl\CloudResolvePS.hlsl">
       <Filter>shader\hlsl\clouds</Filter>
-    </FxCompile>
-    <FxCompile Include="shader\hlsl\CloudCompositePS.hlsl">
+    </DxcShader>
+    <DxcShader Include="shader\hlsl\CloudCompositePS.hlsl">
       <Filter>shader\hlsl\clouds</Filter>
-    </FxCompile>
-    <FxCompile Include="shader\hlsl\CloudPanoramaPS.hlsl">
+    </DxcShader>
+    <DxcShader Include="shader\hlsl\CloudPanoramaPS.hlsl">
       <Filter>shader\hlsl\clouds</Filter>
-    </FxCompile>
+    </DxcShader>
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="source\assets\thumbnailcache.cpp">
@@ -1750,12 +1750,12 @@
     </ClInclude>
   </ItemGroup>
   <ItemGroup>
-    <FxCompile Include="shader\hlsl\ShadowTransmissionPS.hlsl">
+    <None Include="shader\hlsl\ShadowTransmissionPS.hlsl">
       <Filter>shader\hlsl</Filter>
-    </FxCompile>
-    <FxCompile Include="shader\hlsl\ShadowMapPS.hlsl">
+    </None>
+    <None Include="shader\hlsl\ShadowMapPS.hlsl">
       <Filter>shader\hlsl</Filter>
-    </FxCompile>
+    </None>
     <ClCompile Include="source\rendering\transmittanceshadows.cpp">
       <Filter>rendering</Filter>
     </ClCompile>
@@ -1798,21 +1798,21 @@
     <ClInclude Include="source\rendering\visibility\gpuvisibilityvalidation.h">
       <Filter>rendering\visibility</Filter>
     </ClInclude>
-    <FxCompile Include="shader\hlsl\GPUVisibilityResetCS.hlsl">
+    <DxcShader Include="shader\hlsl\GPUVisibilityResetCS.hlsl">
       <Filter>shader\hlsl\visibility</Filter>
-    </FxCompile>
-    <FxCompile Include="shader\hlsl\GPUOcclusionCS.hlsl">
+    </DxcShader>
+    <DxcShader Include="shader\hlsl\GPUOcclusionCS.hlsl">
       <Filter>shader\hlsl\visibility</Filter>
-    </FxCompile>
-    <FxCompile Include="shader\hlsl\GPULODSelectionCS.hlsl">
+    </DxcShader>
+    <DxcShader Include="shader\hlsl\GPULODSelectionCS.hlsl">
       <Filter>shader\hlsl\visibility</Filter>
-    </FxCompile>
-    <FxCompile Include="shader\hlsl\GPUOccluderPS.hlsl">
+    </DxcShader>
+    <DxcShader Include="shader\hlsl\GPUOccluderPS.hlsl">
       <Filter>shader\hlsl\visibility</Filter>
-    </FxCompile>
-    <FxCompile Include="shader\hlsl\HiZDebugCS.hlsl">
+    </DxcShader>
+    <DxcShader Include="shader\hlsl\HiZDebugCS.hlsl">
       <Filter>shader\hlsl\visibility</Filter>
-    </FxCompile>
+    </DxcShader>
     <ClInclude Include="shader\hlsl\GPUVisibilityCommon.hlsli">
       <Filter>shader\hlsl\visibility</Filter>
     </ClInclude>

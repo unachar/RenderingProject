@@ -1,12 +1,71 @@
+#define CLOUD_SUN_VOLUME_REGISTER t37
 #include "CloudCommon.hlsli"
 #include "CloudMediaInFront.hlsli"
+
+// 背景の空が雲で隠れた分だけ、雲底までの空気による単一散乱を戻す。
+// フロクセルが覆う手前の区間は重ねない。画面外の雲も太陽を遮る。
+float3 CloudGapScattering(float3 eye, float3 ray, float cloudDistance, float opacity, float2 uv)
+{
+    int sunIndex = CloudSunIndex();
+    float strength = AtmosphereColor0.a;
+    float3 sun = SafeNormalizeCommon(SkySunDirection.xyz, float3(0, 1, 0));
+    float height = CloudSunGrid.z - eye.y;
+    [branch] if (CloudQuality.z != 0 || sunIndex < 0 || AtmosphereParams0.x < 0.5 ||
+                 strength <= 0 || opacity < 0.001 || height <= 0 || ray.y <= 0 || sun.y <= 0 ||
+                 CloudTemporal.w <= 0 || !CloudSunGridMatches(sun))
+        return 0;
+
+    float extent = min(cloudDistance, height / max(ray.y, 0.0001));
+    // 密度が指数関数的に小さくなる高空にはステップを割かない。
+    if (AtmosphereParams1.x > 0)
+        extent = min(extent, (max(-eye.y, 0) + 10 / AtmosphereParams1.x) / max(ray.y, 0.0001));
+    float start = HeightFogParams4.y;
+    if (extent <= start)
+        return 0;
+    const int count = (int)CloudSunSampling.z;
+    float stepLength = (extent - start) / count;
+    float jitter = frac(52.9829189 * frac(dot(floor(uv * CloudExtent.xy), float2(0.06711056, 0.00583715))));
+    float viewT = 1;
+    float illuminated = 0;
+    float sigma = max(AtmosphereParams1.y, 0);
+    float opticalScale = CloudSunDepthScale() * CloudTemporal.w;
+    [loop] for (int i = 0; i < count; ++i)
+    {
+        float offset = lerp(0.5, frac(jitter + i * 0.618034), CloudLighting.w);
+        float3 coord = CloudSunGridCoord(eye + ray * (start + (i + offset) * stepLength));
+        float fade = CloudSunGridWeight(coord.xy);
+        if (fade <= 0 || viewT < 0.001)
+            break;
+        float density = AtmosphereDensityCommon(eye + ray * (start + (i + 0.5) * stepLength));
+        float mass = density * stepLength * max(AtmosphereParams1.w, 0);
+        float tau = sigma * mass;
+        float segmentT = exp(-tau);
+        float integral = tau < 0.001 ? mass * (1 - 0.5 * tau) : (1 - segmentT) / max(sigma, 1e-8);
+        illuminated += viewT * integral * fade * exp(-CloudReadSunDepth(coord) * opticalScale);
+        viewT *= segmentT;
+    }
+    // シーンの太陽ライトは地表に届く日射（自動調整では大気による色づきも込み）。雲底より下の空気は
+    // 地表に近いので、そのまま使う。大気の透過率を掛けると色づきが二重になる（高さフォグと同じ扱い）。
+    float3 sunlight = max(0, LightColors[sunIndex].rgb * LightColors[sunIndex].w);
+    float3 source = AtmosphereSingleScatterFromDensityCommon(1, -ray, sun, sunlight);
+    return source * illuminated * opacity * strength;
+}
 
 // 画面のピクセル（uv）の視線で、雲の手前にある霧とかすみを雲に掛ける（CloudMediaInFront.hlsli を参照）。
 float4 ApplyMediaInFrontOfCloud(float4 cloud, float2 uv, float cloudDistance)
 {
     float3 origin = CameraRayOrigin(uv, PPCameraPos.xyz, PPInvViewProjection);
     float3 viewDir = normalize(ReconstructPostProcessViewRayCommon(uv));
-    return ApplyMediaInFrontOfCloudRay(cloud, origin, viewDir, cloudDistance);
+    // 太陽円盤に対してだけ直射光の減衰設定を反映。背景の通常の空は視線透過率を保つ。
+    if (CloudQuality.z == 0 && CloudSunIndex() >= 0 && SkySunDirection.y > 0 && CloudSunDepthScale() != 1)
+    {
+        float angle = length(viewDir - normalize(SkySunDirection.xyz));
+        float disc = 1 - smoothstep(CloudSolarRadius, 1.5 * CloudSolarRadius, angle);
+        cloud.a = lerp(cloud.a, pow(saturate(cloud.a), CloudSunDepthScale()), disc);
+    }
+    float4 result = ApplyMediaInFrontOfCloudRay(cloud, origin, viewDir, cloudDistance);
+    result.rgb += CloudGapScattering(origin, viewDir, cloudDistance, saturate(1 - cloud.a), uv);
+    return result;
 }
 
 float4 main(PSInputPostProcess input) : SV_Target0

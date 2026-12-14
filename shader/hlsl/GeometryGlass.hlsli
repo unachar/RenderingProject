@@ -15,6 +15,7 @@ ByteAddressBuffer GlassVertices[16384] : register(t1, space12);
 ByteAddressBuffer GlassIndices[16384] : register(t0, space13);
 Texture2D<float4> GlassTextures[16384] : register(t0, space14);
 #include "GlassHitLighting.hlsli"
+#include "ReflectionMedia.hlsli"
 #include "ClusterPrimitive.hlsli"
 
 uint GlassIndex(uint instance, uint index, GlassMeshData mesh)
@@ -185,16 +186,20 @@ float3 TransparentRaySky(float3 direction, float roughness)
 }
 
 // 反射は一次反射まで。反射先の透過面は薄板として扱い、背後の物体まで追跡する。
-float3 TraceTransparentRadiance(float3 origin, float3 direction, float roughness, float cone)
+// firstDistance：最初に当たった面までの距離（空に抜けたら 1e30）。反射レイの霧に使う。
+float3 TraceTransparentRadiance(float3 origin, float3 direction, float roughness, float cone, out float firstDistance)
 {
     float3 radiance = 0;
     float3 throughput = 1;
     float traveled = 0;
+    firstDistance = 1e30f;
     [loop] for (uint layer = 0; layer < 4; ++layer)
     {
         GlassHit hit;
         if (!TraceGlassBoundary(origin, direction, cone, traveled, hit))
             return radiance + throughput * TransparentRaySky(direction, roughness);
+        if (layer == 0)
+            firstDistance = hit.Distance;
 
         GlassMeshData mesh = GlassMeshes[hit.Instance];
         float transmission = saturate(mesh.Optical.y);
@@ -230,6 +235,11 @@ float3 TraceTransparentReflection(float3 position, float3 normal, float3 view, f
     // 物体への命中も cone で広げて読むので 1 本でほぼ同じ見た目になる。波の法線でレイがばらけると
     // 1 本ごとの追跡が重くなる（水面全体で約 3 倍の負荷）ため、ばらつきが見える粗い面だけ 3 本にする。
     uint count = alpha < 0.1f ? 1u : 3u;
+    // 反射レイの霧（ReflectionMedia.hlsli）。最初に当たった面（重なった薄板の手前）までの区間で代表する。
+    const int sunIndex = CloudSunIndex();
+    const float3 sunIrradiance =
+        sunIndex >= 0 ? max(LightColors[sunIndex].rgb, 0.0f) * max(LightColors[sunIndex].a, 0.0f) : 0.0f;
+    const float cameraDistance = length(position - CameraPos);
     float3 sum = 0;
     [loop] for (uint i = 0; i < count; ++i)
     {
@@ -237,7 +247,19 @@ float3 TraceTransparentReflection(float3 position, float3 normal, float3 view, f
         float3 offset = tangent * cos(angle) + bitangent * sin(angle);
         float3 rayDir = count == 1u ? R : normalize(R + alpha * offset);
         if (dot(rayDir, N) <= 0) rayDir = R;
-        sum += TraceTransparentRadiance(origin, rayDir, roughness, cone);
+        float firstDistance;
+        float3 radiance = TraceTransparentRadiance(origin, rayDir, roughness, cone, firstDistance);
+        if (firstDistance < 1e29f)
+        {
+            sum += ApplyReflectionMedia(origin, rayDir, firstDistance, cameraDistance, sunIrradiance, radiance);
+        }
+        else
+        {
+            // 空は画面と同じ距離（HeightFogParams2.y）まで高さフォグに隠れる（大気のかすみは空の色が含む）。
+            radiance = ApplyReflectionHeightFog(origin, rayDir, HeightFogParams2.y, sunIrradiance, radiance);
+            sum += ApplyReflectionAtmosphereMedium(origin, rayDir, firstDistance, cameraDistance, sunIrradiance,
+                                                   radiance);
+        }
     }
     return sum / count;
 }

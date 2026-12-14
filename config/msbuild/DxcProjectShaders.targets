@@ -1,0 +1,58 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <!--
+    vcxproj の DxcShader 項目を DXC（NuGet の Microsoft.Direct3D.DXC）でコンパイルする。FXC は使わない。
+    以前は FxCompile（FXC、SM 5.1）だったが、大きなシェーダーで FXC がスタックオーバーフローで落ち、
+    ランタイム（dxccompiler.h）とも別のコンパイラーになっていた。
+
+    項目のメタデータ：
+      ShaderType              Pixel / Vertex / Compute / Geometry / Hull / Domain（必須）
+      EntryPointName          既定 main
+      ShaderModel             既定 6_0（ランタイムが SM 5.x の指定を読み替えるのと同じ）
+      HlslVersion             既定 2021（ランタイムと同じ）。古い外部ヘッダーだけ 2018 にする
+      PreprocessorDefinitions ; 区切り
+      OutputName              出力名（拡張子なし）。既定 %(Filename)
+    出力は shader\hlsl\build\%(OutputName).cso。増分ビルドは tools\compile_project_shaders.ps1 が
+    DXC の依存ファイル（shader\hlsl\build\deps\*.d）で判定する。
+  -->
+  <PropertyGroup Condition="'$(Platform)' == 'x64'">
+    <DxcProjectShaderJobs Condition="'$(DxcProjectShaderJobs)' == '' and '$(NUMBER_OF_PROCESSORS)' != ''">$(NUMBER_OF_PROCESSORS)</DxcProjectShaderJobs>
+    <DxcProjectShaderJobs Condition="'$(DxcProjectShaderJobs)' == ''">4</DxcProjectShaderJobs>
+    <_DxcProjectShaderOutputDir>$(RenderRoot)shader\hlsl\build</_DxcProjectShaderOutputDir>
+    <_DxcProjectShaderDepDir>$(RenderRoot)shader\hlsl\build\deps</_DxcProjectShaderDepDir>
+    <_DxcProjectShaderManifest>$(_DxcProjectShaderDepDir)\project-shaders.txt</_DxcProjectShaderManifest>
+  </PropertyGroup>
+
+  <!-- Visual Studio のソリューション エクスプローラーに DxcShader 項目を表示する。 -->
+  <ItemGroup>
+    <AvailableItemName Include="DxcShader" />
+  </ItemGroup>
+
+  <ItemDefinitionGroup>
+    <DxcShader>
+      <EntryPointName>main</EntryPointName>
+      <ShaderModel>6_0</ShaderModel>
+      <HlslVersion>2021</HlslVersion>
+      <PreprocessorDefinitions></PreprocessorDefinitions>
+      <OutputName>%(Filename)</OutputName>
+    </DxcShader>
+  </ItemDefinitionGroup>
+
+  <ItemGroup Condition="'$(Platform)' == 'x64'">
+    <FileWrites Include="@(DxcShader->'$(_DxcProjectShaderOutputDir)\%(OutputName).cso')" />
+  </ItemGroup>
+
+  <!--
+    通常は ClCompile の前に走る。並列ビルド（ParallelBuild.targets）では C++ と同時に走る別インスタンスから
+    _RequestedShaderTarget=CompileDxcProjectShaders;_SkipShaderBuild=true で呼ばれ、
+    本体が後でここを通るときは依存ファイルにより最新と判定されて何もしない。
+  -->
+  <Target Name="CompileDxcProjectShaders" BeforeTargets="ClCompile"
+          Condition="'$(Platform)' == 'x64' and '@(DxcShader)' != '' and ('$(_SkipShaderBuild)' != 'true' or '$(_RequestedShaderTarget)' == 'CompileDxcProjectShaders')">
+    <MakeDir Directories="$(_DxcProjectShaderDepDir)" />
+    <WriteLinesToFile File="$(_DxcProjectShaderManifest)"
+                      Lines="@(DxcShader->'%(FullPath)|%(ShaderType)|%(EntryPointName)|%(ShaderModel)|%(HlslVersion)|%(PreprocessorDefinitions)|%(OutputName)')"
+                      Overwrite="true" WriteOnlyWhenDifferent="true" />
+    <Exec Command="powershell.exe -NoProfile -ExecutionPolicy Bypass -File &quot;$(RenderRoot)tools\compile_project_shaders.ps1&quot; -Dxc &quot;$(DirectXShaderCompilerPackageRoot)build\native\bin\x64\dxc.exe&quot; -Manifest &quot;$(_DxcProjectShaderManifest)&quot; -OutputDir &quot;$(_DxcProjectShaderOutputDir)&quot; -DepDir &quot;$(_DxcProjectShaderDepDir)&quot; -Jobs $(DxcProjectShaderJobs)" />
+  </Target>
+</Project>

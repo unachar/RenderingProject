@@ -1,13 +1,7 @@
 #ifndef CLOUD_MEDIA_IN_FRONT_HLSLI
 #define CLOUD_MEDIA_IN_FRONT_HLSLI
-// CloudCommon.hlsli の後に読み込む。
-// 大気 LUT（ルート引数 10：t40/t41 と遠景のかすみの t40 space1、クランプサンプラー s4）。
+// CloudCommon.hlsli の後に読み込む（大気 LUT はそちらで宣言済み）。
 // 雲の手前の高さフォグと大気のかすみに使う。
-#define SKY_LUT 1
-#define SKY_LUT_SCATTER_REGISTER t40
-#define SKY_LUT_TRANSMISSION_REGISTER t41
-#define SKY_LUT_SAMPLER_REGISTER s4
-#include "SkyAtmosphere.hlsli"
 #include "HeightFogSky.hlsli"
 
 // 雲の手前にある霧とかすみを雲に掛ける。

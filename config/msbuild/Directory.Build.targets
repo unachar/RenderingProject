@@ -45,10 +45,6 @@
 
 
 
-  <PropertyGroup Condition="'$(Platform)' == 'x64' and '$(WindowsSDK_ExecutablePath_x64)' != ''">
-    <FXCToolPath>$(WindowsSDK_ExecutablePath_x64.Split(';')[0])</FXCToolPath>
-  </PropertyGroup>
-
   <Target Name="EnsureDirectXShaderCompilerNuGetPackage" BeforeTargets="PrepareForBuild" Condition="'$(Platform)' == 'x64'">
     <PropertyGroup>
       <DxcMissingPackageMessage>DXC NuGet package is missing. Restore NuGet packages before building. Missing file: {0}</DxcMissingPackageMessage>
@@ -258,5 +254,6 @@
   </ItemGroup>
   <Import Project="$(RenderRoot)config\msbuild\MaterialShaders.targets" />
   <Import Project="$(RenderRoot)config\msbuild\ParallelBuild.targets" />
+  <Import Project="$(RenderRoot)config\msbuild\DxcProjectShaders.targets" />
   <Import Project="$(RenderRoot)config\msbuild\UnityBuild.targets" />
 </Project>

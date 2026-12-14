@@ -7,6 +7,7 @@
 #define SKY_LUT_TRANSMISSION_REGISTER t41
 #define SKY_LUT_SAMPLER_REGISTER s4
 #include "SkyAtmosphere.hlsli"
+#define CLOUD_SUN_VOLUME_REGISTER t37
 #include "CloudMedium.hlsli"
 #include "HeightFogSky.hlsli"
 
@@ -378,7 +379,7 @@ float3 IntegrateVolumeLightRay(float3 rayOrigin, float3 rayDirection, float maxD
 
 float3 RayMarchAtmosphereViewFixed(float3 worldPos, Texture2DArray<float> shadowMap,
                                    SamplerComparisonState shadowSampler, float4x4 lightViewProjection,
-                                   float4 shadowMapParams)
+                                   float4 shadowMapParams, float cloudFallback)
 {
     [branch] if (AtmosphereParams0.x < 0.5f || AtmosphereColor0.a <= 0.0001f || AtmosphereParams0.w <= 0.0001f)
     {
@@ -396,6 +397,9 @@ float3 RayMarchAtmosphereViewFixed(float3 worldPos, Texture2DArray<float> shadow
 
     float viewDistance = min(rawViewDistance, 100.0f);
     int stepCount = GetAtmosphereStepCount(viewDistance);
+    bool cloudShafts = CloudTrace.z > 0.5 && CloudTemporal.w > 0 && CloudSunIndex() >= 0;
+    if (cloudShafts)
+        stepCount = max(stepCount, (int)ceil(CloudSunSampling.z * saturate(viewDistance / 100.0)));
     float3 viewDir = viewDelta / rawViewDistance;
     float3 viewToCamera = -viewDir;
     float stepLength = viewDistance / (float)stepCount;
@@ -414,7 +418,6 @@ float3 RayMarchAtmosphereViewFixed(float3 worldPos, Texture2DArray<float> shadow
     }
 
     float legacyShadowVisibility = 1.0f;
-    float cachedCloudVisibility = 1.0f;
 
     [loop] for (int stepIndex = 0; stepIndex < stepCount; ++stepIndex)
     {
@@ -422,6 +425,12 @@ float3 RayMarchAtmosphereViewFixed(float3 worldPos, Texture2DArray<float> shadow
         float sampleDensity = AtmosphereDensityCommon(samplePos);
 
         bool updateShadow = (stepIndex & 3) == 0;
+        // 雲の遮光は太陽 1 つだけなのでライトのループの外で評価する。格子内は毎ステップ格子を読む。
+        float cloudSunVisibility = 1.0f;
+        [branch] if (cloudShafts)
+        {
+            cloudSunVisibility = CloudShaftSampleVisibility(samplePos, cloudFallback);
+        }
 
         [loop] for (int instanceIndex = 0; instanceIndex < count; ++instanceIndex)
         {
@@ -458,14 +467,8 @@ float3 RayMarchAtmosphereViewFixed(float3 worldPos, Texture2DArray<float> shadow
             }
 
             float visibility = cachedShadowVisibility[instanceIndex];
-            if (lightIndex == CloudSunIndex())
-            {
-                if (updateShadow)
-                {
-                    cachedCloudVisibility = CloudShaftSunVisibility(samplePos);
-                }
-                visibility *= cachedCloudVisibility;
-            }
+            if (cloudShafts && lightIndex == CloudSunIndex())
+                visibility *= cloudSunVisibility;
             stepScatter +=
                 EvaluateAtmosphereLight(viewToCamera, sampleDensity, singleDir, singleAttenuation, singleVolume,
                                         LightColors[lightIndex], LightPositionTypes[lightIndex], visibility);
@@ -490,9 +493,11 @@ float3 RayMarchAtmosphereViewFixed(float3 worldPos, Texture2DArray<float> shadow
                                                    singleVolume, LightColor, LightPositionType, legacyShadowVisibility);
         }
 
-        result += stepScatter * transmittance * scaledStep;
-
-        transmittance *= exp(-max(AtmosphereParams1.y, 0.0f) * sampleDensity * scaledStep);
+        float tau = max(AtmosphereParams1.y, 0.0f) * sampleDensity * scaledStep;
+        float segmentT = exp(-tau);
+        float integral = tau < 0.001 ? 1.0 - 0.5 * tau : (1 - segmentT) / max(tau, 1e-8);
+        result += stepScatter * transmittance * scaledStep * integral;
+        transmittance *= segmentT;
 
         if (transmittance <= 0.01f)
         {
@@ -630,7 +635,7 @@ struct HeightFogRayResult
 
 HeightFogRayResult IntegrateHeightFogRay(float3 cameraPos, float3 viewDir, float startDistance, float endDistance,
                                          float2 pixel, Texture2DArray<float> shadowMap,
-                                         SamplerComparisonState shadowSampler)
+                                         SamplerComparisonState shadowSampler, float cloudFallback)
 {
     HeightFogRayResult result;
     result.Scattering = float3(0.0f, 0.0f, 0.0f);
@@ -658,27 +663,22 @@ HeightFogRayResult IntegrateHeightFogRay(float3 cameraPos, float3 viewDir, float
 
     // --- 近距離：影付きのレイマーチ（光芒）---
     // サンプルは区間の始まり付近を密にする（距離 ∝ t²）。ピクセルとフレームでずらし、TAA で縞を消す。
-    const int stepCount = 32;
+    const int stepCount = lighting.SunLit && CloudTrace.z > 0.5 && CloudTemporal.w > 0
+                              ? max(32, (int)CloudSunSampling.z) : 32;
     float3 marchStart = cameraPos + viewDir * startDistance;
     float marchDistance = clamp(max(HeightFogParams2.x, 1.0f) - startDistance, 0.0f, endDistance - startDistance);
     float jitter = frac(52.9829189f * frac(dot(pixel, float2(0.06711056f, 0.00583715f))) + LensParams1.y * 0.618034f);
     float transmittance = 1.0f;
     float3 scattering = float3(0.0f, 0.0f, 0.0f);
-    float cloudVisibility = 1.0f;
 
     [loop] for (int stepIndex = 0; stepIndex < stepCount && marchDistance > 0.0f; ++stepIndex)
     {
         float t0 = (float)stepIndex / (float)stepCount;
         float t1 = (float)(stepIndex + 1) / (float)stepCount;
         float stepLength = (t1 * t1 - t0 * t0) * marchDistance;
-        float sampleT = ((float)stepIndex + jitter) / (float)stepCount;
-        float3 samplePos = marchStart + viewDir * (sampleT * sampleT * marchDistance);
-
-        // 雲の影は 3D ノイズを数回評価するため、4 ステップごとに更新する。
-        if (lighting.SunLit && (stepIndex & 3) == 0)
-        {
-            cloudVisibility = CloudShaftSunVisibility(samplePos);
-        }
+        // 距離の二乗分布は区間端だけに使い、区間内では実距離に対して一様にずらす。
+        float sampleT = lerp(t0 * t0, t1 * t1, frac(jitter + stepIndex * 0.618034));
+        float3 samplePos = marchStart + viewDir * (sampleT * marchDistance);
 
         float extinction = HeightFogLocalExtinction(samplePos);
         float opticalDepth = extinction * stepLength;
@@ -693,10 +693,9 @@ HeightFogRayResult IntegrateHeightFogRay(float3 cameraPos, float3 viewDir, float
             float sceneVisibility =
                 ComputeAtmosphereShadow(samplePos, lighting.TowardSun, LightPositionTypes[sunIndex],
                                         LightViewProjections[sunIndex], sunShadowParams, sunShadowLayer, sunHasShadow,
-                                        sunMultiLevel, shadowMap, shadowSampler) *
-                cloudVisibility;
+                                        sunMultiLevel, shadowMap, shadowSampler);
             // 霧の自己遮蔽：サンプルより太陽側にある霧が太陽光を弱める（濃い霧の中ほど暗く、光芒が柔らかくなる）。
-            sunResponse = HeightFogSunResponse(lighting.SunPhases,
+            sunResponse = CloudShaftSampleVisibility(samplePos, cloudFallback) * HeightFogSunResponse(lighting.SunPhases,
                                                HeightFogLightOpticalDepth(samplePos, lighting.TowardSun),
                                                sceneVisibility);
         }
@@ -713,7 +712,7 @@ HeightFogRayResult IntegrateHeightFogRay(float3 cameraPos, float3 viewDir, float
         }
     }
 
-    // --- 遠距離：解析的な積分（シーンの影は追わず、雲の影だけを 1 点で近似）---
+    // --- 遠距離：解析的な積分（シーンの影は追わず、雲の影だけを積分）---
     float remaining = endDistance - startDistance - marchDistance;
     HeightFogIntegrateAnalytic(lighting, marchStart + viewDir * marchDistance, viewDir, remaining, scattering,
                                transmittance);
@@ -743,8 +742,11 @@ float4 main(PSInputPostProcess input) : SV_Target
     // フロクセルフォグが有効なら、その積分範囲（手前）は高さフォグを重ねない。
     bool froxelFog = HeightFogParams4.y > 0.0f;
     float fogStart = min(background ? HeightFogParams4.z : HeightFogParams4.y, fogDistance);
+    // 光芒のレイ（大気は 100、高さフォグは光芒の距離まで）で共有する、格子外の雲の遮光。
+    float shaftDistance = min(fogDistance, max(HeightFogParams2.x, 100.0f));
+    float cloudFallback = CloudShaftRayFallback(cameraPos, cameraPos + fogDir * shaftDistance);
     HeightFogRayResult heightFog = IntegrateHeightFogRay(cameraPos, fogDir, fogStart, fogDistance, input.Position.xy,
-                                                         ShadowMapTexture, ShadowSampler);
+                                                         ShadowMapTexture, ShadowSampler, cloudFallback);
 
     // 物理的な空には大気の散乱と消散がすでに含まれるため、DeferredLightingPS は空のピクセルに
     // 高さフォグだけを重ねる（従来の演出用の光芒・局所フォグは空に適用していなかった）。
@@ -764,7 +766,8 @@ float4 main(PSInputPostProcess input) : SV_Target
     }
 
     float3 scatter =
-        RayMarchAtmosphereViewFixed(rayEnd, ShadowMapTexture, ShadowSampler, LightViewProjection, ShadowMapParams);
+        RayMarchAtmosphereViewFixed(rayEnd, ShadowMapTexture, ShadowSampler, LightViewProjection, ShadowMapParams,
+                                    cloudFallback);
 
     LocalFogRayResult localFog = IntegrateLocalFogRay(rayEnd);
 

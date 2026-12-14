@@ -164,6 +164,9 @@ void PostProcessPass::ApplyPostProcess(const PostProcessComponent& config, bool 
         Raytracing::BindShadowMaterials(m_CommandList.Get(), 39);
         m_CommandList->SetGraphicsRootDescriptorTable(19, Raytracing::GetReflectionSrv());
         CloudRenderer::BindLighting(m_CommandList.Get(), m_FrameIndex);
+        m_CommandList->SetGraphicsRootDescriptorTable(
+            40, CD3DX12_GPU_DESCRIPTOR_HANDLE(m_CbvHeap->GetGPUDescriptorHandleForHeapStart(),
+                                              RendererState::g_kCLOUD_SUN_SRV, m_CbvIncrementSize));
         m_CommandList->SetGraphicsRootDescriptorTable(26, AtmosphereLut::GetGraphicsSrv());
         m_CommandList->SetGraphicsRootDescriptorTable(27, PbrLuts::GetSrv());
         MegaLights::BindGraphics(m_CommandList.Get(), 28, 29, 30, 31, 32, 33, 34, 35, 36, 37);

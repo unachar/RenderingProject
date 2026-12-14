@@ -9,6 +9,13 @@ Texture2D<float4> CloudScatteringTransmittance : register(t33);
 Texture2D<float2> CloudDepth : register(t34);
 Texture2D<float4> CloudSceneMaterial : register(t35);
 #include "CloudMedium.hlsli"
+// 大気 LUT（ルート引数 10：t40/t41 と遠景のかすみの t40 space1、クランプサンプラー s4）。
+// 雲を照らす空の光と、雲の手前の霧・かすみ（CloudMediaInFront.hlsli）に使う。
+#define SKY_LUT 1
+#define SKY_LUT_SCATTER_REGISTER t40
+#define SKY_LUT_TRANSMISSION_REGISTER t41
+#define SKY_LUT_SAMPLER_REGISTER s4
+#include "SkyAtmosphere.hlsli"
 
 float SceneRayDistance(float2 uv)
 {
@@ -64,12 +71,52 @@ CloudOutput CloudEmptyOutput(float sceneDistance)
     return output;
 }
 
-// 多重散乱の 3 オクターブ（Wrenninge 2013）。位相関数は視線と光の角度だけで決まり、
-// 密度サンプルによらない。寄与の比 1 : 0.5 : 0.25 とその正規化もレイごとにまとめる。
-float3 CloudPhaseWeights(float cosine)
+
+// 空の平均放射輝度（上半球）。大気 LUT を天頂と仰角 25 度の 4 方位で読む（高さフォグと同じ方向）。
+// LUT が無効なときは解析的な単一散乱で求める。空の明るさ（SkyParameters.z）を掛けた値を返す。
+float3 CloudUpperSkyRadiance(float3 towardSun)
 {
-    return float3(CloudPhase(cosine, 1.0), CloudPhase(cosine, 0.5), CloudPhase(cosine, 0.25)) *
-           (float3(1.0, 0.5, 0.25) / 1.75);
+    static const uint kDirectionCount = 5;
+    static const float3 kDirections[kDirectionCount] = {
+        float3(0.0, 1.0, 0.0), float3(0.9063078, 0.4226183, 0.0), float3(-0.9063078, 0.4226183, 0.0),
+        float3(0.0, 0.4226183, 0.9063078), float3(0.0, 0.4226183, -0.9063078)};
+    // 空の表示 LUT はカメラの高さで作られているので、その高さで読む。
+    const float viewHeight = kLutGroundRadius + max(AtmosphereCamera.y, 2.0);
+    float3 sum = 0;
+    [unroll] for (uint i = 0; i < kDirectionCount; ++i)
+    {
+        float3 sky;
+        float3 viewTransmission;
+        [branch] if (!SampleSkyViewLut(kDirections[i], towardSun, viewHeight, sky, viewTransmission))
+        {
+            float3 origin = float3(0, viewHeight, 0);
+            float endDistance = max(SkySphereIntersection(origin, kDirections[i], kLutAtmosphereRadius).y, 0);
+            MarchPhysicalSky(kDirections[i], origin, towardSun, endDistance, 4, 1, sky, viewTransmission);
+        }
+        sum += sky;
+    }
+    return sum / kDirectionCount * max(SkyParameters.z, 0);
+}
+
+// 光を厚さ τ の雲越しに受けたときの、直達光と散乱光を合わせた透過率（2 流近似、保存散乱）。
+// 散乱で光は回り込むので exp(-τ) よりずっと緩く減る。異方性 g が大きいほど前方へ抜けやすい。
+float CloudDiffuseTransmittance(float opticalDepth, float g)
+{
+    return rcp(1 + 0.75 * (1 - g) * opticalDepth);
+}
+
+// 太陽・月の照度 1 あたり、消散 1 あたりに、視線方向へ散乱される光（散乱アルベド 1）。
+//   1 次（単一散乱）：位相関数 × 直達光の透過率。前方の銀の縁や、薄い縁の輝きはここから出る。
+//   2 次以上：雲の中で何度も散乱した光は向きがほぼそろわない。2 流近似の透過光束から直達分を
+//   引いた拡散光束 F が前後両側にあるとみなすと、等方位相で散乱される光は F / π。
+//   表面（τ = 0）では 0 から育つので、光の入口の縁は自然に暗くなる（パウダー効果）。
+// 単一散乱だけでは、太陽を背にして見る雲の明るさ（ほぼ全反射）がまったく足りず灰色になる。
+//   multipleScale：2 次以上の倍率（1 で近似どおり）
+float CloudLightScattering(float phase, float opticalDepth, float g, float multipleScale)
+{
+    float direct = exp(-opticalDepth);
+    float diffuseFlux = max(CloudDiffuseTransmittance(opticalDepth, g) - direct, 0);
+    return phase * direct + diffuseFlux * (multipleScale / 3.14159265);
 }
 
 // 区間内の消散を一定としたとき、区間 [0, 1] 内での吸収位置の重心。
@@ -206,8 +253,12 @@ CloudOutput MarchCloudRay(float3 origin, float3 ray, float sceneDistance, float2
     float3 solarTop = 0;
     [branch] if (sunVisible && any(sunRadiance > 0))
     {
-        solarBottom = sunRadiance * CelestialAtmosphereTransmission(solarAltitude.x, sunDirection);
-        solarTop = sunRadiance * CelestialAtmosphereTransmission(solarAltitude.y, sunDirection);
+        // シーンの太陽ライトは地表に届く日射（地表の照明と同じ。自動調整では大気による色づきも込み）。
+        // 雲の高さの日射は、地表との大気の透過率の比で求める（色づきを二重に掛けない）。
+        // 地表から太陽が沈んでいても雲の高さで見えるときは、比が大きくなりすぎないよう抑える。
+        float3 groundTransmission = max(CelestialAtmosphereTransmission(0, sunDirection), 0.02);
+        solarBottom = sunRadiance * CelestialAtmosphereTransmission(solarAltitude.x, sunDirection) / groundTransmission;
+        solarTop = sunRadiance * CelestialAtmosphereTransmission(solarAltitude.y, sunDirection) / groundTransmission;
     }
     const bool sunLit = any(solarTop > 0);
     float3 moonDirection = VirtualMoonDirection();
@@ -224,26 +275,52 @@ CloudOutput MarchCloudRay(float3 origin, float3 ray, float sceneDistance, float2
         }
     }
     const bool moonLit = any(moonTop > 0) && moonDirection.y > 0;
-    float3 sunPhase = 0;
-    float3 moonPhase = 0;
+    float sunPhase = 0;
+    float moonPhase = 0;
     [branch] if (sunLit)
     {
-        sunPhase = CloudPhaseWeights(dot(ray, sunDirection));
+        sunPhase = CloudPhase(dot(ray, sunDirection), 1.0);
     }
     [branch] if (moonLit)
     {
-        moonPhase = CloudPhaseWeights(dot(ray, moonDirection));
+        moonPhase = CloudPhase(dot(ray, moonDirection), 1.0);
     }
-    float twilight = smoothstep(-0.12, 0.04, sunDirection.y) * (1 - smoothstep(0.04, 0.30, sunDirection.y));
-    float3 ambientColor = lerp(float3(0.006, 0.009, 0.016),
-                               max(AtmosphereColor0.rgb, 0) * max(SkyParameters.z, 0) * 0.05, SkyParameters.y);
-    ambientColor = lerp(ambientColor, float3(0.12, 0.035, 0.018) * max(SkyParameters.z, 0) * 0.05, twilight);
-    float3 ambient = ambientColor * CloudLighting.y;
-    // 光マーチの長さ：雲の厚みに比例（数 km の全区間ではなく、自己遮蔽に効く範囲）
+    // ---- 空と地表からの光（レイ 1 本の間は一定）。雲の中での遮りはサンプルごとに掛ける。
+    // 夜空の星明かりと大気光の分（大気 LUT は太陽による散乱だけを含む）。
+    const float3 nightSky = float3(0.006, 0.009, 0.016) * saturate(1 - SkyParameters.y);
+    float3 skyRadiance;
+    [branch] if (SkyParameters.x > 0.5)
+    {
+        // 物理的な空：画面に描く空と同じ大気 LUT から求める。
+        skyRadiance = CloudUpperSkyRadiance(sunDirection) + nightSky;
+    }
+    else
+    {
+        // 物理的な空が無効なときは、空の色の設定から近似する。
+        float twilight = smoothstep(-0.12, 0.04, sunDirection.y) * (1 - smoothstep(0.04, 0.30, sunDirection.y));
+        skyRadiance = lerp(nightSky, max(AtmosphereColor0.rgb, 0) * max(SkyParameters.z, 0) * 0.05, SkyParameters.y);
+        skyRadiance = lerp(skyRadiance, float3(0.12, 0.035, 0.018) * max(SkyParameters.z, 0) * 0.05, twilight);
+    }
+    // 地表（アルベド 0.15 のランバート面）の照り返し。地表の日なたの割合は雲に覆われていない割合とする。
+    const float groundAlbedo = 0.15;
+    const float sunlitGround = 1 - saturate(CloudLayer.z);
+    const float3 groundIrradiance = 3.14159265 * skyRadiance + solarBottom * saturate(sunDirection.y) * sunlitGround;
+    const float3 groundRadiance = groundAlbedo / 3.14159265 * groundIrradiance;
+    // 等方位相で上半球（または下半球）から一様な放射輝度 L を受けると、散乱される光は L / 2。
+    const float3 skyScattering = 0.5 * skyRadiance * CloudLighting.y;
+    const float3 groundScattering = 0.5 * groundRadiance * CloudLighting.y;
+    const float diffuseG = saturate(CloudLighting.x);
+    // 「雲の多重散乱」の設定値 0.4 を近似どおり（倍率 1）とする。
+    const float multipleScale = (CloudSunSampling.z > 0 ? CloudSunSampling.w : 0.4) / 0.4;
+    // 拡散光の遮蔽を調べる距離。直射光には太陽までの全雲層を使う。
     const float unitsPerMeter = rcp(metersPerUnit);
     const float layerThickness = max(heightBounds.y - heightBounds.x, unitsPerMeter);
     const float lightMarchLength = clamp(layerThickness * 0.6, 50.0 * unitsPerMeter, 3000.0 * unitsPerMeter);
     const float inverseSolarSpan = rcp(max(solarAltitude.y - solarAltitude.x, 1e-5));
+    // 太陽方向を詳細込みで積分する手前の距離：遮光格子の高度分割 2 つ分を太陽方向へ進む長さ。
+    const float sunGridSliceHeight = (CloudSunGrid.w - CloudSunGrid.z) / max(CloudSunSampling.y, 1);
+    const float sunNearDistance = clamp(2 * sunGridSliceHeight / max(sunDirection.y, 0.1),
+                                        50.0 * unitsPerMeter, layerThickness);
     // ステップの開始位置のずらし（Interleaved Gradient Noise）。
     // 固定の IGN は斜めの縞模様がそのまま見えるので、蓄積時はフレームごとに模様を動かし（Jimenez 2014）、
     // 黄金比の加算で各ピクセルの値も一様に巡らせる。
@@ -263,6 +340,9 @@ CloudOutput MarchCloudRay(float3 origin, float3 ray, float sceneDistance, float2
     uint steps = 0;
     float occupiedDistance = 0;
     const float extinction = max(CloudShape.w, 0.000001);
+    const bool towardDisc = sunLit && dot(ray, sunDirection) > 0.9998;
+    // 太陽円盤は高輝度なので、通常の早期終了で残るわずかな透過率も光漏れになる。
+    const float cutoff = towardDisc ? 1e-6 : 0.001;
     [loop] for (uint interval = 0; interval < intervalCount; ++interval)
     {
         float intervalStart = intervals[interval].x;
@@ -275,7 +355,7 @@ CloudOutput MarchCloudRay(float3 origin, float3 ray, float sceneDistance, float2
         const float fineStep = intervalLength / float(sampleCount);
         uint sampleIndex = 0;
         uint skipped = 0;
-        bool fine = false;
+        bool fine = towardDisc;
         uint emptyRun = 0;
         [loop] while (sampleIndex < sampleCount)
         {
@@ -307,7 +387,7 @@ CloudOutput MarchCloudRay(float3 origin, float3 ray, float sceneDistance, float2
             if (density < 0.00001 && CloudQuality.z != 3)
             {
                 // 連続して空なら粗い探索へ戻る
-                if (++emptyRun >= 6)
+                if (++emptyRun >= 6 && !towardDisc)
                 {
                     fine = false;
                 }
@@ -319,9 +399,7 @@ CloudOutput MarchCloudRay(float3 origin, float3 ray, float sceneDistance, float2
             float3 solarIncident = 0;
             float3 moonIncident = 0;
 
-            // 光マーチと、位置によって変わる各オクターブの透過率だけをここで求める。
-            const float3 attenuation = -extinction * float3(1.0, 0.4, 0.16);
-            float sunDepth = 0;
+            // 光マーチで光学的厚さを求め、散乱される光に変える。
             float sunLight = 0;
             float moonLight = 0;
             [branch] if (sunLit)
@@ -335,28 +413,34 @@ CloudOutput MarchCloudRay(float3 origin, float3 ray, float sceneDistance, float2
                     visibleDisc = CloudSunDiscFraction(h, sunDirection.y);
                 }
                 solarIncident = lerp(solarBottom, solarTop, solarFraction) * visibleDisc;
-                sunDepth = CloudMarchOpticalDepth(position, sunDirection, lightMarchLength);
-                sunLight = dot(sunPhase, exp(sunDepth * attenuation));
+                float nearDepth;
+                float sunDepth = CloudSunOpticalDepthSplit(position, sunDirection, sunNearDistance,
+                                                           2 * CloudSolarRadius, nearDepth) * CloudSunDepthScale();
+                // パウダー効果の強調：光の入口の縁で、多重散乱をさらに弱める（設定で 0 なら近似どおり）。
+                float buildUp = 1 - exp(-2 * nearDepth * CloudSunDepthScale());
+                float sunMultiple = multipleScale * lerp(1, buildUp, saturate(CloudLighting.z));
+                sunLight = CloudLightScattering(sunPhase, sunDepth, diffuseG, sunMultiple);
             }
             [branch] if (moonLit)
             {
                 moonIncident = lerp(moonBottom, moonTop, heightFraction);
-                float moonDepth = CloudMarchOpticalDepth(position, moonDirection, lightMarchLength);
-                moonLight = dot(moonPhase, exp(moonDepth * attenuation));
+                float moonDepth = CloudMarchOpticalDepth(position, moonDirection, lightMarchLength) * extinction;
+                moonLight = CloudLightScattering(moonPhase, moonDepth, diffuseG, multipleScale);
             }
-            float powder = 1 + CloudLighting.z * (1 - exp(-2 * density)); // 従来と同じパウダー効果
-            // 環境光：雲の上部ほど空に開けて明るく、雲底は周囲の雲による遮蔽と地面反射でやや冷たく沈む。
-            float heightOcclusion = lerp(0.42, 1.25, pow(heightFraction, 0.85));
-            float selfShadowAmbient = lerp(0.72, 1.0, exp(-sunDepth * extinction * 0.12));
-            float3 ambientTint = lerp(float3(0.84, 0.90, 1.02), float3(1.04, 1.01, 0.98), heightFraction);
-            float3 ambientSample = ambient * heightOcclusion * selfShadowAmbient * ambientTint;
-            [branch] if (CloudUsesSimulation() && CloudSimulationVertical.w > 0)
+            // 空の光は真上の雲を、地表の照り返しは真下の雲を通って届く。基本形状で光学的厚さを見積もる。
+            float aboveDistance = max(heightBounds.y - position.y, 0);
+            float belowDistance = max(position.y - heightBounds.x, 0);
+            float aboveDensity = 0.4 * CloudDensityLod(position + float3(0, aboveDistance * 0.2, 0), false) +
+                                 0.6 * CloudDensityLod(position + float3(0, aboveDistance * 0.65, 0), false);
+            float belowDensity = CloudDensityLod(position - float3(0, belowDistance * 0.5, 0), false);
+            float2 diffuseDepth = float2(aboveDensity * aboveDistance, belowDensity * belowDistance) * extinction;
+            [branch] if (CloudUsesSimulation())
             {
-                // 雲解像モデル：高さで一様に変えるのではなく、真上の雲による遮りで塔ごとに陰影をつける
-                float skyVisibility = CloudSimulationSkyVisibility(position, lightMarchLength);
-                ambientSample = ambient * lerp(0.4, 1.3, skyVisibility) * lerp(0.8, 1.05, heightFraction);
+                diffuseDepth *= CloudSimulationVertical.w; // 「上の雲による空の光の遮り」の強さ
             }
-            float3 lighting = (solarIncident * sunLight + moonIncident * moonLight) * powder + ambientSample;
+            float3 ambientSample = skyScattering * CloudDiffuseTransmittance(diffuseDepth.x, diffuseG) +
+                                   groundScattering * CloudDiffuseTransmittance(diffuseDepth.y, diffuseG);
+            float3 lighting = solarIncident * sunLight + moonIncident * moonLight + ambientSample;
 
             // ---- ステップ内の解析積分（散乱アルベド 1）：ステップ長が変わっても明るさが変わらない
             float tau = density * extinction * fineStep;
@@ -371,17 +455,17 @@ CloudOutput MarchCloudRay(float3 origin, float3 ray, float sceneDistance, float2
             depthWeight += weight;
             transmittance *= sampleT;
             ++sampleIndex;
-            if (transmittance < 0.01)
+            if (transmittance < cutoff)
             {
                 break;
             }
         }
-        if (transmittance < 0.01)
+        if (transmittance < cutoff)
         {
             break;
         }
     }
-    output.Color = float4(scattering, transmittance);
+    output.Color = float4(scattering, transmittance < cutoff ? 0 : transmittance);
     output.Depth.y = depthWeight > 0.000001 ? weightedDepth / depthWeight : CloudTrace.x;
     if (CloudQuality.z == 1)
     {

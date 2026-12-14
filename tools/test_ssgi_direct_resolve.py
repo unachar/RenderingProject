@@ -35,16 +35,16 @@ def test_ssgi_direct_resolve():
     trace = HLSL / "SsgiDeinterleavedCS.hlsl"
     direct = HLSL / "SsgiDirectCS.hlsl"
     project = ET.parse(ROOT / "DirectX12.vcxproj")
-    wrapper = next(x for x in project.findall(".//{*}FxCompile") if x.get("Include", "").endswith(direct.name))
-    outputs = wrapper.findall("{*}ObjectFileOutput")
-    assert len(outputs) == 2 and all(x.text.endswith("%(Filename).2d.cso") for x in outputs)
+    wrapper = next(x for x in project.findall(".//{*}DxcShader") if x.get("Include", "").endswith(direct.name))
+    assert wrapper.findtext("{*}OutputName") == "%(Filename).2d"
     props = ET.parse(ROOT / "config/msbuild/Directory.Build.props")
     version = props.findtext(".//{*}DirectXShaderCompilerPackageVersion")
     dxc = ROOT / f"packages/Microsoft.Direct3D.DXC.{version}/build/native/bin/x64/dxc.exe"
     with tempfile.TemporaryDirectory(prefix="ssgi_fused_") as temp:
         work = Path(temp)
         verify_bindings(work)
-        subprocess.run(["fxc", "/nologo", "/T", "cs_5_1", "/E", "main", "/Fo", "SsgiDirectCS.2d.cso", direct],
+        # ビルド（config/msbuild/DxcProjectShaders.targets）と同じ設定。
+        subprocess.run([dxc, "-T", "cs_6_0", "-E", "main", "-HV", "2021", "-O3", "-Fo", "SsgiDirectCS.2d.cso", direct],
                        cwd=work, check=True)
         for profile in ("cs_6_0", "cs_6_6", "cs_6_10"):
             subprocess.run([dxc, "-T", profile, "-E", "main", "-O3", "-HV", "2021",
