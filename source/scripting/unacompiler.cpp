@@ -2,6 +2,7 @@
 #include "unacompiler.h"
 #include "unacompilestack.h"
 #include "unacontrolflow.h"
+#include <algorithm>
 #include <cmath>
 #include <memory>
 #include <optional>
@@ -1501,6 +1502,7 @@ namespace Una
             std::unordered_map<std::string, uint16_t> m_GlobalLookup;
             // Borrow names from the finished parse tree, not the growing bytecode table.
             std::optional<std::unordered_map<std::string_view, int32_t>> m_FunctionLookup;
+            std::optional<std::vector<uint32_t>> m_LiteralHashes;
 
             std::vector<LocalVar> m_Locals;
             int m_ScopeDepth = 0;
@@ -1970,15 +1972,59 @@ namespace Una
 
             int32_t AddStringLiteral(const std::string& str)
             {
-                for (size_t i = 0; i < m_Program.StringLiterals.size(); ++i)
+                auto& literals = m_Program.StringLiterals;
+                constexpr size_t minPoolSize = 128;
+                constexpr size_t maxKeyBytes = 128;
+                const auto hash = [](const std::string& value) {
+                    return value.size() <= maxKeyBytes ? static_cast<uint32_t>(std::hash<std::string>{}(value)) : 0u;
+                };
+
+                // Avoid a separate allocation for small pools. For larger pools, compare compact keys first.
+                if (!m_LiteralHashes && literals.size() > minPoolSize && str.size() <= maxKeyBytes)
                 {
-                    if (m_Program.StringLiterals[i] == str)
+                    auto& hashes = m_LiteralHashes.emplace();
+                    hashes.reserve(2 * minPoolSize);
+                    for (const auto& literal : literals)
                     {
-                        return static_cast<int32_t>(i);
+                        hashes.push_back(hash(literal));
                     }
                 }
-                const int32_t index = static_cast<int32_t>(m_Program.StringLiterals.size());
-                m_Program.StringLiterals.push_back(str);
+
+                // A zero key (including long strings) uses the original scan.
+                const uint32_t key = m_LiteralHashes ? hash(str) : 0u;
+                if (key != 0)
+                {
+                    const auto begin = m_LiteralHashes->cbegin();
+                    const auto end = m_LiteralHashes->cend();
+                    auto it = begin;
+                    while ((it = std::find(it, end, key)) != end)
+                    {
+                        const auto index = static_cast<size_t>(it - begin);
+                        // The key is only a filter; collisions must never merge different strings.
+                        if (literals.at(index) == str)
+                        {
+                            return static_cast<int32_t>(index);
+                        }
+                        ++it;
+                    }
+                }
+                else
+                {
+                    for (size_t i = 0; i < literals.size(); ++i)
+                    {
+                        if (literals[i] == str)
+                        {
+                            return static_cast<int32_t>(i);
+                        }
+                    }
+                }
+                if (m_LiteralHashes)
+                {
+                    // Append even for unfiltered text so the indices always match the pool.
+                    m_LiteralHashes->push_back(key);
+                }
+                const int32_t index = static_cast<int32_t>(literals.size());
+                literals.push_back(str);
                 return index;
             }
 

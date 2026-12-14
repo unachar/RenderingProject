@@ -177,6 +177,40 @@ static void CheckNestedSignatures()
           program.Constants.at(1).Type == ValueType::Transform, "default missing argument and ignore surplus");
 }
 
+static void CheckLiteralPool(size_t count)
+{
+    // Editable defaults are interned before global initializers, not in source order.
+    std::string script = "string delayed = \"deferred\";\n@editable string title = \"既定\";\nvoid Show() {\n";
+    std::vector<std::string> expected{"", "既定", "deferred"};
+    for (size_t i = 0; i < count; ++i)
+    {
+        // Interleave long text before and after the filter starts, including vector growth.
+        const auto label = "msg" + std::to_string(i) + (i % 17 == 0 ? std::string(160, 'x') : "");
+        expected.push_back(label);
+        script += "Debug::Log(\"" + label + "\");\n";
+    }
+    for (const auto& label : expected)
+    {
+        script += "Debug::Log(\"" + label + "\");\n";
+    }
+
+    CompiledProgram program;
+    std::vector<Diagnostic> diagnostics;
+    Check(Compiler::Compile(script + "}\n", program, diagnostics) && diagnostics.empty(), "literal pool");
+    Check(program.StringLiterals == expected && program.EditableProperties.at(0).DefaultValue.IntValue == 1,
+          "first occurrence order and editable string default");
+    for (size_t i = 0; i < expected.size(); ++i)
+    {
+        const auto& literal = program.Constants.at(2 + count + i);
+        Check(literal.Type == ValueType::String && literal.IntValue == static_cast<int32_t>(i), "reused literal slot");
+    }
+
+    Check(!Compiler::Compile(script + "Debug::Log(\"bad\", \"arity\"); }\n", program, diagnostics) &&
+          diagnostics.size() == 1 && program.StringLiterals == expected && !program.Constants.empty() &&
+          program.Constants.back().Type == ValueType::String && program.Constants.back().IntValue == 0,
+          "invalid logging call must reuse the empty string");
+}
+
 static void Benchmark(int count)
 {
     const auto source = Helpers(count);
@@ -207,7 +241,11 @@ int main(int argc, char** argv)
     CheckDiagnostics();
     CheckConversions();
     CheckNestedSignatures();
-    std::puts("PASS: UNA function calls, lifecycle, event signatures, bindings and implicit conversions");
+    for (size_t count : {124, 125, 126, 512})
+    {
+        CheckLiteralPool(count);
+    }
+    std::puts("PASS: UNA function calls, lifecycle, event signatures, bindings, conversions and literal slots");
     if (argc > 1 && std::string_view(argv[1]) == "--bench")
     {
         for (int count : {2, 8, 16, 32, 64, 128, 256, 512, 1024, 2048})
