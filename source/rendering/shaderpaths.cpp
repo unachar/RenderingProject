@@ -7,30 +7,35 @@ bool RendererPathEndsWith(const string& value, const char* suffix)
     return value.size() >= suffixLength && value.compare(value.size() - suffixLength, suffixLength, suffix) == 0;
 }
 
-string ResolvePixelShaderPathForRenderMode(const string& psPath, RenderMode renderMode)
+std::string_view ResolvePixelShaderPathView(std::string_view psPath, RenderMode renderMode)
 {
     if (renderMode != RenderMode::DEFERRED)
     {
         return psPath;
     }
 
-    if (RendererPathEndsWith(psPath, "colorshaderPS.cso"))
+    if (psPath.ends_with("colorshaderPS.cso"))
     {
         return "shader/hlsl/build/colorshaderPS_MRT.cso";
     }
-    if (RendererPathEndsWith(psPath, "colorshader3dPS.cso"))
+    if (psPath.ends_with("colorshader3dPS.cso"))
     {
         return "shader/hlsl/build/colorshader3dPS_MRT.cso";
     }
-    if (RendererPathEndsWith(psPath, "ImpostorPS.cso"))
+    if (psPath.ends_with("ImpostorPS.cso"))
     {
         return "shader/hlsl/build/ImpostorPS_MRT.cso";
     }
-    if (RendererPathEndsWith(psPath, "modelshaderPS.cso") || RendererPathEndsWith(psPath, "modellightingPS.cso") ||
-        RendererPathEndsWith(psPath, "modellighingspeculerPS.cso"))
+    if (psPath.ends_with("modelshaderPS.cso") || psPath.ends_with("modellightingPS.cso") ||
+        psPath.ends_with("modellighingspeculerPS.cso"))
     {
         return "shader/hlsl/build/DeferredPS.cso";
     }
 
     return psPath;
+}
+
+string ResolvePixelShaderPathForRenderMode(const string& psPath, RenderMode renderMode)
+{
+    return string(ResolvePixelShaderPathView(psPath, renderMode));
 }

@@ -25,8 +25,8 @@ def test_scene_pso_cache():
             start = caller.index("void " + function + "()")
             assert "PsoManager::ClearScenePipelineCache();" in caller[start:caller.index("\n}", start)]
 
-    # Compile production path resolution, both cache levels, warmup and reset. Replace only the D3D work.
-    begin = source.rindex("namespace", 0, source.index("struct FastPsoKey"))
+    # Compile production path resolution, canonical lookup/ownership, warmup and reset. Replace only the D3D work.
+    begin = source.rindex("namespace", 0, source.index("struct ScenePsoLookup"))
     create = source.index("    ComPtr<ID3DBlob> vsBlob;", begin)
     end = source.index("\n}", create) + 2
     store = source.rindex("\n\n", create, end) + 2
@@ -41,6 +41,7 @@ def test_scene_pso_cache():
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
+#include <vector>
 using namespace std;
 using UINT = unsigned;
 using DXGI_FORMAT = unsigned;
@@ -59,14 +60,21 @@ struct ShaderDescription {
     bool isModel = true, frontCounterClockwise = false, enableAlphaBlend = false, depthWrite = true;
     int cullMode = 3;
 };
-struct ID3D12PipelineState {};
+struct ID3D12PipelineState { bool live = true; };
 deque<ID3D12PipelineState> objects; // keep addresses distinct across resets
-struct Handle { ID3D12PipelineState* p; ID3D12PipelineState* Get() const { return p; } };
-int clears, lookups;
-struct Owners : unordered_map<string, Handle> {
-    void clear();
-    auto find(const string& key) { ++lookups; return unordered_map<string, Handle>::find(key); }
-} m_PsoCache;
+int clears, attempts, live;
+template<class T> struct ComPtr {
+    T* p;
+    explicit ComPtr(T* value) : p(value) { ++live; }
+    ComPtr(ComPtr&& other) noexcept : p(exchange(other.p, nullptr)) {}
+    ~ComPtr() { if (p) { assert(p->live); p->live = false; --live; } }
+    T* Get() const { assert(p && p->live); return p; }
+};
+struct NamedOwners { void clear(); } m_PsoCache;
+struct ConstantHash {
+    using is_transparent = void;
+    template<class Key> size_t operator()(const Key&) const noexcept { return 0; }
+};
 struct PsoManager {
     static void ClearScenePipelineCache();
     static bool IsDeferredMrtScenePass();
@@ -75,30 +83,32 @@ struct PsoManager {
     static ID3D12PipelineState* GetOrCreateGraphicsPsoSlow(const ShaderDescription&, bool, bool);
 };
 """ + paths[paths.index("bool RendererPathEndsWith("):] + source[begin:create] + r"""
+    assert(string_view(owned.Vs.data()) == lookup.Vs && string_view(owned.Ps.data()) == lookup.Ps);
+    ++attempts;
     if (fail) return nullptr;
-    Handle newPso{&objects.emplace_back()};
+    ComPtr<ID3D12PipelineState> newPso{&objects.emplace_back()};
 """ + source[store:end] + r"""
-void Owners::clear() {
-    assert(FastPsoCache().empty());
-    unordered_map<string, Handle>::clear();
+void NamedOwners::clear() {
+    assert(ScenePsoCache().empty());
+    assert(live == 0);
     ++clears;
 }
 int main() {
     ShaderDescription mesh{};
     auto lookup = [&] { return PsoManager::GetOrCreateGraphicsPso(mesh); };
     auto* opaque = lookup();
-    assert(opaque && lookup() == opaque && lookups == 1);
+    assert(opaque && lookup() == opaque && attempts == 1);
     mesh.frontCounterClockwise = true;
     auto* other = lookup();
-    assert(other && other != opaque && lookup() == other && lookups == 2);
-    assert(FastPsoCache().size() == 2);
+    assert(other && other != opaque && lookup() == other && attempts == 2);
+    assert(ScenePsoCache().size() == 2);
     PsoManager::ClearScenePipelineCache();
-    assert(clears == 1 && FastPsoCache().empty());
+    assert(clears == 1 && ScenePsoCache().empty() && !opaque->live && !other->live);
     fail = true;
-    assert(!lookup() && lookups == 3 && FastPsoCache().empty());
+    assert(!lookup() && attempts == 3 && ScenePsoCache().empty());
     fail = false;
     auto* retry = lookup();
-    assert(retry && retry != other && lookup() == retry && lookups == 4);
+    assert(retry && retry != other && lookup() == retry && attempts == 4);
     PsoManager::ClearScenePipelineCache();
     PsoManager::ClearScenePipelineCache();
     assert(clears == 3);
@@ -109,10 +119,31 @@ int main() {
     auto* first = lookup();
     mesh = {"shader/試験 1/A_VS.csoB_VS.cso", "C_PS.cso"};
     auto* second = lookup();
-    assert(first && second && first != second && m_PsoCache.size() == 2);
+    assert(first && second && first != second && ScenePsoCache().size() == 2);
     assert(lookup() == second);
     mesh = {"shader/試験 1/A_VS.cso", "B_VS.csoC_PS.cso"};
     assert(lookup() == first);
+
+    // Short and long, unaligned names with common prefixes, changed/freed immediately after use.
+    vector<ID3D12PipelineState*> recorded;
+    for (int pass = 0; pass < 2; ++pass) {
+        for (int i = 0; i < 128; ++i) {
+            string vs = "#" + string(i / 2, 'v') + "VS.cso";
+            string ps = "#" + string(i % 2, 'p') + "PS.cso";
+            mesh = {vs.c_str() + 1, ps.c_str() + 1};
+            auto* result = lookup();
+            assert(result && lookup() == result);
+            if (pass == 0) recorded.push_back(result);
+            else assert(result == recorded[i]);
+            vs.assign(1024, 'x');
+            ps.assign(1024, 'y');
+        }
+        assert(ScenePsoCache().size() == 130 && live == 130);
+    }
+    mesh = {"shader/試験 1/A_VS.cso", "B_VS.csoC_PS.cso"};
+    assert(lookup() == first);
+    mesh = {"shader/試験 1/A_VS.csoB_VS.cso", "C_PS.cso"};
+    assert(lookup() == second);
 
     // Vary layout, winding, alpha, depth write, OIT, format and culling independently.
     PsoManager::ClearScenePipelineCache();
@@ -130,14 +161,14 @@ int main() {
             assert(variant && seen.insert(variant).second && lookup() == variant);
         }
     }
-    assert(seen.size() == 192 && FastPsoCache().size() == 192 && m_PsoCache.size() == 192);
+    assert(seen.size() == 192 && ScenePsoCache().size() == 192 && live == 192);
 
     // Requests with the same resolved shader/pass should still share the owning PSO.
     PsoManager::ClearScenePipelineCache();
     mesh = {};
     m_RenderMode = RenderMode::DEFERRED;
     visibility = true;
-    assert(PsoManager::PrepareOpaqueMeshPipeline() && m_PsoCache.size() == 2);
+    assert(PsoManager::PrepareOpaqueMeshPipeline() && ScenePsoCache().size() == 2);
     auto* mrt = lookup();
     mesh.psPath = "shader/hlsl/build/modellightingPS.cso";
     mesh.enableAlphaBlend = true;
@@ -146,34 +177,59 @@ int main() {
     assert(lookup() == mrt);
     compute = true;
     auto* visible = lookup();
-    assert(visible && visible != mrt && m_PsoCache.size() == 2);
+    assert(visible && visible != mrt && ScenePsoCache().size() == 2);
     mesh.psPath = nullptr;
     assert(lookup() == visible);
     mesh.psPath = "shader/hlsl/build/ImpostorPS.cso";
-    assert(lookup() != visible && m_PsoCache.size() == 3);
+    assert(lookup() != visible && ScenePsoCache().size() == 3);
     m_IsDeferredGeometryPass = false;
     auto* forward = lookup();
-    assert(forward && forward != mrt && forward != visible && m_PsoCache.size() == 4);
+    assert(forward && forward != mrt && forward != visible && ScenePsoCache().size() == 4);
     PsoManager::ClearScenePipelineCache();
-    assert(lookup() != forward && m_PsoCache.size() == 1);
+    assert(lookup() != forward && ScenePsoCache().size() == 1);
     mesh.vsPath = nullptr;
     assert(!lookup());
     mesh = {};
     mesh.psPath = nullptr;
-    assert(!lookup() && m_PsoCache.size() == 1);
+    assert(!lookup() && ScenePsoCache().size() == 1);
+
+    // The old fast hash could not distinguish a null path from an empty name.
+    mesh = {"", ""};
+    assert(lookup());
+    mesh.vsPath = nullptr;
+    assert(!lookup());
+    mesh = {"", nullptr};
+    assert(!lookup());
+    PsoManager::ClearScenePipelineCache();
+
+    // Preserve the owning resolver API, including all deferred aliases and exact suffixes.
+    for (const auto& [name, resolved] : vector<pair<string, string>>{
+             {"colorshaderPS", "colorshaderPS_MRT"}, {"colorshader3dPS", "colorshader3dPS_MRT"},
+             {"ImpostorPS", "ImpostorPS_MRT"}, {"modelshaderPS", "DeferredPS"},
+             {"modellightingPS", "DeferredPS"}, {"modellighingspeculerPS", "DeferredPS"}}) {
+        string path = "custom/" + name + ".cso";
+        assert(ResolvePixelShaderPathForRenderMode(path, RenderMode::FORWARD) == path);
+        assert(ResolvePixelShaderPathForRenderMode(path, RenderMode::DEFERRED) ==
+               "shader/hlsl/build/" + resolved + ".cso");
+        path += ".old";
+        assert(ResolvePixelShaderPathForRenderMode(path, RenderMode::DEFERRED) == path);
+    }
 }
 """
     compiler = os.environ.get("CXX") or ("cl" if shutil.which("cl") else "c++")
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
-        (work / "test.cpp").write_text(fixture, encoding="utf-8")
         if Path(compiler).stem.lower() == "cl":
             flags = ["/nologo", "/std:c++20", "/EHsc", "/utf-8", "/O2"]
         else:
             flags = ["-std=c++20", "-O2", "-o", "test.exe"]
-        subprocess.run([compiler, *flags, "test.cpp"], cwd=work, check=True, timeout=60)
-        subprocess.run([str(work / "test.exe")], cwd=work, check=True, timeout=10)
-    print("Scene PSO cache: distinct path pairs, 192 states, warmup aliases, four reset sites and retry passed")
+        collisions = fixture.replace("ScenePsoHash, ScenePsoEqual", "ConstantHash, ScenePsoEqual")
+        assert collisions != fixture
+        for variant in (fixture, collisions):
+            (work / "test.cpp").write_text(variant, encoding="utf-8")
+            subprocess.run([compiler, *flags, "test.cpp"], cwd=work, check=True, timeout=60)
+            subprocess.run([str(work / "test.exe")], cwd=work, check=True, timeout=10)
+    print("Scene PSO cache: normal + forced collision, 130 path pairs, 192 states, aliases, release and retry passed")
 
 
 if __name__ == "__main__":

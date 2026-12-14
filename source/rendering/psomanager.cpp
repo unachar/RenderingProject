@@ -11,6 +11,7 @@
 #include "visibilitybuffer.h"
 #include "shaderdescription.h"
 #include "raytracing.h"
+#include <cstring>
 #include <string_view>
 #include <utility>
 
@@ -132,52 +133,92 @@ bool PsoManager::CreateComputePipelineState(const D3D12_COMPUTE_PIPELINE_STATE_D
 
 namespace
 {
-    // 負荷削減：描画ごとの PSO 検索で毎回文字列キーを組み立てないための前段キャッシュ
-    struct FastPsoKey
+    // 検索には呼び出し元のパスを使う。ハッシュが一致しても各フィールドと両方のパスを照合する。
+    struct ScenePsoLookup
     {
-        uint64_t Vs = 0, Ps = 0;
-        uint32_t Flags = 0, Format = 0;
+        uint32_t Flags, Format, CullMode;
+        std::string_view Vs, Ps;
 
-        bool operator==(const FastPsoKey& other) const
+        bool operator==(const ScenePsoLookup&) const = default;
+    };
+
+    // 登録時だけ VS\0PS を 1 本の文字列として所有する。呼び出し元のビューは保存しない。
+    struct ScenePsoKey
+    {
+        uint32_t Flags, Format, CullMode;
+        size_t VsSize;
+        string Paths;
+
+        explicit ScenePsoKey(const ScenePsoLookup& key)
+            : Flags(key.Flags), Format(key.Format), CullMode(key.CullMode), VsSize(key.Vs.size())
         {
-            return Vs == other.Vs && Ps == other.Ps && Flags == other.Flags && Format == other.Format;
+            Paths.reserve(VsSize + 1 + key.Ps.size());
+            Paths.append(key.Vs);
+            Paths += '\0';
+            Paths.append(key.Ps);
+        }
+
+        operator ScenePsoLookup() const noexcept
+        {
+            const std::string_view paths = Paths;
+            return {Flags, Format, CullMode, paths.substr(0, VsSize), paths.substr(VsSize + 1)};
         }
     };
 
-    struct FastPsoKeyHash
+    struct ScenePsoEqual
     {
-        size_t operator()(const FastPsoKey& key) const noexcept
+        using is_transparent = void;
+
+        bool operator()(const ScenePsoLookup& a, const ScenePsoLookup& b) const noexcept
         {
-            return static_cast<size_t>(key.Vs * 0x9e3779b97f4a7c15ull ^ (key.Ps + 0x632be59bd9b4e019ull) ^
-                                       (static_cast<uint64_t>(key.Flags) << 32) ^ key.Format);
+            return a == b;
         }
     };
 
-    uint64_t HashPath(const char* path)
+    struct ScenePsoHash
     {
-        uint64_t hash = 1469598103934665603ull;
-        if (path)
+        using is_transparent = void;
+        static constexpr uint64_t Mix = 0x9e3779b97f4a7c15ull;
+
+        // ランタイムの候補検索専用。非整列のパスを末尾まで 8 バイトずつ混ぜる。
+        static uint64_t HashPath(std::string_view path) noexcept
         {
-            for (const char* c = path; *c; ++c)
+            uint64_t hash = path.size();
+            while (path.size() >= sizeof(uint64_t))
             {
-                hash ^= static_cast<unsigned char>(*c);
-                hash *= 1099511628211ull;
+                uint64_t word;
+                std::memcpy(&word, path.data(), sizeof(word));
+                hash = (hash ^ word) * Mix;
+                hash ^= hash >> 32;
+                path.remove_prefix(sizeof(word));
             }
+            for (unsigned char c : path)
+            {
+                hash = (hash ^ c) * Mix;
+            }
+            return hash;
         }
-        return hash;
-    }
 
-    unordered_map<FastPsoKey, ID3D12PipelineState*, FastPsoKeyHash>& FastPsoCache()
+        size_t operator()(const ScenePsoLookup& key) const noexcept
+        {
+            uint64_t hash = (HashPath(key.Vs) * Mix) ^ HashPath(key.Ps);
+            hash ^= ((static_cast<uint64_t>(key.Flags) << 32) | key.Format) * Mix;
+            hash = (hash ^ key.CullMode) * Mix;
+            return static_cast<size_t>(hash ^ (hash >> 32));
+        }
+    };
+
+    auto& ScenePsoCache()
     {
-        static unordered_map<FastPsoKey, ID3D12PipelineState*, FastPsoKeyHash> cache;
+        static unordered_map<ScenePsoKey, ComPtr<ID3D12PipelineState>, ScenePsoHash, ScenePsoEqual> cache;
         return cache;
     }
 } // 名前空間
 
 void PsoManager::ClearScenePipelineCache()
 {
-    // 前段キャッシュはポインターを借りているため、所有側の ComPtr を解放する前に破棄する。
-    FastPsoCache().clear();
+    // 通常のシーン PSO と、従来の名前付き PSO（輪郭・インスタンス影）を一緒に破棄する。
+    ScenePsoCache().clear();
     m_PsoCache.clear();
 }
 
@@ -193,26 +234,8 @@ ID3D12PipelineState* PsoManager::GetOrCreateGraphicsPso(const ShaderDescription&
     const bool requestDeferredScene = (m_RenderMode == RenderMode::DEFERRED && m_IsDeferredGeometryPass);
     const bool visibilityPass =
         requestDeferredScene && RendererSettings::GetComputeGBufferEnabled() && VisibilityBuffer::IsAvailable();
-    auto& fastCache = FastPsoCache();
-    FastPsoKey fastKey;
-    fastKey.Vs = HashPath(resource.vsPath);
-    fastKey.Ps = HashPath(resource.psPath);
-    fastKey.Flags = (resource.isModel ? 1u : 0u) | (resource.frontCounterClockwise ? 2u : 0u) |
-                    (resource.enableAlphaBlend ? 4u : 0u) | (resource.depthWrite ? 8u : 0u) |
-                    (requestDeferredScene ? 16u : 0u) | (visibilityPass ? 32u : 0u) |
-                    (TransparencyEffects::IsOitPassActive() ? 64u : 0u) | (static_cast<uint32_t>(m_RenderMode) << 8) |
-                    (static_cast<uint32_t>(resource.cullMode) << 16);
-    fastKey.Format = static_cast<uint32_t>(GetForwardRtvFormat());
-    if (const auto fast = fastCache.find(fastKey); fast != fastCache.end())
-    {
-        return fast->second;
-    }
-    ID3D12PipelineState* created = GetOrCreateGraphicsPsoSlow(resource, requestDeferredScene, visibilityPass);
-    if (created)
-    {
-        fastCache[fastKey] = created;
-    }
-    return created;
+    // 事前準備と同じ解決済みパス・有効な状態で検索する。
+    return GetOrCreateGraphicsPsoSlow(resource, requestDeferredScene, visibilityPass);
 }
 
 bool PsoManager::PrepareOpaqueMeshPipeline()
@@ -240,117 +263,66 @@ ID3D12PipelineState* PsoManager::GetOrCreateGraphicsPsoSlow(const ShaderDescript
     {
         return nullptr;
     }
-    string resolvedPsPath;
+    std::string_view resolvedPsPath;
     if (visibilityPass)
     {
-        const char* modelKind;
-        if (resource.isModel && resource.psPath && RendererPathEndsWith(resource.psPath, "ImpostorPS.cso"))
+        if (resource.isModel && resource.psPath && std::string_view(resource.psPath).ends_with("ImpostorPS.cso"))
         {
             // インポスターは表面をアトラスから復元するため、専用の Visibility ペイロード出力を使う。
-            modelKind = "shader/hlsl/build/ImpostorVisibilityPS.cso";
+            resolvedPsPath = "shader/hlsl/build/ImpostorVisibilityPS.cso";
         }
         else if (resource.isModel)
         {
-            modelKind = "shader/hlsl/build/VisibilityPS.cso";
+            resolvedPsPath = "shader/hlsl/build/VisibilityPS.cso";
         }
         else
         {
-            modelKind = "shader/hlsl/build/Visibility2DPS.cso";
+            resolvedPsPath = "shader/hlsl/build/Visibility2DPS.cso";
         }
-        resolvedPsPath = (modelKind);
     }
     else
     {
-        resolvedPsPath = ResolvePixelShaderPathForRenderMode(
-            resource.psPath, requestDeferredScene ? RenderMode::DEFERRED : RenderMode::FORWARD);
+        resolvedPsPath = resource.psPath;
+        if (requestDeferredScene)
+        {
+            resolvedPsPath = ResolvePixelShaderPathView(resolvedPsPath, RenderMode::DEFERRED);
+        }
     }
-    const bool useDeferredMrt = requestDeferredScene || RendererPathEndsWith(resolvedPsPath, "_MRT.cso") ||
-                                RendererPathEndsWith(resolvedPsPath, "GeometryPS.cso");
+    const bool useDeferredMrt = requestDeferredScene || resolvedPsPath.ends_with("_MRT.cso") ||
+                                resolvedPsPath.ends_with("GeometryPS.cso");
     const bool enableAlphaBlend = resource.enableAlphaBlend && !useDeferredMrt;
-    DXGI_FORMAT forwardRtvFormat;
-    if (useDeferredMrt)
-    {
-        forwardRtvFormat = DXGI_FORMAT_UNKNOWN;
-    }
-    else
-    {
-        forwardRtvFormat = GetForwardRtvFormat();
-    }
-    const UINT forwardRtvFormatVal = static_cast<UINT>(forwardRtvFormat);
-    const char* geometryKind;
-    if (resource.isModel)
-    {
-        geometryKind = "M";
-    }
-    else
-    {
-        geometryKind = "2D";
-    }
-    const char* passKind;
-    if (visibilityPass)
-    {
-        passKind = "VISIBILITY";
-    }
-    else if (useDeferredMrt)
-    {
-        passKind = "DEFERRED";
-    }
-    else
-    {
-        passKind = "FORWARD";
-    }
-    const char* windingKind;
-    if (resource.frontCounterClockwise)
-    {
-        windingKind = "FRONT_CCW";
-    }
-    else
-    {
-        windingKind = "FRONT_CW";
-    }
-    const char* blendKind;
-    if (enableAlphaBlend)
-    {
-        blendKind = "ALPHA";
-    }
-    else
-    {
-        blendKind = "OPAQUE";
-    }
-    // VS と PS の境界を残す。NUL はシェーダー名に含まれず、メモリ内の string キーでは有効。
-    string key;
-    key.reserve(std::strlen(resource.vsPath) + resolvedPsPath.size() + 48); // 通常の状態フィールド分も一度に確保
-    const auto append = [&](std::string_view text) {
-        key.append(text);
-        key += '\0';
-    };
-    append(resource.vsPath);
-    append(resolvedPsPath);
-    append(geometryKind);
-    append(passKind);
-    append(to_string(forwardRtvFormatVal));
-    append(windingKind);
-    append(blendKind);
-    append(to_string(resource.cullMode));
-    append(to_string(resource.depthWrite));
-    // 重み付きブレンド OIT：半透明パスはシーンの代わりに蓄積値と透過残率をバインドする。
+    const DXGI_FORMAT format = useDeferredMrt ? DXGI_FORMAT_UNKNOWN : GetForwardRtvFormat();
     const bool oitPass = TransparencyEffects::IsOitPassActive() && !useDeferredMrt && !visibilityPass;
-    if (oitPass)
+    const uint32_t flags = (resource.isModel ? 1u : 0u) | (resource.frontCounterClockwise ? 2u : 0u) |
+                           (enableAlphaBlend ? 4u : 0u) | (resource.depthWrite ? 8u : 0u) |
+                           (visibilityPass ? 16u : (useDeferredMrt ? 32u : 0u)) | (oitPass ? 64u : 0u);
+    const ScenePsoLookup lookup{flags, static_cast<uint32_t>(format),
+                                static_cast<uint32_t>(resource.cullMode), resource.vsPath, resolvedPsPath};
+    auto& cache = ScenePsoCache();
+    // 初期の少数の組み合わせはハッシュを計算するより直接比較する方が軽い。
+    if (cache.size() <= 4)
     {
-        key += "|OIT";
+        for (const auto& [candidate, pso] : cache)
+        {
+            if (lookup == candidate)
+            {
+                return pso.Get();
+            }
+        }
     }
-
-    auto it = m_PsoCache.find(key);
-    if (it != m_PsoCache.end())
+    else if (auto it = cache.find(lookup); it != cache.end())
     {
         return it->second.Get();
     }
 
+    // 所有キーでは VS と PS がそれぞれ NUL 終端され、ロード中も名前が変わらない。
+    ScenePsoKey key(lookup);
+    const ScenePsoLookup owned = key;
     ComPtr<ID3DBlob> vsBlob;
     ComPtr<ID3DBlob> psBlob;
 
     ShaderDescription vsResource = resource;
-    vsResource.csoPath = resource.vsPath;
+    vsResource.csoPath = owned.Vs.data();
     vsResource.ppBlob = vsBlob.GetAddressOf();
     if (!ShaderPipelines::LoadShaderBlob(vsResource))
     {
@@ -358,7 +330,7 @@ ID3D12PipelineState* PsoManager::GetOrCreateGraphicsPsoSlow(const ShaderDescript
     }
 
     ShaderDescription psResource = resource;
-    psResource.csoPath = resolvedPsPath.c_str();
+    psResource.csoPath = owned.Ps.data();
     psResource.ppBlob = psBlob.GetAddressOf();
     if (!ShaderPipelines::LoadShaderBlob(psResource))
     {
@@ -459,7 +431,7 @@ ID3D12PipelineState* PsoManager::GetOrCreateGraphicsPsoSlow(const ShaderDescript
         // 半透明パスはシーン、OIT 蓄積値、OIT 透過残率をバインドする。
         // modelshaderPS は重み付き OIT 出力（SV_Target1/2）へ書き、シーンは変更しない。
         // それ以外のシェーダーは従来どおりシーンへブレンドする。
-        const bool oitShader = resolvedPsPath.find("modelshaderPS.cso") != string::npos;
+        const bool oitShader = owned.Ps.find("modelshaderPS.cso") != std::string_view::npos;
         psoDesc.NumRenderTargets = 3;
         psoDesc.RTVFormats[0] = GetForwardRtvFormat();
         psoDesc.RTVFormats[1] = DXGI_FORMAT_R16G16B16A16_FLOAT;
@@ -499,7 +471,7 @@ ID3D12PipelineState* PsoManager::GetOrCreateGraphicsPsoSlow(const ShaderDescript
         return nullptr;
     }
 
-    return m_PsoCache.try_emplace(std::move(key), std::move(newPso)).first->second.Get();
+    return cache.try_emplace(std::move(key), std::move(newPso)).first->second.Get();
 }
 
 ID3D12PipelineState* PsoManager::GetOrCreateToonOutlinePso(bool enableAlphaBlend)
