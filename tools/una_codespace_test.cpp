@@ -1,6 +1,7 @@
 // Standalone regression: Release x64 includes, /std:c++23 /utf-8 /Gy /O2, no shared PCH;
 // link unaapi.cpp, unalexer.cpp and unacompiler.cpp with /OPT:REF.
 #include "editor/unacodespacecompletion.h"
+#include <bit>
 #include <cstdio>
 
 int main()
@@ -168,6 +169,36 @@ int main()
           "comment starting above the viewport is visible");
     check(tokens.at(Una::CodeSpace::FirstTokenAtOrAfter(tokens, 18)).Text == "int",
           "comment ending above the viewport is skipped");
+
+    // The prefix is a verified byte count, not necessarily a line, token or UTF-8 boundary.
+    auto editAndUndo = [&](const std::string& prefix, const std::string& before, const std::string& after) {
+        std::vector<Una::Token> cached;
+        Una::Lexer::Tokenize(prefix + before, cached, diagnostics, true);
+        for (const auto* tail : {&after, &before})
+        {
+            const auto source = prefix + *tail;
+            Una::Lexer::UpdateHighlightTokens(source, cached, prefix.size());
+            Una::Lexer::Tokenize(source, tokens, diagnostics, true);
+            check(std::equal(cached.begin(), cached.end(), tokens.begin(), tokens.end(),
+                             [](const Una::Token& a, const Una::Token& b) {
+                                 return a.Kind == b.Kind && a.StartOffset == b.StartOffset && a.Length == b.Length &&
+                                        a.Line == b.Line && a.Column == b.Column && a.Text == b.Text &&
+                                        a.IntValue == b.IntValue &&
+                                        std::bit_cast<uint32_t>(a.FloatValue) == std::bit_cast<uint32_t>(b.FloatValue);
+                             }),
+                  "incremental highlights match full tokenization, including EOF");
+        }
+    };
+    editAndUndo("int x;\r\nfloat y = 1.", ".2f;", "2f;"); // Changing the second dot also changes the preceding number.
+    editAndUndo("float x; x = 1e", "+;", "-2f;");
+    editAndUndo("int x; &", " y;", "& y;"); // Unknown single byte becomes an operator.
+    editAndUndo("int x; /", "/ x;\n", "* x;\n");
+    editAndUndo("int x;\n/* 日本語\r\nmiddle\n*", "/ int y;", " int y;");
+    editAndUndo("string s = \"左\\\n右", "\"; int n;", "; int n;");
+    editAndUndo("int x;\n// \xe6", "\x97\xa5\nint y;", "\x9c\x88\nfloat y;");
+    editAndUndo("void OnStart() {\n", "    int abc;\n}", "");
+    editAndUndo(many, "zzI", "/* open\nzzI");
+    editAndUndo("", "int old;", "int new;");
     std::printf("UNA CodeSpace: %d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }

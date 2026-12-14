@@ -21,6 +21,7 @@
 #include <cfloat>
 #include <chrono>
 #include <cstdio>
+#include <cstring>
 #include <fstream>
 #include <optional>
 
@@ -183,7 +184,7 @@ namespace
         s_State.LastCompileMs = std::chrono::duration<double, std::milli>(finish - start).count();
     }
 
-    void RefreshSyntaxAndCompileCache(bool forceCompile, bool typing = false)
+    void RefreshSyntaxAndCompileCache(bool forceCompile, bool typing = false, size_t unchangedBytes = 0)
     {
         const uint64_t hash = ScriptSystem::ComputeSourceHash(s_State.Buffer);
         if (!forceCompile && hash == s_State.HighlightedHash)
@@ -201,8 +202,7 @@ namespace
         s_State.HighlightedHash = hash;
         RebuildLineOffsets(s_State.Buffer, s_State.LineStartOffsets);
 
-        std::vector<Una::Diagnostic> lexDiagnostics;
-        Una::Lexer::Tokenize(s_State.Buffer, s_State.HighlightTokens, lexDiagnostics, true);
+        Una::Lexer::UpdateHighlightTokens(s_State.Buffer, s_State.HighlightTokens, unchangedBytes);
 
         if (s_State.BoundEntity != g_kINVALID_ENTITY && Registry::IsAlive(s_State.BoundEntity) &&
             ComponentManager::HasComponent<ScriptComponent>(s_State.BoundEntity))
@@ -715,7 +715,7 @@ namespace
             return 0;
         }
 
-        if (data->EventFlag == ImGuiInputTextFlags_CallbackAlways)
+        if (data->EventFlag == ImGuiInputTextFlags_CallbackAlways || data->EventFlag == ImGuiInputTextFlags_CallbackEdit)
         {
             if (s_State.PendingJumpByteOffset >= 0)
             {
@@ -760,6 +760,23 @@ namespace
             s_State.CursorBytePos = data->CursorPos;
             s_State.SelectionStart = data->SelectionStart;
             s_State.SelectionEnd = data->SelectionEnd;
+
+            // ImGui hasn't copied the new text to Buffer yet. Compare after snippet/completion
+            // edits, in whole blocks so a partial block is always re-lexed. Never trust the caret
+            // alone: undo, IME and paste can replace bytes anywhere before it.
+            if ((data->EventFlag == ImGuiInputTextFlags_CallbackEdit || data->BufDirty) &&
+                data->UserData && data->Buf != s_State.Buffer.data())
+            {
+                constexpr size_t block = 1024;
+                const size_t limit = std::min(s_State.Buffer.size(), static_cast<size_t>(data->BufTextLen));
+                size_t prefix = 0;
+                while (prefix + block <= limit &&
+                       std::memcmp(s_State.Buffer.data() + prefix, data->Buf + prefix, block) == 0)
+                {
+                    prefix += block;
+                }
+                *static_cast<size_t*>(data->UserData) = prefix;
+            }
         }
         return 0;
     }
@@ -1210,11 +1227,12 @@ namespace
         ImGui::PushStyleColor(ImGuiCol_TextSelectedBg, ImVec4(0.18f, 0.36f, 0.62f, 0.55f));
 
         const ImGuiInputTextFlags inputFlags = ImGuiInputTextFlags_CallbackResize | ImGuiInputTextFlags_CallbackAlways |
-                                               ImGuiInputTextFlags_CallbackCompletion;
+                                               ImGuiInputTextFlags_CallbackCompletion | ImGuiInputTextFlags_CallbackEdit;
         const int previousCursor = s_State.CursorBytePos;
+        size_t unchangedBytes = 0;
         const bool textChanged =
             ImGui::InputTextMultiline("##UnaCodeSourceInput", s_State.Buffer.data(), s_State.Buffer.capacity() + 1,
-                                      ImVec2(codeWidth, editorHeight), inputFlags, EditorInputCallback);
+                                      ImVec2(codeWidth, editorHeight), inputFlags, EditorInputCallback, &unchangedBytes);
 
         ImGui::PopStyleColor(3);
 
@@ -1225,7 +1243,7 @@ namespace
         {
             s_State.BufferDirty = true;
             s_State.ForceOpenCompletion = false;
-            RefreshSyntaxAndCompileCache(false, true);
+            RefreshSyntaxAndCompileCache(false, true, unchangedBytes);
         }
         else if (s_State.HighlightedHash == 0)
         {

@@ -71,6 +71,10 @@ namespace Una
         static bool Tokenize(const std::string& source, std::vector<Token>& outTokens,
                              std::vector<Diagnostic>& outDiagnostics, bool includeComments = false);
 
+        // The previous highlights include comments. Only pass a byte prefix verified against the old text.
+        // Highlighting discards lexer errors; compilation still tokenizes the entire document for diagnostics.
+        static void UpdateHighlightTokens(const std::string& source, std::vector<Token>& tokens, size_t unchangedBytes);
+
         static bool IsKeyword(const std::string& identifier);
         static bool IsTypeKeyword(const std::string& identifier);
     };

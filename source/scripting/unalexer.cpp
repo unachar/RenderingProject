@@ -1,6 +1,7 @@
 #include "pch.h"
 #include "unalexer.h"
 #include "unaapi.h"
+#include <algorithm>
 #include <cctype>
 #include <charconv>
 #include <cstdlib>
@@ -44,17 +45,11 @@ namespace Una
         return TryParseValueType(identifier, parsedType);
     }
 
-    bool Lexer::Tokenize(const std::string& source, std::vector<Token>& outTokens,
-                         std::vector<Diagnostic>& outDiagnostics, bool includeComments)
+    static bool TokenizeFrom(const std::string& source, std::vector<Token>& outTokens,
+                             std::vector<Diagnostic>& outDiagnostics, bool includeComments,
+                             size_t cursor, int line, int column)
     {
-        outTokens.clear();
-        outDiagnostics.clear();
-        outTokens.reserve(source.size() / 4 + 16);
-
         const size_t totalLength = source.size();
-        size_t cursor = 0;
-        int line = 1;
-        int column = 1;
 
         auto advanceChar = [&]() -> char {
             const char ch = source[cursor];
@@ -505,5 +500,39 @@ namespace Una
         outTokens.push_back(std::move(eofToken));
 
         return outDiagnostics.empty();
+    }
+
+    bool Lexer::Tokenize(const std::string& source, std::vector<Token>& outTokens,
+                         std::vector<Diagnostic>& outDiagnostics, bool includeComments)
+    {
+        outTokens.clear();
+        outDiagnostics.clear();
+        outTokens.reserve(source.size() / 4 + 16);
+        return TokenizeFrom(source, outTokens, outDiagnostics, includeComments, 0, 1, 1);
+    }
+
+    void Lexer::UpdateHighlightTokens(const std::string& source, std::vector<Token>& tokens, size_t unchangedBytes)
+    {
+        std::vector<Diagnostic> ignored;
+        if (unchangedBytes >= 2 && unchangedBytes <= source.size() && !tokens.empty() &&
+            tokens.back().Kind == TokenKind::EndOfFile && unchangedBytes <= tokens.back().StartOffset)
+        {
+            // A token can inspect two bytes beyond its end (e.g. "1.." vs "1.2").
+            // Restart at least two bytes back so all earlier lookahead remains valid.
+            // Use a token boundary, not the line: comments and escaped strings can span lines.
+            auto restart = std::upper_bound(tokens.begin(), tokens.end(), unchangedBytes - 2,
+                [](size_t offset, const Token& token) { return offset < token.StartOffset; });
+            if (restart != tokens.begin())
+            {
+                --restart;
+                const size_t offset = restart->StartOffset;
+                const int line = restart->Line;
+                const int column = restart->Column;
+                tokens.erase(restart, tokens.end());
+                TokenizeFrom(source, tokens, ignored, true, offset, line, column);
+                return;
+            }
+        }
+        Tokenize(source, tokens, ignored, true);
     }
 }
