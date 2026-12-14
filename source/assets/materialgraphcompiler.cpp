@@ -4,8 +4,10 @@
 #include <algorithm>
 #include <cmath>
 #include <iomanip>
+#include <initializer_list>
 #include <locale>
 #include <optional>
+#include <span>
 #include <sstream>
 #include <unordered_set>
 #include <filesystem>
@@ -2479,13 +2481,12 @@ namespace MaterialGraphVm
         struct Instruction
         {
             int Code = OpNop;
-            int Dst = -1;
-            std::vector<int> Args;
-            std::vector<float> Imm;
             int Dims = 4; // 結果の成分数（スカラーはレジスタの全成分に同じ値が入る）
+            size_t ArgOffset = 0, ArgCount = 0;
+            size_t ImmOffset = 0, ImmCount = 0;
 
-            size_t ArgTexels() const { return (Args.size() + 3) / 4; }
-            size_t ImmTexels() const { return (Imm.size() + 3) / 4; }
+            size_t ArgTexels() const { return (ArgCount + 3) / 4; }
+            size_t ImmTexels() const { return (ImmCount + 3) / 4; }
         };
 
         int Dims(Type type)
@@ -2631,7 +2632,7 @@ namespace MaterialGraphVm
                 {
                     const auto& instruction = m_Code[i];
                     texelCount += 1 + instruction.ArgTexels() + instruction.ImmTexels();
-                    for (const int arg : instruction.Args)
+                    for (const int arg : Arguments(instruction))
                     {
                         slots.at(arg).LastUse = i;
                     }
@@ -2647,8 +2648,7 @@ namespace MaterialGraphVm
                 int used = 0;
                 for (size_t i = 0; i < m_Code.size(); ++i)
                 {
-                    auto& instruction = m_Code[i];
-                    for (auto& arg : instruction.Args)
+                    for (auto& arg : Arguments(m_Code[i]))
                     {
                         auto& source = slots[arg];
                         arg = source.Physical;
@@ -2670,7 +2670,6 @@ namespace MaterialGraphVm
                         destination.Physical = freeList.back();
                         freeList.pop_back();
                     }
-                    instruction.Dst = destination.Physical;
                     if (destination.LastUse == SIZE_MAX)
                     {
                         freeList.push_back(destination.Physical);
@@ -2692,12 +2691,13 @@ namespace MaterialGraphVm
                     const float reg = outputs[i] >= 0 ? static_cast<float>(slots[outputs[i]].Physical) : -1.0f;
                     texels[1 + i / 4][i % 4] = reg;
                 }
-                for (const auto& instruction : m_Code)
+                for (size_t i = 0; i < m_Code.size(); ++i)
                 {
+                    const auto& instruction = m_Code[i];
                     const int argTexels = static_cast<int>(instruction.ArgTexels());
                     const int immTexels = static_cast<int>(instruction.ImmTexels());
                     const int length = 1 + argTexels + immTexels;
-                    texels.push_back({static_cast<float>(instruction.Code), static_cast<float>(instruction.Dst),
+                    texels.push_back({static_cast<float>(instruction.Code), static_cast<float>(slots[i].Physical),
                                       static_cast<float>(length), static_cast<float>(argTexels)});
                     program.InstructionDims.push_back(static_cast<uint8_t>(instruction.Dims));
                     for (int t = 0; t < argTexels; ++t)
@@ -2706,9 +2706,9 @@ namespace MaterialGraphVm
                         for (int c = 0; c < 4; ++c)
                         {
                             const size_t index = static_cast<size_t>(t * 4 + c);
-                            if (index < instruction.Args.size())
+                            if (index < instruction.ArgCount)
                             {
-                                value[c] = static_cast<float>(instruction.Args[index]);
+                                value[c] = static_cast<float>(m_Args[instruction.ArgOffset + index]);
                             }
                         }
                         texels.push_back(value);
@@ -2719,9 +2719,9 @@ namespace MaterialGraphVm
                         for (int c = 0; c < 4; ++c)
                         {
                             const size_t index = static_cast<size_t>(t * 4 + c);
-                            if (index < instruction.Imm.size())
+                            if (index < instruction.ImmCount)
                             {
-                                value[c] = instruction.Imm[index];
+                                value[c] = m_Imm[instruction.ImmOffset + index];
                             }
                         }
                         texels.push_back(value);
@@ -2742,9 +2742,9 @@ namespace MaterialGraphVm
                 program.NeedsSolidNormal = false;
                 for (const auto& instruction : m_Code)
                 {
-                    if (instruction.Code == 2 && !instruction.Imm.empty())
+                    if (instruction.Code == OpInput && instruction.ImmCount != 0)
                     {
-                        const int which = static_cast<int>(instruction.Imm[0]);
+                        const int which = static_cast<int>(m_Imm[instruction.ImmOffset]);
                         if (which == 2 || which == 18 || (which == 3 && !program.WorldSolidSpace))
                         {
                             program.NeedsLocalPos = true;
@@ -2777,16 +2777,27 @@ namespace MaterialGraphVm
             }
 
           private:
-            Expr Emit(int code, Type type, std::vector<int> args, std::vector<float> imm = {})
+            std::span<int> Arguments(const Instruction& instruction)
             {
-                Instruction instruction;
-                instruction.Code = code;
-                instruction.Dst = static_cast<int>(m_Code.size());
-                instruction.Args = std::move(args);
-                instruction.Imm = std::move(imm);
-                instruction.Dims = (std::clamp)(Dims(type), 1, 4);
-                m_Code.push_back(std::move(instruction));
-                return {m_Code.back().Dst, type == Type::Numeric ? Type::Scalar : type};
+                return std::span<int>(m_Args).subspan(instruction.ArgOffset, instruction.ArgCount);
+            }
+
+            // Copy operands now. Store only offsets, never spans into vectors that can grow during recursion.
+            template <class Args = std::initializer_list<int>, class Imm = std::initializer_list<float>>
+            Expr Emit(int code, Type type, const Args& args, const Imm& imm = {})
+            {
+                const int dst = static_cast<int>(m_Code.size());
+                m_Code.push_back({code, (std::clamp)(Dims(type), 1, 4), m_Args.size(), args.size(),
+                                  m_Imm.size(), imm.size()});
+                if (args.size() != 0)
+                {
+                    m_Args.insert(m_Args.end(), args.begin(), args.end());
+                }
+                if (imm.size() != 0)
+                {
+                    m_Imm.insert(m_Imm.end(), imm.begin(), imm.end());
+                }
+                return {dst, type == Type::Numeric ? Type::Scalar : type};
             }
 
             Expr Const(Float4 value, Type type)
@@ -2888,9 +2899,10 @@ namespace MaterialGraphVm
                 return Emit(OpComponent, Type::Scalar, {e.Reg}, {static_cast<float>(component)});
             }
 
-            Expr Arith(int kind, Type type, std::vector<int> args)
+            template <class Args = std::initializer_list<int>>
+            Expr Arith(int kind, Type type, const Args& args)
             {
-                return Emit(OpArith, type, std::move(args), {static_cast<float>(kind)});
+                return Emit(OpArith, type, args, {static_cast<float>(kind)});
             }
 
             Expr Unary(Kind kind, Expr a)
@@ -3030,24 +3042,24 @@ namespace MaterialGraphVm
                 return position;
             }
 
-            static std::vector<float> Seed(uint32_t seed)
+            static std::array<float, 2> Seed(uint32_t seed)
             {
                 return {static_cast<float>(seed & 0xffffu), static_cast<float>(seed >> 16u)};
             }
 
-            Expr Noise(Expr position, int basis, int fractal, uint32_t seed, const std::array<Expr, 10>& settings)
+            Expr Noise(Expr position, int basis, int fractal, uint32_t seed, const std::array<Expr, 10>& settings,
+                       bool tileable = false)
             {
-                std::vector<int> args;
-                args.reserve(1 + settings.size());
-                args.push_back(position.Reg);
-                for (const auto& setting : settings)
+                std::array<int, 11> args;
+                args[0] = position.Reg;
+                for (size_t i = 0; i < settings.size(); ++i)
                 {
-                    args.push_back(setting.Reg);
+                    args[i + 1] = settings[i].Reg;
                 }
-                auto imm = Seed(seed);
-                imm.insert(imm.begin(), {static_cast<float>(basis), static_cast<float>(fractal)});
-                imm.push_back(0.0f); // タイルしない
-                return Emit(OpNoise, Type::Scalar, std::move(args), std::move(imm));
+                const auto parts = Seed(seed);
+                return Emit(OpNoise, Type::Scalar, args,
+                            {static_cast<float>(basis), static_cast<float>(fractal), parts[0], parts[1],
+                             tileable ? 1.0f : 0.0f});
             }
 
             // ProcStudio::TextureScalar（solid = true）を命令列に展開する（MG_SolidScalar と同じ式）
@@ -3125,8 +3137,7 @@ namespace MaterialGraphVm
                     }
                     case MaterialSolidKind::Voronoi: {
                         const Expr scaled = Arith(ArMul, Type::Vector3, {p.Reg, frequency.Reg});
-                        auto imm = Seed(seed);
-                        const Expr f = Emit(OpWorley, Type::Vector2, {scaled.Reg}, std::move(imm));
+                        const Expr f = Emit(OpWorley, Type::Vector2, {scaled.Reg}, Seed(seed));
                         const Expr d = Arith(ArSub, S, {Component(f, 1).Reg, Component(f, 0).Reg});
                         v = Unary(Kind::Saturate, Arith(ArMul, S, {d.Reg, Scalar(3.0f).Reg}));
                         break;
@@ -3267,23 +3278,35 @@ namespace MaterialGraphVm
                     case Kind::Lerp:
                     case Kind::Clamp:
                     case Kind::Smoothstep: {
-                        std::vector<Expr> inputs;
-                        inputs.reserve(node.InputPins.size());
-                        Type type = S;
-                        for (size_t i = 0; i < node.InputPins.size(); ++i)
+                        // Valid arithmetic nodes use 2 or 3 inputs. Keep a fallback for nonstandard pin counts.
+                        const size_t count = node.InputPins.size();
+                        std::array<Expr, 3> localInputs;
+                        std::array<int, 3> localArgs;
+                        std::span<Expr> inputs = localInputs;
+                        std::span<int> args = localArgs;
+                        std::vector<Expr> extraInputs;
+                        std::vector<int> extraArgs;
+                        if (count > localInputs.size())
                         {
-                            inputs.push_back(Input(node, i));
-                            type = MaxType({type, inputs.back().T});
+                            extraInputs.resize(count);
+                            extraArgs.resize(count);
+                            inputs = extraInputs;
+                            args = extraArgs;
                         }
-                        std::vector<int> args;
-                        args.reserve(inputs.size());
-                        for (auto& input : inputs)
+                        // Evaluate all operands before emitting any promotion, preserving instruction order.
+                        Type type = S;
+                        for (size_t i = 0; i < count; ++i)
                         {
-                            args.push_back(Promote(input, type).Reg);
+                            inputs[i] = Input(node, i);
+                            type = MaxType({type, inputs[i].T});
+                        }
+                        for (size_t i = 0; i < count; ++i)
+                        {
+                            args[i] = Promote(inputs[i], type).Reg;
                         }
                         static const int codes[] = {ArAdd, ArSub, ArMul, ArDiv, ArLerp, ArClamp, ArSmoothstep};
                         return Arith(codes[static_cast<int>(node.Kind) - static_cast<int>(Kind::Add)], type,
-                                     std::move(args));
+                                     args.first(count));
                     }
                     case Kind::TextureCoordinate:
                         return Emit(OpTexCoord, V2, {}, {node.Value[0], node.Value[1]});
@@ -3321,29 +3344,24 @@ namespace MaterialGraphVm
                     case Kind::ComponentMask: {
                         const Expr a = Input(node, 0);
                         const int available = Dims(a.T);
-                        std::vector<float> swizzle;
-                        swizzle.reserve(4);
+                        Float4 swizzle = {4, 4, 4, 4}; // 4 = 0
+                        int count = 0;
                         for (int i = 0; i < 4; ++i)
                         {
                             if (node.Value[i] > 0.5f)
                             {
-                                swizzle.push_back(static_cast<float>((std::min)(i, available - 1)));
+                                swizzle[count++] = static_cast<float>((std::min)(i, available - 1));
                             }
                         }
-                        if (swizzle.empty())
+                        if (count == 0)
                         {
-                            swizzle.push_back(0.0f);
+                            swizzle[count++] = 0.0f;
                         }
-                        const int count = static_cast<int>(swizzle.size());
                         if (count == 1)
                         {
-                            swizzle.assign(4, swizzle[0]); // スカラーは全成分
+                            swizzle.fill(swizzle[0]); // スカラーは全成分
                         }
-                        while (swizzle.size() < 4)
-                        {
-                            swizzle.push_back(4.0f); // 4 = 0
-                        }
-                        return Emit(OpSwizzle, static_cast<Type>(count), {a.Reg}, std::move(swizzle));
+                        return Emit(OpSwizzle, static_cast<Type>(count), {a.Reg}, swizzle);
                     }
                     case Kind::ReflectionVector:
                         return Special(InReflection, V3);
@@ -3603,9 +3621,7 @@ namespace MaterialGraphVm
                                 settings[6 + i] = In(node, 3 + i, S);
                             }
                         }
-                        Expr result = Noise(position, basis, fractalType, seed, settings);
-                        m_Code.back().Imm[4] = tileable ? 1.0f : 0.0f;
-                        return result;
+                        return Noise(position, basis, fractalType, seed, settings, tileable);
                     }
                     case Kind::ConvertToNormalHeight:
                     case Kind::ConvertToHeight:
@@ -3660,23 +3676,18 @@ namespace MaterialGraphVm
                         const Expr position = SolidPosition(node, 1);
                         const Expr p = Arith(ArMul, V3, {position.Reg, In(node, 2, S).Reg});
                         const float gray = node.Value[3] > 0.5f ? 1.0f : 0.0f;
-                        if (static_cast<int>(node.Value[0]) == static_cast<int>(MaterialSolidConvertMethod::Stochastic))
-                        {
-                            auto imm = Seed(static_cast<uint32_t>((std::max)(node.Value[2], 0.0f)));
-                            imm.insert(imm.begin(), static_cast<float>(heap));
-                            imm.push_back(gray);
-                            return Emit(OpSolidStochastic, V4, {p.Reg, In(node, 5, S).Reg, In(node, 6, S).Reg},
-                                        std::move(imm));
-                        }
                         if (static_cast<int>(node.Value[0]) == static_cast<int>(MaterialSolidConvertMethod::Triplanar))
                         {
                             return Emit(OpTriplanar, V4, {p.Reg, In(node, 5, S).Reg},
                                         {static_cast<float>(heap), gray, static_cast<float>(sampler)});
                         }
-                        auto imm = Seed(static_cast<uint32_t>((std::max)(node.Value[2], 0.0f)));
-                        imm.insert(imm.begin(), static_cast<float>(heap));
-                        imm.push_back(gray);
-                        return Emit(OpSolidVolume, V4, {p.Reg, In(node, 3, S).Reg, In(node, 4, S).Reg}, std::move(imm));
+                        const auto parts = Seed(static_cast<uint32_t>((std::max)(node.Value[2], 0.0f)));
+                        const Float4 imm = {static_cast<float>(heap), parts[0], parts[1], gray};
+                        if (static_cast<int>(node.Value[0]) == static_cast<int>(MaterialSolidConvertMethod::Stochastic))
+                        {
+                            return Emit(OpSolidStochastic, V4, {p.Reg, In(node, 5, S).Reg, In(node, 6, S).Reg}, imm);
+                        }
+                        return Emit(OpSolidVolume, V4, {p.Reg, In(node, 3, S).Reg, In(node, 4, S).Reg}, imm);
                     }
                     case Kind::ThreeColorRamp:
                         return Emit(
@@ -3956,6 +3967,8 @@ namespace MaterialGraphVm
             const MaterialGraph& m_Graph;
             const TextureResolver& m_Resolve;
             std::vector<Instruction> m_Code;
+            std::vector<int> m_Args;
+            std::vector<float> m_Imm;
             std::unordered_map<uint64_t, Expr> m_Memo;
             std::map<Float4, int> m_Constants;
             std::array<int, InCount> m_Inputs;

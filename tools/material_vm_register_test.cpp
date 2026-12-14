@@ -129,6 +129,50 @@ static void CheckSparsePreview()
           "Recursive visit was mistaken for a completed expression");
 }
 
+static void CheckOperandPacking()
+{
+    Fixture f;
+    const auto a = f.Add(Kind::FractalNoise);
+    const auto b = f.Add(Kind::ProceduralNoise);
+    f.graph.FindNode(a)->Value = {2, 1, 0x123456, 1};
+    f.graph.FindNode(b)->Value = {3, 0x654321, 0, 0};
+    const auto mix = f.Add(Kind::Lerp, a, b);
+    f.Connect(a, mix, 2);
+    f.Connect(mix, f.output, static_cast<size_t>(Pin::Roughness));
+    const auto original = Vm::Compile(f.graph, {});
+    Check(original.Success, original.Error);
+
+    // Each noise op spans 11 arguments and 5 immediates. Check both edges of each range, including padding.
+    using Texel = std::array<float, 4>;
+    const Texel seeds[] = {{2, 1, 0x3456, 0x12}, {3, 6, 0x4321, 0x65}};
+    size_t found = 0, firstTile = 0;
+    const auto& code = original.Texels;
+    for (size_t i = Vm::kHeaderTexels; i < code.size();)
+    {
+        const auto& op = code[i];
+        Check(op[2] >= 1 && op[2] <= static_cast<float>(code.size() - i), "Bad instruction length");
+        if (op[0] == 28) // OpNoise
+        {
+            Check(found < 2 && op[2] == 6 && op[3] == 3, "Invalid noise operand counts");
+            Check(code[i + 1][0] >= 0 && code[i + 3][2] >= 0 && code[i + 3][3] == -1, "Truncated noise inputs");
+            Check(code[i + 4] == seeds[found] && code[i + 5] == Texel{found == 0 ? 1.0f : 0.0f, 0, 0, 0},
+                  "Noise immediates crossed an instruction boundary");
+            if (found == 0)
+                firstTile = i + 5;
+            ++found;
+        }
+        i += static_cast<size_t>(op[2]);
+    }
+    Check(found == 2, "Missing noise instructions");
+    f.graph.FindNode(a)->Value[3] = 0;
+    auto expected = code;
+    expected[firstTile][0] = 0;
+    const auto edited = Vm::Compile(f.graph, {});
+    Check(edited.Success && edited.Texels == expected && edited.Hash != original.Hash, "Stale tile after edit");
+    f.graph.FindNode(a)->Value[3] = 1;
+    Equal(original, Vm::Compile(f.graph, {}));
+}
+
 static void CheckPressure(int count)
 {
     Fixture f;
@@ -151,6 +195,7 @@ static void CheckPressure(int count)
 int main()
 {
     CheckSparsePreview();
+    CheckOperandPacking();
     CheckPressure(Vm::kMaxRegisters);
     CheckPressure(Vm::kMaxRegisters + 1);
     Fixture f;
@@ -195,11 +240,11 @@ int main()
           "Duplicate built-in input or missing flags");
     Check(special.Hash == 4627669513373648091ull, "VM layout changed for built-in inputs");
     Measure("Shared special inputs", inputs.graph, special);
-#if defined(_MSC_VER) && _ITERATOR_DEBUG_LEVEL == 0
-    // Release MSVC budget includes worker setup, graph traversal, lowering and packing.
-    // The old hash-based lifetime pass used 763 calls for this 100-instruction graph.
-    Check(cost.Calls < 6u * full.Instructions, "Too many allocations for a prevalidated unary chain");
+#if (defined(_MSC_VER) && _ITERATOR_DEBUG_LEVEL == 0) || (defined(__GLIBCXX__) && !defined(_GLIBCXX_DEBUG))
+    // Includes worker setup and node memoization, but not two separate vectors per unary instruction.
+    Check(cost.Calls < 3u * full.Instructions, "Too many allocations for a prevalidated unary chain");
 #endif
-    std::cout << "PASS: VM register reuse, pinned outputs, overflow, serialization, sparse preview, cycle, mask\n";
+    std::cout << "PASS: VM register reuse, pinned outputs, overflow, serialization, sparse preview, cycle, mask, "
+                 "operand packing\n";
 }
 
