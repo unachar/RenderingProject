@@ -266,9 +266,13 @@ bool StaticModelResource::UploadBufferData(ID3D12Device* device, ID3D12Resource*
         return false;
     }
 
-    D3D12_RESOURCE_DESC desc = dstResource->GetDesc();
-    UINT64 uploadBufferSize = 0;
-    device->GetCopyableFootprints(&desc, 0, 1, 0, nullptr, nullptr, nullptr, &uploadBufferSize);
+    const auto desc = dstResource->GetDesc();
+    if (desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || desc.Width != sizeInBytes)
+    {
+        Debug::Log("ERROR: Expected a whole-buffer upload (%s)\n", logTag);
+        return false;
+    }
+    const UINT64 uploadBufferSize = desc.Width;
     ComPtr<ID3D12Resource> uploadBuffer = TextureManager::AcquireUploadBuffer(device, uploadBufferSize);
     if (!uploadBuffer)
     {
@@ -321,11 +325,6 @@ bool StaticModelResource::UploadBufferData(ID3D12Device* device, ID3D12Resource*
         }
     }
 
-    D3D12_SUBRESOURCE_DATA data{};
-    data.pData = srcData;
-    data.RowPitch = sizeInBytes;
-    data.SlicePitch = data.RowPitch;
-
     if (beforeState != D3D12_RESOURCE_STATE_COPY_DEST)
     {
         auto toCopyDest =
@@ -333,7 +332,8 @@ bool StaticModelResource::UploadBufferData(ID3D12Device* device, ID3D12Resource*
         cmdList->ResourceBarrier(1, &toCopyDest);
     }
 
-    UpdateSubresources(cmdList.Get(), dstResource, uploadBuffer.Get(), 0, 0, 1, &data);
+    // Map 時に書き込み済み。UpdateSubresources で再転送せず、プールの余剰分を除いた範囲だけコピーする。
+    cmdList->CopyBufferRegion(dstResource, 0, uploadBuffer.Get(), 0, sizeInBytes);
 
     if (finalState != D3D12_RESOURCE_STATE_COPY_DEST)
     {
@@ -1007,14 +1007,13 @@ bool StaticModelResource::LoadObj(const char* fileName, ID3D12Device* device)
     {
         for (int mode = 0; mode < kToonOutlineModeCount; ++mode)
         {
-            vector<StaticModelVertex> teoVertices;
+            auto& teoVertices = meshData.CpuTeoVerticesByMode[mode];
             vector<unsigned int> teoIndices;
             BuildTeoMesh(m_Vertices, m_Indices, teoVertices, teoIndices, static_cast<ToonOutlineMeshMode>(mode));
             if (teoVertices.empty() || teoIndices.empty())
             {
                 continue;
             }
-            meshData.CpuTeoVerticesByMode[mode] = teoVertices;
 
             const UINT teoVertexBufferSize = sizeof(StaticModelVertex) * (UINT)teoVertices.size();
             if (!CreateDefaultBufferAndUpload(device, teoVertexBufferSize, teoVertices.data(),

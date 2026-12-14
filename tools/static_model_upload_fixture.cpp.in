@@ -1,0 +1,197 @@
+#include <algorithm>
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <memory>
+#include <mutex>
+#include <vector>
+using namespace std;
+
+using UINT = uint32_t;
+using UINT64 = uint64_t;
+using UINT8 = uint8_t;
+using HRESULT = int;
+#define FAILED(hr) ((hr) < 0)
+#define IID_PPV_ARGS(pp) (pp)
+enum { D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_HEAP_TYPE_UPLOAD, D3D12_HEAP_FLAG_NONE, D3D12_RESOURCE_DIMENSION_BUFFER };
+enum D3D12_RESOURCE_STATES { Common, Vertex, Index, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_GENERIC_READ };
+constexpr auto D3D12_RESOURCE_STATE_COMMON = Common;
+enum Failure { None, Acquire, MapFail, NullMap, Allocator, CommandList, Submit } failure;
+namespace Debug { void Log(const char*, ...) {} }
+template<class T> struct ComPtr {
+    shared_ptr<T> ptr;
+    ComPtr() = default;
+    ComPtr(nullptr_t) {}
+    ComPtr(T* borrowed) : ptr(borrowed, [](T*) {}) {}
+    T* Get() const { return ptr.get(); }
+    T* operator->() const { return Get(); }
+    explicit operator bool() const { return bool(ptr); }
+};
+struct CD3DX12_RANGE { size_t Begin, End; };
+struct CD3DX12_HEAP_PROPERTIES { int Type; };
+struct CD3DX12_RESOURCE_DESC {
+    UINT64 Width;
+    int Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    static auto Buffer(UINT64 n) { return CD3DX12_RESOURCE_DESC{n}; }
+};
+size_t maps, unmaps, cpuBytes, cpuCopies, gpuCopies, submits, barriers;
+struct ID3D12Resource {
+    vector<UINT8> data;
+    D3D12_RESOURCE_STATES state;
+    int dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    ID3D12Resource(size_t n, D3D12_RESOURCE_STATES initial) : data(n, 0xcd), state(initial) {}
+    CD3DX12_RESOURCE_DESC GetDesc() const { return {data.size(), dimension}; }
+    HRESULT Map(UINT i, const CD3DX12_RANGE* read, void** out) {
+        assert(i == 0 && read && !read->Begin && !read->End);
+        if (failure == MapFail) return -1;
+        if (failure == NullMap) return 0;
+        ++maps;
+        *out = data.data();
+        return 0;
+    }
+    void Unmap(UINT i, const void* written) { assert(i == 0 && !written); ++unmaps; }
+};
+struct CD3DX12_RESOURCE_BARRIER {
+    ID3D12Resource* resource;
+    D3D12_RESOURCE_STATES before, after;
+    static auto Transition(ID3D12Resource* p, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to) {
+        return CD3DX12_RESOURCE_BARRIER{p, from, to};
+    }
+};
+struct ID3D12CommandAllocator {};
+struct ID3D12GraphicsCommandList {
+    struct Copy { ID3D12Resource *dst, *src; size_t bytes; };
+    vector<Copy> commands;
+    void ResourceBarrier(UINT n, const CD3DX12_RESOURCE_BARRIER* transition) {
+        assert(n == 1 && transition->resource->state == transition->before && transition->before != transition->after);
+        transition->resource->state = transition->after;
+        ++barriers;
+    }
+    void CopyBufferRegion(ID3D12Resource* dst, UINT64 to, ID3D12Resource* src, UINT64 from, UINT64 n) {
+        assert(to == 0 && from == 0 && n == dst->data.size() && n <= src->data.size());
+        assert(dst->state == D3D12_RESOURCE_STATE_COPY_DEST && src->state == D3D12_RESOURCE_STATE_GENERIC_READ);
+        assert(maps == unmaps);
+        commands.push_back({dst, src, size_t(n)});
+        ++gpuCopies;
+    }
+    void Run() {
+        for (auto [dst, src, bytes] : commands) memcpy(dst->data.data(), src->data.data(), bytes);
+        commands.clear();
+    }
+};
+struct ID3D12Device {
+    HRESULT CreateCommittedResource(const CD3DX12_HEAP_PROPERTIES* heap, int, const CD3DX12_RESOURCE_DESC* desc,
+                                    D3D12_RESOURCE_STATES initial, void*, ComPtr<ID3D12Resource>* out) {
+        assert(heap->Type == D3D12_HEAP_TYPE_UPLOAD);
+        if (failure == Acquire) return -1;
+        out->ptr = make_shared<ID3D12Resource>(desc->Width, initial);
+        return 0;
+    }
+    HRESULT CreateCommandAllocator(int, ComPtr<ID3D12CommandAllocator>* out) {
+        if (failure == Allocator) return -1;
+        out->ptr = make_shared<ID3D12CommandAllocator>();
+        return 0;
+    }
+    HRESULT CreateCommandList(UINT, int, ID3D12CommandAllocator* alloc, void*, ComPtr<ID3D12GraphicsCommandList>* out) {
+        assert(alloc);
+        if (failure == CommandList) return -1;
+        out->ptr = make_shared<ID3D12GraphicsCommandList>();
+        return 0;
+    }
+} device;
+bool g_IsBatchLoading, g_BatchListUsed;
+ComPtr<ID3D12GraphicsCommandList> g_BatchCmdList;
+mutex g_UploadMutex;
+@POOL@
+struct TextureManager {
+    static bool IsBatchLoading();
+    static ID3D12GraphicsCommandList* GetBatchCommandList();
+    static ComPtr<ID3D12Resource> AcquireUploadBuffer(ID3D12Device*, UINT64);
+    static void ReleaseUploadBuffer(ComPtr<ID3D12Resource>, UINT64, bool = false);
+    static bool ExecuteCommandListAndSync(ID3D12GraphicsCommandList* list) {
+        assert(!g_IsBatchLoading && g_DeferredUploadReturns.empty() && g_UploadPool.empty());
+        ++submits;
+        if (failure == Submit) return false;
+        list->Run();
+        return true;
+    }
+};
+@MANAGER@
+struct StaticModelResource {
+@DECLARATIONS@
+} model;
+void* Stage(void* dst, const void* src, size_t n) {
+    ++cpuCopies;
+    cpuBytes += n;
+    return memcpy(dst, src, n);
+}
+#define memcpy Stage
+@UPLOAD@
+#undef memcpy
+
+void check(UINT bytes, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after, bool batch, Failure fail = None) {
+    g_UploadPool.clear();
+    g_IsBatchLoading = batch;
+    g_BatchListUsed = false;
+    g_BatchCmdList.ptr = make_shared<ID3D12GraphicsCommandList>();
+    ID3D12Resource dst(bytes, before);
+    vector<UINT8> src(bytes);
+    for (UINT i = 0; i < bytes; ++i) src[i] = UINT8(i * 73 + i / 127);
+    auto upload = [&]() {
+        if (before == Common) return model.UploadBufferData(&device, &dst, src.data(), bytes, after, "first");
+        return model.UploadBufferData(&device, &dst, src.data(), bytes, before, after, "update");
+    };
+    if (fail != None) {
+        failure = fail;
+        if (batch && fail == CommandList) g_BatchCmdList.ptr.reset();
+        assert(!upload() && g_DeferredUploadReturns.empty());
+        assert(g_UploadPool.size() == size_t(fail != Acquire));
+        assert(all_of(dst.data.begin(), dst.data.end(), [](auto b) { return b == 0xcd; }));
+        dst.state = before; // A failed mock submit discards its recorded transitions.
+        g_BatchCmdList.ptr = make_shared<ID3D12GraphicsCommandList>();
+        failure = None;
+    } else {
+        auto larger = TextureManager::AcquireUploadBuffer(&device, bytes + 37);
+        TextureManager::ReleaseUploadBuffer(larger, bytes + 37);
+    }
+
+    maps = unmaps = cpuBytes = cpuCopies = gpuCopies = submits = barriers = 0;
+    assert(upload() && dst.state == after);
+    assert(maps == 1 && unmaps == 1 && cpuCopies == 1 && cpuBytes == bytes);
+    assert(gpuCopies == 1 && submits == size_t(!batch) && g_BatchListUsed == batch);
+    assert(barriers == size_t(before != D3D12_RESOURCE_STATE_COPY_DEST) + (after != D3D12_RESOURCE_STATE_COPY_DEST));
+    assert(g_DeferredUploadReturns.size() == size_t(batch) && g_UploadPool.size() == size_t(!batch));
+    auto& entry = (batch ? g_DeferredUploadReturns : g_UploadPool).front();
+    assert(entry.Size == bytes + (fail == None ? 37 : 0));
+    const auto& staged = entry.Resource->data;
+    assert(equal(src.begin(), src.end(), staged.begin()));
+    assert(all_of(staged.begin() + bytes, staged.end(), [](auto b) { return b == 0xcd; }));
+    if (batch) {
+        assert(dst.data.front() == 0xcd);
+        fill(src.begin(), src.end(), 0xff); // Deferred commands must not borrow the CPU source.
+        g_BatchCmdList->Run();
+    }
+    assert(equal(dst.data.begin(), dst.data.end(), staged.begin()));
+    g_DeferredUploadReturns.clear();
+}
+
+int main() {
+    for (bool batch : {false, true}) {
+        for (UINT n : {1u, 4u, 12u, 48u, 255u, 256u, 257u, 65535u, 65536u, 65537u})
+            for (auto from : {Common, Vertex, D3D12_RESOURCE_STATE_COPY_DEST})
+                for (auto to : {Index, Vertex, D3D12_RESOURCE_STATE_COPY_DEST}) check(n, from, to, batch);
+        for (auto fail : {Acquire, MapFail, NullMap, CommandList}) check(144, Common, Vertex, batch, fail);
+        check(48 * 500000, Common, Vertex, batch);
+    }
+    for (auto fail : {Allocator, Submit}) check(12, Common, Index, false, fail);
+
+    ID3D12Resource dst(48, Common);
+    UINT8 src[49]{};
+    maps = gpuCopies = 0;
+    for (UINT n : {0u, 47u, 49u}) assert(!model.UploadBufferData(&device, &dst, src, n, Vertex, "size"));
+    dst.dimension = -1;
+    assert(!model.UploadBufferData(&device, &dst, src, 48, Vertex, "dimension"));
+    assert(!maps && !gpuCopies && dst.state == Common);
+    puts("Static mesh uploads: exact payload, single staging copy, barriers, pooling and retry passed");
+}
