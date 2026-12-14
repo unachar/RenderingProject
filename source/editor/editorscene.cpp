@@ -3077,16 +3077,19 @@ namespace
     {
         vector<EntityID> Entities;
         unordered_map<EntityID, EntityID> FileIds;
+        unordered_map<EntityID, EntityID> Identity;
         uint64_t Hash = 0;
         size_t Next = 0;
         bool Active = false;
+        bool MapsValid = false;
+
+        void SetEntities(vector<EntityID> entities);
     };
 
     IncrementalSceneHash g_TrackingHash;
 
     // ---- 変更点の可視化（独自 QOL）：保存時点のエンティティごとの記録と、今のハッシュ
     //  参照先は EntityID のまま（恒等写像）で書き出すので、ほかのエンティティの追加・削除で差分が出ない
-    unordered_map<EntityID, EntityID> g_TrackingIdentity;
     unordered_map<EntityID, uint64_t> g_EntityHashes;   // 今の内容（変更判定の周回ごとに更新）
     unordered_map<EntityID, uint64_t> g_BaselineHashes; // 保存 / 読み込み時点
     unordered_map<EntityID, string> g_BaselineBodies;   // 保存 / 読み込み時点の記録（元に戻す / 差分の表示に使う）
@@ -3113,9 +3116,30 @@ namespace
         return identity;
     }
 
-    void CaptureChangeBaseline(const vector<EntityID>& entities)
+    void IncrementalSceneHash::SetEntities(vector<EntityID> entities)
     {
-        const auto identity = MakeIdentityMap(entities);
+        // ID の並びだけで両方の対応表が決まる。ID が再利用されても生存判定と内容の読み取りは毎回行う。
+        if (MapsValid && Entities == entities)
+        {
+            return;
+        }
+        // 再構築中にメモリ確保が失敗した場合、途中までの対応表は再利用しない。
+        MapsValid = false;
+        FileIds.clear();
+        FileIds.reserve(entities.size());
+        for (size_t i = 0; i < entities.size(); ++i)
+        {
+            FileIds[entities[i]] = static_cast<EntityID>(i);
+        }
+        Identity = MakeIdentityMap(entities);
+        Entities = std::move(entities);
+        MapsValid = true;
+    }
+
+    void CaptureChangeBaseline(const IncrementalSceneHash& tracking)
+    {
+        const auto& entities = tracking.Entities;
+        const auto& identity = tracking.Identity;
         g_BaselineHashes.clear();
         g_BaselineBodies.clear();
         g_BaselineHashes.reserve(entities.size());
@@ -3851,14 +3875,7 @@ void ImGuiManager::UpdateSceneTracking()
         if (starting)
         {
             // 新しい周回を始める（ComputeSceneHash と同じ順序・同じ内容）
-            tracking.Entities = CollectSceneEntities();
-            tracking.FileIds.clear();
-            tracking.FileIds.reserve(tracking.Entities.size());
-            for (size_t i = 0; i < tracking.Entities.size(); ++i)
-            {
-                tracking.FileIds[tracking.Entities[i]] = static_cast<EntityID>(i);
-            }
-            g_TrackingIdentity = MakeIdentityMap(tracking.Entities);
+            tracking.SetEntities(CollectSceneEntities());
             tracking.Hash = 1469598103934665603ull;
             SceneFile::Archive start(tracking.Hash);
             const uint64_t count = tracking.Entities.size();
@@ -3881,7 +3898,7 @@ void ImGuiManager::UpdateSceneTracking()
                     // 変更点の可視化：エンティティごとのハッシュ（基準が無い間は計算しない）
                     if (g_BaselineValid)
                     {
-                        g_EntityHashes[entity] = HashEntityStable(entity, g_TrackingIdentity);
+                        g_EntityHashes[entity] = HashEntityStable(entity, tracking.Identity);
                     }
                 }
             }
@@ -3930,7 +3947,7 @@ void ImGuiManager::UpdateSceneTracking()
                     WriteGraphicsLog("Scene tracking baseline begin: %zu entities\n", tracking.Entities.size());
                 }
                 const auto baselineStart = trace ? Clock::now() : Clock::time_point{};
-                CaptureChangeBaseline(tracking.Entities);
+                CaptureChangeBaseline(tracking);
                 lastBaselineCapture = now;
                 if (trace)
                 {
