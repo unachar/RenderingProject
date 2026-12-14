@@ -1,9 +1,10 @@
-"""MSVC x64 developer prompt: python tools/scene_partial_restore_test.py.
+"""C++20 and bundled JsonCpp: python tools/scene_partial_restore_test.py.
 
 Run the actual load/save entry points, baseline, and startup fallback logic
 with jsoncpp and files in a temporary directory. Fault-inject entity restores,
 allocation and GPU waits; real scenes, GPU resources and settings are untouched.
 """
+import os
 from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
@@ -78,7 +79,13 @@ namespace GraphicsDevice {
     auto GetIdleSignalCount() { return static_cast<unsigned long long>(waits); }
 }
 namespace ModelManager {
-    void PrefetchStaticModels(const vector<pair<string, bool>>&) { CHECK(!prefetch); prefetch = true; ++prefetchCalls; }
+    vector<pair<string, bool>> prefetched;
+    void PrefetchStaticModels(const vector<pair<string, bool>>& models) {
+        CHECK(!prefetch);
+        prefetched = models;
+        prefetch = true;
+        ++prefetchCalls;
+    }
     void EndStaticModelPrefetch() { CHECK(prefetch); prefetch = false; }
 }
 namespace MaterialManager {
@@ -174,6 +181,7 @@ void Reset(const string& contents) {
     discarded.clear();
     failFence = failAllocation = allocation = restores = defaults = projectWrites = sceneChanges = 0;
     GraphicsDevice::waits = MaterialManager::notifications = 0;
+    ModelManager::prefetched.clear();
     prefetch = played = benchmarkEnvironment = false;
     trackingAllowed = true;
     E::m_ProjectSettingsLoaded = false;
@@ -192,6 +200,51 @@ void CheckPartial(const string& contents) {
     CHECK(projectWrites == 0 && configuredPath == "previous.scene");
     E::SaveCurrentScene(false); // Ctrl+S must open Save As, not write to the source or previous path.
     CHECK(E::m_RequestSaveAsPopup && lastSaved.empty() && OnDisk() == contents);
+}
+void CheckPreflight() {
+    const auto reject = [](const string& contents) {
+        Reset(contents);
+        try {
+            CHECK(E::LoadSceneWithOutcome(sourcePath) == LoadResult::Rejected);
+        } catch (const Json::Exception& error) {
+            fprintf(stderr, "Scene preflight threw: %s\n", error.what());
+            ++failures;
+        }
+        CHECK(!lastLog.empty() && !prefetch && prefetchCalls == 0 && GraphicsDevice::waits == 0);
+        CHECK(allocation == 0 && restores == 0 && defaults == 0 && live == vector<EntityID>{9});
+        CHECK(g_TrackingHash.Active && g_BaselineValid && g_SavedHashPending && sceneChanges == 0);
+        CHECK(E::m_ScenePath == "previous.scene" && projectWrites == 0 && OnDisk() == contents);
+    };
+    reject(R"({"format":"DX12Scene","entities":[],"other":)" + string(1100, '[') + "1" + string(1100, ']') + "}");
+    for (const string format : {"[]", "{}", R"("DX12Scene\u0000")"}) {
+        reject(R"({"entities":[],"format":)" + format + "}");
+    }
+    const string header = R"({"format":"DX12Scene","entities":[],"version":)";
+    for (const string version : {"[]", "{}", R"("1")", "-2147483649", "2147483648", "1e12"}) {
+        reject(header + version + "}");
+    }
+    for (const string version : {"null", "false", "true", "-2147483648", "2147483647", "1.75", "2.5"}) {
+        Reset(header + version + "}");
+        CHECK(E::LoadSceneWithOutcome(sourcePath) == LoadResult::Complete && projectWrites == 1);
+    }
+    const string models = R"({"format":"DX12Scene","entities":[{"staticModel":{"path":"A.glb"}},)"
+                          R"({"staticModel":{"path":3,"convert":[]}},{"staticModel":{"path":"B.glb","convert":)";
+    for (const string flag : {"[]", "{}", R"("false")"}) {
+        reject(models + flag + "}}]}");
+    }
+    // Opening a corrected file at the same path needs no editor reset.
+    ofstream(sourcePath, ios::binary) << good;
+    CHECK(E::LoadScene(sourcePath) && restores == 3 && projectWrites == 1 && OnDisk() == good);
+
+    for (const string flag : {"null", "false", "0", "-0.0", "true", "-1", "0.5", "4294967296"}) {
+        Reset(models + flag + "}}]}");
+        // Check prefetch's asBool conversions, not component deserialization (which can differ).
+        failFence = 1;
+        CHECK(E::LoadSceneWithOutcome(sourcePath) == LoadResult::Rejected && GraphicsDevice::waits == 1);
+        CHECK(prefetchCalls == 1 && !prefetch && restores == 0 && live == vector<EntityID>{9});
+        const bool enabled = flag == "true" || flag == "-1" || flag == "0.5" || flag == "4294967296";
+        CHECK(ModelManager::prefetched == (vector<pair<string, bool>>{{"A.glb", true}, {"B.glb", enabled}}));
+    }
 }
 void CheckCreateDefaults() {
     const string prefix = R"({"format":"DX12Scene","entities":[],"createDefaults":)";
@@ -266,6 +319,7 @@ void CheckStartup() {
 }
 
 int main() {
+    CheckPreflight();
     CheckCreateDefaults();
     // The existing bool entry point is used by TSR capture; it must reject partial data.
     Reset(corrupt);
@@ -322,6 +376,10 @@ if __name__ == "__main__":
         folder = Path(tmp)
         (folder / "test.cpp").write_text(TEST, encoding="utf-8")
         files = [str(jsoncpp / "src/lib_json" / f"json_{part}.cpp") for part in ("reader", "value", "writer")]
-        subprocess.run(["cl", "/nologo", "/std:c++20", "/utf-8", "/EHsc", "/O2",
-                        f"/I{jsoncpp / 'include'}", "test.cpp", *files], cwd=folder, check=True)
+        compiler = os.environ.get("CXX") or ("cl" if os.name == "nt" else "c++")
+        if Path(compiler).stem.lower() == "cl":
+            flags = ["/nologo", "/std:c++20", "/utf-8", "/EHsc", "/O2", f"/I{jsoncpp / 'include'}"]
+        else:
+            flags = ["-std=c++20", "-O2", f"-I{jsoncpp / 'include'}", "-o", "test.exe"]
+        subprocess.run([compiler, *flags, "test.cpp", *files], cwd=folder, check=True)
         subprocess.run([str(folder / "test.exe")], cwd=folder, check=True, timeout=12)

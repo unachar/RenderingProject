@@ -3639,18 +3639,34 @@ ImGuiManager::SceneLoadResult ImGuiManager::LoadSceneWithOutcome(const filesyste
     Json::CharReaderBuilder reader;
     reader["collectComments"] = false;
     string parseError;
-    if (!Json::parseFromStream(reader, stream, &root, &parseError) || !root.isObject() ||
-        root.get("format", "").asString() != "DX12Scene" || !root["entities"].isArray())
+    bool parseOk = false;
+    try
+    {
+        parseOk = Json::parseFromStream(reader, stream, &root, &parseError);
+    }
+    catch (const Json::Exception& error)
+    {
+        // JsonCpp throws instead of returning false when nesting exceeds its stack limit.
+        parseError = error.what();
+    }
+    const Json::Value& scene = root;
+    if (!parseOk || !scene.isObject() || scene["format"] != "DX12Scene" || !scene["entities"].isArray())
     {
         AddLog("シーンファイルが不正です: %s %s", ToUtf8(path).c_str(), parseError.c_str());
         return SceneLoadResult::Rejected;
     }
-    if (root.get("version", 0).asInt() > SceneFile::kVersion)
+    const auto& version = scene["version"]; // Missing and explicit null both convert to zero.
+    if (!version.isConvertibleTo(Json::intValue))
     {
-        AddLog("新しい形式のシーンです（version %d）。読める項目だけ読み込みます", root["version"].asInt());
+        AddLog("シーンファイルが不正です: version を整数に変換できません");
+        return SceneLoadResult::Rejected;
+    }
+    if (const int fileVersion = version.asInt(); fileVersion > SceneFile::kVersion)
+    {
+        AddLog("新しい形式のシーンです（version %d）。読める項目だけ読み込みます", fileVersion);
     }
     const auto parsed = Clock::now();
-    const Json::Value& records = root["entities"];
+    const Json::Value& records = scene["entities"];
     const auto recordCount = records.size();
     if (recordCount + CollectSceneEntities().size() > g_kMAX_ENTITIES)
     {
@@ -3661,7 +3677,6 @@ ImGuiManager::SceneLoadResult ImGuiManager::LoadSceneWithOutcome(const filesyste
     bool createDefaults = false;
     if (recordCount == 0)
     {
-        const Json::Value& scene = root;
         const auto& flag = scene["createDefaults"];
         if (!flag.isConvertibleTo(Json::booleanValue))
         {
@@ -3706,13 +3721,27 @@ ImGuiManager::SceneLoadResult ImGuiManager::LoadSceneWithOutcome(const filesyste
     // 静的モデルのベイクを並列に先読みする（エンティティの破棄・ID の確保と並行してファイルを読む）
     {
         vector<pair<string, bool>> models;
-        for (const auto& record : records)
+        for (auto row = records.begin(), end = records.end(); row != end; ++row)
         {
-            const Json::Value& model = record["staticModel"];
-            if (model.isObject() && model["path"].isString())
+            const auto& model = (*row)["staticModel"];
+            if (!model.isObject())
             {
-                models.push_back({model["path"].asString(), model.get("convert", true).asBool()});
+                continue;
             }
+            const auto& modelPath = model["path"];
+            if (!modelPath.isString())
+            {
+                continue;
+            }
+            // Absent means true, explicit null means false. Don't copy a malformed subtree to check its type.
+            const auto* convert = model.find("convert");
+            if (convert && !convert->isConvertibleTo(Json::booleanValue))
+            {
+                AddLog("シーンファイルが不正です: entities[%u].staticModel.convert を真偽値に変換できません",
+                       row.index());
+                return SceneLoadResult::Rejected;
+            }
+            models.emplace_back(modelPath.asString(), !convert || convert->asBool());
         }
         ModelManager::PrefetchStaticModels(models);
     }
