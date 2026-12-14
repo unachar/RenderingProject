@@ -53,6 +53,9 @@
 #include <sstream>
 #include <iomanip>
 #include <algorithm>
+#include <cstddef>
+#include <span>
+#include <type_traits>
 #include <cctype>
 #include <cmath>
 #include <unordered_set>
@@ -2680,6 +2683,31 @@ const char* ImGuiManager::GetEntityDisplayName(EntityID entity)
 // ============================================================================
 namespace
 {
+    string EncodeSceneVertices(std::span<const StaticModelVertex> vertices)
+    {
+        // .scene の頂点は位置・法線・UV・色の順に float 12 個。CPU 側の配置が変わった場合は
+        // ファイル形式を変えず、ここで各要素を明示的に詰め直すこと。
+        using V = StaticModelVertex;
+        constexpr size_t floatSize = sizeof(float);
+        static_assert(std::is_standard_layout_v<V> && std::is_trivially_copyable_v<V>);
+        static_assert(floatSize == 4 && sizeof(V) == 12 * floatSize);
+        static_assert(std::is_same_v<decltype(V::Position), XMFLOAT3> &&
+                      std::is_same_v<decltype(V::Normal), XMFLOAT3> &&
+                      std::is_same_v<decltype(V::TexCoord), XMFLOAT2> &&
+                      std::is_same_v<decltype(V::Diffuse), XMFLOAT4>);
+        static_assert(offsetof(V, Position) == 0 && offsetof(V, Normal) == 3 * floatSize &&
+                      offsetof(V, TexCoord) == 6 * floatSize && offsetof(V, Diffuse) == 8 * floatSize);
+        static_assert(sizeof(XMFLOAT2) == 2 * floatSize && offsetof(XMFLOAT2, x) == 0 &&
+                      offsetof(XMFLOAT2, y) == floatSize);
+        static_assert(sizeof(XMFLOAT3) == 3 * floatSize && offsetof(XMFLOAT3, x) == 0 &&
+                      offsetof(XMFLOAT3, y) == floatSize && offsetof(XMFLOAT3, z) == 2 * floatSize);
+        static_assert(sizeof(XMFLOAT4) == 4 * floatSize && offsetof(XMFLOAT4, x) == 0 &&
+                      offsetof(XMFLOAT4, y) == floatSize && offsetof(XMFLOAT4, z) == 2 * floatSize &&
+                      offsetof(XMFLOAT4, w) == 3 * floatSize);
+        const auto bytes = std::as_bytes(vertices);
+        return SceneFile::EncodeBase64(bytes.data(), bytes.size());
+    }
+
     template <typename T> void VisitLiveComponent(SceneFile::Archive& archive, const char* key, EntityID entity)
     {
         bool present = ComponentManager::HasComponent<T>(entity);
@@ -2751,18 +2779,7 @@ namespace
                 }
                 else if (archive.Writing() && mesh.NaniteMesh && !mesh.NaniteMesh->CpuVertices.empty())
                 {
-                    vector<float> packed;
-                    packed.reserve(mesh.NaniteMesh->CpuVertices.size() * 12);
-                    for (const auto& vertex : mesh.NaniteMesh->CpuVertices)
-                    {
-                        for (float value : {vertex.Position.x, vertex.Position.y, vertex.Position.z, vertex.Normal.x,
-                                            vertex.Normal.y, vertex.Normal.z, vertex.TexCoord.x, vertex.TexCoord.y,
-                                            vertex.Diffuse.x, vertex.Diffuse.y, vertex.Diffuse.z, vertex.Diffuse.w})
-                        {
-                            packed.push_back(value);
-                        }
-                    }
-                    string encoded = SceneFile::EncodeBase64(packed.data(), packed.size() * sizeof(float));
+                    string encoded = EncodeSceneVertices(mesh.NaniteMesh->CpuVertices);
                     archive.Object("meshVertices", [&](SceneFile::Archive& v) {
                         int floatsPerVertex = 12;
                         v("floatsPerVertex", floatsPerVertex);
