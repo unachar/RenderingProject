@@ -909,6 +909,7 @@ void PhysicsSystem::CollectContactEvents()
     // Prepare all allocations before changing the published pairs. Even an empty MSVC map allocates a
     // sentinel, so create the staging map only when an actual new entity pair appears.
     std::optional<decltype(m_TouchingPairs)> entering;
+    size_t incoming = 0;
     bool hasStay = false;
     for (const auto& contact : m_ContactScratch)
     {
@@ -926,13 +927,16 @@ void PhysicsSystem::CollectContactEvents()
         {
             entering.emplace();
         }
-        entering->try_emplace(key, snapshotFor(contact, key));
+        // Count distinct insertions here. MSVC /O2 can speculatively read size() from a disengaged optional.
+        if (entering->try_emplace(key, snapshotFor(contact, key)).second)
+        {
+            ++incoming;
+        }
     }
 
     // Exactly one event per key in the union, even for an Exit. Grow geometrically if nobody drains it.
     constexpr size_t kMaxPendingEvents = 65536;
     size_t exits = m_TouchingPairs.size();
-    const size_t incoming = entering ? entering->size() : 0;
     const size_t required = min(kMaxPendingEvents, m_PendingContactEvents.size() + exits + incoming);
     const size_t capacity = m_PendingContactEvents.capacity();
     if (required > capacity)
