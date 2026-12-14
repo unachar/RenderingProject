@@ -531,7 +531,10 @@ namespace StaticMeshBake
     void Prefetch(const std::vector<std::pair<std::string, bool>>& models)
     {
         auto& state = Data();
-        auto queue = std::make_shared<std::vector<std::pair<std::filesystem::path, std::shared_ptr<PrefetchEntry>>>>();
+        // 所有者は Prefetched と、そこから取り出した Load。キューが全件を所有すると、
+        // 遅い読み込みを待つ間、復元済みのモデルのファイル本体まで残ってしまう。
+        using Job = std::pair<std::filesystem::path, std::weak_ptr<PrefetchEntry>>;
+        auto queue = std::make_shared<std::vector<Job>>();
         {
             std::lock_guard lock(state.Mutex);
             PruneFinished(state.PrefetchWorkers);
@@ -565,7 +568,12 @@ namespace StaticMeshBake
             state.PrefetchWorkers.push_back(std::async(std::launch::async, [queue, next]() {
                 for (size_t index = (*next)++; index < queue->size(); index = (*next)++)
                 {
-                    auto& [path, entry] = (*queue)[index];
+                    const auto& [path, pending] = (*queue)[index];
+                    const auto entry = pending.lock();
+                    if (!entry)
+                    {
+                        continue; // DropPrefetched 済みで、待っている Load もない
+                    }
                     std::shared_ptr<std::vector<uint8_t>> bytes;
                     try
                     {

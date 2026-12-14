@@ -21,10 +21,12 @@ test = r"""
 #include <atomic>
 #include <cassert>
 #include <chrono>
+#include <cstdio>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <future>
+#include <latch>
 #include <memory>
 #include <mutex>
 #include <new>
@@ -37,6 +39,12 @@ using namespace std;
 namespace DirectStorageLoader {
     const auto caller = this_thread::get_id();
     atomic<int> failures{4};
+    struct ReadGate {
+        char first;
+        atomic<int> reads{0};
+        latch blocked{4}, resume{1}; // hold all four workers after reading a selected range
+    };
+    ReadGate* gate = nullptr; // installed before launch, removed after joining all workers
     bool ReadWholeFile(const filesystem::path& path, vector<uint8_t>& bytes, uint64_t) {
         if (this_thread::get_id() != caller && failures.fetch_sub(1) > 0) {
             bytes = {255}; // partial bytes must never be published
@@ -45,6 +53,13 @@ namespace DirectStorageLoader {
         char c;
         if (!ifstream(path).get(c)) return false;
         bytes = {static_cast<uint8_t>(c)};
+        if (gate) {
+            ++gate->reads;
+            if (c >= gate->first && c < gate->first + 4) {
+                gate->blocked.count_down();
+                gate->resume.wait();
+            }
+        }
         return true;
     }
 }
@@ -66,6 +81,61 @@ namespace StaticMeshBake {
     section(bake, "    void Shutdown()", "} // namespace StaticMeshBake") + r"""
 }
 using namespace StaticMeshBake;
+void CheckOwnership(const vector<pair<string, bool>>& files) {
+    using namespace DirectStorageLoader;
+    // A-H have been read, I-L are still in flight. Loading A-H must release their bytes.
+    ReadGate tail{'I'};
+    gate = &tail;
+    Prefetch(files);
+    tail.blocked.wait();
+    int retained = 0;
+    Model model{};
+    for (int i = 0; i < 8; ++i) {
+        const auto& name = files[i].first;
+        weak_ptr<vector<uint8_t>> bytes = Data().Prefetched.at(name)->Future.get();
+        assert(!bytes.expired() && Load(name.c_str(), true, model) && model == 'A' + i);
+        retained += !bytes.expired();
+    }
+    tail.resume.count_down();
+    for (auto& worker : Data().PrefetchWorkers) worker.wait();
+    weak_ptr<vector<uint8_t>> unused = Data().Prefetched.at(files.back().first)->Future.get();
+    assert(!unused.expired());
+    DropPrefetched();
+    const bool released = unused.expired(); // no need to prune the completed worker futures first
+
+    // A-D have started. G is still queued but already claimed by Load. Abandon the
+    // rest and request A again in a new batch, with different bytes at the same path.
+    ReadGate head{'A'};
+    gate = &head;
+    const auto hits = Data().Stats.PrefetchHits;
+    Prefetch(files);
+    head.blocked.wait();
+    const auto& claimed = files[6].first;
+    auto pending = async(launch::async, [&] {
+        Model m{};
+        return Load(claimed.c_str(), true, m) && m == 'G';
+    });
+    for (;;) {
+        {
+            lock_guard lock(Data().Mutex);
+            if (!Data().Prefetched.contains(claimed)) break;
+        }
+        this_thread::yield();
+    }
+    DropPrefetched();
+    ofstream(files.front().first).put('X');
+    Prefetch({files.front()});
+    head.resume.count_down();
+    assert(pending.get());
+    for (auto& worker : Data().PrefetchWorkers) worker.wait();
+    gate = nullptr;
+    assert(Load(files.front().first.c_str(), true, model) && model == 'X');
+    assert(Data().Prefetched.empty() && Data().Stats.PrefetchHits == hits + 2);
+    printf("Retained completed buffers: %d/8; reads across switch: %d (4 started, 1 claimed, 1 new)\n",
+           retained, head.reads.load());
+    fflush(stdout);
+    assert(retained == 0 && released && head.reads == 6);
+}
 int main() {
     vector<pair<string, bool>> files;
     for (int i = 0; i < 12; ++i) {
@@ -96,6 +166,8 @@ int main() {
     ofstream(first, ios::trunc).close();
     Prefetch({files.front()});
     assert(!Load(first.c_str(), true, model) && Data().Stats.Misses == 1);
+    ofstream(first).put('A');
+    CheckOwnership(files);
     Prefetch(files);
     Shutdown();
     assert(Data().Prefetched.empty() && Data().PrefetchWorkers.empty());
