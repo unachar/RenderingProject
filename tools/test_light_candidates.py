@@ -34,6 +34,7 @@ def fixture():
         "@UPLOAD@": section(body, "            for (const VisibleLightCandidate& candidate : candidates)",
                             "                if (!MegaLights::AddLight("),
         "@INPUT@": section(read("rendering/lightinstancebuilder.h"), "    struct Input", "    static bool Initialize"),
+        "@TILE_STATE@": section(body, "    UINT enabledVolumetricLights = 0;", "    static vector<LightInstanceBuilder::Input>"),
         "@PACK@": section(body, "        const bool enableVolumetrics =", "        float opaqueLightMode ="),
         "@LIMIT@": section(body, "    const UINT tileWriteLimit =", "    bool lightGridAvailable ="),
         "@CB@": section(body, "    for (UINT lightIndex = 0;", "        if (!suns.empty()"),
@@ -167,14 +168,21 @@ int main()
 
     // A fog-only light sorts before ordinary points, but must not take their only surface slot.
     // The builder treats a nonempty [y,z) as a tile candidate and w independently as a fog flag.
-    auto pack = [&](bool forwardGrid, UINT volumetricLightBudget, UINT expectedLimit) {
-        constexpr UINT physicalTileLightBudget = 1, decalTileLightBudget = 1;
-        UINT enabledVolumetricLights = 0, physicalTileInstances = 0, decalTileInstances = 0;
+    array<XMUINT4, 7> bounds{};
+    auto pack = [&](bool forwardGrid, UINT volumetricLightBudget, UINT expectedLimit,
+                    UINT count = 3, UINT physicalTileLightBudget = 1) {
+        constexpr UINT decalTileLightBudget = 1;
+        @TILE_STATE@
         vector<LightInstanceBuilder::Input> lightInstances;
-        for (UINT lightIndex = 0; lightIndex < 3; ++lightIndex)
+        for (UINT lightIndex = 0; lightIndex < count; ++lightIndex)
         {
             VisibleLightCandidate candidate{};
             candidate.Entity = lightIndex;
+            const auto& b = bounds[lightIndex];
+            candidate.MinTileX = b.x;
+            candidate.MinTileY = b.y;
+            candidate.MaxTileX = b.z;
+            candidate.MaxTileY = b.w;
             const auto& light = lights[lightIndex];
             @PACK@
         }
@@ -218,6 +226,34 @@ int main()
     const auto fogOnly = pack(false, 1, 0);
     assert(fogOnly.size() == 1 && fogOnly[0].Metadata.w == 1);
     assert(pack(false, 0, 0).empty());
+
+    // Two physical slots overlap on [2,2]..[7,5]; one decal slot is independent.
+    // Fully covered fog must survive, and late Forward fallback must retain its original CB index.
+    for (auto& light : lights)
+    {
+        light = {};
+        light.Type = LightType::Point;
+        light.AffectsOpaque = light.AffectsForward = true;
+        light.AffectsVolumetrics = false;
+    }
+    lights[2].RenderMode = lights[3].RenderMode = LightRenderMode::Decal;
+    lights[5].AffectsVolumetrics = true;
+    lights[5].VolumeDensity = .5f;
+    megaLightEntities[6] = true;
+    bounds = {{{2, 1, 8, 5}, {1, 2, 7, 6}, {1, 1, 8, 7}, {1, 1, 8, 7},
+               {2, 2, 7, 5}, {3, 3, 5, 4}, {2, 2, 7, 5}}};
+    auto covered = pack(false, 1, 3, 7, 2);
+    assert(covered.size() == 4 && covered[0].Metadata.x == 0 && covered[1].Metadata.x == 1);
+    assert(covered[2].Metadata.x == 2 && covered[3].Metadata.x == 5 && covered[3].Metadata.w == 1);
+    for (auto edge : {XMUINT4{1, 2, 7, 5}, XMUINT4{2, 1, 7, 5}, XMUINT4{2, 2, 8, 5}, XMUINT4{2, 2, 7, 6}})
+    {
+        bounds[6] = edge;
+        auto exposed = pack(false, 1, 3, 7, 2);
+        assert(exposed.size() == 5 && exposed.back().Metadata.x == 6);
+        assert(pack(true, 1, 3, 7, 2).size() == 4); // M7 takes the fallback instead.
+    }
+    bounds[0] = {0, 0, 0, 0}; // Disjoint leading lights cannot saturate any shared tile.
+    assert(pack(false, 1, 3, 7, 2).size() == 6);
 
     // An owning component (three string paths) would reintroduce per-frame copies.
     return is_trivially_copyable_v<VisibleLightCandidate> ? 0 : 1;

@@ -1984,8 +1984,29 @@ void LightingResources::UpdateLightConstantBuffer(float deferredLightStrength)
     g_CurrentSkySunEntity = g_kINVALID_ENTITY;
     const auto suns = World::GetView<SunComponent, LightComponent>();
     UINT enabledVolumetricLights = 0;
-    UINT physicalTileInstances = 0;
-    UINT decalTileInstances = 0;
+    // LightInstanceBuilderCS は深度や受光面のフラグを見る前に、種別ごとに入力順で枠を埋める。
+    // 先頭の予算数の矩形が共通して覆うタイルには、後続の同種ライトは絶対に入らない。
+    struct TilePrefix
+    {
+        UINT Count = 0;
+        XMUINT4 Intersection{0u, 0u, ~0u, ~0u};
+
+        bool TryAdd(const XMUINT4& bounds, UINT budget)
+        {
+            if (Count >= budget)
+            {
+                return bounds.x < Intersection.x || bounds.y < Intersection.y || bounds.z > Intersection.z ||
+                       bounds.w > Intersection.w;
+            }
+            ++Count;
+            Intersection.x = max(Intersection.x, bounds.x);
+            Intersection.y = max(Intersection.y, bounds.y);
+            Intersection.z = min(Intersection.z, bounds.z);
+            Intersection.w = min(Intersection.w, bounds.w);
+            return true;
+        }
+    };
+    TilePrefix physicalPrefix, decalPrefix;
     static vector<LightInstanceBuilder::Input> lightInstances;
     lightInstances.clear();
     lightInstances.reserve(lightCount);
@@ -2028,18 +2049,16 @@ void LightingResources::UpdateLightConstantBuffer(float deferredLightStrength)
         const UINT slotBegin = decal ? physicalTileLightBudget : 0u;
         const UINT slotBudget = decal ? decalTileLightBudget : physicalTileLightBudget;
         const UINT slotEnd = slotBegin + (opaqueTile || forwardTile ? slotBudget : 0u);
-        if (slotBegin < slotEnd || enableVolumetrics)
+        const XMUINT4 bounds(candidate.MinTileX, candidate.MinTileY, candidate.MaxTileX, candidate.MaxTileY);
+        auto& prefix = decal ? decalPrefix : physicalPrefix;
+        const bool tileCandidate = slotBegin < slotEnd && prefix.TryAdd(bounds, slotBudget);
+        // 表面の枠が埋まっていても、霧用の入力とその順序は常に維持する。
+        if (tileCandidate || enableVolumetrics)
         {
             LightInstanceBuilder::Input instance{};
-            instance.TileBounds =
-                XMUINT4(candidate.MinTileX, candidate.MinTileY, candidate.MaxTileX, candidate.MaxTileY);
+            instance.TileBounds = bounds;
             instance.Metadata = XMUINT4(lightIndex, slotBegin, slotEnd, static_cast<UINT>(enableVolumetrics));
             lightInstances.push_back(instance);
-            if (slotBegin < slotEnd)
-            {
-                UINT& count = decal ? decalTileInstances : physicalTileInstances;
-                ++count;
-            }
         }
         float opaqueLightMode = 0.0f;
         if (light.AffectsOpaque)
@@ -2078,8 +2097,7 @@ void LightingResources::UpdateLightConstantBuffer(float deferredLightStrength)
 
     const UINT slotsPerTile = physicalTileLightBudget + decalTileLightBudget;
     // 各種別で実際にタイルへ書ける最大数。グリッド専用やボリューム専用の空き範囲は含めない。
-    const UINT tileWriteLimit =
-        min(physicalTileLightBudget, physicalTileInstances) + min(decalTileLightBudget, decalTileInstances);
+    const UINT tileWriteLimit = physicalPrefix.Count + decalPrefix.Count;
     bool lightGridAvailable =
         tileCountX * tileCountY <= g_kMAX_LIGHT_TILE_COUNT && slotsPerTile > 0 &&
         LightInstanceBuilder::Build(GraphicsDevice::GetCommandList(), GraphicsDevice::GetFrameIndex(), lightInstances,
