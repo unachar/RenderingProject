@@ -1,4 +1,4 @@
-"""Run GPU-scene primitive registration on the CPU. Requires C++20, not D3D12."""
+"""Run GPU-scene shared record and primitive registration on the CPU. Requires C++20, not D3D12."""
 from pathlib import Path
 import os
 import shutil
@@ -12,6 +12,7 @@ def test_scene_primitive_registration():
     # The slots and registration code are real. Count full Data() iterations, not single slot lookups.
     source = r"""
 #include <array>
+#include <bit>
 #include <cassert>
 #include <cstdio>
 #include <unordered_map>
@@ -51,7 +52,47 @@ struct {
 auto& Scene() { return state; }
 """ + src[src.index("    uint64_t Hash("):src.index("    void SetCpuOpaqueEntity(")] + \
         src[src.index("    uint32_t RegisterMesh("):src.index("    void UpdateEntity(")] + r"""
+template<class T> void checkSharedRecords() {
+    // Slot 0 represents an independently edited asset, not a shared record.
+    vector<T> records(1);
+    unordered_map<uint64_t, vector<uint32_t>> lookup;
+    vector<uint32_t> changes;
+    const T original{};
+    auto publish = [&](const T& value) { return RegisterShared(value, records, lookup, changes); };
+    assert(publish(original) == 1 && publish(original) == 1);
+    for (size_t byte = 0; byte < sizeof(T); ++byte) {
+        T variant = original;
+        reinterpret_cast<unsigned char*>(&variant)[byte] ^= 1;
+        const auto id = publish(variant);
+        assert(id == byte + 2 && publish(variant) == id);
+        assert(changes.back() == id && memcmp(&records[id], &variant, sizeof(T)) == 0);
+    }
+    // A new lane must not ignore any of the data, even if the final equality check still works.
+    assert(lookup.size() == sizeof(T) + 1 && changes.size() == sizeof(T) + 1);
+    auto& bucket = lookup.at(Hash(&original, sizeof(T)));
+    bucket.insert(bucket.begin(), 2); // Simulate a collision without relying on a particular key.
+    changes.clear();
+    assert(publish(original) == 1 && changes.empty());
+    // Compare representation, not floating-point equality: signed zero and NaN payloads
+    // must survive both registration and reuse, even when an unrelated record is considered first.
+    for (uint32_t bits : {0u, 0x80000000u, 0x7fc00001u, 0x7fc00002u}) {
+        T variant = original;
+        memcpy(reinterpret_cast<unsigned char*>(&variant) + sizeof(T) - 4, &bits, sizeof(bits));
+        const auto expected = bits ? uint32_t(records.size()) : 1u;
+        auto& forced = lookup[Hash(&variant, sizeof(T))];
+        forced.insert(forced.begin(), 2);
+        assert(publish(variant) == expected && publish(variant) == expected);
+        assert(memcmp(&records.at(expected), &variant, sizeof(T)) == 0);
+    }
+    assert(changes.size() == 3);
+    // Records need not be 8-byte aligned.
+    alignas(8) unsigned char unaligned[sizeof(T) + 4];
+    memcpy(unaligned + 4, &original, sizeof(T));
+    assert(Hash(unaligned + 4, sizeof(T)) == Hash(&original, sizeof(T)));
+}
 int main() {
+    checkSharedRecords<GPUMeshData>();
+    checkSharedRecords<GPUMaterialData>();
     ID3D12Resource a{0x100000001ull}, b{0x200000001ull}, c{0x300000001ull};
     auto publish = [](uint32_t entity, ID3D12Resource& buffer, float x = 1.f) {
         auto& ids = state.Entities[entity];

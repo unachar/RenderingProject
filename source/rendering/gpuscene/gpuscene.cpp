@@ -25,6 +25,7 @@
 #include "visibility/gpuvisibility.h"
 #include "virtualgeometry/virtualgeometryresources.h"
 #include "impostorrenderer.h"
+#include <bit>
 #include <unordered_set>
 
 namespace
@@ -70,15 +71,32 @@ namespace
         return state;
     }
 
+    // シーン内の候補検索専用。共有の確定は従来どおり全バイトの memcmp で行う。
+    // 3200 バイトのマテリアルを 1 バイトずつ直列に混ぜず、独立した 2 列で処理する。
     uint64_t Hash(const void* data, size_t size)
     {
-        uint64_t hash = 1469598103934665603ull;
+        constexpr uint64_t mix = 0x9e3779b97f4a7c15ull;
         const auto* bytes = static_cast<const uint8_t*>(data);
+        uint64_t a = 1469598103934665603ull ^ size;
+        uint64_t b = mix;
+        while (size >= 16)
+        {
+            // GPU レコードに 8 バイト境界は要求しない。
+            uint64_t lo, hi;
+            memcpy(&lo, bytes, sizeof(lo));
+            memcpy(&hi, bytes + sizeof(lo), sizeof(hi));
+            a = std::rotl((a ^ lo) * mix, 31);
+            b = std::rotl((b ^ hi) * mix, 27);
+            bytes += 16;
+            size -= 16;
+        }
+        uint64_t hash = (a * mix) ^ b;
         for (size_t i = 0; i < size; ++i)
         {
-            hash = (hash ^ bytes[i]) * 1099511628211ull;
+            hash = (hash ^ bytes[i]) * mix;
         }
-        return hash;
+        hash = (hash ^ (hash >> 32)) * mix;
+        return hash ^ (hash >> 32);
     }
 
     template <typename T>
