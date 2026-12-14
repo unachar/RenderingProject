@@ -953,6 +953,9 @@
     <ClInclude Include="source\models\toonoutlinebuilder.h">
       <Filter>models</Filter>
     </ClInclude>
+    <ClInclude Include="source\models\toonoutlinemode.h">
+      <Filter>models</Filter>
+    </ClInclude>
     <ClInclude Include="source\rendering\frameconstants.h">
       <Filter>rendering</Filter>
     </ClInclude>

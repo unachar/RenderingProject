@@ -24,7 +24,7 @@
 #include "camera.h"
 #include "imguimanager.h"
 #include "materialsystem.h"
-#include "toonoutlinebuilder.h"
+#include "toonoutlinemode.h"
 #include "meshshaderpipeline.h"
 #include <vector>
 #include <algorithm>

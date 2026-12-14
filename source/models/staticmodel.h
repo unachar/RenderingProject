@@ -6,7 +6,7 @@
 #include <unordered_map>
 #include <array>
 #include <atomic>
-#include "toonoutlinebuilder.h"
+#include "toonoutlinemode.h"
 #include "modelresourcemap.h"
 #include "visibility/visibilitytypes.h"
 #include "meshlets/meshletbuilder.h"

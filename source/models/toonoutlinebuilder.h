@@ -1,22 +1,13 @@
 #pragma once
 
 #include "main.h"
+#include "toonoutlinemode.h"
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
 #include <unordered_map>
 #include <vector>
-
-static constexpr int kToonOutlineModeCount = 4;
-
-enum class ToonOutlineMeshMode : int
-{
-    Balanced = 0,
-    Boundary = 1,
-    HardEdge = 2,
-    Clean = 3,
-};
 
 struct ToonOutlineOptions
 {

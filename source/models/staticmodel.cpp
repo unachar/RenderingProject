@@ -21,6 +21,7 @@
 #pragma comment(lib, "shlwapi.lib")
 
 #include "main.h"
+#include "toonoutlinebuilder.h"
 #include "staticmodel.h"
 #include "modelmapimport.h"
 #include "modelmapjson.h"
@@ -43,7 +44,6 @@
 #include "directstorageloader.h"
 #include <mutex>
 #include <chrono>
-#include "toonoutlinebuilder.h"
 
 #pragma comment(lib, "assimp-vc143-mt.lib")
 

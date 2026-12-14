@@ -1,4 +1,5 @@
 #include "pch.h"
+#include "toonoutlinebuilder.h"
 #include "animationmath.h"
 
 using namespace AnimationMath;
@@ -13,7 +14,6 @@ using namespace AnimationMath;
 #include "modelimportutils.h"
 #include "modelmapimport.h"
 #include "vmdikbinding.h"
-#include "toonoutlinebuilder.h"
 #include "../../External/meshoptimizer/src/meshoptimizer.h"
 #include <cstdint>
 #include <filesystem>

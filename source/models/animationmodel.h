@@ -15,7 +15,7 @@
 #include "postprocess.h"
 #include "matrix4x4.h"
 #include "rendererstate.h"
-#include "toonoutlinebuilder.h"
+#include "toonoutlinemode.h"
 #include "vmdanimationimpoter.h"
 #include "animationplayback.h"
 #include "fbxaclclip.h"
