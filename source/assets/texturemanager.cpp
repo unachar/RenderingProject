@@ -1870,20 +1870,47 @@ void TextureManager::UpdateStreaming(ID3D12GraphicsCommandList* commandList)
         }
         return *texture.CommittedBytes;
     };
+    const auto wantsDetail = [](const TextureStreamingState& state) {
+        return state.MostDetailedResidentMip != 0 && g_StreamingFrame <= state.LastTouchedFrame + 30 &&
+               (state.LastChangedFrame == 0 || g_StreamingFrame >= state.LastChangedFrame + 120);
+    };
     stats.TextureBytes = 0;
     bool countedErrorTexture = false;
-    for (auto& pair : m_Textures)
-    {
+    const auto countBytes = [&](TextureData& texture) {
         // Batch placeholders can share the error texture. All other entries own distinct resources.
-        if (pair.second.Resource.Get() == m_ErrorTexture.Get())
+        if (texture.Resource.Get() == m_ErrorTexture.Get())
         {
             if (countedErrorTexture)
             {
-                continue;
+                return;
             }
             countedErrorTexture = true;
         }
-        stats.TextureBytes += allocationBytes(pair.second);
+        stats.TextureBytes += allocationBytes(texture);
+    };
+    const auto streamingEnabled = [] {
+        return g_ReservedResourcesSupported && g_ReservedResourceStreamingSafe &&
+               RendererSettings::GetReservedResourcesEnabled() && RendererSettings::GetTextureStreamingEnabled();
+    };
+    // The texture lock keeps map order and iterators stable. Count the prefix
+    // without mip demand once, then resume there in the same order after budgeting.
+    // Reload and live updates can remove demand, so recheck the candidate itself.
+    auto firstPromotion = m_Textures.begin();
+    if (streamingEnabled() && !GpuMemoryBudget::UnderPressure())
+    {
+        for (; firstPromotion != m_Textures.end(); ++firstPromotion)
+        {
+            const auto& state = firstPromotion->second.Streaming;
+            if (state && wantsDetail(*state))
+            {
+                break;
+            }
+            countBytes(firstPromotion->second);
+        }
+    }
+    for (auto it = firstPromotion; it != m_Textures.end(); ++it)
+    {
+        countBytes(it->second);
     }
     GpuMemoryBudget::UpdateTextureBudget();
     bool idle = false;
@@ -2170,11 +2197,12 @@ void TextureManager::UpdateStreaming(ID3D12GraphicsCommandList* commandList)
                                      texture.Streaming ? texture.Streaming->MostDetailedResidentMip : 0);
             stats.TextureBytes = stats.TextureBytes - previous + allocationBytes(texture);
             ++stats.CompressedReplacements;
+            // This BC replacement may have introduced an earlier streamable texture.
+            firstPromotion = m_Textures.begin();
             break;
         }
     }
-    if (!g_ReservedResourcesSupported || !g_ReservedResourceStreamingSafe ||
-        !RendererSettings::GetReservedResourcesEnabled() || !RendererSettings::GetTextureStreamingEnabled())
+    if (!streamingEnabled())
     {
         return;
     }
@@ -2195,6 +2223,12 @@ void TextureManager::UpdateStreaming(ID3D12GraphicsCommandList* commandList)
             {
                 candidates.push_back(&pair.second);
             }
+        }
+        // Eviction can change the resident mip in the skipped prefix. Recheck
+        // the normal cooldown and budget rules against the updated state below.
+        if (!candidates.empty())
+        {
+            firstPromotion = m_Textures.begin();
         }
         stable_sort(candidates.begin(), candidates.end(), [](const auto* a, const auto* b) {
             return a->Streaming->LastTouchedFrame < b->Streaming->LastTouchedFrame;
@@ -2236,6 +2270,10 @@ void TextureManager::UpdateStreaming(ID3D12GraphicsCommandList* commandList)
     {
         return;
     }
+    if (firstPromotion == m_Textures.end())
+    {
+        return;
+    }
     const uint64_t uploadLimit = uint64_t(std::clamp(options.UploadMiBPerFrame, 1u, 64u)) * 1024 * 1024;
     uint64_t uploadsInFlight = 0;
     for (const auto& upload : g_StreamingUploads)
@@ -2246,12 +2284,11 @@ void TextureManager::UpdateStreaming(ID3D12GraphicsCommandList* commandList)
     {
         return;
     }
-    for (auto& pair : m_Textures)
+    for (auto it = firstPromotion; it != m_Textures.end(); ++it)
     {
-        auto& texture = pair.second;
+        auto& texture = it->second;
         const auto& state = texture.Streaming;
-        if (!state || state->MostDetailedResidentMip == 0 || g_StreamingFrame > state->LastTouchedFrame + 30 ||
-            (state->LastChangedFrame != 0 && g_StreamingFrame < state->LastChangedFrame + 120))
+        if (!state || !wantsDetail(*state))
         {
             continue;
         }

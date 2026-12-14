@@ -16,7 +16,8 @@ def section(start, end):
 
 
 idle = section("    bool idle = false;", "\n    };") + "\n    };\n"
-eviction = section("    if (!g_ReservedResourcesSupported", "    if (options.Enabled && (stats.TextureBytes >=")
+enabled = section("    const auto streamingEnabled =", "\n    };") + "\n    };\n"
+eviction = section("    if (!streamingEnabled())", "    if (options.Enabled && (stats.TextureBytes >=")
 
 fixture = r"""
 #include <algorithm>
@@ -98,7 +99,9 @@ void run() {
         assert(ready);
         waits = 0;
     }
-""" + eviction + r"""
+    auto firstPromotion = m_Textures.end();
+""" + enabled + eviction + r"""
+    if (!unmapped.empty()) assert(firstPromotion == m_Textures.begin());
 }
 struct Input { UINT first, tail, age; bool streamed = true; };
 UINT tiles(UINT i, UINT mip) { return 1 + (i + 3 * mip) % 5; }
