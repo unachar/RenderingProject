@@ -30,6 +30,9 @@ def test_hit_sunlight():
             asm = compile_shader(folder, source, entry)
             for name in ('CloudParameters', 'CloudBaseNoise', 'CloudDetailNoise', 'CloudWrap'):
                 assert re.search(r'^; ' + name + r'\s', asm, re.M), f'{entry}: missing {name}'
+            # The reflection hit must use the same optical-depth grid as the
+            # deferred surface. Noise textures alone select the coarse fallback.
+            assert re.search(r'^; CloudSunVolume\s+.*\bt37\b', asm, re.M), f'{entry}: missing Sun grid at t37'
 
         # Constant-fold the actual secondary-hit medium code with a known cloud
         # transmission. The expected value integrates the fog column analytically.

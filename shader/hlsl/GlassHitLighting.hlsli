@@ -6,7 +6,8 @@
 
 float3 GlassEvaluateWorldLight(float3 P, float3 N, float3 V, float3 color, float metallic, float roughness, float f0,
                                float diffuseWeight, float4 directionRange, float4 positionType, float4 extra,
-                               float4 lightColor, bool castsShadow, PbrSurfacePrecomputed pbr, float sourceRadius)
+                               float4 lightColor, bool castsShadow, PbrSurfacePrecomputed pbr, float sourceRadius,
+                               bool reflectedSun = false)
 {
     float3 L;
     float attenuation, volume;
@@ -46,17 +47,23 @@ float3 GlassEvaluateWorldLight(float3 P, float3 N, float3 V, float3 color, float
         else
             visibility = TraceSceneLocalShadowColor(P, N, L, positionType.xyz, sourceRadius);
     }
+    // Match the direct sun at the reflected hit, not the camera-to-surface fog.
+    [branch] if (reflectedSun)
+    {
+        visibility *= CloudSunVisibility(P) * HeightFogLightTransmittance(P, L);
+    }
     return brdf * max(lightColor.rgb, 0) * max(lightColor.a, 0) * attenuation * visibility;
 }
 
 float3 GlassEvaluateWorldDirect(float3 P, float3 N, float3 V, float3 color, float metallic, float roughness, float f0,
-                                float diffuseWeight)
+                                float diffuseWeight, bool reflectedHit = false)
 {
     float3 result = 0;
     // The primary raster surface's film is not a property of the secondary hit.
     PbrSurfacePrecomputed pbr = BuildPbrSurfacePrecomputed(N, V, color, float3(metallic, roughness, f0), 0.0f, false);
     pbr.DiffuseAlbedoOverPi *= saturate(diffuseWeight);
     bool megaActive = MLForwardGridActive();
+    const int reflectedSunIndex = reflectedHit ? CloudSunIndex() : -1;
     uint count = (uint)clamp((int)round(LightCount.x), 0, MAX_SHADER_LIGHTS);
     [loop] for (uint i = 0; i < count; ++i)
     {
@@ -72,7 +79,8 @@ float3 GlassEvaluateWorldDirect(float3 P, float3 N, float3 V, float3 color, floa
         }
         bool shadow = SceneLightCastsShadowCommon(i, LightShadowData[i].x >= -0.5f);
         result += GlassEvaluateWorldLight(P, N, V, color, metallic, roughness, f0, diffuseWeight, LightDirections[i],
-                                          LightPositionTypes[i], LightExtras[i], LightColors[i], shadow, pbr, LightIesProfiles[i].z);
+                                          LightPositionTypes[i], LightExtras[i], LightColors[i], shadow, pbr,
+                                          LightIesProfiles[i].z, (int)i == reflectedSunIndex);
     }
     if (megaActive)
     {

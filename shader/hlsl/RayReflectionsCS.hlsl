@@ -13,6 +13,7 @@
 #define SKY_LUT_SAMPLER_REGISTER s1
 #include "SkyAtmosphere.hlsli"
 #include "CloudPanorama.hlsli"
+#define CLOUD_SUN_VOLUME_REGISTER t37
 #include "CloudMedium.hlsli"
 #include "HeightFog.hlsli"
 #include "ReflectionMedia.hlsli"
@@ -127,19 +128,39 @@ float3 AddReflectionClouds(float3 origin, float3 direction, float3 skyRadiance)
     return skyRadiance * saturate(1.0f - cloud.a) + max(cloud.rgb, 0.0f);
 }
 
-// 反射レイの霧（ReflectionMedia.hlsli）に渡す、シーンの Sun の照度（反射のライト一覧から探す）。
+// Use the same Sun and intensity as the primary fog, even when the list of
+// hit lights was truncated or reordered. No per-ray scan of that list.
 float3 ReflectionSunIrradiance()
 {
-    int lightCount = (int)ReflectionExtent.w;
-    [loop] for (int i = 0; i < lightCount; ++i)
-    {
-        ReflectionLight light = ReflectionLights[i];
-        if (light.Flags.y != 0u)
-        {
-            return max(light.Color.rgb, 0.0f) * max(light.Color.a, 0.0f);
-        }
-    }
-    return 0.0f;
+    const int index = CloudSunIndex();
+    if (index < 0)
+        return 0.0f;
+    return max(LightColors[index].rgb, 0.0f) * max(LightColors[index].a, 0.0f);
+}
+
+float ReflectionCameraDistance(float3 position)
+{
+    float3 origin = CameraRayOriginFromWorld(position, ReflectionCamera.xyz, ReflectionInvViewProjection);
+    return length(position - origin);
+}
+
+// The panorama already contains distant height fog on its cloud contribution.
+// Fog the background behind it first, then the remaining near segment over
+// both layers. Share one lighting estimate and never fog a blocked sky query.
+float3 ApplyReflectionSkyMedia(float3 origin, float3 direction, float cameraDistance, float3 sky)
+{
+    const float3 sun = ReflectionSunIrradiance();
+    const float distance = ReflectionSkyFogDistance(cameraDistance);
+    const float nearLength = min(distance, max(HeightFogParams4.z - cameraDistance, 0.0f));
+    const float nearT = ReflectionHeightFogTransmittance(origin, direction, nearLength, cameraDistance);
+    const float farT = ReflectionHeightFogTransmittance(origin + direction * nearLength, direction,
+                                                        distance - nearLength, cameraDistance + nearLength);
+    float3 source = 0.0f;
+    [branch] if (nearT < 1.0f || farT < 1.0f)
+        source = ReflectionHeightFogSource(origin, direction, distance, sun);
+    sky = AddReflectionClouds(origin, direction, sky * farT + source * (1.0f - farT));
+    sky = sky * nearT + source * (1.0f - nearT);
+    return ApplyReflectionSkyAtmosphere(origin, direction, cameraDistance, sun, sky);
 }
 
 // ---- マテリアルグラフの描画時評価（ラスターの MaterialSurface と同じ VM）
@@ -648,7 +669,7 @@ float TraceBounceVisibility(float3 position, float3 normal, float3 direction, fl
 #include "NeuralGiVisibility.hlsli"
 
 float3 SampleVisibleReflectionSky(float3 position, float3 normal, float3 direction, float angularFootprint,
-                                  bool includeDiscs, bool includeClouds = false)
+                                  bool includeDiscs, bool includeClouds = false, float travelledDistance = 0.0f)
 {
     // 環境の参照はレイが何にもヒットしなかったことを表す。空を参照する前に、
     // 影の投影を無効に設定した物体も含め、全ての反射形状を検査する。
@@ -671,7 +692,7 @@ float3 SampleVisibleReflectionSky(float3 position, float3 normal, float3 directi
     float3 sky = EvaluatePhysicalSkyFast(direction, angularFootprint, includeDiscs);
     if (includeClouds)
     {
-        return AddReflectionClouds(position, direction, sky);
+        return ApplyReflectionSkyMedia(position, direction, travelledDistance, sky);
     }
     return sky;
 }
@@ -679,9 +700,10 @@ float3 SampleVisibleReflectionSky(float3 position, float3 normal, float3 directi
 // 鏡面方向の空。SampleVisibleReflectionSky に雲を重ねる。
 // 拡散の空の近似（法線方向の 1 点参照）には使わない。雲の輪郭が粗い面にまだらに出るため。
 float3 SampleVisibleReflectionSkyWithClouds(float3 position, float3 normal, float3 direction, float angularFootprint,
-                                            bool includeDiscs)
+                                            bool includeDiscs, float travelledDistance)
 {
-    return SampleVisibleReflectionSky(position, normal, direction, angularFootprint, includeDiscs, true);
+    return SampleVisibleReflectionSky(position, normal, direction, angularFootprint, includeDiscs, true,
+                                      travelledDistance);
 }
 
 // 反射の二次ヒットでの POM。レイ上では画素微分が無いので、1 回の視差オフセット（Offset Limiting）と
@@ -825,10 +847,11 @@ MaterialGraphVmOutput EvaluateReflectionMaterialGraph(ReflectionGeometry mesh, f
 #if defined(USE_SM610_RT_POSITIONS) && (USE_SM610_RT_POSITIONS != 0)
 float3 ShadeReflectionHit(uint instance, uint primitive, float2 barycentrics, float3 position, float3 incoming,
                           bool diffuseOnly, uint randomSeed, BuiltInTrianglePositions objectPositions,
-                          out float3 surfaceDiffuse, out float3 surfaceNormal)
+                          out float3 surfaceDiffuse, out float3 surfaceNormal, float travelledDistance = 0.0f)
 #else
 float3 ShadeReflectionHit(uint instance, uint primitive, float2 barycentrics, float3 position, float3 incoming,
-                          bool diffuseOnly, uint randomSeed, out float3 surfaceDiffuse, out float3 surfaceNormal)
+                          bool diffuseOnly, uint randomSeed, out float3 surfaceDiffuse, out float3 surfaceNormal,
+                          float travelledDistance = 0.0f)
 #endif
 {
     ReflectionGeometry mesh = ReflectionMeshes[instance];
@@ -1011,7 +1034,7 @@ float3 ShadeReflectionHit(uint instance, uint primitive, float2 barycentrics, fl
             (lumenCached ? diffuse * lumenIndirect
                          : diffuse * SampleVisibleReflectionSky(position, normal, normal, 0.01f, false) * 0.12f) +
             skyFresnel * SampleVisibleReflectionSkyWithClouds(position, normal, reflect(incoming, normal),
-                                                              max(0.001f, roughness * 0.02f), true) +
+                                                              max(0.001f, roughness * 0.02f), true, travelledDistance) +
             (graphOwnsEmission ? graphEmission : (lumenCached ? lumenEmission : SampleEmission(instance, uv)));
     }
     int count = (int)ReflectionExtent.w;
@@ -1194,19 +1217,20 @@ float3 ShadeReflectionHit(uint instance, uint primitive, float2 barycentrics, fl
 
 #if defined(USE_SM610_RT_POSITIONS) && (USE_SM610_RT_POSITIONS != 0)
 float3 ShadeReflectionHit(uint instance, uint primitive, float2 barycentrics, float3 position, float3 incoming,
-                          bool diffuseOnly, uint randomSeed, BuiltInTrianglePositions objectPositions)
+                          bool diffuseOnly, uint randomSeed, BuiltInTrianglePositions objectPositions,
+                          float travelledDistance = 0.0f)
 {
     float3 surfaceDiffuse, surfaceNormal;
     return ShadeReflectionHit(instance, primitive, barycentrics, position, incoming, diffuseOnly, randomSeed,
-                              objectPositions, surfaceDiffuse, surfaceNormal);
+                              objectPositions, surfaceDiffuse, surfaceNormal, travelledDistance);
 }
 #else
 float3 ShadeReflectionHit(uint instance, uint primitive, float2 barycentrics, float3 position, float3 incoming,
-                          bool diffuseOnly = false, uint randomSeed = 0)
+                          bool diffuseOnly = false, uint randomSeed = 0, float travelledDistance = 0.0f)
 {
     float3 surfaceDiffuse, surfaceNormal;
     return ShadeReflectionHit(instance, primitive, barycentrics, position, incoming, diffuseOnly, randomSeed,
-                              surfaceDiffuse, surfaceNormal);
+                              surfaceDiffuse, surfaceNormal, travelledDistance);
 }
 #endif
 
@@ -1427,7 +1451,8 @@ void TraceReflectionPixel(uint3 id)
         // 通常の反射レイと同じく、法線バイアスを加える前にメッシュ上へ戻す。
         const float3 meshPosition = position + view * parallaxDistance;
         float3 skyRadiance = SampleVisibleReflectionSkyWithClouds(meshPosition, normal, reflect(-view, normal),
-                                                                  max(0.001f, roughness * 0.02f), true);
+                                                                  max(0.001f, roughness * 0.02f), true,
+                                                                  ReflectionCameraDistance(meshPosition));
         ReflectionRadiance[pixel] = float4(skyRadiance, 0);
 #if USE_NRD
         float viewZCut = abs(mul(float4(position, 1), ReflectionView).z);
@@ -1534,33 +1559,28 @@ void TraceReflectionPixel(uint3 id)
         }
 #endif
         float3 sampleRadiance;
+        const float cameraDistance = ReflectionCameraDistance(ray.Origin);
         if (sampleHit)
         {
 #if defined(USE_SM610_RT_POSITIONS) && (USE_SM610_RT_POSITIONS != 0)
             sampleRadiance = ShadeReflectionHit(hitInstance, hitPrimitive, hitBarycentrics,
                                                 ray.Origin + direction * sampleDistance, direction, false,
-                                                seed * 7919u + 17u + sampleIndex * 104729u, hitObjectPositions);
+                                                seed * 7919u + 17u + sampleIndex * 104729u, hitObjectPositions,
+                                                cameraDistance + sampleDistance);
 #else
             sampleRadiance = ShadeReflectionHit(hitInstance, hitPrimitive, hitBarycentrics,
                                                 ray.Origin + direction * sampleDistance, direction, false,
-                                                seed * 7919u + 17u + sampleIndex * 104729u);
+                                                seed * 7919u + 17u + sampleIndex * 104729u,
+                                                cameraDistance + sampleDistance);
 #endif
             // 水面からヒットした物体までの霧と大気の媒質。
             sampleRadiance = ApplyReflectionMedia(ray.Origin, direction, sampleDistance,
-                                                  length(ray.Origin - ReflectionCamera.xyz), ReflectionSunIrradiance(),
-                                                  sampleRadiance);
+                                                  cameraDistance, ReflectionSunIrradiance(), sampleRadiance);
         }
         else
         {
-            // 空は画面と同じ距離まで霧に隠れる。パノラマの雲は手前の高さフォグを含んで作ってあるので、
-            // 高さフォグは雲の奥の空にだけ、大気の媒質（画面ではフロクセルフォグ）は雲にも掛ける。
-            const float cameraDistance = length(ray.Origin - ReflectionCamera.xyz);
-            const float3 sunIrradiance = ReflectionSunIrradiance();
             float3 sky = EvaluatePhysicalSky(direction, max(0.001f, roughness * 0.02f));
-            sky = ApplyReflectionHeightFog(ray.Origin, direction, HeightFogParams2.y, sunIrradiance, sky);
-            sampleRadiance = AddReflectionClouds(ray.Origin, direction, sky);
-            sampleRadiance = ApplyReflectionAtmosphereMedium(ray.Origin, direction, 1e30f, cameraDistance,
-                                                             sunIrradiance, sampleRadiance);
+            sampleRadiance = ApplyReflectionSkyMedia(ray.Origin, direction, cameraDistance, sky);
         }
         // 最も近い実ヒットを履歴追跡に使い、空との距離平均で反射像を遠ざけない。
         if (sampleHit && sampleDistance < hitDistance)

@@ -17,10 +17,11 @@ Texture2D<float4> CloudSceneMaterial : register(t35);
 #define SKY_LUT_SAMPLER_REGISTER s4
 #include "SkyAtmosphere.hlsli"
 
-float SceneRayDistance(float2 uv)
+float SceneRayDistance(float2 uv, out bool background)
 {
     uint2 pixel = min(uint2(uv * CloudExtent.xy), uint2(CloudExtent.xy) - 1);
     // DeferredLightingPS と合わせ、空と環境のメッシュは遮蔽物ではなく背景として扱う。
+    background = true;
     if (CloudSceneMaterial.Load(int3(pixel, 0)).a < -0.5)
     {
         return CloudTrace.x;
@@ -30,8 +31,16 @@ float SceneRayDistance(float2 uv)
     {
         return CloudTrace.x;
     }
+    // 最大追跡距離より遠い物体も距離は CloudTrace.x になる。背景かどうかは丸める前に渡す。
+    background = false;
     float3 origin = CameraRayOrigin(uv, PPCameraPos.xyz, PPInvViewProjection);
     return min(length(ReconstructPostProcessWorldPositionCommon(uv, depth) - origin), CloudTrace.x);
+}
+
+float SceneRayDistance(float2 uv)
+{
+    bool background;
+    return SceneRayDistance(uv, background);
 }
 
 struct CloudOutput
@@ -341,6 +350,8 @@ CloudOutput MarchCloudRay(float3 origin, float3 ray, float sceneDistance, float2
     float occupiedDistance = 0;
     const float extinction = max(CloudShape.w, 0.000001);
     const bool towardDisc = sunLit && dot(ray, sunDirection) > 0.9998;
+    // 層を横切る距離が厚みの 2 倍を超える角度では、4 点おきの探索で薄い雲を飛び越えやすい。
+    const bool allowSkipping = !towardDisc && abs(ray.y) >= 0.5;
     // 太陽円盤は高輝度なので、通常の早期終了で残るわずかな透過率も光漏れになる。
     const float cutoff = towardDisc ? 1e-6 : 0.001;
     [loop] for (uint interval = 0; interval < intervalCount; ++interval)
@@ -348,14 +359,14 @@ CloudOutput MarchCloudRay(float3 origin, float3 ray, float sceneDistance, float2
         float intervalStart = intervals[interval].x;
         float intervalLength = intervals[interval].y - intervalStart;
         occupiedDistance += intervalLength;
-        // 最適化：空白は 4 倍の粗いステップ（基本形状のみ）で進み、雲に当たったら 1 ステップ戻って細かく進む。
+        // 粗い探索では 4 点おきに基本形状を調べ、雲に当たったら未評価の 3 点に戻る。
         // 細かいステップは従来と同じ長さ（区間 / ステップ数）なので、密な部分の品質は落ちない。
         // 遠くの薄い雲でも距離の加算誤差でサンプル数が変わらないよう整数で区間をたどる。
         const uint sampleCount = max(CLOUD_VIEW_STEPS, 1u);
         const float fineStep = intervalLength / float(sampleCount);
         uint sampleIndex = 0;
         uint skipped = 0;
-        bool fine = towardDisc;
+        bool fine = !allowSkipping;
         uint emptyRun = 0;
         [loop] while (sampleIndex < sampleCount)
         {
@@ -368,6 +379,13 @@ CloudOutput MarchCloudRay(float3 origin, float3 ray, float sceneDistance, float2
                 ++steps;
                 if (CloudDensityLod(position, false) < 0.00001 && CloudQuality.z != 3)
                 {
+                    // 次の探索点が区間外なら、戻る機会がないので残りを順に調べる。
+                    if (sampleIndex + 4 >= sampleCount)
+                    {
+                        fine = true;
+                        ++sampleIndex;
+                        continue;
+                    }
                     sampleIndex += 4;
                     skipped = 3;
                     continue;
@@ -387,7 +405,7 @@ CloudOutput MarchCloudRay(float3 origin, float3 ray, float sceneDistance, float2
             if (density < 0.00001 && CloudQuality.z != 3)
             {
                 // 連続して空なら粗い探索へ戻る
-                if (++emptyRun >= 6 && !towardDisc)
+                if (++emptyRun >= 6 && allowSkipping)
                 {
                     fine = false;
                 }

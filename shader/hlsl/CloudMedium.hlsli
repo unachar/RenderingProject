@@ -487,8 +487,10 @@ float CloudMarchOpticalDepth(float3 position, float3 towardLight, float nearDist
             CloudSampleFootprint = max(footprint, distance * angularDiameter);
             opticalDepth += CloudDensity(position + towardLight * distance) * ds;
             CloudSampleFootprint = footprint;
-            if (opticalDepth * CloudShape.w > 48.0)
-                return opticalDepth;
+            // Match CloudSunVolumeCS. Returning the overshooting sample would
+            // make a denser column brighter when it exits one step earlier.
+            if (opticalDepth * CloudShape.w >= 256.0)
+                return 256.0 / CloudShape.w;
         }
     }
     return opticalDepth;
@@ -625,11 +627,8 @@ float CloudSunOpticalDepthSplit(float3 position, float3 towardSun, float nearDis
     }
     CloudSampleFootprint = footprint;
     nearDepth = densityIntegral * CloudShape.w;
-    // 手前だけで光が届かないほど厚ければ、先を読む必要はない。
-    [branch] if (nearDepth > 48.0)
-    {
-        return nearDepth;
-    }
+    // Direct sunlight vanishes at high depth, but the diffuse term still
+    // depends on the entire column. Never discard the far part at a threshold.
     return nearDepth + CloudSunOpticalDepth(position + towardSun * nearDistance, towardSun, angularDiameter);
 }
 

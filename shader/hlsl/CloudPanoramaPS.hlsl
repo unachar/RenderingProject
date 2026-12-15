@@ -26,6 +26,6 @@ float4 main(PSInputPostProcess input) : SV_Target0
     const float texelSpread = length(neighborRay - ray);
     const float3 origin = PPCameraPos.xyz;
     const CloudOutput cloud = MarchCloudRay(origin, ray, CloudTrace.x, float2(texelSpread, 0), float2(texel), true);
-    const float4 withMedia = ApplyMediaInFrontOfCloudRay(cloud.Color, origin, ray, cloud.Depth.y);
+    const float4 withMedia = ApplyMediaInFrontOfCloudRay(cloud.Color, origin, ray, cloud.Depth.y, true);
     return float4(withMedia.rgb, 1.0f - withMedia.a);
 }

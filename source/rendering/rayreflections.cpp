@@ -53,7 +53,8 @@ namespace
     constexpr UINT kCloudPanoramaRootParameter = 26;
     // Append the two cloud volumes to the panorama table; no extra descriptor table per pass.
     constexpr UINT kCloudNoiseDescriptors = kCloudPanoramaDescriptor + 1;
-    constexpr UINT kVertexDescriptors = kCloudNoiseDescriptors + 2;
+    constexpr UINT kCloudSunDescriptor = kCloudNoiseDescriptors + 2;
+    constexpr UINT kVertexDescriptors = kCloudSunDescriptor + 1;
     // 2^18 セル。既存経路はキー1 + 蓄積8 + 解決済み8 + 年齢1 = 18 MiB。
     // SHaRC はキー2 + 蓄積4 + 解決済み4 + ロック1 = 11 MiB。
     constexpr UINT kCacheCapacity = 1u << 18;
@@ -991,7 +992,7 @@ bool RayReflections::Initialize(ID3D12Device* device, ID3D12DescriptorHeap* engi
     g_Device = device;
     g_EngineHeap = engineHeap;
     g_Increment = increment;
-    CD3DX12_DESCRIPTOR_RANGE ranges[18];
+    CD3DX12_DESCRIPTOR_RANGE ranges[19];
     ranges[0].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 4, 1);
     ranges[1].Init(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 2, 0);
     for (UINT i = 2; i < 6; ++i)
@@ -1009,7 +1010,8 @@ bool RayReflections::Initialize(ID3D12Device* device, ID3D12DescriptorHeap* engi
     ranges[14].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, kMaximumMeshes, 0, 12); // POM の高さマップ
     ranges[15].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 2, 6);                // 雲のパノラマ
     ranges[16].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 2, 31); // CloudBaseNoise / CloudDetailNoise
-    ranges[17].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, kMaterialTextureCount, 0, 13); // マテリアルグラフのテクスチャ表
+    ranges[17].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 37); // CloudSunVolume
+    ranges[18].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, kMaterialTextureCount, 0, 13); // マテリアルグラフのテクスチャ表
     static_assert(kCloudPanoramaRootParameter == kNeuralGiRootParameter + 1);
     static_assert(kMaterialTextureRootParameter == kCloudPanoramaRootParameter + 1);
     CD3DX12_ROOT_PARAMETER parameters[kCloudConstantsRootParameter + 1];
@@ -1038,8 +1040,8 @@ bool RayReflections::Initialize(ID3D12Device* device, ID3D12DescriptorHeap* engi
     parameters[23].InitAsUnorderedAccessView(0, 15);
     parameters[24].InitAsShaderResourceView(0, 16);
     parameters[kNeuralGiRootParameter].InitAsUnorderedAccessView(0, 17);
-    parameters[kCloudPanoramaRootParameter].InitAsDescriptorTable(2, &ranges[15]);
-    parameters[kMaterialTextureRootParameter].InitAsDescriptorTable(1, &ranges[17]);
+    parameters[kCloudPanoramaRootParameter].InitAsDescriptorTable(3, &ranges[15]);
+    parameters[kMaterialTextureRootParameter].InitAsDescriptorTable(1, &ranges[18]);
     parameters[kCloudConstantsRootParameter].InitAsConstantBufferView(9);
     const CD3DX12_STATIC_SAMPLER_DESC samplers[] = {
         CD3DX12_STATIC_SAMPLER_DESC(3, D3D12_FILTER_MIN_MAG_MIP_LINEAR, D3D12_TEXTURE_ADDRESS_MODE_WRAP,
@@ -2002,6 +2004,15 @@ bool RayReflections::Execute(ID3D12GraphicsCommandList* commands, ID3D12Resource
     CloudRenderer::WriteReflectionPanoramaSrv(g_Device.Get(), Cpu(frame.Heap.Get(), kCloudPanoramaDescriptor));
     const auto cloudConstants =
         CloudRenderer::CopyFogResources(g_Device.Get(), Cpu(frame.Heap.Get(), kCloudNoiseDescriptors), slot);
+    // The shared sun grid is already readable by both pixel and compute shaders.
+    // A missing grid gets a typed null SRV; CloudSunSampling disables grid lookup in that case.
+    D3D12_SHADER_RESOURCE_VIEW_DESC sunView{};
+    sunView.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    sunView.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
+    sunView.Format = DXGI_FORMAT_R16_FLOAT;
+    sunView.Texture3D.MipLevels = 1;
+    g_Device->CreateShaderResourceView(CloudRenderer::GetSunOpticalDepth(), &sunView,
+                                       Cpu(frame.Heap.Get(), kCloudSunDescriptor));
     WriteCacheDescriptors(frame.Heap.Get());
     if (restir)
     {

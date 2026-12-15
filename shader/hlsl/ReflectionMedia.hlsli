@@ -9,26 +9,47 @@
 //   ・遠景の大気のかすみ（Aerial perspective）… 画面では大気パスが 3D LUT で物体に掛ける。反射のヒットには
 //     地表付近の消散係数と地平線方向の空の色から、閉じた式で近似して掛ける（空のミスは空の色が含む）。
 //   局所フォグ、ライトのボリューム密度、MegaLights の光芒、シーンの影は扱わない。
-//   前提：common.hlsl、SkyAtmosphere.hlsli（EvaluatePhysicalSkyFast）、CloudMedium.hlsli（CloudSunVisibility）、
+//   前提：common.hlsl、SkyAtmosphere.hlsli（EvaluatePhysicalSkyFast）、CloudMedium.hlsli（CloudShaftSunVisibility）、
 //   HeightFog.hlsli。sunIrradiance はシーンの Sun の照度（地表の照明と同じ色と強さ）。
 // =============================================================================================
 #include "HeightFog.hlsli"
 
-float3 ApplyReflectionHeightFog(float3 origin, float3 direction, float distance, float3 sunIrradiance,
-                                float3 radiance)
+// The camera pass already covers [0, cameraDistance]. For a miss spend only
+// the remaining sky budget; a hit always uses its actual reflected length.
+float ReflectionSkyFogDistance(float cameraDistance)
+{
+    // AdvancedEffects composites the full sky froxel range even if the
+    // distant height-fog integration limit is shorter than that range.
+    return max(max(HeightFogParams2.y, HeightFogParams4.z) - cameraDistance, 0.0f);
+}
+
+float ReflectionHeightFogTransmittance(float3 origin, float3 direction, float distance, float cameraDistance)
 {
     [branch] if (!HeightFogEnabled() || distance <= 0.0f)
     {
-        return radiance;
+        return 1.0f;
     }
     float startHeight = origin.y - HeightFogParams0.z;
     float endHeight = startHeight + direction.y * distance;
-    float segmentTransmittance = exp(-HeightFogOpticalDepth(startHeight, endHeight, distance));
-    [branch] if (segmentTransmittance > 0.999f)
+    float tau = HeightFogOpticalDepth(startHeight, endHeight, distance);
+    // Match the world-space variation of the near froxel/ray-march path.
+    // One stable midpoint is enough for a short reflection; blend back to the
+    // analytic mean across many noise cells instead of aliasing one cell.
+    float noiseEnd = max(HeightFogParams2.x, HeightFogParams4.y);
+    float nearLength = min(distance, max(noiseEnd - cameraDistance, 0.0f));
+    [branch] if (HeightFogParams3.x > 0.0f && nearLength > 0.0f)
     {
-        return radiance; // 霧がほとんど無い区間では光源の評価を省く
+        float cellSpan = nearLength * HeightFogParams3.y * length(direction * float3(1, 2.5f, 1));
+        float weight = rcp(max(1.0f, cellSpan));
+        float nearTau = HeightFogOpticalDepth(startHeight, startHeight + direction.y * nearLength, nearLength);
+        float variation = HeightFogDensityVariation(origin + direction * (nearLength * 0.5f));
+        tau += nearTau * weight * (variation - 1.0f);
     }
+    return exp(-max(tau, 0.0f));
+}
 
+float3 ReflectionHeightFogSource(float3 origin, float3 direction, float distance, float3 sunIrradiance)
+{
     float3 towardSun = SafeNormalizeCommon(SkySunDirection.xyz, float3(0.0f, 1.0f, 0.0f));
     float3 representative = origin + direction * (min(distance, 2000.0f) * 0.5f);
     float3 sunScattering = 0.0f;
@@ -36,7 +57,7 @@ float3 ApplyReflectionHeightFog(float3 origin, float3 direction, float distance,
     {
         float response = HeightFogSunResponse(HeightFogSunPhases(dot(direction, towardSun)),
                                               HeightFogLightOpticalDepth(representative, towardSun), 1.0f);
-        sunScattering = sunIrradiance * response * CloudSunVisibility(representative);
+        sunScattering = sunIrradiance * response * CloudShaftSunVisibility(representative);
     }
 
     // 空と地表の照り返し（影を追わない光）と月。
@@ -53,8 +74,19 @@ float3 ApplyReflectionHeightFog(float3 origin, float3 direction, float distance,
                         moonIrradiance * HeightFogPhase(dot(direction, moonDirection), HeightFogParams1.w);
 
     float3 albedo = saturate(HeightFogParams1.rgb);
-    float3 inScattering = albedo * (sunScattering + unshadowed) * (1.0f - segmentTransmittance);
-    return radiance * segmentTransmittance + inScattering;
+    return albedo * (sunScattering + unshadowed);
+}
+
+float3 ApplyReflectionHeightFog(float3 origin, float3 direction, float distance, float3 sunIrradiance,
+                                float3 radiance, float cameraDistance = 0.0f)
+{
+    float transmittance = ReflectionHeightFogTransmittance(origin, direction, distance, cameraDistance);
+    [branch] if (transmittance >= 1.0f)
+    {
+        return radiance;
+    }
+    float3 source = ReflectionHeightFogSource(origin, direction, distance, sunIrradiance);
+    return radiance * transmittance + source * (1.0f - transmittance);
 }
 
 // 大気の媒質（密度 = AtmosphereParams0.w · exp(-AtmosphereParams1.x · 高さ)）の、直線区間に沿った密度の積分。
@@ -82,18 +114,25 @@ float ReflectionAtmosphereColumn(float startHeight, float endHeight, float pathL
 
 // cameraDistance：カメラから反射の始点（水面）までの距離。
 float3 ApplyReflectionAtmosphereMedium(float3 origin, float3 direction, float distance, float cameraDistance,
-                                       float3 sunIrradiance, float3 radiance)
+                                       float3 sunIrradiance, float3 radiance, bool sky = false)
 {
     [branch] if (AtmosphereParams0.x < 0.5f || AtmosphereParams0.w <= 0.0f)
     {
         return radiance;
     }
-    float froxelFar = HeightFogParams4.y;
-    float pathLength = distance;
-    if (froxelFar > 0.0f)
+    // Physical sky already includes atmospheric extinction. A disabled sky
+    // froxel range (.z) is meaningful even when geometry froxels (.y) are on.
+    bool froxel = HeightFogParams4.y > 0.0f;
+    float farDistance = sky ? HeightFogParams4.z : HeightFogParams4.y;
+    if (!froxel)
     {
-        pathLength = min(distance, max(froxelFar - cameraDistance, 0.0f));
+        // AtmosphereGBufferPS: the legacy near pass adds light shafts only,
+        // out to 100 units, and skips the physical sky entirely.
+        if ((sky && SkyParameters.x > 0.5f) || AtmosphereColor0.a <= 0.0001f)
+            return radiance;
+        farDistance = 100.0f;
     }
+    float pathLength = min(distance, max(farDistance - cameraDistance, 0.0f));
     [branch] if (pathLength <= 0.0f)
     {
         return radiance;
@@ -106,18 +145,25 @@ float3 ApplyReflectionAtmosphereMedium(float3 origin, float3 direction, float di
     // 密度 1 あたりの散乱光（フロクセルフォグと同じ式）。空の環境光は昼の明るさで変わる。
     float daylight = SkyParameters.y;
     float3 ambientColor = float3(0.35f * daylight + 0.01f, 0.45f * daylight + 0.012f, 0.6f * daylight + 0.02f);
-    float3 source = ambientColor * max(AtmosphereColor1.a, 0.0f);
+    float3 source = froxel ? ambientColor * max(AtmosphereColor1.a, 0.0f) : 0.0f;
     float shaftStrength = max(AtmosphereColor0.a, 0.0f);
     [branch] if (shaftStrength > 0.0f && any(sunIrradiance > 0.0f))
     {
         float3 towardSun = SafeNormalizeCommon(SkySunDirection.xyz, float3(0.0f, 1.0f, 0.0f));
         float3 midpoint = origin + direction * (0.5f * pathLength);
         source += AtmosphereSingleScatterFromDensityCommon(1.0f, -direction, towardSun, sunIrradiance) *
-                  shaftStrength * CloudSunVisibility(midpoint);
+                  shaftStrength * CloudShaftSunVisibility(midpoint);
     }
     // 散乱は区間の手前ほど多く届く：∫ σs e^{-τ(s)} ds = σs · L · (1 - T) / τ（密度に比例する散乱）。
     float escape = opticalDepth > 1e-4f ? (1.0f - transmittance) / opticalDepth : 1.0f - 0.5f * opticalDepth;
-    return radiance * transmittance + source * scaledColumn * escape;
+    return radiance * (froxel ? transmittance : 1.0f) + source * scaledColumn * escape;
+}
+
+float3 ApplyReflectionSkyAtmosphere(float3 origin, float3 direction, float cameraDistance,
+                                    float3 sunIrradiance, float3 radiance)
+{
+    float range = HeightFogParams4.y > 0.0f ? HeightFogParams4.z : 100.0f;
+    return ApplyReflectionAtmosphereMedium(origin, direction, range, cameraDistance, sunIrradiance, radiance, true);
 }
 
 // 遠景の大気のかすみ。反射の区間は地表付近でほぼ水平なので、密度は始点の高度で一定とみなし、
@@ -152,7 +198,7 @@ float3 ApplyReflectionMedia(float3 origin, float3 direction, float distance, flo
                             float3 sunIrradiance, float3 radiance)
 {
     radiance = ApplyReflectionAerialPerspective(origin, direction, distance, radiance);
-    radiance = ApplyReflectionHeightFog(origin, direction, distance, sunIrradiance, radiance);
+    radiance = ApplyReflectionHeightFog(origin, direction, distance, sunIrradiance, radiance, cameraDistance);
     return ApplyReflectionAtmosphereMedium(origin, direction, distance, cameraDistance, sunIrradiance, radiance);
 }
 #endif

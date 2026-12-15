@@ -160,15 +160,15 @@ bool TraceGlassBoundary(float3 origin, float3 direction, float coneAngle, float 
     return all(isfinite(hit.Position)) && all(isfinite(hit.Normal)) && all(isfinite(hit.Color));
 }
 
-float3 GlassHitRadiance(GlassHit hit, float3 direction)
+float3 GlassHitRadiance(GlassHit hit, float3 direction, bool reflectedHit = false)
 {
     GlassMeshData mesh = GlassMeshes[hit.Instance];
     float3 N = dot(hit.Normal, direction) < 0 ? hit.Normal : -hit.Normal;
     // 常に実際のヒットをシェーディングする。画面色の近道、可視性の
     // 切り替え、主マテリアルのグローバル値で床の色を変えない。
     float f0 = saturate(mesh.OpticalExtra.y);
-    float3 direct =
-        GlassEvaluateWorldDirect(hit.Position, N, -direction, hit.Color, mesh.Optical.w, mesh.Optical.z, f0, 1.0f);
+    float3 direct = GlassEvaluateWorldDirect(hit.Position, N, -direction, hit.Color, mesh.Optical.w, mesh.Optical.z,
+                                             f0, 1.0f, reflectedHit);
     return direct + max(mesh.Emission.rgb * mesh.Emission.w, 0.0f);
 }
 
@@ -206,7 +206,7 @@ float3 TraceTransparentRadiance(float3 origin, float3 direction, float roughness
         float3 normal = dot(hit.Normal, direction) < 0 ? hit.Normal : -hit.Normal;
         float metallic = saturate(mesh.Optical.w);
         float3 indirect = SampleEnvironmentLatLong(normal, 1.0f) * hit.Color * (1 - metallic);
-        float3 shaded = GlassHitRadiance(hit, direction) + indirect;
+        float3 shaded = GlassHitRadiance(hit, direction, true) + indirect;
         radiance += throughput * hit.Opacity * (1 - transmission) * shaded;
         if (hit.Opacity >= 0.999f && transmission <= 0.001f)
             return radiance;
@@ -255,10 +255,10 @@ float3 TraceTransparentReflection(float3 position, float3 normal, float3 view, f
         }
         else
         {
-            // 空は画面と同じ距離（HeightFogParams2.y）まで高さフォグに隠れる（大気のかすみは空の色が含む）。
-            radiance = ApplyReflectionHeightFog(origin, rayDir, HeightFogParams2.y, sunIrradiance, radiance);
-            sum += ApplyReflectionAtmosphereMedium(origin, rayDir, firstDistance, cameraDistance, sunIrradiance,
-                                                   radiance);
+            // Only integrate the remaining sky distance after the camera-to-surface leg.
+            radiance = ApplyReflectionHeightFog(origin, rayDir, ReflectionSkyFogDistance(cameraDistance),
+                                               sunIrradiance, radiance, cameraDistance);
+            sum += ApplyReflectionSkyAtmosphere(origin, rayDir, cameraDistance, sunIrradiance, radiance);
         }
     }
     return sum / count;

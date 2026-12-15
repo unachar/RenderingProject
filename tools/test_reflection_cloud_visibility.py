@@ -19,6 +19,8 @@ def fixture():
         return source[start:end + 2]
 
     clouds = section('CloudPanoramaLookupDirection', 'AddReflectionClouds')
+    media = source[source.index('float ReflectionCameraDistance('):
+                   source.index('#define MATERIAL_TEXTURE_HEAP_INCLUDED')]
     sky = section('SampleVisibleReflectionSky', 'SampleVisibleReflectionSkyWithClouds')
     query = ('RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | '
              'RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES>')
@@ -71,7 +73,15 @@ static TestPanorama CloudPanoramaTexture;
 float3 EvaluatePhysicalSkyFast(float3 direction, float footprint, bool discs) {
     return sky + (discs ? sun : 0);
 }
-""" + clouds + '\n' + sky.replace(query, 'TestQuery') + '\n' + policy + r"""
+// Isolate traversal and panorama composition here. The enabled media
+// integration is covered by test_reflection_segment_media.py.
+static const float4 HeightFogParams4 = 0;
+float3 ReflectionSunIrradiance() { return 0; }
+float ReflectionSkyFogDistance(float d) { return 0; }
+float ReflectionHeightFogTransmittance(float3 o, float3 v, float d, float c) { return 1; }
+float3 ReflectionHeightFogSource(float3 o, float3 v, float d, float3 s) { return 0; }
+float3 ApplyReflectionSkyAtmosphere(float3 o, float3 v, float c, float3 s, float3 l) { return l; }
+""" + clouds + '\n' + media + '\n' + sky.replace(query, 'TestQuery') + '\n' + policy + r"""
 void Receiver(float3 position, float normalAlpha, float materialRoughness) {
     uint pixel = 0, storage = 0;
 """ + setup + cutoff + r"""
@@ -82,21 +92,21 @@ RWTexture2D<uint> Result;
     cloud = float4(4, 2, 1, .75);
     uint errors = 0;
     blocked = true;
-    errors += any(SampleVisibleReflectionSkyWithClouds(0, up, up, .01, true) != 0);
+    errors += any(SampleVisibleReflectionSkyWithClouds(0, up, up, .01, true, 0) != 0);
     errors += any(SampleVisibleReflectionSky(0, up, up, .01, false) != 0);
     errors += samples != 0;
 
     // Zero sky radiance is not evidence of occlusion.
     blocked = false;
-    errors += any(SampleVisibleReflectionSkyWithClouds(0, up, up, .01, true) != cloud.rgb);
+    errors += any(SampleVisibleReflectionSkyWithClouds(0, up, up, .01, true, 0) != cloud.rgb);
     sky = float3(8, 4, 2);
     sun = float3(16, 8, 4);
-    errors += any(SampleVisibleReflectionSkyWithClouds(0, up, horizon, .01, true) != float3(10, 5, 2.5));
+    errors += any(SampleVisibleReflectionSkyWithClouds(0, up, horizon, .01, true, 0) != float3(10, 5, 2.5));
     errors += any(SampleVisibleReflectionSky(0, up, up, .01, false) != sky);
 
     cloud = 0; // Null panorama, Sun only.
     sky = 0;
-    errors += any(SampleVisibleReflectionSkyWithClouds(0, up, up, .01, true) != sun);
+    errors += any(SampleVisibleReflectionSkyWithClouds(0, up, up, .01, true, 0) != sun);
     errors += rays != 6 || samples != 3 || invalidFlags != 0;
 
     // Oblique camera: (.03, 0, .04) displacement along a unit (.6, 0, .8) ray.

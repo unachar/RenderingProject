@@ -52,7 +52,7 @@ float3 CloudGapScattering(float3 eye, float3 ray, float cloudDistance, float opa
 }
 
 // 画面のピクセル（uv）の視線で、雲の手前にある霧とかすみを雲に掛ける（CloudMediaInFront.hlsli を参照）。
-float4 ApplyMediaInFrontOfCloud(float4 cloud, float2 uv, float cloudDistance)
+float4 ApplyMediaInFrontOfCloud(float4 cloud, float2 uv, float cloudDistance, bool background)
 {
     float3 origin = CameraRayOrigin(uv, PPCameraPos.xyz, PPInvViewProjection);
     float3 viewDir = normalize(ReconstructPostProcessViewRayCommon(uv));
@@ -63,19 +63,21 @@ float4 ApplyMediaInFrontOfCloud(float4 cloud, float2 uv, float cloudDistance)
         float disc = 1 - smoothstep(CloudSolarRadius, 1.5 * CloudSolarRadius, angle);
         cloud.a = lerp(cloud.a, pow(saturate(cloud.a), CloudSunDepthScale()), disc);
     }
-    float4 result = ApplyMediaInFrontOfCloudRay(cloud, origin, viewDir, cloudDistance);
+    float4 result = ApplyMediaInFrontOfCloudRay(cloud, origin, viewDir, cloudDistance, background);
     result.rgb += CloudGapScattering(origin, viewDir, cloudDistance, saturate(1 - cloud.a), uv);
     return result;
 }
 
 float4 main(PSInputPostProcess input) : SV_Target0
 {
-    float distance = SceneRayDistance(input.TexCoord);
+    bool background;
+    float distance = SceneRayDistance(input.TexCoord, background);
     float2 position = input.TexCoord * CloudExtent.zw - 0.5;
     int2 origin = int2(floor(position));
     float2 fraction = frac(position);
     float4 cloud = 0;
-    float cloudDistance = 0;
+    float weightedCloudDistance = 0;
+    float cloudWeight = 0;
     float totalWeight = 0;
     [unroll] for (int y = 0; y < 2; ++y)
     {
@@ -94,15 +96,22 @@ float4 main(PSInputPostProcess input) : SV_Target0
             }
             float2 bilinear = lerp(1 - fraction, fraction, float2(x, y));
             float weight = bilinear.x * bilinear.y * depthWeight;
-            cloud += CloudScatteringTransmittance.Load(int3(coord, 0)) * weight;
-            cloudDistance += depths.y * weight;
+            float4 tap = CloudScatteringTransmittance.Load(int3(coord, 0));
+            cloud += tap * weight;
             totalWeight += weight;
+
+            // 空の奥行きは上限値。履歴に雲の色が残っていても、霧の距離には含めない。
+            // レイマーチと同様、不透明度で重み付けした雲の重心を使う。
+            float contribution = depths.y < CloudTrace.x ? weight * saturate(1 - tap.a) : 0;
+            weightedCloudDistance += depths.y * contribution;
+            cloudWeight += contribution;
         }
     }
     if (totalWeight < 0.0001)
     {
         CloudOutput fallback = MarchCloud(input.TexCoord, input.Position.xy, false);
-        return ApplyMediaInFrontOfCloud(fallback.Color, input.TexCoord, fallback.Depth.y);
+        return ApplyMediaInFrontOfCloud(fallback.Color, input.TexCoord, fallback.Depth.y, background);
     }
-    return ApplyMediaInFrontOfCloud(cloud / totalWeight, input.TexCoord, cloudDistance / totalWeight);
+    float cloudDistance = cloudWeight > 0 ? weightedCloudDistance / cloudWeight : CloudTrace.x;
+    return ApplyMediaInFrontOfCloud(cloud / totalWeight, input.TexCoord, cloudDistance, background);
 }
