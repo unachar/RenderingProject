@@ -118,7 +118,6 @@ float3 HeightFogFroxelAmbient(float3 sunIrradiance)
     return HeightFogAmbientFromSky(upper, HeightFogSky.xyz, sunIrradiance);
 }
 
-static const float kPi = 3.14159265f;
 static const uint kHistogramBins = 64;
 
 // ---------------------------------------------------------------------------------------------
@@ -155,12 +154,73 @@ float DistanceToSliceCoordinate(float dist)
     return saturate(log2(max(dist, FogDepth.x) / FogDepth.x) / FogDepth.z);
 }
 
-float HenyeyGreenstein(float cosine, float g)
+// 光の進行方向は -toLight。正の g のピークはカメラから光源を見たとき。
+float FogScatteringCosine(float3 toLight, float3 viewToCamera)
 {
-    g = clamp(g, -0.95f, 0.95f);
-    float g2 = g * g;
-    float denominator = max(1 + g2 - 2 * g * cosine, 0.0001f);
-    return (1 - g2) / (4 * kPi * denominator * sqrt(denominator));
+    return clamp(dot(-toLight, viewToCamera), -1.0f, 1.0f);
+}
+
+struct FogHG
+{
+    float Base;
+    float Slope;
+    float Scale;
+    bool Backward;
+};
+
+FogHG PrepareFogHG(float g)
+{
+    // 1 + g² - 2g cosθ をピーク付近でも桁落ちしない形にする。cosine は [-1,1]。
+    float a = abs(clamp(g, -0.95f, 0.95f));
+    float delta = 1.0f - a;
+    FogHG hg;
+    hg.Base = delta * delta;
+    hg.Slope = 2.0f * a;
+    hg.Scale = 0.0795774715f * delta * (1.0f + a);
+    hg.Backward = g < 0.0f;
+    return hg;
+}
+
+float HenyeyGreenstein(float cosine, FogHG hg)
+{
+    float aligned = hg.Backward ? -cosine : cosine;
+    float inv = rsqrt(hg.Base + hg.Slope * (1.0f - aligned));
+    return hg.Scale * inv * inv * inv;
+}
+
+// ライトごとに変わらない媒質の係数はフロクセルごとに一度だけ計算する。
+struct FogLightPhase
+{
+    FogHG HG;
+    float3 Rayleigh;
+    float3 Mie;
+    bool AnisotropicShafts;
+};
+
+FogLightPhase PrepareFogLightPhase(float globalDensity)
+{
+    float density = globalDensity * FogMedium0.w;
+    FogLightPhase phase;
+    phase.HG = PrepareFogHG(FogMedium1.z);
+    phase.Rayleigh = FogRayleighColor.rgb * FogMedium1.x * (0.0596831f * density);
+    phase.Mie = FogMieColor.rgb * FogMedium1.y * density;
+    phase.AnisotropicShafts = (Features.x & 16u) != 0u;
+    return phase;
+}
+
+// 通常ライト、MegaLights の候補評価と選択後の積分で同一の位相と重みを使う。
+// ライト固有の光芒だけ等方から HG に切り替える。大気の散乱には重ねて掛けない。
+float3 FogLightResponse(float cosine, FogLightPhase phase, float shaftDensity)
+{
+    float mie = HenyeyGreenstein(cosine, phase.HG);
+    float shaftPhase = phase.AnisotropicShafts ? mie : 0.0795775f;
+    return phase.Rayleigh * (1.0f + cosine * cosine) + phase.Mie * mie + shaftDensity * shaftPhase;
+}
+
+// 強い前方散乱でも RGBA16F への書き出しだけで制限し、積分中の放射輝度や透過率は変えない。
+float3 FogStorageRadiance(float3 radiance)
+{
+    return clamp(radiance, -65504.0f, 65504.0f);
 }
 
 float TraceVisibility(float3 origin, float3 direction, float dist)
@@ -255,8 +315,8 @@ float GasTransmittance(float3 position, float3 direction)
 //   影を落とすライトだけ影レイを飛ばして 1/p で重み付けする（不偏）。ノイズはフロクセルの時間方向の履歴で減る。
 //   従来の FogLights（上限 32）にはグリッドに載っていないライト（太陽・シャドウマップ持ち・Volume など）だけが入る。
 // ---------------------------------------------------------------------------------------------
-float3 MegaLightFogContribution(MegaLightData light, float3 position, float3 viewToCamera, float globalDensity,
-                                float3 scatterAlbedo, float3 mieAlbedo, out float3 toLight, out float lightDistance)
+float3 MegaLightFogContribution(MegaLightData light, float3 position, float3 viewToCamera, FogLightPhase phase,
+                                out float3 toLight, out float lightDistance)
 {
     float3 offset = light.PositionType.xyz - position;
     lightDistance = length(offset);
@@ -271,17 +331,13 @@ float3 MegaLightFogContribution(MegaLightData light, float3 position, float3 vie
     {
         return 0;
     }
-    float cosine = dot(-toLight, viewToCamera);
-    float3 phase =
-        scatterAlbedo * (0.0596831f * (1 + cosine * cosine)) + mieAlbedo * HenyeyGreenstein(cosine, FogMedium1.z);
-    // FogInject の従来ライトと同じ式（大気の媒質 + ライト自身のボリューム密度）
-    float3 response = phase * globalDensity * FogMedium0.w + 0.16f * StageVolumeDensity(light.Extra.z) * 0.0795775f;
+    float cosine = FogScatteringCosine(toLight, viewToCamera);
+    float3 response = FogLightResponse(cosine, phase, 0.16f * StageVolumeDensity(light.Extra.z));
     float ies = SampleIesProfile(light.IesProfile, light.DirectionRange.xyz, position - light.PositionType.xyz);
     return response * max(light.Color.rgb, 0.0f) * max(light.Flags.w, 0.0f) * attenuation * ies;
 }
 
-float3 MegaLightsFogScattering(uint3 id, float3 position, float3 viewToCamera, float globalDensity,
-                               float3 scatterAlbedo, float3 mieAlbedo)
+float3 MegaLightsFogScattering(uint3 id, float3 position, float3 viewToCamera, FogLightPhase phase)
 {
     if (MegaLightsFog.x == 0u || !MLGridActive())
     {
@@ -314,8 +370,8 @@ float3 MegaLightsFogScattering(uint3 id, float3 position, float3 viewToCamera, f
         const uint lightIndex = FogMegaLightIndices[cell.x + i];
         float3 toLight;
         float lightDistance;
-        const float w = dot(MegaLightFogContribution(FogMegaLights[lightIndex], position, viewToCamera, globalDensity,
-                                                     scatterAlbedo, mieAlbedo, toLight, lightDistance),
+        const float w = dot(MegaLightFogContribution(FogMegaLights[lightIndex], position, viewToCamera, phase,
+                                                     toLight, lightDistance),
                             float3(0.2126f, 0.7152f, 0.0722f));
         if (w <= 0.0f)
         {
@@ -349,8 +405,7 @@ float3 MegaLightsFogScattering(uint3 id, float3 position, float3 viewToCamera, f
         const MegaLightData light = FogMegaLights[picks[k]];
         float3 toLight;
         float lightDistance;
-        float3 contribution = MegaLightFogContribution(light, position, viewToCamera, globalDensity, scatterAlbedo,
-                                                       mieAlbedo, toLight, lightDistance);
+        float3 contribution = MegaLightFogContribution(light, position, viewToCamera, phase, toLight, lightDistance);
         float visibility = MLLightCastsShadow(light) ? TraceVisibility(position, toLight, lightDistance - 0.05f) : 1.0f;
         // p = w / Σw（寄与が 0 のライトは選ばれないが、そもそも寄与 0 なので不偏）
         result += contribution * visibility * (weightSum / pickWeights[k]);
@@ -421,8 +476,8 @@ float FroxelCloudVisibility(uint3 id, float3 position, float3 ray, float distanc
 
     float3 scattering = localEmission;
     float3 viewToCamera = -rayDirection;
-    float3 scatterAlbedo = FogRayleighColor.rgb * FogMedium1.x;
-    float3 mieAlbedo = FogMieColor.rgb * FogMedium1.y;
+    FogLightPhase phase = PrepareFogLightPhase(globalDensity);
+    FogHG gasPhase = PrepareFogHG(GasVolumeMax.w);
     uint shadowedLocal = 0;
     [loop] for (uint lightIndex = 0; lightIndex < Extent.w; ++lightIndex)
     {
@@ -451,19 +506,18 @@ float FroxelCloudVisibility(uint3 id, float3 position, float3 ray, float distanc
         {
             continue;
         }
-        // 入射光とカメラへ向かう散乱光が揃うとき、正の g が前方散乱を強める。
-        float cosine = dot(-toLight, viewToCamera);
-        float3 phase =
-            scatterAlbedo * (0.0596831f * (1 + cosine * cosine)) + mieAlbedo * HenyeyGreenstein(cosine, FogMedium1.z);
-        // 大気媒質にライト固有の設定済みボリューム密度を加える（光芒）。
-        float3 response =
-            phase * globalDensity * FogMedium0.w + (type == 0 ? 0.025f : 0.16f) *
-                StageVolumeDensity(light.Color.w) * 0.0795775f;
-        if (gasOnly)
+        float cosine = FogScatteringCosine(toLight, viewToCamera);
+        float3 response = 0;
+        [branch] if (!gasOnly)
         {
-            response = 0;
+            float shaftDensity = (type == 0 ? 0.025f : 0.16f) * StageVolumeDensity(light.Color.w);
+            response = FogLightResponse(cosine, phase, shaftDensity);
         }
-        float gasResponse = gas * HenyeyGreenstein(cosine, GasVolumeMax.w);
+        float gasResponse = 0.0f;
+        [branch] if (gas > 0.0f)
+        {
+            gasResponse = gas * HenyeyGreenstein(cosine, gasPhase);
+        }
         float3 incident =
             light.Color.rgb * attenuation *
             SampleIesProfile(light.IesProfile, light.DirectionRange.xyz, position - light.PositionType.xyz);
@@ -512,8 +566,7 @@ float FroxelCloudVisibility(uint3 id, float3 position, float3 ray, float distanc
             gasScattering += gasResponse * incident * gasVisibility * GasTransmittance(position, toLight);
         }
     }
-    scattering +=
-        MegaLightsFogScattering(id, position, viewToCamera, globalDensity, scatterAlbedo, mieAlbedo) * FogMedium1.w;
+    scattering += MegaLightsFogScattering(id, position, viewToCamera, phase) * FogMedium1.w;
     // 低コストの多重散乱と空の環境光で、影の中のフォグが真っ黒になるのを防ぐ。
     scattering += FogAmbientColor.rgb * FogRayleighColor.w * globalDensity * FogMedium0.w;
     // 凝縮物の多重散乱と空からの光の近似：空の環境光を一様な入射光として等方的に散乱させる。
@@ -551,7 +604,7 @@ float FroxelCloudVisibility(uint3 id, float3 position, float3 ray, float distanc
             }
         }
     }
-    FroxelOut[id] = current;
+    FroxelOut[id] = float4(FogStorageRadiance(current.rgb), current.a);
 }
 
     // ---------------------------------------------------------------------------------------------
@@ -578,7 +631,7 @@ float FroxelCloudVisibility(uint3 id, float3 position, float3 ray, float distanc
         float integral = tau < 0.001 ? thickness * (1 - 0.5 * tau) : (1 - sliceTransmittance) / extinction;
         accumulated += transmittance * medium.rgb * integral;
         transmittance *= sliceTransmittance;
-        IntegratedOut[uint3(id.xy, slice)] = float4(accumulated, transmittance);
+        IntegratedOut[uint3(id.xy, slice)] = float4(FogStorageRadiance(accumulated), transmittance);
     }
 }
 

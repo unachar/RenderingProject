@@ -1,0 +1,140 @@
+"""Exercise the froxel light phase without a graphics device: python tools/test_fog_phase.py.
+
+Compile the production scalar math, one RGB channel at a time. Set DXC to also
+compile FogInject and both legacy atmosphere pixel shader variants.
+"""
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+HLSL = ROOT / "shader/hlsl"
+
+
+def test_fog_phase():
+    shader = (HLSL / "AdvancedEffectsCS.hlsl").read_text(encoding="utf-8-sig")
+    host = (ROOT / "source/rendering/advancedeffects.h").read_text(encoding="utf-8-sig")
+    ui = (ROOT / "source/editor/editorsettings.cpp").read_text(encoding="utf-8-sig")
+
+    phase = shader[shader.index("float FogScatteringCosine("):]
+    phase = phase[:re.search(r"^float3 FogStorageRadiance\(.*?\n}", phase, re.M | re.S).end()]
+    assert shader.count("FogLightResponse(") == shader.count("FogScatteringCosine(") == 3
+    assert "float4(FogStorageRadiance(current.rgb), current.a)" in shader
+    assert "float4(FogStorageRadiance(accumulated), transmittance)" in shader
+    assert "bool FogAnisotropicShafts = false;" in host
+    assert 'field("advanced.FogAnisotropicShafts", advanced.FogAnisotropicShafts, 0, 1);' in ui
+    flags = host[host.index("        const float mieG ="):host.index("        constants.PrevViewProjection = s_FogHistoryValid")]
+    flags += host[host.index("        UINT fogFlags = 0;"):host.index("        constants.Features =")]
+    test = PROBE.replace("@MATH@", phase).replace("@FLAGS@", flags)
+    with tempfile.TemporaryDirectory(prefix="fog_phase_") as folder:
+        work = Path(folder)
+        (work / "probe.cpp").write_text(test, encoding="utf-8")
+        if shutil.which("cl"):
+            cmd = ["cl", "/nologo", "/std:c++20", "/EHsc", "/utf-8", "/O2", "/fp:strict", "probe.cpp"]
+        else:
+            cmd = [os.environ.get("CXX", "c++"), "-std=c++20", "-O2", "-ffp-contract=off", "probe.cpp", "-o", "probe.exe"]
+        subprocess.run(cmd, cwd=work, check=True)
+        subprocess.run([work / "probe.exe"], cwd=work, check=True)
+        dxc = os.environ.get("DXC") or shutil.which("dxc")
+        if dxc:
+            for source, entry, model, lang, defines in (
+                ("AdvancedEffectsCS", "FogInject", "cs_6_5", "2021", []),
+                ("AtmosphereGBufferPS", "main", "ps_6_0", "2018", []),
+                ("AtmosphereGBufferPS", "main", "ps_6_5", "2021", ["-DSHADER_RAYTRACING=1"]),
+            ):
+                subprocess.run([dxc, "-T", model, "-E", entry, "-HV", lang, "-O3", "-Zpc", *defines,
+                                "-Fo", work / "shader.dxil", HLSL / (source + ".hlsl")], check=True)
+
+
+PROBE = r"""
+#include <algorithm>
+#include <cassert>
+#include <cmath>
+#include <cstdio>
+#include <numbers>
+using std::abs;
+using std::clamp;
+using std::max;
+using UINT = unsigned;
+using float3 = float; // Collinear directions and one independent radiance channel.
+float dot(float a, float b) { return a * b; }
+float rsqrt(float x) { return 1.0f / std::sqrt(x); }
+struct { UINT x; } Features;
+struct { float x, y, z, w; } FogMedium0, FogMedium1;
+struct { float rgb; } FogRayleighColor, FogMieColor;
+@MATH@
+namespace CloudRenderer { bool IsActive() { return true; } }
+float s_PrevShaftG = 0.f;
+bool s_FogHistoryValid = true;
+UINT flags(bool fog, bool gasOnly, bool enabled, float g)
+{
+    struct { bool FogAnisotropicShafts; } settings{enabled};
+    struct { bool Enabled, PhysicalSky; float MieG; } air{true, true, g};
+    bool gasVolume = gasOnly;
+    @FLAGS@
+    return fogFlags;
+}
+int main()
+{
+    constexpr double pi = std::numbers::pi;
+    assert(flags(false, false, true, .76f) == 0u && flags(true, true, true, .76f) == 13u);
+    assert(flags(true, false, false, .76f) == 7u && flags(true, false, true, .76f) == 23u);
+    assert(!s_FogHistoryValid);
+    s_FogHistoryValid = true;
+    assert(flags(true, false, true, .76f) == 23u && s_FogHistoryValid);
+    assert(flags(true, false, true, -.76f) == 23u && !s_FogHistoryValid);
+    s_FogHistoryValid = true;
+    assert(flags(true, false, true, 0.f) == 7u && !s_FogHistoryValid);
+    // Camera rays travel toward +Z, outgoing radiance back toward the camera along -Z.
+    const float ahead = FogScatteringCosine(1.f, -1.f), behind = FogScatteringCosine(-1.f, -1.f);
+    assert(ahead == 1.f && behind == -1.f);
+    assert(FogScatteringCosine(1.000001f, -1.f) == 1.f && FogScatteringCosine(-1.000001f, -1.f) == -1.f);
+    const float peak = 20.f * 30.f * .16f * HenyeyGreenstein(ahead, PrepareFogHG(.95f));
+    assert(FogStorageRadiance(peak) == peak && FogStorageRadiance(peak * 12.f) == 65504.f);
+    assert(FogStorageRadiance(-70000.f) == -65504.f);
+    constexpr int bins = 1 << 17;
+    double worst = 0;
+    for (float g : {-1.f, -.95f, -.85f, -.4f, 0.f, .4f, .76f, .85f, .95f, 1.f})
+    {
+        FogMedium1.z = g;
+        FogMedium0.w = .3f;
+        FogRayleighColor.rgb = .4f; FogMieColor.rgb = .5f;
+        FogMedium1.x = FogMedium1.y = 1.f;
+        Features.x = flags(true, false, false, g);
+        auto off = PrepareFogLightPhase(.125f), offClear = PrepareFogLightPhase(0.f);
+        Features.x = flags(true, false, true, g);
+        auto on = PrepareFogLightPhase(.125f), onClear = PrepareFogLightPhase(0.f);
+        const double t = clamp(g, -.95f, .95f);
+        double energy = 0, mean = 0;
+        for (int i = -1; i <= bins; ++i)
+        {
+            float u = clamp(2.f * (i + .5f) / bins - 1.f, -1.f, 1.f);
+            double ref = (1 - t*t) / (4*pi*std::pow(1 + t*t - 2*t*u, 1.5));
+            float hg = HenyeyGreenstein(u, on.HG);
+            worst = max(worst, abs(hg / ref - 1));
+            if (i >= 0 && i < bins) { energy += hg; mean += u * hg; }
+            float medium = FogLightResponse(u, off, 0.f);
+            assert(abs(medium / ((.4*.0596831*(1 + u*u) + .5*ref) * .125*.3) - 1.) < 2e-6);
+            for (float density : {.025f, .16f})
+            {
+                float old = FogLightResponse(u, offClear, density);
+                assert(old == .0795775f * density);
+                float shaft = FogLightResponse(u, onClear, density);
+                assert(abs(shaft / (density * ref) - 1) < 2e-6);
+                assert(g != 0 || old == shaft);
+                assert(medium == FogLightResponse(u, on, 0.f));
+                assert(abs(FogLightResponse(u, on, density) - (medium + shaft)) < 1e-5);
+            }
+        }
+        assert(abs(energy * (4*pi/bins) - 1) < 1.e-5 && abs(mean * (4*pi/bins) - t) < 1.e-5);
+        if (g != 0) assert((HenyeyGreenstein(ahead, on.HG) > HenyeyGreenstein(behind, on.HG)) == (g > 0));
+    }
+    std::printf("Froxel HG: 10 x %d angles, worst relative error %.3g\n", bins + 2, worst);
+    assert(worst < 2e-6);
+}
+"""
+if __name__ == "__main__":
+    test_fog_phase()

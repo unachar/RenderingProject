@@ -1191,6 +1191,8 @@ void ImGuiManager::DrawProjectSettingsWindow()
         ImGui::SliderInt("タイルサイズ (px)", &advanced.FroxelTileSize, 4, 32);
         ImGui::SliderFloat("フォグ距離", &advanced.FogFar, 10.0f, 500.0f, "%.0f m");
         ImGui::SliderFloat("散乱の強さ", &advanced.FogScattering, 0.0f, 4.0f, "%.2f");
+        ImGui::Checkbox("光芒に大気の Mie g を適用", &advanced.FogAnisotropicShafts);
+        ImGui::SetItemTooltip("ライトのボリューム密度による光芒のみ。Mie g が正なら光源方向、負なら反対方向が強くなります。");
         ImGui::SliderFloat("環境光の散乱", &advanced.FogAmbient, 0.0f, 4.0f, "%.2f");
         ImGui::SliderFloat("時間方向の蓄積", &advanced.FogHistoryWeight, 0.0f, 0.97f, "%.2f");
         ImGui::TextDisabled("大気設定と局所フォグを使用。光芒の影はDXR有効時のみ");
@@ -1880,6 +1882,7 @@ bool ImGuiManager::PersistentSettings(ostream* output, const string& key, const 
     field("advanced.FogFar", advanced.FogFar, 5, 2000);
     field("advanced.FogHistoryWeight", advanced.FogHistoryWeight, 0, 0.97);
     field("advanced.FogScattering", advanced.FogScattering, 0, 10);
+    field("advanced.FogAnisotropicShafts", advanced.FogAnisotropicShafts, 0, 1);
     field("advanced.FogAmbient", advanced.FogAmbient, 0, 10);
     field("advanced.AutoExposure", advanced.AutoExposure, 0, 1);
     field("advanced.LocalExposure", advanced.LocalExposure, 0, 1);

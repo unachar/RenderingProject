@@ -52,6 +52,7 @@ class AdvancedEffects final
         float FogHistoryWeight = 0.9f; // 時間方向の蓄積
         float FogScattering = 1.0f;    // 散乱強度（大気設定の光芒強度に乗算）
         float FogAmbient = 1.0f;       // 多重散乱近似（空の環境光）
+        bool FogAnisotropicShafts = false; // ライト固有の光芒にも大気の Mie g を使う（従来は等方）
         // 自動露出
         bool AutoExposure = false;
         float ExposureCompensation = 0.0f; // 露出値（EV）
@@ -694,6 +695,7 @@ class AdvancedEffects final
     static inline XMUINT3 s_FroxelExtent{};
     static inline bool s_MegaLightsFog = false;
     static inline bool s_FogHistoryValid = false, s_ExposureReset = true;
+    static inline float s_PrevShaftG = 0.0f;
     static inline XMFLOAT4X4 s_PrevViewProjection{};
     static inline XMFLOAT3 s_PrevCamera{};
     static inline float s_LastExposureShown = 1.0f;
@@ -1626,6 +1628,14 @@ class AdvancedEffects final
         Camera::GetCameraMatrices(camera, view, projection);
         const XMMATRIX viewProjection = view * projection;
         XMStoreFloat4x4(&constants.InvViewProjection, XMMatrixTranspose(XMMatrixInverse(nullptr, viewProjection)));
+        const auto& air = Atmosphere::GetParameters();
+        const float mieG = std::clamp(air.MieG, -0.95f, 0.95f);
+        const float shaftG = fog && !gasOnly && settings.FogAnisotropicShafts ? mieG : 0.0f;
+        if (shaftG != s_PrevShaftG)
+        {
+            s_FogHistoryValid = false; // 前の位相関数の光芒が残らないようにする。
+            s_PrevShaftG = shaftG;
+        }
         constants.PrevViewProjection = s_FogHistoryValid ? s_PrevViewProjection : XMFLOAT4X4{};
         const float deltaTime = std::clamp(World::GetRawDeltaTime(), 0.0f, 0.25f);
         constants.CameraPosition = {position.x, position.y, position.z, deltaTime};
@@ -1636,7 +1646,6 @@ class AdvancedEffects final
 
         const float nearDistance = FroxelNearDistance();
         const float farDistance = FroxelFarDistance();
-        const auto& air = Atmosphere::GetParameters();
         const auto& fogVolumes = LocalHeightFog::GetVolumes();
         const UINT fogCount =
             gasOnly ? 0u : static_cast<UINT>((std::min)(fogVolumes.size(), static_cast<size_t>(kMaxLocalFog)));
@@ -1648,7 +1657,7 @@ class AdvancedEffects final
         constants.FogMedium0 = {density, (std::max)(0.0f, air.HeightFalloff), (std::max)(0.0f, air.Extinction),
                                 (std::max)(0.0001f, air.DistanceScale)};
         constants.FogMedium1 = {(std::max)(0.0f, air.RayleighStrength), (std::max)(0.0f, air.MieStrength),
-                                std::clamp(air.MieG, -0.95f, 0.95f),
+                                mieG,
                                 (std::max)(0.0f, air.LightShaftStrength) * (std::max)(0.0f, settings.FogScattering)};
         constants.FogRayleighColor = {air.RayleighColor.x, air.RayleighColor.y, air.RayleighColor.z,
                                       (std::max)(0.0f, air.AmbientStrength) * (std::max)(0.0f, settings.FogAmbient)};
@@ -1728,6 +1737,10 @@ class AdvancedEffects final
         if (fog)
         {
             fogFlags |= 1u;
+            if (shaftG != 0.0f)
+            {
+                fogFlags |= 16u; // 光芒の等方位相を Mie の位相で置き換える。
+            }
             if (gasOnly)
             {
                 fogFlags |= 8u;
