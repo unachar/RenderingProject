@@ -15,10 +15,23 @@ bool TryCloudHistoryUv(float2 uv, int2 pixel, out float2 previousUv)
         return false;
     }
 
-    // 雲の代表距離（不透明度で重み付けした距離）の点を、前フレームの画面へ投影する。
-    const float cloudDistance = CloudDepth.Load(int3(pixel, 0)).y;
+    const float2 depths = CloudDepth.Load(int3(pixel, 0));
     const float3 origin = CameraRayOrigin(uv, PPCameraPos.xyz, PPInvViewProjection);
-    const float3 position = origin + ReconstructPostProcessViewRayCommon(uv) * cloudDistance;
+    // 前景までの距離が雲層との高低差より短ければ、どの方向にも雲はない。
+    // 輪郭をまたぐ 3×3 の分散クリップだけでは、以前の雲が手前の物体に残る。
+    // 空の抜けや、ジッターで視線の始点が動く正投影では従来どおり蓄積する。
+    [branch] if (depths.x < CloudTrace.x && depths.y == CloudTrace.x &&
+                 !(CloudTemporal.z > 0.5 && CameraProjectionIsOrthographic(PPInvViewProjection)))
+    {
+        const float2 bounds = CloudHeightBounds();
+        if (depths.x < max(bounds.x - origin.y, origin.y - bounds.y))
+        {
+            return false;
+        }
+    }
+
+    // 雲の代表距離（不透明度で重み付けした距離）の点を、前フレームの画面へ投影する。
+    const float3 position = origin + ReconstructPostProcessViewRayCommon(uv) * depths.y;
     const float4 previousClip = mul(float4(position, 1), CloudPreviousViewProjection);
     if (previousClip.w <= 0.000001)
     {
