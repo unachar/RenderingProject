@@ -743,6 +743,152 @@ float CloudShaftTransmittance(float transmission)
     return contrast == 1 ? transmission : pow(saturate(transmission), contrast);
 }
 
+#ifdef CLOUD_SUN_VOLUME_REGISTER
+// 横方向は別々の太陽光線なので、光学的厚さでなく透過率を補間する。
+// 例：不透明な 1 列（τ=256）が 1% 混ざると exp(-平均τ) は 0.077、平均透過率は 0.99。
+// 高度方向は同じ光線上の積分値なので、従来どおり τ を線形補間してから exp を取る。
+float CloudShaftColumnVisibility(float3 coord)
+{
+    uint w, h, d;
+    CloudSunVolume.GetDimensions(w, h, d);
+    float resolution = CloudSunSampling.x;
+    float2 pixel = clamp(coord.xy * resolution - 0.5, 0, resolution - 1);
+    float2 f = frac(pixel);
+    float2 a = floor(pixel) + 0.5;
+    float2 b = min(a + 1, resolution - 0.5);
+    float z = saturate(coord.z) * CloudSunSampling.y + 0.5;
+    float3 step = rcp(float3(w, h, d));
+    float4 tau;
+    tau.x = CloudSunVolume.SampleLevel(CloudWrap, float3(a.x, a.y, z) * step, 0);
+    tau.y = CloudSunVolume.SampleLevel(CloudWrap, float3(b.x, a.y, z) * step, 0);
+    tau.z = CloudSunVolume.SampleLevel(CloudWrap, float3(a.x, b.y, z) * step, 0);
+    tau.w = CloudSunVolume.SampleLevel(CloudWrap, float3(b.x, b.y, z) * step, 0);
+    float4 t = exp(-tau * (CloudSunDepthScale() * CloudTemporal.w));
+    return lerp(lerp(t.x, t.y, f.x), lerp(t.z, t.w, f.x), f.y);
+}
+
+// 格子の外周では 1 テクセルの投影幅が急増し、雲より大きい四角い影ができる。
+// 形状の元格子（ノイズは 16 周期のオクターブ）を解像できない範囲だけ実密度へ滑らかに戻す。
+float CloudShaftFeatureWidth()
+{
+    if (CloudUsesSimulation())
+    {
+        uint w, h, d;
+        CloudBaseNoise.GetDimensions(w, h, d);
+        return rcp(max(CloudSimulation.z * max(w, d), 1e-6));
+    }
+    float frequency = CloudLayer.z > 0 && CloudLayer.w > 0 ? CloudShape.x : 0;
+    [loop] for (uint i = 1; i < CloudQuality.w; ++i)
+    {
+        CloudLayerParameters layer = GetCloudLayer(i);
+        if (layer.Layer.z > 0 && layer.Layer.w > 0)
+            frequency = max(frequency, layer.Shape.x);
+    }
+    return rcp(max(16 * frequency, 1e-6));
+}
+
+float CloudShaftGridConfidence(float2 uv, float relativeSpacing)
+{
+    // 逆投影 x = u * width / (1 - 2|u|) の微分。両軸の実寸の二乗平均を使う。
+    float2 denominator = max(1 - 2 * abs(uv - 0.5), 1e-5);
+    float2 footprint = relativeSpacing / (denominator * denominator);
+    return CloudSunGridWeight(uv) * (1 - smoothstep(1, 2, sqrt(0.5 * dot(footprint, footprint))));
+}
+
+// 格子が無い低い太陽でも、視線全体を中点の雲影で塗らない。視線を手前からたどり、
+// 必要な区間の光線だけを直接積分する。隣接する 2 点を保持し、直接積分は 1 区間あたり最大 8 本。
+struct CloudShaftPath
+{
+    float3 sun;
+    float top;
+    float3 start;
+    float relativeSpacing;
+    float3 span;
+    uint count;
+    int cell;
+    float2 visibility;
+    float2 active;
+};
+
+CloudShaftPath PrepareCloudShaftPath(float3 start, float3 end, float3 sun, uint budget)
+{
+    CloudShaftPath path = (CloudShaftPath)0;
+    if (CloudTrace.z < 0.5 || CloudTemporal.w <= 0 || CloudQuality.w == 0)
+        return path;
+    path.start = start;
+    path.span = end - start;
+    path.sun = sun;
+    path.count = clamp(budget, 1u, 8u);
+    path.cell = -2;
+    if (CloudSunGridMatches(sun) && CloudSunLight.z > 0 && CloudSunGrid.w > CloudSunGrid.z)
+    {
+        path.top = CloudSunGrid.w;
+        path.relativeSpacing = CloudSunLight.z / (CloudSunSampling.x * CloudShaftFeatureWidth());
+    }
+    else
+    {
+        path.top = CloudHeightBounds().y;
+    }
+    // 長い霧区間の大部分が雲頂より上でも、下側の影に直接積分の予算を使い切る。
+    path.active = float2(0, 1);
+    if (min(start.y, end.y) >= path.top)
+        path.count = 0;
+    else if (max(start.y, end.y) >= path.top)
+    {
+        float crossing = saturate((path.top - start.y) / path.span.y);
+        path.active = start.y < path.top ? float2(0, crossing) : float2(crossing, 1);
+        path.start += path.span * path.active.x;
+        path.span *= path.active.y - path.active.x;
+    }
+    return path;
+}
+
+float CloudShaftTraceVisibility(inout CloudShaftPath path, float3 position, float t)
+{
+    if (path.count == 0)
+        return 1;
+    if (path.sun.y <= 0)
+        return 0;
+    if (position.y >= path.top)
+        return 1;
+    float weight = 0;
+    float grid = 0;
+    [branch] if (path.relativeSpacing > 0)
+    {
+        float3 coord = CloudSunGridCoord(position);
+        weight = CloudShaftGridConfidence(coord.xy, path.relativeSpacing);
+        [branch] if (weight > 0)
+            grid = CloudShaftColumnVisibility(coord);
+        if (weight >= 1)
+            return grid;
+    }
+
+    // t はこの区間の実距離比（単調増加）。格子を再参照して二重にブレンドしない。
+    float u = (t - path.active.x) / max(path.active.y - path.active.x, 1e-7);
+    float q = clamp(u * path.count - 0.5, 0, float(path.count - 1));
+    int cell = min((int)q, max((int)path.count - 2, 0));
+    [branch] if (cell != path.cell)
+    {
+        bool advance = cell == path.cell + 1;
+        if (advance)
+            path.visibility.x = path.visibility.y;
+        [loop] for (int i = advance ? 1 : 0; i < min((int)path.count, 2); ++i)
+        {
+            float3 p = path.count == 1 ? position : path.start + path.span * ((cell + i + 0.5) / path.count);
+            float depth = CloudMarchOpticalDepth(p, path.sun, CloudTrace.x, 2 * CloudSolarRadius);
+            float v = exp(-depth * CloudShape.w * CloudSunDepthScale() * CloudTemporal.w);
+            if (i == 0)
+                path.visibility.x = v;
+            else
+                path.visibility.y = v;
+        }
+        path.cell = cell;
+    }
+    float visibility = lerp(path.visibility.x, path.visibility.y, q - cell);
+    return lerp(visibility, grid, weight);
+}
+#endif
+
 #ifndef CLOUD_MEDIUM_NO_SCENE_LIGHTS
 // 空と同じ Sun エンティティについて、CPU が Index+1 を書き込む。
 int CloudSunIndex()

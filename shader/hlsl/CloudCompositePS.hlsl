@@ -9,10 +9,10 @@ float3 CloudGapScattering(float3 eye, float3 ray, float cloudDistance, float opa
     int sunIndex = CloudSunIndex();
     float strength = AtmosphereColor0.a;
     float3 sun = SafeNormalizeCommon(SkySunDirection.xyz, float3(0, 1, 0));
-    float height = CloudSunGrid.z - eye.y;
+    float height = CloudHeightBounds().x - eye.y;
     [branch] if (CloudQuality.z != 0 || sunIndex < 0 || AtmosphereParams0.x < 0.5 ||
                  strength <= 0 || opacity < 0.001 || height <= 0 || ray.y <= 0 || sun.y <= 0 ||
-                 CloudTemporal.w <= 0 || !CloudSunGridMatches(sun))
+                 CloudTemporal.w <= 0 || CloudTrace.z < 0.5 || CloudQuality.w == 0)
         return 0;
 
     float extent = min(cloudDistance, height / max(ray.y, 0.0001));
@@ -22,26 +22,26 @@ float3 CloudGapScattering(float3 eye, float3 ray, float cloudDistance, float opa
     float start = HeightFogParams4.y;
     if (extent <= start)
         return 0;
-    const int count = (int)CloudSunSampling.z;
+    const int count = max((int)CloudSunSampling.z, 1);
     float stepLength = (extent - start) / count;
     float jitter = frac(52.9829189 * frac(dot(floor(uv * CloudExtent.xy), float2(0.06711056, 0.00583715))));
     float viewT = 1;
     float illuminated = 0;
     float sigma = max(AtmosphereParams1.y, 0);
-    float opticalScale = CloudSunDepthScale() * CloudTemporal.w;
+    CloudShaftPath path = PrepareCloudShaftPath(eye + ray * start, eye + ray * extent, sun, count);
     [loop] for (int i = 0; i < count; ++i)
     {
         float offset = lerp(0.5, frac(jitter + i * 0.618034), CloudLighting.w);
-        float3 coord = CloudSunGridCoord(eye + ray * (start + (i + offset) * stepLength));
-        float fade = CloudSunGridWeight(coord.xy);
-        if (fade <= 0 || viewT < 0.001)
+        if (viewT < 0.001)
             break;
+        float3 samplePos = eye + ray * (start + (i + offset) * stepLength);
+        float visibility = CloudShaftTraceVisibility(path, samplePos, (i + offset) / count);
         float density = AtmosphereDensityCommon(eye + ray * (start + (i + 0.5) * stepLength));
         float mass = density * stepLength * max(AtmosphereParams1.w, 0);
         float tau = sigma * mass;
         float segmentT = exp(-tau);
         float integral = tau < 0.001 ? mass * (1 - 0.5 * tau) : (1 - segmentT) / max(sigma, 1e-8);
-        illuminated += viewT * integral * fade * exp(-CloudReadSunDepth(coord) * opticalScale);
+        illuminated += viewT * integral * visibility;
         viewT *= segmentT;
     }
     // シーンの太陽ライトは地表に届く日射（自動調整では大気による色づきも込み）。雲底より下の空気は

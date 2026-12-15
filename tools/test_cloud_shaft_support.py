@@ -1,0 +1,95 @@
+"""DXC-fold the production cloud-gap integrator with controlled sun columns. No GPU needed."""
+import math
+import os
+from pathlib import Path
+import re
+import struct
+import subprocess
+import tempfile
+
+SHADERS = Path(__file__).resolve().parents[1] / 'shader/hlsl'
+
+PROBE = """
+static uint mode, calls;
+static const uint4 CloudQuality = uint4(64, 8, 0, 1);
+static const float4 CloudLayer = float4(1, 2, 1, 1), CloudShape = 1, CloudExtent = 1;
+static const float4 CloudSunSampling = float4(128, 24, 16, 0), CloudSunLight = 1;
+static const float4 CloudSunGrid = float4(0, 0, 1, 2), CloudLighting = 0;
+static const float4 SkySunDirection = float4(0, 1, 0, 1), CloudTrace = 1;
+static const float4 AtmosphereColor0 = 1, AtmosphereParams0 = 1;
+static const float4 AtmosphereParams1 = float4(0, 0, 0, 1), HeightFogParams4 = 0;
+static const float4 LightColors[1] = {float4(1,1,1,1)};
+static const float CloudSolarRadius = 0.00465;
+static float4 CloudTemporal;
+int CloudSunIndex() { return 0; }
+float3 SafeNormalizeCommon(float3 p, float3 fallback) { return p; }
+float2 CloudHeightBounds() { return CloudLayer.xy; }
+float CloudSunDepthScale() { return 1; }
+float AtmosphereDensityCommon(float3 p) { return 1; }
+float3 AtmosphereSingleScatterFromDensityCommon(float v, float3 dir, float3 sun, float3 light) { return 1; }
+bool CloudSunGridMatches(float3 sun) { return mode >= 3; }
+float CloudShaftFeatureWidth() { return 1; }
+float3 CloudSunGridCoord(float3 p) { return float3((64.5+0.1)/128, (64.5+0.1)/128, 1); }
+float CloudSunGridWeight(float2 uv) { return mode == 3 ? 0 : 1; }
+float CloudReadSunDepth(float3 p) { return 2.56; }
+void dimensions(out uint w, out uint h, out uint d) { w = h = 128; d = 25; }
+// One opaque column contributes 1% of the bilinear footprint.
+float depthAt(float3 p, float level) { return p.x > .51 && p.y > .51 ? 256 : 0; }
+float CloudMarchOpticalDepth(float3 p, float3 sun, float dist, float angle)
+{
+    ++calls;
+    return mode == 1 || (mode == 2 && p.y >= .5) ? 32 : 0;
+}
+"""
+MAIN = """
+RWStructuredBuffer<uint2> Results : register(u0);
+uint2 gap(uint test)
+{
+    mode = test;
+    calls = 0;
+    CloudTemporal = test == 5 ? 0 : 1;
+    float3 v = CloudGapScattering(0, float3(0,1,0), 1, 1, 0);
+    return uint2(asuint(v.x), calls);
+}
+[numthreads(1,1,1)] void main() {
+"""
+
+
+def test_cloud_shaft_support():
+    medium = (SHADERS / 'CloudMedium.hlsli').read_text(encoding='utf-8-sig')
+    composite = (SHADERS / 'CloudCompositePS.hlsl').read_text(encoding='utf-8-sig')
+    begin = composite.index('float3 CloudGapScattering(')
+    gap = composite[begin:composite.index('\n}', begin)+2]
+    helpers = ''
+    if 'float CloudShaftColumnVisibility(' in medium:
+        a = medium.index('float CloudShaftColumnVisibility(')
+        b = medium.index('float CloudShaftFeatureWidth(', a)
+        c = medium.index('float CloudShaftGridConfidence(', b)
+        helpers = medium[a:b] + medium[c:medium.index('\n#endif', c)]
+        helpers = helpers.replace('CloudSunVolume.GetDimensions', 'dimensions')
+        helpers = helpers.replace('CloudSunVolume.SampleLevel(CloudWrap, ', 'depthAt(')
+    # No grid: clear, opaque, half lit. Grid edge: clear. Grid interior: 1% opaque. Disabled.
+    expected = (1, 0, .5, 1, .99, 0)
+    lines = [PROBE, helpers.replace('[loop]', '[unroll(2)]'), gap, MAIN]
+    for i in range(len(expected)):
+        lines.append(f'Results[{i}] = gap({i});')
+    source = '\n'.join(lines + ['}']).replace('[loop]', '[unroll]')
+    with tempfile.TemporaryDirectory() as folder:
+        tmp = Path(folder)
+        shader = tmp / 'probe.hlsl'
+        shader.write_text(source, encoding='utf-8')
+        subprocess.run([os.environ.get('DXC', 'dxc'), '-E', 'main', '-T', 'cs_6_0', '-HV', '2018',
+                        '-WX', '-O3', '-Fo', tmp / 'probe.dxil', '-Fc', tmp / 'probe.ll', shader], check=True)
+        asm = (tmp / 'probe.ll').read_text(encoding='utf-8')
+    stores = re.findall(r'@dx.op.bufferStore.i32\(.*?i32 (\d+), i32 0, i32 (\d+), i32 (\d+),', asm)
+    assert sorted(int(i) for i, _, _ in stores) == list(range(len(expected)))
+    for index, bits, calls in stores:
+        i = int(index)
+        result, = struct.unpack('f', struct.pack('I', int(bits)))
+        assert math.isclose(result, expected[i], abs_tol=5e-6), (i, result, expected[i])
+        assert int(calls) <= (8 if i < 4 else 0), (i, calls)
+    print('PASS: cloud shaft shape, grid edge, missing grid and direct trace budget')
+
+
+if __name__ == '__main__':
+    test_cloud_shaft_support()
