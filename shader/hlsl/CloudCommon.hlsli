@@ -49,6 +49,13 @@ struct CloudOutput
     float2 Depth : SV_Target1; // シーンのレイ距離、不透明度で重み付けした雲のレイ距離。
 };
 
+// 強い逆光で鋭い前方散乱が FP16 を超える場合にも、履歴に Inf を書かない。
+// 位相関数・視線積分・手前の媒質による減衰は FP32 のまま、各描画先への出力時にだけ制限する。
+float4 CloudTargetColor(float4 color)
+{
+    return float4(min(color.rgb, 65504.0), color.a);
+}
+
 // 低食い違い量列（Halton）の 1 次元。時間方向に蓄積するピクセル内のずらしに使う。
 float CloudHalton(uint index, uint base)
 {
@@ -288,11 +295,11 @@ CloudOutput MarchCloudRay(float3 origin, float3 ray, float sceneDistance, float2
     float moonPhase = 0;
     [branch] if (sunLit)
     {
-        sunPhase = CloudPhase(dot(ray, sunDirection), 1.0);
+        sunPhase = CloudDiscPhase(ray, sunDirection);
     }
     [branch] if (moonLit)
     {
-        moonPhase = CloudPhase(dot(ray, moonDirection), 1.0);
+        moonPhase = CloudDiscPhase(ray, moonDirection);
     }
     // ---- 空と地表からの光（レイ 1 本の間は一定）。雲の中での遮りはサンプルごとに掛ける。
     // 夜空の星明かりと大気光の分（大気 LUT は太陽による散乱だけを含む）。

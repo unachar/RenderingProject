@@ -511,15 +511,16 @@ float CloudMarchOpticalDepth(float3 position, float3 towardLight, float nearDist
     return opticalDepth;
 }
 
-float CloudHG(float cosine)
-{
-    float g = CloudLighting.x;
-    return (1 - g * g) / (12.566370614 * pow(max(1 + g * g - 2 * g * cosine, 0.001), 1.5));
-}
+static const float CloudSolarRadius = 0.00465;
+static const float CloudInvFourPi = 0.079577471546;
 
+// 正規化した Henyey-Greenstein。|g| < 1、cosine は視線と光源に向かう方向の内積。
+// 分母を非負の二項に分ける。g と cosine の符号がどちらも負のときも桁落ちしない。
 float CloudHGg(float cosine, float g)
 {
-    return (1 - g * g) / (12.566370614 * pow(max(1 + g * g - 2 * g * cosine, 0.001), 1.5));
+    float difference = g - cosine;
+    float inv = rsqrt(difference * difference + (1 - cosine) * (1 + cosine));
+    return (1 - g * g) * CloudInvFourPi * inv * inv * inv;
 }
 
 // 二重ローブ（前方の銀の縁 + 弱い後方散乱）。設定の g を前方ローブに使う
@@ -531,29 +532,60 @@ float CloudDualPhase(float cosine, float g)
 // Draine (2003) の位相関数。α = 0 で HG、g = 0, α = 1 で Rayleigh になる。
 float CloudDraine(float cosine, float g, float alpha)
 {
-    float g2 = g * g;
-    float hg = (1 - g2) / (12.566370614 * pow(max(1 + g2 - 2 * g * cosine, 0.001), 1.5));
-    return hg * (1 + alpha * cosine * cosine) / (1 + alpha * (1 + 2 * g2) / 3);
+    return CloudHGg(cosine, g) * (1 + alpha * cosine * cosine) / (1 + alpha * (1 + 2 * g * g) / 3);
+}
+
+// 水滴の鋭い前方ローブだけ、光源の円盤で HG を面積平均する。太陽と月は同じ角半径。
+// 旧来の分母の下限 0.001 は 50 µm の水滴で散乱の約 45% を失う。一方、点光源のまま
+// 下限を外すとピークが円盤より狭くなる。光源ごとにレイ上で一度だけ評価する。
+float CloudDiscHG(float chordSquared, float g)
+{
+    float delta = 1 - g;
+    float x = g * chordSquared;
+    float a2 = g * CloudSolarRadius * CloudSolarRadius;
+    float q = delta * delta + x;
+    [branch] if (q >= 64 * a2)
+    {
+        // 円盤が小さく見える範囲：接平面上で平均 HG = HG + (a²/8) ΔHG + O((a²/q)²)。
+        float inv = rsqrt(q);
+        float invQ = inv * inv;
+        float correction = 1 + a2 * invQ * (1.875 * x * invQ - 0.75);
+        return delta * (1 + g) * CloudInvFourPi * inv * invQ * correction;
+    }
+
+    // 中心から約 2° 以内。面積積分を境界積分に変換する。
+    // r を接平面上の位置、s² = δ² + |r|² とすると div(r / (s(s+δ))) = δ/s³。
+    // 円周上の角度 [0, π] を Gauss-Legendre 8 点（余弦と重みを対で展開）で積分。
+    const float4 nodes = float4(0.284167924, 0.734889939, 0.949425384, 0.998055214);
+    const float4 weights = float4(0.181341892, 0.156853323, 0.111190517, 0.050614268);
+    float4 t = nodes * (sqrt(chordSquared) / CloudSolarRadius);
+    float4 nearS = sqrt(q + a2 - 2 * a2 * t);
+    float4 farS = sqrt(q + a2 + 2 * a2 * t);
+    float4 pair = (1 - t) / (nearS * (nearS + delta)) + (1 + t) / (farS * (farS + delta));
+    return (1 + g) * (2 * CloudInvFourPi) * dot(weights, pair);
 }
 
 // 水滴による Mie 散乱の近似：HG の前方ピークと Draine の本体の混合（Jendersie & d'Eon 2023, Eq. 3）。
-// anisotropyScale は多重散乱のオクターブで異方性を弱めるための倍率。
-float CloudMiePhase(float cosine, float anisotropyScale)
+float CloudDiscPhase(float3 ray, float3 towardLight, float anisotropyScale = 1)
 {
-    return lerp(CloudHGg(cosine, CloudOptics.x * anisotropyScale),
-                CloudDraine(cosine, CloudOptics.y * anisotropyScale, CloudOptics.z), CloudOptics.w);
-}
-
-float CloudPhase(float cosine, float anisotropyScale)
-{
+    float cosine = clamp(dot(ray, towardLight), -1, 1);
     [branch] if (CloudUsesSimulation())
     {
-        return CloudMiePhase(cosine, anisotropyScale);
+        // 単位方向間の弦長の二乗。光源のそばでは 2*(1-dot) の桁落ちを避ける。
+        float3 separation = ray - towardLight;
+        float peak = CloudDiscHG(dot(separation, separation), CloudOptics.x * anisotropyScale);
+        float body = CloudDraine(cosine, CloudOptics.y * anisotropyScale, CloudOptics.z);
+        return lerp(peak, body, CloudOptics.w);
     }
     return CloudDualPhase(cosine, CloudLighting.x * anisotropyScale);
 }
 
-static const float CloudSolarRadius = 0.00465;
+// 余弦だけを渡す既存の検証シェーダー用。
+float CloudPhase(float cosine, float anisotropyScale)
+{
+    float mu = clamp(cosine, -1, 1);
+    return CloudDiscPhase(float3(sqrt((1 - mu) * (1 + mu)), 0, mu), float3(0, 0, 1), anisotropyScale);
+}
 
 float CloudSunDepthScale()
 {

@@ -3,5 +3,7 @@
 
 CloudOutput main(PSInputPostProcess input)
 {
-    return MarchCloud(input.TexCoord, input.Position.xy, true);
+    CloudOutput output = MarchCloud(input.TexCoord, input.Position.xy, true);
+    output.Color = CloudTargetColor(output.Color);
+    return output;
 }

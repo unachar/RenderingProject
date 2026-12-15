@@ -65,7 +65,7 @@ float4 ApplyMediaInFrontOfCloud(float4 cloud, float2 uv, float cloudDistance, bo
     }
     float4 result = ApplyMediaInFrontOfCloudRay(cloud, origin, viewDir, cloudDistance, background);
     result.rgb += CloudGapScattering(origin, viewDir, cloudDistance, saturate(1 - cloud.a), uv);
-    return result;
+    return CloudTargetColor(result);
 }
 
 float4 ReconstructCloud(PSInputPostProcess input, float distance, out float cloudDistance)
