@@ -21,6 +21,10 @@ static const float4 AtmosphereParams1 = float4(0, 0, 0, 1), HeightFogParams4 = 0
 static const float4 LightColors[1] = {float4(1,1,1,1)};
 static const float CloudSolarRadius = 0.00465;
 static float4 CloudTemporal;
+static const float4 HeightFogParams0 = 0;
+static const uint4 FroxelExtent = uint4(1,1,4,0);
+float SliceToDistance(float slice) { return slice; }
+float HeightFogOpticalDepth(float h0, float h1, float distance) { return 0; }
 int CloudSunIndex() { return 0; }
 float3 SafeNormalizeCommon(float3 p, float3 fallback) { return p; }
 float2 CloudHeightBounds() { return CloudLayer.xy; }
@@ -45,11 +49,24 @@ MAIN = """
 RWStructuredBuffer<uint2> Results : register(u0);
 uint2 gap(uint test)
 {
-    mode = test;
+    mode = test >= 6 ? 2 : test;
     calls = 0;
     CloudTemporal = test == 5 ? 0 : 1;
-    float3 v = CloudGapScattering(0, float3(0,1,0), 1, 1, 0);
-    return uint2(asuint(v.x), calls);
+    float3 ray = float3(0,1,0);
+    float v;
+    if (test == 6)
+        v = HeightFogCloudVisibility(0, ray, 1, ray, 1);
+    else if (test == 7)
+        v = FroxelCloudVisibility(0, ray * .27, ray, .27, ray, .27);
+    else if (test == 8)
+    {
+        // First in-cloud sample of a long path: do not waste all anchors above the cloud.
+        CloudShaftPath path = PrepareCloudShaftPath(0, ray * 20, ray, 16);
+        v = CloudShaftTraceVisibility(path, ray * .1, .005);
+    }
+    else
+        v = CloudGapScattering(0, ray, 1, 1, 0).x;
+    return uint2(asuint(v), calls);
 }
 [numthreads(1,1,1)] void main() {
 """
@@ -57,20 +74,25 @@ uint2 gap(uint test)
 
 def test_cloud_shaft_support():
     medium = (SHADERS / 'CloudMedium.hlsli').read_text(encoding='utf-8-sig')
-    composite = (SHADERS / 'CloudCompositePS.hlsl').read_text(encoding='utf-8-sig')
-    begin = composite.index('float3 CloudGapScattering(')
-    gap = composite[begin:composite.index('\n}', begin)+2]
-    helpers = ''
-    if 'float CloudShaftColumnVisibility(' in medium:
-        a = medium.index('float CloudShaftColumnVisibility(')
-        b = medium.index('float CloudShaftFeatureWidth(', a)
-        c = medium.index('float CloudShaftGridConfidence(', b)
-        helpers = medium[a:b] + medium[c:medium.index('\n#endif', c)]
-        helpers = helpers.replace('CloudSunVolume.GetDimensions', 'dimensions')
-        helpers = helpers.replace('CloudSunVolume.SampleLevel(CloudWrap, ', 'depthAt(')
+    def function(file, signature):
+        src = (SHADERS / file).read_text(encoding='utf-8-sig')
+        start = src.index(signature)
+        return src[start:src.index('\n}', start) + 2]
+
+    gap = function('CloudCompositePS.hlsl', 'float3 CloudGapScattering(')
+    fog = function('HeightFogSky.hlsli', 'float HeightFogCloudVisibility(')
+    froxel = function('AdvancedEffectsCS.hlsl', 'float FroxelCloudVisibility(')
+    a = medium.index('float CloudShaftColumnVisibility(')
+    b = medium.index('float CloudShaftFeatureWidth(', a)
+    c = medium.index('float CloudShaftGridConfidence(', b)
+    helpers = medium[a:b] + medium[c:medium.index('\n#endif', c)]
+    helpers = helpers.replace('CloudSunVolume.GetDimensions', 'dimensions')
+    helpers = helpers.replace('CloudSunVolume.SampleLevel(CloudWrap, ', 'depthAt(')
     # No grid: clear, opaque, half lit. Grid edge: clear. Grid interior: 1% opaque. Disabled.
-    expected = (1, 0, .5, 1, .99, 0)
-    lines = [PROBE, helpers.replace('[loop]', '[unroll(2)]'), gap, MAIN]
+    # Fog: 6 of 8 quadratic intervals are lit. Froxel: 2 of 4 jittered samples are lit.
+    expected = (1, 0, .5, 1, .99, 0, (6/8)**2, .5, 1)
+    budgets = (8, 8, 8, 8, 0, 0, 8, 4, 2)
+    lines = [PROBE, helpers.replace('[loop]', '[unroll(2)]'), gap, fog, froxel, MAIN]
     for i in range(len(expected)):
         lines.append(f'Results[{i}] = gap({i});')
     source = '\n'.join(lines + ['}']).replace('[loop]', '[unroll]')
@@ -87,7 +109,7 @@ def test_cloud_shaft_support():
         i = int(index)
         result, = struct.unpack('f', struct.pack('I', int(bits)))
         assert math.isclose(result, expected[i], abs_tol=5e-6), (i, result, expected[i])
-        assert int(calls) <= (8 if i < 4 else 0), (i, calls)
+        assert int(calls) == budgets[i], (i, calls)
     print('PASS: cloud shaft shape, grid edge, missing grid and direct trace budget')
 
 

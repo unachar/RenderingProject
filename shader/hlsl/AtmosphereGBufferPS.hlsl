@@ -389,7 +389,7 @@ float3 IntegrateVolumeLightRay(float3 rayOrigin, float3 rayDirection, float maxD
 
 float3 RayMarchAtmosphereViewFixed(float3 worldPos, Texture2DArray<float> shadowMap,
                                    SamplerComparisonState shadowSampler, float4x4 lightViewProjection,
-                                   float4 shadowMapParams, float cloudFallback)
+                                   float4 shadowMapParams)
 {
     [branch] if (AtmosphereParams0.x < 0.5f || AtmosphereColor0.a <= 0.0001f || AtmosphereParams0.w <= 0.0001f)
     {
@@ -422,6 +422,8 @@ float3 RayMarchAtmosphereViewFixed(float3 worldPos, Texture2DArray<float> shadow
     float3 sampleStep = viewDir * stepLength;
     float3 samplePos = cameraPos + sampleStep * 0.5f;
 
+    float3 sun = SafeNormalizeCommon(SkySunDirection.xyz, float3(0, 1, 0));
+    CloudShaftPath path = PrepareCloudShaftPath(cameraPos, cameraPos + viewDir * viewDistance, sun, stepCount);
     float cachedShadowVisibility[5];
     [unroll] for (int cacheIndex = 0; cacheIndex < 5; ++cacheIndex)
     {
@@ -460,7 +462,7 @@ float3 RayMarchAtmosphereViewFixed(float3 worldPos, Texture2DArray<float> shadow
         float cloudSunVisibility = 1.0f;
         [branch] if (cloudShafts)
         {
-            cloudSunVisibility = CloudShaftSampleVisibility(samplePos, cloudFallback);
+            cloudSunVisibility = CloudShaftTraceVisibility(path, samplePos, (stepIndex + 0.5) / stepCount);
         }
 
         [loop] for (int instanceIndex = 0; instanceIndex < count; ++instanceIndex)
@@ -681,7 +683,7 @@ struct HeightFogRayResult
 
 HeightFogRayResult IntegrateHeightFogRay(float3 cameraPos, float3 viewDir, float startDistance, float endDistance,
                                          float2 pixel, Texture2DArray<float> shadowMap,
-                                         SamplerComparisonState shadowSampler, float cloudFallback)
+                                         SamplerComparisonState shadowSampler)
 {
     HeightFogRayResult result;
     result.Scattering = float3(0.0f, 0.0f, 0.0f);
@@ -713,6 +715,8 @@ HeightFogRayResult IntegrateHeightFogRay(float3 cameraPos, float3 viewDir, float
                               ? max(32, (int)CloudSunSampling.z) : 32;
     float3 marchStart = cameraPos + viewDir * startDistance;
     float marchDistance = clamp(max(HeightFogParams2.x, 1.0f) - startDistance, 0.0f, endDistance - startDistance);
+    CloudShaftPath path = PrepareCloudShaftPath(marchStart, marchStart + viewDir * marchDistance,
+                                               lighting.TowardSun, stepCount);
     float jitter = frac(52.9829189f * frac(dot(pixel, float2(0.06711056f, 0.00583715f))) + LensParams1.y * 0.618034f);
     float transmittance = 1.0f;
     float3 scattering = float3(0.0f, 0.0f, 0.0f);
@@ -741,7 +745,7 @@ HeightFogRayResult IntegrateHeightFogRay(float3 cameraPos, float3 viewDir, float
                                         LightViewProjections[sunIndex], sunShadowParams, sunShadowLayer, sunHasShadow,
                                         sunMultiLevel, shadowMap, shadowSampler);
             // 霧の自己遮蔽：サンプルより太陽側にある霧が太陽光を弱める（濃い霧の中ほど暗く、光芒が柔らかくなる）。
-            sunResponse = CloudShaftSampleVisibility(samplePos, cloudFallback) * HeightFogSunResponse(lighting.SunPhases,
+            sunResponse = CloudShaftTraceVisibility(path, samplePos, sampleT) * HeightFogSunResponse(lighting.SunPhases,
                                                HeightFogLightOpticalDepth(samplePos, lighting.TowardSun),
                                                sceneVisibility);
         }
@@ -788,11 +792,8 @@ float4 main(PSInputPostProcess input) : SV_Target
     // フロクセルフォグが有効なら、その積分範囲（手前）は高さフォグを重ねない。
     bool froxelFog = HeightFogParams4.y > 0.0f;
     float fogStart = min(background ? HeightFogParams4.z : HeightFogParams4.y, fogDistance);
-    // 光芒のレイ（大気は 100、高さフォグは光芒の距離まで）で共有する、格子外の雲の遮光。
-    float shaftDistance = min(fogDistance, max(HeightFogParams2.x, 100.0f));
-    float cloudFallback = CloudShaftRayFallback(cameraPos, cameraPos + fogDir * shaftDistance);
     HeightFogRayResult heightFog = IntegrateHeightFogRay(cameraPos, fogDir, fogStart, fogDistance, input.Position.xy,
-                                                         ShadowMapTexture, ShadowSampler, cloudFallback);
+                                                         ShadowMapTexture, ShadowSampler);
 
     // 物理的な空には大気の散乱と消散がすでに含まれるため、DeferredLightingPS は空のピクセルに
     // 高さフォグだけを重ねる（従来の演出用の光芒・局所フォグは空に適用していなかった）。
@@ -812,8 +813,7 @@ float4 main(PSInputPostProcess input) : SV_Target
     }
 
     float3 scatter =
-        RayMarchAtmosphereViewFixed(rayEnd, ShadowMapTexture, ShadowSampler, LightViewProjection, ShadowMapParams,
-                                    cloudFallback);
+        RayMarchAtmosphereViewFixed(rayEnd, ShadowMapTexture, ShadowSampler, LightViewProjection, ShadowMapParams);
 
     LocalFogRayResult localFog = IntegrateLocalFogRay(rayEnd);
 

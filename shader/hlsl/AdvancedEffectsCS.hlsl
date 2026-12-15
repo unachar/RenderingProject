@@ -494,31 +494,24 @@ float3 MegaLightsFogScattering(uint3 id, float3 position, float3 viewToCamera, F
 // 1. フロクセルへの注入：媒質と照明をフロクセルごとに計算し、時間方向へ再投影する。
 // ---------------------------------------------------------------------------------------------
 // 透過率は非線形なので、フロクセルの中心にある雲影を奥行き全体に引き伸ばさず、
-// 実距離で層化した各点の透過率を平均する。格子外では中央の光線を直接積分する。
+// 格子端をまたいでも積分区間とサンプル位置は変えない。格子の信頼度は各光線で判定する。
 float FroxelCloudVisibility(uint3 id, float3 position, float3 ray, float distance, float3 sun, float jitter)
 {
     if (sun.y <= 0)
         return 0;
     float nearZ = id.z == 0 ? 0 : SliceToDistance(id.z);
     float farZ = SliceToDistance(id.z + 1);
-    if (CloudSunGridMatches(sun))
+    uint count = clamp((uint)ceil(CloudSunSampling.z / FroxelExtent.z), 1u, 12u);
+    CloudShaftPath path = PrepareCloudShaftPath(position + ray * (nearZ - distance),
+                                               position + ray * (farZ - distance), sun, count);
+    float transmission = 0;
+    [loop] for (uint i = 0; i < count; ++i)
     {
-        float3 start = CloudSunGridCoord(position + ray * (nearZ - distance));
-        float3 end = CloudSunGridCoord(position + ray * (farZ - distance));
-        if (min(CloudSunGridWeight(start.xy), CloudSunGridWeight(end.xy)) >= 1)
-        {
-            uint count = clamp((uint)ceil(CloudSunSampling.z / FroxelExtent.z), 1u, 12u);
-            float transmission = 0;
-            [loop] for (uint i = 0; i < count; ++i)
-            {
-                float t = lerp(nearZ, farZ, (i + jitter) / count);
-                float3 coord = CloudSunGridCoord(position + ray * (t - distance));
-                transmission += exp(-CloudReadSunDepth(coord) * CloudSunDepthScale() * CloudTemporal.w);
-            }
-            return transmission / count;
-        }
+        float u = (i + jitter) / count;
+        float t = lerp(nearZ, farZ, u);
+        transmission += CloudShaftTraceVisibility(path, position + ray * (t - distance), u);
     }
-    return CloudShaftTransmittance(CloudLightTransmittance(position, sun, 2 * CloudSolarRadius));
+    return transmission / count;
 }
 
 [numthreads(8, 8, 1)] void FogInject(uint3 id : SV_DispatchThreadID) {

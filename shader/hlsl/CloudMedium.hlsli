@@ -818,7 +818,8 @@ CloudShaftPath PrepareCloudShaftPath(float3 start, float3 end, float3 sun, uint 
     path.start = start;
     path.span = end - start;
     path.sun = sun;
-    path.count = clamp(budget, 1u, 8u);
+    // 8 点以下の短い積分ではジッター後の位置をそのまま使う。長い区間だけ 8 点を補間する。
+    path.count = budget <= 8 ? 1u : 8u;
     path.cell = -2;
     if (CloudSunGridMatches(sun) && CloudSunLight.z > 0 && CloudSunGrid.w > CloudSunGrid.z)
     {
@@ -867,7 +868,7 @@ float CloudShaftTraceVisibility(inout CloudShaftPath path, float3 position, floa
     float u = (t - path.active.x) / max(path.active.y - path.active.x, 1e-7);
     float q = clamp(u * path.count - 0.5, 0, float(path.count - 1));
     int cell = min((int)q, max((int)path.count - 2, 0));
-    [branch] if (cell != path.cell)
+    [branch] if (path.count == 1 || cell != path.cell)
     {
         bool advance = cell == path.cell + 1;
         if (advance)
@@ -908,53 +909,6 @@ float CloudShaftSunVisibility(float3 position)
     float3 towardSun = SafeNormalizeCommon(SkySunDirection.xyz, float3(0, 1, 0));
     return towardSun.y > 0 ? CloudShaftTransmittance(CloudLightTransmittance(position, towardSun, 2 * CloudSolarRadius)) : 0.0;
 }
-
-#ifdef CLOUD_SUN_VOLUME_REGISTER
-// 光芒のレイマーチの各サンプル用。遮光格子の光学的厚さだけを読み、光マーチはしない。
-// gridWeight が 1 未満なら格子の外周か外側なので、呼び出し側で CloudShaftRayFallback の値と混ぜる。
-float CloudShaftGridVisibility(float3 position, bool gridMatches, out float gridWeight)
-{
-    bool aboveClouds = position.y >= CloudSunGrid.w; // 雲頂より上には雲の影が落ちない。
-    float3 coord = CloudSunGridCoord(position);
-    gridWeight = gridMatches ? (aboveClouds ? 1.0 : CloudSunGridWeight(coord.xy)) : 0.0;
-    float tau = gridMatches && !aboveClouds ? CloudReadSunDepth(coord) : 0.0;
-    return CloudShaftTransmittance(exp(-tau * CloudSunDepthScale()));
-}
-
-// 格子の外（低い太陽、格子の外周）で使う遮光を、レイの区間ごとに 1 回だけ光マーチで求める。
-// 区間の両端が格子の内側なら、格子は凸なので区間全体が格子内にあり光マーチしない。
-// 侵食込みの光マーチは重いので、光芒の各ステップでは格子だけを読む。
-float CloudShaftRayFallback(float3 start, float3 end)
-{
-    if (CloudTrace.z < 0.5 || CloudTemporal.w <= 0.0 || CloudSunIndex() < 0)
-    {
-        return 1.0;
-    }
-    float3 towardSun = SafeNormalizeCommon(SkySunDirection.xyz, float3(0, 1, 0));
-    bool gridMatches = CloudSunGridMatches(towardSun);
-    float startWeight, endWeight;
-    CloudShaftGridVisibility(start, gridMatches, startWeight);
-    CloudShaftGridVisibility(end, gridMatches, endWeight);
-    float fallback = 1.0;
-    [branch] if (min(startWeight, endWeight) < 1.0)
-    {
-        fallback = CloudShaftSunVisibility(0.5 * (start + end));
-    }
-    return fallback;
-}
-
-// 光芒のレイの各サンプルでの雲の遮光（CloudShaftSunVisibility の格子版）。
-float CloudShaftSampleVisibility(float3 position, float fallback)
-{
-    float3 towardSun = SafeNormalizeCommon(SkySunDirection.xyz, float3(0, 1, 0));
-    float enabled = CloudTrace.z > 0.5 && CloudTemporal.w > 0.0 && CloudSunIndex() >= 0 ? 1.0 : 0.0;
-    float gridWeight;
-    float visibility = CloudShaftGridVisibility(position, CloudSunGridMatches(towardSun), gridWeight);
-    // 地平線より下の太陽は惑星が遮る。
-    visibility = lerp(fallback, visibility, gridWeight) * (towardSun.y > 0 ? 1.0 : 0.0);
-    return lerp(1.0, visibility, enabled);
-}
-#endif
 
 float CloudSunVisibility(float3 position)
 {

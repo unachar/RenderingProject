@@ -77,43 +77,33 @@ HeightFogRayLighting HeightFogPrepareRayLighting(float3 cameraPos, float3 viewDi
 }
 
 // 雲の手前の霧に落ちる影。各区間の寄与は消散の解析積分で重み付けする。
-// 格子の端を越える場合だけ、外側の影を代表点からの光マーチで補う。
+// 格子の外も同じ区間ごとに実際の太陽光路を評価する。
 float HeightFogCloudVisibility(float3 start, float3 ray, float lengthToEnd, float3 sun, float segmentT)
 {
     if (CloudTrace.z < 0.5 || CloudTemporal.w <= 0)
         return 1;
-    float3 representative = start + ray * (min(lengthToEnd, 2000.0) * 0.5);
-    const bool useGrid = CloudSunGridMatches(sun) && segmentT <= 0.99999;
-    // 格子を使えない場合は全区間を代表点の光マーチで近似する（outside = 1、正規化 1）。
+    if (sun.y <= 0)
+        return 0;
+    const int count = CloudSunGridMatches(sun) ? max(8, (int)CloudSunSampling.z / 2) : 8;
+    CloudShaftPath path = PrepareCloudShaftPath(start, start + ray * lengthToEnd, sun, count);
+    float originHeight = start.y - HeightFogParams0.z;
     float lit = 0;
-    float outside = 1;
-    float normalization = 1;
-    [branch] if (useGrid)
+    float previous = 0;
+    float viewT = 1;
+    [loop] for (int i = 0; i < count; ++i)
     {
-        int count = max(8, (int)CloudSunSampling.z / 2);
-        float originHeight = start.y - HeightFogParams0.z;
-        float previous = 0;
-        float viewT = 1;
-        outside = 0;
-        normalization = max(1 - segmentT, 1e-5);
-        [loop] for (int i = 0; i < count; ++i)
-        {
-            float t = (float)(i + 1) / count;
-            float distance = lengthToEnd * t * t;
-            float nextT = exp(-HeightFogOpticalDepth(originHeight, originHeight + ray.y * distance, distance));
-            float3 coord = CloudSunGridCoord(start + ray * (0.5 * (previous + distance)));
-            float grid = CloudSunGridWeight(coord.xy);
-            float weight = max(viewT - nextT, 0);
-            outside += weight * (1 - grid);
-            lit += weight * grid * exp(-CloudReadSunDepth(coord) * CloudSunDepthScale() * CloudTemporal.w);
-            previous = distance;
-            viewT = nextT;
-        }
+        float t = (float)(i + 1) / count;
+        float next = t * t;
+        float distance = lengthToEnd * next;
+        float nextT = exp(-HeightFogOpticalDepth(originHeight, originHeight + ray.y * distance, distance));
+        float weight = segmentT > 0.99999 ? next - previous : max(viewT - nextT, 0);
+        float center = 0.5 * (previous + next);
+        if (weight > 0)
+            lit += weight * CloudShaftTraceVisibility(path, start + ray * (center * lengthToEnd), center);
+        previous = next;
+        viewT = nextT;
     }
-    // 光マーチは重いので呼び出し箇所を 1 つにまとめる。
-    [branch] if (outside > 0)
-        lit += outside * CloudShaftSunVisibility(representative);
-    return saturate(lit / normalization);
+    return saturate(lit / (segmentT > 0.99999 ? 1 : 1 - segmentT));
 }
 
 // シーンの影を追わない区間でも、太陽方向の雲の厚さは区間全体で評価する。
