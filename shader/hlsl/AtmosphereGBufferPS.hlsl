@@ -141,6 +141,16 @@ float3 EvaluateAtmosphereLight(float3 viewToCamera, float sampleDensity, float3 
     return result;
 }
 
+// 平行光源の入射方向と散乱位相はレイ上で一定。密度と遮光だけサンプルごとに掛ける。
+// 通常の光源解決に定数の種別 0 と単位密度・単位可視性を渡して係数の二重管理を避ける。
+float3 DirectionalPhaseResponse(float3 viewToCamera, float4 direction, float4 extra, float4 color)
+{
+    float3 toLight;
+    float attenuation, volume;
+    ResolveSingleLightCommon(0.0f, direction, 0.0f, extra, toLight, attenuation, volume);
+    return EvaluateAtmosphereLight(viewToCamera, 1.0f, toLight, attenuation, volume, color, 0.0f, 1.0f);
+}
+
 bool IntersectRaySphereSegment(float3 rayOrigin, float3 rayDirection, float maxDistance, float3 sphereCenter,
                                float sphereRadius, out float segmentStart, out float segmentEnd)
 {
@@ -397,7 +407,8 @@ float3 RayMarchAtmosphereViewFixed(float3 worldPos, Texture2DArray<float> shadow
 
     float viewDistance = min(rawViewDistance, 100.0f);
     int stepCount = GetAtmosphereStepCount(viewDistance);
-    bool cloudShafts = CloudTrace.z > 0.5 && CloudTemporal.w > 0 && CloudSunIndex() >= 0;
+    int skySunIndex = CloudSunIndex();
+    bool cloudShafts = CloudTrace.z > 0.5 && CloudTemporal.w > 0 && skySunIndex >= 0;
     if (cloudShafts)
         stepCount = max(stepCount, (int)ceil(CloudSunSampling.z * saturate(viewDistance / 100.0)));
     float3 viewDir = viewDelta / rawViewDistance;
@@ -418,6 +429,26 @@ float3 RayMarchAtmosphereViewFixed(float3 worldPos, Texture2DArray<float> shadow
     }
 
     float legacyShadowVisibility = 1.0f;
+
+    // 保持するのは 1 灯だけ。太陽が未指定なら、リストの先頭が平行光源のときだけ使う。
+    int phaseIndex = -1;
+    float3 directionalResponse = 0.0f;
+    [branch] if (count > 0)
+    {
+        int candidate = skySunIndex >= 0 ? skySunIndex : (int)VolumetricLightIndices[0];
+        if (LightPositionTypes[candidate].w == 0.0f && LightFlags[candidate].z >= 0.5f &&
+            LightFlags[candidate].w < 0.5f)
+        {
+            phaseIndex = candidate;
+            directionalResponse = DirectionalPhaseResponse(viewToCamera, LightDirections[candidate],
+                                                            LightExtras[candidate], LightColors[candidate]);
+        }
+    }
+    else if (LightPositionType.w == 0.0f)
+    {
+        phaseIndex = 0;
+        directionalResponse = DirectionalPhaseResponse(viewToCamera, LightDirection, LightExtra, LightColor);
+    }
 
     [loop] for (int stepIndex = 0; stepIndex < stepCount; ++stepIndex)
     {
@@ -467,11 +498,19 @@ float3 RayMarchAtmosphereViewFixed(float3 worldPos, Texture2DArray<float> shadow
             }
 
             float visibility = cachedShadowVisibility[instanceIndex];
-            if (cloudShafts && lightIndex == CloudSunIndex())
+            if (cloudShafts && lightIndex == skySunIndex)
                 visibility *= cloudSunVisibility;
-            stepScatter +=
-                EvaluateAtmosphereLight(viewToCamera, sampleDensity, singleDir, singleAttenuation, singleVolume,
-                                        LightColors[lightIndex], LightPositionTypes[lightIndex], visibility);
+            // 影の更新後に判定。減衰が 0 なら通常光と光芒（減衰の平方根）の両方が 0。
+            [branch] if (lightIndex == phaseIndex)
+            {
+                stepScatter += directionalResponse * sampleDensity * visibility;
+            }
+            else if (singleAttenuation > 0.0f)
+            {
+                stepScatter +=
+                    EvaluateAtmosphereLight(viewToCamera, sampleDensity, singleDir, singleAttenuation, singleVolume,
+                                            LightColors[lightIndex], LightPositionTypes[lightIndex], visibility);
+            }
         }
 
         if (count <= 0 && (int)round(LightPositionType.w) != 3)
@@ -489,8 +528,15 @@ float3 RayMarchAtmosphereViewFixed(float3 worldPos, Texture2DArray<float> shadow
                                             shadowMapParams, 0.0f, true, false, shadowMap, shadowSampler);
             }
 
-            stepScatter += EvaluateAtmosphereLight(viewToCamera, sampleDensity, singleDir, singleAttenuation,
-                                                   singleVolume, LightColor, LightPositionType, legacyShadowVisibility);
+            [branch] if (phaseIndex >= 0)
+            {
+                stepScatter += directionalResponse * sampleDensity * legacyShadowVisibility;
+            }
+            else if (singleAttenuation > 0.0f)
+            {
+                stepScatter += EvaluateAtmosphereLight(viewToCamera, sampleDensity, singleDir, singleAttenuation,
+                                                       singleVolume, LightColor, LightPositionType, legacyShadowVisibility);
+            }
         }
 
         float tau = max(AtmosphereParams1.y, 0.0f) * sampleDensity * scaledStep;

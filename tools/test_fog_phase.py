@@ -40,6 +40,7 @@ def test_fog_phase():
         subprocess.run([work / "probe.exe"], cwd=work, check=True)
         dxc = os.environ.get("DXC") or shutil.which("dxc")
         if dxc:
+            check_directional(dxc, work)
             for source, entry, model, lang, defines in (
                 ("AdvancedEffectsCS", "FogInject", "cs_6_5", "2021", []),
                 ("AtmosphereGBufferPS", "main", "ps_6_0", "2018", []),
@@ -47,6 +48,50 @@ def test_fog_phase():
             ):
                 subprocess.run([dxc, "-T", model, "-E", entry, "-HV", lang, "-O3", "-Zpc", *defines,
                                 "-Fo", work / "shader.dxil", HLSL / (source + ".hlsl")], check=True)
+
+
+def check_directional(dxc, work):
+    """Constant-fold the shipping light resolver and response against the unhoisted equation."""
+    ps = (HLSL / "AtmosphereGBufferPS.hlsl").read_text(encoding="utf-8-sig")
+    common = (HLSL / "common.hlsl").read_text(encoding="utf-8-sig")
+    functions = []
+    for text, name in ((common, "SafeNormalizeCommon"), (common, "RayleighPhaseCommon"),
+                       (common, "HenyeyGreensteinCommon"), (common, "ResolveSingleLightCommon"),
+                       (ps, "EvaluateAtmosphereLight"), (ps, "DirectionalPhaseResponse")):
+        functions.append(re.search(r"^(?:float3?|void) " + name + r"\([^;{]+\)\s*\{.*?\n}", text, re.M | re.S)[0])
+    probe = work / "directional.hlsl"
+    probe.write_text(r"""
+#include "StageLighting.hlsli"
+static const float4 AtmosphereParams0 = float4(1, .3, .7, .1);
+static const float4 AtmosphereParams1 = float4(0, 1, .76, .35);
+static const float4 AtmosphereColor0 = float4(.4, .6, .8, 1);
+static const float4 AtmosphereColor1 = float4(1, .5, .25, 1);
+""" + "\n".join(functions) + r"""
+RWTexture2D<uint> Result;
+[numthreads(1, 1, 1)] void Check() {
+    uint errors = 0;
+    float4 color = float4(.5, 1, 2, 3);
+    float3 view = float3(0, 0, -1);
+    [unroll] for (int i = -1; i <= 1; ++i) {
+        float4 direction = float4(i == 0, 0, i, 10);
+        float4 extra = float4(1, .6, i < 0 ? -2.5 : 1.5, 0);
+        float3 phase = DirectionalPhaseResponse(view, direction, extra, color);
+        float3 dir; float attenuation, volume;
+        ResolveSingleLightCommon(0, direction, 0, extra, dir, attenuation, volume);
+        [unroll] for (int j = 0; j < 4; ++j) {
+            float density = .017 * (4 - j), visibility = j / 3.f;
+            float3 ref = EvaluateAtmosphereLight(view, density, dir, attenuation, volume, color, 0, visibility);
+            errors += any(abs(phase * density * visibility - ref) > 1e-6 * max(ref, 1e-6));
+        }
+    }
+    Result[uint2(0, 0)] = errors;
+}
+""", encoding="utf-8")
+    asm = work / "directional.ll"
+    subprocess.run([dxc, "-T", "cs_6_0", "-E", "Check", "-O3", "-I", HLSL,
+                    "-Fo", work / "probe.dxil", "-Fc", asm, probe], check=True)
+    store = next(row for row in asm.read_text().splitlines() if "call void @dx.op.textureStore" in row)
+    assert "i32 undef, i32 0," in store, store
 
 
 PROBE = r"""
