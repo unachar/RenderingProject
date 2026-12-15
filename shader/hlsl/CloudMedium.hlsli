@@ -832,9 +832,8 @@ CloudShaftPath PrepareCloudShaftPath(float3 start, float3 end, float3 sun, uint 
     }
     // 長い霧区間の大部分が雲頂より上でも、下側の影に直接積分の予算を使い切る。
     path.active = float2(0, 1);
-    if (min(start.y, end.y) >= path.top)
-        path.count = 0;
-    else if (max(start.y, end.y) >= path.top)
+    // 全区間が雲頂より上でも無効化しない。地平線下の太陽は惑星で遮られる。
+    if (min(start.y, end.y) < path.top && max(start.y, end.y) >= path.top)
     {
         float crossing = saturate((path.top - start.y) / path.span.y);
         path.active = start.y < path.top ? float2(0, crossing) : float2(crossing, 1);

@@ -64,6 +64,13 @@ uint2 gap(uint test)
         CloudShaftPath path = PrepareCloudShaftPath(0, ray * 20, ray, 16);
         v = CloudShaftTraceVisibility(path, ray * .1, .005);
     }
+    else if (test >= 9)
+    {
+        // Above the cloud top, disabled shadows are neutral; an enabled sun below the horizon is occluded.
+        CloudTemporal = test == 10 ? 0 : 1;
+        CloudShaftPath path = PrepareCloudShaftPath(ray * 4, ray * 4, test == 11 ? ray : -ray, 16);
+        v = CloudShaftTraceVisibility(path, ray * 4, .5);
+    }
     else
         v = CloudGapScattering(0, ray, 1, 1, 0).x;
     return uint2(asuint(v), calls);
@@ -90,8 +97,8 @@ def test_cloud_shaft_support():
     helpers = helpers.replace('CloudSunVolume.SampleLevel(CloudWrap, ', 'depthAt(')
     # No grid: clear, opaque, half lit. Grid edge: clear. Grid interior: 1% opaque. Disabled.
     # Fog: 6 of 8 quadratic intervals are lit. Froxel: 2 of 4 jittered samples are lit.
-    expected = (1, 0, .5, 1, .99, 0, (6/8)**2, .5, 1)
-    budgets = (8, 8, 8, 8, 0, 0, 8, 4, 2)
+    expected = (1, 0, .5, 1, .99, 0, (6/8)**2, .5, 1, 0, 1, 1)
+    budgets = (8, 8, 8, 8, 0, 0, 8, 4, 2, 0, 0, 0)
     lines = [PROBE, helpers.replace('[loop]', '[unroll(2)]'), gap, fog, froxel, MAIN]
     for i in range(len(expected)):
         lines.append(f'Results[{i}] = gap({i});')
