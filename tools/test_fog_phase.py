@@ -41,8 +41,10 @@ def test_fog_phase():
         dxc = os.environ.get("DXC") or shutil.which("dxc")
         if dxc:
             check_directional(dxc, work)
+            check_composite_storage(dxc, work, shader)
             for source, entry, model, lang, defines in (
                 ("AdvancedEffectsCS", "FogInject", "cs_6_5", "2021", []),
+                ("AdvancedEffectsCS", "Composite", "cs_6_5", "2021", []),
                 ("AtmosphereGBufferPS", "main", "ps_6_0", "2018", []),
                 ("AtmosphereGBufferPS", "main", "ps_6_5", "2021", ["-DSHADER_RAYTRACING=1"]),
             ):
@@ -89,6 +91,60 @@ RWTexture2D<uint> Result;
 """, encoding="utf-8")
     asm = work / "directional.ll"
     subprocess.run([dxc, "-T", "cs_6_0", "-E", "Check", "-O3", "-I", HLSL,
+                    "-Fo", work / "probe.dxil", "-Fc", asm, probe], check=True)
+    store = next(row for row in asm.read_text().splitlines() if "call void @dx.op.textureStore" in row)
+    assert "i32 undef, i32 0," in store, store
+
+
+def check_composite_storage(dxc, work, shader):
+    """Exercise the shipping composite entry with deterministic texture/sample inputs."""
+    storage = re.search(r"^float3 FogStorageRadiance\(.*?\n}", shader, re.M | re.S)[0]
+    entry = re.search(r"^\[numthreads\([^)]*\)\] void Composite\(.*?\n}", shader, re.M | re.S)[0]
+    probe = work / "composite.hlsl"
+    probe.write_text(r"""
+static const uint4 Extent = uint4(1, 1, 0, 0);
+static const float4 FogDepth = float4(0, 100, 0, 0);
+static const float4 CloudQuality = float4(0, 0, 1, 0);
+static const float4 CameraPosition = 0;
+static const float4x4 InvViewProjection = (float4x4)0;
+static uint4 Features;
+static float4 SceneColor[1], PostAOut[1], integratedFog;
+static float SceneDepth[1];
+Texture2D<float2> ResolvedCloudDepth;
+Texture2D<float4> ResolvedCloud;
+SamplerState LinearClamp;
+float3 WorldFromDepth(float2 uv, float depth) { return 0.0f; }
+float3 CameraRayOrigin(float2 uv, float3 position, float4x4 inverseViewProjection) { return 0.0f; }
+float Hash(uint value) { return 0.5f; }
+float4 SampleIntegratedFog(float2 uv, float dist) { return integratedFog; }
+""" + storage + "\n" + entry.replace("id.xy]", "id.x]") + r"""
+RWTexture2D<uint> Result;
+[numthreads(1, 1, 1)] void CheckComposite() {
+    // Already representable integrated fog plus an emissive scene crosses the half-float bound.
+    SceneDepth[0] = 0.0f;
+    Features.x = 1u | 16u;
+    SceneColor[0] = float4(64, -64, 64, 0.375);
+    integratedFog = float4(65504, -65504, 127, 1);
+    Composite(0);
+    uint errors = any(PostAOut[0] != float4(65504, -65504, 191, 0.375));
+    // A legacy fog sum inside the representable range must not be altered, even for negative RGB.
+    Features.x = 1u;
+    integratedFog = float4(127, -127, 8, 0.5);
+    Composite(0);
+    errors += any(PostAOut[0] != float4(159, -159, 40, 0.375));
+    // No fog and visual sky exclusions are exact copies before UAV conversion.
+    SceneColor[0] = float4(70000, -70000, 64, 0.375);
+    Features.x = 0;
+    Composite(0);
+    errors += any(PostAOut[0] != SceneColor[0]);
+    Features.x = 1u | 2u;
+    Composite(0);
+    errors += any(PostAOut[0] != SceneColor[0]);
+    Result[uint2(0, 0)] = errors;
+}
+""", encoding="utf-8")
+    asm = work / "composite.ll"
+    subprocess.run([dxc, "-T", "cs_6_0", "-E", "CheckComposite", "-O3",
                     "-Fo", work / "probe.dxil", "-Fc", asm, probe], check=True)
     store = next(row for row in asm.read_text().splitlines() if "call void @dx.op.textureStore" in row)
     assert "i32 undef, i32 0," in store, store

@@ -760,7 +760,8 @@ float4 SampleIntegratedFog(float2 uv, float dist)
                 fog.rgb += max(front.a - fog.a, 0) * cloud.rgb;
             }
         }
-        color.rgb = color.rgb * fog.a + fog.rgb;
+        // 個別に収まるシーン色とフォグも、足すと PostA の FP16 範囲を超えうる。
+        color.rgb = FogStorageRadiance(color.rgb * fog.a + fog.rgb);
     }
     PostAOut[id.xy] = color;
 }
