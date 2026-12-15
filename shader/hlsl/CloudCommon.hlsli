@@ -366,6 +366,8 @@ CloudOutput MarchCloudRay(float3 origin, float3 ray, float sceneDistance, float2
         const float fineStep = intervalLength / float(sampleCount);
         uint sampleIndex = 0;
         uint skipped = 0;
+        uint cachedIndex = sampleCount;
+        float cachedDensity = 0;
         bool fine = !allowSkipping;
         uint emptyRun = 0;
         [loop] while (sampleIndex < sampleCount)
@@ -373,11 +375,19 @@ CloudOutput MarchCloudRay(float3 origin, float3 ray, float sceneDistance, float2
             float distance = intervalStart + (float(sampleIndex) + offset) * fineStep;
             float3 position = origin + ray * distance;
             CloudSampleFootprint = CloudFootprintAtDistance(pixelSpread, distance);
+            // 単層は粗探索の上限と詳細を一度で求める。複数層では微小な密度も合算してから判定する。
+            const bool probe = !fine && CloudQuality.z != 3;
+            const bool detail = !probe || CloudQuality.w <= 1;
+            float2 densities = cachedDensity;
+            [branch] if (sampleIndex != cachedIndex)
+            {
+                densities = CloudDensityPair(position, detail, probe && detail);
+            }
             if (!fine)
             {
-                // 粗い探索
+                // ステップ数表示は従来どおり、探索と積分の論理ステップを数える。
                 ++steps;
-                if (CloudDensityLod(position, false) < 0.00001 && CloudQuality.z != 3)
+                if (densities.x < kCloudViewDensityThreshold && CloudQuality.z != 3)
                 {
                     // 次の探索点が区間外なら、戻る機会がないので残りを順に調べる。
                     if (sampleIndex + 4 >= sampleCount)
@@ -393,16 +403,22 @@ CloudOutput MarchCloudRay(float3 origin, float3 ray, float sceneDistance, float2
                 // 実際に飛ばした 3 点だけを戻す。細かい探索から切り替えた直後は再評価しない。
                 fine = true;
                 emptyRun = 0;
-                if (skipped != 0)
+                if (skipped != 0 || !detail)
                 {
+                    // 戻る距離は最大 3 点で、再び粗探索へ移る前（連続 6 点）に必ず同じ点へ戻る。
+                    if (detail)
+                    {
+                        cachedIndex = sampleIndex;
+                        cachedDensity = densities.y;
+                    }
                     sampleIndex -= skipped;
                     skipped = 0;
                     continue;
                 }
             }
             ++steps;
-            float density = CloudDensity(position);
-            if (density < 0.00001 && CloudQuality.z != 3)
+            float density = densities.y;
+            if (density < kCloudViewDensityThreshold && CloudQuality.z != 3)
             {
                 // 連続して空なら粗い探索へ戻る
                 if (++emptyRun >= 6 && allowSkipping)

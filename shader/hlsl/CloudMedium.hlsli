@@ -134,9 +134,12 @@ float CloudSimulationEdge(float extinction, float edgeExtinction, float billow, 
     return edgeExtinction * saturate((coverage - threshold) / softness);
 }
 
+// 視線の粗探索と細かい積分で共用する判定値。粗探索の命中は浸食前の上限で決める。
+static const float kCloudViewDensityThreshold = 0.00001;
+
 // 雲解像モデルの体積消散係数 σ_ext [1/m]（CloudBaseNoise のスロットに束縛される）。
 // CloudShape.w（m / ワールド単位）を掛けると、ワールド単位あたりの消散係数になる。
-float CloudSimulationExtinction(float3 worldPosition, CloudLayerParameters layer, bool detail)
+float2 CloudSimulationDensityPair(float3 worldPosition, CloudLayerParameters layer, bool detail, bool probe)
 {
     if (worldPosition.y <= layer.Layer.x || worldPosition.y >= layer.Layer.y)
     {
@@ -174,8 +177,16 @@ float CloudSimulationExtinction(float3 worldPosition, CloudLayerParameters layer
     }
     // detail = false（空白の探索・遠い光のサンプル）は、こぶの中心（最も削らない）として扱う。
     // こうすると、詳細ありで雲になる場所は必ず詳細なしでも雲になり、空白の読み飛ばしで縁を取りこぼさない。
-    float billow = detail ? CloudSimulationBillows(worldPosition, layer) : 1;
-    return CloudSimulationEdge(extinction, edgeExtinction, billow, erosion);
+    float upper = CloudSimulationEdge(extinction, edgeExtinction, 1, erosion);
+    [branch] if (!detail || (probe && upper < kCloudViewDensityThreshold))
+        return upper;
+    float billow = CloudSimulationBillows(worldPosition, layer);
+    return float2(upper, CloudSimulationEdge(extinction, edgeExtinction, billow, erosion));
+}
+
+float CloudSimulationExtinction(float3 worldPosition, CloudLayerParameters layer, bool detail)
+{
+    return CloudSimulationDensityPair(worldPosition, layer, detail, false).y;
 }
 
 CloudLayerParameters GetCloudLayer(uint index)
@@ -345,11 +356,12 @@ float CloudSolidNoise(float3 p)
 }
 
 // detail = false は空白の探索に使う。浸食は輪郭を削るだけなので、基本形状は密度の上限になる。
-float CloudLayerDensityLod(float3 worldPosition, CloudLayerParameters layer, uint index, bool detail)
+// x: 基本形状（上限）、y: 要求精度の密度。単層の probe に限り、空なら詳細を読まずに返す。
+float2 CloudLayerDensityPair(float3 worldPosition, CloudLayerParameters layer, uint index, bool detail, bool probe)
 {
     [branch] if (CloudUsesSimulation())
     {
-        return index == 0 && layer.Layer.z > 0 ? CloudSimulationExtinction(worldPosition, layer, detail) : 0;
+        return index == 0 && layer.Layer.z > 0 ? CloudSimulationDensityPair(worldPosition, layer, detail, probe) : 0;
     }
     if (layer.Layer.z <= 0 || layer.Layer.w <= 0)
     {
@@ -403,9 +415,10 @@ float CloudLayerDensityLod(float3 worldPosition, CloudLayerParameters layer, uin
     // 対流の強弱で雲頂の高さを変え、薄い縁ほど早く丸める。
     float crown = smoothstep(0.48, 0.96, height) * saturate(0.95 - warpA);
     float coverageShape = shape * gradient * (1.0 - crown * (1.0 - shape));
-    if (!detail)
+    float upper = saturate(coverageShape) * layer.Layer.w;
+    [branch] if (!detail || (probe && upper < kCloudViewDensityThreshold))
     {
-        return saturate(coverageShape) * layer.Layer.w;
+        return upper;
     }
     // 細部ノイズは上向きの対流とワープによる渦を伴い、輪郭が沸き立つように変化する。
     float3 detailUv = worldPosition * layer.Shape.y + noiseOffset;
@@ -426,7 +439,13 @@ float CloudLayerDensityLod(float3 worldPosition, CloudLayerParameters layer, uin
     detailNoise = lerp(0.5, detailNoise, CloudNoiseVisibility(layer.Shape.y, 32.0));
     // 下側は細かく（ちぎれた雲底）、上側はふくらんだ（反転した）詳細で浸食する
     float detailModifier = lerp(detailNoise, 1.0 - detailNoise, saturate(height * 3.5));
-    return saturate(coverageShape - detailModifier * layer.Shape.z * (1.0 - coverageShape)) * layer.Layer.w;
+    float density = saturate(coverageShape - detailModifier * layer.Shape.z * (1.0 - coverageShape)) * layer.Layer.w;
+    return float2(upper, density);
+}
+
+float CloudLayerDensityLod(float3 worldPosition, CloudLayerParameters layer, uint index, bool detail)
+{
+    return CloudLayerDensityPair(worldPosition, layer, index, detail, false).y;
 }
 
 float CloudLayerDensity(float3 worldPosition, CloudLayerParameters layer, uint index)
@@ -434,32 +453,28 @@ float CloudLayerDensity(float3 worldPosition, CloudLayerParameters layer, uint i
     return CloudLayerDensityLod(worldPosition, layer, index, true);
 }
 
-float CloudDensity(float3 worldPosition)
+float2 CloudDensityPair(float3 worldPosition, bool detail, bool probe)
 {
-    float density = CloudLayerDensity(worldPosition, GetCloudLayer(0), 0);
+    float2 density = CloudLayerDensityPair(worldPosition, GetCloudLayer(0), 0, detail, probe);
     [branch] if (CloudQuality.w <= 1)
     {
         return density;
     }
     [loop] for (uint index = 1; index < CloudQuality.w; ++index)
     {
-        density += CloudLayerDensity(worldPosition, GetCloudLayer(index), index);
+        density += CloudLayerDensityPair(worldPosition, GetCloudLayer(index), index, detail, false);
     }
     return density;
 }
 
 float CloudDensityLod(float3 worldPosition, bool detail)
 {
-    float density = CloudLayerDensityLod(worldPosition, GetCloudLayer(0), 0, detail);
-    [branch] if (CloudQuality.w <= 1)
-    {
-        return density;
-    }
-    [loop] for (uint index = 1; index < CloudQuality.w; ++index)
-    {
-        density += CloudLayerDensityLod(worldPosition, GetCloudLayer(index), index, detail);
-    }
-    return density;
+    return CloudDensityPair(worldPosition, detail, false).y;
+}
+
+float CloudDensity(float3 worldPosition)
+{
+    return CloudDensityLod(worldPosition, true);
 }
 
 // 月光、低い太陽、光学的厚さの格子外の直接積分。雲層の隙間にはステップを使わず、
