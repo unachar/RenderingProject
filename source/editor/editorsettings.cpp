@@ -1195,7 +1195,7 @@ void ImGuiManager::DrawProjectSettingsWindow()
         ImGui::SetItemTooltip("ライトのボリューム密度による光芒のみ。Mie g が正なら光源方向、負なら反対方向が強くなります。");
         ImGui::SliderFloat("環境光の散乱", &advanced.FogAmbient, 0.0f, 4.0f, "%.2f");
         ImGui::SliderFloat("時間方向の蓄積", &advanced.FogHistoryWeight, 0.0f, 0.97f, "%.2f");
-        ImGui::TextDisabled("大気設定と局所フォグを使用。光芒の影はDXR有効時のみ");
+        ImGui::TextDisabled("光芒の影：平行光源は DXR またはシャドウマップ、局所光源は DXR のみ");
         ImGui::EndDisabled();
 
         ImGui::BeginDisabled(giMode == 0);

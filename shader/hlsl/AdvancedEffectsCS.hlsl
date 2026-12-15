@@ -1,4 +1,6 @@
-#include "StageLighting.hlsli"
+#define SHADER_FROXEL_SHADOW
+#include "common.hlsl"
+#undef SHADER_FROXEL_SHADOW
 // =============================================================================================
 // 高度な画面効果（AdvancedEffectsCS.hlsl）
 // フロクセルのボリュームフォグ（注入・積分・合成）、ヒストグラムによる自動露出、
@@ -11,7 +13,6 @@
 #include "CloudMedium.hlsli"
 Texture2D<float4> ResolvedCloud : register(t34);
 Texture2D<float2> ResolvedCloudDepth : register(t35);
-#include "CameraProjection.hlsli"
 
 cbuffer AdvancedConstants : register(b0)
 {
@@ -55,7 +56,7 @@ struct FogLight
     float4 DirectionRange; // xyz = 方向（平行光源は光源方向、スポットは前方）、w = 範囲
     float4 Color;          // rgb * 強度、w = ボリューム密度
     float4 Extras;         // 内側の cos、外側の cos、影の有効フラグ、選択された太陽
-    float4 IesProfile;
+    float4 IesProfile; // xy = IES、z = 平行光源の LightParams 添字 + 1（マップなしは 0）
 };
 
 Texture2D<float4> IesProfileTextures[512] : register(t0, space5);
@@ -72,7 +73,11 @@ Texture2D<float4> PostA : register(t6);
 Texture2D<float4> PostB : register(t7);
 // 気体場の凝縮物（水滴・氷晶）の消散係数 σ_ext [1/m]。gasvolumetexture.cpp がセルごとに書く。
 Texture3D<float> GasExtinction : register(t8);
+Texture2DArray<float> FogShadowMap : register(t9);
+SamplerComparisonState FogShadowSampler : register(s2);
+#ifndef FOG_NO_RAY_QUERY
 RaytracingAccelerationStructure ShadowScene : register(t10);
+#endif
 StructuredBuffer<FogLight> FogLights : register(t11);
 
 RWTexture3D<float4> FroxelOut : register(u0);
@@ -223,23 +228,95 @@ float3 FogStorageRadiance(float3 radiance)
     return clamp(radiance, -65504.0f, 65504.0f);
 }
 
-float TraceVisibility(float3 origin, float3 direction, float dist)
+// FogIntegrate が積算する各区間のジッター位置で遮蔽を評価する。画面上の終点の影は使わない。
+// 霧は時間・空間方向に再構成されるので、1 レベルにつき線形 PCF を 1 回、境界でも最大 2 回。
+float FroxelDirectionalVisibility(float3 position, uint slot)
 {
-    if (FogMieColor.w < 0.5f)
+    if (slot == 0 || slot > MAX_SHADER_LIGHTS || slot > (uint)LightCount.x)
     {
         return 1;
     }
-    RayDesc ray;
-    ray.Origin = origin;
-    ray.Direction = direction;
-    ray.TMin = 0.02f;
-    ray.TMax = max(dist, 0.03f);
-    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> query;
-    query.TraceRayInline(ShadowScene, RAY_FLAG_NONE, 0x01, ray);
-    while (query.Proceed())
+    uint index = slot - 1;
+    float4 shadow = LightShadowData[index];
+    if (shadow.x < 0)
     {
+        return 1;
     }
-    return query.CommittedStatus() == COMMITTED_NOTHING ? 1 : 0;
+
+    bool multi = shadow.w < 0;
+    bool virtualMap = multi && VirtualShadowGlobal.x < 1.5f;
+    int levels = multi ? min((int)VirtualShadowGlobal.y, 4) : 1;
+    float fine = 1;
+    float weight = 0;
+    bool hasFine = false;
+    [loop] for (int level = 0; level < levels; ++level)
+    {
+        float4 clip = multi ? mul(float4(position, 1), VirtualShadowViewProjections[level])
+                            : mul(float4(position, 1), LightViewProjections[index]);
+        if (clip.w <= 1e-6f || any(abs(clip.xy) > clip.w) || clip.z < 0 || clip.z > clip.w)
+        {
+            continue;
+        }
+        float3 ndc = clip.xyz / clip.w;
+        float2 uv = ndc.xy * float2(0.5f, -0.5f) + 0.5f;
+        float2 mapUv = uv;
+        float4 params = multi ? VirtualShadowParams[level] : shadow;
+        float bias = max(params.z, params.w);
+        if (virtualMap)
+        {
+            bool resident;
+            int2 page;
+            mapUv = VirtualShadowMapUvCommon(level, uv, resident, page);
+            if (!resident)
+            {
+                continue; // 粗いレベルへ。未割当ページや隣の物理タイルを読まない。
+            }
+            bias *= 1.0f + level * 0.45f;
+        }
+        float visibility = FogShadowMap.SampleCmpLevelZero(FogShadowSampler, float3(mapUv, params.x), ndc.z - bias);
+        if (hasFine)
+        {
+            return lerp(visibility, fine, weight);
+        }
+        if (level == levels - 1)
+        {
+            return visibility;
+        }
+        weight = virtualMap ? VirtualShadowLevelInteriorCommon(level, uv, position)
+                            : CascadedShadowLevelInteriorCommon(level, uv, position);
+        if (weight >= 0.999f)
+        {
+            return visibility;
+        }
+        fine = visibility;
+        hasFine = true;
+    }
+    return fine;
+}
+
+float TraceVisibility(float3 origin, float3 direction, float dist, uint directionalSlot = 0)
+{
+#ifndef FOG_NO_RAY_QUERY
+    [branch] if (FogMieColor.w >= 0.5f)
+    {
+        RayDesc ray;
+        ray.Origin = origin;
+        ray.Direction = direction;
+        ray.TMin = 0.02f;
+        ray.TMax = max(dist, 0.03f);
+        RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> query;
+        query.TraceRayInline(ShadowScene, RAY_FLAG_NONE, 0x01, ray);
+        while (query.Proceed())
+        {
+        }
+        return query.CommittedStatus() == COMMITTED_NOTHING ? 1 : 0;
+    }
+#endif
+    [branch] if (directionalSlot != 0)
+    {
+        return FroxelDirectionalVisibility(origin, directionalSlot);
+    }
+    return 1;
 }
 
 // ワールド位置の媒質：rgb = ローカルフォグの入射散乱による発光、a = 消散（1/m）。
@@ -523,7 +600,7 @@ float FroxelCloudVisibility(uint3 id, float3 position, float3 ray, float distanc
             SampleIesProfile(light.IesProfile, light.DirectionRange.xyz, position - light.PositionType.xyz);
         // 空と同じ太陽（選択された平行光源）だけが高さフォグを照らす（大気パスと同じ）。
         bool heightFogSun = type == 0 && light.Extras.w > 0.5f && heightFogExtinction > 0.0f;
-        if (all(response * incident < 0.0000001f) && gasResponse <= 0 && !heightFogSun)
+        if (gasResponse <= 0 && !heightFogSun && (FogMedium1.w <= 0 || all(response * incident < 0.0000001f)))
         {
             continue;
         }
@@ -531,7 +608,8 @@ float FroxelCloudVisibility(uint3 id, float3 position, float3 ray, float distanc
         bool castShadow = light.Extras.z > 0.5f;
         if (castShadow && (type == 0 || shadowedLocal < 4))
         {
-            visibility = TraceVisibility(position, toLight, type == 0 ? 200.0f : lightDistance - 0.05f);
+            visibility = TraceVisibility(position, toLight, type == 0 ? 200.0f : lightDistance - 0.05f,
+                                         type == 0 ? (uint)light.IesProfile.z : 0u);
             shadowedLocal += type == 0 ? 0 : 1;
         }
         // シーンの影と雲の透過率を分け、霧の多重散乱にも遮光済みの入射光を渡す。

@@ -249,13 +249,18 @@ struct Light
 
 #endif
 
-#if defined(SHADER_3D) || defined(SHADER_POSTPROCESS)
+#if defined(SHADER_3D) || defined(SHADER_POSTPROCESS) || defined(SHADER_FROXEL_SHADOW)
 
 #define MAX_SHADER_LIGHTS 160
 #define LIGHT_TILE_SIZE 16
 #define MAX_LIGHTS_PER_TILE 8
 
+// FogInject は同じライト CB の影の範囲だけを参照する。b1 は MegaLights が使用中。
+#ifdef SHADER_FROXEL_SHADOW
+cbuffer LightParams : register(b3)
+#else
 cbuffer LightParams : register(b1)
+#endif
 {
     float4 LightDirection;
     float4 LightColor;
@@ -276,6 +281,7 @@ cbuffer LightParams : register(b1)
     float4 VirtualShadowGlobal;
     float4 ShadowRuntimeGlobal;
     float4 ShadowDebugGlobal;
+#ifndef SHADER_FROXEL_SHADOW
     float4 DistanceFieldData0[16];
     float4 DistanceFieldData1[16];
     float4 DistanceFieldGlobal;
@@ -313,7 +319,10 @@ cbuffer LightParams : register(b1)
                              // z: 遠景の大気のかすみの距離スケール（ワールド → m、0 = 無効）, w: 空の光の倍率
     float4 HeightFogParams3; // x: 密度のむら（0..1）, y: 1 / むらの大きさ [1/m], zw: 風で流したノイズのオフセット [格子]
     float4 HeightFogParams4; // x: 多重散乱の強さ, y: フロクセルが積分した先の距離（物体）, z: 同（空）。0 = フロクセル無効
+#endif
 };
+
+#ifndef SHADER_FROXEL_SHADOW
 #define RP_HAS_TEXTURE_SAMPLING_PARAMS 1
 
 StructuredBuffer<uint> LightTileIndices : register(t11);
@@ -373,6 +382,7 @@ uint LightTileBaseCommon(float2 pixelPosition)
         min((uint2)max(pixelPosition, float2(0.0f, 0.0f)) / LIGHT_TILE_SIZE, uint2(tileCountX - 1u, tileCountY - 1u));
     return (tile.y * tileCountX + tile.x) * MAX_LIGHTS_PER_TILE;
 }
+#endif
 
 uint VirtualShadowResidencyRowCommon(int level, int row)
 {
@@ -438,6 +448,9 @@ float CascadedShadowLevelInteriorCommon(int level, float2 shadowUv, float3 world
     return smoothstep(0.0f, overlapUv, min(edgeDistance.x, edgeDistance.y));
 }
 
+#endif
+
+#if defined(SHADER_3D) || defined(SHADER_POSTPROCESS)
 float ShadowWorldFilterScaleCommon(int level)
 {
     float finestWorldTexel = max(VirtualShadowPageOrigins[0].w, 0.000001f);

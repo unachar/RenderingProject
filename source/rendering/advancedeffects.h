@@ -35,6 +35,7 @@
 #include "texturemanager.h"
 #include <algorithm>
 #include <cmath>
+#include <memory>
 #include "persistentpsocache.h"
 #include "heightfogconstants.h"
 
@@ -170,7 +171,7 @@ class AdvancedEffects final
         ranges[5].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 5, 31);
         // 15：大気 LUT の空の表示（散乱・透過率）。高さフォグの空の光（t0、t1 space12）
         ranges[6].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 2, 0, 12);
-        CD3DX12_ROOT_PARAMETER parameters[16];
+        CD3DX12_ROOT_PARAMETER parameters[17];
         parameters[0].InitAsConstantBufferView(0);
         parameters[1].InitAsDescriptorTable(1, &ranges[0]);
         parameters[2].InitAsDescriptorTable(1, &ranges[1]);
@@ -187,11 +188,16 @@ class AdvancedEffects final
         parameters[13].InitAsDescriptorTable(1, &ranges[5]);
         parameters[14].InitAsConstantBufferView(9);
         parameters[15].InitAsDescriptorTable(1, &ranges[6]);
-        CD3DX12_STATIC_SAMPLER_DESC samplers[3] = {
+        parameters[16].InitAsConstantBufferView(3); // シーンの LightParams（b1 は MegaLights）
+        CD3DX12_STATIC_SAMPLER_DESC samplers[4] = {
             CD3DX12_STATIC_SAMPLER_DESC(0, D3D12_FILTER_MIN_MAG_MIP_LINEAR, D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
                                         D3D12_TEXTURE_ADDRESS_MODE_CLAMP, D3D12_TEXTURE_ADDRESS_MODE_CLAMP),
             CD3DX12_STATIC_SAMPLER_DESC(1, D3D12_FILTER_MIN_MAG_MIP_POINT, D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
                                         D3D12_TEXTURE_ADDRESS_MODE_CLAMP, D3D12_TEXTURE_ADDRESS_MODE_CLAMP),
+            CD3DX12_STATIC_SAMPLER_DESC(2, D3D12_FILTER_COMPARISON_MIN_MAG_LINEAR_MIP_POINT,
+                                        D3D12_TEXTURE_ADDRESS_MODE_BORDER, D3D12_TEXTURE_ADDRESS_MODE_BORDER,
+                                        D3D12_TEXTURE_ADDRESS_MODE_BORDER, 0.0f, 1,
+                                        D3D12_COMPARISON_FUNC_LESS_EQUAL, D3D12_STATIC_BORDER_COLOR_OPAQUE_WHITE),
             CD3DX12_STATIC_SAMPLER_DESC(3, D3D12_FILTER_MIN_MAG_MIP_LINEAR, D3D12_TEXTURE_ADDRESS_MODE_WRAP,
                                         D3D12_TEXTURE_ADDRESS_MODE_WRAP, D3D12_TEXTURE_ADDRESS_MODE_WRAP)};
         const CD3DX12_ROOT_SIGNATURE_DESC root(_countof(parameters), parameters, _countof(samplers), samplers);
@@ -217,11 +223,15 @@ class AdvancedEffects final
                        {"Resolve", &s_Resolve},
                        {"DepthOfField", &s_DepthOfField}};
 
+        // 動的分岐だけでは FogInject の DXIL に RayQuery (DXR 1.1) の要件が残る。
+        const D3D_SHADER_MACRO rasterFog[] = {{"FOG_NO_RAY_QUERY", "1"}, {nullptr, nullptr}};
         for (const auto& entry : entries)
         {
             blob.Reset();
             errors.Reset();
-            if (FAILED(D3DCompileFromFile(L"shader/hlsl/AdvancedEffectsCS.hlsl", nullptr,
+            const bool noRayQuery = entry.Pipeline == std::addressof(s_FogInject) && !Raytracing::IsAvailable();
+            const auto* macros = noRayQuery ? rasterFog : nullptr;
+            if (FAILED(D3DCompileFromFile(L"shader/hlsl/AdvancedEffectsCS.hlsl", macros,
                                           D3D_COMPILE_STANDARD_FILE_INCLUDE, entry.Entry, "cs_6_5",
                                           D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &blob, &errors)))
             {
@@ -430,9 +440,19 @@ class AdvancedEffects final
         {
             GasVolumeTexture::Upload(s_Device.Get(), commands);
         }
-        const UINT lightCount = fog ? UploadLights(slot) : 0u;
+        // 既存の TLAS を優先。DXR 用補助マップは不透明キャスターを含まないので流用しない。
+        const D3D12_GPU_VIRTUAL_ADDRESS tlas = fog ? Raytracing::GetSceneAddress() : 0;
+        const auto lightCB = fog ? LightingResources::GetCurrentLightConstantBufferAddress() : 0;
+        ID3D12Resource* shadowMap = lightCB && !tlas && !Raytracing::UsesRaytracedShadows()
+                                       ? LightingResources::GetShadowMapResource() : nullptr;
+        bool useShadowMap = false;
+        const UINT lightCount = fog ? UploadLights(slot, shadowMap ? &useShadowMap : nullptr) : 0u;
+        if (!useShadowMap)
+        {
+            shadowMap = nullptr;
+        }
         UploadConstants(slot, lightCount, fog, gasOnly, exposure, motionBlur, dof);
-        WriteDescriptors(slot, scene, depth, velocity ? velocity : depth, current);
+        WriteDescriptors(slot, scene, depth, velocity ? velocity : depth, current, shadowMap);
 
         ID3D12DescriptorHeap* heaps[] = {s_Heap.Get()};
         commands->SetDescriptorHeaps(1, heaps);
@@ -468,7 +488,6 @@ class AdvancedEffects final
             14, cloudConstants ? cloudConstants
                                : s_Constants->GetGPUVirtualAddress() + slot * kConstantStride + kDisabledCloudOffset);
         const D3D12_GPU_VIRTUAL_ADDRESS lights = s_Lights->GetGPUVirtualAddress() + slot * kLightStride;
-        const D3D12_GPU_VIRTUAL_ADDRESS tlas = Raytracing::GetSceneAddress();
         // FogMieColor.w（影を利用可能）が立っている場合だけ TLAS スロットを読む。
         commands->SetComputeRootShaderResourceView(3, tlas ? tlas : lights);
         commands->SetComputeRootShaderResourceView(4, lights);
@@ -481,10 +500,20 @@ class AdvancedEffects final
         if (fog)
         {
             ID3D12Resource* froxel = s_Froxels[current].Get();
+            commands->SetComputeRootConstantBufferView(
+                16, lightCB ? lightCB : s_Constants->GetGPUVirtualAddress() + slot * kConstantStride);
+            if (shadowMap)
+            {
+                Barrier(commands, shadowMap, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, kRead);
+            }
             Barrier(commands, froxel, kRead, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             commands->SetPipelineState(s_FogInject.Get());
             commands->Dispatch((s_FroxelExtent.x + 7) / 8, (s_FroxelExtent.y + 7) / 8, s_FroxelExtent.z);
             Barrier(commands, froxel, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kRead);
+            if (shadowMap)
+            {
+                Barrier(commands, shadowMap, kRead, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+            }
             Barrier(commands, s_Integrated.Get(), kRead, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             commands->SetPipelineState(s_FogIntegrate.Get());
             commands->Dispatch((s_FroxelExtent.x + 7) / 8, (s_FroxelExtent.y + 7) / 8, 1);
@@ -628,7 +657,7 @@ class AdvancedEffects final
     // Keep the existing committed UAV within one 64 KiB resource alignment.
     // The four global floats and a 32 px log-luma grid fit through 5120x2880.
     static constexpr UINT kExposureFloats = 65536 / sizeof(float);
-    static constexpr UINT kSrvCount = 10; // t0..t9（t8、t9 は予約済み）
+    static constexpr UINT kSrvCount = 10; // t0..t9（t8 気体、t9 平行光源の影）
     static constexpr UINT kUavCount = 6;  // 書き込み先レジスター：u0～u5
     static constexpr UINT kHalfSrvOffset = kSrvCount + kUavCount, kHalfUavOffset = kHalfSrvOffset + 2;
     static constexpr UINT kIesOffset = kHalfUavOffset + 2;
@@ -1446,7 +1475,7 @@ class AdvancedEffects final
     }
 
     static void WriteDescriptors(UINT slot, ID3D12Resource* scene, ID3D12Resource* depth, ID3D12Resource* velocity,
-                                 UINT current)
+                                 UINT current, ID3D12Resource* shadowMap)
     {
         const UINT base = slot * kDescriptorsPerFrame;
         const auto srv2D = [&](ID3D12Resource* resource, UINT index) {
@@ -1530,7 +1559,16 @@ class AdvancedEffects final
             desc.Texture3D.MipLevels = 1;
             s_Device->CreateShaderResourceView(GasVolumeTexture::Resource(), &desc, Cpu(base + 8));
         }
-        srv2D(s_PostB.Get(), 9); // 予約済み
+        {
+            // t9：不使用時も Texture2DArray 型の null SRV。深度は通常の Z（クリア値 1）。
+            D3D12_SHADER_RESOURCE_VIEW_DESC desc{};
+            desc.Format = DXGI_FORMAT_R32_FLOAT;
+            desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+            desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            desc.Texture2DArray.ArraySize = shadowMap ? shadowMap->GetDesc().DepthOrArraySize : 1;
+            desc.Texture2DArray.MipLevels = 1;
+            s_Device->CreateShaderResourceView(shadowMap, &desc, Cpu(base + 9));
+        }
         uavTexture(s_Froxels[current].Get(), 0, true);
         uavTexture(s_Integrated.Get(), 1, true);
         uavTexture(s_PostA.Get(), 2, false);
@@ -1539,7 +1577,7 @@ class AdvancedEffects final
         uavBuffer(s_Exposure.Get(), 5, kExposureFloats);
     }
 
-    static UINT UploadLights(UINT slot)
+    static UINT UploadLights(UINT slot, bool* useShadowMap = nullptr)
     {
         FogLight lights[kMaxLights]{};
         const EntityID sun = LightingResources::GetCurrentSkySunEntity();
@@ -1567,6 +1605,10 @@ class AdvancedEffects final
                             static_cast<float>(light.CastShadow),
                             entity == sun && light.Type == LightType::Directional ? 1.0f : 0.0f};
             entry.IesProfile = LightingResources::GetIesProfileParameters(light);
+            if (useShadowMap && light.Type == LightType::Directional && light.CastShadow)
+            {
+                entry.IesProfile.z = static_cast<float>(LightingResources::GetCurrentDirectionalShadowSlot(entity));
+            }
             return true;
         };
 
@@ -1609,6 +1651,17 @@ class AdvancedEffects final
         {
             memcpy(static_cast<BYTE*>(mapped) + slot * kLightStride, lights, sizeof(lights));
             s_Lights->Unmap(0, nullptr);
+        }
+        else
+        {
+            return 0; // 前フレームの影スロットを新しいマップに適用しない
+        }
+        if (useShadowMap)
+        {
+            // 太陽を予算内へ戻す際に末尾の平行光源を置換することもある。最終リストだけを判定する。
+            *useShadowMap = std::any_of(lights, lights + count, [](const FogLight& light) {
+                return light.IesProfile.z > 0.0f;
+            });
         }
         return count;
     }

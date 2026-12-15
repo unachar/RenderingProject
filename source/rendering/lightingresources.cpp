@@ -75,6 +75,7 @@ namespace
     XMFLOAT4 g_ShadowMapParams[RendererState::g_kMAX_SHADOW_LIGHTS]{};
     EntityID g_ShadowLightEntities[RendererState::g_kMAX_SHADOW_LIGHTS]{};
     UINT g_ShadowLightCount = 0;
+    std::array<UINT, RendererState::g_kMAX_SHADOW_LIGHTS> g_DirectionalShadowSlots{};
     ShadowRenderPass g_ShadowRenderPasses[RendererState::g_kMAX_SHADOW_PASSES]{};
     UINT g_ShadowRenderPassCount = 0;
     EntityID g_VirtualShadowLightEntity = g_kINVALID_ENTITY;
@@ -1454,6 +1455,16 @@ const LightingResources::LightGridStats& LightingResources::GetLightGridStats()
     return g_LightGridStats;
 }
 
+UINT LightingResources::GetCurrentDirectionalShadowSlot(EntityID entity)
+{
+    if (!g_LightCacheValid || g_LightConstantsSerial != g_FrameSerial || entity == g_kINVALID_ENTITY)
+    {
+        return 0;
+    }
+    const int layer = FindShadowLightIndex(entity);
+    return layer >= 0 ? g_DirectionalShadowSlots[layer] : 0;
+}
+
 EntityID LightingResources::GetCurrentSkySunEntity()
 {
     return g_LightConstantsSerial == g_FrameSerial ? g_CurrentSkySunEntity : g_kINVALID_ENTITY;
@@ -1982,6 +1993,7 @@ void LightingResources::UpdateLightConstantBuffer(float deferredLightStrength)
     g_LightGridStats.GpuPhysicalLights = selectedPhysicalLights;
     g_LightGridStats.GpuDecalLights = selectedDecalLights;
     g_CurrentSkySunEntity = g_kINVALID_ENTITY;
+    g_DirectionalShadowSlots.fill(0);
     const auto suns = World::GetView<SunComponent, LightComponent>();
     UINT enabledVolumetricLights = 0;
     // LightInstanceBuilderCS は深度や受光面のフラグを見る前に、種別ごとに入力順で枠を埋める。
@@ -2079,6 +2091,11 @@ void LightingResources::UpdateLightConstantBuffer(float deferredLightStrength)
         const int shadowIndex = FindShadowLightIndex(candidate.Entity);
         if (shadowIndex >= 0)
         {
+            if (light.Type == LightType::Directional && light.CastShadow)
+            {
+                // フォグのライト順と影レイヤー順は LightParams の順とは異なる。
+                g_DirectionalShadowSlots[shadowIndex] = lightIndex + 1;
+            }
             constants.LightViewProjections[lightIndex] = g_ShadowLightViewProjections[shadowIndex];
             float gridWidth;
             if ((candidate.Entity == g_VirtualShadowLightEntity))

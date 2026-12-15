@@ -1,5 +1,6 @@
 // CPU-only. The deferred candidate list is supplied after the screen budget; no native renderer is required.
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <cmath>
 #include <cstdint>
@@ -56,9 +57,16 @@ struct MegaLights { static bool IsEntityInGrid(EntityID id) { return id == 2; } 
 struct LightingResources
 {
     static EntityID GetCurrentSkySunEntity();
+    static UINT GetCurrentDirectionalShadowSlot(EntityID entity);
     static XMFLOAT4 GetIesProfileParameters(const LightComponent& light) { return {light.IesRotationDegrees, 0, 0, 0}; }
 };
 @SERIALS@
+UINT g_ShadowLightCount;
+bool g_LightCacheValid = true;
+EntityID g_ShadowLightEntities[8];
+array<UINT, 8> g_DirectionalShadowSlots{};
+@FIND_SHADOW@
+@SHADOW_SLOT@
 @GETTER@
 void publish(initializer_list<EntityID> selected, UINT indexPlusOne)
 {
@@ -71,6 +79,11 @@ void publish(initializer_list<EntityID> selected, UINT indexPlusOne)
         const auto& light = dataById[id];
         const auto direction = light.Direction;
         @PUBLISH@
+        const int shadowIndex = FindShadowLightIndex(id);
+        if (shadowIndex >= 0)
+        {
+            @PUBLISH_SHADOW@
+        }
         ++lightIndex;
     }
     g_LightConstantsSerial = g_FrameSerial;
@@ -182,5 +195,34 @@ int main()
     dataById[7].ShotCamera = Camera::GetCameraEntity();
     Effects::s_MegaLightsFog = true;
     publish({7}, 1); check(7, 32, {4, 6, 7});
-    puts("Fog sun selection, camera filters, order, cap and upload stride passed");
+    // Fog order, scene-light order and shadow array layers are all different. Repeated
+    // owner = two cascades. The chosen sun replaces fog slot 31 after packing.
+    scene(40, {36});
+    dataById[2].Type = dataById[3].Type = LightType::Directional;
+    g_ShadowLightCount = 5;
+    g_ShadowLightEntities[0] = g_ShadowLightEntities[1] = 2;
+    g_ShadowLightEntities[2] = 36;
+    g_ShadowLightEntities[3] = 6; // local light
+    g_ShadowLightEntities[4] = 3; // no CastShadow
+    publish({36, 6, 3, 2}, 1);
+    auto verify = [](bool maps, float directional, float sun) {
+        bool usesMap = false;
+        assert(Effects::UploadLights(1, maps ? &usesMap : nullptr) == 32);
+        assert(usesMap == (directional > 0 || sun > 0));
+        Effects::FogLight lights[32];
+        memcpy(lights, heap.bytes + Effects::kLightStride, sizeof(lights));
+        for (unsigned i = 0; i < 32; ++i)
+            assert(lights[i].IesProfile.z == (i == 2 ? directional : i == 31 ? sun : 0));
+    };
+    verify(true, 4, 1);
+    verify(false, 0, 0); // TLAS or no map
+    publish({2}, 0); // same-frame rebuild lost the sun
+    verify(true, 1, 0);
+    ++g_FrameSerial;
+    verify(true, 0, 0); // stale scene-light buffer
+    publish({36}, 1);
+    verify(true, 0, 1);
+    g_ShadowLightCount = 0;
+    verify(true, 0, 0);
+    puts("Fog sun selection, shadow ownership, camera filters, order, cap and upload stride passed");
 }
