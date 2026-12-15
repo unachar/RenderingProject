@@ -26,14 +26,30 @@ void main(uint3 groupId : SV_GroupID, uint3 groupThread : SV_GroupThreadID)
     float dy = (CloudSunGrid.w - CloudSunGrid.z) / slices;
     float distancePerHeight = length(float3(CloudSunLight.xy, 1));
     CloudSampleFootprint = CloudSunLight.z / (resolution * denominator.x * denominator.y);
+    // 単一領域では太陽光線を XZ の境界で切る。中点だけの内外判定では、斜めにかすめる
+    // 雲を飛び越したり、領域外まで 1 スライス分遮光したりする。パラメータは雲底からの高さ。
+    float2 column = CloudSunGrid.zw;
+    uint layerCount = CloudQuality.w;
+    [branch] if (CloudSimulation.w > 1.5)
+    {
+        float2 span = float2(0, CloudSunGrid.w - CloudSunGrid.z);
+        span = ClipCloudSimulationAxis(span, base.x, CloudSunLight.x,
+                                       float2(CloudSimulation.x, -CloudSimulation.x), false);
+        span = ClipCloudSimulationAxis(span, base.y, CloudSunLight.y,
+                                       float2(CloudSimulation.y, -CloudSimulation.y), false);
+        column = CloudSunGrid.z + span;
+        if (span.y <= span.x)
+            layerCount = 0; // 前フレームの影が残らないよう全境界に 0 を書く。
+    }
+
     float tau = 0;
     SunDepth[uint3(id.xy, 0)] = 0;
     [loop] for (uint slice = 0; slice < slices; ++slice)
     {
-        float upper = CloudSunGrid.w - dy * slice;
-        float lower = CloudSunGrid.w - dy * (slice + 1);
+        float upper = min(column.y, CloudSunGrid.w - dy * slice);
+        float lower = max(column.x, CloudSunGrid.w - dy * (slice + 1));
         // 薄い独立層を一つの格子の中でも飛び越さない。重なりは各層の消散係数を足す。
-        [loop] for (uint index = 0; index < CloudQuality.w; ++index)
+        [loop] for (uint index = 0; index < layerCount; ++index)
         {
             CloudLayerParameters layer = GetCloudLayer(index);
             float lo = max(lower, layer.Layer.x);
