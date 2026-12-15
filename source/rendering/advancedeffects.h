@@ -35,7 +35,6 @@
 #include "texturemanager.h"
 #include <algorithm>
 #include <cmath>
-#include <memory>
 #include "persistentpsocache.h"
 #include "heightfogconstants.h"
 
@@ -223,17 +222,11 @@ class AdvancedEffects final
                        {"Resolve", &s_Resolve},
                        {"DepthOfField", &s_DepthOfField}};
 
-        // 動的分岐だけでは FogInject の DXIL に RayQuery (DXR 1.1) の要件が残る。
-        const D3D_SHADER_MACRO rasterFog[] = {{"FOG_NO_RAY_QUERY", "1"}, {nullptr, nullptr}};
         for (const auto& entry : entries)
         {
             blob.Reset();
             errors.Reset();
-            const bool noRayQuery = entry.Pipeline == std::addressof(s_FogInject) && !Raytracing::IsAvailable();
-            const auto* macros = noRayQuery ? rasterFog : nullptr;
-            if (FAILED(D3DCompileFromFile(L"shader/hlsl/AdvancedEffectsCS.hlsl", macros,
-                                          D3D_COMPILE_STANDARD_FILE_INCLUDE, entry.Entry, "cs_6_5",
-                                          D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &blob, &errors)))
+            if (FAILED(CompileEffectsShader(entry.Entry, &blob, &errors)))
             {
                 WriteGraphicsLog("AdvancedEffects: %s compile failed: %s\n", entry.Entry,
                                  errors ? static_cast<const char*>(errors->GetBufferPointer()) : "");
@@ -1315,6 +1308,17 @@ class AdvancedEffects final
     static inline DXGI_FORMAT s_HalfFormat = DXGI_FORMAT_UNKNOWN;
     static inline bool s_HalfTried = false, s_HalfActive = false;
 
+    static HRESULT CompileEffectsShader(const char* entry, ID3DBlob** code, ID3DBlob** errors)
+    {
+        // 動的分岐だけでは FogInject に DXR 1.1 の要件が残る。非 DXR 時は起動時と
+        // 遅延生成のレンズ用 PSO を含めて SM 6.0 とし、Bindless 時の昇格は DXC 側に任せる。
+        const bool rayQuery = Raytracing::IsAvailable();
+        const D3D_SHADER_MACRO raster[] = {{"FOG_NO_RAY_QUERY", "1"}, {nullptr, nullptr}};
+        return D3DCompileFromFile(L"shader/hlsl/AdvancedEffectsCS.hlsl", rayQuery ? nullptr : raster,
+                                  D3D_COMPILE_STANDARD_FILE_INCLUDE, entry, rayQuery ? "cs_6_5" : "cs_6_0",
+                                  D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, code, errors);
+    }
+
     static bool EnsureHalfLens()
     {
         if (!s_HalfTried)
@@ -1322,9 +1326,7 @@ class AdvancedEffects final
             s_HalfTried = true;
             auto compile = [](const char* entry, ComPtr<ID3D12PipelineState>& pso) {
                 ComPtr<ID3DBlob> code, errors;
-                if (FAILED(D3DCompileFromFile(L"shader/hlsl/AdvancedEffectsCS.hlsl", nullptr,
-                                              D3D_COMPILE_STANDARD_FILE_INCLUDE, entry, "cs_6_5",
-                                              D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &errors)))
+                if (FAILED(CompileEffectsShader(entry, &code, &errors)))
                 {
                     WriteGraphicsLog("Half lens %s: %s\n", entry,
                                      errors ? static_cast<const char*>(errors->GetBufferPointer()) : "");

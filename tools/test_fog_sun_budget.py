@@ -33,6 +33,7 @@ def test_fog_sun_budget():
         "@PUBLISH@": section(lighting, "        if (!suns.empty() && candidate.Entity", "        constants.LightPositionTypes[lightIndex]"),
         "@FOG@": section(effects, "    static constexpr UINT kMaxLights =", "    struct alignas(16) Constants"),
         "@STRIDE@": section(effects, "    static constexpr UINT kLightStride =", "\n"),
+        "@COMPILE@": section(effects, "    static HRESULT CompileEffectsShader(", "    static bool EnsureHalfLens("),
         "@UPLOAD@": section(effects, "    static UINT UploadLights(", "    static void UploadConstants("),
     }.items():
         fixture = fixture.replace(key, body)

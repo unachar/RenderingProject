@@ -20,26 +20,33 @@ def test_fog_directional_shadow():
     with tempfile.TemporaryDirectory(prefix="fog_shadow_") as tmp:
         folder = Path(tmp)
 
-        def compile_entry(path, entry, *defines):
+        def compile_entry(path, entry, *defines, target="cs_6_5"):
             asm = folder / "fog.ll"
-            subprocess.run([dxc, "-T", "cs_6_5", "-HV", "2021", "-O3", "-WX", "-E", entry,
+            subprocess.run([dxc, "-T", target, "-HV", "2021", "-O3", "-WX", "-E", entry,
                             "-I", HLSL, *defines, "-Fo", asm.with_suffix(".dxil"), "-Fc", asm, path], check=True)
             return asm.read_text(encoding="utf-8")
 
         shader = HLSL / "AdvancedEffectsCS.hlsl"
+        effects = shader.read_text(encoding="utf-8-sig")
+        entries = re.findall(r"\[numthreads\([^)]*\)\]\s*void (\w+)", effects)
+        assert {"FogInject", "FogIntegrate", "ResolveHalf", "DofHalf", "UpsampleLens"} <= set(entries)
         for raster in (False, True):
-            asm = compile_entry(shader, "FogInject", *(["-DFOG_NO_RAY_QUERY=1"] if raster else []))
+            defines = ["-DFOG_NO_RAY_QUERY=1"] if raster else []
+            target = "cs_6_0" if raster else "cs_6_5"
+            for entry in entries:
+                if entry != "FogInject":
+                    other = compile_entry(shader, entry, *defines, target=target)
+                    assert "FogShadowMap" not in other and "Raytracing tier" not in other, entry
+            asm = compile_entry(shader, "FogInject", *defines, target=target)
             for name, binding in (("LightParams", "cb3"), ("FogShadowMap", "t9"), ("FogShadowSampler", "s2")):
                 assert re.search(r"^; " + name + r"\s+.*\b" + binding + r"\b", asm, re.M), name
             assert "call %dx.types.ResRet.f32 @dx.op.sampleCmpLevelZero" in asm
             assert ("Raytracing tier 1.1" in asm) == (not raster)
             assert ("ShadowScene" in asm) == (not raster)
             assert ("@dx.op.rayQuery_TraceRayInline" in asm) == (not raster)
-        assert "FogShadowMap" not in compile_entry(shader, "FogIntegrate")
 
         # Constant-fold the production visibility code. Substitute only the sampler:
         # layer 0 contains a blocker at z=0.5, layer 1 is clear. Count filtered reads.
-        effects = shader.read_text(encoding="utf-8-sig")
         common = (HLSL / "common.hlsl").read_text(encoding="utf-8-sig")
         mapping = common[common.index("uint VirtualShadowResidencyRowCommon("):
                          common.index("\n#endif", common.index("float CascadedShadowLevelInteriorCommon("))]

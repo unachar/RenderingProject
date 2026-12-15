@@ -97,12 +97,29 @@ struct MockHeap
     int Map(UINT, const D3D12_RANGE*, void** dst) { *dst = bytes; return 0; }
     void Unmap(UINT, void*) {}
 } heap;
+// Exercise the actual profile/define choice shared by startup and lazy half-resolution PSOs.
+using HRESULT = int;
+struct ID3DBlob {};
+struct D3D_SHADER_MACRO { const char* Name; const char* Definition; };
+constexpr int D3D_COMPILE_STANDARD_FILE_INCLUDE = 1, D3DCOMPILE_OPTIMIZATION_LEVEL3 = 2;
+struct Raytracing { static inline bool available; static bool IsAvailable() { return available; } };
+HRESULT D3DCompileFromFile(const wchar_t*, const D3D_SHADER_MACRO* macros, int, const char*, const char* profile,
+                           int, int, ID3DBlob**, ID3DBlob**)
+{
+    if (Raytracing::available)
+        assert(!macros && string(profile) == "cs_6_5");
+    else
+        assert(macros && string(profile) == "cs_6_0" && string(macros[0].Name) == "FOG_NO_RAY_QUERY" &&
+               string(macros[0].Definition) == "1" && !macros[1].Name);
+    return 0;
+}
 struct Effects
 {
     static inline MockHeap* s_Lights = &heap;
     static inline bool s_MegaLightsFog = false;
     @FOG@
     @STRIDE@
+    @COMPILE@
     @UPLOAD@
 };
 
@@ -150,6 +167,12 @@ void check(EntityID expectedSun = g_kINVALID_ENTITY, UINT replaceSlot = 32, vect
 
 int main()
 {
+    for (bool available : {false, true})
+    {
+        Raytracing::available = available;
+        for (auto entry : {"FogInject", "FogIntegrate", "ResolveHalf"})
+            assert(Effects::CompileEffectsShader(entry, nullptr, nullptr) == 0);
+    }
     assert(LightingResources::GetCurrentSkySunEntity() == g_kINVALID_ENTITY); // both serials initially zero
     scene(33, {32}); publish({32}, 1); check(32, 31);
     for (UINT n : {32u, 96u}) // Exact cap, and overflow with the sun already in any slot.
