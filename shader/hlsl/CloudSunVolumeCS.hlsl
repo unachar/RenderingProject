@@ -62,6 +62,9 @@ void main(uint3 groupId : SV_GroupID, uint3 groupThread : SV_GroupThreadID)
                 tau += rho * (hi - lo) * distancePerHeight * CloudShape.w;
             }
         }
+        // 消散は非負。保存上限に達した列の残りは密度を読まず、全境界を同じ上限値で埋める。
+        if (tau >= 256.0)
+            layerCount = 0;
         SunDepth[uint3(id.xy, slice + 1)] = min(tau, 256.0);
     }
 }
