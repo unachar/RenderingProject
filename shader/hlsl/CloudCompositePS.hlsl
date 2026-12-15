@@ -68,10 +68,19 @@ float4 ApplyMediaInFrontOfCloud(float4 cloud, float2 uv, float cloudDistance, bo
     return result;
 }
 
-float4 main(PSInputPostProcess input) : SV_Target0
+float4 ReconstructCloud(PSInputPostProcess input, float distance, out float cloudDistance)
 {
-    bool background;
-    float distance = SceneRayDistance(input.TexCoord, background);
+    // 等倍ではレイマーチと合成の画素中心・シーン深度が一致する。UV の丸めで
+    // 隣の雲を混ぜず、縮小時と同様に空や透過率 1 の点は距離から除く。
+    [branch] if (all(CloudExtent.xy == CloudExtent.zw))
+    {
+        int3 pixel = int3(input.Position.xy, 0);
+        float4 tap = CloudScatteringTransmittance.Load(pixel);
+        float depth = CloudDepth.Load(pixel).y;
+        cloudDistance = depth < CloudTrace.x && tap.a < 1 ? depth : CloudTrace.x;
+        return tap;
+    }
+
     float2 position = input.TexCoord * CloudExtent.zw - 0.5;
     int2 origin = int2(floor(position));
     float2 fraction = frac(position);
@@ -110,8 +119,18 @@ float4 main(PSInputPostProcess input) : SV_Target0
     if (totalWeight < 0.0001)
     {
         CloudOutput fallback = MarchCloud(input.TexCoord, input.Position.xy, false);
-        return ApplyMediaInFrontOfCloud(fallback.Color, input.TexCoord, fallback.Depth.y, background);
+        cloudDistance = fallback.Depth.y;
+        return fallback.Color;
     }
-    float cloudDistance = cloudWeight > 0 ? weightedCloudDistance / cloudWeight : CloudTrace.x;
-    return ApplyMediaInFrontOfCloud(cloud / totalWeight, input.TexCoord, cloudDistance, background);
+    cloudDistance = cloudWeight > 0 ? weightedCloudDistance / cloudWeight : CloudTrace.x;
+    return cloud / totalWeight;
+}
+
+float4 main(PSInputPostProcess input) : SV_Target0
+{
+    bool background;
+    float distance = SceneRayDistance(input.TexCoord, background);
+    float cloudDistance;
+    float4 cloud = ReconstructCloud(input, distance, cloudDistance);
+    return ApplyMediaInFrontOfCloud(cloud, input.TexCoord, cloudDistance, background);
 }

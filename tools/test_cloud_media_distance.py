@@ -16,14 +16,16 @@ SHADERS = Path(__file__).resolve().parents[1] / 'shader/hlsl'
 INPUTS = """
 struct PSInputPostProcess { float4 Position; float2 TexCoord; };
 struct CloudOutput { float4 Color; float2 Depth; };
-static const float4 CloudExtent = float4(4,4,2,2), CloudTrace = float4(2000,0,1,1);
+static float4 CloudExtent;
+static uint2 reads;
+static const float4 CloudTrace = float4(2000,0,1,1);
 static const float4 CloudQuality = 0, HeightFogParams4 = 0, HeightFogParams2 = float4(0,2000,0,0);
 static float4 depths, transmittance, geometry;
 static bool fog;
 static const float3 color = float3(4, 0.5, 0.125);
 float SceneRayDistance(float2 uv, out bool background) { background = true; return CloudTrace.x; }
-float2 LoadDepth(int3 p) { int i = p.x+2*p.y; return float2(geometry[i],depths[i]); }
-float4 LoadCloud(int3 p) { float t = transmittance[p.x+2*p.y]; return float4(color*(1-t),t); }
+float2 LoadDepth(int3 p) { ++reads.x; int i = p.x+2*p.y; return float2(geometry[i],depths[i]); }
+float4 LoadCloud(int3 p) { ++reads.y; float t = transmittance[p.x+2*p.y]; return float4(color*(1-t),t); }
 CloudOutput MarchCloud(float2 uv, float2 pixel, bool jitter)
 {
     CloudOutput result = {float4(color*0.25,0.75),float2(2000,60)};
@@ -76,18 +78,32 @@ CASES = [
     ('fog off', EDGE, MIX, 40, .5, CENTER, SKY, False),
 ]
 
+# SV_Position identifies the exact tap at native scale even when interpolated UVs have roundoff.
+NATIVE = [
+    ('native cloud against empty sky', EDGE, MIX, 40, 1, (.25000012,.25), SKY, True),
+    ('native clear against cloud', EDGE, MIX, 2000, 0, (.74999988,.25), SKY, True),
+    ('native residual history', EDGE, (0,.75,0,.75), 2000, .25, (.75,.75), SKY, True),
+    ('native partial transmission', (40,240,40,240), (0,.75,0,.75), 240, .25, (.75,.25), SKY, True),
+    ('native thin', EDGE, (.99609375,1,.99609375,1), 40, .00390625, (.25,.75), SKY, True),
+    ('native fog off', EDGE, MIX, 40, 1, (.25,.75), SKY, False),
+]
+
 
 def test_cloud_media_distance():
     media = (SHADERS / 'CloudMediaInFront.hlsli').read_text(encoding='utf-8-sig')
     composite = (SHADERS / 'CloudCompositePS.hlsl').read_text(encoding='utf-8-sig')
-    body = composite[composite.index('float4 main('):].replace('float4 main(', 'float4 Composite(')
+    body = composite[composite.index('float4 ReconstructCloud('):].replace('float4 main(', 'float4 Composite(')
     body = body.replace(' : SV_Target0', '').replace('CloudDepth.Load', 'LoadDepth')
     body = body.replace('CloudScatteringTransmittance.Load', 'LoadCloud')
     lines = [INPUTS, media[media.index('float4 ApplyMediaInFrontOfCloudRay('):media.rindex('#endif')],
              PROBE, body, RUN]
-    for i, (_, d, t, _, _, uv, g, fog) in enumerate(CASES):
+    cases = CASES + NATIVE
+    for i, (_, d, t, _, _, uv, g, fog) in enumerate(cases):
+        size = 4 if i < len(CASES) else 2
+        lines.append(f'CloudExtent=float4({size},{size},2,2); reads=0;')
         lines.append(f'depths=float4{d}; transmittance=float4{t}; geometry=float4{g}; fog={int(fog)};')
-        lines.append(f'input.TexCoord=float2{uv}; Results[{i}]=asuint(Composite(input));')
+        lines.append(f'input.TexCoord=float2{uv}; input.Position.xy=floor(input.TexCoord*{size})+0.5;')
+        lines.append(f'Results[{i}]=asuint(Composite(input)); Results[{len(cases)+i}]=uint4(reads,0,0);')
     with tempfile.TemporaryDirectory() as folder:
         tmp = Path(folder)
         shader = tmp / 'probe.hlsl'
@@ -96,18 +112,24 @@ def test_cloud_media_distance():
                         '-Fo', tmp / 'probe.dxil', '-Fc', tmp / 'probe.ll', shader], check=True)
         asm = (tmp / 'probe.ll').read_text(encoding='utf-8')
     stores = re.findall(r'@dx.op.bufferStore.i32\(.*?i32 (\d+), i32 0, (.*?), i8 15\)', asm)
-    assert sorted(int(i) for i, _ in stores) == list(range(len(CASES)))
+    assert sorted(int(i) for i, _ in stores) == list(range(2*len(cases)))
     errors = []
     for index, values in stores:
-        name, _, _, distance, opacity, _, _, fog = CASES[int(index)]
         bits = [int(v) & 0xffffffff for v in re.findall(r'i32 (\S+?)(?:,|$)', values)]
+        i = int(index) % len(cases)
+        name, _, _, distance, opacity, _, _, fog = cases[i]
+        if int(index) >= len(cases):
+            taps = 4 if i < len(CASES) else 1
+            if bits[:2] != [taps, taps]:
+                errors.append(f'{name}: read {bits[:2]} depth/color taps, expected {taps} each')
+            continue
         actual = struct.unpack('4f', struct.pack('4I', *bits))
         t = 2 ** (-distance / 200) if fog and opacity > .001 else 1
         expected = tuple(opacity * (t*c + (1-t)*s) for c, s in zip((4,.5,.125),(.125,.25,.5))) + (1-opacity,)
         if not all(math.isclose(a, b, rel_tol=2e-5, abs_tol=1e-7) for a, b in zip(actual, expected)):
             errors.append(f'{name}: {actual} != {expected}')
     assert not errors, '\n'.join(errors)
-    print(f'PASS: {len(CASES)} cloud distance and HDR composite cases')
+    print(f'PASS: {len(cases)} cloud distance, HDR composite and texture-read cases')
 
 
 if __name__ == '__main__':
