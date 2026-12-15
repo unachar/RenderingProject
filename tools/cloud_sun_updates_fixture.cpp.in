@@ -1,0 +1,138 @@
+// Compiled through test_cloud_sun_updates.py. Record the real root constants, dispatch and transitions.
+#include "cloudsettings.h"
+#include <array>
+#include <cassert>
+#include <cstddef>
+#include <cstdio>
+#include <cstring>
+using UINT = unsigned;
+struct XMFLOAT4 { float x, y, z, w; };
+struct XMUINT4 { UINT x, y, z, w; };
+struct XMFLOAT4X4 { float m[16]; };
+namespace CloudRenderer { constexpr UINT kParameterStride = 512; }
+@CONSTANTS@
+@STATE@
+
+bool g_SimulationBound = false;
+uint32_t g_GeneratedSeed = 1337;
+uint64_t g_AppliedCustomNoise = 0, g_SimulationHistoryRevision = 0;
+struct Snapshot { uint64_t Version; } snapshot{}, *g_SimulationSnapshot = &snapshot;
+constexpr UINT kNoiseRead = 1, D3D12_RESOURCE_STATE_UNORDERED_ACCESS = 2, kDetailSrv = 3;
+namespace RendererState { constexpr UINT g_kCLOUD_SUN_UAV = 4; }
+namespace RenderProfiler { struct ScopedEvent { ScopedEvent(const char*, void*) {} }; }
+struct Ref { int Get() { return 1; } int GetGPUVirtualAddress() { return 0; } };
+Ref g_SunRoot, g_SunPso, g_SunVolume, constants, *g_Constants = &constants;
+UINT Gpu(UINT i) { return i; }
+UINT ActiveBaseSrv() { return 0; }
+
+struct ID3D12GraphicsCommandList
+{
+    UINT transitions{}, stride{}, phase{}, blocks{};
+    void SetComputeRootSignature(int) {}
+    void SetPipelineState(int) {}
+    void SetComputeRootDescriptorTable(int, UINT) {}
+    void SetComputeRootConstantBufferView(int, UINT) {}
+    void SetComputeRoot32BitConstants(int slot, int count, const UINT* v, int offset)
+    {
+        assert(slot == 4 && count == 2 && offset == 0);
+        stride = v[0];
+        phase = v[1];
+    }
+    void Dispatch(UINT x, UINT y, UINT z)
+    {
+        assert(stride && phase < stride && z == 1 && y == (x + stride - 1 - phase) / stride);
+        blocks = x * y;
+    }
+};
+void Transition(ID3D12GraphicsCommandList* cmd, int, int, int) { ++cmd->transitions; }
+@DISPATCH@
+
+int main()
+{
+    Constants medium{};
+    medium.Quality.w = 2;
+    SunConstants sun{{0, 0, 20, 40}, {1, 2, 120, 1}, {256, 24, 64, .4f}};
+    UINT failures = 0, dispatches = 0, columns = 0;
+    auto frame = [&](UINT stride)
+    {
+        ID3D12GraphicsCommandList cmd{};
+        DispatchSunVolume(&cmd, 1, medium, sun);
+        if (cmd.stride != stride || cmd.transitions != (stride ? 2u : 0u))
+            ++failures;
+        dispatches += cmd.blocks != 0;
+        columns += cmd.blocks * 64;
+        return cmd.phase;
+    };
+    auto settle = [&]()
+    {
+        UINT phases = 0;
+        for (UINT i = 0; i < 4; ++i)
+            phases |= 1u << frame(4);
+        assert(phases == 15);
+        frame(0);
+    };
+
+    frame(1);
+    for (int i = 0; i < 240; ++i)
+        frame(0);
+    std::printf("241 stationary frames: %u dispatches, %u columns\n", dispatches, columns);
+    ++g_GeneratedSeed;
+    frame(1);
+    g_AppliedCustomNoise = 5;
+    frame(1);
+    g_AppliedCustomNoise += uint64_t{1} << 32;
+    frame(1);
+    g_AppliedCustomNoise = 0;
+    frame(1);
+    sun.Sampling.z += 1; // These controls only affect consumers of the unscaled depth.
+    sun.Sampling.w = .7f;
+    sun.Light.w = 3;
+    medium.Optics.x += 1;
+    frame(0);
+
+    sun.Sampling.x = 129; // Non-uniform number of 8-row blocks per phase.
+    frame(1);
+    medium.Wind.x = .2f;
+    settle();
+    medium.AdditionalLayers[0].Wind.z += .1f;
+    settle();
+    medium.Evolution.w += .01f;
+    settle();
+    for (int i = 0; i < 20; ++i)
+    {
+        medium.Wind.z += .5f;
+        frame(4);
+    }
+    for (int i = 0; i < 3; ++i)
+        frame(4);
+    frame(0); // Each stripe, not just the last frame, must have caught up.
+    medium.AdditionalLayers[0].Shape.z += .1f;
+    frame(1);
+    sun.Grid.x += 2;
+    frame(1);
+    sun.Light.y -= .125f;
+    frame(1);
+    sun.Sampling.y = 32;
+    frame(1);
+    sun.Sampling.x = 0;
+    frame(0);
+    sun.Sampling.x = 129;
+    frame(1);
+
+    g_SimulationBound = true;
+    medium.Simulation.w = 2;
+    medium.Quality.w = 1;
+    frame(1);
+    medium.Evolution.x += .7f; // Procedural advection unrelated to the uploaded field.
+    medium.AdditionalLayers[0].Wind.x += .2f;
+    frame(0);
+    snapshot.Version += uint64_t{1} << 32; // A windless simulation still evolves.
+    settle();
+    ++g_SimulationHistoryRevision; // Replacement domain or rewind.
+    frame(1);
+    ++g_GeneratedSeed; // Simulation billows can use the detail noise.
+    frame(1);
+    frame(0);
+    std::printf("Sun optical depth update failures: %u\n", failures);
+    return failures != 0;
+}

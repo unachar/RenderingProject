@@ -201,13 +201,13 @@ namespace
     // 太陽光の格子は、配置（格子の位置・向き・雲の形の設定）が変わらない間は数フレームに分けて作り直す。
     // 風で雲が 1 フレームに動く距離は格子の 1 テクセルよりずっと小さいので、数フレーム前の値で足りる。
     constexpr UINT kSunVolumeUpdateFrames = 4;
-    // 格子の配置を決める値。風（Wind、Evolution）のように毎フレーム変わる値は含めない。
+    // 配置・密度ソースの変更は全行に反映する。アップロード待ちのデータは含めない。
     struct SunVolumeLayout
     {
+        uint64_t VolumeRevision;
         XMFLOAT4 Layer;
         XMFLOAT4 Shape;
         XMFLOAT4 AdditionalLayers[CloudSettings::MaxLayers - 1][2]; // Layer と Shape
-        XMFLOAT4 Optics;
         XMFLOAT4 Simulation;
         XMFLOAT4 SimulationVertical;
         XMFLOAT4 SimulationSampling;
@@ -215,8 +215,17 @@ namespace
         XMFLOAT4 Light;
         XMFLOAT4 Sampling;
         UINT LayerCount;
+        uint32_t Seed;
+    };
+    // 連続する変化だけを分散更新する。静止後も最後の 1 行群だけでなく全行群が追いつくまで続ける。
+    struct SunVolumeMotion
+    {
+        uint64_t SimulationVersion;
+        XMFLOAT4 Wind[CloudSettings::MaxLayers];
+        XMFLOAT4 Evolution;
     };
     SunVolumeLayout g_SunVolumeLayout{};
+    std::array<SunVolumeMotion, kSunVolumeUpdateFrames> g_SunVolumeMotions{};
     bool g_SunVolumeComplete = false; // 今の配置で格子の全行が書かれているか
     UINT g_SunVolumeUpdatePhase = 0;
     ComPtr<ID3D12PipelineState> g_RaymarchPso;
@@ -890,20 +899,23 @@ namespace
     SunVolumeLayout MakeSunVolumeLayout(const Constants& medium, const SunConstants& sun)
     {
         SunVolumeLayout layout{};
+        layout.VolumeRevision = g_SimulationBound ? g_SimulationHistoryRevision : g_AppliedCustomNoise;
+        layout.Seed = g_GeneratedSeed; // 雲解像モデルの輪郭も詳細ノイズを使う。
         layout.Layer = medium.Layer;
         layout.Shape = medium.Shape;
-        for (UINT i = 0; i < CloudSettings::MaxLayers - 1; ++i)
+        for (UINT i = 0; i + 1 < medium.Quality.w; ++i)
         {
             layout.AdditionalLayers[i][0] = medium.AdditionalLayers[i].Layer;
             layout.AdditionalLayers[i][1] = medium.AdditionalLayers[i].Shape;
         }
-        layout.Optics = medium.Optics;
         layout.Simulation = medium.Simulation;
         layout.SimulationVertical = medium.SimulationVertical;
+        layout.SimulationVertical.w = 0; // 空の光の遮りは消散係数に影響しない。
         layout.SimulationSampling = medium.SimulationSampling;
         layout.Grid = sun.Grid;
-        layout.Light = sun.Light;
-        layout.Sampling = sun.Sampling;
+        // 格子が保持するのは倍率適用前の光学的厚さ。光芒の刻みや散乱設定も読み出し側だけで使う。
+        layout.Light = {sun.Light.x, sun.Light.y, sun.Light.z, 0};
+        layout.Sampling = {sun.Sampling.x, sun.Sampling.y, 0, 0};
         layout.LayerCount = medium.Quality.w;
         return layout;
     }
@@ -916,7 +928,21 @@ namespace
             g_SunVolumeComplete = false;
             return;
         }
-        // 配置が変わったら全行を書き直す。同じ配置なら、行のブロックを数フレームに分けて書く。
+        SunVolumeMotion motion{};
+        motion.Wind[0] = medium.Wind;
+        if (g_SimulationBound && g_SimulationSnapshot)
+        {
+            motion.SimulationVersion = g_SimulationSnapshot->Version;
+        }
+        else
+        {
+            motion.Evolution = medium.Evolution;
+            for (UINT i = 1; i < medium.Quality.w; ++i)
+            {
+                motion.Wind[i] = medium.AdditionalLayers[i - 1].Wind;
+            }
+        }
+
         const SunVolumeLayout layout = MakeSunVolumeLayout(medium, sun);
         const bool sameLayout = memcmp(&layout, &g_SunVolumeLayout, sizeof(layout)) == 0;
         UINT rowStride = 1;
@@ -926,9 +952,19 @@ namespace
             g_SunVolumeUpdatePhase = (g_SunVolumeUpdatePhase + 1) % kSunVolumeUpdateFrames;
             rowStride = kSunVolumeUpdateFrames;
             rowPhase = g_SunVolumeUpdatePhase;
+            auto& previous = g_SunVolumeMotions[rowPhase];
+            if (memcmp(&motion, &previous, sizeof(motion)) == 0)
+            {
+                return; // 同じ密度場。UAV への遷移も不要。
+            }
+            previous = motion;
         }
-        g_SunVolumeLayout = layout;
-        g_SunVolumeComplete = true;
+        else
+        {
+            g_SunVolumeLayout = layout;
+            g_SunVolumeMotions.fill(motion);
+            g_SunVolumeComplete = true;
+        }
         RenderProfiler::ScopedEvent profile("Cloud Sun Optical Depth", commands);
         Transition(commands, g_SunVolume.Get(), kNoiseRead, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         commands->SetComputeRootSignature(g_SunRoot.Get());
