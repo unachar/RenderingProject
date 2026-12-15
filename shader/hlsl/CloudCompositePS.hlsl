@@ -130,6 +130,16 @@ float4 main(PSInputPostProcess input) : SV_Target0
 {
     bool background;
     float distance = SceneRayDistance(input.TexCoord, background);
+    // 透視投影の全視線はカメラから出る。前景までの距離が雲層との高低差より
+    // 短ければ、縮小バッファに細い物体が写っていなくても再マーチは不要。
+    [branch] if (!background && CloudQuality.z == 0 && !CameraProjectionIsOrthographic(PPInvViewProjection))
+    {
+        const float2 bounds = CloudHeightBounds();
+        if (distance < max(bounds.x - PPCameraPos.y, PPCameraPos.y - bounds.y))
+        {
+            return float4(0, 0, 0, 1);
+        }
+    }
     float cloudDistance;
     float4 cloud = ReconstructCloud(input, distance, cloudDistance);
     return ApplyMediaInFrontOfCloud(cloud, input.TexCoord, cloudDistance, background);

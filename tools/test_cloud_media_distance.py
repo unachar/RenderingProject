@@ -19,11 +19,18 @@ struct CloudOutput { float4 Color; float2 Depth; };
 static float4 CloudExtent;
 static uint2 reads;
 static const float4 CloudTrace = float4(2000,0,1,1);
-static const float4 CloudQuality = 0, HeightFogParams4 = 0, HeightFogParams2 = float4(0,2000,0,0);
+static const float4 HeightFogParams4 = 0, HeightFogParams2 = float4(0,2000,0,0);
+static float4 PPCameraPos;
+static uint4 CloudQuality;
+static bool ortho;
+static float scene;
+#define PPInvViewProjection 0
+bool CameraProjectionIsOrthographic(float m) { return ortho; }
+float2 CloudHeightBounds() { return float2(100, 300); }
 static float4 depths, transmittance, geometry;
 static bool fog;
 static const float3 color = float3(4, 0.5, 0.125);
-float SceneRayDistance(float2 uv, out bool background) { background = true; return CloudTrace.x; }
+float SceneRayDistance(float2 uv, out bool background) { background = scene == CloudTrace.x; return scene; }
 float2 LoadDepth(int3 p) { ++reads.x; int i = p.x+2*p.y; return float2(geometry[i],depths[i]); }
 float4 LoadCloud(int3 p) { ++reads.y; float t = transmittance[p.x+2*p.y]; return float4(color*(1-t),t); }
 CloudOutput MarchCloud(float2 uv, float2 pixel, bool jitter)
@@ -88,6 +95,18 @@ NATIVE = [
     ('native fog off', EDGE, MIX, 40, 1, (.25,.75), SKY, False),
 ]
 
+# Real geometry missed by the reduced depth buffer would otherwise call MarchCloud.
+# Name, full-resolution distance, camera Y, orthographic, debug, can skip reconstruction.
+FOREGROUND = [
+    ('near surface below layer', 12, 0, False, 0, True),
+    ('near surface above layer', 99, 400, False, 0, True),
+    ('touching cloud base', 100, 0, False, 0, False),
+    ('inside layer', 12, 150, False, 0, False),
+    ('reachable layer', 180, 0, False, 0, False),
+    ('orthographic', 12, 0, True, 0, False),
+    ('diagnostic output', 12, 0, False, 6, False),
+]
+
 
 def test_cloud_media_distance():
     media = (SHADERS / 'CloudMediaInFront.hlsli').read_text(encoding='utf-8-sig')
@@ -97,9 +116,18 @@ def test_cloud_media_distance():
     body = body.replace('CloudScatteringTransmittance.Load', 'LoadCloud')
     lines = [INPUTS, media[media.index('float4 ApplyMediaInFrontOfCloudRay('):media.rindex('#endif')],
              PROBE, body, RUN]
-    cases = CASES + NATIVE
-    for i, (_, d, t, _, _, uv, g, fog) in enumerate(cases):
-        size = 4 if i < len(CASES) else 2
+    cases = [(case, 4, 4, 2000, 0, False, 0) for case in CASES]
+    cases += [(case, 2, 1, 2000, 0, False, 0) for case in NATIVE]
+    for name, scene, height, ortho, debug, skip in FOREGROUND:
+        case = (name, EDGE, MIX, 60, 0 if skip else .25, CENTER, SKY, False)
+        cases.append((case, 4, 0 if skip else 4, scene, height, ortho, debug))
+    # The 2% distance filter alone still admits taps from just beyond the cloud base.
+    edge = ('straddling the base', (100.5,)*4, (.75,)*4, 2000, 0, CENTER, (101,)*4, True)
+    cases.append((edge, 4, 0, 99.5, 0, False, 0))
+    for i, (case, size, _, scene, height, ortho, debug) in enumerate(cases):
+        _, d, t, _, _, uv, g, fog = case
+        lines.append(f'scene={scene}; PPCameraPos=float4(0,{height},0,1); ortho={int(ortho)};')
+        lines.append(f'CloudQuality=uint4(64,4,{debug},1);')
         lines.append(f'CloudExtent=float4({size},{size},2,2); reads=0;')
         lines.append(f'depths=float4{d}; transmittance=float4{t}; geometry=float4{g}; fog={int(fog)};')
         lines.append(f'input.TexCoord=float2{uv}; input.Position.xy=floor(input.TexCoord*{size})+0.5;')
@@ -117,9 +145,9 @@ def test_cloud_media_distance():
     for index, values in stores:
         bits = [int(v) & 0xffffffff for v in re.findall(r'i32 (\S+?)(?:,|$)', values)]
         i = int(index) % len(cases)
-        name, _, _, distance, opacity, _, _, fog = cases[i]
+        case, _, taps, *_ = cases[i]
+        name, _, _, distance, opacity, _, _, fog = case
         if int(index) >= len(cases):
-            taps = 4 if i < len(CASES) else 1
             if bits[:2] != [taps, taps]:
                 errors.append(f'{name}: read {bits[:2]} depth/color taps, expected {taps} each')
             continue
