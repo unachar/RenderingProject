@@ -34,7 +34,9 @@ namespace UnifiedField::FieldStudioBake
         case Planet::Baked: return PlanetPatchPreview::Build(output);
         case Planet::Thermal: return PlanetPatchPreview::BuildThermal(output);
         case Planet::Hydraulic: return PlanetPatchPreview::BuildHydraulic(output);
-        case Planet::AdaptiveEarthWindow: return PlanetAdaptiveEarthWindow::Build(output);
+        case Planet::AdaptiveEarthWindow:
+            // Show the land sample here, not the PositiveY sea-floor fixture.
+            return PlanetAdaptiveEarthWindow::Build(output, PlanetAdaptiveEarthWindow::Orientation::NegativeZ);
         case Planet::AdaptiveAsteroid:
         {
             using Adaptive = PlanetAdaptiveSurface::Status;

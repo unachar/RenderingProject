@@ -23,7 +23,18 @@ int main()
         if (mode==S::Planet::Hydraulic)
             Require(mesh.indices.size()/3 == 18146);
         if (mode==S::Planet::AdaptiveEarthWindow)
+        {
             Require(mesh.indices.size()/3 == 2917 && mesh.vertices.size() == 1528);
+            namespace Frame = UnifiedField::PlanetPreviewGeometry;
+            constexpr double radialDatum = Frame::EarthSurfaceWindow.radius / Frame::MetresPerSceneUnit;
+            for (const auto& vertex : mesh.vertices)
+            {
+                const auto& p = vertex.position;
+                // Radius, not tangent-plane height: even exposed land can be
+                // below the local origin's tangent plane at the window edge.
+                Require(std::hypot(p.x,p.y+radialDatum,p.z) > radialDatum);
+            }
+        }
     }
     const auto saved=mesh.indices.size();
     Require(S::Build(static_cast<S::Planet>(9),recipe,mesh)==FieldSurface::Status::InvalidGrid && mesh.indices.size()==saved);

@@ -562,7 +562,8 @@ only when indexed scratch exceeds the same budget. The normal CPU bake
 and the default configuration are unchanged.
 
 **Earth Terrain (Fixed 2:1 LOD)** exposes the finite CPU window in Field
-Studio. Generate it explicitly, then place the standard scene mesh.
+Studio. It selects the above-sea-level NegativeZ window, oriented to local +Y.
+Generate it explicitly, then place the standard scene mesh.
 Placement is relative to its sea-level datum (4096 m per scene unit),
 not the live planet's position. The placed mesh uses the ordinary scene
 save path. The fixed recipe is not a generic `.fieldrecipe` and has no
