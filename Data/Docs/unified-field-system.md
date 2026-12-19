@@ -635,3 +635,14 @@ inner radius and carries a conservative chord-error envelope including
 the float conversion used by the draw bridge. It does not change the
 atmosphere's sea-level radius. It is not yet resident, culled or displayed
 by the engine; it cannot supply the real mountain horizon or near depth.
+
+### Water and front-media composition reference
+
+The CPU water compositor requires a certified reverse-Z interval and
+rejects water hidden behind or tied with opaque depth. Reflection and
+refraction input values describe different directions and must match
+the appropriate interface rays. Water absorption follows the actual
+water path in metres. Transmission applies the interface radiance factor
+once, then camera-side inscatter/transmittance is composed once. It does
+not accept a previously fogged scene pixel or assume screen-space depth
+can recover a transmitted path. The reference is not a scene draw pass.
