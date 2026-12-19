@@ -121,6 +121,55 @@ void PublishedProxy()
     }
 }
 
+void SharedGlobeWithNearDetail()
+{
+    namespace G=UnifiedField::PlanetPreviewGeometry;
+    constexpr std::int64_t k=std::int64_t{1}<<45;
+    constexpr double r=G::EarthSurfaceWindow.radius, scale=G::MetresPerSceneUnit;
+    const F::Position centre{{k,-k,k},{}};
+    const F::Position oldCamera{{k+static_cast<std::int64_t>(r)+3,-k,k},{}};
+    const F::Position camera{{k+static_cast<std::int64_t>(r)+3,-k,k},{.004,0,0}};
+    F::Frame frame;
+    CHECK(frame.Init({1},centre.key,oldCamera)==F::Status::Ok);
+    CHECK(frame.Advance(camera)==F::Status::Ok);
+    const std::array<FieldSurface::Vertex,4> points{{
+        {{r/scale,0,0},{}}, {{(r+.007)/scale,.001/scale,0},{}},
+        {{-r/scale,0,0},{}}, {{r/scale,0,0},{}}
+    }};
+    const std::array<double,4> steps{.01,.01,4.,.5};
+    std::vector<P::Vertex> out;
+    CHECK(P::PackPreviewVertices(frame,centre,points,.01,History::Matched,out)==Status::PrecisionLoss);
+    CHECK(out.empty());
+    CHECK(P::PackPreviewVertices(frame,centre,points,steps,History::Matched,out)==Status::Ok);
+    CHECK(out.size()==points.size());
+    CHECK(std::abs(out[0].current.x+3.004)<1e-6);
+    CHECK(std::abs(out[1].current.x+2.997)<1e-6);
+    CHECK(std::abs(out[1].previous.x+2.993)<1e-6);
+    CHECK(std::abs(out[2].current.x+2*r+3.004)<1);
+    CHECK(Same(out[0].current,out[3].current)&&Same(out[0].previous,out[3].previous));
+
+    const auto* prev=out.data();
+    const auto saved=out;
+    auto unchanged=[&](){
+        CHECK(out.data()==prev&&out.size()==saved.size());
+        for (std::size_t i=0;i<out.size();++i)
+            CHECK(Same(out[i].current,saved[i].current)&&Same(out[i].previous,saved[i].previous));
+    };
+    auto invalid=steps;
+    invalid[3]=std::numeric_limits<double>::quiet_NaN();
+    CHECK(P::PackPreviewVertices(frame,centre,points,invalid,History::Matched,out)==Status::InvalidInput);
+    unchanged();
+    invalid=steps; invalid[2]=.1;
+    CHECK(P::PackPreviewVertices(frame,centre,points,invalid,History::Matched,out)==Status::PrecisionLoss);
+    unchanged();
+    CHECK(P::PackPreviewVertices(frame,centre,points,std::span<const double>(steps).first(3),
+                                 History::Matched,out)==Status::InvalidInput);
+    unchanged();
+    CHECK(P::PackPreviewVertices(frame,centre,points,steps,History::Matched,out,4*sizeof(P::Vertex)-1)
+          ==Status::LimitExceeded);
+    unchanged();
+}
+
 void AtomicAndBudgets()
 {
     F::Frame frame;
@@ -168,5 +217,6 @@ int main()
     CloseAndDistantViews();
     AtomicAndBudgets();
     PublishedProxy();
+    SharedGlobeWithNearDetail();
     std::printf("planet_relative_mesh: %u checks passed\n",checks);
 }

@@ -3,6 +3,7 @@
 #include "fieldsurface.h"
 #include "planetpreviewgeometry.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <limits>
@@ -35,6 +36,13 @@ namespace UnifiedField::PlanetRelativeMesh
 
     namespace Detail
     {
+        inline Vec3 PreviewMetres(const FieldSurface::Vertex& vertex) noexcept
+        {
+            constexpr auto units=PlanetPreviewGeometry::MetresPerSceneUnit;
+            const auto p=vertex.position;
+            return {p.x*units,p.y*units,p.z*units};
+        }
+
         inline bool HasStep(Vec3 metres, double step) noexcept
         {
             return PlanetFrame::FrameDetail::HasStep(metres.x, step) &&
@@ -58,12 +66,14 @@ namespace UnifiedField::PlanetRelativeMesh
         template<class LoadMetres>
         inline Status Pack(const PlanetFrame::Frame& frame, PlanetFrame::Position centre,
                            std::size_t count, LoadMetres load, double stepMetres, History history,
-                           std::vector<Vertex>& output, std::size_t budget)
+                           std::vector<Vertex>& output, std::size_t budget,
+                           std::span<const double> individualSteps={})
         {
             if (!count || !(stepMetres > 0) || !std::isfinite(stepMetres) ||
                 (history != History::Matched && history != History::Reset))
                 return Status::InvalidInput;
             if (count > MaxVertices || count > budget / sizeof(Vertex)) return Status::LimitExceeded;
+            if (!individualSteps.empty() && individualSteps.size()!=count) return Status::InvalidInput;
             const double inputStep = stepMetres * .125;
             if (!(inputStep > 0)) return Status::PrecisionLoss;
             PlanetFrame::Exposure offset;
@@ -85,11 +95,12 @@ namespace UnifiedField::PlanetRelativeMesh
                 {
                     const Vec3 p = load(i);
                     if (!UnifiedField::Detail::Finite(p)) return Status::InvalidInput;
-                    if (!HasStep(p, inputStep)) return Status::PrecisionLoss;
+                    const double step = individualSteps.empty() ? stepMetres : individualSteps[i];
+                    if (!HasStep(p, step * .125)) return Status::PrecisionLoss;
                     Vertex v{};
-                    if (!Convert(p, offset.current, stepMetres, v.current)) return Status::PrecisionLoss;
+                    if (!Convert(p, offset.current, step, v.current)) return Status::PrecisionLoss;
                     if (history == History::Reset) v.previous = v.current;
-                    else if (!Convert(p, offset.previous, stepMetres, v.previous)) return Status::PrecisionLoss;
+                    else if (!Convert(p, offset.previous, step, v.previous)) return Status::PrecisionLoss;
                     next.push_back(v);
                 }
                 next.swap(output);
@@ -121,9 +132,31 @@ namespace UnifiedField::PlanetRelativeMesh
                                                    std::size_t budget = MaxPackedBytes)
     {
         return Detail::Pack(frame, centre, vertices.size(), [&](std::size_t i) {
-            const auto p = vertices[i].position;
-            constexpr auto units = PlanetPreviewGeometry::MetresPerSceneUnit;
-            return Vec3{p.x * units, p.y * units, p.z * units};
+            return Detail::PreviewMetres(vertices[i]);
         }, stepMetres, history, output, budget);
+    }
+
+    // A single globe can contain centimetre-sensitive vertices near the
+    // camera and distant vertices that only need a metre-scale step. Supply
+    // the strictest step required by every use of each *unique* vertex in
+    // both exposures. Validation can vary by vertex, but packing and the
+    // vertex identity never do. This does not select a LOD or split a seam.
+    [[nodiscard]] inline Status PackPreviewVertices(const PlanetFrame::Frame& frame, PlanetFrame::Position centre,
+                                                   std::span<const FieldSurface::Vertex> vertices,
+                                                   std::span<const double> stepsMetres,
+                                                   History history, std::vector<Vertex>& output,
+                                                   std::size_t budget = MaxPackedBytes)
+    {
+        if (stepsMetres.empty() || stepsMetres.size()!=vertices.size()) return Status::InvalidInput;
+        if (vertices.size()>MaxVertices || vertices.size()>budget/sizeof(Vertex)) return Status::LimitExceeded;
+        double minimum=(std::numeric_limits<double>::max)();
+        for (const double step:stepsMetres)
+        {
+            if (!(step>0.) || !std::isfinite(step)) return Status::InvalidInput;
+            minimum=(std::min)(minimum,step);
+        }
+        return Detail::Pack(frame, centre, vertices.size(), [&](std::size_t i) {
+            return Detail::PreviewMetres(vertices[i]);
+        },minimum,history,output,budget,stepsMetres);
     }
 }
