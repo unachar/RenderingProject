@@ -114,6 +114,96 @@ bool UnifiedPlanetAtmosphereIntegrateLeg(float radiusAtAnchor, float anchorHeigh
     return true;
 }
 
+// Shared geometry for direct and sunlight rays. All parameters are in metres
+// except the explicitly supplied maximumWorldDistance.
+struct UnifiedPlanetAtmosphereOpticalRay
+{
+    float3 LocalView;
+    float AnchorHeight;
+    float AnchorMu;
+    float RadiusAtAnchor;
+    float HeightGuard;
+    float LengthMetres;
+    float2 IntervalMetres;
+    uint GroundHit;
+};
+
+uint UnifiedPlanetAtmospherePrepareOpticalRay(UnifiedPlanetAtmosphereFrame frame, float3 localView,
+                                              float maximumWorldDistance, out UnifiedPlanetAtmosphereOpticalRay ray)
+{
+    ray = (UnifiedPlanetAtmosphereOpticalRay)0;
+    if (frame.Enabled == 0u)
+        return UnifiedAtmosphereLegacy;
+    if (!UnifiedAtmosphereNormalize(localView,ray.LocalView))
+        return UnifiedAtmosphereInvalidInput;
+
+    UnifiedPlanetAtmosphereInterval clip;
+    uint status = UnifiedAtmosphereClip(frame,localView,maximumWorldDistance,clip);
+    if (status != UnifiedAtmosphereOk)
+        return status;
+
+    precise float distance = clip.EndMetres-clip.StartMetres;
+    const float heightGuard = min(0.005f*kMieScaleHeight,0.005f*frame.ThicknessMetres);
+    const float endpointGuard = UnifiedPlanetAtmosphereFloatGuard * max(1.0f,max(clip.StartMetres,clip.EndMetres));
+    if (!(distance > endpointGuard) || endpointGuard > heightGuard)
+        return UnifiedAtmospherePrecisionLoss;
+
+    float anchorHeight = frame.AltitudeMetres;
+    float anchorMu = ray.LocalView.y;
+    if (clip.StartMetres > 0.0f)
+    {
+        float2 shellRoots;
+        status = UnifiedAtmosphereSphereRoots(frame,ray.LocalView,frame.ThicknessMetres,shellRoots);
+        if (status != UnifiedAtmosphereOk)
+            return status;
+        const float chordLength = shellRoots.y-shellRoots.x;
+        const float chordGuard = UnifiedPlanetAtmosphereFloatGuard * max(abs(shellRoots.x),abs(shellRoots.y));
+        if (!(chordLength > chordGuard))
+            return UnifiedAtmospherePrecisionLoss;
+        // Known entry altitude and inward radial cosine from the shell chord.
+        anchorHeight = frame.ThicknessMetres;
+        anchorMu = max(-1.0f,-0.5f*chordLength/(frame.GroundRadiusMetres+anchorHeight));
+    }
+    ray.AnchorHeight = anchorHeight;
+    ray.AnchorMu = anchorMu;
+    ray.RadiusAtAnchor = frame.GroundRadiusMetres+anchorHeight;
+    ray.HeightGuard = heightGuard;
+    ray.LengthMetres = distance;
+    ray.IntervalMetres = float2(clip.StartMetres,clip.EndMetres);
+    ray.GroundHit = clip.GroundHit ? 1u : 0u;
+    return UnifiedAtmosphereOk;
+}
+
+float UnifiedPlanetAtmosphereClosest(UnifiedPlanetAtmosphereOpticalRay ray)
+{
+    return clamp(-ray.RadiusAtAnchor*ray.AnchorMu,0.0f,ray.LengthMetres);
+}
+
+bool UnifiedPlanetAtmosphereRayColumns(UnifiedPlanetAtmosphereFrame frame, UnifiedPlanetAtmosphereOpticalRay ray,
+                                        uint stepsPerLeg, out float3 columns)
+{
+    // Quadratically spaced two-point Gauss intervals concentrate the fixed
+    // evaluation budget where air is densest, including both orbital limbs.
+    const float lowest = UnifiedPlanetAtmosphereClosest(ray);
+    columns = 0.0f;
+    if (!UnifiedPlanetAtmosphereIntegrateLeg(ray.RadiusAtAnchor,ray.AnchorHeight,ray.AnchorMu,lowest,lowest,
+                                             -1.0f,frame.ThicknessMetres,ray.HeightGuard,stepsPerLeg,columns))
+        return false;
+    return UnifiedPlanetAtmosphereIntegrateLeg(ray.RadiusAtAnchor,ray.AnchorHeight,ray.AnchorMu,lowest,
+                                              ray.LengthMetres-lowest,1.0f,frame.ThicknessMetres,ray.HeightGuard,
+                                              stepsPerLeg,columns);
+}
+
+// Passing column lengths gives dimensionless optical depth; passing local
+// density gives the corresponding per-metre scattering and absorption.
+void UnifiedPlanetAtmosphereOpticalSplit(UnifiedPlanetAtmosphereOpticalCoefficients coefficients, float3 profile,
+                                          out float3 scatter, out float3 absorb)
+{
+    scatter = coefficients.RayleighMieScatter.rgb*profile.x + coefficients.RayleighMieScatter.w*profile.y;
+    absorb = coefficients.OzoneMieExtinction.rgb*profile.z +
+             (coefficients.OzoneMieExtinction.w-coefficients.RayleighMieScatter.w)*profile.y;
+}
+
 UnifiedPlanetAtmosphereOpticalResult UnifiedPlanetAtmosphereIntegrateOptics(
     UnifiedPlanetAtmosphereFrame frame, float3 worldView, float maximumWorldDistance,
     UnifiedPlanetAtmosphereOpticalCoefficients coefficients, uint stepsPerLeg)
@@ -131,62 +221,25 @@ UnifiedPlanetAtmosphereOpticalResult UnifiedPlanetAtmosphereIntegrateOptics(
     uint status = UnifiedAtmosphereMap(frame,0.0f,worldView,worldView,mapped);
     if (status != UnifiedAtmosphereOk)
         return UnifiedPlanetAtmosphereOpticalIdentity(status);
-    float3 view;
-    if (!UnifiedAtmosphereNormalize(mapped.View,view))
-        return UnifiedPlanetAtmosphereOpticalIdentity(UnifiedAtmosphereInvalidInput);
-
-    UnifiedPlanetAtmosphereInterval clip;
-    status = UnifiedAtmosphereClip(frame,mapped.View,maximumWorldDistance,clip);
+    UnifiedPlanetAtmosphereOpticalRay ray;
+    status = UnifiedPlanetAtmospherePrepareOpticalRay(frame,mapped.View,maximumWorldDistance,ray);
     if (status != UnifiedAtmosphereOk)
         return UnifiedPlanetAtmosphereOpticalIdentity(status);
 
-    precise float distance = clip.EndMetres-clip.StartMetres;
-    const float heightGuard = min(0.005f*kMieScaleHeight,0.005f*frame.ThicknessMetres);
-    const float endpointGuard = UnifiedPlanetAtmosphereFloatGuard * max(1.0f,max(clip.StartMetres,clip.EndMetres));
-    if (!(distance > endpointGuard) || endpointGuard > heightGuard)
+    float3 columns;
+    if (!UnifiedPlanetAtmosphereRayColumns(frame,ray,stepsPerLeg,columns))
         return UnifiedPlanetAtmosphereOpticalIdentity(UnifiedAtmospherePrecisionLoss);
+    float3 scatter, absorb;
+    UnifiedPlanetAtmosphereOpticalSplit(coefficients,columns,scatter,absorb);
 
-    float anchorHeight = frame.AltitudeMetres;
-    float anchorMu = view.y;
-    if (clip.StartMetres > 0.0f)
-    {
-        float2 shellRoots;
-        status = UnifiedAtmosphereSphereRoots(frame,view,frame.ThicknessMetres,shellRoots);
-        if (status != UnifiedAtmosphereOk)
-            return UnifiedPlanetAtmosphereOpticalIdentity(status);
-        const float chordLength = shellRoots.y-shellRoots.x;
-        const float chordGuard = UnifiedPlanetAtmosphereFloatGuard * max(abs(shellRoots.x),abs(shellRoots.y));
-        if (!(chordLength > chordGuard))
-            return UnifiedPlanetAtmosphereOpticalIdentity(UnifiedAtmospherePrecisionLoss);
-        // Use the known altitude at entry. The entry radial cosine is the
-        // negative projected half-chord divided by the atmosphere radius.
-        anchorHeight = frame.ThicknessMetres;
-        anchorMu = max(-1.0f,-0.5f*chordLength/(frame.GroundRadiusMetres+anchorHeight));
-    }
-
-    const float radiusAtAnchor = frame.GroundRadiusMetres+anchorHeight;
-    // Integrate toward increasing altitude on either side of closest approach.
-    // Quadratically spaced two-point Gauss intervals concentrate the fixed
-    // evaluation budget where air is densest, including both orbital limbs.
-    const float lowest = clamp(-radiusAtAnchor*anchorMu,0.0f,distance);
-    float3 columns = 0.0f;
-    if (!UnifiedPlanetAtmosphereIntegrateLeg(radiusAtAnchor,anchorHeight,anchorMu,lowest,lowest,
-                                             -1.0f,frame.ThicknessMetres,heightGuard,stepsPerLeg,columns) ||
-        !UnifiedPlanetAtmosphereIntegrateLeg(radiusAtAnchor,anchorHeight,anchorMu,lowest,distance-lowest,
-                                             1.0f,frame.ThicknessMetres,heightGuard,stepsPerLeg,columns))
-        return UnifiedPlanetAtmosphereOpticalIdentity(UnifiedAtmospherePrecisionLoss);
-
-    const float3 scatter = coefficients.RayleighMieScatter.rgb*columns.x + coefficients.RayleighMieScatter.w*columns.y;
-    const float3 absorb = coefficients.OzoneMieExtinction.rgb*columns.z +
-                          (coefficients.OzoneMieExtinction.w-coefficients.RayleighMieScatter.w)*columns.y;
     UnifiedPlanetAtmosphereOpticalResult result;
     result.Transmittance = float4(exp(-scatter-absorb),1);
-    result.Columns = float4(columns,distance);
+    result.Columns = float4(columns,ray.LengthMetres);
     result.ScatteringOpticalDepth = float4(scatter,0);
     result.AbsorptionOpticalDepth = float4(absorb,0);
-    result.IntervalMetres = float2(clip.StartMetres,clip.EndMetres);
+    result.IntervalMetres = ray.IntervalMetres;
     result.Status = UnifiedAtmosphereOk;
-    result.GroundHit = clip.GroundHit ? 1u : 0u;
+    result.GroundHit = ray.GroundHit;
     return result;
 }
 #endif
