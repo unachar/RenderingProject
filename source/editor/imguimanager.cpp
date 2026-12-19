@@ -185,6 +185,12 @@ bool ImGuiManager::Init(HWND hwnd, ID3D12Device* device, ID3D12CommandQueue* com
     return true;
 }
 
+namespace FieldGraphHooks
+{
+    void Shutdown();
+    bool HasFocus();
+}
+
 void ImGuiManager::Uninit()
 {
     // 終了直前の変更（2 秒ごとの自動保存より後）も失わないように保存する
@@ -192,6 +198,7 @@ void ImGuiManager::Uninit()
     {
         EditorPreferences::SaveIfChanged();
     }
+    FieldGraphHooks::Shutdown();
     NiagaraWindow::Shutdown();
     UnaCodeSpaceWindow::Shutdown();
     UnaBlueprintWindow::Shutdown();
@@ -282,7 +289,8 @@ void ImGuiManager::Update()
     }
 
     ImGuiIO& io = ImGui::GetIO();
-    if (!NiagaraWindow::HasFocus() && !UnaCodeSpaceWindow::HasFocus() && !UnaBlueprintWindow::HasFocus() && !io.WantTextInput && io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_Z, false))
+    const bool fieldGraphFocused = FieldGraphHooks::HasFocus();
+    if (!fieldGraphFocused && !NiagaraWindow::HasFocus() && !UnaCodeSpaceWindow::HasFocus() && !UnaBlueprintWindow::HasFocus() && !io.WantTextInput && io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_Z, false))
     {
         if (io.KeyShift && MaterialEditorHasFocus())
         {
@@ -301,7 +309,7 @@ void ImGuiManager::Update()
             Undo();
         }
     }
-    if (!NiagaraWindow::HasFocus() && !UnaCodeSpaceWindow::HasFocus() && !UnaBlueprintWindow::HasFocus() && !io.WantTextInput && io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_Y, false))
+    if (!fieldGraphFocused && !NiagaraWindow::HasFocus() && !UnaCodeSpaceWindow::HasFocus() && !UnaBlueprintWindow::HasFocus() && !io.WantTextInput && io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_Y, false))
     {
         if (MaterialEditorHasFocus())
         {
@@ -315,7 +323,7 @@ void ImGuiManager::Update()
 
     MaterialPreview::SetVisible(false);
     // Ctrl+S：シーンを保存（未保存の新規シーンなら名前を付けて保存）、Ctrl+Shift+S：名前を付けて保存、Ctrl+N：新規シーン
-    if (!io.WantTextInput && io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_S, false) && !MaterialEditorHasFocus() && !NiagaraWindow::HasFocus() && !UnaCodeSpaceWindow::HasFocus() && !UnaBlueprintWindow::HasFocus())
+    if (!fieldGraphFocused && !io.WantTextInput && io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_S, false) && !MaterialEditorHasFocus() && !NiagaraWindow::HasFocus() && !UnaCodeSpaceWindow::HasFocus() && !UnaBlueprintWindow::HasFocus())
     {
         SaveCurrentScene(io.KeyShift);
         string error;
@@ -325,14 +333,14 @@ void ImGuiManager::Update()
             AddLog("Scene save failed: %s", error.c_str());
         }
     }
-    if (!NiagaraWindow::HasFocus() && !UnaCodeSpaceWindow::HasFocus() && !UnaBlueprintWindow::HasFocus() && !io.WantTextInput && io.KeyCtrl && !io.KeyShift && ImGui::IsKeyPressed(ImGuiKey_N, false))
+    if (!fieldGraphFocused && !NiagaraWindow::HasFocus() && !UnaCodeSpaceWindow::HasFocus() && !UnaBlueprintWindow::HasFocus() && !io.WantTextInput && io.KeyCtrl && !io.KeyShift && ImGui::IsKeyPressed(ImGuiKey_N, false))
     {
         RequestNewScene();
     }
     ProcessDroppedFiles();
     EditorShell::HandleGlobalShortcuts(); // F1 ショートカット一覧 / F3 コマンド検索 / Ctrl+, 設定
     // マテリアルグラフ操作中の Q / W / E / R（整列・配置キー）でギズモが切り替わらないようにする
-    const bool canSwitchGizmo = !io.WantTextInput && !ImGui::IsAnyItemActive() &&
+    const bool canSwitchGizmo = !fieldGraphFocused && !io.WantTextInput && !ImGui::IsAnyItemActive() &&
                                 !ImGui::IsMouseDown(ImGuiMouseButton_Right) && !ImGuizmo::IsUsingAny() &&
                                 !MaterialGraphEditor::HasFocus() && !NiagaraWindow::HasFocus() && !UnaCodeSpaceWindow::HasFocus() && !UnaBlueprintWindow::HasFocus();
     if (canSwitchGizmo)
@@ -363,7 +371,7 @@ void ImGuiManager::Update()
         }
     }
     // Ctrl+D：複製（Unityと同じ）。入力中・ギズモ操作中・カメラ飛行中・マテリアルエディター操作中は無効
-    if (!io.WantTextInput && io.KeyCtrl && !io.KeyShift && !io.KeyAlt && !ImGui::IsAnyItemActive() &&
+    if (!fieldGraphFocused && !io.WantTextInput && io.KeyCtrl && !io.KeyShift && !io.KeyAlt && !ImGui::IsAnyItemActive() &&
         !ImGuizmo::IsUsingAny() && !ImGui::IsMouseDown(ImGuiMouseButton_Right) && !MaterialEditorHasFocus() && !NiagaraWindow::HasFocus() && !UnaCodeSpaceWindow::HasFocus() && !UnaBlueprintWindow::HasFocus() &&
         !m_AssetBrowserFocused && // アセットブラウザでの Ctrl+D はアセットの複製
         ImGui::IsKeyPressed(ImGuiKey_D, false))

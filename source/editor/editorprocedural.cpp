@@ -1,9 +1,11 @@
 ﻿#include "pch.h"
 #include "editorworkspace.h"
+#include "fieldgraphwindow.h"
 #include "dlssupscaler.h"
 #include "imguimanager.h"
 #include "proceduralscene.h"
 #include "proceduralio.h"
+#include "projectmanager.h"
 #include "terrainediting.h"
 #include "vertexdeformation.h"
 #include "nrddenoiser.h"
@@ -12,6 +14,7 @@
 #include "rendering/field/fieldmeshbridge.h"
 #include "rendering/field/fieldrecipe.h"
 #include "rendering/field/planetpatchpreview.h"
+#include "rendering/field/planetadaptivedemo.h"
 
 #include <algorithm>
 #include <array>
@@ -254,6 +257,12 @@ namespace
     }
 }
 
+namespace FieldGraphHooks
+{
+    void Shutdown() { FieldGraphWindow::Shutdown(); }
+    bool HasFocus() { return FieldGraphWindow::HasFocus(); }
+}
+
 void ImGuiManager::DrawProceduralWindow()
 {
     ImGui::SetNextWindowSize(ImVec2(800.0f, 670.0f), ImGuiCond_FirstUseEver);
@@ -267,6 +276,47 @@ void ImGuiManager::DrawProceduralWindow()
     static Procedural::TerrainEditState terrainEdit;
     static char presetPath[260] = "Save/terrain.proc";
     static string status;
+    // Both the preset baker and the graph baker place standard scene meshes,
+    // using one transaction for upload, selection, and the Undo baseline.
+    const auto placeFieldMesh = [](const FieldSurface::Mesh& mesh, const char* name, const float* position)
+    {
+        if (mesh.indices.empty() || !std::isfinite(position[0]) || !std::isfinite(position[1]) ||
+            !std::isfinite(position[2]))
+            return false;
+        auto entity = World::CreateEntity();
+        if (!entity.IsValid())
+            return false;
+        bool uploaded = false;
+        try
+        {
+            entity.Add<TransformComponent>().Add<MeshComponent>().Add<MaterialComponent>().Add<NameComponent>();
+            entity.SetName(std::string(name) + " " + std::to_string(entity.GetID()));
+            auto& transform = entity.Get<TransformComponent>();
+            transform.Position = {position[0], position[1], position[2]};
+            XMStoreFloat4x4(&transform.WorldMatrix, XMMatrixTranslation(position[0], position[1], position[2]));
+            transform.IsDirty = true;
+            auto& material = entity.Get<MaterialComponent>();
+            material.ShaderClassMode = MaterialMode::Manual;
+            material.ShaderClass = ShaderClass::PBR;
+            material.UseTexture = false;
+            uploaded = FieldMeshBridge::Upload(entity.GetID(), mesh);
+        }
+        catch (const std::exception&)
+        {
+            // A failed setup or GPU allocation must not leave an entity or an Undo record.
+        }
+        if (!uploaded)
+        {
+            World::DestroyEntity(entity);
+            return false;
+        }
+        EntitySnapshot missing{};
+        missing.Entity = entity.GetID();
+        PushUndoSnapshot(missing);
+        SelectEntity(entity.GetID());
+        return true;
+    };
+
     const float statusHeight = ImGui::GetTextLineHeightWithSpacing() * 2.0f;
     if (ImGui::BeginTabBar("ProceduralTabs"))
     {
@@ -435,7 +485,7 @@ void ImGuiManager::DrawProceduralWindow()
                                "同一 LOD のプレビュー専用で保存や Undo の対象にはなりません。Play や Undo/Redo を行うと停止します。");
             ImGui::TextUnformatted(ProceduralScene::PlanetPreviewStatus());
             ImGui::Separator();
-            enum class PlanetBake { Off, Baked, Thermal };
+            enum class PlanetBake { Off, Baked, Thermal, AdaptiveAsteroid };
             static FieldRecipes::Recipe recipe;
             static PlanetBake planetPatch = PlanetBake::Off;
             static float placement[3]{};
@@ -462,6 +512,7 @@ void ImGuiManager::DrawProceduralWindow()
             }
 
             namespace PatchPreview = UnifiedField::PlanetPatchPreview;
+            namespace AdaptiveDemo = UnifiedField::PlanetAdaptiveDemo;
             ImGui::TextWrapped("フィールドの表面をメッシュ化してシーンに配置します。"
                                "シーンには形状を保存し、SDFを作り直すための設定は別のレシピに保存できます。");
             ImGui::BeginDisabled(job.valid());
@@ -469,6 +520,8 @@ void ImGuiManager::DrawProceduralWindow()
             auto draft = recipe;
             const auto presetLabel = [](PlanetBake mode, FieldPresets::Preset shape)
             {
+                if (mode == PlanetBake::AdaptiveAsteroid)
+                    return static_cast<const char*>(AdaptiveDemo::Name);
                 if (mode == PlanetBake::Thermal)
                     return static_cast<const char*>(PatchPreview::ThermalName);
                 if (mode == PlanetBake::Baked)
@@ -492,9 +545,14 @@ void ImGuiManager::DrawProceduralWindow()
                     planetPatch = PlanetBake::Baked;
                 if (ImGui::Selectable(PatchPreview::ThermalName, planetPatch == PlanetBake::Thermal))
                     planetPatch = PlanetBake::Thermal;
+                if (ImGui::Selectable(AdaptiveDemo::Name, planetPatch == PlanetBake::AdaptiveAsteroid))
+                    planetPatch = PlanetBake::AdaptiveAsteroid;
                 ImGui::EndCombo();
             }
-            if (planetPatch != PlanetBake::Off)
+            if (planetPatch == PlanetBake::AdaptiveAsteroid)
+                ImGui::TextWrapped("洞窟とクレーターの周辺を細分化した固定サンプルです。"
+                                   "異なる LOD が混在する一枚のメッシュを生成します。カメラに追従する LOD ではありません。");
+            else if (planetPatch != PlanetBake::Off)
             {
                 ImGui::TextWrapped("同じ解像度の地形2チャンクを縮小して配置します。惑星全体やLODの切り替えは含みません。");
                 if (planetPatch == PlanetBake::Thermal)
@@ -534,7 +592,23 @@ void ImGuiManager::DrawProceduralWindow()
                 {
                     job = std::async(std::launch::async, [params = recipe, mode = planetPatch] {
                         FieldBake result;
-                        if (mode == PlanetBake::Thermal)
+                        if (mode == PlanetBake::AdaptiveAsteroid)
+                        {
+                            using Adaptive = UnifiedField::PlanetAdaptiveSurface::Status;
+                            UnifiedField::PlanetAdaptiveSurface::Result adaptive;
+                            const auto status = AdaptiveDemo::Build(adaptive);
+                            if (status == Adaptive::Ok)
+                            {
+                                result.Mesh = std::move(adaptive.mesh);
+                                result.Status = FieldSurface::Status::Ok;
+                            }
+                            else
+                            {
+                                result.Status = status == Adaptive::LimitExceeded ? FieldSurface::Status::LimitExceeded
+                                                                                : FieldSurface::Status::InvalidSample;
+                            }
+                        }
+                        else if (mode == PlanetBake::Thermal)
                             result.Status = PatchPreview::BuildThermal(result.Mesh);
                         else if (mode == PlanetBake::Baked)
                             result.Status = PatchPreview::Build(result.Mesh);
@@ -566,46 +640,9 @@ void ImGuiManager::DrawProceduralWindow()
                 ImGui::BeginDisabled(!validPosition);
                 if (ImGui::Button("シーンにメッシュを追加") && validPosition)
                 {
-                    // Only the CPU extraction runs on the worker. Scene ownership and GPU upload stay here.
-                    auto entity = World::CreateEntity();
-                    if (entity.IsValid())
-                    {
-                        entity.Add<TransformComponent>().Add<MeshComponent>().Add<MaterialComponent>().Add<NameComponent>();
-                        entity.SetName(std::string(presetLabel(planetPatch, recipe.Shape)) +
-                                       " " + std::to_string(entity.GetID()));
-                        auto& transform = entity.Get<TransformComponent>();
-                        transform.Position = {placement[0], placement[1], placement[2]};
-                        XMStoreFloat4x4(&transform.WorldMatrix, XMMatrixTranslation(placement[0], placement[1], placement[2]));
-                        transform.IsDirty = true;
-                        auto& material = entity.Get<MaterialComponent>();
-                        material.ShaderClassMode = MaterialMode::Manual;
-                        material.ShaderClass = ShaderClass::PBR;
-                        material.UseTexture = false;
-                        bool uploaded = false;
-                        try
-                        {
-                            uploaded = FieldMeshBridge::Upload(entity.GetID(), baked);
-                        }
-                        catch (const std::exception&)
-                        {
-                            // Roll back this fresh entity just as for a failed GPU allocation.
-                        }
-                        if (uploaded)
-                        {
-                            EntitySnapshot missing{};
-                            missing.Entity = entity.GetID();
-                            PushUndoSnapshot(missing);
-                            SelectEntity(entity.GetID());
-                            status = "メッシュを追加しました。Ctrl+Z で取り消せます。";
-                        }
-                        else
-                        {
-                            World::DestroyEntity(entity);
-                            status = "メッシュの転送に失敗しました。シーンへの追加を取り消しました。";
-                        }
-                    }
-                    else
-                        status = "シーンにオブジェクトを作成できませんでした。";
+                    status = placeFieldMesh(baked, presetLabel(planetPatch, recipe.Shape), placement)
+                                 ? "メッシュを追加しました。Ctrl+Z で取り消せます。"
+                                 : "メッシュを追加できませんでした。シーンは変更していません。";
                 }
                 ImGui::EndDisabled();
                 if (!validPosition)
@@ -619,6 +656,11 @@ void ImGuiManager::DrawProceduralWindow()
             }
             if (!planetPatch)
                 DrawFieldSlice(recipe);
+            ImGui::EndTabItem();
+        }
+        if (ImGui::BeginTabItem("Field Studio: ノード"))
+        {
+            FieldGraphWindow::Draw(placeFieldMesh, !ProjectManager::IsPlaying());
             ImGui::EndTabItem();
         }
         if (ImGui::BeginTabItem("動き"))

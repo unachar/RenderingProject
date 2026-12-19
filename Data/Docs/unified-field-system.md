@@ -263,8 +263,8 @@ The field graph compiler assigns a bounded program of up to 32 reachable
 operations with the same 48-byte node ABI used by the HLSL evaluator. It can
 produce a usable program or report validation errors without replacing the
 last good program. The portable test checks the wire layout, evaluation
-order and primitive semantics; full graph authoring and draw integration are
-separate milestones.
+order and primitive semantics; the renderer still does not evaluate these
+programs directly in a draw pass.
 
 To compile the portable shader references and their parity fixtures, put an
 official DXC on PATH or set `DXC` to its executable location:
@@ -279,3 +279,28 @@ The shader tests compile dynamic resource accesses and check fixed-value DXIL
 results against the CPU contract. They do not dispatch on a device. The mesh
 classifier counts allocation candidates; its upper bound is not the draw
 count, particularly for zero-valued samples.
+
+### Authoring a graph and baking the mixed-LOD sample
+
+**Field Studio: ノード** in the procedural editor uses the existing NodeEditor canvas.
+Place shape or CSG nodes, connect their surface pins to the single output, and
+fix any reported compile errors. Generate a CPU mesh and inspect the wireframe
+before choosing **シーンにメッシュを追加**. Operations are bounded; a graph that reaches the
+bake box boundary is rejected as an open surface. Edits invalidate previous
+bakes. The graph itself is session-only in this release; the resulting scene
+mesh uses the regular save and Undo path.
+
+**Asteroid Cave (Mixed LOD)** is a separate baked preset. The cave and crater
+regions use a finer lattice than the surrounding rock. This is a fixed closed
+object, not a dynamic planetary cut. The portable mesh validation checks
+opposite winding on mixed-resolution edges, including after float conversion.
+
+### Software shader execution
+
+For an optional Vulkan CPU-device integration test, follow the header of
+`tools/test_unified_field_software_vulkan.cpp`. It dispatches the existing
+compiled HLSL evaluator and the classify/validate/emit mesh stages over real
+bound buffers and reads the results back. It rejects GPU devices deliberately
+and runs the WaveOps comparison only if the CPU implementation supports it.
+The host-built prefix is a verification fixture, not production GPU
+compaction. Passing this test does not validate DirectX 12 or RTX performance.
