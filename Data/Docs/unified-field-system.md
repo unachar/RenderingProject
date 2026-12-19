@@ -175,3 +175,17 @@ editor camera repeatedly across patch boundaries, rapidly changing direction
 while generation is in flight, toggling the preview, and switching or saving
 scenes during generation. Verify the DX12 debug layer, rendering and retirement
 in multiple in-flight frames; then measure CPU/GPU latency and peak VRAM.
+
+## Additional portable shape evaluators
+
+`rendering/field/fieldshapes.h` adds analytic rounded box, segment capsule,
+capped cylinder, capped cone/frustum and plane distances. An ellipsoid with
+unequal radii returns a conservative bound, not the exact Euclidean distance;
+a gyroid is an uncertified signed isosurface. Gyroids can be extracted, but
+their raw values must not be used as ray steps. These are C++ evaluators, not
+new presets or GPU passes.
+
+```sh
+c++ -std=c++17 -O2 -Wall -Wextra -Werror -pedantic -Isource \
+  tools/test_field_shapes.cpp -o /tmp/field_shapes && /tmp/field_shapes
+```
