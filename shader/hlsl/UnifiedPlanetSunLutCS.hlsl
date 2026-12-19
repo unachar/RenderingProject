@@ -9,14 +9,6 @@
 // view until publication. UAV barrier after Build and after Publish, then
 // make the grid visible to the query SRV. No concurrent query and rebuild.
 // Never reuse an epoch for a different resource, or consume non-Ok columns.
-static const uint PlanetSunGeometryHeader = 0u;
-static const uint PlanetSunLayoutHeader = 16u;
-static const uint PlanetSunStatusHeader = 32u;
-static const uint PlanetSunCompleted = 32u;
-static const uint PlanetSunPublishedEpoch = 36u;
-static const uint PlanetSunErrorFlags = 40u;
-static const uint PlanetSunMetadataBytes = 48u;
-
 cbuffer PlanetSunLutConstants : register(b0)
 {
     UnifiedPlanetSunLutKey PlanetSunBuildKey;
@@ -114,35 +106,11 @@ UnifiedPlanetSunLutResult PlanetSunReadColumn(UnifiedPlanetSunLutQuery request)
     result.Status = UnifiedPlanetSunLutNotReady;
     if (!PlanetSunMetadataBound())
         return result;
-    const uint4 state = PlanetSunMetadata.Load4(PlanetSunStatusHeader);
-    if (state.y == 0u || state.z != 0u)
-        return result;
-    if (state.y != key.Epoch || !PlanetSunExactHeaders(key))
-    {
-        result.Status = UnifiedPlanetSunLutKeyMismatch;
-        return result;
-    }
-    if (state.x != key.Width*key.Height || stride != 16u || count < state.x)
-        return result;
-
-    bool replaceOzone;
-    float ozoneColumn;
-    result.Status = UnifiedPlanetSunLutOzoneEdge(key,request.Altitude,ray,replaceOzone,ozoneColumn,result.OzoneEvaluations);
+    result.Status = UnifiedPlanetSunLutPublicationStatus(key,PlanetSunMetadata.Load4(PlanetSunGeometryHeader),
+        PlanetSunMetadata.Load4(PlanetSunLayoutHeader),PlanetSunMetadata.Load4(PlanetSunStatusHeader),count,stride);
     if (result.Status != UnifiedAtmosphereOk)
         return result;
-    const float2 grid = UnifiedPlanetSunLutGrid(key,request.Altitude,ray.LengthMetres);
-    float3 columns;
-    if (!UnifiedPlanetSunLutInterpolate(PlanetSunReadGrid,key,grid,!replaceOzone,columns))
-    {
-        result.Status = UnifiedPlanetSunLutInvalidTap;
-        return result;
-    }
-    if (replaceOzone)
-        columns.z = ozoneColumn;
-    result.Status = UnifiedAtmosphereOk;
-    result.Grid = grid;
-    result.Columns = float4(columns,1.0f);
-    return result;
+    return UnifiedPlanetSunLutReadVisibleColumn(PlanetSunReadGrid,key,request.Altitude,ray);
 }
 
 [numthreads(64, 1, 1)]

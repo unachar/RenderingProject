@@ -102,45 +102,100 @@ uint UnifiedPlanetSkySolar(UnifiedPlanetAtmosphereFrame frame, float height, flo
     return UnifiedAtmosphereOk;
 }
 
+struct UnifiedPlanetSkyViewSample
+{
+    float3 Density;
+    float3 Extinction;
+    float3 Tau;
+    float Height;
+    bool NeedsSolar;
+};
+
+bool UnifiedPlanetSkyReadViewSample(UnifiedPlanetAtmosphereFrame frame, UnifiedPlanetAtmosphereOpticalRay ray,
+                                     UnifiedPlanetSkyScatteringParameters p, float s, float ds,
+                                     out UnifiedPlanetSkyViewSample sample)
+{
+    sample = (UnifiedPlanetSkyViewSample)0;
+    if (!UnifiedPlanetAtmosphereOpticalHeight(ray.RadiusAtAnchor,ray.AnchorHeight,ray.AnchorMu,
+                                               s,frame.ThicknessMetres,ray.HeightGuard,sample.Height))
+        return false;
+    sample.Density = AtmosphereDensityAtAltitude(sample.Height);
+    float3 scattering, absorption;
+    UnifiedPlanetAtmosphereOpticalSplit(p.Medium,sample.Density,scattering,absorption);
+    sample.Extinction = scattering+absorption;
+    sample.Tau = sample.Extinction*ds;
+    sample.NeedsSolar = any(scattering > 0.0f) && any(p.SunIrradianceAndG.rgb > 0.0f);
+    return true;
+}
+
+float UnifiedPlanetSkySampleSolarMu(UnifiedPlanetAtmosphereFrame frame, UnifiedPlanetSkyLightFrame light,
+                                    float s, float height)
+{
+    precise float solarProjection = light.AnchorDotSun + s*light.ViewDotSun;
+    return clamp(solarProjection/(frame.GroundRadiusMetres+height),-1.0f,1.0f);
+}
+
+void UnifiedPlanetSkyBlendSolar(UnifiedPlanetSkyLightFrame light, UnifiedPlanetSkyScatteringParameters p,
+                                UnifiedPlanetSkyViewSample sample, float ds, float3 solarTransmittance,
+                                inout UnifiedPlanetSkyState state)
+{
+    const float3 rayleigh = p.Medium.RayleighMieScatter.rgb*sample.Density.x;
+    const float mie = p.Medium.RayleighMieScatter.w*sample.Density.y;
+    const float3 source = p.SunIrradianceAndG.rgb * solarTransmittance *
+                          (rayleigh*light.RayleighPhase + mie*light.MiePhase);
+    const float3 integratedLength = float3(UnifiedFieldVolumeIntegratedLength(ds,sample.Extinction.x,sample.Tau.x),
+                                           UnifiedFieldVolumeIntegratedLength(ds,sample.Extinction.y,sample.Tau.y),
+                                           UnifiedFieldVolumeIntegratedLength(ds,sample.Extinction.z,sample.Tau.z));
+    const float3 localRadiance = source*integratedLength;
+    state.Radiance += float3(UnifiedFieldVolumeThroughput(localRadiance.x,state.Depth.x),
+                             UnifiedFieldVolumeThroughput(localRadiance.y,state.Depth.y),
+                             UnifiedFieldVolumeThroughput(localRadiance.z,state.Depth.z));
+}
+
 uint UnifiedPlanetSkyAccumulate(UnifiedPlanetAtmosphereFrame frame, UnifiedPlanetAtmosphereOpticalRay ray,
                                 UnifiedPlanetSkyLightFrame light, UnifiedPlanetSkyScatteringParameters p,
                                 float s, float ds, inout UnifiedPlanetSkyState state)
 {
-    float height;
-    if (!UnifiedPlanetAtmosphereOpticalHeight(ray.RadiusAtAnchor,ray.AnchorHeight,ray.AnchorMu,
-                                               s,frame.ThicknessMetres,ray.HeightGuard,height))
+    UnifiedPlanetSkyViewSample sample;
+    if (!UnifiedPlanetSkyReadViewSample(frame,ray,p,s,ds,sample))
         return UnifiedAtmospherePrecisionLoss;
-    const float3 density = AtmosphereDensityAtAltitude(height);
     ++state.Statistics.x;
-
-    float3 scattering, absorption;
-    UnifiedPlanetAtmosphereOpticalSplit(p.Medium,density,scattering,absorption);
-    const float3 extinction = scattering+absorption;
-    const float3 tau = extinction*ds;
-    if (any(scattering > 0.0f) && any(p.SunIrradianceAndG.rgb > 0.0f))
+    if (sample.NeedsSolar)
     {
-        precise float solarProjection = light.AnchorDotSun + s*light.ViewDotSun;
-        const float solarMu = clamp(solarProjection/(frame.GroundRadiusMetres+height),-1.0f,1.0f);
+        const float solarMu = UnifiedPlanetSkySampleSolarMu(frame,light,s,sample.Height);
         float3 solarTransmittance;
-        const uint status = UnifiedPlanetSkySolar(frame,height,solarMu,p,state.Statistics,solarTransmittance);
+        const uint status = UnifiedPlanetSkySolar(frame,sample.Height,solarMu,p,state.Statistics,solarTransmittance);
         if (status != UnifiedAtmosphereOk)
             return status;
-
-        const float3 rayleigh = p.Medium.RayleighMieScatter.rgb*density.x;
-        const float mie = p.Medium.RayleighMieScatter.w*density.y;
-        const float3 source = p.SunIrradianceAndG.rgb * solarTransmittance *
-                              (rayleigh*light.RayleighPhase + mie*light.MiePhase);
-        const float3 integratedLength = float3(UnifiedFieldVolumeIntegratedLength(ds,extinction.x,tau.x),
-                                                UnifiedFieldVolumeIntegratedLength(ds,extinction.y,tau.y),
-                                                UnifiedFieldVolumeIntegratedLength(ds,extinction.z,tau.z));
-        const float3 localRadiance = source*integratedLength;
-        state.Radiance += float3(UnifiedFieldVolumeThroughput(localRadiance.x,state.Depth.x),
-                                 UnifiedFieldVolumeThroughput(localRadiance.y,state.Depth.y),
-                                 UnifiedFieldVolumeThroughput(localRadiance.z,state.Depth.z));
+        UnifiedPlanetSkyBlendSolar(light,p,sample,ds,solarTransmittance,state);
     }
     // Transmission does not depend on whether the sun is present.
-    state.Depth += tau;
+    state.Depth += sample.Tau;
     return UnifiedAtmosphereOk;
+}
+
+// Distance and integration length, in front-to-back order. Zero length means
+// no evaluation. Direct and cached solar paths must use the same view nodes.
+void UnifiedPlanetSkyLegBin(float lowest, float length, bool front, uint samples,
+                             uint bin, uint bins, float inv, out float2 first, out float2 second)
+{
+    first = second = 0.0f;
+    const float u0 = float(bin)*inv;
+    const float u1 = bin+1u == bins ? 1.0f : float(bin+1u)*inv;
+    const float a = front ? lowest-length*(1.0f-u0)*(1.0f-u0) : lowest+length*u0*u0;
+    const float b = front ? lowest-length*(1.0f-u1)*(1.0f-u1) : lowest+length*u1*u1;
+    const float midpoint = a+0.5f*(b-a);
+    const float halfWidth = 0.5f*(b-a);
+    if (halfWidth <= 0.0f)
+        return;
+    if (2u*bin+1u == samples)
+        first = float2(midpoint,b-a);
+    else
+    {
+        const float offset = halfWidth*0.5773502691896258f;
+        first = float2(midpoint-offset,halfWidth);
+        second = float2(midpoint+offset,halfWidth);
+    }
 }
 
 uint UnifiedPlanetSkyLeg(UnifiedPlanetAtmosphereFrame frame, UnifiedPlanetAtmosphereOpticalRay ray,
@@ -154,30 +209,16 @@ uint UnifiedPlanetSkyLeg(UnifiedPlanetAtmosphereFrame frame, UnifiedPlanetAtmosp
     [loop]
     for (uint bin=0u; bin<bins; ++bin)
     {
-        const float u0 = float(bin)*inv;
-        const float u1 = bin+1u == bins ? 1.0f : float(bin+1u)*inv;
-        // Both legs are processed front-to-back, not in the order used for
-        // integrating only optical columns. The shorter bins are nearest air.
-        const float a = front ? lowest-length*(1.0f-u0)*(1.0f-u0) : lowest+length*u0*u0;
-        const float b = front ? lowest-length*(1.0f-u1)*(1.0f-u1) : lowest+length*u1*u1;
-        const float midpoint = a+0.5f*(b-a);
-        const float halfWidth = 0.5f*(b-a);
-        if (halfWidth <= 0.0f)
+        float2 first, second;
+        UnifiedPlanetSkyLegBin(lowest,length,front,samples,bin,bins,inv,first,second);
+        if (first.y == 0.0f)
             continue;
-        if (2u*bin+1u == samples)
+        uint status = UnifiedPlanetSkyAccumulate(frame,ray,light,p,first.x,first.y,state);
+        if (status != UnifiedAtmosphereOk)
+            return status;
+        if (second.y != 0.0f)
         {
-            const uint status = UnifiedPlanetSkyAccumulate(frame,ray,light,p,midpoint,b-a,state);
-            if (status != UnifiedAtmosphereOk)
-                return status;
-        }
-        else
-        {
-            // Two ordered half-segments, evaluated at Gauss-Legendre nodes.
-            const float offset = halfWidth*0.5773502691896258f;
-            uint status = UnifiedPlanetSkyAccumulate(frame,ray,light,p,midpoint-offset,halfWidth,state);
-            if (status != UnifiedAtmosphereOk)
-                return status;
-            status = UnifiedPlanetSkyAccumulate(frame,ray,light,p,midpoint+offset,halfWidth,state);
+            status = UnifiedPlanetSkyAccumulate(frame,ray,light,p,second.x,second.y,state);
             if (status != UnifiedAtmosphereOk)
                 return status;
         }
@@ -185,49 +226,52 @@ uint UnifiedPlanetSkyLeg(UnifiedPlanetAtmosphereFrame frame, UnifiedPlanetAtmosp
     return UnifiedAtmosphereOk;
 }
 
-// Maximum view* (1 + 2*sunPerLeg) density evaluations: at most 1056.
-// This is an opt-in reference/preview, not a full-resolution real-time claim.
-// To display space/background, compose L + T*background in linear space,
-// using the GroundHit flag to prevent background appearing through ground.
-UnifiedPlanetSkyScatteringResult UnifiedPlanetSkySingleScatter(
-    UnifiedPlanetAtmosphereFrame frame, float3 worldView, float3 worldSun, float maximumWorldDistance,
-    UnifiedPlanetSkyScatteringParameters p)
+uint UnifiedPlanetSkyPrepare(UnifiedPlanetAtmosphereFrame frame, float3 worldView, float3 worldSun,
+                              float maximumWorldDistance, UnifiedPlanetSkyScatteringParameters p,
+                              out UnifiedPlanetAtmosphereOpticalRay ray, out UnifiedPlanetSkyLightFrame light)
 {
+    ray = (UnifiedPlanetAtmosphereOpticalRay)0;
+    light = (UnifiedPlanetSkyLightFrame)0;
     if (frame.Enabled == 0u)
-        return UnifiedPlanetSkyIdentity(UnifiedAtmosphereLegacy);
+        return UnifiedAtmosphereLegacy;
     if (!UnifiedPlanetSkyValidParameters(p))
-        return UnifiedPlanetSkyIdentity(UnifiedAtmosphereInvalidInput);
+        return UnifiedAtmosphereInvalidInput;
     UnifiedPlanetAtmosphereMapped mapped;
     uint status = UnifiedAtmosphereMap(frame,0.0f,worldView,worldSun,mapped);
     if (status != UnifiedAtmosphereOk)
-        return UnifiedPlanetSkyIdentity(status);
-    UnifiedPlanetAtmosphereOpticalRay ray;
+        return status;
     status = UnifiedPlanetAtmospherePrepareOpticalRay(frame,mapped.View,maximumWorldDistance,ray);
     if (status != UnifiedAtmosphereOk)
-        return UnifiedPlanetSkyIdentity(status);
+        return status;
 
     float3 localSun;
     if (!UnifiedAtmosphereNormalize(mapped.Sun,localSun))
-        return UnifiedPlanetSkyIdentity(UnifiedAtmosphereInvalidInput);
+        return UnifiedAtmosphereInvalidInput;
     const float theta = clamp(dot(ray.LocalView,localSun),-1.0f,1.0f);
     const float cameraRadius = frame.GroundRadiusMetres+frame.AltitudeMetres;
     precise float3 anchorRadial = float3(0.0f,cameraRadius,0.0f)+ray.IntervalMetres.x*ray.LocalView;
     float3 anchorUp;
     if (!UnifiedAtmosphereNormalize(anchorRadial,anchorUp))
-        return UnifiedPlanetSkyIdentity(UnifiedAtmospherePrecisionLoss);
-    UnifiedPlanetSkyLightFrame light;
+        return UnifiedAtmospherePrecisionLoss;
     light.AnchorDotSun = ray.RadiusAtAnchor*dot(anchorUp,localSun);
     light.ViewDotSun = theta;
     light.RayleighPhase = (3.0f/(16.0f*kLutPi))*(1.0f+theta*theta);
     light.MiePhase = CornetteShanksMiePhase(theta,p.SunIrradianceAndG.w);
 
-    const float lowest = UnifiedPlanetAtmosphereClosest(ray);
-    const float backLength = ray.LengthMetres-lowest;
-    const uint frontSamples = lowest > 0.0f ? (backLength > 0.0f ? (p.Budget.x+1u)/2u : p.Budget.x) : 0u;
-    UnifiedPlanetSkyState state = (UnifiedPlanetSkyState)0;
-    status = UnifiedPlanetSkyLeg(frame,ray,light,p,lowest,lowest,true,frontSamples,state);
-    if (status == UnifiedAtmosphereOk)
-        status = UnifiedPlanetSkyLeg(frame,ray,light,p,lowest,backLength,false,p.Budget.x-frontSamples,state);
+    return UnifiedAtmosphereOk;
+}
+
+void UnifiedPlanetSkySplitView(UnifiedPlanetAtmosphereOpticalRay ray, uint viewSamples,
+                               out float lowest, out float backLength, out uint frontSamples)
+{
+    lowest = UnifiedPlanetAtmosphereClosest(ray);
+    backLength = ray.LengthMetres-lowest;
+    frontSamples = lowest > 0.0f ? (backLength > 0.0f ? (viewSamples+1u)/2u : viewSamples) : 0u;
+}
+
+UnifiedPlanetSkyScatteringResult UnifiedPlanetSkyFinish(UnifiedPlanetAtmosphereOpticalRay ray,
+                                                          UnifiedPlanetSkyState state, uint status)
+{
     if (status != UnifiedAtmosphereOk)
         return UnifiedPlanetSkyIdentity(status);
     if (!UnifiedAtmosphereFinite(state.Radiance.x) || !UnifiedAtmosphereFinite(state.Radiance.y) ||
@@ -242,6 +286,30 @@ UnifiedPlanetSkyScatteringResult UnifiedPlanetSkySingleScatter(
     result.GroundHit = ray.GroundHit;
     result.Statistics = state.Statistics;
     return result;
+}
+
+// Maximum view* (1 + 2*sunPerLeg) density evaluations: at most 1056.
+// This is an opt-in reference/preview, not a full-resolution real-time claim.
+// To display space/background, compose L + T*background in linear space,
+// using the GroundHit flag to prevent background appearing through ground.
+UnifiedPlanetSkyScatteringResult UnifiedPlanetSkySingleScatter(
+    UnifiedPlanetAtmosphereFrame frame, float3 worldView, float3 worldSun, float maximumWorldDistance,
+    UnifiedPlanetSkyScatteringParameters p)
+{
+    UnifiedPlanetAtmosphereOpticalRay ray;
+    UnifiedPlanetSkyLightFrame light;
+    uint status = UnifiedPlanetSkyPrepare(frame,worldView,worldSun,maximumWorldDistance,p,ray,light);
+    UnifiedPlanetSkyState state = (UnifiedPlanetSkyState)0;
+    if (status == UnifiedAtmosphereOk)
+    {
+        float lowest, backLength;
+        uint frontSamples;
+        UnifiedPlanetSkySplitView(ray,p.Budget.x,lowest,backLength,frontSamples);
+        status = UnifiedPlanetSkyLeg(frame,ray,light,p,lowest,lowest,true,frontSamples,state);
+        if (status == UnifiedAtmosphereOk)
+            status = UnifiedPlanetSkyLeg(frame,ray,light,p,lowest,backLength,false,p.Budget.x-frontSamples,state);
+    }
+    return UnifiedPlanetSkyFinish(ray,state,status);
 }
 
 #endif

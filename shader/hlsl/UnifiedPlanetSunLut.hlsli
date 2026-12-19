@@ -15,6 +15,15 @@ static const uint UnifiedPlanetSunLutKeyMismatch = 9u;
 static const uint UnifiedPlanetSunLutInvalidTap = 10u;
 static const uint UnifiedPlanetSunLutNeedsDirectOzone = 11u;
 
+// Raw publication ABI shared by the build UAV and read-only consumers.
+static const uint PlanetSunGeometryHeader = 0u;
+static const uint PlanetSunLayoutHeader = 16u;
+static const uint PlanetSunStatusHeader = 32u;
+static const uint PlanetSunCompleted = 32u;
+static const uint PlanetSunPublishedEpoch = 36u;
+static const uint PlanetSunErrorFlags = 40u;
+static const uint PlanetSunMetadataBytes = 48u;
+
 struct UnifiedPlanetSunLutKey
 {
     float Radius;
@@ -61,6 +70,22 @@ uint4 UnifiedPlanetSunLutGeometryKey(UnifiedPlanetSunLutKey k)
 uint4 UnifiedPlanetSunLutLayoutKey(UnifiedPlanetSunLutKey k)
 {
     return uint4(k.Width,k.Height,k.SamplesPerLeg,k.Reserved);
+}
+
+// Key must already have passed UnifiedPlanetSunLutValidKey and the host has
+// kept the allocation immutable since publishing. Geometry/layout do not
+// include the user's optical coefficients: the cache contains raw columns.
+uint UnifiedPlanetSunLutPublicationStatus(UnifiedPlanetSunLutKey key, uint4 geometry, uint4 layout,
+                                          uint4 state, uint count, uint stride)
+{
+    if (state.y == 0u || state.z != 0u)
+        return UnifiedPlanetSunLutNotReady;
+    if (state.y != key.Epoch || any(geometry != UnifiedPlanetSunLutGeometryKey(key)) ||
+        any(layout != UnifiedPlanetSunLutLayoutKey(key)))
+        return UnifiedPlanetSunLutKeyMismatch;
+    if (state.x != key.Width*key.Height || stride != 16u || count < state.x)
+        return UnifiedPlanetSunLutNotReady;
+    return UnifiedAtmosphereOk;
 }
 
 UnifiedPlanetAtmosphereFrame UnifiedPlanetSunLutFrame(UnifiedPlanetSunLutKey k, float h)
@@ -249,4 +274,30 @@ bool UnifiedPlanetSunLutInterpolate(StructuredBuffer<float4> table, UnifiedPlane
     const bool validD = UnifiedPlanetSunLutTap(d,f.x*f.y,bound,includeOzone,columns);
     return validA && validB && validC && validD;
 }
+// Only call after confirming a visible, atmosphere-bounded ray and this
+// table's publication. Unusable taps never return consumable columns.
+UnifiedPlanetSunLutResult UnifiedPlanetSunLutReadVisibleColumn(StructuredBuffer<float4> table,
+    UnifiedPlanetSunLutKey key, float altitude, UnifiedPlanetAtmosphereOpticalRay ray)
+{
+    UnifiedPlanetSunLutResult result = (UnifiedPlanetSunLutResult)0;
+    bool replaceOzone;
+    float ozoneColumn;
+    result.Status = UnifiedPlanetSunLutOzoneEdge(key,altitude,ray,replaceOzone,ozoneColumn,result.OzoneEvaluations);
+    if (result.Status != UnifiedAtmosphereOk)
+        return result;
+    const float2 grid = UnifiedPlanetSunLutGrid(key,altitude,ray.LengthMetres);
+    float3 columns;
+    if (!UnifiedPlanetSunLutInterpolate(table,key,grid,!replaceOzone,columns))
+    {
+        result.Status = UnifiedPlanetSunLutInvalidTap;
+        return result;
+    }
+    if (replaceOzone)
+        columns.z = ozoneColumn;
+    result.Status = UnifiedAtmosphereOk;
+    result.Grid = grid;
+    result.Columns = float4(columns,1.0f);
+    return result;
+}
+
 #endif
