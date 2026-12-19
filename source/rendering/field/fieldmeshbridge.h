@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstddef>
 #include <limits>
+#include <utility>
 #include <vector>
 
 namespace FieldMeshBridge
@@ -36,16 +37,10 @@ namespace FieldMeshBridge
         }
     }
 
-    // A fresh entity avoids mutating a previous mesh, material or primitive on a failed upload.
-    // The caller owns rollback of its newly created entity if this function returns false.
-    inline bool Upload(EntityID entity, const FieldSurface::Mesh& surface)
+    // Pure CPU conversion shared by authoring and the asynchronous terrain worker.
+    // On failure, leave the caller's previously prepared data untouched.
+    inline bool Expand(const FieldSurface::Mesh& surface, std::vector<Vertex>& out)
     {
-        if (!Registry::IsAlive(entity) || !ComponentManager::HasComponent<MeshComponent>(entity))
-            return false;
-        const auto& target = ComponentManager::GetComponentUnchecked<MeshComponent>(entity);
-        if (target.VertexBuffer || target.PrimitiveType != 0)
-            return false;
-
         const auto count = surface.indices.size();
         if (count == 0 || count % 3 != 0 || count > TriangleListByteBudget / sizeof(Vertex))
             return false;
@@ -95,6 +90,23 @@ namespace FieldMeshBridge
         if (written == 0)
             return false;
         triangles.resize(written);
+
+        out = std::move(triangles);
+        return true;
+    }
+
+    // A fresh entity avoids mutating a previous mesh, material or primitive on a failed upload.
+    // The caller owns rollback of its newly created entity if this function returns false.
+    inline bool Upload(EntityID entity, const FieldSurface::Mesh& surface)
+    {
+        if (!Registry::IsAlive(entity) || !ComponentManager::HasComponent<MeshComponent>(entity))
+            return false;
+        const auto& target = ComponentManager::GetComponentUnchecked<MeshComponent>(entity);
+        if (target.VertexBuffer || target.PrimitiveType != 0)
+            return false;
+        std::vector<Vertex> triangles;
+        if (!Expand(surface, triangles))
+            return false;
 
         // Keep the CPU triangle list: scene save/load, meshlets and custom mesh undo
         // all use the regular primitive path. DXR consumes the same geometry through MeshComponent.

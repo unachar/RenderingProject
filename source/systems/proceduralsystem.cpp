@@ -11,5 +11,5 @@ void ProceduralSystem::Update()
 
 void ProceduralSystem::Uninit()
 {
-    ProceduralScene::ShutdownTerrainChunks();
+    ProceduralScene::ShutdownTerrainChunks(true);
 }

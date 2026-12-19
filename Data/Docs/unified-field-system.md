@@ -136,3 +136,39 @@ for test in patch patch_preview; do
   "/tmp/planet_$test" || exit 1
 done
 ```
+
+### Same-LOD camera-following preview
+
+The separate **惑星地形の追従プレビュー（試験）** toggle streams a bounded tangent
+patch around the editor camera, not the whole globe. A request covers four
+adjacent 32³ tiles, each with 1,024 m sample spacing. The window moves on the
+existing lattice as the camera crosses a tile boundary, with hysteresis to
+avoid rebuilding on small camera motions. Outside the supported range, the
+last window remains visible. This preview has a fixed seed and scale, and is
+not saved into the scene or replaced by the baked placement command.
+
+The worker builds geometry away from the ECS and graphics device. There is
+one running job and at most one queued replacement; only the newest relevant
+revision can enter the render-thread upload. The previous ECS mesh remains
+visible on failure. On success it is retired through a bounded list held
+until the graphics submission fence completes. The expanded vertex-buffer
+limit is 8 MiB per set; it is not a bound on total VRAM (in-flight buffers,
+mesh data and ray-tracing allocations also count). Entering Play Mode or
+switching scenes stops this transient editor preview.
+
+```sh
+for test in patch_stream patch_publish; do
+  c++ -std=c++17 -O2 -Wall -Wextra -Werror -pedantic -pthread -Isource "tools/test_planet_$test.cpp" -o "/tmp/planet_$test" &&
+  "/tmp/planet_$test" || exit 1
+done
+c++ -std=c++20 -O2 -Wall -Wextra -Werror -Itools/field_mesh_bridge_cpu_test/stubs -Isource \
+  tools/test_planet_patch_live.cpp -o /tmp/planet_patch_live &&
+  /tmp/planet_patch_live
+```
+
+The portable tests cover CPU worker ordering, cancellation, valid camera windows, bad inputs, and
+publication with test doubles. Windows acceptance still requires moving the
+editor camera repeatedly across patch boundaries, rapidly changing direction
+while generation is in flight, toggling the preview, and switching or saving
+scenes during generation. Verify the DX12 debug layer, rendering and retirement
+in multiple in-flight frames; then measure CPU/GPU latency and peak VRAM.

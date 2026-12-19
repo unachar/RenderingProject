@@ -17,11 +17,24 @@
 #include "proceduralstudio.h"
 #include "staticmodel.h"
 #include "virtualgeometry/virtualgeometryimport.h"
+#include "rendering/field/planetpatchlive.h"
+#include "rendering/field/planetpatchpublish.h"
+#include <algorithm>
+#include <array>
+#include <cassert>
 #include <chrono>
-#include <fstream>
 #include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <exception>
+#include <fstream>
 #include <future>
 #include <map>
+#include <memory>
+#include <optional>
+#include <ranges>
+#include <utility>
+#include <vector>
 
 namespace
 {
@@ -148,6 +161,273 @@ namespace
     size_t g_ChunksUnloaded = 0;
     size_t g_PeakResidentChunks = 0;
     size_t g_FarChunksLoaded = 0;
+
+    namespace PlanetStream = UnifiedField::PlanetPatchStream;
+    namespace PlanetPublish = UnifiedField::PlanetPatchPublish;
+    namespace PlanetLive = UnifiedField::PlanetLiveDemo;
+
+    struct RetiredPlanetMesh
+    {
+        UINT64 Fence = 0;
+        ComPtr<ID3D12Resource> VertexBuffer;
+        shared_ptr<StaticMeshData> Mesh;
+    };
+
+    struct LivePlanetBuild
+    {
+        PlanetStream::Completion Completion;
+        vector<Vertex> Vertices;
+        shared_ptr<StaticMeshData> Prebuilt;
+    };
+
+    struct LivePlanetState
+    {
+        PlanetStream::Coordinator Coordinator;
+        PlanetStream::Owner Owner = 0;
+        PlanetStream::Revision Revision = 0;
+        optional<PlanetLive::Window> Requested;
+        future<LivePlanetBuild> Worker;
+        PlanetStream::Token InFlight{};
+        optional<LivePlanetBuild> Prepared;
+        Registry::EntityRef Visible;
+        chrono::steady_clock::time_point RetryUploadAfter{};
+        // Keep one slot reserved for stop/scene switch. Undo does not own these entities.
+        array<RetiredPlanetMesh, 4> Retired;
+        bool Enabled = false;
+        const char* Status = "停止中";
+    };
+    LivePlanetState g_LivePlanet;
+
+    optional<PlanetLive::Window> FindLivePlanetWindow(optional<PlanetLive::Window> previous)
+    {
+        const EntityID camera = Camera::GetEditorCameraEntity();
+        if (!SceneHierarchy::HasTransform(camera))
+            return {};
+        const auto& p = ComponentManager::GetComponentUnchecked<TransformComponent>(camera).Position;
+        return PlanetLive::Select(p.x, p.z, previous);
+    }
+
+    LivePlanetBuild BuildLivePlanet(PlanetStream::Work work)
+    {
+        LivePlanetBuild build{PlanetStream::Bake(std::move(work), PlanetLive::Height), {}, {}};
+        if (const auto* batch = build.Completion.Result(); batch && PlanetLive::Expand(*batch, build.Vertices))
+        {
+            VGImportSettings settings{};
+            settings.BackgroundBuild = false; // Avoid nested work surviving our latest-wins worker.
+            build.Prebuilt = PrimitiveGeometry::BuildStaticMeshData(build.Vertices, true, &settings);
+        }
+        return build;
+    }
+
+    void CollectLivePlanetRetired()
+    {
+        const auto completed = GraphicsDevice::GetCompletedFence();
+        for (auto& slot : g_LivePlanet.Retired)
+        {
+            if (slot.Fence && slot.Fence <= completed)
+                slot = {};
+        }
+    }
+
+    bool HasLivePlanetRetireSlot(unsigned reserve)
+    {
+        return std::ranges::count_if(g_LivePlanet.Retired, [](const auto& slot) { return !slot.Fence; }) > reserve;
+    }
+
+    void RetireLivePlanet(Registry::EntityRef ref)
+    {
+        if (!Registry::IsCurrent(ref))
+            return;
+        if (ComponentManager::HasComponent<MeshComponent>(ref.Id))
+        {
+            const auto& mesh = ComponentManager::GetComponentUnchecked<MeshComponent>(ref.Id);
+            if (mesh.VertexBuffer)
+            {
+                const auto slot = std::ranges::find_if(g_LivePlanet.Retired, [](const auto& e) { return !e.Fence; });
+                assert(slot != g_LivePlanet.Retired.end());
+                if (slot == g_LivePlanet.Retired.end())
+                    return;
+                *slot = {GraphicsDevice::GetPendingSubmissionFence(), mesh.VertexBuffer, mesh.NaniteMesh};
+            }
+        }
+        World::DestroyEntity(Entity(ref.Id));
+    }
+
+    optional<Registry::EntityRef> StageLivePlanet(const LivePlanetBuild& prepared, bool& retry)
+    {
+        if (prepared.Vertices.empty() || !prepared.Prebuilt)
+            return {};
+        auto object = World::CreateEntity();
+        if (!object.IsValid())
+        {
+            retry = true;
+            return {};
+        }
+        try
+        {
+            object.Add<TransformComponent>().Add<MeshComponent>().Add<MaterialComponent>().Add<TerrainChunkComponent>();
+            auto& transform = object.Get<TransformComponent>();
+            XMStoreFloat4x4(&transform.WorldMatrix, XMMatrixIdentity());
+            auto& material = object.Get<MaterialComponent>();
+            material.ShaderClassMode = MaterialMode::Manual;
+            material.ShaderClass = ShaderClass::PBR;
+            material.UseTexture = false;
+            if (PrimitiveGeometry::UploadVertices(object.GetID(), prepared.Vertices, prepared.Prebuilt))
+                return Registry::GetEntityRef(object.GetID());
+        }
+        catch (const std::exception& e)
+        {
+            WriteGraphicsLog("Planet preview staging failed: %s\n", e.what());
+        }
+        World::DestroyEntity(object); // Staging buffer is mapped CPU memory; never submitted.
+        return {};
+    }
+
+    void StopLivePlanet()
+    {
+        auto& state = g_LivePlanet;
+        state.Enabled = false;
+        if (state.Owner)
+            (void)state.Coordinator.Cancel(std::exchange(state.Owner, 0));
+        state.Prepared.reset();
+        state.Requested.reset();
+        state.RetryUploadAfter = {};
+        state.Status = "停止中";
+        if (HasLivePlanetRetireSlot(0))
+            RetireLivePlanet(std::exchange(state.Visible, {}));
+        // Don't destroy/join an in-flight async future during a scene switch.
+    }
+
+    void UpdateLivePlanet()
+    {
+        auto& state = g_LivePlanet;
+        CollectLivePlanetRetired();
+        if (state.Visible.Id != g_kINVALID_ENTITY && !Registry::IsCurrent(state.Visible))
+        {
+            // IDs can be recycled. Never retire another object's mesh; rebuild
+            // the existing camera window if its live instance has disappeared.
+            state.Visible = {};
+            state.Requested.reset();
+        }
+        if (ProjectManager::IsPlaying() && state.Enabled)
+            StopLivePlanet();
+        if (!state.Enabled && Registry::IsCurrent(state.Visible) && HasLivePlanetRetireSlot(0))
+            RetireLivePlanet(std::exchange(state.Visible, {}));
+
+        // Observe camera input *before* harvesting a worker, so a completed
+        // old tile set cannot flash for one frame while a newer target is known.
+        const auto window = state.Enabled ? FindLivePlanetWindow(state.Requested) : optional<PlanetLive::Window>{};
+        if (state.Enabled && !window)
+        {
+            if (state.Owner)
+                (void)state.Coordinator.Cancel(std::exchange(state.Owner, 0));
+            state.Prepared.reset();
+            state.Requested.reset();
+            state.Status = "プレビュー範囲外です。現在の地形は保持します。";
+        }
+        if (window && state.Requested != window)
+        {
+            if (!state.Owner)
+                state.Owner = state.Coordinator.OpenOwner();
+            state.Prepared.reset();
+            state.RetryUploadAfter = {};
+            state.Requested = window;
+            try
+            {
+                const auto request = PlanetLive::Request(*window);
+                const auto queued = state.Coordinator.Submit(state.Owner, ++state.Revision, request);
+                state.Status = queued == PlanetStream::SubmitStatus::Queued ? "地形を生成中…"
+                                                                             : "地形のリクエストを受理できませんでした。";
+            }
+            catch (const std::exception& e)
+            {
+                (void)state.Coordinator.Cancel(std::exchange(state.Owner, 0));
+                state.Status = "地形のリクエストを作成できませんでした。";
+                WriteGraphicsLog("Planet preview request failed: %s\n", e.what());
+            }
+        }
+
+        if (state.Worker.valid() && state.Worker.wait_for(chrono::seconds(0)) == future_status::ready)
+        {
+            try
+            {
+                auto finished = state.Worker.get();
+                state.InFlight = {};
+                const auto status = state.Coordinator.Finish(std::move(finished.Completion));
+                if (status == PlanetStream::FinishStatus::Ready)
+                    state.Prepared.emplace(std::move(finished));
+                else if (status == PlanetStream::FinishStatus::Failed)
+                    state.Status = "地形を生成できませんでした。現在の地形は変更していません。";
+            }
+            catch (const std::exception& e)
+            {
+                const auto failed = state.Coordinator.Fail(std::exchange(state.InFlight, {}));
+                state.Prepared.reset();
+                if (failed == PlanetStream::FinishStatus::Failed)
+                    state.Status = "地形の準備に失敗しました。";
+                WriteGraphicsLog("Planet preview worker failed: %s\n", e.what());
+            }
+        }
+
+        const auto* ready = state.Coordinator.Ready();
+        if (window && ready && state.Prepared && chrono::steady_clock::now() >= state.RetryUploadAfter)
+        {
+            const auto token = ready->token;
+            PlanetPublish::Status status{};
+            bool entityCapacityRetry = false;
+            try
+            {
+                status = PlanetPublish::Replace(state.Visible,
+                    [&] { return state.Enabled && state.Coordinator.Ready() && state.Coordinator.Ready()->token == token; },
+                    [&](const auto& active) {
+                        // Reserve a queue slot for stopping at any point after a successful install.
+                        return HasLivePlanetRetireSlot(Registry::IsCurrent(active) ? 1u : 0u);
+                    },
+                    [&] { return StageLivePlanet(*state.Prepared, entityCapacityRetry); },
+                    [&] { return state.Coordinator.Commit(token); },
+                    RetireLivePlanet,
+                    [](auto ref) { if (Registry::IsCurrent(ref)) World::DestroyEntity(Entity(ref.Id)); });
+            }
+            catch (const std::exception& e)
+            {
+                status = PlanetPublish::Status::UploadFailed;
+                WriteGraphicsLog("Planet preview publication failed: %s\n", e.what());
+            }
+            if (entityCapacityRetry)
+            {
+                // Retain both the display and its latest ready replacement.
+                // A full ECS is transient; don't consume the pending revision.
+                state.RetryUploadAfter = chrono::steady_clock::now() + chrono::milliseconds(250);
+                state.Status = "オブジェクト数の上限のため待機中です。現在の地形は保持します。";
+            }
+            else if (status != PlanetPublish::Status::Retry)
+            {
+                if (status != PlanetPublish::Status::Published)
+                    (void)state.Coordinator.Discard(token);
+                state.Prepared.reset();
+                state.Status = status == PlanetPublish::Status::Published ? "地形を表示中（同一 LOD）"
+                                                                            : "転送に失敗したため、現在の地形を保持しました。";
+            }
+        }
+
+        if (window && !state.Worker.valid())
+        {
+            if (auto work = state.Coordinator.TakeWork())
+            {
+                state.InFlight = work->Id();
+                try
+                {
+                    state.Worker = async(launch::async, BuildLivePlanet, std::move(*work));
+                }
+                catch (const std::exception& e)
+                {
+                    (void)state.Coordinator.Fail(std::exchange(state.InFlight, {}));
+                    state.Status = "地形ワーカーを開始できませんでした。";
+                    WriteGraphicsLog("Planet preview could not start worker: %s\n", e.what());
+                }
+            }
+        }
+    }
 
     float ChunkSize(const Procedural::TerrainSettings& settings)
     {
@@ -873,8 +1153,27 @@ std::string ProceduralScene::SolidStatus(EntityID entity)
     return it == g_Solids.end() ? std::string{} : it->second.Status;
 }
 
+void ProceduralScene::SetPlanetPreviewEnabled(bool enabled)
+{
+    if (enabled && !ProjectManager::IsPlaying())
+        g_LivePlanet.Enabled = true;
+    else
+        StopLivePlanet();
+}
+
+bool ProceduralScene::IsPlanetPreviewEnabled()
+{
+    return g_LivePlanet.Enabled;
+}
+
+const char* ProceduralScene::PlanetPreviewStatus()
+{
+    return g_LivePlanet.Status;
+}
+
 void ProceduralScene::UpdateTerrainChunks()
 {
+    UpdateLivePlanet();
     const UINT64 completed = GraphicsDevice::GetCompletedFence();
     std::erase_if(g_RetiredTerrainBuffers, [completed](const auto& buffer) { return buffer.Fence <= completed; });
     UpdateSolids();
@@ -1193,8 +1492,31 @@ void ProceduralScene::UpdateTerrainChunks()
     }
 }
 
-void ProceduralScene::ShutdownTerrainChunks()
+void ProceduralScene::ShutdownTerrainChunks(bool fullEngineShutdown)
 {
+    if (fullEngineShutdown)
+        g_LivePlanet.Retired = {}; // The graphics queue has already drained.
+    else
+        CollectLivePlanetRetired();
+    StopLivePlanet();
+    if (fullEngineShutdown)
+    {
+        if (g_LivePlanet.Worker.valid())
+        {
+            try
+            {
+                auto finished = g_LivePlanet.Worker.get(); // CPU-only; no render queue dependency.
+                (void)g_LivePlanet.Coordinator.Finish(std::move(finished.Completion));
+            }
+            catch (const std::exception& e)
+            {
+                (void)g_LivePlanet.Coordinator.Fail(g_LivePlanet.InFlight);
+                WriteGraphicsLog("Planet preview worker closed with failure: %s\n", e.what());
+            }
+            g_LivePlanet.InFlight = {};
+        }
+        g_LivePlanet.Retired = {};
+    }
     // A scene switch runs before EndDraw. Joining a solid worker here would block
     // the very Execute call that records its pending bake. Leave other jobs alone.
     for (auto& [owner, solid] : g_Solids)

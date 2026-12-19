@@ -9,8 +9,12 @@ class ProceduralScene
     static EntityID CreateSolid(AssetHandle material, const PlaneChunkComponent& settings);
     static std::string SolidStatus(EntityID entity);
     static EntityID GenerateTerrain(const Procedural::TerrainSettings& settings, EntityID target = g_kINVALID_ENTITY);
+    static void SetPlanetPreviewEnabled(bool enabled);
+    static bool IsPlanetPreviewEnabled();
+    static const char* PlanetPreviewStatus();
     static void UpdateTerrainChunks();
-    static void ShutdownTerrainChunks();
+    // A full shutdown runs only after Engine::Uninit has drained the queue.
+    static void ShutdownTerrainChunks(bool fullEngineShutdown = false);
     static const PlaneChunkComponent* GetActivePlaneChunks(EntityID entity);
     static bool HasResidentPlaneChunks();
     static void UpdateMotion(float deltaTime);

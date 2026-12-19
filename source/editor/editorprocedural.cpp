@@ -308,6 +308,13 @@ void ImGuiManager::DrawProceduralWindow()
         }
         if (ImGui::BeginTabItem("Field Studio"))
         {
+            bool livePlanet = ProceduralScene::IsPlanetPreviewEnabled();
+            if (ImGui::Checkbox("惑星地形の追従プレビュー（試験）", &livePlanet))
+                ProceduralScene::SetPlanetPreviewEnabled(livePlanet);
+            ImGui::TextWrapped("原点周辺でエディターカメラに追従する縮尺付き地形です。"
+                               "同一 LOD のプレビュー専用で保存や Undo の対象にはなりません。Play を始めると停止します。");
+            ImGui::TextUnformatted(ProceduralScene::PlanetPreviewStatus());
+            ImGui::Separator();
             static auto preset = FieldPresets::Preset::RoundedArch;
             static bool planetPatch = false;
             static int resolution = 24;
