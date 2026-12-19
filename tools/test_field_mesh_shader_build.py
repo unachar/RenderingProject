@@ -48,7 +48,7 @@ def main():
                 continue
             entry = metadata("EntryPointName")
             key = (filename, entry)
-            expected = filename if entry == "main" else f"{filename}.{entry}"
+            expected = f"{filename}.{entry}"
             if (key in seen or entry not in PROGRAMS[filename] or output != expected
                     or metadata("ShaderType") != "Compute" or metadata("ShaderModel") != "6_0"
                     or metadata("HlslVersion") != "2021" or metadata("PreprocessorDefinitions")):
@@ -65,7 +65,7 @@ def main():
         if seen != expect:
             raise RuntimeError(f"Missing project entries: {expect - seen}")
         for file, entry in sorted(seen):
-            output = file if entry == "main" else f"{file}.{entry}"
+            output = f"{file}.{entry}"
             if all_outputs[output.casefold()] != 1:
                 raise RuntimeError(f"Collision in project output: {output}")
     print(f"Field mesh project bindings: {len(seen)} distinct DXIL programs built. No MSBuild or GPU run.")

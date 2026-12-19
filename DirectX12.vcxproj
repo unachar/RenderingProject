@@ -1186,6 +1186,7 @@ if exist "$(ProjectDir)External\NRD\dll\x64\*.dll" copy /Y "$(ProjectDir)Externa
   <ItemGroup>
     <DxcShader Include="shader\hlsl\UnifiedFieldMeshClassifyCS.hlsl">
       <ShaderType>Compute</ShaderType>
+      <OutputName>UnifiedFieldMeshClassifyCS.main</OutputName>
     </DxcShader>
     <DxcShader Include="shader\hlsl\UnifiedFieldMeshScanCS.hlsl">
       <ShaderType>Compute</ShaderType>
