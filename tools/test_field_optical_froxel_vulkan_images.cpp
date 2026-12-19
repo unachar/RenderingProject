@@ -12,6 +12,7 @@ namespace
 {
     constexpr VkFormat Rgba16 = VK_FORMAT_R16G16B16A16_SFLOAT;
     using HalfPixel = std::array<std::uint16_t, 4>;
+    using ExtraUniform = std::array<std::uint32_t,20>;
     struct TextureAllocation
     {
         VkDevice device = VK_NULL_HANDLE;
@@ -42,6 +43,7 @@ namespace
         VkPipeline pipeline{};
         VkSampler sampler{};
         VkPhysicalDeviceMemoryProperties memory{};
+        bool separateMask = false;
 
         VkDeviceMemory Memory(VkMemoryRequirements req, VkMemoryPropertyFlags flags) const
         {
@@ -107,19 +109,24 @@ namespace
             vkCmdPipelineBarrier(cmd, before, after, 0, 0, nullptr, 0, nullptr, 1, &b);
         }
 
-        void InitPipeline(const char* path)
+        void InitPipeline(const char* path,const char* entry)
         {
             constexpr std::array<VkDescriptorType,4> kinds{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
                 VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_DESCRIPTOR_TYPE_SAMPLER, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE};
-            std::array<VkDescriptorSetLayoutBinding,4> bindings{};
+            std::array<VkDescriptorSetLayoutBinding,5> bindings{};
             std::array<VkDescriptorPoolSize,4> sizes{};
             for (unsigned i = 0; i < kinds.size(); ++i)
             {
                 bindings[i] = {i == 3 ? 4u : i, kinds[i], 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
                 sizes[i] = {kinds[i], 1};
             }
+            if (separateMask)
+            {
+                bindings[4] = {3u,VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,1,VK_SHADER_STAGE_COMPUTE_BIT,nullptr};
+                sizes[0].descriptorCount = 2;
+            }
             auto li = Struct<VkDescriptorSetLayoutCreateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO);
-            li.bindingCount = bindings.size(); li.pBindings = bindings.data();
+            li.bindingCount = separateMask ? 5u : 4u; li.pBindings = bindings.data();
             CALL(vkCreateDescriptorSetLayout(device, &li, nullptr, &layout));
             auto pi = Struct<VkPipelineLayoutCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO);
             pi.setLayoutCount = 1; pi.pSetLayouts = &layout;
@@ -148,7 +155,7 @@ namespace
             auto ci = Struct<VkComputePipelineCreateInfo>(VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO);
             ci.layout = pipelineLayout;
             ci.stage = Struct<VkPipelineShaderStageCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO);
-            ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT; ci.stage.module = module; ci.stage.pName = "Preview";
+            ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT; ci.stage.module = module; ci.stage.pName = entry;
             const auto result = vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &ci, nullptr, &pipeline);
             vkDestroyShaderModule(device, module, nullptr);
             CALL(result);
@@ -168,8 +175,9 @@ namespace
             if (instance) vkDestroyInstance(instance, nullptr);
         }
 
-        void Init(const char* shader)
+        void Init(const char* shader,const char* entry="Preview",bool usesSeparateMask=false)
         {
+            separateMask = usesSeparateMask;
             auto app = Struct<VkApplicationInfo>(VK_STRUCTURE_TYPE_APPLICATION_INFO);
             app.pApplicationName = "Unified Field RGBA16F preview test";
             app.apiVersion = VK_API_VERSION_1_2;
@@ -224,13 +232,14 @@ namespace
             auto ai = Struct<VkCommandBufferAllocateInfo>(VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO);
             ai.commandPool = pool; ai.commandBufferCount = 1; ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
             CALL(vkAllocateCommandBuffers(device, &ai, &cmd));
-            InitPipeline(shader);
+            InitPipeline(shader,entry);
         }
 
         template<class Params>
-        std::vector<HalfPixel> Draw(const O::PackedTexture& texture, const Params& p) const
+        std::vector<HalfPixel> Draw(const O::PackedTexture& texture, const Params& p,const ExtraUniform* mask=nullptr) const
         {
-            Buffer upload, result, config;
+            Require(separateMask == bool(mask),"fixture mask buffer must match pipeline layout");
+            Buffer upload, result, config, maskBuffer;
             TextureAllocation volume, view;
             const auto& n = texture.Layout().nodes;
             const auto w = p.outputSteps[0], h = p.outputSteps[1];
@@ -243,7 +252,13 @@ namespace
             Texture(volume, {n[0],n[1],n[2]}, true, VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
             Texture(view, {w,h,1}, false, VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_STORAGE_BIT);
 
+            if (mask)
+            {
+                HostBuffer(maskBuffer,sizeof(*mask),VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
+                std::memcpy(maskBuffer.data,mask->data(),sizeof(*mask));
+            }
             const VkDescriptorBufferInfo uniform{config.handle, 0, config.size};
+            const VkDescriptorBufferInfo maskUniform{maskBuffer.handle,0,maskBuffer.size};
             const std::array<VkDescriptorImageInfo,3> images{{
                 {VK_NULL_HANDLE, volume.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
                 {sampler, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED},
@@ -251,8 +266,8 @@ namespace
             }};
             const std::array<VkDescriptorType,4> kinds{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
                 VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,VK_DESCRIPTOR_TYPE_SAMPLER,VK_DESCRIPTOR_TYPE_STORAGE_IMAGE};
-            std::array<VkWriteDescriptorSet,4> writes{};
-            for (unsigned i = 0; i < writes.size(); ++i)
+            std::array<VkWriteDescriptorSet,5> writes{};
+            for (unsigned i = 0; i < kinds.size(); ++i)
             {
                 auto& wr = writes[i];
                 wr = Struct<VkWriteDescriptorSet>(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET);
@@ -260,7 +275,14 @@ namespace
                 if (i == 0) wr.pBufferInfo = &uniform;
                 else wr.pImageInfo = &images[i-1];
             }
-            vkUpdateDescriptorSets(device, writes.size(), writes.data(), 0, nullptr);
+            if (mask)
+            {
+                auto& wr = writes[4];
+                wr = Struct<VkWriteDescriptorSet>(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET);
+                wr.dstSet = set; wr.dstBinding = 3u; wr.descriptorCount = 1;
+                wr.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER; wr.pBufferInfo = &maskUniform;
+            }
+            vkUpdateDescriptorSets(device, mask ? 5u : 4u, writes.data(), 0, nullptr);
             CALL(vkResetCommandBuffer(cmd, 0));
             auto begin = Struct<VkCommandBufferBeginInfo>(VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO);
             begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;

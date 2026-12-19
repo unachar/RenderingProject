@@ -605,3 +605,12 @@ shape and does not leave an empty entity. The CPU transaction and source
 hooks are tested, but interaction and save/reload in native Windows have
 not yet run. Path checks are best effort and do not claim handle-based
 security against a concurrent filesystem rewrite.
+
+A separate **SparseV1** entry runs the production optical integration with
+the same 128-byte camera/field constants. Its 80-byte proof block has a
+version tag and requires the supported 32³ texture layout. Unknown or
+absent proof information retains the same texture samples. The software
+Vulkan test compares 336,328 binary16 channels against the production
+dense path, including inactive proof, valid proof and rejected proof
+metadata. The dense source and DXIL are unchanged. The candidate is not
+yet registered to a native D3D12 build or editor switch.
