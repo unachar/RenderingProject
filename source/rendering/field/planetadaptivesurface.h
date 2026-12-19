@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <map>
 #include <new>
 #include <stdexcept>
 #include <unordered_map>
@@ -150,8 +151,39 @@ namespace UnifiedField::PlanetAdaptiveSurface
                     AlignedLower(p.z,phase.z,span)};
         }
 
+
+        inline bool OnOuterFace(const PlanetTransition::Cell& cell, const Request& request,
+                                unsigned axis, unsigned side) noexcept
+        {
+            return side ? Axis(cell.origin,axis)+(std::int64_t{1}<<cell.lod)==Axis(request.max,axis)
+                        : Axis(cell.origin,axis)==Axis(request.min,axis);
+        }
+
+        // Private seam data for the pair wrapper. No public caller can use the
+        // relaxed box rule without separately certifying its adjoining cut.
+        struct Support { Index3 a{}, b{}; };
+        inline bool SupportBefore(const Support& a,const Support& b) noexcept
+        {
+            return Equal(a.a,b.a) ? Before(a.b,b.b) : Before(a.a,b.a);
+        }
+        struct OpenNode { Index3 index; double value; };
+        struct OpenVertex { Support key; FieldSurface::Vertex vertex; };
+        struct OpenEdge { Support a,b; int winding; };
+        struct OpenBoundary
+        {
+            std::uint8_t face = 0;
+            unsigned axis = 0;
+            static constexpr std::uint32_t MaxNodes = 16384;
+            static constexpr std::uint32_t MaxEdges = 32768;
+            std::vector<OpenNode> nodes;
+            std::vector<OpenVertex> vertices;
+            std::vector<OpenEdge> edges;
+        };
+        struct VertexSource { Support key; bool seam = false; };
+
         inline bool ValidateBalanceAndMasks(const PlanetTransition::Cell* cells, std::size_t count,
-                                            const CellLookup& known, std::uint64_t levels) noexcept
+                                            const CellLookup& known, std::uint64_t levels,
+                                            const Request* request = nullptr, std::uint8_t openFace = 0) noexcept
         {
             for (std::size_t i = 0; i != count; ++i)
             {
@@ -205,6 +237,14 @@ namespace UnifiedField::PlanetAdaptiveSurface
                         }
                     }
                 }
+                if (request && openFace)
+                    for (unsigned axis=0;axis!=3;++axis)
+                        for (unsigned side=0;side!=2;++side)
+                        {
+                            const auto bit=PlanetTransition::FaceBit(axis,side);
+                            if ((openFace&bit) && OnOuterFace(cell,*request,axis,side))
+                                expectedFine |= cell.fineFaces & bit;
+                        }
                 if (cell.fineFaces != expectedFine)
                     return false;
             }
@@ -244,7 +284,8 @@ namespace UnifiedField::PlanetAdaptiveSurface
         }
 
         inline Status Prepare(const Request& request, const PlanetTransition::Cell* cells, std::size_t count,
-                              Limits limits, std::vector<Node>& nodes, std::vector<Tet>& tets)
+                              Limits limits, std::vector<Node>& nodes, std::vector<Tet>& tets,
+                              std::uint8_t openFace = 0)
         {
             std::unordered_map<Index3, Id, NodeHash, NodeEqual> nodeIds;
             std::unordered_map<Face, Incidence, FaceHash> faceIncidences;
@@ -313,10 +354,117 @@ namespace UnifiedField::PlanetAdaptiveSurface
                 if (onOuter ? a.count != 1u : a.count != 2u || a.winding != 0)
                     return Status::InvalidCut;
             }
-            return ValidateBalanceAndMasks(cells,count,owners,levels) ? Status::Ok : Status::InvalidCut;
+            return ValidateBalanceAndMasks(cells,count,owners,levels,&request,openFace) ? Status::Ok : Status::InvalidCut;
         }
+
+        inline Status CollectOpenEdges(const FieldSurface::Mesh& mesh,const std::vector<VertexSource>& sources,
+                                       OpenBoundary& seam)
+        {
+            std::unordered_map<std::uint64_t,Incidence> edges;
+            for (std::size_t i=0;i!=mesh.indices.size();i+=3)
+            {
+                if (sources[mesh.indices[i]].seam && sources[mesh.indices[i+1]].seam &&
+                    sources[mesh.indices[i+2]].seam)
+                    return Status::NonManifoldEdge; // Entire surface face lies on the seam.
+                for (unsigned j=0;j!=3;++j)
+                {
+                    const auto a=mesh.indices[i+j],b=mesh.indices[i+(j+1)%3];
+                    const auto key=(std::uint64_t((std::min)(a,b))<<32u)|(std::max)(a,b);
+                    auto& edge=edges[key];
+                    if (++edge.count>2u)
+                        return Status::NonManifoldEdge;
+                    edge.winding+=a<b?1:-1;
+                }
+            }
+            std::unordered_map<Id,unsigned> degrees;
+            for (const auto& item:edges)
+            {
+                const auto a=static_cast<Id>(item.first>>32u), b=static_cast<Id>(item.first);
+                const bool onSeam=sources[a].seam && sources[b].seam;
+                if (item.second.count==2u)
+                {
+                    if (onSeam || item.second.winding!=0)
+                        return Status::NonManifoldEdge;
+                    continue;
+                }
+                if (!onSeam)
+                    return Status::NonManifoldEdge;
+                if (seam.edges.size()>=OpenBoundary::MaxEdges)
+                    return Status::LimitExceeded;
+                auto from=sources[a].key,to=sources[b].key;
+                int winding=item.second.winding;
+                if (SupportBefore(to,from))
+                {
+                    std::swap(from,to);
+                    winding=-winding;
+                }
+                seam.edges.push_back({from,to,winding});
+                ++degrees[a]; ++degrees[b];
+            }
+            for (const auto& item:degrees)
+            {
+                if (item.second!=2u)
+                    return Status::NonManifoldEdge;
+                if (seam.vertices.size()>=OpenBoundary::MaxNodes)
+                    return Status::LimitExceeded;
+                seam.vertices.push_back({sources[item.first].key,mesh.vertices[item.first]});
+            }
+            return Status::Ok;
+        }
+
+        template<class Sample>
+        bool FinishOpenVertices(const FieldSurface::Mesh& mesh,OpenBoundary& seam,double plane,double h,
+                                const Position& origin,const Sample& sample)
+        {
+            using PointKey=std::array<double,3>;
+            std::map<PointKey,const FieldSurface::Vertex*> live;
+            for (const auto& v:mesh.vertices)
+            {
+                const PointKey p{v.position.x,v.position.y,v.position.z};
+                if (p[seam.axis]==plane && !live.emplace(p,&v).second)
+                    return false; // Numeric alias or singular vertex.
+            }
+            if (live.size()!=seam.vertices.size())
+                return false;
+            for (auto& entry:seam.vertices)
+            {
+                const auto p=entry.vertex.position;
+                const auto v=live.find({p.x,p.y,p.z});
+                if (v==live.end())
+                    return false;
+                const Position world{origin.x+p.x,origin.y+p.y,origin.z+p.z};
+                const Position probes[]={{world.x+h,world.y,world.z},{world.x-h,world.y,world.z},
+                                         {world.x,world.y+h,world.z},{world.x,world.y-h,world.z},
+                                         {world.x,world.y,world.z+h},{world.x,world.y,world.z-h}};
+                double f[6]{};
+                double scale=0;
+                for (unsigned i=0;i!=6;++i)
+                {
+                    f[i]=sample(probes[i]);
+                    if (!std::isfinite(f[i])) return false;
+                    scale=(std::max)(scale,std::abs(f[i]));
+                }
+                // Same derivative as finishMesh, but don't allow the mesh-side
+                // first-triangle fallback for vertices shared between regions.
+                if (!(scale>0)) return false;
+                const auto dx=probes[0].x-probes[1].x,dy=probes[2].y-probes[3].y,dz=probes[4].z-probes[5].z;
+                if (!(dx>0 && dy>0 && dz>0)) return false;
+                const Position gradient{(f[0]/scale-f[1]/scale)/dx,(f[2]/scale-f[3]/scale)/dy,
+                                        (f[4]/scale-f[5]/scale)/dz};
+                const auto normal=FieldSurface::detail::unit(gradient);
+                const auto stored=v->second->normal;
+                if (FieldSurface::detail::magnitudeScale(normal)==0.0 ||
+                    normal.x!=stored.x || normal.y!=stored.y || normal.z!=stored.z)
+                    return false;
+                entry.vertex=*v->second;
+            }
+            return true;
+        }
+
     }
 
+    namespace Detail
+    {
     // Bounded reference extractor for an explicitly supplied dyadic cut. It
     // verifies a conforming, strongly balanced box before calling the sampler.
     // Each outer boundary node must be strictly positive; a zero or negative
@@ -327,8 +475,8 @@ namespace UnifiedField::PlanetAdaptiveSurface
     // is checked, not vertex-link manifoldness of arbitrary singular fields.
     // All outputs (including statistics) are replaced only on success.
     template<class Sample>
-    Status Extract(const Request& request, const PlanetTransition::Cell* cells, std::size_t count,
-                   Sample&& sample, Result& out, Limits limits = {})
+    Status ExtractWithBoundary(const Request& request, const PlanetTransition::Cell* cells, std::size_t count,
+                               Sample&& sample, Result& out, Limits limits, Detail::OpenBoundary* open)
     {
         using namespace Detail;
         const Limits hard{};
@@ -367,7 +515,7 @@ namespace UnifiedField::PlanetAdaptiveSurface
         {
             std::vector<Node> nodes;
             std::vector<Tet> tets;
-            const auto topology = Prepare(request,cells,count,limits,nodes,tets);
+            const auto topology = Prepare(request,cells,count,limits,nodes,tets,open ? open->face : 0);
             if (topology != Status::Ok)
                 return topology;
 
@@ -399,13 +547,20 @@ namespace UnifiedField::PlanetAdaptiveSurface
                     node.value = evaluate(p);
                     if (status != Status::Ok)
                         return status;
-                    if (boundary && !(node.value > 0.0))
+                    if (open && (node.boundary & open->face))
+                    {
+                        if (open->nodes.size()>=OpenBoundary::MaxNodes)
+                            return Status::LimitExceeded;
+                        open->nodes.push_back({node.index,node.value==0.0?0.0:node.value});
+                    }
+                    if (boundary && !(node.value > 0.0) && (!open || node.boundary != open->face))
                         return Status::BoundaryNotOutside;
                 }
             work.latticeSamples = static_cast<std::uint32_t>(nodes.size());
             work.tetrahedra = static_cast<std::uint32_t>(tets.size());
 
             auto& mesh = work.mesh;
+            std::vector<VertexSource> sources;
             const auto point = [&](Id i) { return nodes[i].local; };
             {
                 std::unordered_map<std::uint64_t, Id> vertices;
@@ -435,6 +590,9 @@ namespace UnifiedField::PlanetAdaptiveSurface
                     const auto i = static_cast<Id>(mesh.vertices.size());
                     vertices.emplace(key,i);
                     mesh.vertices.push_back({p,{}});
+                    if (open)
+                        sources.push_back({{nodes[a].index,nodes[b].index},
+                                           (nodes[a].boundary&nodes[b].boundary&open->face)!=0});
                     return i;
                 };
                 const auto tri = [&](Id a, Id b, Id c, Position towardAir) {
@@ -467,7 +625,13 @@ namespace UnifiedField::PlanetAdaptiveSurface
                 }
             }
 
-            if (!ValidateOutputEdges(mesh))
+            if (open)
+            {
+                const auto boundary=CollectOpenEdges(mesh,sources,*open);
+                if (boundary!=Status::Ok)
+                    return boundary;
+            }
+            else if (!ValidateOutputEdges(mesh))
                 return Status::NonManifoldEdge;
             const auto absolute = [&](Position local) -> Position {
                 return {work.origin.x+local.x,work.origin.y+local.y,work.origin.z+local.z};
@@ -478,6 +642,15 @@ namespace UnifiedField::PlanetAdaptiveSurface
                 return status;
             if (normals != FieldSurface::Status::Ok)
                 return normals == FieldSurface::Status::InvalidGrid ? Status::InvalidCut : Status::InvalidSample;
+            if (open)
+            {
+                const bool high=(open->face&PlanetTransition::FaceBit(open->axis,1))!=0;
+                const auto index=Axis(high?request.max:request.min,open->axis);
+                const auto plane=static_cast<double>(index-Axis(request.anchor,open->axis))*spacing;
+                const Position offset{work.origin.x,work.origin.y,work.origin.z};
+                if (!FinishOpenVertices(mesh,*open,plane,h,offset,normalSample))
+                    return status!=Status::Ok ? status : Status::NonManifoldEdge;
+            }
             out = std::move(work);
             return Status::Ok;
         }
@@ -493,5 +666,14 @@ namespace UnifiedField::PlanetAdaptiveSurface
         {
             return Status::InvalidSample;
         }
+    }
+
+    }
+
+    template<class Sample>
+    Status Extract(const Request& request, const PlanetTransition::Cell* cells, std::size_t count,
+                   Sample&& sample, Result& out, Limits limits = {})
+    {
+        return Detail::ExtractWithBoundary(request,cells,count,std::forward<Sample>(sample),out,limits,nullptr);
     }
 }
