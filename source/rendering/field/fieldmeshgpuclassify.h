@@ -71,6 +71,7 @@ namespace UnifiedField::FieldMeshGpuClassify
         struct { BufferState buffer{}; RawUav table{}; } status{};
         ID3D12Resource* zeroUpload = nullptr;
         ID3D12Resource* statusReadback = nullptr;
+        ID3D12Resource* sampleUpload = nullptr; // Optional immutable exact-width float lattice.
     };
 
     struct Outputs
@@ -276,7 +277,7 @@ namespace UnifiedField::FieldMeshGpuClassify
     // this preserves previously bound graphics/sampler heaps. Compute
     // root/PSO state is touched; the next compute user must bind its own.
     //
-    // All nine resources must be distinct, physically nonaliasing buffers from
+    // All nine resources (ten with sampleUpload) must be distinct, physically nonaliasing buffers from
     // this device and remain live through the actual submission fence, as must
     // descriptors and PSOs. Default resource states are command-list states.
     // Explicitly account for legacy buffer decay to COMMON between separate
@@ -284,6 +285,8 @@ namespace UnifiedField::FieldMeshGpuClassify
     // inside this submission, not as a post-fence global state tracker.
     // UPLOAD is always GENERIC_READ; first 20 bytes must be initialized to
     // zero and immutable. READBACK is always COPY_DEST. Neither is mapped here.
+    // An optional GENERIC_READ sampleUpload holds the finite X-fastest float
+    // lattice. Its copy also occurs only after the entire job passes preflight.
     // All views are leased by caller in heap, start at element/byte zero,
     // and use exactly Describe's strides/counts (raw status: 5 DWORDs,
     // typeless R32 + RAW flag, no UAV counters). D3D12 cannot inspect populated
@@ -303,7 +306,8 @@ namespace UnifiedField::FieldMeshGpuClassify
             list->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT || !SameDevice(list, device) ||
             !Describe(job.cells, phase) || job.triangleLimit > phase.layout.maxTriangles)
             return Status::InvalidInput;
-        if (job.otherBytes > job.budgetBytes || phase.payloadBytes > job.budgetBytes - job.otherBytes)
+        const auto payload = phase.payloadBytes + (job.sampleUpload ? phase.samples.bytes : 0);
+        if (job.otherBytes > job.budgetBytes || payload > job.budgetBytes - job.otherBytes)
             return Status::BudgetExceeded;
 
         std::array<Pipeline::NativePass, Passes.size()> native{};
@@ -336,12 +340,29 @@ namespace UnifiedField::FieldMeshGpuClassify
             {{job.statusReadback, CopyDst}, statusBytes, D3D12_HEAP_TYPE_READBACK}}};
         if (!CheckResources(device, resources))
             return Status::InvalidResource;
+        if (job.sampleUpload)
+        {
+            if (!CheckResource(device, {{job.sampleUpload, D3D12_RESOURCE_STATE_GENERIC_READ},
+                                        phase.samples.bytes, D3D12_HEAP_TYPE_UPLOAD}))
+                return Status::InvalidResource;
+            for (const auto& resource : resources)
+                if (resource.buffer.resource == job.sampleUpload)
+                    return Status::InvalidResource;
+        }
 
         Barriers<3> start;
         start.To(job.status.buffer, CopyDst);
-        start.To(job.samples.buffer, Srv);
+        start.To(job.samples.buffer, job.sampleUpload ? CopyDst : Srv);
         start.To(job.candidates.buffer, Uav);
         start.Emit(list);
+        if (job.sampleUpload)
+        {
+            const auto samples = job.samples.buffer.resource;
+            list->CopyBufferRegion(samples, 0, job.sampleUpload, 0, phase.samples.bytes);
+            Barriers<1> uploaded;
+            uploaded.To({samples, CopyDst}, Srv);
+            uploaded.Emit(list);
+        }
         list->CopyBufferRegion(job.status.buffer.resource, 0, job.zeroUpload, 0, statusBytes);
         const std::array<std::uint32_t, Pipeline::ConstantsDwords> classifyConstants{
             job.cells[0], job.cells[1], job.cells[2], 0};

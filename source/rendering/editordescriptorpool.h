@@ -13,11 +13,11 @@ class EditorDescriptorPool
     {
         for (uint32_t index = 0; index < m_Slots.size(); ++index)
         {
-            if (m_Slots[index].State != State::Free)
+            if (m_Slots[index].Current != State::Free)
             {
                 continue;
             }
-            m_Slots[index].State = State::Used;
+            m_Slots[index].Current = State::Used;
             return index;
         }
         return std::nullopt;
@@ -25,7 +25,7 @@ class EditorDescriptorPool
 
     bool Retire(uint32_t index, uint64_t fence)
     {
-        if (index >= m_Slots.size() || m_Slots[index].State != State::Used)
+        if (index >= m_Slots.size() || m_Slots[index].Current != State::Used)
         {
             return false;
         }
@@ -33,11 +33,20 @@ class EditorDescriptorPool
         return true;
     }
 
+    // Only for a slot whose lease has never been referenced by commands.
+    bool ReleaseUnsubmitted(uint32_t index)
+    {
+        if (index >= m_Slots.size() || m_Slots[index].Current != State::Used)
+            return false;
+        m_Slots[index] = {};
+        return true;
+    }
+
     void Collect(uint64_t completed)
     {
         for (auto& slot : m_Slots)
         {
-            if (slot.State == State::Retired && slot.Fence <= completed)
+            if (slot.Current == State::Retired && slot.Fence <= completed)
             {
                 slot = {};
             }
@@ -49,7 +58,7 @@ class EditorDescriptorPool
         uint32_t count = 0;
         for (const auto& slot : m_Slots)
         {
-            if (slot.State == State::Free)
+            if (slot.Current == State::Free)
             {
                 ++count;
             }
@@ -67,7 +76,7 @@ class EditorDescriptorPool
 
     struct Slot
     {
-        State State = State::Free;
+        State Current = State::Free;
         uint64_t Fence = 0;
     };
 
