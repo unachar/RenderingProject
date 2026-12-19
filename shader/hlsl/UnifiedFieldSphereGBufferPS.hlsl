@@ -19,7 +19,7 @@ cbuffer UnifiedFieldSpherePass : register(b0)
     float4 MaterialAO;      // Metallic, roughness, Fresnel, authored/material AO.
     float4 EmissionAndRange; // rgb local emissive radiance, w finite distance after the near plane.
     float4 ShadowSettings;  // Existing opaque PBR shadow/model fields.
-    float4 SphereTolerance; // x approved finite first-root bracket width.
+    float4 SphereTolerance; // x bracket width; y ray origin cap and z direction cap (both zero for reference fixtures).
     uint4 SphereProgram;    // x first SRV record, y count = 1 packed Sphere.
 };
 
@@ -65,6 +65,15 @@ bool UnifiedFieldMakeSphereCameraRay(float4 position,out UnifiedFieldSphereQuery
     const float3 direction=normalize(delta/scale);
     if (!UnifiedFieldFinite3(direction) || !(dot(direction,direction)>0.0f))
         return false;
+    // The native caller can supply a restricted domain used to derive its
+    // depth error bound. Do not issue any fragment outside that domain.
+    if (SphereTolerance.y != 0.0f || SphereTolerance.z != 0.0f)
+    {
+        if (!(SphereTolerance.y > 0.0f && SphereTolerance.y <= 1024.0f &&
+              SphereTolerance.z > 0.0f && SphereTolerance.z <= 2.0f) ||
+            any(abs(origin) > SphereTolerance.y) || any(abs(direction) > SphereTolerance.z))
+            return false;
+    }
 
     ray.originMin=float4(origin,0.0f); // no invisible pre-near-plane hits
     ray.directionMax=float4(direction,EmissionAndRange.w);

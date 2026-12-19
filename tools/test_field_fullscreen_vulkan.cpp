@@ -360,10 +360,14 @@ int main() {
         float tie=-1;
         double largestSlack=0;
         unsigned totalWrites=0,totalPreserved=0;
-        for(unsigned run=0;run<4;++run) {
+        for(unsigned run=0;run<5;++run) {
             const bool ortho=run==2, mismatch=run==3;
             const float jx=run>=2?.018f:0, jy=run>=2?-.011f:0;
-            g.Draw(Camera(ortho,jx,jy,mismatch),run==1?tie:-1);
+            auto camera=Camera(ortho,jx,jy,mismatch);
+            const bool exceedsOriginCap=run==4;
+            camera.data[5][1]=exceedsOriginCap?.1f:96.f;
+            camera.data[5][2]=1.01f;
+            g.Draw(camera,run==1?tie:-1);
             unsigned writes=0,preserved=0;
             for(unsigned y=0;y<H;++y) for(unsigned x=0;x<W;++x) {
                 const bool tiePixel=run==1 && x==W/2 && y==H/2;
@@ -377,7 +381,7 @@ int main() {
                     ++preserved;
                 } else {
                     const double exact=RootDepth(ortho,jx,jy,x,y);
-                    Require(!mismatch && !tiePixel && exact>0 && depth>old && depth<=exact+1e-7,
+                    Require(!mismatch && !exceedsOriginCap && !tiePixel && exact>0 && depth>old && depth<=exact+1e-7,
                             "Raster accepted a miss, depth tie, wrong camera or nearer conventional geometry");
                     Require(exact-depth < .002,"Conservative depth moved too far behind the analytic sphere");
                     largestSlack=(std::max)(largestSlack,exact-depth);
@@ -389,7 +393,7 @@ int main() {
                 Require(tie>OpenDepth && g.Depth(6,W/2-1,H/2)==OccluderDepth,"Expected visible sphere and nearer occluder");
             }
             if(run==1) Require(g.Depth(6,W/2,H/2)==tie,"Equal hardware depth did not preserve scene");
-            if(mismatch) Require(writes==0,"Mismatched inverse and projection wrote invalid pixels");
+            if(mismatch || exceedsOriginCap) Require(writes==0,"Input outside the certified projection domain wrote pixels");
             else Require(writes>4,"Expected visible sphere raster support");
             totalWrites+=writes; totalPreserved+=preserved;
         }
