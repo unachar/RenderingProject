@@ -103,6 +103,12 @@ namespace UnifiedField::FieldMeshGpuStorage
             Budget::Cells cells{};
             std::uint32_t reserved = 0;
             std::uint64_t revision = 0, physicalBytes = 0;
+            // Preserve the readback and actual fence proven by Poll. The next
+            // recorder rechecks this receipt; a reservation count alone is not proof.
+            Proof::Ticket ticket{};
+            std::uint64_t completedFence = 0;
+            Budget::ScanStatusRecord scan{};
+            std::uint32_t triangleLimit = 0;
         };
 
         explicit Owner(Backend& backend) noexcept : m_Backend(backend) {}
@@ -240,7 +246,8 @@ namespace UnifiedField::FieldMeshGpuStorage
                        offsets = Detail::Slot(Buffer::Offsets);
             out = {std::move(work.buffers[sample]),std::move(work.buffers[cell]),std::move(work.buffers[offsets]),
                    std::move(work.views[0]),std::move(work.views[2]),work.native.cells,count,work.revision,
-                   work.bytes[sample]+work.bytes[cell]+work.bytes[offsets]};
+                   work.bytes[sample]+work.bytes[cell]+work.bytes[offsets],
+                   {work.revision,work.pendingFence},completedFence,proof,work.native.triangleLimit};
             return Finish(Status::Ready);
         }
 
