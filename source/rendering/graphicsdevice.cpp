@@ -1,4 +1,5 @@
 #include "pch.h"
+#include "rendering/field/fieldvolumeeditorpreview.h"
 #include <filesystem>
 #include <fstream>
 #include "niagararenderer.h"
@@ -770,6 +771,7 @@ void GraphicsDevice::Uninit()
 {
     const bool gpuDrained = WaitForGpuIdle();
     ScenePasses::ReleaseFieldSpherePreview(gpuDrained);
+    UnifiedField::FieldVolumeEditorPreview::ShutdownAfterGraphicsDrain(gpuDrained);
     WriteGraphicsLog("Shutdown: release editor renderers\n");
     NoiseCacheBindings::Shutdown();
     RayTelemetry::Data().Shutdown();

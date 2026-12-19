@@ -431,3 +431,13 @@ general implicit surfaces or motion-vector correctness. A cloud software
 Vulkan graphics fixture covers ordinary depth/occlusion and both
 projections; the Windows smoke test, appearance in lighting, and GPU timing
 remain to be run.
+
+An independent native GPU optical preview can be opted into with
+`DX12_UNIFIED_FIELD_VOLUME_PREVIEW=1`. Open Field Studio's existing volume
+tab as usual. A CPU worker prepares a fixed 32³ optical texture on recipe
+changes; orbit and exposure edits can reuse the source. The render thread
+records one bounded optical image at a time and hands it back to the existing
+display path after the actual graphics submission fence. Unsupported, rejected
+or mismatched generations use the existing CPU preview, without replacing a
+valid image with stale readback data. Legacy fog, scene compositing and
+temporal history are unchanged. The native Windows path is not yet verified.

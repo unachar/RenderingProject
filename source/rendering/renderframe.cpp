@@ -24,6 +24,7 @@
 #include "rendertargets.h"
 #include "noisecachebindings.h"
 #include "transmittanceshadows.h"
+#include "rendering/field/fieldvolumeeditorpreview.h"
 
 void RenderFrame::BeginDraw()
 {
@@ -95,6 +96,7 @@ void RenderFrame::EndDraw()
     MaterialGraphGpu::Execute(m_CommandList.Get());
     NeuralMaterial::Execute(m_CommandList.Get());
     SetDescriptorHeap();
+    UnifiedField::FieldVolumeEditorPreview::RecordBeforeEditorDraw();
     AssetThumbnailManager::ProcessGenerationBudget();
     {
         RenderProfiler::ScopedEvent profile("Procedural Color Tile Update", m_CommandList.Get());
@@ -165,6 +167,7 @@ void RenderFrame::EndDraw()
     }
 
     TextureManager::OnFrameSubmitted(m_FenceValues[m_FrameIndex]);
+    UnifiedField::FieldVolumeEditorPreview::OnFrameSubmitted(m_FenceValues[m_FrameIndex]);
     GPUDrivenRenderer::EndFrame();
     m_FrameIndex = m_SwapChain->GetCurrentBackBufferIndex();
 

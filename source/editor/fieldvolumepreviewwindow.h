@@ -3,6 +3,7 @@
 #include "imgui.h"
 #include "rendering/field/fieldvolumepreview.h"
 #include "rendering/field/fieldvolumeasset.h"
+#include "rendering/field/fieldvolumeeditorpreview.h"
 
 #include <algorithm>
 #include <array>
@@ -25,6 +26,12 @@ namespace FieldVolumePreviewWindow
     {
         void (*save)(const Assets::Recipe&, std::string&) = nullptr;
         bool (*load)(Assets::Recipe&, std::string&) = nullptr;
+    };
+    namespace Gpu = UnifiedField::FieldVolumeEditorPreview;
+    struct PreviewBackend
+    {
+        bool (*queue)(const Preview::Request&) noexcept = nullptr;
+        Gpu::Outcome (*read)(std::uint64_t, Preview::Image&) noexcept = nullptr;
     };
     inline constexpr unsigned MaxWidth = 96, MaxHeight = 64, MaxRaySamples = 48;
 
@@ -61,10 +68,35 @@ namespace FieldVolumePreviewWindow
             return true;
         }
 
-        void Tick()
+        void Tick(const PreviewBackend& backend = {})
         {
             if (stopping_.load(std::memory_order_relaxed))
                 return;
+            std::uint64_t fallbackRevision = 0;
+            if (gpuRequest_)
+            {
+                if (gpuRequest_->revision != Revision())
+                    gpuRequest_.reset();
+                else
+                {
+                    Preview::Image ready;
+                    const auto outcome = backend.read ? backend.read(gpuRequest_->revision, ready) : Gpu::Outcome::Fallback;
+                    if (outcome != Gpu::Outcome::Pending)
+                    {
+                        const bool installed = outcome == Gpu::Outcome::Ready &&
+                            ready.revision == gpuRequest_->revision && ready.width == gpuRequest_->width &&
+                            ready.height == gpuRequest_->height && Apply(std::move(ready), true);
+                        if (!installed)
+                        {
+                            // Only this same current request may fall back.
+                            // Do not repeatedly retry its failed GPU launch.
+                            fallbackRevision = gpuRequest_->revision;
+                            pending_ = *gpuRequest_;
+                        }
+                        gpuRequest_.reset();
+                    }
+                }
+            }
             if (job_.valid() && job_.wait_for(std::chrono::seconds(0)) == std::future_status::ready)
             {
                 // get() cannot wait here; no not-ready future is replaced
@@ -76,15 +108,7 @@ namespace FieldVolumePreviewWindow
                     {
                         status_ = finished.status;
                         if (status_ == Preview::Status::Ok)
-                        {
-                            Preview::DisplayImage display;
-                            status_ = Preview::MakeDisplay(finished.linear, exposure_, display);
-                            if (status_ == Preview::Status::Ok)
-                            {
-                                linear_ = std::move(finished.linear);
-                                display_ = std::move(display);
-                            }
-                        }
+                            (void)Apply(std::move(finished.linear), false);
                     }
                 }
                 catch (...)
@@ -99,6 +123,12 @@ namespace FieldVolumePreviewWindow
                 return;
             const auto next = *pending_;
             pending_.reset();
+            if (next.revision != fallbackRevision && backend.queue && backend.read && backend.queue(next))
+            {
+                gpuRequest_ = next;
+                status_ = Preview::Status::Ok;
+                return;
+            }
             try
             {
                 job_ = std::async(std::launch::async, [this, next] {
@@ -137,7 +167,8 @@ namespace FieldVolumePreviewWindow
         bool OpacityView() const noexcept { return opacityView_; }
         double Exposure() const noexcept { return exposure_; }
         bool HasImage() const noexcept { return !linear_.pixels.empty(); }
-        bool Busy() const noexcept { return job_.valid() || pending_.has_value(); }
+        bool Busy() const noexcept { return job_.valid() || pending_.has_value() || gpuRequest_.has_value(); }
+        bool DisplayIsGpu() const noexcept { return displayGpu_; }
         std::uint64_t Revision() const noexcept { return desired_.load(std::memory_order_relaxed); }
         Preview::Status Status() const noexcept { return status_; }
         const Preview::Image& Linear() const noexcept { return linear_; }
@@ -149,6 +180,7 @@ namespace FieldVolumePreviewWindow
         {
             stopping_.store(true, std::memory_order_release);
             pending_.reset();
+            gpuRequest_.reset();
             if (job_.valid())
             {
                 try { (void)job_.get(); }
@@ -158,6 +190,18 @@ namespace FieldVolumePreviewWindow
         }
 
       private:
+        bool Apply(Preview::Image&& image, bool fromGpu)
+        {
+            Preview::DisplayImage display;
+            status_ = Preview::MakeDisplay(image, exposure_, display);
+            if (status_ != Preview::Status::Ok)
+                return false;
+            linear_ = std::move(image);
+            display_ = std::move(display);
+            displayGpu_ = fromGpu;
+            return true;
+        }
+
         struct JobResult
         {
             std::uint64_t revision = 0;
@@ -168,6 +212,8 @@ namespace FieldVolumePreviewWindow
         std::atomic<std::uint64_t> desired_{0};
         std::atomic<bool> stopping_{false};
         std::optional<Preview::Request> pending_;
+        std::optional<Preview::Request> gpuRequest_;
+        bool displayGpu_ = false;
         std::future<JobResult> job_;
         std::uint64_t active_ = 0;
 
@@ -280,13 +326,13 @@ namespace FieldVolumePreviewWindow
     // Call inside the Field Studio volume tab. Draws an ordinary ImGui canvas,
     // not an engine volume. The optional .fieldvolume file contains only
     // recipe parameters, not session or scene state.
-    inline void Draw(const Files& files = {})
+    inline void Draw(const Files& files = {}, const PreviewBackend& backend = {})
     {
         auto& state = Detail::View();
         auto& session = state.session;
         ImGui::PushID("CPUFieldVolumePreview");
         ImGui::SeparatorText("Glowing Nebula");
-        ImGui::TextWrapped("発光と吸収をCPUで確認するプレビューです。シーンには追加しません。");
+        ImGui::TextWrapped("発光と吸収のプレビューです。シーンには追加しません。");
         bool dirty = ImGui::InputScalar("シード", ImGuiDataType_U32, &state.recipe.seed);
         dirty |= ImGui::Combo("画質", &state.quality, Detail::QualityLabels,
                              static_cast<int>(Detail::Sizes.size()));
@@ -335,7 +381,7 @@ namespace FieldVolumePreviewWindow
         const bool regenerate = ImGui::Button("再生成");
         if (dirty || !state.requested || regenerate)
             state.requested = session.Queue(state.Request());
-        session.Tick();
+        session.Tick(backend);
 
         if (session.Busy())
             ImGui::TextUnformatted(session.HasImage() ? "更新中。前の画像を表示しています。" : "生成中…");
@@ -345,7 +391,10 @@ namespace FieldVolumePreviewWindow
         {
             (void)Detail::DrawCanvas(session);
             const auto& image = session.Linear();
-            ImGui::TextDisabled("%u x %u  /  %u samples", image.width, image.height, image.sampleEvaluations);
+            if (session.DisplayIsGpu())
+                ImGui::TextDisabled("%u x %u  /  GPU preview", image.width, image.height);
+            else
+                ImGui::TextDisabled("%u x %u  /  %u samples", image.width, image.height, image.sampleEvaluations);
         }
         ImGui::PopID();
     }

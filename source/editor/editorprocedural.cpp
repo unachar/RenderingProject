@@ -767,7 +767,8 @@ void ImGuiManager::DrawProceduralWindow()
         }
         if (ImGui::BeginTabItem("Field Studio: ボリューム"))
         {
-            FieldVolumePreviewWindow::Draw({SaveFieldVolume, LoadFieldVolume});
+            namespace GpuPreview = UnifiedField::FieldVolumeEditorPreview;
+            FieldVolumePreviewWindow::Draw({SaveFieldVolume, LoadFieldVolume}, {GpuPreview::Queue, GpuPreview::Read});
             ImGui::EndTabItem();
         }
         if (ImGui::BeginTabItem("動き"))
