@@ -275,6 +275,9 @@ class RendererState
     // 同じグラフィックスキューで毎フレーム生成し、雲・大気・地表で共有する光学的厚さ。
     static constexpr UINT g_kCLOUD_SUN_SRV = g_kATMOSPHERE_LUT_DESCRIPTOR_START + g_kATMOSPHERE_LUT_DESCRIPTOR_COUNT;
     static constexpr UINT g_kCLOUD_SUN_UAV = g_kCLOUD_SUN_SRV + 1;
+    // Independent cloud ambient LUT. The existing three-descriptor sky tables keep their layout.
+    static constexpr UINT g_kCLOUD_SKY_AMBIENT_SRV = g_kCLOUD_SUN_UAV + 1;
+    static constexpr UINT g_kCLOUD_SKY_AMBIENT_NULL_SRV = g_kCLOUD_SKY_AMBIENT_SRV + 1;
     static_assert(g_kCLOUD_DESCRIPTOR_START + 4 + 3 * g_kFRAME_COUNT <= g_kATMOSPHERE_LUT_DESCRIPTOR_START);
     static_assert(g_kATMOSPHERE_LUT_DESCRIPTOR_START + g_kATMOSPHERE_LUT_DESCRIPTOR_COUNT <=
                       g_kMATERIAL_PREVIEW_SRV_INDEX,
@@ -283,7 +286,7 @@ class RendererState
     static constexpr UINT g_kQUALITY_DESCRIPTOR_START =
         g_kATMOSPHERE_LUT_DESCRIPTOR_START + g_kATMOSPHERE_LUT_DESCRIPTOR_COUNT + 8;
     static constexpr UINT g_kQUALITY_DESCRIPTOR_COUNT = 16;
-    static_assert(g_kCLOUD_SUN_UAV < g_kQUALITY_DESCRIPTOR_START);
+    static_assert(g_kCLOUD_SKY_AMBIENT_NULL_SRV < g_kQUALITY_DESCRIPTOR_START);
     static_assert(g_kQUALITY_DESCRIPTOR_START + g_kQUALITY_DESCRIPTOR_COUNT <= g_kMATERIAL_PREVIEW_SRV_INDEX,
                   "Render quality descriptors overlap the material preview range");
     // Keep auxiliary Hi-Z views after the existing DXR/DLSS, cloud, atmosphere and quality ranges.

@@ -181,6 +181,7 @@ class AtmosphereLut final
             WriteVolumeSrv(s_AerialLut[slot].Get(), EngineCpu(slot * kEngineSetSize + 2));
         }
         WriteNullSet(kFrames);
+        TryInitializeCloudSkyAmbient();
         s_TransmittanceBuilt = false;
         s_HasValidSkySlot = false;
         s_LastSignature = 0;
@@ -207,12 +208,16 @@ class AtmosphereLut final
         s_Valid = false;
         s_HasValidSkySlot = false;
         s_LastSkySignature = 0;
+        s_CloudSkyAmbientValid = s_HasCloudSkyAmbient = false;
+        s_LastCloudSkyAmbientSignature = 0;
         s_QueueState = {};
         s_Root.Reset();
         s_Transmittance.Reset();
         s_MultiScatter.Reset();
         s_SkyView.Reset();
         s_AerialPerspective.Reset();
+        s_CloudSkyAmbientPso.Reset();
+        s_CloudSkyAmbientLut.Reset();
         s_TransmittanceLut.Reset();
         s_MultiScatterLut.Reset();
         for (auto& texture : s_SkyScatter)
@@ -236,6 +241,7 @@ class AtmosphereLut final
     static void Update(ID3D12GraphicsCommandList* graphicsList, ID3D12CommandQueue* graphicsQueue, UINT frameSlot)
     {
         s_Valid = false;
+        s_CloudSkyAmbientValid = false;
         if (!s_Available || !s_Settings.Enabled)
         {
             return;
@@ -287,9 +293,16 @@ class AtmosphereLut final
         skySignature = hashFloat(skySignature, buildAerial ? 1.0f : 0.0f);
         const bool buildTransmittance = !s_TransmittanceBuilt;
         const bool buildMultiScatter = buildTransmittance || signature != s_LastSignature;
+        // The hemisphere moments use solar elevation, not world azimuth. The altitude grid is fixed
+        // in meters; the view altitude and aerial settings do not change this cache.
+        const uint64_t ambientSignature = hashFloat(
+            hashFloat(hashFloat(signature, constants.Coefficients.w), constants.Parameters.y), sun.y);
+        s_CloudSkyAmbientValid = s_HasCloudSkyAmbient && s_LastCloudSkyAmbientSignature == ambientSignature;
+        const bool buildCloudSkyAmbient = graphicsList && s_CloudSkyAmbientPso && !s_CloudSkyAmbientValid;
         const uint64_t submission = GraphicsDevice::GetPendingSubmissionFence();
-        // 太陽方向・カメラ高度・大気パラメーターが変わっていないフレームは既存の SkyView LUT を再利用する。
-        if (!buildTransmittance && !buildMultiScatter && s_HasValidSkySlot && skySignature == s_LastSkySignature)
+        const bool reuseSky =
+            !buildTransmittance && !buildMultiScatter && s_HasValidSkySlot && skySignature == s_LastSkySignature;
+        if (reuseSky && !buildCloudSkyAmbient)
         {
             s_QueueState.RecordSkySample(s_Slot, submission);
             s_Valid = true;
@@ -304,6 +317,39 @@ class AtmosphereLut final
         }
         memcpy(static_cast<BYTE*>(mapped) + slot * 256, &constants, sizeof(constants));
         s_Constants->Unmap(0, nullptr);
+
+        auto recordCloudSkyAmbient = [&] {
+            if (!buildCloudSkyAmbient)
+            {
+                return;
+            }
+            // Writes and cloud samples use the direct queue. This must run after the shared
+            // LUT builders, including the GPU wait inserted by either async path.
+            ID3D12DescriptorHeap* heaps[] = {s_Heap.Get()};
+            graphicsList->SetDescriptorHeaps(1, heaps);
+            graphicsList->SetComputeRootSignature(s_Root.Get());
+            graphicsList->SetComputeRootConstantBufferView(0, s_Constants->GetGPUVirtualAddress() + slot * 256);
+            Barrier(graphicsList, s_CloudSkyAmbientLut.Get(), D3D12_RESOURCE_STATE_COMMON,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            BindRegion(graphicsList, kCloudSkyAmbientRegion);
+            graphicsList->SetPipelineState(s_CloudSkyAmbientPso.Get());
+            graphicsList->Dispatch(1, 1, 1);
+            Barrier(graphicsList, s_CloudSkyAmbientLut.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+            ID3D12DescriptorHeap* engine[] = {s_EngineHeap.Get()};
+            graphicsList->SetDescriptorHeaps(1, engine);
+            // A later async write to shared LUTs must not race this graphics-queue read.
+            s_QueueState.RecordGraphicsBuild(false, submission);
+            s_LastCloudSkyAmbientSignature = ambientSignature;
+            s_CloudSkyAmbientValid = s_HasCloudSkyAmbient = true;
+        };
+        if (reuseSky)
+        {
+            recordCloudSkyAmbient();
+            s_QueueState.RecordSkySample(s_Slot, submission);
+            s_Valid = true;
+            return;
+        }
 
         auto recordLuts = [&](ID3D12GraphicsCommandList* list, bool async) {
             ID3D12DescriptorHeap* heaps[] = {s_Heap.Get()};
@@ -404,6 +450,7 @@ class AtmosphereLut final
             s_QueueState.RecordSkySample(slot, submission);
             s_Valid = true;
             s_LastAsync = true;
+            recordCloudSkyAmbient();
             return;
         }
         ID3D12GraphicsCommandList* list = allowAsync ? AsyncCompute::Begin(slot) : nullptr;
@@ -443,6 +490,17 @@ class AtmosphereLut final
         }
         s_Valid = true;
         s_LastAsync = async;
+        recordCloudSkyAmbient();
+    }
+
+    // Bind the caller's typed null SRV when the optional ambient shader is unavailable or not ready.
+    static D3D12_GPU_DESCRIPTOR_HANDLE GetCloudSkyAmbientSrv()
+    {
+        if (!s_EngineHeap || !s_CloudSkyAmbientValid)
+        {
+            return {};
+        }
+        return EngineGpu(RendererState::g_kCLOUD_SKY_AMBIENT_SRV - RendererState::g_kATMOSPHERE_LUT_DESCRIPTOR_START);
     }
 
     // 後処理のルートシグネチャ用の記述子テーブル（t40/t41 と、遠景のかすみの t40 space1）。
@@ -492,13 +550,16 @@ class AtmosphereLut final
     static inline std::unique_ptr<RenderGraphQueueExecutor> s_GraphExecutor;
     static constexpr UINT kFrames = RendererState::g_kFRAME_COUNT;
     static constexpr UINT kRegionSize = 6; // 読み取り元：t0、t1、書き込み先：u0、u1、u2、u3（3D）
-    static constexpr UINT kRegionCount = 2 + kFrames;
+    static constexpr UINT kCloudSkyAmbientRegion = 2 + kFrames;
+    static constexpr UINT kRegionCount = kCloudSkyAmbientRegion + 1;
     // エンジンヒープの 1 スロット分：スカイビュー散乱、スカイビュー透過率、遠景のかすみ（3D）。
     static constexpr UINT kEngineSetSize = 3;
     static_assert(kEngineSetSize * (kFrames + 1) == RendererState::g_kATMOSPHERE_LUT_DESCRIPTOR_COUNT,
                   "Atmosphere LUT engine descriptors must match RendererState");
     // AtmosphereLutCommon.hlsli の kAerialLutSize と同じ。
     static constexpr UINT kAerialWidth = 32, kAerialHeight = 64, kAerialDepth = 32;
+    // kCloudSkyAltitudeCount (15) plus ground irradiance in AtmosphereLutCommon.hlsli.
+    static constexpr UINT kCloudSkyAmbientWidth = 16;
 
     static inline Settings s_Settings{};
     static inline bool s_Available = false, s_Valid = false, s_TransmittanceBuilt = false, s_LastAsync = false,
@@ -507,12 +568,45 @@ class AtmosphereLut final
     static inline AtmosphereLutQueueState<kFrames> s_QueueState;
     static inline uint64_t s_LastSignature = 0;
     static inline uint64_t s_LastSkySignature = 0;
+    static inline bool s_CloudSkyAmbientValid = false, s_HasCloudSkyAmbient = false;
+    static inline uint64_t s_LastCloudSkyAmbientSignature = 0;
     static inline ComPtr<ID3D12Device> s_Device;
     static inline ComPtr<ID3D12DescriptorHeap> s_EngineHeap, s_Heap;
     static inline ComPtr<ID3D12RootSignature> s_Root;
     static inline ComPtr<ID3D12PipelineState> s_Transmittance, s_MultiScatter, s_SkyView, s_AerialPerspective;
     static inline ComPtr<ID3D12Resource> s_TransmittanceLut, s_MultiScatterLut, s_Constants;
+    static inline ComPtr<ID3D12PipelineState> s_CloudSkyAmbientPso;
+    static inline ComPtr<ID3D12Resource> s_CloudSkyAmbientLut;
     static inline ComPtr<ID3D12Resource> s_SkyScatter[kFrames], s_SkyTransmission[kFrames], s_AerialLut[kFrames];
+
+    static void TryInitializeCloudSkyAmbient()
+    {
+        ComPtr<ID3DBlob> blob, errors;
+        if (FAILED(D3DCompileFromFile(L"shader/hlsl/AtmosphereLutCS.hlsl", nullptr,
+                                      D3D_COMPILE_STANDARD_FILE_INCLUDE, "BuildCloudSkyAmbient", "cs_6_0",
+                                      D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &blob, &errors)))
+        {
+            WriteGraphicsLog("AtmosphereLut: cloud ambient shader unavailable, using sky fallback: %s\n",
+                             errors ? static_cast<const char*>(errors->GetBufferPointer()) : "");
+            return;
+        }
+        D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
+        desc.pRootSignature = s_Root.Get();
+        desc.CS = CD3DX12_SHADER_BYTECODE(blob.Get());
+        if (FAILED(PersistentPsoCache::Compute(s_Device.Get(), desc, s_CloudSkyAmbientPso)) ||
+            !CreateLut(s_CloudSkyAmbientLut, kCloudSkyAmbientWidth, 1, DXGI_FORMAT_R16G16B16A16_FLOAT,
+                       L"Cloud Sky Ambient LUT"))
+        {
+            s_CloudSkyAmbientPso.Reset();
+            s_CloudSkyAmbientLut.Reset();
+            WriteGraphicsLog("AtmosphereLut: cloud ambient LUT unavailable, using sky fallback\n");
+            return;
+        }
+        WriteRegion(kCloudSkyAmbientRegion, s_TransmittanceLut.Get(), s_MultiScatterLut.Get(),
+                    s_CloudSkyAmbientLut.Get(), nullptr, nullptr, nullptr);
+        WriteSrv(s_CloudSkyAmbientLut.Get(), EngineCpu(RendererState::g_kCLOUD_SKY_AMBIENT_SRV -
+                                                      RendererState::g_kATMOSPHERE_LUT_DESCRIPTOR_START));
+    }
 
     static bool Fail(const char* what)
     {

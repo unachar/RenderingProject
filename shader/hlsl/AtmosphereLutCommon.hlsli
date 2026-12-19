@@ -177,4 +177,16 @@ float2 MultiScatterLutUv(float radius, float sunCosZenith)
     return (uv * (size - 1.0f) + 0.5f) / size;
 }
 
+// Shared sun-relative 5-tap hemisphere integration for cloud lighting.
+static const float4 kCloudSkyTaps[5] = { // xyz direction in the sun frame, w normalized solid angle
+    float4(0.846466982, 0.211324865, 0.488707940, 1.0 / 6.0),
+    float4(0.0,         0.211324865, 0.977415879, 1.0 / 6.0),
+    float4(-0.846466982,0.211324865, 0.488707940, 1.0 / 6.0),
+    float4(0.434736433, 0.788675135, 0.434736433, 0.25),
+    float4(-0.434736433,0.788675135, 0.434736433, 0.25)};
+// First 15 texels store upper-hemisphere mean radiance at these physical heights.
+// The last texel stores ground sky irradiance / pi, a different angular moment.
+static const uint kCloudSkyAltitudeCount = 15;
+static const float kCloudSkyAltitudes[kCloudSkyAltitudeCount] = {
+    2, 250, 500, 1000, 2000, 3500, 5000, 7000, 9000, 12000, 16000, 23000, 34000, 55000, 100000};
 #endif

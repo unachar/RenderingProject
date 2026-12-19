@@ -95,12 +95,6 @@ CloudOutput CloudEmptyOutput(float sceneDistance)
 // are symmetric, midpoint samples on [0, pi] represent 6 lower-ring and 4 upper-ring directions.
 void CloudUpperSkyMoments(float3 towardSun, out float3 meanRadiance, out float3 irradianceOverPi)
 {
-    static const float4 kSkyTaps[5] = { // xyz direction in the sun frame, w normalized solid angle
-        float4(0.846466982, 0.211324865, 0.488707940, 1.0 / 6.0),
-        float4(0.0,         0.211324865, 0.977415879, 1.0 / 6.0),
-        float4(-0.846466982,0.211324865, 0.488707940, 1.0 / 6.0),
-        float4(0.434736433, 0.788675135, 0.434736433, 0.25),
-        float4(-0.434736433,0.788675135, 0.434736433, 0.25)};
     const float3 sunFrame = float3(length(towardSun.xz), towardSun.y, 0);
     // The display LUT was built at camera height, not cloud height.
     const float viewHeight = kLutGroundRadius + max(AtmosphereCamera.y, 2.0);
@@ -108,7 +102,7 @@ void CloudUpperSkyMoments(float3 towardSun, out float3 meanRadiance, out float3 
     irradianceOverPi = 0;
     [unroll] for (uint i = 0; i < 5; ++i)
     {
-        const float3 dir = kSkyTaps[i].xyz;
+        const float3 dir = kCloudSkyTaps[i].xyz;
         float3 sky;
         float3 viewTransmission;
         [branch] if (!SampleSkyViewLut(dir, sunFrame, viewHeight, sky, viewTransmission))
@@ -117,7 +111,7 @@ void CloudUpperSkyMoments(float3 towardSun, out float3 meanRadiance, out float3 
             float endDistance = max(SkySphereIntersection(origin, dir, kLutAtmosphereRadius).y, 0);
             MarchPhysicalSky(dir, origin, sunFrame, endDistance, 4, 1, sky, viewTransmission);
         }
-        float3 sampleRadiance = sky * kSkyTaps[i].w;
+        float3 sampleRadiance = sky * kCloudSkyTaps[i].w;
         meanRadiance += sampleRadiance;                      // (1/2pi) integral L dOmega
         irradianceOverPi += sampleRadiance * (2.0 * dir.y); // (1/pi) integral L cos(theta) dOmega
     }
@@ -125,6 +119,30 @@ void CloudUpperSkyMoments(float3 towardSun, out float3 meanRadiance, out float3 
     meanRadiance *= skyScale;
     irradianceOverPi *= skyScale;
 }
+
+// Cloud-local upper hemisphere at the world-space cloud bounds; the ground cosine
+// moment is evaluated at a separate, fixed altitude and is invariant under camera motion.
+#ifdef CLOUD_USE_SKY_AMBIENT_LUT
+Texture2D<float4> CloudSkyAmbientLut : register(t41, space1);
+
+float CloudSkyAltitudeU(float altitude)
+{
+    const float h = clamp(altitude, kCloudSkyAltitudes[0], kCloudSkyAltitudes[kCloudSkyAltitudeCount - 1]);
+    uint lower = 0;
+    [unroll] for (uint i = 1; i < kCloudSkyAltitudeCount - 1; ++i)
+    {
+        lower = h >= kCloudSkyAltitudes[i] ? i : lower;
+    }
+    const float weight = saturate((h - kCloudSkyAltitudes[lower]) /
+                                  (kCloudSkyAltitudes[lower+1] - kCloudSkyAltitudes[lower]));
+    return (float(lower) + 0.5 + weight) / float(kCloudSkyAltitudeCount + 1);
+}
+
+float3 CloudSkyAtAltitude(float altitude)
+{
+    return CloudSkyAmbientLut.SampleLevel(SkyLutSampler, float2(CloudSkyAltitudeU(altitude), 0.5), 0).rgb;
+}
+#endif
 
 // 光を厚さ τ の雲越しに受けたときの、直達光と散乱光を合わせた透過率（2 流近似、保存散乱）。
 // 散乱で光は回り込むので exp(-τ) よりずっと緩く減る。異方性 g が大きいほど前方へ抜けやすい。
@@ -335,11 +353,25 @@ CloudOutput MarchCloudRay(float3 origin, float3 ray, float sceneDistance, float2
     // ---- 空と地表からの光（レイ 1 本の間は一定）。雲の中での遮りはサンプルごとに掛ける。
     // 夜空の星明かりと大気光の分（大気 LUT は太陽による散乱だけを含む）。
     const float3 nightSky = float3(0.006, 0.009, 0.016) * saturate(1 - SkyParameters.y);
-    float3 skyRadiance, skyIrradianceOverPi;
+    float3 skyRadiance = 0, skyIrradianceOverPi;
+#ifdef CLOUD_USE_SKY_AMBIENT_LUT
+    const float4 groundSky = physicalHeights && SkyParameters.x > 0.5 ?
+        CloudSkyAmbientLut.Load(int3(kCloudSkyAltitudeCount, 0, 0)) : 0;
+    const bool useWorldSky = groundSky.a > 0.5;
+#endif
     [branch] if (SkyParameters.x > 0.5)
     {
         // 物理的な空：画面に描く空と同じ大気 LUT から求める。
-        CloudUpperSkyMoments(sunDirection, skyRadiance, skyIrradianceOverPi);
+#ifdef CLOUD_USE_SKY_AMBIENT_LUT
+        [branch] if (useWorldSky)
+        {
+            skyIrradianceOverPi = groundSky.rgb * max(SkyParameters.z, 0);
+        }
+        else
+#endif
+        {
+            CloudUpperSkyMoments(sunDirection, skyRadiance, skyIrradianceOverPi);
+        }
         skyRadiance += nightSky;
         skyIrradianceOverPi += nightSky; // both normalized moments equal L for an isotropic sky
     }
@@ -400,6 +432,19 @@ CloudOutput MarchCloudRay(float3 origin, float3 ray, float sceneDistance, float2
     {
         float intervalStart = intervals[interval].x;
         float intervalLength = intervals[interval].y - intervalStart;
+#ifdef CLOUD_USE_SKY_AMBIENT_LUT
+        float3 intervalSkyStart = skyScattering, intervalSkyEnd = skyScattering;
+        [branch] if (useWorldSky)
+        {
+            // The height-to-texel division and lookup run once for each end of an occupied
+            // interval, not per march step, so gaps do not mix lighting between cloud decks.
+            const float startHeight = (origin.y + ray.y * intervalStart - ground) * metersPerUnit;
+            const float endHeight = startHeight + ray.y * intervalLength * metersPerUnit;
+            const float skyScale = max(SkyParameters.z, 0);
+            intervalSkyStart = 0.5 * (CloudSkyAtAltitude(startHeight) * skyScale + nightSky) * CloudLighting.y;
+            intervalSkyEnd = 0.5 * (CloudSkyAtAltitude(endHeight) * skyScale + nightSky) * CloudLighting.y;
+        }
+#endif
         occupiedDistance += intervalLength;
         // 粗い探索では 4 点おきに基本形状を調べ、雲に当たったら未評価の 3 点に戻る。
         // 細かいステップは従来と同じ長さ（区間 / ステップ数）なので、密な部分の品質は落ちない。
@@ -516,7 +561,11 @@ CloudOutput MarchCloudRay(float3 origin, float3 ray, float sceneDistance, float2
             {
                 diffuseDepth *= CloudSimulationVertical.w; // 「上の雲による空の光の遮り」の強さ
             }
-            float3 ambientSample = skyScattering * CloudDiffuseTransmittance(diffuseDepth.x, diffuseG) +
+            float3 sampleSkyScattering = skyScattering;
+#ifdef CLOUD_USE_SKY_AMBIENT_LUT
+            sampleSkyScattering = lerp(intervalSkyStart, intervalSkyEnd, (float(sampleIndex) + offset) / sampleCount);
+#endif
+            float3 ambientSample = sampleSkyScattering * CloudDiffuseTransmittance(diffuseDepth.x, diffuseG) +
                                    groundScattering * CloudDiffuseTransmittance(diffuseDepth.y, diffuseG);
             float3 lighting = solarIncident * sunLight + moonIncident * moonLight + ambientSample;
 

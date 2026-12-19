@@ -168,17 +168,8 @@ void BuildMultiScatter(uint3 id : SV_DispatchThreadID)
 }
 
 // ---------------------------------------------------------------------------------------------
-[numthreads(8, 8, 1)]
-void BuildSkyView(uint3 id : SV_DispatchThreadID)
+void IntegrateSkyViewRay(float3 origin, float3 direction, float3 sun, out float3 scatter, out float3 throughput)
 {
-    if (any(id.xy >= kSkyViewLutSize))
-    {
-        return;
-    }
-    float altitude = max(Parameters.x, 2.0f);
-    float3 origin = float3(0, kLutGroundRadius + altitude, 0);
-    float3 sun = normalize(SunDirection.xyz);
-    float3 direction = SkyViewLutDirection(float2(id.xy), sun, origin.y);
     float endDistance = max(RaySphere(origin, direction, kLutAtmosphereRadius).y, 0.0f);
     float groundDistance = RaySphere(origin, direction, kLutGroundRadius).x;
     if (groundDistance > 0.0f)
@@ -195,8 +186,8 @@ void BuildSkyView(uint3 id : SV_DispatchThreadID)
 
     // 2次分布 24 ステップ + ステップ内解析積分により、従来の均等 32 ステップより低コストかつ地平線のバンディングを抑える。
     const int steps = 24;
-    float3 throughput = 1.0f;
-    float3 scatter = 0.0f;
+    throughput = 1.0f;
+    scatter = 0.0f;
     [loop] for (int index = 0; index < steps; ++index)
     {
         float t0 = (float)index / (float)steps;
@@ -230,8 +221,48 @@ void BuildSkyView(uint3 id : SV_DispatchThreadID)
         scatter += throughput * integrated;
         throughput *= stepTransmittance;
     }
+}
+
+[numthreads(8, 8, 1)]
+void BuildSkyView(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id.xy >= kSkyViewLutSize))
+    {
+        return;
+    }
+    float altitude = max(Parameters.x, 2.0f);
+    float3 origin = float3(0, kLutGroundRadius + altitude, 0);
+    float3 sun = normalize(SunDirection.xyz);
+    float3 direction = SkyViewLutDirection(float2(id.xy), sun, origin.y);
+    float3 scatter, throughput;
+    IntegrateSkyViewRay(origin, direction, sun, scatter, throughput);
     Output0[id.xy] = float4(scatter, 1.0f);
     Output1[id.xy] = float4(throughput, 1.0f);
+}
+
+// Cloud-local ambient light deliberately does not depend on Parameters.x (camera altitude).
+[numthreads(16, 1, 1)]
+void BuildCloudSkyAmbient(uint3 id : SV_DispatchThreadID)
+{
+    const uint index = id.x;
+    if (index > kCloudSkyAltitudeCount)
+    {
+        return;
+    }
+    const bool ground = index == kCloudSkyAltitudeCount;
+    const float altitude = kCloudSkyAltitudes[ground ? 0 : index];
+    const float3 origin = float3(0, kLutGroundRadius + altitude, 0);
+    const float sunY = clamp(SunDirection.y, -1.0, 1.0);
+    const float3 solarFrame = float3(sqrt(saturate(1.0 - sunY * sunY)), sunY, 0);
+    float3 moment = 0;
+    [loop] for (uint i = 0; i < 5; ++i)
+    {
+        const float4 tap = kCloudSkyTaps[i];
+        float3 scatter, throughput;
+        IntegrateSkyViewRay(origin, tap.xyz, solarFrame, scatter, throughput);
+        moment += scatter * (tap.w * (ground ? 2.0 * tap.y : 1.0));
+    }
+    Output0[id.xy] = float4(moment, 1.0);
 }
 
 // ---------------------------------------------------------------------------------------------

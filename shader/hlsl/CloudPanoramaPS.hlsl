@@ -3,6 +3,7 @@
 #define CLOUD_VIEW_STEPS clamp(CloudQuality.x / 2u, 32u, 48u)
 #define CLOUD_SUN_NEAR_STEPS min(CloudQuality.y, 3u)
 #define CLOUD_SUN_VOLUME_REGISTER t37
+#define CLOUD_USE_SKY_AMBIENT_LUT 1
 #include "CloudCommon.hlsli"
 #include "CloudMediaInFront.hlsli"
 #include "CloudPanorama.hlsli"

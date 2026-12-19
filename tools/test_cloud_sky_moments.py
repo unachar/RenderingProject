@@ -43,11 +43,14 @@ def test_cloud_sky_moments():
     source = (SHADERS / "CloudCommon.hlsli").read_text(encoding="utf-8-sig")
     begin = source.index("void CloudUpperSkyMoments(")
     helper = source[begin:source.index("\n}", begin) + 2]
+    atmosphere = (SHADERS / "AtmosphereLutCommon.hlsli").read_text(encoding="utf-8-sig")
+    tap_start = atmosphere.index("static const float4 kCloudSkyTaps[")
+    taps = atmosphere[tap_start:atmosphere.index(";", tap_start) + 1]
     ground = source[source.index("const float groundAlbedo"):source.index(";", source.index("const float3 groundRadiance")) + 1]
     top = source[source.index("float aboveDensity ="):source.index(";", source.index("float aboveDensity =")) + 1]
     assert "CloudUpperSkyMoments(sunDirection, skyRadiance, skyIrradianceOverPi)" in source
     assert "aboveDensity * aboveDistance" in source
-    hlsl = [STUBS, helper, "[numthreads(1,1,1)] void main() {"]
+    hlsl = [STUBS, taps, helper, "[numthreads(1,1,1)] void main() {"]
     expected = []
     for elevation in (-90, -7, 0, 15, 52, 90):
         y = math.sin(math.radians(elevation))

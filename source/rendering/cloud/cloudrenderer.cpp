@@ -1134,8 +1134,15 @@ bool CloudRenderer::Initialize(ID3D12Device* device, ID3D12DescriptorHeap* heap,
     }
     memset(g_Mapped, 0, kConstantStride * kFrames);
 
-    CD3DX12_DESCRIPTOR_RANGE ranges[10];
-    CD3DX12_ROOT_PARAMETER params[12];
+    D3D12_SHADER_RESOURCE_VIEW_DESC nullSkyAmbient{};
+    nullSkyAmbient.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    nullSkyAmbient.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    nullSkyAmbient.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    nullSkyAmbient.Texture2D.MipLevels = 1;
+    device->CreateShaderResourceView(nullptr, &nullSkyAmbient, Cpu(RendererState::g_kCLOUD_SKY_AMBIENT_NULL_SRV));
+
+    CD3DX12_DESCRIPTOR_RANGE ranges[11];
+    CD3DX12_ROOT_PARAMETER params[13];
     for (UINT i = 0; i < 6; ++i)
     {
         ranges[i].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 30 + i);
@@ -1154,6 +1161,8 @@ bool CloudRenderer::Initialize(ID3D12Device* device, ID3D12DescriptorHeap* heap,
     params[10].InitAsDescriptorTable(2, &ranges[7], D3D12_SHADER_VISIBILITY_PIXEL);
     ranges[9].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 37);
     params[11].InitAsDescriptorTable(1, &ranges[9], D3D12_SHADER_VISIBILITY_PIXEL);
+    ranges[10].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 41, 1);
+    params[12].InitAsDescriptorTable(1, &ranges[10], D3D12_SHADER_VISIBILITY_PIXEL);
     CD3DX12_STATIC_SAMPLER_DESC samplers[2] = {
         CD3DX12_STATIC_SAMPLER_DESC(3, D3D12_FILTER_MIN_MAG_MIP_LINEAR, D3D12_TEXTURE_ADDRESS_MODE_WRAP,
                                     D3D12_TEXTURE_ADDRESS_MODE_WRAP, D3D12_TEXTURE_ADDRESS_MODE_WRAP),
@@ -1564,6 +1573,9 @@ void CloudRenderer::Render(ID3D12GraphicsCommandList* commands, UINT frameIndex,
     {
         commands->SetGraphicsRootDescriptorTable(10, atmosphereLut);
     }
+    const auto skyAmbient = AtmosphereLut::GetCloudSkyAmbientSrv();
+    commands->SetGraphicsRootDescriptorTable(
+        12, skyAmbient.ptr ? skyAmbient : Gpu(RendererState::g_kCLOUD_SKY_AMBIENT_NULL_SRV));
     commands->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     {
         RenderProfiler::ScopedEvent profile("Cloud Raymarch", commands);
