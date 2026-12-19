@@ -287,8 +287,10 @@ Place shape or CSG nodes, connect their surface pins to the single output, and
 fix any reported compile errors. Generate a CPU mesh and inspect the wireframe
 before choosing **シーンにメッシュを追加**. Operations are bounded; a graph that reaches the
 bake box boundary is rejected as an open surface. Edits invalidate previous
-bakes. The graph itself is session-only in this release; the resulting scene
-mesh uses the regular save and Undo path.
+bakes. Save a new `.fieldgraph` file to retain the nodes, links, output and
+bake settings. Reopening resets canvas positions; it does not replace placed
+scene geometry. Existing graph files are not overwritten. The graph has its
+own 16-step edit history; placed meshes use scene save and scene Undo.
 
 **Asteroid Cave (Mixed LOD)** is a separate baked preset. The cave and crater
 regions use a finer lattice than the surrounding rock. This is a fixed closed

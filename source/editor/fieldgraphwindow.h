@@ -1,11 +1,13 @@
 #pragma once
 
 #include "graphui.h"
-#include "rendering/field/fieldgraphauthoring.h"
+#include "rendering/field/fieldgraphasset.h"
 
 #include <array>
 #include <chrono>
 #include <exception>
+#include <filesystem>
+#include <fstream>
 #include <future>
 #include <numbers>
 #include <optional>
@@ -15,10 +17,18 @@ namespace FieldGraphWindow
 {
     namespace Nodes = GraphUI::Nodes;
     namespace Author = UnifiedField::FieldGraphAuthoring;
+    namespace Asset = UnifiedField::FieldGraphAsset;
     namespace Graph = UnifiedField::FieldGraph;
     using Graph::NodeId;
     using Graph::Op;
     using Graph::NoNode;
+
+    struct Files
+    {
+        bool (*chooseOpen)(std::filesystem::path&) = nullptr;
+        bool (*chooseSave)(std::filesystem::path&) = nullptr;
+        bool (*publishNew)(const std::filesystem::path&, const std::string&) = nullptr;
+    };
 
     namespace Detail
     {
@@ -51,6 +61,9 @@ namespace FieldGraphWindow
         {
             Author::Draft draft;
             Author::BakeSettings settings;
+            Author::History history;
+            std::optional<Author::History::Edit> propertyGesture;
+            std::optional<Author::BakeTicket> saved;
             Graph::Program compiled;
             std::optional<std::uint64_t> compiledRevision;
             std::optional<Author::BakeTicket> meshTicket;
@@ -63,6 +76,7 @@ namespace FieldGraphWindow
             int palette = 0;
             int fitInFrames = 2;
             int focusedFrame = -2;
+            bool positionRestoredNodes = false;
             std::array<float, 3> placement{};
             FieldSurface::Vec3 previewCenter{};
             double previewRadius = 1.0;
@@ -148,6 +162,151 @@ namespace FieldGraphWindow
             if (compiled.node != NoNode)
                 state.error += " ノード #" + std::to_string(compiled.node);
             return false;
+        }
+
+        inline bool GraphPath(const std::filesystem::path& path)
+        {
+            const auto extension = path.extension().native();
+            constexpr std::string_view expected = ".fieldgraph";
+            return extension.size() == expected.size() &&
+                   std::equal(extension.begin(), extension.end(), expected.begin(), [](auto a, char b) {
+                       return (a >= 'A' && a <= 'Z' ? a + ('a' - 'A') : a) == b;
+                   });
+        }
+
+        inline void FileError(State& state, Asset::Result result)
+        {
+            switch (result.status)
+            {
+            case Asset::Status::FileLimit:
+                Err(state, "グラフファイルが大きすぎます。");
+                break;
+            case Asset::Status::UnsupportedVersion:
+                Err(state, "このバージョンのグラフには対応していません。");
+                break;
+            case Asset::Status::InvalidBakeSettings:
+                Err(state, "グラフの生成範囲か解像度が範囲外です。");
+                break;
+            case Asset::Status::InvalidGraph:
+                Err(state, CompileError(result.graph.status));
+                if (result.graph.node != NoNode)
+                    state.error += " ノード #" + std::to_string(result.graph.node);
+                break;
+            default:
+                Err(state, "グラフファイルの形式が正しくありません。");
+                break;
+            }
+        }
+
+        inline void CloseCanvas(State& state)
+        {
+            if (state.context)
+            {
+                if (Nodes::GetCurrentEditor() == state.context)
+                    Nodes::SetCurrentEditor(nullptr);
+                Nodes::DestroyEditor(std::exchange(state.context, nullptr));
+            }
+        }
+
+        inline void Open(State& state, const Files& files)
+        {
+            std::filesystem::path path;
+            if (!files.chooseOpen || !files.chooseOpen(path))
+                return;
+            if (!GraphPath(path))
+            {
+                Err(state, ".fieldgraph ファイルを選択してください。");
+                return;
+            }
+            std::ifstream stream(path, std::ios::binary);
+            if (!stream)
+            {
+                Err(state, "グラフファイルを開けません。");
+                return;
+            }
+            std::array<char, Asset::MaxGraphBytes + 1> bytes;
+            stream.read(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+            if (stream.bad() || (stream.fail() && !stream.eof()))
+            {
+                Err(state, "グラフファイルを読み込めません。");
+                return;
+            }
+            Asset::Document doc;
+            const auto parsed = Asset::Parse({bytes.data(), static_cast<std::size_t>(stream.gcount())}, doc);
+            if (!parsed.Succeeded())
+            {
+                FileError(state, parsed);
+                return;
+            }
+            const auto applied = Asset::Apply(doc, state.draft, state.settings);
+            if (!applied.Succeeded())
+            {
+                FileError(state, applied);
+                return;
+            }
+
+            // An accepted file is a new graph, not an edit to the current scene.
+            // Any old worker only owns its ticket and is discarded on completion.
+            state.history.Clear();
+            state.propertyGesture.reset();
+            state.compiled = {};
+            state.compiledRevision.reset();
+            state.selected = NoNode;
+            state.pendingPosition = NoNode;
+            state.positionRestoredNodes = false;
+            ClearMesh(state);
+            CloseCanvas(state);
+            state.saved = Author::BakeTicket{state.draft.Revision(), state.settings};
+            Ok(state, "グラフを読み込みました。ノード配置は初期表示に戻します。");
+        }
+
+        inline void Save(State& state, const Files& files)
+        {
+            std::string text;
+            const auto result = Asset::Serialize({state.draft.Capture(), state.settings}, text);
+            if (!result.Succeeded())
+            {
+                FileError(state, result);
+                return;
+            }
+            std::filesystem::path path;
+            if (!files.chooseSave || !files.chooseSave(path))
+                return;
+            if (!GraphPath(path))
+            {
+                Err(state, "保存先は .fieldgraph を指定してください。");
+                return;
+            }
+            if (!files.publishNew || !files.publishNew(path, text))
+            {
+                Err(state, "グラフを保存できません。既存ファイルは上書きせず、新しい名前で保存してください。");
+                return;
+            }
+            state.saved = Author::BakeTicket{state.draft.Revision(), state.settings};
+            Ok(state, "グラフを新規保存しました。シーンは変更していません。");
+        }
+
+        inline void FinishGesture(State& state)
+        {
+            if (state.propertyGesture)
+            {
+                state.history.Commit(std::move(*state.propertyGesture), state.draft);
+                state.propertyGesture.reset();
+            }
+        }
+
+        inline void HistoryStep(State& state, bool redo)
+        {
+            FinishGesture(state);
+            const bool changed = redo ? state.history.Redo(state.draft) : state.history.Undo(state.draft);
+            if (!changed)
+                return;
+            state.compiledRevision.reset();
+            ClearMesh(state);
+            // Keep the current canvas and the positions of nodes that are still present.
+            state.positionRestoredNodes = true;
+            Ok(state, redo ? "グラフの編集をやり直しました。"
+                           : "グラフの編集を元に戻しました。");
         }
 
         inline const char* BakeError(Author::BakeStatus status)
@@ -343,7 +502,6 @@ namespace FieldGraphWindow
                     return;
                 }
                 state.fitInFrames = 2;
-                state.pendingPosition = state.draft.Output();
             }
             const ContextScope context(state.context);
             GraphVisuals::PushCanvasStyle();
@@ -352,7 +510,11 @@ namespace FieldGraphWindow
             GraphUI::SetCanvasFontDensity(GraphUI::CanvasFontDensity());
             Nodes::EnableShortcuts(!ImGui::GetIO().WantTextInput);
             if (opened)
-                Nodes::SetNodePosition(Nodes::NodeId(OutputNode), {265, 30});
+            {
+                const auto count = state.draft.Nodes().size();
+                const auto columns = (std::max)(std::size_t{1}, (count + 3u) / 4u);
+                Nodes::SetNodePosition(Nodes::NodeId(OutputNode), {65.0f + static_cast<float>(columns) * 200.0f, 30});
+            }
             const auto pending = std::exchange(state.pendingPosition, NoNode);
             if (state.draft.Find(pending))
             {
@@ -361,9 +523,16 @@ namespace FieldGraphWindow
                 Nodes::SetNodePosition(Nodes::NodeId(Id(pending)), {20.0f + column * 190.0f, 30.0f + row * 95.0f});
             }
 
+            std::size_t nodeIndex = 0;
             for (const auto& node : state.draft.Nodes())
             {
                 const auto id = Nodes::NodeId(Id(node.id));
+                if (opened || (state.positionRestoredNodes && Nodes::GetNodeSize(id).x <= 0.0f))
+                {
+                    Nodes::SetNodePosition(id, {20.0f + static_cast<float>(nodeIndex / 4) * 190.0f,
+                                                 30.0f + static_cast<float>(nodeIndex % 4) * 95.0f});
+                }
+                ++nodeIndex;
                 const bool binary = Author::IsBinary(node.op);
                 const ImU32 color = binary ? IM_COL32(139, 100, 186, 255) : IM_COL32(51, 127, 120, 255);
                 Nodes::BeginNode(id);
@@ -379,6 +548,7 @@ namespace FieldGraphWindow
                 Nodes::EndNode();
                 GraphVisuals::DrawHeader(id, bottom, color);
             }
+            state.positionRestoredNodes = false;
             const auto output = Nodes::NodeId(OutputNode);
             Nodes::BeginNode(output);
             GraphVisuals::HeaderText("フィールド出力", IM_COL32_WHITE);
@@ -415,11 +585,17 @@ namespace FieldGraphWindow
             Nodes::PopStyleColor(6);
         }
 
-        inline void Properties(State& state)
+        // True while a numeric drag is active, so one mouse gesture is one history entry.
+        inline bool Properties(State& state)
         {
             const auto* selected = state.draft.Find(state.selected);
             if (!selected)
-                return;
+                return false;
+            bool active = false;
+            const auto track = [&](bool changed) {
+                active |= ImGui::IsItemActive();
+                return changed;
+            };
             auto node = *selected;
             ImGui::PushID(static_cast<int>(node.id));
             ImGui::SeparatorText(NodeNames[static_cast<std::size_t>(node.op)]);
@@ -439,19 +615,19 @@ namespace FieldGraphWindow
             {
                 const double speed = .025;
                 const auto positionLabel = node.op == Op::Plane ? "基準点" : node.op == Op::Capsule ? "端点 A" : "中心";
-                bool changed = ImGui::DragScalarN(positionLabel, ImGuiDataType_Double, node.a.data(), 3, static_cast<float>(speed));
+                bool changed = track(ImGui::DragScalarN(positionLabel, ImGuiDataType_Double, node.a.data(), 3, static_cast<float>(speed)));
                 if (node.op == Op::Box || node.op == Op::RoundedBox)
-                    changed |= ImGui::DragScalarN("半幅 (XYZ)", ImGuiDataType_Double, node.b.data(), 3, static_cast<float>(speed));
+                    changed |= track(ImGui::DragScalarN("半幅 (XYZ)", ImGuiDataType_Double, node.b.data(), 3, static_cast<float>(speed)));
                 if (node.op == Op::Sphere || node.op == Op::RoundedBox || node.op == Op::Capsule)
-                    changed |= ImGui::DragScalar("半径", ImGuiDataType_Double, &node.a[3], static_cast<float>(speed));
+                    changed |= track(ImGui::DragScalar("半径", ImGuiDataType_Double, &node.a[3], static_cast<float>(speed)));
                 if (node.op == Op::Capsule)
-                    changed |= ImGui::DragScalarN("端点 B", ImGuiDataType_Double, node.b.data(), 3, static_cast<float>(speed));
+                    changed |= track(ImGui::DragScalarN("端点 B", ImGuiDataType_Double, node.b.data(), 3, static_cast<float>(speed)));
                 if (node.op == Op::Plane)
-                    changed |= ImGui::DragScalarN("法線 (XYZ)", ImGuiDataType_Double, node.b.data(), 3, static_cast<float>(speed));
+                    changed |= track(ImGui::DragScalarN("法線 (XYZ)", ImGuiDataType_Double, node.b.data(), 3, static_cast<float>(speed)));
                 if (node.op == Op::Gyroid)
                 {
-                    changed |= ImGui::DragScalar("角周波数", ImGuiDataType_Double, &node.a[3], static_cast<float>(speed));
-                    changed |= ImGui::DragScalar("等値面", ImGuiDataType_Double, &node.b[0], static_cast<float>(speed));
+                    changed |= track(ImGui::DragScalar("角周波数", ImGuiDataType_Double, &node.a[3], static_cast<float>(speed)));
+                    changed |= track(ImGui::DragScalar("等値面", ImGuiDataType_Double, &node.b[0], static_cast<float>(speed)));
                 }
                 if (changed)
                     state.draft.SetParameters(node.id, node.a, node.b, node.material);
@@ -464,6 +640,7 @@ namespace FieldGraphWindow
             if (ImGui::SmallButton("選択ノードを削除"))
                 state.draft.Remove(node.id);
             ImGui::PopID();
+            return active;
         }
 
         inline void Preview(State& state)
@@ -514,24 +691,48 @@ namespace FieldGraphWindow
         auto& state = Detail::View();
         if (state.job.valid())
             state.job.wait(); // CPU-only worker; no rendering queue is needed.
-        if (state.context)
-        {
-            if (Nodes::GetCurrentEditor() == state.context)
-                Nodes::SetCurrentEditor(nullptr);
-            Nodes::DestroyEditor(std::exchange(state.context, nullptr));
-        }
+        Detail::CloseCanvas(state);
         state = Detail::State{};
     }
 
-    template<class PlaceMesh> void Draw(PlaceMesh&& placeMesh, bool sceneEditable)
+    template<class PlaceMesh> void Draw(PlaceMesh&& placeMesh, bool sceneEditable, const Files& files)
     {
         auto& state = Detail::View();
-        if (ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows))
+        const bool focused = ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows);
+        if (focused)
             state.focusedFrame = ImGui::GetFrameCount();
         Detail::PollBake(state);
+        ImGui::TextDisabled("ノードは .fieldgraph に保存します。シーンには配置済みの形状だけが残ります。");
+        {
+            GraphUI::ToolbarScope toolbar;
+            if (GraphUI::IconButton("FieldOpen", VectorIcons::Icon::Browse, "グラフを開く"))
+                Detail::Open(state, files);
+            GraphUI::ContinueToolbar();
+            if (GraphUI::IconButton("FieldSave", VectorIcons::Icon::Save, "グラフを新規保存",
+                                    !state.saved || !state.saved->Matches(state.draft, state.settings)))
+                Detail::Save(state, files);
+            GraphUI::ToolbarDivider();
+            ImGui::BeginDisabled(!state.history.CanUndo() && !state.propertyGesture);
+            bool undo = GraphUI::IconButton("FieldUndo", VectorIcons::Icon::Undo, "元に戻す");
+            ImGui::EndDisabled();
+            GraphUI::ContinueToolbar();
+            ImGui::BeginDisabled(!state.history.CanRedo());
+            bool redo = GraphUI::IconButton("FieldRedo", VectorIcons::Icon::Redo, "やり直す");
+            ImGui::EndDisabled();
+
+            const auto& io = ImGui::GetIO();
+            if (focused && !io.WantTextInput && !ImGui::IsAnyItemActive() && io.KeyCtrl && !io.KeyAlt)
+            {
+                const bool z = ImGui::IsKeyPressed(ImGuiKey_Z, false);
+                undo |= z && !io.KeyShift;
+                redo |= (z && io.KeyShift) || ImGui::IsKeyPressed(ImGuiKey_Y, false);
+            }
+            if (undo || redo)
+                Detail::HistoryStep(state, !undo && redo);
+        }
+
         const auto revision = state.draft.Revision();
-        ImGui::TextDisabled("このグラフはセッション中だけ保持します。配置した形状はシーンに保存できます。");
-        ImGui::TextDisabled("配置後は標準メッシュとしてマテリアルを設定できます。");
+        auto edit = state.history.Begin(state.draft);
         {
             GraphUI::ToolbarScope toolbar;
             ImGui::SetNextItemWidth(180);
@@ -549,7 +750,20 @@ namespace FieldGraphWindow
         }
 
         Detail::Canvas(state);
-        Detail::Properties(state);
+        const bool propertyActive = Detail::Properties(state);
+        if (state.propertyGesture)
+        {
+            if (!propertyActive)
+                Detail::FinishGesture(state);
+        }
+        else if (revision != state.draft.Revision())
+        {
+            if (propertyActive)
+                state.propertyGesture.emplace(std::move(edit));
+            else
+                state.history.Commit(std::move(edit), state.draft);
+        }
+
         const auto previousSettings = state.settings;
         int cells = static_cast<int>(state.settings.cells);
         const auto minCells = static_cast<int>(Author::MinCells), maxCells = static_cast<int>(Author::MaxCells);
@@ -601,7 +815,7 @@ namespace FieldGraphWindow
         }
 
         GraphUI::StatusInfo status;
-        status.Dirty = true; // This session-only graph has no persistent document yet.
+        status.Dirty = !state.saved || !state.saved->Matches(state.draft, state.settings);
         status.NodeCount = static_cast<int>(state.draft.Nodes().size());
         status.LinkCount = state.draft.Output() != NoNode;
         for (const auto& node : state.draft.Nodes())

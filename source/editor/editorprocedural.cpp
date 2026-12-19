@@ -660,7 +660,17 @@ void ImGuiManager::DrawProceduralWindow()
         }
         if (ImGui::BeginTabItem("Field Studio: ノード"))
         {
-            FieldGraphWindow::Draw(placeFieldMesh, !ProjectManager::IsPlaying());
+            const FieldGraphWindow::Files files{
+                [](std::filesystem::path& path) {
+                    return ProceduralIO::OpenFileDialog(L"Field graph (*.fieldgraph)\0*.fieldgraph\0", path);
+                },
+                [](std::filesystem::path& path) {
+                    return ProceduralIO::SaveFileDialog(L"Field graph (*.fieldgraph)\0*.fieldgraph\0", L"fieldgraph",
+                                                        L"field.fieldgraph", path);
+                },
+                PublishFieldRecipe
+            };
+            FieldGraphWindow::Draw(placeFieldMesh, !ProjectManager::IsPlaying(), files);
             ImGui::EndTabItem();
         }
         if (ImGui::BeginTabItem("動き"))
