@@ -106,6 +106,38 @@ namespace UnifiedField::FieldMeshReadback
         }
     }
 
+    namespace Detail
+    {
+        inline Status ValidateDecode(const FieldSurface::Grid& grid, PackedView packed, Limits limits,
+                                     FieldSurface::Vec3& span, FieldSurface::Vec3& h) noexcept
+        {
+            Budget::Layout layout;
+            if (Budget::Describe({grid.cellsX, grid.cellsY, grid.cellsZ}, layout) != Budget::Status::Ok)
+                return Status::InvalidGrid;
+            span = FieldSurface::detail::sub(grid.max, grid.min);
+            if (!FieldSurface::detail::finite(grid.min) || !FieldSurface::detail::finite(grid.max) || !FieldSurface::detail::finite(span) ||
+                !(span.x > 0 && span.y > 0 && span.z > 0))
+                return Status::InvalidGrid;
+            h = {span.x / grid.cellsX / 128.0, span.y / grid.cellsY / 128.0, span.z / grid.cellsZ / 128.0};
+            if (!(h.x > 0 && h.y > 0 && h.z > 0))
+                return Status::InvalidGrid;
+            constexpr auto maxVertices = FieldSurface::Limits{}.maxVertices;
+            if (packed.triangles > layout.maxTriangles || packed.triangles > limits.maxTriangles ||
+                packed.triangles > maxVertices / 3u)
+                return Status::LimitExceeded;
+            const auto requestedReadback = std::uint64_t(packed.triangles) * sizeof(Budget::TriangleRecord);
+            // Native shader buffer bytes are little-endian binary32; rejecting a
+            // differently ordered host avoids silently decoding the wrong ABI.
+            constexpr std::uint32_t endianProbe = 1;
+            if (packed.stride != sizeof(Budget::TriangleRecord) || packed.bytes != requestedReadback ||
+                (requestedReadback && !packed.data) ||
+                *reinterpret_cast<const unsigned char*>(&endianProbe) != 1)
+                return Status::InvalidReadback;
+
+            return Status::Ok;
+        }
+    }
+
     // Decode verified, hole-free 48-byte GPU triangles after the caller has
     // validated the generation, shader statuses and completion fence. That
     // proof is external: valid-looking stale bytes are not an attestation.
@@ -119,31 +151,11 @@ namespace UnifiedField::FieldMeshReadback
     [[nodiscard]] Status Decode(const FieldSurface::Grid& grid, PackedView packed, Sample&& sample,
                                 FieldSurface::Mesh& out, Statistics& statistics, Limits limits = {})
     {
-        Budget::Layout layout;
-        if (Budget::Describe({grid.cellsX, grid.cellsY, grid.cellsZ}, layout) != Budget::Status::Ok)
-            return Status::InvalidGrid;
-        const FieldSurface::Vec3 span = FieldSurface::detail::sub(grid.max, grid.min);
-        if (!FieldSurface::detail::finite(grid.min) || !FieldSurface::detail::finite(grid.max) || !FieldSurface::detail::finite(span) ||
-            !(span.x > 0 && span.y > 0 && span.z > 0))
-            return Status::InvalidGrid;
-        const FieldSurface::Vec3 h{span.x / grid.cellsX / 128.0, span.y / grid.cellsY / 128.0, span.z / grid.cellsZ / 128.0};
-        if (!(h.x > 0 && h.y > 0 && h.z > 0))
-            return Status::InvalidGrid;
-        constexpr auto maxVertices = FieldSurface::Limits{}.maxVertices;
-        if (packed.triangles > layout.maxTriangles || packed.triangles > limits.maxTriangles ||
-            packed.triangles > maxVertices / 3u)
-            return Status::LimitExceeded;
-        const auto requestedReadback = std::uint64_t(packed.triangles) * sizeof(Budget::TriangleRecord);
-        // Native shader buffer bytes are little-endian binary32; rejecting a
-        // differently ordered host avoids silently decoding the wrong ABI.
-        constexpr std::uint32_t endianProbe = 1;
-        if (packed.stride != sizeof(Budget::TriangleRecord) || packed.bytes != requestedReadback ||
-            (requestedReadback && !packed.data) ||
-            *reinterpret_cast<const unsigned char*>(&endianProbe) != 1)
-            return Status::InvalidReadback;
-
+        FieldSurface::Vec3 span{}, h{};
+        if (const auto status = Detail::ValidateDecode(grid,packed,limits,span,h); status != Status::Ok)
+            return status;
         Statistics measured;
-        measured.readbackBytes = requestedReadback;
+        measured.readbackBytes = packed.bytes;
         if (!Detail::MeshCapacity(out, measured.previousMeshBytes))
             return Status::LimitExceeded;
         if (!packed.triangles)
@@ -205,6 +217,177 @@ namespace UnifiedField::FieldMeshReadback
         {
             return Status::InvalidSample;
         }
+
+        out = std::move(next);
+        statistics = measured;
+        return Status::Ok;
+    }
+
+    struct IndexedStatistics
+    {
+        Statistics bytes;
+        std::size_t inputCorners = 0, uniquePositions = 0, singularPositions = 0, gradientProbes = 0;
+    };
+
+    namespace Detail
+    {
+        struct CornerKey
+        {
+            std::array<std::uint32_t,3> coordinate{};
+            std::uint32_t corner = 0;
+        };
+        static_assert(sizeof(CornerKey) == 16);
+
+        inline CornerKey MakeKey(const std::array<float,4>& vertex, std::uint32_t corner) noexcept
+        {
+            CornerKey result{{},corner};
+            for (unsigned c = 0; c < 3; ++c)
+            {
+                std::uint32_t bits;
+                std::memcpy(&bits,&vertex[c],sizeof(bits));
+                // CPU floating-point modes (DAZ/FTZ) do not affect identity.
+                result.coordinate[c] = (bits & 0x7fffffffu) ? bits : 0;
+            }
+            return result;
+        }
+
+        inline bool KeyPosition(const CornerKey& key, const FieldSurface::Grid& grid,
+                                FieldSurface::Vec3 span, FieldSurface::Vec3& p) noexcept
+        {
+            std::array<float,4> vertex{0,0,0,1};
+            for (unsigned c = 0; c < 3; ++c)
+                std::memcpy(&vertex[c], &key.coordinate[c], sizeof(float));
+            return Position(vertex, grid, span, p);
+        }
+    }
+
+    // Opt-in only. Deduplicate exact finite binary32 lattice positions (with
+    // both signed zeros canonicalized), not world positions or a tolerance
+    // bucket. Expanded triangle order, winding and per-corner data match
+    // Decode for deterministic samples. If no unique field normal exists,
+    // keep per-face vertices for that key so hard/cusp fallbacks don't weld.
+    // Same external GPU completion proof and fail-atomic output as Decode.
+    template<class Sample>
+    [[nodiscard]] Status DecodeIndexed(const FieldSurface::Grid& grid, PackedView packed, Sample&& sample,
+                                       FieldSurface::Mesh& out, IndexedStatistics& statistics, Limits limits = {})
+    {
+        FieldSurface::Vec3 span{}, h{};
+        if (const auto status = Detail::ValidateDecode(grid,packed,limits,span,h); status != Status::Ok)
+            return status;
+        IndexedStatistics measured;
+        auto& memory = measured.bytes;
+        memory.readbackBytes = packed.bytes;
+        if (!Detail::MeshCapacity(out,memory.previousMeshBytes))
+            return Status::LimitExceeded;
+        if (!packed.triangles)
+        {
+            memory.peakBytes = memory.previousMeshBytes;
+            out = {};
+            statistics = measured;
+            return Status::Empty;
+        }
+
+        using FieldSurface::Vec3;
+        using Detail::CornerKey;
+        measured.inputCorners = std::size_t(packed.triangles) * 3;
+        const auto fits = [&](std::size_t keys, std::size_t normals, std::size_t vertices, std::size_t indices)
+        {
+            memory.normalScratchBytes = memory.decodedMeshBytes = 0;
+            return Detail::Charge<CornerKey>(memory.normalScratchBytes,keys) &&
+                Detail::Charge<Vec3>(memory.normalScratchBytes,normals) &&
+                Detail::Charge<FieldSurface::Vertex>(memory.decodedMeshBytes,vertices) &&
+                Detail::Charge<std::uint32_t>(memory.decodedMeshBytes,indices) &&
+                Detail::Peak(memory) && memory.peakBytes <= limits.maxPeakBytes;
+        };
+
+        FieldSurface::Mesh next;
+        try
+        {
+            if (!fits(measured.inputCorners,0,0,0))
+                return Status::LimitExceeded;
+            std::vector<CornerKey> keys(measured.inputCorners);
+            if (!fits(keys.capacity(),0,0,0))
+                return Status::LimitExceeded;
+            const auto* bytes = static_cast<const unsigned char*>(packed.data);
+            for (std::uint32_t i = 0; i < packed.triangles; ++i)
+            {
+                Budget::TriangleRecord rec;
+                std::memcpy(&rec, bytes + std::size_t(i) * sizeof(rec), sizeof(rec));
+                Vec3 a,b,c;
+                if (!Detail::Position(rec.a,grid,span,a) || !Detail::Position(rec.b,grid,span,b) ||
+                    !Detail::Position(rec.c,grid,span,c) ||
+                    FieldSurface::detail::magnitudeScale(FieldSurface::detail::triangleNormal(a,b,c)) == 0.0)
+                    return Status::InvalidTriangle;
+                keys[i*3] = Detail::MakeKey(rec.a,i*3);
+                keys[i*3+1] = Detail::MakeKey(rec.b,i*3+1);
+                keys[i*3+2] = Detail::MakeKey(rec.c,i*3+2);
+            }
+
+            std::sort(keys.begin(), keys.end(), [](const CornerKey& a, const CornerKey& b)
+            {
+                return a.coordinate == b.coordinate ? a.corner < b.corner : a.coordinate < b.coordinate;
+            });
+            const auto endOfGroup = [&](std::size_t first)
+            {
+                auto after = first + 1;
+                while (after < keys.size() && keys[after].coordinate == keys[first].coordinate)
+                    ++after;
+                return after;
+            };
+            for (std::size_t first = 0; first < keys.size(); first = endOfGroup(first))
+                ++measured.uniquePositions;
+
+            if (!fits(keys.capacity(),measured.uniquePositions,0,0))
+                return Status::LimitExceeded;
+            std::vector<Vec3> normals(measured.uniquePositions);
+            if (!fits(keys.capacity(),normals.capacity(),0,0))
+                return Status::LimitExceeded;
+            std::size_t vertexCount = 0;
+            for (std::size_t first = 0, group = 0; first < keys.size(); ++group)
+            {
+                const auto after = endOfGroup(first);
+                Vec3 p;
+                if (!Detail::KeyPosition(keys[first],grid,span,p))
+                    return Status::InvalidTriangle;
+                const auto normalStatus = FieldSurface::detail::probeNormal(sample,p,h,normals[group]);
+                if (normalStatus == FieldSurface::Status::InvalidGrid)
+                    return Status::InvalidGrid;
+                if (normalStatus != FieldSurface::Status::Ok)
+                    return Status::InvalidSample;
+                measured.gradientProbes += 6;
+                const bool singular = FieldSurface::detail::magnitudeScale(normals[group]) == 0.0;
+                measured.singularPositions += singular;
+                vertexCount += singular ? after-first : 1;
+                first = after;
+            }
+
+            if (!fits(keys.capacity(),normals.capacity(),vertexCount,keys.size()))
+                return Status::LimitExceeded;
+            next.vertices.reserve(vertexCount);
+            next.indices.resize(keys.size());
+            if (!fits(keys.capacity(),normals.capacity(),next.vertices.capacity(),next.indices.capacity()))
+                return Status::LimitExceeded;
+            for (std::size_t first = 0, group = 0; first < keys.size(); ++group)
+            {
+                const auto after = endOfGroup(first);
+                Vec3 p;
+                if (!Detail::KeyPosition(keys[first],grid,span,p))
+                    return Status::InvalidTriangle;
+                const auto normal = normals[group];
+                const bool singular = FieldSurface::detail::magnitudeScale(normal) == 0.0;
+                for (auto i = first; i < after; ++i)
+                {
+                    if (singular || i == first)
+                        next.vertices.push_back({p,normal});
+                    next.indices[keys[i].corner] = static_cast<std::uint32_t>(next.vertices.size()-1);
+                }
+                first = after;
+            }
+            if (measured.singularPositions)
+                FieldSurface::detail::fallbackFaceNormals(next);
+        }
+        catch (const std::bad_alloc&) { return Status::LimitExceeded; }
+        catch (...) { return Status::InvalidSample; }
 
         out = std::move(next);
         statistics = measured;

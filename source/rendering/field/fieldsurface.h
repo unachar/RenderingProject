@@ -91,6 +91,38 @@ void polygonizeTet(const Tet& tet, const Id* corners, unsigned mask, const Point
     }
 }
 
+// Shared arithmetic for one regular continuous-field gradient. The caller
+// chooses whether a zero probe result can share a per-face fallback normal.
+template<class Sample>
+Status probeNormal(Sample& sample, Vec3 origin, Vec3 h, Vec3& normal)
+{
+    std::array<Vec3,6> probes; probes.fill(origin);
+    probes[0].x+=h.x; probes[1].x-=h.x; probes[2].y+=h.y;
+    probes[3].y-=h.y; probes[4].z+=h.z; probes[5].z-=h.z;
+    std::array<double,6> f={}; double scale=0;
+    for(unsigned i=0;i<6;++i){
+        if (!finite(probes[i])) return Status::InvalidGrid;
+        f[i]=sample(probes[i]); if(!std::isfinite(f[i])) return Status::InvalidSample;
+        scale=(std::max)(scale,std::abs(f[i]));
+    }
+    auto deriv=[&](unsigned k,double d){
+        return d>0 && scale>0 ? (f[k]/scale-f[k+1]/scale)/d : 0.0;
+    };
+    normal=unit({deriv(0,probes[0].x-probes[1].x),deriv(2,probes[2].y-probes[3].y),
+                 deriv(4,probes[4].z-probes[5].z)});
+    return Status::Ok;
+}
+
+inline void fallbackFaceNormals(Mesh& mesh)
+{
+    for(std::size_t i=0;i<mesh.indices.size();i+=3){
+        Vertex& a=mesh.vertices[mesh.indices[i]], &b=mesh.vertices[mesh.indices[i+1]], &c=mesh.vertices[mesh.indices[i+2]];
+        if(magnitudeScale(a.normal)>0 && magnitudeScale(b.normal)>0 && magnitudeScale(c.normal)>0) continue;
+        const Vec3 n=triangleNormal(a.position,b.position,c.position);
+        for(Vertex* v:{&a,&b,&c}) if(magnitudeScale(v->normal)==0.0) v->normal=n;
+    }
+}
+
 template<class Sample, class ProbeOrigin>
 Status finishMesh(Mesh& mesh, Sample&& sample, Vec3 h, const ProbeOrigin& probeOrigin)
 {
@@ -107,33 +139,15 @@ Status finishMesh(Mesh& mesh, Sample&& sample, Vec3 h, const ProbeOrigin& probeO
     for(Id& i:mesh.indices) i=remap[i];
     bool needsFaceNormal=false;
     for(Vertex& v:mesh.vertices){
-        std::array<Vec3,6> probes; probes.fill(probeOrigin(v.position));
-        probes[0].x+=h.x; probes[1].x-=h.x; probes[2].y+=h.y;
-        probes[3].y-=h.y; probes[4].z+=h.z; probes[5].z-=h.z;
-        std::array<double,6> f={}; double scale=0;
-        for(unsigned i=0;i<6;++i){
-            if (!finite(probes[i])) return Status::InvalidGrid;
-            f[i]=sample(probes[i]); if(!std::isfinite(f[i])) return Status::InvalidSample;
-            scale=(std::max)(scale,std::abs(f[i]));
-        }
-        auto deriv=[&](unsigned k,double d){
-            return d>0 && scale>0 ? (f[k]/scale-f[k+1]/scale)/d : 0.0;
-        };
-        Vec3 n=unit({deriv(0,probes[0].x-probes[1].x),deriv(2,probes[2].y-probes[3].y),
-                     deriv(4,probes[4].z-probes[5].z)});
+        Vec3 n;
+        const auto status=probeNormal(sample,probeOrigin(v.position),h,n);
+        if(status!=Status::Ok) return status;
         v.normal=n;
         needsFaceNormal |= magnitudeScale(n)==0.0;
     }
     // Avoid a second face walk on regular fields. At a singular zero set
     // (no unique normal) choose the first outward face deterministically.
-    if(needsFaceNormal){
-        for(std::size_t i=0;i<mesh.indices.size();i+=3){
-            Vertex& a=mesh.vertices[mesh.indices[i]], &b=mesh.vertices[mesh.indices[i+1]], &c=mesh.vertices[mesh.indices[i+2]];
-            if(magnitudeScale(a.normal)>0 && magnitudeScale(b.normal)>0 && magnitudeScale(c.normal)>0) continue;
-            const Vec3 n=triangleNormal(a.position,b.position,c.position);
-            for(Vertex* v:{&a,&b,&c}) if(magnitudeScale(v->normal)==0.0) v->normal=n;
-        }
-    }
+    if(needsFaceNormal) fallbackFaceNormals(mesh);
     return Status::Ok;
 }
 }

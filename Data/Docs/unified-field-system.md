@@ -539,3 +539,11 @@ sed -n '/^set -eu$/,/^\.\/test$/p' tools/test_planet_aerial_surface.cpp | bash
 
 This does not change native scene composition, read D32 directly, or
 accept already-fogged SceneColor.
+
+The opt-in indexed GPU-mesh decoder shares only bit-exact positions from
+validated lattice readback. It retains per-face fallback normals at singular
+points; the expanded triangle stream is unchanged for deterministic field
+evaluators. In the software Vulkan sphere fixture, 324 faces require 984
+CPU field probes instead of 5,832. This does not reduce the GPU readback
+payload or the expanded scene vertices, and the editor has not enabled
+this decoder by default.

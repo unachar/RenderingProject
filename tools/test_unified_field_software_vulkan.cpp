@@ -52,6 +52,7 @@ compact="$hlsl/UnifiedFieldMeshCompactCS.hlsl"
 #include <vulkan/vulkan.h>
 #include "rendering/field/fieldcore.h"
 #include "rendering/field/fieldlighting.h"
+#include "rendering/field/fieldmeshreadback.h"
 #include "rendering/field/fieldshapes.h"
 #include "rendering/field/fieldsurface.h"
 #include "rendering/field/volumeoptics.h"
@@ -64,6 +65,7 @@ compact="$hlsl/UnifiedFieldMeshCompactCS.hlsl"
 #include <fstream>
 #include <initializer_list>
 #include <limits>
+#include <map>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -530,8 +532,9 @@ void VerifyUniformScan(Harness& h, UniformScan& scan)
                 std::size(lengths), static_cast<unsigned long long>(compared), 12u*UniformScan::MaxCells,guards);
 }
 
+template<class VerifyIndexed>
 void Compact(Harness& h, UniformScan& scan, uint32_t cells, uint32_t reserved, Buffer& actual,
-             Buffer& candidateOffsets, Buffer& source) {
+             Buffer& candidateOffsets, Buffer& source, const VerifyIndexed& verifyIndexed) {
     Buffer params, actualOffsets, packed, status;
     h.Alloc(params, sizeof(U4));
     h.Alloc(actualOffsets, cells * sizeof(uint32_t));
@@ -576,6 +579,7 @@ void Compact(Harness& h, UniformScan& scan, uint32_t cells, uint32_t reserved, B
     Require(std::memcmp(packed.data, expected.data(), total * sizeof(Triangle)) == 0,
             "Compaction did not copy the stable, hole-free triangle sequence");
     Require(Tail(packed, total * sizeof(Triangle)), "Compaction changed geometry padding");
+    verifyIndexed(packed.data,total);
 
     uint32_t rejected = 0;
     auto reject = [&](bool validateFirst, uint32_t validationGroups, uint32_t expectedFlags) {
@@ -786,7 +790,47 @@ void Mesh(Harness& h, UniformScan& scan) {
         Require(std::memcmp(geometry.data(),triangles.data,triangles.size)==0, "Wave and scalar output differ");
     }
 
-    Compact(h, scan, count, reserved, actual, offsets, triangles);
+    Compact(h, scan, count, reserved, actual, offsets, triangles, [&](const void* data, unsigned faces) {
+        namespace R = UnifiedField::FieldMeshReadback;
+        namespace F = FieldSurface;
+        const F::Grid grid{{},{nx,ny,nz},nx,ny,nz};
+        const R::PackedView view{data,std::size_t(faces)*sizeof(Triangle),sizeof(Triangle),faces};
+        F::Mesh soup, indexed;
+        R::Statistics oldStats;
+        R::IndexedStatistics stats;
+        unsigned oldProbes = 0, newProbes = 0;
+        Require(R::Decode(grid,view,[&](F::Vec3 p) {++oldProbes; return sample(p);},soup,oldStats) == R::Status::Ok,
+                "Vulkan packed triangle soup did not decode");
+        Require(R::DecodeIndexed(grid,view,[&](F::Vec3 p) {++newProbes; return sample(p);},indexed,stats) == R::Status::Ok,
+                "Vulkan packed indexed triangles did not decode");
+        Require(soup.indices.size() == indexed.indices.size() && indexed.vertices.size() == reference.vertices.size(),
+                "Vulkan closed sphere geometry counts differ from CPU");
+        Require(oldProbes == faces*18 && newProbes == 6*stats.uniquePositions && stats.singularPositions == 0,
+                "Indexed readback did not reuse regular gradients");
+        std::map<std::array<std::uint32_t,2>,unsigned> incidence;
+        double errorRadians = 0.0;
+        static_assert(sizeof(F::Vertex) == 6*sizeof(double));
+        for (std::size_t i = 0; i < soup.indices.size(); ++i) {
+            const auto& expanded = soup.vertices[soup.indices[i]];
+            const auto& unique = indexed.vertices[indexed.indices[i]];
+            Require(std::memcmp(&expanded,&unique,sizeof(unique)) == 0,
+                    "Indexed Vulkan readback changed expanded position/normal bits or triangle order");
+            const auto radial = F::detail::unit(F::detail::sub(unique.position,{4,3,3}));
+            errorRadians = (std::max)(errorRadians,
+                std::acos(std::clamp(F::detail::dot(unique.normal,radial),-1.0,1.0)));
+            const auto v = indexed.indices[i], w = indexed.indices[i-i%3+(i+1)%3];
+            ++incidence[{(std::min)(v,w),(std::max)(v,w)}];
+        }
+        for (const auto& entry : incidence)
+            Require(entry.second == 2, "Vulkan welded closed sphere retained a crack/nonmanifold edge");
+        Require(indexed.vertices.size() + faces == incidence.size() + 2, "Vulkan sphere Euler characteristic");
+        Require(errorRadians < 0.003, "Vulkan normal deviates from analytic radial normal");
+        std::printf("Indexed Vulkan readback: %u triangles, %zu -> %zu vertices, %u -> %u field probes, "
+                    "%llu -> %llu logical peak bytes, max normal angle %.6g rad\n",
+                    faces,soup.vertices.size(),indexed.vertices.size(),oldProbes,newProbes,
+                    static_cast<unsigned long long>(oldStats.peakBytes),
+                    static_cast<unsigned long long>(stats.bytes.peakBytes),errorRadians);
+    });
     h.Bind(0, params); h.Bind(1, nodes); h.Bind(2, candidates); h.Bind(3, offsets);
     h.Bind(4, triangles); h.Bind(5, actual); h.Bind(6,status);
 
