@@ -80,7 +80,8 @@ Status Extract(const Grid& grid, Sample&& sample, Mesh& out, const Limits& limit
     if (sx>maxId/sy || sx*sy>maxId/sz) return Status::LimitExceeded;
     const Id row=static_cast<Id>(sx), slab=static_cast<Id>(sx*sy);
     const std::size_t samples=static_cast<std::size_t>(sx*sy*sz);
-    if (samples>std::vector<double>().max_size()) return Status::LimitExceeded;
+    std::vector<double> density;
+    if (samples>density.max_size()) return Status::LimitExceeded;
 
     std::vector<double> ax(row), ay(sy), az(sz);
     auto makeAxis=[](std::vector<double>& arr,double lo,double hi,Id n){
@@ -93,7 +94,7 @@ Status Extract(const Grid& grid, Sample&& sample, Mesh& out, const Limits& limit
     if (!makeAxis(ax,grid.min.x,grid.max.x,nx) || !makeAxis(ay,grid.min.y,grid.max.y,ny)
         || !makeAxis(az,grid.min.z,grid.max.z,nz)) return Status::InvalidGrid;
     auto point=[&](Id i)->Vec3 { return {ax[i%row],ay[(i%slab)/row],az[i/slab]}; };
-    std::vector<double> density(samples);
+    density.resize(samples);
     for(Id z=0;z<=nz;++z) for(Id y=0;y<=ny;++y) for(Id x=0;x<=nx;++x){
         const double f=sample(Vec3{ax[x],ay[y],az[z]});
         if (!std::isfinite(f)) return Status::InvalidSample;

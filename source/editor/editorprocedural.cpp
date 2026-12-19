@@ -10,6 +10,7 @@
 #include "world.h"
 #include "rendering/field/fieldmeshbridge.h"
 #include "rendering/field/fieldpresets.h"
+#include "rendering/field/planetpatchpreview.h"
 
 #include <algorithm>
 #include <array>
@@ -308,6 +309,7 @@ void ImGuiManager::DrawProceduralWindow()
         if (ImGui::BeginTabItem("Field Studio"))
         {
             static auto preset = FieldPresets::Preset::RoundedArch;
+            static bool planetPatch = false;
             static int resolution = 24;
             static float placement[3]{};
             static std::future<FieldBake> job;
@@ -327,28 +329,41 @@ void ImGuiManager::DrawProceduralWindow()
                 }
                 catch (const std::exception&)
                 {
-                    status = "表面の生成に失敗しました。解像度を下げて再試行してください。";
+                    status = planetPatch ? "固定地形パッチの生成に失敗しました。"
+                                         : "表面の生成に失敗しました。解像度を下げて再試行してください。";
                 }
             }
 
-            ImGui::TextWrapped("フィールドの XY 断面を確認してから表面をメッシュ化します。"
-                               "シーンに保存するのは生成した形状です。生成レシピは保存しません。");
+            namespace PatchPreview = UnifiedField::PlanetPatchPreview;
+            ImGui::TextWrapped("フィールドの表面をメッシュ化してシーンに配置します。"
+                               "保存するのは生成済みの形状です。生成レシピは保存しません。");
             ImGui::BeginDisabled(job.valid());
             bool changed = false;
-            if (ImGui::BeginCombo("プリセット", FieldPresets::Name(preset)))
+            const char* presetName = planetPatch ? PatchPreview::Name : FieldPresets::Name(preset);
+            if (ImGui::BeginCombo("プリセット", presetName))
             {
                 for (int i = 0; i < static_cast<int>(FieldPresets::Preset::Count); ++i)
                 {
                     const auto entry = static_cast<FieldPresets::Preset>(i);
-                    if (ImGui::Selectable(FieldPresets::Name(entry), preset == entry) && preset != entry)
+                    const bool selected = !planetPatch && preset == entry;
+                    if (ImGui::Selectable(FieldPresets::Name(entry), selected) && !selected)
                     {
                         preset = entry;
+                        planetPatch = false;
                         changed = true;
                     }
                 }
+                if (ImGui::Selectable(PatchPreview::Name, planetPatch) && !planetPatch)
+                {
+                    planetPatch = true;
+                    changed = true;
+                }
                 ImGui::EndCombo();
             }
-            changed |= ImGui::SliderInt("一辺のセル数", &resolution, 16, 48, "%d", ImGuiSliderFlags_AlwaysClamp);
+            if (planetPatch)
+                ImGui::TextWrapped("同じ解像度の地形2チャンクを縮小して配置します。惑星全体やLODの切り替えは含みません。");
+            else
+                changed |= ImGui::SliderInt("一辺のセル数", &resolution, 16, 48, "%d", ImGuiSliderFlags_AlwaysClamp);
             if (changed)
             {
                 baked = {};
@@ -359,9 +374,10 @@ void ImGuiManager::DrawProceduralWindow()
                 baked = {};
                 try
                 {
-                    job = std::async(std::launch::async, [kind = preset, cells = static_cast<unsigned>(resolution)] {
+                    job = std::async(std::launch::async, [kind = preset, cells = static_cast<unsigned>(resolution), isPlanet = planetPatch] {
                         FieldBake result;
-                        result.Status = FieldPresets::Build(kind, cells, result.Mesh);
+                        result.Status = isPlanet ? PatchPreview::Build(result.Mesh)
+                                                 : FieldPresets::Build(kind, cells, result.Mesh);
                         return result;
                     });
                     status = "表面を生成中です。";
@@ -393,7 +409,8 @@ void ImGuiManager::DrawProceduralWindow()
                     if (entity.IsValid())
                     {
                         entity.Add<TransformComponent>().Add<MeshComponent>().Add<MaterialComponent>().Add<NameComponent>();
-                        entity.SetName(std::string(FieldPresets::Name(preset)) + " " + std::to_string(entity.GetID()));
+                        entity.SetName(std::string(planetPatch ? PatchPreview::Name : FieldPresets::Name(preset)) +
+                                       " " + std::to_string(entity.GetID()));
                         auto& transform = entity.Get<TransformComponent>();
                         transform.Position = {placement[0], placement[1], placement[2]};
                         XMStoreFloat4x4(&transform.WorldMatrix, XMMatrixTranslation(placement[0], placement[1], placement[2]));
@@ -438,7 +455,8 @@ void ImGuiManager::DrawProceduralWindow()
                     status = "生成結果を破棄しました。シーンに配置済みのメッシュは変わりません。";
                 }
             }
-            DrawFieldSlice(preset);
+            if (!planetPatch)
+                DrawFieldSlice(preset);
             ImGui::EndTabItem();
         }
         if (ImGui::BeginTabItem("動き"))

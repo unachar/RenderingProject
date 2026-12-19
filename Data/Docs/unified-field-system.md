@@ -113,3 +113,26 @@ table to a tetrahedral regular mesh does not guarantee a shared contour.
 The atmosphere and cloud implementations currently use a fixed shell and
 world-up height; they must become planet-local before a global orbit-to-ground
 render can be validated. Keep the renderer's existing reverse-Z pipeline.
+
+### Two-tile baked planet preview
+
+Choose **Planet Patch (Baked)** in Field Studio, then generate and add a mesh.
+This option samples two adjacent 32³ tiles on the same planet lattice. It
+preserves their relative locations, rebases both to one point, rotates them
+to Y-up, and uses a uniform display scale of 4,096 m per scene unit. It is an
+ordinary scene mesh, not a streamed view. There is no editable globe,
+mixed-LOD transition, world origin shift, or special planet material yet.
+
+The bounded patch builder keeps the old result on failure, distinguishes
+inside/outside culls, and skips relief evaluation only when the whole AABB is
+provably outside the maximum radius or inside the minimum radius. That promise
+depends on the height sampler respecting the planet's displacement bound.
+The current same-LOD tests compare every shared boundary edge after converting
+to engine-sized float coordinates. They do not replace Windows visual QA.
+
+```sh
+for test in patch patch_preview; do
+  c++ -std=c++17 -O2 -Wall -Wextra -Werror -pedantic -Isource "tools/test_planet_$test.cpp" -o "/tmp/planet_$test" &&
+  "/tmp/planet_$test" || exit 1
+done
+```
