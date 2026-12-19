@@ -32,7 +32,7 @@ static void CheckFullPipeline()
 
     B::PipelineAllocation plan;
     const B::Reserves resident{101, 202, 303, 404};
-    constexpr std::uint64_t exact = 5755438;
+    constexpr std::uint64_t exact = 5755446;
     CHECK(B::PlanPipeline({32, 32, 32}, 50000, 45000, exact, resident, plan) == S::Ok);
     CHECK(plan.base.bufferBytes == 3199116 && plan.base.peakBytes == 3200126);
     CHECK(plan.base.offsets.count == 32768 && plan.base.offsets.bytes == 131072);
@@ -40,8 +40,8 @@ static void CheckFullPipeline()
     CHECK(plan.actualOffsets.rowPitchBytes == 128 && plan.actualOffsets.slabPitchBytes == 4096);
     CHECK(plan.base.triangles.stride == 48 && plan.base.triangles.bytes == 2400000);
     CHECK(plan.packedTriangles.stride == 48 && plan.packedTriangles.count == 45000 && plan.packedTriangles.bytes == 2160000);
-    CHECK(plan.base.validation.bytes == 8 && plan.compactionValidation.bytes == 8);
-    CHECK(plan.compactionValidation.count == 2 && plan.compactionValidation.stride == 4);
+    CHECK(plan.base.validation.bytes == 8 && plan.compactionValidation.bytes == 16);
+    CHECK(plan.compactionValidation.count == 4 && plan.compactionValidation.stride == 4);
     for (const auto* scan : {&plan.candidateScan, &plan.actualScan})
     {
         CHECK(scan->blockCount == 128);
@@ -51,7 +51,7 @@ static void CheckFullPipeline()
         CHECK(scan->blockBases.count == 128 && scan->blockBases.stride == 4 && scan->blockBases.bytes == 512);
         CHECK(scan->status.count == 5 && scan->status.stride == 4 && scan->status.bytes == 20);
     }
-    CHECK(plan.bufferBytes == 5754428 && plan.peakBytes == exact);
+    CHECK(plan.bufferBytes == 5754436 && plan.peakBytes == exact);
     auto over = resident;
     ++over.alignmentBytes;
     CHECK(B::PlanPipeline({32, 32, 32}, 50000, 45000, exact, over, plan) == S::BudgetExceeded);
@@ -65,13 +65,14 @@ static void CheckFullPipeline()
     CHECK(plan.candidateScan.blockCount == 2 && plan.actualScan.blockCount == 2);
     CHECK(plan.candidateScan.blockBases.bytes == 8 && plan.actualScan.blockTotals.bytes == 8);
     CHECK(plan.base.offsets.count == 257 && plan.actualOffsets.count == 257);
-    CHECK(B::PlanPipeline({1, 1, 1}, 0, 0, 136, {}, plan) == S::Ok);
-    CHECK(plan.bufferBytes == 136 && plan.base.triangles.bytes == 0 && plan.packedTriangles.bytes == 0);
-    CHECK(B::PlanPipeline({1, 1, 1}, 12, 0, 712, {}, plan) == S::Ok);
-    CHECK(plan.base.triangles.bytes == 576 && plan.packedTriangles.bytes == 0 && plan.peakBytes == 712);
+    CHECK(B::PlanPipeline({1, 1, 1}, 0, 0, 143, {}, plan) == S::BudgetExceeded);
+    CHECK(B::PlanPipeline({1, 1, 1}, 0, 0, 144, {}, plan) == S::Ok);
+    CHECK(plan.bufferBytes == 144 && plan.base.triangles.bytes == 0 && plan.packedTriangles.bytes == 0);
+    CHECK(B::PlanPipeline({1, 1, 1}, 12, 0, 720, {}, plan) == S::Ok);
+    CHECK(plan.base.triangles.bytes == 576 && plan.packedTriangles.bytes == 0 && plan.peakBytes == 720);
     CHECK(B::PlanPipeline({1, 1, 1}, 13, 0, fourGiB, {}, plan) == S::InvalidReservation);
 
-    constexpr std::uint64_t maxPayload = 311493436;
+    constexpr std::uint64_t maxPayload = 311493444;
     constexpr std::uint64_t maxBasePayload = 157336332;
     const auto available = fourGiB - maxPayload;
     CHECK(B::PlanPipeline({64, 64, 64}, 3145728, 3145728, fourGiB, {available - 3, 1, 1, 1}, plan) == S::Ok);
@@ -95,6 +96,21 @@ int main()
     // including the raw validation counter dword order and output float4s.
     CHECK(sizeof(B::WorkRecord) == 8 && offsetof(B::WorkRecord, flags) == 4);
     CHECK(sizeof(B::ValidationStatus) == 8 && offsetof(B::ValidationStatus, validatedCells) == 4);
+    CHECK(sizeof(B::CompactionStatusRecord) == 16 && offsetof(B::CompactionStatusRecord, validatedCells) == 4 &&
+          offsetof(B::CompactionStatusRecord, completedCells) == 8 &&
+          offsetof(B::CompactionStatusRecord, writtenTriangles) == 12);
+    CHECK(B::CompactionComplete({0,65,65,12},65,12));
+    CHECK(B::CompactionComplete({0,65,65,0},65,0));
+    CHECK(!B::CompactionComplete({0,65,0,0},65,0));
+    CHECK(!B::CompactionComplete({0,65,64,12},65,12)); // Missing empty tail.
+    CHECK(!B::CompactionComplete({0,65,65,11},65,12)); // Missing triangle.
+    CHECK(!B::CompactionComplete({0,65,66,12},65,12));
+    CHECK(!B::CompactionComplete({0,64,65,12},65,12));
+    CHECK(!B::CompactionComplete({0,65,65,13},65,12));
+    CHECK(!B::CompactionComplete({1,65,65,12},65,12));
+    CHECK(!B::CompactionComplete({},0,0));
+    CHECK(!B::CompactionComplete({0,B::MaxCells+1,B::MaxCells+1,0},B::MaxCells+1,0));
+    CHECK(!B::CompactionComplete({0,1,1,13},1,13));
     CHECK(sizeof(B::TriangleRecord) == 48 && offsetof(B::TriangleRecord, b) == 16 && offsetof(B::TriangleRecord, c) == 32);
 
     const B::Cells dims{2, 3, 4};

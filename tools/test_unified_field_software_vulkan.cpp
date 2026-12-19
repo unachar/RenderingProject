@@ -531,7 +531,7 @@ void Compact(Harness& h, UniformScan& scan, uint32_t cells, uint32_t reserved, B
     Buffer params, actualOffsets, packed, status;
     h.Alloc(params, sizeof(U4));
     h.Alloc(actualOffsets, cells * sizeof(uint32_t));
-    h.Alloc(status, sizeof(Work));
+    h.Alloc(status, sizeof(U4) + sizeof(uint32_t));
     std::vector<Triangle> expected;
     for (uint32_t i = 0; i < cells; ++i) {
         const auto start = candidateOffsets.As<uint32_t>()[i];
@@ -545,31 +545,40 @@ void Compact(Harness& h, UniformScan& scan, uint32_t cells, uint32_t reserved, B
     const U4 layout{cells,reserved,total,0};
     *params.As<U4>() = layout;
     h.Bind(0, params); h.Bind(1, actual); h.Bind(2, candidateOffsets);
-    h.Bind(3, actualOffsets); h.Bind(4, source); h.Bind(5, packed); h.Bind(6, status);
+    h.Bind(3, actualOffsets); h.Bind(4, source); h.Bind(5, packed); h.Bind(6, status,sizeof(U4));
     const auto validate = h.Compile("validate_compact.spv", "ValidateCompaction");
     const auto copy = h.Compile("compact.spv", "CompactMesh");
     const uint32_t groups = (cells + 63) / 64;
-    auto run = [&](bool validateFirst, uint32_t validationGroups) {
+    const auto ready = [](U4 proof, uint32_t numCells, uint32_t numTriangles) {
+        return proof == U4{0,numCells,numCells,numTriangles};
+    };
+    auto clear = [&] {
         Harness::Fill(packed, 0xcc);
-        Harness::Fill(status, 0);
+        Harness::Fill(status, 0xcc);
+        *status.As<U4>() = {};
+    };
+    auto run = [&](bool validateFirst, uint32_t validationGroups, uint32_t copyGroups) {
+        clear();
         // The compute-to-compute barrier in Dispatch is part of the shader
         // contract; waiting/readback only happens after both passes finish.
         if (validateFirst)
-            h.Dispatch({{validate,validationGroups}, {copy,groups+1}});
+            h.Dispatch({{validate,validationGroups}, {copy,copyGroups}});
         else
-            h.Dispatch({{copy,groups+1}});
+            h.Dispatch({{copy,copyGroups}});
+        Require(Tail(status,sizeof(U4)), "Compaction changed status padding");
     };
-    run(true, groups);
-    Require(*status.As<Work>() == Work{0,cells}, "Compaction validation did not approve every cell");
+    run(true, groups, groups+1);
+    Require(ready(*status.As<U4>(),cells,total), "Validation alone did not prove completion of every packed write");
     Require(std::memcmp(packed.data, expected.data(), total * sizeof(Triangle)) == 0,
             "Compaction did not copy the stable, hole-free triangle sequence");
     Require(Tail(packed, total * sizeof(Triangle)), "Compaction changed geometry padding");
 
     uint32_t rejected = 0;
     auto reject = [&](bool validateFirst, uint32_t validationGroups, uint32_t expectedFlags) {
-        run(validateFirst, validationGroups);
+        run(validateFirst, validationGroups, groups+1);
         Require(Tail(packed, 0), "Rejected compaction wrote packed triangles");
-        Require(status.As<Work>()->at(0) == expectedFlags && status.As<Work>()->at(1) < cells,
+        const auto proof = *status.As<U4>();
+        Require(proof[0] == expectedFlags && proof[1] < cells && proof[2] == 0 && proof[3] == 0,
                 "Compaction rejected without expected status semantics");
         ++rejected;
     };
@@ -594,8 +603,45 @@ void Compact(Harness& h, UniformScan& scan, uint32_t cells, uint32_t reserved, B
     h.Bind(3, actualOffsets, (cells-1)*sizeof(uint32_t)); reject(true, groups, layoutError); h.Bind(3,actualOffsets);
     h.Bind(2, candidateOffsets, (cells-1)*sizeof(uint32_t)); reject(true, groups, layoutError); h.Bind(2,candidateOffsets);
     h.Bind(1, actual, (cells-1)*sizeof(Work)); reject(true, groups, layoutError); h.Bind(1,actual);
-    h.Bind(6, status, sizeof(uint32_t)); reject(true, groups, 0); h.Bind(6,status);
+    for (size_t shortStatus : {4u, 8u, 12u}) {
+        h.Bind(6, status, shortStatus);
+        reject(true, groups, 0);
+    }
+    h.Bind(6, status, sizeof(U4));
     params.As<U4>()->at(0) = 0; reject(true, groups, layoutError); *params.As<U4>() = layout;
+
+    clear();
+    h.Dispatch({{validate,groups}});
+    Require(*status.As<U4>() == U4{0,cells,0,0}, "Validation modified write-completion coordinates");
+    h.Bind(6,status,12);
+    h.Dispatch({{copy,groups}});
+    Require(*status.As<U4>() == U4{0,cells,0,0} && Tail(packed,0),
+            "Copy with a truncated status view wrote after successful validation");
+    h.Bind(6,status,sizeof(U4));
+
+    uint32_t partialGroups = 1;
+    for (; partialGroups<groups; ++partialGroups) {
+        const auto prefixFaces = actualOffsets.As<uint32_t>()[partialGroups*64];
+        if (prefixFaces > 0 && prefixFaces < total)
+            break;
+    }
+    Require(partialGroups<groups, "Compaction fixture cannot exercise partial nonempty writes");
+    const uint32_t partialCells = partialGroups*64;
+    const uint32_t partialFaces = actualOffsets.As<uint32_t>()[partialCells];
+    run(true,groups,partialGroups);
+    Require(*status.As<U4>() == U4{0,cells,partialCells,partialFaces} &&
+            !ready(*status.As<U4>(),cells,total), "A short copy with skipped faces was publishable");
+    Require(std::memcmp(packed.data,expected.data(),partialFaces*sizeof(Triangle)) == 0 &&
+            Tail(packed,partialFaces*sizeof(Triangle)), "Partial copy wrote outside its valid private prefix");
+
+    // Skipping only zero-work cells leaves the entire packed array valid,
+    // but still cannot prove full execution from a triangle count alone.
+    const uint32_t suffixCells = (groups-1)*64;
+    Require(actualOffsets.As<uint32_t>()[suffixCells] == total, "Expected zero-work final compaction cells");
+    run(true,groups,groups-1);
+    Require(*status.As<U4>() == U4{0,cells,suffixCells,total} && !ready(*status.As<U4>(),cells,total) &&
+            std::memcmp(packed.data,expected.data(),total*sizeof(Triangle)) == 0 &&
+            Tail(packed,total*sizeof(Triangle)), "Short copy of an empty tail became publishable");
 
     // A genuinely empty chunk is not an error if it has a valid descriptor
     // and nonzero cell count. It approves but publishes no geometry.
@@ -603,11 +649,15 @@ void Compact(Harness& h, UniformScan& scan, uint32_t cells, uint32_t reserved, B
     std::fill_n(actual.As<Work>(), cells, Work{});
     std::fill_n(actualOffsets.As<uint32_t>(), cells, 0u);
     params.As<U4>()->at(2) = 0;
-    run(true,groups);
-    Require(*status.As<Work>() == Work{0,cells} && Tail(packed,0), "Compaction rejected empty geometry");
+    run(true,groups,groups);
+    Require(ready(*status.As<U4>(),cells,0) && Tail(packed,0), "Compaction rejected empty geometry");
+    run(true,groups,groups-1);
+    Require(*status.As<U4>() == U4{0,cells,suffixCells,0} && !ready(*status.As<U4>(),cells,0) &&
+            Tail(packed,0), "Skipped empty cells produced a false completion proof");
     std::copy(savedActual.begin(), savedActual.end(), actual.As<Work>());
     std::printf("Runtime compaction readback: %u reserved -> %u packed faces in stable byte order; "
-                "%u rejected inputs and one valid empty output wrote zero triangles\n", reserved, total, rejected);
+                "%u rejected inputs, clean empty output, and 3 short copies correctly not publishable\n",
+                reserved,total,rejected);
 }
 
 void Mesh(Harness& h, UniformScan& scan) {

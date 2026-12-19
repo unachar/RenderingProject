@@ -37,6 +37,16 @@ namespace UnifiedField::FieldMeshBudget
         std::uint32_t validatedCells = 0;
     };
 
+    // The compact stage preserves the validation prefix, but records its
+    // copy proof independently. ValidationStatus itself is still the emit ABI.
+    struct CompactionStatusRecord
+    {
+        std::uint32_t errorFlags = 0;
+        std::uint32_t validatedCells = 0;
+        std::uint32_t completedCells = 0;
+        std::uint32_t writtenTriangles = 0;
+    };
+
     // RWByteAddressBuffer dwords, populated in separate scan dispatches.
     // These bytes are not a substitute for execution completion/fences.
     struct ScanStatusRecord
@@ -57,11 +67,26 @@ namespace UnifiedField::FieldMeshBudget
     static_assert(sizeof(std::uint32_t) == 4);
     static_assert(sizeof(WorkRecord) == 8 && offsetof(WorkRecord, flags) == 4);
     static_assert(sizeof(ValidationStatus) == 8 && offsetof(ValidationStatus, validatedCells) == 4);
+    static_assert(sizeof(CompactionStatusRecord) == 16 && offsetof(CompactionStatusRecord, validatedCells) == 4 &&
+                  offsetof(CompactionStatusRecord, completedCells) == 8 &&
+                  offsetof(CompactionStatusRecord, writtenTriangles) == 12);
     static_assert(sizeof(ScanStatusRecord) == 20 && offsetof(ScanStatusRecord, scannedBlocks) == 4 &&
                   offsetof(ScanStatusRecord, total) == 8 && offsetof(ScanStatusRecord, approved) == 12 &&
                   offsetof(ScanStatusRecord, scatteredBlocks) == 16);
     static_assert(sizeof(TriangleRecord) == 48 && offsetof(TriangleRecord, b) == 16 &&
                   offsetof(TriangleRecord, c) == 32);
+
+    // Evaluate only a fresh copy of this job's readback after the queue fence.
+    // The host must clear the record, use one exact full-range dispatch of
+    // each pass over immutable inputs (same ceil(cells/64),1,1), and order
+    // validation/copy/readback with UAV barriers and resource transitions.
+    [[nodiscard]] inline bool CompactionComplete(CompactionStatusRecord status, std::uint32_t cells,
+                                                 std::uint32_t packedTriangles) noexcept
+    {
+        return cells != 0 && cells <= MaxCells && packedTriangles <= cells * MaxTrianglesPerCell &&
+               status.errorFlags == 0 && status.validatedCells == cells &&
+               status.completedCells == cells && status.writtenTriangles == packedTriangles;
+    }
 
     struct Layout
     {
@@ -275,8 +300,8 @@ namespace UnifiedField::FieldMeshBudget
         next.candidateScan = {local, block, block, scanStatus, blocks};
         next.actualScan = {local, block, block, scanStatus, blocks};
         next.actualOffsets = Detail::MakeBuffer(layout.cellCount, sizeof(std::uint32_t), layout.cellRow, layout.cellSlab);
-        constexpr auto validationDwords = sizeof(ValidationStatus) / sizeof(std::uint32_t);
-        next.compactionValidation = Detail::MakeBuffer(validationDwords, sizeof(std::uint32_t));
+        constexpr auto compactionDwords = sizeof(CompactionStatusRecord) / sizeof(std::uint32_t);
+        next.compactionValidation = Detail::MakeBuffer(compactionDwords, sizeof(std::uint32_t));
         next.packedTriangles = Detail::MakeBuffer(packedTriangles, sizeof(TriangleRecord));
 
         next.bufferBytes = next.base.bufferBytes;

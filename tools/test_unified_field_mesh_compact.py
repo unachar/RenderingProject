@@ -72,7 +72,7 @@ def main():
         common = [dxc, "-T", "cs_6_0", "-O3", "-WX", "-Ges", "-I", HLSL]
         for entry, operations in {
                 "ValidateCompaction": ("getDimensions", "bufferLoad", "atomicBinOp"),
-                "CompactMesh": ("getDimensions", "bufferLoad", "bufferStore")}.items():
+                "CompactMesh": ("getDimensions", "bufferLoad", "bufferStore", "barrier", "atomicBinOp")}.items():
             run([*common, "-E", entry, "-Fc", f"{entry}.ll", "-Fo", f"{entry}.dxil", SHADER], build)
             llvm = (build / f"{entry}.ll").read_text()
             if any(f"@dx.op.{op}" not in llvm for op in operations) or "@dx.op.wave" in llvm:

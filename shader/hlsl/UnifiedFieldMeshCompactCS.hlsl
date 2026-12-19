@@ -44,6 +44,15 @@ cbuffer UnifiedFieldMeshCompactConstants : register(b0)
     uint UnifiedFieldCompactPadding;
 };
 
+static const uint UnifiedFieldCompactStatusBytes = 16u;
+static const uint UnifiedFieldCompactCompletedCells = 8u;
+static const uint UnifiedFieldCompactWrittenTriangles = 12u;
+// At most 64 cells and 64*12 triangles per group: the 7-bit cell sum
+// never carries into the upper (triangle count) bits.
+static const uint UnifiedFieldCompactCellBits = 7u;
+groupshared uint UnifiedFieldCompactGroupReady;
+groupshared uint UnifiedFieldCompactGroupProof;
+
 bool UnifiedFieldMeshCompactBuffers()
 {
     uint work, workStride, candidateOffsets, candidateStride, actualOffsets, actualStride;
@@ -79,16 +88,20 @@ bool UnifiedFieldMeshCompactReadCell(uint i, uint2 actual, out uint sourceBegin,
                                        packedBegin, packedEnd, UnifiedFieldCompactPackedTotal, i == 0u);
 }
 
-// Host must clear both status DWORDs (errors, approved cells), make prior
-// EmitMesh and scan writes visible, and bind the same views to both passes.
-// Dispatch (ceil(cellCount/64),1,1) once, UAV barrier, then dispatch CompactMesh
-// over the same full range. Do not publish or draw from this compute pass.
+// Host must clear all four status DWORDs (errors, validated cells,
+// completed cells, written triangles) and make prior EmitMesh/scan/clear
+// writes visible. Keep all views and inputs immutable through both passes.
+// Use Dispatch(ceil(cellCount/64),1,1) exactly once for ValidateCompaction,
+// then a UAV barrier and the same full-range Dispatch for CompactMesh.
+// The packed payload stays private until a UAV barrier and state transition
+// as needed, and status readback after the job fence confirms both cell counts
+// and the written triangle count exactly match the validated layout.
 [numthreads(64, 1, 1)]
 void ValidateCompaction(uint3 dispatch : SV_DispatchThreadID)
 {
     uint bytes;
     UnifiedFieldCompactStatus.GetDimensions(bytes);
-    if (bytes < 8u || any(dispatch.yz != 0u))
+    if (bytes < UnifiedFieldCompactStatusBytes || any(dispatch.yz != 0u))
         return;
     const uint i = dispatch.x;
     uint ignored;
@@ -109,24 +122,54 @@ void ValidateCompaction(uint3 dispatch : SV_DispatchThreadID)
 }
 
 [numthreads(64, 1, 1)]
-void CompactMesh(uint3 dispatch : SV_DispatchThreadID)
+void CompactMesh(uint3 dispatch : SV_DispatchThreadID, uint lane : SV_GroupIndex)
 {
     const uint i = dispatch.x;
-    uint bytes;
-    UnifiedFieldCompactStatus.GetDimensions(bytes);
-    if (bytes < 8u || i >= UnifiedFieldCompactCells || any(dispatch.yz != 0u))
-        return;
-    if (!UnifiedFieldMeshReservationsReady(UnifiedFieldCompactStatus.Load2(0u), UnifiedFieldCompactCells) ||
-        !UnifiedFieldMeshCompactBuffers())
+    if (lane == 0u)
+    {
+        UnifiedFieldCompactGroupReady = 0u;
+        UnifiedFieldCompactGroupProof = 0u;
+        uint bytes;
+        UnifiedFieldCompactStatus.GetDimensions(bytes);
+        [branch]
+        if (bytes >= UnifiedFieldCompactStatusBytes && i < UnifiedFieldCompactCells && all(dispatch.yz == 0u))
+        {
+            // Only inspect the prior pass's two immutable DWORDs, never
+            // the concurrently incremented copy counters at offsets 8/12.
+            if (UnifiedFieldMeshReservationsReady(UnifiedFieldCompactStatus.Load2(0u), UnifiedFieldCompactCells) &&
+                UnifiedFieldMeshCompactBuffers())
+                UnifiedFieldCompactGroupReady = 1u;
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (UnifiedFieldCompactGroupReady == 0u)
         return;
 
-    const uint2 actual = UnifiedFieldCompactActualWork[i];
-    uint sourceBegin, packedBegin;
-    if (!UnifiedFieldMeshCompactReadCell(i, actual, sourceBegin, packedBegin))
-        return;
-    [loop]
-    for (uint face = 0u; face < actual.x; ++face)
-        UnifiedFieldCompactTriangles[packedBegin + face] = UnifiedFieldCompactSource[sourceBegin + face];
+    // Tail lanes must reach the group sync too. Count an empty valid cell so
+    // a missing empty dispatch tail cannot masquerade as full completion.
+    uint ignored;
+    if (i < UnifiedFieldCompactCells)
+    {
+        const uint2 actual = UnifiedFieldCompactActualWork[i];
+        uint sourceBegin, packedBegin;
+        if (UnifiedFieldMeshCompactReadCell(i, actual, sourceBegin, packedBegin))
+        {
+            [loop]
+            for (uint face = 0u; face < actual.x; ++face)
+                UnifiedFieldCompactTriangles[packedBegin + face] = UnifiedFieldCompactSource[sourceBegin + face];
+            InterlockedAdd(UnifiedFieldCompactGroupProof, 1u | (actual.x << UnifiedFieldCompactCellBits), ignored);
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (lane == 0u && UnifiedFieldCompactGroupProof != 0u)
+    {
+        const uint packed = UnifiedFieldCompactGroupProof;
+        UnifiedFieldCompactStatus.InterlockedAdd(UnifiedFieldCompactCompletedCells,
+            packed & ((1u << UnifiedFieldCompactCellBits) - 1u), ignored);
+        const uint triangles = packed >> UnifiedFieldCompactCellBits;
+        if (triangles != 0u)
+            UnifiedFieldCompactStatus.InterlockedAdd(UnifiedFieldCompactWrittenTriangles, triangles, ignored);
+    }
 }
 #endif
 #endif
