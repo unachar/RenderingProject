@@ -20,6 +20,7 @@
 #include "rendering/field/planetpatchcohort.h"
 #include "rendering/field/planetpatchlive.h"
 #include "rendering/field/planetpatchpublish.h"
+#include "rendering/field/planetpreviewgeometry.h"
 #include <algorithm>
 #include <array>
 #include <cassert>
@@ -171,19 +172,13 @@ namespace
     namespace PlanetFocus = UnifiedField::PlanetAdaptiveFocus;
     namespace PlanetCohort = UnifiedField::PlanetPatchCohort;
     namespace PlanetFrame = UnifiedField::PlanetFrame;
+    namespace PlanetPreviewGeo = UnifiedField::PlanetPreviewGeometry;
     using PlanetPreviewMode = ProceduralScene::PlanetPreviewMode;
     using LivePlanetTarget = std::variant<PlanetLive::Window, PlanetFocus::Key, PlanetCohort::Key>;
     constexpr float kAsteroidPreviewHeight = 2.5f;
     constexpr AssetHandle kPlanetSurfaceMaterial = 0xcba1f764e598720dULL;
 
-    // One fixed coordinate mapping for this opt-in preview, for every view.
-    // +Y mean sea level is editor y=0; nothing re-centres as the camera moves.
-    // The orbit-to-ground experiment uses the current float ECS camera, not
-    // a global floating origin (that would affect every existing scene object).
-    constexpr UnifiedField::PlanetField::Planet kSurfaceWindowPlanet{6371000.0, PlanetRelief::MaxHeightMetres, 23, 0};
     constexpr PlanetCohort::Settings kSurfaceWindowSettings{};
-    constexpr double kSurfaceWindowMetresPerUnit = UnifiedField::PlanetPatchPreview::MetresPerWorldUnit;
-    constexpr UnifiedField::Vec3 kSurfaceWindowCentre{0.0, -kSurfaceWindowPlanet.radius / kSurfaceWindowMetresPerUnit, 0.0};
 
     struct RetiredPlanetMesh
     {
@@ -220,30 +215,6 @@ namespace
     };
     LivePlanetState g_LivePlanet;
 
-    bool EncodeSurfaceWindowPosition(UnifiedField::Vec3 world, PlanetFrame::Position& out)
-    {
-        const auto axis = [](double value, int64_t& index, double& metres) {
-            constexpr double bound = static_cast<double>(UnifiedField::PlanetField::Lattice::MaxIndex);
-            if (!std::isfinite(value))
-                return false;
-            double cell = std::floor(value);
-            if (value - cell >= 0.5)
-                ++cell;
-            if (!(cell >= -bound && cell <= bound))
-                return false;
-            index = static_cast<int64_t>(cell);
-            metres = (value - cell) * kSurfaceWindowMetresPerUnit;
-            return true;
-        };
-        PlanetFrame::Position encoded;
-        if (!axis(world.x, encoded.key.x, encoded.metres.x) ||
-            !axis(world.y, encoded.key.y, encoded.metres.y) ||
-            !axis(world.z, encoded.key.z, encoded.metres.z))
-            return false;
-        out = encoded;
-        return true;
-    }
-
     optional<LivePlanetTarget> FindLivePlanetTarget(PlanetPreviewMode mode,
                                                    const optional<LivePlanetTarget>& previous)
     {
@@ -270,14 +241,14 @@ namespace
             if (const auto rows = GraphicsDevice::GetSceneHeight())
                 lens.viewportHeightPixels = rows;
             lens.verticalFovRadians = cameraLens.Fov;
-            lens.nearMetres = static_cast<double>(cameraLens.NearClip) * kSurfaceWindowMetresPerUnit;
+            lens.nearMetres = static_cast<double>(cameraLens.NearClip) * PlanetPreviewGeo::MetresPerSceneUnit;
             PlanetFrame::Position eye, centre;
-            if (!EncodeSurfaceWindowPosition({p.x, p.y, p.z}, eye) ||
-                !EncodeSurfaceWindowPosition(kSurfaceWindowCentre, centre))
+            if (!PlanetPreviewGeo::EncodeScenePosition({p.x, p.y, p.z}, eye) ||
+                !PlanetPreviewGeo::EncodeScenePosition(PlanetPreviewGeo::CentreScene(), centre))
                 return {};
             const auto* prior = previous ? std::get_if<PlanetCohort::Key>(&*previous) : nullptr;
             PlanetCohort::Selection selected;
-            if (PlanetCohort::Select(kSurfaceWindowPlanet, {kSurfaceWindowMetresPerUnit}, eye, centre, lens,
+            if (PlanetCohort::Select(PlanetPreviewGeo::EarthSurfaceWindow, PlanetPreviewGeo::SceneLattice, eye, centre, lens,
                                      kSurfaceWindowSettings, prior ? optional<PlanetCohort::Key>(*prior) : nullopt,
                                      selected) != PlanetCohort::Status::Ok)
                 return {};
@@ -313,7 +284,7 @@ namespace
         PlanetStream::Request request;
         if (const auto* cohort = std::get_if<PlanetCohort::Key>(&target))
         {
-            if (PlanetCohort::MakeRequest(kSurfaceWindowPlanet, kSurfaceWindowSettings, *cohort, request)
+            if (PlanetCohort::MakeRequest(PlanetPreviewGeo::EarthSurfaceWindow, kSurfaceWindowSettings, *cohort, request)
                 != PlanetCohort::Status::Ok)
                 throw std::runtime_error("Planet surface window request rejected");
             return request;
@@ -334,8 +305,7 @@ namespace
         // Keep mesh coordinates close to the cohort. The only world-space
         // conversion is its anchor, not each vertex's planet-scale position.
         PlanetFrame::RenderVec3 displayOrigin;
-        if (PlanetFrame::ToRenderFloat({anchor.x, anchor.y - kSurfaceWindowPlanet.radius, anchor.z}, 2.0, displayOrigin)
-            != PlanetFrame::Status::Ok)
+        if (!PlanetPreviewGeo::MeshAnchorScene(anchor, 2.0, displayOrigin))
             return false;
 
         FieldSurface::Mesh combined;
@@ -364,9 +334,9 @@ namespace
             const auto base = static_cast<uint32_t>(combined.vertices.size());
             for (const auto& v : mesh.vertices)
             {
-                combined.vertices.push_back({{((p.x - anchor.x) + v.position.x) / kSurfaceWindowMetresPerUnit,
-                                              ((p.y - anchor.y) + v.position.y) / kSurfaceWindowMetresPerUnit,
-                                              ((p.z - anchor.z) + v.position.z) / kSurfaceWindowMetresPerUnit}, v.normal});
+                combined.vertices.push_back({{((p.x - anchor.x) + v.position.x) / PlanetPreviewGeo::MetresPerSceneUnit,
+                                              ((p.y - anchor.y) + v.position.y) / PlanetPreviewGeo::MetresPerSceneUnit,
+                                              ((p.z - anchor.z) + v.position.z) / PlanetPreviewGeo::MetresPerSceneUnit}, v.normal});
             }
             for (const auto index : mesh.indices)
             {
@@ -377,9 +347,7 @@ namespace
         }
         if (!FieldMeshBridge::Expand(combined, vertices))
             return false;
-        constexpr float unitsPerMetre = 1.0f / static_cast<float>(kSurfaceWindowMetresPerUnit);
-        origin = PlanetFrame::RenderVec3{displayOrigin.x * unitsPerMetre, displayOrigin.y * unitsPerMetre,
-                                        displayOrigin.z * unitsPerMetre};
+        origin = displayOrigin;
         return true;
     }
 

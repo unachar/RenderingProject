@@ -22,6 +22,7 @@ ROOT = Path(__file__).resolve().parents[1]
 DOUBLES = r"""#include "rendering/field/planetpatchpreview.h"
 #include "rendering/field/planetpatchstream.h"
 #include "rendering/field/planetpatchcohort.h"
+#include "rendering/field/planetpreviewgeometry.h"
 #include "rendering/field/planetpatchpublish.h"
 #include <algorithm>
 #include <array>
