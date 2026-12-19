@@ -54,10 +54,10 @@ def test_cloud_ambient_cache_host():
     normalized = compact(host)
     update = between(normalized, 'staticvoidUpdate(', 'staticD3D12_GPU_DESCRIPTOR_HANDLEGetCloudSkyAmbientSrv(')
     record = between(update, 'autorecordCloudSkyAmbient=', 'if(reuseSky)')
-    assert 'kCloudSkyAmbientWidth=16;' in normalized
+    assert 'kCloudSkyAmbientWidth=16,kCloudSkyAmbientHeight=2;' in normalized
     assert 'WriteRegion(kCloudSkyAmbientRegion,s_TransmittanceLut.Get(),s_MultiScatterLut.Get(),s_CloudSkyAmbientLut.Get(),' in normalized
-    assert record.index('D3D12_RESOURCE_STATE_UNORDERED_ACCESS') < record.index('graphicsList->Dispatch(1,1,1)')
-    assert record.index('graphicsList->Dispatch(1,1,1)') < record.index('D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE')
+    assert record.index('D3D12_RESOURCE_STATE_UNORDERED_ACCESS') < record.index('graphicsList->Dispatch(1,kCloudSkyAmbientHeight,1)')
+    assert record.index('graphicsList->Dispatch(1,kCloudSkyAmbientHeight,1)') < record.index('D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE')
     assert 's_QueueState.RecordGraphicsBuild(false,submission)' in record
     assert record.index('s_QueueState.RecordGraphicsBuild(false,submission)') < record.index('s_LastCloudSkyAmbientSignature=ambientSignature')
     assert 'if(reuseSky&&!buildCloudSkyAmbient)' in update

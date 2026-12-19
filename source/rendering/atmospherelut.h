@@ -333,7 +333,7 @@ class AtmosphereLut final
                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             BindRegion(graphicsList, kCloudSkyAmbientRegion);
             graphicsList->SetPipelineState(s_CloudSkyAmbientPso.Get());
-            graphicsList->Dispatch(1, 1, 1);
+            graphicsList->Dispatch(1, kCloudSkyAmbientHeight, 1);
             Barrier(graphicsList, s_CloudSkyAmbientLut.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                     D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
             ID3D12DescriptorHeap* engine[] = {s_EngineHeap.Get()};
@@ -559,7 +559,7 @@ class AtmosphereLut final
     // AtmosphereLutCommon.hlsli の kAerialLutSize と同じ。
     static constexpr UINT kAerialWidth = 32, kAerialHeight = 64, kAerialDepth = 32;
     // kCloudSkyAltitudeCount (15) plus ground irradiance in AtmosphereLutCommon.hlsli.
-    static constexpr UINT kCloudSkyAmbientWidth = 16;
+    static constexpr UINT kCloudSkyAmbientWidth = 16, kCloudSkyAmbientHeight = 2;
 
     static inline Settings s_Settings{};
     static inline bool s_Available = false, s_Valid = false, s_TransmittanceBuilt = false, s_LastAsync = false,
@@ -594,7 +594,7 @@ class AtmosphereLut final
         desc.pRootSignature = s_Root.Get();
         desc.CS = CD3DX12_SHADER_BYTECODE(blob.Get());
         if (FAILED(PersistentPsoCache::Compute(s_Device.Get(), desc, s_CloudSkyAmbientPso)) ||
-            !CreateLut(s_CloudSkyAmbientLut, kCloudSkyAmbientWidth, 1, DXGI_FORMAT_R16G16B16A16_FLOAT,
+            !CreateLut(s_CloudSkyAmbientLut, kCloudSkyAmbientWidth, kCloudSkyAmbientHeight, DXGI_FORMAT_R16G16B16A16_FLOAT,
                        L"Cloud Sky Ambient LUT"))
         {
             s_CloudSkyAmbientPso.Reset();

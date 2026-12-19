@@ -140,7 +140,7 @@ float CloudSkyAltitudeU(float altitude)
 
 float3 CloudSkyAtAltitude(float altitude)
 {
-    return CloudSkyAmbientLut.SampleLevel(SkyLutSampler, float2(CloudSkyAltitudeU(altitude), 0.5), 0).rgb;
+    return CloudSkyAmbientLut.SampleLevel(SkyLutSampler, float2(CloudSkyAltitudeU(altitude), 0.25), 0).rgb;
 }
 #endif
 
@@ -325,7 +325,17 @@ CloudOutput MarchCloudRay(float3 origin, float3 ray, float sceneDistance, float2
         CloudSolarBoundaryRadiance(solarAltitude, sunDirection, sunRadiance, SkySunToaIrradiance.rgb,
                                    useAutomaticSolar, solarBottom, solarTop);
     }
+#ifdef CLOUD_USE_SKY_AMBIENT_LUT
+    const float4 groundSky = physicalHeights && SkyParameters.x > 0.5 ?
+        CloudSkyAmbientLut.Load(int3(kCloudSkyAltitudeCount, 0, 0)) : 0;
+    const bool useWorldSky = groundSky.a > 0.5;
+    const float discSunWeight = useWorldSky && useAutomaticSolar && nearHorizon ?
+        CloudSunDiscSunWeight(sunDirection.y) : 0;
+    const bool useDiscSolar = discSunWeight > 0;
+    const bool sunLit = any(solarTop > 0) || (useDiscSolar && sunVisible && any(solarSource > 0));
+#else
     const bool sunLit = any(solarTop > 0);
+#endif
     float3 moonDirection = VirtualMoonDirection();
     float3 moonIrradiance = VirtualMoonIrradiance();
     float3 moonBottom = 0;
@@ -354,11 +364,6 @@ CloudOutput MarchCloudRay(float3 origin, float3 ray, float sceneDistance, float2
     // 夜空の星明かりと大気光の分（大気 LUT は太陽による散乱だけを含む）。
     const float3 nightSky = float3(0.006, 0.009, 0.016) * saturate(1 - SkyParameters.y);
     float3 skyRadiance = 0, skyIrradianceOverPi;
-#ifdef CLOUD_USE_SKY_AMBIENT_LUT
-    const float4 groundSky = physicalHeights && SkyParameters.x > 0.5 ?
-        CloudSkyAmbientLut.Load(int3(kCloudSkyAltitudeCount, 0, 0)) : 0;
-    const bool useWorldSky = groundSky.a > 0.5;
-#endif
     [branch] if (SkyParameters.x > 0.5)
     {
         // 物理的な空：画面に描く空と同じ大気 LUT から求める。
@@ -534,6 +539,21 @@ CloudOutput MarchCloudRay(float3 origin, float3 ray, float sceneDistance, float2
                     visibleDisc = CloudSunDiscFraction(h, sunDirection.y);
                 }
                 solarIncident = lerp(solarBottom, solarTop, solarFraction) * visibleDisc;
+#ifdef CLOUD_USE_SKY_AMBIENT_LUT
+                [branch] if (useDiscSolar && visibleDisc > 0)
+                {
+                    const float h = (position.y - ground) * metersPerUnit;
+                    const float x = CloudSunDiscHorizonImmersion(h, sunDirection.y);
+                    [branch] if (x > -1 && x < kCloudSunDiscFadeEnd && CloudSunDiscInAtmosphere(h))
+                    {
+                        const float u = ((x + 1) * ((kCloudSunDiscCount - 1.0) / (kCloudSunDiscFadeEnd + 1)) +
+                                         0.5) / kCloudSunDiscCount;
+                        const float3 disc = CloudSkyAmbientLut.SampleLevel(SkyLutSampler, float2(u, 0.75), 0).rgb;
+                        const float weight = discSunWeight * CloudSunDiscImmersionWeight(x);
+                        solarIncident = lerp(solarIncident, solarSource * disc * visibleDisc, weight);
+                    }
+                }
+#endif
                 float nearDepth;
                 float sunDepth = CloudSunOpticalDepthSplit(position, sunDirection, sunNearDistance,
                                                            2 * CloudSolarRadius, nearDepth) * CloudSunDepthScale();

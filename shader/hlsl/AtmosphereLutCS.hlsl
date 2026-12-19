@@ -240,11 +240,62 @@ void BuildSkyView(uint3 id : SV_DispatchThreadID)
     Output1[id.xy] = float4(throughput, 1.0f);
 }
 
+
+// The atmosphere is axially symmetric about the vertical. At solar-disc scale,
+// horizontal azimuth contributes only at second order; integrate vertical rows
+// weighted by their lengths. Applying the geometric fraction later preserves
+// the zero-area limit instead of interpolating flux through the dark boundary.
+float3 CloudMeanDiscTransmission(float altitude, float sunY)
+{
+    const float radius = kLutGroundRadius + max(altitude, 2);
+    const float cut = clamp(-CloudSunDiscHorizonImmersion(altitude, sunY), -1.0, 1.0);
+    const float edge = asin(cut);
+    const float width = (1.570796327 - edge) * 0.5;
+    const float sunXZ = sqrt(saturate(1.0 - sunY * sunY));
+    float3 betaR, betaM, betaE, betaO;
+    Betas(betaR, betaM, betaE, betaO);
+    const float4 x = float4(-0.8611363116, -0.3399810436, 0.3399810436, 0.8611363116);
+    const float4 w = float4(0.3478548451, 0.6521451549, 0.6521451549, 0.3478548451);
+    float3 sum = 0;
+    float norm = 0;
+    [unroll] for (uint i = 0; i < 4; ++i)
+    {
+        const float angle = edge + width * (1 + x[i]);
+        const float y = sin(angle);
+        const float elevation = y * kCloudSunDiscRadius;
+        const float mu = sqrt(saturate(1 - elevation * elevation)) * sunY + elevation * sunXZ;
+        const float3 opticalDepth = TransmittanceLut.SampleLevel(LinearClamp, TransmittanceLutUv(radius, mu), 0).xyz;
+        const float3 transmission = exp(-betaR * opticalDepth.x - betaE * opticalDepth.y - betaO * opticalDepth.z);
+        // At immersion -1, use the limiting limb transmission for interpolation.
+        const float cz = cos(angle);
+        const float weight = w[i] * (width > 1e-6 ? cz * cz : 1);
+        sum += weight * transmission;
+        norm += weight;
+    }
+    return sum / max(norm, 1e-15);
+}
+
 // Cloud-local ambient light deliberately does not depend on Parameters.x (camera altitude).
 [numthreads(16, 1, 1)]
 void BuildCloudSkyAmbient(uint3 id : SV_DispatchThreadID)
 {
     const uint index = id.x;
+    if (id.y == 1)
+    {
+        const float sunY = clamp(SunDirection.y, -1.0, 1.0);
+        [branch] if (CloudSunDiscSunWeight(sunY) > 0)
+        {
+            const float immersion = lerp(-1.0, kCloudSunDiscFadeEnd, float(index) / (kCloudSunDiscCount - 1));
+            const float altitude = min(CloudSunDiscAltitude(immersion, sunY),
+                                       kLutAtmosphereRadius - kLutGroundRadius);
+            Output0[id.xy] = float4(CloudMeanDiscTransmission(altitude, sunY), 1);
+        }
+        else
+        {
+            Output0[id.xy] = 0;
+        }
+        return;
+    }
     if (index > kCloudSkyAltitudeCount)
     {
         return;

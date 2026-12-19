@@ -189,4 +189,46 @@ static const float4 kCloudSkyTaps[5] = { // xyz direction in the sun frame, w no
 static const uint kCloudSkyAltitudeCount = 15;
 static const float kCloudSkyAltitudes[kCloudSkyAltitudeCount] = {
     2, 250, 500, 1000, 2000, 3500, 5000, 7000, 9000, 12000, 16000, 23000, 34000, 55000, 100000};
+
+// Cloud ambient texture row 0 is the sky; row 1 stores the visible-solar-disc
+// mean transmission for one solar elevation (rebuilt as its elevation changes).
+static const uint kCloudSunDiscCount = 16;
+static const float kCloudSunDiscRadius = 0.00465;
+static const float kCloudSunDiscFadeEnd = 3.0;
+static const float kCloudSunDiscDuskEnd = -0.087155743; // -5 degrees
+static const float kCloudSunDiscDuskFull = -0.069756474; // -4 degrees
+
+float CloudSunDiscSunWeight(float sunY)
+{
+    return smoothstep(kCloudSunDiscDuskEnd, kCloudSunDiscDuskFull, sunY) *
+           (1 - smoothstep(0.0, kCloudSunDiscRadius, sunY));
+}
+
+float CloudSunDiscImmersionWeight(float immersion)
+{
+    // Match the fallback at first contact, including the tiny difference
+    // between the old area approximation and the fitted horizon coordinate.
+    return smoothstep(-1.0, -0.98, immersion) * (1 - smoothstep(1.0, kCloudSunDiscFadeEnd, immersion));
+}
+
+bool CloudSunDiscInAtmosphere(float altitude)
+{
+    return altitude >= 0 && altitude <= kLutAtmosphereRadius - kLutGroundRadius;
+}
+
+float CloudSunDiscHorizonImmersion(float altitude, float sunY)
+{
+    const float h = max(altitude, 0);
+    const float tangent = sqrt(h * (2 * kLutGroundRadius + h));
+    return (kLutGroundRadius * sunY + tangent * sqrt(saturate(1 - sunY * sunY))) /
+           ((kLutGroundRadius + h) * kCloudSunDiscRadius);
+}
+
+float CloudSunDiscAltitude(float immersion, float sunY)
+{
+    const float s = immersion * kCloudSunDiscRadius;
+    const float h = max(s * sqrt(saturate(1 - sunY * sunY)) - sunY * sqrt(saturate(1 - s * s)), 0);
+    const float c = sqrt(saturate(1 - h * h));
+    return kLutGroundRadius * h * h / max(c * (1 + c), 1e-6);
+}
 #endif
