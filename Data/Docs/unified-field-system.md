@@ -5,7 +5,7 @@
 | Path | Verified without the Windows engine | Not verified or not implemented |
 | --- | --- | --- |
 | Field Studio solids and graphs | CPU field evaluation, meshing, file round trips, and editor wiring for standard mesh placement | Native interaction and scene round trip for newly added paths |
-| Planet terrain | Finite same-resolution windows, fixed mixed-resolution Earth patch, transition seams, and regional hydraulic erosion | An orbit-to-ground planet, moving mixed-resolution cut, and production GPU residency |
+| Planet terrain | Finite same-resolution windows, fixed mixed-resolution Earth patch, a closed relief globe, transition seams, and regional hydraulic erosion | An orbit-to-ground planet, moving mixed-resolution cut, and production GPU residency |
 | Global optics | Real software Vulkan sky and depth-limited atmospheric shading, with reference checks | Native terrain/atmosphere/cloud composition and performance |
 | Sea level | CPU sea shell on the terrain grid and single-interface Fresnel/Snell/absorption reference | Scene water, trench depth, shadows, reflection and refraction integration |
 | GPU-enabled field paths | Isolated shader execution or source-level D3D12 integration, as described below | Native D3D12 launch, RTX 3050 frame time, memory use and long-run behavior |
@@ -654,3 +654,50 @@ water path in metres. Transmission applies the interface radiance factor
 once, then camera-side inscatter/transmittance is composed once. It does
 not accept a previously fogged scene pixel or assume screen-space depth
 can recover a transmitted path. The reference is not a scene draw pass.
+
+The standalone `PlanetWaterCompositeCS.hlsl` entry accepts an explicitly
+resolved query for each pixel. It matches the CPU directional optics on
+software Vulkan, leaves rejected pixels untouched, and applies absorption
+in metres and front media once. It does not generate the refracted receiver
+or reflection. In particular do not substitute the opaque pixel under
+the water for independently resolved directional radiance. It is not
+wired to RenderGraph, OIT, or live scene color.
+
+`tools/test_planet_water_d32.cpp` exercises this mistake explicitly.
+The fixture packs a real D32 render, then resolves independent analytic
+rays on the CPU and dispatches the compositor in a separate submission.
+The wrong screen sample selects the wrong floor material in 364 pixels.
+The host step is deliberate; this is not a continuous GPU-only path.
+
+### Closed Earth-like globe
+
+`PlanetClosedEarth` samples the same Earth relief from canonical signed
+cube coordinates. The chosen face has twice as many cells along each
+axis. Its four neighbours split just the shared edges on the same sample
+keys and use actual relief at each added vertex. All six faces form one
+closed surface. No second shell, overlap or skirt hides a seam. The
+largest permitted bake has 9,282 indexed vertices and 18,560 triangles;
+the expanded PBR vertex payload is about 2.55 MiB, not measured VRAM.
+A failed build retains the previous result.
+
+Field Studio's **Earth-like Globe (Fixed 2:1 LOD)** uses the existing
+asynchronous bake and ordinary Mesh placement/undo. It uniformly scales
+the generated mesh down to mean radius 4 so the whole model can be
+inspected and placed. It is not used as the scene's atmosphere, shape,
+or occlusion datum. `PlanetCubeFocus` is a shared hysteretic face selector;
+the fixed globe preset does not track the camera. The portable
+`PlanetRelativeMesh` adapter packs unique canonical positions in
+camera-relative metres for two exposures, or explicitly resets history
+when correspondence is unavailable. It refuses inadequate precision or
+budget rather than silently accepting degraded positions.
+
+This is distant terrain, not a ground surface or a smooth LOD handoff.
+Planar facets miss kilometres of relief at this scale. A separate
+high-resolution cut needs common topology/coverage, finer intermediate
+levels and a visually continuous replacement policy. Never use a
+sea-level sphere as a guaranteed opaque horizon bound for this mesh.
+The standalone D32 fixture includes 4,500 km and 400 km camera views of
+the same closed cohort and compares the software raster depth to double
+ray intersections against the uploaded triangles. Sampled coverage agreed
+on both sides of the seam. It does not measure error relative to the
+continuous terrain, or validate a live camera path through moving LODs.
