@@ -576,6 +576,7 @@ if exist "$(ProjectDir)External\NRD\dll\x64\*.dll" copy /Y "$(ProjectDir)Externa
     <ClCompile Include="source\science\matter\phasecurve.cpp" />
     <ClCompile Include="source\science\matter\gasfield.cpp" />
     <ClCompile Include="source\rendering\gasvolumetexture.cpp" />
+    <ClCompile Include="source\rendering\field\fieldmeshgpupipeline.cpp" />
     <ClCompile Include="source\science\presentation\mattersurface.cpp" />
     <ClCompile Include="source\science\matter\substances.cpp" />
     <ClCompile Include="source\science\chemistry\matterreactions.cpp" />
@@ -705,6 +706,7 @@ if exist "$(ProjectDir)External\NRD\dll\x64\*.dll" copy /Y "$(ProjectDir)Externa
     <ClInclude Include="source\science\matter\phasecurve.h" />
     <ClInclude Include="source\science\matter\gasfield.h" />
     <ClInclude Include="source\rendering\gasvolumetexture.h" />
+    <ClInclude Include="source\rendering\field\fieldmeshgpupipeline.h" />
     <ClInclude Include="source\science\presentation\mattersurface.h" />
     <ClInclude Include="source\science\chemistry\matterreactions.h" />
     <ClInclude Include="source\science\matter\substances.h" />
