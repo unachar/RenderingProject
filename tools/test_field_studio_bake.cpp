@@ -15,7 +15,7 @@ int main()
     std::set<std::string> labels;
     FieldSurface::Mesh mesh;
     for (auto mode : {S::Planet::Off,S::Planet::Baked,S::Planet::Thermal,S::Planet::Hydraulic,S::Planet::AdaptiveAsteroid,
-                      S::Planet::AdaptiveEarthWindow})
+                      S::Planet::AdaptiveEarthWindow,S::Planet::ClosedEarthGlobe})
     {
         Require(labels.emplace(S::Label(mode,recipe.Shape)).second);
         Require(S::Build(mode,recipe,mesh)==FieldSurface::Status::Ok);
@@ -35,8 +35,24 @@ int main()
                 Require(std::hypot(p.x,p.y+radialDatum,p.z) > radialDatum);
             }
         }
+        if (mode==S::Planet::ClosedEarthGlobe)
+        {
+            constexpr unsigned n=16;
+            Require(mesh.indices.size()/3==18*n*n+4*n);
+            Require(mesh.vertices.size()==9*n*n+2*n+2);
+            double minRadius=100, maxRadius=0;
+            for (const auto& v: mesh.vertices)
+            {
+                const double radius=std::hypot(v.position.x,v.position.y,v.position.z);
+                minRadius=(std::min)(minRadius,radius);
+                maxRadius=(std::max)(maxRadius,radius);
+            }
+            // Scene-size model, centered on the placement anchor. Real
+            // relative radial heights are retained with uniform scaling.
+            Require(minRadius>3.98 && minRadius<4 && maxRadius>4 && maxRadius<4.02);
+        }
     }
     const auto saved=mesh.indices.size();
     Require(S::Build(static_cast<S::Planet>(9),recipe,mesh)==FieldSurface::Status::InvalidGrid && mesh.indices.size()==saved);
-    std::printf("Field Studio bake routes: %u checks, all 6 modes use real geometry.\n", checks);
+    std::printf("Field Studio bake routes: %u checks, all 7 modes use real geometry.\n", checks);
 }

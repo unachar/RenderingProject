@@ -41,6 +41,8 @@ done
 
 #include "aerial_fixture.inc"
 #include "rendering/field/planetadaptiveearthwindow.h"
+#include "rendering/field/planetclosedearth.h"
+#include "rendering/field/planetrelativemesh.h"
 #include <bit>
 
 namespace D32Aerial
@@ -702,6 +704,91 @@ namespace D32Aerial
                     "(%u/%u on coarse/fine sides near seam), %u edge/coverage differences; max D32 delta %.8g m\n",
                     ocean?"seabed":"land",draw.size()/3,minAltitude,maxAltitude,sampled,xLeft,xRight,holes,maxDifference);
     }
+
+    // Real closed cohort, not another proxy drawn over a separate patch.
+    // Orbit checks the silhouette. A closer oblique view points straight
+    // at the boundary between +X and the refined -Z face.
+    void ClosedGlobe(Raster& gpu,double altitude,bool orbit)
+    {
+        namespace Globe=UnifiedField::PlanetClosedEarth;
+        Globe::Result result;
+        Require(Globe::Build(result)==Globe::Status::Ok,"Closed Earth generation failed");
+        const auto& m=result.mesh;
+        const auto centre=result.sceneCentre;
+        const D3 center{centre.x,centre.y,centre.z};
+        const D3 out=Unit({1,.073,-1});
+        const auto radius=G::EarthSurfaceWindow.radius;
+        const auto scale=G::MetresPerSceneUnit;
+        const D3 eyeLocal=Mul(out,(radius+altitude)/scale), eye=Add(center,eyeLocal);
+        auto c=A::Camera(altitude,Mul(out,-1),{0,1,0},Width,Height);
+        Require(G::BuildOpticalFrame({eye[0],eye[1],eye[2]},100000,1,c.frame)==A::Status::Ok,
+                "Could not build geocentric globe camera frame");
+        c.upTanY[3]=orbit?.90f:.49f;
+        c.rightTanX[3]=c.upTanY[3]*float(Width)/float(Height);
+        c.depth[0]=orbit?1.0f:.08f;
+        c.forwardMax[3]=5000;
+        namespace F=UnifiedField::PlanetFrame;
+        namespace Relative=UnifiedField::PlanetRelativeMesh;
+        F::Frame frame;
+        F::Position eyePosition, centrePosition;
+        Require(G::EncodeScenePosition({eye[0],eye[1],eye[2]},eyePosition) &&
+                G::EncodeScenePosition(centre,centrePosition) &&
+                frame.Init(G::SceneLattice,eyePosition.key,eyePosition)==F::Status::Ok,
+                "Could not encode the large-world globe camera");
+        std::vector<Relative::Vertex> packed;
+        Require(Relative::PackPreviewVertices(frame,centrePosition,m.vertices,8.,Relative::History::Reset,packed)
+                    ==Relative::Status::Ok,
+                "Closed globe camera-relative batch missed its 8 m float step budget");
+        std::vector<Vertex> draw;
+        A::Triangles tris;
+        draw.reserve(m.indices.size()); tris.reserve(m.indices.size()/3);
+        for(size_t i=0;i<m.indices.size();i+=3)
+        {
+            std::array<D3,3> tri{};
+            for(unsigned j=0;j<3;++j)
+            {
+                const auto& p=packed.at(m.indices.at(i+j)).current;
+                const auto f=Pack({p.x/scale,p.y/scale,p.z/scale},0);
+                tri[j]=AsD3(f);
+                draw.push_back({f,{.16f,.085f,.042f,1.0f}});
+            }
+            tris.push_back({tri[0],tri[1],tri[2]});
+        }
+        gpu.Render(c,draw);
+        if(orbit) CheckGpuPack(gpu);
+        unsigned opaque=0, sky=0, missed=0, extra=0, coarseSide=0, refinedSide=0;
+        double maxDelta=0.0, maxRelative=0.0;
+        for(uint32_t y=1;y<Height;y+=2)
+            for(uint32_t x=1;x<Width;x+=2)
+            {
+                const double actual=gpu.Depth()[y*Width+x];
+                const auto ray=A::Direction(c,x,y);
+                const auto hit=A::Trace({},ray,tris,1);
+                if(!hit.style)
+                {
+                    ++sky;
+                    if(actual>0) ++extra;
+                    continue;
+                }
+                ++opaque;
+                if(actual<=0) {++missed; continue;}
+                const double raster=c.depth[0]/actual/Dot(ray,AsD3(c.forwardMax));
+                maxDelta=(std::max)(maxDelta,std::abs(raster-hit.nearest)*scale);
+                maxRelative=(std::max)(maxRelative,std::abs(raster/hit.nearest-1.0));
+                const auto local=Add(eyeLocal,Mul(ray,hit.nearest));
+                (local[0]>-local[2]?coarseSide:refinedSide)++;
+            }
+        // Raster subpixel quantization can shift the interpolation along
+        // a grazing, planet-distance facet. Keep coverage exact and cap
+        // both the metre and the relative error against uploaded triangles.
+        Require(opaque>200 && coarseSide>60 && refinedSide>60 && (!orbit || sky>400) &&
+                maxDelta<(orbit?60.0:12.0) && maxRelative<2e-5 && missed==0 && extra==0,
+                "Closed globe raster coverage/depth diverged: "+std::to_string(opaque)+"/"+std::to_string(sky)+
+                " missed="+std::to_string(missed)+" extra="+std::to_string(extra)+" max m="+std::to_string(maxDelta));
+        std::printf("Actual D32 closed globe at %.0f km: %u opaque/%u sky sampled pixels, %u/%u on both sides, "
+                    "0 holes/extra pixels, max uploaded-geometry depth delta %.8g m\n",
+                    altitude/1000,opaque,sky,coarseSide,refinedSide,maxDelta);
+    }
 }
 
 int main()
@@ -717,6 +804,8 @@ int main()
         using Orientation=UnifiedField::PlanetAdaptiveEarthWindow::Orientation;
         D32Aerial::Earth(gpu,path,Orientation::PositiveY);
         D32Aerial::Earth(gpu,path,Orientation::NegativeZ);
+        D32Aerial::ClosedGlobe(gpu,4500000,true);
+        D32Aerial::ClosedGlobe(gpu,400000,false);
     }
     catch(const std::exception& e) {std::fprintf(stderr,"%s\n",e.what());return 1;}
 }

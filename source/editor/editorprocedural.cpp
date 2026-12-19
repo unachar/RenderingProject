@@ -630,7 +630,7 @@ void ImGuiManager::DrawProceduralWindow()
                 }
                 catch (const std::exception&)
                 {
-                    status = planetPatch != PlanetBake::Off ? "固定地形パッチの生成に失敗しました。"
+                        status = planetPatch != PlanetBake::Off ? "固定地形の生成に失敗しました。"
                                                             : "表面の生成に失敗しました。解像度を下げて再試行してください。";
                 }
             }
@@ -666,6 +666,9 @@ void ImGuiManager::DrawProceduralWindow()
                 constexpr auto earth = PlanetBake::AdaptiveEarthWindow;
                 if (ImGui::Selectable(BakeModes::Label(earth, draft.Shape), planetPatch == earth))
                     planetPatch = earth;
+                constexpr auto globe = PlanetBake::ClosedEarthGlobe;
+                if (ImGui::Selectable(BakeModes::Label(globe, draft.Shape), planetPatch == globe))
+                    planetPatch = globe;
                 ImGui::EndCombo();
             }
             if (planetPatch == PlanetBake::AdaptiveAsteroid)
@@ -674,6 +677,9 @@ void ImGuiManager::DrawProceduralWindow()
             else if (planetPatch == PlanetBake::AdaptiveEarthWindow)
                 ImGui::TextWrapped("地球地形の約41×25 kmを切り出し、2種類の細かさを一枚につなぎます。"
                                    "外周は開放されています。カメラ追従や地球全体の生成は行いません。");
+            else if (planetPatch == PlanetBake::ClosedEarthGlobe)
+                ImGui::TextWrapped("全球の起伏を生成し、一面だけ細かくした閉じたメッシュを作ります。"
+                                   "配置位置を中心とする半径4の縮尺模型です。動的LODや惑星大気は付きません。");
             else if (planetPatch != PlanetBake::Off)
             {
                 ImGui::TextWrapped("同じ解像度の地形2チャンクを縮小して配置します。惑星全体やLODの切り替えは含みません。");
@@ -719,11 +725,12 @@ void ImGuiManager::DrawProceduralWindow()
             ImGui::SetItemTooltip("倍率・回転・等値面と解像度を保存します。既存ファイルは上書きしません。");
             ImGui::EndDisabled();
 
-            const bool earthWhilePlaying = planetPatch == PlanetBake::AdaptiveEarthWindow && ProjectManager::IsPlaying();
+            const bool fixedEarth = BakeModes::IsFixedEarth(planetPatch);
+            const bool earthWhilePlaying = fixedEarth && ProjectManager::IsPlaying();
             ImGui::BeginDisabled(gpuRevision != 0 || earthWhilePlaying);
             if (ImGui::Button("表面を生成 (CPU)"))
             {
-                if (planetPatch != PlanetBake::AdaptiveEarthWindow)
+                if (!fixedEarth)
                     baked = {};
                 try
                 {
@@ -779,7 +786,7 @@ void ImGuiManager::DrawProceduralWindow()
                 ImGui::TextDisabled("追加時に描画用メッシュをメインスレッドで転送します。");
                 const bool validPosition = std::isfinite(placement[0]) && std::isfinite(placement[1]) &&
                                            std::isfinite(placement[2]);
-                const bool earthBusy = planetPatch == PlanetBake::AdaptiveEarthWindow && job.valid();
+                const bool earthBusy = fixedEarth && job.valid();
                 ImGui::BeginDisabled(!validPosition || earthWhilePlaying || earthBusy);
                 if (ImGui::Button("シーンにメッシュを追加") && validPosition)
                 {
