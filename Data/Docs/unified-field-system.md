@@ -456,7 +456,7 @@ field and transform. It does not place an entity automatically.
 Source-level hookups and portable/mock tests are verified;
 the Windows device, final mesh appearance and timing still need testing.
 
-**Planet Patch (Hydraulic Baked)** is a separate fixed +X terrain sample.
+**Planet Patch (Hydraulic Erosion)** is a separate fixed +X terrain sample.
 Both adjacent tiles and their normal probes use one regional cache.
 Droplets erode and deposit sediment on a 512 m chart with fixed limits.
 This demonstrates regional hydraulic erosion, not independent per-tile
