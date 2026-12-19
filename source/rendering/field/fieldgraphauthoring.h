@@ -28,6 +28,15 @@ namespace UnifiedField::FieldGraphAuthoring
 
     enum class EditStatus { Applied, Unchanged, MissingNode, InvalidSlot, Cycle };
 
+    struct DraftSnapshot
+    {
+        std::array<Node, Graph::MaxProgramNodes> nodes{};
+        std::size_t count = 0;
+        NodeId output = NoNode;
+    };
+
+    class History;
+
     class Draft
     {
       public:
@@ -153,7 +162,72 @@ namespace UnifiedField::FieldGraphAuthoring
             return Graph::Compile(Nodes(), m_Output, result);
         }
 
+        DraftSnapshot Capture() const noexcept { return {m_Nodes, m_Size, m_Output}; }
+
+        // Unlike Compile, validate every present node and link, even if unused.
+        // Missing links and an unselected output are normal, serializable drafts.
+        static Graph::CompileResult ValidateSnapshot(const DraftSnapshot& snapshot) noexcept
+        {
+            using Status = Graph::CompileStatus;
+            if (snapshot.count > Graph::MaxProgramNodes)
+                return {Status::ProgramLimit, snapshot.output};
+            Draft probe;
+            probe.m_Size = snapshot.count;
+            probe.m_Nodes = snapshot.nodes;
+            for (std::size_t i = 0; i < probe.m_Size; ++i)
+            {
+                const auto& node = probe.m_Nodes[i];
+                if (node.id == 0 || node.id > MaxCanvasNodeId)
+                    return {Status::InvalidId, node.id};
+                if (probe.Index(node.id) != i)
+                    return {Status::DuplicateId, node.id};
+                Graph::PackedNode packed;
+                const auto status = Graph::Detail::Pack(node, packed);
+                if (status != Status::Ok)
+                    return {status, node.id};
+            }
+            if (snapshot.output != NoNode && probe.Index(snapshot.output) == probe.m_Size)
+                return {Status::MissingOutput, snapshot.output};
+            for (std::size_t i = 0; i < probe.m_Size; ++i)
+            {
+                const auto& node = probe.m_Nodes[i];
+                for (const NodeId input : {node.first, node.second})
+                {
+                    if (input == NoNode)
+                        continue;
+                    const auto source = probe.Index(input);
+                    if (source == probe.m_Size)
+                        return {Status::MissingInput, node.id, input};
+                    if (probe.DependsOn(source, i))
+                        return {Status::Cycle, node.id, input};
+                }
+            }
+            return {};
+        }
+
+        [[nodiscard]] Graph::CompileResult Replace(const DraftSnapshot& snapshot) noexcept
+        {
+            const auto check = ValidateSnapshot(snapshot);
+            if (check.Succeeded())
+                RestoreCaptured(snapshot);
+            return check;
+        }
+
       private:
+        friend class History;
+
+        // Undo can restore a trusted, temporarily invalid parameter edit.
+        // All data coming from files uses Replace rather than this entry point.
+        void RestoreCaptured(const DraftSnapshot& snapshot) noexcept
+        {
+            m_Nodes = snapshot.nodes;
+            m_Size = snapshot.count;
+            m_Output = snapshot.output;
+            for (const auto& node : Nodes())
+                m_NextId = (std::max)(m_NextId, node.id + 1);
+            ++m_Revision; // Never restore old revision numbers or reuse removed IDs.
+        }
+
         std::size_t Index(NodeId id) const noexcept
         {
             for (std::size_t i = 0; i < m_Size; ++i)
@@ -207,6 +281,12 @@ namespace UnifiedField::FieldGraphAuthoring
         bool operator==(const BakeSettings&) const = default;
     };
 
+    inline bool ValidBakeSettings(const BakeSettings& settings) noexcept
+    {
+        return settings.cells >= MinCells && settings.cells <= MaxCells &&
+               settings.halfExtent >= MinHalfExtent && settings.halfExtent <= MaxHalfExtent;
+    }
+
     // No scene pointer or mutable draft is owned by a queued worker.
     struct BakeTicket
     {
@@ -231,8 +311,7 @@ namespace UnifiedField::FieldGraphAuthoring
     {
         if (program.Nodes().empty())
             return {BakeStatus::InvalidProgram, {}};
-        if (settings.cells < MinCells || settings.cells > MaxCells ||
-            !(settings.halfExtent >= MinHalfExtent && settings.halfExtent <= MaxHalfExtent))
+        if (!ValidBakeSettings(settings))
             return {BakeStatus::InvalidSettings, {}};
 
         const double h = settings.halfExtent;
