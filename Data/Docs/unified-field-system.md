@@ -345,3 +345,13 @@ field. The preview uses one background worker, keeps the last useful image
 visible during a new bake, and supports separate display exposure and opacity
 without reevaluating the field. It is an authoring view, not a scene volume or
 a real-time fog pass.
+
+### CPU shadow and occlusion reference
+
+The field lighting reference measures equal-area rectangle visibility and
+cosine-weighted finite-radius ambient occlusion with certified signed fields.
+It does not evaluate a BRDF or supply final irradiance. Rays with invalid
+samples, insufficient evaluation budget, or unresolved intersections do not
+publish an occlusion value. Using this reference does not turn on shadows or
+AO in the DX12 renderer. Run `python3 tools/test_unified_field_cpu.py field_lighting`
+for the analytic sphere penumbra, roof occlusion and budget cases.
