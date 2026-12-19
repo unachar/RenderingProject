@@ -1,6 +1,7 @@
 #pragma once
 
 #include "planeterosion.h"
+#include "planethydraulic.h"
 #include "planetfield.h"
 #include "planetrelief.h"
 
@@ -48,6 +49,16 @@ namespace UnifiedField::PlanetPatchErosion
 
     class Cache
     {
+        struct Raw
+        {
+            double scale;
+            std::uint32_t seed;
+            double operator()(std::int64_t u, std::int64_t v) const
+            {
+                return PlanetRelief::EarthLike({1.0,static_cast<double>(u)*scale,static_cast<double>(v)*scale},seed);
+            }
+        };
+
       public:
         // Immutable after baking; independent tiles must share chart, erosion
         // settings and the same boundary lattice keys. Their requested sample
@@ -66,30 +77,13 @@ namespace UnifiedField::PlanetPatchErosion
                 return Status::LimitExceeded;
 
             const double scale = chart.spacingMetres / chart.referenceRadiusMetres;
-            // These limits keep explicit chart keys exactly representable and
-            // keep both query and original sampling divisions well conditioned.
-            constexpr std::int64_t keyLimit = std::int64_t{1} << 42;
-            if (!(scale >= 0x1p-42 && scale <= 1.0) ||
-                tile.firstU < -keyLimit || tile.firstU > keyLimit ||
-                tile.firstV < -keyLimit || tile.firstV > keyLimit)
-                return Status::InvalidRequest;
             const std::int64_t halo = settings.rate > 0.0 ? settings.iterations : 0u;
-            const auto inFace = [scale, halo](std::int64_t first, std::uint32_t samples)
-            {
-                return static_cast<double>(first - halo) * scale >= -1.0 &&
-                       static_cast<double>(first + (samples - 1u) + halo) * scale <= 1.0;
-            };
-            if (!inFace(tile.firstU, tile.samplesU) || !inFace(tile.firstV, tile.samplesV))
+            if (!FitsChart(tile,scale,halo))
                 return Status::InvalidRequest;
 
             PlanetErosion::Result eroded;
             const PlanetErosion::Patch patch{tile.firstU, tile.firstV, tile.samplesU, tile.samplesV, chart.spacingMetres};
-            const auto raw = [scale, seed = chart.seed](std::int64_t keyU, std::int64_t keyV)
-            {
-                return PlanetRelief::EarthLike({1.0, static_cast<double>(keyU) * scale,
-                                              static_cast<double>(keyV) * scale}, seed);
-            };
-            switch (PlanetErosion::Thermal(patch, settings, raw, eroded))
+            switch (PlanetErosion::Thermal(patch, settings, Raw{scale,chart.seed}, eroded))
             {
             case PlanetErosion::Status::Ok:
                 break;
@@ -104,11 +98,38 @@ namespace UnifiedField::PlanetPatchErosion
             // bound explicitly against floating-point roundoff at its limits.
             for (double& height : eroded.heightsMetres)
                 height = std::clamp(height, PlanetRelief::MinHeightMetres, PlanetRelief::MaxHeightMetres);
-            tile_ = tile;
-            scale_ = scale;
-            seed_ = chart.seed;
-            material_ = chart.material;
-            heights_ = std::move(eroded.heightsMetres);
+            Install(chart,tile,scale,std::move(eroded.heightsMetres),false);
+            return Status::Ok;
+        }
+
+        // The region is the canonical shared unit, not an individual mesh
+        // tile. Reuse this cache for every corner and normal under coverage.
+        Status BuildHydraulic(const Chart& chart, const Tile& region, const PlanetHydraulic::Settings& settings)
+        {
+            if (region.samplesU < 2 || region.samplesV < 2 ||
+                !std::isfinite(chart.referenceRadiusMetres) || !(chart.referenceRadiusMetres > 0) ||
+                !std::isfinite(chart.spacingMetres) || !(chart.spacingMetres > 0))
+                return Status::InvalidRequest;
+            if (region.samplesU > PlanetHydraulic::MaxPaddedAxis || region.samplesV > PlanetHydraulic::MaxPaddedAxis ||
+                settings.lifetime > PlanetHydraulic::MaxLifetime)
+                return Status::LimitExceeded;
+            const auto halo = PlanetHydraulic::Halo(settings);
+            const double scale = chart.spacingMetres / chart.referenceRadiusMetres;
+            if (!FitsChart(region,scale,halo))
+                return Status::InvalidRequest;
+            PlanetHydraulic::Result eroded;
+            const PlanetErosion::Patch patch{region.firstU,region.firstV,region.samplesU,region.samplesV,
+                                             chart.spacingMetres};
+            switch (PlanetHydraulic::Bake(patch,settings,chart.seed,Raw{scale,chart.seed},eroded))
+            {
+            case PlanetHydraulic::Status::Ok: break;
+            case PlanetHydraulic::Status::InvalidInput: return Status::InvalidRequest;
+            case PlanetHydraulic::Status::InvalidSample: return Status::InvalidSample;
+            case PlanetHydraulic::Status::LimitExceeded: return Status::LimitExceeded;
+            }
+            // Apply sampled displacement to the canonical analytic relief.
+            // Zero erosion therefore does not resample or change that relief.
+            Install(chart,region,scale,std::move(eroded.deltaMetres),true);
             return Status::Ok;
         }
 
@@ -134,7 +155,14 @@ namespace UnifiedField::PlanetPatchErosion
             const std::size_t b = a + tile_.samplesU;
             const double top = Interpolate(heights_[a], heights_[a + 1], across.fraction);
             const double bottom = Interpolate(heights_[b], heights_[b + 1], across.fraction);
-            out = {Interpolate(top, bottom, down.fraction), material_};
+            double height = Interpolate(top, bottom, down.fraction);
+            if (delta_)
+            {
+                const auto raw = PlanetRelief::EarthLike(direction,seed);
+                height = height == 0.0 ? raw :
+                    std::clamp(raw + height,PlanetRelief::MinHeightMetres,PlanetRelief::MaxHeightMetres);
+            }
+            out = {height, material_};
             return Status::Ok;
         }
 
@@ -149,6 +177,31 @@ namespace UnifiedField::PlanetPatchErosion
         }
 
       private:
+        static bool FitsChart(const Tile& tile, double scale, std::int64_t halo) noexcept
+        {
+            constexpr std::int64_t keyLimit = std::int64_t{1} << 42;
+            if (!(scale >= 0x1p-42 && scale <= 1.0) ||
+                tile.firstU < -keyLimit || tile.firstU > keyLimit ||
+                tile.firstV < -keyLimit || tile.firstV > keyLimit)
+                return false;
+            const auto inFace = [scale,halo](std::int64_t first, std::uint32_t samples)
+            {
+                return static_cast<double>(first - halo) * scale >= -1.0 &&
+                       static_cast<double>(first + (samples - 1u) + halo) * scale <= 1.0;
+            };
+            return inFace(tile.firstU,tile.samplesU) && inFace(tile.firstV,tile.samplesV);
+        }
+
+        void Install(const Chart& chart, const Tile& tile, double scale, std::vector<double> values, bool delta) noexcept
+        {
+            tile_ = tile;
+            scale_ = scale;
+            seed_ = chart.seed;
+            material_ = chart.material;
+            heights_ = std::move(values);
+            delta_ = delta;
+        }
+
         struct AxisSample
         {
             std::size_t localCell = 0;
@@ -201,5 +254,6 @@ namespace UnifiedField::PlanetPatchErosion
         double scale_ = 0.0;
         std::uint32_t seed_ = 0u, material_ = 0u;
         std::vector<double> heights_;
+        bool delta_ = false;
     };
 }

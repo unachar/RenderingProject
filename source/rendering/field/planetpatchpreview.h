@@ -12,6 +12,7 @@ namespace UnifiedField::PlanetPatchPreview
 {
     inline constexpr char Name[] = "Planet Patch (Baked)";
     inline constexpr char ThermalName[] = "Planet Patch (Thermal Erosion)";
+    inline constexpr char HydraulicName[] = "Planet Patch (Hydraulic Erosion)";
     inline constexpr double MetresPerWorldUnit = 4096.0;
 
     namespace Detail
@@ -76,6 +77,13 @@ namespace UnifiedField::PlanetPatchPreview
         inline constexpr PlanetErosion::Settings ThermalSettings{
             PlanetErosion::MaxIterations, 0.006, 0.225, PlanetErosion::Boundary::Halo};
 
+        // A fixed, finer chart is shared by both tiles and their normal probes.
+        // The droplet solver is a bounded regional approximation, not drainage
+        // simulation across cube faces or an independently solved tile LOD.
+        inline constexpr PlanetPatchErosion::Chart HydraulicChart{Radius, 512.0, Seed, 0};
+        inline constexpr PlanetPatchErosion::Tile HydraulicTile{-36, -20, 73, 41};
+        inline constexpr PlanetHydraulic::Settings HydraulicSettings{};
+
         template<class HeightSampler>
         [[nodiscard]] FieldSurface::Status BuildPair(FieldSurface::Mesh& out, const HeightSampler& height)
         {
@@ -134,5 +142,20 @@ namespace UnifiedField::PlanetPatchPreview
         if (status != CacheStatus::Ok)
             return Status::InvalidSample;
         return Detail::BuildPair(out, heights);
+    }
+
+    [[nodiscard]] inline FieldSurface::Status BuildHydraulic(FieldSurface::Mesh& out)
+    {
+        using Status = FieldSurface::Status;
+        using CacheStatus = PlanetPatchErosion::Status;
+        PlanetPatchErosion::Cache heights;
+        const auto status = heights.BuildHydraulic(Detail::HydraulicChart,Detail::HydraulicTile,Detail::HydraulicSettings);
+        if (status != CacheStatus::Ok)
+            return status == CacheStatus::LimitExceeded ? Status::LimitExceeded : Status::InvalidSample;
+        FieldSurface::Mesh result;
+        const auto built = Detail::BuildPair(result,heights);
+        if (built == Status::Ok)
+            out = std::move(result);
+        return built;
     }
 }
