@@ -244,3 +244,38 @@ These tests exercise geometry and data lifetimes. Some use ECS, file APIs or
 graphics upload doubles and do not verify the native editor. The volume-ray
 adapter skips only spans certified by the caller to contain neither extinction
 nor emission. A zero-density sample by itself is not an empty-space certificate.
+
+**Planet Patch (Thermal Erosion)** applies the halo-based erosion cache to the
+same neighboring baked patch area. It is an opt-in, intentionally strong
+example of downhill transport, not a water or weathering simulation. The
+ordinary Baked mode does not use this cache. **Procedural Cave** and **Floating
+Island** are closed meshes for authoring with the existing recipe format.
+
+The adaptive CPU extractor takes a complete cut of a finite integer box,
+checks its shared faces and quadtree/octree-style 2:1 boundaries before field
+sampling, and extracts a closed mesh with exact integer node and edge keys.
+The checked reference requires the isosurface to stay away from the box's
+outer faces. It does not replace the resident terrain streamer. PlanetFrame
+provides a CPU coordinate/floating-origin reference with explicit precision
+failure before making a render float; it does not move the game camera.
+
+The field graph compiler assigns a bounded program of up to 32 reachable
+operations with the same 48-byte node ABI used by the HLSL evaluator. It can
+produce a usable program or report validation errors without replacing the
+last good program. The portable test checks the wire layout, evaluation
+order and primitive semantics; full graph authoring and draw integration are
+separate milestones.
+
+To compile the portable shader references and their parity fixtures, put an
+official DXC on PATH or set `DXC` to its executable location:
+
+```sh
+python3 tools/test_unified_field_hlsl.py
+python3 tools/test_unified_field_mesh_classify.py
+python3 tools/test_field_volume_shader.py
+```
+
+The shader tests compile dynamic resource accesses and check fixed-value DXIL
+results against the CPU contract. They do not dispatch on a device. The mesh
+classifier counts allocation candidates; its upper bound is not the draw
+count, particularly for zero-valued samples.
