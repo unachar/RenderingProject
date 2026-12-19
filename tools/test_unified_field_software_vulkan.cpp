@@ -27,6 +27,8 @@ args=(-spirv -fspv-target-env=vulkan1.2 -fvk-use-dx-layout -fvk-t-shift 1 0 -T c
 "$compiler" "${args[@]}" -fvk-u-shift 4 0 -E EvaluateMain -I "$hlsl" eval.hlsl -Fo eval.spv
 "$compiler" "${args[@]}" -Gis -fvk-u-shift 4 0 -E EvaluateVolume -I "$hlsl" \
   "$root/tools/unified_field_volume_software_test.hlsl" -Fo volume.spv
+"$compiler" "${args[@]}" -Gis -fvk-u-shift 4 0 -E EvaluateAmbient -I "$hlsl" \
+  "$root/tools/unified_field_ao_software_test.hlsl" -Fo ambient.spv
 "$compiler" "${args[@]}" -fvk-u-shift 2 0 -E main "$hlsl/UnifiedFieldMeshClassifyCS.hlsl" -Fo classify.spv
 "$compiler" "${args[@]}" -fvk-u-shift 4 0 -E ValidateReservations "$hlsl/UnifiedFieldMeshEmitCS.hlsl" -Fo validate.spv
 "$compiler" "${args[@]}" -fvk-u-shift 4 0 -E ValidateReservations -D UNIFIED_FIELD_MESH_VALIDATE_WAVE_OPS=1 \
@@ -45,6 +47,7 @@ compact="$hlsl/UnifiedFieldMeshCompactCS.hlsl"
 */
 #include <vulkan/vulkan.h>
 #include "rendering/field/fieldcore.h"
+#include "rendering/field/fieldlighting.h"
 #include "rendering/field/fieldshapes.h"
 #include "rendering/field/fieldsurface.h"
 #include "rendering/field/volumeoptics.h"
@@ -911,6 +914,128 @@ void EvaluateVolume(Harness& h) {
                 2 * rays.size(), rejected, maxRelative[0], maxRelative[1], maxRelative[2]);
 }
 
+struct AmbientQuery {
+    F4 positionRadius, normalOffset, lowerTolerance, upperError;
+    U4 programBudget;
+    float authoredAO;
+    uint32_t rays, evaluationBudget, padding;
+};
+struct AmbientResult { float materialAO; uint32_t status, evaluations, completedRays; };
+static_assert(sizeof(AmbientQuery) == 96 && sizeof(AmbientResult) == 16,
+              "AO HLSL fixture query/result must match the bound scalar buffer layout");
+
+void EvaluateAmbient(Harness& h) {
+    namespace C = UnifiedField::FieldLighting;
+    namespace T = UnifiedField::FieldTrace;
+    using UnifiedField::FieldKind;
+    using UnifiedField::DistanceQuality;
+    using UnifiedField::Sample;
+    const auto pipeline = h.Compile("ambient.spv", "EvaluateAmbient");
+    // Only axis-aligned planes and a small local box are covered in this proof
+    // fixture. Each binary32 plane operation reduces to an axis subtraction
+    // from a representable anchor. Unit-axis normalization is exact. Local
+    // ray multiplication, addition and plane subtraction are bounded by the
+    // absolute allowance below across [-8,8] and ray distances up to four.
+    constexpr float Allowance = 8e-6f;
+    const std::vector<Node> nodes{
+        {{0,2,0,0},{0,-1,0,0},{4,0,0,0}},   // roof y=2 (solid above)
+        {{0,0,0,0},{0,1,0,0},{4,0,0,0}},    // ground y=0 (solid below)
+        {{0,1,0,0},{0,1,0,0},{4,0,0,0}},    // receiver starts inside
+        {{0,0,0,0},{0,0,0,0},{127,0,0,0}},  // malformed field program
+        {{0,.5f,0,0},{0,-1,0,0},{4,0,0,0}}, // closer roof
+    };
+    constexpr uint32_t Resolved = 0, Invalid = 2, Unresolved = 3;
+    struct Case { AmbientQuery query; uint32_t status; double visibility; };
+    const auto base = [](uint32_t first, float distance, float authored, uint32_t rays = 64u) {
+        return AmbientQuery{{0,0,0,distance}, {0,1,0,1.f/256.f}, {-8,-8,-8,.0002f}, {8,8,8,Allowance},
+                            {first,1,256,0}, authored, rays, 16385, 0};
+    };
+    std::vector<Case> cases{
+        {base(0,4.f,.91f),Resolved,.25},
+        {base(0,4.f,.125f),Resolved,.25},
+        {base(0,1.f,.72f),Resolved,1.f},
+        {base(1,4.f,.8f),Resolved,1.f},
+        {base(2,4.f,.73f),Unresolved,0.},
+        {base(3,4.f,.74f),Invalid,0.},
+        {base(4,2.f,.87f),Resolved,.0625}
+    };
+    auto few = base(0,4.f,.81f);
+    few.evaluationBudget = 120;
+    cases.push_back({few,Unresolved,0.});
+    auto offset = base(0,4.f,.81f);
+    offset.normalOffset[3] = offset.lowerTolerance[3] * .5f;
+    cases.push_back({offset,Invalid,0.});
+    auto bounds = base(0,4.f,.83f);
+    bounds.lowerTolerance[0] = -.1f;
+    bounds.upperError[0] = .1f;
+    cases.push_back({bounds,Invalid,0.});
+    cases.push_back({base(0,4.f,.84f,65),Invalid,0.});
+    auto error = base(0,4.f,.86f);
+    error.upperError[3] = -Allowance;
+    cases.push_back({error,Invalid,0.});
+    for (uint32_t i = 0; i < 12; ++i)
+    {
+        const float authored = .29f + .043f * i;
+        cases.push_back({base(i % 2, (i % 3) ? 4.f : 1.f, authored, 32u),
+                         Resolved, (i % 2 == 0 && i % 3) ? .25 : 1.});
+    }
+    Buffer constants, shapes, inputs, output;
+    const uint32_t groups = (static_cast<uint32_t>(cases.size())+15u)/16u + 1u;
+    h.Alloc(constants, sizeof(U4));
+    h.Alloc(shapes, nodes.size()*sizeof(Node));
+    h.Alloc(inputs, cases.size()*sizeof(AmbientQuery));
+    h.Alloc(output, groups*16u*sizeof(AmbientResult));
+    *constants.As<U4>() = {static_cast<uint32_t>(cases.size()),0,0,0};
+    std::memcpy(shapes.data,nodes.data(),shapes.size);
+    h.Bind(0,constants); h.Bind(1,shapes); h.Bind(2,inputs); h.Bind(4,output);
+    size_t resolved=0, failed=0;
+    for (unsigned run = 0; run < 2; ++run) {
+        if (run) {
+            // Rebind values in the same allocated input, including a changed
+            // graph first node. Reference must follow the runtime data.
+            cases[0] = {base(4,2.f,.91f),Resolved,.0625};
+            cases[2] = {base(0,4.f,.4f),Resolved,.25};
+        }
+        for (size_t i = 0; i < cases.size(); ++i)
+            inputs.As<AmbientQuery>()[i] = cases[i].query;
+        Harness::Fill(output,0xa5);
+        h.Dispatch({{pipeline,groups}});
+        const auto* data = output.As<AmbientResult>();
+        for (size_t i=0; i<cases.size(); ++i) {
+            const auto& ci=cases[i];
+            const auto& got=data[i];
+            Require(got.status==ci.status, "AO status mismatch at " + std::to_string(i) + ": " + std::to_string(got.status));
+            Require(got.evaluations<=ci.query.evaluationBudget && got.completedRays<=ci.query.rays, "AO budget/tail invalid");
+            if (ci.status==Resolved) {
+                const auto node=ci.query.programBudget[0];
+                const auto field=[&](V3 p) { return Sample{(p.y-nodes[node].a[1])*nodes[node].b[1],0,
+                                                       FieldKind::SignedSurface,DistanceQuality::Exact}; };
+                const T::Bounds bounds{{-8,-8,-8},{8,8,8}};
+                C::Options opts;
+                opts.hitTolerance=ci.query.lowerTolerance[3];
+                opts.normalOffset=ci.query.normalOffset[3];
+                C::Result cpu;
+                Require(C::HemisphereVisibility({{0,0,0},{0,1,0}},
+                        {ci.query.positionRadius[3],ci.query.rays},bounds,field,opts,cpu)==C::Status::Ok,
+                        "AO CPU oracle did not resolve");
+                Require(cpu.visibility==ci.visibility, "AO CPU vs axis-plane analytic visibility");
+                const float expected=(std::min)(ci.query.authoredAO,static_cast<float>(cpu.visibility));
+                Require(got.materialAO==expected && got.completedRays==ci.query.rays, "AO C++/Vulkan value mismatch");
+                ++resolved;
+            } else {
+                Require(got.materialAO==ci.query.authoredAO, "Unresolved AO replaced authored value");
+                ++failed;
+            }
+        }
+        Require(data[7].evaluations==cases[7].query.evaluationBudget && data[7].completedRays>0 &&
+                data[7].completedRays<cases[7].query.rays, "AO total budget did not abort a partial hemisphere");
+        for (size_t j=cases.size()*sizeof(AmbientResult);j<output.size;++j)
+            Require(output.As<unsigned char>()[j]==0xa5, "AO dispatch wrote output tail");
+    }
+    std::printf("Runtime field AO: %zu resolved bit-exact vs CPU/analytic, %zu invalid or unresolved kept authored AO, tails unchanged\n",
+                resolved, failed);
+}
+
 int main() {
     try {
         Harness h;
@@ -920,6 +1045,7 @@ int main() {
         VerifyUniformScan(h,scan);
         Mesh(h,scan);
         EvaluateVolume(h);
+        EvaluateAmbient(h);
     } catch (const std::exception& e) {
         std::fprintf(stderr, "%s\n", e.what());
         return 1;
