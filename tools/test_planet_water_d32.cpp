@@ -1,6 +1,6 @@
 /*
-Fixed-function reverse-Z D32/HDR raster -> exact pack -> analytic planar water
-ray queries -> actual PlanetWaterCompositeCS, all on one device in one command
+Fixed-function reverse-Z D32/HDR raster -> exact pack -> analytic planar or
+triangle mesh water queries -> actual PlanetWaterCompositeCS in one command
 buffer. No host readback, CPU ray results, or LUT build between passes. Only
 after completion do we read back pixels and check against a double CPU oracle.
 This scene is a software-Vulkan fixture, not the engine's SSR/DXR water renderer.
@@ -21,7 +21,7 @@ sed -n '/^int main()$/q; p' "$root/tools/test_planet_aerial_d32.cpp" > water_d32
   "$root/tools/test_planet_water_d32.cpp" -l:libvulkan.so.1 -o test
 args=(-O3 -WX -Ges -Gis -I "$root/shader/hlsl")
 spv=(-spirv -fspv-target-env=vulkan1.2 -fvk-use-dx-layout -fvk-t-shift 1 0 -fvk-u-shift 4 0)
-for entry in TerrainVS TerrainPS PackRasterDepth BuildPlanetSunLut PublishPlanetSunLut DispatchPlanetAerialSurface DispatchWaterD32Queries DispatchPlanetWaterComposite; do
+for entry in TerrainVS TerrainPS PackRasterDepth BuildPlanetSunLut PublishPlanetSunLut DispatchPlanetAerialSurface DispatchWaterD32Queries DispatchWaterD32Terrain DispatchPlanetWaterComposite; do
   target=cs_6_0
   defines=()
   case "$entry" in
@@ -29,6 +29,7 @@ for entry in TerrainVS TerrainPS PackRasterDepth BuildPlanetSunLut PublishPlanet
     TerrainPS) target=ps_6_0; file="$root/tools/planet_aerial_depth_fixture.hlsl";;
     PackRasterDepth) file="$root/tools/planet_aerial_depth_fixture.hlsl"; defines=(-D PLANET_D32_PACK=1);;
     DispatchWaterD32Queries) file="$root/tools/planet_water_d32_query_fixture.hlsl";;
+    DispatchWaterD32Terrain) file="$root/tools/planet_water_d32_terrain_fixture.hlsl";;
     DispatchPlanetWaterComposite) file="$root/shader/hlsl/PlanetWaterCompositeCS.hlsl";;
     DispatchPlanetAerialSurface) file="$root/shader/hlsl/UnifiedPlanetAerialSurfacePreviewCS.hlsl";;
     *) file="$root/shader/hlsl/UnifiedPlanetSunLutCS.hlsl";;
@@ -42,6 +43,11 @@ for entry in TerrainVS TerrainPS PackRasterDepth BuildPlanetSunLut PublishPlanet
     sed 's/float4(receiver,0.f)/float4(packed.rgb,0.f)/' "$file" > screen_sample.hlsl
     file=screen_sample.hlsl
   fi
+  if [[ "$entry" == DispatchWaterD32Terrain && ${PLANET_WATER_FLATTEN:-0} == 1 ]]; then
+    # Negative control: keep correct ray and material but invent a planar path.
+    sed 's/float4(.1f,.05f,.01f,metres)/float4(.1f,.05f,.01f,4.f\/refrDir.z)/' "$file" > flattened.hlsl
+    args+=(-I "$root/tools"); file=flattened.hlsl
+  fi
   "$compiler" "${args[@]}" "${defines[@]}" -T "$target" -E "$entry" "$file" -Fo "$entry.dxil"
   "$compiler" "${args[@]}" "${defines[@]}" "${spv[@]}" -T "$target" -E "$entry" "$file" -Fo "$entry.spv"
 done
@@ -50,6 +56,7 @@ done
 
 #include "water_d32_raster.inc"
 #include "rendering/field/planetwatercompose.h"
+#include "rendering/field/planetrelief.h"
 
 namespace WaterD32
 {
@@ -96,9 +103,10 @@ namespace WaterD32
             for(auto* p:{&producer,&consumer}) Release(*p);
             for(auto* b:{&constants,&queries,&pixels,&codes}) Release(*b);
         }
-        void InitWater()
+        void InitWater(size_t terrainVertices=0)
         {
-            Init(2,1,6);
+            Require(terrainVertices<=3*256 && terrainVertices%3==0,"Invalid terrain descriptor range");
+            Init(2,1,terrainVertices?7:6);
             Create(constants,sizeof(Camera));
             Create(queries,(Pixels+Tail)*sizeof(Query)); Create(pixels,(Pixels+Tail)*sizeof(Output));
             Create(codes,(Pixels+Tail)*sizeof(uint32_t));
@@ -107,10 +115,16 @@ namespace WaterD32
             for(auto* b:{&queries,&pixels,&codes}) std::memset(b->data,Guard,b->size);
             constexpr auto cs=VK_SHADER_STAGE_COMPUTE_BIT;
             constexpr auto store=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-            Layout(producer,{Slot(0,VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,cs),Slot(1,store,cs),
-                             Slot(4,store,cs),Slot(5,store,cs)});
+            if(terrainVertices) {
+                Layout(producer,{Slot(0,VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,cs),Slot(1,store,cs),Slot(2,store,cs),
+                                 Slot(4,store,cs),Slot(5,store,cs)});
+                Bind(producer,2,vertices,terrainVertices*sizeof(R::Vertex));
+            } else {
+                Layout(producer,{Slot(0,VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,cs),Slot(1,store,cs),
+                                 Slot(4,store,cs),Slot(5,store,cs)});
+            }
             Bind(producer,0,constants); Bind(producer,1,opaque); Bind(producer,4,queries); Bind(producer,5,pixels);
-            Compute(producer,"DispatchWaterD32Queries");
+            Compute(producer,terrainVertices?"DispatchWaterD32Terrain":"DispatchWaterD32Queries");
             Layout(consumer,{Slot(1,store,cs),Slot(4,store,cs),Slot(5,store,cs)});
             Bind(consumer,1,queries,Pixels*sizeof(Query)); Bind(consumer,4,pixels,Pixels*sizeof(Output));
             Bind(consumer,5,codes,Pixels*sizeof(uint32_t)); Compute(consumer,"DispatchPlanetWaterComposite");
@@ -128,31 +142,36 @@ namespace WaterD32
         }
     };
 
-    std::vector<R::Vertex> Geometry(const R::A::Constants& c)
+    std::vector<R::Vertex> Geometry(const R::A::Constants& c,const std::vector<R::Vertex>& terrain)
     {
         // Bottom with two materials and a real hole; near, tied and uncertain
         // opaque foreground cards. The x/z boundary is .6875 => x=5.5m.
-        auto v=R::Rect(c,8,Red,{-.9f,-.8f,.28125f,.8f});
+        auto v=terrain;
         auto add=[&](float z,F4 color,F4 b) {
             auto more=R::Rect(c,z,color,b); v.insert(v.end(),more.begin(),more.end());
         };
-        add(8,Red,{.328125f,-.8f,.6875f,.8f});
-        add(8,Blue,{.6875f,-.8f,.9f,.8f});
+        if(v.empty()) {
+            add(8,Red,{-.9f,-.8f,.28125f,.8f});
+            add(8,Red,{.328125f,-.8f,.6875f,.8f});
+            add(8,Blue,{.6875f,-.8f,.9f,.8f});
+        }
         add(2,{1,0,0,1},{-.80f,-.6f,-.55f,.6f});
         add(4,{0,1,0,1},{-.5f,-.6f,-.25f,.6f});
         add(5,{0,0,1,1},{-.2f,-.6f,.0f,.6f});
         return v;
     }
 
+#include "planet_water_terrain_oracle.inc"
+
     struct Counts {
         unsigned composed=0,foreground=0,exactTie=0,ambiguous=0,missing=0;
-        unsigned farTie=0,clearHit=0,opaqueMiss=0,wrongMaterial=0;
-        double maxNaiveColorError=0,maxNaivePathError=0,maxShaderError=0;
+        unsigned farTie=0,clearHit=0,opaqueMiss=0,wrongMaterial=0,multiHit=0;
+        double maxNaiveColorError=0,maxNaivePathError=0,maxShaderError=0,maxFlatPathError=0;
     };
     bool Same(V a,V b) {return a.x==b.x && a.y==b.y && a.z==b.z;}
 
     struct Sample { Query input{}; Output original{}; C::Result expected{}; C::Status status{}; };
-    Sample Resolve(const F4& packed,D3 incident,Counts& n)
+    Sample Resolve(const F4& packed,D3 incident,Counts& n,const std::vector<R::Vertex>* terrain)
     {
         const auto raw=Vec(packed);
         Sample s;
@@ -185,31 +204,40 @@ namespace WaterD32
             const double eta=.75;
             const D3 t={incident[0]*eta,incident[1]*eta,
                         std::sqrt(1.-eta*eta*(incident[0]*incident[0]+incident[1]*incident[1]))};
-            const double length=4./t[2];
+            double length=4./t[2];
             const D3 bottom=R::Add(hit,R::Mul(t,length));
             q.reflected=C::ReflectedRay{{incident[0],incident[1],-incident[2]},
                                        {{.1+.5*std::abs(incident[0]),.75,1.125}}};
             b.rDir=Float(q.reflected->lookupDirection); b.rRgb=Float(q.reflected->incidentAtInterface.value);
             b.meta[1]=1;
-            const bool received=std::abs(bottom[0])<=7.2 && std::abs(bottom[1])<=3.84 &&
+            bool received=std::abs(bottom[0])<=7.2 && std::abs(bottom[1])<=3.84 &&
                                 !(bottom[0]>2.25 && bottom[0]<2.625);
+            F4 rgb=bottom[0]<5.5?Red:Blue;
+            if(terrain) {
+                auto closest=TraceTerrain(*terrain,hit,t);
+                received=closest.hits!=0;
+                n.multiHit+=closest.hits>1;
+                if(received) {
+                    n.maxFlatPathError=std::max(n.maxFlatPathError,std::abs(length-closest.distance));
+                    length=closest.distance; rgb=closest.rgb;
+                }
+            }
             if(!received) {
                 intended=C::Status::MissingSample;
-                ++n.missing; n.opaqueMiss+=(packed[3]==.125f);
+                ++n.missing; n.opaqueMiss+=(packed[3]>0);
             } else {
-                const F4 rgb=bottom[0]<5.5?Red:Blue;
                 q.transmitted=C::SubmergedRay{{t[0],t[1],t[2]},{Vec(rgb)},{length,{.1,.05,.01}}};
                 b.tDir={float(t[0]),float(t[1]),float(t[2]),0}; b.tRgb=rgb; b.tRgb[3]=0;
                 b.sigma={.1f,.05f,.01f,float(length)}; b.meta[2]=1;
                 intended=C::Status::Composed; ++n.composed; n.clearHit+=(packed[3]==0);
-                if(packed[3]==.125f && packed[0]!=rgb[0]) {
+                if(packed[3]>0 && std::abs(packed[0]-rgb[0])>.5f) {
                     // Negative control: correct ray TAG, but naively copying
                     // screen HDR and camera distance still picks the wrong floor.
                     C::Result right,wrong;
                     Require(C::Compose(q,right)==intended,"Correct physical sample rejected");
                     auto bad=q;
                     auto& tx=std::get<C::SubmergedRay>(bad.transmitted);
-                    tx.receiver.value=raw; tx.path.lengthMetres=4./incident[2];
+                    tx.receiver.value=raw; tx.path.lengthMetres=(1./double(packed[3])-4.)/incident[2];
                     Require(C::Compose(bad,wrong)==intended,"Negative-control ray tag rejected");
                     n.maxNaiveColorError=std::max(n.maxNaiveColorError,std::abs(wrong.sceneRadiance.z-right.sceneRadiance.z));
                     n.maxNaivePathError=std::max(n.maxNaivePathError,std::abs(tx.path.lengthMetres-length));
@@ -225,16 +253,19 @@ namespace WaterD32
         return s;
     }
 
-    void Run()
+    void Run(bool terrainMode)
     {
         auto c=R::A::Camera(1000,{0,0,1},{0,1,0},Width,Height);
         c.depth[0]=1.f; c.rightTanX[3]=1.f; c.upTanY[3]=.6f; // Retain nonzero jitter.
         Counts n;
-        WaterFrame r; r.InitWater(); r.Render(c,Geometry(c)); // the only submission
+        const auto terrain=terrainMode?TerrainPatch():std::vector<R::Vertex>{};
+        const auto mesh=Geometry(c,terrain);
+        WaterFrame r; r.InitWater(terrain.size()); r.Render(c,mesh); // the only submission in this fixture
+
         R::CheckGpuPack(r); r.CheckGuards();
         for(uint32_t y=0;y<Height;++y) for(uint32_t x=0;x<Width;++x) {
             const size_t i=y*Width+x;
-            const auto s=Resolve(r.Packed()[i],R::A::Direction(c,x,y),n);
+            const auto s=Resolve(r.Packed()[i],R::A::Direction(c,x,y),n,terrainMode?&terrain:nullptr);
             const auto& got=r.Colors()[i];
             const auto& q=r.Queries()[i]; const auto& expected=s.input;
             Require(q.depth==expected.depth && q.meta==expected.meta,
@@ -244,10 +275,10 @@ namespace WaterD32
                 for(size_t ch=0;ch<3;++ch) {
                     Require(std::abs(q.rDir[ch]-expected.rDir[ch])<2e-6 &&
                             std::abs(q.rRgb[ch]-expected.rRgb[ch])<2e-6,"Wrong reflected ray or environment sample");
-                    Require(std::abs(q.tDir[ch]-expected.tDir[ch])<2e-6 && q.tRgb[ch]==expected.tRgb[ch],
+                    Require(std::abs(q.tDir[ch]-expected.tDir[ch])<2e-6 && std::abs(q.tRgb[ch]-expected.tRgb[ch])<(terrainMode?1e-5f:1e-9f),
                             "GPU refracted receiver does not match the independent CPU ray");
                 }
-                Require(std::abs(q.sigma[3]-expected.sigma[3])<6e-6,"Wrong underwater path length in metres");
+                Require(std::abs(q.sigma[3]-expected.sigma[3])<(terrainMode?2e-5:6e-6),"Wrong underwater path length in metres");
             }
             if(s.status!=C::Status::Composed) {
                 Require(std::memcmp(&got,&s.original,sizeof(Output))==0,"Water compute overwrote preserved opaque HDR");
@@ -267,14 +298,19 @@ namespace WaterD32
         Require(n.foreground>200 && n.exactTie>150 && n.farTie>150 && n.ambiguous>150 && n.composed>1200 &&
                 n.missing>100 && n.clearHit>20 && n.opaqueMiss>20 && n.wrongMaterial>100 &&
                 n.maxNaiveColorError>1 && n.maxNaivePathError>.1,"Insufficient optical negative controls");
-        std::printf("Real D32 -> GPU planar ray queries -> water composite (one submission): %u composed (%u camera-clear), "
+        if(terrainMode) {
+            Require(n.multiHit>100 && n.maxFlatPathError>1,"Need actual occluding terrain relief");
+            std::printf("Triangle patch: %zu triangles, %u submerged rays with multiple hits; planar length error up to %.5fm.\n",
+                        terrain.size()/3,n.multiHit,n.maxFlatPathError);
+        }
+        std::printf("Real D32 -> GPU %s ray queries -> water composite (one submission): %u composed (%u camera-clear), "
                     "%u foreground (%u exact ties), %u ambiguous (%u far ties), %u missing (%u camera-opaque); max RGB delta %.6g.\n",
-                    n.composed,n.clearHit,n.foreground,n.exactTie,n.ambiguous,n.farTie,n.missing,n.opaqueMiss,n.maxShaderError);
+                    terrainMode?"terrain":"planar",n.composed,n.clearHit,n.foreground,n.exactTie,n.ambiguous,n.farTie,n.missing,n.opaqueMiss,n.maxShaderError);
         std::printf("Same-screen negative control: %u wrong materials; max blue HDR delta %.6f, path delta %.6fm.\n",
                     n.wrongMaterial,n.maxNaiveColorError,n.maxNaivePathError);
     }
 }
 int main() {
-    try {WaterD32::Run();}
+    try {WaterD32::Run(false); WaterD32::Run(true);}
     catch(const std::exception& e) {std::fprintf(stderr,"%s\n",e.what());return 1;}
 }
