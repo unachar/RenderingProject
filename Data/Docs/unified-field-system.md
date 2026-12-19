@@ -322,3 +322,16 @@ triangle in the staging budget as well as the reserved source and retired
 meshes. The optional Vulkan CPU test verifies dense output order and no
 writes for rejected ranges. Prefix scan and draw registration remain host
 integration work.
+
+The experimental **追従プレビュー** dropdown also supports a closed asteroid
+whose refined region follows the camera. It uses the same bounded worker,
+revision checks and GPU retirement queue as the same-LOD terrain cap. The
+last visible mesh stays resident while the next one is built; a failed
+transfer or a stale request cannot replace it. The editor camera may be
+observed one tick later than its input. It is not planet-wide streaming.
+
+The graph editor can export a current, successfully compiled graph with
+**HLSLを書き出す**. This generates an include source using the field evaluator;
+it does not compile or register a runtime shader in the Windows editor.
+Existing files are never overwritten, and neither an edited nor undone
+graph can export its older compiled result.

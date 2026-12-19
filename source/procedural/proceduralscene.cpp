@@ -34,6 +34,7 @@
 #include <optional>
 #include <ranges>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace
@@ -165,6 +166,10 @@ namespace
     namespace PlanetStream = UnifiedField::PlanetPatchStream;
     namespace PlanetPublish = UnifiedField::PlanetPatchPublish;
     namespace PlanetLive = UnifiedField::PlanetLiveDemo;
+    namespace PlanetFocus = UnifiedField::PlanetAdaptiveFocus;
+    using PlanetPreviewMode = ProceduralScene::PlanetPreviewMode;
+    using LivePlanetTarget = std::variant<PlanetLive::Window, PlanetFocus::Key>;
+    constexpr float kAsteroidPreviewHeight = 2.5f;
 
     struct RetiredPlanetMesh
     {
@@ -178,6 +183,7 @@ namespace
         PlanetStream::Completion Completion;
         vector<Vertex> Vertices;
         shared_ptr<StaticMeshData> Prebuilt;
+        bool Asteroid = false;
     };
 
     struct LivePlanetState
@@ -185,7 +191,7 @@ namespace
         PlanetStream::Coordinator Coordinator;
         PlanetStream::Owner Owner = 0;
         PlanetStream::Revision Revision = 0;
-        optional<PlanetLive::Window> Requested;
+        optional<LivePlanetTarget> Requested;
         future<LivePlanetBuild> Worker;
         PlanetStream::Token InFlight{};
         optional<LivePlanetBuild> Prepared;
@@ -193,28 +199,76 @@ namespace
         chrono::steady_clock::time_point RetryUploadAfter{};
         // Keep one slot reserved for stop/scene switch. Undo does not own these entities.
         array<RetiredPlanetMesh, 4> Retired;
+        PlanetPreviewMode Mode = PlanetPreviewMode::TerrainCap;
         bool Enabled = false;
         const char* Status = "停止中";
     };
     LivePlanetState g_LivePlanet;
 
-    optional<PlanetLive::Window> FindLivePlanetWindow(optional<PlanetLive::Window> previous)
+    optional<LivePlanetTarget> FindLivePlanetTarget(PlanetPreviewMode mode,
+                                                   const optional<LivePlanetTarget>& previous)
     {
         const EntityID camera = Camera::GetEditorCameraEntity();
         if (!SceneHierarchy::HasTransform(camera))
             return {};
+        // ProceduralSystem can precede CameraSystem in the frame. Observe the
+        // latest complete editor pose here; keyboard motion can appear one tick later.
         const auto& p = ComponentManager::GetComponentUnchecked<TransformComponent>(camera).Position;
-        return PlanetLive::Select(p.x, p.z, previous);
+        if (mode == PlanetPreviewMode::TerrainCap)
+        {
+            const auto* prior = previous ? std::get_if<PlanetLive::Window>(&*previous) : nullptr;
+            const auto window = PlanetLive::Select(p.x, p.z, prior ? optional<PlanetLive::Window>(*prior) : nullopt);
+            return window ? optional<LivePlanetTarget>(*window) : nullopt;
+        }
+        if (mode != PlanetPreviewMode::AdaptiveAsteroid)
+            return {};
+
+        PlanetFocus::View view;
+        view.eye = {p.x, static_cast<double>(p.y) - kAsteroidPreviewHeight, p.z};
+        if (const auto rows = GraphicsDevice::GetSceneHeight())
+            view.lens.viewportHeightPixels = rows;
+        if (ComponentManager::HasComponent<CameraComponent>(camera))
+        {
+            const auto& lens = ComponentManager::GetComponentUnchecked<CameraComponent>(camera);
+            view.lens.verticalFovRadians = lens.Fov;
+            view.lens.nearMetres = lens.NearClip;
+            view.orthographic = lens.IsOrthographic;
+            view.orthographicHeight = lens.OrthographicHeight;
+        }
+        const auto* prior = previous ? std::get_if<PlanetFocus::Key>(&*previous) : nullptr;
+        PlanetFocus::Key key;
+        if (PlanetFocus::Select(view, prior ? optional<PlanetFocus::Key>(*prior) : nullopt, key)
+            != PlanetFocus::Status::Ok)
+            return {};
+        return LivePlanetTarget(key);
+    }
+
+    PlanetStream::Request RequestLivePlanet(const LivePlanetTarget& target)
+    {
+        if (const auto* window = std::get_if<PlanetLive::Window>(&target))
+            return PlanetLive::Request(*window);
+        PlanetStream::Request request;
+        request.asteroid.emplace(PlanetStream::AsteroidRequest{std::get<PlanetFocus::Key>(target), {}});
+        return request;
     }
 
     LivePlanetBuild BuildLivePlanet(PlanetStream::Work work)
     {
-        LivePlanetBuild build{PlanetStream::Bake(std::move(work), PlanetLive::Height), {}, {}};
-        if (const auto* batch = build.Completion.Result(); batch && PlanetLive::Expand(*batch, build.Vertices))
+        LivePlanetBuild build{PlanetStream::Bake(std::move(work), PlanetLive::Height), {}, {}, false};
+        if (const auto* batch = build.Completion.Result())
         {
-            VGImportSettings settings{};
-            settings.BackgroundBuild = false; // Avoid nested work surviving our latest-wins worker.
-            build.Prebuilt = PrimitiveGeometry::BuildStaticMeshData(build.Vertices, true, &settings);
+            build.Asteroid = batch->asteroid.has_value();
+            const bool expanded = build.Asteroid
+                ? FieldMeshBridge::Expand(batch->asteroid->surface.mesh, build.Vertices)
+                : PlanetLive::Expand(*batch, build.Vertices);
+            if (expanded)
+            {
+                VGImportSettings settings{};
+                settings.BackgroundBuild = false; // No nested task surviving the latest-wins worker.
+                // The asteroid cut is the discrete LOD decision. Do not add a
+                // second authoring simplification chain to this preview mesh.
+                build.Prebuilt = PrimitiveGeometry::BuildStaticMeshData(build.Vertices, !build.Asteroid, &settings);
+            }
         }
         return build;
     }
@@ -267,7 +321,9 @@ namespace
         {
             object.Add<TransformComponent>().Add<MeshComponent>().Add<MaterialComponent>().Add<TerrainChunkComponent>();
             auto& transform = object.Get<TransformComponent>();
-            XMStoreFloat4x4(&transform.WorldMatrix, XMMatrixIdentity());
+            const float elevation = prepared.Asteroid ? kAsteroidPreviewHeight : 0.0f;
+            transform.Position = {0.0f, elevation, 0.0f};
+            XMStoreFloat4x4(&transform.WorldMatrix, XMMatrixTranslation(0.0f, elevation, 0.0f));
             auto& material = object.Get<MaterialComponent>();
             material.ShaderClassMode = MaterialMode::Manual;
             material.ShaderClass = ShaderClass::PBR;
@@ -316,8 +372,9 @@ namespace
 
         // Observe camera input *before* harvesting a worker, so a completed
         // old tile set cannot flash for one frame while a newer target is known.
-        const auto window = state.Enabled ? FindLivePlanetWindow(state.Requested) : optional<PlanetLive::Window>{};
-        if (state.Enabled && !window)
+        const auto target = state.Enabled ? FindLivePlanetTarget(state.Mode, state.Requested)
+                                          : optional<LivePlanetTarget>{};
+        if (state.Enabled && !target)
         {
             if (state.Owner)
                 (void)state.Coordinator.Cancel(std::exchange(state.Owner, 0));
@@ -325,16 +382,16 @@ namespace
             state.Requested.reset();
             state.Status = "プレビュー範囲外です。現在の地形は保持します。";
         }
-        if (window && state.Requested != window)
+        if (target && state.Requested != target)
         {
             if (!state.Owner)
                 state.Owner = state.Coordinator.OpenOwner();
             state.Prepared.reset();
             state.RetryUploadAfter = {};
-            state.Requested = window;
+            state.Requested = target;
             try
             {
-                const auto request = PlanetLive::Request(*window);
+                const auto request = RequestLivePlanet(*target);
                 const auto queued = state.Coordinator.Submit(state.Owner, ++state.Revision, request);
                 state.Status = queued == PlanetStream::SubmitStatus::Queued ? "地形を生成中…"
                                                                              : "地形のリクエストを受理できませんでした。";
@@ -370,7 +427,7 @@ namespace
         }
 
         const auto* ready = state.Coordinator.Ready();
-        if (window && ready && state.Prepared && chrono::steady_clock::now() >= state.RetryUploadAfter)
+        if (target && ready && state.Prepared && chrono::steady_clock::now() >= state.RetryUploadAfter)
         {
             const auto token = ready->token;
             PlanetPublish::Status status{};
@@ -404,13 +461,15 @@ namespace
             {
                 if (status != PlanetPublish::Status::Published)
                     (void)state.Coordinator.Discard(token);
+                const bool asteroid = state.Prepared->Asteroid;
                 state.Prepared.reset();
-                state.Status = status == PlanetPublish::Status::Published ? "地形を表示中（同一 LOD）"
-                                                                            : "転送に失敗したため、現在の地形を保持しました。";
+                state.Status = status != PlanetPublish::Status::Published
+                    ? "転送に失敗したため、現在の形状を保持しました。"
+                    : asteroid ? "小惑星を表示中（閉じた混在 LOD）" : "地形を表示中（同一 LOD）";
             }
         }
 
-        if (window && !state.Worker.valid())
+        if (target && !state.Worker.valid())
         {
             if (auto work = state.Coordinator.TakeWork())
             {
@@ -1153,12 +1212,29 @@ std::string ProceduralScene::SolidStatus(EntityID entity)
     return it == g_Solids.end() ? std::string{} : it->second.Status;
 }
 
+void ProceduralScene::SetPlanetPreviewMode(PlanetPreviewMode mode)
+{
+    if (mode == PlanetPreviewMode::Off || ProjectManager::IsPlaying())
+    {
+        StopLivePlanet();
+        return;
+    }
+    if (mode != PlanetPreviewMode::TerrainCap && mode != PlanetPreviewMode::AdaptiveAsteroid)
+        return;
+    // A mode change changes the requested key, not the effective resident.
+    // It only replaces the visible preview once the new revision is staged.
+    g_LivePlanet.Mode = mode;
+    g_LivePlanet.Enabled = true;
+}
+
+ProceduralScene::PlanetPreviewMode ProceduralScene::GetPlanetPreviewMode()
+{
+    return g_LivePlanet.Enabled ? g_LivePlanet.Mode : PlanetPreviewMode::Off;
+}
+
 void ProceduralScene::SetPlanetPreviewEnabled(bool enabled)
 {
-    if (enabled && !ProjectManager::IsPlaying())
-        g_LivePlanet.Enabled = true;
-    else
-        StopLivePlanet();
+    SetPlanetPreviewMode(enabled ? PlanetPreviewMode::TerrainCap : PlanetPreviewMode::Off);
 }
 
 bool ProceduralScene::StopPlanetPreviewForHistory()

@@ -2,6 +2,7 @@
 
 #include "graphui.h"
 #include "rendering/field/fieldgraphasset.h"
+#include "rendering/field/fieldgraphhlsl.h"
 
 #include <array>
 #include <chrono>
@@ -11,6 +12,7 @@
 #include <future>
 #include <numbers>
 #include <optional>
+#include <string_view>
 #include <utility>
 
 namespace FieldGraphWindow
@@ -28,6 +30,7 @@ namespace FieldGraphWindow
         bool (*chooseOpen)(std::filesystem::path&) = nullptr;
         bool (*chooseSave)(std::filesystem::path&) = nullptr;
         bool (*publishNew)(const std::filesystem::path&, const std::string&) = nullptr;
+        bool (*chooseHlsl)(std::filesystem::path&) = nullptr;
     };
 
     namespace Detail
@@ -164,10 +167,9 @@ namespace FieldGraphWindow
             return false;
         }
 
-        inline bool GraphPath(const std::filesystem::path& path)
+        inline bool HasExtension(const std::filesystem::path& path, std::string_view expected)
         {
             const auto extension = path.extension().native();
-            constexpr std::string_view expected = ".fieldgraph";
             return extension.size() == expected.size() &&
                    std::equal(extension.begin(), extension.end(), expected.begin(), [](auto a, char b) {
                        return (a >= 'A' && a <= 'Z' ? a + ('a' - 'A') : a) == b;
@@ -213,7 +215,7 @@ namespace FieldGraphWindow
             std::filesystem::path path;
             if (!files.chooseOpen || !files.chooseOpen(path))
                 return;
-            if (!GraphPath(path))
+            if (!HasExtension(path, ".fieldgraph"))
             {
                 Err(state, ".fieldgraph ファイルを選択してください。");
                 return;
@@ -272,7 +274,7 @@ namespace FieldGraphWindow
             std::filesystem::path path;
             if (!files.chooseSave || !files.chooseSave(path))
                 return;
-            if (!GraphPath(path))
+            if (!HasExtension(path, ".fieldgraph"))
             {
                 Err(state, "保存先は .fieldgraph を指定してください。");
                 return;
@@ -284,6 +286,35 @@ namespace FieldGraphWindow
             }
             state.saved = Author::BakeTicket{state.draft.Revision(), state.settings};
             Ok(state, "グラフを新規保存しました。シーンは変更していません。");
+        }
+
+        inline void ExportHlsl(State& state, const Files& files)
+        {
+            const auto revision = state.draft.Revision();
+            if (!files.chooseHlsl || !files.publishNew || state.compiledRevision != revision)
+                return;
+            std::filesystem::path path;
+            if (!files.chooseHlsl(path))
+                return;
+            if (state.draft.Revision() != revision || state.compiledRevision != revision)
+                return;
+            if (!HasExtension(path, ".hlsl"))
+            {
+                Err(state, "書き出し先は .hlsl を指定してください。");
+                return;
+            }
+            std::string text;
+            if (!Graph::Hlsl::Generate(state.compiled, text).Succeeded())
+            {
+                Err(state, "グラフから HLSL を生成できませんでした。");
+                return;
+            }
+            if (!files.publishNew(path, text))
+            {
+                Err(state, "HLSL を保存できません。既存ファイルは上書きせず、新しい名前を指定してください。");
+                return;
+            }
+            Ok(state, "HLSL を書き出しました。エンジンでのコンパイルやシーンへの反映は行っていません。");
         }
 
         inline void FinishGesture(State& state)
@@ -784,7 +815,17 @@ namespace FieldGraphWindow
         if (GraphUI::IconButton("FieldCompile", VectorIcons::Icon::Compile, "コンパイル",
                                 state.compiledRevision != state.draft.Revision()))
             Detail::Compile(state);
-        ImGui::SameLine();
+        GraphUI::ContinueToolbar();
+        const bool canExport = files.chooseHlsl && files.publishNew &&
+                               state.compiledRevision == state.draft.Revision();
+        ImGui::BeginDisabled(!canExport);
+        if (GraphUI::IconButton("FieldExportHlsl", VectorIcons::Icon::Code, "HLSLを書き出す"))
+            Detail::ExportHlsl(state, files);
+        ImGui::EndDisabled();
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+            ImGui::SetTooltip("%s", canExport ? "シェーダーから読み込む評価関数を .hlsl に書き出します。"
+                                              : "現在のグラフをコンパイルしてから書き出してください。");
+        GraphUI::ContinueToolbar();
         ImGui::BeginDisabled(state.job.valid());
         if (ImGui::Button("表面を生成 (CPU)##FieldGraph"))
             Detail::StartBake(state);

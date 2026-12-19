@@ -9,6 +9,9 @@ class ProceduralScene
     static EntityID CreateSolid(AssetHandle material, const PlaneChunkComponent& settings);
     static std::string SolidStatus(EntityID entity);
     static EntityID GenerateTerrain(const Procedural::TerrainSettings& settings, EntityID target = g_kINVALID_ENTITY);
+    enum class PlanetPreviewMode { Off, TerrainCap, AdaptiveAsteroid };
+    static void SetPlanetPreviewMode(PlanetPreviewMode mode);
+    static PlanetPreviewMode GetPlanetPreviewMode();
     static void SetPlanetPreviewEnabled(bool enabled);
     // Call after GPU idle and before history captures/restores numeric entity IDs.
     // False means the live generation still exists; leave history unapplied.

@@ -18,7 +18,7 @@ CXX_CASES = (
     "planet_adaptive_surface", "planet_adaptive_demo", "planet_adaptive_cut", "planet_adaptive_open", "planet_adaptive_focus",
     "planet_erosion", "planet_patch_erosion", "planet_frame", "planet_horizon", "planet_lod", "planet_material", "planet_atmosphere_frame",
 )
-PY_CASES = ("planet_history_id_reuse", "planet_transition_topology")
+PY_CASES = ("planet_history_id_reuse", "planet_preview_modes", "planet_transition_topology")
 STUB_PREFIX = "tools/field_mesh_bridge_cpu_test"
 BRIDGE_CASE = "field_mesh_bridge"
 STUBBED = {"planet_patch_live", "planet_adaptive_demo", "planet_adaptive_focus", BRIDGE_CASE}

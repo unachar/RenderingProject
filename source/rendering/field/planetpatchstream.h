@@ -1,6 +1,7 @@
 #pragma once
 
 #include "planetpatch.h"
+#include "planetadaptivefocus.h"
 
 #include <atomic>
 #include <cstddef>
@@ -35,11 +36,19 @@ namespace UnifiedField::PlanetPatchStream
     inline constexpr std::uint32_t MaxBatchVertices = 65536u;
     inline constexpr std::uint32_t MaxBatchTriangles = 131072u;
 
+    // An alternative value-only snapshot for the same worker, token and cohort.
+    struct AsteroidRequest
+    {
+        PlanetAdaptiveFocus::Key focus;
+        PlanetAdaptiveFocus::Limits limits;
+    };
+
     struct Request
     {
         PlanetField::Planet planet;
         PlanetPatch::Request patch; // Copy for each key; its 'chunk' is replaced from 'chunks'.
         std::vector<PlanetField::Index3> chunks;
+        std::optional<AsteroidRequest> asteroid;
     };
 
     struct Patch
@@ -53,6 +62,7 @@ namespace UnifiedField::PlanetPatchStream
     {
         Token token;
         std::vector<Patch> patches; // Includes empty patches so a previous mesh can be retired.
+        std::optional<PlanetAdaptiveFocus::Result> asteroid;
     };
 
     enum class SubmitStatus { Queued, Stale, InvalidRequest };
@@ -66,7 +76,7 @@ namespace UnifiedField::PlanetPatchStream
         friend class Work;
         friend class Coordinator;
 
-        explicit Completion(Token token) : m_Batch{token, {}}
+        explicit Completion(Token token) : m_Batch{token, {}, {}}
         {}
 
         Batch m_Batch;
@@ -131,6 +141,24 @@ namespace UnifiedField::PlanetPatchStream
             std::uint32_t trianglesLeft = MaxBatchTriangles;
             try
             {
+                if (m_Request.asteroid)
+                {
+                    PlanetAdaptiveFocus::Result closed;
+                    const auto& draft = *m_Request.asteroid;
+                    const auto status = PlanetAdaptiveFocus::Bake(draft.focus, closed, draft.limits);
+                    if (status == PlanetAdaptiveFocus::Status::Ok)
+                    {
+                        result.m_Batch.asteroid.emplace(std::move(closed));
+                        result.m_Error = Status::Ok;
+                    }
+                    else if (status == PlanetAdaptiveFocus::Status::LimitExceeded)
+                        result.m_Error = Status::LimitExceeded;
+                    else if (status == PlanetAdaptiveFocus::Status::InvalidFocus)
+                        result.m_Error = Status::InvalidRequest;
+                    else
+                        result.m_Error = Status::InvalidSample;
+                    return result;
+                }
                 result.m_Batch.patches.reserve(m_Request.chunks.size());
                 auto patch = m_Request.patch;
                 for (const auto& key : m_Request.chunks)
@@ -306,6 +334,8 @@ namespace UnifiedField::PlanetPatchStream
 
         static bool ValidBatch(const Request& request) noexcept
         {
+            if (request.asteroid)
+                return request.chunks.empty() && PlanetAdaptiveFocus::Detail::Valid(request.asteroid->focus);
             const auto count = request.chunks.size();
             const auto cells = request.patch.cellsPerAxis;
             if (count > MaxPatches || !cells || cells > PlanetPatch::MaxCellsPerAxis || (cells & (cells - 1u)) ||

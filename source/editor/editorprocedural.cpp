@@ -478,11 +478,27 @@ void ImGuiManager::DrawProceduralWindow()
         }
         if (ImGui::BeginTabItem("Field Studio"))
         {
-            bool livePlanet = ProceduralScene::IsPlanetPreviewEnabled();
-            if (ImGui::Checkbox("惑星地形の追従プレビュー（試験）", &livePlanet))
-                ProceduralScene::SetPlanetPreviewEnabled(livePlanet);
-            ImGui::TextWrapped("原点周辺でエディターカメラに追従する縮尺付き地形です。"
-                               "同一 LOD のプレビュー専用で保存や Undo の対象にはなりません。Play や Undo/Redo を行うと停止します。");
+            using PreviewMode = ProceduralScene::PlanetPreviewMode;
+            struct PreviewOption { PreviewMode mode; const char* label; };
+            constexpr PreviewOption choices[]{{PreviewMode::Off, "停止"},
+                                               {PreviewMode::TerrainCap, "惑星地形（同一 LOD）"},
+                                               {PreviewMode::AdaptiveAsteroid, "小惑星（カメラ追従 LOD）"}};
+            const auto previewMode = ProceduralScene::GetPlanetPreviewMode();
+            const char* liveLabel = choices[0].label;
+            for (const auto& option : choices)
+                if (previewMode == option.mode)
+                    liveLabel = option.label;
+            ImGui::BeginDisabled(ProjectManager::IsPlaying());
+            if (ImGui::BeginCombo("追従プレビュー（試験）", liveLabel))
+            {
+                for (const auto& option : choices)
+                    if (ImGui::Selectable(option.label, previewMode == option.mode))
+                        ProceduralScene::SetPlanetPreviewMode(option.mode);
+                ImGui::EndCombo();
+            }
+            ImGui::EndDisabled();
+            ImGui::TextWrapped("地形は原点周辺を追従し、小惑星はカメラに近い側を細分化します。"
+                               "プレビューは保存されず、Play や Undo/Redo で停止します。");
             ImGui::TextUnformatted(ProceduralScene::PlanetPreviewStatus());
             ImGui::Separator();
             enum class PlanetBake { Off, Baked, Thermal, AdaptiveAsteroid };
@@ -668,7 +684,11 @@ void ImGuiManager::DrawProceduralWindow()
                     return ProceduralIO::SaveFileDialog(L"Field graph (*.fieldgraph)\0*.fieldgraph\0", L"fieldgraph",
                                                         L"field.fieldgraph", path);
                 },
-                PublishFieldRecipe
+                PublishFieldRecipe,
+                [](std::filesystem::path& path) {
+                    return ProceduralIO::SaveFileDialog(L"HLSL source (*.hlsl)\0*.hlsl\0", L"hlsl",
+                                                        L"field.hlsl", path);
+                }
             };
             FieldGraphWindow::Draw(placeFieldMesh, !ProjectManager::IsPlaying(), files);
             ImGui::EndTabItem();
