@@ -1,0 +1,559 @@
+/*
+Optional software execution test for Unified Field HLSL, not a renderer.
+The device is required to be a Vulkan CPU device (for example Mesa Lavapipe).
+It tests real buffer-backed SPIR-V dispatches; it does not test DirectX 12,
+hardware-GPU performance, or the engine's render graph. No GPU prefix scan
+or compaction is provided here. The host prefix is used only for the test,
+and only each cell's emitted prefix is read back as geometry.
+
+Linux prerequisites: Vulkan 1.2 CPU ICD + loader, Vulkan headers, Microsoft
+DXC with SPIR-V support, Python 3 and a C++17 compiler. The commands below
+are run from the repository root (Bash). DXC and VULKAN_INCLUDE are optional
+absolute-path overrides; configure VK_DRIVER_FILES if selecting an ICD.
+
+set -eu
+root=$PWD
+compiler=${DXC:-$(command -v dxc)}
+headers=${VULKAN_INCLUDE:-/usr/include}
+scratch=$(mktemp -d)
+trap 'rm -r -- "$scratch"' EXIT
+cd "$scratch"
+export XDG_CACHE_HOME="$scratch/cache"
+hlsl="$root/shader/hlsl"
+PYTHONPATH="$root/tools" PYTHONDONTWRITEBYTECODE=1 python3 -c \
+  'from test_unified_field_hlsl import DYNAMIC; print(DYNAMIC)' > eval.hlsl
+args=(-spirv -fspv-target-env=vulkan1.2 -fvk-use-dx-layout -fvk-t-shift 1 0 -T cs_6_0 -O3 -WX -Ges)
+"$compiler" "${args[@]}" -fvk-u-shift 4 0 -E EvaluateMain -I "$hlsl" eval.hlsl -Fo eval.spv
+"$compiler" "${args[@]}" -fvk-u-shift 2 0 -E main "$hlsl/UnifiedFieldMeshClassifyCS.hlsl" -Fo classify.spv
+"$compiler" "${args[@]}" -fvk-u-shift 4 0 -E ValidateReservations "$hlsl/UnifiedFieldMeshEmitCS.hlsl" -Fo validate.spv
+"$compiler" "${args[@]}" -fvk-u-shift 4 0 -E ValidateReservations -D UNIFIED_FIELD_MESH_VALIDATE_WAVE_OPS=1 \
+  "$hlsl/UnifiedFieldMeshEmitCS.hlsl" -Fo validate_wave.spv
+"$compiler" "${args[@]}" -fvk-u-shift 4 0 -E EmitMesh "$hlsl/UnifiedFieldMeshEmitCS.hlsl" -Fo emit.spv
+"${CXX:-c++}" -std=c++17 -Wall -Wextra -Werror -pedantic -O2 -I "$headers" -I "$root/source" \
+  "$root/tools/test_unified_field_software_vulkan.cpp" -l:libvulkan.so.1 -o test
+./test
+*/
+#include <vulkan/vulkan.h>
+#include "rendering/field/fieldcore.h"
+#include "rendering/field/fieldshapes.h"
+#include "rendering/field/fieldsurface.h"
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <initializer_list>
+#include <limits>
+#include <stdexcept>
+#include <string>
+#include <vector>
+#include <utility>
+
+void Require(bool ok, std::string what) {
+    if (!ok)
+        throw std::runtime_error(what);
+}
+void Vk(VkResult x, const char* what) {
+    Require(x == VK_SUCCESS, std::string(what) + " (" + std::to_string(x) + ")");
+}
+#define CALL(call) Vk(call, #call)
+template<typename T> T Struct(VkStructureType type) {
+    T result{};
+    result.sType = type;
+    return result;
+}
+
+struct Buffer {
+    VkDevice device{};
+    VkBuffer handle{};
+    VkDeviceMemory memory{};
+    VkDeviceSize size{};
+    void* data{};
+    Buffer() = default;
+    Buffer(const Buffer&) = delete;
+    Buffer& operator=(const Buffer&) = delete;
+    ~Buffer() {
+        if (data) vkUnmapMemory(device, memory);
+        if (handle) vkDestroyBuffer(device, handle, nullptr);
+        if (memory) vkFreeMemory(device, memory, nullptr);
+    }
+    template<typename T> T* As() { return static_cast<T*>(data); }
+};
+
+class Harness {
+    VkInstance instance{};
+    VkPhysicalDevice physical{};
+    VkDevice device{};
+    VkQueue queue{};
+    VkCommandPool commands{};
+    VkCommandBuffer command{};
+    VkDescriptorSetLayout layout{};
+    VkPipelineLayout pipelineLayout{};
+    VkDescriptorPool descriptorPool{};
+    VkDescriptorSet descriptorSet{};
+    VkPhysicalDeviceMemoryProperties memory{};
+    std::vector<VkPipeline> pipelines;
+    bool waveOperations{};
+
+public:
+    ~Harness() {
+        for (const auto p : pipelines) vkDestroyPipeline(device, p, nullptr);
+        if (commands) vkDestroyCommandPool(device, commands, nullptr);
+        if (descriptorPool) vkDestroyDescriptorPool(device, descriptorPool, nullptr);
+        if (pipelineLayout) vkDestroyPipelineLayout(device, pipelineLayout, nullptr);
+        if (layout) vkDestroyDescriptorSetLayout(device, layout, nullptr);
+        if (device) vkDestroyDevice(device, nullptr);
+        if (instance) vkDestroyInstance(instance, nullptr);
+    }
+    void Init() {
+        auto app = Struct<VkApplicationInfo>(VK_STRUCTURE_TYPE_APPLICATION_INFO);
+        app.pApplicationName = "Unified Field software Vulkan verification";
+        app.apiVersion = VK_API_VERSION_1_2;
+        auto i = Struct<VkInstanceCreateInfo>(VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO);
+        i.pApplicationInfo = &app;
+        CALL(vkCreateInstance(&i, nullptr, &instance));
+        uint32_t n{};
+        CALL(vkEnumeratePhysicalDevices(instance, &n, nullptr));
+        std::vector<VkPhysicalDevice> devices(n);
+        CALL(vkEnumeratePhysicalDevices(instance, &n, devices.data()));
+        uint32_t family{};
+        for (const auto p : devices) {
+            VkPhysicalDeviceProperties prop{};
+            vkGetPhysicalDeviceProperties(p, &prop);
+            if (prop.deviceType != VK_PHYSICAL_DEVICE_TYPE_CPU || prop.apiVersion < VK_API_VERSION_1_2)
+                continue;
+            uint32_t count{};
+            vkGetPhysicalDeviceQueueFamilyProperties(p, &count, nullptr);
+            std::vector<VkQueueFamilyProperties> families(count);
+            vkGetPhysicalDeviceQueueFamilyProperties(p, &count, families.data());
+            for (uint32_t f = 0; f < count; ++f) {
+                if ((families[f].queueFlags & VK_QUEUE_COMPUTE_BIT) == 0) continue;
+                physical = p;
+                family = f;
+                std::printf("Software Vulkan device: %s, API %u.%u.%u\n", prop.deviceName,
+                            VK_API_VERSION_MAJOR(prop.apiVersion), VK_API_VERSION_MINOR(prop.apiVersion),
+                            VK_API_VERSION_PATCH(prop.apiVersion));
+                break;
+            }
+            if (physical) break;
+        }
+        Require(physical != VK_NULL_HANDLE, "No Vulkan 1.2 CPU compute device; hardware is not allowed");
+        auto subgroup = Struct<VkPhysicalDeviceSubgroupProperties>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES);
+        auto properties = Struct<VkPhysicalDeviceProperties2>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2);
+        properties.pNext = &subgroup;
+        vkGetPhysicalDeviceProperties2(physical, &properties);
+        const VkSubgroupFeatureFlags required = VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT |
+                                                VK_SUBGROUP_FEATURE_BALLOT_BIT;
+        waveOperations = (subgroup.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) != 0 &&
+                         (subgroup.supportedOperations & required) == required;
+        auto scalar = Struct<VkPhysicalDeviceScalarBlockLayoutFeatures>(
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SCALAR_BLOCK_LAYOUT_FEATURES);
+        auto features = Struct<VkPhysicalDeviceFeatures2>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2);
+        features.pNext = &scalar;
+        vkGetPhysicalDeviceFeatures2(physical, &features);
+        Require(scalar.scalarBlockLayout == VK_TRUE, "scalarBlockLayout required for 20-byte HLSL queries");
+        const float priority = 1;
+        auto q = Struct<VkDeviceQueueCreateInfo>(VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO);
+        q.queueFamilyIndex = family;
+        q.queueCount = 1;
+        q.pQueuePriorities = &priority;
+        auto d = Struct<VkDeviceCreateInfo>(VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO);
+        d.queueCreateInfoCount = 1;
+        d.pQueueCreateInfos = &q;
+        d.pNext = &scalar;
+        CALL(vkCreateDevice(physical, &d, nullptr, &device));
+        vkGetDeviceQueue(device, family, 0, &queue);
+        vkGetPhysicalDeviceMemoryProperties(physical, &memory);
+
+        auto cp = Struct<VkCommandPoolCreateInfo>(VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO);
+        cp.queueFamilyIndex = family;
+        cp.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+        CALL(vkCreateCommandPool(device, &cp, nullptr, &commands));
+        auto ca = Struct<VkCommandBufferAllocateInfo>(VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO);
+        ca.commandPool = commands;
+        ca.commandBufferCount = 1;
+        ca.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        CALL(vkAllocateCommandBuffers(device, &ca, &command));
+
+        std::array<VkDescriptorSetLayoutBinding, 7> bindings{};
+        for (uint32_t b = 0; b < bindings.size(); ++b)
+            bindings[b] = {b, Kind(b), 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        auto li = Struct<VkDescriptorSetLayoutCreateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO);
+        li.bindingCount = bindings.size();
+        li.pBindings = bindings.data();
+        CALL(vkCreateDescriptorSetLayout(device, &li, nullptr, &layout));
+        auto lp = Struct<VkPipelineLayoutCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO);
+        lp.setLayoutCount = 1;
+        lp.pSetLayouts = &layout;
+        CALL(vkCreatePipelineLayout(device, &lp, nullptr, &pipelineLayout));
+        const VkDescriptorPoolSize sizes[] = {{Kind(0), 1}, {Kind(1), 6}};
+        auto dp = Struct<VkDescriptorPoolCreateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO);
+        dp.maxSets = 1;
+        dp.poolSizeCount = 2;
+        dp.pPoolSizes = sizes;
+        CALL(vkCreateDescriptorPool(device, &dp, nullptr, &descriptorPool));
+        auto da = Struct<VkDescriptorSetAllocateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO);
+        da.descriptorPool = descriptorPool;
+        da.descriptorSetCount = 1;
+        da.pSetLayouts = &layout;
+        CALL(vkAllocateDescriptorSets(device, &da, &descriptorSet));
+    }
+    bool HasWaveOperations() const { return waveOperations; }
+    static VkDescriptorType Kind(uint32_t binding) {
+        return binding == 0 ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    }
+    void Alloc(Buffer& b, VkDeviceSize size) {
+        b.device = device;
+        b.size = size;
+        auto desc = Struct<VkBufferCreateInfo>(VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO);
+        desc.size = size;
+        desc.usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+        desc.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        CALL(vkCreateBuffer(device, &desc, nullptr, &b.handle));
+        VkMemoryRequirements req{};
+        vkGetBufferMemoryRequirements(device, b.handle, &req);
+        auto ai = Struct<VkMemoryAllocateInfo>(VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO);
+        ai.allocationSize = req.size;
+        const VkMemoryPropertyFlags needed = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        for (; ai.memoryTypeIndex < memory.memoryTypeCount; ++ai.memoryTypeIndex) {
+            if ((req.memoryTypeBits & (1u << ai.memoryTypeIndex)) &&
+                (memory.memoryTypes[ai.memoryTypeIndex].propertyFlags & needed) == needed)
+                break;
+        }
+        Require(ai.memoryTypeIndex < memory.memoryTypeCount, "No coherent host-visible memory");
+        CALL(vkAllocateMemory(device, &ai, nullptr, &b.memory));
+        CALL(vkBindBufferMemory(device, b.handle, b.memory, 0));
+        CALL(vkMapMemory(device, b.memory, 0, size, 0, &b.data));
+        Fill(b, 0);
+    }
+    static void Fill(Buffer& b, int byte) { std::memset(b.data, byte, b.size); }
+    void Bind(uint32_t binding, Buffer& b, VkDeviceSize range = VK_WHOLE_SIZE) {
+        auto info = VkDescriptorBufferInfo{b.handle, 0, range};
+        auto update = Struct<VkWriteDescriptorSet>(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET);
+        update.dstSet = descriptorSet;
+        update.dstBinding = binding;
+        update.descriptorCount = 1;
+        update.descriptorType = Kind(binding);
+        update.pBufferInfo = &info;
+        vkUpdateDescriptorSets(device, 1, &update, 0, nullptr);
+    }
+    VkPipeline Compile(const char* file, const char* entry) {
+        std::ifstream input(file, std::ios::binary | std::ios::ate);
+        const std::streamoff size = input.tellg();
+        Require(input.good() && size > 0 && size % 4 == 0, file);
+        std::vector<uint32_t> words(static_cast<size_t>(size) / 4);
+        input.seekg(0);
+        Require(bool(input.read(reinterpret_cast<char*>(words.data()), size)), file);
+        auto module = Struct<VkShaderModuleCreateInfo>(VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO);
+        module.codeSize = static_cast<size_t>(size);
+        module.pCode = words.data();
+        VkShaderModule sm{};
+        CALL(vkCreateShaderModule(device, &module, nullptr, &sm));
+        auto desc = Struct<VkComputePipelineCreateInfo>(VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO);
+        desc.layout = pipelineLayout;
+        desc.stage = Struct<VkPipelineShaderStageCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO);
+        desc.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+        desc.stage.module = sm;
+        desc.stage.pName = entry;
+        VkPipeline pipeline{};
+        const auto status = vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &desc, nullptr, &pipeline);
+        vkDestroyShaderModule(device, sm, nullptr);
+        Vk(status, file);
+        pipelines.push_back(pipeline);
+        return pipeline;
+    }
+    void Dispatch(std::initializer_list<std::pair<VkPipeline, uint32_t>> passes) {
+        CALL(vkResetCommandBuffer(command, 0));
+        auto begin = Struct<VkCommandBufferBeginInfo>(VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO);
+        begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        CALL(vkBeginCommandBuffer(command, &begin));
+        vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout, 0, 1, &descriptorSet, 0, nullptr);
+        auto barrier = Struct<VkMemoryBarrier>(VK_STRUCTURE_TYPE_MEMORY_BARRIER);
+        barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        bool first = true;
+        for (const auto& [pipeline, groups] : passes) {
+            if (!first) vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &barrier, 0, nullptr, 0, nullptr);
+            first = false;
+            vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+            vkCmdDispatch(command, groups, 1, 1);
+        }
+        // Make writes visible both to the CPU readback and to a later
+        // compute submission (classification is consumed by validation).
+        barrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT | VK_ACCESS_SHADER_READ_BIT;
+        vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             0, 1, &barrier, 0, nullptr, 0, nullptr);
+        CALL(vkEndCommandBuffer(command));
+        auto submit = Struct<VkSubmitInfo>(VK_STRUCTURE_TYPE_SUBMIT_INFO);
+        submit.commandBufferCount = 1;
+        submit.pCommandBuffers = &command;
+        CALL(vkQueueSubmit(queue, 1, &submit, VK_NULL_HANDLE));
+        CALL(vkQueueWaitIdle(queue));
+    }
+};
+
+using V3 = UnifiedField::Vec3;
+using F4 = std::array<float, 4>;
+using U4 = std::array<uint32_t, 4>;
+struct Node { F4 a, b; U4 meta; };
+struct Query { float pos[3]; uint32_t first, count; };
+struct Result { float value; uint32_t material, kind, quality; };
+static_assert(sizeof(Node) == 48 && sizeof(Query) == 20 && sizeof(Result) == 16);
+
+void Evaluate(Harness& h) {
+    using namespace UnifiedField;
+    using namespace UnifiedField::Shapes;
+    const std::vector<Node> data{
+        {{2, 0, 0, 1}, {}, {0, 10, 0, 0}},     // 0: sphere
+        {{0, 0, 0, .5}, {1,2,1,0}, {2, 11, 0, 0}}, // 1: rounded box
+        {{}, {}, {6, 0, 0, 1}},                  // 2: union
+        {{0, 0, 0, 3}, {}, {0, 12, 0, 0}},       // 3: sphere shell
+        {{0, 0, 0, 1}, {}, {0, 13, 0, 0}},       // 4: hole
+        {{}, {}, {7, 0, 0, 1}},                  // 5: difference, local indices
+        {{0, -1, 0, .75}, {0,1,0,0}, {3, 14, 0, 0}}, // 6: capsule
+        {{0,4,0,0}, {0,1e20f,0,0}, {4,15,0,0}},  // 7: plane
+        {{0,0,0,.75}, {1.5f,0,0,0}, {5,16,0,0}}, // 8: gyroid (not distance)
+        {{}, {}, {7, 0, 0, 1}},                  // 9: invalid forward reference alone
+        {{}, {}, {255, 0, 0, 0}},                // 10: invalid opcode
+        {{0,0,0,-1}, {}, {0,17,0,0}},            // 11: invalid shape parameter
+    };
+    const std::pair<uint32_t,uint32_t> programs[]{
+        {0,1}, {1,1}, {0,3}, {3,3}, {6,1}, {7,1}, {8,1},
+        {9,1}, {10,1}, {11,1}, {12,1}, {0,0}, {0,33}, {11,2}, {0xffffffffu,2}
+    };
+    std::vector<Query> queries;
+    std::vector<Sample> reference;
+    for (uint32_t i = 0; i < 257; ++i) {
+        auto [first, count] = programs[i % std::size(programs)];
+        const Query query{{(int((i * 17) % 49) - 24) * .17f,
+                           (int((i * 23) % 43) - 21) * .21f,
+                           (int((i * 29) % 41) - 20) * .085f}, first, count};
+        queries.push_back(query);
+        const V3 p{query.pos[0], query.pos[1], query.pos[2]};
+        Sample expected;
+        switch (i % std::size(programs)) {
+        case 0: expected = Sphere(p, {2,0,0},1,10); break;
+        case 1: expected = RoundedBox(p,{}, {1,2,1}, .5, 11); break;
+        case 2: expected = Union(Sphere(p,{2,0,0},1,10), RoundedBox(p,{}, {1,2,1}, .5,11)); break;
+        case 3: expected = Difference(Sphere(p,{},3,12), Sphere(p,{},1,13)); break;
+        case 4: expected = Capsule(p,{0,-1,0}, {0,1,0},.75,14); break;
+        case 5: expected = Plane(p,{0,4,0},{0,1e20,0},15); break;
+        case 6: expected = Gyroid(p, {}, .75,1.5,16); break;
+        }
+        reference.push_back(expected);
+    }
+    queries.push_back(Query{{std::numeric_limits<float>::infinity(), 0, 0}, 0, 1});
+    reference.push_back(Sample{});
+    Buffer params, nodes, points, results;
+    h.Alloc(params, 16);
+    h.Alloc(nodes, data.size() * sizeof(Node));
+    h.Alloc(points, queries.size() * sizeof(Query));
+    h.Alloc(results, (reference.size() + 3u) * sizeof(Result));
+    *params.As<uint32_t>() = static_cast<uint32_t>(queries.size());
+    std::memcpy(nodes.data, data.data(), nodes.size);
+    std::memcpy(points.data, queries.data(), points.size);
+    Harness::Fill(results, 0xcc);
+    h.Bind(0, params); h.Bind(1, nodes); h.Bind(2, points); h.Bind(4, results);
+    const auto pipeline = h.Compile("eval.spv", "EvaluateMain");
+    h.Dispatch({{pipeline, 6}});
+    unsigned invalid = 0;
+    double maxError = 0;
+    for (size_t i = 0; i < reference.size(); ++i) {
+        const Sample expected = reference[i];
+        const Result result = results.As<Result>()[i];
+        const bool valid = expected.IsValid();
+        if (!valid) ++invalid;
+        Require(std::isfinite(result.value) && result.material == (valid ? expected.material : 0u) &&
+                result.kind == (valid ? static_cast<uint32_t>(expected.kind) : 0xffffffffu) &&
+                result.quality == (valid ? static_cast<uint32_t>(expected.quality) : 0u),
+                "Evaluator metadata at query " + std::to_string(i));
+        const double error = std::fabs(result.value - (valid ? expected.value : 0.0));
+        maxError = std::max(maxError, error);
+        Require(error <= 4e-6, "Evaluator numeric error at query " + std::to_string(i) + ": " + std::to_string(error));
+    }
+    uint32_t sentinel[12];
+    std::memset(sentinel, 0xcc, sizeof(sentinel));
+    Require(std::memcmp(results.As<Result>() + reference.size(), sentinel, sizeof(sentinel)) == 0, "evaluator overshot result bound");
+    std::printf("Runtime evaluator readback: %zu queries (%u invalid correctly rejected), max value error %.9g, output tail untouched\n",
+                reference.size(), invalid, maxError);
+}
+
+using Work = std::array<uint32_t, 2>;
+using Triangle = std::array<F4, 3>;
+static_assert(sizeof(Work) == 8 && sizeof(Triangle) == 48);
+
+bool Tail(const Buffer& b, VkDeviceSize byteOffset) {
+    const auto* bytes = static_cast<const unsigned char*>(b.data);
+    return std::all_of(bytes + byteOffset, bytes + b.size, [](unsigned char c) { return c == 0xcc; });
+}
+void Mesh(Harness& h) {
+    // Multirow, multislice and multiworkgroup. Integer-isoradius sphere has
+    // exact-zero corners and candidate holes, plus no clipping at the lattice.
+    const uint32_t nx = 9, ny = 7, nz = 7, count = nx*ny*nz;
+    constexpr uint32_t sentinelSlots = 3;
+    const auto sample = [](auto p) {
+        const auto x = p.x - 4.0, y = p.y - 3.0, z = p.z - 3.0;
+        return float(std::sqrt(x*x+y*y+z*z) - 2.0);
+    };
+    const auto nodeIndex = [&](uint32_t x, uint32_t y, uint32_t z) {
+        return (z * (ny+1) + y) * (nx+1) + x;
+    };
+    Buffer params, nodes, candidates, offsets, triangles, actual, status;
+    h.Alloc(params, 16); *params.As<U4>() = {nx, ny, nz, 0};
+    h.Alloc(nodes, sizeof(float)*(nx+1)*(ny+1)*(nz+1));
+    for (uint32_t z=0; z <= nz; ++z)
+        for (uint32_t y=0; y <= ny; ++y)
+            for (uint32_t x=0; x <= nx; ++x)
+                nodes.As<float>()[nodeIndex(x,y,z)] = sample(V3{double(x),double(y),double(z)});
+    h.Alloc(candidates, sizeof(Work)*(count+sentinelSlots));
+    h.Alloc(offsets, sizeof(uint32_t)*count);
+    h.Alloc(actual, sizeof(Work)*(count+sentinelSlots));
+    h.Alloc(status, sizeof(Work));
+    h.Bind(0, params); h.Bind(1, nodes); h.Bind(2, candidates); h.Bind(3, offsets); h.Bind(5, actual); h.Bind(6,status);
+    const auto classify = h.Compile("classify.spv", "main");
+    const auto validate = h.Compile("validate.spv", "ValidateReservations");
+    const auto emit = h.Compile("emit.spv", "EmitMesh");
+    const uint32_t groups = (count+63)/64;
+    Harness::Fill(candidates, 0xcc);
+    h.Dispatch({{classify, groups+1}});
+    Require(Tail(candidates, sizeof(Work)*count), "Classifier over-dispatch changed padding");
+
+    uint32_t reserved = 0;
+    // Independent CPU topological reference: construct all six corner chains
+    // by permutation of XYZ axes; strict positive/negative tested using normal float.
+    for (uint32_t z=0; z < nz; ++z) for (uint32_t y=0; y < ny; ++y) for (uint32_t x=0; x<nx; ++x) {
+        const unsigned i = (z*ny+y)*nx+x;
+        const Work w = candidates.As<Work>()[i];
+        std::array<unsigned,3> axes{1,2,4};
+        unsigned expected = 0;
+        do {
+            int inside = 0;
+            for (const unsigned c : {0u, axes[0], axes[0] | axes[1], 7u})
+                inside += nodes.As<float>()[nodeIndex(x+(c&1),y+((c>>1)&1),z+(c>>2))] < 0;
+            expected += std::min(inside, 4-inside);
+        } while (std::next_permutation(axes.begin(), axes.end()));
+        Require(w == Work{expected,0u}, "Classifier candidate mismatch at cell " + std::to_string(i));
+        offsets.As<uint32_t>()[i] = reserved;
+        reserved += w[0];
+    }
+    Require(reserved > 0, "Mesh fixture has no work");
+    params.As<U4>()->at(3) = reserved;
+    h.Alloc(triangles, sizeof(Triangle)*(reserved+sentinelSlots));
+    h.Bind(4,triangles);
+
+    auto reset = [&] {
+        Harness::Fill(triangles, 0xcc);
+        Harness::Fill(actual, 0xcc);
+        Harness::Fill(status, 0);
+    };
+    reset();
+    h.Dispatch({{validate, groups}, {emit, groups+1}});
+    Require(*status.As<Work>() == Work{0,count}, "Validator did not approve every reservation");
+    Require(Tail(actual, sizeof(Work)*count), "Emitter over-dispatch changed metadata padding");
+    Require(Tail(triangles, sizeof(Triangle)*reserved), "Emitter changed geometry padding");
+
+    FieldSurface::Mesh reference;
+    Require(FieldSurface::Extract({{}, {nx,ny,nz}, nx,ny,nz}, sample, reference) ==
+            FieldSurface::Status::Ok, "CPU extractor failed");
+    std::vector<bool> matched(reference.indices.size()/3);
+    uint32_t emitted = 0, holes = 0;
+    double maxError = 0;
+    for (uint32_t i=0; i<count; ++i) {
+        const Work w = actual.As<Work>()[i];
+        const uint32_t offset = offsets.As<uint32_t>()[i];
+        const auto bound = candidates.As<Work>()[i][0];
+        Require(w[0] <= bound && w[1] == 0, "Emitter actual count/status mismatch");
+        if (w[0] < bound) {
+            holes += bound-w[0];
+            const auto* hole = reinterpret_cast<const unsigned char*>(triangles.As<Triangle>()+offset+w[0]);
+            const size_t size = (bound-w[0])*sizeof(Triangle);
+            Require(std::all_of(hole, hole+size, [](unsigned char c) { return c==0xcc; }), "Emitter wrote a hole");
+        }
+        for (uint32_t j=0; j<w[0]; ++j) {
+            ++emitted;
+            const auto& face = triangles.As<Triangle>()[offset+j];
+            for (const auto& v : face)
+                Require(v[3]==1 && std::isfinite(v[0]) && std::isfinite(v[1]) && std::isfinite(v[2]),
+                        "Emitter wrote invalid position");
+            bool found = false;
+            for (size_t k=0; k<matched.size() && !found; ++k) if (!matched[k])
+                for (unsigned shift=0; shift<3 && !found; ++shift) {
+                    double error=0;
+                    for (unsigned v=0; v<3; ++v) {
+                        const auto p=reference.vertices[reference.indices[3*k+((v+shift)%3)]].position;
+                        error=std::max({error, std::fabs(face[v][0]-p.x),
+                                        std::fabs(face[v][1]-p.y), std::fabs(face[v][2]-p.z)});
+                    }
+                    if (error <= 3e-6) {
+                        found = true;
+                        matched[k] = true;
+                        maxError = std::max(maxError,error);
+                    }
+                }
+            Require(found, "Software Vulkan produced a face absent or flipped versus CPU");
+        }
+    }
+    Require(holes > 0, "Mesh case missed exact-zero underfill");
+    Require(emitted == matched.size() && std::all_of(matched.begin(), matched.end(), [](bool yes){return yes;}),
+            "CPU/Vulkan triangulation mismatch");
+    if (h.HasWaveOperations()) {
+        const auto validateWave = h.Compile("validate_wave.spv", "ValidateReservations");
+        std::vector<unsigned char> geometry(triangles.size);
+        std::memcpy(geometry.data(),triangles.data,triangles.size);
+        reset();
+        h.Dispatch({{validateWave, groups}, {emit, groups}});
+        Require(*status.As<Work>() == Work{0,count}, "Wave validator should approve every reservation");
+        Require(std::memcmp(geometry.data(),triangles.data,triangles.size)==0, "Wave and scalar output differ");
+    }
+
+    auto Reject = [&](uint32_t validation, uint32_t flag) {
+        reset();
+        h.Dispatch({{validate, validation}, {emit, groups}});
+        Require(Tail(triangles,0), "Rejected chunk wrote triangle data");
+        for (uint32_t i=0; i<count; ++i) {
+            const Work result = actual.As<Work>()[i];
+            Require(result[0]==0 && (result[1]&flag)==flag, "Rejection was not reported at cell "+std::to_string(i));
+        }
+        if (flag == 2) {
+            // Layout errors mark descriptor-visible diagnostic records,
+            // including over-dispatched padding. The triangle buffer stays pristine.
+            for (uint32_t i=count; i<count+sentinelSlots; ++i)
+                Require(actual.As<Work>()[i] == Work{0,2}, "Missing diagnostic on padded metadata");
+        } else {
+            Require(Tail(actual, sizeof(Work)*count), "Rejected valid layout changed metadata padding");
+        }
+    };
+    auto& first = offsets.As<uint32_t>()[0];
+    first=1; Reject(groups,4); first=0; // overflow/overlap in prefix
+    Reject(groups-1,4);                  // provably incomplete full-chunk approval
+    h.Bind(3,offsets, sizeof(uint32_t)*(count-1));
+    Reject(groups,2);                  // actual descriptor range one offset short
+    h.Bind(3,offsets);
+    h.Bind(6,status, sizeof(uint32_t));
+    Reject(groups,2);                  // actual 4-byte descriptor instead of 8-byte status
+    h.Bind(6,status);
+    auto& invalid = nodes.As<float>()[0];
+    invalid = std::numeric_limits<float>::quiet_NaN();
+    h.Dispatch({{classify,groups}});
+    Require(candidates.As<Work>()[0] == Work{0,1}, "Classifier did not reject nonfinite data");
+    Reject(groups,5);
+    std::printf("Runtime mesh readback: %u cells, %u emitted outward faces, %u zero-case holes, "
+                "max oriented position error %.9g, %s; five invalid chunks write zero triangles\n",
+                count, emitted, holes, maxError, h.HasWaveOperations() ? "scalar and WaveOps identical" : "scalar only (no subgroup support)");
+}
+
+int main() {
+    try {
+        Harness h;
+        h.Init();
+        Evaluate(h);
+        Mesh(h);
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "%s\n", e.what());
+        return 1;
+    }
+}
