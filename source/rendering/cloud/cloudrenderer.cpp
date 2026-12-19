@@ -1,5 +1,6 @@
 #include "pch.h"
 #include "cloudrenderer.h"
+#include "cloudpanoramahistory.h"
 #include "cloudwind.h"
 #include "rendererstate.h"
 #include "renderprofiler.h"
@@ -13,6 +14,7 @@
 #include "persistentpsocache.h"
 #include "camera.h"
 #include "atmospherelut.h"
+#include "lightingresources.h"
 
 namespace
 {
@@ -253,6 +255,39 @@ namespace
     // 直近の Render でパノラマを更新したか。雲を描かなかったフレームの後は反射に古い雲を出さない。
     bool g_PanoramaValid = false;
     UINT g_PanoramaFramesSinceUpdate = 0;
+    CloudPanoramaHistory::SolarSample g_PanoramaObservedSun;
+
+    CloudPanoramaHistory::SolarSample ObservePanoramaSun()
+    {
+        CloudPanoramaHistory::SolarSample sample;
+        const auto direction = AtmosphereLut::ResolveSkySunDirection();
+        sample.Direction = {direction.x, direction.y, direction.z};
+        sample.Valid = std::isfinite(direction.x) && std::isfinite(direction.y) && std::isfinite(direction.z);
+        const auto entity = LightingResources::GetCurrentSkySunEntity();
+        if (entity != g_kINVALID_ENTITY)
+        {
+            sample.Source = entity;
+            const auto& light = ComponentManager::GetComponentUnchecked<LightComponent>(entity);
+            const auto& sun = ComponentManager::GetComponentUnchecked<SunComponent>(entity);
+            const auto& cycle = DayNightCycle::GetSettings();
+            sample.Automatic = cycle.AutomaticLighting && sun.SyncDirectionalLight;
+            if (sample.Automatic)
+            {
+                // Ground RGB has an animated horizon fade; compare the actual cloud source instead.
+                sample.Irradiance.fill((std::max)(cycle.DayIntensity, 0.0f));
+            }
+            else
+            {
+                const float intensity = (std::max)(light.Intensity, 0.0f);
+                sample.Irradiance = {(std::max)(light.Color.x, 0.0f) * intensity,
+                                     (std::max)(light.Color.y, 0.0f) * intensity,
+                                     (std::max)(light.Color.z, 0.0f) * intensity};
+            }
+            for (float radiance : sample.Irradiance)
+                sample.Valid = sample.Valid && std::isfinite(radiance);
+        }
+        return sample;
+    }
     // 時間方向の蓄積の状態。Render が History を書き終えたら g_HistoryReady を立て、次の PrepareLighting が使う。
     bool g_HistoryReady = false;
     struct CloudHistoryIdentity
@@ -1607,9 +1642,12 @@ void CloudRenderer::Render(ID3D12GraphicsCommandList* commands, UINT frameIndex,
         // 合成は蓄積した結果を読む（t33）
         commands->SetGraphicsRootDescriptorTable(3, Gpu(kHistorySrv + index));
     }
-    const bool reusePanorama = panoramaHistory && !g_PanoramaNeedsClear &&
-                               g_PanoramaFramesSinceUpdate + 1 < kPanoramaUpdateInterval;
-    if (reusePanorama)
+    using PanoramaUpdate = CloudPanoramaHistory::Update;
+    const auto panoramaUpdate = g_PanoramaPso
+        ? CloudPanoramaHistory::Observe(g_PanoramaObservedSun, ObservePanoramaSun(), panoramaHistory,
+                                       g_PanoramaNeedsClear, g_PanoramaFramesSinceUpdate, kPanoramaUpdateInterval)
+        : PanoramaUpdate::Replace;
+    if (panoramaUpdate == PanoramaUpdate::Reuse)
     {
         ++g_PanoramaFramesSinceUpdate;
         g_PanoramaValid = true;
@@ -1622,7 +1660,7 @@ void CloudRenderer::Render(ID3D12GraphicsCommandList* commands, UINT frameIndex,
         Transition(commands, g_Panorama.Get(), kNoiseRead, D3D12_RESOURCE_STATE_RENDER_TARGET);
         const D3D12_CPU_DESCRIPTOR_HANDLE target = g_PanoramaRtvHeap->GetCPUDescriptorHandleForHeapStart();
         // 前の値が無い・古いときは混ぜずに上書きする
-        const float blend = panoramaHistory && !g_PanoramaNeedsClear ? kPanoramaBlend : 1.0f;
+        const float blend = panoramaUpdate == PanoramaUpdate::Blend && !g_PanoramaNeedsClear ? kPanoramaBlend : 1.0f;
         if (g_PanoramaNeedsClear)
         {
             const float transparent[4] = {0.0f, 0.0f, 0.0f, 0.0f};
