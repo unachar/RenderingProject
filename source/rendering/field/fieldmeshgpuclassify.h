@@ -133,6 +133,46 @@ namespace UnifiedField::FieldMeshGpuClassify
             return !FAILED(r.buffer.resource->GetHeapProperties(&heap, nullptr)) && heap.Type == r.heap;
         }
 
+        template<std::size_t N>
+        bool CheckResources(ID3D12Device* device, const std::array<Requirement, N>& resources) noexcept
+        {
+            for (std::size_t i = 0; i < N; ++i)
+            {
+                if (!CheckResource(device, resources[i]))
+                    return false;
+                for (std::size_t j = 0; j < i; ++j)
+                    if (resources[j].buffer.resource == resources[i].buffer.resource)
+                        return false;
+            }
+            return true;
+        }
+
+        template<std::size_t N>
+        bool CheckTables(ID3D12Device* device, ID3D12DescriptorHeap* heap,
+                         const std::array<D3D12_GPU_DESCRIPTOR_HANDLE, N>& views) noexcept
+        {
+            if (!SameDevice(heap, device))
+                return false;
+            const auto desc = heap->GetDesc();
+            if (desc.Type != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV ||
+                !(desc.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE))
+                return false;
+            const auto first = heap->GetGPUDescriptorHandleForHeapStart().ptr;
+            const auto stride = device->GetDescriptorHandleIncrementSize(desc.Type);
+            if (!first || !stride)
+                return false;
+            for (std::size_t i = 0; i < N; ++i)
+            {
+                const auto ptr = views[i].ptr;
+                if (ptr < first || (ptr - first) % stride || (ptr - first) / stride >= desc.NumDescriptors)
+                    return false;
+                for (std::size_t j = 0; j < i; ++j)
+                    if (views[j].ptr == ptr)
+                        return false;
+            }
+            return true;
+        }
+
         constexpr auto Classify = Pipeline::Describe(Pipeline::Family::Classify);
         constexpr auto Scan = Pipeline::Describe(Pipeline::Family::Scan);
         static_assert(Classify->viewCount == 2 && Scan->viewCount == 6);
@@ -195,6 +235,40 @@ namespace UnifiedField::FieldMeshGpuClassify
                 list->SetComputeRootDescriptorTable(family.views[i].rootSlot, views[i]);
             list->Dispatch(groups, 1, 1);
         }
+        struct ScanRecording
+        {
+            BufferState work, status, local, totals, bases, offsets;
+            std::uint32_t cells, triangleLimit, blocks;
+            std::array<D3D12_GPU_DESCRIPTOR_HANDLE, 6> views;
+        };
+
+        // Reuse the actual shader order and state edges for both prefix scans.
+        // The caller must zero the status and validate every input before recording.
+        inline void RecordScan(ID3D12GraphicsCommandList* list, const Pipeline::NativePass* native,
+                               const ScanRecording& scan) noexcept
+        {
+            Barriers<6> begin;
+            begin.To(scan.work, Srv);
+            begin.To(scan.status, Uav);
+            begin.To(scan.local, Uav);
+            begin.To(scan.totals, Uav);
+            begin.To(scan.bases, Uav);
+            begin.To(scan.offsets, Uav);
+            begin.Emit(list);
+            const std::array<std::uint32_t, Pipeline::ConstantsDwords> constants{
+                scan.cells, scan.triangleLimit, 0, 0};
+            Dispatch(list, native[0], *Scan, constants, scan.views, scan.blocks);
+
+            const std::array<D3D12_RESOURCE_BARRIER, 2> beforeSums{{
+                UavBarrier(scan.totals.resource), UavBarrier(scan.status.resource)}};
+            list->ResourceBarrier(static_cast<UINT>(beforeSums.size()), beforeSums.data());
+            Dispatch(list, native[1], *Scan, constants, scan.views, 1);
+
+            const std::array<D3D12_RESOURCE_BARRIER, 3> beforeScatter{{
+                UavBarrier(scan.bases.resource), UavBarrier(scan.local.resource), UavBarrier(scan.status.resource)}};
+            list->ResourceBarrier(static_cast<UINT>(beforeScatter.size()), beforeScatter.data());
+            Dispatch(list, native[2], *Scan, constants, scan.views, scan.blocks);
+        }
     }
 
     // Record into the caller's OPEN direct graphics command list. Its globally
@@ -246,25 +320,8 @@ namespace UnifiedField::FieldMeshGpuClassify
             job.blockBases.table.gpu, job.offsets.table.gpu, job.status.table.gpu}};
         const std::array<D3D12_GPU_DESCRIPTOR_HANDLE, 8> allViews{{
             classify[0], classify[1], scan[0], scan[1], scan[2], scan[3], scan[4], scan[5]}};
-        if (!SameDevice(job.heap, device))
+        if (!CheckTables(device, job.heap, allViews))
             return Status::InvalidTable;
-        const auto heapDesc = job.heap->GetDesc();
-        if (heapDesc.Type != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV ||
-            !(heapDesc.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE))
-            return Status::InvalidTable;
-        const auto first = job.heap->GetGPUDescriptorHandleForHeapStart().ptr;
-        const auto stride = device->GetDescriptorHandleIncrementSize(heapDesc.Type);
-        if (!first || !stride)
-            return Status::InvalidTable;
-        for (std::size_t i = 0; i < allViews.size(); ++i)
-        {
-            const auto ptr = allViews[i].ptr;
-            if (ptr < first || (ptr - first) % stride || (ptr - first) / stride >= heapDesc.NumDescriptors)
-                return Status::InvalidTable;
-            for (std::size_t j = 0; j < i; ++j)
-                if (allViews[j].ptr == ptr)
-                    return Status::InvalidTable;
-        }
 
         constexpr std::uint64_t statusBytes = sizeof(Budget::ScanStatusRecord);
         const std::array<Requirement, 9> resources{{
@@ -277,14 +334,8 @@ namespace UnifiedField::FieldMeshGpuClassify
             {job.status.buffer, statusBytes, D3D12_HEAP_TYPE_DEFAULT, false, true},
             {{job.zeroUpload, D3D12_RESOURCE_STATE_GENERIC_READ}, statusBytes, D3D12_HEAP_TYPE_UPLOAD},
             {{job.statusReadback, CopyDst}, statusBytes, D3D12_HEAP_TYPE_READBACK}}};
-        for (std::size_t i = 0; i < resources.size(); ++i)
-        {
-            if (!CheckResource(device, resources[i]))
-                return Status::InvalidResource;
-            for (std::size_t j = 0; j < i; ++j)
-                if (resources[j].buffer.resource == resources[i].buffer.resource)
-                    return Status::InvalidResource;
-        }
+        if (!CheckResources(device, resources))
+            return Status::InvalidResource;
 
         Barriers<3> start;
         start.To(job.status.buffer, CopyDst);
@@ -296,28 +347,9 @@ namespace UnifiedField::FieldMeshGpuClassify
             job.cells[0], job.cells[1], job.cells[2], 0};
         Dispatch(list, native[0], *Classify, classifyConstants, classify, phase.layout.dispatchGroupsX);
 
-        Barriers<6> scanBegin;
-        scanBegin.To({job.candidates.buffer.resource, Uav}, Srv);
-        scanBegin.To({job.status.buffer.resource, CopyDst}, Uav);
-        scanBegin.To(job.local.buffer, Uav);
-        scanBegin.To(job.blockTotals.buffer, Uav);
-        scanBegin.To(job.blockBases.buffer, Uav);
-        scanBegin.To(job.offsets.buffer, Uav);
-        scanBegin.Emit(list);
-        const std::array<std::uint32_t, Pipeline::ConstantsDwords> scanConstants{
-            phase.layout.cellCount, job.triangleLimit, 0, 0};
-        Dispatch(list, native[1], *Scan, scanConstants, scan, phase.scan.blockCount);
-
-        const std::array<D3D12_RESOURCE_BARRIER, 2> beforeSums{{
-            UavBarrier(job.blockTotals.buffer.resource), UavBarrier(job.status.buffer.resource)}};
-        list->ResourceBarrier(static_cast<UINT>(beforeSums.size()), beforeSums.data());
-        Dispatch(list, native[2], *Scan, scanConstants, scan, 1);
-
-        const std::array<D3D12_RESOURCE_BARRIER, 3> beforeScatter{{
-            UavBarrier(job.blockBases.buffer.resource), UavBarrier(job.local.buffer.resource),
-            UavBarrier(job.status.buffer.resource)}};
-        list->ResourceBarrier(static_cast<UINT>(beforeScatter.size()), beforeScatter.data());
-        Dispatch(list, native[3], *Scan, scanConstants, scan, phase.scan.blockCount);
+        RecordScan(list, native.data() + 1, {{job.candidates.buffer.resource, Uav}, {job.status.buffer.resource, CopyDst},
+            job.local.buffer, job.blockTotals.buffer, job.blockBases.buffer, job.offsets.buffer,
+            phase.layout.cellCount, job.triangleLimit, phase.scan.blockCount, scan});
 
         Barriers<2> finish;
         finish.To({job.status.buffer.resource, Uav}, CopySrc);
