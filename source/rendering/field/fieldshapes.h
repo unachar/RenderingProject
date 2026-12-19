@@ -213,4 +213,101 @@ namespace UnifiedField::Shapes
             return {};
         return displacement == 0.0 ? sample : Sample::Implicit(sample.value + displacement, sample.material);
     }
+
+    namespace DomainDetail
+    {
+        inline Sample Signed(Sample sample)
+        {
+            return sample.IsValid() && sample.kind == FieldKind::SignedSurface ? sample : Sample{};
+        }
+
+        template<class Evaluate>
+        inline Sample ImplicitAt(Vec3 local, Evaluate& evaluate)
+        {
+            if (!Detail::Finite(local))
+                return {};
+            auto result = Signed(evaluate(local));
+            result.quality = DistanceQuality::None;
+            return result;
+        }
+    }
+
+    // The caller supplies the value of its coordinate warp at p. A pointwise
+    // zero displacement still cannot certify a bound on the whole warp.
+    template<class Evaluate>
+    inline Sample Warp(Vec3 p, Vec3 offset, Evaluate&& evaluate)
+    {
+        return DomainDetail::ImplicitAt({p.x+offset.x, p.y+offset.y, p.z+offset.z}, evaluate);
+    }
+
+    // Inverse twist map around local Y. The angular rate is radians per unit.
+    template<class Evaluate>
+    inline Sample TwistY(Vec3 p, double angularRate, Evaluate&& evaluate)
+    {
+        if (!Detail::Finite(p) || !std::isfinite(angularRate))
+            return {};
+        if (angularRate == 0.0)
+            return DomainDetail::Signed(evaluate(p));
+        const double phase = angularRate*p.y;
+        if (!std::isfinite(phase))
+            return {};
+        const double c = std::cos(phase), s = std::sin(phase);
+        return DomainDetail::ImplicitAt({std::fma(c,p.x,s*p.z), p.y, std::fma(-s,p.x,c*p.z)}, evaluate);
+    }
+
+    // Inverse taper where the XZ scale is positive. Use an evaluation box
+    // inside the nonsingular chart rather than crossing the scale-zero plane.
+    template<class Evaluate>
+    inline Sample TaperY(Vec3 p, double slope, Evaluate&& evaluate)
+    {
+        if (!Detail::Finite(p) || !std::isfinite(slope))
+            return {};
+        if (slope == 0.0)
+            return DomainDetail::Signed(evaluate(p));
+        const double width = std::fma(slope,p.y,1.0);
+        if (!Detail::PositiveLength(width))
+            return {};
+        return DomainDetail::ImplicitAt({p.x/width,p.y,p.z/width}, evaluate);
+    }
+
+    // Inverse circular bend. The undeformed X axis follows a positive-Y arc
+    // of radius radius around (0,radius). A finite arc limit avoids the branch
+    // cut; the chart axis and samples outside the declared chart are invalid.
+    template<class Evaluate>
+    inline Sample BendXY(Vec3 p, double radius, double maxAngleRadians, Evaluate&& evaluate)
+    {
+        constexpr double pi = 3.14159265358979323846;
+        if (!Detail::Finite(p) || !Detail::PositiveLength(radius) ||
+            !(maxAngleRadians > 0.0 && maxAngleRadians < pi))
+            return {};
+        const double radialY = radius-p.y;
+        const double radial = std::hypot(p.x,radialY);
+        if (!Detail::PositiveLength(radial))
+            return {};
+        const double theta = std::atan2(p.x,radialY);
+        if (std::abs(theta) > maxAngleRadians)
+            return {};
+        return DomainDetail::ImplicitAt({radius*theta,radius-radial,p.z}, evaluate);
+    }
+
+    // Fold into the half-open interval [-period/2,+period/2). Only fields
+    // whose face values agree are continuous across the seams; this adapter
+    // promises neither continuity for arbitrary inputs nor a distance bound.
+    template<class Evaluate>
+    inline Sample RepeatCentered(Vec3 p, Vec3 period, Evaluate&& evaluate)
+    {
+        if (!Detail::Finite(p) || !Detail::PositiveLength(period.x*0.5) ||
+            !Detail::PositiveLength(period.y*0.5) || !Detail::PositiveLength(period.z*0.5))
+            return {};
+        const auto repeat = [](double value, double width) {
+            double local = std::fmod(value,width);
+            const double half = width*0.5;
+            if (local >= half)
+                local -= width;
+            else if (local < -half)
+                local += width;
+            return local;
+        };
+        return DomainDetail::ImplicitAt({repeat(p.x,period.x),repeat(p.y,period.y),repeat(p.z,period.z)}, evaluate);
+    }
 }

@@ -116,5 +116,27 @@ int main()
     CHECK(S::Displace(unit({1,0,0}), .25).value==.25);
     CHECK(S::Displace(unit({1,0,0}), .25).quality==DistanceQuality::None);
 
+    const auto positiveX = [](Vec3 p) { return S::Plane(p, {}, {1,0,0}, 19); };
+    const double pi = std::acos(-1.0);
+    const auto warp = S::Warp({1,0,0}, {-.5,0,0}, positiveX);
+    CHECK(warp.IsValid() && warp.value==.5 && warp.quality==DistanceQuality::None);
+    CHECK(!S::Warp({1,0,0}, {n,0,0}, positiveX).IsValid());
+    const auto twisted = S::TwistY({0,1,1}, pi*.5, positiveX);
+    CHECK(twisted.IsValid() && std::abs(twisted.value-1)<2e-12 && twisted.quality==DistanceQuality::None);
+    CHECK(Exact(S::TwistY({2,1,1}, 0, positiveX), 2));
+    CHECK(!S::TwistY({1,1,1}, n, positiveX).IsValid());
+    auto taper = S::TaperY({3,1,0}, .5, positiveX);
+    CHECK(taper.IsValid() && taper.value==2 && taper.quality==DistanceQuality::None);
+    CHECK(!S::TaperY({3,-2,0}, .5, positiveX).IsValid());
+    const auto bent = S::BendXY({std::sqrt(2.0), 2-std::sqrt(2.0), 0}, 2, 1, positiveX);
+    CHECK(bent.IsValid() && std::abs(bent.value-pi*.5)<2e-12 && bent.quality==DistanceQuality::None);
+    CHECK(!S::BendXY({0,2,0}, 2, 1, positiveX).IsValid()); // Chart axis has no unique inverse.
+    CHECK(!S::BendXY({0,4,0}, 2, 1, positiveX).IsValid()); // Beyond the declared arc.
+    CHECK(S::RepeatCentered({.25,0,0}, {2,2,2}, positiveX).value==.25);
+    CHECK(S::RepeatCentered({2.25,0,0}, {2,2,2}, positiveX).value==.25);
+    CHECK(S::RepeatCentered({-1.75,0,0}, {2,2,2}, positiveX).value==.25);
+    CHECK(S::RepeatCentered({1,0,0}, {2,2,2}, positiveX).value==-1);
+    CHECK(!S::RepeatCentered({1,0,0}, {0,2,2}, positiveX).IsValid());
+
     std::printf("Field analytic shapes: %u checks passed.\n",checks);
 }
