@@ -194,3 +194,41 @@ Studio noise evaluator; no noise implementation is duplicated here.
 c++ -std=c++17 -O2 -Wall -Wextra -Werror -pedantic -Isource \
   tools/test_field_shapes.cpp -o /tmp/field_shapes && /tmp/field_shapes
 ```
+
+## CPU references for the next integration pass
+
+- The same FieldCore sample type distinguishes absolute kelvin, pascal,
+  water mass fraction (not relative humidity), emission, extinction and
+  discrete material IDs. Vector and velocity samples use a separate value
+  representation. The affine scalar and rigid-flow evaluators validate SI
+  values without adding a new simulation or changing ScientificField.
+- `fieldtrace.h` clips local-space rays to an AABB. It advances only with
+  certified distances, distinguishes near-surface proximity from bracketed
+  roots, and reports budget/precision failure rather than switching to an
+  unsafe minimum step. A supplied continuous implicit function can refine a
+  caller-proven bracket without using its values as step lengths.
+- `volumeoptics.h` solves piecewise-constant Beer–Lambert attenuation, local
+  emission and single scattering with normalized Henyey–Greenstein for a
+  scalar radiance channel. Direct-light visibility is a caller input. It is
+  not an engine draw pass or a multiple-scattering model.
+- `planeterosion.h` applies the same excess-slope thermal transport used in
+  Procedural Studio on a bounded metric height patch. The halo width equals
+  the iteration count so independently cropped neighboring patches can agree
+  exactly. It is not hydraulic erosion or a cube-face crossing.
+- `test_planet_transition_topology.py` is a reproducible proof fixture for
+  adapting the existing tetrahedral sample faces to 2:1 regions. Its exact
+  integer/rational checks cover face, edge and corner contacts, including
+  zero-valued samples. A deliberately broken edge-sharing version must fail.
+  The tested recipe is not yet the engine's streaming transition mesh.
+
+Run from the checkout, without DirectX or Windows:
+
+```sh
+for source in tools/test_physical_fields.cpp tools/test_field_trace.cpp \
+              tools/test_field_volume_optics.cpp tools/test_planet_erosion.cpp; do
+  exe="/tmp/$(basename "$source" .cpp)"
+  c++ -std=c++17 -O2 -Wall -Wextra -Werror -pedantic -Isource "$source" -o "$exe" &&
+  "$exe" || exit 1
+done
+python3 tools/test_planet_transition_topology.py
+```
