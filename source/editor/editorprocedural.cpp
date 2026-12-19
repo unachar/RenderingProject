@@ -435,8 +435,9 @@ void ImGuiManager::DrawProceduralWindow()
                                "同一 LOD のプレビュー専用で保存や Undo の対象にはなりません。Play や Undo/Redo を行うと停止します。");
             ImGui::TextUnformatted(ProceduralScene::PlanetPreviewStatus());
             ImGui::Separator();
+            enum class PlanetBake { Off, Baked, Thermal };
             static FieldRecipes::Recipe recipe;
-            static bool planetPatch = false;
+            static PlanetBake planetPatch = PlanetBake::Off;
             static float placement[3]{};
             static std::future<FieldBake> job;
             static FieldSurface::Mesh baked;
@@ -455,8 +456,8 @@ void ImGuiManager::DrawProceduralWindow()
                 }
                 catch (const std::exception&)
                 {
-                    status = planetPatch ? "固定地形パッチの生成に失敗しました。"
-                                         : "表面の生成に失敗しました。解像度を下げて再試行してください。";
+                    status = planetPatch != PlanetBake::Off ? "固定地形パッチの生成に失敗しました。"
+                                                            : "表面の生成に失敗しました。解像度を下げて再試行してください。";
                 }
             }
 
@@ -464,29 +465,41 @@ void ImGuiManager::DrawProceduralWindow()
             ImGui::TextWrapped("フィールドの表面をメッシュ化してシーンに配置します。"
                                "シーンには形状を保存し、SDFを作り直すための設定は別のレシピに保存できます。");
             ImGui::BeginDisabled(job.valid());
-            const bool wasPlanetPatch = planetPatch;
+            const auto wasPlanetPatch = planetPatch;
             auto draft = recipe;
-            const char* presetName = planetPatch ? PatchPreview::Name : FieldPresets::Name(draft.Shape);
+            const auto presetLabel = [](PlanetBake mode, FieldPresets::Preset shape)
+            {
+                if (mode == PlanetBake::Thermal)
+                    return static_cast<const char*>(PatchPreview::ThermalName);
+                if (mode == PlanetBake::Baked)
+                    return static_cast<const char*>(PatchPreview::Name);
+                return FieldPresets::Name(shape);
+            };
+            const char* presetName = presetLabel(planetPatch, draft.Shape);
             if (ImGui::BeginCombo("プリセット", presetName))
             {
                 for (int i = 0; i < static_cast<int>(FieldPresets::Preset::Count); ++i)
                 {
                     const auto entry = static_cast<FieldPresets::Preset>(i);
-                    const bool selected = !planetPatch && draft.Shape == entry;
+                    const bool selected = planetPatch == PlanetBake::Off && draft.Shape == entry;
                     if (ImGui::Selectable(FieldPresets::Name(entry), selected) && !selected)
                     {
                         draft.Shape = entry;
-                        planetPatch = false;
+                        planetPatch = PlanetBake::Off;
                     }
                 }
-                if (ImGui::Selectable(PatchPreview::Name, planetPatch) && !planetPatch)
-                {
-                    planetPatch = true;
-                }
+                if (ImGui::Selectable(PatchPreview::Name, planetPatch == PlanetBake::Baked))
+                    planetPatch = PlanetBake::Baked;
+                if (ImGui::Selectable(PatchPreview::ThermalName, planetPatch == PlanetBake::Thermal))
+                    planetPatch = PlanetBake::Thermal;
                 ImGui::EndCombo();
             }
-            if (planetPatch)
+            if (planetPatch != PlanetBake::Off)
+            {
                 ImGui::TextWrapped("同じ解像度の地形2チャンクを縮小して配置します。惑星全体やLODの切り替えは含みません。");
+                if (planetPatch == PlanetBake::Thermal)
+                    ImGui::TextWrapped("土砂が急な斜面から低い場所へ移動する熱侵食の効果を強めた見本です。水による侵食は含みません。");
+            }
             else
                 DrawRecipeParameters(draft);
 
@@ -505,10 +518,10 @@ void ImGuiManager::DrawProceduralWindow()
             if (ImGui::Button("SDFレシピを開く...") && LoadFieldRecipe(recipe, status))
             {
                 baked = {};
-                planetPatch = false;
+                planetPatch = PlanetBake::Off;
             }
             ImGui::SameLine();
-            ImGui::BeginDisabled(planetPatch);
+            ImGui::BeginDisabled(planetPatch != PlanetBake::Off);
             if (ImGui::Button("SDFレシピを新規保存..."))
                 SaveFieldRecipe(recipe, status);
             ImGui::SetItemTooltip("倍率・回転・等値面と解像度を保存します。既存ファイルは上書きしません。");
@@ -519,10 +532,14 @@ void ImGuiManager::DrawProceduralWindow()
                 baked = {};
                 try
                 {
-                    job = std::async(std::launch::async, [params = recipe, isPlanet = planetPatch] {
+                    job = std::async(std::launch::async, [params = recipe, mode = planetPatch] {
                         FieldBake result;
-                        result.Status = isPlanet ? PatchPreview::Build(result.Mesh)
-                                                 : FieldRecipes::Build(params, result.Mesh);
+                        if (mode == PlanetBake::Thermal)
+                            result.Status = PatchPreview::BuildThermal(result.Mesh);
+                        else if (mode == PlanetBake::Baked)
+                            result.Status = PatchPreview::Build(result.Mesh);
+                        else
+                            result.Status = FieldRecipes::Build(params, result.Mesh);
                         return result;
                     });
                     status = "表面を生成中です。";
@@ -554,7 +571,7 @@ void ImGuiManager::DrawProceduralWindow()
                     if (entity.IsValid())
                     {
                         entity.Add<TransformComponent>().Add<MeshComponent>().Add<MaterialComponent>().Add<NameComponent>();
-                        entity.SetName(std::string(planetPatch ? PatchPreview::Name : FieldPresets::Name(recipe.Shape)) +
+                        entity.SetName(std::string(presetLabel(planetPatch, recipe.Shape)) +
                                        " " + std::to_string(entity.GetID()));
                         auto& transform = entity.Get<TransformComponent>();
                         transform.Position = {placement[0], placement[1], placement[2]};
