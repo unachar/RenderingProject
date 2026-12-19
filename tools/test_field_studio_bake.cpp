@@ -1,4 +1,5 @@
 #include "rendering/field/fieldstudiobake.h"
+#include "rendering/field/fieldmeshbridge.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -103,7 +104,41 @@ int main()
     const auto retainedIndices=displaced.indices;
     Require(S::Build(S::Planet::NestedEarthGlobe,recipe,displaced,Nested::Focus{1,0})!=FieldSurface::Status::Ok);
     Require(displaced.indices==retainedIndices && displaced.vertices.front().position.x==retained.x);
+    const auto crossFace=S::Planet::CrossFaceEarthGlobe;
+    Require(labels.emplace(S::Label(crossFace,recipe.Shape)).second && S::IsFixedEarth(crossFace));
+    Require(S::SameFocus({180,30},{-180,30}) && S::SameFocus({-80,90},{20,90}) &&
+            !S::SameFocus({0,90},{0,89}) && !S::SameFocus({45,0},{-45,0}));
+    UnifiedField::Vec3 dir{};
+    Require(S::TryDirection({-99,-90},dir) && dir.x==0 && dir.y==-1 && dir.z==0);
+    Require(S::TryDirection({},dir) && dir.x==0 && dir.y==0 && dir.z==-1);
+    Require(S::TryDirection({90,0},dir) && dir.x>.9999 && std::abs(dir.z)<1.e-12);
+    // Bake with the public editor route; finest triangles must straddle both
+    // sides of the requested +X/-Z border of the scaled globe.
+    Require(S::Build(crossFace,recipe,mesh,{}, {45,0})==FieldSurface::Status::Ok);
+    std::vector<Vertex> gpuVertices;
+    Require(FieldMeshBridge::Expand(mesh,gpuVertices) && gpuVertices.size()==mesh.indices.size());
+    unsigned fineX=0, fineZ=0;
+    for(std::size_t i=0;i<mesh.indices.size();i+=3)
+    {
+        const auto a=mesh.vertices[mesh.indices[i]].position;
+        const auto b=mesh.vertices[mesh.indices[i+1]].position;
+        const auto c=mesh.vertices[mesh.indices[i+2]].position;
+        const auto ab=FieldSurface::detail::sub(a,b);
+        const double radius=std::hypot(a.x,a.y,a.z);
+        Require(radius>3.98 && radius<4.02);
+        if (std::hypot(ab.x,ab.y,ab.z)>.003) continue;
+        const double x=a.x+b.x+c.x, y=a.y+b.y+c.y, z=a.z+b.z+c.z;
+        Require(x>8.0 && z<-8.0 && std::abs(y)<0.2);
+        if(x > -z) ++fineX;
+        if(x < -z) ++fineZ;
+    }
+    Require(fineX>0 && fineZ>0);
+    const auto seamTopology=mesh.indices;
+    const auto seamPosition=mesh.vertices.front().position;
+    Require(S::Build(crossFace,recipe,mesh,{}, {0,91})==FieldSurface::Status::InvalidGrid &&
+            S::Build(crossFace,recipe,mesh,{}, {std::numeric_limits<float>::quiet_NaN(),0})==FieldSurface::Status::InvalidGrid);
+    Require(mesh.indices==seamTopology && mesh.vertices.front().position.x==seamPosition.x);
     const auto saved=mesh.indices.size();
     Require(S::Build(static_cast<S::Planet>(9),recipe,mesh)==FieldSurface::Status::InvalidGrid && mesh.indices.size()==saved);
-    std::printf("Field Studio bake routes: %u checks, all 8 modes use real geometry.\n", checks);
+    std::printf("Field Studio bake routes: %u checks, all 9 modes use real geometry; seam fine triangles: +X=%u, -Z=%u.\n", checks,fineX,fineZ);
 }

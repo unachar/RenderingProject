@@ -10,7 +10,7 @@ ROOT = Path(__file__).resolve().parents[1]
 IMGUI = ROOT / "External" / "ImGUI"
 PRELUDE = r"""
 #include "imgui.h"
-#include "rendering/field/planetnestedearth.h"
+#include "rendering/field/fieldstudiobake.h"
 #include <algorithm>
 #include <cassert>
 #include <cstdio>
@@ -67,22 +67,58 @@ int main()
     click(reset,true); assert(focus.u==dragged.u && focus.v==dragged.v);
     click(reset,false); assert(!focus.u && !focus.v);
     assert(ImGui::GetDrawData() && ImGui::GetDrawData()->TotalVtxCount>0);
+    namespace S=UnifiedField::FieldStudioBake;
+    S::GlobeFocus global{};
+    ImVec2 seam{},zero{},west{},north{};
+    auto globeFrame=[&](ImVec2 mouse,bool pressed,bool locked=false)
+    {
+        io.AddMousePosEvent(mouse.x,mouse.y);
+        io.AddMouseButtonEvent(0,pressed);
+        ImGui::NewFrame();
+        ImGui::SetNextWindowPos({8,8});
+        ImGui::SetNextWindowSize({560,480});
+        ImGui::Begin("Global focus");
+        const auto top=ImGui::GetCursorScreenPos();
+        const float h=ImGui::GetFrameHeight(), width=ImGui::CalcItemWidth();
+        west={top.x+.15f*width,top.y+h*.5f};
+        north={top.x+.85f*width,top.y+ImGui::GetFrameHeightWithSpacing()+h*.5f};
+        ImGui::BeginDisabled(locked);
+        const bool changed=DrawCrossFaceEarthFocus(global);
+        const auto a=ImGui::GetItemRectMin(),b=ImGui::GetItemRectMax();
+        zero={(a.x+b.x)*.5f,(a.y+b.y)*.5f};
+        seam={top.x+5,zero.y};
+        ImGui::EndDisabled(); ImGui::End(); ImGui::Render();
+        return changed;
+    };
+    globeFrame({0,0},false); globeFrame({0,0},false);
+    auto tap=[&](ImVec2 pos,bool locked=false)
+    {
+        globeFrame(pos,false,locked);
+        const bool down=globeFrame(pos,true,locked);
+        return globeFrame(pos,false,locked)||down;
+    };
+    assert(!tap(seam,true) && S::SameFocus(global,{}));
+    assert(tap(seam) && S::SameFocus(global,{45,0}));
+    assert(tap(west) && global.longitude<0 && global.latitude==0);
+    assert(tap(north) && global.longitude<0 && global.latitude>0);
+    assert(!tap(zero,true) && global.latitude>0);
+    assert(tap(zero) && S::SameFocus(global,{}));
     ImGui::DestroyContext();
-    std::puts("Field Studio nested Earth: real ImGui click, drag, rim rejection, disabled state and reset passed.");
+    std::puts("Field Studio nested Earth: real ImGui click, drag, rim rejection, disabled state and reset passed; global longitude/latitude, seam preset and reset passed.");
 }
 """
 
 
 def main():
     body = (ROOT / "source/editor/editorprocedural.cpp").read_text(encoding="utf-8-sig")
-    body = body[body.index("    bool DrawNestedEarthFocus("):body.index("    const char* FieldBakeError(")]
+    body = body[body.index("    bool DrawCrossFaceEarthFocus("):body.index("    const char* FieldBakeError(")]
     with tempfile.TemporaryDirectory(prefix="field-studio-nested-") as folder:
         tmp = Path(folder)
         src, exe = tmp / "test.cpp", tmp / "test"
         src.write_text(PRELUDE + body + MAIN, encoding="utf-8")
         sources = [IMGUI / name for name in ("imgui.cpp", "imgui_draw.cpp", "imgui_tables.cpp", "imgui_widgets.cpp")]
         subprocess.run([*shlex.split(os.environ.get("CXX", "c++")), "-std=c++20", "-O0", "-g0",
-                        "-I", str(IMGUI), "-I", str(ROOT / "source"), str(src), *sources, "-o", str(exe)], check=True)
+                        "-I", str(ROOT / "tools/field_mesh_bridge_cpu_test/stubs"), "-I", str(IMGUI), "-I", str(ROOT / "source"), str(src), *sources, "-o", str(exe)], check=True)
         subprocess.run([str(exe)], cwd=tmp, check=True)
 
 

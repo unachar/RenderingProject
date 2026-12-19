@@ -18,10 +18,14 @@ def main():
     guards = slot[begin:enqueue]
     for token in ("ProjectManager::IsPlaying()", "planetPatch != PlanetBake::Off", "recipe.Resolution > 32"):
         assert token in guards
-    assert "[params = recipe, mode = planetPatch, focus = nestedFocus]" in slot
-    assert "BakeModes::Build(mode, params, result.Mesh, focus)" in slot
+    assert "[params = recipe, mode = planetPatch, focus = nestedFocus, direction = globeFocus]" in slot
+    assert "BakeModes::Build(mode, params, result.Mesh, focus, direction)" in slot
     assert "bakedNestedFocus = result.NestedFocus" in slot
     assert "DrawNestedEarthFocus(nestedFocus)" in slot
+    for token in ("PlanetBake::CrossFaceEarthGlobe", "DrawCrossFaceEarthFocus(globeFocus)",
+                  "result.GlobeFocus = direction", "bakedGlobeFocus = result.GlobeFocus",
+                  "!BakeModes::SameFocus(globeFocus, bakedGlobeFocus)"):
+        assert token in slot
     assert "&& !staleFocus && !earthBusy && !earthWhilePlaying" in slot
     assert "PlaceFieldMesh(baked, BakeModes::Label(" in slot
     assert "PatchPreview::HydraulicName" in slot

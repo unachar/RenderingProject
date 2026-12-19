@@ -39,7 +39,21 @@ namespace
         FieldSurface::Status Status = FieldSurface::Status::InvalidGrid;
         FieldSurface::Mesh Mesh;
         UnifiedField::PlanetNestedEarth::Focus NestedFocus{};
+        UnifiedField::FieldStudioBake::GlobeFocus GlobeFocus{};
     };
+
+    bool DrawCrossFaceEarthFocus(UnifiedField::FieldStudioBake::GlobeFocus& focus)
+    {
+        const auto old = focus;
+        ImGui::SliderFloat("経度 (度)", &focus.longitude, -180.0f, 180.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+        ImGui::SliderFloat("緯度 (度)", &focus.latitude, -90.0f, 90.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+        if (ImGui::SmallButton("2面の境界を試す"))
+            focus = {45.0f, 0.0f};
+        ImGui::SameLine();
+        if (ImGui::SmallButton("経緯度をリセット"))
+            focus = {};
+        return !UnifiedField::FieldStudioBake::SameFocus(old, focus);
+    }
 
     // A map of the selected direction on the -Z cube face, not a height map.
     // Keep only the canonical snapped key as editor state.
@@ -626,6 +640,7 @@ void ImGuiManager::DrawProceduralWindow()
             static FieldRecipes::Recipe recipe;
             static PlanetBake planetPatch = PlanetBake::Off;
             static UnifiedField::PlanetNestedEarth::Focus nestedFocus{}, bakedNestedFocus{};
+            static BakeModes::GlobeFocus globeFocus{}, bakedGlobeFocus{};
             static float placement[3]{};
             static std::future<FieldBake> job;
             static FieldSurface::Mesh baked;
@@ -672,6 +687,7 @@ void ImGuiManager::DrawProceduralWindow()
                     {
                         baked = std::move(result.Mesh);
                         bakedNestedFocus = result.NestedFocus;
+                        bakedGlobeFocus = result.GlobeFocus;
                         status = "表面を生成しました。位置を指定してシーンに追加できます。";
                     }
                     else
@@ -721,6 +737,9 @@ void ImGuiManager::DrawProceduralWindow()
                 constexpr auto nestedGlobe = PlanetBake::NestedEarthGlobe;
                 if (ImGui::Selectable(BakeModes::Label(nestedGlobe, draft.Shape), planetPatch == nestedGlobe))
                     planetPatch = nestedGlobe;
+                constexpr auto crossFace = PlanetBake::CrossFaceEarthGlobe;
+                if (ImGui::Selectable(BakeModes::Label(crossFace, draft.Shape), planetPatch == crossFace))
+                    planetPatch = crossFace;
                 ImGui::EndCombo();
             }
             if (planetPatch == PlanetBake::AdaptiveAsteroid)
@@ -738,6 +757,15 @@ void ImGuiManager::DrawProceduralWindow()
                                    "半径4の縮尺模型で、カメラには追従しません。");
                 ImGui::BeginDisabled(ProjectManager::IsPlaying());
                 if (DrawNestedEarthFocus(nestedFocus))
+                    status = "詳細位置を変更しました。CPUで生成して形状に反映できます。";
+                ImGui::EndDisabled();
+            }
+            else if (planetPatch == PlanetBake::CrossFaceEarthGlobe)
+            {
+                ImGui::TextWrapped("全球から詳しく見たい地点を選びます。詳細地形は面の境界を越えてつながります。"
+                                   "経度0°は−Z、東経90°は+X、北極は+Yです。半径4の固定模型でカメラには追従しません。");
+                ImGui::BeginDisabled(ProjectManager::IsPlaying());
+                if (DrawCrossFaceEarthFocus(globeFocus))
                     status = "詳細位置を変更しました。CPUで生成して形状に反映できます。";
                 ImGui::EndDisabled();
             }
@@ -795,10 +823,11 @@ void ImGuiManager::DrawProceduralWindow()
                     baked = {};
                 try
                 {
-                    job = std::async(std::launch::async, [params = recipe, mode = planetPatch, focus = nestedFocus] {
+                    job = std::async(std::launch::async, [params = recipe, mode = planetPatch, focus = nestedFocus, direction = globeFocus] {
                         FieldBake result;
                         result.NestedFocus = focus;
-                        result.Status = BakeModes::Build(mode, params, result.Mesh, focus);
+                        result.GlobeFocus = direction;
+                        result.Status = BakeModes::Build(mode, params, result.Mesh, focus, direction);
                         return result;
                     });
                     status = "表面を生成中です。";
@@ -849,8 +878,10 @@ void ImGuiManager::DrawProceduralWindow()
                 const bool validPosition = std::isfinite(placement[0]) && std::isfinite(placement[1]) &&
                                            std::isfinite(placement[2]);
                 const bool earthBusy = fixedEarth && job.valid();
-                const bool staleFocus = planetPatch == PlanetBake::NestedEarthGlobe &&
-                                        (nestedFocus.u != bakedNestedFocus.u || nestedFocus.v != bakedNestedFocus.v);
+                const bool staleFocus = (planetPatch == PlanetBake::NestedEarthGlobe &&
+                                         (nestedFocus.u != bakedNestedFocus.u || nestedFocus.v != bakedNestedFocus.v)) ||
+                                        (planetPatch == PlanetBake::CrossFaceEarthGlobe &&
+                                         !BakeModes::SameFocus(globeFocus, bakedGlobeFocus));
                 if (staleFocus)
                     ImGui::TextWrapped("手元にあるのは変更前の形状です。新しい位置で生成してから配置してください。");
                 ImGui::BeginDisabled(!validPosition || earthWhilePlaying || earthBusy || staleFocus);
