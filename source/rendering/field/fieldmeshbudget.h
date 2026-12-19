@@ -11,12 +11,16 @@
 
 namespace UnifiedField::FieldMeshBudget
 {
-    // ABI of UnifiedFieldMeshClassifyCS.hlsl and UnifiedFieldMeshEmitCS.hlsl.
+    // ABI of UnifiedFieldMeshClassifyCS.hlsl, UnifiedFieldMeshEmitCS.hlsl,
+    // UnifiedFieldMeshScanCS.hlsl, and UnifiedFieldMeshCompactCS.hlsl.
     // This is CPU accounting and an offset reference, not a GPU scan or a
     // DX12 allocation query. Keep the record layouts and limits in sync.
     inline constexpr std::uint32_t MaxCells = 64u * 64u * 64u;
     inline constexpr std::uint32_t MaxTrianglesPerCell = 12;
     inline constexpr std::uint32_t ThreadsPerGroup = 64;
+    inline constexpr std::uint32_t ScanThreadsPerGroup = 256;
+    inline constexpr std::uint32_t ScanBlocksPerLane = 4;
+    static_assert(1u + (MaxCells - 1u) / ScanThreadsPerGroup <= ScanThreadsPerGroup * ScanBlocksPerLane);
     static_assert(MaxCells <= (std::numeric_limits<std::uint32_t>::max)() / MaxTrianglesPerCell);
 
     using Cells = std::array<std::uint32_t, 3>;
@@ -33,6 +37,17 @@ namespace UnifiedField::FieldMeshBudget
         std::uint32_t validatedCells = 0;
     };
 
+    // RWByteAddressBuffer dwords, populated in separate scan dispatches.
+    // These bytes are not a substitute for execution completion/fences.
+    struct ScanStatusRecord
+    {
+        std::uint32_t errorFlags = 0;
+        std::uint32_t scannedBlocks = 0;
+        std::uint32_t total = 0;
+        std::uint32_t approved = 0;
+        std::uint32_t scatteredBlocks = 0;
+    };
+
     struct TriangleRecord
     {
         std::array<float, 4> a{}, b{}, c{};
@@ -42,6 +57,9 @@ namespace UnifiedField::FieldMeshBudget
     static_assert(sizeof(std::uint32_t) == 4);
     static_assert(sizeof(WorkRecord) == 8 && offsetof(WorkRecord, flags) == 4);
     static_assert(sizeof(ValidationStatus) == 8 && offsetof(ValidationStatus, validatedCells) == 4);
+    static_assert(sizeof(ScanStatusRecord) == 20 && offsetof(ScanStatusRecord, scannedBlocks) == 4 &&
+                  offsetof(ScanStatusRecord, total) == 8 && offsetof(ScanStatusRecord, approved) == 12 &&
+                  offsetof(ScanStatusRecord, scatteredBlocks) == 16);
     static_assert(sizeof(TriangleRecord) == 48 && offsetof(TriangleRecord, b) == 16 &&
                   offsetof(TriangleRecord, c) == 32);
 
@@ -76,6 +94,24 @@ namespace UnifiedField::FieldMeshBudget
         Layout layout{};
         Buffer samples{}, candidates{}, offsets{}, validation{}, triangles{}, actual{};
         Reserves reserves{};
+        std::uint64_t bufferBytes = 0, peakBytes = 0;
+    };
+
+    struct ScanStorage
+    {
+        Buffer local{}, blockTotals{}, blockBases{}, status{};
+        // ScanCells and ScatterOffsets each dispatch this many groups.
+        // ScanBlockSums always dispatches one group. Group-shared tree
+        // storage is shader-local; it is not a committed buffer here.
+        std::uint32_t blockCount = 0;
+    };
+
+    struct PipelineAllocation
+    {
+        Allocation base{};       // Includes candidate offsets, emit validation, and reserved triangles.
+        Buffer actualOffsets{};  // Kept distinct from candidate offsets.
+        ScanStorage candidateScan{}, actualScan{};
+        Buffer compactionValidation{}, packedTriangles{};
         std::uint64_t bufferBytes = 0, peakBytes = 0;
     };
 
@@ -202,6 +238,63 @@ namespace UnifiedField::FieldMeshBudget
                 return Status::ByteOverflow;
         if (next.peakBytes > budgetBytes)
             return Status::BudgetExceeded;
+        out = next;
+        return Status::Ok;
+    }
+
+    // Full classify -> candidate scan -> emit -> actual scan -> compact plan.
+    // Counts all resources simultaneously, including two scan scratch sets
+    // and non-overlapping reserved/packed triangle stores. Candidate/actual
+    // status buffers stay separate until each result is consumed. Reusing
+    // scratch or storage is a different plan requiring explicit barriers and
+    // proven lifetimes/fences; no sharing is credited here.
+    //
+    // Sizes are logical shader payloads. Actual fence/readback/alignment
+    // costs are caller charges in Reserves, not inferred from these ABIs.
+    // A verified zero count means that triangle resource may be omitted:
+    // skip emit when reserved is zero, skip compact when packed is zero.
+    // Do not bind or allocate a zero-byte native buffer on either path.
+    [[nodiscard]] inline Status PlanPipeline(Cells cells, std::uint32_t reservedTriangles, std::uint32_t packedTriangles,
+                                             std::uint64_t budgetBytes, Reserves reserves,
+                                             PipelineAllocation& out) noexcept
+    {
+        if (packedTriangles > reservedTriangles)
+            return Status::InvalidReservation;
+
+        PipelineAllocation next;
+        const auto status = Plan(cells, reservedTriangles, (std::numeric_limits<std::uint64_t>::max)(),
+                                 reserves, next.base);
+        if (status != Status::Ok)
+            return status;
+        const auto& layout = next.base.layout;
+        const auto blocks = 1u + (layout.cellCount - 1u) / ScanThreadsPerGroup;
+        const auto local = Detail::MakeBuffer(layout.cellCount, sizeof(std::uint32_t), layout.cellRow, layout.cellSlab);
+        const auto block = Detail::MakeBuffer(blocks, sizeof(std::uint32_t));
+        constexpr auto statusDwords = sizeof(ScanStatusRecord) / sizeof(std::uint32_t);
+        const auto scanStatus = Detail::MakeBuffer(statusDwords, sizeof(std::uint32_t));
+        next.candidateScan = {local, block, block, scanStatus, blocks};
+        next.actualScan = {local, block, block, scanStatus, blocks};
+        next.actualOffsets = Detail::MakeBuffer(layout.cellCount, sizeof(std::uint32_t), layout.cellRow, layout.cellSlab);
+        constexpr auto validationDwords = sizeof(ValidationStatus) / sizeof(std::uint32_t);
+        next.compactionValidation = Detail::MakeBuffer(validationDwords, sizeof(std::uint32_t));
+        next.packedTriangles = Detail::MakeBuffer(packedTriangles, sizeof(TriangleRecord));
+
+        next.bufferBytes = next.base.bufferBytes;
+        next.peakBytes = next.base.peakBytes;
+        const auto charge = [&](std::uint64_t bytes)
+        {
+            return Detail::Add(next.bufferBytes, bytes) && Detail::Add(next.peakBytes, bytes);
+        };
+        for (const auto* scan : {&next.candidateScan, &next.actualScan})
+            for (const auto bytes : {scan->local.bytes, scan->blockTotals.bytes, scan->blockBases.bytes, scan->status.bytes})
+                if (!charge(bytes))
+                    return Status::ByteOverflow;
+        if (!charge(next.actualOffsets.bytes) || !charge(next.compactionValidation.bytes) ||
+            !charge(next.packedTriangles.bytes))
+            return Status::ByteOverflow;
+        if (next.peakBytes > budgetBytes)
+            return Status::BudgetExceeded;
+
         out = next;
         return Status::Ok;
     }

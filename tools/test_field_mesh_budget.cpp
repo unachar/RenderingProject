@@ -22,6 +22,70 @@ static void Check(bool condition, int line)
 }
 #define CHECK(condition) Check((condition), __LINE__)
 
+static void CheckFullPipeline()
+{
+    constexpr std::uint64_t fourGiB = std::uint64_t{1} << 32;
+    constexpr auto maxBytes = (std::numeric_limits<std::uint64_t>::max)();
+    CHECK(sizeof(B::ScanStatusRecord) == 20 && offsetof(B::ScanStatusRecord, scannedBlocks) == 4);
+    CHECK(offsetof(B::ScanStatusRecord, total) == 8 && offsetof(B::ScanStatusRecord, approved) == 12 &&
+          offsetof(B::ScanStatusRecord, scatteredBlocks) == 16);
+
+    B::PipelineAllocation plan;
+    const B::Reserves resident{101, 202, 303, 404};
+    constexpr std::uint64_t exact = 5755438;
+    CHECK(B::PlanPipeline({32, 32, 32}, 50000, 45000, exact, resident, plan) == S::Ok);
+    CHECK(plan.base.bufferBytes == 3199116 && plan.base.peakBytes == 3200126);
+    CHECK(plan.base.offsets.count == 32768 && plan.base.offsets.bytes == 131072);
+    CHECK(plan.actualOffsets.count == 32768 && plan.actualOffsets.stride == 4 && plan.actualOffsets.bytes == 131072);
+    CHECK(plan.actualOffsets.rowPitchBytes == 128 && plan.actualOffsets.slabPitchBytes == 4096);
+    CHECK(plan.base.triangles.stride == 48 && plan.base.triangles.bytes == 2400000);
+    CHECK(plan.packedTriangles.stride == 48 && plan.packedTriangles.count == 45000 && plan.packedTriangles.bytes == 2160000);
+    CHECK(plan.base.validation.bytes == 8 && plan.compactionValidation.bytes == 8);
+    CHECK(plan.compactionValidation.count == 2 && plan.compactionValidation.stride == 4);
+    for (const auto* scan : {&plan.candidateScan, &plan.actualScan})
+    {
+        CHECK(scan->blockCount == 128);
+        CHECK(scan->local.count == 32768 && scan->local.stride == 4 && scan->local.bytes == 131072);
+        CHECK(scan->local.rowPitchBytes == 128 && scan->local.slabPitchBytes == 4096);
+        CHECK(scan->blockTotals.count == 128 && scan->blockTotals.stride == 4 && scan->blockTotals.bytes == 512);
+        CHECK(scan->blockBases.count == 128 && scan->blockBases.stride == 4 && scan->blockBases.bytes == 512);
+        CHECK(scan->status.count == 5 && scan->status.stride == 4 && scan->status.bytes == 20);
+    }
+    CHECK(plan.bufferBytes == 5754428 && plan.peakBytes == exact);
+    auto over = resident;
+    ++over.alignmentBytes;
+    CHECK(B::PlanPipeline({32, 32, 32}, 50000, 45000, exact, over, plan) == S::BudgetExceeded);
+    CHECK(B::PlanPipeline({32, 32, 32}, 50000, 50001, fourGiB, {}, plan) == S::InvalidReservation);
+    CHECK(B::PlanPipeline({0, 1, 1}, 0, 0, fourGiB, {}, plan) == S::InvalidLayout);
+    CHECK(plan.peakBytes == exact && plan.base.reserves.alignmentBytes == 404);
+
+    // Two independent scans round the terminal 256-cell block up, never
+    // down, and both use complete-sized offset buffers.
+    CHECK(B::PlanPipeline({257, 1, 1}, 500, 499, fourGiB, {}, plan) == S::Ok);
+    CHECK(plan.candidateScan.blockCount == 2 && plan.actualScan.blockCount == 2);
+    CHECK(plan.candidateScan.blockBases.bytes == 8 && plan.actualScan.blockTotals.bytes == 8);
+    CHECK(plan.base.offsets.count == 257 && plan.actualOffsets.count == 257);
+    CHECK(B::PlanPipeline({1, 1, 1}, 0, 0, 136, {}, plan) == S::Ok);
+    CHECK(plan.bufferBytes == 136 && plan.base.triangles.bytes == 0 && plan.packedTriangles.bytes == 0);
+    CHECK(B::PlanPipeline({1, 1, 1}, 12, 0, 712, {}, plan) == S::Ok);
+    CHECK(plan.base.triangles.bytes == 576 && plan.packedTriangles.bytes == 0 && plan.peakBytes == 712);
+    CHECK(B::PlanPipeline({1, 1, 1}, 13, 0, fourGiB, {}, plan) == S::InvalidReservation);
+
+    constexpr std::uint64_t maxPayload = 311493436;
+    constexpr std::uint64_t maxBasePayload = 157336332;
+    const auto available = fourGiB - maxPayload;
+    CHECK(B::PlanPipeline({64, 64, 64}, 3145728, 3145728, fourGiB, {available - 3, 1, 1, 1}, plan) == S::Ok);
+    CHECK(plan.bufferBytes == maxPayload && plan.peakBytes == fourGiB && plan.base.bufferBytes == maxBasePayload);
+    CHECK(plan.candidateScan.blockCount == 1024 && plan.actualScan.blockCount == 1024);
+    CHECK(plan.packedTriangles.bytes == 150994944 && plan.base.triangles.bytes == plan.packedTriangles.bytes);
+    CHECK(B::PlanPipeline({64, 64, 64}, 3145728, 3145728, fourGiB, {available - 3, 1, 1, 2}, plan) == S::BudgetExceeded);
+    // Base alone fits this uint64_t maximum exactly; adding a new stage must
+    // reject overflow without replacing the previous valid total.
+    CHECK(B::PlanPipeline({64, 64, 64}, 3145728, 3145728, maxBytes,
+                          {maxBytes - maxBasePayload, 0, 0, 0}, plan) == S::ByteOverflow);
+    CHECK(plan.peakBytes == fourGiB && plan.base.reserves.alignmentBytes == 1);
+}
+
 int main()
 {
     constexpr std::uint64_t fourGiB = std::uint64_t{1} << 32;
@@ -122,5 +186,6 @@ int main()
     CHECK(scanned.totalReserved == 3145728 && scanned.perCell.size() == 262144);
     CHECK(scanned.perCell.front() == 0 && scanned.perCell.back() == 3145716);
 
+    CheckFullPipeline();
     std::printf("field_mesh_budget: %u checks passed\n", checks);
 }
