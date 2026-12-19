@@ -8,12 +8,88 @@
 #include "nrddenoiser.h"
 #include "raytracing.h"
 #include "world.h"
+#include "rendering/field/fieldmeshbridge.h"
+#include "rendering/field/fieldpresets.h"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <chrono>
+#include <exception>
+#include <future>
 
 namespace
 {
     const char* kNoiseNames[] = {"Perlin",     "Value",       "Worley (Cellular)",     "fBm",
                                  "Ridged fBm", "Domain Warp", "Composite / 複合ノイズ"};
     const char* kMotionNames[] = {"Wave / 波", "Orbit / 軌道", "Noise / ゆらぎ"};
+
+    struct FieldBake
+    {
+        FieldSurface::Status Status = FieldSurface::Status::InvalidGrid;
+        FieldSurface::Mesh Mesh;
+    };
+
+    const char* FieldBakeError(FieldSurface::Status error)
+    {
+        switch (error)
+        {
+        case FieldSurface::Status::InvalidGrid: return "サンプリング範囲または解像度が無効です。";
+        case FieldSurface::Status::InvalidSample: return "フィールドの評価で無効な値を検出しました。";
+        case FieldSurface::Status::LimitExceeded: return "生成予算を超えました。解像度を下げてください。";
+        default: return "サンプリング範囲に表面がありません。";
+        }
+    }
+
+    // The slice uses the same evaluator and bounds as mesh extraction, not a second preview shape.
+    void DrawFieldSlice(FieldPresets::Preset preset)
+    {
+        static float sliceZ = 0.0f;
+        ImGui::SliderFloat("断面位置 Z", &sliceZ, static_cast<float>(FieldPresets::MinZ),
+                           static_cast<float>(FieldPresets::MaxZ), "%.2f", ImGuiSliderFlags_AlwaysClamp);
+        constexpr int width = 56, height = 42;
+        static std::array<ImU32, width * height> colors;
+        static auto cachedPreset = FieldPresets::Preset::Count;
+        static float cachedZ = 0.0f;
+        if (cachedPreset != preset || cachedZ != sliceZ)
+        {
+            const double dx = (FieldPresets::MaxX - FieldPresets::MinX) / width;
+            const double dy = (FieldPresets::MaxY - FieldPresets::MinY) / height;
+            for (int y = 0; y < height; ++y)
+            {
+                for (int x = 0; x < width; ++x)
+                {
+                    const auto sample = FieldPresets::Evaluate(preset, {FieldPresets::MinX + (x + 0.5) * dx,
+                        FieldPresets::MaxY - (y + 0.5) * dy, sliceZ});
+                    colors[y * width + x] = !sample.IsValid() ? IM_COL32(230, 55, 125, 255)
+                        : sample.value < 0.0 ? IM_COL32(72, 166, 155, 255) : IM_COL32(32, 39, 51, 255);
+                }
+            }
+            cachedPreset = preset;
+            cachedZ = sliceZ;
+        }
+        const float w = std::clamp(ImGui::GetContentRegionAvail().x, 1.0f, 300.0f);
+        const float h = w * static_cast<float>((FieldPresets::MaxY - FieldPresets::MinY) /
+                                               (FieldPresets::MaxX - FieldPresets::MinX));
+        const ImVec2 origin = ImGui::GetCursorScreenPos();
+        // Fill runs of equal sign instead of issuing a rectangle for every voxel.
+        auto* draw = ImGui::GetWindowDrawList();
+        for (int y = 0; y < height; ++y)
+        {
+            for (int x = 0; x < width;)
+            {
+                const auto color = colors[y * width + x];
+                int end = x + 1;
+                while (end < width && colors[y * width + end] == color)
+                    ++end;
+                draw->AddRectFilled({origin.x + w * x / width, origin.y + h * y / height},
+                                    {origin.x + w * end / width, origin.y + h * (y + 1) / height}, color);
+                x = end;
+            }
+        }
+        ImGui::Dummy({w, h});
+        ImGui::TextDisabled("XY 断面  緑: 内側 / 濃紺: 外側 / 赤: 無効");
+    }
 
     bool DrawNoiseParameters(Procedural::BasicNoiseSettings& noise)
     {
@@ -227,6 +303,142 @@ void ImGuiManager::DrawProceduralWindow()
             ImGui::SeparatorText("ノイズプレビュー");
             DrawNoisePreview(settings, changed);
             ImGui::EndChild();
+            ImGui::EndTabItem();
+        }
+        if (ImGui::BeginTabItem("Field Studio"))
+        {
+            static auto preset = FieldPresets::Preset::RoundedArch;
+            static int resolution = 24;
+            static float placement[3]{};
+            static std::future<FieldBake> job;
+            static FieldSurface::Mesh baked;
+            if (job.valid() && job.wait_for(std::chrono::seconds(0)) == std::future_status::ready)
+            {
+                try
+                {
+                    auto result = job.get();
+                    if (result.Status == FieldSurface::Status::Ok && !result.Mesh.indices.empty())
+                    {
+                        baked = std::move(result.Mesh);
+                        status = "表面を生成しました。位置を指定してシーンに追加できます。";
+                    }
+                    else
+                        status = FieldBakeError(result.Status);
+                }
+                catch (const std::exception&)
+                {
+                    status = "表面の生成に失敗しました。解像度を下げて再試行してください。";
+                }
+            }
+
+            ImGui::TextWrapped("フィールドの XY 断面を確認してから表面をメッシュ化します。"
+                               "シーンに保存するのは生成した形状です。生成レシピは保存しません。");
+            ImGui::BeginDisabled(job.valid());
+            bool changed = false;
+            if (ImGui::BeginCombo("プリセット", FieldPresets::Name(preset)))
+            {
+                for (int i = 0; i < static_cast<int>(FieldPresets::Preset::Count); ++i)
+                {
+                    const auto entry = static_cast<FieldPresets::Preset>(i);
+                    if (ImGui::Selectable(FieldPresets::Name(entry), preset == entry) && preset != entry)
+                    {
+                        preset = entry;
+                        changed = true;
+                    }
+                }
+                ImGui::EndCombo();
+            }
+            changed |= ImGui::SliderInt("一辺のセル数", &resolution, 16, 48, "%d", ImGuiSliderFlags_AlwaysClamp);
+            if (changed)
+            {
+                baked = {};
+                status = "設定を変更しました。表面を生成すると配置できます。";
+            }
+            if (ImGui::Button("表面を生成 (CPU)"))
+            {
+                baked = {};
+                try
+                {
+                    job = std::async(std::launch::async, [kind = preset, cells = static_cast<unsigned>(resolution)] {
+                        FieldBake result;
+                        result.Status = FieldPresets::Build(kind, cells, result.Mesh);
+                        return result;
+                    });
+                    status = "表面を生成中です。";
+                }
+                catch (const std::exception&)
+                {
+                    status = "生成処理を開始できませんでした。";
+                }
+            }
+            ImGui::EndDisabled();
+            if (job.valid())
+            {
+                ImGui::SameLine();
+                ImGui::TextDisabled("計算中…");
+            }
+
+            if (!baked.indices.empty())
+            {
+                ImGui::Text("生成済み: %zu 頂点 / %zu 三角形", baked.vertices.size(), baked.indices.size() / 3);
+                ImGui::DragFloat3("配置位置 (XYZ)", placement, 0.1f);
+                ImGui::TextDisabled("追加時に描画用メッシュをメインスレッドで転送します。");
+                const bool validPosition = std::isfinite(placement[0]) && std::isfinite(placement[1]) &&
+                                           std::isfinite(placement[2]);
+                ImGui::BeginDisabled(!validPosition);
+                if (ImGui::Button("シーンにメッシュを追加") && validPosition)
+                {
+                    // Only the CPU extraction runs on the worker. Scene ownership and GPU upload stay here.
+                    auto entity = World::CreateEntity();
+                    if (entity.IsValid())
+                    {
+                        entity.Add<TransformComponent>().Add<MeshComponent>().Add<MaterialComponent>().Add<NameComponent>();
+                        entity.SetName(std::string(FieldPresets::Name(preset)) + " " + std::to_string(entity.GetID()));
+                        auto& transform = entity.Get<TransformComponent>();
+                        transform.Position = {placement[0], placement[1], placement[2]};
+                        XMStoreFloat4x4(&transform.WorldMatrix, XMMatrixTranslation(placement[0], placement[1], placement[2]));
+                        transform.IsDirty = true;
+                        auto& material = entity.Get<MaterialComponent>();
+                        material.ShaderClassMode = MaterialMode::Manual;
+                        material.ShaderClass = ShaderClass::PBR;
+                        material.UseTexture = false;
+                        bool uploaded = false;
+                        try
+                        {
+                            uploaded = FieldMeshBridge::Upload(entity.GetID(), baked);
+                        }
+                        catch (const std::exception&)
+                        {
+                            // Roll back this fresh entity just as for a failed GPU allocation.
+                        }
+                        if (uploaded)
+                        {
+                            EntitySnapshot missing{};
+                            missing.Entity = entity.GetID();
+                            PushUndoSnapshot(missing);
+                            SelectEntity(entity.GetID());
+                            status = "メッシュを追加しました。Ctrl+Z で取り消せます。";
+                        }
+                        else
+                        {
+                            World::DestroyEntity(entity);
+                            status = "メッシュの転送に失敗しました。シーンへの追加を取り消しました。";
+                        }
+                    }
+                    else
+                        status = "シーンにオブジェクトを作成できませんでした。";
+                }
+                ImGui::EndDisabled();
+                if (!validPosition)
+                    ImGui::TextDisabled("配置するには有限の位置を指定してください。");
+                ImGui::SameLine();
+                if (ImGui::Button("生成結果を破棄"))
+                {
+                    baked = {};
+                    status = "生成結果を破棄しました。シーンに配置済みのメッシュは変わりません。";
+                }
+            }
+            DrawFieldSlice(preset);
             ImGui::EndTabItem();
         }
         if (ImGui::BeginTabItem("動き"))
