@@ -2,7 +2,8 @@
 Optional software execution test for Unified Field HLSL, not a renderer.
 The device is required to be a Vulkan CPU device (for example Mesa Lavapipe).
 It tests real buffer-backed SPIR-V dispatches; it does not test DirectX 12,
-hardware-GPU performance, or the engine's render graph. The host runs prefix
+hardware-GPU performance, or the engine's render graph. Buffer-fed volume
+results are compared against the C++ Beer–Lambert and HG reference. The host runs prefix
 scans only for the fixture. Compaction itself is a real shader dispatch; only
 each cell's emitted (not reserved) prefix becomes packed geometry.
 
@@ -24,6 +25,8 @@ PYTHONPATH="$root/tools" PYTHONDONTWRITEBYTECODE=1 python3 -c \
   'from test_unified_field_hlsl import DYNAMIC; print(DYNAMIC)' > eval.hlsl
 args=(-spirv -fspv-target-env=vulkan1.2 -fvk-use-dx-layout -fvk-t-shift 1 0 -T cs_6_0 -O3 -WX -Ges)
 "$compiler" "${args[@]}" -fvk-u-shift 4 0 -E EvaluateMain -I "$hlsl" eval.hlsl -Fo eval.spv
+"$compiler" "${args[@]}" -Gis -fvk-u-shift 4 0 -E EvaluateVolume -I "$hlsl" \
+  "$root/tools/unified_field_volume_software_test.hlsl" -Fo volume.spv
 "$compiler" "${args[@]}" -fvk-u-shift 2 0 -E main "$hlsl/UnifiedFieldMeshClassifyCS.hlsl" -Fo classify.spv
 "$compiler" "${args[@]}" -fvk-u-shift 4 0 -E ValidateReservations "$hlsl/UnifiedFieldMeshEmitCS.hlsl" -Fo validate.spv
 "$compiler" "${args[@]}" -fvk-u-shift 4 0 -E ValidateReservations -D UNIFIED_FIELD_MESH_VALIDATE_WAVE_OPS=1 \
@@ -40,6 +43,7 @@ compact="$hlsl/UnifiedFieldMeshCompactCS.hlsl"
 #include "rendering/field/fieldcore.h"
 #include "rendering/field/fieldshapes.h"
 #include "rendering/field/fieldsurface.h"
+#include "rendering/field/volumeoptics.h"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -637,12 +641,155 @@ void Mesh(Harness& h) {
                 count, emitted, holes, maxError, h.HasWaveOperations() ? "scalar and WaveOps identical" : "scalar only (no subgroup support)");
 }
 
+
+struct VolumeQuery { uint32_t first, count; float background; uint32_t unused; };
+struct VolumeSegment {
+    float length, absorption, scattering, emission, incident, lightThroughput, cosine, g;
+};
+struct VolumeResult { float transmittance, medium, total; uint32_t valid; };
+static_assert(sizeof(VolumeQuery) == 16 && sizeof(VolumeSegment) == 32 && sizeof(VolumeResult) == 16,
+              "Software Vulkan volume fixture requires the specified scalar layout");
+static constexpr uint32_t VolumeMaxSegments = 1024;
+
+void EvaluateVolume(Harness& h) {
+    const auto pipeline = h.Compile("volume.spv", "EvaluateVolume");
+    std::vector<VolumeQuery> rays;
+    std::vector<VolumeSegment> segments;
+    const auto append = [&](float background, std::initializer_list<VolumeSegment> s) {
+        rays.push_back({static_cast<uint32_t>(segments.size()), static_cast<uint32_t>(s.size()), background, 0});
+        segments.insert(segments.end(), s);
+    };
+    const auto vacuum = [](float length, float emission) -> VolumeSegment {
+        return {length, 0.f, 0.f, emission, 0.f, 1.f, 0.f, 0.f};
+    };
+    append(3.f, {});
+    append(2.f, {vacuum(3.f, 200000.f)});
+    const VolumeSegment lit{2.25f,.2f,.3f,.03f,8.f,.5f,1.f,.8f};
+    auto backlit = lit;
+    backlit.cosine = -1.f;
+    auto blocked = lit;
+    blocked.lightThroughput = 0.f;
+    append(0.f,{lit});
+    append(0.f,{backlit});
+    append(0.f,{blocked});
+    const auto brightLayer = static_cast<uint32_t>(rays.size());
+    append(1.f,{{1.f,110.f,0.f,0.f,0.f,1.f,0.f,0.f}, vacuum(1.f,1e35f)});
+    append(1e35f,{{1.f,150.f,0.f,0.f,0.f,1.f,0.f,0.f}});
+    append(1.f,{{1.f,1e-20f,0.f,.125f,0.f,1.f,-.4f,0.f},
+                {2.f,0.f,1e-19f,0.f,3.f,1.f,.9f,.4f}, vacuum(0.f, 9.f)});
+    // Different segment counts, layer ordering, phase signs, HDR and absorptance.
+    for (uint32_t i = 0; i < 70; ++i) {
+        const uint32_t count = i % 10;
+        rays.push_back({static_cast<uint32_t>(segments.size()), count, static_cast<float>(i % 6), 0});
+        for (uint32_t t = 0; t < count; ++t) {
+            const float length = 0.05f + .17f * (t + 1);
+            const float albedo = .1f * (((i + t) % 8) + 1);
+            segments.push_back({length, .05f * (i % 7) * (1.f - albedo), .15f * albedo,
+                  .07f * (t % 6), 2.7f * (i % 6), .2f * ((t + i) % 5),
+                  -.98f + .19f * t, .12f * (i % 12) - .7f});
+        }
+    }
+    // A genuinely long ray at the production include's maximum, then an
+    // otherwise in-bounds allocation whose count exceeds that maximum.
+    const auto longStart = static_cast<uint32_t>(segments.size());
+    segments.resize(segments.size() + VolumeMaxSegments + 1,
+                    VolumeSegment{.03125f, .00001f, .00002f, .0001f, 3.f, .9f, .91f, .7f});
+    rays.push_back({longStart, VolumeMaxSegments, 2.f, 0});
+    rays.push_back({longStart, VolumeMaxSegments + 1, 2.f, 0});
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const float inf = std::numeric_limits<float>::infinity();
+    append(0.f,{lit, {1.f, nan, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f}});
+    append(0.f,{{-1.f, .1f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f}});
+    append(0.f,{{1.f, .1f, 0.f, 0.f, 0.f, 1.1f, 0.f, 0.f}});
+    append(0.f,{{1.f, .1f, 0.f, 0.f, 0.f, 1.f, 0.f, -1.f}});
+    append(0.f,{{1.f, .1f, 0.f, inf, 0.f, 1.f, 0.f, 0.f}});
+    append(0.f,{{1.f, .1f, 0.f, 0.f, 0.f, 1.f, nan, 0.f}});
+    append(-1.f,{lit});
+    append(nan,{lit});
+    rays.push_back({std::numeric_limits<uint32_t>::max(), 1, 1.f, 0});
+    rays.push_back({static_cast<uint32_t>(segments.size()-1), 2, 1.f, 0});
+
+    Buffer controls, q, medium, results;
+    const uint32_t groups = (static_cast<uint32_t>(rays.size()) + 31u) / 32u + 1u;
+    const auto outputCount = groups * 32u;
+    h.Alloc(controls, sizeof(U4));
+    h.Alloc(q, rays.size() * sizeof(VolumeQuery));
+    h.Alloc(medium, segments.size() * sizeof(VolumeSegment));
+    h.Alloc(results, outputCount * sizeof(VolumeResult));
+    *controls.As<U4>() = {static_cast<uint32_t>(rays.size()), static_cast<uint32_t>(segments.size()), 0, 0};
+    std::memcpy(q.data, rays.data(), q.size);
+    h.Bind(0, controls);
+    h.Bind(1, q);
+    h.Bind(2, medium);
+    h.Bind(4, results);
+
+    double maxRelative[3]{};
+    size_t rejected{};
+    float earlierBright{};
+    for (unsigned run = 0; run < 2; ++run) {
+        if (run != 0) {
+            // Same pipeline, new buffer data. Verify it did not consume the
+            // previous input or a compiler-generated constant fixture.
+            segments[rays[brightLayer].first + 1].emission *= .375f;
+            *q.As<VolumeQuery>() = {0, 1, .4f, 0}; // A zero-segment ray now has a finite interval.
+            rays[0] = *q.As<VolumeQuery>();
+        }
+        std::memcpy(medium.data, segments.data(), medium.size);
+        Harness::Fill(results, 0xa5);
+        h.Dispatch({{pipeline, groups}});
+        const auto* actual = results.As<VolumeResult>();
+        const float currentBright = actual[brightLayer].medium;
+        Require(currentBright > 0.f && (run == 0 || currentBright < earlierBright),
+                "Runtime HDR emitter after optically dense layer was lost or stale");
+        earlierBright = currentBright;
+        for (size_t i = 0; i < rays.size(); ++i) {
+            const auto query = rays[i];
+            VolumeOptics::Result expected;
+            bool ok = query.first <= segments.size() && query.count <= segments.size() - query.first &&
+                      query.count <= VolumeMaxSegments;
+            if (ok) {
+                std::vector<VolumeOptics::Segment> input;
+                input.reserve(query.count);
+                for (uint32_t k = 0; k < query.count; ++k) {
+                    const auto a = segments[query.first + k];
+                    input.push_back({a.length, a.absorption, a.scattering, a.emission, a.incident,
+                                     a.lightThroughput, a.cosine, a.g});
+                }
+                ok = VolumeOptics::Integrate(input.data(), input.size(), query.background, expected) ==
+                     VolumeOptics::Status::Ok;
+            }
+            const auto& got = actual[i];
+            Require(got.valid == (ok ? 1u : 0u), "Volume validity mismatch at ray " + std::to_string(i));
+            if (!ok) {
+                Require(got.transmittance == 0.f && got.medium == 0.f && got.total == 0.f,
+                        "Rejected volume ray published a nonzero result");
+                ++rejected;
+                continue;
+            }
+            const double a[] = {got.transmittance, got.medium, got.total};
+            const double b[] = {expected.transmittance, expected.mediumRadiance, expected.radiance};
+            for (unsigned channel = 0; channel < 3; ++channel) {
+                const double delta = std::abs(a[channel] - b[channel]);
+                Require(delta <= (std::max)(1.5e-38, 1e-4 * std::abs(b[channel])),
+                        "Runtime volume parity mismatch at ray " + std::to_string(i) + " channel " + std::to_string(channel));
+                if (std::abs(b[channel]) > 1e-37)
+                    maxRelative[channel] = (std::max)(maxRelative[channel], delta / std::abs(b[channel]));
+            }
+        }
+        for (size_t i = rays.size() * sizeof(VolumeResult); i < results.size; ++i)
+            Require(results.As<unsigned char>()[i] == 0xa5, "Volume oversubscribed dispatch tail was overwritten");
+    }
+    std::printf("Runtime volume readback: %zu rays in two buffer-fed dispatches (%zu invalid), max relative T/S/L %.9g / %.9g / %.9g, both tails untouched\n",
+                2 * rays.size(), rejected, maxRelative[0], maxRelative[1], maxRelative[2]);
+}
+
 int main() {
     try {
         Harness h;
         h.Init();
         Evaluate(h);
         Mesh(h);
+        EvaluateVolume(h);
     } catch (const std::exception& e) {
         std::fprintf(stderr, "%s\n", e.what());
         return 1;
