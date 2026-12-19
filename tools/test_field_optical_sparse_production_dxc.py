@@ -17,10 +17,12 @@ def run(dxc, *args):
                                    stderr=subprocess.STDOUT)
 
 
-def compile_shader(dxc, entry, path, out, strict):
+def compile_shader(dxc, entry, path, out, strict, ieee=False):
     options = ["-nologo", "-T", "cs_6_0", "-E", entry, "-HV", "2021", "-O3"]
     if strict:
         options += ["-WX", "-Ges"]
+    if ieee:
+        options += ["-Gis"]
     run(dxc, *options, path, "-Fo", out)
     assert out.read_bytes().startswith(b"DXBC")
     return run(dxc, "-dumpbin", out)
@@ -42,7 +44,7 @@ def main():
         sparse = tmp / "sparse-v1.cso"
         old = compile_shader(dxc, "Preview", DENSE, before, False)
         compile_shader(dxc, "Preview", DENSE, strict_before, True)
-        new = compile_shader(dxc, "SparseV1", SPARSE, sparse, True)
+        new = compile_shader(dxc, "SparseV1", SPARSE, sparse, True, ieee=True)
         assert (ROOT / DENSE).read_bytes() == old_source
         for strict, original in [(False, before), (True, strict_before)]:
             repeated = tmp / f"legacy-{strict}-repeat.cso"
@@ -63,7 +65,7 @@ def main():
             require(r"PreviewLinearClamp\s+sampler.*\bs0\s+1\b", dump)
             require(r"PreviewOutput\s+UAV\s+f32\s+2d.*\bu0\s+1\b", dump)
             require(r"\bSampleLevel\(srv,sampler,.*offset2,LOD\)", dump)
-        print("SparseV1 real DXIL: unchanged legacy 128-byte b0 and bytes, separate 80-byte b1, no new texture descriptors.")
+        print("SparseV1 real DXIL (-Gis): unchanged legacy 128-byte b0 and bytes, separate 80-byte b1, no new texture descriptors.")
 
 
 if __name__ == "__main__":

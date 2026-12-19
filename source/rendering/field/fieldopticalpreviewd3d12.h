@@ -25,6 +25,9 @@ namespace UnifiedField::FieldOpticalPreviewD3D12
         // Caller-observed headroom or a conservative explicit reservation.
         // Zero means no room. The owner's fixed combined cap also applies.
         UINT64 physicalHeadroom = 0;
+        // Optional, independently loaded SparseV1 artifact. Never try to
+        // create its PSO against the old root or fall back to source compilation.
+        D3D12_SHADER_BYTECODE sparseShader{};
     };
 
     namespace Detail
@@ -37,6 +40,8 @@ namespace UnifiedField::FieldOpticalPreviewD3D12
             ComPtr<ID3D12DescriptorHeap> heap;
             ComPtr<ID3D12RootSignature> root;
             ComPtr<ID3D12PipelineState> pipeline;
+            ComPtr<ID3D12RootSignature> sparseRoot;
+            ComPtr<ID3D12PipelineState> sparsePipeline;
             ComPtr<ID3D12Resource> optical, output, upload, readback;
             std::shared_ptr<EditorDescriptorLease> srv, uav;
             D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
@@ -61,28 +66,44 @@ namespace UnifiedField::FieldOpticalPreviewD3D12
                 (support.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE) != 0;
         }
 
-        inline bool MakePipeline(Resources& r, D3D12_SHADER_BYTECODE shader)
+        inline bool MakePipeline(Resources& r, D3D12_SHADER_BYTECODE shader, bool sparse = false)
         {
             CD3DX12_DESCRIPTOR_RANGE viewRanges[2];
             viewRanges[0].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0);
             viewRanges[1].Init(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0);
-            CD3DX12_ROOT_PARAMETER roots[3];
+            CD3DX12_ROOT_PARAMETER roots[4];
             roots[0].InitAsConstants(sizeof(Job::Constants) / sizeof(std::uint32_t), 0);
             roots[1].InitAsDescriptorTable(1, &viewRanges[0]);
             roots[2].InitAsDescriptorTable(1, &viewRanges[1]);
+            if (sparse)
+                roots[3].InitAsConstants(sizeof(Job::SparseConstants) / sizeof(std::uint32_t), 1);
             const auto linear = CD3DX12_STATIC_SAMPLER_DESC(0, D3D12_FILTER_MIN_MAG_MIP_LINEAR,
                 D3D12_TEXTURE_ADDRESS_MODE_CLAMP, D3D12_TEXTURE_ADDRESS_MODE_CLAMP, D3D12_TEXTURE_ADDRESS_MODE_CLAMP);
-            const CD3DX12_ROOT_SIGNATURE_DESC spec(3, roots, 1, &linear);
+            const CD3DX12_ROOT_SIGNATURE_DESC spec(sparse ? 4u : 3u, roots, 1, &linear);
             ComPtr<ID3DBlob> serialized;
+            ComPtr<ID3D12RootSignature> root;
             if (FAILED(D3D12SerializeRootSignature(&spec, D3D_ROOT_SIGNATURE_VERSION_1,
                                                    serialized.GetAddressOf(), nullptr)) || !serialized ||
                 FAILED(PersistentPsoCache::CreateRootSignature(r.device.Get(), 0, serialized->GetBufferPointer(),
-                       serialized->GetBufferSize(), IID_PPV_ARGS(r.root.GetAddressOf()))) || !r.root)
+                       serialized->GetBufferSize(), IID_PPV_ARGS(root.GetAddressOf()))) || !root)
                 return false;
-            D3D12_COMPUTE_PIPELINE_STATE_DESC pipeline{};
-            pipeline.pRootSignature = r.root.Get();
-            pipeline.CS = shader;
-            return SUCCEEDED(PersistentPsoCache::Compute(r.device.Get(), pipeline, r.pipeline)) && r.pipeline;
+            D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
+            desc.pRootSignature = root.Get();
+            desc.CS = shader;
+            ComPtr<ID3D12PipelineState> pso;
+            if (FAILED(PersistentPsoCache::Compute(r.device.Get(), desc, pso)) || !pso)
+                return false;
+            if (sparse)
+            {
+                r.sparseRoot = std::move(root);
+                r.sparsePipeline = std::move(pso);
+            }
+            else
+            {
+                r.root = std::move(root);
+                r.pipeline = std::move(pso);
+            }
+            return true;
         }
 
         inline bool MakeResource(ID3D12Device* device, const D3D12_RESOURCE_DESC& desc, D3D12_HEAP_TYPE heapType,
@@ -201,6 +222,13 @@ namespace UnifiedField::FieldOpticalPreviewD3D12
                         return Job::Status::AllocationFailed;
                     if (!MakePipeline(*next, c.shader))
                         return Job::Status::MissingPipeline;
+                    // Sparse uses the same four allocations and two views.
+                    // No additional resource is charged against the fixed cap.
+                    if (c.sparseShader.pShaderBytecode && c.sparseShader.BytecodeLength)
+                    {
+                        try { (void)MakePipeline(*next,c.sparseShader,true); }
+                        catch (...) {} // Preserve the verified dense pair.
+                    }
                     if (!MakeResource(device, optical, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST,
                                       next->optical) ||
                         !MakeResource(device, display, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_SOURCE,
@@ -228,6 +256,21 @@ namespace UnifiedField::FieldOpticalPreviewD3D12
             static Job::Status Record(const Storage& r, Commands list, const Job::PackedTexture& packed,
                                       const Job::Constants& constants, bool uploadNew, bool first) noexcept
             {
+                return RecordPass(r,list,packed,constants,nullptr,uploadNew,first);
+            }
+
+            static Job::Status RecordWithProof(const Storage& r,Commands list,const Job::PackedTexture& packed,
+                                               const Job::Constants& constants,const Job::SparseConstants& sparse,
+                                               bool uploadNew,bool first) noexcept
+            {
+                return RecordPass(r,list,packed,constants,&sparse,uploadNew,first);
+            }
+
+          private:
+            static Job::Status RecordPass(const Storage& r,Commands list,const Job::PackedTexture& packed,
+                                          const Job::Constants& constants,const Job::SparseConstants* proof,
+                                          bool uploadNew,bool first) noexcept
+            {
                 // Root signature requires the caller's already-bound engine
                 // descriptor heap. No SetDescriptorHeaps or unrelated context
                 // edits are performed; caller rebinds its next PSO/root normally.
@@ -240,6 +283,7 @@ namespace UnifiedField::FieldOpticalPreviewD3D12
                 if (!Healthy(r))
                     return Job::Status::DeviceLost;
 
+                const bool sparse = r->sparseRoot && r->sparsePipeline && proof && proof->Usable(constants);
                 if (uploadNew)
                 {
                     const Upload::UploadSlice slice{r->upload.Get(), r->mappedUpload, Job::UploadBytes, 0};
@@ -256,11 +300,9 @@ namespace UnifiedField::FieldOpticalPreviewD3D12
                 r->uav->MarkReferenced();
                 Upload::Detail::Transition(list, r->output.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE,
                                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-                list->SetComputeRootSignature(r->root.Get());
-                list->SetPipelineState(r->pipeline.Get());
-                list->SetComputeRoot32BitConstants(0, sizeof(constants) / sizeof(std::uint32_t), &constants, 0);
-                list->SetComputeRootDescriptorTable(1, r->srv->Gpu);
-                list->SetComputeRootDescriptorTable(2, r->uav->Gpu);
+                Job::BindPass(list,sparse ? r->sparseRoot.Get() : r->root.Get(),
+                    sparse ? r->sparsePipeline.Get() : r->pipeline.Get(),
+                    r->srv->Gpu,r->uav->Gpu,constants,sparse ? proof : nullptr);
                 list->Dispatch((w * h + Job::Threads - 1) / Job::Threads, 1, 1);
                 Upload::Detail::Transition(list, r->output.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                                            D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -277,6 +319,7 @@ namespace UnifiedField::FieldOpticalPreviewD3D12
                 return Job::Status::Recorded;
             }
 
+          public:
             static Job::ReadbackView View(const Storage& r) noexcept
             {
                 return {r->mappedReadback, Job::ReadbackBytes}; // Poll verified the actual submission fence.

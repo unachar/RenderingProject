@@ -1202,6 +1202,12 @@ if exist "$(ProjectDir)External\NRD\dll\x64\*.dll" copy /Y "$(ProjectDir)Externa
       <EntryPointName>Preview</EntryPointName>
       <OutputName>UnifiedFieldOpticalFroxelPreviewCS.Preview</OutputName>
     </DxcShader>
+    <DxcShader Include="shader\hlsl\UnifiedFieldOpticalFroxelPreviewSparseCS.hlsl">
+      <ShaderType>Compute</ShaderType>
+      <EntryPointName>SparseV1</EntryPointName>
+      <StrictIEEE>true</StrictIEEE>
+      <OutputName>UnifiedFieldOpticalFroxelPreviewSparseCS.SparseV1</OutputName>
+    </DxcShader>
     <DxcShader Include="shader\hlsl\UnifiedFieldMeshClassifyCS.hlsl">
       <ShaderType>Compute</ShaderType>
       <OutputName>UnifiedFieldMeshClassifyCS.main</OutputName>

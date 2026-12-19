@@ -1,8 +1,9 @@
 #pragma once
 
-#include "fieldopticaltexture.h"
+#include "fieldopticalemptymask.h"
 #include "fieldvolumepreview.h"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -15,6 +16,7 @@
 namespace UnifiedField::FieldOpticalPreviewJob
 {
     namespace View = FieldVolumePreview;
+    namespace EmptyMask = FieldOpticalEmptyMask;
     using FieldOpticalTexture::PackedTexture;
 
     inline constexpr unsigned Nodes = 32, MaxWidth = 128, MaxHeight = 80, MaxSteps = 64, Threads = 64;
@@ -32,6 +34,41 @@ namespace UnifiedField::FieldOpticalPreviewJob
     };
     static_assert(sizeof(Constants) == 128 && offsetof(Constants, shapeEnabled) == 96 &&
         offsetof(Constants, extentSteps) == 112);
+
+    // SparseV1 root constants, independent of the legacy b0 layout.
+    inline constexpr std::uint32_t SparseTag = 0x53505631u;
+    struct alignas(16) SparseConstants
+    {
+        std::array<std::uint32_t,4> shapeTag{};
+        std::array<std::uint32_t,EmptyMask::Words> words{};
+
+        [[nodiscard]] bool Usable(const Constants& base) const noexcept
+        {
+            if (shapeTag != std::array<std::uint32_t,4>{Nodes,Nodes,Nodes,SparseTag} ||
+                base.shapeEnabled != std::array<std::uint32_t,4>{Nodes,Nodes,Nodes,1})
+                return false;
+            return std::any_of(words.begin(),words.end(),[](std::uint32_t w){ return w!=0; });
+        }
+    };
+    static_assert(sizeof(SparseConstants)==80 && offsetof(SparseConstants,words)==16);
+    static_assert(sizeof(Constants)/4 + sizeof(SparseConstants)/4 + 2 <= 64); // two descriptor tables
+
+    // Both root layouts retain b0/SRV/UAV at slots 0/1/2; sparse b1 is slot 3.
+    // Native callers must select the corresponding PSO/root pair first.
+    template<class List,class Root,class PipelineState,class Handle>
+    inline void BindPass(List* list,Root* root,PipelineState* pso,Handle srv,Handle uav,
+                         Constants constants,const SparseConstants* sparse) noexcept
+    {
+        if (sparse)
+            constants.extentSteps[3]=SparseTag;
+        list->SetComputeRootSignature(root);
+        list->SetPipelineState(pso);
+        list->SetComputeRoot32BitConstants(0,sizeof(constants)/sizeof(std::uint32_t),&constants,0);
+        list->SetComputeRootDescriptorTable(1,srv);
+        list->SetComputeRootDescriptorTable(2,uav);
+        if (sparse)
+            list->SetComputeRoot32BitConstants(3,sizeof(*sparse)/sizeof(std::uint32_t),sparse,0);
+    }
 
     struct Stamp
     {
@@ -153,24 +190,29 @@ namespace UnifiedField::FieldOpticalPreviewJob
         [[nodiscard]] Status Record(Commands commands, const PackedTexture& packed, const View::Request& request,
                                     Stamp expected)
         {
-            if (!storage_) return Status::Unsupported;
-            if (run_) return Status::Busy;
-            if (!Backend::Healthy(storage_)) return Status::DeviceLost;
-            if (!expected.listSerial || expected.listSerial <= lastSerial_ || !expected.fence ||
-                expected.fence == BadFence || expected.fence <= lastSubmittedFence_)
-                return Status::InvalidStamp;
-            Constants constants;
-            if (request.revision <= lastTicket_ || !BuildConstants(packed, request, constants))
-                return Status::InvalidRequest;
+            return RecordImpl(packed,{},request,expected,[&](const Constants& constants,bool upload,bool first) {
+                return Backend::Record(storage_,commands,packed,constants,upload,first);
+            });
+        }
 
-            const auto outcome = Backend::Record(storage_, commands, packed, constants,
-                                                 residentBake_ != packed.Version(), residentBake_ == 0);
-            if (outcome != Status::Recorded)
-                return outcome;
-            run_ = Run{request.revision, packed.Version(), expected, request.width, request.height, false};
-            lastSerial_ = expected.listSerial;
-            lastTicket_ = request.revision;
-            return Status::Recorded;
+        [[nodiscard]] Status Record(Commands commands,const EmptyMask::Sealed& artifact,
+                                    const View::Request& request,Stamp expected)
+        {
+            if (!artifact)
+                return Status::InvalidRequest;
+            const auto& packed=artifact->Texture();
+            return RecordImpl(packed,artifact,request,expected,[&](const Constants& constants,bool upload,bool first) {
+                // For a fresh upload, the dispatch follows the copy of this
+                // same artifact within this exact list. Otherwise only use
+                // proof against the actually retired resident snapshot.
+                const auto proof=EmptyMask::ForResident(artifact,upload ? artifact : residentArtifact_);
+                SparseConstants mask;
+                if (proof.proved)
+                    mask={{Nodes,Nodes,Nodes,SparseTag},proof.words};
+                if (mask.Usable(constants))
+                    return Backend::RecordWithProof(storage_,commands,packed,constants,mask,upload,first);
+                return Backend::Record(storage_,commands,packed,constants,upload,first);
+            });
         }
 
         // Only call after actual SignalFrame of this exact unique list instance.
@@ -203,6 +245,7 @@ namespace UnifiedField::FieldOpticalPreviewJob
             run_.reset();
             storage_.reset();
             residentBake_ = 0;
+            residentArtifact_.reset();
             return true;
         }
 
@@ -212,13 +255,16 @@ namespace UnifiedField::FieldOpticalPreviewJob
             if (!Backend::Healthy(storage_))
             {
                 run_.reset();
+                residentArtifact_.reset();
+                residentBake_=0;
                 return Status::DeviceLost;
             }
             if (!run_->submitted) return Status::PendingSubmit;
             if (completed == BadFence || completed < run_->stamp.fence) return Status::PendingFence;
-            const auto done = *run_;
+            auto done = std::move(*run_);
             run_.reset();
             residentBake_ = done.bake;
+            residentArtifact_=std::move(done.artifact);
             if (done.ticket != desired) return Status::Stale;
             return Decode(Backend::View(storage_), done.width, done.height, done.ticket, image_);
         }
@@ -242,6 +288,7 @@ namespace UnifiedField::FieldOpticalPreviewJob
             run_.reset();
             storage_.reset();
             residentBake_ = lastSerial_ = lastSubmittedFence_ = 0;
+            residentArtifact_.reset();
             return true;
         }
 
@@ -255,13 +302,43 @@ namespace UnifiedField::FieldOpticalPreviewJob
             Stamp stamp;
             unsigned width, height;
             bool submitted;
+            EmptyMask::Sealed artifact;
         };
+        template<class RecordPass>
+        [[nodiscard]] Status RecordImpl(const PackedTexture& packed,const EmptyMask::Sealed& artifact,
+                                        const View::Request& request,Stamp expected,RecordPass&& record)
+        {
+            if (!storage_) return Status::Unsupported;
+            if (run_) return Status::Busy;
+            if (!Backend::Healthy(storage_)) return Status::DeviceLost;
+            if (!expected.listSerial || expected.listSerial <= lastSerial_ || !expected.fence ||
+                expected.fence == BadFence || expected.fence <= lastSubmittedFence_)
+                return Status::InvalidStamp;
+            Constants constants;
+            if (request.revision <= lastTicket_ || !BuildConstants(packed, request, constants))
+                return Status::InvalidRequest;
+
+            // Dense-only callers preserve their original version reuse.
+            // In mixed/opt-in operation an integer version never certifies
+            // that two different immutable payloads have the same bytes.
+            const bool upload = artifact ? artifact!=residentArtifact_ :
+                bool(residentArtifact_) || residentBake_!=packed.Version();
+            const auto outcome=record(constants,upload,residentBake_==0);
+            if (outcome!=Status::Recorded)
+                return outcome;
+            run_=Run{request.revision,packed.Version(),expected,request.width,request.height,false,artifact};
+            lastSerial_=expected.listSerial;
+            lastTicket_=request.revision;
+            return Status::Recorded;
+        }
+
         [[nodiscard]] bool Matches(std::uint64_t ticket, Stamp stamp) const noexcept
         {
             return run_ && run_->ticket == ticket && run_->stamp == stamp;
         }
         typename Backend::Storage storage_;
         std::optional<Run> run_;
+        EmptyMask::Sealed residentArtifact_;
         View::Image image_;
         std::uint64_t residentBake_ = 0, lastSerial_ = 0, lastSubmittedFence_ = 0, lastTicket_ = 0;
     };

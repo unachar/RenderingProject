@@ -581,7 +581,7 @@ The software Vulkan comparison keeps all 176,892 half channels bit-exact.
 Its Nebula samples 71 proven-empty bricks out of 512, reducing texture
 evaluations from 217,088 to 141,343 in the tested oblique perspective.
 This is fewer evaluations, not a measured FPS or VRAM improvement.
-The production D3D12 optical preview still uses the existing dense PSO.
+The D3D12 optical preview uses the existing dense PSO by default.
 
 ### Water interface reference
 
@@ -613,8 +613,16 @@ version tag and requires the supported 32³ texture layout. Unknown or
 absent proof information retains the same texture samples. The software
 Vulkan test compares 336,328 binary16 channels against the production
 dense path, including inactive proof, valid proof and rejected proof
-metadata. The dense source and DXIL are unchanged. The candidate is not
-yet registered to a native D3D12 build or editor switch.
+metadata. The dense source and DXIL are unchanged. To enable the separate
+D3D12 source integration for development, set both
+`DX12_UNIFIED_FIELD_VOLUME_PREVIEW=1` and
+`DX12_UNIFIED_FIELD_VOLUME_PREVIEW_SPARSE=1` before launching the editor.
+With no sparse bytecode, pipeline, or valid matching proof, it uses the
+dense path. It allocates no additional viewport images and retains the
+existing 1 MiB texture/upload/readback budget. The same immutable artifact
+certifies the uploaded texture and proof; a confirmed graphics fence is
+required before acknowledging residency. Native Windows execution and
+performance are still unverified.
 
 The separate `tools/test_planet_aerial_d32.cpp` fixture executes the
 same aerial shader after actual software Vulkan D32 rasterization.

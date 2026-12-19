@@ -3,7 +3,7 @@
    and the independent SparseV1 production-candidate entry.
    FLAGS="-spirv -fspv-target-env=vulkan1.2 -fvk-use-dx-layout -fvk-t-shift 1 0 -fvk-s-shift 2 0 -fvk-u-shift 4 0 -T cs_6_0 -O3 -WX -Ges -D UNIFIED_OPTICAL_PREVIEW_VULKAN_IMAGE_TEST=1"
    "$DXC" $FLAGS -E Preview shader/hlsl/UnifiedFieldOpticalFroxelPreviewCS.hlsl -Fo /tmp/optical-dense-vulkan.spv
-   "$DXC" $FLAGS -E SparseV1 shader/hlsl/UnifiedFieldOpticalFroxelPreviewSparseCS.hlsl -Fo /tmp/optical-sparse-v1-vulkan.spv
+   "$DXC" $FLAGS -Gis -E SparseV1 shader/hlsl/UnifiedFieldOpticalFroxelPreviewSparseCS.hlsl -Fo /tmp/optical-sparse-v1-vulkan.spv
    c++ -std=c++17 -O2 -Wall -Wextra -Werror -pedantic -I "$VULKAN_INCLUDE" -I source tools/test_field_optical_sparse_production_vulkan.cpp -l:libvulkan.so.1 -o /tmp/optical-sparse-v1-vulkan
    /tmp/optical-sparse-v1-vulkan /tmp/optical-dense-vulkan.spv /tmp/optical-sparse-v1-vulkan.spv
 */

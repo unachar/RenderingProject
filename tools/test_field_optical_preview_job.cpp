@@ -28,11 +28,12 @@ namespace
     {
         struct State
         {
-            unsigned reads = 0, attempts = 0, records = 0;
+            unsigned reads = 0, attempts = 0, records = 0, sparseRecords = 0;
             bool alive = true, failRecord = false;
             std::array<unsigned char, J::ReadbackBytes> pixels{};
             std::array<bool, 8> uploads{}, firstUploads{};
             J::Constants constants{};
+            J::SparseConstants mask{};
         };
         using Storage = std::shared_ptr<State>;
         struct Config { S status; Storage* observe = nullptr; };
@@ -55,6 +56,17 @@ namespace
             ++s->records;
             s->constants = data;
             return S::Recorded;
+        }
+        static S RecordWithProof(const Storage& s, Commands commands, const O::PackedTexture& packed,
+                                 const J::Constants& data, const J::SparseConstants& proof, bool upload, bool first)
+        {
+            const auto result=Record(s,commands,packed,data,upload,first);
+            if (result==S::Recorded)
+            {
+                ++s->sparseRecords;
+                s->mask=proof;
+            }
+            return result;
         }
         static J::ReadbackView View(const Storage& s) noexcept
         {
@@ -214,6 +226,91 @@ namespace
         CHECK(owner.ShutdownAfterGpuIdle(true)); // Host proved no possible future command use.
         CHECK(!owner.Busy() && owner.Displayed().revision == 3 && replacement->reads == 1);
     }
+    struct BindingCommands
+    {
+        std::array<unsigned,2> slots{},counts{};
+        int* root=nullptr; int* pso=nullptr;
+        J::Constants base{};
+        J::SparseConstants mask{};
+        unsigned constants=0,tables=0;
+        void SetComputeRootSignature(int* value){root=value;}
+        void SetPipelineState(int* value){pso=value;}
+        void SetComputeRootDescriptorTable(unsigned slot,int handle)
+        {
+            CHECK((slot==1 && handle==11) || (slot==2 && handle==12));++tables;
+        }
+        void SetComputeRoot32BitConstants(unsigned slot,unsigned n,const void* source,unsigned offset)
+        {
+            CHECK(!offset && constants<slots.size());
+            slots[constants]=slot; counts[constants++]=n;
+            if (slot==0 && n==32) std::memcpy(&base,source,sizeof(base));
+            else if (slot==3 && n==20) std::memcpy(&mask,source,sizeof(mask));
+            else CHECK(false);
+        }
+    };
+
+    void RecordingSlots()
+    {
+        int root=1,pso=2;
+        J::Constants base;
+        CHECK(J::BuildConstants(Payload(1),Request(1),base));
+        J::SparseConstants mask;
+        CHECK(!mask.Usable(base));
+        mask.shapeTag={32,32,32,J::SparseTag}; mask.words[15]=1u;
+        CHECK(mask.Usable(base));
+        auto malformed=mask; malformed.shapeTag[0]=31;
+        CHECK(!malformed.Usable(base));
+        BindingCommands old,newer;
+        J::BindPass(&old,&root,&pso,11,12,base,nullptr);
+        CHECK(old.root==&root && old.pso==&pso && old.constants==1 && old.tables==2);
+        CHECK(old.slots[0]==0 && old.counts[0]==32 && std::memcmp(&old.base,&base,sizeof(base))==0);
+        J::BindPass(&newer,&root,&pso,11,12,base,&mask);
+        CHECK(newer.constants==2 && newer.tables==2 && newer.slots[1]==3 && newer.counts[1]==20);
+        CHECK(std::memcmp(&newer.mask,&mask,sizeof(mask))==0 && newer.base.extentSteps[3]==J::SparseTag);
+        newer.base.extentSteps[3]=0;
+        CHECK(std::memcmp(&newer.base,&base,sizeof(base))==0);
+    }
+
+    void SparseResidency()
+    {
+        namespace M = UnifiedField::FieldOpticalEmptyMask;
+        Owner owner;
+        Fake::Storage s;
+        CHECK(owner.Initialize({S::Ready,&s})==S::Ready);
+        int present=1;
+        auto a=M::Seal(Payload(100));
+        O::PackedTexture other;
+        CHECK(O::BakeNebula({}, {32,32,32},100,other)==O::Status::Ok);
+        auto b=M::Seal(std::move(other));
+        CHECK(a && b && a->Texture().Version()==b->Texture().Version());
+        CHECK(M::ForResident(a,a).words!=M::ForResident(b,b).words);
+        std::weak_ptr<const M::Artifact> kept=a;
+        CHECK(owner.Record(&present,a,Request(1),{1,41})==S::Recorded);
+        CHECK(s->uploads[0] && s->firstUploads[0] && s->sparseRecords==1);
+        CHECK(s->mask.words==M::ForResident(a,a).words && s->mask.Usable(s->constants));
+        CHECK(s->mask.shapeTag[3]==J::SparseTag && s->constants.extentSteps[3]==0);
+        a.reset();
+        CHECK(!kept.expired() && owner.Poll(90,1)==S::PendingSubmit);
+        CHECK(owner.MarkSubmitted(1,{1,41}) && owner.Poll(40,1)==S::PendingFence);
+        CHECK(owner.Poll(41,2)==S::Stale && !kept.expired());
+        CHECK(owner.Record(&present,b,Request(2),{2,42})==S::Recorded);
+        CHECK(s->uploads[1] && !s->firstUploads[1] && s->mask.words==M::ForResident(b,b).words);
+        CHECK(!kept.expired() && owner.AbandonNeverSubmitted(2,{2,42}));
+        CHECK(!kept.expired());
+        CHECK(owner.Record(&present,b,Request(3),{3,42})==S::Recorded && s->uploads[2]);
+        CHECK(owner.MarkSubmitted(3,{3,42}) && owner.Poll(42,3)==S::Published && kept.expired());
+        CHECK(owner.Record(&present,b,Request(4),{4,43})==S::Recorded && !s->uploads[3]);
+        CHECK(owner.MarkSubmitted(4,{4,43}) && owner.Poll(43,4)==S::Published);
+        const auto sparse=s->sparseRecords;
+        auto unsealed=Payload(100);
+        CHECK(owner.Record(&present,unsealed,Request(5),{5,44})==S::Recorded);
+        CHECK(s->uploads[4] && s->sparseRecords==sparse);
+        CHECK(owner.MarkSubmitted(5,{5,44}) && owner.Poll(44,5)==S::Published);
+        CHECK(owner.Record(&present,b,Request(6),{6,45})==S::Recorded && s->uploads[5]);
+        CHECK(owner.DiscardExecutedAfterDrain(6,{6,45}) && s->reads==3);
+        CHECK(owner.Displayed().revision==5);
+    }
+
 }
 
 int main()
@@ -221,5 +318,7 @@ int main()
     ConstantsAndDecode();
     TimelineAndFallback();
     ExecutedWithoutSignal();
+    RecordingSlots();
+    SparseResidency();
     std::cout << "Field Optical Preview Job: " << checks << " checks passed\n";
 }

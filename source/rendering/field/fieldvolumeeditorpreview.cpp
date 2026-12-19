@@ -19,9 +19,16 @@ namespace UnifiedField::FieldVolumeEditorPreview
     namespace View = FieldVolumePreview;
     namespace Texture = FieldOpticalTexture;
     namespace Asset = FieldVolumeAsset;
+    namespace EmptyMask = FieldOpticalEmptyMask;
 
     namespace
     {
+        bool SparseRequested() noexcept
+        {
+            static const bool enabled=ReadEnvironmentFlagOnce("DX12_UNIFIED_FIELD_VOLUME_PREVIEW_SPARSE");
+            return enabled;
+        }
+
         struct Key
         {
             std::uint32_t seed = 0;
@@ -42,6 +49,7 @@ namespace UnifiedField::FieldVolumeEditorPreview
             std::uint64_t requestRevision = 0;
             Texture::Status status = Texture::Status::InvalidRequest;
             Texture::PackedTexture volume;
+            EmptyMask::Sealed sparseVolume;
         };
 
         struct Service
@@ -52,7 +60,7 @@ namespace UnifiedField::FieldVolumeEditorPreview
             std::optional<View::Request> desired;
             std::uint64_t serial = 0, nativeRevision = 0, failed = 0, published = 0;
             Job::Stamp recorded{};
-            bool initialized = false, attemptedInit = false, submissionMismatch = false;
+            bool initialized = false, attemptedInit = false, submissionMismatch = false, trySparse = false;
 
             bool Initialize() noexcept
             {
@@ -64,10 +72,16 @@ namespace UnifiedField::FieldVolumeEditorPreview
                 if (FAILED(D3DReadFileToBlob(L"shader/hlsl/build/UnifiedFieldOpticalFroxelPreviewCS.Preview.cso",
                                              &bytecode)) || !bytecode || !bytecode->GetBufferSize())
                     return false;
+                Microsoft::WRL::ComPtr<ID3DBlob> sparseBytecode;
+                trySparse = SparseRequested() &&
+                    !FAILED(D3DReadFileToBlob(L"shader/hlsl/build/UnifiedFieldOpticalFroxelPreviewSparseCS.SparseV1.cso",
+                                             &sparseBytecode)) && sparseBytecode && sparseBytecode->GetBufferSize();
                 try
                 {
-                    const Native::Config config{GraphicsDevice::GetDevice(), FrameConstants::GetCbvHeap(),
+                    Native::Config config{GraphicsDevice::GetDevice(), FrameConstants::GetCbvHeap(),
                         {bytecode->GetBufferPointer(), bytecode->GetBufferSize()}, mem.Target - mem.Usage};
+                    if (trySparse)
+                        config.sparseShader={sparseBytecode->GetBufferPointer(),sparseBytecode->GetBufferSize()};
                     initialized = owner.Initialize(config) == Job::Status::Ready;
                 }
                 catch (...) { initialized = false; }
@@ -89,6 +103,11 @@ namespace UnifiedField::FieldVolumeEditorPreview
 
             void Render()
             {
+                // This hook is once per new list. A previous Sparse-opt-in
+                // list without SignalFrame must not borrow a later frame's
+                // recycled list pointer or still-predicted fence.
+                if (trySparse && recorded.listSerial)
+                    submissionMismatch=true;
                 Poll();
                 if (!desired || desired->revision == failed || desired->revision == published)
                     return;
@@ -118,13 +137,19 @@ namespace UnifiedField::FieldVolumeEditorPreview
                 const auto key = KeyOf(request);
                 if ((!cached || !(cached->key == key)) && !worker.valid())
                 {
-                    worker = std::async(std::launch::async, [key, revision = request.revision] {
+                    worker = std::async(std::launch::async, [key, revision = request.revision, sparse = trySparse] {
                         Baked baked;
                         baked.key = key;
                         baked.requestRevision = revision;
                         const Asset::Recipe recipe{key.seed, key.radius, key.emission};
                         baked.status = Texture::BakeNebula(recipe, {Job::Nodes, Job::Nodes, Job::Nodes}, revision,
                                                           baked.volume);
+                        if (sparse && baked.status==Texture::Status::Ok)
+                        {
+                            baked.sparseVolume=EmptyMask::Seal(std::move(baked.volume));
+                            if (!baked.sparseVolume && baked.volume.Texels().empty())
+                                baked.status=Texture::Status::LimitExceeded;
+                        }
                         return baked;
                     });
                     return;
@@ -138,7 +163,10 @@ namespace UnifiedField::FieldVolumeEditorPreview
                     return;
                 }
                 const Job::Stamp stamp{++serial, pending};
-                if (owner.Record(GraphicsDevice::GetCommandList(), cached->volume, request, stamp) == Job::Status::Recorded)
+                const auto list=GraphicsDevice::GetCommandList();
+                const auto status=cached->sparseVolume ? owner.Record(list,cached->sparseVolume,request,stamp) :
+                    owner.Record(list,cached->volume,request,stamp);
+                if (status == Job::Status::Recorded)
                 {
                     nativeRevision = request.revision;
                     recorded = stamp;
@@ -192,7 +220,7 @@ namespace UnifiedField::FieldVolumeEditorPreview
 
     void OnFrameSubmitted(std::uint64_t fence) noexcept
     {
-        if (service && service->recorded.listSerial)
+        if (service && service->recorded.listSerial && (!service->trySparse || !service->submissionMismatch))
         {
             const Job::Stamp stamp{service->recorded.listSerial, fence};
             if (service->owner.MarkSubmitted(service->nativeRevision, stamp))
