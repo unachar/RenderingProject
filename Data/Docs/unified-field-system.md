@@ -1,8 +1,19 @@
-# Unified SDF & Volume Field: first vertical slice
+# Unified SDF & Volume Field
 
-The first editor milestone generates a field surface and places it through the
-standard custom mesh path. It does not make every field a distance function,
-add a second renderer, or assume every machine supports mesh shaders or DXR.
+## Current verification boundary
+
+| Path | Verified without the Windows engine | Not verified or not implemented |
+| --- | --- | --- |
+| Field Studio solids and graphs | CPU field evaluation, meshing, file round trips, and editor wiring for standard mesh placement | Native interaction and scene round trip for newly added paths |
+| Planet terrain | Finite same-resolution windows, fixed mixed-resolution Earth patch, transition seams, and regional hydraulic erosion | An orbit-to-ground planet, moving mixed-resolution cut, and production GPU residency |
+| Global optics | Real software Vulkan sky and depth-limited atmospheric shading, with reference checks | Native terrain/atmosphere/cloud composition and performance |
+| Sea level | CPU sea shell on the terrain grid and single-interface Fresnel/Snell/absorption reference | Scene water, trench depth, shadows, reflection and refraction integration |
+| GPU-enabled field paths | Isolated shader execution or source-level D3D12 integration, as described below | Native D3D12 launch, RTX 3050 frame time, memory use and long-run behavior |
+
+Run `python3 -B tools/test_unified_field_cpu.py` for the portable suite.
+Fixtures modeling ECS/D3D12 calls are distinct from tests that execute
+compiled shaders on software Vulkan. Neither measures actual GPU FPS or
+VRAM. Keep new experimental rendering paths off for native use until tested.
 
 ## Field and mesh contract
 
@@ -10,16 +21,16 @@ add a second renderer, or assume every machine supports mesh shaders or DXR.
   Quantity and distance guarantees are separate. Hard CSG retains a conservative
   bound when its operands have one; it must not be relabeled as exact. A general
   density or noise field cannot supply a sphere-tracing step without a proven bound.
-- CPU extraction is the fallback and reference for future GPU generation. It
+- CPU extraction is the fallback and reference for GPU generation. It
   samples a finite, explicitly bounded lattice, shares indexed edges and rejects
-  invalid values or output over its limits. This first version does not stitch
-  different lattice resolutions or prove a bound on curved-surface error.
-- The three launch presets are Rounded Arch, Carved Rock and Organic Ring.
+  invalid values or output over its limits. Regular SDF extraction and the
+  separately validated mixed-resolution terrain cut use different contracts.
+- The original presets are Rounded Arch, Carved Rock and Organic Ring.
   They exercise Boolean operations and holes. They are neither a planet demo
   nor physically eroded terrain.
 - Reuse the standard Mesh/Transform/Material components and upload route;
   scene and prefab serialization preserve the baked geometry, not the recipe.
-  Treat editor fields as authoring inputs until a versioned field-asset format exists.
+  Versioned recipe and graph assets retain authoring inputs independently.
 
 ## Reuse and integration gates
 
