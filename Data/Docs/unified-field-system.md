@@ -463,3 +463,25 @@ This demonstrates regional hydraulic erosion, not independent per-tile
 watersheds, global river generation, live LOD, or physically calibrated years
 of weathering. The old Procedural Studio presets and unmodified planet
 options were compared byte-for-byte against their previous CPU outputs.
+
+### Standalone planetary sky image check
+
+`UnifiedPlanetSkyPreviewCS.hlsl` maps a bounded perspective viewport onto
+the same planet-relative frame as the terrain preview. It writes separate
+linear radiance and transmittance plus validity and ground-hit flags. The
+direct and sun-LUT routes use the same view integration. View or sun changes
+do not invalidate a LUT for an unchanged physical atmosphere.
+
+From the repository root on Linux with DXC, a Vulkan 1.2 driver and headers
+available, set `PLANET_PREVIEW_IMAGES` to an existing writable directory to
+save optional HDR PFM files and tone-mapped PPMs, then run:
+
+```sh
+sed -n '/^set -eu$/,/^\.\/test$/p' tools/test_planet_sky_preview.cpp | bash
+```
+
+The test exercises a low sun, orbital limb and rotated orbital limb, compares
+the direct route against the cached route, and compares representative rays
+against the double-precision CPU reference. These are software Vulkan checks,
+not DX12 timings. Terrain stops rays at the reference sphere only; there is
+no terrain color, scene depth, cloud compositing or native runtime hook.
