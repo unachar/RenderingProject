@@ -29,6 +29,8 @@ args=(-spirv -fspv-target-env=vulkan1.2 -fvk-use-dx-layout -fvk-t-shift 1 0 -T c
   "$root/tools/unified_field_volume_software_test.hlsl" -Fo volume.spv
 "$compiler" "${args[@]}" -Gis -fvk-u-shift 4 0 -E EvaluateAmbient -I "$hlsl" \
   "$root/tools/unified_field_ao_software_test.hlsl" -Fo ambient.spv
+"$compiler" "${args[@]}" -Gis -fvk-u-shift 4 0 -E EvaluateGBuffer -I "$hlsl" \
+  "$root/tools/unified_field_gbuffer_software_test.hlsl" -Fo field_gbuffer.spv
 "$compiler" "${args[@]}" -fvk-u-shift 2 0 -E main "$hlsl/UnifiedFieldMeshClassifyCS.hlsl" -Fo classify.spv
 "$compiler" "${args[@]}" -fvk-u-shift 4 0 -E ValidateReservations "$hlsl/UnifiedFieldMeshEmitCS.hlsl" -Fo validate.spv
 "$compiler" "${args[@]}" -fvk-u-shift 4 0 -E ValidateReservations -D UNIFIED_FIELD_MESH_VALIDATE_WAVE_OPS=1 \
@@ -1086,6 +1088,209 @@ void EvaluateAmbient(Harness& h) {
                 resolved, failed);
 }
 
+struct FieldGBufferQuery {
+    F4 originMin, directionMax, normalT, albedoDepthError, materialAO, emissionSceneZ, shadow, certificate;
+    U4 proof;
+};
+struct FieldGBufferInput {
+    FieldGBufferQuery query;
+    std::array<F4,4> view, projection;
+};
+struct FieldGBufferResult {
+    std::array<F4,6> mrt;
+    F4 projection;
+    U4 status;
+};
+static_assert(sizeof(FieldGBufferInput)==272 && sizeof(FieldGBufferResult)==128, "Field GBuffer software fixture layout");
+
+void EvaluateFieldGBuffer(Harness& h) {
+    constexpr uint32_t Written=0, None=1, Invalid=2, Ambiguous=3, Occluded=4, Clipped=5;
+    constexpr F4 Origin = {0,0,0,2};
+    constexpr F4 Direction = {.08f,-.05f,1.f,2};
+    constexpr F4 Normal = {3.f,4.f,0.f,2};
+    constexpr F4 Albedo = {.61f,.24f,.08f,2e-6f};
+    constexpr F4 Material = {.2f,.55f,.04f,.72f};
+    constexpr F4 Emission = {3.f,.4f,.05f,0.f};
+    constexpr F4 Shadow = {.2f,.15f,.9f,0.f};
+    struct Case { FieldGBufferInput input; uint32_t status; bool orthographic; };
+    const auto make = [&](bool ortho, bool jitter) {
+        const float jx=jitter ? .001953125f : 0.f;
+        const float jy=jitter ? -.0009765625f : 0.f;
+        Case c{};
+        c.input.query={Origin, Direction, Normal, Albedo, Material, Emission, Shadow, {.002f,0,0,0}, {1,0,0,0}};
+        c.input.view={F4{1,0,0,0},F4{0,1,0,0},F4{0,0,1,0},F4{0,0,0,1}};
+        c.input.projection={F4{1.25f,0,0,0},F4{0,1.5f,0,0},
+            ortho?F4{0,0,-.125f,0}:F4{jx,jy,0,1},
+            ortho?F4{jx,jy,1.125f,1}:F4{0,0,.125f,0}};
+        c.status=Written;
+        c.orthographic=ortho;
+        return c;
+    };
+    std::vector<Case> cases{make(false,false),make(false,true),make(true,false),make(true,true)};
+    auto p=make(false,true);
+    p.input.view[3]={.31f,-.27f,.5f,1}; // Distinguish the two ordered matrices.
+    cases.push_back(p);
+    p=make(true,true);
+    p.input.view[3]={-.44f,.27f,.75f,1};
+    cases.push_back(p);
+    p=make(false,false);
+    p.input.query.originMin[3]=p.input.query.directionMax[3]=p.input.query.normalT[3]=.125f;
+    cases.push_back(p); // Reversed near plane = 1, no remap.
+    p=make(false,true);
+    p.input.query.proof[0]=2;
+    p.input.query.directionMax[3]=2.001f;
+    p.input.query.normalT[3]=2.0005f;
+    p.input.query.emissionSceneZ[3]=.04f;
+    cases.push_back(p); // entire narrow interval nearer than old geometry
+    p.input.query.emissionSceneZ[3]=.06248f;
+    p.status=Ambiguous;
+    cases.push_back(p);
+    p.input.query.emissionSceneZ[3]=.08f;
+    p.status=Occluded;
+    cases.push_back(p);
+    p.input.query.certificate[0]=.0001f;
+    p.status=Invalid;
+    cases.push_back(p);
+    p=make(false,false);
+    p.input.query.emissionSceneZ[3]=.0625f;
+    p.status=Ambiguous; // don't overwrite a depth tie
+    cases.push_back(p);
+    p.input.query.emissionSceneZ[3]=.06f;
+    p.input.query.albedoDepthError[3]=.003f;
+    cases.push_back(p); // precise-looking candidate is not proved nearer
+    p=make(false,true);
+    p.input.query.proof[0]=3;
+    p.status=None;
+    cases.push_back(p);
+    p.input.query.proof[0]=0;
+    cases.push_back(p);
+    p.input.query.proof[0]=255;
+    p.status=Invalid;
+    cases.push_back(p);
+    p=make(false,true);
+    p.input.query.normalT={0,0,0,2};
+    p.status=Invalid;
+    cases.push_back(p);
+    p=make(true,true);
+    p.input.query.materialAO[1]=1.1f;
+    p.status=Invalid;
+    cases.push_back(p);
+    p=make(false,false);
+    p.input.query.emissionSceneZ[0]=1e5f;
+    p.status=Invalid;
+    cases.push_back(p);
+    p=make(true,false);
+    p.input.query.originMin[3]=p.input.query.directionMax[3]=p.input.query.normalT[3]=9.f;
+    p.status=Clipped; // zero is the clear sentinel: no geometry payload
+    cases.push_back(p);
+    p=make(false,false);
+    p.input.view[3][2]=-3.f; // behind camera
+    p.status=Clipped;
+    cases.push_back(p);
+    p=make(true,false);
+    p.input.query.directionMax[0]=4.f; // outside XY clip
+    p.status=Clipped;
+    cases.push_back(p);
+    p=make(false,false);
+    p.input.query.originMin[3]=p.input.query.directionMax[3]=p.input.query.normalT[3]=.1f;
+    p.status=Clipped; // in front of reverse-Z near plane, not saturated to 1
+    cases.push_back(p);
+    p=make(false,false);
+    p.input.query.originMin[0]=std::numeric_limits<float>::quiet_NaN();
+    p.status=Invalid;
+    cases.push_back(p);
+
+    const auto pipeline=h.Compile("field_gbuffer.spv","EvaluateGBuffer");
+    Buffer control,input,out;
+    const uint32_t groups=(static_cast<uint32_t>(cases.size())+15u)/16u+1u;
+    h.Alloc(control,sizeof(U4));
+    h.Alloc(input,cases.size()*sizeof(FieldGBufferInput));
+    h.Alloc(out,groups*16u*sizeof(FieldGBufferResult));
+    *control.As<U4>()={static_cast<uint32_t>(cases.size()),0,0,0};
+    h.Bind(0,control); h.Bind(1,input); h.Bind(4,out);
+
+    FieldGBufferResult initial{};
+    for (size_t part=0; part<6; ++part)
+        initial.mrt[part]={float(.1*part),.6f,.2f,.7f};
+    initial.projection={.81f,.2f,.87f,.87f};
+    initial.status={87,79,53,11};
+    double maxDepthError=0, maxUvError=0, maxReconstruction=0;
+    size_t written=0, preserved=0;
+    for (unsigned run=0;run<2;++run) {
+        if (run) {
+            // Change both camera and proof input under the same pipeline.
+            cases[0]=make(false,true);
+            cases[0].input.view[3]={-.12f,.08f,.7f,1};
+            cases[1].input.query.emissionSceneZ[3]=.9f;
+            cases[1].status=Occluded;
+            cases[3].input.query.proof[0]=3;
+            cases[3].status=None;
+        }
+        Harness::Fill(out,0x97);
+        for (size_t i=0;i<cases.size();++i) {
+            input.As<FieldGBufferInput>()[i]=cases[i].input;
+            out.As<FieldGBufferResult>()[i]=initial;
+        }
+        h.Dispatch({{pipeline,groups}});
+        const auto* v=out.As<FieldGBufferResult>();
+        for (size_t i=0;i<cases.size();++i) {
+            const auto& c=cases[i];
+            const auto& a=v[i];
+            Require(a.status[0]==c.status, "Field MRT fixture status " + std::to_string(i) + " actual " + std::to_string(a.status[0]));
+            Require(a.status[1]==79 && a.status[2]==53 && a.status[3]==11,"Field MRT fixture modified metadata tail");
+            if (c.status!=Written) {
+                Require(a.mrt==initial.mrt && a.projection==initial.projection,"Field MRT fixture overwrote rejected geometry");
+                ++preserved;
+                continue;
+            }
+            const auto& x=c.input;
+            const auto& q=x.query;
+            // Independent conventional row-vector raster transform, with
+            // CPU binary64 accumulation. In this fixture view is a translation.
+            const double t=q.normalT[3];
+            double point[3]{};
+            double camera[3]{};
+            for (unsigned j=0;j<3;++j) {
+                point[j]=q.originMin[j]+q.directionMax[j]*t;
+                camera[j]=point[j]+x.view[3][j];
+            }
+            const double w=c.orthographic?1.:camera[2];
+            const double jx=c.orthographic?x.projection[3][0]:x.projection[2][0];
+            const double jy=c.orthographic?x.projection[3][1]:x.projection[2][1];
+            const double z=c.orthographic?x.projection[3][2]+x.projection[2][2]*camera[2]:x.projection[3][2]/w;
+            const double u=.5+.5*(camera[0]*x.projection[0][0]/w+jx);
+            const double vy=.5-.5*(camera[1]*x.projection[1][1]/w+jy);
+            maxDepthError=(std::max)(maxDepthError,std::abs(a.projection[2]-z));
+            maxUvError=(std::max)({maxUvError,std::abs(a.projection[0]-u),std::abs(a.projection[1]-vy)});
+            Require(std::abs(a.projection[2]-z)<2e-7 && std::abs(a.projection[0]-u)<2e-7 &&
+                    std::abs(a.projection[1]-vy)<2e-7,"Field MRT differs from jittered raster clip");
+            const double reconstructedZ=c.orthographic
+                ? (a.projection[2]-x.projection[3][2])/x.projection[2][2]
+                : x.projection[3][2]/a.projection[2];
+            const double reconstructedW=c.orthographic?1.:reconstructedZ;
+            const double rx=(2.0*a.projection[0]-1.0-jx)*reconstructedW/x.projection[0][0]-x.view[3][0];
+            const double ry=(1.0-2.0*a.projection[1]-jy)*reconstructedW/x.projection[1][1]-x.view[3][1];
+            const double reconstruction=(std::max)({std::abs(rx-point[0]),std::abs(ry-point[1]),
+                                                    std::abs(reconstructedZ-x.view[3][2]-point[2])});
+            maxReconstruction=(std::max)(maxReconstruction,reconstruction);
+            Require(reconstruction<2e-6,"Field MRT inverse jittered reconstruction differs from geometry");
+            Require(a.mrt[2]==F4{a.projection[2],a.projection[2],a.projection[2],a.projection[2]} &&
+                    a.projection[2]==a.projection[3],"Field MRT and hardware depth candidates differ");
+            Require(a.mrt[0]==F4{q.albedoDepthError[0],q.albedoDepthError[1],q.albedoDepthError[2],1.f} &&
+                    a.mrt[3]==F4{q.materialAO[0],q.materialAO[1],q.materialAO[2],11.f} &&
+                    a.mrt[4]==q.shadow && a.mrt[5]==F4{q.emissionSceneZ[0],q.emissionSceneZ[1],q.emissionSceneZ[2],q.materialAO[3]},
+                    "Field MRT wrote incompatible color/material/shadow/emission payload");
+            Require(std::abs(a.mrt[1][0]-.8f)<1e-7 && std::abs(a.mrt[1][1]-.9f)<1e-7 &&
+                    a.mrt[1][2]==.5f && a.mrt[1][3]==0.f,"Field MRT world normal/POM encoding differs");
+            ++written;
+        }
+        for (size_t j=cases.size()*sizeof(FieldGBufferResult); j<out.size; ++j)
+            Require(out.As<unsigned char>()[j]==0x97,"Field MRT fixture dispatch tail overwritten");
+    }
+    std::printf("Runtime field GBuffer: %zu compatible writes, %zu preserved; max depth %.9g, UV %.9g, reconstructed position %.9g\n",
+                written,preserved,maxDepthError,maxUvError,maxReconstruction);
+}
+
 int main() {
     try {
         Harness h;
@@ -1096,6 +1301,7 @@ int main() {
         Mesh(h,scan);
         EvaluateVolume(h);
         EvaluateAmbient(h);
+        EvaluateFieldGBuffer(h);
     } catch (const std::exception& e) {
         std::fprintf(stderr, "%s\n", e.what());
         return 1;
