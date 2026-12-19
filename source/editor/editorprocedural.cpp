@@ -13,9 +13,11 @@
 #include "raytracing.h"
 #include "world.h"
 #include "rendering/field/fieldmeshbridge.h"
+#include "rendering/field/fieldmesheditorbake.h"
 #include "rendering/field/fieldrecipe.h"
 #include "rendering/field/planetpatchpreview.h"
 #include "rendering/field/planetadaptivedemo.h"
+#include "rendering/field/fieldstudiobake.h"
 
 #include <algorithm>
 #include <array>
@@ -573,12 +575,47 @@ void ImGuiManager::DrawProceduralWindow()
             ImGui::TextWrapped("プレビューは保存されず、Play や Undo/Redo で停止します。");
             ImGui::TextUnformatted(ProceduralScene::PlanetPreviewStatus());
             ImGui::Separator();
-            enum class PlanetBake { Off, Baked, Thermal, AdaptiveAsteroid };
+            namespace BakeModes = UnifiedField::FieldStudioBake;
+            using PlanetBake = BakeModes::Planet;
             static FieldRecipes::Recipe recipe;
             static PlanetBake planetPatch = PlanetBake::Off;
             static float placement[3]{};
             static std::future<FieldBake> job;
             static FieldSurface::Mesh baked;
+            namespace GpuBake = UnifiedField::FieldMeshEditorBake;
+            static std::uint64_t gpuRevision = 0;
+            if (gpuRevision)
+            {
+                if (ProjectManager::IsPlaying())
+                {
+                    GpuBake::Cancel(gpuRevision);
+                    gpuRevision = 0;
+                    status = "Playの開始により試験ベイクを停止しました。";
+                }
+                else
+                {
+                    switch (GpuBake::Read(gpuRevision, baked))
+                    {
+                    case GpuBake::Outcome::Pending: break;
+                    case GpuBake::Outcome::GpuReady:
+                        gpuRevision = 0;
+                        status = "GPUで表面を生成しました。位置を指定して配置できます。";
+                        break;
+                    case GpuBake::Outcome::CpuReady:
+                        gpuRevision = 0;
+                        status = "GPUを利用できなかったため、CPUで表面を生成しました。";
+                        break;
+                    case GpuBake::Outcome::Empty:
+                        gpuRevision = 0;
+                        status = "表面がありません。前の生成結果は変更していません。";
+                        break;
+                    case GpuBake::Outcome::Failed:
+                        gpuRevision = 0;
+                        status = "表面を生成できませんでした。前の結果を保持します。";
+                        break;
+                    }
+                }
+            }
             if (job.valid() && job.wait_for(std::chrono::seconds(0)) == std::future_status::ready)
             {
                 try
@@ -606,17 +643,7 @@ void ImGuiManager::DrawProceduralWindow()
             ImGui::BeginDisabled(job.valid());
             const auto wasPlanetPatch = planetPatch;
             auto draft = recipe;
-            const auto presetLabel = [](PlanetBake mode, FieldPresets::Preset shape)
-            {
-                if (mode == PlanetBake::AdaptiveAsteroid)
-                    return static_cast<const char*>(AdaptiveDemo::Name);
-                if (mode == PlanetBake::Thermal)
-                    return static_cast<const char*>(PatchPreview::ThermalName);
-                if (mode == PlanetBake::Baked)
-                    return static_cast<const char*>(PatchPreview::Name);
-                return FieldPresets::Name(shape);
-            };
-            const char* presetName = presetLabel(planetPatch, draft.Shape);
+            const char* presetName = BakeModes::Label(planetPatch, draft.Shape);
             if (ImGui::BeginCombo("プリセット", presetName))
             {
                 for (int i = 0; i < static_cast<int>(FieldPresets::Preset::Count); ++i)
@@ -633,6 +660,8 @@ void ImGuiManager::DrawProceduralWindow()
                     planetPatch = PlanetBake::Baked;
                 if (ImGui::Selectable(PatchPreview::ThermalName, planetPatch == PlanetBake::Thermal))
                     planetPatch = PlanetBake::Thermal;
+                if (ImGui::Selectable(PatchPreview::HydraulicName, planetPatch == PlanetBake::Hydraulic))
+                    planetPatch = PlanetBake::Hydraulic;
                 if (ImGui::Selectable(AdaptiveDemo::Name, planetPatch == PlanetBake::AdaptiveAsteroid))
                     planetPatch = PlanetBake::AdaptiveAsteroid;
                 ImGui::EndCombo();
@@ -645,6 +674,8 @@ void ImGuiManager::DrawProceduralWindow()
                 ImGui::TextWrapped("同じ解像度の地形2チャンクを縮小して配置します。惑星全体やLODの切り替えは含みません。");
                 if (planetPatch == PlanetBake::Thermal)
                     ImGui::TextWrapped("土砂が急な斜面から低い場所へ移動する熱侵食の効果を強めた見本です。水による侵食は含みません。");
+                if (planetPatch == PlanetBake::Hydraulic)
+                    ImGui::TextWrapped("水滴による侵食と堆積を、隣接する2チャンクで一度だけ計算します。全球の川や流域は含みません。");
             }
             else
                 DrawRecipeParameters(draft);
@@ -656,6 +687,11 @@ void ImGuiManager::DrawProceduralWindow()
             }
             if (wasPlanetPatch != planetPatch || draft != recipe)
             {
+                if (gpuRevision)
+                {
+                    GpuBake::Cancel(gpuRevision);
+                    gpuRevision = 0;
+                }
                 recipe = draft;
                 baked = {};
                 status = "設定を変更しました。表面を生成すると配置できます。";
@@ -663,6 +699,11 @@ void ImGuiManager::DrawProceduralWindow()
 
             if (ImGui::Button("SDFレシピを開く...") && LoadFieldRecipe(recipe, status))
             {
+                if (gpuRevision)
+                {
+                    GpuBake::Cancel(gpuRevision);
+                    gpuRevision = 0;
+                }
                 baked = {};
                 planetPatch = PlanetBake::Off;
             }
@@ -673,6 +714,7 @@ void ImGuiManager::DrawProceduralWindow()
             ImGui::SetItemTooltip("倍率・回転・等値面と解像度を保存します。既存ファイルは上書きしません。");
             ImGui::EndDisabled();
 
+            ImGui::BeginDisabled(gpuRevision != 0);
             if (ImGui::Button("表面を生成 (CPU)"))
             {
                 baked = {};
@@ -680,28 +722,7 @@ void ImGuiManager::DrawProceduralWindow()
                 {
                     job = std::async(std::launch::async, [params = recipe, mode = planetPatch] {
                         FieldBake result;
-                        if (mode == PlanetBake::AdaptiveAsteroid)
-                        {
-                            using Adaptive = UnifiedField::PlanetAdaptiveSurface::Status;
-                            UnifiedField::PlanetAdaptiveSurface::Result adaptive;
-                            const auto status = AdaptiveDemo::Build(adaptive);
-                            if (status == Adaptive::Ok)
-                            {
-                                result.Mesh = std::move(adaptive.mesh);
-                                result.Status = FieldSurface::Status::Ok;
-                            }
-                            else
-                            {
-                                result.Status = status == Adaptive::LimitExceeded ? FieldSurface::Status::LimitExceeded
-                                                                                : FieldSurface::Status::InvalidSample;
-                            }
-                        }
-                        else if (mode == PlanetBake::Thermal)
-                            result.Status = PatchPreview::BuildThermal(result.Mesh);
-                        else if (mode == PlanetBake::Baked)
-                            result.Status = PatchPreview::Build(result.Mesh);
-                        else
-                            result.Status = FieldRecipes::Build(params, result.Mesh);
+                        result.Status = BakeModes::Build(mode, params, result.Mesh);
                         return result;
                     });
                     status = "表面を生成中です。";
@@ -711,7 +732,33 @@ void ImGuiManager::DrawProceduralWindow()
                     status = "生成処理を開始できませんでした。";
                 }
             }
-            ImGui::EndDisabled();
+            ImGui::EndDisabled(); // Waiting for the GPU request.
+            if (GpuBake::Enabled())
+            {
+                ImGui::SameLine();
+                ImGui::BeginDisabled(ProjectManager::IsPlaying() || planetPatch != PlanetBake::Off ||
+                                     recipe.Resolution > 32 || gpuRevision != 0);
+                if (ImGui::Button("表面を生成 (GPU試験)"))
+                {
+                    if (GpuBake::Queue(recipe, gpuRevision))
+                        status = "GPU試験ベイクを予約しました。使えない場合はCPUで続けます。";
+                    else
+                        status = "GPU試験ベイクを予約できません。CPU生成を使えます。";
+                }
+                ImGui::SetItemTooltip("SDFレシピと一辺32セル以下に対応。GPUを使えない場合はCPUで続けます。");
+                ImGui::EndDisabled();
+            }
+            ImGui::EndDisabled(); // Waiting for the CPU job.
+            if (gpuRevision)
+            {
+                ImGui::SameLine();
+                if (ImGui::SmallButton("表面の生成を中止"))
+                {
+                    GpuBake::Cancel(gpuRevision);
+                    gpuRevision = 0;
+                    status = "生成を中止しました。";
+                }
+            }
             if (job.valid())
             {
                 ImGui::SameLine();
@@ -728,7 +775,7 @@ void ImGuiManager::DrawProceduralWindow()
                 ImGui::BeginDisabled(!validPosition);
                 if (ImGui::Button("シーンにメッシュを追加") && validPosition)
                 {
-                    status = placeFieldMesh(baked, presetLabel(planetPatch, recipe.Shape), placement)
+                    status = placeFieldMesh(baked, BakeModes::Label(planetPatch, recipe.Shape), placement)
                                  ? "メッシュを追加しました。Ctrl+Z で取り消せます。"
                                  : "メッシュを追加できませんでした。シーンは変更していません。";
                 }

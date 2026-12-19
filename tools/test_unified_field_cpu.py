@@ -12,13 +12,13 @@ from tempfile import TemporaryDirectory
 ROOT = Path(__file__).resolve().parents[1]
 CXX_CASES = (
     "field_core", "field_surface", "field_presets", "physical_fields", "field_shapes",
-    "field_trace", "field_lighting", "field_grid", "field_brick_bounds", "field_mesh_budget", "field_mesh_dispatch", "field_mesh_readback", "field_mesh_gpu_classify", "field_mesh_gpu_emit", "field_mesh_gpu_compact", "field_mesh_gpu_storage", "field_mesh_gpu_async", "field_mesh_gpu_tail_storage", "field_mesh_bake_service", "field_preview_draw_d3d12", "field_preview_resources_d3d12", "field_preview_depth", "field_studio_bake", "field_volume_optics", "field_volume_ray", "field_volume_intervals", "field_volume_presets", "field_volume_preview", "field_volume_asset", "field_optical_texture", "field_optical_upload_d3d12", "field_optical_preview_job", "field_volume_shadow", "field_recipe", "field_natural_presets", "field_graph", "field_graph_authoring", "field_graph_asset",
+    "field_trace", "field_lighting", "field_grid", "field_brick_bounds", "field_mesh_budget", "field_mesh_dispatch", "field_mesh_readback", "field_mesh_gpu_classify", "field_mesh_gpu_emit", "field_mesh_gpu_compact", "field_mesh_gpu_storage", "field_mesh_gpu_async", "field_mesh_gpu_tail_storage", "field_mesh_bake_service", "field_mesh_editor_bake", "field_preview_draw_d3d12", "field_preview_resources_d3d12", "field_preview_depth", "field_studio_bake", "field_volume_optics", "field_volume_ray", "field_volume_intervals", "field_volume_presets", "field_volume_preview", "field_volume_asset", "field_optical_texture", "field_optical_upload_d3d12", "field_optical_preview_job", "field_volume_shadow", "field_recipe", "field_natural_presets", "field_graph", "field_graph_authoring", "field_graph_asset",
     "planet_field", "planet_field_chunks", "planet_relief", "planet_patch", "planet_patch_preview",
     "planet_patch_stream", "planet_patch_publish", "planet_patch_live", "planet_patch_cohort", "planet_transition",
     "planet_adaptive_surface", "planet_adaptive_demo", "planet_adaptive_cut", "planet_adaptive_open", "planet_adaptive_focus",
     "planet_erosion", "planet_patch_erosion", "planet_hydraulic", "planet_frame", "planet_preview_geometry", "planet_horizon", "planet_lod", "planet_material", "planet_atmosphere_frame",
 )
-PY_CASES = ("planet_history_id_reuse", "planet_preview_modes", "planet_transition_topology", "field_preview_scene_hook", "field_volume_editor_service")
+PY_CASES = ("planet_history_id_reuse", "planet_preview_modes", "planet_transition_topology", "field_preview_scene_hook", "field_volume_editor_service", "field_mesh_editor_hooks")
 STUB_PREFIX = "tools/field_mesh_bridge_cpu_test"
 BRIDGE_CASE = "field_mesh_bridge"
 STUBBED = {"planet_patch_live", "planet_adaptive_demo", "planet_adaptive_focus", "planet_patch_cohort", "field_studio_bake", BRIDGE_CASE}
@@ -37,7 +37,7 @@ def validate(name, compiler, tmp):
         else:
             source = f"{STUB_PREFIX}/test.cpp" if name == BRIDGE_CASE else f"tools/test_{name}.cpp"
             include = [f"-I{STUB_PREFIX}/stubs"] if name in STUBBED else []
-            if name in {"field_mesh_gpu_classify", "field_mesh_gpu_emit", "field_mesh_gpu_compact", "field_mesh_gpu_storage", "field_mesh_gpu_tail_storage", "field_mesh_bake_service"}:
+            if name in {"field_mesh_gpu_classify", "field_mesh_gpu_emit", "field_mesh_gpu_compact", "field_mesh_gpu_storage", "field_mesh_gpu_tail_storage", "field_mesh_bake_service", "field_mesh_editor_bake"}:
                 include.append("-Itools/test_support/field_mesh_d3d12")
             elif name == "field_optical_upload_d3d12":
                 include.append("-Itools/test_support/field_optical_d3d12")

@@ -25,6 +25,7 @@
 #include "noisecachebindings.h"
 #include "transmittanceshadows.h"
 #include "rendering/field/fieldvolumeeditorpreview.h"
+#include "rendering/field/fieldmesheditorbake.h"
 
 void RenderFrame::BeginDraw()
 {
@@ -97,6 +98,7 @@ void RenderFrame::EndDraw()
     NeuralMaterial::Execute(m_CommandList.Get());
     SetDescriptorHeap();
     UnifiedField::FieldVolumeEditorPreview::RecordBeforeEditorDraw();
+    UnifiedField::FieldMeshEditorBake::RecordBeforeEditorDraw();
     AssetThumbnailManager::ProcessGenerationBudget();
     {
         RenderProfiler::ScopedEvent profile("Procedural Color Tile Update", m_CommandList.Get());
@@ -141,6 +143,7 @@ void RenderFrame::EndDraw()
 
     ID3D12CommandList* ppCommandLists[] = {m_CommandList.Get()};
     m_CommandQueue->ExecuteCommandLists(_countof(ppCommandLists), ppCommandLists);
+    UnifiedField::FieldMeshEditorBake::OnFrameExecuted();
 
     const UINT syncInterval = static_cast<UINT>(World::IsVSyncEnabled());
     UINT presentFlags;
@@ -168,6 +171,7 @@ void RenderFrame::EndDraw()
 
     TextureManager::OnFrameSubmitted(m_FenceValues[m_FrameIndex]);
     UnifiedField::FieldVolumeEditorPreview::OnFrameSubmitted(m_FenceValues[m_FrameIndex]);
+    UnifiedField::FieldMeshEditorBake::OnFrameSubmitted(m_FenceValues[m_FrameIndex]);
     GPUDrivenRenderer::EndFrame();
     m_FrameIndex = m_SwapChain->GetCurrentBackBufferIndex();
 

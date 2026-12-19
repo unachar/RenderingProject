@@ -441,3 +441,25 @@ display path after the actual graphics submission fence. Unsupported, rejected
 or mismatched generations use the existing CPU preview, without replacing a
 valid image with stale readback data. Legacy fog, scene compositing and
 temporal history are unchanged. The native Windows path is not yet verified.
+
+### Optional GPU surface mesh bake and regional hydraulic preset
+
+For the development-only surface bake, set `DX12_UNIFIED_FIELD_GPU_BAKE=1`
+and open the main Field Studio tab. **表面を生成 (GPU試験)** is available for
+ordinary SDF recipes at up to 32 cells on each axis. Preset planet bakes and
+higher resolutions still use the CPU button. The GPU route samples the
+immutable field in local coordinates, records classification, scans,
+emission and compaction on the ordinary direct list, then decodes only
+after actual submission and completion. It does not block the UI for a
+fence. An unsupported GPU path falls back to CPU extraction with the same
+field and transform. It does not place an entity automatically.
+Source-level hookups and portable/mock tests are verified;
+the Windows device, final mesh appearance and timing still need testing.
+
+**Planet Patch (Hydraulic Baked)** is a separate fixed +X terrain sample.
+Both adjacent tiles and their normal probes use one regional cache.
+Droplets erode and deposit sediment on a 512 m chart with fixed limits.
+This demonstrates regional hydraulic erosion, not independent per-tile
+watersheds, global river generation, live LOD, or physically calibrated years
+of weathering. The old Procedural Studio presets and unmodified planet
+options were compared byte-for-byte against their previous CPU outputs.
