@@ -22,6 +22,112 @@ static void Check(bool condition, int line)
 }
 #define CHECK(condition) Check((condition), __LINE__)
 
+static void TestVectorGrid()
+{
+    using K = F::FieldKind;
+    using B = G::Boundary;
+    const G::Domain cube({{}, {1, 1, 1}, {2, 2, 2}});
+    const F::Vec3 query{0.25, 0.5, 0.75};
+    unsigned reads = 0;
+    const auto flow = [&](std::size_t x, std::size_t y, std::size_t z)
+    {
+        ++reads;
+        CHECK(x < 2 && y < 2 && z < 2);
+        return F::VectorSample::VelocityMetresPerSecond({
+            2.0 * x + 4.0 * y + 8.0 * z, -double(x) + 2.0 * y, 3.0 * z - 4.0 * x});
+    };
+    const auto in = cube.LinearVector(query, K::Velocity, B::Reject, flow);
+    CHECK(in.IsValid() && in.kind == K::Velocity && reads == 8);
+    CHECK(in.value.x == 8.5 && in.value.y == 0.75 && in.value.z == 1.25);
+    CHECK(!cube.LinearVector(query, K::Density, B::Reject, flow).IsValid() && reads == 8);
+    const auto zero = cube.LinearVector({4, 0, 0}, K::Vector, B::Zero, flow);
+    CHECK(zero.IsValid() && zero.kind == K::Vector && reads == 8);
+    CHECK(zero.value.x == 0 && zero.value.y == 0 && zero.value.z == 0);
+    const auto zeroVelocity = cube.LinearVector({4, 0, 0}, K::Velocity, B::Zero, flow);
+    CHECK(zeroVelocity.IsValid() && zeroVelocity.kind == K::Velocity && reads == 8);
+    CHECK(!cube.LinearVector({4, 0, 0}, K::Velocity, B::Reject, flow).IsValid() && reads == 8);
+    const auto clamp = cube.LinearVector({4, 0, 0}, K::Velocity, B::Clamp, flow);
+    CHECK(clamp.IsValid() && clamp.value.x == 2 && clamp.value.y == -1 && clamp.value.z == -4 && reads == 9);
+    CHECK(!cube.LinearVector(query, K::Vector, B::Reject, flow).IsValid());
+
+    unsigned cornerReads = 0;
+    const auto mixed = [&](std::size_t x, std::size_t y, std::size_t z)
+    {
+        ++cornerReads;
+        return x == 0 && y == 0 && z == 0 ? F::VectorSample::Vector({-1, 2, 3}) :
+            F::VectorSample::VelocityMetresPerSecond({1, 2, 3});
+    };
+    CHECK(cube.LinearVector({}, K::Vector, B::Reject, mixed).value.x == -1 && cornerReads == 1);
+    CHECK(!cube.LinearVector({0.125, 0, 0}, K::Vector, B::Reject, mixed).IsValid());
+
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const F::Vec3 vectors[]{{1, 2, 3}, {5, -2, 7}, {9, 10, 11}, {13, 14, 15},
+                           {17, 18, 19}, {21, 22, 23}, {25, 26, 27}, {29, 30, 31}};
+    const G::DenseView<F::Vec3> packed(cube, vectors, 8);
+    const auto sample = packed.LinearVector({0.25, 0, 0}, K::Vector, B::Reject);
+    CHECK(sample.IsValid() && sample.kind == K::Vector);
+    CHECK(sample.value.x == 2 && sample.value.y == 1 && sample.value.z == 4);
+    CHECK(packed.LinearVector({1, 1, 1}, K::Velocity, B::Reject).value.z == 31);
+    CHECK(!packed.Linear({}, K::Scalar, B::Reject).IsValid());
+    CHECK(!packed.NearestMaterial({}, B::Reject).IsValid());
+    const G::DenseView<F::Vec3> shortPacked(cube, vectors, 7);
+    CHECK(!shortPacked.IsValid() && !shortPacked.LinearVector({}, K::Velocity, B::Zero).IsValid());
+    const G::Domain line({{}, {1, 1, 1}, {2, 1, 1}});
+    const F::Vec3 bad[]{{1, 2, 3}, {8, nan, 9}};
+    const G::DenseView<F::Vec3> packedBad(line, bad, 2);
+    CHECK(packedBad.LinearVector({}, K::Velocity, B::Reject).IsValid());
+    CHECK(!packedBad.LinearVector({0.5, 0, 0}, K::Velocity, B::Reject).IsValid());
+    const double plain[]{1, 2};
+    CHECK(!G::DenseView<double>(line, plain, 2).LinearVector({}, K::Vector, B::Reject).IsValid());
+}
+
+static void TestStaggeredVelocity()
+{
+    using B = G::Boundary;
+    using K = F::FieldKind;
+    Science::ScientificField u("u", "m/s", 3, 2, 2, 0, 0.5f, 0.5f);
+    Science::ScientificField v("v", "m/s", 2, 3, 2, 0.5f, 0, 0.5f);
+    Science::ScientificField w("w", "m/s", 2, 2, 3, 0.5f, 0.5f, 0);
+    for (int z = 0; z < 2; ++z)
+        for (int y = 0; y < 2; ++y)
+            for (int x = 0; x < 3; ++x)
+                u.At(x, y, z) = 2.0f * x + (y + 0.5f) - (z + 0.5f);
+    for (int z = 0; z < 2; ++z)
+        for (int y = 0; y < 3; ++y)
+            for (int x = 0; x < 2; ++x)
+                v.At(x, y, z) = -(x + 0.5f) + 3.0f * y + (z + 0.5f);
+    for (int z = 0; z < 3; ++z)
+        for (int y = 0; y < 2; ++y)
+            for (int x = 0; x < 2; ++x)
+                w.At(x, y, z) = (x + 0.5f) - 2.0f * (y + 0.5f) + 4.0f * z;
+
+    const auto view = [](const Science::ScientificField& f, F::Vec3 origin)
+    {
+        const G::Layout layout{origin, {1, 1, 1},
+            {std::size_t(f.SizeX()), std::size_t(f.SizeY()), std::size_t(f.SizeZ())}};
+        return G::DenseView<float>(G::Domain(layout), f.Values().data(), f.Values().size());
+    };
+    const auto uView = view(u, {0, 0.5, 0.5}), vView = view(v, {0.5, 0, 0.5}), wView = view(w, {0.5, 0.5, 0});
+    const G::StaggeredVelocityView<float> staggered(uView, vView, wView);
+    CHECK(staggered.IsValid());
+    const auto inside = staggered.SampleAt({0.75, 1.25, 0.75}, B::Reject);
+    CHECK(inside.IsValid() && inside.kind == K::Velocity);
+    CHECK(inside.value.x == 2 && inside.value.y == 3.75 && inside.value.z == 1.25);
+    const F::Vec3 outsideSome{0.25, 0.75, 1.0};
+    CHECK(!staggered.SampleAt(outsideSome, B::Reject).IsValid());
+    const auto zero = staggered.SampleAt(outsideSome, B::Zero);
+    CHECK(zero.IsValid() && zero.value.x == 0.25 && zero.value.y == 0 && zero.value.z == 0);
+    const auto clamp = staggered.SampleAt(outsideSome, B::Clamp);
+    CHECK(clamp.IsValid() && clamp.value.x == 0.25 && clamp.value.y == 2.75 && clamp.value.z == 3);
+    CHECK(staggered.SampleAt({0.5, 1, 0.5}, B::Reject).IsValid());
+    v.At(0, 1, 0) = std::numeric_limits<float>::quiet_NaN();
+    CHECK(!staggered.SampleAt({0.5, 1, 0.5}, B::Reject).IsValid());
+
+    const G::DenseView<float> invalid(G::Domain({{}, {1, 1, 1}, {2, 2, 2}}), nullptr, 8);
+    const G::StaggeredVelocityView<float> broken(uView, invalid, wView);
+    CHECK(!broken.IsValid() && !broken.SampleAt(outsideSome, B::Zero).IsValid());
+}
+
 int main()
 {
     const auto nan = std::numeric_limits<double>::quiet_NaN();
@@ -164,5 +270,7 @@ int main()
     const G::DenseView<double> nullView(unitLine, nullptr, 2);
     CHECK(!shortView.IsValid() && !shortView.Linear({}, K::Scalar, B::Zero).IsValid());
     CHECK(!nullView.IsValid() && !nullView.Linear({}, K::Scalar, B::Clamp).IsValid());
+    TestVectorGrid();
+    TestStaggeredVelocity();
     std::printf("field_grid: %u checks passed\n", checks);
 }

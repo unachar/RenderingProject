@@ -2,6 +2,7 @@
 
 #include "fieldcore.h"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstddef>
@@ -57,7 +58,7 @@ namespace UnifiedField::FieldGrid
     }
 
     // A domain can read any existing backing whose dimensions match its Layout.
-    // Fetch(x,y,z) returns a typed Sample by value, including an explicit
+    // Fetch(x,y,z) returns a typed Sample or VectorSample by value, including an explicit
     // in-domain background where appropriate. A missing/invalid *weighted*
     // corner rejects the query. No periodic wrap, allocation or traversal
     // beyond the immediate cell is done by the domain.
@@ -118,29 +119,40 @@ namespace UnifiedField::FieldGrid
                 return {};
             if (mapped == Mapping::Zero)
                 return {0.0, 0, kind, DistanceQuality::None};
-            const auto& x = axes[0];
-            const auto& y = axes[1];
-            const auto& z = axes[2];
             const auto read = [&](std::size_t i, std::size_t j, std::size_t k)
             {
                 const Sample v = fetch(i, j, k);
                 return v.kind == kind && v.IsValid() ? v.value : std::numeric_limits<double>::quiet_NaN();
             };
-            const auto alongX = [&](std::size_t j, std::size_t k)
-            {
-                const double a = read(x.lo, j, k);
-                return x.lo == x.hi ? a : Detail::Blend(a, read(x.hi, j, k), x.t);
-            };
-            const auto alongY = [&](std::size_t k)
-            {
-                const double a = alongX(y.lo, k);
-                return y.lo == y.hi ? a : Detail::Blend(a, alongX(y.hi, k), y.t);
-            };
-            const double a = alongY(z.lo);
-            const double value = z.lo == z.hi ? a : Detail::Blend(a, alongY(z.hi), z.t);
+            const double value = Trilinear<double>(axes, read, Detail::Blend);
             // A discrete material is not interpolated as continuous metadata.
             const Sample result{value, 0, kind, DistanceQuality::None};
             return result.IsValid() ? result : Sample{};
+        }
+
+        template<class Fetch>
+        [[nodiscard]] VectorSample LinearVector(Vec3 p, FieldKind kind, Boundary boundary, Fetch&& fetch) const
+        {
+            if (kind != FieldKind::Vector && kind != FieldKind::Velocity)
+                return {};
+            std::array<Axis, 3> axes{};
+            const auto mapped = Map(p, boundary, axes);
+            if (mapped == Mapping::Invalid)
+                return {};
+            if (mapped == Mapping::Zero)
+                return {{}, kind};
+
+            const auto read = [&](std::size_t i, std::size_t j, std::size_t k)
+            {
+                const VectorSample v = fetch(i, j, k);
+                return v.kind == kind && v.IsValid() ? v.value : VectorSample{}.value;
+            };
+            const auto blend = [](Vec3 a, Vec3 b, double t)
+            {
+                return Vec3{Detail::Blend(a.x, b.x, t), Detail::Blend(a.y, b.y, t), Detail::Blend(a.z, b.z, t)};
+            };
+            const VectorSample result{Trilinear<Vec3>(axes, read, blend), kind};
+            return result.IsValid() ? result : VectorSample{};
         }
 
         template<class Fetch>
@@ -162,6 +174,26 @@ namespace UnifiedField::FieldGrid
         template<class T> friend class DenseView;
         struct Axis { std::size_t lo = 0, hi = 0; double t = 0.0; };
         enum class Mapping { Invalid, Zero, Inside };
+
+        template<class Value, class Read, class Blend>
+        static Value Trilinear(const std::array<Axis, 3>& axes, const Read& read, const Blend& blend)
+        {
+            const auto& x = axes[0];
+            const auto& y = axes[1];
+            const auto& z = axes[2];
+            const auto alongX = [&](std::size_t j, std::size_t k)
+            {
+                const Value a = read(x.lo, j, k);
+                return x.lo == x.hi ? a : blend(a, read(x.hi, j, k), x.t);
+            };
+            const auto alongY = [&](std::size_t k)
+            {
+                const Value a = alongX(y.lo, k);
+                return y.lo == y.hi ? a : blend(a, alongX(y.hi, k), y.t);
+            };
+            const Value a = alongY(z.lo);
+            return z.lo == z.hi ? a : blend(a, alongY(z.hi), z.t);
+        }
 
         double Node(std::size_t axis, std::size_t index) const noexcept
         {
@@ -245,12 +277,14 @@ namespace UnifiedField::FieldGrid
 
     // Nonowning, read-only, tightly packed XYZ view. The caller must keep the
     // (data,count) buffer alive and not resize it while the view is in use.
-    // Float/double stores sample continuous values; uint32 stores only IDs.
+    // Float/double stores sample continuous values; uint32 stores only IDs;
+    // Vec3 packs a vector at each node. The caller declares its units at query.
     template<class T>
     class DenseView
     {
-        static_assert(std::is_same_v<T, float> || std::is_same_v<T, double> || std::is_same_v<T, std::uint32_t>,
-                      "Dense field storage must be float, double, or uint32_t material IDs.");
+        static_assert(std::is_same_v<T, float> || std::is_same_v<T, double> ||
+                          std::is_same_v<T, std::uint32_t> || std::is_same_v<T, Vec3>,
+                      "Dense field storage must be float, double, uint32_t material IDs, or Vec3.");
 
     public:
         DenseView(const Domain& domain, const T* data, std::size_t count) noexcept
@@ -266,12 +300,29 @@ namespace UnifiedField::FieldGrid
 
         [[nodiscard]] Sample Linear(Vec3 p, FieldKind kind, Boundary boundary) const
         {
-            if (!IsValid() || !std::is_floating_point_v<T>)
-                return {};
-            return m_Domain.Linear(p, kind, boundary, [&](std::size_t x, std::size_t y, std::size_t z)
+            if constexpr (std::is_floating_point_v<T>)
             {
-                return Sample{static_cast<double>(m_Data[m_Domain.LoadIndex(x, y, z)]), 0, kind, DistanceQuality::None};
-            });
+                if (IsValid())
+                    return m_Domain.Linear(p, kind, boundary, [&](std::size_t x, std::size_t y, std::size_t z)
+                    {
+                        return Sample{static_cast<double>(m_Data[m_Domain.LoadIndex(x, y, z)]),
+                                      0, kind, DistanceQuality::None};
+                    });
+            }
+            return {};
+        }
+
+        [[nodiscard]] VectorSample LinearVector(Vec3 p, FieldKind kind, Boundary boundary) const
+        {
+            if constexpr (std::is_same_v<T, Vec3>)
+            {
+                if (IsValid())
+                    return m_Domain.LinearVector(p, kind, boundary, [&](std::size_t x, std::size_t y, std::size_t z)
+                    {
+                        return VectorSample{m_Data[m_Domain.LoadIndex(x, y, z)], kind};
+                    });
+            }
+            return {};
         }
 
         [[nodiscard]] Sample NearestMaterial(Vec3 p, Boundary boundary) const
@@ -291,5 +342,45 @@ namespace UnifiedField::FieldGrid
         Domain m_Domain;
         const T* m_Data;
         bool m_Valid;
+    };
+
+    // Three signed scalar stores in m/s, with their respective first sample
+    // locations explicitly defined by the caller. No inferred half-cell shift.
+    // Reject provides a jointly sampled vector only in the common coverage
+    // of all three components. Zero/Clamp extend each component independently.
+    template<class T>
+    class StaggeredVelocityView
+    {
+        static_assert(std::is_same_v<T, float> || std::is_same_v<T, double>,
+                      "Staggered velocity component stores must be float or double.");
+
+    public:
+        StaggeredVelocityView(const DenseView<T>& u, const DenseView<T>& v, const DenseView<T>& w) noexcept
+            : m_U(u), m_V(v), m_W(w)
+        {}
+
+        [[nodiscard]] bool IsValid() const noexcept
+        {
+            return m_U.IsValid() && m_V.IsValid() && m_W.IsValid();
+        }
+
+        [[nodiscard]] VectorSample SampleAt(Vec3 p, Boundary boundary) const
+        {
+            if (!IsValid())
+                return {};
+            const auto u = m_U.Linear(p, FieldKind::Scalar, boundary);
+            if (!u.IsValid())
+                return {};
+            const auto v = m_V.Linear(p, FieldKind::Scalar, boundary);
+            if (!v.IsValid())
+                return {};
+            const auto w = m_W.Linear(p, FieldKind::Scalar, boundary);
+            if (!w.IsValid())
+                return {};
+            return VectorSample::VelocityMetresPerSecond({u.value, v.value, w.value});
+        }
+
+    private:
+        DenseView<T> m_U, m_V, m_W;
     };
 }
