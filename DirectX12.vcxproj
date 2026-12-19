@@ -1184,6 +1184,46 @@ if exist "$(ProjectDir)External\NRD\dll\x64\*.dll" copy /Y "$(ProjectDir)Externa
     <None Include="shader\hlsl\GPUDrivenOpaquePS.hlsl" />
   </ItemGroup>
   <ItemGroup>
+    <DxcShader Include="shader\hlsl\UnifiedFieldMeshClassifyCS.hlsl">
+      <ShaderType>Compute</ShaderType>
+    </DxcShader>
+    <DxcShader Include="shader\hlsl\UnifiedFieldMeshScanCS.hlsl">
+      <ShaderType>Compute</ShaderType>
+      <EntryPointName>ScanCells</EntryPointName>
+      <OutputName>UnifiedFieldMeshScanCS.ScanCells</OutputName>
+    </DxcShader>
+    <DxcShader Include="shader\hlsl\UnifiedFieldMeshScanCS.hlsl">
+      <ShaderType>Compute</ShaderType>
+      <EntryPointName>ScanBlockSums</EntryPointName>
+      <OutputName>UnifiedFieldMeshScanCS.ScanBlockSums</OutputName>
+    </DxcShader>
+    <DxcShader Include="shader\hlsl\UnifiedFieldMeshScanCS.hlsl">
+      <ShaderType>Compute</ShaderType>
+      <EntryPointName>ScatterOffsets</EntryPointName>
+      <OutputName>UnifiedFieldMeshScanCS.ScatterOffsets</OutputName>
+    </DxcShader>
+    <DxcShader Include="shader\hlsl\UnifiedFieldMeshEmitCS.hlsl">
+      <ShaderType>Compute</ShaderType>
+      <EntryPointName>ValidateReservations</EntryPointName>
+      <OutputName>UnifiedFieldMeshEmitCS.ValidateReservations</OutputName>
+    </DxcShader>
+    <DxcShader Include="shader\hlsl\UnifiedFieldMeshEmitCS.hlsl">
+      <ShaderType>Compute</ShaderType>
+      <EntryPointName>EmitMesh</EntryPointName>
+      <OutputName>UnifiedFieldMeshEmitCS.EmitMesh</OutputName>
+    </DxcShader>
+    <DxcShader Include="shader\hlsl\UnifiedFieldMeshCompactCS.hlsl">
+      <ShaderType>Compute</ShaderType>
+      <EntryPointName>ValidateCompaction</EntryPointName>
+      <OutputName>UnifiedFieldMeshCompactCS.ValidateCompaction</OutputName>
+    </DxcShader>
+    <DxcShader Include="shader\hlsl\UnifiedFieldMeshCompactCS.hlsl">
+      <ShaderType>Compute</ShaderType>
+      <EntryPointName>CompactMesh</EntryPointName>
+      <OutputName>UnifiedFieldMeshCompactCS.CompactMesh</OutputName>
+    </DxcShader>
+  </ItemGroup>
+  <ItemGroup>
     <ClInclude Include="source\rendering\gpudriven\gpudrivenvalidation.h" />
     <ClCompile Include="source\rendering\gpudriven\gpudrivenvalidation.cpp" />
   </ItemGroup>
