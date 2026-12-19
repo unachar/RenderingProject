@@ -304,3 +304,19 @@ bound buffers and reads the results back. It rejects GPU devices deliberately
 and runs the WaveOps comparison only if the CPU implementation supports it.
 The host-built prefix is a verification fixture, not production GPU
 compaction. Passing this test does not validate DirectX 12 or RTX performance.
+
+The CPU open-pair extractor verifies one planar interface between two
+independently built, adjacent mixed-LOD regions. It requires matching integer
+keys and sampled values plus opposite edge winding and identical positions
+and normals. The other external faces must remain in air. A stale field or
+cut revision and a mismatch leave the previous accepted pair unchanged.
+This is not yet a six-face atlas or the engine's terrain streaming path.
+
+The separate mesh compaction passes validate both candidate and actual
+exclusive offsets before copying only the generated prefix from each cell.
+Source and destination must be distinct resources, with a UAV barrier
+between validation and copy. Count the destination's 48 bytes per actual
+triangle in the staging budget as well as the reserved source and retired
+meshes. The optional Vulkan CPU test verifies dense output order and no
+writes for rejected ranges. Prefix scan and draw registration remain host
+integration work.
