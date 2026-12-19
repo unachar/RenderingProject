@@ -44,6 +44,8 @@ namespace FieldRecipes
         case Preset::RoundedArch: return "rounded_arch";
         case Preset::CarvedRock: return "carved_rock";
         case Preset::OrganicRing: return "organic_ring";
+        case Preset::ProceduralCave: return "procedural_cave";
+        case Preset::FloatingIsland: return "floating_island";
         default: return {};
         }
     }
@@ -118,8 +120,9 @@ namespace FieldRecipes
         if (slug.empty())
             return ParseStatus::Malformed;
         auto preset = Preset::Count;
-        for (const auto candidate : {Preset::RoundedArch, Preset::CarvedRock, Preset::OrganicRing})
+        for (int i = 0; i < static_cast<int>(Preset::Count); ++i)
         {
+            const auto candidate = static_cast<Preset>(i);
             if (slug == Slug(candidate))
             {
                 preset = candidate;
