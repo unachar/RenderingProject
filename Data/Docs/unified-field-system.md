@@ -80,3 +80,36 @@ generation, undo, and scene teardown. Record the adapter, output resolution, CPU
 and GPU frame times, and working memory; compile and unit checks do not replace
 this test. Planet, LOD, scattering and world-origin acceptance apply only after
 those features exist.
+
+## Planetary CPU reference
+
+The planet-local field uses a double-precision reference radius and an injected
+elevation sampler. Close to the reference surface, it computes radial altitude
+with a compensated squared difference rather than rounding the radius first.
+Canonical integer chunk samples are shared by both sides of an edge. Matching
+grid samples do not stitch mixed LOD tessellations. A common binary spacing
+also lets this initial surface mesher reconstruct positions identically from
+local floating bounds; arbitrary spacings should use the integer address at
+sampling time instead of reconstructing a grid independently.
+
+The Earth-like relief uses existing Procedural Studio 3D noise with domain
+warping, continent/shelf/ocean shaping, and masked ridged mountain bands. This
+is synthetic relief, not erosion, a river network, caves, or an editor preset.
+The near-terrain chunks in the validation use the production CPU extractor
+with 256 m spacing; that grid is a numerical test, not the target ground LOD.
+Relief noise uses float inputs and does not guarantee centimeter-scale features,
+even though the radial reference is calculated in double.
+
+```sh
+for test in field relief field_chunks; do
+  c++ -std=c++17 -O2 -Wall -Wextra -Werror -pedantic -Isource "tools/test_planet_$test.cpp" -o "/tmp/planet_$test" &&
+  "/tmp/planet_$test" || exit 1
+done
+```
+
+The current mesh extraction uses fixed tetrahedra. Transvoxel regular and
+transition cells must be treated as a matching pair: appending the transition
+table to a tetrahedral regular mesh does not guarantee a shared contour.
+The atmosphere and cloud implementations currently use a fixed shell and
+world-up height; they must become planet-local before a global orbit-to-ground
+render can be validated. Keep the renderer's existing reverse-Z pipeline.
