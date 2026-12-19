@@ -799,3 +799,17 @@ test rendered both meshes from the same 4 km camera; 1,560 of 6,305
 depth pixels did change, with no holes on either side and an observed
 per-ray shift up to 0.151 m. These are sample camera views of separate
 baked cohorts, not a verified no-pop transition or a hardware result.
+
+### Field-derived planet surfels (mote reference)
+
+[mote, 4e44342](https://github.com/3merillon/mote/tree/4e44342d97cb1071318585e4d9da05c1423a7ea1) independently demonstrates generating oriented samples from a signed field, selecting the nearest surface instead of sorting translucent layers, then filtering nearby compatible samples. This implementation is original C++ using the engine's signed field and planet relief, not a WebGPU code port.
+
+- `PlanetFieldSplat::Build` evaluates a bounded brick of up to 16³ cells. Shared corners within a brick are sampled once; one sample is emitted per crossing. A clamped projection starts at the mean of the edge crossings and falls back to a bracketed edge. Centers and normals use double precision, and tangent radius and material ID travel with each sample. Budget/invalid input never publishes a partial brick. A continuous signed zero set is required; this does not treat the radial residual as a ray-marching distance.
+- `tools/planet_field_splat_preview.cpp` uses the existing seeded Earth field for all samples. Its CPU reference selects nearest tangent-disc depth, then filters samples with compatible depth and normal using Gaussian weights. By default it writes a side-by-side PPM (sparse display vs reconstructed surface), and optionally an oriented point PLY; this is not a trained 3DGS interchange format.
+- This is an independent renderer reference, not an enabled Field Studio or native DX12 pass. One orbital view does not prove silhouettes, temporal/LOD stability or all-angle coverage. Corner signs miss wholly enclosed sub-cell detail and tangent zero sets; they do not certify empty space. For integration, keep terrain meshes authoritative for depth/shadows/collision and evaluate additional visible surface detail against that reference. No new GPU feature or 64-bit atomic is required by this CPU path.
+
+```sh
+python tools/test_unified_field_cpu.py planet_field_splat
+c++ -std=c++20 -O2 -Wall -Wextra -Werror -pedantic tools/planet_field_splat_preview.cpp -o /tmp/planet-splat-preview
+/tmp/planet-splat-preview /tmp/planet.ppm /tmp/planet.ply
+```
