@@ -742,3 +742,60 @@ sea-level radius. `PlanetNestedEarthLod` bounds the screen displacement
 of explicit corresponding triangles in a common camera frame, including
 their interiors. It refuses near clipping or unsupported arithmetic.
 It does not infer correspondence, visibility or new motion history.
+
+### Moving the ground-detail region within one face
+
+The nested builder accepts an integer focus on the selected face's
+canonical chart. New positions snap before sampling. The coarse outer
+ring stays undivided at the face border, and successive split regions
+retain at least one child-cell ring of clearance. All six faces still
+form one indexed surface; the vertex-key metadata takes at most 81,816
+logical CPU bytes, separate from the unchanged expanded geometry budget.
+The same centred request preserves the original vertex values and index
+order. The focus selector refuses locations beyond the supported
+interior instead of drawing an unrelated face or silently clamping.
+A separate portable decision keeps the previous request within a
+hysteresis band around quantization boundaries, so small camera jitter
+does not reschedule a whole mesh at every tiny crossing.
+
+The moving detail target does not by itself animate, stream, or replace
+an existing scene mesh. Cross-face refinement, continuous orbit-to-ground
+navigation, actual Windows/D3D12 execution, and measured RTX frame times
+or VRAM usage are not established by these changes.
+
+In Field Studio the **Nested Ground Region** preset now has a -Z face map
+and numeric U/V controls. Set the detail region, then run the existing
+asynchronous CPU bake. A mesh baked for a different snapped point cannot
+be placed under the new setting. Placement still uses ordinary Mesh and
+undo, not a procedural Planet ECS entity.
+
+The angular overlay checks the oriented coverage of both face
+triangulations and splits at edge crossings, even when the crossing is
+not an original vertex. It uses exact integer chart coordinates with a
+bounded common denominator. It supplies chart correspondence; lifting
+back to the drawn surfaces requires depth-correct interpolation and its
+own error accounting. It is not a screen-space morph or certificate.
+
+For a future streaming host, a portable whole-cohort owner retains the
+old mesh while a replacement is being built or waiting for submission
+and fence completion. It limits concurrent leases, rejects stale work,
+and keeps an old lease until all attributed draws complete. Its tests
+use resource doubles, not a native queue or a real memory measurement.
+
+The software water fixture also traces the actual submerged triangle
+patch. It reuses the raster terrain buffer on the same device, chooses
+the nearest valid refracted hit on inclines and overhangs, and leaves
+missing receivers unchanged. The independent CPU ray/plane and material
+oracle runs after one submission. A bounded direct search over at most
+256 triangles is appropriate for this fixture, not a production
+terrain-wide acceleration structure. The standalone planar version
+remains as a separate regression. Neither fixture wires the water pass
+into the engine or validates hardware ray tracing.
+
+In the standalone moving-focus D32 sequence, five camera frames at
+75–2,500 m retained coverage for all 31,525 depth pixels. The largest
+sampled radial difference against evaluated relief was 3.4 cm. A second
+test rendered both meshes from the same 4 km camera; 1,560 of 6,305
+depth pixels did change, with no holes on either side and an observed
+per-ray shift up to 0.151 m. These are sample camera views of separate
+baked cohorts, not a verified no-pop transition or a hardware result.

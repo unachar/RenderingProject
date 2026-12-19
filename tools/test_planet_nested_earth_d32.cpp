@@ -1,7 +1,10 @@
 /*
 Check the real nested Earth mesh at physical scale with camera-relative
-packing and the existing software Vulkan D32 raster, not the miniature
-editor model. Invoke in repository root with the usual DXC/Vulkan env.
+packing, including adjacent snapped focus handoffs on -Z. The existing
+software Vulkan D32 raster measures full-image coverage, not the miniature
+editor model. An optional absolute PLANET_D32_IMAGES directory receives the
+old and new ray depths in metres (CSV) for the identical-camera
+checks. Invoke in repository root with the usual DXC/Vulkan env.
 
 set -eu
 root=$PWD
@@ -32,6 +35,7 @@ for entry in TerrainVS TerrainPS PackRasterDepth BuildPlanetSunLut PublishPlanet
 done
 ./test
 */
+#include <iomanip>
 #include "nested_d32_raster.inc"
 #include "rendering/field/planetnestedearth.h"
 
@@ -50,15 +54,23 @@ namespace NestedD32
     using R::Mul;
     constexpr double Scale=G::MetresPerSceneUnit;
 
-    void Draw(R::Raster& gpu,const N::Result& earth,double metresOverFocus)
+    struct Observation
+    {
+        std::array<double, Width * Height> rayMetres{};
+        double rasterError{}, radialError{};
+    };
+
+    Observation Draw(R::Raster& gpu,const N::Result& earth,double metresOverFocus,
+                     double u=0,double v=0,double reliefLimit=.16)
     {
         constexpr auto g=G::EarthSurfaceWindow;
         constexpr double radius=g.radius;
-        const auto top=PlanetRelief::EarthLike({0,0,-1},g.seed);
-        const auto eyeLocal=D3{0,0,-(radius+top+metresOverFocus)/Scale};
+        const auto outward=R::Unit({-u,v,-1});
+        const auto top=PlanetRelief::EarthLike({outward[0],outward[1],outward[2]},g.seed);
+        const auto eyeLocal=Mul(outward,(radius+top+metresOverFocus)/Scale);
         const auto centre=earth.sceneCentre;
         const auto eye=Add(eyeLocal,{centre.x,centre.y,centre.z});
-        auto c=R::A::Camera(0,{0,0,1},{0,1,0},Width,Height);
+        auto c=R::A::Camera(0,Mul(outward,-1),{0,1,0},Width,Height);
         Require(G::BuildOpticalFrame({eye[0],eye[1],eye[2]},100000,1,c.frame)==R::A::Status::Ok,
                 "Could not encode nested terrain camera");
         c.depth[0]=static_cast<float>(1.0/Scale);  // exact 1 m camera near distance
@@ -99,8 +111,20 @@ namespace NestedD32
             triangles.push_back({tri[0],tri[1],tri[2]});
         }
         gpu.Render(c,draw);
+        Observation obs;
+        for(unsigned y=0;y<Height;++y)
+            for(unsigned x=0;x<Width;++x)
+            {
+                const auto i=y*Width+x;
+                const auto raw=gpu.Depth()[i];
+                Require(std::isfinite(raw) && raw>0 && gpu.Packed()[i][3]==raw,
+                        "Full D32 frame contains a hole or a pack mismatch");
+                const auto ray=R::A::Direction(c,x,y);
+                obs.rayMetres[i]=Scale*c.depth[0]/double(raw)/Dot(ray,R::AsD3(c.forwardMax));
+            }
         unsigned sampled=0;
-        double rasterError=0, radialError=0;
+        double& rasterError=obs.rasterError;
+        double& radialError=obs.radialError;
         for(unsigned y=1;y<Height;y+=2)
             for(unsigned x=1;x<Width;x+=2)
             {
@@ -116,13 +140,90 @@ namespace NestedD32
                 radialError=(std::max)(radialError,std::abs(std::hypot(q[0],q[1],q[2])*Scale-truth));
                 ++sampled;
             }
-        Require(sampled==1536&&rasterError<.025&&radialError<.16,
+        Require(sampled==1536&&rasterError<.025&&radialError<reliefLimit,
                 "Near globe depth error exceeded the fixture threshold: "+std::to_string(rasterError)+
                 " m raster, "+std::to_string(radialError)+" m relief");
-        std::printf("Nested globe at %.0f m over chosen focus: %u depth samples, %u vertices with .01 m requested step, "
+        std::printf("Nested globe -Z uv=(%.8g,%.8g) at %.0f m: %u depth samples, %u vertices with .01 m requested step, "
                     "0 holes, max D32/reference %.7g m, sampled relief error %.7g m\n",
-                    metresOverFocus,sampled,precise,rasterError,radialError);
+                    u,v,metresOverFocus,sampled,precise,rasterError,radialError);
+        return obs;
     }
+    void SavePair(unsigned index,const Observation& a,const Observation& b)
+    {
+        const char* folder=std::getenv("PLANET_D32_IMAGES");
+        if(!folder||!*folder) return;
+        const std::filesystem::path directory(folder);
+        std::filesystem::create_directories(directory);
+        std::ofstream file(directory/("planet_closed_focus_depth_"+std::to_string(index)+".csv"));
+        Require(file.good(),"Cannot open optional moving-focus D32 output");
+        file<<std::setprecision(17)<<"x,y,old_ray_metres,new_ray_metres\n";
+        for(unsigned y=0;y<Height;++y)
+            for(unsigned x=0;x<Width;++x)
+            {
+                const auto i=y*Width+x;
+                file<<x<<','<<y<<','<<a.rayMetres[i]<<','<<b.rayMetres[i]<<'\n';
+            }
+        Require(file.good(),"Failed to write moving-focus D32 samples");
+    }
+
+    void Moving(R::Raster& raster,N::Request q)
+    {
+        // Keep the centre of the camera in continuous face coordinates, not at
+        // the snapped ROI centre. This crosses two independent quantization
+        // thresholds, both well away from the old fixed centre and face edges.
+        const int extent=static_cast<int>(q.coarseCells<<q.levels);
+        const double v=-848./extent;
+        N::Result previous;
+        N::Focus oldKey{};
+        unsigned switches=0,frames=0,changedPixels=0;
+        double largestRayJump=0,localError=0,maxDepthOracle=0;
+        for(const double shift: { .15, .45, .55, 1.45, 1.55 })
+        {
+            const double u=(2560.+4.*shift)/extent;
+            N::Focus next{};
+            Require(N::SnapFocus(q,u,v,next),"Displaced within-face ROI refused");
+            const bool changed=frames==0||oldKey.u!=next.u||oldKey.v!=next.v;
+            if(changed)
+            {
+                q.focus=next;
+                N::Result candidate;
+                Require(N::Build(candidate,q)==N::Status::Ok,"Displaced closed globe failed to generate");
+                // Isolate a topology switch from camera motion: identical camera,
+                // optical constants and readback lattice for both complete meshes.
+                if(frames)
+                {
+                    // At 700 m the two adjacent fine areas can cover the whole view.
+                    // At 4 km the edge of the viewport also sees the shifted coarse ring;
+                    // requiring at least one different depth prevents a vacuous comparison.
+                    const double switchAltitude=switches==0?700.:4000.;
+                    const auto before=Draw(raster,previous,switchAltitude,u,v,1.);
+                    const auto after=Draw(raster,candidate,switchAltitude,u,v,1.);
+                    for(size_t i=0;i<before.rayMetres.size();++i)
+                    {
+                        const double delta=std::abs(after.rayMetres[i]-before.rayMetres[i]);
+                        if(delta!=0) ++changedPixels;
+                        largestRayJump=std::max(largestRayJump,delta);
+                    }
+                    SavePair(switches,before,after);
+                    ++switches;
+                }
+                previous=std::move(candidate);
+                oldKey=next;
+            }
+            // Vary altitude only between frames (not inside the equal-camera A/B).
+            const double altitude=frames==0?75.:(frames==4?2500.:700.);
+            const auto sample=Draw(raster,previous,altitude,u,v,1.);
+            localError=std::max(localError,sample.radialError);
+            maxDepthOracle=std::max(maxDepthOracle,sample.rasterError);
+            ++frames;
+        }
+        Require(frames==5 && switches==2 && changedPixels>0 && largestRayJump<1.,
+                "ROI sequence did not cross two bounded same-face focus changes within the sampled local budget");
+        std::printf("Displaced ROI: %u camera frames, %u same-camera old/new comparisons (%u depths each), "
+                    "0 holes, %u changed depths, max ray-distance switch %.7g m; max path raster / sampled relief error %.7g / %.7g m\n",
+                    frames,switches,Width*Height,changedPixels,largestRayJump,maxDepthOracle,localError);
+    }
+
 }
 
 int main()
@@ -140,6 +241,7 @@ int main()
         NestedD32::Draw(raster,mesh,75.);
         NestedD32::Draw(raster,mesh,700.);
         NestedD32::Draw(raster,mesh,2500.);
+        NestedD32::Moving(raster,q);
     }
     catch(const std::exception& e) {std::fprintf(stderr,"%s\n",e.what());return 1;}
 }

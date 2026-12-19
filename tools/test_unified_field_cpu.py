@@ -16,9 +16,10 @@ CXX_CASES = (
     "planet_field", "planet_field_chunks", "planet_relief", "planet_patch", "planet_patch_preview",
     "planet_patch_stream", "planet_patch_publish", "planet_patch_live", "planet_patch_cohort", "planet_transition",
     "planet_adaptive_surface", "planet_adaptive_demo", "planet_adaptive_cut", "planet_adaptive_open", "planet_adaptive_earth_window", "planet_adaptive_focus",
+    "planet_moving_focus", "planet_focus_follow", "planet_angular_overlay", "planet_closed_earth_publish",
     "planet_erosion", "planet_patch_erosion", "planet_hydraulic", "planet_water_patch", "planet_water_optics", "planet_water_compose", "planet_far_proxy", "planet_closed_earth", "planet_nested_earth", "planet_nested_earth_lod", "planet_closed_horizon", "planet_cube_focus", "planet_relative_mesh", "planet_frame", "planet_preview_geometry", "planet_horizon", "planet_lod", "planet_material", "planet_atmosphere_frame",
 )
-PY_CASES = ("planet_history_id_reuse", "planet_preview_modes", "planet_transition_topology", "field_preview_scene_hook", "field_volume_editor_service", "field_mesh_editor_hooks", "field_graph_placement_hooks")
+PY_CASES = ("planet_history_id_reuse", "planet_preview_modes", "planet_transition_topology", "field_preview_scene_hook", "field_volume_editor_service", "field_mesh_editor_hooks", "field_studio_nested_focus_ui", "field_graph_placement_hooks")
 STUB_PREFIX = "tools/field_mesh_bridge_cpu_test"
 BRIDGE_CASE = "field_mesh_bridge"
 STUBBED = {"planet_patch_live", "planet_adaptive_demo", "planet_adaptive_focus", "planet_patch_cohort", "planet_adaptive_earth_window", "planet_far_proxy", "field_studio_bake", BRIDGE_CASE}
