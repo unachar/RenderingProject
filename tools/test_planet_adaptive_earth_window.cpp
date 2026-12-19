@@ -1,5 +1,6 @@
 // Run: python3 -B tools/test_unified_field_cpu.py planet_adaptive_earth_window
 #include "rendering/field/fieldmeshbridge.h"
+#include "../source/rendering/field/planetadaptiveearthwindow.h"
 #include "../source/rendering/field/planetadaptiveopen.h"
 #include "../source/rendering/field/planetpreviewgeometry.h"
 
@@ -19,6 +20,7 @@ namespace O=UnifiedField::PlanetAdaptiveOpen;
 namespace C=UnifiedField::PlanetAdaptiveCut;
 namespace A=UnifiedField::PlanetAdaptiveSurface;
 namespace G=UnifiedField::PlanetPreviewGeometry;
+namespace B=UnifiedField::PlanetAdaptiveEarthWindow;
 namespace PlanetTransition=UnifiedField::PlanetTransition;
 using V=UnifiedField::Vec3;
 using P=std::array<double,3>;
@@ -237,6 +239,93 @@ static void Prove(const Fixture& f,const O::SideResult& low,const O::SideResult&
                 triangles,low.surface.fieldCalls+high.surface.fieldCalls);
 }
 
+static void CheckStaticBake(bool flip,const O::PairResult& pair)
+{
+    const auto orientation=flip?B::Orientation::NegativeZ:B::Orientation::PositiveY;
+    B::Prepared prepared;
+    CHECK(B::Prepare(orientation,prepared)==O::Status::Ok);
+    auto tinyCut=C::Limits{};
+    tinyCut.maxLeaves=1;
+    CHECK(B::Prepare(orientation,prepared,tinyCut)==O::Status::LimitExceeded);
+    FieldSurface::Mesh mesh;
+    CHECK(B::Build(prepared,mesh)==O::Status::Ok);
+    CHECK(mesh.indices.size()==pair.low.mesh.indices.size()+pair.high.mesh.indices.size());
+    CHECK(mesh.vertices.size()+41u==pair.low.mesh.vertices.size()+pair.high.mesh.vertices.size());
+    constexpr auto Scale=G::MetresPerSceneUnit;
+    const auto earthRadius=G::EarthSurfaceWindow.radius;
+    std::size_t i=0;
+    for(const auto* patch:{&pair.low,&pair.high})
+        for(auto index:patch->mesh.indices)
+        {
+            const auto& source=patch->mesh.vertices.at(index);
+            const auto old=source.position,n=source.normal;
+            const double absX=patch->origin.x+old.x;
+            const double absY=patch->origin.y+old.y;
+            const double absZ=patch->origin.z+old.z;
+            const P expected=flip?P{absX/Scale,(-absZ-earthRadius)/Scale,absY/Scale}:
+                                  P{absX/Scale,(absY-earthRadius)/Scale,absZ/Scale};
+            const auto& emitted=mesh.vertices.at(mesh.indices.at(i++));
+            const auto pos=Point(emitted.position);
+            for(unsigned j=0;j!=3u;++j) CHECK(std::abs(pos[j]-expected[j])<=2e-12);
+            CHECK(Point(emitted.normal)==(flip?P{n.x,-n.z,n.y}:P{n.x,n.y,n.z}));
+        }
+    std::vector<Vertex> expanded;
+    CHECK(FieldMeshBridge::Expand(mesh,expanded));
+    CHECK(expanded.size()==mesh.indices.size());
+    Edges edges;
+    std::map<P,P> floatNormals;
+    for (const auto& v:expanded)
+    {
+        const P p{v.Pos.x,v.Pos.y,v.Pos.z},n{v.Normal.x,v.Normal.y,v.Normal.z};
+        const auto at=floatNormals.emplace(p,n);
+        CHECK(at.second||at.first->second==n);
+    }
+    CHECK(floatNormals.size()==mesh.vertices.size());
+    for (std::size_t j=0;j<expanded.size();j+=3u)
+        for (unsigned k=0;k!=3u;++k)
+        {
+            const auto v=expanded[j+k].Pos,w=expanded[j+(k+1u)%3u].Pos;
+            const P a{v.x,v.y,v.z},b{w.x,w.y,w.z};
+            CHECK(a!=b);
+            if(a<b) ++edges[{a,b}][0];
+            else ++edges[{b,a}][1];
+        }
+    std::size_t exterior=0;
+    for (const auto& [e,w]:edges)
+    {
+        if(w[0]+w[1]==1u)
+        {
+            ++exterior;
+            const double x=flip?3.0:5.0,z=flip?5.0:3.0; // Exact power-of-two scale on native clip planes.
+            CHECK((e[0][0]==e[1][0]&&std::abs(e[0][0])==x) ||
+                  (e[0][2]==e[1][2]&&std::abs(e[0][2])==z));
+        }
+        else CHECK((w==Windings{1,1}));
+    }
+    CHECK(exterior==137u);
+    const auto old=mesh;
+    const auto unchanged=[&]{
+        return mesh.indices==old.indices&&mesh.vertices.size()==old.vertices.size()&&
+            std::equal(mesh.vertices.begin(),mesh.vertices.end(),old.vertices.begin(),[](const auto& a,const auto& b){
+                return Point(a.position)==Point(b.position)&&Point(a.normal)==Point(b.normal);
+            });
+    };
+    auto tiny=A::Limits{};
+    tiny.maxTriangles=1;
+    CHECK(B::Build(prepared,mesh,tiny)==O::Status::LimitExceeded);
+    CHECK(unchanged());
+    CHECK(B::Build(B::Prepared{},mesh)==O::Status::InvalidContract);
+    CHECK(unchanged());
+    if(!flip)
+    {
+        CHECK(B::Build(mesh,static_cast<B::Orientation>(3))==FieldSurface::Status::InvalidGrid);
+        CHECK(unchanged());
+        CHECK(B::Build(mesh)==FieldSurface::Status::Ok&&unchanged());
+    }
+    std::printf("Static float draw: %zu welded vertices, %zu triangles, %zu open exterior edges\n",
+                mesh.vertices.size(),mesh.indices.size()/3u,exterior);
+}
+
 static void Bake(bool flip)
 {
     auto f=Make(flip);
@@ -249,6 +338,7 @@ static void Bake(bool flip)
 
     O::PairResult accepted;
     CHECK(O::Accept(f.contract,std::move(low),std::move(high),accepted)==O::Status::Ok);
+    CheckStaticBake(flip,accepted);
     CHECK(O::ExtractSide(f.contract,O::Side::Low,r.fieldRevision,Earth,low,Limits())==O::Status::Ok);
     CHECK(O::ExtractSide(f.contract,O::Side::High,r.fieldRevision,Earth,high,Limits())==O::Status::Ok);
     CHECK(SameMesh(low.surface,accepted.low)&&SameMesh(high.surface,accepted.high));

@@ -547,3 +547,10 @@ evaluators. In the software Vulkan sphere fixture, 324 faces require 984
 CPU field probes instead of 5,832. This does not reduce the GPU readback
 payload or the expanded scene vertices, and the editor has not enabled
 this decoder by default.
+
+**Earth Terrain (Fixed 2:1 LOD)** exposes the finite CPU window in Field
+Studio. Generate it explicitly, then place the standard scene mesh.
+Placement is relative to its sea-level datum (4096 m per scene unit),
+not the live planet's position. The placed mesh uses the ordinary scene
+save path. The fixed recipe is not a generic `.fieldrecipe` and has no
+live streaming, collision enclosure, or automatic placement.

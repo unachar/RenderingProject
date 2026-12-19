@@ -664,11 +664,17 @@ void ImGuiManager::DrawProceduralWindow()
                     planetPatch = PlanetBake::Hydraulic;
                 if (ImGui::Selectable(AdaptiveDemo::Name, planetPatch == PlanetBake::AdaptiveAsteroid))
                     planetPatch = PlanetBake::AdaptiveAsteroid;
+                constexpr auto earth = PlanetBake::AdaptiveEarthWindow;
+                if (ImGui::Selectable(BakeModes::Label(earth, draft.Shape), planetPatch == earth))
+                    planetPatch = earth;
                 ImGui::EndCombo();
             }
             if (planetPatch == PlanetBake::AdaptiveAsteroid)
                 ImGui::TextWrapped("洞窟とクレーターの周辺を細分化した固定サンプルです。"
                                    "異なる LOD が混在する一枚のメッシュを生成します。カメラに追従する LOD ではありません。");
+            else if (planetPatch == PlanetBake::AdaptiveEarthWindow)
+                ImGui::TextWrapped("地球地形の約41×25 kmを切り出し、2種類の細かさを一枚につなぎます。"
+                                   "外周は開放されています。カメラ追従や地球全体の生成は行いません。");
             else if (planetPatch != PlanetBake::Off)
             {
                 ImGui::TextWrapped("同じ解像度の地形2チャンクを縮小して配置します。惑星全体やLODの切り替えは含みません。");
@@ -714,10 +720,12 @@ void ImGuiManager::DrawProceduralWindow()
             ImGui::SetItemTooltip("倍率・回転・等値面と解像度を保存します。既存ファイルは上書きしません。");
             ImGui::EndDisabled();
 
-            ImGui::BeginDisabled(gpuRevision != 0);
+            const bool earthWhilePlaying = planetPatch == PlanetBake::AdaptiveEarthWindow && ProjectManager::IsPlaying();
+            ImGui::BeginDisabled(gpuRevision != 0 || earthWhilePlaying);
             if (ImGui::Button("表面を生成 (CPU)"))
             {
-                baked = {};
+                if (planetPatch != PlanetBake::AdaptiveEarthWindow)
+                    baked = {};
                 try
                 {
                     job = std::async(std::launch::async, [params = recipe, mode = planetPatch] {
@@ -772,7 +780,8 @@ void ImGuiManager::DrawProceduralWindow()
                 ImGui::TextDisabled("追加時に描画用メッシュをメインスレッドで転送します。");
                 const bool validPosition = std::isfinite(placement[0]) && std::isfinite(placement[1]) &&
                                            std::isfinite(placement[2]);
-                ImGui::BeginDisabled(!validPosition);
+                const bool earthBusy = planetPatch == PlanetBake::AdaptiveEarthWindow && job.valid();
+                ImGui::BeginDisabled(!validPosition || earthWhilePlaying || earthBusy);
                 if (ImGui::Button("シーンにメッシュを追加") && validPosition)
                 {
                     status = placeFieldMesh(baked, BakeModes::Label(planetPatch, recipe.Shape), placement)

@@ -2,13 +2,14 @@
 
 #include "fieldrecipe.h"
 #include "planetadaptivedemo.h"
+#include "planetadaptiveearthwindow.h"
 #include "planetpatchpreview.h"
 
 #include <utility>
 
 namespace UnifiedField::FieldStudioBake
 {
-    enum class Planet { Off, Baked, Thermal, Hydraulic, AdaptiveAsteroid };
+    enum class Planet { Off, Baked, Thermal, Hydraulic, AdaptiveAsteroid, AdaptiveEarthWindow };
 
     inline const char* Label(Planet mode, FieldPresets::Preset shape)
     {
@@ -19,6 +20,7 @@ namespace UnifiedField::FieldStudioBake
         case Planet::Thermal: return PlanetPatchPreview::ThermalName;
         case Planet::Hydraulic: return PlanetPatchPreview::HydraulicName;
         case Planet::AdaptiveAsteroid: return PlanetAdaptiveDemo::Name;
+        case Planet::AdaptiveEarthWindow: return PlanetAdaptiveEarthWindow::Name;
         }
         return "";
     }
@@ -32,6 +34,7 @@ namespace UnifiedField::FieldStudioBake
         case Planet::Baked: return PlanetPatchPreview::Build(output);
         case Planet::Thermal: return PlanetPatchPreview::BuildThermal(output);
         case Planet::Hydraulic: return PlanetPatchPreview::BuildHydraulic(output);
+        case Planet::AdaptiveEarthWindow: return PlanetAdaptiveEarthWindow::Build(output);
         case Planet::AdaptiveAsteroid:
         {
             using Adaptive = PlanetAdaptiveSurface::Status;
