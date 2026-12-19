@@ -742,7 +742,7 @@ void ImGuiManager::DrawProceduralWindow()
                     status = "生成結果を破棄しました。シーンに配置済みのメッシュは変わりません。";
                 }
             }
-            if (!planetPatch)
+            if (planetPatch == PlanetBake::Off)
                 DrawFieldSlice(recipe);
             ImGui::EndTabItem();
         }
