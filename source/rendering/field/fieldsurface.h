@@ -55,6 +55,87 @@ inline double axis(double lo, double hi, Id i, Id n)
     if (i==n) return hi;
     return lo + (hi-lo)*(static_cast<double>(i)/n);
 }
+
+inline double edgeFraction(double a, double b)
+{
+    const double fa=std::abs(a), fb=std::abs(b);
+    const double s=(std::max)(fa,fb);
+    return (fa/s)/((fa/s)+(fb/s));
+}
+
+inline Vec3 triangleNormal(Vec3 a, Vec3 b, Vec3 c)
+{
+    return unit(cross(unit(sub(b,a)),unit(sub(c,a))));
+}
+
+// Shared by regular grids and conforming adaptive tetrahedra. The caller
+// supplies canonical welded edge vertices and a bounded triangle sink.
+// Keep signed-zero classified as air in the mask supplied by both paths.
+template<class Tet, class Point, class VertexOnEdge, class Emit>
+void polygonizeTet(const Tet& tet, const Id* corners, unsigned mask, const Point& point,
+                    const VertexOnEdge& vertex, const Emit& tri)
+{
+    Id in[4]={}, air[4]={}; unsigned ni=0,na=0;
+    for(Id j:tet) { if(mask&(1u<<j)) in[ni++]=corners[j]; else air[na++]=corners[j]; }
+    if (!ni || !na) return;
+    const Vec3 dir=unit(sub(point(air[0]),point(in[0])));
+    if (ni==2) {
+        const Id a=vertex(in[0],air[0]), b=vertex(in[0],air[1]),
+                 c=vertex(in[1],air[1]), d=vertex(in[1],air[0]);
+        tri(a,b,c,dir); tri(a,c,d,dir);
+    } else {
+        const Id pivot=ni==1?in[0]:air[0];
+        const Id* other=ni==1?air:in;
+        const Id a=vertex(pivot,other[0]), b=vertex(pivot,other[1]), c=vertex(pivot,other[2]);
+        tri(a,b,c,dir);
+    }
+}
+
+template<class Sample, class ProbeOrigin>
+Status finishMesh(Mesh& mesh, Sample&& sample, Vec3 h, const ProbeOrigin& probeOrigin)
+{
+    constexpr auto maxId=(std::numeric_limits<Id>::max)();
+    // Tangential contacts exactly at a lattice point/line do not form a face.
+    // Compact such vertices before evaluating the normals.
+    std::vector<Id> remap(mesh.vertices.size(),maxId);
+    for (Id i:mesh.indices) remap[i]=0;
+    Id used=0;
+    for(Id i=0;i<mesh.vertices.size();++i) if(remap[i]!=maxId) {
+        remap[i]=used; mesh.vertices[used++]=mesh.vertices[i];
+    }
+    mesh.vertices.resize(used);
+    for(Id& i:mesh.indices) i=remap[i];
+    bool needsFaceNormal=false;
+    for(Vertex& v:mesh.vertices){
+        std::array<Vec3,6> probes; probes.fill(probeOrigin(v.position));
+        probes[0].x+=h.x; probes[1].x-=h.x; probes[2].y+=h.y;
+        probes[3].y-=h.y; probes[4].z+=h.z; probes[5].z-=h.z;
+        std::array<double,6> f={}; double scale=0;
+        for(unsigned i=0;i<6;++i){
+            if (!finite(probes[i])) return Status::InvalidGrid;
+            f[i]=sample(probes[i]); if(!std::isfinite(f[i])) return Status::InvalidSample;
+            scale=(std::max)(scale,std::abs(f[i]));
+        }
+        auto deriv=[&](unsigned k,double d){
+            return d>0 && scale>0 ? (f[k]/scale-f[k+1]/scale)/d : 0.0;
+        };
+        Vec3 n=unit({deriv(0,probes[0].x-probes[1].x),deriv(2,probes[2].y-probes[3].y),
+                     deriv(4,probes[4].z-probes[5].z)});
+        v.normal=n;
+        needsFaceNormal |= magnitudeScale(n)==0.0;
+    }
+    // Avoid a second face walk on regular fields. At a singular zero set
+    // (no unique normal) choose the first outward face deterministically.
+    if(needsFaceNormal){
+        for(std::size_t i=0;i<mesh.indices.size();i+=3){
+            Vertex& a=mesh.vertices[mesh.indices[i]], &b=mesh.vertices[mesh.indices[i+1]], &c=mesh.vertices[mesh.indices[i+2]];
+            if(magnitudeScale(a.normal)>0 && magnitudeScale(b.normal)>0 && magnitudeScale(c.normal)>0) continue;
+            const Vec3 n=triangleNormal(a.position,b.position,c.position);
+            for(Vertex* v:{&a,&b,&c}) if(magnitudeScale(v->normal)==0.0) v->normal=n;
+        }
+    }
+    return Status::Ok;
+}
 }
 
 // sample must be a deterministic continuous scalar field in the grid and a
@@ -113,8 +194,7 @@ Status Extract(const Grid& grid, Sample&& sample, Mesh& out, const Limits& limit
         if (mesh.vertices.size()>=limits.maxVertices) {status=Status::LimitExceeded;return 0;}
         Vec3 p=point(a);
         if (a!=b) {
-            const double fa=std::abs(density[a]), fb=std::abs(density[b]);
-            const double s=(std::max)(fa,fb), t=(fa/s)/((fa/s)+(fb/s));
+            const double t=edgeFraction(density[a],density[b]);
             const Vec3 q=point(b);
             p={p.x+(q.x-p.x)*t,p.y+(q.y-p.y)*t,p.z+(q.z-p.z)*t};
         }
@@ -125,8 +205,7 @@ Status Extract(const Grid& grid, Sample&& sample, Mesh& out, const Limits& limit
     auto tri=[&](Id a,Id b,Id c,Vec3 toAir){
         if (status!=Status::Ok || a==b || b==c || c==a) return;
         const Vec3 va=mesh.vertices[a].position;
-        const Vec3 n=unit(cross(unit(sub(mesh.vertices[b].position,va)),
-                                unit(sub(mesh.vertices[c].position,va))));
+        const Vec3 n=triangleNormal(va,mesh.vertices[b].position,mesh.vertices[c].position);
         if (magnitudeScale(n)==0.0) return;
         if (dot(n,toAir)<0) std::swap(b,c);
         if (mesh.indices.size()/3>=limits.maxTriangles) {status=Status::LimitExceeded;return;}
@@ -142,63 +221,13 @@ Status Extract(const Grid& grid, Sample&& sample, Mesh& out, const Limits& limit
         for(Id j=0;j<8;++j) mask|=unsigned(density[corners[j]]<0.0)<<j;
         if (mask==0 || mask==255) continue;
         for(const auto& t:tet){
-            Id in[4]={}, air[4]={}; unsigned ni=0,na=0;
-            for(Id j:t) { if(mask&(1u<<j)) in[ni++]=corners[j]; else air[na++]=corners[j]; }
-            if (!ni || !na) continue;
-            const Vec3 dir=unit(sub(point(air[0]),point(in[0])));
-            if (ni==2) {
-                const Id a=vertex(in[0],air[0]), b=vertex(in[0],air[1]),
-                         c=vertex(in[1],air[1]), d=vertex(in[1],air[0]);
-                tri(a,b,c,dir); tri(a,c,d,dir);
-            } else {
-                const Id pivot=ni==1?in[0]:air[0];
-                const Id* other=ni==1?air:in;
-                const Id a=vertex(pivot,other[0]), b=vertex(pivot,other[1]), c=vertex(pivot,other[2]);
-                tri(a,b,c,dir);
-            }
+            polygonizeTet(t,corners,mask,point,vertex,tri);
             if (status!=Status::Ok) return status;
         }
     }
-    // Tangential contacts exactly at a lattice point/line do not form a face.
-    // Compact such vertices before evaluating the normals.
-    std::vector<Id> remap(mesh.vertices.size(),maxId);
-    for (Id i:mesh.indices) remap[i]=0;
-    Id used=0;
-    for(Id i=0;i<mesh.vertices.size();++i) if(remap[i]!=maxId) {
-        remap[i]=used; mesh.vertices[used++]=mesh.vertices[i];
-    }
-    mesh.vertices.resize(used);
-    for(Id& i:mesh.indices) i=remap[i];
     const Vec3 h={span.x/nx/128.0,span.y/ny/128.0,span.z/nz/128.0};
-    bool needsFaceNormal=false;
-    for(Vertex& v:mesh.vertices){
-        std::array<Vec3,6> probes; probes.fill(v.position);
-        probes[0].x+=h.x; probes[1].x-=h.x; probes[2].y+=h.y;
-        probes[3].y-=h.y; probes[4].z+=h.z; probes[5].z-=h.z;
-        std::array<double,6> f={}; double scale=0;
-        for(unsigned i=0;i<6;++i){
-            if (!finite(probes[i])) return Status::InvalidGrid;
-            f[i]=sample(probes[i]); if(!std::isfinite(f[i])) return Status::InvalidSample;
-            scale=(std::max)(scale,std::abs(f[i]));
-        }
-        auto deriv=[&](unsigned k,double d){
-            return d>0 && scale>0 ? (f[k]/scale-f[k+1]/scale)/d : 0.0;
-        };
-        Vec3 n=unit({deriv(0,probes[0].x-probes[1].x),deriv(2,probes[2].y-probes[3].y),
-                     deriv(4,probes[4].z-probes[5].z)});
-        v.normal=n;
-        needsFaceNormal |= magnitudeScale(n)==0.0;
-    }
-    // Avoid a second face walk on regular fields. At a singular zero set
-    // (no unique normal) choose the first outward face deterministically.
-    if(needsFaceNormal){
-        for(std::size_t i=0;i<mesh.indices.size();i+=3){
-            Vertex& a=mesh.vertices[mesh.indices[i]], &b=mesh.vertices[mesh.indices[i+1]], &c=mesh.vertices[mesh.indices[i+2]];
-            if(magnitudeScale(a.normal)>0 && magnitudeScale(b.normal)>0 && magnitudeScale(c.normal)>0) continue;
-            const Vec3 n=unit(cross(unit(sub(b.position,a.position)),unit(sub(c.position,a.position))));
-            for(Vertex* v:{&a,&b,&c}) if(magnitudeScale(v->normal)==0.0) v->normal=n;
-        }
-    }
+    const auto finished=finishMesh(mesh,sample,h,[](Vec3 p) { return p; });
+    if (finished!=Status::Ok) return finished;
     out=std::move(mesh); return Status::Ok;
 }
 }
