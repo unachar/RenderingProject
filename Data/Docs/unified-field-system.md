@@ -615,3 +615,13 @@ Vulkan test compares 336,328 binary16 channels against the production
 dense path, including inactive proof, valid proof and rejected proof
 metadata. The dense source and DXIL are unchanged. The candidate is not
 yet registered to a native D3D12 build or editor switch.
+
+The separate `tools/test_planet_aerial_d32.cpp` fixture executes the
+same aerial shader after actual software Vulkan D32 rasterization.
+A compute pack copies raw depth and unfogged color within one command
+sequence; CPU readback only verifies the result. Both the land and
+seafloor mixed-resolution Earth meshes are drawn as baked, without
+lifting the terrain to fit the test. In the compared seam regions,
+coverage is continuous and raw-depth distances match the double
+ray/triangle reference. The seafloor is occluded by the optical sea-level
+datum; no water is rendered by this fixture.
