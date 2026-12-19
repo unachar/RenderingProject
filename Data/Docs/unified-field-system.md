@@ -355,3 +355,13 @@ samples, insufficient evaluation budget, or unresolved intersections do not
 publish an occlusion value. Using this reference does not turn on shadows or
 AO in the DX12 renderer. Run `python3 tools/test_unified_field_cpu.py field_lighting`
 for the analytic sphere penumbra, roof occlusion and budget cases.
+
+The Field Studio HLSL export also compiles in Slang without changing the
+generated evaluator: include the exported file directly, or save the same
+contents as a `.slang` module and import it. Add the repository's `shader/hlsl`
+directory to the compiler include path. The generated file includes the shared
+resource-free field operations; buffer-driven shaders still use
+`UnifiedFieldEvaluation.hlsli`. Use
+`DXC=/path/to/dxc SLANGC=/path/to/slangc python3 tools/test_field_graph_hlsl.py`
+for the strict compiler checks. This is source interoperability, not a
+Slang runtime or a shader compilation service in the editor.
