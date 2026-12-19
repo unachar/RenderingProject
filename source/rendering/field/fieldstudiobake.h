@@ -4,17 +4,20 @@
 #include "planetadaptivedemo.h"
 #include "planetadaptiveearthwindow.h"
 #include "planetclosedearth.h"
+#include "planetnestedearth.h"
 #include "planetpatchpreview.h"
 
 #include <utility>
 
 namespace UnifiedField::FieldStudioBake
 {
-    enum class Planet { Off, Baked, Thermal, Hydraulic, AdaptiveAsteroid, AdaptiveEarthWindow, ClosedEarthGlobe };
+    enum class Planet { Off, Baked, Thermal, Hydraulic, AdaptiveAsteroid, AdaptiveEarthWindow, ClosedEarthGlobe,
+                       NestedEarthGlobe };
 
     constexpr bool IsFixedEarth(Planet mode) noexcept
     {
-        return mode == Planet::AdaptiveEarthWindow || mode == Planet::ClosedEarthGlobe;
+        return mode == Planet::AdaptiveEarthWindow || mode == Planet::ClosedEarthGlobe ||
+               mode == Planet::NestedEarthGlobe;
     }
 
     inline const char* Label(Planet mode, FieldPresets::Preset shape)
@@ -28,6 +31,7 @@ namespace UnifiedField::FieldStudioBake
         case Planet::AdaptiveAsteroid: return PlanetAdaptiveDemo::Name;
         case Planet::AdaptiveEarthWindow: return PlanetAdaptiveEarthWindow::Name;
         case Planet::ClosedEarthGlobe: return "Earth-like Globe (Fixed 2:1 LOD)";
+        case Planet::NestedEarthGlobe: return "Earth-like Globe (Nested Ground Region)";
         }
         return "";
     }
@@ -45,9 +49,24 @@ namespace UnifiedField::FieldStudioBake
             // Show the land sample here, not the PositiveY sea-floor fixture.
             return PlanetAdaptiveEarthWindow::Build(output, PlanetAdaptiveEarthWindow::Orientation::NegativeZ);
         case Planet::ClosedEarthGlobe:
+        case Planet::NestedEarthGlobe:
         {
-            PlanetClosedEarth::Result result;
-            const auto status = PlanetClosedEarth::Build(result);
+            FieldSurface::Mesh mesh;
+            PlanetClosedEarth::Status status;
+            if (mode == Planet::NestedEarthGlobe)
+            {
+                PlanetNestedEarth::Result result;
+                status = PlanetNestedEarth::Build(result);
+                if (status == PlanetNestedEarth::Status::Ok)
+                    mesh = std::move(result.mesh);
+            }
+            else
+            {
+                PlanetClosedEarth::Result result;
+                status = PlanetClosedEarth::Build(result);
+                if (status == PlanetClosedEarth::Status::Ok)
+                    mesh = std::move(result.mesh);
+            }
             if (status != PlanetClosedEarth::Status::Ok)
                 return status == PlanetClosedEarth::Status::LimitExceeded ? FieldSurface::Status::LimitExceeded
                                                                           : FieldSurface::Status::InvalidSample;
@@ -55,12 +74,12 @@ namespace UnifiedField::FieldStudioBake
             // untouched and never treat this mesh as the atmospheric datum.
             constexpr double meshRadius = PlanetPreviewGeometry::EarthSurfaceWindow.radius /
                                           PlanetPreviewGeometry::MetresPerSceneUnit;
-            for (auto& vertex : result.mesh.vertices)
+            for (auto& vertex : mesh.vertices)
             {
                 auto& pos = vertex.position;
                 pos = {pos.x * (4.0 / meshRadius),pos.y * (4.0 / meshRadius),pos.z * (4.0 / meshRadius)};
             }
-            output = std::move(result.mesh);
+            output = std::move(mesh);
             return FieldSurface::Status::Ok;
         }
         case Planet::AdaptiveAsteroid:

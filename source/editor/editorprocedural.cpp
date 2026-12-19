@@ -669,6 +669,9 @@ void ImGuiManager::DrawProceduralWindow()
                 constexpr auto globe = PlanetBake::ClosedEarthGlobe;
                 if (ImGui::Selectable(BakeModes::Label(globe, draft.Shape), planetPatch == globe))
                     planetPatch = globe;
+                constexpr auto nestedGlobe = PlanetBake::NestedEarthGlobe;
+                if (ImGui::Selectable(BakeModes::Label(nestedGlobe, draft.Shape), planetPatch == nestedGlobe))
+                    planetPatch = nestedGlobe;
                 ImGui::EndCombo();
             }
             if (planetPatch == PlanetBake::AdaptiveAsteroid)
@@ -680,6 +683,9 @@ void ImGuiManager::DrawProceduralWindow()
             else if (planetPatch == PlanetBake::ClosedEarthGlobe)
                 ImGui::TextWrapped("全球の起伏を生成し、一面だけ細かくした閉じたメッシュを作ります。"
                                    "配置位置を中心とする半径4の縮尺模型です。動的LODや惑星大気は付きません。");
+            else if (planetPatch == PlanetBake::NestedEarthGlobe)
+                ImGui::TextWrapped("−Z 面の中央だけを多段階で細分化し、周りの粗い地形とつなぎます。"
+                                   "半径4の縮尺模型です。地表の詳細は固定で、カメラには追従しません。");
             else if (planetPatch != PlanetBake::Off)
             {
                 ImGui::TextWrapped("同じ解像度の地形2チャンクを縮小して配置します。惑星全体やLODの切り替えは含みません。");
