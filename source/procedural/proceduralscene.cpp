@@ -1161,6 +1161,16 @@ void ProceduralScene::SetPlanetPreviewEnabled(bool enabled)
         StopLivePlanet();
 }
 
+bool ProceduralScene::StopPlanetPreviewForHistory()
+{
+    if (!g_LivePlanet.Enabled && !Registry::IsCurrent(g_LivePlanet.Visible))
+        return true;
+    const auto preview = g_LivePlanet.Visible;
+    CollectLivePlanetRetired();
+    StopLivePlanet(); // Cancels queued generations without joining the CPU worker.
+    return !Registry::IsCurrent(preview);
+}
+
 bool ProceduralScene::IsPlanetPreviewEnabled()
 {
     return g_LivePlanet.Enabled;

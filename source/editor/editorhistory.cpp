@@ -3,6 +3,7 @@
 #include "imguimanager.h"
 #include "editorpreferences.h"
 #include "editorwidgets.h"
+#include "proceduralscene.h"
 #include "sun.h"
 #include "world.h"
 #include "scenehierarchy.h"
@@ -597,6 +598,10 @@ void ImGuiManager::Undo()
     {
         return;
     }
+    // Scene history uses numeric IDs. Clear the live preview before recording
+    // the inverse so an ID it recycled cannot be mistaken for the user's entity.
+    if (!ProceduralScene::StopPlanetPreviewForHistory())
+        return;
     auto snapshots = move(m_UndoStack.back());
     m_UndoStack.pop_back();
     vector<EntitySnapshot> inverse;
@@ -617,6 +622,10 @@ void ImGuiManager::Redo()
     {
         return;
     }
+    // Scene history uses numeric IDs. Clear the live preview before recording
+    // the inverse so an ID it recycled cannot be mistaken for the user's entity.
+    if (!ProceduralScene::StopPlanetPreviewForHistory())
+        return;
     auto snapshots = move(m_RedoStack.back());
     m_RedoStack.pop_back();
     vector<EntitySnapshot> inverse;

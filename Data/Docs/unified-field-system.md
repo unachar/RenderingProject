@@ -153,8 +153,11 @@ revision can enter the render-thread upload. The previous ECS mesh remains
 visible on failure. On success it is retired through a bounded list held
 until the graphics submission fence completes. The expanded vertex-buffer
 limit is 8 MiB per set; it is not a bound on total VRAM (in-flight buffers,
-mesh data and ray-tracing allocations also count). Entering Play Mode or
-switching scenes stops this transient editor preview.
+mesh data and ray-tracing allocations also count). Entering Play Mode,
+switching scenes, or using Undo/Redo stops this transient editor preview.
+The history operation stops it before capturing the inverse action so a
+recycled preview ID cannot stand in for an authored object. Re-enable the
+toggle to resume the preview after Undo/Redo.
 
 ```sh
 for test in patch_stream patch_publish; do
