@@ -492,3 +492,17 @@ with vertical runnels. The recipe can be saved/loaded and baked through the
 same placement paths as the cave and floating island. Its evaluator is a
 signed implicit field, not a certified distance. The appearance is
 procedural weathering; no erosion simulation runs for this rock recipe.
+
+### Finite mixed-resolution Earth terrain
+
+The CPU adaptive pair now also supports an explicitly clipped ground window.
+The caller supplies one solid bottom face; the opposite face must be empty.
+Lateral exterior contours may end at the finite window edge, but a shared
+edge between the independently baked halves must match by lattice support,
+position, normal, and reversed winding. An exterior corner does not relax
+interior stitching. The old all-exterior-air behavior remains the default.
+
+The portable Earth-window case samples the engine's existing Earth relief
+over a 40.96 × 24.58 km area in two orientations. It crosses 1,024 m and
+2,048 m cells and checks the actual float-expanded mesh. This is a bounded
+CPU mesh check, not a complete live planet cut or moving-camera LOD.

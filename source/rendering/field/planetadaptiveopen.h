@@ -16,7 +16,9 @@
 #include <vector>
 
 // Reference for a pair of independently sampled open CPU boxes, not a runtime
-// publisher. One entire face is shared; other faces must remain strictly air.
+// publisher. One entire face is shared. By default all exterior faces are
+// strictly air; finite ground windows can opt into one solid bottom and clip
+// at the four lateral exterior faces (no claim of neighbours there).
 namespace UnifiedField::PlanetAdaptiveOpen
 {
     namespace Adaptive = PlanetAdaptiveSurface;
@@ -30,7 +32,7 @@ namespace UnifiedField::PlanetAdaptiveOpen
     enum class Side : unsigned { Low, High };
     enum class Status {
         Ok, InvalidContract, InvalidCut, InvalidSample, BoundaryNotOutside,
-        AmbiguousSeam, RevisionMismatch, InterfaceMismatch, LimitExceeded
+        AmbiguousSeam, RevisionMismatch, InterfaceMismatch, LimitExceeded, SolidBoundaryNotInside
     };
 
     struct PairRequest
@@ -43,6 +45,9 @@ namespace UnifiedField::PlanetAdaptiveOpen
         double normalStepMetres = 0.0;
         std::uint64_t cutRevision = 0;
         std::uint64_t fieldRevision = 0;
+        // A single exterior plane on an axis other than the split axis.
+        // Opposite is air, four lateral outer planes are clipped, not stitched.
+        std::uint8_t solidBottomFace = 0;
     };
 
     namespace Detail
@@ -136,6 +141,12 @@ namespace UnifiedField::PlanetAdaptiveOpen
             return Status::Ok;
         }
 
+        inline constexpr std::uint8_t AllFaces = 0x3f;
+        inline std::uint8_t Opposite(std::uint8_t face) noexcept
+        {
+            return static_cast<std::uint8_t>(((face & 0x15u) << 1u) | ((face & 0x2au) >> 1u));
+        }
+
         inline Status Translate(Adaptive::Status status)
         {
             switch (status)
@@ -144,6 +155,7 @@ namespace UnifiedField::PlanetAdaptiveOpen
             case Adaptive::Status::InvalidCut: return Status::InvalidCut;
             case Adaptive::Status::InvalidSample: return Status::InvalidSample;
             case Adaptive::Status::BoundaryNotOutside: return Status::BoundaryNotOutside;
+            case Adaptive::Status::SolidBoundaryNotInside: return Status::SolidBoundaryNotInside;
             case Adaptive::Status::NonManifoldEdge: return Status::AmbiguousSeam;
             case Adaptive::Status::LimitExceeded: return Status::LimitExceeded;
             }
@@ -233,6 +245,10 @@ namespace UnifiedField::PlanetAdaptiveOpen
             request.split<=Axis(request.bounds.min,request.axis) || request.split>=Axis(request.bounds.max,request.axis) ||
             Axis(request.anchor,request.axis)!=request.split)
             return Status::InvalidContract;
+        const auto bottom=request.solidBottomFace;
+        if (bottom && ((bottom&(bottom-1u)) || (bottom&~Detail::AllFaces) ||
+                       (bottom&(PlanetTransition::FaceBit(request.axis,0)|PlanetTransition::FaceBit(request.axis,1)))))
+            return Status::InvalidContract;
         const auto cap=(std::min)(limits.maxLeaves,Cut::Limits{}.maxLeaves);
         if (lowCount>cap || highCount>cap-lowCount)
             return Status::LimitExceeded;
@@ -319,6 +335,13 @@ namespace UnifiedField::PlanetAdaptiveOpen
         next.side=side;
         next.interface.axis=pair->request.axis;
         next.interface.face=PlanetTransition::FaceBit(pair->request.axis,side==Side::Low?1u:0u);
+        const auto bottom=pair->request.solidBottomFace;
+        if (bottom)
+        {
+            next.interface.solidFace=bottom;
+            next.interface.clipFaces=static_cast<std::uint8_t>(
+                Detail::AllFaces & ~(next.interface.face | bottom | Detail::Opposite(bottom)));
+        }
         const auto& cells=pair->cells[i];
         const auto built=Adaptive::Detail::ExtractWithBoundary(pair->boxes[i],cells.data(),cells.size(),
             std::forward<Sample>(sample),next.surface,limits,&next.interface);

@@ -49,7 +49,8 @@ namespace UnifiedField::PlanetAdaptiveSurface
     };
 
     enum class Status {
-        Ok, InvalidCut, InvalidSample, BoundaryNotOutside, NonManifoldEdge, LimitExceeded
+        Ok, InvalidCut, InvalidSample, BoundaryNotOutside, NonManifoldEdge, LimitExceeded,
+        SolidBoundaryNotInside
     };
 
     namespace Detail
@@ -171,15 +172,17 @@ namespace UnifiedField::PlanetAdaptiveSurface
         struct OpenEdge { Support a,b; int winding; };
         struct OpenBoundary
         {
-            std::uint8_t face = 0;
+            std::uint8_t face = 0; // Independently validated shared face.
             unsigned axis = 0;
+            std::uint8_t clipFaces = 0; // Intentionally open *exterior*, never a shared seam.
+            std::uint8_t solidFace = 0;
             static constexpr std::uint32_t MaxNodes = 16384;
             static constexpr std::uint32_t MaxEdges = 32768;
             std::vector<OpenNode> nodes;
             std::vector<OpenVertex> vertices;
             std::vector<OpenEdge> edges;
         };
-        struct VertexSource { Support key; bool seam = false; };
+        struct VertexSource { Support key; std::uint8_t boundary = 0; };
 
         inline bool ValidateBalanceAndMasks(const PlanetTransition::Cell* cells, std::size_t count,
                                             const CellLookup& known, std::uint64_t levels,
@@ -360,12 +363,13 @@ namespace UnifiedField::PlanetAdaptiveSurface
         inline Status CollectOpenEdges(const FieldSurface::Mesh& mesh,const std::vector<VertexSource>& sources,
                                        OpenBoundary& seam)
         {
+            const auto openFaces=static_cast<std::uint8_t>(seam.face|seam.clipFaces);
             std::unordered_map<std::uint64_t,Incidence> edges;
             for (std::size_t i=0;i!=mesh.indices.size();i+=3)
             {
-                if (sources[mesh.indices[i]].seam && sources[mesh.indices[i+1]].seam &&
-                    sources[mesh.indices[i+2]].seam)
-                    return Status::NonManifoldEdge; // Entire surface face lies on the seam.
+                if (sources[mesh.indices[i]].boundary & sources[mesh.indices[i+1]].boundary &
+                    sources[mesh.indices[i+2]].boundary & openFaces)
+                    return Status::NonManifoldEdge; // A surface face is coplanar with an open plane.
                 for (unsigned j=0;j!=3;++j)
                 {
                     const auto a=mesh.indices[i+j],b=mesh.indices[i+(j+1)%3];
@@ -376,35 +380,50 @@ namespace UnifiedField::PlanetAdaptiveSurface
                     edge.winding+=a<b?1:-1;
                 }
             }
-            std::unordered_map<Id,unsigned> degrees;
+            struct Degree { unsigned shared=0, exterior=0; };
+            std::unordered_map<Id,Degree> degrees;
+            std::uint32_t boundaryEdges=0;
             for (const auto& item:edges)
             {
                 const auto a=static_cast<Id>(item.first>>32u), b=static_cast<Id>(item.first);
-                const bool onSeam=sources[a].seam && sources[b].seam;
+                const auto planes=sources[a].boundary & sources[b].boundary & openFaces;
                 if (item.second.count==2u)
                 {
-                    if (onSeam || item.second.winding!=0)
+                    if (planes || item.second.winding!=0)
                         return Status::NonManifoldEdge;
                     continue;
                 }
-                if (!onSeam)
+                // A true boundary edge lies on exactly one plane, not along a
+                // box corner where exterior and shared ownership are ambiguous.
+                if (!planes || (planes&(planes-1)))
                     return Status::NonManifoldEdge;
-                if (seam.edges.size()>=OpenBoundary::MaxEdges)
+                if (++boundaryEdges>OpenBoundary::MaxEdges)
                     return Status::LimitExceeded;
-                auto from=sources[a].key,to=sources[b].key;
-                int winding=item.second.winding;
-                if (SupportBefore(to,from))
+                if (planes==seam.face)
                 {
-                    std::swap(from,to);
-                    winding=-winding;
+                    auto from=sources[a].key,to=sources[b].key;
+                    int winding=item.second.winding;
+                    if (SupportBefore(to,from))
+                    {
+                        std::swap(from,to);
+                        winding=-winding;
+                    }
+                    seam.edges.push_back({from,to,winding});
+                    ++degrees[a].shared; ++degrees[b].shared;
                 }
-                seam.edges.push_back({from,to,winding});
-                ++degrees[a]; ++degrees[b];
+                else
+                {
+                    ++degrees[a].exterior; ++degrees[b].exterior;
+                }
             }
             for (const auto& item:degrees)
             {
-                if (item.second!=2u)
+                // A shared contour either continues on this face, or exits
+                // into one exterior contour. A hanging endpoint is invalid.
+                if (item.second.shared+item.second.exterior!=2u)
                     return Status::NonManifoldEdge;
+                if (item.second.shared==0u)
+                    continue;
                 if (seam.vertices.size()>=OpenBoundary::MaxNodes)
                     return Status::LimitExceeded;
                 seam.vertices.push_back({sources[item.first].key,mesh.vertices[item.first]});
@@ -467,8 +486,8 @@ namespace UnifiedField::PlanetAdaptiveSurface
     {
     // Bounded reference extractor for an explicitly supplied dyadic cut. It
     // verifies a conforming, strongly balanced box before calling the sampler.
-    // Each outer boundary node must be strictly positive; a zero or negative
-    // sample is rejected rather than returning a clipped or border-touching mesh.
+    // Closed callers require every outer node to be positive. The private pair
+    // wrapper may supply separately certified shared and exterior planes.
     // The callback takes absolute planet-local metres and returns a continuous
     // negative-inside scalar. As with the regular extractor, a surface not
     // resolved by lattice signs can be missed. Paired oriented edge incidence
@@ -535,7 +554,9 @@ namespace UnifiedField::PlanetAdaptiveSurface
                 return value;
             };
 
-            // Check closure before evaluating interior nodes.
+            // Check strict exterior signs before evaluating interior nodes.
+            const auto solid=static_cast<std::uint8_t>(open ? open->solidFace : 0);
+            const auto openFaces=static_cast<std::uint8_t>(open ? open->face|open->clipFaces : 0);
             for (bool boundary : {true,false})
                 for (auto& node : nodes)
                 {
@@ -553,7 +574,9 @@ namespace UnifiedField::PlanetAdaptiveSurface
                             return Status::LimitExceeded;
                         open->nodes.push_back({node.index,node.value==0.0?0.0:node.value});
                     }
-                    if (boundary && !(node.value > 0.0) && (!open || node.boundary != open->face))
+                    if ((node.boundary&solid) && !(node.value<0.0))
+                        return Status::SolidBoundaryNotInside;
+                    if ((node.boundary&~(openFaces|solid)) && !(node.value>0.0))
                         return Status::BoundaryNotOutside;
                 }
             work.latticeSamples = static_cast<std::uint32_t>(nodes.size());
@@ -592,7 +615,7 @@ namespace UnifiedField::PlanetAdaptiveSurface
                     mesh.vertices.push_back({p,{}});
                     if (open)
                         sources.push_back({{nodes[a].index,nodes[b].index},
-                                           (nodes[a].boundary&nodes[b].boundary&open->face)!=0});
+                                           static_cast<std::uint8_t>(nodes[a].boundary&nodes[b].boundary)});
                     return i;
                 };
                 const auto tri = [&](Id a, Id b, Id c, Position towardAir) {
