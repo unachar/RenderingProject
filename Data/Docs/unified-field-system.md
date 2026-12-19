@@ -568,3 +568,14 @@ Its Nebula samples 71 proven-empty bricks out of 512, reducing texture
 evaluations from 217,088 to 141,343 in the tested oblique perspective.
 This is fewer evaluations, not a measured FPS or VRAM improvement.
 The production D3D12 optical preview still uses the existing dense PSO.
+
+### Water interface reference
+
+The CPU reference for a smooth air/water interface returns Fresnel power
+reflection/transmission and Snell directions, with total internal
+reflection on the water side. The caller supplies real water path length
+in metres for RGB absorption via the existing volume optics. It does not
+infer depth from an opaque image. Interface power fractions are not
+radiance transport coefficients; the caller must account for refraction
+geometry before a physically based render integration. Still not a
+scene renderer.
