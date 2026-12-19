@@ -15,7 +15,7 @@ CXX_CASES = (
     "field_trace", "field_grid", "field_brick_bounds", "field_volume_optics", "field_volume_ray", "field_volume_intervals", "field_volume_presets", "field_recipe", "field_natural_presets", "field_graph",
     "planet_field", "planet_field_chunks", "planet_relief", "planet_patch", "planet_patch_preview",
     "planet_patch_stream", "planet_patch_publish", "planet_patch_live", "planet_transition",
-    "planet_adaptive_surface", "planet_adaptive_demo",
+    "planet_adaptive_surface", "planet_adaptive_demo", "planet_adaptive_cut",
     "planet_erosion", "planet_patch_erosion", "planet_frame", "planet_horizon", "planet_lod",
 )
 PY_CASES = ("planet_history_id_reuse", "planet_transition_topology")
