@@ -3,9 +3,9 @@ Optional software execution test for Unified Field HLSL, not a renderer.
 The device is required to be a Vulkan CPU device (for example Mesa Lavapipe).
 It tests real buffer-backed SPIR-V dispatches; it does not test DirectX 12,
 hardware-GPU performance, or the engine's render graph. Buffer-fed volume
-results are compared against the C++ Beer–Lambert and HG reference. The host runs prefix
-scans only for the fixture. Compaction itself is a real shader dispatch; only
-each cell's emitted (not reserved) prefix becomes packed geometry.
+results are compared against the C++ Beer–Lambert and HG reference. Prefix
+scans and compaction really execute: the host reads totals to configure the
+next fixture dispatch and independently verifies every exclusive offset.
 
 Linux prerequisites: Vulkan 1.2 CPU ICD + loader, Vulkan headers, Microsoft
 DXC with SPIR-V support, Python 3 and a C++17 compiler. The commands below
@@ -32,6 +32,10 @@ args=(-spirv -fspv-target-env=vulkan1.2 -fvk-use-dx-layout -fvk-t-shift 1 0 -T c
 "$compiler" "${args[@]}" -fvk-u-shift 4 0 -E ValidateReservations -D UNIFIED_FIELD_MESH_VALIDATE_WAVE_OPS=1 \
   "$hlsl/UnifiedFieldMeshEmitCS.hlsl" -Fo validate_wave.spv
 "$compiler" "${args[@]}" -fvk-u-shift 4 0 -E EmitMesh "$hlsl/UnifiedFieldMeshEmitCS.hlsl" -Fo emit.spv
+scan="$hlsl/UnifiedFieldMeshScanCS.hlsl"
+"$compiler" "${args[@]}" -fvk-u-shift 2 0 -E ScanCells "$scan" -Fo scan_cells.spv
+"$compiler" "${args[@]}" -fvk-u-shift 2 0 -E ScanBlockSums "$scan" -Fo scan_blocks.spv
+"$compiler" "${args[@]}" -fvk-u-shift 2 0 -E ScatterOffsets "$scan" -Fo scan_scatter.spv
 compact="$hlsl/UnifiedFieldMeshCompactCS.hlsl"
 "$compiler" "${args[@]}" -fvk-u-shift 5 0 -E ValidateCompaction "$compact" -Fo validate_compact.spv
 "$compiler" "${args[@]}" -fvk-u-shift 5 0 -E CompactMesh "$compact" -Fo compact.spv
@@ -397,7 +401,129 @@ bool Tail(const Buffer& b, VkDeviceSize byteOffset) {
     const auto* bytes = static_cast<const unsigned char*>(b.data);
     return std::all_of(bytes + byteOffset, bytes + b.size, [](unsigned char c) { return c == 0xcc; });
 }
-void Compact(Harness& h, uint32_t cells, uint32_t reserved, Buffer& actual,
+using ScanStatus = std::array<uint32_t, 5>;
+
+class UniformScan
+{
+    Harness& h;
+    const VkPipeline cellsPipeline, blocksPipeline, scatterPipeline;
+
+public:
+    static constexpr uint32_t BlockSize = 256;
+    static constexpr uint32_t MaxCells = 64u*64u*64u;
+    enum class Short { None, WorkView, LocalView, SumsView, BasesView, OutputView, StatusView };
+    struct Phases { uint32_t cells, blocks, scatter; };
+
+    explicit UniformScan(Harness& harness)
+        : h(harness), cellsPipeline(h.Compile("scan_cells.spv", "ScanCells")),
+          blocksPipeline(h.Compile("scan_blocks.spv", "ScanBlockSums")),
+          scatterPipeline(h.Compile("scan_scatter.spv", "ScatterOffsets")) {}
+    static uint32_t Tiles(uint32_t cells) { return (cells+BlockSize-1)/BlockSize; }
+    static bool Ready(const ScanStatus& status, uint32_t cells, uint32_t limit) {
+        if (cells == 0u || cells > MaxCells || limit > 12u*MaxCells)
+            return false;
+        const auto tiles = Tiles(cells);
+        return status[0]==0 && status[1]==tiles && status[2]<=std::min(limit,12u*cells) &&
+               status[3]==1 && status[4]==tiles;
+    }
+    ScanStatus Run(Buffer& work, Buffer& offsets, uint32_t cells, uint32_t limit, Phases phases,
+                   Short shortView = Short::None)
+    {
+        Buffer params, local, sums, bases, status;
+        const auto available = static_cast<uint32_t>(work.size / sizeof(Work));
+        const auto scratchCells = std::min(available, MaxCells);
+        h.Alloc(params, sizeof(U4)); *params.As<U4>() = {cells,limit,0,0};
+        h.Alloc(local, scratchCells*sizeof(uint32_t));
+        h.Alloc(sums, Tiles(scratchCells)*sizeof(uint32_t));
+        h.Alloc(bases, Tiles(scratchCells)*sizeof(uint32_t));
+        h.Alloc(status, sizeof(ScanStatus));
+        // Do not rely on a cleared scratch buffer or stale scan records.
+        Harness::Fill(local, 0xcc); Harness::Fill(sums, 0xcc); Harness::Fill(bases, 0xcc);
+        Harness::Fill(offsets, 0xcc);
+        h.Bind(0,params);
+        h.Bind(1,work,shortView==Short::WorkView ? (cells-1)*sizeof(Work) : VK_WHOLE_SIZE);
+        h.Bind(2,local,shortView==Short::LocalView ? (cells-1)*sizeof(uint32_t) : VK_WHOLE_SIZE);
+        h.Bind(3,sums,shortView==Short::SumsView ? (Tiles(cells)-1)*sizeof(uint32_t) : VK_WHOLE_SIZE);
+        h.Bind(4,bases,shortView==Short::BasesView ? (Tiles(cells)-1)*sizeof(uint32_t) : VK_WHOLE_SIZE);
+        h.Bind(5,offsets,shortView==Short::OutputView ? (cells-1)*sizeof(uint32_t) : VK_WHOLE_SIZE);
+        h.Bind(6,status,shortView==Short::StatusView ? sizeof(ScanStatus)-sizeof(uint32_t) : VK_WHOLE_SIZE);
+        h.Dispatch({{cellsPipeline, phases.cells}, {blocksPipeline, phases.blocks}, {scatterPipeline, phases.scatter}});
+        return *status.As<ScanStatus>();
+    }
+    uint32_t Scan(Buffer& work, Buffer& offsets, uint32_t cells, uint32_t limit) {
+        const auto blocks = Tiles(cells);
+        const auto status = Run(work, offsets, cells, limit, {blocks+1, 2, blocks+1});
+        Require(Ready(status,cells,limit), "Scan did not publish its exclusive prefix and total");
+        Require(Tail(offsets,cells*sizeof(uint32_t)), "Scan wrote the output padding");
+        return status[2];
+    }
+};
+
+void VerifyUniformScan(Harness& h, UniformScan& scan)
+{
+    const uint32_t lengths[]{1,2,255,256,257,511,512,513,4097,65535,65536,65537,262143,262144};
+    uint64_t compared = 0;
+    for (const auto cells : lengths)
+    {
+        Buffer work, offsets;
+        h.Alloc(work, cells*sizeof(Work)); h.Alloc(offsets,(cells+3)*sizeof(uint32_t));
+        uint32_t expected = 0;
+        for (uint32_t i=0; i<cells; ++i)
+        {
+            const auto count = cells == 1 ? 0 : cells == 262144 ? 12 : ((i*9u)^(i>>4))%13;
+            work.As<Work>()[i] = {count,0};
+            expected += count;
+        }
+        Require(scan.Scan(work,offsets,cells,expected)==expected, "Scan runtime total differs from serial reference");
+        uint32_t prefix = 0;
+        for (uint32_t i=0; i<cells; ++i) {
+            Require(offsets.As<uint32_t>()[i] == prefix, "Scan failed to produce an exclusive, stable offset");
+            prefix += work.As<Work>()[i][0];
+        }
+        compared += cells;
+    }
+    constexpr uint32_t cells = 513;
+    constexpr uint32_t total = 6*cells;
+    Buffer work, offsets;
+    h.Alloc(work,cells*sizeof(Work)); h.Alloc(offsets,(cells+3)*sizeof(uint32_t));
+    std::fill_n(work.As<Work>(), cells, Work{6,0});
+    uint32_t guards = 0;
+    auto reject = [&](uint32_t count, uint32_t limit, UniformScan::Phases phases, uint32_t flags,
+                      UniformScan::Short view = UniformScan::Short::None) {
+        const auto status = scan.Run(work,offsets,count,limit,phases,view);
+        Require(status[0]==flags && status[3]==0 && status[4]==0 && Tail(offsets,0),
+                "Rejected scan touched final output or lost its diagnostic");
+        ++guards;
+    };
+    constexpr UniformScan::Phases full{3,1,3};
+    reject(cells,total,{0,1,3},8);                     // stale scratch, no first pass
+    reject(cells,total,{2,1,3},8);                     // partial first pass
+    reject(cells,total,{3,0,3},0);                     // no global approval
+    reject(cells,total-1,full,16);                     // exceeds caller budget
+    reject(0,total,full,2);
+    reject(UniformScan::MaxCells+1,total,full,2);
+    reject(cells,0xffffffffu,full,2);
+    work.As<Work>()[511][1]=32; reject(cells,total,full,32); work.As<Work>()[511][1]=0;
+    work.As<Work>()[512][0]=13; reject(cells,total,full,4); work.As<Work>()[512][0]=6;
+    work.As<Work>()[12][0]=0xffffffffu; reject(cells,total,full,4); work.As<Work>()[12][0]=6;
+    for (auto shortView : {UniformScan::Short::WorkView, UniformScan::Short::LocalView,
+                           UniformScan::Short::SumsView, UniformScan::Short::BasesView, UniformScan::Short::OutputView})
+        reject(cells,total,full,2,shortView);
+    reject(cells,total,full,0,UniformScan::Short::StatusView);
+
+    const auto partial = scan.Run(work, offsets, cells, total, {3,1,2});
+    Require(partial==ScanStatus{0,3,total,1,2} && !UniformScan::Ready(partial,cells,total),
+            "Incomplete scatter was publishable");
+    Require(offsets.As<uint32_t>()[511] == 511*6 && Tail(offsets,512*sizeof(uint32_t)),
+            "Partial scatter touched lanes beyond its dispatched blocks");
+    const auto complete = scan.Scan(work,offsets,cells,total);
+    Require(complete==total, "Fresh full scan did not replace the partial private result");
+    std::printf("Runtime exclusive scan: %zu sizes / %llu offsets, max total %u; "
+                "%u rejected inputs kept offsets untouched and incomplete scatter was unpublishable\n",
+                std::size(lengths), static_cast<unsigned long long>(compared), 12u*UniformScan::MaxCells,guards);
+}
+
+void Compact(Harness& h, UniformScan& scan, uint32_t cells, uint32_t reserved, Buffer& actual,
              Buffer& candidateOffsets, Buffer& source) {
     Buffer params, actualOffsets, packed, status;
     h.Alloc(params, sizeof(U4));
@@ -405,12 +531,12 @@ void Compact(Harness& h, uint32_t cells, uint32_t reserved, Buffer& actual,
     h.Alloc(status, sizeof(Work));
     std::vector<Triangle> expected;
     for (uint32_t i = 0; i < cells; ++i) {
-        actualOffsets.As<uint32_t>()[i] = static_cast<uint32_t>(expected.size());
         const auto start = candidateOffsets.As<uint32_t>()[i];
         for (uint32_t j = 0; j < actual.As<Work>()[i][0]; ++j)
             expected.push_back(source.As<Triangle>()[start+j]);
     }
-    const auto total = static_cast<uint32_t>(expected.size());
+    const auto total = scan.Scan(actual,actualOffsets,cells,reserved);
+    Require(total == expected.size(), "Scan total differs from the number of actual faces");
     Require(total > 0 && total < reserved, "Compaction fixture must contain valid faces and holes");
     h.Alloc(packed, (total+3) * sizeof(Triangle));
     const U4 layout{cells,reserved,total,0};
@@ -481,7 +607,7 @@ void Compact(Harness& h, uint32_t cells, uint32_t reserved, Buffer& actual,
                 "%u rejected inputs and one valid empty output wrote zero triangles\n", reserved, total, rejected);
 }
 
-void Mesh(Harness& h) {
+void Mesh(Harness& h, UniformScan& scan) {
     // Multirow, multislice and multiworkgroup. Integer-isoradius sphere has
     // exact-zero corners and candidate holes, plus no clipping at the lattice.
     const uint32_t nx = 9, ny = 7, nz = 7, count = nx*ny*nz;
@@ -513,7 +639,7 @@ void Mesh(Harness& h) {
     h.Dispatch({{classify, groups+1}});
     Require(Tail(candidates, sizeof(Work)*count), "Classifier over-dispatch changed padding");
 
-    uint32_t reserved = 0;
+    uint32_t expectedReserved = 0;
     // Independent CPU topological reference: construct all six corner chains
     // by permutation of XYZ axes; strict positive/negative tested using normal float.
     for (uint32_t z=0; z < nz; ++z) for (uint32_t y=0; y < ny; ++y) for (uint32_t x=0; x<nx; ++x) {
@@ -528,9 +654,11 @@ void Mesh(Harness& h) {
             expected += std::min(inside, 4-inside);
         } while (std::next_permutation(axes.begin(), axes.end()));
         Require(w == Work{expected,0u}, "Classifier candidate mismatch at cell " + std::to_string(i));
-        offsets.As<uint32_t>()[i] = reserved;
-        reserved += w[0];
+        expectedReserved += w[0];
     }
+    const auto reserved = scan.Scan(candidates,offsets,count,12u*count);
+    Require(reserved == expectedReserved, "Scan reservation total differs from CPU topology");
+    h.Bind(0, params); h.Bind(1, nodes); h.Bind(2, candidates); h.Bind(3, offsets); h.Bind(5, actual); h.Bind(6,status);
     Require(reserved > 0, "Mesh fixture has no work");
     params.As<U4>()->at(3) = reserved;
     h.Alloc(triangles, sizeof(Triangle)*(reserved+sentinelSlots));
@@ -601,7 +729,7 @@ void Mesh(Harness& h) {
         Require(std::memcmp(geometry.data(),triangles.data,triangles.size)==0, "Wave and scalar output differ");
     }
 
-    Compact(h, count, reserved, actual, offsets, triangles);
+    Compact(h, scan, count, reserved, actual, offsets, triangles);
     h.Bind(0, params); h.Bind(1, nodes); h.Bind(2, candidates); h.Bind(3, offsets);
     h.Bind(4, triangles); h.Bind(5, actual); h.Bind(6,status);
 
@@ -788,7 +916,9 @@ int main() {
         Harness h;
         h.Init();
         Evaluate(h);
-        Mesh(h);
+        UniformScan scan(h);
+        VerifyUniformScan(h,scan);
+        Mesh(h,scan);
         EvaluateVolume(h);
     } catch (const std::exception& e) {
         std::fprintf(stderr, "%s\n", e.what());
