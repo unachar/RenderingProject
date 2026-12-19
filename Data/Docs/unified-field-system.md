@@ -813,3 +813,12 @@ python tools/test_unified_field_cpu.py planet_field_splat
 c++ -std=c++20 -O2 -Wall -Wextra -Werror -pedantic tools/planet_field_splat_preview.cpp -o /tmp/planet-splat-preview
 /tmp/planet-splat-preview /tmp/planet.ppm /tmp/planet.ply
 ```
+
+#### Local stone field and depth-tested draw prototype
+
+- `PlanetStoneField` builds a finite seeded catalogue (up to 16 faceted stones) at a fixed planet direction, from the same terrain elevation callback. The negative-inside union exposes protruding portions and retains the underlying terrain outside local influence. It is an authored patch, not planet-wide placement.
+- `PlanetSplatWindow` derives cell keys from the shared dyadic planet lattice. It describes a fixed-scale 27-brick neighborhood and separates retained, incoming and outgoing keys. Intra-brick camera motion does not move the field; a one-axis step keeps 18 of 27 keys. This is a portable selection/delta, not an async publisher or a seamless LOD blend.
+- `PlanetFieldSplatDraw::Pack` subtracts the camera in FP64 before packing a 32-byte record (2 MiB maximum logical upload per draw). The view matrix must not subtract the origin again. A precision or budget failure preserves the previous batch.
+- `PlanetFieldSplatVS/PS` projects actual normal-aligned discs, uses the opaque depth test and discards pixels outside the circle. The RGB output encodes a diagnostic material ID only; ordinary PBR and Gaussian resolve are not part of this pass. The DXIL and SPIR-V builds use the same HLSL. `tools/test_planet_field_splat_d32.cpp` exercises same-target reverse-Z rendering with an independently rasterized Earth relief mesh and foreground obstruction. These shaders are not registered in the default DX12 scene or editor.
+
+Cloud regression: three translated 97×65 views rasterized 142 actual extracted stone discs. The opaque obstruction was unchanged on all 2,898 covered pixels (including 687 where a stone disc would otherwise be in view); all 14,642 fallback terrain pixels retained their original color and depth. Non-ambiguous color matched an independent ray/plane oracle, with maximum raw reverse-Z D32 difference 5.79e-8. The oracle excludes 134 samples near disc silhouettes, not obstruction/fallback checks. These are three snapshots, not a temporal flicker, high-resolution, PBR or GPU performance test.
