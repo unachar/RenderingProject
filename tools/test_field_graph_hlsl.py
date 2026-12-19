@@ -1,8 +1,10 @@
 """Compile real C++-generated field shader code and compare it to CPU FieldGraph.
 
 DXC=/path/to/dxc python3 tools/test_field_graph_hlsl.py
+Set SLANGC=/path/to/slangc to also check generated includes and module imports
+with Slang (warnings as errors, SPIR-V 1.5).
 Uses actual optimized DXIL outputs for literal queries and compiles a shader
-with dynamic position loads. It does not execute a Direct3D or Slang renderer.
+with dynamic position loads. It does not execute the emitted shaders.
 """
 import math
 import os
@@ -15,11 +17,45 @@ import tempfile
 from test_unified_field_hlsl import ROOT, HLSL, UAV_STORE, run
 
 
+def check_slang(slangc, build):
+    wrapper = build / "generated_entry.slang"
+    entry = r"""
+[[vk::binding(0, 0)]] StructuredBuffer<float4> Query;
+[[vk::binding(1, 0)]] RWStructuredBuffer<UnifiedFieldSample> Result;
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void EvaluateGeneratedSlang(uint i : SV_DispatchThreadID)
+{
+    Result[i] = UnifiedFieldGeneratedEvaluate(Query[i].xyz);
+}
+"""
+    for graph in range(10):
+        module = build / f"generated_{graph}.slang"
+        module.write_bytes((build / f"graph_{graph}.hlsli").read_bytes())
+        for mode, preamble in (("include", f'#include "graph_{graph}.hlsli"'),
+                               ("import", f"import generated_{graph};")):
+            wrapper.write_text(preamble + "\n" + entry, encoding="utf-8")
+            artifact = build / f"generated_{graph}_{mode}.spv"
+            run([slangc, wrapper, "-target", "spirv", "-profile", "spirv_1_5", "-stage", "compute",
+                 "-entry", "EvaluateGeneratedSlang", "-emit-spirv-directly", "-fvk-use-entrypoint-name",
+                 "-O2", "-warnings-as-errors", "all", "-I", HLSL, "-o", artifact], build)
+            blob = artifact.read_bytes()
+            if len(blob) < 20 or len(blob) % 4 or struct.unpack_from("<2I", blob) != (0x07230203, 0x00010500):
+                raise RuntimeError(f"Invalid SPIR-V 1.5 for generated graph {graph} ({mode})")
+    print("FieldGraph Slang: 10 generated graphs, 20 warning-free SPIR-V 1.5 compiles (include and import).")
+
+
 def main():
     dxc = shutil.which(os.environ.get("DXC", "dxc"))
     if not dxc:
         raise SystemExit("Microsoft DXC not found; supply DXC=/path/to/dxc.")
     dxc = str(Path(dxc).resolve())
+    slangc = None
+    if os.environ.get("SLANGC"):
+        slangc = shutil.which(os.environ["SLANGC"])
+        if not slangc:
+            raise SystemExit("Requested Slang compiler not found; supply SLANGC=/path/to/slangc.")
+        slangc = str(Path(slangc).resolve())
     cxx = shlex.split(os.environ.get("CXX", "c++"))
     with tempfile.TemporaryDirectory(prefix="field-graph-codegen-") as temp:
         build = Path(temp)
@@ -31,6 +67,8 @@ def main():
             groups.setdefault(int(graph), {})[int(i)] = ((x, y, z), float(value), tuple(map(int, (material, kind, quality))))
         if len(groups) != 10 or len(refs) != 90:
             raise RuntimeError("Unexpected number of CPU oracle records")
+        if slangc:
+            check_slang(slangc, build)
         common = [dxc, "-T", "cs_6_0", "-O3", "-WX", "-Ges", "-I", HLSL]
         dynamic = build / "dynamic.hlsl"
         dynamic.write_text(r"""

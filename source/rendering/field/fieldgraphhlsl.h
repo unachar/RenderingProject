@@ -166,7 +166,7 @@ namespace UnifiedField::FieldGraph::Hlsl
                 std::string text;
                 text.reserve(256 + 424 * nodes.size());
                 text += "// Generated from verified FieldGraph slots; one program per translation unit.\n"
-                        "#include \"UnifiedFieldEvaluation.hlsli\"\n\n"
+                        "#include \"UnifiedFieldOps.hlsli\"\n\n"
                         "UnifiedFieldSample UnifiedFieldGeneratedEvaluate(float3 fieldPosition)\n"
                         "{\n"
                         "    if (!UnifiedFieldFinite3(fieldPosition)) return UnifiedFieldInvalid();\n";
@@ -199,7 +199,7 @@ namespace UnifiedField::FieldGraph::Hlsl
         }
     }
 
-    // Fixed HLSL API; include UnifiedFieldEvaluation.hlsli via the shader
+    // Fixed shader API; include UnifiedFieldOps.hlsli via the shader
     // include path. The function binds no global resources. It evaluates in
     // the packed local float metric, not the CPU evaluator's double arithmetic.
     // Failure leaves caller-owned output text unchanged.

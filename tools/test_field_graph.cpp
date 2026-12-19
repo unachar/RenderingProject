@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <limits>
@@ -58,6 +59,11 @@ namespace
         std::ifstream shaderFile(path, std::ios::binary);
         assert(shaderFile);
         std::string s{std::istreambuf_iterator<char>(shaderFile), {}};
+        assert(s.find("#include \"UnifiedFieldOps.hlsli\"") != std::string::npos);
+        const auto opsPath = std::filesystem::path(path).parent_path() / "UnifiedFieldOps.hlsli";
+        std::ifstream opsFile(opsPath, std::ios::binary);
+        assert(opsFile);
+        s.append(std::istreambuf_iterator<char>(opsFile), std::istreambuf_iterator<char>());
         std::erase_if(s, [](char ch) { return ch == ' ' || ch == '\n' || ch == '\r' || ch == '\t'; });
         constexpr std::array<std::pair<std::string_view, Op>, 8> ops{{
             {"Sphere", Op::Sphere}, {"Box", Op::Box}, {"RoundedBox", Op::RoundedBox}, {"Capsule", Op::Capsule},

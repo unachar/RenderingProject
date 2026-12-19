@@ -58,7 +58,7 @@ void ValidateTextGeneration()
           "Empty graph did not reject atomically");
     Check(Graph::Compile(graph, 99, p).Succeeded() && p.Nodes().size() == 4, "Compile selected graph");
     Check(Hlsl::Generate(p,text).Succeeded(), "Valid graph code generation failed");
-    Check(text.find("#include \"UnifiedFieldEvaluation.hlsli\"") != std::string::npos &&
+    Check(text.find("#include \"UnifiedFieldOps.hlsli\"") != std::string::npos &&
           text.find("UnifiedFieldSample UnifiedFieldGeneratedEvaluate(float3 fieldPosition)") != std::string::npos,
           "Generated HLSL public ABI missing");
     Check(text.find("0x3f800001u") != std::string::npos && text.find("0xffffffffu") != std::string::npos &&
