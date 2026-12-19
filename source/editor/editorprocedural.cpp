@@ -38,7 +38,54 @@ namespace
     {
         FieldSurface::Status Status = FieldSurface::Status::InvalidGrid;
         FieldSurface::Mesh Mesh;
+        UnifiedField::PlanetNestedEarth::Focus NestedFocus{};
     };
+
+    // A map of the selected direction on the -Z cube face, not a height map.
+    // Keep only the canonical snapped key as editor state.
+    bool DrawNestedEarthFocus(UnifiedField::PlanetNestedEarth::Focus& focus)
+    {
+        namespace Nested = UnifiedField::PlanetNestedEarth;
+        constexpr Nested::Request defaults{};
+        constexpr float extent = static_cast<float>(defaults.coarseCells << defaults.levels);
+        constexpr float limit = 1.0f - 6.0f / defaults.coarseCells;
+        const auto old = focus;
+        const auto update = [&](float u, float v)
+        {
+            Nested::Focus snapped{};
+            if (Nested::SnapFocus(defaults, u, v, snapped))
+                focus = snapped;
+        };
+
+        const float side = std::clamp(ImGui::GetContentRegionAvail().x, 1.0f, ImGui::GetFontSize() * 12.0f);
+        const ImVec2 top = ImGui::GetCursorScreenPos();
+        const auto point = [&](float u, float v) -> ImVec2
+        {
+            return {top.x + (u + 1.0f) * side * 0.5f, top.y + (1.0f - v) * side * 0.5f};
+        };
+        ImGui::InvisibleButton("##NestedEarthFocusMap", {side,side});
+        if (ImGui::IsItemActive() && ImGui::IsMouseDown(ImGuiMouseButton_Left))
+        {
+            const ImVec2 mouse = ImGui::GetMousePos();
+            update(2.0f * (mouse.x - top.x) / side - 1.0f, 1.0f - 2.0f * (mouse.y - top.y) / side);
+        }
+        const float padding = std::min(3.0f, side * 0.03f);
+        ImDrawList* draw = ImGui::GetWindowDrawList();
+        draw->AddRectFilled(top, point(1, -1), ImGui::GetColorU32(ImGuiCol_FrameBg));
+        draw->AddRect(point(-limit, limit), point(limit, -limit), ImGui::GetColorU32(ImGuiCol_Border));
+        draw->AddLine(point(-limit, 0), point(limit, 0), ImGui::GetColorU32(ImGuiCol_Border));
+        draw->AddLine(point(0, limit), point(0, -limit), ImGui::GetColorU32(ImGuiCol_Border));
+        draw->AddCircleFilled(point(focus.u / extent, focus.v / extent), padding + 0.5f,
+                              ImGui::GetColorU32(ImGuiCol_SliderGrabActive));
+        ImGui::SetItemTooltip("内枠をクリックまたはドラッグして詳細地形の中心を指定します。");
+
+        float uv[]{focus.u / extent, focus.v / extent};
+        if (ImGui::SliderFloat2("詳細位置 (U, V)", uv, -limit, limit, "%.3f", ImGuiSliderFlags_AlwaysClamp))
+            update(uv[0], uv[1]);
+        if (ImGui::SmallButton("面の中央に戻す"))
+            focus = {};
+        return old.u != focus.u || old.v != focus.v;
+    }
 
     const char* FieldBakeError(FieldSurface::Status error)
     {
@@ -578,6 +625,7 @@ void ImGuiManager::DrawProceduralWindow()
             using PlanetBake = BakeModes::Planet;
             static FieldRecipes::Recipe recipe;
             static PlanetBake planetPatch = PlanetBake::Off;
+            static UnifiedField::PlanetNestedEarth::Focus nestedFocus{}, bakedNestedFocus{};
             static float placement[3]{};
             static std::future<FieldBake> job;
             static FieldSurface::Mesh baked;
@@ -623,6 +671,7 @@ void ImGuiManager::DrawProceduralWindow()
                     if (result.Status == FieldSurface::Status::Ok && !result.Mesh.indices.empty())
                     {
                         baked = std::move(result.Mesh);
+                        bakedNestedFocus = result.NestedFocus;
                         status = "表面を生成しました。位置を指定してシーンに追加できます。";
                     }
                     else
@@ -684,8 +733,14 @@ void ImGuiManager::DrawProceduralWindow()
                 ImGui::TextWrapped("全球の起伏を生成し、一面だけ細かくした閉じたメッシュを作ります。"
                                    "配置位置を中心とする半径4の縮尺模型です。動的LODや惑星大気は付きません。");
             else if (planetPatch == PlanetBake::NestedEarthGlobe)
-                ImGui::TextWrapped("−Z 面の中央だけを多段階で細分化し、周りの粗い地形とつなぎます。"
-                                   "半径4の縮尺模型です。地表の詳細は固定で、カメラには追従しません。");
+            {
+                ImGui::TextWrapped("−Z 面のどこを細かくするか選べます。右は −X、上は +Y です。"
+                                   "半径4の縮尺模型で、カメラには追従しません。");
+                ImGui::BeginDisabled(ProjectManager::IsPlaying());
+                if (DrawNestedEarthFocus(nestedFocus))
+                    status = "詳細位置を変更しました。CPUで生成して形状に反映できます。";
+                ImGui::EndDisabled();
+            }
             else if (planetPatch != PlanetBake::Off)
             {
                 ImGui::TextWrapped("同じ解像度の地形2チャンクを縮小して配置します。惑星全体やLODの切り替えは含みません。");
@@ -740,9 +795,10 @@ void ImGuiManager::DrawProceduralWindow()
                     baked = {};
                 try
                 {
-                    job = std::async(std::launch::async, [params = recipe, mode = planetPatch] {
+                    job = std::async(std::launch::async, [params = recipe, mode = planetPatch, focus = nestedFocus] {
                         FieldBake result;
-                        result.Status = BakeModes::Build(mode, params, result.Mesh);
+                        result.NestedFocus = focus;
+                        result.Status = BakeModes::Build(mode, params, result.Mesh, focus);
                         return result;
                     });
                     status = "表面を生成中です。";
@@ -793,8 +849,12 @@ void ImGuiManager::DrawProceduralWindow()
                 const bool validPosition = std::isfinite(placement[0]) && std::isfinite(placement[1]) &&
                                            std::isfinite(placement[2]);
                 const bool earthBusy = fixedEarth && job.valid();
-                ImGui::BeginDisabled(!validPosition || earthWhilePlaying || earthBusy);
-                if (ImGui::Button("シーンにメッシュを追加") && validPosition)
+                const bool staleFocus = planetPatch == PlanetBake::NestedEarthGlobe &&
+                                        (nestedFocus.u != bakedNestedFocus.u || nestedFocus.v != bakedNestedFocus.v);
+                if (staleFocus)
+                    ImGui::TextWrapped("手元にあるのは変更前の形状です。新しい位置で生成してから配置してください。");
+                ImGui::BeginDisabled(!validPosition || earthWhilePlaying || earthBusy || staleFocus);
+                if (ImGui::Button("シーンにメッシュを追加") && validPosition && !staleFocus && !earthBusy && !earthWhilePlaying)
                 {
                     status = PlaceFieldMesh(baked, BakeModes::Label(planetPatch, recipe.Shape), placement)
                                  ? "メッシュを追加しました。Ctrl+Z で取り消せます。"

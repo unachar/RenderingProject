@@ -37,7 +37,8 @@ namespace UnifiedField::FieldStudioBake
     }
 
     [[nodiscard]] inline FieldSurface::Status Build(Planet mode, const FieldRecipes::Recipe& recipe,
-                                                   FieldSurface::Mesh& output)
+                                                   FieldSurface::Mesh& output,
+                                                   PlanetNestedEarth::Focus nestedFocus = {})
     {
         switch (mode)
         {
@@ -56,7 +57,9 @@ namespace UnifiedField::FieldStudioBake
             if (mode == Planet::NestedEarthGlobe)
             {
                 PlanetNestedEarth::Result result;
-                status = PlanetNestedEarth::Build(result);
+                PlanetNestedEarth::Request request;
+                request.focus = nestedFocus;
+                status = PlanetNestedEarth::Build(result, request);
                 if (status == PlanetNestedEarth::Status::Ok)
                     mesh = std::move(result.mesh);
             }

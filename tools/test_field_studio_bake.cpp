@@ -69,6 +69,40 @@ int main()
             Require(shortest>0 && shortest<.004);
         }
     }
+    // Use the same snapped authoring packet that the editor copies into its worker.
+    namespace Nested=UnifiedField::PlanetNestedEarth;
+    const Nested::Request q;
+    Nested::Focus off{};
+    Require(Nested::SnapFocus(q,.25,-.125,off));
+    FieldSurface::Mesh centred,displaced;
+    Require(S::Build(S::Planet::NestedEarthGlobe,recipe,centred,{})==FieldSurface::Status::Ok);
+    Require(mesh.indices==centred.indices && mesh.vertices.size()==centred.vertices.size());
+    for (std::size_t i=0;i<mesh.vertices.size();++i)
+    {
+        const auto& a=mesh.vertices[i];const auto& b=centred.vertices[i];
+        Require(a.position.x==b.position.x && a.position.y==b.position.y && a.position.z==b.position.z);
+    }
+    Require(S::Build(S::Planet::NestedEarthGlobe,recipe,displaced,off)==FieldSurface::Status::Ok);
+    Require(displaced.indices.size()==mesh.indices.size() && displaced.vertices.size()==mesh.vertices.size());
+    // Low-edge-length triangles must be concentrated where requested. On the -Z
+    // face, u=x/z and v=-y/z; direction ratios survive scaling to a placeable radius of four.
+    unsigned nearTarget=0,nearOldCentre=0;
+    for (std::size_t i=0;i<displaced.indices.size();i+=3)
+    {
+        const auto a=displaced.vertices[displaced.indices[i]].position;
+        const auto b=displaced.vertices[displaced.indices[i+1]].position;
+        const auto edge=FieldSurface::detail::sub(a,b);
+        if(a.z>=0||std::hypot(edge.x,edge.y,edge.z)>.004) continue;
+        const double u=a.x/a.z,v=-a.y/a.z;
+        if(std::abs(u-.25)<.02 && std::abs(v+.125)<.02) ++nearTarget;
+        if(std::abs(u)<.02 && std::abs(v)<.02) ++nearOldCentre;
+    }
+    Require(nearTarget>0 && nearOldCentre==0);
+    // Invalid/unsnapped packets must never overwrite the last good placement.
+    const auto retained=displaced.vertices.front().position;
+    const auto retainedIndices=displaced.indices;
+    Require(S::Build(S::Planet::NestedEarthGlobe,recipe,displaced,Nested::Focus{1,0})!=FieldSurface::Status::Ok);
+    Require(displaced.indices==retainedIndices && displaced.vertices.front().position.x==retained.x);
     const auto saved=mesh.indices.size();
     Require(S::Build(static_cast<S::Planet>(9),recipe,mesh)==FieldSurface::Status::InvalidGrid && mesh.indices.size()==saved);
     std::printf("Field Studio bake routes: %u checks, all 8 modes use real geometry.\n", checks);
