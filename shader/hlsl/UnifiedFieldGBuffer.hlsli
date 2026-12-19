@@ -58,8 +58,9 @@ float3 UnifiedFieldGBufferPoint(UnifiedFieldGBufferQuery q, float t)
     return p;
 }
 
-uint UnifiedFieldTryGBuffer(UnifiedFieldGBufferQuery q,float4x4 view,float4x4 jitteredProjection,
-                           inout UnifiedFieldGBufferPayload output, inout float4 projectionOut)
+uint UnifiedFieldTryGBufferWithDepthBounds(UnifiedFieldGBufferQuery q,float4x4 view,float4x4 jitteredProjection,
+                                          inout UnifiedFieldGBufferPayload output, inout float4 projectionOut,
+                                          inout float2 depthBounds)
 {
     // Bracket refinement alone proves SOME crossing. Proximity on an exact
     // distance field is also not a proof of a ray hit. The caller must either
@@ -132,7 +133,15 @@ uint UnifiedFieldTryGBuffer(UnifiedFieldGBufferQuery q,float4x4 view,float4x4 ji
     output.shadow = q.shadow;
     output.emissionAO = float4(q.emissionSceneZ.rgb,q.materialAO.w);
     projectionOut = float4(sampleProjected,sampleProjected.z); // UV, GBuffer depth, matching SV_Depth candidate.
+    depthBounds = float2(farther,nearer);
     return UnifiedFieldGBufferWritten;
+}
+
+uint UnifiedFieldTryGBuffer(UnifiedFieldGBufferQuery q,float4x4 view,float4x4 jitteredProjection,
+                           inout UnifiedFieldGBufferPayload output, inout float4 projectionOut)
+{
+    float2 unused = 0.0f;
+    return UnifiedFieldTryGBufferWithDepthBounds(q,view,jitteredProjection,output,projectionOut,unused);
 }
 
 #endif
