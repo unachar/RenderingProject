@@ -1,10 +1,9 @@
 /*
-Fixed-function D32 raster -> GPU unfiltered depth/HDR pack -> host reads packed
-pixels and independently traces analytic reflected/refracted rays -> real water
-compute on software Vulkan. Two submissions with a host step, NOT a connected
-GPU-only runtime path. The plane dimensions and distances below are in metres.
-The existing aerial fixture is reused only for rasterization/packing; its
-already-fogged aerial result is intentionally never passed to water.
+Fixed-function reverse-Z D32/HDR raster -> exact pack -> analytic planar water
+ray queries -> actual PlanetWaterCompositeCS, all on one device in one command
+buffer. No host readback, CPU ray results, or LUT build between passes. Only
+after completion do we read back pixels and check against a double CPU oracle.
+This scene is a software-Vulkan fixture, not the engine's SSR/DXR water renderer.
 
 set -eu
 root=$PWD
@@ -22,13 +21,15 @@ sed -n '/^int main()$/q; p' "$root/tools/test_planet_aerial_d32.cpp" > water_d32
   "$root/tools/test_planet_water_d32.cpp" -l:libvulkan.so.1 -o test
 args=(-O3 -WX -Ges -Gis -I "$root/shader/hlsl")
 spv=(-spirv -fspv-target-env=vulkan1.2 -fvk-use-dx-layout -fvk-t-shift 1 0 -fvk-u-shift 4 0)
-for entry in TerrainVS TerrainPS PackRasterDepth BuildPlanetSunLut PublishPlanetSunLut DispatchPlanetAerialSurface; do
+for entry in TerrainVS TerrainPS PackRasterDepth BuildPlanetSunLut PublishPlanetSunLut DispatchPlanetAerialSurface DispatchWaterD32Queries DispatchPlanetWaterComposite; do
   target=cs_6_0
   defines=()
   case "$entry" in
     TerrainVS) target=vs_6_0; file="$root/tools/planet_aerial_depth_fixture.hlsl";;
     TerrainPS) target=ps_6_0; file="$root/tools/planet_aerial_depth_fixture.hlsl";;
     PackRasterDepth) file="$root/tools/planet_aerial_depth_fixture.hlsl"; defines=(-D PLANET_D32_PACK=1);;
+    DispatchWaterD32Queries) file="$root/tools/planet_water_d32_query_fixture.hlsl";;
+    DispatchPlanetWaterComposite) file="$root/shader/hlsl/PlanetWaterCompositeCS.hlsl";;
     DispatchPlanetAerialSurface) file="$root/shader/hlsl/UnifiedPlanetAerialSurfacePreviewCS.hlsl";;
     *) file="$root/shader/hlsl/UnifiedPlanetSunLutCS.hlsl";;
   esac
@@ -36,12 +37,14 @@ for entry in TerrainVS TerrainPS PackRasterDepth BuildPlanetSunLut PublishPlanet
     printf '%s\n' '[numthreads(8,8,1)] void PackRasterDepth(uint3 id : SV_DispatchThreadID) {}' > no_pack.hlsl
     file=no_pack.hlsl
   fi
+  if [[ "$entry" == DispatchWaterD32Queries && ${PLANET_WATER_SCREEN_SAMPLE:-0} == 1 ]]; then
+    # Negative control: plausible ray tags, but incorrect camera-ray material.
+    sed 's/float4(receiver,0.f)/float4(packed.rgb,0.f)/' "$file" > screen_sample.hlsl
+    file=screen_sample.hlsl
+  fi
   "$compiler" "${args[@]}" "${defines[@]}" -T "$target" -E "$entry" "$file" -Fo "$entry.dxil"
   "$compiler" "${args[@]}" "${defines[@]}" "${spv[@]}" -T "$target" -E "$entry" "$file" -Fo "$entry.spv"
 done
-water="$root/shader/hlsl/PlanetWaterCompositeCS.hlsl"
-"$compiler" "${args[@]}" -T cs_6_0 -E DispatchPlanetWaterComposite "$water" -Fo water.dxil
-"$compiler" "${args[@]}" "${spv[@]}" -T cs_6_0 -E DispatchPlanetWaterComposite "$water" -Fo water.spv
 ./test
 */
 
@@ -66,6 +69,65 @@ namespace WaterD32
     V Vec(const F4& a) {return {a[0],a[1],a[2]};}
     constexpr F4 Red={3.25f,.125f,.45f,1},Blue={.35f,.5f,4.75f,1};
 
+    // Additional descriptor pools and resources exist only for this derived fixture.
+    // Give each output a trailing guard but restrict the public consumer's views
+    // to real pixels, just as the engine would for suballocated ranges.
+    class WaterFrame final : public R::Raster
+    {
+        struct Camera { F4 optics; U4 extent; };
+        static_assert(sizeof(Camera)==32);
+        R::Pipeline producer,consumer;
+        R::GpuBuffer constants,queries,pixels,codes;
+        static constexpr uint8_t Guard=0xab;
+        static constexpr size_t Tail=64;
+        void ConsumePacked(const R::A::Constants& c) override
+        {
+            *constants.As<Camera>()={{c.depth[0],c.depth[1],c.depth[2],c.upTanY[3]},{Width,Height,0,0}};
+            const uint32_t groups=(Pixels+63)/64+1; // deliberate excess threads
+            ComputeFlight(producer,groups);
+            Barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                    VK_ACCESS_SHADER_WRITE_BIT,VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT);
+            ComputeFlight(consumer,groups);
+        }
+    public:
+        ~WaterFrame() override
+        {
+            if(device) vkDeviceWaitIdle(device);
+            for(auto* p:{&producer,&consumer}) Release(*p);
+            for(auto* b:{&constants,&queries,&pixels,&codes}) Release(*b);
+        }
+        void InitWater()
+        {
+            Init(2,1,6);
+            Create(constants,sizeof(Camera));
+            Create(queries,(Pixels+Tail)*sizeof(Query)); Create(pixels,(Pixels+Tail)*sizeof(Output));
+            Create(codes,(Pixels+Tail)*sizeof(uint32_t));
+            // Initial poison is NOT a query or color upload. The GPU must produce
+            // every input, including the unchanged colors of every rejected ray.
+            for(auto* b:{&queries,&pixels,&codes}) std::memset(b->data,Guard,b->size);
+            constexpr auto cs=VK_SHADER_STAGE_COMPUTE_BIT;
+            constexpr auto store=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            Layout(producer,{Slot(0,VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,cs),Slot(1,store,cs),
+                             Slot(4,store,cs),Slot(5,store,cs)});
+            Bind(producer,0,constants); Bind(producer,1,opaque); Bind(producer,4,queries); Bind(producer,5,pixels);
+            Compute(producer,"DispatchWaterD32Queries");
+            Layout(consumer,{Slot(1,store,cs),Slot(4,store,cs),Slot(5,store,cs)});
+            Bind(consumer,1,queries,Pixels*sizeof(Query)); Bind(consumer,4,pixels,Pixels*sizeof(Output));
+            Bind(consumer,5,codes,Pixels*sizeof(uint32_t)); Compute(consumer,"DispatchPlanetWaterComposite");
+        }
+        const Query* Queries() const {return queries.As<Query>();}
+        const Output* Colors() const {return pixels.As<Output>();}
+        const uint32_t* Statuses() const {return codes.As<uint32_t>();}
+        void CheckGuards() const
+        {
+            auto check=[](const R::GpuBuffer& b,size_t stride) {
+                const auto* start=b.As<uint8_t>()+Pixels*stride;
+                Require(std::all_of(start,start+Tail*stride,[](uint8_t b){return b==Guard;}),"Out-of-range water write");
+            };
+            check(queries,sizeof(Query)); check(pixels,sizeof(Output)); check(codes,sizeof(uint32_t));
+        }
+    };
+
     std::vector<R::Vertex> Geometry(const R::A::Constants& c)
     {
         // Bottom with two materials and a real hole; near, tied and uncertain
@@ -84,7 +146,7 @@ namespace WaterD32
 
     struct Counts {
         unsigned composed=0,foreground=0,exactTie=0,ambiguous=0,missing=0;
-        unsigned clearHit=0,opaqueMiss=0,wrongMaterial=0;
+        unsigned farTie=0,clearHit=0,opaqueMiss=0,wrongMaterial=0;
         double maxNaiveColorError=0,maxNaivePathError=0,maxShaderError=0;
     };
     bool Same(V a,V b) {return a.x==b.x && a.y==b.y && a.z==b.z;}
@@ -114,7 +176,7 @@ namespace WaterD32
             intended=C::Status::Occluded;
             ++n.foreground; n.exactTie+=packed[3]==.25f;
         } else if(packed[3]>=.2f) {
-            intended=C::Status::AmbiguousDepth; ++n.ambiguous;
+            intended=C::Status::AmbiguousDepth; ++n.ambiguous; n.farTie+=packed[3]==.2f;
         } else {
             // Mirror and Snell directions for this plane derived geometrically,
             // NOT via either water implementation. The camera-ray opaque RGB
@@ -168,29 +230,25 @@ namespace WaterD32
         auto c=R::A::Camera(1000,{0,0,1},{0,1,0},Width,Height);
         c.depth[0]=1.f; c.rightTanX[3]=1.f; c.upTanY[3]=.6f; // Retain nonzero jitter.
         Counts n;
-        std::vector<Sample> samples;
-        samples.reserve(Pixels);
-        {
-            R::Raster r; r.Init(); r.Build(c.key); r.Render(c,Geometry(c)); R::CheckGpuPack(r);
-            for(uint32_t y=0;y<Height;++y) for(uint32_t x=0;x<Width;++x)
-                samples.push_back(Resolve(r.Packed()[y*Width+x],R::A::Direction(c,x,y),n));
-        }
-        Require(n.foreground>200 && n.exactTie>150 && n.ambiguous>150 && n.composed>1200 &&
-                n.missing>100 && n.clearHit>20 && n.opaqueMiss>20 && n.wrongMaterial>100 &&
-                n.maxNaiveColorError>1 && n.maxNaivePathError>.1,"Insufficient optical negative controls");
-
-        Harness h; h.Init(); Buffer inputs,pixels,codes;
-        h.Alloc(inputs,Pixels*sizeof(Query)); h.Alloc(pixels,Pixels*sizeof(Output)); h.Alloc(codes,Pixels*sizeof(uint32_t));
-        for(size_t i=0;i<Pixels;++i) {
-            inputs.As<Query>()[i]=samples[i].input; pixels.As<Output>()[i]=samples[i].original;
-        }
-        Harness::Fill(codes,0xab);
-        h.Bind(1,inputs); h.Bind(4,pixels); h.Bind(5,codes);
-        auto p=h.Compile("water.spv","DispatchPlanetWaterComposite");
-        h.Dispatch({{p,(Pixels+63)/64+1}});
-        for(size_t i=0;i<Pixels;++i) {
-            const auto& s=samples[i]; const auto& got=pixels.As<Output>()[i];
-            Require(codes.As<uint32_t>()[i]==uint32_t(s.status),"Water GPU and CPU disagreed on D32 pixel ownership");
+        WaterFrame r; r.InitWater(); r.Render(c,Geometry(c)); // the only submission
+        R::CheckGpuPack(r); r.CheckGuards();
+        for(uint32_t y=0;y<Height;++y) for(uint32_t x=0;x<Width;++x) {
+            const size_t i=y*Width+x;
+            const auto s=Resolve(r.Packed()[i],R::A::Direction(c,x,y),n);
+            const auto& got=r.Colors()[i];
+            const auto& q=r.Queries()[i]; const auto& expected=s.input;
+            Require(q.depth==expected.depth && q.meta==expected.meta,
+                    "GPU producer assigned wrong reverse-Z interval or optical sample membership");
+            Require(r.Statuses()[i]==uint32_t(s.status),"Water GPU and CPU disagreed on D32 pixel ownership");
+            if(q.meta[1] || q.meta[2]) {
+                for(size_t ch=0;ch<3;++ch) {
+                    Require(std::abs(q.rDir[ch]-expected.rDir[ch])<2e-6 &&
+                            std::abs(q.rRgb[ch]-expected.rRgb[ch])<2e-6,"Wrong reflected ray or environment sample");
+                    Require(std::abs(q.tDir[ch]-expected.tDir[ch])<2e-6 && q.tRgb[ch]==expected.tRgb[ch],
+                            "GPU refracted receiver does not match the independent CPU ray");
+                }
+                Require(std::abs(q.sigma[3]-expected.sigma[3])<6e-6,"Wrong underwater path length in metres");
+            }
             if(s.status!=C::Status::Composed) {
                 Require(std::memcmp(&got,&s.original,sizeof(Output))==0,"Water compute overwrote preserved opaque HDR");
                 continue;
@@ -206,9 +264,12 @@ namespace WaterD32
             };
             compare(got.surface,s.expected.surfaceRadiance); compare(got.scene,s.expected.sceneRadiance);
         }
-        std::printf("Real D32 -> host ray resolution -> water compute: %u composed (%u camera-clear), "
-                    "%u foreground (%u exact ties), %u ambiguous, %u missing (%u camera-opaque); max RGB delta %.6g.\n",
-                    n.composed,n.clearHit,n.foreground,n.exactTie,n.ambiguous,n.missing,n.opaqueMiss,n.maxShaderError);
+        Require(n.foreground>200 && n.exactTie>150 && n.farTie>150 && n.ambiguous>150 && n.composed>1200 &&
+                n.missing>100 && n.clearHit>20 && n.opaqueMiss>20 && n.wrongMaterial>100 &&
+                n.maxNaiveColorError>1 && n.maxNaivePathError>.1,"Insufficient optical negative controls");
+        std::printf("Real D32 -> GPU planar ray queries -> water composite (one submission): %u composed (%u camera-clear), "
+                    "%u foreground (%u exact ties), %u ambiguous (%u far ties), %u missing (%u camera-opaque); max RGB delta %.6g.\n",
+                    n.composed,n.clearHit,n.foreground,n.exactTie,n.ambiguous,n.farTie,n.missing,n.opaqueMiss,n.maxShaderError);
         std::printf("Same-screen negative control: %u wrong materials; max blue HDR delta %.6f, path delta %.6fm.\n",
                     n.wrongMaterial,n.maxNaiveColorError,n.maxNaivePathError);
     }

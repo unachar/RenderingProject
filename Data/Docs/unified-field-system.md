@@ -663,11 +663,12 @@ or reflection. In particular do not substitute the opaque pixel under
 the water for independently resolved directional radiance. It is not
 wired to RenderGraph, OIT, or live scene color.
 
-`tools/test_planet_water_d32.cpp` exercises this mistake explicitly.
-The fixture packs a real D32 render, then resolves independent analytic
-rays on the CPU and dispatches the compositor in a separate submission.
-The wrong screen sample selects the wrong floor material in 364 pixels.
-The host step is deliberate; this is not a continuous GPU-only path.
+`tools/test_planet_water_d32.cpp` exercises this mistake with real D32
+rasterization, packing, independent analytic planar rays, and the water
+compositor on the same software Vulkan device and command buffer. The
+CPU oracle runs only after the final output is visible to the host. The
+wrong screen sample selects the wrong floor material in 364 pixels.
+The planar receiver is a test fixture, not a native scene ray service.
 
 ### Closed Earth-like globe
 
@@ -701,3 +702,43 @@ the same closed cohort and compares the software raster depth to double
 ray intersections against the uploaded triangles. Sampled coverage agreed
 on both sides of the seam. It does not measure error relative to the
 continuous terrain, or validate a live camera path through moving LODs.
+
+### Nested ground detail in one closed globe
+
+`PlanetNestedEarth` keeps coarse coverage over all six Earth faces and
+adds up to 12 dyadic levels toward the center of one chosen face. Each
+level uses a ring of coarser neighbours with canonical shared midpoints.
+There are no overlaid patches or skirts. The largest configuration is
+13,632 triangles and 1,963,008 expanded vertex bytes. The existing
+whole-face 2:1 globe stays available: it can give better quality across
+the outer part of the chosen face, where the nested version spends fewer
+vertices. **Earth-like Globe (Nested Ground Region)** places the new
+fixed-focus bake as an ordinary, uniformly scaled Field Studio mesh.
+
+Near the selected ROI the reduction in radial error is measurable against
+the continuous relief. It depends on seed, face, region and depth; the
+numbers in the test output are samples, not an error bound or a global
+quality budget. On the same indexed cohort, `PlanetRelativeMesh` can use
+tighter requested steps for near vertices than for distant ones. A vertex
+still has just one packed position for each exposure. Absent matching
+topology, reset history rather than mapping new detail onto old vertices.
+These are building blocks for a continuous route, not a runtime orbit-to-
+ground camera, floating-origin ECS integration, or proof that switching
+the focused face will be visually seamless.
+
+`test_planet_nested_earth_d32.cpp` draws the same physical-size cohort at
+75 m, 700 m and 2,500 m over the default focus using D32 in software Vulkan.
+All 4,608 sampled ground pixels had coverage. The largest read-back
+depth delta against the uploaded triangles was under 0.4 mm, and radial
+error against the evaluated relief at those sample positions was below
+2.3 cm. Those numbers only apply to these central views, not all terrain.
+
+Two CPU-only safety checks are deliberately not switches for a renderer.
+`PlanetClosedHorizon` certifies an interior radius for the exact inspected
+closed globe and the stated centre-local binary32 positions. A translated
+camera-relative packing, a different revision, alpha masking or displaced
+geometry needs its own certificate; the measured bound is not the
+sea-level radius. `PlanetNestedEarthLod` bounds the screen displacement
+of explicit corresponding triangles in a common camera frame, including
+their interiors. It refuses near clipping or unsupported arithmetic.
+It does not infer correspondence, visibility or new motion history.

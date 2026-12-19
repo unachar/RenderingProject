@@ -84,6 +84,7 @@ namespace D32Aerial
 
     class Raster
     {
+    protected:
         VkInstance instance{};
         VkPhysicalDevice physical{};
         VkDevice device{};
@@ -308,8 +309,27 @@ namespace D32Aerial
             c.imageSubresource={aspect,0,0,1}; c.imageExtent={Width,Height,1};
             vkCmdCopyImageToBuffer(cmd,img.image,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,b.buffer,1,&c);
         }
+        // Recorded synchronously in Render after the sampled-depth pack barrier.
+        // A specialized fixture may replace the aerial consumer but must use this
+        // command buffer; it must not end/submit it or read intermediate results.
+        virtual void ConsumePacked(const A::Constants&)
+        {
+            ComputeFlight(aerial,((Width+7)/8)*((Height+7)/8)+1);
+        }
+        void Release(const Pipeline& p)
+        {
+            if(p.pipeline) vkDestroyPipeline(device,p.pipeline,nullptr);
+            if(p.layout) vkDestroyPipelineLayout(device,p.layout,nullptr);
+            if(p.slots) vkDestroyDescriptorSetLayout(device,p.slots,nullptr);
+        }
+        void Release(const GpuBuffer& b)
+        {
+            if(b.data) vkUnmapMemory(device,b.memory);
+            if(b.buffer) vkDestroyBuffer(device,b.buffer,nullptr);
+            if(b.memory) vkFreeMemory(device,b.memory,nullptr);
+        }
     public:
-        ~Raster()
+        virtual ~Raster()
         {
             if(device) vkDeviceWaitIdle(device);
             if(fb) vkDestroyFramebuffer(device,fb,nullptr);
@@ -317,11 +337,7 @@ namespace D32Aerial
             if(pool) vkDestroyDescriptorPool(device,pool,nullptr);
             if(commands) vkDestroyCommandPool(device,commands,nullptr);
             for(const Pipeline* p:{&graphic,&pack,&build,&publish,&aerial})
-            {
-                if(p->pipeline) vkDestroyPipeline(device,p->pipeline,nullptr);
-                if(p->layout) vkDestroyPipelineLayout(device,p->layout,nullptr);
-                if(p->slots) vkDestroyDescriptorSetLayout(device,p->slots,nullptr);
-            }
+                Release(*p);
             for(const auto* img:{&depth,&color})
             {
                 if(img->view) vkDestroyImageView(device,img->view,nullptr);
@@ -329,15 +345,11 @@ namespace D32Aerial
                 if(img->memory) vkFreeMemory(device,img->memory,nullptr);
             }
             for(const auto* b:{&camera,&vertices,&dimensions,&opaque,&columns,&metadata,&key,&settings,&output,&depthRead,&colorRead})
-            {
-                if(b->data) vkUnmapMemory(device,b->memory);
-                if(b->buffer) vkDestroyBuffer(device,b->buffer,nullptr);
-                if(b->memory) vkFreeMemory(device,b->memory,nullptr);
-            }
+                Release(*b);
             if(device) vkDestroyDevice(device,nullptr);
             if(instance) vkDestroyInstance(instance,nullptr);
         }
-        void Init()
+        void Init(uint32_t extraSets=0,uint32_t extraUniform=0,uint32_t extraStorage=0)
         {
             auto app=Struct<VkApplicationInfo>(VK_STRUCTURE_TYPE_APPLICATION_INFO);
             app.pApplicationName="Software Vulkan D32 planetary aerial fixture"; app.apiVersion=VK_API_VERSION_1_2;
@@ -390,11 +402,11 @@ namespace D32Aerial
             ac.commandPool=commands; ac.level=VK_COMMAND_BUFFER_LEVEL_PRIMARY; ac.commandBufferCount=1;
             CALL(vkAllocateCommandBuffers(device,&ac,&cmd));
             const std::array<VkDescriptorPoolSize,3> sizes{{
-                {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,5},{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,12},
+                {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,5+extraUniform},{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,12+extraStorage},
                 {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,2}
             }};
             auto pp=Struct<VkDescriptorPoolCreateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO);
-            pp.maxSets=5; pp.poolSizeCount=uint32_t(sizes.size()); pp.pPoolSizes=sizes.data();
+            pp.maxSets=5+extraSets; pp.poolSizeCount=uint32_t(sizes.size()); pp.pPoolSizes=sizes.data();
             CALL(vkCreateDescriptorPool(device,&pp,nullptr,&pool));
             Create(depth,DepthFormat,VK_IMAGE_ASPECT_DEPTH_BIT,VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT);
             Create(color,ColorFormat,VK_IMAGE_ASPECT_COLOR_BIT,VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
@@ -462,8 +474,7 @@ namespace D32Aerial
             ComputeFlight(pack,(Width+7)/8+1,(Height+7)/8+1);
             Barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                     VK_ACCESS_SHADER_WRITE_BIT,VK_ACCESS_SHADER_READ_BIT);
-            if(extent==U4{Width,Height,0,0})
-                ComputeFlight(aerial,((Width+7)/8)*((Height+7)/8)+1);
+            if(extent==U4{Width,Height,0,0}) ConsumePacked(c);
             CopyReadback(depth,depthRead,VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,VK_IMAGE_ASPECT_DEPTH_BIT);
             CopyReadback(color,colorRead,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,VK_IMAGE_ASPECT_COLOR_BIT);
             Barrier(VK_PIPELINE_STAGE_TRANSFER_BIT|VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_HOST_BIT,
