@@ -77,6 +77,12 @@ foreach ($line in [IO.File]::ReadAllLines($Manifest)) {
         throw "DxcShader: unsupported ShaderType '$stage' for $source"
     }
     $arguments = @('-nologo', '-T', "$($stagePrefixes[$stage])_$model", '-E', $entry, '-HV', $hlslVersion, '-O3')
+    if ($fields.Count -gt 7 -and $fields[7].Trim() -ne '') {
+        if ($fields[7].Trim() -ne 'true') {
+            throw "DxcShader: StrictIEEE must be true or empty for $source"
+        }
+        $arguments += '-Gis'
+    }
     foreach ($define in $defines.Split(';')) {
         if ($define.Trim() -ne '') {
             $arguments += @('-D', $define.Trim())

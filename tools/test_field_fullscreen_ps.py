@@ -10,6 +10,7 @@ import re
 import subprocess
 import sys
 import tempfile
+from xml.etree import ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[1]
 SHADERS = ROOT / "shader/hlsl"
@@ -22,6 +23,18 @@ def compile_shader(stage, src, result, *extra):
 
 
 def run(also_vulkan):
+    n = {"m": "http://schemas.microsoft.com/developer/msbuild/2003"}
+    project = ET.parse(ROOT / "DirectX12.vcxproj")
+    p = "UnifiedFieldSphereGBufferPS.hlsl"
+    declared = [entry for entry in project.findall("./m:ItemGroup/m:DxcShader", n)
+                if entry.attrib["Include"].split("\\")[-1] == p]
+    assert len(declared) == 1
+    assert declared[0].findtext("m:ShaderType", namespaces=n) == "Pixel"
+    assert declared[0].findtext("m:StrictIEEE", namespaces=n) == "true"
+    assert declared[0].findtext("m:OutputName", namespaces=n) == "UnifiedFieldSphereGBufferPS.main"
+    targets = (ROOT / "config/msbuild/DxcProjectShaders.targets").read_text(encoding="utf-8-sig")
+    runner = (ROOT / "tools/compile_project_shaders.ps1").read_text(encoding="utf-8-sig")
+    assert "|%(OutputName)|%(StrictIEEE)" in targets and "$arguments += '-Gis'" in runner
     with tempfile.TemporaryDirectory(prefix="field-fullscreen-ps-") as tmp:
         work = Path(tmp)
         v, p = "postProcessVS.hlsl", "UnifiedFieldSphereGBufferPS.hlsl"
