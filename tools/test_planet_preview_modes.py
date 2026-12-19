@@ -60,7 +60,16 @@ struct TransformComponent {Vec3f Position{},WorldMatrix{};};
 struct MeshComponent {ComPtr<ID3D12Resource> VertexBuffer;shared_ptr<StaticMeshData> NaniteMesh;};
 enum class MaterialMode { Manual };
 enum class ShaderClass { PBR };
-struct MaterialComponent {MaterialMode ShaderClassMode{}; enum ShaderClass ShaderClass{};bool UseTexture=false;};
+using AssetHandle=std::uint64_t;
+enum class MaterialSurface {Opaque,Masked,Transparent};
+struct FakeRuntime {
+    bool Missing=false;
+    std::string Error;
+    struct {MaterialSurface Surface=MaterialSurface::Opaque;bool DepthWrite=true;unsigned ToonShading=0;float Transmission=0;}
+        BoundData;
+};
+struct MaterialComponent {MaterialMode ShaderClassMode{}; enum ShaderClass ShaderClass{};bool UseTexture=false;
+    AssetHandle material=0;};
 struct TerrainChunkComponent {};
 struct CameraComponent {float Fov=1.0472f,NearClip=0.1f,OrthographicHeight=10;bool IsOrthographic=false;};
 struct Slot {
@@ -159,6 +168,25 @@ struct PrimitiveGeometry {
         const auto p=slots[id].tr.WorldMatrix;
         const auto q=vertices.front().Pos;
         slots[id].firstWorldVertex={p.x+q.x,p.y+q.y,p.z+q.z};
+        return true;
+    }
+};
+
+static FakeRuntime previewMaterial;
+static bool hasPreviewMaterial=true;
+static unsigned materialAssignments=0;
+struct MaterialManager
+{
+    static const FakeRuntime* FindRuntime(AssetHandle handle)
+    {
+        CHECK(handle==0xcba1f764e598720dULL);
+        return hasPreviewMaterial ? &previewMaterial : nullptr;
+    }
+    static bool Assign(EntityID entity,size_t slot,AssetHandle handle)
+    {
+        CHECK(slot==0 && handle==0xcba1f764e598720dULL && slots[entity].terrain && slots[entity].mesh.VertexBuffer);
+        slots[entity].mat.material=handle;
+        ++materialAssignments;
         return true;
     }
 };
@@ -319,6 +347,7 @@ static void SurfaceWindowSequence()
     CHECK(uploads==uploadsBefore+1 && !Registry::IsCurrent(old));
     CHECK(g_LivePlanet.Coordinator.Displayed()->revision==wanted && slots[far.Id].terrain);
     CHECK(!slots[far.Id].mesh.NaniteMesh->lods); // Does not use a second mesh LOD.
+    CHECK(materialAssignments==1 && slots[far.Id].mat.material==0xcba1f764e598720dULL);
     CHECK(slots[far.Id].tr.Position.z>1500 && slots[far.Id].tr.Position.z<1600);
     CHECK(slots[far.Id].tr.Position.x==0 && slots[far.Id].tr.Position.y==earthCentre);
     CHECK(slots[far.Id].tr.WorldMatrix.z==slots[far.Id].tr.Position.z);
@@ -330,6 +359,7 @@ static void SurfaceWindowSequence()
     CHECK(oldMesh.expired());
 
     // Descending toward the same planet locality selects the fine cohort.
+    previewMaterial.BoundData.Surface=MaterialSurface::Transparent;
     slots[1].tr.Position={7,earthCentre,1558};
     UpdateLivePlanet();
     CHECK(Registry::IsCurrent(far) && uploads==uploadsBefore+1);
@@ -338,6 +368,8 @@ static void SurfaceWindowSequence()
     CHECK(g_LivePlanet.Coordinator.Displayed()->revision>wanted);
     const auto near=g_LivePlanet.Visible;
     CHECK(!Registry::IsCurrent(far) && Registry::IsCurrent(near) && slots[near.Id].tr.Position.z>1500);
+    CHECK(materialAssignments==1 && slots[near.Id].mat.material==0);
+    previewMaterial.BoundData.Surface=MaterialSurface::Opaque;
 
     // Do not pretend perspective SSE works for the orthographic camera.
     fakeCamera.IsOrthographic=true;

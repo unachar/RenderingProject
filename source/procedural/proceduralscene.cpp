@@ -174,6 +174,7 @@ namespace
     using PlanetPreviewMode = ProceduralScene::PlanetPreviewMode;
     using LivePlanetTarget = std::variant<PlanetLive::Window, PlanetFocus::Key, PlanetCohort::Key>;
     constexpr float kAsteroidPreviewHeight = 2.5f;
+    constexpr AssetHandle kPlanetSurfaceMaterial = 0xcba1f764e598720dULL;
 
     // One fixed coordinate mapping for this opt-in preview, for every view.
     // +Y mean sea level is editor y=0; nothing re-centres as the camera moves.
@@ -464,7 +465,20 @@ namespace
             material.ShaderClass = ShaderClass::PBR;
             material.UseTexture = false;
             if (PrimitiveGeometry::UploadVertices(object.GetID(), prepared.Vertices, prepared.Prebuilt))
+            {
+                // Reuse a startup-loaded opaque PBR asset only for the planet
+                // cohort. Do not load from disk or block a terrain replacement
+                // on asset or graph availability. The regular PBR stays valid.
+                if (prepared.CohortOrigin)
+                {
+                    const auto* runtime = MaterialManager::FindRuntime(kPlanetSurfaceMaterial);
+                    if (runtime && !runtime->Missing && runtime->Error.empty() &&
+                        runtime->BoundData.Surface == MaterialSurface::Opaque && runtime->BoundData.DepthWrite &&
+                        runtime->BoundData.ToonShading == 0 && runtime->BoundData.Transmission == 0.0f)
+                        (void)MaterialManager::Assign(object.GetID(), 0, kPlanetSurfaceMaterial);
+                }
                 return Registry::GetEntityRef(object.GetID());
+            }
         }
         catch (const std::exception& e)
         {
