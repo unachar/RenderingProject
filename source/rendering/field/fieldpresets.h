@@ -3,13 +3,14 @@
 #include "fieldcore.h"
 #include "fieldshapes.h"
 #include "fieldsurface.h"
+#include "../../procedural/noise.h"
 
 #include <limits>
 
 namespace FieldPresets
 {
     // Keep the existing IDs stable; append new presets before Count.
-    enum class Preset { RoundedArch = 0, CarvedRock = 1, OrganicRing = 2, ProceduralCave, FloatingIsland, Count };
+    enum class Preset { RoundedArch = 0, CarvedRock = 1, OrganicRing = 2, ProceduralCave, FloatingIsland, WeatheredRock, Count };
 
     inline constexpr double MinX = -3.5, MaxX = 3.5;
     inline constexpr double MinY = -1.6, MaxY = 3.6;
@@ -24,6 +25,7 @@ namespace FieldPresets
         case Preset::OrganicRing: return "Organic Ring";
         case Preset::ProceduralCave: return "Procedural Cave";
         case Preset::FloatingIsland: return "Floating Island";
+        case Preset::WeatheredRock: return "Weathered Rock Formation";
         default: return "";
         }
     }
@@ -90,6 +92,40 @@ namespace FieldPresets
             // The strip facing negative Z has a concave, roofed notch.
             const auto undercut = Capsule(p, {0.94, -0.48, -1.88}, {0.16, 0.04, -0.30}, 0.62);
             return SmoothDifference(body, undercut, 0.13);
+        }
+        case Preset::WeatheredRock:
+        {
+            const Vec3 q{(p.x - .12) / 1.61, (p.y - .91) / 1.39, (p.z + .18) / 1.19};
+            const double r = std::hypot(q.x, q.y, q.z);
+            if (!std::isfinite(r))
+                return {};
+            // Near the origin, fade the directional term out before the
+            // normalisation becomes singular. All noise runs on the unit sphere.
+            if (r <= .35)
+                return Sample::Implicit(r - 1.0);
+            const Vec3 d{q.x / r, q.y / r, q.z / r};
+            ProcStudio::NoiseParams broad;
+            broad.Seed = 0x58021741u;
+            broad.Frequency = 2.35f;
+            broad.Octaves = 3;
+            broad.Fractal = ProcStudio::FractalType::FBm;
+            const double variation = ProcStudio::FractalNoise(broad, static_cast<float>(d.x),
+                static_cast<float>(d.y), static_cast<float>(d.z), false);
+            ProcStudio::NoiseParams grooves = broad;
+            grooves.Seed = 0x2ca3fa09u;
+            grooves.Frequency = 3.1f;
+            grooves.Octaves = 2;
+            grooves.Fractal = ProcStudio::FractalType::Ridged;
+            const double ridge = ProcStudio::FractalNoise(grooves, static_cast<float>(d.x + .22*d.y),
+                static_cast<float>(d.y * .40), static_cast<float>(d.z), false);
+            const double lamination = .5 + .5 * std::sin(12.0*(d.y + .18*d.x - .13*d.z) + 3.0*variation);
+            const double runnel = 1.0 - std::clamp(ridge, 0.0, 1.0);
+            const double taper = std::clamp((r - .35) / .24, 0.0, 1.0);
+            const double boundary = 1.035 + .32*(variation - .5) + .07*(lamination - .5)
+                                  - .18*runnel*runnel + .09*d.x*d.y - .055*d.z*d.z;
+            // Art-directed weathering (layers and runnels), not erosion or an
+            // exact distance field. Do not use it as a sphere-tracing step size.
+            return Sample::Implicit(r - 1.0 - taper*taper*(3.0 - 2.0*taper)*(boundary - 1.0));
         }
         default:
             return Sphere(p, {}, -1.0);

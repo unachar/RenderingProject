@@ -485,3 +485,10 @@ the direct route against the cached route, and compares representative rays
 against the double-precision CPU reference. These are software Vulkan checks,
 not DX12 timings. Terrain stops rays at the reference sphere only; there is
 no terrain color, scene depth, cloud compositing or native runtime hook.
+
+**Weathered Rock Formation** is a regular, editable Field Studio recipe.
+Procedural Studio noise and a tilted layer pattern shape a closed solid
+with vertical runnels. The recipe can be saved/loaded and baked through the
+same placement paths as the cave and floating island. Its evaluator is a
+signed implicit field, not a certified distance. The appearance is
+procedural weathering; no erosion simulation runs for this rock recipe.

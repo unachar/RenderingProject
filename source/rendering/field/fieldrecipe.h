@@ -46,6 +46,7 @@ namespace FieldRecipes
         case Preset::OrganicRing: return "organic_ring";
         case Preset::ProceduralCave: return "procedural_cave";
         case Preset::FloatingIsland: return "floating_island";
+        case Preset::WeatheredRock: return "weathered_rock";
         default: return {};
         }
     }

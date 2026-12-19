@@ -134,7 +134,22 @@ int main()
 
     assert(FieldRecipes::Slug(Preset::ProceduralCave) == "procedural_cave");
     assert(FieldRecipes::Slug(Preset::FloatingIsland) == "floating_island");
-    for (const auto preset : {Preset::ProceduralCave, Preset::FloatingIsland})
+    assert(FieldRecipes::Slug(Preset::WeatheredRock) == "weathered_rock");
+    const auto rock = FieldPresets::Evaluate(Preset::WeatheredRock, {0.12, 0.91, -0.18});
+    assert(rock.IsValid() && rock.value < -.7 && rock.quality == UnifiedField::DistanceQuality::None);
+    assert(!FieldPresets::Evaluate(Preset::WeatheredRock, {NAN, 0, 0}).IsValid());
+    assert(FieldPresets::Evaluate(Preset::WeatheredRock, {1e20, 0, 0}).IsValid());
+    unsigned protrusions = 0, incisions = 0;
+    for (int k = 0; k < 96; ++k)
+    {
+        const double angle = k * (2 * std::numbers::pi / 96.0);
+        const auto p = Vec3{.12 + 1.61 * std::cos(angle), .91, -.18 + 1.19 * std::sin(angle)};
+        const auto value = FieldPresets::Evaluate(Preset::WeatheredRock, p).value;
+        protrusions += value < -.04;
+        incisions += value > .04;
+    }
+    assert(protrusions > 3 && incisions > 3); // Not a uniformly enlarged primitive.
+    for (const auto preset : {Preset::ProceduralCave, Preset::FloatingIsland, Preset::WeatheredRock})
     {
         // A single shell with three portals meeting as a Y has genus 2;
         // the floating island's blind alcove does not add a handle.
