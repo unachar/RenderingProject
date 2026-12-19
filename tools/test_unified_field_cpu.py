@@ -12,7 +12,7 @@ from tempfile import TemporaryDirectory
 ROOT = Path(__file__).resolve().parents[1]
 CXX_CASES = (
     "field_core", "field_surface", "field_presets", "physical_fields", "field_shapes",
-    "field_trace", "field_grid", "field_brick_bounds", "field_volume_optics", "field_volume_ray", "field_recipe", "field_natural_presets", "field_graph",
+    "field_trace", "field_grid", "field_brick_bounds", "field_volume_optics", "field_volume_ray", "field_volume_intervals", "field_recipe", "field_natural_presets", "field_graph",
     "planet_field", "planet_field_chunks", "planet_relief", "planet_patch", "planet_patch_preview",
     "planet_patch_stream", "planet_patch_publish", "planet_patch_live", "planet_transition",
     "planet_adaptive_surface", "planet_adaptive_demo",
