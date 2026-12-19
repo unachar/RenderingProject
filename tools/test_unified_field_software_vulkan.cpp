@@ -2,9 +2,9 @@
 Optional software execution test for Unified Field HLSL, not a renderer.
 The device is required to be a Vulkan CPU device (for example Mesa Lavapipe).
 It tests real buffer-backed SPIR-V dispatches; it does not test DirectX 12,
-hardware-GPU performance, or the engine's render graph. No GPU prefix scan
-or compaction is provided here. The host prefix is used only for the test,
-and only each cell's emitted prefix is read back as geometry.
+hardware-GPU performance, or the engine's render graph. The host runs prefix
+scans only for the fixture. Compaction itself is a real shader dispatch; only
+each cell's emitted (not reserved) prefix becomes packed geometry.
 
 Linux prerequisites: Vulkan 1.2 CPU ICD + loader, Vulkan headers, Microsoft
 DXC with SPIR-V support, Python 3 and a C++17 compiler. The commands below
@@ -29,6 +29,9 @@ args=(-spirv -fspv-target-env=vulkan1.2 -fvk-use-dx-layout -fvk-t-shift 1 0 -T c
 "$compiler" "${args[@]}" -fvk-u-shift 4 0 -E ValidateReservations -D UNIFIED_FIELD_MESH_VALIDATE_WAVE_OPS=1 \
   "$hlsl/UnifiedFieldMeshEmitCS.hlsl" -Fo validate_wave.spv
 "$compiler" "${args[@]}" -fvk-u-shift 4 0 -E EmitMesh "$hlsl/UnifiedFieldMeshEmitCS.hlsl" -Fo emit.spv
+compact="$hlsl/UnifiedFieldMeshCompactCS.hlsl"
+"$compiler" "${args[@]}" -fvk-u-shift 5 0 -E ValidateCompaction "$compact" -Fo validate_compact.spv
+"$compiler" "${args[@]}" -fvk-u-shift 5 0 -E CompactMesh "$compact" -Fo compact.spv
 "${CXX:-c++}" -std=c++17 -Wall -Wextra -Werror -pedantic -O2 -I "$headers" -I "$root/source" \
   "$root/tools/test_unified_field_software_vulkan.cpp" -l:libvulkan.so.1 -o test
 ./test
@@ -390,6 +393,90 @@ bool Tail(const Buffer& b, VkDeviceSize byteOffset) {
     const auto* bytes = static_cast<const unsigned char*>(b.data);
     return std::all_of(bytes + byteOffset, bytes + b.size, [](unsigned char c) { return c == 0xcc; });
 }
+void Compact(Harness& h, uint32_t cells, uint32_t reserved, Buffer& actual,
+             Buffer& candidateOffsets, Buffer& source) {
+    Buffer params, actualOffsets, packed, status;
+    h.Alloc(params, sizeof(U4));
+    h.Alloc(actualOffsets, cells * sizeof(uint32_t));
+    h.Alloc(status, sizeof(Work));
+    std::vector<Triangle> expected;
+    for (uint32_t i = 0; i < cells; ++i) {
+        actualOffsets.As<uint32_t>()[i] = static_cast<uint32_t>(expected.size());
+        const auto start = candidateOffsets.As<uint32_t>()[i];
+        for (uint32_t j = 0; j < actual.As<Work>()[i][0]; ++j)
+            expected.push_back(source.As<Triangle>()[start+j]);
+    }
+    const auto total = static_cast<uint32_t>(expected.size());
+    Require(total > 0 && total < reserved, "Compaction fixture must contain valid faces and holes");
+    h.Alloc(packed, (total+3) * sizeof(Triangle));
+    const U4 layout{cells,reserved,total,0};
+    *params.As<U4>() = layout;
+    h.Bind(0, params); h.Bind(1, actual); h.Bind(2, candidateOffsets);
+    h.Bind(3, actualOffsets); h.Bind(4, source); h.Bind(5, packed); h.Bind(6, status);
+    const auto validate = h.Compile("validate_compact.spv", "ValidateCompaction");
+    const auto copy = h.Compile("compact.spv", "CompactMesh");
+    const uint32_t groups = (cells + 63) / 64;
+    auto run = [&](bool validateFirst, uint32_t validationGroups) {
+        Harness::Fill(packed, 0xcc);
+        Harness::Fill(status, 0);
+        // The compute-to-compute barrier in Dispatch is part of the shader
+        // contract; waiting/readback only happens after both passes finish.
+        if (validateFirst)
+            h.Dispatch({{validate,validationGroups}, {copy,groups+1}});
+        else
+            h.Dispatch({{copy,groups+1}});
+    };
+    run(true, groups);
+    Require(*status.As<Work>() == Work{0,cells}, "Compaction validation did not approve every cell");
+    Require(std::memcmp(packed.data, expected.data(), total * sizeof(Triangle)) == 0,
+            "Compaction did not copy the stable, hole-free triangle sequence");
+    Require(Tail(packed, total * sizeof(Triangle)), "Compaction changed geometry padding");
+
+    uint32_t rejected = 0;
+    auto reject = [&](bool validateFirst, uint32_t validationGroups, uint32_t expectedFlags) {
+        run(validateFirst, validationGroups);
+        Require(Tail(packed, 0), "Rejected compaction wrote packed triangles");
+        Require(status.As<Work>()->at(0) == expectedFlags && status.As<Work>()->at(1) < cells,
+                "Compaction rejected without expected status semantics");
+        ++rejected;
+    };
+    reject(false, groups, 0);      // Status was cleared but never approved.
+    reject(true, groups-1, 0);     // Flag-free but incomplete approval.
+    constexpr uint32_t reservationError = 4, layoutError = 2;
+    auto& badActualPrefix = actualOffsets.As<uint32_t>()[0];
+    ++badActualPrefix; reject(true, groups, reservationError); --badActualPrefix;
+    auto& misplacedBoundary = actualOffsets.As<uint32_t>()[cells/2];
+    ++misplacedBoundary; reject(true, groups, reservationError); --misplacedBoundary;
+    auto& badCandidatePrefix = candidateOffsets.As<uint32_t>()[1];
+    const auto savedCandidate = badCandidatePrefix;
+    badCandidatePrefix = reserved+1; reject(true, groups, reservationError); badCandidatePrefix = savedCandidate;
+    auto& failedSource = actual.As<Work>()[0][1];
+    failedSource = 1; reject(true, groups, reservationError | 1u); failedSource = 0;
+    auto& actualCount = actual.As<Work>()[cells-1][0];
+    ++actualCount; reject(true, groups, reservationError); --actualCount;
+
+    params.As<U4>()->at(2) = total-1; reject(true, groups, reservationError); *params.As<U4>() = layout;
+    h.Bind(5, packed, (total-1)*sizeof(Triangle)); reject(true, groups, layoutError); h.Bind(5,packed);
+    h.Bind(4, source, (reserved-1)*sizeof(Triangle)); reject(true, groups, layoutError); h.Bind(4,source);
+    h.Bind(3, actualOffsets, (cells-1)*sizeof(uint32_t)); reject(true, groups, layoutError); h.Bind(3,actualOffsets);
+    h.Bind(2, candidateOffsets, (cells-1)*sizeof(uint32_t)); reject(true, groups, layoutError); h.Bind(2,candidateOffsets);
+    h.Bind(1, actual, (cells-1)*sizeof(Work)); reject(true, groups, layoutError); h.Bind(1,actual);
+    h.Bind(6, status, sizeof(uint32_t)); reject(true, groups, 0); h.Bind(6,status);
+    params.As<U4>()->at(0) = 0; reject(true, groups, layoutError); *params.As<U4>() = layout;
+
+    // A genuinely empty chunk is not an error if it has a valid descriptor
+    // and nonzero cell count. It approves but publishes no geometry.
+    std::vector<Work> savedActual(actual.As<Work>(), actual.As<Work>()+cells);
+    std::fill_n(actual.As<Work>(), cells, Work{});
+    std::fill_n(actualOffsets.As<uint32_t>(), cells, 0u);
+    params.As<U4>()->at(2) = 0;
+    run(true,groups);
+    Require(*status.As<Work>() == Work{0,cells} && Tail(packed,0), "Compaction rejected empty geometry");
+    std::copy(savedActual.begin(), savedActual.end(), actual.As<Work>());
+    std::printf("Runtime compaction readback: %u reserved -> %u packed faces in stable byte order; "
+                "%u rejected inputs and one valid empty output wrote zero triangles\n", reserved, total, rejected);
+}
+
 void Mesh(Harness& h) {
     // Multirow, multislice and multiworkgroup. Integer-isoradius sphere has
     // exact-zero corners and candidate holes, plus no clipping at the lattice.
@@ -509,6 +596,10 @@ void Mesh(Harness& h) {
         Require(*status.As<Work>() == Work{0,count}, "Wave validator should approve every reservation");
         Require(std::memcmp(geometry.data(),triangles.data,triangles.size)==0, "Wave and scalar output differ");
     }
+
+    Compact(h, count, reserved, actual, offsets, triangles);
+    h.Bind(0, params); h.Bind(1, nodes); h.Bind(2, candidates); h.Bind(3, offsets);
+    h.Bind(4, triangles); h.Bind(5, actual); h.Bind(6,status);
 
     auto Reject = [&](uint32_t validation, uint32_t flag) {
         reset();
