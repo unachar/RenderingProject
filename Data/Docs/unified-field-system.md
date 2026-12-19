@@ -579,3 +579,16 @@ infer depth from an opaque image. Interface power fractions are not
 radiance transport coefficients; the caller must account for refraction
 geometry before a physically based render integration. Still not a
 scene renderer.
+
+### Drop a field graph as an ordinary mesh
+
+Dropping a `.fieldgraph` from the Asset Browser onto the Scene View
+captures the release point. A single bounded worker reads, compiles and
+bakes the recipe; the editor then uses the ordinary named mesh and Undo
+route used by Field Studio. It does not insert a live implicit surface.
+Play, a scene change (including reopening the same file), Escape, or
+application closing can revoke pending work. Failure has no fallback
+shape and does not leave an empty entity. The CPU transaction and source
+hooks are tested, but interaction and save/reload in native Windows have
+not yet run. Path checks are best effort and do not claim handle-based
+security against a concurrent filesystem rewrite.

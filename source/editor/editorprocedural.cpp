@@ -332,6 +332,46 @@ namespace FieldStudioHooks
     bool HasFocus() { return FieldGraphWindow::HasFocus(); }
 }
 
+// The preset, graph, and asset-drop paths share one mesh upload and Undo edit.
+bool ImGuiManager::PlaceFieldMesh(const FieldSurface::Mesh& mesh, const char* name, const float* position)
+{
+    if (mesh.indices.empty() || !std::isfinite(position[0]) || !std::isfinite(position[1]) ||
+        !std::isfinite(position[2]))
+        return false;
+    auto entity = World::CreateEntity();
+    if (!entity.IsValid())
+        return false;
+    bool uploaded = false;
+    try
+    {
+        entity.Add<TransformComponent>().Add<MeshComponent>().Add<MaterialComponent>().Add<NameComponent>();
+        entity.SetName(std::string(name) + " " + std::to_string(entity.GetID()));
+        auto& transform = entity.Get<TransformComponent>();
+        transform.Position = {position[0], position[1], position[2]};
+        XMStoreFloat4x4(&transform.WorldMatrix, XMMatrixTranslation(position[0], position[1], position[2]));
+        transform.IsDirty = true;
+        auto& material = entity.Get<MaterialComponent>();
+        material.ShaderClassMode = MaterialMode::Manual;
+        material.ShaderClass = ShaderClass::PBR;
+        material.UseTexture = false;
+        uploaded = FieldMeshBridge::Upload(entity.GetID(), mesh);
+    }
+    catch (const std::exception&)
+    {
+        // A failed setup or GPU allocation must not leave an entity or an Undo record.
+    }
+    if (!uploaded)
+    {
+        World::DestroyEntity(entity);
+        return false;
+    }
+    EntitySnapshot missing{};
+    missing.Entity = entity.GetID();
+    PushUndoSnapshot(missing);
+    SelectEntity(entity.GetID());
+    return true;
+}
+
 void ImGuiManager::DrawProceduralWindow()
 {
     ImGui::SetNextWindowSize(ImVec2(800.0f, 670.0f), ImGuiCond_FirstUseEver);
@@ -345,47 +385,6 @@ void ImGuiManager::DrawProceduralWindow()
     static Procedural::TerrainEditState terrainEdit;
     static char presetPath[260] = "Save/terrain.proc";
     static string status;
-    // Both the preset baker and the graph baker place standard scene meshes,
-    // using one transaction for upload, selection, and the Undo baseline.
-    const auto placeFieldMesh = [](const FieldSurface::Mesh& mesh, const char* name, const float* position)
-    {
-        if (mesh.indices.empty() || !std::isfinite(position[0]) || !std::isfinite(position[1]) ||
-            !std::isfinite(position[2]))
-            return false;
-        auto entity = World::CreateEntity();
-        if (!entity.IsValid())
-            return false;
-        bool uploaded = false;
-        try
-        {
-            entity.Add<TransformComponent>().Add<MeshComponent>().Add<MaterialComponent>().Add<NameComponent>();
-            entity.SetName(std::string(name) + " " + std::to_string(entity.GetID()));
-            auto& transform = entity.Get<TransformComponent>();
-            transform.Position = {position[0], position[1], position[2]};
-            XMStoreFloat4x4(&transform.WorldMatrix, XMMatrixTranslation(position[0], position[1], position[2]));
-            transform.IsDirty = true;
-            auto& material = entity.Get<MaterialComponent>();
-            material.ShaderClassMode = MaterialMode::Manual;
-            material.ShaderClass = ShaderClass::PBR;
-            material.UseTexture = false;
-            uploaded = FieldMeshBridge::Upload(entity.GetID(), mesh);
-        }
-        catch (const std::exception&)
-        {
-            // A failed setup or GPU allocation must not leave an entity or an Undo record.
-        }
-        if (!uploaded)
-        {
-            World::DestroyEntity(entity);
-            return false;
-        }
-        EntitySnapshot missing{};
-        missing.Entity = entity.GetID();
-        PushUndoSnapshot(missing);
-        SelectEntity(entity.GetID());
-        return true;
-    };
-
     const float statusHeight = ImGui::GetTextLineHeightWithSpacing() * 2.0f;
     if (ImGui::BeginTabBar("ProceduralTabs"))
     {
@@ -784,7 +783,7 @@ void ImGuiManager::DrawProceduralWindow()
                 ImGui::BeginDisabled(!validPosition || earthWhilePlaying || earthBusy);
                 if (ImGui::Button("シーンにメッシュを追加") && validPosition)
                 {
-                    status = placeFieldMesh(baked, BakeModes::Label(planetPatch, recipe.Shape), placement)
+                    status = PlaceFieldMesh(baked, BakeModes::Label(planetPatch, recipe.Shape), placement)
                                  ? "メッシュを追加しました。Ctrl+Z で取り消せます。"
                                  : "メッシュを追加できませんでした。シーンは変更していません。";
                 }
@@ -818,7 +817,7 @@ void ImGuiManager::DrawProceduralWindow()
                                                         L"field.hlsl", path);
                 }
             };
-            FieldGraphWindow::Draw(placeFieldMesh, !ProjectManager::IsPlaying(), files);
+            FieldGraphWindow::Draw(PlaceFieldMesh, !ProjectManager::IsPlaying(), files);
             ImGui::EndTabItem();
         }
         if (ImGui::BeginTabItem("Field Studio: ボリューム"))

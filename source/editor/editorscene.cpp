@@ -3487,6 +3487,7 @@ bool ImGuiManager::DestroySceneEntities()
     }
     // Opening or creating a scene keeps the editor camera ID, even for an empty scene.
     // Cut once after the old scene's fence succeeds, not on every restored object.
+    ++m_FieldGraphSceneEpoch;
     Camera::NotifyCut();
     EditorVisibility::Clear();
     g_TrackingHash.Active = false; // 途中の変更判定は捨てる（エンティティが入れ替わるため）

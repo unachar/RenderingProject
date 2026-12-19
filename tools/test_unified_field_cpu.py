@@ -18,7 +18,7 @@ CXX_CASES = (
     "planet_adaptive_surface", "planet_adaptive_demo", "planet_adaptive_cut", "planet_adaptive_open", "planet_adaptive_earth_window", "planet_adaptive_focus",
     "planet_erosion", "planet_patch_erosion", "planet_hydraulic", "planet_water_patch", "planet_water_optics", "planet_frame", "planet_preview_geometry", "planet_horizon", "planet_lod", "planet_material", "planet_atmosphere_frame",
 )
-PY_CASES = ("planet_history_id_reuse", "planet_preview_modes", "planet_transition_topology", "field_preview_scene_hook", "field_volume_editor_service", "field_mesh_editor_hooks")
+PY_CASES = ("planet_history_id_reuse", "planet_preview_modes", "planet_transition_topology", "field_preview_scene_hook", "field_volume_editor_service", "field_mesh_editor_hooks", "field_graph_placement_hooks")
 STUB_PREFIX = "tools/field_mesh_bridge_cpu_test"
 BRIDGE_CASE = "field_mesh_bridge"
 STUBBED = {"planet_patch_live", "planet_adaptive_demo", "planet_adaptive_focus", "planet_patch_cohort", "planet_adaptive_earth_window", "field_studio_bake", BRIDGE_CASE}
