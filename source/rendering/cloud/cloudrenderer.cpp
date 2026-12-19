@@ -2057,6 +2057,7 @@ void CloudRenderer::DrawDebugUI()
         g_Settings.RenderMode = static_cast<CloudRenderMode>(renderMode);
     }
     ImGui::EndDisabled();
+    const bool gaussianMode = g_Settings.UsesGaussianSplats(simulationSelected);
     if (simulationSelected)
     {
         ImGui::TextWrapped("物理シミュレーションの雲はレイマーチングで描画します。4D モードはノイズ雲用です。");
@@ -2065,10 +2066,12 @@ void CloudRenderer::DrawDebugUI()
             ImGui::TextWrapped("シーンの雲解像モデルが優先されています。切替は NaturalScience の Inspector でモデルをオフにしてから。");
         }
     }
-    else if (g_Settings.UsesGaussianSplats(false))
+    else if (gaussianMode)
     {
-        ImGui::TextWrapped("ワールド原点の周囲に幅 1600 の範囲で時間変化する雲を描きます。"
-                           "第 1 層の高さ・被覆率・密度を使います。追加レイヤーとカスタムノイズは使いません。");
+        ImGui::TextWrapped("ワールド原点を中心とする幅 1600 の範囲に、第 1 層の雲を描きます。"
+                           "「Layer 1」で雲の高さ・被覆率・密度とノイズを調整できます。");
+        ImGui::TextWrapped("雲と一緒に動く 3D ノイズを計算して濃淡と輪郭を作ります。"
+                           "追加レイヤーとカスタムノイズテクスチャは使いません。");
     }
     if (simulation)
     {
@@ -2096,9 +2099,14 @@ void CloudRenderer::DrawDebugUI()
                 }
                 ImGui::SliderFloat("Coverage", &layer.Coverage, 0, 1);
                 ImGui::SliderFloat("Density", &layer.Density, 0, 10);
-                ImGui::DragFloat("Base Scale", &layer.BaseScale, 0.0001f, 0.00001f, 1, "%.5f");
-                ImGui::DragFloat("Detail Scale", &layer.DetailScale, 0.0001f, 0.00001f, 4, "%.5f");
-                ImGui::SliderFloat("Detail Strength", &layer.DetailStrength, 0, 1);
+                const bool gaussianLayer = gaussianMode && index == 0;
+                ImGui::DragFloat(gaussianLayer ? "大きな模様の細かさ" : "Base Scale", &layer.BaseScale, 0.0001f, 0.00001f, 1, "%.5f");
+                ImGui::DragFloat(gaussianLayer ? "細部の細かさ" : "Detail Scale", &layer.DetailScale, 0.0001f, 0.00001f, 4, "%.5f");
+                ImGui::SliderFloat(gaussianLayer ? "ノイズの強さ" : "Detail Strength", &layer.DetailStrength, 0, 1);
+                if (gaussianLayer)
+                {
+                    ImGui::TextWrapped("強さ 0 はガウシアンのみ。値を上げると雲の縁や内側に模様が現れます。");
+                }
                 ImGui::BeginDisabled(g_Settings.LayerCount <= 1);
                 if (ImGui::Button("Remove layer"))
                 {

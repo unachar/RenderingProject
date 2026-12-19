@@ -22,5 +22,8 @@ void main(uint3 id : SV_DispatchThreadID)
     }
     float2 hit = CloudGaussianPath(camera, ray, CloudGaussianSpan(camera,ray,CloudTrace.x));
     float tau = hit.x * CloudShape.w;
-    Preview[id.x] = float4(tau < 1e-3 ? tau * (1-0.5*tau) : 1-exp(-tau), hit.x, hit.y, 0);
+    float transmission = exp(-tau);
+    float opacity = tau < 1e-3 ? tau * (1-0.5*tau) : 1-transmission;
+    // Diagnostic channels, not lit scene colour; both modes use identical projection.
+    Preview[id.x] = float4(opacity, hit.x, hit.y, transmission);
 }

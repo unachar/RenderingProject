@@ -38,7 +38,7 @@ cbuffer CloudParameters : register(b9)
     float4 CloudGaussian;    // mode, clock modulo 128 s, patch width, seed; appended at byte 464
 };
 
-#include "CloudGaussian4D.hlsli"
+#include "CloudGaussianNoiseIntegral.hlsli"
 
 bool CloudUsesGaussian()
 {
@@ -281,7 +281,7 @@ float2 CloudGaussianPath(float3 origin, float3 ray, float2 span)
     [loop] for (uint i = 0; i < CloudGaussianCount; ++i)
     {
         const CloudGaussianLobe lobe = CloudGaussianAt(i, CloudLayer, CloudShape, CloudGaussian);
-        const float2 hit = CloudGaussianLine(lobe, origin, ray, span);
+        const float2 hit = CloudGaussianNoiseLine(lobe, origin, ray, span, CloudShape, CloudGaussian);
         sum += float2(hit.x, hit.x * hit.y);
     }
     return float2(sum.x, sum.x > 0 ? clamp(sum.y / sum.x, span.x, span.y) : span.y);
@@ -412,7 +412,12 @@ float2 CloudLayerDensityPair(float3 worldPosition, CloudLayerParameters layer, u
             return 0;
         float density = 0;
         [loop] for (uint i = 0; i < CloudGaussianCount; ++i)
-            density += CloudGaussianDensity(CloudGaussianAt(i, CloudLayer, CloudShape, CloudGaussian), worldPosition);
+        {
+            const CloudGaussianLobe lobe = CloudGaussianAt(i, CloudLayer, CloudShape, CloudGaussian);
+            const float baseDensity = CloudGaussianDensity(lobe, worldPosition);
+            if (baseDensity > 0)
+                density += baseDensity * CloudGaussianNoiseFactor(lobe, worldPosition, CloudShape, CloudGaussian);
+        }
         return density.xx;
     }
     [branch] if (CloudUsesSimulation())

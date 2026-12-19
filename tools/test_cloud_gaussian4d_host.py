@@ -28,6 +28,15 @@ def test_cloud_gaussian4d_host():
     assert "buffer.Sun = PrepareSunVolume(constants)" in host
     assert "memcpy(g_Mapped + index * kConstantStride, &buffer, sizeof(buffer))" in host
     assert "sizeof(CloudBuffer) == 480" in host
+    # Only the first procedural layer exposes the hybrid controls. Simulation overrides
+    # must leave the raymarch labels in place, including before the first simulation snapshot.
+    ui = section(host, "void CloudRenderer::DrawDebugUI()", 'if (!simulation && ImGui::TreeNode("Wind"))')
+    assert "const bool gaussianMode = g_Settings.UsesGaussianSplats(simulationSelected);" in ui
+    assert "const bool gaussianLayer = gaussianMode && index == 0;" in ui
+    for label, member in (("大きな模様の細かさ", "BaseScale"), ("細部の細かさ", "DetailScale"),
+                          ("ノイズの強さ", "DetailStrength")):
+        assert 'gaussianLayer ? "' + label in line(ui, "&layer." + member)
+
     code = r'''
 #include "cloudsettings.h"
 #include "configvalue.h"
@@ -65,6 +74,7 @@ CloudBuffer frame(float deltaTime) {
     const bool simulation=UsesSimulatedClouds();
     CloudBuffer buffer{};
     Constants& constants=buffer.Medium;
+    @SHAPE@
     constants.Quality.w=simulation ? 1u : static_cast<UINT>(g_Settings.LayerCount);
     @PREPARE@
     return buffer;
@@ -94,11 +104,11 @@ int main(){
     static_assert(offsetof(CloudBuffer, Gaussian)==464 && sizeof(CloudBuffer)==480 && kConstantStride==512);
     g_Settings.LayerCount=4;
     assert(g_Settings.RenderMode==CloudRenderMode::Raymarch);
-    std::ostringstream initial; persist(&initial,"",""); assert(initial.str()=="cloud.RenderMode=0\n");
+    std::ostringstream initial; persist(&initial,"",""); assert(initial.str().starts_with("cloud.RenderMode=0\n"));
     auto off=frame(1.0f);
     assert(off.Gaussian.x==0 && off.Gaussian.y==0 && off.Gaussian.z==0 && off.Gaussian.w==0 && off.Medium.Quality.w==4);
     g_Settings.RenderMode=CloudRenderMode::GaussianSplat4D;
-    std::ostringstream saved; persist(&saved,"",""); assert(saved.str()=="cloud.RenderMode=1\n");
+    std::ostringstream saved; persist(&saved,"",""); assert(saved.str().starts_with("cloud.RenderMode=1\n"));
     loadCfg("cloud.ShapeSource=0\n"); assert(g_Settings.RenderMode==CloudRenderMode::Raymarch);
     for (const char* bad:{"2","-1","1.1","nan","1oops"}) {
         g_Settings.RenderMode=CloudRenderMode::GaussianSplat4D;
@@ -110,6 +120,18 @@ int main(){
     auto on=frame(0.25f);
     assert(allHistory(false) && on.Medium.Quality.w==1 && on.Gaussian.x==1);
     assert(on.Gaussian.y==0.25f && on.Gaussian.z==1600.0f && on.Gaussian.w==1337.0f);
+    assert(on.Medium.Shape.x==.006f && on.Medium.Shape.y==.04f && on.Medium.Shape.z==.18f);
+    g_Settings.Layer(0).BaseScale=.0125f;g_Settings.Layer(0).DetailScale=.25f;g_Settings.Layer(0).DetailStrength=.75f;
+    g_Settings.Layer(1).BaseScale=.5f;g_Settings.Layer(1).DetailScale=2;g_Settings.Layer(1).DetailStrength=.9f;
+    std::ostringstream hybrid;persist(&hybrid,"","");
+    loadCfg("cloud.BaseScale=0.5\ncloud.DetailScale=2\ncloud.DetailStrength=0");
+    auto pure=frame(0);
+    assert(pure.Gaussian.x==0 && pure.Medium.Shape.z==0);
+    g_Settings.RenderMode=CloudRenderMode::GaussianSplat4D;
+    pure=frame(0);
+    assert(pure.Gaussian.x==1 && pure.Medium.Shape.x==.5f && pure.Medium.Shape.y==2 && pure.Medium.Shape.z==0);
+    loadCfg(hybrid.str());auto mixed=frame(0);
+    assert(mixed.Gaussian.x==1 && mixed.Medium.Shape.x==.0125f && mixed.Medium.Shape.y==.25f && mixed.Medium.Shape.z==.75f);
     g_Settings.SunOpticalDepthScale=1.25f; g_Settings.ShaftSteps=96;g_Settings.MultipleScattering=.5f;
     on.Medium.Trace.z=1; on.Medium.Shape.w=.12f;
     auto sun=gaussianSun(on.Medium);
@@ -134,7 +156,7 @@ int main(){
     g_Settings.ShapeSource=CloudShapeSource::Simulation;Science::ScienceEngine::has=false;
     assert(frame(0).Gaussian.x==0);
     Science::ScienceEngine::has=true;assert(frame(0).Gaussian.x==0);
-    std::cout<<"PASS: cloud 4D ABI, round-trip, old/rejected cfg, bounded phase/seed, both cut directions, physical override and optical settings\n";
+    std::cout<<"PASS: cloud 4D ABI, round-trip, old/rejected cfg, bounded phase/seed, both cut directions, physical override, hybrid noise controls and optical settings\n";
 }
 '''
     for marker, value in {
@@ -144,7 +166,9 @@ int main(){
         "@PREPARE@": section(host, "    const bool gaussian = g_Settings.UsesGaussianSplats(simulation);",
                              "    FillTemporalConstants(constants, index, cloudWidth, cloudHeight, gaussian);"),
         "@SUN@": section(host, "        SunConstants sun{};", "        const auto direction = AtmosphereLut::"),
-        "@KEY@": line(editor, 'field("cloud.RenderMode",'),
+        "@SHAPE@": line(host, "constants.Shape = {g_Settings.BaseScale,"),
+        "@KEY@": "\n".join(line(editor, f'field("cloud.{name}",') for name in
+                          ("RenderMode", "BaseScale", "DetailScale", "DetailStrength")),
         "@RESET@": line(load, "GetSettings().RenderMode = "),
     }.items():
         code = code.replace(marker, value)
