@@ -394,3 +394,19 @@ is staged through the same single worker, upload and graphics fence path.
 A group is not persisted. It is not a whole-planet renderer, a mixed-LOD
 terrain frontier, an orbit scene transition, or a floating origin for the
 engine. Native visual checks are still required.
+
+### Optical texture export contract (runtime building block)
+
+A volume recipe can be baked to a bounded RGBA16F, X-fastest optical lattice.
+RGB is linear emitted radiance per metre and A is extinction per metre;
+these are not interchangeable with condensate density. Extinction and
+emission are independent, so an emission-only region still contributes light.
+Outside the local bounds and exactly on a boundary face the sample is vacuum.
+Node coordinates are remapped to texel centres before hardware interpolation.
+The default 32³ data occupies 256 KiB and the capped 64³ data occupies 2 MiB,
+before native alignment, buffering, or descriptors. This is a data-size
+estimate, not a measured GPU allocation.
+
+The packed HLSL sampler runs in software Vulkan and is compared against the
+CPU interpolation. The `Texture3D` variant is DXC-compiled separately. A native
+upload, froxel pass hookup, and scene entities are not enabled by this code.
