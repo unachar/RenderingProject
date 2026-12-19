@@ -185,7 +185,7 @@ bool ImGuiManager::Init(HWND hwnd, ID3D12Device* device, ID3D12CommandQueue* com
     return true;
 }
 
-namespace FieldGraphHooks
+namespace FieldStudioHooks
 {
     void Shutdown();
     bool HasFocus();
@@ -198,7 +198,7 @@ void ImGuiManager::Uninit()
     {
         EditorPreferences::SaveIfChanged();
     }
-    FieldGraphHooks::Shutdown();
+    FieldStudioHooks::Shutdown();
     NiagaraWindow::Shutdown();
     UnaCodeSpaceWindow::Shutdown();
     UnaBlueprintWindow::Shutdown();
@@ -289,7 +289,7 @@ void ImGuiManager::Update()
     }
 
     ImGuiIO& io = ImGui::GetIO();
-    const bool fieldGraphFocused = FieldGraphHooks::HasFocus();
+    const bool fieldGraphFocused = FieldStudioHooks::HasFocus();
     if (!fieldGraphFocused && !NiagaraWindow::HasFocus() && !UnaCodeSpaceWindow::HasFocus() && !UnaBlueprintWindow::HasFocus() && !io.WantTextInput && io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_Z, false))
     {
         if (io.KeyShift && MaterialEditorHasFocus())

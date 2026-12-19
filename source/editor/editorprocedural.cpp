@@ -1,6 +1,7 @@
 ﻿#include "pch.h"
 #include "editorworkspace.h"
 #include "fieldgraphwindow.h"
+#include "fieldvolumepreviewwindow.h"
 #include "dlssupscaler.h"
 #include "imguimanager.h"
 #include "proceduralscene.h"
@@ -257,9 +258,13 @@ namespace
     }
 }
 
-namespace FieldGraphHooks
+namespace FieldStudioHooks
 {
-    void Shutdown() { FieldGraphWindow::Shutdown(); }
+    void Shutdown()
+    {
+        FieldVolumePreviewWindow::Shutdown();
+        FieldGraphWindow::Shutdown();
+    }
     bool HasFocus() { return FieldGraphWindow::HasFocus(); }
 }
 
@@ -691,6 +696,11 @@ void ImGuiManager::DrawProceduralWindow()
                 }
             };
             FieldGraphWindow::Draw(placeFieldMesh, !ProjectManager::IsPlaying(), files);
+            ImGui::EndTabItem();
+        }
+        if (ImGui::BeginTabItem("Field Studio: ボリューム"))
+        {
+            FieldVolumePreviewWindow::Draw();
             ImGui::EndTabItem();
         }
         if (ImGui::BeginTabItem("動き"))

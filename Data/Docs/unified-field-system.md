@@ -304,8 +304,10 @@ For an optional Vulkan CPU-device integration test, follow the header of
 compiled HLSL evaluator and the classify/validate/emit mesh stages over real
 bound buffers and reads the results back. It rejects GPU devices deliberately
 and runs the WaveOps comparison only if the CPU implementation supports it.
-The host-built prefix is a verification fixture, not production GPU
-compaction. Passing this test does not validate DirectX 12 or RTX performance.
+The test now computes both candidate and emitted offsets in the shader
+pipeline. Its host reads the totals to set up the next fixture, but does not
+build the mesh prefix. Passing this test does not validate DirectX 12, resource
+view strides, or RTX performance.
 
 The CPU open-pair extractor verifies one planar interface between two
 independently built, adjacent mixed-LOD regions. It requires matching integer
@@ -320,8 +322,9 @@ Source and destination must be distinct resources, with a UAV barrier
 between validation and copy. Count the destination's 48 bytes per actual
 triangle in the staging budget as well as the reserved source and retired
 meshes. The optional Vulkan CPU test verifies dense output order and no
-writes for rejected ranges. Prefix scan and draw registration remain host
-integration work.
+writes for rejected ranges. Its three-pass scalar scan covers up to 262,144
+cells without WaveOps; a partial dispatch never marks its offsets publishable.
+Resource scheduling and draw registration remain engine integration work.
 
 The experimental **追従プレビュー** dropdown also supports a closed asteroid
 whose refined region follows the camera. It uses the same bounded worker,
@@ -335,3 +338,10 @@ The graph editor can export a current, successfully compiled graph with
 it does not compile or register a runtime shader in the Windows editor.
 Existing files are never overwritten, and neither an edited nor undone
 graph can export its older compiled result.
+
+
+**Field Studio: ボリューム** displays a CPU preview of the emissive Nebula
+field. The preview uses one background worker, keeps the last useful image
+visible during a new bake, and supports separate display exposure and opacity
+without reevaluating the field. It is an authoring view, not a scene volume or
+a real-time fog pass.
