@@ -7,6 +7,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <utility>
 #include <vector>
 
 namespace UnifiedField::FieldMeshBake
@@ -41,6 +42,25 @@ namespace UnifiedField::FieldMeshBake
         Source via = Source::Cpu;
         bool empty = false;
     };
+
+    namespace Detail
+    {
+        // This does not acquire or re-map GPU memory. Both attempts use the
+        // same authenticated, tightly packed result under the same limits.
+        // Bad data are never "repaired" by a retry; the service's normal CPU
+        // fallback is the only way to recover from them.
+        template<class Sample>
+        [[nodiscard]] Readback::Status DecodeCompletedReadback(const Surface::Grid& grid, Readback::PackedView packed,
+              Sample&& sample, Surface::Mesh& mesh, Readback::Limits limits)
+        {
+            Readback::IndexedStatistics indexed;
+            const auto status=Readback::DecodeIndexed(grid,packed,sample,mesh,indexed,limits);
+            if (status!=Readback::Status::LimitExceeded)
+                return status;
+            Readback::Statistics legacy;
+            return Readback::Decode(grid,packed,sample,mesh,legacy,limits);
+        }
+    }
 
     // Render-thread service. The host owns the CPU scheduler, queue, PSO
     // cache, revisions and actual scene replacement. A CPU task owns its
@@ -87,8 +107,11 @@ namespace UnifiedField::FieldMeshBake
             Surface::Mesh mesh;
         public:
             Completion()=default;
-            Completion(Completion&&)=default;
-            Completion& operator=(Completion&&)=default;
+            Completion(Completion&& other) noexcept
+                : token(std::exchange(other.token,{})),state(other.state),
+                  lattice(std::move(other.lattice)),mesh(std::move(other.mesh)) {}
+            // Assigning over an unreported result would strand its job.
+            Completion& operator=(Completion&&)=delete;
         };
 
         class Task
@@ -100,8 +123,9 @@ namespace UnifiedField::FieldMeshBake
             BakeRequest request;
             typename TailOwner::DecodeSeed packed;
         public:
-            Task(Task&&)=default;
-            Task& operator=(Task&&)=default;
+            Task(Task&& other) noexcept
+                : token(std::exchange(other.token,{})),request(std::move(other.request)),packed(std::move(other.packed)) {}
+            Task& operator=(Task&&)=delete;
             [[nodiscard]] Async::Token Id() const noexcept { return token; }
 
             [[nodiscard]] Completion Run() && noexcept
@@ -152,9 +176,9 @@ namespace UnifiedField::FieldMeshBake
                         const bool mapped=Backend::WithPacked(decodeInput.readback,static_cast<std::size_t>(decodeInput.bytes),
                             [&](const void* bytes)
                             {
-                                Readback::Statistics stats;
-                                decoded=Readback::Decode(request.grid,{bytes,static_cast<std::size_t>(decodeInput.bytes),
-                                    sizeof(FieldMeshBudget::TriangleRecord),decodeInput.triangles},sample,done.mesh,stats,
+                                decoded=Detail::DecodeCompletedReadback(request.grid,
+                                    {bytes,static_cast<std::size_t>(decodeInput.bytes),
+                                     sizeof(FieldMeshBudget::TriangleRecord),decodeInput.triangles},sample,done.mesh,
                                     {request.maxTriangles,Readback::Limits{}.maxPeakBytes});
                             });
                         if (mapped && decoded==Readback::Status::Ok)

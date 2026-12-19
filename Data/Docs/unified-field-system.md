@@ -556,8 +556,10 @@ validated lattice readback. It retains per-face fallback normals at singular
 points; the expanded triangle stream is unchanged for deterministic field
 evaluators. In the software Vulkan sphere fixture, 324 faces require 984
 CPU field probes instead of 5,832. This does not reduce the GPU readback
-payload or the expanded scene vertices, and the editor has not enabled
-this decoder by default.
+payload or the expanded scene vertices. The opt-in GPU bake uses this
+decoder after its normal fence and completion proof, with legacy decoding
+only when indexed scratch exceeds the same budget. The normal CPU bake
+and the default configuration are unchanged.
 
 **Earth Terrain (Fixed 2:1 LOD)** exposes the finite CPU window in Field
 Studio. Generate it explicitly, then place the standard scene mesh.

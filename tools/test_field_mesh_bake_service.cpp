@@ -1,10 +1,12 @@
-// c++ -std=c++20 -Isource -Itools/test_support/field_mesh_d3d12 -Wall -Wextra -Werror -pedantic tools/test_field_mesh_bake_service.cpp -o /tmp/test_field_mesh_bake_service
+// c++ -std=c++20 -pthread -Isource -Itools/test_support/field_mesh_d3d12 -Wall -Wextra -Werror -pedantic tools/test_field_mesh_bake_service.cpp -o /tmp/test_field_mesh_bake_service
 #include "rendering/field/fieldmeshbakeservice.h"
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <future>
 #include <iostream>
 #include <memory>
+#include <type_traits>
 #include <set>
 #include <vector>
 
@@ -112,6 +114,10 @@ P::NativePass P::Cache::Get(ID3D12Device* d,Pass)const noexcept{
     return enabled && cacheDevice==d ? NativePass{&root,&mockPso} : NativePass{};
 }
 using Service=F::Service<Backend>;
+static_assert(std::is_nothrow_move_constructible_v<Service::Task> &&
+              !std::is_move_assignable_v<Service::Task>);
+static_assert(std::is_nothrow_move_constructible_v<Service::Completion> &&
+              !std::is_move_assignable_v<Service::Completion>);
 F::BakeRequest Plane(std::uint64_t rev)
 {
     return {rev,{{0,0,0},{1,1,1},1,1,1},std::make_shared<const F::Evaluator>(
@@ -138,6 +144,44 @@ void RunGpu(Service& service,Backend& backend,P::Cache& cache,A::Action want,
     backend.Decay();
     CHECK(service.Completed(s.fence,true));
 }
+void ReadbackPolicy()
+{
+    namespace R=F::Readback;
+    const auto grid=Plane(1).grid;
+    std::array<B::TriangleRecord,2> raw{{
+        {{0,0,0.5f,1},{1,0,0.5f,1},{0,1,0.5f,1}},
+        {{1,0,0.5f,1},{1,1,0.5f,1},{0,1,0.5f,1}}}};
+    const R::PackedView packed{raw.data(),sizeof(raw),sizeof(B::TriangleRecord),2};
+    unsigned probes=0;
+    const auto sample=[&](FS::Vec3 p){++probes;return p.z-0.5;};
+    FS::Mesh old,trial;
+    R::Statistics stats;
+    CHECK(R::Decode(grid,packed,sample,old,stats)==R::Status::Ok && probes==36);
+    const std::uint64_t bytes=stats.peakBytes;
+    CHECK(bytes==432);
+    probes=0;
+    CHECK(F::Detail::DecodeCompletedReadback(grid,packed,sample,trial,{12,bytes})==R::Status::Ok);
+    CHECK(trial.vertices.size()==6 && trial.indices==old.indices && probes==60);
+    for (std::size_t i=0;i<old.vertices.size();++i)
+    {
+        CHECK(std::memcmp(&trial.vertices[i].position,&old.vertices[i].position,sizeof(FS::Vec3))==0);
+        CHECK(std::memcmp(&trial.vertices[i].normal,&old.vertices[i].normal,sizeof(FS::Vec3))==0);
+    }
+    probes=0;
+    FS::Mesh untouched;
+    CHECK(F::Detail::DecodeCompletedReadback(grid,packed,sample,untouched,{12,bytes-1})==R::Status::LimitExceeded);
+    CHECK(untouched.vertices.empty() && untouched.indices.empty());
+    CHECK(probes==24); // indexed probes once; legacy rejects over budget before sampling
+    probes=0;
+    const auto invalid=[&](FS::Vec3){++probes;return std::numeric_limits<double>::quiet_NaN();};
+    CHECK(F::Detail::DecodeCompletedReadback(grid,packed,invalid,trial,{})==R::Status::InvalidSample);
+    CHECK(probes==1 && trial.indices==old.indices); // no retry on field or proof errors
+    raw.back().b[3]=0;
+    probes=0;
+    CHECK(F::Detail::DecodeCompletedReadback(grid,packed,sample,trial,{})==R::Status::InvalidTriangle);
+    CHECK(probes==0 && trial.indices==old.indices);
+}
+
 void GpuHappyAndFallback()
 {
     Backend b; cacheDevice=&b.device;
@@ -151,15 +195,30 @@ void GpuHappyAndFallback()
     RunGpu(service,b,cache,A::Action::RecordEmit,{2,21},5);
     RunGpu(service,b,cache,A::Action::RecordCompact,{3,22},2);
     CHECK(b.stats.objects.size()==1 && b.stats.packed==0);
-    RunWork(service,A::Action::Decode);
+    CHECK(service.Next().action==A::Action::Decode);
+    auto task=service.TakeCpuWork();
+    CHECK(task && !service.TakeCpuWork());
+    auto ownedTask=std::move(*task);
+    // Neither a moved-from task nor a moved-from completion may
+    // consume the one accepted result of this worker.
+    CHECK(!service.CompleteCpu(std::move(*task).Run()) && b.stats.packed==0);
+    auto completion=std::move(ownedTask).Run();
+    auto ownedCompletion=std::move(completion);
+    CHECK(!service.CompleteCpu(std::move(completion)) && b.stats.packed==1);
+    CHECK(service.CompleteCpu(std::move(ownedCompletion)));
     unsigned callbacks=0;
     CHECK(service.Publish(2,[&](const F::Result&){++callbacks;return true;})==A::PublishResult::Rejected);
     CHECK(service.Publish(1,[&](const F::Result& result) {
         ++callbacks; CHECK(result.via==F::Source::Gpu && !result.empty && result.mesh.indices.size()==6);
+        CHECK(result.mesh.vertices.size()==4); // the two triangles share their common edge
+        const auto& weldedA=result.mesh.vertices[result.mesh.indices[1]];
+        CHECK(result.mesh.indices[1]==result.mesh.indices[3] && result.mesh.indices[2]==result.mesh.indices[5]);
+        CHECK(weldedA.position.x==1 && weldedA.position.y==0 && weldedA.position.z==0.5);
         CHECK(std::abs(result.mesh.vertices.front().normal.z-1)<1e-12);
         return true;
     })==A::PublishResult::Published);
     CHECK(service.Displayed().revision==1 && callbacks==1 && b.stats.objects.empty());
+    CHECK(service.Publish(1,[&](const F::Result&){++callbacks;return true;})==A::PublishResult::Rejected && callbacks==1);
     CHECK(service.Queue(Plane(2))==A::RequestResult::Accepted);
     RunWork(service,A::Action::StartSamples);
     enabled=false;
@@ -205,6 +264,31 @@ void OldAndEmpty()
     CHECK(!service.Drained() && !service.AbandonNeverSubmitted({7,43}));
     CHECK(service.AbandonNeverSubmitted({7,42}) && service.Drained() && b.stats.objects.empty());
 }
+void LateDecode()
+{
+    Backend b; cacheDevice=&b.device;
+    b.scan.total=2;
+    P::Cache cache; Service service(b);
+    CHECK(service.Queue(Plane(30))==A::RequestResult::Accepted);
+    RunWork(service,A::Action::StartSamples);
+    RunGpu(service,b,cache,A::Action::RecordClassify,{1,20},4);
+    RunGpu(service,b,cache,A::Action::RecordEmit,{2,21},5);
+    RunGpu(service,b,cache,A::Action::RecordCompact,{3,22},2);
+    auto original=service.TakeCpuWork();
+    CHECK(original && b.stats.packed==0);
+    CHECK(service.Queue(Plane(31))==A::RequestResult::Accepted && !service.TakeCpuWork());
+    // Dots retains the real host's construct-only ownership chain:
+    // optional Task -> async capture -> Completion -> checked delivery.
+    auto worker=std::async(std::launch::async,[task=std::move(*original)]() mutable {
+        return std::move(task).Run();
+    });
+    CHECK(service.CompleteCpu(worker.get()) && b.stats.packed==1 && b.stats.objects.empty());
+    unsigned unexpected=0;
+    CHECK(service.Publish(30,[&](const F::Result&){++unexpected;return true;})==A::PublishResult::Rejected);
+    CHECK(unexpected==0 && service.Displayed().revision==0 && service.Next().action==A::Action::StartSamples);
+    CHECK(service.Cancel(31) && service.Drained());
+}
+
 void ExecuteWithoutSignalAndDeviceLoss()
 {
     for (unsigned mode=0;mode<2;++mode)
@@ -235,8 +319,10 @@ void ExecuteWithoutSignalAndDeviceLoss()
 }
 int main()
 {
+    ReadbackPolicy();
     GpuHappyAndFallback();
     OldAndEmpty();
+    LateDecode();
     ExecuteWithoutSignalAndDeviceLoss();
     std::cout << "Field mesh bake service: PASS (" << checks << " checks)\n";
 }
