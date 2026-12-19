@@ -517,3 +517,25 @@ over-budget batches leave the previous result untouched. The numerical
 chord bound describes ideal per-cell interpolation, not final depth
 accuracy. Water has not been connected to a scene material, opaque terrain
 occlusion, reflection, or refraction.
+
+### Standalone aerial perspective over an opaque receiver
+
+`UnifiedPlanetAerialSurfacePreviewCS.hlsl` reconstructs the ray endpoint
+from an unjittered camera frame, the subtracted screen jitter and infinite
+reverse-Z view depth. The source must be **unfogged linear RGB** plus raw
+depth. It integrates only up to the visible receiver and applies RGB
+transmittance once. A foreground hit in vacuum keeps the supplied color;
+the opaque reference sphere hides any receiver at or behind it.
+
+The software Vulkan test uses raw depths built from independent
+double-precision triangle intersections. It tests foreground overlap,
+ground, clear sky, vacuum, malformed depths and an exact depth tie.
+Set `PLANET_AERIAL_IMAGES` to an existing writable directory to get
+a side-by-side PPM, and run:
+
+```sh
+sed -n '/^set -eu$/,/^\.\/test$/p' tools/test_planet_aerial_surface.cpp | bash
+```
+
+This does not change native scene composition, read D32 directly, or
+accept already-fogged SceneColor.
