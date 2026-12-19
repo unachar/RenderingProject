@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <limits>
 #include <new>
 #include <vector>
 
@@ -27,8 +28,8 @@ namespace UnifiedField::FieldVolumeRay
     struct CertifiedEmptyInterval
     {
         Interval range;
-        double extinctionUpperPerMetre = 0;
-        double emissionUpperPerMetre = 0;
+        double extinctionUpperPerMetre = std::numeric_limits<double>::quiet_NaN();
+        double emissionUpperPerMetre = std::numeric_limits<double>::quiet_NaN();
     };
 
     // Sorted by increasing ray distance. Intervals may touch but not overlap.

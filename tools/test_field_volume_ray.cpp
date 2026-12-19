@@ -139,7 +139,7 @@ namespace
         // Malformed certificates are rejected before any field evaluation.
         const double inf = std::numeric_limits<double>::infinity();
         const double nan = std::numeric_limits<double>::quiet_NaN();
-        const std::array<R::CertifiedEmptyInterval, 8> invalid{{
+        const std::array<R::CertifiedEmptyInterval, 9> invalid{{
             {{512.,544.}, 0., 100.},
             {{40.,55.}, .01, 0.},
             {{40.,55.}, -1., 0.},
@@ -147,7 +147,8 @@ namespace
             {{40.,inf}, 0., 0.},
             {{40.,39.}, 0., 0.},
             {{40.,40.}, 0., 0.},
-            {{-1.,2.}, 0., 0.}
+            {{-1.,2.}, 0., 0.},
+            {{40.,55.}} // Missing upper bounds cannot authorize a skip.
         }};
         const VolumeOptics::Result sentinel{7., 8., 9.};
         accelerated = sentinel;
