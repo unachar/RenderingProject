@@ -1,3 +1,7 @@
+#ifdef NDEBUG
+#error This standalone test requires assertions to be enabled.
+#endif
+
 // Portable, dependency-free regression tests for the reference extractor.
 #include "../source/rendering/field/fieldsurface.h"
 #include <cassert>

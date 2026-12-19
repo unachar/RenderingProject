@@ -1,3 +1,7 @@
+#ifdef NDEBUG
+#error This standalone test requires assertions to be enabled.
+#endif
+
 #include "rendering/field/fieldpresets.h"
 
 #include <cassert>
