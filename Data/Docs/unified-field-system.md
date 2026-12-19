@@ -185,6 +185,11 @@ a gyroid is an uncertified signed isosurface. Gyroids can be extracted, but
 their raw values must not be used as ray steps. These are C++ evaluators, not
 new presets or GPU passes.
 
+Nonuniform scale reduces the bound by the smallest scale factor. Smooth
+CSG, mixed-shape morphs and displaced samples are uncertified signed
+isosurfaces. The displacement input can come from the existing Procedural
+Studio noise evaluator; no noise implementation is duplicated here.
+
 ```sh
 c++ -std=c++17 -O2 -Wall -Wextra -Werror -pedantic -Isource \
   tools/test_field_shapes.cpp -o /tmp/field_shapes && /tmp/field_shapes

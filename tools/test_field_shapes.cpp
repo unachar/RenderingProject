@@ -86,5 +86,35 @@ int main()
                     S::CylinderY(p,center,2,1.5).value));
     }
 
+    const auto unit = [](Vec3 p) { return Sphere(p, {}, 1, 19); };
+    CHECK(Exact(S::Scale({4,0,0}, {}, {2,2,2}, unit), 2));
+    CHECK(Exact(S::Scale(point({4,0,0}), center, {2,2,2}, unit), 2));
+    const auto scaled = S::Scale({4,0,0}, {}, {2,3,4}, unit);
+    CHECK(scaled.IsValid() && scaled.value==2 && scaled.quality==DistanceQuality::Conservative);
+    CHECK(S::Scale({1,0,0}, {}, {2,3,4}, unit).value == -1);
+    CHECK(!S::Scale({}, {}, {-1,1,1}, unit).IsValid());
+    CHECK(!S::Scale({}, {}, {1,1,1}, [](Vec3){ return Sample::Density(1); }).IsValid());
+
+    const auto smooth = S::SmoothUnion(unit({1,0,0}), unit({0,1,0}), .8);
+    CHECK(smooth.IsValid() && smooth.value==-.2 && smooth.quality==DistanceQuality::None &&
+          !smooth.ExteriorStepBound(step));
+    CHECK(S::SmoothUnion(unit({2,0,0}), unit({0,4,0}), .5).value==1);
+    CHECK(S::SmoothUnion(unit({2,0,0}), unit({0,4,0}), 0).quality==DistanceQuality::Conservative);
+    CHECK(!S::SmoothUnion(unit({}), unit({}), -1).IsValid());
+    CHECK(S::SmoothIntersection(unit({1,0,0}), unit({0,1,0}), .8).value==.2);
+    CHECK(S::SmoothDifference(unit({1,0,0}), unit({0,1,0}), .8).value==.2);
+    CHECK(!S::SmoothDifference(unit({}), Sample::Density(1), .5).IsValid());
+
+    CHECK(S::IsoShell(unit({1,0,0}), .2).value==-.2);
+    CHECK(S::IsoShell(unit({0,0,0}), .2).value==.8);
+    CHECK(S::IsoShell(unit({1,0,0}), .2).quality==DistanceQuality::Conservative);
+    CHECK(S::IsoShell(Sample::SignedBound(.1), .2).quality==DistanceQuality::None);
+    CHECK(S::Morph(unit({2,0,0}), unit({3,0,0}), .5).value==1.5);
+    CHECK(S::Morph(unit({2,0,0}), unit({3,0,0}), .5).quality==DistanceQuality::None);
+    CHECK(S::Morph(unit({2,0,0}), unit({3,0,0}), 1).value==2);
+    CHECK(!S::Morph(unit({}), unit({}), n).IsValid());
+    CHECK(S::Displace(unit({1,0,0}), .25).value==.25);
+    CHECK(S::Displace(unit({1,0,0}), .25).quality==DistanceQuality::None);
+
     std::printf("Field analytic shapes: %u checks passed.\n",checks);
 }

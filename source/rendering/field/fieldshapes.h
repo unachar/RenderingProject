@@ -129,4 +129,88 @@ namespace UnifiedField::Shapes
         return Sample::Implicit(std::sin(phase.x) * std::cos(phase.y) + std::sin(phase.y) * std::cos(phase.z) +
                                 std::sin(phase.z) * std::cos(phase.x) - isoValue, material);
     }
+
+    template<class Evaluate>
+    inline Sample Scale(Vec3 p, Vec3 center, Vec3 scale, Evaluate&& evaluate)
+    {
+        if (!Detail::PositiveLength(scale.x) || !Detail::PositiveLength(scale.y) ||
+            !Detail::PositiveLength(scale.z))
+            return {};
+        const auto v = Detail::Relative(p, center);
+        const Vec3 local{v.x / scale.x, v.y / scale.y, v.z / scale.z};
+        if (!Detail::Finite(local))
+            return {};
+        auto sample = evaluate(local);
+        if (!sample.IsValid() || sample.kind != FieldKind::SignedSurface)
+            return {};
+        if (sample.quality == DistanceQuality::None)
+            return sample;
+        sample.value *= (std::min)({scale.x, scale.y, scale.z});
+        if (scale.x != scale.y || scale.x != scale.z)
+            sample.quality = DistanceQuality::Conservative;
+        return sample;
+    }
+
+    // Polynomial smooth CSG. It blends the shape, not the material IDs.
+    // Arbitrary signed samplers need not be 1-Lipschitz. An incoming lower
+    // bound alone cannot certify the altered zero set.
+    inline Sample SmoothUnion(Sample a, Sample b, double radius) noexcept
+    {
+        if (!Detail::SignedPair(a, b) || !std::isfinite(radius) || radius < 0.0)
+            return {};
+        if (radius == 0.0)
+            return Union(a, b);
+        const auto source = a.value <= b.value ? a : b;
+        const double difference = std::abs(a.value - b.value);
+        const double weight = difference >= radius ? 0.0 : 1.0 - difference / radius;
+        return Sample::Implicit(source.value - radius * (0.25 * weight * weight), source.material);
+    }
+
+    inline Sample SmoothIntersection(Sample a, Sample b, double radius) noexcept
+    {
+        a.value = -a.value;
+        b.value = -b.value;
+        auto result = SmoothUnion(a, b, radius);
+        result.value = -result.value;
+        return result;
+    }
+
+    inline Sample SmoothDifference(Sample a, Sample b, double radius) noexcept
+    {
+        b.value = -b.value;
+        return SmoothIntersection(a, b, radius);
+    }
+
+    // Thickness is measured in sample-value units. It equals a metric offset
+    // for an exact SDF (on a side where the offset exists). Only an exact SDF
+    // gives the 1-Lipschitz bound after taking abs and shifting the isovalue.
+    inline Sample IsoShell(Sample sample, double thickness) noexcept
+    {
+        if (!sample.IsValid() || sample.kind != FieldKind::SignedSurface ||
+            !std::isfinite(thickness) || thickness < 0.0)
+            return {};
+        const auto value = std::abs(sample.value) - thickness;
+        return sample.quality == DistanceQuality::Exact ? Sample::SignedBound(value, sample.material)
+                                                       : Sample::Implicit(value, sample.material);
+    }
+
+    inline Sample Morph(Sample a, Sample b, double t) noexcept
+    {
+        if (!Detail::SignedPair(a, b) || !std::isfinite(t) || t < 0.0 || t > 1.0)
+            return {};
+        if (t == 0.0)
+            return a;
+        if (t == 1.0)
+            return b;
+        return Sample::Implicit(std::fma(t, b.value, (1.0 - t) * a.value), t <= 0.5 ? a.material : b.material);
+    }
+
+    // Displacement supplied by an existing Procedural Studio noise evaluator
+    // or any other caller. No guarantee after modifying the level set.
+    inline Sample Displace(Sample sample, double displacement) noexcept
+    {
+        if (!sample.IsValid() || sample.kind != FieldKind::SignedSurface || !std::isfinite(displacement))
+            return {};
+        return displacement == 0.0 ? sample : Sample::Implicit(sample.value + displacement, sample.material);
+    }
 }
