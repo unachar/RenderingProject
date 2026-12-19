@@ -1,3 +1,5 @@
+#include "UnifiedGaussian4DTime.hlsli"
+
 // Procedural spacetime Gaussian in chunk-relative metres and epoch-relative seconds.
 // For D=diag(spatialSigma^2), a=sigmaT^2, v=velocity, the joint covariance is
 // [ D + a*v*v^T, a*v ; a*v^T, a ]. Its slice at t has covariance D and mean
@@ -45,9 +47,7 @@ GaussianSlice SliceAt(SpacetimeGaussian g, float t)
     const float z = abs(dt / st);
     if (!Finite1(z) || z >= 4.0) return empty;
 
-    // C1 taper over [3,4] sigma. The factored form remains nonnegative near 4.
-    const float q = saturate(4.0 - z);
-    const float extinction = peak * exp(-0.5 * z * z) * (q * q * (3.0 - 2.0 * q));
+    const float extinction = peak * Gaussian4DTemporalWeight(z);
     const float3 center = g.CenterRel_TimeRel.xyz + g.Velocity_SigmaT.xyz * dt;
     if (!Finite3(center) || !Finite1(extinction) || extinction <= 0) return empty;
 

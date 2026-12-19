@@ -12,7 +12,8 @@ PARAMS = """
 // As in FillSimulationConstants: a single layer, 64 units across, centred on XZ=0.
 static float4 probeLayer;
 static uint mode;
-#define CloudSimulation float4(-32, -32, 1.0/64, mode)
+#define CloudSimulation float4(-32, -32, 1.0/64, mode == 3 ? 0 : (mode == 4 ? 2 : mode))
+#define CloudGaussian float4(mode >= 3,0,64,1)
 #define CloudQuality uint4(64, 4, 0, 1)
 #define CloudLayer probeLayer
 """
@@ -66,6 +67,13 @@ def cases():
         yield eye, ray, 100, 2, layer, (0, 30)
     for empty in [(10, 50, 0, 0), (10, 50, 0, 1), (10, 50, 1, 0), (20, 20, 1, 1)]:
         yield (0, 20, 0), (1, 0, 0), 100, 2, empty, None
+    # Opt-in Gaussian bank is finite; an enabled simulation still takes precedence.
+    yield (-100, 20, 0), (1, 0, 0), 2000, 3, layer, (68, 132)
+    yield (-100, 20, 0), (1, 0, 0), 72, 3, layer, (68, 72)
+    yield (-100, 20, 0), (1, 0, 0), 68, 3, layer, None
+    yield (-100, 20, 33), (1, 0, 0), 2000, 3, layer, None
+    yield (-100, 20, 33), (1, 0, 0), 2000, 4, layer, None
+    yield (0, 0, 0), (0, 1, 0), 2000, 3, layer, (10, 50)
     for mode in (0, 1):  # procedural and tiled clouds remain unbounded horizontally
         yield (-100, 20, 200), (1, 0, 0), 2000, mode, layer, (0, 2000)
         yield (100, 0, 200), (0, 1, 0), 40, mode, layer, (10, 40)
@@ -75,7 +83,8 @@ def test_cloud_simulation_intervals():
     source = MEDIUM.read_text(encoding='utf-8')
     start = source.index('CloudLayerParameters GetCloudLayer')
     checks = list(cases())
-    lines = ['#define CLOUD_MEDIUM_NO_SCENE_LIGHTS', source[:start], PARAMS, source[start:], PROBE]
+    lines = ['#define CLOUD_MEDIUM_NO_SCENE_LIGHTS', source[:start].replace(
+        "bool CloudUsesGaussian()", PARAMS + "\nbool CloudUsesGaussian()"), source[start:], PROBE]
     for i, (p, ray, limit, mode, layer, _) in enumerate(checks):
         lines.append(f'Hits[{i}] = measure(float3{p}, float3{ray}, {limit}, {mode}, float4{layer});')
     with tempfile.TemporaryDirectory() as folder:
@@ -83,7 +92,7 @@ def test_cloud_simulation_intervals():
         shader = tmp / 'probe.hlsl'
         shader.write_text('\n'.join(lines + ['}']), encoding='utf-8')
         subprocess.run([os.environ.get('DXC', 'dxc'), '-E', 'main', '-T', 'cs_6_0', '-HV', '2018',
-                        '-WX', '-O3', '-Fo', tmp / 'probe.dxil', '-Fc', tmp / 'probe.ll', shader], check=True)
+                        '-WX', '-O3', '-I', MEDIUM.parent, '-Fo', tmp / 'probe.dxil', '-Fc', tmp / 'probe.ll', shader], check=True)
         asm = (tmp / 'probe.ll').read_text(encoding='utf-8')
     stores = re.findall(r'@dx.op.bufferStore.i32\(.*?i32 (\d+), i32 0, (.*?), i8 15\)', asm)
     assert sorted(int(index) for index, _ in stores) == list(range(len(checks)))

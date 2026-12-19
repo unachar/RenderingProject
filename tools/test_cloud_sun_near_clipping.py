@@ -52,6 +52,9 @@ static float4 CloudLayers[4], CloudSimulation;
 #define CloudShape float4(0,0,0,0.8)
 #define CLOUD_SUN_NEAR_STEPS CloudQuality.y
 static float CloudSampleFootprint;
+bool CloudUsesGaussian() { return false; }
+float2 CloudGaussianSpan(float3 p,float3 r,float limit) { return 0; }
+float2 CloudGaussianPath(float3 p,float3 r,float2 span) { return 0; }
 static uint taps;
 static float farTau;
 static float3 expectedFar;

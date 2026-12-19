@@ -10,6 +10,12 @@ enum class CloudQuality
     High,
     Ultra
 };
+// Persisted values: configurations written before this setting use raymarching.
+enum class CloudRenderMode
+{
+    Raymarch = 0,
+    GaussianSplat4D = 1
+};
 enum class CloudPreset
 {
     Clear,
@@ -100,6 +106,7 @@ struct CloudSettings : CloudLayerSettings
     int ShaftSteps = 64;
     float SunOpticalDepthScale = 1.0f;
     float MultipleScattering = 0.4f;
+    CloudRenderMode RenderMode = CloudRenderMode::Raymarch;
     CloudShapeSource ShapeSource = CloudShapeSource::Procedural;
     // シミュレーションの計算領域（水平は周期境界）を水平方向に敷き詰めて描くか。false なら領域の外は晴れ。
     bool TileSimulation = true;
@@ -135,6 +142,11 @@ struct CloudSettings : CloudLayerSettings
     int LightSteps = 6;
     uint32_t Seed = 1337;
     CloudDebug Debug = CloudDebug::Normal;
+
+    bool UsesGaussianSplats(bool simulation) const
+    {
+        return !simulation && ShapeSource == CloudShapeSource::Procedural && RenderMode == CloudRenderMode::GaussianSplat4D;
+    }
 
     float EffectiveShaftContrast() const
     {
@@ -243,6 +255,10 @@ struct CloudSettings : CloudLayerSettings
         for (auto& layer : AdditionalLayers)
         {
             layer.ValidateLayer();
+        }
+        if (RenderMode != CloudRenderMode::GaussianSplat4D)
+        {
+            RenderMode = CloudRenderMode::Raymarch;
         }
         ShapeSource = static_cast<CloudShapeSource>(std::clamp(static_cast<int>(ShapeSource), 0, 1));
         SimulationFilter = static_cast<CloudSimulationFilter>(std::clamp(static_cast<int>(SimulationFilter), 0, 1));

@@ -100,8 +100,10 @@ namespace
     {
         Constants Medium;
         SunConstants Sun;
+        XMFLOAT4 Gaussian; // b9: mode, time [0,128), patch width in world units, exactly representable seed
     };
-    static_assert(offsetof(CloudBuffer, Sun) == 416 && sizeof(CloudBuffer) == 464);
+    static_assert(offsetof(CloudBuffer, Sun) == 416 && offsetof(CloudBuffer, Gaussian) == 464);
+    static_assert(sizeof(CloudBuffer) == 480);
     constexpr UINT kConstantStride = (sizeof(CloudBuffer) + 255) & ~255u;
     static_assert(kConstantStride == CloudRenderer::kParameterStride);
 
@@ -174,6 +176,22 @@ namespace
     }
 
     CloudSettings g_Settings;
+    bool g_GaussianActive = false;
+    double g_GaussianSeconds = 0.0;
+    uint32_t g_GaussianSeed = 0;
+
+    XMFLOAT4 MakeGaussianConstants(double& seconds, float deltaTime, uint32_t seed)
+    {
+        constexpr double period = 128.0;
+        if (std::isfinite(deltaTime) && deltaTime > 0.0f)
+        {
+            // First reduce dt so even a very long pause cannot discard the existing subsecond phase.
+            seconds = std::fmod(seconds + std::fmod(static_cast<double>(deltaTime), period), period);
+        }
+        const float t = static_cast<float>(seconds);
+        const uint32_t packedSeed = (seed ^ ((seed >> 16) * 0x9e3779b9u)) & 0xffffu;
+        return {1.0f, t < 128.0f ? t : 0.0f, 1600.0f, static_cast<float>(packedSeed)};
+    }
 
     bool UsesSimulatedClouds()
     {
@@ -887,7 +905,9 @@ namespace
         sun.Light.w = g_Settings.SunOpticalDepthScale;
         sun.Sampling.z = static_cast<float>(g_Settings.ShaftSteps);
         sun.Sampling.w = g_Settings.MultipleScattering;
-        if (!g_SunVolume || medium.Trace.z < 0.5f || medium.Shape.w <= 0)
+        // Gaussian optics integrates the same finite lobes directly for shadows and shafts.
+        // A zero grid extent selects this path and invalidates the raymarch shadow cache.
+        if (g_GaussianActive || !g_SunVolume || medium.Trace.z < 0.5f || medium.Shape.w <= 0)
         {
             return sun;
         }
@@ -1068,7 +1088,8 @@ namespace
 {
     // 時間方向の蓄積：前フレームの History が今フレームでも使えるか判定し、再投影用の行列を渡す。
     // デバッグ表示は 1 フレームの値をそのまま見たいので、ジッターも蓄積も使わない。
-    void FillTemporalConstants(Constants& constants, UINT index, UINT cloudWidth, UINT cloudHeight)
+    void FillTemporalConstants(Constants& constants, UINT index, UINT cloudWidth, UINT cloudHeight,
+                               bool gaussian = false)
     {
         XMMATRIX view = XMMatrixIdentity();
         XMMATRIX projection = XMMatrixIdentity();
@@ -1079,7 +1100,8 @@ namespace
         const bool normal = constants.Quality.z == static_cast<UINT>(CloudDebug::Normal);
         g_PreparedCloudHistory = {g_SimulationBound ? g_SimulationHistoryRevision : g_AppliedCustomNoise,
                                   g_SimulationBound ? 0u : g_GeneratedSeed, g_SimulationBound, normal};
-        const bool temporal = g_Settings.TemporalAccumulation && normal;
+        // Gaussian motion has no per-lobe reprojection vectors; resolve the current frame only.
+        const bool temporal = g_Settings.TemporalAccumulation && normal && !gaussian;
         const auto& history = g_Frames[g_HistoryIndex];
         g_UseHistory = temporal && g_HistoryReady && g_HistoryIndex != index && history.History &&
                        history.Width == cloudWidth && history.Height == cloudHeight &&
@@ -1305,6 +1327,9 @@ void CloudRenderer::Shutdown()
     g_NoiseDirty = true;
     g_GenerationCount = 0;
     g_Wind = {};
+    g_GaussianActive = false;
+    g_GaussianSeconds = 0.0;
+    g_GaussianSeed = 0;
 }
 
 void CloudRenderer::Resize(D3D12_CPU_DESCRIPTOR_HANDLE start, UINT increment)
@@ -1471,7 +1496,22 @@ void CloudRenderer::PrepareLighting(ID3D12GraphicsCommandList* commands, UINT fr
         const auto& atmosphere = Science::ScienceEngine::Atmosphere();
         constants.Optics = {atmosphere.GroundWorldHeight, atmosphere.MetersPerWorldUnit, 0, 0};
     }
-    FillTemporalConstants(constants, index, cloudWidth, cloudHeight);
+    const bool gaussian = g_Settings.UsesGaussianSplats(simulation);
+    if (gaussian != g_GaussianActive || (gaussian && g_Settings.Seed != g_GaussianSeed))
+    {
+        // Drop the outgoing mode before lighting/reflections bind last frame's history.
+        g_HistoryReady = false;
+        g_PanoramaValid = false;
+        g_SunVolumeComplete = false;
+    }
+    g_GaussianActive = gaussian;
+    if (gaussian)
+    {
+        g_GaussianSeed = g_Settings.Seed;
+        constants.Quality.w = 1;
+        buffer.Gaussian = MakeGaussianConstants(g_GaussianSeconds, deltaTime, g_Settings.Seed);
+    }
+    FillTemporalConstants(constants, index, cloudWidth, cloudHeight, gaussian);
     buffer.Sun = PrepareSunVolume(constants);
     memcpy(g_Mapped + index * kConstantStride, &buffer, sizeof(buffer));
     DispatchSunVolume(commands, index, buffer.Medium, buffer.Sun);
@@ -1573,7 +1613,7 @@ void CloudRenderer::Render(ID3D12GraphicsCommandList* commands, UINT frameIndex,
                            D3D12_CPU_DESCRIPTOR_HANDLE sceneRtv, DXGI_FORMAT sceneFormat)
 {
     g_RenderedValid = false;
-    const bool panoramaHistory = g_PanoramaValid; // 前フレームのパノラマが今も使える値か
+    const bool panoramaHistory = g_PanoramaValid && !g_GaussianActive; // 前フレームのパノラマが今も使える値か
     g_PanoramaValid = false; // 下の描画で更新できたときだけ立て直す
     if (!IsActive() || !commands || !width || !height || !camera || !light || !g_RtvStart.ptr)
     {
@@ -1613,7 +1653,7 @@ void CloudRenderer::Render(ID3D12GraphicsCommandList* commands, UINT frameIndex,
         12, skyAmbient.ptr ? skyAmbient : Gpu(RendererState::g_kCLOUD_SKY_AMBIENT_NULL_SRV));
     commands->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     {
-        RenderProfiler::ScopedEvent profile("Cloud Raymarch", commands);
+        RenderProfiler::ScopedEvent profile(g_GaussianActive ? "Cloud Gaussian 4D" : "Cloud Raymarch", commands);
         Transition(commands, frame.Color.Get(), kRead, D3D12_RESOURCE_STATE_RENDER_TARGET);
         Transition(commands, frame.Depth.Get(), kRead, D3D12_RESOURCE_STATE_RENDER_TARGET);
         const D3D12_CPU_DESCRIPTOR_HANDLE targets[] = {Rtv(index, 0), Rtv(index, 1)};
@@ -2009,6 +2049,27 @@ void CloudRenderer::DrawDebugUI()
         }
     }
     const bool simulation = g_Settings.ShapeSource == CloudShapeSource::Simulation;
+    const bool simulationSelected = simulation || UsesSimulatedClouds();
+    int renderMode = static_cast<int>(simulationSelected ? CloudRenderMode::Raymarch : g_Settings.RenderMode);
+    ImGui::BeginDisabled(simulationSelected);
+    if (ImGui::Combo("雲の描画モード", &renderMode, "レイマーチング\0" "4D ガウシアンスプラット（実験版）\0"))
+    {
+        g_Settings.RenderMode = static_cast<CloudRenderMode>(renderMode);
+    }
+    ImGui::EndDisabled();
+    if (simulationSelected)
+    {
+        ImGui::TextWrapped("物理シミュレーションの雲はレイマーチングで描画します。4D モードはノイズ雲用です。");
+        if (Science::ScienceEngine::HasSceneSettings() && Science::ScienceEngine::CloudModel().Enabled)
+        {
+            ImGui::TextWrapped("シーンの雲解像モデルが優先されています。切替は NaturalScience の Inspector でモデルをオフにしてから。");
+        }
+    }
+    else if (g_Settings.UsesGaussianSplats(false))
+    {
+        ImGui::TextWrapped("ワールド原点の周囲に幅 1600 の範囲で時間変化する雲を描きます。"
+                           "第 1 層の高さ・被覆率・密度を使います。追加レイヤーとカスタムノイズは使いません。");
+    }
     if (simulation)
     {
         DrawSimulationControls();
@@ -2151,7 +2212,7 @@ void CloudRenderer::DrawDebugUI()
         for (const auto& pass : timing.Passes)
         {
             if (pass.Name == "Cloud Sun Optical Depth" || pass.Name == "Cloud Raymarch" ||
-                pass.Name == "Cloud Composite" || pass.Name == "Cloud Total")
+                pass.Name == "Cloud Gaussian 4D" || pass.Name == "Cloud Composite" || pass.Name == "Cloud Total")
             {
                 ImGui::Text("%s: %.3f ms", pass.Name.c_str(), pass.GpuMs);
             }

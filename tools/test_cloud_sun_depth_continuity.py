@@ -31,6 +31,9 @@ static const uint4 CloudQuality = uint4(170, 16, 0, 1);
 #define CLOUD_SUN_NEAR_STEPS CloudQuality.y
 static const float4 CloudShape = float4(0, 0, 0, 0.92);
 static float CloudSampleFootprint, gridDepth;
+bool CloudUsesGaussian() { return false; }
+float2 CloudGaussianSpan(float3 p,float3 r,float limit) { return 0; }
+float2 CloudGaussianPath(float3 p,float3 r,float2 span) { return 0; }
 static float4 CloudTrace;
 float CloudDensity(float3 p) { return 0.7; }
 float CloudSunOpticalDepth(float3 p, float3 sun, float angle) { return gridDepth; }
