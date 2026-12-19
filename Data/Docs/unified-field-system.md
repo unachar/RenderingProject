@@ -365,3 +365,13 @@ resource-free field operations; buffer-driven shaders still use
 `DXC=/path/to/dxc SLANGC=/path/to/slangc python3 tools/test_field_graph_hlsl.py`
 for the strict compiler checks. This is source interoperability, not a
 Slang runtime or a shader compilation service in the editor.
+
+### Volume recipe files
+
+Use **Field Studio: ボリューム → レシピを保存 / レシピを開く** to move
+a Glowing Nebula between editor sessions. A `.fieldvolume` v1 file preserves
+the noise seed, the physical half extents in metres, and the emission intensity.
+It does not contain the current view, exposure, render output, or a scene entity.
+Loading a valid recipe queues a new preview and keeps the latest display on
+screen until the new calculation is ready. A malformed file does not change the
+recipe or preview. Saving does not overwrite an existing file.

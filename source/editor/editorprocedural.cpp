@@ -148,6 +148,68 @@ namespace
         return false;
     }
 
+    using VolumeRecipe = FieldVolumePreviewWindow::Assets::Recipe;
+    constexpr const wchar_t* kFieldVolumeFilter = L"Field volume (*.fieldvolume)\0*.fieldvolume\0";
+
+    bool IsFieldVolumePath(const std::filesystem::path& path)
+    {
+        const auto extension = path.extension().wstring();
+        return CompareStringOrdinal(extension.c_str(), -1, L".fieldvolume", -1, TRUE) == CSTR_EQUAL;
+    }
+
+    void SaveFieldVolume(const VolumeRecipe& recipe, std::string& status)
+    {
+        std::string data;
+        if (!FieldVolumePreviewWindow::Assets::Serialize(recipe, data))
+        {
+            status = "ボリュームの設定値が範囲外です。";
+            return;
+        }
+        std::filesystem::path path;
+        if (!ProceduralIO::SaveFileDialog(kFieldVolumeFilter, L"fieldvolume", L"nebula.fieldvolume", path))
+            return;
+        if (!IsFieldVolumePath(path))
+        {
+            status = "保存先は .fieldvolume を指定してください。";
+            return;
+        }
+        status = PublishFieldRecipe(path, data)
+                   ? "ボリュームのレシピを保存しました。"
+                   : "保存できませんでした。既存ファイルは上書きしません。";
+    }
+
+    bool LoadFieldVolume(VolumeRecipe& recipe, std::string& status)
+    {
+        namespace Assets = FieldVolumePreviewWindow::Assets;
+        std::filesystem::path path;
+        if (!ProceduralIO::OpenFileDialog(kFieldVolumeFilter, path))
+            return false;
+        if (!IsFieldVolumePath(path))
+        {
+            status = ".fieldvolume ファイルを選択してください。";
+            return false;
+        }
+        std::ifstream stream(path, std::ios::binary);
+        std::array<char, Assets::MaxRecipeBytes + 1> bytes{};
+        stream.read(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+        if (stream.bad() || (stream.fail() && !stream.eof()))
+        {
+            status = "ボリュームのレシピを読み込めません。";
+            return false;
+        }
+        switch (Assets::Parse(std::string_view(bytes.data(), static_cast<std::size_t>(stream.gcount())), recipe))
+        {
+        case Assets::Status::Ok:
+            status = "レシピを読み込みました。表示設定は変更していません。";
+            return true;
+        case Assets::Status::UnsupportedVersion:
+        case Assets::Status::UnsupportedModel: status = "未対応のバージョンかボリューム形式です。"; break;
+        case Assets::Status::FileLimit: status = "ボリュームのレシピが大きすぎます。"; break;
+        default: status = "ボリュームのレシピの形式または数値が無効です。"; break;
+        }
+        return false;
+    }
+
     void DrawRecipeParameters(FieldRecipes::Recipe& recipe)
     {
         using namespace FieldRecipes;
@@ -700,7 +762,7 @@ void ImGuiManager::DrawProceduralWindow()
         }
         if (ImGui::BeginTabItem("Field Studio: ボリューム"))
         {
-            FieldVolumePreviewWindow::Draw();
+            FieldVolumePreviewWindow::Draw({SaveFieldVolume, LoadFieldVolume});
             ImGui::EndTabItem();
         }
         if (ImGui::BeginTabItem("動き"))

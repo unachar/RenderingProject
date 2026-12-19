@@ -2,6 +2,7 @@
 
 #include "imgui.h"
 #include "rendering/field/fieldvolumepreview.h"
+#include "rendering/field/fieldvolumeasset.h"
 
 #include <algorithm>
 #include <array>
@@ -13,11 +14,18 @@
 #include <future>
 #include <limits>
 #include <optional>
+#include <string>
 #include <utility>
 
 namespace FieldVolumePreviewWindow
 {
     namespace Preview = UnifiedField::FieldVolumePreview;
+    namespace Assets = UnifiedField::FieldVolumeAsset;
+    struct Files
+    {
+        void (*save)(const Assets::Recipe&, std::string&) = nullptr;
+        bool (*load)(Assets::Recipe&, std::string&) = nullptr;
+    };
     inline constexpr unsigned MaxWidth = 96, MaxHeight = 64, MaxRaySamples = 48;
 
     // Main-thread session. At most one worker plus the latest waiting request.
@@ -239,8 +247,9 @@ namespace FieldVolumePreviewWindow
         {
             Session session;
             int quality = 1, projection = 0;
-            std::uint32_t seed = 23u;
-            float yawDegrees = 0, pitchDegrees = 0, emission = 1, exposure = 0;
+            Assets::Recipe recipe{};
+            std::string fileStatus;
+            float yawDegrees = 0, pitchDegrees = 0, exposure = 0;
             bool opacity = false, requested = false;
 
             Preview::Request Request() const noexcept
@@ -254,8 +263,9 @@ namespace FieldVolumePreviewWindow
                 r.projection = projection == 0 ? Preview::Projection::Orthographic : Preview::Projection::Perspective;
                 r.yawRadians = (static_cast<double>(yawDegrees) / 180.0) * pi;
                 r.pitchRadians = (static_cast<double>(pitchDegrees) / 180.0) * pi;
-                r.seed = seed;
-                r.emissionIntensity = emission;
+                r.seed = recipe.seed;
+                r.halfExtentMetres = recipe.halfExtentMetres;
+                r.emissionIntensity = recipe.emissionIntensity;
                 return r;
             }
         };
@@ -268,15 +278,16 @@ namespace FieldVolumePreviewWindow
     }
 
     // Call inside the Field Studio volume tab. Draws an ordinary ImGui canvas,
-    // not an engine volume, and does not create any scene or asset records.
-    inline void Draw()
+    // not an engine volume. The optional .fieldvolume file contains only
+    // recipe parameters, not session or scene state.
+    inline void Draw(const Files& files = {})
     {
         auto& state = Detail::View();
         auto& session = state.session;
         ImGui::PushID("CPUFieldVolumePreview");
         ImGui::SeparatorText("Glowing Nebula");
         ImGui::TextWrapped("発光と吸収をCPUで確認するプレビューです。シーンには追加しません。");
-        bool dirty = ImGui::InputScalar("シード", ImGuiDataType_U32, &state.seed);
+        bool dirty = ImGui::InputScalar("シード", ImGuiDataType_U32, &state.recipe.seed);
         dirty |= ImGui::Combo("画質", &state.quality, Detail::QualityLabels,
                              static_cast<int>(Detail::Sizes.size()));
         dirty |= ImGui::Combo("投影", &state.projection, Detail::ProjectionLabels, 2);
@@ -284,8 +295,38 @@ namespace FieldVolumePreviewWindow
                                     ImGuiSliderFlags_AlwaysClamp);
         dirty |= ImGui::SliderFloat("上下角", &state.pitchDegrees, -90.0f, 90.0f, "%.0f°",
                                     ImGuiSliderFlags_AlwaysClamp);
-        dirty |= ImGui::SliderFloat("発光強度", &state.emission, 0.0f, 8.0f, "%.2f",
-                                    ImGuiSliderFlags_AlwaysClamp);
+        constexpr double minEmission = 0.0, maxEmission = UnifiedField::FieldVolumePresets::NebulaMaxEmissionIntensity;
+        dirty |= ImGui::SliderScalar("発光強度", ImGuiDataType_Double, &state.recipe.emissionIntensity,
+                                     &minEmission, &maxEmission, "%.3f", ImGuiSliderFlags_AlwaysClamp);
+        if (ImGui::TreeNode("物理サイズ"))
+        {
+            constexpr double low = 0.5, high = 8192.0;
+            auto& radius = state.recipe.halfExtentMetres;
+            dirty |= ImGui::SliderScalar("半径 X (m)", ImGuiDataType_Double, &radius.x, &low, &high,
+                                         "%.3f", ImGuiSliderFlags_AlwaysClamp | ImGuiSliderFlags_Logarithmic);
+            dirty |= ImGui::SliderScalar("半径 Y (m)", ImGuiDataType_Double, &radius.y, &low, &high,
+                                         "%.3f", ImGuiSliderFlags_AlwaysClamp | ImGuiSliderFlags_Logarithmic);
+            dirty |= ImGui::SliderScalar("半径 Z (m)", ImGuiDataType_Double, &radius.z, &low, &high,
+                                         "%.3f", ImGuiSliderFlags_AlwaysClamp | ImGuiSliderFlags_Logarithmic);
+            ImGui::TreePop();
+        }
+        if (files.save && ImGui::Button("レシピを保存"))
+            files.save(state.recipe, state.fileStatus);
+        if (files.load)
+        {
+            if (files.save) ImGui::SameLine();
+            if (ImGui::Button("レシピを開く"))
+            {
+                auto candidate = state.recipe;
+                if (files.load(candidate, state.fileStatus) && Assets::Validate(candidate))
+                {
+                    state.recipe = candidate;
+                    dirty = true;
+                }
+            }
+        }
+        if (!state.fileStatus.empty())
+            ImGui::TextWrapped("%s", state.fileStatus.c_str());
         if (ImGui::SliderFloat("表示露出", &state.exposure, -5.0f, 5.0f, "%+.1f EV",
                               ImGuiSliderFlags_AlwaysClamp) && !session.SetExposure(state.exposure))
             state.exposure = static_cast<float>(session.Exposure());
