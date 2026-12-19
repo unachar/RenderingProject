@@ -523,10 +523,34 @@ float CloudHGg(float cosine, float g)
     return (1 - g * g) * CloudInvFourPi * inv * inv * inv;
 }
 
+float CloudBackLobeG(float g)
+{
+    return -0.25 * saturate(g / 0.85);
+}
+
 // 二重ローブ（前方の銀の縁 + 弱い後方散乱）。設定の g を前方ローブに使う
 float CloudDualPhase(float cosine, float g)
 {
-    return lerp(CloudHGg(cosine, -0.25 * saturate(g / 0.85)), CloudHGg(cosine, g), 0.75);
+    return lerp(CloudHGg(cosine, CloudBackLobeG(g)), CloudHGg(cosine, g), 0.75);
+}
+
+// The reduced scattering coefficient uses the first moment of the *whole* intrinsic
+// phase. Finite-disc filtering belongs to the single-scatter source, not the medium.
+float CloudTransportAsymmetry()
+{
+    [branch] if (!CloudUsesSimulation())
+    {
+        const float g = CloudLighting.x;
+        return lerp(CloudBackLobeG(g), g, 0.75);
+    }
+
+    const float h = CloudOptics.y;
+    const float h2 = h * h;
+    const float alpha = CloudOptics.z;
+    // Draine = HG * (1 + alpha*mu^2) / Z. For HG, <mu^2> = (1+2h^2)/3
+    // and <mu^3> = (3h+2h^3)/5 by its Legendre moments.
+    const float draineMean = h * (1 + alpha * (3 + 2 * h2) / 5) / (1 + alpha * (1 + 2 * h2) / 3);
+    return lerp(CloudOptics.x, draineMean, CloudOptics.w);
 }
 
 // Draine (2003) の位相関数。α = 0 で HG、g = 0, α = 1 で Rayleigh になる。
@@ -660,17 +684,34 @@ float CloudSunOpticalDepthSplit(float3 position, float3 towardSun, float nearDis
 {
     const uint stepCount = clamp(CLOUD_SUN_NEAR_STEPS, 1u, 32u);
     const float footprint = CloudSampleFootprint;
-    float previous = 0;
+    float2 intervals[4];
+    uint count = CloudIntervals(position, towardSun, nearDistance, intervals);
     float densityIntegral = 0;
-    [loop] for (uint i = 0; i < stepCount; ++i)
+    // Clip each quadratic bin against the occupied near path. Otherwise one
+    // tap can miss a thin cap entirely or give it the weight of the whole bin.
+    // Disjoint spans intersect at most stepCount + count - 1 nonempty pieces.
+    // Keep the bin cursor between sorted spans; don't rescan clear prefixes.
+    uint i = 0;
+    float previous = 0;
+    [loop] for (uint span = 0; span < count; ++span)
     {
-        // 表面に近いほど細かい 2 次の刻み。
-        float t = (float)(i + 1) / stepCount;
-        float next = nearDistance * t * t;
-        float distance = (previous + next) * 0.5;
-        CloudSampleFootprint = max(footprint, distance * angularDiameter);
-        densityIntegral += CloudDensity(position + towardSun * distance) * (next - previous);
-        previous = next;
+        float2 bounds = intervals[span];
+        [loop] for (; i < stepCount; ++i)
+        {
+            float t = (float)(i + 1) / stepCount;
+            float next = nearDistance * t * t;
+            float lo = max(previous, bounds.x);
+            float hi = min(next, bounds.y);
+            if (hi > lo)
+            {
+                float distance = (lo + hi) * 0.5;
+                CloudSampleFootprint = max(footprint, distance * angularDiameter);
+                densityIntegral += CloudDensity(position + towardSun * distance) * (hi - lo);
+            }
+            if (next >= bounds.y)
+                break;
+            previous = next;
+        }
     }
     CloudSampleFootprint = footprint;
     nearDepth = densityIntegral * CloudShape.w;

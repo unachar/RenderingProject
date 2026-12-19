@@ -52,6 +52,12 @@ float CloudShaftSunVisibility(float3 p) { return 1; }
 float3 ReflectionSunIrradiance() { return lamp * shaftScale; }
 float3 EvaluatePhysicalSkyFast(float3 d, float a, bool discs = true) { return skyScale * lamp; }
 float3 EvaluatePhysicalSky(float3 d, float a) { return skyScale * lamp; }
+// The atmospheric source excludes stars/discs; stand in for the real solar-scattering integrator.
+static const float4 AtmosphereCamera = 0;
+float2 SkySphereIntersection(float3 p,float3 d,float r) { return float2(-1,1); }
+void MarchPhysicalSky(float3 d,float3 p,float3 sun,float dist,int v,int s,out float3 sky,out float3 t) {
+    sky = skyScale * lamp; t = 1;
+}
 #include "ReflectionMedia.hlsli"
 #include "CloudPanorama.hlsli"
 #include "CameraProjection.hlsli"
@@ -207,11 +213,18 @@ void Expect(bool condition) {
     HeightFogParams2.z = 1;
     HeightFogParams4 = 0;
     skyScale = .5;
-    // Real Rayleigh/Mie/ozone coefficients, and both sides of the T > .999 cutoff.
+    // Real RGB extinction: retain the first-order signal on both sides of the old T > .999 cut.
     const float3 rayleigh = float3(5.8,13.5,33.1) * 1e-6;
     const float mie = 21e-6 * 1.11;
     const float3 ozone = float3(.65,1.881,.085) * 1e-6;
-    Expect(matches(Mirror(true,17), 1));
+    Expect(matches(Mirror(true,0), 1));
+    Expect(matches(Mirror(true,1), .5 + .5 * exp(-(rayleigh + mie))));
+    Expect(matches(Mirror(true,17), .5 + .5 * exp(-(rayleigh + mie) * 17)));
+    float3 thinSky = ApplyReflectionAerialPerspective(0, axis, 0.0001, 0);
+    Expect(all(abs(thinSky / (lamp * .5 * (rayleigh + mie) * .0001) - 1) < .00001));
+    AtmosphereParams0.w = 0;
+    Expect(all(ApplyReflectionAerialPerspective(0,axis,1000,lamp) == lamp));
+    AtmosphereParams0.w = .36;
     Expect(matches(Mirror(true,18), .5 + .5 * exp(-(rayleigh + mie) * 18)));
     Expect(matches(Mirror(true,1000), .5 + .5 * exp(-(rayleigh + mie) * 1000)));
     float3 hill = rayleigh * exp(-1200./8000.) + mie * exp(-1.);

@@ -31,6 +31,7 @@
 #include "cpuculling.h"
 #include "renderprofiler.h"
 #include <cmath>
+#include <cstddef>
 #include <optional>
 #include <limits>
 #include <type_traits>
@@ -161,6 +162,7 @@ namespace
         XMFLOAT4 TextureSamplingParams = {0.0f, 1.0f, 0.0f, 0.0f};
         // 高さフォグ（HLSL: HeightFogParams0..4。内容は heightfogconstants.h の HeightFogShader::Build）
         XMFLOAT4 HeightFogParams[HeightFogShader::kVectorCount]{};
+        XMFLOAT4 SkySunToaIrradiance{}; // rgb: automatic sun above the atmosphere; w: selected automatic sun
     };
 
     float GetShadowSourceRadius(const LightComponent& light)
@@ -173,6 +175,7 @@ namespace
         return clamp(light.SourceRadius, 0.0f, max(light.Range, 0.0f));
     }
 
+    static_assert(offsetof(LightConstants, SkySunToaIrradiance) == 30864);
     static_assert(sizeof(LightConstants) <= RendererState::g_kLIGHT_CB_ALIGNED_SIZE,
                   "Light constant buffer size accounting must match the CPU structure");
 
@@ -2037,6 +2040,16 @@ void LightingResources::UpdateLightConstantBuffer(float deferredLightStrength)
         {
             g_CurrentSkySunEntity = candidate.Entity;
             constants.SkySunDirection = {direction.x, direction.y, direction.z, static_cast<float>(lightIndex + 1)};
+            const auto& cycle = DayNightCycle::GetSettings();
+            const auto& sun = ComponentManager::GetComponentUnchecked<SunComponent>(candidate.Entity);
+            if (cycle.AutomaticLighting && sun.SyncDirectionalLight)
+            {
+                // Match the legacy noon luminance at the zenith reference. Its tint has luminance
+                // 0.953, while the default clear-air zenith transmission has luminance ~0.864.
+                // Do not apply the ground light's time-of-day colour or fade to this source.
+                const float irradiance = max(cycle.DayIntensity, 0.0f) * deferredLightStrength * 1.10f;
+                constants.SkySunToaIrradiance = {irradiance, irradiance, irradiance, 1.0f};
+            }
         }
 
         constants.LightPositionTypes[lightIndex] =

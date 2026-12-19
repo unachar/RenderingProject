@@ -156,7 +156,28 @@ float4 SampleAerialPerspective(float3 viewDir, float worldDistance)
     float w = sqrt(saturate(worldDistance * distanceScale / kAerialMaxDistance)) * sliceCount;
     float slice = max(w - 1.0f, 0.0f);
     float4 aerial = AerialPerspectiveLut.SampleLevel(SkyLutSampler, float3(directionUv, (slice + 0.5f) / sliceCount), 0);
-    aerial *= saturate(w);
+    // 最初のスライスはカメラから約 49 m。w は距離ではなく距離の平方根。
+    // セル内一定の散乱源を仮定し、S(d)/S(D) = (1-T(D)^(d/D))/(1-T(D)) とする。
+    [branch] if (w < 1.0f)
+    {
+        float fraction = w * w;
+        // FP16 で完全不透明に丸められた終点から無限大の消散を推定しない。
+        float opacity = clamp(aerial.a, 0.0f, 1.0f - 1.0f / 8192.0f);
+        float weight;
+        if (opacity < 0.01f)
+        {
+            // 小さい不透明度での二項展開。真空での極限は d/D。
+            float rest = 1.0f - fraction;
+            weight = fraction * (1.0f + rest * opacity * (0.5f + (2.0f - fraction) * opacity / 6.0f));
+        }
+        else
+        {
+            float tau = -log(1.0f - opacity) * fraction;
+            float partial = tau < 0.01f ? tau * (1.0f - tau * (0.5f - tau / 6.0f)) : 1.0f - exp(-tau);
+            weight = partial / opacity;
+        }
+        aerial *= weight;
+    }
     return float4(aerial.rgb * max(SkyParameters.z, 0.0f), saturate(1.0f - aerial.a));
 }
 

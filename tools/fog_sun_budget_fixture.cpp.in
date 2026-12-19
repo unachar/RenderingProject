@@ -27,6 +27,13 @@ XMFLOAT3 XMVector3Normalize(XMFLOAT3 p)
 void XMStoreFloat3(XMFLOAT3* out, XMFLOAT3 p) { *out = p; }
 @TYPES@
 @LIGHT@
+struct DayNightCycle
+{
+    struct Settings { bool AutomaticLighting = true; float DayIntensity = 3.0f; };
+    static inline Settings* settings;
+    static const Settings& GetSettings() { return *settings; }
+};
+DayNightCycle::Settings sunCycle;
 struct TransformComponent { XMFLOAT3 Position; };
 struct Camera { static EntityID GetCameraEntity() { return 7; } };
 struct World
@@ -38,6 +45,7 @@ struct World
     }
 };
 LightComponent dataById[128];
+SunComponent sunById[128];
 TransformComponent transforms[128];
 struct ComponentManager
 {
@@ -45,6 +53,7 @@ struct ComponentManager
     {
         assert(id < 128);
         if constexpr (is_same_v<T, LightComponent>) return dataById[id];
+        else if constexpr (is_same_v<T, SunComponent>) return sunById[id];
         else return transforms[id];
     }
     template<class T> static bool HasComponent(EntityID id)
@@ -68,9 +77,10 @@ array<UINT, 8> g_DirectionalShadowSlots{};
 @FIND_SHADOW@
 @SHADOW_SLOT@
 @GETTER@
-void publish(initializer_list<EntityID> selected, UINT indexPlusOne)
+void publish(initializer_list<EntityID> selected, UINT indexPlusOne, float expectedToa = 0.0f)
 {
-    struct { XMFLOAT4 SkySunDirection{}; } constants;
+    struct { XMFLOAT4 SkySunDirection{}, SkySunToaIrradiance{}; } constants;
+    constexpr float deferredLightStrength = 0.6f;
     @RESET@
     UINT lightIndex = 0;
     for (EntityID id : selected)
@@ -88,6 +98,10 @@ void publish(initializer_list<EntityID> selected, UINT indexPlusOne)
     }
     g_LightConstantsSerial = g_FrameSerial;
     assert(constants.SkySunDirection.w == float(indexPlusOne));
+    assert(constants.SkySunToaIrradiance.w == (expectedToa > 0 ? 1.0f : 0.0f));
+    assert(fabsf(constants.SkySunToaIrradiance.x - expectedToa) < 1e-6f);
+    assert(constants.SkySunToaIrradiance.x == constants.SkySunToaIrradiance.y);
+    assert(constants.SkySunToaIrradiance.y == constants.SkySunToaIrradiance.z);
 }
 struct D3D12_RANGE { size_t Begin, End; };
 bool SUCCEEDED(int hr) { return hr == 0; }
@@ -167,6 +181,8 @@ void check(EntityID expectedSun = g_kINVALID_ENTITY, UINT replaceSlot = 32, vect
 
 int main()
 {
+    DayNightCycle::settings = &sunCycle;
+    sunCycle.AutomaticLighting = false;
     for (bool available : {false, true})
     {
         Raytracing::available = available;
@@ -247,5 +263,11 @@ int main()
     verify(true, 0, 1);
     g_ShadowLightCount = 0;
     verify(true, 0, 0);
+    sunCycle.AutomaticLighting = true;
+    sunById[36].SyncDirectionalLight = false;
+    publish({36}, 1); // authored ground light
+    sunById[36].SyncDirectionalLight = true;
+    publish({2}, 0); // no selected sun
+    publish({36}, 1, 1.98f); // 3.0 * deferred strength 0.6 * noon calibration 1.10
     puts("Fog sun selection, shadow ownership, camera filters, order, cap and upload stride passed");
 }

@@ -319,6 +319,7 @@ cbuffer LightParams : register(b1)
                              // z: 遠景の大気のかすみの距離スケール（ワールド → m、0 = 無効）, w: 空の光の倍率
     float4 HeightFogParams3; // x: 密度のむら（0..1）, y: 1 / むらの大きさ [1/m], zw: 風で流したノイズのオフセット [格子]
     float4 HeightFogParams4; // x: 多重散乱の強さ, y: フロクセルが積分した先の距離（物体）, z: 同（空）。0 = フロクセル無効
+    float4 SkySunToaIrradiance; // RGB: automatic sun above atmosphere, w: enabled for the selected Sun
 #endif
 };
 

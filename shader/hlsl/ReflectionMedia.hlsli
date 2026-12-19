@@ -182,14 +182,30 @@ float3 ApplyReflectionAerialPerspective(float3 origin, float3 direction, float d
                          kBaseBetaMie * kMieExtinctionScale * max(AtmosphereParams0.z, 0.0f) / 0.075f * density.y +
                          kBaseBetaOzone * density.z) *
                         densityScale;
-    float3 transmittance = exp(-extinction * distance * distanceScale);
-    [branch] if (all(transmittance > 0.999f))
+    float3 tau = extinction * (distance * distanceScale);
+    [branch] if (!any(tau > 0.0f))
     {
         return radiance;
     }
+    float3 transmittance = exp(-tau);
+    // 1-exp(-τ) は短い区間で桁落ちする。閾値で散乱を捨てると反射面からの距離で色が跳ねる。
+    float3 opacity = float3(tau.x < 0.001f ? tau.x * (1.0f - 0.5f * tau.x) : 1.0f - transmittance.x,
+                            tau.y < 0.001f ? tau.y * (1.0f - 0.5f * tau.y) : 1.0f - transmittance.y,
+                            tau.z < 0.001f ? tau.z * (1.0f - 0.5f * tau.z) : 1.0f - transmittance.z);
     float3 horizon = normalize(float3(direction.x, clamp(direction.y, 0.02f, 0.2f), direction.z));
-    float3 horizonSky = EvaluatePhysicalSkyFast(horizon, 0.01f, false);
-    return radiance * transmittance + horizonSky * (1.0f - transmittance);
+    // 空そのものではなく大気内で散乱した光を使う。星・月の円盤を霧の色に混ぜない。
+    float viewHeight = kLutGroundRadius + max(AtmosphereCamera.y, 2.0f);
+    float3 sun = SafeNormalizeCommon(SkySunDirection.xyz, float3(0, 1, 0));
+    float3 sky, viewTransmission;
+#ifdef SKY_LUT
+    [branch] if (!SampleSkyViewLut(horizon, sun, viewHeight, sky, viewTransmission))
+#endif
+    {
+        float3 eye = float3(0, viewHeight, 0);
+        float endDistance = max(SkySphereIntersection(eye, horizon, kLutAtmosphereRadius).y, 0.0f);
+        MarchPhysicalSky(horizon, eye, sun, endDistance, 8, 2, sky, viewTransmission);
+    }
+    return radiance * transmittance + max(sky, 0.0f) * max(SkyParameters.z, 0.0f) * opacity;
 }
 
 // 物体に当たった反射レイ：奥から順に、大気のかすみ、区間 [0, distance] の高さフォグ、大気の媒質を掛ける

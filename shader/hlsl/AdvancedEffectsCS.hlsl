@@ -495,7 +495,8 @@ float3 MegaLightsFogScattering(uint3 id, float3 position, float3 viewToCamera, F
 // ---------------------------------------------------------------------------------------------
 // 透過率は非線形なので、フロクセルの中心にある雲影を奥行き全体に引き伸ばさず、
 // 格子端をまたいでも積分区間とサンプル位置は変えない。格子の信頼度は各光線で判定する。
-float FroxelCloudVisibility(uint3 id, float3 position, float3 ray, float distance, float3 sun, float jitter)
+float FroxelCloudVisibility(uint3 id, float3 position, float3 ray, float distance, float3 sun, float jitter,
+                            float extinction)
 {
     if (sun.y <= 0)
         return 0;
@@ -504,14 +505,33 @@ float FroxelCloudVisibility(uint3 id, float3 position, float3 ray, float distanc
     uint count = clamp((uint)ceil(CloudSunSampling.z / FroxelExtent.z), 1u, 12u);
     CloudShaftPath path = PrepareCloudShaftPath(position + ray * (nearZ - distance),
                                                position + ray * (farZ - distance), sun, count);
+    // FogIntegrate integrates this slice as a homogeneous medium. A far opening
+    // contributes less than a near one. Jitter by the inverse Beer CDF within each
+    // stratum, then weight the strata by energy without adding shadow traces.
+    float tau = max(extinction, 0.0f) * (farZ - nearZ) / count;
+    float stratumT = exp(-tau);
+    float offset = tau < 0.001f ? jitter - 0.5f * tau * jitter * (1.0f - jitter)
+                                : -log(max(lerp(1.0f, stratumT, jitter), 1e-30f)) / max(tau, 1e-8f);
     float transmission = 0;
+    float weight = 1;
+    float weightSum = 0;
     [loop] for (uint i = 0; i < count; ++i)
     {
-        float u = (i + jitter) / count;
+        float u = (i + saturate(offset)) / count;
         float t = lerp(nearZ, farZ, u);
-        transmission += CloudShaftTraceVisibility(path, position + ray * (t - distance), u);
+        transmission += weight * CloudShaftTraceVisibility(path, position + ray * (t - distance), u);
+        weightSum += weight;
+        weight *= stratumT;
     }
-    return transmission / count;
+    return transmission / weightSum;
+}
+
+// Higher-order height fog and ground bounce can survive complete geometry shadow.
+bool2 FroxelSunShadowQueries(bool selectedSun, bool heightFogSun, bool gasLit, float sceneVisibility)
+{
+    bool cloudSun = selectedSun && CloudTrace.z > 0.5f;
+    return bool2(cloudSun && CloudTemporal.w > 0.0f && (sceneVisibility > 0 || heightFogSun),
+                 cloudSun && CloudTrace.w > 0.5f && gasLit && sceneVisibility > 0);
 }
 
 [numthreads(8, 8, 1)] void FogInject(uint3 id : SV_DispatchThreadID) {
@@ -608,19 +628,15 @@ float FroxelCloudVisibility(uint3 id, float3 position, float3 ray, float distanc
         // シーンの影と雲の透過率を分け、霧の多重散乱にも遮光済みの入射光を渡す。
         float gasVisibility = visibility;
         float cloudVisibility = 1;
-        bool shaftShadow = CloudTemporal.w > 0.0f;
-        bool gasShadow = gasResponse > 0 && CloudTrace.w > 0.5f;
-        if (light.Extras.w > 0.5f && CloudTrace.z > 0.5f && visibility > 0 && (shaftShadow || gasShadow))
+        bool2 query = FroxelSunShadowQueries(light.Extras.w > 0.5f, heightFogSun, gasResponse > 0, visibility);
+        if (query.x)
         {
-            if (shaftShadow)
-            {
-                float offset = FogDepth.w > 0 ? jitter : lerp(0.5, spatial, 0.7 * CloudLighting.w);
-                cloudVisibility = FroxelCloudVisibility(id, position, rayDirection, dist, toLight, offset);
-            }
-            if (gasShadow)
-            {
-                gasVisibility *= toLight.y > 0 ? CloudLightTransmittance(position, toLight, 2 * CloudSolarRadius) : 0;
-            }
+            float offset = FogDepth.w > 0 ? jitter : lerp(0.5, spatial, 0.7 * CloudLighting.w);
+            cloudVisibility = FroxelCloudVisibility(id, position, rayDirection, dist, toLight, offset, extinction);
+        }
+        if (query.y)
+        {
+            gasVisibility *= toLight.y > 0 ? CloudLightTransmittance(position, toLight, 2 * CloudSolarRadius) : 0;
         }
         scattering += response * incident * visibility * cloudVisibility * FogMedium1.w;
         if (heightFogSun)

@@ -11,6 +11,7 @@ SHADERS = Path(__file__).resolve().parents[1] / 'shader/hlsl'
 
 PROBE = """
 static uint mode, calls;
+static bool reverse;
 static const uint4 CloudQuality = uint4(64, 8, 0, 1);
 static const float4 CloudLayer = float4(1, 2, 1, 1), CloudShape = 1, CloudExtent = 1;
 static const float4 CloudSunSampling = float4(128, 24, 16, 0), CloudSunLight = 1;
@@ -22,7 +23,7 @@ static const float4 LightColors[1] = {float4(1,1,1,1)};
 static const float CloudSolarRadius = 0.00465;
 static float4 CloudTemporal;
 static const float4 HeightFogParams0 = 0;
-static const uint4 FroxelExtent = uint4(1,1,4,0);
+static uint4 FroxelExtent;
 float SliceToDistance(float slice) { return slice; }
 float HeightFogOpticalDepth(float h0, float h1, float distance) { return 0; }
 int CloudSunIndex() { return 0; }
@@ -42,27 +43,43 @@ float depthAt(float3 p, float level) { return p.x > .51 && p.y > .51 ? 256 : 0; 
 float CloudMarchOpticalDepth(float3 p, float3 sun, float dist, float angle)
 {
     ++calls;
-    return mode == 1 || (mode == 2 && p.y >= .5) ? 32 : 0;
+    return mode == 1 || (mode == 2 && ((p.y >= .5) != reverse)) ? 32 : 0;
 }
 """
 MAIN = """
 RWStructuredBuffer<uint2> Results : register(u0);
 uint2 gap(uint test)
 {
-    mode = test >= 6 ? 2 : test;
+    mode = test == 14 ? 0 : (test == 15 ? 1 : (test >= 6 ? 2 : test));
+    reverse = test == 13;
+    FroxelExtent = uint4(1, 1, test >= 18 ? 16 : 4, 0);
     calls = 0;
-    CloudTemporal = test == 5 ? 0 : 1;
+    CloudTemporal = test == 5 || test == 25 ? 0 : 1;
     float3 ray = float3(0,1,0);
     float v;
     if (test == 6)
         v = HeightFogCloudVisibility(0, ray, 1, ray, 1);
     else if (test == 7)
-        v = FroxelCloudVisibility(0, ray * .27, ray, .27, ray, .27);
+        v = FroxelCloudVisibility(0, ray * .27, ray, .27, ray, .27, 0);
     else if (test == 8)
     {
         // First in-cloud sample of a long path: do not waste all anchors above the cloud.
         CloudShaftPath path = PrepareCloudShaftPath(0, ray * 20, ray, 16);
         v = CloudShaftTraceVisibility(path, ray * .1, .005);
+    }
+    else if (test >= 21)
+    {
+        // The higher orders of height fog survive a blocked geometry ray; gas does not.
+        bool2 q = FroxelSunShadowQueries(test != 24, test != 23, true, test == 22 || test == 25 ? 1 : 0);
+        v = (q.x ? 1 : 0) + (q.y ? 2 : 0);
+    }
+    else if (test >= 12)
+    {
+        // Four strata: split the lit/dark half of a thick slice in either order.
+        // One stratum: weighted jitter should prefer the near half with probability .8808.
+        float tau = test == 16 || test == 20 ? 1e-6 : (test == 17 ? 32 : 4);
+        float jitter = test == 19 ? .95 : (test >= 18 ? .8 : .27);
+        v = FroxelCloudVisibility(0, ray * jitter, ray, jitter, ray, jitter, tau);
     }
     else if (test >= 9)
     {
@@ -89,6 +106,7 @@ def test_cloud_shaft_support():
     gap = function('CloudCompositePS.hlsl', 'float3 CloudGapScattering(')
     fog = function('HeightFogSky.hlsli', 'float HeightFogCloudVisibility(')
     froxel = function('AdvancedEffectsCS.hlsl', 'float FroxelCloudVisibility(')
+    queries = function('AdvancedEffectsCS.hlsl', 'bool2 FroxelSunShadowQueries(')
     a = medium.index('float CloudShaftColumnVisibility(')
     b = medium.index('float CloudShaftFeatureWidth(', a)
     c = medium.index('float CloudShaftGridConfidence(', b)
@@ -98,8 +116,11 @@ def test_cloud_shaft_support():
     # No grid: clear, opaque, half lit. Grid edge: clear. Grid interior: 1% opaque. Disabled.
     # Fog: 6 of 8 quadratic intervals are lit. Froxel: 2 of 4 jittered samples are lit.
     expected = (1, 0, .5, 1, .99, 0, (6/8)**2, .5, 1, 0, 1, 1)
-    budgets = (8, 8, 8, 8, 0, 0, 8, 4, 2, 0, 0, 0)
-    lines = [PROBE, helpers.replace('[loop]', '[unroll(2)]'), gap, fog, froxel, MAIN]
+    # Integral over the near half divided by the whole slice: 1 / (1 + exp(-tau / 2)).
+    near = 1 / (1 + math.exp(-2))
+    expected += (near, 1 - near, 1, 0, .5, 1 / (1 + math.exp(-16)), 1, 0, 0, 1, 3, 0, 0, 2)
+    budgets = (8, 8, 8, 8, 0, 0, 8, 4, 2, 0, 0, 0, 4, 4, 4, 4, 4, 4, 1, 1, 1, 0, 0, 0, 0, 0)
+    lines = [PROBE, helpers.replace('[loop]', '[unroll(2)]'), gap, fog, froxel, queries, MAIN]
     for i in range(len(expected)):
         lines.append(f'Results[{i}] = gap({i});')
     source = '\n'.join(lines + ['}']).replace('[loop]', '[unroll]')
@@ -117,7 +138,7 @@ def test_cloud_shaft_support():
         result, = struct.unpack('f', struct.pack('I', int(bits)))
         assert math.isclose(result, expected[i], abs_tol=5e-6), (i, result, expected[i])
         assert int(calls) == budgets[i], (i, calls)
-    print('PASS: cloud shaft shape, grid edge, missing grid and direct trace budget')
+    print(f'PASS: {len(expected)} shaft transport probes (Beer weighting, cloud/geometry shadows, trace budgets)')
 
 
 if __name__ == '__main__':

@@ -88,30 +88,42 @@ CloudOutput CloudEmptyOutput(float sceneDistance)
 }
 
 
-// 空の平均放射輝度（上半球）。大気 LUT を天頂と仰角 25 度の 4 方位で読む（高さフォグと同じ方向）。
-// LUT が無効なときは解析的な単一散乱で求める。空の明るさ（SkyParameters.z）を掛けた値を返す。
-float3 CloudUpperSkyRadiance(float3 towardSun)
+// The LUT and the analytic fallback are axially symmetric about the local vertical and depend only on
+// relative solar azimuth. In this frame the sun is at azimuth zero: rotating the sun in world space
+// cannot rotate a bright aureole through a fixed world-axis tap and pulse the ambient cloud light.
+// Two Gauss-Legendre rings in cos(zenith) integrate the smooth vertical profile. Because +/-azimuth
+// are symmetric, midpoint samples on [0, pi] represent 6 lower-ring and 4 upper-ring directions.
+void CloudUpperSkyMoments(float3 towardSun, out float3 meanRadiance, out float3 irradianceOverPi)
 {
-    static const uint kDirectionCount = 5;
-    static const float3 kDirections[kDirectionCount] = {
-        float3(0.0, 1.0, 0.0), float3(0.9063078, 0.4226183, 0.0), float3(-0.9063078, 0.4226183, 0.0),
-        float3(0.0, 0.4226183, 0.9063078), float3(0.0, 0.4226183, -0.9063078)};
-    // 空の表示 LUT はカメラの高さで作られているので、その高さで読む。
+    static const float4 kSkyTaps[5] = { // xyz direction in the sun frame, w normalized solid angle
+        float4(0.846466982, 0.211324865, 0.488707940, 1.0 / 6.0),
+        float4(0.0,         0.211324865, 0.977415879, 1.0 / 6.0),
+        float4(-0.846466982,0.211324865, 0.488707940, 1.0 / 6.0),
+        float4(0.434736433, 0.788675135, 0.434736433, 0.25),
+        float4(-0.434736433,0.788675135, 0.434736433, 0.25)};
+    const float3 sunFrame = float3(length(towardSun.xz), towardSun.y, 0);
+    // The display LUT was built at camera height, not cloud height.
     const float viewHeight = kLutGroundRadius + max(AtmosphereCamera.y, 2.0);
-    float3 sum = 0;
-    [unroll] for (uint i = 0; i < kDirectionCount; ++i)
+    meanRadiance = 0;
+    irradianceOverPi = 0;
+    [unroll] for (uint i = 0; i < 5; ++i)
     {
+        const float3 dir = kSkyTaps[i].xyz;
         float3 sky;
         float3 viewTransmission;
-        [branch] if (!SampleSkyViewLut(kDirections[i], towardSun, viewHeight, sky, viewTransmission))
+        [branch] if (!SampleSkyViewLut(dir, sunFrame, viewHeight, sky, viewTransmission))
         {
             float3 origin = float3(0, viewHeight, 0);
-            float endDistance = max(SkySphereIntersection(origin, kDirections[i], kLutAtmosphereRadius).y, 0);
-            MarchPhysicalSky(kDirections[i], origin, towardSun, endDistance, 4, 1, sky, viewTransmission);
+            float endDistance = max(SkySphereIntersection(origin, dir, kLutAtmosphereRadius).y, 0);
+            MarchPhysicalSky(dir, origin, sunFrame, endDistance, 4, 1, sky, viewTransmission);
         }
-        sum += sky;
+        float3 sampleRadiance = sky * kSkyTaps[i].w;
+        meanRadiance += sampleRadiance;                      // (1/2pi) integral L dOmega
+        irradianceOverPi += sampleRadiance * (2.0 * dir.y); // (1/pi) integral L cos(theta) dOmega
     }
-    return sum / kDirectionCount * max(SkyParameters.z, 0);
+    const float skyScale = max(SkyParameters.z, 0);
+    meanRadiance *= skyScale;
+    irradianceOverPi *= skyScale;
 }
 
 // 光を厚さ τ の雲越しに受けたときの、直達光と散乱光を合わせた透過率（2 流近似、保存散乱）。
@@ -217,6 +229,26 @@ float CloudSolarTangentAltitude(float sunY)
     return kLutGroundRadius * down * down / (horizontal * (1 + horizontal)) + 2.0;
 }
 
+// Evaluate direct solar radiance before the per-sample finite-disc horizon test.
+void CloudSolarBoundaryRadiance(float2 altitude, float3 towardSun, float3 groundSun, float3 automaticToaSun,
+                                bool automatic, out float3 bottom, out float3 top)
+{
+    [branch] if (automatic)
+    {
+        // The ground can be in the Earth's shadow while a cloud still sees the sun.
+        // Never reconstruct the extra-atmospheric source by dividing by ground transmission.
+        bottom = automaticToaSun * CelestialAtmosphereTransmission(altitude.x, towardSun);
+        top = automaticToaSun * CelestialAtmosphereTransmission(altitude.y, towardSun);
+    }
+    else
+    {
+        // Preserve the exposure and hue of manual/legacy environments exactly.
+        const float3 groundTransmission = max(CelestialAtmosphereTransmission(0, towardSun), 0.02);
+        bottom = groundSun * CelestialAtmosphereTransmission(altitude.x, towardSun) / groundTransmission;
+        top = groundSun * CelestialAtmosphereTransmission(altitude.y, towardSun) / groundTransmission;
+    }
+}
+
 // 1 本の視線に沿って雲を積分する。画面のレイマーチ（MarchCloud）と、反射用の全方向パノラマ
 // （CloudPanoramaPS）で共有する。
 //   origin, ray     ：視線の始点と単位方向
@@ -267,14 +299,13 @@ CloudOutput MarchCloudRay(float3 origin, float3 ray, float sceneDistance, float2
     }
     float3 solarBottom = 0;
     float3 solarTop = 0;
-    [branch] if (sunVisible && any(sunRadiance > 0))
+    const bool useAutomaticSolar =
+        physicalHeights && SkyParameters.x > 0.5 && sunIndex >= 0 && SkySunToaIrradiance.w > 0.5;
+    const float3 solarSource = useAutomaticSolar ? SkySunToaIrradiance.rgb : sunRadiance;
+    [branch] if (sunVisible && any(solarSource > 0))
     {
-        // シーンの太陽ライトは地表に届く日射（地表の照明と同じ。自動調整では大気による色づきも込み）。
-        // 雲の高さの日射は、地表との大気の透過率の比で求める（色づきを二重に掛けない）。
-        // 地表から太陽が沈んでいても雲の高さで見えるときは、比が大きくなりすぎないよう抑える。
-        float3 groundTransmission = max(CelestialAtmosphereTransmission(0, sunDirection), 0.02);
-        solarBottom = sunRadiance * CelestialAtmosphereTransmission(solarAltitude.x, sunDirection) / groundTransmission;
-        solarTop = sunRadiance * CelestialAtmosphereTransmission(solarAltitude.y, sunDirection) / groundTransmission;
+        CloudSolarBoundaryRadiance(solarAltitude, sunDirection, sunRadiance, SkySunToaIrradiance.rgb,
+                                   useAutomaticSolar, solarBottom, solarTop);
     }
     const bool sunLit = any(solarTop > 0);
     float3 moonDirection = VirtualMoonDirection();
@@ -304,11 +335,13 @@ CloudOutput MarchCloudRay(float3 origin, float3 ray, float sceneDistance, float2
     // ---- 空と地表からの光（レイ 1 本の間は一定）。雲の中での遮りはサンプルごとに掛ける。
     // 夜空の星明かりと大気光の分（大気 LUT は太陽による散乱だけを含む）。
     const float3 nightSky = float3(0.006, 0.009, 0.016) * saturate(1 - SkyParameters.y);
-    float3 skyRadiance;
+    float3 skyRadiance, skyIrradianceOverPi;
     [branch] if (SkyParameters.x > 0.5)
     {
         // 物理的な空：画面に描く空と同じ大気 LUT から求める。
-        skyRadiance = CloudUpperSkyRadiance(sunDirection) + nightSky;
+        CloudUpperSkyMoments(sunDirection, skyRadiance, skyIrradianceOverPi);
+        skyRadiance += nightSky;
+        skyIrradianceOverPi += nightSky; // both normalized moments equal L for an isotropic sky
     }
     else
     {
@@ -316,16 +349,18 @@ CloudOutput MarchCloudRay(float3 origin, float3 ray, float sceneDistance, float2
         float twilight = smoothstep(-0.12, 0.04, sunDirection.y) * (1 - smoothstep(0.04, 0.30, sunDirection.y));
         skyRadiance = lerp(nightSky, max(AtmosphereColor0.rgb, 0) * max(SkyParameters.z, 0) * 0.05, SkyParameters.y);
         skyRadiance = lerp(skyRadiance, float3(0.12, 0.035, 0.018) * max(SkyParameters.z, 0) * 0.05, twilight);
+        skyIrradianceOverPi = skyRadiance; // authored fallback has no directional radiance field
     }
     // 地表（アルベド 0.15 のランバート面）の照り返し。地表の日なたの割合は雲に覆われていない割合とする。
     const float groundAlbedo = 0.15;
     const float sunlitGround = 1 - saturate(CloudLayer.z);
-    const float3 groundIrradiance = 3.14159265 * skyRadiance + solarBottom * saturate(sunDirection.y) * sunlitGround;
-    const float3 groundRadiance = groundAlbedo / 3.14159265 * groundIrradiance;
+    // sunRadiance is already the scene's ground-level normal irradiance; solarBottom is at cloud base.
+    const float3 groundRadiance = groundAlbedo * (skyIrradianceOverPi +
+        sunRadiance * (saturate(sunDirection.y) * sunlitGround / 3.14159265));
     // 等方位相で上半球（または下半球）から一様な放射輝度 L を受けると、散乱される光は L / 2。
     const float3 skyScattering = 0.5 * skyRadiance * CloudLighting.y;
     const float3 groundScattering = 0.5 * groundRadiance * CloudLighting.y;
-    const float diffuseG = saturate(CloudLighting.x);
+    const float diffuseG = CloudTransportAsymmetry();
     // 「雲の多重散乱」の設定値 0.4 を近似どおり（倍率 1）とする。
     const float multipleScale = (CloudSunSampling.z > 0 ? CloudSunSampling.w : 0.4) / 0.4;
     // 拡散光の遮蔽を調べる距離。直射光には太陽までの全雲層を使う。
@@ -471,8 +506,10 @@ CloudOutput MarchCloudRay(float3 origin, float3 ray, float sceneDistance, float2
             // 空の光は真上の雲を、地表の照り返しは真下の雲を通って届く。基本形状で光学的厚さを見積もる。
             float aboveDistance = max(heightBounds.y - position.y, 0);
             float belowDistance = max(position.y - heightBounds.x, 0);
-            float aboveDensity = 0.4 * CloudDensityLod(position + float3(0, aboveDistance * 0.2, 0), false) +
-                                 0.6 * CloudDensityLod(position + float3(0, aboveDistance * 0.65, 0), false);
+            // Two Gauss-Legendre probes: exact for constant, linear, quadratic and cubic density
+            // profiles in a segment, using the same two upper probes and single lower midpoint.
+            float aboveDensity = 0.5 * (CloudDensityLod(position + float3(0, aboveDistance * 0.211324865, 0), false) +
+                                        CloudDensityLod(position + float3(0, aboveDistance * 0.788675135, 0), false));
             float belowDensity = CloudDensityLod(position - float3(0, belowDistance * 0.5, 0), false);
             float2 diffuseDepth = float2(aboveDensity * aboveDistance, belowDensity * belowDistance) * extinction;
             [branch] if (CloudUsesSimulation())

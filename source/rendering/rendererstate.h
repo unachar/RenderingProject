@@ -180,7 +180,7 @@ class RendererState
     static constexpr UINT g_kLIGHT_CB_FLOAT4_COUNT = 10 + g_kMAX_SHADER_LIGHTS * 10 + g_kMAX_VIRTUAL_SHADOW_LEVELS * 6 +
                                                      16 + 3 + g_kMAX_DISTANCE_FIELD_SHADOW_OBJECTS * 2 + 1 +
                                                      g_kMAX_LOCAL_HEIGHT_FOG_VOLUMES * 3 + 1 + 2 + g_kMAX_SHADER_LIGHTS +
-                                                     10 + 8 * 2 + 1 + 5; // LiveToonStyle(10)、+1：TextureSamplingParams（Mip LOD バイアス）、+5：HeightFogParams0..4
+                                                     10 + 8 * 2 + 1 + 5 + 1; // LiveToonStyle, probes, texture Mip bias, fog, solar irradiance
     static constexpr UINT g_kLIGHT_CB_ALIGNED_SIZE = (sizeof(float) * 4 * g_kLIGHT_CB_FLOAT4_COUNT + 255) & ~255;
     static constexpr UINT g_kPBR_CB_ALIGNED_SIZE = (sizeof(float) * 784 + 511) & ~511;
     // スロット 0 はディファード照明のマテリアル、エンティティごとにスロット entity + 1 を使う。
