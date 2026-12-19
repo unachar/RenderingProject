@@ -410,3 +410,24 @@ estimate, not a measured GPU allocation.
 The packed HLSL sampler runs in software Vulkan and is compared against the
 CPU interpolation. The `Texture3D` variant is DXC-compiled separately. A native
 upload, froxel pass hookup, and scene entities are not enabled by this code.
+
+### Development-only SDF viewport smoke test
+
+To prepare a native DX12 smoke test, build x64 with the project's strict
+sphere shader entry, then launch the editor in Deferred mode with
+`DX12_UNIFIED_FIELD_SPHERE_PREVIEW=1`. Look at world position (0, 1.25, 5)
+using a perspective editor camera. Only the diagnostic pass is opted in;
+the preview does not appear in Play mode, forward rendering, or GPU
+validation runs. It neither adds scene content nor changes other settings.
+The default, with the variable unset, creates no preview resources and
+records no preview work.
+
+The pass uses the current jittered camera and the same six GBuffer targets
+and writable depth as either the raster or compute GBuffer path. The R32
+texture and D32 depth receive the same conservative depth; ties and existing
+foreground geometry remain untouched. This is not a scene asset, does not
+cast shadows or appear in the ray-tracing structure, and does not claim
+general implicit surfaces or motion-vector correctness. A cloud software
+Vulkan graphics fixture covers ordinary depth/occlusion and both
+projections; the Windows smoke test, appearance in lighting, and GPU timing
+remain to be run.

@@ -768,7 +768,8 @@ bool GraphicsDevice::Init(HWND hwnd)
 
 void GraphicsDevice::Uninit()
 {
-    WaitForGpuIdle();
+    const bool gpuDrained = WaitForGpuIdle();
+    ScenePasses::ReleaseFieldSpherePreview(gpuDrained);
     WriteGraphicsLog("Shutdown: release editor renderers\n");
     NoiseCacheBindings::Shutdown();
     RayTelemetry::Data().Shutdown();
