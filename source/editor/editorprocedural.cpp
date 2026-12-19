@@ -3,13 +3,14 @@
 #include "dlssupscaler.h"
 #include "imguimanager.h"
 #include "proceduralscene.h"
+#include "proceduralio.h"
 #include "terrainediting.h"
 #include "vertexdeformation.h"
 #include "nrddenoiser.h"
 #include "raytracing.h"
 #include "world.h"
 #include "rendering/field/fieldmeshbridge.h"
-#include "rendering/field/fieldpresets.h"
+#include "rendering/field/fieldrecipe.h"
 #include "rendering/field/planetpatchpreview.h"
 
 #include <algorithm>
@@ -18,6 +19,8 @@
 #include <chrono>
 #include <exception>
 #include <future>
+#include <fstream>
+#include <optional>
 
 namespace
 {
@@ -42,36 +45,153 @@ namespace
         }
     }
 
-    // The slice uses the same evaluator and bounds as mesh extraction, not a second preview shape.
-    void DrawFieldSlice(FieldPresets::Preset preset)
+    constexpr const wchar_t* kFieldRecipeFilter = L"Field Studio recipe (*.fieldrecipe)\0*.fieldrecipe\0";
+
+    bool IsFieldRecipePath(const std::filesystem::path& path)
     {
+        const auto extension = path.extension().wstring();
+        return CompareStringOrdinal(extension.c_str(), -1, L".fieldrecipe", -1, TRUE) == CSTR_EQUAL;
+    }
+
+    // Stage in the selected directory, then publish without REPLACE_EXISTING.
+    // A collision, partial write, or failed rename never truncates an existing file.
+    bool PublishFieldRecipe(const std::filesystem::path& path, const std::string& data)
+    {
+        static unsigned nonce = 0;
+        for (int i = 0; i < 8; ++i)
+        {
+            const auto staging = path.parent_path() / (L".field-recipe-" + std::to_wstring(GetCurrentProcessId()) +
+                                                       L"-" + std::to_wstring(++nonce) + L".tmp");
+            HANDLE file = CreateFileW(staging.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+                                      FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (file == INVALID_HANDLE_VALUE)
+            {
+                const auto error = GetLastError();
+                if (error == ERROR_FILE_EXISTS || error == ERROR_ALREADY_EXISTS)
+                    continue;
+                return false;
+            }
+            DWORD written = 0;
+            const auto size = static_cast<DWORD>(data.size()); // Serialize emits a short bounded ASCII record.
+            const bool flushed = WriteFile(file, data.data(), size, &written, nullptr) &&
+                                 written == size && FlushFileBuffers(file);
+            const bool closed = CloseHandle(file);
+            if (flushed && closed && MoveFileExW(staging.c_str(), path.c_str(), 0))
+                return true;
+            DeleteFileW(staging.c_str());
+            return false;
+        }
+        return false;
+    }
+
+    void SaveFieldRecipe(const FieldRecipes::Recipe& recipe, std::string& status)
+    {
+        std::string data;
+        if (!FieldRecipes::Serialize(recipe, data))
+        {
+            status = "レシピの設定値が範囲外です。";
+            return;
+        }
+        std::filesystem::path path;
+        if (!ProceduralIO::SaveFileDialog(kFieldRecipeFilter, L"fieldrecipe", L"field.fieldrecipe", path))
+            return;
+        if (!IsFieldRecipePath(path))
+        {
+            status = "保存先は .fieldrecipe を指定してください。";
+            return;
+        }
+        status = PublishFieldRecipe(path, data)
+                     ? "SDFレシピを保存しました。シーンは変更していません。"
+                     : "レシピを保存できませんでした。上書きは行いません。新しい名前と書き込める場所を指定してください。";
+    }
+
+    bool LoadFieldRecipe(FieldRecipes::Recipe& recipe, std::string& status)
+    {
+        std::filesystem::path path;
+        if (!ProceduralIO::OpenFileDialog(kFieldRecipeFilter, path))
+            return false;
+        if (!IsFieldRecipePath(path))
+        {
+            status = ".fieldrecipe ファイルを選択してください。";
+            return false;
+        }
+        std::ifstream stream(path, std::ios::binary);
+        std::array<char, FieldRecipes::MaxRecipeBytes + 1> bytes{};
+        stream.read(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+        if (stream.bad() || (stream.fail() && !stream.eof()))
+        {
+            status = "レシピのファイルを読み込めません。";
+            return false;
+        }
+        switch (FieldRecipes::Parse(std::string_view(bytes.data(), static_cast<std::size_t>(stream.gcount())), recipe))
+        {
+        case FieldRecipes::ParseStatus::Ok:
+            status = "レシピを読み込みました。表面を生成すると配置できます。";
+            return true;
+        case FieldRecipes::ParseStatus::UnsupportedVersion:
+            status = "このバージョンのレシピには対応していません。";
+            break;
+        case FieldRecipes::ParseStatus::InvalidParameters:
+            status = "レシピに未対応のプリセットまたは範囲外の設定があります。";
+            break;
+        case FieldRecipes::ParseStatus::TooLarge:
+            status = "レシピのファイルが大きすぎます。";
+            break;
+        default:
+            status = "レシピ形式が正しくありません。";
+            break;
+        }
+        return false;
+    }
+
+    void DrawRecipeParameters(FieldRecipes::Recipe& recipe)
+    {
+        using namespace FieldRecipes;
+        ImGui::SliderInt("一辺のセル数", &recipe.Resolution, MinCells, MaxCells, "%d", ImGuiSliderFlags_AlwaysClamp);
+        ImGui::SliderScalar("一様スケール", ImGuiDataType_Double, &recipe.Scale, &MinScale, &MaxScale,
+                            "%.2f", ImGuiSliderFlags_AlwaysClamp);
+        ImGui::SliderScalar("Y軸回転", ImGuiDataType_Double, &recipe.YawDegrees, &MinYawDegrees, &MaxYawDegrees,
+                            "%.1f°", ImGuiSliderFlags_AlwaysClamp);
+        ImGui::SliderScalar("等値面オフセット", ImGuiDataType_Double, &recipe.IsoOffset, &MinIsoOffset, &MaxIsoOffset,
+                            "%.3f", ImGuiSliderFlags_AlwaysClamp);
+        ImGui::SetItemTooltip("正でふくらませ、負で削ります。スケールを掛ける前のモデル座標です。");
+        if (ImGui::SmallButton("数値を既定に戻す"))
+            recipe = {recipe.Shape};
+    }
+
+    // The slice uses the same evaluator and bounds as mesh extraction, not a second preview shape.
+    void DrawFieldSlice(const FieldRecipes::Recipe& recipe)
+    {
+        const FieldRecipes::Evaluator evaluator(recipe);
+        const auto bounds = evaluator.WorldBounds();
+        const auto zMin = static_cast<float>(bounds.min.z), zMax = static_cast<float>(bounds.max.z);
         static float sliceZ = 0.0f;
-        ImGui::SliderFloat("断面位置 Z", &sliceZ, static_cast<float>(FieldPresets::MinZ),
-                           static_cast<float>(FieldPresets::MaxZ), "%.2f", ImGuiSliderFlags_AlwaysClamp);
+        sliceZ = std::clamp(sliceZ, zMin, zMax);
+        ImGui::SliderFloat("断面位置 Z", &sliceZ, zMin, zMax, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+        sliceZ = std::isfinite(sliceZ) ? std::clamp(sliceZ, zMin, zMax) : 0.0f;
         constexpr int width = 56, height = 42;
         static std::array<ImU32, width * height> colors;
-        static auto cachedPreset = FieldPresets::Preset::Count;
+        static std::optional<FieldRecipes::Recipe> cachedRecipe;
         static float cachedZ = 0.0f;
-        if (cachedPreset != preset || cachedZ != sliceZ)
+        if (cachedRecipe != recipe || cachedZ != sliceZ)
         {
-            const double dx = (FieldPresets::MaxX - FieldPresets::MinX) / width;
-            const double dy = (FieldPresets::MaxY - FieldPresets::MinY) / height;
+            const double dx = (bounds.max.x - bounds.min.x) / width;
+            const double dy = (bounds.max.y - bounds.min.y) / height;
             for (int y = 0; y < height; ++y)
             {
                 for (int x = 0; x < width; ++x)
                 {
-                    const auto sample = FieldPresets::Evaluate(preset, {FieldPresets::MinX + (x + 0.5) * dx,
-                        FieldPresets::MaxY - (y + 0.5) * dy, sliceZ});
+                    const auto sample =
+                        evaluator.WorldSample({bounds.min.x + (x + 0.5) * dx, bounds.max.y - (y + 0.5) * dy, sliceZ});
                     colors[y * width + x] = !sample.IsValid() ? IM_COL32(230, 55, 125, 255)
                         : sample.value < 0.0 ? IM_COL32(72, 166, 155, 255) : IM_COL32(32, 39, 51, 255);
                 }
             }
-            cachedPreset = preset;
+            cachedRecipe = recipe;
             cachedZ = sliceZ;
         }
         const float w = std::clamp(ImGui::GetContentRegionAvail().x, 1.0f, 300.0f);
-        const float h = w * static_cast<float>((FieldPresets::MaxY - FieldPresets::MinY) /
-                                               (FieldPresets::MaxX - FieldPresets::MinX));
+        const float h = w * static_cast<float>((bounds.max.y - bounds.min.y) / (bounds.max.x - bounds.min.x));
         const ImVec2 origin = ImGui::GetCursorScreenPos();
         // Fill runs of equal sign instead of issuing a rectangle for every voxel.
         auto* draw = ImGui::GetWindowDrawList();
@@ -315,9 +435,8 @@ void ImGuiManager::DrawProceduralWindow()
                                "同一 LOD のプレビュー専用で保存や Undo の対象にはなりません。Play や Undo/Redo を行うと停止します。");
             ImGui::TextUnformatted(ProceduralScene::PlanetPreviewStatus());
             ImGui::Separator();
-            static auto preset = FieldPresets::Preset::RoundedArch;
+            static FieldRecipes::Recipe recipe;
             static bool planetPatch = false;
-            static int resolution = 24;
             static float placement[3]{};
             static std::future<FieldBake> job;
             static FieldSurface::Mesh baked;
@@ -343,48 +462,67 @@ void ImGuiManager::DrawProceduralWindow()
 
             namespace PatchPreview = UnifiedField::PlanetPatchPreview;
             ImGui::TextWrapped("フィールドの表面をメッシュ化してシーンに配置します。"
-                               "保存するのは生成済みの形状です。生成レシピは保存しません。");
+                               "シーンには形状を保存し、SDFを作り直すための設定は別のレシピに保存できます。");
             ImGui::BeginDisabled(job.valid());
-            bool changed = false;
-            const char* presetName = planetPatch ? PatchPreview::Name : FieldPresets::Name(preset);
+            const bool wasPlanetPatch = planetPatch;
+            auto draft = recipe;
+            const char* presetName = planetPatch ? PatchPreview::Name : FieldPresets::Name(draft.Shape);
             if (ImGui::BeginCombo("プリセット", presetName))
             {
                 for (int i = 0; i < static_cast<int>(FieldPresets::Preset::Count); ++i)
                 {
                     const auto entry = static_cast<FieldPresets::Preset>(i);
-                    const bool selected = !planetPatch && preset == entry;
+                    const bool selected = !planetPatch && draft.Shape == entry;
                     if (ImGui::Selectable(FieldPresets::Name(entry), selected) && !selected)
                     {
-                        preset = entry;
+                        draft.Shape = entry;
                         planetPatch = false;
-                        changed = true;
                     }
                 }
                 if (ImGui::Selectable(PatchPreview::Name, planetPatch) && !planetPatch)
                 {
                     planetPatch = true;
-                    changed = true;
                 }
                 ImGui::EndCombo();
             }
             if (planetPatch)
                 ImGui::TextWrapped("同じ解像度の地形2チャンクを縮小して配置します。惑星全体やLODの切り替えは含みません。");
             else
-                changed |= ImGui::SliderInt("一辺のセル数", &resolution, 16, 48, "%d", ImGuiSliderFlags_AlwaysClamp);
-            if (changed)
+                DrawRecipeParameters(draft);
+
+            if (!FieldRecipes::Validate(draft))
             {
+                status = "設定値が範囲外のため元の値を保持しました。";
+                draft = recipe;
+            }
+            if (wasPlanetPatch != planetPatch || draft != recipe)
+            {
+                recipe = draft;
                 baked = {};
                 status = "設定を変更しました。表面を生成すると配置できます。";
             }
+
+            if (ImGui::Button("SDFレシピを開く...") && LoadFieldRecipe(recipe, status))
+            {
+                baked = {};
+                planetPatch = false;
+            }
+            ImGui::SameLine();
+            ImGui::BeginDisabled(planetPatch);
+            if (ImGui::Button("SDFレシピを新規保存..."))
+                SaveFieldRecipe(recipe, status);
+            ImGui::SetItemTooltip("倍率・回転・等値面と解像度を保存します。既存ファイルは上書きしません。");
+            ImGui::EndDisabled();
+
             if (ImGui::Button("表面を生成 (CPU)"))
             {
                 baked = {};
                 try
                 {
-                    job = std::async(std::launch::async, [kind = preset, cells = static_cast<unsigned>(resolution), isPlanet = planetPatch] {
+                    job = std::async(std::launch::async, [params = recipe, isPlanet = planetPatch] {
                         FieldBake result;
                         result.Status = isPlanet ? PatchPreview::Build(result.Mesh)
-                                                 : FieldPresets::Build(kind, cells, result.Mesh);
+                                                 : FieldRecipes::Build(params, result.Mesh);
                         return result;
                     });
                     status = "表面を生成中です。";
@@ -416,7 +554,7 @@ void ImGuiManager::DrawProceduralWindow()
                     if (entity.IsValid())
                     {
                         entity.Add<TransformComponent>().Add<MeshComponent>().Add<MaterialComponent>().Add<NameComponent>();
-                        entity.SetName(std::string(planetPatch ? PatchPreview::Name : FieldPresets::Name(preset)) +
+                        entity.SetName(std::string(planetPatch ? PatchPreview::Name : FieldPresets::Name(recipe.Shape)) +
                                        " " + std::to_string(entity.GetID()));
                         auto& transform = entity.Get<TransformComponent>();
                         transform.Position = {placement[0], placement[1], placement[2]};
@@ -463,7 +601,7 @@ void ImGuiManager::DrawProceduralWindow()
                 }
             }
             if (!planetPatch)
-                DrawFieldSlice(preset);
+                DrawFieldSlice(recipe);
             ImGui::EndTabItem();
         }
         if (ImGui::BeginTabItem("動き"))
