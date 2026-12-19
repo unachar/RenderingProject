@@ -1,6 +1,7 @@
 #pragma once
 
 #include "planetadaptivecut.h"
+#include "planetcubefocus.h"
 #include "planetadaptivedemo.h"
 #include "planetlod.h"
 
@@ -22,7 +23,7 @@ namespace UnifiedField::PlanetAdaptiveFocus
     namespace Adaptive = PlanetAdaptiveSurface;
     namespace Cut = PlanetAdaptiveCut;
 
-    enum class Sector : unsigned { PositiveX, NegativeX, PositiveY, NegativeY, PositiveZ, NegativeZ };
+    using Sector = PlanetCubeFocus::Face;
     enum class Range : unsigned { Far, Near };
 
     struct Key
@@ -65,7 +66,6 @@ namespace UnifiedField::PlanetAdaptiveFocus
     {
         inline constexpr double NominalError = 0.032; // Heuristic, not a geometry error certificate.
         inline constexpr PlanetLod::Options Threshold{4.5,0.125};
-        inline constexpr double AngularHysteresis = 0.14;
 
         inline bool Valid(Key key) noexcept
         {
@@ -77,50 +77,15 @@ namespace UnifiedField::PlanetAdaptiveFocus
             return false;
         }
 
-        inline Vec3 Direction(Vec3 p) noexcept
-        {
-            const auto scale=(std::max)({std::abs(p.x),std::abs(p.y),std::abs(p.z)});
-            if (!(scale>0))
-                return {};
-            p={p.x/scale,p.y/scale,p.z/scale};
-            const double d=std::sqrt(p.x*p.x+p.y*p.y+p.z*p.z);
-            return {p.x/d,p.y/d,p.z/d};
-        }
-
-        inline double Score(Vec3 direction,Sector sector) noexcept
-        {
-            switch (sector)
-            {
-            case Sector::PositiveX: return direction.x;
-            case Sector::NegativeX: return -direction.x;
-            case Sector::PositiveY: return direction.y;
-            case Sector::NegativeY: return -direction.y;
-            case Sector::PositiveZ: return direction.z;
-            case Sector::NegativeZ: return -direction.z;
-            }
-            return 0;
-        }
-
         inline Sector PickSector(Vec3 eye,std::optional<Key> previous) noexcept
         {
-            const auto d=Direction(eye);
-            constexpr Sector all[]{Sector::PositiveX,Sector::NegativeX,Sector::PositiveY,Sector::NegativeY,
-                                   Sector::PositiveZ,Sector::NegativeZ};
-            auto best=Sector::PositiveZ;
-            auto merit=Score(d,best);
-            for (auto s:all)
-            {
-                const auto v=Score(d,s);
-                if (v>merit)
-                {
-                    merit=v;
-                    best=s;
-                }
-            }
-            if (previous && previous->range==Range::Near &&
-                merit<=Score(d,previous->sector)+AngularHysteresis)
-                return previous->sector;
-            return best;
+            const auto old=(previous && previous->range==Range::Near)
+                           ? std::optional<Sector>{previous->sector} : std::nullopt;
+            // The original asteroid view permits its centre and keeps the last
+            // near sector there, or +Z if this is the first near request.
+            auto face=old.value_or(Sector::PositiveZ);
+            (void)PlanetCubeFocus::Select(eye,old,face);
+            return face;
         }
 
         inline constexpr unsigned ParentSide = Demo::CoarseSide;
@@ -216,7 +181,7 @@ namespace UnifiedField::PlanetAdaptiveFocus
                         }
                         if (key.range!=Range::Near || !extraCap)
                             continue;
-                        const double alignment=Score(Direction(p),key.sector);
+                        const double alignment=PlanetCubeFocus::Detail::Score(PlanetCubeFocus::Detail::Direction(p),key.sector);
                         if (alignment<0.76)
                             continue;
                         const double distanceProxy=std::abs(Demo::Evaluate(p));
