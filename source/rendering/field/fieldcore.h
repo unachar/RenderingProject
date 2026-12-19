@@ -7,6 +7,7 @@
 
 // Field evaluation, independent of the backing store. All shape lengths and query
 // points must use the same metric; scalar and density samples are not distances.
+// The physical channels below use SI lengths and explicit units, independent of any storage.
 namespace UnifiedField
 {
     struct Vec3
@@ -19,7 +20,15 @@ namespace UnifiedField
         SignedSurface,   // Negative inside; zero on the boundary.
         UnsignedDistance,
         Density,         // Nonnegative, but not necessarily a normalized fraction.
-        Scalar
+        Scalar,
+        Temperature, // Absolute kelvin, not a temperature offset or potential temperature.
+        Pressure,    // Absolute pascal, not gauge pressure or solver projection potential.
+        Moisture,    // Water mass / total mass, kg/kg. Not relative humidity.
+        Emission,    // Emitted radiance per metre in one scalar spectral/color channel.
+        Extinction,  // Absorption plus out-scattering coefficient in inverse metres.
+        Material,    // Discrete ID; the scalar payload is always zero.
+        Vector,      // Generic three-component value, with no implied physical unit.
+        Velocity     // Metres per second.
     };
 
     enum class DistanceQuality : std::uint8_t
@@ -49,9 +58,20 @@ namespace UnifiedField
             case FieldKind::UnsignedDistance:
                 return value >= 0.0 && distanceQuality;
             case FieldKind::Density:
+            case FieldKind::Temperature:
+            case FieldKind::Pressure:
+            case FieldKind::Emission:
+            case FieldKind::Extinction:
                 return quality == DistanceQuality::None && value >= 0.0;
+            case FieldKind::Moisture:
+                return quality == DistanceQuality::None && value >= 0.0 && value <= 1.0;
             case FieldKind::Scalar:
                 return quality == DistanceQuality::None;
+            case FieldKind::Material:
+                return quality == DistanceQuality::None && value == 0.0;
+            case FieldKind::Vector:
+            case FieldKind::Velocity:
+                return false;
             }
             return false;
         }
@@ -89,6 +109,36 @@ namespace UnifiedField
         {
             return {scalar, materialId, FieldKind::Scalar, DistanceQuality::None};
         }
+
+        static Sample TemperatureKelvin(double absoluteK) noexcept
+        {
+            return {absoluteK, 0, FieldKind::Temperature, DistanceQuality::None};
+        }
+
+        static Sample PressurePascal(double absolutePa) noexcept
+        {
+            return {absolutePa, 0, FieldKind::Pressure, DistanceQuality::None};
+        }
+
+        static Sample MoistureMassFraction(double kgPerKg) noexcept
+        {
+            return {kgPerKg, 0, FieldKind::Moisture, DistanceQuality::None};
+        }
+
+        static Sample EmissionCoefficient(double radiancePerMetre) noexcept
+        {
+            return {radiancePerMetre, 0, FieldKind::Emission, DistanceQuality::None};
+        }
+
+        static Sample ExtinctionPerMetre(double inverseMetres) noexcept
+        {
+            return {inverseMetres, 0, FieldKind::Extinction, DistanceQuality::None};
+        }
+
+        static Sample Material(std::uint32_t id) noexcept
+        {
+            return {0.0, id, FieldKind::Material, DistanceQuality::None};
+        }
     };
 
     namespace Detail
@@ -125,6 +175,87 @@ namespace UnifiedField
             return selected;
         }
     }
+
+    // Vector and velocity share representation, but a generic vector is not
+    // implicitly metres per second. Neither may be passed to a scalar sampler.
+    struct VectorSample
+    {
+        Vec3 value{std::numeric_limits<double>::quiet_NaN(), 0.0, 0.0};
+        FieldKind kind = FieldKind::Vector;
+
+        bool IsValid() const noexcept
+        {
+            return (kind == FieldKind::Vector || kind == FieldKind::Velocity) && Detail::Finite(value);
+        }
+
+        static VectorSample Vector(Vec3 components) noexcept
+        {
+            return {components, FieldKind::Vector};
+        }
+
+        static VectorSample VelocityMetresPerSecond(Vec3 components) noexcept
+        {
+            return {components, FieldKind::Velocity};
+        }
+    };
+
+    // Constant or affine continuous scalar source in planet/chunk-local metres.
+    // Gradients use the chosen scalar's units per metre. A query outside that
+    // scalar's physical range returns invalid; no silent clamping is applied.
+    struct AffineScalarField
+    {
+        Vec3 origin;
+        Sample valueAtOrigin;
+        Vec3 gradient;
+
+        Sample SampleAt(Vec3 p) const noexcept
+        {
+            if (!valueAtOrigin.IsValid())
+                return {};
+            switch (valueAtOrigin.kind)
+            {
+            case FieldKind::Density:
+            case FieldKind::Scalar:
+            case FieldKind::Temperature:
+            case FieldKind::Pressure:
+            case FieldKind::Moisture:
+            case FieldKind::Emission:
+            case FieldKind::Extinction:
+                break;
+            default:
+                return {};
+            }
+            const Vec3 v = Detail::Relative(p, origin);
+            if (!Detail::Finite(v) || !Detail::Finite(gradient))
+                return {};
+            auto result = valueAtOrigin;
+            result.value = std::fma(gradient.x, v.x,
+                std::fma(gradient.y, v.y, std::fma(gradient.z, v.z, valueAtOrigin.value)));
+            return result.IsValid() ? result : Sample{};
+        }
+    };
+
+    // Analytic, divergence-free flow: uniform translation plus solid-body
+    // rotation. All positions are metres and angular velocity is radians/sec.
+    struct RigidFlowField
+    {
+        Vec3 origin;
+        Vec3 linearVelocity;
+        Vec3 angularVelocity;
+
+        VectorSample SampleAt(Vec3 p) const noexcept
+        {
+            const Vec3 v = Detail::Relative(p, origin);
+            if (!Detail::Finite(v) || !Detail::Finite(linearVelocity) || !Detail::Finite(angularVelocity))
+                return {};
+            const Vec3 w = angularVelocity;
+            const auto result = VectorSample::VelocityMetresPerSecond({
+                linearVelocity.x + (w.y * v.z - w.z * v.y),
+                linearVelocity.y + (w.z * v.x - w.x * v.z),
+                linearVelocity.z + (w.x * v.y - w.y * v.x)});
+            return result.IsValid() ? result : VectorSample{};
+        }
+    };
 
     inline Sample Sphere(Vec3 p, Vec3 center, double radius, std::uint32_t material = 0) noexcept
     {
