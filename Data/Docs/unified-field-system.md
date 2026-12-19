@@ -625,3 +625,13 @@ lifting the terrain to fit the test. In the compared seam regions,
 coverage is continuous and raw-depth distances match the double
 ray/triangle reference. The seafloor is occluded by the optical sea-level
 datum; no water is rendered by this fixture.
+
+### Far-planet geometry reference
+
+The CPU-only far-planet proxy is an inscribed, closed 5,120-triangle
+icosphere centred at the shared planet centre. The 720 KiB figure is
+the expanded vertex payload only. The mesh sits within the guaranteed
+inner radius and carries a conservative chord-error envelope including
+the float conversion used by the draw bridge. It does not change the
+atmosphere's sea-level radius. It is not yet resident, culled or displayed
+by the engine; it cannot supply the real mountain horizon or near depth.
