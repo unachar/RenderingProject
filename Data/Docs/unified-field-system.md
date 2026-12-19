@@ -232,3 +232,15 @@ for source in tools/test_physical_fields.cpp tools/test_field_trace.cpp \
 done
 python3 tools/test_planet_transition_topology.py
 ```
+
+Run the current portable test suite as a single command:
+
+```sh
+python3 tools/test_unified_field_cpu.py        # GCC/Clang-compatible C++20 compiler
+python3 tools/test_unified_field_cpu.py --list
+```
+
+These tests exercise geometry and data lifetimes. Some use ECS, file APIs or
+graphics upload doubles and do not verify the native editor. The volume-ray
+adapter skips only spans certified by the caller to contain neither extinction
+nor emission. A zero-density sample by itself is not an empty-space certificate.

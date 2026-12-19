@@ -1,0 +1,81 @@
+"""Build and run portable Unified Field checks (no DX12 or GPU required)."""
+from argparse import ArgumentParser
+from concurrent.futures import ThreadPoolExecutor
+from os import environ
+from pathlib import Path
+from shlex import split
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+
+
+ROOT = Path(__file__).resolve().parents[1]
+CXX_CASES = (
+    "field_core", "field_surface", "field_presets", "physical_fields", "field_shapes",
+    "field_trace", "field_grid", "field_volume_optics", "field_volume_ray", "field_recipe",
+    "planet_field", "planet_field_chunks", "planet_relief", "planet_patch", "planet_patch_preview",
+    "planet_patch_stream", "planet_patch_publish", "planet_patch_live", "planet_transition",
+    "planet_erosion", "planet_patch_erosion",
+)
+PY_CASES = ("planet_history_id_reuse", "planet_transition_topology")
+STUB_PREFIX = "tools/field_mesh_bridge_cpu_test"
+BRIDGE_CASE = "field_mesh_bridge"
+STUBBED = {"planet_patch_live", BRIDGE_CASE}
+CASES = CXX_CASES + (BRIDGE_CASE,) + PY_CASES
+
+
+def run_command(args):
+    return subprocess.run(args, cwd=ROOT, check=False, capture_output=True,
+                          text=True, errors="replace", timeout=180)
+
+
+def validate(name, compiler, tmp):
+    try:
+        if name in PY_CASES:
+            result = run_command([sys.executable, f"tools/test_{name}.py"])
+        else:
+            source = f"{STUB_PREFIX}/test.cpp" if name == BRIDGE_CASE else f"tools/test_{name}.cpp"
+            include = [f"-I{STUB_PREFIX}/stubs"] if name in STUBBED else []
+            binary = str(Path(tmp) / name)
+            result = run_command([*compiler, "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror",
+                                  "-pedantic", "-pthread", *include, "-Isource", source, "-o", binary])
+            if not result.returncode:
+                result = run_command([binary])
+        return result.returncode == 0, (result.stdout + result.stderr).strip()
+    except (OSError, subprocess.TimeoutExpired) as error:
+        return False, str(error)
+
+
+def main():
+    parser = ArgumentParser(description=__doc__)
+    parser.add_argument("--list", action="store_true", help="print available case names")
+    parser.add_argument("--jobs", type=int, default=2, choices=range(1, 9))
+    parser.add_argument("cases", nargs="*", metavar="CASE", help="case names; default is all cases")
+    args = parser.parse_args()
+    if args.list:
+        print(*CASES, sep="\n")
+        return 0
+
+    names = tuple(dict.fromkeys(args.cases)) or CASES
+    unknown = [name for name in names if name not in CASES]
+    if unknown:
+        parser.error(f"unknown case(s): {', '.join(unknown)}")
+    compiler = split(environ.get("CXX", "c++"))
+    if not compiler:
+        parser.error("CXX must name a GCC- or Clang-compatible compiler")
+
+    failures = 0
+    with TemporaryDirectory(prefix="unified-field-cpu-") as tmp:
+        with ThreadPoolExecutor(max_workers=args.jobs) as pool:
+            outcomes = pool.map(lambda name: validate(name, compiler, tmp), names)
+            for name, (ok, output) in zip(names, outcomes):
+                print(f"{'PASS' if ok else 'FAIL'} {name}", flush=True)
+                if output:
+                    print(output, flush=True)
+                failures += not ok
+    print(f"Unified Field CPU suite: {len(names) - failures}/{len(names)} cases passed. No GPU tested.")
+    return int(bool(failures))
+
+
+if __name__ == "__main__":
+    sys.exit(main())
