@@ -17,6 +17,7 @@
 #include "proceduralstudio.h"
 #include "staticmodel.h"
 #include "virtualgeometry/virtualgeometryimport.h"
+#include "rendering/field/planetpatchcohort.h"
 #include "rendering/field/planetpatchlive.h"
 #include "rendering/field/planetpatchpublish.h"
 #include <algorithm>
@@ -33,6 +34,7 @@
 #include <memory>
 #include <optional>
 #include <ranges>
+#include <stdexcept>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -167,9 +169,20 @@ namespace
     namespace PlanetPublish = UnifiedField::PlanetPatchPublish;
     namespace PlanetLive = UnifiedField::PlanetLiveDemo;
     namespace PlanetFocus = UnifiedField::PlanetAdaptiveFocus;
+    namespace PlanetCohort = UnifiedField::PlanetPatchCohort;
+    namespace PlanetFrame = UnifiedField::PlanetFrame;
     using PlanetPreviewMode = ProceduralScene::PlanetPreviewMode;
-    using LivePlanetTarget = std::variant<PlanetLive::Window, PlanetFocus::Key>;
+    using LivePlanetTarget = std::variant<PlanetLive::Window, PlanetFocus::Key, PlanetCohort::Key>;
     constexpr float kAsteroidPreviewHeight = 2.5f;
+
+    // One fixed coordinate mapping for this opt-in preview, for every view.
+    // +Y mean sea level is editor y=0; nothing re-centres as the camera moves.
+    // The orbit-to-ground experiment uses the current float ECS camera, not
+    // a global floating origin (that would affect every existing scene object).
+    constexpr UnifiedField::PlanetField::Planet kSurfaceWindowPlanet{6371000.0, PlanetRelief::MaxHeightMetres, 23, 0};
+    constexpr PlanetCohort::Settings kSurfaceWindowSettings{};
+    constexpr double kSurfaceWindowMetresPerUnit = UnifiedField::PlanetPatchPreview::MetresPerWorldUnit;
+    constexpr UnifiedField::Vec3 kSurfaceWindowCentre{0.0, -kSurfaceWindowPlanet.radius / kSurfaceWindowMetresPerUnit, 0.0};
 
     struct RetiredPlanetMesh
     {
@@ -184,6 +197,7 @@ namespace
         vector<Vertex> Vertices;
         shared_ptr<StaticMeshData> Prebuilt;
         bool Asteroid = false;
+        optional<PlanetFrame::RenderVec3> CohortOrigin;
     };
 
     struct LivePlanetState
@@ -205,6 +219,30 @@ namespace
     };
     LivePlanetState g_LivePlanet;
 
+    bool EncodeSurfaceWindowPosition(UnifiedField::Vec3 world, PlanetFrame::Position& out)
+    {
+        const auto axis = [](double value, int64_t& index, double& metres) {
+            constexpr double bound = static_cast<double>(UnifiedField::PlanetField::Lattice::MaxIndex);
+            if (!std::isfinite(value))
+                return false;
+            double cell = std::floor(value);
+            if (value - cell >= 0.5)
+                ++cell;
+            if (!(cell >= -bound && cell <= bound))
+                return false;
+            index = static_cast<int64_t>(cell);
+            metres = (value - cell) * kSurfaceWindowMetresPerUnit;
+            return true;
+        };
+        PlanetFrame::Position encoded;
+        if (!axis(world.x, encoded.key.x, encoded.metres.x) ||
+            !axis(world.y, encoded.key.y, encoded.metres.y) ||
+            !axis(world.z, encoded.key.z, encoded.metres.z))
+            return false;
+        out = encoded;
+        return true;
+    }
+
     optional<LivePlanetTarget> FindLivePlanetTarget(PlanetPreviewMode mode,
                                                    const optional<LivePlanetTarget>& previous)
     {
@@ -219,6 +257,30 @@ namespace
             const auto* prior = previous ? std::get_if<PlanetLive::Window>(&*previous) : nullptr;
             const auto window = PlanetLive::Select(p.x, p.z, prior ? optional<PlanetLive::Window>(*prior) : nullopt);
             return window ? optional<LivePlanetTarget>(*window) : nullopt;
+        }
+        if (mode == PlanetPreviewMode::PlanetSurfaceWindow)
+        {
+            if (!ComponentManager::HasComponent<CameraComponent>(camera))
+                return {};
+            const auto& cameraLens = ComponentManager::GetComponentUnchecked<CameraComponent>(camera);
+            if (cameraLens.IsOrthographic)
+                return {}; // This first selector cannot judge orthographic screen error.
+            UnifiedField::PlanetLod::Perspective lens;
+            if (const auto rows = GraphicsDevice::GetSceneHeight())
+                lens.viewportHeightPixels = rows;
+            lens.verticalFovRadians = cameraLens.Fov;
+            lens.nearMetres = static_cast<double>(cameraLens.NearClip) * kSurfaceWindowMetresPerUnit;
+            PlanetFrame::Position eye, centre;
+            if (!EncodeSurfaceWindowPosition({p.x, p.y, p.z}, eye) ||
+                !EncodeSurfaceWindowPosition(kSurfaceWindowCentre, centre))
+                return {};
+            const auto* prior = previous ? std::get_if<PlanetCohort::Key>(&*previous) : nullptr;
+            PlanetCohort::Selection selected;
+            if (PlanetCohort::Select(kSurfaceWindowPlanet, {kSurfaceWindowMetresPerUnit}, eye, centre, lens,
+                                     kSurfaceWindowSettings, prior ? optional<PlanetCohort::Key>(*prior) : nullopt,
+                                     selected) != PlanetCohort::Status::Ok)
+                return {};
+            return LivePlanetTarget(selected.key);
         }
         if (mode != PlanetPreviewMode::AdaptiveAsteroid)
             return {};
@@ -248,26 +310,98 @@ namespace
         if (const auto* window = std::get_if<PlanetLive::Window>(&target))
             return PlanetLive::Request(*window);
         PlanetStream::Request request;
+        if (const auto* cohort = std::get_if<PlanetCohort::Key>(&target))
+        {
+            if (PlanetCohort::MakeRequest(kSurfaceWindowPlanet, kSurfaceWindowSettings, *cohort, request)
+                != PlanetCohort::Status::Ok)
+                throw std::runtime_error("Planet surface window request rejected");
+            return request;
+        }
         request.asteroid.emplace(PlanetStream::AsteroidRequest{std::get<PlanetFocus::Key>(target), {}});
         return request;
     }
 
-    LivePlanetBuild BuildLivePlanet(PlanetStream::Work work)
+    bool ExpandSurfaceWindow(const PlanetStream::Batch& batch, PlanetCohort::Key key, vector<Vertex>& vertices,
+                             optional<PlanetFrame::RenderVec3>& origin)
     {
-        LivePlanetBuild build{PlanetStream::Bake(std::move(work), PlanetLive::Height), {}, {}, false};
+        if (batch.asteroid || batch.patches.size() != PlanetCohort::TileCount)
+            return false;
+        const double width = std::ldexp(kSurfaceWindowSettings.cellsPerAxis * kSurfaceWindowSettings.finestSpacing,
+                                        static_cast<int>(key.lod));
+        const auto& centre = key.centre;
+        const UnifiedField::Vec3 anchor{centre.x * width, centre.y * width, centre.z * width};
+        // Keep mesh coordinates close to the cohort. The only world-space
+        // conversion is its anchor, not each vertex's planet-scale position.
+        PlanetFrame::RenderVec3 displayOrigin;
+        if (PlanetFrame::ToRenderFloat({anchor.x, anchor.y - kSurfaceWindowPlanet.radius, anchor.z}, 2.0, displayOrigin)
+            != PlanetFrame::Status::Ok)
+            return false;
+
+        FieldSurface::Mesh combined;
+        constexpr size_t maxIndices = FieldMeshBridge::TriangleListByteBudget / sizeof(Vertex);
+        for (unsigned i = 0; i < PlanetCohort::TileCount; ++i)
+        {
+            const auto& patch = batch.patches[i];
+            const auto& chunk = patch.chunk;
+            if (chunk.x != centre.x - 1 + ((i >> 0u) & 1u) ||
+                chunk.y != centre.y - 1 + ((i >> 1u) & 1u) ||
+                chunk.z != centre.z - 1 + ((i >> 2u) & 1u))
+                return false;
+            const auto& p = patch.result.origin;
+            if (p.x != chunk.x * width || p.y != chunk.y * width || p.z != chunk.z * width)
+                return false;
+            using Status = UnifiedField::PlanetPatch::Status;
+            if (patch.status == Status::CulledInside || patch.status == Status::CulledOutside)
+                continue;
+            if (patch.status != Status::Ok)
+                return false;
+            const auto& mesh = patch.result.mesh;
+            if (mesh.indices.size() % 3 != 0 || mesh.indices.size() > maxIndices - combined.indices.size() ||
+                mesh.vertices.size() > maxIndices - combined.vertices.size())
+                return false;
+
+            const auto base = static_cast<uint32_t>(combined.vertices.size());
+            for (const auto& v : mesh.vertices)
+            {
+                combined.vertices.push_back({{((p.x - anchor.x) + v.position.x) / kSurfaceWindowMetresPerUnit,
+                                              ((p.y - anchor.y) + v.position.y) / kSurfaceWindowMetresPerUnit,
+                                              ((p.z - anchor.z) + v.position.z) / kSurfaceWindowMetresPerUnit}, v.normal});
+            }
+            for (const auto index : mesh.indices)
+            {
+                if (index >= mesh.vertices.size())
+                    return false;
+                combined.indices.push_back(base + index);
+            }
+        }
+        if (!FieldMeshBridge::Expand(combined, vertices))
+            return false;
+        constexpr float unitsPerMetre = 1.0f / static_cast<float>(kSurfaceWindowMetresPerUnit);
+        origin = PlanetFrame::RenderVec3{displayOrigin.x * unitsPerMetre, displayOrigin.y * unitsPerMetre,
+                                        displayOrigin.z * unitsPerMetre};
+        return true;
+    }
+
+    LivePlanetBuild BuildLivePlanet(PlanetStream::Work work, LivePlanetTarget target)
+    {
+        LivePlanetBuild build{PlanetStream::Bake(std::move(work), PlanetLive::Height), {}, {}, false, {}};
         if (const auto* batch = build.Completion.Result())
         {
             build.Asteroid = batch->asteroid.has_value();
-            const bool expanded = build.Asteroid
-                ? FieldMeshBridge::Expand(batch->asteroid->surface.mesh, build.Vertices)
-                : PlanetLive::Expand(*batch, build.Vertices);
+            bool expanded;
+            if (const auto* cohort = std::get_if<PlanetCohort::Key>(&target))
+                expanded = ExpandSurfaceWindow(*batch, *cohort, build.Vertices, build.CohortOrigin);
+            else
+                expanded = build.Asteroid
+                    ? FieldMeshBridge::Expand(batch->asteroid->surface.mesh, build.Vertices)
+                    : PlanetLive::Expand(*batch, build.Vertices);
             if (expanded)
             {
                 VGImportSettings settings{};
                 settings.BackgroundBuild = false; // No nested task surviving the latest-wins worker.
-                // The asteroid cut is the discrete LOD decision. Do not add a
-                // second authoring simplification chain to this preview mesh.
-                build.Prebuilt = PrimitiveGeometry::BuildStaticMeshData(build.Vertices, !build.Asteroid, &settings);
+                // Do not add authoring simplification to an explicitly selected cut.
+                build.Prebuilt = PrimitiveGeometry::BuildStaticMeshData(build.Vertices,
+                    !build.Asteroid && !build.CohortOrigin, &settings);
             }
         }
         return build;
@@ -321,9 +455,10 @@ namespace
         {
             object.Add<TransformComponent>().Add<MeshComponent>().Add<MaterialComponent>().Add<TerrainChunkComponent>();
             auto& transform = object.Get<TransformComponent>();
-            const float elevation = prepared.Asteroid ? kAsteroidPreviewHeight : 0.0f;
-            transform.Position = {0.0f, elevation, 0.0f};
-            XMStoreFloat4x4(&transform.WorldMatrix, XMMatrixTranslation(0.0f, elevation, 0.0f));
+            const auto translation = prepared.CohortOrigin.value_or(
+                PlanetFrame::RenderVec3{0.0f, prepared.Asteroid ? kAsteroidPreviewHeight : 0.0f, 0.0f});
+            transform.Position = {translation.x, translation.y, translation.z};
+            XMStoreFloat4x4(&transform.WorldMatrix, XMMatrixTranslation(translation.x, translation.y, translation.z));
             auto& material = object.Get<MaterialComponent>();
             material.ShaderClassMode = MaterialMode::Manual;
             material.ShaderClass = ShaderClass::PBR;
@@ -462,9 +597,11 @@ namespace
                 if (status != PlanetPublish::Status::Published)
                     (void)state.Coordinator.Discard(token);
                 const bool asteroid = state.Prepared->Asteroid;
+                const bool cohort = state.Prepared->CohortOrigin.has_value();
                 state.Prepared.reset();
                 state.Status = status != PlanetPublish::Status::Published
                     ? "転送に失敗したため、現在の形状を保持しました。"
+                    : cohort ? "惑星の直下地形を表示中（有限・同一 LOD）"
                     : asteroid ? "小惑星を表示中（閉じた混在 LOD）" : "地形を表示中（同一 LOD）";
             }
         }
@@ -476,7 +613,7 @@ namespace
                 state.InFlight = work->Id();
                 try
                 {
-                    state.Worker = async(launch::async, BuildLivePlanet, std::move(*work));
+                    state.Worker = async(launch::async, BuildLivePlanet, std::move(*work), *target);
                 }
                 catch (const std::exception& e)
                 {
@@ -1219,7 +1356,8 @@ void ProceduralScene::SetPlanetPreviewMode(PlanetPreviewMode mode)
         StopLivePlanet();
         return;
     }
-    if (mode != PlanetPreviewMode::TerrainCap && mode != PlanetPreviewMode::AdaptiveAsteroid)
+    if (mode != PlanetPreviewMode::TerrainCap && mode != PlanetPreviewMode::AdaptiveAsteroid &&
+        mode != PlanetPreviewMode::PlanetSurfaceWindow)
         return;
     // A mode change changes the requested key, not the effective resident.
     // It only replaces the visible preview once the new revision is staged.

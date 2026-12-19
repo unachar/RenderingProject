@@ -375,3 +375,22 @@ It does not contain the current view, exposure, render output, or a scene entity
 Loading a valid recipe queues a new preview and keeps the latest display on
 screen until the new calculation is ready. A malformed file does not change the
 recipe or preview. Saving does not overwrite an existing file.
+
+### Finite terrain below the perspective camera
+
+In **Field Studio → 追従プレビュー（試験）**, choose
+**惑星の直下地形（有限・同一 LOD）**. The ordinary perspective camera
+selects one 2×2×2 group of planet-local Cartesian tiles below it. Groups
+near other longitudes and latitudes have the same fixed planet transform;
+the camera and existing scene entities are not moved. One editor world unit
+represents 4,096 m, placing mean sea level at y=0 on the +Y side. For the
++Z side, try camera position (0, −1555.42, 1557) and point at the surface.
+The finite selection is independent of camera aim, and does not run for
+an orthographic view.
+
+Each group uses one LOD and the shared world lattice. Level changes and
+new group positions retain the existing visible group until the replacement
+is staged through the same single worker, upload and graphics fence path.
+A group is not persisted. It is not a whole-planet renderer, a mixed-LOD
+terrain frontier, an orbit scene transition, or a floating origin for the
+engine. Native visual checks are still required.

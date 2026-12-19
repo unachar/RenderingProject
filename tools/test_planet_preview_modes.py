@@ -21,6 +21,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 DOUBLES = r"""#include "rendering/field/planetpatchpreview.h"
 #include "rendering/field/planetpatchstream.h"
+#include "rendering/field/planetpatchcohort.h"
 #include "rendering/field/planetpatchpublish.h"
 #include <algorithm>
 #include <array>
@@ -33,6 +34,7 @@ DOUBLES = r"""#include "rendering/field/planetpatchpreview.h"
 #include <memory>
 #include <optional>
 #include <ranges>
+#include <stdexcept>
 #include <thread>
 #include <type_traits>
 #include <utility>
@@ -46,7 +48,12 @@ constexpr EntityID g_kINVALID_ENTITY=0;
 template<class T> using ComPtr=std::shared_ptr<T>;
 struct ID3D12Resource {};
 struct Vec3f {float x=0,y=0,z=0;};
-struct Vertex {std::array<float,12> data{};};
+struct Vertex {
+    Vec3f Pos,Normal;
+    struct {float x,y;} Tex;
+    struct {float x,y,z,w;} Color;
+};
+static_assert(sizeof(Vertex)==48);
 struct StaticMeshData {bool lods=false;};
 struct VGImportSettings {bool BackgroundBuild=true;};
 struct TransformComponent {Vec3f Position{},WorldMatrix{};};
@@ -62,6 +69,7 @@ struct Slot {
     TransformComponent tr;
     MeshComponent mesh;
     MaterialComponent mat;
+    Vec3f firstWorldVertex;
 };
 static std::array<Slot,32> slots;
 static CameraComponent fakeCamera;
@@ -143,28 +151,21 @@ struct PrimitiveGeometry {
         }
         return make_shared<StaticMeshData>(StaticMeshData{lods});
     }
-    static bool UploadVertices(EntityID id,const vector<Vertex>&,const shared_ptr<StaticMeshData>& mesh)
+    static bool UploadVertices(EntityID id,const vector<Vertex>& vertices,const shared_ptr<StaticMeshData>& mesh)
     {
         ++uploads;
         if(failUpload){++failures;return false;}
         slots[id].mesh={make_shared<ID3D12Resource>(),mesh};
+        const auto p=slots[id].tr.WorldMatrix;
+        const auto q=vertices.front().Pos;
+        slots[id].firstWorldVertex={p.x+q.x,p.y+q.y,p.z+q.z};
         return true;
     }
 };
 
-namespace FieldMeshBridge {
-    inline constexpr size_t TriangleListByteBudget=8u*1024u*1024u;
-    bool Expand(const FieldSurface::Mesh& source,vector<Vertex>& out)
-    {
-        if(source.indices.empty()||source.indices.size()%3!=0||source.indices.size()>TriangleListByteBudget/sizeof(Vertex))
-            return false;
-        out.resize(source.indices.size());
-        return true;
-    }
-}
 class ProceduralScene {
 public:
-    enum class PlanetPreviewMode { Off, TerrainCap, AdaptiveAsteroid };
+    enum class PlanetPreviewMode { Off, TerrainCap, AdaptiveAsteroid, PlanetSurfaceWindow };
     static void SetPlanetPreviewMode(PlanetPreviewMode);
     static PlanetPreviewMode GetPlanetPreviewMode();
     static void SetPlanetPreviewEnabled(bool);
@@ -279,6 +280,86 @@ static void RuntimeSequence()
     CHECK(ProceduralScene::GetPlanetPreviewMode()==Mode::Off && !g_LivePlanet.Worker.valid());
 }
 
+static void SurfaceWindowSequence()
+{
+    playing=false;
+    using Mode=ProceduralScene::PlanetPreviewMode;
+    using SurfaceKey=UnifiedField::PlanetPatchCohort::Key;
+    CHECK(ProceduralScene::GetPlanetPreviewMode()==Mode::Off);
+    slots[1].tr.Position={0,2.5f,0};
+    ProceduralScene::SetPlanetPreviewMode(Mode::TerrainCap);
+    TickUntil([&]{return Registry::IsCurrent(g_LivePlanet.Visible);});
+    const auto old=g_LivePlanet.Visible;
+    auto oldMesh=weak_ptr<ID3D12Resource>(slots[old.Id].mesh.VertexBuffer);
+    const auto uploadsBefore=uploads;
+
+    // Start on the -X side of the planet, then move to a distant +Z side
+    // while the first snapshot cannot finish. Camera coordinates never move.
+    constexpr float earthCentre=-6371000.0f/4096.0f;
+    slots[1].tr.Position={-1560,earthCentre,0};
+    ProceduralScene::SetPlanetPreviewMode(Mode::PlanetSurfaceWindow);
+    CHECK(ProceduralScene::GetPlanetPreviewMode()==Mode::PlanetSurfaceWindow);
+    ++pending;
+    blockAsteroid.store(true); workerEntered.store(false);
+    UpdateLivePlanet();
+    WaitOnly([&]{return workerEntered.load();});
+    CHECK(Registry::IsCurrent(old) && uploads==uploadsBefore);
+    CHECK(g_LivePlanet.Worker.valid());
+    CHECK(std::get<SurfaceKey>(*g_LivePlanet.Requested).centre.x<0);
+    const auto blocked=g_LivePlanet.InFlight;
+    slots[1].tr.Position={7,earthCentre,1940};
+    UpdateLivePlanet();
+    const auto wanted=g_LivePlanet.Revision;
+    CHECK(wanted>blocked.revision && Registry::IsCurrent(old));
+    const auto desiredFar=std::get<SurfaceKey>(*g_LivePlanet.Requested);
+    CHECK(desiredFar.lod>0 && desiredFar.centre.z>0 && desiredFar.centre.x==0);
+    blockAsteroid.store(false);
+    TickUntil([&]{return uploads>uploadsBefore;});
+    const auto far=g_LivePlanet.Visible;
+    CHECK(uploads==uploadsBefore+1 && !Registry::IsCurrent(old));
+    CHECK(g_LivePlanet.Coordinator.Displayed()->revision==wanted && slots[far.Id].terrain);
+    CHECK(!slots[far.Id].mesh.NaniteMesh->lods); // Does not use a second mesh LOD.
+    CHECK(slots[far.Id].tr.Position.z>1500 && slots[far.Id].tr.Position.z<1600);
+    CHECK(slots[far.Id].tr.Position.x==0 && slots[far.Id].tr.Position.y==earthCentre);
+    CHECK(slots[far.Id].tr.WorldMatrix.z==slots[far.Id].tr.Position.z);
+    CHECK(slots[far.Id].firstWorldVertex.z>1500 && slots[far.Id].firstWorldVertex.z<1600);
+    CHECK(slots[1].tr.Position.z==1940 && slots[1].tr.Position.y==earthCentre);
+    CHECK(!oldMesh.expired());
+    completed=pending;
+    UpdateLivePlanet();
+    CHECK(oldMesh.expired());
+
+    // Descending toward the same planet locality selects the fine cohort.
+    slots[1].tr.Position={7,earthCentre,1558};
+    UpdateLivePlanet();
+    CHECK(Registry::IsCurrent(far) && uploads==uploadsBefore+1);
+    CHECK(std::get<SurfaceKey>(*g_LivePlanet.Requested).lod==0);
+    TickUntil([&]{return uploads>uploadsBefore+1;});
+    CHECK(g_LivePlanet.Coordinator.Displayed()->revision>wanted);
+    const auto near=g_LivePlanet.Visible;
+    CHECK(!Registry::IsCurrent(far) && Registry::IsCurrent(near) && slots[near.Id].tr.Position.z>1500);
+
+    // Do not pretend perspective SSE works for the orthographic camera.
+    fakeCamera.IsOrthographic=true;
+    UpdateLivePlanet();
+    CHECK(Registry::IsCurrent(near) && !g_LivePlanet.Worker.valid() && uploads==uploadsBefore+2);
+    fakeCamera.IsOrthographic=false;
+    const auto beforeFailure=failures;
+    const auto visibleNearRevision=g_LivePlanet.Coordinator.Displayed()->revision;
+    slots[1].tr.Position={-1575,earthCentre,0};
+    failUpload=true;
+    TickUntil([&]{return failures>beforeFailure;});
+    failUpload=false;
+    CHECK(Registry::IsCurrent(near) && g_LivePlanet.Coordinator.Displayed()->revision==visibleNearRevision);
+    CHECK(!g_LivePlanet.Worker.valid() && !g_LivePlanet.Coordinator.Ready());
+
+    slots[1].tr.Position.x=std::numeric_limits<float>::infinity();
+    UpdateLivePlanet();
+    CHECK(Registry::IsCurrent(near) && !g_LivePlanet.Worker.valid() && !g_LivePlanet.Requested);
+    CHECK(ProceduralScene::StopPlanetPreviewForHistory());
+    CHECK(!Registry::IsCurrent(near) && ProceduralScene::GetPlanetPreviewMode()==Mode::Off);
+}
+
 static void BudgetRetention()
 {
     PlanetStream::Coordinator stream;
@@ -307,6 +388,7 @@ static void BudgetRetention()
 int main()
 {
     RuntimeSequence();
+    SurfaceWindowSequence();
     BudgetRetention();
     std::printf("production UpdateLivePlanet + real CPU workers, mocked ECS/GPU: %u checks passed\n",checks);
 }
@@ -316,6 +398,10 @@ int main()
 def main():
     cap = (ROOT / "source/rendering/field/planetpatchlive.h").read_text(encoding="utf-8-sig")
     scene = (ROOT / "source/procedural/proceduralscene.cpp").read_text(encoding="utf-8-sig")
+    bridge = (ROOT / "source/rendering/field/fieldmeshbridge.h").read_text(encoding="utf-8-sig")
+    # Compile the production vertex conversion against test-only Vertex and
+    # ECS/D3D types. Do not copy the Upload path (that needs the actual engine).
+    adapter = bridge[bridge.index("namespace FieldMeshBridge"):bridge.index("    // A fresh entity")] + "}"
     live = scene[scene.index("    namespace PlanetStream ="):scene.index("    float ChunkSize(")]
     setters = [definition(scene, signature) for signature in (
         "void ProceduralScene::SetPlanetPreviewMode(",
@@ -328,7 +414,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="planet-preview-modes-") as directory:
         src = Path(directory) / "preview.cpp"
         exe = Path(directory) / "preview"
-        src.write_text("\n".join([DOUBLES, cap[cap.index("namespace UnifiedField::PlanetLiveDemo"):],
+        src.write_text("\n".join([DOUBLES, adapter, cap[cap.index("namespace UnifiedField::PlanetLiveDemo"):],
                                   live, *setters, CASES]), encoding="utf-8")
         compiler = shlex.split(os.environ.get("CXX", "c++"))
         subprocess.run([*compiler, "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror",

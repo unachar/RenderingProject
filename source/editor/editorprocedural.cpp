@@ -549,7 +549,8 @@ void ImGuiManager::DrawProceduralWindow()
             struct PreviewOption { PreviewMode mode; const char* label; };
             constexpr PreviewOption choices[]{{PreviewMode::Off, "停止"},
                                                {PreviewMode::TerrainCap, "惑星地形（同一 LOD）"},
-                                               {PreviewMode::AdaptiveAsteroid, "小惑星（カメラ追従 LOD）"}};
+                                               {PreviewMode::AdaptiveAsteroid, "小惑星（カメラ追従 LOD）"},
+                                               {PreviewMode::PlanetSurfaceWindow, "惑星の直下地形（有限・同一 LOD）"}};
             const auto previewMode = ProceduralScene::GetPlanetPreviewMode();
             const char* liveLabel = choices[0].label;
             for (const auto& option : choices)
@@ -564,8 +565,12 @@ void ImGuiManager::DrawProceduralWindow()
                 ImGui::EndCombo();
             }
             ImGui::EndDisabled();
-            ImGui::TextWrapped("地形は原点周辺を追従し、小惑星はカメラに近い側を細分化します。"
-                               "プレビューは保存されず、Play や Undo/Redo で停止します。");
+            if (previewMode == PreviewMode::PlanetSurfaceWindow)
+                ImGui::TextWrapped("透視カメラの直下だけを生成します。惑星全体は描画しません。"
+                                   "離れた地点の例: カメラ位置 (0, -1555.42, 1557)。");
+            else
+                ImGui::TextWrapped("地形は原点周辺を追従し、小惑星はカメラに近い側を細分化します。");
+            ImGui::TextWrapped("プレビューは保存されず、Play や Undo/Redo で停止します。");
             ImGui::TextUnformatted(ProceduralScene::PlanetPreviewStatus());
             ImGui::Separator();
             enum class PlanetBake { Off, Baked, Thermal, AdaptiveAsteroid };
