@@ -31,6 +31,8 @@ args=(-spirv -fspv-target-env=vulkan1.2 -fvk-use-dx-layout -fvk-t-shift 1 0 -T c
   "$root/tools/unified_field_ao_software_test.hlsl" -Fo ambient.spv
 "$compiler" "${args[@]}" -Gis -fvk-u-shift 4 0 -E EvaluateGBuffer -I "$hlsl" \
   "$root/tools/unified_field_gbuffer_software_test.hlsl" -Fo field_gbuffer.spv
+"$compiler" "${args[@]}" -Gis -fvk-u-shift 4 0 -E EvaluateSphere -I "$hlsl" \
+  "$root/tools/unified_field_sphere_software_test.hlsl" -Fo field_sphere.spv
 "$compiler" "${args[@]}" -fvk-u-shift 2 0 -E main "$hlsl/UnifiedFieldMeshClassifyCS.hlsl" -Fo classify.spv
 "$compiler" "${args[@]}" -fvk-u-shift 4 0 -E ValidateReservations "$hlsl/UnifiedFieldMeshEmitCS.hlsl" -Fo validate.spv
 "$compiler" "${args[@]}" -fvk-u-shift 4 0 -E ValidateReservations -D UNIFIED_FIELD_MESH_VALIDATE_WAVE_OPS=1 \
@@ -1291,6 +1293,196 @@ void EvaluateFieldGBuffer(Harness& h) {
                 written,preserved,maxDepthError,maxUvError,maxReconstruction);
 }
 
+struct AnalyticSphereRay { F4 originMin, directionMax, tolerance; U4 program; };
+struct AnalyticSphereHit { F4 normalT; float lower, upper; uint32_t material,status; };
+struct AnalyticSphereInput {
+    AnalyticSphereRay ray;
+    FieldGBufferInput material;
+};
+struct AnalyticSphereResult {
+    AnalyticSphereHit hit;
+    FieldGBufferResult gbuffer;
+};
+static_assert(sizeof(AnalyticSphereRay)==64 && sizeof(AnalyticSphereHit)==32 &&
+              sizeof(AnalyticSphereInput)==336 && sizeof(AnalyticSphereResult)==160, "Analytic Sphere shader fixture ABI");
+
+long double SphereOracle(const AnalyticSphereRay& ray, const Node& n) {
+    long double aa=0, bb=0, cc=-static_cast<long double>(n.a[3])*n.a[3];
+    for (unsigned j=0;j<3;++j) {
+        const long double d=ray.directionMax[j], m=static_cast<long double>(ray.originMin[j])-n.a[j];
+        aa+=d*d; bb+=m*d; cc+=m*m;
+    }
+    const long double disc=bb*bb-aa*cc;
+    if (disc<0)
+        return std::numeric_limits<long double>::infinity();
+    const long double root=std::sqrt(disc);
+    for (const auto t : {(-bb-root)/aa,(-bb+root)/aa})
+        if (t>=ray.originMin[3] && t<=ray.directionMax[3])
+            return t;
+    return std::numeric_limits<long double>::infinity();
+}
+
+void EvaluateAnalyticSphere(Harness& h) {
+    constexpr uint32_t Hit=0, Miss=1, Invalid=2, Unresolved=3, Unsupported=4;
+    constexpr uint32_t Writes=0, NoGeometry=1, Ambiguous=3, Occluded=4;
+    const std::vector<Node> nodes{
+        {{0,0,5,1},{},{0,67,0,0}},
+        {{0,0,5,0},{1,1,1,0},{1,22,0,0}},
+        {{0,0,5,-1},{},{0,35,0,0}},
+        {{0,0,5,.75f},{},{0,59,0,0}},
+        {{0,0,512,.25f},{},{0,73,0,0}}
+    };
+    struct Case { AnalyticSphereInput in; uint32_t hit,render; };
+    const auto base = [&](bool jitter=false) {
+        Case c{};
+        c.in.ray={{0,0,0,0},{0,0,1,16},{.01f,0,0,0},{0,1,0,0}};
+        c.in.material.query.albedoDepthError={.2f,.55f,.3f,2e-6f};
+        c.in.material.query.materialAO={.1f,.6f,.04f,.72f};
+        c.in.material.query.emissionSceneZ={.8f,.2f,.1f,0};
+        c.in.material.query.shadow={.45f,.2f,.8f,0};
+        // Intentionally set a bogus caller proof; the Sphere adapter MUST
+        // replace it with its own proven bracket or publish no geometry.
+        c.in.material.query.proof={1,0,0,0};
+        c.in.material.view={F4{1,0,0,0},F4{0,1,0,0},F4{0,0,1,0},F4{0,0,0,1}};
+        const float jx=jitter?.001953125f:0, jy=jitter?-.0009765625f:0;
+        c.in.material.projection={F4{1.25f,0,0,0},F4{0,1.5f,0,0},F4{jx,jy,0,1},F4{0,0,.125f,0}};
+        c.hit=Hit;
+        c.render=Writes;
+        return c;
+    };
+    std::vector<Case> cases{base(),base(true)};
+    auto c=base();
+    c.in.ray.originMin[2]=5.f; // Inside-origin ray, select exit (not negative entry).
+    cases.push_back(c);
+    c=base();
+    c.in.ray.originMin[3]=4.5f; // Near plane starts inside, same first exit.
+    cases.push_back(c);
+    c=base();
+    c.in.ray.directionMax[2]=1.25f; // Parameter is not metre length unless the direction is unit.
+    cases.push_back(c);
+    c=base();
+    c.in.ray.program[0]=3;
+    cases.push_back(c);
+    c=base();
+    c.in.ray.program[0]=4;
+    c.in.ray.directionMax[3]=1024;
+    c.in.ray.tolerance[0]=.1f;
+    cases.push_back(c); // distant small sphere on-axis; stable candidate and signed proof
+    c=base();
+    c.in.material.query.emissionSceneZ[3]=.047f; // closer conventional geometry
+    c.render=Occluded;
+    cases.push_back(c);
+    c.in.material.query.emissionSceneZ[3]=.03125f;
+    c.render=Ambiguous;
+    cases.push_back(c);
+
+    c=base();
+    c.in.ray.originMin[3]=4.f; // Mathematically exactly the entry; no strict initial sign.
+    c.hit=Unresolved; c.render=NoGeometry;
+    cases.push_back(c);
+    c=base();
+    c.in.ray.directionMax[3]=4.f; // Hit exactly at terminal clip boundary; don't move past it.
+    c.hit=Unresolved; c.render=NoGeometry;
+    cases.push_back(c);
+    c=base();
+    c.in.ray.originMin[0]=1.f;
+    c.hit=Unresolved; c.render=NoGeometry; // Exact tangent; not a proved crossing.
+    cases.push_back(c);
+    c.in.ray.originMin[0]=std::nextafter(1.f,0.f);
+    cases.push_back(c); // Almost tangent; width/sign proof intentionally fails.
+    c.in.ray.originMin[0]=1.00025f;
+    c.hit=Miss;
+    cases.push_back(c); // Near tangent but distinguishably outside.
+    c=base();
+    c.in.ray.directionMax[3]=3.9f;
+    c.hit=Miss; c.render=NoGeometry;
+    cases.push_back(c);
+    c=base();
+    c.in.ray.directionMax[2]=-1.f;
+    c.hit=Miss; c.render=NoGeometry;
+    cases.push_back(c);
+    c=base();
+    c.in.ray.program[0]=1; c.hit=Unsupported; c.render=NoGeometry;
+    cases.push_back(c);
+    c.in.ray.program={0,2,0,0};
+    cases.push_back(c);
+    c.in.ray.program={std::numeric_limits<uint32_t>::max(),1,0,0};
+    c.hit=Invalid;
+    cases.push_back(c);
+    c=base();
+    c.in.ray.program[0]=2; c.hit=Invalid; c.render=NoGeometry;
+    cases.push_back(c);
+    c=base(); c.in.ray.directionMax[0]=std::numeric_limits<float>::denorm_min();
+    c.hit=Invalid; c.render=NoGeometry; cases.push_back(c);
+    for (unsigned i=0;i<96;++i) {
+        c=base(i%2!=0);
+        c.in.ray.originMin[0]=float(int(i%11)-5)*.063f;
+        c.in.ray.originMin[1]=float(int(i%13)-6)*.059f;
+        c.in.ray.directionMax[0]=float(int(i%7)-3)*.0063f;
+        c.in.ray.directionMax[1]=float(int(i%5)-2)*.008f;
+        cases.push_back(c);
+    }
+
+    const auto pipeline=h.Compile("field_sphere.spv","EvaluateSphere");
+    Buffer control,packed,input,out;
+    const uint32_t groups=(static_cast<uint32_t>(cases.size())+15u)/16u+1u;
+    h.Alloc(control,sizeof(U4)); h.Alloc(packed,nodes.size()*sizeof(Node));
+    h.Alloc(input,cases.size()*sizeof(AnalyticSphereInput)); h.Alloc(out,groups*16u*sizeof(AnalyticSphereResult));
+    *control.As<U4>()={static_cast<uint32_t>(cases.size()),0,0,0};
+    std::memcpy(packed.data,nodes.data(),packed.size);
+    h.Bind(0,control); h.Bind(1,packed); h.Bind(2,input); h.Bind(4,out);
+    FieldGBufferResult initial{};
+    for (size_t part=0;part<6;++part) initial.mrt[part]={float(part)*.1f,.4f,.5f,.6f};
+    initial.projection={.25f,.5f,.7f,.7f};
+    double maxWidth=0,maxDepth=0;
+    size_t proved=0,written=0,preserved=0;
+    for (unsigned run=0;run<2;++run) {
+        if (run) {
+            cases[0].in.ray.program[0]=3;
+            cases[1].in.ray.originMin[0]=1.00025f;
+            cases[1].hit=Miss; cases[1].render=NoGeometry;
+        }
+        Harness::Fill(out,0x87);
+        for (size_t i=0;i<cases.size();++i) {
+            input.As<AnalyticSphereInput>()[i]=cases[i].in;
+            out.As<AnalyticSphereResult>()[i].gbuffer=initial;
+        }
+        h.Dispatch({{pipeline,groups}});
+        const auto* result=out.As<AnalyticSphereResult>();
+        for (size_t i=0;i<cases.size();++i) {
+            const auto& x=cases[i];
+            const auto& a=result[i];
+            Require(a.hit.status==x.hit,"Sphere proof status at "+std::to_string(i)+" actual "+std::to_string(a.hit.status));
+            Require(a.gbuffer.status[0]==x.render,"Sphere GBuffer status at "+std::to_string(i)+" actual "+std::to_string(a.gbuffer.status[0]));
+            if (x.hit==Hit) {
+                const auto& node=nodes[x.in.ray.program[0]];
+                const auto expected=SphereOracle(x.in.ray,node);
+                Require(expected>=a.hit.lower && expected<=a.hit.upper && a.hit.normalT[3]>=a.hit.lower &&
+                    a.hit.normalT[3]<=a.hit.upper && a.hit.upper-a.hit.lower<=x.in.ray.tolerance[0] &&
+                    a.hit.material==node.meta[1],"Sphere bracket excluded true first root or lost packed material");
+                maxWidth=(std::max)(maxWidth,static_cast<double>(a.hit.upper)-a.hit.lower);
+                ++proved;
+            }
+            if (x.render==Writes) {
+                const double selectedZ=x.in.ray.originMin[2]+double(a.hit.normalT[3])*x.in.ray.directionMax[2];
+                const double zError=std::abs(.125/selectedZ-a.gbuffer.mrt[2][0]);
+                maxDepth=(std::max)(maxDepth,zError);
+                Require(zError<2e-7 && a.gbuffer.mrt[2][0]==a.gbuffer.projection[3] &&
+                        a.gbuffer.mrt[1][3]==0.f && a.gbuffer.mrt[3][3]==11.f &&
+                        a.gbuffer.mrt[5][3]==x.in.material.query.materialAO[3],"Sphere does not match ordinary reverse-Z PBR MRT");
+                ++written;
+            } else {
+                Require(a.gbuffer.mrt==initial.mrt && a.gbuffer.projection==initial.projection,"Sphere changed unproven/occluded GBuffer");
+                ++preserved;
+            }
+        }
+        for (size_t i=cases.size()*sizeof(AnalyticSphereResult);i<out.size;++i)
+            Require(out.As<unsigned char>()[i]==0x87,"Sphere dispatch overwrote tail");
+    }
+    std::printf("Runtime field Sphere: %zu certified first-root brackets, %zu ordinary MRT writes / %zu preserved; max bracket %.9g, depth error %.9g\n",
+                proved,written,preserved,maxWidth,maxDepth);
+}
+
 int main() {
     try {
         Harness h;
@@ -1302,6 +1494,7 @@ int main() {
         EvaluateVolume(h);
         EvaluateAmbient(h);
         EvaluateFieldGBuffer(h);
+        EvaluateAnalyticSphere(h);
     } catch (const std::exception& e) {
         std::fprintf(stderr, "%s\n", e.what());
         return 1;
