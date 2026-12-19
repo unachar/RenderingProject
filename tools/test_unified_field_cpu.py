@@ -12,16 +12,16 @@ from tempfile import TemporaryDirectory
 ROOT = Path(__file__).resolve().parents[1]
 CXX_CASES = (
     "field_core", "field_surface", "field_presets", "physical_fields", "field_shapes",
-    "field_trace", "field_lighting", "field_grid", "field_brick_bounds", "field_mesh_budget", "field_mesh_dispatch", "field_volume_optics", "field_volume_ray", "field_volume_intervals", "field_volume_presets", "field_volume_preview", "field_volume_shadow", "field_recipe", "field_natural_presets", "field_graph", "field_graph_authoring", "field_graph_asset",
+    "field_trace", "field_lighting", "field_grid", "field_brick_bounds", "field_mesh_budget", "field_mesh_dispatch", "field_mesh_readback", "field_volume_optics", "field_volume_ray", "field_volume_intervals", "field_volume_presets", "field_volume_preview", "field_volume_asset", "field_volume_shadow", "field_recipe", "field_natural_presets", "field_graph", "field_graph_authoring", "field_graph_asset",
     "planet_field", "planet_field_chunks", "planet_relief", "planet_patch", "planet_patch_preview",
-    "planet_patch_stream", "planet_patch_publish", "planet_patch_live", "planet_transition",
+    "planet_patch_stream", "planet_patch_publish", "planet_patch_live", "planet_patch_cohort", "planet_transition",
     "planet_adaptive_surface", "planet_adaptive_demo", "planet_adaptive_cut", "planet_adaptive_open", "planet_adaptive_focus",
     "planet_erosion", "planet_patch_erosion", "planet_frame", "planet_horizon", "planet_lod", "planet_material", "planet_atmosphere_frame",
 )
 PY_CASES = ("planet_history_id_reuse", "planet_preview_modes", "planet_transition_topology")
 STUB_PREFIX = "tools/field_mesh_bridge_cpu_test"
 BRIDGE_CASE = "field_mesh_bridge"
-STUBBED = {"planet_patch_live", "planet_adaptive_demo", "planet_adaptive_focus", BRIDGE_CASE}
+STUBBED = {"planet_patch_live", "planet_adaptive_demo", "planet_adaptive_focus", "planet_patch_cohort", BRIDGE_CASE}
 CASES = CXX_CASES + (BRIDGE_CASE,) + PY_CASES
 
 
