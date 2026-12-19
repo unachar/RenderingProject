@@ -227,7 +227,8 @@ namespace
             InitPipeline(shader);
         }
 
-        std::vector<HalfPixel> Draw(const O::PackedTexture& texture, const Uniforms& p) const
+        template<class Params>
+        std::vector<HalfPixel> Draw(const O::PackedTexture& texture, const Params& p) const
         {
             Buffer upload, result, config;
             TextureAllocation volume, view;
@@ -295,6 +296,7 @@ namespace
     };
 }
 
+#ifndef UNIFIED_OPTICAL_IMAGE_ONLY_FIXTURE
 int main(int argc, char** argv)
 {
     try
@@ -360,3 +362,4 @@ int main(int argc, char** argv)
         return 1;
     }
 }
+#endif

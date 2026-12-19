@@ -554,3 +554,17 @@ Placement is relative to its sea-level datum (4096 m per scene unit),
 not the live planet's position. The placed mesh uses the ordinary scene
 save path. The fixed recipe is not a generic `.fieldrecipe` and has no
 live streaming, collision enclosure, or automatic placement.
+
+### Proven-empty optical bricks
+
+The 32³ optical proof seals exactly zero extinction and emission with
+the same immutable half-precision texture payload. A 4-cell brick is
+skipped only when its interpolation nodes and one-node halo are empty.
+Small nonzero half values and mixed boundary bricks remain sampled.
+Unsupported dimensions or a mismatched resident payload take the dense path.
+
+The software Vulkan comparison keeps all 176,892 half channels bit-exact.
+Its Nebula samples 71 proven-empty bricks out of 512, reducing texture
+evaluations from 217,088 to 141,343 in the tested oblique perspective.
+This is fewer evaluations, not a measured FPS or VRAM improvement.
+The production D3D12 optical preview still uses the existing dense PSO.
