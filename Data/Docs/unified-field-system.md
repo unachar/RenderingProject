@@ -506,3 +506,14 @@ The portable Earth-window case samples the engine's existing Earth relief
 over a 40.96 × 24.58 km area in two orientations. It crosses 1,024 m and
 2,048 m cells and checks the actual float-expanded mesh. This is a bounded
 CPU mesh check, not a complete live planet cut or moving-camera LOD.
+
+### Sea-level patch generation
+
+The portable sea-level builder uses the same radial datum, chunk order,
+spacing and local anchors as an existing terrain cohort. It produces a
+separate zero-elevation shell; it neither alters terrain nor starts its
+own stream. Empty matched batches are valid. Stale, mismatched, or
+over-budget batches leave the previous result untouched. The numerical
+chord bound describes ideal per-cell interpolation, not final depth
+accuracy. Water has not been connected to a scene material, opaque terrain
+occlusion, reflection, or refraction.

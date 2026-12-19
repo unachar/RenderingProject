@@ -16,7 +16,7 @@ CXX_CASES = (
     "planet_field", "planet_field_chunks", "planet_relief", "planet_patch", "planet_patch_preview",
     "planet_patch_stream", "planet_patch_publish", "planet_patch_live", "planet_patch_cohort", "planet_transition",
     "planet_adaptive_surface", "planet_adaptive_demo", "planet_adaptive_cut", "planet_adaptive_open", "planet_adaptive_earth_window", "planet_adaptive_focus",
-    "planet_erosion", "planet_patch_erosion", "planet_hydraulic", "planet_frame", "planet_preview_geometry", "planet_horizon", "planet_lod", "planet_material", "planet_atmosphere_frame",
+    "planet_erosion", "planet_patch_erosion", "planet_hydraulic", "planet_water_patch", "planet_frame", "planet_preview_geometry", "planet_horizon", "planet_lod", "planet_material", "planet_atmosphere_frame",
 )
 PY_CASES = ("planet_history_id_reuse", "planet_preview_modes", "planet_transition_topology", "field_preview_scene_hook", "field_volume_editor_service", "field_mesh_editor_hooks")
 STUB_PREFIX = "tools/field_mesh_bridge_cpu_test"
