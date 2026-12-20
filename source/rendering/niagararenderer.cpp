@@ -557,44 +557,38 @@ namespace
                 Quad(vertices, {first - side, first + side, second - side, second + side}, item.Color, 0);
                 continue;
             }
-            const auto center = XMLoadFloat3(&item.Position);
-            const float radius = item.Particle->Size * item.Scale * 0.5f;
-            const auto horizontal = XMVectorScale(right, radius);
-            const auto vertical = XMVectorScale(up, radius);
             if (item.Emitter->Renderer == Niagara::RendererKind::Mesh)
             {
-                // Built-in unit cube. Each face receives a fixed light factor to make its volume readable.
-                for (int axis = 0; axis < 3; ++axis)
+                // Bits 0/1/2 select +X/+Y/+Z. A cube shares eight positions; color and UV remain per face.
+                static constexpr unsigned faceCorners[6][4] = {
+                    {0, 2, 4, 6}, {1, 3, 5, 7}, {0, 4, 1, 5}, {2, 6, 3, 7}, {0, 1, 2, 3}, {4, 5, 6, 7}};
+                std::array<XMVECTOR, 8> positions;
+                const auto center = XMLoadFloat3(&item.Particle->Position);
+                const float radius = item.Particle->Size * 0.5f;
+                for (unsigned i = 0; i < positions.size(); ++i)
                 {
-                    for (int side = -1; side <= 1; side += 2)
-                    {
-                        std::array<XMVECTOR, 4> corners;
-                        for (int corner = 0; corner < 4; ++corner)
-                        {
-                            float xyz[3]{};
-                            xyz[axis] = static_cast<float>(side);
-                            xyz[(axis + 1) % 3] = -1.0f + 2.0f * (corner & 1);
-                            xyz[(axis + 2) % 3] = -1.0f + static_cast<float>(corner & 2);
-                            auto offset = XMVectorSet(xyz[0], xyz[1], xyz[2], 0);
-                            offset = XMVectorScale(offset, item.Particle->Size * 0.5f);
-                            auto local = XMVectorAdd(XMLoadFloat3(&item.Particle->Position), offset);
-                            if (item.Emitter->LocalSpace)
-                            {
-                                local = XMVector3TransformCoord(local, world);
-                            }
-                            corners[corner] = local;
-                        }
-                        auto color = item.Color;
-                        const float lighting = 0.55f + axis * 0.15f;
-                        color.x *= lighting;
-                        color.y *= lighting;
-                        color.z *= lighting;
-                        Quad(vertices, corners, color, 0);
-                    }
+                    const auto direction = XMVectorSet((i & 1) ? 1.f : -1.f, (i & 2) ? 1.f : -1.f,
+                                                       (i & 4) ? 1.f : -1.f, 0.f);
+                    const auto point = XMVectorAdd(center, XMVectorScale(direction, radius));
+                    positions[i] = item.Emitter->LocalSpace ? XMVector3TransformCoord(point, world) : point;
+                }
+                for (unsigned face = 0; face < 6; ++face)
+                {
+                    const auto& c = faceCorners[face];
+                    auto color = item.Color;
+                    const float lighting = 0.55f + (face / 2) * 0.15f;
+                    color.x *= lighting;
+                    color.y *= lighting;
+                    color.z *= lighting;
+                    Quad(vertices, {positions[c[0]], positions[c[1]], positions[c[2]], positions[c[3]]}, color, 0);
                 }
             }
             else
             {
+                const auto center = XMLoadFloat3(&item.Position);
+                const float radius = item.Particle->Size * item.Scale * 0.5f;
+                const auto horizontal = XMVectorScale(right, radius);
+                const auto vertical = XMVectorScale(up, radius);
                 Quad(vertices,
                      {center - horizontal + vertical, center + horizontal + vertical, center - horizontal - vertical,
                       center + horizontal - vertical},
