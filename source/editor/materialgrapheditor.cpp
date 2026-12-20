@@ -4060,10 +4060,44 @@ namespace
                 output = &node;
             }
         }
-        if (!output)
+        if (!output || graph.Links.empty())
         {
             return;
         }
+        // 配置中に接続は変わらない。FindPinNode と同じく 0 は無効で、重複時は先頭の所有者を使う。
+        struct LayoutPin
+        {
+            uint64_t Owner;
+            float Order = 1e9f;
+        };
+        std::unordered_map<uint64_t, LayoutPin> pins;
+        for (const auto& node : graph.Nodes)
+        {
+            const auto add = [&](uint64_t pin) {
+                if (pin != 0)
+                    pins.try_emplace(pin, LayoutPin{node.Id});
+            };
+            add(node.OutputPin);
+            for (const auto pin : node.SplitPins)
+                add(pin);
+            for (const auto pin : node.InputPins)
+                add(pin);
+        }
+
+        std::vector<std::pair<uint64_t, uint64_t>> edges;
+        edges.reserve(graph.Links.size());
+        for (const auto& link : graph.Links)
+        {
+            const auto source = pins.find(link.SourcePin);
+            if (source == pins.end())
+                continue;
+            // ピン高さはリンク先の所有者がなくても使う。分割ピンも個別に最小値を保持する。
+            if (const auto height = document.PinY.find(link.TargetPin); height != document.PinY.end())
+                source->second.Order = (std::min)(source->second.Order, height->second);
+            if (const auto target = pins.find(link.TargetPin); target != pins.end())
+                edges.emplace_back(source->second.Owner, target->second.Owner);
+        }
+
         std::unordered_map<uint64_t, int> depth;
         depth[output->Id] = 0;
         // 最長経路で深さを決める（グラフは非巡回）
@@ -4071,21 +4105,15 @@ namespace
         for (int iteration = 0; changed && iteration < 512; ++iteration)
         {
             changed = false;
-            for (const auto& link : graph.Links)
+            for (const auto& [source, target] : edges)
             {
-                const auto* target = graph.FindPinNode(link.TargetPin);
-                const auto* source = graph.FindPinNode(link.SourcePin);
-                if (!target || !source)
-                {
-                    continue;
-                }
-                const auto found = depth.find(target->Id);
+                const auto found = depth.find(target);
                 if (found == depth.end())
                 {
                     continue;
                 }
                 const int candidate = found->second + 1;
-                auto& current = depth[source->Id];
+                auto& current = depth[source];
                 if (current < candidate)
                 {
                     current = candidate;
@@ -4098,17 +4126,29 @@ namespace
         {
             maxDepth = (std::max)(maxDepth, d);
         }
-        std::vector<std::vector<MaterialGraphNode*>> layers(maxDepth + 1);
+        struct LayoutEntry
+        {
+            MaterialGraphNode* Node;
+            float Order;
+        };
+        std::vector<std::vector<LayoutEntry>> layers(maxDepth + 1);
         for (auto& node : graph.Nodes)
         {
             const auto found = depth.find(node.Id);
             if (found != depth.end())
             {
-                layers[found->second].push_back(&node);
+                float order = 1e9f;
+                const auto include = [&](uint64_t pin) {
+                    if (const auto item = pins.find(pin); item != pins.end())
+                        order = (std::min)(order, item->second.Order);
+                };
+                include(node.OutputPin);
+                for (const auto pin : node.SplitPins)
+                    include(pin);
+                layers[found->second].push_back({&node, order});
             }
         }
         // 各層の並び：接続先のピンの高さ順（交差を減らす）
-        std::unordered_map<uint64_t, float> pinOrder;
         const ImVec2 outputPosition = Nodes::GetNodePosition(Nodes::NodeId(output->Id));
         const ImVec2 outputSize = Nodes::GetNodeSize(Nodes::NodeId(output->Id));
         float columnRight = outputPosition.x - 90.0f;
@@ -4116,36 +4156,21 @@ namespace
         for (int layer = 1; layer <= maxDepth; ++layer)
         {
             auto& nodes = layers[layer];
-            auto key = [&](const MaterialGraphNode* node) {
-                float best = 1e9f;
-                for (const auto& link : graph.Links)
-                {
-                    if (node->OwnsOutput(link.SourcePin))
-                    {
-                        const auto found = document.PinY.find(link.TargetPin);
-                        if (found != document.PinY.end())
-                        {
-                            best = (std::min)(best, found->second);
-                        }
-                    }
-                }
-                return best;
-            };
             std::stable_sort(nodes.begin(), nodes.end(),
-                             [&](const auto* a, const auto* b) { return key(a) < key(b); });
+                             [](const auto& a, const auto& b) { return a.Order < b.Order; });
             float columnWidth = 0.0f;
             float totalHeight = 0.0f;
-            for (const auto* node : nodes)
+            for (const auto& entry : nodes)
             {
-                const ImVec2 size = Nodes::GetNodeSize(Nodes::NodeId(node->Id));
+                const ImVec2 size = Nodes::GetNodeSize(Nodes::NodeId(entry.Node->Id));
                 columnWidth = (std::max)(columnWidth, size.x);
                 totalHeight += size.y + 32.0f;
             }
             float y = centerY - totalHeight * 0.5f;
-            for (auto* node : nodes)
+            for (const auto& entry : nodes)
             {
-                const ImVec2 size = Nodes::GetNodeSize(Nodes::NodeId(node->Id));
-                MoveNode(*node, ImVec2(columnRight - size.x, y));
+                const ImVec2 size = Nodes::GetNodeSize(Nodes::NodeId(entry.Node->Id));
+                MoveNode(*entry.Node, ImVec2(columnRight - size.x, y));
                 y += size.y + 32.0f;
             }
             columnRight -= columnWidth + 90.0f;

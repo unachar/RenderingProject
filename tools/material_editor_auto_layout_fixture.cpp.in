@@ -1,0 +1,144 @@
+#include "materialgraph.h"
+#include "imgui.h"
+#include <algorithm>
+#include <bit>
+#include <cmath>
+#include <cstdio>
+#include <limits>
+#include <random>
+#include <stdexcept>
+#include <tuple>
+using Kind = MaterialNodeKind;
+using Id = uint64_t;
+static size_t ownerQueries, keyReads, oracleOrderChecks, cases;
+struct PinHeights : std::unordered_map<Id, float> {
+    auto find(Id id) const { ++keyReads; return std::unordered_map<Id,float>::find(id); }
+};
+struct GraphDocument { MaterialGraph Graph; PinHeights PinY; };
+namespace Nodes {
+    using NodeId = Id;
+    struct Ui { std::unordered_map<Id, ImVec2> position, size; std::vector<std::tuple<Id,uint32_t,uint32_t>> writes; };
+    Ui ui;
+    ImVec2 GetNodePosition(NodeId id) { return ui.position.at(id); }
+    ImVec2 GetNodeSize(NodeId id) { return ui.size.at(id); }
+    void SetNodePosition(NodeId id, ImVec2 p) {
+        ui.position[id] = p;
+        ui.writes.emplace_back(id,std::bit_cast<uint32_t>(p.x),std::bit_cast<uint32_t>(p.y));
+    }
+}
+// PRODUCTION_FIND_PIN
+// PRODUCTION_LAYOUT
+// Ordered relaxation and comparison-time wire scans are the original layout rules.
+// A wire's endpoints cannot change during this action.
+void Oracle(GraphDocument& doc) {
+    auto& g = doc.Graph;
+    const MaterialGraphNode* out = nullptr;
+    for (auto& n : g.Nodes) if (n.Kind == Kind::Output) out=&n;
+    if (!out) return;
+    std::vector<std::pair<Id,Id>> wires;
+    for (auto& w : g.Links) {
+        auto* a = g.FindPinNode(w.SourcePin); auto* b = g.FindPinNode(w.TargetPin);
+        if (a && b) wires.emplace_back(a->Id,b->Id);
+    }
+    std::unordered_map<Id,int> depth{{out->Id,0}};
+    int maxD=0;
+    for(int step=0; step<512; ++step) {
+        bool changed=false;
+        for(auto [a,b]:wires) if(depth.count(b)) {
+            const auto d=depth.at(b)+1;
+            if(depth[a]<d) { depth[a]=d; maxD=std::max(d,maxD); changed=true; }
+        }
+        if (!changed) break;
+    }
+    auto pos=Nodes::GetNodePosition(out->Id); auto sz=Nodes::GetNodeSize(out->Id);
+    float right=pos.x-90.f, cy=pos.y+sz.y*.5f;
+    for(int d=1; d<=maxD; ++d) {
+        std::vector<MaterialGraphNode*> layer;
+        for(auto& n:g.Nodes) if(depth.count(n.Id)&&depth.at(n.Id)==d) layer.push_back(&n);
+        auto key=[&](auto* n) {
+            float k=1e9f;
+            for(auto& w:g.Links) { ++oracleOrderChecks;
+                if(n->OwnsOutput(w.SourcePin)) {
+                    auto i=doc.PinY.find(w.TargetPin); if(i!=doc.PinY.end()) k=std::min(k,i->second);
+                }
+            }
+            return k;
+        };
+        std::stable_sort(layer.begin(),layer.end(),[&](auto* a,auto* b){return key(a)<key(b);});
+        float width=0.f,height=0.f;
+        for(auto* n:layer) { auto s=Nodes::GetNodeSize(n->Id);width=std::max(width,s.x);height+=s.y+32.f; }
+        float y=cy-height*.5f;
+        for(auto* n:layer) { auto s=Nodes::GetNodeSize(n->Id);MoveNode(*n,{right-s.x,y});y+=s.y+32.f; }
+        right-=width+90.f;
+    }
+}
+GraphDocument Make(int count) {
+    GraphDocument d;
+    for(int i=0;i<count;++i) {
+        MaterialGraphNode n; n.Id=i+1; n.Kind=i==0?Kind::Output:Kind::Multiply;
+        const Id base=n.Id*8; n.OutputPin=base+1; n.InputPins={base+2,base+3};
+        n.SplitPins={base+4,base+5}; n.Position={float(i)*.35f-17.f,18.4f+float(i)*.25f};
+        d.Graph.Nodes.push_back(n);
+        for(auto p:n.InputPins) d.PinY[p]=float((p*7)%17)-8.f;
+    }
+    return d;
+}
+void Link(GraphDocument& d,int a,int b,int split=0) {
+    auto& from=d.Graph.Nodes.at(a); auto& to=d.Graph.Nodes.at(b);
+    d.Graph.Links.push_back({d.Graph.Links.size()+1,split?from.SplitPins.at(split-1):from.OutputPin,
+                             to.InputPins[d.Graph.Links.size()%2]});
+}
+void Check(GraphDocument d, bool large=false) {
+    ++cases; auto copy=d;
+    Nodes::Ui start;
+    for(auto& n:d.Graph.Nodes) {
+        start.position[n.Id]={n.Position[0],n.Position[1]};
+        start.size[n.Id]={80.25f+float(n.Id%9),22.6f+float(n.Id%23)};
+    }
+    Nodes::ui=start; oracleOrderChecks=0; Oracle(copy); auto expected=Nodes::ui.writes;
+    Nodes::ui=start; ownerQueries=keyReads=0; AutoLayout(d);
+    if(expected!=Nodes::ui.writes) throw std::runtime_error("coordinate/order mismatch in case "+std::to_string(cases));
+    for(size_t i=0;i<d.Graph.Nodes.size();++i)
+        if(d.Graph.Nodes[i].Position!=copy.Graph.Nodes[i].Position) throw std::runtime_error("stored position changed");
+    if(large) {
+        std::printf("nodes=%zu links=%zu moves=%zu full-pin-owner calls=%zu pin-height reads=%zu legacy sort-wire checks=%zu\n",
+                    d.Graph.Nodes.size(),d.Graph.Links.size(),expected.size(),ownerQueries,keyReads,oracleOrderChecks);
+        std::fflush(stdout);
+        if(ownerQueries || keyReads>d.Graph.Links.size()) throw std::runtime_error("repeated endpoint or ordering work");
+    }
+}
+int main() {
+    Check(Make(0)); auto no=Make(1); no.Graph.Nodes.front().Kind=Kind::Constant; Check(no); Check(Make(8));
+    std::mt19937 rng(0x8754u);
+    for(int trial=0;trial<170;++trial) {
+        int n=2+int(rng()%40);auto d=Make(n);
+        for(int i=1;i<n;++i) for(int j=0;j<2;++j) if(rng()%4) Link(d,i,int(rng()%i),rng()%3);
+        if(trial%7==0) d.Graph.Nodes[n/2].Kind=Kind::Output;
+        if(trial%4==0) d.Graph.Nodes.back().Id=d.Graph.Nodes.front().Id;
+        if(trial%3==0) d.Graph.Nodes.back().SplitPins[1]=d.Graph.Nodes.front().InputPins[0];
+        if(trial%2==0) d.Graph.Links.push_back({0,0,0});
+        d.Graph.Links.push_back({1,d.Graph.Nodes.back().OutputPin,50000}); d.PinY[50000]=-100.f;
+        d.PinY[d.Graph.Nodes.front().InputPins[0]]=std::numeric_limits<float>::quiet_NaN();
+        d.PinY.erase(d.Graph.Nodes.back().InputPins[0]); std::shuffle(d.Graph.Links.begin(),d.Graph.Links.end(),rng);
+        Check(d);
+    }
+    // Even malformed shared outputs contribute to both nodes' sort keys, but
+    // endpoint ownership stays with the first node in document order.
+    auto aliases=Make(6);
+    for(int i=1;i<6;++i) Link(aliases,i,0,1);
+    aliases.Graph.Nodes[1].OutputPin=aliases.Graph.Nodes[2].OutputPin;
+    aliases.Graph.Links.push_back({88,aliases.Graph.Nodes[2].OutputPin,55000});
+    aliases.PinY[55000]=-std::numeric_limits<float>::infinity();
+    aliases.Graph.Nodes[4].OutputPin=0;
+    aliases.Graph.Nodes[5].SplitPins.push_back(0);
+    aliases.Graph.Links.push_back({90,0,55000});
+    aliases.Graph.Nodes[3].Id=0;
+    Check(aliases);
+    auto chain=Make(516); for(int i=515;i>0;--i) Link(chain,i,i-1); Check(chain);
+    auto cycle=Make(5); Link(cycle,1,0);Link(cycle,2,1);Link(cycle,1,2);Check(cycle);
+    auto wide=Make(513);
+    for(int i=1;i<=512;++i) { Link(wide,i,0,i%3); auto p=10000+i;
+        wide.Graph.Nodes[0].InputPins.push_back(p); wide.Graph.Links.back().TargetPin=p;
+        wide.PinY[p]=float((i*137)%701); }
+    Check(wide,true); std::printf("%zu ordered layout cases passed\n",cases);
+}
