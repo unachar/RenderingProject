@@ -1,0 +1,155 @@
+// Deterministic transform back end for differential testing of the traversal,
+// not a replacement implementation of DirectX's affine arithmetic.
+#include "entityhierarchy.h"
+#include <array>
+#include <cassert>
+#include <cstdio>
+#include <numeric>
+#include <random>
+using EntityHierarchy::Entity;
+using EntityHierarchy::None;
+namespace DirectX
+{
+    struct XMFLOAT4X4
+    {
+        std::array<uint32_t, 16> bits{};
+        bool operator==(const XMFLOAT4X4&) const = default;
+    };
+    using XMMATRIX = XMFLOAT4X4;
+    inline const auto& XMLoadFloat4x4(const XMFLOAT4X4* m) { return *m; }
+    inline void XMStoreFloat4x4(XMFLOAT4X4* dst, XMMATRIX m) { *dst = m; }
+}
+struct Pose
+{
+    Entity Parent = None;
+    uint32_t Position = 0, Rotation = 0, Scale = 1, AffinePosition = 0, AffineRotation = 0, AffineScale = 1;
+    bool IsDirty = true, HasPreviousWorld = false, HasAffineWorld = false, HasParentWorld = false;
+    DirectX::XMFLOAT4X4 WorldMatrix{}, ParentWorldMatrix{}, PreviousWorldMatrix{};
+    bool operator==(const Pose&) const = default;
+};
+namespace TransformMath
+{
+    bool Same(uint32_t a, uint32_t b) { return a == b; }
+    DirectX::XMMATRIX World(const Pose& p)
+    {
+        if (p.HasAffineWorld && p.Position == p.AffinePosition && p.Rotation == p.AffineRotation && p.Scale == p.AffineScale)
+            return p.WorldMatrix;
+        DirectX::XMMATRIX m;
+        for (unsigned i = 0; i < 16; ++i)
+            m.bits[i] = p.Position * (i+1u) + p.Rotation * (i+3u) + p.Scale * (i+7u);
+        return m;
+    }
+    void InheritParent(Pose& p, const DirectX::XMMATRIX& previous, const DirectX::XMMATRIX& current)
+    {
+        p.Position += current.bits[3] - previous.bits[3];
+        p.Rotation += current.bits[7] - previous.bits[7];
+        p.Scale += current.bits[11] - previous.bits[11];
+        p.IsDirty = true;
+    }
+}
+#include "baseline.h"
+#include "candidate.h"
+
+struct State
+{
+    std::vector<Entity> ids;
+    std::vector<Pose> poses;
+    std::unordered_map<Entity,size_t> slot;
+    void Add(Entity id)
+    {
+        assert(id != None && !slot.count(id));
+        slot[id] = ids.size();
+        ids.push_back(id);
+        poses.emplace_back();
+    }
+    void Drop(Entity id)
+    {
+        const size_t i = slot.at(id);
+        slot[ids.back()] = i;
+        ids[i] = ids.back(); poses[i] = poses.back();
+        ids.pop_back(); poses.pop_back(); slot.erase(id);
+    }
+};
+struct Counts { unsigned sparse{}, dense{}, validate{}; std::vector<Entity> notify; };
+template<bool dense, bool legacy>
+Counts Update(State& state)
+{
+    Counts c;
+    auto at = [&](Entity e) -> Pose& { ++c.sparse; return state.poses.at(state.slot.at(e)); };
+    auto valid = [&](Entity e) { ++c.validate; return state.slot.count(e) != 0; };
+    auto parent = [&](Entity e) { Entity p = at(e).Parent; return valid(p) ? p : None; };
+    auto byIndex = [&](size_t i) -> Pose& { ++c.dense; return state.poses.at(i); };
+    auto notify = [&](Entity e) { c.notify.push_back(e); };
+    if constexpr (legacy && dense) Baseline::UpdateTransforms(state.ids, at, parent, notify, byIndex, valid);
+    if constexpr (!legacy && dense) Candidate::UpdateTransforms(state.ids, at, parent, notify, byIndex, valid);
+    if constexpr (legacy && !dense) Baseline::UpdateTransforms(state.ids, at, parent, notify);
+    if constexpr (!legacy && !dense) Candidate::UpdateTransforms(state.ids, at, parent, notify);
+    return c;
+}
+size_t frames = 0, comparisons = 0;
+template<bool dense>
+auto Check(State& state)
+{
+    State old = state;
+    Counts before = Update<dense,true>(old), after = Update<dense,false>(state);
+    assert(old.poses == state.poses && before.notify == after.notify);
+    ++frames; comparisons += state.poses.size();
+    return std::pair{before,after};
+}
+template<bool dense>
+void Mutations()
+{
+    State s; std::mt19937 rng(2341);
+    Check<dense>(s);
+    for (unsigned i=0; i<300; ++i) s.Add(i%3 == 0 ? UINT32_MAX-1-i : i);
+    for (unsigned t=0; t<2000; ++t)
+    {
+        auto entity = [&]() { return s.ids[rng()%s.ids.size()]; };
+        for (unsigned j=0; j<5; ++j)
+        {
+            Entity id = entity();
+            auto& p = s.poses[s.slot.at(id)];
+            switch (rng()%11) {
+                case 0: p.Parent = entity(); break;
+                case 1: p.Parent = id; break;
+                case 2: p.Parent = 0x00ffffff; break;
+                case 3: p.Parent = None; p.HasParentWorld = true; break;
+                case 4: p.Position = rng(); p.IsDirty = true; break;
+                case 5: p.HasPreviousWorld = !p.HasPreviousWorld; p.PreviousWorldMatrix = p.WorldMatrix; break;
+                case 6: p.HasAffineWorld = true; p.AffinePosition = p.Position; break;
+                case 7: p.ParentWorldMatrix.bits[rng()%16] = rng(); break;
+                case 8: s.Drop(id); s.Add(id); break; // swap-remove and reuse with a fresh transform
+                case 9: s.Drop(id); s.Add(t*5+j+2048); break; // leave orphans, change dense order
+                default: p = s.poses[s.slot.at(entity())]; break; // undo/restore-like overwrite
+            }
+        }
+        Check<dense>(s);
+    }
+}
+int main()
+{
+    Mutations<true>(); Mutations<false>();
+    for (unsigned children : {0u,1u,127u,128u,129u,4095u})
+    {
+        State s;
+        for (unsigned i=0; i<=children; ++i) { s.Add(i); if(i) s.poses[i].Parent = 0; }
+        auto [before,after] = Check<true>(s);
+        assert(before.sparse == 3*children);
+        if (children == 4095) std::printf("star sparse lookups: %u -> %u\n",before.sparse,after.sparse);
+        // Budget applies on the first tick as well as warm frames.
+        assert(after.sparse <= 2*children);
+        Check<true>(s);
+        for (unsigned i=0; i<=children; ++i)
+            s.poses[i].Parent = i < children ? i+1 : None;
+        auto [bc,ac] = Check<true>(s);
+        if (children == 4095) std::printf("reverse chain parent validations: %u -> %u\n",bc.validate,ac.validate);
+        if(children > 1) assert(ac.validate <= 2*children+2);
+        if(children) {
+            s.poses.back().Parent = children/2; // a tail feeding a cycle
+            Check<true>(s);
+            s.Drop(children/2);
+            Check<true>(s);
+        }
+    }
+    std::printf("%zu updates, %zu complete pose comparisons (plus notification order)\n", frames, comparisons);
+}

@@ -157,7 +157,7 @@ namespace
         const auto& ids = ComponentManager::GetDenseEntities<TransformComponent>();
         EntityHierarchy::UpdateTransforms(ids, sparseAt, SceneHierarchy::Parent, notify, denseAt,
                                           SceneHierarchy::HasTransform);
-        Check(sparseReads == childCount * 3u, "runtime spent sparse lookups reading roots");
+        Check(sparseReads == childCount * 2u, "runtime spent sparse lookups reading roots");
         Check(denseReads == count, "first pass did not read each dense transform exactly once");
     }
 

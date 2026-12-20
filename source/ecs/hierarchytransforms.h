@@ -225,8 +225,7 @@ namespace EntityHierarchy
         {
             return;
         }
-        const auto resolveChild = [&](Entity entity, Entity parentEntity) {
-            auto& transform = transformAt(entity);
+        const auto resolveChild = [&](Entity entity, auto& transform, Entity parentEntity) {
             if (parentEntity != None)
             {
                 const auto& parentTransform = transformAt(parentEntity);
@@ -294,19 +293,22 @@ namespace EntityHierarchy
                 continue;
             }
             // Pass 1 validated this link. A completed parent needs no chain walk or cycle detection.
-            const Entity parentEntity = transformAt(entity).Parent;
+            auto& transform = transformAt(entity);
+            const Entity parentEntity = transform.Parent;
             if (parentEntity != None && scratch.IsCompleted(parentEntity))
             {
-                resolveChild(entity, parentEntity);
+                resolveChild(entity, transform, parentEntity);
                 continue;
             }
             scratch.Chain.clear();
             scratch.BeginVisit();
-            for (Entity current = entity; current != None && !scratch.IsCompleted(current);
-                 current = nextParent(current))
+            Entity current = entity;
+            Entity cut = None;
+            for (; current != None && !scratch.IsCompleted(current); current = nextParent(current))
             {
                 if (!scratch.MarkVisiting(current))
                 {
+                    cut = current;
                     auto& cyclic = transformAt(current);
                     cyclic.Parent = None;
                     cyclic.HasParentWorld = false;
@@ -314,9 +316,12 @@ namespace EntityHierarchy
                 }
                 scratch.Chain.push_back(current);
             }
+            // The next entry (or the walk endpoint) is the parent validated on descent.
+            // The only link changed during resolution is the broken edge at the repeated node.
             for (auto it = scratch.Chain.rbegin(); it != scratch.Chain.rend(); ++it)
             {
-                resolveChild(*it, nextParent(*it));
+                resolveChild(*it, transformAt(*it), *it == cut ? None : current);
+                current = *it;
             }
         }
     }
