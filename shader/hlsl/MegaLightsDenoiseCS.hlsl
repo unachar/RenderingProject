@@ -110,7 +110,6 @@ float3 LoadNormal(uint2 pixel)
 
     const float viewZ = MLViewZFromDepth(depth);
     const float3 normal = LoadNormal(pixel);
-    const float3 worldPos = MLWorldPositionFromDepth(pixel, depth);
 
     // ---- 近傍（3x3）の統計：ファイアフライ抑制と、履歴が短い間の分散
     float3 color = max(raw.rgb, 0.0f);
@@ -150,16 +149,18 @@ float3 LoadNormal(uint2 pixel)
     }
 
     // ---- リプロジェクト（velocity.zw = 現在の UV - 前フレームの UV）
-    const float2 size = float2(MLScreen.xy);
-    const float2 previousUv = (float2(pixel) + 0.5f) / size - GBufferVelocity.Load(int3(pixel, 0)).zw;
-    const float2 previousPixel = previousUv * size - 0.5f;
-    const float expectedPreviousZ = dot(float4(worldPos, 1.0f), PrevViewZRow);
     float3 historyColor = 0.0f;
     float historyLength = 0.0f;
     float2 historyMoments = 0.0f;
     float weightSum = 0.0f;
     if (HistoryValid != 0u)
     {
+        // No history on a reset: do not load motion or reconstruct the previous view position.
+        const float3 worldPos = mul(float4(MLViewPositionFromViewZ(pixel, viewZ), 1.0f), MLViewToWorld).xyz;
+        const float2 size = float2(MLScreen.xy);
+        const float2 previousUv = (float2(pixel) + 0.5f) / size - GBufferVelocity.Load(int3(pixel, 0)).zw;
+        const float2 previousPixel = previousUv * size - 0.5f;
+        const float expectedPreviousZ = dot(float4(worldPos, 1.0f), PrevViewZRow);
         const int2 base = int2(floor(previousPixel));
         const float2 f = previousPixel - float2(base);
         const float bilinear[4] = {(1.0f - f.x) * (1.0f - f.y), f.x * (1.0f - f.y), (1.0f - f.x) * f.y, f.x * f.y};
