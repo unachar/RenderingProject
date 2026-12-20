@@ -73,7 +73,7 @@ float Texel(float3 uv) {
 #define CloudUsesSimulation() false
 #define CloudSolidNoise(p) .6
 #define CloudEvolution float4(0,0,0,0)
-''' + body('float2 CloudLayerDensityPair(').replace('CloudLayerDensityPair(', 'Procedural(') + '\n' +
+''' + body('float2 CloudRaymarchLayerDensityPair(').replace('CloudRaymarchLayerDensityPair(', 'Procedural(') + '\n' +
             body('float CloudSimulationBillows(').replace('CloudSimulationBillows(', 'Billows(') + '''
 RWStructuredBuffer<uint4> result : register(u0);
 uint4 probe(float3 pos, float frequency, float footprint, float erosion) {

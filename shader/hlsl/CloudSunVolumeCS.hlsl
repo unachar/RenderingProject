@@ -64,7 +64,7 @@ void main(uint3 groupId : SV_GroupID, uint3 groupThread : SV_GroupThreadID)
                     float next = lerp(lo, hi, min((j + 1) / bins, 1.0));
                     float y = (previous + next) * 0.5;
                     float2 xz = base + (y - CloudSunGrid.z) * CloudSunLight.xy;
-                    float rho = CloudLayerDensity(float3(xz.x, y, xz.y), layer, index);
+                    float rho = CloudRaymarchLayerDensity(float3(xz.x, y, xz.y), layer, index);
                     tau += rho * (next - previous) * distancePerHeight * CloudShape.w;
                     previous = next;
                 }

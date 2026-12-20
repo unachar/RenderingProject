@@ -30,7 +30,7 @@ bool CloudUsesSimulation() { return false; }
 float2 CloudGaussianSpan(float3 p,float3 d,float limit) { return 0; }
 float2 CloudGaussianPath(float3 p,float3 d,float2 span) { return 0; }
 CloudLayerParameters GetCloudLayer(uint i) { CloudLayerParameters p; p.Layer=layers[i]; return p; }
-float CloudLayerDensity(float3 p,CloudLayerParameters l,uint index) {
+float CloudRaymarchLayerDensity(float3 p,CloudLayerParameters l,uint index) {
     if(l.Layer.z>0 && l.Layer.w>0 && p.y>l.Layer.x && p.y<l.Layer.y) {
         ++samples;
         return l.Layer.w;
@@ -40,7 +40,7 @@ float CloudLayerDensity(float3 p,CloudLayerParameters l,uint index) {
 float CloudDensity(float3 p) {
     float d=0;
     [unroll] for(uint i=0;i<4;++i)
-        if(i<CloudQuality.w) d+=CloudLayerDensity(p,GetCloudLayer(i),i);
+        if(i<CloudQuality.w) d+=CloudRaymarchLayerDensity(p,GetCloudLayer(i),i);
     return d;
 }
 """

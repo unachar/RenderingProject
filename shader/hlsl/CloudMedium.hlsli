@@ -412,26 +412,8 @@ float CloudSolidNoise(float3 p)
 
 // detail = false は空白の探索に使う。浸食は輪郭を削るだけなので、基本形状は密度の上限になる。
 // x: 基本形状（上限）、y: 要求精度の密度。単層の probe に限り、空なら詳細を読まずに返す。
-float2 CloudLayerDensityPair(float3 worldPosition, CloudLayerParameters layer, uint index, bool detail, bool probe)
+float2 CloudRaymarchLayerDensityPair(float3 worldPosition, CloudLayerParameters layer, uint index, bool detail, bool probe)
 {
-    [branch] if (CloudUsesGaussian())
-    {
-        if (index != 0 || !CloudGaussianLayerEnabled() ||
-            worldPosition.y <= CloudLayer.x || worldPosition.y >= CloudLayer.y)
-            return 0;
-        float density = 0;
-        uint candidates = CloudGaussianCandidates(worldPosition.xz, worldPosition.xz, CloudGaussian);
-        [loop] while (candidates != 0u)
-        {
-            uint i = firstbitlow(candidates);
-            candidates &= candidates - 1u;
-            const CloudGaussianLobe lobe = CloudGaussianAt(i, CloudLayer, CloudShape, CloudGaussian);
-            const float baseDensity = CloudGaussianDensity(lobe, worldPosition);
-            if (baseDensity > 0)
-                density += baseDensity * CloudGaussianNoiseFactor(lobe, worldPosition, CloudShape, CloudGaussian);
-        }
-        return density.xx;
-    }
     [branch] if (CloudUsesSimulation())
     {
         return index == 0 && layer.Layer.z > 0 ? CloudSimulationDensityPair(worldPosition, layer, detail, probe) : 0;
@@ -520,6 +502,29 @@ float2 CloudLayerDensityPair(float3 worldPosition, CloudLayerParameters layer, u
     return float2(upper, density);
 }
 
+float2 CloudLayerDensityPair(float3 worldPosition, CloudLayerParameters layer, uint index, bool detail, bool probe)
+{
+    [branch] if (CloudUsesGaussian())
+    {
+        if (index != 0 || !CloudGaussianLayerEnabled() ||
+            worldPosition.y <= CloudLayer.x || worldPosition.y >= CloudLayer.y)
+            return 0;
+        float density = 0;
+        uint candidates = CloudGaussianCandidates(worldPosition.xz, worldPosition.xz, CloudGaussian);
+        [loop] while (candidates != 0u)
+        {
+            uint i = firstbitlow(candidates);
+            candidates &= candidates - 1u;
+            const CloudGaussianLobe lobe = CloudGaussianAt(i, CloudLayer, CloudShape, CloudGaussian);
+            const float baseDensity = CloudGaussianDensity(lobe, worldPosition);
+            if (baseDensity > 0)
+                density += baseDensity * CloudGaussianNoiseFactor(lobe, worldPosition, CloudShape, CloudGaussian);
+        }
+        return density.xx;
+    }
+    return CloudRaymarchLayerDensityPair(worldPosition, layer, index, detail, probe);
+}
+
 float CloudLayerDensityLod(float3 worldPosition, CloudLayerParameters layer, uint index, bool detail)
 {
     return CloudLayerDensityPair(worldPosition, layer, index, detail, false).y;
@@ -528,6 +533,13 @@ float CloudLayerDensityLod(float3 worldPosition, CloudLayerParameters layer, uin
 float CloudLayerDensity(float3 worldPosition, CloudLayerParameters layer, uint index)
 {
     return CloudLayerDensityLod(worldPosition, layer, index, true);
+}
+
+// Both callers already excluded Gaussian mode: its camera/shaft rays use the
+// analytic lobe integral and PrepareSunVolume never dispatches a Gaussian cache.
+float CloudRaymarchLayerDensity(float3 worldPosition, CloudLayerParameters layer, uint index)
+{
+    return CloudRaymarchLayerDensityPair(worldPosition, layer, index, true, false).y;
 }
 
 float2 CloudDensityPair(float3 worldPosition, bool detail, bool probe)
@@ -602,7 +614,7 @@ float CloudMarchOpticalDepth(float3 position, float3 towardLight, float nearDist
                 const float ds = hi - lo;
                 const float distance = start + (lo + hi) * 0.5;
                 CloudSampleFootprint = max(footprint, max(distance * angularDiameter, 0.25 * ds * grazing));
-                opticalDepth += CloudLayerDensity(position + towardLight * distance, layer, index) * ds;
+                opticalDepth += CloudRaymarchLayerDensity(position + towardLight * distance, layer, index) * ds;
                 CloudSampleFootprint = footprint;
                 // All layer contributions are nonnegative; keep the storage cap
                 // independent of traversal order and sample overshoot.

@@ -36,7 +36,7 @@ float extinction(float3 p, CloudLayerParameters layer, uint index)
     return mode != 2 || all(abs(p.xz) <= radius) ? sigma : 0;
 }
 #define GetCloudLayer layer0
-#define CloudLayerDensity extinction
+#define CloudRaymarchLayerDensity extinction
 """
 
 
