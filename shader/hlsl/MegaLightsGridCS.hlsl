@@ -49,71 +49,63 @@ uint CoarseCellIndex(uint3 coarse)
 }
 
 // --------------------------------------------------------------------------------------------
-groupshared uint gs_TileMask;
+groupshared uint gs_HasSky;
 groupshared uint gs_GeometryMask;
 
 [numthreads(16, 16, 1)] void TileSliceMask(uint3 groupId : SV_GroupID, uint3 pixel : SV_DispatchThreadID,
                                            uint groupIndex : SV_GroupIndex) {
     if (groupIndex == 0u)
     {
-        gs_TileMask = 0u;
+        gs_HasSky = 0u;
         gs_GeometryMask = 0u;
     }
     GroupMemoryBarrierWithGroupSync();
     const bool volumetric = (MLGrid.w & ML_GRID_VOLUMETRIC) != 0u;
-    uint localTileMask = 0u;
+    bool sky = false;
     uint localGeometryMask = 0u;
     if (all(pixel.xy < MLScreen.xy))
     {
-        float depth = SceneDepth.Load(int3(pixel.xy, 0));
-        if (volumetric && !MLIsGeometryDepth(depth))
+        const float depth = SceneDepth.Load(int3(pixel.xy, 0));
+        sky = !MLIsGeometryDepth(depth);
+        if (!sky)
         {
-            // M6：空のピクセルはフォグが全スライスで見える
-            localTileMask = 0xffffffffu;
-        }
-        else if (MLIsGeometryDepth(depth))
-        {
-            // ライティング側と同じ式でスライスを求め、境界の丸め誤差に備えて隣のスライスも立てる
-            float viewZ = MLViewZFromDepth(depth);
-            uint slice = MLSliceFromViewZ(viewZ);
-            uint sliceLow = MLSliceFromViewZ(viewZ * 0.999f);
-            uint sliceHigh = MLSliceFromViewZ(viewZ * 1.001f);
-            uint first = min(slice, sliceLow);
-            uint last = max(slice, sliceHigh);
+            // SliceFromViewZ is monotone for the positive near plane and slice scale.
+            // The two guard samples already include the unperturbed geometry slice.
+            const float viewZ = MLViewZFromDepth(depth);
+            const uint first = MLSliceFromViewZ(viewZ * 0.999f);
+            const uint last = MLSliceFromViewZ(viewZ * 1.001f);
             localGeometryMask = ((2u << (last - first)) - 1u) << first;
-            // M6（フォグ用）：カメラから面までのスライスはすべてフォグとして見える
-            if (volumetric)
-            {
-                first = 0u;
-            }
-            if (last >= 31u && first == 0u)
-            {
-                localTileMask = 0xffffffffu;
-            }
-            else
-            {
-                localTileMask = ((2u << (last - first)) - 1u) << first;
-            }
         }
     }
-    // 256 スレッド全員の共有メモリアトミック衝突を避けるため、ウェーブ内で集約してから代表レーンのみ OR する。
-    const uint waveTileMask = WaveActiveBitOr(localTileMask);
     const uint waveGeometryMask = WaveActiveBitOr(localGeometryMask);
-    if (WaveIsFirstLane())
+    if (WaveIsFirstLane() && waveGeometryMask != 0u)
     {
-        if (waveTileMask != 0u)
+        InterlockedOr(gs_GeometryMask, waveGeometryMask);
+    }
+    if (volumetric)
+    {
+        // Padded lanes do not count as sky, even on a partially covered edge tile.
+        const bool waveHasSky = WaveActiveAnyTrue(sky);
+        if (WaveIsFirstLane() && waveHasSky)
         {
-            InterlockedOr(gs_TileMask, waveTileMask);
-        }
-        if (waveGeometryMask != 0u)
-        {
-            InterlockedOr(gs_GeometryMask, waveGeometryMask);
+            InterlockedOr(gs_HasSky, 1u);
         }
     }
     GroupMemoryBarrierWithGroupSync();
     if (groupIndex == 0u)
     {
-        TileSliceMasks[groupId.y * MLGrid.x + groupId.x] = uint2(gs_TileMask, gs_GeometryMask);
+        const uint geometry = gs_GeometryMask;
+        uint tile = geometry;
+        if (volumetric)
+        {
+            // The union of all camera-to-surface intervals is the single prefix
+            // ending at the farthest occupied slice. Actual sky opens all 32.
+            if (gs_HasSky != 0u)
+                tile = 0xffffffffu;
+            else if (geometry != 0u)
+                tile = 0xffffffffu >> (31u - firstbithigh(geometry));
+        }
+        TileSliceMasks[groupId.y * MLGrid.x + groupId.x] = uint2(tile, geometry);
     }
 }
 
