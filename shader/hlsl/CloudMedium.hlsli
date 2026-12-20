@@ -122,11 +122,16 @@ float CloudSimulationBillows(float3 worldPosition, CloudLayerParameters layer)
 {
     float3 uv = worldPosition * layer.Shape.y;
     uv.xz -= layer.Wind.zw;
-    float large = CloudDetailNoise.SampleLevel(CloudWrap, uv, 0);
-    float small = CloudDetailNoise.SampleLevel(CloudWrap, uv * 2.83 + float3(0.31, 0.57, 0.13), 0);
-    // ピクセルより細かいオクターブは平均値へ寄せ、遠景の縞とちらつきを防ぐ。
-    large = lerp(0.5, large, CloudNoiseVisibility(layer.Shape.y, 32.0));
-    small = lerp(0.5, small, CloudNoiseVisibility(layer.Shape.y * 2.83, 32.0));
+    // A fully filtered octave contributes its mean, independent of its texel.
+    float large = 0.5, small = 0.5;
+    float largeVisibility = CloudNoiseVisibility(layer.Shape.y, 32.0);
+    [branch] if (largeVisibility > 0)
+    {
+        large = lerp(0.5, CloudDetailNoise.SampleLevel(CloudWrap, uv, 0), largeVisibility);
+        float smallVisibility = CloudNoiseVisibility(layer.Shape.y * 2.83, 32.0);
+        [branch] if (smallVisibility > 0)
+            small = lerp(0.5, CloudDetailNoise.SampleLevel(CloudWrap, uv * 2.83 + float3(0.31, 0.57, 0.13), 0), smallVisibility);
+    }
     float distanceToFeature = large * 0.7 + small * 0.3;
     // 距離の分布は 0.1–0.7 程度に偏るので、0–1 へ広げてこぶの高低差をはっきりさせる。
     return saturate((0.75 - distanceToFeature) / 0.6);
@@ -484,27 +489,31 @@ float2 CloudLayerDensityPair(float3 worldPosition, CloudLayerParameters layer, u
     float crown = smoothstep(0.48, 0.96, height) * saturate(0.95 - warpA);
     float coverageShape = shape * gradient * (1.0 - crown * (1.0 - shape));
     float upper = saturate(coverageShape) * layer.Layer.w;
-    [branch] if (!detail || (probe && upper < kCloudViewDensityThreshold))
+    [branch] if (!detail || layer.Shape.z == 0 || (probe && upper < kCloudViewDensityThreshold))
     {
         return upper;
     }
-    // 細部ノイズは上向きの対流とワープによる渦を伴い、輪郭が沸き立つように変化する。
-    float3 detailUv = worldPosition * layer.Shape.y + noiseOffset;
-    detailUv.xz -= layer.Wind.zw + windDir * (height * 0.18);
-    detailUv.y -= detailPhase * 0.85;
-    detailUv += warpVector * 0.14 + broad * float3(-0.37, 0.21, 0.53);
-    float detailNoise = CloudDetailNoise.SampleLevel(CloudWrap, detailUv, 0);
-    // 遠景では詳細ノイズ（32^3）の 1 テクセルがピクセルより小さくなり、風で動くと縞やちらつきになる。
-    // ピクセルで解像できない分は平均値（0.5）へ寄せる（ミップの代わりの前置フィルター）。
-    float fineVisibility = CloudNoiseVisibility(layer.Shape.y * 2.0, 32.0);
-    [branch] if (fineVisibility > 0 && layer.Shape.z > 0)
+    // Sub-pixel detail is already replaced by a mean of 0.5. Its finer octave
+    // cannot survive this cutoff either; leave the six broad-shape reads intact.
+    float detailNoise = 0.5;
+    float detailVisibility = CloudNoiseVisibility(layer.Shape.y, 32.0);
+    [branch] if (detailVisibility > 0)
     {
-        // 詳細座標は 1 周期で折り返すため、整数倍で連続性を保つ。
-        float3 fineUv = detailUv.zxy * 2.0 + warpVector.yzx * 0.23;
-        float fineNoise = CloudDetailNoise.SampleLevel(CloudWrap, fineUv, 0);
-        detailNoise = saturate(detailNoise + (fineNoise - 0.5) * 0.42 * fineVisibility);
+        float3 detailUv = worldPosition * layer.Shape.y + noiseOffset;
+        detailUv.xz -= layer.Wind.zw + windDir * (height * 0.18);
+        detailUv.y -= detailPhase * 0.85;
+        detailUv += warpVector * 0.14 + broad * float3(-0.37, 0.21, 0.53);
+        detailNoise = CloudDetailNoise.SampleLevel(CloudWrap, detailUv, 0);
+        float fineVisibility = CloudNoiseVisibility(layer.Shape.y * 2.0, 32.0);
+        [branch] if (fineVisibility > 0 && layer.Shape.z > 0)
+        {
+            // 詳細座標は 1 周期で折り返すため、整数倍で連続性を保つ。
+            float3 fineUv = detailUv.zxy * 2.0 + warpVector.yzx * 0.23;
+            float fineNoise = CloudDetailNoise.SampleLevel(CloudWrap, fineUv, 0);
+            detailNoise = saturate(detailNoise + (fineNoise - 0.5) * 0.42 * fineVisibility);
+        }
+        detailNoise = lerp(0.5, detailNoise, detailVisibility);
     }
-    detailNoise = lerp(0.5, detailNoise, CloudNoiseVisibility(layer.Shape.y, 32.0));
     // 下側は細かく（ちぎれた雲底）、上側はふくらんだ（反転した）詳細で浸食する
     float detailModifier = lerp(detailNoise, 1.0 - detailNoise, saturate(height * 3.5));
     float density = saturate(coverageShape - detailModifier * layer.Shape.z * (1.0 - coverageShape)) * layer.Layer.w;
