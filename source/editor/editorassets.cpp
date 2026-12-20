@@ -84,11 +84,9 @@ namespace
 
     // ---- サムネイルの無いアセットのアイコン（cellSize 四方。サムネイル画像と同じ大きさ）
     //  UE5 のコンテンツブラウザーと同じく、暗いタイルの中央に種類の色で単色アイコンを描く
-    void DrawAssetIcon(ImDrawList* drawList, const ImVec2& origin, float size, const filesystem::path& path,
+    void DrawAssetIcon(ImDrawList* drawList, const ImVec2& origin, float size, const VectorIcons::AssetVisual& visual,
                        bool isDirectory)
     {
-        const VectorIcons::AssetVisual visual =
-            VectorIcons::ForExtension(path.extension().generic_string(), isDirectory);
         const ImVec2 maxCorner(origin.x + size, origin.y + size);
         const float rounding = (std::max)(2.0f, size * 0.04f);
         if (isDirectory)
@@ -242,13 +240,13 @@ namespace
         }
     }
 
-    const char* AssetTypeLabel(const AssetBrowserItem& item)
+    const char* AssetTypeLabel(const AssetBrowserItem& item, const VectorIcons::AssetVisual& visual)
     {
         if (!item.IsDirectory && IsCompanionFile(item.Name))
         {
             return "付属ファイル";
         }
-        return VectorIcons::ForExtension(item.Path.extension().generic_string(), item.IsDirectory).TypeName;
+        return visual.TypeName;
     }
 
     // #9 お気に入り / 最近使ったもの（EditorPreferences に '|' 区切りの UTF-8 パスで保存）
@@ -1320,7 +1318,7 @@ void ImGuiManager::DrawAssetBrowserWindow()
                     {
                         // サムネイルが無い（フォルダ / 未対応ファイル / 生成待ち / 失敗）ときは、
                         // モデル・マテリアルのサムネイルと同じ cellSize 四方のアイコンを描く
-                        DrawAssetIcon(ImGui::GetWindowDrawList(), cellPosition, cellSize, path, isDir);
+                        DrawAssetIcon(ImGui::GetWindowDrawList(), cellPosition, cellSize, visual, isDir);
                     }
                     if (thumbnail.State == ThumbnailState::Failed)
                     {
@@ -1342,7 +1340,7 @@ void ImGuiManager::DrawAssetBrowserWindow()
                         tileDraw->AddRectFilled(ImVec2(cellPosition.x, cellPosition.y + cellSize),
                                                 ImVec2(cellPosition.x + cellSize, cellPosition.y + cellSize + kTypeStripHeight),
                                                 visual.Color);
-                        const char* typeName = AssetTypeLabel(entries[i]);
+                        const char* typeName = AssetTypeLabel(entries[i], visual);
                         tileDraw->PushClipRect(ImVec2(labelPosition.x, labelPosition.y),
                                                ImVec2(nameRight, cellPosition.y + rowHeight), true);
                         tileDraw->AddText(ImGui::GetFont(), ImGui::GetFontSize() * 0.85f,
@@ -1362,7 +1360,7 @@ void ImGuiManager::DrawAssetBrowserWindow()
                         ImDrawList* rowDraw = ImGui::GetWindowDrawList();
                         const ImU32 dim = ImGui::GetColorU32(ImGuiCol_TextDisabled);
                         rowDraw->AddText(ImVec2(rowRight - listTimeWidth - listSizeWidth - listTypeWidth, labelPosition.y),
-                                         dim, AssetTypeLabel(entries[i]));
+                                         dim, AssetTypeLabel(entries[i], visual));
                         auto [metaIter, inserted] = listMetadata.try_emplace(itemId);
                         CachedListMetadata& meta = metaIter->second;
                         if (!isDir)
