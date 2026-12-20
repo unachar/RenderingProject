@@ -1,0 +1,129 @@
+// Deterministic future readiness; use the real poll/launch ordering and asset records.
+#include <cassert>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <future>
+#include <memory>
+#include <random>
+#include <string>
+#include <utility>
+#include <vector>
+
+static int tick;
+struct OwnerData { bool Pages = false; };
+struct Result { bool Manifest; std::string Error; };
+struct Future {
+    bool active = false, success = true;
+    int ready = 0;
+    bool valid() const { return active; }
+    auto wait_for(std::chrono::seconds) const {
+        return tick >= ready ? std::future_status::ready : std::future_status::timeout;
+    }
+    Result get() {
+        assert(active && tick >= ready);
+        active = false;
+        return {success, "failure"};
+    }
+};
+struct Pending {
+    std::shared_ptr<OwnerData> Owner;
+    bool Finished = false;
+    Future Work;
+    int delay = 0;
+};
+struct Counted {
+    std::vector<Pending> rows;
+    size_t reads = 0;
+    size_t size() const { return rows.size(); }
+    Pending& operator[](size_t id) { ++reads; return rows.at(id); }
+};
+struct State {
+    Counted PendingAssets;
+    uint32_t FirstUnfinished = 0;
+    std::vector<std::pair<char, uint32_t>> events;
+};
+static State* current;
+static State& Data() { return *current; }
+static void Install(uint32_t id, bool present) {
+    assert(present);
+    Data().events.emplace_back('I', id);
+}
+static void WriteGraphicsLog(const char*, const char*) { Data().events.emplace_back('F', 0); }
+static void Launch(uint32_t id, Pending& pending) {
+    assert(!pending.Work.active && pending.Owner && !pending.Finished);
+    pending.Work.active = true;
+    pending.Work.ready = tick + pending.delay;
+    Data().events.emplace_back('L', id);
+}
+@POLL@
+
+static void Baseline() {
+    auto& rows = Data().PendingAssets;
+    unsigned running = 0;
+    for (uint32_t id = 0; id < rows.size(); ++id) {
+        auto& p = rows[id];
+        if (!p.Work.valid()) continue;
+        if (p.Work.wait_for(std::chrono::seconds(0)) != std::future_status::ready) { ++running; continue; }
+        const auto result = p.Work.get();
+        p.Finished = true;
+        if (result.Manifest) Install(id, true); else WriteGraphicsLog("", "");
+    }
+    for (uint32_t id = 0; id < rows.size() && running < 2; ++id) {
+        auto& p = rows[id];
+        if (p.Finished || p.Work.valid() || !p.Owner) continue;
+        if (p.Owner->Pages) { Install(id, true); p.Finished = true; continue; }
+        Launch(id, p);
+        ++running;
+    }
+}
+static State before, after;
+static void Append(unsigned kind, unsigned delay) {
+    Pending p{};
+    p.Owner = kind == 2 ? nullptr : std::make_shared<OwnerData>(OwnerData{kind == 1});
+    p.Finished = kind == 2;
+    p.delay = int(delay);
+    p.Work.success = kind != 3;
+    before.PendingAssets.rows.push_back(p);
+    after.PendingAssets.rows.push_back(p);
+}
+static void Step() {
+    ++tick;
+    before.events.clear(); after.events.clear();
+    current = &before; Baseline();
+    current = &after; PollPreparation();
+    assert(before.events == after.events);
+    size_t running = 0;
+    for (size_t i = 0; i < before.PendingAssets.size(); ++i) {
+        const auto& x = before.PendingAssets.rows[i];
+        const auto& y = after.PendingAssets.rows[i];
+        assert(x.Finished == y.Finished && x.Work.active == y.Work.active && x.Work.ready == y.Work.ready);
+        assert(!y.Finished || !y.Work.active);
+        running += y.Work.active;
+    }
+    assert(running <= 2);
+}
+int main() {
+    std::mt19937 rng(77304);
+    for (int frame = 0; frame < 380; ++frame) {
+        if (frame == 180) { before = {}; after = {}; } // shutdown/table reset
+        for (unsigned n = rng() % 5; n; --n) Append(rng() % 4, rng() % 9);
+        // Direct manifest registration may reject its just-appended row before Prepare runs.
+        if (frame % 11 == 0) {
+            Append(2, 0);
+            before.PendingAssets.rows.pop_back(); after.PendingAssets.rows.pop_back();
+        }
+        Step();
+    }
+    for (unsigned n = 0; n < 1200; ++n) Step(); // all queued preparation has drained
+    before = {}; after = {};
+    for (unsigned id = 0; id < 4096; ++id) Append(2, 0);
+    Step(); // allow a one-time traversal to discover finished rows
+    before.PendingAssets.reads = after.PendingAssets.reads = 0;
+    for (unsigned i = 0; i < 120; ++i) Step();
+    const auto oldVisits = before.PendingAssets.reads, newVisits = after.PendingAssets.reads;
+    std::printf("idle: %zu -> %zu row reads; 4096 retained assets, 120 polls\n", oldVisits, newVisits);
+    if (oldVisits != 983040 || newVisits != 0) return 1;
+    Append(0, 9); Append(3, 1); Append(1, 0); Append(0, 2);
+    for (unsigned n = 0; n < 20; ++n) Step(); // new work is not suppressed by the exhausted cursor
+}

@@ -33,6 +33,7 @@ namespace VirtualGeometryResources
             std::vector<uint64_t> SourceTriangles;
             std::vector<std::shared_ptr<const VirtualGeometryPageCache::PageManifest>> Manifests;
             std::vector<Pending> PendingAssets;
+            uint32_t FirstUnfinished = 0;
             std::unordered_map<const VirtualGeometryRuntime::RuntimeAsset*, uint32_t> Ids;
             GpuSceneBuffer Clusters, Groups, Hierarchy, Roots, Vertices, Triangles, Assets;
             bool Dirty = true;
@@ -105,8 +106,14 @@ namespace VirtualGeometryResources
         void PollPreparation()
         {
             auto& state = Data();
+            // 完了済みの登録枠に再び作業が入ることはない。先頭の連続した完了枠は以後調べない。
+            while (state.FirstUnfinished < state.PendingAssets.size() &&
+                   state.PendingAssets[state.FirstUnfinished].Finished)
+            {
+                ++state.FirstUnfinished;
+            }
             uint32_t running = 0;
-            for (uint32_t id = 0; id < state.PendingAssets.size(); ++id)
+            for (uint32_t id = state.FirstUnfinished; id < state.PendingAssets.size(); ++id)
             {
                 auto& pending = state.PendingAssets[id];
                 if (!pending.Work.valid())
@@ -129,7 +136,7 @@ namespace VirtualGeometryResources
                     WriteGraphicsLog("Geometry Page preparation fallback: %s\n", result.Error.c_str());
                 }
             }
-            for (uint32_t id = 0; id < state.PendingAssets.size() && running < 2; ++id)
+            for (uint32_t id = state.FirstUnfinished; id < state.PendingAssets.size() && running < 2; ++id)
             {
                 auto& pending = state.PendingAssets[id];
                 if (pending.Finished || pending.Work.valid() || !pending.Owner)
