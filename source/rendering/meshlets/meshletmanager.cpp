@@ -10,7 +10,6 @@
 #include "visibility/gpuvisibility.h"
 #include <unordered_set>
 #include <sstream>
-#include <numeric>
 #include <unordered_map>
 
 namespace MeshletManager
@@ -30,6 +29,11 @@ namespace MeshletManager
             vector<Meshlets::Range> Ranges;
             unordered_map<uint32_t, Meshlets::Range> DisabledRanges;
             GpuSceneBuffer Meshlets, Vertices, Primitives, Bounds, Clusters, Range;
+            // Unchanged prefixes already recorded to each DEFAULT buffer, not just staged.
+            struct
+            {
+                uint32_t Meshlets = 0, Vertices = 0, Primitives = 0, Bounds = 0, Clusters = 0, Ranges = 0;
+            } Uploaded;
             bool Dirty = false;
             bool Rebuild = false;
             uint32_t PreviousActive = UINT32_MAX;
@@ -282,6 +286,7 @@ namespace MeshletManager
             // リサイズした確保領域の寿命は、既存のフレームとフェンスに従う。
             auto entries = move(state.Entries);
             state.Data = {};
+            state.Uploaded = {}; // Repacking can change any offset, including a prefix of the same length.
             state.Ranges.assign(max(size_t(meshes), state.Ranges.size()), {});
             vector<uint32_t> ids;
             for (const auto& [id, entry] : entries)
@@ -314,19 +319,19 @@ namespace MeshletManager
             state.Dirty = true;
         }
         const uint32_t frame = GraphicsDevice::GetFrameIndex();
-        auto upload = [&](GpuSceneBuffer& buffer, const auto& values, const char* name) {
+        // Register appends to the five payload arrays; only the range table can be edited in place.
+        if (state.Dirty)
+        {
+            state.Uploaded.Ranges = 0;
+        }
+        auto upload = [&](GpuSceneBuffer& buffer, const auto& values, uint32_t& uploaded, const char* name) {
             using Element = typename decay_t<decltype(values)>::value_type;
+            const auto count = static_cast<uint32_t>(values.size());
             buffer.BeginFrame(frame);
-            bool resized = buffer.Ensure(GraphicsDevice::GetDevice(), static_cast<uint32_t>(values.size()),
-                                         sizeof(Element), frame, L"Global Meshlet Asset");
-            vector<uint32_t> changes;
-            if (state.Dirty || resized)
-            {
-                changes.resize(values.size());
-                iota(changes.begin(), changes.end(), 0u);
-            }
-            uint64_t bytes = buffer.Stage(GraphicsDevice::GetDevice(), frame, values.data(),
-                                          static_cast<uint32_t>(values.size()), changes);
+            buffer.Ensure(GraphicsDevice::GetDevice(), count, sizeof(Element), frame, L"Global Meshlet Asset");
+            // StageRanges automatically promotes to a full upload until a new resource's first Copy.
+            const GpuSceneUploadRange tail{uploaded, count - uploaded};
+            const uint64_t bytes = buffer.StageRanges(GraphicsDevice::GetDevice(), frame, values.data(), count, {&tail, 1});
             RenderGraph::ImportedResource input{};
             input.Name = name;
             input.Resource = buffer.Resource();
@@ -338,6 +343,7 @@ namespace MeshletManager
             if (bytes)
             {
                 auto* target = &buffer;
+                auto* recorded = &uploaded;
                 graph.AddPass(
                     name,
                     [=](RenderGraph::PassBuilder& b) {
@@ -345,15 +351,16 @@ namespace MeshletManager
                     },
                     [=](ID3D12GraphicsCommandList* list) {
                         target->Copy(list, frame);
+                        *recorded = count;
                     });
             }
         };
-        upload(state.Meshlets, state.Data.Meshlets, "Global Meshlet Upload");
-        upload(state.Vertices, state.Data.Vertices, "Meshlet Remap Upload");
-        upload(state.Primitives, state.Data.Primitives, "Meshlet Primitive Upload");
-        upload(state.Bounds, state.Data.Bounds, "Meshlet Bounds Upload");
-        upload(state.Clusters, state.Data.Clusters, "Cluster Upload");
-        upload(state.Range, state.Ranges, "Meshlet Range Upload");
+        upload(state.Meshlets, state.Data.Meshlets, state.Uploaded.Meshlets, "Global Meshlet Upload");
+        upload(state.Vertices, state.Data.Vertices, state.Uploaded.Vertices, "Meshlet Remap Upload");
+        upload(state.Primitives, state.Data.Primitives, state.Uploaded.Primitives, "Meshlet Primitive Upload");
+        upload(state.Bounds, state.Data.Bounds, state.Uploaded.Bounds, "Meshlet Bounds Upload");
+        upload(state.Clusters, state.Data.Clusters, state.Uploaded.Clusters, "Cluster Upload");
+        upload(state.Range, state.Ranges, state.Uploaded.Ranges, "Meshlet Range Upload");
         state.Dirty = false;
     }
 
