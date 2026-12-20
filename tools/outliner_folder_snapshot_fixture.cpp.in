@@ -1,0 +1,154 @@
+// test_outliner_folder_snapshot.py fills the marked block with the editor implementation.
+#include <algorithm>
+#include <cassert>
+#include <chrono>
+#include <cstdio>
+#include <iterator>
+#include <limits>
+#include <map>
+#include <numeric>
+#include <optional>
+#include <random>
+#include <set>
+#include <string>
+#include <utility>
+#include <vector>
+using namespace std;
+
+using EntityID = unsigned;
+constexpr EntityID g_kINVALID_ENTITY = numeric_limits<unsigned>::max();
+struct NameComponent { string EditorFolder; };
+
+namespace ComponentManager
+{
+    vector<optional<NameComponent>> names;
+    template<class T> bool HasComponent(EntityID id) { return names.at(id).has_value(); }
+    template<class T> const T& GetComponentUnchecked(EntityID id) { return names.at(id).value(); }
+}
+
+struct CountedSet : set<string>
+{
+    size_t attempts = 0;
+    template<class S> auto insert(S&& value)
+    {
+        ++attempts;
+        return set<string>::insert(std::forward<S>(value));
+    }
+};
+using Groups = map<EntityID, vector<EntityID>>;
+struct Result { vector<string> folders; size_t attempts; };
+
+Result Current(Groups& children, const vector<string>& m_EmptyOutlinerFolders)
+{
+    CountedSet folderSet;
+    vector<string> outlinerFolders;
+    // INSERT PRODUCTION SNAPSHOT
+    return {std::move(outlinerFolders), folderSet.attempts};
+}
+
+// Original DrawHierarchyWindow snapshot builder, before short circuiting existing ancestors.
+Result Baseline(Groups& children, const vector<string>& emptyFolders)
+{
+    CountedSet folderSet;
+    auto addFolderPath = [&](const string& path) {
+        for (size_t slash = path.find('/'); slash != string::npos; slash = path.find('/', slash + 1))
+            folderSet.insert(path.substr(0, slash));
+        if (!path.empty())
+            folderSet.insert(path);
+    };
+    for (EntityID entity : children[g_kINVALID_ENTITY])
+        if (ComponentManager::HasComponent<NameComponent>(entity))
+            addFolderPath(ComponentManager::GetComponentUnchecked<NameComponent>(entity).EditorFolder);
+    for (const string& empty : emptyFolders)
+        addFolderPath(empty);
+    return {{folderSet.begin(), folderSet.end()}, folderSet.attempts};
+}
+
+unsigned frames = 0;
+pair<size_t,size_t> Compare(Groups& groups, const vector<string>& empty)
+{
+    const auto before = Baseline(groups, empty);
+    const auto after = Current(groups, empty);
+    // Full ordered folder snapshot used by Move To menu, unique-name creation, and folder drawing.
+    assert(before.folders == after.folders && before.attempts >= after.attempts);
+    ++frames;
+    return {before.attempts, after.attempts};
+}
+
+int main()
+{
+    auto& names = ComponentManager::names;
+    Groups groups;
+    vector<string> empty;
+    Compare(groups, empty);
+    vector<string> paths{"", "/", "//", "///", "/a", "a/", "a//b", "a//", "a/b", "a", "a/b/c",
+                         "日/月/木", "日/月/", "A/B", "a/B", "a\\not/a/parent", ".././A",
+                         string("embedded\0byte/name", 18)};
+    mt19937 rand(42103);
+    // Roots in mixed dense storage order, non-roots, no name components, folders already present
+    // solely as a prefix, separator edge cases and empty editor folder rows.
+    for (unsigned frame = 0; frame != 600; ++frame)
+    {
+        names.clear();
+        groups.clear();
+        empty.clear();
+        const size_t n = 1 + rand() % 100;
+        for (size_t i = 0; i < n; ++i)
+        {
+            string path = paths[rand() % paths.size()];
+            if (rand() % 3 == 0) path += "/" + paths[rand() % paths.size()];
+            if (rand() % 9 == 0) empty.push_back(path);
+            names.emplace_back(NameComponent{path});
+            if (rand() % 8 == 0) names.back().reset();
+            groups[rand() % 7 ? g_kINVALID_ENTITY : 42].push_back(static_cast<EntityID>(i));
+        }
+        auto& roots = groups[g_kINVALID_ENTITY];
+        shuffle(roots.begin(), roots.end(), rand);
+        Compare(groups, empty);
+        // Rename/move/delete between frames, including roots becoming children.
+        if (!roots.empty()) {
+            names[roots.front()] = NameComponent{"new/root/scenery"};
+            roots.pop_back();
+        }
+        Compare(groups, empty);
+    }
+
+    // Deepest-first insertion, followed by every one of its ancestors in non-sorted order.
+    string deep;
+    empty.clear();
+    for (unsigned i = 0; i < 301; ++i) {
+        deep += i ? "/node" : "/root";
+        empty.push_back(deep);
+    }
+    reverse(empty.begin(), empty.end());
+    groups.clear();
+    Compare(groups, empty);
+
+    // Repeated 5-level root folders (16 distinct leaves) plus explicit empty folders in the menu.
+    names.clear();
+    auto& roots = groups[g_kINVALID_ENTITY];
+    for (EntityID i = 0; i < 4096; ++i) {
+        names.emplace_back(NameComponent{"World/Regions/City/Props/Cluster" + to_string(i % 16)});
+        roots.push_back(i);
+    }
+    empty = {"World/Regions/City/Props", "World/Regions/City/Vegetation/Trees"};
+    const auto [oldCalls, newCalls] = Compare(groups, empty);
+    printf("%u equivalent ordered snapshots; 4096 roots: folder-set insert attempts %zu -> %zu\n",
+           frames, oldCalls, newCalls);
+    fflush(stdout);
+    assert(oldCalls == 20489 && newCalls <= 4140);
+
+    double timings[2][31]{};
+    for (int i = -3; i < 31; ++i) {
+        for (unsigned side = 0; side < 2; ++side) {
+            const auto j = side ^ (unsigned(i) & 1u);
+            const auto t = chrono::steady_clock::now();
+            const auto output = (j ? Current : Baseline)(groups, empty);
+            const double us = chrono::duration<double, micro>(chrono::steady_clock::now()-t).count();
+            assert(output.folders.size() == 22);
+            if (i >= 0) timings[j][i] = us;
+        }
+    }
+    for (auto& series : timings) sort(begin(series), end(series));
+    printf("snapshot builder CPU median %.1f -> %.1f us (not editor frame time)\n", timings[0][15], timings[1][15]);
+}

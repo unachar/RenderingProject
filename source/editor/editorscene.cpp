@@ -1530,13 +1530,20 @@ void ImGuiManager::DrawHierarchyWindow()
     };
     // ---- フォルダー（UE のアウトライナーと同じくエディター専用。ルートのオブジェクトだけが入る）
     auto addFolderPath = [&](const string& path) {
-        for (size_t slash = path.find('/'); slash != string::npos; slash = path.find('/', slash + 1))
+        // Each stored folder already has every slash prefix. Shared folders need one lookup;
+        // for a new branch, stop climbing as soon as it meets an existing parent.
+        if (path.empty() || !folderSet.insert(path).second)
         {
-            folderSet.insert(path.substr(0, slash));
+            return;
         }
-        if (!path.empty())
+        size_t end = path.size();
+        while (end != 0)
         {
-            folderSet.insert(path);
+            end = path.rfind('/', end - 1);
+            if (end == string::npos || !folderSet.insert(path.substr(0, end)).second)
+            {
+                break;
+            }
         }
     };
     for (EntityID entity : children[g_kINVALID_ENTITY])
