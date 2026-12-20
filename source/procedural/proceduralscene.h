@@ -9,7 +9,7 @@ class ProceduralScene
     static EntityID CreateSolid(AssetHandle material, const PlaneChunkComponent& settings);
     static std::string SolidStatus(EntityID entity);
     static EntityID GenerateTerrain(const Procedural::TerrainSettings& settings, EntityID target = g_kINVALID_ENTITY);
-    enum class PlanetPreviewMode { Off, TerrainCap, AdaptiveAsteroid, PlanetSurfaceWindow };
+    enum class PlanetPreviewMode { Off, TerrainCap, AdaptiveAsteroid, PlanetSurfaceWindow, DynamicEarth };
     static void SetPlanetPreviewMode(PlanetPreviewMode mode);
     static PlanetPreviewMode GetPlanetPreviewMode();
     static void SetPlanetPreviewEnabled(bool enabled);

@@ -468,7 +468,7 @@ namespace UnifiedField::FieldMeshGpuTailStorage
             for (std::size_t i=0;i<BufferCount;++i)
                 if (i != CandidateOffsets && i != ReservedTriangles && i != ActualWork && i != ActualOffsets && i != Zero)
                 {
-                    w.bundle.buffers[i] = {};
+                    w.bundle.buffers[i] = Resource{};
                     w.bundle.physical -= w.bundle.bytes[i];
                     w.bundle.bytes[i] = 0;
                 }

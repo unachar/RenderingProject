@@ -223,7 +223,7 @@ namespace UnifiedField::FieldMeshGpuClassify
         };
 
         template<std::size_t N>
-        void Dispatch(ID3D12GraphicsCommandList* list, Pipeline::NativePass pass,
+        void DispatchFieldPass(ID3D12GraphicsCommandList* list, Pipeline::NativePass pass,
                       const Pipeline::FamilyDescription& family,
                       const std::array<std::uint32_t, Pipeline::ConstantsDwords>& constants,
                       const std::array<D3D12_GPU_DESCRIPTOR_HANDLE, N>& views, std::uint32_t groups) noexcept
@@ -258,17 +258,17 @@ namespace UnifiedField::FieldMeshGpuClassify
             begin.Emit(list);
             const std::array<std::uint32_t, Pipeline::ConstantsDwords> constants{
                 scan.cells, scan.triangleLimit, 0, 0};
-            Dispatch(list, native[0], *Scan, constants, scan.views, scan.blocks);
+            DispatchFieldPass(list, native[0], *Scan, constants, scan.views, scan.blocks);
 
             const std::array<D3D12_RESOURCE_BARRIER, 2> beforeSums{{
                 UavBarrier(scan.totals.resource), UavBarrier(scan.status.resource)}};
             list->ResourceBarrier(static_cast<UINT>(beforeSums.size()), beforeSums.data());
-            Dispatch(list, native[1], *Scan, constants, scan.views, 1);
+            DispatchFieldPass(list, native[1], *Scan, constants, scan.views, 1);
 
             const std::array<D3D12_RESOURCE_BARRIER, 3> beforeScatter{{
                 UavBarrier(scan.bases.resource), UavBarrier(scan.local.resource), UavBarrier(scan.status.resource)}};
             list->ResourceBarrier(static_cast<UINT>(beforeScatter.size()), beforeScatter.data());
-            Dispatch(list, native[2], *Scan, constants, scan.views, scan.blocks);
+            DispatchFieldPass(list, native[2], *Scan, constants, scan.views, scan.blocks);
         }
     }
 
@@ -366,7 +366,7 @@ namespace UnifiedField::FieldMeshGpuClassify
         list->CopyBufferRegion(job.status.buffer.resource, 0, job.zeroUpload, 0, statusBytes);
         const std::array<std::uint32_t, Pipeline::ConstantsDwords> classifyConstants{
             job.cells[0], job.cells[1], job.cells[2], 0};
-        Dispatch(list, native[0], *Classify, classifyConstants, classify, phase.layout.dispatchGroupsX);
+        DispatchFieldPass(list, native[0], *Classify, classifyConstants, classify, phase.layout.dispatchGroupsX);
 
         RecordScan(list, native.data() + 1, {{job.candidates.buffer.resource, Uav}, {job.status.buffer.resource, CopyDst},
             job.local.buffer, job.blockTotals.buffer, job.blockBases.buffer, job.offsets.buffer,

@@ -612,7 +612,8 @@ void ImGuiManager::DrawProceduralWindow()
             constexpr PreviewOption choices[]{{PreviewMode::Off, "停止"},
                                                {PreviewMode::TerrainCap, "惑星地形（同一 LOD）"},
                                                {PreviewMode::AdaptiveAsteroid, "小惑星（カメラ追従 LOD）"},
-                                               {PreviewMode::PlanetSurfaceWindow, "惑星の直下地形（有限・同一 LOD）"}};
+                                               {PreviewMode::PlanetSurfaceWindow, "惑星の直下地形（有限・同一 LOD）"},
+                                               {PreviewMode::DynamicEarth, "地球全体（カメラ追従 LOD）"}};
             const auto previewMode = ProceduralScene::GetPlanetPreviewMode();
             const char* liveLabel = choices[0].label;
             for (const auto& option : choices)
@@ -627,7 +628,10 @@ void ImGuiManager::DrawProceduralWindow()
                 ImGui::EndCombo();
             }
             ImGui::EndDisabled();
-            if (previewMode == PreviewMode::PlanetSurfaceWindow)
+            if (previewMode == PreviewMode::DynamicEarth)
+                ImGui::TextWrapped("透視カメラの高度と画角に応じて直下を最大12段階まで細分化します。"
+                                   "中心は (0, -1555.42, 0)、1単位は4096 mです。");
+            else if (previewMode == PreviewMode::PlanetSurfaceWindow)
                 ImGui::TextWrapped("透視カメラの直下だけを生成します。惑星全体は描画しません。"
                                    "離れた地点の例: カメラ位置 (0, -1555.42, 1557)。");
             else

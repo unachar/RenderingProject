@@ -174,7 +174,7 @@ namespace
     namespace PlanetFrame = UnifiedField::PlanetFrame;
     namespace PlanetPreviewGeo = UnifiedField::PlanetPreviewGeometry;
     using PlanetPreviewMode = ProceduralScene::PlanetPreviewMode;
-    using LivePlanetTarget = std::variant<PlanetLive::Window, PlanetFocus::Key, PlanetCohort::Key>;
+    using LivePlanetTarget = std::variant<PlanetLive::Window, PlanetFocus::Key, PlanetCohort::Key, PlanetStream::GlobeKey>;
     constexpr float kAsteroidPreviewHeight = 2.5f;
     constexpr AssetHandle kPlanetSurfaceMaterial = 0xcba1f764e598720dULL;
 
@@ -230,6 +230,17 @@ namespace
             const auto window = PlanetLive::Select(p.x, p.z, prior ? optional<PlanetLive::Window>(*prior) : nullopt);
             return window ? optional<LivePlanetTarget>(*window) : nullopt;
         }
+        if (mode == PlanetPreviewMode::DynamicEarth)
+        {
+            if (!ComponentManager::HasComponent<CameraComponent>(camera))
+                return {};
+            const auto& lens = ComponentManager::GetComponentUnchecked<CameraComponent>(camera);
+            if (lens.IsOrthographic)
+                return {};
+            const auto* prior = previous ? std::get_if<PlanetStream::GlobeKey>(&*previous) : nullptr;
+            return PlanetStream::SelectGlobe({p.x, p.y, p.z}, lens.Fov, GraphicsDevice::GetSceneHeight(),
+                                             lens.NearClip, prior);
+        }
         if (mode == PlanetPreviewMode::PlanetSurfaceWindow)
         {
             if (!ComponentManager::HasComponent<CameraComponent>(camera))
@@ -282,6 +293,11 @@ namespace
         if (const auto* window = std::get_if<PlanetLive::Window>(&target))
             return PlanetLive::Request(*window);
         PlanetStream::Request request;
+        if (const auto* globe = std::get_if<PlanetStream::GlobeKey>(&target))
+        {
+            request.globe = *globe;
+            return request;
+        }
         if (const auto* cohort = std::get_if<PlanetCohort::Key>(&target))
         {
             if (PlanetCohort::MakeRequest(PlanetPreviewGeo::EarthSurfaceWindow, kSurfaceWindowSettings, *cohort, request)
@@ -358,7 +374,13 @@ namespace
         {
             build.Asteroid = batch->asteroid.has_value();
             bool expanded;
-            if (const auto* cohort = std::get_if<PlanetCohort::Key>(&target))
+            if (batch->globe)
+            {
+                constexpr auto centre = PlanetPreviewGeo::CentreScene();
+                build.CohortOrigin = PlanetFrame::RenderVec3{0, static_cast<float>(centre.y), 0};
+                expanded = FieldMeshBridge::Expand(*batch->globe, build.Vertices);
+            }
+            else if (const auto* cohort = std::get_if<PlanetCohort::Key>(&target))
                 expanded = ExpandSurfaceWindow(*batch, *cohort, build.Vertices, build.CohortOrigin);
             else
                 expanded = build.Asteroid
@@ -499,7 +521,12 @@ namespace
             state.Requested.reset();
             state.Status = "プレビュー範囲外です。現在の地形は保持します。";
         }
-        if (target && state.Requested != target)
+        // A closed globe stays valid at every camera position. Finish one
+        // replacement before resampling motion to avoid starving fast flights.
+        const bool streamingGlobe = target && std::holds_alternative<PlanetStream::GlobeKey>(*target) &&
+            state.Requested && std::holds_alternative<PlanetStream::GlobeKey>(*state.Requested) &&
+            (state.Worker.valid() || state.Prepared);
+        if (target && !streamingGlobe && state.Requested != target)
         {
             if (!state.Owner)
                 state.Owner = state.Coordinator.OpenOwner();
@@ -583,6 +610,7 @@ namespace
                 state.Prepared.reset();
                 state.Status = status != PlanetPublish::Status::Published
                     ? "転送に失敗したため、現在の形状を保持しました。"
+                    : state.Mode == PlanetPreviewMode::DynamicEarth ? "全球を表示中（カメラ追従 LOD）"
                     : cohort ? "惑星の直下地形を表示中（有限・同一 LOD）"
                     : asteroid ? "小惑星を表示中（閉じた混在 LOD）" : "地形を表示中（同一 LOD）";
             }
@@ -1339,7 +1367,7 @@ void ProceduralScene::SetPlanetPreviewMode(PlanetPreviewMode mode)
         return;
     }
     if (mode != PlanetPreviewMode::TerrainCap && mode != PlanetPreviewMode::AdaptiveAsteroid &&
-        mode != PlanetPreviewMode::PlanetSurfaceWindow)
+        mode != PlanetPreviewMode::PlanetSurfaceWindow && mode != PlanetPreviewMode::DynamicEarth)
         return;
     // A mode change changes the requested key, not the effective resident.
     // It only replaces the visible preview once the new revision is staged.

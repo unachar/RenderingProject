@@ -199,10 +199,10 @@ namespace UnifiedField::FieldMeshGpuEmit
 
         const std::array<std::uint32_t, Pipeline::ConstantsDwords> constants{
             cells[0], cells[1], cells[2], reserved};
-        Dispatch(list, native[0], *Detail::Family, constants, emit, phase.layout.dispatchGroupsX);
+        DispatchFieldPass(list, native[0], *Detail::Family, constants, emit, phase.layout.dispatchGroupsX);
         const auto reservationBarrier = UavBarrier(job.reservationStatus.buffer.resource);
         list->ResourceBarrier(1, &reservationBarrier);
-        Dispatch(list, native[1], *Detail::Family, constants, emit, phase.layout.dispatchGroupsX);
+        DispatchFieldPass(list, native[1], *Detail::Family, constants, emit, phase.layout.dispatchGroupsX);
 
         RecordScan(list, native.data() + 2, {{job.actualWork.buffer.resource, Uav}, {job.scanStatus.buffer.resource, CopyDst},
             job.local.buffer, job.blockTotals.buffer, job.blockBases.buffer, job.actualOffsets.buffer,

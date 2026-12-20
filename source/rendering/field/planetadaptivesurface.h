@@ -520,8 +520,8 @@ namespace UnifiedField::PlanetAdaptiveSurface
 
         const double h = request.normalStepMetres == 0.0 ? spacing / 128.0 : request.normalStepMetres;
         const auto viable = [h](double a, double b) {
-            const double far = (std::max)(std::abs(a),std::abs(b));
-            return std::isfinite(h) && h > 0 && std::isfinite(far+h) && far+h > far && far-h < far;
+            const double magnitude = (std::max)(std::abs(a),std::abs(b));
+            return std::isfinite(h) && h > 0 && std::isfinite(magnitude+h) && magnitude+h > magnitude && magnitude-h < magnitude;
         };
         const auto span = [&](unsigned a) {
             return static_cast<double>(Axis(request.max,a)-Axis(request.min,a))*spacing;

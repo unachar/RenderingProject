@@ -180,10 +180,10 @@ namespace UnifiedField::FieldMeshGpuCompact
 
         const std::array<std::uint32_t, Pipeline::ConstantsDwords> constants{
             phase.layout.cellCount, prior.candidateTotal, packed, 0};
-        Dispatch(list, validate, *Detail::Family, constants, views, phase.layout.dispatchGroupsX);
+        DispatchFieldPass(list, validate, *Detail::Family, constants, views, phase.layout.dispatchGroupsX);
         const auto validationBarrier = UavBarrier(job.status.buffer.resource);
         list->ResourceBarrier(1, &validationBarrier);
-        Dispatch(list, compact, *Detail::Family, constants, views, phase.layout.dispatchGroupsX);
+        DispatchFieldPass(list, compact, *Detail::Family, constants, views, phase.layout.dispatchGroupsX);
 
         Barriers<2> finish;
         finish.To({job.status.buffer.resource, Uav}, CopySrc);

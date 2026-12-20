@@ -59,9 +59,9 @@ namespace UnifiedField::PlanetMultiFaceEarth
                 }
                 else
                 {
-                    const Arc big=p>q?a[i]:b[j], small=p>q?b[j]:a[i];
-                    if((big.hi-big.lo)!=2*(small.hi-small.lo) ||
-                       (small.lo!=big.lo && small.hi!=big.hi))return false;
+                    const Arc big=p>q?a[i]:b[j], fineArc=p>q?b[j]:a[i];
+                    if((big.hi-big.lo)!=2*(fineArc.hi-fineArc.lo) ||
+                       (fineArc.lo!=big.lo && fineArc.hi!=big.hi))return false;
                     flags[big.cell]|=1u<<big.edge;
                 }
                 if(end==a[i].hi){++i;u=i<a.size()?a[i].lo:end;}else u=end;

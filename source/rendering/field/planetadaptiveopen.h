@@ -1,5 +1,8 @@
 #pragma once
 
+#pragma push_macro("interface")
+#undef interface
+
 #include "planetadaptivecut.h"
 #include "planetadaptivesurface.h"
 
@@ -398,3 +401,4 @@ namespace UnifiedField::PlanetAdaptiveOpen
         return Status::Ok;
     }
 }
+#pragma pop_macro("interface")

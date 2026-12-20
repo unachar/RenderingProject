@@ -25,6 +25,30 @@ float4 CloudGaussianLanes(uint n)
     return float4(n & 255u, (n >> 8) & 255u, (n >> 16) & 255u, n >> 24) * (1.0 / 255.0);
 }
 
+float2 CloudGaussianBank(uint seed, uint group)
+{
+    float4 g = CloudGaussianLanes(CloudGaussianMix(seed + group + 0xa2603du));
+    return (float2(group & 1u, group >> 1) - 0.5) * 0.31 + (g.xy - 0.5) * 0.06;
+}
+
+// Conservatively bound the clipped segment (or a single lighting sample).
+// Each bank owns every fourth lobe. Keep the original accumulation order.
+uint CloudGaussianCandidates(float2 a, float2 b, float4 gaussian)
+{
+    uint seed = (uint)clamp(gaussian.w, 0.0, 65535.0) * 17u;
+    // Initial scatter + 64 seconds of drift + four sigma, rounded outward.
+    float2 extent = gaussian.z * (0.045 + 64.0 * float2(0.00045, 0.00017)
+                                  + 4.0 * float2(0.060, 0.052) + 0.001);
+    uint mask = 0;
+    [unroll] for (uint group = 0; group < 4u; ++group)
+    {
+        float2 center = gaussian.z * CloudGaussianBank(seed, group);
+        if (all(min(a,b) <= center + extent) && all(max(a,b) >= center - extent))
+            mask |= 0x1111u << group;
+    }
+    return mask;
+}
+
 CloudGaussianLobe CloudGaussianAt(uint i, float4 layer, float4 shape, float4 gaussian)
 {
     CloudGaussianLobe l = (CloudGaussianLobe)0;
@@ -39,7 +63,6 @@ CloudGaussianLobe CloudGaussianAt(uint i, float4 layer, float4 shape, float4 gau
     float4 r = CloudGaussianLanes(CloudGaussianMix(key));
     float4 s = CloudGaussianLanes(CloudGaussianMix(key + 0x738b57u));
     float4 v = CloudGaussianLanes(CloudGaussianMix(key + 0x95da37u));
-    float4 g = CloudGaussianLanes(CloudGaussianMix(seed + group + 0xa2603du));
 
     // Joint covariance has a spatial/temporal cross-term v*sigmaT^2. Its slice
     // is a translating 3D Gaussian. Cut off before the closest epoch changes
@@ -49,7 +72,7 @@ CloudGaussianLobe CloudGaussianAt(uint i, float4 layer, float4 shape, float4 gau
     float age = (frac((phase - epoch) * (1.0 / 128.0) + 0.5) - 0.5) * 128.0;
     float weight = Gaussian4DTemporalWeight(age / lerp(12.0, 15.0, r.w));
 
-    float2 bank = (float2(group & 1u, group >> 1) - 0.5) * 0.31 + (g.xy - 0.5) * 0.06;
+    float2 bank = CloudGaussianBank(seed, group);
     float2 xz = bank + (r.xy - 0.5) * 0.09;
     xz += float2(lerp(0.00018, 0.00045, v.x), lerp(-0.00017, 0.00017, v.y)) * age;
     float y = lerp(0.43, 0.58, r.z) + lerp(0.0001, 0.00048, v.z) * age;

@@ -6,6 +6,7 @@
 #include <chrono>
 #include <future>
 #include <limits>
+#include <memory>
 
 namespace UnifiedField::FieldMeshEditorBake
 {
@@ -176,7 +177,7 @@ namespace UnifiedField::FieldMeshEditorBake
                             try
                             {
                                 m_Worker=std::async(std::launch::async,[task=std::move(*task)]() mutable {
-                                    return std::move(task).Run();
+                                    return std::make_unique<typename Service::Completion>(std::move(task).Run());
                                 });
                             }
                             catch (...)
@@ -278,7 +279,7 @@ namespace UnifiedField::FieldMeshEditorBake
             {
                 if (!m_Worker.valid() || m_Worker.wait_for(std::chrono::seconds(0))!=std::future_status::ready)
                     return;
-                try { (void)m_Service.CompleteCpu(m_Worker.get()); }
+                try { (void)m_Service.CompleteCpu(std::move(*m_Worker.get())); }
                 catch (...) { (void)m_Service.FailCpu(m_WorkerToken); }
                 m_WorkerToken={};
             }
@@ -286,7 +287,8 @@ namespace UnifiedField::FieldMeshEditorBake
             Service& m_Service;
             Driver& m_Driver;
             FieldRecipes::Recipe m_Recipe;
-            std::future<typename Service::Completion> m_Worker;
+            // MSVC's future assigns its result. Completion intentionally forbids overwriting a job.
+            std::future<std::unique_ptr<typename Service::Completion>> m_Worker;
             Async::Token m_WorkerToken{};
             Async::Submission m_Stamp{};
             std::uint64_t m_Revision=0,m_Current=0,m_Consumed=0,m_Failed=0,m_ListSerial=0;

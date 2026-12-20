@@ -2,6 +2,7 @@
 
 #include "planetpatch.h"
 #include "planetadaptivefocus.h"
+#include "planetmultifaceearth.h"
 
 #include <atomic>
 #include <cstddef>
@@ -43,12 +44,59 @@ namespace UnifiedField::PlanetPatchStream
         PlanetAdaptiveFocus::Limits limits;
     };
 
+    struct GlobeKey
+    {
+        Vec3 direction;
+        unsigned levels;
+        friend bool operator==(GlobeKey a, GlobeKey b) noexcept
+        {
+            return a.levels == b.levels && a.direction.x == b.direction.x &&
+                   a.direction.y == b.direction.y && a.direction.z == b.direction.z;
+        }
+        friend bool operator!=(GlobeKey a, GlobeKey b) noexcept { return !(a == b); }
+    };
+
+    // Project the local cell width at the terrain under the camera. Keep the
+    // focus in continuous sphere coordinates so face edges need no special case.
+    inline std::optional<GlobeKey> SelectGlobe(Vec3 eye, double fov, double rows, double nearClip,
+                                               const GlobeKey* previous) noexcept
+    {
+        namespace Geo = PlanetPreviewGeometry;
+        constexpr auto centre = Geo::CentreScene();
+        eye.y -= centre.y;
+        const double distance = std::hypot(eye.x, eye.y, eye.z);
+        if (!(distance > 0 && std::isfinite(distance) && fov > 0 && fov < 3.141593 &&
+              rows > 0 && nearClip > 0))
+            return {};
+        const Vec3 d{eye.x / distance, eye.y / distance, eye.z / distance};
+        constexpr auto earth = Geo::EarthSurfaceWindow;
+        const double height = distance * Geo::MetresPerSceneUnit - earth.radius -
+                              PlanetRelief::EarthLike(d, earth.seed);
+        const double range = (std::max)(height, nearClip * Geo::MetresPerSceneUnit);
+        constexpr unsigned cells = PlanetMultiFaceEarth::Request{}.coarseCells;
+        const double pixels = earth.radius * rows / (cells * range * std::tan(fov * 0.5));
+        unsigned level = previous ? previous->levels : 0;
+        while (level < PlanetMultiFaceCut::MaxLevels && pixels > 96.0 * (1u << level))
+            ++level;
+        while (level && pixels < 36.0 * (1u << level))
+            --level;
+        if (previous && previous->levels == level)
+        {
+            const auto old = previous->direction;
+            const double drift = std::hypot(d.x - old.x, d.y - old.y, d.z - old.z);
+            if (!level || drift < 1.0 / (cells << level))
+                return *previous;
+        }
+        return GlobeKey{d, level};
+    }
+
     struct Request
     {
         PlanetField::Planet planet;
         PlanetPatch::Request patch; // Copy for each key; its 'chunk' is replaced from 'chunks'.
         std::vector<PlanetField::Index3> chunks;
         std::optional<AsteroidRequest> asteroid;
+        std::optional<GlobeKey> globe{};
     };
 
     struct Patch
@@ -63,6 +111,7 @@ namespace UnifiedField::PlanetPatchStream
         Token token;
         std::vector<Patch> patches; // Includes empty patches so a previous mesh can be retired.
         std::optional<PlanetAdaptiveFocus::Result> asteroid;
+        std::optional<FieldSurface::Mesh> globe{};
     };
 
     enum class SubmitStatus { Queued, Stale, InvalidRequest };
@@ -141,6 +190,23 @@ namespace UnifiedField::PlanetPatchStream
             std::uint32_t trianglesLeft = MaxBatchTriangles;
             try
             {
+                if (m_Request.globe)
+                {
+                    PlanetMultiFaceEarth::Request request;
+                    request.direction = m_Request.globe->direction;
+                    request.levels = m_Request.globe->levels;
+                    PlanetMultiFaceEarth::Result closed;
+                    const auto status = PlanetMultiFaceEarth::Build(closed, request);
+                    if (status == PlanetMultiFaceEarth::Status::Ok)
+                    {
+                        result.m_Batch.globe.emplace(std::move(closed.mesh));
+                        result.m_Error = Status::Ok;
+                    }
+                    else
+                        result.m_Error = status == PlanetMultiFaceEarth::Status::LimitExceeded
+                            ? Status::LimitExceeded : Status::InvalidSample;
+                    return result;
+                }
                 if (m_Request.asteroid)
                 {
                     PlanetAdaptiveFocus::Result closed;
@@ -334,6 +400,9 @@ namespace UnifiedField::PlanetPatchStream
 
         static bool ValidBatch(const Request& request) noexcept
         {
+            if (request.globe)
+                return !request.asteroid && request.chunks.empty() &&
+                       request.globe->levels <= PlanetMultiFaceCut::MaxLevels;
             if (request.asteroid)
                 return request.chunks.empty() && PlanetAdaptiveFocus::Detail::Valid(request.asteroid->focus);
             const auto count = request.chunks.size();

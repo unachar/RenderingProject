@@ -146,9 +146,9 @@ namespace UnifiedField::PlanetAdaptiveFocus
                 return Status::InvalidView;
             action=projected.action;
         }
-        const bool near=action==PlanetLod::Action::Split ||
+        const bool isNear=action==PlanetLod::Action::Split ||
                         (action==PlanetLod::Action::Hold && from==PlanetLod::Cut::Refined);
-        out=near ? Key{Range::Near,PickSector(view.eye,previous)} : Key{};
+        out=isNear ? Key{Range::Near,PickSector(view.eye,previous)} : Key{};
         return Status::Ok;
     }
 

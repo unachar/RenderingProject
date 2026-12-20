@@ -278,8 +278,12 @@ float2 CloudGaussianPath(float3 origin, float3 ray, float2 span)
 {
     if (!(span.y > span.x)) return float2(0, span.y);
     float2 sum = 0;
-    [loop] for (uint i = 0; i < CloudGaussianCount; ++i)
+    uint candidates = CloudGaussianCandidates(mad(ray.xz, span.x, origin.xz),
+                                              mad(ray.xz, span.y, origin.xz), CloudGaussian);
+    [loop] while (candidates != 0u)
     {
+        uint i = firstbitlow(candidates);
+        candidates &= candidates - 1u;
         const CloudGaussianLobe lobe = CloudGaussianAt(i, CloudLayer, CloudShape, CloudGaussian);
         const float2 hit = CloudGaussianNoiseLine(lobe, origin, ray, span, CloudShape, CloudGaussian);
         sum += float2(hit.x, hit.x * hit.y);
@@ -411,8 +415,11 @@ float2 CloudLayerDensityPair(float3 worldPosition, CloudLayerParameters layer, u
             worldPosition.y <= CloudLayer.x || worldPosition.y >= CloudLayer.y)
             return 0;
         float density = 0;
-        [loop] for (uint i = 0; i < CloudGaussianCount; ++i)
+        uint candidates = CloudGaussianCandidates(worldPosition.xz, worldPosition.xz, CloudGaussian);
+        [loop] while (candidates != 0u)
         {
+            uint i = firstbitlow(candidates);
+            candidates &= candidates - 1u;
             const CloudGaussianLobe lobe = CloudGaussianAt(i, CloudLayer, CloudShape, CloudGaussian);
             const float baseDensity = CloudGaussianDensity(lobe, worldPosition);
             if (baseDensity > 0)
