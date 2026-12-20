@@ -1148,7 +1148,21 @@ namespace Una
                                  instance.Program->OnUpdateTakesDeltaTime ? 1 : 0, nullptr, nullptr, true);
         }
         // Only run each queued coroutine once per update, including wait(0).
-        const size_t count = instance.Tasks.size();
+        size_t count = instance.Tasks.size();
+        // Rotating a wholly sleeping queue puts every continuation back in its original
+        // position. Tick in place in that case. If any is ready, keep the FIFO loop:
+        // callbacks may append work, hit the task limit or stop this update on an error.
+        const auto stillSleeping = [deltaTime](const SuspendedExecution& task) {
+            return (task.Delay - deltaTime) > 0.0f;
+        };
+        // Newly scheduled coroutines are appended ready. Check the tail before scanning.
+        if (count != 0 && ok && instance.DebugFrame.Function < 0 && stillSleeping(instance.Tasks.back()) &&
+            std::all_of(instance.Tasks.begin(), instance.Tasks.end() - 1, stillSleeping))
+        {
+            for (auto& task : instance.Tasks)
+                task.Delay -= deltaTime;
+            count = 0;
+        }
         for (size_t i = 0; ok && instance.DebugFrame.Function < 0 && i < count; ++i)
         {
             auto task = std::move(instance.Tasks.front());

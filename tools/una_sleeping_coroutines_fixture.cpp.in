@@ -1,0 +1,198 @@
+// The real UNA compiler supplies bytecode. Both schedulers call the same production VM
+// for Wait, Schedule, calls, jumps, debugging, faults and resume. No Windows services used.
+#include "countedvm.h"
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cassert>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <limits>
+#include <random>
+#include <tuple>
+
+namespace Una {
+constexpr size_t kStackSlack = 32;
+void VirtualMachine::AppendConsoleLog(ConsoleLogLevel, EntityID, const std::string&) {}
+@PRODUCTION@
+}
+using namespace Una;
+using VM = VirtualMachine;
+using R = ScriptRuntimeInstance;
+static unsigned frames;
+
+static auto bits(float f) { return std::bit_cast<uint32_t>(f); }
+static void same(const std::vector<Value>& a, const std::vector<Value>& b) {
+    assert(a.size()==b.size());
+    for(size_t i=0;i<a.size();++i) {
+        const auto& x=a[i]; const auto& y=b[i];
+        assert(std::tie(x.Type,x.IntValue,x.BoolValue,x.EntityValue)==std::tie(y.Type,y.IntValue,y.BoolValue,y.EntityValue));
+        for(size_t j=0;j<4;++j) assert(bits(x.VectorValue[j])==bits(y.VectorValue[j]));
+    }
+}
+static void same(const std::vector<CallFrame>& a, const std::vector<CallFrame>& b) {
+    assert(a.size()==b.size());
+    for(size_t i=0;i<a.size();++i) {
+        const auto& x=a[i]; const auto& y=b[i];
+        assert(std::tie(x.ReturnIp,x.FunctionIndex,x.FrameBase)==std::tie(y.ReturnIp,y.FunctionIndex,y.FrameBase));
+    }
+}
+static void same(const SuspendedExecution& x,const SuspendedExecution& y) {
+    assert(std::tie(x.Function,x.Ip,x.Base)==std::tie(y.Function,y.Ip,y.Base) && bits(x.Delay)==bits(y.Delay));
+    same(x.Values,y.Values);same(x.Frames,y.Frames);
+}
+static void same(const R& a,const R& b) {
+    assert(std::tie(a.Resume,a.Step,a.BreakLine,a.HasRuntimeError,a.RuntimeErrorMessage,a.RuntimeErrorLine,
+                    a.LastUpdateSteps,a.StringPool)==
+           std::tie(b.Resume,b.Step,b.BreakLine,b.HasRuntimeError,b.RuntimeErrorMessage,b.RuntimeErrorLine,
+                    b.LastUpdateSteps,b.StringPool));
+    same(a.Globals,b.Globals);same(a.Stack,b.Stack);same(a.CallFrames,b.CallFrames);same(a.DebugFrame,b.DebugFrame);
+    assert(a.Tasks.size()==b.Tasks.size());
+    for(size_t i=0;i<a.Tasks.size();++i) same(a.Tasks[i],b.Tasks[i]);
+}
+struct Ops { size_t oldPops,oldRequeues,newPops,newRequeues; bool success; };
+static Ops tick(R& a,R& b,float dt) {
+    a.LastUpdateMicroseconds=b.LastUpdateMicroseconds=-1;
+    CountTasks::pops=CountTasks::requeues=0;
+    bool old=VM::LegacyUpdate(a,3,dt);
+    Ops o{CountTasks::pops,CountTasks::requeues,0,0,old};
+    CountTasks::pops=CountTasks::requeues=0;
+    assert(old==VM::InvokeOnUpdate(b,3,dt));
+    o.newPops=CountTasks::pops;o.newRequeues=CountTasks::requeues;
+    assert((a.LastUpdateMicroseconds>=0)==(b.LastUpdateMicroseconds>=0)); // profiling vs early exit
+    same(a,b); ++frames; return o;
+}
+static R make(const std::string& code) {
+    R r; r.Program=std::make_shared<CompiledProgram>();
+    std::vector<Diagnostic> ds;
+    if(!Compiler::Compile(code,*r.Program,ds)) {
+        for(auto& d:ds) std::fprintf(stderr,"line %d: %s\n",d.Line,d.Message.c_str());
+        std::abort();
+    }
+    r.StringPool=r.Program->StringLiterals; r.Globals.resize(r.Program->Globals.size());
+    if(r.Program->InitGlobalsFunctionIndex>=0)
+        assert(VM::ExecuteFunction(r,3,r.Program->InitGlobalsFunctionIndex,nullptr,0));
+    return r;
+}
+static void call(R& r,const char* fn,const Value* args=nullptr,size_t n=0) {
+    assert(VM::ExecuteFunction(r,3,r.Program->FindFunction(fn),args,n));
+}
+int main(int argc,char**) {
+    const std::string script=R"(
+int trace=0;
+void emit(int n) { trace=(trace * 31 + n) % 100003; }
+coroutine child(int n) { emit(n); wait(0.0); emit(n+1); }
+coroutine worker(int n,float seconds) { wait(seconds); emit(n); child(n+2); wait(0.0); emit(n+3); }
+void schedule(int n,float seconds) { worker(n,seconds); }
+)";
+    const R initial=make(script);
+    std::mt19937 rng(0x31520);
+    for(unsigned trial=0;trial<320;++trial) {
+        R a=initial;
+        unsigned workers=1+rng()%38;
+        const float delays[]={0.f,std::nextafter(.125f,0.f),.125f,std::nextafter(.125f,1.f),.25f,.65f,3.5f};
+        for(unsigned i=0;i<workers;++i) {
+            const Value args[]={Value::MakeInt(i),Value::MakeFloat(delays[rng()%7])};
+            call(a,"schedule",args,2);
+        }
+        R b=a;
+        for(unsigned i=0;i<60;++i){
+            const float dts[]={.125f,0.f,-.025f,.25f,.066f,.001f};
+            assert(tick(a,b,dts[rng()%6]).success);
+        }
+    }
+    // New OnUpdate tasks enter the snapshot. Children and wait(0) schedules created
+    // by a resumed coroutine do not run until the next update.
+    R a=make(script+R"(
+void OnUpdate(float deltaTime) {
+    if (trace==0) {
+        emit(5);
+        schedule(8,deltaTime);
+    }
+})"),b=a;
+    assert(tick(a,b,.5f).success && a.Globals[0].IntValue==5 && a.Tasks.size()==1);
+    assert(tick(a,b,.5f).success && a.Globals[0].IntValue==163 && a.Tasks.size()==2);
+    assert(tick(a,b,.5f).success && a.Tasks.size()==1);
+    assert(tick(a,b,.1f).success && a.Tasks.empty());
+    // Pause and single-step OnUpdate; queued timers stay frozen at the breakpoint.
+    a=make(script+"\nvoid OnUpdate() {\n emit(1);\n emit(2);\n}\n"); b=a;
+    const Value args[]={Value::MakeInt(9),Value::MakeFloat(5)};
+    call(a,"schedule",args,2);call(b,"schedule",args,2);
+    assert(tick(a,b,.01f).success);
+    const float pausedDelay=a.Tasks.front().Delay;
+    a.BreakLine=b.BreakLine=9; // emit(1) in this script
+    assert(tick(a,b,.5f).success && a.DebugFrame.Function>=0 && a.Tasks.front().Delay==pausedDelay);
+    assert(tick(a,b,.5f).success && a.Tasks.front().Delay==pausedDelay);
+    a.Step=b.Step=true; assert(tick(a,b,.5f).success && a.DebugFrame.Function>=0);
+    a.BreakLine=b.BreakLine=0; a.Resume=b.Resume=true;
+    assert(tick(a,b,.5f).success && a.DebugFrame.Function<0 && a.Tasks.front().Delay==pausedDelay-.5f);
+    // A fault after a sleeping prefix must not tick any unvisited suffix. Preserve
+    // the rotated prefix at the tail and the exact remaining values on error.
+    a=make(R"(
+coroutine worker(float delay) { wait(delay); wait(-1.0); }
+void begin() { worker(3.0); worker(0.5); worker(4.0); }
+)"); call(a,"begin"); b=a;
+    assert(tick(a,b,0).success && !tick(a,b,.5f).success);
+    assert(a.HasRuntimeError && a.Tasks.size()==2 && a.Tasks[0].Delay==4 && a.Tasks[1].Delay==2.5);
+    // No sleep ticks if OnUpdate faults before dispatch, including later error-state updates.
+    a=make("int div=1; coroutine foo(){wait(1.0);} void begin(){foo();} void OnUpdate(){ div=1/div; }");
+    call(a,"begin");b=a; assert(tick(a,b,0).success);
+    a.Globals[0]=b.Globals[0]=Value::MakeInt(0);
+    assert(!tick(a,b,.25f).success && a.Tasks.front().Delay==1);
+    assert(!tick(a,b,.25f).success && a.Tasks.front().Delay==1 && a.LastUpdateMicroseconds<0);
+    // Queue cap checked inside a resumed script (one free slot, two new schedules).
+    a=initial;
+    for(int i=0;i<128;++i) call(a,"schedule",args,2);
+    b=a; assert(tick(a,b,0).success && !tick(a,b,6).success && a.HasRuntimeError && a.Tasks.size()==128);
+    // Compute from rounded post-subtraction, not delay > delta time. Inf-inf and
+    // NaN must follow the old "not positive" path as well.
+    for(float dt:{-0.f,-.25f,std::numeric_limits<float>::infinity(),std::numeric_limits<float>::quiet_NaN()}) {
+        a=initial; call(a,"schedule",args,2); b=a; assert(tick(a,b,0).success);
+        a.Tasks.front().Delay=b.Tasks.front().Delay=std::numeric_limits<float>::infinity();
+        assert(tick(a,b,dt).success);
+    }
+    // Cost gate through real OnUpdate, counting only task deque pops and requeues,
+    // not full-frame CPU time or heap allocations.
+    a=initial;
+    const Value sleepingArgs[]={Value::MakeInt(7),Value::MakeFloat(10000)};
+    for(unsigned i=0;i<128;++i) call(a,"schedule",sleepingArgs,2);
+    b=a;assert(tick(a,b,0).success);
+    size_t oldOps=0,newOps=0;
+    for(int i=0;i<512;++i){
+        const auto o=tick(a,b,.015625f); assert(o.success && a.LastUpdateSteps==0);
+        oldOps+=o.oldPops+o.oldRequeues;newOps+=o.newPops+o.newRequeues;
+    }
+    std::printf("UNA coroutine frames=%u; 128 sleepers x 512 frames pop+requeue %zu -> %zu\n",
+                frames,oldOps,newOps);std::fflush(stdout);assert(oldOps==131072 && !newOps);
+    if(argc>1) {
+        // In the mixed case one coroutine wakes every frame, exercising the FIFO fallback.
+        // A sole ready coroutine ends up at the same position each frame when it yields.
+        R mixed=make(script+"\ncoroutine active(){while (true){wait(0.0);}} void add(){active();}");
+        for(unsigned i=0;i<127;++i) call(mixed,"schedule",sleepingArgs,2);
+        call(mixed,"add");
+        R tmp=mixed;assert(tick(mixed,tmp,0).success);
+        auto time=[&](const R& source,const char* desc){
+        std::array<double,9> oldUs{},newUs{};
+        for(size_t round=0;round<oldUs.size();++round){
+            for(int side=0;side<2;++side) {
+                bool legacy=(side==0) != (round%2!=0);
+                R run=source;
+                auto t=std::chrono::steady_clock::now();
+                for(int i=0;i<12000;++i) {
+                    bool ok=legacy?VM::LegacyUpdate(run,3,.015625f):VM::InvokeOnUpdate(run,3,.015625f);
+                    assert(ok);
+                }
+                (legacy?oldUs:newUs)[round]=std::chrono::duration<double,std::micro>(
+                    std::chrono::steady_clock::now()-t).count()/12000;
+                assert(run.Tasks.front().Delay==source.Tasks.front().Delay-187.5f);
+            }
+        }
+        std::sort(oldUs.begin(),oldUs.end());std::sort(newUs.begin(),newUs.end());
+        std::printf("Linux instrumented OnUpdate median %s %.3f -> %.3f us\n",desc,oldUs[4],newUs[4]);
+        };
+        time(a,"128 waiting");
+        time(mixed,"127 waiting + last ready");
+    }
+}
