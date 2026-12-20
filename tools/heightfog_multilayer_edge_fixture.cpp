@@ -37,17 +37,39 @@ double Optical(double bx,double bz,double y,Orientation orientation) {
     return 4*Sigma(bx+16,bz,106,72)*std::clamp((64-y)/34.,0.,1.)
          + 3*Sigma(.8*dx+.6*dz,-.6*dx+.8*dz,62,111)*std::clamp((145-y)/49.,0.,1.);
 }
-DepthTexture MakeDepth(double center,double strength,Orientation orientation,unsigned res) {
+// Optional layouts for study_heightfog_cache_placement.py. Keep the producer in double
+// precision, independent of the shader's forward map; the physical oracle never uses it.
+enum class Placement { Original, HalfPower, FixedBand };
+double ColumnOffset(double v,unsigned res,Placement placement) {
+    double d=1-2*std::abs(v);
+    if(placement==Placement::HalfPower && d<.375)
+        return std::copysign(180/.375*(1-.375+2*(std::sqrt(.375/d)-1)),v);
+    if(placement==Placement::FixedBand) {
+        const double lo=8./res, hi=std::sqrt(1.6*360./(res*64.));
+        if(d>lo && d<hi) {
+            // Invert three quadratic pieces. Rationalized roots are stable near zero.
+            const double u=(d-lo)/(hi-lo), m=u-.375;
+            const double t=u<.1875 ? 2*u/(1+std::sqrt(1-4*u)) :
+                           u>.6875 ? 1-2*(1-u)/(1+std::sqrt(1+4*(1-u))) :
+                                       .5+2*m/(1+std::sqrt(1+4*m));
+            d=lo+(hi-lo)*t;
+            return std::copysign(180*(1-d)/d,v);
+        }
+    }
+    return 360*v/d;
+}
+DepthTexture MakeDepth(double center,double strength,Orientation orientation,unsigned res,Placement placement) {
     DepthTexture t;
     const unsigned width=res+16;
     t.layout.nodes={width,width,31};
     t.texels.resize(size_t(width)*width*31u,HalfPixel{0x5800,0,0,0});
-    auto inverse=[res](int i) { const double v=(i+.5)/res-.5; return 360*v/(1-2*std::abs(v)); };
+    std::vector<double> offsets(res);
+    for(unsigned i=0;i<res;++i) offsets[i]=ColumnOffset((i+.5)/res-.5,res,placement);
     for(unsigned z=0;z<=Slices;++z)
         for(unsigned j=0;j<res;++j)
             for(unsigned i=0;i<res;++i) {
                 const double y=145.-115.*z/Slices;
-                Require(O::EncodePositiveHalf(strength*Optical(center+inverse(i),inverse(j),y,orientation),t.texels[(z*width+j)*width+i][0]),"encode depth");
+                Require(O::EncodePositiveHalf(strength*Optical(center+offsets[i],offsets[j],y,orientation),t.texels[(z*width+j)*width+i][0]),"encode depth");
             }
     return t;
 }
@@ -83,8 +105,14 @@ struct Stats {
 }
 int main(int argc,char** argv) {
     try {
-        Require(argc==5||argc==6,"SPIR-V + version + quality mode + comparison output [holdout64|holdout128|holdout256]");
-        const bool holdout=argc==6;
+        Require(argc>=5 && argc<=7,"SPIR-V + version + quality mode + comparison output [primary|holdout{64,128,256}] [half-power|fixed-band]");
+        const bool holdout=argc>=6 && std::string(argv[5])!="primary";
+        Placement placement=Placement::Original;
+        if(argc==7) {
+            const std::string candidate=argv[6];
+            Require(candidate=="half-power" || candidate=="fixed-band","unknown column placement study");
+            placement=candidate=="half-power"?Placement::HalfPower:Placement::FixedBand;
+        }
         unsigned res=Res;
         if(holdout) {
             const std::string setting=argv[5];
@@ -113,7 +141,7 @@ int main(int argc,char** argv) {
             Stats all, ideal, profiles[3];double convergence=0,minRef=1,maxRef=0;
             struct Worst { double ref=0, measured=0, exact=0,grid=0;unsigned k=0,f=0,lane=0,d=0,g=0,p=0; } worst;
             for(double center:centers) {
-                const auto image=MakeDepth(center,strength,orientation,res);
+                const auto image=MakeDepth(center,strength,orientation,res,placement);
                 for(unsigned k=0;k<3;++k) {
                     Scene sc; sc.outputSteps[2]=regime; sc.grid={float(center),0,30,145};sc.light={float(SunX),float(SunZ),360,1};
                     sc.eye={-120,k==0?8.f:k==1?18.f:155.f,-90,0};sc.span={48,k==0?0.f:k==1?147.f:-150.f,247,0};

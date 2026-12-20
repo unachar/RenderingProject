@@ -29,17 +29,22 @@ def once(string, old, new):
         raise ValueError(f'primary probe contract changed: {old}')
     return string.replace(old, new)
 
-def build_shader(rev, res, path):
+def build_shader(rev, res, path, *, holdout=True, transform=None):
     def shader(name):
         return (subprocess.check_output(['git', 'show', f'{rev}:shader/hlsl/{name}'], cwd=ROOT).decode('utf-8-sig')
                 if rev else (INC/name).read_text(encoding='utf-8-sig'))
     s = source(shader('HeightFogSky.hlsli'), shader('CloudMedium.hlsli'), shader('HeightFog.hlsli'))
-    cs, ss = (','.join(f'{fn(radians(a)):.12f}' for a in ANGLES) for fn in (cos, sin))
-    s = once(s, 'if(frameSize.z==3)foot=float2(foot.y-14,29-foot.x);',
-             f'const float4 c=float4({cs}),s=float4({ss}); uint j=frameSize.z; '
-             'foot=float2(c[j]*foot.x+s[j]*foot.y-14,c[j]*foot.y-s[j]*foot.x+29);')
-    s = once(s, 'frameSize.z==1 ? (1.0/64.0) : frameSize.z==2 ? 0.0 : 1.0', '1.0')
-    s = once(s, 'CloudSunSampling=float4(64,24,40,0)', f'CloudSunSampling=float4({res},24,40,0)')
+    if holdout:
+        cs, ss = (','.join(f'{fn(radians(a)):.12f}' for a in ANGLES) for fn in (cos, sin))
+        s = once(s, 'if(frameSize.z==3)foot=float2(foot.y-14,29-foot.x);',
+                 f'const float4 c=float4({cs}),s=float4({ss}); uint j=frameSize.z; '
+                 'foot=float2(c[j]*foot.x+s[j]*foot.y-14,c[j]*foot.y-s[j]*foot.x+29);')
+        s = once(s, 'frameSize.z==1 ? (1.0/64.0) : frameSize.z==2 ? 0.0 : 1.0', '1.0')
+        s = once(s, 'CloudSunSampling=float4(64,24,40,0)', f'CloudSunSampling=float4({res},24,40,0)')
+    elif res!=64:
+        raise ValueError('the primary fixture uses a 64-column grid')
+    if transform:
+        s=transform(s)
     (path/'HeightFogShadowSampling.hlsli').write_text(shader('HeightFogShadowSampling.hlsli'))
     (path/'probe.hlsl').write_text(s)
     subprocess.run([os.getenv('DXC','dxc'),'-spirv','-fspv-target-env=vulkan1.2','-fvk-use-dx-layout',
