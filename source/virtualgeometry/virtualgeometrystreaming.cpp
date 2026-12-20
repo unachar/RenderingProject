@@ -8,7 +8,6 @@
 #include "graphicslog.h"
 #include "renderprofiler.h"
 #include <chrono>
-#include <numeric>
 #include <atomic>
 
 namespace VirtualGeometryStreaming
@@ -549,10 +548,13 @@ namespace VirtualGeometryStreaming
         ensure(frame.RequestBits, frame.Words, 4, true);
         ensure(frame.Usage, frame.Words, 4, true);
         ensure(frame.Requests, 4 + RequestCapacity, 4, true);
-        std::vector<uint32_t> indices(frame.Pages);
-        std::iota(indices.begin(), indices.end(), 0u);
-        uint64_t bytes = frame.Residency.Stage(GraphicsDevice::GetDevice(), frameIndex, state.Manager.Snapshot().data(),
-                                               frame.Pages, indices);
+        const GpuSceneUploadRange snapshotRange{0, frame.Pages};
+        const auto* entries = state.Manager.Snapshot().data();
+        auto* device = GraphicsDevice::GetDevice();
+        // The complete snapshot is contiguous. Keep the existing idle-slot policy for an empty snapshot.
+        const uint64_t bytes = frame.Pages ? frame.Residency.StageRanges(device, frameIndex, entries, frame.Pages,
+                                                                         {&snapshotRange, 1})
+                                           : frame.Residency.Stage(device, frameIndex, entries, 0, {});
         auto snapshot = Import(graph, frame.Residency, "Geometry Residency Snapshot",
                                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         if (bytes)

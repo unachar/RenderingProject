@@ -1,0 +1,123 @@
+// Production Prepare/Import and GpuSceneBuffer; only the GPU, graph and scene provider are simulated.
+#include <algorithm>
+#include <array>
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <functional>
+#include <memory>
+#include <new>
+#include <numeric>
+#include <span>
+#include <stdexcept>
+#include <vector>
+using namespace std;
+size_t watchSize = 0, watchedAllocations = 0;
+void* operator new(size_t n) {
+    if(watchSize && n == watchSize) ++watchedAllocations;
+    if(auto p=malloc(n ? n : 1)) return p;
+    throw bad_alloc();
+}
+void operator delete(void* p) noexcept { free(p); }
+void operator delete(void* p,size_t) noexcept { free(p); }
+using SIZE_T=size_t;
+using D3D12_RESOURCE_STATES=int;
+constexpr int D3D12_HEAP_TYPE_DEFAULT=1, D3D12_HEAP_TYPE_UPLOAD=2, D3D12_RESOURCE_STATE_COPY_DEST=3,
+    D3D12_RESOURCE_STATE_GENERIC_READ=4,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE=5,
+    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS=1,D3D12_RESOURCE_FLAG_NONE=0;
+struct D3D12_RANGE {size_t Begin,End;};
+struct ID3D12Resource {
+    vector<uint8_t> data;
+    explicit ID3D12Resource(size_t n):data(n,0xcc){}
+    void SetName(const wchar_t*){}
+    int Map(int,const D3D12_RANGE* r,void** p){assert(!r->Begin && !r->End);*p=data.data();return 0;}
+    void Unmap(int,const D3D12_RANGE* r){assert(!r->Begin && r->End<=data.size());}
+    struct Desc {size_t Width;};
+    Desc GetDesc(){return {data.size()};}
+};
+namespace Microsoft::WRL {
+    template<typename T> struct ComPtr {
+        shared_ptr<T> value;
+        T* Get()const{return value.get();} T* operator->()const{return Get();}
+        explicit operator bool()const{return bool(value);} void Reset(){value.reset();}
+    };
+}
+struct ID3D12Device {};
+void ThrowIfFailed(int hr){if(hr)throw runtime_error("Map failed");}
+unsigned resources=0;
+auto CreateBuffer(ID3D12Device*,size_t n,int,int,int) {
+    ++resources;return Microsoft::WRL::ComPtr<ID3D12Resource>{make_shared<ID3D12Resource>(n)};
+}
+struct ID3D12GraphicsCommandList {
+    size_t bytes=0,copies=0;
+    void CopyBufferRegion(ID3D12Resource* dst,size_t dest,ID3D12Resource* src,size_t source,size_t n){
+        assert(dest==0 && source==0 && n<=src->data.size() && n<=dst->data.size());
+        memcpy(dst->data.data()+dest,src->data.data()+source,n); bytes+=n;++copies;
+    }
+};
+@HEADER@
+@BUFFER@
+struct RenderGraph {
+    struct ResourceHandle {bool valid=false;bool IsValid()const{return valid;}};
+    struct ImportedResource {const char* Name;ID3D12Resource* Resource;int InitialState,FinalState;bool HasFinalState;};
+    struct PassBuilder {void Write(ResourceHandle h,int state){assert(h.valid && state==D3D12_RESOURCE_STATE_COPY_DEST);}};
+    ImportedResource captured{};function<void(ID3D12GraphicsCommandList*)> exec;
+    ResourceHandle FindImportedResource(ID3D12Resource*){return {};}
+    ResourceHandle ImportResource(ImportedResource r){captured=r;return {true};}
+    template<class Setup,class Execute> void AddPass(const char*,Setup s,Execute e){PassBuilder b;s(b);exec=e;}
+};
+namespace GraphicsDevice {
+    uint32_t frameIndex=0;uint64_t ticket=0;
+    auto GetFrameIndex(){return frameIndex;} ID3D12Device* GetDevice(){return nullptr;}
+    auto GetPendingSubmissionFence(){return ticket;}
+}
+struct Frame {GpuSceneBuffer Residency,RequestBits,Usage,Requests;uint32_t Pages=0,Words=0;uint64_t Serial=0,Fence=0;};
+array<Frame,3> slots;auto& Current(){return slots.at(GraphicsDevice::frameIndex);}
+constexpr uint32_t RequestCapacity=16;
+struct Manager {
+    vector<array<uint32_t,4>> values; uint64_t fence=0;
+    uint32_t PageCount(){return uint32_t(values.size());}const auto& Snapshot()const{return values;}
+    void MarkSnapshotUsed(uint64_t n){fence=n;}
+};
+struct State {::Manager Manager;uint64_t Serial=0;} state;
+@IMPORT@
+void Prepare(RenderGraph& graph){@PREPARE@}
+
+void run(uint32_t slot,unsigned pages,unsigned round,bool record,bool resized,bool watch=false){
+    GraphicsDevice::frameIndex=slot;++GraphicsDevice::ticket;
+    state.Manager.values.resize(pages);
+    for(unsigned i=0;i<pages;++i)state.Manager.values[i]={round,i,i^round,0xbeefu};
+    auto& f=Current();const auto initial=f.Residency.State;
+    RenderGraph g;
+    if(watch)watchSize=pages*sizeof(uint32_t);
+    Prepare(g);watchSize=0;
+    assert(g.captured.Resource==f.Residency.Resource() && g.captured.HasFinalState);
+    assert(g.captured.InitialState==(resized?D3D12_RESOURCE_STATE_COPY_DEST:initial));
+    assert(g.captured.FinalState==D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE && f.Residency.State==g.captured.FinalState);
+    assert(state.Manager.fence==GraphicsDevice::ticket && bool(g.exec)==bool(pages));
+    if(record && g.exec){
+        ID3D12GraphicsCommandList list;g.exec(&list);
+        assert(list.bytes==size_t(pages)*16 && list.copies==1);
+        assert(memcmp(f.Residency.Resource()->data.data(),state.Manager.values.data(),list.bytes)==0);
+        if(list.bytes<f.Residency.Resource()->data.size())assert(f.Residency.Resource()->data[list.bytes]==0xcc);
+    }
+}
+int main(){
+    run(0,0,1,true,true);
+    run(0,1,2,false,false);run(0,1,3,true,false);
+    run(1,65,4,true,true);run(2,17,5,true,true); // independent slots
+    run(0,65536,6,false,true);run(0,65536,7,true,false); // discarded growth has to retry
+    const auto before=resources;run(0,65536,8,true,false,true);
+    assert(resources==before); // steady upload uses existing GPU buffers
+    // Even if the page list shrinks to zero, keep the existing index-Stage path's trim policy.
+    run(1,300000,9,true,true);run(1,0,10,true,false);
+    const auto afterZero=resources;run(1,300000,11,true,false);assert(resources==afterZero);
+    slots[2].Fence=99;GraphicsDevice::frameIndex=2;
+    const auto fenceBefore=state.Manager.fence;RenderGraph locked;bool threw=false;
+    try{Prepare(locked);}catch(const runtime_error&){threw=true;}
+    assert(threw && !locked.captured.Resource && state.Manager.fence==fenceBefore);
+    fprintf(stderr,"65536-page snapshot: transient 262144-byte page-index allocations = %zu, GPU copy = 1048576 bytes\n",watchedAllocations);
+    assert(watchedAllocations==0);
+}
