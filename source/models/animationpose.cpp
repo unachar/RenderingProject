@@ -865,14 +865,24 @@ void AnimationModelResource::UpdateBoneMatrices(const char* animName1, float fra
     {
         Bone* bonePtr = &pair.second;
         aiNodeAnim* nodeAnim1 = FindNodeAnimChannelCached(animation1, pair.first);
-        aiNodeAnim* nodeAnim2 = FindNodeAnimChannelCached(animation2, pair.first);
 
         const auto pose1 = samplePose(nodeAnim1, animation1, frame1, bonePtr->BindLocalMatrix, acl1, m_AclPoseScratch1);
-        const auto pose2 = samplePose(nodeAnim2, animation2, frame2, bonePtr->BindLocalMatrix, acl2, decoded2);
         aiVector3D scale1, scale2, pos1, pos2;
         aiQuaternion rotation1, rotation2;
         pose1.Decompose(scale1, rotation1, pos1);
-        pose2.Decompose(scale2, rotation2, pos2);
+        if (sameSample)
+        {
+            // Single-layer playback supplies the same clip/time twice. Keep the blend math below.
+            scale2 = scale1;
+            rotation2 = rotation1;
+            pos2 = pos1;
+        }
+        else
+        {
+            aiNodeAnim* nodeAnim2 = FindNodeAnimChannelCached(animation2, pair.first);
+            const auto pose2 = samplePose(nodeAnim2, animation2, frame2, bonePtr->BindLocalMatrix, acl2, decoded2);
+            pose2.Decompose(scale2, rotation2, pos2);
+        }
         aiQuaternion rotation;
         aiQuaternion::Interpolate(rotation, rotation1, rotation2, safeBlendRate);
         rotation.Normalize();
