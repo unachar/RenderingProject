@@ -1,4 +1,4 @@
-"""Compare the two production BuildRows bodies without requiring the Windows editor.
+"""Compare production BuildRows and CollectRowTracks without requiring the Windows editor.
 
 Usage: python3 tools/test_sequencer_rows_diff.py [baseline revision]
 The fixture supplies backend observations and replaces ImGui's row-ID hash with a
@@ -6,12 +6,14 @@ deterministic hash. Row construction, track data, labels and classification are
 taken from the repository; this does not exercise ImGui input/layout or DX12.
 """
 from pathlib import Path
+import os
+import shlex
 import subprocess
 import sys
 import tempfile
 
 root = Path(__file__).resolve().parents[1]
-baseline = sys.argv[1] if len(sys.argv) > 1 else "ac40657"
+baseline = sys.argv[1] if len(sys.argv) > 1 else "c1b43e0c291d6e32f1c37706b0f22e5d5dea1f00"
 path = "source/editor/sequencerwindow.cpp"
 now = (root / path).read_text(encoding="utf-8-sig")
 old = subprocess.check_output(["git", "show", f"{baseline}:{path}"], cwd=root).decode("utf-8-sig")
@@ -55,6 +57,14 @@ using std::vector;
 using EntityID = uint32_t;
 using ImGuiID = uint32_t;
 constexpr EntityID g_kINVALID_ENTITY = UINT32_MAX;
+size_t probes = 0;
+template<class It> It countFind(It begin, It end, int value) {
+    for (; begin != end; ++begin) {
+        ++probes;
+        if (*begin == value) break;
+    }
+    return begin;
+}
 namespace DirectX { struct XMFLOAT4 { float x,y,z,w; }; }
 """
 program = (
@@ -83,10 +93,14 @@ struct Backend {
     EntityID m_Director = 15; Backend m_Backend;
     void BuildRows(TimelineComponent& timeline);
     void LegacyRows(TimelineComponent& timeline);
+    void CollectRowTracks(int rowIndex, vector<int>& tracks) const;
+    void LegacyTracks(int rowIndex, vector<int>& tracks) const;
 };
 """
     + fn(old, "void SequencerWindow::BuildRows(").replace("::BuildRows", "::LegacyRows")
     + fn(now, "void SequencerWindow::BuildRows(")
+    + fn(old, "void SequencerWindow::CollectRowTracks(").replace("::CollectRowTracks", "::LegacyTracks").replace("std::find(", "countFind(")
+    + fn(now, "void SequencerWindow::CollectRowTracks(").replace("std::find(", "countFind(")
     + """
 int main() {
     TimelineComponent t;
@@ -99,9 +113,23 @@ int main() {
     auto verify=[&]() {
         old.LegacyRows(t); now.BuildRows(t); ++frames;
         assert(old.m_Rows.size()==now.m_Rows.size());
+        vector<int> roots(t.Tracks.size()), legacy, actual;
         for(size_t i=0; i<old.m_Rows.size(); ++i) {
             const auto& a=old.m_Rows[i]; const auto& b=now.m_Rows[i];
             assert(key(a)==key(b) && std::strcmp(a.Label,b.Label)==0); ++comparisons;
+            if (b.Kind == SequencerWindow::RowKind::Property || b.Kind == SequencerWindow::RowKind::CameraCut) {
+                assert(b.Track >= 0 && size_t(b.Track) < roots.size());
+                ++roots[b.Track];
+            }
+            old.LegacyTracks(int(i), legacy); now.CollectRowTracks(int(i), actual);
+            assert(legacy == actual);
+        }
+        for(size_t i=0;i<roots.size();++i)
+            assert(roots[i] == int(t.Tracks[i].Target != g_kINVALID_ENTITY));
+        for(int invalid : {-1, int(now.m_Rows.size())}) {
+            actual = {81,84};
+            now.CollectRowTracks(invalid, actual);
+            assert(actual.empty());
         }
     };
     auto make=[&](uint32_t target,int prop) {
@@ -141,13 +169,22 @@ int main() {
         std::sort(us.begin(),us.end());return us[us.size()/2];
     };
     double a=bench(&SequencerWindow::LegacyRows,old), b=bench(&SequencerWindow::BuildRows,now);
-    std::printf("PASS %zu complete rows across %zu frames; 2048/256 full BuildRows shared Linux CPU median: %.1f -> %.1f us (illustrative only).\\n",comparisons,frames,a,b);
+    for(auto& track:t.Tracks) track.Target=17; // One large summary containing duplicate properties, not duplicate indices.
+    verify();
+    vector<int> oldTracks,newTracks;
+    probes=0; old.LegacyTracks(0,oldTracks); const size_t oldProbes=probes;
+    probes=0; now.CollectRowTracks(0,newTracks); const size_t newProbes=probes;
+    assert(oldTracks == newTracks && newTracks.size()==t.Tracks.size());
+    std::printf("2048-track summary: prior-track equality probes %zu -> %zu\\n",oldProbes,newProbes);
+    std::fflush(stdout);
+    assert(newProbes == 0);
+    std::printf("PASS %zu complete ordered rows and track lists across %zu frames; 2048/256 full BuildRows shared Linux CPU median: %.1f -> %.1f us (illustrative only).\\n",comparisons,frames,a,b);
 }
 """
 )
 with tempfile.TemporaryDirectory() as td:
     p = Path(td)
     (p / "rows.cpp").write_text(program, encoding="utf-8")
-    subprocess.run(["c++", "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror",
+    subprocess.run(["c++", "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror", *shlex.split(os.environ.get("CXXFLAGS", "")),
                     "-I", str(root / "source/editor"), str(p / "rows.cpp"), "-o", str(p / "rows")], check=True)
     subprocess.run([str(p / "rows")], check=True)

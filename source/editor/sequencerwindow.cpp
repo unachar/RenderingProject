@@ -1445,8 +1445,9 @@ void SequencerWindow::CollectRowTracks(int rowIndex, std::vector<int>& tracks) c
          ++index)
     {
         const Row& child = m_Rows[index];
-        if ((child.Kind == RowKind::Property || child.Kind == RowKind::CameraCut) && child.Track >= 0 &&
-            std::find(tracks.begin(), tracks.end(), child.Track) == tracks.end())
+        // BuildRows emits exactly one Property or CameraCut per represented track.
+        // Channel and layer rows repeat their parent's track, so only collect its owning row.
+        if ((child.Kind == RowKind::Property || child.Kind == RowKind::CameraCut) && child.Track >= 0)
         {
             tracks.push_back(child.Track);
         }
