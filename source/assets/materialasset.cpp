@@ -5,6 +5,7 @@
 #include <fstream>
 #include <iomanip>
 #include <sstream>
+#include <string_view>
 #ifdef _WIN32
 #include <windows.h>
 #endif
@@ -18,13 +19,18 @@ std::string FormatAssetHandle(AssetHandle handle)
 
 AssetHandle ParseAssetHandle(const std::string& text)
 {
-    if (text.size() != 21 || text.substr(0, 5) != "guid:")
+    return ParseAssetHandle(text.data(), text.data() + text.size());
+}
+
+AssetHandle ParseAssetHandle(const char* first, const char* last)
+{
+    if (last - first != 21 || std::string_view(first, 5) != "guid:")
     {
         return 0;
     }
     AssetHandle handle = 0;
-    const auto result = std::from_chars(text.data() + 5, text.data() + text.size(), handle, 16);
-    if (result.ec != std::errc{} || result.ptr != text.data() + text.size())
+    const auto result = std::from_chars(first + 5, last, handle, 16);
+    if (result.ec != std::errc{} || result.ptr != last)
     {
         return 0;
     }

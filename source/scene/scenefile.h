@@ -856,6 +856,14 @@ namespace SceneFile
             return true;
         }
 
+        // JsonCpp owns the GUID text for the whole parse. Keep its length (including embedded NULs).
+        static AssetHandle ReadStringHandle(const Json::Value& v)
+        {
+            const char* first = nullptr;
+            const char* last = nullptr;
+            return v.getString(&first, &last) ? ParseAssetHandle(first, last) : 0;
+        }
+
         template <typename T> static void FromJson(const Json::Value& v, T& value)
         {
             if constexpr (std::is_same_v<T, bool>)
@@ -894,7 +902,7 @@ namespace SceneFile
             {
                 if (v.isString())
                 {
-                    value = ParseAssetHandle(v.asString());
+                    value = ReadStringHandle(v);
                 }
                 else if (v.isNumeric())
                 {
@@ -950,7 +958,7 @@ namespace SceneFile
                 {
                     if (item.isString())
                     {
-                        value.push_back(ParseAssetHandle(item.asString()));
+                        value.push_back(ReadStringHandle(item));
                     }
                 }
             }

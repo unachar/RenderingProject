@@ -26,6 +26,7 @@ inline constexpr char AssetPayloadType[] = "ASSET_HANDLE";
 std::string FormatAssetHandle(AssetHandle handle);
 AssetHandle GenerateAssetHandle();
 AssetHandle ParseAssetHandle(const std::string& text);
+AssetHandle ParseAssetHandle(const char* first, const char* last);
 bool SceneHasMaterialAssets();
 
 enum class MaterialSurface : uint32_t
