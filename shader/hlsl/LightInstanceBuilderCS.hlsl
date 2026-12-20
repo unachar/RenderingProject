@@ -23,7 +23,7 @@ cbuffer BuilderConstants : register(b0)
 
 groupshared LightInstanceInput g_Instances[160];
 
-[numthreads(64, 1, 1)] void main(uint3 dispatchThreadId : SV_DispatchThreadID) {
+[numthreads(64, 1, 1)] void main(uint3 dispatchThreadId : SV_DispatchThreadID, uint3 groupId : SV_GroupID) {
     uint index = dispatchThreadId.x;
     uint tileElementCount = TileCountX * TileCountY * TileStride;
     if (BuildMode == 0u)
@@ -49,6 +49,17 @@ groupshared LightInstanceInput g_Instances[160];
     // 解像度に比例して 1.6ms 以上かかっていた。タイル単位なら全タイルが並列に動き、
     // ライトの優先順（配列の順）でスロットが埋まるので結果も毎フレーム決定的になる（アトミック不要）。
     // ライトの入力（最大 160 個）は groupshared に一度だけ読み込んで全スレッドで共有する。
+    const uint tileCount = TileCountX * TileCountY;
+    // フォグ一覧は最初のグループのみが担当。面に書けるライトがなければ、
+    // 他のグループは番兵だけ記入し、ライト一覧の転送・グループ同期を省く。
+    if (groupId.x != 0u && (SlotsPerTile == 0u || LightCount == 0u))
+    {
+        if (index < tileCount && TileStride != 0u)
+        {
+            TileLightIndices[index * TileStride] = 0xffffffffu;
+        }
+        return;
+    }
     uint groupIndex = dispatchThreadId.x & 63u;
     uint lightCount = min(LightCount, 160u);
     for (uint load = groupIndex; load < lightCount; load += 64u)
@@ -75,7 +86,6 @@ groupshared LightInstanceInput g_Instances[160];
         VolumetricCounter.Store(0, written);
     }
 
-    uint tileCount = TileCountX * TileCountY;
     if (index >= tileCount)
     {
         return;
@@ -84,7 +94,7 @@ groupshared LightInstanceInput g_Instances[160];
     const uint maxSlots = min(TileStride, 8u);
     // CPU が求めた上限は探索の終了判定だけに使う。デカール枠の終端は物理枠の後ろにある。
     const uint writeLimit = min(SlotsPerTile, maxSlots);
-    uint slots[8];
+    const uint tileBase = index * TileStride;
     uint written = 0u;
     uint physicalCount = 0u;
     uint decalCount = 0u;
@@ -124,13 +134,9 @@ groupshared LightInstanceInput g_Instances[160];
             }
             ++decalCount;
         }
-        slots[written] = instance.Metadata.x;
+        // 各スレッドは自身のタイルだけを書く。選択順のまま出力して一時配列と再走査を省く。
+        TileLightIndices[tileBase + written] = instance.Metadata.x;
         ++written;
-    }
-    uint tileBase = index * TileStride;
-    for (uint write = 0u; write < written; ++write)
-    {
-        TileLightIndices[tileBase + write] = slots[write];
     }
     if (written < TileStride)
     {
