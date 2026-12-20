@@ -76,6 +76,10 @@ float3 CloudGapScattering(float3 eye, float3 ray, float cloudDistance, float opa
 // 画面のピクセル（uv）の視線で、雲の手前にある霧とかすみを雲に掛ける（CloudMediaInFront.hlsli を参照）。
 float4 ApplyMediaInFrontOfCloud(float4 cloud, float2 uv, float cloudDistance, bool background)
 {
+    // All media terms vanish for unit transmittance. Preserve any residual
+    // RGB from history (and the target clamp); near-unity still needs the solar disc.
+    [branch] if (cloud.a == 1.0 || CloudQuality.z != 0)
+        return CloudTargetColor(cloud);
     float3 origin = CameraRayOrigin(uv, PPCameraPos.xyz, PPInvViewProjection);
     float3 viewDir = normalize(ReconstructPostProcessViewRayCommon(uv));
     // 太陽円盤に対してだけ直射光の減衰設定を反映。背景の通常の空は視線透過率を保つ。
@@ -98,8 +102,12 @@ float4 ReconstructCloud(PSInputPostProcess input, float distance, out float clou
     {
         int3 pixel = int3(input.Position.xy, 0);
         float4 tap = CloudScatteringTransmittance.Load(pixel);
-        float depth = CloudDepth.Load(pixel).y;
-        cloudDistance = depth < CloudTrace.x && tap.a < 1 ? depth : CloudTrace.x;
+        cloudDistance = CloudTrace.x;
+        [branch] if (tap.a < 1 && CloudQuality.z == 0)
+        {
+            float depth = CloudDepth.Load(pixel).y;
+            cloudDistance = depth < CloudTrace.x ? depth : CloudTrace.x;
+        }
         return tap;
     }
 

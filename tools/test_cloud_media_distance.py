@@ -17,7 +17,7 @@ INPUTS = """
 struct PSInputPostProcess { float4 Position; float2 TexCoord; };
 struct CloudOutput { float4 Color; float2 Depth; };
 static float4 CloudExtent;
-static uint2 reads;
+static uint4 reads;
 static const float4 CloudTrace = float4(2000,0,1,1);
 static const float4 HeightFogParams4 = 0, HeightFogParams2 = float4(0,2000,0,0);
 static float4 PPCameraPos;
@@ -53,10 +53,14 @@ float4 CombineHeightFogAndAerial(float3 c, float t, float4 sky) { return float4(
 """
 
 PROBE = """
-float4 ApplyMediaInFrontOfCloud(float4 cloud, float2 uv, float d, bool background)
-{
-    return ApplyMediaInFrontOfCloudRay(cloud, 0, float3(1,0,0), d, background);
-}
+static const float4 SkySunDirection = float4(0,1,0,1);
+static const float CloudSolarRadius = .00465;
+static float sunScale;
+int CloudSunIndex() { return 0; }
+float CloudSunDepthScale() { return sunScale; }
+float3 CameraRayOrigin(float2 uv, float3 eye, float m) { ++reads.z; return 0; }
+float3 ReconstructPostProcessViewRayCommon(float2 uv) { return SkySunDirection.xyz; }
+float3 CloudGapScattering(float3 o, float3 ray, float d, float opacity, float2 uv) { ++reads.w; return 0; }
 """
 
 RUN = """
@@ -112,11 +116,14 @@ FOREGROUND = [
 def test_cloud_media_distance():
     media = (SHADERS / 'CloudMediaInFront.hlsli').read_text(encoding='utf-8-sig')
     composite = (SHADERS / 'CloudCompositePS.hlsl').read_text(encoding='utf-8-sig')
-    body = composite[composite.index('float4 ReconstructCloud('):].replace('float4 main(', 'float4 Composite(')
+    body = composite[composite.index('float4 ApplyMediaInFrontOfCloud('):].replace('float4 main(', 'float4 Composite(')
     body = body.replace(' : SV_Target0', '').replace('CloudDepth.Load', 'LoadDepth')
     body = body.replace('CloudScatteringTransmittance.Load', 'LoadCloud')
+    common = (SHADERS / 'CloudCommon.hlsli').read_text(encoding='utf-8-sig')
+    i = common.index('float4 CloudTargetColor(')
+    target = common[i:common.index('\n}', i)+2]
     lines = [INPUTS, media[media.index('float4 ApplyMediaInFrontOfCloudRay('):media.rindex('#endif')],
-             PROBE, body, RUN]
+             PROBE, target, body, RUN]
     cases = [(case, 4, 4, 2000, 0, False, 0) for case in CASES]
     cases += [(case, 2, 1, 2000, 0, False, 0) for case in NATIVE]
     for name, scene, height, ortho, debug, skip in FOREGROUND:
@@ -136,10 +143,18 @@ def test_cloud_media_distance():
         _, d, t, _, _, uv, g, fog = case
         lines.append(f'scene={scene}; PPCameraPos=float4(0,{height},0,1); ortho={int(ortho)}; gaussian={int(i>=gaussian_first)};')
         lines.append(f'CloudQuality=uint4(64,4,{debug},1);')
-        lines.append(f'CloudExtent=float4({size},{size},2,2); reads=0;')
+        lines.append(f'CloudExtent=float4({size},{size},2,2); reads=0; sunScale=1;')
         lines.append(f'depths=float4{d}; transmittance=float4{t}; geometry=float4{g}; fog={int(fog)};')
         lines.append(f'input.TexCoord=float2{uv}; input.Position.xy=floor(input.TexCoord*{size})+0.5;')
-        lines.append(f'Results[{i}]=asuint(Composite(input)); Results[{len(cases)+i}]=uint4(reads,0,0);')
+        lines.append(f'Results[{i}]=asuint(Composite(input)); Results[{len(cases)+i}]=reads;')
+    # Nonzero legacy RGB at T=1 is not necessarily black, and still goes through
+    # the production half-target color clamp. A near-unity T on the sun disc must NOT skip.
+    direct = [(1,0,8), (0,5,8), (.25,6,8), (.99951171875,0,8), (.5,0,2)]
+    for j,(alpha,debug,scale) in enumerate(direct):
+        lines.append(f'reads=0; fog=false; CloudQuality.z={debug}; sunScale={scale};')
+        lines.append(f'Results[{2*len(cases)+2*j}]=asuint(ApplyMediaInFrontOfCloud('
+                     f'float4(70000,4,.125,{alpha}),.5,20,true));'
+                     f'Results[{2*len(cases)+2*j+1}]=reads;')
     with tempfile.TemporaryDirectory() as folder:
         tmp = Path(folder)
         shader = tmp / 'probe.hlsl'
@@ -148,16 +163,28 @@ def test_cloud_media_distance():
                         '-Fo', tmp / 'probe.dxil', '-Fc', tmp / 'probe.ll', shader], check=True)
         asm = (tmp / 'probe.ll').read_text(encoding='utf-8')
     stores = re.findall(r'@dx.op.bufferStore.i32\(.*?i32 (\d+), i32 0, (.*?), i8 15\)', asm)
-    assert sorted(int(i) for i, _ in stores) == list(range(2*len(cases)))
+    assert sorted(int(i) for i, _ in stores) == list(range(2*(len(cases)+len(direct))))
     errors = []
     for index, values in stores:
         bits = [int(v) & 0xffffffff for v in re.findall(r'i32 (\S+?)(?:,|$)', values)]
+        if int(index) >= 2*len(cases):
+            j,lane = divmod(int(index)-2*len(cases),2)
+            alpha,debug,scale = direct[j]
+            if lane:
+                active = int(debug == 0 and alpha != 1)
+                assert bits == [0,0,active,active], (direct[j],bits)
+            else:
+                color = struct.unpack('4f',struct.pack('4I',*bits))
+                target = alpha if debug else alpha**scale
+                assert color[:3] == (65504,4,.125) and abs(color[3]-target)<2e-6, (direct[j],color)
+            continue
         i = int(index) % len(cases)
-        case, _, taps, *_ = cases[i]
+        case, size, taps, _, _, _, debug = cases[i]
         name, _, _, distance, opacity, _, _, fog = case
         if int(index) >= len(cases):
-            if bits[:2] != [taps, taps]:
-                errors.append(f'{name}: read {bits[:2]} depth/color taps, expected {taps} each')
+            depth = 0 if size==2 and (opacity==0 or debug) else taps
+            if bits[:2] != [depth,taps]:
+                errors.append(f'{name}: read {bits[:2]} depth/color taps, expected {[depth,taps]}')
             continue
         actual = struct.unpack('4f', struct.pack('4I', *bits))
         t = 2 ** (-distance / 200) if fog and opacity > .001 else 1
@@ -165,7 +192,7 @@ def test_cloud_media_distance():
         if not all(math.isclose(a, b, rel_tol=2e-5, abs_tol=1e-7) for a, b in zip(actual, expected)):
             errors.append(f'{name}: {actual} != {expected}')
     assert not errors, '\n'.join(errors)
-    print(f'PASS: {len(cases)} cloud distance, HDR composite and texture-read cases')
+    print(f'PASS: {len(cases)} cloud distance/texture-read and {len(direct)} HDR composite/identity cases')
 
 
 if __name__ == '__main__':
