@@ -946,13 +946,17 @@ float4 ResolvePixel(uint3 id)
                 float t = ((index + 0.5f + offset) / samples) - 0.5f;
                 int2 samplePixel = clamp(int2(id.xy + velocity * t), 0, int2(Extent.xy) - 1);
                 float sampleDepth = SceneDepth[samplePixel];
-                float2 sampleVelocity = SceneVelocity[samplePixel].zw * Extent.xy * MotionBlurParams.x;
                 // 背景のサンプルは常に加算する。前景のサンプルはこのピクセルに届くほど
                 // 移動した場合だけ加算し、静止した前景が引き伸ばされるのを防ぐ。
                 bool behind = sampleDepth <= centerDepth + 0.00002f;
-                float reach = sqrt(dot(sampleVelocity, sampleVelocity)) * 0.5f;
-                float dist = abs(t) * velocityLength;
-                float weight = behind ? 1 : saturate(reach - dist + 1);
+                float weight = 1;
+                [branch] if (!behind)
+                {
+                    float2 sampleVelocity = SceneVelocity[samplePixel].zw * Extent.xy * MotionBlurParams.x;
+                    float reach = sqrt(dot(sampleVelocity, sampleVelocity)) * 0.5f;
+                    float dist = abs(t) * velocityLength;
+                    weight = saturate(reach - dist + 1);
+                }
                 sum += PostA[samplePixel].rgb * weight;
                 weightSum += weight;
             }
