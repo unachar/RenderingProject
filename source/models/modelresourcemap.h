@@ -263,28 +263,55 @@ class ModelResourceMap
     }
     bool Encode(std::string& payload) const
     {
-        std::vector<std::pair<std::string, std::string>> keys;
-        for (const auto& category : m_Categories)
-            for (const auto& name : category.second) keys.emplace_back(category.first, name.first);
-        if (keys.size() > MaxEntries) return false;
-        std::sort(keys.begin(), keys.end());
-        std::ostringstream stream(std::ios::binary);
-        Put(stream, keys.size(), 4);
-        for (const auto& key : keys)
+        // The map stays const throughout encoding. Sort references to its records rather
+        // than copying names into sort keys and then looking each one up again.
+        struct Record
         {
-            const auto& values = m_Categories.at(key.first).at(key.second);
-            if (key.first.size() > MaxString || key.second.size() > MaxString ||
-                values.empty() || values.size() > MaxEntries) return false;
-            for (const auto* text : {&key.first, &key.second})
-            {
-                Put(stream, text->size(), 4);
-                stream.write(text->data(), static_cast<std::streamsize>(text->size()));
-            }
-            Put(stream, values.size(), 4);
-            for (auto value : values) Put(stream, value, 4);
-            if (stream.tellp() > static_cast<std::streamoff>(MaxPayload)) return false;
+            const std::string* category;
+            const NameMap::value_type* name;
+        };
+        size_t count = 0;
+        for (const auto& category : m_Categories)
+        {
+            if (category.second.size() > MaxEntries - count) return false;
+            count += category.second.size();
         }
-        payload = stream.str();
+        std::vector<Record> records;
+        records.reserve(count);
+        size_t size = 4; // number of records
+        for (const auto& [category, names] : m_Categories)
+            for (const auto& name : names)
+            {
+                if (category.size() > MaxString || name.first.size() > MaxString ||
+                    name.second.empty() || name.second.size() > MaxEntries) return false;
+                // Three u32 lengths followed by two strings and the u32 indices.
+                size += 12 + category.size() + name.first.size() + 4 * name.second.size();
+                if (size > MaxPayload) return false;
+                records.push_back({&category, &name});
+            }
+        std::sort(records.begin(), records.end(), [](const Record& a, const Record& b) {
+            if (a.category != b.category) return *a.category < *b.category;
+            return a.name->first < b.name->first;
+        });
+
+        payload.clear();
+        payload.reserve(size);
+        const auto put32 = [&payload](uint32_t value) {
+            const char le[] = {static_cast<char>(value & 255), static_cast<char>((value >> 8) & 255),
+                               static_cast<char>((value >> 16) & 255), static_cast<char>(value >> 24)};
+            payload.append(le, sizeof(le));
+        };
+        put32(static_cast<uint32_t>(count));
+        for (const auto& record : records)
+        {
+            put32(static_cast<uint32_t>(record.category->size()));
+            payload.append(*record.category);
+            put32(static_cast<uint32_t>(record.name->first.size()));
+            payload.append(record.name->first);
+            const auto& indices = record.name->second;
+            put32(static_cast<uint32_t>(indices.size()));
+            for (auto value : indices) put32(value);
+        }
         return true;
     }
 };
