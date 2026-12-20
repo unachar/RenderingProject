@@ -828,14 +828,13 @@ void GpuScene::Execute(ID3D12GraphicsCommandList* commands)
         }
     }
     auto pending = GpuSceneChanges::Take();
-    bool occluderChanged = pending.ResetScene || !pending.Destroyed.empty();
-    for (const auto& [entity, dirty] : pending.Changed)
-    {
-        if (scene.Entities.contains(entity) || ComponentManager::HasComponent<StaticModelComponent>(entity))
-        {
-            occluderChanged = true;
-        }
-    }
+    // Visibility needs one invalidation per batch, not one membership lookup per changed entity.
+    const bool occluderChanged =
+        pending.ResetScene || !pending.Destroyed.empty() ||
+        std::any_of(pending.Changed.begin(), pending.Changed.end(), [&](const auto& change) {
+            return scene.Entities.contains(change.first) ||
+                   ComponentManager::HasComponent<StaticModelComponent>(change.first);
+        });
     if (occluderChanged)
     {
         GPUVisibility::Invalidate("Scene/occluder changed");

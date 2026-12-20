@@ -99,9 +99,12 @@ namespace GpuSceneChanges
                                          return change.second == GpuSceneDirtyFlags::None;
                                      }),
                       changed.end());
-        std::sort(changed.begin(), changed.end(), [](const auto& left, const auto& right) {
-            return left.first < right.first;
-        });
+        const auto byEntity = [](const auto& left, const auto& right) { return left.first < right.first; };
+        // Dense ECS walks often enqueue IDs in order; filtering tombstones preserves that order.
+        if (!std::is_sorted(changed.begin(), changed.end(), byEntity))
+        {
+            std::sort(changed.begin(), changed.end(), byEntity);
+        }
         return result;
     }
 } // 名前空間 GpuSceneChanges
