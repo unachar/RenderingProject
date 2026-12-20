@@ -816,34 +816,46 @@ namespace
         }
         // 隣接する更新対象ページを、アトラス上の1つの矩形として描画する。キャッシュキーは
         // ページごとに独立させ、更新不要のページやリングの継ぎ目は上書きしない。
-        for (UINT layer = 0; !referenceDraw && layer < g_ShadowLightCount; ++layer)
+        if (!referenceDraw && g_DirectionalShadowMode == 1.0f && !g_VirtualShadowCacheHit)
         {
+            // Passes were emitted in ascending layer order above. Gather each layer once and
+            // recycle its tile storage; ordinary shadows and fully cached frames need no merge.
             vector<ShadowPages::Tile> tiles;
             const UINT pageSize = RendererState::g_kVIRTUAL_SHADOW_PAGE_SIZE;
-            for (UINT i = 0; i < g_ShadowRenderPassCount; ++i)
+            for (UINT i = 0; i < g_ShadowRenderPassCount;)
             {
-                const auto& pass = g_ShadowRenderPasses[i];
-                if (pass.Layer == layer && pass.VirtualPage && pass.NeedsRender)
+                const UINT layer = g_ShadowRenderPasses[i].Layer;
+                tiles.clear();
+                do
                 {
-                    tiles.push_back({pass.X / pageSize, pass.Y / pageSize, pass.LogicalPageX, pass.LogicalPageY, i});
-                }
-            }
-            const auto regions = ShadowPages::Merge(tiles);
-            for (const auto& region : regions)
-            {
-                auto& first = g_ShadowRenderPasses[region.First.Pass];
-                const XMMATRIX expand = XMMatrixTranslation(-float(region.Width - 1), float(region.Height - 1), 0) *
-                                        XMMatrixScaling(1.0f / region.Width, 1.0f / region.Height, 1);
-                first.ViewProjection = XMMatrixTranspose(XMMatrixTranspose(first.ViewProjection) * expand);
-                first.Width = region.Width * pageSize;
-                first.Height = region.Height * pageSize;
-                for (const auto& tile : tiles)
-                {
-                    if (tile.Pass != region.First.Pass && tile.X >= region.First.X && tile.Y >= region.First.Y &&
-                        tile.X < region.First.X + region.Width && tile.Y < region.First.Y + region.Height)
+                    const auto& pass = g_ShadowRenderPasses[i];
+                    if (pass.VirtualPage && pass.NeedsRender)
                     {
-                        first.StaticNeedsRender |= g_ShadowRenderPasses[tile.Pass].StaticNeedsRender;
-                        g_ShadowRenderPasses[tile.Pass].NeedsRender = false;
+                        tiles.push_back({pass.X / pageSize, pass.Y / pageSize, pass.LogicalPageX, pass.LogicalPageY, i});
+                    }
+                    ++i;
+                } while (i < g_ShadowRenderPassCount && g_ShadowRenderPasses[i].Layer == layer);
+                if (tiles.empty())
+                {
+                    continue;
+                }
+                const auto regions = ShadowPages::Merge(tiles);
+                for (const auto& region : regions)
+                {
+                    auto& first = g_ShadowRenderPasses[region.First.Pass];
+                    const XMMATRIX expand = XMMatrixTranslation(-float(region.Width - 1), float(region.Height - 1), 0) *
+                                            XMMatrixScaling(1.0f / region.Width, 1.0f / region.Height, 1);
+                    first.ViewProjection = XMMatrixTranspose(XMMatrixTranspose(first.ViewProjection) * expand);
+                    first.Width = region.Width * pageSize;
+                    first.Height = region.Height * pageSize;
+                    for (const auto& tile : tiles)
+                    {
+                        if (tile.Pass != region.First.Pass && tile.X >= region.First.X && tile.Y >= region.First.Y &&
+                            tile.X < region.First.X + region.Width && tile.Y < region.First.Y + region.Height)
+                        {
+                            first.StaticNeedsRender |= g_ShadowRenderPasses[tile.Pass].StaticNeedsRender;
+                            g_ShadowRenderPasses[tile.Pass].NeedsRender = false;
+                        }
                     }
                 }
             }
