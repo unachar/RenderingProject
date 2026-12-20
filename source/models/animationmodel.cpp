@@ -908,11 +908,12 @@ bool AnimationModelResource::Load(const char* fileName, ID3D12Device* device, bo
                 }
             }
 
+            ToonOutlineMeshBuilder outlineBuilder(m_GpuSkinVertices[m], indices);
             for (int mode = 0; mode < kToonOutlineModeCount; ++mode)
             {
                 vector<unsigned int> teoIndices;
-                BuildTeoMesh(m_GpuSkinVertices[m], indices, m_TeoGpuSkinVerticesByMode[m][mode], teoIndices,
-                             static_cast<ToonOutlineMeshMode>(mode));
+                outlineBuilder.Build(m_TeoGpuSkinVerticesByMode[m][mode], teoIndices,
+                                     static_cast<ToonOutlineMeshMode>(mode));
                 if (m_TeoGpuSkinVerticesByMode[m][mode].empty() || teoIndices.empty())
                 {
                     continue;

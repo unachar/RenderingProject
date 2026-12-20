@@ -1005,11 +1005,12 @@ bool StaticModelResource::LoadObj(const char* fileName, ID3D12Device* device)
     meshData.CpuIndices.assign(m_Indices.begin(), m_Indices.end());
 
     {
+        ToonOutlineMeshBuilder outlineBuilder(m_Vertices, m_Indices);
         for (int mode = 0; mode < kToonOutlineModeCount; ++mode)
         {
             auto& teoVertices = meshData.CpuTeoVerticesByMode[mode];
             vector<unsigned int> teoIndices;
-            BuildTeoMesh(m_Vertices, m_Indices, teoVertices, teoIndices, static_cast<ToonOutlineMeshMode>(mode));
+            outlineBuilder.Build(teoVertices, teoIndices, static_cast<ToonOutlineMeshMode>(mode));
             if (teoVertices.empty() || teoIndices.empty())
             {
                 continue;
@@ -1854,17 +1855,20 @@ static bool ImportStaticCpu(const char* fileName, bool isConvert, StaticMeshBake
         baked.SemanticKey = std::move(semantic.Key);
         baked.DefaultToonOutlineEnabled = materialPartId != 3.0f;
         baked.Texture = ResolveStaticMeshTextureSource(scene, mesh, fileName, dirPath);
-        for (int mode = 0; mode < kToonOutlineModeCount; ++mode)
         {
-            vector<StaticModelVertex> teoVertices;
-            vector<unsigned int> teoIndices;
-            BuildTeoMesh(vertices, indices, teoVertices, teoIndices, static_cast<ToonOutlineMeshMode>(mode));
-            if (teoVertices.empty() || teoIndices.empty())
+            ToonOutlineMeshBuilder outlineBuilder(vertices, indices);
+            for (int mode = 0; mode < kToonOutlineModeCount; ++mode)
             {
-                continue;
+                vector<StaticModelVertex> teoVertices;
+                vector<unsigned int> teoIndices;
+                outlineBuilder.Build(teoVertices, teoIndices, static_cast<ToonOutlineMeshMode>(mode));
+                if (teoVertices.empty() || teoIndices.empty())
+                {
+                    continue;
+                }
+                baked.TeoVertices[mode] = std::move(teoVertices);
+                baked.TeoIndices[mode].assign(teoIndices.begin(), teoIndices.end());
             }
-            baked.TeoVertices[mode] = std::move(teoVertices);
-            baked.TeoIndices[mode].assign(teoIndices.begin(), teoIndices.end());
         }
         ComputeLodIndices(vertices, indices, baked.LodIndices);
         baked.Vertices = std::move(vertices);

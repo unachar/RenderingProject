@@ -145,38 +145,55 @@ inline ToonOutlineQuantizedPosition QuantizeToonOutlinePosition(const XMFLOAT3& 
             static_cast<int>(round(p.z * invTolerance))};
 }
 
+// Mesh inputs are immutable for the lifetime of this submesh-local builder. The three
+// standard 1 mm weld presets share adjacency; the clean 3 mm preset recomputes it.
 template <typename TVertex>
-void BuildTeoMesh(const vector<TVertex>& sourceVertices, const vector<unsigned int>& sourceIndices,
-                  vector<TVertex>& outVertices, vector<unsigned int>& outIndices, const ToonOutlineOptions& options)
+class ToonOutlineMeshBuilder
 {
-    outVertices.clear();
-    outIndices.clear();
+  public:
+    ToonOutlineMeshBuilder(const vector<TVertex>& vertices, const vector<unsigned int>& indices)
+        : sourceVertices(vertices), sourceIndices(indices) {}
+    ToonOutlineMeshBuilder(const ToonOutlineMeshBuilder&) = delete;
+    ToonOutlineMeshBuilder& operator=(const ToonOutlineMeshBuilder&) = delete;
+    void Build(vector<TVertex>& outVertices, vector<unsigned int>& outIndices, const ToonOutlineOptions& options);
+    void Build(vector<TVertex>& outVertices, vector<unsigned int>& outIndices, ToonOutlineMeshMode mode)
+    {
+        Build(outVertices, outIndices, GetToonOutlinePreset(mode));
+    }
 
-    if (sourceVertices.empty() || sourceIndices.size() < 3)
+  private:
+    struct Candidate
+    {
+        ToonOutlineEdgeKey Edge;
+        bool Boundary;
+        float FaceDot;
+    };
+    const vector<TVertex>& sourceVertices;
+    const vector<unsigned int>& sourceIndices;
+    vector<Candidate> candidates;
+    bool prepared = false;
+    float cachedTolerance = 0.0f;
+    void Prepare(float weldTolerance);
+};
+
+template <typename TVertex>
+void ToonOutlineMeshBuilder<TVertex>::Prepare(float weldTolerance)
+{
+    if (prepared && cachedTolerance == weldTolerance)
     {
         return;
     }
-
-    const float clampedAngle = clamp(options.HardEdgeAngleDegrees, 0.0f, 180.0f);
-    const float hardEdgeCos = cos(clampedAngle * 3.1415926535f / 180.0f);
-    const float minEdgeLength = max(options.MinEdgeLength, 0.0f);
-
+    prepared = false;
+    candidates.clear();
     vector<uint32_t> canonicalIndices(sourceVertices.size());
-    unordered_map<ToonOutlineQuantizedPosition, uint32_t, ToonOutlineQuantizedPositionHash> canonicalByPosition;
-    canonicalByPosition.reserve(sourceVertices.size());
-    for (uint32_t i = 0; i < sourceVertices.size(); ++i)
     {
-        const ToonOutlineQuantizedPosition key =
-            QuantizeToonOutlinePosition(sourceVertices[i].Position, options.WeldTolerance);
-        auto it = canonicalByPosition.find(key);
-        if (it == canonicalByPosition.end())
+        unordered_map<ToonOutlineQuantizedPosition, uint32_t, ToonOutlineQuantizedPositionHash> canonicalByPosition;
+        canonicalByPosition.reserve(sourceVertices.size());
+        for (uint32_t i = 0; i < sourceVertices.size(); ++i)
         {
-            canonicalByPosition[key] = i;
-            canonicalIndices[i] = i;
-        }
-        else
-        {
-            canonicalIndices[i] = it->second;
+            const ToonOutlineQuantizedPosition key =
+                QuantizeToonOutlinePosition(sourceVertices[i].Position, weldTolerance);
+            canonicalIndices[i] = canonicalByPosition.try_emplace(key, i).first->second;
         }
     }
 
@@ -224,22 +241,58 @@ void BuildTeoMesh(const vector<TVertex>& sourceVertices, const vector<unsigned i
         addEdge(i2, i0, faceNormal);
     }
 
-    vector<ToonOutlineEdgeKey> selectedEdges;
-    selectedEdges.reserve(edges.size());
-    vector<XMFLOAT3> neighborSum(sourceVertices.size(), {0.0f, 0.0f, 0.0f});
-
+    // Preserve the old map visitation order: normal accumulation and serialized vertex/index order depend on it.
     for (const auto& kv : edges)
     {
         const ToonOutlineEdgeInfo& info = kv.second;
-        const bool boundaryEdge = options.IncludeBoundaryEdges && info.Count == 1;
-        const bool hardEdge =
-            options.IncludeHardEdges && info.Count == 2 && ToonOutlineDot(info.Normal[0], info.Normal[1]) < hardEdgeCos;
-        if (!boundaryEdge && !hardEdge)
+        if (info.Count == 1)
+        {
+            candidates.push_back({ToonOutlineEdgeKey(info.OriginalA, info.OriginalB), true, 0.0f});
+        }
+        else if (info.Count == 2)
+        {
+            const float dot = ToonOutlineDot(info.Normal[0], info.Normal[1]);
+            if (dot < 1.0f) // Strict hard-edge test can never accept a dot >= 1 for any clamped angle.
+            {
+                candidates.push_back({ToonOutlineEdgeKey(info.OriginalA, info.OriginalB), false, dot});
+            }
+        }
+    }
+    cachedTolerance = weldTolerance;
+    prepared = true;
+}
+
+template <typename TVertex>
+void ToonOutlineMeshBuilder<TVertex>::Build(vector<TVertex>& outVertices, vector<unsigned int>& outIndices,
+                                             const ToonOutlineOptions& options)
+{
+    outVertices.clear();
+    outIndices.clear();
+    if (sourceVertices.empty() || sourceIndices.size() < 3 ||
+        (!options.IncludeBoundaryEdges && !options.IncludeHardEdges))
+    {
+        return;
+    }
+    Prepare(options.WeldTolerance);
+    if (candidates.empty())
+    {
+        return;
+    }
+    const float clampedAngle = clamp(options.HardEdgeAngleDegrees, 0.0f, 180.0f);
+    const float hardEdgeCos = cos(clampedAngle * 3.1415926535f / 180.0f);
+    const float minEdgeLength = max(options.MinEdgeLength, 0.0f);
+    vector<ToonOutlineEdgeKey> selectedEdges;
+    selectedEdges.reserve(candidates.size());
+    vector<XMFLOAT3> neighborSum(sourceVertices.size(), {0.0f, 0.0f, 0.0f});
+
+    for (const auto& prepared : candidates)
+    {
+        if (prepared.Boundary ? !options.IncludeBoundaryEdges
+                              : !(options.IncludeHardEdges && prepared.FaceDot < hardEdgeCos))
         {
             continue;
         }
-
-        ToonOutlineEdgeKey edge(info.OriginalA, info.OriginalB);
+        const ToonOutlineEdgeKey edge = prepared.Edge;
         const XMFLOAT3& pa = sourceVertices[edge.A].Position;
         const XMFLOAT3& pb = sourceVertices[edge.B].Position;
         if (minEdgeLength > 0.0f && ToonOutlineLength(ToonOutlineSubtract(pb, pa)) < minEdgeLength)
@@ -289,6 +342,13 @@ void BuildTeoMesh(const vector<TVertex>& sourceVertices, const vector<unsigned i
         outIndices.push_back(base + 2);
         outIndices.push_back(base + 0);
     }
+}
+
+template <typename TVertex>
+void BuildTeoMesh(const vector<TVertex>& sourceVertices, const vector<unsigned int>& sourceIndices,
+                  vector<TVertex>& outVertices, vector<unsigned int>& outIndices, const ToonOutlineOptions& options)
+{
+    ToonOutlineMeshBuilder(sourceVertices, sourceIndices).Build(outVertices, outIndices, options);
 }
 
 template <typename TVertex>
