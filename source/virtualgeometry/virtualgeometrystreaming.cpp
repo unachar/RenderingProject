@@ -9,6 +9,7 @@
 #include "renderprofiler.h"
 #include <chrono>
 #include <atomic>
+#include <bit>
 
 namespace VirtualGeometryStreaming
 {
@@ -190,12 +191,23 @@ namespace VirtualGeometryStreaming
                         state.Manager.Request(page, frame.Serial);
                     }
                 }
-                for (uint32_t page = 0; page < frame.Pages; ++page)
+                // Process only set usage bits, retaining ascending page order.
+                // Do not include padding bits in the last word or the sentinel word of an empty frame.
+                for (uint32_t word = 0; word < (frame.Pages + 31u) / 32u; ++word)
                 {
-                    if ((usage[page / 32] & (1u << (page % 32))) != 0)
+                    const uint32_t base = word * 32u;
+                    uint32_t bits = usage[word];
+                    const uint32_t remaining = frame.Pages - base;
+                    if (remaining < 32u)
                     {
+                        bits &= (1u << remaining) - 1u;
+                    }
+                    while (bits)
+                    {
+                        const uint32_t page = base + std::countr_zero(bits);
                         state.Manager.MarkUsed(page, frame.Serial);
                         state.Manager.MarkPredicted(page, false);
+                        bits &= bits - 1u;
                     }
                 }
                 D3D12_RANGE noWrite{0, 0};

@@ -1,0 +1,175 @@
+// Simulate only D3D fence/map and collect observable calls alongside real residency state.
+#include "virtualgeometryresidency.h"
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <random>
+#include <stdexcept>
+#include <tuple>
+#include <vector>
+
+using namespace VirtualGeometryStreaming;
+using SIZE_T = size_t;
+struct D3D12_RANGE { size_t Begin, End; };
+static bool FAILED(int code) { return code != 0; }
+constexpr uint32_t RequestCapacity = 32; // exercise capacity clamping cheaply
+static uint64_t accesses;
+struct CountedMask {
+    const uint32_t* data;
+    uint32_t pages;
+    uint32_t operator[](uint32_t i) const {
+        assert(i < (pages + 31) / 32);
+        ++accesses;
+        return data[i];
+    }
+};
+struct Readback {
+    std::vector<uint32_t> words;
+    std::vector<char> events;
+    bool fail = false;
+    int Map(unsigned sub, const D3D12_RANGE* range, void** data) {
+        assert(!sub && !range->Begin && range->End == words.size() * 4);
+        events.push_back('M');
+        *data = words.data();
+        return fail;
+    }
+    void Unmap(unsigned sub, const D3D12_RANGE* range) {
+        assert(!sub && !range->Begin && !range->End);
+        events.push_back('U');
+    }
+};
+struct Frame {
+    ::Readback storage;
+    ::Readback* Readback = nullptr;
+    uint64_t Fence = 0, Serial = 0, ReadbackBytes = 0;
+    uint32_t Pages = 0, Words = 0;
+};
+struct Statistics {
+    uint64_t GpuRequests = 0, RequestOverflow = 0, CpuRequests = 0, PrefetchRequests = 0;
+    bool operator==(const Statistics&) const = default;
+};
+struct TracedManager : ResidencyManager {
+    std::vector<std::tuple<char, uint32_t, uint64_t>> events;
+    void MarkPredicted(uint32_t p, bool v) {
+        events.emplace_back('P', p, v); ResidencyManager::MarkPredicted(p, v);
+    }
+    void MarkUsed(uint32_t p, uint64_t v) {
+        events.emplace_back('U', p, v); ResidencyManager::MarkUsed(p, v);
+    }
+    void Request(uint32_t p, uint64_t v) {
+        events.emplace_back('R', p, v); ResidencyManager::Request(p, v);
+    }
+};
+struct State { std::array<Frame, 3> Frames; TracedManager Manager; Statistics Stats; };
+static State* current;
+static State& Data() { return *current; }
+struct GraphicsDevice { static uint64_t GetCompletedFence() { return 77; } };
+@COLLECT@
+
+// The oracle uses the old per-page loop. Never look at flags outside the submitted page count.
+static void Reference() {
+    auto& s = Data();
+    for (auto& f : s.Frames) {
+        if (!f.Fence || f.Fence > GraphicsDevice::GetCompletedFence()) continue;
+        D3D12_RANGE read{0, f.ReadbackBytes}, written{};
+        void* ptr = nullptr;
+        if (f.Readback->Map(0, &read, &ptr)) throw std::runtime_error("map failed");
+        const auto values = static_cast<const uint32_t*>(ptr);
+        const CountedMask bits{values + 4 + RequestCapacity, f.Pages};
+        s.Stats.GpuRequests += values[0]; s.Stats.RequestOverflow += values[1];
+        for (unsigned i = 0; i < std::min(values[0], RequestCapacity); ++i) {
+            const unsigned raw = values[4 + i], p = raw & 0x7fffffffu;
+            if (p >= f.Pages) continue;
+            auto& record = s.Manager.Pages()[p];
+            const bool predicted = (raw >> 31) && !(bits[p / 32] & (1u << (p % 32)));
+            s.Stats.PrefetchRequests += predicted;
+            if (!predicted || (f.Serial >= record.LastUsed &&
+                               (record.State == PageState::Evicted || record.State == PageState::Requested)))
+                s.Manager.MarkPredicted(p, predicted);
+            s.Stats.CpuRequests += record.State == PageState::Evicted;
+            s.Manager.Request(p, f.Serial);
+        }
+        for (unsigned p = 0; p < f.Pages; ++p) {
+            if (bits[p / 32] & (1u << (p % 32))) {
+                s.Manager.MarkUsed(p, f.Serial);
+                s.Manager.MarkPredicted(p, false);
+            }
+        }
+        f.Readback->Unmap(0, &written);
+        f.Fence = 0;
+    }
+}
+
+static uint64_t cases, used, failedMaps;
+static std::mt19937 rng(421908);
+static std::pair<uint64_t, uint64_t> Run(uint32_t pages, unsigned pattern, bool cost = false) {
+    State a;
+    assert(a.Manager.AddPages(std::vector<uint8_t>(pages), uint64_t(pages) * 65536));
+    for (auto& f : a.Frames) {
+        const unsigned i = unsigned(&f - a.Frames.data());
+        f.Pages = (i == 0 || pages == 0) ? pages : rng() % (pages + 1); // table may since have grown
+        f.Words = std::max(1u, (f.Pages + 31) / 32);
+        f.Serial = 64 - i * 17;
+        f.Fence = cost ? (i == 0) : (i == 0 ? 76 : (rng() % 3) * 77);
+        f.storage.words.resize(4 + RequestCapacity + f.Words);
+        auto& vals = f.storage.words;
+        vals[0] = cost ? 0 : rng() % (RequestCapacity + 8); vals[1] = vals[0] > RequestCapacity;
+        for (unsigned j = 0; j < RequestCapacity; ++j) {
+            const unsigned p = rng() % (f.Pages + 3);
+            vals[4 + j] = (p | ((rng() & 1u) << 31));
+        }
+        for (unsigned w = 0; w < f.Words; ++w) {
+            unsigned v = pattern == 0 ? 0 : pattern == 1 ? UINT32_MAX : pattern == 2 ? 0x80000001u :
+                         pattern == 3 ? (w % 32 == 0) * (1u << (w % 31)) : rng();
+            vals[4 + RequestCapacity + w] = v;
+        }
+        f.ReadbackBytes = vals.size() * 4;
+        if (!cost && i == 2 && (cases % 7 == 0)) f.storage.fail = true;
+    }
+    for (unsigned p = 0; !cost && p < pages; ++p) {
+        if ((p % 7) == 0) { a.Manager.Request(p, 100); a.Manager.MarkPredicted(p, true); }
+        if ((p % 11) == 0) { a.Manager.Request(p, 5); a.Manager.BeginLoad(p); }
+    }
+    a.Manager.events.clear();
+    State b = a;
+    for (auto& f : a.Frames) f.Readback = &f.storage;
+    for (auto& f : b.Frames) f.Readback = &f.storage;
+    auto run = [](State& state, auto collect) {
+        accesses = 0; current = &state;
+        bool failed = false;
+        try { collect(); } catch (const std::runtime_error&) { failed = true; }
+        return std::pair{accesses, failed};
+    };
+    auto old = run(a, Reference), now = run(b, CollectFeedback);
+    assert(old.second == now.second && a.Stats == b.Stats && a.Manager.events == b.Manager.events);
+    for (unsigned i = 0; i < a.Frames.size(); ++i)
+        assert(a.Frames[i].Fence == b.Frames[i].Fence && a.Frames[i].storage.events == b.Frames[i].storage.events);
+    for (unsigned p = 0; p < pages; ++p) {
+        const auto& x = a.Manager.Pages()[p]; const auto& y = b.Manager.Pages()[p];
+        assert(x.LastUsed == y.LastUsed && x.Predicted == y.Predicted && x.State == y.State);
+    }
+    ++cases;
+    failedMaps += old.second;
+    used += std::count_if(b.Manager.events.begin(), b.Manager.events.end(), [](auto& e){ return std::get<0>(e) == 'U'; });
+    return {old.first, now.first};
+}
+int main() {
+    for (unsigned pages = 0; pages <= 97; ++pages)
+        for (unsigned pattern = 0; pattern < 5; ++pattern) Run(pages, pattern);
+    for (unsigned i = 0; i < 512; ++i) {
+        const unsigned pages = rng() % 1025, pattern = rng() % 5;
+        Run(pages, pattern);
+    }
+    for (unsigned pattern = 0; pattern < 5; ++pattern) {
+        auto [old, now] = Run(65536, pattern, true);
+        std::printf("pattern %u, 65536 pages, mask indexing operations %llu -> %llu\n", pattern,
+                    (unsigned long long)old, (unsigned long long)now);
+        if (old != 65536 || now != 2048) return 1;
+    }
+    assert(failedMaps > 0);
+    std::printf("PASS: %llu readback cases, %llu ordered MarkUsed calls, %llu map failures, states/stats/fences/maps equal\n",
+                (unsigned long long)cases, (unsigned long long)used, (unsigned long long)failedMaps);
+}
