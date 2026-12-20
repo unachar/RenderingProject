@@ -50,7 +50,12 @@ float depthAt(float3 p,float lod){
     if(mode==0)return -log(.5+.012*s.x-.008*s.y);
     if(mode==1)return -log(.25);
     if(mode==2)return (floor(uv.x*32)>=5)?0:2;
-    return (floor(uv.y*32)>=17)?0:2;
+    if(mode==3)return (floor(uv.y*32)>=17)?0:2;
+    // Analytic linear-sampler response for optical depth. A clear-to-saturated step on the
+    // fine axis straddles texel centres 16.5 and 17.5. Hardware interpolation
+    // before exp is observably different from filtering the transmitted light.
+    float axis=mode==4 ? uv.y : uv.x;
+    return 256*saturate(axis*32-16.5);
 }
 RWStructuredBuffer<uint4> R:register(u0);
 ''',extracted, '[numthreads(1,1,1)]void main(){']
@@ -72,6 +77,14 @@ RWStructuredBuffer<uint4> R:register(u0);
     for m in (2,3):
         add(5/32,17/32,.20,m,.72,loss=1 if m==2 else 0)
         add(4.5/32,17/32,.20,m,.72,loss=0)
+    # A wide X footprint does not make a step solely along Y under-resolved (and
+    # vice versa). Turning four taps into a 1D stencil by blending Y in hardware
+    # would turn a 1% opaque contribution into exp(-2.56) instead of 99% light.
+    for f in (0, .01, .05, .25, .5, .75, .95, .99, 1):
+        u=(16.5+f)/32
+        for coarse in (4./32, 4.5/32, 5./32, 5.25/32, 27.75/32):
+            add(coarse,u,.20,4,.72,1-f,0)
+            add(u,coarse,.20,5,.72,1-f,0)
     code.append('}')
     with tempfile.TemporaryDirectory() as tmp:
         s=Path(tmp)/'probe.hlsl';s.write_text('\n'.join(code))
