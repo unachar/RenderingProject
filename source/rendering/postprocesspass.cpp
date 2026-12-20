@@ -1141,66 +1141,39 @@ void PostProcessPass::ApplyAntiAliasing()
     m_CommandList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     m_CommandList->DrawInstanced(3, 1, 0, 0);
 
-    D3D12_RESOURCE_BARRIER toAaSrv = CD3DX12_RESOURCE_BARRIER::Transition(
-        m_AaRenderTarget.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
-    m_CommandList->ResourceBarrier(1, &toAaSrv);
+    auto* const aa = m_AaRenderTarget.Get();
+    auto* const editor = GetRenderTarget(RenderTargetType::EditorScene).Get();
+    auto* const history = nativeTaa ? GetRenderTarget(RenderTargetType::PreUpscaleAaHistory).Get() : nullptr;
+    D3D12_RESOURCE_BARRIER barriers[3] = {
+        CD3DX12_RESOURCE_BARRIER::Transition(aa, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE),
+        CD3DX12_RESOURCE_BARRIER::Transition(editor, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                                             D3D12_RESOURCE_STATE_COPY_DEST)};
+    const unsigned count = history ? 3u : 2u;
+    if (history)
+    {
+        barriers[2] = CD3DX12_RESOURCE_BARRIER::Transition(
+            history, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+    }
+    m_CommandList->ResourceBarrier(count, barriers);
+    m_CommandList->CopyResource(editor, aa);
+    if (history)
+    {
+        m_CommandList->CopyResource(history, aa);
+    }
 
-    D3D12_RESOURCE_BARRIER toEditorCopyDest = CD3DX12_RESOURCE_BARRIER::Transition(
-        GetRenderTarget(RenderTargetType::EditorScene).Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-        D3D12_RESOURCE_STATE_COPY_DEST);
-    m_CommandList->ResourceBarrier(1, &toEditorCopyDest);
-
-    m_CommandList->CopyResource(GetRenderTarget(RenderTargetType::EditorScene).Get(), m_AaRenderTarget.Get());
+    // The AA target already contains the resolved image; never copy EditorScene back into it.
+    for (unsigned i = 0; i < count; ++i)
+    {
+        barriers[i].Transition.StateBefore = barriers[i].Transition.StateAfter;
+        barriers[i].Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    }
+    m_CommandList->ResourceBarrier(count, barriers);
 
     if (mode == AntiAliasingMode::TAA)
     {
         m_TaaFrameIndex++;
         g_PreviousTaaState = g_CurrentTaaState;
         g_TaaHistoryValid = true;
-    }
-
-    if (mode == AntiAliasingMode::TAA && !nativeResolution)
-    {
-        D3D12_RESOURCE_BARRIER toHistoryCopyDest = CD3DX12_RESOURCE_BARRIER::Transition(
-            m_AaRenderTarget.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
-        m_CommandList->ResourceBarrier(1, &toHistoryCopyDest);
-
-        D3D12_RESOURCE_BARRIER toEditorCopySource =
-            CD3DX12_RESOURCE_BARRIER::Transition(GetRenderTarget(RenderTargetType::EditorScene).Get(),
-                                                 D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
-        m_CommandList->ResourceBarrier(1, &toEditorCopySource);
-
-        m_CommandList->CopyResource(m_AaRenderTarget.Get(), GetRenderTarget(RenderTargetType::EditorScene).Get());
-
-        D3D12_RESOURCE_BARRIER toHistorySrv = CD3DX12_RESOURCE_BARRIER::Transition(
-            m_AaRenderTarget.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-        m_CommandList->ResourceBarrier(1, &toHistorySrv);
-
-        D3D12_RESOURCE_BARRIER toEditorSrv = CD3DX12_RESOURCE_BARRIER::Transition(
-            GetRenderTarget(RenderTargetType::EditorScene).Get(), D3D12_RESOURCE_STATE_COPY_SOURCE,
-            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-        m_CommandList->ResourceBarrier(1, &toEditorSrv);
-    }
-    else
-    {
-        if (nativeTaa)
-        {
-            auto* history = GetRenderTarget(RenderTargetType::PreUpscaleAaHistory).Get();
-            D3D12_RESOURCE_BARRIER copy = CD3DX12_RESOURCE_BARRIER::Transition(
-                history, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
-            m_CommandList->ResourceBarrier(1, &copy);
-            m_CommandList->CopyResource(history, m_AaRenderTarget.Get());
-            std::swap(copy.Transition.StateBefore, copy.Transition.StateAfter);
-            m_CommandList->ResourceBarrier(1, &copy);
-        }
-        D3D12_RESOURCE_BARRIER toAaFinalSrv = CD3DX12_RESOURCE_BARRIER::Transition(
-            m_AaRenderTarget.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-        m_CommandList->ResourceBarrier(1, &toAaFinalSrv);
-
-        D3D12_RESOURCE_BARRIER toEditorFinalSrv = CD3DX12_RESOURCE_BARRIER::Transition(
-            GetRenderTarget(RenderTargetType::EditorScene).Get(), D3D12_RESOURCE_STATE_COPY_DEST,
-            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-        m_CommandList->ResourceBarrier(1, &toEditorFinalSrv);
     }
 }
 

@@ -1,0 +1,121 @@
+// Portable recorder for the real post-AA route and copy tail. The test starts *after*
+// the AA shader has drawn; it makes no claim about the shader or history SRV validity.
+#include <algorithm>
+#include <array>
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <vector>
+
+enum class AntiAliasingMode { NONE, FXAA, TAA, UNKNOWN };
+enum class UpscaleMode { Bilateral, Fsr1, Nis, Dlss, Tsr };
+enum class RenderTargetType { EditorScene, PreUpscaleAaHistory };
+enum State { D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET,
+             D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST };
+struct Resource {
+    State state;
+    std::vector<uint8_t> bytes;
+};
+struct Ref {
+    Resource* src;
+    explicit operator bool() const { return src != nullptr; }
+    Resource* Get() const { return src; }
+};
+struct D3D12_RESOURCE_BARRIER {
+    struct { Resource* src; State StateBefore, StateAfter; } Transition;
+};
+struct CD3DX12_RESOURCE_BARRIER {
+    static D3D12_RESOURCE_BARRIER Transition(Resource* p, State before, State after) { return {{p, before, after}}; }
+};
+static struct Commands {
+    unsigned copies, barriers, calls;
+    void ResourceBarrier(int n, D3D12_RESOURCE_BARRIER* b) {
+        ++calls;
+        for (int i = 0; i < n; ++i) {
+            auto& tr = b[i].Transition;
+            assert(tr.src && tr.src->state == tr.StateBefore && tr.StateAfter != tr.StateBefore);
+            tr.src->state = tr.StateAfter;
+            ++barriers;
+        }
+    }
+    void CopyResource(Resource* dst, Resource* src) {
+        assert(src && dst && src != dst && src->bytes.size() == dst->bytes.size());
+        assert(src->state == D3D12_RESOURCE_STATE_COPY_SOURCE && dst->state == D3D12_RESOURCE_STATE_COPY_DEST);
+        dst->bytes = src->bytes;
+        ++copies;
+    }
+} recorder, *m_CommandList = &recorder;
+struct ID3D12PipelineState {};
+static ID3D12PipelineState psoObj;
+static bool tsr, validPso, m_AaRootSignature;
+static unsigned m_TaaFrameIndex, g_CurrentTaaState, g_PreviousTaaState;
+static bool g_TaaHistoryValid;
+static AntiAliasingMode m_AntiAliasingMode;
+static UpscaleMode upscale;
+static Ref m_AaRenderTarget, editor, history;
+static int m_Width, m_Height, m_SceneWidth, m_SceneHeight;
+static Ref GetRenderTarget(RenderTargetType t) { return t == RenderTargetType::EditorScene ? editor : history; }
+namespace TemporalUpscaler { static bool IsRequested() { return tsr; } }
+namespace PsoManager {
+    static ID3D12PipelineState* GetFxaaPso() { return validPso ? &psoObj : nullptr; }
+    static ID3D12PipelineState* GetTaaBlendPso() { return validPso ? &psoObj : nullptr; }
+}
+static UpscaleMode ResolveUpscaleMode(int, int, int, int) { return upscale; }
+static void Record() {
+@ROUTE@
+    // Model the draw's sole result: AA is a render target containing fresh pixels.
+    m_AaRenderTarget.Get()->state = D3D12_RESOURCE_STATE_RENDER_TARGET;
+@AFTER_DRAW@
+}
+
+int main() {
+    unsigned cases = 0, failures = 0, nativeDraws = 0, scaledDraws = 0, fxaaDraws = 0;
+    for (int bytesPerPixel : {4, 8})
+    for (auto extent : {std::array<int,4>{1,1,1,1}, {17,13,17,13}, {17,13,9,13}, {17,13,17,9}, {17,13,9,7}})
+    for (auto mode : {AntiAliasingMode::NONE, AntiAliasingMode::UNKNOWN, AntiAliasingMode::TAA, AntiAliasingMode::FXAA})
+    for (auto up : {UpscaleMode::Bilateral, UpscaleMode::Fsr1, UpscaleMode::Nis, UpscaleMode::Dlss, UpscaleMode::Tsr})
+    for (unsigned flags = 0; flags < 32; ++flags) {
+        ++cases;
+        m_Width = extent[0]; m_Height = extent[1]; m_SceneWidth = extent[2]; m_SceneHeight = extent[3];
+        const auto size = size_t(m_Width) * m_Height * bytesPerPixel;
+        Resource aa{D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, std::vector<uint8_t>(size)};
+        auto ed = aa, hist = aa;
+        for (size_t i = 0; i < size; ++i) {
+            aa.bytes[i] = uint8_t(i*31u + cases);
+            ed.bytes[i] = uint8_t(aa.bytes[i] ^ 0xa5);
+            hist.bytes[i] = uint8_t(aa.bytes[i] ^ 0x5a);
+        }
+        auto originalAA = aa.bytes, originalEditor = ed.bytes, originalHistory = hist.bytes;
+        m_AaRenderTarget = {flags & 1 ? &aa : nullptr};
+        editor = {&ed}; history = {flags & 2 ? &hist : nullptr};
+        validPso = bool(flags & 4); m_AaRootSignature = bool(flags & 8);
+        tsr = bool(flags & 16); upscale = up; m_AntiAliasingMode = mode;
+        m_TaaFrameIndex = 3; g_CurrentTaaState = 8; g_PreviousTaaState = 2; g_TaaHistoryValid = false;
+        recorder = {}; Record();
+
+        const bool native = m_Width == m_SceneWidth && m_Height == m_SceneHeight;
+        const bool taa = mode == AntiAliasingMode::TAA;
+        const bool draw = (taa || mode == AntiAliasingMode::FXAA) && !tsr && (flags & 1) && validPso && m_AaRootSignature
+                            && (native || up == UpscaleMode::Bilateral) && (!native || !taa || bool(history));
+        const bool store = draw && native && taa;
+        const unsigned copies = !draw ? 0u : store ? 2u : 1u;
+        const unsigned barriers = !draw ? 0u : store ? 6u : 4u;
+        if (draw && taa) (native ? nativeDraws : scaledDraws)++;
+        if (draw && !taa) fxaaDraws++;
+        const bool data = aa.bytes == originalAA && ed.bytes == (draw ? originalAA : originalEditor) &&
+                          hist.bytes == (store ? originalAA : originalHistory);
+        const bool meta = m_TaaFrameIndex == (draw && taa ? 4u : 3u) && g_TaaHistoryValid == (draw && taa) &&
+                          g_PreviousTaaState == (draw && taa ? 8u : 2u);
+        const bool state = aa.state == D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE && ed.state == aa.state && hist.state == aa.state;
+        if (!(data && meta && state && recorder.copies == copies && recorder.barriers == barriers && recorder.calls == (draw ? 2u : 0u))) {
+            if (failures == 0)
+                std::fprintf(stderr, "case %u: data/meta/state %d/%d/%d; copies %u/%u transitions %u/%u barrier calls %u/%u\n",
+                             cases, data, meta, state, recorder.copies, copies, recorder.barriers, barriers, recorder.calls, draw ? 2u : 0u);
+            ++failures;
+        }
+    }
+    std::printf("post-AA copy recorder: %u cases (%u native TAA, %u bilateral scaled TAA, %u FXAA), %u failures\n",
+                cases, nativeDraws, scaledDraws, fxaaDraws, failures);
+    return failures == 0 && scaledDraws && nativeDraws && fxaaDraws ? EXIT_SUCCESS : EXIT_FAILURE;
+}
