@@ -22,8 +22,7 @@ using Microsoft::WRL::ComPtr;
 #define CHECK(expr) do { const HRESULT hr = (expr); if (FAILED(hr)) { \
     std::fprintf(stderr, "line %d: %s: %08x\n", __LINE__, #expr, unsigned(hr)); std::exit(2); } } while (0)
 
-// The engine descriptor slots are packed into a small test heap. Deliberately
-// keep the legacy AA-history view: the real descriptor code binds the AA RTV.
+// The engine's distinct AA, alternate history, and auxiliary SRVs occupy fixed slots in a small test heap.
 enum class RenderTargetType : UINT { EditorScene, PreUpscaleAaHistory, PostProcess = 8, PreUpscaleAa, Scene, Count };
 constexpr UINT kRenderTargetCount = UINT(RenderTargetType::Count);
 #include "aa_formats.inl"
@@ -40,11 +39,17 @@ ComPtr<ID3D12Device> device;
 ComPtr<ID3D12GraphicsCommandList> m_CommandList;
 ComPtr<ID3D12DescriptorHeap> m_CbvHeap, rtvHeap;
 ComPtr<ID3D12Resource> m_AaRenderTarget, m_PostProcessConstantBuffer;
-ComPtr<ID3D12Resource> targets[kRenderTargetCount], depth, velocity, material, neutral, readback;
+ComPtr<ID3D12Resource> targets[kRenderTargetCount], depth, fullDepth, velocity, material, readback;
 ComPtr<ID3D12RootSignature> m_AaRootSignature;
 ComPtr<ID3D12PipelineState> taa, fxaa;
 CD3DX12_GPU_DESCRIPTOR_HANDLE m_GBufferSrvHandles[g_kGBUFFER_COUNT];
 CD3DX12_CPU_DESCRIPTOR_HANDLE m_AaRtvHandle;
+D3D12_GPU_DESCRIPTOR_HANDLE m_AaSrvHandle, m_ScaledTaaAlternateSrv;
+D3D12_CPU_DESCRIPTOR_HANDLE m_ScaledTaaAlternateRtv;
+ComPtr<ID3D12Resource> m_ScaledTaaAlternate;
+bool m_ScaledTaaAllocationAttempted = false;
+auto& m_Device = device;
+namespace Debug { void Log(const char* s) { std::fputs(s, stderr); } }
 CD3DX12_VIEWPORT m_FullViewport, m_Viewport;
 CD3DX12_RECT m_FullScissorRect, m_ScissorRect;
 XMFLOAT4X4 m_PrevViewMatrix{}, m_PrevProjMatrix{};
@@ -109,6 +114,7 @@ static void AdvanceTsrPhase()
 {
 #include "aa_tsr_phase.inl"
 }
+#include "aa_allocate_alternate.inl"
 namespace PostProcessPass { void ApplyAntiAliasing(); }
 #include "aa_resolve.inl"
 
@@ -201,7 +207,7 @@ int main()
     HANDLE event = CreateEvent(nullptr, FALSE, FALSE, nullptr);
     if (!event) return 2;
     auto heap = [&](auto type, auto flags, auto& result) {
-        D3D12_DESCRIPTOR_HEAP_DESC desc{type, 10, flags};
+        D3D12_DESCRIPTOR_HEAP_DESC desc{type, 12, flags};
         CHECK(device->CreateDescriptorHeap(&desc, IID_PPV_ARGS(&result)));
         return device->GetDescriptorHandleIncrementSize(type);
     };
@@ -312,19 +318,23 @@ int main()
         views(targets[1], 1);
         texture(m_AaRenderTarget, 2, format, true);
         m_AaRtvHandle = Rtv(2);
+        m_AaSrvHandle = Srv(2);
+        m_ScaledTaaAlternate.Reset();
+        m_ScaledTaaAllocationAttempted = false;
+        m_ScaledTaaAlternateRtv = Rtv(3);
+        m_ScaledTaaAlternateSrv = Srv(3);
         const auto aaSrvCpuHandle = CD3DX12_CPU_DESCRIPTOR_HANDLE(cbvHeapCpuStart, 2, cbvIncrement);
         auto& m_Device = device;
 #include "aa_descriptor.inl"
         m_TaaFrameIndex = 0;
         newlyAllocated = true;
-        // Fill the otherwise uninitialized legacy velocity slot with valid neutral data
-        // to isolate history hazards instead of depending on undefined descriptors.
-        texture(neutral, 4, DXGI_FORMAT_R16G16B16A16_FLOAT);
-        texture(depth, 5, DXGI_FORMAT_R32_FLOAT);
+        // Slot 4 is the actual production null SRV, not a hand-seeded replacement.
+        texture(depth, 10, DXGI_FORMAT_R32_FLOAT);
+        texture(fullDepth, 5, DXGI_FORMAT_R32_FLOAT, true);
         texture(material, 6, DXGI_FORMAT_R8G8B8A8_UNORM);
         texture(velocity, 7, velocityFormat);
         m_GBufferSrvHandles[UINT(GBufferType::BASE_COLOR)] = Srv(6);
-        m_GBufferSrvHandles[UINT(GBufferType::DEPTH)] = Srv(5);
+        m_GBufferSrvHandles[UINT(GBufferType::DEPTH)] = Srv(10);
         m_GBufferSrvHandles[UINT(GBufferType::VELOCITY)] = Srv(7);
         for (auto type : {RenderTargetType::PostProcess, RenderTargetType::PreUpscaleAa})
             views(GetRenderTarget(type), UINT(type));
@@ -338,7 +348,8 @@ int main()
         CHECK(allocator->Reset());
         CHECK(m_CommandList->Reset(allocator.Get(), nullptr));
         Capture();
-        const UINT x = m_SceneWidth / 2, y = m_SceneHeight / 2;
+        const UINT x = (beforeUpscale ? m_SceneWidth : m_Width) / 2,
+                   y = (beforeUpscale ? m_SceneHeight : m_Height) / 2;
         const CD3DX12_RECT center(x, y, x + 1, y + 1);
         const auto currentType = beforeUpscale ? RenderTargetType::PostProcess : RenderTargetType::EditorScene;
         auto& current = GetRenderTarget(currentType);
@@ -359,8 +370,8 @@ int main()
         }
         else
             clear(current, UINT(currentType), white, darkCenter ? &black : nullptr);
-        clear(depth, 5, {.125f}, &white);
-        clear(neutral, 4, still);
+        clear(depth, 10, {.125f}, beforeUpscale ? &white : nullptr);
+        clear(fullDepth, 5, {.125f}, beforeUpscale ? nullptr : &white);
         clear(velocity, 7, still);
         if (dir >= 0 && !animated)
         {
@@ -420,11 +431,16 @@ int main()
         {
             const auto target = i == 0 ? outputType : RenderTargetType::PreUpscaleAaHistory;
             auto* texture = i == 2 ? velocity.Get() : GetRenderTarget(target).Get();
+            const bool scaledPost = !beforeUpscale && (m_Width != m_SceneWidth || m_Height != m_SceneHeight);
+            if (i == 1 && scaledPost)
+                texture = g_ScaledTaaAlternateIsHistory ? m_ScaledTaaAlternate.Get() : m_AaRenderTarget.Get();
             Transition(texture, psr, D3D12_RESOURCE_STATE_COPY_SOURCE);
             const auto format = i == 2 ? velocityFormat : m_SceneColorFormat;
             D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{512ull * i, {format, 1, 1, 1, 256}};
             CD3DX12_TEXTURE_COPY_LOCATION dst(readback.Get(), fp), src(texture, 0);
-            m_CommandList->CopyTextureRegion(&dst, 0, 0, 0, &src, &region);
+            const D3D12_BOX internalCenter{m_SceneWidth / 2, m_SceneHeight / 2, 0,
+                                           m_SceneWidth / 2 + 1, m_SceneHeight / 2 + 1, 1};
+            m_CommandList->CopyTextureRegion(&dst, 0, 0, 0, &src, scaledPost && i == 2 ? &internalCenter : &region);
             Transition(texture, D3D12_RESOURCE_STATE_COPY_SOURCE, psr);
         }
         CHECK(m_CommandList->Close());
@@ -555,6 +571,16 @@ int main()
         m_AntiAliasingMode = AntiAliasingMode::TAA;
         upscale = UpscaleMode::Bilateral;
         pre("Bilateral bypass", false, 1, false);
+        frame("scaled bilateral first", true, 0);
+        frame("scaled bilateral alternate seed", false, 1, true);
+        frame("scaled bilateral reuses alternate", true, .96f / 1.04f);
+        frame("scaled bilateral seed again", false, 1, true);
+        TemporalHistory::Context::NotifyCameraCut();
+        frame("scaled bilateral camera cut", true, 0);
+        frame("scaled bilateral reseed", false, 1, true);
+        resize(16, 32, format, 16, 47);
+        m_TaaFrameIndex = 7;
+        frame("scaled bilateral same-size recreation", true, 0);
         upscale = UpscaleMode::Dlss;
         pre("DLSS bypass", false, 1, false);
         upscale = UpscaleMode::Nis;

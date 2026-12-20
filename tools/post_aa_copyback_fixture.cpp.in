@@ -1,26 +1,33 @@
-// Portable recorder for the real post-AA route and copy tail. The test starts *after*
-// the AA shader has drawn; it makes no claim about the shader or history SRV validity.
+// Record the complete production post-AA command sequence (not just the copy tail).
+// Draw uses a small deterministic current/history blend instead of simulating HLSL.
+#include "temporalhistorycontext.h"
 #include <algorithm>
 #include <array>
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <cstdlib>
 #include <vector>
 
 enum class AntiAliasingMode { NONE, FXAA, TAA, UNKNOWN };
 enum class UpscaleMode { Bilateral, Fsr1, Nis, Dlss, Tsr };
 enum class RenderTargetType { EditorScene, PreUpscaleAaHistory };
+enum class RenderMode { DEFERRED, FORWARD };
+enum class GBufferType { DEPTH, VELOCITY, BASE_COLOR };
 enum State { D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET,
              D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST };
+struct Desc { int w,h; size_t size; };
 struct Resource {
-    State state;
-    std::vector<uint8_t> bytes;
+    State state; std::vector<unsigned char> bytes; int w, h;
+    Desc GetDesc()const {return {w,h,bytes.size()};}
+    void SetName(const wchar_t*){}
 };
 struct Ref {
     Resource* src;
     explicit operator bool() const { return src != nullptr; }
     Resource* Get() const { return src; }
+    Resource* operator->()const{return src;}
 };
 struct D3D12_RESOURCE_BARRIER {
     struct { Resource* src; State StateBefore, StateAfter; } Transition;
@@ -28,94 +35,208 @@ struct D3D12_RESOURCE_BARRIER {
 struct CD3DX12_RESOURCE_BARRIER {
     static D3D12_RESOURCE_BARRIER Transition(Resource* p, State before, State after) { return {{p, before, after}}; }
 };
-static struct Commands {
-    unsigned copies, barriers, calls;
-    void ResourceBarrier(int n, D3D12_RESOURCE_BARRIER* b) {
-        ++calls;
-        for (int i = 0; i < n; ++i) {
-            auto& tr = b[i].Transition;
-            assert(tr.src && tr.src->state == tr.StateBefore && tr.StateAfter != tr.StateBefore);
-            tr.src->state = tr.StateAfter;
-            ++barriers;
-        }
-    }
-    void CopyResource(Resource* dst, Resource* src) {
-        assert(src && dst && src != dst && src->bytes.size() == dst->bytes.size());
-        assert(src->state == D3D12_RESOURCE_STATE_COPY_SOURCE && dst->state == D3D12_RESOURCE_STATE_COPY_DEST);
-        dst->bytes = src->bytes;
-        ++copies;
-    }
-} recorder, *m_CommandList = &recorder;
+using UINT = unsigned;
+#define FALSE false
+#define _countof(a) (sizeof(a)/sizeof(a[0]))
+constexpr int D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST=4;
 struct ID3D12PipelineState {};
-static ID3D12PipelineState psoObj;
-static bool tsr, validPso, m_AaRootSignature;
-static unsigned m_TaaFrameIndex, g_CurrentTaaState, g_PreviousTaaState;
-static bool g_TaaHistoryValid;
+using D3D12_GPU_DESCRIPTOR_HANDLE = unsigned;
+using D3D12_CPU_DESCRIPTOR_HANDLE = unsigned;
+struct CD3DX12_GPU_DESCRIPTOR_HANDLE {
+    unsigned slot;
+    CD3DX12_GPU_DESCRIPTOR_HANDLE(unsigned, unsigned s, unsigned):slot(s){}
+    operator unsigned() const {return slot;}
+};
+using CD3DX12_CPU_DESCRIPTOR_HANDLE = CD3DX12_GPU_DESCRIPTOR_HANDLE;
+struct Heap { unsigned GetGPUDescriptorHandleForHeapStart(){return 0;} unsigned GetCPUDescriptorHandleForHeapStart(){return 0;} } heap, *m_CbvHeap = &heap;
+struct Cb { unsigned GetGPUVirtualAddress(){return 1;} } cb, *m_PostProcessConstantBuffer=&cb;
+static unsigned GetPostProcessFrameOffset(){return 0;}
+struct Signature {bool valid; explicit operator bool()const{return valid;} Signature* Get(){return this;}} m_AaRootSignature;
+using XMFLOAT4X4=std::array<float,16>; struct XMMATRIX {float v[16];};
+static XMMATRIX operator*(XMMATRIX, XMMATRIX){return {};}
+static XMMATRIX XMMatrixTranspose(XMMATRIX x){return x;}
+static XMFLOAT4X4 m_PrevViewMatrix, m_PrevProjMatrix;
+static XMMATRIX XMLoadFloat4x4(const XMFLOAT4X4*){return {};}
+namespace RendererState { constexpr unsigned g_kAA_HISTORY_SRV_INDEX=4, g_kVELOCITY_CALCULATION_SRV_INDEX=5, g_kDEPTH_SRV_INDEX=6; }
+static ID3D12PipelineState taaPso,fxaaPso;
+static Resource *srvs[11],*rtvs[11],surfaceAa,surfaceB,surfaceEditor,surfaceHistory,depth,velocity,material,neutral;
+static Ref m_AaRenderTarget,editor,history,m_ScaledTaaAlternate;
+static unsigned m_Width,m_Height,m_SceneWidth,m_SceneHeight,m_TaaFrameIndex,m_CbvIncrementSize=1;
+static unsigned m_AaRtvHandle=2,m_AaSrvHandle=2,m_ScaledTaaAlternateRtv=4,m_ScaledTaaAlternateSrv=4;
+static unsigned m_GBufferSrvHandles[]={6,7,8},m_FullViewport,m_FullScissorRect;
+static uint64_t m_SceneRenderTargetGeneration;
+@POST_STATE@
+static TemporalHistory::State g_CurrentTaaState,g_PreviousTaaState;
+static bool g_TaaHistoryValid, g_CanReuseTaaHistory;
+static bool tsr,validPso,allocFailure;
+static unsigned allocationAttempts;
+static bool m_ScaledTaaAllocationAttempted = false;
+static unsigned alternateSrvWrites=0,alternateRtvWrites=0;
+enum { D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_FLAG_NONE, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+       D3D12_SRV_DIMENSION_TEXTURE2D, DXGI_FORMAT_R16G16B16A16_FLOAT };
+struct CD3DX12_HEAP_PROPERTIES {explicit CD3DX12_HEAP_PROPERTIES(int){}};
+struct D3D12_SHADER_RESOURCE_VIEW_DESC {unsigned Shader4ComponentMapping=0,Format=0,ViewDimension=0;
+                                        struct{unsigned MipLevels=0;}Texture2D;};
+#define FAILED(status) ((status)<0)
+#define IID_PPV_ARGS(pp) (pp)
+namespace Debug {static void Log(const char*){}}
+static struct Device {
+    int CreateCommittedResource(const CD3DX12_HEAP_PROPERTIES*, int, const Desc* d, State s,
+                                const void*,Ref* out) {
+        ++allocationAttempts;
+        assert(out==&m_ScaledTaaAlternate && !*out && s==D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        if(allocFailure)return -1;
+        assert(surfaceB.w==d->w && surfaceB.h==d->h && surfaceB.bytes.size()==d->size);
+        *out={&surfaceB};
+        return 0;
+    }
+    void CreateRenderTargetView(Resource* r,const void*,unsigned slot){
+        assert(r==&surfaceB && slot==4 && !rtvs[slot]);rtvs[slot]=r;++alternateRtvWrites;
+    }
+    void CreateShaderResourceView(Resource* r,const D3D12_SHADER_RESOURCE_VIEW_DESC* d,unsigned slot){
+        if(!r){assert(d && d->Format==DXGI_FORMAT_R16G16B16A16_FLOAT && slot==5);r=&neutral;}
+        else if(r==&surfaceB){assert(!srvs[slot] && slot==4);++alternateSrvWrites;}
+        srvs[slot]=r;
+    }
+} device,*m_Device=&device;
+@ALLOCATION@
 static AntiAliasingMode m_AntiAliasingMode;
 static UpscaleMode upscale;
-static Ref m_AaRenderTarget, editor, history;
-static int m_Width, m_Height, m_SceneWidth, m_SceneHeight;
-static Ref GetRenderTarget(RenderTargetType t) { return t == RenderTargetType::EditorScene ? editor : history; }
-namespace TemporalUpscaler { static bool IsRequested() { return tsr; } }
+static RenderMode m_RenderMode;
+static Ref GetRenderTarget(RenderTargetType t){return t==RenderTargetType::EditorScene?editor:history;}
+static unsigned GetRenderTargetSrvHandle(RenderTargetType t){return t==RenderTargetType::EditorScene?0:1;}
+namespace Camera { static int GetCameraEntity(){return 17;} }
+namespace ImGuiManager { static float GetExposure(){return 1;} }
+namespace TemporalUpscaler {static bool IsRequested(){return tsr;} static bool IsInputTaaEnabled(){return false;}}
 namespace PsoManager {
-    static ID3D12PipelineState* GetFxaaPso() { return validPso ? &psoObj : nullptr; }
-    static ID3D12PipelineState* GetTaaBlendPso() { return validPso ? &psoObj : nullptr; }
+    static ID3D12PipelineState* GetFxaaPso(){return validPso?&fxaaPso:nullptr;}
+    static ID3D12PipelineState* GetTaaBlendPso(){return validPso?&taaPso:nullptr;}
 }
-static UpscaleMode ResolveUpscaleMode(int, int, int, int) { return upscale; }
-static void Record() {
-@ROUTE@
-    // Model the draw's sole result: AA is a render target containing fresh pixels.
-    m_AaRenderTarget.Get()->state = D3D12_RESOURCE_STATE_RENDER_TARGET;
-@AFTER_DRAW@
-}
-
-int main() {
-    unsigned cases = 0, failures = 0, nativeDraws = 0, scaledDraws = 0, fxaaDraws = 0;
-    for (int bytesPerPixel : {4, 8})
-    for (auto extent : {std::array<int,4>{1,1,1,1}, {17,13,17,13}, {17,13,9,13}, {17,13,17,9}, {17,13,9,7}})
-    for (auto mode : {AntiAliasingMode::NONE, AntiAliasingMode::UNKNOWN, AntiAliasingMode::TAA, AntiAliasingMode::FXAA})
-    for (auto up : {UpscaleMode::Bilateral, UpscaleMode::Fsr1, UpscaleMode::Nis, UpscaleMode::Dlss, UpscaleMode::Tsr})
-    for (unsigned flags = 0; flags < 32; ++flags) {
-        ++cases;
-        m_Width = extent[0]; m_Height = extent[1]; m_SceneWidth = extent[2]; m_SceneHeight = extent[3];
-        const auto size = size_t(m_Width) * m_Height * bytesPerPixel;
-        Resource aa{D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, std::vector<uint8_t>(size)};
-        auto ed = aa, hist = aa;
-        for (size_t i = 0; i < size; ++i) {
-            aa.bytes[i] = uint8_t(i*31u + cases);
-            ed.bytes[i] = uint8_t(aa.bytes[i] ^ 0xa5);
-            hist.bytes[i] = uint8_t(aa.bytes[i] ^ 0x5a);
+static UpscaleMode ResolveUpscaleMode(unsigned,unsigned,unsigned,unsigned){return upscale;}
+namespace RenderFrame {static void SetDescriptorHeap(){}}
+static unsigned calls, drawn, violations, stored, reused, scaledDraws;
+static struct Recorder {
+    unsigned copies=0, draws=0; Resource *rt=nullptr,*bound[7]{}; int slots[7]{};
+    ID3D12PipelineState* pso=nullptr; bool valid=false;
+    void ResourceBarrier(unsigned n,const D3D12_RESOURCE_BARRIER* b){
+        for(unsigned i=0;i<n;++i){auto t=b[i].Transition; assert(t.src && t.src->state==t.StateBefore && t.StateBefore!=t.StateAfter); t.src->state=t.StateAfter;}
+    }
+    void CopyResource(Resource* dst,Resource* src){
+        assert(dst!=src && dst->w==src->w && dst->h==src->h && dst->bytes.size()==src->bytes.size());
+        assert(src->state==D3D12_RESOURCE_STATE_COPY_SOURCE && dst->state==D3D12_RESOURCE_STATE_COPY_DEST);
+        dst->bytes=src->bytes; ++copies;
+    }
+    void OMSetRenderTargets(unsigned n,const unsigned* h,bool,void*){assert(n==1);rt=rtvs[*h];}
+    void SetGraphicsRootDescriptorTable(unsigned idx,unsigned h){slots[idx]=int(h);bound[idx]=srvs[h];}
+    void SetPipelineState(ID3D12PipelineState* p){ pso=p; }
+    void SetGraphicsRoot32BitConstants(unsigned,unsigned n,const void* p,unsigned){if(n==21) valid=static_cast<const float*>(p)[19]!=0;}
+    template<class... T>void SetGraphicsRootSignature(T...){}
+    template<class... T>void RSSetViewports(T...){}
+    template<class... T>void RSSetScissorRects(T...){}
+    template<class... T>void SetGraphicsRootConstantBufferView(T...){}
+    template<class... T>void IASetPrimitiveTopology(T...){}
+    void DrawInstanced(unsigned,unsigned,unsigned,unsigned){
+        ++draws; ++drawn;
+        assert(rt && rt->state==D3D12_RESOURCE_STATE_RENDER_TARGET);
+        const bool taa=pso==&taaPso;
+        for(int i: {1,2,3,5,6}) {
+            if(i==6&&!taa) continue;
+            if(!bound[i] || bound[i]==rt || bound[i]->state!=D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE) {
+                if(violations++==0) std::fprintf(stderr,"at draw: invalid SRV (slot %d index %d) or same texture as RTV\n",i,slots[i]);
+            }
         }
-        auto originalAA = aa.bytes, originalEditor = ed.bytes, originalHistory = hist.bytes;
-        m_AaRenderTarget = {flags & 1 ? &aa : nullptr};
-        editor = {&ed}; history = {flags & 2 ? &hist : nullptr};
-        validPso = bool(flags & 4); m_AaRootSignature = bool(flags & 8);
-        tsr = bool(flags & 16); upscale = up; m_AntiAliasingMode = mode;
-        m_TaaFrameIndex = 3; g_CurrentTaaState = 8; g_PreviousTaaState = 2; g_TaaHistoryValid = false;
-        recorder = {}; Record();
-
-        const bool native = m_Width == m_SceneWidth && m_Height == m_SceneHeight;
-        const bool taa = mode == AntiAliasingMode::TAA;
-        const bool draw = (taa || mode == AntiAliasingMode::FXAA) && !tsr && (flags & 1) && validPso && m_AaRootSignature
-                            && (native || up == UpscaleMode::Bilateral) && (!native || !taa || bool(history));
-        const bool store = draw && native && taa;
-        const unsigned copies = !draw ? 0u : store ? 2u : 1u;
-        const unsigned barriers = !draw ? 0u : store ? 6u : 4u;
-        if (draw && taa) (native ? nativeDraws : scaledDraws)++;
-        if (draw && !taa) fxaaDraws++;
-        const bool data = aa.bytes == originalAA && ed.bytes == (draw ? originalAA : originalEditor) &&
-                          hist.bytes == (store ? originalAA : originalHistory);
-        const bool meta = m_TaaFrameIndex == (draw && taa ? 4u : 3u) && g_TaaHistoryValid == (draw && taa) &&
-                          g_PreviousTaaState == (draw && taa ? 8u : 2u);
-        const bool state = aa.state == D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE && ed.state == aa.state && hist.state == aa.state;
-        if (!(data && meta && state && recorder.copies == copies && recorder.barriers == barriers && recorder.calls == (draw ? 2u : 0u))) {
-            if (failures == 0)
-                std::fprintf(stderr, "case %u: data/meta/state %d/%d/%d; copies %u/%u transitions %u/%u barrier calls %u/%u\n",
-                             cases, data, meta, state, recorder.copies, copies, recorder.barriers, barriers, recorder.calls, draw ? 2u : 0u);
-            ++failures;
+        if(taa && (!valid && bound[2]!=bound[1])) ++violations;
+        if(taa && valid) ++reused;
+        if(taa && (m_SceneWidth!=m_Width || m_SceneHeight!=m_Height)) ++scaledDraws;
+        if(taa && m_RenderMode==RenderMode::DEFERRED && bound[5]!=&velocity) ++violations;
+        if(taa && m_RenderMode==RenderMode::FORWARD && (bound[5]!=&neutral || bound[6]!=&neutral)) ++violations;
+        if(taa && (!bound[2]||bound[2]->bytes.size()!=bound[1]->bytes.size())) {++violations;return;}
+        for(size_t i=0;i<rt->bytes.size();++i){
+            unsigned cur=bound[1]->bytes[i];
+            rt->bytes[i]=static_cast<unsigned char>(taa && valid?(cur+2*bound[2]->bytes[i])/3:cur);
         }
     }
-    std::printf("post-AA copy recorder: %u cases (%u native TAA, %u bilateral scaled TAA, %u FXAA), %u failures\n",
-                cases, nativeDraws, scaledDraws, fxaaDraws, failures);
-    return failures == 0 && scaledDraws && nativeDraws && fxaaDraws ? EXIT_SUCCESS : EXIT_FAILURE;
+} recorder,*m_CommandList=&recorder;
+static void Record(){
+@DRAW@
+}
+static void Capture(){
+    TemporalHistory::Context::BeginFrame(m_Width,m_Height);
+@CAPTURE@
+}
+static void Resize(unsigned w,unsigned h,unsigned iw,unsigned ih,unsigned bpp){
+    m_Width=w;m_Height=h;m_SceneWidth=iw;m_SceneHeight=ih;
+    auto surface=[&](unsigned a,unsigned b,unsigned char poison){return Resource{D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,std::vector<unsigned char>(a*b*bpp,poison),int(a),int(b)};};
+    surfaceAa=surface(w,h,0xfe);surfaceEditor=surface(w,h,0xab);surfaceB=surface(w,h,0xf8);surfaceHistory=surface(iw,ih,0xcc);
+    depth=surface(w,h,255);velocity=material=neutral=surface(iw,ih,0);editor={&surfaceEditor};history={&surfaceHistory};
+    m_AaRenderTarget={&surfaceAa};m_ScaledTaaAlternate={nullptr};srvs[0]=&surfaceEditor;srvs[1]=&surfaceHistory;
+    rtvs[2]=&surfaceAa;rtvs[4]=nullptr;srvs[4]=nullptr;srvs[5]=nullptr;
+    m_ScaledTaaAllocationAttempted=false;
+    const unsigned cbvHeapCpuStart=0, cbvIncrement=1, m_SceneColorFormat=bpp;
+    const CD3DX12_CPU_DESCRIPTOR_HANDLE aaSrvCpuHandle(cbvHeapCpuStart, 2, cbvIncrement);
+@DESCRIPTORS@
+    srvs[6]=&depth;srvs[7]=&velocity;srvs[8]=&material;
+    ++m_SceneRenderTargetGeneration;m_TaaFrameIndex=0;
+}
+static std::vector<unsigned char> previous;
+static void Run(bool expectedDraw,bool expectedHistory){
+    ++calls;Capture();recorder={};
+    for(size_t i=0;i<surfaceEditor.bytes.size();++i)surfaceEditor.bytes[i]=static_cast<unsigned char>(calls*31+i*7);
+    auto expected=surfaceEditor.bytes;auto index=m_TaaFrameIndex;
+    if(expectedHistory){
+        assert(expected.size()==previous.size());for(size_t i=0;i<expected.size();++i)expected[i]=(unsigned(expected[i])+2u*previous[i])/3u;
+    }
+    auto oldHist=surfaceHistory.bytes;auto oldA=surfaceAa.bytes;auto oldB=surfaceB.bytes;
+    Record();
+    bool taa=m_AntiAliasingMode==AntiAliasingMode::TAA && expectedDraw;
+    bool native=m_Width==m_SceneWidth&&m_Height==m_SceneHeight;
+    bool store=taa&&native;if(store)++stored;
+    if(recorder.draws!=unsigned(expectedDraw)||recorder.valid!=expectedHistory||
+        surfaceEditor.bytes!=expected||recorder.copies!=unsigned(expectedDraw)+unsigned(store)||
+        surfaceHistory.bytes!=(store?expected:oldHist)||(!expectedDraw&&(oldA!=surfaceAa.bytes||oldB!=surfaceB.bytes))||
+        m_TaaFrameIndex!=index+unsigned(taa)|| (taa && (!g_TaaHistoryValid || g_PreviousTaaState.Serial!=g_CurrentTaaState.Serial)))
+        ++violations;
+    for(Resource* p:{&surfaceAa,&surfaceEditor,&surfaceB,&surfaceHistory})assert(p->state==D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    if(taa)previous=expected;
+}
+int main(){
+    for(unsigned bpp:{4,8})for(auto extent:{std::array<unsigned,4>{1,1,1,1},{17,13,17,13},{17,13,9,13},{17,13,17,9},{17,13,9,7}})
+    for(auto mode:{AntiAliasingMode::NONE,AntiAliasingMode::UNKNOWN,AntiAliasingMode::TAA,AntiAliasingMode::FXAA})
+    for(auto up:{UpscaleMode::Bilateral,UpscaleMode::Fsr1,UpscaleMode::Nis,UpscaleMode::Dlss,UpscaleMode::Tsr})
+    for(unsigned flags=0;flags<32;++flags){
+        Resize(extent[0],extent[1],extent[2],extent[3],bpp);
+        if(!(flags&1))m_AaRenderTarget={nullptr};
+        if(!(flags&2))history={nullptr};
+        validPso=bool(flags&4);m_AaRootSignature.valid=bool(flags&8);tsr=bool(flags&16);upscale=up;m_AntiAliasingMode=mode;
+        m_RenderMode=RenderMode::DEFERRED;
+        bool native=extent[0]==extent[2]&&extent[1]==extent[3],taa=mode==AntiAliasingMode::TAA;
+        auto draw=(taa||mode==AntiAliasingMode::FXAA)&&!tsr&&bool(m_AaRenderTarget)&&validPso&&bool(m_AaRootSignature)
+                  &&(native||up==UpscaleMode::Bilateral)&&(!native||!taa||bool(history));
+        Run(draw,false);
+    }
+    for(unsigned bpp:{4,8})for(auto m:{RenderMode::FORWARD,RenderMode::DEFERRED}) {
+        validPso=m_AaRootSignature.valid=true;tsr=false;m_AntiAliasingMode=AntiAliasingMode::TAA;m_RenderMode=m;upscale=UpscaleMode::Bilateral;
+        Resize(17,13,9,7,bpp);auto attempts=allocationAttempts;
+        Run(true,false);assert(attempts==allocationAttempts);
+        for(int i=0;i<8;++i)Run(true,true);
+        assert(allocationAttempts==attempts+1);
+        TemporalHistory::Context::NotifyCameraCut();Run(true,false);Run(true,true);
+        for(auto mode:{AntiAliasingMode::NONE,AntiAliasingMode::FXAA}) {
+            m_AntiAliasingMode=mode;Run(mode==AntiAliasingMode::FXAA,false);
+            m_AntiAliasingMode=AntiAliasingMode::TAA;Run(true,false);Run(true,true);
+        }
+        upscale=UpscaleMode::Nis;Run(false,false);upscale=UpscaleMode::Bilateral;Run(true,false);Run(true,true);
+        tsr=true;Run(false,false);tsr=false;Run(true,false);Run(true,true);
+        validPso=false;Run(false,false);validPso=true;Run(true,false);Run(true,true);
+        Resize(17,13,9,7,bpp);m_TaaFrameIndex=7;Run(true,false);Run(true,true); // same size, poisoned fresh surfaces
+        Resize(23,11,9,7,bpp);Run(true,false);Run(true,true);
+        Resize(23,11,23,11,bpp);Run(true,false);Run(true,true);
+        Resize(23,11,9,7,bpp);attempts=allocationAttempts;allocFailure=true;Run(true,false);Run(true,false);Run(true,false);
+        assert(allocationAttempts==attempts+1 && !m_ScaledTaaAlternate);
+        allocFailure=false;Resize(23,11,9,7,bpp);Run(true,false);Run(true,true);
+    }
+    assert(alternateSrvWrites==alternateRtvWrites && alternateSrvWrites+4==allocationAttempts);
+    std::printf("Scaled alternate: %u allocations with fixed SRV/RTV pairs, 4 simulated OOM generations.\n",alternateSrvWrites);
+    std::printf("post-AA full draw/copy recorder: %u cases, %u draws (%u scaled TAA), %u reused histories, %u native history writes, %u violations\n",calls,drawn,scaledDraws,reused,stored,violations);
+    return violations?EXIT_FAILURE:EXIT_SUCCESS;
 }

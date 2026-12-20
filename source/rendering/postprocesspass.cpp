@@ -46,6 +46,8 @@ namespace
     bool g_TaaHistoryValid = false;
     bool g_CanReuseTaaHistory = false;
     uint64_t g_PreUpscaleTaaHistoryGeneration = 0;
+    uint64_t g_PostTaaHistoryGeneration = 0;
+    bool g_ScaledTaaAlternateIsHistory = false;
     std::unique_ptr<UnifiedField::PlanetAtmospherePass::Pass> g_PlanetAtmosphere;
 
     double ComputePlanetCameraAltitudeKm(XMFLOAT3 cameraPos) noexcept
@@ -672,23 +674,15 @@ void PostProcessPass::ApplyPostProcess(const PostProcessComponent& config, bool 
                 m_CommandList->SetGraphicsRootDescriptorTable(
                     2, GetRenderTargetSrvHandle(historyValid ? RenderTargetType::PreUpscaleAaHistory
                                                             : RenderTargetType::PostProcess));
-                m_CommandList->SetGraphicsRootDescriptorTable(
-                    3, m_GBufferSrvHandles[static_cast<UINT>(GBufferType::DEPTH)]);
-                if (m_RenderMode == RenderMode::DEFERRED)
-                {
-                    // This pass and the G-buffer velocity both use the internal scene extent.
-                    m_CommandList->SetGraphicsRootDescriptorTable(
-                        5, m_GBufferSrvHandles[static_cast<UINT>(GBufferType::VELOCITY)]);
-                }
-                else
-                {
-                    m_CommandList->SetGraphicsRootDescriptorTable(
-                        5, CD3DX12_GPU_DESCRIPTOR_HANDLE(m_CbvHeap->GetGPUDescriptorHandleForHeapStart(),
-                                                         RendererState::g_kVELOCITY_CALCULATION_SRV_INDEX,
-                                                         m_CbvIncrementSize));
-                }
-                m_CommandList->SetGraphicsRootDescriptorTable(
-                    6, m_GBufferSrvHandles[static_cast<UINT>(GBufferType::BASE_COLOR)]);
+                const bool deferred = m_RenderMode == RenderMode::DEFERRED;
+                const D3D12_GPU_DESCRIPTOR_HANDLE nullAux = CD3DX12_GPU_DESCRIPTOR_HANDLE(m_CbvHeap->GetGPUDescriptorHandleForHeapStart(),
+                    RendererState::g_kVELOCITY_CALCULATION_SRV_INDEX, m_CbvIncrementSize);
+                m_CommandList->SetGraphicsRootDescriptorTable(3, deferred
+                    ? m_GBufferSrvHandles[static_cast<UINT>(GBufferType::DEPTH)] : nullAux);
+                m_CommandList->SetGraphicsRootDescriptorTable(5, deferred
+                    ? m_GBufferSrvHandles[static_cast<UINT>(GBufferType::VELOCITY)] : nullAux);
+                m_CommandList->SetGraphicsRootDescriptorTable(6, deferred
+                    ? m_GBufferSrvHandles[static_cast<UINT>(GBufferType::BASE_COLOR)] : nullAux);
 
                 XMMATRIX prevView = XMLoadFloat4x4(&m_PrevViewMatrix);
                 XMMATRIX prevProj = XMLoadFloat4x4(&m_PrevProjMatrix);
@@ -1056,13 +1050,28 @@ void PostProcessPass::ApplyAntiAliasing()
         return;
     }
 
+    bool historyValid = mode == AntiAliasingMode::TAA && g_CanReuseTaaHistory && m_TaaFrameIndex != 0 &&
+                        g_PostTaaHistoryGeneration == m_SceneRenderTargetGeneration;
+    const bool scaledTaa = mode == AntiAliasingMode::TAA && !nativeResolution;
+    // EditorScene contains this frame's upscaled image and any overlays. It must remain the
+    // published output. Keep previous AA pixels in A/B and copy only the new result to EditorScene.
+    bool writeAlternate = scaledTaa && historyValid && !g_ScaledTaaAlternateIsHistory;
+    if (writeAlternate && !EnsureScaledTaaAlternate())
+    {
+        // Allocation failure: never sample A while rendering into A. The initialized current
+        // input remains a safe source for the shader's unconditional history texture reads.
+        historyValid = false;
+        writeAlternate = false;
+    }
+    auto* const aa = writeAlternate ? m_ScaledTaaAlternate.Get() : m_AaRenderTarget.Get();
+    const auto aaRtv = writeAlternate ? m_ScaledTaaAlternateRtv : m_AaRtvHandle;
+
     RenderFrame::SetDescriptorHeap();
 
-    D3D12_RESOURCE_BARRIER toAaCopy = CD3DX12_RESOURCE_BARRIER::Transition(
-        m_AaRenderTarget.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
-    m_CommandList->ResourceBarrier(1, &toAaCopy);
-
-    m_CommandList->OMSetRenderTargets(1, &m_AaRtvHandle, FALSE, nullptr);
+    D3D12_RESOURCE_BARRIER toTarget = CD3DX12_RESOURCE_BARRIER::Transition(
+        aa, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    m_CommandList->ResourceBarrier(1, &toTarget);
+    m_CommandList->OMSetRenderTargets(1, &aaRtv, FALSE, nullptr);
     m_CommandList->SetPipelineState(pso);
     m_CommandList->SetGraphicsRootSignature(m_AaRootSignature.Get());
     m_CommandList->RSSetViewports(1, &m_FullViewport);
@@ -1091,38 +1100,24 @@ void PostProcessPass::ApplyAntiAliasing()
     }
     else if (mode == AntiAliasingMode::TAA)
     {
-        // Recreating the targets resets the jitter index even if dimensions and camera stay unchanged.
-        const bool historyValid = g_CanReuseTaaHistory && (!nativeTaa || m_TaaFrameIndex != 0);
-        D3D12_GPU_DESCRIPTOR_HANDLE historySrv;
-        if (nativeTaa)
+        D3D12_GPU_DESCRIPTOR_HANDLE historySrv = GetRenderTargetSrvHandle(RenderTargetType::EditorScene);
+        if (historyValid)
         {
-            historySrv = GetRenderTargetSrvHandle(historyValid ? RenderTargetType::PreUpscaleAaHistory
-                                                              : RenderTargetType::EditorScene);
-        }
-        else
-        {
-            historySrv = CD3DX12_GPU_DESCRIPTOR_HANDLE(m_CbvHeap->GetGPUDescriptorHandleForHeapStart(),
-                                                      RendererState::g_kAA_HISTORY_SRV_INDEX, m_CbvIncrementSize);
+            historySrv = nativeTaa ? GetRenderTargetSrvHandle(RenderTargetType::PreUpscaleAaHistory)
+                                   : (g_ScaledTaaAlternateIsHistory ? m_ScaledTaaAlternateSrv : m_AaSrvHandle);
         }
         m_CommandList->SetGraphicsRootDescriptorTable(2, historySrv);
 
         CD3DX12_GPU_DESCRIPTOR_HANDLE depthSrv(m_CbvHeap->GetGPUDescriptorHandleForHeapStart(),
                                                RendererState::g_kDEPTH_SRV_INDEX, m_CbvIncrementSize);
         m_CommandList->SetGraphicsRootDescriptorTable(3, depthSrv);
-        if (nativeTaa && m_RenderMode == RenderMode::DEFERRED)
-        {
-            // The velocity pass writes current - previous UV in BA. At 1:1 its pixels match the depth taps.
-            m_CommandList->SetGraphicsRootDescriptorTable(
-                5, m_GBufferSrvHandles[static_cast<UINT>(GBufferType::VELOCITY)]);
-        }
-        else
-        {
-            m_CommandList->SetGraphicsRootDescriptorTable(
-                5, CD3DX12_GPU_DESCRIPTOR_HANDLE(m_CbvHeap->GetGPUDescriptorHandleForHeapStart(),
-                                                 RendererState::g_kVELOCITY_CALCULATION_SRV_INDEX, m_CbvIncrementSize));
-        }
-        m_CommandList->SetGraphicsRootDescriptorTable(
-            6, m_GBufferSrvHandles[static_cast<UINT>(GBufferType::BASE_COLOR)]);
+        const bool deferred = m_RenderMode == RenderMode::DEFERRED;
+        const D3D12_GPU_DESCRIPTOR_HANDLE nullAux = CD3DX12_GPU_DESCRIPTOR_HANDLE(m_CbvHeap->GetGPUDescriptorHandleForHeapStart(),
+            RendererState::g_kVELOCITY_CALCULATION_SRV_INDEX, m_CbvIncrementSize);
+        m_CommandList->SetGraphicsRootDescriptorTable(5, deferred
+            ? m_GBufferSrvHandles[static_cast<UINT>(GBufferType::VELOCITY)] : nullAux);
+        m_CommandList->SetGraphicsRootDescriptorTable(6, deferred
+            ? m_GBufferSrvHandles[static_cast<UINT>(GBufferType::BASE_COLOR)] : nullAux);
 
         XMMATRIX prevView = XMLoadFloat4x4(&m_PrevViewMatrix);
         XMMATRIX prevProj = XMLoadFloat4x4(&m_PrevProjMatrix);
@@ -1141,7 +1136,6 @@ void PostProcessPass::ApplyAntiAliasing()
     m_CommandList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     m_CommandList->DrawInstanced(3, 1, 0, 0);
 
-    auto* const aa = m_AaRenderTarget.Get();
     auto* const editor = GetRenderTarget(RenderTargetType::EditorScene).Get();
     auto* const history = nativeTaa ? GetRenderTarget(RenderTargetType::PreUpscaleAaHistory).Get() : nullptr;
     D3D12_RESOURCE_BARRIER barriers[3] = {
@@ -1172,6 +1166,8 @@ void PostProcessPass::ApplyAntiAliasing()
     if (mode == AntiAliasingMode::TAA)
     {
         m_TaaFrameIndex++;
+        g_PostTaaHistoryGeneration = m_SceneRenderTargetGeneration;
+        g_ScaledTaaAlternateIsHistory = writeAlternate;
         g_PreviousTaaState = g_CurrentTaaState;
         g_TaaHistoryValid = true;
     }

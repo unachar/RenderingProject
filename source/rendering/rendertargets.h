@@ -28,6 +28,13 @@ class RenderTargets : protected RendererState
     inline static bool m_TransparentAaAliased = false;
     inline static bool m_AliasRequested = false;
     inline static uint64_t m_SceneRenderTargetGeneration = 0;
+    // Display-size alternate output, allocated only when scaled bilateral TAA first reuses history.
+    inline static ComPtr<ID3D12Resource> m_ScaledTaaAlternate;
+    inline static D3D12_CPU_DESCRIPTOR_HANDLE m_ScaledTaaAlternateRtv{};
+    inline static D3D12_GPU_DESCRIPTOR_HANDLE m_ScaledTaaAlternateSrv{};
+    inline static bool m_ScaledTaaAllocationAttempted = false;
+    static bool EnsureScaledTaaAlternate();
+
     inline static RenderTargetResourceArray m_RenderTargetResources{};
     inline static RenderTargetCpuHandleArray m_RenderTargetRtvHandles{};
     inline static RenderTargetGpuHandleArray m_RenderTargetSrvHandles{};
@@ -67,6 +74,8 @@ class RenderTargets : protected RendererState
 
     static void ReleaseMemoryResources()
     {
+        m_ScaledTaaAlternate.Reset();
+        m_ScaledTaaAllocationAttempted = false;
         m_TransparentAaArena.Reset();
         m_TransparentAaAliased = false;
     }

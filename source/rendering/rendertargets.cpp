@@ -244,6 +244,33 @@ bool RenderTargets::ConfigureShadowDepthBuffer(UINT layers, UINT resolution)
     return created;
 }
 
+bool RenderTargets::EnsureScaledTaaAlternate()
+{
+    if (m_ScaledTaaAlternate || m_ScaledTaaAllocationAttempted)
+    {
+        return m_ScaledTaaAlternate.Get() != nullptr;
+    }
+    // Do not churn allocations on a VRAM-constrained device. Retry at the next target recreation.
+    m_ScaledTaaAllocationAttempted = true;
+    const auto desc = m_AaRenderTarget->GetDesc();
+    const auto heap = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_DEFAULT);
+    if (FAILED(m_Device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+                                                 D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr,
+                                                 IID_PPV_ARGS(&m_ScaledTaaAlternate))))
+    {
+        Debug::Log("WARNING: scaled TAA history allocation failed; resolving current frame only.\n");
+        return false;
+    }
+    m_ScaledTaaAlternate->SetName(L"Scaled TAA alternate output");
+    m_Device->CreateRenderTargetView(m_ScaledTaaAlternate.Get(), nullptr, m_ScaledTaaAlternateRtv);
+    // Unlike the old duplicate view of m_AaRenderTarget, this is a distinct texture.
+    // The reserved slot has not been referenced by any draw in this target generation.
+    m_Device->CreateShaderResourceView(m_ScaledTaaAlternate.Get(), nullptr,
+        CD3DX12_CPU_DESCRIPTOR_HANDLE(m_CbvHeap->GetCPUDescriptorHandleForHeapStart(),
+                                      RendererState::g_kAA_HISTORY_SRV_INDEX, m_CbvIncrementSize));
+    return true;
+}
+
 bool RenderTargets::CreateSceneRenderTarget()
 {
     if (m_SceneWidth == 0 || m_SceneHeight == 0)
@@ -259,6 +286,9 @@ bool RenderTargets::CreateSceneRenderTarget()
         resource.Reset();
     }
     m_RenderTargetRtvHandles = {};
+    m_AaRenderTarget.Reset();
+    m_ScaledTaaAlternate.Reset();
+    m_ScaledTaaAllocationAttempted = false;
     m_RenderTargetSrvHandles = {};
     m_TransparentSceneCopy.Reset();
     m_TransparentAaArena.Reset();
@@ -356,7 +386,7 @@ bool RenderTargets::CreateSceneRenderTarget()
     {
         rtvCount = 4;
     }
-    rtvHeapDesc.NumDescriptors = rtvCount + 1 + CloudRenderer::kRtvCount;
+    rtvHeapDesc.NumDescriptors = rtvCount + 2 + CloudRenderer::kRtvCount;
     rtvHeapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
     hr = m_Device->CreateDescriptorHeap(&rtvHeapDesc, IID_PPV_ARGS(&m_SceneRtvHeap));
     if (FAILED(hr))
@@ -431,7 +461,6 @@ bool RenderTargets::CreateSceneRenderTarget()
         aaClear.Color[1] = m_kSceneClearColor[1];
         aaClear.Color[2] = m_kSceneClearColor[2];
         aaClear.Color[3] = m_kSceneClearColor[3];
-        m_AaRenderTarget.Reset();
         hr = m_Device->CreateCommittedResource(&heapProps, D3D12_HEAP_FLAG_NONE, &aaDesc,
                                                D3D12FixBufferState(&heapProps, &aaDesc, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE), &aaClear,
                                                IID_PPV_ARGS(&m_AaRenderTarget));
@@ -445,6 +474,11 @@ bool RenderTargets::CreateSceneRenderTarget()
         UINT aaRtvOffset = rtvCount;
         m_AaRtvHandle = CD3DX12_CPU_DESCRIPTOR_HANDLE(rtvHeapStart, aaRtvOffset, rtvHeapSize);
         m_Device->CreateRenderTargetView(m_AaRenderTarget.Get(), nullptr, m_AaRtvHandle);
+        // Leave the existing G-buffer and cloud RTV offsets unchanged.
+        m_ScaledTaaAlternateRtv = CD3DX12_CPU_DESCRIPTOR_HANDLE(rtvHeapStart, rtvCount + 1 + CloudRenderer::kRtvCount,
+                                                                rtvIncrement);
+        m_ScaledTaaAlternateSrv = CD3DX12_GPU_DESCRIPTOR_HANDLE(cbvHeapGpuStart,
+                                                                RendererState::g_kAA_HISTORY_SRV_INDEX, cbvIncrement);
 
         m_AaSrvHandle = CD3DX12_GPU_DESCRIPTOR_HANDLE(cbvHeapGpuStart, RendererState::g_kAA_SRV_INDEX, cbvIncrement);
         const CD3DX12_CPU_DESCRIPTOR_HANDLE aaSrvCpuHandle(cbvHeapCpuStart, RendererState::g_kAA_SRV_INDEX,
@@ -457,9 +491,13 @@ bool RenderTargets::CreateSceneRenderTarget()
         aaSrvDesc.Texture2D.MipLevels = 1;
         m_Device->CreateShaderResourceView(m_AaRenderTarget.Get(), &aaSrvDesc, aaSrvCpuHandle);
 
-        const CD3DX12_CPU_DESCRIPTOR_HANDLE historySrvCpuHandle(cbvHeapCpuStart, RendererState::g_kAA_HISTORY_SRV_INDEX,
-                                                                cbvIncrement);
-        m_Device->CreateShaderResourceView(m_AaRenderTarget.Get(), &aaSrvDesc, historySrvCpuHandle);
+        // No velocity or material G-buffer is produced in forward mode. A typed null
+        // Texture2D reads as zero (including BA); an uninitialized descriptor is not a zero texture.
+        D3D12_SHADER_RESOURCE_VIEW_DESC nullAuxDesc = aaSrvDesc;
+        nullAuxDesc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        m_Device->CreateShaderResourceView(nullptr, &nullAuxDesc,
+            CD3DX12_CPU_DESCRIPTOR_HANDLE(cbvHeapCpuStart, RendererState::g_kVELOCITY_CALCULATION_SRV_INDEX,
+                                          cbvIncrement));
         m_TaaFrameIndex = 0;
     }
 

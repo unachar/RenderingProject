@@ -38,7 +38,13 @@ def test_taa_native_history():
         (out / "aa_generations.inl").write_text(
             "\n".join(line for line in (target_state + "\n" + post).splitlines()
                       if line.lstrip().startswith(("inline static uint64_t m_SceneRenderTargetGeneration ",
-                                                  "uint64_t g_PreUpscaleTaaHistoryGeneration "))),
+                                                  "uint64_t g_PreUpscaleTaaHistoryGeneration ",
+                                                  "uint64_t g_PostTaaHistoryGeneration ",
+                                                  "bool g_ScaledTaaAlternateIsHistory "))),
+            encoding="utf-8")
+        (out / "aa_allocate_alternate.inl").write_text(section(
+            targets, "bool RenderTargets::EnsureScaledTaaAlternate()", "bool RenderTargets::CreateSceneRenderTarget()")
+            .replace("bool RenderTargets::EnsureScaledTaaAlternate()", "static bool EnsureScaledTaaAlternate()"),
             encoding="utf-8")
         (out / "aa_recreate.inl").write_text(section(
             create_targets, "if (m_SceneWidth == 0 || m_SceneHeight == 0)", "m_RenderTargetRtvHandles = {};"),

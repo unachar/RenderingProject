@@ -91,6 +91,15 @@ float3 ClipToAabb(float3 history, float3 center, float3 extents)
     return maxUnit > 1.0f ? center + offset / maxUnit : history;
 }
 
+// Map the selected display-depth texel's centre, not the current pixel's UV. At 1:1
+// (including pre-upscale TAA) this is the original integer Load with no remap.
+int2 TaaVelocityPixel(int2 closest, uint2 frameExtent, uint2 velocityExtent)
+{
+    if (all(frameExtent == velocityExtent))
+        return closest;
+    return int2(((2u * uint2(closest) + 1u) * velocityExtent) / (2u * frameExtent));
+}
+
 float4 main(PSInputPostProcess input) : SV_TARGET
 {
     const int2 pixel = int2(input.Position.xy);
@@ -102,10 +111,13 @@ float4 main(PSInputPostProcess input) : SV_TARGET
     // ---- 近傍の統計（YCoCg・輝度重み付き）と、最も手前のピクセル
     const float3 currentRgb = CurrentColor.Load(int3(pixel, 0)).rgb;
     // マテリアルの色や法線の変化は、メッシュの速度ベクトルには現れない。
+    uint2 velocityExtent = uint2(maxPixel + 1);
     if (HasMaterialAnimationMask > 0.5f)
     {
         uint2 materialExtent;
         GBufferBaseColor.GetDimensions(materialExtent.x, materialExtent.y);
+        // Deferred base color and motion share the internal geometry extent.
+        velocityExtent = materialExtent;
         const int2 materialPixel = min(int2(uv * materialExtent), int2(materialExtent) - 1);
         if (GBufferBaseColor.Load(int3(materialPixel, 0)).a == 0.0f)
         {
@@ -140,7 +152,8 @@ float4 main(PSInputPostProcess input) : SV_TARGET
     const float3 sigma = sqrt(max(moment2 / 9.0f - mean * mean, 0.0f));
 
     // ---- 履歴
-    const float2 velocity = VelocityBuffer.Load(int3(closestPixel, 0)).ba;
+    const int2 velocityPixel = TaaVelocityPixel(closestPixel, uint2(maxPixel + 1), velocityExtent);
+    const float2 velocity = VelocityBuffer.Load(int3(velocityPixel, 0)).ba;
     const float2 historyUv = uv - velocity;
     const bool historyInBounds = all(historyUv >= 0.0f) && all(historyUv <= 1.0f);
     float3 history = RgbToYCoCg(SampleHistoryCatmullRom(historyUv, textureSize));
