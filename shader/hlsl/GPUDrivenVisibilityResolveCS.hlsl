@@ -41,11 +41,10 @@ float3 DecodeOctahedron(float2 encoded)
     return normalize(normal);
 }
 
-void ResolvePacked(uint2 pixel)
+void ResolvePacked(uint2 pixel, uint4 payload)
 {
 
     OutEmission[pixel] = float4(0, 0, 0, 1);
-    uint4 payload = Visibility.Load(int3(pixel, 0));
     if ((payload.w & 0x80000000u) == 0u)
     {
         OutColor[pixel] = float4(0.1f, 0.2f, 0.4f, 1.0f);
@@ -152,7 +151,8 @@ void ResolvePacked(uint2 pixel)
         }
         else
         {
-            ResolvePacked(p);
+            // The gather already read this exact texel, including failed triangle IDs.
+            ResolvePacked(p, ids[i]);
         }
     }
 }
