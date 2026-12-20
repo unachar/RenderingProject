@@ -617,7 +617,11 @@ bool TryFroxelHistory(float3 centerWorld, out float3 uvw)
     FogLightPhase phase = PrepareFogLightPhase(globalDensity);
     FogHG gasPhase = PrepareFogHG(GasVolumeMax.w);
     uint shadowedLocal = 0;
-    [loop] for (uint lightIndex = 0; lightIndex < Extent.w; ++lightIndex)
+    // Empty condensate-only cells still need the common history and storage path below.
+    // A zero artistic strength does not disable the height fog sun or physical gas lights.
+    bool artisticLighting = !gasOnly && FogMedium1.w > 0.0f;
+    uint lightCount = artisticLighting || gas > 0.0f || heightFogExtinction > 0.0f ? Extent.w : 0u;
+    [loop] for (uint lightIndex = 0; lightIndex < lightCount; ++lightIndex)
     {
         FogLight light = FogLights[lightIndex];
         int type = (int)round(light.PositionType.w);
@@ -646,7 +650,7 @@ bool TryFroxelHistory(float3 centerWorld, out float3 uvw)
         }
         float cosine = FogScatteringCosine(toLight, viewToCamera);
         float3 response = 0;
-        [branch] if (!gasOnly)
+        [branch] if (artisticLighting)
         {
             float shaftDensity = (type == 0 ? 0.025f : 0.16f) * StageVolumeDensity(light.Color.w);
             response = FogLightResponse(cosine, phase, shaftDensity);
@@ -677,7 +681,7 @@ bool TryFroxelHistory(float3 centerWorld, out float3 uvw)
         float gasVisibility = visibility;
         float cloudVisibility = 1;
         bool2 query = FroxelSunShadowQueries(light.Extras.w > 0.5f, heightFogSun, gasResponse > 0, visibility);
-        if (query.x)
+        if (query.x && (artisticLighting || heightFogSun))
         {
             float offset = FogDepth.w > 0 ? jitter : lerp(0.5, spatial, 0.7 * CloudLighting.w);
             cloudVisibility = FroxelCloudVisibility(id, position, rayDirection, dist, toLight, offset, extinction);
@@ -695,13 +699,14 @@ bool TryFroxelHistory(float3 centerWorld, out float3 uvw)
                                                      HeightFogLightOpticalDepth(position, toLight), visibility);
             heightFogScattering += heightFogExtinction * heightFogAlbedo * heightFogSunIrradiance * sunResponse;
         }
-        if (gasResponse > 0)
+        [branch] if (gasResponse > 0 && gasVisibility > 0)
         {
             // 気体場の凝縮物は物理量なので、演出用の光芒の強さ（FogMedium1.w）を掛けない。
             gasScattering += gasResponse * incident * gasVisibility * GasTransmittance(position, toLight);
         }
     }
-    scattering += MegaLightsFogScattering(id, position, viewToCamera, phase) * FogMedium1.w;
+    [branch] if (artisticLighting)
+        scattering += MegaLightsFogScattering(id, position, viewToCamera, phase) * FogMedium1.w;
     // 低コストの多重散乱と空の環境光で、影の中のフォグが真っ黒になるのを防ぐ。
     scattering += FogAmbientColor.rgb * FogRayleighColor.w * globalDensity * FogMedium0.w;
     // 凝縮物の多重散乱と空からの光の近似：空の環境光を一様な入射光として等方的に散乱させる。
