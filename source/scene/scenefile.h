@@ -82,60 +82,58 @@ namespace SceneFile
         return out;
     }
 
+    // Emits at most three bytes per quartet. Invalid groups do not emit a partial group.
+    template <typename Emit> inline bool DecodeBase64Quartets(std::string_view text, Emit emit)
+    {
+        if (text.size() % 4 != 0)
+        {
+            return false;
+        }
+        static constexpr auto values = [] {
+            std::array<uint8_t, 256> table{};
+            table.fill(0xff);
+            constexpr std::string_view alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            for (size_t i = 0; i < alphabet.size(); ++i)
+            {
+                table[static_cast<unsigned char>(alphabet[i])] = static_cast<uint8_t>(i);
+            }
+            // Retain the existing permissive '=' semantics, including outside the last quartet.
+            table[static_cast<unsigned char>('=')] = 0;
+            return table;
+        }();
+        for (size_t i = 0; i < text.size(); i += 4)
+        {
+            const auto a = values[static_cast<unsigned char>(text[i])];
+            const auto b = values[static_cast<unsigned char>(text[i + 1])];
+            const auto c = values[static_cast<unsigned char>(text[i + 2])];
+            const auto d = values[static_cast<unsigned char>(text[i + 3])];
+            if ((a | b | c | d) >= 64)
+            {
+                return false;
+            }
+            const uint32_t n = (a << 18) | (b << 12) | (c << 6) | d;
+            emit(static_cast<uint8_t>(n >> 16));
+            if (text[i + 2] != '=')
+            {
+                emit(static_cast<uint8_t>(n >> 8));
+            }
+            if (text[i + 3] != '=')
+            {
+                emit(static_cast<uint8_t>(n));
+            }
+        }
+        return true;
+    }
+
     inline bool DecodeBase64(std::string_view text, std::vector<uint8_t>& out)
     {
-        auto value = [](char c) -> int {
-            if (c >= 'A' && c <= 'Z')
-            {
-                return c - 'A';
-            }
-            if (c >= 'a' && c <= 'z')
-            {
-                return c - 'a' + 26;
-            }
-            if (c >= '0' && c <= '9')
-            {
-                return c - '0' + 52;
-            }
-            if (c == '+')
-            {
-                return 62;
-            }
-            if (c == '/')
-            {
-                return 63;
-            }
-            return -1;
-        };
         out.clear();
         if (text.size() % 4 != 0)
         {
             return false;
         }
         out.reserve(text.size() / 4 * 3);
-        for (size_t i = 0; i < text.size(); i += 4)
-        {
-            int v[4];
-            for (int k = 0; k < 4; ++k)
-            {
-                v[k] = text[i + k] == '=' ? 0 : value(text[i + k]);
-                if (v[k] < 0)
-                {
-                    return false;
-                }
-            }
-            const uint32_t n = (v[0] << 18) | (v[1] << 12) | (v[2] << 6) | v[3];
-            out.push_back(static_cast<uint8_t>(n >> 16));
-            if (text[i + 2] != '=')
-            {
-                out.push_back(static_cast<uint8_t>(n >> 8));
-            }
-            if (text[i + 3] != '=')
-            {
-                out.push_back(static_cast<uint8_t>(n));
-            }
-        }
-        return true;
+        return DecodeBase64Quartets(text, [&](uint8_t byte) { out.push_back(byte); });
     }
 
     // ---------------------------------------------------------------- 3モード共通のアーカイブ

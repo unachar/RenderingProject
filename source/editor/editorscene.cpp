@@ -2821,6 +2821,38 @@ const char* ImGuiManager::GetEntityDisplayName(EntityID entity)
 // ============================================================================
 namespace
 {
+    // Directly fill the vertices that UploadVertices consumes. The .scene payload is twelve native floats
+    // per vertex; keep its established offsets, including unusual floating-point bit patterns.
+    bool DecodeSceneVertices(std::string_view encoded, vector<Vertex>& vertices)
+    {
+        using V = Vertex;
+        static_assert(std::is_standard_layout_v<V> && std::is_trivially_copyable_v<V>);
+        static_assert(sizeof(float) == 4 && sizeof(V) == 12 * sizeof(float));
+        static_assert(std::is_same_v<decltype(V::Pos), XMFLOAT3> && offsetof(V, Pos) == 0);
+        static_assert(std::is_same_v<decltype(V::Normal), XMFLOAT3> && offsetof(V, Normal) == 3 * sizeof(float));
+        static_assert(std::is_same_v<decltype(V::Tex), XMFLOAT2> && offsetof(V, Tex) == 6 * sizeof(float));
+        static_assert(std::is_same_v<decltype(V::Color), XMFLOAT4> && offsetof(V, Color) == 8 * sizeof(float));
+        // SceneVertexBytes below also checks the layout of the individual XMFLOAT types.
+        if (encoded.size() % 4 != 0)
+        {
+            vertices.clear();
+            return false;
+        }
+        const size_t maxBytes = encoded.size() / 4 * 3;
+        vertices.resize(maxBytes / sizeof(V) + (maxBytes % sizeof(V) != 0));
+        auto bytes = std::as_writable_bytes(std::span(vertices));
+        size_t written = 0;
+        if (!SceneFile::DecodeBase64Quartets(encoded, [&](uint8_t byte) { bytes[written++] = std::byte(byte); }) ||
+            written % sizeof(V) != 0)
+        {
+            vertices.clear();
+            return false;
+        }
+        // The legacy decoder accepts '=' inside any quartet, so the actual size can be below the upper bound.
+        vertices.resize(written / sizeof(V));
+        return true;
+    }
+
     std::span<const std::byte> SceneVertexBytes(std::span<const StaticModelVertex> vertices)
     {
         // .scene の頂点は位置・法線・UV・色の順に float 12 個。CPU 側の配置が変わった場合は
@@ -3690,19 +3722,9 @@ void ImGuiManager::RebuildLoadedEntity(EntityID entity, const Json::Value& recor
             {
                 encoded = std::string_view(first, static_cast<size_t>(last - first));
             }
-            vector<uint8_t> bytes;
-            if (floatsPerVertex == 12 && SceneFile::DecodeBase64(encoded, bytes) &&
-                bytes.size() % (12 * sizeof(float)) == 0)
+            vector<Vertex> vertices;
+            if (floatsPerVertex == 12 && DecodeSceneVertices(encoded, vertices))
             {
-                vector<Vertex> vertices(bytes.size() / (12 * sizeof(float)));
-                const float* f = reinterpret_cast<const float*>(bytes.data());
-                for (size_t i = 0; i < vertices.size(); ++i, f += 12)
-                {
-                    vertices[i].Pos = {f[0], f[1], f[2]};
-                    vertices[i].Normal = {f[3], f[4], f[5]};
-                    vertices[i].Tex = {f[6], f[7]};
-                    vertices[i].Color = {f[8], f[9], f[10], f[11]};
-                }
                 if (!PrimitiveGeometry::UploadVertices(entity, vertices))
                 {
                     AddLog("シーン: メッシュを復元できません #%u", entity);
