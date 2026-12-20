@@ -28,11 +28,12 @@ void FramePipeline::Execute()
     static RenderGraph graph;
     static bool graphReady = false;
     static ComPtr<ID3D12Resource> importedShadow;
-    if (importedShadow.Get() != RenderTargets::GetShadowDepthResource())
+    auto* shadowResource = RenderTargets::GetShadowDepthResource();
+    if (importedShadow.Get() != shadowResource)
     {
         graph.Reset();
         graphReady = false;
-        importedShadow = RenderTargets::GetShadowDepthResource();
+        importedShadow = shadowResource;
     }
 
     if (!graphReady)
@@ -41,7 +42,7 @@ void FramePipeline::Execute()
         {
             RenderGraph::ImportedResource shadowDepthResource{};
             shadowDepthResource.Name = "Shadow Depth";
-            shadowDepthResource.Resource = RenderTargets::GetShadowDepthResource();
+            shadowDepthResource.Resource = importedShadow.Get();
             shadowDepthResource.InitialState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
             shadowDepthResource.FinalState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
             shadowDepthResource.HasFinalState = true;
@@ -305,7 +306,8 @@ void FramePipeline::Execute()
                 });
         }
 
-        graphReady = graph.Compile();
+        // The shadow import is pinned above; a replacement resets the graph before replay.
+        graphReady = graph.CompileForRepeatedExecution();
         if (!graphReady)
         {
             Debug::Log("ERROR: Frame RenderGraph compile failed: %s\n", graph.GetLastError().c_str());

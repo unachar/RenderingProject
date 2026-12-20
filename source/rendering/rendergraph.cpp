@@ -135,6 +135,11 @@ void RenderGraph::AddUsage(uint32_t passIndex, ResourceHandle resource, D3D12_RE
         return;
     }
 
+    // Even a builder retained past compilation can change declarations between recordings.
+    if (m_IsCompiled)
+    {
+        m_BarrierPlan.reset();
+    }
     auto& usages = m_Passes[passIndex].Usages;
     auto& record = m_Resources[resource.Index];
     // The common case is a single setup callback declaring each input once.
@@ -182,6 +187,7 @@ bool RenderGraph::Compile()
         return false;
     }
 
+    m_BarrierPlan.reset();
     m_ExecutionOrder.clear();
     m_MaxPassUsages = 0;
     for (const auto& pass : m_Passes)
@@ -203,24 +209,85 @@ bool RenderGraph::Compile()
     return true;
 }
 
+bool RenderGraph::RequiresBarrierCommandList() const
+{
+    return std::any_of(m_Resources.begin(), m_Resources.end(), [](const ResourceRecord& resource) {
+        return resource.Resource && resource.AutomaticBarriers;
+    });
+}
+
+bool RenderGraph::CompileForRepeatedExecution()
+{
+    if (!Compile())
+    {
+        return false;
+    }
+    if (!m_Transients.empty())
+    {
+        // Their pointers and alias activations are established by AllocateTransients, not Compile.
+        return true;
+    }
+
+    auto plan = std::make_shared<BarrierPlan>();
+    plan->RequiresList = RequiresBarrierCommandList();
+    plan->Ends.reserve(m_ExecutionOrder.size() + 1);
+    VisitBarrierBatches(nullptr, [&](const auto& barriers, PassRecord*) {
+        plan->Barriers.insert(plan->Barriers.end(), barriers.begin(), barriers.end());
+        plan->Ends.push_back(plan->Barriers.size());
+    });
+    m_BarrierPlan = std::move(plan);
+    return true;
+}
+
 bool RenderGraph::Execute(ID3D12GraphicsCommandList* commandList)
 {
     if (!m_IsCompiled)
     {
         return Fail("RenderGraph::Execute called before a successful Compile.");
     }
-
-    if (!commandList)
+    if (!commandList && (m_BarrierPlan ? m_BarrierPlan->RequiresList : RequiresBarrierCommandList()))
     {
-        for (const ResourceRecord& resource : m_Resources)
-        {
-            if (resource.Resource && resource.AutomaticBarriers)
-            {
-                return Fail("RenderGraph automatic barriers require a command list.");
-            }
-        }
+        return Fail("RenderGraph automatic barriers require a command list.");
     }
 
+    if (m_BarrierPlan)
+    {
+        // Every execution still records fresh commands and starts from the declared initial states.
+        const auto plan = m_BarrierPlan;
+        size_t first = 0;
+        auto emit = [&](size_t end) {
+            if (first != end)
+            {
+                commandList->ResourceBarrier(static_cast<UINT>(end - first), plan->Barriers.data() + first);
+                first = end;
+            }
+        };
+        for (size_t i = 0; i < m_ExecutionOrder.size(); ++i)
+        {
+            emit(plan->Ends[i]);
+            m_Passes[m_ExecutionOrder[i]].Execute(commandList);
+        }
+        emit(plan->Ends.back());
+    }
+    else
+    {
+        VisitBarrierBatches(commandList, [&](const auto& barriers, PassRecord* pass) {
+            if (!barriers.empty())
+            {
+                commandList->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
+            }
+            if (pass)
+            {
+                pass->Execute(commandList);
+            }
+        });
+    }
+    return true;
+}
+
+template <typename Visitor>
+void RenderGraph::VisitBarrierBatches(ID3D12GraphicsCommandList* commandList, Visitor&& visit)
+{
     struct ResourceState
     {
         D3D12_RESOURCE_STATES State;
@@ -290,12 +357,7 @@ bool RenderGraph::Execute(ID3D12GraphicsCommandList* commandList)
             previous = {usage.State, uav, write};
         }
 
-        if (!barriers.empty())
-        {
-            commandList->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
-        }
-
-        pass.Execute(commandList);
+        visit(barriers, &pass);
     }
 
     barriers.clear();
@@ -310,16 +372,12 @@ bool RenderGraph::Execute(ID3D12GraphicsCommandList* commandList)
         barriers.push_back(CD3DX12_RESOURCE_BARRIER::Transition(resource.Resource, states[resourceIndex].State,
                                                                resource.FinalState, resource.Subresource));
     }
-    if (!barriers.empty())
-    {
-        commandList->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
-    }
-
-    return true;
+    visit(barriers, nullptr);
 }
 
 void RenderGraph::Reset()
 {
+    m_BarrierPlan.reset();
     m_Arena = nullptr;
     m_Resources.clear();
     m_Transients.clear();

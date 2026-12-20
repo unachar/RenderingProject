@@ -106,7 +106,8 @@ int main() {
         outer.Write(b, 8); // The first usage becomes ReadWrite after a later pass is registered.
     }, noop);
     graph.AddPass("a", [&](auto& p) { p.Write(a, 8); }, noop);
-    assert(graph.Compile());
+    // Repeated mode must not cache transient addresses or skip per-execution arena activation.
+    assert(graph.CompileForRepeatedExecution());
     using Requests = vector<TransientArena::Request>;
     for (int i = 0; i < 2; ++i) {
         assert(graph.AllocateTransients(&device, arena));

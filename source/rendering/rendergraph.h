@@ -4,6 +4,7 @@
 #include "transientarena.h"
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -98,6 +99,9 @@ class RenderGraph
     }
 
     bool Compile();
+    // For graphs replayed with the same imports. Transients still use runtime barrier tracking.
+    // As with Execute(), finish declaring passes and usages before recording command lists.
+    bool CompileForRepeatedExecution();
     bool Execute(ID3D12GraphicsCommandList* commandList);
     void Reset();
 
@@ -162,6 +166,19 @@ class RenderGraph
         vector<Usage> Usages;
         ExecuteCallback Execute;
     };
+
+    struct BarrierPlan
+    {
+        vector<D3D12_RESOURCE_BARRIER> Barriers;
+        vector<size_t> Ends; // One range per pass plus the final-state batch.
+        bool RequiresList = false;
+    };
+    // Shared immutable storage keeps ordinary RenderGraph copy semantics.
+    std::shared_ptr<const BarrierPlan> m_BarrierPlan;
+
+    template <typename Visitor>
+    void VisitBarrierBatches(ID3D12GraphicsCommandList* commandList, Visitor&& visit);
+    bool RequiresBarrierCommandList() const;
 
     void AddUsage(uint32_t passIndex, ResourceHandle resource, D3D12_RESOURCE_STATES state, Access access);
     bool Fail(const string& message);
