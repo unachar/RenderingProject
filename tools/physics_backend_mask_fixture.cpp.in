@@ -1,0 +1,175 @@
+// Actual reconcile loops and settings hash. Fake scene/backend isolate the observable lifecycle,
+// including backend creation failures and disappearing entities/components between updates.
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cassert>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <random>
+#include <type_traits>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+using namespace std;
+using EntityID = uint32_t;
+namespace DirectX { struct XMFLOAT3 { float x=0, y=0, z=0; }; }
+using DirectX::XMFLOAT3;
+@COMPONENT@
+struct TransformComponent { XMFLOAT3 Scale{1,1,1}; };
+struct AnimationModelComponent { int ModelId=0; };
+struct Entity {
+    bool alive=true, physics=true, transform=true, animation=true, accepts=true;
+    uint64_t mesh=0;
+    PhysicsComponent p; TransformComponent t; AnimationModelComponent a;
+};
+struct Scene {
+    vector<Entity> rows;
+    vector<EntityID> dense;
+    array<bool,3> available{true,true,true};
+    explicit Scene(size_t n) : rows(n) { rebuild(); }
+    void rebuild() {
+        dense.clear();
+        for (EntityID i=0; i<rows.size(); ++i) if(rows[i].alive && rows[i].physics) dense.push_back(i);
+    }
+};
+Scene* scene;
+struct Registry {static bool IsAlive(EntityID id){return scene->rows.at(id).alive;}};
+struct ComponentManager {
+    template<class T> static bool HasComponent(EntityID id) {
+        const auto& e=scene->rows.at(id);
+        if constexpr (is_same_v<T,PhysicsComponent>) return e.physics;
+        else if constexpr (is_same_v<T,TransformComponent>) return e.transform;
+        else return e.animation;
+    }
+    template<class T> static auto& GetComponentUnchecked(EntityID id) {
+        auto& e=scene->rows.at(id);
+        if constexpr (is_same_v<T,PhysicsComponent>) return e.p;
+        else if constexpr (is_same_v<T,TransformComponent>) return e.t;
+        else return e.a;
+    }
+    template<class T> static auto& GetDenseEntities(){return scene->dense;}
+    template<class A,class B,class F> static void ForEach(F f) {
+        for (auto i : scene->dense) if(HasComponent<B>(i))
+            f(i, GetComponentUnchecked<A>(i), GetComponentUnchecked<B>(i));
+    }
+};
+@HASH@
+struct Source { uint64_t Id; };
+Source CollisionSource(EntityID i,const PhysicsComponent& p) {
+    return {p.Shape==PhysicsShape::Mesh && p.UsePhysicsEngine!=PhysicsEngine::PhysX ? scene->rows[i].mesh : 0};
+}
+struct Runtime {
+    PhysicsEngine Engine;
+    uint64_t SettingsHash, MeshSourceId;
+    int ModelId;
+    bool operator==(const Runtime&) const = default;
+};
+struct Table : unordered_map<EntityID, Runtime> {
+    size_t visits=0;
+    // Both baseline and current range loops exhaust every entry before modifying the tables.
+    auto begin() { visits+=size(); return unordered_map<EntityID,Runtime>::begin(); }
+};
+struct PhysicsSystem {
+    Table m_EntityBodies, m_BoneRigs;
+    uint8_t m_ActiveEngineMask=0;
+    vector<pair<char,EntityID>> log;
+    void DestroyEntityBody(EntityID i) {log.emplace_back('b',i); m_EntityBodies.erase(i);}
+    void DestroyBoneRig(EntityID i) {log.emplace_back('r',i); m_BoneRigs.erase(i);}
+    void create(EntityID i,bool rig) {
+        log.emplace_back(rig ? 'R' : 'B',i);
+        auto& e=scene->rows[i];
+        if(!scene->available.at(EngineIndex(e.p.UsePhysicsEngine)) || !e.accepts) return;
+        (rig?m_BoneRigs:m_EntityBodies)[i] = {e.p.UsePhysicsEngine,GetSettingsHash(e.p,e.t),
+                                               rig?0:CollisionSource(i,e.p).Id,rig?e.a.ModelId:-1};
+    }
+    void CreateEntityBody(EntityID i){create(i,false);}
+    void CreateBoneRig(EntityID i){create(i,true);}
+    void SynchronizeRuntimeObjects(); void Baseline();
+};
+@SYNC@
+using Raw = unordered_map<EntityID,Runtime>;
+unsigned mask(const PhysicsSystem& ps) {
+    unsigned bits=0;
+    for(const Raw* m : {static_cast<const Raw*>(&ps.m_EntityBodies),static_cast<const Raw*>(&ps.m_BoneRigs)})
+        for(const auto& p:*m) bits|=1u<<EngineIndex(p.second.Engine);
+    return bits;
+}
+struct Pair {
+    PhysicsSystem old, now;
+    unsigned frames=0;
+    void step(Scene& s) {
+        s.rebuild(); scene=&s;
+        old.log.clear(); now.log.clear();
+        old.Baseline(); now.SynchronizeRuntimeObjects();
+        assert(static_cast<const Raw&>(old.m_EntityBodies)==static_cast<const Raw&>(now.m_EntityBodies));
+        assert(static_cast<const Raw&>(old.m_BoneRigs)==static_cast<const Raw&>(now.m_BoneRigs));
+        assert(old.log==now.log);
+        assert(now.m_ActiveEngineMask==old.m_ActiveEngineMask && now.m_ActiveEngineMask==mask(now));
+        ++frames;
+    }
+};
+int main(int argc,char**) {
+    Pair p; Scene s(96);
+    p.step(s); // disabled, zero runtime
+    for(auto& e:s.rows) e.p.UsePhysics=true;
+    s.rows[0].p.UsePhysicsEngine=PhysicsEngine::PhysX;
+    p.step(s); assert(p.now.m_ActiveEngineMask==5);
+    // Remove last PhysX runtime, add first Jolt rig without total cardinality changing.
+    s.rows[0].p.UsePhysicsEngine=PhysicsEngine::Jolt; s.rows[0].p.UsePhysicsBone=true;
+    p.step(s); assert(p.now.m_ActiveEngineMask==3);
+    s.available[1]=false; ++s.rows[0].a.ModelId;
+    p.step(s); p.step(s); assert(p.now.m_ActiveEngineMask==1);
+    s.available[1]=true; p.step(s); assert(p.now.m_ActiveEngineMask==3);
+    // A bone-enabled entity without animation uses the existing body fallback/retry path.
+    s.rows[0].animation=false; p.step(s); p.step(s);
+    s.rows[0].p.UsePhysicsEngine=static_cast<PhysicsEngine>(-7);
+    p.step(s); assert(p.now.m_ActiveEngineMask==1);
+    mt19937 rng(0x372f);
+    for(int frame=0;frame<4096;++frame){
+        if(frame%97==42){p.old={};p.now={};} // complete teardown/reset
+        for(unsigned i=0, changes=rng()%6;i<changes;++i){
+            auto& e=s.rows[rng()%s.rows.size()];
+            switch(rng()%15){
+            case 0: e.alive=!e.alive; break; case 1:e.physics=!e.physics;break;
+            case 2:e.transform=!e.transform;break; case 3:e.animation=!e.animation;break;
+            case 4:e.accepts=!e.accepts;break; case 5:e.p.UsePhysics=!e.p.UsePhysics;break;
+            case 6:e.p.UsePhysicsBone=!e.p.UsePhysicsBone;break;
+            case 7:e.p.UsePhysicsEngine=static_cast<PhysicsEngine>(static_cast<int>(rng()%5)-1);break;
+            case 8:e.t.Scale.y+=0.25f;break; case 9:++e.p.SettingsRevision;break;
+            case 10:++e.a.ModelId;break; case 11:e.mesh^=rng();break;
+            case 12:e.p.Shape=static_cast<PhysicsShape>(rng()%4);break;
+            case 13:{auto k=rng()%3;s.available[k]=!s.available[k];break;}
+            default:e=Entity{};e.p.UsePhysics=true;break;
+            }
+        }
+        p.step(s);
+    }
+    Scene dense(4096);
+    for(size_t i=0;i<dense.rows.size();++i) {
+        auto& e=dense.rows[i]; e.p.UsePhysics=true;e.p.UsePhysicsBone=i%4==0;
+        e.p.UsePhysicsEngine=static_cast<PhysicsEngine>(i%3);
+    }
+    Pair hot; hot.step(dense);
+    auto visits=[](auto& system){return system.m_EntityBodies.visits+system.m_BoneRigs.visits;};
+    auto old=visits(hot.old), now=visits(hot.now); hot.step(dense);
+    old=visits(hot.old)-old;now=visits(hot.now)-now;
+    printf("%u differential frames; warm 3072 bodies + 1024 rigs: %zu -> %zu runtime map visits\n",
+           p.frames+hot.frames,old,now); fflush(stdout);
+    if(argc>1){
+        auto measure=[&](auto call){auto t=chrono::steady_clock::now();
+            for(int n=0;n<12;++n)call();
+            return chrono::duration<double,micro>(chrono::steady_clock::now()-t).count()/12;
+        };
+        vector<double> a,b;
+        for(int i=0;i<31;++i){
+            auto baseline=[&]{a.push_back(measure([&]{hot.old.Baseline();}));};
+            auto current=[&]{b.push_back(measure([&]{hot.now.SynchronizeRuntimeObjects();}));};
+            if(i%2) {baseline();current();} else {current();baseline();}
+        }
+        sort(a.begin(),a.end());sort(b.begin(),b.end());
+        printf("fixture medians, full reconciliation only: %.2f -> %.2f us\n",a[15],b[15]);
+    }
+    assert(old==8192 && now==4096);
+}

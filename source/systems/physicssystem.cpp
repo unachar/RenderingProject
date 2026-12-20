@@ -684,8 +684,9 @@ void PhysicsSystem::SynchronizeRuntimeObjects()
 
     // With no removals, the validated bodies and rigs are disjoint (UsePhysicsBone)
     // subsets of the dense physics list. Equal counts leave nothing to create.
-    if (!staleBodies.empty() || !staleRigs.empty() ||
-        m_EntityBodies.size() + m_BoneRigs.size() != ComponentManager::GetDenseEntities<PhysicsComponent>().size())
+    const bool removed = !staleBodies.empty() || !staleRigs.empty();
+    const size_t retained = m_EntityBodies.size() + m_BoneRigs.size();
+    if (removed || retained != ComponentManager::GetDenseEntities<PhysicsComponent>().size())
     {
         ComponentManager::ForEach<PhysicsComponent, TransformComponent>(
             [&](EntityID entity, PhysicsComponent& physics, TransformComponent&) {
@@ -707,6 +708,12 @@ void PhysicsSystem::SynchronizeRuntimeObjects()
             });
     }
 
+    // The creation pass only inserts missing entries. If nothing was removed or added,
+    // the backend set is unchanged, even if some attempted creations failed.
+    if (!removed && retained == m_EntityBodies.size() + m_BoneRigs.size())
+    {
+        return;
+    }
     m_ActiveEngineMask = 0;
     for (const auto& [entity, runtime] : m_EntityBodies)
     {
