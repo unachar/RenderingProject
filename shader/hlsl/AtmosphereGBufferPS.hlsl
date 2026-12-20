@@ -10,6 +10,7 @@
 #define CLOUD_SUN_VOLUME_REGISTER t37
 #include "CloudMedium.hlsli"
 #include "HeightFogSky.hlsli"
+#include "HeightFogShadowSampling.hlsli"
 
 Texture2D<float4> BaseColorTexture : register(t0);
 Texture2D<float4> NormalTexture : register(t1);
@@ -811,26 +812,23 @@ HeightFogRayResult IntegrateHeightFogRay(float3 cameraPos, float3 viewDir, float
     {
         float3 tailStart = marchStart + viewDir * marchDistance;
         float tailVisSum = 0.0f;
-        float tailWeightSum = 0.0f;
+        float relativeHeight = tailStart.y - HeightFogParams0.z;
+        const HeightFogShadowMeasure measure = HeightFogPrepareShadowMeasure(
+            relativeHeight, relativeHeight + viewDir.y * remaining, remaining);
         const int tailTapCount = 4;
         [unroll] for (int tapIndex = 0; tapIndex < tailTapCount; ++tapIndex)
         {
             float u0 = (float)tapIndex / (float)tailTapCount;
             float u1 = (float)(tapIndex + 1) / (float)tailTapCount;
             float tapU = lerp(u0, u1, ShaftJitter(pixel, tapIndex));
-            float tapDist = tapU * remaining;
+            float tapDist = HeightFogShadowSample(measure, tapU) * remaining;
             float3 tapPos = tailStart + viewDir * tapDist;
-            float tapWeight = max(HeightFogExtinctionAt(tapPos.y), 1e-5f);
             float tapVis = ComputeAtmosphereShadow(tapPos, lighting.TowardSun, LightPositionTypes[sunIndex],
                                                    LightViewProjections[sunIndex], sunShadowParams, sunShadowLayer,
                                                    true, sunMultiLevel, shadowMap, shadowSampler);
-            tailVisSum += tapVis * tapWeight;
-            tailWeightSum += tapWeight;
+            tailVisSum += tapVis;
         }
-        if (tailWeightSum > 0.0f)
-        {
-            tailSceneVisibility = saturate(tailVisSum / tailWeightSum);
-        }
+        tailSceneVisibility = saturate(tailVisSum / (float)tailTapCount);
         outHasSunVisibility = true;
     }
 
