@@ -328,10 +328,17 @@ namespace
                     state.OpaqueRoot.Get(), nodePixel.Get(), nodeVelocityPixel.Get(), nodeVisibilityPixel.Get(),
                     RendererState::GetGBufferFormat(GBufferType::VISIBILITY), nodeOccluderPixel.Get());
             }
-            // 実行時の SM6 シェーダーと従来の SM5 CSO は、同じグラフィックス PSO で共有できない。
-            if (compile(L"shader/hlsl/GPUDrivenOpaqueVS.hlsl", "vs_6_5", visibilityVS) &&
+            // The material VM uses fwidth in compute (SM 6.6), even with descriptor tables.
+            // On older devices, leave both triangle-ID PSOs unset: Prepare and
+            // GenerateGBuffer then use the existing packed visibility producer/consumer pair.
+            D3D12_FEATURE_DATA_SHADER_MODEL resolveModel{D3D_SHADER_MODEL_6_6};
+            const bool canResolveTriangles =
+                SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &resolveModel, sizeof(resolveModel))) &&
+                resolveModel.HighestShaderModel >= D3D_SHADER_MODEL_6_6;
+            if (canResolveTriangles &&
+                compile(L"shader/hlsl/GPUDrivenOpaqueVS.hlsl", "vs_6_5", visibilityVS) &&
                 compile(L"shader/hlsl/GPUDrivenVisibilityPS.hlsl", "ps_6_5", ps) &&
-                compile(L"shader/hlsl/GPUDrivenVisibilityResolveCS.hlsl", "cs_6_5", cs))
+                compile(L"shader/hlsl/GPUDrivenVisibilityResolveCS.hlsl", "cs_6_6", cs))
             {
                 auto p = pipeline;
                 p.NumRenderTargets = 1;

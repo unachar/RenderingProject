@@ -104,16 +104,22 @@ def main():
             "-I"+os.getenv("VULKAN_INCLUDE","/usr/include"),"-I"+str(ROOT/"source"),"-I"+tmp,
             ROOT/"tools/visibility_payload_reuse_vulkan.cpp","-l:libvulkan.so.1","-o","check")
         run("./check")
-        # In the real SM6.6 bindless path the DXC wrapper promotes the target.
-        # The pre-existing table-only cs_6_5 target rejects MaterialGraphVMOps
-        # fwidth in a compute stage; exercise the same table bindings at 6.6.
+        # The host selects SM6.6 for the triangle-ID resolve independent of binding mode.
         for aa,bindless in product((0,1),repeat=2):
             run(dxc,"-T","cs_6_6","-E","main","-HV","2021","-I",INC,"-WX","-O3","-Ges",
                 "-DGEOMETRIC_SPECULAR_AA="+str(aa),"-DRP_BINDLESS="+str(bindless),
                 "-DRP_TEXTURE_HEAP_BASE=0",SHADER,"-Fo","prod.dxil","-Fc","prod.ll")
-            count = t36_loads((wd/"prod.ll").read_text())
+            asm = (wd/"prod.ll").read_text()
+            assert "DerivCoarseX" in asm and "DerivCoarseY" in asm, "Material mask lost its footprint"
+            assert ("@dx.op.createHandleFromHeap" in asm) == bool(bindless)
+            count = t36_loads(asm)
             assert count==1, f"Expected only the quad gather loop to load t36, got {count} load sites"
             print(f"cs_6_6 AA={aa} bindless={bindless}: {count} t36 Texture.Load sites (gather only)")
+        # The packed pair is built at the project's default SM6.0, so does not
+        # require compute derivatives. It remains the fallback below SM6.6.
+        for file,target in (("VisibilityPS.hlsl","ps_6_0"),("GBufferFromVisibilityCS.hlsl","cs_6_0")):
+            run(dxc,"-T",target,"-E","main","-HV","2021","-I",INC,"-WX","-O3","-Ges",INC/file,
+                "-Fo","packed.dxil")
 
 
 if __name__ == "__main__":
