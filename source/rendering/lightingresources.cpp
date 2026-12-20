@@ -361,97 +361,90 @@ namespace
         g_DirectionalShadowMode = 0.0f;
         g_CurrentShadowPassIndex = 0;
 
-        // シャドウ付きライトの予算は先着順で消費されるため、
-        // 「平行光源 → カメラに近いローカルライト」の順に並べ替えてから処理する。
-        // （以前はEntity順だったため、遠くのライトが予算を使い切り、近くのライトの影が消えることがあった）
-        static vector<pair<float, EntityID>> orderedLights;
-        orderedLights.clear();
+        const bool needsRasterShadowMaps = Raytracing::NeedsRasterShadowMaps();
+        const bool requestedVirtual = RendererSettings::GetShadowMapMethod() == ShadowMapMethod::VirtualShadowMap;
+        const UINT requestedBudget =
+            min(static_cast<UINT>(RendererSettings::GetShadowLightBudget()), RendererState::g_kMAX_SHADOW_LIGHTS);
+        // Only the first directional, first local and first K shadow casters survive the old full sort.
+        // Keep exactly that sorted prefix (K <= 8), with the same distance/range and entity-ID tie break.
+        using Rank = pair<float, EntityID>;
+        std::array<Rank, RendererState::g_kMAX_SHADOW_LIGHTS> candidates;
+        UINT candidateCount = 0;
+        EntityID firstDirectional = g_kINVALID_ENTITY;
+        Rank firstLocal{0.0f, g_kINVALID_ENTITY};
+        const XMFLOAT3 cameraPosition = GetActiveCameraPosition();
+        const EntityID shotCamera = Camera::GetCameraEntity();
+        for (EntityID entity : World::GetView<LightComponent, TransformComponent>())
         {
-            const XMFLOAT3 cameraPosition = GetActiveCameraPosition();
-            const EntityID shotCamera = Camera::GetCameraEntity();
-            for (EntityID entity : World::GetView<LightComponent, TransformComponent>())
+            const auto& light = ComponentManager::GetComponentUnchecked<LightComponent>(entity);
+            if (!light.IsActiveForCamera(shotCamera) || light.Type == LightType::Capsule ||
+                light.RenderMode != LightRenderMode::Physical)
             {
-                const auto& light = ComponentManager::GetComponentUnchecked<LightComponent>(entity);
-                if (!light.IsActiveForCamera(shotCamera) || light.Type == LightType::Capsule ||
-                    light.RenderMode != LightRenderMode::Physical)
+                continue;
+            }
+            const bool directional = light.Type == LightType::Directional;
+            Rank rank{-1.0f, entity};
+            bool shadow = needsRasterShadowMaps && light.CastShadow;
+            if (directional)
+            {
+                if (firstDirectional == g_kINVALID_ENTITY || entity < firstDirectional)
                 {
-                    continue;
+                    firstDirectional = entity;
                 }
+            }
+            else
+            {
                 const auto& position = ComponentManager::GetComponentUnchecked<TransformComponent>(entity).Position;
                 const float dx = position.x - cameraPosition.x;
                 const float dy = position.y - cameraPosition.y;
                 const float dz = position.z - cameraPosition.z;
                 float key = dx * dx + dy * dy + dz * dz;
-                if (light.Type == LightType::Directional)
+                if (light.Range > 0.0f && key > light.Range * light.Range)
                 {
-                    key = -1.0f;
+                    key += 1.0e12f;
                 }
-                else if (light.Range > 0.0f && key > light.Range * light.Range)
+                // A malformed NaN position has no sortable distance; rank it with infinitely distant lights.
+                rank.first = key >= 0.0f ? key : std::numeric_limits<float>::infinity();
+                if (firstLocal.second == g_kINVALID_ENTITY || rank < firstLocal)
                 {
-                    key += 1.0e12f; // 範囲外のライトは後回し
+                    firstLocal = rank;
                 }
-                orderedLights.emplace_back(key, entity);
-            }
-            sort(orderedLights.begin(), orderedLights.end());
-        }
-        const bool needsRasterShadowMaps = Raytracing::NeedsRasterShadowMaps();
-        const bool requestedVirtual = RendererSettings::GetShadowMapMethod() == ShadowMapMethod::VirtualShadowMap;
-        const UINT requestedBudget =
-            min(static_cast<UINT>(RendererSettings::GetShadowLightBudget()), RendererState::g_kMAX_SHADOW_LIGHTS);
-        std::array<EntityID, RendererState::g_kMAX_SHADOW_LIGHTS> candidates{};
-        UINT candidateCount = 0;
-        bool hasDirectionalCandidate = false;
-        for (const auto& ordered : orderedLights)
-        {
-            const EntityID entity = ordered.second;
-            const auto& light = ComponentManager::GetComponentUnchecked<LightComponent>(entity);
-            const auto& transform = ComponentManager::GetComponentUnchecked<TransformComponent>(entity);
-
-            if (!g_CachedAnyLight.HasLight)
-            {
-                g_CachedAnyLight.Component = light;
-                g_CachedAnyLight.Position = transform.Position;
-                g_CachedAnyLight.HasLight = true;
-            }
-            if (light.Type != LightType::Directional && !g_CachedShadowLight.HasLight)
-            {
-                g_CachedShadowLight.Component = light;
-                g_CachedShadowLight.Position = transform.Position;
-                g_CachedShadowLight.HasLight = true;
-            }
-            // ラスタの影が必要な場合も、寄与しないローカルライトのマップは省略する。
-            bool skipShadowMap = false;
-            if (needsRasterShadowMaps && light.CastShadow && light.Type != LightType::Directional)
-            {
-                skipShadowMap = RenderCulling::LightWeight(transform.Position, LightInfluenceRadius(light), false) <= 0.0f;
-                if (skipShadowMap)
+                // Count every culled shadow caster, even after the shadow budget is full.
+                if (shadow && RenderCulling::LightWeight(position, LightInfluenceRadius(light), false) <= 0.0f)
                 {
                     ++RenderCulling::MutableStats().ShadowMapsSkipped;
+                    shadow = false;
                 }
             }
-            if (needsRasterShadowMaps && light.CastShadow && !skipShadowMap && candidateCount < requestedBudget)
+            if (!shadow || requestedBudget == 0 ||
+                (candidateCount == requestedBudget && !(rank < candidates[candidateCount - 1])))
             {
-                candidates[candidateCount++] = entity;
-                hasDirectionalCandidate = hasDirectionalCandidate || light.Type == LightType::Directional;
+                continue;
             }
-            if (light.Type == LightType::Directional && !g_CachedDirectionalLight.HasLight)
+            if (candidateCount < requestedBudget)
             {
-                g_CachedDirectionalLight.Component = light;
-                g_CachedDirectionalLight.Position = transform.Position;
-                g_CachedDirectionalLight.HasLight = true;
+                ++candidateCount;
             }
+            UINT slot = candidateCount - 1;
+            while (slot > 0 && rank < candidates[slot - 1])
+            {
+                candidates[slot] = candidates[slot - 1];
+                --slot;
+            }
+            candidates[slot] = rank;
         }
-        if (!g_CachedShadowLight.HasLight)
+        const auto readLight = [](EntityID entity) {
+            return RuntimeLightState{ComponentManager::GetComponentUnchecked<LightComponent>(entity),
+                                     ComponentManager::GetComponentUnchecked<TransformComponent>(entity).Position, true};
+        };
+        if (firstDirectional != g_kINVALID_ENTITY)
         {
-            if (g_CachedDirectionalLight.HasLight)
-            {
-                g_CachedShadowLight = g_CachedDirectionalLight;
-            }
-            else
-            {
-                g_CachedShadowLight = g_CachedAnyLight;
-            }
+            g_CachedDirectionalLight = readLight(firstDirectional);
         }
+        g_CachedShadowLight = firstLocal.second != g_kINVALID_ENTITY ? readLight(firstLocal.second)
+                                                                    : g_CachedDirectionalLight;
+        g_CachedAnyLight = g_CachedDirectionalLight.HasLight ? g_CachedDirectionalLight : g_CachedShadowLight;
+        const bool hasDirectionalCandidate = candidateCount != 0 && candidates[0].first < 0.0f;
 
         // Reconfigure before assigning projection indices or marking any VSM pages valid.
         if (configureTargets)
@@ -485,7 +478,7 @@ namespace
         std::optional<ShadowFocusBounds> shadowFocus;
         for (UINT i = 0; i < candidateCount && g_ShadowLightCount < shadowLightBudget; ++i)
         {
-            const EntityID entity = candidates[i];
+            const EntityID entity = candidates[i].second;
             const auto& light = ComponentManager::GetComponentUnchecked<LightComponent>(entity);
             const auto& transform = ComponentManager::GetComponentUnchecked<TransformComponent>(entity);
             const RuntimeLightState shadowLight{light, transform.Position, true};
