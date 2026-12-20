@@ -224,9 +224,29 @@ float3 LensFlare(float2 uv)
 }
 
 // 視差の異なる 3 層の落下する筋。シーンが照らされている場所ほど明るい。
+// Cumulative area (in units of the total integral) of a squared triangular streak.
+// Filtering the area, instead of clamping to a minimum width, preserves its energy.
+float RainStreakCdf(float x)
+{
+    float tail = saturate(1.0f - abs(x));
+    tail = 0.5f * tail * tail * tail;
+    return x < 0.0f ? tail : 1.0f - tail;
+}
+float RainStreakCoverage(float x, float radius, float pixelWidth)
+{
+    if (pixelWidth < 0.01f * radius)
+    {
+        float value = saturate(1.0f - abs(x) / radius);
+        return value * value;
+    }
+    float2 edges = (x + float2(-0.5f, 0.5f) * pixelWidth) / radius;
+    float area = RainStreakCdf(edges.y) - RainStreakCdf(edges.x);
+    return saturate(area * ((2.0f / 3.0f) * radius / pixelWidth));
+}
+
 float RainLayer(float2 uv, float scale, float speed, float slant, float seed)
 {
-    float2 p = float2(uv.x * scale + uv.y * slant * scale, uv.y * scale * 0.12f - Time * speed);
+    float2 p = float2((uv.x - (uv.y - 0.5f) * slant) * scale, uv.y * scale * 0.12f - Time * speed);
     float2 cell = floor(p);
     float2 local = frac(p);
     float random = Hash21(cell + seed);
@@ -234,18 +254,23 @@ float RainLayer(float2 uv, float scale, float speed, float slant, float seed)
     {
         return 0.0f;
     }
-    float x = abs(local.x - frac(0.2f + random * 1.6f));
-    float streak = saturate(1.0f - x * scale * 0.9f);
-    float y = frac(local.y + random * 7.0f);
-    float lengthMask = smoothstep(0.0f, 0.15f, y) * smoothstep(0.75f, 0.35f, y);
-    return streak * streak * lengthMask;
+    float x = local.x - (0.2f + random * 1.6f);
+    // Project one square pixel onto the streak normal (variance-matched box).
+    float width = (scale / DestinationSize.y) * sqrt(1.0f + slant * slant);
+    float streak = RainStreakCoverage(x, 1.0f / (scale * 0.9f), width);
+    // Each tip stays inside its own hashed cell; it now fades on both sides of a row change.
+    float y = local.y - random * 0.5f;
+    float lengthMask = smoothstep(0.0f, 0.15f, y) * (1.0f - smoothstep(0.35f, 0.75f, y));
+    return streak * lengthMask;
 }
 
 float SnowLayer(float2 uv, float scale, float speed, float seed, float aspect)
 {
     float2 p = float2(uv.x * aspect, uv.y) * scale;
     p.y -= Time * speed;
-    p.x += sin(Time * 0.7f + p.y * 0.8f + seed) * 0.35f + Time * WindX * 0.5f;
+    // A change in wind bends the paths about view centre. It must not translate
+    // every flake by the new wind multiplied by the entire scene uptime.
+    p.x += sin(Time * 0.7f + p.y * 0.8f + seed) * 0.35f - (uv.y - 0.5f) * scale * WindX * 0.35f;
     float2 cell = floor(p);
     float2 local = frac(p) - 0.5f;
     float random = Hash21(cell + seed);
@@ -255,7 +280,12 @@ float SnowLayer(float2 uv, float scale, float speed, float seed, float aspect)
     }
     float2 center = (float2(Hash21(cell + 3.1f + seed), Hash21(cell + 7.7f + seed)) - 0.5f) * 0.6f;
     float radius = 0.06f + random * 0.08f;
-    return smoothstep(radius, radius * 0.4f, length(local - center));
+    // Broaden subpixel flakes and reduce amplitude by the matching area ratio.
+    float pixelWidth = scale / DestinationSize.y;
+    float radiusSq = radius * radius;
+    float filteredSq = radiusSq + 0.60f * pixelWidth * pixelWidth;
+    float distanceRatio = length(local - center) * rsqrt(filteredSq);
+    return (1.0f - smoothstep(0.4f, 1.0f, distanceRatio)) * (radiusSq / filteredSq);
 }
 
 // =============================================================================================
