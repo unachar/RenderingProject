@@ -46,33 +46,39 @@ void main(uint3 groupId : SV_GroupID, uint3 groupThread : SV_GroupThreadID)
     SunDepth[uint3(id.xy, 0)] = 0;
     [loop] for (uint slice = 0; slice < slices; ++slice)
     {
-        float upper = min(column.y, CloudSunGrid.w - dy * slice);
-        float lower = max(column.x, CloudSunGrid.w - dy * (slice + 1));
-        // 薄い独立層を一つの格子の中でも飛び越さない。重なりは各層の消散係数を足す。
-        [loop] for (uint index = 0; index < layerCount; ++index)
+        // 空の列や消散が飽和した列でも、前回の影が残らないよう全境界を上書きする。
+        [branch] if (layerCount != 0)
         {
-            CloudLayerParameters layer = GetCloudLayer(index);
-            float lo = max(lower, layer.Layer.x);
-            float hi = min(upper, layer.Layer.y);
-            if (hi > lo && layer.Layer.z > 0 && layer.Layer.w > 0)
+            float upper = min(column.y, CloudSunGrid.w - dy * slice);
+            float lower = max(column.x, CloudSunGrid.w - dy * (slice + 1));
+            // 薄い独立層を一つの格子の中でも飛び越さない。重なりは各層の消散係数を足す。
+            const uint overlappingLayers = upper > lower ? layerCount : 0;
+            [loop] for (uint index = 0; index < overlappingLayers; ++index)
             {
-                // A single height slice can span many cloud features at sunset.
-                float bins = clamp(distancePerHeight * 0.25, 1.0, 6.0);
-                float previous = lo;
-                [loop] for (uint j = 0; j < (uint)ceil(bins); ++j)
+                CloudLayerParameters layer = GetCloudLayer(index);
+                float lo = max(lower, layer.Layer.x);
+                float hi = min(upper, layer.Layer.y);
+                if (hi > lo && layer.Layer.z > 0 && layer.Layer.w > 0)
                 {
-                    float next = lerp(lo, hi, min((j + 1) / bins, 1.0));
-                    float y = (previous + next) * 0.5;
-                    float2 xz = base + (y - CloudSunGrid.z) * CloudSunLight.xy;
-                    float rho = CloudRaymarchLayerDensity(float3(xz.x, y, xz.y), layer, index);
-                    tau += rho * (next - previous) * distancePerHeight * CloudShape.w;
-                    previous = next;
+                    // A single height slice can span many cloud features at sunset.
+                    float bins = clamp(distancePerHeight * 0.25, 1.0, 6.0);
+                    float previous = lo;
+                    [loop] for (uint j = 0; j < (uint)ceil(bins); ++j)
+                    {
+                        float next = lerp(lo, hi, min((j + 1) / bins, 1.0));
+                        float y = (previous + next) * 0.5;
+                        float2 xz = base + (y - CloudSunGrid.z) * CloudSunLight.xy;
+                        float rho = CloudRaymarchLayerDensity(float3(xz.x, y, xz.y), layer, index);
+                        tau += rho * (next - previous) * distancePerHeight * CloudShape.w;
+                        previous = next;
+                    }
                 }
             }
+            // 次の区間の上端は今の下端以下。領域を抜けたら下方の積分値は変わらない。
+            if (tau >= 256.0 || lower <= column.x)
+                layerCount = 0;
+            tau = min(tau, 256.0);
         }
-        // 消散は非負。保存上限に達した列の残りは密度を読まず、全境界を同じ上限値で埋める。
-        if (tau >= 256.0)
-            layerCount = 0;
-        SunDepth[uint3(id.xy, slice + 1)] = min(tau, 256.0);
+        SunDepth[uint3(id.xy, slice + 1)] = tau;
     }
 }
