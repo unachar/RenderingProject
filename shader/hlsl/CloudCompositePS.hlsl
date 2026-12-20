@@ -42,7 +42,7 @@ float3 CloudGapScattering(float3 eye, float3 ray, float cloudDistance, float opa
     };
     int2 jitterCell = int2(floor(uv * CloudExtent.xy)) & 3;
     float spatialJitter = clamp(bayer4x4[jitterCell.y * 4 + jitterCell.x] - 0.03125f, 0.03125f, 0.96875f);
-    float offset = lerp(0.5f, spatialJitter, CloudLighting.w);
+    float jitter = lerp(0.5f, spatialJitter, CloudLighting.w);
     float viewT = 1.0f;
     float illuminated = 0.0f;
     float sigma = max(AtmosphereParams1.y, 0.0f);
@@ -53,6 +53,9 @@ float3 CloudGapScattering(float3 eye, float3 ray, float cloudDistance, float opa
         {
             break;
         }
+        // Mirror each pair so a Bayer cell does not bias the whole ray toward one side of a shaft.
+        // Center the unpaired last stratum when the authoring budget yields an odd count.
+        float offset = ((i & 1) != 0) ? 1.0f - jitter : (i + 1 == count ? 0.5f : jitter);
         float3 samplePos = eye + ray * (start + ((float)i + offset) * stepLength);
         float visibility = CloudShaftTraceVisibility(path, samplePos, ((float)i + offset) / (float)count);
         float density = AtmosphereDensityCommon(eye + ray * (start + ((float)i + 0.5f) * stepLength));
