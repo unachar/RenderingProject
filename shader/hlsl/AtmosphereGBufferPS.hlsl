@@ -463,16 +463,6 @@ float3 RayMarchAtmosphereViewFixed(float3 worldPos, float2 pixel, Texture2DArray
     float transmittance = 1.0f;
     float3 result = float3(0.0f, 0.0f, 0.0f);
 
-    float3 sun = SafeNormalizeCommon(SkySunDirection.xyz, float3(0, 1, 0));
-    CloudShaftPath path = PrepareCloudShaftPath(cameraPos, cameraPos + viewDir * viewDistance, sun, stepCount);
-    float cachedShadowVisibility[5];
-    [unroll] for (int cacheIndex = 0; cacheIndex < 5; ++cacheIndex)
-    {
-        cachedShadowVisibility[cacheIndex] = 1.0f;
-    }
-
-    float legacyShadowVisibility = 1.0f;
-
     // 保持するのは 1 灯だけ。太陽が未指定なら、リストの先頭が平行光源のときだけ使う。
     int phaseIndex = -1;
     float3 directionalResponse = 0.0f;
@@ -493,6 +483,16 @@ float3 RayMarchAtmosphereViewFixed(float3 worldPos, float2 pixel, Texture2DArray
         directionalResponse = DirectionalPhaseResponse(viewToCamera, LightDirection, LightExtra, LightColor);
     }
 
+    // LightFlags.z とボリューム一覧は同じ enableVolumetrics から作る（上限5灯）。
+    // 太陽を含まない一覧や旧式の単一ライトでは雲影を読まない。積分のステップ数は変えない。
+    bool traceCloudSun = cloudShafts && count > 0 && phaseIndex == skySunIndex;
+    CloudShaftPath path = (CloudShaftPath)0;
+    [branch] if (traceCloudSun)
+    {
+        float3 sun = SafeNormalizeCommon(SkySunDirection.xyz, float3(0, 1, 0));
+        path = PrepareCloudShaftPath(cameraPos, cameraPos + viewDir * viewDistance, sun, stepCount);
+    }
+
     [loop] for (int stepIndex = 0; stepIndex < stepCount; ++stepIndex)
     {
         float stepLength = stride * saturate(steps - stepIndex);
@@ -503,14 +503,9 @@ float3 RayMarchAtmosphereViewFixed(float3 worldPos, float2 pixel, Texture2DArray
         float3 stepScatter = float3(0.0f, 0.0f, 0.0f);
         float sampleDensity = AtmosphereDensityCommon(samplePos) * rangeFade;
 
-        // 適応 10〜16 ステップに絞っているため、各ステップで影を直接評価して 2 ステップ単位の段差をなくす。
-        bool updateShadow = true;
-        // 雲の遮光は太陽 1 つだけなのでライトのループの外で評価する。格子内は毎ステップ格子を読む。
         float cloudSunVisibility = 1.0f;
-        [branch] if (cloudShafts)
-        {
+        [branch] if (traceCloudSun)
             cloudSunVisibility = CloudShaftTraceVisibility(path, samplePos, sampleDistance / viewDistance);
-        }
 
         [loop] for (int instanceIndex = 0; instanceIndex < count; ++instanceIndex)
         {
@@ -531,30 +526,24 @@ float3 RayMarchAtmosphereViewFixed(float3 worldPos, float2 pixel, Texture2DArray
             ResolveSingleLightCommon(samplePos, LightDirections[lightIndex], LightPositionTypes[lightIndex],
                                      LightExtras[lightIndex], singleDir, singleAttenuation, singleVolume);
 
-            if (updateShadow)
-            {
-                bool hasShadow = SceneLightCastsShadowCommon(lightIndex, LightShadowData[lightIndex].x >= -0.5f);
-                bool directionalMultiLevel = LightShadowData[lightIndex].w < 0.0f;
-
-                float4 perLightShadowParams = float4(LightShadowData[lightIndex].y, LightShadowData[lightIndex].z,
-                                                     LightShadowData[lightIndex].w, 1.0f);
-
-                // キャッシュはボリュームライトの並び順（instanceIndex < 5）で持つ。ライト番号は 160 まであり得る。
-                cachedShadowVisibility[instanceIndex] = ComputeAtmosphereShadow(
-                    samplePos, singleDir, LightPositionTypes[lightIndex], LightViewProjections[lightIndex],
-                    perLightShadowParams, LightShadowData[lightIndex].x, hasShadow, directionalMultiLevel, shadowMap,
-                    shadowSampler);
-            }
-
-            float visibility = cachedShadowVisibility[instanceIndex];
-            if (cloudShafts && lightIndex == skySunIndex)
+            // 範囲外の点光源・スポットは散乱にも寄与しない。影マップや DXR を先に引かない。
+            [branch] if (lightIndex != phaseIndex && !(singleAttenuation > 0.0f))
+                continue;
+            bool hasShadow = SceneLightCastsShadowCommon(lightIndex, LightShadowData[lightIndex].x >= -0.5f);
+            bool directionalMultiLevel = LightShadowData[lightIndex].w < 0.0f;
+            float4 perLightShadowParams = float4(LightShadowData[lightIndex].y, LightShadowData[lightIndex].z,
+                                                 LightShadowData[lightIndex].w, 1.0f);
+            float visibility = ComputeAtmosphereShadow(samplePos, singleDir, LightPositionTypes[lightIndex],
+                                                      LightViewProjections[lightIndex], perLightShadowParams,
+                                                      LightShadowData[lightIndex].x, hasShadow, directionalMultiLevel,
+                                                      shadowMap, shadowSampler);
+            if (traceCloudSun && lightIndex == skySunIndex)
                 visibility *= cloudSunVisibility;
-            // 影の更新後に判定。減衰が 0 なら通常光と光芒（減衰の平方根）の両方が 0。
             [branch] if (lightIndex == phaseIndex)
             {
                 stepScatter += directionalResponse * sampleDensity * visibility;
             }
-            else if (singleAttenuation > 0.0f)
+            else
             {
                 stepScatter +=
                     EvaluateAtmosphereLight(viewToCamera, sampleDensity, singleDir, singleAttenuation, singleVolume,
@@ -570,21 +559,15 @@ float3 RayMarchAtmosphereViewFixed(float3 worldPos, float2 pixel, Texture2DArray
             ResolveSingleLightCommon(samplePos, LightDirection, LightPositionType, LightExtra, singleDir,
                                      singleAttenuation, singleVolume);
 
-            if (updateShadow)
+            [branch] if (phaseIndex >= 0 || singleAttenuation > 0.0f)
             {
-                legacyShadowVisibility =
-                    ComputeAtmosphereShadow(samplePos, singleDir, LightPositionType, lightViewProjection,
-                                            shadowMapParams, 0.0f, true, false, shadowMap, shadowSampler);
-            }
-
-            [branch] if (phaseIndex >= 0)
-            {
-                stepScatter += directionalResponse * sampleDensity * legacyShadowVisibility;
-            }
-            else if (singleAttenuation > 0.0f)
-            {
-                stepScatter += EvaluateAtmosphereLight(viewToCamera, sampleDensity, singleDir, singleAttenuation,
-                                                       singleVolume, LightColor, LightPositionType, legacyShadowVisibility);
+                float visibility = ComputeAtmosphereShadow(samplePos, singleDir, LightPositionType, lightViewProjection,
+                                                          shadowMapParams, 0.0f, true, false, shadowMap, shadowSampler);
+                [branch] if (phaseIndex >= 0)
+                    stepScatter += directionalResponse * sampleDensity * visibility;
+                else
+                    stepScatter += EvaluateAtmosphereLight(viewToCamera, sampleDensity, singleDir, singleAttenuation,
+                                                           singleVolume, LightColor, LightPositionType, visibility);
             }
         }
 
