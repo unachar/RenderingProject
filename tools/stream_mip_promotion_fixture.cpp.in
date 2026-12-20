@@ -1,0 +1,220 @@
+// CPU doubles for the generated test. Library copy routines and promotion loop are inserted by the runner.
+#include <algorithm>
+#include <array>
+#include <cassert>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <optional>
+#include <random>
+#include <utility>
+#include <vector>
+using namespace std;
+using UINT=unsigned; using UINT64=uint64_t; using SIZE_T=size_t; using BYTE=unsigned char; using HRESULT=int;
+#define _In_
+#define _In_range_(a,b)
+#define _In_reads_(a)
+#define __uuidof(x) 0
+#define FAILED(x) ((x)<0)
+constexpr int D3D12_RESOURCE_DIMENSION_BUFFER=1;
+constexpr uint64_t D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT=65536;
+constexpr int D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE=1, D3D12_RESOURCE_STATE_COPY_DEST=2;
+constexpr int D3D12_TILE_RANGE_FLAG_NONE=0, D3D12_TILE_MAPPING_FLAG_NONE=0;
+using D3D12_TILE_RANGE_FLAGS=int;
+struct D3D12_TILED_RESOURCE_COORDINATE {UINT Subresource;};
+struct D3D12_TILE_REGION_SIZE {UINT NumTiles;};
+struct D3D12_RESOURCE_DESC {
+    int Dimension=2; UINT64 Width=1; UINT Height=1, block=1, unit=4;
+    bool operator==(const D3D12_RESOURCE_DESC&) const =default;
+};
+struct Foot {UINT Width,Height,Depth,RowPitch;};
+struct D3D12_PLACED_SUBRESOURCE_FOOTPRINT {UINT64 Offset; Foot Footprint;};
+struct D3D12_SUBRESOURCE_DATA {const void* pData; intptr_t RowPitch,SlicePitch;};
+struct D3D12_MEMCPY_DEST {void* pData; size_t RowPitch,SlicePitch;};
+struct Counts {unsigned footprints=0,getDevices=0,releases=0,scratch=0,frees=0; } cnt;
+int* GetProcessHeap() { return nullptr; }
+void* HeapAlloc(int*,int,size_t n) {++cnt.scratch; return malloc(n);}
+void HeapFree(int*,int,void* p) {++cnt.frees; free(p);}
+struct Shape {
+    UINT w,h,rows,rowBytes,pitch; UINT64 total;
+    Shape(D3D12_RESOURCE_DESC d, UINT mip) {
+        w=max(1u,UINT(d.Width)>>mip); h=max(1u,d.Height>>mip);
+        rows=(h+d.block-1)/d.block; rowBytes=((w+d.block-1)/d.block)*d.unit;
+        pitch=(rowBytes+255)&~255u; total=UINT64(pitch)*(rows-1)+rowBytes;
+    }
+};
+struct ID3D12Device {
+    void GetCopyableFootprints(const D3D12_RESOURCE_DESC* d,UINT mip,UINT n,UINT64 base,
+                    D3D12_PLACED_SUBRESOURCE_FOOTPRINT* f,UINT* rows,UINT64* rowBytes,UINT64* total) {
+        assert(n==1 && base==0); ++cnt.footprints; Shape s(*d,mip);
+        if(f) *f={base,{s.w,s.h,1,s.pitch}};
+        if(rows) *rows=s.rows;
+        if(rowBytes) *rowBytes=s.rowBytes;
+        *total=s.total;
+    }
+    void Release(){++cnt.releases;}
+} fakeDevice;
+struct ID3D12Resource {
+    D3D12_RESOURCE_DESC desc; int id=0; bool failMap=false; vector<BYTE> buf;
+    auto GetDesc() const {return desc;}
+    void GetDevice(int,void** dev){++cnt.getDevices; *dev=&fakeDevice;}
+    HRESULT Map(int,void*,void** p){if(failMap)return -1; *p=buf.data();return 0;}
+    void Unmap(int,void*){}
+};
+template<class T> struct Ptr {
+    shared_ptr<T> p;
+    T* Get()const{return p.get();}
+    T* operator->()const{return Get();}
+    explicit operator bool()const{return bool(p);}
+};
+struct CD3DX12_TEXTURE_COPY_LOCATION {
+    ID3D12Resource* res; UINT mip{}; D3D12_PLACED_SUBRESOURCE_FOOTPRINT layout{};
+    CD3DX12_TEXTURE_COPY_LOCATION(ID3D12Resource* r, UINT m):res(r),mip(m){}
+    CD3DX12_TEXTURE_COPY_LOCATION(ID3D12Resource* r, D3D12_PLACED_SUBRESOURCE_FOOTPRINT f):res(r),layout(f){}
+};
+struct CD3DX12_BOX {CD3DX12_BOX(UINT,UINT){}};
+struct CD3DX12_RESOURCE_BARRIER {
+    int id,from,to; static auto Transition(ID3D12Resource* r,int a,int b){return CD3DX12_RESOURCE_BARRIER{r->id,a,b};}
+};
+using Event=array<uint64_t,3>; vector<Event> events;
+struct ID3D12GraphicsCommandList {
+    void ResourceBarrier(UINT n,CD3DX12_RESOURCE_BARRIER* b){assert(n==1&&b->from!=b->to);events.push_back({4,UINT(b->id),UINT(b->to)});}
+    void CopyBufferRegion(ID3D12Resource*,UINT,ID3D12Resource*,UINT64,UINT){abort();}
+    void CopyTextureRegion(CD3DX12_TEXTURE_COPY_LOCATION* dst,UINT x,UINT y,UINT z,
+                           CD3DX12_TEXTURE_COPY_LOCATION* src,void* box) {
+        Shape s(dst->res->desc,dst->mip); const auto f=src->layout;
+        assert(x==0 && y==0 && z==0 && !box && f.Offset==0 && f.Footprint.Width==s.w &&
+            f.Footprint.Height==s.h && f.Footprint.Depth==1 && f.Footprint.RowPitch==s.pitch);
+        events.push_back({5,UINT(dst->res->id),dst->mip});
+    }
+} list;
+// INSERT_HELPERS
+struct Mip {vector<BYTE> Pixels; intptr_t RowPitch{},SlicePitch{}; UINT TileCount{};};
+struct State {size_t ordinal{};vector<Mip> Mips;vector<Ptr<int>> TileHeaps;UINT MostDetailedResidentMip{};UINT64 ResidentBytes=65536;bool demand{};};
+struct Texture {Ptr<ID3D12Resource> Resource; int SrvIndex{};shared_ptr<State> Streaming;};
+struct Upload {Ptr<ID3D12Resource> Resource;UINT64 Size,Fence;};
+struct Options {bool Enabled;UINT UploadMiBPerFrame;};struct Stats {UINT64 TextureBytes,TextureBudget;};
+vector<Upload> g_StreamingUploads;
+namespace GpuMemoryBudget {bool pressure;bool UnderPressure(){return pressure;}}
+struct Case {int id; UINT mip; bool streaming,demand,pixels;UINT tiles; int fail; D3D12_RESOURCE_DESC desc;};
+vector<Case> cases;
+size_t acquireIndex;
+Ptr<ID3D12Resource> AcquireUploadBuffer(ID3D12Device* dev,UINT64 size){
+    assert(dev==&fakeDevice); const auto& c=cases.at(acquireIndex);
+    events.push_back({1,UINT(c.id),size}); if(c.fail==1)return {};
+    auto r=make_shared<ID3D12Resource>();r->desc.Dimension=1; r->desc.Width=size-(c.fail==5);r->failMap=c.fail==4;
+    r->buf.assign(size_t(size),0xcd);return {r};
+}
+Ptr<int> CreateTextureTileHeap(ID3D12Device* dev,UINT tiles){
+    assert(dev==&fakeDevice);const auto& c=cases.at(acquireIndex);events.push_back({2,UINT(c.id),tiles});
+    if(c.fail==2)return {};return {make_shared<int>(c.id)};
+}
+namespace GraphicsDevice {
+    struct Queue {
+        void UpdateTileMappings(ID3D12Resource* r,UINT n,D3D12_TILED_RESOURCE_COORDINATE* c,
+               D3D12_TILE_REGION_SIZE* rg,int* heap,UINT nr,int* flag,UINT* off,const UINT* tiles,int flags){
+            assert(n==1&&nr==1&&*flag==0&&*off==0&&flags==0&&*tiles==rg->NumTiles&&*heap==r->id);
+            events.push_back({3,UINT(r->id),c->Subresource});
+        }
+    } q;
+    auto* GetCommandQueue(){return &q;}
+}
+void CreateShaderResourceView(ID3D12Resource* r,D3D12_RESOURCE_DESC d,int srv,UINT mip){
+    assert(r->desc==d && srv==1000+r->id);events.push_back({6,UINT(r->id),mip});
+}
+// Set an observer at the resource associated with a query; there is one query per attempted candidate.
+struct TextureList : vector<pair<int,Texture>> {};
+void run(TextureList& m_Textures, size_t first, Options options, Stats& stats) {
+    auto firstPromotion=m_Textures.begin()+first;
+    const auto wantsDetail=[&](const State& state) {
+        // Lookup here, independently of whether a byte-only or full layout query is used.
+        acquireIndex=state.ordinal;
+        return state.demand && state.MostDetailedResidentMip!=0;
+    };
+    auto* commandList=&list; auto* device=&fakeDevice;
+    auto ensureIdle=[] {const auto& c=cases.at(acquireIndex);events.push_back({7,UINT(c.id),0});return c.fail!=3;};
+// INSERT_PROMOTION
+}
+unsigned nframes, recorded, totalAttempts, queried, actualScratch, actualGetDevice;
+void check(size_t first, Options opt, Stats st, vector<UINT64> sizes, bool pressure){
+    Stats expected=st; TextureList textures; vector<Event> ref; optional<size_t> chosen; unsigned attempts=0;
+    events.clear(); cnt={}; g_StreamingUploads.clear();GpuMemoryBudget::pressure=pressure;
+    UINT64 inflight=0; for(auto size:sizes){g_StreamingUploads.push_back({{},size,13});inflight+=size;}
+    const UINT64 limit=UINT64(clamp(opt.UploadMiBPerFrame,1u,64u))<<20;
+    for(size_t i=0;i<cases.size();++i) {
+        const auto& c=cases[i]; Shape shape(c.desc,c.mip); auto r=make_shared<ID3D12Resource>();r->id=c.id;r->desc=c.desc;
+        Texture t{{r},1000+c.id,{}};
+        if(c.streaming) {
+            auto s=make_shared<State>();s->Mips.resize(c.mip+1);s->TileHeaps.resize(c.mip+1);s->ordinal=i;
+            s->demand=c.demand;s->MostDetailedResidentMip=c.mip+1;auto& m=s->Mips.back();
+            m.RowPitch=shape.rowBytes+3; m.SlicePitch=m.RowPitch*shape.rows;m.TileCount=c.tiles;
+            if(c.pixels){m.Pixels.resize(m.SlicePitch); for(size_t k=0;k<m.Pixels.size();++k)m.Pixels[k]=BYTE(k*7+c.id);}
+            t.Streaming=s;
+        }
+        textures.emplace_back(c.id,move(t));
+        if(chosen || i<first || inflight>=limit || (opt.Enabled && (pressure||st.TextureBytes>=st.TextureBudget))
+           || !c.streaming || !c.demand || !c.pixels || !c.tiles)continue;
+        const auto bytes=uint64_t(c.tiles)*65536;
+        if(opt.Enabled && bytes>st.TextureBudget-st.TextureBytes)continue;
+        ++attempts;
+        if(inflight && shape.total>limit-inflight)continue;
+        ref.push_back({1,UINT(c.id),shape.total});ref.push_back({2,UINT(c.id),c.tiles});
+        if(c.fail==1||c.fail==2)continue;
+        ref.push_back({7,UINT(c.id),0});if(c.fail==3)continue;
+        chosen=i;expected.TextureBytes+=bytes;
+        ref.push_back({3,UINT(c.id),c.mip});ref.push_back({4,UINT(c.id),2});
+        if(!c.fail)ref.push_back({5,UINT(c.id),c.mip});
+        ref.push_back({4,UINT(c.id),1});ref.push_back({6,UINT(c.id),c.mip});
+    }
+    run(textures,first,opt,st);
+    assert(events==ref && st.TextureBytes==expected.TextureBytes && st.TextureBudget==expected.TextureBudget);
+    assert(g_StreamingUploads.size()==sizes.size()+bool(chosen));
+    for(size_t j=0;j<sizes.size();++j)assert(g_StreamingUploads[j].Size==sizes[j]&&g_StreamingUploads[j].Fence==13);
+    for(size_t j=0;j<cases.size();++j) {
+        auto& c=cases[j]; if(!c.streaming)continue;
+        const auto& s=*textures[j].second.Streaming;assert(s.MostDetailedResidentMip==c.mip+(chosen!=j));
+        assert(s.ResidentBytes==65536+(chosen==j?uint64_t(c.tiles)*65536:0));
+        assert(bool(s.TileHeaps[c.mip])==(chosen==j));if(chosen!=j)continue;
+        auto& u=g_StreamingUploads.back(); Shape shape(c.desc,c.mip);assert(u.Size==shape.total && !u.Fence);
+        vector<BYTE> expectedContents(size_t(shape.total),0xcd);
+        const auto& m=s.Mips[c.mip];
+        if(!c.fail) for(UINT y=0;y<shape.rows;++y)
+            memcpy(expectedContents.data()+y*shape.pitch,m.Pixels.data()+y*m.RowPitch,shape.rowBytes);
+        assert(u.Resource->buf==expectedContents);
+    }
+    ++nframes;recorded+=chosen.has_value();totalAttempts+=attempts;queried+=cnt.footprints;
+    assert(cnt.frees==cnt.scratch && cnt.releases==cnt.getDevices);
+    actualScratch+=cnt.scratch;actualGetDevice+=cnt.getDevices;
+}
+int main() {
+    mt19937 rng(91532);constexpr UINT64 mb=1<<20;
+    D3D12_RESOURCE_DESC standard{2,47,35,1,4};
+    for(int fail=0;fail<=5;++fail){
+        cases={{9,0,true,true,true,1,fail,standard},{4,0,true,true,true,2,0,standard}};
+        check(0,{true,1},{mb,2*mb},{4},false);
+    }
+    cases={{7,0,true,true,true,4,0,{2,2048,543,1,4}}, {3,0,true,true,true,1,0,standard}};
+    check(0,{true,0},{0,64*mb},{},false); // oversize permitted only for first upload
+    check(0,{true,1},{0,64*mb},{1},false);
+    check(0,{true,1},{0,64*mb},{mb},false);
+    check(0,{true,1},{0,64*mb},{mb-Shape(standard,0).total},false); // exact remaining bytes
+    for(unsigned frame=0;frame<3200;++frame){
+        cases.clear(); const size_t n=rng()%16;
+        for(size_t i=0;i<n;++i){
+            UINT block=(rng()%3)?1:4,unit=block==4?8u<<(rng()%2):1u<<(rng()%4);
+            cases.push_back({int(i*3+7),UINT(rng()%5),rng()%5!=0,rng()%4!=0,rng()%6!=0,UINT(rng()%8),
+                             int(rng()%6), {2,1+rng()%127,UINT(1+rng()%139),block,unit}});
+        }
+        const size_t first=n?rng()%(n+1):0;
+        const UINT64 limit=UINT64(1+rng()%4)*mb;
+        check(first,{rng()%4!=0,UINT(limit/mb)},{mb,mb+UINT64(rng()%9)*65536},
+              {limit*UINT64(rng()%5)/4,UINT64(rng()%256)},rng()%8==0);
+    }
+    printf("%u frames, %u footprint-gated candidates, %u recorded promotions, footprints %u -> %u, "
+           "resource GetDevice calls %u -> %u, upload-layout allocations %u -> %u\n",nframes,totalAttempts,recorded,
+           totalAttempts+recorded,queried,totalAttempts+recorded,actualGetDevice,recorded,actualScratch);
+    fflush(stdout); assert(queried==totalAttempts && !actualGetDevice && !actualScratch && recorded>100);
+}

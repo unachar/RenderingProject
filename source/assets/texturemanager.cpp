@@ -2290,7 +2290,14 @@ void TextureManager::UpdateStreaming(ID3D12GraphicsCommandList* commandList)
         {
             continue;
         }
-        const UINT64 uploadSize = GetRequiredIntermediateSize(texture.Resource.Get(), mip, 1);
+        // The single-mip bandwidth check and copy use the same subresource at offset zero.
+        // Keep its footprint on the stack instead of asking D3DX12 to allocate and query it again.
+        const auto desc = texture.Resource->GetDesc();
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
+        UINT rows = 0;
+        UINT64 rowBytes = 0;
+        UINT64 uploadSize = 0;
+        device->GetCopyableFootprints(&desc, mip, 1, 0, &footprint, &rows, &rowBytes, &uploadSize);
         if (uploadsInFlight != 0 && uploadsInFlight + uploadSize > uploadLimit)
         {
             continue;
@@ -2314,7 +2321,8 @@ void TextureManager::UpdateStreaming(ID3D12GraphicsCommandList* commandList)
         auto toCopy = CD3DX12_RESOURCE_BARRIER::Transition(
             texture.Resource.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
         commandList->ResourceBarrier(1, &toCopy);
-        UpdateSubresources(commandList, texture.Resource.Get(), upload.Get(), 0, mip, 1, &subresource);
+        UpdateSubresources(commandList, texture.Resource.Get(), upload.Get(), mip, 1, uploadSize,
+                           &footprint, &rows, &rowBytes, &subresource);
         auto toShader = CD3DX12_RESOURCE_BARRIER::Transition(texture.Resource.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
                                                              D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
         commandList->ResourceBarrier(1, &toShader);
@@ -2322,7 +2330,7 @@ void TextureManager::UpdateStreaming(ID3D12GraphicsCommandList* commandList)
         state->MostDetailedResidentMip = mip;
         state->ResidentBytes += bytes;
         stats.TextureBytes += bytes;
-        CreateShaderResourceView(texture.Resource.Get(), texture.Resource->GetDesc(), texture.SrvIndex, mip);
+        CreateShaderResourceView(texture.Resource.Get(), desc, texture.SrvIndex, mip);
         g_StreamingUploads.push_back({move(upload), uploadSize, 0});
         break;
     }
