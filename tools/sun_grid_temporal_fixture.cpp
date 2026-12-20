@@ -278,19 +278,19 @@ void run(Harness& h, VkPipeline writer,VkPipeline probe,U set,bool moveEye,bool 
                           column.Rms(),column.peak,confidence.Rms(),confidence.peak,mixedSnaps,widthChanges,closure.peak);
     if(studyStatic)study.Report(set);
 }
+struct DispatchState {
+    SunVolumeLayout layout{};decltype(g_SunVolumeMotions) motions{};
+    bool complete{};U phase{};
+    void Swap(){std::swap(layout,g_SunVolumeLayout);std::swap(motions,g_SunVolumeMotions);
+                std::swap(complete,g_SunVolumeComplete);std::swap(phase,g_SunVolumeUpdatePhase);}
+};
 // Fixed world receivers, with static and moving density. The camera straddles the old
 // rounding boundary on one or both axes; compare real cached draws with the
 // original nearest-lattice policy. The two endpoint layouts may each be valid.
 void jitter(Harness& h,VkPipeline writer,VkPipeline probe,U set,bool moving,Buffer& params,Buffer& results){
     const U n=set?129:128,g=(n+7)/8;
     const float texel=228.f/n;
-    struct State {
-        SunVolumeLayout layout{};decltype(g_SunVolumeMotions) motions{};
-        bool complete{};U phase{};
-        void Swap(){std::swap(layout,g_SunVolumeLayout);std::swap(motions,g_SunVolumeMotions);
-                    std::swap(complete,g_SunVolumeComplete);
-                    std::swap(phase,g_SunVolumeUpdatePhase);}
-    } legacyState;
+    DispatchState legacyState;
     Constants m{};m.Quality.w=2;m.Trace={2000,0,1,1};m.Shape.w=.12f;
     m.Layer={20,38,.55f,1};m.AdditionalLayers[0].Layer={43,58,.45f,.7f};
     g_Settings.ShadowResolution=int(n);g_Settings.ShadowSlices=8;
@@ -360,6 +360,139 @@ void jitter(Harness& h,VkPipeline writer,VkPipeline probe,U set,bool moving,Buff
     Require(std::abs(newPhysical.Rms()-oldPhysical.Rms())<.0002 && newPhysical.peak==oldPhysical.peak,
             "jitter static reference changed");
 }
+// Fixed receivers; only camera altitude oscillates above the cloud stack.
+// Compare against the exact unheld world-x/z/width layout at the same density.
+void heightJitter(Harness& h,VkPipeline writer,VkPipeline probe,U set,bool moving,Buffer& params,Buffer& results){
+    const U n=set?129:128,g=(n+7)/8;
+    Constants m{};m.Quality.w=2;m.Trace={2000,0,1,1};m.Shape.w=.12f;
+    m.Layer={20,38,.55f,1};m.AdditionalLayers[0].Layer={43,58,.45f,.7f};
+    g_Settings.ShadowResolution=int(n);g_Settings.ShadowSlices=8;
+    g_SunVolumeLayout={};g_SunVolumeComplete=false;g_SunVolumeUpdatePhase=0;
+    direction=set?XMFLOAT3{.972f,.12f,-.195f}:XMFLOAT3{.55f,1,-.31f};
+    const XMFLOAT4 receivers=set?XMFLOAT4{303.14f,58,-61.73f,0}:XMFLOAT4{.37f,4,-.61f,0};
+    Stats oldPop,newPop,oldError,newError,jitterPop,jitterDifference;
+    U oldGroups=0,newGroups=0,oldFull=0,newFull=0;
+    std::vector<XMFLOAT4> lastOld,lastNew;
+    SunConstants lastLegacy{};
+    DispatchState legacyState;
+    for(U f=0;f<32;++f){
+        const bool step=f==16 || f==31;
+        // Keep the frames adjacent to the two deliberate crossings at their
+        // unperturbed endpoints to compare the SAME real (not suppressed) jump.
+        float wobble=f!=15 && f!=31 && f%2 ? .004f:0.f;
+        eye={receivers.x,60.f+(f>=16 && f<31?.12f:0.f)+wobble,receivers.z};
+        float drift=moving?float(f)*(set?1.f/30.f:.32f):0.f;
+        XMFLOAT4 wind{drift,-.38f*drift,-.6f*drift,.73f*drift};
+        m.Wind={wind.x,wind.y,0,0};m.AdditionalLayers[0].Wind={wind.z,wind.w,0,0};
+        SunConstants current=PrepareSunVolume(m),legacy=current;
+        legacy.Light.z=6.f*std::abs(20.f-eye.y);
+        const float texel=legacy.Light.z/n;
+        legacy.Grid.x=std::round((eye.x+(20.f-58.f)*legacy.Light.x)/texel)*texel;
+        legacy.Grid.y=std::round((eye.z+(20.f-58.f)*legacy.Light.y)/texel)*texel;
+        const bool oldChanged=!f || !sameStudyLayout(lastLegacy,legacy);
+        ID3D12GraphicsCommandList cmd{};DispatchSunVolume(&cmd,0,m,current);
+        // Record both command paths at unchanged dispatch budget. Legacy
+        // indexes/phases come from the real dispatcher, never hand-simulated.
+        ID3D12GraphicsCommandList oldCmd{};
+        legacyState.Swap();DispatchSunVolume(&oldCmd,0,m,legacy);legacyState.Swap();
+        Require(!oldChanged || oldCmd.stride==1,"canonical grid was not refreshed");
+        Require(std::abs(current.Light.z-legacy.Light.z)<=texel/32 &&
+                std::abs(current.Grid.x-legacy.Grid.x)<=texel/32 &&
+                std::abs(current.Grid.y-legacy.Grid.y)<=texel/32,"unbounded height-jitter layout");
+        if(moving || !f || step)Require(sameStudyLayout(legacy,current),"genuine height/wind move delayed");
+        if(moving)Require(cmd.blocks==oldCmd.blocks && cmd.phase==oldCmd.phase,"moving update cadence changed");
+        auto draw=[&](const SunConstants& s,U slot,const ID3D12GraphicsCommandList& dispatch){
+            *params.As<Params>()=Params{s.Grid,s.Light,s.Sampling,wind,m.Layer,m.AdditionalLayers[0].Layer,
+                                         receivers,{dispatch.stride,dispatch.phase,slot,g},{f,set,0,0}};
+            if(dispatch.blocks)h.Dispatch({{writer,dispatch.blocks}});
+            h.Dispatch({{probe,Lanes/64}});
+            return std::vector<XMFLOAT4>(results.As<XMFLOAT4>(),results.As<XMFLOAT4>()+Lanes);
+        };
+        auto was=draw(legacy,1,oldCmd),now=draw(current,0,cmd);
+        oldGroups+=oldCmd.blocks;newGroups+=cmd.blocks;oldFull+=oldCmd.stride==1;newFull+=cmd.stride==1;
+        for(U i=0;i<Lanes;++i){
+            Require(was[i].y==now[i].y,"height jitter oracle moved");
+            if(moving)Require(was[i].x==now[i].x,"moving density held across a resize");
+            oldError.Add(was[i].x-was[i].y);newError.Add(now[i].x-now[i].y);
+            if(!f)continue;
+            oldPop.Add(was[i].x-lastOld[i].x);newPop.Add(now[i].x-lastNew[i].x);
+            if(!step){
+                jitterPop.Add(now[i].x-lastNew[i].x);
+                jitterDifference.Add(was[i].x-lastOld[i].x);
+            }
+        }
+        lastOld=std::move(was);lastNew=std::move(now);lastLegacy=legacy;
+    }
+    std::printf("height jitter N%u wind=%u: full %u -> %u, groups %u -> %u; micro-pop RMS/peak "
+                "%.7f/%.7f -> %.7f/%.7f (%zu); all-step peak %.7f -> %.7f; analytic RMS/peak "
+                "%.7f/%.7f -> %.7f/%.7f\n",n,moving,oldFull,newFull,oldGroups,newGroups,
+                jitterDifference.Rms(),jitterDifference.peak,jitterPop.Rms(),jitterPop.peak,jitterPop.n,
+                oldPop.peak,newPop.peak,oldError.Rms(),oldError.peak,newError.Rms(),newError.peak);
+    if(!moving){
+        Require(oldFull>=28 && newFull==3 && newGroups<oldGroups && jitterDifference.peak>0 && jitterPop.peak==0,
+                "micro-height stability/cost regression");
+        Require(newPop.peak<=oldPop.peak && newError.peak<=oldError.peak &&
+                newError.Rms()<=oldError.Rms()+.0001,"height-jitter analytic/true-step regression");
+    }
+}
+// Exercise the production history check with a layout that meets BOTH spatial
+// bounds. Each invalidation must override it. Also check a slow continuous climb.
+void heightRelease(){
+    g_SimulationBound=false;
+    for(U mode=0;mode<18;++mode){
+        Constants m{};m.Quality.w=2;m.Trace={2000,0,1,1};m.Shape.w=.12f;
+        m.Layer={20,38,.55f,1};m.AdditionalLayers[0].Layer={43,58,.45f,.7f};
+        g_Settings.ShadowResolution=128;g_Settings.ShadowSlices=8;
+        g_SunVolumeComplete=false;g_SunVolumeUpdatePhase=0;
+        g_SimulationBound=mode==6 || mode==7;
+        direction={0,1,0};eye={3.9f,60,-2.9f};
+        auto frame=[&](U stride){
+            auto s=PrepareSunVolume(m);ID3D12GraphicsCommandList c{};DispatchSunVolume(&c,0,m,s);
+            Require(c.stride==stride,"unexpected height release work");return s;
+        };
+        auto cold=frame(1);eye.y+=.004f;
+        Require(sameStudyLayout(cold,frame(0)),"micro height hold not exercised");
+        switch(mode){
+        case 0:m.Wind.y+=.01f;break;
+        case 1:m.AdditionalLayers[0].Wind.z+=.01f;break;
+        case 2:m.Evolution.x+=.01f;break;
+        case 3:g_SunVolumeMotions[2].Wind[0].x+=.01f;break;
+        case 4:++g_GeneratedSeed;break;
+        case 5:++g_AppliedCustomNoise;break;
+        case 6:++snapshot.Version;break;
+        case 7:++g_SimulationHistoryRevision;break;
+        case 8:m.Shape.x+=.01f;break;
+        case 9:m.AdditionalLayers[0].Shape.x+=.01f;break;
+        case 10:++g_Settings.ShadowSlices;break;
+        case 11:++g_Settings.ShadowResolution;break;
+        case 12:direction.x+=.02f;break;
+        case 13:eye.y+=1;break;
+        case 14:eye.z+=10;break;
+        case 15:g_SunVolumeComplete=false;break;
+        case 16:--m.Layer.x;break;
+        case 17:++m.AdditionalLayers[0].Layer.y;break;
+        }
+        auto released=frame(1);
+        Require(released.Light.z==6.f*std::abs(m.Layer.x-eye.y),"retained a width over a release");
+        frame(0);
+    }
+    // Enough one-millimetre-per-frame height changes must escape the initial
+    // width; never allow the window to drift up and out of contact with the eye.
+    g_SimulationBound=false;g_Settings.ShadowResolution=129;g_Settings.ShadowSlices=8;
+    g_SunVolumeComplete=false;g_SunVolumeUpdatePhase=0;direction={0,1,0};
+    Constants m{};m.Quality.w=1;m.Layer={20,58,.55f,1};m.Trace={2000,0,1,1};m.Shape.w=.12f;
+    U full=0,skipped=0;
+    for(U f=0;f<100;++f){
+        eye={0,60.f+float(f)*.001f,0};
+        auto s=PrepareSunVolume(m);ID3D12GraphicsCommandList c{};DispatchSunVolume(&c,0,m,s);
+        float exact=6*(eye.y-20);
+        Require(std::abs(s.Light.z-exact)<=exact/(129*32),"slow ascent drifted from the requested footprint");
+        Require(c.stride<=1 && !c.phase,"static height sequence partially updated");
+        full+=c.stride==1;skipped+=c.stride==0;
+    }
+    Require(full>1 && skipped>full,"unbounded or ineffective slow-height restraint");
+    std::printf("18 micro-height release paths; 100-frame slow ascent: %u full, %u retained.\n",full,skipped);
+}
 // Cache history must never lock a previous lattice across a true move, density
 // restart or invalidation. Test Prepare and Dispatch together, not a mirrored policy.
 void release(){
@@ -408,7 +541,7 @@ void release(){
 }
 int main(){
     try{
-        release();
+        release();heightRelease();
         Harness h;h.Init();Buffer params,cache,stamps,results;
         h.Alloc(params,sizeof(Params));h.Alloc(cache,Slots*129*129*9*sizeof(U));h.Alloc(stamps,Slots*129*129*sizeof(U));
         h.Alloc(results,2*Lanes*sizeof(XMFLOAT4));h.Bind(0,params);h.Bind(1,cache);h.Bind(2,stamps);h.Bind(3,results);
@@ -416,5 +549,6 @@ int main(){
         for(U set:{0u,1u,2u})for(bool eyeMotion:{false,true})for(bool windMotion:{false,true})
             run(h,writer,probe,set,eyeMotion,windMotion,params,cache,stamps,results);
         for(U set:{0u,1u}) for(bool moving:{false,true}) jitter(h,writer,probe,set,moving,params,results);
+        for(U set:{0u,2u}) for(bool moving:{false,true}) heightJitter(h,writer,probe,set,moving,params,results);
     }catch(const std::exception& e){std::fprintf(stderr,"%s\n",e.what());return 1;}
 }

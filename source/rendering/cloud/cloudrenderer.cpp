@@ -900,6 +900,7 @@ namespace
     }
 
     SunVolumeMotion MakeSunVolumeMotion(const Constants& medium);
+    bool CanRetainSunFootprint(const Constants& medium, const SunConstants& retained);
 
     // 雲底でカメラの影を中心にした太陽方向の格子。
     SunConstants PrepareSunVolume(const Constants& medium)
@@ -975,6 +976,26 @@ namespace
         sun.Light = {slopeX, slopeZ, width, g_Settings.SunOpticalDepthScale};
         sun.Sampling.x = resolution;
         sun.Sampling.y = static_cast<float>(g_Settings.ShadowSlices);
+        // Above/below the stack, even a tiny height oscillation changes width and
+        // defeats centre-only hysteresis. Bound displacement against the layout
+        // actually written, not the last camera sample (no accumulated drift).
+        if (g_SunVolumeComplete && width != prior.Light.z && prior.Sampling.x == resolution)
+        {
+            const float tolerance = (std::min)(width, prior.Light.z) / (32.0f * resolution);
+            if (std::abs(width - prior.Light.z) <= tolerance &&
+                std::abs(sun.Grid.x - prior.Grid.x) <= tolerance &&
+                std::abs(sun.Grid.y - prior.Grid.y) <= tolerance)
+            {
+                // For u=x/(w+2|x|), |du/dx|<=1/w and |du/dw|<=1/(8w).
+                // At ANY receiver the retained address shifts <=9/256 texel per axis.
+                SunConstants retained = sun;
+                retained.Grid.x = prior.Grid.x;
+                retained.Grid.y = prior.Grid.y;
+                retained.Light.z = prior.Light.z;
+                if (CanRetainSunFootprint(medium, retained))
+                    return retained;
+            }
+        }
         return sun;
     }
 
@@ -1019,6 +1040,22 @@ namespace
             }
         }
         return motion;
+    }
+
+    bool CanRetainSunFootprint(const Constants& medium, const SunConstants& retained)
+    {
+        // Refuse density/seed, simulation, resource, projection or sampling changes,
+        // even if the candidate centre/width would fit. All stripes must be current.
+        const SunVolumeLayout layout = MakeSunVolumeLayout(medium, retained);
+        if (memcmp(&layout, &g_SunVolumeLayout, sizeof(layout)) != 0)
+            return false;
+        const SunVolumeMotion motion = MakeSunVolumeMotion(medium);
+        for (const auto& stripe : g_SunVolumeMotions)
+        {
+            if (memcmp(&motion, &stripe, sizeof(motion)) != 0)
+                return false;
+        }
+        return true;
     }
 
     void DispatchSunVolume(ID3D12GraphicsCommandList* commands, UINT index, const Constants& medium,
