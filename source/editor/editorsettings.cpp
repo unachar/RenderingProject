@@ -1919,6 +1919,7 @@ bool ImGuiManager::PersistentSettings(ostream* output, const string& key, const 
     field("cloud.ShaftSteps", cloud.ShaftSteps, 16, 192);
     field("cloud.SunOpticalDepthScale", cloud.SunOpticalDepthScale, 0.25f, 4);
     field("cloud.MultipleScattering", cloud.MultipleScattering, 0, 0.85f);
+    field("cloud.RenderMode", cloud.RenderMode, 0, 1);
     field("cloud.ShapeSource", cloud.ShapeSource, 0, 1);
     field("cloud.TileSimulation", cloud.TileSimulation, 0, 1);
     field("cloud.SimulationFilter", cloud.SimulationFilter, 0, 1);
@@ -2450,6 +2451,8 @@ bool ImGuiManager::LoadProjectSettings()
         ApplyEnvironmentRenderingOverrides();
         return false;
     }
+    // Missing in older files: a reload must not inherit an experimental mode from the last file.
+    CloudRenderer::GetSettings().RenderMode = CloudRenderMode::Raymarch;
     LocalHeightFog::Clear();
     float resolutionScale = RenderConfiguration::GetResolutionScale();
     string line;

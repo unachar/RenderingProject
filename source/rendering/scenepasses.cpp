@@ -28,6 +28,14 @@
 #include "gpumemorybudget.h"
 #include "mekakure.h"
 #include "persistentpsocache.h"
+#include "camera.h"
+#include "projectmanager.h"
+#include "gpudriven/gpudrivenvalidation.h"
+#include "rendering/field/fieldpreviewdepth.h"
+#include "rendering/field/fieldpreviewresourcesd3d12.h"
+
+#include <cstring>
+#include <memory>
 
 namespace
 {
@@ -36,6 +44,10 @@ namespace
     ComPtr<ID3D12DescriptorHeap> g_StationaryShadowDsv, g_StationaryShadowSrv;
     ComPtr<ID3D12RootSignature> g_ShadowCopyRoot;
     ComPtr<ID3D12PipelineState> g_ShadowCopyPso;
+    namespace FieldDraw = UnifiedField::FieldPreviewDrawD3D12;
+    namespace FieldPreview = UnifiedField::FieldPreviewResourcesD3D12;
+    namespace FieldDepth = UnifiedField::FieldPreviewDepth;
+    std::unique_ptr<FieldPreview::Owner> g_FieldSpherePreview;
 } // 名前空間
 
 void ScenePasses::ReleaseStaticShadowCache()
@@ -844,6 +856,119 @@ bool ScenePasses::BuildOcclusionHierarchyAndBeginPhaseTwo()
     return OcclusionCulling::GetPhase() == 2u;
 }
 
+void ScenePasses::TryFieldSpherePreview()
+{
+    static const bool requested = ReadEnvironmentFlagOnce("DX12_UNIFIED_FIELD_SPHERE_PREVIEW");
+    if (!requested || ProjectManager::IsPlaying() || GPUDrivenValidation::IsGpuValidationRun() ||
+        !m_Device || !m_CommandList || !m_DsvHeap)
+        return;
+    const EntityID camera = Camera::GetCameraEntity();
+    if (camera == g_kINVALID_ENTITY || !ComponentManager::HasComponent<CameraComponent>(camera) ||
+        ComponentManager::GetComponentUnchecked<CameraComponent>(camera).IsOrthographic)
+        return;
+
+    static_assert(g_kGEOMETRY_GBUFFER_COUNT == FieldDraw::TargetCount);
+    FieldDraw::BorrowedFrame frame{};
+    frame.developerEnabled = true;
+    frame.device = m_Device.Get();
+    frame.list = m_CommandList.Get();
+    frame.viewport = m_Viewport;
+    frame.scissor = m_ScissorRect;
+    for (UINT i = 0; i < FieldDraw::TargetCount; ++i)
+    {
+        if (!m_GBufferTargets[i] || m_kDeferredRtvFormats[i] != FieldDraw::TargetFormats[i])
+            return;
+        frame.targets[i].resource = m_GBufferTargets[i].Get();
+        frame.targets[i].handle = m_GBufferRtvHandles[i];
+        frame.targets[i].view.Format = m_kDeferredRtvFormats[i];
+        frame.targets[i].view.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+    }
+    frame.depth.resource = m_UseLowResDepth ? m_LowResDepthBuffer.Get() : m_DepthStencilBuffer.Get();
+    frame.depth.handle = m_UseLowResDepth
+        ? static_cast<D3D12_CPU_DESCRIPTOR_HANDLE>(m_LowResDsvHandle)
+        : m_DsvHeap->GetCPUDescriptorHandleForHeapStart();
+    frame.depth.view.Format = FieldDraw::DepthFormat;
+    frame.depth.view.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
+    if (!frame.depth.resource)
+        return;
+
+    XMMATRIX view, projection;
+    Camera::GetCameraMatrices(camera, view, projection);
+    const auto rowMatrix = [](FXMMATRIX matrix) {
+        XMFLOAT4X4 rows;
+        XMStoreFloat4x4(&rows, matrix);
+        FieldDepth::Matrix out{};
+        static_assert(sizeof(out) == sizeof(rows));
+        std::memcpy(out.data(), &rows, sizeof(out));
+        return out;
+    };
+    constexpr FieldPreview::Sphere sphere{0.0f, 1.25f, 5.0f, 1.0f, 1u};
+    constexpr FieldDepth::Limits limits{96.0, 128.0, 1.015625, 0.015625};
+    float allowance = 0.0f;
+    if (!FieldDepth::ProjectionAllowance(rowMatrix(view), rowMatrix(projection),
+                                          {sphere.x, sphere.y, sphere.z}, sphere.radius, limits, allowance))
+        return;
+
+    FieldDraw::Constants constants{};
+    const auto store = [](float (&dst)[16], FXMMATRIX matrix) {
+        XMFLOAT4X4 transposed;
+        XMStoreFloat4x4(&transposed, XMMatrixTranspose(matrix));
+        static_assert(sizeof(dst) == sizeof(transposed));
+        std::memcpy(dst, &transposed, sizeof(dst));
+    };
+    store(constants.view, view);
+    store(constants.projection, projection);
+    store(constants.inverseViewProjection, XMMatrixInverse(nullptr, view * projection));
+    constants.viewport[0] = frame.viewport.TopLeftX;
+    constants.viewport[1] = frame.viewport.TopLeftY;
+    constants.viewport[2] = frame.viewport.Width;
+    constants.viewport[3] = frame.viewport.Height;
+    constants.albedoDepthError[0] = 0.24f; // Diagnostic material, not an authored scene asset.
+    constants.albedoDepthError[1] = 0.43f;
+    constants.albedoDepthError[2] = 0.72f;
+    constants.albedoDepthError[3] = allowance;
+    constants.materialAO[1] = 0.55f;
+    constants.materialAO[2] = 0.04f;
+    constants.materialAO[3] = 1.0f;
+    constants.emissionAndRange[3] = static_cast<float>(limits.maxRayParameter);
+    constants.shadow[0] = 0.45f;
+    constants.shadow[1] = 0.06f;
+    constants.shadow[2] = 1.0f;
+    constants.sphereTolerance[0] = static_cast<float>(limits.maxBracketWidth);
+    constants.sphereTolerance[1] = static_cast<float>(limits.rayOriginMagnitude);
+    constants.sphereTolerance[2] = static_cast<float>(limits.directionComponent);
+    constants.sphereProgram[1] = 1u;
+    if (!g_FieldSpherePreview)
+    {
+        try
+        {
+            g_FieldSpherePreview = std::make_unique<FieldPreview::Owner>();
+        }
+        catch (...)
+        {
+            return;
+        }
+    }
+    if (g_FieldSpherePreview->Initialize(true))
+        (void)g_FieldSpherePreview->Record(frame, constants, sphere);
+}
+
+void ScenePasses::ReleaseFieldSpherePreview(bool gpuDrained)
+{
+    if (!g_FieldSpherePreview)
+        return;
+    if (g_FieldSpherePreview->ShutdownAfterGpuIdle(gpuDrained))
+        g_FieldSpherePreview.reset();
+    else
+    {
+        // The existing queue drain did not prove completion. In this
+        // developer-only failure keep the tiny allocation alive rather
+        // than free objects that a submitted command list could still read.
+        WriteGraphicsLog("Field Preview: GPU drain was not confirmed; keeping debug resources alive.\n");
+        (void)g_FieldSpherePreview.release();
+    }
+}
+
 void ScenePasses::EndScenePass()
 {
     if (!GetRenderTarget(RenderTargetType::Scene))
@@ -910,6 +1035,7 @@ void ScenePasses::EndScenePass()
             {
                 m_DepthStencilState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
             }
+            TryFieldSpherePreview();
             m_IsDeferredGeometryPass = false;
             m_IsSceneColorForwardPass = false;
             return;
@@ -947,6 +1073,7 @@ void ScenePasses::EndScenePass()
         }
 
         m_CommandList->ResourceBarrier(barrierCount, barriers);
+        TryFieldSpherePreview();
         m_IsDeferredGeometryPass = false;
         m_IsSceneColorForwardPass = false;
         return;

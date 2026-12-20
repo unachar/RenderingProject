@@ -1,6 +1,7 @@
 #include "pch.h"
 #include "proceduralstudio.h"
 #include "noise.h"
+#include "../rendering/field/terrainhydraulic.h"
 #include <algorithm>
 #include <charconv>
 #include <cmath>
@@ -968,102 +969,14 @@ namespace ProcStudio
             {
                 return;
             }
-            const float toCell = 1.0f / (std::max)(cell, 1e-5f);
-            for (auto& h : heights)
-            {
-                h *= toCell;
-            }
-            const auto at = [&](int x, int z) -> float& {
-                return heights[static_cast<size_t>(z) * width + x];
-            };
-            const size_t droplets =
-                static_cast<size_t>(static_cast<double>(t.HydraulicDensity) * width * depth);
+            const size_t droplets = static_cast<size_t>(static_cast<double>(t.HydraulicDensity) * width * depth);
             const int lifetime = std::clamp(static_cast<int>(30.0f * resolution / 128.0f), 16, 96);
-            const float inertia = Saturate(t.Inertia);
-            const float erosionRate = Saturate(t.ErosionRate);
-            const float depositionRate = Saturate(t.DepositionRate);
-            const float evaporation = Saturate(t.Evaporation);
-            constexpr float kGravity = 4.0f;
-            constexpr float kMinCapacity = 0.01f;
+            const TerrainHydraulic::Parameters<float> params{
+                Saturate(t.Inertia), Saturate(t.ErosionRate), Saturate(t.DepositionRate),
+                Saturate(t.Evaporation), t.SedimentCapacity};
             Random random{Hash(seed ^ 0xe7037ed1u)};
-            for (size_t droplet = 0; droplet < droplets; ++droplet)
-            {
-                float px = random.Next() * (width - 1.001f);
-                float pz = random.Next() * (depth - 1.001f);
-                float dirX = 0;
-                float dirZ = 0;
-                float speed = 1;
-                float water = 1;
-                float sediment = 0;
-                for (int step = 0; step < lifetime; ++step)
-                {
-                    const int cx = static_cast<int>(px);
-                    const int cz = static_cast<int>(pz);
-                    const float ox = px - cx;
-                    const float oz = pz - cz;
-                    const float h00 = at(cx, cz), h10 = at(cx + 1, cz);
-                    const float h01 = at(cx, cz + 1), h11 = at(cx + 1, cz + 1);
-                    const float gx = (h10 - h00) * (1 - oz) + (h11 - h01) * oz;
-                    const float gz = (h01 - h00) * (1 - ox) + (h11 - h10) * ox;
-                    const float height = Lerp(Lerp(h00, h10, ox), Lerp(h01, h11, ox), oz);
-                    dirX = dirX * inertia - gx * (1 - inertia);
-                    dirZ = dirZ * inertia - gz * (1 - inertia);
-                    const float length = std::sqrt(dirX * dirX + dirZ * dirZ);
-                    if (length < 1e-6f)
-                    {
-                        break;
-                    }
-                    dirX /= length;
-                    dirZ /= length;
-                    px += dirX;
-                    pz += dirZ;
-                    if (px < 0 || pz < 0 || px >= width - 1 || pz >= depth - 1)
-                    {
-                        break;
-                    }
-                    const int nx = static_cast<int>(px);
-                    const int nz = static_cast<int>(pz);
-                    const float nox = px - nx;
-                    const float noz = pz - nz;
-                    const float newHeight = Lerp(Lerp(at(nx, nz), at(nx + 1, nz), nox),
-                                                 Lerp(at(nx, nz + 1), at(nx + 1, nz + 1), nox), noz);
-                    const float deltaHeight = newHeight - height;
-                    const float capacity =
-                        (std::max)(-deltaHeight * speed * water * t.SedimentCapacity, kMinCapacity);
-                    const float w00 = (1 - ox) * (1 - oz), w10 = ox * (1 - oz), w01 = (1 - ox) * oz, w11 = ox * oz;
-                    if (sediment > capacity || deltaHeight > 0)
-                    {
-                        // 上り坂では窪みを埋め、容量超過分は落とす。
-                        const float deposit = deltaHeight > 0 ? (std::min)(deltaHeight, sediment)
-                                                              : (sediment - capacity) * depositionRate;
-                        sediment -= deposit;
-                        at(cx, cz) += deposit * w00;
-                        at(cx + 1, cz) += deposit * w10;
-                        at(cx, cz + 1) += deposit * w01;
-                        at(cx + 1, cz + 1) += deposit * w11;
-                    }
-                    else
-                    {
-                        // 下り坂の高低差以上は削らず、穴が開くのを防ぐ。
-                        const float erode = (std::min)((capacity - sediment) * erosionRate, -deltaHeight);
-                        at(cx, cz) -= erode * w00;
-                        at(cx + 1, cz) -= erode * w10;
-                        at(cx, cz + 1) -= erode * w01;
-                        at(cx + 1, cz + 1) -= erode * w11;
-                        sediment += erode;
-                    }
-                    speed = std::sqrt((std::max)(0.0f, speed * speed - deltaHeight * kGravity));
-                    water *= 1 - evaporation;
-                    if (water < 0.01f)
-                    {
-                        break;
-                    }
-                }
-            }
-            for (auto& h : heights)
-            {
-                h *= cell;
-            }
+            TerrainHydraulic::Run<false>(std::span<float>(heights), width, depth, cell, droplets, lifetime,
+                                         params, [&random] { return random.Next(); });
         }
 
         // 地形全体の高さ（ワールド単位）を (stepsX + 1) × (stepsZ + 1) の配列で返す。

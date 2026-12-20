@@ -21,11 +21,13 @@ class ScenePasses : protected RenderTargets
     static void EndEditorSceneOverlayPass();
     static void BeginScenePass();
     static void EndScenePass();
+    static void ReleaseFieldSpherePreview(bool gpuDrained);
     static bool BuildOcclusionHierarchyAndBeginPhaseTwo();
     static void RenderVelocityBuffer();
     static void EndVelocityBuffer();
 
   private:
+    static void TryFieldSpherePreview();
     static void BeginHdrTransparentPass(bool drawTransparentObjects, bool needRefractionCopy, bool needGlassRead);
     static void EndHdrTransparentPass(bool runMekakure, bool glassReadActive);
 };

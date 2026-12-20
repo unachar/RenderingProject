@@ -35,7 +35,10 @@ def test_cloud_altitude_ambient():
     assert "CloudSkyAmbientLut : register(t41, space1)" in common
     assert "const bool useWorldSky = groundSky.a > 0.5;" in common
     march = function(common, "CloudOutput MarchCloudRay(")
-    assert march.count("CloudSkyAtAltitude(") == 2
+    # The old march's two endpoints and the experimental mixture's one representative sample.
+    assert march.count("CloudSkyAtAltitude(") == 3
+    assert "intervalSkyStart = 0.5 * (CloudSkyAtAltitude(" in march
+    assert "intervalSkyEnd = 0.5 * (CloudSkyAtAltitude(" in march
     assert march.rindex("CloudSkyAtAltitude(") < march.index("[loop] while (sampleIndex < sampleCount)")
     assert "CloudUpperSkyMoments(sunDirection, skyRadiance, skyIrradianceOverPi)" in march
     for name in ("CloudRaymarchPS", "CloudPanoramaPS", "CloudCompositePS", "CloudResolvePS"):

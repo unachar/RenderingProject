@@ -1,5 +1,6 @@
 #include "pch.h"
 #include "projectmanager.h"
+#include "proceduralscene.h"
 #include "modelmanager.h"
 #include "world.h"
 #include "animator.h"
@@ -182,6 +183,8 @@ void ProjectManager::Play()
     {
         return;
     }
+    // ImGui can enter Play after the procedural tick but before drawing the scene.
+    ProceduralScene::SetPlanetPreviewEnabled(false);
     CaptureRuntimeState();
     s_Simulating = false;
     s_Ejected = false;

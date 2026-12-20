@@ -20,6 +20,11 @@ struct ID3D12CommandQueue;
 struct ID3D12GraphicsCommandList;
 struct ID3D12DescriptorHeap;
 
+namespace FieldSurface
+{
+    struct Mesh;
+}
+
 namespace Json
 {
     class Value;
@@ -373,6 +378,7 @@ class ImGuiManager
                               filesystem::path* outTarget);
     static void OpenAssetItem(const filesystem::path& path);
     static void PlaceAssetInScene(const filesystem::path& path, const ImVec2& sceneMouse);
+    static bool PlaceFieldMesh(const FieldSurface::Mesh& mesh, const char* name, const float* position);
     static bool GetAssetPlacementPosition(const ImVec2& sceneMouse, XMFLOAT3& position);
     static EntityID PlaceStaticModelInScene(const filesystem::path& path, const string& relative,
                                            const TransformComponent& transform, bool convert);
@@ -445,6 +451,7 @@ class ImGuiManager
     inline static double m_SceneNextHashTime = 0.0;
     inline static double m_SceneSettleUntil = 0.0;
     inline static uint64_t m_EditRevision = 0; // Undoに積まれる編集のたびに増える
+    inline static uint64_t m_FieldGraphSceneEpoch = 1; // Explicit cut; even a reload of the same path invalidates a drop.
     inline static uint64_t m_SceneSettleRevision = 0;
     inline static SceneAction m_PendingSceneAction = SceneAction::None;
     inline static filesystem::path m_PendingScenePath;

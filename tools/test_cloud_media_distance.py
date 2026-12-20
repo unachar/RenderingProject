@@ -22,7 +22,8 @@ static const float4 CloudTrace = float4(2000,0,1,1);
 static const float4 HeightFogParams4 = 0, HeightFogParams2 = float4(0,2000,0,0);
 static float4 PPCameraPos;
 static uint4 CloudQuality;
-static bool ortho;
+static bool ortho, gaussian;
+bool CloudUsesGaussian() { return gaussian; }
 static float scene;
 #define PPInvViewProjection 0
 bool CameraProjectionIsOrthographic(float m) { return ortho; }
@@ -124,9 +125,16 @@ def test_cloud_media_distance():
     # The 2% distance filter alone still admits taps from just beyond the cloud base.
     edge = ('straddling the base', (100.5,)*4, (.75,)*4, 2000, 0, CENTER, (101,)*4, True)
     cases.append((edge, 4, 0, 99.5, 0, False, 0))
+    # The dynamic Gaussian volume must clip to the real foreground pixel,
+    # even if a reduced neighbor was close enough for the old bilateral filter.
+    gaussian_first = len(cases)
+    cases.append((('Gaussian foreground', (108,)*4, (.1,)*4, 60, .25, CENTER, (110,)*4, False),
+                  4, 0, 109, 150, False, 0))
+    cases.append((('Gaussian foreground ortho', (108,)*4, (.1,)*4, 60, .25, CENTER, (110,)*4, False),
+                  4, 0, 109, 150, True, 0))
     for i, (case, size, _, scene, height, ortho, debug) in enumerate(cases):
         _, d, t, _, _, uv, g, fog = case
-        lines.append(f'scene={scene}; PPCameraPos=float4(0,{height},0,1); ortho={int(ortho)};')
+        lines.append(f'scene={scene}; PPCameraPos=float4(0,{height},0,1); ortho={int(ortho)}; gaussian={int(i>=gaussian_first)};')
         lines.append(f'CloudQuality=uint4(64,4,{debug},1);')
         lines.append(f'CloudExtent=float4({size},{size},2,2); reads=0;')
         lines.append(f'depths=float4{d}; transmittance=float4{t}; geometry=float4{g}; fog={int(fog)};')

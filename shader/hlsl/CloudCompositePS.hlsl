@@ -141,6 +141,15 @@ float4 main(PSInputPostProcess input) : SV_Target0
             return float4(0, 0, 0, 1);
         }
     }
+    // Low-resolution neighbors can contain volume behind a thin opaque
+    // silhouette. The opt-in analytic mode has bounded work and can use this
+    // pixel's exact depth instead of guessing an interval from a centroid.
+    [branch] if (CloudUsesGaussian() && CloudQuality.z == 0 && !background &&
+                 distance < CloudTrace.x && any(CloudExtent.xy != CloudExtent.zw))
+    {
+        const CloudOutput exact = MarchCloud(input.TexCoord, input.Position.xy, false);
+        return ApplyMediaInFrontOfCloud(exact.Color, input.TexCoord, min(exact.Depth.y, distance), background);
+    }
     float cloudDistance;
     float4 cloud = ReconstructCloud(input, distance, cloudDistance);
     return ApplyMediaInFrontOfCloud(cloud, input.TexCoord, cloudDistance, background);

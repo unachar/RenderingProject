@@ -290,6 +290,14 @@ CloudOutput MarchCloudRay(float3 origin, float3 ray, float sceneDistance, float2
     {
         return output;
     }
+    const bool gaussianMode = CloudUsesGaussian();
+    float2 gaussianIntegral = 0;
+    [branch] if (gaussianMode)
+    {
+        gaussianIntegral = CloudGaussianPath(origin, ray, intervals[0]);
+        if (gaussianIntegral.x <= 0)
+            return output;
+    }
     float2 heightBounds = CloudHeightBounds();
     float ground, metersPerUnit;
     const bool physicalHeights = CloudAtmosphereMapping(ground, metersPerUnit);
@@ -400,6 +408,55 @@ CloudOutput MarchCloudRay(float3 origin, float3 ray, float sceneDistance, float2
     const float diffuseG = CloudTransportAsymmetry();
     // 「雲の多重散乱」の設定値 0.4 を近似どおり（倍率 1）とする。
     const float multipleScale = (CloudSunSampling.z > 0 ? CloudSunSampling.w : 0.4) / 0.4;
+    [branch] if (gaussianMode)
+    {
+        // Exact truncated Beer-Lambert optical depth. Shading is evaluated at
+        // a representative point; self-shadow and fog query the same 4D lobes.
+        const float d = gaussianIntegral.y;
+        const float3 p = origin + ray * d;
+        const float height = saturate((p.y - heightBounds.x) / max(heightBounds.y - heightBounds.x, 1e-5));
+        const float tau = max(CloudShape.w, 0) * gaussianIntegral.x;
+        const float transmission = exp(-tau);
+        // Avoid subtraction cancellation for a thin cloud edge.
+        const float opacity = tau < 1e-3 ? tau * (1 - .5 * tau) : 1 - transmission;
+        float3 light = max(skyScattering + groundScattering, 0);
+#ifdef CLOUD_USE_SKY_AMBIENT_LUT
+        if (useWorldSky)
+        {
+            const float h = (p.y - ground) * metersPerUnit;
+            light = 0.5 * (CloudSkyAtAltitude(h) * max(SkyParameters.z, 0) + nightSky) * CloudLighting.y +
+                    groundScattering;
+        }
+#endif
+        [branch] if (sunLit)
+        {
+            const float h = (p.y - ground) * metersPerUnit;
+            const float sunHeight = nearHorizon ? saturate((h - solarAltitude.x) / max(solarAltitude.y-solarAltitude.x,1e-5))
+                                              : height;
+            const float visibility = nearHorizon ? CloudSunDiscFraction(h, sunDirection.y) : 1;
+            const float sunTau = CloudSunOpticalDepth(p, sunDirection, 2 * CloudSolarRadius) * CloudSunDepthScale();
+            light += lerp(solarBottom, solarTop, sunHeight) * visibility *
+                     CloudLightScattering(sunPhase, sunTau, diffuseG, multipleScale);
+        }
+        [branch] if (moonLit)
+        {
+            const float moonTau = CloudMarchOpticalDepth(p, moonDirection, CloudTrace.x) * CloudShape.w;
+            light += lerp(moonBottom, moonTop, height) * CloudLightScattering(moonPhase, moonTau, diffuseG, multipleScale);
+        }
+        output.Color = float4(max(light, 0) * opacity, transmission);
+        output.Depth.y = tau > 1e-6 ? d : CloudTrace.x;
+        if (CloudQuality.z == 1)
+            output.Color = float4(saturate(gaussianIntegral.x / max(intervals[0].y - intervals[0].x, 1e-6)).xxx, 0);
+        else if (CloudQuality.z == 2)
+            output.Color = float4(transmission.xxx, 0);
+        else if (CloudQuality.z == 3)
+            output.Color = float4(light, 0);
+        else if (CloudQuality.z == 4)
+            output.Color = float4((output.Depth.y / CloudTrace.x).xxx, 0);
+        else if (CloudQuality.z == 5)
+            output.Color = float4((float(CloudGaussianCount) / 32.).xxx, 0);
+        return output;
+    }
     // 拡散光の遮蔽を調べる距離。直射光には太陽までの全雲層を使う。
     const float unitsPerMeter = rcp(metersPerUnit);
     const float layerThickness = max(heightBounds.y - heightBounds.x, unitsPerMeter);

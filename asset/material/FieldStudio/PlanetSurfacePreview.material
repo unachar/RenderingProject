@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "shader": "PBR",
+  "surfaceType": "Opaque",
+  "parameters": {
+    "baseColor": [
+      0.31,
+      0.29,
+      0.25,
+      1.0
+    ],
+    "metallic": 0.0,
+    "roughness": 0.9,
+    "normalScale": 1.0,
+    "parallaxDepth": 0.0,
+    "transmission": 0.0
+  },
+  "renderState": {
+    "cullMode": "Back",
+    "depthWrite": true
+  },
+  "textures": {}
+}

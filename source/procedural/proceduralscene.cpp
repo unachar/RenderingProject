@@ -17,11 +17,28 @@
 #include "proceduralstudio.h"
 #include "staticmodel.h"
 #include "virtualgeometry/virtualgeometryimport.h"
+#include "rendering/field/planetpatchcohort.h"
+#include "rendering/field/planetpatchlive.h"
+#include "rendering/field/planetpatchpublish.h"
+#include "rendering/field/planetpreviewgeometry.h"
+#include <algorithm>
+#include <array>
+#include <cassert>
 #include <chrono>
-#include <fstream>
 #include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <exception>
+#include <fstream>
 #include <future>
 #include <map>
+#include <memory>
+#include <optional>
+#include <ranges>
+#include <stdexcept>
+#include <utility>
+#include <variant>
+#include <vector>
 
 namespace
 {
@@ -148,6 +165,475 @@ namespace
     size_t g_ChunksUnloaded = 0;
     size_t g_PeakResidentChunks = 0;
     size_t g_FarChunksLoaded = 0;
+
+    namespace PlanetStream = UnifiedField::PlanetPatchStream;
+    namespace PlanetPublish = UnifiedField::PlanetPatchPublish;
+    namespace PlanetLive = UnifiedField::PlanetLiveDemo;
+    namespace PlanetFocus = UnifiedField::PlanetAdaptiveFocus;
+    namespace PlanetCohort = UnifiedField::PlanetPatchCohort;
+    namespace PlanetFrame = UnifiedField::PlanetFrame;
+    namespace PlanetPreviewGeo = UnifiedField::PlanetPreviewGeometry;
+    using PlanetPreviewMode = ProceduralScene::PlanetPreviewMode;
+    using LivePlanetTarget = std::variant<PlanetLive::Window, PlanetFocus::Key, PlanetCohort::Key, PlanetStream::GlobeKey>;
+    constexpr float kAsteroidPreviewHeight = 2.5f;
+    constexpr AssetHandle kPlanetSurfaceMaterial = 0xcba1f764e598720dULL;
+
+    constexpr PlanetCohort::Settings kSurfaceWindowSettings{};
+
+    struct RetiredPlanetMesh
+    {
+        UINT64 Fence = 0;
+        ComPtr<ID3D12Resource> VertexBuffer;
+        shared_ptr<StaticMeshData> Mesh;
+    };
+
+    struct LivePlanetBuild
+    {
+        PlanetStream::Completion Completion;
+        vector<Vertex> Vertices;
+        shared_ptr<StaticMeshData> Prebuilt;
+        bool Asteroid = false;
+        optional<PlanetFrame::RenderVec3> CohortOrigin;
+    };
+
+    struct LivePlanetState
+    {
+        PlanetStream::Coordinator Coordinator;
+        PlanetStream::Owner Owner = 0;
+        PlanetStream::Revision Revision = 0;
+        optional<LivePlanetTarget> Requested;
+        future<LivePlanetBuild> Worker;
+        PlanetStream::Token InFlight{};
+        optional<LivePlanetBuild> Prepared;
+        Registry::EntityRef Visible;
+        chrono::steady_clock::time_point RetryUploadAfter{};
+        // Keep one slot reserved for stop/scene switch. Undo does not own these entities.
+        array<RetiredPlanetMesh, 4> Retired;
+        PlanetPreviewMode Mode = PlanetPreviewMode::TerrainCap;
+        bool Enabled = false;
+        const char* Status = "停止中";
+    };
+    LivePlanetState g_LivePlanet;
+
+    optional<LivePlanetTarget> FindLivePlanetTarget(PlanetPreviewMode mode,
+                                                   const optional<LivePlanetTarget>& previous)
+    {
+        const EntityID camera = Camera::GetEditorCameraEntity();
+        if (!SceneHierarchy::HasTransform(camera))
+            return {};
+        // ProceduralSystem can precede CameraSystem in the frame. Observe the
+        // latest complete editor pose here; keyboard motion can appear one tick later.
+        const auto& p = ComponentManager::GetComponentUnchecked<TransformComponent>(camera).Position;
+        if (mode == PlanetPreviewMode::TerrainCap)
+        {
+            const auto* prior = previous ? std::get_if<PlanetLive::Window>(&*previous) : nullptr;
+            const auto window = PlanetLive::Select(p.x, p.z, prior ? optional<PlanetLive::Window>(*prior) : nullopt);
+            return window ? optional<LivePlanetTarget>(*window) : nullopt;
+        }
+        if (mode == PlanetPreviewMode::DynamicEarth)
+        {
+            if (!ComponentManager::HasComponent<CameraComponent>(camera))
+                return {};
+            const auto& lens = ComponentManager::GetComponentUnchecked<CameraComponent>(camera);
+            if (lens.IsOrthographic)
+                return {};
+            const auto* prior = previous ? std::get_if<PlanetStream::GlobeKey>(&*previous) : nullptr;
+            return PlanetStream::SelectGlobe({p.x, p.y, p.z}, lens.Fov, GraphicsDevice::GetSceneHeight(),
+                                             lens.NearClip, prior);
+        }
+        if (mode == PlanetPreviewMode::PlanetSurfaceWindow)
+        {
+            if (!ComponentManager::HasComponent<CameraComponent>(camera))
+                return {};
+            const auto& cameraLens = ComponentManager::GetComponentUnchecked<CameraComponent>(camera);
+            if (cameraLens.IsOrthographic)
+                return {}; // This first selector cannot judge orthographic screen error.
+            UnifiedField::PlanetLod::Perspective lens;
+            if (const auto rows = GraphicsDevice::GetSceneHeight())
+                lens.viewportHeightPixels = rows;
+            lens.verticalFovRadians = cameraLens.Fov;
+            lens.nearMetres = static_cast<double>(cameraLens.NearClip) * PlanetPreviewGeo::MetresPerSceneUnit;
+            PlanetFrame::Position eye, centre;
+            if (!PlanetPreviewGeo::EncodeScenePosition({p.x, p.y, p.z}, eye) ||
+                !PlanetPreviewGeo::EncodeScenePosition(PlanetPreviewGeo::CentreScene(), centre))
+                return {};
+            const auto* prior = previous ? std::get_if<PlanetCohort::Key>(&*previous) : nullptr;
+            PlanetCohort::Selection selected;
+            if (PlanetCohort::Select(PlanetPreviewGeo::EarthSurfaceWindow, PlanetPreviewGeo::SceneLattice, eye, centre, lens,
+                                     kSurfaceWindowSettings, prior ? optional<PlanetCohort::Key>(*prior) : nullopt,
+                                     selected) != PlanetCohort::Status::Ok)
+                return {};
+            return LivePlanetTarget(selected.key);
+        }
+        if (mode != PlanetPreviewMode::AdaptiveAsteroid)
+            return {};
+
+        PlanetFocus::View view;
+        view.eye = {p.x, static_cast<double>(p.y) - kAsteroidPreviewHeight, p.z};
+        if (const auto rows = GraphicsDevice::GetSceneHeight())
+            view.lens.viewportHeightPixels = rows;
+        if (ComponentManager::HasComponent<CameraComponent>(camera))
+        {
+            const auto& lens = ComponentManager::GetComponentUnchecked<CameraComponent>(camera);
+            view.lens.verticalFovRadians = lens.Fov;
+            view.lens.nearMetres = lens.NearClip;
+            view.orthographic = lens.IsOrthographic;
+            view.orthographicHeight = lens.OrthographicHeight;
+        }
+        const auto* prior = previous ? std::get_if<PlanetFocus::Key>(&*previous) : nullptr;
+        PlanetFocus::Key key;
+        if (PlanetFocus::Select(view, prior ? optional<PlanetFocus::Key>(*prior) : nullopt, key)
+            != PlanetFocus::Status::Ok)
+            return {};
+        return LivePlanetTarget(key);
+    }
+
+    PlanetStream::Request RequestLivePlanet(const LivePlanetTarget& target)
+    {
+        if (const auto* window = std::get_if<PlanetLive::Window>(&target))
+            return PlanetLive::Request(*window);
+        PlanetStream::Request request;
+        if (const auto* globe = std::get_if<PlanetStream::GlobeKey>(&target))
+        {
+            request.globe = *globe;
+            return request;
+        }
+        if (const auto* cohort = std::get_if<PlanetCohort::Key>(&target))
+        {
+            if (PlanetCohort::MakeRequest(PlanetPreviewGeo::EarthSurfaceWindow, kSurfaceWindowSettings, *cohort, request)
+                != PlanetCohort::Status::Ok)
+                throw std::runtime_error("Planet surface window request rejected");
+            return request;
+        }
+        request.asteroid.emplace(PlanetStream::AsteroidRequest{std::get<PlanetFocus::Key>(target), {}});
+        return request;
+    }
+
+    bool ExpandSurfaceWindow(const PlanetStream::Batch& batch, PlanetCohort::Key key, vector<Vertex>& vertices,
+                             optional<PlanetFrame::RenderVec3>& origin)
+    {
+        if (batch.asteroid || batch.patches.size() != PlanetCohort::TileCount)
+            return false;
+        const double width = std::ldexp(kSurfaceWindowSettings.cellsPerAxis * kSurfaceWindowSettings.finestSpacing,
+                                        static_cast<int>(key.lod));
+        const auto& centre = key.centre;
+        const UnifiedField::Vec3 anchor{centre.x * width, centre.y * width, centre.z * width};
+        // Keep mesh coordinates close to the cohort. The only world-space
+        // conversion is its anchor, not each vertex's planet-scale position.
+        PlanetFrame::RenderVec3 displayOrigin;
+        if (!PlanetPreviewGeo::MeshAnchorScene(anchor, 2.0, displayOrigin))
+            return false;
+
+        FieldSurface::Mesh combined;
+        constexpr size_t maxIndices = FieldMeshBridge::TriangleListByteBudget / sizeof(Vertex);
+        for (unsigned i = 0; i < PlanetCohort::TileCount; ++i)
+        {
+            const auto& patch = batch.patches[i];
+            const auto& chunk = patch.chunk;
+            if (chunk.x != centre.x - 1 + ((i >> 0u) & 1u) ||
+                chunk.y != centre.y - 1 + ((i >> 1u) & 1u) ||
+                chunk.z != centre.z - 1 + ((i >> 2u) & 1u))
+                return false;
+            const auto& p = patch.result.origin;
+            if (p.x != chunk.x * width || p.y != chunk.y * width || p.z != chunk.z * width)
+                return false;
+            using Status = UnifiedField::PlanetPatch::Status;
+            if (patch.status == Status::CulledInside || patch.status == Status::CulledOutside)
+                continue;
+            if (patch.status != Status::Ok)
+                return false;
+            const auto& mesh = patch.result.mesh;
+            if (mesh.indices.size() % 3 != 0 || mesh.indices.size() > maxIndices - combined.indices.size() ||
+                mesh.vertices.size() > maxIndices - combined.vertices.size())
+                return false;
+
+            const auto base = static_cast<uint32_t>(combined.vertices.size());
+            for (const auto& v : mesh.vertices)
+            {
+                combined.vertices.push_back({{((p.x - anchor.x) + v.position.x) / PlanetPreviewGeo::MetresPerSceneUnit,
+                                              ((p.y - anchor.y) + v.position.y) / PlanetPreviewGeo::MetresPerSceneUnit,
+                                              ((p.z - anchor.z) + v.position.z) / PlanetPreviewGeo::MetresPerSceneUnit}, v.normal});
+            }
+            for (const auto index : mesh.indices)
+            {
+                if (index >= mesh.vertices.size())
+                    return false;
+                combined.indices.push_back(base + index);
+            }
+        }
+        if (!FieldMeshBridge::Expand(combined, vertices))
+            return false;
+        origin = displayOrigin;
+        return true;
+    }
+
+    LivePlanetBuild BuildLivePlanet(PlanetStream::Work work, LivePlanetTarget target)
+    {
+        LivePlanetBuild build{PlanetStream::Bake(std::move(work), PlanetLive::Height), {}, {}, false, {}};
+        if (const auto* batch = build.Completion.Result())
+        {
+            build.Asteroid = batch->asteroid.has_value();
+            bool expanded;
+            if (batch->globe)
+            {
+                constexpr auto centre = PlanetPreviewGeo::CentreScene();
+                build.CohortOrigin = PlanetFrame::RenderVec3{0, static_cast<float>(centre.y), 0};
+                expanded = FieldMeshBridge::Expand(*batch->globe, build.Vertices);
+            }
+            else if (const auto* cohort = std::get_if<PlanetCohort::Key>(&target))
+                expanded = ExpandSurfaceWindow(*batch, *cohort, build.Vertices, build.CohortOrigin);
+            else
+                expanded = build.Asteroid
+                    ? FieldMeshBridge::Expand(batch->asteroid->surface.mesh, build.Vertices)
+                    : PlanetLive::Expand(*batch, build.Vertices);
+            if (expanded)
+            {
+                VGImportSettings settings{};
+                settings.BackgroundBuild = false; // No nested task surviving the latest-wins worker.
+                // Do not add authoring simplification to an explicitly selected cut.
+                build.Prebuilt = PrimitiveGeometry::BuildStaticMeshData(build.Vertices,
+                    !build.Asteroid && !build.CohortOrigin, &settings);
+            }
+        }
+        return build;
+    }
+
+    void CollectLivePlanetRetired()
+    {
+        const auto completed = GraphicsDevice::GetCompletedFence();
+        for (auto& slot : g_LivePlanet.Retired)
+        {
+            if (slot.Fence && slot.Fence <= completed)
+                slot = {};
+        }
+    }
+
+    bool HasLivePlanetRetireSlot(unsigned reserve)
+    {
+        return std::ranges::count_if(g_LivePlanet.Retired, [](const auto& slot) { return !slot.Fence; }) > reserve;
+    }
+
+    void RetireLivePlanet(Registry::EntityRef ref)
+    {
+        if (!Registry::IsCurrent(ref))
+            return;
+        if (ComponentManager::HasComponent<MeshComponent>(ref.Id))
+        {
+            const auto& mesh = ComponentManager::GetComponentUnchecked<MeshComponent>(ref.Id);
+            if (mesh.VertexBuffer)
+            {
+                const auto slot = std::ranges::find_if(g_LivePlanet.Retired, [](const auto& e) { return !e.Fence; });
+                assert(slot != g_LivePlanet.Retired.end());
+                if (slot == g_LivePlanet.Retired.end())
+                    return;
+                *slot = {GraphicsDevice::GetPendingSubmissionFence(), mesh.VertexBuffer, mesh.NaniteMesh};
+            }
+        }
+        World::DestroyEntity(Entity(ref.Id));
+    }
+
+    optional<Registry::EntityRef> StageLivePlanet(const LivePlanetBuild& prepared, bool& retry)
+    {
+        if (prepared.Vertices.empty() || !prepared.Prebuilt)
+            return {};
+        auto object = World::CreateEntity();
+        if (!object.IsValid())
+        {
+            retry = true;
+            return {};
+        }
+        try
+        {
+            object.Add<TransformComponent>().Add<MeshComponent>().Add<MaterialComponent>().Add<TerrainChunkComponent>();
+            auto& transform = object.Get<TransformComponent>();
+            const auto translation = prepared.CohortOrigin.value_or(
+                PlanetFrame::RenderVec3{0.0f, prepared.Asteroid ? kAsteroidPreviewHeight : 0.0f, 0.0f});
+            transform.Position = {translation.x, translation.y, translation.z};
+            XMStoreFloat4x4(&transform.WorldMatrix, XMMatrixTranslation(translation.x, translation.y, translation.z));
+            auto& material = object.Get<MaterialComponent>();
+            material.ShaderClassMode = MaterialMode::Manual;
+            material.ShaderClass = ShaderClass::PBR;
+            material.UseTexture = false;
+            if (PrimitiveGeometry::UploadVertices(object.GetID(), prepared.Vertices, prepared.Prebuilt))
+            {
+                // Reuse a startup-loaded opaque PBR asset only for the planet
+                // cohort. Do not load from disk or block a terrain replacement
+                // on asset or graph availability. The regular PBR stays valid.
+                if (prepared.CohortOrigin)
+                {
+                    const auto* runtime = MaterialManager::FindRuntime(kPlanetSurfaceMaterial);
+                    if (runtime && !runtime->Missing && runtime->Error.empty() &&
+                        runtime->BoundData.Surface == MaterialSurface::Opaque && runtime->BoundData.DepthWrite &&
+                        runtime->BoundData.ToonShading == 0 && runtime->BoundData.Transmission == 0.0f)
+                        (void)MaterialManager::Assign(object.GetID(), 0, kPlanetSurfaceMaterial);
+                }
+                return Registry::GetEntityRef(object.GetID());
+            }
+        }
+        catch (const std::exception& e)
+        {
+            WriteGraphicsLog("Planet preview staging failed: %s\n", e.what());
+        }
+        World::DestroyEntity(object); // Staging buffer is mapped CPU memory; never submitted.
+        return {};
+    }
+
+    void StopLivePlanet()
+    {
+        auto& state = g_LivePlanet;
+        state.Enabled = false;
+        if (state.Owner)
+            (void)state.Coordinator.Cancel(std::exchange(state.Owner, 0));
+        state.Prepared.reset();
+        state.Requested.reset();
+        state.RetryUploadAfter = {};
+        state.Status = "停止中";
+        if (HasLivePlanetRetireSlot(0))
+            RetireLivePlanet(std::exchange(state.Visible, {}));
+        // Don't destroy/join an in-flight async future during a scene switch.
+    }
+
+    void UpdateLivePlanet()
+    {
+        auto& state = g_LivePlanet;
+        CollectLivePlanetRetired();
+        if (state.Visible.Id != g_kINVALID_ENTITY && !Registry::IsCurrent(state.Visible))
+        {
+            // IDs can be recycled. Never retire another object's mesh; rebuild
+            // the existing camera window if its live instance has disappeared.
+            state.Visible = {};
+            state.Requested.reset();
+        }
+        if (ProjectManager::IsPlaying() && state.Enabled)
+            StopLivePlanet();
+        if (!state.Enabled && Registry::IsCurrent(state.Visible) && HasLivePlanetRetireSlot(0))
+            RetireLivePlanet(std::exchange(state.Visible, {}));
+
+        // Observe camera input *before* harvesting a worker, so a completed
+        // old tile set cannot flash for one frame while a newer target is known.
+        const auto target = state.Enabled ? FindLivePlanetTarget(state.Mode, state.Requested)
+                                          : optional<LivePlanetTarget>{};
+        if (state.Enabled && !target)
+        {
+            if (state.Owner)
+                (void)state.Coordinator.Cancel(std::exchange(state.Owner, 0));
+            state.Prepared.reset();
+            state.Requested.reset();
+            state.Status = "プレビュー範囲外です。現在の地形は保持します。";
+        }
+        // A closed globe stays valid at every camera position. Finish one
+        // replacement before resampling motion to avoid starving fast flights.
+        const bool streamingGlobe = target && std::holds_alternative<PlanetStream::GlobeKey>(*target) &&
+            state.Requested && std::holds_alternative<PlanetStream::GlobeKey>(*state.Requested) &&
+            (state.Worker.valid() || state.Prepared);
+        if (target && !streamingGlobe && state.Requested != target)
+        {
+            if (!state.Owner)
+                state.Owner = state.Coordinator.OpenOwner();
+            state.Prepared.reset();
+            state.RetryUploadAfter = {};
+            state.Requested = target;
+            try
+            {
+                const auto request = RequestLivePlanet(*target);
+                const auto queued = state.Coordinator.Submit(state.Owner, ++state.Revision, request);
+                state.Status = queued == PlanetStream::SubmitStatus::Queued ? "地形を生成中…"
+                                                                             : "地形のリクエストを受理できませんでした。";
+            }
+            catch (const std::exception& e)
+            {
+                (void)state.Coordinator.Cancel(std::exchange(state.Owner, 0));
+                state.Status = "地形のリクエストを作成できませんでした。";
+                WriteGraphicsLog("Planet preview request failed: %s\n", e.what());
+            }
+        }
+
+        if (state.Worker.valid() && state.Worker.wait_for(chrono::seconds(0)) == future_status::ready)
+        {
+            try
+            {
+                auto finished = state.Worker.get();
+                state.InFlight = {};
+                const auto status = state.Coordinator.Finish(std::move(finished.Completion));
+                if (status == PlanetStream::FinishStatus::Ready)
+                    state.Prepared.emplace(std::move(finished));
+                else if (status == PlanetStream::FinishStatus::Failed)
+                    state.Status = "地形を生成できませんでした。現在の地形は変更していません。";
+            }
+            catch (const std::exception& e)
+            {
+                const auto failed = state.Coordinator.Fail(std::exchange(state.InFlight, {}));
+                state.Prepared.reset();
+                if (failed == PlanetStream::FinishStatus::Failed)
+                    state.Status = "地形の準備に失敗しました。";
+                WriteGraphicsLog("Planet preview worker failed: %s\n", e.what());
+            }
+        }
+
+        const auto* ready = state.Coordinator.Ready();
+        if (target && ready && state.Prepared && chrono::steady_clock::now() >= state.RetryUploadAfter)
+        {
+            const auto token = ready->token;
+            PlanetPublish::Status status{};
+            bool entityCapacityRetry = false;
+            try
+            {
+                status = PlanetPublish::Replace(state.Visible,
+                    [&] { return state.Enabled && state.Coordinator.Ready() && state.Coordinator.Ready()->token == token; },
+                    [&](const auto& active) {
+                        // Reserve a queue slot for stopping at any point after a successful install.
+                        return HasLivePlanetRetireSlot(Registry::IsCurrent(active) ? 1u : 0u);
+                    },
+                    [&] { return StageLivePlanet(*state.Prepared, entityCapacityRetry); },
+                    [&] { return state.Coordinator.Commit(token); },
+                    RetireLivePlanet,
+                    [](auto ref) { if (Registry::IsCurrent(ref)) World::DestroyEntity(Entity(ref.Id)); });
+            }
+            catch (const std::exception& e)
+            {
+                status = PlanetPublish::Status::UploadFailed;
+                WriteGraphicsLog("Planet preview publication failed: %s\n", e.what());
+            }
+            if (entityCapacityRetry)
+            {
+                // Retain both the display and its latest ready replacement.
+                // A full ECS is transient; don't consume the pending revision.
+                state.RetryUploadAfter = chrono::steady_clock::now() + chrono::milliseconds(250);
+                state.Status = "オブジェクト数の上限のため待機中です。現在の地形は保持します。";
+            }
+            else if (status != PlanetPublish::Status::Retry)
+            {
+                if (status != PlanetPublish::Status::Published)
+                    (void)state.Coordinator.Discard(token);
+                const bool asteroid = state.Prepared->Asteroid;
+                const bool cohort = state.Prepared->CohortOrigin.has_value();
+                state.Prepared.reset();
+                state.Status = status != PlanetPublish::Status::Published
+                    ? "転送に失敗したため、現在の形状を保持しました。"
+                    : state.Mode == PlanetPreviewMode::DynamicEarth ? "全球を表示中（カメラ追従 LOD）"
+                    : cohort ? "惑星の直下地形を表示中（有限・同一 LOD）"
+                    : asteroid ? "小惑星を表示中（閉じた混在 LOD）" : "地形を表示中（同一 LOD）";
+            }
+        }
+
+        if (target && !state.Worker.valid())
+        {
+            if (auto work = state.Coordinator.TakeWork())
+            {
+                state.InFlight = work->Id();
+                try
+                {
+                    state.Worker = async(launch::async, BuildLivePlanet, std::move(*work), *target);
+                }
+                catch (const std::exception& e)
+                {
+                    (void)state.Coordinator.Fail(std::exchange(state.InFlight, {}));
+                    state.Status = "地形ワーカーを開始できませんでした。";
+                    WriteGraphicsLog("Planet preview could not start worker: %s\n", e.what());
+                }
+            }
+        }
+    }
 
     float ChunkSize(const Procedural::TerrainSettings& settings)
     {
@@ -873,8 +1359,55 @@ std::string ProceduralScene::SolidStatus(EntityID entity)
     return it == g_Solids.end() ? std::string{} : it->second.Status;
 }
 
+void ProceduralScene::SetPlanetPreviewMode(PlanetPreviewMode mode)
+{
+    if (mode == PlanetPreviewMode::Off || ProjectManager::IsPlaying())
+    {
+        StopLivePlanet();
+        return;
+    }
+    if (mode != PlanetPreviewMode::TerrainCap && mode != PlanetPreviewMode::AdaptiveAsteroid &&
+        mode != PlanetPreviewMode::PlanetSurfaceWindow && mode != PlanetPreviewMode::DynamicEarth)
+        return;
+    // A mode change changes the requested key, not the effective resident.
+    // It only replaces the visible preview once the new revision is staged.
+    g_LivePlanet.Mode = mode;
+    g_LivePlanet.Enabled = true;
+}
+
+ProceduralScene::PlanetPreviewMode ProceduralScene::GetPlanetPreviewMode()
+{
+    return g_LivePlanet.Enabled ? g_LivePlanet.Mode : PlanetPreviewMode::Off;
+}
+
+void ProceduralScene::SetPlanetPreviewEnabled(bool enabled)
+{
+    SetPlanetPreviewMode(enabled ? PlanetPreviewMode::TerrainCap : PlanetPreviewMode::Off);
+}
+
+bool ProceduralScene::StopPlanetPreviewForHistory()
+{
+    if (!g_LivePlanet.Enabled && !Registry::IsCurrent(g_LivePlanet.Visible))
+        return true;
+    const auto preview = g_LivePlanet.Visible;
+    CollectLivePlanetRetired();
+    StopLivePlanet(); // Cancels queued generations without joining the CPU worker.
+    return !Registry::IsCurrent(preview);
+}
+
+bool ProceduralScene::IsPlanetPreviewEnabled()
+{
+    return g_LivePlanet.Enabled;
+}
+
+const char* ProceduralScene::PlanetPreviewStatus()
+{
+    return g_LivePlanet.Status;
+}
+
 void ProceduralScene::UpdateTerrainChunks()
 {
+    UpdateLivePlanet();
     const UINT64 completed = GraphicsDevice::GetCompletedFence();
     std::erase_if(g_RetiredTerrainBuffers, [completed](const auto& buffer) { return buffer.Fence <= completed; });
     UpdateSolids();
@@ -1193,8 +1726,31 @@ void ProceduralScene::UpdateTerrainChunks()
     }
 }
 
-void ProceduralScene::ShutdownTerrainChunks()
+void ProceduralScene::ShutdownTerrainChunks(bool fullEngineShutdown)
 {
+    if (fullEngineShutdown)
+        g_LivePlanet.Retired = {}; // The graphics queue has already drained.
+    else
+        CollectLivePlanetRetired();
+    StopLivePlanet();
+    if (fullEngineShutdown)
+    {
+        if (g_LivePlanet.Worker.valid())
+        {
+            try
+            {
+                auto finished = g_LivePlanet.Worker.get(); // CPU-only; no render queue dependency.
+                (void)g_LivePlanet.Coordinator.Finish(std::move(finished.Completion));
+            }
+            catch (const std::exception& e)
+            {
+                (void)g_LivePlanet.Coordinator.Fail(g_LivePlanet.InFlight);
+                WriteGraphicsLog("Planet preview worker closed with failure: %s\n", e.what());
+            }
+            g_LivePlanet.InFlight = {};
+        }
+        g_LivePlanet.Retired = {};
+    }
     // A scene switch runs before EndDraw. Joining a solid worker here would block
     // the very Execute call that records its pending bake. Leave other jobs alone.
     for (auto& [owner, solid] : g_Solids)

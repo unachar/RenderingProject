@@ -576,6 +576,10 @@ if exist "$(ProjectDir)External\NRD\dll\x64\*.dll" copy /Y "$(ProjectDir)Externa
     <ClCompile Include="source\science\matter\phasecurve.cpp" />
     <ClCompile Include="source\science\matter\gasfield.cpp" />
     <ClCompile Include="source\rendering\gasvolumetexture.cpp" />
+    <ClCompile Include="source\rendering\field\fieldmeshgpupipeline.cpp" />
+    <ClCompile Include="source\rendering\field\fieldmeshbakeservice.cpp" />
+    <ClCompile Include="source\rendering\field\fieldmesheditorbake.cpp" />
+    <ClCompile Include="source\rendering\field\fieldvolumeeditorpreview.cpp" />
     <ClCompile Include="source\science\presentation\mattersurface.cpp" />
     <ClCompile Include="source\science\matter\substances.cpp" />
     <ClCompile Include="source\science\chemistry\matterreactions.cpp" />
@@ -705,6 +709,10 @@ if exist "$(ProjectDir)External\NRD\dll\x64\*.dll" copy /Y "$(ProjectDir)Externa
     <ClInclude Include="source\science\matter\phasecurve.h" />
     <ClInclude Include="source\science\matter\gasfield.h" />
     <ClInclude Include="source\rendering\gasvolumetexture.h" />
+    <ClInclude Include="source\rendering\field\fieldmeshgpupipeline.h" />
+    <ClInclude Include="source\rendering\field\fieldmeshbakeservice.h" />
+    <ClInclude Include="source\rendering\field\fieldmesheditorbake.h" />
+    <ClInclude Include="source\rendering\field\fieldvolumeeditorpreview.h" />
     <ClInclude Include="source\science\presentation\mattersurface.h" />
     <ClInclude Include="source\science\chemistry\matterreactions.h" />
     <ClInclude Include="source\science\matter\substances.h" />
@@ -1182,6 +1190,63 @@ if exist "$(ProjectDir)External\NRD\dll\x64\*.dll" copy /Y "$(ProjectDir)Externa
       <ShaderType>Vertex</ShaderType>
     </DxcShader>
     <None Include="shader\hlsl\GPUDrivenOpaquePS.hlsl" />
+  </ItemGroup>
+  <ItemGroup>
+    <DxcShader Include="shader\hlsl\UnifiedFieldSphereGBufferPS.hlsl">
+      <ShaderType>Pixel</ShaderType>
+      <StrictIEEE>true</StrictIEEE>
+      <OutputName>UnifiedFieldSphereGBufferPS.main</OutputName>
+    </DxcShader>
+    <DxcShader Include="shader\hlsl\UnifiedFieldOpticalFroxelPreviewCS.hlsl">
+      <ShaderType>Compute</ShaderType>
+      <EntryPointName>Preview</EntryPointName>
+      <OutputName>UnifiedFieldOpticalFroxelPreviewCS.Preview</OutputName>
+    </DxcShader>
+    <DxcShader Include="shader\hlsl\UnifiedFieldOpticalFroxelPreviewSparseCS.hlsl">
+      <ShaderType>Compute</ShaderType>
+      <EntryPointName>SparseV1</EntryPointName>
+      <StrictIEEE>true</StrictIEEE>
+      <OutputName>UnifiedFieldOpticalFroxelPreviewSparseCS.SparseV1</OutputName>
+    </DxcShader>
+    <DxcShader Include="shader\hlsl\UnifiedFieldMeshClassifyCS.hlsl">
+      <ShaderType>Compute</ShaderType>
+      <OutputName>UnifiedFieldMeshClassifyCS.main</OutputName>
+    </DxcShader>
+    <DxcShader Include="shader\hlsl\UnifiedFieldMeshScanCS.hlsl">
+      <ShaderType>Compute</ShaderType>
+      <EntryPointName>ScanCells</EntryPointName>
+      <OutputName>UnifiedFieldMeshScanCS.ScanCells</OutputName>
+    </DxcShader>
+    <DxcShader Include="shader\hlsl\UnifiedFieldMeshScanCS.hlsl">
+      <ShaderType>Compute</ShaderType>
+      <EntryPointName>ScanBlockSums</EntryPointName>
+      <OutputName>UnifiedFieldMeshScanCS.ScanBlockSums</OutputName>
+    </DxcShader>
+    <DxcShader Include="shader\hlsl\UnifiedFieldMeshScanCS.hlsl">
+      <ShaderType>Compute</ShaderType>
+      <EntryPointName>ScatterOffsets</EntryPointName>
+      <OutputName>UnifiedFieldMeshScanCS.ScatterOffsets</OutputName>
+    </DxcShader>
+    <DxcShader Include="shader\hlsl\UnifiedFieldMeshEmitCS.hlsl">
+      <ShaderType>Compute</ShaderType>
+      <EntryPointName>ValidateReservations</EntryPointName>
+      <OutputName>UnifiedFieldMeshEmitCS.ValidateReservations</OutputName>
+    </DxcShader>
+    <DxcShader Include="shader\hlsl\UnifiedFieldMeshEmitCS.hlsl">
+      <ShaderType>Compute</ShaderType>
+      <EntryPointName>EmitMesh</EntryPointName>
+      <OutputName>UnifiedFieldMeshEmitCS.EmitMesh</OutputName>
+    </DxcShader>
+    <DxcShader Include="shader\hlsl\UnifiedFieldMeshCompactCS.hlsl">
+      <ShaderType>Compute</ShaderType>
+      <EntryPointName>ValidateCompaction</EntryPointName>
+      <OutputName>UnifiedFieldMeshCompactCS.ValidateCompaction</OutputName>
+    </DxcShader>
+    <DxcShader Include="shader\hlsl\UnifiedFieldMeshCompactCS.hlsl">
+      <ShaderType>Compute</ShaderType>
+      <EntryPointName>CompactMesh</EntryPointName>
+      <OutputName>UnifiedFieldMeshCompactCS.CompactMesh</OutputName>
+    </DxcShader>
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="source\rendering\gpudriven\gpudrivenvalidation.h" />

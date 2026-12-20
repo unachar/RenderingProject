@@ -35,7 +35,21 @@ cbuffer CloudParameters : register(b9)
     float4 CloudSunGrid;     // xy = 雲底での格子中心 XZ、zw = 雲底と雲頂
     float4 CloudSunLight;    // xy = 太陽の XZ / Y、z = 格子の幅、w = 太陽光の光学的厚さの倍率
     float4 CloudSunSampling; // x = 格子の一辺、y = 高度分割数、z = 光芒のステップ数、w = 多重散乱の比
+    float4 CloudGaussian;    // mode, clock modulo 128 s, patch width, seed; appended at byte 464
 };
+
+#include "CloudGaussianNoiseIntegral.hlsli"
+
+bool CloudUsesGaussian()
+{
+    return CloudGaussian.x > 0.5 && CloudSimulation.w < 0.5;
+}
+
+bool CloudGaussianLayerEnabled()
+{
+    return CloudQuality.w > 0 && CloudLayer.y > CloudLayer.x && CloudLayer.z > 0 && CloudLayer.w > 0 &&
+           CloudGaussian.z > 0;
+}
 
 // 1 ピクセルがサンプル位置で覆う幅（ワールド単位）。0 はフィルターなし（影や光マーチ以外の呼び出し元）。
 // MarchCloud が視線のサンプルごとに設定し、ピクセルより細かい詳細ノイズを平均値へ寄せてエイリアスを防ぐ。
@@ -248,6 +262,35 @@ float2 ClipCloudSimulationAxis(float2 span, float origin, float direction, float
     return float2(max(span.x, min(slab.x, slab.y)), min(span.y, max(slab.x, slab.y)));
 }
 
+// View, shadow and fog all integrate the same clipped finite cloud field.
+float2 CloudGaussianSpan(float3 origin, float3 ray, float limit)
+{
+    if (!(limit > 0) || !CloudGaussianLayerEnabled())
+        return 0;
+    float2 span = ClipCloudSimulationAxis(float2(0, limit), origin.y, ray.y, CloudLayer.xy, true);
+    // CloudGaussianAt keeps every compact lobe strictly inside this box.
+    const float2 box = CloudGaussian.z * float2(-0.5, 0.5);
+    span = ClipCloudSimulationAxis(span, origin.x, ray.x, box, false);
+    return ClipCloudSimulationAxis(span, origin.z, ray.z, box, false);
+}
+
+float2 CloudGaussianPath(float3 origin, float3 ray, float2 span)
+{
+    if (!(span.y > span.x)) return float2(0, span.y);
+    float2 sum = 0;
+    uint candidates = CloudGaussianCandidates(mad(ray.xz, span.x, origin.xz),
+                                              mad(ray.xz, span.y, origin.xz), CloudGaussian);
+    [loop] while (candidates != 0u)
+    {
+        uint i = firstbitlow(candidates);
+        candidates &= candidates - 1u;
+        const CloudGaussianLobe lobe = CloudGaussianAt(i, CloudLayer, CloudShape, CloudGaussian);
+        const float2 hit = CloudGaussianNoiseLine(lobe, origin, ray, span, CloudShape, CloudGaussian);
+        sum += float2(hit.x, hit.x * hit.y);
+    }
+    return float2(sum.x, sum.x > 0 ? clamp(sum.y / sum.x, span.x, span.y) : span.y);
+}
+
 // 占有区間をソートして結合し、空の隙間を飛ばして重複部分は一度だけ積分する。
 uint CloudIntervals(float3 origin, float3 direction, float limit, out float2 intervals[4])
 {
@@ -256,6 +299,13 @@ uint CloudIntervals(float3 origin, float3 direction, float limit, out float2 int
     {
         // 空の区間は、開始位置が limit より小さい全占有区間の後に並べる。
         intervals[clearIndex] = float2(limit, limit);
+    }
+    [branch] if (CloudUsesGaussian())
+    {
+        const float2 span = CloudGaussianSpan(origin, direction, limit);
+        if (span.y <= span.x) return 0;
+        intervals[0] = span;
+        return 1;
     }
     // 敷き詰めない雲解像モデルは 1 層だけ。高度だけで区切ると、低い角度では
     // 有限の計算領域を丸ごと飛び越えたり、領域外の距離まで雲として積分してしまう。
@@ -359,6 +409,24 @@ float CloudSolidNoise(float3 p)
 // x: 基本形状（上限）、y: 要求精度の密度。単層の probe に限り、空なら詳細を読まずに返す。
 float2 CloudLayerDensityPair(float3 worldPosition, CloudLayerParameters layer, uint index, bool detail, bool probe)
 {
+    [branch] if (CloudUsesGaussian())
+    {
+        if (index != 0 || !CloudGaussianLayerEnabled() ||
+            worldPosition.y <= CloudLayer.x || worldPosition.y >= CloudLayer.y)
+            return 0;
+        float density = 0;
+        uint candidates = CloudGaussianCandidates(worldPosition.xz, worldPosition.xz, CloudGaussian);
+        [loop] while (candidates != 0u)
+        {
+            uint i = firstbitlow(candidates);
+            candidates &= candidates - 1u;
+            const CloudGaussianLobe lobe = CloudGaussianAt(i, CloudLayer, CloudShape, CloudGaussian);
+            const float baseDensity = CloudGaussianDensity(lobe, worldPosition);
+            if (baseDensity > 0)
+                density += baseDensity * CloudGaussianNoiseFactor(lobe, worldPosition, CloudShape, CloudGaussian);
+        }
+        return density.xx;
+    }
     [branch] if (CloudUsesSimulation())
     {
         return index == 0 && layer.Layer.z > 0 ? CloudSimulationDensityPair(worldPosition, layer, detail, probe) : 0;
@@ -481,6 +549,8 @@ float CloudDensity(float3 worldPosition)
 // 離れた上層も積分する。重なる層は CloudIntervals がまとめ、密度を一度だけ足す。
 float CloudMarchOpticalDepth(float3 position, float3 towardLight, float nearDistance, float angularDiameter = 0)
 {
+    [branch] if (CloudUsesGaussian())
+        return CloudGaussianPath(position, towardLight, CloudGaussianSpan(position, towardLight, CloudTrace.x)).x;
     const uint stepCount = clamp(CloudQuality.y, 1u, 32u);
     float2 intervals[4];
     uint count = CloudIntervals(position, towardLight, CloudTrace.x, intervals);
@@ -620,7 +690,7 @@ float CloudSunDepthScale()
 bool CloudSunGridMatches(float3 sun)
 {
     float3 axis = normalize(float3(CloudSunLight.x, 1, CloudSunLight.y));
-    return CloudSunSampling.x > 0 && dot(sun, axis) > 0.999999;
+    return !CloudUsesGaussian() && CloudSunSampling.x > 0 && dot(sun, axis) > 0.999999;
 }
 
 // 格子は太陽光線に沿って傾けてあるので、同じ光線上では uv が一定。
@@ -755,6 +825,8 @@ float CloudSurfaceTransmittance(float3 position, float3 towardLight)
     {
         return 0;
     }
+    [branch] if (CloudUsesGaussian())
+        return exp(-CloudMarchOpticalDepth(position, towardLight, CloudTrace.x) * CloudShape.w);
     float2 intervals[4];
     uint count = CloudIntervals(position, towardLight, CloudTrace.x, intervals);
     float opticalDepth = 0;

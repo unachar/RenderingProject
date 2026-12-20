@@ -11,6 +11,7 @@
       ShaderModel             既定 6_0（ランタイムが SM 5.x の指定を読み替えるのと同じ）
       HlslVersion             既定 2021（ランタイムと同じ）。古い外部ヘッダーだけ 2018 にする
       PreprocessorDefinitions ; 区切り
+      StrictIEEE              true のときのみ DXC -Gis (厳密な浮動小数点演算)
       OutputName              出力名（拡張子なし）。既定 %(Filename)
     出力は shader\hlsl\build\%(OutputName).cso。増分ビルドは tools\compile_project_shaders.ps1 が
     DXC の依存ファイル（shader\hlsl\build\deps\*.d）で判定する。
@@ -34,6 +35,7 @@
       <ShaderModel>6_0</ShaderModel>
       <HlslVersion>2021</HlslVersion>
       <PreprocessorDefinitions></PreprocessorDefinitions>
+      <StrictIEEE></StrictIEEE>
       <OutputName>%(Filename)</OutputName>
     </DxcShader>
   </ItemDefinitionGroup>
@@ -51,7 +53,7 @@
           Condition="'$(Platform)' == 'x64' and '@(DxcShader)' != '' and ('$(_SkipShaderBuild)' != 'true' or '$(_RequestedShaderTarget)' == 'CompileDxcProjectShaders')">
     <MakeDir Directories="$(_DxcProjectShaderDepDir)" />
     <WriteLinesToFile File="$(_DxcProjectShaderManifest)"
-                      Lines="@(DxcShader->'%(FullPath)|%(ShaderType)|%(EntryPointName)|%(ShaderModel)|%(HlslVersion)|%(PreprocessorDefinitions)|%(OutputName)')"
+                      Lines="@(DxcShader->'%(FullPath)|%(ShaderType)|%(EntryPointName)|%(ShaderModel)|%(HlslVersion)|%(PreprocessorDefinitions)|%(OutputName)|%(StrictIEEE)')"
                       Overwrite="true" WriteOnlyWhenDifferent="true" />
     <Exec Command="powershell.exe -NoProfile -ExecutionPolicy Bypass -File &quot;$(RenderRoot)tools\compile_project_shaders.ps1&quot; -Dxc &quot;$(DirectXShaderCompilerPackageRoot)build\native\bin\x64\dxc.exe&quot; -Manifest &quot;$(_DxcProjectShaderManifest)&quot; -OutputDir &quot;$(_DxcProjectShaderOutputDir)&quot; -DepDir &quot;$(_DxcProjectShaderDepDir)&quot; -Jobs $(DxcProjectShaderJobs)" />
   </Target>

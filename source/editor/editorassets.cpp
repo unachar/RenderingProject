@@ -19,6 +19,7 @@
 #include "assetbrowserlisting.h"
 #include "editorassets.h"
 #include "assetplacementpreview.h"
+#include "fieldgraphplacement.h"
 #include "graphicslog.h"
 #include "thumbnailvalidation.h"
 #include "imguimanager.h"
@@ -27,6 +28,7 @@
 #include "editorwidgets.h"
 #include "materialsystem.h"
 #include "modelmanager.h"
+#include "projectmanager.h"
 #include "staticmeshbake.h"
 #include "virtualgeometry/virtualgeometrypagecache.h"
 #include "virtualgeometry/virtualgeometrydebug.h"
@@ -2044,6 +2046,46 @@ namespace
 {
     using PlacementTriangles = std::vector<AssetPlacementPreview::Triangle>;
 
+    FieldGraphPlacement::Controller graphDrop;
+    std::uint64_t graphDropDelivery = 0;
+
+    FieldGraphPlacement::Context GraphDropContext(std::uint64_t sceneEpoch, bool editable)
+    {
+        // A single editor-owned project asset browser (not the transient ImGui drag ID).
+        return {sceneEpoch,ProjectManager::GetPlaySession(),1,editable};
+    }
+
+    bool IsSceneFieldGraph(const filesystem::path& path)
+    {
+        const auto suffix = path.extension().wstring();
+        return CompareStringOrdinal(suffix.c_str(), -1, L".fieldgraph", -1, TRUE) == CSTR_EQUAL;
+    }
+
+    const char* FieldGraphPlacementError(FieldGraphPlacement::Status status, const FieldGraphPlacement::Result& detail)
+    {
+        using S = FieldGraphPlacement::Status;
+        switch (status)
+        {
+        case S::OutsideRoot:
+        case S::Symlink: return "アセットフォルダ内のリンクではないファイルを指定してください。";
+        case S::FileLimit: return "レシピが 16 KiB の上限を超えています。";
+        case S::ReadFailed:
+        case S::NotRegular: return "レシピを読み込めませんでした。";
+        case S::ParseFailed: return "レシピの形式かバージョンに対応していません。";
+        case S::CompileFailed: return "グラフに有効な出力がありません。Field Studioで接続を確認してください。";
+        case S::BakeFailed:
+            if (detail.bake == UnifiedField::FieldGraphAuthoring::BakeStatus::OpenBoundary)
+                return "形状が生成範囲の端に触れています。Field Studioで範囲を広げてください。";
+            if (detail.bake == UnifiedField::FieldGraphAuthoring::BakeStatus::Empty)
+                return "生成範囲に表面がありません。";
+            if (detail.bake == UnifiedField::FieldGraphAuthoring::BakeStatus::LimitExceeded)
+                return "8 MiB のメッシュ予算を超えました。Field Studioで解像度を下げてください。";
+            return "表面を生成できませんでした。";
+        case S::PublishFailed: return "メッシュを配置できませんでした。";
+        default: return "フィールドグラフを処理できませんでした。";
+        }
+    }
+
     struct SceneModelPreview
     {
         ImGuiID Source = 0;
@@ -2253,6 +2295,23 @@ void ImGuiManager::BeginSceneAssetDragFrame()
         modelPreview.Triangles.clear();
     }
     modelPreview.Poll();
+
+    const bool canPlace = !m_IsClosing && !ProjectManager::IsPlaying() &&
+                          m_PendingSceneAction == SceneAction::None && !m_ExecuteSceneAction;
+    graphDrop.SetContext(GraphDropContext(m_FieldGraphSceneEpoch,canPlace));
+    if (!ImGui::GetIO().WantTextInput && ImGui::IsKeyPressed(ImGuiKey_Escape,false))
+        graphDrop.Cancel();
+    // Don't interrupt another widget's Undo edit. The CPU job can finish
+    // independently; an accepted drop is applied here on the editor thread.
+    if (ImGui::IsAnyItemActive() && canPlace)
+        return;
+    FieldGraphPlacement::Result detail;
+    const auto result = graphDrop.Poll(PlaceFieldMesh,&detail);
+    using S = FieldGraphPlacement::Status;
+    if (result == S::Published)
+        AddLog("フィールドをメッシュとして配置しました: %s",detail.name.c_str());
+    else if (result != S::Idle && result != S::Pending && result != S::Stale)
+        AddLog("フィールド配置: %s",FieldGraphPlacementError(result,detail));
 }
 
 EntityID ImGuiManager::UpdateSceneModelDrag(const ImVec2& mouse, bool delivery, const XMMATRIX* viewProjection)
@@ -2355,7 +2414,16 @@ void ImGuiManager::AcceptSceneAssetDrop(const XMMATRIX* viewProjection)
             }
             else if (!state.Model && payload->IsDelivery() && !state.Path.empty())
             {
-                PlaceAssetInScene(state.Path, mouse);
+                if (IsSceneFieldGraph(state.Path))
+                {
+                    if (!state.Delivered)
+                    {
+                        state.Delivered = true;
+                        PlaceAssetInScene(state.Path, mouse);
+                    }
+                }
+                else
+                    PlaceAssetInScene(state.Path, mouse);
             }
         }
     }
@@ -2477,6 +2545,48 @@ void ImGuiManager::ValidateSceneModelDrag(const XMMATRIX& viewProjection)
 
 void ImGuiManager::PlaceAssetInScene(const filesystem::path& path, const ImVec2& sceneMouse)
 {
+    if (IsSceneFieldGraph(path))
+    {
+        const bool canPlace = !m_IsClosing && !ProjectManager::IsPlaying() &&
+                              m_PendingSceneAction == SceneAction::None && !m_ExecuteSceneAction;
+        const auto context = GraphDropContext(m_FieldGraphSceneEpoch,canPlace);
+        graphDrop.SetContext(context);
+        if (!canPlace)
+        {
+            AddLog("フィールドはシーンの編集中に配置してください。");
+            return;
+        }
+        XMFLOAT3 pos{};
+        if (!GetAssetPlacementPosition(sceneMouse, pos))
+            return;
+
+        // Capture only the absolute paths and the release point on this
+        // thread. Canonical containment, link checks and the bounded file
+        // read run in the worker; no registry metadata or temporary file.
+        std::error_code error;
+        auto root = filesystem::absolute(m_AssetRoot,error);
+        if (error)
+        {
+            AddLog("アセットフォルダを確認できませんでした。");
+            return;
+        }
+        auto source = filesystem::absolute(path,error);
+        if (error)
+        {
+            AddLog("フィールドのパスを確認できませんでした。");
+            return;
+        }
+        const auto queued = graphDrop.Queue({context,++graphDropDelivery,std::move(root),std::move(source),
+                                              {pos.x,pos.y,pos.z}});
+        using S = FieldGraphPlacement::Status;
+        if (queued == S::Accepted)
+            AddLog("フィールドの表面を生成中です。");
+        else if (queued == S::Busy)
+            AddLog("別のフィールドを生成中です。完了後にもう一度ドロップしてください。");
+        else
+            AddLog("フィールドの生成を開始できませんでした。");
+        return;
+    }
     const string relative = MakeRelativeAssetPath(path);
     if (IsTextureFile(path))
     {
@@ -2856,7 +2966,9 @@ void ImGuiManager::BeginAssetDragSource(const filesystem::path& path, bool isDir
     }
     else
     {
-        const string relative = MakeRelativeAssetPath(path);
+        // Preserve the literal field path: filesystem::relative canonicalizes
+        // an absolute input and can hide links from the drop worker's checks.
+        const string relative = IsSceneFieldGraph(path) ? PathToUtf8(path) : MakeRelativeAssetPath(path);
         const auto type = AssetRegistry::Classify(path);
         bool sent = false;
         if (type == AssetType::Material || type == AssetType::Texture || type == AssetType::Noise)
