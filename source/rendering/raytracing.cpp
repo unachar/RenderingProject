@@ -2571,6 +2571,30 @@ XMFLOAT4 g_PreviousShadowDistances{};
         entry.StreamedRevision = cached.Arena.Version;
     }
 
+    void AccumulateBlasStorageStats(const BottomLevel& bottom)
+    {
+        if (!bottom.Result)
+        {
+            return;
+        }
+        const UINT64 bytes = bottom.Result->GetDesc().Width;
+        g_BlasStats.ResultBytes += bytes;
+        if (bottom.Clusters)
+        {
+            ++g_BlasStats.ClusteredBottomLevels;
+            g_BlasStats.ResultBytes += bottom.Clusters->GetDesc().Width;
+        }
+        if (bottom.Quantized)
+        {
+            ++g_BlasStats.Quantized;
+        }
+        if (bottom.Compacted && bottom.UncompactedBytes > bytes)
+        {
+            ++g_BlasStats.Compacted;
+            g_BlasStats.CompactionSavedBytes += bottom.UncompactedBytes - bytes;
+        }
+    }
+
     bool BuildScene(ID3D12GraphicsCommandList4* commandList, FrameResources& frame)
     {
         RenderProfiler::ScopedEvent profile("DXR Acceleration Structures", commandList);
@@ -2768,12 +2792,15 @@ XMFLOAT4 g_PreviousShadowDistances{};
                 ++iterator;
             }
         }
+        // Visit each cache node once: only the retained BLAS contribute to storage statistics.
+        g_BlasStats.ResultBytes = 0;
         for (auto* cache : {&frame.Geometry, &g_SharedBlas})
         {
             std::erase_if(*cache, [&](const auto& item) {
                 const auto& bottom = item.second;
                 if (bottom.LastSeen == g_Serial)
                 {
+                    AccumulateBlasStorageStats(bottom);
                     return false;
                 }
                 // The current slot's fence also covers earlier submissions using shared geometry.
@@ -2790,33 +2817,6 @@ XMFLOAT4 g_PreviousShadowDistances{};
             });
         }
         g_BlasStats.BottomLevels = static_cast<UINT>(frame.Geometry.size() + g_SharedBlas.size());
-        g_BlasStats.ResultBytes = 0;
-        for (const auto* cache : {&frame.Geometry, &g_SharedBlas})
-        {
-            for (const auto& [unused, bottom] : *cache)
-            {
-                if (!bottom.Result)
-                {
-                    continue;
-                }
-                const UINT64 bytes = bottom.Result->GetDesc().Width;
-                g_BlasStats.ResultBytes += bytes;
-                if (bottom.Clusters)
-                {
-                    ++g_BlasStats.ClusteredBottomLevels;
-                    g_BlasStats.ResultBytes += bottom.Clusters->GetDesc().Width;
-                }
-                if (bottom.Quantized)
-                {
-                    ++g_BlasStats.Quantized;
-                }
-                if (bottom.Compacted && bottom.UncompactedBytes > bytes)
-                {
-                    ++g_BlasStats.Compacted;
-                    g_BlasStats.CompactionSavedBytes += bottom.UncompactedBytes - bytes;
-                }
-            }
-        }
         g_InstanceCount = static_cast<UINT>(instances.size());
         if (instances.empty())
         {
