@@ -747,7 +747,7 @@ namespace MeshShaderRenderer
     void Prepare(RenderGraph& graph, RenderGraph::ResourceHandle instances, RenderGraph::ResourceHandle objects,
                  RenderGraph::ResourceHandle count, RenderGraph::ResourceHandle commands,
                  ID3D12Resource* objectResource, ID3D12Resource* countResource, ID3D12Resource* commandsResource,
-                 uint32_t capacity, uint32_t meshes)
+                 uint32_t capacity, uint32_t maxPossibleObjects, uint32_t meshes)
     {
         auto& s = Data();
         s.Active = false;
@@ -928,11 +928,17 @@ namespace MeshShaderRenderer
                     .ReadWrite(stats, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
                     .Write(fallback, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             },
-            [](ID3D12GraphicsCommandList* list) {
+            [maxPossibleObjects](ID3D12GraphicsCommandList* list) {
+                // The buffer capacity may still reflect a larger scene. Launch only for slots that can
+                // produce a compacted object; the shader guards against the actual GPU-written count.
+                if (maxPossibleObjects == 0)
+                {
+                    return;
+                }
                 RenderProfiler::ScopedEvent profile("Cluster Culling", list);
                 BindCompute(list);
                 list->SetPipelineState(Data().ClusterPSO.Get());
-                auto groups = Meshlets::DispatchDimensions(Data().ObjectCapacity);
+                const auto groups = Meshlets::DispatchDimensions(maxPossibleObjects);
                 list->Dispatch(groups[0], groups[1], groups[2]);
             });
         graph.AddPass(

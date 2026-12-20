@@ -1020,6 +1020,8 @@ void GPUDrivenRenderer::Prepare(RenderGraph& graph, RenderGraph::ResourceHandle 
                 list->Dispatch((Data().Slots + 63) / 64, 1, 1);
             }
         });
+    // GPUDrivenCompactCS emits at most one record per slot, reserving only up to Commands.Capacity().
+    const uint32_t maxPossibleCommands = (min)(slots, frame.Commands.Capacity());
     graph.AddPass(
         "Generate Indirect Commands",
         [=](RenderGraph::PassBuilder& builder) {
@@ -1029,10 +1031,9 @@ void GPUDrivenRenderer::Prepare(RenderGraph& graph, RenderGraph::ResourceHandle 
                 .ReadWrite(count, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
                 .Write(arguments, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         },
-        [bindCompute](ID3D12GraphicsCommandList* list) {
+        [bindCompute, maxPossibleCommands](ID3D12GraphicsCommandList* list) {
             RenderProfiler::ScopedEvent profile("Generate Indirect Commands", list);
             bindCompute(list, true);
-            const uint32_t maxPossibleCommands = (min)(Data().Slots, Frame().Commands.Capacity());
             if (maxPossibleCommands > 0)
             {
                 list->Dispatch((maxPossibleCommands + 63) / 64, 1, 1);
@@ -1052,7 +1053,7 @@ void GPUDrivenRenderer::Prepare(RenderGraph& graph, RenderGraph::ResourceHandle 
     {
         MeshShaderRenderer::Prepare(graph, instances, visible, count, arguments, frame.Visible.Resource(),
                                     frame.Count.Resource(), frame.Commands.Resource(), frame.Commands.Capacity(),
-                                    meshes);
+                                    maxPossibleCommands, meshes);
     }
     state.Active = true;
     for (const auto& [texture, users] : state.TextureUsers)

@@ -29,7 +29,7 @@ namespace MeshShaderRenderer
     void Prepare(RenderGraph& graph, RenderGraph::ResourceHandle instances, RenderGraph::ResourceHandle objects,
                  RenderGraph::ResourceHandle count, RenderGraph::ResourceHandle commands,
                  ID3D12Resource* objectResource, ID3D12Resource* countResource, ID3D12Resource* commandsResource,
-                 uint32_t capacity, uint32_t meshes);
+                 uint32_t capacity, uint32_t maxPossibleObjects, uint32_t meshes);
     bool Draw(ID3D12GraphicsCommandList* commands, GpuSceneBuffer& globalVertices);
     bool DrawSecondPass(ID3D12GraphicsCommandList* commands, GpuSceneBuffer& globalVertices);
     bool DrawVelocity(ID3D12GraphicsCommandList* commands, GpuSceneBuffer& globalVertices);
