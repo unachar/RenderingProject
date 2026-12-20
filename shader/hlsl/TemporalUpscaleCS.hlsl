@@ -217,7 +217,8 @@ float4 ReconstructHistory(float2 uv, float4 historyTexel)
 bool DepthMatches(float sampleDepth, float expectedDepth, float tolerance)
 {
     // Reverse Z uses zero for the sky. Keep even the farthest geometry distinct.
-    return (sampleDepth > 0) == (expectedDepth > 0) && abs(sampleDepth - expectedDepth) <= tolerance;
+    // Both predicates are cheap; don't serialize independent corner loads on a per-tap branch.
+    return all(bool2((sampleDepth > 0) == (expectedDepth > 0), abs(sampleDepth - expectedDepth) <= tolerance));
 }
 
 float HistoryDepthTolerance(float depth)
@@ -228,19 +229,16 @@ float HistoryDepthTolerance(float depth)
 }
 
 bool HistoryDepthMatches(float2 uv, float centerDepth, float expectedDepth, float footprintTolerance,
-                         bool searchFootprint)
+                         bool searchFootprint, bool acceptRidge)
 {
     // 履歴深度はポイントサンプリングする。前景と空を補間すると架空の面が生まれ、
     // 輪郭の AA に必要なサブピクセルの被覆が除外されてしまう。
     // 被覆がジッターに伴って移動するため、入力サンプル 1 個分の投影範囲を覆う。
     const float tolerance = max(HistoryDepthTolerance(expectedDepth), footprintTolerance);
-    [branch] if (DepthMatches(centerDepth, expectedDepth, tolerance))
+    const bool accepted = any(bool2(acceptRidge, DepthMatches(centerDepth, expectedDepth, tolerance)));
+    [branch] if (accepted || !searchFootprint)
     {
-        return true;
-    }
-    if (!searchFootprint)
-    {
-        return false;
+        return accepted;
     }
     const int2 maximumPixel = int2(Extent.zw) - 1;
     bool matches = false;
@@ -709,17 +707,6 @@ float4 Resolve(float2 uv, out float outputDepth, out float2 outputDetail, out fl
     }
 #endif
     float oldDepth = HistoryDepth.Load(int3(historyPixel, 0));
-    bool depthMatches;
-    if (subpixelAA)
-    {
-        // At independently moving boundaries a matching corner cannot validate the center color.
-        depthMatches = HistoryDepthMatches(oldUv, oldDepth, expected, footprintTolerance, !differentSurfaceMotion);
-    }
-    else
-    {
-        float filteredDepth = HistoryDepth.SampleLevel(LinearClamp, oldUv, 0);
-        depthMatches = DepthMatches(filteredDepth, expected, HistoryDepthTolerance(expected));
-    }
     // 細線が手前に残り得る画素だけ、補間前の保持フラグを読む。
     [branch] if (canRetainThinGeometry && oldDepth > depth + separation && nearest <= oldDepth + separation)
     {
@@ -743,9 +730,18 @@ float4 Resolve(float2 uv, out float outputDepth, out float2 outputDetail, out fl
     }
     // 新しく観測したサブピクセルの稜線は、最大の明るさで再開せず、
     // 以前の背景の上へ被覆を蓄積する必要がある。
-    if (observedThinGeometry && oldDepth < depth - separation)
+    const bool acceptRidge = observedThinGeometry && oldDepth < depth - separation;
+    bool depthMatches;
+    if (subpixelAA)
     {
-        depthMatches = true;
+        // 同じ速度の未確定な画素だけ、中心の不一致を四隅の深度で再判定する。
+        depthMatches = HistoryDepthMatches(oldUv, oldDepth, expected, footprintTolerance,
+                                           !differentSurfaceMotion, acceptRidge);
+    }
+    else
+    {
+        float filteredDepth = HistoryDepth.SampleLevel(LinearClamp, oldUv, 0);
+        depthMatches = acceptRidge || DepthMatches(filteredDepth, expected, HistoryDepthTolerance(expected));
     }
     if (!depthMatches)
     {
