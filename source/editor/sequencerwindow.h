@@ -8,6 +8,7 @@
 //  エンジン: ISequencerBackend 経由（sequencerbridge.cpp）。
 // ============================================================================
 #include "sequencerbackend.h"
+#include "sequencertrackindex.h"
 #include "timelinecurve.h"
 #include <imgui.h>
 #include <cstdint>
@@ -385,7 +386,8 @@ class SequencerWindow
     ViewSettings m_SavedSettings;
 
     std::vector<Row> m_Rows;
-    std::vector<EntityID> m_Objects;
+    SequencerTrackIndex<g_kINVALID_ENTITY> m_TrackIndex;
+    std::vector<EntityID> m_DirectorScratch;
     std::vector<int> m_VisibleRows;
     std::unordered_set<ImGuiID> m_Collapsed;
     std::unordered_map<ImGuiID, float> m_RowHeights;

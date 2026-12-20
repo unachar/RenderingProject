@@ -876,7 +876,7 @@ TimelineComponent* SequencerWindow::ResolveTimeline()
         m_DirectorPinned = false;
         return m_Backend.GetTimeline(selected);
     }
-    std::vector<EntityID>& directors = m_Objects; // 一時利用（BuildRows で作り直す）
+    std::vector<EntityID>& directors = m_DirectorScratch;
     directors.clear();
     m_Backend.CollectDirectors(directors);
     if (!directors.empty())
@@ -1142,15 +1142,7 @@ void SequencerWindow::HandleShortcuts(TimelineComponent& timeline)
 void SequencerWindow::BuildRows(TimelineComponent& timeline)
 {
     m_Rows.clear();
-    m_Objects.clear();
-    for (const auto& track : timeline.Tracks)
-    {
-        if (track.Target != g_kINVALID_ENTITY &&
-            std::find(m_Objects.begin(), m_Objects.end(), track.Target) == m_Objects.end())
-        {
-            m_Objects.push_back(track.Target);
-        }
-    }
+    m_TrackIndex.Refresh(timeline.Tracks);
     auto push = [&](RowKind kind, Category category, int depth, int parent, EntityID entity, int track, int channel,
                     int a, const char* label) -> int {
         Row row;
@@ -1179,8 +1171,9 @@ void SequencerWindow::BuildRows(TimelineComponent& timeline)
         return static_cast<int>(m_Rows.size()) - 1;
     };
     char label[96];
-    for (EntityID entity : m_Objects)
+    for (const auto& tracks : m_TrackIndex.Groups())
     {
+        const EntityID entity = tracks.Target;
         const SequencerEntityKind kind = m_Backend.GetEntityKind(entity);
         const char* kindName = "Object";
         Category category = Category::Generic;
@@ -1208,11 +1201,11 @@ void SequencerWindow::BuildRows(TimelineComponent& timeline)
 
         // Transform（Position / Rotation / Scale、ライトは Direction も同じグループ）
         int transform = -1;
-        for (int index = 0; index < static_cast<int>(timeline.Tracks.size()); ++index)
+        for (int index = tracks.First; index >= 0; index = m_TrackIndex.Next(index))
         {
             const auto& track = timeline.Tracks[index];
             const bool lightDirection = track.Property == TimelineProperty::LightDirection;
-            if (track.Target != entity || (!IsTransformProperty(track.Property) && !lightDirection))
+            if (!IsTransformProperty(track.Property) && !lightDirection)
             {
                 continue;
             }
@@ -1244,10 +1237,10 @@ void SequencerWindow::BuildRows(TimelineComponent& timeline)
         }
         // Animation（AnimationTime トラック、VMD レイヤー）
         int animation = -1;
-        for (int index = 0; index < static_cast<int>(timeline.Tracks.size()); ++index)
+        for (int index = tracks.First; index >= 0; index = m_TrackIndex.Next(index))
         {
             const auto& track = timeline.Tracks[index];
-            if (track.Target != entity || track.Property != TimelineProperty::AnimationTime)
+            if (track.Property != TimelineProperty::AnimationTime)
             {
                 continue;
             }
@@ -1268,10 +1261,10 @@ void SequencerWindow::BuildRows(TimelineComponent& timeline)
             }
         }
         // その他のプロパティ（FOV / Intensity / Color / Range / Spot Angle ...）とカメラカット
-        for (int index = 0; index < static_cast<int>(timeline.Tracks.size()); ++index)
+        for (int index = tracks.First; index >= 0; index = m_TrackIndex.Next(index))
         {
             const auto& track = timeline.Tracks[index];
-            if (track.Target != entity || IsTransformProperty(track.Property) ||
+            if (IsTransformProperty(track.Property) ||
                 track.Property == TimelineProperty::LightDirection || track.Property == TimelineProperty::AnimationTime)
             {
                 continue;
