@@ -1,0 +1,166 @@
+// Production queue + mock DX12 recorder. No GPU timing claim.
+#include <algorithm>
+#include <array>
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <iterator>
+#include <memory>
+#include <mutex>
+#include <random>
+#include <stdexcept>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+using namespace std;
+using UINT = unsigned;
+using Texel = array<float, 4>;
+using Values = vector<Texel>;
+using Pending = vector<pair<uint32_t, Values>>;
+constexpr UINT D3D12_TEXTURE_DATA_PITCH_ALIGNMENT = 256, DXGI_FORMAT_R32G32B32A32_FLOAT = 1;
+constexpr int D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE=2, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE=4,
+              D3D12_RESOURCE_STATE_COPY_DEST=1;
+struct CD3DX12_RANGE { int a,b; };
+struct D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+    uint64_t Offset; struct { UINT format,width,height,depth,pitch; } Footprint;
+};
+inline bool FAILED(int hr) { return hr < 0; }
+enum { Acquire, Map, Unmap, GiveBack, Copy, Barrier };
+struct Event {
+    int op,id,other; UINT first,n; Values data;
+    bool operator==(const Event&) const = default;
+};
+vector<Event> events;
+int attempts, frame, throwAt=-1;
+size_t examined;
+struct ID3D12Resource {
+    int id, outcome; vector<uint8_t> data;
+    int Map(int,const CD3DX12_RANGE*,void** result) {
+        events.push_back({::Map,id}); *result = outcome==2 ? nullptr : data.data(); return outcome==1 ? -1:0;
+    }
+    void Unmap(int,void*) { events.push_back({::Unmap,id}); }
+};
+template<typename T> struct ComPtr {
+    shared_ptr<T> data; T* Get() const {return data.get();}
+    explicit operator bool() const {return bool(data);} T* operator->() const {return Get();}
+};
+struct CD3DX12_RESOURCE_BARRIER {
+    int id; UINT from,to;
+    static auto Transition(ID3D12Resource* r,UINT a,UINT b){ return CD3DX12_RESOURCE_BARRIER{r->id,a,b}; }
+};
+struct CD3DX12_TEXTURE_COPY_LOCATION {
+    ID3D12Resource* r; UINT width;
+    CD3DX12_TEXTURE_COPY_LOCATION(ID3D12Resource* r, int) : r(r),width(0) {}
+    CD3DX12_TEXTURE_COPY_LOCATION(ID3D12Resource* r, D3D12_PLACED_SUBRESOURCE_FOOTPRINT f) : r(r),width(f.Footprint.width) {
+        assert(f.Offset==0 && f.Footprint.format==DXGI_FORMAT_R32G32B32A32_FLOAT && f.Footprint.height==1 &&
+               f.Footprint.depth==1 && f.Footprint.pitch==r->data.size());
+    }
+};
+struct Cmd {
+    void ResourceBarrier(int n,const CD3DX12_RESOURCE_BARRIER* b){
+        assert(n==1); events.push_back({Barrier,b->id,0,b->from,b->to});
+    }
+    void CopyTextureRegion(const CD3DX12_TEXTURE_COPY_LOCATION* dst,UINT first,int y,int z,
+                           const CD3DX12_TEXTURE_COPY_LOCATION* src,void* box){
+        assert(y==0 && z==0 && !box); Values data(src->width);
+        memcpy(data.data(),src->r->data.data(),src->width*16);
+        events.push_back({Copy,dst->r->id,src->r->id,first,src->width,move(data)});
+    }
+};
+int mode(int a){return (a+frame*7)%17;}
+ComPtr<ID3D12Resource> AcquireUploadBuffer(int*,UINT bytes){
+    int a=++attempts; if(a==throwAt) throw runtime_error("injected");
+    events.push_back({Acquire,a,0,0,bytes}); if(mode(a)==0) return {};
+    return {make_shared<ID3D12Resource>(ID3D12Resource{a,mode(a),vector<uint8_t>(bytes)})};
+}
+void ReleaseUploadBuffer(ComPtr<ID3D12Resource> r,UINT bytes,bool defer){
+    assert(!defer); events.push_back({GiveBack,r->id,0,0,bytes});
+}
+struct Upload {ComPtr<ID3D12Resource> r; UINT size; uint64_t fence;};
+vector<Upload> g_StreamingUploads;
+// INSERT_DATA
+struct TextureManager { static void UpdateDataTexture(int,uint32_t,Values); };
+// INSERT_PRODUCER
+void run(Cmd* commandList){
+    if(!commandList) return;
+    int d=0; int* device=&d;
+    // INSERT_RECORD
+}
+void reset(){
+    // INSERT_RESET
+}
+struct Ref { int width; bool resource=true,ready=false; Pending pending; };
+unordered_map<int,Ref> oracle;
+void add(int id, int width){
+    auto& t=g_DataTextures[id]; t.Width=width; t.Resource={make_shared<ID3D12Resource>(ID3D12Resource{id,0,{}})};
+    auto& o=oracle[id]; o.width=width; o.resource=true;
+}
+int serial;
+void enqueue(int id,UINT first,UINT n){
+    Values v(n); for(auto& t : v){ ++serial; t={float(serial),-float(serial),0.25f,1024.f};}
+    TextureManager::UpdateDataTexture(id,first,v);
+    auto i=oracle.find(id); if(i==oracle.end() || first>=UINT(i->second.width) || !n) return;
+    v.resize(min<UINT>(n,UINT(i->second.width)-first)); auto& items=i->second.pending;
+    Pending next;
+    for(auto& old:items) if(old.first!=first || old.second.size()>v.size()) next.push_back(old);
+    next.emplace_back(first,move(v)); items=move(next);
+}
+int cases;
+size_t check(bool cmd=true,int inject=-1){
+    ++cases; ++frame; attempts=0; examined=0; throwAt=inject;
+    events.clear(); g_StreamingUploads.clear();
+    vector<Event> expected; vector<pair<int,UINT>> stage;
+    int a=0; bool oracleThrow=false;
+    if(cmd) for(auto& [id,o]:oracle){
+        if(o.pending.empty() || !o.resource) continue;
+        if(o.ready) expected.push_back({Barrier,id,0,6,1});
+        for(auto& [first,v]:o.pending){
+            ++a; if(a==inject){oracleThrow=true;break;}
+            UINT n=UINT(v.size()), pitch=(16*n+255u)&~255u;
+            expected.push_back({Acquire,a,0,0,pitch});
+            if(mode(a)==0) continue;
+            expected.push_back({Map,a});
+            if(mode(a)<=2){ expected.push_back({GiveBack,a,0,0,pitch}); continue; }
+            expected.push_back({Unmap,a});
+            expected.push_back({Copy,id,a,first,n,v}); stage.emplace_back(a,pitch);
+        }
+        if(oracleThrow) break;
+        o.pending.clear(); o.ready=true; expected.push_back({Barrier,id,0,1,6});
+    }
+    Cmd c; bool threw=false;
+    try { run(cmd?&c:nullptr); } catch(const runtime_error&){threw=true;}
+    assert(threw==oracleThrow && events==expected && stage.size()==g_StreamingUploads.size());
+    for(size_t i=0;i<stage.size();++i){const auto& u=g_StreamingUploads[i];
+        assert(u.r->id==stage[i].first && u.size==stage[i].second && u.fence==0);}
+    for(const auto& [id,o]:oracle){
+        const auto& t=g_DataTextures.at(id); assert(t.Ready==o.ready && t.Pending==o.pending);
+    }
+    return examined;
+}
+int main(){
+    for(int i=0;i<256;++i) add(i,32+i%16);
+    enqueue(-1,0,1); enqueue(0,32,1); enqueue(1,0,0);
+    const auto idle=check();
+    enqueue(43,0,30); enqueue(43,0,1); enqueue(43,10,128); enqueue(43,0,2);
+    check(false); const auto one=check();
+    for(int i: {123,3,241,39,43,122}) enqueue(i,3,10);
+    check(true,2); const auto multiRetry=check();
+    // Missing resource keeps work outstanding. Insertion can rehash while an entry is pending.
+    enqueue(73,0,3); g_DataTextures.at(73).Resource={}; oracle.at(73).resource=false;
+    for(int i=256;i<384;++i) add(i,16);
+    check(); enqueue(10,3,5); check(); add(73,41); check();
+    mt19937 rng(240919);
+    for(int i=0;i<1800;++i){
+        int id=int(rng()%384);
+        for(int j=0,n=int(rng()%10);j<n;++j){
+            enqueue(i%3==0?id:int(rng()%390)-3, rng()%50,rng()%33);
+        }
+        check(i%31!=0,i%37==0?2:-1);
+    }
+    enqueue(8,0,2); reset(); oracle.clear(); add(1,10); const auto afterReset=check(); enqueue(1,0,1); check(); check();
+    printf("data-texture demand: %d frames parity; 256 registered, visits idle=%zu single=%zu multi-fallback=%zu\n",cases,idle,one,multiRetry);
+    fflush(stdout);
+    assert(idle==0 && one==1 && multiRetry==256 && afterReset==0);
+}

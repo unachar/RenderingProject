@@ -13,6 +13,7 @@
 #include <future>
 #include <cctype>
 #include <filesystem>
+#include <iterator>
 #include "frameconstants.h"
 #include "gpumemorybudget.h"
 #include "graphicslog.h"
@@ -36,6 +37,11 @@ namespace
         vector<pair<uint32_t, vector<array<float, 4>>>> Pending;
     };
 
+    // Under g_DataTextureMutex: a single dirty SRV can be found directly. With two
+    // or more, keep the original map order for uploads, barriers and allocation failures.
+    constexpr int kNoPendingDataTexture = -1;
+    constexpr int kMultiplePendingDataTextures = -2;
+    int g_PendingDataTextureSrv = kNoPendingDataTexture;
     mutex g_DataTextureMutex;
     unordered_map<int, DataTexture> g_DataTextures; // SRV → データテクスチャ
 }
@@ -1073,6 +1079,7 @@ void TextureManager::Uninit()
     {
         lock_guard<mutex> dataLock(g_DataTextureMutex);
         g_DataTextures.clear();
+        g_PendingDataTextureSrv = kNoPendingDataTexture;
     }
     m_DefaultTexture.Reset();
     m_ErrorTexture.Reset();
@@ -1753,6 +1760,11 @@ void TextureManager::UpdateDataTexture(int srvIndex, uint32_t firstTexel, vector
                             }),
                   pending.end());
     pending.emplace_back(firstTexel, move(texels));
+    if (g_PendingDataTextureSrv != srvIndex)
+    {
+        g_PendingDataTextureSrv =
+            g_PendingDataTextureSrv == kNoPendingDataTexture ? srvIndex : kMultiplePendingDataTextures;
+    }
 }
 
 bool TextureManager::IsDataTextureReady(int srvIndex)
@@ -1977,12 +1989,29 @@ void TextureManager::UpdateStreaming(ID3D12GraphicsCommandList* commandList)
         }
     }
     // データテクスチャ（マテリアルグラフの描画時評価プログラム / 時刻）
+    if (lock_guard<mutex> dataLock(g_DataTextureMutex); g_PendingDataTextureSrv != kNoPendingDataTexture)
     {
-        lock_guard<mutex> dataLock(g_DataTextureMutex);
-        for (auto& [srvIndex, texture] : g_DataTextures)
+        auto first = g_DataTextures.begin();
+        auto last = g_DataTextures.end();
+        if (g_PendingDataTextureSrv != kMultiplePendingDataTextures)
         {
-            if (texture.Pending.empty() || !texture.Resource)
+            first = g_DataTextures.find(g_PendingDataTextureSrv);
+            if (first != last)
             {
+                last = std::next(first);
+            }
+        }
+        bool waitingForResource = false;
+        for (auto it = first; it != last; ++it)
+        {
+            auto& texture = it->second;
+            if (texture.Pending.empty())
+            {
+                continue;
+            }
+            if (!texture.Resource)
+            {
+                waitingForResource = true;
                 continue;
             }
             if (texture.Ready)
@@ -2025,6 +2054,11 @@ void TextureManager::UpdateStreaming(ID3D12GraphicsCommandList* commandList)
                 D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             commandList->ResourceBarrier(1, &toRead);
             texture.Ready = true;
+        }
+        // Leave the hint intact on exceptions or if an unavailable resource still has work.
+        if (!waitingForResource)
+        {
+            g_PendingDataTextureSrv = kNoPendingDataTexture;
         }
     }
     // マテリアルグラフのライブ更新：動的テクスチャへ最新のピクセルをコピーする（同じ SRV 番号のまま）
