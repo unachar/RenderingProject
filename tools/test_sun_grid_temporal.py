@@ -3,7 +3,8 @@ Run: DXC=dxc VULKAN_INCLUDE=/usr/include python3 tools/test_sun_grid_temporal.py
 Real PrepareSunVolume + DispatchSunVolume, writer and shaft column reconstruction.
 Only the camera interface, controlled two-layer density and texture resource operations
 are staged. R16F stores, logical padded sample addresses and Z interpolation use
-buffer-backed shader operations. Not a native GPU frame, fog integral or FPS test.
+buffer-backed shader operations. The direct term is the analytic reference, not a marched fallback.
+Not a native GPU frame, fog integral or FPS test.
 """
 import os
 from pathlib import Path
@@ -48,7 +49,7 @@ namespace Camera {
 XMMATRIX XMMatrixInverse(void*, XMMATRIX view){auto& p=view.r[3];p={-p.x,-p.y,-p.z};return view;}
 void XMStoreFloat3(XMFLOAT3* p,XMFLOAT3 v){*p=v;}
 namespace AtmosphereLut { XMFLOAT3 ResolveSkySunDirection(){return direction;} }
-""" + section(source, '    SunConstants PrepareSunVolume(', '    void FillSimulationConstants')
+""" + section(source, '    SunVolumeMotion MakeSunVolumeMotion(', '    void FillSimulationConstants')
 
 
 def shader():
@@ -117,6 +118,12 @@ float CloudRaymarchLayerDensity(float3 p, CloudLayerParameters layer,uint i){
     float2 uv=(float2(lane%64,lane/64)+.5)/float2(64,32);
     float3 p=float3(Eye.x+(uv.x-.5)*112, (lane%3==0)?8:((lane%3==1)?27:46),
                     Eye.z+(uv.y-.5)*76);
+    if(Tag.y==2){
+        // Low-angle light: aim the receiver rectangle down the same sun line
+        // as the moving eye. Include wider projected receivers to cross the
+        // fully cached / mixed / direct region on both independent axes.
+        p.xz=Eye.xz+(p.y-min(Eye.y,L1.y))*CloudSunLight.xy+(uv-.5)*float2(700,800);
+    }
     float2 foot=p.xz+(L0.x-p.y)*CloudSunLight.xy;
     float exactTau=(max(0,L0.y-max(p.y,L0.x))*DensityAtFoot(foot,0)
                    +max(0,L1.y-max(p.y,L1.x))*DensityAtFoot(foot,1))
@@ -125,7 +132,10 @@ float CloudRaymarchLayerDensity(float3 p, CloudLayerParameters layer,uint i){
     float3 c=CloudSunGridCoord(p);
     float spacing=CloudSunLight.z/(N()*14); // controlled feature width in world units
     float w=CloudShaftGridConfidence(c.xy,spacing);
-    float grid=w>0?CloudShaftColumnVisibility(c,spacing,w):0;
+    // Measure the otherwise unused column even at weight 0. Needed to
+    // decompose transitions between fully direct and mixed receivers.
+    // This diagnostic read does not change what the production path draws.
+    float grid=CloudShaftColumnVisibility(c,spacing,w);
     Result[lane]=float4(lerp(exact,grid,w),exact,w,grid);
 }
 '''

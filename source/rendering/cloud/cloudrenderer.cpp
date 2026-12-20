@@ -8,6 +8,7 @@
 #include "proceduralio.h"
 #include "proceduralstudio.h"
 #include "science/core/scienceengine.h"
+#include <algorithm>
 #include <future>
 #include <DirectXPackedVector.h>
 #include <cstddef>
@@ -898,6 +899,8 @@ namespace
                 static_cast<float>(weight)};
     }
 
+    SunVolumeMotion MakeSunVolumeMotion(const Constants& medium);
+
     // 雲底でカメラの影を中心にした太陽方向の格子。
     SunConstants PrepareSunVolume(const Constants& medium)
     {
@@ -943,8 +946,32 @@ namespace
         const float slopeZ = direction.z / direction.y;
         // 光線に沿って雲底へ投影する。中心をテクセルに固定してカメラの微小移動で影が泳ぐのを防ぐ。
         const float offset = bottom - (std::min)(eye.y, top);
-        sun.Grid = {std::round((eye.x + slopeX * offset) / texel) * texel,
-                    std::round((eye.z + slopeZ * offset) / texel) * texel, bottom, top};
+        const float x = eye.x + slopeX * offset;
+        const float z = eye.z + slopeZ * offset;
+        sun.Grid = {std::round(x / texel) * texel, std::round(z / texel) * texel, bottom, top};
+        const auto& prior = g_SunVolumeLayout;
+        // A tiny oscillation across a half texel otherwise toggles two warped
+        // lattices and forces a complete 3D rebuild. Hold only on the same
+        // projection and never more than 1/32 texel past the usual threshold.
+        const float limit = texel * (0.5f + 1.0f / 32.0f);
+        const bool holdX = sun.Grid.x != prior.Grid.x && std::abs(x - prior.Grid.x) <= limit;
+        const bool holdZ = sun.Grid.y != prior.Grid.y && std::abs(z - prior.Grid.y) <= limit;
+        if ((holdX || holdZ) && g_SunVolumeComplete && prior.Sampling.x == resolution && prior.Light.z == width &&
+            prior.Light.x == slopeX && prior.Light.y == slopeZ && prior.Grid.z == bottom && prior.Grid.w == top &&
+            prior.Sampling.y == static_cast<float>(g_Settings.ShadowSlices))
+        {
+            // If any stripe is from an older wind/evolution/simulation state,
+            // preserving the layout would replace a fresh redraw with stale rows.
+            const SunVolumeMotion motion = MakeSunVolumeMotion(medium);
+            if (std::all_of(g_SunVolumeMotions.begin(), g_SunVolumeMotions.end(),
+                            [&](const auto& row) { return memcmp(&motion, &row, sizeof(motion)) == 0; }))
+            {
+                if (holdX)
+                    sun.Grid.x = prior.Grid.x;
+                if (holdZ)
+                    sun.Grid.y = prior.Grid.y;
+            }
+        }
         sun.Light = {slopeX, slopeZ, width, g_Settings.SunOpticalDepthScale};
         sun.Sampling.x = resolution;
         sun.Sampling.y = static_cast<float>(g_Settings.ShadowSlices);
@@ -975,14 +1002,8 @@ namespace
         return layout;
     }
 
-    void DispatchSunVolume(ID3D12GraphicsCommandList* commands, UINT index, const Constants& medium,
-                           const SunConstants& sun)
+    SunVolumeMotion MakeSunVolumeMotion(const Constants& medium)
     {
-        if (sun.Sampling.x == 0)
-        {
-            g_SunVolumeComplete = false;
-            return;
-        }
         SunVolumeMotion motion{};
         motion.Wind[0] = medium.Wind;
         if (g_SimulationBound && g_SimulationSnapshot)
@@ -997,7 +1018,18 @@ namespace
                 motion.Wind[i] = medium.AdditionalLayers[i - 1].Wind;
             }
         }
+        return motion;
+    }
 
+    void DispatchSunVolume(ID3D12GraphicsCommandList* commands, UINT index, const Constants& medium,
+                           const SunConstants& sun)
+    {
+        if (sun.Sampling.x == 0)
+        {
+            g_SunVolumeComplete = false;
+            return;
+        }
+        const SunVolumeMotion motion = MakeSunVolumeMotion(medium);
         const SunVolumeLayout layout = MakeSunVolumeLayout(medium, sun);
         const bool sameLayout = memcmp(&layout, &g_SunVolumeLayout, sizeof(layout)) == 0;
         UINT rowStride = 1;
