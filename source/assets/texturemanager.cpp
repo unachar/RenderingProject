@@ -118,10 +118,8 @@ static void ReleaseReplacedStreamingPixels(const shared_ptr<TextureStreamingStat
     {
         return;
     }
-    for (TextureMipUploadData& mip : replacedState->Mips)
-    {
-        vector<uint8_t>().swap(mip.Pixels);
-    }
+    // Borrowers need the heaps, not the CPU records or pixel buffers.
+    vector<TextureMipUploadData>().swap(replacedState->Mips);
 }
 
 static ComPtr<ID3D12CommandAllocator> g_BatchCmdAlloc;
@@ -486,8 +484,10 @@ ComPtr<ID3D12Resource> LoadReservedTextureToDevice(ID3D12Device* device, const T
     streaming->ResidentBytes = residentHeap->GetDesc().SizeInBytes;
     streaming->TailFirstMip = firstResidentMip;
     streaming->TileHeaps.resize(firstResidentMip);
-    streaming->Mips.resize(metadata.mipLevels);
-    for (UINT mip = 0; mip < metadata.mipLevels; ++mip)
+    // The permanent tail was uploaded above. Only mips before it can be
+    // promoted/evicted; don't look up tail images or retain records for them.
+    streaming->Mips.resize(firstResidentMip);
+    for (UINT mip = 0; mip < firstResidentMip; ++mip)
     {
         const Image* mipImage = image.GetImage(mip, 0, 0);
         if (!mipImage)
@@ -495,19 +495,10 @@ ComPtr<ID3D12Resource> LoadReservedTextureToDevice(ID3D12Device* device, const T
             continue;
         }
         auto& destination = streaming->Mips[mip];
-        // Mips from TailFirstMip onward stay resident in TailHeap and are never evicted or
-        // re-uploaded, so only the streamable mips need a CPU copy of their pixels.
-        const bool streamable = mip < firstResidentMip;
-        if (streamable)
-        {
-            destination.Pixels.assign(mipImage->pixels, mipImage->pixels + mipImage->slicePitch);
-        }
+        destination.Pixels.assign(mipImage->pixels, mipImage->pixels + mipImage->slicePitch);
         destination.RowPitch = static_cast<LONG_PTR>(mipImage->rowPitch);
         destination.SlicePitch = static_cast<LONG_PTR>(mipImage->slicePitch);
-        if (mip < standardMipCount)
-        {
-            destination.TileCount = tilings[mip].WidthInTiles * tilings[mip].HeightInTiles * tilings[mip].DepthInTiles;
-        }
+        destination.TileCount = tilings[mip].WidthInTiles * tilings[mip].HeightInTiles * tilings[mip].DepthInTiles;
     }
     auto* lifetime = new TextureHeapLifetime(streaming);
     const HRESULT lifetimeResult = texture->SetPrivateDataInterface(g_TextureHeapLifetimeId, lifetime);
@@ -1633,20 +1624,20 @@ void TextureManager::TouchTexture(int srvIndex)
 
 void TextureManager::OnFrameSubmitted(uint64_t fence)
 {
-    for (auto& retired : g_RetiredTextureHeaps)
+    if (fence == 0)
     {
-        if (retired.Fence == 0)
-        {
-            retired.Fence = fence;
-        }
+        return;
     }
-    for (auto& upload : g_StreamingUploads)
-    {
-        if (upload.Fence == 0)
+    // Both lists append unstamped work and retire entries without reordering the
+    // survivors. No earlier entry needs a fence after the first stamped entry.
+    const auto stampPendingSuffix = [fence](auto& entries) {
+        for (auto it = entries.rbegin(); it != entries.rend() && it->Fence == 0; ++it)
         {
-            upload.Fence = fence;
+            it->Fence = fence;
         }
-    }
+    };
+    stampPendingSuffix(g_RetiredTextureHeaps);
+    stampPendingSuffix(g_StreamingUploads);
 }
 
 namespace
