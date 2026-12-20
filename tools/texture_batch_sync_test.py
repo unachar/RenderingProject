@@ -96,7 +96,7 @@ int main() {
     CHECK(!g_UploadPool.empty() && g_UploadPool.front().Size == 24 * mib && poolBytes() == 24 * mib);
     auto reused = acquire(18 * mib);
     CHECK(reused.Get() == large.Get()); // The same allocation remains reusable at its original capacity.
-    g_UploadPool.clear();
+    ClearUploadPool();
 
     auto fill = acquire(8 * mib);
     if (!fill) return 2;
@@ -112,16 +112,17 @@ int main() {
     if (!oversize) return 2;
     giveBack(std::move(oversize), 1);
     CHECK(g_UploadPool.empty()); // No overflow of the actual retention budget.
-    g_UploadPool.clear();
+    ClearUploadPool();
     auto tiny = acquire(512);
     if (!tiny) return 2;
     giveBack(tiny, UINT64_MAX);
     CHECK(g_UploadPool.size() == 1 && poolBytes() == 512); // Request metadata is not capacity.
-    g_UploadPool.clear();
-    g_UploadPool.push_back({tiny, UINT64_MAX}); // Fault-inject overbudget metadata; no large allocation.
+    ClearUploadPool();
+    g_UploadPool.push_back({tiny, UINT64_MAX});
+    g_UploadPoolBytes = UINT64_MAX; // Fault-inject overbudget metadata; no large allocation.
     giveBack(tiny, 1);
     CHECK(g_UploadPool.size() == 1 && g_UploadPool.front().Resource.Get() == tiny.Get());
-    g_UploadPool.clear();
+    ClearUploadPool();
     giveBack(nullptr, 1);
     CHECK(g_UploadPool.empty());
 
@@ -187,7 +188,7 @@ int main() {
         CHECK(g_DeferredUploadReturns.size() == i);
         CHECK(g_UploadPool.size() == (i == 0 ? 1 : 0));
         CHECK(poolBytes() == (i == 0 ? 512 : 0));
-        g_UploadPool.clear();
+        ClearUploadPool();
     }
     failDrain = false;
     TextureManager::BeginTextureLoading();

@@ -140,6 +140,15 @@ struct UploadPoolEntry
 
 static vector<UploadPoolEntry> g_UploadPool;
 static vector<UploadPoolEntry> g_DeferredUploadReturns;
+// Sum of allocation capacities in the ready pool only, protected by g_UploadMutex.
+static UINT64 g_UploadPoolBytes = 0;
+
+static void ClearUploadPool()
+{
+    lock_guard<mutex> lock(g_UploadMutex);
+    g_UploadPool.clear();
+    g_UploadPoolBytes = 0;
+}
 
 struct StreamingUploadEntry
 {
@@ -639,7 +648,9 @@ ComPtr<ID3D12Resource> TextureManager::AcquireUploadBuffer(ID3D12Device* device,
         if (it->Size >= size)
         {
             ComPtr<ID3D12Resource> res = it->Resource;
+            const UINT64 capacity = it->Size;
             g_UploadPool.erase(it);
+            g_UploadPoolBytes -= capacity;
             return res;
         }
     }
@@ -678,22 +689,10 @@ void TextureManager::ReleaseUploadBuffer(ComPtr<ID3D12Resource> upload, UINT64 /
         // Upload heaps are system memory on discrete GPUs. Bound the cache as well,
         // so a single large import does not remain allocated for the whole session.
         constexpr uint64_t poolLimit = 32ull * 1024 * 1024;
-        uint64_t remaining = poolLimit;
-        if (capacity > remaining)
-        {
-            return;
-        }
-        for (const auto& entry : g_UploadPool)
-        {
-            if (entry.Size > remaining)
-            {
-                return;
-            }
-            remaining -= entry.Size;
-        }
-        if (capacity <= remaining)
+        if (capacity <= poolLimit && g_UploadPoolBytes <= poolLimit - capacity)
         {
             g_UploadPool.push_back({upload, capacity});
+            g_UploadPoolBytes += capacity; // Commit only after insertion succeeds.
         }
     }
 }
@@ -1079,7 +1078,7 @@ void TextureManager::Uninit()
     m_ErrorTexture.Reset();
     g_StreamingUploads.clear();
     g_RetiredTextureHeaps.clear();
-    g_UploadPool.clear();
+    ClearUploadPool();
     g_DeferredUploadReturns.clear();
     g_ReservedResourcesSupported = false;
     g_StreamingFrame = 1;

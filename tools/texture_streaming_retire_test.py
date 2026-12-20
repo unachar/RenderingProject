@@ -124,7 +124,7 @@ struct Result {
 struct Item {uint64_t fence, capacity; bool valid;};
 void populate(const vector<Item>& items) {
     g_StreamingUploads.clear();
-    g_UploadPool.clear();
+    ClearUploadPool();
     size_t id=0;
     for(const auto& item:items){
         ++id;

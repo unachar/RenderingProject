@@ -131,7 +131,7 @@ void* Stage(void* dst, const void* src, size_t n) {
 #undef memcpy
 
 void check(UINT bytes, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after, bool batch, Failure fail = None) {
-    g_UploadPool.clear();
+    ClearUploadPool();
     g_IsBatchLoading = batch;
     g_BatchListUsed = false;
     g_BatchCmdList.ptr = make_shared<ID3D12GraphicsCommandList>();
