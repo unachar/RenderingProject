@@ -39,40 +39,37 @@ void TransmittanceShadows::PrepareFrame()
     // マテリアル対応の DXR 影レイが有効なら、TLAS に入るキャスターは影レイが評価するので補助マップに描かない。
     // TLAS に入らない 3D スプライトだけを数える（InstancingSystem / RenderSystem の判定と同じ）。
     const bool materialRayShadows = Raytracing::UsesMaterialRayShadows();
-    for (EntityID entity : World::GetView<MaterialComponent>())
+    const auto candidates = materialRayShadows ? World::GetView<SpriteComponent, TransformComponent, MaterialComponent>()
+                                              : World::GetView<MaterialComponent>();
+    for (EntityID entity : candidates)
     {
-        if (materialRayShadows && !ComponentManager::HasComponent<SpriteComponent>(entity))
-        {
-            continue;
-        }
         if (EditorVisibility::IsHidden(entity) || ComponentManager::HasComponent<LightComponent>(entity))
         {
             continue;
         }
-        if (ComponentManager::HasComponent<MeshComponent>(entity) &&
-            ComponentManager::GetComponentUnchecked<MeshComponent>(entity).IsEnvironment)
+        const bool hasMesh = ComponentManager::HasComponent<MeshComponent>(entity);
+        if (hasMesh && ComponentManager::GetComponentUnchecked<MeshComponent>(entity).IsEnvironment)
         {
             continue;
         }
-        if (ComponentManager::HasComponent<SpriteComponent>(entity) &&
-            !ComponentManager::GetComponentUnchecked<SpriteComponent>(entity).Is3D)
+        const bool hasSprite = materialRayShadows || ComponentManager::HasComponent<SpriteComponent>(entity);
+        if (hasSprite && !ComponentManager::GetComponentUnchecked<SpriteComponent>(entity).Is3D)
         {
             continue;
         }
-        if (!ComponentManager::HasComponent<TransformComponent>(entity) ||
-            !(ComponentManager::HasComponent<MeshComponent>(entity) ||
-              ComponentManager::HasComponent<SpriteComponent>(entity) ||
-              ComponentManager::HasComponent<StaticModelComponent>(entity) ||
-              ComponentManager::HasComponent<AnimationModelComponent>(entity)))
+        if (!materialRayShadows &&
+            (!ComponentManager::HasComponent<TransformComponent>(entity) ||
+             !(hasMesh || hasSprite || ComponentManager::HasComponent<StaticModelComponent>(entity) ||
+               ComponentManager::HasComponent<AnimationModelComponent>(entity))))
         {
             continue;
         }
         const auto& source = ComponentManager::GetComponentUnchecked<MaterialComponent>(entity);
-        const UINT count = static_cast<UINT>(source.MaterialSlots.size());
-        for (UINT slot = 0; slot <= count; ++slot)
+        // Resolve(source) is slot zero, not a distinct fallback. An empty list still resolves the legacy material.
+        const size_t count = max(size_t{1}, source.MaterialSlots.size());
+        for (size_t slot = 0; slot < count; ++slot)
         {
-            const auto& material =
-                slot == count ? MaterialManager::Resolve(source) : MaterialManager::Resolve(source, slot);
+            const auto& material = MaterialManager::Resolve(source, slot);
             if (!MaterialSystem::CastsShadow(material))
             {
                 continue;
