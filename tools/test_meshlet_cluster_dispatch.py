@@ -56,16 +56,13 @@ def test_meshlet_cluster_dispatch():
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
-#include <limits>
-#include <span>
-#include <vector>
 using namespace std;
 using uint = uint32_t;
 struct uint3 { uint x, y, z; };
 struct ID3D12GraphicsCommandList {
     uint x=0,y=0,z=0,calls=0;
     void SetPipelineState(void*) {}
-    void Dispatch(uint a,uint b,uint c){ assert(!calls++);x=a;y=b;z=c; }
+    void Dispatch(uint a,uint b,uint c){ assert(calls==0);++calls;x=a;y=b;z=c; }
 };
 void BindCompute(ID3D12GraphicsCommandList*) {}
 namespace RenderProfiler { struct ScopedEvent { ScopedEvent(const char*,ID3D12GraphicsCommandList*){} }; }
