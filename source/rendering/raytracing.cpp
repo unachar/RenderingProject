@@ -1966,13 +1966,20 @@ XMFLOAT4 g_PreviousShadowDistances{};
         }
         auto* meshes = static_cast<GlassMesh*>(data);
         frame.GlassDescriptors.resize(count);
+        GlassMesh m{};
+        const RaytracingGeometry* previous = nullptr;
         for (UINT i = 0; i < count; ++i)
         {
             const auto& g = frame.SceneGeometry[i];
-            GlassMesh m{};
-            XMMATRIX world = XMLoadFloat4x4(&g.World);
-            XMStoreFloat4x4(&m.World, XMMatrixTranspose(world));
-            XMStoreFloat4x4(&m.NormalToWorld, XMMatrixInverse(nullptr, world));
+            // 同じエンティティのサブメッシュだけ行列を比較。材質・影情報は毎回書き直す。
+            if (!previous || (previous->SurfaceOwner >> 32) != (g.SurfaceOwner >> 32) ||
+                std::memcmp(&previous->World, &g.World, sizeof(g.World)) != 0)
+            {
+                const XMMATRIX world = XMLoadFloat4x4(&g.World);
+                XMStoreFloat4x4(&m.World, XMMatrixTranspose(world));
+                XMStoreFloat4x4(&m.NormalToWorld, XMMatrixInverse(nullptr, world));
+            }
+            previous = &g;
             UINT indexBitWidth = 0;
             if (g.Indices)
             {
