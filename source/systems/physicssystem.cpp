@@ -98,20 +98,28 @@ PhysicsTransform DecomposePhysicsTransform(FXMMATRIX matrix)
     return result;
 }
 
-XMMATRIX ConvertPhysicsWorldToModel(const PhysicsTransform& bodyTransform, const TransformComponent& entityTransform)
+namespace
 {
-    XMVECTOR determinant{};
-    const XMMATRIX entityWorldInverse = XMMatrixInverse(&determinant, BuildEntityWorld(entityTransform));
-    const XMVECTOR modelPosition = XMVector3TransformCoord(XMLoadFloat3(&bodyTransform.Position), entityWorldInverse);
+    struct RigModelSpace
+    {
+        XMMATRIX WorldInverse;
+        XMMATRIX RotationInverse;
 
-    // 回転行列は直交行列なので逆行列＝転置（一般の逆行列計算より速く、誤差も出ない）
-    const XMMATRIX entityRotationInverse = XMMatrixTranspose(BuildEntityRotation(entityTransform));
-    const XMMATRIX modelRotation =
-        XMMatrixRotationQuaternion(XMLoadFloat4(&bodyTransform.Rotation)) * entityRotationInverse;
+        explicit RigModelSpace(const TransformComponent& transform)
+            : WorldInverse(XMMatrixInverse(nullptr, BuildEntityWorld(transform))),
+              RotationInverse(XMMatrixTranspose(BuildEntityRotation(transform)))
+        {
+        }
 
-    XMFLOAT3 position{};
-    XMStoreFloat3(&position, modelPosition);
-    return modelRotation * XMMatrixTranslation(position.x, position.y, position.z);
+        XMMATRIX Convert(const PhysicsTransform& body) const
+        {
+            const XMVECTOR modelPosition = XMVector3TransformCoord(XMLoadFloat3(&body.Position), WorldInverse);
+            const XMMATRIX modelRotation = XMMatrixRotationQuaternion(XMLoadFloat4(&body.Rotation)) * RotationInverse;
+            XMFLOAT3 position{};
+            XMStoreFloat3(&position, modelPosition);
+            return modelRotation * XMMatrixTranslation(position.x, position.y, position.z);
+        }
+    };
 }
 
 XMMATRIX BuildPmxTransform(const XMFLOAT3& rotation, const XMFLOAT3& position)
@@ -832,6 +840,8 @@ void PhysicsSystem::ApplySimulationResults()
 void PmxBoneRig::Apply(const IPhysicsBackend& backend, AnimationModelResource& model,
                        const TransformComponent& transform) const
 {
+    // エンティティの変換はリグ内で共通。動的ボディを取得できた時だけ逆行列を作る。
+    std::optional<RigModelSpace> modelSpace;
     bool poseChanged = false;
     for (const BodyRuntime& body : m_Bodies)
     {
@@ -844,7 +854,11 @@ void PmxBoneRig::Apply(const IPhysicsBackend& backend, AnimationModelResource& m
         {
             continue;
         }
-        const XMMATRIX modelRigid = ConvertPhysicsWorldToModel(bodyPose, transform);
+        if (!modelSpace)
+        {
+            modelSpace.emplace(transform);
+        }
+        const XMMATRIX modelRigid = modelSpace->Convert(bodyPose);
         const XMMATRIX boneGlobal = XMLoadFloat4x4(&body.InverseOffset) * modelRigid;
         XMFLOAT4X4 stored{};
         XMStoreFloat4x4(&stored, boneGlobal);
