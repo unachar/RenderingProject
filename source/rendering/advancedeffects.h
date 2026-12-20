@@ -422,7 +422,9 @@ class AdvancedEffects final
         // With no fog, exposure or lens resolve, Composite and Resolve only copy scene color.
         // PostA is independent of the histogram/PostB alias. Leave that alias untouched here.
         const bool bloomOnly = bloomPass && !fog && !exposure && !motionBlur && !dof;
-        if (bloomOnly && EnsureBloomTargets())
+        const bool needsBloomMips = dualBloom || (postProcessEnabled && quality.LensFlare);
+        const auto prepareBloom = [&] { return !needsBloomMips || EnsureBloomTargets(); };
+        if (bloomOnly && prepareBloom())
         {
             BeginEffectRead(commands, scene, depth, nullptr);
             auto* result = ExecuteBloom(commands, slot, scene, depth, dualBloom, postProcessEnabled);
@@ -590,7 +592,7 @@ class AdvancedEffects final
         }
 
         // A failed direct allocation falls back to PostB without retrying or copying scene to itself.
-        if (bloomPass && !bloomOnly && EnsureBloomTargets())
+        if (bloomPass && !bloomOnly && prepareBloom())
         {
             result = ExecuteBloom(commands, slot, result, depth, dualBloom, postProcessEnabled);
         }
@@ -1090,33 +1092,32 @@ class AdvancedEffects final
         return BloomGpu(base);
     }
 
-    // ミップチェーンのブルーム、レンズフレア、雨雪を合成し、結果のテクスチャを返す。
-    // 結果は入力に使わなかった Post テクスチャに置き、全テクスチャをシェーダー読み取り状態にする。
-    static ID3D12Resource* ExecuteBloom(ID3D12GraphicsCommandList* commands, UINT slot, ID3D12Resource* input,
-                                        ID3D12Resource* depth, bool dualBloom, bool postProcessEnabled)
+    static UINT BloomMipSize(UINT size, UINT mip)
     {
-        const auto& quality = RenderQuality::Get();
-        ID3D12Resource* output = input == s_PostA.Get() ? s_PostB.Get() : s_PostA.Get();
-        const UINT tableBase = slot * kBloomTablesPerFrame;
-        ID3D12DescriptorHeap* heaps[] = {s_BloomHeap.Get()};
-        commands->SetDescriptorHeaps(1, heaps);
-        commands->SetComputeRootSignature(s_BloomRoot.Get());
-        BloomConstants constants{};
-        {
-            // b1 / b2 は合成パスだけが使うが、ルート引数は全ディスパッチで初期化しておく（デバッグレイヤー対策）
-            const FlareSourceConstants noFlare{};
-            commands->SetComputeRoot32BitConstants(2, sizeof(noFlare) / 4, &noFlare, 0);
-            commands->SetComputeRoot32BitConstants(3, sizeof(noFlare) / 4, &noFlare, 0);
-        }
-        constants.Threshold = (std::max)(0.0f, quality.BloomThreshold);
-        constants.Radius = std::clamp(quality.BloomRadius, 0.0f, 1.0f);
-        const auto mipSize = [](UINT size, UINT mip) {
-            return (std::max)(1u, size >> mip);
-        };
+        return (std::max)(1u, size >> mip);
+    }
+
+    static void RecordBloomDown(ID3D12GraphicsCommandList* commands, UINT tableBase, ID3D12Resource* input,
+                                BloomConstants& constants, UINT downLevels)
+    {
         // 縮小ミップチェーン。
         commands->SetPipelineState(s_BloomDownPso.Get());
-        Barrier(commands, s_BloomDown.Get(), kRead, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        for (UINT level = 0; level < s_BloomLevels; ++level)
+        if (downLevels == s_BloomLevels)
+        {
+            Barrier(commands, s_BloomDown.Get(), kRead, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        }
+        else
+        {
+            // LensFlare alone reads at most down mip 2. Deeper mips stay in kRead.
+            D3D12_RESOURCE_BARRIER begin[kMaxBloomLevels];
+            for (UINT mip = 0; mip < downLevels; ++mip)
+            {
+                begin[mip] = CD3DX12_RESOURCE_BARRIER::Transition(
+                    s_BloomDown.Get(), kRead, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, mip);
+            }
+            commands->ResourceBarrier(downLevels, begin);
+        }
+        for (UINT level = 0; level < downLevels; ++level)
         {
             // ミップごとに遷移する。入力ミップは読み取り状態、出力ミップは UAV のままにする。
             const bool first = level == 0;
@@ -1126,10 +1127,10 @@ class AdvancedEffects final
                     s_BloomDown.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kRead, level - 1);
                 commands->ResourceBarrier(1, &toRead);
             }
-            constants.DestinationWidth = mipSize(s_BloomWidth, level);
-            constants.DestinationHeight = mipSize(s_BloomHeight, level);
-            constants.SourceWidth = first ? s_Width : mipSize(s_BloomWidth, level - 1);
-            constants.SourceHeight = first ? s_Height : mipSize(s_BloomHeight, level - 1);
+            constants.DestinationWidth = BloomMipSize(s_BloomWidth, level);
+            constants.DestinationHeight = BloomMipSize(s_BloomHeight, level);
+            constants.SourceWidth = first ? s_Width : BloomMipSize(s_BloomWidth, level - 1);
+            constants.SourceHeight = first ? s_Height : BloomMipSize(s_BloomHeight, level - 1);
             constants.FirstLevel = first ? 1u : 0u;
             commands->SetComputeRoot32BitConstants(0, sizeof(constants) / 4, &constants, 0);
             commands->SetComputeRootDescriptorTable(
@@ -1138,8 +1139,12 @@ class AdvancedEffects final
             commands->Dispatch((constants.DestinationWidth + 7) / 8, (constants.DestinationHeight + 7) / 8, 1);
         }
         const auto lastToRead = CD3DX12_RESOURCE_BARRIER::Transition(
-            s_BloomDown.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kRead, s_BloomLevels - 1);
+            s_BloomDown.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kRead, downLevels - 1);
         commands->ResourceBarrier(1, &lastToRead);
+    }
+
+    static void RecordBloomUp(ID3D12GraphicsCommandList* commands, UINT tableBase, BloomConstants& constants)
+    {
         // Preserve the same geometric weights without storing an unbounded sum in FP16.
         commands->SetPipelineState(s_BloomUpPso.Get());
         Barrier(commands, s_BloomUp.Get(), kRead, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
@@ -1153,10 +1158,10 @@ class AdvancedEffects final
                     s_BloomUp.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kRead, level + 1);
                 commands->ResourceBarrier(1, &toRead);
             }
-            constants.DestinationWidth = mipSize(s_BloomWidth, level);
-            constants.DestinationHeight = mipSize(s_BloomHeight, level);
-            constants.SourceWidth = mipSize(s_BloomWidth, level + 1);
-            constants.SourceHeight = mipSize(s_BloomHeight, level + 1);
+            constants.DestinationWidth = BloomMipSize(s_BloomWidth, level);
+            constants.DestinationHeight = BloomMipSize(s_BloomHeight, level);
+            constants.SourceWidth = BloomMipSize(s_BloomWidth, level + 1);
+            constants.SourceHeight = BloomMipSize(s_BloomHeight, level + 1);
             const float coarseContribution = constants.Radius * coarseWeight;
             coarseWeight = 1.0f + coarseContribution;
             constants.Normalization = coarseContribution / coarseWeight;
@@ -1180,13 +1185,48 @@ class AdvancedEffects final
                 commands->ResourceBarrier(1, &toRead);
             }
         }
+    }
+
+    // ミップチェーンのブルーム、レンズフレア、雨雪を合成し、結果のテクスチャを返す。
+    // 結果は入力に使わなかった Post テクスチャに置き、全テクスチャをシェーダー読み取り状態にする。
+    static ID3D12Resource* ExecuteBloom(ID3D12GraphicsCommandList* commands, UINT slot, ID3D12Resource* input,
+                                        ID3D12Resource* depth, bool dualBloom, bool postProcessEnabled)
+    {
+        const auto& quality = RenderQuality::Get();
+        ID3D12Resource* output = input == s_PostA.Get() ? s_PostB.Get() : s_PostA.Get();
+        const UINT tableBase = slot * kBloomTablesPerFrame;
+        ID3D12DescriptorHeap* heaps[] = {s_BloomHeap.Get()};
+        commands->SetDescriptorHeaps(1, heaps);
+        commands->SetComputeRootSignature(s_BloomRoot.Get());
+        BloomConstants constants{};
+        {
+            // b1 / b2 は合成パスだけが使うが、ルート引数は全ディスパッチで初期化しておく（デバッグレイヤー対策）
+            const FlareSourceConstants noFlare{};
+            commands->SetComputeRoot32BitConstants(2, sizeof(noFlare) / 4, &noFlare, 0);
+            commands->SetComputeRoot32BitConstants(3, sizeof(noFlare) / 4, &noFlare, 0);
+        }
+        constants.Threshold = (std::max)(0.0f, quality.BloomThreshold);
+        constants.Radius = std::clamp(quality.BloomRadius, 0.0f, 1.0f);
+        // Only t1 (dual bloom) and t2 (Chapman ghost flare) read the pyramid.
+        // Weather, diffusion and celestial flares combine directly from their own inputs.
+        const bool lensFlareEnabled = postProcessEnabled && quality.LensFlare;
+        const UINT downLevels = dualBloom ? s_BloomLevels : lensFlareEnabled ? (std::min)(3u, s_BloomLevels) : 0u;
+        if (downLevels)
+        {
+            RecordBloomDown(commands, tableBase, input, constants, downLevels);
+        }
+        if (dualBloom && s_BloomLevels > 1)
+        {
+            RecordBloomUp(commands, tableBase, constants);
+        }
         // 合成。
         const bool weather = quality.WeatherEnabled;
-        const bool lensFlareEnabled = postProcessEnabled && quality.LensFlare;
         constants.DestinationWidth = s_Width;
         constants.DestinationHeight = s_Height;
-        constants.SourceWidth = s_BloomWidth;
-        constants.SourceHeight = s_BloomHeight;
+        // The combine shader does not use SourceSize today. Keep the logical base-mip
+        // extent valid even on combine-only frames, which may never allocate the pyramid.
+        constants.SourceWidth = (std::max)(1u, s_Width / 2);
+        constants.SourceHeight = (std::max)(1u, s_Height / 2);
         constants.Intensity = dualBloom ? std::clamp(quality.BloomIntensity, 0.0f, 1.0f) : 0.0f;
         constants.Normalization = 1.0f; // The upsample pyramid already stores normalized colors.
         constants.FlareIntensity = lensFlareEnabled ? (std::max)(0.0f, quality.LensFlareIntensity) : 0.0f;
@@ -1223,12 +1263,12 @@ class AdvancedEffects final
         commands->SetComputeRoot32BitConstants(0, sizeof(constants) / 4, &constants, 0);
         commands->SetComputeRoot32BitConstants(2, sizeof(sunFlare) / 4, &sunFlare, 0);
         commands->SetComputeRoot32BitConstants(3, sizeof(moonFlare) / 4, &moonFlare, 0);
-        const UINT flareMip = (std::min)(2u, s_BloomLevels - 1);
+        const UINT flareMip = lensFlareEnabled ? (std::min)(2u, downLevels - 1) : 0u;
         commands->SetComputeRootDescriptorTable(
             1, WriteBloomTable(tableBase + 2 * kMaxBloomLevels,
                                {{input, 0u},
-                                {BloomResultResource(), 0u},
-                                {s_BloomDown.Get(), flareMip},
+                                {dualBloom ? BloomResultResource() : nullptr, 0u},
+                                {lensFlareEnabled ? s_BloomDown.Get() : nullptr, flareMip},
                                 {depth, 0u},
                                 {cloud, 0u}},
                                output, 0));

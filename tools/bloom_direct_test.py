@@ -76,10 +76,11 @@ int main() {
         bool base=fog || (post && (flag(1) || (flag(2) && hasVelocity) || flag(3)));
         bool bloom=flag(9) || (post && (flag(10) || flag(11) || flag(12)));
         bool active=targets && (base || bloom);
-        bool direct=active && !base && chain;
+        bool needsMips=post && (quality.DualBloom || quality.LensFlare);
+        bool direct=active && !base && (!needsMips || chain);
         failures += copied!=direct || prepared!=direct || combined!=direct || full!=(active && !direct);
         failures += s_Frame!=UINT(active) || s_FogHistoryValid!=fog || s_ExposureReset==(post && flag(1));
-        failures += attempts!=UINT(active && !base);
+        failures += attempts!=UINT(active && !base && needsMips);
         failures += direct && (s_HalfActive || s_MegaLightsFog);
     }
     printf("Bloom direct: 8192 preflights, %u failures\n",failures);
@@ -89,7 +90,10 @@ int main() {
 with tempfile.TemporaryDirectory() as tmp:
     folder = Path(tmp)
     (folder / "test.cpp").write_text(source, encoding="utf-8")
-    subprocess.run(["cl", "/nologo", "/utf-8", "/std:c++20", "/EHsc", "/O2", "test.cpp"], cwd=folder, check=True)
+    if sys.platform == "win32":
+        subprocess.run(["cl", "/nologo", "/utf-8", "/std:c++20", "/EHsc", "/O2", "test.cpp"], cwd=folder, check=True)
+    else:
+        subprocess.run(["c++", "-std=c++20", "-O2", "test.cpp", "-o", "test.exe"], cwd=folder, check=True)
     subprocess.run([folder / "test.exe"], cwd=folder, check=True)
 
 # Optional integration pass: exercise the production DX12 transitions, descriptors and
