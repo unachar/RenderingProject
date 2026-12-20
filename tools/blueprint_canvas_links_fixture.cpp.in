@@ -1,0 +1,155 @@
+#include "unablueprint.h"
+#include <algorithm>
+#include <array>
+#include <cassert>
+#include <chrono>
+#include <cstdio>
+#include <random>
+#include <tuple>
+#include <unordered_map>
+#include <unordered_set>
+namespace Una { struct ScriptRuntimeInstance {}; }
+namespace BP = Una::Blueprint;
+size_t pinVisits{};
+#ifdef COUNT_PIN_VISITS
+#define VISIT_PIN() static_cast<void>(++pinVisits)
+#else
+#define VISIT_PIN() static_cast<void>(0)
+#endif
+/* lookup */
+struct ImVec2 {float x, y;};
+struct ImVec4 {float x, y, z, w;};
+/* color */
+using Event = std::tuple<bool, uint32_t, uint32_t, uint32_t, float, float, float, float, float>;
+std::vector<Event> calls;
+namespace Nodes {
+    using LinkId = uint32_t;
+    using PinId = uint32_t;
+    void Link(LinkId id, PinId a, PinId b, ImVec4 c, float width) {
+        calls.emplace_back(false, id, a, b, c.x,c.y,c.z,c.w,width);
+    }
+    void Flow(LinkId id) { calls.emplace_back(true, id, 0,0,0,0,0,0,0); }
+}
+std::vector<uint32_t> selection, queryIds;
+std::vector<size_t> membership;
+bool checkMembership=true;
+const auto& SelectedNodes() { return selection; }
+struct { std::unordered_set<uint32_t> ExecutedThisFrame; std::unordered_map<uint32_t,double> FlashTimes; } s;
+double Now(){ return 1000.0; }
+/* draws */
+size_t fixtures{}, events{}, flows{};
+std::pair<size_t,size_t> verify(BP::Graph& g) {
+    queryIds = {0, 1, UINT32_MAX, UINT32_MAX-1};
+    for (auto& n : g.Nodes) {
+        for (auto* pins : {&n.Inputs,&n.Outputs})
+            for (auto& p : *pins) queryIds.push_back(p.Id);
+    }
+    for (auto& l : g.Links) { queryIds.push_back(l.From); queryIds.push_back(l.To); }
+    calls.clear(); membership.clear(); pinVisits=0;
+    before::Run(g); auto old=calls; auto mask=membership; auto scans=pinVisits;
+    calls.clear(); membership.clear(); pinVisits=0;
+    after::Run(g); assert(old==calls && mask==membership);
+    ++fixtures; events+=calls.size();
+    for (auto& e:calls) flows+=std::get<0>(e);
+    return {scans,pinVisits};
+}
+BP::Graph make(size_t n) {
+    BP::Graph g;
+    uint32_t id=1;
+    for (size_t i=0; i<n; ++i) {
+        auto& node=g.Nodes.emplace_back(); node.Id=id++;
+        for (int k=0; k<6; ++k) {
+            auto& p=(k<3?node.Inputs:node.Outputs).emplace_back();
+            p.Id=id++; p.IsInput=k<3; p.Type=static_cast<BP::PinType>((i+k)%17);
+        }
+    }
+    for(size_t i=1; i<n; ++i) {
+        auto& a=g.Nodes[i-1]; auto& b=g.Nodes[i];
+        g.Links.push_back({id++, a.Outputs[0].Id, b.Inputs[0].Id});
+        g.Links.push_back({id++, b.Outputs[2].Id, a.Inputs[1].Id});
+    }
+    return g;
+}
+int main() {
+    BP::Graph g; auto cost=verify(g); assert(cost.first==0 && cost.second==0);
+    auto edits=make(24);
+    std::mt19937 rng(8237);
+    for (int i=0; i<240; ++i) {
+        if (i%12==0) edits=make(20+rng()%5);
+        auto& nodes=edits.Nodes; auto& links=edits.Links;
+        auto& n=nodes[rng()%nodes.size()];
+        switch (i%12) {
+            case 0: links.clear(); break;
+            case 1: links.push_back({1,n.Outputs[1].Id,UINT32_MAX}); break;
+            case 2: links.push_back({0,0,0}); nodes[0].Inputs[0].Id=0; break;
+            case 3: for(int j=0;j<10;++j) links.push_back({1,n.Outputs[0].Id,n.Inputs[0].Id}); break;
+            case 4: n.Inputs[0].Id=n.Outputs[0].Id; n.Inputs[0].Type=BP::PinType::Wildcard; break;
+            case 5: nodes[1].Inputs[0].Id=nodes[0].Outputs[0].Id;
+                    links.push_back({2,nodes[1].Inputs[0].Id,nodes[1].Inputs[0].Id}); break;
+            case 6: std::reverse(nodes.begin(),nodes.end()); break;
+            case 7: nodes[0].Id=nodes[1].Id=0; n.Outputs[0].Type=BP::PinType::Exec; break;
+            case 8: nodes.erase(nodes.begin()); break;
+            case 9: std::shuffle(links.begin(),links.end(),rng); break;
+            case 10: nodes[0].Inputs.clear(); nodes[0].Outputs.clear(); break;
+            case 11: for(auto& l:links) std::swap(l.From,l.To); break;
+        }
+        selection.clear(); s.ExecutedThisFrame.clear(); s.FlashTimes.clear();
+        for(auto& node:nodes) {
+            if(i%3 && rng()%3==0) selection.push_back(node.Id);
+            if(rng()%2) s.ExecutedThisFrame.insert(node.Id);
+            s.FlashTimes[node.Id]=Now()-(rng()%3==0?0.25:0.125);
+        }
+        verify(edits);
+    }
+    for (int i=0; i<180; ++i) {
+        auto r=make(rng()%32+1);
+        // Real graphs and deliberately malformed saved IDs, including broken endpoints.
+        for (auto& n:r.Nodes) {
+            if (rng()%7==0) n.Id=rng()%9;
+            for (auto* pins:{&n.Inputs,&n.Outputs})
+                for (auto& p:*pins) if (rng()%7==0) p.Id=rng()%13;
+        }
+        for (auto& l:r.Links) {
+            if (rng()%7==0) l.Id=13;
+            if (rng()%9==0) l.From=UINT32_MAX;
+            if (rng()%9==0) l.To=0;
+            if (rng()%9==0) std::swap(l.From,l.To);
+        }
+        if (i%2) std::shuffle(r.Nodes.begin(),r.Nodes.end(),rng);
+        if (i%3) std::shuffle(r.Links.begin(),r.Links.end(),rng);
+        verify(r);
+    }
+    auto sparse=make(512);
+    sparse.Links.clear();
+    cost=verify(sparse); assert(cost.first==0 && cost.second==0);
+    sparse.Links.push_back({1,sparse.Nodes.back().Outputs[2].Id,sparse.Nodes.back().Inputs[1].Id});
+    cost=verify(sparse); assert(cost.first==cost.second);
+    auto uniqueCost=cost.second;
+    sparse.Links.resize(128,sparse.Links.front());
+    cost=verify(sparse); assert(cost.first==128*uniqueCost && cost.second==uniqueCost);
+    sparse=make(512); sparse.Links.resize(8);
+    cost=verify(sparse); assert(cost.second<=5*6); // all requested pins in first 5 nodes
+    auto dense=make(512);
+    for (auto& n:dense.Nodes){s.ExecutedThisFrame.insert(n.Id); s.FlashTimes[n.Id]=Now();}
+    cost=verify(dense);
+#ifdef COUNT_PIN_VISITS
+    std::printf("%zu fixtures, %zu ordered Link/Flow calls (%zu Flow); 512 nodes / %zu wires: endpoint pin visits %zu -> %zu\n",
+                fixtures,events,flows,dense.Links.size(),cost.first,cost.second); std::fflush(stdout);
+    assert(flows>0 && cost.second==dense.Nodes.size()*6 && cost.second*100<cost.first);
+#else
+    checkMembership=false;
+    std::array<double,11> us[2]{};
+    auto run=[&](int variant){
+        calls.clear();
+        auto start=std::chrono::steady_clock::now();
+        (variant?after::Run:before::Run)(dense);
+        return std::chrono::duration<double,std::micro>(std::chrono::steady_clock::now()-start).count();
+    };
+    for(size_t i=0;i<us[0].size();++i) {
+        for(int j=0;j<2;++j){int v=(j+int(i))%2;us[v][i]=run(v);}
+    }
+    for(auto& a:us) std::sort(a.begin(),a.end());
+    std::printf("Dense connection setup + wire submission shared CPU median %.1f -> %.1f us (not full editor)\n",
+                us[0][5],us[1][5]);
+#endif
+}

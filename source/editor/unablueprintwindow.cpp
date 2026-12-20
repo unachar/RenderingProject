@@ -1544,7 +1544,58 @@ namespace
     // ------------------------------------------------------------------ ノードの描画
     struct FrameContext
     {
-        std::unordered_set<uint32_t> Connected;
+        struct Endpoint
+        {
+            uint32_t Owner = 0;
+            BP::PinType Type{};
+            bool Found = false;
+        };
+        std::unordered_map<uint32_t, Endpoint> Connected;
+
+        // Both the pin widgets and the wires use this frame's pre-edit graph. Keep
+        // dangling IDs in the set (linked widget), but omit their unresolved wires.
+        explicit FrameContext(const BP::Graph& graph)
+        {
+            for (const auto& link : graph.Links)
+            {
+                Connected.try_emplace(link.From);
+                Connected.try_emplace(link.To);
+            }
+            // Single wires in a large mostly unconnected graph need no index walk.
+            if (Connected.size() <= 4)
+            {
+                for (auto& [id, endpoint] : Connected)
+                {
+                    const BP::Pin* pin = nullptr;
+                    if (const auto* owner = graph.FindPinOwner(id, &pin))
+                    {
+                        endpoint = {owner->Id, pin->Type, true};
+                    }
+                }
+                return;
+            }
+            size_t remaining = Connected.size();
+            for (const auto& node : graph.Nodes)
+            {
+                // Match FindPinOwner's first match even for duplicate serialized IDs.
+                for (const auto* pins : {&node.Inputs, &node.Outputs})
+                {
+                    for (const auto& pin : *pins)
+                    {
+                        const auto it = Connected.find(pin.Id);
+                        if (it != Connected.end() && !it->second.Found)
+                        {
+                            it->second = {node.Id, pin.Type, true};
+                            if (--remaining == 0)
+                            {
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         Una::ScriptRuntimeInstance* Runtime = nullptr;
         ImVec2 VisibleMin{};
         ImVec2 VisibleMax{};
@@ -2228,13 +2279,8 @@ namespace
         Una::ScriptRuntimeInstance* runtime = DebugRuntime();
         UpdateExecutionFlash(runtime, graph);
 
-        FrameContext frame;
+        FrameContext frame(graph);
         frame.Runtime = runtime;
-        for (const auto& link : graph.Links)
-        {
-            frame.Connected.insert(link.From);
-            frame.Connected.insert(link.To);
-        }
 
         GraphVisuals::PushCanvasStyle();
         Nodes::PushStyleVar(Nodes::StyleVar_LinkStrength, 120.0f);
@@ -2287,28 +2333,26 @@ namespace
         }
         for (const auto& link : graph.Links)
         {
-            const BP::Pin* from = nullptr;
-            const BP::Pin* to = nullptr;
-            const BP::Node* fromNode = graph.FindPinOwner(link.From, &from);
-            const BP::Node* toNode = graph.FindPinOwner(link.To, &to);
-            if (!fromNode || !toNode)
+            const auto& from = frame.Connected.at(link.From);
+            const auto& to = frame.Connected.at(link.To);
+            if (!from.Found || !to.Found)
             {
                 continue;
             }
-            const bool exec = from->Type == BP::PinType::Exec;
-            ImVec4 color = PinColorVec(from->Type == BP::PinType::Wildcard ? to->Type : from->Type);
+            const bool exec = from.Type == BP::PinType::Exec;
+            ImVec4 color = PinColorVec(from.Type == BP::PinType::Wildcard ? to.Type : from.Type);
             float thickness = exec ? 3.0f : 2.2f;
             if (!selected.empty())
             {
-                const bool adjacent = selected.count(fromNode->Id) || selected.count(toNode->Id);
+                const bool adjacent = selected.count(from.Owner) || selected.count(to.Owner);
                 color.w = adjacent ? 1.0f : 0.35f;
                 thickness += adjacent ? 0.8f : 0.0f;
             }
             Nodes::Link(Nodes::LinkId(link.Id), Nodes::PinId(link.From), Nodes::PinId(link.To), color, thickness);
             // 実行された線を流す（UE の再生中のデバッグ表示）
-            if (exec && s.ExecutedThisFrame.count(toNode->Id))
+            if (exec && s.ExecutedThisFrame.count(to.Owner))
             {
-                const auto flash = s.FlashTimes.find(fromNode->Id);
+                const auto flash = s.FlashTimes.find(from.Owner);
                 if (flash != s.FlashTimes.end() && Now() - flash->second < 0.25)
                 {
                     Nodes::Flow(Nodes::LinkId(link.Id));
