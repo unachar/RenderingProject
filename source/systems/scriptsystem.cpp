@@ -125,6 +125,12 @@ void ScriptSystem::DispatchContactEvents()
     {
         return;
     }
+    // No callback can attach another script until at least one receiver exists.
+    if (ComponentManager::GetDenseEntities<ScriptComponent>().empty())
+    {
+        physics->DiscardContactEvents();
+        return;
+    }
     std::vector<PhysicsContactEvent> events;
     physics->TakeContactEvents(events);
     for (const PhysicsContactEvent& contactEvent : events)

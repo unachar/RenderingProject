@@ -214,6 +214,12 @@ class PhysicsSystem final : public SystemBase
     // たまった接触イベントを outEvents へ移す（呼んだ後は空になる）。発生順に並ぶ。
     void TakeContactEvents(vector<PhysicsContactEvent>& outEvents);
 
+    // Consume undeliverable events but keep queue capacity and the published touching pairs.
+    void DiscardContactEvents()
+    {
+        m_PendingContactEvents.clear();
+    }
+
     // 直前の固定ステップで接触しているエンティティの組（エディターの接触点ギズモ用）
     const map<ContactPairKey, PhysicsContactEvent>& GetTouchingPairs() const
     {

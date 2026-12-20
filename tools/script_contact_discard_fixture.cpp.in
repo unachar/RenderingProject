@@ -1,0 +1,174 @@
+// The backend supplies raw contacts, and the VM observer can change attachments during dispatch.
+// Collection, pending queue, readiness checks and dispatch are the actual engine functions.
+#include <algorithm>
+#include <array>
+#include <cassert>
+#include <chrono>
+#include <compare>
+#include <cstdint>
+#include <cstdio>
+#include <map>
+#include <memory>
+#include <optional>
+#include <random>
+#include <tuple>
+#include <utility>
+#include <vector>
+using namespace std;
+using EntityID = uint32_t;
+constexpr EntityID g_kINVALID_ENTITY = UINT32_MAX;
+constexpr uint64_t kBoneBodyUserDataFlag = 1ull << 31;
+namespace DirectX { struct XMFLOAT3 { float x,y,z; auto operator<=>(const XMFLOAT3&) const = default; }; }
+using DirectX::XMFLOAT3;
+@DECLARATIONS@
+struct Backend {
+    vector<PhysicsContact> contacts;
+    bool IsAvailable() const { return true; }
+    void GetActiveContacts(vector<PhysicsContact>& out) const { out.insert(out.end(),contacts.begin(),contacts.end()); }
+};
+struct PhysicsSystem {
+    struct ContactPairKey { EntityID First, Second; bool IsTrigger; auto operator<=>(const ContactPairKey&) const = default; };
+    uint8_t m_ActiveEngineMask = 1;
+    array<Backend*,3> m_Backends{};
+    map<ContactPairKey, PhysicsContactEvent> m_TouchingPairs;
+    vector<PhysicsContactEvent> m_PendingContactEvents;
+    vector<PhysicsContact> m_ContactScratch;
+    void CollectContactEvents();
+    void TakeContactEvents(vector<PhysicsContactEvent>& outEvents);
+    @DISCARD@
+};
+struct SystemManager {
+    static inline PhysicsSystem* system = nullptr;
+    template<class T> static T* GetSystem(){return system;}
+};
+struct ScriptSystem { void DispatchContactEvents(); void LegacyDispatch(); };
+namespace Una {
+struct ScriptRuntimeInstance { bool Started=true, HasCompileError=false, HasRuntimeError=false; unsigned serial; };
+struct VirtualMachine { static void InvokeContactCallback(ScriptRuntimeInstance&,EntityID,ContactCallback,EntityID,
+                                                          const XMFLOAT3&,const XMFLOAT3&); };
+}
+struct ScriptComponent { bool Enabled=true; shared_ptr<Una::ScriptRuntimeInstance> Runtime; };
+using Call = tuple<unsigned, EntityID, Una::ContactCallback, EntityID, XMFLOAT3, XMFLOAT3>;
+struct State {
+    vector<EntityID> dense;
+    map<EntityID,ScriptComponent> scripts;
+    vector<Call> calls;
+    size_t probes=0;
+    unsigned serial=0;
+    unsigned action=0;
+    void attach(EntityID id) {
+        if(!scripts.contains(id)) dense.push_back(id);
+        auto& s=scripts[id]; s={};
+        s.Runtime=make_shared<Una::ScriptRuntimeInstance>(); s.Runtime->serial=++serial;
+    }
+    void remove(EntityID id) { scripts.erase(id); erase(dense,id); }
+};
+State* state=nullptr;
+struct Registry {
+    static bool IsAlive(EntityID id) { ++state->probes; return id<16384; }
+};
+struct ComponentManager {
+    template<class T> static bool HasComponent(EntityID id){return state->scripts.contains(id);}
+    template<class T> static T& GetComponentUnchecked(EntityID id){return state->scripts.at(id);}
+    template<class T> static const vector<EntityID>& GetDenseEntities(){return state->dense;}
+};
+void Una::VirtualMachine::InvokeContactCallback(ScriptRuntimeInstance& rt,EntityID id,ContactCallback cb,EntityID other,
+                                               const XMFLOAT3& point,const XMFLOAT3& normal) {
+    state->calls.emplace_back(rt.serial,id,cb,other,point,normal);
+    unsigned serial=rt.serial;
+    switch (exchange(state->action,0u)) {
+    case 1: state->remove(id); state->remove(other); break;
+    case 2: state->attach(other); break;
+    case 3: state->remove(id); state->attach(id); state->attach(other); break;
+    }
+    assert(rt.serial==serial); // current callback pins a runtime even after removal / replacement
+}
+@PRODUCTION@
+auto fields(const PhysicsContactEvent& e){return tie(e.Phase,e.IsTrigger,e.EntityA,e.EntityB,e.Point,e.Normal);}
+struct Run {
+    Backend backend;
+    PhysicsSystem physics;
+    State ecs;
+    ScriptSystem scripts;
+    bool legacy;
+    size_t grows=0;
+    explicit Run(bool old) : legacy(old) {physics.m_Backends[0]=&backend;}
+    void collect(const vector<PhysicsContact>& contacts) {
+        backend.contacts=contacts;
+        const auto cap=physics.m_PendingContactEvents.capacity();
+        physics.CollectContactEvents();
+        grows+=(physics.m_PendingContactEvents.capacity()>cap);
+    }
+    void dispatch() {
+        state=&ecs; SystemManager::system=&physics;
+        if(legacy) scripts.LegacyDispatch(); else scripts.DispatchContactEvents();
+    }
+};
+void same(const Run& a,const Run& b) {
+    const auto& ap=a.physics.m_PendingContactEvents; const auto& bp=b.physics.m_PendingContactEvents;
+    assert(ap.size()==bp.size());
+    for(size_t i=0;i<ap.size();++i) assert(fields(ap[i])==fields(bp[i]));
+    const auto& am=a.physics.m_TouchingPairs; const auto& bm=b.physics.m_TouchingPairs;
+    assert(am.size()==bm.size());
+    auto j=bm.begin(); for(auto& [k,v] : am) { assert(k==j->first && fields(v)==fields(j->second)); ++j; }
+    assert(a.ecs.calls==b.ecs.calls && a.ecs.dense==b.ecs.dense && a.ecs.serial==b.ecs.serial);
+}
+vector<PhysicsContact> contacts(unsigned n){
+    vector<PhysicsContact> out;
+    for(unsigned i=1;i<=n;++i) out.push_back({0,i,{float(i),0,1},{1,-2,3},i%3==0});
+    return out;
+}
+int main(int argc,char**) {
+    Run a(true),b(false);
+    auto stable=contacts(4096);
+    // A full pending queue over multiple fixed steps is drained even when nobody can receive it.
+    for(unsigned i=0;i<17;++i){a.collect(stable);b.collect(stable);}
+    same(a,b);
+    assert(b.physics.m_PendingContactEvents.size()==65536);
+    a.dispatch();b.dispatch();same(a,b);assert(b.physics.m_PendingContactEvents.empty());
+    // Adding a script after dispatch must not replay discarded Enter or accumulated Stay events.
+    a.ecs.attach(1);b.ecs.attach(1);a.dispatch();b.dispatch();same(a,b);assert(b.ecs.calls.empty());
+    a.collect(stable);b.collect(stable);a.dispatch();b.dispatch();same(a,b);
+    assert(b.ecs.calls.size()==1 && get<2>(b.ecs.calls[0])==Una::ContactCallback::CollisionStay);
+    // Distinct events, duplicate raw bodies, triggers, removals / replacement and later attaches.
+    mt19937 rng(5541); size_t calls=1;
+    for(unsigned frame=0; frame<600; ++frame){
+        vector<PhysicsContact> c;
+        for(unsigned k=0,n=rng()%60;k<n;++k){
+            uint64_t x=rng()%12,y=rng()%12;
+            if(k%5==0)x=(x<<32)|kBoneBodyUserDataFlag|5;
+            c.push_back({x,y,{float(k),1,2},{0,1,-1},k%4==0});
+            if(k%8==0)c.push_back(c.back());
+        }
+        a.collect(c);b.collect(c);
+        const EntityID id=rng()%12; unsigned flags=rng()%8;
+        for(auto* r:{&a,&b}){
+            auto& s=r->ecs; s.calls.clear(); s.action=frame%4;
+            if(frame%19==0){s.scripts.clear();s.dense.clear();}
+            if(flags==1)s.remove(id);
+            if(flags>=2){s.attach(id);auto& comp=s.scripts.at(id);
+                comp.Enabled=flags!=2;
+                comp.Runtime->Started=flags!=3;
+                comp.Runtime->HasCompileError=flags==4;comp.Runtime->HasRuntimeError=flags==5;
+                if(flags==6)comp.Runtime.reset();}
+        }
+        same(a,b); if(frame%5!=0){a.dispatch();b.dispatch();same(a,b);}
+        calls+=a.ecs.calls.size();
+    }
+    // Empty-scene dispatch must preserve the storage needed for the next fixed step.
+    Run old(true),now(false);
+    for(int i=0;i<32;++i){old.collect(stable);now.collect(stable);old.dispatch();now.dispatch();}
+    printf("600 mutation frames, %zu observed callbacks; 32 x 4096 pairs, endpoint checks %zu -> %zu, "
+           "pending buffer grows %zu -> %zu.\n",calls,old.ecs.probes,now.ecs.probes,old.grows,now.grows);
+    fflush(stdout);
+    assert(old.ecs.probes==2*32*4096 && now.ecs.probes==0 && old.grows==32 && now.grows==1);
+    if(argc>1){
+        auto bench=[&](Run& r){ vector<double> us;
+            for(int i=0;i<101;++i){
+                r.collect(stable);auto before=chrono::steady_clock::now(); r.dispatch();
+                auto after=chrono::steady_clock::now();us.push_back(chrono::duration<double,micro>(after-before).count());}
+            sort(us.begin(),us.end());return us[us.size()/2];};
+        double oldUs=bench(old), nowUs=bench(now);
+        printf("dispatch only, 4096 pairs, median %.3f -> %.3f us (test ECS/backend)\n",oldUs,nowUs);
+    }
+}
