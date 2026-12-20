@@ -97,7 +97,7 @@ float HeightFogCloudTap(inout CloudShaftPath path, float3 start, float3 span, fl
     {
         float3 coord = CloudSunGridCoord(p);
         w = CloudShaftGridConfidence(coord.xy, path.relativeSpacing);
-        [branch] if (w > 0) grid = CloudShaftColumnVisibility(coord);
+        [branch] if (w > 0) grid = CloudShaftColumnVisibility(coord, path.relativeSpacing, w);
         if (w >= 1) return grid;
     }
     // 9/10 点の格子から外れる時も直接追跡は最大 8 点。等距離のアンカーを残すと

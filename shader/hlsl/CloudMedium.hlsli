@@ -907,7 +907,7 @@ float CloudShaftTransmittance(float transmission)
 // 横方向は別々の太陽光線なので、光学的厚さでなく透過率を補間する。
 // 例：不透明な 1 列（τ=256）が 1% 混ざると exp(-平均τ) は 0.077、平均透過率は 0.99。
 // 高度方向は同じ光線上の積分値なので、従来どおり τ を線形補間してから exp を取る。
-float CloudShaftColumnVisibility(float3 coord)
+float CloudShaftColumnVisibility(float3 coord, float relativeSpacing, inout float weight)
 {
     uint w, h, d;
     CloudSunVolume.GetDimensions(w, h, d);
@@ -924,6 +924,32 @@ float CloudShaftColumnVisibility(float3 coord)
     tau.z = CloudSunVolume.SampleLevel(CloudWrap, float3(a.x, b.y, z) * step, 0);
     tau.w = CloudSunVolume.SampleLevel(CloudWrap, float3(b.x, b.y, z) * step, 0);
     float4 t = exp(-tau * (CloudSunDepthScale() * CloudTemporal.w));
+    float2 denom = max(1 - 2 * abs(coord.xy - 0.5), 1e-5);
+    float2 footprint = relativeSpacing / (denom * denom);
+    [branch] if (max(footprint.x, footprint.y) > 0.5)
+    {
+        // Beyond Nyquist, the gap between two stored sun rays is no longer uniform in
+        // world space. Recover the interpolation fraction on the projected ground line.
+        // For a cell on one side of centre, inverse(u) = (u-.5)/(1-2*abs(u-.5)) gives
+        // f_world = f * d_right / lerp(d_left, d_right, f). The symmetric centre cell
+        // uses f. Preserve the hardware-like filter on well-resolved features.
+        float2 dLeft = 1 - 2 * abs(a / resolution - 0.5);
+        float2 dRight = 1 - 2 * abs(b / resolution - 0.5);
+        float2 physical = f * (dRight / max(lerp(dLeft, dRight, f), 1e-5));
+        f = lerp(f, physical, smoothstep(0.5, 1.0, footprint));
+        // The 4 samples are already resident. Only an under-resolved axis with a visible
+        // contrast is evidence against this column. Vanish at that axis's texel centres
+        // and interpolate the contrast on the other axis so crossing a cell is continuous.
+        [branch] if (weight < 1)
+        {
+            float2 contrast = float2(lerp(abs(t.y - t.x), abs(t.w - t.z), f.y),
+                                     lerp(abs(t.z - t.x), abs(t.w - t.y), f.x));
+            float2 risk = smoothstep(1.0, 2.0, footprint) * (4 * f * (1 - f)) * contrast;
+            // Keep the fully resolved/fully direct endpoints and their query budgets.
+            // Between them, interpolate between the base confidence and its cube.
+            weight *= 1 - (1 - weight * weight) * max(risk.x, risk.y);
+        }
+    }
     return lerp(lerp(t.x, t.y, f.x), lerp(t.z, t.w, f.x), f.y);
 }
 
@@ -1018,7 +1044,7 @@ float CloudShaftTraceVisibility(inout CloudShaftPath path, float3 position, floa
         float3 coord = CloudSunGridCoord(position);
         weight = CloudShaftGridConfidence(coord.xy, path.relativeSpacing);
         [branch] if (weight > 0)
-            grid = CloudShaftColumnVisibility(coord);
+            grid = CloudShaftColumnVisibility(coord, path.relativeSpacing, weight);
         if (weight >= 1)
             return grid;
     }

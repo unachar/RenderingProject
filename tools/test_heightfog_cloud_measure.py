@@ -41,6 +41,7 @@ float CloudShaftGridConfidence(float2 uv,float spacing){
     return saturate(uv.x / xExtent * 8.0-.2);
 }
 float CloudShaftColumnVisibility(float3 p){++gridCalls;return Visibility(p.x);}
+float CloudShaftColumnVisibility(float3 p, float s, inout float w){++gridCalls;return Visibility(p.x);}
 float CloudMarchOpticalDepth(float3 p,float3 sun,float extent,float radius) {
     ++directCalls; return Visibility(p.x)==0 ? 80.0f:0.0f;
 }

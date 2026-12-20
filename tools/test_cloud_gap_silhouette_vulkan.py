@@ -37,7 +37,7 @@ bool CloudSunGridMatches(float3 sun) { return false; }
 float CloudShaftFeatureWidth() { return 1; }
 float3 CloudSunGridCoord(float3 p) { return 0; }
 float CloudShaftGridConfidence(float2 uv, float s) { return 0; }
-float CloudShaftColumnVisibility(float3 uv) { return 1; }
+float CloudShaftColumnVisibility(float3 uv, float s, inout float w) { return 1; }
 float AtmosphereDensityCommon(float3 pos) { return 1; }
 float3 AtmosphereSingleScatterFromDensityCommon(float m, float3 dir, float3 sun, float3 light) { return 1; }
 float CloudMarchOpticalDepth(float3 p, float3 sun, float d, float penumbra)
