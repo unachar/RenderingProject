@@ -35,7 +35,12 @@ bool CloudUsesGaussian() { return false; }
 float2 CloudGaussianSpan(float3 p,float3 r,float limit) { return 0; }
 float2 CloudGaussianPath(float3 p,float3 r,float2 span) { return 0; }
 static float4 CloudTrace;
+struct CloudLayerParameters { float4 Layer; };
+bool CloudUsesSimulation() { return false; }
+CloudLayerParameters GetCloudLayer(uint i) { CloudLayerParameters p; p.Layer=1; return p; }
+float2 ClipCloudSimulationAxis(float2 s,float o,float d,float2 bounds,bool vertical) { return s; }
 float CloudDensity(float3 p) { return 0.7; }
+float CloudLayerDensity(float3 p,CloudLayerParameters l,uint i) { return CloudDensity(p); }
 float CloudSunOpticalDepth(float3 p, float3 sun, float angle) { return gridDepth; }
 uint CloudIntervals(float3 p, float3 ray, float limit, out float2 spans[4])
 {

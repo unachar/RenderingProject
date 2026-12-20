@@ -79,7 +79,13 @@ def test_cloud_sun_columns():
     source = (SHADERS / 'CloudSunVolumeCS.hlsl').read_text(encoding='utf-8-sig')
     offset = source.index('[numthreads')
     checks = list(cases())
-    parts = [source[:offset], PROBE, source[offset:].replace('[loop]', '[unroll]'),
+    # The nested integration bound depends on the staged ray direction. Give
+    # DXC the production cap instead of requiring it to infer it while unrolling
+    # the fixture's many inlined calls.
+    entry = (source[offset:]
+             .replace('[loop] for (uint index', '[unroll(1)] for (uint index')
+             .replace('[loop] for (uint j', '[unroll(6)] for (uint j'))
+    parts = [source[:offset], PROBE, entry.replace('[loop]', '[unroll]'),
              '#undef main\n[numthreads(1,1,1)] void main() {']
     for pos, ray, radius, mode, sigma in checks:
         parts.append(f'baseAtBottom=float2{pos}; slope=float2{ray}; radius={radius}; '

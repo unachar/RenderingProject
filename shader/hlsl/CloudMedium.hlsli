@@ -546,7 +546,7 @@ float CloudDensity(float3 worldPosition)
 }
 
 // 月光、低い太陽、光学的厚さの格子外の直接積分。雲層の隙間にはステップを使わず、
-// 離れた上層も積分する。重なる層は CloudIntervals がまとめ、密度を一度だけ足す。
+// 空白を飛ばして積分区間を決める。重なった薄い層も各ビンの実際の占有長で積分する。
 float CloudMarchOpticalDepth(float3 position, float3 towardLight, float nearDistance, float angularDiameter = 0)
 {
     [branch] if (CloudUsesGaussian())
@@ -555,32 +555,53 @@ float CloudMarchOpticalDepth(float3 position, float3 towardLight, float nearDist
     float2 intervals[4];
     uint count = CloudIntervals(position, towardLight, CloudTrace.x, intervals);
     float opticalDepth = 0;
-    float footprint = CloudSampleFootprint;
+    const float footprint = CloudSampleFootprint;
+    const float grazing = 1 - smoothstep(0.04, 0.25, abs(towardLight.y));
+    // Grow the last bin continuously instead of rephasing the entire light ray.
+    const float bins = lerp(float(stepCount), max(float(stepCount), 24.0), grazing);
+    const uint effectiveSteps = (uint)ceil(bins);
+    const uint layerCount = CloudUsesSimulation() ? min(CloudQuality.w, 1u) : CloudQuality.w;
     [loop] for (uint interval = 0; interval < count; ++interval)
     {
-        float lengthInCloud = intervals[interval].y - intervals[interval].x;
-        // Grow the last bin continuously instead of rephasing the entire
-        // light ray at a fixed distance as the sun approaches the horizon.
-        float grazing = 1 - smoothstep(0.04, 0.25, abs(towardLight.y));
-        float bins = lerp(float(stepCount), max(float(stepCount), 24.0), grazing);
-        uint effectiveSteps = (uint)ceil(bins);
-        // 長い斜光路は手前を細かくする。近距離の目安で積分自体を打ち切らない。
-        float bias = 0.65 * saturate(1 - nearDistance / max(lengthInCloud, 1e-5));
-        float previous = 0;
-        [loop] for (uint i = 0; i < effectiveSteps; ++i)
+        const float start = intervals[interval].x;
+        const float lengthInCloud = intervals[interval].y - start;
+        const float bias = 0.65 * saturate(1 - nearDistance / max(lengthInCloud, 1e-5));
+        [loop] for (uint index = 0; index < layerCount; ++index)
         {
-            float t = min((float)(i + 1) / bins, 1.0);
-            float next = lengthInCloud * lerp(t, t * t, bias);
-            float ds = next - previous;
-            float distance = intervals[interval].x + (previous + next) * 0.5;
-            previous = next;
-            CloudSampleFootprint = max(footprint, max(distance * angularDiameter, 0.25 * ds * grazing));
-            opticalDepth += CloudDensity(position + towardLight * distance) * ds;
-            CloudSampleFootprint = footprint;
-            // Match CloudSunVolumeCS. Returning the overshooting sample would
-            // make a denser column brighter when it exits one step earlier.
-            if (opticalDepth * CloudShape.w >= 256.0)
-                return 256.0 / CloudShape.w;
+            const CloudLayerParameters layer = GetCloudLayer(index);
+            float2 support = float2(0, lengthInCloud);
+            [branch] if (layerCount > 1)
+            {
+                if (layer.Layer.z <= 0 || layer.Layer.w <= 0)
+                    continue;
+                // 雲の消散は層ごとに加算できる。雲頂・雲底をまたぐビンは、
+                // SunDepth 格子と同様に実在する部分だけをその中点で積分する。
+                support = ClipCloudSimulationAxis(intervals[interval], position.y, towardLight.y, layer.Layer.xy, true) - start;
+                if (support.y <= support.x)
+                    continue;
+            }
+            float previous = 0;
+            [loop] for (uint i = 0; i < effectiveSteps; ++i)
+            {
+                const float t = min((float)(i + 1) / bins, 1.0);
+                const float next = lengthInCloud * lerp(t, t * t, bias);
+                const float lo = max(previous, support.x);
+                const float hi = min(next, support.y);
+                previous = next;
+                if (hi <= lo)
+                    continue;
+                const float ds = hi - lo;
+                const float distance = start + (lo + hi) * 0.5;
+                CloudSampleFootprint = max(footprint, max(distance * angularDiameter, 0.25 * ds * grazing));
+                opticalDepth += CloudLayerDensity(position + towardLight * distance, layer, index) * ds;
+                CloudSampleFootprint = footprint;
+                // All layer contributions are nonnegative; keep the storage cap
+                // independent of traversal order and sample overshoot.
+                if (opticalDepth * CloudShape.w >= 256.0)
+                    return 256.0 / CloudShape.w;
+                if (next >= support.y)
+                    break;
+            }
         }
     }
     return opticalDepth;
