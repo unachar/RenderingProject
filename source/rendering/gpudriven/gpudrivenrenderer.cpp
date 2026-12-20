@@ -1145,6 +1145,9 @@ void GPUDrivenRenderer::Draw(ID3D12GraphicsCommandList* commands)
         nodeGeometry =
             Import(graph, "Opaque Node Geometry", state.Geometry, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     }
+    // Setup only needs the resource state; the stored draw callback owns the PSO plan.
+    const auto commandState = plan.Active() || useNodes ? D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+                                                        : D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
     graph.AddPass(
         "Opaque GPU Driven",
         [=](RenderGraph::PassBuilder& builder) {
@@ -1159,17 +1162,15 @@ void GPUDrivenRenderer::Draw(ID3D12GraphicsCommandList* commands)
                 .Read(indices, useNodes ? D3D12_RESOURCE_STATE_INDEX_BUFFER |
                                               D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
                                         : D3D12_RESOURCE_STATE_INDEX_BUFFER)
-                .Read(arguments, plan.Active() || useNodes ? D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
-                                                           : D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT)
-                .Read(count, plan.Active() || useNodes ? D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
-                                                       : D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+                .Read(arguments, commandState)
+                .Read(count, commandState);
             if (useNodes)
             {
                 builder.Read(nodeVisible, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
                     .Read(nodeGeometry, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             }
         },
-        [plan, useNodes, opaqueVariant](ID3D12GraphicsCommandList* list) {
+        [plan = std::move(plan), useNodes, opaqueVariant](ID3D12GraphicsCommandList* list) {
             auto& data = Data();
             RenderProfiler::ScopedEvent profile("Opaque ExecuteIndirect", list);
             // 振り分け（コンピュート）。失敗したら従来どおり 1 本の列を元の PSO で描く……が、

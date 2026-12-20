@@ -78,7 +78,7 @@ class RenderGraph
         m_Resources.reserve(capacity);
     }
 
-    void AddPass(const char* name, const SetupCallback& setup, const ExecuteCallback& execute,
+    void AddPass(const char* name, const SetupCallback& setup, ExecuteCallback execute,
                  size_t usageCapacity = 0);
 
     void SetLastPassQueue(Queue queue)

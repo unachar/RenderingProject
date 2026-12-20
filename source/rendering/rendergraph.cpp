@@ -93,7 +93,7 @@ RenderGraph::ResourceHandle RenderGraph::FindImportedResource(ID3D12Resource* re
     return {};
 }
 
-void RenderGraph::AddPass(const char* name, const SetupCallback& setup, const ExecuteCallback& execute,
+void RenderGraph::AddPass(const char* name, const SetupCallback& setup, ExecuteCallback execute,
                           size_t usageCapacity)
 {
     PassRecord pass{};
@@ -105,7 +105,7 @@ void RenderGraph::AddPass(const char* name, const SetupCallback& setup, const Ex
     {
         pass.Name = "Unnamed Pass";
     }
-    pass.Execute = execute;
+    pass.Execute = std::move(execute);
     if (usageCapacity)
     {
         pass.Usages.reserve(usageCapacity);
