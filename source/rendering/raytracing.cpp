@@ -2282,7 +2282,7 @@ XMFLOAT4 g_PreviousShadowDistances{};
         };
 
         vector<RayAssembleJob> jobs;
-        const auto addCluster = [&](uint32_t id) {
+        const auto addCluster = [&](uint32_t id, auto hint) {
             const auto& cluster = geometry.Clusters[id];
             StreamedRayArena::Placement placement;
             placement.VertexCount = cluster.VertexCount;
@@ -2306,7 +2306,7 @@ XMFLOAT4 g_PreviousShadowDistances{};
             job.OutputVertex = placement.VertexStart;
             job.OutputTriangle = placement.TriangleStart;
             jobs.push_back(job);
-            arena.Clusters[id] = placement;
+            arena.Clusters.emplace_hint(hint, id, placement);
             return true;
         };
 
@@ -2314,17 +2314,18 @@ XMFLOAT4 g_PreviousShadowDistances{};
         bool full = !arena.Vertices || !arena.Indices || arena.ClusterInputs != clusterInputs;
         if (!full)
         {
-            vector<uint8_t> wanted;
-            const uint32_t maxId = *max_element(clusters.begin(), clusters.end());
-            wanted.assign(size_t(maxId) + 1, 0);
-            for (uint32_t id : clusters)
-            {
-                wanted[id] = 1;
-            }
+            // SelectResidentRayClusters emits unique IDs in ascending order. Walk both ordered
+            // ranges without allocating a bitmap sized for the largest (possibly sparse) ID.
+            auto wanted = clusters.begin();
             for (auto it = arena.Clusters.begin(); it != arena.Clusters.end();)
             {
-                if (it->first < wanted.size() && wanted[it->first])
+                while (wanted != clusters.end() && *wanted < it->first)
                 {
+                    ++wanted;
+                }
+                if (wanted != clusters.end() && *wanted == it->first)
+                {
+                    ++wanted;
                     ++it;
                     continue;
                 }
@@ -2338,9 +2339,17 @@ XMFLOAT4 g_PreviousShadowDistances{};
                 arena.TriangleRanges.Release(placement.TriangleStart, placement.TriangleCount);
                 it = arena.Clusters.erase(it);
             }
+            // Free all removed ranges before first-fit additions. Inserting just before the
+            // next retained node leaves its iterator valid.
+            auto retained = arena.Clusters.cbegin();
             for (uint32_t id : clusters)
             {
-                if (!arena.Clusters.contains(id) && !addCluster(id))
+                if (retained != arena.Clusters.cend() && retained->first == id)
+                {
+                    ++retained;
+                    continue;
+                }
+                if (!addCluster(id, retained))
                 {
                     full = true; // 入りきらない（または断片化）：全体を作り直して詰める
                     break;
@@ -2364,7 +2373,7 @@ XMFLOAT4 g_PreviousShadowDistances{};
             jobs.clear();
             for (uint32_t id : clusters)
             {
-                if (!addCluster(id))
+                if (!addCluster(id, arena.Clusters.end()))
                 {
                     RetireArena(frame, arena);
                     return false;
