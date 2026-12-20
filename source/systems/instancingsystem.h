@@ -48,7 +48,7 @@ class InstancingSystem final : public SystemBase
     static BatchKey MakeKey(EntityID entity, InstanceKind kind, ID3D12PipelineState* pso,
                             D3D12_GPU_VIRTUAL_ADDRESS vertexBuffer, uint64_t geometryHash, UINT vertexCount,
                             D3D12_GPU_VIRTUAL_ADDRESS indexBuffer, UINT indexCount, int textureIndex, int normalIndex,
-                            const MaterialComponent* material, UINT meshIndex = 0,
+                            uint64_t materialHash, UINT meshIndex = 0,
                             const AnimationModelComponent* animation = nullptr);
     bool SetupDrawContext(RenderPass renderPass, DrawContext& ctx);
     bool AcceptsPass(EntityID entity, const MaterialComponent* material, const DrawContext& ctx);

@@ -225,6 +225,33 @@ uint64_t InstancingSystem::HashMaterial(const MaterialComponent* material)
     return 0;
 }
 
+namespace
+{
+    // One model, one material, one main-pass entity visit. Delay work until a submesh
+    // survives geometry and PSO checks. Never reuse between entities or frames.
+    struct ModelBatchMaterialHash
+    {
+        const MaterialComponent* Material;
+        uint64_t Value = 0;
+        bool Ready = false;
+
+        uint64_t Get()
+        {
+            if (!Ready && Material)
+            {
+                Value = MaterialBindings::GetMaterialBatchHash(*Material);
+                // Named toon textures may retry a failed load; runtime materials may
+                // change revision. Keep their per-submesh resolution exactly as before.
+                Ready = Material->RuntimeHandle == 0 && Material->LiveToonDefPath.empty() &&
+                        Material->LiveToonFacePath.empty() && Material->LiveToonTextureRampPath.empty() &&
+                        Material->LiveToonLayerPath.empty() && Material->LiveToonShadeColorPath.empty() &&
+                        Material->LiveToonShadowRampPath.empty();
+            }
+            return Value;
+        }
+    };
+} // namespace
+
 const char* InstancingSystem::ResolvePixelShader(EntityID entity, InstanceKind kind)
 {
     if (ComponentManager::HasComponent<ShaderComponent>(entity))
@@ -326,7 +353,7 @@ bool InstancingSystem::IsBoundsVisible(EntityID entity, const XMMATRIX& viewProj
 BatchKey InstancingSystem::MakeKey(EntityID entity, InstanceKind kind, ID3D12PipelineState* pso,
                                    D3D12_GPU_VIRTUAL_ADDRESS vertexBuffer, uint64_t geometryHash, UINT vertexCount,
                                    D3D12_GPU_VIRTUAL_ADDRESS indexBuffer, UINT indexCount, int textureIndex,
-                                   int normalIndex, const MaterialComponent* material, UINT meshIndex,
+                                   int normalIndex, uint64_t materialHash, UINT meshIndex,
                                    const AnimationModelComponent* animation)
 {
     const InstancingComponent* instancing;
@@ -375,7 +402,7 @@ BatchKey InstancingSystem::MakeKey(EntityID entity, InstanceKind kind, ID3D12Pip
     key.IndexCount = indexCount;
     key.TextureIndex = textureIndex;
     key.NormalIndex = normalIndex;
-    key.MaterialHash = HashMaterial(material);
+    key.MaterialHash = materialHash;
     key.MeshIndex = meshIndex;
     key.GroupId = groupId;
 
@@ -839,7 +866,7 @@ void InstancingSystem::BuildShadowBatches(DrawContext& ctx, BatchBuilder& builde
             }
             BatchKey key = MakeKey(entity, InstanceKind::AnimatedMesh, shadowPso, mesh.VertexBufferView.BufferLocation,
                                    0, mesh.VertexCount, mesh.IndexBufferView.BufferLocation, mesh.IndexCount,
-                                   textureIndexValue, -1, nullptr, meshIndex, &animation);
+                                   textureIndexValue, -1, 0, meshIndex, &animation);
             builder.Add(entity, key, [&] {
                 return CreateAnimShadowBatch(mesh, model, meshIndex, shadowPso);
             });
@@ -884,7 +911,7 @@ void InstancingSystem::BuildShadowBatches(DrawContext& ctx, BatchBuilder& builde
             }
             BatchKey key = MakeKey(entity, InstanceKind::StaticMesh, shadowPso, mesh.VertexBufferView.BufferLocation, 0,
                                    mesh.VertexCount, mesh.IndexBufferView.BufferLocation, mesh.IndexCount,
-                                   textureIndex3, -1, nullptr, meshIndex, nullptr);
+                                   textureIndex3, -1, 0, meshIndex, nullptr);
             builder.Add(entity, key, [&] {
                 return CreateStaticShadowBatch(mesh, model, meshIndex, shadowPso);
             });
@@ -904,7 +931,7 @@ void InstancingSystem::BuildShadowBatches(DrawContext& ctx, BatchBuilder& builde
             sprite.VertexBufferView.BufferLocation != 0 && sprite.VertexCount != 0)
         {
             BatchKey key = MakeKey(entity, InstanceKind::Sprite3D, shadowPso, sprite.VertexBufferView.BufferLocation,
-                                   sprite.GeometryHash, sprite.VertexCount, 0, 0, -1, -1, nullptr);
+                                   sprite.GeometryHash, sprite.VertexCount, 0, 0, -1, -1, 0);
             builder.Add(entity, key, [&] {
                 return CreateNonIndexedShadowBatch(sprite, shadowPso, key);
             });
@@ -927,7 +954,7 @@ void InstancingSystem::BuildShadowBatches(DrawContext& ctx, BatchBuilder& builde
             mesh.VertexBufferView.BufferLocation != 0 && mesh.VertexCount != 0)
         {
             BatchKey key = MakeKey(entity, InstanceKind::Mesh, shadowPso, mesh.VertexBufferView.BufferLocation,
-                                   mesh.GeometryHash, mesh.VertexCount, 0, 0, -1, -1, nullptr);
+                                   mesh.GeometryHash, mesh.VertexCount, 0, 0, -1, -1, 0);
             builder.Add(entity, key, [&] {
                 return CreateNonIndexedShadowBatch(mesh, shadowPso, key);
             });
@@ -1214,7 +1241,7 @@ void InstancingSystem::BuildMainBatches(DrawContext& ctx, BatchBuilder& builder)
         batch.HasBounds = sprite.HasLocalBounds;
 
         BatchKey key = MakeKey(entity, batch.Kind, pso, batch.VertexBuffer.BufferLocation, sprite.GeometryHash,
-                               batch.VertexCount, 0, 0, texture, normal, material);
+                               batch.VertexCount, 0, 0, texture, normal, HashMaterial(material));
         addEntity(entity, batch, key);
     }
 
@@ -1302,7 +1329,7 @@ void InstancingSystem::BuildMainBatches(DrawContext& ctx, BatchBuilder& builder)
         batch.HasBounds = mesh.HasLocalBounds;
 
         BatchKey key = MakeKey(entity, batch.Kind, pso, batch.VertexBuffer.BufferLocation, mesh.GeometryHash,
-                               batch.VertexCount, 0, 0, texture, normal, material);
+                               batch.VertexCount, 0, 0, texture, normal, HashMaterial(material));
         addEntity(entity, batch, key);
     }
 
@@ -1361,6 +1388,7 @@ void InstancingSystem::BuildMainBatches(DrawContext& ctx, BatchBuilder& builder)
             normal = ctx.defaultTexture;
         }
 
+        ModelBatchMaterialHash materialHash{material};
         for (UINT meshIndex = 0; meshIndex < model->GetMeshCount(); ++meshIndex)
         {
             const MeshData& mesh = model->GetMeshData(meshIndex);
@@ -1420,7 +1448,7 @@ void InstancingSystem::BuildMainBatches(DrawContext& ctx, BatchBuilder& builder)
             batch.AnimatedMeshIndex = meshIndex;
 
             BatchKey key = MakeKey(entity, batch.Kind, pso, batch.VertexBuffer.BufferLocation, 0, batch.VertexCount,
-                                   batch.IndexBuffer.BufferLocation, batch.IndexCount, texture, normal, material,
+                                   batch.IndexBuffer.BufferLocation, batch.IndexCount, texture, normal, materialHash.Get(),
                                    meshIndex, &animation);
             addEntity(entity, batch, key);
         }
@@ -1495,6 +1523,7 @@ void InstancingSystem::BuildMainBatches(DrawContext& ctx, BatchBuilder& builder)
             ImpostorRenderer::RegisterInstanced(entity, model, material, entityTexture);
         }
 
+        ModelBatchMaterialHash materialHash{material};
         for (UINT meshIndex = 0; meshIndex < model->GetMeshCount(); ++meshIndex)
         {
             const StaticMeshData& mesh = model->GetMeshData(meshIndex);
@@ -1553,7 +1582,7 @@ void InstancingSystem::BuildMainBatches(DrawContext& ctx, BatchBuilder& builder)
             batch.AnimatedMeshIndex = meshIndex;
 
             BatchKey key = MakeKey(entity, batch.Kind, pso, batch.VertexBuffer.BufferLocation, 0, batch.VertexCount,
-                                   batch.IndexBuffer.BufferLocation, batch.IndexCount, texture, normal, material,
+                                   batch.IndexBuffer.BufferLocation, batch.IndexCount, texture, normal, materialHash.Get(),
                                    meshIndex, nullptr);
             addEntity(entity, batch, key);
         }
