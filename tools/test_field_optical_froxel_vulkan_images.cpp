@@ -235,8 +235,8 @@ namespace
             InitPipeline(shader,entry);
         }
 
-        template<class Params>
-        std::vector<HalfPixel> Draw(const O::PackedTexture& texture, const Params& p,const ExtraUniform* mask=nullptr) const
+        template<class Params, class TextureData>
+        std::vector<HalfPixel> Draw(const TextureData& texture, const Params& p,const ExtraUniform* mask=nullptr) const
         {
             Require(separateMask == bool(mask),"fixture mask buffer must match pipeline layout");
             Buffer upload, result, config, maskBuffer;
