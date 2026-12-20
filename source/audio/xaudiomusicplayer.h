@@ -49,7 +49,7 @@ namespace LiveMusic
 
         void Shutdown()
         {
-            Close();
+            CloseAndTakePcm();
             if (m_Master)
             {
                 m_Master->DestroyVoice();
@@ -64,7 +64,8 @@ namespace LiveMusic
 
         bool OpenWav(const std::string& path)
         {
-            Close();
+            // Destroy the old voice before its source memory can be reused.
+            auto pcm = CloseAndTakePcm();
             if (!Initialize())
             {
                 return false;
@@ -85,7 +86,6 @@ namespace LiveMusic
             uint64_t riffRemaining = fileBytes >= 4 ? static_cast<uint64_t>(fileBytes - 4) : 0;
             bool gotFmt = false, gotData = false;
             WAVEFORMATEX format{};
-            std::vector<uint8_t> pcm;
             while (riffRemaining >= 8 && input)
             {
                 char id[4]{};
@@ -106,17 +106,31 @@ namespace LiveMusic
                     {
                         return false;
                     }
-                    std::vector<uint8_t> bytes(length);
-                    if (!Read(input, bytes.data(), length))
+                    if (!Read(input, &format, 16))
                     {
                         return false;
                     }
-                    std::memcpy(&format, bytes.data(), 16);
+                    // PCM16 / float32 consume only the fixed prefix. Still require
+                    // every declared extension byte (seeking past EOF can succeed).
+                    if (length > 16)
+                    {
+                        input.ignore(length - 16);
+                        if (input.gcount() != static_cast<std::streamsize>(length - 16))
+                        {
+                            return false;
+                        }
+                    }
                     format.cbSize = 0;
                     gotFmt = true;
                 }
                 else if (std::memcmp(id, "data", 4) == 0)
                 {
+                    if (!gotData && pcm.capacity() != length)
+                    {
+                        // Don't retain a previous long track for a small effect, or
+                        // hold two full tracks while allocating a larger one.
+                        std::vector<uint8_t>().swap(pcm);
+                    }
                     pcm.resize(length);
                     if (!Read(input, pcm.data(), length))
                     {
@@ -319,7 +333,7 @@ namespace LiveMusic
             return SUCCEEDED(m_Voice->SubmitSourceBuffer(&buffer));
         }
 
-        void Close()
+        std::vector<uint8_t> CloseAndTakePcm()
         {
             m_Playing = false;
             if (m_Voice)
@@ -328,9 +342,9 @@ namespace LiveMusic
                 m_Voice->DestroyVoice();
                 m_Voice = nullptr;
             }
-            m_Pcm.clear();
             m_Format = {};
             m_TotalFrames = m_OffsetFrames = 0;
+            return std::move(m_Pcm);
         }
 
         IXAudio2* m_Engine = nullptr;
