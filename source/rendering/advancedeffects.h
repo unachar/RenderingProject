@@ -681,7 +681,9 @@ class AdvancedEffects final
         XMFLOAT4 HeightFogParams[HeightFogShader::kVectorCount]; // 大気パスと同じ高さフォグ
         XMFLOAT4 HeightFogSky; // xyz = 大気 LUT の太陽方向、w = 空の明るさ
         XMFLOAT4 LocalExposureParams;
+        XMFLOAT4 FroxelHistoryGrid; // 最初の2セルの中心・その間隔の逆数・log2距離あたりのセル数
     };
+    static_assert(offsetof(Constants, FroxelHistoryGrid) == 1296 && sizeof(Constants) == 1312);
 
     static constexpr UINT HistogramGroups(UINT extent)
     {
@@ -718,6 +720,7 @@ class AdvancedEffects final
     static inline bool s_MegaLightsFog = false;
     static inline bool s_FogHistoryValid = false, s_ExposureReset = true;
     static inline float s_PrevShaftG = 0.0f;
+    static inline float s_PrevFogNear = 0.0f, s_PrevFogFar = 0.0f;
     static inline XMFLOAT4X4 s_PrevViewProjection{};
     static inline XMFLOAT3 s_PrevCamera{};
     static inline float s_LastExposureShown = 1.0f;
@@ -1684,6 +1687,14 @@ class AdvancedEffects final
         const XMMATRIX viewProjection = view * projection;
         XMStoreFloat4x4(&constants.InvViewProjection, XMMatrixTranspose(XMMatrixInverse(nullptr, viewProjection)));
         const auto& air = Atmosphere::GetParameters();
+        const float nearDistance = FroxelNearDistance();
+        const float farDistance = FroxelFarDistance();
+        if (nearDistance != s_PrevFogNear || farDistance != s_PrevFogFar)
+        {
+            s_FogHistoryValid = false;
+            s_PrevFogNear = nearDistance;
+            s_PrevFogFar = farDistance;
+        }
         const float mieG = std::clamp(air.MieG, -0.95f, 0.95f);
         const float shaftG = fog && !gasOnly && settings.FogAnisotropicShafts ? mieG : 0.0f;
         if (shaftG != s_PrevShaftG)
@@ -1699,8 +1710,6 @@ class AdvancedEffects final
         XMStoreFloat4x4(&s_PrevViewProjection, XMMatrixTranspose(viewProjection));
         s_PrevCamera = position;
 
-        const float nearDistance = FroxelNearDistance();
-        const float farDistance = FroxelFarDistance();
         const auto& fogVolumes = LocalHeightFog::GetVolumes();
         const UINT fogCount =
             gasOnly ? 0u : static_cast<UINT>((std::min)(fogVolumes.size(), static_cast<size_t>(kMaxLocalFog)));
@@ -1708,6 +1717,14 @@ class AdvancedEffects final
         constants.FroxelExtent = {s_FroxelExtent.x, s_FroxelExtent.y, s_FroxelExtent.z, fogCount};
         constants.FogDepth = {nearDistance, farDistance, log2f(farDistance / nearDistance),
                               std::clamp(settings.FogHistoryWeight, 0.0f, 0.97f)};
+        if (fog)
+        {
+            const float slicesPerOctave = static_cast<float>(s_FroxelExtent.z) / constants.FogDepth.z;
+            const float ratio = exp2f(1.0f / slicesPerOctave);
+            const float center0 = 0.5f * nearDistance * ratio;
+            const float center1 = center0 * (1.0f + ratio);
+            constants.FroxelHistoryGrid = {center0, center1, 1.0f / (center1 - center0), slicesPerOctave};
+        }
         const float density = air.Enabled && !gasOnly ? (std::max)(0.0f, air.Density) : 0.0f;
         constants.FogMedium0 = {density, (std::max)(0.0f, air.HeightFalloff), (std::max)(0.0f, air.Extinction),
                                 (std::max)(0.0001f, air.DistanceScale)};

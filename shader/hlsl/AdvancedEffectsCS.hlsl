@@ -48,6 +48,7 @@ cbuffer AdvancedConstants : register(b0)
     float4 HeightFogParams4;
     float4 HeightFogSky; // xyz = 大気 LUT の太陽方向、w = 空の明るさ（SkyParameters.z）
     float4 LocalExposureParams; // タイル数 xy、局所露出の強度（0 で無効）、予約
+    float4 FroxelHistoryGrid;   // セル中心0、中心1、間隔の逆数、log2距離あたりのセル数
 };
 
 struct FogLight
@@ -545,6 +546,39 @@ bool2 FroxelSunShadowQueries(bool selectedSun, bool heightFogSun, bool gasLit, f
                  cloudSun && CloudTrace.w > 0.5f && gasLit && sceneVisibility > 0);
 }
 
+// 履歴はセル全体の平均なので、照明用のジッター位置ではなく同じセルの中心を投影する。
+// 最初のセルだけは開始距離が 0。それ以降の中心間隔は対数スケールで等間隔になる。
+bool TryFroxelHistory(float3 centerWorld, out float3 uvw)
+{
+    uvw = 0;
+    float4 clip = mul(float4(centerWorld, 1), PrevViewProjection);
+    if (clip.w <= 1e-4f)
+        return false;
+    float2 uv = float2(clip.x, -clip.y) / clip.w * 0.5f + 0.5f;
+    if (any(uv <= 0) || any(uv >= 1))
+        return false;
+
+    float3 offset = centerWorld - PrevCameraPosition.xyz;
+    float3 columnW = float3(PrevViewProjection[0][3], PrevViewProjection[1][3], PrevViewProjection[2][3]);
+    float d;
+    if (dot(columnW, columnW) < 1e-12f)
+    {
+        // Reverse-Z 正投影では射影行列の Z 列が視線と逆向き。背後は履歴の範囲外。
+        float3 columnZ = float3(PrevViewProjection[0][2], PrevViewProjection[1][2], PrevViewProjection[2][2]);
+        d = -dot(offset, normalize(columnZ));
+    }
+    else
+        d = length(offset);
+    if (!(d >= 0 && d <= FogDepth.y))
+        return false;
+
+    float index = d <= FroxelHistoryGrid.y
+        ? saturate((d - FroxelHistoryGrid.x) * FroxelHistoryGrid.z)
+        : 1.0f + log2(d / FroxelHistoryGrid.y) * FroxelHistoryGrid.w;
+    uvw = float3(uv, (index + 0.5f) / FroxelExtent.z);
+    return true;
+}
+
 [numthreads(8, 8, 1)] void FogInject(uint3 id : SV_DispatchThreadID) {
     if (any(id >= FroxelExtent.xyz))
     {
@@ -556,8 +590,11 @@ bool2 FroxelSunShadowQueries(bool selectedSun, bool heightFogSun, bool gasLit, f
     float jitter = FogDepth.w > 0 ? frac(frame * 0.618034f + spatial) : 0.5f;
     float2 uv = (id.xy + 0.5f) / FroxelExtent.xy;
     float3 rayDirection = ViewRay(uv);
-    float dist = lerp(id.z == 0 ? 0 : SliceToDistance(id.z), SliceToDistance(id.z + 1), jitter);
-    float3 position = CameraRayOrigin(uv, CameraPosition.xyz, InvViewProjection) + rayDirection * dist;
+    float sliceStart = id.z == 0 ? 0 : SliceToDistance(id.z);
+    float sliceEnd = SliceToDistance(id.z + 1);
+    float dist = lerp(sliceStart, sliceEnd, jitter);
+    float3 origin = CameraRayOrigin(uv, CameraPosition.xyz, InvViewProjection);
+    float3 position = origin + rayDirection * dist;
 
     float globalDensity;
     float3 localEmission;
@@ -678,28 +715,16 @@ bool2 FroxelSunShadowQueries(bool selectedSun, bool heightFogSun, bool gasLit, f
     scattering += heightFogScattering;
 
     float4 current = float4(scattering, extinction);
-    if (PrevCameraPosition.w > 0.5f)
+    [branch] if (PrevCameraPosition.w > 0.5f && FogDepth.w > 0)
     {
-        float4 previousClip = mul(float4(position, 1), PrevViewProjection);
-        if (previousClip.w > 0.0001f)
+        float3 historyUv;
+        float3 centerWorld = origin + rayDirection * (0.5f * (sliceStart + sliceEnd));
+        if (TryFroxelHistory(centerWorld, historyUv))
         {
-            float2 previousUv = float2(previousClip.x, -previousClip.y) / previousClip.w * 0.5f + 0.5f;
-            float previousDistance = length(position - PrevCameraPosition.xyz);
-            float3 previousW = float3(PrevViewProjection[0][3], PrevViewProjection[1][3], PrevViewProjection[2][3]);
-            if (dot(previousW, previousW) < 1e-12f)
-            {
-                float3 previousZ = normalize(float3(PrevViewProjection[0][2], PrevViewProjection[1][2],
-                                                     PrevViewProjection[2][2]));
-                previousDistance = abs(dot(position - PrevCameraPosition.xyz, previousZ));
-            }
-            float previousSlice = DistanceToSliceCoordinate(previousDistance);
-            if (all(previousUv > 0) && all(previousUv < 1))
-            {
-                float4 history = FroxelHistory.SampleLevel(LinearClamp, float3(previousUv, previousSlice), 0);
-                if (CloudTrace.z > 0.5 && CloudTemporal.w > 0)
-                    history.rgb = min(history.rgb, current.rgb * 2 + 1e-5);
-                current = lerp(current, history, FogDepth.w);
-            }
+            float4 history = FroxelHistory.SampleLevel(LinearClamp, historyUv, 0);
+            if (CloudTrace.z > 0.5 && CloudTemporal.w > 0)
+                history.rgb = min(history.rgb, current.rgb * 2 + 1e-5);
+            current = lerp(current, history, FogDepth.w);
         }
     }
     FroxelOut[id] = float4(FogStorageRadiance(current.rgb), current.a);
