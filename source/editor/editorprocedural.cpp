@@ -1,5 +1,6 @@
 ﻿#include "pch.h"
 #include "editorworkspace.h"
+#include "editorscenenavigation.h"
 #include "fieldgraphwindow.h"
 #include "fieldvolumepreviewwindow.h"
 #include "dlssupscaler.h"
@@ -30,6 +31,62 @@
 
 namespace
 {
+    void DrawGlobeGroundView()
+    {
+        namespace Nav = EditorSceneNavigation;
+        namespace Geo = UnifiedField::PlanetPreviewGeometry;
+        EntityID id;
+        if (!ProceduralScene::WantsGpuGlobe() || !Nav::GetEditorCamera(id)) return;
+        auto& transform = ComponentManager::GetComponentUnchecked<TransformComponent>(id);
+        auto& camera = ComponentManager::GetComponentUnchecked<CameraComponent>(id);
+        if (camera.IsOrthographic || camera.Animation.IsActive) return;
+        static Registry::EntityRef saved{};
+        static XMFLOAT3 position, rotation, target, up;
+        static EntityID lockOn;
+        static float pivot;
+        const bool canReturn = saved.Id == id && Registry::IsCurrent(saved);
+        if (ImGui::Button("地表へ（高さ 2 m）"))
+        {
+            if (!canReturn)
+            {
+                saved = Registry::GetEntityRef(id);
+                position = transform.Position;
+                rotation = transform.Rotation;
+                target = camera.Target;
+                up = camera.Up;
+                lockOn = camera.LockOnTarget;
+                pivot = Nav::PivotDistance();
+            }
+            // The +Y pole is an exact shared lattice sample. The short-wave
+            // Perlin bands vanish there, so the CPU datum is sufficient.
+            const double height = PlanetRelief::EarthLike({0,1,0},Geo::EarthSurfaceWindow.seed);
+            transform.Rotation = {0.52f,0.36f,0};
+            camera.Up = {0,1,0};
+            Nav::Focus().Active = false;
+            Nav::PivotDistance() = float(4.0 / Geo::MetresPerSceneUnit);
+            Nav::Store(transform,camera,XMVectorSet(0,float((height+2)/Geo::MetresPerSceneUnit),0,1),
+                       Nav::ForwardOf(transform));
+            Camera::NotifyCut();
+        }
+        if (canReturn)
+        {
+            ImGui::SameLine();
+            if (ImGui::Button("元の視点に戻る"))
+            {
+                Nav::Focus().Active = false;
+                transform.Position = position;
+                transform.Rotation = rotation;
+                transform.IsDirty = true;
+                camera.Target = target;
+                camera.Up = up;
+                camera.LockOnTarget = lockOn;
+                Nav::PivotDistance() = pivot;
+                saved = {};
+                Camera::NotifyCut();
+            }
+        }
+    }
+
     const char* kNoiseNames[] = {"Perlin",     "Value",       "Worley (Cellular)",     "fBm",
                                  "Ridged fBm", "Domain Warp", "Composite / 複合ノイズ"};
     const char* kMotionNames[] = {"Wave / 波", "Orbit / 軌道", "Noise / ゆらぎ"};
@@ -629,8 +686,11 @@ void ImGuiManager::DrawProceduralWindow()
             }
             ImGui::EndDisabled();
             if (previewMode == PreviewMode::DynamicEarth)
-                ImGui::TextWrapped("透視カメラの高度と画角に応じて直下を最大12段階まで細分化します。"
+            {
+                ImGui::TextWrapped("ディファード描画では GPU が地形を最大20段階に細分化し、近くの岩と小石を生成します。"
                                    "中心は (0, -1555.42, 0)、1単位は4096 mです。");
+                DrawGlobeGroundView();
+            }
             else if (previewMode == PreviewMode::PlanetSurfaceWindow)
                 ImGui::TextWrapped("透視カメラの直下だけを生成します。惑星全体は描画しません。"
                                    "離れた地点の例: カメラ位置 (0, -1555.42, 1557)。");

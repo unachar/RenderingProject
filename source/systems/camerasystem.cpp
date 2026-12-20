@@ -10,6 +10,7 @@
 #include "viewportinputgate.h"
 #include "camera.h"
 #include "projectmanager.h"
+#include "proceduralscene.h"
 #include "dlssupscaler.h"
 
 static float Halton(int index, int base)
@@ -129,6 +130,8 @@ void CameraSystem::Update()
                 if (ViewportInputGate::g_EditorDrivesInput)
                 {
                     speed *= ViewportInputGate::g_EditorCameraSpeedScale; // #3 カメラ速度
+                    if (i == Camera::GetEditorCameraEntity())
+                        speed *= ProceduralScene::GlobeNavigationScale(transform.Position);
                 }
                 const XMVECTOR delta = XMVectorScale(direction, speed * World::GetDeltaTime() * 60.0f);
                 XMVECTOR position = XMVectorAdd(XMLoadFloat3(&transform.Position), delta);
@@ -159,9 +162,13 @@ void CameraSystem::Update()
         XMVECTOR up = XMLoadFloat3(&cam.Up);
         XMMATRIX view = XMMatrixLookAtLH(eye, at, up);
 
+        // Keep the editor's saved lens untouched. All deferred passes use
+        // this same reverse-Z projection when inspecting small surface detail.
+        const float nearPlane = isActive && i == Camera::GetEditorCameraEntity() && !cam.IsOrthographic
+            ? cam.NearClip * ProceduralScene::GlobeNavigationScale(transform.Position) : cam.NearClip;
         XMMATRIX proj = cam.IsOrthographic
                             ? SceneDepth::ReverseZOrthographicLH(cam.OrthographicHeight, aspectRatio, cam.NearClip, cam.FarClip)
-                            : SceneDepth::InfiniteReverseZPerspectiveLH(cam.Fov, aspectRatio, cam.NearClip);
+                            : SceneDepth::InfiniteReverseZPerspectiveLH(cam.Fov, aspectRatio, nearPlane);
         const size_t jitterRow = cam.IsOrthographic ? 3 : 2;
 
         if (isActive && TemporalUpscaler::IsRequested())

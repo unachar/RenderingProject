@@ -33,6 +33,8 @@
 #include "gpudriven/gpudrivenvalidation.h"
 #include "rendering/field/fieldpreviewdepth.h"
 #include "rendering/field/fieldpreviewresourcesd3d12.h"
+#include "rendering/field/planetchunkstream.h"
+#include "proceduralscene.h"
 
 #include <cstring>
 #include <memory>
@@ -48,6 +50,7 @@ namespace
     namespace FieldPreview = UnifiedField::FieldPreviewResourcesD3D12;
     namespace FieldDepth = UnifiedField::FieldPreviewDepth;
     std::unique_ptr<FieldPreview::Owner> g_FieldSpherePreview;
+    std::unique_ptr<UnifiedField::PlanetChunkStream::Stream> g_PlanetChunks;
 } // 名前空間
 
 void ScenePasses::ReleaseStaticShadowCache()
@@ -859,13 +862,17 @@ bool ScenePasses::BuildOcclusionHierarchyAndBeginPhaseTwo()
 void ScenePasses::TryFieldSpherePreview()
 {
     static const bool requested = ReadEnvironmentFlagOnce("DX12_UNIFIED_FIELD_SPHERE_PREVIEW");
-    if (!requested || ProjectManager::IsPlaying() || GPUDrivenValidation::IsGpuValidationRun() ||
+    const bool globe = ProceduralScene::WantsGpuGlobe();
+    if ((!requested && !globe) || ProjectManager::IsPlaying() || GPUDrivenValidation::IsGpuValidationRun() ||
         !m_Device || !m_CommandList || !m_DsvHeap)
         return;
     const EntityID camera = Camera::GetCameraEntity();
     if (camera == g_kINVALID_ENTITY || !ComponentManager::HasComponent<CameraComponent>(camera) ||
         ComponentManager::GetComponentUnchecked<CameraComponent>(camera).IsOrthographic)
+    {
+        if (globe) ProceduralScene::ReportGpuGlobe(true, false);
         return;
+    }
 
     static_assert(g_kGEOMETRY_GBUFFER_COUNT == FieldDraw::TargetCount);
     FieldDraw::BorrowedFrame frame{};
@@ -877,7 +884,10 @@ void ScenePasses::TryFieldSpherePreview()
     for (UINT i = 0; i < FieldDraw::TargetCount; ++i)
     {
         if (!m_GBufferTargets[i] || m_kDeferredRtvFormats[i] != FieldDraw::TargetFormats[i])
+        {
+            if (globe) ProceduralScene::ReportGpuGlobe(false, false);
             return;
+        }
         frame.targets[i].resource = m_GBufferTargets[i].Get();
         frame.targets[i].handle = m_GBufferRtvHandles[i];
         frame.targets[i].view.Format = m_kDeferredRtvFormats[i];
@@ -894,6 +904,23 @@ void ScenePasses::TryFieldSpherePreview()
 
     XMMATRIX view, projection;
     Camera::GetCameraMatrices(camera, view, projection);
+    if (globe)
+    {
+        if (!g_PlanetChunks)
+        {
+            auto stream = std::make_unique<UnifiedField::PlanetChunkStream::Stream>();
+            if (stream->Initialize(frame.device))
+                g_PlanetChunks = std::move(stream);
+            else
+                WriteGraphicsLog("Planet GPU stream initialization failed; using CPU fallback.\n");
+        }
+        const bool recorded = g_PlanetChunks && ComponentManager::HasComponent<TransformComponent>(camera) &&
+            g_PlanetChunks->Record(frame, view, projection,
+                ComponentManager::GetComponentUnchecked<TransformComponent>(camera).Position);
+        ProceduralScene::ReportGpuGlobe(bool(g_PlanetChunks), recorded,
+                                      recorded ? g_PlanetChunks->Statistics() : nullptr);
+        if (!requested) return;
+    }
     const auto rowMatrix = [](FXMMATRIX matrix) {
         XMFLOAT4X4 rows;
         XMStoreFloat4x4(&rows, matrix);
@@ -955,6 +982,10 @@ void ScenePasses::TryFieldSpherePreview()
 
 void ScenePasses::ReleaseFieldSpherePreview(bool gpuDrained)
 {
+    if (gpuDrained)
+        g_PlanetChunks.reset();
+    else
+        (void)g_PlanetChunks.release();
     if (!g_FieldSpherePreview)
         return;
     if (g_FieldSpherePreview->ShutdownAfterGpuIdle(gpuDrained))

@@ -12,6 +12,9 @@ class ProceduralScene
     enum class PlanetPreviewMode { Off, TerrainCap, AdaptiveAsteroid, PlanetSurfaceWindow, DynamicEarth };
     static void SetPlanetPreviewMode(PlanetPreviewMode mode);
     static PlanetPreviewMode GetPlanetPreviewMode();
+    static bool WantsGpuGlobe();
+    static float GlobeNavigationScale(XMFLOAT3 position);
+    static void ReportGpuGlobe(bool available, bool recorded, const char* statistics = nullptr);
     static void SetPlanetPreviewEnabled(bool enabled);
     // Call after GPU idle and before history captures/restores numeric entity IDs.
     // False means the live generation still exists; leave history unapplied.

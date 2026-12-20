@@ -22,6 +22,7 @@
 #include "performancegovernor.h"
 #include "graphicsdevice.h"
 #include "viewportinputgate.h"
+#include "proceduralscene.h"
 
 namespace EditorSceneNavigation
 {
@@ -218,6 +219,8 @@ namespace EditorSceneNavigation
         auto& camera = ComponentManager::GetComponentUnchecked<CameraComponent>(cameraEntity);
         auto& transform = ComponentManager::GetComponentUnchecked<TransformComponent>(cameraEntity);
         float& pivotDistance = PivotDistance();
+        const float groundScale = camera.IsOrthographic ? 1.0f : ProceduralScene::GlobeNavigationScale(transform.Position);
+        const float moveDistance = groundScale < 1.0f ? groundScale : pivotDistance;
 
         // F でフォーカス（Unity と同じく右ドラッグ中は無効）
         if (sceneHovered && !io.WantTextInput && !ImGui::IsAnyItemActive() &&
@@ -259,7 +262,7 @@ namespace EditorSceneNavigation
         // ホイール：注視点までの距離に比例
         if (sceneHovered && fabsf(io.MouseWheel) > 0.001f && !ImGui::IsMouseDown(ImGuiMouseButton_Right))
         {
-            const float step = (std::max)(pivotDistance * 0.12f, 0.05f) * io.MouseWheel * (io.KeyShift ? 3.0f : 1.0f);
+            const float step = (std::max)(moveDistance * 0.12f, 0.05f * groundScale) * io.MouseWheel * (io.KeyShift ? 3.0f : 1.0f);
             eye = XMVectorAdd(eye, XMVectorScale(forward, step));
             pivotDistance = (std::max)(pivotDistance - step, 0.2f);
             focus.Active = false;
@@ -273,7 +276,7 @@ namespace EditorSceneNavigation
         if (((sceneHovered && ImGui::IsMouseDown(ImGuiMouseButton_Middle)) || (leftHeld && rightHeld && !io.KeyAlt)) &&
             (mouse.x != 0.0f || mouse.y != 0.0f))
         {
-            const float scale = (std::max)(pivotDistance, 0.5f) * 0.0018f;
+            const float scale = (std::max)(moveDistance, 0.5f * groundScale) * 0.0018f;
             eye = XMVectorAdd(eye, XMVectorScale(right, -mouse.x * scale));
             eye = XMVectorAdd(eye, XMVectorScale(up, mouse.y * scale));
             focus.Active = false;
@@ -284,7 +287,7 @@ namespace EditorSceneNavigation
         // Alt + 右：ドリー（UE）
         if (io.KeyAlt && rightHeld && !leftHeld && (mouse.x != 0.0f || mouse.y != 0.0f))
         {
-            const float step = (std::max)(pivotDistance, 0.5f) * 0.004f * (mouse.x - mouse.y);
+            const float step = (std::max)(moveDistance, 0.5f * groundScale) * 0.004f * (mouse.x - mouse.y);
             eye = XMVectorAdd(eye, XMVectorScale(forward, step));
             pivotDistance = (std::max)(pivotDistance - step, 0.2f);
             focus.Active = false;
@@ -303,7 +306,7 @@ namespace EditorSceneNavigation
                 flat = XMVectorSet(sinf(transform.Rotation.y), 0.0f, cosf(transform.Rotation.y), 0.0f);
             }
             flat = XMVector3Normalize(flat);
-            const float speed = (std::max)(pivotDistance, 1.0f) * 0.006f * ViewportInputGate::g_EditorCameraSpeedScale;
+            const float speed = (std::max)(moveDistance, groundScale) * 0.006f * ViewportInputGate::g_EditorCameraSpeedScale;
             eye = XMVectorAdd(eye, XMVectorScale(flat, -mouse.y * speed));
             focus.Active = false;
             Store(transform, camera, eye, forward);

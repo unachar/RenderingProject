@@ -3,6 +3,7 @@
 #include "noise.h"
 #include "primitivegeometry.h"
 #include "graphicsdevice.h"
+#include "renderconfiguration.h"
 #include "projectmanager.h"
 #include "world.h"
 #include "vertexdeformation.h"
@@ -210,6 +211,7 @@ namespace
         // Keep one slot reserved for stop/scene switch. Undo does not own these entities.
         array<RetiredPlanetMesh, 4> Retired;
         PlanetPreviewMode Mode = PlanetPreviewMode::TerrainCap;
+        bool GpuUnavailable = false;
         bool Enabled = false;
         const char* Status = "停止中";
     };
@@ -506,12 +508,13 @@ namespace
         }
         if (ProjectManager::IsPlaying() && state.Enabled)
             StopLivePlanet();
-        if (!state.Enabled && Registry::IsCurrent(state.Visible) && HasLivePlanetRetireSlot(0))
+        const bool gpu = ProceduralScene::WantsGpuGlobe();
+        if ((!state.Enabled || gpu) && Registry::IsCurrent(state.Visible) && HasLivePlanetRetireSlot(0))
             RetireLivePlanet(std::exchange(state.Visible, {}));
 
         // Observe camera input *before* harvesting a worker, so a completed
         // old tile set cannot flash for one frame while a newer target is known.
-        const auto target = state.Enabled ? FindLivePlanetTarget(state.Mode, state.Requested)
+        const auto target = state.Enabled && !gpu ? FindLivePlanetTarget(state.Mode, state.Requested)
                                           : optional<LivePlanetTarget>{};
         if (state.Enabled && !target)
         {
@@ -519,7 +522,8 @@ namespace
                 (void)state.Coordinator.Cancel(std::exchange(state.Owner, 0));
             state.Prepared.reset();
             state.Requested.reset();
-            state.Status = "プレビュー範囲外です。現在の地形は保持します。";
+            if (!gpu)
+                state.Status = "プレビュー範囲外です。現在の地形は保持します。";
         }
         // A closed globe stays valid at every camera position. Finish one
         // replacement before resampling motion to avoid starving fast flights.
@@ -610,7 +614,7 @@ namespace
                 state.Prepared.reset();
                 state.Status = status != PlanetPublish::Status::Published
                     ? "転送に失敗したため、現在の形状を保持しました。"
-                    : state.Mode == PlanetPreviewMode::DynamicEarth ? "全球を表示中（カメラ追従 LOD）"
+                    : state.Mode == PlanetPreviewMode::DynamicEarth ? "全球を表示中（CPU 代替描画）"
                     : cohort ? "惑星の直下地形を表示中（有限・同一 LOD）"
                     : asteroid ? "小惑星を表示中（閉じた混在 LOD）" : "地形を表示中（同一 LOD）";
             }
@@ -1373,6 +1377,43 @@ void ProceduralScene::SetPlanetPreviewMode(PlanetPreviewMode mode)
     // It only replaces the visible preview once the new revision is staged.
     g_LivePlanet.Mode = mode;
     g_LivePlanet.Enabled = true;
+    if (mode == PlanetPreviewMode::DynamicEarth)
+    {
+        g_LivePlanet.GpuUnavailable = false;
+        g_LivePlanet.Status = "全球の描画を準備中…";
+    }
+}
+
+bool ProceduralScene::WantsGpuGlobe()
+{
+    return GetPlanetPreviewMode() == PlanetPreviewMode::DynamicEarth && !g_LivePlanet.GpuUnavailable &&
+           RenderConfiguration::GetRenderMode() == RenderMode::DEFERRED;
+}
+
+float ProceduralScene::GlobeNavigationScale(XMFLOAT3 position)
+{
+    if (!WantsGpuGlobe() || ProjectManager::IsPlaying()) return 1.0f;
+    constexpr auto earth = PlanetPreviewGeo::EarthSurfaceWindow;
+    const double x = position.x, y = position.y - PlanetPreviewGeo::CentreScene().y, z = position.z;
+    const double altitude = std::hypot(x,y,z) * PlanetPreviewGeo::MetresPerSceneUnit - earth.radius;
+    if (std::abs(altitude) > 13000.0) return 1.0f;
+    const double clearance = altitude - PlanetRelief::EarthLike({x,y,z},earth.seed);
+    return float(std::clamp(std::abs(clearance), 1.0, PlanetPreviewGeo::MetresPerSceneUnit) /
+                 PlanetPreviewGeo::MetresPerSceneUnit);
+}
+
+void ProceduralScene::ReportGpuGlobe(bool available, bool recorded, const char* statistics)
+{
+    g_LivePlanet.GpuUnavailable = !available;
+    if (recorded && statistics && *statistics)
+    {
+        static char display[160];
+        strcpy_s(display, statistics);
+        g_LivePlanet.Status = display;
+        return;
+    }
+    g_LivePlanet.Status = !available ? "GPU を初期化できないため CPU 描画に切り替えます。"
+        : recorded ? "全球を表示中（GPU チャンク差分更新・連続 LOD）" : "透視カメラを惑星の中心以外に置いてください。";
 }
 
 ProceduralScene::PlanetPreviewMode ProceduralScene::GetPlanetPreviewMode()
