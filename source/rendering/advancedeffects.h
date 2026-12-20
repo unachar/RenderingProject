@@ -304,6 +304,7 @@ class AdvancedEffects final
         s_BloomUpPso.Reset();
         s_BloomCombinePso.Reset();
         s_BloomHeap.Reset();
+        s_WeatherBloomConstants.Reset();
         s_BloomDown.Reset();
         s_BloomUp.Reset();
         s_BloomLevels = 0;
@@ -323,7 +324,8 @@ class AdvancedEffects final
         }
         const auto& quality = RenderQuality::Get();
         const bool weather = quality.WeatherEnabled &&
-            (RenderQuality::GetEffectiveRain() > 0.001f || RenderQuality::GetEffectiveSnowFall() > 0.001f);
+            (RenderQuality::GetScreenRain() > 0.001f || RenderQuality::GetScreenSnow() > 0.001f ||
+             RenderQuality::GetWeatherWorldFlags() != 0);
         const bool bloom = (quality.DualBloom && s_BloomRequested) || quality.LensFlare || quality.SunFlare || weather ||
                            quality.Diffusion;
         const bool lens = s_Settings.HalfResolutionLens && (s_Settings.MotionBlur || s_Settings.DepthOfField);
@@ -401,7 +403,8 @@ class AdvancedEffects final
             (dualBloom || quality.LensFlare || quality.SunFlare ||
              (quality.Diffusion && quality.DiffusionAmount > 0.001f));
         const bool weatherOverlayActive = weather &&
-            (RenderQuality::GetEffectiveRain() > 0.001f || RenderQuality::GetEffectiveSnowFall() > 0.001f);
+            (RenderQuality::GetScreenRain() > 0.001f || RenderQuality::GetScreenSnow() > 0.001f ||
+             RenderQuality::GetWeatherWorldFlags() != 0);
         const bool bloomPass = s_BloomAvailable && (lensEffectsActive || weatherOverlayActive);
         if (!s_Available || !commands || !scene || !depth || !(fog || exposure || motionBlur || dof || bloomPass))
         {
@@ -742,6 +745,22 @@ class AdvancedEffects final
     static inline ComPtr<ID3D12PipelineState> s_BloomDownPso, s_BloomUpPso, s_BloomCombinePso;
     static inline ComPtr<ID3D12DescriptorHeap> s_BloomHeap;
     static inline ComPtr<ID3D12Resource> s_BloomDown, s_BloomUp;
+    static inline ComPtr<ID3D12Resource> s_WeatherBloomConstants;
+
+    // b3: per-fence-slot upload; root signature remains under the 64 DWORD limit.
+    struct alignas(16) WeatherBloomConstants
+    {
+        XMFLOAT4X4 InvRelativeViewProjection;
+        XMFLOAT4 RaySettings; // metres/unit, ortho, ground Y, cloud base Y (relative metres)
+        XMFLOAT4 BandA, BandB;
+        uint32_t Seed, Cell;
+        float FallDriftMeters, PixelCone;
+        XMFLOAT4 RainRadiance;
+        XMFLOAT4 ObserverDeltaM;
+        Science::WeatherLightning::StrikeGpu Lightning;
+    };
+    static_assert(sizeof(WeatherBloomConstants) == 784 && offsetof(WeatherBloomConstants, Lightning) == 160);
+    static constexpr UINT kWeatherBloomStride = (sizeof(WeatherBloomConstants) + 255u) & ~255u;
     static inline UINT s_BloomLevels = 0, s_BloomWidth = 0, s_BloomHeight = 0;
 
     struct BloomConstants
@@ -956,11 +975,12 @@ class AdvancedEffects final
         CD3DX12_DESCRIPTOR_RANGE ranges[2];
         ranges[0].Init(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, kBloomSrvCount, 0, 0, 0);
         ranges[1].Init(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 0, kBloomSrvCount);
-        CD3DX12_ROOT_PARAMETER parameters[4];
+        CD3DX12_ROOT_PARAMETER parameters[5];
         parameters[0].InitAsConstants(sizeof(BloomConstants) / 4, 0);
         parameters[1].InitAsDescriptorTable(2, ranges);
         parameters[2].InitAsConstants(sizeof(FlareSourceConstants) / 4, 1); // 太陽のレンズフレア（b1）
         parameters[3].InitAsConstants(sizeof(FlareSourceConstants) / 4, 2); // 月のレンズフレア（b2）
+        parameters[4].InitAsConstantBufferView(3); // 55 DWORD total including the shared weather CBV.
         const CD3DX12_STATIC_SAMPLER_DESC sampler(0, D3D12_FILTER_MIN_MAG_MIP_LINEAR, D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
                                                   D3D12_TEXTURE_ADDRESS_MODE_CLAMP, D3D12_TEXTURE_ADDRESS_MODE_CLAMP);
         const CD3DX12_ROOT_SIGNATURE_DESC root(_countof(parameters), parameters, 1, &sampler);
@@ -1007,6 +1027,12 @@ class AdvancedEffects final
         heap.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
         heap.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
         heap.NumDescriptors = kBloomTablesPerFrame * kBloomTableSize * kFrames;
+        if (!CreateBuffer(s_WeatherBloomConstants, kWeatherBloomStride * kFrames, D3D12_HEAP_TYPE_UPLOAD,
+                          L"Weather world effects constants"))
+        {
+            // Keep the legacy bloom/near precipitation path usable if this optional allocation fails.
+            WriteGraphicsLog("Weather world effects constant allocation failed");
+        }
         return SUCCEEDED(device->CreateDescriptorHeap(&heap, IID_PPV_ARGS(&s_BloomHeap)));
     }
 
@@ -1095,6 +1121,59 @@ class AdvancedEffects final
         desc.Texture2D.MipSlice = uavMip;
         s_Device->CreateUnorderedAccessView(uav, nullptr, &desc, BloomCpu(base + kBloomSrvCount));
         return BloomGpu(base);
+    }
+
+    static UINT BindWeatherBloom(ID3D12GraphicsCommandList* commands, UINT slot)
+    {
+        // All root descriptors must be initialized even if the branch is inactive.
+        const auto address = s_WeatherBloomConstants ? s_WeatherBloomConstants->GetGPUVirtualAddress() + slot * kWeatherBloomStride
+                                                     : s_Constants->GetGPUVirtualAddress() + slot * kConstantStride;
+        commands->SetComputeRootConstantBufferView(4, address);
+        const UINT flags = RenderQuality::GetWeatherWorldFlags();
+        if (!flags || !s_WeatherBloomConstants) return 0;
+        const auto camera = Camera::GetCameraEntity();
+        if (camera == g_kINVALID_ENTITY || !ComponentManager::HasComponent<CameraComponent>(camera) ||
+            !ComponentManager::HasComponent<TransformComponent>(camera)) return 0;
+        XMMATRIX view, projection;
+        Camera::GetCameraMatrices(camera, view, projection);
+        // Remove camera translation before inverting: avoid losing local precision at planetary coordinates.
+        view.r[3] = XMVectorSet(0, 0, 0, 1);
+        XMFLOAT4X4 projectionData;
+        XMStoreFloat4x4(&projectionData, projection);
+        const bool ortho = std::abs(projectionData._44) > 0.5f;
+        XMVECTOR determinant;
+        const XMMATRIX inv = XMMatrixInverse(&determinant, view * projection);
+        if (!std::isfinite(XMVectorGetX(determinant)) || XMVectorGetX(determinant) == 0) return 0;
+        WeatherBloomConstants data{};
+        XMStoreFloat4x4(&data.InvRelativeViewProjection, XMMatrixTranspose(inv));
+        data.RaySettings = {RenderQuality::GetWeatherMetersPerUnit(), ortho ? 1.0f : 0.0f,
+                            RenderQuality::GetWeatherGroundRelative(), RenderQuality::GetWeatherCloudRelative()};
+        const auto& weather = RenderQuality::GetWeatherSample();
+        const auto& band = weather.Band;
+        data.BandA = {band.FieldA[0], band.FieldA[1], band.FieldA[2], band.FieldA[3]};
+        data.BandB = {band.FieldB[0], band.FieldB[1], band.FieldB[2], band.FieldB[3]};
+        data.Seed = band.Identity[0]; data.Cell = band.Identity[1];
+        data.FallDriftMeters = std::hypot(weather.RegionalWindX, weather.RegionalWindZ) * 18.0f;
+        const float pixelHalf = 1.0f / ((std::max)(1u, s_Height) * (std::max)(0.000001f, std::abs(projectionData._22)));
+        data.PixelCone = ortho ? -pixelHalf * data.RaySettings.x : pixelHalf;
+        const float daylight = std::clamp(DayNightCycle::GetDaylight(), 0.0f, 1.0f);
+        const float light = (0.015f + 0.65f * daylight) * (1.0f - 0.3f * weather.CloudCoverage);
+        data.RainRadiance = {light * 0.72f, light * 0.84f, light, 0};
+        const auto observer = RenderQuality::GetWeatherObserverWorld();
+        const auto cameraPosition = ComponentManager::GetComponentUnchecked<TransformComponent>(camera).Position;
+        const float unit = data.RaySettings.x;
+        data.ObserverDeltaM = {float((double(cameraPosition.x) - observer.x) * unit),
+                               float((double(cameraPosition.y) - observer.y) * unit),
+                               float((double(cameraPosition.z) - observer.z) * unit), 0};
+        data.Lightning = RenderQuality::GetWeatherLightning();
+        void* mapped = nullptr;
+        const D3D12_RANGE noRead{0, 0};
+        if (FAILED(s_WeatherBloomConstants->Map(0, &noRead, &mapped)) || !mapped) return 0;
+        const SIZE_T offset = slot * kWeatherBloomStride;
+        memcpy(static_cast<BYTE*>(mapped) + offset, &data, sizeof(data));
+        const D3D12_RANGE written{offset, offset + sizeof(data)};
+        s_WeatherBloomConstants->Unmap(0, &written);
+        return flags;
     }
 
     static UINT BloomMipSize(UINT size, UINT mip)
@@ -1203,6 +1282,7 @@ class AdvancedEffects final
         ID3D12DescriptorHeap* heaps[] = {s_BloomHeap.Get()};
         commands->SetDescriptorHeaps(1, heaps);
         commands->SetComputeRootSignature(s_BloomRoot.Get());
+        const UINT worldWeatherFlags = BindWeatherBloom(commands, slot);
         BloomConstants constants{};
         {
             // b1 / b2 は合成パスだけが使うが、ルート引数は全ディスパッチで初期化しておく（デバッグレイヤー対策）
@@ -1236,8 +1316,8 @@ class AdvancedEffects final
         constants.Normalization = 1.0f; // The upsample pyramid already stores normalized colors.
         constants.FlareIntensity = lensFlareEnabled ? (std::max)(0.0f, quality.LensFlareIntensity) : 0.0f;
         constants.FlareHalo = lensFlareEnabled ? (std::max)(0.0f, quality.LensFlareHalo) : 0.0f;
-        constants.RainIntensity = weather ? std::clamp(RenderQuality::GetEffectiveRain(), 0.0f, 1.0f) : 0.0f;
-        constants.SnowIntensity = weather ? std::clamp(RenderQuality::GetEffectiveSnowFall(), 0.0f, 1.0f) : 0.0f;
+        constants.RainIntensity = weather ? std::clamp(RenderQuality::GetScreenRain(), 0.0f, 1.0f) : 0.0f;
+        constants.SnowIntensity = weather ? std::clamp(RenderQuality::GetScreenSnow(), 0.0f, 1.0f) : 0.0f;
         static float s_Time = 0.0f;
         s_Time = fmodf(s_Time + std::clamp(World::GetRawDeltaTime(), 0.0f, 0.25f), 3600.0f);
         constants.Time = s_Time;
@@ -1252,7 +1332,7 @@ class AdvancedEffects final
         }
         // 雲の遮蔽：このフレームに描いた雲の透過率（A）を、太陽・月の円盤上でサンプリングする
         ID3D12Resource* cloud = nullptr;
-        if (sunFlare.Visible > 0.0f || moonFlare.Visible > 0.0f)
+        if (sunFlare.Visible > 0.0f || moonFlare.Visible > 0.0f || worldWeatherFlags)
         {
             cloud = CloudRenderer::GetRenderedCloudResource(slot);
         }
@@ -1263,7 +1343,7 @@ class AdvancedEffects final
         constants.Flags = (dualBloom ? 1u : 0u) | (lensFlareEnabled ? 2u : 0u) |
                           (constants.RainIntensity > 0.001f ? 4u : 0u) | (constants.SnowIntensity > 0.001f ? 8u : 0u) |
                           (sunFlare.Visible > 0.0f ? 16u : 0u) | (diffusion ? 32u : 0u) |
-                          (moonFlare.Visible > 0.0f ? 64u : 0u) | (cloud ? 128u : 0u);
+                          (moonFlare.Visible > 0.0f ? 64u : 0u) | (cloud ? 128u : 0u) | worldWeatherFlags;
         commands->SetPipelineState(s_BloomCombinePso.Get());
         commands->SetComputeRoot32BitConstants(0, sizeof(constants) / 4, &constants, 0);
         commands->SetComputeRoot32BitConstants(2, sizeof(sunFlare) / 4, &sunFlare, 0);

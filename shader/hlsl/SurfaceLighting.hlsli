@@ -1068,6 +1068,22 @@ void AccumulateSurfaceLight(int cbIndex, float4 lightDirection, float4 lightPosi
                             float3 monitorColor, float4 iesProfile, PbrSurfacePrecomputed pbrPrecomputed,
                             bool accumulateLegacyAggregate, inout SurfaceLightAccumulator acc)
 {
+    // Kind 6 is a transient lightning channel. Only native shadow-aware receivers
+    // may reinterpret it as a point light. Fail dark when the TLAS isn't ready.
+    const bool weatherFlash = lightPositionType.w == 6.0f;
+    if (weatherFlash)
+    {
+#ifdef SHADER_RAYTRACING
+        if (cbIndex < 0 || cbIndex >= MAX_SHADER_LIGHTS || decalLight || visibilityOverride >= 0 ||
+            !all(SceneRayFlags.xyz > 0.5f))
+            return;
+        if (SceneShadowLights[cbIndex].x == 0u)
+            return;
+        lightPositionType.w = 1.0f;
+#else
+        return;
+#endif
+    }
     float3 singleDir;
     float singleAttenuation;
     float singleVolume;
@@ -1204,6 +1220,9 @@ void AccumulateSurfaceLight(int cbIndex, float4 lightDirection, float4 lightPosi
 
         authoredLightColor *= monitorColor;
     }
+    // A fully hidden channel must not perturb legacy/toon weights or silhouette fill.
+    if (weatherFlash && !any(shadowVisibility > 0))
+        return;
     float3 singleColor = authoredLightColor * lightIntensityValue * singleAttenuation * shadowVisibility;
     if (!decalLight)
     {

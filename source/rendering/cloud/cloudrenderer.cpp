@@ -1646,6 +1646,30 @@ D3D12_GPU_VIRTUAL_ADDRESS CloudRenderer::CopyFogResources(ID3D12Device* device, 
     return g_Constants ? g_Constants->GetGPUVirtualAddress() + (frameIndex % kFrames) * kConstantStride : 0;
 }
 
+bool CloudRenderer::TryGetWeatherCloudBase(float& height)
+{
+    if (!g_Available || !CloudsEnabled() || UsesSimulatedClouds() || g_Settings.Debug != CloudDebug::Normal ||
+        !RenderQuality::HasProceduralWeather())
+        return false;
+    const auto& sample = RenderQuality::GetWeatherSample();
+    const auto weather = CloudWeather::Resolve(sample.CloudCoverage, sample.RegionalWindX, sample.RegionalWindZ,
+                                              Science::ScienceEngine::Atmosphere().MetersPerWorldUnit);
+    const int count = g_Settings.UsesGaussianSplats(false) ? 1 : std::clamp(g_Settings.LayerCount, 1, CloudSettings::MaxLayers);
+    bool found = false;
+    for (int i = 0; i < count; ++i)
+    {
+        const auto layer = ResolveLayerForRendering(g_Settings.Layer(i));
+        if (weather.Coverage(layer.z) <= 0 || layer.w <= 0 || layer.y <= layer.x || !std::isfinite(layer.x))
+            continue;
+        if (!found || layer.x < height)
+        {
+            found = true;
+            height = layer.x;
+        }
+    }
+    return found;
+}
+
 bool CloudRenderer::GetReflectionCloudHeight(float& height)
 {
     height = g_ReflectionCloudHeight;

@@ -702,6 +702,8 @@ if exist "$(ProjectDir)External\NRD\dll\x64\*.dll" copy /Y "$(ProjectDir)Externa
     <ClInclude Include="source\science\meteorology\atmospherestate.h" />
     <ClInclude Include="source\science\meteorology\cloudprofiles.h" />
     <ClInclude Include="source\science\meteorology\weatherfield.h" />
+    <ClInclude Include="source\science\meteorology\rainshelter.h" />
+    <ClInclude Include="source\science\meteorology\weatherlightning.h" />
     <ClInclude Include="source\science\meteorology\cloudsimulation.h" />
     <ClInclude Include="source\science\presentation\sciencescenedisplay.h" />
     <ClInclude Include="source\science\presentation\naturalsciencecomponent.h" />
@@ -942,7 +944,10 @@ if exist "$(ProjectDir)External\NRD\dll\x64\*.dll" copy /Y "$(ProjectDir)Externa
     <ClInclude Include="source\rendering\renderconfiguration.h" />
     <ClInclude Include="source\rendering\renderersettings.h" />
     <ClCompile Include="source\rendering\renderframe.cpp" />
+    <ClCompile Include="source\rendering\weathershelter.cpp" />
     <ClInclude Include="source\rendering\renderframe.h" />
+    <ClInclude Include="source\rendering\weathershelter.h" />
+    <ClInclude Include="source\rendering\weatherflashsurface.h" />
     <ClInclude Include="source\rendering\renderprofiler.h" />
     <ClInclude Include="source\rendering\rendermeasurement.h" />
     <ClInclude Include="source\rendering\renderfeature.h" />
@@ -1289,6 +1294,10 @@ if exist "$(ProjectDir)External\NRD\dll\x64\*.dll" copy /Y "$(ProjectDir)Externa
     <None Include="shader\hlsl\StageLighting.hlsli" />
     <None Include="shader\hlsl\ToonOutlineProjection.hlsli" />
     <None Include="shader\hlsl\CloudCommon.hlsli" />
+    <None Include="shader\hlsl\WeatherRenderRay.hlsli" />
+    <None Include="shader\hlsl\WeatherRainShaft.hlsli" />
+    <None Include="shader\hlsl\WeatherBand.hlsli" />
+    <None Include="shader\hlsl\WeatherLightning.hlsli" />
     <None Include="shader\hlsl\CloudMedium.hlsli" />
     <None Include="shader\hlsl\CloudMediaInFront.hlsli" />
     <None Include="shader\hlsl\CloudPanorama.hlsli" />

@@ -40,13 +40,16 @@ struct Quality
         RainIntensity=.4f, SnowFall=.3f, WindX=.1f, DiffusionAmount=.5f, DiffusionRadius=8;
 } quality;
 bool isProcedural = false;
-float proceduralRain = 0, proceduralSnow = 0, proceduralWind = 0;
+float proceduralRain = 0, proceduralSnow = 0, proceduralWind = 0, shelterExposure = 1;
+UINT simulatedWorldWeather = 0;
 namespace RenderQuality
 {
     const Quality& Get() { return quality; }
     float GetEffectiveRain() { return isProcedural ? proceduralRain : quality.RainIntensity; }
     float GetEffectiveSnowFall() { return isProcedural ? proceduralSnow : quality.SnowFall; }
     float GetEffectiveWindX() { return isProcedural ? proceduralWind : quality.WindX; }
+    float GetScreenRain() { return GetEffectiveRain() * shelterExposure; }
+    float GetScreenSnow() { return GetEffectiveSnowFall() * shelterExposure; }
 }
 namespace CloudRenderer { ID3D12Resource* GetRenderedCloudResource(UINT) { return quality.Cloud ? &cloud : nullptr; } }
 namespace World { float GetRawDeltaTime() { return 0; } }
@@ -109,8 +112,8 @@ struct ID3D12GraphicsCommandList
             out->values[m] = node;
         } else {
             assert(pso == s_BloomCombinePso.Get() && cb.Flags == flags);
-            assert(cb.RainIntensity == (quality.WeatherEnabled ? RenderQuality::GetEffectiveRain() : 0));
-            assert(cb.SnowIntensity == (quality.WeatherEnabled ? RenderQuality::GetEffectiveSnowFall() : 0));
+            assert(cb.RainIntensity == (quality.WeatherEnabled ? RenderQuality::GetScreenRain() : 0));
+            assert(cb.SnowIntensity == (quality.WeatherEnabled ? RenderQuality::GetScreenSnow() : 0));
             assert(cb.WindX == RenderQuality::GetEffectiveWindX());
             const std::string b = (flags & 1) ? sample(1) : "-";
             const std::string f = (flags & 2) ? sample(2) : "-";
@@ -133,6 +136,7 @@ void Barrier(ID3D12GraphicsCommandList* list, ID3D12Resource* r, UINT before, UI
 FlareSourceConstants ComputeSunFlare(const Quality& q) { FlareSourceConstants f{}; f.Visible = q.Sun; return f; }
 FlareSourceConstants ComputeMoonFlare(const Quality& q) { FlareSourceConstants f{}; f.Visible = q.Moon; return f; }
 ID3D12Resource* BloomResultResource() { return s_BloomLevels == 1 ? &s_BloomDown : &s_BloomUp; }
+UINT BindWeatherBloom(ID3D12GraphicsCommandList*, UINT) { return simulatedWorldWeather; }
 #include "record.inl"
 
 int main()
@@ -146,8 +150,10 @@ int main()
         scene.reset(1, kRead); scene.values[0] = "S";
         cloud.reset(1, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE); cloud.values[0] = "C";
         s_PostA.reset(1, kRead); s_PostB.reset(1, kRead);
-        for (UINT mode = 0; mode < 2; ++mode) for (UINT mask = 0; mask < 256; ++mask) {
-            isProcedural = mode == 1;
+        for (UINT mode = 0; mode < 4; ++mode) for (UINT mask = 0; mask < 256; ++mask) {
+            isProcedural = mode != 0;
+            simulatedWorldWeather = mode == 2 ? 256u : mode == 3 ? 768u : 0u;
+            shelterExposure = mode >= 2 ? 0.0f : 1.0f;
             const auto bit = [&](UINT n) { return bool(mask & (1u << n)); };
             bool dual = bit(0), lens = bit(1);
             quality = {true, lens, bit(5), bit(4), bit(6), bit(7)};
@@ -158,7 +164,9 @@ int main()
             proceduralWind = -.4f;
             if (isProcedural) { quality.RainIntensity = bit(2) ? 0 : .4f; quality.SnowFall = bit(3) ? 0 : .3f; }
             ID3D12GraphicsCommandList cmd{};
-            cmd.flags = (!bit(4) && !bit(6)) ? mask & ~128u : mask;
+            cmd.flags = (!bit(4) && !bit(6) && !simulatedWorldWeather) ? mask & ~128u : mask;
+            if (mode >= 2) cmd.flags &= ~(4u | 8u);
+            cmd.flags |= simulatedWorldWeather;
             auto* result = ExecuteBloom(&cmd, 0, &scene, &depth, dual, true);
             // Reference graph: all N downsample passes followed by all N-1 upsample passes.
             std::array<std::string,8> d;

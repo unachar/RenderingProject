@@ -17,6 +17,7 @@
 #include <cmath>
 #include <cstdint>
 #include "science/meteorology/weatherfield.h"
+#include "science/meteorology/weatherlightning.h"
 
 enum class ToneMapper : int
 {
@@ -86,6 +87,9 @@ struct RenderQualitySettings
     float WindX = 0.2f, WindZ = 0.0f;
     bool AutoWetness = true; // 雨量に応じて濡れ・水たまりを時間変化させる
     Science::WeatherFieldSettings ProceduralWeather; // オプトイン。手動設定とは独立。
+    bool RoofWeatherOcclusion = true;
+    bool DistantRain = true;
+    bool Lightning = true;
     // --- 半透明 ---
     bool OrderIndependentTransparency = true;
     bool RaytracedRefraction = true;
@@ -178,12 +182,14 @@ class RenderQuality final
             {
                 s_WeatherField.Reset();
                 s_WeatherFrameReady = false;
+                ResetWeatherScene();
             }
             return;
         }
         if (!s_WeatherFrameReady || s_WeatherSceneGeneration != sceneGeneration)
         {
             s_WeatherField.Reset();
+            ResetWeatherScene();
             s_WeatherSceneGeneration = sceneGeneration;
         }
         const float dt = std::clamp(std::isfinite(deltaTime) ? deltaTime : 0.0f, 0.0f, 0.25f);
@@ -198,6 +204,60 @@ class RenderQuality final
     {
         return s_WeatherFrameReady && s_Settings.WeatherEnabled && s_Settings.ProceduralWeather.Enabled;
     }
+
+    static void SetWeatherShelter(float exposure)
+    {
+        s_WeatherShelter = std::clamp(std::isfinite(exposure) ? exposure : 1.0f, 0.0f, 1.0f);
+    }
+    static float GetWeatherShelter()
+    {
+        return HasProceduralWeather() && s_Settings.RoofWeatherOcclusion ? s_WeatherShelter : 1.0f;
+    }
+    static float GetScreenRain() { return GetEffectiveRain() * GetWeatherShelter(); }
+    static float GetScreenSnow() { return GetEffectiveSnowFall() * GetWeatherShelter(); }
+
+    // Weather-space ground/cloud heights retain the renderer's scene origin and SI scale.
+    // Pack the strike relative to today's camera even while its actual world-space path is frozen.
+    static void AdvanceWeatherScene(float dt, double x, double y, double z, double groundY, double cloudY,
+                                    float metersPerUnit, bool cloudLayerValid)
+    {
+        if (!HasProceduralWeather() || !cloudLayerValid || !std::isfinite(x) || !std::isfinite(y) ||
+            !std::isfinite(z) || !std::isfinite(groundY) ||
+            !std::isfinite(cloudY) || !std::isfinite(metersPerUnit) || metersPerUnit <= 0 || cloudY <= groundY)
+        {
+            s_WeatherSceneReady = false;
+            s_LightningTimeline.Reset();
+            s_WeatherLightning = {};
+            return;
+        }
+        s_WeatherSceneReady = true;
+        s_WeatherGroundRelative = static_cast<float>(groundY - y);
+        s_WeatherCloudRelative = static_cast<float>(cloudY - y);
+        s_WeatherMetersPerUnit = metersPerUnit;
+        s_WeatherObserverWorld = {static_cast<float>(x / metersPerUnit), static_cast<float>(y / metersPerUnit),
+                                  static_cast<float>(z / metersPerUnit)};
+        const auto& band = s_WeatherSample.Band;
+        const bool storm = s_Settings.Lightning && s_WeatherSample.CloudCoverage >= 0.82f &&
+                           band.FieldA[3] + band.FieldB[3] >= 0.85f;
+        s_LightningTimeline.Advance(std::clamp(std::isfinite(dt) ? dt : 0.0f, 0.0f, 0.25f), storm,
+                                    band.Identity[0], x, z, groundY, cloudY, [&](double px, double pz) {
+            return Science::WeatherField::RainBandWeightAt(band, px - x, pz - z) >= 0.25f;
+        });
+        s_WeatherLightning = s_LightningTimeline.Pack(x, y, z);
+    }
+
+    static unsigned GetWeatherWorldFlags()
+    {
+        if (!HasProceduralWeather() || !s_WeatherSceneReady) return 0;
+        const auto& band = s_WeatherSample.Band;
+        return (s_Settings.DistantRain && band.FieldA[3] > 0.001f ? 256u : 0u) |
+               (s_Settings.Lightning && s_WeatherLightning.Signal.w > 0.5f ? 512u : 0u);
+    }
+    static const Science::WeatherLightning::StrikeGpu& GetWeatherLightning() { return s_WeatherLightning; }
+    static float GetWeatherGroundRelative() { return s_WeatherGroundRelative; }
+    static float GetWeatherCloudRelative() { return s_WeatherCloudRelative; }
+    static float GetWeatherMetersPerUnit() { return s_WeatherMetersPerUnit; }
+    static DirectX::XMFLOAT3 GetWeatherObserverWorld() { return s_WeatherObserverWorld; }
 
     // A changed weather medium must not retain an optically unrelated froxel history.
     static bool WeatherFogHistoryCompatible(bool previousActive, float previousExtinction,
@@ -261,6 +321,19 @@ class RenderQuality final
     }
 
   private:
+    static void ResetWeatherScene()
+    {
+        s_WeatherSceneReady = false;
+        s_WeatherShelter = 1.0f;
+        s_LightningTimeline.Reset();
+        s_WeatherLightning = {};
+    }
+    static inline bool s_WeatherSceneReady = false;
+    static inline float s_WeatherGroundRelative = 0, s_WeatherCloudRelative = 0, s_WeatherMetersPerUnit = 1;
+    static inline float s_WeatherShelter = 1.0f;
+    static inline DirectX::XMFLOAT3 s_WeatherObserverWorld{};
+    static inline Science::WeatherLightning::Timeline s_LightningTimeline{};
+    static inline Science::WeatherLightning::StrikeGpu s_WeatherLightning{};
     static inline Science::WeatherField s_WeatherField{};
     static inline Science::WeatherFieldSample s_WeatherSample{};
     static inline bool s_WeatherFrameReady = false;

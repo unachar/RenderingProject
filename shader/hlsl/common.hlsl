@@ -354,6 +354,22 @@ float3 SceneShadowForLightColorCommon(uint index, float3 worldPos, float3 normal
         {
             return TraceSceneShadowColor(worldPos, normal, lightDir, SceneRayParameters.x);
         }
+        if (LightPositionTypes[index].w == 6.0f)
+        {
+            // One ray to the actual channel, not the short local-light shadow
+            // distance. A ridge between the camera-side roof and a distant bolt
+            // must still hide the flash. Only active, in-range pixels get here.
+            RayDesc ray;
+            ray.Origin = SceneShadowOrigin(worldPos, normal, lightDir);
+            float3 segment = LightPositionTypes[index].xyz - ray.Origin;
+            float distanceToSource = length(segment);
+            if (distanceToSource <= 2 * SceneRayParameters.y)
+                return 1.0f;
+            ray.Direction = segment / distanceToSource;
+            ray.TMin = SceneRayParameters.y * 0.25f;
+            ray.TMax = distanceToSource - SceneRayParameters.y;
+            return TraceSceneShadowRayColor(ray);
+        }
         return TraceSceneLocalShadowColor(worldPos, normal, lightDir, LightPositionTypes[index].xyz,
                                           LightIesProfiles[index].z);
     }
@@ -907,6 +923,14 @@ void ResolveSingleLightCommon(float3 worldPos, float4 lightDirectionData, float4
     lightDir = SafeNormalizeCommon(lightDirectionData.xyz, float3(0.0f, 1.0f, 0.0f));
     attenuation = 1.0f;
     volumeScatter = 0.0f;
+
+    // The weather source is not an authored LightType. Legacy/unshadowed paths
+    // must not turn an unknown kind into their default unit-attenuation light.
+    if (lightType == 6)
+    {
+        attenuation = 0.0f;
+        return;
+    }
 
     if (lightType == 0)
     {

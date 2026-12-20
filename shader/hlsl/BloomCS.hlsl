@@ -1,4 +1,7 @@
 #include "noise.hlsl"
+#include "WeatherRenderRay.hlsli"
+#include "WeatherRainShaft.hlsli"
+#include "WeatherLightning.hlsli"
 
 // =============================================================================================
 // BloomCS.hlsl - 物理ベースのブルーム（二重フィルターのミップチェーン）、レンズフレア、画面空間の
@@ -24,7 +27,7 @@ cbuffer BloomConstants : register(b0)
     float WindX;
     uint FirstLevel;
     // bit0 = ブルーム、bit1 = フレア、bit2 = 雨、bit3 = 雪、bit4 = 太陽のレンズフレア、bit5 = ディフュージョン、
-    // bit6 = 月のレンズフレア、bit7 = 雲の透過率（t4）が有効
+    // bit6 = 月のレンズフレア、bit7 = 雲の透過率（t4）、bit8 = 遠景雨柱、bit9 = 雷
     uint Flags;
     float DiffusionAmount;
     float DiffusionRadius; // 出力解像度のピクセル
@@ -57,6 +60,18 @@ cbuffer SunFlareConstants : register(b1)
 cbuffer MoonFlareConstants : register(b2)
 {
     FlareSource Moon;
+};
+
+cbuffer WeatherWorldConstants : register(b3)
+{
+    float4x4 WeatherInvRelativeViewProjection;
+    float4 WeatherRaySettings;
+    float4 WeatherBandA, WeatherBandB;
+    uint2 WeatherBandId;
+    float WeatherFallDriftM, WeatherPixelCone;
+    float4 WeatherRainRadiance;
+    float4 WeatherObserverDeltaM;
+    WeatherLightningGpu WeatherStrike;
 };
 
 Texture2D<float4> Source0 : register(t0);
@@ -537,6 +552,29 @@ float3 SourceLensFlare(float2 uv, FlareSource source, float visibility)
     if ((Flags & 64u) != 0 && sourceVisibility.y > 0.0001f)
     {
         color += SourceLensFlare(uv, Moon, sourceVisibility.y);
+    }
+    // Weather in world space must still be active when the observer is in a dry gap or under a roof.
+    [branch] if ((Flags & (256u | 512u)) != 0)
+    {
+        uint dw, dh;
+        SceneDepth.GetDimensions(dw, dh);
+        const uint2 dp = min(uint2(uv * float2(dw, dh)), uint2(dw - 1, dh - 1));
+        const float depth = SceneDepth.Load(int3(dp, 0));
+        float3 rayOrigin, rayDir; float rayDistance;
+        if (WeatherBuildRay(uv, depth, WeatherInvRelativeViewProjection, WeatherRaySettings.y > 0.5f,
+                            WeatherRaySettings.x, rayOrigin, rayDir, rayDistance))
+        {
+            rayOrigin += WeatherObserverDeltaM.xyz;
+            const float3 original = color;
+            [branch] if ((Flags & 256u) != 0)
+                color = WeatherRainShaft(color, rayOrigin, rayDir, rayDistance, WeatherBandA, WeatherBandB,
+                                         WeatherBandId, WeatherRaySettings.zw, WeatherRainRadiance.rgb, WeatherFallDriftM);
+            [branch] if ((Flags & 512u) != 0)
+                color += WeatherLightningRadiance(rayOrigin, rayDir, rayDistance, WeatherPixelCone, WeatherStrike);
+            // Viewed from above the cloud base, the cloud can lie in front of the rain/strike.
+            if ((Flags & 128u) != 0 && rayOrigin.y > WeatherRaySettings.w)
+                color = lerp(original, color, saturate(CloudScatteringTransmittance.SampleLevel(LinearClamp, uv, 0).a));
+        }
     }
     float ambient = dot(bloom, kLuma) + 0.02f;
     if ((Flags & 4u) != 0)

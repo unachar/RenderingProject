@@ -21,7 +21,7 @@ inline unsigned GetEnvironmentVariableA(const char*, char*, unsigned) { return 0
 ''')
         editor = (ROOT / 'source/editor/editorsettings.cpp').read_text(encoding='utf-8-sig')
         keys = [line.strip() for line in editor.splitlines() if line.strip().startswith('field("weather.')]
-        assert len(keys) == 8, keys
+        assert len(keys) == 11, keys
         (tmp / 'weather_config_fields.inl').write_text('\n'.join(keys))
         exe = tmp / ('weather.exe' if os.name == 'nt' else 'weather')
         src = ROOT / 'tools/weather_renderquality_fixture.cpp'

@@ -1151,6 +1151,10 @@ void ImGuiManager::DrawProjectSettingsWindow()
                 ImGui::Text("広域雲量 %.2f / 風 %.1f m/s", sample.CloudCoverage,
                             std::hypot(sample.WindX, sample.WindZ));
                 ImGui::TextDisabled("ノイズ雲と連動。霧は高さフォグ・気象連動を有効化してください。");
+                ImGui::Checkbox("屋根の降水遮蔽", &rq.RoofWeatherOcclusion);
+                ImGui::Checkbox("遠景の雨柱", &rq.DistantRain);
+                ImGui::Checkbox("雷（嵐・強い降水時）", &rq.Lightning);
+                ImGui::TextDisabled("近距離の粒は遮蔽 %.0f%%。雨柱・雷は有効なノイズ雲に連動します。", (1.0f - RenderQuality::GetWeatherShelter()) * 100.0f);
                 ImGui::TextDisabled("降水・濡れは観測者周辺の演出値です。");
             }
             ImGui::Checkbox("雨量に応じて濡れ・水たまりを変化", &rq.AutoWetness);
@@ -1893,6 +1897,9 @@ bool ImGuiManager::PersistentSettings(ostream* output, const string& key, const 
     field("weather.FrontSpeed", rq.ProceduralWeather.FrontSpeedMetersPerSecond, 0, 120);
     field("weather.ForecastSeconds", rq.ProceduralWeather.ForecastSeconds, 2, 86400);
     field("weather.WindDirectionDegrees", rq.ProceduralWeather.WindDirectionDegrees, -180, 180);
+    field("weather.RoofOcclusion", rq.RoofWeatherOcclusion, 0, 1);
+    field("weather.DistantRain", rq.DistantRain, 0, 1);
+    field("weather.Lightning", rq.Lightning, 0, 1);
     field("quality.OIT", rq.OrderIndependentTransparency, 0, 1);
     field("quality.RaytracedRefraction", rq.RaytracedRefraction, 0, 1);
     field("quality.ReSTIRGI", rq.ReSTIRGI, 0, 1);

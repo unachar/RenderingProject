@@ -543,6 +543,9 @@
     <ClCompile Include="source\rendering\renderframe.cpp">
       <Filter>rendering</Filter>
     </ClCompile>
+    <ClCompile Include="source\rendering\weathershelter.cpp">
+      <Filter>rendering</Filter>
+    </ClCompile>
     <ClCompile Include="source\rendering\rendertargets.cpp">
       <Filter>rendering</Filter>
     </ClCompile>
@@ -600,6 +603,12 @@
       <Filter>science\meteorology</Filter>
     </ClInclude>
     <ClInclude Include="source\science\meteorology\weatherfield.h">
+      <Filter>science\meteorology</Filter>
+    </ClInclude>
+    <ClInclude Include="source\science\meteorology\rainshelter.h">
+      <Filter>science\meteorology</Filter>
+    </ClInclude>
+    <ClInclude Include="source\science\meteorology\weatherlightning.h">
       <Filter>science\meteorology</Filter>
     </ClInclude>
     <ClInclude Include="source\science\biology\growth.h">
@@ -993,6 +1002,12 @@
       <Filter>rendering</Filter>
     </ClInclude>
     <ClInclude Include="source\rendering\renderframe.h">
+      <Filter>rendering</Filter>
+    </ClInclude>
+    <ClInclude Include="source\rendering\weathershelter.h">
+      <Filter>rendering</Filter>
+    </ClInclude>
+    <ClInclude Include="source\rendering\weatherflashsurface.h">
       <Filter>rendering</Filter>
     </ClInclude>
     <ClInclude Include="source\rendering\renderprofiler.h">
@@ -1630,6 +1645,18 @@
     </None>
     <None Include="shader\hlsl\CloudCommon.hlsli">
       <Filter>shader\hlsl\clouds</Filter>
+    </None>
+    <None Include="shader\hlsl\WeatherRenderRay.hlsli">
+      <Filter>shader\hlsl</Filter>
+    </None>
+    <None Include="shader\hlsl\WeatherRainShaft.hlsli">
+      <Filter>shader\hlsl</Filter>
+    </None>
+    <None Include="shader\hlsl\WeatherBand.hlsli">
+      <Filter>shader\hlsl</Filter>
+    </None>
+    <None Include="shader\hlsl\WeatherLightning.hlsli">
+      <Filter>shader\hlsl</Filter>
     </None>
     <None Include="shader\hlsl\noise.hlsl">
       <Filter>shader\hlsl</Filter>

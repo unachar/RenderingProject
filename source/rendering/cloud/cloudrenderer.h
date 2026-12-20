@@ -49,5 +49,7 @@ class CloudRenderer
     static void WriteReflectionPanoramaSrv(ID3D12Device* device, D3D12_CPU_DESCRIPTOR_HANDLE destination);
     // 反射のパノラマ参照の視差補正に使う雲の代表高度（ワールド）。雲が無効なら false
     static bool GetReflectionCloudHeight(float& height);
+    // Current effective procedural cloud base, in scene world coordinates.
+    static bool TryGetWeatherCloudBase(float& height);
     static UINT GetNoiseGenerationCount();
 };

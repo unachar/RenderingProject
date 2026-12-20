@@ -55,10 +55,31 @@ int main()
         assert(settings.RainIntensity == 0.3f && settings.SnowFall == 0.2f && settings.WindX == -0.7f);
     }
     assert(maximumRain > 0.5f && maximumWetness > 0.5f);
+    // Shelter affects only the near-camera particles, not the actual ambient weather field.
+    RenderQuality::SetWeatherShelter(0.0f);
+    assert(RenderQuality::GetScreenRain() == 0 && RenderQuality::GetScreenSnow() == 0);
+    assert(RenderQuality::GetEffectiveRain() == RenderQuality::GetWeatherSample().Rain);
+    RenderQuality::AdvanceWeatherScene(0.0f, 0, 2, 0, 0, 500, 1, true);
+    assert((RenderQuality::GetWeatherWorldFlags() & 256u) != 0);
+    settings.DistantRain = false;
+    assert((RenderQuality::GetWeatherWorldFlags() & 256u) == 0);
+    settings.DistantRain = true;
+    bool observedStrike = false;
+    for (int i = 0; i < 480; ++i)
+    {
+        RenderQuality::AdvanceWeatherFrame(0.125f, 0, 0, 22, 1, 1, 0);
+        RenderQuality::AdvanceWeatherScene(0.125f, 0, 2, 0, 0, 500, 1, true);
+        observedStrike |= (RenderQuality::GetWeatherWorldFlags() & 512u) != 0;
+    }
+    assert(observedStrike);
+    settings.Lightning = false;
+    assert((RenderQuality::GetWeatherWorldFlags() & 512u) == 0);
+    settings.Lightning = true;
     RenderQuality::AdvanceWeatherFrame(0, 20, 15, -10, 2, 1, 0);
     const auto next = RenderQuality::GetWeatherSample();
     Science::WeatherField fresh;
     const auto expected = fresh.Update(settings.ProceduralWeather, 0, 20, 15, -10);
+    assert(RenderQuality::GetWeatherWorldFlags() == 0);
     assert(next.Rain == expected.Rain && next.Snow == expected.Snow && next.Wetness == expected.Wetness && next.SnowCover == expected.SnowCover);
     settings.ProceduralWeather.Enabled = false;
     settings.AutoWetness = false;
@@ -82,6 +103,7 @@ int main()
     assert(RenderQuality::WeatherFogHistoryCompatible(true, 0, true, 0));
     RenderQualitySettings altered{}, loaded{};
     altered.ProceduralWeather = {true, -2147483647, 5, 14.0f, 3230.0f, 27.25f, 43.5f, -135.0f};
+    altered.RoofWeatherOcclusion = altered.DistantRain = altered.Lightning = false;
     std::stringstream config;
     VisitWeatherConfig(altered, &config, "", "");
     std::string line;
@@ -92,10 +114,11 @@ int main()
         assert(split != std::string::npos && VisitWeatherConfig(loaded, nullptr, line.substr(0, split), line.substr(split+1)));
         ++count;
     }
-    assert(count == 8 && loaded.ProceduralWeather.Enabled && loaded.ProceduralWeather.Seed == -2147483647);
+    assert(count == 11 && loaded.ProceduralWeather.Enabled && loaded.ProceduralWeather.Seed == -2147483647);
     assert(loaded.ProceduralWeather.Preset == 5 && loaded.ProceduralWeather.TransitionSeconds == 14.0f);
     assert(loaded.ProceduralWeather.FrontWidthMeters == 3230.0f && loaded.ProceduralWeather.FrontSpeedMetersPerSecond == 27.25f);
     assert(loaded.ProceduralWeather.ForecastSeconds == 43.5f && loaded.ProceduralWeather.WindDirectionDegrees == -135.0f);
+    assert(!loaded.RoofWeatherOcclusion && !loaded.DistantRain && !loaded.Lightning);
     assert(!VisitWeatherConfig(loaded, nullptr, "other.old.field", "1"));
     std::puts("Weather render quality: 800 procedural frames, legacy and disabled compatibility, scene reset PASS");
 }

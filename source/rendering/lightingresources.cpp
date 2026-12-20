@@ -41,6 +41,8 @@
 #include "instancingsystem.h"
 #include "shadowpageregions.h"
 #include "shadowcasterfrustum.h"
+#include "renderquality.h"
+#include "weatherflashsurface.h"
 
 namespace
 {
@@ -2140,6 +2142,49 @@ void LightingResources::UpdateLightConstantBuffer(float deferredLightStrength)
         }
     }
 
+    // Append after all authored lights (including the forward fallback). Never evict an
+    // authored tile, allocate a shadow atlas layer, create an entity or alter the fog list.
+    // Slot 0 also drives legacy sky/lighting fallbacks: never put the flash in that slot.
+    UINT flashCount = 0;
+    static_assert(static_cast<UINT>(LightType::Capsule) + 1 == WeatherFlashSurface::kShadowedPointKind);
+    if (lightCount > 0 && lightCount < g_kMAX_SHADER_LIGHTS && selectedPhysicalLights < screenLightBudget &&
+        physicalTileLightBudget > 0 && deferredLightStrength > 0 && (RenderQuality::GetWeatherWorldFlags() & 512u) &&
+        Raytracing::UsesRaytracedShadows())
+    {
+        const auto camera = RenderQuality::GetWeatherObserverWorld();
+        WeatherFlashSurface::Point flash{};
+        if (WeatherFlashSurface::Build(RenderQuality::GetWeatherLightning(), camera.x, camera.y, camera.z,
+                                       RenderQuality::GetWeatherMetersPerUnit(), flash))
+        {
+            const XMFLOAT3 position(flash.x, flash.y, flash.z);
+            LightComponent point{};
+            point.Type = LightType::Point;
+            point.Range = flash.range;
+            XMUINT4 bounds{};
+            if (calculateTileBounds(point, position, bounds.x, bounds.y, bounds.z, bounds.w) &&
+                physicalPrefix.TryAdd(bounds, physicalTileLightBudget))
+            {
+                const UINT slot = lightCount;
+                constants.LightPositionTypes[slot] = {position.x, position.y, position.z,
+                                                      static_cast<float>(WeatherFlashSurface::kShadowedPointKind)};
+                constants.LightDirections[slot] = {0, 1, 0, flash.range};
+                constants.LightColors[slot] = {.80f, .88f, 1.f, deferredLightStrength * flash.power};
+                constants.LightFlags[slot] = {1, 1, 0, 0};
+                constants.LightShadowData[slot] = {-1, 0, 0, 0};
+                // A point source takes a single finite segment query (not 8 disk samples).
+                // No IES texture / volume density / raster projection for this transient.
+                Raytracing::SetLightShadowFlag(slot, true);
+                LightInstanceBuilder::Input instance{};
+                instance.TileBounds = bounds;
+                instance.Metadata = XMUINT4(slot, 0u, physicalTileLightBudget, 0u);
+                lightInstances.push_back(instance);
+                flashCount = 1;
+                ++g_LightGridStats.GpuVisibleLights;
+                ++g_LightGridStats.GpuPhysicalLights;
+            }
+        }
+    }
+
     const UINT slotsPerTile = physicalTileLightBudget + decalTileLightBudget;
     // 各種別で実際にタイルへ書ける最大数。グリッド専用やボリューム専用の空き範囲は含めない。
     const UINT tileWriteLimit = physicalPrefix.Count + decalPrefix.Count;
@@ -2180,7 +2225,7 @@ void LightingResources::UpdateLightConstantBuffer(float deferredLightStrength)
     {
         shader6 = 0.0f;
     }
-    constants.LightCount = XMFLOAT4(static_cast<float>(lightCount), gridHeight, gridLightCount, shader6);
+    constants.LightCount = XMFLOAT4(static_cast<float>(lightCount + flashCount), gridHeight, gridLightCount, shader6);
     auto* lightDst =
         static_cast<UINT8*>(m_pLightCbvDataBegin) + GraphicsDevice::GetFrameIndex() * g_kLIGHT_CB_ALIGNED_SIZE;
     memcpy(lightDst, &constants, sizeof(constants));

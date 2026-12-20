@@ -45,6 +45,10 @@ with tempfile.TemporaryDirectory() as temp:
                 bound = re.search(r'^; '+name+r'\s+texture\s', asm, re.M) is not None
                 if bound != bool(flags & bit):
                     raise AssertionError((flags, name, bound))
+            if flags & 768:
+                assert re.search(r'^; SceneDepth\s+texture\s',asm,re.M), flags
+                assert re.search(r'WeatherWorldConstants;\s+; Offset:\s+0 Size:\s+784',asm), flags
         with ThreadPoolExecutor(max_workers=min(4, os.cpu_count() or 1)) as pool:
-            list(pool.map(check, range(256)))
-        print('DXIL reflection: all 256 flag combinations use exactly the planned pyramid inputs.')
+            checks = list(range(256)) + [base | extra for base in (0,1,2,4,32,128,255) for extra in (256,512,768)]
+            list(pool.map(check, checks))
+        print(f'DXIL reflection: {len(checks)} flag combinations use the planned pyramid inputs and verified weather CB layout.')

@@ -16,6 +16,8 @@
 #include "imguimanager.h"
 #include "world.h"
 #include "renderquality.h"
+#include "weathershelter.h"
+#include "cloud/cloudrenderer.h"
 #include "camera.h"
 #include "daynightcycle.h"
 #include "heightfogconstants.h"
@@ -87,14 +89,16 @@ void RenderFrame::BeginDraw()
     // UI でシーンを読み替えるとライトの EntityID も変わるため、更新後のシーンからキャッシュを作る。
     // Publish one snapshot before lighting, clouds, and all fog consumers sample it.
     const auto& quality = RenderQuality::Get();
+    static WeatherShelter::State shelter;
     if (quality.WeatherEnabled && quality.ProceduralWeather.Enabled)
     {
         const auto camera = Camera::GetCameraEntity();
         XMFLOAT3 position{};
         XMFLOAT4X4 viewStorage{};
         XMMATRIX view = XMMatrixIdentity(), projection = XMMatrixIdentity();
-        if (camera != g_kINVALID_ENTITY && Registry::IsAlive(camera) &&
-            ComponentManager::HasComponent<TransformComponent>(camera))
+        const bool hasCamera = camera != g_kINVALID_ENTITY && Registry::IsAlive(camera) &&
+            ComponentManager::HasComponent<TransformComponent>(camera);
+        if (hasCamera)
         {
             position = ComponentManager::GetComponentUnchecked<TransformComponent>(camera).Position;
             Camera::GetCameraMatrices(camera, view, projection);
@@ -109,10 +113,27 @@ void RenderFrame::BeginDraw()
         RenderQuality::AdvanceWeatherFrame(World::GetRawDeltaTime(), double(position.x) * meters,
                                           double(position.z) * meters, temperature, sceneGen,
                                           viewStorage._11, viewStorage._31);
+        const auto& weather = RenderQuality::GetWeatherSample();
+        if (hasCamera && quality.RoofWeatherOcclusion && (weather.Rain > 0.001f || weather.Snow > 0.001f))
+        {
+            RenderQuality::SetWeatherShelter(WeatherShelter::Update(shelter, World::GetRawDeltaTime(),
+                position.x, position.y, position.z, meters, weather.WindX, weather.WindZ, sceneGen));
+        }
+        else
+        {
+            shelter.Reset();
+            RenderQuality::SetWeatherShelter(1.0f);
+        }
+        float cloudBase = 0;
+        const bool realCloud = hasCamera && CloudRenderer::TryGetWeatherCloudBase(cloudBase);
+        RenderQuality::AdvanceWeatherScene(World::GetRawDeltaTime(), double(position.x) * meters,
+            double(position.y) * meters, double(position.z) * meters, double(air.GroundWorldHeight) * meters,
+            double(cloudBase) * meters, static_cast<float>(meters), realCloud);
     }
     else
     {
         RenderQuality::AdvanceWeatherFrame(0, 0, 0, 0, 0, 1, 0);
+        shelter.Reset();
     }
     TransmittanceShadows::PrepareFrame();
     LightingResources::BeginFrame();
