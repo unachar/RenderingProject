@@ -533,20 +533,23 @@ namespace
         // 以下の投影キーと遮蔽物のフィンガープリントは、影の深度を表す。
         // アップスケール、後処理、キャッシュ切り替えなど無関係の変更によって、
         // すべての影ページから静止ジオメトリを追い出してはならない。
-        if (g_CachedDirectionalLight.HasLight)
+        const bool rasterPageCache = g_DirectionalShadowMode == 1.0f && !Raytracing::UsesRaytracedShadows();
+        if (rasterPageCache && g_CachedDirectionalLight.HasLight)
         {
             const XMFLOAT3 shadowDirection = ShadowCastDirection(g_CachedDirectionalLight.Component);
             hashVirtualBytes(&shadowDirection, sizeof(shadowDirection));
         }
 
-        // RT フレームではページを描かないため、未書き込みページの常駐状態は維持しない。
-        if (g_DirectionalShadowMode != 1.0f || Raytracing::UsesRaytracedShadows())
+        // 補助ページは常駐させない。ラスタ VSM から抜ける時だけ以前のマッピングを破棄する。
+        static bool wasRasterPageCache = false;
+        if (wasRasterPageCache && !rasterPageCache)
         {
             memset(g_VirtualShadowPageCache, 0, sizeof(g_VirtualShadowPageCache));
         }
+        wasRasterPageCache = rasterPageCache;
         g_VirtualShadowCacheHit = g_DirectionalShadowMode == 1.0f;
 
-        // キャスターごとのキー（ページのキャッシュ判定用）。DXR 影モードではページを描かないので作らない
+        // キャスターのキーはラスタ VSM のページ比較でのみ使用する。
         struct CasterKey
         {
             XMFLOAT3 Center;
@@ -557,8 +560,7 @@ namespace
 
         static vector<CasterKey> casterKeys;
         casterKeys.clear();
-        const bool skipCasterKeys = g_DirectionalShadowMode != 1.0f || Raytracing::UsesRaytracedShadows() ||
-                                    !RendererSettings::GetCacheVirtualShadowPages();
+        const bool skipCasterKeys = !rasterPageCache || !RendererSettings::GetCacheVirtualShadowPages();
         if (!skipCasterKeys)
         {
             for (EntityID entity : World::GetView<TransformComponent>())
@@ -706,6 +708,27 @@ namespace
                         XMMatrixScaling(static_cast<float>(pageGrid), static_cast<float>(pageGrid), 1.0f);
                     const XMMATRIX pageViewProjection = XMMatrixTranspose(fullViewProjection * crop);
 
+                    ShadowRenderPass& pass = g_ShadowRenderPasses[g_ShadowRenderPassCount++];
+                    pass.ViewProjection = pageViewProjection;
+                    pass.Params = g_ShadowMapParams[layer];
+                    pass.Layer = layer;
+                    pass.X = physicalPageX * RendererState::g_kVIRTUAL_SHADOW_PAGE_SIZE;
+                    pass.Y = physicalPageY * RendererState::g_kVIRTUAL_SHADOW_PAGE_SIZE;
+                    pass.Width = pass.Height = RendererState::g_kVIRTUAL_SHADOW_PAGE_SIZE;
+                    pass.LogicalPageX = globalPageX;
+                    pass.LogicalPageY = globalPageY;
+                    pass.VirtualLevel = virtualLevel;
+                    pass.ClearLayer = false;
+                    pass.VirtualPage = true;
+                    if (!rasterPageCache)
+                    {
+                        // DXR の補助パスは必ず描画する。未使用のキーを生成・保存しない。
+                        pass.NeedsRender = true;
+                        pass.StaticNeedsRender = true;
+                        g_VirtualShadowCacheHit = false;
+                        continue;
+                    }
+
                     uint64_t pageProjectionKey = 1469598103934665603ull;
                     const auto* projectionBytes = reinterpret_cast<const uint8_t*>(&pageViewProjection);
                     for (size_t byteIndex = 0; byteIndex < sizeof(pageViewProjection); ++byteIndex)
@@ -772,18 +795,6 @@ namespace
                                                                 : ShadowPages::UpdateDue(g_FrameSerial, virtualLevel);
                     const bool needsRender = !cacheEnabled || !mappingMatches || (!contentMatches && contentUpdateDue);
 
-                    ShadowRenderPass& pass = g_ShadowRenderPasses[g_ShadowRenderPassCount++];
-                    pass.ViewProjection = pageViewProjection;
-                    pass.Params = g_ShadowMapParams[layer];
-                    pass.Layer = layer;
-                    pass.X = physicalPageX * RendererState::g_kVIRTUAL_SHADOW_PAGE_SIZE;
-                    pass.Y = physicalPageY * RendererState::g_kVIRTUAL_SHADOW_PAGE_SIZE;
-                    pass.Width = pass.Height = RendererState::g_kVIRTUAL_SHADOW_PAGE_SIZE;
-                    pass.LogicalPageX = globalPageX;
-                    pass.LogicalPageY = globalPageY;
-                    pass.VirtualLevel = virtualLevel;
-                    pass.ClearLayer = false;
-                    pass.VirtualPage = true;
                     pass.NeedsRender = needsRender;
                     pass.StaticNeedsRender =
                         ShadowPages::NeedsStaticRefresh(cacheEnabled, mappingMatches && cacheEntry.StaticValid,
@@ -798,8 +809,7 @@ namespace
                         cacheEntry.ContentKey = pageContentKey;
                         cacheEntry.StaticContentKey = staticContentKey;
                         cacheEntry.StaticValid = g_StaticShadowCacheAvailable;
-                        // DXR 補助ページには不透明物が入らないため、ラスタ専用モードへ持ち越さない。
-                        cacheEntry.Valid = !Raytracing::UsesRaytracedShadows();
+                        cacheEntry.Valid = true;
                     }
                 }
             }
