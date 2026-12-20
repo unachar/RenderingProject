@@ -207,42 +207,51 @@ namespace EntityHierarchy
             return result;
         }
         result.reserve(selected.size());
-        const std::unordered_set<Entity> selectedSet(selected.begin(), selected.end());
+        // 親階層は編集で変わるため、分類はこの呼び出し内だけで共有する。
+        std::unordered_set<Entity> multiSelection;
+        if (selected.size() > 1)
+            multiSelection.insert(selected.begin(), selected.end());
+        const auto isSelected = [&](Entity id) {
+            return selected.size() == 1 ? id == selected.front() : multiSelection.count(id) != 0;
+        };
+        std::unordered_map<Entity, bool> ancestorCache;
+        std::vector<Entity> path;
         for (Entity entity : all)
         {
             bool matched = false;
-            Entity slow = entity;
-            Entity fast = entity;
-            while (slow != None)
+            Entity node = entity;
+            // 浅いプレハブや平坦なシーンではキャッシュ項目を作らない。
+            for (unsigned hop = 0; node != None && hop < 3; ++hop)
             {
-                if (selectedSet.count(slow) != 0)
+                if (isSelected(node))
                 {
                     matched = true;
                     break;
                 }
-                slow = parent(slow);
-                if (fast != None)
+                node = parent(node);
+            }
+            if (!matched && node != None)
+            {
+                path.clear();
+                for (; node != None; node = parent(node))
                 {
-                    fast = parent(fast);
-                    if (fast != None && selectedSet.count(fast) != 0)
+                    if (isSelected(node))
                     {
                         matched = true;
                         break;
                     }
-                    if (fast != None)
+                    const auto [it, inserted] = ancestorCache.try_emplace(node, false);
+                    if (!inserted)
                     {
-                        fast = parent(fast);
-                        if (fast != None && selectedSet.count(fast) != 0)
-                        {
-                            matched = true;
-                            break;
-                        }
-                    }
-                    if (fast != None && fast == slow)
-                    {
+                        // 探索中のノードに戻った場合は、選択を含まない循環。
+                        matched = it->second;
                         break;
                     }
+                    path.push_back(node);
                 }
+                if (matched)
+                    for (Entity ancestor : path)
+                        ancestorCache.find(ancestor)->second = true;
             }
             if (matched)
             {
