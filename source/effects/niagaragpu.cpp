@@ -54,7 +54,6 @@ namespace Niagara
             std::unordered_map<std::string, ComPtr<ID3D12PipelineState>> Pipelines;
             std::unordered_map<uint64_t, ID3D12PipelineState*> PipelinesByHash;
             std::vector<GPUDispatch> ScratchDispatches;
-            std::vector<size_t> ScratchIndices;
             std::vector<GPUReferenceParticle> ScratchPacked;
             std::vector<std::array<float, 4>> ScratchUniforms;
             HANDLE Event = nullptr;
@@ -628,15 +627,25 @@ float t=saturate(p.PositionAge.w/max(p.VelocityLifetime.w,1.0/60.0));
             }
         }
 
-        auto& indices = gpu.ScratchIndices;
         auto& packed = gpu.ScratchPacked;
         using Uniform = std::array<float, 4>;
         auto& uniforms = gpu.ScratchUniforms;
-        indices.clear();
         packed.clear();
         uniforms.clear();
-        indices.reserve(particles.size());
-        packed.reserve(particles.size());
+        // CPU-only emitters share the particle array but never enter this upload.
+        size_t gpuCount = 0;
+        for (const auto& dispatch : dispatches)
+        {
+            gpuCount += dispatch.Indices.size();
+        }
+        const size_t capacity = packed.capacity();
+        if (gpuCount > capacity)
+        {
+            // Amortize a slowly growing GPU population without reserving past the live population.
+            const size_t limit = (std::min)(particles.size(), packed.max_size());
+            const size_t growth = (std::min)(capacity / 2, limit - capacity);
+            packed.reserve((std::max)(gpuCount, capacity + growth));
+        }
         for (size_t i = 0; i < updates.size(); ++i)
         {
             auto& dispatch = dispatches[i];
@@ -651,7 +660,6 @@ float t=saturate(p.PositionAge.w/max(p.VelocityLifetime.w,1.0/60.0));
             for (const size_t index : dispatch.Indices)
             {
                 const auto& particle = particles[index];
-                indices.push_back(index);
                 packed.push_back({{particle.Position.x, particle.Position.y, particle.Position.z, particle.Age},
                                   {particle.Velocity.x, particle.Velocity.y, particle.Velocity.z, particle.Lifetime},
                                   particle.Color,
@@ -759,27 +767,33 @@ float t=saturate(p.PositionAge.w/max(p.VelocityLifetime.w,1.0/60.0));
             return false;
         }
         const auto* results = reinterpret_cast<const GPUReferenceParticle*>(gpu.MappedReadback);
-        for (size_t i = 0; i < packed.size(); ++i)
+        // Packing and submission use this same dispatch order. Retain the per-dispatch
+        // indices for scatter instead of materializing a second index for every particle.
+        for (const auto& dispatch : dispatches)
         {
-            auto& particle = particles[indices[i]];
-            const auto& result = results[i];
-            particle.Position = {result.PositionAge.x, result.PositionAge.y, result.PositionAge.z};
-            particle.Age = result.PositionAge.w;
-            particle.Velocity = {result.VelocityLifetime.x, result.VelocityLifetime.y, result.VelocityLifetime.z};
-            particle.Lifetime = result.VelocityLifetime.w;
-            particle.Color = result.Color;
-            particle.Size = result.SizeInitialSeed.x;
-            particle.ImpactNormal = {result.Impact.x, result.Impact.y, result.Impact.z};
-            particle.ImpactSpeed = result.Impact.w;
-            particle.Custom = {result.Custom.x, result.Custom.y};
-            particle.ImpactVelocity = {result.ImpactVelocity.x, result.ImpactVelocity.y, result.ImpactVelocity.z};
-            if (!std::isfinite(particle.Position.x) || !std::isfinite(particle.Position.y) ||
-                !std::isfinite(particle.Position.z) || !std::isfinite(particle.Size) ||
-                !std::isfinite(particle.Color.x) || !std::isfinite(particle.Color.y) ||
-                !std::isfinite(particle.Color.z) || !std::isfinite(particle.Color.w))
+            size_t i = dispatch.First;
+            for (const size_t index : dispatch.Indices)
             {
-                diagnostic = "Niagara GPU produced non-finite particle data; playback stopped.";
-                return false;
+                auto& particle = particles[index];
+                const auto& result = results[i++];
+                particle.Position = {result.PositionAge.x, result.PositionAge.y, result.PositionAge.z};
+                particle.Age = result.PositionAge.w;
+                particle.Velocity = {result.VelocityLifetime.x, result.VelocityLifetime.y, result.VelocityLifetime.z};
+                particle.Lifetime = result.VelocityLifetime.w;
+                particle.Color = result.Color;
+                particle.Size = result.SizeInitialSeed.x;
+                particle.ImpactNormal = {result.Impact.x, result.Impact.y, result.Impact.z};
+                particle.ImpactSpeed = result.Impact.w;
+                particle.Custom = {result.Custom.x, result.Custom.y};
+                particle.ImpactVelocity = {result.ImpactVelocity.x, result.ImpactVelocity.y, result.ImpactVelocity.z};
+                if (!std::isfinite(particle.Position.x) || !std::isfinite(particle.Position.y) ||
+                    !std::isfinite(particle.Position.z) || !std::isfinite(particle.Size) ||
+                    !std::isfinite(particle.Color.x) || !std::isfinite(particle.Color.y) ||
+                    !std::isfinite(particle.Color.z) || !std::isfinite(particle.Color.w))
+                {
+                    diagnostic = "Niagara GPU produced non-finite particle data; playback stopped.";
+                    return false;
+                }
             }
         }
         return true;
