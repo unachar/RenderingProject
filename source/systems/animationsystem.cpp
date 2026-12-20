@@ -7,7 +7,7 @@
 #include "camera.h"
 #include "instancingsystem.h"
 #include "graphicsdevice.h"
-#include <unordered_set>
+#include "sharedposeframe.h"
 
 void AnimationSystem::Update()
 {
@@ -28,8 +28,8 @@ void AnimationSystem::Update()
         if (auto* model = ModelManager::GetAnimModel(animation.ModelId)) model->RestoreLookAtPose();
     });
     auto animEntities = World::GetView<AnimationModelComponent>();
-    static unordered_set<int> updatedInstancedModels;
-    updatedInstancedModels.clear();
+    static AnimationLod::SharedPoses updatedInstancedModels;
+    updatedInstancedModels.BeginFrame();
 
     static uint64_t s_AnimLodFrame = 0;
     ++s_AnimLodFrame;
@@ -76,14 +76,24 @@ void AnimationSystem::Update()
 
         Animator::Update(animationComponent, deltaTime);
 
-        // 画面上で小さいモデルはポーズ評価の頻度を落とす。再生時刻は毎フレーム進める。
-        if (hasCameraPosition && ComponentManager::HasComponent<TransformComponent>(i))
+        // Keep visibility polling in order: it can refresh GPU readback even for a shared pose.
+        const bool hasView = hasCameraPosition && ComponentManager::HasComponent<TransformComponent>(i);
+        if (hasView && !InstancingSystem::IsEntityVisible(i))
         {
-            if (!InstancingSystem::IsEntityVisible(i))
-            {
-                continue;
-            }
+            continue;
+        }
+        const bool useSharedInstancedPose =
+            ComponentManager::HasComponent<InstancingComponent>(i) &&
+            ComponentManager::GetComponentUnchecked<InstancingComponent>(i).UseInstancing;
+        if (useSharedInstancedPose && updatedInstancedModels.Contains(animationComponent.ModelId))
+        {
+            continue;
+        }
 
+        // Every supported cadence is due on the coarsest cadence's tick.
+        const uint64_t phase = static_cast<uint64_t>(i) + s_AnimLodFrame;
+        if (hasView && phase % AnimationLod::Coarse != 0)
+        {
             float lodFarDistance = 35.0f;
             if (ComponentManager::HasComponent<LODComponent>(i))
             {
@@ -113,38 +123,36 @@ void AnimationSystem::Update()
             {
                 screenHeight = viewRadius * screenHeightFactor / clipW;
             }
-            unsigned interval = 1u;
+            unsigned interval = AnimationLod::Full;
             if (distanceSq > lodFarDistance * lodFarDistance)
             {
-                interval = 2u;
+                interval = AnimationLod::Half;
             }
             if (screenHeight > 0.0f)
             {
                 if (screenHeight < 24.0f)
                 {
-                    interval = 4u;
+                    interval = AnimationLod::Coarse;
                 }
                 else if (screenHeight < 64.0f)
                 {
-                    interval = 2u;
+                    interval = AnimationLod::Half;
                 }
                 else
                 {
-                    interval = 1u;
+                    interval = AnimationLod::Full;
                 }
             }
-            if ((static_cast<uint64_t>(i) + s_AnimLodFrame) % interval != 0)
+            if (phase % interval != 0)
             {
                 continue;
             }
         }
 
-        const bool useSharedInstancedPose =
-            ComponentManager::HasComponent<InstancingComponent>(i) &&
-            ComponentManager::GetComponentUnchecked<InstancingComponent>(i).UseInstancing;
-        if (useSharedInstancedPose && !updatedInstancedModels.insert(animationComponent.ModelId).second)
+        // Neither an invisible instance nor one skipped by LOD may claim the model.
+        if (useSharedInstancedPose)
         {
-            continue;
+            updatedInstancedModels.Mark(animationComponent.ModelId);
         }
 
         if (animationComponent.ActiveAnimationLayers.size() > 1)
