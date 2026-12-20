@@ -46,6 +46,26 @@ float3 CloudGapScattering(float3 eye, float3 ray, float cloudDistance, float opa
     float viewT = 1.0f;
     float illuminated = 0.0f;
     float sigma = max(AtmosphereParams1.y, 0.0f);
+    // シーンの太陽ライトは地表に届く日射（自動調整では大気による色づきも込み）。雲底より下の空気は
+    // 地表に近いので、そのまま使う。大気の透過率を掛けると色づきが二重になる（高さフォグと同じ扱い）。
+    float3 sunlight = max(0, LightColors[sunIndex].rgb * LightColors[sunIndex].w);
+    float3 source = AtmosphereSingleScatterFromDensityCommon(1, -ray, sun, sunlight);
+    // No mass or no scattered sunlight means every shadowed stratum contributes zero.
+    // Test the clamped factors separately, not their product (tiny nonzero factors may underflow).
+    // Preserve signed source channels; zero extinction alone still scatters.
+    float baseDensity = max(AtmosphereParams0.w, 0.0f);
+    float distanceScale = max(AtmosphereParams1.w, 0.0f);
+    float minMassFactor = min(baseDensity, distanceScale);
+    [branch] if (minMassFactor == 0.0f || all(source == 0.0f))
+    {
+        // Keep the original integral for out-of-range inputs that may overflow before a zero
+        // multiplier is applied. For valid shadow data visibility <= 1; height can only lower
+        // density. Allow a factor of two for floating-point error in the mass approximation.
+        float maxColumn = baseDensity * stepLength;
+        float maxMass = maxColumn * distanceScale;
+        if (CloudShape.w >= 0.0f && isfinite(maxColumn) && isfinite(maxMass * (2.0f * count)))
+            return source * minMassFactor;
+    }
     CloudShaftPath path = PrepareCloudShaftPath(eye + ray * start, eye + ray * extent, sun, count);
     [loop] for (int i = 0; i < count; ++i)
     {
@@ -66,10 +86,6 @@ float3 CloudGapScattering(float3 eye, float3 ray, float cloudDistance, float opa
         illuminated += viewT * integral * visibility;
         viewT *= segmentT;
     }
-    // シーンの太陽ライトは地表に届く日射（自動調整では大気による色づきも込み）。雲底より下の空気は
-    // 地表に近いので、そのまま使う。大気の透過率を掛けると色づきが二重になる（高さフォグと同じ扱い）。
-    float3 sunlight = max(0, LightColors[sunIndex].rgb * LightColors[sunIndex].w);
-    float3 source = AtmosphereSingleScatterFromDensityCommon(1, -ray, sun, sunlight);
     return source * illuminated * opacity * strength;
 }
 
